@@ -304,8 +304,65 @@ typedef struct _NTASI_AOP_PDM_PARAM_REPORT {
     UCHAR Coefficients[NTASI_AOP_IOCTL_COEFF_BYTES];
 } NTASI_AOP_PDM_PARAM_REPORT, *PNTASI_AOP_PDM_PARAM_REPORT;
 
-#define NTASI_AOP_T8152_STATUS_VERSION   1u
+/* V2 appends the board fields below; V1 consumers pass the V1 size and get
+ * the V1 prefix (NTASI_AOP_T8152_STATUS_V1_SIZE). V3 appends the J813
+ * speaker-protection block (AppleAopT8142SpkProt); V2 consumers pass the V2
+ * size (NTASI_AOP_T8152_STATUS_V2_SIZE) and get the V2 prefix. */
+#define NTASI_AOP_T8152_STATUS_VERSION   3u
 #define NTASI_AOP_T8152_STATUS_SIGNATURE 0x38353154u /* "T158" */
+
+/*
+ * One J813 speaker lane (0 left woofer, 1 right woofer, 2 left tweeter,
+ * 3 right tweeter) of the speaker-protection telemetry. Integers only:
+ * mdeg = milli-degC, mdB = milli-dB re amp digital full scale.
+ */
+#define NTASI_AOP_J813_SPK_FLAG_THERMAL_MUTED 0x01u /* this lane's group is muted */
+#define NTASI_AOP_J813_SPK_FLAG_V_SEEN        0x02u /* a nonzero V word this stream */
+#define NTASI_AOP_J813_SPK_FLAG_I_SEEN        0x04u /* a nonzero I word this stream */
+
+/* One ACX render stream as the DMA pump sees it (status V3 RenderDiag). */
+typedef struct _NTASI_AOP_RENDER_DIAG {
+    UCHAR     Present;           /* an ACX stream object exists */
+    UCHAR     Running;           /* between EvtAcxStreamRun and Pause */
+    UCHAR     ClientPacketValid; /* the OS has called SetRenderPacket */
+    UCHAR     EosSeen;
+    ULONG     RunCount;
+    LONG      RunStatus;         /* NTSTATUS of the newest Run */
+    ULONG     PacketCount;
+    ULONG     PacketSize;
+    ULONG     FrameBytes;
+    ULONG     CurrentPacket;     /* advances with playback */
+    ULONG     LastClientPacket;
+    ULONG     SetPacketCalls;
+    ULONG     SetPacketLast;
+    LONG      SetPacketLastStatus;
+    ULONG     LastFetchFrames;   /* frames the newest DMA period took */
+    ULONGLONG FetchCalls;
+    ULONGLONG FramesTransferred; /* the position the OS sees */
+    ULONGLONG UnderrunFrames;    /* played as silence: packet not released */
+    ULONGLONG DmaPeriods;        /* hardware TX periods completed */
+} NTASI_AOP_RENDER_DIAG, *PNTASI_AOP_RENDER_DIAG;
+
+typedef struct _NTASI_AOP_J813_SPK_LANE {
+    LONG  TCoilMdeg;        /* coil, this lane's own thermal bank */
+    LONG  TMagnetMdeg;      /* magnet, own bank */
+    LONG  TGovernMdeg;      /* hottest node of BOTH banks: what protects */
+    LONG  THoldMdeg;        /* hysteresis hold that drives the gain law */
+    LONG  GainCapMdb;       /* ceiling + thermal attenuation; 0x80000000 = muted */
+    LONG  ThermalAttenMdb;  /* this lane's group ramp (0..12000) */
+    LONG  PowerViUw;        /* mean V*I, last sense period, microwatts (signed) */
+    LONG  PowerBoundUw;     /* mean V^2 / R_floor: what the model uses if larger */
+    ULONG VRmsUv;           /* last sense period, DC included */
+    ULONG IRmsUa;
+    LONG  REffMohm;         /* AC mean(V*I)/Irms^2; 0 = not enough current */
+    ULONG ZMohm;            /* AC Vrms/Irms; 0 = not driven */
+    ULONG ExpectedVRmsUv;   /* last consistency window, from the render */
+    ULONG MeasuredVRmsUv;   /* last consistency window, from the sense */
+    UCHAR Dvc;              /* DVC the protection wants now (0xC8 = mute) */
+    UCHAR Role;             /* 0 woofer, 1 tweeter */
+    UCHAR Flags;            /* NTASI_AOP_J813_SPK_FLAG_* */
+    UCHAR Reserved;
+} NTASI_AOP_J813_SPK_LANE, *PNTASI_AOP_J813_SPK_LANE;
 
 typedef struct _NTASI_AOP_T8152_STATUS_REPORT {
     ULONG Version;
@@ -373,7 +430,82 @@ typedef struct _NTASI_AOP_T8152_STATUS_REPORT {
     ULONG     BaseNsTxOwner;
     ULONG     BaseNsRxOwner;
     ULONG     PmgrBaseNsWord;
+
+    /* ---- V2 ---- */
+    ULONG     Board;              /* 0 = J804 (T8152), 1 = J813 (T8142) */
+    ULONG     AmpCount;
+    ULONGLONG AuraMediaCaps;      /* J813: J8MEDCAP x1 (bit 0 audio); high word set = no ack */
+    ULONG     MboxStatus;         /* counted FIFO status / ASC v4 I2A>>16 | A2I&0xffff0000 */
+    ULONG     SetupMboxStatus;
+    ULONG     SetupApState;       /* setup-port AP power (0x20 = on) */
+    ULONG     SetupEpCount;       /* J813: endpoints the setup EPMAP named */
+    ULONG     SetupEpReadyMask;   /* bit k: SetupEps[k] got its rings */
+    UCHAR     SetupEps[16];
+    ULONG     McaRefCount;
+    UCHAR     LeapUp;
+    UCHAR     SpeakerOutputPermitted; /* J813: SpeakerAudible == 1 (authorisation only) */
+    UCHAR     Reserved4[2];
+    ULONG     HandoffExtMagic;
+    ULONG     HandoffDartMappedMask;  /* J813 Aura: bit n = stream n of {0, 1, 8, 11} */
+    ULONG     HandoffDartProtect;
+    ULONG     HandoffDartTcr[4];
+    ULONG     HandoffDartTtbr[4];
+    ULONGLONG HandoffLeapDva;
+    ULONG     StreamDiag[8];
+
+    /* ---- V3: J813 speaker protection (zero on J804) ---- */
+    ULONG     SpkProtModelVersion;   /* NTASI_J813SP_MODEL_VERSION; 0 = absent */
+    ULONG     SpkProtFlags;          /* bit 0 armed, 1 tripped, 2 output active,
+                                        3 stream running, 4 sense fresh,
+                                        5 render permitted, 6 authorised
+                                        (SpeakerAudible == 1), 7 ceiling
+                                        registry value invalid (ignored),
+                                        8 model valid */
+    ULONG     SpkProtMuteReasons;    /* NTASI_J813SP_MUTE_*; 0 = audible */
+    ULONG     SpkProtTripMask;       /* NTASI_J813SP_TRIP_*, latched */
+    ULONG     SpkProtTripSpeaker;    /* lane, 0xFFFFFFFF = none */
+    LONG      SpkProtCeilingMdb;     /* hard ceiling in force (-20000 at most) */
+    LONG      SpkProtCeilingRequestedDb; /* SpeakerMaxGainDb; 0x7FFFFFFF = absent */
+    ULONG     SpkProtSenseAgeMs;     /* since the last sense period; 0xFFFFFFFF never */
+    ULONG     SpkProtStaleLimitMs;
+    ULONG     SpkProtPeriodsSinceStart;
+    ULONGLONG SpkProtSensePeriods;
+    ULONGLONG SpkProtSenseFrames;
+    NTASI_AOP_J813_SPK_LANE SpkProt[4];
+    /* Sense periods discarded because the amps' sense was not yet on/settled. */
+    ULONG     SpkProtDiscardedPeriods;
+    /* The first trip: overall sense period index (discarded included) and
+     * the tripping lane's values in that period (0 when no lane). */
+    ULONG     SpkProtTripPeriod;
+    ULONG     SpkProtTripVRmsUv;
+    ULONG     SpkProtTripIRmsUa;
+    USHORT    SpkProtTripVPeakLsb;     /* max |S16 word| */
+    USHORT    SpkProtTripIPeakLsb;
+    UCHAR     SpkProtSenseLive;        /* amps' V/I sense on and settled-in */
+    UCHAR     SpkProtReserved[3];
+    NTASI_AOP_RENDER_DIAG RenderDiag[2]; /* 0 speakers, 1 headphones (both boards) */
+    /* The tripping lane's last consistency window (render vs sense, Vrms). */
+    ULONG     SpkProtTripExpectedVRmsUv;
+    ULONG     SpkProtTripMeasuredVRmsUv;
+    /* The runtime model (registry SpeakerProtectionModel) and its policy. */
+    ULONG     SpkProtModelStatus;      /* NTASI_J813SP_MODEL_*: 0 ok, 1 absent, 2 size,
+                                          3 magic, 4 format, 5 board, 6 CRC,
+                                          7 out of bounds, 8 full-scale mismatch */
+    ULONG     SpkProtModelDetail;      /* offending byte offset (or lane) */
+    ULONG     SpkProtModelBanks;
+    LONG      SpkProtRampStartMdeg;    /* limiting starts */
+    LONG      SpkProtMuteMdeg;         /* full ramp, then the group mutes */
+    LONG      SpkProtTripMdeg;         /* latched trip */
+    LONG      SpkProtAmbientMdeg;
+    LONG      SpkProtRampAttenMdb;
+    ULONG     SpkProtFullScaleMv;      /* amp full scale from its gain law (peak) */
+    UCHAR     SpkProtModelSha256Prefix[8]; /* of the source data the record names */
 } NTASI_AOP_T8152_STATUS_REPORT, *PNTASI_AOP_T8152_STATUS_REPORT;
+
+#define NTASI_AOP_T8152_STATUS_V1_SIZE \
+    ((ULONG)FIELD_OFFSET(NTASI_AOP_T8152_STATUS_REPORT, Board))
+#define NTASI_AOP_T8152_STATUS_V2_SIZE \
+    ((ULONG)FIELD_OFFSET(NTASI_AOP_T8152_STATUS_REPORT, SpkProtModelVersion))
 
 /* ---- T8152 AOP Sensor Broker payloads (0x804..0x806) -------------------- */
 
