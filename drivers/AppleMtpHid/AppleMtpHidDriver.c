@@ -1344,6 +1344,7 @@ AppleMtpHandleInputReport(
     UCHAR tapReleaseReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
     BOOLEAN submitTapRelease = FALSE;
     BOOLEAN submitConsumer = FALSE;
+    BOOLEAN submitGlobe = FALSE;
     BOOLEAN queueKbl = FALSE;
     APPLE_MTP_STATUS mtpStatus;
     NTSTATUS status;
@@ -1507,6 +1508,9 @@ AppleMtpHandleInputReport(
                     (ULONG)sizeof(fnOut.ConsumerReport);
                 submitConsumer = TRUE;
             }
+            if (fnOut.EmitGlobe) {
+                submitGlobe = TRUE;
+            }
         } else {
             transfer.reportId = report.ReportId;
             transfer.reportBuffer = (PUCHAR)report.WireReport;
@@ -1526,6 +1530,20 @@ AppleMtpHandleInputReport(
         NTSTATUS consStatus =
             VhfReadReportSubmit(endpoint->Vhf, &consumerTransfer);
         if (NT_SUCCESS(consStatus))
+            Context->ReportsSubmitted++;
+        else
+            Context->ReportsDropped++;
+    }
+    if (submitGlobe) {
+        HID_XFER_PACKET globeTransfer;
+        NTSTATUS globeStatus;
+
+        RtlZeroMemory(&globeTransfer, sizeof(globeTransfer));
+        globeTransfer.reportId = APPLE_KBD_FN_REPORT_ID_GLOBE;
+        globeTransfer.reportBuffer = fnOut.GlobeReport;
+        globeTransfer.reportBufferLen = (ULONG)sizeof(fnOut.GlobeReport);
+        globeStatus = VhfReadReportSubmit(endpoint->Vhf, &globeTransfer);
+        if (NT_SUCCESS(globeStatus))
             Context->ReportsSubmitted++;
         else
             Context->ReportsDropped++;
