@@ -6,8 +6,15 @@
 #include <stdint.h>
 
 #define APPLE_BCM_WIFI_VENDOR_ID              0x14e4u
+#define APPLE_BCM4378_WIFI_DEVICE_ID           0x4425u
 #define APPLE_BCM4387_WIFI_DEVICE_ID           0x4433u
 #define APPLE_BCM4388_WIFI_DEVICE_ID           0x4434u
+
+#define APPLE_BCM_WIFI_4378_RAM_BASE            0x00352000u
+#define APPLE_BCM_WIFI_4387_RAM_BASE            0x00740000u
+#define APPLE_BCM_WIFI_4387_RAM_SIZE            0x001f9000u
+#define APPLE_BCM_WIFI_4388_RAM_BASE            0x00200000u
+#define APPLE_BCM_WIFI_4388_RAM_SIZE            0x002e0000u
 
 #define APPLE_BCM_WIFI_SYNTHETIC_BAR0_SIZE      0x00010000u
 #define APPLE_BCM_WIFI_SYNTHETIC_BAR2_SIZE      0x00800000u
@@ -1602,8 +1609,17 @@ int AppleBcmWifiParseWifiOtpPage(const uint8_t *Page, size_t PageSize,
 /* ChipCommon "chipid" register (chip in bits[15:0], revision in
  * bits[19:16]) -> B0/C0 family letter per the documented rev<=3/rev>=4
  * threshold. Returns 1 and fills *RevisionLetter ('B' or 'C') if the chip
- * field matches 0x4388, 0 otherwise. */
+ * field matches 0x4387 or 0x4388, 0 otherwise. */
 int AppleBcmWifiWifiRevisionLetter(uint32_t ChipCommonId, char *RevisionLetter);
+/* Firmware RAM window inside BAR2. 4387 => 0x740000 (brcmfmac chip.c
+ * brcmf_chip_tcm_rambase, and WLANBackplane.SRAM_BASE in
+ * aura/proxyclient/hv/trace_wlan.py); 4388 => 0x200000. Returns 0 for a
+ * chip this driver does not bring up. */
+uint32_t AppleBcmWifiRamBaseForChip(uint32_t ChipCommonId);
+/* Measured SRAM_SIZE prior for the same windows: 4387 => 0x1f9000
+ * (trace_wlan.py WLANBackplane.SRAM_SIZE), 4388 => 0x2e0000 (m1n1
+ * WLANBackplane4388). The live sys_mem walk remains authoritative. */
+uint32_t AppleBcmWifiRamSizePriorForChip(uint32_t ChipCommonId);
 /* Bluetooth OTP (BAR0 +0x415c, 0xe0 bytes) shares the same TLV/SYS_VENDOR
  * layout with chip tag 's' (stepping) and board tag 'V' (vendor). Exposed
  * here only for shared testing of the TLV parser; AppleBcmBluetooth.sys
@@ -1743,6 +1759,7 @@ int AppleBcmWifiManifestVerifyRole(
 #define APPLE_BCM_WIFI_C_SCAN 50u
 #define APPLE_BCM_WIFI_C_DISASSOC 52u
 #define APPLE_BCM_WIFI_C_SET_PM 86u
+#define APPLE_BCM_WIFI_C_GET_RSSI 127u
 #define APPLE_BCM_WIFI_C_SET_SCB_AUTHORIZE 121u
 #define APPLE_BCM_WIFI_C_SET_WSEC 134u
 #define APPLE_BCM_WIFI_C_SET_FAKEFRAG 219u
@@ -1979,6 +1996,7 @@ struct apple_bcm_wifi_connect_options {
     uint8_t join_version;
     uint8_t vendor;
     uint8_t mfp_hint;
+    uint16_t chanspec;
     const uint8_t *ie;
     size_t ie_length;
 };

@@ -344,8 +344,8 @@ enum apple_bcm_wifi_backplane_detail {
     APPLE_BCM_WIFI_BACKPLANE_OK = 0,
     /* The windowed ChipCommon chipid read itself failed. */
     APPLE_BCM_WIFI_BACKPLANE_CHIPID_READ = 1,
-    /* chipid decoded, but it is not a BCM4388. */
-    APPLE_BCM_WIFI_BACKPLANE_CHIPID_NOT_4388 = 2,
+    /* chipid decoded, but it is not a BCM4378, BCM4387 or BCM4388. */
+    APPLE_BCM_WIFI_BACKPLANE_CHIPID_NOT_SUPPORTED = 2,
     /* The ChipCommon eromptr register read failed. */
     APPLE_BCM_WIFI_BACKPLANE_EROMPTR_READ = 3,
     /* eromptr read back as 0 or 0xffffffff. */
@@ -395,8 +395,8 @@ enum apple_bcm_wifi_backplane_detail {
      */
     APPLE_BCM_WIFI_BACKPLANE_WINDOW_OUT_OF_RANGE = 13,
     /*
-     * This chip has no OTP region in brcmf_pcie_read_otp()'s table --
-     * BCM4388 included, which is the expected case on J414s. NOT a failure:
+     * This chip has no OTP region in brcmf_pcie_read_otp()'s table. NOT a
+     * failure:
      * bring-up continues with an empty OTP identity, exactly as brcmfmac
      * continues with devinfo->otp.valid == false.
      */
