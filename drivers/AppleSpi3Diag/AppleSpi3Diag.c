@@ -943,6 +943,17 @@ AppleSpi3DrainInput(
     }
 }
 
+VOID
+AppleSpi3EvtInputPoll(WDFTIMER Timer)
+{
+    WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
+    PAPPLE_SPI3_DIAG_CONTEXT context = AppleSpi3GetContext(device);
+    WdfWaitLockAcquire(context->TransportLock, NULL);
+    if (context->InputEnabled && AppleSpi3IsReady(context))
+        AppleSpi3DrainInput(context);
+    WdfWaitLockRelease(context->TransportLock);
+}
+
 BOOLEAN
 AppleSpi3EvtInterruptIsr(
     WDFINTERRUPT Interrupt,
@@ -1273,6 +1284,7 @@ AppleSpi3EvtDeviceAdd(
     WDF_INTERRUPT_CONFIG interruptConfig;
     WDF_OBJECT_ATTRIBUTES workItemAttributes;
     WDF_WORKITEM_CONFIG workItemConfig;
+    WDF_TIMER_CONFIG timerConfig;
     PAPPLE_SPI3_DIAG_CONTEXT context;
     WDFDEVICE device;
     NTSTATUS status;
@@ -1310,6 +1322,13 @@ AppleSpi3EvtDeviceAdd(
     status = WdfWaitLockCreate(&workItemAttributes, &context->TransportLock);
     if (!NT_SUCCESS(status))
         return status;
+    WDF_TIMER_CONFIG_INIT_PERIODIC(&timerConfig, AppleSpi3EvtInputPoll, 10);
+    timerConfig.AutomaticSerialization = WdfFalse;
+    WDF_OBJECT_ATTRIBUTES_INIT(&workItemAttributes);
+    workItemAttributes.ParentObject = device;
+    workItemAttributes.ExecutionLevel = WdfExecutionLevelPassive;
+    status = WdfTimerCreate(&timerConfig, &workItemAttributes, &context->InputPollTimer);
+    if (!NT_SUCCESS(status)) return status;
     WDF_INTERRUPT_CONFIG_INIT(&interruptConfig, AppleSpi3EvtInterruptIsr,
                               NULL);
     interruptConfig.EvtInterruptEnable = AppleSpi3EvtInterruptEnable;
@@ -1499,6 +1518,7 @@ AppleSpi3EvtD0Exit(
     PAPPLE_SPI3_DIAG_CONTEXT context = AppleSpi3GetContext(Device);
 
     UNREFERENCED_PARAMETER(TargetState);
+    WdfTimerStop(context->InputPollTimer, TRUE);
     context->InputEnabled = FALSE;
     if (context->Board != NULL) {
         (void)AppleGpioMaskInterrupt(&context->NubGpioIo,
@@ -1535,6 +1555,13 @@ AppleSpi3EvtD0EntryPostInterruptsEnabled(
 
     UNREFERENCED_PARAMETER(PreviousState);
     AppleSpiControllerDisableInterrupts(&context->SpiIo);
+    if (context->Board == &AppleSpi3BoardProfiles[0]) {
+        context->SpiIo.ResetCompletion = NULL;
+        context->SpiIo.WaitForCompletion = NULL;
+        WdfTimerStart(context->InputPollTimer, WDF_REL_TIMEOUT_IN_MS(10));
+        SPI3_LOG(DPFLTR_INFO_LEVEL, "%s", "stage=T6000 input polling fallback\n");
+        return STATUS_SUCCESS;
+    }
     KeClearEvent(&context->SpiCompletion);
     context->SpiIo.ResetCompletion = AppleSpi3ResetSpiCompletion;
     context->SpiIo.WaitForCompletion = AppleSpi3WaitForSpiCompletion;
