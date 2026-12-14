@@ -635,6 +635,16 @@ enum apple_bcm_wifi_backplane_detail {
      * is the shipped default. Seeing it is the driver working, not failing.
      */
     APPLE_BCM_WIFI_BACKPLANE_TCM_DECODE_UNPROVEN = 37,
+    /*
+     * ARM CR4 parts (BCM4387): RAM is the CR4's own TCM, sized from its CAP
+     * and BANKINFO registers (brcmf_chip_tcm_ramsize). 38: CAP reads no
+     * banks or all-ones. 39: a BANKINFO read was all-ones. 40: after the
+     * passive reset the CR4 is not out of reset with CLK|CPUHALT, so its TCM
+     * is not known to decode.
+     */
+    APPLE_BCM_WIFI_BACKPLANE_CR4_CAP_INVALID = 38,
+    APPLE_BCM_WIFI_BACKPLANE_CR4_BANK_INVALID = 39,
+    APPLE_BCM_WIFI_BACKPLANE_CR4_NOT_HALTED = 40,
 };
 
 /*

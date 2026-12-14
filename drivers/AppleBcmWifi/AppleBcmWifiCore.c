@@ -1380,6 +1380,28 @@ AppleBcmWifiSysMemBankSize(uint32_t BankInfo)
            APPLE_BCM_WIFI_SOCRAM_BANKINFO_SZBASE;
 }
 
+uint32_t
+AppleBcmWifiCr4BankCount(uint32_t Cap)
+{
+    if (Cap == 0xffffffffu)
+        return 0u;
+    return (Cap & APPLE_BCM_WIFI_ARMCR4_TCBANB_MASK) +
+           ((Cap & APPLE_BCM_WIFI_ARMCR4_TCBBNB_MASK) >>
+            APPLE_BCM_WIFI_ARMCR4_TCBBNB_SHIFT);
+}
+
+uint32_t
+AppleBcmWifiCr4BankSize(uint32_t BankInfo)
+{
+    uint32_t block = APPLE_BCM_WIFI_ARMCR4_BSZ_MULT;
+
+    if (BankInfo == 0xffffffffu)
+        return 0u;
+    if ((BankInfo & APPLE_BCM_WIFI_ARMCR4_BLK_1K) != 0u)
+        block >>= 3;
+    return ((BankInfo & APPLE_BCM_WIFI_ARMCR4_BSZ_MASK) + 1u) * block;
+}
+
 int
 AppleBcmWifiDecodeSysMemGeometry(uint32_t CoreInfo, uint32_t CoreRevision,
                                  struct apple_bcm_wifi_sysmem_geometry *Geometry)

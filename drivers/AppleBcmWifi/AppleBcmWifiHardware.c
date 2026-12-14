@@ -2956,6 +2956,117 @@ AppleBcmWifiHwRecordEromRegions(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     }
 }
 
+/*
+ * ARM CR4 parts (BCM4387): the firmware RAM is the CR4's TCM, and
+ * brcmf_chip_get_raminfo() sizes it from the CR4 itself (chip.c
+ * brcmf_chip_tcm_ramsize) before ever looking for a sys_mem core. A
+ * BANKIDX write is the only store, and it selects which bank BANKINFO shows.
+ */
+static BOOLEAN
+AppleBcmWifiHwRamIsCr4Tcm(const APPLE_BCM_WIFI_HARDWARE *Hw)
+{
+    return !Hw->ArmIsCa7 && !Hw->SysMemPresent;
+}
+
+static NTSTATUS
+AppleBcmWifiDeriveCr4RamSize(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                             const struct apple_bcm_wifi_core_info *Cr4,
+                             uint32_t *RamSize,
+                             enum apple_bcm_wifi_backplane_detail *Detail)
+{
+    ULONG cap = 0;
+    ULONG info = 0;
+    uint32_t banks;
+    uint32_t idx;
+    uint32_t total = 0;
+    NTSTATUS status;
+
+    *RamSize = 0;
+    *Detail = APPLE_BCM_WIFI_BACKPLANE_OK;
+    status = AppleBcmWifiBackplaneRead32(
+        Context, Cr4->base_address + APPLE_BCM_WIFI_ARMCR4_CAP, &cap);
+    if (!NT_SUCCESS(status))
+        return status;
+    banks = AppleBcmWifiCr4BankCount((uint32_t)cap);
+    if (banks == 0u) {
+        HW_LOG(DPFLTR_ERROR_LEVEL,
+               "ARM CR4 at 0x%08lx: CAP 0x%08lx names no TCM banks\n",
+               (ULONG)Cr4->base_address, cap);
+        *Detail = APPLE_BCM_WIFI_BACKPLANE_CR4_CAP_INVALID;
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    for (idx = 0; idx < banks; idx++) {
+        uint32_t size;
+
+        status = AppleBcmWifiBackplaneWrite32(
+            Context, Cr4->base_address + APPLE_BCM_WIFI_ARMCR4_BANKIDX, idx);
+        if (!NT_SUCCESS(status))
+            return status;
+        status = AppleBcmWifiBackplaneRead32(
+            Context, Cr4->base_address + APPLE_BCM_WIFI_ARMCR4_BANKINFO, &info);
+        if (!NT_SUCCESS(status))
+            return status;
+        size = AppleBcmWifiCr4BankSize((uint32_t)info);
+        if (size == 0u) {
+            *Detail = APPLE_BCM_WIFI_BACKPLANE_CR4_BANK_INVALID;
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        total += size;
+    }
+    HW_LOG(DPFLTR_INFO_LEVEL,
+           "ARM CR4 TCM: CAP 0x%08lx, %lu banks, 0x%lx bytes\n", cap,
+           (ULONG)banks, (ULONG)total);
+    *RamSize = total;
+    return STATUS_SUCCESS;
+}
+
+/*
+ * After the passive reset the CR4 must be out of reset, clocked and halted
+ * (brcmf_chip_disable_arm -> resetcore(..., CPUHALT, CPUHALT)): that is the
+ * state brcmfmac copies firmware into TCM in. Read-only.
+ */
+static NTSTATUS
+AppleBcmWifiHwCheckCr4Halted(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+    ULONG ioctl = 0;
+    ULONG resetCtl = 0;
+    NTSTATUS status;
+
+    status = AppleBcmWifiReadCoreState(Context, hw->ArmCore.wrapper_address,
+                                       &ioctl, &resetCtl);
+    if (!NT_SUCCESS(status))
+        return status;
+    if ((resetCtl & APPLE_BCM_WIFI_AI_RESET) != 0u ||
+        (ioctl & (APPLE_BCM_WIFI_AI_IOCTL_CLK |
+                  APPLE_BCM_WIFI_ARMCR4_IOCTL_CPUHALT)) !=
+            (APPLE_BCM_WIFI_AI_IOCTL_CLK |
+             APPLE_BCM_WIFI_ARMCR4_IOCTL_CPUHALT)) {
+        HW_LOG(DPFLTR_ERROR_LEVEL,
+               "ARM CR4 not halted-and-clocked after the passive reset "
+               "(IOCTL 0x%08lx RESET_CTL 0x%08lx); TCM may not decode\n",
+               ioctl, resetCtl);
+        AppleBcmWifiSetBackplaneDetail(
+            Context, APPLE_BCM_WIFI_BACKPLANE_CR4_NOT_HALTED);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+AppleBcmWifiHwDeriveRamSize(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                            uint32_t *RamSize,
+                            enum apple_bcm_wifi_backplane_detail *Detail)
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+
+    if (AppleBcmWifiHwRamIsCr4Tcm(hw))
+        return AppleBcmWifiDeriveCr4RamSize(Context, &hw->ArmCore, RamSize,
+                                            Detail);
+    return AppleBcmWifiDeriveSysMemRamSize(Context, &hw->SysMem, RamSize,
+                                           Detail);
+}
+
 NTSTATUS
 AppleBcmWifiHwIdentify(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 {
@@ -3351,7 +3462,7 @@ AppleBcmWifiHwIdentify(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
      */
     hw->TcmDecodeProven = FALSE;
 
-    if (!hw->SysMemPresent) {
+    if (!hw->SysMemPresent && hw->ArmIsCa7) {
         AppleBcmWifiSetBackplaneDetail(Context,
                                        APPLE_BCM_WIFI_BACKPLANE_NO_SYS_MEM);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -3369,8 +3480,8 @@ AppleBcmWifiHwIdentify(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
         enum apple_bcm_wifi_backplane_detail sysMemDetail =
             APPLE_BCM_WIFI_BACKPLANE_OK;
 
-        status = AppleBcmWifiDeriveSysMemRamSize(
-            Context, &hw->SysMem, &hw->RamSizeDerived, &sysMemDetail);
+        status = AppleBcmWifiHwDeriveRamSize(
+            Context, &hw->RamSizeDerived, &sysMemDetail);
         if (sysMemDetail != APPLE_BCM_WIFI_BACKPLANE_OK)
             AppleBcmWifiSetBackplaneDetail(Context, sysMemDetail);
         if (!NT_SUCCESS(status)) {
@@ -3410,7 +3521,8 @@ AppleBcmWifiHwIdentify(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     }
     hw->RamSize = hw->RamSizeDerived;
 
-    if (hw->RamSize != APPLE_BCM_WIFI_4388_RAM_SIZE) {
+    if (!AppleBcmWifiHwRamIsCr4Tcm(hw) &&
+        hw->RamSize != APPLE_BCM_WIFI_4388_RAM_SIZE) {
         /*
          * Not fatal, and deliberately not "trust the constant": the register
          * read is the measurement and the constant is the prior. Saying so
@@ -4000,6 +4112,11 @@ AppleBcmWifiHwRearmSysMemDecoderForD0(
     hw->TcmWindowProven = FALSE;
     hw->TcmDecodeProven = FALSE;
 
+    /* CR4 TCM has no separate decoder: the passive reset is the re-arm. */
+    if (AppleBcmWifiHwRamIsCr4Tcm(hw)) {
+        status = AppleBcmWifiHwCheckCr4Halted(Context);
+        goto done;
+    }
     if (!hw->SysMemPresent) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto done;
@@ -4506,8 +4623,7 @@ AppleBcmWifiHwRefreshRamInfoAfterReset(
 
     hw->TcmWindowProven = FALSE;
     hw->TcmDecodeProven = FALSE;
-    status = AppleBcmWifiDeriveSysMemRamSize(
-        Context, &hw->SysMem, &refreshedSize, &detail);
+    status = AppleBcmWifiHwDeriveRamSize(Context, &refreshedSize, &detail);
     if (detail != APPLE_BCM_WIFI_BACKPLANE_OK)
         AppleBcmWifiSetBackplaneDetail(Context, detail);
     if (!NT_SUCCESS(status))
