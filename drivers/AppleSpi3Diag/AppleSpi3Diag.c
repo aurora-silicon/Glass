@@ -10,6 +10,7 @@
  */
 
 #include "AppleSpi3Diag.h"
+#include "../../include/AppleJ313SharedResources.h"
 
 #define APPLE_MMIO_LENGTH   0x4000U
 
@@ -1262,6 +1263,23 @@ DriverEntry(
                            &config, WDF_NO_HANDLE);
 }
 
+/* Match MacBookAirMid2020Pkg DSDT.asl SPI3._CRS, sharing only AP GPIO. */
+static const APPLE_J313_RANGE SpiRanges[] = {
+    { 0, 0x23510C000ULL, 0x4000U, FALSE },
+    { 1, APPLE_J313_GPIO_BASE, 0x4000U, TRUE },
+    { 2, 0x23D1F0000ULL, 0x4000U, FALSE },
+};
+
+static EVT_WDF_DEVICE_FILTER_RESOURCE_REQUIREMENTS AppleSpiFilterRequirements;
+
+static NTSTATUS
+AppleSpiFilterRequirements(WDFDEVICE Device, WDFIORESREQLIST Requirements)
+{
+    UNREFERENCED_PARAMETER(Device);
+    AppleJ313ShareResources(Requirements, SpiRanges, RTL_NUMBER_OF(SpiRanges));
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 AppleSpi3EvtDeviceAdd(
     WDFDRIVER Driver,
@@ -1270,6 +1288,7 @@ AppleSpi3EvtDeviceAdd(
 {
     WDF_OBJECT_ATTRIBUTES attributes;
     WDF_PNPPOWER_EVENT_CALLBACKS callbacks;
+    WDF_FDO_EVENT_CALLBACKS fdo;
     WDF_INTERRUPT_CONFIG interruptConfig;
     WDF_OBJECT_ATTRIBUTES workItemAttributes;
     WDF_WORKITEM_CONFIG workItemConfig;
@@ -1287,6 +1306,9 @@ AppleSpi3EvtDeviceAdd(
         AppleSpi3EvtD0EntryPostInterruptsEnabled;
     callbacks.EvtDeviceD0Exit = AppleSpi3EvtD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &callbacks);
+    WDF_FDO_EVENT_CALLBACKS_INIT(&fdo);
+    fdo.EvtDeviceFilterAddResourceRequirements = AppleSpiFilterRequirements;
+    WdfFdoInitSetEventCallbacks(DeviceInit, &fdo);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes,
                                              APPLE_SPI3_DIAG_CONTEXT);
     status = WdfDeviceCreate(&DeviceInit, &attributes, &device);
