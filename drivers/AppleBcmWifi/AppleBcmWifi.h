@@ -243,10 +243,13 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
      * 512 to 32 in the BT record).
      */
     WDFTIMER PollTimer;
+    PEX_TIMER HighResPollTimer;
+    WDFWORKITEM PollWorkItem;
     ULONG PollIntervalMs;
     ULONG PollIdleIntervalMs;
     BOOLEAN PollTimerBackedOff;
     BOOLEAN PollStopping;
+    volatile LONG PollIdleStreak;
     volatile LONG PollTicks;
     LONG PollLastInterruptsClaimed;
 
@@ -381,6 +384,7 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     volatile LONG RxIndicated;
     volatile LONG TxSubmitted;
     volatile LONG TxDropped;
+    volatile LONG TxFlowRecreatePending;
     volatile LONG RxDot11Sequence;
     KSPIN_LOCK RxStageLock;
 
@@ -506,9 +510,9 @@ EVT_WDF_DRIVER_DEVICE_ADD AppleBcmWifiEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE AppleBcmWifiEvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE AppleBcmWifiEvtReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY AppleBcmWifiEvtD0Entry;
+EVT_WDF_DEVICE_D0_EXIT AppleBcmWifiEvtD0Exit;
 EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED
     AppleBcmWifiEvtD0EntryPostInterruptsEnabled;
-EVT_WDF_DEVICE_D0_EXIT AppleBcmWifiEvtD0Exit;
 EVT_WIFI_DEVICE_SEND_COMMAND AppleBcmWifiEvtSendCommand;
 EVT_WIFI_DEVICE_CREATE_ADAPTER AppleBcmWifiEvtCreateAdapter;
 EVT_NET_ADAPTER_CREATE_TXQUEUE AppleBcmWifiEvtCreateTxQueue;

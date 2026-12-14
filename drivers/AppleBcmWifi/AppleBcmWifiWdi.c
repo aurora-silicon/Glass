@@ -541,10 +541,64 @@ WdiBuildScanRequest(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         Request->ssid_count++;
     }
 
-    /* Channel list left empty on purpose: zero means "firmware default", i.e.
-     * every channel the regulatory domain allows. WDI's BandChannelList is
-     * optional and the driver has no reason to narrow a host-requested scan. */
     Request->channel_count = 0;
+    if (Parsed->Optional.BandChannelList_IsPresent &&
+        Parsed->BandChannelList.pElements != NULL) {
+        UINT32 bIdx;
+        for (bIdx = 0; bIdx < Parsed->BandChannelList.ElementCount &&
+                       Request->channel_count < APPLE_BCM_WIFI_SCAN_MAX_CHANNELS;
+             bIdx++) {
+            const WDI_SCAN_BAND_CHANNEL_LIST_CONTAINER *bc =
+                &Parsed->BandChannelList.pElements[bIdx];
+            uint32_t bandGhz = 0;
+            UINT32 cIdx;
+
+            if (bc->BandID == WDI_BAND_ID_2400)
+                bandGhz = 2u;
+            else if (bc->BandID == WDI_BAND_ID_5000)
+                bandGhz = 5u;
+            else
+                continue;
+
+            if (bc->ChannelList.pElements == NULL)
+                continue;
+            for (cIdx = 0; cIdx < bc->ChannelList.ElementCount &&
+                           Request->channel_count < APPLE_BCM_WIFI_SCAN_MAX_CHANNELS;
+                 cIdx++) {
+                uint16_t chspec = AppleBcmWifiChanspecFromChannel(
+                    (uint32_t)bc->ChannelList.pElements[cIdx], bandGhz);
+                if (chspec != 0u)
+                    Request->channels[Request->channel_count++] = chspec;
+            }
+        }
+    }
+    if (Request->channel_count == 0u) {
+        uint32_t c2g = Context->StartTelemetry.chanspec_2g;
+        uint32_t c5g = Context->StartTelemetry.chanspec_5g;
+        uint32_t ci;
+
+        if (c2g > RTL_NUMBER_OF(Context->BandChannels[0]))
+            c2g = RTL_NUMBER_OF(Context->BandChannels[0]);
+        if (c5g > RTL_NUMBER_OF(Context->BandChannels[1]))
+            c5g = RTL_NUMBER_OF(Context->BandChannels[1]);
+
+        for (ci = 0;
+             ci < c5g && Request->channel_count < APPLE_BCM_WIFI_SCAN_MAX_CHANNELS;
+             ci++) {
+            uint16_t chspec = AppleBcmWifiChanspecFromChannel(
+                (uint32_t)Context->BandChannels[1][ci].ChannelNumber, 5u);
+            if (chspec != 0u)
+                Request->channels[Request->channel_count++] = chspec;
+        }
+        for (ci = 0;
+             ci < c2g && Request->channel_count < APPLE_BCM_WIFI_SCAN_MAX_CHANNELS;
+             ci++) {
+            uint16_t chspec = AppleBcmWifiChanspecFromChannel(
+                (uint32_t)Context->BandChannels[0][ci].ChannelNumber, 2u);
+            if (chspec != 0u)
+                Request->channels[Request->channel_count++] = chspec;
+        }
+    }
 }
 
 /*
@@ -596,6 +650,16 @@ WdiScanSubmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      * 0.73 builder): "scan_ver" answered 2 on modern Apple firmware, and a
      * v1 body sent to a v2 firmware is a scan that never starts.
      */
+    if (!Context->LinkUp) {
+        UCHAR mpcReq[8];
+        RtlZeroMemory(mpcReq, sizeof(mpcReq));
+        mpcReq[0] = 'm';
+        mpcReq[1] = 'p';
+        mpcReq[2] = 'c';
+        (VOID)AppleBcmWifiHwIoctl(Context, APPLE_BCM_WIFI_C_SET_VAR, mpcReq,
+                                  (uint16_t)sizeof(mpcReq), NULL, 0, NULL);
+    }
+
     RtlCopyMemory(payload, escanIovarName, sizeof(escanIovarName));
     length = AppleBcmWifiBuildEscanRequestVersioned(
         Request, scanVersion, payload + sizeof(escanIovarName),
@@ -612,12 +676,38 @@ WdiScanSubmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 
     status = AppleBcmWifiHwIoctl(Context, APPLE_BCM_WIFI_C_SET_VAR, payload,
                                  (uint16_t)length, NULL, 0, NULL);
+    if (!NT_SUCCESS(status) && scanVersion == APPLE_BCM_WIFI_ESCAN_VERSION) {
+        size_t v2Length;
+        RtlCopyMemory(payload, escanIovarName, sizeof(escanIovarName));
+        v2Length = AppleBcmWifiBuildEscanRequestVersioned(
+            Request, APPLE_BCM_WIFI_ESCAN_VERSION_V2,
+            payload + sizeof(escanIovarName),
+            APPLE_BCM_WIFI_WDI_ESCAN_BUFFER - sizeof(escanIovarName));
+        if (v2Length != 0) {
+            NTSTATUS v2Status = AppleBcmWifiHwIoctl(
+                Context, APPLE_BCM_WIFI_C_SET_VAR, payload,
+                (uint16_t)(sizeof(escanIovarName) + v2Length), NULL, 0, NULL);
+            if (NT_SUCCESS(v2Status)) {
+                status = v2Status;
+                scanVersion = APPLE_BCM_WIFI_ESCAN_VERSION_V2;
+                Context->Hardware.ScanVersion = APPLE_BCM_WIFI_ESCAN_VERSION_V2;
+                Context->StartTelemetry.proto_scan_version =
+                    APPLE_BCM_WIFI_ESCAN_VERSION_V2;
+            }
+        }
+    }
+    Context->StartTelemetry.last_iovar_command =
+        (scanVersion & 0xffffu) |
+        (((uint32_t)Context->Hardware.IoctlStatus & 0xffffu) << 16);
+    Context->StartTelemetry.last_iovar_status = (int32_t)status;
+    (VOID)InterlockedExchange(&Context->WdiTraceDirty, 1);
+
     ExFreePool(payload);
     if (!NT_SUCCESS(status)) {
         WDI_LOG(DPFLTR_ERROR_LEVEL,
-                "escan iovar failed 0x%08lx; firmware never started the scan, "
-                "so the scan-complete indication will report failure\n",
-                status);
+                "escan iovar failed 0x%08lx (fw=0x%08lx, scanVer=%lu); "
+                "firmware never started the scan\n",
+                status, (ULONG)Context->Hardware.IoctlStatus, scanVersion);
     }
     return status;
 }
@@ -899,6 +989,9 @@ AppleBcmWifiWdiCompleteScan(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                                 task.PortId, task.TransactionId,
                                 Success ? NDIS_STATUS_SUCCESS
                                         : NDIS_STATUS_FAILURE);
+    if (Context->LinkUp &&
+        (Context->ChipCommonId & 0xffffu) == APPLE_BCM_WIFI_CHIP_ID_4387)
+        (VOID)InterlockedExchange(&Context->TxFlowRecreatePending, 1);
 
     /* If country is not explicitly pinned via WifiCountry and the radio is
      * disconnected/idle, adopt an 802.11d consensus country from the completed
@@ -1038,10 +1131,40 @@ WdiSendLinkStateChangeBase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, UINT16 PortId
      * value. 55..99 keeps the UI signal band "good"; consecutive nonce values
      * always differ (by 1, or 99->55 at the wrap).
      */
-    linkChange.LinkStateChangeParameters.LinkQuality =
-        (UINT8)(55u + (wdi->LinkStateSpeedNonce % 45u));
-    /* Advance the shared nonce ONCE, after both speed and quality are read, so
-     * each send is distinct from the last on BOTH gated fields. */
+    {
+        int32_t rssiDbm = -45;
+        UINT8 quality;
+
+        if (!Context->SyntheticDevice && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            UCHAR scbVal[12];
+            uint16_t got = 0;
+            NTSTATUS rssiStatus;
+
+            RtlZeroMemory(scbVal, sizeof(scbVal));
+            RtlCopyMemory(scbVal + 4, wdi->ConnectBssid, 6);
+            rssiStatus = AppleBcmWifiHwIoctl(
+                Context, APPLE_BCM_WIFI_C_GET_RSSI, scbVal,
+                (uint16_t)sizeof(scbVal), scbVal, (uint16_t)sizeof(scbVal),
+                &got);
+            if (NT_SUCCESS(rssiStatus) && got >= 4u) {
+                int32_t measured =
+                    (int32_t)((uint32_t)scbVal[0] |
+                              ((uint32_t)scbVal[1] << 8) |
+                              ((uint32_t)scbVal[2] << 16) |
+                              ((uint32_t)scbVal[3] << 24));
+                if (measured < 0 && measured > -120)
+                    rssiDbm = measured;
+            }
+        }
+        quality = (UINT8)WdiRssiToLinkQuality(rssiDbm);
+        if (wdi->HasLastLinkQuality && quality == wdi->LastLinkQuality)
+            quality = (quality >= 99u) ? (UINT8)(quality - 1u)
+                                       : (UINT8)(quality + 1u);
+        wdi->LastLinkQuality = quality;
+        wdi->HasLastLinkQuality = 1u;
+        linkChange.LinkStateChangeParameters.LinkQuality = quality;
+        linkInfo.RSSI = rssiDbm;
+    }
     wdi->LinkStateSpeedNonce++;
     /*
      * The per-link element is NOT optional: the 2.0 model marks
@@ -1074,7 +1197,6 @@ WdiSendLinkStateChangeBase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, UINT16 PortId
         linkInfo.BandId = WDI_BAND_ID_2400;
         linkInfo.Bandwidth = 20;
     }
-    linkInfo.RSSI = -55;
     linkInfo.TxMCS = 7;
     linkInfo.RxMCS = 7;
     Context->StartTelemetry.link_info_channel = wdi->ConnectChannelNumber;
@@ -2398,6 +2520,27 @@ AppleBcmWifiWdiEvtWorkItem(WDFWORKITEM WorkItem)
          */
         size_t index;
 
+        {
+            BOOLEAN scanActive;
+            KIRQL irql;
+
+            KeAcquireSpinLock(&context->WdiLock, &irql);
+            scanActive =
+                (BOOLEAN)(context->Wdi.ScanTask.MessageId == WDI_TASK_SCAN);
+            KeReleaseSpinLock(&context->WdiLock, irql);
+            if (scanActive) {
+                UCHAR abortBuf[APPLE_BCM_WIFI_SCAN_ABORT_V2_BYTES];
+                size_t abortLen = AppleBcmWifiBuildScanAbort(
+                    WdiScanVersion(context), abortBuf, sizeof(abortBuf));
+
+                if (abortLen != 0u) {
+                    (VOID)AppleBcmWifiHwIoctl(context, APPLE_BCM_WIFI_C_SCAN,
+                                              abortBuf, (uint16_t)abortLen,
+                                              NULL, 0, NULL);
+                }
+            }
+        }
+
         status = STATUS_SUCCESS;
         for (index = 0; index < work->OpCount; index++) {
             status = AppleBcmWifiHwIoctl(context, work->Ops[index].command,
@@ -3269,6 +3412,15 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
          */
         options.mfp_hint =
             parsed.ConnectParameters.ConnectionSettings.MFPEnabled ? 1u : 0u;
+        if (wdi->ConnectBandId != 0u && wdi->ConnectChannelNumber != 0u) {
+            uint32_t bandGhz =
+                (wdi->ConnectBandId == (uint32_t)WDI_BAND_ID_2400)
+                    ? 2u
+                    : ((wdi->ConnectBandId == (uint32_t)WDI_BAND_ID_6000) ? 6u
+                                                                          : 5u);
+            options.chanspec = AppleBcmWifiChanspecFromChannel(
+                wdi->ConnectChannelNumber, bandGhz);
+        }
         mfp = AppleBcmWifiDeriveMfpFromIe(ie, ieLength);
         /* Capture what the RSNE ITSELF negotiated BEFORE the MFPEnabled hint can
          * raise it (0.139.0.0). The association result reports BIP only when
@@ -3404,10 +3556,9 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
  * in-flight EAPOL frame has been TX-completed. The reason is concrete -- if
  * the PTK is installed before EAPOL M4 has actually left the chip, M4 goes
  * out encrypted with a key the AP has not installed yet and the handshake
- * fails. This driver does not yet track pending EAPOL TX, so it CANNOT
- * reproduce that barrier; the risk is recorded here and in the .inx rather
- * than papered over, and it is the first thing to add if the handshake is
- * seen to fail at M4.
+ * fails. The key work item reproduces that barrier with
+ * AppleBcmWifiHwWaitPendingEapolTx(): it waits up to 950 ms for the TX status
+ * of every EAPOL frame still in the flow ring.
  *
  * The port is authorized only after every key in the request has been
  * accepted, which is the WiFiCx contract: association happens first with the
@@ -4019,6 +4170,7 @@ WdiHandleSetRadioState(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     WDI_SET_RADIO_STATE_PARAMETERS parsed;
     TLV_CONTEXT tlv;
     NDIS_STATUS ndisStatus;
+    BOOLEAN softwareRadioOn;
 
     RtlZeroMemory(&parsed, sizeof(parsed));
     WdiMakeTlvContext(Context, &tlv);
@@ -4033,8 +4185,9 @@ WdiHandleSetRadioState(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         return;
     }
 
+    softwareRadioOn = parsed.SoftwareRadioState ? TRUE : FALSE;
     WDI_LOG(DPFLTR_INFO_LEVEL, "software radio state set to %u\n",
-            (UINT)parsed.SoftwareRadioState);
+            (UINT)softwareRadioOn);
     CleanupParsedWdiTaskSetRadioState(&parsed);
 
     WdiCompleteHeaderOnly(Context, Request, Buffer, OutputLength, PortId,
@@ -4043,10 +4196,32 @@ WdiHandleSetRadioState(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      * Header-only, carrying the M1 transaction id (see the note above). */
     (VOID)WdiIndicateHeaderOnly(Context, WDI_INDICATION_SET_RADIO_STATE_COMPLETE,
                                 PortId, TransactionId, NDIS_STATUS_SUCCESS);
-    /* The unsolicited radio-status update reflects the new software state. */
-    (VOID)WdiIndicateHeaderOnly(Context, WDI_INDICATION_RADIO_STATUS, PortId,
-                                WDI_TRANSACTION_ID_UNSOLICIT,
-                                NDIS_STATUS_SUCCESS);
+    /* The unsolicited radio-status update must carry WDI_TLV_RADIO_STATE with
+     * HardwareState=TRUE and the new SoftwareState; a header-only indication
+     * fails TLV parsing and causes Windows to grey out the Wi-Fi toggle. */
+    {
+        WDI_INDICATION_RADIO_STATUS_PARAMETERS radioStatus;
+        UINT8 *generated = NULL;
+        ULONG generatedLength = 0;
+
+        RtlZeroMemory(&radioStatus, sizeof(radioStatus));
+        radioStatus.RadioState.HardwareState = TRUE;
+        radioStatus.RadioState.SoftwareState = softwareRadioOn;
+        ndisStatus = GenerateWdiIndicationRadioStatusFromIhv(
+            &radioStatus, (ULONG)sizeof(WDI_MESSAGE_HEADER), &tlv,
+            &generatedLength, &generated);
+        if (ndisStatus == NDIS_STATUS_SUCCESS) {
+            (VOID)WdiIndicateGenerated(Context, WDI_INDICATION_RADIO_STATUS,
+                                       WDI_PORT_ID_ADAPTER,
+                                       WDI_TRANSACTION_ID_UNSOLICIT,
+                                       NDIS_STATUS_SUCCESS, generated,
+                                       generatedLength);
+            FreeGenerated(generated);
+        } else {
+            WdiRecordRefusal(Context, WDI_INDICATION_RADIO_STATUS,
+                             APPLE_BCM_WIFI_WDI_TLV_GENERATE_FAILED);
+        }
+    }
 }
 
 /* ==========================================================================

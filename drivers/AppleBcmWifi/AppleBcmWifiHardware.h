@@ -4,7 +4,7 @@
 
 /*
  * ============================================================================
- * BCM4388 physical bring-up over PCIe: chip identity, reset, firmware
+ * BCM4378/BCM4387/BCM4388 physical bring-up over PCIe: chip identity, reset, firmware
  * download, msgbuf ring construction, mailbox/doorbell, interrupts.
  * ============================================================================
  *
@@ -160,6 +160,22 @@
 #define APPLE_BCM_WIFI_D11_IOCTL_PHYRESET 0x0008u
 
 /*
+ * [4378] ARM CR4 (0x83e) integrated TCM sizing registers, matching Linux
+ * brcmfmac/chip.c (brcmf_chip_tcm_ramsize).
+ */
+#define APPLE_BCM_WIFI_ARMCR4_CAP 0x04u
+#define APPLE_BCM_WIFI_ARMCR4_BANKIDX 0x40u
+#define APPLE_BCM_WIFI_ARMCR4_BANKINFO 0x44u
+#define APPLE_BCM_WIFI_ARMCR4_TCBANB_MASK 0x0fu
+#define APPLE_BCM_WIFI_ARMCR4_TCBANB_SHIFT 0u
+#define APPLE_BCM_WIFI_ARMCR4_TCBBNB_MASK 0xf0u
+#define APPLE_BCM_WIFI_ARMCR4_TCBBNB_SHIFT 4u
+#define APPLE_BCM_WIFI_ARMCR4_BSZ_MASK 0x7fu
+#define APPLE_BCM_WIFI_ARMCR4_BLK_1K_MASK 0x200u
+#define APPLE_BCM_WIFI_ARMCR4_BSZ_MULT 8192u
+#define APPLE_BCM_WIFI_ARMCR4_BSZ_MULT_1K 1024u
+
+/*
  * [ARCH] Config-space register 0x80 windows a 4 KiB backplane page across
  * BAR0's first 4 KiB: BRCMF_PCIE_BAR0_WINDOW == 0x80 (pcie.c:122), applied by
  * brcmf_pcie_buscore_prep_addr() as `window = addr & ~0xfff; offset = addr &
@@ -227,6 +243,8 @@
 /*
  * [4388] Firmware RAM window inside BAR2 (the TCM aperture).
  *   SRAM_BASE = 0x200000, SRAM_SIZE = 0x2e0000
+ * [4387] SRAM_BASE = 0x740000 (brcmfmac chip.c brcmf_chip_tcm_rambase),
+ *   SRAM_SIZE = 0x1f9000 (aura/proxyclient/hv/trace_wlan.py WLANBackplane).
  * from m1n1's WLANBackplane4388 (trace_wlan.py:459-460), i.e. observed on
  * this exact part. For contrast, brcmfmac's table gives 4387 => 0x740000 and
  * 4378 => 0x352000 (chip.c:745-748), so 4388 is NOT simply 4387's value and
@@ -237,8 +255,6 @@
  * firmware if the window does not fit -- the constant is a starting point,
  * the checks are what make it safe.
  */
-#define APPLE_BCM_WIFI_4388_RAM_BASE 0x200000u
-#define APPLE_BCM_WIFI_4388_RAM_SIZE 0x2e0000u
 
 /* ==========================================================================
  * PCIe2 core registers
@@ -1128,6 +1144,7 @@ _Static_assert(sizeof(APPLE_BCM_WIFI_D2H_MAILBOX_DATA_MSG) == 24u,
 #define APPLE_BCM_WIFI_RX_BUFFER_COUNT 1024u
 #define APPLE_BCM_WIFI_TX_BUFFER_SIZE 2048u
 #define APPLE_BCM_WIFI_TX_BUFFER_COUNT 512u
+#define APPLE_BCM_WIFI_TX_STATUS_LOST_100NS (2ull * 10000000ull)
 #define APPLE_BCM_WIFI_IOCTL_BUFFER_SIZE 4096u
 #define APPLE_BCM_WIFI_EVENT_BUFFER_SIZE 2048u
 #define APPLE_BCM_WIFI_EVENT_BUFFER_COUNT 8u
@@ -1393,6 +1410,7 @@ typedef struct _APPLE_BCM_WIFI_HARDWARE {
     APPLE_BCM_WIFI_RING CommonRings[APPLE_BCM_WIFI_COMMON_RING_COUNT];
     APPLE_BCM_WIFI_RING TxFlowRing;
     BOOLEAN TxFlowRingLive;
+    BOOLEAN TxFlowRingDeleteDone;
     uint16_t TxFlowRingId;
     APPLE_BCM_WIFI_RING TxUnicastFlowRing;
     volatile BOOLEAN TxUnicastFlowRingLive;
@@ -1456,6 +1474,10 @@ typedef struct _APPLE_BCM_WIFI_HARDWARE {
     ULONG TxNextBuffer;
     uint8_t TxBufferIsDhcp[APPLE_BCM_WIFI_TX_BUFFER_COUNT];
     volatile LONG TxBufferIsEapol[APPLE_BCM_WIFI_TX_BUFFER_COUNT];
+    volatile uint8_t TxBufferInFlight[APPLE_BCM_WIFI_TX_BUFFER_COUNT];
+    ULONGLONG TxBufferSubmitTime[APPLE_BCM_WIFI_TX_BUFFER_COUNT];
+    ULONGLONG TxStallFirstSeenTime;
+    uint32_t TxStallBaselineStatus;
     volatile LONG PendingEapolTx;
     KEVENT EapolTxIdle;
     ULONG RxPostedCount;
@@ -1691,9 +1713,10 @@ NTSTATUS AppleBcmWifiHwSetPassive(
  * length actually pushed can never disagree.
  *
  * `Signature` may be NULL only on a part that does not require signed
- * firmware (AppleBcmWifiChipRequiresSignedFirmware()); on 4387/4388 a NULL
- * signature is a refusal, not a quieter unsigned boot. See
- * AppleBcmWifiSignedBoot.h for why that deviates from upstream.
+ * firmware (AppleBcmWifiChipRequiresSignedFirmware()); on 4388 a NULL
+ * signature is a refusal, not a quieter unsigned boot. BCM4387 C2 has no .sig
+ * in the macOS package and boots unsigned. See AppleBcmWifiSignedBoot.h for
+ * why that deviates from upstream.
  */
 NTSTATUS AppleBcmWifiHwDownloadFirmware(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const UCHAR *Firmware,
@@ -1902,10 +1925,16 @@ VOID AppleBcmWifiHwWaitPendingEapolTx(
 VOID AppleBcmWifiHwResetPendingEapolTx(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 
-/* Create the single TX flow ring for the primary interface. */
+/* Create or delete the single TX flow ring for the primary interface. */
 NTSTATUS AppleBcmWifiHwCreateTxFlowRing(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context,
     const UCHAR SourceAddress[6], const UCHAR DestinationAddress[6]);
+NTSTATUS AppleBcmWifiHwDeleteTxFlowRing(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+VOID AppleBcmWifiHwConfigureDongle(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+BOOLEAN AppleBcmWifiHwCheckTxFlowStalled(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 
 /* Quiesce: mask interrupts, mark the rings dead. Safe at any stage. */
 VOID AppleBcmWifiHwStop(struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
