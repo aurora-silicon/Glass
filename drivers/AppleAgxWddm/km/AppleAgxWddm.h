@@ -4396,6 +4396,20 @@ typedef struct _AGXW_ADAPTER {
     /* Event-driven wake for display aperture removal (appended at tail;
      * all earlier crash-forensics offsets unchanged). */
     KEVENT DisplayApertureRemovalEvent;
+    /* AgxwScanoutPrimaryOnly (driver key DWORD, default 1). Which allocations
+     * DCP may be pointed at. Only a primary (direct-scanout or standard) is
+     * tight-linear BGRA whose bytes the display path can prove; an ordinary
+     * shared texture is optimal/twiddled, possibly lossless-compressed, and
+     * its GPU writes live in shadow pages the display does not resolve.
+     *   0  old behaviour: MPO accepts any full-screen BGRA allocation.
+     *   1  the MPO checks (2.1, 2, 3) accept primaries only.
+     *   2  as 1, and a SetVidPnSourceAddress naming a non-primary is mapped
+     *      as an unscannable view (the flip completes retained or drops, as
+     *      any unscannable view does) -- diagnostic only.
+     * DisplayNonPrimaryScanoutCount counts flips that named a non-primary,
+     * whatever the policy. */
+    volatile LONG TunableScanoutPrimaryOnly;
+    volatile LONG DisplayNonPrimaryScanoutCount;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 static __forceinline VOID AgxwBumpUatMutationGenerationLocked(PAGXW_ADAPTER Adapter)
@@ -4829,7 +4843,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    asi_direct_session_ops + 2 * 0x08 in ntasi_dart_handoff_runtime);
  * -> +0x100 across all post-Display fields for WDDM 2.1 (0x6003) -> WDDM 2.4
  *    (0x9006) uplift (2 * +0x80 for AGXW_ADAPTER::DxgkInterface and embedded
- *    APPLE_DISPLAY_DEVICE::DxgkInterface, 16 callbacks added in 2.2/2.3/2.4). */
+ *    APPLE_DISPLAY_DEVICE::DxgkInterface, 16 callbacks added in 2.2/2.3/2.4);
+ * -> +0x08 appended at tail for TunableScanoutPrimaryOnly (4 B) and
+ *    DisplayNonPrimaryScanoutCount (4 B). */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, VideoNodes) == 0x5c220u,
                "AGXW_ADAPTER VideoNodes append offset");
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, TopoBlankTimer) ==
