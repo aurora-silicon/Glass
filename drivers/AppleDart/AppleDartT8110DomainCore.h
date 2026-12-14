@@ -127,6 +127,38 @@ struct ntasi_dart_t8110_domain {
     int installed;
 };
 
+/*
+ * dart,t6000 (M1 Pro/Max apcie DART) keeps the older T8020 register layout:
+ * PARAMS1 page shift at [27:24], STREAM_COMMAND 0x20 (INVALIDATE bit 20,
+ * BUSY bit 2), STREAM_SELECT 0x34, TCR[sid] at 0x100 + 4*sid (TRANSLATE bit 7)
+ * and TTBR0[sid] at 0x200 + 16*sid (VALID bit 31, address >> 12 in [30:0]).
+ * These are the registers Aura's j316s-v1/j314s handoff writes.
+ */
+#define NTASI_DART_T6000_STREAM_COMMAND_OFFSET 0x0020u
+#define NTASI_DART_T6000_STREAM_COMMAND_BUSY 0x00000004u
+#define NTASI_DART_T6000_STREAM_COMMAND_INVALIDATE 0x00100000u
+#define NTASI_DART_T6000_STREAM_SELECT_OFFSET 0x0034u
+#define NTASI_DART_T6000_STREAM_SELECT_SID1 0x00000002u
+#define NTASI_DART_T6000_CONFIG_OFFSET 0x0060u
+#define NTASI_DART_T6000_TCR_SID1_OFFSET 0x0104u
+#define NTASI_DART_T6000_TCR_TRANSLATE_ENABLE 0x00000080u
+#define NTASI_DART_T6000_TTBR_SID1_OFFSET 0x0210u
+#define NTASI_DART_T6000_TTBR_VALID 0x80000000u
+#define NTASI_DART_T6000_TTBR_ADDRESS_MASK 0x7fffffffu
+#define NTASI_DART_T6000_TTBR_SHIFT 12u
+#define NTASI_DART_T6000_PA_WIDTH 42u
+
+/*
+ * Read-only T6000 counterpart of ntasi_dart_t8110_domain_validate_inherited:
+ * page shift 14, idle stream command, TCR exactly TRANSLATE, TTBR0 exactly
+ * VALID | l1 >> 12. The snapshot reuses the T8110 struct: protect holds
+ * CONFIG, tlb_command holds STREAM_COMMAND, params2..4 stay zero.
+ */
+int ntasi_dart_t6000_domain_validate_inherited(
+    struct ntasi_dart_t8110_domain_snapshot *snapshot,
+    const struct ntasi_dart_t8110_io *io,
+    uint64_t l1_physical);
+
 /* Encode one 16-KiB-aligned L1 physical address without truncation. */
 int ntasi_dart_t8110_domain_encode_ttbr(uint64_t l1_physical,
                                         uint32_t *encoded_ttbr);

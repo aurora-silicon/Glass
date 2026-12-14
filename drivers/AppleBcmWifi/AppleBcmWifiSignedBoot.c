@@ -423,7 +423,8 @@ int
 AppleBcmWifiChipRequiresSignedFirmware(uint32_t ChipCommonId)
 {
     switch (ChipCommonId & 0xffffu) {
-    case APPLE_BCM_WIFI_CHIP_ID_4387:
+    /* BCM4387: macOS ships no maldives .sig and brcmfmac boots it unsigned
+     * on M1 Pro/Max; only BCM4388 requires the signature. */
     case APPLE_BCM_WIFI_CHIP_ID_4388:
         return 1;
     default:

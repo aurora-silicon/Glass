@@ -3335,7 +3335,10 @@ AppleBcmWifiHwIdentify(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
      * Only when all of this holds does TcmWindowProven become TRUE, and until
      * it does AppleBcmWifiPlanTcmAccess() refuses every single BAR2 access.
      */
-    hw->RamBase = APPLE_BCM_WIFI_4388_RAM_BASE;
+    /* brcmf_chip_tcm_rambase(): 4387 0x740000, 4388 0x200000. */
+    hw->RamBase = ((Context->ChipCommonId & 0xffffu) == 0x4387u)
+                      ? APPLE_BCM_WIFI_4387_RAM_BASE
+                      : APPLE_BCM_WIFI_4388_RAM_BASE;
     hw->RamSize = 0;
     hw->RamSizeDerived = 0;
     hw->TcmWindowProven = FALSE;
@@ -3890,8 +3893,10 @@ AppleBcmWifiHwWatchdogReset(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     status = AppleBcmWifiConfigRead32(
         Context, APPLE_BCM_WIFI_PCI_CFG_VENDOR_DEVICE, &vendorDevice);
     if (!NT_SUCCESS(status) ||
-        vendorDevice != ((APPLE_BCM4388_WIFI_DEVICE_ID << 16) |
-                         APPLE_BCM_WIFI_VENDOR_ID)) {
+        (vendorDevice != ((APPLE_BCM4388_WIFI_DEVICE_ID << 16) |
+                          APPLE_BCM_WIFI_VENDOR_ID) &&
+         vendorDevice != ((APPLE_BCM4387_WIFI_DEVICE_ID << 16) |
+                          APPLE_BCM_WIFI_VENDOR_ID))) {
         HW_LOG(DPFLTR_ERROR_LEVEL,
                "Wi-Fi function did not survive the attach watchdog reset "
                "(status 0x%08lx, vendor/device 0x%08lx)\n",

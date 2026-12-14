@@ -85,6 +85,7 @@ typedef struct _APPLE_DART_CLIENT_SERVER {
     /* Live only between a successful PrepareHardware and ReleaseHardware. */
     volatile ULONG *DartRegisters; /* for the single TLB_CMD write */
     ULONG DartRegisterLength;
+    BOOLEAN T6000Layout;           /* dart,t6000: STREAM_SELECT + STREAM_COMMAND flush */
     uint64_t *L1;                  /* carveout + 0x0000 */
     uint64_t *ClientL2;            /* carveout + 0x8000 */
     uint64_t ClientL2Physical;

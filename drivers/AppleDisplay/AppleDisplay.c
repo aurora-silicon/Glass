@@ -2010,25 +2010,32 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
          * exactly one common run large enough for the pinned mode. */
         {
             BOOLEAN IsT6000 = Device->DcpPlatform.DcpDart.IsT6000;
-            uint64_t MinFbSize = IsT6000
-                                     ? ((uint64_t)ASI_DISP_J516C_STRIDE *
-                                        ASI_DISP_J516C_HEIGHT)
-                                     : ASI_DISP_J414S_FB_SIZE;
-            Status = AppleDisplayDcpPlatformDiscoverInheritedFramebuffer(
-                &Device->DcpPlatform, MinFbSize,
-                &RetainedPhysical, &RetainedDva, &RetainedLength);
+            uint32_t Width = ASI_DISP_J414S_WIDTH;
+            uint32_t Height = ASI_DISP_J414S_HEIGHT;
+            uint32_t Pitch = ASI_DISP_J414S_STRIDE;
+            const struct asi_disp_dcp_resource_inventory *Inventory =
+                &Device->DcpPlatform.Inventory;
+            Status = STATUS_NOT_FOUND;
+            if (!IsT6000 || (Inventory->boot_framebuffer_present &&
+                asi_disp_t6000_retained_mode(Inventory->boot_framebuffer.length,
+                                            &Width, &Height, &Pitch))) {
+                Status = AppleDisplayDcpPlatformDiscoverInheritedFramebuffer(
+                    &Device->DcpPlatform, (uint64_t)Pitch * Height,
+                    &RetainedPhysical, &RetainedDva, &RetainedLength);
+                if (IsT6000 && NT_SUCCESS(Status) &&
+                    !asi_disp_boot_framebuffer_matches(
+                        Inventory, (uint64_t)RetainedPhysical.QuadPart, Pitch, Height))
+                    Status = STATUS_NOT_FOUND;
+            }
             Device->StartTelemetry.retained_discovery_status = (int32_t)Status;
             Device->StartTelemetry.retained_device_address = RetainedDva;
             Device->StartTelemetry.retained_mapped_length = RetainedLength;
             if (NT_SUCCESS(Status)) {
                 RtlZeroMemory(&Device->PostDisplayInfo,
                               sizeof(Device->PostDisplayInfo));
-                Device->PostDisplayInfo.Width =
-                    IsT6000 ? ASI_DISP_J516C_WIDTH : ASI_DISP_J414S_WIDTH;
-                Device->PostDisplayInfo.Height =
-                    IsT6000 ? ASI_DISP_J516C_HEIGHT : ASI_DISP_J414S_HEIGHT;
-                Device->PostDisplayInfo.Pitch =
-                    IsT6000 ? ASI_DISP_J516C_STRIDE : ASI_DISP_J414S_STRIDE;
+                Device->PostDisplayInfo.Width = Width;
+                Device->PostDisplayInfo.Height = Height;
+                Device->PostDisplayInfo.Pitch = Pitch;
             }
         }
         if (NT_SUCCESS(Status)) {

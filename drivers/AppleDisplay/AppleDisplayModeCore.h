@@ -69,6 +69,31 @@
 #define ASI_DISP_J516C_WIDTH  3456u
 #define ASI_DISP_J516C_HEIGHT 2234u
 #define ASI_DISP_J516C_STRIDE 13824u
+
+/* J314s and J316s share T6000. Mu publishes stride * height rounded
+ * to 16 KiB. Only accept the two known packed layouts and require the
+ * caller to match the physical DART mapping to the firmware resource. */
+static inline bool asi_disp_t6000_retained_mode(
+    uint64_t length, uint32_t *width, uint32_t *height, uint32_t *pitch)
+{
+    const uint64_t mask = UINT64_C(0x3fff);
+    const uint64_t large = (uint64_t)ASI_DISP_J516C_STRIDE * ASI_DISP_J516C_HEIGHT;
+    if (!width || !height || !pitch)
+        return false;
+    if (length == ((ASI_DISP_J414S_FB_SIZE + mask) & ~mask)) {
+        *width = ASI_DISP_J414S_WIDTH;
+        *height = ASI_DISP_J414S_HEIGHT;
+        *pitch = ASI_DISP_J414S_STRIDE;
+    } else if (length == ((large + mask) & ~mask)) {
+        *width = ASI_DISP_J516C_WIDTH;
+        *height = ASI_DISP_J516C_HEIGHT;
+        *pitch = ASI_DISP_J516C_STRIDE;
+    } else {
+        return false;
+    }
+    return true;
+}
+
 #define ASI_DISP_J516C_WIDTH_MM  346u
 #define ASI_DISP_J516C_HEIGHT_MM 223u
 #define ASI_DISP_J313_WIDTH  2560u
