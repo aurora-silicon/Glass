@@ -729,6 +729,77 @@ static void test_resume_restore_t8110_and_t8020(void)
           "FM-DART-6: T8110 mismatched TTBR restored to expected L1");
 }
 
+/*
+ * dart,t6000 contract with Aura's handoff (windows_standalone_wifi.c and
+ * upstream windows_pcie_t6000.py), written with the raw offsets they use so a
+ * header drift is caught: TCR SID1 0x104 = BIT(7), TTBR0 SID1 0x210 =
+ * BIT(31) | l1 >> 12, STREAM_COMMAND 0x20 idle. Failure modes covered: a
+ * locked CONFIG dropping the handoff writes (TCR/TTBR read 0), a stale TTBR,
+ * an in-flight invalidate, a non-16K DART, and an L1 past the 42-bit PA.
+ */
+static void t6000_registers(struct fixture *fixture, uint64_t l1)
+{
+    fixture_init(fixture);
+    fixture->registers[0x000u / 4u] = 14u << 24;
+    fixture->registers[0x104u / 4u] = 1u << 7;
+    fixture->registers[0x210u / 4u] = (1u << 31) | (uint32_t)(l1 >> 12);
+    fixture->registers[0x020u / 4u] = 0u;
+}
+
+static void test_t6000_inherited_domain(void)
+{
+    struct fixture fixture;
+    struct ntasi_dart_t8110_domain_snapshot snapshot;
+    struct ntasi_dart_t8110_io io;
+    const uint64_t l1 = UINT64_C(0x3dbb70000); /* J314s replay: top + 0x10000 */
+
+    t6000_registers(&fixture, l1);
+    io = fixture_io(&fixture);
+    io.write32 = NULL;
+    io.barrier = NULL;
+    check(ntasi_dart_t6000_domain_validate_inherited(&snapshot, &io, l1) ==
+              NTASI_DART_T8110_DOMAIN_OK && snapshot.valid &&
+              write_count(&fixture) == 0u,
+          "t6000 handoff registers accepted read-only");
+
+    t6000_registers(&fixture, l1);
+    fixture.registers[0x104u / 4u] = 0u;
+    fixture.registers[0x210u / 4u] = 0u;
+    io = fixture_io(&fixture);
+    check(ntasi_dart_t6000_domain_validate_inherited(&snapshot, &io, l1) ==
+              NTASI_DART_T8110_DOMAIN_ERR_READBACK,
+          "t6000 dropped handoff writes rejected");
+
+    t6000_registers(&fixture, l1 + 0x4000u);
+    io = fixture_io(&fixture);
+    check(ntasi_dart_t6000_domain_validate_inherited(&snapshot, &io, l1) ==
+              NTASI_DART_T8110_DOMAIN_ERR_READBACK,
+          "t6000 stale TTBR rejected");
+
+    t6000_registers(&fixture, l1);
+    fixture.registers[0x020u / 4u] = 1u << 2;
+    io = fixture_io(&fixture);
+    check(ntasi_dart_t6000_domain_validate_inherited(&snapshot, &io, l1) ==
+              NTASI_DART_T8110_DOMAIN_ERR_BUSY,
+          "t6000 busy stream command rejected");
+
+    t6000_registers(&fixture, l1);
+    fixture.registers[0] = 12u << 24;
+    io = fixture_io(&fixture);
+    check(ntasi_dart_t6000_domain_validate_inherited(&snapshot, &io, l1) ==
+              NTASI_DART_T8110_DOMAIN_ERR_PARAMS,
+          "t6000 non-16K DART rejected");
+
+    io = fixture_io(&fixture);
+    check(ntasi_dart_t6000_domain_validate_inherited(
+              &snapshot, &io, UINT64_C(1) << 42) ==
+              NTASI_DART_T8110_DOMAIN_ERR_RANGE &&
+              ntasi_dart_t6000_domain_validate_inherited(
+                  &snapshot, &io, l1 + 0x1000u) ==
+              NTASI_DART_T8110_DOMAIN_ERR_ALIGN,
+          "t6000 L1 range and alignment rejected");
+}
+
 int main(void)
 {
     test_success_ordering_and_snapshot();
@@ -738,6 +809,7 @@ int main(void)
     test_timeout_rolls_back_after_exact_bound();
     test_inherited_domain_validation_is_read_only();
     test_resume_restore_t8110_and_t8020();
+    test_t6000_inherited_domain();
     printf("apple-dart-t8110-domain: bounded programming passed\n");
     return 0;
 }

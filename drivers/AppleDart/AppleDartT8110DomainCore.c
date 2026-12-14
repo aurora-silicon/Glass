@@ -480,3 +480,51 @@ int ntasi_dart_resume_restore(
 
     return NTASI_DART_T8110_DOMAIN_ERR_ARGUMENT;
 }
+
+int ntasi_dart_t6000_domain_validate_inherited(
+    struct ntasi_dart_t8110_domain_snapshot *snapshot,
+    const struct ntasi_dart_t8110_io *io,
+    uint64_t l1_physical)
+{
+    uint32_t page_shift;
+    uint32_t expected_ttbr;
+
+    if (snapshot == NULL || io == NULL || io->read32 == NULL)
+        return NTASI_DART_T8110_DOMAIN_ERR_ARGUMENT;
+    memset(snapshot, 0, sizeof(*snapshot));
+    if ((l1_physical & (NTASI_DART_T8110_PAGE_SIZE - UINT64_C(1))) != 0u)
+        return NTASI_DART_T8110_DOMAIN_ERR_ALIGN;
+    if (l1_physical == 0u ||
+        (l1_physical >> NTASI_DART_T6000_PA_WIDTH) != 0u ||
+        (l1_physical >> NTASI_DART_T6000_TTBR_SHIFT) >
+            NTASI_DART_T6000_TTBR_ADDRESS_MASK)
+        return NTASI_DART_T8110_DOMAIN_ERR_RANGE;
+    expected_ttbr = NTASI_DART_T6000_TTBR_VALID |
+                    (uint32_t)(l1_physical >> NTASI_DART_T6000_TTBR_SHIFT);
+
+    if (io_read32(io, NTASI_DART_T8110_PARAMS1_OFFSET,
+                  &snapshot->params1) != NTASI_DART_T8110_DOMAIN_OK ||
+        io_read32(io, NTASI_DART_T6000_CONFIG_OFFSET,
+                  &snapshot->protect) != NTASI_DART_T8110_DOMAIN_OK ||
+        io_read32(io, NTASI_DART_T6000_TCR_SID1_OFFSET,
+                  &snapshot->tcr_sid1) != NTASI_DART_T8110_DOMAIN_OK ||
+        io_read32(io, NTASI_DART_T6000_TTBR_SID1_OFFSET,
+                  &snapshot->ttbr_sid1) != NTASI_DART_T8110_DOMAIN_OK ||
+        io_read32(io, NTASI_DART_T6000_STREAM_COMMAND_OFFSET,
+                  &snapshot->tlb_command) != NTASI_DART_T8110_DOMAIN_OK)
+        return NTASI_DART_T8110_DOMAIN_ERR_IO;
+    snapshot->valid = 1;
+
+    page_shift = (snapshot->params1 &
+                  NTASI_DART_T8110_PARAMS1_LOG2_PAGE_SIZE_MASK) >>
+                 NTASI_DART_T8110_PARAMS1_LOG2_PAGE_SIZE_SHIFT;
+    if (page_shift != NTASI_DART_T8110_PAGE_SHIFT)
+        return NTASI_DART_T8110_DOMAIN_ERR_PARAMS;
+    if ((snapshot->tlb_command & NTASI_DART_T6000_STREAM_COMMAND_BUSY) != 0u)
+        return NTASI_DART_T8110_DOMAIN_ERR_BUSY;
+    /* A locked CONFIG drops the handoff writes; the exact readback catches it. */
+    if (snapshot->tcr_sid1 != NTASI_DART_T6000_TCR_TRANSLATE_ENABLE ||
+        snapshot->ttbr_sid1 != expected_ttbr)
+        return NTASI_DART_T8110_DOMAIN_ERR_READBACK;
+    return NTASI_DART_T8110_DOMAIN_OK;
+}

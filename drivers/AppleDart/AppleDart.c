@@ -764,8 +764,12 @@ AppleDartDiscoverAcpiPlan(
     Context->AcpiPlan.reservation_base = composedReservation.value;
     Context->AcpiPlan.reservation_size = reservationSize.Value;
 
+    Context->T6000Layout =
+        Context->AcpiPlan.dart_base == APPLE_DART_T6000_PCIE0_BASE;
     coreStatus = ntasi_dart_acpi_plan_validate(
-        &Context->AcpiPlan, APPLE_DART_J414S_PCIE0_BASE,
+        &Context->AcpiPlan,
+        Context->T6000Layout ? APPLE_DART_T6000_PCIE0_BASE
+                             : APPLE_DART_J414S_PCIE0_BASE,
         APPLE_DART_J414S_PCIE0_LENGTH, APPLE_DART_J414S_PT_CARVEOUT_LENGTH);
     if (coreStatus != NTASI_DART_ACPI_OK) {
         PCSTR reason = ntasi_dart_acpi_status_text(coreStatus);
@@ -1164,10 +1168,11 @@ AppleDartEvtPrepareHardware(
 
         io.context = context;
         io.read32 = AppleDartRead32;
-        domainStatus = ntasi_dart_t8110_domain_validate_inherited(
-            &context->InheritedDomain,
-            &io,
-            discoveredCarveoutBase);
+        domainStatus = context->T6000Layout
+            ? ntasi_dart_t6000_domain_validate_inherited(
+                  &context->InheritedDomain, &io, discoveredCarveoutBase)
+            : ntasi_dart_t8110_domain_validate_inherited(
+                  &context->InheritedDomain, &io, discoveredCarveoutBase);
         tableStatus = ntasi_dart_runtime_validate_inherited_deny_all(
             (const uint64_t *)context->PageTables.Base,
             (size_t)NTASI_DART_PAGE_SIZE * 3u,
@@ -1187,7 +1192,9 @@ AppleDartEvtPrepareHardware(
     }
     AppleDartSetStage(context, APPLE_DART_STAGE_INHERITED_DOMAIN);
 
-    context->DartParams = &ntasi_dart_params_t8110;
+    context->DartParams = context->T6000Layout
+        ? &ntasi_dart_params_t6000
+        : &ntasi_dart_params_t8110;
     context->InventoryReady = TRUE;
     context->InheritedDomainReady = TRUE;
     DART_LOG(DPFLTR_INFO_LEVEL,
@@ -1204,6 +1211,7 @@ AppleDartEvtPrepareHardware(
      * matches the descriptor's l1_crc32, which is why ReleaseHardware must
      * restore it (see AppleDartClientServer.h).
      */
+    context->ClientServer.T6000Layout = context->T6000Layout;
     status = AppleDartClientServerStart(
         &context->ClientServer, (volatile ULONG *)context->Dart.Base,
         context->Dart.Length, context->PageTables.Base,
