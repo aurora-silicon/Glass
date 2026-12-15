@@ -4041,6 +4041,7 @@ HKR, Parameters, EnableFixed120Hz, %REG_DWORD%, 1
 ; intact. Shipping 0 here meant every package reinstall silently reverted the
 ; machine to the iBoot path mid-investigation.
 HKR,, AppleDisplayDcpClientMode, %REG_DWORD%, 1
+HKR,, AppleDisplayT6000DcpClientMode, %REG_DWORD%, 1
 ; UserModeDriverNameWow deliberately absent: no x86 UMD binary exists yet.
 ; See the correction block above.
 ; One physical adapter owns the panel and AGX. Do not publish RenderOnlyAdapter
