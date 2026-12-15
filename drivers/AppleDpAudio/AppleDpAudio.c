@@ -340,24 +340,18 @@ NTSTATUS DpAudioPortGetPosition(PDP_AUDIO_PORT Port, ULONGLONG *CompletedBytes)
 
 static BOOLEAN DpAudioEvtInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
 {
-    PDP_AUDIO_PORT Port;
+    WDFDEVICE Device = WdfInterruptGetDevice(Interrupt);
+    PDP_AUDIO_DEVICE Dev = DpAudioGetContext(Device);
+    PDP_AUDIO_PORT Port = NULL;
+    ULONG i;
     UINT32 Status;
 
     UNREFERENCED_PARAMETER(MessageID);
 
-    Port = (PDP_AUDIO_PORT)WdfObjectGetTypedContextWorker(Interrupt, NULL);
-    /* Context is stored on the WDFDEVICE; retrieve via WdfInterruptGetDevice. */
-    {
-        WDFDEVICE Device = WdfInterruptGetDevice(Interrupt);
-        PDP_AUDIO_DEVICE Dev = DpAudioGetContext(Device);
-        ULONG i;
-
-        Port = NULL;
-        for (i = 0; i < DP_AUDIO_MAX_PORTS; ++i) {
-            if (Dev->Ports[i].Interrupt == Interrupt) {
-                Port = &Dev->Ports[i];
-                break;
-            }
+    for (i = 0; i < DP_AUDIO_MAX_PORTS; ++i) {
+        if (Dev->Ports[i].Interrupt == Interrupt) {
+            Port = &Dev->Ports[i];
+            break;
         }
     }
 
@@ -406,6 +400,24 @@ static VOID DpAudioEvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedO
     WdfSpinLockRelease(Port->HwLock);
 }
 
+/* ---- Diagnostics ---- */
+
+static VOID DpAudioRecordDiag(WDFDEVICE Device, ULONG Stage, NTSTATUS Status)
+{
+    WDFKEY Key = NULL;
+    DECLARE_CONST_UNICODE_STRING(StageName, L"DpAudioStage");
+    DECLARE_CONST_UNICODE_STRING(StatusName, L"DpAudioStatus");
+
+    if (Device == NULL)
+        return;
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE,
+                                            WDF_NO_OBJECT_ATTRIBUTES, &Key))) {
+        (VOID)WdfRegistryAssignULong(Key, &StageName, Stage);
+        (VOID)WdfRegistryAssignULong(Key, &StatusName, (ULONG)Status);
+        WdfRegistryClose(Key);
+    }
+}
+
 /* ---- KMDF PnP & Power callbacks (S0ix + S4 safe) ---- */
 
 static NTSTATUS DpAudioEvtPrepareHardware(WDFDEVICE Device,
@@ -415,21 +427,21 @@ static NTSTATUS DpAudioEvtPrepareHardware(WDFDEVICE Device,
     PDP_AUDIO_DEVICE Dev = DpAudioGetContext(Device);
     ULONG Count = WdfCmResourceListGetCount(ResourcesTranslated);
     ULONG MemIdx = 0u;
+    ULONG IrqIdx = 0u;
+    ULONG PortMask = 0x3u;
+    ULONG PortOrder[DP_AUDIO_MAX_PORTS] = { 0u, 1u };
+    ULONG PortGroups = 0u;
+    ULONG HandoffDesc = MAXULONG;
     ULONG i;
 
-    UNREFERENCED_PARAMETER(ResourcesRaw);
-
-    /* AuraDcpExtAcpiPublisher.c publishes the 64 KiB 'DPAU' tunables handoff
-     * first (cacheable), followed by 5 MMIO windows per active port:
-     *   [0] admac-dispextN, [1] dart-dispextN-isoc, [2] cedN, [3] sswN, [4] pmgrN */
+    /* Pass 1: locate the 64 KiB 'DPAU' tunables handoff page so we know PortMask. */
     for (i = 0; i < Count; ++i) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR Desc =
             WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
-        if (Desc == NULL || Desc->Type != CmResourceTypeMemory)
+        if (Desc == NULL || Desc->Type != CmResourceTypeMemory ||
+            Desc->u.Memory.Length != AURORA_DPAU_HANDOFF_SIZE)
             continue;
-
-        /* Detect the 64 KiB reserved-memory 'DPAU' tunables handoff (at index 0 or end). */
-        if ((MemIdx % 5u) == 0u && Desc->u.Memory.Length == AURORA_DPAU_HANDOFF_SIZE) {
+        {
             PVOID Map = MmMapIoSpaceEx(Desc->u.Memory.Start, Desc->u.Memory.Length,
                                        PAGE_READONLY);
             if (Map != NULL) {
@@ -441,6 +453,8 @@ static NTSTATUS DpAudioEvtPrepareHardware(WDFDEVICE Device,
                     const AURORA_DPAU_SECTION *Secs =
                         (const AURORA_DPAU_SECTION *)((const UCHAR *)Map + sizeof(*Hdr));
                     ULONG s;
+                    if (Hdr->PortMask != 0u)
+                        PortMask = Hdr->PortMask;
                     for (s = 0u; s < Hdr->SectionCount; ++s) {
                         ULONG p = Secs[s].Port;
                         ULONG off = Secs[s].Offset;
@@ -466,35 +480,86 @@ static NTSTATUS DpAudioEvtPrepareHardware(WDFDEVICE Device,
                             Dev->Ports[p].HasTunables = TRUE;
                         }
                     }
+                    HandoffDesc = i;
                     MmUnmapIoSpace(Map, Desc->u.Memory.Length);
-                    continue;
+                    break;
                 }
                 MmUnmapIoSpace(Map, Desc->u.Memory.Length);
             }
         }
+    }
 
-        ULONG PortIdx = MemIdx / 5u;
-        ULONG Slot = MemIdx % 5u;
-        if (PortIdx < DP_AUDIO_MAX_PORTS) {
-            PDP_AUDIO_PORT Port = &Dev->Ports[PortIdx];
-            PVOID Va = MmMapIoSpaceEx(Desc->u.Memory.Start, Desc->u.Memory.Length,
-                                      PAGE_READWRITE | PAGE_NOCACHE);
-            if (Va == NULL)
-                return STATUS_INSUFFICIENT_RESOURCES;
-            switch (Slot) {
-            case 0: Port->AdmacVa = (volatile UINT32 *)Va; Port->AdmacLen = Desc->u.Memory.Length; break;
-            case 1: Port->DartVa  = (volatile UINT32 *)Va; Port->DartLen  = Desc->u.Memory.Length; break;
-            case 2: Port->CedVa   = (volatile UINT32 *)Va; Port->CedLen   = Desc->u.Memory.Length; break;
-            case 3: Port->SswVa   = (volatile UINT32 *)Va; Port->SswLen   = Desc->u.Memory.Length; break;
-            case 4: Port->PmgrVa  = (volatile UINT32 *)Va; Port->PmgrLen  = Desc->u.Memory.Length;
-                    Port->Present = TRUE;
-                    break;
+    for (i = 0; i < DP_AUDIO_MAX_PORTS; ++i) {
+        if ((PortMask & (1u << i)) != 0u)
+            PortOrder[PortGroups++] = i;
+    }
+
+    /* Pass 2: map 5 MMIO windows and bind 1 interrupt per active port in mask order:
+     *   [0] admac-dispextN, [1] dart-dispextN-isoc, [2] cedN, [3] sswN, [4] pmgrN */
+    for (i = 0; i < Count; ++i) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR Desc =
+            WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+        if (Desc == NULL)
+            continue;
+        if (Desc->Type == CmResourceTypeInterrupt) {
+            if (IrqIdx < PortGroups) {
+                PDP_AUDIO_PORT Port = &Dev->Ports[PortOrder[IrqIdx]];
+                WDF_INTERRUPT_CONFIG IntCfg;
+                WDF_OBJECT_ATTRIBUTES Attrs;
+                NTSTATUS IrqStatus;
+
+                WDF_INTERRUPT_CONFIG_INIT(&IntCfg, DpAudioEvtInterruptIsr, DpAudioEvtInterruptDpc);
+                IntCfg.InterruptRaw = WdfCmResourceListGetDescriptor(ResourcesRaw, i);
+                IntCfg.InterruptTranslated = Desc;
+                WDF_OBJECT_ATTRIBUTES_INIT(&Attrs);
+                IrqStatus = WdfInterruptCreate(Device, &IntCfg, &Attrs, &Port->Interrupt);
+                if (!NT_SUCCESS(IrqStatus)) {
+                    DpAudioRecordDiag(Device, 0x21u, IrqStatus);
+                    return IrqStatus;
+                }
+            }
+            IrqIdx++;
+            continue;
+        }
+        if (Desc->Type != CmResourceTypeMemory || i == HandoffDesc)
+            continue;
+
+        {
+            ULONG Group = MemIdx / 5u;
+            ULONG Slot = MemIdx % 5u;
+            MemIdx++;
+            if (Group < PortGroups) {
+                PDP_AUDIO_PORT Port = &Dev->Ports[PortOrder[Group]];
+                PVOID Va = MmMapIoSpaceEx(Desc->u.Memory.Start, Desc->u.Memory.Length,
+                                          PAGE_READWRITE | PAGE_NOCACHE);
+                if (Va == NULL) {
+                    DpAudioRecordDiag(Device, 0x22u, STATUS_INSUFFICIENT_RESOURCES);
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                }
+                switch (Slot) {
+                case 0: Port->AdmacVa = (volatile UINT32 *)Va; Port->AdmacLen = Desc->u.Memory.Length; break;
+                case 1: Port->DartVa  = (volatile UINT32 *)Va; Port->DartLen  = Desc->u.Memory.Length; break;
+                case 2: Port->CedVa   = (volatile UINT32 *)Va; Port->CedLen   = Desc->u.Memory.Length; break;
+                case 3: Port->SswVa   = (volatile UINT32 *)Va; Port->SswLen   = Desc->u.Memory.Length; break;
+                case 4: Port->PmgrVa  = (volatile UINT32 *)Va; Port->PmgrLen  = Desc->u.Memory.Length;
+                        Port->Present = TRUE;
+                        break;
+                }
             }
         }
-        MemIdx++;
+    }
+
+    if (!Dev->CircuitsCreated) {
+        NTSTATUS AcxStatus = DpAudioAcxCreateCircuits(Dev);
+        if (!NT_SUCCESS(AcxStatus)) {
+            DpAudioRecordDiag(Device, 0x20u, AcxStatus);
+            return AcxStatus;
+        }
+        Dev->CircuitsCreated = TRUE;
     }
 
     Dev->HardwareReady = TRUE;
+    DpAudioRecordDiag(Device, 0x30u, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 
@@ -515,6 +580,8 @@ static NTSTATUS DpAudioEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resourc
         if (Port->SswVa)   { MmUnmapIoSpace((PVOID)Port->SswVa,   Port->SswLen);   Port->SswVa   = NULL; }
         if (Port->PmgrVa)  { MmUnmapIoSpace((PVOID)Port->PmgrVa,  Port->PmgrLen);  Port->PmgrVa  = NULL; }
         Port->Present = FALSE;
+        /* Created in PrepareHardware: the framework deletes it after release. */
+        Port->Interrupt = NULL;
     }
     return STATUS_SUCCESS;
 }
@@ -618,7 +685,6 @@ static NTSTATUS DpAudioEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit
 
     for (i = 0; i < DP_AUDIO_MAX_PORTS; ++i) {
         PDP_AUDIO_PORT Port = &Dev->Ports[i];
-        WDF_INTERRUPT_CONFIG IntCfg;
 
         Port->Device = Dev;
         Port->PortIndex = i;
@@ -635,22 +701,13 @@ static NTSTATUS DpAudioEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit
         Status = WdfWaitLockCreate(&Attrs, &Port->StreamLock);
         if (!NT_SUCCESS(Status))
             return Status;
-
-        WDF_INTERRUPT_CONFIG_INIT(&IntCfg, DpAudioEvtInterruptIsr, DpAudioEvtInterruptDpc);
-        WDF_OBJECT_ATTRIBUTES_INIT(&Attrs);
-        Attrs.ParentObject = Device;
-        Status = WdfInterruptCreate(Device, &IntCfg, &Attrs, &Port->Interrupt);
-        if (!NT_SUCCESS(Status))
-            return Status;
     }
 
     Status = DpAudioAcxInitializeDevice(Device);
-    if (!NT_SUCCESS(Status))
+    if (!NT_SUCCESS(Status)) {
+        DpAudioRecordDiag(Device, 0x10u, Status);
         return Status;
-
-    Status = DpAudioAcxCreateCircuits(Dev);
-    if (!NT_SUCCESS(Status))
-        return Status;
+    }
 
     RtlInitUnicodeString(&CbName, AURORA_DCP_AV_AUDIO_CALLBACK_NAME);
     InitializeObjectAttributes(&ObjAttrs, &CbName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT,
@@ -660,6 +717,7 @@ static NTSTATUS DpAudioEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit
         Dev->AvCallbackReg = ExRegisterCallback(Dev->AvCallbackObj, DpAudioAvCallback, Dev);
     }
 
+    DpAudioRecordDiag(Device, 0x11u, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 

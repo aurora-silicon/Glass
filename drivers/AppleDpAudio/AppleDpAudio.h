@@ -102,6 +102,7 @@ typedef struct _DP_AUDIO_PORT {
 typedef struct _DP_AUDIO_DEVICE {
     WDFDEVICE        WdfDevice;
     BOOLEAN          HardwareReady;
+    BOOLEAN          CircuitsCreated;
     PCALLBACK_OBJECT AvCallbackObj;
     PVOID            AvCallbackReg;
     DP_AUDIO_PORT    Ports[DP_AUDIO_MAX_PORTS];

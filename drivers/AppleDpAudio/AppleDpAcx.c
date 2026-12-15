@@ -114,7 +114,7 @@ static VOID DpAudioFillPcmFormat(PKSDATAFORMAT_WAVEFORMATEXTENSIBLE Fmt,
     Fmt->WaveFormatExt.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
 }
 
-static NTSTATUS DpAudioCreateFormatList(WDFDEVICE Device, ACXDATAFORMATLIST *OutList)
+static NTSTATUS DpAudioPopulateFormatList(WDFDEVICE Device, ACXDATAFORMATLIST List)
 {
     static const struct {
         ULONG Rate;
@@ -127,18 +127,9 @@ static NTSTATUS DpAudioCreateFormatList(WDFDEVICE Device, ACXDATAFORMATLIST *Out
         { 44100u, 16u, 16u },
         { 32000u, 16u, 16u },
     };
-    ACX_DATAFORMAT_LIST_CONFIG ListCfg;
     WDF_OBJECT_ATTRIBUTES Attrs;
-    ACXDATAFORMATLIST List = NULL;
     NTSTATUS Status;
     ULONG i;
-
-    WDF_OBJECT_ATTRIBUTES_INIT(&Attrs);
-    Attrs.ParentObject = Device;
-    ACX_DATAFORMAT_LIST_CONFIG_INIT(&ListCfg);
-    Status = AcxDataFormatListCreate(Device, &Attrs, &ListCfg, &List);
-    if (!NT_SUCCESS(Status))
-        return Status;
 
     for (i = 0; i < ARRAYSIZE(Formats); ++i) {
         KSDATAFORMAT_WAVEFORMATEXTENSIBLE Fmt;
@@ -162,6 +153,27 @@ static NTSTATUS DpAudioCreateFormatList(WDFDEVICE Device, ACXDATAFORMATLIST *Out
                 return Status;
         }
     }
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS DpAudioCreateFormatList(WDFDEVICE Device, ACXDATAFORMATLIST *OutList)
+{
+    ACX_DATAFORMAT_LIST_CONFIG ListCfg;
+    WDF_OBJECT_ATTRIBUTES Attrs;
+    ACXDATAFORMATLIST List = NULL;
+    NTSTATUS Status;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&Attrs);
+    Attrs.ParentObject = Device;
+    ACX_DATAFORMAT_LIST_CONFIG_INIT(&ListCfg);
+    Status = AcxDataFormatListCreate(Device, &Attrs, &ListCfg, &List);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = DpAudioPopulateFormatList(Device, List);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     *OutList = List;
     return STATUS_SUCCESS;
@@ -485,9 +497,9 @@ static NTSTATUS DpAudioCreateOneCircuit(PDP_AUDIO_DEVICE Dev, ULONG PortIdx)
     NTSTATUS Status;
 
     if (PortIdx == 0u)
-        RtlInitUnicodeString(&Name, L"USB-C Display Audio 1 (Front)");
+        RtlInitUnicodeString(&Name, L"Apple USB-C Display Audio 1");
     else
-        RtlInitUnicodeString(&Name, L"USB-C Display Audio 2 (Rear)");
+        RtlInitUnicodeString(&Name, L"Apple USB-C Display Audio 2");
 
     CirInit = AcxCircuitInitAllocate(Device);
     if (CirInit == NULL)
@@ -525,11 +537,22 @@ static NTSTATUS DpAudioCreateOneCircuit(PDP_AUDIO_DEVICE Dev, ULONG PortIdx)
     PinCfg.Type = AcxPinTypeSink;
     PinCfg.Communication = AcxPinCommunicationSink;
     PinCfg.Category = &KSCATEGORY_AUDIO;
+    PinCfg.MaxStreams = 1u;
     WDF_OBJECT_ATTRIBUTES_INIT(&Attrs);
     Attrs.ParentObject = Circuit;
     Status = AcxPinCreate(Circuit, &Attrs, &PinCfg, &Pins[0]);
     if (!NT_SUCCESS(Status))
         return Status;
+
+    /* Populate both RAW and DEFAULT format lists (matching AppleAopT8152Acx). */
+    {
+        ACXDATAFORMATLIST RawList = AcxPinGetRawDataFormatList(Pins[0]);
+        if (RawList != NULL) {
+            Status = DpAudioPopulateFormatList(Device, RawList);
+            if (!NT_SUCCESS(Status))
+                return Status;
+        }
+    }
 
     Status = AcxPinAssignModeDataFormatList(Pins[0], &AUDIO_SIGNALPROCESSINGMODE_DEFAULT,
                                             FmtList);
@@ -556,7 +579,7 @@ static NTSTATUS DpAudioCreateOneCircuit(PDP_AUDIO_DEVICE Dev, ULONG PortIdx)
     JackCfg.Description.GeoLocation = AcxGeoLocHDMI;
     JackCfg.Description.GenLocation = AcxGenLocPrimaryBox;
     JackCfg.Description.PortConnection = AcxPortConnJack;
-    JackCfg.Flags = AcxJackConfigNoFlags;
+    JackCfg.Flags = AcxJackConfigJackDetection;
     JackCfg.Callbacks = &JackCb;
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attrs, DP_AUDIO_CIRCUIT_CTX);
