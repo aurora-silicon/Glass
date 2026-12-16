@@ -52,6 +52,9 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
 
     /* DisplayPort Alt Mode state */
     BOOLEAN         DpAuxOn;
+    uint32_t        DpConnGen;        /* see APPLE_TYPEC_DP_STATE_RESPONSE.ConnGen */
+    uint32_t        DpConnMode;
+    BOOLEAN         DpConnFlipped;
     BOOLEAN         DpXbarRouted;
     BOOLEAN         DpXbarLinkUp;
     uint8_t         DpActivePairs;

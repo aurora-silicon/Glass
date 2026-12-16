@@ -231,7 +231,14 @@ typedef struct _APPLE_TYPEC_DP_STATE_RESPONSE {
     uint32_t RegPclkStatus;
     uint32_t RegAuxPwr;
     uint32_t RegAuxCtrl;
+    uint32_t HpdValid;        /* 1: HpdLevel is the live sink HPD from the port controller */
+    uint32_t HpdLevel;
+    uint32_t ConnGen;         /* changes whenever the DP connection was interrupted */
 } APPLE_TYPEC_DP_STATE_RESPONSE;
+
+/* Size of the response before HpdValid was added; still accepted from callers. */
+#define APPLE_TYPEC_DP_STATE_RESPONSE_V1_SIZE \
+    ((size_t)&((APPLE_TYPEC_DP_STATE_RESPONSE *)0)->HpdValid)
 
 typedef struct _APPLE_TYPEC_DP_RATE_REQUEST {
     uint32_t PortIndex;
