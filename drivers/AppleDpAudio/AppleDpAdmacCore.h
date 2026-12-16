@@ -32,6 +32,7 @@
 #define DP_ADMAC_REG_TX_INTSTATE(idx)     (0x0030u + (idx) * 4u)
 #define DP_ADMAC_REG_GLOBAL_INTSTATE(idx) (0x0050u + (idx) * 4u)
 #define DP_ADMAC_REG_UNK_60               0x0060u
+#define DP_ADMAC_REG_UNK_104              0x0104u
 
 /* Evolved TX channel 0 block at 0x8000 */
 #define DP_ADMAC_TX0_BASE                 0x8000u
@@ -96,6 +97,8 @@ struct dp_admac_state {
     uint8_t  seq;
     bool     reported;
     bool     running;
+    bool     error;        /* the channel reported a fault and was stopped */
+    uint32_t error_cause;
 };
 
 void dp_admac_init(struct dp_admac_state *st, uint32_t irq_index);
@@ -124,8 +127,19 @@ int dp_admac_start_cyclic(const struct dp_admac_mmio_ops *ops, void *ctx,
 void dp_admac_stop(const struct dp_admac_mmio_ops *ops, void *ctx,
                    struct dp_admac_state *st);
 
-/* Handle TX ch 0 interrupt: drains reports, refills descriptor ring, updates position.
- * Returns number of newly completed periods (0 if spurious). */
+/* Acknowledge the interrupt line. Safe in an ISR: it touches registers only, and
+ * clears everything that can hold the level-high line up. Returns false when the
+ * interrupt is not this controller's. *cause gets the channel's unmasked status. */
+bool dp_admac_ack_irq(const struct dp_admac_mmio_ops *ops, void *ctx,
+                      uint32_t irq_index, uint32_t *cause);
+
+/* Act on an acknowledged cause: drains reports, refills the descriptor ring, updates
+ * the position; on a fault stops the channel and sets st->error.
+ * Returns the number of newly completed periods. */
+uint32_t dp_admac_handle_cause(const struct dp_admac_mmio_ops *ops, void *ctx,
+                               struct dp_admac_state *st, uint32_t cause);
+
+/* dp_admac_ack_irq() and dp_admac_handle_cause() in one call. */
 uint32_t dp_admac_handle_irq(const struct dp_admac_mmio_ops *ops, void *ctx,
                              struct dp_admac_state *st);
 

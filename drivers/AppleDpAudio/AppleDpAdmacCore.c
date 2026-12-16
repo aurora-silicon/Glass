@@ -104,6 +104,7 @@ void dp_admac_configure_tx0(const struct dp_admac_mmio_ops *ops, void *ctx,
     ops->write32(ctx, DP_ADMAC_REG_CTL, DP_ADMAC_CTL_VAL);
     ops->write32(ctx, DP_ADMAC_REG_CH_CARVEOUT, DP_ADMAC_DISPLAY_CARVEOUT);
     ops->write32(ctx, DP_ADMAC_REG_CH_FIFOCTL, DP_ADMAC_DISPLAY_FIFOCTL);
+    ops->write32(ctx, DP_ADMAC_REG_UNK_104, 1u);
     ops->write32(ctx, DP_ADMAC_REG_CH_BUS_WIDTH, DP_ADMAC_BUS_WIDTH_32BIT_1W);
 }
 
@@ -146,6 +147,8 @@ int dp_admac_start_cyclic(const struct dp_admac_mmio_ops *ops, void *ctx,
     st->submitted_periods = 0u;
     st->completed_periods = 0u;
     st->outstanding_periods = 0u;
+    st->error = false;
+    st->error_cause = 0u;
 
     /* Exact sequence from Linux admac_display_start_current_tx(). */
     ops->write32(ctx, DP_ADMAC_REG_TX_STOP, 1u);
@@ -177,64 +180,111 @@ int dp_admac_start_cyclic(const struct dp_admac_mmio_ops *ops, void *ctx,
 void dp_admac_stop(const struct dp_admac_mmio_ops *ops, void *ctx,
                    struct dp_admac_state *st)
 {
-    if (!ops || !ops->write32 || !st)
+    if (!ops || !ops->read32 || !ops->write32 || !st)
         return;
+    /* As Linux ends a stream: stop, reset the rings, stop again. */
+    ops->write32(ctx, DP_ADMAC_REG_TX_STOP, 1u);
+    dp_admac_reset_rings(ops, ctx, st);
     ops->write32(ctx, DP_ADMAC_REG_TX_STOP, 1u);
     ops->write32(ctx, DP_ADMAC_REG_CH_INTMASK(st->irq_index), 0u);
     admac_clear_status(ops, ctx);
-    ops->write32(ctx, DP_ADMAC_REG_CH_ENABLE, 0u);
     st->running = false;
+    st->outstanding_periods = 0u;
 }
 
 uint32_t dp_admac_report_count(uint32_t ring_val)
 {
     uint32_t wr = ring_val & 0x7u;
     uint32_t rd = (ring_val >> 4) & 0x7u;
-    if ((ring_val & DP_ADMAC_RING_EMPTY) != 0u)
-        return 0u;
-    if ((ring_val & DP_ADMAC_RING_FULL) != 0u)
-        return DP_ADMAC_REPORT_SLOTS;
+    /* The display report ring has no empty/full flags that mean anything here. */
     return (wr - rd) & (DP_ADMAC_REPORT_SLOTS - 1u);
+}
+
+bool dp_admac_ack_irq(const struct dp_admac_mmio_ops *ops, void *ctx,
+                      uint32_t irq_index, uint32_t *cause)
+{
+    uint32_t tx, global, status;
+
+    if (cause)
+        *cause = 0u;
+    if (!ops || !ops->read32 || !ops->write32 || irq_index >= DP_ADMAC_IRQ_OUTPUTS)
+        return false;
+
+    tx = ops->read32(ctx, DP_ADMAC_REG_TX_INTSTATE(irq_index));
+    global = ops->read32(ctx, DP_ADMAC_REG_GLOBAL_INTSTATE(irq_index));
+    if (tx == 0u && global == 0u)
+        return false;
+
+    /* Both controller states are cleared before the channel's. */
+    ops->write32(ctx, DP_ADMAC_REG_GLOBAL_INTSTATE(irq_index), ~UINT32_C(0));
+    ops->write32(ctx, DP_ADMAC_REG_TX_INTSTATE(irq_index), ~UINT32_C(0));
+
+    if ((tx & 1u) != 0u) {
+        status = ops->read32(ctx, DP_ADMAC_REG_CH_INTSTATUS(irq_index)) &
+                 ops->read32(ctx, DP_ADMAC_REG_CH_INTMASK(irq_index));
+        admac_clear_status(ops, ctx);
+        if (cause)
+            *cause = status;
+    }
+    return true;
+}
+
+static void admac_fault(const struct dp_admac_mmio_ops *ops, void *ctx,
+                        struct dp_admac_state *st, uint32_t cause)
+{
+    st->error = true;
+    st->error_cause |= cause;
+    if (st->running)
+        ops->write32(ctx, DP_ADMAC_REG_TX_STOP, 1u);
+    st->running = false;
+    admac_modify(ops, ctx, DP_ADMAC_REG_CH_INTMASK(st->irq_index), cause, 0u);
+}
+
+uint32_t dp_admac_handle_cause(const struct dp_admac_mmio_ops *ops, void *ctx,
+                               struct dp_admac_state *st, uint32_t cause)
+{
+    uint32_t nreports;
+
+    if (!ops || !ops->read32 || !ops->write32 || !st || !st->running || cause == 0u)
+        return 0u;
+
+    if ((cause & ~DP_ADMAC_STATUS_REPORT) != 0u) {
+        admac_fault(ops, ctx, st, cause & ~DP_ADMAC_STATUS_REPORT);
+        return 0u;
+    }
+
+    /* The report ring has to be read twice. */
+    (void)ops->read32(ctx, DP_ADMAC_REG_CH_REPORT_RING);
+    nreports = dp_admac_report_count(ops->read32(ctx, DP_ADMAC_REG_CH_REPORT_RING));
+    for (uint32_t i = 0u; i < nreports; ++i) {
+        (void)ops->read32(ctx, DP_ADMAC_REG_DISPLAY_REPORT_READ);
+        (void)ops->read32(ctx, DP_ADMAC_REG_DISPLAY_REPORT_READ);
+    }
+    if (nreports == 0u)
+        return 0u;
+    if (nreports > st->outstanding_periods) {
+        /* More periods reported than were queued: the position is lost. */
+        admac_fault(ops, ctx, st, DP_ADMAC_STATUS_REPORT);
+        return 0u;
+    }
+    st->completed_periods += nreports;
+    st->outstanding_periods -= nreports;
+    if (!st->reported) {
+        st->reported = true;
+        ops->write32(ctx, DP_ADMAC_REG_CH_INTMASK(st->irq_index), admac_intmask(st));
+    }
+    admac_refill_descs(ops, ctx, st);
+    return nreports;
 }
 
 uint32_t dp_admac_handle_irq(const struct dp_admac_mmio_ops *ops, void *ctx,
                              struct dp_admac_state *st)
 {
-    uint32_t status, nreports, count = 0u;
+    uint32_t cause;
 
-    if (!ops || !ops->read32 || !ops->write32 || !st)
+    if (!st || !dp_admac_ack_irq(ops, ctx, st->irq_index, &cause))
         return 0u;
-
-    status = ops->read32(ctx, DP_ADMAC_REG_CH_INTSTATUS(st->irq_index));
-    if (status == 0u)
-        return 0u;
-
-    ops->write32(ctx, DP_ADMAC_REG_CH_INTSTATUS(st->irq_index), status);
-
-    if ((status & DP_ADMAC_STATUS_REPORT) != 0u) {
-        /* Read report ring twice as hardware/macOS requires. */
-        (void)ops->read32(ctx, DP_ADMAC_REG_CH_REPORT_RING);
-        nreports = dp_admac_report_count(ops->read32(ctx, DP_ADMAC_REG_CH_REPORT_RING));
-        for (uint32_t i = 0u; i < nreports; ++i) {
-            (void)ops->read32(ctx, DP_ADMAC_REG_DISPLAY_REPORT_READ);
-            (void)ops->read32(ctx, DP_ADMAC_REG_DISPLAY_REPORT_READ);
-            count++;
-        }
-        if (count > 0u) {
-            st->completed_periods += count;
-            if (st->outstanding_periods >= count)
-                st->outstanding_periods -= count;
-            else
-                st->outstanding_periods = 0u;
-            if (!st->reported) {
-                st->reported = true;
-                ops->write32(ctx, DP_ADMAC_REG_CH_INTMASK(st->irq_index), admac_intmask(st));
-            }
-            if (st->running)
-                admac_refill_descs(ops, ctx, st);
-        }
-    }
-    return count;
+    return dp_admac_handle_cause(ops, ctx, st, cause);
 }
 
 uint32_t dp_admac_current_pos(const struct dp_admac_state *st)

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleDpAudio.h"
 
+#include <ntstrsafe.h>
 #include <string.h>
 
 /* ---- MMIO callbacks for AppleDpAdmacCore ---- */
@@ -46,7 +47,7 @@ static PVOID DpAllocAligned16K(ULONG Bytes, PVOID *RawOut, PHYSICAL_ADDRESS *PaO
     ULONG_PTR Misalign, Offset;
 
     LowAddr.QuadPart = 0;
-    HighAddr.QuadPart = 0x000000FFFFFFFFFFLL;
+    HighAddr.QuadPart = DP_AUDIO_DART_MAX_PA; /* RAM starts above 1 TiB on these SoCs */
     Boundary.QuadPart = 0;
 
     Raw = MmAllocateContiguousMemorySpecifyCache(
@@ -104,28 +105,80 @@ static VOID DpDartProgramSid30(PDP_AUDIO_PORT Port)
     DpMmioWrite32((void *)Port->DartVa, DART_T8110_TCR(DP_AUDIO_ISOC_DART_SID),
                   DART_T8110_TCR_TXEN);
     DpMmioWrite32((void *)Port->DartVa, DART_T8110_STREAM_ENABLE,
-                  UINT32_C(1) << DP_AUDIO_ISOC_DART_SID);
+                  DpMmioRead32((void *)Port->DartVa, DART_T8110_STREAM_ENABLE) |
+                      (UINT32_C(1) << DP_AUDIO_ISOC_DART_SID));
     KeMemoryBarrier();
     DpDartFlushSid(Port->DartVa, DP_AUDIO_ISOC_DART_SID);
 }
 
-static VOID DpPmgrSetPower(volatile UINT32 *PmgrVa, BOOLEAN On)
+/* TRUE once the domain reports the state it was asked for. */
+static BOOLEAN DpPmgrSetPower(volatile UINT32 *PmgrVa, BOOLEAN On)
 {
     ULONG i;
     UINT32 Val;
     UINT32 Target = On ? 0xfu : 0x0u;
 
     if (PmgrVa == NULL)
-        return;
+        return FALSE;
     Val = DpMmioRead32((void *)PmgrVa, 0u);
     Val = (Val & ~0xfu) | Target;
     DpMmioWrite32((void *)PmgrVa, 0u, Val);
     for (i = 0; i < 1000u; ++i) {
         UINT32 Cur = (DpMmioRead32((void *)PmgrVa, 0u) >> 4) & 0xfu;
         if (Cur == Target)
-            break;
+            return TRUE;
         KeStallExecutionProcessor(5);
     }
+    return FALSE;
+}
+
+/* Power the port's audio DMA. Nothing may touch the DMA, its control block or its DART
+ * while Powered is FALSE: an unpowered access is an SError. */
+static NTSTATUS DpAudioPortPowerUp(PDP_AUDIO_PORT Port)
+{
+    ULONG i;
+
+    if (!DpPmgrSetPower(Port->PmgrVa, TRUE)) {
+        Port->Powered = FALSE;
+        return STATUS_DEVICE_POWER_FAILURE;
+    }
+    if (!Port->Powered) {
+        /* A fresh controller: no channel interrupt may be open before a stream. */
+        for (i = 0; i < DP_ADMAC_IRQ_OUTPUTS; ++i)
+            DpMmioWrite32((void *)Port->AdmacVa, DP_ADMAC_REG_CH_INTMASK(i), 0u);
+        KeMemoryBarrier();
+        Port->Powered = TRUE;
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID DpAudioPublishTelemetry(PDP_AUDIO_PORT Port)
+{
+    const struct { PCWSTR Name; ULONG Value; } Values[] = {
+        { L"Connected",      (ULONG)Port->SinkConnected },
+        { L"Powered",        Port->Powered ? 1u : 0u },
+        { L"Starts",         Port->Starts },
+        { L"StartStatus",    Port->StartStatus },
+        { L"Periods",        (ULONG)Port->PeriodsCompleted },
+        { L"PeriodBytes",    Port->PeriodBytes },
+        { L"DmaErrors",      Port->DmaErrors },
+        { L"LastErrorCause", Port->LastErrorCause },
+        { L"UnderrunChunks", Port->Render.UnderrunChunks },
+    };
+    WDFKEY Key = NULL;
+    ULONG i;
+
+    if (KeGetCurrentIrql() > PASSIVE_LEVEL ||
+        !NT_SUCCESS(WdfDeviceOpenRegistryKey(Port->Device->WdfDevice, PLUGPLAY_REGKEY_DEVICE,
+                                             KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &Key)))
+        return;
+    for (i = 0; i < ARRAYSIZE(Values); ++i) {
+        DECLARE_UNICODE_STRING_SIZE(Name, 48);
+        if (NT_SUCCESS(RtlUnicodeStringPrintf(&Name, L"Port%u%ws", Port->PortIndex,
+                                              Values[i].Name)))
+            (VOID)WdfRegistryAssignULong(Key, &Name, Values[i].Value);
+    }
+    WdfRegistryClose(Key);
 }
 
 /* ---- Bridge communication with AppleDisplayExtSession ---- */
@@ -185,26 +238,28 @@ VOID DpAudioPortUpdateJackState(PDP_AUDIO_PORT Port, BOOLEAN Connected)
     if (Port == NULL || !Port->Present)
         return;
 
+    if (Connected && InterlockedCompareExchange(&Port->SinkConnected, 0, 0) == 0)
+        Port->SinkConnectMs = KeQueryInterruptTime() / 10000u;
     Prev = InterlockedExchange(&Port->SinkConnected, Connected ? 1 : 0);
     if ((Prev != 0) != (Connected != FALSE)) {
         DpAudioAcxNotifyJackChange(Port, Connected);
+        DpAudioPublishTelemetry(Port);
     }
 }
 
 /* ---- Ring allocation + stream start/stop ---- */
 
-NTSTATUS DpAudioPortConfigureRing(PDP_AUDIO_PORT Port, ULONG PacketSize, ULONG PacketCount)
+NTSTATUS DpAudioPortConfigureRing(PDP_AUDIO_PORT Port, ULONG PeriodBytes)
 {
     ULONG TotalBytes;
 
-    if (Port == NULL || !Port->Present || PacketSize == 0u || PacketCount == 0u)
-        return STATUS_INVALID_PARAMETER;
-    if ((PacketSize & 3u) != 0u || PacketCount > 32u || PacketSize > 65536u)
+    if (Port == NULL || !Port->Present || PeriodBytes == 0u ||
+        (PeriodBytes % DP_AUDIO_CLIENT_FRAME_BYTES) != 0u || PeriodBytes > 256u * 1024u)
         return STATUS_INVALID_PARAMETER;
 
     DpAudioPortReleaseRing(Port);
 
-    TotalBytes = PacketSize * PacketCount;
+    TotalBytes = PeriodBytes * DP_AUDIO_DMA_PERIODS;
     TotalBytes = (TotalBytes + DP_AUDIO_DART_PAGE_SIZE - 1u) & ~(DP_AUDIO_DART_PAGE_SIZE - 1u);
     if (TotalBytes > 2u * 1024u * 1024u)
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -215,6 +270,8 @@ NTSTATUS DpAudioPortConfigureRing(PDP_AUDIO_PORT Port, ULONG PacketSize, ULONG P
 
     if (Port->Ring.RingVa == NULL || Port->Ring.L1Va == NULL || Port->Ring.L2Va == NULL) {
         DpAudioPortReleaseRing(Port);
+        Port->StartStatus = (ULONG)STATUS_INSUFFICIENT_RESOURCES;
+        DpAudioPublishTelemetry(Port);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -222,10 +279,9 @@ NTSTATUS DpAudioPortConfigureRing(PDP_AUDIO_PORT Port, ULONG PacketSize, ULONG P
     Port->Ring.RingBytes = TotalBytes;
     Port->Ring.IovaBase = DP_AUDIO_RING_IOVA_BASE;
     Port->Ring.Mapped = TRUE;
-    Port->PacketSize = PacketSize;
-    Port->PacketCount = PacketCount;
+    Port->PeriodBytes = PeriodBytes;
 
-    DpDartProgramSid30(Port);
+    /* The DART is programmed as the stream starts, once the block is powered. */
     return STATUS_SUCCESS;
 }
 
@@ -234,8 +290,7 @@ VOID DpAudioPortReleaseRing(PDP_AUDIO_PORT Port)
     if (Port == NULL)
         return;
 
-    if (Port->AdmacVa != NULL && Port->AdmacState.running)
-        DpAudioPortStopStream(Port);
+    DpAudioPortStopStream(Port);
 
     if (Port->Ring.RingRawVa != NULL) {
         MmFreeContiguousMemory(Port->Ring.RingRawVa);
@@ -254,150 +309,232 @@ VOID DpAudioPortReleaseRing(PDP_AUDIO_PORT Port)
     }
     Port->Ring.Mapped = FALSE;
     Port->Ring.RingBytes = 0u;
-    Port->PacketSize = 0u;
-    Port->PacketCount = 0u;
+    Port->PeriodBytes = 0u;
 }
 
+static NTSTATUS DpAudioLinkOp(PDP_AUDIO_PORT Port, enum asi_dcp_av_link_op Op)
+{
+    return DpAudioSendAvOp(Port, AURORA_DCP_AV_MSG_LINK_OP, Op, TRUE);
+}
+
+/* Open the sink's audio service and prepare its link for the stream's format. */
+static NTSTATUS DpAudioPortPrepareLink(PDP_AUDIO_PORT Port)
+{
+    NTSTATUS Status = STATUS_DEVICE_NOT_CONNECTED;
+    LARGE_INTEGER Delay;
+    ULONGLONG Elapsed;
+    ULONG Try;
+
+    if (InterlockedCompareExchange(&Port->SinkConnected, 0, 0) == 0)
+        return STATUS_DEVICE_NOT_CONNECTED;
+
+    Elapsed = KeQueryInterruptTime() / 10000u - Port->SinkConnectMs;
+    if (Elapsed < DP_AUDIO_SINK_SETTLE_MS) {
+        Delay.QuadPart = -(LONGLONG)((DP_AUDIO_SINK_SETTLE_MS - Elapsed) * 10000u);
+        KeDelayExecutionThread(KernelMode, FALSE, &Delay);
+    }
+
+    for (Try = 0; Try < DP_AUDIO_LINK_RETRIES; ++Try) {
+        if (InterlockedCompareExchange(&Port->SinkConnected, 0, 0) == 0)
+            return STATUS_DEVICE_NOT_CONNECTED;
+        Status = DpAudioLinkOp(Port, ASI_DCP_AV_OP_OPEN);
+        if (NT_SUCCESS(Status)) {
+            Port->LinkOpen = TRUE;
+            Status = DpAudioLinkOp(Port, ASI_DCP_AV_OP_PREPARE);
+            if (NT_SUCCESS(Status)) {
+                Port->LinkPrepared = TRUE;
+                return STATUS_SUCCESS;
+            }
+            (VOID)DpAudioLinkOp(Port, ASI_DCP_AV_OP_CLOSE);
+            Port->LinkOpen = FALSE;
+        }
+        Delay.QuadPart = -(LONGLONG)(DP_AUDIO_LINK_RETRY_MS * 10000u);
+        KeDelayExecutionThread(KernelMode, FALSE, &Delay);
+    }
+    return Status;
+}
+
+/* StreamLock held. The DMA runs before the link starts, as the link takes samples at
+ * once; and the link is stopped before the DMA. */
 NTSTATUS DpAudioPortStartStream(PDP_AUDIO_PORT Port, ULONG SampleRate,
                                 ULONG Channels, ULONG SampleBits)
 {
-    ULONG ActiveRingBytes;
+    NTSTATUS Status;
     int rc;
 
     if (Port == NULL || !Port->Present || Port->AdmacVa == NULL || !Port->Ring.Mapped)
         return STATUS_DEVICE_NOT_READY;
 
+    DpAudioPortStopStream(Port);
+
     Port->SampleRate = SampleRate;
     Port->Channels = Channels;
     Port->SampleBits = SampleBits;
-    Port->FrameBytes = Channels * ((SampleBits == 16u) ? 2u : 4u);
-    ActiveRingBytes = Port->PacketSize * Port->PacketCount;
+    Port->Starts++;
 
-    /* Hold dcpextN awake while ADMAC DMA runs, then prepare & start DCP AV link. */
-    (VOID)DpAudioSendAvOp(Port, AURORA_DCP_AV_MSG_POWER_HOLD, ASI_DCP_AV_OP_OPEN, TRUE);
-    Port->PowerHeld = TRUE;
+    Status = DpAudioPortPowerUp(Port);
+    if (!NT_SUCCESS(Status))
+        goto done;
+    Status = DpAudioPortPrepareLink(Port);
+    if (!NT_SUCCESS(Status))
+        goto done;
 
-    DpPmgrSetPower(Port->PmgrVa, TRUE);
+    DpDartProgramSid30(Port);
+    RtlZeroMemory(Port->Ring.RingVa, Port->Ring.RingBytes);
+    KeMemoryBarrier();
+
+    WdfSpinLockAcquire(Port->HwLock);
+    Port->PeriodsCompleted = 0;
+    Port->Restarts = 0;
+    InterlockedExchange(&Port->PendingCause, 0);
+    dp_admac_configure_tx0(&g_DpMmioOps, (void *)Port->AdmacVa, 32u);
     dp_admac_apply_control_tunables(
         Port->CedVa ? &g_DpMmioOps : NULL, (void *)Port->CedVa,
         Port->SswVa ? &g_DpMmioOps : NULL, (void *)Port->SswVa,
         Port->HasTunables ? &Port->Tunables : NULL);
-    DpDartProgramSid30(Port);
-
-    (VOID)DpAudioSendAvOp(Port, AURORA_DCP_AV_MSG_LINK_OP, ASI_DCP_AV_OP_OPEN, TRUE);
-    if (NT_SUCCESS(DpAudioSendAvOp(Port, AURORA_DCP_AV_MSG_LINK_OP, ASI_DCP_AV_OP_PREPARE, TRUE))) {
-        Port->LinkPrepared = TRUE;
-        (VOID)DpAudioSendAvOp(Port, AURORA_DCP_AV_MSG_LINK_OP, ASI_DCP_AV_OP_START, TRUE);
-        (VOID)DpAudioSendAvOp(Port, AURORA_DCP_AV_MSG_LINK_OP, ASI_DCP_AV_OP_QUERY, TRUE);
+    rc = dp_admac_start_cyclic(&g_DpMmioOps, (void *)Port->AdmacVa, &Port->AdmacState,
+                               Port->Ring.IovaBase,
+                               Port->PeriodBytes * DP_AUDIO_DMA_PERIODS, Port->PeriodBytes);
+    WdfSpinLockRelease(Port->HwLock);
+    if (rc != 0) {
+        Status = STATUS_UNSUCCESSFUL;
+        goto done;
     }
 
-    WdfSpinLockAcquire(Port->HwLock);
-    Port->PacketsCompleted = 0;
-    dp_admac_configure_tx0(&g_DpMmioOps, (void *)Port->AdmacVa,
-                           (SampleBits == 16u) ? 16u : 32u);
-    rc = dp_admac_start_cyclic(&g_DpMmioOps, (void *)Port->AdmacVa,
-                               &Port->AdmacState, Port->Ring.IovaBase,
-                               ActiveRingBytes, Port->PacketSize);
-    WdfSpinLockRelease(Port->HwLock);
+    Status = DpAudioLinkOp(Port, ASI_DCP_AV_OP_START);
+    if (NT_SUCCESS(Status)) {
+        Port->LinkStarted = TRUE;
+        (VOID)DpAudioLinkOp(Port, ASI_DCP_AV_OP_QUERY);
+    }
 
-    return (rc == 0) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+done:
+    Port->StartStatus = (ULONG)Status;
+    if (!NT_SUCCESS(Status))
+        DpAudioPortStopStream(Port);
+    DpAudioPublishTelemetry(Port);
+    return Status;
 }
 
 VOID DpAudioPortStopStream(PDP_AUDIO_PORT Port)
 {
+    BOOLEAN Ran;
+
     if (Port == NULL || !Port->Present)
         return;
 
+    Ran = Port->LinkPrepared;
+    if (Port->LinkStarted) {
+        (VOID)DpAudioLinkOp(Port, ASI_DCP_AV_OP_QUERY);
+        (VOID)DpAudioLinkOp(Port, ASI_DCP_AV_OP_STOP);
+        Port->LinkStarted = FALSE;
+    }
+
     WdfSpinLockAcquire(Port->HwLock);
-    if (Port->AdmacVa != NULL && Port->AdmacState.running)
+    if (Port->AdmacVa != NULL && Port->Powered &&
+        (Port->AdmacState.running || Port->AdmacState.error)) {
         dp_admac_stop(&g_DpMmioOps, (void *)Port->AdmacVa, &Port->AdmacState);
+        Port->AdmacState.error = false;
+    }
     WdfSpinLockRelease(Port->HwLock);
 
     if (Port->LinkPrepared) {
-        (VOID)DpAudioSendAvOp(Port, AURORA_DCP_AV_MSG_LINK_OP, ASI_DCP_AV_OP_STOP, TRUE);
-        (VOID)DpAudioSendAvOp(Port, AURORA_DCP_AV_MSG_LINK_OP, ASI_DCP_AV_OP_UNPREPARE, TRUE);
-        (VOID)DpAudioSendAvOp(Port, AURORA_DCP_AV_MSG_LINK_OP, ASI_DCP_AV_OP_CLOSE, TRUE);
+        (VOID)DpAudioLinkOp(Port, ASI_DCP_AV_OP_UNPREPARE);
         Port->LinkPrepared = FALSE;
     }
-    if (Port->PowerHeld) {
-        (VOID)DpAudioSendAvOp(Port, AURORA_DCP_AV_MSG_POWER_HOLD, ASI_DCP_AV_OP_CLOSE, FALSE);
-        Port->PowerHeld = FALSE;
+    if (Port->LinkOpen) {
+        (VOID)DpAudioLinkOp(Port, ASI_DCP_AV_OP_CLOSE);
+        Port->LinkOpen = FALSE;
     }
-}
-
-NTSTATUS DpAudioPortGetPosition(PDP_AUDIO_PORT Port, ULONGLONG *CompletedBytes)
-{
-    if (Port == NULL || CompletedBytes == NULL)
-        return STATUS_INVALID_PARAMETER;
-
-    WdfSpinLockAcquire(Port->HwLock);
-    *CompletedBytes = Port->PacketsCompleted * (ULONGLONG)Port->PacketSize;
-    WdfSpinLockRelease(Port->HwLock);
-    return STATUS_SUCCESS;
+    if (Ran)
+        DpAudioPublishTelemetry(Port);
 }
 
 /* ---- Interrupt ISR & DPC ---- */
 
+static PDP_AUDIO_PORT DpAudioPortFromInterrupt(WDFINTERRUPT Interrupt)
+{
+    PDP_AUDIO_DEVICE Dev = DpAudioGetContext(WdfInterruptGetDevice(Interrupt));
+    ULONG i;
+
+    for (i = 0; i < DP_AUDIO_MAX_PORTS; ++i) {
+        if (Dev->Ports[i].Interrupt == Interrupt)
+            return &Dev->Ports[i];
+    }
+    return NULL;
+}
+
 static BOOLEAN DpAudioEvtInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
 {
-    WDFDEVICE Device = WdfInterruptGetDevice(Interrupt);
-    PDP_AUDIO_DEVICE Dev = DpAudioGetContext(Device);
-    PDP_AUDIO_PORT Port = NULL;
-    ULONG i;
-    UINT32 Status;
+    PDP_AUDIO_PORT Port = DpAudioPortFromInterrupt(Interrupt);
+    uint32_t Cause = 0u;
 
     UNREFERENCED_PARAMETER(MessageID);
 
-    for (i = 0; i < DP_AUDIO_MAX_PORTS; ++i) {
-        if (Dev->Ports[i].Interrupt == Interrupt) {
-            Port = &Dev->Ports[i];
-            break;
-        }
+    if (Port == NULL || Port->AdmacVa == NULL || !Port->Powered)
+        return FALSE;
+
+    /* The line is level-high: everything that holds it up is acknowledged here. */
+    if (!dp_admac_ack_irq(&g_DpMmioOps, (void *)Port->AdmacVa,
+                          Port->AdmacState.irq_index, &Cause))
+        return FALSE;
+    if (Cause != 0u) {
+        InterlockedOr(&Port->PendingCause, (LONG)Cause);
+        WdfInterruptQueueDpcForIsr(Interrupt);
     }
-
-    if (Port == NULL || Port->AdmacVa == NULL)
-        return FALSE;
-
-    Status = DpMmioRead32((void *)Port->AdmacVa,
-                          DP_ADMAC_REG_CH_INTSTATUS(Port->AdmacState.irq_index));
-    if (Status == 0u)
-        return FALSE;
-
-    /* Mask until DPC drains reports cleanly. */
-    DpMmioWrite32((void *)Port->AdmacVa,
-                  DP_ADMAC_REG_CH_INTMASK(Port->AdmacState.irq_index), 0u);
-    WdfInterruptQueueDpcForIsr(Interrupt);
     return TRUE;
 }
 
 static VOID DpAudioEvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject)
 {
-    WDFDEVICE Device = (WDFDEVICE)AssociatedObject;
-    PDP_AUDIO_DEVICE Dev = DpAudioGetContext(Device);
-    PDP_AUDIO_PORT Port = NULL;
-    ULONG i;
-    UINT32 Completed;
+    PDP_AUDIO_PORT Port = DpAudioPortFromInterrupt(Interrupt);
+    ULONG Done[DP_ADMAC_REPORT_SLOTS];
+    ULONG DoneCount = 0u;
+    ACXSTREAM Stream = NULL;
+    LARGE_INTEGER Qpc;
+    UINT32 Cause, Completed, i;
 
-    for (i = 0; i < DP_AUDIO_MAX_PORTS; ++i) {
-        if (Dev->Ports[i].Interrupt == Interrupt) {
-            Port = &Dev->Ports[i];
-            break;
-        }
-    }
-    if (Port == NULL || Port->AdmacVa == NULL)
+    UNREFERENCED_PARAMETER(AssociatedObject);
+
+    if (Port == NULL || Port->AdmacVa == NULL || !Port->Powered)
         return;
 
+    Qpc = KeQueryPerformanceCounter(NULL);
     WdfSpinLockAcquire(Port->HwLock);
-    Completed = dp_admac_handle_irq(&g_DpMmioOps, (void *)Port->AdmacVa, &Port->AdmacState);
-    if (Completed > 0u)
-        Port->PacketsCompleted += Completed;
-    if (Port->AdmacState.running) {
-        UINT32 Mask = DP_ADMAC_STATUS_REPORT | DP_ADMAC_STATUS_ERR |
-                      (Port->AdmacState.reported ? DP_ADMAC_STATUS_RUNNING_ERR : 0u);
-        DpMmioWrite32((void *)Port->AdmacVa,
-                      DP_ADMAC_REG_CH_INTMASK(Port->AdmacState.irq_index), Mask);
+    Cause = (UINT32)InterlockedExchange(&Port->PendingCause, 0);
+    Completed = dp_admac_handle_cause(&g_DpMmioOps, (void *)Port->AdmacVa,
+                                      &Port->AdmacState, Cause);
+    for (i = 0; i < Completed; ++i) {
+        ULONG Packet;
+        Port->PeriodsCompleted++;
+        if (DpAudioRenderPeriodLocked(Port, (ULONGLONG)Qpc.QuadPart, &Packet) &&
+            DoneCount < ARRAYSIZE(Done))
+            Done[DoneCount++] = Packet;
+    }
+    if (Port->AdmacState.error && !Port->AdmacState.running &&
+        Port->Restarts < DP_AUDIO_MAX_RESTARTS) {
+        /* The client's clock must not stand still: begin the ring again. */
+        Port->DmaErrors++;
+        Port->LastErrorCause = Port->AdmacState.error_cause;
+        Port->Restarts++;
+        Port->PeriodsCompleted = 0;
+        RtlZeroMemory(Port->Ring.RingVa, Port->Ring.RingBytes);
+        KeMemoryBarrier();
+        (VOID)dp_admac_start_cyclic(&g_DpMmioOps, (void *)Port->AdmacVa,
+                                    &Port->AdmacState, Port->Ring.IovaBase,
+                                    Port->PeriodBytes * DP_AUDIO_DMA_PERIODS,
+                                    Port->PeriodBytes);
+    }
+    if (DoneCount != 0u && Port->ActiveStream != NULL) {
+        Stream = Port->ActiveStream;
+        WdfObjectReference(Stream);
     }
     WdfSpinLockRelease(Port->HwLock);
+
+    if (Stream != NULL) {
+        for (i = 0; i < DoneCount; ++i)
+            (VOID)AcxRtStreamNotifyPacketComplete(Stream, Done[i], (ULONGLONG)Qpc.QuadPart);
+        WdfObjectDereference(Stream);
+    }
 }
 
 /* ---- Diagnostics ---- */
@@ -593,18 +730,20 @@ static NTSTATUS DpAudioEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previ
 
     UNREFERENCED_PARAMETER(PreviousState);
 
-    /* Re-apply CED/SSW tunables and reprogram isoc-dart after boot or S0ix/S4 resume. */
+    /* Power the audio blocks and re-apply the control tunables after boot or resume.
+     * The isoc DART is programmed as a stream starts. */
     for (i = 0; i < DP_AUDIO_MAX_PORTS; ++i) {
         PDP_AUDIO_PORT Port = &Dev->Ports[i];
         if (!Port->Present)
             continue;
-        DpPmgrSetPower(Port->PmgrVa, TRUE);
-        dp_admac_apply_control_tunables(
-            Port->CedVa ? &g_DpMmioOps : NULL, (void *)Port->CedVa,
-            Port->SswVa ? &g_DpMmioOps : NULL, (void *)Port->SswVa,
-            Port->HasTunables ? &Port->Tunables : NULL);
-        if (Port->Ring.Mapped)
-            DpDartProgramSid30(Port);
+        Port->Powered = FALSE;
+        if (NT_SUCCESS(DpAudioPortPowerUp(Port))) {
+            dp_admac_apply_control_tunables(
+                Port->CedVa ? &g_DpMmioOps : NULL, (void *)Port->CedVa,
+                Port->SswVa ? &g_DpMmioOps : NULL, (void *)Port->SswVa,
+                Port->HasTunables ? &Port->Tunables : NULL);
+        }
+        DpAudioPublishTelemetry(Port);
     }
 
     /* Ask AppleDisplayExtSession for current sink plug states. */
@@ -627,8 +766,12 @@ static NTSTATUS DpAudioEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target
     UNREFERENCED_PARAMETER(TargetState);
 
     for (i = 0; i < DP_AUDIO_MAX_PORTS; ++i) {
-        if (Dev->Ports[i].Present)
-            DpAudioPortStopStream(&Dev->Ports[i]);
+        PDP_AUDIO_PORT Port = &Dev->Ports[i];
+        if (!Port->Present)
+            continue;
+        WdfWaitLockAcquire(Port->StreamLock, NULL);
+        DpAudioPortStopStream(Port);
+        WdfWaitLockRelease(Port->StreamLock);
     }
     return STATUS_SUCCESS;
 }

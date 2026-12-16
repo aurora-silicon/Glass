@@ -14,6 +14,7 @@
 #define DP_AUDIO_MAX_PORTS          2u
 #define DP_AUDIO_ISOC_DART_SID      30u
 #define DP_AUDIO_DART_PAGE_SIZE     16384u /* 16 KiB Apple T8110 DART page */
+#define DP_AUDIO_DART_MAX_PA        0x3FFFFFFFFFFLL /* 42-bit output addresses */
 #define DP_AUDIO_RING_IOVA_BASE     UINT64_C(0x00100000)
 
 /* T8110 DART registers (16 KiB pages, 36-bit 2-level L1->L2 walk).
@@ -50,6 +51,38 @@ typedef struct _DP_AUDIO_DART_RING {
     BOOLEAN          Mapped;
 } DP_AUDIO_DART_RING, *PDP_AUDIO_DART_RING;
 
+/* The DMA plays its own non-cached ring; the client's packets are ordinary memory.
+ * Each finished DMA period copies the client's next chunk this many periods ahead,
+ * so a client that runs late is heard as silence, never as a stale period. */
+#define DP_AUDIO_DMA_PERIODS        8u
+#define DP_AUDIO_LEAD_PERIODS       3u
+#define DP_AUDIO_CHUNK_MIN_BYTES    1920u /* 5 ms at 48 kHz */
+#define DP_AUDIO_CLIENT_FRAME_BYTES 8u    /* stereo, 24 valid bits in 32 */
+#define DP_AUDIO_MAX_RESTARTS       8u
+
+/* A sink needs this long after it connects before its first link holds. */
+#define DP_AUDIO_SINK_SETTLE_MS     1500u
+/* The service can refuse while the display wakes; it is back within a second. */
+#define DP_AUDIO_LINK_RETRIES       10u
+#define DP_AUDIO_LINK_RETRY_MS      100u
+
+/* The client's side of a stream. Guarded by the port's HwLock. */
+typedef struct _DP_AUDIO_RENDER {
+    PMDL      Mdl;
+    PUCHAR    Va;
+    ULONG     PacketCount;
+    ULONG     PacketSize;
+    ULONG     ChunkBytes;
+    ULONGLONG CopiedBytes;    /* the client's clock; only moves forward */
+    ULONGLONG LastQpc;        /* when CopiedBytes last moved */
+    ULONG     LastClientPacket;
+    BOOLEAN   ClientPacketValid;
+    BOOLEAN   EosValid;
+    ULONG     EosPacket;
+    ULONG     EosLength;
+    ULONG     UnderrunChunks;
+} DP_AUDIO_RENDER, *PDP_AUDIO_RENDER;
+
 struct _DP_AUDIO_DEVICE;
 
 typedef struct _DP_AUDIO_PORT {
@@ -84,12 +117,22 @@ typedef struct _DP_AUDIO_PORT {
     ULONG            SampleRate;
     ULONG            Channels;
     ULONG            SampleBits;
-    ULONG            FrameBytes;
-    ULONG            PacketCount;
-    ULONG            PacketSize;
-    ULONGLONG        PacketsCompleted;
+    ULONG            PeriodBytes;
+    ULONGLONG        PeriodsCompleted;
+    ULONGLONG        SinkConnectMs;
+    DP_AUDIO_RENDER  Render;
+    volatile LONG    PendingCause;  /* acknowledged in the ISR, handled in the DPC */
+    BOOLEAN          Powered;
+    BOOLEAN          LinkOpen;
     BOOLEAN          LinkPrepared;
-    BOOLEAN          PowerHeld;
+    BOOLEAN          LinkStarted;
+
+    /* Telemetry (device registry key, Port<N>...) */
+    ULONG            Starts;
+    ULONG            StartStatus;
+    ULONG            Restarts;
+    ULONG            DmaErrors;
+    ULONG            LastErrorCause;
 
     /* ACX 1.1 objects */
     ACXCIRCUIT       Circuit;
@@ -111,15 +154,17 @@ typedef struct _DP_AUDIO_DEVICE {
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DP_AUDIO_DEVICE, DpAudioGetContext)
 
 /* Hardware + bridge helpers implemented in AppleDpAudio.c */
-NTSTATUS DpAudioPortConfigureRing(PDP_AUDIO_PORT Port, ULONG PacketSize, ULONG PacketCount);
+NTSTATUS DpAudioPortConfigureRing(PDP_AUDIO_PORT Port, ULONG PeriodBytes);
 VOID     DpAudioPortReleaseRing(PDP_AUDIO_PORT Port);
 NTSTATUS DpAudioPortStartStream(PDP_AUDIO_PORT Port, ULONG SampleRate,
                                 ULONG Channels, ULONG SampleBits);
 VOID     DpAudioPortStopStream(PDP_AUDIO_PORT Port);
-NTSTATUS DpAudioPortGetPosition(PDP_AUDIO_PORT Port, ULONGLONG *CompletedBytes);
 VOID     DpAudioPortUpdateJackState(PDP_AUDIO_PORT Port, BOOLEAN Connected);
 
 /* ACX 1.1 helpers implemented in AppleDpAcx.c */
+/* One DMA period finished: copy the client's next chunk. HwLock held, DISPATCH_LEVEL.
+ * Returns TRUE when that completed a client packet, and which one. */
+BOOLEAN  DpAudioRenderPeriodLocked(PDP_AUDIO_PORT Port, ULONGLONG Qpc, ULONG *CompletedPacket);
 NTSTATUS DpAudioAcxInitializeDevice(WDFDEVICE Device);
 NTSTATUS DpAudioAcxCreateCircuits(PDP_AUDIO_DEVICE Dev);
 VOID     DpAudioAcxNotifyJackChange(PDP_AUDIO_PORT Port, BOOLEAN Connected);

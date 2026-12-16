@@ -78,9 +78,6 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DP_AUDIO_CIRCUIT_CTX, DpAudioGetCircuitCtx)
 typedef struct _DP_AUDIO_STREAM_CTX {
     PDP_AUDIO_PORT Port;
     PACX_RTPACKET  Packets;
-    WDFMEMORY     *PacketMemory;
-    ULONG          PacketCount;
-    ULONG          PacketSize;
     ULONG          SampleRate;
     ULONG          Channels;
     ULONG          SampleBits;
@@ -121,11 +118,10 @@ static NTSTATUS DpAudioPopulateFormatList(WDFDEVICE Device, ACXDATAFORMATLIST Li
         ULONG ValidBits;
         ULONG ContainerBits;
     } Formats[] = {
-        { 48000u, 24u, 32u }, /* Default (matches M5 fw 27 (1,2,24,48000)) */
-        { 48000u, 16u, 16u },
+        /* The link carries 24 bits in 32 at every rate; the mixer converts the rest. */
+        { 48000u, 24u, 32u }, /* default */
         { 44100u, 24u, 32u },
-        { 44100u, 16u, 16u },
-        { 32000u, 16u, 16u },
+        { 32000u, 24u, 32u },
     };
     WDF_OBJECT_ATTRIBUTES Attrs;
     NTSTATUS Status;
@@ -183,22 +179,82 @@ static NTSTATUS DpAudioCreateFormatList(WDFDEVICE Device, ACXDATAFORMATLIST *Out
 
 static VOID DpAudioFreeStreamPackets(PDP_AUDIO_STREAM_CTX Ctx)
 {
-    ULONG i;
+    PDP_AUDIO_RENDER Render = &Ctx->Port->Render;
+    PMDL Mdl;
+    PUCHAR Va;
 
-    if (Ctx->PacketMemory != NULL) {
-        for (i = 0; i < Ctx->PacketCount; ++i) {
-            if (Ctx->PacketMemory[i] != NULL)
-                WdfObjectDelete(Ctx->PacketMemory[i]);
-        }
-        ExFreePoolWithTag(Ctx->PacketMemory, DP_AUDIO_POOL_TAG);
-        Ctx->PacketMemory = NULL;
+    WdfSpinLockAcquire(Ctx->Port->HwLock);
+    Mdl = Render->Mdl;
+    Va = Render->Va;
+    RtlZeroMemory(Render, sizeof(*Render));
+    WdfSpinLockRelease(Ctx->Port->HwLock);
+
+    if (Mdl != NULL) {
+        if (Va != NULL)
+            MmUnmapLockedPages(Va, Mdl);
+        MmFreePagesFromMdl(Mdl);
+        ExFreePool(Mdl);
     }
     if (Ctx->Packets != NULL) {
         ExFreePoolWithTag(Ctx->Packets, DP_AUDIO_POOL_TAG);
         Ctx->Packets = NULL;
     }
-    Ctx->PacketCount = 0;
-    Ctx->PacketSize = 0;
+}
+
+/* Packets the client released are played; everything else is silence. A client that
+ * never sets a packet writes straight into the buffer and is read as it goes. */
+static ULONG DpAudioPlayableBytes(const DP_AUDIO_RENDER *Render, ULONG Packet)
+{
+    LONG Ahead;
+
+    if (!Render->ClientPacketValid)
+        return Render->PacketSize;
+    Ahead = (LONG)(Render->LastClientPacket - Packet);
+    if (Ahead < 0 || (ULONG)Ahead >= Render->PacketCount)
+        return 0u;
+    if (Render->EosValid && Packet == Render->EosPacket)
+        return Render->EosLength;
+    return Render->PacketSize;
+}
+
+BOOLEAN DpAudioRenderPeriodLocked(PDP_AUDIO_PORT Port, ULONGLONG Qpc, ULONG *CompletedPacket)
+{
+    PDP_AUDIO_RENDER Render = &Port->Render;
+    ULONG Chunk = Render->ChunkBytes;
+    ULONG Packet, InPacket, Playable, Slot, i;
+    volatile LONG *Dst;
+    const LONG *Src;
+
+    if (Render->Va == NULL || Chunk == 0u || Chunk != Port->PeriodBytes ||
+        Port->Ring.RingVa == NULL)
+        return FALSE;
+
+    Packet = (ULONG)(Render->CopiedBytes / Render->PacketSize);
+    InPacket = (ULONG)(Render->CopiedBytes % Render->PacketSize);
+    Playable = DpAudioPlayableBytes(Render, Packet);
+    Playable = (Playable > InPacket) ? min(Playable - InPacket, Chunk) : 0u;
+    if (Playable == 0u)
+        Render->UnderrunChunks++;
+
+    /* PeriodsCompleted already counts the period that just ended. */
+    Slot = (ULONG)((Port->PeriodsCompleted - 1u + DP_AUDIO_LEAD_PERIODS) % DP_AUDIO_DMA_PERIODS);
+    Dst = (volatile LONG *)((PUCHAR)Port->Ring.RingVa + (SIZE_T)Slot * Chunk);
+    Src = (const LONG *)(Render->Va +
+                         (SIZE_T)((Render->CopiedBytes / Render->PacketSize) % Render->PacketCount) *
+                             Render->PacketSize + InPacket);
+    /* The client's 24 bits are at the top of the word, the port's at the bottom. */
+    for (i = 0; i < Playable / sizeof(LONG); ++i)
+        Dst[i] = Src[i] >> 8;
+    for (; i < Chunk / sizeof(LONG); ++i)
+        Dst[i] = 0;
+    KeMemoryBarrier();
+
+    Render->CopiedBytes += Chunk;
+    Render->LastQpc = Qpc;
+    if (InPacket + Chunk < Render->PacketSize)
+        return FALSE;
+    *CompletedPacket = Packet;
+    return TRUE;
 }
 
 static NTSTATUS DpAudioEvtStreamPrepareHardware(ACXSTREAM Stream)
@@ -211,9 +267,22 @@ static NTSTATUS DpAudioEvtStreamReleaseHardware(ACXSTREAM Stream)
 {
     PDP_AUDIO_STREAM_CTX Ctx = DpAudioGetStreamCtx(Stream);
     if (Ctx && Ctx->Port) {
-        WdfWaitLockAcquire(Ctx->Port->StreamLock, NULL);
-        DpAudioPortStopStream(Ctx->Port);
-        WdfWaitLockRelease(Ctx->Port->StreamLock);
+        PDP_AUDIO_PORT Port = Ctx->Port;
+        PDP_AUDIO_RENDER Render = &Port->Render;
+
+        WdfWaitLockAcquire(Port->StreamLock, NULL);
+        if (Port->ActiveStream == Stream) {
+            DpAudioPortStopStream(Port);
+            WdfSpinLockAcquire(Port->HwLock);
+            Port->ActiveStream = NULL;
+            Render->CopiedBytes = 0;
+            Render->LastQpc = 0;
+            Render->LastClientPacket = 0;
+            Render->ClientPacketValid = FALSE;
+            Render->EosValid = FALSE;
+            WdfSpinLockRelease(Port->HwLock);
+        }
+        WdfWaitLockRelease(Port->StreamLock);
     }
     return STATUS_SUCCESS;
 }
@@ -227,6 +296,11 @@ static NTSTATUS DpAudioEvtStreamRun(ACXSTREAM Stream)
         return STATUS_INVALID_DEVICE_STATE;
 
     WdfWaitLockAcquire(Ctx->Port->StreamLock, NULL);
+    if (Ctx->Packets == NULL ||
+        (Ctx->Port->ActiveStream != NULL && Ctx->Port->ActiveStream != Stream)) {
+        WdfWaitLockRelease(Ctx->Port->StreamLock);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
     Ctx->Port->ActiveStream = Stream;
     Status = DpAudioPortStartStream(Ctx->Port, Ctx->SampleRate,
                                     Ctx->Channels, Ctx->SampleBits);
@@ -249,9 +323,15 @@ static NTSTATUS DpAudioEvtStreamPause(ACXSTREAM Stream)
 
 static NTSTATUS DpAudioEvtStreamGetHwLatency(ACXSTREAM Stream, ULONG *FifoSize, ULONG *Delay)
 {
-    UNREFERENCED_PARAMETER(Stream);
-    *FifoSize = 0x1000u; /* DISPLAY_FIFOCTL limit = 4096 bytes */
-    *Delay = 100000u;    /* 10 ms nominal */
+    PDP_AUDIO_STREAM_CTX Ctx = DpAudioGetStreamCtx(Stream);
+    ULONGLONG Frames;
+
+    if (Ctx == NULL || Ctx->Port == NULL || Ctx->SampleRate == 0u)
+        return STATUS_INVALID_DEVICE_STATE;
+    Frames = (ULONGLONG)Ctx->Port->Render.ChunkBytes / DP_AUDIO_CLIENT_FRAME_BYTES *
+             DP_AUDIO_LEAD_PERIODS;
+    *FifoSize = 0x1000u; /* the FIFO limit the channel is set to */
+    *Delay = (ULONG)(Frames * 10000000u / Ctx->SampleRate);
     return STATUS_SUCCESS;
 }
 
@@ -259,70 +339,87 @@ static NTSTATUS DpAudioEvtStreamAllocateRtPackets(ACXSTREAM Stream, ULONG Packet
                                                   ULONG PacketSize, PACX_RTPACKET *Packets)
 {
     PDP_AUDIO_STREAM_CTX Ctx = DpAudioGetStreamCtx(Stream);
+    PHYSICAL_ADDRESS Low, High, Skip;
     PDP_AUDIO_PORT Port;
     PACX_RTPACKET Pkts = NULL;
-    WDFMEMORY *Mems = NULL;
+    PMDL Mdl = NULL;
+    PVOID Va = NULL;
+    SIZE_T Bytes;
+    ULONG Chunk, i;
     NTSTATUS Status;
-    ULONG i;
 
-    if (Ctx == NULL || Ctx->Port == NULL || PacketCount == 0u || PacketSize == 0u)
+    if (Ctx == NULL || Ctx->Port == NULL || Packets == NULL || PacketCount == 0u ||
+        PacketCount > 64u || PacketSize == 0u || PacketSize > 1024u * 1024u ||
+        (PacketSize % DP_AUDIO_CLIENT_FRAME_BYTES) != 0u)
         return STATUS_INVALID_PARAMETER;
     Port = Ctx->Port;
 
-    DpAudioFreeStreamPackets(Ctx);
+    /* Short DMA periods, so the fixed lead costs little; always a divisor of the packet. */
+    Chunk = PacketSize;
+    while ((Chunk % (2u * DP_AUDIO_CLIENT_FRAME_BYTES)) == 0u &&
+           Chunk / 2u >= DP_AUDIO_CHUNK_MIN_BYTES)
+        Chunk /= 2u;
 
     WdfWaitLockAcquire(Port->StreamLock, NULL);
-    Status = DpAudioPortConfigureRing(Port, PacketSize, PacketCount);
-    WdfWaitLockRelease(Port->StreamLock);
+    if (Ctx->Packets != NULL || Port->Render.Mdl != NULL) {
+        Status = STATUS_DEVICE_BUSY;
+        goto done;
+    }
+    Status = DpAudioPortConfigureRing(Port, Chunk);
     if (!NT_SUCCESS(Status))
-        return Status;
+        goto done;
 
+    Status = STATUS_INSUFFICIENT_RESOURCES;
     Pkts = (PACX_RTPACKET)ExAllocatePool2(POOL_FLAG_NON_PAGED,
                                           sizeof(ACX_RTPACKET) * PacketCount,
                                           DP_AUDIO_POOL_TAG);
-    Mems = (WDFMEMORY *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
-                                        sizeof(WDFMEMORY) * PacketCount,
-                                        DP_AUDIO_POOL_TAG);
-    if (Pkts == NULL || Mems == NULL) {
-        Status = STATUS_INSUFFICIENT_RESOURCES;
+    Bytes = ROUND_TO_PAGES((SIZE_T)PacketSize * PacketCount);
+    Low.QuadPart = 0;
+    High.QuadPart = -1;
+    Skip.QuadPart = 0;
+    Mdl = MmAllocatePagesForMdlEx(Low, High, Skip, Bytes, MmCached,
+                                  MM_ALLOCATE_FULLY_REQUIRED);
+    if (Mdl != NULL)
+        Va = MmGetSystemAddressForMdlSafe(Mdl, NormalPagePriority | MdlMappingNoExecute);
+    if (Pkts == NULL || Va == NULL)
         goto fail;
-    }
+    RtlZeroMemory(Va, Bytes);
 
+    /* One buffer, described by the first packet; the others are offsets into it. */
     for (i = 0; i < PacketCount; ++i) {
-        WDF_OBJECT_ATTRIBUTES Attrs;
-        PUCHAR Slice = (PUCHAR)Port->Ring.RingVa + (SIZE_T)i * PacketSize;
-
-        WDF_OBJECT_ATTRIBUTES_INIT(&Attrs);
-        Attrs.ParentObject = Stream;
-        Status = WdfMemoryCreatePreallocated(&Attrs, Slice, PacketSize, &Mems[i]);
-        if (!NT_SUCCESS(Status))
-            goto fail;
-
         ACX_RTPACKET_INIT(&Pkts[i]);
-        WDF_MEMORY_DESCRIPTOR_INIT_HANDLE(&Pkts[i].RtPacketBuffer, Mems[i], NULL);
-        Pkts[i].RtPacketOffset = 0;
+        if (i == 0u)
+            WDF_MEMORY_DESCRIPTOR_INIT_MDL(&Pkts[i].RtPacketBuffer, Mdl, (ULONG)Bytes);
+        else
+            Pkts[i].RtPacketBuffer.Type = WdfMemoryDescriptorTypeInvalid;
+        Pkts[i].RtPacketOffset = i * PacketSize;
         Pkts[i].RtPacketSize = PacketSize;
     }
 
+    WdfSpinLockAcquire(Port->HwLock);
+    RtlZeroMemory(&Port->Render, sizeof(Port->Render));
+    Port->Render.Mdl = Mdl;
+    Port->Render.Va = (PUCHAR)Va;
+    Port->Render.PacketCount = PacketCount;
+    Port->Render.PacketSize = PacketSize;
+    Port->Render.ChunkBytes = Chunk;
+    WdfSpinLockRelease(Port->HwLock);
     Ctx->Packets = Pkts;
-    Ctx->PacketMemory = Mems;
-    Ctx->PacketCount = PacketCount;
-    Ctx->PacketSize = PacketSize;
     *Packets = Pkts;
-    return STATUS_SUCCESS;
+    Status = STATUS_SUCCESS;
+    goto done;
 
 fail:
-    if (Mems != NULL) {
-        for (i = 0; i < PacketCount; ++i) {
-            if (Mems[i] != NULL)
-                WdfObjectDelete(Mems[i]);
-        }
-        ExFreePoolWithTag(Mems, DP_AUDIO_POOL_TAG);
+    if (Mdl != NULL) {
+        if (Va != NULL)
+            MmUnmapLockedPages(Va, Mdl);
+        MmFreePagesFromMdl(Mdl);
+        ExFreePool(Mdl);
     }
     if (Pkts != NULL)
         ExFreePoolWithTag(Pkts, DP_AUDIO_POOL_TAG);
-    WdfWaitLockAcquire(Port->StreamLock, NULL);
     DpAudioPortReleaseRing(Port);
+done:
     WdfWaitLockRelease(Port->StreamLock);
     return Status;
 }
@@ -335,37 +432,64 @@ static VOID DpAudioEvtStreamFreeRtPackets(ACXSTREAM Stream, PACX_RTPACKET Packet
     UNREFERENCED_PARAMETER(Packets);
     UNREFERENCED_PARAMETER(PacketCount);
 
-    if (Ctx == NULL)
+    if (Ctx == NULL || Ctx->Port == NULL || Ctx->Packets == NULL)
         return;
+    WdfWaitLockAcquire(Ctx->Port->StreamLock, NULL);
+    DpAudioPortReleaseRing(Ctx->Port);
     DpAudioFreeStreamPackets(Ctx);
-    if (Ctx->Port != NULL) {
-        WdfWaitLockAcquire(Ctx->Port->StreamLock, NULL);
-        DpAudioPortReleaseRing(Ctx->Port);
-        WdfWaitLockRelease(Ctx->Port->StreamLock);
-    }
+    WdfWaitLockRelease(Ctx->Port->StreamLock);
 }
 
 static NTSTATUS DpAudioEvtStreamSetRenderPacket(ACXSTREAM Stream, ULONG Packet,
                                                 ULONG Flags, ULONG EosPacketLength)
 {
-    UNREFERENCED_PARAMETER(Stream);
-    UNREFERENCED_PARAMETER(Packet);
-    UNREFERENCED_PARAMETER(Flags);
-    UNREFERENCED_PARAMETER(EosPacketLength);
-    /* Packets live directly inside the non-cached ADMAC cyclic DMA ring. */
-    KeMemoryBarrier();
-    return STATUS_SUCCESS;
+    PDP_AUDIO_STREAM_CTX Ctx = DpAudioGetStreamCtx(Stream);
+    PDP_AUDIO_RENDER Render;
+    NTSTATUS Status = STATUS_SUCCESS;
+    ULONG Current;
+    LONG Ahead;
+
+    if (Ctx == NULL || Ctx->Port == NULL || Ctx->Packets == NULL)
+        return STATUS_INVALID_DEVICE_STATE;
+    if ((Flags & ~(ULONG)KSSTREAM_HEADER_OPTIONSF_ENDOFSTREAM) != 0u)
+        return STATUS_INVALID_PARAMETER;
+    Render = &Ctx->Port->Render;
+    if ((Flags & KSSTREAM_HEADER_OPTIONSF_ENDOFSTREAM) != 0u &&
+        EosPacketLength > Render->PacketSize)
+        return STATUS_INVALID_PARAMETER;
+
+    WdfSpinLockAcquire(Ctx->Port->HwLock);
+    Current = (ULONG)(Render->CopiedBytes / Render->PacketSize);
+    Ahead = (LONG)(Packet - Current);
+    if (Render->EosValid) {
+        Status = STATUS_INVALID_DEVICE_STATE;
+    } else if (Ahead < 0) {
+        Status = STATUS_DATA_LATE_ERROR;
+    } else if ((ULONG)Ahead >= Render->PacketCount) {
+        Status = STATUS_DATA_OVERRUN;
+    } else {
+        Render->LastClientPacket = Packet;
+        Render->ClientPacketValid = TRUE;
+        if ((Flags & KSSTREAM_HEADER_OPTIONSF_ENDOFSTREAM) != 0u) {
+            Render->EosValid = TRUE;
+            Render->EosPacket = Packet;
+            Render->EosLength = EosPacketLength & ~(DP_AUDIO_CLIENT_FRAME_BYTES - 1u);
+        }
+    }
+    WdfSpinLockRelease(Ctx->Port->HwLock);
+    return Status;
 }
 
 static NTSTATUS DpAudioEvtStreamGetCurrentPacket(ACXSTREAM Stream, PULONG CurrentPacket)
 {
     PDP_AUDIO_STREAM_CTX Ctx = DpAudioGetStreamCtx(Stream);
+    PDP_AUDIO_RENDER Render;
 
-    if (Ctx == NULL || Ctx->Port == NULL)
+    if (Ctx == NULL || Ctx->Port == NULL || Ctx->Packets == NULL)
         return STATUS_INVALID_DEVICE_STATE;
-
+    Render = &Ctx->Port->Render;
     WdfSpinLockAcquire(Ctx->Port->HwLock);
-    *CurrentPacket = (ULONG)Ctx->Port->PacketsCompleted;
+    *CurrentPacket = (ULONG)(Render->CopiedBytes / Render->PacketSize);
     WdfSpinLockRelease(Ctx->Port->HwLock);
     return STATUS_SUCCESS;
 }
@@ -375,16 +499,25 @@ static NTSTATUS DpAudioEvtStreamGetPresentationPosition(ACXSTREAM Stream,
                                                         PULONGLONG QPCPosition)
 {
     PDP_AUDIO_STREAM_CTX Ctx = DpAudioGetStreamCtx(Stream);
-    ULONGLONG CompletedBytes = 0;
-    LARGE_INTEGER Qpc;
+    PDP_AUDIO_RENDER Render;
+    ULONGLONG Bytes, Lead, Qpc;
 
-    if (Ctx == NULL || Ctx->Port == NULL || Ctx->Port->FrameBytes == 0u)
+    if (Ctx == NULL || Ctx->Port == NULL || Ctx->Packets == NULL)
         return STATUS_INVALID_DEVICE_STATE;
 
-    Qpc = KeQueryPerformanceCounter(NULL);
-    (VOID)DpAudioPortGetPosition(Ctx->Port, &CompletedBytes);
-    *PositionInBlocks = CompletedBytes / Ctx->Port->FrameBytes;
-    *QPCPosition = (ULONGLONG)Qpc.QuadPart;
+    Render = &Ctx->Port->Render;
+    WdfSpinLockAcquire(Ctx->Port->HwLock);
+    Bytes = Render->CopiedBytes;
+    Qpc = Render->LastQpc;
+    /* What was copied is heard a fixed lead later. A client without packets paces its
+     * writes by this position, so it gets the read position instead. */
+    Lead = (Render->PacketCount > 1u)
+               ? (ULONGLONG)Render->ChunkBytes * DP_AUDIO_LEAD_PERIODS
+               : 0u;
+    WdfSpinLockRelease(Ctx->Port->HwLock);
+
+    *PositionInBlocks = ((Bytes > Lead) ? Bytes - Lead : 0u) / DP_AUDIO_CLIENT_FRAME_BYTES;
+    *QPCPosition = (Qpc != 0u) ? Qpc : (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
     return STATUS_SUCCESS;
 }
 
@@ -415,7 +548,7 @@ static NTSTATUS DpAudioEvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circu
     Channels = AcxDataFormatGetChannelsCount(StreamFormat);
     Bits = AcxDataFormatGetValidBitsPerSample(StreamFormat);
     if (Channels != 2u || (Rate != 32000u && Rate != 44100u && Rate != 48000u) ||
-        (Bits != 16u && Bits != 24u)) {
+        Bits != 24u || AcxDataFormatGetBitsPerSample(StreamFormat) != 32u) {
         return STATUS_NOT_SUPPORTED;
     }
 
