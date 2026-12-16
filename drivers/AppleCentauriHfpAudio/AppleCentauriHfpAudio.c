@@ -455,7 +455,9 @@ static NTSTATUS HfpTransportOpen(PHFP_ADAPTER a)
 
 /* --------------------------------------------------------------- pump -- */
 
-/* StreamLock held.  Completes the packets the position crossed. */
+/* StreamLock held.  Completes the packets the position crossed.  Under the
+ * lock on purpose: the stream's cleanup takes it to unhook the stream, so the
+ * stream cannot go away mid-call.  ACX allows this at DISPATCH_LEVEL. */
 static VOID HfpNotifyCrossed(PHFP_STREAM s, ULONGLONG Old, ULONGLONG Now)
 {
     ULONGLONG packet;
@@ -881,16 +883,16 @@ static NTSTATUS HfpEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
 
     UNREFERENCED_PARAMETER(Driver);
 
+    ACX_DEVICEINIT_CONFIG_INIT(&acxInit);
+    status = AcxDeviceInitInitialize(Init, &acxInit);
+    if (!NT_SUCCESS(status))
+        return status;
+
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDevicePrepareHardware = HfpEvtPrepareHardware;
     pnp.EvtDeviceSelfManagedIoInit = HfpEvtSelfManagedIoInit;
     pnp.EvtDeviceSelfManagedIoCleanup = HfpEvtSelfManagedIoCleanup;
     WdfDeviceInitSetPnpPowerEventCallbacks(Init, &pnp);
-
-    ACX_DEVICEINIT_CONFIG_INIT(&acxInit);
-    status = AcxDeviceInitInitialize(Init, &acxInit);
-    if (!NT_SUCCESS(status))
-        return status;
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, HFP_ADAPTER);
     attributes.EvtCleanupCallback = HfpEvtDeviceCleanup;

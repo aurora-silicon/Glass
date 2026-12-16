@@ -52,7 +52,7 @@ Build it with `build-macos.sh`, sign the package, add it with `pnputil
 once:
 
 ```
-devgen /add /hardwareid "Root\AppleCentauriHfpAudio"
+devgen /add /bus ROOT /hardwareid "Root\AppleCentauriHfpAudio"
 ```
 
 ## Not yet
@@ -66,6 +66,10 @@ devgen /add /hardwareid "Root\AppleCentauriHfpAudio"
   grouped with it in Settings. That needs one circuit device per headset
   instead of fixed circuits.
 - **Several headsets.** One headset is bound at a time.
+- **Retries.** A headset whose binding fails is not tried again until its
+  interface goes away and comes back. A stream prepared before its headset
+  was unbound and bound again does not reopen the voice link; it has to be
+  restarted.
 - **Stream status.** The driver does not use
   `IOCTL_BTHHFP_STREAM_GET_STATUS_UPDATE`. If the voice link drops while a
   stream runs, the stream plays into silence until it is restarted.

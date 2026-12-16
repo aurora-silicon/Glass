@@ -11,7 +11,7 @@
 ; once a headset connects, but stay silent.
 ;
 ; Create the device node once after adding the package, for example
-;     devgen /add /hardwareid "Root\AppleCentauriHfpAudio"
+;     devgen /add /bus ROOT /hardwareid "Root\AppleCentauriHfpAudio"
 ; See README.md.
 
 [Version]
