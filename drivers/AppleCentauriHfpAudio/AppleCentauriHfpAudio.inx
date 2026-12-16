@@ -1,0 +1,71 @@
+; SPDX-License-Identifier: MIT
+;
+; AppleCentauriHfpAudio -- hands-free (HFP) voice for Bluetooth headsets on
+; the Centauri combo chip.
+;
+; A root-enumerated MEDIA device.  It publishes a "Hands-Free Headset" render
+; endpoint and its microphone; their jacks show unplugged until a paired
+; hands-free device has its service-level connection up.  Voice goes over SCO
+; through AppleCentauriBluetooth (\Device\AppleCentauriBluetooth), so that
+; driver must be installed and started; without it the endpoints still appear
+; once a headset connects, but stay silent.
+;
+; Create the device node once after adding the package, for example
+;     devgen /add /hardwareid "Root\AppleCentauriHfpAudio"
+; See README.md.
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = MEDIA
+ClassGuid = {4D36E96C-E325-11CE-BFC1-08002BE10318}
+Provider = %ProviderName%
+DriverVer = 12/16/2026,0.1.0.0
+CatalogFile = AppleCentauriHfpAudio.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleCentauriHfpAudio.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleCentauriHfpAudio.DeviceDesc% = AppleCentauriHfpAudio_Install, Root\AppleCentauriHfpAudio
+
+[AppleCentauriHfpAudio_Install.NT]
+Include = ks.inf,wdmaudio.inf
+Needs = KS.Registration,WDMAUDIO.Registration
+CopyFiles = DriverCopyFiles
+
+[DriverCopyFiles]
+AppleCentauriHfpAudio.sys
+
+[AppleCentauriHfpAudio_Install.NT.Services]
+AddService = AppleCentauriHfpAudio, %SPSVCINST_ASSOCSERVICE%, AppleCentauriHfpAudio_Service
+
+[AppleCentauriHfpAudio_Service]
+DisplayName = %AppleCentauriHfpAudio.ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleCentauriHfpAudio.sys
+
+[AppleCentauriHfpAudio_Install.NT.Wdf]
+KmdfService = AppleCentauriHfpAudio, AppleCentauriHfpAudio_Wdf
+
+[AppleCentauriHfpAudio_Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DiskName = "Aurora Silicon Centauri hands-free audio driver"
+AppleCentauriHfpAudio.DeviceDesc = "Apple Centauri Bluetooth Hands-Free Audio"
+AppleCentauriHfpAudio.ServiceDesc = "Apple Centauri Bluetooth hands-free audio driver"

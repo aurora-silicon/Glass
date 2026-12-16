@@ -52,3 +52,4 @@ jobs:
           drivers/AppleSmcGpio/tests/run-host-tests.sh
           drivers/AppleBcmWifi/tests/run-host-tests.sh
           drivers/AppleBcmBluetooth/tests/run-host-tests.sh
+          drivers/AppleCentauriHfpAudio/tests/run-host-tests.sh
