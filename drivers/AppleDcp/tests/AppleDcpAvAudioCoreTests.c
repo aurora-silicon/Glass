@@ -64,13 +64,25 @@ static void ow_blob(struct os_writer *w, const uint8_t *data, size_t n)
 static void test_names_and_cmds(void)
 {
     assert(asi_dcp_av_name_is_audio("dcpav-audio-interface-epic"));
-    assert(asi_dcp_av_name_is_audio("dcpav-audio-interface-ep"));
+    assert(asi_dcp_av_name_is_audio("dcpav-audio-interface-epic:0"));
     assert(asi_dcp_av_name_is_audio("dispext0:dcpav-audio-interface-epic:0"));
-    assert(asi_dcp_av_name_is_audio("dispext1:dcpav-audio-interface-ep"));
-    assert(!asi_dcp_av_name_is_audio("dcpav-cec-interface-ep"));
+    /* What the 32-byte field leaves of it */
+    assert(asi_dcp_av_name_is_audio("dispext0:dcpav-audio-interface-"));
+    assert(asi_dcp_av_name_is_audio("dispext1:dcpav-audio-interface-"));
+    assert(asi_dcp_av_name_is_cec("dispext0:dcpav-cec-interface-ep"));
+    assert(asi_dcp_av_name_is_video("dispext0:dcpav-video-interface-"));
+    assert(!asi_dcp_av_name_is_audio("dispext0:dcpav-video-interface-"));
+    assert(!asi_dcp_av_name_is_audio("dispext0:dcpav-cec-interface-ep"));
+    assert(!asi_dcp_av_name_is_video("dispext0:dcpav-audio-interface-"));
+    /* Short without filling the field, or too little left to tell */
+    assert(!asi_dcp_av_name_is_audio("dcpav-audio-interface-"));
+    assert(!asi_dcp_av_name_is_audio("dispext0:dcpav-audio-interface"));
+    assert(!asi_dcp_av_name_is_audio("dispext0-long-role-name:dcpav-audio"));
+    assert(!asi_dcp_av_name_is_audio("dcpav-audio-interface-epicure"));
+    assert(!asi_dcp_av_name_is_audio(""));
+    assert(!asi_dcp_av_name_is_audio(NULL));
     assert(!asi_dcp_av_name_is_audio("disp0-service"));
 
-    assert(asi_dcp_av_name_is_cec("dcpav-cec-interface-ep"));
     assert(asi_dcp_av_name_is_cec("dispext0:dcpav-cec-interface-epic:0"));
     assert(!asi_dcp_av_name_is_cec("dcpav-audio-interface-epic"));
 
@@ -113,7 +125,36 @@ static void test_open_close_link_replies(void)
     assert(fw_st == 0u);
     link_rep[48] = 0x05u;
     assert(asi_dcp_av_check_link_reply(link_rep, sizeof(link_rep), &fw_st) == ASI_DCP_AV_ERR_FIRMWARE);
+
     assert(fw_st == 5u);
+
+    /* Firmware 27: the stream's format in, 1 at +0 back. */
+    {
+        static const uint8_t want[16] = {
+            1, 0, 0, 0, 2, 0, 0, 0, 24, 0, 0, 0, 0x80, 0xbb, 0, 0
+        };
+        size_t i;
+
+        assert(asi_dcp_av_v27_pack_link_format(2u, 24u, 48000u, link_req) == ASI_DCP_AV_OK);
+        assert(memcmp(link_req, want, sizeof(want)) == 0);
+        for (i = sizeof(want); i < sizeof(link_req); ++i)
+            assert(link_req[i] == 0u);
+        assert(asi_dcp_av_v27_pack_link_format(0u, 24u, 48000u, link_req) == ASI_DCP_AV_ERR_RANGE);
+        assert(asi_dcp_av_v27_pack_link_format(2u, 32u, 48000u, link_req) == ASI_DCP_AV_ERR_RANGE);
+
+        assert(asi_dcp_av_v27_pack_link_query(link_req) == ASI_DCP_AV_OK);
+        for (i = 0; i < sizeof(link_req); ++i)
+            assert(link_req[i] == (i == 0x20u ? 1u : 0u));
+        assert(asi_dcp_av_v27_command(ASI_DCP_AV_OP_QUERY) == 13u);
+
+        memset(link_rep, 0, sizeof(link_rep));
+        assert(asi_dcp_av_v27_check_link_reply(link_rep, sizeof(link_rep), &fw_st) ==
+               ASI_DCP_AV_ERR_FIRMWARE && fw_st == 0u);
+        link_rep[0] = 1u;
+        assert(asi_dcp_av_v27_check_link_reply(link_rep, sizeof(link_rep), &fw_st) ==
+               ASI_DCP_AV_OK && fw_st == 1u);
+        assert(asi_dcp_av_v27_check_link_reply(link_rep, 16u, &fw_st) == ASI_DCP_AV_ERR_ARGUMENT);
+    }
 }
 
 static void test_osobj_and_elements_parser(void)
@@ -203,13 +244,157 @@ static void test_terminate_report(void)
 {
     uint8_t rep[64];
     memset(rep, 0, sizeof(rep));
-    rep[0] = 2u; /* group 2 */
-    rep[12] = 'l'; rep[13] = 'l'; rep[14] = 'a'; rep[15] = 'c'; /* 'call' LE */
-    rep[16] = 1u; /* command 1 = Terminate */
+    rep[2] = 2u; /* group 2 */
+    rep[4] = 1u; /* command 1 = Terminate */
+    memcpy(rep + 12, "xcpi", 4u);
     assert(asi_dcp_av_is_terminate_report(rep, sizeof(rep)));
+    assert(!asi_dcp_av_is_terminate_report(rep, 15u));
 
-    rep[16] = 2u;
+    rep[4] = 2u;
     assert(!asi_dcp_av_is_terminate_report(rep, sizeof(rep)));
+    rep[4] = 1u;
+    rep[2] = 1u;
+    assert(!asi_dcp_av_is_terminate_report(rep, sizeof(rep)));
+}
+
+static uint8_t frag_src[4096];
+
+/* One ring entry: part of frag_src's message of total bytes. */
+static size_t frag(uint8_t *out, uint8_t seq, uint16_t intf, uint32_t total, uint32_t off,
+                   uint32_t len)
+{
+    memset(out, 0, 8u);
+    out[0] = seq;
+    out[2] = (uint8_t)intf;
+    out[3] = (uint8_t)(intf >> 8);
+    out[4] = (uint8_t)total;
+    out[5] = (uint8_t)(total >> 8);
+    out[6] = (uint8_t)(total >> 16);
+    out[7] = (uint8_t)(total >> 24);
+    memcpy(out + 8, frag_src + off, len);
+    return 8u + len;
+}
+
+static void test_rx_fragments(void)
+{
+    static uint8_t buf[4096 + 8];
+    uint8_t e[8 + 1028];
+    struct asi_dcp_av_rx_msg m;
+    size_t i, n;
+
+    for (i = 0; i < sizeof(frag_src); i++)
+        frag_src[i] = (uint8_t)(i * 7u + 3u);
+    memset(&m, 0, sizeof(m));
+    m.buf = buf;
+    m.cap = sizeof(buf);
+
+    /* Whole in one entry */
+    n = frag(e, 9u, 1u, 324u, 0u, 324u);
+    assert(asi_dcp_av_rx_fragment(&m, e, n) == ASI_DCP_AV_RX_COMPLETE);
+    assert(memcmp(buf, e, n) == 0);
+
+    /* Three entries, the sequence number wraps */
+    n = frag(e, 254u, 1u, 2100u, 0u, 1028u);
+    assert(asi_dcp_av_rx_fragment(&m, e, n) == ASI_DCP_AV_RX_PARTIAL);
+    n = frag(e, 255u, 1u, 2100u, 1028u, 1028u);
+    assert(asi_dcp_av_rx_fragment(&m, e, n) == ASI_DCP_AV_RX_PARTIAL);
+    n = frag(e, 0u, 1u, 2100u, 2056u, 44u);
+    assert(asi_dcp_av_rx_fragment(&m, e, n) == ASI_DCP_AV_RX_COMPLETE);
+    assert(memcmp(buf + 8, frag_src, 2100u) == 0);
+    assert(m.dropped == 0u && m.received == 0u);
+
+    /* An 8-byte control message between messages; an 8-byte tail is a tail */
+    n = frag(e, 1u, 1u, 8u, 0u, 8u);
+    assert(asi_dcp_av_rx_fragment(&m, e, n) == ASI_DCP_AV_RX_EMPTY);
+    n = frag(e, 2u, 1u, 1036u, 0u, 1028u);
+    assert(asi_dcp_av_rx_fragment(&m, e, n) == ASI_DCP_AV_RX_PARTIAL);
+    n = frag(e, 3u, 1u, 1036u, 1028u, 8u);
+    assert(asi_dcp_av_rx_fragment(&m, e, n) == ASI_DCP_AV_RX_COMPLETE);
+
+    /* Wrong sequence number, interface or length: the entry starts anew */
+    n = frag(e, 4u, 1u, 2100u, 0u, 1028u);
+    assert(asi_dcp_av_rx_fragment(&m, e, n) == ASI_DCP_AV_RX_PARTIAL);
+    n = frag(e, 6u, 1u, 200u, 0u, 200u);
+    assert(asi_dcp_av_rx_fragment(&m, e, n) == ASI_DCP_AV_RX_COMPLETE);
+    assert(m.dropped == 1u && memcmp(buf + 8, frag_src, 200u) == 0);
+    n = frag(e, 7u, 1u, 2100u, 0u, 1028u);
+    assert(asi_dcp_av_rx_fragment(&m, e, n) == ASI_DCP_AV_RX_PARTIAL);
+    n = frag(e, 8u, 2u, 2100u, 0u, 1028u);
+    assert(asi_dcp_av_rx_fragment(&m, e, n) == ASI_DCP_AV_RX_PARTIAL);
+    assert(m.dropped == 2u && m.received == 1028u && m.intf_id == 2u);
+    /* More than the message has left */
+    n = frag(e, 9u, 2u, 2100u, 0u, 1028u);
+    assert(asi_dcp_av_rx_fragment(&m, e, n) == ASI_DCP_AV_RX_PARTIAL);
+    n = frag(e, 10u, 2u, 2100u, 0u, 1028u);
+    assert(asi_dcp_av_rx_fragment(&m, e, n) == ASI_DCP_AV_RX_PARTIAL);
+    assert(m.dropped == 3u && m.received == 1028u);
+
+    /* Not compact, or cut short */
+    memset(&m, 0, sizeof(m));
+    m.buf = buf;
+    m.cap = sizeof(buf);
+    n = frag(e, 1u, 1u, 12u, 0u, 12u);
+    assert(asi_dcp_av_rx_fragment(&m, e, n) == ASI_DCP_AV_ERR_PROTO);
+    n = frag(e, 1u, 1u, 0x200000u, 0u, 100u);
+    assert(asi_dcp_av_rx_fragment(&m, e, n) == ASI_DCP_AV_ERR_PROTO);
+    n = frag(e, 1u, 1u, 64u, 0u, 100u);
+    assert(asi_dcp_av_rx_fragment(&m, e, n) == ASI_DCP_AV_ERR_PROTO);
+    assert(asi_dcp_av_rx_fragment(&m, e, 8u) == ASI_DCP_AV_ERR_PROTO);
+
+    /* Longer than the buffer: followed to its end without touching memory past it */
+    m.cap = 1100u;
+    buf[1100] = 0x5au;
+    n = frag(e, 1u, 1u, 2000u, 0u, 1028u);
+    assert(asi_dcp_av_rx_fragment(&m, e, n) == ASI_DCP_AV_RX_PARTIAL);
+    n = frag(e, 2u, 1u, 2000u, 1028u, 972u);
+    assert(asi_dcp_av_rx_fragment(&m, e, n) == ASI_DCP_AV_ERR_RANGE);
+    assert(buf[1100] == 0x5au && m.dropped == 1u && m.received == 0u);
+    n = frag(e, 3u, 1u, 100u, 0u, 100u);
+    assert(asi_dcp_av_rx_fragment(&m, e, n) == ASI_DCP_AV_RX_COMPLETE);
+}
+
+static void test_inline_calls(void)
+{
+    static uint8_t out[0x9000];
+    static const uint8_t arg[4] = { 1u, 2u, 3u, 4u };
+    const uint8_t *data = NULL;
+    size_t len = 0, got = 0;
+    uint32_t io = 0;
+
+    /* GET_ELEMENTS with room for a 32 KiB reply */
+    assert(asi_dcp_av_pack_inline_call(0x300u, 1u, 16u, arg, 4u, 0x8030u, 0x8030u,
+                                       out, sizeof(out), &len) == ASI_DCP_AV_OK);
+    assert(len + 16u == 0x8088u);
+    assert(out[0] == 0u && out[1] == 3u && out[4] == 0x70u && out[5] == 0x80u);
+    assert(out[10] == 1u && out[12] == 16u && out[16] == 0x30u && out[17] == 0x80u);
+    assert(memcmp(out + 20, "xcpi", 4u) == 0 && memcmp(out + 72, arg, 4u) == 0);
+
+    /* A reply has the same shape */
+    assert(asi_dcp_av_parse_inline_reply(out, len, 0x300u, 1u, 16u, &data, &got, &io) ==
+           ASI_DCP_AV_OK);
+    assert(data == out + 72 && got == 0x8030u && io == 0u);
+    assert(asi_dcp_av_parse_inline_reply(out, len, 0x400u, 1u, 16u, &data, &got, &io) ==
+           ASI_DCP_AV_ERR_NOT_FOUND);
+    assert(asi_dcp_av_parse_inline_reply(out, len, 0x300u, 0u, 16u, &data, &got, &io) ==
+           ASI_DCP_AV_ERR_NOT_FOUND);
+    assert(asi_dcp_av_parse_inline_reply(out, len - 1u, 0x300u, 1u, 16u, &data, &got, &io) ==
+           ASI_DCP_AV_ERR_PROTO);
+    assert(asi_dcp_av_parse_inline_reply(out, 40u, 0x300u, 1u, 16u, &data, &got, &io) ==
+           ASI_DCP_AV_ERR_PROTO);
+    assert(asi_dcp_av_parse_inline_reply(out, 4u, 0x300u, 1u, 16u, &data, &got, &io) ==
+           ASI_DCP_AV_ERR_NOT_FOUND);
+
+    /* Refused */
+    out[4] = 0xd7u; out[5] = 0x02u; out[6] = 0x00u; out[7] = 0xe0u;
+    assert(asi_dcp_av_parse_inline_reply(out, 8u, 0x300u, 1u, 16u, &data, &got, &io) ==
+           ASI_DCP_AV_ERR_FIRMWARE);
+    assert(io == 0xe00002d7u && asi_dcp_av_ioreturn_is_replacing(io));
+    assert(!asi_dcp_av_ioreturn_is_replacing(0xe00002bcu));
+
+    assert(asi_dcp_av_pack_inline_call(0u, 0u, 4u, NULL, 0u, 32u, 32u, out, 103u, &len) ==
+           ASI_DCP_AV_ERR_RANGE);
+    assert(asi_dcp_av_pack_inline_call(0u, 0u, 4u, NULL, 0u, 32u, 32u, out, 104u, &len) ==
+           ASI_DCP_AV_OK && len == 104u);
 }
 
 int main(void)
@@ -218,6 +403,8 @@ int main(void)
     test_open_close_link_replies();
     test_osobj_and_elements_parser();
     test_terminate_report();
+    test_rx_fragments();
+    test_inline_calls();
     printf("AppleDcpAvAudioCoreTests: ALL PASSED\n");
     return 0;
 }

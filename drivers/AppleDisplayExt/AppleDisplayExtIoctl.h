@@ -117,3 +117,87 @@ typedef struct _APPLE_DISPEXT_COLOR_CFG {
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x806, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_APPLE_DISPEXT_SET_COLOR_CFG \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x807, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+/* -------------------------------------------------------------------------
+ * Bring-up diagnostics: read-only snapshot of one port's dcpext ASC and DARTs.
+ * ------------------------------------------------------------------------- */
+#define APPLE_DISPEXT_DIAG_MAX_PORTS      2u
+#define APPLE_DISPEXT_DIAG_MAX_RUNS       96u
+
+typedef struct _APPLE_DISPEXT_DART_RUN {
+    uint64_t Iova;
+    uint64_t Pa;
+    uint32_t Pages;          /* 16 KiB pages */
+    uint32_t OsOwnedPages;   /* pages inside the OS-managed physical memory ranges */
+    uint64_t PteFlags;       /* PTE with the address field removed */
+} APPLE_DISPEXT_DART_RUN;
+
+typedef struct _APPLE_DISPEXT_DART_DIAG {
+    uint64_t Pa;
+    uint64_t RootPa;
+    uint32_t Sid;
+    uint32_t Params1;
+    uint32_t Params3;
+    uint32_t Params4;
+    uint32_t Protect;
+    uint32_t ProtectLock;
+    uint32_t Tcr;
+    uint32_t Ttbr;
+    uint32_t TlbCmd;
+    uint32_t Error;
+    uint32_t ErrorMask;
+    uint32_t ErrorAddrLo;
+    uint32_t ErrorAddrHi;
+    uint32_t ErrorStreams;
+    uint32_t ErrIrqStatus;
+    uint32_t RootOsOwned;
+    uint32_t L1Valid;
+    uint32_t L2OsOwned;
+    uint32_t TotalPages;
+    uint32_t TotalOsOwnedPages;
+    uint32_t RunCount;       /* total runs found; only the first MAX_RUNS are stored */
+    uint32_t Reserved;
+    APPLE_DISPEXT_DART_RUN Runs[APPLE_DISPEXT_DIAG_MAX_RUNS];
+} APPLE_DISPEXT_DART_DIAG;
+
+/* State around RTKit boot attempts; First* is never overwritten by a retry. */
+typedef struct _APPLE_DISPEXT_BOOT_RECORD {
+    uint32_t Attempts;
+    int32_t  FirstResult;
+    int32_t  LastResult;
+    uint32_t FirstBootStep;
+    uint32_t FirstBootMode;
+    uint32_t CpuControlBefore;
+    uint32_t CpuStatusBefore;
+    uint32_t A2iBefore;
+    uint32_t I2aBefore;
+    uint32_t DartErrorBefore;
+    uint32_t CpuStatusAfter;
+    uint32_t A2iAfter;
+    uint32_t I2aAfter;
+    uint32_t DartErrorAfter;
+    uint32_t DartErrorAddrLoAfter;
+    uint32_t DartErrorAddrHiAfter;
+} APPLE_DISPEXT_BOOT_RECORD;
+
+typedef struct _APPLE_DISPEXT_HW_DIAG {
+    uint32_t Version;
+    uint32_t PortIndex;
+    uint32_t HwSource;
+    uint32_t ActivePort;
+    uint64_t CoprocPa;
+    uint32_t CpuControl;
+    uint32_t CpuStatus;
+    uint32_t A2iControl;
+    uint32_t I2aControl;
+    APPLE_DISPEXT_BOOT_RECORD Boot;
+    APPLE_DISPEXT_DART_DIAG DcpDart;
+    APPLE_DISPEXT_DART_DIAG DispDart;
+} APPLE_DISPEXT_HW_DIAG;
+
+/* in: uint32_t port index; out: APPLE_DISPEXT_HW_DIAG */
+#define IOCTL_APPLE_DISPEXT_GET_HW_DIAG \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x808, METHOD_BUFFERED, FILE_ANY_ACCESS)
+/* in: uint32_t port index used by handles without a port; both ports stay up */
+#define IOCTL_APPLE_DISPEXT_SELECT_PORT \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x809, METHOD_BUFFERED, FILE_ANY_ACCESS)

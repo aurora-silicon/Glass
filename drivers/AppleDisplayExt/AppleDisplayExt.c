@@ -15,6 +15,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+#include <ntstrsafe.h>
 
 #include "AppleAdtCore.h"
 #include "AppleDisplayExtIoctl.h"
@@ -66,15 +67,35 @@
 #define DISPEXT_EP_SYSTEM           0x20u
 #define DISPEXT_EP_IBOOT            0x23u
 #define DISPEXT_EP_DPTX_CTRL        0x24u
-#define DISPEXT_EP_AV_AUDIO         0x29u
+#define DISPEXT_EP_AV_LEGACY        0x29u
 #define DISPEXT_EP_DPTX             0x2au
+#define DISPEXT_EP_AV_AUDIO_V27     0x2bu
 #define DISPEXT_EP_REMOTE_ALLOC     0x2du
 
 #define DISPEXT_DART_PAGE_SIZE      0x4000u
 #define DISPEXT_OOL_BUF_SIZE        0x4000u
+/* The sink's audio formats come in one 32 KiB reply. */
+#define DISPEXT_AV_BUF_SIZE         0x10000u
+#define DISPEXT_AV_MSG_SIZE         0x11000u /* the largest call in its message framing */
+#define DISPEXT_AV_ELEMENTS_MAX     0x8000u
+#define DISPEXT_AV_QUEUE_LEN        8u
+#define DISPEXT_AV_REPLY_MAX        (ASI_DCP_AV_FRAG_BODY_MAX - 16u)
+#define DISPEXT_AV_CALL_TIMEOUT_MS  3000ULL
+#define DISPEXT_AV_SPACE_TIMEOUT_MS 5000ULL
+#define DISPEXT_AV_REPLACE_MS       1000ULL
+#define DISPEXT_RBEP_SPACE_AVAILABLE 0xa7u
+#define DISPEXT_RBEP_WAIT_FOR_SPACE  0xa8u
 /* Triple-buffered scanout so a rapid animation burst never overwrites a live scanning buffer */
 #define DISPEXT_FB_SIZE             (36u * 1024u * 1024u)
 #define DISPEXT_FB_COUNT            3u
+
+/* One engine (dcpext + its DARTs) per USB-C port. Both are booted once at
+ * start and stay up: the firmware does not come back from a second boot. */
+#define DISPEXT_ENGINE_COUNT        APPLE_DISPEXT_DIAG_MAX_PORTS
+#define DISPEXT_AV_PROBE_TRIES      6u
+#define DISPEXT_HPD_LOW_MS          500ULL   /* longer than an HPD attention pulse */
+#define DISPEXT_NO_HPD_TRY_MS       3000ULL
+#define DISPEXT_NO_HPD_TRIES        3u
 
 /* Bringup step markers for telemetry */
 #define STEP_NONE                   0u
@@ -102,16 +123,16 @@ typedef struct _DISPEXT_DMA_BUF {
     uint64_t  Iova;
     uint64_t  MappedLength;
     BOOLEAN   Mapped;
+    PMDL      Mdl;            /* set when the pages came from 16 KiB chunks */
 } DISPEXT_DMA_BUF;
 
+struct _DISPEXT_DEVICE;
+
+/* Per-port engine */
 typedef struct _DISPEXT_CONTEXT {
+    struct _DISPEXT_DEVICE *Parent;
     WDFDEVICE Device;
     KMUTEX Lock;
-
-    /* PnP _CRS memory descriptors captured in PrepareHardware (optional) */
-    PHYSICAL_ADDRESS PnpMemPa[4];
-    ULONG            PnpMemLen[4];
-    ULONG            PnpMemCount;
 
     /* Resolved hardware aperture & DART parameters */
     uint64_t CoprocPa;
@@ -209,7 +230,10 @@ typedef struct _DISPEXT_CONTEXT {
     ULONGLONG FbSupersededUs[DISPEXT_FB_COUNT];
     uint32_t FrontFb;
 
-    /* EP 0x29 AV Audio (dcpav-audio-interface-epic) + AppleDpAudio bridge */
+    /* EP 0x2b (v27) / 0x29 (legacy) AV Audio (dcpav-audio-interface-epic) + AppleDpAudio bridge */
+    uint8_t  AvAudioEp;
+    uint32_t AvAudioRxCount;
+    uint32_t AvAudioPlugCount;
     BOOLEAN  AvAudioEpStarted;
     BOOLEAN  AvAudioAnnounced;
     BOOLEAN  AvAudioWireV2;
@@ -217,7 +241,11 @@ typedef struct _DISPEXT_CONTEXT {
     BOOLEAN  AvAudioNeedsNotifyPlug;
     BOOLEAN  AvAudioNeedsNotifyUnplug;
     BOOLEAN  AvAudioOpen;
+    BOOLEAN  AvAudioPrepared;
     BOOLEAN  AvAudioLinkRunning;
+    BOOLEAN  AvAudioTerminating;
+    uint32_t AvAudioProbeTries;
+    ULONGLONG AvAudioNextProbeMs;
     uint32_t AvAudioChannel;
     uint16_t AvAudioSeq;
     uint8_t  AvAudioCmdId;
@@ -226,12 +254,48 @@ typedef struct _DISPEXT_CONTEXT {
     BOOLEAN  AvAudioReplyReceived;
     uint32_t AvAudioReplyRetcode;
     uint32_t AvAudioReplyLen;
+
+    /* Messages of the compact wire format, cut over several ring entries */
+    uint8_t *AvMsgTx;
+    uint8_t *AvMsgRx;
+    struct asi_dcp_av_rx_msg AvRxMsg;
+    BOOLEAN  AvAudioInline;      /* calls travel in the message, not in the DMA buffers */
+    BOOLEAN  AvAudioTxBusy;      /* a message is half sent: nothing else may go out */
+    BOOLEAN  AvAudioTxBroken;    /* a message stayed half sent */
+    BOOLEAN  AvAudioCallPending;
+    uint16_t AvAudioCallIface;
+    uint16_t AvAudioCallGroup;
+    uint32_t AvAudioCallCommand;
+    uint32_t AvAudioCallTag;
+    uint32_t AvAudioTagCounter;
+    uint32_t AvAudioAnnounceCount;
+    uint16_t AvOpenQueue[DISPEXT_AV_QUEUE_LEN]; /* interfaces waiting for their open */
+    uint32_t AvOpenQueued;
+    uint16_t AvReplyIface;       /* the answer to a call of the firmware's */
+    uint32_t AvReplyLen;
+    uint8_t  AvReply[DISPEXT_AV_REPLY_MAX];
+
+    /* AV telemetry, published by the worker */
+    BOOLEAN  AvAudioTelemetryDirty;
+    ULONGLONG AvAudioNextTelemetryMs;
+    char     AvAudioWireName[ASI_DCP_AV_WIRE_NAME_LEN + 1u];
+    uint32_t AvAudioBadFrames;
+    uint32_t AvAudioLastCall;    /* group << 16 | command */
+    uint32_t AvAudioLastStatus;
+    uint32_t AvAudioLastIoReturn;
+    uint32_t AvAudioFwCalls;
+    uint32_t AvAudioLastFwCall;
+    uint32_t AvAudioElementsLen;
+    uint32_t AvAudioElementsResult;
     struct asi_dcp_av_element_table AvElements;
     struct asi_dcp_av_sink_caps     AvCaps;
-    uint8_t  AvActiveCookie[ASI_DCP_AV_COOKIE_SIZE_V27];
-    uint8_t  AvActiveCookieLen;
-    PCALLBACK_OBJECT AvCallbackObj;
-    PVOID    AvCallbackReg;
+    /* The link's format: what PREPARE took, and what the later commands repeat. */
+    uint32_t AvLinkChannels;
+    uint32_t AvLinkBits;
+    uint32_t AvLinkRate;
+    uint32_t AvAudioLastLinkOp;
+    uint32_t AvAudioLastLinkReply;
+    uint32_t AvAudioQueryState;
 
     /* Background worker thread */
     PKTHREAD WorkerThread;
@@ -241,9 +305,47 @@ typedef struct _DISPEXT_CONTEXT {
 
     /* Public telemetry snapshot */
     APPLE_DISPEXT_STATUS Status;
+    APPLE_DISPEXT_BOOT_RECORD BootRecord;
+
+    /* Hotplug policy (worker thread, under Lock) */
+    BOOLEAN   LinkAsserted;      /* connect/HPD was sent to the firmware */
+    BOOLEAN   HpdSeen;           /* sink HPD was high on this connection */
+    uint32_t  ConnGen;           /* AppleTypeC connection generation last seen */
+    uint32_t  LinkConnGen;       /* generation the running link was made on */
+    uint32_t  ConnectRetries;
+    ULONGLONG NextConnectMs;
+    ULONGLONG DpSinceMs;         /* DP alt mode present since */
+    BOOLEAN   BootTried;         /* the one firmware boot was used */
+    BOOLEAN   BootFailed;
+    ULONGLONG HpdLowSinceMs;
 } DISPEXT_CONTEXT, *PDISPEXT_CONTEXT;
 
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DISPEXT_CONTEXT, DispExtGetContext)
+typedef struct _DISPEXT_DEVICE {
+    WDFDEVICE Device;
+
+    /* PnP _CRS memory descriptors captured in PrepareHardware (optional) */
+    PHYSICAL_ADDRESS PnpMemPa[4];
+    ULONG            PnpMemLen[4];
+    ULONG            PnpMemCount;
+
+    /* AppleDpAudio bridge: one callback object for both ports */
+    PCALLBACK_OBJECT AvCallbackObj;
+    PVOID            AvCallbackReg;
+
+    volatile LONG    PreferredPort;  /* SELECT_PORT, -1 = automatic */
+    volatile LONG    ActivePort;     /* engine used by handles without a port */
+
+    DISPEXT_CONTEXT  Engine[DISPEXT_ENGINE_COUNT];
+} DISPEXT_DEVICE, *PDISPEXT_DEVICE;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DISPEXT_DEVICE, DispExtGetDevice)
+
+/* AppleDisplayExt\<port> addresses one port, a handle without a suffix the active one */
+typedef struct _DISPEXT_FILE {
+    LONG Port;
+} DISPEXT_FILE, *PDISPEXT_FILE;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DISPEXT_FILE, DispExtGetFile)
 
 /* -------------------------------------------------------------------------
  * Helpers: delays, cache maintenance, contiguous 16 KiB DMA allocation
@@ -426,6 +528,79 @@ static VOID DispExtFreeContigPages(
     }
 }
 
+/*
+ * Physically contiguous memory for a framebuffer may no longer exist when a
+ * display is plugged in hours after boot. The DART only needs 16 KiB chunks.
+ */
+static int DispExtAllocChunkedPages(
+    _In_ size_t Size,
+    _In_ MEMORY_CACHING_TYPE CacheType,
+    _Inout_ DISPEXT_DMA_BUF *Buf)
+{
+    PHYSICAL_ADDRESS Low = { 0 };
+    PHYSICAL_ADDRESS High;
+    PHYSICAL_ADDRESS Skip;
+    size_t Rounded = (Size + DISPEXT_DART_PAGE_SIZE - 1u) & ~((size_t)DISPEXT_DART_PAGE_SIZE - 1u);
+    size_t Pages = Rounded / DISPEXT_DART_PAGE_SIZE;
+    const size_t PerChunk = DISPEXT_DART_PAGE_SIZE / PAGE_SIZE;
+    PPFN_NUMBER Pfns;
+    size_t i;
+
+    High.QuadPart = -1LL;
+    Skip.QuadPart = DISPEXT_DART_PAGE_SIZE;
+    Buf->Mdl = MmAllocatePagesForMdlEx(
+        Low, High, Skip, Rounded, CacheType,
+        MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS | MM_ALLOCATE_FULLY_REQUIRED);
+    if (Buf->Mdl == NULL) {
+        return -1;
+    }
+    Buf->PhysPages = (uint64_t *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, (Pages + 1u) * sizeof(uint64_t), DISPEXT_TAG);
+    if (Buf->PhysPages != NULL && MmGetMdlByteCount(Buf->Mdl) >= Rounded) {
+        Pfns = MmGetMdlPfnArray(Buf->Mdl);
+        for (i = 0; i < Pages; i++) {
+            Buf->PhysPages[i] = (uint64_t)Pfns[i * PerChunk] << PAGE_SHIFT;
+            if ((Buf->PhysPages[i] & (DISPEXT_DART_PAGE_SIZE - 1u)) != 0u) {
+                break;
+            }
+        }
+        if (i == Pages) {
+            Buf->CpuVa = (uint8_t *)MmMapLockedPagesSpecifyCache(
+                Buf->Mdl, KernelMode, CacheType, NULL, FALSE,
+                NormalPagePriority | MdlMappingNoExecute);
+        }
+    }
+    if (Buf->CpuVa == NULL) {
+        if (Buf->PhysPages != NULL) {
+            ExFreePoolWithTag(Buf->PhysPages, DISPEXT_TAG);
+        }
+        MmFreePagesFromMdl(Buf->Mdl);
+        ExFreePool(Buf->Mdl);
+        RtlZeroMemory(Buf, sizeof(*Buf));
+        return -1;
+    }
+    Buf->PageCount = Pages;
+    Buf->Size = Rounded;
+    return 0;
+}
+
+static VOID DispExtReleaseBufPages(_Inout_ DISPEXT_DMA_BUF *Buf)
+{
+    if (Buf->Mdl != NULL) {
+        if (Buf->CpuVa != NULL) {
+            MmUnmapLockedPages(Buf->CpuVa, Buf->Mdl);
+        }
+        if (Buf->PhysPages != NULL) {
+            ExFreePoolWithTag(Buf->PhysPages, DISPEXT_TAG);
+        }
+        MmFreePagesFromMdl(Buf->Mdl);
+        ExFreePool(Buf->Mdl);
+    } else if (Buf->CpuVa != NULL || Buf->PhysPages != NULL) {
+        DispExtFreeContigPages(Buf->CpuVa, Buf->PhysPages, Buf->PageCount);
+    }
+    RtlZeroMemory(Buf, sizeof(*Buf));
+}
+
 static NTSTATUS DispExtAllocAndMapDmaBuf(
     _Inout_ struct ntasi_dart_handoff_runtime *Dart,
     _In_ size_t Size,
@@ -435,15 +610,15 @@ static NTSTATUS DispExtAllocAndMapDmaBuf(
     int rc;
     RtlZeroMemory(Buf, sizeof(*Buf));
     if (DispExtAllocContigPages(Size, CacheType, &Buf->CpuVa, &Buf->PhysPages,
-                                &Buf->PageCount, &Buf->Size) != 0) {
+                                &Buf->PageCount, &Buf->Size) != 0 &&
+        DispExtAllocChunkedPages(Size, CacheType, Buf) != 0) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     rc = ntasi_dart_handoff_map_pages(
         Dart, Buf->PhysPages, Buf->PageCount, &Buf->Iova);
     Buf->MappedLength = Buf->Size;
     if (rc != 0) {
-        DispExtFreeContigPages(Buf->CpuVa, Buf->PhysPages, Buf->PageCount);
-        RtlZeroMemory(Buf, sizeof(*Buf));
+        DispExtReleaseBufPages(Buf);
         return STATUS_UNSUCCESSFUL;
     }
     Buf->Mapped = TRUE;
@@ -594,7 +769,12 @@ static void DispExtRtkitCrashed(
     UNREFERENCED_PARAMETER(Crashlog);
     Ctx->Status.State = APPLE_DISPEXT_STATE_ERROR;
     Ctx->Status.LastError = -999;
-    KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "AppleDisplayExt: dcpext1 CRASHED!\n"));
+    Ctx->Status.DpConnected = 0u;
+    Ctx->Status.Hpd = 0u;
+    Ctx->AvAudioAnnounced = FALSE;
+    Ctx->AvAudioNeedsNotifyUnplug = TRUE;
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+               "AppleDisplayExt: port %u: dcpext firmware crashed\n", Ctx->PortIndex);
 }
 
 static int DispExtAfkAllocPages(
@@ -1303,6 +1483,224 @@ static VOID DispExtDrainIbootRx(_Inout_ PDISPEXT_CONTEXT Ctx)
     }
 }
 
+/* Send one ring entry of a message: its 8-byte header and the next of its bytes. */
+static int DispExtAvTxEntry(
+    _Inout_ PDISPEXT_CONTEXT Ctx,
+    _In_reads_bytes_(ASI_DCP_AV_FRAG_HDR_SIZE) const uint8_t *Hdr,
+    _In_reads_bytes_(Len) const uint8_t *Body,
+    _In_ size_t Len)
+{
+    uint8_t Entry[ASI_DCP_AV_FRAG_HDR_SIZE + ASI_DCP_AV_FRAG_BODY_MAX];
+    int rc;
+
+    RtlCopyMemory(Entry, Hdr, ASI_DCP_AV_FRAG_HDR_SIZE);
+    Entry[0] = (uint8_t)Ctx->AvAudioSeq;
+    RtlCopyMemory(Entry + ASI_DCP_AV_FRAG_HDR_SIZE, Body, Len);
+    rc = asi_dcp_afk_transport_tx(&Ctx->AfkAvAudio, 0u, 0u, Entry,
+                                  (uint32_t)(ASI_DCP_AV_FRAG_HDR_SIZE + Len));
+    if (rc == NTASI_AFK_RUNTIME_OK) {
+        Ctx->AvAudioSeq++;
+    }
+    return rc;
+}
+
+/* Opens and answers that came up while receiving: sent between messages only. */
+static VOID DispExtAvFlushQueued(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    uint8_t Msg[DISPEXT_AFKV2_HDR_SIZE + DISPEXT_AV_REPLY_MAX];
+    size_t Len;
+
+    if (Ctx->AvAudioTxBusy || Ctx->AvAudioTxBroken) {
+        return;
+    }
+    while (Ctx->AvOpenQueued != 0u) {
+        Len = DispExtAfkV2EncodeFrame(
+            Msg, sizeof(Msg), 0u, Ctx->AvOpenQueue[0], 0ULL,
+            DISPEXT_AFKV2_TYPE_OPEN, DISPEXT_AFKV2_CAT_REPORT, 1u, NULL, 0u);
+        if (DispExtAvTxEntry(Ctx, Msg, Msg + ASI_DCP_AV_FRAG_HDR_SIZE,
+                             Len - ASI_DCP_AV_FRAG_HDR_SIZE) == NTASI_AFK_RUNTIME_ERR_FULL) {
+            return; /* the worker comes back */
+        }
+        Ctx->AvOpenQueued--;
+        RtlMoveMemory(Ctx->AvOpenQueue, Ctx->AvOpenQueue + 1,
+                      Ctx->AvOpenQueued * sizeof(Ctx->AvOpenQueue[0]));
+    }
+    if (Ctx->AvReplyLen != 0u) {
+        Len = DispExtAfkV2EncodeFrame(
+            Msg, sizeof(Msg), 0u, Ctx->AvReplyIface, 0ULL,
+            DISPEXT_AFKV2_TYPE_STD_SVC, DISPEXT_AFKV2_CAT_RESPONSE, 0u,
+            Ctx->AvReply, Ctx->AvReplyLen);
+        if (DispExtAvTxEntry(Ctx, Msg, Msg + ASI_DCP_AV_FRAG_HDR_SIZE,
+                             Len - ASI_DCP_AV_FRAG_HDR_SIZE) == NTASI_AFK_RUNTIME_ERR_FULL) {
+            return;
+        }
+        Ctx->AvReplyLen = 0u;
+    }
+}
+
+static VOID DispExtAvQueueOpen(_Inout_ PDISPEXT_CONTEXT Ctx, _In_ uint16_t Iface)
+{
+    if (Ctx->AvOpenQueued < ARRAYSIZE(Ctx->AvOpenQueue)) {
+        Ctx->AvOpenQueue[Ctx->AvOpenQueued++] = Iface;
+    } else {
+        Ctx->AvAudioBadFrames++;
+    }
+}
+
+static VOID DispExtAvHandleAnnounce(
+    _Inout_ PDISPEXT_CONTEXT Ctx,
+    _In_ const DISPEXT_AFKV2_FRAME *Frame)
+{
+    char WireName[ASI_DCP_AV_WIRE_NAME_LEN + 1u];
+
+    RtlZeroMemory(WireName, sizeof(WireName));
+    RtlCopyMemory(WireName, Frame->Payload,
+                  (Frame->PayloadSize < ASI_DCP_AV_WIRE_NAME_LEN) ? Frame->PayloadSize
+                                                                  : ASI_DCP_AV_WIRE_NAME_LEN);
+    if (asi_dcp_av_name_is_audio(WireName)) {
+        DispExtAvQueueOpen(Ctx, Frame->Iface);
+        RtlCopyMemory(Ctx->AvAudioWireName, WireName, sizeof(WireName));
+        Ctx->AvAudioAnnounceCount++;
+        Ctx->AvAudioAnnounced = TRUE;
+        Ctx->AvAudioWireV2 = TRUE;
+        Ctx->AvAudioChannel = Frame->Iface;
+        Ctx->AvAudioTagCounter = 0u;
+        Ctx->AvAudioOpen = FALSE;
+        Ctx->AvAudioPrepared = FALSE;
+        Ctx->AvAudioLinkRunning = FALSE;
+        Ctx->AvAudioTerminating = FALSE;
+        Ctx->AvAudioNeedsProbe = TRUE;
+        Ctx->AvAudioProbeTries = 0u;
+        Ctx->AvAudioNextProbeMs = 0ULL;
+        Ctx->AvAudioTelemetryDirty = TRUE;
+        KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                   "AppleDisplayExt: EP 0x%02x audio announced iface=%u name='%s'\n",
+                   Ctx->AvAudioEp, Frame->Iface, WireName));
+    } else if (asi_dcp_av_name_is_cec(WireName) || asi_dcp_av_name_is_video(WireName)) {
+        /* The firmware expects these to be opened too. */
+        DispExtAvQueueOpen(Ctx, Frame->Iface);
+    } else if (!Ctx->AvAudioAnnounced) {
+        RtlCopyMemory(Ctx->AvAudioWireName, WireName, sizeof(WireName));
+        Ctx->AvAudioTelemetryDirty = TRUE;
+    }
+}
+
+static VOID DispExtAvHandleReply(
+    _Inout_ PDISPEXT_CONTEXT Ctx,
+    _In_ const DISPEXT_AFKV2_FRAME *Frame)
+{
+    if (!Ctx->AvAudioCallPending || Ctx->AvAudioReplyReceived ||
+        Frame->Iface != Ctx->AvAudioCallIface) {
+        return; /* the late answer to a call that was given up */
+    }
+
+    if (Ctx->AvAudioInline) {
+        const uint8_t *Data = NULL;
+        size_t Len = 0;
+        uint32_t IoReturn = 0;
+        int rc = asi_dcp_av_parse_inline_reply(
+            Frame->Payload, Frame->PayloadSize, Ctx->AvAudioCallTag,
+            Ctx->AvAudioCallGroup, Ctx->AvAudioCallCommand, &Data, &Len, &IoReturn);
+
+        if (rc == ASI_DCP_AV_ERR_NOT_FOUND) {
+            return;
+        }
+        if (rc == ASI_DCP_AV_OK) {
+            if (Len > DISPEXT_AV_BUF_SIZE - ASI_DCPDPTX_SVC_CALL_HDR_SIZE) {
+                Len = DISPEXT_AV_BUF_SIZE - ASI_DCPDPTX_SVC_CALL_HDR_SIZE;
+            }
+            RtlCopyMemory(Ctx->AvAudioRxBuf.CpuVa + ASI_DCPDPTX_SVC_CALL_HDR_SIZE, Data, Len);
+            Ctx->AvAudioReplyRetcode = 0u;
+            Ctx->AvAudioReplyLen = (uint32_t)(ASI_DCPDPTX_SVC_CALL_HDR_SIZE + Len);
+        } else {
+            Ctx->AvAudioReplyRetcode = (rc == ASI_DCP_AV_ERR_FIRMWARE && IoReturn != 0u)
+                                           ? IoReturn : 0xFFFFFFFFu;
+            Ctx->AvAudioReplyLen = 0u;
+        }
+        Ctx->AvAudioReplyReceived = TRUE;
+        return;
+    }
+
+    if (Frame->PayloadSize >= DISPEXT_AFKV2_CMD_SIZE) {
+        uint32_t RxSz = 0;
+        if ((Frame->Payload[0] & 1u) != 0u &&
+            Frame->PayloadSize >= DISPEXT_AFKV2_CMD_SIZE + DISPEXT_AFKV2_OOB_SIZE) {
+            RxSz = DispExtGet32(Frame->Payload + 24u);
+        }
+        Ctx->AvAudioReplyRetcode = DispExtGet32(Frame->Payload + 4u);
+        Ctx->AvAudioReplyLen = RxSz;
+        Ctx->AvAudioReplyReceived = TRUE;
+    }
+}
+
+/* The firmware waits for an answer to its own calls; there is nothing here to serve them. */
+static VOID DispExtAvHandleFirmwareCall(
+    _Inout_ PDISPEXT_CONTEXT Ctx,
+    _In_ const DISPEXT_AFKV2_FRAME *Frame)
+{
+    const size_t HdrLen = ASI_DCP_AV_INLINE_DESC_SIZE + ASI_DCP_AV_CALL_HDR_SIZE;
+
+    Ctx->AvAudioFwCalls++;
+    Ctx->AvAudioTelemetryDirty = TRUE;
+    if (Frame->PayloadSize < HdrLen) {
+        Ctx->AvAudioBadFrames++;
+        return;
+    }
+    Ctx->AvAudioLastFwCall =
+        ((uint32_t)DispExtGet16(Frame->Payload + ASI_DCP_AV_INLINE_DESC_SIZE + 2u) << 16) |
+        (DispExtGet32(Frame->Payload + ASI_DCP_AV_INLINE_DESC_SIZE + 4u) & 0xFFFFu);
+    if (Frame->PayloadSize > sizeof(Ctx->AvReply) || Ctx->AvReplyLen != 0u) {
+        Ctx->AvAudioBadFrames++;
+        return;
+    }
+    RtlZeroMemory(Ctx->AvReply, sizeof(Ctx->AvReply));
+    RtlCopyMemory(Ctx->AvReply, Frame->Payload, HdrLen);
+    DispExtPut32(Ctx->AvReply, 0xe00002c7u); /* kIOReturnUnsupported */
+    DispExtPut32(Ctx->AvReply + 4u, 0u);
+    Ctx->AvReplyIface = Frame->Iface;
+    Ctx->AvReplyLen = (uint32_t)Frame->PayloadSize;
+}
+
+static VOID DispExtAvHandleMessage(
+    _Inout_ PDISPEXT_CONTEXT Ctx,
+    _In_reads_bytes_(Size) const uint8_t *Buf,
+    _In_ size_t Size)
+{
+    DISPEXT_AFKV2_FRAME Frame;
+
+    if (!DispExtAfkV2DecodeFrame(Buf, Size, &Frame)) {
+        Ctx->AvAudioBadFrames++;
+        Ctx->AvAudioTelemetryDirty = TRUE;
+        return;
+    }
+    if (Frame.Category == DISPEXT_AFKV2_CAT_REPORT &&
+        Frame.Type == DISPEXT_AFKV2_TYPE_ANNOUNCE && Frame.Iface != 0u) {
+        DispExtAvHandleAnnounce(Ctx, &Frame);
+    } else if (Frame.Category == DISPEXT_AFKV2_CAT_RESPONSE &&
+               Frame.Type == DISPEXT_AFKV2_TYPE_STD_SVC) {
+        DispExtAvHandleReply(Ctx, &Frame);
+    } else if (Frame.Category == DISPEXT_AFKV2_CAT_COMMAND &&
+               Frame.Type == DISPEXT_AFKV2_TYPE_STD_SVC) {
+        DispExtAvHandleFirmwareCall(Ctx, &Frame);
+    } else if (Frame.Category == DISPEXT_AFKV2_CAT_REPORT &&
+               Frame.Type == DISPEXT_AFKV2_TYPE_STD_SVC &&
+               Ctx->AvAudioAnnounced &&
+               Frame.Iface == (uint16_t)Ctx->AvAudioChannel) {
+        /* Group 2 cmd 1 Terminate report: either bare or after 8-byte compact desc. */
+        BOOLEAN IsTerm = asi_dcp_av_is_terminate_report(Frame.Payload, Frame.PayloadSize);
+        if (!IsTerm && Frame.PayloadSize > 8u) {
+            IsTerm = asi_dcp_av_is_terminate_report(Frame.Payload + 8u, Frame.PayloadSize - 8u);
+        }
+        if (IsTerm) {
+            KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                       "AppleDisplayExt: EP 0x%02x audio Terminate report on iface=%u\n",
+                       Ctx->AvAudioEp, Frame.Iface));
+            /* The worker closes it; the firmware waits up to 10 s for that. */
+            Ctx->AvAudioTerminating = TRUE;
+        }
+    }
+}
+
 static VOID DispExtDrainAvAudioRx(_Inout_ PDISPEXT_CONTEXT Ctx)
 {
     struct ntasi_afk_runtime_entry Entry;
@@ -1312,65 +1710,11 @@ static VOID DispExtDrainAvAudioRx(_Inout_ PDISPEXT_CONTEXT Ctx)
     }
 
     while (asi_dcp_afk_transport_rx_peek(&Ctx->AfkAvAudio, &Entry) == NTASI_AFK_RUNTIME_DATA_READY) {
-        DISPEXT_AFKV2_FRAME Frame;
-        if (Entry.channel == 0u && Entry.type == 0u &&
-            DispExtAfkV2DecodeFrame(Entry.payload, Entry.size, &Frame)) {
-            if (Frame.Category == DISPEXT_AFKV2_CAT_REPORT &&
-                Frame.Type == DISPEXT_AFKV2_TYPE_ANNOUNCE &&
-                Frame.Iface != 0u) {
-                char WireName[33];
-                RtlZeroMemory(WireName, sizeof(WireName));
-                if (Frame.PayloadSize >= 32u) {
-                    RtlCopyMemory(WireName, Frame.Payload, 32u);
-                } else if (Frame.PayloadSize > 0u) {
-                    RtlCopyMemory(WireName, Frame.Payload, Frame.PayloadSize);
-                }
-                if (asi_dcp_av_name_is_audio(WireName)) {
-                    DispExtAfkV2SendOpen(&Ctx->AfkAvAudio, &Ctx->AvAudioSeq, Frame.Iface);
-                    Ctx->AvAudioAnnounced = TRUE;
-                    Ctx->AvAudioWireV2 = TRUE;
-                    Ctx->AvAudioChannel = Frame.Iface;
-                    Ctx->AvAudioOpen = FALSE;
-                    Ctx->AvAudioLinkRunning = FALSE;
-                    Ctx->AvAudioNeedsProbe = TRUE;
-                    KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-                               "AppleDisplayExt: EP 0x29 audio announced iface=%u name='%s'\n",
-                               Frame.Iface, WireName));
-                } else if (asi_dcp_av_name_is_cec(WireName)) {
-                    /* Accept CEC interface and ignore its reports (matches Linux av.c). */
-                    DispExtAfkV2SendOpen(&Ctx->AfkAvAudio, &Ctx->AvAudioSeq, Frame.Iface);
-                }
-            } else if (Frame.Category == DISPEXT_AFKV2_CAT_RESPONSE &&
-                       Frame.Type == DISPEXT_AFKV2_TYPE_STD_SVC &&
-                       Frame.PayloadSize >= DISPEXT_AFKV2_CMD_SIZE) {
-                uint8_t Oob = Frame.Payload[0] & 1u;
-                uint32_t Ret = DispExtGet32(Frame.Payload + 4u);
-                uint32_t RxSz = 0;
-                if (Oob && Frame.PayloadSize >= DISPEXT_AFKV2_CMD_SIZE + DISPEXT_AFKV2_OOB_SIZE) {
-                    RxSz = DispExtGet32(Frame.Payload + 24u);
-                }
-                Ctx->AvAudioReplyRetcode = Ret;
-                Ctx->AvAudioReplyLen = RxSz;
-                Ctx->AvAudioReplyReceived = TRUE;
-            } else if (Frame.Category == DISPEXT_AFKV2_CAT_REPORT &&
-                       Frame.Type == DISPEXT_AFKV2_TYPE_STD_SVC &&
-                       Ctx->AvAudioAnnounced &&
-                       Frame.Iface == (uint16_t)Ctx->AvAudioChannel) {
-                /* Group 2 cmd 1 Terminate report: either bare or after 8-byte compact desc. */
-                BOOLEAN IsTerm = asi_dcp_av_is_terminate_report(Frame.Payload, Frame.PayloadSize);
-                if (!IsTerm && Frame.PayloadSize > 8u) {
-                    IsTerm = asi_dcp_av_is_terminate_report(Frame.Payload + 8u, Frame.PayloadSize - 8u);
-                }
-                if (IsTerm) {
-                    KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-                               "AppleDisplayExt: EP 0x29 audio Terminate report on iface=%u\n",
-                               Frame.Iface));
-                    Ctx->AvAudioAnnounced = FALSE;
-                    Ctx->AvAudioOpen = FALSE;
-                    Ctx->AvAudioLinkRunning = FALSE;
-                    Ctx->AvAudioNeedsNotifyUnplug = TRUE;
-                }
-            }
+        int rc = ASI_DCP_AV_RX_EMPTY;
+
+        Ctx->AvAudioRxCount++;
+        if (Entry.channel == 0u && Entry.type == 0u) {
+            rc = asi_dcp_av_rx_fragment(&Ctx->AvRxMsg, Entry.payload, Entry.size);
         } else if (Entry.type == NTASI_EPIC_TYPE_REPLY && Entry.size >= 4u) {
             /* Legacy AFKv1 reply fallback */
             Ctx->AvAudioReplyRetcode = 0u;
@@ -1378,7 +1722,75 @@ static VOID DispExtDrainAvAudioRx(_Inout_ PDISPEXT_CONTEXT Ctx)
             Ctx->AvAudioReplyReceived = TRUE;
         }
         (void)asi_dcp_afk_transport_rx_ack(&Ctx->AfkAvAudio);
+
+        if (rc == ASI_DCP_AV_RX_COMPLETE) {
+            DispExtAvHandleMessage(
+                Ctx, Ctx->AvMsgRx,
+                ASI_DCP_AV_FRAG_HDR_SIZE + (size_t)DispExtGet32(Ctx->AvMsgRx + 4u));
+        } else if (rc < 0) {
+            Ctx->AvAudioBadFrames++;
+            Ctx->AvAudioTelemetryDirty = TRUE;
+        }
     }
+    DispExtAvFlushQueued(Ctx);
+}
+
+/*
+ * Send the message built in AvMsgTx. The firmware assembles one message at a
+ * time, so once its first part is out nothing else may be sent until its last.
+ */
+static NTSTATUS DispExtAvSendMessage(_Inout_ PDISPEXT_CONTEXT Ctx, _In_ size_t Size)
+{
+    size_t Total = Size - ASI_DCP_AV_FRAG_HDR_SIZE;
+    size_t Offset = 0;
+    ULONGLONG DeadlineMs = DispExtNowMs() + DISPEXT_AV_SPACE_TIMEOUT_MS;
+    BOOLEAN Asked = FALSE;
+    NTSTATUS St = STATUS_SUCCESS;
+
+    if (Ctx->AvAudioTxBusy || Ctx->AvAudioTxBroken) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    Ctx->AvAudioTxBusy = TRUE;
+    while (Offset < Total) {
+        size_t Chunk = Total - Offset;
+        int rc;
+
+        if (Chunk > ASI_DCP_AV_FRAG_BODY_MAX) {
+            Chunk = ASI_DCP_AV_FRAG_BODY_MAX;
+        }
+        rc = DispExtAvTxEntry(Ctx, Ctx->AvMsgTx,
+                              Ctx->AvMsgTx + ASI_DCP_AV_FRAG_HDR_SIZE + Offset, Chunk);
+        if (rc == NTASI_AFK_RUNTIME_OK) {
+            Offset += Chunk;
+            Asked = FALSE;
+            continue;
+        }
+        if (rc != NTASI_AFK_RUNTIME_ERR_FULL) {
+            St = STATUS_IO_DEVICE_ERROR;
+            break;
+        }
+        if (!Asked) {
+            (void)DispExtAfkSend(Ctx, Ctx->AvAudioEp,
+                                 ((uint64_t)DISPEXT_RBEP_WAIT_FOR_SPACE << 48) |
+                                     (ASI_DCP_AV_FRAG_HDR_SIZE + Chunk));
+            Asked = TRUE;
+        }
+        if (DispExtNowMs() >= DeadlineMs || Ctx->Status.State == APPLE_DISPEXT_STATE_ERROR ||
+            InterlockedCompareExchange(&Ctx->Stopping, 0, 0) != 0) {
+            St = STATUS_IO_TIMEOUT;
+            break;
+        }
+        /* The firmware may first need its own messages read. */
+        DispExtPumpOnce(Ctx);
+        DispExtDrainAvAudioRx(Ctx);
+        DispExtSleepMs(1u);
+    }
+    Ctx->AvAudioTxBusy = FALSE;
+    if (!NT_SUCCESS(St) && Offset != 0u) {
+        Ctx->AvAudioTxBroken = TRUE;
+    }
+    DispExtAvFlushQueued(Ctx);
+    return St;
 }
 
 static int DispExtPumpOnce(void *Opaque)
@@ -1399,9 +1811,18 @@ static int DispExtPumpOnce(void *Opaque)
         } else if (Msg.endpoint == DISPEXT_EP_DPTX_CTRL) {
             (void)asi_dcp_afk_transport_handle(&Ctx->AfkDptxCtrl, Msg.payload);
             DispExtDrainDptxCtrlRx(Ctx);
-        } else if (Msg.endpoint == DISPEXT_EP_AV_AUDIO && Ctx->AvAudioEpStarted) {
-            (void)asi_dcp_afk_transport_handle(&Ctx->AfkAvAudio, Msg.payload);
-            DispExtDrainAvAudioRx(Ctx);
+        } else if (Ctx->AvAudioEpStarted && Msg.endpoint == Ctx->AvAudioEp) {
+            uint8_t RbType = ntasi_afk_rbep_type(Msg.payload);
+
+            if (RbType == DISPEXT_RBEP_WAIT_FOR_SPACE) {
+                /* The firmware's ring is full and it sleeps until told of the space. */
+                DispExtDrainAvAudioRx(Ctx);
+                (void)DispExtAfkSend(Ctx, Ctx->AvAudioEp,
+                                     (uint64_t)DISPEXT_RBEP_SPACE_AVAILABLE << 48);
+            } else if (RbType != DISPEXT_RBEP_SPACE_AVAILABLE) {
+                (void)asi_dcp_afk_transport_handle(&Ctx->AfkAvAudio, Msg.payload);
+                DispExtDrainAvAudioRx(Ctx);
+            }
         } else if (Msg.endpoint == DISPEXT_EP_DPTX) {
             (void)asi_dcp_afk_transport_handle(&Ctx->AfkDptx, Msg.payload);
             DispExtDrainDptxRx(Ctx);
@@ -1629,7 +2050,7 @@ static NTSTATUS DispExtDptxSvcCall(
  * EP 0x29 AV Audio (dcpav-audio-interface-epic) service calls + bridge
  * ------------------------------------------------------------------------- */
 
-static NTSTATUS DispExtAvAudioSvcCall(
+static NTSTATUS DispExtAvAudioSvcCallOnce(
     _Inout_ PDISPEXT_CONTEXT Ctx,
     _In_ uint16_t Group,
     _In_ uint32_t Command,
@@ -1642,7 +2063,7 @@ static NTSTATUS DispExtAvAudioSvcCall(
 {
     size_t TotalTx = 0;
     size_t BufLen;
-    ULONG Polls;
+    ULONGLONG DeadlineMs;
 
     if (OutLen != NULL) {
         *OutLen = 0;
@@ -1653,7 +2074,7 @@ static NTSTATUS DispExtAvAudioSvcCall(
     }
 
     BufLen = asi_dcpdptx_svc_call_buf_len(DataLen, DataPad, OutCap, 0u);
-    if (BufLen > DISPEXT_OOL_BUF_SIZE) {
+    if (BufLen > DISPEXT_AV_BUF_SIZE) {
         return STATUS_BUFFER_OVERFLOW;
     }
 
@@ -1661,7 +2082,7 @@ static NTSTATUS DispExtAvAudioSvcCall(
     RtlZeroMemory(Ctx->AvAudioRxBuf.CpuVa, BufLen);
 
     if (asi_dcpdptx_svc_call_pack(Group, Command, Data, DataLen, DataPad,
-                                  Ctx->AvAudioTxBuf.CpuVa, DISPEXT_OOL_BUF_SIZE, &TotalTx) != ASI_DCPDPTX_OK) {
+                                  Ctx->AvAudioTxBuf.CpuVa, DISPEXT_AV_BUF_SIZE, &TotalTx) != ASI_DCPDPTX_OK) {
         return STATUS_INVALID_PARAMETER;
     }
     KeMemoryBarrier();
@@ -1669,8 +2090,29 @@ static NTSTATUS DispExtAvAudioSvcCall(
     Ctx->AvAudioReplyReceived = FALSE;
     Ctx->AvAudioReplyRetcode = 0xFFFFFFFFu;
     Ctx->AvAudioReplyLen = 0;
+    Ctx->AvAudioCallIface = (uint16_t)Ctx->AvAudioChannel;
+    Ctx->AvAudioCallGroup = Group;
+    Ctx->AvAudioCallCommand = Command;
+    Ctx->AvAudioCallPending = TRUE;
 
-    if (Ctx->AvAudioWireV2) {
+    if (Ctx->AvAudioWireV2 && Ctx->AvAudioInline) {
+        size_t PayloadLen = 0;
+        NTSTATUS St;
+
+        Ctx->AvAudioCallTag = (Ctx->AvAudioTagCounter++) << 8;
+        if (asi_dcp_av_pack_inline_call(
+                Ctx->AvAudioCallTag, Group, Command, Data, DataLen, DataLen + DataPad,
+                BufLen - ASI_DCPDPTX_SVC_CALL_HDR_SIZE, Ctx->AvMsgTx + DISPEXT_AFKV2_HDR_SIZE,
+                DISPEXT_AV_MSG_SIZE - DISPEXT_AFKV2_HDR_SIZE, &PayloadLen) != ASI_DCP_AV_OK) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        St = DispExtAvSendMessage(Ctx, DispExtAfkV2EncodeFrame(
+            Ctx->AvMsgTx, DISPEXT_AV_MSG_SIZE, 0u, Ctx->AvAudioCallIface, 0ULL,
+            DISPEXT_AFKV2_TYPE_STD_SVC, DISPEXT_AFKV2_CAT_COMMAND, 0u, NULL, PayloadLen));
+        if (!NT_SUCCESS(St)) {
+            return St;
+        }
+    } else if (Ctx->AvAudioWireV2) {
         uint8_t Oob[DISPEXT_AFKV2_CMD_SIZE + DISPEXT_AFKV2_OOB_SIZE];
         uint8_t FrameBuf[DISPEXT_AFKV2_HDR_SIZE + sizeof(Oob)];
         size_t FrameLen;
@@ -1714,7 +2156,9 @@ static NTSTATUS DispExtAvAudioSvcCall(
         }
     }
 
-    for (Polls = 0; Polls < 2000u && !Ctx->AvAudioReplyReceived; Polls++) {
+    DeadlineMs = DispExtNowMs() + DISPEXT_AV_CALL_TIMEOUT_MS;
+    while (!Ctx->AvAudioReplyReceived && DispExtNowMs() < DeadlineMs &&
+           Ctx->Status.State != APPLE_DISPEXT_STATE_ERROR) {
         DispExtPumpOnce(Ctx);
         DispExtDrainAvAudioRx(Ctx);
         if (!Ctx->AvAudioReplyReceived) {
@@ -1726,6 +2170,7 @@ static NTSTATUS DispExtAvAudioSvcCall(
         return STATUS_IO_TIMEOUT;
     }
     if (Ctx->AvAudioReplyRetcode != 0u) {
+        Ctx->AvAudioLastIoReturn = Ctx->AvAudioReplyRetcode;
         return STATUS_UNSUCCESSFUL;
     }
 
@@ -1744,11 +2189,52 @@ static NTSTATUS DispExtAvAudioSvcCall(
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS DispExtAvAudioSvcCall(
+    _Inout_ PDISPEXT_CONTEXT Ctx,
+    _In_ uint16_t Group,
+    _In_ uint32_t Command,
+    _In_reads_bytes_opt_(DataLen) const void *Data,
+    _In_ size_t DataLen,
+    _In_ size_t DataPad,
+    _Out_writes_bytes_opt_(OutCap) void *OutBuf,
+    _In_ size_t OutCap,
+    _Out_opt_ size_t *OutLen)
+{
+    NTSTATUS St = DispExtAvAudioSvcCallOnce(Ctx, Group, Command, Data, DataLen, DataPad,
+                                            OutBuf, OutCap, OutLen);
+
+    Ctx->AvAudioCallPending = FALSE;
+    Ctx->AvAudioLastCall = ((uint32_t)Group << 16) | (Command & 0xFFFFu);
+    Ctx->AvAudioLastStatus = (uint32_t)St;
+    Ctx->AvAudioTelemetryDirty = TRUE;
+    return St;
+}
+
+/* A format list that could not be read is kept for a look at it. */
+static VOID DispExtPublishAvBlob(
+    _In_ PDISPEXT_CONTEXT Ctx,
+    _In_reads_bytes_(Len) const uint8_t *Blob,
+    _In_ size_t Len)
+{
+    DECLARE_UNICODE_STRING_SIZE(Name, 48);
+    WDFKEY Key = NULL;
+
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(
+            Ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &Key)) ||
+        Key == NULL) {
+        return;
+    }
+    if (NT_SUCCESS(RtlUnicodeStringPrintf(&Name, L"Port%uAvAudioUnreadElements", Ctx->PortIndex))) {
+        (VOID)WdfRegistryAssignValue(Key, &Name, REG_BINARY, (ULONG)Len, (PVOID)Blob);
+    }
+    WdfRegistryClose(Key);
+}
+
 static VOID DispExtAvAudioProbeElementsLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
 {
     uint8_t ReqHdr[ASI_DCP_AV_OSOBJ_HDR_SIZE];
     uint8_t *ReplyBuf;
-    const size_t MaxOut = 12u * 1024u;
+    const size_t MaxOut = DISPEXT_AV_ELEMENTS_MAX;
     const size_t ReplyCap = ASI_DCP_AV_OSOBJ_HDR_SIZE + MaxOut;
     size_t GotLen = 0;
     NTSTATUS St;
@@ -1769,22 +2255,36 @@ static VOID DispExtAvAudioProbeElementsLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
             if (NT_SUCCESS(St) && GotLen >= ASI_DCP_AV_OSOBJ_HDR_SIZE) {
                 const uint8_t *Blob = NULL;
                 size_t BlobLen = 0;
-                if (asi_dcp_av_parse_osobj_reply(ReplyBuf, GotLen, &Blob, &BlobLen) == ASI_DCP_AV_OK) {
+                int rc = asi_dcp_av_parse_osobj_reply(ReplyBuf, GotLen, &Blob, &BlobLen);
+
+                if (rc == ASI_DCP_AV_OK) {
                     struct asi_dcp_av_sink_caps ParsedCaps;
-                    if (asi_dcp_av_parse_elements_blob(Blob, BlobLen, &Ctx->AvElements, &ParsedCaps) == ASI_DCP_AV_OK) {
+
+                    Ctx->AvAudioElementsLen = (uint32_t)BlobLen;
+                    rc = asi_dcp_av_parse_elements_blob(Blob, BlobLen, &Ctx->AvElements, &ParsedCaps);
+                    if (rc == ASI_DCP_AV_OK) {
                         Ctx->AvCaps = ParsedCaps;
                         KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-                                   "AppleDisplayExt: EP 0x29 GET_ELEMENTS parsed %u elements (maxCh=%u rates=0x%x bits=0x%x)\n",
-                                   Ctx->AvElements.count, Ctx->AvCaps.max_channels,
+                                   "AppleDisplayExt: port %u: %u audio elements (maxCh=%u rates=0x%x bits=0x%x)\n",
+                                   Ctx->PortIndex, Ctx->AvElements.count, Ctx->AvCaps.max_channels,
                                    Ctx->AvCaps.rate_mask, Ctx->AvCaps.bitdepth_mask));
+                    } else {
+                        DispExtPublishAvBlob(Ctx, Blob, BlobLen);
                     }
                 }
+                Ctx->AvAudioElementsResult = (uint32_t)rc;
             }
         }
         ExFreePoolWithTag(ReplyBuf, DISPEXT_TAG);
     }
 
-    Ctx->AvAudioNeedsNotifyPlug = TRUE;
+    if (Ctx->AvElements.count != 0u) {
+        Ctx->AvAudioNeedsNotifyPlug = TRUE;
+    } else if (++Ctx->AvAudioProbeTries < DISPEXT_AV_PROBE_TRIES) {
+        /* A sink without speakers stays without elements, a slow one needs a moment. */
+        Ctx->AvAudioNeedsProbe = TRUE;
+        Ctx->AvAudioNextProbeMs = DispExtNowMs() + 500ULL;
+    }
 }
 
 static VOID DispExtAvAudioSendNotification(
@@ -1795,7 +2295,7 @@ static VOID DispExtAvAudioSendNotification(
 {
     AURORA_DCP_AV_AUDIO_CALLBACK_MSG Msg;
 
-    if (Ctx->AvCallbackObj == NULL) {
+    if (Ctx->Parent->AvCallbackObj == NULL) {
         return;
     }
 
@@ -1810,7 +2310,10 @@ static VOID DispExtAvAudioSendNotification(
         Msg.RateMask = Caps->rate_mask;
         Msg.BitDepthMask = Caps->bitdepth_mask;
     }
-    ExNotifyCallback(Ctx->AvCallbackObj, &Msg, NULL);
+    ExNotifyCallback(Ctx->Parent->AvCallbackObj, &Msg, NULL);
+    if (Connected) {
+        Ctx->AvAudioPlugCount++;
+    }
 }
 
 static int32_t DispExtAvAudioExecLinkOpLocked(
@@ -1820,12 +2323,30 @@ static int32_t DispExtAvAudioExecLinkOpLocked(
     uint32_t Cmd = asi_dcp_av_v27_command((enum asi_dcp_av_link_op)Msg->LinkOp);
     NTSTATUS St;
 
-    if (!Ctx->AvAudioAnnounced || Msg->PortIndex != Ctx->PortIndex) {
+    if (!Ctx->AvAudioAnnounced || Msg->PortIndex != Ctx->PortIndex ||
+        Ctx->Status.State < APPLE_DISPEXT_STATE_DPTX_READY ||
+        Ctx->Status.State == APPLE_DISPEXT_STATE_ERROR) {
         return ASI_DCP_AV_ERR_NOT_FOUND;
     }
 
     if (Msg->LinkOp == ASI_DCP_AV_OP_QUERY) {
+        uint8_t Body[ASI_DCP_AV_LINK_BODY_SIZE];
+        uint8_t Rep[ASI_DCP_AV_LINK_BODY_SIZE];
+        size_t Got = 0;
+        uint32_t FwSt = 0;
+
         Msg->LinkRunning = Ctx->AvAudioLinkRunning ? 1u : 0u;
+        if (!Ctx->AvAudioOpen || !Ctx->AvAudioPrepared) {
+            return ASI_DCP_AV_OK;
+        }
+        /* Asked as the stream starts and before it stops; its answer decides nothing. */
+        RtlZeroMemory(Rep, sizeof(Rep));
+        if (asi_dcp_av_v27_pack_link_query(Body) == ASI_DCP_AV_OK &&
+            NT_SUCCESS(DispExtAvAudioSvcCall(Ctx, ASI_DCP_AV_GROUP_LINK, Cmd, Body, sizeof(Body),
+                                             0u, Rep, sizeof(Rep), &Got))) {
+            (VOID)asi_dcp_av_v27_check_link_reply(Rep, Got, &FwSt);
+            Ctx->AvAudioQueryState = FwSt;
+        }
         return ASI_DCP_AV_OK;
     }
     if (Cmd == 0u) {
@@ -1835,13 +2356,33 @@ static int32_t DispExtAvAudioExecLinkOpLocked(
     if (Msg->LinkOp == ASI_DCP_AV_OP_OPEN) {
         uint8_t OpenRep[ASI_DCP_AV_OPEN_SIZE];
         size_t Got = 0;
+        BOOLEAN Retried = FALSE;
         if (Ctx->AvAudioOpen) {
             return ASI_DCP_AV_OK;
         }
-        RtlZeroMemory(OpenRep, sizeof(OpenRep));
-        St = DispExtAvAudioSvcCall(Ctx, ASI_DCP_AV_GROUP_LINK, Cmd,
-                                   NULL, 0u, ASI_DCP_AV_OPEN_SIZE,
-                                   OpenRep, sizeof(OpenRep), &Got);
+        for (;;) {
+            uint32_t Announced = Ctx->AvAudioAnnounceCount;
+            ULONGLONG DeadlineMs = DispExtNowMs() + DISPEXT_AV_REPLACE_MS;
+
+            RtlZeroMemory(OpenRep, sizeof(OpenRep));
+            St = DispExtAvAudioSvcCall(Ctx, ASI_DCP_AV_GROUP_LINK, Cmd,
+                                       NULL, 0u, ASI_DCP_AV_OPEN_SIZE,
+                                       OpenRep, sizeof(OpenRep), &Got);
+            if (St != STATUS_UNSUCCESSFUL || Retried ||
+                !asi_dcp_av_ioreturn_is_replacing(Ctx->AvAudioReplyRetcode)) {
+                break;
+            }
+            /* The firmware is replacing the interface: use the new one. */
+            while (Ctx->AvAudioAnnounceCount == Announced && DispExtNowMs() < DeadlineMs) {
+                DispExtPumpOnce(Ctx);
+                DispExtDrainAvAudioRx(Ctx);
+                DispExtSleepMs(1u);
+            }
+            if (Ctx->AvAudioAnnounceCount == Announced) {
+                break;
+            }
+            Retried = TRUE;
+        }
         if (!NT_SUCCESS(St)) {
             return ASI_DCP_AV_ERR_FIRMWARE;
         }
@@ -1863,6 +2404,7 @@ static int32_t DispExtAvAudioExecLinkOpLocked(
                                    NULL, 0u, ASI_DCP_AV_CLOSE_SIZE,
                                    CloseRep, sizeof(CloseRep), &Got);
         Ctx->AvAudioOpen = FALSE;
+        Ctx->AvAudioPrepared = FALSE;
         Ctx->AvAudioLinkRunning = FALSE;
         if (!NT_SUCCESS(St)) {
             return ASI_DCP_AV_ERR_FIRMWARE;
@@ -1870,7 +2412,17 @@ static int32_t DispExtAvAudioExecLinkOpLocked(
         return asi_dcp_av_check_close_reply(CloseRep, Got);
     }
 
-    /* PREPARE / START / STOP / UNPREPARE: 64-byte body with 32-byte ElementData cookie at +0 */
+    /* A sink that went away already took the link down: nothing to undo. */
+    if ((Msg->LinkOp == ASI_DCP_AV_OP_STOP && !Ctx->AvAudioLinkRunning) ||
+        (Msg->LinkOp == ASI_DCP_AV_OP_UNPREPARE && !Ctx->AvAudioPrepared)) {
+        return ASI_DCP_AV_OK;
+    }
+    if (!Ctx->AvAudioOpen ||
+        (Msg->LinkOp == ASI_DCP_AV_OP_START && !Ctx->AvAudioPrepared)) {
+        return ASI_DCP_AV_ERR_NOT_FOUND;
+    }
+
+    /* PREPARE / START / STOP / UNPREPARE: firmware 27 takes the stream's format at +0 */
     {
         uint8_t Body[ASI_DCP_AV_LINK_BODY_SIZE];
         uint8_t Rep[ASI_DCP_AV_LINK_BODY_SIZE];
@@ -1886,19 +2438,18 @@ static int32_t DispExtAvAudioExecLinkOpLocked(
             }
             if (asi_dcp_av_select_cookie(&Ctx->AvElements,
                                          Msg->SampleRate ? Msg->SampleRate : 48000u,
-                                         Msg->SampleBits ? Msg->SampleBits : 16u,
+                                         Msg->SampleBits ? Msg->SampleBits : 24u,
                                          Msg->Channels ? Msg->Channels : 2u,
                                          Cookie, &CookieLen) != ASI_DCP_AV_OK) {
                 return ASI_DCP_AV_ERR_NOT_FOUND;
             }
-            RtlCopyMemory(Ctx->AvActiveCookie, Cookie, sizeof(Ctx->AvActiveCookie));
-            Ctx->AvActiveCookieLen = CookieLen;
+            Ctx->AvLinkChannels = Msg->Channels ? Msg->Channels : 2u;
+            Ctx->AvLinkBits = Msg->SampleBits ? Msg->SampleBits : 24u;
+            Ctx->AvLinkRate = Msg->SampleRate ? Msg->SampleRate : 48000u;
         }
 
-        if (Ctx->AvActiveCookieLen == 0u) {
-            return ASI_DCP_AV_ERR_NOT_FOUND;
-        }
-        if (asi_dcp_av_pack_link_body(Ctx->AvActiveCookie, Ctx->AvActiveCookieLen, Body) != ASI_DCP_AV_OK) {
+        if (asi_dcp_av_v27_pack_link_format(Ctx->AvLinkChannels, Ctx->AvLinkBits,
+                                            Ctx->AvLinkRate, Body) != ASI_DCP_AV_OK) {
             return ASI_DCP_AV_ERR_RANGE;
         }
 
@@ -1909,18 +2460,50 @@ static int32_t DispExtAvAudioExecLinkOpLocked(
         if (!NT_SUCCESS(St)) {
             return ASI_DCP_AV_ERR_FIRMWARE;
         }
-        if (asi_dcp_av_check_link_reply(Rep, Got, &FwSt) != ASI_DCP_AV_OK) {
+        Ctx->AvAudioLastLinkOp = Msg->LinkOp;
+        Ctx->AvAudioLastLinkReply = 0xFFFFFFFFu;
+        if (asi_dcp_av_v27_check_link_reply(Rep, Got, &Ctx->AvAudioLastLinkReply) != ASI_DCP_AV_OK) {
+            FwSt = Ctx->AvAudioLastLinkReply;
             KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
                        "AppleDisplayExt: EP 0x29 link cmd %u failed fw_status=0x%x\n", Cmd, FwSt));
             return ASI_DCP_AV_ERR_FIRMWARE;
         }
-        if (Msg->LinkOp == ASI_DCP_AV_OP_START) {
+        if (Msg->LinkOp == ASI_DCP_AV_OP_PREPARE) {
+            Ctx->AvAudioPrepared = TRUE;
+        } else if (Msg->LinkOp == ASI_DCP_AV_OP_START) {
             Ctx->AvAudioLinkRunning = TRUE;
-        } else if (Msg->LinkOp == ASI_DCP_AV_OP_STOP || Msg->LinkOp == ASI_DCP_AV_OP_UNPREPARE) {
+        } else if (Msg->LinkOp == ASI_DCP_AV_OP_STOP) {
+            Ctx->AvAudioLinkRunning = FALSE;
+        } else if (Msg->LinkOp == ASI_DCP_AV_OP_UNPREPARE) {
+            Ctx->AvAudioPrepared = FALSE;
             Ctx->AvAudioLinkRunning = FALSE;
         }
         return ASI_DCP_AV_OK;
     }
+}
+
+/* End the link and close the service, while the sink (or the firmware) goes away. */
+static VOID DispExtAvAudioShutdownLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    static const uint32_t Ops[] = {
+        ASI_DCP_AV_OP_STOP, ASI_DCP_AV_OP_UNPREPARE, ASI_DCP_AV_OP_CLOSE
+    };
+    uint32_t i;
+
+    if (Ctx->AvAudioAnnounced && Ctx->AvAudioOpen) {
+        for (i = 0; i < ARRAYSIZE(Ops); i++) {
+            AURORA_DCP_AV_AUDIO_CALLBACK_MSG Msg;
+            RtlZeroMemory(&Msg, sizeof(Msg));
+            Msg.PortIndex = Ctx->PortIndex;
+            Msg.LinkOp = Ops[i];
+            (VOID)DispExtAvAudioExecLinkOpLocked(Ctx, &Msg);
+        }
+    }
+    Ctx->AvAudioOpen = FALSE;
+    Ctx->AvAudioPrepared = FALSE;
+    Ctx->AvAudioLinkRunning = FALSE;
+    Ctx->AvAudioNeedsNotifyPlug = FALSE;
+    Ctx->AvAudioNeedsNotifyUnplug = TRUE;
 }
 
 static VOID DispExtAvAudioCallback(
@@ -1928,12 +2511,14 @@ static VOID DispExtAvAudioCallback(
     _In_opt_ PVOID Argument1,
     _In_opt_ PVOID Argument2)
 {
-    PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)CallbackContext;
+    PDISPEXT_DEVICE Dev = (PDISPEXT_DEVICE)CallbackContext;
     AURORA_DCP_AV_AUDIO_CALLBACK_MSG *Msg = (AURORA_DCP_AV_AUDIO_CALLBACK_MSG *)Argument1;
+    PDISPEXT_CONTEXT Ctx;
+    uint32_t i;
 
     UNREFERENCED_PARAMETER(Argument2);
 
-    if (Ctx == NULL || Msg == NULL ||
+    if (Dev == NULL || Msg == NULL ||
         Msg->Magic != AURORA_DCP_AV_AUDIO_MAGIC ||
         Msg->Version != AURORA_DCP_EXT_VERSION) {
         return;
@@ -1943,11 +2528,16 @@ static VOID DispExtAvAudioCallback(
         if (KeGetCurrentIrql() > PASSIVE_LEVEL) {
             return;
         }
-        KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
-        if (Ctx->AvAudioAnnounced) {
-            Ctx->AvAudioNeedsNotifyPlug = TRUE;
+        for (i = 0; i < DISPEXT_ENGINE_COUNT; i++) {
+            Ctx = &Dev->Engine[i];
+            KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+            if (Ctx->AvAudioAnnounced && !Ctx->AvAudioTerminating &&
+                Ctx->Status.State == APPLE_DISPEXT_STATE_STREAMING &&
+                Ctx->AvElements.count != 0u) {
+                Ctx->AvAudioNeedsNotifyPlug = TRUE;
+            }
+            KeReleaseMutex(&Ctx->Lock, FALSE);
         }
-        KeReleaseMutex(&Ctx->Lock, FALSE);
         return;
     }
 
@@ -1961,6 +2551,11 @@ static VOID DispExtAvAudioCallback(
             Msg->Status = ASI_DCP_AV_ERR_RANGE;
             return;
         }
+        if (Msg->PortIndex >= DISPEXT_ENGINE_COUNT) {
+            Msg->Status = ASI_DCP_AV_ERR_NOT_FOUND;
+            return;
+        }
+        Ctx = &Dev->Engine[Msg->PortIndex];
         KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
         Msg->Status = DispExtAvAudioExecLinkOpLocked(Ctx, Msg);
         KeReleaseMutex(&Ctx->Lock, FALSE);
@@ -2294,28 +2889,58 @@ static int DispExtAdtScanCallback(
 
 static VOID DispExtPublishHwTelemetry(_In_ PDISPEXT_CONTEXT Ctx)
 {
+    const struct { PCWSTR Name; ULONG Value; } Values[] = {
+        { L"HwSource",         Ctx->HwSource },
+        { L"ChipId",           Ctx->ChipId },
+        { L"CoprocPaLo",       (ULONG)(Ctx->CoprocPa & 0xFFFFFFFFULL) },
+        { L"CoprocPaHi",       (ULONG)(Ctx->CoprocPa >> 32) },
+        { L"DcpDartSid",       Ctx->DcpDartSid },
+        { L"DispDartSid",      Ctx->DispDartSid },
+        { L"AvAudioEp",        (ULONG)Ctx->AvAudioEp },
+        { L"AvAudioRxCount",   Ctx->AvAudioRxCount },
+        { L"AvAudioAnnounced", Ctx->AvAudioAnnounced ? 1u : 0u },
+        { L"AvAudioPlugCount", Ctx->AvAudioPlugCount },
+        { L"AvAudioElements",  Ctx->AvElements.count },
+        { L"AvAudioLinkOp",    Ctx->AvAudioLastLinkOp },
+        { L"AvAudioLinkReply", Ctx->AvAudioLastLinkReply },
+        { L"AvAudioLinkQuery", Ctx->AvAudioQueryState },
+        { L"AvAudioAnnounces", Ctx->AvAudioAnnounceCount },
+        { L"AvAudioBadFrames", Ctx->AvAudioBadFrames },
+        { L"AvAudioDropped",   Ctx->AvRxMsg.dropped },
+        { L"AvAudioTxBroken",  Ctx->AvAudioTxBroken ? 1u : 0u },
+        { L"AvAudioLastCall",  Ctx->AvAudioLastCall },
+        { L"AvAudioLastStatus", Ctx->AvAudioLastStatus },
+        { L"AvAudioLastIoReturn", Ctx->AvAudioLastIoReturn },
+        { L"AvAudioFwCalls",   Ctx->AvAudioFwCalls },
+        { L"AvAudioLastFwCall", Ctx->AvAudioLastFwCall },
+        { L"AvAudioElementsLen", Ctx->AvAudioElementsLen },
+        { L"AvAudioElementsResult", Ctx->AvAudioElementsResult },
+        { L"AvAudioChannels",  Ctx->AvCaps.max_channels },
+        { L"AvAudioRates",     Ctx->AvCaps.rate_mask },
+        { L"AvAudioBits",      Ctx->AvCaps.bitdepth_mask },
+    };
     WDFKEY Key = NULL;
-    NTSTATUS St;
-    DECLARE_CONST_UNICODE_STRING(vHwSource,   L"HwSource");
-    DECLARE_CONST_UNICODE_STRING(vChipId,     L"ChipId");
-    DECLARE_CONST_UNICODE_STRING(vPortIndex,  L"PortIndex");
-    DECLARE_CONST_UNICODE_STRING(vCoprocPaLo, L"CoprocPaLo");
-    DECLARE_CONST_UNICODE_STRING(vCoprocPaHi, L"CoprocPaHi");
-    DECLARE_CONST_UNICODE_STRING(vDcpDartSid, L"DcpDartSid");
-    DECLARE_CONST_UNICODE_STRING(vDispDartSid, L"DispDartSid");
+    ULONG i;
 
-    St = WdfDeviceOpenRegistryKey(
-        Ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &Key);
-    if (!NT_SUCCESS(St) || Key == NULL) {
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(
+            Ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &Key)) ||
+        Key == NULL) {
         return;
     }
-    (VOID)WdfRegistryAssignULong(Key, &vHwSource, Ctx->HwSource);
-    (VOID)WdfRegistryAssignULong(Key, &vChipId, Ctx->ChipId);
-    (VOID)WdfRegistryAssignULong(Key, &vPortIndex, Ctx->PortIndex);
-    (VOID)WdfRegistryAssignULong(Key, &vCoprocPaLo, (ULONG)(Ctx->CoprocPa & 0xFFFFFFFFULL));
-    (VOID)WdfRegistryAssignULong(Key, &vCoprocPaHi, (ULONG)(Ctx->CoprocPa >> 32));
-    (VOID)WdfRegistryAssignULong(Key, &vDcpDartSid, Ctx->DcpDartSid);
-    (VOID)WdfRegistryAssignULong(Key, &vDispDartSid, Ctx->DispDartSid);
+    for (i = 0; i < ARRAYSIZE(Values); i++) {
+        DECLARE_UNICODE_STRING_SIZE(Name, 48);
+        if (NT_SUCCESS(RtlUnicodeStringPrintf(&Name, L"Port%u%ws", Ctx->PortIndex, Values[i].Name))) {
+            (VOID)WdfRegistryAssignULong(Key, &Name, Values[i].Value);
+        }
+    }
+    if (Ctx->AvAudioWireName[0] != '\0') {
+        DECLARE_UNICODE_STRING_SIZE(Name, 48);
+        DECLARE_UNICODE_STRING_SIZE(Service, 48);
+        if (NT_SUCCESS(RtlUnicodeStringPrintf(&Name, L"Port%uAvAudioService", Ctx->PortIndex)) &&
+            NT_SUCCESS(RtlUnicodeStringPrintf(&Service, L"%hs", Ctx->AvAudioWireName))) {
+            (VOID)WdfRegistryAssignUnicodeString(Key, &Name, &Service);
+        }
+    }
     WdfRegistryClose(Key);
 }
 
@@ -2370,14 +2995,18 @@ static NTSTATUS DispExtResolveHardware(_Inout_ PDISPEXT_CONTEXT Ctx)
         }
     }
 
-    /* Tier 1: PnP _CRS memory descriptors (Coproc, DcpDart, DispDart) */
-    if (Ctx->PnpMemCount >= 3u && Ctx->PnpMemLen[0] >= (DISPEXT_DEFAULT_MBOX_OFF + 0x4000u)) {
-        Ctx->CoprocPa        = (uint64_t)Ctx->PnpMemPa[0].QuadPart;
-        Ctx->CoprocSize      = (Ctx->PnpMemLen[0] >= 0x10000u) ? 0x10000u : Ctx->PnpMemLen[0];
-        Ctx->DcpDartPa       = (uint64_t)Ctx->PnpMemPa[1].QuadPart;
-        Ctx->DcpDartSize     = Ctx->PnpMemLen[1];
-        Ctx->DispDartPa      = (uint64_t)Ctx->PnpMemPa[2].QuadPart;
-        Ctx->DispDartSize    = Ctx->PnpMemLen[2];
+    /* Tier 1: PnP _CRS memory descriptors (Coproc, DcpDart, DispDart).
+     * ACPI\AURA8181 only publishes port 0 (dcpext0) in _CRS, so only use Tier 1
+     * for port 0; secondary ports (dcpext1+) must resolve via live ADT (Tier 2)
+     * or the per-port fallback (Tier 3). */
+    if (Ctx->PortIndex == 0u &&
+        Ctx->Parent->PnpMemCount >= 3u && Ctx->Parent->PnpMemLen[0] >= (DISPEXT_DEFAULT_MBOX_OFF + 0x4000u)) {
+        Ctx->CoprocPa        = (uint64_t)Ctx->Parent->PnpMemPa[0].QuadPart;
+        Ctx->CoprocSize      = (Ctx->Parent->PnpMemLen[0] >= 0x10000u) ? 0x10000u : Ctx->Parent->PnpMemLen[0];
+        Ctx->DcpDartPa       = (uint64_t)Ctx->Parent->PnpMemPa[1].QuadPart;
+        Ctx->DcpDartSize     = Ctx->Parent->PnpMemLen[1];
+        Ctx->DispDartPa      = (uint64_t)Ctx->Parent->PnpMemPa[2].QuadPart;
+        Ctx->DispDartSize    = Ctx->Parent->PnpMemLen[2];
         Ctx->DcpDartIsT6000  = AdtOk ? Chosen.DcpDartIsT6000 : FALSE;
         Ctx->DispDartIsT6000 = AdtOk ? Chosen.DispDartIsT6000 : FALSE;
         Ctx->DcpDartIsT8020  = AdtOk ? Chosen.DcpDartIsT8020 : FALSE;
@@ -2454,52 +3083,226 @@ static NTSTATUS DispExtResolveHardware(_Inout_ PDISPEXT_CONTEXT Ctx)
     return STATUS_SUCCESS;
 }
 
+/* -------------------------------------------------------------------------
+ * Bring-up diagnostics (read-only)
+ * ------------------------------------------------------------------------- */
+
+#define DISPEXT_T8110_PTE_PA_MASK   UINT64_C(0x3FFFFFFC00)  /* GENMASK(37, 10), PA >> 4 */
+#define DISPEXT_DART_ENTRIES        2048u
+
+static uint32_t DispExtDiagRead32(_In_opt_ PUCHAR Base, _In_ SIZE_T Size, _In_ uint32_t Offset)
+{
+    if (Base == NULL || (SIZE_T)Offset + sizeof(ULONG) > Size) {
+        return 0xDEADBEEFu;
+    }
+    return READ_REGISTER_ULONG((volatile ULONG *)(Base + Offset));
+}
+
+static BOOLEAN DispExtPaIsOsOwned(_In_opt_ PPHYSICAL_MEMORY_RANGE Ranges, _In_ uint64_t Pa)
+{
+    if (Ranges == NULL) {
+        return FALSE;
+    }
+    for (; Ranges->BaseAddress.QuadPart != 0 || Ranges->NumberOfBytes.QuadPart != 0; Ranges++) {
+        uint64_t Base = (uint64_t)Ranges->BaseAddress.QuadPart;
+        if (Pa >= Base && Pa - Base < (uint64_t)Ranges->NumberOfBytes.QuadPart) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static VOID DispExtDiagDart(
+    _In_ uint64_t DartPa, _In_ SIZE_T DartSize, _In_ uint32_t Sid,
+    _In_opt_ PPHYSICAL_MEMORY_RANGE Ranges, _Out_ APPLE_DISPEXT_DART_DIAG *Out)
+{
+    PHYSICAL_ADDRESS Pa;
+    PUCHAR Regs;
+    const uint64_t *Root;
+    APPLE_DISPEXT_DART_RUN Run;
+    uint32_t i, j;
+
+    RtlZeroMemory(Out, sizeof(*Out));
+    RtlZeroMemory(&Run, sizeof(Run));
+    Out->Pa = DartPa;
+    Out->Sid = Sid;
+    Pa.QuadPart = (LONGLONG)DartPa;
+    Regs = (PUCHAR)MmMapIoSpaceEx(Pa, DartSize, PAGE_READWRITE | PAGE_NOCACHE);
+    if (Regs == NULL) {
+        return;
+    }
+    Out->Params1      = DispExtDiagRead32(Regs, DartSize, 0x0000u);
+    Out->Params3      = DispExtDiagRead32(Regs, DartSize, 0x0008u);
+    Out->Params4      = DispExtDiagRead32(Regs, DartSize, 0x000cu);
+    Out->TlbCmd       = DispExtDiagRead32(Regs, DartSize, 0x0080u);
+    Out->Error        = DispExtDiagRead32(Regs, DartSize, 0x0100u);
+    Out->ErrorMask    = DispExtDiagRead32(Regs, DartSize, 0x0104u);
+    Out->ErrorAddrLo  = DispExtDiagRead32(Regs, DartSize, 0x0170u);
+    Out->ErrorAddrHi  = DispExtDiagRead32(Regs, DartSize, 0x0174u);
+    Out->ErrorStreams = DispExtDiagRead32(Regs, DartSize, 0x01c0u);
+    Out->Protect      = DispExtDiagRead32(Regs, DartSize, 0x0200u);
+    Out->ProtectLock  = DispExtDiagRead32(Regs, DartSize, 0x0208u);
+    Out->ErrIrqStatus = DispExtDiagRead32(Regs, DartSize, 0x0704u);
+    Out->Tcr          = DispExtDiagRead32(Regs, DartSize, 0x1000u + 4u * Sid);
+    Out->Ttbr         = DispExtDiagRead32(Regs, DartSize, 0x1400u + 4u * Sid);
+    MmUnmapIoSpace(Regs, DartSize);
+
+    if ((Out->Ttbr & 1u) == 0u || (Out->Tcr & 1u) == 0u) {
+        return;
+    }
+    Out->RootPa = (uint64_t)((Out->Ttbr & 0x3ffffffcu) >> 2) << 14;
+    Out->RootOsOwned = DispExtPaIsOsOwned(Ranges, Out->RootPa) ? 1u : 0u;
+    Pa.QuadPart = (LONGLONG)Out->RootPa;
+    Root = (const uint64_t *)MmMapIoSpaceEx(Pa, NTASI_DART_PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+    if (Root == NULL) {
+        return;
+    }
+    for (i = 0; i < DISPEXT_DART_ENTRIES; i++) {
+        uint64_t L1 = READ_REGISTER_ULONG64((volatile ULONG64 *)&Root[i]);
+        uint64_t L2Pa;
+        const uint64_t *L2;
+
+        if ((L1 & NTASI_DART_PTE_VALID) == 0u) {
+            continue;
+        }
+        Out->L1Valid++;
+        L2Pa = (L1 & DISPEXT_T8110_PTE_PA_MASK) << 4;
+        if (DispExtPaIsOsOwned(Ranges, L2Pa)) {
+            Out->L2OsOwned++;
+        }
+        Pa.QuadPart = (LONGLONG)L2Pa;
+        L2 = (const uint64_t *)MmMapIoSpaceEx(Pa, NTASI_DART_PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+        if (L2 == NULL) {
+            continue;
+        }
+        for (j = 0; j < DISPEXT_DART_ENTRIES; j++) {
+            uint64_t Pte = READ_REGISTER_ULONG64((volatile ULONG64 *)&L2[j]);
+            uint64_t Iova = ((uint64_t)i << 25) | ((uint64_t)j << 14);
+            uint64_t PagePa = (Pte & DISPEXT_T8110_PTE_PA_MASK) << 4;
+            uint64_t Flags = Pte & ~DISPEXT_T8110_PTE_PA_MASK;
+            uint32_t Owned;
+
+            if ((Pte & NTASI_DART_PTE_VALID) == 0u) {
+                continue;
+            }
+            Owned = DispExtPaIsOsOwned(Ranges, PagePa) ? 1u : 0u;
+            Out->TotalPages++;
+            Out->TotalOsOwnedPages += Owned;
+            if (Run.Pages != 0u && Flags == Run.PteFlags &&
+                Iova == Run.Iova + ((uint64_t)Run.Pages << 14) &&
+                PagePa == Run.Pa + ((uint64_t)Run.Pages << 14)) {
+                Run.Pages++;
+                Run.OsOwnedPages += Owned;
+                continue;
+            }
+            if (Run.Pages != 0u) {
+                if (Out->RunCount < APPLE_DISPEXT_DIAG_MAX_RUNS) {
+                    Out->Runs[Out->RunCount] = Run;
+                }
+                Out->RunCount++;
+            }
+            Run.Iova = Iova;
+            Run.Pa = PagePa;
+            Run.Pages = 1u;
+            Run.OsOwnedPages = Owned;
+            Run.PteFlags = Flags;
+        }
+        MmUnmapIoSpace((PVOID)L2, NTASI_DART_PAGE_SIZE);
+    }
+    if (Run.Pages != 0u) {
+        if (Out->RunCount < APPLE_DISPEXT_DIAG_MAX_RUNS) {
+            Out->Runs[Out->RunCount] = Run;
+        }
+        Out->RunCount++;
+    }
+    MmUnmapIoSpace((PVOID)Root, NTASI_DART_PAGE_SIZE);
+}
+
+/* Snapshot any port's dcpext without changing the active pipeline. Called with Ctx->Lock held. */
+static NTSTATUS DispExtCollectHwDiagLocked(
+    _In_ PDISPEXT_CONTEXT Ctx, _In_ uint32_t Port, _Out_ APPLE_DISPEXT_HW_DIAG *Out)
+{
+    PDISPEXT_CONTEXT Tmp;
+    PPHYSICAL_MEMORY_RANGE Ranges;
+    PHYSICAL_ADDRESS Pa;
+    PUCHAR Coproc;
+    NTSTATUS Status;
+
+    RtlZeroMemory(Out, sizeof(*Out));
+    Tmp = (PDISPEXT_CONTEXT)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*Tmp), DISPEXT_TAG);
+    if (Tmp == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    /* DispExtResolveHardware only needs the device, the PnP ranges and the port. */
+    Tmp->Device = Ctx->Device;
+    Tmp->Parent = Ctx->Parent;
+    Tmp->PortIndex = Port;
+    Status = DispExtResolveHardware(Tmp);
+    if (Ctx->CoprocPa != 0u) {
+        DispExtPublishHwTelemetry(Ctx);
+    }
+    if (!NT_SUCCESS(Status)) {
+        ExFreePoolWithTag(Tmp, DISPEXT_TAG);
+        return Status;
+    }
+    if (Tmp->DcpDartIsT6000 || Tmp->DispDartIsT6000) {
+        ExFreePoolWithTag(Tmp, DISPEXT_TAG);
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    Out->Version = 1u;
+    Out->PortIndex = Port;
+    Out->HwSource = Tmp->HwSource;
+    Out->ActivePort = (uint32_t)ReadAcquire(&Ctx->Parent->ActivePort);
+    Out->CoprocPa = Tmp->CoprocPa;
+    Out->Boot = Ctx->BootRecord;
+
+    Pa.QuadPart = (LONGLONG)Tmp->CoprocPa;
+    Coproc = (PUCHAR)MmMapIoSpaceEx(Pa, Tmp->CoprocSize, PAGE_READWRITE | PAGE_NOCACHE);
+    if (Coproc != NULL) {
+        Out->CpuControl = DispExtDiagRead32(Coproc, Tmp->CoprocSize, NTASI_ASC_CPU_CONTROL);
+        Out->CpuStatus  = DispExtDiagRead32(Coproc, Tmp->CoprocSize, 0x48u);
+        Out->A2iControl = DispExtDiagRead32(Coproc, Tmp->CoprocSize, Tmp->MboxOffset + 0x110u);
+        Out->I2aControl = DispExtDiagRead32(Coproc, Tmp->CoprocSize, Tmp->MboxOffset + 0x114u);
+        MmUnmapIoSpace(Coproc, Tmp->CoprocSize);
+    }
+    Ranges = MmGetPhysicalMemoryRanges();
+    DispExtDiagDart(Tmp->DcpDartPa, Tmp->DcpDartSize, Tmp->DcpDartSid, Ranges, &Out->DcpDart);
+    DispExtDiagDart(Tmp->DispDartPa, Tmp->DispDartSize, Tmp->DispDartSid, Ranges, &Out->DispDart);
+    if (Ranges != NULL) {
+        ExFreePool(Ranges);
+    }
+    ExFreePoolWithTag(Tmp, DISPEXT_TAG);
+    return STATUS_SUCCESS;
+}
+
 static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx);
 
-static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
+/* Steps 1-5: boot the firmware of this port and open its endpoints. Runs once. */
+static VOID DispExtFreeAvMessages(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    Ctx->AvAudioEpStarted = FALSE;
+    Ctx->AvAudioAnnounced = FALSE;
+    RtlZeroMemory(&Ctx->AvRxMsg, sizeof(Ctx->AvRxMsg));
+    if (Ctx->AvMsgTx != NULL) {
+        ExFreePoolWithTag(Ctx->AvMsgTx, DISPEXT_TAG);
+        Ctx->AvMsgTx = NULL;
+    }
+    if (Ctx->AvMsgRx != NULL) {
+        ExFreePoolWithTag(Ctx->AvMsgRx, DISPEXT_TAG);
+        Ctx->AvMsgRx = NULL;
+    }
+}
+
+static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
 {
     NTSTATUS Status;
     int rc;
     ULONG Polls;
-    uint8_t Req[128];
-    uint8_t Resp[4096];
-    size_t ReqLen, RespLen;
-    uint8_t ConnCmd[ASI_DCPDPTX_CONNECTION_CMD_SIZE];
-    uint8_t HpdCmd[ASI_DCPDPTX_HOTPLUG_CMD_SIZE];
-    bool Hpd = false;
-    uint32_t TimingCnt = 0, ColorCnt = 0;
-    uint32_t BestIdx = 0;
-    uint32_t BestScore = 0;
-    uint32_t i;
 
-    /* Step 1: Select active USB-C port, resolve MMIO via PnP/ADT, and map registers */
+    /* Step 1: Resolve MMIO via PnP/ADT and map registers */
     if (Ctx->CoprocBase == NULL) {
         PHYSICAL_ADDRESS Pa;
-        APPLE_TYPEC_STATUS_RESPONSE TcSt;
-        uint32_t SelectedPort = 0xFFFFFFFFu;
-
-        RtlZeroMemory(&TcSt, sizeof(TcSt));
-        if (NT_SUCCESS(DispExtCallTypeCIoctl(
-                IOCTL_APPLE_TYPEC_GET_STATUS, NULL, 0, &TcSt, sizeof(TcSt)))) {
-            for (i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
-                if (TcSt.Ports[i].Present == 1u && TcSt.Ports[i].DpConn != 0u) {
-                    SelectedPort = i;
-                    break;
-                }
-            }
-            if (SelectedPort == 0xFFFFFFFFu) {
-                for (i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
-                    if (TcSt.Ports[i].Present == 1u) {
-                        SelectedPort = i;
-                        break;
-                    }
-                }
-            }
-        }
-        if (SelectedPort != 0xFFFFFFFFu) {
-            Ctx->PortIndex = SelectedPort;
-            Ctx->Status.PortIndex = SelectedPort;
-        }
 
         Ctx->Status.LastStep = STEP_MAP_MMIO;
         Status = DispExtResolveHardware(Ctx);
@@ -2678,7 +3481,35 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
                 : NTASI_RTKIT_BOOT_MODE_COLD;
         Ctx->Rtkit.rtkit.compat_flags = NTASI_RTKIT_COMPAT_LINUX_DCP_T8142;
 
-        rc = asi_dcp_rtkit_transport_boot(&Ctx->Rtkit);
+        {
+            /* Keep the very first attempt per port: a failed wake changes the
+             * firmware state, so later retries cannot show the original cause. */
+            APPLE_DISPEXT_BOOT_RECORD *Rec = &Ctx->BootRecord;
+            BOOLEAN First = (Rec->Attempts == 0u);
+
+            if (First) {
+                Rec->FirstBootMode    = (uint32_t)Ctx->Rtkit.rtkit.boot_mode;
+                Rec->CpuControlBefore = DispExtAscCpuRead32(Ctx, NTASI_ASC_CPU_CONTROL);
+                Rec->CpuStatusBefore  = DispExtAscCpuRead32(Ctx, 0x48u);
+                Rec->A2iBefore        = DispExtAscMboxRead32(Ctx, 0x110u);
+                Rec->I2aBefore        = DispExtAscMboxRead32(Ctx, 0x114u);
+                Rec->DartErrorBefore  = DispExtDiagRead32(Ctx->DcpDartBase, Ctx->DcpDartSize, 0x100u);
+            }
+            Ctx->BootTried = TRUE;
+            rc = asi_dcp_rtkit_transport_boot(&Ctx->Rtkit);
+            if (First) {
+                Rec->FirstResult          = rc;
+                Rec->FirstBootStep        = (uint32_t)Ctx->Rtkit.rtkit.boot_step;
+                Rec->CpuStatusAfter       = DispExtAscCpuRead32(Ctx, 0x48u);
+                Rec->A2iAfter             = DispExtAscMboxRead32(Ctx, 0x110u);
+                Rec->I2aAfter             = DispExtAscMboxRead32(Ctx, 0x114u);
+                Rec->DartErrorAfter       = DispExtDiagRead32(Ctx->DcpDartBase, Ctx->DcpDartSize, 0x100u);
+                Rec->DartErrorAddrLoAfter = DispExtDiagRead32(Ctx->DcpDartBase, Ctx->DcpDartSize, 0x170u);
+                Rec->DartErrorAddrHiAfter = DispExtDiagRead32(Ctx->DcpDartBase, Ctx->DcpDartSize, 0x174u);
+            }
+            Rec->LastResult = rc;
+            Rec->Attempts++;
+        }
         if (rc != 0) {
             /* Encode rtkit boot_step (high 16 bits) + cpu_control (low 16 bits) in ActiveStride for debug */
             Ctx->Status.ActiveStride = ((uint32_t)Ctx->Rtkit.rtkit.boot_step << 16) |
@@ -2707,8 +3538,30 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         (void)asi_dcp_afk_transport_init(&Ctx->AfkIboot, &Ctx->DcpDart.Runtime, DISPEXT_EP_IBOOT, &AfkOps, Ctx);
         (void)asi_dcp_afk_transport_init(&Ctx->AfkDptxCtrl, &Ctx->DcpDart.Runtime, DISPEXT_EP_DPTX_CTRL, &AfkOps, Ctx);
         (void)asi_dcp_afk_transport_init(&Ctx->AfkDptx, &Ctx->DcpDart.Runtime, DISPEXT_EP_DPTX, &AfkOps, Ctx);
-        if ((Ctx->Status.RtkitEndpointsMask & (UINT64_C(1) << DISPEXT_EP_AV_AUDIO)) != 0u) {
-            (void)asi_dcp_afk_transport_init(&Ctx->AfkAvAudio, &Ctx->DcpDart.Runtime, DISPEXT_EP_AV_AUDIO, &AfkOps, Ctx);
+        /* dcpav-audio-interface-epic is on EP 0x29 on T8142 (0x2b is HDCP there) and on
+         * older firmware, on EP 0x2b on the desktop chips with fw 26.6/27.x. */
+        if (Ctx->ChipId != 0x8142u &&
+            (Ctx->Status.RtkitEndpointsMask & (UINT64_C(1) << DISPEXT_EP_AV_AUDIO_V27)) != 0u) {
+            Ctx->AvAudioEp = DISPEXT_EP_AV_AUDIO_V27;
+        } else if ((Ctx->Status.RtkitEndpointsMask & (UINT64_C(1) << DISPEXT_EP_AV_LEGACY)) != 0u) {
+            Ctx->AvAudioEp = DISPEXT_EP_AV_LEGACY;
+        } else {
+            Ctx->AvAudioEp = 0u;
+        }
+        if (Ctx->AvAudioEp != 0u) {
+            Ctx->AvMsgTx = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, DISPEXT_AV_MSG_SIZE, DISPEXT_TAG);
+            Ctx->AvMsgRx = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, DISPEXT_AV_MSG_SIZE, DISPEXT_TAG);
+            if (Ctx->AvMsgTx == NULL || Ctx->AvMsgRx == NULL) {
+                DispExtFreeAvMessages(Ctx);
+                Ctx->AvAudioEp = 0u;
+            }
+        }
+        if (Ctx->AvAudioEp != 0u) {
+            Ctx->AvRxMsg.buf = Ctx->AvMsgRx;
+            Ctx->AvRxMsg.cap = DISPEXT_AV_MSG_SIZE;
+            /* The service on EP 0x29 takes its calls in the message itself. */
+            Ctx->AvAudioInline = (Ctx->AvAudioEp == DISPEXT_EP_AV_LEGACY);
+            (void)asi_dcp_afk_transport_init(&Ctx->AfkAvAudio, &Ctx->DcpDart.Runtime, Ctx->AvAudioEp, &AfkOps, Ctx);
             Ctx->AvAudioEpStarted = TRUE;
         }
 
@@ -2720,7 +3573,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         (void)ntasi_rtkit_runtime_start_endpoint(&Ctx->Rtkit.rtkit, DISPEXT_EP_IBOOT);
         (void)ntasi_rtkit_runtime_start_endpoint(&Ctx->Rtkit.rtkit, DISPEXT_EP_DPTX_CTRL);
         if (Ctx->AvAudioEpStarted) {
-            (void)ntasi_rtkit_runtime_start_endpoint(&Ctx->Rtkit.rtkit, DISPEXT_EP_AV_AUDIO);
+            (void)ntasi_rtkit_runtime_start_endpoint(&Ctx->Rtkit.rtkit, Ctx->AvAudioEp);
         }
         (void)ntasi_rtkit_runtime_start_endpoint(&Ctx->Rtkit.rtkit, DISPEXT_EP_DPTX);
 
@@ -2732,13 +3585,14 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         }
         (void)asi_dcp_afk_transport_start(&Ctx->AfkDptx);
 
-        /* Wait for all 4 AFK endpoints (0x20, 0x23, 0x24, 0x2a) to reach STARTED */
+        /* Wait for core AFK endpoints (and AV Audio if started) to reach STARTED */
         for (Polls = 0; Polls < 3000u; Polls++) {
             DispExtPumpOnce(Ctx);
             if (Ctx->AfkSystem.afk.state == NTASI_AFK_STATE_STARTED &&
                 Ctx->AfkIboot.afk.state == NTASI_AFK_STATE_STARTED &&
                 Ctx->AfkDptxCtrl.afk.state == NTASI_AFK_STATE_STARTED &&
-                Ctx->AfkDptx.afk.state == NTASI_AFK_STATE_STARTED) {
+                Ctx->AfkDptx.afk.state == NTASI_AFK_STATE_STARTED &&
+                (!Ctx->AvAudioEpStarted || Ctx->AfkAvAudio.afk.state == NTASI_AFK_STATE_STARTED || Polls >= 500u)) {
                 break;
             }
             DispExtSleepMs(1u);
@@ -2778,8 +3632,10 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
             return Status;
         }
         if (Ctx->AvAudioEpStarted) {
-            if (!NT_SUCCESS(DispExtAllocAndMapDmaBuf(&Ctx->DcpDart.Runtime, DISPEXT_OOL_BUF_SIZE, MmNonCached, &Ctx->AvAudioTxBuf)) ||
-                !NT_SUCCESS(DispExtAllocAndMapDmaBuf(&Ctx->DcpDart.Runtime, DISPEXT_OOL_BUF_SIZE, MmNonCached, &Ctx->AvAudioRxBuf))) {
+            if (!NT_SUCCESS(DispExtAllocAndMapDmaBuf(&Ctx->DcpDart.Runtime, DISPEXT_AV_BUF_SIZE, MmNonCached, &Ctx->AvAudioTxBuf)) ||
+                !NT_SUCCESS(DispExtAllocAndMapDmaBuf(&Ctx->DcpDart.Runtime, DISPEXT_AV_BUF_SIZE, MmNonCached, &Ctx->AvAudioRxBuf))) {
+                Ctx->AvAudioEp = 0u;
+                Ctx->AvAudioRxCount = 0u;
                 Ctx->AvAudioEpStarted = FALSE;
             }
         }
@@ -2833,32 +3689,40 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         Ctx->Status.State = APPLE_DISPEXT_STATE_DPTX_READY;
     }
 
-    /* Step 6: Verify DP cable is connected, then DPTX validate_connection + connect */
+    return STATUS_SUCCESS;
+}
+
+/* Steps 6-14: connect the sink on this port, read its modes and start scanout */
+static NTSTATUS DispExtConnectSink(
+    _Inout_ PDISPEXT_CONTEXT Ctx, _In_ const APPLE_TYPEC_DP_STATE_RESPONSE *Sink)
+{
+    NTSTATUS Status;
+    int rc;
+    ULONG Polls;
+    uint8_t Req[128];
+    uint8_t Resp[4096];
+    size_t ReqLen, RespLen;
+    uint8_t ConnCmd[ASI_DCPDPTX_CONNECTION_CMD_SIZE];
+    uint8_t HpdCmd[ASI_DCPDPTX_HOTPLUG_CMD_SIZE];
+    bool Hpd = false;
+    uint32_t TimingCnt = 0, ColorCnt = 0;
+    uint32_t BestIdx = 0;
+    uint32_t BestScore = 0;
+    uint32_t i;
+
+    /* Step 6: ATCPHY AUX + DPXBAR must be active before HPD is asserted to the firmware */
     {
-        APPLE_TYPEC_DP_STATE_REQUEST SReq;
-        APPLE_TYPEC_DP_STATE_RESPONSE SResp;
-        RtlZeroMemory(&SReq, sizeof(SReq));
-        RtlZeroMemory(&SResp, sizeof(SResp));
-        SReq.PortIndex = Ctx->PortIndex;
-        if (NT_SUCCESS(DispExtCallTypeCIoctl(
-                IOCTL_APPLE_TYPEC_DP_GET_STATE, &SReq, sizeof(SReq), &SResp, sizeof(SResp))) &&
-            SResp.DpConn == 0u) {
-            Ctx->Status.DpConnected = 0u;
-            return STATUS_DEVICE_NOT_CONNECTED;
-        }
-        /* Ensure ATCPHY AUX + DPXBAR are active before asserting HPD to dcpext0 */
-        {
-            APPLE_TYPEC_DP_RATE_REQUEST RReq;
-            RtlZeroMemory(&RReq, sizeof(RReq));
-            RReq.PortIndex = Ctx->PortIndex;
-            RReq.LinkRateMbps = (SResp.LinkRateMbps != 0u) ? SResp.LinkRateMbps : 5400u;
-            RReq.BringXbarUp = 1u;
-            (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_SET_RATE, &RReq, sizeof(RReq), NULL, 0);
-            Ctx->LinkRateMbps = RReq.LinkRateMbps;
-            Ctx->Status.LinkRateMbps = RReq.LinkRateMbps;
-            Ctx->Status.ActiveLanes = (SResp.MaxLanes != 0u) ? SResp.MaxLanes : 2u;
-        }
+        APPLE_TYPEC_DP_RATE_REQUEST RReq;
+        RtlZeroMemory(&RReq, sizeof(RReq));
+        RReq.PortIndex = Ctx->PortIndex;
+        RReq.LinkRateMbps = (Sink->LinkRateMbps != 0u) ? Sink->LinkRateMbps : 5400u;
+        RReq.BringXbarUp = 1u;
+        (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_SET_RATE, &RReq, sizeof(RReq), NULL, 0);
+        Ctx->LinkRateMbps = RReq.LinkRateMbps;
+        Ctx->Status.LinkRateMbps = RReq.LinkRateMbps;
+        Ctx->Status.ActiveLanes = (Sink->MaxLanes != 0u) ? Sink->MaxLanes : 2u;
     }
+    Ctx->LinkAsserted = TRUE;
     Ctx->Status.LastStep = STEP_DPTX_CONNECT;
     asi_dcpdptx_connection_cmd_pack(0x100u, asi_dcpdptx_target(0u, (uint8_t)Ctx->PortIndex, 0u, true), ConnCmd);
     (VOID)DispExtDptxSvcCall(Ctx, 0u, 12u, ConnCmd, sizeof(ConnCmd), 40u, sizeof(ConnCmd), 40u);
@@ -2945,7 +3809,6 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
 
     if (!Hpd || TimingCnt == 0u) {
         Ctx->Status.LastError = -202;
-        DispExtTeardownLink(Ctx);
         return STATUS_DEVICE_NOT_CONNECTED;
     }
     Ctx->Status.State = APPLE_DISPEXT_STATE_HPD_HIGH;
@@ -3112,6 +3975,11 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
     Ctx->Status.LastStep = STEP_STREAMING;
     Ctx->Status.State = APPLE_DISPEXT_STATE_STREAMING;
     Ctx->Status.LastError = 0;
+    /* The audio service outlives a display disconnect: read the new sink's formats. */
+    Ctx->AvAudioNeedsProbe = Ctx->AvAudioAnnounced;
+    Ctx->AvAudioProbeTries = 0u;
+    Ctx->AvAudioNextProbeMs = 0ULL;
+    DispExtPublishHwTelemetry(Ctx);
     return STATUS_SUCCESS;
 }
 
@@ -3123,9 +3991,13 @@ static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx)
     APPLE_TYPEC_DP_RATE_REQUEST RateReq;
     uint32_t Polls;
 
-    if (Ctx->Status.State < APPLE_DISPEXT_STATE_DPTX_READY) {
+    if (Ctx->Status.State < APPLE_DISPEXT_STATE_DPTX_READY ||
+        Ctx->Status.State == APPLE_DISPEXT_STATE_ERROR) {
+        Ctx->LinkAsserted = FALSE;
         return;
     }
+
+    DispExtAvAudioShutdownLocked(Ctx);
 
     /* Power down iBoot display pipeline cleanly before dropping HPD */
     if (Ctx->IbootWireV2 || Ctx->Iboot.service_ready) {
@@ -3156,13 +4028,18 @@ static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx)
     RateReq.BringXbarUp = 1u;
     (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_SET_RATE, &RateReq, sizeof(RateReq), NULL, 0);
 
-    Ctx->AvAudioAnnounced = FALSE;
-    Ctx->AvAudioOpen = FALSE;
-    Ctx->AvAudioLinkRunning = FALSE;
+    /* AvAudioAnnounced stays: only the firmware ends the service (Terminate). */
     Ctx->AvAudioNeedsProbe = FALSE;
-    Ctx->AvAudioNeedsNotifyPlug = FALSE;
-    Ctx->AvAudioNeedsNotifyUnplug = TRUE;
+    Ctx->LinkAsserted = FALSE;
+    Ctx->HpdLowSinceMs = 0ULL;
+    if (Ctx->Status.State == APPLE_DISPEXT_STATE_ERROR) {
+        return;
+    }
 
+    RtlZeroMemory(Ctx->Status.Modes, sizeof(Ctx->Status.Modes));
+    Ctx->Status.ActiveWidth = 0u;
+    Ctx->Status.ActiveHeight = 0u;
+    Ctx->Status.ActiveFps = 0u;
     Ctx->Status.DpConnected = 0u;
     Ctx->Status.Hpd = 0u;
     Ctx->Status.PowerOn = 0u;
@@ -3175,6 +4052,114 @@ static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx)
     Ctx->Status.State = APPLE_DISPEXT_STATE_DPTX_READY;
 }
 
+static VOID DispExtRetryLater(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    ULONGLONG Delay = 250ULL << min(Ctx->ConnectRetries, 5u);
+
+    Ctx->ConnectRetries++;
+    Ctx->NextConnectMs = DispExtNowMs() + min(Delay, 5000ULL);
+}
+
+/*
+ * Follow the cable and the sink of this port. DP alt mode alone is not enough:
+ * with an adapter left in the port only HPD tells whether a display is behind it.
+ */
+static VOID DispExtHotplugLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    APPLE_TYPEC_DP_STATE_REQUEST StateReq;
+    APPLE_TYPEC_DP_STATE_RESPONSE Sink;
+    ULONGLONG Now = DispExtNowMs();
+    NTSTATUS Status;
+
+    RtlZeroMemory(&StateReq, sizeof(StateReq));
+    RtlZeroMemory(&Sink, sizeof(Sink));
+    StateReq.PortIndex = Ctx->PortIndex;
+    if (!NT_SUCCESS(DispExtCallTypeCIoctl(
+            IOCTL_APPLE_TYPEC_DP_GET_STATE, &StateReq, sizeof(StateReq), &Sink, sizeof(Sink)))) {
+        return;
+    }
+
+    if (Ctx->LinkAsserted) {
+        BOOLEAN Drop = FALSE;
+
+        if (Sink.DpConn == 0u || Sink.ConnGen != Ctx->LinkConnGen) {
+            Drop = TRUE;
+        } else if (Sink.HpdLevel != 0u) {
+            Ctx->HpdSeen = TRUE;
+            Ctx->HpdLowSinceMs = 0ULL;
+        } else if (Sink.HpdValid != 0u && Ctx->HpdSeen) {
+            /* Sinks pulse HPD low for up to 100 ms to ask for attention. */
+            if (Ctx->HpdLowSinceMs == 0ULL) {
+                Ctx->HpdLowSinceMs = Now;
+            } else if (Now - Ctx->HpdLowSinceMs >= DISPEXT_HPD_LOW_MS) {
+                Drop = TRUE;
+            }
+        }
+        if (!Drop) {
+            return;
+        }
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                   "AppleDisplayExt: port %u: display disconnected\n", Ctx->PortIndex);
+        DispExtTeardownLink(Ctx);
+        Ctx->ConnectRetries = 0u;
+        Ctx->NextConnectMs = DispExtNowMs() + 100ULL;
+        if (Sink.DpConn == 0u || Sink.ConnGen != Ctx->LinkConnGen) {
+            Ctx->HpdSeen = FALSE;
+            Ctx->DpSinceMs = 0ULL;
+        }
+        return;
+    }
+
+    if (Sink.DpConn == 0u) {
+        Ctx->HpdSeen = FALSE;
+        Ctx->DpSinceMs = 0ULL;
+        Ctx->ConnectRetries = 0u;
+        Ctx->NextConnectMs = 0ULL;
+        return;
+    }
+    if (Ctx->DpSinceMs == 0ULL) {
+        Ctx->DpSinceMs = Now;
+    }
+    if (Sink.HpdLevel != 0u) {
+        if (!Ctx->HpdSeen) {
+            Ctx->HpdSeen = TRUE;
+            Ctx->ConnectRetries = 0u;
+            Ctx->NextConnectMs = 0ULL;
+        }
+    } else if (Sink.HpdValid != 0u) {
+        /* No HPD: an adapter without a display. A few late attempts cover
+         * adapters whose HPD never reaches the port controller. */
+        if (Ctx->HpdSeen || Now - Ctx->DpSinceMs < DISPEXT_NO_HPD_TRY_MS ||
+            Ctx->ConnectRetries >= DISPEXT_NO_HPD_TRIES) {
+            return;
+        }
+    }
+    if (Now < Ctx->NextConnectMs) {
+        return;
+    }
+
+    Ctx->LinkConnGen = Sink.ConnGen;
+    Status = DispExtConnectSink(Ctx, &Sink);
+    if (NT_SUCCESS(Status)) {
+        Ctx->ConnectRetries = 0u;
+        Ctx->NextConnectMs = 0ULL;
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                   "AppleDisplayExt: port %u: display connected %ux%u@%u\n", Ctx->PortIndex,
+                   Ctx->Status.ActiveWidth, Ctx->Status.ActiveHeight, Ctx->Status.ActiveFps);
+    } else {
+        int32_t LastError = Ctx->Status.LastError ? Ctx->Status.LastError : (int32_t)Status;
+        uint32_t LastStep = Ctx->Status.LastStep;
+
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleDisplayExt: port %u: connect failed at step %u: %d\n",
+                   Ctx->PortIndex, LastStep, LastError);
+        DispExtTeardownLink(Ctx);
+        Ctx->Status.LastError = LastError;
+        Ctx->Status.LastStep = LastStep;
+        DispExtRetryLater(Ctx);
+    }
+}
+
 static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
 {
     PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)StartContext;
@@ -3183,14 +4168,14 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
     /* Short initial delay so AppleTypeC is up first */
     DispExtSleepMs(250u);
 
-    KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
-    (VOID)DispExtBringupPipeline(Ctx);
-    KeReleaseMutex(&Ctx->Lock, FALSE);
-
     while (!InterlockedCompareExchange(&Ctx->Stopping, 0, 0)) {
+        PVOID Events[2] = { &Ctx->StopEvent, &Ctx->ReconnectEvent };
+        BOOLEAN NotifyPlug = FALSE;
+        BOOLEAN NotifyUnplug = FALSE;
+        BOOLEAN PublishTelemetry = FALSE;
+        struct asi_dcp_av_sink_caps NotifyCaps;
         LARGE_INTEGER Timeout;
         NTSTATUS WaitSt;
-        PVOID Events[2] = { &Ctx->StopEvent, &Ctx->ReconnectEvent };
 
         Timeout.QuadPart = -(10LL * 10000LL); /* 10 ms poll */
         WaitSt = KeWaitForMultipleObjects(2, Events, WaitAny, Executive, KernelMode, FALSE, &Timeout, NULL);
@@ -3201,69 +4186,95 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
         KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
         if (WaitSt == STATUS_WAIT_1) {
             KeClearEvent(&Ctx->ReconnectEvent);
-            if (Ctx->Status.State == APPLE_DISPEXT_STATE_STREAMING) {
+            if (Ctx->LinkAsserted) {
                 DispExtTeardownLink(Ctx);
-                DispExtSleepMs(100u);
             }
-            (VOID)DispExtBringupPipeline(Ctx);
-        } else if (Ctx->Status.State >= APPLE_DISPEXT_STATE_RTKIT_UP) {
-            DispExtPumpOnce(Ctx);
-            DispExtDrainIbootRx(Ctx);
-            DispExtDrainDptxRx(Ctx);
-            DispExtDrainAvAudioRx(Ctx);
-            if (Ctx->AvAudioNeedsProbe) {
-                DispExtAvAudioProbeElementsLocked(Ctx);
-            }
+            Ctx->ConnectRetries = 0u;
+            Ctx->NextConnectMs = DispExtNowMs() + 100ULL;
+        }
 
-            /* Hotplug poll: 50 ms (5 x 10 ms) while streaming or waiting for replug */
-            HotplugTick++;
-            if (Ctx->Status.State >= APPLE_DISPEXT_STATE_DPTX_READY && HotplugTick >= 5u) {
-                APPLE_TYPEC_DP_STATE_REQUEST StateReq;
-                APPLE_TYPEC_DP_STATE_RESPONSE StateResp;
-                HotplugTick = 0;
-                RtlZeroMemory(&StateReq, sizeof(StateReq));
-                RtlZeroMemory(&StateResp, sizeof(StateResp));
-                StateReq.PortIndex = Ctx->PortIndex;
-                if (NT_SUCCESS(DispExtCallTypeCIoctl(
-                        IOCTL_APPLE_TYPEC_DP_GET_STATE,
-                        &StateReq, sizeof(StateReq),
-                        &StateResp, sizeof(StateResp)))) {
-                    if (Ctx->Status.State == APPLE_DISPEXT_STATE_STREAMING && StateResp.DpConn == 0u) {
-                        DispExtTeardownLink(Ctx);
-                    } else if (Ctx->Status.State == APPLE_DISPEXT_STATE_DPTX_READY && StateResp.DpConn != 0u) {
-                        DispExtSleepMs(5u);
-                        if (!NT_SUCCESS(DispExtBringupPipeline(Ctx))) {
-                            DispExtSleepMs(100u);
-                        }
-                    }
+        if (Ctx->BootFailed || Ctx->Status.State == APPLE_DISPEXT_STATE_ERROR) {
+            /* The firmware only boots once per power cycle: nothing left to do. */
+            Ctx->BootFailed = TRUE;
+        } else if (Ctx->Status.State < APPLE_DISPEXT_STATE_DPTX_READY) {
+            if (DispExtNowMs() >= Ctx->NextConnectMs) {
+                NTSTATUS BootSt = DispExtBootEngine(Ctx);
+
+                if (NT_SUCCESS(BootSt)) {
+                    Ctx->ConnectRetries = 0u;
+                    Ctx->NextConnectMs = 0ULL;
+                } else if (Ctx->BootTried) {
+                    Ctx->BootFailed = TRUE;
+                    Ctx->Status.State = APPLE_DISPEXT_STATE_ERROR;
+                } else {
+                    DispExtRetryLater(Ctx);
+                }
+                DbgPrintEx(DPFLTR_IHVDRIVER_ID,
+                           NT_SUCCESS(BootSt) ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
+                           "AppleDisplayExt: port %u: dcpext boot 0x%08x step %u error %d\n",
+                           Ctx->PortIndex, BootSt, Ctx->Status.LastStep, Ctx->Status.LastError);
+                if (Ctx->CoprocPa != 0u) {
+                    DispExtPublishHwTelemetry(Ctx);
                 }
             }
+        } else {
+            DispExtPumpOnce(Ctx);
+            DispExtDrainSystemRx(Ctx);
+            DispExtDrainIbootRx(Ctx);
+            DispExtDrainDptxCtrlRx(Ctx);
+            DispExtDrainDptxRx(Ctx);
+            DispExtDrainAvAudioRx(Ctx);
+
+            /* Hotplug poll: 50 ms (5 x 10 ms) */
+            if (++HotplugTick >= 5u) {
+                HotplugTick = 0;
+                DispExtHotplugLocked(Ctx);
+            }
+            if (Ctx->AvAudioTerminating) {
+                uint32_t Announced = Ctx->AvAudioAnnounceCount;
+
+                Ctx->AvAudioTerminating = FALSE;
+                DispExtAvAudioShutdownLocked(Ctx);
+                /* Its replacement may have come while it was closed. */
+                if (Ctx->AvAudioAnnounceCount == Announced) {
+                    Ctx->AvAudioAnnounced = FALSE;
+                    Ctx->AvAudioNeedsProbe = FALSE;
+                }
+                Ctx->AvAudioTelemetryDirty = TRUE;
+            }
+            if (Ctx->AvAudioNeedsProbe && Ctx->Status.State == APPLE_DISPEXT_STATE_STREAMING &&
+                DispExtNowMs() >= Ctx->AvAudioNextProbeMs) {
+                DispExtAvAudioProbeElementsLocked(Ctx);
+            }
         }
-        {
-            BOOLEAN NotifyPlug = FALSE;
-            BOOLEAN NotifyUnplug = FALSE;
-            uint32_t NotifyPort = Ctx->PortIndex;
-            struct asi_dcp_av_sink_caps NotifyCaps;
 
-            RtlZeroMemory(&NotifyCaps, sizeof(NotifyCaps));
-            if (Ctx->AvAudioNeedsNotifyUnplug) {
-                Ctx->AvAudioNeedsNotifyUnplug = FALSE;
-                NotifyUnplug = TRUE;
-            }
-            if (Ctx->AvAudioNeedsNotifyPlug) {
-                Ctx->AvAudioNeedsNotifyPlug = FALSE;
-                NotifyPlug = TRUE;
-                NotifyCaps = Ctx->AvCaps;
-            }
-            KeReleaseMutex(&Ctx->Lock, FALSE);
+        RtlZeroMemory(&NotifyCaps, sizeof(NotifyCaps));
+        if (Ctx->AvAudioNeedsNotifyUnplug) {
+            Ctx->AvAudioNeedsNotifyUnplug = FALSE;
+            NotifyUnplug = TRUE;
+        }
+        if (Ctx->AvAudioNeedsNotifyPlug) {
+            Ctx->AvAudioNeedsNotifyPlug = FALSE;
+            NotifyPlug = TRUE;
+            NotifyCaps = Ctx->AvCaps;
+        }
+        if (Ctx->AvAudioTelemetryDirty && DispExtNowMs() >= Ctx->AvAudioNextTelemetryMs) {
+            Ctx->AvAudioTelemetryDirty = FALSE;
+            Ctx->AvAudioNextTelemetryMs = DispExtNowMs() + 1000ULL;
+            PublishTelemetry = TRUE;
+        }
+        KeReleaseMutex(&Ctx->Lock, FALSE);
 
-            /* Always fire callbacks outside Ctx->Lock to avoid lock inversion. */
-            if (NotifyUnplug) {
-                DispExtAvAudioSendNotification(Ctx, FALSE, NotifyPort, NULL);
-            }
-            if (NotifyPlug) {
-                DispExtAvAudioSendNotification(Ctx, TRUE, NotifyPort, &NotifyCaps);
-            }
+        /* Always fire callbacks outside Ctx->Lock to avoid lock inversion. */
+        if (NotifyUnplug) {
+            DispExtAvAudioSendNotification(Ctx, FALSE, Ctx->PortIndex, NULL);
+        }
+        if (NotifyPlug) {
+            DispExtAvAudioSendNotification(Ctx, TRUE, Ctx->PortIndex, &NotifyCaps);
+            PublishTelemetry = TRUE;
+        }
+        if (PublishTelemetry) {
+            DispExtPublishHwTelemetry(Ctx);
         }
     }
 
@@ -3274,6 +4285,53 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
  * IOCTL Dispatch
  * ------------------------------------------------------------------------- */
 
+static VOID DispExtEvtFileCreate(
+    _In_ WDFDEVICE Device, _In_ WDFREQUEST Request, _In_ WDFFILEOBJECT FileObject)
+{
+    PUNICODE_STRING Name = WdfFileObjectGetFileName(FileObject);
+    NTSTATUS Status = STATUS_SUCCESS;
+    LONG Port = -1;
+
+    UNREFERENCED_PARAMETER(Device);
+    if (Name != NULL && Name->Length != 0u) {
+        if (Name->Length == 2u * sizeof(WCHAR) && Name->Buffer[0] == L'\\' &&
+            Name->Buffer[1] >= L'0' && Name->Buffer[1] < L'0' + (LONG)DISPEXT_ENGINE_COUNT) {
+            Port = Name->Buffer[1] - L'0';
+        } else {
+            Status = STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+    }
+    DispExtGetFile(FileObject)->Port = Port;
+    WdfRequestComplete(Request, Status);
+}
+
+/* Engine for a handle without a port: the selected one if it has a display, else any that has. */
+static PDISPEXT_CONTEXT DispExtActiveEngine(_In_ PDISPEXT_DEVICE Dev)
+{
+    LONG Order[2 + DISPEXT_ENGINE_COUNT];
+    LONG Current = ReadAcquire(&Dev->ActivePort);
+    ULONG i;
+
+    Order[0] = ReadAcquire(&Dev->PreferredPort);
+    Order[1] = Current;
+    for (i = 0; i < DISPEXT_ENGINE_COUNT; i++) {
+        Order[2 + i] = (LONG)i;
+    }
+    for (i = 0; i < ARRAYSIZE(Order); i++) {
+        if (Order[i] >= 0 &&
+            ReadULongAcquire((volatile ULONG *)&Dev->Engine[Order[i]].Status.State) ==
+                APPLE_DISPEXT_STATE_STREAMING) {
+            Current = Order[i];
+            break;
+        }
+    }
+    if (i == ARRAYSIZE(Order) && Order[0] >= 0) {
+        Current = Order[0];
+    }
+    InterlockedExchange(&Dev->ActivePort, Current);
+    return &Dev->Engine[Current];
+}
+
 static VOID DispExtEvtIoDeviceControl(
     _In_ WDFQUEUE Queue,
     _In_ WDFREQUEST Request,
@@ -3282,7 +4340,10 @@ static VOID DispExtEvtIoDeviceControl(
     _In_ ULONG IoControlCode)
 {
     WDFDEVICE Device = WdfIoQueueGetDevice(Queue);
-    PDISPEXT_CONTEXT Ctx = DispExtGetContext(Device);
+    PDISPEXT_DEVICE Dev = DispExtGetDevice(Device);
+    WDFFILEOBJECT File = WdfRequestGetFileObject(Request);
+    LONG FilePort = (File != NULL) ? DispExtGetFile(File)->Port : -1;
+    PDISPEXT_CONTEXT Ctx = (FilePort >= 0) ? &Dev->Engine[FilePort] : DispExtActiveEngine(Dev);
     NTSTATUS Status = STATUS_SUCCESS;
     size_t BytesReturned = 0;
 
@@ -3620,6 +4681,46 @@ static VOID DispExtEvtIoDeviceControl(
         break;
     }
 
+    case IOCTL_APPLE_DISPEXT_GET_HW_DIAG:
+    case IOCTL_APPLE_DISPEXT_SELECT_PORT: {
+        uint32_t *InPort = NULL;
+        uint32_t Port;
+        LARGE_INTEGER LockTmo;
+
+        Status = WdfRequestRetrieveInputBuffer(Request, sizeof(uint32_t), (PVOID *)&InPort, NULL);
+        if (!NT_SUCCESS(Status)) break;
+        Port = *InPort;
+        if (Port >= APPLE_DISPEXT_DIAG_MAX_PORTS) {
+            Status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        if (IoControlCode == IOCTL_APPLE_DISPEXT_SELECT_PORT) {
+            /* Both ports stay up; this only picks the one for handles without a port. */
+            InterlockedExchange(&Dev->PreferredPort, (LONG)Port);
+            (VOID)DispExtActiveEngine(Dev);
+            break;
+        }
+        Ctx = &Dev->Engine[Port];
+        LockTmo.QuadPart = -(10000LL * 10000LL);
+        if (KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, &LockTmo) != STATUS_SUCCESS) {
+            Status = STATUS_DEVICE_BUSY;
+            break;
+        }
+        {
+            APPLE_DISPEXT_HW_DIAG *OutDiag = NULL;
+            /* METHOD_BUFFERED shares one buffer: Port was copied out above. */
+            Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*OutDiag), (PVOID *)&OutDiag, NULL);
+            if (NT_SUCCESS(Status)) {
+                Status = DispExtCollectHwDiagLocked(Ctx, Port, OutDiag);
+                if (NT_SUCCESS(Status)) {
+                    BytesReturned = sizeof(*OutDiag);
+                }
+            }
+        }
+        KeReleaseMutex(&Ctx->Lock, FALSE);
+        break;
+    }
+
     default:
         Status = STATUS_INVALID_DEVICE_REQUEST;
         break;
@@ -3632,72 +4733,16 @@ static VOID DispExtEvtIoDeviceControl(
  * WDF Driver / Device Lifecycle
  * ------------------------------------------------------------------------- */
 
-static NTSTATUS DispExtEvtDevicePrepareHardware(
-    _In_ WDFDEVICE Device,
-    _In_ WDFCMRESLIST ResourcesRaw,
-    _In_ WDFCMRESLIST ResourcesTranslated)
+static VOID DispExtStopEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
 {
-    PDISPEXT_CONTEXT Ctx = DispExtGetContext(Device);
-    HANDLE ThreadHandle = NULL;
-    NTSTATUS Status;
-    ULONG ResCount;
-    ULONG i;
-
-    UNREFERENCED_PARAMETER(ResourcesRaw);
-
-    Ctx->PnpMemCount = 0u;
-    ResCount = (ResourcesTranslated != NULL) ? WdfCmResourceListGetCount(ResourcesTranslated) : 0u;
-    for (i = 0; i < ResCount && Ctx->PnpMemCount < ARRAYSIZE(Ctx->PnpMemPa); i++) {
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR Desc = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
-        if (Desc != NULL && Desc->Type == CmResourceTypeMemory && Desc->u.Memory.Length != 0u) {
-            Ctx->PnpMemPa[Ctx->PnpMemCount]  = Desc->u.Memory.Start;
-            Ctx->PnpMemLen[Ctx->PnpMemCount] = Desc->u.Memory.Length;
-            Ctx->PnpMemCount++;
-        }
-    }
-
-    InterlockedExchange(&Ctx->Stopping, 0);
-    KeClearEvent(&Ctx->StopEvent);
-    KeClearEvent(&Ctx->ReconnectEvent);
-
-    Status = PsCreateSystemThread(
-        &ThreadHandle,
-        THREAD_ALL_ACCESS,
-        NULL,
-        NULL,
-        NULL,
-        DispExtWorkerThreadRoutine,
-        Ctx);
-    if (!NT_SUCCESS(Status)) {
-        return Status;
-    }
-    ObReferenceObjectByHandle(ThreadHandle, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&Ctx->WorkerThread, NULL);
-    ZwClose(ThreadHandle);
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS DispExtEvtDeviceReleaseHardware(
-    _In_ WDFDEVICE Device,
-    _In_ WDFCMRESLIST ResourcesTranslated)
-{
-    PDISPEXT_CONTEXT Ctx = DispExtGetContext(Device);
-    UNREFERENCED_PARAMETER(ResourcesTranslated);
-
     InterlockedExchange(&Ctx->Stopping, 1);
     KeSetEvent(&Ctx->StopEvent, IO_NO_INCREMENT, FALSE);
-    if (Ctx->AvCallbackReg != NULL) {
-        ExUnregisterCallback(Ctx->AvCallbackReg);
-        Ctx->AvCallbackReg = NULL;
-    }
-    if (Ctx->AvCallbackObj != NULL) {
-        ObDereferenceObject(Ctx->AvCallbackObj);
-        Ctx->AvCallbackObj = NULL;
-    }
     if (Ctx->WorkerThread != NULL) {
         KeWaitForSingleObject(Ctx->WorkerThread, Executive, KernelMode, FALSE, NULL);
         ObDereferenceObject(Ctx->WorkerThread);
         Ctx->WorkerThread = NULL;
     }
+    DispExtFreeAvMessages(Ctx);
     /* Do not sleep dcpext RTKit on unload (keeps live session intact), but unmap all CPU MMIO windows
      * including the 16 KiB DART RootVa mappings from AppleDisplayDartPlatformAttach*. */
     if (Ctx->DcpDart.RootVa != NULL) {
@@ -3724,6 +4769,88 @@ static NTSTATUS DispExtEvtDeviceReleaseHardware(
         Ctx->DispDartSize = 0;
     }
     Ctx->Status.State = APPLE_DISPEXT_STATE_INIT;
+}
+
+static VOID DispExtInitEngine(_In_ PDISPEXT_DEVICE Dev, _In_ uint32_t Port)
+{
+    PDISPEXT_CONTEXT Ctx = &Dev->Engine[Port];
+
+    Ctx->Parent = Dev;
+    Ctx->Device = Dev->Device;
+    KeInitializeMutex(&Ctx->Lock, 0u);
+    KeInitializeEvent(&Ctx->StopEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&Ctx->ReconnectEvent, NotificationEvent, FALSE);
+    Ctx->PortIndex = Port;
+    Ctx->LinkRateEnum = ASI_DCPDPTX_LINK_RATE_HBR2;
+    Ctx->LinkRateMbps = 5400u;
+    Ctx->MaxLanes = 2u;
+    Ctx->ActiveLanes = 2u;
+    Ctx->Status.Version = 1u;
+    Ctx->Status.PortIndex = Port;
+}
+
+static NTSTATUS DispExtEvtDevicePrepareHardware(
+    _In_ WDFDEVICE Device,
+    _In_ WDFCMRESLIST ResourcesRaw,
+    _In_ WDFCMRESLIST ResourcesTranslated)
+{
+    PDISPEXT_DEVICE Dev = DispExtGetDevice(Device);
+    ULONG ResCount;
+    ULONG i;
+
+    UNREFERENCED_PARAMETER(ResourcesRaw);
+
+    Dev->PnpMemCount = 0u;
+    ResCount = (ResourcesTranslated != NULL) ? WdfCmResourceListGetCount(ResourcesTranslated) : 0u;
+    for (i = 0; i < ResCount && Dev->PnpMemCount < ARRAYSIZE(Dev->PnpMemPa); i++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR Desc = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+        if (Desc != NULL && Desc->Type == CmResourceTypeMemory && Desc->u.Memory.Length != 0u) {
+            Dev->PnpMemPa[Dev->PnpMemCount]  = Desc->u.Memory.Start;
+            Dev->PnpMemLen[Dev->PnpMemCount] = Desc->u.Memory.Length;
+            Dev->PnpMemCount++;
+        }
+    }
+
+    for (i = 0; i < DISPEXT_ENGINE_COUNT; i++) {
+        PDISPEXT_CONTEXT Ctx = &Dev->Engine[i];
+        HANDLE ThreadHandle = NULL;
+        NTSTATUS Status;
+
+        InterlockedExchange(&Ctx->Stopping, 0);
+        KeClearEvent(&Ctx->StopEvent);
+        KeClearEvent(&Ctx->ReconnectEvent);
+        Status = PsCreateSystemThread(
+            &ThreadHandle, THREAD_ALL_ACCESS, NULL, NULL, NULL, DispExtWorkerThreadRoutine, Ctx);
+        if (!NT_SUCCESS(Status)) {
+            return Status;   /* ReleaseHardware stops the engines already started */
+        }
+        ObReferenceObjectByHandle(
+            ThreadHandle, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&Ctx->WorkerThread, NULL);
+        ZwClose(ThreadHandle);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS DispExtEvtDeviceReleaseHardware(
+    _In_ WDFDEVICE Device,
+    _In_ WDFCMRESLIST ResourcesTranslated)
+{
+    PDISPEXT_DEVICE Dev = DispExtGetDevice(Device);
+    ULONG i;
+
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
+
+    if (Dev->AvCallbackReg != NULL) {
+        ExUnregisterCallback(Dev->AvCallbackReg);
+        Dev->AvCallbackReg = NULL;
+    }
+    for (i = 0; i < DISPEXT_ENGINE_COUNT; i++) {
+        DispExtStopEngine(&Dev->Engine[i]);
+    }
+    if (Dev->AvCallbackObj != NULL) {
+        ObDereferenceObject(Dev->AvCallbackObj);
+        Dev->AvCallbackObj = NULL;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -3735,7 +4862,9 @@ static NTSTATUS DispExtEvtDeviceAdd(
     WDF_PNPPOWER_EVENT_CALLBACKS PnpCallbacks;
     WDF_IO_QUEUE_CONFIG QueueConfig;
     WDFDEVICE Device;
-    PDISPEXT_CONTEXT Ctx;
+    PDISPEXT_DEVICE Dev;
+    WDF_FILEOBJECT_CONFIG FileConfig;
+    ULONG i;
     DECLARE_CONST_UNICODE_STRING(NtName, APPLE_DISPEXT_NT_DEVICE_NAME);
     DECLARE_CONST_UNICODE_STRING(DosName, APPLE_DISPEXT_DOS_DEVICE_NAME);
     NTSTATUS Status;
@@ -3752,7 +4881,11 @@ static NTSTATUS DispExtEvtDeviceAdd(
     PnpCallbacks.EvtDeviceReleaseHardware = DispExtEvtDeviceReleaseHardware;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &PnpCallbacks);
 
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attr, DISPEXT_CONTEXT);
+    WDF_FILEOBJECT_CONFIG_INIT(&FileConfig, DispExtEvtFileCreate, WDF_NO_EVENT_CALLBACK, WDF_NO_EVENT_CALLBACK);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attr, DISPEXT_FILE);
+    WdfDeviceInitSetFileObjectConfig(DeviceInit, &FileConfig, &Attr);
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attr, DISPEXT_DEVICE);
     Status = WdfDeviceCreate(&DeviceInit, &Attr, &Device);
     if (!NT_SUCCESS(Status)) {
         return Status;
@@ -3763,22 +4896,13 @@ static NTSTATUS DispExtEvtDeviceAdd(
         return Status;
     }
 
-    Ctx = DispExtGetContext(Device);
-    RtlZeroMemory(Ctx, sizeof(*Ctx));
-    Ctx->Device = Device;
-    KeInitializeMutex(&Ctx->Lock, 0u);
-    KeInitializeEvent(&Ctx->StopEvent, NotificationEvent, FALSE);
-    KeInitializeEvent(&Ctx->ReconnectEvent, NotificationEvent, FALSE);
-
-    Ctx->PortIndex = 0u;
-    Ctx->LinkRateEnum = ASI_DCPDPTX_LINK_RATE_HBR2;
-    Ctx->LinkRateMbps = 5400u;
-    Ctx->MaxLanes = 2u;
-    Ctx->ActiveLanes = 2u;
-    Ctx->Status.Version = 1u;
-    Ctx->Status.PortIndex = 0u;
-    Ctx->Status.LinkRateMbps = 5400u;
-    Ctx->Status.ActiveLanes = 2u;
+    Dev = DispExtGetDevice(Device);
+    RtlZeroMemory(Dev, sizeof(*Dev));
+    Dev->Device = Device;
+    Dev->PreferredPort = -1;
+    for (i = 0; i < DISPEXT_ENGINE_COUNT; i++) {
+        DispExtInitEngine(Dev, i);
+    }
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&QueueConfig, WdfIoQueueDispatchParallel);
     QueueConfig.EvtIoDeviceControl = DispExtEvtIoDeviceControl;
@@ -3788,8 +4912,8 @@ static NTSTATUS DispExtEvtDeviceAdd(
         OBJECT_ATTRIBUTES Oa;
         RtlInitUnicodeString(&CbName, AURORA_DCP_AV_AUDIO_CALLBACK_NAME);
         InitializeObjectAttributes(&Oa, &CbName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
-        if (NT_SUCCESS(ExCreateCallback(&Ctx->AvCallbackObj, &Oa, TRUE, TRUE))) {
-            Ctx->AvCallbackReg = ExRegisterCallback(Ctx->AvCallbackObj, DispExtAvAudioCallback, Ctx);
+        if (NT_SUCCESS(ExCreateCallback(&Dev->AvCallbackObj, &Oa, TRUE, TRUE))) {
+            Dev->AvCallbackReg = ExRegisterCallback(Dev->AvCallbackObj, DispExtAvAudioCallback, Dev);
         }
     }
     return Status;

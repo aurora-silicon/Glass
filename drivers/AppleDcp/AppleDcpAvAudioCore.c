@@ -12,12 +12,19 @@
 #define OS_TYPE_BOOL   11u
 #define OS_PARSE_MAX_DEPTH 32u
 
-/* Matches Linux drivers/gpu/drm/apple/afk.h epic_service_call magic ('call') */
-#define EPIC_SVC_CALL_MAGIC UINT32_C(0x63616c6c)
+/*
+ * Service call header, 64 bytes: pad[2], le16 group, le32 command,
+ * le32 data_len, le32 magic, pad[48].
+ */
+#define EPIC_SVC_CALL_MAGIC UINT32_C(0x69706378)
+#define CALL_GROUP          2u
+#define CALL_COMMAND        4u
+#define CALL_DATA_LEN       8u
+#define CALL_MAGIC          12u
 
 static uint16_t rd16(const uint8_t *p)
 {
-    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+    return (uint16_t)(p[0] | (p[1] << 8));
 }
 
 static uint32_t rd32(const uint8_t *p)
@@ -29,6 +36,12 @@ static uint32_t rd32(const uint8_t *p)
 static uint64_t rd64(const uint8_t *p)
 {
     return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4) << 32);
+}
+
+static void wr16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
 }
 
 static void wr32(uint8_t *p, uint32_t v)
@@ -58,24 +71,158 @@ static const char *strip_role_prefix(const char *name)
     return name;
 }
 
-bool asi_dcp_av_name_is_audio(const char *name)
+static bool name_matches(const char *name, const char *full)
 {
     const char *s = strip_role_prefix(name);
-    size_t cut_len = sizeof(ASI_DCP_AV_AUDIO_SVC_CUT_PREFIX) - 1u;
+    size_t full_len = strlen(full);
+    size_t len;
 
     if (!s)
         return false;
-    return strncmp(s, ASI_DCP_AV_AUDIO_SVC_CUT_PREFIX, cut_len) == 0;
+    len = strlen(s);
+    if (len >= full_len)
+        return strncmp(s, full, full_len) == 0 && (s[full_len] == '\0' || s[full_len] == ':');
+    return strlen(name) >= ASI_DCP_AV_WIRE_NAME_LEN - 1u &&
+           len >= ASI_DCP_AV_NAME_CUT_MIN && strncmp(full, s, len) == 0;
+}
+
+bool asi_dcp_av_name_is_audio(const char *name)
+{
+    return name_matches(name, ASI_DCP_AV_AUDIO_SVC_NAME);
 }
 
 bool asi_dcp_av_name_is_cec(const char *name)
 {
-    const char *s = strip_role_prefix(name);
-    size_t cut_len = sizeof(ASI_DCP_AV_CEC_SVC_CUT_PREFIX) - 1u;
+    return name_matches(name, ASI_DCP_AV_CEC_SVC_NAME);
+}
 
-    if (!s)
-        return false;
-    return strncmp(s, ASI_DCP_AV_CEC_SVC_CUT_PREFIX, cut_len) == 0;
+bool asi_dcp_av_name_is_video(const char *name)
+{
+    return name_matches(name, ASI_DCP_AV_VIDEO_SVC_NAME);
+}
+
+static void rx_msg_reset(struct asi_dcp_av_rx_msg *msg)
+{
+    msg->total = 0u;
+    msg->received = 0u;
+    msg->intf_id = 0u;
+    msg->next_seq = 0u;
+}
+
+int asi_dcp_av_rx_fragment(struct asi_dcp_av_rx_msg *msg, const uint8_t *entry, size_t size)
+{
+    uint32_t total, body;
+    uint16_t intf_id;
+    uint8_t seq;
+
+    if (!msg || !msg->buf || !entry)
+        return ASI_DCP_AV_ERR_ARGUMENT;
+    if (size <= ASI_DCP_AV_FRAG_HDR_SIZE ||
+        size - ASI_DCP_AV_FRAG_HDR_SIZE > ASI_DCP_AV_MSG_MAX)
+        return ASI_DCP_AV_ERR_PROTO;
+    body = (uint32_t)(size - ASI_DCP_AV_FRAG_HDR_SIZE);
+    seq = entry[0];
+    intf_id = rd16(entry + 2u);
+    total = rd32(entry + 4u);
+
+    if (msg->received != 0u &&
+        (msg->total != total || msg->intf_id != intf_id || msg->next_seq != seq ||
+         body > total - msg->received)) {
+        /* The rest never came: this entry starts the next message. */
+        rx_msg_reset(msg);
+        msg->dropped++;
+    }
+    if (msg->received == 0u) {
+        if (total == 8u && body == 8u)
+            return ASI_DCP_AV_RX_EMPTY;
+        if (total < ASI_DCP_AV_MSG_MIN || total > ASI_DCP_AV_MSG_MAX || body > total)
+            return ASI_DCP_AV_ERR_PROTO;
+        msg->total = total;
+        msg->intf_id = intf_id;
+        if (msg->cap >= ASI_DCP_AV_FRAG_HDR_SIZE)
+            memcpy(msg->buf, entry, ASI_DCP_AV_FRAG_HDR_SIZE);
+    }
+    if ((size_t)total + ASI_DCP_AV_FRAG_HDR_SIZE <= msg->cap)
+        memcpy(msg->buf + ASI_DCP_AV_FRAG_HDR_SIZE + msg->received,
+               entry + ASI_DCP_AV_FRAG_HDR_SIZE, body);
+    msg->received += body;
+    msg->next_seq = (uint8_t)(seq + 1u);
+    if (msg->received < total)
+        return ASI_DCP_AV_RX_PARTIAL;
+
+    rx_msg_reset(msg);
+    if ((size_t)total + ASI_DCP_AV_FRAG_HDR_SIZE > msg->cap) {
+        msg->dropped++;
+        return ASI_DCP_AV_ERR_RANGE;
+    }
+    return ASI_DCP_AV_RX_COMPLETE;
+}
+
+int asi_dcp_av_pack_inline_call(uint32_t tag, uint16_t group, uint32_t command,
+                                const void *data, size_t data_len, size_t data_field,
+                                size_t wire_len, uint8_t *out, size_t cap, size_t *out_len)
+{
+    uint8_t *call;
+    size_t total;
+
+    if (!out || !out_len || (!data && data_len != 0u))
+        return ASI_DCP_AV_ERR_ARGUMENT;
+    if (wire_len > ASI_DCP_AV_MSG_MAX || data_field > wire_len || data_len > data_field)
+        return ASI_DCP_AV_ERR_RANGE;
+    total = ASI_DCP_AV_INLINE_DESC_SIZE + ASI_DCP_AV_CALL_HDR_SIZE + wire_len;
+    if (total > cap)
+        return ASI_DCP_AV_ERR_RANGE;
+
+    memset(out, 0, total);
+    wr32(out, tag);
+    wr32(out + 4u, (uint32_t)(ASI_DCP_AV_CALL_HDR_SIZE + wire_len));
+    call = out + ASI_DCP_AV_INLINE_DESC_SIZE;
+    wr16(call + CALL_GROUP, group);
+    wr32(call + CALL_COMMAND, command);
+    wr32(call + CALL_DATA_LEN, (uint32_t)data_field);
+    wr32(call + CALL_MAGIC, EPIC_SVC_CALL_MAGIC);
+    if (data_len != 0u)
+        memcpy(call + ASI_DCP_AV_CALL_HDR_SIZE, data, data_len);
+    *out_len = total;
+    return ASI_DCP_AV_OK;
+}
+
+int asi_dcp_av_parse_inline_reply(const uint8_t *payload, size_t len, uint32_t tag,
+                                  uint16_t group, uint32_t command,
+                                  const uint8_t **data_out, size_t *data_len_out,
+                                  uint32_t *ioreturn)
+{
+    const uint8_t *call;
+    size_t data_len;
+
+    if (!payload || !data_out || !data_len_out || !ioreturn)
+        return ASI_DCP_AV_ERR_ARGUMENT;
+    if (len < ASI_DCP_AV_INLINE_DESC_SIZE || rd32(payload) != tag)
+        return ASI_DCP_AV_ERR_NOT_FOUND;
+    if (len == ASI_DCP_AV_INLINE_DESC_SIZE) {
+        /* Refused: the descriptor alone, an IOReturn in place of the length. */
+        *ioreturn = rd32(payload + 4u);
+        return ASI_DCP_AV_ERR_FIRMWARE;
+    }
+    if (len < ASI_DCP_AV_INLINE_DESC_SIZE + ASI_DCP_AV_CALL_HDR_SIZE)
+        return ASI_DCP_AV_ERR_PROTO;
+    call = payload + ASI_DCP_AV_INLINE_DESC_SIZE;
+    if (rd32(call + CALL_MAGIC) != EPIC_SVC_CALL_MAGIC ||
+        rd16(call + CALL_GROUP) != group || rd32(call + CALL_COMMAND) != command)
+        return ASI_DCP_AV_ERR_NOT_FOUND;
+    data_len = len - ASI_DCP_AV_INLINE_DESC_SIZE - ASI_DCP_AV_CALL_HDR_SIZE;
+    if (rd32(call + CALL_DATA_LEN) > data_len)
+        return ASI_DCP_AV_ERR_PROTO;
+    *ioreturn = 0u;
+    *data_out = call + ASI_DCP_AV_CALL_HDR_SIZE;
+    *data_len_out = data_len;
+    return ASI_DCP_AV_OK;
+}
+
+bool asi_dcp_av_ioreturn_is_replacing(uint32_t ioreturn)
+{
+    return ioreturn == ASI_DCP_AV_IORET_NO_DEVICE || ioreturn == ASI_DCP_AV_IORET_OFFLINE ||
+           ioreturn == ASI_DCP_AV_IORET_NOT_READY;
 }
 
 uint32_t asi_dcp_av_v27_command(enum asi_dcp_av_link_op op)
@@ -87,6 +234,7 @@ uint32_t asi_dcp_av_v27_command(enum asi_dcp_av_link_op op)
     case ASI_DCP_AV_OP_START:     return ASI_DCP_AV_V27_CMD_START_LINK;
     case ASI_DCP_AV_OP_STOP:      return ASI_DCP_AV_V27_CMD_STOP_LINK;
     case ASI_DCP_AV_OP_UNPREPARE: return ASI_DCP_AV_V27_CMD_UNPREPARE;
+    case ASI_DCP_AV_OP_QUERY:     return ASI_DCP_AV_V27_CMD_LINK_QUERY;
     default:                      return 0u;
     }
 }
@@ -143,11 +291,49 @@ int asi_dcp_av_check_link_reply(const uint8_t *reply, size_t len, uint32_t *fw_s
 
     if (!reply || len < ASI_DCP_AV_LINK_BODY_SIZE)
         return ASI_DCP_AV_ERR_ARGUMENT;
-    /* Linux av.c: 14.7/27.x external link methods return status at reply+48 (0 = OK). */
+    /* Linux av.c: 14.7 external link methods return status at reply+48 (0 = OK). */
     status = rd32(reply + 48u);
     if (fw_status)
         *fw_status = status;
     return (status == 0u) ? ASI_DCP_AV_OK : ASI_DCP_AV_ERR_FIRMWARE;
+}
+
+int asi_dcp_av_v27_pack_link_format(uint32_t channels, uint32_t sample_bits,
+                                    uint32_t sample_rate,
+                                    uint8_t body_out[ASI_DCP_AV_LINK_BODY_SIZE])
+{
+    if (!body_out)
+        return ASI_DCP_AV_ERR_ARGUMENT;
+    if (channels == 0u || channels > 8u || sample_rate == 0u ||
+        (sample_bits != 16u && sample_bits != 20u && sample_bits != 24u))
+        return ASI_DCP_AV_ERR_RANGE;
+    memset(body_out, 0, ASI_DCP_AV_LINK_BODY_SIZE);
+    wr32(body_out + 0u, ASI_DCP_AV_FMT_LPCM);
+    wr32(body_out + 4u, channels);
+    wr32(body_out + 8u, sample_bits);
+    wr32(body_out + 12u, sample_rate);
+    return ASI_DCP_AV_OK;
+}
+
+int asi_dcp_av_v27_pack_link_query(uint8_t body_out[ASI_DCP_AV_LINK_BODY_SIZE])
+{
+    if (!body_out)
+        return ASI_DCP_AV_ERR_ARGUMENT;
+    memset(body_out, 0, ASI_DCP_AV_LINK_BODY_SIZE);
+    wr32(body_out + ASI_DCP_AV_V27_QUERY_ARG, 1u);
+    return ASI_DCP_AV_OK;
+}
+
+int asi_dcp_av_v27_check_link_reply(const uint8_t *reply, size_t len, uint32_t *fw_status)
+{
+    uint32_t status;
+
+    if (!reply || len < ASI_DCP_AV_LINK_BODY_SIZE)
+        return ASI_DCP_AV_ERR_ARGUMENT;
+    status = rd32(reply);
+    if (fw_status)
+        *fw_status = status;
+    return (status == 1u) ? ASI_DCP_AV_OK : ASI_DCP_AV_ERR_FIRMWARE;
 }
 
 int asi_dcp_av_pack_osobj_req(uint64_t max_output_size,
@@ -521,17 +707,9 @@ int asi_dcp_av_select_cookie(const struct asi_dcp_av_element_table *table,
 
 bool asi_dcp_av_is_terminate_report(const uint8_t *data, size_t len)
 {
-    /* struct epic_service_call (64 bytes):
-     *   +0x00 u16 group
-     *   +0x02 u16 pad
-     *   +0x04 u32 retcode
-     *   +0x08 u32 data_len
-     *   +0x0c u32 magic ('call' = 0x63616c6c)
-     *   +0x10 u32 command
-     */
-    if (!data || len < 20u)
+    if (!data || len < CALL_MAGIC + 4u)
         return false;
-    return rd32(data + 12u) == EPIC_SVC_CALL_MAGIC &&
-           rd16(data + 0u) == ASI_DCP_AV_GROUP_REPORT &&
-           rd32(data + 16u) == ASI_DCP_AV_REPORT_TERMINATE;
+    return rd32(data + CALL_MAGIC) == EPIC_SVC_CALL_MAGIC &&
+           rd16(data + CALL_GROUP) == ASI_DCP_AV_GROUP_REPORT &&
+           rd32(data + CALL_COMMAND) == ASI_DCP_AV_REPORT_TERMINATE;
 }
