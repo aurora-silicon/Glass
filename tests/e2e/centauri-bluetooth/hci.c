@@ -154,8 +154,73 @@ static void reports(void) {
     CHECK("reports", c.Reports == 1 && c.PhyFixed == 1 && c.ScanResponseFixed == 1 && e[4] == 0x1a && e[5] == 0x25 && e[13] == 1 && e[14] == 1);
     e[27] = 5; c = CenBtNormalizeScanReports(e, sizeof(e)); CHECK("reports", c.Truncated == 1 && !c.Reports);
 }
+static size_t sco_complete(uint8_t *e, unsigned status, unsigned handle, unsigned type) {
+    memset(e, 0, 19); e[0] = 0x2c; e[1] = 17; e[2] = (uint8_t)status; put16(e + 3, handle);
+    memcpy(e + 5, peer, 6); e[11] = (uint8_t)type; put16(e + 14, 60); put16(e + 16, 60); e[18] = 2;
+    return 19;
+}
+static void disconnect(unsigned handle) {
+    uint8_t e[6] = {0x05, 4, 0}; put16(e + 3, handle); e[5] = 0x13; CenBtNormalizeEvent(&hci, e, 6);
+}
+static void sco_links(void) {
+    uint8_t e[19]; uint32_t g;
+    fresh(1); g = hci.Sco.Generation;
+    CenBtNormalizeEvent(&hci, e, sco_complete(e, 0, 0x2010, 2));
+    CHECK("sco-link", hci.Sco.Up && hci.Sco.Handle == 0x010 && hci.Sco.LinkType == 2 && hci.Sco.AirMode == 2);
+    CHECK("sco-link", hci.Sco.RxLength == 60 && hci.Sco.TxLength == 60 && hci.ScoLinks == 1 && hci.Sco.Generation != g);
+    g = hci.Sco.Generation; CenBtNormalizeEvent(&hci, e, sco_complete(e, 0, 0x011, 0xf2));
+    CHECK("sco-vendor", e[11] == 2 && hci.Sco.Handle == 0x011 && hci.ScoLinks == 2 && hci.Sco.Generation != g);
+    g = hci.Sco.Generation; CenBtNormalizeEvent(&hci, e, sco_complete(e, 0x0d, 0x012, 2));
+    CHECK("sco-failed", hci.Sco.Handle == 0x011 && hci.ScoLinks == 2 && hci.Sco.Generation == g);
+    CenBtNormalizeEvent(&hci, e, sco_complete(e, 0, 0x012, 1));
+    CHECK("sco-acl-type", hci.Sco.Handle == 0x011 && hci.Sco.Generation == g);
+    CenBtNormalizeEvent(&hci, e, sco_complete(e, 0, 0x012, 0) - 1);
+    CHECK("sco-short", hci.Sco.Handle == 0x011 && hci.Sco.Generation == g);
+    disconnect(0x0b); CHECK("sco-other", hci.Sco.Up && hci.Sco.Generation == g);
+    disconnect(0x011); CHECK("sco-down", !hci.Sco.Up && !hci.Sco.Handle && hci.Sco.Generation != g);
+    g = hci.Sco.Generation; disconnect(0x011); CHECK("sco-down", hci.Sco.Generation == g);
+    CenBtNormalizeEvent(&hci, e, sco_complete(e, 0, 0x013, 0)); g = hci.Sco.Generation;
+    CenBtHciReset(&hci); CHECK("sco-reset", !hci.Sco.Up && hci.Sco.Generation != g && hci.ScoLinks == 3);
+    fresh(0); CenBtNormalizeEvent(&hci, e, sco_complete(e, 0, 0x014, 0xf2));
+    CHECK("sco-plain", e[11] == 0xf2 && !hci.Sco.Up);
+}
+static void sco_frames(void) {
+    uint8_t p[300] = {0}, e[19];
+    put16(p, 0x0014); p[2] = 60;
+    CHECK("sco-length", CenBtScoLength(p, 63) == 63); CHECK("sco-length", !CenBtScoLength(p, 62));
+    CHECK("sco-records", CenBtScoLength(p, 80) == 63); CHECK("sco-length", !CenBtScoLength(p, 2) && !CenBtScoLength(p, 0));
+    p[2] = 0; CHECK("sco-empty", CenBtScoLength(p, 3) == 3); p[2] = 255; CHECK("sco-max", CenBtScoLength(p, 258) == 258);
+    fresh(1); p[2] = 60;
+    CHECK("sco-none", !CenBtScoCurrent(&hci, p, 63) && !CenBtScoSendable(&hci, p, 63));
+    CenBtNormalizeEvent(&hci, e, sco_complete(e, 0, 0x014, 0));
+    CHECK("sco-current", CenBtScoCurrent(&hci, p, 63) && CenBtScoSendable(&hci, p, 63));
+    put16(p, 0x3014); CHECK("sco-flags", CenBtScoCurrent(&hci, p, 63) && !CenBtScoSendable(&hci, p, 63));
+    put16(p, 0x0015); CHECK("sco-handle", !CenBtScoCurrent(&hci, p, 63) && !CenBtScoSendable(&hci, p, 63));
+    put16(p, 0x0014); CHECK("sco-size", !CenBtScoSendable(&hci, p, 62) && !CenBtScoSendable(&hci, p, 64) && !CenBtScoSendable(&hci, p, 2));
+    disconnect(0x014); CHECK("sco-gone", !CenBtScoCurrent(&hci, p, 63) && !CenBtScoSendable(&hci, p, 63));
+}
+static CEN_BT_SCO_QUEUE q;
+static void sco_queue(void) {
+    uint8_t p[CEN_BT_SCO_MAX + 1], out[4 * CEN_BT_SCO_MAX]; const uint8_t *r; unsigned i; size_t n;
+    memset(&q, 0, sizeof(q)); memset(p, 0, sizeof(p));
+    CHECK("queue-empty", !CenBtScoPeek(&q, &r) && !CenBtScoCount(&q) && !CenBtScoDrain(&q, out, sizeof(out)));
+    CHECK("queue-size", !CenBtScoPush(&q, p, 0, 1) && !CenBtScoPush(&q, p, CEN_BT_SCO_MAX + 1, 1) && CenBtScoPush(&q, p, CEN_BT_SCO_MAX, 0));
+    CenBtScoClear(&q);
+    for (i = 0; i < CEN_BT_SCO_SLOTS - 1; ++i) { p[0] = (uint8_t)i; CHECK("queue-fill", CenBtScoPush(&q, p, 3 + i, 0)); }
+    CHECK("queue-full", CenBtScoCount(&q) == CEN_BT_SCO_SLOTS - 1 && !CenBtScoPush(&q, p, 3, 0) && !q.Overwritten);
+    p[0] = 0xaa; CHECK("queue-overwrite", CenBtScoPush(&q, p, 5, 1) && q.Overwritten == 1 && CenBtScoCount(&q) == CEN_BT_SCO_SLOTS - 1);
+    CHECK("queue-oldest", CenBtScoPeek(&q, &r) == 4 && r[0] == 1);
+    CenBtScoPop(&q); CHECK("queue-pop", CenBtScoPeek(&q, &r) == 5 && r[0] == 2);
+    n = CenBtScoDrain(&q, out, 5 + 6 + 3); CHECK("queue-whole", n == 11 && out[0] == 2 && out[5] == 3 && CenBtScoPeek(&q, &r) == 7);
+    CHECK("queue-fit", !CenBtScoDrain(&q, out, 6) && CenBtScoCount(&q) == CEN_BT_SCO_SLOTS - 4);
+    while (CenBtScoDrain(&q, out, sizeof(out))) {}
+    CHECK("queue-drained", !CenBtScoCount(&q) && !CenBtScoPeek(&q, &r)); CenBtScoPop(&q); CHECK("queue-pop-empty", !CenBtScoCount(&q));
+    q.Read = CEN_BT_SCO_SLOTS; CHECK("queue-corrupt", !CenBtScoPush(&q, p, 3, 1) && !CenBtScoPeek(&q, &r));
+    CenBtScoPop(&q); CHECK("queue-corrupt", q.Read == CEN_BT_SCO_SLOTS);
+}
 int main(void) {
     commands(); create(); links(); voice(); scans(); replies(); frames(); reports();
+    sco_links(); sco_frames(); sco_queue();
     printf("%s checks=%u failures=%u\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures != 0;
 }
