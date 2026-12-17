@@ -10,6 +10,7 @@
 
 #include "AppleAopAudio.h"
 #include "AppleAopT8152.h"
+#include "AppleAopT6030.h"
 
 DRIVER_INITIALIZE DriverEntry;
 
@@ -295,6 +296,20 @@ NTSTATUS AppleAopEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
         return status;
     }
 
+    /* Detect T6030 / J514s (M3 Pro) by its ASC physical base 0x374400000ULL. */
+    if (AppleAopT6030DetectResources(ResourcesTranslated)) {
+        AppleAopSetStage(adapter, NTASI_AOP_STAGE_BRINGUP);
+        status = AppleAopT6030PrepareHardware(adapter, ResourcesTranslated);
+        adapter->Telemetry.LastError = (LONG)status;
+        adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_LAST_ERROR;
+        if (NT_SUCCESS(status)) {
+            AppleAopSetStage(adapter, NTASI_AOP_STAGE_COMPLETE);
+        } else {
+            AppleAopPublishTelemetry(adapter, TRUE);
+        }
+        return status;
+    }
+
     AppleAopSetStage(adapter, NTASI_AOP_STAGE_MAP_RESOURCES);
     status = AppleAopMapResources(adapter, ResourcesTranslated);
     if (!NT_SUCCESS(status)) {
@@ -387,6 +402,13 @@ NTSTATUS AppleAopEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTran
         return STATUS_SUCCESS;
     }
 
+    if (adapter->IsT6030) {
+        AppleAopT6030ReleaseHardware(adapter);
+        adapter->Telemetry.Stage = (UCHAR)NTASI_AOP_STAGE_RELEASED;
+        AppleAopPublishTelemetry(adapter, TRUE);
+        return STATUS_SUCCESS;
+    }
+
     if (adapter->HardwareReady) {
         AppleAopTearDown(adapter);
         adapter->HardwareReady = FALSE;
@@ -412,6 +434,8 @@ NTSTATUS AppleAopEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
 
     if (adapter->IsT8152) {
         AppleAopT8152D0Entry(adapter, PreviousState);
+    } else if (adapter->IsT6030) {
+        AppleAopT6030D0Entry(adapter);
     } else if (PreviousState == WdfPowerDeviceD3 &&
                adapter->HardwareReady &&
                adapter->BootPolicy != NTASI_AOP_BOOT_POLICY_PROBE_ONLY) {
@@ -431,6 +455,11 @@ NTSTATUS AppleAopEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 
     if (adapter->IsT8152) {
         AppleAopT8152D0Exit(adapter, hibernating);
+        return STATUS_SUCCESS;
+    }
+
+    if (adapter->IsT6030) {
+        AppleAopT6030D0Exit(adapter);
         return STATUS_SUCCESS;
     }
 
@@ -561,7 +590,8 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
     case IOCTL_NTASI_AOP_SENSOR_GET_INFO: {
         PNTASI_AOP_SENSOR_BROKER_INFO info = NULL;
 
-        if (!adapter->IsT8152 || adapter->T8152 == NULL) {
+        if ((!adapter->IsT8152 || adapter->T8152 == NULL) &&
+            (!adapter->IsT6030 || adapter->T6030 == NULL)) {
             status = STATUS_NOT_SUPPORTED;
             break;
         }
@@ -574,7 +604,9 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
         if (!NT_SUCCESS(status))
             break;
 
-        status = AppleAopT8152SensorGetInfo(adapter->T8152, info);
+        status = adapter->IsT6030
+                     ? AppleAopT6030SensorGetInfo(adapter->T6030, info)
+                     : AppleAopT8152SensorGetInfo(adapter->T8152, info);
         if (NT_SUCCESS(status))
             written = sizeof(*info);
         break;
@@ -586,7 +618,8 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
         NTASI_AOP_SENSOR_EPIC_REQ reqCopy;
         NTASI_AOP_SENSOR_EPIC_RESP respCopy;
 
-        if (!adapter->IsT8152 || adapter->T8152 == NULL) {
+        if ((!adapter->IsT8152 || adapter->T8152 == NULL) &&
+            (!adapter->IsT6030 || adapter->T6030 == NULL)) {
             status = STATUS_NOT_SUPPORTED;
             break;
         }
@@ -605,7 +638,9 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
 
         reqCopy = *req;
         RtlZeroMemory(&respCopy, sizeof(respCopy));
-        status = AppleAopT8152SensorEpicCall(adapter->T8152, &reqCopy, &respCopy);
+        status = adapter->IsT6030
+                     ? AppleAopT6030SensorEpicCall(adapter->T6030, &reqCopy, &respCopy)
+                     : AppleAopT8152SensorEpicCall(adapter->T8152, &reqCopy, &respCopy);
         if (NT_SUCCESS(status)) {
             *resp = respCopy;
             written = sizeof(*resp);
@@ -616,7 +651,8 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
     case IOCTL_NTASI_AOP_SENSOR_POLL_REPORTS: {
         PNTASI_AOP_SENSOR_POLL_OUT out = NULL;
 
-        if (!adapter->IsT8152 || adapter->T8152 == NULL) {
+        if ((!adapter->IsT8152 || adapter->T8152 == NULL) &&
+            (!adapter->IsT6030 || adapter->T6030 == NULL)) {
             status = STATUS_NOT_SUPPORTED;
             break;
         }
@@ -629,7 +665,9 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
         if (!NT_SUCCESS(status))
             break;
 
-        status = AppleAopT8152SensorPollReports(adapter->T8152, out);
+        status = adapter->IsT6030
+                     ? AppleAopT6030SensorPollReports(adapter->T6030, out)
+                     : AppleAopT8152SensorPollReports(adapter->T8152, out);
         if (NT_SUCCESS(status))
             written = sizeof(*out);
         break;
