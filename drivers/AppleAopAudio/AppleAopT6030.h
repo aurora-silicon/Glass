@@ -111,6 +111,20 @@ typedef struct _NTASI_AOP_T6030_STATUS {
     ULONG     FirstRawValid;
     ULONG     CircuitCreated;
     ULONG     BrokerCreated;
+    /* AFK bring-up diagnostics */
+    ULONG     AfkInitSeenMask;
+    ULONG     AfkGetBufMask;
+    ULONG     AfkGetBufFailMask;
+    ULONG     AfkStartedMask;
+    ULONG     AfkRecvMask;
+    ULONG     AfkMaxGetBufSz;
+    ULONG     AfkTotalRxMsgs;
+    ULONG     AfkDrainEntries;
+    ULONG     AfkDrainBadMagic;
+    ULONG     AfkFirstBadWord;
+    ULONG     MboxA2iCtrl;
+    ULONG     MboxI2aCtrl;
+    ULONG     DmaAllocCount;
 } NTASI_AOP_T6030_STATUS, *PNTASI_AOP_T6030_STATUS;
 
 /* DART-AOP allocation and 4-level page table tracking */

@@ -366,9 +366,10 @@ static NTSTATUS T6030AllocAlignedDma(PNTASI_AOP_T6030_STATE State,
     OutAlloc->Size = alignedSz;
 
     RtlZeroMemory(OutAlloc->Va, alignedSz);
-    KeMemoryBarrier();
+    __dsb(_ARM64_BARRIER_SY);
 
     State->DmaAllocs[State->DmaAllocCount++] = *OutAlloc;
+    State->Status.DmaAllocCount = State->DmaAllocCount;
     return STATUS_SUCCESS;
 }
 
@@ -390,7 +391,7 @@ static VOID T6030DartFlushSid(PNTASI_AOP_T6030_STATE State, uint32_t Sid)
                        ? ((1u << 20) | (1u << 8) | Sid)
                        : ((1u << 8) | Sid);
 
-    KeMemoryBarrier();
+    __dsb(_ARM64_BARRIER_SY);
     for (t = 0u; t < 2000u; t++) {
         if ((T6030Rd32(dart, T6030_DART_TLB_CMD) & (1u << 31)) == 0u)
             break;
@@ -406,7 +407,7 @@ static VOID T6030DartFlushSid(PNTASI_AOP_T6030_STATE State, uint32_t Sid)
         (T6030Rd32(dart, T6030_DART_PARAMS2) & (1u << 4)) != 0u) {
         T6030Wr32(dart, T6030_DART_CTC_FLUSH, 0u);
     }
-    KeMemoryBarrier();
+    __dsb(_ARM64_BARRIER_SY);
 }
 
 static NTSTATUS T6030DartInitStream(PNTASI_AOP_T6030_STATE State,
@@ -434,12 +435,12 @@ static NTSTATUS T6030DartInitStream(PNTASI_AOP_T6030_STATE State,
 
     T6030Wr32(dart, T6030_DART_STREAM_DISABLE, 1u << Sid);
     T6030Wr32(dart, T6030_DART_ERROR, 0xFFFFFFFFu);
-    KeMemoryBarrier();
+    __dsb(_ARM64_BARRIER_SY);
     T6030Wr32(dart, T6030_DART_TTBR_BASE + 4u * Sid,
               (uint32_t)(((St->L0Phys >> 14) << 2) | 1u));
     T6030Wr32(dart, T6030_DART_TCR_BASE + 4u * Sid,
               T6030_DART_TCR_TRANSLATE | T6030_DART_TCR_FOUR_LEVEL);
-    KeMemoryBarrier();
+    __dsb(_ARM64_BARRIER_SY);
     T6030Wr32(dart, T6030_DART_STREAM_ENABLE,
               T6030Rd32(dart, T6030_DART_STREAM_ENABLE) | (1u << Sid));
     T6030DartFlushSid(State, Sid);
@@ -819,7 +820,7 @@ static NTSTATUS T6030PatchSramBootargs(PNTASI_AOP_T6030_STATE State,
 
     for (i = 0u; i < wordCount; i++)
         T6030Wr32(sram, start + i * 4u, T6030Le32(buf + i * 4u));
-    KeMemoryBarrier();
+    __dsb(_ARM64_BARRIER_SY);
     ExFreePoolWithTag(buf, NTASI_T6030_POOL_TAG);
     return STATUS_SUCCESS;
 }
@@ -871,7 +872,7 @@ static VOID T6030DrainAfkRx(PNTASI_AOP_T6030_STATE State, UCHAR Ep)
 
     ringHdr = slot->BufVa + slot->RxOff;
     base = ringHdr + 3u * slot->RxBlk;
-    KeMemoryBarrier();
+    __dmb(_ARM64_BARRIER_ISHLD);
     rptr = *(volatile uint32_t *)(ringHdr + slot->RxBlk);
     wptr = *(volatile uint32_t *)(ringHdr + 2u * slot->RxBlk);
 
@@ -886,8 +887,13 @@ static VOID T6030DrainAfkRx(PNTASI_AOP_T6030_STATE State, UCHAR Ep)
         magic = T6030Le32(base + rptr);
         size = T6030Le32(base + rptr + 4u);
         chan = T6030Le32(base + rptr + 8u);
-        if (magic != T6030_QE_MAGIC1 && magic != T6030_QE_MAGIC2)
+        if (magic != T6030_QE_MAGIC1 && magic != T6030_QE_MAGIC2) {
+            State->Status.AfkDrainBadMagic++;
+            if (State->Status.AfkFirstBadWord == 0u)
+                State->Status.AfkFirstBadWord = magic;
             break;
+        }
+        State->Status.AfkDrainEntries++;
 
         entry = (rptr + 16u + size > slot->RxBufSz) ? 0u : rptr;
         if (entry == 0u && rptr != 0u) {
@@ -1004,9 +1010,9 @@ static VOID T6030DrainAfkRx(PNTASI_AOP_T6030_STATE State, UCHAR Ep)
         }
 
         rptr = nextPtr;
-        KeMemoryBarrier();
+        __dsb(_ARM64_BARRIER_SY);
         *(volatile uint32_t *)(ringHdr + slot->RxBlk) = rptr;
-        KeMemoryBarrier();
+        __dsb(_ARM64_BARRIER_SY);
         wptr = *(volatile uint32_t *)(ringHdr + 2u * slot->RxBlk);
     }
 }
@@ -1081,18 +1087,24 @@ static VOID T6030HandleMboxMsg(PNTASI_AOP_T6030_STATE State, UCHAR Ep, ULONGLONG
     } else if (Ep >= NTASI_T6030_AFK_EP_FIRST &&
                Ep < NTASI_T6030_AFK_EP_FIRST + NTASI_T6030_AFK_EP_COUNT) {
         uint16_t opc = (uint16_t)(Msg >> 48);
+        ULONG epBit = 1u << (Ep - NTASI_T6030_AFK_EP_FIRST);
         NTASI_T6030_AFK_EP *slot = &State->Afk[Ep - NTASI_T6030_AFK_EP_FIRST];
         if (opc == 0x80u) {
+            State->Status.AfkInitSeenMask |= epBit;
             T6030MboxSend(State, Ep, 0xA0ULL << 48);
         } else if (opc == 0x89u) {
             size_t sz = (size_t)(((Msg >> 16) & 0xFFFFu) * 0x40u);
             NTASI_T6030_DMA_ALLOC buf;
-            if (sz > 0u && sz <= (512u * 1024u) &&
-                NT_SUCCESS(T6030DartMapBuf(State, &State->Dart0, sz, &buf))) {
+            State->Status.AfkGetBufMask |= epBit;
+            if ((ULONG)sz > State->Status.AfkMaxGetBufSz)
+                State->Status.AfkMaxGetBufSz = (ULONG)sz;
+            if (sz > 0u && NT_SUCCESS(T6030DartMapBuf(State, &State->Dart0, sz, &buf))) {
                 slot->BufIova = buf.Iova;
                 slot->BufVa = buf.Va;
                 slot->BufSize = buf.Size;
                 T6030MboxSend(State, Ep, (0xA1ULL << 48) | buf.Iova);
+            } else {
+                State->Status.AfkGetBufFailMask |= epBit;
             }
         } else if (opc == 0x8Au || opc == 0x8Bu) {
             uint32_t sz = (uint32_t)(((Msg >> 16) & 0xFFFFu) * 0x40u);
@@ -1107,10 +1119,13 @@ static VOID T6030HandleMboxMsg(PNTASI_AOP_T6030_STATE State, UCHAR Ep, ULONGLONG
                 }
                 if (slot->HasTx && slot->HasRx && !slot->Started) {
                     slot->Started = TRUE;
+                    State->Status.AfkStartedMask |= epBit;
                     T6030MboxSend(State, Ep, 0xA3ULL << 48);
                 }
             }
         } else if (opc == 0x85u) {
+            State->Status.AfkRecvMask |= epBit;
+            State->Status.AfkTotalRxMsgs++;
             T6030DrainAfkRx(State, Ep);
         }
     }
@@ -1193,9 +1208,9 @@ static BOOLEAN T6030SendEpicV2SyncLocked(PNTASI_AOP_T6030_STATE State,
     else
         State->BrokerReplyReceived = FALSE;
 
-    KeMemoryBarrier();
+    __dsb(_ARM64_BARRIER_SY);
     *(volatile uint32_t *)(ringHdr + 2u * slot->TxBlk) = nextPtr;
-    KeMemoryBarrier();
+    __dsb(_ARM64_BARRIER_SY);
     T6030MboxSend(State, Ep, (0xA2ULL << 48) | nextPtr);
 
     for (waited = 0u; waited < TimeoutMs; waited += 2u) {
@@ -2038,6 +2053,8 @@ NTSTATUS AppleAopT6030PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
         if ((st->RtkEpBitmap & (1ULL << ep)) != 0ULL) {
             T6030MboxSend(st, 0u, (5ULL << 52) | ((ULONGLONG)ep << 32) | 2ULL);
             T6030MboxSend(st, (UCHAR)ep, 0x80ULL << 48);
+            T6030PumpOnce(st);
+            T6030SleepMs(2u);
         }
     }
 
@@ -2046,6 +2063,8 @@ NTSTATUS AppleAopT6030PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
         T6030PumpOnce(st);
         T6030SleepMs(2u);
     }
+    st->Status.MboxA2iCtrl = T6030Rd32(st->Mapped[NTASI_T6030_RES_ASC], T6030_MBOX_A2I_CTRL);
+    st->Status.MboxI2aCtrl = T6030Rd32(st->Mapped[NTASI_T6030_RES_ASC], T6030_MBOX_I2A_CTRL);
 
     st->AopBooted = TRUE;
 
