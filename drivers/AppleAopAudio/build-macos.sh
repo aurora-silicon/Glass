@@ -68,6 +68,7 @@ sources=(
     "$driver/AppleAopT8142Core.c"
     "$driver/AppleAopT8152Hw.c"
     "$driver/AppleAopT8152Acx.c"
+    "$driver/AppleAopT6030Core.c"
     "$driver/AppleAopT6030Hw.c"
     "$driver/AppleAopT6030Acx.c"
     "$driver/AppleAopHw.c"

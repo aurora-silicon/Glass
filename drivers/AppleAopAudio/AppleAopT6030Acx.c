@@ -121,7 +121,7 @@ VOID AppleAopT6030AcxDeliverCaptureLocked(PNTASI_T6030_ACX_HOOK Hook,
             break;
         }
 
-        ntasi_t8152_convert_hpai_frames(src, dst, chunkFrames,
+        ntasi_t6030_convert_hpai_frames(&Hook->Dsp, src, dst, chunkFrames,
                                         Hook->Channels, Hook->BitsPerSample,
                                         Hook->IsFloat != FALSE);
 
@@ -256,13 +256,50 @@ static NTSTATUS T6030EvtStreamReleaseHardware(ACXSTREAM Stream)
     return STATUS_SUCCESS;
 }
 
+static ULONG T6030ReadMicGainDb(WDFDEVICE Device)
+{
+    DECLARE_CONST_UNICODE_STRING(valName, L"MicGainDb");
+    WDFKEY key = NULL;
+    ULONG val = NTASI_T6030_DEFAULT_MIC_GAIN_DB;
+    NTSTATUS st;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return val;
+
+    if (Device != NULL) {
+        st = WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE,
+                                      KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key);
+        if (NT_SUCCESS(st)) {
+            st = WdfRegistryQueryULong(key, &valName, &val);
+            WdfRegistryClose(key);
+            key = NULL;
+            if (NT_SUCCESS(st))
+                return (val <= NTASI_T6030_MAX_MIC_GAIN_DB) ? val : NTASI_T6030_MAX_MIC_GAIN_DB;
+        }
+    }
+
+    st = WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_READ,
+                                            WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (NT_SUCCESS(st)) {
+        st = WdfRegistryQueryULong(key, &valName, &val);
+        WdfRegistryClose(key);
+        if (NT_SUCCESS(st))
+            return (val <= NTASI_T6030_MAX_MIC_GAIN_DB) ? val : NTASI_T6030_MAX_MIC_GAIN_DB;
+    }
+
+    return NTASI_T6030_DEFAULT_MIC_GAIN_DB;
+}
+
 static NTSTATUS T6030EvtStreamRun(ACXSTREAM Stream)
 {
     PT6030_STREAM_CTX ctx = T6030GetStreamCtx(Stream);
+    ULONG gainDb;
     NTSTATUS status;
 
     if (ctx == NULL || ctx->State == NULL)
         return STATUS_INVALID_DEVICE_STATE;
+
+    gainDb = T6030ReadMicGainDb(ctx->State->Device);
 
     WdfSpinLockAcquire(ctx->State->DmaLock);
     ctx->Hook.ByteOffset = 0u;
@@ -270,6 +307,8 @@ static NTSTATUS T6030EvtStreamRun(ACXSTREAM Stream)
     ctx->Hook.PacketsCompleted = 0ULL;
     ctx->Hook.FramesTransferred = 0ULL;
     ctx->Hook.LastPacketQpc = 0ULL;
+    ntasi_t6030_mic_dsp_init(&ctx->Hook.Dsp, gainDb);
+    ctx->State->Status.ActiveMicGainDb = gainDb;
     ctx->Hook.Running = TRUE;
     WdfSpinLockRelease(ctx->State->DmaLock);
 
@@ -565,6 +604,7 @@ static NTSTATUS T6030EvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit
     sctx->Hook.BitsPerSample = bits;
     sctx->Hook.FrameBytes = channels * (bits / 8u);
     sctx->Hook.IsFloat = isFloat;
+    ntasi_t6030_mic_dsp_init(&sctx->Hook.Dsp, NTASI_T6030_DEFAULT_MIC_GAIN_DB);
 
     WdfSpinLockAcquire(st->DmaLock);
     if (st->StreamHook != NULL) {

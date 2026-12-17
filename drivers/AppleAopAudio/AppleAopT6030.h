@@ -24,6 +24,7 @@
 #include "AppleAopAfkCore.h"
 #include "AppleAopIoctl.h"
 #include "AppleAopT8152Core.h"
+#include "AppleAopT6030Core.h"
 
 typedef struct _NTASI_AOP_ADAPTER NTASI_AOP_ADAPTER, *PNTASI_AOP_ADAPTER;
 
@@ -125,6 +126,7 @@ typedef struct _NTASI_AOP_T6030_STATUS {
     ULONG     MboxA2iCtrl;
     ULONG     MboxI2aCtrl;
     ULONG     DmaAllocCount;
+    ULONG     ActiveMicGainDb;
 } NTASI_AOP_T6030_STATUS, *PNTASI_AOP_T6030_STATUS;
 
 /* DART-AOP allocation and 4-level page table tracking */
@@ -191,6 +193,7 @@ typedef struct _NTASI_T6030_ACX_HOOK {
     ULONGLONG FramesTransferred;
     ULONGLONG LastPacketQpc;
     BOOLEAN   Running;
+    struct ntasi_t6030_mic_dsp Dsp;
 } NTASI_T6030_ACX_HOOK, *PNTASI_T6030_ACX_HOOK;
 
 typedef struct _NTASI_AOP_T6030_STATE {
