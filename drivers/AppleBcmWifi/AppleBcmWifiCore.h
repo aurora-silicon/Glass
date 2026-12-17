@@ -1301,6 +1301,26 @@ int AppleBcmWifiPlanSysMemBringUp(uint32_t Ioctl, uint32_t ResetCtl,
 uint32_t AppleBcmWifiSysMemBankSize(uint32_t BankInfo);
 
 /*
+ * ARM CR4 TCM geometry, brcmfmac chip.c brcmf_chip_tcm_ramsize():
+ *   CAP (core+0x04): A banks [3:0], B banks [7:4]
+ *   for idx < A+B: BANKIDX (core+0x40) <- idx; info = BANKINFO (core+0x44)
+ *     size += ((info & 0x7f) + 1) * (info & 0x200 ? 1 KiB : 8 KiB)
+ * Both return 0 for a value that cannot be a real register (all-ones, or no
+ * banks), so the caller fails closed instead of sizing from garbage.
+ */
+#define APPLE_BCM_WIFI_ARMCR4_CAP 0x04u
+#define APPLE_BCM_WIFI_ARMCR4_BANKIDX 0x40u
+#define APPLE_BCM_WIFI_ARMCR4_BANKINFO 0x44u
+#define APPLE_BCM_WIFI_ARMCR4_TCBANB_MASK 0x0000000fu
+#define APPLE_BCM_WIFI_ARMCR4_TCBBNB_MASK 0x000000f0u
+#define APPLE_BCM_WIFI_ARMCR4_TCBBNB_SHIFT 4u
+#define APPLE_BCM_WIFI_ARMCR4_BSZ_MASK 0x0000007fu
+#define APPLE_BCM_WIFI_ARMCR4_BLK_1K 0x00000200u
+#define APPLE_BCM_WIFI_ARMCR4_BSZ_MULT 8192u
+uint32_t AppleBcmWifiCr4BankCount(uint32_t Cap);
+uint32_t AppleBcmWifiCr4BankSize(uint32_t BankInfo);
+
+/*
  * The decoded sys_mem bank geometry. Every candidate reading is kept, not just
  * the operative one, because the whole reason this file has a second version
  * of this decode is that a single number in a record could not be checked

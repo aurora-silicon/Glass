@@ -52,6 +52,7 @@ typedef struct _APPLE_SPI3_DIAG_CONTEXT {
     WDFINTERRUPT InputInterrupt;
     WDFINTERRUPT SpiInterrupt;
     WDFWORKITEM VhfWorkItem;
+    WDFTIMER InputPollTimer;
     WDFWAITLOCK TransportLock;
     VHFHANDLE KeyboardVhf;
     VHFHANDLE TrackpadVhf;
@@ -109,6 +110,7 @@ EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED
 EVT_WDF_DEVICE_D0_EXIT AppleSpi3EvtD0Exit;
 EVT_WDF_INTERRUPT_ISR AppleSpi3EvtInterruptIsr;
 EVT_WDF_INTERRUPT_WORKITEM AppleSpi3EvtInterruptWorkItem;
+EVT_WDF_TIMER AppleSpi3EvtInputPoll;
 EVT_WDF_INTERRUPT_ENABLE AppleSpi3EvtInterruptEnable;
 EVT_WDF_INTERRUPT_DISABLE AppleSpi3EvtInterruptDisable;
 EVT_WDF_INTERRUPT_ISR AppleSpi3EvtSpiInterruptIsr;

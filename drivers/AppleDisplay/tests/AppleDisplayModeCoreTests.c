@@ -320,8 +320,25 @@ static void test_scaled_modes_and_rects(void)
     }
 }
 
+static void test_t6000_retained_mode(void)
+{
+    uint32_t w = 0, h = 0, p = 0;
+    const uint64_t small = (3024ULL * 1964 * 4 + 16383) & ~16383ULL;
+    const uint64_t large = (3456ULL * 2234 * 4 + 16383) & ~16383ULL;
+    check(asi_disp_t6000_retained_mode(small, &w, &h, &p) &&
+          w == 3024 && h == 1964 && p == 12096, "J314s Mu framebuffer");
+    check(asi_disp_t6000_retained_mode(large, &w, &h, &p) &&
+          w == 3456 && h == 2234 && p == 13824, "J316s Mu framebuffer");
+    check(!asi_disp_t6000_retained_mode(small - 1, &w, &h, &p) &&
+          !asi_disp_t6000_retained_mode(large + 16384, &w, &h, &p) &&
+          !asi_disp_t6000_retained_mode(0, &w, &h, &p) &&
+          !asi_disp_t6000_retained_mode(small, NULL, &h, &p) &&
+          w == 3456 && h == 2234 && p == 13824, "reject unknown T6000 mode");
+}
+
 int main(void)
 {
+    test_t6000_retained_mode();
     test_pinned_geometry();
     test_j414s_native_timing();
     test_fixed_refresh_selection();
