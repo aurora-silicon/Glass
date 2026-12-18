@@ -323,6 +323,7 @@ NTSTATUS AppleAopT6030SensorPollReports(PNTASI_AOP_T6030_STATE State,
 /* ---- AppleAopT6030Acx.c ------------------------------------------------ */
 
 NTSTATUS AppleAopT6030AcxCreateCircuit(PNTASI_AOP_T6030_STATE State);
+VOID     AppleAopT6030AcxDetachCircuit(PNTASI_AOP_T6030_STATE State);
 VOID     AppleAopT6030AcxDeliverCaptureLocked(PNTASI_T6030_ACX_HOOK Hook,
                                               const VOID *DmaData,
                                               ULONG Frames);

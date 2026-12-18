@@ -199,6 +199,7 @@ static VOID T6030PublishStatusRegistry(PNTASI_AOP_T6030_STATE State)
 
 typedef struct _NTASI_T6030_BROKER_CTX {
     PNTASI_AOP_T6030_STATE State;
+    EX_RUNDOWN_REF         Rundown; /* held by every IOCTL handler that uses State */
 } NTASI_T6030_BROKER_CTX, *PNTASI_T6030_BROKER_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NTASI_T6030_BROKER_CTX, T6030BrokerGetContext)
@@ -208,11 +209,18 @@ static VOID T6030BrokerEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
                                           ULONG IoControlCode)
 {
     PNTASI_T6030_BROKER_CTX ctx = T6030BrokerGetContext(WdfIoQueueGetDevice(Queue));
-    PNTASI_AOP_T6030_STATE st = (ctx != NULL) ? ctx->State : NULL;
+    PNTASI_AOP_T6030_STATE st;
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
     size_t written = 0;
 
+    /* A control device outlives the PnP device's state while a handle is open. */
+    if (ctx == NULL || !ExAcquireRundownProtection(&ctx->Rundown)) {
+        WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_NOT_READY, 0);
+        return;
+    }
+    st = ctx->State;
     if (st == NULL) {
+        ExReleaseRundownProtection(&ctx->Rundown);
         WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_NOT_READY, 0);
         return;
     }
@@ -275,6 +283,7 @@ static VOID T6030BrokerEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
         break;
     }
 
+    ExReleaseRundownProtection(&ctx->Rundown);
     WdfRequestCompleteWithInformation(Request, status, written);
 }
 
@@ -319,7 +328,11 @@ static VOID T6030CreateBrokerControlDevice(PNTASI_AOP_T6030_STATE State)
         return;
     }
 
-    T6030BrokerGetContext(ctlDev)->State = State;
+    {
+        PNTASI_T6030_BROKER_CTX ctx = T6030BrokerGetContext(ctlDev);
+        ctx->State = State;
+        ExInitializeRundownProtection(&ctx->Rundown);
+    }
     WdfControlFinishInitializing(ctlDev);
     State->BrokerDevice = ctlDev;
     State->Status.BrokerCreated = 1u;
@@ -724,15 +737,15 @@ static VOID T6030LoadAdtData(PNTASI_AOP_T6030_STATE State)
     State->PdmMicSettleMs = 50u;
 
     pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
-    /* Aura EL2 maps ADT as Normal WB in Stage-2 -> MmCached avoids alignment faults! */
-    va = MmMapIoSpace(pa, APPLE_ADT_PROBE_BYTES, MmCached);
+    /* Aura EL2 maps ADT as Normal WB in Stage-2; PAGE_READONLY avoids RWX mappings. */
+    va = MmMapIoSpaceEx(pa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
     if (va == NULL)
         return;
     chipId = AppleAdtDetectChipId((const uint8_t *)va, APPLE_ADT_PROBE_BYTES);
     MmUnmapIoSpace(va, APPLE_ADT_PROBE_BYTES);
 
     mapBytes = (chipId != 0u) ? AppleAdtMapBytesForChip(chipId) : APPLE_ADT_MAP_BYTES_LARGE;
-    va = MmMapIoSpace(pa, mapBytes, MmCached);
+    va = MmMapIoSpaceEx(pa, mapBytes, PAGE_READONLY);
     if (va == NULL)
         return;
 
@@ -882,7 +895,7 @@ static VOID T6030DrainAfkRx(PNTASI_AOP_T6030_STATE State, UCHAR Ep)
         const uint8_t *payload;
         budget--;
 
-        if (rptr + 16u > slot->RxBufSz)
+        if (rptr > slot->RxBufSz - 16u)
             break;
         magic = T6030Le32(base + rptr);
         size = T6030Le32(base + rptr + 4u);
@@ -895,21 +908,31 @@ static VOID T6030DrainAfkRx(PNTASI_AOP_T6030_STATE State, UCHAR Ep)
         }
         State->Status.AfkDrainEntries++;
 
-        entry = (rptr + 16u + size > slot->RxBufSz) ? 0u : rptr;
+        if (size > slot->RxBufSz - 16u)
+            break;
+        entry = (size > slot->RxBufSz - 16u - rptr) ? 0u : rptr;
         if (entry == 0u && rptr != 0u) {
             magic = T6030Le32(base);
             size = T6030Le32(base + 4u);
             chan = T6030Le32(base + 8u);
             if (magic != T6030_QE_MAGIC1 && magic != T6030_QE_MAGIC2)
                 break;
+            if (size > slot->RxBufSz - 16u)
+                break;
         }
-        if (entry + 16u + size > slot->RxBufSz)
+        if (entry > slot->RxBufSz - 16u || size > slot->RxBufSz - 16u - entry)
             break;
 
         payload = base + entry + 16u;
-        nextPtr = (entry + 16u + size + slot->RxBlk - 1u) & ~(slot->RxBlk - 1u);
-        if (nextPtr >= slot->RxBufSz)
-            nextPtr = 0u;
+        {
+            uint32_t adv = entry + 16u + size;
+            if (adv > UINT32_MAX - (slot->RxBlk - 1u))
+                nextPtr = 0u;
+            else
+                nextPtr = (adv + slot->RxBlk - 1u) & ~(slot->RxBlk - 1u);
+            if (nextPtr >= slot->RxBufSz)
+                nextPtr = 0u;
+        }
 
         if (size >= T6030_EPIC_HDR_LEN) {
             uint8_t cat = payload[21];
@@ -1109,18 +1132,26 @@ static VOID T6030HandleMboxMsg(PNTASI_AOP_T6030_STATE State, UCHAR Ep, ULONGLONG
         } else if (opc == 0x8Au || opc == 0x8Bu) {
             uint32_t sz = (uint32_t)(((Msg >> 16) & 0xFFFFu) * 0x40u);
             uint32_t off = (uint32_t)(((Msg >> 32) & 0xFFFFu) * 0x40u);
-            if (slot->BufVa != NULL && off + 4u <= slot->BufSize) {
+            if (slot->BufVa != NULL &&
+                off <= slot->BufSize &&
+                sz >= 4u &&
+                sz <= slot->BufSize - off) {
                 uint32_t bufsz = *(volatile uint32_t *)(slot->BufVa + off);
                 uint32_t blk = (sz > bufsz) ? ((sz - bufsz) / 3u) : 0u;
-                if (opc == 0x8Au) {
-                    slot->TxOff = off; slot->TxBlk = blk; slot->TxBufSz = bufsz; slot->HasTx = TRUE;
-                } else {
-                    slot->RxOff = off; slot->RxBlk = blk; slot->RxBufSz = bufsz; slot->HasRx = TRUE;
-                }
-                if (slot->HasTx && slot->HasRx && !slot->Started) {
-                    slot->Started = TRUE;
-                    State->Status.AfkStartedMask |= epBit;
-                    T6030MboxSend(State, Ep, 0xA3ULL << 48);
+                if (bufsz >= 32u &&
+                    blk >= 4u &&
+                    (blk & (blk - 1u)) == 0u &&
+                    blk <= (sz - bufsz) / 3u) {
+                    if (opc == 0x8Au) {
+                        slot->TxOff = off; slot->TxBlk = blk; slot->TxBufSz = bufsz; slot->HasTx = TRUE;
+                    } else {
+                        slot->RxOff = off; slot->RxBlk = blk; slot->RxBufSz = bufsz; slot->HasRx = TRUE;
+                    }
+                    if (slot->HasTx && slot->HasRx && !slot->Started) {
+                        slot->Started = TRUE;
+                        State->Status.AfkStartedMask |= epBit;
+                        T6030MboxSend(State, Ep, 0xA3ULL << 48);
+                    }
                 }
             }
         } else if (opc == 0x85u) {
@@ -1161,12 +1192,13 @@ static BOOLEAN T6030SendEpicV2SyncLocked(PNTASI_AOP_T6030_STATE State,
         Ep >= NTASI_T6030_AFK_EP_FIRST + NTASI_T6030_AFK_EP_COUNT)
         return FALSE;
     slot = &State->Afk[Ep - NTASI_T6030_AFK_EP_FIRST];
-    if (!slot->HasTx || slot->BufVa == NULL || slot->TxBufSz < 64u || slot->TxBlk == 0u)
+    if (!slot->HasTx || slot->BufVa == NULL ||
+        slot->TxBufSz < 64u || slot->TxBlk == 0u)
         return FALSE;
 
-    totalPayload = T6030_EPIC_HDR_LEN + BodyLen;
-    if (16u + totalPayload > slot->TxBufSz)
+    if (BodyLen > slot->TxBufSz - 16u - T6030_EPIC_HDR_LEN)
         return FALSE;
+    totalPayload = T6030_EPIC_HDR_LEN + BodyLen;
 
     ringHdr = slot->BufVa + slot->TxOff;
     base = ringHdr + 3u * slot->TxBlk;
@@ -1188,9 +1220,9 @@ static BOOLEAN T6030SendEpicV2SyncLocked(PNTASI_AOP_T6030_STATE State,
     T6030PutLe32(qeh + 12u, 0u);
 
     entry = wptr;
-    if (entry + 16u + totalPayload > slot->TxBufSz) {
+    if (entry > slot->TxBufSz - 16u - totalPayload) {
         /* Mirror QE header at current wptr so AOP firmware rewinds cleanly to 0 */
-        if (wptr + 16u <= slot->TxBufSz)
+        if (wptr <= slot->TxBufSz - 16u)
             RtlCopyMemory(base + wptr, qeh, 16u);
         entry = 0u;
     }
@@ -1199,9 +1231,15 @@ static BOOLEAN T6030SendEpicV2SyncLocked(PNTASI_AOP_T6030_STATE State,
     if (BodyLen > 0u && Body != NULL)
         RtlCopyMemory(base + entry + 16u + T6030_EPIC_HDR_LEN, Body, BodyLen);
 
-    nextPtr = (entry + 16u + totalPayload + slot->TxBlk - 1u) & ~(slot->TxBlk - 1u);
-    if (nextPtr >= slot->TxBufSz)
-        nextPtr = 0u;
+    {
+        uint32_t adv = entry + 16u + totalPayload;
+        if (adv > UINT32_MAX - (slot->TxBlk - 1u))
+            nextPtr = 0u;
+        else
+            nextPtr = (adv + slot->TxBlk - 1u) & ~(slot->TxBlk - 1u);
+        if (nextPtr >= slot->TxBufSz)
+            nextPtr = 0u;
+    }
 
     if (IsAudioCall)
         State->AudioReplyReceived = FALSE;
@@ -1491,16 +1529,20 @@ static VOID T6030EvtDmaTimer(WDFTIMER Timer)
         ptr = st->HpaiRing.Va + (SIZE_T)slot * NTASI_T6030_HPAI_PERIOD_BYTES;
         KeMemoryBarrier();
 
-        words = (const uint32_t *)ptr;
-        for (f = 0u; f < NTASI_T6030_HPAI_PERIOD_FRAMES; f++) {
-            uint32_t w0 = words[f * 3u + 0u];
-            uint32_t w1 = words[f * 3u + 1u];
-            uint32_t w2 = words[f * 3u + 2u];
-            if ((w0 | w1 | w2) != 0u) {
-                st->NonZeroFrames++;
-                if (!st->FirstRawValid && f + 4u <= NTASI_T6030_HPAI_PERIOD_FRAMES) {
-                    RtlCopyMemory(st->FirstRawWords, &words[f * 3u], sizeof(st->FirstRawWords));
-                    st->FirstRawValid = TRUE;
+        /* Latch initial non-zero diagnostic words once, then skip scanning
+         * uncached HpaiRing memory twice per 10 ms period on the hot path. */
+        if (!st->FirstRawValid) {
+            words = (const uint32_t *)ptr;
+            for (f = 0u; f < NTASI_T6030_HPAI_PERIOD_FRAMES; f++) {
+                uint32_t w0 = words[f * 3u + 0u];
+                uint32_t w1 = words[f * 3u + 1u];
+                uint32_t w2 = words[f * 3u + 2u];
+                if ((w0 | w1 | w2) != 0u) {
+                    st->NonZeroFrames++;
+                    if (!st->FirstRawValid && f + 4u <= NTASI_T6030_HPAI_PERIOD_FRAMES) {
+                        RtlCopyMemory(st->FirstRawWords, &words[f * 3u], sizeof(st->FirstRawWords));
+                        st->FirstRawValid = TRUE;
+                    }
                 }
             }
         }
@@ -1650,6 +1692,13 @@ VOID AppleAopT6030StreamStop(PNTASI_AOP_T6030_STATE State)
     if (State == NULL)
         return;
 
+    /* Serialize against AppleAopT6030StreamStart via CtrlLock before clearing
+     * HpaiDmaActive and draining DmaTimer so StreamStart cannot re-arm DmaTimer
+     * after StreamStop begins powering down hpai (T6030EvtDmaTimer only takes
+     * DmaLock, preserving CtrlLock -> DmaLock order). */
+    if (State->CtrlLock != NULL)
+        WdfWaitLockAcquire(State->CtrlLock, NULL);
+
     if (State->DmaLock != NULL) {
         WdfSpinLockAcquire(State->DmaLock);
         State->HpaiDmaActive = FALSE;
@@ -1662,7 +1711,6 @@ VOID AppleAopT6030StreamStop(PNTASI_AOP_T6030_STATE State)
     if (State->CtrlLock == NULL)
         return;
 
-    WdfWaitLockAcquire(State->CtrlLock, NULL);
     admac = State->Mapped[NTASI_T6030_RES_ADMAC];
 
     if (State->HpaiPowerState == 2u) {
@@ -1966,6 +2014,14 @@ NTSTATUS AppleAopT6030PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
     T6030LoadAdtData(st);
     T6030PublishStatusRegistry(st);
 
+    /* Bail before touching DART SID 0 if AOP ASC is already running (e.g. a
+     * disable/re-enable cycle without reboot). */
+    if ((T6030Rd32(st->Mapped[NTASI_T6030_RES_ASC], T6030_ASC_CPU_CTRL) &
+         T6030_ASC_CPU_RUN) != 0u) {
+        status = STATUS_DEVICE_BUSY;
+        goto fail_stay;
+    }
+
     /* Stage 3: Program DART-AOP SID 0 (AOP) and SID 10 (admac-aop-audio) */
     st->Status.Stage = 3u;
     status = T6030DartInitStream(st, &st->Dart0, 0u, 0x11000000000ULL);
@@ -2016,12 +2072,6 @@ NTSTATUS AppleAopT6030PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
 
     /* Stage 4: Patch AOP SRAM bootargs and release AOP ASC CPU_RUN */
     st->Status.Stage = 4u;
-    if ((T6030Rd32(st->Mapped[NTASI_T6030_RES_ASC], T6030_ASC_CPU_CTRL) &
-         T6030_ASC_CPU_RUN) != 0u) {
-        status = STATUS_DEVICE_BUSY;
-        goto fail_stay;
-    }
-
     status = T6030PatchSramBootargs(st, ec0p, ed0p);
     if (!NT_SUCCESS(status))
         goto fail_stay;
@@ -2144,11 +2194,16 @@ VOID AppleAopT6030ReleaseHardware(PNTASI_AOP_ADAPTER Adapter)
         return;
 
     if (st->BrokerDevice != NULL) {
-        T6030BrokerGetContext(st->BrokerDevice)->State = NULL;
+        PNTASI_T6030_BROKER_CTX broker = T6030BrokerGetContext(st->BrokerDevice);
+
+        ExWaitForRundownProtectionRelease(&broker->Rundown);
+        ExRundownCompleted(&broker->Rundown);
+        broker->State = NULL;
         WdfObjectDelete(st->BrokerDevice);
         st->BrokerDevice = NULL;
     }
 
+    AppleAopT6030AcxDetachCircuit(st);
     AppleAopT6030StreamStop(st);
     T6030UnmapAndFree(st);
     ExFreePoolWithTag(st, NTASI_T6030_POOL_TAG);

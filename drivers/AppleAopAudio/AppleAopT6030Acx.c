@@ -727,3 +727,12 @@ fail:
         AcxCircuitInitFree(init);
     return status;
 }
+
+VOID AppleAopT6030AcxDetachCircuit(PNTASI_AOP_T6030_STATE State)
+{
+    if (State == NULL || State->CircuitHpai == NULL)
+        return;
+
+    T6030GetCircuitCtx(State->CircuitHpai)->State = NULL;
+    State->CircuitHpai = NULL;
+}
