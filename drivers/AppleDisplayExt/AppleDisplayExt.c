@@ -210,6 +210,8 @@ typedef struct _DISPEXT_CONTEXT {
     KEVENT   StopEvent;
     KEVENT   ReconnectEvent;
     volatile LONG Stopping;
+    BOOLEAN  ParkedForSleep;      /* D0Exit to D3 stopped the worker; D0Entry restarts it */
+    BOOLEAN  ParkedForHibernate;  /* D0Exit observed PowerActionHibernate */
 
     /* Public telemetry snapshot */
     APPLE_DISPEXT_STATUS Status;
@@ -402,9 +404,25 @@ static NTSTATUS DispExtAllocAndMapDmaBuf(
     _Inout_ struct ntasi_dart_handoff_runtime *Dart,
     _In_ size_t Size,
     _In_ MEMORY_CACHING_TYPE CacheType,
-    _Out_ DISPEXT_DMA_BUF *Buf)
+    _Inout_ DISPEXT_DMA_BUF *Buf)
 {
     int rc;
+    if (Buf->CpuVa != NULL && Buf->PhysPages != NULL && Buf->Size >= Size) {
+        /* Reuse backing pages kept across cold S4 sleep instead of leaking them. */
+        if (Buf->Mapped)
+            return STATUS_SUCCESS;
+        RtlZeroMemory(Buf->CpuVa, Buf->Size);
+        rc = ntasi_dart_handoff_map_pages(
+            Dart, Buf->PhysPages, Buf->PageCount, &Buf->Iova);
+        if (rc != 0) {
+            Buf->Iova = 0u;
+            Buf->MappedLength = 0u;
+            return STATUS_UNSUCCESSFUL;
+        }
+        Buf->MappedLength = Buf->Size;
+        Buf->Mapped = TRUE;
+        return STATUS_SUCCESS;
+    }
     RtlZeroMemory(Buf, sizeof(*Buf));
     if (DispExtAllocContigPages(Size, CacheType, &Buf->CpuVa, &Buf->PhysPages,
                                 &Buf->PageCount, &Buf->Size) != 0) {
@@ -2620,7 +2638,17 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
     /* Step 13: Allocate triple-buffered scanout in dart-dispext SID 0 */
     Ctx->Status.LastStep = STEP_ALLOC_FB;
     for (i = 0; i < DISPEXT_FB_COUNT; i++) {
-        if (!Ctx->Fb[i].Mapped) {
+        if (!Ctx->Fb[i].Mapped && Ctx->Fb[i].CpuVa != NULL) {
+            /* Pages kept across sleep (DispExtParkForSleep): map them into the DART
+             * attached on this boot instead of allocating again. */
+            if (ntasi_dart_handoff_map_pages(&Ctx->DispDart.Runtime, Ctx->Fb[i].PhysPages,
+                                             Ctx->Fb[i].PageCount, &Ctx->Fb[i].Iova) != 0) {
+                Ctx->Status.LastError = (int32_t)STATUS_UNSUCCESSFUL;
+                return STATUS_UNSUCCESSFUL;
+            }
+            Ctx->Fb[i].MappedLength = Ctx->Fb[i].Size;
+            Ctx->Fb[i].Mapped = TRUE;
+        } else if (!Ctx->Fb[i].Mapped) {
             Status = DispExtAllocAndMapDmaBuf(&Ctx->DispDart.Runtime, DISPEXT_FB_SIZE, MmWriteCombined, &Ctx->Fb[i]);
             if (!NT_SUCCESS(Status)) {
                 Ctx->Status.LastError = (int32_t)Status;
@@ -2782,6 +2810,12 @@ static VOID DispExtEvtIoDeviceControl(
     PDISPEXT_CONTEXT Ctx = DispExtGetContext(Device);
     NTSTATUS Status = STATUS_SUCCESS;
     size_t BytesReturned = 0;
+
+    if (IoControlCode != IOCTL_APPLE_DISPEXT_GET_STATUS &&
+        InterlockedCompareExchange(&Ctx->Stopping, 0, 0) != 0) {
+        WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_POWERED_OFF, 0);
+        return;
+    }
 
     switch (IoControlCode) {
     case IOCTL_APPLE_DISPEXT_GET_STATUS: {
@@ -3129,29 +3163,42 @@ static VOID DispExtEvtIoDeviceControl(
  * WDF Driver / Device Lifecycle
  * ------------------------------------------------------------------------- */
 
-static NTSTATUS DispExtEvtDevicePrepareHardware(
-    _In_ WDFDEVICE Device,
-    _In_ WDFCMRESLIST ResourcesRaw,
-    _In_ WDFCMRESLIST ResourcesTranslated)
+/*
+ * Sleep and hibernation. Failure model, written before the change:
+ *
+ * X1: the worker thread is not tied to the power state. It keeps pumping
+ *     the dcpext mailbox through D3, and it resumes before D0Entry on the
+ *     way back. After S4 the dcpext ASC was reset by iBoot, so those
+ *     accesses hit a coprocessor that is not running.
+ * X2: the DART attach is a handoff. It reads the L1 table that iBoot/aura
+ *     installed. After a cold boot that table is new: the RootVa mapping
+ *     and the cached runtime describe the old one, and every IOVA we
+ *     mapped (OOL buffers, RTKit/AFK pages, framebuffers) is gone.
+ * X3: RTKit, AFK and iBoot runtimes in the context describe a session the
+ *     firmware no longer has. Bringup skips RTKit when
+ *     State >= RTKIT_UP, so a stale State never boots it again.
+ * X4: a PnP restart (WdfDeviceSetFailed) is not usable here. The IddCx
+ *     swap thread holds a handle to \Device\AppleDisplayExt, so the old
+ *     device object stays until that handle closes, and the new instance
+ *     fails to create its name.
+ * X5: framebuffers still mapped as `Mapped` are skipped by step 13, so the
+ *     new DART would have no mapping for the scanout IOVAs.
+ * X6: freeing buffers the old firmware may still write to would corrupt
+ *     memory after plain sleep, where the coprocessor may stay up. Session
+ *     buffers are therefore leaked, not freed: at most four OOL buffers and
+ *     the RTKit/AFK pages per sleep.
+ *
+ * The change: D0Exit to D3 stops the worker (X1). Under the lock it drops
+ * the MMIO and DART mappings and zeroes the session part of the context,
+ * so bringup runs from INIT exactly as on first start (X2, X3). It keeps
+ * the framebuffer pages but clears `Mapped`, so step 13 maps them into the
+ * new DART (X5). D0Entry starts the worker again. The device object and
+ * any open handles stay valid (X4).
+ */
+static NTSTATUS DispExtStartWorker(_Inout_ PDISPEXT_CONTEXT Ctx)
 {
-    PDISPEXT_CONTEXT Ctx = DispExtGetContext(Device);
     HANDLE ThreadHandle = NULL;
     NTSTATUS Status;
-    ULONG ResCount;
-    ULONG i;
-
-    UNREFERENCED_PARAMETER(ResourcesRaw);
-
-    Ctx->PnpMemCount = 0u;
-    ResCount = (ResourcesTranslated != NULL) ? WdfCmResourceListGetCount(ResourcesTranslated) : 0u;
-    for (i = 0; i < ResCount && Ctx->PnpMemCount < ARRAYSIZE(Ctx->PnpMemPa); i++) {
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR Desc = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
-        if (Desc != NULL && Desc->Type == CmResourceTypeMemory && Desc->u.Memory.Length != 0u) {
-            Ctx->PnpMemPa[Ctx->PnpMemCount]  = Desc->u.Memory.Start;
-            Ctx->PnpMemLen[Ctx->PnpMemCount] = Desc->u.Memory.Length;
-            Ctx->PnpMemCount++;
-        }
-    }
 
     InterlockedExchange(&Ctx->Stopping, 0);
     KeClearEvent(&Ctx->StopEvent);
@@ -3173,13 +3220,8 @@ static NTSTATUS DispExtEvtDevicePrepareHardware(
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS DispExtEvtDeviceReleaseHardware(
-    _In_ WDFDEVICE Device,
-    _In_ WDFCMRESLIST ResourcesTranslated)
+static VOID DispExtStopWorker(_Inout_ PDISPEXT_CONTEXT Ctx)
 {
-    PDISPEXT_CONTEXT Ctx = DispExtGetContext(Device);
-    UNREFERENCED_PARAMETER(ResourcesTranslated);
-
     InterlockedExchange(&Ctx->Stopping, 1);
     KeSetEvent(&Ctx->StopEvent, IO_NO_INCREMENT, FALSE);
     if (Ctx->WorkerThread != NULL) {
@@ -3187,6 +3229,10 @@ static NTSTATUS DispExtEvtDeviceReleaseHardware(
         ObDereferenceObject(Ctx->WorkerThread);
         Ctx->WorkerThread = NULL;
     }
+}
+
+static VOID DispExtUnmapHardware(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
     /* Do not sleep dcpext RTKit on unload (keeps live session intact), but unmap all CPU MMIO windows
      * including the 16 KiB DART RootVa mappings from AppleDisplayDartPlatformAttach*. */
     if (Ctx->DcpDart.RootVa != NULL) {
@@ -3212,6 +3258,262 @@ static NTSTATUS DispExtEvtDeviceReleaseHardware(
         Ctx->DispDartBase = NULL;
         Ctx->DispDartSize = 0;
     }
+}
+
+static BOOLEAN DispExtDartMatchesHardware(_In_ const APPLE_DISPLAY_DART_PLATFORM *Dart)
+{
+    uint32_t Tcr;
+    uint32_t Ttbr;
+    uint32_t ExpectedTtbr;
+    uint64_t RootPa;
+
+    if (Dart == NULL || !Dart->Attached || Dart->Registers == NULL ||
+        Dart->RootPhysical.QuadPart == 0)
+        return FALSE;
+
+    RootPa = (uint64_t)Dart->RootPhysical.QuadPart;
+    if (Dart->IsT6000) {
+        ULONG TcrOff = 0x100u + Dart->Sid * 4u;
+        ULONG TtbrOff = 0x200u + Dart->Sid * 16u;
+        if (TtbrOff + sizeof(ULONG) > Dart->RegisterLength)
+            return FALSE;
+        Tcr = READ_REGISTER_ULONG((volatile ULONG *)(Dart->Registers + TcrOff));
+        if ((Tcr & 0x80u) == 0u)
+            return FALSE;
+        Ttbr = READ_REGISTER_ULONG((volatile ULONG *)(Dart->Registers + TtbrOff));
+        ExpectedTtbr = (uint32_t)(RootPa >> 12) | 0x80000000u;
+        return Ttbr == ExpectedTtbr;
+    } else {
+        ULONG TcrOff = 0x1000u + Dart->Sid * 4u;
+        ULONG TtbrOff = 0x1400u + Dart->Sid * 4u;
+        if (TtbrOff + sizeof(ULONG) > Dart->RegisterLength)
+            return FALSE;
+        Tcr = READ_REGISTER_ULONG((volatile ULONG *)(Dart->Registers + TcrOff));
+        if ((Tcr & 0x1u) == 0u)
+            return FALSE;
+        Ttbr = READ_REGISTER_ULONG((volatile ULONG *)(Dart->Registers + TtbrOff));
+        ExpectedTtbr = ((uint32_t)(RootPa >> 12) & 0x3ffffffcu) | 0x1u;
+        return Ttbr == ExpectedTtbr;
+    }
+}
+
+/*
+ * Check whether dcpext hardware lost power across D3 (S4 / hybrid sleep) vs
+ * stayed live across warm Modern Standby (S0ix).
+ * Returns TRUE when cold-reset (safe to free old session pages and rebuild).
+ */
+static BOOLEAN DispExtHardwareIsColdResetLocked(_In_ const DISPEXT_CONTEXT *Ctx)
+{
+    uint32_t AscCtl;
+
+    if (Ctx->ParkedForHibernate)
+        return TRUE;
+    if (Ctx->CoprocBase == NULL || !Ctx->DcpDart.Attached || !Ctx->DispDart.Attached)
+        return TRUE;
+    AscCtl = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->CoprocBase + NTASI_ASC_CPU_CONTROL));
+    if ((AscCtl & NTASI_ASC_CPU_CONTROL_START) == 0u)
+        return TRUE;
+    if (!DispExtDartMatchesHardware(&Ctx->DcpDart) ||
+        !DispExtDartMatchesHardware(&Ctx->DispDart))
+        return TRUE;
+    return FALSE;
+}
+
+static VOID DispExtFreeAfkPagesCold(_Inout_ struct asi_dcp_afk_transport *T)
+{
+    if (T != NULL && T->allocation_active && T->allocation.cpu_address != NULL) {
+        DispExtFreeContigPages(
+            T->allocation.cpu_address,
+            (uint64_t *)T->allocation.cookie,
+            T->allocation.page_count);
+        RtlZeroMemory(&T->allocation, sizeof(T->allocation));
+        T->allocation_active = 0u;
+    }
+}
+
+/*
+ * Tear down session state ONLY after cold S4 power loss (firmware is dead, so
+ * freeing RTKit/AFK/iBoot host backing pages cannot cause DMA UAF, and we do
+ * NOT touch the fresh DART L1 table). Preserves PortIndex, LinkRate*, Active/
+ * MaxLanes, Drive*, DownSpread, Layer*, UseSetSurface, and OOL/Fb backing pages
+ * for clean reuse on bringup.
+ */
+static VOID DispExtResetColdSessionLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    uint32_t i;
+
+    if (Ctx->Iboot.tx.allocation_active && Ctx->Iboot.tx.allocation.cpu_address != NULL) {
+        DispExtFreeContigPages(
+            Ctx->Iboot.tx.allocation.cpu_address,
+            (uint64_t *)Ctx->Iboot.tx.allocation.cookie,
+            Ctx->Iboot.tx.allocation.page_count);
+    }
+    if (Ctx->Iboot.rx.allocation_active && Ctx->Iboot.rx.allocation.cpu_address != NULL) {
+        DispExtFreeContigPages(
+            Ctx->Iboot.rx.allocation.cpu_address,
+            (uint64_t *)Ctx->Iboot.rx.allocation.cookie,
+            Ctx->Iboot.rx.allocation.page_count);
+    }
+    DispExtFreeAfkPagesCold(&Ctx->AfkDptx);
+    DispExtFreeAfkPagesCold(&Ctx->AfkDptxCtrl);
+    DispExtFreeAfkPagesCold(&Ctx->AfkIboot);
+    DispExtFreeAfkPagesCold(&Ctx->AfkSystem);
+
+    for (i = 0; i < ASI_DCP_RTKIT_BUFFER_COUNT; i++) {
+        if (Ctx->Rtkit.buffers[i].allocation_active &&
+            Ctx->Rtkit.buffers[i].allocation.cpu_address != NULL) {
+            DispExtFreeContigPages(
+                Ctx->Rtkit.buffers[i].allocation.cpu_address,
+                (uint64_t *)Ctx->Rtkit.buffers[i].allocation.cookie,
+                Ctx->Rtkit.buffers[i].allocation.page_count);
+        }
+    }
+    if (Ctx->Rtkit.application.allocation_active &&
+        Ctx->Rtkit.application.allocation.cpu_address != NULL) {
+        DispExtFreeContigPages(
+            Ctx->Rtkit.application.allocation.cpu_address,
+            (uint64_t *)Ctx->Rtkit.application.allocation.cookie,
+            Ctx->Rtkit.application.allocation.page_count);
+    }
+
+    DispExtUnmapHardware(Ctx);
+
+    RtlZeroMemory(&Ctx->Asc, sizeof(Ctx->Asc));
+    RtlZeroMemory(&Ctx->Rtkit, sizeof(Ctx->Rtkit));
+    RtlZeroMemory(&Ctx->AfkSystem, sizeof(Ctx->AfkSystem));
+    RtlZeroMemory(&Ctx->AfkIboot, sizeof(Ctx->AfkIboot));
+    RtlZeroMemory(&Ctx->AfkDptxCtrl, sizeof(Ctx->AfkDptxCtrl));
+    RtlZeroMemory(&Ctx->AfkDptx, sizeof(Ctx->AfkDptx));
+    RtlZeroMemory(&Ctx->Iboot, sizeof(Ctx->Iboot));
+
+    Ctx->SysRxCount = 0u;
+    Ctx->CtrlRxCount = 0u;
+    Ctx->DptxRxCount = 0u;
+    Ctx->FirstDptxHdr = 0u;
+    Ctx->FirstCtrlHdr = 0u;
+
+    Ctx->IbootAnnounced = FALSE;
+    Ctx->IbootWireV2 = FALSE;
+    Ctx->IbootChannel = 0u;
+    Ctx->IbootSeq = 0u;
+    Ctx->IbootCmdId = 0u;
+    Ctx->IbootReplyReceived = FALSE;
+    Ctx->IbootReplyRetcode = 0u;
+    Ctx->IbootReplyLen = 0u;
+
+    Ctx->DptxAnnounced = FALSE;
+    Ctx->DptxWireV2 = FALSE;
+    Ctx->DptxChannel = 0u;
+    Ctx->DptxSeq = 0u;
+    Ctx->CtrlSeq = 0u;
+    Ctx->DptxCmdId = 0u;
+    Ctx->DptxReplyReceived = FALSE;
+    Ctx->DptxReplyRetcode = 0u;
+    Ctx->DptxReplyLen = 0u;
+    RtlZeroMemory(Ctx->DptxReplyData, sizeof(Ctx->DptxReplyData));
+
+    /* Keep OOL backing pages (CpuVa/PhysPages) and clear only DART mapping state. */
+    Ctx->IbootTxBuf.Mapped = FALSE;
+    Ctx->IbootTxBuf.Iova = 0u;
+    Ctx->IbootTxBuf.MappedLength = 0u;
+    Ctx->IbootRxBuf.Mapped = FALSE;
+    Ctx->IbootRxBuf.Iova = 0u;
+    Ctx->IbootRxBuf.MappedLength = 0u;
+    Ctx->DptxTxBuf.Mapped = FALSE;
+    Ctx->DptxTxBuf.Iova = 0u;
+    Ctx->DptxTxBuf.MappedLength = 0u;
+    Ctx->DptxRxBuf.Mapped = FALSE;
+    Ctx->DptxRxBuf.Iova = 0u;
+    Ctx->DptxRxBuf.MappedLength = 0u;
+
+    RtlZeroMemory(Ctx->RawTimingModes, sizeof(Ctx->RawTimingModes));
+    Ctx->TimingModeCount = 0u;
+    RtlZeroMemory(Ctx->RawColorModes, sizeof(Ctx->RawColorModes));
+    Ctx->ColorModeCount = 0u;
+    Ctx->ActiveTimingIdx = 0u;
+    Ctx->ActiveColorIdx = 0u;
+
+    for (i = 0; i < DISPEXT_FB_COUNT; i++) {
+        Ctx->Fb[i].Mapped = FALSE;
+        Ctx->Fb[i].Iova = 0u;
+        Ctx->Fb[i].MappedLength = 0u;
+        Ctx->FbSupersededUs[i] = 0ULL;
+    }
+    Ctx->FrontFb = 0u;
+    Ctx->Status.State = APPLE_DISPEXT_STATE_INIT;
+}
+
+static NTSTATUS DispExtEvtDeviceD0Exit(
+    _In_ WDFDEVICE Device,
+    _In_ WDF_POWER_DEVICE_STATE TargetState)
+{
+    PDISPEXT_CONTEXT Ctx = DispExtGetContext(Device);
+
+    /* D3Final is followed by ReleaseHardware, which stops the worker itself. */
+    if (TargetState == WdfPowerDeviceD3 && Ctx->WorkerThread != NULL) {
+        DispExtStopWorker(Ctx);
+        Ctx->ParkedForHibernate =
+            (WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate);
+        Ctx->ParkedForSleep = TRUE;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS DispExtEvtDeviceD0Entry(
+    _In_ WDFDEVICE Device,
+    _In_ WDF_POWER_DEVICE_STATE PreviousState)
+{
+    PDISPEXT_CONTEXT Ctx = DispExtGetContext(Device);
+
+    UNREFERENCED_PARAMETER(PreviousState);
+    if (!Ctx->ParkedForSleep) {
+        return STATUS_SUCCESS;  /* first start: PrepareHardware started the worker */
+    }
+    KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+    if (DispExtHardwareIsColdResetLocked(Ctx)) {
+        DispExtResetColdSessionLocked(Ctx);
+    }
+    Ctx->ParkedForSleep = FALSE;
+    Ctx->ParkedForHibernate = FALSE;
+    KeReleaseMutex(&Ctx->Lock, FALSE);
+    return DispExtStartWorker(Ctx);
+}
+
+static NTSTATUS DispExtEvtDevicePrepareHardware(
+    _In_ WDFDEVICE Device,
+    _In_ WDFCMRESLIST ResourcesRaw,
+    _In_ WDFCMRESLIST ResourcesTranslated)
+{
+    PDISPEXT_CONTEXT Ctx = DispExtGetContext(Device);
+    ULONG ResCount;
+    ULONG i;
+
+    UNREFERENCED_PARAMETER(ResourcesRaw);
+
+    Ctx->PnpMemCount = 0u;
+    ResCount = (ResourcesTranslated != NULL) ? WdfCmResourceListGetCount(ResourcesTranslated) : 0u;
+    for (i = 0; i < ResCount && Ctx->PnpMemCount < ARRAYSIZE(Ctx->PnpMemPa); i++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR Desc = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+        if (Desc != NULL && Desc->Type == CmResourceTypeMemory && Desc->u.Memory.Length != 0u) {
+            Ctx->PnpMemPa[Ctx->PnpMemCount]  = Desc->u.Memory.Start;
+            Ctx->PnpMemLen[Ctx->PnpMemCount] = Desc->u.Memory.Length;
+            Ctx->PnpMemCount++;
+        }
+    }
+
+    return DispExtStartWorker(Ctx);
+}
+
+static NTSTATUS DispExtEvtDeviceReleaseHardware(
+    _In_ WDFDEVICE Device,
+    _In_ WDFCMRESLIST ResourcesTranslated)
+{
+    PDISPEXT_CONTEXT Ctx = DispExtGetContext(Device);
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
+
+    DispExtStopWorker(Ctx);
+    DispExtUnmapHardware(Ctx);
+    Ctx->ParkedForSleep = FALSE;
     Ctx->Status.State = APPLE_DISPEXT_STATE_INIT;
     return STATUS_SUCCESS;
 }
@@ -3239,6 +3541,8 @@ static NTSTATUS DispExtEvtDeviceAdd(
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&PnpCallbacks);
     PnpCallbacks.EvtDevicePrepareHardware = DispExtEvtDevicePrepareHardware;
     PnpCallbacks.EvtDeviceReleaseHardware = DispExtEvtDeviceReleaseHardware;
+    PnpCallbacks.EvtDeviceD0Entry = DispExtEvtDeviceD0Entry;
+    PnpCallbacks.EvtDeviceD0Exit = DispExtEvtDeviceD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &PnpCallbacks);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attr, DISPEXT_CONTEXT);
@@ -3270,6 +3574,8 @@ static NTSTATUS DispExtEvtDeviceAdd(
     Ctx->Status.ActiveLanes = 2u;
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&QueueConfig, WdfIoQueueDispatchParallel);
+    /* Non-power-managed so IddCx / clients never hang D0Exit (bugcheck 0x9F). */
+    QueueConfig.PowerManaged = WdfFalse;
     QueueConfig.EvtIoDeviceControl = DispExtEvtIoDeviceControl;
     Status = WdfIoQueueCreate(Device, &QueueConfig, WDF_NO_OBJECT_ATTRIBUTES, NULL);
     return Status;

@@ -5446,6 +5446,10 @@ struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter);
 /* DeviceLock held, PASSIVE: the GPU off's steps 2-4 (AppleAgxWddmUnifiedGpu.c). */
 NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 *Last);
+/* DeviceLock held, PASSIVE: the session after hibernation. PowerLost is 0 while
+ * the firmware still runs, else an AGXW_G17_POWER_LOST_* reason. */
+ULONG AgxwG17SessionPowerLostLocked(PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwG17SessionColdRestartLocked(PAGXW_ADAPTER Adapter);
 const uint8_t *AgxwG17SessionGfxData(PAGXW_ADAPTER Adapter);
 PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter);
 PAGXW_ADAPTER AgxwG17SessionPlatformAdapter(void *PlatformContext);
@@ -5651,6 +5655,7 @@ BOOLEAN AgxwG17RenderIdlePollDue(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderIsPowerSuspended(_In_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17RenderSuspend(_Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17RenderResume(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwG17RenderSetDisplayOff(_Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN DisplayOff);
 /* Any IRQL: TRUE when an in-flight G17 job is in a phase without a firmware
  * completion IRQ (TA split wait, compute queue install, or post-signal settle). */
 BOOLEAN AgxwG17RenderNeedsFastPoll(PAGXW_ADAPTER Adapter);
@@ -5771,6 +5776,7 @@ NTSTATUS AgxwG17InitializeAllocationState(PAGXW_ADAPTER Adapter);
 /* AppleAgxWddmCompletion.c: arm the completion watchdog/fast-poll timer for G17 work. */
 BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionArmFastPoll(PAGXW_ADAPTER Adapter);
+VOID AgxwCompletionPausePollForSuspend(PAGXW_ADAPTER Adapter);
 
 NTSTATUS AgxwG17StartDevice(
     _Inout_ PAGXW_ADAPTER Adapter,

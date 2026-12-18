@@ -142,6 +142,10 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     WDFWORKITEM KblWorkItem;
     WDFIOTARGET KblTarget;
     volatile LONG KblPendingDelta;
+    /* Key/trackpad activity for the backlight's idle-off timer: set by the
+     * input path at most once a second, sent by the KBL work item. */
+    volatile LONG KblActivityPending;
+    ULONGLONG KblLastActivity100ns;
     LONG KblRepeatDir;
     ULONGLONG KblRepeatStart100ns;
     WDFTIMER PrecisionDimensionsTimer;
@@ -190,6 +194,11 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     volatile LONG Active;
     volatile LONG StmReady;
     volatile LONG PrebootReplaying;
+    /* Set by a D0 exit into hibernation, cleared once the coprocessor has
+     * proven which way the machine came back: a fresh preboot handoff or a
+     * second INIT batch means it lost power and booted again. */
+    volatile LONG PowerLossPossible;
+    ULONG PowerLossCount;
     ULONG InterruptCount;
     ULONG PacketCount;
     ULONG FramingErrors;

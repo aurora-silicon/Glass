@@ -1104,8 +1104,31 @@ NTSTATUS WifiEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
     DECLARE_CONST_UNICODE_STRING(name, L"AppleCentauriWifiD0V1");
     DECLARE_CONST_UNICODE_STRING(faultName, L"AppleCentauriWifiFaultV1");
     WIFI_DEVICE *w = WifiGet(Device); NTSTATUS status; ULONG record[9], stage, fault[72], count = 0;
-    UNREFERENCED_PARAMETER(Previous);
-    if (w->DataReady) return STATUS_NOT_SUPPORTED;
+    if (w->WarmSuspended && Previous == WdfPowerDeviceD3) {
+        BOOLEAN alive;
+        w->WarmSuspended = FALSE;
+        WdfWaitLockAcquire(w->Bus.Lock, NULL);
+        alive = w->Ready && !w->Bus.Faulted && CenHealthy(&w->Bus);
+        WdfWaitLockRelease(w->Bus.Lock);
+        if (alive) {
+            InterlockedExchange(&w->Stopping, 0);
+            InterlockedExchange(&w->DataTimerFast, 0);
+            WdfTimerStart(w->Timer, WDF_REL_TIMEOUT_IN_MS(WIFI_POLL_MS));
+            if (w->DataTimer) WdfTimerStart(w->DataTimer, WDF_REL_TIMEOUT_IN_US(w->Tune.DataIdleUs));
+            return STATUS_SUCCESS;
+        }
+        CenRequestRecovery(&w->Bus, CEN_RECOVERY_RESUME, FALSE);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (w->DataReady) {
+        /* D0 after D3 (sleep, hibernation): this firmware load cannot start
+         * the function again and the bus has clamped the N1, so touch nothing
+         * (AppleCentauriCommon/BUS.md S2, S3). The bus restart reloads the
+         * firmware and enumerates this radio again; ask for it in case only
+         * this radio was powered down (a no-op once the bus has queued it). */
+        if (Previous == WdfPowerDeviceD3) CenRequestRecovery(&w->Bus, CEN_RECOVERY_RESUME, FALSE);
+        return STATUS_DEVICE_NOT_READY;
+    }
     WdfWaitLockAcquire(w->Bus.Lock, NULL);
     stage = 1; status = CenStart(&w->Bus);
     if (NT_SUCCESS(status)) { stage = 2; status = WifiRadioStart(w); }
@@ -1153,7 +1176,6 @@ NTSTATUS WifiEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
 NTSTATUS WifiExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
     DECLARE_CONST_UNICODE_STRING(portName, L"AppleCentauriWifiPortV1");
     WIFI_DEVICE *w = WifiGet(Device); NTSTATUS status; ULONG port[WIFI_PORT_RECORD], portCount = 0;
-    UNREFERENCED_PARAMETER(Target);
     InterlockedExchange(&w->Stopping, 1); WifiStopMark(w, 0x11);
     if (w->DataTimer) WdfTimerStop(w->DataTimer, TRUE);
     WdfTimerStop(w->Timer, TRUE); WifiStopMark(w, 0x12);
@@ -1161,6 +1183,15 @@ NTSTATUS WifiExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
      * the worker takes Bus.Lock itself, so this runs without it held. */
     if (w->Cx.Worker) WdfWorkItemFlush(w->Cx.Worker);
     WifiStopMark(w, 0x13);
+    if (Target == WdfPowerDeviceD3 &&
+        WdfDeviceGetSystemPowerAction(Device) != PowerActionHibernate &&
+        w->Ready && !w->Bus.Faulted) {
+        /* Warm S0ix: timers are stopped so DRIPS is clean, while N1 stays live. */
+        w->WarmSuspended = TRUE;
+        WifiStopMark(w, 0x16);
+        return STATUS_SUCCESS;
+    }
+    w->WarmSuspended = FALSE;
     WdfWaitLockAcquire(w->Bus.Lock, NULL); w->Ready = FALSE; WifiLink(w, FALSE); WifiPortClose(w);
     if (w->PortDirty) portCount = WifiPortSnapshot(w, port);
     status = CenStop(&w->Bus); WdfWaitLockRelease(w->Bus.Lock);

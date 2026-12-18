@@ -24,6 +24,59 @@
  */
 static volatile LONG g_ApplePmpRetired = 0;
 
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kGuidConsoleDisplayState = {
+    0x6fe69556, 0x704a, 0x47a0,
+    { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
+};
+
+static NTSTATUS
+ApplePmpDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+    )
+{
+    PAPPLE_PMP_DEVICE_CONTEXT ctx = (PAPPLE_PMP_DEVICE_CONTEXT)Context;
+    ULONG state;
+    LONG off;
+    LONG prev;
+
+    if (ctx == NULL || SettingGuid == NULL || Value == NULL || ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (!RtlEqualMemory(SettingGuid, &kGuidConsoleDisplayState, sizeof(GUID)))
+        return STATUS_SUCCESS;
+
+    state = *(const ULONG *)Value;
+    off = (state == 0u) ? 1 : 0;
+    prev = InterlockedExchange(&ctx->DisplayOff, off);
+
+    if (off != 0) {
+        WdfTimerStop(ctx->PollTimer, FALSE);
+        WdfWaitLockAcquire(ctx->Lock, NULL);
+        if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) == 0 &&
+            ctx->Running && ctx->Ready && !ctx->Crashed && !ctx->Suspended) {
+            apple_pmp_report_quiesce_floors(&ctx->Report);
+        }
+        WdfWaitLockRelease(ctx->Lock);
+    } else if (prev != 0) {
+        BOOLEAN restart = FALSE;
+        WdfWaitLockAcquire(ctx->Lock, NULL);
+        if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) == 0 &&
+            ctx->Running && !ctx->Crashed && !ctx->Suspended &&
+            !ctx->RetiredAtProbe &&
+            InterlockedCompareExchange(&g_ApplePmpRetired, 0, 0) == 0) {
+            restart = TRUE;
+        }
+        WdfWaitLockRelease(ctx->Lock);
+        if (restart)
+            WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(30));
+    }
+
+    return STATUS_SUCCESS;
+}
+
 /* -------------------------------------------------------------------------- */
 /* MMIO & DMA platform glue                                                   */
 /* -------------------------------------------------------------------------- */
@@ -615,6 +668,7 @@ ApplePmpEvtDeviceAdd(
     WDF_OBJECT_ATTRIBUTES attr;
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
     WDF_IO_QUEUE_CONFIG queueCfg;
+    WDF_OBJECT_ATTRIBUTES queueAttr;
     WDF_TIMER_CONFIG timerCfg;
     WDF_OBJECT_ATTRIBUTES timerAttr;
     WDF_WORKITEM_CONFIG workCfg;
@@ -640,6 +694,7 @@ ApplePmpEvtDeviceAdd(
     ctx = ApplePmpGetContext(device);
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
+    ctx->Stopping = 1; /* Reject requests until D0Entry owns the lock. */
 
     status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->Lock);
     if (!NT_SUCCESS(status))
@@ -670,7 +725,11 @@ ApplePmpEvtDeviceAdd(
      * on a paused queue if ApplePmp enters D0Exit first during shutdown. */
     queueCfg.PowerManaged = WdfFalse;
     queueCfg.EvtIoDeviceControl = ApplePmpEvtIoDeviceControl;
-    return WdfIoQueueCreate(device, &queueCfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    /* The IOCTL paths take an indefinite wait lock. Keep the periodic timer
+     * at its existing execution level by setting this only on the queue. */
+    WDF_OBJECT_ATTRIBUTES_INIT(&queueAttr);
+    queueAttr.ExecutionLevel = WdfExecutionLevelPassive;
+    return WdfIoQueueCreate(device, &queueCfg, &queueAttr, WDF_NO_HANDLE);
 }
 
 NTSTATUS
@@ -755,6 +814,20 @@ ApplePmpEvtPrepareHardware(
             goto Fail;
     }
 
+    if (ctx->DisplayStateHandle == NULL) {
+        NTSTATUS pwrSt = PoRegisterPowerSettingCallback(
+            WdfDeviceWdmGetDeviceObject(Device),
+            &kGuidConsoleDisplayState,
+            ApplePmpDisplayStateCallback,
+            ctx,
+            &ctx->DisplayStateHandle);
+        if (!NT_SUCCESS(pwrSt)) {
+            PMP_LOG(DPFLTR_WARNING_LEVEL,
+                    "PoRegisterPowerSettingCallback(DISPLAY_STATE) failed 0x%x\n", pwrSt);
+            ctx->DisplayStateHandle = NULL;
+        }
+    }
+
     PMP_LOG(DPFLTR_INFO_LEVEL,
             "Prepared chip=0x%x (%s) bdid=%u dvid=%u props=%u asc=0x%llx sram=0x%llx ptd=0x%llx dart=0x%llx\n",
             ctx->Handoff->ChipId, ctx->Profile->name, ctx->Handoff->BoardId,
@@ -764,6 +837,10 @@ ApplePmpEvtPrepareHardware(
     return STATUS_SUCCESS;
 
 Fail:
+    if (ctx->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(ctx->DisplayStateHandle);
+        ctx->DisplayStateHandle = NULL;
+    }
     UnmapMmioWindow(&ctx->DartMmio);
     UnmapMmioWindow(&ctx->Ptd);
     UnmapMmioWindow(&ctx->Sram);
@@ -788,6 +865,10 @@ ApplePmpEvtReleaseHardware(
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     InterlockedExchange(&ctx->Stopping, 1);
+    if (ctx->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(ctx->DisplayStateHandle);
+        ctx->DisplayStateHandle = NULL;
+    }
     WdfTimerStop(ctx->PollTimer, TRUE);
     WdfWorkItemFlush(ctx->PollWorkItem);
     UnmapMmioWindow(&ctx->DartMmio);
@@ -836,10 +917,49 @@ ApplePmpEvtD0Entry(
     uint32_t ascCtl;
     int rc;
 
-    UNREFERENCED_PARAMETER(PreviousState);
-
-    InterlockedExchange(&ctx->Stopping, 0);
     WdfWaitLockAcquire(ctx->Lock, NULL);
+    InterlockedExchange(&ctx->Stopping, 0);
+
+    /*
+     * Distinguish D3 sleep/hibernation resume from PnP stop/restart retirement:
+     * - If PMP was suspended for WdfPowerDeviceD3 (not D3Final) and is NOT retired:
+     *   * Warm S0ix (ASC START still set): keep existing DART/RTKit/Report live.
+     *   * Cold S4 (ASC START clear): reset runtime flags and re-run cold PMP boot.
+     */
+    if (PreviousState == WdfPowerDeviceD3 && ctx->Suspended &&
+        InterlockedCompareExchange(&g_ApplePmpRetired, 0, 0) == 0) {
+        ctx->Suspended = FALSE;
+        ascCtl = MmioRead32(&ctx->Asc, NTASI_ASC_CPU_CONTROL);
+        if ((ascCtl & NTASI_ASC_CPU_CONTROL_START) != 0u &&
+            ctx->Running && !ctx->Crashed) {
+            ServiceRtkitMessagesLocked(ctx, 32u);
+            apple_pmp_report_sample_telemetry(&ctx->Report);
+            PersistTelemetry(ctx);
+            PMP_LOG(DPFLTR_INFO_LEVEL,
+                    "D0Entry warm resume from D3: ASC live (ctl=0x%x) ready=%u\n",
+                    ascCtl, ctx->Ready ? 1u : 0u);
+            WdfWaitLockRelease(ctx->Lock);
+            if (ctx->Running && InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0)
+                WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(30));
+            return STATUS_SUCCESS;
+        }
+        if ((ascCtl & NTASI_ASC_CPU_CONTROL_START) == 0u) {
+            PMP_LOG(DPFLTR_INFO_LEVEL,
+                    "D0Entry cold resume from D3 (S4): ASC reset (ctl=0x%x), re-booting PMP\n",
+                    ascCtl);
+            ctx->Started = FALSE;
+            ctx->Running = FALSE;
+            ctx->Ready = FALSE;
+            ctx->Crashed = FALSE;
+            ctx->RetiredAtProbe = FALSE;
+            ctx->RtkitBootStatus = 0;
+            ctx->LastError = 0;
+            RtlZeroMemory(&ctx->Dart, sizeof(ctx->Dart));
+            RtlZeroMemory(&ctx->AscTransport, sizeof(ctx->AscTransport));
+            RtlZeroMemory(&ctx->Rtkit, sizeof(ctx->Rtkit));
+            RtlZeroMemory(&ctx->Proto, sizeof(ctx->Proto));
+        }
+    }
 
     /* Always parse PTD report metadata first (read-only until PMP is ready). */
     apple_pmp_report_init(&ctx->Report, &ptdOps, ctx->Profile, ctx->Handoff, ctx->HandoffCopy);
@@ -860,12 +980,18 @@ ApplePmpEvtD0Entry(
 
     /* 1. Two-pass atomic SRAM bootargs patching (PMPv2). */
     if (!ctx->Profile->pmp_v1) {
+        struct apple_pmp_bootargs_scratch *scratch =
+            ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*scratch), PMP_POOL_TAG);
+
         rc = apple_pmp_patch_bootargs(&sramIo,
                                       ctx->Sram.Length,
                                       ctx->Handoff,
                                       ctx->HandoffCopy,
                                       ctx->Profile->check_uuid,
+                                      scratch,
                                       &ctx->BootargsRes);
+        if (scratch != NULL)
+            ExFreePoolWithTag(scratch, PMP_POOL_TAG);
         if (rc != APPLE_PMP_BOOTARGS_OK) {
             ctx->LastError = rc;
             PMP_LOG(DPFLTR_ERROR_LEVEL, "SRAM bootargs patch failed rc=%d\n", rc);
@@ -931,7 +1057,7 @@ ApplePmpEvtD0Entry(
     StartPmpLocked(ctx);
     WdfWaitLockRelease(ctx->Lock);
 
-    if (ctx->Running)
+    if (ctx->Running && InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0)
         WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(30));
     return STATUS_SUCCESS;
 }
@@ -1053,17 +1179,35 @@ ApplePmpEvtD0Exit(
 {
     PAPPLE_PMP_DEVICE_CONTEXT ctx = ApplePmpGetContext(Device);
 
-    UNREFERENCED_PARAMETER(TargetState);
-
     InterlockedExchange(&ctx->Stopping, 1);
     WdfTimerStop(ctx->PollTimer, TRUE);
     WdfWorkItemFlush(ctx->PollWorkItem);
     WdfWaitLockAcquire(ctx->Lock, NULL);
-    if (ctx->Started) {
-        if (ctx->Running && ctx->Ready && !ctx->Crashed) {
-            apple_pmp_report_shutdown(&ctx->Report, &ctx->Proto);
+    if (TargetState == WdfPowerDeviceD3Final) {
+        if (ctx->Started) {
+            if (ctx->Running && ctx->Ready && !ctx->Crashed) {
+                apple_pmp_report_shutdown(&ctx->Report, &ctx->Proto);
+            }
+            /* D0Entry reopens status IOCTLs even on a retired device.
+             * Keep Started latched, but never service this transport again. */
+            ctx->Running = FALSE;
+            ctx->Ready = FALSE;
+            ctx->Suspended = FALSE;
+            InterlockedExchange(&g_ApplePmpRetired, 1);
         }
-        InterlockedExchange(&g_ApplePmpRetired, 1);
+    } else {
+        /* WdfPowerDeviceD3 (Modern Standby / S4): quiesce floor votes without
+         * permanently retiring PMP so D0Entry can resume warm or cold-reboot. */
+        if (ctx->Started && ctx->Running && !ctx->Crashed) {
+            if (ctx->Ready) {
+                if (WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate) {
+                    apple_pmp_report_shutdown(&ctx->Report, &ctx->Proto);
+                } else {
+                    apple_pmp_report_quiesce_floors(&ctx->Report);
+                }
+            }
+            ctx->Suspended = TRUE;
+        }
     }
     WdfWaitLockRelease(ctx->Lock);
     return STATUS_SUCCESS;
@@ -1077,7 +1221,8 @@ ApplePmpEvtPollTimer(
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
     PAPPLE_PMP_DEVICE_CONTEXT ctx = ApplePmpGetContext(device);
 
-    if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) != 0)
+    if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) != 0 ||
+        InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) != 0)
         return;
     WdfWorkItemEnqueue(ctx->PollWorkItem);
 }
@@ -1090,10 +1235,12 @@ ApplePmpEvtPollWorkItem(
     WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
     PAPPLE_PMP_DEVICE_CONTEXT ctx = ApplePmpGetContext(device);
 
-    if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) != 0)
+    if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) != 0 ||
+        InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) != 0)
         return;
     WdfWaitLockAcquire(ctx->Lock, NULL);
-    if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) != 0) {
+    if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) != 0 ||
+        InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) != 0) {
         WdfWaitLockRelease(ctx->Lock);
         return;
     }
@@ -1227,6 +1374,12 @@ ApplePmpEvtIoDeviceControl(
         if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) != 0) {
             WdfWaitLockRelease(ctx->Lock);
             status = STATUS_DEVICE_POWERED_OFF;
+            break;
+        }
+        /* The immediate governor tick can write PTD without RTKit. */
+        if (!ctx->Running || ctx->Crashed) {
+            WdfWaitLockRelease(ctx->Lock);
+            status = STATUS_DEVICE_NOT_READY;
             break;
         }
         apple_pmp_report_set_floor_override(&ctx->Report, in->Mode,
