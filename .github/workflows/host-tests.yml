@@ -42,6 +42,7 @@ jobs:
           drivers/AppleAgxWddm/tests/run-host-tests.sh --cc "$(command -v clang)"
           ASAN_OPTIONS=detect_leaks=0 drivers/AppleDisplay/tests/run-host-tests.sh
           drivers/AppleDcp/tests/run-host-tests.sh
+          drivers/AppleDpAudio/tests/run-host-tests.sh
           drivers/AppleAic/tests/run-host-tests.sh
           drivers/AppleNvme/tests/run-host-tests.sh
           drivers/AppleIsp/tests/run-host-tests.sh

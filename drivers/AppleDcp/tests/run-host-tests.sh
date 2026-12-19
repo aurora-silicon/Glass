@@ -90,6 +90,7 @@ build_and_run_transport_lifetime() {
 compiler=${CC:-cc}
 build_and_run "$compiler" dcpep AppleDcpDcpepCore.c AppleDcpDcpepCoreTests.c
 build_and_run "$compiler" dptx AppleDcpDptxCore.c AppleDcpDptxCoreTests.c
+build_and_run "$compiler" av-audio AppleDcpAvAudioCore.c AppleDcpAvAudioCoreTests.c
 build_and_run "$compiler" iboot AppleDcpIbootCore.c AppleDcpIbootCoreTests.c
 build_and_run "$compiler" iomfb AppleDcpIomfbCore.c AppleDcpIomfbCoreTests.c
 build_and_run "$compiler" iomfb-v27 AppleDcpIomfbV27Core.c AppleDcpIomfbV27CoreTests.c
@@ -105,6 +106,8 @@ if command -v clang >/dev/null 2>&1; then
         AppleDcpDcpepCoreTests.c -fsanitize=address,undefined
     build_and_run clang dptx-sanitize AppleDcpDptxCore.c \
         AppleDcpDptxCoreTests.c -fsanitize=address,undefined
+    build_and_run clang av-audio-sanitize AppleDcpAvAudioCore.c \
+        AppleDcpAvAudioCoreTests.c -fsanitize=address,undefined
     build_and_run clang iboot-sanitize AppleDcpIbootCore.c \
         AppleDcpIbootCoreTests.c -fsanitize=address,undefined
     build_and_run clang iomfb-sanitize AppleDcpIomfbCore.c \
