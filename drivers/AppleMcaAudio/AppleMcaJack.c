@@ -75,26 +75,58 @@ static NTSTATUS AppleMcaJackWriteScript(PNTASI_MCA_ADAPTER Adapter,
         return STATUS_CONTENT_BLOCKED;
     }
 
-    for (i = 0; i < count; i++) {
-        UCHAR value = writes[i].value;
-        NTSTATUS status;
+    {
+        BOOLEAN freeze_engaged = FALSE;
 
-        if (writes[i].mask != 0xFFu) {
-            UCHAR current = 0;
+        for (i = 0; i < count; i++) {
+            UCHAR value = writes[i].value;
+            NTSTATUS status;
 
-            status = AppleMcaI2cReadReg16(bus, NTASI_CS42L84_I2C_ADDRESS,
-                                          writes[i].reg, &current, 1u);
+            if (writes[i].mask != 0xFFu) {
+                UCHAR current = 0;
+
+                status = AppleMcaI2cReadReg16(bus, NTASI_CS42L84_I2C_ADDRESS,
+                                              writes[i].reg, &current, 1u);
+                if (!NT_SUCCESS(status)) {
+                    if (freeze_engaged) {
+                        UCHAR frz = 0;
+                        if (NT_SUCCESS(AppleMcaI2cReadReg16(bus, NTASI_CS42L84_I2C_ADDRESS,
+                                                            NTASI_CS42L84_REG_FRZ_CTL,
+                                                            &frz, 1u))) {
+                            (VOID)AppleMcaI2cWriteReg16(
+                                bus, NTASI_CS42L84_I2C_ADDRESS,
+                                NTASI_CS42L84_REG_FRZ_CTL,
+                                (UCHAR)(frz & ~NTASI_CS42L84_FRZ_CTL_ENGAGE));
+                        }
+                    }
+                    return status;
+                }
+                value = (UCHAR)((current & ~writes[i].mask) |
+                                (writes[i].value & writes[i].mask));
+            }
+
+            status = AppleMcaI2cWriteReg16(bus, NTASI_CS42L84_I2C_ADDRESS, writes[i].reg,
+                                           value);
             if (!NT_SUCCESS(status)) {
+                if (freeze_engaged) {
+                    UCHAR frz = 0;
+                    if (NT_SUCCESS(AppleMcaI2cReadReg16(bus, NTASI_CS42L84_I2C_ADDRESS,
+                                                        NTASI_CS42L84_REG_FRZ_CTL,
+                                                        &frz, 1u))) {
+                        (VOID)AppleMcaI2cWriteReg16(
+                            bus, NTASI_CS42L84_I2C_ADDRESS,
+                            NTASI_CS42L84_REG_FRZ_CTL,
+                            (UCHAR)(frz & ~NTASI_CS42L84_FRZ_CTL_ENGAGE));
+                    }
+                }
                 return status;
             }
-            value = (UCHAR)((current & ~writes[i].mask) |
-                            (writes[i].value & writes[i].mask));
-        }
-
-        status = AppleMcaI2cWriteReg16(bus, NTASI_CS42L84_I2C_ADDRESS, writes[i].reg,
-                                       value);
-        if (!NT_SUCCESS(status)) {
-            return status;
+            if (writes[i].reg == NTASI_CS42L84_REG_FRZ_CTL &&
+                (writes[i].mask & NTASI_CS42L84_FRZ_CTL_ENGAGE) != 0u) {
+                freeze_engaged = ((value & NTASI_CS42L84_FRZ_CTL_ENGAGE) != 0u)
+                                     ? TRUE
+                                     : FALSE;
+            }
         }
     }
 
@@ -495,7 +527,9 @@ NTSTATUS AppleMcaJackAcquireClockLocked(PNTASI_MCA_ADAPTER Adapter, ULONG Sample
         if (Adapter->JackClockRate != SampleRate) {
             return STATUS_DEVICE_BUSY;
         }
+        WdfSpinLockAcquire(Adapter->CaptureLock);
         Adapter->JackClockRefCount++;
+        WdfSpinLockRelease(Adapter->CaptureLock);
         return STATUS_SUCCESS;
     }
 
@@ -513,8 +547,11 @@ NTSTATUS AppleMcaJackAcquireClockLocked(PNTASI_MCA_ADAPTER Adapter, ULONG Sample
     AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_PORT_ENABLES,
                      NTASI_MCA_PORT_ENABLES_CLOCKS, NTASI_MCA_PORT_ENABLES_CLOCKS);
 
+    WdfSpinLockAcquire(Adapter->CaptureLock);
     Adapter->JackClockRefCount = 1u;
     Adapter->JackClockRate = SampleRate;
+    Adapter->JackClusterPowered = TRUE;
+    WdfSpinLockRelease(Adapter->CaptureLock);
     return STATUS_SUCCESS;
 }
 
@@ -522,12 +559,20 @@ VOID AppleMcaJackReleaseClockLocked(PNTASI_MCA_ADAPTER Adapter)
 {
     struct ntasi_cs42l84_write script[NTASI_CS42L84_MAX_SCRIPT];
     size_t count = 0;
+    BOOLEAN disable_cluster = FALSE;
 
-    if (Adapter->JackClockRefCount == 0u) {
-        return;
-    }
-    Adapter->JackClockRefCount--;
+    WdfSpinLockAcquire(Adapter->CaptureLock);
     if (Adapter->JackClockRefCount > 0u) {
+        Adapter->JackClockRefCount--;
+        if (Adapter->JackClockRefCount == 0u) {
+            Adapter->JackClusterPowered = FALSE;
+            Adapter->JackClockRate = 0u;
+            disable_cluster = TRUE;
+        }
+    }
+    WdfSpinLockRelease(Adapter->CaptureLock);
+
+    if (!disable_cluster) {
         return;
     }
 
@@ -538,7 +583,6 @@ VOID AppleMcaJackReleaseClockLocked(PNTASI_MCA_ADAPTER Adapter)
     }
 
     AppleMcaClusterDisableClocks(Adapter, NTASI_MCA_J414S_JACK_CLUSTER);
-    Adapter->JackClockRate = 0u;
 }
 
 /* ----------------------------------------------------- headphone control -- */
@@ -649,17 +693,15 @@ VOID AppleMcaJackStop(PNTASI_MCA_ADAPTER Adapter)
 {
     struct ntasi_cs42l84_write script[NTASI_CS42L84_MAX_SCRIPT];
     size_t count = 0;
+    BOOLEAN disable_cluster = FALSE;
 
     if (Adapter->JackLock != NULL) {
         WdfWaitLockAcquire(Adapter->JackLock, NULL);
     }
-    if (!Adapter->JackReady) {
-        if (Adapter->JackLock != NULL) {
-            WdfWaitLockRelease(Adapter->JackLock);
-        }
-        return;
-    }
 
+    /* Unconditionally stop active headphone/mic streams, drop cluster-2 clocks,
+     * and reset jack state even when an earlier I2C failure already cleared
+     * JackReady; only CS42L84 I2C scripts are gated on Adapter->JackReady. */
     AppleMcaJackStopHeadphonesLocked(Adapter);
     AppleMcaJackStopCaptureLocked(Adapter);
 
@@ -674,16 +716,27 @@ VOID AppleMcaJackStop(PNTASI_MCA_ADAPTER Adapter)
         }
     }
 
-    /* Hold the codec in reset again. */
-    (VOID)AppleMcaGpioSetOutputOn(Adapter, NTASI_MCA_RES_GPIO_NUB,
-                                  AppleMcaJackResetPin(Adapter), FALSE);
+    /* Hold the codec in reset again whenever this machine carries a CS42L84. */
+    if (!Adapter->IsT8103 && Adapter->CaptureResourcesPresent &&
+        Adapter->Mapped[NTASI_MCA_RES_GPIO_NUB] != NULL) {
+        (VOID)AppleMcaGpioSetOutputOn(Adapter, NTASI_MCA_RES_GPIO_NUB,
+                                      AppleMcaJackResetPin(Adapter), FALSE);
+    }
 
-    if (Adapter->JackClockRefCount > 0u) {
+    WdfSpinLockAcquire(Adapter->CaptureLock);
+    if (Adapter->JackClockRefCount > 0u || Adapter->JackClusterPowered) {
         Adapter->JackClockRefCount = 0u;
         Adapter->JackClockRate = 0u;
+        Adapter->JackClusterPowered = FALSE;
+        disable_cluster = TRUE;
+    }
+    WdfSpinLockRelease(Adapter->CaptureLock);
+    if (disable_cluster) {
         AppleMcaClusterDisableClocks(Adapter, NTASI_MCA_J414S_JACK_CLUSTER);
     }
     Adapter->HeadphoneClockHeld = FALSE;
+    Adapter->HeadphonePrepared = FALSE;
+    Adapter->HeadphoneUnmuted = FALSE;
 
     Adapter->JackReady = FALSE;
     Adapter->JackTipState = NTASI_CS42L84_UNPLUG;

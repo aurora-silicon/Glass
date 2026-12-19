@@ -480,6 +480,8 @@ static void test_headphone_scripts_and_auditor(void)
     check(ntasi_cs42l84_build_headphone_stop(script, NTASI_CS42L84_MAX_SCRIPT,
                                              &count) == NTASI_CS42L84_OK);
     check(ntasi_cs42l84_audit_script(script, count) == NTASI_CS42L84_OK);
+    w = find_write(script, count, NTASI_CS42L84_REG_FRZ_CTL);
+    check(w != NULL && w->mask == NTASI_CS42L84_FRZ_CTL_ENGAGE && w->value == 0u);
 
     memset(&p, 0, sizeof(p));
     p.sample_rate = 48000u;

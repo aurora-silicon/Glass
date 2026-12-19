@@ -366,11 +366,14 @@ static VOID AppleMcaHeadphoneStopLocked(PNTASI_MCA_ADAPTER Adapter)
     ren->MixBufferFrames = 0;
     WdfSpinLockRelease(Adapter->CaptureLock);
 
+    /* Clear Ren->Configured and release DART/carveout BEFORE lowering ps_mca2
+     * clocks so DISPATCH_LEVEL stream cleanup cannot race cluster-2 power-off. */
+    AppleMcaDmaReleaseRender(Adapter, ren);
+
     if (Adapter->HeadphoneClockHeld) {
         Adapter->HeadphoneClockHeld = FALSE;
         AppleMcaJackReleaseClockLocked(Adapter);
     }
-    AppleMcaDmaReleaseRender(Adapter, ren);
     if (stereo != NULL) {
         ExFreePoolWithTag(stereo, NTASI_MCA_POOL_TAG);
     }

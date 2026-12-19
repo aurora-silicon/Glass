@@ -706,6 +706,8 @@ int ntasi_cs42l84_build_headphone_stop(struct ntasi_cs42l84_write *out,
         return NTASI_CS42L84_ERR_ARGUMENT;
     }
 
+    /* Always release FRZ_CTL first in case an earlier volume script failed mid-transfer. */
+    EMIT(NTASI_CS42L84_REG_FRZ_CTL, NTASI_CS42L84_FRZ_CTL_ENGAGE, 0x00u);
     EMIT(NTASI_CS42L84_REG_DAC_CTL1, NTASI_CS42L84_DAC_CTL1_UNMUTE, 0x00u);
     EMIT(NTASI_CS42L84_REG_ASP_RX_EN, NTASI_CS42L84_ASP_RX_STEREO, 0x00u);
     EMIT(NTASI_CS42L84_REG_MSM_BLOCK_EN2, NTASI_CS42L84_MSM_BLOCK_EN2_DAC, 0x00u);

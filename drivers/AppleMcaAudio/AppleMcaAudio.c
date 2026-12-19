@@ -634,7 +634,9 @@ static VOID AppleMcaCaptureTimerFunc(WDFTIMER Timer)
     AppleMcaHeadphoneRefillLocked(adapter);
     AppleMcaJackDrainLocked(adapter);
     if (adapter->JackReady && adapter->JackPollWork != NULL &&
-        InterlockedCompareExchange(&adapter->DisplayOff, 0, 0) == 0 &&
+        (InterlockedCompareExchange(&adapter->DisplayOff, 0, 0) == 0 ||
+         adapter->HeadphoneRender.Running || adapter->HeadphonePrepared ||
+         adapter->Mic.Running) &&
         InterlockedCompareExchange(&adapter->CaptureStopping, 0, 0) == 0) {
         adapter->JackPollTicks++;
         if (adapter->JackPollTicks >= NTASI_MCA_JACK_POLL_TICKS) {
@@ -682,6 +684,7 @@ AppleMcaDisplayStateCallback(
                                 adapter->Render.Running ||
                                 adapter->AcxHeadphoneStreamRunning ||
                                 adapter->HeadphoneRender.Running ||
+                                adapter->HeadphonePrepared ||
                                 adapter->AcxStreamRunning ||
                                 adapter->Mic.Running ||
                                 adapter->Safety.output_active);
@@ -1858,6 +1861,12 @@ NTSTATUS AppleMcaEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = device;
     status = WdfSpinLockCreate(&attributes, &ctx->Adapter.CaptureLock);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = device;
+    status = WdfWaitLockCreate(&attributes, &ctx->Adapter.DmaResourceLock);
     if (!NT_SUCCESS(status))
         return status;
 

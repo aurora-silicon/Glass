@@ -546,11 +546,15 @@ NTSTATUS AppleMcaDmaStart(PNTASI_MCA_ADAPTER Adapter)
 
 VOID AppleMcaDmaStop(PNTASI_MCA_ADAPTER Adapter)
 {
+    if (Adapter->DmaResourceLock != NULL) {
+        WdfWaitLockAcquire(Adapter->DmaResourceLock, NULL);
+    }
+
     AppleMcaDartUninstall(Adapter);
     AppleMcaDmaFreeArena(Adapter);
 
     /*
-     * Forget both rings.  Their BufferVa points into the arena that has just
+     * Forget all rings.  Their BufferVa points into the arena that has just
      * been freed and their IOVAs into a domain that no longer exists; a stale
      * `Configured` would let a later start reuse either.
      */
@@ -561,6 +565,10 @@ VOID AppleMcaDmaStop(PNTASI_MCA_ADAPTER Adapter)
     RtlZeroMemory(Adapter->DartUsed, sizeof(Adapter->DartUsed));
     Adapter->AdmacRxCarveoutBitmap = 0;
     Adapter->AdmacTxCarveoutBitmap = 0;
+
+    if (Adapter->DmaResourceLock != NULL) {
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
+    }
 }
 
 NTSTATUS AppleMcaDmaSetupCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE Cap,
@@ -574,9 +582,10 @@ NTSTATUS AppleMcaDmaSetupCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE 
     uint64_t iova = 0;
     uint32_t carveout = 0;
     uint32_t sram_size;
+    NTSTATUS status;
 
-    if (!Adapter->DartInstalled || Adapter->DmaArena == NULL) {
-        return STATUS_DEVICE_NOT_READY;
+    if (Adapter->DmaResourceLock == NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
     }
     if (ntasi_mca_capture_validate(Desc) != NTASI_MCA_CAPTURE_OK) {
         return STATUS_INVALID_PARAMETER;
@@ -585,6 +594,12 @@ NTSTATUS AppleMcaDmaSetupCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE 
     frame_bytes = ntasi_mca_capture_frame_bytes(Desc);
     if (frame_bytes == 0u) {
         return STATUS_INVALID_PARAMETER;
+    }
+
+    WdfWaitLockAcquire(Adapter->DmaResourceLock, NULL);
+    if (!Adapter->DartInstalled || Adapter->DmaArena == NULL) {
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
+        return STATUS_DEVICE_NOT_READY;
     }
 
     /*
@@ -600,12 +615,23 @@ NTSTATUS AppleMcaDmaSetupCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE 
     mapped_bytes = AppleMcaAlignUp64((ULONG64)PeriodFrames * frame_bytes * Periods,
                                      NTASI_MCA_DART_PAGE_SIZE);
     if (offset + mapped_bytes > Adapter->DmaArenaLength) {
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
         return STATUS_BUFFER_TOO_SMALL;
     }
 
     if (ntasi_dart_runtime_map(&Adapter->Dart, Adapter->DmaArenaPhysical + offset,
                                mapped_bytes, &iova) != NTASI_DART_RUNTIME_OK) {
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
         return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    KeMemoryBarrier();
+    status = AppleMcaDartFlush(Adapter);
+    if (!NT_SUCCESS(status)) {
+        (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, mapped_bytes);
+        KeMemoryBarrier();
+        (VOID)AppleMcaDartFlush(Adapter);
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
+        return status;
     }
 
     RtlZeroMemory(&cfg, sizeof(cfg));
@@ -618,6 +644,9 @@ NTSTATUS AppleMcaDmaSetupCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE 
 
     if (ntasi_mca_ring_init(&Cap->Ring, &cfg) != NTASI_MCA_DMA_OK) {
         (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, mapped_bytes);
+        KeMemoryBarrier();
+        (VOID)AppleMcaDartFlush(Adapter);
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -627,6 +656,9 @@ NTSTATUS AppleMcaDmaSetupCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE 
     if (ntasi_admac_alloc_carveout(sram_size, &Adapter->AdmacRxCarveoutBitmap,
                                    &carveout) != NTASI_ADMAC_OK) {
         (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, mapped_bytes);
+        KeMemoryBarrier();
+        (VOID)AppleMcaDartFlush(Adapter);
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -645,6 +677,7 @@ NTSTATUS AppleMcaDmaSetupCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE 
     } else {
         Adapter->Telemetry.MicIova = iova;
     }
+    WdfWaitLockRelease(Adapter->DmaResourceLock);
     return STATUS_SUCCESS;
 }
 
@@ -813,7 +846,7 @@ VOID AppleMcaDmaStopCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE Cap)
     }
     ch = Cap->Desc->admac_channel;
 
-    if (clusters != NULL && (Cap != &Adapter->Mic || Adapter->JackClockRefCount > 0u)) {
+    if (clusters != NULL && (Cap != &Adapter->Mic || Adapter->JackClusterPowered)) {
         ntasi_mca_capture_serdes_disable(Cap->Desc, &disable);
         AppleMcaModify32(clusters, ntasi_mca_cluster_offset(Cap->Desc->cluster) +
                                        disable.offset,
@@ -942,8 +975,10 @@ NTSTATUS AppleMcaDmaSetupRender(PNTASI_MCA_ADAPTER Adapter,
     uint64_t iova = 0;
     uint32_t carveout = 0;
     uint32_t sram_size;
+    PVOID buffer_va;
+    NTSTATUS status;
 
-    if (Ren == NULL || !Adapter->DartInstalled || Adapter->DmaArena == NULL) {
+    if (Ren == NULL || Adapter->DmaResourceLock == NULL) {
         return STATUS_DEVICE_NOT_READY;
     }
     if (is_headphone) {
@@ -969,19 +1004,38 @@ NTSTATUS AppleMcaDmaSetupRender(PNTASI_MCA_ADAPTER Adapter,
         return STATUS_INVALID_PARAMETER;
     }
 
+    WdfWaitLockAcquire(Adapter->DmaResourceLock, NULL);
+    if (!Adapter->DartInstalled || Adapter->DmaArena == NULL) {
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
     offset = is_headphone ? AppleMcaArenaHeadphoneOffset(Adapter->SensePeriods)
                           : AppleMcaArenaRenderOffset(Adapter->SensePeriods);
     mapped_bytes = AppleMcaAlignUp64((ULONG64)PeriodFrames * frame_bytes * Periods,
                                      NTASI_MCA_DART_PAGE_SIZE);
     if (offset + mapped_bytes > Adapter->DmaArenaLength) {
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
         return STATUS_BUFFER_TOO_SMALL;
     }
 
     if (Adapter->IsT8103) {
         iova = NTASI_MCA_DMA_IOVA_BASE + (offset - NTASI_MCA_ARENA_TABLE_BYTES);
-    } else if (ntasi_dart_runtime_map(&Adapter->Dart, Adapter->DmaArenaPhysical + offset,
-                                      mapped_bytes, &iova) != NTASI_DART_RUNTIME_OK) {
-        return STATUS_INSUFFICIENT_RESOURCES;
+    } else {
+        if (ntasi_dart_runtime_map(&Adapter->Dart, Adapter->DmaArenaPhysical + offset,
+                                   mapped_bytes, &iova) != NTASI_DART_RUNTIME_OK) {
+            WdfWaitLockRelease(Adapter->DmaResourceLock);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        KeMemoryBarrier();
+        status = AppleMcaDartFlush(Adapter);
+        if (!NT_SUCCESS(status)) {
+            (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, mapped_bytes);
+            KeMemoryBarrier();
+            (VOID)AppleMcaDartFlush(Adapter);
+            WdfWaitLockRelease(Adapter->DmaResourceLock);
+            return status;
+        }
     }
 
     RtlZeroMemory(&cfg, sizeof(cfg));
@@ -993,8 +1047,12 @@ NTSTATUS AppleMcaDmaSetupRender(PNTASI_MCA_ADAPTER Adapter,
     cfg.frame_bytes = frame_bytes;
 
     if (ntasi_mca_ring_init(&Ren->Ring, &cfg) != NTASI_MCA_DMA_OK) {
-        if (!Adapter->IsT8103)
+        if (!Adapter->IsT8103) {
             (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, mapped_bytes);
+            KeMemoryBarrier();
+            (VOID)AppleMcaDartFlush(Adapter);
+        }
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -1003,13 +1061,26 @@ NTSTATUS AppleMcaDmaSetupRender(PNTASI_MCA_ADAPTER Adapter,
     sram_size = (uint32_t)Adapter->Telemetry.AdmacTxSramSize;
     if (ntasi_admac_alloc_carveout(sram_size, &Adapter->AdmacTxCarveoutBitmap,
                                    &carveout) != NTASI_ADMAC_OK) {
-        if (!Adapter->IsT8103)
+        if (!Adapter->IsT8103) {
             (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, mapped_bytes);
+            KeMemoryBarrier();
+            (VOID)AppleMcaDartFlush(Adapter);
+        }
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    buffer_va = (PUCHAR)Adapter->DmaArena + offset;
+    /*
+     * Zeroed, and it matters.  An underrun here does not glitch, it repeats
+     * whatever bytes are in the ring -- so the ring's resting content is
+     * silence and a late refill is inaudible rather than a buzz.
+     */
+    RtlZeroMemory(buffer_va, (ULONG)mapped_bytes);
+
+    WdfSpinLockAcquire(Adapter->CaptureLock);
     Ren->Desc = Desc;
-    Ren->BufferVa = (PUCHAR)Adapter->DmaArena + offset;
+    Ren->BufferVa = buffer_va;
     Ren->BufferIova = iova;
     Ren->BufferLength = (ULONG)mapped_bytes;
     Ren->Carveout = carveout;
@@ -1017,16 +1088,12 @@ NTSTATUS AppleMcaDmaSetupRender(PNTASI_MCA_ADAPTER Adapter,
     Ren->Configured = TRUE;
     Ren->Running = FALSE;
     Ren->PeriodsQueued = 0;
-    /*
-     * Zeroed, and it matters.  An underrun here does not glitch, it repeats
-     * whatever bytes are in the ring -- so the ring's resting content is
-     * silence and a late refill is inaudible rather than a buzz.
-     */
-    RtlZeroMemory(Ren->BufferVa, Ren->BufferLength);
+    WdfSpinLockRelease(Adapter->CaptureLock);
 
     if (!is_headphone) {
         Adapter->Telemetry.RenderIova = iova;
     }
+    WdfWaitLockRelease(Adapter->DmaResourceLock);
     return STATUS_SUCCESS;
 }
 
@@ -1438,7 +1505,7 @@ VOID AppleMcaDmaStopRenderStream(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_RENDER R
     ch = Ren->Desc->admac_channel;
     cl_off = ntasi_mca_cluster_offset(Ren->Desc->cluster);
 
-    if (clusters != NULL && (!is_headphone || Adapter->JackClockRefCount > 0u)) {
+    if (clusters != NULL && (!is_headphone || Adapter->JackClusterPowered)) {
         if (!is_headphone && Adapter->IsT8103) {
             WdfSpinLockAcquire(Adapter->HwLock);
             AppleMcaDmaDisconnectRenderPortT8103(Adapter);
@@ -1499,6 +1566,10 @@ VOID AppleMcaDmaReleaseRender(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_RENDER Ren)
         return;
     }
 
+    if (Adapter->DmaResourceLock != NULL) {
+        WdfWaitLockAcquire(Adapter->DmaResourceLock, NULL);
+    }
+
     WdfSpinLockAcquire(Adapter->CaptureLock);
     iova = Ren->BufferIova;
     length = Ren->BufferLength;
@@ -1513,12 +1584,19 @@ VOID AppleMcaDmaReleaseRender(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_RENDER Ren)
     WdfSpinLockRelease(Adapter->CaptureLock);
 
     if (length != 0u) {
-        if (!Adapter->IsT8103)
+        if (!Adapter->IsT8103 && Adapter->DartInstalled) {
             (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, length);
+            KeMemoryBarrier();
+            (VOID)AppleMcaDartFlush(Adapter);
+        }
         ntasi_admac_free_carveout(carveout, &Adapter->AdmacTxCarveoutBitmap);
     }
     if (!is_headphone) {
         Adapter->Telemetry.RenderIova = 0;
+    }
+
+    if (Adapter->DmaResourceLock != NULL) {
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
     }
 }
 
