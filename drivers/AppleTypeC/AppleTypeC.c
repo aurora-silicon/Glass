@@ -183,6 +183,7 @@ static void NotifyUsb4Quiesce(uint32_t PortIndex)
 #define ACE3_DS_USB3_CONN           (1u << 5)
 #define ACE3_DS_USB3_SPEED_GEN2     (1u << 6)
 #define ACE3_DS_DP_CONN             (1u << 8)
+#define ACE3_DS_HPD_LEVEL           (1u << 15)
 #define ACE3_DS_TBT_CONN            (1u << 16)
 #define ACE3_DS_USB4_CONN           (1u << 23)
 #define ACE3_DS_CABLE_SPEED_SHIFT   25u
@@ -1870,6 +1871,15 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
         BOOLEAN dpConn = plugPresent && ((dataStatus & ACE3_DS_DP_CONN) != 0u) &&
                          (Port->ActivePhyMode == APPLE_TYPEC_MODE_USB3 ||
                           Port->ActivePhyMode == APPLE_TYPEC_MODE_DP);
+        /* Count interruptions: an unplug and replug can fall between two reads of the
+         * display driver, and a PHY mode or orientation change also ends its link. */
+        if (Port->DpAuxOn &&
+            (!dpConn || Port->DpConnMode != Port->ActivePhyMode ||
+             Port->DpConnFlipped != Port->ActiveFlipped)) {
+            Port->DpConnGen++;
+        }
+        Port->DpConnMode = Port->ActivePhyMode;
+        Port->DpConnFlipped = Port->ActiveFlipped;
         if ((dpConn && !Port->DpAuxOn) || (!dpConn && Port->DpAuxOn)) {
             volatile uint8_t *xbar = PortDpxbarBase(Ctx->Profile, Port);
             WdfWaitLockAcquire(Ctx->DpLock, NULL);
@@ -2057,10 +2067,14 @@ VOID AppleTypeCEvtIoDeviceControl(
     }
     if (IoControlCode == IOCTL_APPLE_TYPEC_DP_GET_STATE) {
         APPLE_TYPEC_DP_STATE_REQUEST *in = NULL;
-        APPLE_TYPEC_DP_STATE_RESPONSE *out = NULL;
+        APPLE_TYPEC_DP_STATE_RESPONSE resp;
+        APPLE_TYPEC_DP_STATE_RESPONSE *out = &resp;
+        PVOID outBuf = NULL;
+        size_t outLen = 0;
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, NULL);
         if (NT_SUCCESS(status)) {
-            status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+            status = WdfRequestRetrieveOutputBuffer(
+                Request, APPLE_TYPEC_DP_STATE_RESPONSE_V1_SIZE, (PVOID *)&outBuf, &outLen);
         }
         if (NT_SUCCESS(status)) {
             if (in->PortIndex >= APPLE_TYPEC_MAX_PORTS || !ctx->Ports[in->PortIndex].Present) {
@@ -2069,7 +2083,11 @@ VOID AppleTypeCEvtIoDeviceControl(
                 PAPPLE_TYPEC_PORT_STATE port = &ctx->Ports[in->PortIndex];
                 RtlZeroMemory(out, sizeof(*out));
                 out->PortIndex    = port->PortIndex;
-                out->DpConn       = port->Snapshot.DpConn;
+                /* Usable only once the PHY is in a DP mode, which follows the plug event. */
+                out->DpConn       = (port->Snapshot.DpConn && port->DpAuxOn) ? 1u : 0u;
+                out->HpdValid     = 1u;
+                out->HpdLevel     = (out->DpConn && (port->LastAceDataStatus & ACE3_DS_HPD_LEVEL)) ? 1u : 0u;
+                out->ConnGen      = port->DpConnGen;
                 out->Flipped      = port->ActiveFlipped ? 1u : 0u;
                 out->AuxOn        = port->DpAuxOn ? 1u : 0u;
                 if (port->ActivePhyMode == APPLE_TYPEC_MODE_DP) {
@@ -2085,7 +2103,8 @@ VOID AppleTypeCEvtIoDeviceControl(
                 out->RegPclkStatus = port->DpRegPclkStatus;
                 out->RegAuxPwr     = port->DpRegAuxPwr;
                 out->RegAuxCtrl    = port->DpRegAuxCtrl;
-                bytesReturned = sizeof(*out);
+                bytesReturned = min(outLen, sizeof(resp));
+                RtlCopyMemory(outBuf, &resp, bytesReturned);
                 status = STATUS_SUCCESS;
             }
         }
