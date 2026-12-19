@@ -1828,6 +1828,12 @@ AppleCpuFreqIdentifyAcpiProcessor(
                        Name[pos + 3u] >= (uint16_t)'0' && Name[pos + 3u] <= (uint16_t)'9') {
                 uid = (uint32_t)(Name[pos + 2u] - (uint16_t)'0') * 10u +
                       (uint32_t)(Name[pos + 3u] - (uint16_t)'0');
+            } else if (AsciiUpper16(Name[pos]) == (uint16_t)'C' &&
+                       Name[pos + 1u] == (uint16_t)'0' &&
+                       Name[pos + 2u] >= (uint16_t)'0' && Name[pos + 2u] <= (uint16_t)'9' &&
+                       Name[pos + 3u] >= (uint16_t)'0' && Name[pos + 3u] <= (uint16_t)'9') {
+                uid = (uint32_t)(Name[pos + 2u] - (uint16_t)'0') * 10u +
+                      (uint32_t)(Name[pos + 3u] - (uint16_t)'0');
             } else {
                 return false;
             }
