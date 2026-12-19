@@ -58,6 +58,7 @@ typedef struct _MESA_J804_BACKEND {
     WCHAR                   XartDiskPath[48];
     ULONG                   XartGuardLevel;      /* Registry DWORD XartGuardLevel (1..2)  */
     BOOLEAN                 HwMapped;
+    BOOLEAN                 IsR3;
     BOOLEAN                 SepAttached;
     BOOLEAN                 XarmOolReady;
     BOOLEAN                 HasDeferredXarmQuery;

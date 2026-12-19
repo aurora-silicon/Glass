@@ -73,7 +73,8 @@ static void AppleMesaBioHostComplete(void *host, const mesa_bio_result_t *result
     int                     encoded;
 
     ctx->CaptureArmed = FALSE;
-    (void)WdfTimerStop(ctx->Timer, FALSE);
+    if (!ctx->PresenceArmed)
+        (void)WdfTimerStop(ctx->Timer, FALSE);
 
     /* Enrollment progress is driven by the verdict, not by the caller. */
     if (ctx->CapturePurpose == (ULONG)MESA_BIO_PURPOSE_ENROLL &&
@@ -485,7 +486,8 @@ AppleMesaBioEvtCaptureCanceled(
     if (ctx->Backend != NULL)
         (void)ctx->Backend->ops->cancel(ctx->Backend);
     ctx->CaptureArmed = FALSE;
-    (void)WdfTimerStop(ctx->Timer, FALSE);
+    if (!ctx->PresenceArmed)
+        (void)WdfTimerStop(ctx->Timer, FALSE);
     WdfWaitLockRelease(ctx->Lock);
 
     WdfRequestComplete(Request, STATUS_CANCELLED);

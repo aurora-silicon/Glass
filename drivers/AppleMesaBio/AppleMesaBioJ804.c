@@ -94,6 +94,7 @@
 #define MESA_J804_MBOX_TIMEOUT_MS       2000U
 #define MESA_J804_SBIO_TIMEOUT_MS       5000U
 #define MESA_J804_REBRINGUP_MS          20000U
+#define MESA_J804_IDLE_REFRESH_MS       45000U
 #define MESA_J804_LIFT_WAIT_MS          30000U
 #define MESA_J804_SENSOR_OFF_MS         10U
 #define MESA_J804_SENSOR_ON_MS          7U
@@ -977,7 +978,7 @@ MesaJ804SpiInit(PMESA_J804_BACKEND B)
     MesaJ804PmgrEnable(B, MESA_J804_ALIAS_PMGR_SPI_P);
     MesaJ804PmgrEnable(B, MESA_J804_ALIAS_PMGR_SPI2);
 
-    /* CS high (inactive), reset FIFOs, mode 2 (CPOL=1, CPHA=0), polled, 8-bit. */
+    /* CS high (inactive), reset FIFOs, mode 1 (R3) or mode 2 (V3), polled, 8-bit. */
     MesaJ804SpiWrite(B, APPLE_SPI_PIN, APPLE_SPI_PIN_CS);
     MesaJ804SpiMask(B, APPLE_SPI_SHIFTCFG, APPLE_SPI_SHIFTCFG_OVERRIDE_CS, 0U);
     MesaJ804SpiMask(B, APPLE_SPI_PINCFG, APPLE_SPI_PINCFG_CS_IDLE_VAL,
@@ -985,7 +986,7 @@ MesaJ804SpiInit(PMESA_J804_BACKEND B)
     MesaJ804SpiWrite(B, APPLE_SPI_CTRL,
                      APPLE_SPI_CTRL_RX_RESET | APPLE_SPI_CTRL_TX_RESET);
     MesaJ804SpiWrite(B, APPLE_SPI_CFG,
-                     APPLE_SPI_CFG_CPOL |
+                     (B->IsR3 ? APPLE_SPI_CFG_CPHA : APPLE_SPI_CFG_CPOL) |
                      APPLE_SPI_CFG_MODE_POLLED |
                      APPLE_SPI_CFG_WORD_8B |
                      APPLE_SPI_CFG_THRESH_8B);
@@ -2114,9 +2115,11 @@ MesaJ804AttachSep(PMESA_J804_BACKEND B)
     MesaJ804SleepMs(10U);
     (void)MesaJ804PumpMailbox(B, 64U);
 
-    /* 7. Initialize SBIO communication (T8152 nonce-session = word 6). */
+    /* 7. Initialize SBIO communication (nonce-session V3 sends word 6; R3 Variant5 skips it). */
     B->DiagSepStep = 10U;
-    {
+    if (B->IsR3) {
+        B->SbioReady = TRUE;
+    } else {
         uint8_t init_word[4];
         mesa_le32_write(init_word, MESA_SBIO_INIT_COMM_NONCE_V3);
         rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_INIT_COMM, init_word, sizeof(init_word),
@@ -2142,7 +2145,7 @@ MesaJ804AttachSep(PMESA_J804_BACKEND B)
 }
 
 static int
-MesaJ804BringupSensorOnce(PMESA_J804_BACKEND B)
+MesaJ804WakeAndPatchSensor(PMESA_J804_BACKEND B)
 {
     static const ULONG kWakeDelays[4] = { 0U, 3U, 10U, 50U };
     mesa_j804_sensor_status_t st;
@@ -2178,44 +2181,55 @@ MesaJ804BringupSensorOnce(PMESA_J804_BACKEND B)
         return MESA_BIO_EIO;
     }
 
-    /* PLATFORM_IDENTITY (0x48) + REGISTER_SENSOR (0x80) */
+    /* Sensor registration: V3 identifies + clears if held; R3 clears if held else registers id. */
     B->DiagSepStep = 21U;
-    rc = MesaJ804ReadPlatformSerial(B, platform_id);
-    if (rc != MESA_BIO_OK) {
-        MesaJ804LogMsg(B, "j804: SMBIOS platform serial unavailable");
-        B->SensorState = MESA_BIO_SENSOR_NOT_CALIBRATED;
-        return rc;
-    }
     held = B->SensorHeld;
-    rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_PLATFORM_IDENTITY,
-                            platform_id, sizeof(platform_id), NULL, 0U, NULL);
-    mesa_secure_zero(platform_id, sizeof(platform_id));
-    /* Held from submission on: a lost reply does not mean the enclave ignored it. */
-    B->SensorHeld = TRUE;
-    if (rc != MESA_BIO_OK)
-        return rc;
-
-    {
-        uint8_t id_le[2];
-        mesa_le16_write(id_le, ident);
-        rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_REGISTER_SENSOR,
-                                id_le, sizeof(id_le), NULL, 0U, NULL);
+    if (!B->IsR3) {
+        rc = MesaJ804ReadPlatformSerial(B, platform_id);
+        if (rc != MESA_BIO_OK) {
+            MesaJ804LogMsg(B, "j804: SMBIOS platform serial unavailable");
+            B->SensorState = MESA_BIO_SENSOR_NOT_CALIBRATED;
+            return rc;
+        }
+        rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_PLATFORM_IDENTITY,
+                                platform_id, sizeof(platform_id), NULL, 0U, NULL);
+        mesa_secure_zero(platform_id, sizeof(platform_id));
+        /* Held from submission on: a lost reply does not mean the enclave ignored it. */
+        B->SensorHeld = TRUE;
         if (rc != MESA_BIO_OK)
             return rc;
+
+        {
+            uint8_t id_le[2];
+            mesa_le16_write(id_le, ident);
+            rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_REGISTER_SENSOR,
+                                    id_le, sizeof(id_le), NULL, 0U, NULL);
+            if (rc != MESA_BIO_OK)
+                return rc;
+        }
+
+        if (held) {
+            rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_CLEAR_STATE, NULL, 0U, NULL, 0U, NULL);
+            if (rc != MESA_BIO_OK)
+                return rc;
+        }
+    } else {
+        if (held) {
+            rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_CLEAR_STATE, NULL, 0U, NULL, 0U, NULL);
+            if (rc != MESA_BIO_OK)
+                return rc;
+        } else {
+            uint8_t id_le[2];
+            mesa_le16_write(id_le, ident);
+            B->SensorHeld = TRUE;
+            rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_REGISTER_SENSOR,
+                                    id_le, sizeof(id_le), NULL, 0U, NULL);
+            if (rc != MESA_BIO_OK)
+                return rc;
+        }
     }
 
-    /*
-     * Re-registration (Linux registration::plan for a nonce-session sensor):
-     * once this driver has held the sensor, CLEAR_STATE the enclave's previous
-     * registration, or it refuses the new SESSION_SHARE with status 1.
-     */
-    if (held) {
-        rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_CLEAR_STATE, NULL, 0U, NULL, 0U, NULL);
-        if (rc != MESA_BIO_OK)
-            return rc;
-    }
-
-    /* Read SPI sensor serial (0x70) and session nonce (0x35). */
+    /* Read SPI sensor serial (0x70); V3 also reads session nonce (0x35). */
     B->DiagSepStep = 22U;
     rc = MesaJ804SensorDrainStale(B);
     if (rc != MESA_BIO_OK) return rc;
@@ -2226,14 +2240,16 @@ MesaJ804BringupSensorOnce(PMESA_J804_BACKEND B)
                                     serial, sizeof(serial));
     if (rc != MESA_BIO_OK) return rc;
 
-    rc = MesaJ804SensorDrainStale(B);
-    if (rc != MESA_BIO_OK) return rc;
-    rc = MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_get_nonce);
-    if (rc != MESA_BIO_OK) return rc;
-    rc = MesaJ804SensorReadFrameCrc(B, MESA_SENSOR_NONCE_REPLY_LEN,
-                                    MESA_SENSOR_REPLY_DATA_OFFSET,
-                                    nonce, sizeof(nonce));
-    if (rc != MESA_BIO_OK) return rc;
+    if (!B->IsR3) {
+        rc = MesaJ804SensorDrainStale(B);
+        if (rc != MESA_BIO_OK) return rc;
+        rc = MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_get_nonce);
+        if (rc != MESA_BIO_OK) return rc;
+        rc = MesaJ804SensorReadFrameCrc(B, MESA_SENSOR_NONCE_REPLY_LEN,
+                                        MESA_SENSOR_REPLY_DATA_OFFSET,
+                                        nonce, sizeof(nonce));
+        if (rc != MESA_BIO_OK) return rc;
+    }
 
     /* REGISTER_SERIAL (0x17); if 0x16 stale registration, CLEAR_STATE + re-register once. */
     B->DiagSepStep = 23U;
@@ -2246,37 +2262,40 @@ MesaJ804BringupSensorOnce(PMESA_J804_BACKEND B)
     }
     mesa_secure_zero(serial, sizeof(serial));
     if (rc != MESA_BIO_OK || (sbio_err & 0xFFFFU) != MESA_SBIO_STATUS_OK) {
-        mesa_secure_zero(nonce, sizeof(nonce));
+        if (!B->IsR3)
+            mesa_secure_zero(nonce, sizeof(nonce));
         return MESA_BIO_EIO;
     }
 
-    /* SENSOR_NONCE (0x81) */
-    rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_SENSOR_NONCE,
-                            nonce, sizeof(nonce), NULL, 0U, NULL);
-    mesa_secure_zero(nonce, sizeof(nonce));
-    if (rc != MESA_BIO_OK)
-        return rc;
-
-    /* SENSOR_ROOT_KEY (0x86) loaded at runtime from aurora-firmware\apple\msrk-<board>.bin */
-    B->DiagSepStep = 24U;
-    if (!B->SensorKeyLoaded) {
-        PVOID msrkBuf = NULL;
-        SIZE_T msrkLen = 0U;
-        WCHAR msrkPath[128];
-
-        if (!NT_SUCCESS(MesaJ804FwPath(B, L"msrk", msrkPath, RTL_NUMBER_OF(msrkPath))) ||
-            !NT_SUCCESS(MesaJ804LoadFirmwareFile(msrkPath, &msrkBuf, &msrkLen))) {
-            MesaJ804LogMsg(B, "j804: msrk-<board>.bin not found; sensor not calibrated");
-            B->SensorState = MESA_BIO_SENSOR_NOT_CALIBRATED;
-            return MESA_BIO_ENOENT;
-        }
-        rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_SENSOR_ROOT_KEY,
-                                (const uint8_t *)msrkBuf, (size_t)msrkLen, NULL, 0U, NULL);
-        mesa_secure_zero(msrkBuf, msrkLen);
-        ExFreePoolWithTag(msrkBuf, MESA_J804_POOL_TAG);
+    if (!B->IsR3) {
+        /* SENSOR_NONCE (0x81) */
+        rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_SENSOR_NONCE,
+                                nonce, sizeof(nonce), NULL, 0U, NULL);
+        mesa_secure_zero(nonce, sizeof(nonce));
         if (rc != MESA_BIO_OK)
             return rc;
-        B->SensorKeyLoaded = TRUE;
+
+        /* SENSOR_ROOT_KEY (0x86) loaded at runtime from aurora-firmware\apple\msrk-<board>.bin */
+        B->DiagSepStep = 24U;
+        if (!B->SensorKeyLoaded) {
+            PVOID msrkBuf = NULL;
+            SIZE_T msrkLen = 0U;
+            WCHAR msrkPath[128];
+
+            if (!NT_SUCCESS(MesaJ804FwPath(B, L"msrk", msrkPath, RTL_NUMBER_OF(msrkPath))) ||
+                !NT_SUCCESS(MesaJ804LoadFirmwareFile(msrkPath, &msrkBuf, &msrkLen))) {
+                MesaJ804LogMsg(B, "j804: msrk-<board>.bin not found; sensor not calibrated");
+                B->SensorState = MESA_BIO_SENSOR_NOT_CALIBRATED;
+                return MESA_BIO_ENOENT;
+            }
+            rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_SENSOR_ROOT_KEY,
+                                    (const uint8_t *)msrkBuf, (size_t)msrkLen, NULL, 0U, NULL);
+            mesa_secure_zero(msrkBuf, msrkLen);
+            ExFreePoolWithTag(msrkBuf, MESA_J804_POOL_TAG);
+            if (rc != MESA_BIO_OK)
+                return rc;
+            B->SensorKeyLoaded = TRUE;
+        }
     }
 
     /* SESSION_SHARE (0x15) -> SPI 0x72 -> SESSION_COMMIT (0x16) */
@@ -2286,9 +2305,14 @@ MesaJ804BringupSensorOnce(PMESA_J804_BACKEND B)
         mesa_le32_write(mode_le, MESA_SBIO_SESSION_MODE_V3);
         rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_SESSION_SHARE,
                                 mode_le, sizeof(mode_le),
-                                share, sizeof(share), &rx_len);
-        if (rc != MESA_BIO_OK || rx_len != sizeof(share))
+                                B->TransferBuf, B->TransferBufSize, &rx_len);
+        if (rc != MESA_BIO_OK || rx_len < sizeof(share)) {
+            if (rx_len > 0U)
+                mesa_secure_zero(B->TransferBuf, rx_len);
             return MESA_BIO_EIO;
+        }
+        RtlCopyMemory(share, B->TransferBuf, sizeof(share));
+        mesa_secure_zero(B->TransferBuf, rx_len);
 
         rc = MesaJ804SensorDrainStale(B);
         if (rc != MESA_BIO_OK) return rc;
@@ -2315,9 +2339,14 @@ MesaJ804BringupSensorOnce(PMESA_J804_BACKEND B)
     B->DiagSepStep = 26U;
     {
         rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_CHALLENGE, NULL, 0U,
-                                chal, sizeof(chal), &rx_len);
-        if (rc != MESA_BIO_OK || rx_len != sizeof(chal))
+                                B->TransferBuf, B->TransferBufSize, &rx_len);
+        if (rc != MESA_BIO_OK || rx_len < sizeof(chal)) {
+            if (rx_len > 0U)
+                mesa_secure_zero(B->TransferBuf, rx_len);
             return MESA_BIO_EIO;
+        }
+        RtlCopyMemory(chal, B->TransferBuf, sizeof(chal));
+        mesa_secure_zero(B->TransferBuf, rx_len);
 
         rc = MesaJ804SensorDrainStale(B);
         if (rc != MESA_BIO_OK) return rc;
@@ -2359,10 +2388,13 @@ MesaJ804BringupSensorOnce(PMESA_J804_BACKEND B)
 
         rc = MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_setup_patch);
         if (rc != MESA_BIO_OK) return rc;
-        MesaJ804SleepMs(5U);
-        /* Poll sensor status once after SETUP_PATCH_ENABLE so the bootloader
-         * finishes preparing its receive window before the patch transfer. */
-        (void)MesaJ804SensorGetStatus(B, &st);
+        for (i = 0U; i < 20U; i++) {
+            MesaJ804SleepMs(5U);
+            if (MesaJ804SensorGetStatus(B, &st) == MESA_BIO_OK &&
+                st.state == MESA_SENSOR_STATE_IDLE) {
+                break;
+            }
+        }
 
         rc = MesaJ804SpiXferTx(B, B->TransferBuf, rx_len);
         mesa_secure_zero(B->TransferBuf, rx_len);
@@ -2382,125 +2414,172 @@ MesaJ804BringupSensorOnce(PMESA_J804_BACKEND B)
         }
     }
 
+    return MESA_BIO_OK;
+}
+
+static int
+MesaJ804ApplySensorParams(PMESA_J804_BACKEND B)
+{
+    uint8_t zero4[4] = { 0U, 0U, 0U, 0U };
+    size_t cov_len = 0U, op_len = 0U, tr_len = 0U;
+    int rc;
+
     /* COVERAGE_PARAMS (0x5D), OPERATION_PARAMS (0x5C), TRANSPARENT_CHANNEL (0x6A) */
     B->DiagSepStep = 28U;
-    {
-        uint8_t zero4[4] = { 0U, 0U, 0U, 0U };
-        size_t cov_len = 0U, op_len = 0U, tr_len = 0U;
+    rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_COVERAGE_PARAMS, zero4, sizeof(zero4),
+                            B->TransferBuf, B->TransferBufSize, &cov_len);
+    if (rc != MESA_BIO_OK) return rc;
+    rc = MesaJ804SensorSendEncrypted(B, B->TransferBuf, cov_len,
+                                     MESA_SENSOR_GEOM_COVERAGE_DEC,
+                                     MESA_SENSOR_GEOM_COVERAGE_XFER);
+    mesa_secure_zero(B->TransferBuf, cov_len);
+    if (rc != MESA_BIO_OK) return rc;
 
-        rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_COVERAGE_PARAMS, zero4, sizeof(zero4),
-                                B->TransferBuf, B->TransferBufSize, &cov_len);
-        if (rc != MESA_BIO_OK) return rc;
-        rc = MesaJ804SensorSendEncrypted(B, B->TransferBuf, cov_len,
-                                         MESA_SENSOR_GEOM_COVERAGE_DEC,
-                                         MESA_SENSOR_GEOM_COVERAGE_XFER);
-        mesa_secure_zero(B->TransferBuf, cov_len);
-        if (rc != MESA_BIO_OK) return rc;
+    rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_OPERATION_PARAMS, zero4, sizeof(zero4),
+                            B->TransferBuf, B->TransferBufSize, &op_len);
+    if (rc != MESA_BIO_OK) return rc;
+    rc = MesaJ804SensorSendEncrypted(B, B->TransferBuf, op_len,
+                                     MESA_SENSOR_GEOM_OP_DEC,
+                                     MESA_SENSOR_GEOM_OP_XFER);
+    mesa_secure_zero(B->TransferBuf, op_len);
+    if (rc != MESA_BIO_OK) return rc;
 
-        rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_OPERATION_PARAMS, zero4, sizeof(zero4),
-                                B->TransferBuf, B->TransferBufSize, &op_len);
-        if (rc != MESA_BIO_OK) return rc;
-        rc = MesaJ804SensorSendEncrypted(B, B->TransferBuf, op_len,
-                                         MESA_SENSOR_GEOM_OP_DEC,
-                                         MESA_SENSOR_GEOM_OP_XFER);
-        mesa_secure_zero(B->TransferBuf, op_len);
-        if (rc != MESA_BIO_OK) return rc;
-
-        rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_TRANSPARENT_CHAN, NULL, 0U,
-                                B->TransferBuf, B->TransferBufSize, &tr_len);
-        if (rc != MESA_BIO_OK) return rc;
-        if (tr_len > 0U) {
-            if (tr_len <= MESA_SENSOR_GEOM_TRANSP_DEC - MESA_SENSOR_ENC_OVERHEAD) {
-                rc = MesaJ804SensorSendEncrypted(B, B->TransferBuf, tr_len,
-                                                 MESA_SENSOR_GEOM_TRANSP_DEC,
-                                                 MESA_SENSOR_GEOM_TRANSP_XFER);
-            } else if (tr_len <= MESA_SENSOR_GEOM_TRANSP_XFER - MESA_SENSOR_ENC_OVERHEAD) {
-                rc = MesaJ804SensorSendEncrypted(B, B->TransferBuf, tr_len,
-                                                 MESA_SENSOR_GEOM_TRANSP_XFER,
-                                                 MESA_SENSOR_GEOM_TRANSP_XFER);
-            } else if (tr_len == MESA_SENSOR_GEOM_TRANSP_XFER &&
-                       B->TransferBuf[0] == 0x80U) {
-                rc = MesaJ804SpiXferTx(B, B->TransferBuf, tr_len);
-            } else {
-                rc = MESA_BIO_EINVAL;
-            }
-            mesa_secure_zero(B->TransferBuf, tr_len);
-            if (rc != MESA_BIO_OK) return rc;
+    rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_TRANSPARENT_CHAN, NULL, 0U,
+                            B->TransferBuf, B->TransferBufSize, &tr_len);
+    if (rc != MESA_BIO_OK) return rc;
+    if (tr_len > 0U) {
+        if (tr_len <= MESA_SENSOR_GEOM_TRANSP_DEC - MESA_SENSOR_ENC_OVERHEAD) {
+            rc = MesaJ804SensorSendEncrypted(B, B->TransferBuf, tr_len,
+                                             MESA_SENSOR_GEOM_TRANSP_DEC,
+                                             MESA_SENSOR_GEOM_TRANSP_XFER);
+        } else if (tr_len <= MESA_SENSOR_GEOM_TRANSP_XFER - MESA_SENSOR_ENC_OVERHEAD) {
+            rc = MesaJ804SensorSendEncrypted(B, B->TransferBuf, tr_len,
+                                             MESA_SENSOR_GEOM_TRANSP_XFER,
+                                             MESA_SENSOR_GEOM_TRANSP_XFER);
+        } else if (tr_len == MESA_SENSOR_GEOM_TRANSP_XFER &&
+                   B->TransferBuf[0] == 0x80U) {
+            rc = MesaJ804SpiXferTx(B, B->TransferBuf, tr_len);
+        } else {
+            rc = MESA_BIO_EINVAL;
         }
+        mesa_secure_zero(B->TransferBuf, tr_len);
+        if (rc != MESA_BIO_OK) return rc;
     }
+
+    return MESA_BIO_OK;
+}
+
+static int
+MesaJ804CalibrateSensor(PMESA_J804_BACKEND B)
+{
+    static const uint32_t kModLens[2] = {
+        MESA_SENSOR_MODULE_REPLY_LEN0, MESA_SENSOR_MODULE_REPLY_LEN1
+    };
+    uint32_t found = 0U;
+    uint8_t mod_rx[MESA_SENSOR_MAX_REPLY_LEN];
+    size_t rx_len = 0U;
+    PVOID calBuf = NULL;
+    SIZE_T calLen = 0U;
+    uint8_t *payload = NULL;
+    WCHAR calPath[128];
+    int rc;
 
     /* MODULE_CHALLENGE (0x31) -> SPI 0x55 -> read 0x4B/0x4F -> MODULE_COMMIT (0x32) */
     B->DiagSepStep = 29U;
-    if (!B->Calibrated) {   /* Linux calibrate_sensor runs once; later bring-ups skip it */
-        static const uint32_t kModLens[2] = {
-            MESA_SENSOR_MODULE_REPLY_LEN0, MESA_SENSOR_MODULE_REPLY_LEN1
-        };
-        uint32_t found = 0U;
-        uint8_t mod_rx[MESA_SENSOR_MAX_REPLY_LEN];
+    rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_MODULE_CHALLENGE, NULL, 0U,
+                            B->TransferBuf, B->TransferBufSize, &rx_len);
+    if (rc != MESA_BIO_OK || rx_len == 0U)
+        return MESA_BIO_EIO;
 
-        rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_MODULE_CHALLENGE, NULL, 0U,
-                                B->TransferBuf, B->TransferBufSize, &rx_len);
-        if (rc != MESA_BIO_OK || rx_len == 0U)
-            return MESA_BIO_EIO;
+    (void)MesaJ804SensorDrainStale(B);
+    rc = MesaJ804SensorSendEncrypted(B, B->TransferBuf, rx_len,
+                                     MESA_SENSOR_GEOM_MODCHAL_DEC,
+                                     MESA_SENSOR_GEOM_MODCHAL_XFER);
+    mesa_secure_zero(B->TransferBuf, rx_len);
+    if (rc != MESA_BIO_OK) return rc;
 
-        (void)MesaJ804SensorDrainStale(B);
-        rc = MesaJ804SensorSendEncrypted(B, B->TransferBuf, rx_len,
-                                         MESA_SENSOR_GEOM_MODCHAL_DEC,
-                                         MESA_SENSOR_GEOM_MODCHAL_XFER);
-        mesa_secure_zero(B->TransferBuf, rx_len);
-        if (rc != MESA_BIO_OK) return rc;
+    rc = MesaJ804SensorPollReady(B, kModLens, 2U, &found);
+    if (rc != MESA_BIO_OK) return rc;
 
-        rc = MesaJ804SensorPollReady(B, kModLens, 2U, &found);
-        if (rc != MESA_BIO_OK) return rc;
-
-        RtlFillMemory(mod_rx, sizeof(mod_rx), 0xFFU);
-        rc = MesaJ804SensorReadReady(B, found, mod_rx, sizeof(mod_rx));
-        if (rc != MESA_BIO_OK || found <= MESA_SENSOR_MODULE_REPLY_ADJUST) {
-            mesa_secure_zero(mod_rx, sizeof(mod_rx));
-            return MESA_BIO_EIO;
-        }
-
-        rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_MODULE_COMMIT,
-                                mod_rx + MESA_SENSOR_REPLY_DATA_OFFSET,
-                                (size_t)(found - MESA_SENSOR_MODULE_REPLY_ADJUST),
-                                NULL, 0U, NULL);
+    RtlFillMemory(mod_rx, sizeof(mod_rx), 0xFFU);
+    rc = MesaJ804SensorReadReady(B, found, mod_rx, sizeof(mod_rx));
+    if (rc != MESA_BIO_OK || found <= MESA_SENSOR_MODULE_REPLY_ADJUST) {
         mesa_secure_zero(mod_rx, sizeof(mod_rx));
-        if (rc != MESA_BIO_OK) return rc;
+        return MESA_BIO_EIO;
     }
 
-    /* LOAD_CALIBRATION (0x5B, source=6) from aurora-firmware\apple\mesacal-<board>.bin */
-    B->DiagSepStep = 30U;
-    if (!B->Calibrated) {
-        PVOID calBuf = NULL;
-        SIZE_T calLen = 0U;
-        uint8_t *payload = NULL;
-        WCHAR calPath[128];
+    rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_MODULE_COMMIT,
+                            mod_rx + MESA_SENSOR_REPLY_DATA_OFFSET,
+                            (size_t)(found - MESA_SENSOR_MODULE_REPLY_ADJUST),
+                            NULL, 0U, NULL);
+    mesa_secure_zero(mod_rx, sizeof(mod_rx));
+    if (rc != MESA_BIO_OK) return rc;
 
-        if (!NT_SUCCESS(MesaJ804FwPath(B, L"mesacal", calPath, RTL_NUMBER_OF(calPath))) ||
-            !NT_SUCCESS(MesaJ804LoadFirmwareFile(calPath, &calBuf, &calLen))) {
-            MesaJ804LogMsg(B, "j804: mesacal-<board>.bin not found; sensor not calibrated");
-            B->SensorState = MESA_BIO_SENSOR_NOT_CALIBRATED;
-            return MESA_BIO_ENOENT;
-        }
-        payload = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
-                                             calLen + 4U, MESA_J804_POOL_TAG);
-        if (payload == NULL) {
-            mesa_secure_zero(calBuf, calLen);
-            ExFreePoolWithTag(calBuf, MESA_J804_POOL_TAG);
-            return MESA_BIO_EIO;
-        }
-        mesa_le32_write(payload, MESA_SBIO_CALIB_SOURCE_V3);
-        RtlCopyMemory(payload + 4U, calBuf, calLen);
+    /* LOAD_CALIBRATION (0x5B, source=3 on R3 / 6 on V3) from aurora-firmware\apple\mesacal-<board>.bin */
+    B->DiagSepStep = 30U;
+    if (!NT_SUCCESS(MesaJ804FwPath(B, L"mesacal", calPath, RTL_NUMBER_OF(calPath))) ||
+        !NT_SUCCESS(MesaJ804LoadFirmwareFile(calPath, &calBuf, &calLen))) {
+        MesaJ804LogMsg(B, "j804: mesacal-<board>.bin not found; sensor not calibrated");
+        B->SensorState = MESA_BIO_SENSOR_NOT_CALIBRATED;
+        return MESA_BIO_ENOENT;
+    }
+    payload = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                         calLen + 4U, MESA_J804_POOL_TAG);
+    if (payload == NULL) {
         mesa_secure_zero(calBuf, calLen);
         ExFreePoolWithTag(calBuf, MESA_J804_POOL_TAG);
+        return MESA_BIO_EIO;
+    }
+    mesa_le32_write(payload, B->IsR3 ? MESA_SBIO_CALIB_SOURCE_R3 : MESA_SBIO_CALIB_SOURCE_V3);
+    RtlCopyMemory(payload + 4U, calBuf, calLen);
+    mesa_secure_zero(calBuf, calLen);
+    ExFreePoolWithTag(calBuf, MESA_J804_POOL_TAG);
 
-        rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_LOAD_CALIBRATION,
-                                payload, (size_t)(calLen + 4U), NULL, 0U, NULL);
-        mesa_secure_zero(payload, calLen + 4U);
-        ExFreePoolWithTag(payload, MESA_J804_POOL_TAG);
+    rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_LOAD_CALIBRATION,
+                            payload, (size_t)(calLen + 4U), NULL, 0U, NULL);
+    mesa_secure_zero(payload, calLen + 4U);
+    ExFreePoolWithTag(payload, MESA_J804_POOL_TAG);
+    if (rc != MESA_BIO_OK)
+        return rc;
+
+    (void)MesaJ804SbioCallOk(B, MESA_SBIO_OP_DIAGNOSTICS, NULL, 0U, NULL, 0U, NULL);
+    B->Calibrated = TRUE;
+    return MESA_BIO_OK;
+}
+
+static int
+MesaJ804BringupSensorOnce(PMESA_J804_BACKEND B)
+{
+    int rc;
+
+    rc = MesaJ804WakeAndPatchSensor(B);
+    if (rc != MESA_BIO_OK)
+        return rc;
+
+    if (!B->IsR3) {
+        /* V3 (nonce-session): apply encrypted params before first-time calibration. */
+        rc = MesaJ804ApplySensorParams(B);
         if (rc != MESA_BIO_OK)
             return rc;
-        B->Calibrated = TRUE;
+        if (!B->Calibrated) {
+            rc = MesaJ804CalibrateSensor(B);
+            if (rc != MESA_BIO_OK)
+                return rc;
+        }
+    } else {
+        /* R3 (!nonce-session, Linux bring_sensor_online): calibrate first, then re-wake
+         * and apply encrypted params. */
+        if (!B->Calibrated) {
+            rc = MesaJ804CalibrateSensor(B);
+            if (rc != MESA_BIO_OK)
+                return rc;
+            rc = MesaJ804WakeAndPatchSensor(B);
+            if (rc != MESA_BIO_OK)
+                return rc;
+        }
+        rc = MesaJ804ApplySensorParams(B);
+        if (rc != MESA_BIO_OK)
+            return rc;
     }
 
     /* DIAGNOSTICS (0x63), COMPLETE_INIT (0x01, {1,1}), UPDATE_DEVICE_LIST (0x7B), MATCH_POLICY (0x1F) */
@@ -2520,16 +2599,16 @@ MesaJ804BringupSensorOnce(PMESA_J804_BACKEND B)
     B->SensorReady = TRUE;
     B->SensorState = MESA_BIO_SENSOR_READY;
     B->LastBringupMs = MesaJ804NowMs();
-    MesaJ804LogMsg(B, "j804: Mesa V3 sensor calibrated and ready");
+    MesaJ804LogMsg(B, B->IsR3 ? "j804: Mesa R3 sensor calibrated and ready"
+                              : "j804: Mesa V3 sensor calibrated and ready");
     return MESA_BIO_OK;
 }
 
 /*
  * The enclave keeps a sensor registration across this device's restarts and driver updates
  * within one boot, while SensorHeld lives in the device instance. A new instance then skips
- * CLEAR_STATE and the enclave refuses SESSION_SHARE (step 25; seen on J813 after
- * pnputil /restart-device). The first REGISTER_SENSOR sets SensorHeld, so a second bring-up
- * clears the earlier registration first, as Linux registration::plan does for a held sensor.
+ * CLEAR_STATE and the enclave refuses REGISTER_SERIAL/SESSION_SHARE (step 23/25). The first
+ * registration sets SensorHeld, so a second bring-up clears the earlier registration first.
  */
 static int
 MesaJ804BringupSensor(PMESA_J804_BACKEND B)
@@ -2537,9 +2616,10 @@ MesaJ804BringupSensor(PMESA_J804_BACKEND B)
     BOOLEAN heldBefore = B->SensorHeld;
     int rc = MesaJ804BringupSensorOnce(B);
 
-    if (rc != MESA_BIO_OK && !heldBefore && B->SensorHeld && B->DiagSepStep == 25U) {
-        MesaJ804LogMsg(B, "j804: SESSION_SHARE refused after a fresh registration; clearing the "
-                          "enclave's earlier registration and bringing the sensor up again");
+    if (rc != MESA_BIO_OK && !heldBefore && B->SensorHeld &&
+        (B->DiagSepStep == 23U || B->DiagSepStep == 25U)) {
+        MesaJ804LogMsg(B, "j804: sensor registration refused after a fresh registration; clearing "
+                          "the enclave's earlier registration and bringing the sensor up again");
         rc = MesaJ804BringupSensorOnce(B);
     }
     return rc;
@@ -3089,18 +3169,30 @@ static int J804BeginCapture(void *Self, mesa_bio_purpose_t Purpose,
      * Linux brings the sensor online again (register, session, patch) before
      * every enrolment and every new match prompt: an idle sensor loses its
      * patch and session within a minute, and the enclave then cannot assess
-     * its frames.
+     * its frames. Also re-bringup immediately if the sensor dropped to
+     * NEEDS_PATCH (e.g. after sleep or an unexpected reset).
      */
-    if ((Purpose == MESA_BIO_PURPOSE_ENROLL && !B->EnrolSessionOpen) ||
-        (Purpose != MESA_BIO_PURPOSE_ENROLL &&
-         MesaJ804NowMs() - B->LastBringupMs > MESA_J804_REBRINGUP_MS)) {
-        B->DiagRebringups++;
-        rc = MesaJ804BringupSensor(B);
-        if (rc != MESA_BIO_OK) {
-            MesaJ804CapNote(B, 115U, rc);
-            return rc;
+    {
+        BOOLEAN needsBringup = FALSE;
+        if (Purpose == MESA_BIO_PURPOSE_ENROLL && !B->EnrolSessionOpen) {
+            needsBringup = TRUE;
+        } else if (Purpose != MESA_BIO_PURPOSE_ENROLL) {
+            mesa_j804_sensor_status_t st;
+            if (MesaJ804NowMs() - B->LastBringupMs > MESA_J804_REBRINGUP_MS ||
+                MesaJ804SensorGetStatus(B, &st) != MESA_BIO_OK ||
+                st.state == MESA_SENSOR_STATE_NEEDS_PATCH) {
+                needsBringup = TRUE;
+            }
         }
-        B->AwaitLift = FALSE;   /* power-cycled: no pending lift (Linux forget_finger_lift) */
+        if (needsBringup) {
+            B->DiagRebringups++;
+            rc = MesaJ804BringupSensor(B);
+            if (rc != MESA_BIO_OK) {
+                MesaJ804CapNote(B, 115U, rc);
+                return rc;
+            }
+            B->AwaitLift = FALSE;   /* power-cycled: no pending lift (Linux forget_finger_lift) */
+        }
     }
 
     /*
@@ -3240,7 +3332,30 @@ static int J804BeginCapture(void *Self, mesa_bio_purpose_t Purpose,
         B->StartPending = TRUE;
         MesaJ804CapNote(B, 135U, 0);
     } else {
+        mesa_j804_sensor_status_t st;
         B->StartPending = FALSE;
+        /*
+         * Match Linux idle_and_settle: a sensor still in STATE_ARMED takes
+         * START_CAPTURE as a cancel and drops to IDLE for the whole wait.
+         */
+        if (MesaJ804SensorGetStatus(B, &st) == MESA_BIO_OK &&
+            st.state != MESA_SENSOR_STATE_IDLE &&
+            st.state != MESA_SENSOR_STATE_NEEDS_PATCH) {
+            uint32_t avail = 0U;
+            ULONG i;
+            if (mesa_j804_sensor_status_get_available(&st, &avail) &&
+                avail > 0U && avail <= B->TransferBufSize) {
+                (void)MesaJ804SensorReadReady(B, avail, B->TransferBuf, B->TransferBufSize);
+                mesa_secure_zero(B->TransferBuf, avail);
+            }
+            (void)MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_idle);
+            for (i = 0U; i < 40U; i++) {
+                MesaJ804SleepMs(5U);
+                if (MesaJ804SensorGetStatus(B, &st) == MESA_BIO_OK &&
+                    st.state == MESA_SENSOR_STATE_IDLE)
+                    break;
+            }
+        }
         rc = MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_start_capture);
         if (rc != MESA_BIO_OK) {
             MesaJ804CapNote(B, 130U, rc);
@@ -3275,7 +3390,9 @@ static int J804Cancel(void *Self)
         (void)MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_idle);
     if (B->SbioReady)
         (void)MesaJ804SbioCallOk(B, MESA_SBIO_OP_MATCH_CANCEL, NULL, 0U, NULL, 0U, NULL);
+    B->MatchOpen = FALSE;
     MesaJ804CloseAcm(B);
+    MesaJ804CapNote(B, 145U, 0);
     return MESA_BIO_OK;
 }
 
@@ -3283,26 +3400,6 @@ static int J804Indicator(void *Self, int On)
 {
     UNREFERENCED_PARAMETER(Self);
     UNREFERENCED_PARAMETER(On);
-    return MESA_BIO_OK;
-}
-
-static int J804SetPresence(void *Self, int Enable)
-{
-    PMESA_J804_BACKEND B = (PMESA_J804_BACKEND)Self;
-
-    if (!B->SensorReady)
-        return MESA_BIO_ENOENT;
-
-    B->PresenceArmed = Enable ? TRUE : FALSE;
-    B->LastFingerOn  = FALSE;
-
-    if (B->PresenceArmed) {
-        if (B->base.host != NULL && B->base.host->arm_timer != NULL)
-            (void)B->base.host->arm_timer(B->base.host_ctx, MESA_J804_POLL_TICK_MS);
-    } else if (!B->CaptureArmed) {
-        if (B->base.host != NULL && B->base.host->cancel_timer != NULL)
-            B->base.host->cancel_timer(B->base.host_ctx);
-    }
     return MESA_BIO_OK;
 }
 
@@ -3414,6 +3511,59 @@ static int J804ListSlots(void *Self, uint8_t Faction, uint8_t *Out, size_t *Coun
     return MESA_BIO_OK;
 }
 
+static int
+MesaJ804IdleAndStartCapture(PMESA_J804_BACKEND B)
+{
+    mesa_j804_sensor_status_t st;
+    ULONG i;
+
+    if (MesaJ804SensorGetStatus(B, &st) == MESA_BIO_OK &&
+        st.state != MESA_SENSOR_STATE_IDLE) {
+        (void)MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_idle);
+        for (i = 0U; i < 40U; i++) {
+            MesaJ804SleepMs(5U);
+            if (MesaJ804SensorGetStatus(B, &st) == MESA_BIO_OK &&
+                st.state == MESA_SENSOR_STATE_IDLE)
+                break;
+        }
+    }
+    return MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_start_capture);
+}
+
+static int
+MesaJ804RefreshActiveMatch(PMESA_J804_BACKEND B)
+{
+    int rc;
+
+    if (B->CapturePurpose == MESA_BIO_PURPOSE_ENROLL)
+        return MESA_BIO_EIO;
+
+    if (B->MatchOpen)
+        (void)MesaJ804SbioCallOk(B, MESA_SBIO_OP_MATCH_CANCEL, NULL, 0U, NULL, 0U, NULL);
+
+    B->DiagRebringups++;
+    rc = MesaJ804BringupSensor(B);
+    if (rc != MESA_BIO_OK) {
+        B->MatchOpen = FALSE;
+        return rc;
+    }
+    B->AwaitLift = FALSE;
+
+    if (B->MatchOpen) {
+        size_t rx_len = 0U;
+        uint32_t dev_cnt = 0U;
+        rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_OP_DEV_LIST, NULL, 0U,
+                                B->TransferBuf, B->TransferBufSize, &rx_len);
+        if (rc != MESA_BIO_OK ||
+            mesa_j804_sbio_parse_op_device_count(B->TransferBuf, rx_len, &dev_cnt) != MESA_BIO_OK ||
+            dev_cnt == 0U) {
+            B->MatchOpen = FALSE;
+            return MESA_BIO_EIO;
+        }
+    }
+    return MesaJ804IdleAndStartCapture(B);
+}
+
 static VOID J804Tick(void *Self)
 {
     PMESA_J804_BACKEND B = (PMESA_J804_BACKEND)Self;
@@ -3425,7 +3575,14 @@ static VOID J804Tick(void *Self)
     (void)MesaJ804PumpMailbox(B, 32U);
 
     if (B->CaptureArmed) {
-        if (MesaJ804NowMs() >= B->CaptureDeadlineMs) {
+        /*
+         * Only time out enrolment captures; lock-screen / UAC match prompts can
+         * sit idle indefinitely waiting for the user to touch the sensor, and a
+         * spurious WINBIO_E_BAD_CAPTURE every 30 s causes Windows Hello to give
+         * up and fall back to PIN.
+         */
+        if (B->CapturePurpose == MESA_BIO_PURPOSE_ENROLL &&
+            MesaJ804NowMs() >= B->CaptureDeadlineMs) {
             mesa_bio_result_t timeout_res;
             RtlZeroMemory(&timeout_res, sizeof(timeout_res));
             timeout_res.verdict       = MESA_BIO_VERDICT_RETRY;
@@ -3442,19 +3599,22 @@ static VOID J804Tick(void *Self)
              * detector is clear (or give up and idle it), then arm the capture.
              */
             BOOLEAN lifted = FALSE;
+            BOOLEAN needsPatch = FALSE;
             if (MesaJ804SensorGetStatus(B, &st) == MESA_BIO_OK) {
                 uint32_t avail = 0U;
                 B->DiagCapLastStatus = (uint32_t)st.state << 24;
-                if (mesa_j804_sensor_status_get_available(&st, &avail) && avail > 0U &&
-                    avail <= B->TransferBufSize) {
+                if (st.state == MESA_SENSOR_STATE_NEEDS_PATCH) {
+                    needsPatch = TRUE;
+                    lifted = TRUE;
+                } else if (mesa_j804_sensor_status_get_available(&st, &avail) && avail > 0U &&
+                           avail <= B->TransferBufSize) {
                     if (MesaJ804SensorReadReady(B, avail, B->TransferBuf, B->TransferBufSize) == MESA_BIO_OK)
                         B->DiagLiftDropped++;
                     mesa_secure_zero(B->TransferBuf, avail);
                 } else {
-                    lifted = (st.state == MESA_SENSOR_STATE_NEEDS_PATCH) ||
-                             ((st.state == MESA_SENSOR_STATE_IDLE ||
-                               st.state == MESA_SENSOR_STATE_ARMED) &&
-                              !mesa_j804_sensor_status_finger_present(&st));
+                    lifted = (st.state == MESA_SENSOR_STATE_IDLE ||
+                              st.state == MESA_SENSOR_STATE_ARMED) &&
+                             !mesa_j804_sensor_status_finger_present(&st);
                 }
             }
             if (!lifted && MesaJ804NowMs() >= B->LiftDeadlineMs) {
@@ -3463,13 +3623,29 @@ static VOID J804Tick(void *Self)
                 lifted = TRUE;
             }
             if (lifted) {
+                int armRc;
                 B->AwaitLift    = FALSE;
                 B->StartPending = FALSE;
-                if (MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_start_capture) == MESA_BIO_OK) {
+                if (needsPatch) {
+                    armRc = MesaJ804RefreshActiveMatch(B);
+                } else {
+                    armRc = MesaJ804IdleAndStartCapture(B);
+                }
+                if (armRc == MESA_BIO_OK) {
                     B->CaptureDeadlineMs = MesaJ804NowMs() + MESA_J804_CAPTURE_TIMEOUT_MS;
                     MesaJ804CapNote(B, 140U, 0);
                 } else {
-                    MesaJ804CapNote(B, 130U, MESA_BIO_EIO);
+                    MesaJ804CapNote(B, 130U, armRc);
+                    {
+                        mesa_bio_result_t err_res;
+                        RtlZeroMemory(&err_res, sizeof(err_res));
+                        err_res.verdict       = MESA_BIO_VERDICT_RETRY;
+                        err_res.faction       = B->CaptureFaction;
+                        err_res.slot          = MESA_BIO_SLOT_NONE;
+                        err_res.reject_detail = MESA_BIO_REJECT_POOR_QUALITY;
+                        err_res.sequence      = ++B->ResultSequence;
+                        MesaJ804CompleteCapture(B, &err_res);
+                    }
                 }
             }
         } else {
@@ -3480,19 +3656,33 @@ static VOID J804Tick(void *Self)
                 B->DiagCapLastStatus = ((uint32_t)st.state << 24) | (drdy ? 0x800000U : 0U);
                 if (mesa_j804_sensor_status_get_available(&st, &avail) && avail > 0U) {
                     MesaJ804ProcessCapturedFrame(B, avail);
-                } else if (drdy && st.state == MESA_SENSOR_STATE_NEEDS_PATCH) {
-                    B->SensorReady = FALSE;
-                    B->SensorState = MESA_BIO_SENSOR_FAILURE;
+                } else if (st.state == MESA_SENSOR_STATE_NEEDS_PATCH) {
+                    /* Sensor reset/slept mid-capture: silently bring it back up instead
+                     * of permanently marking SensorReady = FALSE for the rest of the boot. */
+                    if (MesaJ804RefreshActiveMatch(B) == MESA_BIO_OK) {
+                        MesaJ804CapNote(B, 141U, 0);
+                    } else {
+                        mesa_bio_result_t err_res;
+                        RtlZeroMemory(&err_res, sizeof(err_res));
+                        err_res.verdict       = MESA_BIO_VERDICT_RETRY;
+                        err_res.faction       = B->CaptureFaction;
+                        err_res.slot          = MESA_BIO_SLOT_NONE;
+                        err_res.reject_detail = MESA_BIO_REJECT_POOR_QUALITY;
+                        err_res.sequence      = ++B->ResultSequence;
+                        B->DiagCapStep = 142U;
+                        MesaJ804CompleteCapture(B, &err_res);
+                    }
+                } else if (B->CapturePurpose != MESA_BIO_PURPOSE_ENROLL &&
+                           !mesa_j804_sensor_status_finger_present(&st) &&
+                           (MesaJ804NowMs() - B->LastBringupMs) >= MESA_J804_IDLE_REFRESH_MS) {
+                    /* Refresh the sensor session before its ~60 s idle timeout while a
+                     * lock-screen capture waits for a finger. */
+                    if (MesaJ804RefreshActiveMatch(B) == MESA_BIO_OK)
+                        MesaJ804CapNote(B, 143U, 0);
+                } else if (st.state == MESA_SENSOR_STATE_IDLE) {
+                    /* Re-arm if the sensor unexpectedly dropped back to IDLE while armed. */
+                    (void)MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_start_capture);
                 }
-            }
-        }
-    } else if (B->PresenceArmed) {
-        if (MesaJ804SensorGetStatus(B, &st) == MESA_BIO_OK) {
-            BOOLEAN on = mesa_j804_sensor_status_finger_present(&st) ? TRUE : FALSE;
-            if (on != B->LastFingerOn) {
-                B->LastFingerOn = on;
-                if (B->base.host != NULL && B->base.host->presence != NULL)
-                    B->base.host->presence(B->base.host_ctx, on ? 1 : 0);
             }
         }
     }
@@ -3512,7 +3702,7 @@ static const mesa_bio_backend_ops_t g_J804Ops = {
     J804BeginCapture,
     J804Cancel,
     J804Indicator,
-    J804SetPresence,
+    NULL,           /* no idle finger-detect (BM_OP_FINGER_DETECT_MODE); do not advertise WAKE */
     J804CommitSlot,
     J804DeleteSlot,
     J804DeleteAll,
@@ -3608,6 +3798,7 @@ MesaJ804ProbeAndMap(
         mesa_secure_zero(&Backend->Handoff, sizeof(Backend->Handoff));
         return STATUS_NOT_FOUND;
     }
+    Backend->IsR3 = ((Backend->Handoff.flags & MESA_J804_FLAG_SENSOR_R3) != 0U) ? TRUE : FALSE;
 
     /* Native xART write window, when EL2 published one (Windows owns the SSD). */
     Backend->XartWindowValid = FALSE;

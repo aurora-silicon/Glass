@@ -34,6 +34,7 @@ extern "C" {
 #define MESA_J804_FLAG_XART_FOUND       (1U << 4)
 #define MESA_J804_FLAG_XART_WRITE_OK    (1U << 5)
 #define MESA_J804_FLAG_XART_NATIVE_WINDOW (1U << 6)
+#define MESA_J804_FLAG_SENSOR_R3        (1U << 7)
 
 /*
  * Native xART write window (aura hv_sep_j804.c, struct j804_mesa_xart_window): published at
@@ -67,6 +68,7 @@ extern "C" {
 #define MESA_J804_DEFAULT_SPI_CLK_HZ    24000000U
 #define MESA_J804_SENSOR_SPI_HZ         8000000U
 #define MESA_J804_SENSOR_CS_NS          20U
+#define MESA_J804_SENSOR_ID_R3          0x3352U
 #define MESA_J804_SENSOR_ID_V3          0x3356U
 
 typedef struct mesa_j804_handoff {
@@ -330,6 +332,7 @@ typedef struct mesa_j804_xarm_reply {
 #define MESA_SBIO_OP_SENSOR_ROOT_KEY    0x86U
 
 #define MESA_SBIO_INIT_COMM_NONCE_V3    6U
+#define MESA_SBIO_CALIB_SOURCE_R3       3U
 #define MESA_SBIO_CALIB_SOURCE_V3       6U
 #define MESA_SBIO_SESSION_MODE_V3       1U
 #define MESA_SBIO_PATCH_SUBTYPE_V3      2U
