@@ -48,9 +48,16 @@ static void LinkAdd(CEN_BT_HCI *Hci, uint16_t Handle, const uint8_t *Address) {
     link->Used = 1; link->Handle = (uint16_t)(Handle & 0xfff);
     for (i = 0; i < 6; ++i) link->Address[i] = Address[i];
 }
+static void ScoDown(CEN_BT_HCI *Hci) {
+    CEN_BT_SCO_LINK *s = &Hci->Sco;
+    if (!s->Up) return;
+    s->Up = 0; s->LinkType = s->AirMode = 0; s->Handle = s->RxLength = s->TxLength = 0;
+    s->Generation++;
+}
 void CenBtHciReset(CEN_BT_HCI *Hci)
 {
     unsigned i;
+    ScoDown(Hci);
     Hci->CreatePending = 0; Hci->SyncWire = Hci->SyncStandard = 0;
     for (i = 0; i < CEN_BT_LINKS; ++i) Hci->Links[i].Used = 0;
     for (i = 0; i < sizeof(Hci->LinkType); ++i) Hci->LinkType[i] = 0;
@@ -176,6 +183,7 @@ void CenBtNormalizeEvent(CEN_BT_HCI *Hci, uint8_t *P, size_t Length)
         handle = (uint16_t)(Get16(P + 3) & 0xfff);
         Hci->LinkType[handle] = 0;
         { CEN_BT_LINK *link = LinkByHandle(Hci, handle); if (link) link->Used = 0; }
+        if (Hci->Sco.Up && Hci->Sco.Handle == handle) ScoDown(Hci);
         break;
     case 0x0e: /* Command Complete */
         if (Length >= 6) NormalizeReply(Hci, P, Length);
@@ -190,7 +198,16 @@ void CenBtNormalizeEvent(CEN_BT_HCI *Hci, uint8_t *P, size_t Length)
         }
         break;
     case 0x2c: /* Synchronous Connection Complete */
-        if (Length == 19 && Hci->Hrb && P[11] >= 0xf0) P[11] = 2;
+        if (Length != 19) break;
+        if (Hci->Hrb && P[11] >= 0xf0) P[11] = 2;
+        /* A new link replaces the one tracked: the stack sets up one at a time. */
+        if (!P[2] && (P[11] == 0 || P[11] == 2)) {
+            ScoDown(Hci);
+            Hci->Sco.Up = 1; Hci->Sco.Handle = (uint16_t)(Get16(P + 3) & 0xfff);
+            Hci->Sco.LinkType = P[11]; Hci->Sco.AirMode = P[18];
+            Hci->Sco.RxLength = Get16(P + 14); Hci->Sco.TxLength = Get16(P + 16);
+            Hci->Sco.Generation++; Hci->ScoLinks++;
+        }
         break;
     case 0x3e: /* LE connection complete, its two later forms */
         if (Length >= 6 && (P[2] == 0x01 || P[2] == 0x0a || P[2] == 0x29) && !P[3])
@@ -211,6 +228,63 @@ size_t CenBtAclLength(const uint8_t *Packet, size_t Wire)
     if (Wire < 4) return 0;
     length = 4u + (size_t)Get16(Packet + 2);
     return length <= Wire ? length : 0;
+}
+/* As for ACL, records the firmware appends are not part of the packet. */
+size_t CenBtScoLength(const uint8_t *Packet, size_t Wire)
+{
+    size_t length;
+    if (Wire < 3) return 0;
+    length = 3u + (size_t)Packet[2];
+    return length <= Wire ? length : 0;
+}
+int CenBtScoCurrent(const CEN_BT_HCI *Hci, const uint8_t *Packet, size_t Length)
+{
+    return Length >= 3 && Hci->Sco.Up && (Get16(Packet) & 0xfff) == Hci->Sco.Handle;
+}
+int CenBtScoSendable(const CEN_BT_HCI *Hci, const uint8_t *Packet, size_t Length)
+{
+    return Length >= 3 && Length == 3u + (size_t)Packet[2] && !(Get16(Packet) & 0xf000) &&
+        CenBtScoCurrent(Hci, Packet, Length);
+}
+void CenBtScoClear(CEN_BT_SCO_QUEUE *Q) { Q->Read = Q->Write = 0; }
+uint32_t CenBtScoCount(const CEN_BT_SCO_QUEUE *Q)
+{
+    return (Q->Write + CEN_BT_SCO_SLOTS - Q->Read) % CEN_BT_SCO_SLOTS;
+}
+int CenBtScoPush(CEN_BT_SCO_QUEUE *Q, const uint8_t *Packet, size_t Length, int Overwrite)
+{
+    uint32_t next = (Q->Write + 1) % CEN_BT_SCO_SLOTS;
+    size_t i;
+    if (!Length || Length > CEN_BT_SCO_MAX || Q->Read >= CEN_BT_SCO_SLOTS || Q->Write >= CEN_BT_SCO_SLOTS)
+        return 0;
+    if (next == Q->Read) {
+        if (!Overwrite) return 0;
+        Q->Read = (Q->Read + 1) % CEN_BT_SCO_SLOTS; Q->Overwritten++;
+    }
+    for (i = 0; i < Length; ++i) Q->Bytes[Q->Write][i] = Packet[i];
+    Q->Length[Q->Write] = (uint16_t)Length;
+    Q->Write = next;
+    return 1;
+}
+size_t CenBtScoPeek(const CEN_BT_SCO_QUEUE *Q, const uint8_t **Packet)
+{
+    if (Q->Read == Q->Write || Q->Read >= CEN_BT_SCO_SLOTS) return 0;
+    *Packet = Q->Bytes[Q->Read];
+    return Q->Length[Q->Read];
+}
+void CenBtScoPop(CEN_BT_SCO_QUEUE *Q)
+{
+    if (Q->Read != Q->Write && Q->Read < CEN_BT_SCO_SLOTS) Q->Read = (Q->Read + 1) % CEN_BT_SCO_SLOTS;
+}
+size_t CenBtScoDrain(CEN_BT_SCO_QUEUE *Q, uint8_t *Out, size_t Capacity)
+{
+    size_t used = 0, length, i;
+    const uint8_t *packet;
+    while ((length = CenBtScoPeek(Q, &packet)) != 0 && length <= Capacity - used) {
+        for (i = 0; i < length; ++i) Out[used + i] = packet[i];
+        used += length; CenBtScoPop(Q);
+    }
+    return used;
 }
 /* Port of AppleBcmBtFixupLeExtAdvReportPhy (working M2 Windows transport),
  * also requested by Linux btcentauri's HCI_QUIRK_FIXUP_LE_EXT_ADV_REPORT_PHY.
