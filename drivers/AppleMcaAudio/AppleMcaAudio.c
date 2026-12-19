@@ -600,10 +600,23 @@ static VOID AppleMcaReadAdmacIdentity(PNTASI_MCA_ADAPTER Adapter)
  * AppleMcaSpeakerSafety, which takes HwLock.  Nothing that holds HwLock reaches
  * back into the capture path, so the order CaptureLock -> HwLock is total.
  */
+static VOID AppleMcaJackPollWorkFunc(WDFWORKITEM WorkItem)
+{
+    WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
+    PNTASI_MCA_ADAPTER adapter = AppleMcaAdapterFromDevice(device);
+
+    if (adapter == NULL || InterlockedCompareExchange(&adapter->CaptureStopping, 0, 0) != 0) {
+        return;
+    }
+
+    AppleMcaJackPoll(adapter);
+}
+
 static VOID AppleMcaCaptureTimerFunc(WDFTIMER Timer)
 {
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
     PNTASI_MCA_ADAPTER adapter = AppleMcaAdapterFromDevice(device);
+    BOOLEAN enqueueJackPoll = FALSE;
 
     if (adapter == NULL) {
         return;
@@ -618,8 +631,24 @@ static VOID AppleMcaCaptureTimerFunc(WDFTIMER Timer)
      * would authorise a period against a verdict computed a tick ago.
      */
     AppleMcaRenderRefillLocked(adapter);
+    AppleMcaHeadphoneRefillLocked(adapter);
     AppleMcaJackDrainLocked(adapter);
+    if (adapter->JackReady && adapter->JackPollWork != NULL &&
+        (InterlockedCompareExchange(&adapter->DisplayOff, 0, 0) == 0 ||
+         adapter->HeadphoneRender.Running || adapter->HeadphonePrepared ||
+         adapter->Mic.Running) &&
+        InterlockedCompareExchange(&adapter->CaptureStopping, 0, 0) == 0) {
+        adapter->JackPollTicks++;
+        if (adapter->JackPollTicks >= NTASI_MCA_JACK_POLL_TICKS) {
+            adapter->JackPollTicks = 0;
+            enqueueJackPoll = TRUE;
+        }
+    }
     WdfSpinLockRelease(adapter->CaptureLock);
+
+    if (enqueueJackPoll) {
+        WdfWorkItemEnqueue(adapter->JackPollWork);
+    }
 }
 
 /* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
@@ -653,6 +682,11 @@ AppleMcaDisplayStateCallback(
         WdfSpinLockAcquire(adapter->HwLock);
         audioActive = (BOOLEAN)(adapter->AcxRenderStreamRunning ||
                                 adapter->Render.Running ||
+                                adapter->AcxHeadphoneStreamRunning ||
+                                adapter->HeadphoneRender.Running ||
+                                adapter->HeadphonePrepared ||
+                                adapter->AcxStreamRunning ||
+                                adapter->Mic.Running ||
                                 adapter->Safety.output_active);
         WdfSpinLockRelease(adapter->HwLock);
         if (!audioActive) {
@@ -689,7 +723,9 @@ static NTSTATUS AppleMcaStartCaptureTimer(PNTASI_MCA_ADAPTER Adapter)
     InterlockedExchange(&Adapter->CaptureStopping, 0);
     if (Adapter->CaptureTimer != NULL) {
         if (InterlockedCompareExchange(&Adapter->DisplayOff, 0, 0) == 0 ||
-            Adapter->AcxRenderStreamRunning || Adapter->Render.Running) {
+            Adapter->AcxRenderStreamRunning || Adapter->Render.Running ||
+            Adapter->AcxHeadphoneStreamRunning || Adapter->HeadphoneRender.Running ||
+            Adapter->AcxStreamRunning || Adapter->Mic.Running) {
             (VOID)WdfTimerStart(Adapter->CaptureTimer,
                                 WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_CAPTURE_TIMER_MS));
         }
@@ -711,7 +747,9 @@ static NTSTATUS AppleMcaStartCaptureTimer(PNTASI_MCA_ADAPTER Adapter)
     }
 
     if (InterlockedCompareExchange(&Adapter->DisplayOff, 0, 0) == 0 ||
-        Adapter->AcxRenderStreamRunning || Adapter->Render.Running) {
+        Adapter->AcxRenderStreamRunning || Adapter->Render.Running ||
+        Adapter->AcxHeadphoneStreamRunning || Adapter->HeadphoneRender.Running ||
+        Adapter->AcxStreamRunning || Adapter->Mic.Running) {
         (VOID)WdfTimerStart(Adapter->CaptureTimer,
                             WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_CAPTURE_TIMER_MS));
     }
@@ -753,9 +791,15 @@ static VOID AppleMcaStartCapture(PNTASI_MCA_ADAPTER Adapter)
 
     /* Circuits are device-scoped and survive a power transition; only the
      * streams and the hardware behind them are torn down and rebuilt.  Guarded
-     * so a resume does not publish a second microphone. */
+     * so a resume does not publish duplicate endpoints. */
     if (Adapter->JackReady && Adapter->AcxCircuit == NULL) {
         (VOID)AppleMcaAcxCreateCaptureCircuit(Adapter);
+    }
+    if (AppleMcaHeadphoneRouteSafe(Adapter) && Adapter->AcxHeadphoneCircuit == NULL) {
+        (VOID)AppleMcaAcxCreateHeadphoneCircuit(Adapter);
+    }
+    if (Adapter->JackReady) {
+        AppleMcaAcxNotifyJackState(Adapter);
     }
 
     /*
@@ -793,8 +837,12 @@ static VOID AppleMcaStopCapture(PNTASI_MCA_ADAPTER Adapter)
     if (Adapter->CaptureTimer != NULL) {
         (VOID)WdfTimerStop(Adapter->CaptureTimer, TRUE);
     }
+    if (Adapter->JackPollWork != NULL) {
+        WdfWorkItemFlush(Adapter->JackPollWork);
+    }
     /* Render first: it is the only thing here that can be driving anything,
      * and the sense capture it depends on is stopped immediately below. */
+    AppleMcaHeadphoneStop(Adapter);
     AppleMcaRenderStop(Adapter);
     AppleMcaJackStop(Adapter);
     AppleMcaSenseStop(Adapter);
@@ -1815,6 +1863,30 @@ NTSTATUS AppleMcaEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     status = WdfSpinLockCreate(&attributes, &ctx->Adapter.CaptureLock);
     if (!NT_SUCCESS(status))
         return status;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = device;
+    status = WdfWaitLockCreate(&attributes, &ctx->Adapter.DmaResourceLock);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = device;
+    status = WdfWaitLockCreate(&attributes, &ctx->Adapter.JackLock);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    {
+        WDF_WORKITEM_CONFIG workConfig;
+
+        WDF_WORKITEM_CONFIG_INIT(&workConfig, AppleMcaJackPollWorkFunc);
+        workConfig.AutomaticSerialization = FALSE;
+        WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+        attributes.ParentObject = device;
+        status = WdfWorkItemCreate(&workConfig, &attributes, &ctx->Adapter.JackPollWork);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
 
     status = AppleMcaAcxInitializeDevice(&ctx->Adapter);
     if (!NT_SUCCESS(status))

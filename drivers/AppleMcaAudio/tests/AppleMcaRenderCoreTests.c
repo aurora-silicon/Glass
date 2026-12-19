@@ -527,7 +527,7 @@ static void test_output_authorisation_still_shipped_closed(void)
 /* ----------------------------------------------------- packet arbitration -- */
 
 #define VERDICT(cur, count, eos, pkt, flags) \
-    ntasi_mca_render_packet_verdict((cur), (count), (eos), (pkt), (flags))
+    ntasi_mca_render_packet_verdict((cur), (count), (eos), (pkt), (flags), (cur) != 0u)
 
 static void test_packet_preroll(void)
 {
@@ -728,6 +728,61 @@ static void test_slot_levels_argument_checks(void)
     CHECK(peak[0] == 0u && energy[0] == 0u, "and it clears the outputs");
 }
 
+static void test_headphone_token_isolation(void)
+{
+    struct ntasi_mca_render_auth hp_auth;
+    struct ntasi_mca_render_auth spk_auth;
+    struct ntasi_spksafe_supervisor sup;
+    ntasi_mca_render_write plan[NTASI_MCA_RENDER_MAX_PLAN];
+    ntasi_mca_render_write connect;
+    uint64_t now;
+    size_t count = 0;
+
+    CHECK(ntasi_mca_render_validate(&ntasi_mca_headphone_render) == NTASI_MCA_RENDER_OK,
+          "headphone descriptor validates");
+    CHECK(ntasi_mca_render_authorise_headphones(false, &hp_auth) ==
+              NTASI_MCA_RENDER_ERR_UNAUTHORISED,
+          "unready headphone route mints nothing");
+    CHECK(ntasi_mca_render_authorise_headphones(true, &hp_auth) == NTASI_MCA_RENDER_OK,
+          "ready headphone route mints headphone token");
+
+    /* Headphone token builds headphone plans (including IB_IF BCLK_POL clear)
+     * and MUST be refused by every speaker builder. */
+    CHECK(ntasi_mca_render_build_serdes_plan(hp_auth, &ntasi_mca_headphone_render,
+                                             plan, NTASI_MCA_RENDER_MAX_PLAN,
+                                             &count) == NTASI_MCA_RENDER_OK,
+          "headphone token builds headphone SERDES plan");
+    CHECK(count > 0u && (plan[0].mask & NTASI_MCA_SERDES_CONF_BCLK_POL) != 0u &&
+              (plan[0].value & NTASI_MCA_SERDES_CONF_BCLK_POL) == 0u,
+          "headphone SERDES plan clears BCLK_POL for IB_IF");
+    CHECK(ntasi_mca_render_build_port_connect(hp_auth, &ntasi_mca_headphone_render,
+                                              &connect) == NTASI_MCA_RENDER_OK,
+          "headphone token builds headphone port connect");
+    CHECK(ntasi_mca_render_build_serdes_plan(hp_auth, &ntasi_mca_j414s_render,
+                                             plan, NTASI_MCA_RENDER_MAX_PLAN,
+                                             &count) == NTASI_MCA_RENDER_ERR_UNAUTHORISED,
+          "headphone token cannot drive speakers");
+    CHECK(ntasi_mca_render_build_port_connect(hp_auth, &ntasi_mca_j414s_render,
+                                              &connect) == NTASI_MCA_RENDER_ERR_UNAUTHORISED,
+          "headphone token cannot connect speaker pins");
+
+    /* Conversely, a speaker token cannot drive headphones. */
+    now = make_permitting_supervisor(&sup);
+    CHECK(ntasi_mca_render_authorise(&sup, now, &spk_auth) == NTASI_MCA_RENDER_OK,
+          "permitting supervisor mints speaker token");
+    CHECK(ntasi_mca_render_build_port_connect(spk_auth, &ntasi_mca_headphone_render,
+                                              &connect) == NTASI_MCA_RENDER_ERR_UNAUTHORISED,
+          "speaker token cannot connect headphone pins");
+
+    /* Current packet equality with current_started=false is accepted even at cur > 0. */
+    CHECK(ntasi_mca_render_packet_verdict(5u, 8u, false, 5u, 0u, false) ==
+              NTASI_MCA_RENDER_PACKET_OK,
+          "unstarted packet equality is accepted");
+    CHECK(ntasi_mca_render_packet_verdict(5u, 8u, false, 5u, 0u, true) ==
+              NTASI_MCA_RENDER_PACKET_LATE,
+          "started packet equality is late");
+}
+
 int main(void)
 {
     test_descriptor_and_topology();
@@ -749,6 +804,7 @@ int main(void)
     test_packet_flags_and_arguments();
     test_slot_levels();
     test_slot_levels_argument_checks();
+    test_headphone_token_isolation();
 
     if (g_failures != 0) {
         printf("apple-mca-render: %d failure(s)\n", g_failures);
