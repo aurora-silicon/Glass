@@ -72,6 +72,8 @@
 #define DISPEXT_EP_AV_AUDIO_V27     0x2bu
 #define DISPEXT_EP_REMOTE_ALLOC     0x2du
 
+#define DISPEXT_MAX_AUX_AFK         8u
+
 #define DISPEXT_DART_PAGE_SIZE      0x4000u
 #define DISPEXT_OOL_BUF_SIZE        0x4000u
 /* The sink's audio formats come in one 32 KiB reply. */
@@ -180,6 +182,15 @@ typedef struct _DISPEXT_CONTEXT {
     uint32_t DptxRxCount;
     uint64_t FirstDptxHdr;
     uint64_t FirstCtrlHdr;
+
+    /* The other services of the firmware: opened, and their calls refused */
+    struct {
+        struct asi_dcp_afk_transport Afk;
+        uint8_t  Endpoint;
+        uint16_t Seq;
+    } AuxAfk[DISPEXT_MAX_AUX_AFK];
+    uint32_t AuxAfkCount;
+    uint16_t SysSeq;
 
     /* EP 0x23 iBoot AFKV2 state */
     BOOLEAN  IbootAnnounced;
@@ -806,7 +817,8 @@ static void DispExtRtkitCrashed(
     Ctx->AvAudioAnnounced = FALSE;
     Ctx->AvAudioNeedsNotifyUnplug = TRUE;
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-               "AppleDisplayExt: port %u: dcpext firmware crashed\n", Ctx->PortIndex);
+               "AppleDisplayExt: port %u: dcpext%u firmware crashed\n",
+               Ctx->PortIndex, Ctx->SlotIndex);
 }
 
 static int DispExtAfkAllocPages(
@@ -961,6 +973,55 @@ static VOID DispExtAfkV2SendOpen(
     if (Len > 0) {
         (void)asi_dcp_afk_transport_tx(Afk, 0u, 0u, Buf, (uint32_t)Len);
     }
+}
+
+/* Reject unsupported firmware->AP AFKv2 peer commands with kIOReturnUnsupported
+ * so firmware service threads never deadlock waiting for a reply. */
+static BOOLEAN DispExtAfkV2RejectCmd(
+    struct asi_dcp_afk_transport *Afk,
+    uint16_t *SeqPtr,
+    const DISPEXT_AFKV2_FRAME *Frame)
+{
+    uint8_t RejPay[DISPEXT_AFKV2_CMD_SIZE + DISPEXT_AFKV2_OOB_SIZE];
+    uint8_t RejBuf[DISPEXT_AFKV2_HDR_SIZE + sizeof(RejPay)];
+    uint8_t Flags;
+    uint8_t CmdId;
+    size_t PayLen;
+    size_t RejLen;
+
+    if (Frame->Category != DISPEXT_AFKV2_CAT_COMMAND ||
+        Frame->Iface == 0u ||
+        Frame->Payload == NULL ||
+        Frame->PayloadSize < DISPEXT_AFKV2_CMD_SIZE) {
+        return FALSE;
+    }
+    Flags = Frame->Payload[0];
+    CmdId = Frame->Payload[1];
+    if ((Flags & ~1u) != 0u) {
+        return FALSE;
+    }
+    if ((Flags & 1u) != 0u &&
+        Frame->PayloadSize < DISPEXT_AFKV2_CMD_SIZE + DISPEXT_AFKV2_OOB_SIZE) {
+        return FALSE;
+    }
+    RtlZeroMemory(RejPay, sizeof(RejPay));
+    RejPay[0] = Flags;
+    RejPay[1] = CmdId;
+    DispExtPut32(RejPay + 4u, 0xE00002C7u); /* kIOReturnUnsupported */
+    PayLen = DISPEXT_AFKV2_CMD_SIZE;
+    if ((Flags & 1u) != 0u) {
+        RtlCopyMemory(RejPay + 8u, Frame->Payload + 8u, 16u);
+        PayLen += DISPEXT_AFKV2_OOB_SIZE;
+    }
+    RejLen = DispExtAfkV2EncodeFrame(
+        RejBuf, sizeof(RejBuf), (uint8_t)((*SeqPtr)++), Frame->Iface,
+        Frame->Token, Frame->Type, DISPEXT_AFKV2_CAT_RESPONSE, 0u,
+        RejPay, PayLen);
+    if (RejLen > 0u) {
+        (void)asi_dcp_afk_transport_tx(Afk, 0u, 0u, RejBuf, (uint32_t)RejLen);
+        return TRUE;
+    }
+    return FALSE;
 }
 
 /* -------------------------------------------------------------------------
@@ -1329,7 +1390,18 @@ static VOID DispExtDrainSystemRx(_Inout_ PDISPEXT_CONTEXT Ctx)
     struct ntasi_afk_runtime_entry Entry;
 
     while (asi_dcp_afk_transport_rx_peek(&Ctx->AfkSystem, &Entry) == NTASI_AFK_RUNTIME_DATA_READY) {
+        DISPEXT_AFKV2_FRAME Frame;
         Ctx->SysRxCount++;
+        if (Entry.channel == 0u && Entry.type == 0u &&
+            DispExtAfkV2DecodeFrame(Entry.payload, Entry.size, &Frame)) {
+            if (Frame.Category == DISPEXT_AFKV2_CAT_REPORT &&
+                Frame.Type == DISPEXT_AFKV2_TYPE_ANNOUNCE &&
+                Frame.Iface != 0u) {
+                DispExtAfkV2SendOpen(&Ctx->AfkSystem, &Ctx->SysSeq, Frame.Iface);
+            } else if (Frame.Category == DISPEXT_AFKV2_CAT_COMMAND) {
+                (VOID)DispExtAfkV2RejectCmd(&Ctx->AfkSystem, &Ctx->SysSeq, &Frame);
+            }
+        }
         (void)asi_dcp_afk_transport_rx_ack(&Ctx->AfkSystem);
     }
 }
@@ -1353,9 +1425,32 @@ static VOID DispExtDrainDptxCtrlRx(_Inout_ PDISPEXT_CONTEXT Ctx)
                 Frame.Type == DISPEXT_AFKV2_TYPE_ANNOUNCE &&
                 Frame.Iface != 0u) {
                 DispExtAfkV2SendOpen(&Ctx->AfkDptxCtrl, &Ctx->CtrlSeq, Frame.Iface);
+            } else if (Frame.Category == DISPEXT_AFKV2_CAT_COMMAND) {
+                (VOID)DispExtAfkV2RejectCmd(&Ctx->AfkDptxCtrl, &Ctx->CtrlSeq, &Frame);
             }
         }
         (void)asi_dcp_afk_transport_rx_ack(&Ctx->AfkDptxCtrl);
+    }
+}
+
+static VOID DispExtDrainAuxRx(_Inout_ PDISPEXT_CONTEXT Ctx, _In_ uint32_t Index)
+{
+    struct asi_dcp_afk_transport *Afk = &Ctx->AuxAfk[Index].Afk;
+    struct ntasi_afk_runtime_entry Entry;
+
+    while (asi_dcp_afk_transport_rx_peek(Afk, &Entry) == NTASI_AFK_RUNTIME_DATA_READY) {
+        DISPEXT_AFKV2_FRAME Frame;
+        if (Entry.channel == 0u && Entry.type == 0u &&
+            DispExtAfkV2DecodeFrame(Entry.payload, Entry.size, &Frame)) {
+            if (Frame.Category == DISPEXT_AFKV2_CAT_REPORT &&
+                Frame.Type == DISPEXT_AFKV2_TYPE_ANNOUNCE &&
+                Frame.Iface != 0u) {
+                DispExtAfkV2SendOpen(Afk, &Ctx->AuxAfk[Index].Seq, Frame.Iface);
+            } else if (Frame.Category == DISPEXT_AFKV2_CAT_COMMAND) {
+                (VOID)DispExtAfkV2RejectCmd(Afk, &Ctx->AuxAfk[Index].Seq, &Frame);
+            }
+        }
+        (void)asi_dcp_afk_transport_rx_ack(Afk);
     }
 }
 
@@ -1392,32 +1487,15 @@ static VOID DispExtDrainDptxRx(_Inout_ PDISPEXT_CONTEXT Ctx)
                 }
             } else if (Frame.Category == DISPEXT_AFKV2_CAT_COMMAND &&
                        Frame.Type == DISPEXT_AFKV2_TYPE_STD_SVC &&
-                       Frame.PayloadSize >= DISPEXT_AFKV2_CMD_SIZE) {
-                uint8_t Oob = Frame.Payload[0] & 1u;
+                       Frame.PayloadSize > DISPEXT_AFKV2_CMD_SIZE &&
+                       (Frame.Payload[0] & 1u) == 0u) {
                 uint8_t CmdId = Frame.Payload[1];
-                if (!Oob && Frame.PayloadSize > DISPEXT_AFKV2_CMD_SIZE) {
-                    DispExtHandleDptxApCall(
-                        Ctx, Frame.Iface, Frame.Seq, TRUE, Frame.Token, CmdId,
-                        Frame.Payload + DISPEXT_AFKV2_CMD_SIZE,
-                        Frame.PayloadSize - DISPEXT_AFKV2_CMD_SIZE);
-                } else if (Oob && Frame.PayloadSize >= DISPEXT_AFKV2_CMD_SIZE + DISPEXT_AFKV2_OOB_SIZE) {
-                    /* Reject unsupported OOB peer callback with kIOReturnUnsupported so firmware never hangs. */
-                    uint8_t RejPay[DISPEXT_AFKV2_CMD_SIZE + DISPEXT_AFKV2_OOB_SIZE];
-                    uint8_t RejBuf[DISPEXT_AFKV2_HDR_SIZE + sizeof(RejPay)];
-                    size_t RejLen;
-                    RtlZeroMemory(RejPay, sizeof(RejPay));
-                    RejPay[0] = 1u;
-                    RejPay[1] = CmdId;
-                    DispExtPut32(RejPay + 4u, 0xE00002C7u);
-                    RtlCopyMemory(RejPay + 8u, Frame.Payload + 8u, 16u);
-                    RejLen = DispExtAfkV2EncodeFrame(
-                        RejBuf, sizeof(RejBuf), (uint8_t)(Ctx->DptxSeq++), Frame.Iface,
-                        Frame.Token, Frame.Type, DISPEXT_AFKV2_CAT_RESPONSE, 0u,
-                        RejPay, sizeof(RejPay));
-                    if (RejLen > 0) {
-                        (void)asi_dcp_afk_transport_tx(&Ctx->AfkDptx, 0u, 0u, RejBuf, (uint32_t)RejLen);
-                    }
-                }
+                DispExtHandleDptxApCall(
+                    Ctx, Frame.Iface, Frame.Seq, TRUE, Frame.Token, CmdId,
+                    Frame.Payload + DISPEXT_AFKV2_CMD_SIZE,
+                    Frame.PayloadSize - DISPEXT_AFKV2_CMD_SIZE);
+            } else if (Frame.Category == DISPEXT_AFKV2_CAT_COMMAND) {
+                (VOID)DispExtAfkV2RejectCmd(&Ctx->AfkDptx, &Ctx->DptxSeq, &Frame);
             } else if (Frame.Category == DISPEXT_AFKV2_CAT_RESPONSE &&
                        Frame.Type == DISPEXT_AFKV2_TYPE_STD_SVC &&
                        Frame.PayloadSize >= DISPEXT_AFKV2_CMD_SIZE) {
@@ -1494,6 +1572,8 @@ static VOID DispExtDrainIbootRx(_Inout_ PDISPEXT_CONTEXT Ctx)
                     Ctx->IbootWireV2 = TRUE;
                     Ctx->IbootChannel = Frame.Iface;
                 }
+            } else if (Frame.Category == DISPEXT_AFKV2_CAT_COMMAND) {
+                (VOID)DispExtAfkV2RejectCmd(&Ctx->AfkIboot, &Ctx->IbootSeq, &Frame);
             } else if (Frame.Category == DISPEXT_AFKV2_CAT_RESPONSE &&
                        Frame.Type == DISPEXT_AFKV2_TYPE_STD_SVC &&
                        Frame.PayloadSize >= DISPEXT_AFKV2_CMD_SIZE) {
@@ -1512,6 +1592,20 @@ static VOID DispExtDrainIbootRx(_Inout_ PDISPEXT_CONTEXT Ctx)
             /* Legacy AFKv1 EPIC frame: leave queued for asi_dcp_iboot_runtime */
             break;
         }
+    }
+}
+
+/* The AV audio endpoint has its own drain: its messages span several entries. */
+static VOID DispExtDrainAllRx(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    uint32_t i;
+
+    DispExtDrainSystemRx(Ctx);
+    DispExtDrainIbootRx(Ctx);
+    DispExtDrainDptxCtrlRx(Ctx);
+    DispExtDrainDptxRx(Ctx);
+    for (i = 0u; i < Ctx->AuxAfkCount; i++) {
+        DispExtDrainAuxRx(Ctx, i);
     }
 }
 
@@ -1858,6 +1952,16 @@ static int DispExtPumpOnce(void *Opaque)
         } else if (Msg.endpoint == DISPEXT_EP_DPTX) {
             (void)asi_dcp_afk_transport_handle(&Ctx->AfkDptx, Msg.payload);
             DispExtDrainDptxRx(Ctx);
+        } else {
+            uint32_t i;
+
+            for (i = 0u; i < Ctx->AuxAfkCount; i++) {
+                if (Ctx->AuxAfk[i].Endpoint == Msg.endpoint) {
+                    (void)asi_dcp_afk_transport_handle(&Ctx->AuxAfk[i].Afk, Msg.payload);
+                    DispExtDrainAuxRx(Ctx, i);
+                    break;
+                }
+            }
         }
         /* Silently drop 0x2d / other app messages */
         return 0;
@@ -1931,13 +2035,10 @@ static int DispExtIbootCmd(
     }
 
     {
-        ULONGLONG DeadlineMs = DispExtNowMs() + 2500ULL;
-        for (Polls = 0; Polls < 400u && !Ctx->IbootReplyReceived; Polls++) {
+        ULONGLONG DeadlineMs = DispExtNowMs() + ((ExpectedOp == ASI_DCP_IB_OP_SET_MODE) ? 5000ULL : 2500ULL);
+        for (Polls = 0; !Ctx->IbootReplyReceived; Polls++) {
             DispExtPumpOnce(Ctx);
-            DispExtDrainSystemRx(Ctx);
-            DispExtDrainIbootRx(Ctx);
-            DispExtDrainDptxCtrlRx(Ctx);
-            DispExtDrainDptxRx(Ctx);
+            DispExtDrainAllRx(Ctx);
             if (Ctx->IbootReplyReceived || InterlockedCompareExchange(&Ctx->Stopping, 0, 0) != 0) {
                 break;
             }
@@ -2053,12 +2154,9 @@ static NTSTATUS DispExtDptxSvcCall(
 
     {
         ULONGLONG DeadlineMs = DispExtNowMs() + 2500ULL;
-        for (Polls = 0; Polls < 400u && !Ctx->DptxReplyReceived; Polls++) {
+        for (Polls = 0; !Ctx->DptxReplyReceived; Polls++) {
             DispExtPumpOnce(Ctx);
-            DispExtDrainSystemRx(Ctx);
-            DispExtDrainIbootRx(Ctx);
-            DispExtDrainDptxCtrlRx(Ctx);
-            DispExtDrainDptxRx(Ctx);
+            DispExtDrainAllRx(Ctx);
             if (Ctx->DptxReplyReceived || InterlockedCompareExchange(&Ctx->Stopping, 0, 0) != 0) {
                 break;
             }
@@ -3641,9 +3739,41 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
         }
         (void)asi_dcp_afk_transport_start(&Ctx->AfkDptx);
 
+        /* The other advertised services: the firmware waits for their opens. */
+        {
+            static const uint8_t AuxEps[] = { 0x21u, 0x22u, 0x25u, 0x26u, 0x27u, 0x28u, 0x29u, 0x2bu };
+            uint32_t a;
+
+            C_ASSERT(ARRAYSIZE(AuxEps) <= DISPEXT_MAX_AUX_AFK);
+            Ctx->AuxAfkCount = 0u;
+            for (a = 0u; a < ARRAYSIZE(AuxEps); a++) {
+                uint32_t Idx = Ctx->AuxAfkCount;
+
+                if ((Ctx->Status.RtkitEndpointsMask & (UINT64_C(1) << AuxEps[a])) == 0u ||
+                    (Ctx->AvAudioEpStarted && AuxEps[a] == Ctx->AvAudioEp)) {
+                    continue;
+                }
+                RtlZeroMemory(&Ctx->AuxAfk[Idx], sizeof(Ctx->AuxAfk[Idx]));
+                if (asi_dcp_afk_transport_init(&Ctx->AuxAfk[Idx].Afk, &Ctx->DcpDart.Runtime, AuxEps[a],
+                                               &AfkOps, Ctx) != ASI_DCP_AFK_TRANSPORT_OK) {
+                    continue;
+                }
+                Ctx->AuxAfk[Idx].Endpoint = AuxEps[a];
+                Ctx->AuxAfkCount++;
+                if (ntasi_rtkit_runtime_start_endpoint(&Ctx->Rtkit.rtkit, AuxEps[a]) == NTASI_RTKIT_RUNTIME_OK) {
+                    (void)asi_dcp_afk_transport_start(&Ctx->AuxAfk[Idx].Afk);
+                }
+                for (Polls = 0; Polls < 4u; Polls++) {
+                    DispExtPumpOnce(Ctx);
+                    DispExtDrainAllRx(Ctx);
+                }
+            }
+        }
+
         /* Wait for core AFK endpoints (and AV Audio if started) to reach STARTED */
         for (Polls = 0; Polls < 3000u; Polls++) {
             DispExtPumpOnce(Ctx);
+            DispExtDrainAllRx(Ctx);
             if (Ctx->AfkSystem.afk.state == NTASI_AFK_STATE_STARTED &&
                 Ctx->AfkIboot.afk.state == NTASI_AFK_STATE_STARTED &&
                 Ctx->AfkDptxCtrl.afk.state == NTASI_AFK_STATE_STARTED &&
@@ -3664,6 +3794,22 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
                 (uint32_t)(Ctx->AfkDptx.afk.state & 0xFFu);
             Ctx->Status.LastError = -152;
             return STATUS_IO_TIMEOUT;
+        }
+        /* The auxiliary endpoints get up to 500 ms more; none of them is required. */
+        for (Polls = 0; Polls < 500u; Polls++) {
+            uint32_t a;
+
+            DispExtPumpOnce(Ctx);
+            DispExtDrainAllRx(Ctx);
+            for (a = 0u; a < Ctx->AuxAfkCount; a++) {
+                if (Ctx->AuxAfk[a].Afk.afk.state != NTASI_AFK_STATE_STARTED) {
+                    break;
+                }
+            }
+            if (a == Ctx->AuxAfkCount) {
+                break;
+            }
+            DispExtSleepMs(1u);
         }
 
         /* Allocate OOL TX/RX buffers for EP 0x2a (DPTX) and EP 0x23 (iBoot AFKV2) */
@@ -3714,10 +3860,7 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
         Ctx->Status.LastStep = STEP_DISCOVER_SERVICES;
         for (Polls = 0; Polls < 2000u && !Ctx->DptxAnnounced; Polls++) {
             DispExtPumpOnce(Ctx);
-            DispExtDrainSystemRx(Ctx);
-            DispExtDrainIbootRx(Ctx);
-            DispExtDrainDptxCtrlRx(Ctx);
-            DispExtDrainDptxRx(Ctx);
+            DispExtDrainAllRx(Ctx);
             if (!Ctx->DptxAnnounced) {
                 DispExtSleepMs(1u);
             }
@@ -3736,10 +3879,7 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
         /* Brief settle so all 0x23/0x24/0x2a OPEN handshakes complete */
         for (Polls = 0; Polls < 200u; Polls++) {
             DispExtPumpOnce(Ctx);
-            DispExtDrainSystemRx(Ctx);
-            DispExtDrainIbootRx(Ctx);
-            DispExtDrainDptxCtrlRx(Ctx);
-            DispExtDrainDptxRx(Ctx);
+            DispExtDrainAllRx(Ctx);
             DispExtSleepMs(1u);
         }
         Ctx->Status.State = APPLE_DISPEXT_STATE_DPTX_READY;
@@ -3797,10 +3937,7 @@ static NTSTATUS DispExtConnectSink(
     (VOID)DispExtDptxSvcCall(Ctx, 8u, 8u, HpdCmd, sizeof(HpdCmd), 12u, sizeof(HpdCmd), 12u);
     for (Polls = 0; Polls < 12u; Polls++) {
         DispExtPumpOnce(Ctx);
-        DispExtDrainSystemRx(Ctx);
-        DispExtDrainIbootRx(Ctx);
-        DispExtDrainDptxCtrlRx(Ctx);
-        DispExtDrainDptxRx(Ctx);
+        DispExtDrainAllRx(Ctx);
         DispExtSleepMs(1u);
     }
 
@@ -3809,8 +3946,7 @@ static NTSTATUS DispExtConnectSink(
     if (!Ctx->IbootAnnounced) {
         for (Polls = 0; Polls < 500u && !Ctx->IbootAnnounced; Polls++) {
             DispExtPumpOnce(Ctx);
-            DispExtDrainIbootRx(Ctx);
-            DispExtDrainDptxRx(Ctx);
+            DispExtDrainAllRx(Ctx);
             if (!Ctx->IbootAnnounced) {
                 DispExtSleepMs(1u);
             }
@@ -3840,8 +3976,7 @@ static NTSTATUS DispExtConnectSink(
         }
         for (Sub = 0; Sub < 4u; Sub++) {
             DispExtPumpOnce(Ctx);
-            DispExtDrainIbootRx(Ctx);
-            DispExtDrainDptxRx(Ctx);
+            DispExtDrainAllRx(Ctx);
             DispExtSleepMs(1u);
         }
 
@@ -3989,10 +4124,7 @@ static NTSTATUS DispExtConnectSink(
     /* Pump EP 0x2a callbacks triggered by SET_MODE so link/xbar settles before initial swap */
     for (Polls = 0; Polls < 10u; Polls++) {
         DispExtPumpOnce(Ctx);
-        DispExtDrainSystemRx(Ctx);
-        DispExtDrainIbootRx(Ctx);
-        DispExtDrainDptxCtrlRx(Ctx);
-        DispExtDrainDptxRx(Ctx);
+        DispExtDrainAllRx(Ctx);
         DispExtSleepMs(2u);
     }
 
@@ -4070,10 +4202,7 @@ static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx)
 
     for (Polls = 0; Polls < 10u; Polls++) {
         DispExtPumpOnce(Ctx);
-        DispExtDrainSystemRx(Ctx);
-        DispExtDrainIbootRx(Ctx);
-        DispExtDrainDptxCtrlRx(Ctx);
-        DispExtDrainDptxRx(Ctx);
+        DispExtDrainAllRx(Ctx);
         DispExtSleepMs(2u);
     }
 
@@ -4336,10 +4465,7 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
             }
         } else {
             DispExtPumpOnce(Ctx);
-            DispExtDrainSystemRx(Ctx);
-            DispExtDrainIbootRx(Ctx);
-            DispExtDrainDptxCtrlRx(Ctx);
-            DispExtDrainDptxRx(Ctx);
+            DispExtDrainAllRx(Ctx);
             DispExtDrainAvAudioRx(Ctx);
 
             /* Hotplug poll: 50 ms (5 x 10 ms) */
@@ -4711,8 +4837,7 @@ static VOID DispExtEvtIoDeviceControl(
                     /* Pump EP 0x2a callbacks triggered by SET_MODE so link/xbar settles before swap */
                     for (Polls = 0; Polls < 15u; Polls++) {
                         DispExtPumpOnce(Ctx);
-                        DispExtDrainIbootRx(Ctx);
-                        DispExtDrainDptxRx(Ctx);
+                        DispExtDrainAllRx(Ctx);
                         DispExtSleepMs(2u);
                     }
                     RtlZeroMemory(&SReq, sizeof(SReq));
