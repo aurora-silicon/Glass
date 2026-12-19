@@ -132,6 +132,7 @@ typedef struct _DISPEXT_ADT_SLOT {
     BOOLEAN  DispDartIsT8020;
     BOOLEAN  HasDispSid;
     uint32_t DispDartSid;
+    uint32_t PowerGateId;
 } DISPEXT_ADT_SLOT;
 
 typedef struct _DISPEXT_ADT_SCAN {
@@ -156,6 +157,8 @@ typedef struct _DISPEXT_RESOLVED_SLOT {
     uint32_t DcpDartSid;
     BOOLEAN  HasDispSid;
     uint32_t DispDartSid;
+    uint32_t PmgrPsCount;
+    uint64_t PmgrPsPas[APPLE_ADT_PMGR_MAX_CHAIN];
 } DISPEXT_RESOLVED_SLOT;
 
 struct _DISPEXT_CONTEXT;
@@ -178,6 +181,8 @@ typedef struct _DISPEXT_HEAD {
     BOOLEAN  DcpDartIsT8020;
     BOOLEAN  DispDartIsT8020;
     uint32_t HwSource;
+    uint32_t PmgrPsCount;
+    uint64_t PmgrPsPas[APPLE_ADT_PMGR_MAX_CHAIN];
 
     /* Mapped MMIO regions */
     PUCHAR CoprocBase;
@@ -232,7 +237,9 @@ typedef struct _DISPEXT_HEAD {
     uint32_t IbootReplyRetcode;
     uint32_t IbootReplyLen;
 
-    /* EP 0x2a DPTX state */
+    /* EP 0x2a / 0x2c DPTX state */
+    uint8_t  DptxEp;
+    BOOLEAN  IsDp2Hdmi;
     BOOLEAN  DptxAnnounced;
     BOOLEAN  DptxWireV2;
     uint32_t DptxChannel;
@@ -971,11 +978,32 @@ static VOID DispExtHandleDptxApCall(
                "AppleDisplayExt: dcpext%u port%u DPTX AP call type=%u len=%u bodyLen=%Iu\n",
                Head->SlotIndex, Head->PortIndex, CallType, CallLen, CallBodyLen));
 
+    /* Firmware 27 on EP 0x2c (desktop v27) group 1, commands 3 and 4: link records carrying
+     * firmware pointers, not drive settings (Aura dptx_port_ep.c dptxport_call_v27).
+     * On EP 0x2a (T6030/T8142/AFKv2), group 1 commands 3 and 4 ARE SET/GET_DRIVE_SETTINGS
+     * and must fall through to the drive-settings handlers below. */
+    if (IsV2 && Head->DptxEp == 0x2cu && Group == 1u && (CallType == 3u || CallType == 4u)) {
+        size_t ResultOff = (CallType == 3u) ? 0u : 16u;
+        if (CallBodyLen > 0u && ReplyBodyLen > 0u) {
+            size_t CopyLen = (CallBodyLen < ReplyBodyLen) ? CallBodyLen : ReplyBodyLen;
+            RtlCopyMemory(ReplyBody, CallBody, CopyLen);
+        }
+        if (ReplyBodyLen >= ResultOff + 4u) {
+            RtlZeroMemory(ReplyBody + ResultOff, 4u);
+        }
+        if (ReplyBodyLen > 32u) {
+            RtlZeroMemory(ReplyBody + 32u, ReplyBodyLen - 32u);
+        }
+        goto SendReply;
+    }
+
     /* Firmware 27 (AFKv2): bit 0 of Group flags variable-length payload on the same call table. */
     uint16_t EffGroup = IsV2 ? (uint16_t)(Group & ~1u) : Group;
 
     if (EffGroup == 0u) switch (CallType) {
     case ASI_DCPDPTX_APCALL_ACTIVATE:
+        RtlZeroMemory(Head->DriveVolt, sizeof(Head->DriveVolt));
+        RtlZeroMemory(Head->DrivePre, sizeof(Head->DrivePre));
         RtlZeroMemory(&StateReq, sizeof(StateReq));
         RtlZeroMemory(&StateResp, sizeof(StateResp));
         StateReq.PortIndex = Head->PortIndex;
@@ -1004,6 +1032,8 @@ static VOID DispExtHandleDptxApCall(
         break;
 
     case ASI_DCPDPTX_APCALL_DEACTIVATE:
+        RtlZeroMemory(Head->DriveVolt, sizeof(Head->DriveVolt));
+        RtlZeroMemory(Head->DrivePre, sizeof(Head->DrivePre));
         RtlZeroMemory(&XbarReq, sizeof(XbarReq));
         XbarReq.PortIndex = Head->PortIndex;
         XbarReq.Up = 0u;
@@ -1198,7 +1228,8 @@ static VOID DispExtHandleDptxApCall(
 
     case ASI_DCPDPTX_APCALL_GET_SUPPORTS_HPD:
         if (ReplyBodyLen >= ASI_DCPDPTX_APCALL_SUPPORT_SIZE) {
-            asi_dcpdptx_apcall_support_pack(0u, 1u, ReplyBody);
+            /* Behind a DP-to-HDMI converter, the AP reports HPD explicitly (Aura dptx_port_ep.c). */
+            asi_dcpdptx_apcall_support_pack(0u, Head->IsDp2Hdmi ? 0u : 1u, ReplyBody);
             ReplyBodyLen = ASI_DCPDPTX_APCALL_SUPPORT_SIZE;
         }
         break;
@@ -1219,6 +1250,7 @@ static VOID DispExtHandleDptxApCall(
         break;
     }
 
+SendReply:
     if (IsV2) {
         uint8_t CmdReply[DISPEXT_AFKV2_CMD_SIZE + 64u + sizeof(ReplyBody)];
         size_t OutBodyLen = (CallLen > 0 && CallLen <= sizeof(ReplyBody)) ? CallLen : ReplyBodyLen;
@@ -1510,7 +1542,7 @@ static int DispExtPumpOnce(void *Opaque)
         } else if (Msg.endpoint == DISPEXT_EP_DPTX_CTRL) {
             (void)asi_dcp_afk_transport_handle(&Head->AfkDptxCtrl, Msg.payload);
             DispExtDrainDptxCtrlRx(Head);
-        } else if (Msg.endpoint == DISPEXT_EP_DPTX) {
+        } else if (Msg.endpoint == (Head->DptxEp ? Head->DptxEp : DISPEXT_EP_DPTX)) {
             (void)asi_dcp_afk_transport_handle(&Head->AfkDptx, Msg.payload);
             DispExtDrainDptxRx(Head);
         } else {
@@ -1978,6 +2010,10 @@ static int DispExtAdtScanCallback(
                 Scan->Slots[slot].CoprocBus  = AppleAdtRd64(PropVal + 0u);
                 Scan->Slots[slot].CoprocSize = AppleAdtRd64(PropVal + 8u);
                 Scan->Slots[slot].HasCoproc  = TRUE;
+            } else if ((AppleAdtStrEq(PropName, 32u, "power-gates") ||
+                        AppleAdtStrEq(PropName, 32u, "clock-gates")) &&
+                       PropSize >= 4u && Scan->Slots[slot].PowerGateId == 0u) {
+                Scan->Slots[slot].PowerGateId = AppleAdtRd32(PropVal);
             }
         } else if (DispExtMatchIndexedNode(Path[2], PathLen[2], "dart-dcpext", &slot)) {
             if (AppleAdtStrEq(PropName, 32u, "reg") && PropSize >= 16u) {
@@ -2089,6 +2125,11 @@ static VOID DispExtEnsureAdtScanned(_Inout_ PDISPEXT_CONTEXT Ctx)
                             Dst->DcpDartSid      = Src->DcpDartSid;
                             Dst->HasDispSid      = Src->HasDispSid;
                             Dst->DispDartSid     = Src->DispDartSid;
+                            if (Src->PowerGateId != 0u) {
+                                Dst->PmgrPsCount = AppleAdtResolvePmgrPsChain(
+                                    AdtFull, FullSize, Src->PowerGateId,
+                                    Dst->PmgrPsPas, APPLE_ADT_PMGR_MAX_CHAIN);
+                            }
                             Ctx->AdtValidSlotCount++;
                         }
                     }
@@ -2199,6 +2240,8 @@ static NTSTATUS DispExtResolveHeadHardware(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_
         Head->DcpDartSid      = AdtSlot->HasDcpSid ? AdtSlot->DcpDartSid
                                                    : (AdtSlot->DcpDartIsT6000 ? 0u : T8142_DART_DCPEXT0_SID);
         Head->DispDartSid     = AdtSlot->HasDispSid ? AdtSlot->DispDartSid : 0u;
+        Head->PmgrPsCount     = AdtSlot->PmgrPsCount;
+        RtlCopyMemory(Head->PmgrPsPas, AdtSlot->PmgrPsPas, sizeof(Head->PmgrPsPas));
         Head->HwSource        = DISPEXT_HW_SOURCE_ADT;
     } else if (Ctx->ChipId == 0u || Ctx->ChipId == 0x8142u) {
         /* Tier 3: T8142 fallback when ADT is unavailable */
@@ -2244,12 +2287,16 @@ static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_opt_ PDISPE
 
 static NTSTATUS DispExtFindConnectedPort(
     _In_ PDISPEXT_CONTEXT Ctx,
-    _Out_ uint32_t *OutPort)
+    _Out_ uint32_t *OutPort,
+    _Out_opt_ BOOLEAN *OutIsDp2Hdmi)
 {
     APPLE_TYPEC_STATUS_RESPONSE TcSt;
     uint32_t i;
 
     *OutPort = 0xFFFFFFFFu;
+    if (OutIsDp2Hdmi != NULL) {
+        *OutIsDp2Hdmi = FALSE;
+    }
     RtlZeroMemory(&TcSt, sizeof(TcSt));
     if (!NT_SUCCESS(DispExtCallTypeCIoctl(
             IOCTL_APPLE_TYPEC_GET_STATUS, NULL, 0, &TcSt, sizeof(TcSt)))) {
@@ -2260,11 +2307,17 @@ static NTSTATUS DispExtFindConnectedPort(
         TcSt.Ports[Ctx->PortIndex].Present == 1u &&
         TcSt.Ports[Ctx->PortIndex].DpConn != 0u) {
         *OutPort = Ctx->PortIndex;
+        if (OutIsDp2Hdmi != NULL) {
+            *OutIsDp2Hdmi = (TcSt.Ports[Ctx->PortIndex].ModeFourCc == 0x494D4448u) ? TRUE : FALSE;
+        }
         return STATUS_SUCCESS;
     }
     for (i = 0u; i < APPLE_TYPEC_MAX_PORTS; i++) {
         if (TcSt.Ports[i].Present == 1u && TcSt.Ports[i].DpConn != 0u) {
             *OutPort = i;
+            if (OutIsDp2Hdmi != NULL) {
+                *OutIsDp2Hdmi = (TcSt.Ports[i].ModeFourCc == 0x494D4448u) ? TRUE : FALSE;
+            }
             return STATUS_SUCCESS;
         }
     }
@@ -2274,6 +2327,42 @@ static NTSTATUS DispExtFindConnectedPort(
 /* -------------------------------------------------------------------------
  * Full dcpext bringup pipeline (runs on worker thread under Ctx->Lock)
  * ------------------------------------------------------------------------- */
+
+static VOID DispExtEnsureHeadPmgrOn(_In_ PDISPEXT_HEAD Head)
+{
+    uint32_t i;
+    for (i = 0u; i < Head->PmgrPsCount && i < APPLE_ADT_PMGR_MAX_CHAIN; i++) {
+        uint64_t PsPa = Head->PmgrPsPas[i];
+        uint64_t PagePa;
+        uint32_t Off;
+        PHYSICAL_ADDRESS Pa;
+        volatile ULONG *Reg;
+        ULONG Val;
+        ULONG Spin;
+
+        if (PsPa == 0ULL) {
+            continue;
+        }
+        PagePa = PsPa & ~0xFFFULL;
+        Off    = (uint32_t)(PsPa & 0xFFFULL);
+        Pa.QuadPart = (LONGLONG)PagePa;
+        Reg = (volatile ULONG *)MmMapIoSpaceEx(Pa, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
+        if (Reg == NULL) {
+            continue;
+        }
+        Val = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Reg + Off));
+        if ((Val & 0xF0u) != 0xF0u) {
+            WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Reg + Off), (Val & ~0xFu) | 0xFu);
+            for (Spin = 0u; Spin < 5000u; Spin++) {
+                if ((READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Reg + Off)) & 0xF0u) == 0xF0u) {
+                    break;
+                }
+                KeStallExecutionProcessor(1);
+            }
+        }
+        MmUnmapIoSpace((PVOID)Reg, 0x1000u);
+    }
+}
 
 static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
 {
@@ -2291,11 +2380,12 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
     uint32_t BestIdx = 0;
     uint32_t BestScore = 0;
     uint32_t SelectedPort = 0xFFFFFFFFu;
+    BOOLEAN SelectedIsDp2Hdmi = FALSE;
     uint32_t TargetSlot = 0u;
     uint32_t i;
 
     /* Step 0: Find an active DP Alt-Mode USB-C port and select its dcpext head slot */
-    Status = DispExtFindConnectedPort(Ctx, &SelectedPort);
+    Status = DispExtFindConnectedPort(Ctx, &SelectedPort, &SelectedIsDp2Hdmi);
     if (!NT_SUCCESS(Status)) {
         /*
          * No USB-C port currently has DP Alt-Mode active. Leave unbooted dcpext /
@@ -2345,6 +2435,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
 
     Ctx->ActiveHead = Head;
     Head->PortIndex = SelectedPort;
+    Head->IsDp2Hdmi = SelectedIsDp2Hdmi;
     Ctx->PortIndex = SelectedPort;
     Ctx->Status.PortIndex = SelectedPort;
 
@@ -2362,6 +2453,10 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         if (!NT_SUCCESS(Status)) {
             Ctx->Status.LastError = (int32_t)Status;
             return Status;
+        }
+
+        if (Head->IsDp2Hdmi) {
+            DispExtEnsureHeadPmgrOn(Head);
         }
 
         Pa.QuadPart = (LONGLONG)Head->CoprocPa;
@@ -2558,10 +2653,15 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         AfkOps.read_barrier = DispExtMemoryBarrier;
         AfkOps.write_barrier = DispExtMemoryBarrier;
 
+        Head->DptxEp = ((Head->RtkitEndpointsMask & (UINT64_C(1) << DISPEXT_EP_DPTX)) != 0u)
+                           ? DISPEXT_EP_DPTX
+                           : (((Head->RtkitEndpointsMask & (UINT64_C(1) << 0x2cu)) != 0u)
+                                  ? 0x2cu
+                                  : DISPEXT_EP_DPTX);
         (void)asi_dcp_afk_transport_init(&Head->AfkSystem, &Head->DcpDart.Runtime, DISPEXT_EP_SYSTEM, &AfkOps, Head);
         (void)asi_dcp_afk_transport_init(&Head->AfkIboot, &Head->DcpDart.Runtime, DISPEXT_EP_IBOOT, &AfkOps, Head);
         (void)asi_dcp_afk_transport_init(&Head->AfkDptxCtrl, &Head->DcpDart.Runtime, DISPEXT_EP_DPTX_CTRL, &AfkOps, Head);
-        (void)asi_dcp_afk_transport_init(&Head->AfkDptx, &Head->DcpDart.Runtime, DISPEXT_EP_DPTX, &AfkOps, Head);
+        (void)asi_dcp_afk_transport_init(&Head->AfkDptx, &Head->DcpDart.Runtime, Head->DptxEp, &AfkOps, Head);
 
         /* Start 0x2d remote allocator first if advertised (prevents DART faults on T8142) */
         if ((Head->RtkitEndpointsMask & (UINT64_C(1) << DISPEXT_EP_REMOTE_ALLOC)) != 0u) {
@@ -2570,7 +2670,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         (void)ntasi_rtkit_runtime_start_endpoint(&Head->Rtkit.rtkit, DISPEXT_EP_SYSTEM);
         (void)ntasi_rtkit_runtime_start_endpoint(&Head->Rtkit.rtkit, DISPEXT_EP_IBOOT);
         (void)ntasi_rtkit_runtime_start_endpoint(&Head->Rtkit.rtkit, DISPEXT_EP_DPTX_CTRL);
-        (void)ntasi_rtkit_runtime_start_endpoint(&Head->Rtkit.rtkit, DISPEXT_EP_DPTX);
+        (void)ntasi_rtkit_runtime_start_endpoint(&Head->Rtkit.rtkit, Head->DptxEp);
 
         (void)asi_dcp_afk_transport_start(&Head->AfkSystem);
         (void)asi_dcp_afk_transport_start(&Head->AfkIboot);
@@ -2744,6 +2844,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
             Ctx->Status.DpConnected = 0u;
             return STATUS_DEVICE_NOT_CONNECTED;
         }
+        Head->IsDp2Hdmi = (SResp.IsDp2Hdmi != 0u) ? TRUE : FALSE;
         /* Ensure ATCPHY AUX + DPXBAR are active before asserting HPD to dcpext */
         {
             APPLE_TYPEC_DP_RATE_REQUEST RReq;
@@ -2761,9 +2862,14 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         }
     }
     Ctx->Status.LastStep = STEP_DPTX_CONNECT;
-    asi_dcpdptx_connection_cmd_pack(0x100u, asi_dcpdptx_target(0u, (uint8_t)Head->PortIndex, 0u, true), ConnCmd);
-    (VOID)DispExtDptxSvcCall(Head, 0u, 12u, ConnCmd, sizeof(ConnCmd), 40u, sizeof(ConnCmd), 40u);
-    Status = DispExtDptxSvcCall(Head, 0u, 11u, ConnCmd, sizeof(ConnCmd), 24u, sizeof(ConnCmd), 24u);
+    {
+        uint32_t ConnUnk = (Head->DptxWireV2 && Head->IsDp2Hdmi) ? 0u : 0x100u;
+        uint32_t Target  = asi_dcpdptx_target(0u, (uint8_t)Head->PortIndex, 0u, true);
+        asi_dcpdptx_connection_cmd_pack(0x100u, Target, ConnCmd);
+        (VOID)DispExtDptxSvcCall(Head, 0u, 12u, ConnCmd, sizeof(ConnCmd), 40u, sizeof(ConnCmd), 40u);
+        asi_dcpdptx_connection_cmd_pack(ConnUnk, Target, ConnCmd);
+        Status = DispExtDptxSvcCall(Head, 0u, 11u, ConnCmd, sizeof(ConnCmd), 24u, sizeof(ConnCmd), 24u);
+    }
     if (NT_SUCCESS(Status)) {
         Ctx->Status.DpConnected = 1u;
     }
@@ -3074,12 +3180,18 @@ static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_opt_ PDISPE
         (VOID)DispExtIbootCmd(Head, ASI_DCP_IB_OP_SET_POWER, PwrReq, PwrLen, NULL, 0u, NULL, TRUE);
     }
 
-    /* Drop HPD and inform dcpext that the DP sink detached */
+    /* Release display (fixed HDMI PCON heads), drop HPD, and inform dcpext that the DP sink detached */
+    if (Head->IsDp2Hdmi) {
+        (VOID)DispExtDptxSvcCall(Head, Head->DptxWireV2 ? 8u : 0u, 7u, NULL, 0u, 16u, 0u, 16u);
+    }
     asi_dcpdptx_hotplug_cmd_pack(false, HpdCmd);
     (VOID)DispExtDptxSvcCall(Head, 8u, 8u, HpdCmd, sizeof(HpdCmd), 12u, sizeof(HpdCmd), 12u);
 
-    asi_dcpdptx_connection_cmd_pack(0x100u, asi_dcpdptx_target(0u, (uint8_t)Head->PortIndex, 0u, false), ConnCmd);
-    (VOID)DispExtDptxSvcCall(Head, 0u, 11u, ConnCmd, sizeof(ConnCmd), 24u, sizeof(ConnCmd), 24u);
+    {
+        uint32_t ConnUnk = (Head->DptxWireV2 && Head->IsDp2Hdmi) ? 0u : 0x100u;
+        asi_dcpdptx_connection_cmd_pack(ConnUnk, asi_dcpdptx_target(0u, (uint8_t)Head->PortIndex, 0u, false), ConnCmd);
+        (VOID)DispExtDptxSvcCall(Head, 0u, 11u, ConnCmd, sizeof(ConnCmd), 24u, sizeof(ConnCmd), 24u);
+    }
 
     for (Polls = 0; Polls < 10u; Polls++) {
         DispExtPumpOnce(Head);
@@ -3218,7 +3330,7 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
             if (HotplugTick >= ScanPeriod) {
                 uint32_t ConnectedPort = 0xFFFFFFFFu;
                 HotplugTick = 0;
-                if (NT_SUCCESS(DispExtFindConnectedPort(Ctx, &ConnectedPort))) {
+                if (NT_SUCCESS(DispExtFindConnectedPort(Ctx, &ConnectedPort, NULL))) {
                     DispExtSleepMs(5u);
                     if (!NT_SUCCESS(DispExtBringupPipeline(Ctx))) {
                         DispExtSleepMs(150u);

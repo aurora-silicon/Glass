@@ -73,6 +73,18 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     UINT32 KeyFormat;
     NTSTATUS KeyFormatStatus;
 
+    /* Allow-listed DP-to-HDMI PCON / HDMI +5 V SMC keys from live ADT
+     * /arm-io/dp2hdmi-gpio0 (APPLE_SMCGPIO_DIAG_SET_DP2HDMI_POWER). */
+    BOOLEAN Dp2HdmiValid;
+    BOOLEAN Dp2HdmiPwrIs64;
+    UINT32  Dp2HdmiPwrKey;
+    UINT32  Dp2HdmiPwrLo;
+    UINT32  Dp2HdmiPwrHi;
+    BOOLEAN HdmiPwrIs64;
+    UINT32  HdmiPwrKey;
+    UINT32  HdmiPwrLo;
+    UINT32  HdmiPwrHi;
+
     /*
      * The record itself, plus the copy last written, so the IOCTL path only
      * rewrites the registry when something material actually changed.  See

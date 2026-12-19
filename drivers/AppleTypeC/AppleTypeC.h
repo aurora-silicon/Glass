@@ -13,6 +13,7 @@
 typedef struct _APPLE_TYPEC_PORT_STATE {
     BOOLEAN         Present;
     BOOLEAN         ProxyUsb4Only; /* Aura owns USB2PHY/DWC3/PIPE; driver touches ACIOPHY core + HPM only */
+    BOOLEAN         FixedHdmi;     /* Fixed 4-lane DP-to-HDMI port (atc-phyN port-type=6, no HPM/USB2/PIPE) */
     uint32_t        PortIndex;
     uint8_t         SpmiBus;      /* 0 = nub-spmi-a0, 1 = nub-spmi-a1 (J516c Port 2) */
     uint8_t         HpmUsid;
@@ -71,6 +72,29 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     uint32_t        DpRegPclkStatus;
     uint32_t        DpRegAuxPwr;
     uint32_t        DpRegAuxCtrl;
+    uint32_t        DpConnGen;
+    BOOLEAN         DpHpdValid;
+    BOOLEAN         DpHpdLevel;
+
+    /* Fixed built-in HDMI (dp2hdmi / atc-phyN port-type=6) state */
+    BOOLEAN                   HdmiPowerRequested;
+    BOOLEAN                   Hdmi5vWasOn;
+    BOOLEAN                   HdmiInitialSettleDone;
+    BOOLEAN                   HdmiHpdActiveHigh;
+    uint32_t                  HdmiHpdPin;
+    volatile uint8_t         *HdmiHpdGpio;
+    ULONG                     HdmiHpdGpioLen;
+    uint32_t                  HdmiLastGpioCfg;
+    uint32_t                  HdmiPmgrCount;
+    uint32_t                  HdmiPmgrPageCount;
+    uint64_t                  HdmiPmgrPagePas[8];
+    volatile uint8_t         *HdmiPmgrPages[8];
+    uint8_t                   HdmiPmgrEntryPage[8];
+    uint16_t                  HdmiPmgrEntryOff[8];
+    uint32_t                  AdtAxiTunableCount;
+    AURA_USBC_TUNABLE_TRIPLE *AdtAxiTunables;
+    uint32_t                  AdtCmnTunableCount;
+    AURA_USBC_TUNABLE_TRIPLE *AdtCmnTunables;
 
     APPLE_TYPEC_PORT_STATUS Snapshot;
 } APPLE_TYPEC_PORT_STATE, *PAPPLE_TYPEC_PORT_STATE;

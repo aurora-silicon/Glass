@@ -75,6 +75,7 @@ static const char *ModeName(uint32_t m)
     case APPLE_TYPEC_MODE_USB2: return "USB2";
     case APPLE_TYPEC_MODE_USB3: return "USB3";
     case APPLE_TYPEC_MODE_USB4: return "USB4";
+    case APPLE_TYPEC_MODE_DP:   return "DP";
     default: return "?";
     }
 }
