@@ -96,7 +96,7 @@ static const BYTE kDefaultEdid[128] = {
     0x0F, 0x57, 0x21, 0x00, 0x00, 0x1E, 0x00, 0xB8
 };
 
-#define IDD_PORT_COUNT 2u
+#define IDD_PORT_COUNT APPLE_DISPEXT_MAX_PORTS
 
 /* One USB-C port: at most one monitor, with its own hotplug thread. */
 typedef struct _IDD_PORT_CTX {
@@ -516,7 +516,7 @@ static VOID BuildDynamicEdid(_In_ const IDD_PORT_CTX *ACtx, _Out_writes_(128) BY
     /* Unique product code reflecting live preferred timing so Windows tracks per-monitor settings */
     Edid[10] = (BYTE)((PrefW >> 4) & 0xFFu);
     Edid[11] = (BYTE)(((PrefH >> 4) & 0x7Fu) | 0x80u);
-    /* Serial number 1 = front port, 2 = rear port: settings stay with the port */
+    /* Serial number = port + 1: settings stay with the port */
     Edid[12] = (BYTE)(ACtx->Port + 1u);
     /* Physical size in cm */
     Edid[21] = (BYTE)((WidthMm + 5u) / 10u);
@@ -538,8 +538,8 @@ static VOID BuildDynamicEdid(_In_ const IDD_PORT_CTX *ACtx, _Out_writes_(128) BY
     /* Descriptor 3 (offset 90): Monitor Name, one per port */
     Edid[90] = 0x00; Edid[91] = 0x00; Edid[92] = 0x00; Edid[93] = 0xFC; Edid[94] = 0x00;
     {
-        const char *Name = (ACtx->Port == 0u) ? "USB-C 1\n     " : "USB-C 2\n     ";
-        memcpy(&Edid[95], Name, 13);
+        memcpy(&Edid[95], "USB-C 1\n     ", 13);
+        Edid[101] = (BYTE)('1' + ACtx->Port);
     }
 
     /* Descriptor 4 (offset 108): dynamically discovered internal panel DTD so Duplicate/Clone works on any Mac */

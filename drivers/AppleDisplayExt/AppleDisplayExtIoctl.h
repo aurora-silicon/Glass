@@ -17,6 +17,10 @@
 #define APPLE_DISPEXT_WIN32_DEVICE_NAME   "\\\\.\\AppleDisplayExt"
 #define APPLE_DISPEXT_WIN32_DEVICE_NAME_W L"\\\\.\\AppleDisplayExt"
 
+/* "<device name>\\<port>" addresses one USB-C port, numbered as AppleTypeC does. Several
+ * ports can share one display engine; a port that has none reads as STATE_INIT. */
+#define APPLE_DISPEXT_MAX_PORTS           4u
+
 #define APPLE_DISPEXT_MAX_MODES           128u
 
 /* Driver state machine values */
@@ -120,8 +124,8 @@ typedef struct _APPLE_DISPEXT_COLOR_CFG {
 
 /* -------------------------------------------------------------------------
  * Bring-up diagnostics: read-only snapshot of one port's dcpext ASC and DARTs.
+ * STATUS_DEVICE_NOT_READY until a display has made the driver map that dcpext.
  * ------------------------------------------------------------------------- */
-#define APPLE_DISPEXT_DIAG_MAX_PORTS      2u
 #define APPLE_DISPEXT_DIAG_MAX_RUNS       96u
 
 typedef struct _APPLE_DISPEXT_DART_RUN {
