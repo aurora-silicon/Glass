@@ -1228,6 +1228,7 @@ typedef struct _APPLE_CPUFREQ_PMGR_SLOT {
 typedef struct _APPLE_CPUFREQ_PMGR_SCAN {
     const APPLE_CPUFREQ_SOC_PROFILE *Profile;
     APPLE_CPUFREQ_PMGR_SLOT Slots[2]; /* 0: /arm-io/pmgr, 1: /arm-io/pmgr-child */
+    uint32_t LiveCpuMask[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
 } APPLE_CPUFREQ_PMGR_SCAN;
 
 static int
@@ -1246,6 +1247,22 @@ CpuFreqPmgrScanCallback(
     APPLE_CPUFREQ_PMGR_SLOT *slot;
     uint32_t i;
     (void)propRawSize;
+
+    if (depth == 2u && AppleAdtStrEq(path[1], pathLen[1], "cpus")) {
+        if (AppleAdtStrEq(propName, 32u, "cpu-id") && propSize == 4u) {
+            uint32_t uid = AppleAdtRd32(propVal);
+            for (i = 0u; i < scan->Profile->DomainCount && i < APPLE_CPUFREQ_CORE_MAX_DOMAINS; i++) {
+                const APPLE_CPUFREQ_DOMAIN_DESC *d = &scan->Profile->Domains[i];
+                if (uid >= d->FirstCpuUid && uid < d->FirstCpuUid + d->Members) {
+                    uint32_t bit = uid - d->FirstCpuUid;
+                    if (bit < 32u)
+                        scan->LiveCpuMask[i] |= (1u << bit);
+                    break;
+                }
+            }
+        }
+        return 1;
+    }
 
     if (depth != 2u || !AppleAdtStrEq(path[1], pathLen[1], "arm-io"))
         return 1;
@@ -1445,6 +1462,7 @@ AppleCpuFreqResolveProfileFromAdt(
             Out->StateMhzStorage[i][s] = (d->StateMhz != NULL) ? d->StateMhz[s] : 0u;
         d->StateMhz = Out->StateMhzStorage[i];
         d->StateTableLen = copyLen;
+        Out->LiveDomainMembers[i] = d->Members;
     }
 
     if (AdtBuf != NULL && AdtSize >= 64u) {
@@ -1457,6 +1475,14 @@ AppleCpuFreqResolveProfileFromAdt(
         if (AppleAdtWalkProps(AdtBuf, AdtSize, CpuFreqPmgrScanCallback, &scan)) {
             for (i = 0u; i < Out->Profile.DomainCount; i++) {
                 const APPLE_CPUFREQ_PMGR_SLOT *chosen = NULL;
+                uint32_t liveMask = scan.LiveCpuMask[i];
+                uint32_t liveCount = 0u;
+                while (liveMask != 0u) {
+                    liveCount += (liveMask & 1u);
+                    liveMask >>= 1u;
+                }
+                if (liveCount > 0u && liveCount <= Out->Profile.Domains[i].Members)
+                    Out->LiveDomainMembers[i] = liveCount;
                 if (scan.Slots[0].OppVal[i] != NULL) {
                     chosen = &scan.Slots[0];
                 } else if (scan.Slots[1].OppVal[i] != NULL) {
