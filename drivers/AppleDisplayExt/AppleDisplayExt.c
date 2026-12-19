@@ -74,6 +74,10 @@
 
 #define DISPEXT_MAX_AUX_AFK         8u
 
+/* Byte of a raw timing mode that marks one the sink's EDID does not have */
+#define DISPEXT_TIMING_FLAGS        16u
+#define DISPEXT_TIMING_SYNTHETIC    0x40u
+
 #define DISPEXT_DART_PAGE_SIZE      0x4000u
 #define DISPEXT_OOL_BUF_SIZE        0x4000u
 /* The sink's audio formats come in one 32 KiB reply. */
@@ -3876,11 +3880,24 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
             Ctx->Status.LastError = -201;
             return STATUS_IO_TIMEOUT;
         }
-        /* Brief settle so all 0x23/0x24/0x2a OPEN handshakes complete */
-        for (Polls = 0; Polls < 200u; Polls++) {
+        /* Settle so the opens of all services complete */
+        for (Polls = 0; Polls < 300u; Polls++) {
             DispExtPumpOnce(Ctx);
             DispExtDrainAllRx(Ctx);
             DispExtSleepMs(1u);
+        }
+        /* A fresh iBoot session is powered: switch it off, or the pipe scans out
+         * a null surface until the first SET_SURFACE (as iomfb_iboot.c does). */
+        if (Ctx->IbootAnnounced) {
+            uint8_t Req[ASI_DCP_IB_SET_POWER_MSG_SIZE];
+            size_t ReqLen = asi_dcp_ib_set_power_pack(false, Req);
+
+            (VOID)DispExtIbootCmd(Ctx, ASI_DCP_IB_OP_SET_POWER, Req, ReqLen, NULL, 0u, NULL, TRUE);
+            for (Polls = 0; Polls < 50u; Polls++) {
+                DispExtPumpOnce(Ctx);
+                DispExtDrainAllRx(Ctx);
+                DispExtSleepMs(1u);
+            }
         }
         Ctx->Status.State = APPLE_DISPEXT_STATE_DPTX_READY;
     }
@@ -3888,7 +3905,7 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
     return STATUS_SUCCESS;
 }
 
-/* Steps 6-14: connect the sink on this port, read its modes and start scanout */
+/* Steps 6-15: connect the sink on this port, read its modes and start scanout */
 static NTSTATUS DispExtConnectSink(
     _Inout_ PDISPEXT_CONTEXT Ctx, _In_ const APPLE_TYPEC_DP_STATE_RESPONSE *Sink)
 {
@@ -3916,7 +3933,10 @@ static NTSTATUS DispExtConnectSink(
         (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_SET_RATE, &RReq, sizeof(RReq), NULL, 0);
         Ctx->LinkRateMbps = RReq.LinkRateMbps;
         Ctx->Status.LinkRateMbps = RReq.LinkRateMbps;
-        Ctx->Status.ActiveLanes = (Sink->MaxLanes != 0u) ? Sink->MaxLanes : 2u;
+        Ctx->LinkRateEnum = DispExtMbpsToRateEnum(RReq.LinkRateMbps);
+        Ctx->MaxLanes = (Sink->MaxLanes >= 2u && Sink->MaxLanes <= 4u) ? Sink->MaxLanes : 2u;
+        Ctx->ActiveLanes = Ctx->MaxLanes;
+        Ctx->Status.ActiveLanes = Ctx->ActiveLanes;
     }
     Ctx->LinkAsserted = TRUE;
     Ctx->Status.LastStep = STEP_DPTX_CONNECT;
@@ -3941,8 +3961,9 @@ static NTSTATUS DispExtConnectSink(
         DispExtSleepMs(1u);
     }
 
-    /* Step 9: Discover 0x23 iBoot (AFKV2 or legacy v1) + SET_POWER(true) */
-    Ctx->Status.LastStep = STEP_IBOOT_SET_POWER;
+    /* Step 9: Discover 0x23 iBoot (AFKV2 or legacy v1). The display stays off until
+     * a surface is set (step 13). */
+    Ctx->Status.LastStep = STEP_IBOOT_WAIT_HPD;
     if (!Ctx->IbootAnnounced) {
         for (Polls = 0; Polls < 500u && !Ctx->IbootAnnounced; Polls++) {
             DispExtPumpOnce(Ctx);
@@ -3959,17 +3980,9 @@ static NTSTATUS DispExtConnectSink(
             return STATUS_IO_TIMEOUT;
         }
     }
-    ReqLen = asi_dcp_ib_set_power_pack(true, Req);
-    rc = DispExtIbootCmd(Ctx, ASI_DCP_IB_OP_SET_POWER, Req, ReqLen, NULL, 0u, NULL, TRUE);
-    if (rc == ASI_DCP_IBOOT_RUNTIME_OK) {
-        Ctx->Status.PowerOn = 1u;
-    } else {
-        Ctx->Status.FbIova[1] = ((uint64_t)(uint32_t)rc << 32) | (uint64_t)Ctx->IbootReplyRetcode;
-    }
 
     /* Step 10: Wait for HPD + modes (pumping EP 0x2a callbacks while DP link trains!) */
-    Ctx->Status.LastStep = STEP_IBOOT_WAIT_HPD;
-    for (Polls = 0; Polls < 160u; Polls++) {
+    for (Polls = 0; Polls < 200u; Polls++) {
         ULONG Sub;
         if (InterlockedCompareExchange(&Ctx->Stopping, 0, 0) != 0) {
             return STATUS_CANCELLED;
@@ -3991,7 +4004,7 @@ static NTSTATUS DispExtConnectSink(
                 Ctx->Status.Hpd = Hpd ? 1u : 0u;
                 Ctx->Status.TimingModeCount = TimingCnt;
                 Ctx->Status.ColorModeCount = ColorCnt;
-                if (Hpd && TimingCnt > 0u) {
+                if (Hpd && TimingCnt > 0u && ColorCnt > 0u) {
                     break;
                 }
             }
@@ -4004,7 +4017,7 @@ static NTSTATUS DispExtConnectSink(
     }
     Ctx->Status.State = APPLE_DISPEXT_STATE_HPD_HIGH;
 
-    /* Step 11: Query timing & color modes */
+    /* Step 11: Query timing & color modes while the display is still off */
     Ctx->Status.LastStep = STEP_IBOOT_GET_MODES;
     ReqLen = asi_dcp_ib_get_timing_modes_pack(Req);
     RespLen = 0;
@@ -4044,6 +4057,10 @@ static NTSTATUS DispExtConnectSink(
                         Score = 5000000u + FpsInt;
                     } else {
                         Score = W * H + FpsInt;
+                    }
+                    /* Modes of the sink's EDID before those an adapter made up. */
+                    if ((Ctx->RawTimingModes[i][DISPEXT_TIMING_FLAGS] & DISPEXT_TIMING_SYNTHETIC) == 0u) {
+                        Score += 100000000u;
                     }
                     if (Score > BestScore) {
                         BestScore = Score;
@@ -4108,26 +4125,7 @@ static NTSTATUS DispExtConnectSink(
         Ctx->ActiveColorIdx = BestColor;
     }
 
-    /* Step 12: SET_MODE */
-    Ctx->Status.LastStep = STEP_IBOOT_SET_MODE;
     Ctx->ActiveTimingIdx = BestIdx;
-    ReqLen = asi_dcp_ib_set_mode_pack(
-        Ctx->RawTimingModes[Ctx->ActiveTimingIdx],
-        Ctx->RawColorModes[Ctx->ActiveColorIdx],
-        Req);
-    rc = DispExtIbootCmd(Ctx, ASI_DCP_IB_OP_SET_MODE, Req, ReqLen, NULL, 0u, NULL, TRUE);
-    if (rc != ASI_DCP_IBOOT_RUNTIME_OK) {
-        Ctx->Status.LastError = rc;
-        return STATUS_IO_DEVICE_ERROR;
-    }
-
-    /* Pump EP 0x2a callbacks triggered by SET_MODE so link/xbar settles before initial swap */
-    for (Polls = 0; Polls < 10u; Polls++) {
-        DispExtPumpOnce(Ctx);
-        DispExtDrainAllRx(Ctx);
-        DispExtSleepMs(2u);
-    }
-
     Ctx->Status.ActiveWidth  = Ctx->Status.Modes[BestIdx].Width;
     Ctx->Status.ActiveHeight = Ctx->Status.Modes[BestIdx].Height;
     Ctx->Status.ActiveFps    = Ctx->Status.Modes[BestIdx].FpsInt +
@@ -4135,7 +4133,7 @@ static NTSTATUS DispExtConnectSink(
     /* Align stride to 64 bytes */
     Ctx->Status.ActiveStride = ((Ctx->Status.ActiveWidth * 4u) + 63u) & ~63u;
 
-    /* Step 13: Allocate triple-buffered scanout in dart-dispext SID 0 */
+    /* Step 12: Allocate triple-buffered scanout in dart-dispext SID 0 */
     Ctx->Status.LastStep = STEP_ALLOC_FB;
     for (i = 0; i < DISPEXT_FB_COUNT; i++) {
         if (!Ctx->Fb[i].Mapped) {
@@ -4151,10 +4149,54 @@ static NTSTATUS DispExtConnectSink(
         }
     }
 
-    /* Step 14: Draw initial SMPTE test pattern and swap! */
+    /* Step 13: Show the test pattern first, then power on, so that the pipe never
+     * fetches from a null surface. */
+    if (Ctx->Status.ActiveWidth > 0u && Ctx->Status.ActiveHeight > 0u &&
+        (uint64_t)Ctx->Status.ActiveStride * (uint64_t)Ctx->Status.ActiveHeight <= Ctx->Fb[0].Size) {
+        DispExtDrawTestPattern(
+            Ctx->Fb[0].CpuVa, Ctx->Status.ActiveWidth, Ctx->Status.ActiveHeight, Ctx->Status.ActiveStride, 0u);
+    }
+    (VOID)DispExtSwapBuffer(Ctx, 0u);
+    for (Polls = 0; Polls < 50u; Polls++) {
+        DispExtPumpOnce(Ctx);
+        DispExtDrainAllRx(Ctx);
+        DispExtSleepMs(1u);
+    }
+    Ctx->Status.LastStep = STEP_IBOOT_SET_POWER;
+    ReqLen = asi_dcp_ib_set_power_pack(true, Req);
+    rc = DispExtIbootCmd(Ctx, ASI_DCP_IB_OP_SET_POWER, Req, ReqLen, NULL, 0u, NULL, TRUE);
+    if (rc == ASI_DCP_IBOOT_RUNTIME_OK) {
+        Ctx->Status.PowerOn = 1u;
+    } else {
+        Ctx->Status.FbIova[1] = ((uint64_t)(uint32_t)rc << 32) | (uint64_t)Ctx->IbootReplyRetcode;
+    }
+    for (Polls = 0; Polls < 150u; Polls++) {
+        DispExtPumpOnce(Ctx);
+        DispExtDrainAllRx(Ctx);
+        DispExtSleepMs(1u);
+    }
+
+    /* Step 14: SET_MODE */
+    Ctx->Status.LastStep = STEP_IBOOT_SET_MODE;
+    ReqLen = asi_dcp_ib_set_mode_pack(
+        Ctx->RawTimingModes[Ctx->ActiveTimingIdx],
+        Ctx->RawColorModes[Ctx->ActiveColorIdx],
+        Req);
+    rc = DispExtIbootCmd(Ctx, ASI_DCP_IB_OP_SET_MODE, Req, ReqLen, NULL, 0u, NULL, TRUE);
+    if (rc != ASI_DCP_IBOOT_RUNTIME_OK) {
+        Ctx->Status.LastError = rc;
+        return STATUS_IO_DEVICE_ERROR;
+    }
+
+    /* Pump the callbacks triggered by SET_MODE so link/xbar settles before the swap */
+    for (Polls = 0; Polls < 10u; Polls++) {
+        DispExtPumpOnce(Ctx);
+        DispExtDrainAllRx(Ctx);
+        DispExtSleepMs(2u);
+    }
+
+    /* Step 15: Swap again now that the mode is set */
     Ctx->Status.LastStep = STEP_INITIAL_SWAP;
-    DispExtDrawTestPattern(
-        Ctx->Fb[0].CpuVa, Ctx->Status.ActiveWidth, Ctx->Status.ActiveHeight, Ctx->Status.ActiveStride, 0u);
     Status = DispExtSwapBuffer(Ctx, 0u);
     if (!NT_SUCCESS(Status)) {
         return Status;
@@ -4797,17 +4839,22 @@ static VOID DispExtEvtIoDeviceControl(
             Status = STATUS_DEVICE_NOT_READY;
         } else {
             uint32_t i, BestIdx = 0xFFFFFFFFu, BestDiff = 0xFFFFFFFFu;
+            BOOLEAN BestSynthetic = TRUE;
             for (i = 0; i < Ctx->TimingModeCount && i < APPLE_DISPEXT_MAX_MODES; i++) {
                 uint32_t mw = Ctx->Status.Modes[i].Width;
                 uint32_t mh = Ctx->Status.Modes[i].Height;
                 uint32_t mf = Ctx->Status.Modes[i].FpsInt +
                               ((Ctx->Status.Modes[i].FpsFrac >= 32768u) ? 1u : 0u);
                 uint32_t stride = ((mw * 4u) + 63u) & ~63u;
+                BOOLEAN Synthetic =
+                    ((Ctx->RawTimingModes[i][DISPEXT_TIMING_FLAGS] & DISPEXT_TIMING_SYNTHETIC) != 0u);
                 if (!Ctx->Status.Modes[i].Valid) continue;
                 if (mw != ModeReq->Width || mh != ModeReq->Height) continue;
                 if ((uint64_t)stride * (uint64_t)mh > DISPEXT_FB_SIZE) continue;
                 uint32_t diff = (mf >= ModeReq->FpsInt) ? (mf - ModeReq->FpsInt) : (ModeReq->FpsInt - mf);
-                if (diff < BestDiff) {
+                if (BestIdx == 0xFFFFFFFFu || (!Synthetic && BestSynthetic) ||
+                    (Synthetic == BestSynthetic && diff < BestDiff)) {
+                    BestSynthetic = Synthetic;
                     BestDiff = diff;
                     BestIdx = i;
                 }
@@ -4828,6 +4875,7 @@ static VOID DispExtEvtIoDeviceControl(
                     ULONG Polls;
                     APPLE_TYPEC_DP_STATE_REQUEST SReq;
                     APPLE_TYPEC_DP_STATE_RESPONSE SResp;
+                    uint32_t Back = (Ctx->FrontFb + 1u) % DISPEXT_FB_COUNT;
                     Ctx->ActiveTimingIdx     = BestIdx;
                     Ctx->Status.ActiveWidth  = Ctx->Status.Modes[BestIdx].Width;
                     Ctx->Status.ActiveHeight = Ctx->Status.Modes[BestIdx].Height;
@@ -4853,7 +4901,19 @@ static VOID DispExtEvtIoDeviceControl(
                         RReq.BringXbarUp = 1u;
                         (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_SET_RATE, &RReq, sizeof(RReq), NULL, 0);
                     }
-                    Status = DispExtSwapBuffer(Ctx, Ctx->FrontFb);
+                    /* The old frame has the old stride: show black until the next one. */
+                    if (Ctx->Fb[Back].CpuVa != NULL &&
+                        (uint64_t)Ctx->Status.ActiveHeight * (uint64_t)Ctx->Status.ActiveStride <= Ctx->Fb[Back].Size) {
+                        uint32_t y, x;
+                        for (y = 0; y < Ctx->Status.ActiveHeight; y++) {
+                            uint32_t *Row = (uint32_t *)(Ctx->Fb[Back].CpuVa + (size_t)y * Ctx->Status.ActiveStride);
+                            for (x = 0; x < Ctx->Status.ActiveWidth; x++) Row[x] = 0xFF000000u;
+                        }
+                        DispExtDrainWriteCombine();
+                        Status = DispExtSwapBuffer(Ctx, Back);
+                    } else {
+                        Status = DispExtSwapBuffer(Ctx, Ctx->FrontFb);
+                    }
                 }
             }
         }
