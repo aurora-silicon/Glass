@@ -259,6 +259,8 @@ VOID AppleMcaClusterDisableClocks(PNTASI_MCA_ADAPTER Adapter, ULONG Cluster)
      * ps_mca0..3 are apple,externally-clocked.
      */
     if (ps_offset != 0 && AppleMcaPmgrIsActive(Adapter, ps_offset)) {
+        AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_PORT_ENABLES,
+                         NTASI_MCA_PORT_ENABLES_CLOCKS, 0);
         AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_SYNCGEN_STATUS,
                          NTASI_MCA_SYNCGEN_STATUS_EN, 0);
         AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_STATUS,

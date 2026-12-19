@@ -225,6 +225,9 @@
  */
 #define NTASI_MCA_RENDER_PERIOD_FRAMES 480u
 #define NTASI_MCA_RENDER_PERIODS       8u
+#define NTASI_MCA_HEADPHONE_PERIOD_FRAMES 240u
+#define NTASI_MCA_HEADPHONE_PERIODS       8u
+#define NTASI_MCA_JACK_POLL_TICKS         25u /* 25 * 4 ms = 100 ms */
 
 /*
  * The snapshot holds exactly one DMA period, so a verifier never has to
@@ -492,6 +495,16 @@ typedef struct _NTASI_MCA_ADAPTER {
      * sense drain cannot interleave on the ring bookkeeping.
      */
     NTASI_MCA_RENDER    Render;
+    NTASI_MCA_RENDER    HeadphoneRender;
+    BOOLEAN             HeadphonePortConnected;
+    BOOLEAN             HeadphonePrepared;
+    BOOLEAN             HeadphoneUnmuted;
+    BOOLEAN             HeadphoneClockHeld;
+    ULONG               JackClockRefCount;
+    ULONG               JackClockRate;
+    ULONG               JackPollTicks;
+    WDFWAITLOCK         JackLock;
+    WDFWORKITEM         JackPollWork;
 
     /*
      * Bring-up phase 1's evidence: one period of the six-channel data the
@@ -523,13 +536,19 @@ typedef struct _NTASI_MCA_ADAPTER {
     /* ACX capture endpoint, owned by AppleMcaAcx.c. */
     PVOID               AcxCircuit;      /* ACXCIRCUIT; opaque here */
     PVOID               AcxStreamContext;
+    PVOID               AcxHeadsetMicJack;
     BOOLEAN             AcxStreamRunning;
 
-    /* ACX render endpoint, owned by AppleMcaAcxRender.c.  Only ever created
-     * when RenderPermitted; see the header comment in that file. */
+    /* ACX render endpoints, owned by AppleMcaAcxRender.c.  Speaker circuit is
+     * only created when RenderPermitted; headphone circuit is independent. */
     PVOID               AcxRenderCircuit;
     PVOID               AcxRenderStreamContext;
     BOOLEAN             AcxRenderStreamRunning;
+
+    PVOID               AcxHeadphoneCircuit;
+    PVOID               AcxHeadphoneStreamContext;
+    PVOID               AcxHeadphoneJack;
+    BOOLEAN             AcxHeadphoneStreamRunning;
 
     WDFSPINLOCK         HwLock;
     NTASI_MCA_TELEMETRY Telemetry;
@@ -632,50 +651,59 @@ ULONG AppleMcaDmaDrain(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE Cap,
 /* ---- render (AppleMcaDma.c) --------------------------------------------- */
 
 NTSTATUS AppleMcaDmaSetupRender(PNTASI_MCA_ADAPTER Adapter,
+                                PNTASI_MCA_RENDER Ren,
                                 const struct ntasi_mca_render_desc *Desc,
                                 ULONG PeriodFrames, ULONG Periods, ULONG SampleRate);
 /* Both of these refuse without a live token: the plan builders they call do. */
 NTSTATUS AppleMcaDmaConfigureRender(PNTASI_MCA_ADAPTER Adapter,
+                                    PNTASI_MCA_RENDER Ren,
                                     struct ntasi_mca_render_auth Auth);
 NTSTATUS AppleMcaDmaStartRender(PNTASI_MCA_ADAPTER Adapter,
+                                PNTASI_MCA_RENDER Ren,
                                 struct ntasi_mca_render_auth Auth);
 /*
  * Set PORT_ENABLES_TX_DATA: the one write that connects the transmit SERDES to
- * the amplifier pins.  Compiled out in bring-up phase 1, where it returns
- * STATUS_NOT_SUPPORTED and the binary contains no path to the pins at all.
+ * the physical pins.  For speakers, compiled out in bring-up phase 1; for the
+ * cluster-2 CS42L84 headphone jack, permitted whenever the jack route is ready.
  */
 NTSTATUS AppleMcaDmaConnectRenderPort(PNTASI_MCA_ADAPTER Adapter,
+                                      PNTASI_MCA_RENDER Ren,
                                       struct ntasi_mca_render_auth Auth);
 NTSTATUS AppleMcaDmaConnectRenderPortT8103(PNTASI_MCA_ADAPTER Adapter);
 VOID     AppleMcaDmaDisconnectRenderPortT8103(PNTASI_MCA_ADAPTER Adapter);
 /* Takes no token.  Silencing must never depend on being allowed to drive. */
 VOID     AppleMcaDmaStopRender(PNTASI_MCA_ADAPTER Adapter);
+VOID     AppleMcaDmaStopRenderStream(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_RENDER Ren);
 /* Give the IOVA window and the TX SRAM carveout back.  PASSIVE_LEVEL. */
-VOID     AppleMcaDmaReleaseRender(PNTASI_MCA_ADAPTER Adapter);
-ULONG    AppleMcaDmaReclaimRender(PNTASI_MCA_ADAPTER Adapter,
+VOID     AppleMcaDmaReleaseRender(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_RENDER Ren);
+ULONG    AppleMcaDmaReclaimRender(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_RENDER Ren,
                                   ULONG64 *OutFirstOffset);
-NTSTATUS AppleMcaDmaQueueRenderPeriod(PNTASI_MCA_ADAPTER Adapter);
+NTSTATUS AppleMcaDmaQueueRenderPeriod(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_RENDER Ren);
 
 /* ---- render (AppleMcaRender.c) ------------------------------------------ */
 
 NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate);
 VOID     AppleMcaRenderStop(PNTASI_MCA_ADAPTER Adapter);
+NTSTATUS AppleMcaHeadphoneStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate);
+VOID     AppleMcaHeadphoneStop(PNTASI_MCA_ADAPTER Adapter);
 VOID     AppleMcaWakeCaptureTimer(PNTASI_MCA_ADAPTER Adapter);
 /* Sync T8103 hardware pin/amp audible state with the speakerguardd v2 lease (PASSIVE_LEVEL). */
 NTSTATUS AppleMcaRenderSyncAudibleT8103(PNTASI_MCA_ADAPTER Adapter);
+/* Called from AppleMcaDmaQueueRenderPeriod with CaptureLock held. */
+VOID     AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
+                                        PNTASI_MCA_RENDER Ren, ULONG64 Offset);
 /* Called from the capture timer with CaptureLock held, after the sense drain. */
 VOID     AppleMcaRenderRefillLocked(PNTASI_MCA_ADAPTER Adapter);
+VOID     AppleMcaHeadphoneRefillLocked(PNTASI_MCA_ADAPTER Adapter);
 
 /* ---- render (AppleMcaAcxRender.c) --------------------------------------- */
 
 NTSTATUS AppleMcaAcxCreateRenderCircuit(PNTASI_MCA_ADAPTER Adapter);
+NTSTATUS AppleMcaAcxCreateHeadphoneCircuit(PNTASI_MCA_ADAPTER Adapter);
 /* Pull up to `Frames` stereo host frames out of the client's packets.  Called
  * with CaptureLock held; returns how many were actually available. */
-/*
- * `Out` must have room for `Frames` stereo frames, i.e. 2 * Frames int32.
- * Never returns more than `Frames`.
- */
-ULONG    AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter, int32_t *Out,
+ULONG    AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter,
+                                      BOOLEAN Headphones, int32_t *Out,
                                       ULONG Frames);
 
 NTSTATUS AppleMcaSenseStart(PNTASI_MCA_ADAPTER Adapter);
@@ -683,8 +711,9 @@ VOID     AppleMcaSenseStop(PNTASI_MCA_ADAPTER Adapter);
 /* Called from the capture timer with CaptureLock held. */
 VOID     AppleMcaSenseDrainLocked(PNTASI_MCA_ADAPTER Adapter);
 
-/* ---- AppleMcaJack.c: the CS42L84 and the headset microphone ------------ */
+/* ---- AppleMcaJack.c: the CS42L84 headphone jack and headset microphone -- */
 
+BOOLEAN  AppleMcaHeadphoneRouteSafe(PNTASI_MCA_ADAPTER Adapter);
 NTSTATUS AppleMcaJackStart(PNTASI_MCA_ADAPTER Adapter);
 VOID     AppleMcaJackStop(PNTASI_MCA_ADAPTER Adapter);
 /* Poll tip/ring sense and re-run headset detection on a change.  PASSIVE. */
@@ -693,14 +722,23 @@ VOID     AppleMcaJackPoll(PNTASI_MCA_ADAPTER Adapter);
 NTSTATUS AppleMcaJackStartCapture(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate,
                                   ULONG SampleWidth);
 VOID     AppleMcaJackStopCapture(PNTASI_MCA_ADAPTER Adapter);
+/* Shared cluster-2 clock & CS42L84 DAC helpers (caller holds JackLock). */
+NTSTATUS AppleMcaJackAcquireClockLocked(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate);
+VOID     AppleMcaJackReleaseClockLocked(PNTASI_MCA_ADAPTER Adapter);
+NTSTATUS AppleMcaJackPrepareHeadphonesLocked(PNTASI_MCA_ADAPTER Adapter);
+NTSTATUS AppleMcaJackUpdateHeadphoneMuteLocked(PNTASI_MCA_ADAPTER Adapter);
+VOID     AppleMcaJackStopHeadphonesLocked(PNTASI_MCA_ADAPTER Adapter);
 /* Called from the capture timer with CaptureLock held. */
 VOID     AppleMcaJackDrainLocked(PNTASI_MCA_ADAPTER Adapter);
 
-/* ---- AppleMcaAcx.c: the ACX capture endpoint --------------------------- */
+/* ---- AppleMcaAcx.c: the ACX capture endpoint & jack detection ---------- */
 
 NTSTATUS AppleMcaAcxPrepareDeviceInit(PWDFDEVICE_INIT DeviceInit);
 NTSTATUS AppleMcaAcxInitializeDevice(PNTASI_MCA_ADAPTER Adapter);
 NTSTATUS AppleMcaAcxCreateCaptureCircuit(PNTASI_MCA_ADAPTER Adapter);
+NTSTATUS AppleMcaAcxCreateJack(PNTASI_MCA_ADAPTER Adapter, PVOID Pin,
+                               BOOLEAN Headphones, PVOID *OutJack);
+VOID     AppleMcaAcxNotifyJackState(PNTASI_MCA_ADAPTER Adapter);
 /* Hand one completed microphone period to the ACX stream, if one is running.
  * Called from the capture timer with CaptureLock held. */
 VOID     AppleMcaAcxDeliverLocked(PNTASI_MCA_ADAPTER Adapter, const VOID *Frames,

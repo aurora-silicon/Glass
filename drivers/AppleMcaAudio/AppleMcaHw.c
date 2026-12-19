@@ -342,6 +342,9 @@ NTSTATUS AppleMcaGpioSetOutput(PNTASI_MCA_ADAPTER Adapter, ULONG Pin, BOOLEAN Hi
 
 /* --------------------------------------------------------------- I2C ---- */
 
+#define MCA_I2C_SMSTA_ERROR ((1u << 25) | (1u << 24) | (1u << 23) | \
+                             (1u << 22) | (1u << 21) | (1u << 6))
+
 static NTSTATUS AppleMcaI2cWaitIdle(PVOID base)
 {
     ULONG waited = 0;
@@ -349,6 +352,10 @@ static NTSTATUS AppleMcaI2cWaitIdle(PVOID base)
     for (;;) {
         ULONG status = AppleMcaRead32(base, NTASI_I2C_REG_SMSTA);
 
+        if ((status & MCA_I2C_SMSTA_ERROR) != 0u) {
+            AppleMcaWrite32(base, NTASI_I2C_REG_SMSTA, NTASI_I2C_SMSTA_CLEAR_ALL);
+            return STATUS_IO_DEVICE_ERROR;
+        }
         if (ntasi_i2c_status_xfer_ended(status)) {
             /* write-1-to-clear */
             AppleMcaWrite32(base, NTASI_I2C_REG_SMSTA, NTASI_I2C_SMSTA_CLEAR_ALL);
