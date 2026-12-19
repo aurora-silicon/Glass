@@ -6,6 +6,7 @@
 #include <acpiioct.h>
 
 #include "../AppleAgxGpu/cores/agx-dsd-core/agx_dsd.h"
+#include "../../common/adt/AppleAdtCore.h"
 
 /* Room for the SMCG _DSD (a few dozen properties); a longer one fails closed. */
 #define APPLE_SMCGPIO_DSD_REPLY_BYTES 4096u
@@ -579,6 +580,60 @@ AppleSmcGpioReadBoardDsd(
                 (ULONG)Context->KeyFormatStatus);
 }
 
+static VOID
+AppleSmcGpioReadLiveAdtDp2Hdmi(PAPPLE_SMCGPIO_CONTEXT Context)
+{
+    PHYSICAL_ADDRESS adtPhys;
+    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+    const uint8_t *probe;
+    const uint8_t *full;
+    uint32_t chipId;
+    uint32_t mapBytes;
+    APPLE_ADT_DP2HDMI_INFO *info;
+
+    Context->Dp2HdmiValid = FALSE;
+    adtPhys.QuadPart = (LONGLONG)adtPa;
+    probe = (const uint8_t *)MmMapIoSpaceEx(adtPhys, APPLE_ADT_PROBE_BYTES,
+                                            PAGE_READONLY);
+    if (probe == NULL)
+        return;
+    chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
+    MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
+    if (chipId == 0u)
+        return;
+
+    mapBytes = AppleAdtMapBytesForChip(chipId);
+    full = (const uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
+    if (full == NULL)
+        return;
+
+    info = (APPLE_ADT_DP2HDMI_INFO *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(*info), APPLE_SMCGPIO_POOL_TAG);
+    if (info != NULL) {
+        if (AppleAdtQueryDp2Hdmi(full, mapBytes, info) &&
+            info->Dp2HdmiPwrValid && info->HdmiPwrValid) {
+            Context->Dp2HdmiValid   = TRUE;
+            Context->Dp2HdmiPwrIs64 = (info->Dp2HdmiPwrIs64 != 0u);
+            Context->Dp2HdmiPwrKey  = info->Dp2HdmiPwrKey;
+            Context->Dp2HdmiPwrLo   = info->Dp2HdmiPwrLo;
+            Context->Dp2HdmiPwrHi   = info->Dp2HdmiPwrHi;
+            Context->HdmiPwrIs64    = (info->HdmiPwrIs64 != 0u);
+            Context->HdmiPwrKey     = info->HdmiPwrKey;
+            Context->HdmiPwrLo      = info->HdmiPwrLo;
+            Context->HdmiPwrHi      = info->HdmiPwrHi;
+            SMCGPIO_LOG(DPFLTR_INFO_LEVEL,
+                        "dp2hdmi live ADT keys: pwr=0x%08x(%s) hdmi=0x%08x(%s)\n",
+                        Context->Dp2HdmiPwrKey,
+                        Context->Dp2HdmiPwrIs64 ? "pKW8" : "pKW4",
+                        Context->HdmiPwrKey,
+                        Context->HdmiPwrIs64 ? "pKW8" : "pKW4");
+        }
+        ExFreePoolWithTag(info, APPLE_SMCGPIO_POOL_TAG);
+    }
+    MmUnmapIoSpace((PVOID)full, mapBytes);
+}
+
 NTSTATUS
 AppleSmcGpioPrepareController(
     WDFDEVICE Device,
@@ -613,6 +668,7 @@ AppleSmcGpioPrepareController(
                 context->Hw.Sram.Physical);
     AppleSmcGpioStageReached(context, APPLE_SMC_GPIO_STAGE_RESOURCES_MAPPED);
     AppleSmcGpioReadBoardDsd(context);
+    AppleSmcGpioReadLiveAdtDp2Hdmi(context);
     AppleSmcGpioPublishTelemetry(context, TRUE);
     /*
      * Publish the context to the preprocess path LAST: from this point the
@@ -2276,6 +2332,95 @@ AppleSmcGpioDiagIo(
         }
         Context->MtpResetLastLevel = in.Key[0];
         AppleSmcGpioPublishPinDiag(Context);
+        break;
+    }
+
+    case APPLE_SMCGPIO_DIAG_SET_DP2HDMI_POWER: {
+        uint32_t was = 0u;
+        uint32_t hdmi5vWasOn = 0u;
+
+        if (in.Version < 3u || in.Key[0] > 2u)
+            return AppleSmcGpioDiagResult(Context, STATUS_INVALID_PARAMETER,
+                                          FALSE);
+        if (!Context->Dp2HdmiValid)
+            return AppleSmcGpioDiagResult(Context, STATUS_NOT_SUPPORTED, FALSE);
+        status = AppleSmcGpioEnsureSession(Context);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, TRUE);
+
+        if (!Context->HdmiPwrIs64) {
+            NTSTATUS rwSt = AppleSmcHwRwU32(&Context->Hw, Context->HdmiPwrKey,
+                                            NTASI_SMCGPIO_CMD_OUTPUT, &was);
+            if (NT_SUCCESS(rwSt) && (was & 1u) != 0u)
+                hdmi5vWasOn = 1u;
+            if (in.Key[0] == 2u) {
+                status = rwSt;
+                if (!NT_SUCCESS(status))
+                    return AppleSmcGpioDiagResult(Context, status, FALSE);
+            }
+        } else if (in.Key[0] == 2u) {
+            status = STATUS_SUCCESS;
+        }
+
+        if (in.Key[0] == 1u) {
+            if (Context->Dp2HdmiPwrIs64) {
+                uint64_t val = ((uint64_t)Context->Dp2HdmiPwrHi << 32) |
+                               (uint64_t)Context->Dp2HdmiPwrLo | 1ULL;
+                status = AppleSmcHwWriteU64(&Context->Hw,
+                                            Context->Dp2HdmiPwrKey, val);
+            } else {
+                status = AppleSmcHwWriteU32(&Context->Hw,
+                                            Context->Dp2HdmiPwrKey, 0x00800001u);
+            }
+            if (!NT_SUCCESS(status))
+                return AppleSmcGpioDiagResult(Context, status, TRUE);
+
+            if (Context->HdmiPwrIs64) {
+                uint64_t val = ((uint64_t)Context->HdmiPwrHi << 32) |
+                               (uint64_t)Context->HdmiPwrLo | 1ULL;
+                status = AppleSmcHwWriteU64(&Context->Hw, Context->HdmiPwrKey,
+                                            val);
+            } else {
+                status = AppleSmcHwWriteU32(&Context->Hw, Context->HdmiPwrKey,
+                                            0x00800001u);
+            }
+            if (!NT_SUCCESS(status))
+                return AppleSmcGpioDiagResult(Context, status, TRUE);
+
+            SMCGPIO_LOG(DPFLTR_INFO_LEVEL,
+                        "dp2hdmi power ON (5v_was=%u raw=0x%x)\n",
+                        hdmi5vWasOn, was);
+        } else if (in.Key[0] == 0u) {
+            if (Context->HdmiPwrIs64) {
+                uint64_t val = (((uint64_t)Context->HdmiPwrHi << 32) |
+                                (uint64_t)Context->HdmiPwrLo) & ~1ULL;
+                status = AppleSmcHwWriteU64(&Context->Hw, Context->HdmiPwrKey,
+                                            val);
+            } else {
+                status = AppleSmcHwWriteU32(&Context->Hw, Context->HdmiPwrKey,
+                                            0x00800000u);
+            }
+            if (!NT_SUCCESS(status))
+                return AppleSmcGpioDiagResult(Context, status, TRUE);
+
+            if (Context->Dp2HdmiPwrIs64) {
+                uint64_t val = (((uint64_t)Context->Dp2HdmiPwrHi << 32) |
+                                (uint64_t)Context->Dp2HdmiPwrLo) & ~1ULL;
+                status = AppleSmcHwWriteU64(&Context->Hw,
+                                            Context->Dp2HdmiPwrKey, val);
+            } else {
+                status = AppleSmcHwWriteU32(&Context->Hw,
+                                            Context->Dp2HdmiPwrKey, 0x00800000u);
+            }
+            if (!NT_SUCCESS(status))
+                return AppleSmcGpioDiagResult(Context, status, TRUE);
+
+            SMCGPIO_LOG(DPFLTR_INFO_LEVEL, "dp2hdmi power OFF\n");
+        }
+
+        out.Size = 8u;
+        RtlCopyMemory(out.Data + 0u, &hdmi5vWasOn, sizeof(uint32_t));
+        RtlCopyMemory(out.Data + 4u, &was, sizeof(uint32_t));
         break;
     }
 

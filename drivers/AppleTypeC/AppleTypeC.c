@@ -16,6 +16,24 @@
 #include "../../common/adt/AppleAdtCore.h"
 #include "AppleTypeCDpT8142.h"
 #include "../AppleUsb4/AppleUsb4Ioctl.h"
+#include "../AppleSmcGpio/AppleSmcGpioIoctl.h"
+
+/* Byte-identical to GUID_DEVINTERFACE_APPLE_SMC in ../AppleSmc/AppleSmcIoctl.h */
+static const GUID kTypecSmcInterfaceGuid = {
+    0x7f3ea6f2U, 0x96a4U, 0x4c0fU,
+    { 0xb6U, 0xa8U, 0x2aU, 0x8aU, 0x55U, 0xe0U, 0xbeU, 0x26U }
+};
+
+#ifndef IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION
+#define IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION 0x00480008u
+#endif
+
+/* Apple GPIO pin register bits (matching Aura adt_gpio.h) */
+#define TYPEC_GPIO_PIN_DATA      (1u << 0)
+#define TYPEC_GPIO_PIN_MODE_MASK (7u << 1)
+#define TYPEC_GPIO_PIN_MODE_OUT  (1u << 1)
+#define TYPEC_GPIO_PIN_PERIPH    (3u << 5)
+#define TYPEC_GPIO_PIN_INPUT_EN  (1u << 9)
 
 #define TYPEC_LOG(_lvl, _fmt, ...) \
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, (_lvl), "AppleTypeC: " _fmt, ##__VA_ARGS__)
@@ -372,8 +390,8 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6030 = {
     .SupportsDpAltMode   = TRUE,
     .DpXbarKind          = AppleTypeCDpXbarT6030,
     .DpXbarOffset        = ATC_T8142_DPXBAR_OFFSET,
-    /* T6030 has dcpext0 (state 0) and dcpext1 (state 2); port 2 routes to dcpext0. */
-    .DpXbarState         = { 0u,    2u,    0u,    0u    },
+    /* T6030 has dcpext0 (state 0) and dcpext1 (state 2); port 2 -> dcpext0, port 3 (HDMI) -> dcpext1. */
+    .DpXbarState         = { 0u,    2u,    0u,    2u    },
     .HpmBus              = { 0u,    0u,    1u,    0u    },
     .HpmUsid             = { 0x0Cu, 0x0Au, 0x08u, 0xFFu },
 };
@@ -1362,7 +1380,34 @@ static NTSTATUS AtcPhyConfigureMode(
 
     /* On a proxy-shared USB4-only port, Aura owns USB2PHY, DWC3, and PIPEHANDLER.
      * Never touch USB2 or PIPE; only power/configure the high-speed ACIOPHY core for USB4/TBT. */
-    if (Port->ProxyUsb4Only) {
+    /* Fixed built-in HDMI port (atc-phyN port-type=6) has no USB2PHY/PIPEHANDLER/HPM. */
+    if (Port->FixedHdmi) {
+        if (Ctx->Profile != NULL && Ctx->Profile->SupportsDpAltMode && Port->Core != NULL) {
+            volatile uint8_t *xbar = PortDpxbarBase(Ctx->Profile, Port);
+            if (Port->DpXbarLinkUp && xbar != NULL) {
+                (void)TypecDpxbarLinkDown(Ctx->Profile->DpXbarKind, xbar, Port->DpXbarState);
+                Port->DpXbarLinkUp = FALSE;
+            }
+            if (Port->DpLinkRateMbps != 0u || Port->DpActivePairs != 0u) {
+                (void)AtcT8122DpLinkStop(Port->Core, Port->DpActivePairs);
+                Port->DpLinkRateMbps = 0u;
+                Port->DpActivePairs = 0u;
+            }
+            if (Port->DpAuxOn) {
+                AtcT8122DpAuxOff(Port->Core);
+                Port->DpAuxOn = FALSE;
+            }
+            Port->DpXbarRouted = FALSE;
+        }
+        if (Mode != APPLE_TYPEC_MODE_DP) {
+            (void)AtcPhyPowerOff(Port);
+            Port->ActivePhyMode = APPLE_TYPEC_MODE_OFF;
+            Port->ActiveFlipped = Flipped;
+            Port->ReconfigCount++;
+            TYPEC_LOG(DPFLTR_INFO_LEVEL, "port%u (fixed-hdmi): configured mode=OFF\n", Port->PortIndex);
+            return STATUS_SUCCESS;
+        }
+    } else if (Port->ProxyUsb4Only) {
         if (Mode != APPLE_TYPEC_MODE_USB4) {
             if (Port->ActivePhyMode == APPLE_TYPEC_MODE_USB4) {
                 (void)AtcPhyPowerOff(Port);
@@ -1434,9 +1479,27 @@ static NTSTATUS AtcPhyConfigureMode(
         return st;
     }
 
-    /* Apply live iBoot ADT tunables from 'AUCT' reserved handoff */
+    /* Apply live iBoot ADT tunables from 'AUCT' reserved handoff (or live ADT for fixed HDMI) */
     ULONG nAxi = ApplyHandoffSection(Ctx, AURA_USBC_SEC_ATCPHY_AXI2AF, p, Port->Axi2af, Port->Axi2afLen);
     ULONG nCmn = ApplyHandoffSection(Ctx, AURA_USBC_SEC_ATCPHY_COMMON_B, p, Port->Core, Port->CoreLen);
+    if (nAxi == 0u && Port->AdtAxiTunables != NULL && Port->Axi2af != NULL) {
+        for (uint32_t ti = 0u; ti < Port->AdtAxiTunableCount; ti++) {
+            uint32_t off = Port->AdtAxiTunables[ti].Offset;
+            if ((off & 3u) == 0u && off + 4u <= Port->Axi2afLen) {
+                RegMask32(Port->Axi2af, off, Port->AdtAxiTunables[ti].Mask, Port->AdtAxiTunables[ti].Value);
+                nAxi++;
+            }
+        }
+    }
+    if (nCmn == 0u && Port->AdtCmnTunables != NULL && Port->Core != NULL) {
+        for (uint32_t ti = 0u; ti < Port->AdtCmnTunableCount; ti++) {
+            uint32_t off = Port->AdtCmnTunables[ti].Offset;
+            if ((off & 3u) == 0u && off + 4u <= Port->CoreLen) {
+                RegMask32(Port->Core, off, Port->AdtCmnTunables[ti].Mask, Port->AdtCmnTunables[ti].Value);
+                nCmn++;
+            }
+        }
+    }
     ULONG nLn = 0;
 
     if (Mode == APPLE_TYPEC_MODE_USB3) {
@@ -1450,7 +1513,9 @@ static NTSTATUS AtcPhyConfigureMode(
         nAxi += ApplyHandoffSection(Ctx, AURA_USBC_SEC_ATCPHY_LIOA, p, Port->Lioa, Port->LioaLen);
     }
 
-    BOOLEAN wakeAndRcal = (Ctx->Profile->WakeAndRcalAllModes || Mode == APPLE_TYPEC_MODE_USB3);
+    BOOLEAN wakeAndRcal = (Ctx->Profile->WakeAndRcalAllModes ||
+                           Mode == APPLE_TYPEC_MODE_USB3 ||
+                           Mode == APPLE_TYPEC_MODE_DP);
     if (wakeAndRcal) {
         AtcPhyWakeCommonT8122(Port);
     }
@@ -1571,8 +1636,301 @@ static void UpdatePortSnapshot(PAPPLE_TYPEC_PORT_STATE Port, uint32_t ModeCc,
     s->LastError     = Port->LastError;
 }
 
+static NTSTATUS TypecCallSmcDp2HdmiPower(UCHAR Action, BOOLEAN *OutHdmi5vWasOn) {
+    PWSTR links = NULL;
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attrs;
+    IO_STATUS_BLOCK iosb;
+    HANDLE handle = NULL;
+    APPLE_SMCGPIO_DIAG_IN in;
+    APPLE_SMCGPIO_DIAG_OUT out;
+    NTSTATUS status;
+
+    if (OutHdmi5vWasOn != NULL) {
+        *OutHdmi5vWasOn = FALSE;
+    }
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    status = IoGetDeviceInterfaces(&kTypecSmcInterfaceGuid, NULL, 0, &links);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (links == NULL || links[0] == UNICODE_NULL) {
+        if (links != NULL) {
+            ExFreePool(links);
+        }
+        return STATUS_DEVICE_DOES_NOT_EXIST;
+    }
+    RtlInitUnicodeString(&name, links);
+    InitializeObjectAttributes(&attrs, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    RtlZeroMemory(&iosb, sizeof(iosb));
+    status = ZwCreateFile(&handle, FILE_READ_DATA | SYNCHRONIZE, &attrs, &iosb, NULL,
+                          FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    ExFreePool(links);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    RtlZeroMemory(&in, sizeof(in));
+    RtlZeroMemory(&out, sizeof(out));
+    in.Version  = APPLE_SMCGPIO_DIAG_VERSION;
+    in.Function = APPLE_SMCGPIO_DIAG_SET_DP2HDMI_POWER;
+    in.Key[0]   = Action;
+    RtlZeroMemory(&iosb, sizeof(iosb));
+    status = ZwDeviceIoControlFile(handle, NULL, NULL, NULL, &iosb,
+                                   IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION,
+                                   &in, sizeof(in), &out, sizeof(out));
+    if (status == STATUS_PENDING) {
+        status = STATUS_INVALID_DEVICE_STATE;
+    }
+    (VOID)ZwClose(handle);
+
+    if (NT_SUCCESS(status) && OutHdmi5vWasOn != NULL && out.Size >= 4u) {
+        uint32_t wasOn = 0u;
+        RtlCopyMemory(&wasOn, out.Data, sizeof(wasOn));
+        *OutHdmi5vWasOn = (wasOn != 0u) ? TRUE : FALSE;
+    }
+    return status;
+}
+
+static void EnsureFixedHdmiPmgrOn(PAPPLE_TYPEC_PORT_STATE Port) {
+    for (uint32_t i = 0u; i < Port->HdmiPmgrCount && i < ARRAYSIZE(Port->HdmiPmgrEntryPage); i++) {
+        uint8_t pageIdx = Port->HdmiPmgrEntryPage[i];
+        uint32_t off    = Port->HdmiPmgrEntryOff[i];
+        volatile uint8_t *base;
+        if (pageIdx >= Port->HdmiPmgrPageCount || pageIdx >= ARRAYSIZE(Port->HdmiPmgrPages)) {
+            continue;
+        }
+        base = Port->HdmiPmgrPages[pageIdx];
+        if (base == NULL || off + 4u > 0x1000u) {
+            continue;
+        }
+        uint32_t val = RegRead32(base, off);
+        if ((val & 0xF0u) != 0xF0u) {
+            RegWrite32(base, off, (val & ~0xFu) | 0xFu);
+            (void)PollReg32(base, off, 0xF0u, 0xF0u, 5000);
+        }
+    }
+}
+
+static void UnmapFixedHdmiPmgrPages(PAPPLE_TYPEC_PORT_STATE Port) {
+    for (uint32_t i = 0u; i < Port->HdmiPmgrPageCount && i < ARRAYSIZE(Port->HdmiPmgrPages); i++) {
+        if (Port->HdmiPmgrPages[i] != NULL) {
+            MmUnmapIoSpace((PVOID)Port->HdmiPmgrPages[i], 0x1000u);
+            Port->HdmiPmgrPages[i] = NULL;
+        }
+        Port->HdmiPmgrPagePas[i] = 0ULL;
+    }
+    Port->HdmiPmgrPageCount = 0u;
+    Port->HdmiPmgrCount     = 0u;
+}
+
+static void PowerOffFixedHdmiRailsLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
+    for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+        PAPPLE_TYPEC_PORT_STATE port = &Ctx->Ports[p];
+        if (!port->Present || !port->FixedHdmi) {
+            continue;
+        }
+        if (port->HdmiPowerRequested) {
+            NTSTATUS pwrSt = TypecCallSmcDp2HdmiPower(0u, NULL);
+            TYPEC_LOG(NT_SUCCESS(pwrSt) ? DPFLTR_INFO_LEVEL : DPFLTR_WARNING_LEVEL,
+                      "port%u (fixed-hdmi): PCON + HDMI +5V power OFF via SMC (status=0x%08x)\n",
+                      port->PortIndex, (uint32_t)pwrSt);
+        }
+        port->HdmiPowerRequested    = FALSE;
+        port->Hdmi5vWasOn           = FALSE;
+        port->HdmiInitialSettleDone = FALSE;
+    }
+}
+
+static int SampleFixedHdmiHpd(PAPPLE_TYPEC_PORT_STATE Port, uint32_t *OutCfg) {
+    if (Port->HdmiHpdGpio == NULL || (Port->HdmiHpdPin + 1u) * 4u > Port->HdmiHpdGpioLen) {
+        if (OutCfg != NULL) *OutCfg = 0u;
+        return -1;
+    }
+    uint32_t cfg = RegRead32(Port->HdmiHpdGpio, Port->HdmiHpdPin * 4u);
+    if (OutCfg != NULL) {
+        *OutCfg = cfg;
+    }
+    if ((cfg & TYPEC_GPIO_PIN_MODE_MASK) == TYPEC_GPIO_PIN_MODE_OUT ||
+        (cfg & TYPEC_GPIO_PIN_PERIPH) != 0u ||
+        (cfg & TYPEC_GPIO_PIN_INPUT_EN) == 0u) {
+        return -1;
+    }
+    BOOLEAN high = ((cfg & TYPEC_GPIO_PIN_DATA) != 0u) ? TRUE : FALSE;
+    return (high == Port->HdmiHpdActiveHigh) ? 1 : 0;
+}
+
+static void PollFixedHdmiPortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port, BOOLEAN ForceApply) {
+    EnsureFixedHdmiPmgrOn(Port);
+
+    if (!Port->HdmiPowerRequested) {
+        BOOLEAN wasOn = FALSE;
+        NTSTATUS pwrSt = TypecCallSmcDp2HdmiPower(1u, &wasOn);
+        if (NT_SUCCESS(pwrSt)) {
+            Port->HdmiPowerRequested = TRUE;
+            Port->Hdmi5vWasOn        = wasOn;
+            TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                      "port%u (fixed-hdmi): PCON + HDMI +5V enabled via SMC (5v_was=%u)\n",
+                      Port->PortIndex, wasOn ? 1u : 0u);
+        } else {
+            /* AppleSmcGpio may still be starting; retry on the next poll tick,
+             * while still publishing live snapshot + GPIO cfg for diagnostics. */
+            uint32_t earlyCfg = 0u;
+            int earlyHpd = SampleFixedHdmiHpd(Port, &earlyCfg);
+            Port->LastError = (uint32_t)pwrSt;
+            Port->Snapshot.Present        = 1u;
+            Port->Snapshot.PortIndex      = Port->PortIndex;
+            Port->Snapshot.HpmUsid        = 0xFFu;
+            Port->Snapshot.ModeFourCc     = 0x494D4448u; /* 'HDMI' */
+            Port->Snapshot.AceStatus      = earlyCfg;
+            Port->Snapshot.AcePowerStatus = (earlyHpd >= 0 ? 4u : 0u) | (earlyHpd > 0 ? 8u : 0u);
+            Port->Snapshot.ActivePhyMode  = Port->ActivePhyMode;
+            Port->Snapshot.LastError      = Port->LastError;
+            return;
+        }
+    }
+
+    uint32_t cfg = 0u;
+    int hpd = SampleFixedHdmiHpd(Port, &cfg);
+    if (hpd == 0 && !Port->HdmiInitialSettleDone && !Port->Hdmi5vWasOn) {
+        /* Sinks assert HPD only after seeing +5 V; allow up to 2 s settle once after turning 5 V on. */
+        LARGE_INTEGER delay;
+        delay.QuadPart = -(20LL * 10000LL); /* 20 ms */
+        for (int i = 0; i < 100 && hpd == 0 && !Ctx->Stopping; i++) {
+            KeDelayExecutionThread(KernelMode, FALSE, &delay);
+            hpd = SampleFixedHdmiHpd(Port, &cfg);
+        }
+    }
+    if (!Port->HdmiInitialSettleDone) {
+        Port->HdmiInitialSettleDone = TRUE;
+        TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                  "port%u (fixed-hdmi): initial HPD=%d cfg=0x%08x (5v_was=%u)\n",
+                  Port->PortIndex, hpd, cfg, Port->Hdmi5vWasOn ? 1u : 0u);
+    }
+
+    Port->HdmiLastGpioCfg = cfg;
+    Port->DpHpdValid      = (hpd >= 0) ? TRUE : FALSE;
+    Port->DpHpdLevel      = (hpd > 0) ? TRUE : FALSE;
+
+    BOOLEAN dpActive = (hpd > 0) ? TRUE : FALSE;
+    BOOLEAN flipped  = FALSE;
+    uint32_t desiredMode = dpActive ? APPLE_TYPEC_MODE_DP : APPLE_TYPEC_MODE_OFF;
+    if (Port->OverrideMode != APPLE_TYPEC_MODE_AUTO) {
+        desiredMode = Port->OverrideMode;
+        if (Port->ForceFlip) {
+            flipped = Port->ForcedFlipped;
+        }
+        if (desiredMode == APPLE_TYPEC_MODE_DP) {
+            dpActive = TRUE;
+        }
+    }
+
+    if (ForceApply ||
+        desiredMode != Port->ActivePhyMode ||
+        (desiredMode == APPLE_TYPEC_MODE_DP && flipped != Port->ActiveFlipped)) {
+        BOOLEAN allowAttempt = TRUE;
+        if (!ForceApply && Port->ModeRetryCooldown > 0u && desiredMode == Port->LastFailedDesiredMode) {
+            Port->ModeRetryCooldown--;
+            allowAttempt = FALSE;
+        }
+        if (allowAttempt) {
+            TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                      "port%u (fixed-hdmi): transition hpd=%d cfg=0x%08x -> mode %u->%u flip=%u\n",
+                      Port->PortIndex, hpd, cfg, Port->ActivePhyMode, desiredMode, flipped ? 1u : 0u);
+            WdfWaitLockAcquire(Ctx->DpLock, NULL);
+            NTSTATUS cfgSt = AtcPhyConfigureMode(Ctx, Port, desiredMode, flipped);
+            WdfWaitLockRelease(Ctx->DpLock);
+            if (!NT_SUCCESS(cfgSt)) {
+                Port->ModeRetryCooldown = 20u;
+                Port->LastFailedDesiredMode = desiredMode;
+            } else {
+                Port->ModeRetryCooldown = 0u;
+                Port->LastFailedDesiredMode = APPLE_TYPEC_MODE_AUTO;
+            }
+        }
+    } else {
+        Port->ModeRetryCooldown = 0u;
+        Port->LastFailedDesiredMode = APPLE_TYPEC_MODE_AUTO;
+    }
+
+    if (Ctx->Profile != NULL && Ctx->Profile->SupportsDpAltMode && Port->Core != NULL) {
+        BOOLEAN dpConn = dpActive && (Port->ActivePhyMode == APPLE_TYPEC_MODE_DP);
+        if ((dpConn && !Port->DpAuxOn) || (!dpConn && Port->DpAuxOn)) {
+            volatile uint8_t *xbar = PortDpxbarBase(Ctx->Profile, Port);
+            WdfWaitLockAcquire(Ctx->DpLock, NULL);
+            if (dpConn && !Port->DpAuxOn) {
+                Port->DpAuxOn     = AtcT8122DpAuxOn(Port->Core);
+                Port->DpXbarState = PortDpxbarState(Ctx->Profile, Port);
+                if (xbar != NULL) {
+                    TypecDpxbarRoute(Ctx->Profile->DpXbarKind, xbar, Port->DpXbarState);
+                    Port->DpXbarRouted = TRUE;
+                }
+                TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                          "port%u (fixed-hdmi): DP ready (aux=%u xbar_state=%u flip=%u)\n",
+                          Port->PortIndex, Port->DpAuxOn ? 1u : 0u,
+                          Port->DpXbarState, Port->ActiveFlipped ? 1u : 0u);
+            } else if (!dpConn && Port->DpAuxOn) {
+                if (Port->DpXbarLinkUp && xbar != NULL) {
+                    (void)TypecDpxbarLinkDown(Ctx->Profile->DpXbarKind, xbar, Port->DpXbarState);
+                    Port->DpXbarLinkUp = FALSE;
+                }
+                if (Port->DpLinkRateMbps != 0u || Port->DpActivePairs != 0u) {
+                    (void)AtcT8122DpLinkStop(Port->Core, Port->DpActivePairs);
+                    Port->DpLinkRateMbps = 0u;
+                    Port->DpActivePairs = 0u;
+                }
+                AtcT8122DpAuxOff(Port->Core);
+                Port->DpAuxOn = FALSE;
+            }
+            WdfWaitLockRelease(Ctx->DpLock);
+        }
+        Port->DpRegPclkStatus = DpRegRd(Port->Core, ATC_T8122_DP_PCLK_STATUS);
+        Port->DpRegAuxPwr     = DpRegRd(Port->Core, ATC_T8122_AUX_PWR);
+        Port->DpRegAuxCtrl    = DpRegRd(Port->Core, ATC_T8122_AUX_CTRL);
+    }
+
+    uint32_t prevDpConn = Port->Snapshot.DpConn;
+    uint32_t newDpConn  = (dpActive && Port->ActivePhyMode == APPLE_TYPEC_MODE_DP) ? 1u : 0u;
+    if (newDpConn != prevDpConn) {
+        Port->DpConnGen++;
+    }
+
+    APPLE_TYPEC_PORT_STATUS *s = &Port->Snapshot;
+    RtlZeroMemory(s, sizeof(*s));
+    s->Present        = 1u;
+    s->PortIndex      = Port->PortIndex;
+    s->HpmUsid        = 0xFFu;
+    s->ModeFourCc     = 0x494D4448u; /* 'HDMI' */
+    s->AceStatus      = cfg;
+    s->AcePowerStatus = (Port->HdmiPowerRequested ? 1u : 0u) |
+                        (Port->Hdmi5vWasOn ? 2u : 0u) |
+                        (Port->DpHpdValid ? 4u : 0u) |
+                        (Port->DpHpdLevel ? 8u : 0u);
+    s->PlugPresent    = dpActive ? 1u : 0u;
+    s->Flipped        = Port->ActiveFlipped ? 1u : 0u;
+    s->DpConn         = newDpConn;
+    s->OverrideMode   = Port->OverrideMode;
+    s->ActivePhyMode  = Port->ActivePhyMode;
+    s->PipeState      = APPLE_TYPEC_PIPE_DUMMY;
+    if (Port->Core != NULL) {
+        s->RegPowerCtrl = RegRead32(Port->Core, ATCPHY_POWER_CTRL);
+        s->RegLaneMode  = RegRead32(Port->Core, ACIOPHY_LANE_MODE_T8122);
+        s->RegCrossbar  = RegRead32(Port->Core, ACIOPHY_CROSSBAR_T8122);
+        s->RegRcal1     = RegRead32(Port->Core, AUS_COMMON_DIG_RCAL1);
+    }
+    s->ReconfigCount = Port->ReconfigCount;
+    s->LastError     = Port->LastError;
+}
+
 static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port, BOOLEAN ForceApply) {
     if (!Port->Present) {
+        return;
+    }
+    if (Port->FixedHdmi) {
+        PollFixedHdmiPortLocked(Ctx, Port, ForceApply);
         return;
     }
 
@@ -1904,9 +2262,15 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
         Port->DpRegAuxCtrl    = DpRegRd(Port->Core, ATC_T8122_AUX_CTRL);
     }
 
+    uint32_t prevDpConn = Port->Snapshot.DpConn;
     Port->LastAceStatus     = status;
     Port->LastAceDataStatus = dataStatus;
     UpdatePortSnapshot(Port, modeCc, status, dataStatus, pwrStatus, activePdo, vid, pid);
+    Port->DpHpdValid = TRUE;
+    Port->DpHpdLevel = (Port->Snapshot.DpConn != 0u) ? TRUE : FALSE;
+    if (Port->Snapshot.DpConn != prevDpConn) {
+        Port->DpConnGen++;
+    }
 }
 
 /* Power-only MagSafe 3 HPM (hpm5): SPMI status/contract poll without any ATCPHY/USB/DP touches. */
@@ -2057,35 +2421,42 @@ VOID AppleTypeCEvtIoDeviceControl(
     }
     if (IoControlCode == IOCTL_APPLE_TYPEC_DP_GET_STATE) {
         APPLE_TYPEC_DP_STATE_REQUEST *in = NULL;
-        APPLE_TYPEC_DP_STATE_RESPONSE *out = NULL;
+        PVOID outRaw = NULL;
+        size_t outLen = 0;
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, NULL);
         if (NT_SUCCESS(status)) {
-            status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+            status = WdfRequestRetrieveOutputBuffer(Request, APPLE_TYPEC_DP_STATE_RESPONSE_V1_SIZE, &outRaw, &outLen);
         }
         if (NT_SUCCESS(status)) {
             if (in->PortIndex >= APPLE_TYPEC_MAX_PORTS || !ctx->Ports[in->PortIndex].Present) {
                 status = STATUS_INVALID_PARAMETER;
             } else {
                 PAPPLE_TYPEC_PORT_STATE port = &ctx->Ports[in->PortIndex];
-                RtlZeroMemory(out, sizeof(*out));
-                out->PortIndex    = port->PortIndex;
-                out->DpConn       = port->Snapshot.DpConn;
-                out->Flipped      = port->ActiveFlipped ? 1u : 0u;
-                out->AuxOn        = port->DpAuxOn ? 1u : 0u;
-                if (port->ActivePhyMode == APPLE_TYPEC_MODE_DP) {
-                    out->ActivePairs = 0x3u;
-                    out->MaxLanes    = 4u;
+                APPLE_TYPEC_DP_STATE_RESPONSE resp;
+                RtlZeroMemory(&resp, sizeof(resp));
+                resp.PortIndex    = port->PortIndex;
+                resp.DpConn       = port->Snapshot.DpConn;
+                resp.Flipped      = port->ActiveFlipped ? 1u : 0u;
+                resp.AuxOn        = port->DpAuxOn ? 1u : 0u;
+                if (port->ActivePhyMode == APPLE_TYPEC_MODE_DP || port->FixedHdmi) {
+                    resp.ActivePairs = 0x3u;
+                    resp.MaxLanes    = 4u;
                 } else if (port->ActivePhyMode == APPLE_TYPEC_MODE_USB3 && port->Snapshot.DpConn) {
-                    out->ActivePairs = port->ActiveFlipped ? 0x1u : 0x2u;
-                    out->MaxLanes    = 2u;
+                    resp.ActivePairs = port->ActiveFlipped ? 0x1u : 0x2u;
+                    resp.MaxLanes    = 2u;
                 }
-                out->LinkRateMbps  = port->DpLinkRateMbps;
-                out->XbarState     = port->DpXbarState;
-                out->XbarLinkUp    = port->DpXbarLinkUp ? 1u : 0u;
-                out->RegPclkStatus = port->DpRegPclkStatus;
-                out->RegAuxPwr     = port->DpRegAuxPwr;
-                out->RegAuxCtrl    = port->DpRegAuxCtrl;
-                bytesReturned = sizeof(*out);
+                resp.LinkRateMbps  = port->DpLinkRateMbps;
+                resp.XbarState     = port->DpXbarState;
+                resp.XbarLinkUp    = port->DpXbarLinkUp ? 1u : 0u;
+                resp.RegPclkStatus = port->DpRegPclkStatus;
+                resp.RegAuxPwr     = port->DpRegAuxPwr;
+                resp.RegAuxCtrl    = port->DpRegAuxCtrl;
+                resp.HpdValid      = port->DpHpdValid ? 1u : 0u;
+                resp.HpdLevel      = port->DpHpdLevel ? 1u : 0u;
+                resp.ConnGen       = port->DpConnGen;
+                resp.IsDp2Hdmi     = port->FixedHdmi ? 1u : 0u;
+                bytesReturned = (outLen >= sizeof(resp)) ? sizeof(resp) : APPLE_TYPEC_DP_STATE_RESPONSE_V1_SIZE;
+                RtlCopyMemory(outRaw, &resp, bytesReturned);
                 status = STATUS_SUCCESS;
             }
         }
@@ -2275,7 +2646,7 @@ VOID AppleTypeCEvtIoDeviceControl(
                 status = STATUS_INVALID_PARAMETER;
             } else {
                 PAPPLE_TYPEC_PORT_STATE port = &ctx->Ports[in->PortIndex];
-                if (port->ProxyUsb4Only) {
+                if (port->ProxyUsb4Only || port->FixedHdmi) {
                     status = STATUS_SUCCESS;
                 } else if (in->PipeTarget == APPLE_TYPEC_PIPE_DUMMY) {
                     status = PipeSwitchToDummy(ctx, port, TRUE);
@@ -2305,7 +2676,7 @@ VOID AppleTypeCEvtIoDeviceControl(
             } else if (in->PortIndex == APPLE_TYPEC_MAGSAFE_PORT_INDEX && ctx->MagSafePort.Present) {
                 targetPort = &ctx->MagSafePort;
             }
-            if (targetPort == NULL || in->DataInLen > sizeof(in->DataIn)) {
+            if (targetPort == NULL || targetPort->FixedHdmi || in->DataInLen > sizeof(in->DataIn)) {
                 status = STATUS_INVALID_PARAMETER;
             } else {
                 /* METHOD_BUFFERED aliases input and output SystemBuffer; snapshot request first. */
@@ -2477,6 +2848,163 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
         port->PipeState     = APPLE_TYPEC_PIPE_DUMMY;
     }
 
+    /* Discover fixed built-in HDMI ATCPHY port (port-type=6 + dp2hdmi-gpio0) from live ADT */
+    if (prof->SupportsDpAltMode) {
+        PHYSICAL_ADDRESS adtPhys;
+        uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+        uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+        const uint8_t *probe;
+        const uint8_t *full;
+        uint32_t adtChip;
+        uint32_t mapBytes;
+
+        adtPhys.QuadPart = (LONGLONG)adtPa;
+        probe = (const uint8_t *)MmMapIoSpaceEx(adtPhys, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
+        if (probe != NULL) {
+            adtChip = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
+            MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
+            if (adtChip != 0u) {
+                mapBytes = AppleAdtMapBytesForChip(adtChip);
+                full = (const uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
+                if (full != NULL) {
+                    APPLE_ADT_DP2HDMI_INFO *hInfo = (APPLE_ADT_DP2HDMI_INFO *)ExAllocatePool2(
+                        POOL_FLAG_NON_PAGED, sizeof(*hInfo), APPLE_TYPEC_TAG);
+                    if (hInfo != NULL) {
+                        if (AppleAdtQueryDp2Hdmi(full, mapBytes, hInfo) &&
+                            hInfo->AtcPortValid &&
+                            hInfo->HpdValid &&
+                            hInfo->AtcPortIndex < APPLE_TYPEC_MAX_PORTS &&
+                            !ctx->Ports[hInfo->AtcPortIndex].Present) {
+                            uint32_t hp = hInfo->AtcPortIndex;
+                            PAPPLE_TYPEC_PORT_STATE port = &ctx->Ports[hp];
+                            PHYSICAL_ADDRESS pa;
+
+                            RtlZeroMemory(port, sizeof(*port));
+                            port->PortIndex         = hp;
+                            port->FixedHdmi         = TRUE;
+                            port->HpmUsid           = 0xFFu;
+                            port->HdmiHpdActiveHigh = TRUE;
+                            port->HdmiHpdPin        = hInfo->HpdGpioPin;
+                            for (uint32_t pi = 0u;
+                                 pi < hInfo->AtcPmgrPsCount && port->HdmiPmgrCount < ARRAYSIZE(port->HdmiPmgrEntryPage);
+                                 pi++) {
+                                uint64_t psPa = hInfo->AtcPmgrPsPas[pi];
+                                uint64_t pagePa;
+                                uint32_t pageIdx = ARRAYSIZE(port->HdmiPmgrPages);
+                                if (psPa == 0ULL) {
+                                    continue;
+                                }
+                                pagePa = psPa & ~0xFFFULL;
+                                for (uint32_t m = 0u; m < port->HdmiPmgrPageCount; m++) {
+                                    if (port->HdmiPmgrPagePas[m] == pagePa) {
+                                        pageIdx = m;
+                                        break;
+                                    }
+                                }
+                                if (pageIdx == ARRAYSIZE(port->HdmiPmgrPages) &&
+                                    port->HdmiPmgrPageCount < ARRAYSIZE(port->HdmiPmgrPages)) {
+                                    PHYSICAL_ADDRESS pmgrPa;
+                                    volatile uint8_t *mapped;
+                                    pmgrPa.QuadPart = (LONGLONG)pagePa;
+                                    mapped = MapMmio(pmgrPa, 0x1000u, FALSE);
+                                    if (mapped != NULL) {
+                                        pageIdx = port->HdmiPmgrPageCount++;
+                                        port->HdmiPmgrPagePas[pageIdx] = pagePa;
+                                        port->HdmiPmgrPages[pageIdx]   = mapped;
+                                    }
+                                }
+                                if (pageIdx < port->HdmiPmgrPageCount) {
+                                    uint32_t ei = port->HdmiPmgrCount++;
+                                    port->HdmiPmgrEntryPage[ei] = (uint8_t)pageIdx;
+                                    port->HdmiPmgrEntryOff[ei]  = (uint16_t)(psPa & 0xFFFULL);
+                                }
+                            }
+
+                            pa.QuadPart    = (LONGLONG)hInfo->AtcCorePa;
+                            port->CorePa   = pa;
+                            port->CoreLen  = (ULONG)hInfo->AtcCoreSize;
+                            port->Core     = MapMmio(pa, port->CoreLen, FALSE);
+
+                            if (hInfo->AtcAxi2afPa != 0ULL && hInfo->AtcAxi2afSize != 0ULL) {
+                                pa.QuadPart     = (LONGLONG)hInfo->AtcAxi2afPa;
+                                port->Axi2afLen = (ULONG)hInfo->AtcAxi2afSize;
+                                port->Axi2af    = MapMmio(pa, port->Axi2afLen, FALSE);
+                            }
+                            if (hInfo->AtcDpXbarPa != 0ULL && hInfo->AtcDpXbarSize != 0ULL) {
+                                pa.QuadPart     = (LONGLONG)hInfo->AtcDpXbarPa;
+                                port->DpXbarLen = (ULONG)hInfo->AtcDpXbarSize;
+                                port->DpXbar    = MapMmio(pa, port->DpXbarLen, FALSE);
+                            }
+                            pa.QuadPart          = (LONGLONG)hInfo->HpdGpioPa;
+                            port->HdmiHpdGpioLen = (ULONG)hInfo->HpdGpioSize;
+                            port->HdmiHpdGpio    = MapMmio(pa, port->HdmiHpdGpioLen, FALSE);
+
+                            if (port->Core != NULL && port->Axi2af != NULL && port->HdmiHpdGpio != NULL) {
+                                /* Extract live ADT tunables for this fixed HDMI atc-phy */
+                                APPLE_ADT_TUNABLE_TRIPLE *axiBuf = (APPLE_ADT_TUNABLE_TRIPLE *)ExAllocatePool2(
+                                    POOL_FLAG_NON_PAGED, 128u * sizeof(*axiBuf), APPLE_TYPEC_TAG);
+                                APPLE_ADT_TUNABLE_TRIPLE *cmnBuf = (APPLE_ADT_TUNABLE_TRIPLE *)ExAllocatePool2(
+                                    POOL_FLAG_NON_PAGED, 256u * sizeof(*cmnBuf), APPLE_TYPEC_TAG);
+                                if (axiBuf != NULL && cmnBuf != NULL) {
+                                    uint32_t na = 0u, nc = 0u;
+                                    AppleAdtQueryAtcPhyDpTunables(full, mapBytes, hp, axiBuf, 128u, &na, cmnBuf, 256u, &nc);
+                                    if (na > 0u) {
+                                        port->AdtAxiTunables     = (AURA_USBC_TUNABLE_TRIPLE *)axiBuf;
+                                        port->AdtAxiTunableCount = na;
+                                        axiBuf = NULL;
+                                    }
+                                    if (nc > 0u) {
+                                        port->AdtCmnTunables     = (AURA_USBC_TUNABLE_TRIPLE *)cmnBuf;
+                                        port->AdtCmnTunableCount = nc;
+                                        cmnBuf = NULL;
+                                    }
+                                }
+                                if (axiBuf != NULL) ExFreePoolWithTag(axiBuf, APPLE_TYPEC_TAG);
+                                if (cmnBuf != NULL) ExFreePoolWithTag(cmnBuf, APPLE_TYPEC_TAG);
+
+                                port->Present       = TRUE;
+                                port->ActivePhyMode = APPLE_TYPEC_MODE_OFF;
+                                port->PipeState     = APPLE_TYPEC_PIPE_DUMMY;
+                                port->Snapshot.Present    = 1u;
+                                port->Snapshot.PortIndex  = hp;
+                                port->Snapshot.HpmUsid    = 0xFFu;
+                                port->Snapshot.ModeFourCc = 0x494D4448u; /* 'HDMI' */
+                                TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                                          "port%u (fixed-hdmi) discovered from live ADT: core=0x%llx+0x%lx axi=0x%llx+0x%lx xbar=0x%llx hpd_gpio=0x%llx[%u] pmgr=%u(%u pg) tunables=(%u,%u)\n",
+                                          hp,
+                                          (unsigned long long)hInfo->AtcCorePa,
+                                          port->CoreLen,
+                                          (unsigned long long)hInfo->AtcAxi2afPa,
+                                          port->Axi2afLen,
+                                          (unsigned long long)hInfo->AtcDpXbarPa,
+                                          (unsigned long long)hInfo->HpdGpioPa,
+                                          hInfo->HpdGpioPin,
+                                          port->HdmiPmgrCount,
+                                          port->HdmiPmgrPageCount,
+                                          port->AdtAxiTunableCount,
+                                          port->AdtCmnTunableCount);
+                            } else {
+                                UnmapFixedHdmiPmgrPages(port);
+                                if (port->DpXbar != NULL)      { MmUnmapIoSpace((PVOID)port->DpXbar, port->DpXbarLen); port->DpXbar = NULL; port->DpXbarLen = 0; }
+                                if (port->Core != NULL)        { MmUnmapIoSpace((PVOID)port->Core, port->CoreLen); port->Core = NULL; port->CoreLen = 0; }
+                                if (port->Axi2af != NULL)      { MmUnmapIoSpace((PVOID)port->Axi2af, port->Axi2afLen); port->Axi2af = NULL; port->Axi2afLen = 0; }
+                                if (port->HdmiHpdGpio != NULL) { MmUnmapIoSpace((PVOID)port->HdmiHpdGpio, port->HdmiHpdGpioLen); port->HdmiHpdGpio = NULL; port->HdmiHpdGpioLen = 0; }
+                                port->FixedHdmi = FALSE;
+                            }
+                        } else if (hInfo->AtcUnsupportedLayout) {
+                            TYPEC_LOG(DPFLTR_WARNING_LEVEL,
+                                      "port%u (fixed-hdmi): skipping unverified atc-phy reg layout (entries=%u; verified layout is 30-entry T6030/T8122)\n",
+                                      hInfo->AtcUnsupportedPortIndex,
+                                      hInfo->AtcUnsupportedRegCount);
+                        }
+                        ExFreePoolWithTag(hInfo, APPLE_TYPEC_TAG);
+                    }
+                    MmUnmapIoSpace((PVOID)full, mapBytes);
+                }
+            }
+        }
+    }
+
     RtlZeroMemory(&ctx->MagSafePort, sizeof(ctx->MagSafePort));
     RtlZeroMemory(&ctx->MagSafeStatus, sizeof(ctx->MagSafeStatus));
     if (prof->HasMagSafeHpm &&
@@ -2544,16 +3072,33 @@ NTSTATUS AppleTypeCEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resou
         WdfWorkItemFlush(ctx->PollWorkItem);
     }
 
+    WdfWaitLockAcquire(ctx->Lock, NULL);
+    PowerOffFixedHdmiRailsLocked(ctx);
+    WdfWaitLockRelease(ctx->Lock);
+
     for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+        UnmapFixedHdmiPmgrPages(&ctx->Ports[p]);
         UnmapIf(&ctx->Ports[p].DpXbar,  &ctx->Ports[p].DpXbarLen);
         UnmapIf(&ctx->Ports[p].Core,    &ctx->Ports[p].CoreLen);
         UnmapIf(&ctx->Ports[p].Axi2af,  &ctx->Ports[p].Axi2afLen);
         UnmapIf(&ctx->Ports[p].Lioa,    &ctx->Ports[p].LioaLen);
         UnmapIf(&ctx->Ports[p].Usb2Phy, &ctx->Ports[p].Usb2PhyLen);
         UnmapIf(&ctx->Ports[p].Usb2Evt, &ctx->Ports[p].Usb2EvtLen);
-        UnmapIf(&ctx->Ports[p].Pipe,    &ctx->Ports[p].PipeLen);
-        UnmapIf(&ctx->Ports[p].DrdCfg,  &ctx->Ports[p].DrdCfgLen);
+        UnmapIf(&ctx->Ports[p].Pipe,        &ctx->Ports[p].PipeLen);
+        UnmapIf(&ctx->Ports[p].DrdCfg,      &ctx->Ports[p].DrdCfgLen);
+        UnmapIf(&ctx->Ports[p].HdmiHpdGpio, &ctx->Ports[p].HdmiHpdGpioLen);
+        if (ctx->Ports[p].AdtAxiTunables != NULL) {
+            ExFreePoolWithTag(ctx->Ports[p].AdtAxiTunables, APPLE_TYPEC_TAG);
+            ctx->Ports[p].AdtAxiTunables = NULL;
+            ctx->Ports[p].AdtAxiTunableCount = 0u;
+        }
+        if (ctx->Ports[p].AdtCmnTunables != NULL) {
+            ExFreePoolWithTag(ctx->Ports[p].AdtCmnTunables, APPLE_TYPEC_TAG);
+            ctx->Ports[p].AdtCmnTunables = NULL;
+            ctx->Ports[p].AdtCmnTunableCount = 0u;
+        }
         ctx->Ports[p].Present = FALSE;
+        ctx->Ports[p].FixedHdmi = FALSE;
     }
     ctx->MagSafePort.Present = FALSE;
     UnmapIf(&ctx->SpmiBase[0], &ctx->SpmiLen[0]);
@@ -2598,6 +3143,9 @@ static void ResetPortsAfterColdBootLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
         port->DpActivePairs         = 0u;
         port->DpLinkRateMbps        = 0u;
         port->DpXbarState           = 0u;
+        port->HdmiPowerRequested    = FALSE;
+        port->Hdmi5vWasOn           = FALSE;
+        port->HdmiInitialSettleDone = FALSE;
         port->Snapshot.ActivePhyMode = APPLE_TYPEC_MODE_OFF;
     }
     Ctx->MagSafePort.HpmAwake = FALSE;
@@ -2639,6 +3187,14 @@ NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Pre
     for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
         PAPPLE_TYPEC_PORT_STATE port = &ctx->Ports[p];
         if (!port->Present) {
+            continue;
+        }
+        if (port->FixedHdmi) {
+            /* Always re-request PCON + HDMI +5V rails after any D0Exit -> D0Entry transition. */
+            port->HdmiPowerRequested    = FALSE;
+            port->Hdmi5vWasOn           = FALSE;
+            port->HdmiInitialSettleDone = FALSE;
+            PollOnePortLocked(ctx, port, TRUE);
             continue;
         }
         /* Wake guest Ace3 HPM, ensure S0 power state (SSPS 0), and bring up ATCPHY! */
@@ -2712,6 +3268,9 @@ NTSTATUS AppleTypeCEvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Targ
     WdfWaitLockAcquire(ctx->Lock, NULL);
     WdfWaitLockAcquire(ctx->DpLock, NULL);
     WdfWaitLockRelease(ctx->DpLock);
+    if (TargetState != WdfPowerDeviceD0) {
+        PowerOffFixedHdmiRailsLocked(ctx);
+    }
     WdfWaitLockRelease(ctx->Lock);
     ctx->HibernateExit =
         (TargetState == WdfPowerDeviceD3 &&
