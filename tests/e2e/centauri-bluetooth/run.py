@@ -13,7 +13,11 @@ Failure model, one group of checks in hci.c per line:
 - A scan uses the firmware's duplicate filter or accept list and reports nothing: duplicates, accept-list.
 - The stack is told of buffers longer than a ring slot, or of commands the firmware refuses:
   buffers*, le-buffers, enhanced-sync.
-- A malformed frame is delivered, or a good one with trailing firmware records dropped: event, acl*.
+- A malformed frame is delivered, or a good one with trailing firmware records dropped: event, acl*,
+  sco-length, sco-records.
+- Voice data goes to or comes from a link that is not the current voice link (failed, ACL, closed,
+  reset, another handle), or a voice packet with status flags or a wrong length is sent: sco-*.
+- The voice queue loses or splits packets, overruns its slots, or blocks receive when full: queue-*.
 """
 import argparse, subprocess, sys
 from pathlib import Path

@@ -22,6 +22,8 @@ typedef struct _BT_DEVICE {
     BT_RING Rings[15];
     CEN_PACKET Scratch;
     CEN_BT_HCI Hci;
+    CEN_BT_SCO_QUEUE ScoRx, ScoTx; /* voice packets of link ScoGeneration */
+    ULONG ScoGeneration;
     UCHAR Address[6];
     UCHAR ResetCompletion[6];
     BOOLEAN Ready, ChildAdded, Negotiated, Initialized, WarmSuspended;
@@ -48,6 +50,11 @@ EVT_WDF_TIMER BtFastTimer;
 EVT_WDF_WORKITEM BtWorkItem;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL BtIoctl;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL BtDiagnosticIoctl;
+EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL BtScoIoctl;
+/* Voice: ring 3 sends, ring 9 receives (Linux btcentauri). */
+#define BT_SCO_TX_RING 3u
+#define BT_SCO_RX_RING 9u
+C_ASSERT(CEN_BT_SCO_PACKET_MAX == CEN_BT_SCO_MAX);
 
 static VOID BtPost(BT_DEVICE *B, BT_RING *R, USHORT Value) {
     CenPublish(&B->Bus, 3, R->Id, Value);
@@ -96,6 +103,23 @@ static NTSTATUS BtOpenRings(BT_DEVICE *B) {
     return STATUS_SUCCESS;
 }
 
+static BT_RING *BtRingById(BT_DEVICE *B, USHORT Id) {
+    ULONG i;
+    for (i = 0; i < RTL_NUMBER_OF(B->Rings); ++i) if (B->Rings[i].Id == Id) return &B->Rings[i];
+    return NULL;
+}
+/* Voice queued for a link that has gone, or before a Reset, is stale. Caller
+ * holds Bus.Lock. */
+static VOID BtScoSync(BT_DEVICE *B) {
+    if (B->ScoGeneration == B->Hci.Sco.Generation) return;
+    CenBtScoClear(&B->ScoRx); CenBtScoClear(&B->ScoTx);
+    B->ScoGeneration = B->Hci.Sco.Generation;
+}
+static VOID BtReceiveSco(BT_DEVICE *B, const UCHAR *Packet, ULONG Length) {
+    BtScoSync(B);
+    if (!CenBtScoCurrent(&B->Hci, Packet, Length)) { B->Diagnostic.ScoRxStale++; return; }
+    if (CenBtScoPush(&B->ScoRx, Packet, Length, 1)) B->Diagnostic.ScoRxPackets++;
+}
 static BOOLEAN BtScanOpcode(USHORT Opcode) {
     return Opcode == 0x0401 || Opcode == 0x0402 || Opcode == 0x200b ||
         Opcode == 0x200c || Opcode == 0x2041 || Opcode == 0x2042;
@@ -111,8 +135,7 @@ static VOID BtNoteCommand(BT_DEVICE *B, USHORT Opcode) {
     default: break;
     }
 }
-static NTSTATUS BtSend(BT_DEVICE *B, ULONG RingIndex, const UCHAR *Packet, ULONG Length) {
-    BT_RING *r = &B->Rings[RingIndex];
+static NTSTATUS BtSendRing(BT_DEVICE *B, BT_RING *r, BOOLEAN Command, const UCHAR *Packet, ULONG Length) {
     USHORT tail = CenIndex(&B->Bus, 1, r->Id);
     USHORT next = (USHORT)((r->Head + 1) % r->Slots);
     UCHAR *d;
@@ -121,7 +144,7 @@ static NTSTATUS BtSend(BT_DEVICE *B, ULONG RingIndex, const UCHAR *Packet, ULONG
     if (!Length || Length > r->Footer) return STATUS_INVALID_BUFFER_SIZE;
     d = BtDescriptor(B, r, r->Head);
     RtlZeroMemory(d, 16u + r->Footer); RtlCopyMemory(d + 16, Packet, Length);
-    if (RingIndex == 0) {
+    if (Command) {
         /* The slot is not posted yet, so it can be rewritten in place. */
         Length = (ULONG)CenBtPrepareCommand(&B->Hci, d + 16, Length, r->Footer);
         if (!Length) return STATUS_DEVICE_BUSY;
@@ -130,6 +153,9 @@ static NTSTATUS BtSend(BT_DEVICE *B, ULONG RingIndex, const UCHAR *Packet, ULONG
     CenPut32(d, 1u | (Length << 8)); CenPut16(d + 12, (USHORT)(r->Head + 1));
     B->LastActivity = CenNow();
     r->Head = next; BtPost(B, r, next); return STATUS_SUCCESS;
+}
+static NTSTATUS BtSend(BT_DEVICE *B, ULONG RingIndex, const UCHAR *Packet, ULONG Length) {
+    return BtSendRing(B, &B->Rings[RingIndex], RingIndex == 0, Packet, Length);
 }
 
 /* One copy into an available host FIFO slot, then normalize before publication.
@@ -192,17 +218,21 @@ static NTSTATUS BtReceive(BT_DEVICE *B) {
             if (wire <= r->Footer) {
                 if (i == 3) length = (ULONG)CenBtEventLength(packet, wire);
                 else if (i == 4 || i == 5) length = (ULONG)CenBtAclLength(packet, wire);
+                else if (r->Id == BT_SCO_RX_RING) length = (ULONG)CenBtScoLength(packet, wire);
                 /* The isochronous ring prefixes a packet type. It can carry ACL
                  * data; BTHX has no isochronous or voice type to pass on. */
                 else if (r->Id == 11 && wire > 1 && packet[0] == 2) {
                     ++packet; length = (ULONG)CenBtAclLength(packet, wire - 1);
                 }
             }
+            /* Voice is not held back: a full queue drops its oldest packet. */
+            if (length && r->Id == BT_SCO_RX_RING) BtReceiveSco(B, packet, length);
             /* Never silently lose HCI credits/events on a full software FIFO. */
-            if (length && i == 3 && !BtEnqueueEvent(B, packet, length)) break;
-            if (length && i != 3 && !CenFifoPush(&B->Rx[1], packet, length)) break;
+            else if (length && i == 3 && !BtEnqueueEvent(B, packet, length)) break;
+            else if (length && i != 3 && !CenFifoPush(&B->Rx[1], packet, length)) break;
             if (!length) {
                 if (i >= 3 && i <= 5) B->Diagnostic.MalformedFrames++;
+                else if (r->Id == BT_SCO_RX_RING) B->Diagnostic.ScoMalformed++;
                 else B->Diagnostic.UnsupportedFrames++;
             }
             B->LastActivity = CenNow();
@@ -265,8 +295,14 @@ static NTSTATUS BtEnableSecureConnections(BT_DEVICE *B) {
     B->Diagnostic.SecureConnections = NT_SUCCESS(status) ? 1 : 0;
     return B->Bus.Faulted ? B->Bus.LastError : STATUS_SUCCESS;
 }
-static NTSTATUS BtInitializeController(BT_DEVICE *B) {
+/* Route voice over the synchronous rings. Voice only: not fatal unless the
+ * transport itself failed. Sent after every Reset, as Linux does on every open. */
+static NTSTATUS BtRouteVoice(BT_DEVICE *B) {
     static const UCHAR voice[] = {0x01, 0x00, 0xff, 0xff, 0xff, 0xff};
+    B->Diagnostic.VoiceRouteFailed = NT_SUCCESS(BtCommand(B, 0xfe10, voice, sizeof(voice), NULL, NULL)) ? 0 : 1;
+    return B->Bus.Faulted ? B->Bus.LastError : STATUS_SUCCESS;
+}
+static NTSTATUS BtInitializeController(BT_DEVICE *B) {
     UCHAR ff[16], seed[24], features[4], awake[2] = {0};
     ULONG length = sizeof(features);
     NTSTATUS status;
@@ -278,12 +314,7 @@ static NTSTATUS BtInitializeController(BT_DEVICE *B) {
     if (NT_SUCCESS(status)) status = BtCommand(B, 0xfe44, seed, sizeof(seed), NULL, NULL);
     RtlSecureZeroMemory(seed, sizeof(seed));
     if (NT_SUCCESS(status)) status = BtCommand(B, 0x0c03, NULL, 0, NULL, NULL);
-    /* Route voice over the synchronous rings. Voice only: not fatal unless the
-     * transport itself failed. */
-    if (NT_SUCCESS(status) && !NT_SUCCESS(BtCommand(B, 0xfe10, voice, sizeof(voice), NULL, NULL))) {
-        B->Diagnostic.VoiceRouteFailed = 1;
-        if (B->Bus.Faulted) status = B->Bus.LastError;
-    }
+    if (NT_SUCCESS(status)) status = BtRouteVoice(B);
     if (NT_SUCCESS(status)) status = BtCommand(B, 0xffa3, NULL, 0, features, &length);
     if (!NT_SUCCESS(status)) return status;
     if (length != 4 || !(CenGet32(features) & (1u << 9))) return STATUS_NOT_SUPPORTED;
@@ -304,11 +335,13 @@ static NTSTATUS BtResetController(BT_DEVICE *B) {
     for (i = 0; i < 3; ++i) CenFifoClear(&B->Tx[i]);
     for (i = 0; i < 2; ++i) CenFifoClear(&B->Rx[i]);
     CenBtHciReset(&B->Hci);
+    BtScoSync(B);
     B->Resetting = TRUE;
     status = BtCommand(B, 0x0c03, NULL, 0, NULL, NULL);
     B->Resetting = FALSE;
     if (NT_SUCCESS(status) && B->Hci.Hrb) status = BtCommand(B, 0xfda0, awake, sizeof(awake), NULL, NULL);
     if (NT_SUCCESS(status)) status = BtEnableSecureConnections(B);
+    if (NT_SUCCESS(status)) status = BtRouteVoice(B);
     if (NT_SUCCESS(status)) B->Diagnostic.Resets++;
     return status;
 }
@@ -355,6 +388,19 @@ static VOID BtServiceAllReads(BT_DEVICE *B) {
         BtServiceReads(B, 0); BtServiceReads(B, 1);
     } while (InterlockedAdd(&B->ReadService, -taken) != 0);
 }
+static VOID BtPumpSco(BT_DEVICE *B) {
+    BT_RING *r = BtRingById(B, BT_SCO_TX_RING);
+    const uint8_t *packet;
+    size_t length;
+    BtScoSync(B);
+    if (!r) return;
+    while (!B->Bus.Faulted && (length = CenBtScoPeek(&B->ScoTx, &packet)) != 0) {
+        NTSTATUS s = BtSendRing(B, r, FALSE, packet, (ULONG)length);
+        if (s == STATUS_DEVICE_BUSY) break;
+        if (!NT_SUCCESS(s)) { CenFault(&B->Bus, s); break; }
+        CenBtScoPop(&B->ScoTx); B->Diagnostic.ScoTxPackets++;
+    }
+}
 static BOOLEAN BtPump(BT_DEVICE *b) {
     ULONG i;
     BOOLEAN ready, active, recover = FALSE;
@@ -369,6 +415,7 @@ static BOOLEAN BtPump(BT_DEVICE *b) {
                 CenFifoPop(&b->Tx[i]);
             }
         }
+        BtPumpSco(b);
     }
     if (b->Bus.Faulted) {
         b->Ready = FALSE;
@@ -672,6 +719,9 @@ NTSTATUS BtExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
     status = CenStop(&b->Bus); WdfWaitLockRelease(b->Bus.Lock);
     for (i = 0; i < 2; ++i) { if (b->Reads[i]) WdfIoQueuePurgeSynchronously(b->Reads[i]); CenFifoClear(&b->Rx[i]); }
     for (i = 0; i < 3; ++i) CenFifoClear(&b->Tx[i]);
+    WdfWaitLockAcquire(b->Bus.Lock, NULL);
+    CenBtScoClear(&b->ScoRx); CenBtScoClear(&b->ScoTx);
+    WdfWaitLockRelease(b->Bus.Lock);
     return status;
 }
 NTSTATUS BtRelease(WDFDEVICE Device, WDFCMRESLIST Resources) {
@@ -707,11 +757,84 @@ VOID BtDiagnosticIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t Out, size_t In
                 out->AcceptListScans = b->Hci.AcceptListScans;
                 out->AcceptListConnects = b->Hci.AcceptListConnects;
                 out->RecoveryRequested = b->RecoveryRequested;
+                out->ScoUp = b->Hci.Sco.Up; out->ScoLinks = b->Hci.ScoLinks;
+                out->ScoRxOverwritten = b->ScoRx.Overwritten;
                 WdfWaitLockRelease(b->Bus.Lock);
             }
         }
     }
     WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? sizeof(*out) : 0);
+}
+/* Voice for the audio driver; see CentauriBluetoothIoctl.h. */
+VOID BtScoIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t Out, size_t In, ULONG Code) {
+    BT_DEVICE *b = BtGet(WdfIoQueueGetDevice(Queue));
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    ULONG_PTR information = 0;
+    UCHAR *buffer = NULL;
+    size_t size = 0, offset = 0, length;
+    BOOLEAN kick = FALSE;
+    UNREFERENCED_PARAMETER(Out); UNREFERENCED_PARAMETER(In);
+    if (WdfRequestGetRequestorMode(Request) != KernelMode) { WdfRequestComplete(Request, STATUS_ACCESS_DENIED); return; }
+    if (!b->Bus.Lock) { WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY); return; }
+    switch (Code) {
+    case IOCTL_CEN_BT_SCO_STATE: {
+        CEN_BT_SCO_STATE *state;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*state), (PVOID *)&state, NULL);
+        if (!NT_SUCCESS(status)) break;
+        RtlZeroMemory(state, sizeof(*state));
+        WdfWaitLockAcquire(b->Bus.Lock, NULL);
+        BtScoSync(b);
+        state->Size = sizeof(*state); state->Version = CEN_BT_SCO_STATE_VERSION;
+        state->Ready = b->Ready && b->Initialized && !b->Stopping;
+        state->Up = b->Hci.Sco.Up; state->Handle = b->Hci.Sco.Handle;
+        state->LinkType = b->Hci.Sco.LinkType; state->AirMode = b->Hci.Sco.AirMode;
+        state->RxLength = b->Hci.Sco.RxLength; state->TxLength = b->Hci.Sco.TxLength;
+        state->Generation = b->Hci.Sco.Generation;
+        state->TxQueued = CenBtScoCount(&b->ScoTx); state->RxQueued = CenBtScoCount(&b->ScoRx);
+        WdfWaitLockRelease(b->Bus.Lock);
+        information = sizeof(*state);
+        break;
+    }
+    case IOCTL_CEN_BT_SCO_WRITE: {
+        ULONG *taken;
+        /* Input and output share one system buffer: the count is written last. */
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*taken), (PVOID *)&taken, NULL);
+        if (NT_SUCCESS(status)) status = WdfRequestRetrieveInputBuffer(Request, 3, (PVOID *)&buffer, &size);
+        if (!NT_SUCCESS(status)) break;
+        WdfWaitLockAcquire(b->Bus.Lock, NULL);
+        BtScoSync(b);
+        if (!b->Ready || !b->Initialized || b->Stopping) status = STATUS_DEVICE_NOT_READY;
+        else {
+            while (offset < size) {
+                if (size - offset < 3 || (length = 3u + buffer[offset + 2]) > size - offset) {
+                    status = STATUS_INVALID_PARAMETER; break;
+                }
+                if (!CenBtScoSendable(&b->Hci, buffer + offset, length)) {
+                    b->Diagnostic.ScoTxRefused++; status = STATUS_INVALID_DEVICE_STATE; break;
+                }
+                if (!CenBtScoPush(&b->ScoTx, buffer + offset, length, 0)) break;
+                offset += length;
+            }
+            /* An error only for the first packet: a failed request returns no count. */
+            kick = offset != 0;
+            if (kick) status = STATUS_SUCCESS;
+        }
+        WdfWaitLockRelease(b->Bus.Lock);
+        if (NT_SUCCESS(status)) { *taken = (ULONG)offset; information = sizeof(*taken); }
+        if (kick && b->ServiceWork) WdfWorkItemEnqueue(b->ServiceWork);
+        break;
+    }
+    case IOCTL_CEN_BT_SCO_READ:
+        status = WdfRequestRetrieveOutputBuffer(Request, CEN_BT_SCO_PACKET_MAX, (PVOID *)&buffer, &size);
+        if (!NT_SUCCESS(status)) break;
+        WdfWaitLockAcquire(b->Bus.Lock, NULL);
+        BtScoSync(b);
+        information = CenBtScoDrain(&b->ScoRx, buffer, size);
+        WdfWaitLockRelease(b->Bus.Lock);
+        break;
+    default: break;
+    }
+    WdfRequestCompleteWithInformation(Request, status, information);
 }
 NTSTATUS BtAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
     WDFDEVICE device; WDF_OBJECT_ATTRIBUTES attributes;
@@ -752,6 +875,7 @@ NTSTATUS BtAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
     if (!NT_SUCCESS(status)) return status;
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&diagnosticQueue, WdfIoQueueDispatchSequential);
     diagnosticQueue.PowerManaged = WdfTrue; diagnosticQueue.EvtIoDeviceControl = BtDiagnosticIoctl;
+    diagnosticQueue.EvtIoInternalDeviceControl = BtScoIoctl;
     status = WdfIoQueueCreate(device, &diagnosticQueue, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
     if (!NT_SUCCESS(status)) return status;
     return WdfDeviceCreateSymbolicLink(device, &link);
