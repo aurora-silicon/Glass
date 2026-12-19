@@ -997,7 +997,7 @@ static void test_pmgr_new_soc_layouts(void)
     check(t6050 != NULL && t6050->block_base == UINT64_C(0x280900000) &&
               t6050->offset[NTASI_ANS_PMGR_DOMAIN_APCIE_ST] == 0x128u &&
               t6050->offset[NTASI_ANS_PMGR_DOMAIN_ANS2] == 0x140u &&
-              t6050->offset[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] == 0x168u,
+              t6050->offset[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] == 0x150u,
           "T6050/J714s ASC fingerprint selects live PMGR ps-group[1] offsets");
     for (index = 0; index < NTASI_ANS_PMGR_DOMAIN_COUNT; ++index)
         addresses[index] = t6050->offset[index]
