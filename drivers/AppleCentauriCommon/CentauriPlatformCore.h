@@ -58,6 +58,8 @@ struct cen_host {
     int (*prepare)(void *, unsigned, uint64_t);
     int (*cycle)(void *);
     int (*authenticate)(void *, const void *, size_t);
+    /* Optional monotonic microseconds for wall-clock wait bounds. */
+    uint64_t (*now_us)(void *);
 };
 struct cen_slot {
     struct cen_memory memory;
@@ -70,6 +72,7 @@ struct cen_core {
     struct cen_config config;
     enum cen_phase phase;
     int error, installed, standby_clamped;
+    uint32_t boot_step;
     uint32_t tlb_command;
     /* Initial v2 fault state, retained even when admission fails. Bitmap words
      * cover the hardware stream count; only SID0 is owned by this provider. */
