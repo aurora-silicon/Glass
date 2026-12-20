@@ -1730,6 +1730,20 @@ AnePowerDown(_Inout_ ANE_DEVICE_STATE *Dev)
 
         AnePmgrOff(Dev->Pmgr, prof->PmgrCpuOff);
         AnePmgrOff(Dev->Pmgr, prof->PmgrSysOff);
+    } else if (prof->HasH17Telemetry) {
+        /* T6050: AneCleanStop took the H17 telemetry branch and did not drop
+         * child PMGR domains. Halt wrapper CPU and reverse AnePowerUp(). */
+        AneWr32(Dev->Engine, prof->WrapperCtrlOff, 0u);
+        (void)AneRd32(Dev->Engine, prof->WrapperCtrlOff);
+        AneSleepUs(100u);
+
+        AnePmgrOff(Dev->Pmgr, prof->PmgrSubOff);
+        if (prof->PmgrTdOff != 0u)
+            AnePmgrOff(Dev->Pmgr, prof->PmgrTdOff);
+        if (prof->PmgrMpmOff != 0u)
+            AnePmgrOff(Dev->Pmgr, prof->PmgrMpmOff);
+        AnePmgrOff(Dev->Pmgr, prof->PmgrCpuOff);
+        AnePmgrOff(Dev->Pmgr, prof->PmgrSysOff);
     } else {
         /* T6031: child domains + DARTs already off; drop ANE_SYS last. */
         AnePmgrOff(Dev->Pmgr, prof->PmgrSysOff);
