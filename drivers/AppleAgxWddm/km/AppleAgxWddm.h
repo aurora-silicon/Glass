@@ -5572,6 +5572,11 @@ static __forceinline BOOLEAN AgxwIsJ804UnifiedOwner(const AGXW_ADAPTER *Adapter)
     return AgxwIsUnifiedOwner(Adapter) &&
            Adapter->HardwareProfile->id == AGXW_PROFILE_J804;
 }
+static __forceinline BOOLEAN AgxwIsJ714sUnifiedOwner(const AGXW_ADAPTER *Adapter)
+{
+    return AgxwIsUnifiedOwner(Adapter) &&
+           Adapter->HardwareProfile->id == AGXW_PROFILE_T6050_S;
+}
 static __forceinline BOOLEAN AgxwIsSingleAscUnifiedOwner(const AGXW_ADAPTER *Adapter)
 {
     return AgxwIsUnifiedOwner(Adapter) &&

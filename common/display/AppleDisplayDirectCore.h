@@ -42,6 +42,7 @@ enum asi_dcp_board_id {
     ASI_DCP_BOARD_J514M = 15,
     ASI_DCP_BOARD_J516M = 16,
     ASI_DCP_BOARD_J704 = 17,
+    ASI_DCP_BOARD_J714S = 18,
 };
 
 enum asi_dcp_proto_kind {
@@ -405,6 +406,45 @@ enum asi_direct_role {
 #define ASI_J616_PANEL_PEAK_NITS 1600u
 #define ASI_J616_EDR_CEILING_X1000 16000u
 #define ASI_J616_PREFERRED_REFRESH_HZ 120u
+
+/* J714s (Mac17,9, T6050 / M5 Pro) internal display windows (live 27.2 ADT
+ * translated through /arm-io +0x200000000 ranges). */
+#define ASI_J714S_DISP_0_BASE UINT64_C(0x488000000)
+#define ASI_J714S_DISP_0_LENGTH UINT64_C(0x2240000)
+#define ASI_J714S_DISP_0_D411_LENGTH UINT64_C(0x4000000)
+#define ASI_J714S_DISP_1_BASE UINT64_C(0x48a240000)
+#define ASI_J714S_DISP_1_LENGTH UINT64_C(0x10000)
+#define ASI_J714S_DISP0_DART_BASE UINT64_C(0x48a300000)
+#define ASI_J714S_DISP0_DART_LENGTH UINT64_C(0xc000)
+#define ASI_J714S_DCP_DART_BASE UINT64_C(0x48a340000)
+#define ASI_J714S_DCP_DART_LENGTH UINT64_C(0x20000)
+#define ASI_J714S_DISP_2_BASE UINT64_C(0x48a3ac000)
+#define ASI_J714S_DISP_2_LENGTH UINT64_C(0x4000)
+#define ASI_J714S_DISP_3_BASE UINT64_C(0x48a800000)
+#define ASI_J714S_DISP_3_LENGTH UINT64_C(0x800000)
+#define ASI_J714S_DISP_4_BASE UINT64_C(0x286700000)
+#define ASI_J714S_DISP_4_LENGTH UINT64_C(0x114000)
+#define ASI_J714S_ASC_OFFSET UINT32_C(0x600000)
+#define ASI_J714S_MAILBOX_OFFSET UINT32_C(0x608000)
+#define ASI_J714S_SCANOUT_SID 0u
+#define ASI_J714S_PIODMA_SID 16u
+#define ASI_J714S_DCP_SID 23u
+#define ASI_J714S_DVA_BASE UINT64_C(0x10000000000)
+#define ASI_J714S_ARENA_BASE UINT64_C(0x10010000000)
+#define ASI_J714S_ARENA_LENGTH UINT64_C(0x10000000)
+/* pmgr bwr-agent[0] (DISP_INT, birq=0x96): disp-4 + 0x20000. */
+#define ASI_J714S_BW_SCRATCH_BASE UINT64_C(0x286720000)
+#define ASI_J714S_PRIMARY_SLOT 2u
+#define ASI_J714S_CURSOR_SLOT 3u
+#define ASI_J714S_PANEL_WIDTH 3024u
+#define ASI_J714S_PANEL_HEIGHT 1964u
+#define ASI_J714S_PANEL_STRIDE 12096u
+#define ASI_J714S_PANEL_WIDTH_MM 302u
+#define ASI_J714S_PANEL_HEIGHT_MM 196u
+#define ASI_J714S_PANEL_MAX_NITS 500u
+#define ASI_J714S_PANEL_PEAK_NITS 1600u
+#define ASI_J714S_EDR_CEILING_X1000 16000u
+#define ASI_J714S_PREFERRED_REFRESH_HZ 120u
 #define ASI_DIRECT_ROOT_SLOT_SPAN UINT64_C(0x2000000)
 #define ASI_DIRECT_ROOT_ENTRIES 2048u
 
@@ -506,6 +546,8 @@ extern const struct asi_dcp_board_config asi_dcp_board_j514c;
 extern const struct asi_dcp_board_config asi_dcp_board_j514m;
 extern const struct asi_dcp_board_config asi_dcp_board_j516m;
 extern const struct asi_dcp_board_config asi_dcp_board_j704;
+
+extern const struct asi_dcp_board_config asi_dcp_board_j714s;
 
 const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id);
 const struct asi_dcp_board_config *asi_dcp_board_lookup_by_target_type(
