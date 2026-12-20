@@ -483,7 +483,7 @@ cdd_fail:
         return AgxwFlipPresentFinish(adapter, pPresent, STATUS_INVALID_PARAMETER,
                                      AGXW_FLIP_REJECT_NOT_FLIP, NULL);
     }
-    if ((pPresent->Flags.Value & ~(UINT32_C(0x0000200d))) != 0u) {
+    if ((pPresent->Flags.Value & ~(UINT32_C(0x0000204d))) != 0u) {
         AgxwFlipPresentReject(adapter, AGXW_FLIP_REJECT_FLAGS);
         return AgxwFlipPresentFinish(adapter, pPresent, STATUS_INVALID_PARAMETER,
                                      AGXW_FLIP_REJECT_FLAGS, NULL);
@@ -559,9 +559,134 @@ cdd_fail:
     }
     (VOID)InterlockedIncrement(&adapter->FlipPresentReadyCount);
 
+    /* Legacy windowed Blt-model swapchains (DXGI_SWAP_EFFECT_DISCARD /
+     * SEQUENTIAL) arrive on a user VA_INTERLOCK present context with
+     * Flags.Blt=1 and dxgkrnl-resolved DWM window redirection surface at
+     * pAllocationInfo[DXGK_PRESENT_DESTINATION_INDEX]. Package a bounded
+     * user-BLT record into pDmaBufferPrivateData so SubmitCommandVirtual
+     * copies source -> destination (with RGBA<->BGRA swizzle if needed)
+     * instead of leaving the redirection surface black. */
+    if (!pPresent->Flags.RedirectedFlip && pPresent->Flags.Blt) {
+        DXGK_PRESENTALLOCATIONINFO *src_entry =
+            &pPresent->pAllocationInfo[DXGK_PRESENT_SOURCE_INDEX];
+        DXGK_PRESENTALLOCATIONINFO *dst_entry =
+            &pPresent->pAllocationInfo[DXGK_PRESENT_DESTINATION_INDEX];
+        HANDLE destination_allocation = dst_entry->hDeviceSpecificAllocation;
+
+        if (destination_allocation != NULL &&
+            destination_allocation != source_allocation) {
+            RECT destination_rects[AGXW_CDD_PRESENT_MAX_RECTS];
+            AGXW_CDD_DMA_PRIVATE private_record;
+            AGXW_CDD_DMA_MARKER marker;
+            UINT total_rects;
+            UINT first_rect;
+            UINT rect_count;
+
+            total_rects = pPresent->SubRectCnt != 0u ? pPresent->SubRectCnt : 1u;
+            first_rect = pPresent->MultipassOffset;
+            if (first_rect >= total_rects ||
+                (pPresent->SubRectCnt != 0u && pPresent->pDstSubRects == NULL) ||
+                (pPresent->SubRectCnt == 0u && first_rect != 0u)) {
+                return AgxwFlipPresentFinish(
+                    adapter, pPresent, STATUS_INVALID_PARAMETER,
+                    AGXW_FLIP_REJECT_NONE, &source_plan);
+            }
+            rect_count = total_rects - first_rect;
+            if (rect_count > AGXW_CDD_PRESENT_MAX_RECTS)
+                rect_count = AGXW_CDD_PRESENT_MAX_RECTS;
+
+            if (pPresent->pDmaBuffer == NULL ||
+                pPresent->DmaSize < sizeof(marker) ||
+                pPresent->pDmaBufferPrivateData == NULL ||
+                pPresent->DmaBufferPrivateDataSize < sizeof(private_record)) {
+                pPresent->MultipassOffset = first_rect;
+                return AgxwFlipPresentFinish(
+                    adapter, pPresent, STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER,
+                    AGXW_FLIP_REJECT_NONE, &source_plan);
+            }
+
+            if (pPresent->SubRectCnt != 0u) {
+                RtlCopyMemory(
+                    destination_rects,
+                    &pPresent->pDstSubRects[first_rect],
+                    (SIZE_T)rect_count * sizeof(destination_rects[0]));
+            } else {
+                destination_rects[0] = pPresent->DstRect;
+            }
+
+            RtlZeroMemory(&private_record, sizeof(private_record));
+            private_record.Magic = AGXW_USER_BLT_DMA_MAGIC;
+            private_record.Version = AGXW_CDD_DMA_VERSION;
+            private_record.StructSize = (ULONG)sizeof(private_record);
+            private_record.Flags = AGXW_CDD_DMA_FLAG_BLT;
+            private_record.SourceAllocation = source_allocation;
+            private_record.DestinationAllocation = destination_allocation;
+            private_record.RectCount = rect_count;
+            private_record.SourceRect = pPresent->SrcRect;
+            private_record.DestinationRect = pPresent->DstRect;
+            private_record.SourceVirtualAddress =
+                (uint64_t)src_entry->AllocationVirtualAddress;
+            private_record.DestinationVirtualAddress =
+                (uint64_t)dst_entry->AllocationVirtualAddress;
+            if (src_entry->SegmentId == AGXW_SEGMENT_LOCAL &&
+                src_entry->PhysicalAddress.QuadPart > 0) {
+                private_record.Flags |= AGXW_USER_BLT_FLAG_SRC_LOCAL;
+                private_record.SourceApertureOffset =
+                    (uint64_t)src_entry->PhysicalAddress.QuadPart;
+            } else if (src_entry->SegmentId == AGXW_SEGMENT_APERTURE &&
+                       src_entry->PhysicalAddress.QuadPart >= 0) {
+                private_record.Flags |= AGXW_USER_BLT_FLAG_SRC_APERTURE;
+                private_record.SourceApertureOffset =
+                    (uint64_t)src_entry->PhysicalAddress.QuadPart;
+            }
+            if (dst_entry->SegmentId == AGXW_SEGMENT_LOCAL &&
+                dst_entry->PhysicalAddress.QuadPart > 0) {
+                private_record.Flags |= AGXW_USER_BLT_FLAG_DST_LOCAL;
+                private_record.DestinationApertureOffset =
+                    (uint64_t)dst_entry->PhysicalAddress.QuadPart;
+            } else if (dst_entry->SegmentId == AGXW_SEGMENT_APERTURE &&
+                       dst_entry->PhysicalAddress.QuadPart >= 0) {
+                private_record.Flags |= AGXW_USER_BLT_FLAG_DST_APERTURE;
+                private_record.DestinationApertureOffset =
+                    (uint64_t)dst_entry->PhysicalAddress.QuadPart;
+            }
+            RtlCopyMemory(
+                private_record.DestinationRects, destination_rects,
+                (SIZE_T)rect_count * sizeof(destination_rects[0]));
+            private_record.State = AGXW_CDD_DMA_STATE_BUILT;
+            private_record.Status = STATUS_PENDING;
+
+            RtlZeroMemory(&marker, sizeof(marker));
+            marker.Magic = AGXW_USER_BLT_DMA_MAGIC;
+            marker.Version = AGXW_CDD_DMA_VERSION;
+            marker.StructSize = (ULONG)sizeof(marker);
+            marker.Flags = private_record.Flags;
+            marker.SourceApertureOffset = private_record.SourceApertureOffset;
+            marker.DestinationApertureOffset = private_record.DestinationApertureOffset;
+
+            RtlCopyMemory(pPresent->pDmaBuffer, &marker, sizeof(marker));
+            RtlCopyMemory(pPresent->pDmaBufferPrivateData, &private_record,
+                          sizeof(private_record));
+            pPresent->pDmaBuffer =
+                (PUCHAR)pPresent->pDmaBuffer + sizeof(marker);
+            pPresent->pDmaBufferPrivateData =
+                (PUCHAR)pPresent->pDmaBufferPrivateData + sizeof(private_record);
+
+            if (rect_count < total_rects - first_rect) {
+                pPresent->MultipassOffset = first_rect + rect_count;
+                return AgxwFlipPresentFinish(
+                    adapter, pPresent, STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER,
+                    AGXW_FLIP_REJECT_NONE, &source_plan);
+            }
+            return AgxwFlipPresentFinish(
+                adapter, pPresent, STATUS_SUCCESS, AGXW_FLIP_REJECT_NONE,
+                &source_plan);
+        }
+    }
+
     /* DMA buffers are recycled. This packet is intentionally empty, so erase
      * its private area instead of letting SubmitCommand observe stale state
-     * from an older Render packet. */
+     * from an older Render or Blt packet. */
     if (pPresent->pDmaBufferPrivateData != NULL &&
         pPresent->DmaBufferPrivateDataSize != 0u) {
         RtlZeroMemory(pPresent->pDmaBufferPrivateData,

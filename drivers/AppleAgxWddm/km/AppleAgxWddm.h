@@ -5146,9 +5146,14 @@ typedef struct _AGXW_CONTEXT {
  */
 #define AGXW_CDD_PRESENT_MAX_RECTS 64u
 #define AGXW_CDD_DMA_MAGIC UINT32_C(0x50444443) /* 'CDDP' */
+#define AGXW_USER_BLT_DMA_MAGIC UINT32_C(0x544C4255) /* 'UBLT' */
 #define AGXW_CDD_DMA_VERSION 2u
 #define AGXW_CDD_DMA_FLAG_BLT UINT32_C(0x1)
 #define AGXW_CDD_DMA_FLAG_COLOR_FILL UINT32_C(0x2)
+#define AGXW_USER_BLT_FLAG_SRC_LOCAL UINT32_C(0x100)
+#define AGXW_USER_BLT_FLAG_DST_LOCAL UINT32_C(0x200)
+#define AGXW_USER_BLT_FLAG_SRC_APERTURE UINT32_C(0x400)
+#define AGXW_USER_BLT_FLAG_DST_APERTURE UINT32_C(0x800)
 #define AGXW_CDD_REJECT_DIRECT_FLIP_ONLY 1u
 #define AGXW_CDD_DMA_STATE_BUILT 1u
 #define AGXW_CDD_DMA_STATE_PATCHED 2u
@@ -6407,6 +6412,10 @@ NTSTATUS AgxwExecuteCddPresentResident(
     _In_ const RECT *DestinationRect,
     _In_ UINT Color,
     _In_ BOOLEAN ColorFill);
+NTSTATUS AgxwExecuteUserBltPresent(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_opt_ HANDLE ProcessHandle,
+    _Inout_ PAGXW_CDD_DMA_PRIVATE Record);
 ULONG AgxwDescribeDisplayAllocationRefusal(
     PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
 BOOLEAN AgxwDisplayAllocationNeedsSnapshot(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);

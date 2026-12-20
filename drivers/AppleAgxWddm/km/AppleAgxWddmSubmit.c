@@ -673,6 +673,41 @@ static NTSTATUS AgxwSubmitUserPresentPacket(
     if (kind == AGXW_USER_PRESENT_NOT_OURS)
         return STATUS_SUCCESS;
     *Handled = TRUE;
+
+    /* Execute user-context Blt presents (DXGI_SWAP_EFFECT_DISCARD / SEQUENTIAL
+     * into DWM's window redirection surface) before retiring the scheduler
+     * fence. One-shot atomic CAS guarantees a recycled private buffer cannot
+     * re-run; transient copy failures still retire the fence cleanly so
+     * SubmitCommandVirtual never triggers 0x119. */
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
+        Submit->pDmaBufferPrivateData != NULL &&
+        Submit->DmaBufferPrivateDataSize >= sizeof(AGXW_CDD_DMA_PRIVATE)) {
+        PAGXW_CDD_DMA_PRIVATE blt_record =
+            (PAGXW_CDD_DMA_PRIVATE)Submit->pDmaBufferPrivateData;
+        if (blt_record->Magic == AGXW_USER_BLT_DMA_MAGIC &&
+            blt_record->Version == AGXW_CDD_DMA_VERSION &&
+            blt_record->StructSize == sizeof(*blt_record) &&
+            (blt_record->Flags & AGXW_CDD_DMA_FLAG_BLT) != 0u &&
+            blt_record->RectCount != 0u &&
+            blt_record->RectCount <= AGXW_CDD_PRESENT_MAX_RECTS &&
+            blt_record->SourceAllocation != NULL &&
+            blt_record->DestinationAllocation != NULL &&
+            InterlockedCompareExchange(
+                &blt_record->State, AGXW_CDD_DMA_STATE_FAILED,
+                AGXW_CDD_DMA_STATE_BUILT) == AGXW_CDD_DMA_STATE_BUILT) {
+            HANDLE kmd_proc = (context != NULL && context->Device != NULL)
+                                  ? context->Device->KmdProcess
+                                  : NULL;
+            NTSTATUS blt_status = AgxwExecuteUserBltPresent(
+                Adapter, kmd_proc, blt_record);
+            (VOID)InterlockedExchange(&blt_record->Status, (LONG)blt_status);
+            (VOID)InterlockedExchange(
+                &blt_record->State,
+                NT_SUCCESS(blt_status) ? AGXW_CDD_DMA_STATE_PATCHED
+                                       : AGXW_CDD_DMA_STATE_FAILED);
+        }
+    }
+
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&Adapter->DeviceLock);
     (void)InterlockedIncrement(&Adapter->SubmissionPublicationInFlight);
