@@ -54,6 +54,9 @@ struct cen_pcie {
     /* Nonzero on T8152 (J804): selects T8152 port+0x130 tunable (0x208) and
      * T8152 Apple root port ID range. Zero preserves J813 (T8142) verbatim. */
     unsigned t8152;
+    /* Nonzero on T6050 (J714s): selects Apple root port ID range while keeping
+     * the standard port+0x130 tunable (0x03020000). */
+    unsigned t6050;
 };
 /* Function 3 means the root bridge. Caller exclusively owns the controller. */
 int cen_pcie_init(struct cen_pcie *, const struct cen_pcie_io *);

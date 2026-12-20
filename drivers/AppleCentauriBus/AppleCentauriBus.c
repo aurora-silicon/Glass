@@ -318,7 +318,7 @@ static NTSTATUS LoadFirmware(BUS_CONTEXT *b) {
         {L"\\SystemRoot\\System32\\drivers\\AppleN1-25G76.ftab",0x24},
     };
     static const FTAB_PATH t6050Paths[8]={
-        {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j714s-ftab.bin",0x22},
+        {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j714s-ftab.bin",0x08},
         {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j716s-ftab.bin",0x22},
         {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j714c-ftab.bin",0x22},
         {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j716c-ftab.bin",0x22},
@@ -855,6 +855,7 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
         }
     }
 #endif
+    b->Pcie.t6050=(b->ChipId==0x6050u || b->ChipId==0x6051u)?1u:0u;
     status=LoadFirmware(b);if(!NT_SUCCESS(status)){Unmap(b);return status;}
     config.board=b->BoardId;
     config.fw_rev=FirmwareRevision(b->Firmware,b->FirmwareLength);
