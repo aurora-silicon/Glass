@@ -399,7 +399,7 @@ static const struct agxw_g15_chip_spec g15_spec_t6030 = {
     .id_cnt_mask = 0x000fff00u,
     .pmgr_afr = PMGR_AFR,
     .pmgr_gfx = PMGR_GFX,
-    .fault_banks = 16u,
+    .fault_banks = 2u,
     .min_text_size = AGXW_G15C_TEXT_SIZE,
     .min_data_size = AGXW_G15C_DATA_SIZE,
     .root_magic = ROOT_MAGIC_G15S_26B123,
@@ -1566,24 +1566,23 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             put32u(g, 0x99cu, 1500u);
             put32u(g, 0x9a0u, 1000u);
             /* Raise compute progress_check_interval_cl from 250 ms (500 ms 2-tick kill)
-             * to 1500 ms on G15C (3.0 s) and 3500 ms on G15S (7.0 s, 14-core GPU) so heavy
-             * outdoor Gen1 RT / multi-hundred-dispatch compute batches are not killed
-             * prematurely while genuine infinite loops still trigger Phase 1 in-place
-             * recovery well inside 16 s 0x9cc and 30 s COMPUTE_TIMEOUT_US. */
-            put32u(g, 0x9a4u, is_g15s ? 3500u : 1500u);
+             * to 1500 ms (3.0 s 2-tick kill) so heavy compute batches are not killed
+             * prematurely while genuine hangs trigger Phase 1 in-place recovery well
+             * inside 0x9cc/0x9d0 and COMPUTE_TIMEOUT_US (30 s). */
+            put32u(g, 0x9a4u, 1500u);
             /* Core / Fender idle-off timers (40 ms core-on, 2 ms fender; avoids 2 ms power-cycling
              * between frames while preserving the same 42 ms total idle window). */
             put32u(g, 0x9bcu, 40u);
             put32u(g, 0x9c0u, 2u);
             put32u(g, 0x9c4u, 5u);
             /* Firmware DM2 (compute) & DM1/DM0 (fragment/tiler) progress-watchdog thresholds
-             * (~4 ms/tick, matching Linux 26B123 g16/fw/initdata.rs): 4000/4400 (~16.0s/~17.6s)
-             * so heavy 4.5s-9.2s first-3D-frame BVH/RT/FSR warmup passes complete without
-             * premature firmware kill while genuine hangs still trigger Phase 1 in-place
-             * recovery well inside COMPUTE_TIMEOUT_US (30s) and WDDM TdrDelay (60s). */
-            put32u(g, 0x9ccu, 4000u);
-            put32u(g, 0x9d0u, 4400u);
-            put32u(g, 0x9dcu, 4400u);
+             * (matching Linux 26B123 g16/fw/initdata.rs 750/800 scaled 2x to 1500/1600):
+             * long enough for multi-second shader/warmup dispatches while guaranteeing
+             * Phase 1 firmware recovery triggers strictly inside AGXW_G15_HANG_HANDOFF_MS
+             * (20 s) and COMPUTE_TIMEOUT_US (30 s). */
+            put32u(g, 0x9ccu, 1500u);
+            put32u(g, 0x9d0u, 1600u);
+            put32u(g, 0x9dcu, 1600u);
             /* +0xa05..+0x1215 left zeroed (G15C 4-cluster / G15S 2-cluster tables; NEVER write G16G +0xe0c!). */
             /* Unaligned soft-fault word (+0x1235 / +0x0e2d = 3) and companion policy word
              * (+0x1239 / +0x0e31 = 1), matching Linux g16/fw/initdata.rs:499,535. */
@@ -1641,8 +1640,10 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             }
             else
             {
-                put64u(m, 0x1040u, UINT64_C(0x0000000607002004));
-                put32u(m, 0x10dcu, G15C_DVFS_COUNT); /* 9 states */
+                /* T6030 G15S 2-cluster topology (Linux G15S_26B123 main_core_slots = Some(20),
+                 * power_up_topology = None): +0x1040 = 4, +0x10dc = 20 physical core slots. */
+                put64u(m, 0x1040u, UINT64_C(4));
+                put32u(m, 0x10dcu, 20u);
             }
             put32u(m, 0x10e0u, G15C_TOP_STATE);  /* top_pstate = 8 */
 
@@ -1682,12 +1683,12 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             }
 
             /* Tail scalars (+0x2660..+0x2786); CRITICAL: +0x267c/+0x2684 MUST stay 0! */
-            put32u(m, 0x2660u, is_g15s ? 4u : 5u);
+            put32u(m, 0x2660u, 5u);
             put32u(m, 0x2664u, 6u);
             put32u(m, 0x2668u, 3u);
             put32u(m, 0x266cu, 7u);
             put32u(m, 0x2670u, 7u);
-            put32u(m, 0x268cu, is_g15s ? 1u : 40u);
+            put32u(m, 0x268cu, is_g15s ? (b->trace.total_cores != 0u ? b->trace.total_cores : 18u) : 40u);
             put32u(m, 0x26b8u, 1u);
             /* 26B123/26C62 G15C/G15S policy flags (shifted +4 on 27.3 for forced-idle timeout
              * at +0x2720). */

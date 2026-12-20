@@ -2707,24 +2707,25 @@ static void encode_compute_work(struct agxw_g15_boot_state *bs, struct agxw_g15_
                             : (is_g15s ? UINT64_C(2) : UINT64_C(4));
     uint64_t pre_tail_off = UINT64_C(0xd80) + clusters * UINT64_C(0x700);
     uint64_t pre_tail = pre + pre_tail_off;
-    uint64_t cp_ptc = (work_abi == AGXW_G15_WORK_ABI_T6031) ? UINT64_C(0x6000400020)
-                                                            : UINT64_C(0x13200400020);
+    uint64_t cp_ptc = (work_abi == AGXW_G15_WORK_ABI_T6031 && !is_g15s)
+                          ? UINT64_C(0x6000400020)
+                          : UINT64_C(0x13200400020);
     uint64_t pool_w0 = (work_abi == AGXW_G15_WORK_ABI_G16G) ? UINT64_C(0x1588000)
                                                             : UINT64_C(0x31cc000);
     uint64_t pool_w1 = (work_abi == AGXW_G15_WORK_ABI_G16G) ? UINT64_C(0xef8000)
                                                             : UINT64_C(0x2308000);
     uint64_t ctx_o1 = (work_abi == AGXW_G15_WORK_ABI_G16G)
                           ? UINT64_C(0xf400)
-                          : ((work_abi == AGXW_G15_WORK_ABI_G15S) ? UINT64_C(0x1e400)
-                                                                  : UINT64_C(0x3c400));
+                          : ((work_abi == AGXW_G15_WORK_ABI_G15S || is_g15s) ? UINT64_C(0x1e400)
+                                                                             : UINT64_C(0x3c400));
     uint64_t ctx_o2 = (work_abi == AGXW_G15_WORK_ABI_G16G)
                           ? UINT64_C(0x1e800)
-                          : ((work_abi == AGXW_G15_WORK_ABI_G15S) ? UINT64_C(0x3c800)
-                                                                  : UINT64_C(0x78800));
+                          : ((work_abi == AGXW_G15_WORK_ABI_G15S || is_g15s) ? UINT64_C(0x3c800)
+                                                                             : UINT64_C(0x78800));
     uint64_t ctx_o3 = (work_abi == AGXW_G15_WORK_ABI_G16G)
                           ? UINT64_C(0x1f000)
-                          : ((work_abi == AGXW_G15_WORK_ABI_G15S) ? UINT64_C(0x3d800)
-                                                                  : UINT64_C(0x7a800));
+                          : ((work_abi == AGXW_G15_WORK_ABI_G15S || is_g15s) ? UINT64_C(0x3d800)
+                                                                             : UINT64_C(0x7a800));
     uint64_t val[25];
     uint32_t i = 0u;
     val[i++] = pre;
@@ -4552,9 +4553,13 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
     {
         memset(cu->its.mem.cpu, 0, 16u);
         memset(cu->aux.memory.cpu, 0, 0x4000u);
+        /* Always poison the 64 KiB preemption buffer on compute reuse (~3 us WC) so
+         * even sub-millisecond render-preempted compute kicks never leave stale saved
+         * state in cu->preempt; scrub ctx_store too when the prior kick was long/RT. */
+        memset(cu->preempt.memory.cpu, 0xcc, 0x10000u);
         if (cu->preempt_dirty != 0u)
         {
-            memset(cu->preempt.memory.cpu, 0xcc, 0x10000u);
+            memset(cu->ctx_store.memory.cpu, 0, 0x80000u);
             cu->preempt_dirty = 0u;
         }
     }
