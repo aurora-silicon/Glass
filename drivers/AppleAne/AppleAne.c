@@ -255,6 +255,9 @@ static const ANE_BRIDGE_OP g_T8142BridgeOps[] = {
 #define ANE_T6031_ENGINE_BASE_PHYS    0x3C8000000ULL
 #define ANE_T6031_PMGR_BASE_PHYS      0x292280000ULL
 #define ANE_T6031_PMGR_MAP_SIZE       0x10000u
+#define ANE_T6050_ENGINE_BASE_PHYS    0x508000000ULL
+#define ANE_T6050_PMGR_BASE_PHYS      0x280900000ULL
+#define ANE_T6050_PMGR_MAP_SIZE       0x18000u
 #define ANE_CUSTOM_BAR_STRIDE         24u
 
 typedef struct _ANE_SOC_PROFILE {
@@ -408,6 +411,30 @@ static const ANE_SOC_PROFILE g_ProfileT6034 = {
     },
     L"Apple H15 RTKit",
     L"Apple M3 Max ANE (T6034 H15)",
+    0u, 0u, 0u,
+    0u,
+};
+
+static const ANE_SOC_PROFILE g_ProfileT6050 = {
+    0x6050u, 17u, 0x220u, 9u,
+    ANE_T6050_ENGINE_BASE_PHYS, ANE_ENGINE_MAP_SIZE, ANE_T6050_PMGR_BASE_PHYS, ANE_T6050_PMGR_MAP_SIZE,
+    FALSE, 0ULL, 0u,
+    3u, { 0x1800000u, 0x1820000u, 0x1840000u, 0u },
+    ANE_DAPF_BASE_OFF, ~0ULL,
+    ANE_WRAPPER_CTRL_OFF, ANE_WRAPPER_STATUS_OFF, 0x1608000u,
+    ANE_SCRATCH_OFF, ANE_DOORBELL_OFF, ANE_IRQ_STATUS_OFF, ANE_IRQ_ACK_OFF,
+    TRUE, TRUE, TRUE, TRUE, FALSE, FALSE, FALSE, FALSE,
+    0x03a8u, 0x03c8u, 0x03c0u, 0u, 0x03d0u,
+    5u,
+    {
+        { 0x2809003a8ULL, 0x2809003abULL },
+        { 0x2809003c0ULL, 0x2809003d3ULL },
+        { 0x581668000ULL, 0x581668003ULL },
+        { 0x2302668000ULL, 0x2302668003ULL },
+        { 0x6302668000ULL, 0x6302668003ULL },
+    },
+    L"Apple H17 RTKit",
+    L"Apple M5 Pro ANE (T6050 H17)",
     0u, 0u, 0u,
     0u,
 };
@@ -3501,6 +3528,8 @@ AneDiscoverAdt(_Inout_ ANE_DEVICE_STATE *Dev)
                 Dev->Profile = &g_ProfileT6034;
             else if (matchedSoc == 0x6031u)
                 Dev->Profile = &g_ProfileT6031;
+            else if (matchedSoc == 0x6050u)
+                Dev->Profile = &g_ProfileT6050;
             else if (matchedSoc == 0x8142u)
                 Dev->Profile = &g_ProfileT8142;
             else
@@ -4261,6 +4290,9 @@ AneHwConfigureFromResourcesEx(
                 dev->ProfilePinned = TRUE;
             } else if (base == ANE_T6031_ENGINE_BASE_PHYS) {
                 dev->Profile = &g_ProfileT6031;
+                dev->ProfilePinned = TRUE;
+            } else if (base == ANE_T6050_ENGINE_BASE_PHYS) {
+                dev->Profile = &g_ProfileT6050;
                 dev->ProfilePinned = TRUE;
             } else if (base == ANE_ENGINE_BASE_PHYS) {
                 dev->Profile = &g_ProfileT8142;

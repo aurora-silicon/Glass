@@ -102,6 +102,25 @@ void apple_usb4_pcie_policy_init_defaults(
         out_policy->Ports[1].Mmio32Size = 0x000000003FF00000ULL;
         out_policy->Ports[1].Pref32Base = 0x0000000E40000000ULL;
         out_policy->Ports[1].Pref32Size = 0x0000000040000000ULL;
+    } else if (chip_id == 0x6050u) {
+        /* Live J714s T6050 ADT apciec1 (Port 1) & apciec2 (Port 2) aperture defaults. */
+        out_policy->Ports[1].EcamBase   = 0x0000001C60000000ULL;
+        out_policy->Ports[1].EcamSize   = 0x0000000010000000ULL;
+        out_policy->Ports[1].Mmio64Base = 0x0000000C00000000ULL;
+        out_policy->Ports[1].Mmio64Size = 0x0000000200000000ULL;
+        out_policy->Ports[1].Mmio32Base = 0x0000000E00100000ULL;
+        out_policy->Ports[1].Mmio32Size = 0x000000003FF00000ULL;
+        out_policy->Ports[1].Pref32Base = 0x0000000E40000000ULL;
+        out_policy->Ports[1].Pref32Size = 0x0000000040000000ULL;
+
+        out_policy->Ports[2].EcamBase   = 0x0000001C70000000ULL;
+        out_policy->Ports[2].EcamSize   = 0x0000000010000000ULL;
+        out_policy->Ports[2].Mmio64Base = 0x0000001000000000ULL;
+        out_policy->Ports[2].Mmio64Size = 0x0000000200000000ULL;
+        out_policy->Ports[2].Mmio32Base = 0x0000001200100000ULL;
+        out_policy->Ports[2].Mmio32Size = 0x000000003FF00000ULL;
+        out_policy->Ports[2].Pref32Base = 0x0000001240000000ULL;
+        out_policy->Ports[2].Pref32Size = 0x0000000040000000ULL;
     }
 }
 

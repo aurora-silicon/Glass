@@ -81,9 +81,12 @@ AppleAneAdtSelectSupportedSoc(uint32_t detectedChip, uint32_t aneType)
         case 0x6030u:
         case 0x6031u:
         case 0x6034u:
+        case 0x6050u:
         case 0x8142u:
         case 0x8152u:
             return detectedChip;
+        case 0x6051u:
+            return 0x6050u;
         default:
             return 0u;
         }
@@ -91,6 +94,7 @@ AppleAneAdtSelectSupportedSoc(uint32_t detectedChip, uint32_t aneType)
 
     switch (aneType) {
     case 0x310u: return 0x8152u;
+    case 0x220u: return 0x6050u;
     case 0x210u: return 0x8142u;
     case 0x0e0u: return 0x6031u;
     case 0x0c0u: return 0x6030u;
@@ -105,6 +109,8 @@ AppleAneAdtArchNameAscii(uint32_t socId)
     case 0x6030u: return "Apple M3 Pro ANE (T6030 H15)";
     case 0x6031u: return "Apple M3 Max ANE (T6031 H15)";
     case 0x6034u: return "Apple M3 Max ANE (T6034 H15)";
+    case 0x6050u: return "Apple M5 Pro ANE (T6050 H17)";
+    case 0x6051u: return "Apple M5 Max ANE (T6051 H17)";
     case 0x8142u: return "Apple M5 ANE (T8142 H17)";
     case 0x8152u: return "Apple M6 ANE (T8152 H18)";
     default:      return "Apple Neural Engine";
@@ -118,6 +124,8 @@ AppleAneAdtBiosNameAscii(uint32_t socId)
     case 0x6030u:
     case 0x6031u:
     case 0x6034u: return "Apple H15 RTKit";
+    case 0x6050u:
+    case 0x6051u:
     case 0x8142u: return "Apple H17 RTKit";
     case 0x8152u: return "Apple H18 RTKit";
     default:      return "Apple ANE RTKit";
