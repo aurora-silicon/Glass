@@ -4869,13 +4869,16 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
      * use the same permanent fail-stop as TDR. The child D0 path below only
      * orders retained display work; it never powers the panel itself. */
     if (adapter != NULL && DeviceUid == DISPLAY_ADAPTER_HW_ID) {
-        BOOLEAN isShutdown =
+        /* True shutdown/reboot never resumes; Hibernate, Sleep (hybrid sleep),
+         * and PowerActionShutdownOff (Fast Startup / Hiberboot) cleanly halt
+         * ASC, disarm G17IrqArmed, and power off PMGR_GFX without marking the
+         * adapter permanently dead so D0 resume cold-restarts the GPU. */
+        BOOLEAN isHardShutdown =
             (ActionType == PowerActionShutdown ||
-             ActionType == PowerActionShutdownReset ||
-             ActionType == PowerActionShutdownOff);
+             ActionType == PowerActionShutdownReset);
         if (DevicePowerState != PowerDeviceD0) {
-            if (AgxwUsesAgx3Backend(adapter) && !isShutdown) {
-                NTSTATUS suspendStatus = AgxwG17RenderSuspend(adapter);
+            if (AgxwUsesAgx3Backend(adapter) && !isHardShutdown) {
+                NTSTATUS suspendStatus = AgxwG17RenderSuspend(adapter, TRUE);
                 if (!NT_SUCCESS(suspendStatus)) {
                     AgxwG17RenderStopThermal(adapter);
                     if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {
@@ -4887,7 +4890,7 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
                 }
             } else {
                 if (AgxwUsesAgx3Backend(adapter)) {
-                    (VOID)AgxwG17RenderSuspend(adapter);
+                    (VOID)AgxwG17RenderSuspend(adapter, FALSE);
                     AgxwG17RenderStopThermal(adapter);
                 }
                 if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {

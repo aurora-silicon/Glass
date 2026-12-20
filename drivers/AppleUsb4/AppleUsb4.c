@@ -2761,8 +2761,12 @@ static BOOLEAN Usb4NetQueryLink(void *Context, BOOLEAN *OutConnected, uint32_t *
 static NTSTATUS Usb4NetSendEthernet(void *Context, const uint8_t *Frame, uint32_t Length)
 {
     PAPPLE_USB4_DEVICE_CONTEXT ctx = (PAPPLE_USB4_DEVICE_CONTEXT)Context;
+    if (!ctx || ctx->Stopping) {
+        return STATUS_DEVICE_NOT_READY;
+    }
     PAPPLE_USB4_PORT_STATE port = FindActiveTbIpPort(ctx);
-    if (!port || !Frame || Length < 14u || Length > USB4_TBIP_MAX_ETH_FRAME) {
+    if (!port || !port->Powered || !port->CioResetDone ||
+        !Frame || Length < 14u || Length > USB4_TBIP_MAX_ETH_FRAME) {
         return STATUS_DEVICE_NOT_READY;
     }
 
@@ -2838,8 +2842,12 @@ static NTSTATUS Usb4NetSendEthernet(void *Context, const uint8_t *Frame, uint32_
 static BOOLEAN Usb4NetRecvEthernet(void *Context, uint8_t *OutBuf, uint32_t BufCap, uint32_t *OutLen)
 {
     PAPPLE_USB4_DEVICE_CONTEXT ctx = (PAPPLE_USB4_DEVICE_CONTEXT)Context;
+    if (!ctx || ctx->Stopping) {
+        return FALSE;
+    }
     PAPPLE_USB4_PORT_STATE port = FindActiveTbIpPort(ctx);
-    if (!port || !OutBuf || !OutLen || BufCap < 64u) {
+    if (!port || !port->Powered || !port->CioResetDone ||
+        !OutBuf || !OutLen || BufCap < 64u) {
         return FALSE;
     }
 
@@ -4306,7 +4314,16 @@ NTSTATUS AppleUsb4EvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSt
             PAPPLE_USB4_PORT_STATE port = &ctx->Ports[p];
             if (port->Present && port->State != APPLE_USB4_STATE_OFF &&
                 Usb4PortLostPowerLocked(ctx, port)) {
-                /* Cold power loss (e.g. hybrid sleep) after warm D3: reset port cleanly. */
+                /* Cold power loss (e.g. hybrid sleep / Fast Startup) after warm D3:
+                 * PMGR_CIO is already off, so clear hardware-live flags before
+                 * AcioStopPort so it resets software state without touching
+                 * unclocked DART/NHI/RC/Mbox MMIO. */
+                InterlockedExchange(&port->Ring1Active, 0);
+                port->Powered = FALSE;
+                port->CioResetDone = FALSE;
+                port->NhiActive = FALSE;
+                port->RtkitActive = FALSE;
+                port->DartApciecState.Active = FALSE;
                 AcioStopPort(ctx, port);
             }
         }
@@ -4335,9 +4352,11 @@ NTSTATUS AppleUsb4EvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState
     }
     /* Taking Lock also fences any hardware IOCTL already past its Stopping check. */
     WdfWaitLockAcquire(ctx->Lock, NULL);
+    POWER_ACTION powerAction = WdfDeviceGetSystemPowerAction(Device);
     if (TargetState == WdfPowerDeviceD3 &&
-        WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate) {
-        /* Hibernate (S4): stop ACIO while it is still powered (README U1-U3).
+        (powerAction == PowerActionHibernate ||
+         powerAction == PowerActionShutdownOff)) {
+        /* Hibernate (S4) / Fast Startup: stop ACIO while it is still powered (README U1-U3).
          * Warm S0ix preserves live tunnels; D3Final is left to ReleaseHardware. */
         for (uint32_t p = 0; p < APPLE_USB4_MAX_PORTS; p++) {
             PAPPLE_USB4_PORT_STATE port = &ctx->Ports[p];
