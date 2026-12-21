@@ -103,21 +103,32 @@ int mesa_xart_guard_decode_entry(const uint8_t entry[MESA_XART_GUARD_ENTRY_SIZE]
 /* Internal slot & guard helpers                                       */
 /* ------------------------------------------------------------------ */
 
-static int xart_read_slot_raw(mesa_xart_store_t *store, size_t slot_idx)
+static int xart_read_slot_blocks(mesa_xart_store_t *store, size_t slot_idx,
+                                 uint32_t first_block, uint32_t block_count)
 {
     uint32_t base_block = (uint32_t)(slot_idx * MESA_XART_SLOT_BLOCKS);
     uint32_t b;
 
     if (store->io.read_block == NULL)
         return MESA_BIO_EIO;
+    if (first_block >= MESA_XART_SLOT_BLOCKS ||
+        block_count > MESA_XART_SLOT_BLOCKS - first_block)
+        return MESA_BIO_EINVAL;
 
-    for (b = 0U; b < MESA_XART_SLOT_BLOCKS; b++) {
+    for (b = first_block; b < first_block + block_count; b++) {
         int rc = store->io.read_block(store->io.ctx, base_block + b,
                                       store->slot_buf + (size_t)b * MESA_XART_BLOCK_SIZE);
         if (rc != MESA_BIO_OK)
             return rc;
     }
     return MESA_BIO_OK;
+}
+
+static uint32_t xart_blocks_for_payload(uint32_t len)
+{
+    uint32_t total = (uint32_t)XART_OFF_PAYLOAD + len;
+    uint32_t blocks = (total + MESA_XART_BLOCK_SIZE - 1U) / MESA_XART_BLOCK_SIZE;
+    return (blocks > MESA_XART_SLOT_BLOCKS) ? MESA_XART_SLOT_BLOCKS : blocks;
 }
 
 static int xart_ensure_armed(mesa_xart_store_t *store)
@@ -258,11 +269,17 @@ static int guard_take_window(mesa_xart_store_t *store, const mesa_xart_key_t *ke
 
     if (store->io.save_previous == NULL || !xart_find_slot(store, key, &idx))
         return MESA_BIO_EIO;
-    rc = xart_read_slot_raw(store, idx);
+    rc = xart_read_slot_blocks(store, idx, 0U, 1U);
     len = mesa_le32_read(store->slot_buf + XART_OFF_LENGTH);
+    if (rc == MESA_BIO_OK && (len != store->slots[idx].len || len > MESA_XART_MAX_VALUE))
+        rc = MESA_BIO_EIO;
+    if (rc == MESA_BIO_OK) {
+        uint32_t need_blocks = xart_blocks_for_payload(len);
+        if (need_blocks > 1U)
+            rc = xart_read_slot_blocks(store, idx, 1U, need_blocks - 1U);
+    }
     if (rc == MESA_BIO_OK &&
-        (len != store->slots[idx].len || len > MESA_XART_MAX_VALUE ||
-         mesa_crc32_ieee(store->slot_buf + XART_OFF_PAYLOAD, (size_t)len) != store->slots[idx].crc))
+        mesa_crc32_ieee(store->slot_buf + XART_OFF_PAYLOAD, (size_t)len) != store->slots[idx].crc)
         rc = MESA_BIO_EIO;
     if (rc == MESA_BIO_OK)
         rc = store->io.save_previous(store->io.ctx, key, store->slot_buf + XART_OFF_PAYLOAD,
@@ -440,16 +457,19 @@ int mesa_xart_store_open(mesa_xart_store_t *store,
         store->has_os_uuid = 1;
     }
 
-    /* Full read-only scan of all 170 slots before deciding anything about writes. */
+    /* Full read-only scan of all 170 slots before deciding anything about writes.
+     * Read block 0 first so empty slots (kind == 0) skip blocks 1..8 and live
+     * slots only fetch the blocks covering XART_OFF_PAYLOAD + len. */
     for (idx = 0U; idx < MESA_XART_SLOT_COUNT; idx++) {
         uint8_t kind;
         mesa_xart_key_t key;
         uint32_t len;
         uint32_t crc;
         uint64_t rev;
+        uint32_t need_blocks;
         int rc;
 
-        rc = xart_read_slot_raw(store, idx);
+        rc = xart_read_slot_blocks(store, idx, 0U, 1U);
         if (rc != MESA_BIO_OK) {
             mesa_secure_zero(store->slot_buf, sizeof(store->slot_buf));
             return rc;
@@ -466,8 +486,21 @@ int mesa_xart_store_open(mesa_xart_store_t *store,
         rev = mesa_le64_read(store->slot_buf + XART_OFF_REVISION);
 
         if (!mesa_xart_key_valid(&key) ||
-            len == 0U || len > MESA_XART_MAX_VALUE ||
-            mesa_crc32_ieee(store->slot_buf + XART_OFF_PAYLOAD, (size_t)len) != crc) {
+            len == 0U || len > MESA_XART_MAX_VALUE) {
+            store->malformed_records++;
+            continue;
+        }
+
+        need_blocks = xart_blocks_for_payload(len);
+        if (need_blocks > 1U) {
+            rc = xart_read_slot_blocks(store, idx, 1U, need_blocks - 1U);
+            if (rc != MESA_BIO_OK) {
+                mesa_secure_zero(store->slot_buf, sizeof(store->slot_buf));
+                return rc;
+            }
+        }
+
+        if (mesa_crc32_ieee(store->slot_buf + XART_OFF_PAYLOAD, (size_t)len) != crc) {
             store->malformed_records++;
             continue;
         }
@@ -549,7 +582,7 @@ int mesa_xart_store_read(mesa_xart_store_t *store,
         return MESA_BIO_OK;
 
     slot = store->slots[idx];
-    rc = xart_read_slot_raw(store, idx);
+    rc = xart_read_slot_blocks(store, idx, 0U, 1U);
     if (rc != MESA_BIO_OK) {
         mesa_secure_zero(store->slot_buf, sizeof(store->slot_buf));
         return rc;
@@ -562,8 +595,23 @@ int mesa_xart_store_read(mesa_xart_store_t *store,
     if (!mesa_xart_key_equal(&disk_key, key) ||
         len != slot.len ||
         mesa_le32_read(store->slot_buf + XART_OFF_CRC) != slot.crc ||
-        mesa_le64_read(store->slot_buf + XART_OFF_REVISION) != slot.revision ||
-        mesa_crc32_ieee(store->slot_buf + XART_OFF_PAYLOAD, (size_t)len) != slot.crc) {
+        mesa_le64_read(store->slot_buf + XART_OFF_REVISION) != slot.revision) {
+        mesa_secure_zero(store->slot_buf, sizeof(store->slot_buf));
+        return MESA_BIO_EIO;
+    }
+
+    {
+        uint32_t need_blocks = xart_blocks_for_payload(len);
+        if (need_blocks > 1U) {
+            rc = xart_read_slot_blocks(store, idx, 1U, need_blocks - 1U);
+            if (rc != MESA_BIO_OK) {
+                mesa_secure_zero(store->slot_buf, sizeof(store->slot_buf));
+                return rc;
+            }
+        }
+    }
+
+    if (mesa_crc32_ieee(store->slot_buf + XART_OFF_PAYLOAD, (size_t)len) != slot.crc) {
         mesa_secure_zero(store->slot_buf, sizeof(store->slot_buf));
         return MESA_BIO_EIO;
     }

@@ -484,18 +484,22 @@ static int KsSksCall(PMESA_J804_BACKEND B, uint8_t Op, const uint8_t *Body, size
         return rc;
     }
 
-    deadline = MesaJ804NowMs() + KS_SKS_TIMEOUT_MS;
-    while (!B->SksReplyReady) {
-        (void)MesaJ804PumpMailbox(B, 32U);
-        if (B->SksReplyReady)
-            break;
-        if (MesaJ804NowMs() > deadline) {
-            /* A lost reply may still be writing: never send another this boot. */
-            B->SksWaitActive = FALSE;
-            B->KsWedged = TRUE;
-            return MESA_BIO_ETIMEDOUT;
+    {
+        ULONG spinUs = 0U;
+
+        deadline = MesaJ804NowMs() + KS_SKS_TIMEOUT_MS;
+        while (!B->SksReplyReady) {
+            (void)MesaJ804PumpMailbox(B, 32U);
+            if (B->SksReplyReady)
+                break;
+            if (MesaJ804NowMs() > deadline) {
+                /* A lost reply may still be writing: never send another this boot. */
+                B->SksWaitActive = FALSE;
+                B->KsWedged = TRUE;
+                return MESA_BIO_ETIMEDOUT;
+            }
+            MesaJ804WaitStep(&spinUs, 1U);
         }
-        MesaJ804SleepMs(1U);
     }
     B->SksWaitActive = FALSE;
     KeMemoryBarrier();

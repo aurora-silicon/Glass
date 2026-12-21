@@ -160,6 +160,22 @@ VOID MesaJ804SleepMs(ULONG Ms)
     (void)KeDelayExecutionThread(KernelMode, FALSE, &interval);
 }
 
+/*
+ * Fast-path poll wait: KeDelayExecutionThread rounds short sleeps up to the
+ * 15.625 ms Windows timer tick, turning sub-millisecond SEP mailbox and SPI
+ * exchanges into ~16 ms stalls. Spin in 50 us steps for the first 2 ms, then
+ * yield the CPU with MesaJ804SleepMs for genuinely slow operations.
+ */
+VOID MesaJ804WaitStep(ULONG *SpinUs, ULONG SleepMs)
+{
+    if (SpinUs != NULL && *SpinUs < 2000U) {
+        KeStallExecutionProcessor(50U);
+        *SpinUs += 50U;
+    } else {
+        MesaJ804SleepMs(SleepMs);
+    }
+}
+
 VOID MesaJ804LogMsg(PMESA_J804_BACKEND B, const char *Msg)
 {
     if (B != NULL && B->base.host != NULL && B->base.host->log != NULL)
@@ -1371,16 +1387,20 @@ MesaJ804ControlRpc(PMESA_J804_BACKEND B, uint8_t Ty, uint8_t Param,
         return rc;
     }
 
-    deadline = MesaJ804NowMs() + MESA_J804_MBOX_TIMEOUT_MS;
-    while (!B->CtrlReplyReady) {
-        (void)MesaJ804PumpMailbox(B, 32U);
-        if (B->CtrlReplyReady)
-            break;
-        if (MesaJ804NowMs() > deadline) {
-            B->CtrlWaitActive = FALSE;
-            return MESA_BIO_ETIMEDOUT;
+    {
+        ULONG spinUs = 0U;
+
+        deadline = MesaJ804NowMs() + MESA_J804_MBOX_TIMEOUT_MS;
+        while (!B->CtrlReplyReady) {
+            (void)MesaJ804PumpMailbox(B, 32U);
+            if (B->CtrlReplyReady)
+                break;
+            if (MesaJ804NowMs() > deadline) {
+                B->CtrlWaitActive = FALSE;
+                return MESA_BIO_ETIMEDOUT;
+            }
+            MesaJ804WaitStep(&spinUs, 1U);
         }
-        MesaJ804SleepMs(1U);
     }
 
     B->CtrlWaitActive = FALSE;
@@ -1426,17 +1446,17 @@ MesaJ804SbioTakeHeader(PMESA_J804_BACKEND B, uint8_t Marker,
     PUCHAR out_ool = (PUCHAR)B->ArenaWin.Va + MESA_J804_ARENA_SBIO_OUT_OFF;
     uint8_t hdr[MESA_GT_HEADER_LEN];
     ULONG attempt;
+    ULONG spinUs = 0U;
     BOOLEAN landed = FALSE;
 
-    for (attempt = 0U; attempt < 200U; attempt++) {
-        if (attempt > 0U)
-            MesaJ804SleepMs(1U);
+    for (attempt = 0U; attempt < 240U; attempt++) {
         KeMemoryBarrier();
         RtlCopyMemory(hdr, out_ool, MESA_GT_HEADER_LEN);
         if (mesa_j804_gt_header_landed(hdr, Marker, MESA_SBIO_POISON_OUT)) {
             landed = TRUE;
             break;
         }
+        MesaJ804WaitStep(&spinUs, 1U);
     }
 
     if (!landed) {
@@ -1539,6 +1559,8 @@ MesaJ804SbioTransferRaw(
         tx_seq++;
 
         if (sent < TxLen) {
+            ULONG spinUs = 0U;
+
             deadline = MesaJ804NowMs() + MESA_J804_SBIO_TIMEOUT_MS;
             while (B->SbioGrants == 0U && !B->SbioReplyReady) {
                 (void)MesaJ804PumpMailbox(B, 32U);
@@ -1548,7 +1570,7 @@ MesaJ804SbioTransferRaw(
                     B->SbioWaitActive = FALSE;
                     return MESA_BIO_ETIMEDOUT;
                 }
-                MesaJ804SleepMs(1U);
+                MesaJ804WaitStep(&spinUs, 1U);
             }
             if (B->SbioReplyReady)
                 break;
@@ -1560,6 +1582,7 @@ MesaJ804SbioTransferRaw(
     for (;;) {
         mesa_j804_gt_packet_t pkt;
         uint8_t marker;
+        ULONG spinUs = 0U;
 
         deadline = MesaJ804NowMs() + MESA_J804_SBIO_TIMEOUT_MS;
         while (!B->SbioReplyReady) {
@@ -1570,7 +1593,7 @@ MesaJ804SbioTransferRaw(
                 B->SbioWaitActive = FALSE;
                 return MESA_BIO_ETIMEDOUT;
             }
-            MesaJ804SleepMs(1U);
+            MesaJ804WaitStep(&spinUs, 1U);
         }
 
         marker = B->SbioReplyMarker;
@@ -1717,16 +1740,20 @@ MesaJ804ScrdCall(PMESA_J804_BACKEND B, const uint8_t *Cmd, size_t CmdLen,
         return rc;
     }
 
-    deadline = MesaJ804NowMs() + MESA_J804_MBOX_TIMEOUT_MS;
-    while (!B->ScrdReplyReady) {
-        (void)MesaJ804PumpMailbox(B, 32U);
-        if (B->ScrdReplyReady)
-            break;
-        if (MesaJ804NowMs() > deadline) {
-            B->ScrdWaitActive = FALSE;
-            return MESA_BIO_ETIMEDOUT;
+    {
+        ULONG spinUs = 0U;
+
+        deadline = MesaJ804NowMs() + MESA_J804_MBOX_TIMEOUT_MS;
+        while (!B->ScrdReplyReady) {
+            (void)MesaJ804PumpMailbox(B, 32U);
+            if (B->ScrdReplyReady)
+                break;
+            if (MesaJ804NowMs() > deadline) {
+                B->ScrdWaitActive = FALSE;
+                return MESA_BIO_ETIMEDOUT;
+            }
+            MesaJ804WaitStep(&spinUs, 1U);
         }
-        MesaJ804SleepMs(1U);
     }
 
     B->ScrdWaitActive = FALSE;
@@ -1824,9 +1851,10 @@ static int
 MesaJ804SensorPollReady(PMESA_J804_BACKEND B, const uint32_t *Accepted,
                         size_t AcceptedCount, uint32_t *FoundLen)
 {
-    ULONG attempt;
+    ULONGLONG deadline = MesaJ804NowMs() + 2000ULL;
+    ULONG spinUs = 0U;
 
-    for (attempt = 0U; attempt < 200U; attempt++) {
+    for (;;) {
         mesa_j804_sensor_status_t st;
         uint32_t avail = 0U;
         size_t i;
@@ -1840,7 +1868,9 @@ MesaJ804SensorPollReady(PMESA_J804_BACKEND B, const uint32_t *Accepted,
                 }
             }
         }
-        MesaJ804SleepMs(5U);
+        if (MesaJ804NowMs() >= deadline)
+            break;
+        MesaJ804WaitStep(&spinUs, 5U);
     }
     return MESA_BIO_ETIMEDOUT;
 }
@@ -1946,7 +1976,16 @@ MesaJ804AttachSep(PMESA_J804_BACKEND B)
     }
     if (B->XartWritesRequested != 0U &&
         (hvcFlags & MESA_J804_HVC_INFO_NATIVE_WINDOW) != 0ULL && B->XartWindowValid) {
-        if (NT_SUCCESS(MesaJ804XartFindDisk(B))) {
+        NTSTATUS diskSt = STATUS_NOT_FOUND;
+        ULONG diskTry;
+
+        for (diskTry = 0U; diskTry < 5U; diskTry++) {
+            diskSt = MesaJ804XartFindDisk(B);
+            if (NT_SUCCESS(diskSt))
+                break;
+            MesaJ804SleepMs(100U);
+        }
+        if (NT_SUCCESS(diskSt)) {
             char line[160];
             B->XartNative = TRUE;
             (void)RtlStringCbPrintfA(line, sizeof(line),
@@ -1986,102 +2025,136 @@ MesaJ804AttachSep(PMESA_J804_BACKEND B)
 
     /* 2. Build 256 KiB warm-attach shmem table and send one-shot EP_SHMEM. */
     B->DiagSepStep = 3U;
-    if ((hvcFlags & MESA_J804_HVC_INFO_SHMEM_SENT) == 0ULL &&
-        InterlockedCompareExchange(&g_J804WarmShmemSent, 1, 0) == 0) {
-        const uint8_t *lpol = (const uint8_t *)B->HandoffWin.Va + B->Handoff.lpol_offset;
-        const uint8_t *ibot = (const uint8_t *)B->HandoffWin.Va + B->Handoff.ibot_offset;
-        mesa_j804_msg_t reg_msg;
-
-        rc = mesa_j804_build_shmem((uint8_t *)B->ArenaWin.Va + MESA_J804_ARENA_SHMEM_OFF,
-                                   MESA_J804_ARENA_SHMEM_SIZE,
-                                   lpol, (size_t)B->Handoff.lpol_size,
-                                   ibot, (size_t)B->Handoff.ibot_size);
-        if (rc != MESA_BIO_OK)
-            return rc;
-
-        KeMemoryBarrier();
-        rc = mesa_j804_encode_shmem_reg(B->Handoff.arena_dva + MESA_J804_ARENA_SHMEM_OFF,
-                                        MESA_J804_ARENA_SHMEM_SIZE, &reg_msg);
-        if (rc != MESA_BIO_OK)
-            return rc;
-
-        B->DiagSepStep = 4U;
-        rc = MesaJ804MboxSend(B, reg_msg);
-        if (rc != MESA_BIO_OK)
-            return rc;
-    } else {
-        (void)InterlockedExchange(&g_J804WarmShmemSent, 1);
-    }
-
-    /* 3. Phase A settle: drain initial discovery burst (deferring OP_QUERY_PROTECTED). */
-    B->DiagSepStep = 5U;
     {
-        ULONGLONG start = MesaJ804NowMs();
-        ULONGLONG deadline = start + 2500ULL;
-        ULONGLONG lastRx = start;
-        ULONG seenRx = B->DiagRxCount;
+        BOOLEAN sentShmem = FALSE;
 
-        while (MesaJ804NowMs() < deadline) {
-            (void)MesaJ804PumpMailbox(B, 64U);
-            if (B->DiagRxCount != seenRx) {
-                seenRx = B->DiagRxCount;
-                lastRx = MesaJ804NowMs();
-            }
-            if ((B->EpXarm || B->HasDeferredXarmQuery) &&
-                (MesaJ804NowMs() - lastRx) >= 250ULL) {
-                break;
-            }
-            MesaJ804SleepMs(5U);
+        if ((hvcFlags & MESA_J804_HVC_INFO_SHMEM_SENT) == 0ULL &&
+            InterlockedCompareExchange(&g_J804WarmShmemSent, 1, 0) == 0) {
+            const uint8_t *lpol = (const uint8_t *)B->HandoffWin.Va + B->Handoff.lpol_offset;
+            const uint8_t *ibot = (const uint8_t *)B->HandoffWin.Va + B->Handoff.ibot_offset;
+            mesa_j804_msg_t reg_msg;
+
+            rc = mesa_j804_build_shmem((uint8_t *)B->ArenaWin.Va + MESA_J804_ARENA_SHMEM_OFF,
+                                       MESA_J804_ARENA_SHMEM_SIZE,
+                                       lpol, (size_t)B->Handoff.lpol_size,
+                                       ibot, (size_t)B->Handoff.ibot_size);
+            if (rc != MESA_BIO_OK)
+                return rc;
+
+            KeMemoryBarrier();
+            rc = mesa_j804_encode_shmem_reg(B->Handoff.arena_dva + MESA_J804_ARENA_SHMEM_OFF,
+                                            MESA_J804_ARENA_SHMEM_SIZE, &reg_msg);
+            if (rc != MESA_BIO_OK)
+                return rc;
+
+            B->DiagSepStep = 4U;
+            rc = MesaJ804MboxSend(B, reg_msg);
+            if (rc != MESA_BIO_OK)
+                return rc;
+            sentShmem = TRUE;
+        } else {
+            (void)InterlockedExchange(&g_J804WarmShmemSent, 1);
         }
 
-        /* Probe Control NOP to confirm SEP Control endpoint is responsive. */
-        B->DiagSepStep = 6U;
-        if (MesaJ804ControlRpc(B, MESA_SEP_CTRL_OP_NOP, 0U, 0U, NULL) != MESA_BIO_OK) {
-            MesaJ804LogMsg(B, "j804: SEP Control NOP failed");
-            return MESA_BIO_EIO;
+        /* 3. Phase A settle: drain initial discovery burst (deferring OP_QUERY_PROTECTED). */
+        B->DiagSepStep = 5U;
+        {
+            ULONGLONG start = MesaJ804NowMs();
+            ULONGLONG deadline = start + (sentShmem ? 2500ULL : 100ULL);
+            ULONGLONG lastRx = start;
+            ULONG rxTotal = 0U;
+            ULONG spinUs = 0U;
+
+            while (MesaJ804NowMs() < deadline) {
+                ULONG rx = MesaJ804PumpMailbox(B, 64U);
+                if (rx > 0U) {
+                    rxTotal += rx;
+                    lastRx = MesaJ804NowMs();
+                    spinUs = 0U;
+                }
+                if (B->HasDeferredXarmQuery && B->EpControl &&
+                    (MesaJ804NowMs() - lastRx) >= 20ULL) {
+                    break;
+                }
+                if ((B->EpXarm || B->HasDeferredXarmQuery) &&
+                    (MesaJ804NowMs() - lastRx) >= 60ULL) {
+                    break;
+                }
+                /*
+                 * On T6030/J514s, iBoot already booted SEP before Aura handed
+                 * off, so SEP may emit only a brief burst (without re-sending
+                 * EP_XARM discovery) or stay silent until Control NOP + xARM
+                 * OOL registration. Once an initial burst settles (60 ms) or
+                 * 200 ms passes with no messages, let ControlRpc(NOP) below
+                 * act as the synchronous barrier (with its own 2 s timeout).
+                 */
+                if (rxTotal > 0U && (MesaJ804NowMs() - lastRx) >= 60ULL) {
+                    break;
+                }
+                if (rxTotal == 0U && (MesaJ804NowMs() - start) >= 200ULL) {
+                    break;
+                }
+                MesaJ804WaitStep(&spinUs, 5U);
+            }
+            B->DiagPhaseAMs = (uint32_t)(MesaJ804NowMs() - start);
+            B->DiagPhaseARx = (uint32_t)rxTotal;
+
+            /* Probe Control NOP to confirm SEP Control endpoint is responsive. */
+            B->DiagSepStep = 6U;
+            if (MesaJ804ControlRpc(B, MESA_SEP_CTRL_OP_NOP, 0U, 0U, NULL) != MESA_BIO_OK) {
+                MesaJ804LogMsg(B, "j804: SEP Control NOP failed");
+                return MESA_BIO_EIO;
+            }
+            B->EpControl = TRUE;
         }
-        B->EpControl = TRUE;
-    }
 
-    /* 4. Register xARM OOL buffers FIRST, then release deferred OP_QUERY_PROTECTED. */
-    B->DiagSepStep = 7U;
-    rc = MesaJ804RegisterOolPair(B, MESA_SEP_EP_XARM,
-                                 MESA_J804_ARENA_XARM_IN_OFF, MESA_J804_ARENA_XARM_IN_SIZE,
-                                 MESA_J804_ARENA_XARM_OUT_OFF, MESA_J804_ARENA_XARM_OUT_SIZE,
-                                 0U, 0U);
-    if (rc != MESA_BIO_OK) return rc;
-    B->XarmOolReady = TRUE;
-    B->EpXarm       = TRUE;
-
-    if (B->HasDeferredXarmQuery) {
-        mesa_j804_xarm_reply_t rep;
-        RtlZeroMemory(&rep, sizeof(rep));
-        rep.tag     = B->DeferredXarmQueryTag;
-        rep.status  = MESA_XARM_STATUS_OK;
-        rep.args[0] = (uint8_t)(B->XartStore->protected_data ? 1U : 0U);
-        B->HasDeferredXarmQuery = FALSE;
-        B->DiagXarmServed++;
-        rc = MesaJ804MboxSend(B, mesa_j804_encode_xarm_reply(&rep));
+        /* 4. Register xARM OOL buffers FIRST, then release deferred OP_QUERY_PROTECTED. */
+        B->DiagSepStep = 7U;
+        rc = MesaJ804RegisterOolPair(B, MESA_SEP_EP_XARM,
+                                     MESA_J804_ARENA_XARM_IN_OFF, MESA_J804_ARENA_XARM_IN_SIZE,
+                                     MESA_J804_ARENA_XARM_OUT_OFF, MESA_J804_ARENA_XARM_OUT_SIZE,
+                                     0U, 0U);
         if (rc != MESA_BIO_OK) return rc;
-    }
+        B->XarmOolReady = TRUE;
+        B->EpXarm       = TRUE;
 
-    /* 5. Phase B exchange settle: service xARM requests until SBIO/SKS/SCRD advertise. */
-    B->DiagSepStep = 8U;
-    {
-        ULONGLONG start = MesaJ804NowMs();
-        ULONGLONG deadline = start + 4000ULL;
-        ULONGLONG lastRx = start;
-        ULONG seenRx = B->DiagRxCount;
+        if (B->HasDeferredXarmQuery) {
+            mesa_j804_xarm_reply_t rep;
+            RtlZeroMemory(&rep, sizeof(rep));
+            rep.tag     = B->DeferredXarmQueryTag;
+            rep.status  = MESA_XARM_STATUS_OK;
+            rep.args[0] = (uint8_t)(B->XartStore->protected_data ? 1U : 0U);
+            B->HasDeferredXarmQuery = FALSE;
+            B->DiagXarmServed++;
+            rc = MesaJ804MboxSend(B, mesa_j804_encode_xarm_reply(&rep));
+            if (rc != MESA_BIO_OK) return rc;
+        }
 
-        while (MesaJ804NowMs() < deadline) {
-            (void)MesaJ804PumpMailbox(B, 64U);
-            if (B->DiagRxCount != seenRx) {
-                seenRx = B->DiagRxCount;
-                lastRx = MesaJ804NowMs();
+        /* 5. Phase B exchange settle: service xARM requests until SBIO/SKS/SCRD advertise. */
+        B->DiagSepStep = 8U;
+        {
+            ULONGLONG start = MesaJ804NowMs();
+            ULONGLONG deadline = start + (sentShmem ? 4000ULL : 100ULL);
+            ULONGLONG lastRx = start;
+            ULONG rxTotal = 0U;
+            ULONG spinUs = 0U;
+
+            while (MesaJ804NowMs() < deadline) {
+                ULONG rx = MesaJ804PumpMailbox(B, 64U);
+                if (rx > 0U) {
+                    rxTotal += rx;
+                    lastRx = MesaJ804NowMs();
+                    spinUs = 0U;
+                }
+                if (B->EpSbio && B->EpSks && B->EpScrd &&
+                    (MesaJ804NowMs() - lastRx) >= 60ULL)
+                    break;
+                if (B->EpSbio && (MesaJ804NowMs() - lastRx) >= 250ULL)
+                    break;
+                MesaJ804WaitStep(&spinUs, 5U);
             }
-            if (B->EpSbio && (MesaJ804NowMs() - lastRx) >= 300ULL)
-                break;
-            MesaJ804SleepMs(5U);
+            B->DiagPhaseBMs = (uint32_t)(MesaJ804NowMs() - start);
+            B->DiagPhaseBRx = (uint32_t)rxTotal;
         }
     }
 
@@ -2111,9 +2184,15 @@ MesaJ804AttachSep(PMESA_J804_BACKEND B)
     B->EpSks       = TRUE;
     B->EpScrd      = TRUE;
 
-    /* Pump any remaining xARM requests before SBIO INIT_COMM. */
-    MesaJ804SleepMs(10U);
-    (void)MesaJ804PumpMailbox(B, 64U);
+    /* Pump any remaining xARM requests before SBIO INIT_COMM without a 15.6 ms tick sleep. */
+    {
+        ULONG k;
+        for (k = 0U; k < 20U; k++) {
+            (void)MesaJ804PumpMailbox(B, 64U);
+            KeStallExecutionProcessor(50U);
+        }
+        (void)MesaJ804PumpMailbox(B, 64U);
+    }
 
     /* 7. Initialize SBIO communication (nonce-session V3 sends word 6; R3 Variant5 skips it). */
     B->DiagSepStep = 10U;
@@ -2388,11 +2467,17 @@ MesaJ804WakeAndPatchSensor(PMESA_J804_BACKEND B)
 
         rc = MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_setup_patch);
         if (rc != MESA_BIO_OK) return rc;
-        for (i = 0U; i < 20U; i++) {
-            MesaJ804SleepMs(5U);
-            if (MesaJ804SensorGetStatus(B, &st) == MESA_BIO_OK &&
-                st.state == MESA_SENSOR_STATE_IDLE) {
-                break;
+        {
+            ULONGLONG deadline = MesaJ804NowMs() + 300ULL;
+            ULONG spinUs = 0U;
+            for (;;) {
+                if (MesaJ804SensorGetStatus(B, &st) == MESA_BIO_OK &&
+                    st.state == MESA_SENSOR_STATE_IDLE) {
+                    break;
+                }
+                if (MesaJ804NowMs() >= deadline)
+                    break;
+                MesaJ804WaitStep(&spinUs, 5U);
             }
         }
 
@@ -2400,12 +2485,18 @@ MesaJ804WakeAndPatchSensor(PMESA_J804_BACKEND B)
         mesa_secure_zero(B->TransferBuf, rx_len);
         if (rc != MESA_BIO_OK) return rc;
 
-        for (i = 0U; i < 100U; i++) {
-            MesaJ804SleepMs(5U);
-            if (MesaJ804SensorGetStatus(B, &st) == MESA_BIO_OK &&
-                mesa_j804_sensor_status_patch_ack(&st) == MESA_SENSOR_PATCH_ACCEPTED) {
-                patched = TRUE;
-                break;
+        {
+            ULONGLONG deadline = MesaJ804NowMs() + 1000ULL;
+            ULONG spinUs = 0U;
+            for (;;) {
+                if (MesaJ804SensorGetStatus(B, &st) == MESA_BIO_OK &&
+                    mesa_j804_sensor_status_patch_ack(&st) == MESA_SENSOR_PATCH_ACCEPTED) {
+                    patched = TRUE;
+                    break;
+                }
+                if (MesaJ804NowMs() >= deadline)
+                    break;
+                MesaJ804WaitStep(&spinUs, 5U);
             }
         }
         if (!patched) {
@@ -3067,20 +3158,40 @@ static int J804Init(void *Self, const mesa_bio_host_ops_t *Host, void *HostCtx)
     B->TransferBufSize = MESA_J804_TRANSFER_BUF_SIZE;
     (void)MesaJ804KsInit(B);
 
-    rc = MesaJ804AttachSep(B);
-    if (rc != MESA_BIO_OK) {
+    {
+        ULONGLONG t0 = MesaJ804NowMs();
+        ULONGLONG tSep, tKs, tSensor;
+        char line[160];
+
+        rc = MesaJ804AttachSep(B);
+        tSep = MesaJ804NowMs();
+        if (rc != MESA_BIO_OK) {
+            MesaJ804PublishDiag(B, rc, sensor_rc);
+            MesaJ804LogMsg(B, "j804: SEP attach incomplete; reporting sensor failure");
+            return MESA_BIO_OK; /* Keep WBDI unit alive for diagnostics */
+        }
+
+        MesaJ804KsBringup(B);
+        tKs = MesaJ804NowMs();
+
+        sensor_rc = MesaJ804BringupSensor(B);
+        if (sensor_rc == MESA_BIO_OK)
+            (void)MesaJ804RefreshSlots(B);
+        tSensor = MesaJ804NowMs();
+
         MesaJ804PublishDiag(B, rc, sensor_rc);
-        MesaJ804LogMsg(B, "j804: SEP attach incomplete; reporting sensor failure");
-        return MESA_BIO_OK; /* Keep WBDI unit alive for diagnostics */
+        (void)RtlStringCbPrintfA(
+            line, sizeof(line),
+            "j804: init done total=%llu ms (sep=%llu[pA=%u/%u,pB=%u/%u] ks=%llu sensor=%llu sep_rc=%d sensor_rc=%d)",
+            (unsigned long long)(tSensor - t0),
+            (unsigned long long)(tSep - t0),
+            B->DiagPhaseAMs, B->DiagPhaseARx,
+            B->DiagPhaseBMs, B->DiagPhaseBRx,
+            (unsigned long long)(tKs - tSep),
+            (unsigned long long)(tSensor - tKs),
+            rc, sensor_rc);
+        MesaJ804FileLog(B, line);
     }
-
-    MesaJ804KsBringup(B);
-
-    sensor_rc = MesaJ804BringupSensor(B);
-    if (sensor_rc == MESA_BIO_OK)
-        (void)MesaJ804RefreshSlots(B);
-
-    MesaJ804PublishDiag(B, rc, sensor_rc);
     return MESA_BIO_OK;
 }
 
@@ -3342,18 +3453,23 @@ static int J804BeginCapture(void *Self, mesa_bio_purpose_t Purpose,
             st.state != MESA_SENSOR_STATE_IDLE &&
             st.state != MESA_SENSOR_STATE_NEEDS_PATCH) {
             uint32_t avail = 0U;
-            ULONG i;
             if (mesa_j804_sensor_status_get_available(&st, &avail) &&
                 avail > 0U && avail <= B->TransferBufSize) {
                 (void)MesaJ804SensorReadReady(B, avail, B->TransferBuf, B->TransferBufSize);
                 mesa_secure_zero(B->TransferBuf, avail);
             }
             (void)MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_idle);
-            for (i = 0U; i < 40U; i++) {
-                MesaJ804SleepMs(5U);
-                if (MesaJ804SensorGetStatus(B, &st) == MESA_BIO_OK &&
-                    st.state == MESA_SENSOR_STATE_IDLE)
-                    break;
+            {
+                ULONGLONG deadline = MesaJ804NowMs() + 400ULL;
+                ULONG spinUs = 0U;
+                for (;;) {
+                    if (MesaJ804SensorGetStatus(B, &st) == MESA_BIO_OK &&
+                        st.state == MESA_SENSOR_STATE_IDLE)
+                        break;
+                    if (MesaJ804NowMs() >= deadline)
+                        break;
+                    MesaJ804WaitStep(&spinUs, 5U);
+                }
             }
         }
         rc = MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_start_capture);
@@ -3515,16 +3631,20 @@ static int
 MesaJ804IdleAndStartCapture(PMESA_J804_BACKEND B)
 {
     mesa_j804_sensor_status_t st;
-    ULONG i;
 
     if (MesaJ804SensorGetStatus(B, &st) == MESA_BIO_OK &&
         st.state != MESA_SENSOR_STATE_IDLE) {
+        ULONGLONG deadline = MesaJ804NowMs() + 400ULL;
+        ULONG spinUs = 0U;
+
         (void)MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_idle);
-        for (i = 0U; i < 40U; i++) {
-            MesaJ804SleepMs(5U);
+        for (;;) {
             if (MesaJ804SensorGetStatus(B, &st) == MESA_BIO_OK &&
                 st.state == MESA_SENSOR_STATE_IDLE)
                 break;
+            if (MesaJ804NowMs() >= deadline)
+                break;
+            MesaJ804WaitStep(&spinUs, 5U);
         }
     }
     return MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_start_capture);
@@ -3742,6 +3862,40 @@ MesaJ804Unmap(
     Backend->HwMapped = FALSE;
 }
 
+static int
+MesaJ804LoadHandoff(
+    _Inout_ PMESA_J804_BACKEND Backend,
+    _In_    const VOID        *HandoffVa,
+    _In_    SIZE_T             HandoffSize
+    )
+{
+    if (Backend == NULL || HandoffVa == NULL || HandoffSize < sizeof(mesa_j804_handoff_t))
+        return MESA_BIO_EINVAL;
+
+    KeMemoryBarrier();
+    RtlCopyMemory(&Backend->Handoff, HandoffVa, sizeof(Backend->Handoff));
+    if (mesa_j804_validate_handoff(&Backend->Handoff, (size_t)HandoffSize) != MESA_BIO_OK) {
+        mesa_secure_zero(&Backend->Handoff, sizeof(Backend->Handoff));
+        return MESA_BIO_EIO;
+    }
+    Backend->IsR3 = ((Backend->Handoff.flags & MESA_J804_FLAG_SENSOR_R3) != 0U) ? TRUE : FALSE;
+
+    /* Native xART write window, when EL2 published one (Windows owns the SSD). */
+    Backend->XartWindowValid = FALSE;
+    RtlZeroMemory(&Backend->XartWindow, sizeof(Backend->XartWindow));
+    if ((Backend->Handoff.flags & MESA_J804_FLAG_XART_NATIVE_WINDOW) != 0U &&
+        (Backend->Handoff.flags & MESA_J804_FLAG_XART_FOUND) != 0U &&
+        HandoffSize >= MESA_J804_XART_WINDOW_OFFSET + sizeof(mesa_j804_xart_window_t)) {
+        RtlCopyMemory(&Backend->XartWindow,
+                      (const UCHAR *)HandoffVa + MESA_J804_XART_WINDOW_OFFSET,
+                      sizeof(Backend->XartWindow));
+        Backend->XartWindowValid =
+            mesa_j804_validate_xart_window(&Backend->XartWindow,
+                                           Backend->Handoff.xart_gl_blocks) == MESA_BIO_OK;
+    }
+    return MESA_BIO_OK;
+}
+
 NTSTATUS
 MesaJ804ProbeAndMap(
     _Out_ PMESA_J804_BACKEND Backend,
@@ -3792,25 +3946,9 @@ MesaJ804ProbeAndMap(
     if (wins[3].Va == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    RtlCopyMemory(&Backend->Handoff, wins[3].Va, sizeof(Backend->Handoff));
-    if (mesa_j804_validate_handoff(&Backend->Handoff, (size_t)wins[3].Size) != MESA_BIO_OK) {
+    if (MesaJ804LoadHandoff(Backend, wins[3].Va, wins[3].Size) != MESA_BIO_OK) {
         MmUnmapIoSpace(wins[3].Va, wins[3].Size);
-        mesa_secure_zero(&Backend->Handoff, sizeof(Backend->Handoff));
         return STATUS_NOT_FOUND;
-    }
-    Backend->IsR3 = ((Backend->Handoff.flags & MESA_J804_FLAG_SENSOR_R3) != 0U) ? TRUE : FALSE;
-
-    /* Native xART write window, when EL2 published one (Windows owns the SSD). */
-    Backend->XartWindowValid = FALSE;
-    RtlZeroMemory(&Backend->XartWindow, sizeof(Backend->XartWindow));
-    if ((Backend->Handoff.flags & MESA_J804_FLAG_XART_NATIVE_WINDOW) != 0U &&
-        (Backend->Handoff.flags & MESA_J804_FLAG_XART_FOUND) != 0U &&
-        wins[3].Size >= MESA_J804_XART_WINDOW_OFFSET + sizeof(mesa_j804_xart_window_t)) {
-        RtlCopyMemory(&Backend->XartWindow, (PUCHAR)wins[3].Va + MESA_J804_XART_WINDOW_OFFSET,
-                      sizeof(Backend->XartWindow));
-        Backend->XartWindowValid =
-            mesa_j804_validate_xart_window(&Backend->XartWindow,
-                                           Backend->Handoff.xart_gl_blocks) == MESA_BIO_OK;
     }
 
     /* Map MMIO Windows 0..2 as Device-nGnRnE (PAGE_NOCACHE) and Window 4
@@ -3878,4 +4016,146 @@ MesaJ804PruneOrphans(
             (void)J804DeleteSlot(B, 0U, s2);
         }
     }
+}
+
+BOOLEAN
+MesaJ804NeedsColdRestart(
+    _Inout_ PMESA_J804_BACKEND B
+    )
+{
+    UINT64 hvcBlocks = 0ULL;
+    UINT64 hvcFlags = 0ULL;
+
+    if (B == NULL || !B->HwMapped)
+        return FALSE;
+
+    if (!MesaJ804HvcCall(MESA_J804_HVC_OP_INFO, 0ULL, 0ULL, &hvcBlocks, &hvcFlags))
+        return FALSE;
+
+    if ((hvcFlags & MESA_J804_HVC_INFO_SHMEM_SENT) != 0ULL)
+        return FALSE;
+
+    /*
+     * Aura Boot #2 freshly cold-booted SEP (S4 hibernate / Fast Startup).
+     * Clear hardware-live flags and reset the per-boot one-shot shmem guard so
+     * an async in-place re-attach (or fallback PnP restart) re-attaches SEP
+     * and re-powers SPI2/Mesa cleanly. Avoid filesystem I/O here in D0Entry.
+     */
+    B->SensorReady = FALSE;
+    B->SbioReady   = FALSE;
+    B->SepAttached = FALSE;
+    B->OolReady    = FALSE;
+    B->ScrdReady   = FALSE;
+    B->AcmOpen     = FALSE;
+    B->CaptureArmed = FALSE;
+    B->SensorState = MESA_BIO_SENSOR_FAILURE;
+    (void)InterlockedExchange(&g_J804WarmShmemSent, 0);
+    MesaJ804LogMsg(B, "j804: D0Entry detected cold S4 boot (SHMEM_SENT=0); scheduling in-place re-attach");
+    return TRUE;
+}
+
+int
+MesaJ804ColdReattachInPlace(
+    _Inout_ PMESA_J804_BACKEND B
+    )
+{
+    mesa_bio_backend_t savedBase;
+    WDFDEVICE savedDevice;
+    MESA_J804_RES_WIN savedMbox, savedSpi, savedGpio, savedHandoffWin, savedArena;
+    mesa_xart_store_t *savedXartStore;
+    uint8_t *savedTransferBuf;
+    SIZE_T savedTransferBufSize;
+    uint8_t *savedKsImg;
+    uint8_t *savedKsResp;
+    uint32_t savedResultSeq;
+    ULONGLONG t0, tSep, tKs, tSensor;
+    int rc = MESA_BIO_EIO;
+    int sensor_rc = MESA_BIO_EIO;
+    char line[192];
+
+    if (B == NULL || !B->HwMapped ||
+        B->MboxWin.Va == NULL || B->SpiWin.Va == NULL ||
+        B->GpioWin.Va == NULL || B->HandoffWin.Va == NULL ||
+        B->ArenaWin.Va == NULL || B->XartStore == NULL ||
+        B->TransferBuf == NULL || B->KsImg == NULL || B->KsResp == NULL) {
+        return MESA_BIO_EINVAL;
+    }
+
+    t0 = MesaJ804NowMs();
+
+    /* Preserve mappings, buffers, and host callbacks; zero all volatile runtime state. */
+    savedBase            = B->base;
+    savedDevice          = B->Device;
+    savedMbox            = B->MboxWin;
+    savedSpi             = B->SpiWin;
+    savedGpio            = B->GpioWin;
+    savedHandoffWin      = B->HandoffWin;
+    savedArena           = B->ArenaWin;
+    savedXartStore       = B->XartStore;
+    savedTransferBuf     = B->TransferBuf;
+    savedTransferBufSize = B->TransferBufSize;
+    savedKsImg           = B->KsImg;
+    savedKsResp          = B->KsResp;
+    savedResultSeq       = B->ResultSequence;
+
+    mesa_secure_zero(B, sizeof(*B));
+
+    B->base            = savedBase;
+    B->Device          = savedDevice;
+    B->MboxWin         = savedMbox;
+    B->SpiWin          = savedSpi;
+    B->GpioWin         = savedGpio;
+    B->HandoffWin      = savedHandoffWin;
+    B->ArenaWin        = savedArena;
+    B->HwMapped        = TRUE;
+    B->XartStore       = savedXartStore;
+    B->TransferBuf     = savedTransferBuf;
+    B->TransferBufSize = savedTransferBufSize;
+    B->KsImg           = savedKsImg;
+    B->KsResp          = savedKsResp;
+    B->ResultSequence  = savedResultSeq;
+    B->SensorState     = MESA_BIO_SENSOR_FAILURE;
+
+    (void)InterlockedExchange(&g_J804WarmShmemSent, 0);
+
+    if (MesaJ804LoadHandoff(B, B->HandoffWin.Va, B->HandoffWin.Size) != MESA_BIO_OK) {
+        MesaJ804FileLog(B, "j804: S4 in-place re-attach: handoff refresh failed");
+        return MESA_BIO_EIO;
+    }
+
+    MesaJ804ReadRegistryPolicy(B);
+
+    rc = MesaJ804AttachSep(B);
+    tSep = MesaJ804NowMs();
+    if (rc != MESA_BIO_OK) {
+        MesaJ804PublishDiag(B, rc, sensor_rc);
+        (void)RtlStringCbPrintfA(line, sizeof(line),
+                                 "j804: S4 in-place re-attach SEP failed rc=%d in %llu ms",
+                                 rc, (unsigned long long)(tSep - t0));
+        MesaJ804FileLog(B, line);
+        return rc;
+    }
+
+    MesaJ804KsBringup(B);
+    tKs = MesaJ804NowMs();
+
+    sensor_rc = MesaJ804BringupSensor(B);
+    if (sensor_rc == MESA_BIO_OK)
+        (void)MesaJ804RefreshSlots(B);
+    tSensor = MesaJ804NowMs();
+
+    MesaJ804PublishDiag(B, rc, sensor_rc);
+    (void)RtlStringCbPrintfA(
+        line, sizeof(line),
+        "j804: S4 in-place re-attach done total=%llu ms (sep=%llu[pA=%u/%u,pB=%u/%u] ks=%llu sensor=%llu sep_rc=%d sensor_rc=%d)",
+        (unsigned long long)(tSensor - t0),
+        (unsigned long long)(tSep - t0),
+        B->DiagPhaseAMs, B->DiagPhaseARx,
+        B->DiagPhaseBMs, B->DiagPhaseBRx,
+        (unsigned long long)(tKs - tSep),
+        (unsigned long long)(tSensor - tKs),
+        rc, sensor_rc);
+    MesaJ804FileLog(B, line);
+
+    return (sensor_rc == MESA_BIO_OK) ? MESA_BIO_OK : sensor_rc;
 }

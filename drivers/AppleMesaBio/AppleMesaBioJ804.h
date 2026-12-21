@@ -140,6 +140,10 @@ typedef struct _MESA_J804_BACKEND {
     uint32_t                DiagXartValid;
     uint32_t                DiagRxCount;
     uint32_t                DiagXarmServed;
+    uint32_t                DiagPhaseAMs;
+    uint32_t                DiagPhaseARx;
+    uint32_t                DiagPhaseBMs;
+    uint32_t                DiagPhaseBRx;
 
     /* Capture-path telemetry (opcodes and status words only) */
     uint32_t                DiagLastSbioOp;
@@ -205,6 +209,7 @@ typedef struct _MESA_J804_BACKEND {
 /* Helpers shared by AppleMesaBioJ804.c and AppleMesaBioJ804Keystore.c */
 ULONGLONG MesaJ804NowMs(void);
 VOID      MesaJ804SleepMs(ULONG Ms);
+VOID      MesaJ804WaitStep(ULONG *SpinUs, ULONG SleepMs);
 VOID      MesaJ804LogMsg(PMESA_J804_BACKEND B, const char *Msg);
 int       MesaJ804MboxSend(PMESA_J804_BACKEND B, mesa_j804_msg_t Msg);
 ULONG     MesaJ804PumpMailbox(PMESA_J804_BACKEND B, ULONG MaxMsgs);
@@ -247,6 +252,26 @@ MesaJ804ProbeAndMap(
 
 VOID
 MesaJ804Unmap(
+    _Inout_ PMESA_J804_BACKEND Backend
+    );
+
+/*
+ * Check whether Aura cold-booted SEP since PrepareHardware (e.g., S4 resume).
+ * When TRUE, clears hardware-live flags and resets the one-shot EP_SHMEM guard
+ * so an in-place re-attach (or fallback PnP restart) re-attaches SEP and
+ * re-powers SPI2/Mesa without touching unpowered MMIO.
+ */
+BOOLEAN
+MesaJ804NeedsColdRestart(
+    _Inout_ PMESA_J804_BACKEND Backend
+    );
+
+/*
+ * Re-attach SEP, restore keystore/catacombs, and bring up the Mesa sensor
+ * in-place on the existing MMIO/DMA mappings after S4 hibernate or Fast Startup.
+ */
+int
+MesaJ804ColdReattachInPlace(
     _Inout_ PMESA_J804_BACKEND Backend
     );
 

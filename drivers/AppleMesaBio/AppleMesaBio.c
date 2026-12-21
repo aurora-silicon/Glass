@@ -319,6 +319,17 @@ AppleMesaBioGetSensorStatus(
     return STATUS_SUCCESS;
 }
 
+static VOID
+AppleMesaBioDrainManualQueue(
+    WDFQUEUE Queue
+    )
+{
+    WDFREQUEST req;
+
+    while (NT_SUCCESS(WdfIoQueueRetrieveNextRequest(Queue, &req)))
+        WdfRequestComplete(req, STATUS_CANCELLED);
+}
+
 static NTSTATUS
 AppleMesaBioReset(
     PAPPLE_MESA_BIO_CONTEXT ctx
@@ -1085,6 +1096,13 @@ AppleMesaBioEvtIoDeviceControl(
     UNREFERENCED_PARAMETER(OutputBufferLength);
     UNREFERENCED_PARAMETER(InputBufferLength);
 
+    if (InterlockedCompareExchange(&ctx->ReattachPending, 0, 0) != 0) {
+        LARGE_INTEGER timeout;
+        timeout.QuadPart = -100000000LL; /* 10 s relative */
+        (void)KeWaitForSingleObject(&ctx->ReattachDone, Executive,
+                                    KernelMode, FALSE, &timeout);
+    }
+
     WdfWaitLockAcquire(ctx->Lock, NULL);
 
     switch (IoControlCode) {
@@ -1240,6 +1258,9 @@ AppleMesaBioEvtReleaseHardware(
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
+    if (ctx->ReattachWorkItem != NULL)
+        WdfWorkItemFlush(ctx->ReattachWorkItem);
+
     if (ctx->Backend != NULL) {
         ctx->Backend->ops->release(ctx->Backend);
         ctx->Backend = NULL;
@@ -1253,14 +1274,129 @@ AppleMesaBioEvtReleaseHardware(
     return STATUS_SUCCESS;
 }
 
+#if defined(MESA_BIO_ENABLE_J804) && MESA_BIO_ENABLE_J804
+/*
+ * Re-arm a non-enrollment capture that WbioSrvc already had pended in
+ * CaptureQueue across D0Exit -> D0Entry (for example, Windows Hello already
+ * waiting on the lock screen when the system hibernated). Caller holds Lock.
+ */
+static VOID
+AppleMesaBioRearmPendedCaptureLocked(
+    PAPPLE_MESA_BIO_CONTEXT ctx
+    )
+{
+    ULONG pendingCaps = 0;
+
+    if (ctx->Backend == NULL || ctx->CaptureArmed ||
+        ctx->CapturePurpose == (ULONG)MESA_BIO_PURPOSE_ENROLL)
+        return;
+
+    (void)WdfIoQueueGetState(ctx->CaptureQueue, &pendingCaps, NULL);
+    if (pendingCaps == 0)
+        return;
+
+    if (ctx->Backend == &ctx->J804.base)
+        ctx->J804.IndexHasRecords =
+            (mesa_bio_index_count(&ctx->Index) != 0U) ? TRUE : FALSE;
+
+    if (ctx->Backend->ops->begin_capture(
+            ctx->Backend, (mesa_bio_purpose_t)ctx->CapturePurpose,
+            0, MESA_BIO_SLOT_NONE) == MESA_BIO_OK) {
+        ctx->CaptureArmed = TRUE;
+        MESA_LOG(DPFLTR_INFO_LEVEL,
+                 "re-armed pended capture after D0Entry/S4 re-attach\n");
+    } else {
+        WDFREQUEST pended;
+        while (NT_SUCCESS(WdfIoQueueRetrieveNextRequest(ctx->CaptureQueue, &pended)))
+            WdfRequestComplete(pended, STATUS_UNSUCCESSFUL);
+    }
+}
+#endif
+
+VOID
+AppleMesaBioEvtReattachWorkItem(
+    WDFWORKITEM WorkItem
+    )
+{
+    WDFDEVICE               device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
+    PAPPLE_MESA_BIO_CONTEXT ctx    = AppleMesaBioGetContext(device);
+    int                     rc     = MESA_BIO_OK;
+
+#if defined(MESA_BIO_ENABLE_J804) && MESA_BIO_ENABLE_J804
+    rc = MESA_BIO_EIO;
+    WdfWaitLockAcquire(ctx->Lock, NULL);
+    if (ctx->Backend == &ctx->J804.base && ctx->J804.HwMapped) {
+        rc = MesaJ804ColdReattachInPlace(&ctx->J804);
+        if (rc == MESA_BIO_OK) {
+            mesa_bio_index_init(&ctx->Index);
+            (void)MesaJ804KsLoadIndex(&ctx->J804, &ctx->Index);
+            AppleMesaBioRearmPendedCaptureLocked(ctx);
+        }
+    }
+    WdfWaitLockRelease(ctx->Lock);
+#else
+    UNREFERENCED_PARAMETER(ctx);
+#endif
+
+    (void)InterlockedExchange(&ctx->ReattachPending, 0);
+    (void)KeSetEvent(&ctx->ReattachDone, IO_NO_INCREMENT, FALSE);
+
+    if (rc != MESA_BIO_OK) {
+#if defined(MESA_BIO_ENABLE_J804) && MESA_BIO_ENABLE_J804
+        AppleMesaBioDrainManualQueue(ctx->CaptureQueue);
+        AppleMesaBioDrainManualQueue(ctx->WakeQueue);
+#endif
+        MESA_LOG(DPFLTR_ERROR_LEVEL,
+                 "in-place S4 cold re-attach failed (%d); requesting PnP restart\n", rc);
+        WdfDeviceSetFailed(device, WdfDeviceFailedAttemptRestart);
+    }
+}
+
 NTSTATUS
 AppleMesaBioEvtD0Entry(
     WDFDEVICE              Device,
     WDF_POWER_DEVICE_STATE PreviousState
     )
 {
-    UNREFERENCED_PARAMETER(Device);
+    PAPPLE_MESA_BIO_CONTEXT ctx = AppleMesaBioGetContext(Device);
+    BOOLEAN needsRestart = FALSE;
+    BOOLEAN cancelEnroll = FALSE;
+
     UNREFERENCED_PARAMETER(PreviousState);
+
+#if defined(MESA_BIO_ENABLE_J804) && MESA_BIO_ENABLE_J804
+    WdfWaitLockAcquire(ctx->Lock, NULL);
+    if (ctx->Backend == &ctx->J804.base && ctx->J804.HwMapped) {
+        needsRestart = MesaJ804NeedsColdRestart(&ctx->J804);
+        if (needsRestart) {
+            ctx->CaptureArmed  = FALSE;
+            ctx->PresenceArmed = FALSE;
+            ctx->FingerOn      = FALSE;
+            if (ctx->CapturePurpose == (ULONG)MESA_BIO_PURPOSE_ENROLL) {
+                cancelEnroll = TRUE;
+                mesa_bio_enroll_discard(&ctx->Enroll);
+            }
+            KeClearEvent(&ctx->ReattachDone);
+            (void)InterlockedExchange(&ctx->ReattachPending, 1);
+        } else {
+            AppleMesaBioRearmPendedCaptureLocked(ctx);
+        }
+    }
+    WdfWaitLockRelease(ctx->Lock);
+
+    if (needsRestart) {
+        MESA_LOG(DPFLTR_INFO_LEVEL,
+                 "D0Entry: cold S4 resume detected; scheduling async in-place re-attach\n");
+        WdfWorkItemEnqueue(ctx->ReattachWorkItem);
+        if (cancelEnroll)
+            AppleMesaBioDrainManualQueue(ctx->CaptureQueue);
+        AppleMesaBioDrainManualQueue(ctx->WakeQueue);
+    }
+#else
+    UNREFERENCED_PARAMETER(ctx);
+    UNREFERENCED_PARAMETER(needsRestart);
+    UNREFERENCED_PARAMETER(cancelEnroll);
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -1273,6 +1409,10 @@ AppleMesaBioEvtD0Exit(
     PAPPLE_MESA_BIO_CONTEXT ctx = AppleMesaBioGetContext(Device);
 
     UNREFERENCED_PARAMETER(TargetState);
+
+    /* Wait for any async S4 re-attach to finish before acquiring ctx->Lock. */
+    if (ctx->ReattachWorkItem != NULL)
+        WdfWorkItemFlush(ctx->ReattachWorkItem);
 
     /* Never leave a capture armed across a power transition: the SEP would be
      * resumed with an operation outstanding that nobody is waiting on. */
@@ -1309,6 +1449,7 @@ AppleMesaBioEvtDeviceAdd(
     WDF_PNPPOWER_EVENT_CALLBACKS   pnp;
     WDF_IO_QUEUE_CONFIG            queueConfig;
     WDF_TIMER_CONFIG               timerConfig;
+    WDF_WORKITEM_CONFIG            workItemConfig;
     WDFDEVICE                      device;
     PAPPLE_MESA_BIO_CONTEXT        ctx;
     NTSTATUS                       status;
@@ -1356,12 +1497,21 @@ AppleMesaBioEvtDeviceAdd(
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
     ctx->Mode   = MESA_BIO_MODE_ADVANCED;
+    KeInitializeEvent(&ctx->ReattachDone, NotificationEvent, TRUE);
+    ctx->ReattachPending = 0;
     mesa_bio_index_init(&ctx->Index);
     mesa_bio_enroll_discard(&ctx->Enroll);
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = device;
     status = WdfWaitLockCreate(&attributes, &ctx->Lock);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    WDF_WORKITEM_CONFIG_INIT(&workItemConfig, AppleMesaBioEvtReattachWorkItem);
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = device;
+    status = WdfWorkItemCreate(&workItemConfig, &attributes, &ctx->ReattachWorkItem);
     if (!NT_SUCCESS(status))
         return status;
 
