@@ -1,5 +1,5 @@
-# The glass team owns this repository: one approval from a member satisfies code-owner review.
-* @aurora-silicon/glass
+# One approval from any owner listed on the last matching line satisfies code-owner review.
+* @aurora-silicon/glass @aurora-silicon/core
 
 # Workflows, signing keys and release configuration (and this file) need Core or an Owner.
 /.github/ @aurora-silicon/core @RyanTheTide @DjDeveloperr
