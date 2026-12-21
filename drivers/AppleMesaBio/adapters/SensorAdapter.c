@@ -107,10 +107,20 @@ SensorAdapterDetach_impl(
 
     ctx = (PMESA_SENSOR_CONTEXT)Pipeline->SensorContext;
     if (ctx != NULL) {
-        if (ctx->CaptureInFlight)
-            CancelIoEx(Pipeline->SensorHandle, &ctx->Overlapped);
-        if (ctx->WakeInFlight)
-            CancelIoEx(Pipeline->SensorHandle, &ctx->WakeOverlapped);
+        DWORD ignored = 0;
+
+        if (ctx->CaptureInFlight) {
+            (void)CancelIoEx(Pipeline->SensorHandle, &ctx->Overlapped);
+            (void)GetOverlappedResult(Pipeline->SensorHandle, &ctx->Overlapped,
+                                      &ignored, TRUE);
+            ctx->CaptureInFlight = FALSE;
+        }
+        if (ctx->WakeInFlight) {
+            (void)CancelIoEx(Pipeline->SensorHandle, &ctx->WakeOverlapped);
+            (void)GetOverlappedResult(Pipeline->SensorHandle, &ctx->WakeOverlapped,
+                                      &ignored, TRUE);
+            ctx->WakeInFlight = FALSE;
+        }
         if (ctx->CaptureEvent != NULL)
             CloseHandle(ctx->CaptureEvent);
         if (ctx->WakeEvent != NULL)
@@ -456,8 +466,12 @@ SensorAdapterCancel_impl(
     if (!ctx->CaptureInFlight)
         return S_OK;
 
-    if (!CancelIoEx(Pipeline->SensorHandle, &ctx->Overlapped))
-        return HRESULT_FROM_WIN32(GetLastError());
+    if (!CancelIoEx(Pipeline->SensorHandle, &ctx->Overlapped)) {
+        DWORD err = GetLastError();
+        if (err == ERROR_NOT_FOUND)
+            return S_OK;   /* already completed; FinishCapture will reap it */
+        return HRESULT_FROM_WIN32(err);
+    }
     return S_OK;
 }
 
@@ -743,19 +757,25 @@ SensorAdapterNotifyPowerChange_impl(
     _In_    ULONG            PowerEventType
     )
 {
-    PMESA_SENSOR_CONTEXT ctx;
-
     UNREFERENCED_PARAMETER(PowerEventType);
 
     if (Pipeline == NULL || Pipeline->SensorContext == NULL)
         return E_POINTER;
 
-    /* The driver disarms capture and finger-detect across D0 exit, so anything
-     * outstanding here is already dead. Drop our own view of it rather than
-     * waiting on an overlapped that will never complete. */
-    ctx = (PMESA_SENSOR_CONTEXT)Pipeline->SensorContext;
-    ctx->CaptureInFlight = FALSE;
-    ctx->WakeInFlight    = FALSE;
+    /*
+     * CaptureInFlight and WakeInFlight track the lifetime of the Win32
+     * OVERLAPPED requests owned by the I/O manager (set on StartCapture /
+     * StartNotifyWake and cleared only when GetOverlappedResult reaps
+     * completion in FinishCapture / FinishNotifyWake or Detach).
+     *
+     * WbioSrvc delivers all WM_POWERBROADCAST events here — including
+     * PBT_APMPOWERSTATUSCHANGE (0x0A) on AC/battery updates and hibernate wake
+     * — while keeping its pended capture alive across standby/hibernate. The
+     * kernel driver re-arms pended non-enrollment captures after D0Entry/S4
+     * re-attach (or completes them with STATUS_CANCELLED on failure). Never
+     * clear CaptureInFlight/WakeInFlight here, or FinishCapture will discard
+     * the post-wake match with WINBIO_E_INVALID_DEVICE_STATE.
+     */
     return S_OK;
 }
 

@@ -340,6 +340,7 @@ AppleMesaBioReset(
 
     ctx->CaptureArmed = FALSE;
     mesa_bio_enroll_discard(&ctx->Enroll);
+    AppleMesaBioDrainManualQueue(ctx->CaptureQueue);
     return ctx->Backend->ops->reset(ctx->Backend) == MESA_BIO_OK
                ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
