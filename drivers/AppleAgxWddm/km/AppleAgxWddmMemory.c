@@ -8216,6 +8216,7 @@ static NTSTATUS AgxwDescribeAllocationImpl(
     UINT width;
     UINT height;
     UINT refresh_hz;
+    BOOLEAN render_only;
     D3DDDIFORMAT format;
 
     if (adapter == NULL || pDescribeAllocation == NULL ||
@@ -8237,11 +8238,16 @@ static NTSTATUS AgxwDescribeAllocationImpl(
     refresh_hz = adapter->Display.ActiveRefreshHz;
     AgxwMemoryUnlock(adapter);
 
+    /* A render-only adapter never sets a mode, so ActiveRefreshHz stays 0.
+     * dxgkrnl still asks it to describe the surfaces it presents to an
+     * indirect display. Their size and format come from the allocation. */
+    render_only = AgxwIsG17Render(adapter);
+
     /* DxgkDdiDescribeAllocation documents SUCCESS/INVALID_PARAMETER only, so
      * STATUS_GRAPHICS_INVALID_FREQUENCY was an illegal return. It also fired
      * whenever ActiveRefreshHz was not exactly 60 or 120 -- including 0, its
      * value before the first mode set. */
-    if (refresh_hz != ASI_DISP_J414S_FALLBACK_REFRESH_HZ &&
+    if (!render_only && refresh_hz != ASI_DISP_J414S_FALLBACK_REFRESH_HZ &&
         refresh_hz != ASI_DISP_J414S_REFRESH_HZ) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -8259,10 +8265,17 @@ static NTSTATUS AgxwDescribeAllocationImpl(
      * and never otherwise. Measured 2026-08-19: SetFullscreenState returned
      * DXGI_ERROR_DEVICE_REMOVED for both flip and blt with no TDR and no PnP
      * restart, i.e. dxgkrnl faulted the mode set rather than resetting us. */
-    AppleDisplayLibraryGetVSyncFrequency(
-        &adapter->Display,
-        &pDescribeAllocation->RefreshRate.Numerator,
-        &pDescribeAllocation->RefreshRate.Denominator);
+    if (render_only) {
+        /* No VidPN target mode to match: report the nominal rate. */
+        pDescribeAllocation->RefreshRate.Numerator =
+            ASI_DISP_J414S_FALLBACK_REFRESH_HZ;
+        pDescribeAllocation->RefreshRate.Denominator = 1u;
+    } else {
+        AppleDisplayLibraryGetVSyncFrequency(
+            &adapter->Display,
+            &pDescribeAllocation->RefreshRate.Numerator,
+            &pDescribeAllocation->RefreshRate.Denominator);
+    }
     pDescribeAllocation->PrivateDriverFormatAttribute = 0u;
     pDescribeAllocation->Rotation = D3DDDI_ROTATION_IDENTITY;
     return STATUS_SUCCESS;
