@@ -6429,7 +6429,7 @@ static AGXW_G17R_INFLIGHT_SLOT *AgxwG17rLastInflightOfFence(AGXW_G17R_VM *Vm, UI
         return NULL;
     for (uint32_t i = Vm->InflightCount; i > 0u; i--)
     {
-        const uint32_t idx = (Vm->InflightHead + i - 1u) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
+        const uint32_t idx = (Vm->InflightHead + i - 1u) & (AGXW_G17R_MAX_INFLIGHT - 1u);
         if (Vm->InflightSlots[idx].Fence == Fence)
             return &Vm->InflightSlots[idx];
     }
