@@ -4876,9 +4876,14 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
         BOOLEAN isHardShutdown =
             (ActionType == PowerActionShutdown ||
              ActionType == PowerActionShutdownReset);
+        BOOLEAN shouldPowerOffGpu =
+            (ActionType == PowerActionHibernate ||
+             ActionType == PowerActionShutdownOff ||
+             ActionType == PowerActionSleep);
         if (DevicePowerState != PowerDeviceD0) {
             if (AgxwUsesAgx3Backend(adapter) && !isHardShutdown) {
-                NTSTATUS suspendStatus = AgxwG17RenderSuspend(adapter, TRUE);
+                NTSTATUS suspendStatus =
+                    AgxwG17RenderSuspend(adapter, shouldPowerOffGpu);
                 if (!NT_SUCCESS(suspendStatus)) {
                     AgxwG17RenderStopThermal(adapter);
                     if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {

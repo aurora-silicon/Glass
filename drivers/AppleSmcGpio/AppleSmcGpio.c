@@ -792,7 +792,6 @@ AppleSmcGpioStartController(
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(RestoreContext);
-    UNREFERENCED_PARAMETER(PreviousPowerState);
 
     /*
      * Attempt the SMC session boot, but succeed either way: a transport
