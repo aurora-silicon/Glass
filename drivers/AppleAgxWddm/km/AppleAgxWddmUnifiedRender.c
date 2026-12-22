@@ -6518,6 +6518,8 @@ static BOOLEAN AgxwG17rFenceRanLocked(const AGXW_G17R_VM *Vm, UINT Fence)
  * the firmware queues and GPU DMA are completely drained & idle. Unlike
  * AgxwG17rDropOutstanding, this NEVER halts or powers off the GPU and NEVER
  * sets St->Lost. Preserves any fence already marked AGXW_VM_G17_FENCE_FAULTED.
+ * A queued set is released through PrimaryWrites alone: PrepPrimaryWrites of
+ * command 0 only names the set its submit's final entry owns.
  */
 static VOID AgxwG17rDropAfterRecoveryLocked(AGXW_G17R_STATE *St, BOOLEAN DropAll, ULONG FaultSlot)
 {
@@ -6531,7 +6533,7 @@ static VOID AgxwG17rDropAfterRecoveryLocked(AGXW_G17R_STATE *St, BOOLEAN DropAll
                 ULONG idx = (St->PendingHead + i) % AGXW_G17R_PENDING_GLOBAL;
                 AGXW_G17R_PENDING_SUBMIT *p = &St->PendingQueue[idx];
                 AgxwPrimaryWritesCancelLocked(St->Adapter, &p->PrimaryWrites);
-                AgxwPrimaryWritesCancelLocked(St->Adapter, &p->PrepPrimaryWrites);
+                p->PrepPrimaryWrites = NULL;
             }
             St->PendingHead = 0u;
             St->PendingCount = 0u;
@@ -6550,7 +6552,7 @@ static VOID AgxwG17rDropAfterRecoveryLocked(AGXW_G17R_STATE *St, BOOLEAN DropAll
                 if (src->Slot == FaultSlot)
                 {
                     AgxwPrimaryWritesCancelLocked(St->Adapter, &src->PrimaryWrites);
-                    AgxwPrimaryWritesCancelLocked(St->Adapter, &src->PrepPrimaryWrites);
+                    src->PrepPrimaryWrites = NULL;
                 }
                 else
                 {
@@ -6599,7 +6601,7 @@ static VOID AgxwG17rDropAfterRecoveryLocked(AGXW_G17R_STATE *St, BOOLEAN DropAll
             for (ULONG p = 0; p < AGXW_G17R_PENDING; p++)
             {
                 AgxwPrimaryWritesCancelLocked(St->Adapter, &St->Vm[v].Pending[p].PrimaryWrites);
-                AgxwPrimaryWritesCancelLocked(St->Adapter, &St->Vm[v].Pending[p].PrepPrimaryWrites);
+                St->Vm[v].Pending[p].PrepPrimaryWrites = NULL;
             }
         }
         St->Vm[v].PendingCount = 0u;
@@ -10207,8 +10209,9 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
         if (nextVm != NULL && nextVm->JobBroken &&
             (AgxwG17rIsV27Recoverable(St->Boot) || nextVm->Recovered))
         {
+            /* prepPrimary only names the set the submit's final entry owns,
+             * still queued behind: released there, once. */
             AgxwPrimaryWritesCancelLocked(St->Adapter, &primaryWrites);
-            AgxwPrimaryWritesCancelLocked(St->Adapter, &prepPrimary);
             if (f != NULL && f->state != AGXW_VM_G17_FENCE_FAULTED)
                 f->state = AGXW_VM_G17_FENCE_DROPPED;
             continue;
