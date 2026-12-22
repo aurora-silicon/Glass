@@ -223,6 +223,7 @@ int       MesaJ804ScrdCall(PMESA_J804_BACKEND B, const uint8_t *Cmd, size_t CmdL
                            uint8_t *RxBuf, size_t RxCap, size_t *RxLenOut, int32_t *StatusOut);
 
 /* Keystore layer (AppleMesaBioJ804Keystore.c). All run at PASSIVE_LEVEL. */
+NTSTATUS MesaJ804KsEnsureDir(PMESA_J804_BACKEND B);
 int  MesaJ804KsInit(PMESA_J804_BACKEND B);           /* allocations          */
 VOID MesaJ804KsRelease(PMESA_J804_BACKEND B);
 int  MesaJ804KsSaveXartPrevious(void *Ctx, const mesa_xart_key_t *Key,

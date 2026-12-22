@@ -451,23 +451,33 @@ MesaJ804XartWriteBlockCb(void *Ctx, uint32_t BlockIndex,
 /* ntifs.h only; exported by ntoskrnl. */
 NTSYSAPI NTSTATUS NTAPI ZwFlushBuffersFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock);
 
-#define MESA_J804_XART_LOG_PATH L"\\??\\C:\\ProgramData\\AuroraMesaBio.log"
-#define MESA_J804_XART_MAX_DISKS 8U
+#define MESA_J804_XART_LOG_PATH      L"\\SystemRoot\\ServiceState\\AppleMesaBio\\AuroraMesaBio.log"
+#define MESA_J804_XART_LOG_MAX_BYTES (1LL << 20)
+#define MESA_J804_XART_MAX_DISKS     8U
 
-/* One line appended to C:\ProgramData\AuroraMesaBio.log (PASSIVE_LEVEL only). */
+/*
+ * One line appended to \SystemRoot\ServiceState\AppleMesaBio\AuroraMesaBio.log
+ * (PASSIVE_LEVEL only). The directory carries the keystore's SYSTEM-only
+ * protected DACL; the file is opened with FILE_OPEN_REPARSE_POINT, verified not
+ * to be a reparse point, and capped at 1 MiB (matching MesaTrace).
+ */
 static VOID
 MesaJ804FileLog(_In_ PMESA_J804_BACKEND B, _In_z_ const char *Line)
 {
     UNICODE_STRING path;
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
+    FILE_BASIC_INFORMATION basicInfo;
+    FILE_STANDARD_INFORMATION stdInfo;
     HANDLE h = NULL;
     LARGE_INTEGER end;
     char buf[320];
     size_t len = 0U;
 
     MesaJ804LogMsg(B, Line);
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+    if (B == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    if (!NT_SUCCESS(MesaJ804KsEnsureDir(B)))
         return;
     if (!NT_SUCCESS(RtlStringCbPrintfA(buf, sizeof(buf), "[AppleMesaBio %llu ms] %s\r\n",
                                        (unsigned long long)MesaJ804NowMs(), Line)) ||
@@ -475,16 +485,24 @@ MesaJ804FileLog(_In_ PMESA_J804_BACKEND B, _In_z_ const char *Line)
         return;
     RtlInitUnicodeString(&path, MESA_J804_XART_LOG_PATH);
     InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-    if (!NT_SUCCESS(ZwCreateFile(&h, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &iosb, NULL,
-                                 FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    if (!NT_SUCCESS(ZwCreateFile(&h, FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                 &oa, &iosb, NULL,
+                                 FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
                                  FILE_OPEN_IF,
                                  FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE |
-                                     FILE_WRITE_THROUGH,
+                                     FILE_WRITE_THROUGH | FILE_OPEN_REPARSE_POINT,
                                  NULL, 0U)))
         return;
-    end.HighPart = -1;
-    end.LowPart = FILE_WRITE_TO_END_OF_FILE;
-    (void)ZwWriteFile(h, NULL, NULL, NULL, &iosb, buf, (ULONG)len, &end, NULL);
+    if (NT_SUCCESS(ZwQueryInformationFile(h, &iosb, &basicInfo, sizeof(basicInfo),
+                                          FileBasicInformation)) &&
+        (basicInfo.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0U &&
+        NT_SUCCESS(ZwQueryInformationFile(h, &iosb, &stdInfo, sizeof(stdInfo),
+                                          FileStandardInformation)) &&
+        stdInfo.EndOfFile.QuadPart < MESA_J804_XART_LOG_MAX_BYTES) {
+        end.HighPart = -1;
+        end.LowPart = FILE_WRITE_TO_END_OF_FILE;
+        (void)ZwWriteFile(h, NULL, NULL, NULL, &iosb, buf, (ULONG)len, &end, NULL);
+    }
     ZwClose(h);
 }
 
@@ -3299,6 +3317,8 @@ static int J804BeginCapture(void *Self, mesa_bio_purpose_t Purpose,
             B->DiagRebringups++;
             rc = MesaJ804BringupSensor(B);
             if (rc != MESA_BIO_OK) {
+                B->SensorReady = FALSE;
+                B->SensorState = MESA_BIO_SENSOR_FAILURE;
                 MesaJ804CapNote(B, 115U, rc);
                 return rc;
             }
@@ -3664,6 +3684,12 @@ MesaJ804RefreshActiveMatch(PMESA_J804_BACKEND B)
     B->DiagRebringups++;
     rc = MesaJ804BringupSensor(B);
     if (rc != MESA_BIO_OK) {
+        /*
+         * If the SEP refused sensor bring-up (e.g. refusal or tamper), keep
+         * the sensor down until a real re-attach instead of auto-retrying.
+         */
+        B->SensorReady = FALSE;
+        B->SensorState = MESA_BIO_SENSOR_FAILURE;
         B->MatchOpen = FALSE;
         return rc;
     }
@@ -3795,10 +3821,22 @@ static VOID J804Tick(void *Self)
                 } else if (B->CapturePurpose != MESA_BIO_PURPOSE_ENROLL &&
                            !mesa_j804_sensor_status_finger_present(&st) &&
                            (MesaJ804NowMs() - B->LastBringupMs) >= MESA_J804_IDLE_REFRESH_MS) {
-                    /* Refresh the sensor session before its ~60 s idle timeout while a
-                     * lock-screen capture waits for a finger. */
-                    if (MesaJ804RefreshActiveMatch(B) == MESA_BIO_OK)
+                    /* Refresh the sensor patch/session before its ~60 s idle timeout while a
+                     * lock-screen capture waits for a finger. This keeps the existing SEP ACM
+                     * credential untouched and takes the sensor down on SEP refusal. */
+                    if (MesaJ804RefreshActiveMatch(B) == MESA_BIO_OK) {
                         MesaJ804CapNote(B, 143U, 0);
+                    } else {
+                        mesa_bio_result_t err_res;
+                        RtlZeroMemory(&err_res, sizeof(err_res));
+                        err_res.verdict       = MESA_BIO_VERDICT_RETRY;
+                        err_res.faction       = B->CaptureFaction;
+                        err_res.slot          = MESA_BIO_SLOT_NONE;
+                        err_res.reject_detail = MESA_BIO_REJECT_POOR_QUALITY;
+                        err_res.sequence      = ++B->ResultSequence;
+                        B->DiagCapStep = 144U;
+                        MesaJ804CompleteCapture(B, &err_res);
+                    }
                 } else if (st.state == MESA_SENSOR_STATE_IDLE) {
                     /* Re-arm if the sensor unexpectedly dropped back to IDLE while armed. */
                     (void)MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_start_capture);

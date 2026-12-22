@@ -341,7 +341,8 @@ int mesa_j804_validate_xart_window(const mesa_j804_xart_window_t *w, uint32_t gl
     if (w->part_first_lba < 2ULL || w->part_last_lba < w->part_first_lba ||
         w->part_last_lba >= w->disk_blocks ||
         w->first_lba < w->part_first_lba ||
-        w->first_lba > w->part_last_lba - (uint64_t)(w->blocks - 1U))
+        w->first_lba > w->part_last_lba ||
+        w->part_last_lba - w->first_lba < (uint64_t)(w->blocks - 1U))
         return MESA_BIO_EINVAL;
     return MESA_BIO_OK;
 }

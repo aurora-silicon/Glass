@@ -657,9 +657,62 @@ static void test_sbio_sks_scrd_and_sensor(void)
     }
 }
 
+static void test_xart_window_bounds(void)
+{
+    mesa_j804_xart_window_t w;
+
+    memset(&w, 0, sizeof(w));
+    w.magic         = MESA_J804_XART_WINDOW_MAGIC;
+    w.version       = MESA_J804_XART_WINDOW_VERSION;
+    w.block_size    = 4096U;
+    w.blocks        = MESA_J804_EXPECTED_XART_BLOCKS; /* 1536 */
+    w.part_first_lba = 6ULL;
+    w.first_lba     = 6ULL;
+    w.part_last_lba = 6ULL + (uint64_t)(MESA_J804_EXPECTED_XART_BLOCKS - 1U); /* 1541 (exact end) */
+    w.disk_blocks   = w.part_last_lba + 1ULL;
+    memset(w.disk_guid, 0x11, sizeof(w.disk_guid));
+    memset(w.part_guid, 0x22, sizeof(w.part_guid));
+
+    /* Exact fit at end of partition is accepted */
+    CHECK(mesa_j804_validate_xart_window(&w, MESA_J804_EXPECTED_XART_BLOCKS) == MESA_BIO_OK);
+
+    /* One block short of exact end is rejected */
+    w.part_last_lba = 6ULL + (uint64_t)(MESA_J804_EXPECTED_XART_BLOCKS - 2U);
+    CHECK(mesa_j804_validate_xart_window(&w, MESA_J804_EXPECTED_XART_BLOCKS) != MESA_BIO_OK);
+
+    /* Undersized partition (part_last_lba < 1535) must not wrap unsigned subtraction */
+    w.part_first_lba = 6ULL;
+    w.first_lba      = 6ULL;
+    w.part_last_lba  = 100ULL;
+    w.disk_blocks    = 1000ULL;
+    CHECK(mesa_j804_validate_xart_window(&w, MESA_J804_EXPECTED_XART_BLOCKS) != MESA_BIO_OK);
+
+    /* LBA < 2 (protective MBR / GPT header) is rejected */
+    w.part_first_lba = 1ULL;
+    w.first_lba      = 1ULL;
+    w.part_last_lba  = 2000ULL;
+    w.disk_blocks    = 3000ULL;
+    CHECK(mesa_j804_validate_xart_window(&w, MESA_J804_EXPECTED_XART_BLOCKS) != MESA_BIO_OK);
+    w.part_first_lba = 0ULL;
+    w.first_lba      = 0ULL;
+    CHECK(mesa_j804_validate_xart_window(&w, MESA_J804_EXPECTED_XART_BLOCKS) != MESA_BIO_OK);
+
+    /* first_lba past part_last_lba and part_last_lba >= disk_blocks are rejected */
+    w.part_first_lba = 6ULL;
+    w.part_last_lba  = 2000ULL;
+    w.first_lba      = 2001ULL;
+    w.disk_blocks    = 3000ULL;
+    CHECK(mesa_j804_validate_xart_window(&w, MESA_J804_EXPECTED_XART_BLOCKS) != MESA_BIO_OK);
+
+    w.first_lba      = 6ULL;
+    w.disk_blocks    = w.part_last_lba;
+    CHECK(mesa_j804_validate_xart_window(&w, MESA_J804_EXPECTED_XART_BLOCKS) != MESA_BIO_OK);
+}
+
 int main(void)
 {
     test_handoff_and_shmem();
+    test_xart_window_bounds();
     test_checksums_and_sha256();
     test_xart_stage1_readonly_and_stage2_guard();
     test_sbio_sks_scrd_and_sensor();

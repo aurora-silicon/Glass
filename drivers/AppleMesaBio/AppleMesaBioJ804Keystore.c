@@ -216,12 +216,14 @@ static NTSTATUS KsOpenDir(PCWSTR Path, PSECURITY_DESCRIPTOR Sd, BOOLEAN Enforce)
     return st;
 }
 
-static NTSTATUS KsEnsureDir(PMESA_J804_BACKEND B)
+NTSTATUS MesaJ804KsEnsureDir(PMESA_J804_BACKEND B)
 {
     SECURITY_DESCRIPTOR sd;
     PACL acl = NULL;
     NTSTATUS st;
 
+    if (B == NULL)
+        return STATUS_INVALID_PARAMETER;
     if ((B->DiagKsFlags & KSF_DIR_READY) != 0U)
         return STATUS_SUCCESS;
     st = KsBuildSystemOnlySd(&sd, &acl);
@@ -233,6 +235,11 @@ static NTSTATUS KsEnsureDir(PMESA_J804_BACKEND B)
     if (NT_SUCCESS(st))
         B->DiagKsFlags |= KSF_DIR_READY;
     return st;
+}
+
+static NTSTATUS KsEnsureDir(PMESA_J804_BACKEND B)
+{
+    return MesaJ804KsEnsureDir(B);
 }
 
 static NTSTATUS KsPath(PCWSTR Name, PCWSTR Suffix, WCHAR *Out, size_t OutChars)
@@ -1291,22 +1298,25 @@ static int KsPasscodeValidatedAcm(PMESA_J804_BACKEND B, uint8_t Acm[MESA_SCRD_AC
     size_t rl = 0U;
     int8_t status = -1;
     int rc;
+    int ret = MESA_BIO_EIO;
+
+    RtlZeroMemory(reply, sizeof(reply));
 
     clen = mesa_j804_scrd_build_init(cmd);
     if (MesaJ804ScrdCall(B, cmd, clen, NULL, 0U, NULL, &sstatus) != MESA_BIO_OK) {
         KsEnrolStep(B, 320U, (uint32_t)sstatus);
-        return MESA_BIO_EIO;
+        goto out;
     }
     clen = mesa_j804_scrd_build_create_tracked(cmd, (int32_t)KS_USER_ID);
     if (MesaJ804ScrdCall(B, cmd, clen, reply, sizeof(reply), &rlen, &sstatus) != MESA_BIO_OK ||
         mesa_j804_scrd_parse_tracked_create(reply, rlen, Acm) != MESA_BIO_OK) {
         KsEnrolStep(B, 321U, (uint32_t)sstatus);
-        return MESA_BIO_EIO;
+        goto out;
     }
     clen = mesa_j804_scrd_build_externalize(cmd, Acm);
     if (MesaJ804ScrdCall(B, cmd, clen, NULL, 0U, NULL, &sstatus) != MESA_BIO_OK) {
         KsEnrolStep(B, 322U, (uint32_t)sstatus);
-        return MESA_BIO_EIO;
+        goto out;
     }
 
     KsBodyInit(&body);
@@ -1319,7 +1329,7 @@ static int KsPasscodeValidatedAcm(PMESA_J804_BACKEND B, uint8_t Acm[MESA_SCRD_AC
     rc = KsSksSend(B, MESA_SKS_OP_VERIFY_SECRET, &body, &status, &rb, &rl);
     if (rc != MESA_BIO_OK || status != 0) {
         KsEnrolStep(B, 323U, (rc != MESA_BIO_OK) ? (uint32_t)rc : (uint32_t)(uint8_t)status);
-        return MESA_BIO_EIO;
+        goto out;
     }
 
     clen = mesa_j804_scrd_build_verify_enrollment(cmd, Acm);
@@ -1327,10 +1337,15 @@ static int KsPasscodeValidatedAcm(PMESA_J804_BACKEND B, uint8_t Acm[MESA_SCRD_AC
     rc = MesaJ804ScrdCall(B, cmd, clen, reply, sizeof(reply), &rlen, &sstatus);
     if (rc != MESA_BIO_OK || rlen < 4U || mesa_le32_read(reply) == 0U) {
         KsEnrolStep(B, 324U, (uint32_t)sstatus);
-        return MESA_BIO_EIO;
+        goto out;
     }
     B->DiagKsFlags |= KSF_ACM_VALIDATED;
-    return MESA_BIO_OK;
+    ret = MESA_BIO_OK;
+
+out:
+    mesa_secure_zero(reply, sizeof(reply));
+    mesa_secure_zero(cmd, sizeof(cmd));
+    return ret;
 }
 
 /* Linux begin_enrolment_on_enclave. Leaves the enclave in an open enrolment. */
