@@ -3832,6 +3832,17 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     struct ntasi_agx_uat_walk_cache walk_cache;
     PAGXW_DEVICE range_cache_dev = NULL;
     BOOLEAN vm_has_any_shadow_leaves = TRUE;
+    BOOLEAN need_direct_wb_clean =
+        InterlockedCompareExchange(&Adapter->PagingGroupsDirectWb, 0, 0) != 0
+            ? TRUE
+            : FALSE;
+    uint64_t walk_root_pa = 0u;
+    BOOLEAN have_walk_root =
+        need_direct_wb_clean &&
+        AgxwG17RenderVmRootLocked(Adapter, VmId, &walk_root_pa);
+    uint64_t last_l3_base = 0u;
+    PAGXW_PAGE_TABLE_SHADOW last_l3_shadow = NULL;
+    ULONG direct_wb_count = 0u;
     uint32_t range_cache_epoch = 0u;
     RtlZeroMemory(&walk_cache, sizeof(walk_cache));
     if (count != 0u && VmId > 0u && VmId < AGXW_VM_CONTEXT_COUNT) {
@@ -3869,9 +3880,10 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
             range_cache_epoch = cand_dev->DirectReadRangeCacheEpoch;
         }
     }
-    /* When this VM's UAT has zero mapped shadow or primary/DirectScanout leaves,
-     * read ranges need no CPU->shadow copy-in and have no primary references. */
-    if (!vm_has_any_shadow_leaves && read_count == count)
+    /* When this VM's UAT has zero mapped shadow or primary/DirectScanout leaves
+     * and the adapter has never mapped a direct WB page, read ranges need no
+     * CPU->shadow copy-in, no direct WB DC CVAC, and have no primary references. */
+    if (!vm_has_any_shadow_leaves && !need_direct_wb_clean && read_count == count)
         return STATUS_SUCCESS;
 #endif
     uint64_t shadow_epoch = 0u;
@@ -3884,7 +3896,8 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     PAGXW_ALLOCATION prev_alloc = NULL;
     SIZE_T prev_page_index = 0u;
 #ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
-    uint32_t first_range = (!vm_has_any_shadow_leaves) ? read_count : 0u;
+    uint32_t first_range =
+        (!vm_has_any_shadow_leaves && !need_direct_wb_clean) ? read_count : 0u;
     if (vm_has_any_shadow_leaves && count != 0u &&
         Adapter->AllocationShadowActiveCopyEpoch == 0u) {
 #else
@@ -3911,8 +3924,13 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
             (((uint32_t)(start_va >> 14) ^ (uint32_t)(start_va >> 23)) & 511u);
 #endif
         if (i < read_count) {
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+            if (Adapter->AllocationShadowLookupCount == 0u && !need_direct_wb_clean)
+                continue;
+#else
             if (Adapter->AllocationShadowLookupCount == 0u)
                 continue;
+#endif
 #ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
             if (range_cache_dev != NULL && end_va > start_va) {
                 BOOLEAN cached_direct = FALSE;
@@ -4115,6 +4133,65 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
                                   sizeof(set->Pages[set->Count].Reference));
                     set->Count++;
                 }
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+                else if (have_walk_root) {
+                    const struct ntasi_agx_uat_params *uat =
+                        &AgxwHardwareProfile(Adapter)->uat;
+                    uint64_t window = va >> NTASI_AGX_UAT_L2_BIT;
+                    uint32_t wslot =
+                        (uint32_t)(window ^
+                                   (walk_root_pa >> NTASI_AGX_UAT_PAGE_BITS) ^
+                                   (uint64_t)VmId) &
+                        (NTASI_AGX_UAT_WALK_CACHE_ENTRY_COUNT - 1u);
+                    const struct ntasi_agx_uat_walk_cache_entry *wentry =
+                        &walk_cache.entries[wslot];
+
+                    if (wentry->valid && wentry->ttbat_base == walk_root_pa &&
+                        wentry->vm_ctx == VmId && wentry->sel == 0x524f4f54u &&
+                        wentry->window == window && wentry->l3_base != 0u) {
+                        if (wentry->l3_base != last_l3_base) {
+                            last_l3_base = wentry->l3_base;
+                            last_l3_shadow =
+                                AgxwFindPageTableShadowByHardwareCpuLocked(
+                                    Adapter, last_l3_base);
+                        }
+                        if (last_l3_shadow != NULL &&
+                            last_l3_shadow->DirectWbMarkCount != 0u) {
+                            unsigned idx3 = ntasi_agx_uat_index(uat, va, 3u);
+                            if (idx3 != ~0u &&
+                                AgxwDirectWbMarkTestLocked(last_l3_shadow,
+                                                           idx3)) {
+                                /* Never let DirectReadRangeCache cache & skip
+                                 * a read range touching direct WB leaves. */
+                                range_hit_shadow = TRUE;
+                                if (Adapter->DirectWbCleanPas != NULL &&
+                                    Adapter->DirectWbCleanCapacity != 0u) {
+                                    if (direct_wb_count >=
+                                        Adapter->DirectWbCleanCapacity) {
+                                        status = AgxwFlushDirectWbCleanBatchLocked(
+                                            Adapter, Adapter->DirectWbCleanPas,
+                                            direct_wb_count);
+                                        direct_wb_count = 0u;
+                                        if (!NT_SUCCESS(status)) {
+                                            fail_site = 13u; fail_range = i;
+                                            fail_detail = va; goto Fail;
+                                        }
+                                    }
+                                    Adapter->DirectWbCleanPas[direct_wb_count++] =
+                                        page_base;
+                                } else {
+                                    status = AgxwFlushDirectPhysicalForDeviceLocked(
+                                        Adapter, page_base, FALSE);
+                                    if (!NT_SUCCESS(status)) {
+                                        fail_site = 13u; fail_range = i;
+                                        fail_detail = va; goto Fail;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+#endif
                 continue; /* ordinary direct leaf */
             }
             if (!NT_SUCCESS(status)) {
@@ -4364,6 +4441,17 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
             fail_detail = shadow_run_va; goto Fail;
         }
     }
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+    if (direct_wb_count != 0u) {
+        status = AgxwFlushDirectWbCleanBatchLocked(
+            Adapter, Adapter->DirectWbCleanPas, direct_wb_count);
+        direct_wb_count = 0u;
+        if (!NT_SUCCESS(status)) {
+            fail_site = 13u; fail_range = count; fail_detail = 0u;
+            goto Fail;
+        }
+    }
+#endif
     if (owns_shadow_epoch && shadow_epoch != 0u) {
         NTSTATUS epoch_status = AgxwEndAllocationShadowCopyEpochLocked(
             Adapter, shadow_epoch);

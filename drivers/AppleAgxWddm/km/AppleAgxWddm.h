@@ -708,6 +708,12 @@ typedef struct _AGXW_PAGE_TABLE_SHADOW {
     ULONG CopyMarkCount;
     uint64_t CopyMarkBaseVa;
     uint64_t CopyMarks[32];
+    /* 0.1.966.12: one bit per entry (2,048 entries of a 16 KiB leaf twin)
+     * marking valid direct (non-shadowed) leaf PTEs belonging to CPU-cached
+     * (AGXW_DIRECT_CACHE_WRITEBACK) allocations so AgxwPrimaryWritesAcquireLocked
+     * can batch-clean them with EL1 DC CVAC in O(1) without hash tables. */
+    ULONG DirectWbMarkCount;
+    uint64_t DirectWbMarks[32];
     /* Boot 2 (item 1, a16; the independent review's C2): for a leaf table,
      * the GPU VA it covers, as VidMm's level-0 UPDATEs of it name it
      * (FirstPteVirtualAddress less StartIndex). LeafBaseState: 0 unknown, 1
@@ -4426,6 +4432,10 @@ typedef struct _AGXW_ADAPTER {
      * page-table twins with NULL/unattributed OwnerProcess. When zero, per-
      * process ShadowUatLeafCount / NonPrimaryShadowUatLeafCount are exact. */
     ULONG UnattributedShadowUatLeaves;
+    /* 0.1.966.12: DeviceLock-owned batch buffer for direct WB page PAs
+     * cleaned via EL1 AgxwCleanDcachePoc inside AgxwPrimaryWritesAcquireLocked. */
+    uint64_t *DirectWbCleanPas;
+    ULONG DirectWbCleanCapacity;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 #define AGXW_SHADOW_COPY_HELPER_THREADS 5u
@@ -5990,6 +6000,9 @@ NTSTATUS AgxwValidateAllocationRemoveReadyLocked(
 /* Resolve a physical page to its owning shadow allocation without copying, so
  * the caller can group consecutive pages into one batched copy.
  * STATUS_NOT_FOUND means the page is a direct leaf. */
+NTSTATUS AgxwFindAllocationShadowPhysicalLocked(
+    PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
+    AGXW_ALLOCATION **AllocationOut, SIZE_T *PageIndexOut);
 NTSTATUS AgxwLookupAllocationShadowPhysicalLocked(
     PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
     AGXW_ALLOCATION **AllocationOut, SIZE_T *PageIndexOut);
@@ -6842,6 +6855,25 @@ BOOLEAN AgxwResolveGpuReadbackCpuSpanLocked(
     uint64_t PhysicalAddress,
     SIZE_T Length,
     _Out_ uint64_t *CpuCookie);
+PAGXW_PAGE_TABLE_SHADOW AgxwFindPageTableShadowByHardwareCpuLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    uint64_t HardwareCpu);
+NTSTATUS AgxwFlushDirectWbCleanBatchLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_reads_(Count) const uint64_t *PhysicalPages,
+    ULONG Count);
+static __forceinline BOOLEAN AgxwDirectWbMarkTestLocked(
+    _In_opt_ const AGXW_PAGE_TABLE_SHADOW *Twin,
+    ULONG Index)
+{
+    if (Twin == NULL || Twin->DirectWbMarkCount == 0u ||
+        Index >= (AGXW_PAGE_SIZE / sizeof(uint64_t)))
+        return FALSE;
+    return (Twin->DirectWbMarks[Index >> 6] &
+            (UINT64_C(1) << (Index & 63u))) != 0u
+               ? TRUE
+               : FALSE;
+}
 
 /* AppleAgxWddmDevice.c -- one WDDM device per real user UAT context. */
 NTSTATUS AgxwCreateDevice(_In_ HANDLE hAdapter,
