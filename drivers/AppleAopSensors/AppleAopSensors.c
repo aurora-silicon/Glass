@@ -2644,7 +2644,7 @@ static void AopStopPollThread(PAOP_DEVICE_CONTEXT Dev)
 
 static BOOLEAN AopReadExposeMotionHidParam(_In_ WDFDEVICE Device)
 {
-    DECLARE_CONST_UNICODE_STRING(valueName, L"ExposeMotionSensors");
+    DECLARE_CONST_UNICODE_STRING(valueName, L"ExposeMotionHid");
     WDFKEY key = NULL;
     ULONG val = 0;
     BOOLEAN expose = FALSE;
