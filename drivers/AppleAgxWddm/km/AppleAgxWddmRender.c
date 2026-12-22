@@ -471,6 +471,33 @@ cdd_fail:
     }
 
     (VOID)InterlockedIncrement(&adapter->FlipPresentEntryCount);
+    /* A render-only adapter presents to an indirect display on the internal
+     * context dxgkrnl created for it, not on a user queue. The indirect
+     * display's driver reads the frame, so a flip has no GPU work: accept it
+     * as an empty packet, whose fence AgxwSubmitUserPresentPacket queues
+     * behind older GPU work. Only Flip, FlipWithNoWait and RedirectedFlip may
+     * be set; a Blt needs pixels moved and stays refused below. The contexts
+     * of the auxiliary nodes are internal too, but their packets go to their
+     * own ring, not behind that work: they stay refused as well.
+     * pAllocationInfo is not read. */
+    if (AgxwIsG17Render(adapter) && context->InternalContext &&
+        !context->IsVideoNodeContext && !context->GdiContext &&
+        !context->SystemContext && context->Device != NULL &&
+        context->Device->Magic == AGXW_DEVICE_MAGIC &&
+        context->Device->Adapter == adapter &&
+        !context->Device->SystemDevice &&
+        (pPresent->Flags.Flip || pPresent->Flags.RedirectedFlip) &&
+        (pPresent->Flags.Value & ~(UINT32_C(0x0000200c))) == 0u) {
+        (VOID)InterlockedIncrement(&adapter->FlipPresentReadyCount);
+        /* DMA buffers are recycled: leave no older packet's private data. */
+        if (pPresent->pDmaBufferPrivateData != NULL &&
+            pPresent->DmaBufferPrivateDataSize != 0u) {
+            RtlZeroMemory(pPresent->pDmaBufferPrivateData,
+                          pPresent->DmaBufferPrivateDataSize);
+        }
+        return AgxwFlipPresentFinish(adapter, pPresent, STATUS_SUCCESS,
+                                     AGXW_FLIP_REJECT_NONE, NULL);
+    }
     if (context->SystemContext || context->InternalContext ||
         pPresent->pAllocationInfo == NULL) {
         AgxwFlipPresentReject(adapter, AGXW_FLIP_REJECT_CONTEXT_KIND);
