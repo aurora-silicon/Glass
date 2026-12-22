@@ -4540,10 +4540,15 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
     uint64_t next_uma = gs->cp_submitted + 1u;
 
     /* Full compute unit scrub (including 512 KiB ctx_store) on first use, cross-VM
-     * switch, or post-recovery (cu->scrubbed == 0); same-VM steady-state compute kicks
-     * reset its (16B), aux (16 KiB), and preempt (64 KiB 0xcc) so long-running
-     * time-sliced dispatches never resume from stale preemption/aux state. */
+     * switch, or post-recovery (cu->scrubbed == 0). On G15S, always poison the
+     * 64 KiB preempt buffer on reuse and scrub ctx_store when preempt_dirty is set;
+     * on G15C/other chips, keep preempt poison gated on preempt_dirty. */
     int is_rt_cmd = (rt.scs.enabled != 0u || rt.ift.enabled != 0u) ? 1 : 0;
+    int is_g15s_compute =
+        ((bs != NULL && bs->chip != NULL && bs->chip->chip_id == 0x6030u) ||
+         (job->boot != NULL && job->boot->config.is_g15c == 2u))
+            ? 1
+            : 0;
     if (!cu->scrubbed || cu->last_ttb0 != job->vm_ttb[0])
     {
         scrub_compute_unit(cu);
@@ -4553,13 +4558,18 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
     {
         memset(cu->its.mem.cpu, 0, 16u);
         memset(cu->aux.memory.cpu, 0, 0x4000u);
-        /* Always poison the 64 KiB preemption buffer on compute reuse (~3 us WC) so
-         * even sub-millisecond render-preempted compute kicks never leave stale saved
-         * state in cu->preempt; scrub ctx_store too when the prior kick was long/RT. */
-        memset(cu->preempt.memory.cpu, 0xcc, 0x10000u);
-        if (cu->preempt_dirty != 0u)
+        if (is_g15s_compute)
         {
-            memset(cu->ctx_store.memory.cpu, 0, 0x80000u);
+            memset(cu->preempt.memory.cpu, 0xcc, 0x10000u);
+            if (cu->preempt_dirty != 0u)
+            {
+                memset(cu->ctx_store.memory.cpu, 0, 0x80000u);
+                cu->preempt_dirty = 0u;
+            }
+        }
+        else if (cu->preempt_dirty != 0u)
+        {
+            memset(cu->preempt.memory.cpu, 0xcc, 0x10000u);
             cu->preempt_dirty = 0u;
         }
     }
@@ -4567,10 +4577,7 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
     if (is_rt_cmd)
         cu->preempt_dirty = 1u;
     encode_compute_work(bs, gs, cu, &cmd, &rt, job->context, next_ord, target,
-                        ((bs != NULL && bs->chip != NULL && bs->chip->chip_id == 0x6030u) ||
-                         (job->boot != NULL && job->boot->config.is_g15c == 2u))
-                            ? 1
-                            : 0);
+                        is_g15s_compute);
     memcpy(cu->work.mem.cpu, gs->scratch_cp_work, CP_WORK_COPY_BYTES);
 
     uint32_t cp_start = gs->q_cp.head;
@@ -4796,7 +4803,9 @@ static void g15_retire_ready_engines(struct agxw_g17_job *job, struct agxw_g15_j
             gs->cp_ts_cache[ci].ts[1] = t1;
             /* Short non-RT compute kicks without concurrent render preemption
              * (<4 ms @ 24 MHz = 96000 ticks, or <1 ms when render is in-flight)
-             * are not time-sliced by AGX firmware; skip 64 KiB WC preempt re-fill. */
+             * are not time-sliced by AGX firmware; leave preempt_dirty clear so
+             * G15C skips the 64 KiB preempt poison and G15S skips the 512 KiB
+             * ctx_store scrub on the next reuse. */
             uint64_t preempt_thresh = (gs->inflight_count == 0u) ? 96000u : 24000u;
             if (done.is_rt != 0u || t0 == 0u || t1 <= t0 || (t1 - t0) >= preempt_thresh)
                 cu->preempt_dirty = 1u;

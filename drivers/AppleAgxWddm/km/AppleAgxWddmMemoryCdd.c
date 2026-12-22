@@ -8790,12 +8790,18 @@ typedef enum _AGXW_USER_BLT_MODE {
     AGXW_USER_BLT_MODE_VIRTUAL = 3,
 } AGXW_USER_BLT_MODE;
 
+#define AGXW_USER_BLT_MAX_UAT_PAGES \
+    ((AGXW_USER_BLT_CHUNK_PAGES + (NTASI_AGX_BO_UAT_PAGE_SIZE / PAGE_SIZE) - 1u) / \
+     (NTASI_AGX_BO_UAT_PAGE_SIZE / PAGE_SIZE))
+#define AGXW_USER_BLT_DIRTY_WORDS ((AGXW_USER_BLT_MAX_UAT_PAGES + 63u) / 64u)
+
 typedef struct _AGXW_USER_BLT_WINDOW {
     AGXW_USER_BLT_MODE Mode;
     BOOLEAN IsWrite;
     BOOLEAN Mapped;
     BOOLEAN Dirty;
     MEMORY_CACHING_TYPE MappedCacheType;
+    uint32_t VmId;
     uint64_t Base;
     uint64_t RootPhysical;
     uint64_t VirtualAddress;
@@ -8805,6 +8811,7 @@ typedef struct _AGXW_USER_BLT_WINDOW {
     SIZE_T MapLen;
     SIZE_T DirtyMin;
     SIZE_T DirtyMax;
+    uint64_t DirtyUatMask[AGXW_USER_BLT_DIRTY_WORDS];
     PMDL Mdl;
     PVOID IoMapping;
     SIZE_T IoMapBytes;
@@ -8844,6 +8851,9 @@ static VOID AgxwUserBltWindowFlushAndUnmapLocked(
     BOOLEAN was_dirty;
     uint64_t prev_start;
     SIZE_T prev_len;
+    SIZE_T prev_dirty_min;
+    SIZE_T prev_dirty_max;
+    uint64_t dirty_uat_mask[AGXW_USER_BLT_DIRTY_WORDS];
 
     if (Win == NULL || !Win->Mapped)
         return;
@@ -8851,6 +8861,12 @@ static VOID AgxwUserBltWindowFlushAndUnmapLocked(
                 Win->MapLen != 0u;
     prev_start = Win->MapStart;
     prev_len = Win->MapLen;
+    prev_dirty_min = Win->DirtyMin;
+    prev_dirty_max = Win->DirtyMax;
+    if (was_dirty) {
+        RtlCopyMemory(dirty_uat_mask, Win->DirtyUatMask,
+                      sizeof(dirty_uat_mask));
+    }
 
     if (was_dirty && Win->DirtyMin < Win->DirtyMax &&
         Win->DirtyMax <= Win->MapLen) {
@@ -8888,24 +8904,33 @@ static VOID AgxwUserBltWindowFlushAndUnmapLocked(
     Win->MapLen = 0u;
     Win->DirtyMin = MAXSIZE_T;
     Win->DirtyMax = 0u;
+    RtlZeroMemory(Win->DirtyUatMask, sizeof(Win->DirtyUatMask));
     Win->Mapped = FALSE;
     Win->Dirty = FALSE;
 
     if (was_dirty && Win->Mode == AGXW_USER_BLT_MODE_VIRTUAL &&
         Adapter != NULL && Allocation != NULL &&
-        Allocation->FallbackRecords != NULL && prev_len != 0u) {
-        SIZE_T first_pg = (SIZE_T)(prev_start / NTASI_AGX_BO_UAT_PAGE_SIZE);
-        SIZE_T end_pg = (SIZE_T)((prev_start + (uint64_t)prev_len +
-                                  NTASI_AGX_BO_UAT_PAGE_SIZE - 1u) /
-                                 NTASI_AGX_BO_UAT_PAGE_SIZE);
-        SIZE_T pg;
+        Allocation->FallbackRecords != NULL &&
+        prev_dirty_min < prev_dirty_max && prev_dirty_max <= prev_len) {
+        SIZE_T base_pg = (SIZE_T)(prev_start / NTASI_AGX_BO_UAT_PAGE_SIZE);
+        SIZE_T first_rel = prev_dirty_min / NTASI_AGX_BO_UAT_PAGE_SIZE;
+        SIZE_T end_rel = (prev_dirty_max + NTASI_AGX_BO_UAT_PAGE_SIZE - 1u) /
+                         NTASI_AGX_BO_UAT_PAGE_SIZE;
+        SIZE_T rel_pg;
 
-        if (end_pg > Allocation->ShadowPageCount)
-            end_pg = Allocation->ShadowPageCount;
-        for (pg = first_pg; pg < end_pg; pg++) {
-            PAGXW_ALLOCATION_FALLBACK_RECORD rec =
-                AgxwMemoryFallbackAtLocked(Allocation, pg);
-            if (rec != NULL && rec->Page.bound != 0u) {
+        if (end_rel > AGXW_USER_BLT_MAX_UAT_PAGES)
+            end_rel = AGXW_USER_BLT_MAX_UAT_PAGES;
+        for (rel_pg = first_rel; rel_pg < end_rel; rel_pg++) {
+            SIZE_T pg = base_pg + rel_pg;
+            PAGXW_ALLOCATION_FALLBACK_RECORD rec;
+            if ((dirty_uat_mask[rel_pg / 64u] &
+                 (UINT64_C(1) << (rel_pg % 64u))) == 0u)
+                continue;
+            if (pg >= Allocation->ShadowPageCount)
+                break;
+            rec = AgxwMemoryFallbackAtLocked(Allocation, pg);
+            if (rec != NULL && rec->Page.bound != 0u &&
+                rec->NonPrimaryWriteRefs == 0u) {
                 (VOID)AgxwMemoryCopyShadowBytesToSourcePageLocked(
                     Adapter, Allocation, pg);
             }
@@ -8918,6 +8943,9 @@ static VOID AgxwUserBltMarkDirtyRange(
 {
     SIZE_T rel_start;
     SIZE_T rel_end;
+    SIZE_T first_pg;
+    SIZE_T end_pg;
+    SIZE_T pg;
 
     if (Win == NULL || !Win->Mapped || Len == 0u ||
         StartOff < Win->MapStart ||
@@ -8929,6 +8957,14 @@ static VOID AgxwUserBltMarkDirtyRange(
         Win->DirtyMin = rel_start;
     if (rel_end > Win->DirtyMax)
         Win->DirtyMax = rel_end;
+    first_pg = rel_start / NTASI_AGX_BO_UAT_PAGE_SIZE;
+    end_pg = (rel_end + NTASI_AGX_BO_UAT_PAGE_SIZE - 1u) /
+             NTASI_AGX_BO_UAT_PAGE_SIZE;
+    if (end_pg > AGXW_USER_BLT_MAX_UAT_PAGES)
+        end_pg = AGXW_USER_BLT_MAX_UAT_PAGES;
+    for (pg = first_pg; pg < end_pg; pg++) {
+        Win->DirtyUatMask[pg / 64u] |= (UINT64_C(1) << (pg % 64u));
+    }
     Win->Dirty = TRUE;
 }
 
@@ -8953,6 +8989,15 @@ static NTSTATUS AgxwUserBltResolveVirtualUatPageLocked(
         if (rec != NULL && rec->Page.bound != 0u &&
             rec->Backing.PhysicalPages != NULL &&
             rec->Backing.PhysicalPages[0] != 0u) {
+            /* If Alias holds canonical bytes (gpu_dirty == 0), sync Alias ->
+             * Backing before mapping Backing so reads see current pixels and
+             * partial writes never flush stale shadow bytes back over Alias. */
+            if (rec->Page.gpu_dirty == 0u) {
+                NTSTATUS sync_status = AgxwSyncAllocationShadowRunForGpuLocked(
+                    Adapter, Allocation, UatPageIndex, 1u);
+                if (!NT_SUCCESS(sync_status))
+                    return sync_status;
+            }
             physical = rec->Backing.PhysicalPages[0];
             cache_type = rec->Backing.CacheType;
             status = STATUS_SUCCESS;
@@ -8962,7 +9007,8 @@ static NTSTATUS AgxwUserBltResolveVirtualUatPageLocked(
         Win->VirtualAddress != 0u &&
         Win->VirtualAddress <= UINT64_MAX - page_offset) {
         status = AgxwMemoryPagingVirtualWalkRootCachedLocked(
-            Adapter, 0u, Win->RootPhysical, Win->VirtualAddress + page_offset,
+            Adapter, Win->VmId, Win->RootPhysical,
+            Win->VirtualAddress + page_offset,
             Win->IsWrite ? NTASI_AGX_UAT_PERM_W : NTASI_AGX_UAT_PERM_R,
             Win->WalkCache, &physical, NULL);
     }
@@ -9180,6 +9226,7 @@ static AGXW_USER_BLT_NO_SIMD NTSTATUS AgxwUserBltWindowEnsureLocked(
     Win->MapLen = map_bytes;
     Win->DirtyMin = MAXSIZE_T;
     Win->DirtyMax = 0u;
+    RtlZeroMemory(Win->DirtyUatMask, sizeof(Win->DirtyUatMask));
     Win->Mapped = TRUE;
     Win->Dirty = FALSE;
     avail_from_offset = Win->MapLen - (SIZE_T)(Offset - page_start);
@@ -9341,7 +9388,7 @@ static AGXW_USER_BLT_NO_SIMD VOID AgxwUserBltStretchRow(
 _Use_decl_annotations_
 AGXW_USER_BLT_NO_SIMD
 NTSTATUS AgxwExecuteUserBltPresent(
-    PAGXW_ADAPTER Adapter, HANDLE ProcessHandle,
+    PAGXW_ADAPTER Adapter, HANDLE ProcessHandle, uint32_t VmId,
     PAGXW_CDD_DMA_PRIVATE Record)
 {
     AGXW_ALLOCATION *source = NULL;
@@ -9463,11 +9510,64 @@ NTSTATUS AgxwExecuteUserBltPresent(
         source->FallbackRecords != NULL) {
         SIZE_T spg;
         for (spg = 0u; spg < source->ShadowPageCount; spg++) {
-            PAGXW_ALLOCATION_FALLBACK_RECORD sr = &source->FallbackRecords[spg];
-            if (sr->State == 2u && sr->Page.bound != 0u &&
+            PAGXW_ALLOCATION_FALLBACK_RECORD sr =
+                AgxwMemoryFallbackAtLocked(source, spg);
+            if (sr != NULL && sr->Page.bound != 0u &&
                 sr->Page.gpu_dirty != 0u) {
                 (VOID)AgxwMemoryCopyShadowBytesToSourcePageLocked(
                     Adapter, source, spg);
+            }
+        }
+    }
+
+    /* If destination lives in Aperture and has GPU-dirty shadow pages that
+     * overlap the destination rects, flush them to Aperture before the Blt so
+     * partial-rect or disjoint-rect copies never clobber untouched GPU pixels
+     * when shadow slabs are re-synced after the Blt. */
+    if (dst_mode == AGXW_USER_BLT_MODE_APERTURE &&
+        destination->FallbackRecords != NULL) {
+        uint64_t pre_min = UINT64_MAX;
+        uint64_t pre_max = 0u;
+        for (ri = 0u; ri < Record->RectCount; ri++) {
+            RECT r = Record->DestinationRects[ri];
+            if (r.left < dst_rect.left) r.left = dst_rect.left;
+            if (r.top < dst_rect.top) r.top = dst_rect.top;
+            if (r.right > dst_rect.right) r.right = dst_rect.right;
+            if (r.bottom > dst_rect.bottom) r.bottom = dst_rect.bottom;
+            if (r.left < 0) r.left = 0;
+            if (r.top < 0) r.top = 0;
+            if (r.right > (LONG)destination->Width)
+                r.right = (LONG)destination->Width;
+            if (r.bottom > (LONG)destination->Height)
+                r.bottom = (LONG)destination->Height;
+            if (r.left >= r.right || r.top >= r.bottom)
+                continue;
+            {
+                uint64_t r_start = (uint64_t)r.top * dst_pitch +
+                                   (uint64_t)r.left * 4u;
+                uint64_t r_end = (uint64_t)(r.bottom - 1) * dst_pitch +
+                                 (uint64_t)r.right * 4u;
+                if (r_start < pre_min)
+                    pre_min = r_start;
+                if (r_end > pre_max)
+                    pre_max = r_end;
+            }
+        }
+        if (pre_max > pre_min) {
+            SIZE_T dpg_start = (SIZE_T)(pre_min / NTASI_AGX_BO_UAT_PAGE_SIZE);
+            SIZE_T dpg_end = (SIZE_T)((pre_max + NTASI_AGX_BO_UAT_PAGE_SIZE - 1u) /
+                                      NTASI_AGX_BO_UAT_PAGE_SIZE);
+            SIZE_T dpg;
+            if (dpg_end > destination->ShadowPageCount)
+                dpg_end = destination->ShadowPageCount;
+            for (dpg = dpg_start; dpg < dpg_end; dpg++) {
+                PAGXW_ALLOCATION_FALLBACK_RECORD dr =
+                    AgxwMemoryFallbackAtLocked(destination, dpg);
+                if (dr != NULL && dr->Page.bound != 0u &&
+                    dr->Page.gpu_dirty != 0u && dr->NonPrimaryWriteRefs == 0u) {
+                    (VOID)AgxwMemoryCopyShadowBytesToSourcePageLocked(
+                        Adapter, destination, dpg);
+                }
             }
         }
     }
@@ -9503,6 +9603,7 @@ NTSTATUS AgxwExecuteUserBltPresent(
 
     src_win.Mode = src_mode;
     src_win.IsWrite = FALSE;
+    src_win.VmId = VmId;
     src_win.Base = src_base;
     src_win.RootPhysical = src_root;
     src_win.VirtualAddress = Record->SourceVirtualAddress;
@@ -9512,6 +9613,7 @@ NTSTATUS AgxwExecuteUserBltPresent(
 
     dst_win.Mode = dst_mode;
     dst_win.IsWrite = TRUE;
+    dst_win.VmId = VmId;
     dst_win.Base = dst_base;
     dst_win.RootPhysical = dst_root;
     dst_win.VirtualAddress = Record->DestinationVirtualAddress;
@@ -9762,31 +9864,43 @@ NTSTATUS AgxwExecuteUserBltPresent(
     AgxwUserBltWindowFlushAndUnmapLocked(Adapter, destination, &dst_win);
     AgxwUserBltWindowFlushAndUnmapLocked(Adapter, source, &src_win);
 
-    /* Keep DWM's bound 16 KiB GPU shadow slabs coherent with our Aperture write. */
+    /* Keep DWM's bound 16 KiB GPU shadow slabs coherent with our Aperture write,
+     * skipping any page with active non-primary GPU write references. */
     if (wrote_any && dst_mode == AGXW_USER_BLT_MODE_APERTURE &&
         destination->FallbackRecords != NULL && max_dst_off > min_dst_off) {
         SIZE_T first_pg = (SIZE_T)(min_dst_off / NTASI_AGX_BO_UAT_PAGE_SIZE);
         SIZE_T end_pg = (SIZE_T)((max_dst_off + NTASI_AGX_BO_UAT_PAGE_SIZE - 1u) /
                                  NTASI_AGX_BO_UAT_PAGE_SIZE);
-        BOOLEAN any_bound = FALSE;
-        SIZE_T pg;
+        SIZE_T pg = first_pg;
 
         if (end_pg > destination->ShadowPageCount)
             end_pg = destination->ShadowPageCount;
-        for (pg = first_pg; pg < end_pg; pg++) {
-            PAGXW_ALLOCATION_FALLBACK_RECORD dr = &destination->FallbackRecords[pg];
-            if (dr->State == 2u && dr->Page.bound != 0u) {
+        while (pg < end_pg) {
+            PAGXW_ALLOCATION_FALLBACK_RECORD dr =
+                AgxwMemoryFallbackAtLocked(destination, pg);
+            SIZE_T run_start;
+            if (dr == NULL || dr->Page.bound == 0u ||
+                dr->NonPrimaryWriteRefs != 0u) {
+                pg++;
+                continue;
+            }
+            run_start = pg;
+            while (pg < end_pg) {
+                dr = AgxwMemoryFallbackAtLocked(destination, pg);
+                if (dr == NULL || dr->Page.bound == 0u ||
+                    dr->NonPrimaryWriteRefs != 0u)
+                    break;
                 if (dr->Page.gpu_dirty != 0u) {
                     dr->Page.gpu_dirty = 0u;
                     (VOID)InterlockedDecrement(&Adapter->AllocationShadowDirtyPages);
                 }
                 dr->LastCopyInSyncEpoch = 0u;
-                any_bound = TRUE;
+                pg++;
             }
-        }
-        if (any_bound && end_pg > first_pg) {
-            (VOID)AgxwSyncAllocationShadowRunForGpuLocked(
-                Adapter, destination, first_pg, end_pg - first_pg);
+            if (pg > run_start) {
+                (VOID)AgxwSyncAllocationShadowRunForGpuLocked(
+                    Adapter, destination, run_start, pg - run_start);
+            }
         }
     }
 

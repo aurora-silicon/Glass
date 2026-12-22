@@ -483,7 +483,7 @@ cdd_fail:
         return AgxwFlipPresentFinish(adapter, pPresent, STATUS_INVALID_PARAMETER,
                                      AGXW_FLIP_REJECT_NOT_FLIP, NULL);
     }
-    if ((pPresent->Flags.Value & ~(UINT32_C(0x0000204d))) != 0u) {
+    if ((pPresent->Flags.Value & ~(UINT32_C(0x0000200d))) != 0u) {
         AgxwFlipPresentReject(adapter, AGXW_FLIP_REJECT_FLAGS);
         return AgxwFlipPresentFinish(adapter, pPresent, STATUS_INVALID_PARAMETER,
                                      AGXW_FLIP_REJECT_FLAGS, NULL);
@@ -655,6 +655,40 @@ cdd_fail:
                 (SIZE_T)rect_count * sizeof(destination_rects[0]));
             private_record.State = AGXW_CDD_DMA_STATE_BUILT;
             private_record.Status = STATUS_PENDING;
+
+            /* Record the KMD-validated Blt metadata in the adapter's kernel-only
+             * authentication table and embed a single-use token in Color so
+             * SubmitCommandVirtual cannot execute forged UMD private data. */
+            KeEnterCriticalRegion();
+            ExAcquirePushLockExclusive(&adapter->DeviceLock);
+            {
+                ULONG seq = ++adapter->UserBltAuthNextSeq;
+                ULONG token = seq ^ (ULONG)adapter->UserBltAuthSecret ^
+                              (ULONG)(adapter->UserBltAuthSecret >> 32);
+                struct _AGXW_USER_BLT_AUTH_ENTRY *slot_entry;
+                if (token == 0u)
+                    token = 1u;
+                slot_entry = &adapter->UserBltAuthSlots[
+                    seq % AGXW_USER_BLT_AUTH_SLOTS];
+                slot_entry->InUse = TRUE;
+                slot_entry->Token = token;
+                slot_entry->ContextHandle = (HANDLE)context;
+                slot_entry->SourceAllocation = private_record.SourceAllocation;
+                slot_entry->DestinationAllocation =
+                    private_record.DestinationAllocation;
+                slot_entry->SourceApertureOffset =
+                    private_record.SourceApertureOffset;
+                slot_entry->DestinationApertureOffset =
+                    private_record.DestinationApertureOffset;
+                slot_entry->SourceVirtualAddress =
+                    private_record.SourceVirtualAddress;
+                slot_entry->DestinationVirtualAddress =
+                    private_record.DestinationVirtualAddress;
+                slot_entry->Flags = private_record.Flags;
+                private_record.Color = token;
+            }
+            ExReleasePushLockExclusive(&adapter->DeviceLock);
+            KeLeaveCriticalRegion();
 
             RtlZeroMemory(&marker, sizeof(marker));
             marker.Magic = AGXW_USER_BLT_DMA_MAGIC;

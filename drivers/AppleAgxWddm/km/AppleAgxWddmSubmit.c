@@ -676,10 +676,23 @@ static NTSTATUS AgxwSubmitUserPresentPacket(
 
     /* Execute user-context Blt presents (DXGI_SWAP_EFFECT_DISCARD / SEQUENTIAL
      * into DWM's window redirection surface) before retiring the scheduler
-     * fence. One-shot atomic CAS guarantees a recycled private buffer cannot
-     * re-run; transient copy failures still retire the fence cleanly so
+     * fence. Reject RedirectedPresent packets, validate the context, verify and
+     * consume the single-use kernel auth table entry created by AgxwPresent,
+     * and wait for any older held G17 render fences before the CPU copy.
+     * Transient copy failures still retire the fence cleanly so
      * SubmitCommandVirtual never triggers 0x119. */
     if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
+        Submit->Flags.Present &&
+        !Submit->Flags.RedirectedPresent &&
+        !Submit->Flags.Flip &&
+        !Submit->Flags.FlipWithNoWait &&
+        context != NULL &&
+        context->Magic == AGXW_CONTEXT_MAGIC &&
+        context->Adapter == Adapter &&
+        context->Device != NULL &&
+        context->Device->Magic == AGXW_DEVICE_MAGIC &&
+        context->Device->Adapter == Adapter &&
+        !context->Device->SystemDevice &&
         Submit->pDmaBufferPrivateData != NULL &&
         Submit->DmaBufferPrivateDataSize >= sizeof(AGXW_CDD_DMA_PRIVATE)) {
         PAGXW_CDD_DMA_PRIVATE blt_record =
@@ -688,23 +701,66 @@ static NTSTATUS AgxwSubmitUserPresentPacket(
             blt_record->Version == AGXW_CDD_DMA_VERSION &&
             blt_record->StructSize == sizeof(*blt_record) &&
             (blt_record->Flags & AGXW_CDD_DMA_FLAG_BLT) != 0u &&
+            blt_record->Color != 0u &&
             blt_record->RectCount != 0u &&
             blt_record->RectCount <= AGXW_CDD_PRESENT_MAX_RECTS &&
             blt_record->SourceAllocation != NULL &&
-            blt_record->DestinationAllocation != NULL &&
-            InterlockedCompareExchange(
-                &blt_record->State, AGXW_CDD_DMA_STATE_FAILED,
-                AGXW_CDD_DMA_STATE_BUILT) == AGXW_CDD_DMA_STATE_BUILT) {
-            HANDLE kmd_proc = (context != NULL && context->Device != NULL)
-                                  ? context->Device->KmdProcess
-                                  : NULL;
-            NTSTATUS blt_status = AgxwExecuteUserBltPresent(
-                Adapter, kmd_proc, blt_record);
-            (VOID)InterlockedExchange(&blt_record->Status, (LONG)blt_status);
-            (VOID)InterlockedExchange(
-                &blt_record->State,
-                NT_SUCCESS(blt_status) ? AGXW_CDD_DMA_STATE_PATCHED
-                                       : AGXW_CDD_DMA_STATE_FAILED);
+            blt_record->DestinationAllocation != NULL) {
+            BOOLEAN authenticated = FALSE;
+
+            KeEnterCriticalRegion();
+            ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+            for (ULONG idx = 0u; idx < AGXW_USER_BLT_AUTH_SLOTS; idx++) {
+                struct _AGXW_USER_BLT_AUTH_ENTRY *e =
+                    &Adapter->UserBltAuthSlots[idx];
+                if (e->InUse &&
+                    e->Token == blt_record->Color &&
+                    e->ContextHandle == (HANDLE)context &&
+                    e->SourceAllocation == blt_record->SourceAllocation &&
+                    e->DestinationAllocation == blt_record->DestinationAllocation &&
+                    e->SourceApertureOffset == blt_record->SourceApertureOffset &&
+                    e->DestinationApertureOffset ==
+                        blt_record->DestinationApertureOffset &&
+                    e->SourceVirtualAddress == blt_record->SourceVirtualAddress &&
+                    e->DestinationVirtualAddress ==
+                        blt_record->DestinationVirtualAddress &&
+                    e->Flags == blt_record->Flags) {
+                    e->InUse = FALSE;
+                    authenticated = TRUE;
+                    break;
+                }
+            }
+            ExReleasePushLockExclusive(&Adapter->DeviceLock);
+            KeLeaveCriticalRegion();
+
+            if (authenticated &&
+                InterlockedCompareExchange(
+                    &blt_record->State, AGXW_CDD_DMA_STATE_FAILED,
+                    AGXW_CDD_DMA_STATE_BUILT) == AGXW_CDD_DMA_STATE_BUILT) {
+                HANDLE kmd_proc = context->Device->KmdProcess;
+                uint32_t vm_id = context->Device->VmId;
+                ULONGLONG wait_deadline =
+                    KeQueryInterruptTime() + 20000000ULL; /* 2 s cap */
+                NTSTATUS blt_status;
+
+                /* Drain older held G17 GPU work before CPU-reading source /
+                 * CPU-writing destination so the Blt never races GPU writes. */
+                while (AgxwG17RenderHoldsFence(Adapter,
+                                               Submit->SubmissionFenceId)) {
+                    if (Adapter->Stopping || !Adapter->Started ||
+                        KeQueryInterruptTime() >= wait_deadline)
+                        break;
+                    AgxwG17RenderWaitIdleEvent(Adapter, -10000ll);
+                }
+
+                blt_status = AgxwExecuteUserBltPresent(
+                    Adapter, kmd_proc, vm_id, blt_record);
+                (VOID)InterlockedExchange(&blt_record->Status, (LONG)blt_status);
+                (VOID)InterlockedExchange(
+                    &blt_record->State,
+                    NT_SUCCESS(blt_status) ? AGXW_CDD_DMA_STATE_PATCHED
+                                           : AGXW_CDD_DMA_STATE_FAILED);
+            }
         }
     }
 

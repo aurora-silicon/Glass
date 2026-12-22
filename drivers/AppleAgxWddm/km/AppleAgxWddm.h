@@ -4426,6 +4426,24 @@ typedef struct _AGXW_ADAPTER {
      * page-table twins with NULL/unattributed OwnerProcess. When zero, per-
      * process ShadowUatLeafCount / NonPrimaryShadowUatLeafCount are exact. */
     ULONG UnattributedShadowUatLeaves;
+    /* Kernel-side authentication table for user-context Blt present packets
+     * built by AgxwPresent(Flags.Blt=1) and consumed once by
+     * AgxwSubmitUserPresentPacket (appended at tail; earlier offsets frozen). */
+#define AGXW_USER_BLT_AUTH_SLOTS 64u
+    uint64_t UserBltAuthSecret;
+    ULONG UserBltAuthNextSeq;
+    struct _AGXW_USER_BLT_AUTH_ENTRY {
+        BOOLEAN InUse;
+        ULONG Token;
+        HANDLE ContextHandle;
+        HANDLE SourceAllocation;
+        HANDLE DestinationAllocation;
+        uint64_t SourceApertureOffset;
+        uint64_t DestinationApertureOffset;
+        uint64_t SourceVirtualAddress;
+        uint64_t DestinationVirtualAddress;
+        ULONG Flags;
+    } UserBltAuthSlots[AGXW_USER_BLT_AUTH_SLOTS];
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 #define AGXW_SHADOW_COPY_HELPER_THREADS 5u
@@ -6415,6 +6433,7 @@ NTSTATUS AgxwExecuteCddPresentResident(
 NTSTATUS AgxwExecuteUserBltPresent(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_opt_ HANDLE ProcessHandle,
+    _In_ uint32_t VmId,
     _Inout_ PAGXW_CDD_DMA_PRIVATE Record);
 ULONG AgxwDescribeDisplayAllocationRefusal(
     PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
