@@ -3072,8 +3072,10 @@ AppleBcmWifiStartInterruptDependentPhase(
             if (!NT_SUCCESS(flowStatus)) {
                 WIFI_LOG(DPFLTR_ERROR_LEVEL,
                          "in-place S4 re-attach: TX flow ring creation failed "
-                         "(0x%08lx)\n",
+                         "(0x%08lx); failing attempt so in-place retry can "
+                         "recover without WiFiCx surprise-removal\n",
                          flowStatus);
+                return flowStatus;
             }
         }
     } else {
@@ -3131,6 +3133,10 @@ AppleBcmWifiStartInterruptDependentPhase(
     Context->FirmwareStoppedByD0Exit = FALSE;
     Context->InPlaceReattachPending = FALSE;
     Context->FirmwareReady = TRUE;
+    /* Close DisplayOff -> DisplayOn race: if DisplayOn arrived after line 2817
+     * but before FirmwareReady became TRUE, DisplayStateCallback skipped
+     * starting the poll timer. */
+    AppleBcmWifiStartPollTimer(Context);
     if (IsReattach && Context->Adapter != NULL) {
         AppleBcmWifiWdiNotifyPostReattachDisconnect(Context);
     }
@@ -3172,13 +3178,13 @@ AppleBcmWifiWaitForSiblingBtSettle(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     if ((subsysInitial & 0x300u) != 0u)
         return FALSE;
 
-    for (waitedMs = 0; waitedMs < 1500u; waitedMs += 50u) {
+    for (waitedMs = 0; waitedMs < 1200u; waitedMs += 50u) {
         AppleBcmWifiDelayMs(50);
         if (!NT_SUCCESS(AppleBcmWifiConfigRead32(
                 Context, APPLE_BCM_WIFI_PCI_CFG_SUBSYSTEM_CONTROL,
                 &subsysNow)) ||
             subsysNow == 0xffffffffu)
-            return FALSE;
+            return TRUE;
         if ((subsysNow & 0x300u) != 0u) {
             AppleBcmWifiDelayMs(450);
             WIFI_LOG(DPFLTR_INFO_LEVEL,
@@ -3191,10 +3197,14 @@ AppleBcmWifiWaitForSiblingBtSettle(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     }
 
     WIFI_LOG(DPFLTR_INFO_LEVEL,
-             "in-place S4 re-attach: sibling fn1 stayed idle after 1500 ms "
-             "(subsys=0x%08lx); proceeding with firmware download\n",
+             "in-place S4 re-attach: sibling fn1 stayed idle after 1200 ms "
+             "(subsys=0x%08lx); refreshing F0 passive/HT state before "
+             "firmware download\n",
              subsysInitial);
-    return FALSE;
+    /* Always return TRUE after waiting: sitting idle >1 s lets BCM4388 PMU
+     * drop backplane clock from HT (0x000b0040) to ALP (0x00050040), so
+     * caller must refresh HwSetPassive() before firmware download. */
+    return TRUE;
 }
 
 NTSTATUS

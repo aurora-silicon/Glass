@@ -3871,8 +3871,13 @@ AppleBcmWifiHwWatchdogReset(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
             AppleBcmWifiStallMs(100);
     }
 
+    /* Keep ASPM disabled after SSRESET: on S4 resume pci.sys restores saved
+     * Link Control bits (including ASPM) across D3cold -> D0, and re-enabling
+     * ASPM on BCM4388 triggers dual-function PCIe2 Error Attention / TRAP 4
+     * at first idle dvfs:1->0. */
     restoreStatus = AppleBcmWifiConfigWrite32(
-        Context, APPLE_BCM_WIFI_CFGREG_LINK_STATUS_CTRL, linkStatusControl);
+        Context, APPLE_BCM_WIFI_CFGREG_LINK_STATUS_CTRL,
+        linkStatusControl & ~APPLE_BCM_WIFI_LINK_CTRL_ASPM_MASK);
     if (!NT_SUCCESS(status)) {
         HW_LOG(DPFLTR_ERROR_LEVEL,
                "ChipCommon watchdog reset write failed (0x%08lx)\n", status);
@@ -6033,43 +6038,161 @@ AppleBcmWifiHwClearLatchedPciErrors(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 }
 
 /*
- * Clear sticky PMCSR.PME_Status (bit 15, RW1C) and PME_En (bit 8) when in D0
- * so a prior D3/PME or failed auto-restart cannot carry PME_Status=1 across a
- * warm re-attach (where pci.sys may skip a D3->D0 PMCSR rewrite).
+ * Write a PCI config dword indirectly through the PCIe2 core's CONFIGADDR /
+ * CONFIGDATA registers via the config-0x80 windowed PCIe2 core (NOT the fixed
+ * BAR0 + 0x2000 alias, which does not execute config-register side effects on
+ * BCM4388 silicon). Falls back to Pcie2Write32 only when the windowed path is
+ * unavailable.
+ */
+static BOOLEAN
+AppleBcmWifiPcie2IndirectConfigWrite32(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                                       ULONG CfgOffset, ULONG Value)
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+    ULONG pageOffset = 0;
+
+    if (hw->Pcie2.base_address != 0u && !hw->Pcie2WindowLatched &&
+        KeGetCurrentIrql() == PASSIVE_LEVEL &&
+        NT_SUCCESS(AppleBcmWifiSelectBackplaneWindow(
+            Context, hw->Pcie2.base_address, &pageOffset)) &&
+        pageOffset == 0u &&
+        Context->Bar0Length >= APPLE_BCM_WIFI_PCIE2_CONFIGDATA + sizeof(ULONG)) {
+        HwWrite32(Context, Context->Bar0,
+                  pageOffset + APPLE_BCM_WIFI_PCIE2_CONFIGADDR, CfgOffset);
+        HwWrite32(Context, Context->Bar0,
+                  pageOffset + APPLE_BCM_WIFI_PCIE2_CONFIGDATA, Value);
+        KeMemoryBarrier();
+        return TRUE;
+    }
+
+    if (hw->FixedPcie2Verified &&
+        Pcie2Write32(Context, APPLE_BCM_WIFI_PCIE2_CONFIGADDR, CfgOffset) &&
+        Pcie2Write32(Context, APPLE_BCM_WIFI_PCIE2_CONFIGDATA, Value)) {
+        KeMemoryBarrier();
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
+ * Clear sticky PMCSR.PME_Status (bit 15, RW1C) and PME_En (bit 8) plus S4-
+ * restored ASPM / L1SS enables when in D0 so a prior D3/S4 or failed restart
+ * cannot carry PME_Status=1 or L1/L1SS power management into firmware boot
+ * (which causes BCM4388 dual-function Error Attention / TRAP 4 on idle dvfs).
  */
 static VOID
 AppleBcmWifiHwClearPmeStatus(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 {
     ULONG pmCap = 0;
+    ULONG pcieCap = 0;
     ULONG pmcsr = 0xffffffffu;
     ULONG pmcsrAfter = 0xffffffffu;
     ULONG cleared;
 
-    if (!NT_SUCCESS(AppleBcmWifiHwFindPciCapability(
-            Context, APPLE_BCM_WIFI_PCI_CAP_ID_POWER_MANAGEMENT, &pmCap)))
-        return;
-    if (!NT_SUCCESS(AppleBcmWifiConfigRead32(Context, pmCap + 4u, &pmcsr)) ||
-        pmcsr == 0xffffffffu)
-        return;
-    if ((pmcsr & APPLE_BCM_WIFI_PCI_PMCSR_STATE_MASK) != 0u)
-        return;
-    if ((pmcsr & 0x8100u) == 0u)
-        return;
-    cleared = (pmcsr & ~0x0103u) | 0x8000u;
-    (VOID)AppleBcmWifiConfigWrite32(Context, pmCap + 4u, cleared);
-    (VOID)AppleBcmWifiConfigRead32(Context, pmCap + 4u, &pmcsrAfter);
-    if ((pmcsrAfter & 0x8100u) != 0u && Context->Hardware.FixedPcie2Verified) {
-        /* pci.sys filters SetBusData writes to PMCSR; clear via PCIe2 indirect
-         * config MMIO (CONFIGADDR/CONFIGDATA), matching brcmfmac pcie.c. */
-        if (Pcie2Write32(Context, APPLE_BCM_WIFI_PCIE2_CONFIGADDR, pmCap + 4u)) {
-            (VOID)Pcie2Write32(Context, APPLE_BCM_WIFI_PCIE2_CONFIGDATA, cleared);
-            KeMemoryBarrier();
-            (VOID)AppleBcmWifiConfigRead32(Context, pmCap + 4u, &pmcsrAfter);
+    if (NT_SUCCESS(AppleBcmWifiHwFindPciCapability(
+            Context, APPLE_BCM_WIFI_PCI_CAP_ID_POWER_MANAGEMENT, &pmCap)) &&
+        NT_SUCCESS(AppleBcmWifiConfigRead32(Context, pmCap + 4u, &pmcsr)) &&
+        pmcsr != 0xffffffffu &&
+        (pmcsr & APPLE_BCM_WIFI_PCI_PMCSR_STATE_MASK) == 0u &&
+        (pmcsr & 0x8100u) != 0u) {
+        cleared = (pmcsr & ~0x0103u) | 0x8000u;
+        (VOID)AppleBcmWifiConfigWrite32(Context, pmCap + 4u, cleared);
+        (VOID)AppleBcmWifiConfigRead32(Context, pmCap + 4u, &pmcsrAfter);
+        if ((pmcsrAfter & 0x8100u) != 0u) {
+            /* pci.sys filters SetBusData writes to PMCSR; clear via windowed
+             * PCIe2 CONFIGADDR/CONFIGDATA, first with RW1C bit 15 = 1, then
+             * direct bit 15 = 0 if internal DBI shadow treats it as RW. */
+            if (AppleBcmWifiPcie2IndirectConfigWrite32(Context, pmCap + 4u,
+                                                       cleared)) {
+                (VOID)AppleBcmWifiConfigRead32(Context, pmCap + 4u,
+                                               &pmcsrAfter);
+            }
+            if ((pmcsrAfter & 0x8100u) != 0u &&
+                AppleBcmWifiPcie2IndirectConfigWrite32(
+                    Context, pmCap + 4u, pmcsr & ~0x8103u)) {
+                (VOID)AppleBcmWifiConfigRead32(Context, pmCap + 4u,
+                                               &pmcsrAfter);
+            }
+        }
+        HW_LOG(DPFLTR_INFO_LEVEL,
+               "cleared sticky PMCSR PME bits: 0x%08lx -> 0x%08lx\n",
+               pmcsr, pmcsrAfter);
+    }
+
+    /* Disable ASPM (Link Control bits [1:0]) if pci.sys restored it on S4. */
+    if (NT_SUCCESS(AppleBcmWifiHwFindPciCapability(
+            Context, APPLE_BCM_WIFI_PCI_CAP_ID_EXPRESS, &pcieCap))) {
+        ULONG linkCtrl = 0xffffffffu;
+        ULONG linkOff = pcieCap + APPLE_BCM_WIFI_PCIE_CAP_LINK_CONTROL_STATUS;
+
+        if (NT_SUCCESS(AppleBcmWifiConfigRead32(Context, linkOff, &linkCtrl)) &&
+            linkCtrl != 0xffffffffu &&
+            (linkCtrl & APPLE_BCM_WIFI_LINK_CTRL_ASPM_MASK) != 0u) {
+            ULONG newLink = linkCtrl & ~APPLE_BCM_WIFI_LINK_CTRL_ASPM_MASK;
+            ULONG linkAfter = 0xffffffffu;
+
+            (VOID)AppleBcmWifiConfigWrite32(Context, linkOff, newLink);
+            (VOID)AppleBcmWifiConfigRead32(Context, linkOff, &linkAfter);
+            if ((linkAfter & APPLE_BCM_WIFI_LINK_CTRL_ASPM_MASK) != 0u) {
+                (VOID)AppleBcmWifiPcie2IndirectConfigWrite32(Context, linkOff,
+                                                             newLink);
+                (VOID)AppleBcmWifiConfigRead32(Context, linkOff, &linkAfter);
+            }
+            HW_LOG(DPFLTR_INFO_LEVEL,
+                   "cleared PCIe Link Control ASPM: 0x%08lx -> 0x%08lx\n",
+                   linkCtrl, linkAfter);
         }
     }
-    HW_LOG(DPFLTR_INFO_LEVEL,
-           "cleared sticky PMCSR PME bits: 0x%08lx -> 0x%08lx\n",
-           pmcsr, pmcsrAfter);
+
+    /* Disable L1 Substates (Ext Cap 0x001E, CTL1 bits [3:0]) if restored. */
+    {
+        ULONG extOff = 0x100u;
+        ULONG steps;
+
+        for (steps = 0; steps < APPLE_BCM_WIFI_PCI_CAP_WALK_MAX &&
+                        extOff >= 0x100u && extOff <= 0xffcu &&
+                        (extOff & 3u) == 0u;
+             steps++) {
+            ULONG hdr = 0xffffffffu;
+            ULONG capId;
+            ULONG nextOff;
+
+            if (!NT_SUCCESS(AppleBcmWifiConfigRead32(Context, extOff, &hdr)) ||
+                hdr == 0u || hdr == 0xffffffffu)
+                break;
+            capId = hdr & 0xffffu;
+            nextOff = (hdr >> 20) & 0xffcu;
+            if (capId == 0x001eu) {
+                ULONG ctl1 = 0xffffffffu;
+                ULONG ctl1Off = extOff + 0x08u;
+
+                if (NT_SUCCESS(AppleBcmWifiConfigRead32(Context, ctl1Off,
+                                                        &ctl1)) &&
+                    ctl1 != 0xffffffffu && (ctl1 & 0x0fu) != 0u) {
+                    ULONG newCtl1 = ctl1 & ~0x0fu;
+                    ULONG ctl1After = 0xffffffffu;
+
+                    (VOID)AppleBcmWifiConfigWrite32(Context, ctl1Off, newCtl1);
+                    (VOID)AppleBcmWifiConfigRead32(Context, ctl1Off,
+                                                   &ctl1After);
+                    if ((ctl1After & 0x0fu) != 0u) {
+                        (VOID)AppleBcmWifiPcie2IndirectConfigWrite32(
+                            Context, ctl1Off, newCtl1);
+                        (VOID)AppleBcmWifiConfigRead32(Context, ctl1Off,
+                                                       &ctl1After);
+                    }
+                    HW_LOG(DPFLTR_INFO_LEVEL,
+                           "cleared PCIe L1SS CTL1 @0x%lx: 0x%08lx -> 0x%08lx\n",
+                           ctl1Off, ctl1, ctl1After);
+                }
+                break;
+            }
+            if (nextOff == 0u || nextOff == extOff)
+                break;
+            extOff = nextOff;
+        }
+    }
 }
 
 /*
@@ -6171,9 +6294,8 @@ AppleBcmWifiHwEnterDownloadState(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
                                        0u);
     if (!NT_SUCCESS(status))
         return status;
-    if (!Pcie2Write32(Context, APPLE_BCM_WIFI_PCIE2_CONFIGADDR,
-                      APPLE_BCM_WIFI_PCIE2_CFGREG_TLCNTRL_5) ||
-        !Pcie2Write32(Context, APPLE_BCM_WIFI_PCIE2_CONFIGDATA, 0xffffffffu))
+    if (!AppleBcmWifiPcie2IndirectConfigWrite32(
+            Context, APPLE_BCM_WIFI_PCIE2_CFGREG_TLCNTRL_5, 0xffffffffu))
         return STATUS_DEVICE_NOT_READY;
 
     KeMemoryBarrier();
@@ -11152,7 +11274,7 @@ AppleBcmWifiHwCreateTxFlowRingHeld(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
             if (AppleBcmWifiHwClosing(Context))
                 break;
             AppleBcmWifiStallMs(APPLE_BCM_WIFI_RING_POLL_INTERVAL_MS);
-            if (!hw->InterruptSeen)
+            if (!hw->InterruptSeen || waited >= 50u)
                 AppleBcmWifiHwServiceRingsHeld(Context);
         }
     }

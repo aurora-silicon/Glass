@@ -6415,6 +6415,95 @@ AppleBcmBtColdReattachInPlace(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
     return STATUS_SUCCESS;
 }
 
+static VOID
+AppleBcmBtSanitizeS4LinkPm(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+{
+    ULONG capPtr = 0;
+    ULONG off;
+    ULONG steps;
+
+    if (!Context->BusInterfaceAcquired)
+        return;
+    if (!NT_SUCCESS(AppleBcmBtConfigRead32(Context, 0x34u, &capPtr)))
+        return;
+    off = capPtr & 0xfcu;
+    for (steps = 0; steps < 48u && off >= 0x40u && off < 0xfcu; steps++) {
+        ULONG hdr = 0xffffffffu;
+        ULONG capId;
+        ULONG nextOff;
+
+        if (!NT_SUCCESS(AppleBcmBtConfigRead32(Context, off, &hdr)) ||
+            hdr == 0u || hdr == 0xffffffffu)
+            break;
+        capId = hdr & 0xffu;
+        nextOff = (hdr >> 8) & 0xfcu;
+        if (capId == 0x01u) {
+            ULONG pmcsr = 0xffffffffu;
+            if (NT_SUCCESS(AppleBcmBtConfigRead32(Context, off + 4u, &pmcsr)) &&
+                pmcsr != 0xffffffffu && (pmcsr & 0x3u) == 0u &&
+                (pmcsr & 0x8100u) != 0u) {
+                ULONG cleared = (pmcsr & ~0x0103u) | 0x8000u;
+                (VOID)AppleBcmBtConfigWrite32(Context, off + 4u, cleared);
+            }
+        } else if (capId == 0x10u) {
+            ULONG linkCtrl = 0xffffffffu;
+            if (NT_SUCCESS(AppleBcmBtConfigRead32(Context, off + 0x10u,
+                                                  &linkCtrl)) &&
+                linkCtrl != 0xffffffffu && (linkCtrl & 0x3u) != 0u) {
+                (VOID)AppleBcmBtConfigWrite32(Context, off + 0x10u,
+                                              linkCtrl & ~0x3u);
+            }
+        }
+        if (nextOff == 0u || nextOff == off)
+            break;
+        off = nextOff;
+    }
+}
+
+NTSTATUS
+AppleBcmBtEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
+{
+    PAPPLE_BCM_BT_DEVICE_CONTEXT context = AppleBcmBtGetContext(Device);
+
+    UNREFERENCED_PARAMETER(PreviousState);
+
+    if (context->SyntheticDevice || !context->BusInterfaceAcquired)
+        return STATUS_SUCCESS;
+
+    AppleBcmBtSanitizeS4LinkPm(context);
+
+    if (context->InterruptPhaseEligible && context->InterruptPhaseComplete &&
+        context->SuspendedByD0Exit) {
+        NTSTATUS presentStatus =
+            AppleBcmBtVerifyFunctionPresent(context, "d0-entry");
+        if (NT_SUCCESS(presentStatus))
+            presentStatus =
+                AppleBcmBtEnsureMemoryDecodeEnabled(context, "d0-entry");
+        if (NT_SUCCESS(presentStatus)) {
+            ULONG windowMask = AppleBcmBtReadVendorWindowMask(context);
+            if (windowMask != APPLE_BCM_BT_CONFIG_WINDOW_ALL) {
+                /*
+                 * Cold S4 / D3cold PERST# cleared fn1's Broadcom vendor config
+                 * windows (0x70/0x74/0x78/0x80/0x84/0x88). Restore them early
+                 * in EvtDeviceD0Entry (before sibling fn0's post-interrupts
+                 * firmware download) while keeping BarGateClosed=1 until
+                 * AppleBcmBtColdReattachInPlace runs in
+                 * EvtDeviceD0EntryPostInterruptsEnabled.
+                 */
+                context->ColdS4ResumePending = TRUE;
+                if (NT_SUCCESS(AppleBcmBtProgramConfigWindows(context))) {
+                    BT_LOG(DPFLTR_INFO_LEVEL,
+                           "stage=d0-entry restored fn1 vendor config windows "
+                           "early after S4 (old mask=0x%02lx)\n",
+                           windowMask);
+                }
+            }
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 AppleBcmBtEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
                                           WDF_POWER_DEVICE_STATE PreviousState)
@@ -6431,8 +6520,10 @@ AppleBcmBtEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
             ULONG rtiStatus = 0;
             ULONG windowMask = 0;
             NTSTATUS presentStatus;
+            BOOLEAN coldS4Pending = context->ColdS4ResumePending;
 
             context->SuspendedByD0Exit = FALSE;
+            context->ColdS4ResumePending = FALSE;
             presentStatus = AppleBcmBtVerifyFunctionPresent(
                 context, "d0-reentry");
             if (NT_SUCCESS(presentStatus))
@@ -6440,7 +6531,7 @@ AppleBcmBtEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
                     context, "d0-reentry");
             if (NT_SUCCESS(presentStatus))
                 windowMask = AppleBcmBtReadVendorWindowMask(context);
-            if (NT_SUCCESS(presentStatus) &&
+            if (!coldS4Pending && NT_SUCCESS(presentStatus) &&
                 windowMask == APPLE_BCM_BT_CONFIG_WINDOW_ALL) {
                 context->VendorWindowsProgrammed = TRUE;
                 InterlockedExchange(&context->BarGateClosed, 0);
@@ -6474,7 +6565,8 @@ AppleBcmBtEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
                 InterlockedExchange(&context->BarGateClosed, 1);
                 context->VendorWindowsProgrammed = FALSE;
                 if (NT_SUCCESS(presentStatus) &&
-                    windowMask != APPLE_BCM_BT_CONFIG_WINDOW_ALL) {
+                    (coldS4Pending ||
+                     windowMask != APPLE_BCM_BT_CONFIG_WINDOW_ALL)) {
                     /*
                      * Cold S4 / D3cold PERST# cleared the Broadcom vendor
                      * config windows (0x70/0x74/0x78/0x80/0x84). Re-attach
@@ -7341,6 +7433,7 @@ AppleBcmBtEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
      * polling, which is why "no MSI delivery within N ms" appeared on every
      * run whether or not MSI worked.
      */
+    callbacks.EvtDeviceD0Entry = AppleBcmBtEvtD0Entry;
     callbacks.EvtDeviceD0EntryPostInterruptsEnabled =
         AppleBcmBtEvtD0EntryPostInterruptsEnabled;
     callbacks.EvtDeviceD0Exit = AppleBcmBtEvtD0Exit;
