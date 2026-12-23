@@ -99,6 +99,7 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "agxw_unified_admission.h"
 #include "agxw_memory.h"
 #include "agxw_paging.h"
+#include "agxw_direct_wb_marks.h"
 #include "agxw_queue.h"
 #include "agxw_resources.h"
 #include "agxw_startmode.h"
@@ -712,8 +713,7 @@ typedef struct _AGXW_PAGE_TABLE_SHADOW {
      * marking valid direct (non-shadowed) leaf PTEs belonging to CPU-cached
      * (AGXW_DIRECT_CACHE_WRITEBACK) allocations so AgxwPrimaryWritesAcquireLocked
      * can batch-clean them with EL1 DC CVAC in O(1) without hash tables. */
-    ULONG DirectWbMarkCount;
-    uint64_t DirectWbMarks[32];
+    struct agxw_direct_wb_marks DirectWb;
     /* Boot 2 (item 1, a16; the independent review's C2): for a leaf table,
      * the GPU VA it covers, as VidMm's level-0 UPDATEs of it name it
      * (FirstPteVirtualAddress less StartIndex). LeafBaseState: 0 unknown, 1
@@ -4436,6 +4436,10 @@ typedef struct _AGXW_ADAPTER {
      * cleaned via EL1 AgxwCleanDcachePoc inside AgxwPrimaryWritesAcquireLocked. */
     uint64_t *DirectWbCleanPas;
     ULONG DirectWbCleanCapacity;
+    /* 0.1.966.17: DeviceLock-owned staging bitset for intra-table overlapping
+     * COPY_PAGE_TABLE_ENTRIES direct-WB mark propagation (appended at tail so
+     * all earlier crash-forensics offsets remain frozen). */
+    uint64_t PagingStagingDirectWbMarks[AGXW_DIRECT_WB_MARK_WORDS];
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 #define AGXW_SHADOW_COPY_HELPER_THREADS 5u
@@ -5015,12 +5019,8 @@ typedef struct _AGXW_DEVICE {
     uint64_t DirectReadRangeCacheShadowGen;
     uint32_t DirectReadRangeCacheEpoch;
     uint32_t DirectReadRangeCacheVictim;
-    struct {
-        uint64_t StartVa;
-        uint64_t EndVa;
-        uint32_t Epoch;
-        BOOLEAN Writable;
-    } DirectReadRangeCache[512][2];
+    struct agxw_direct_range_cache_slot DirectReadRangeCache[AGXW_DIRECT_RANGE_CACHE_SETS]
+                                                            [AGXW_DIRECT_RANGE_CACHE_WAYS];
 } AGXW_DEVICE, *PAGXW_DEVICE;
 
 #define AGXW_PROCESS_MAGIC 0x50585847u /* 'GXXP' */
@@ -6866,11 +6866,9 @@ static __forceinline BOOLEAN AgxwDirectWbMarkTestLocked(
     _In_opt_ const AGXW_PAGE_TABLE_SHADOW *Twin,
     ULONG Index)
 {
-    if (Twin == NULL || Twin->DirectWbMarkCount == 0u ||
-        Index >= (AGXW_PAGE_SIZE / sizeof(uint64_t)))
+    if (Twin == NULL)
         return FALSE;
-    return (Twin->DirectWbMarks[Index >> 6] &
-            (UINT64_C(1) << (Index & 63u))) != 0u
+    return agxw_direct_wb_mark_test(&Twin->DirectWb, (uint32_t)Index) != 0
                ? TRUE
                : FALSE;
 }

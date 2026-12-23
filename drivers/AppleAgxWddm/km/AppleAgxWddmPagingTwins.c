@@ -190,7 +190,7 @@ VOID AgxwCopyMarkClearLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Twin
     }
 }
 
-_Static_assert(sizeof(((AGXW_PAGE_TABLE_SHADOW *)0)->DirectWbMarks) * 8u ==
+_Static_assert(sizeof(((AGXW_PAGE_TABLE_SHADOW *)0)->DirectWb.words) * 8u ==
                    AGXW_PAGE_SIZE / sizeof(uint64_t),
                "one DirectWb mark per entry of a 16 KiB table");
 
@@ -198,31 +198,21 @@ VOID AgxwDirectWbMarksResetLocked(PAGXW_PAGE_TABLE_SHADOW Twin)
 {
     if (Twin == NULL)
         return;
-    Twin->DirectWbMarkCount = 0u;
-    RtlZeroMemory(Twin->DirectWbMarks, sizeof(Twin->DirectWbMarks));
+    agxw_direct_wb_marks_reset(&Twin->DirectWb);
 }
 
 VOID AgxwDirectWbMarkSetLocked(PAGXW_PAGE_TABLE_SHADOW Twin, ULONG Index)
 {
-    const uint64_t bit = UINT64_C(1) << (Index & 63u);
-
-    if (Twin == NULL || Index >= AGXW_TWIN_ENTRIES ||
-        (Twin->DirectWbMarks[Index >> 6] & bit) != 0u)
+    if (Twin == NULL)
         return;
-    Twin->DirectWbMarks[Index >> 6] |= bit;
-    Twin->DirectWbMarkCount++;
+    agxw_direct_wb_mark_set(&Twin->DirectWb, (uint32_t)Index);
 }
 
 VOID AgxwDirectWbMarkClearLocked(PAGXW_PAGE_TABLE_SHADOW Twin, ULONG Index)
 {
-    const uint64_t bit = UINT64_C(1) << (Index & 63u);
-
-    if (Twin == NULL || Twin->DirectWbMarkCount == 0u ||
-        Index >= AGXW_TWIN_ENTRIES ||
-        (Twin->DirectWbMarks[Index >> 6] & bit) == 0u)
+    if (Twin == NULL)
         return;
-    Twin->DirectWbMarks[Index >> 6] &= ~bit;
-    Twin->DirectWbMarkCount--;
+    agxw_direct_wb_mark_clear(&Twin->DirectWb, (uint32_t)Index);
 }
 
 static VOID AgxwPageTableShadowDiscardBacking(
@@ -1838,14 +1828,14 @@ static NTSTATUS AgxwPageTableTransactionPrepareNewLocked(
             ULONG w;
 
             if (cand == shadow || !cand->InUse ||
-                cand->DirectWbMarkCount == 0u ||
+                cand->DirectWb.count == 0u ||
                 cand->OwnerProcess != OwnerProcess ||
                 (cand->LevelRecorded && cand->TableLevel != 0u) ||
                 cand->LeafBaseState != AGXW_LEAF_BASE_KNOWN ||
                 cand->LeafBaseVa != Source->BaseVa)
                 continue;
-            for (w = 0u; w < 32u; w++) {
-                uint64_t mask = cand->DirectWbMarks[w];
+            for (w = 0u; w < AGXW_DIRECT_WB_MARK_WORDS; w++) {
+                uint64_t mask = cand->DirectWb.words[w];
                 ULONG b;
 
                 if (mask == 0u)

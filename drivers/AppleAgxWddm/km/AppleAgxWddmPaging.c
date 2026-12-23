@@ -4065,8 +4065,15 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                 }
             }
         }
-        /* Every source entry read once, before any destination entry is
-         * written (a copy within one table may overlap), then re-resolved. */
+        /* Every source entry and its DirectWb mark are staged before any
+         * destination entry is written (a copy within one table may overlap),
+         * then re-resolved. */
+        int staged_wb_any = 0;
+        if (source->TableLevel == 0u) {
+            staged_wb_any = agxw_direct_wb_marks_stage_copy(
+                &source->DirectWb, (uint32_t)first_source, (uint32_t)count,
+                Adapter->PagingStagingDirectWbMarks);
+        }
         for (index = 0u; index < (ULONG)count; index++)
             staged[index] = (uint64_t)((volatile LONG64 *)source->HardwareCpuAddress)[first_source + index];
         invalidated = AgxwTwinEntriesResolveLocked(
@@ -4109,15 +4116,13 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                 }
                 to[index] = (LONG64)new_hw;
                 if (source->TableLevel == 0u) {
-                    if (new_valid_entry &&
-                        AgxwDirectWbMarkTestLocked(
-                            source, (ULONG)first_source + index)) {
-                        AgxwDirectWbMarkSetLocked(
-                            destination, (ULONG)first_destination + index);
-                    } else {
-                        AgxwDirectWbMarkClearLocked(
-                            destination, (ULONG)first_destination + index);
-                    }
+                    agxw_direct_wb_marks_apply_staged_entry(
+                        &destination->DirectWb,
+                        (uint32_t)(first_destination + index),
+                        new_valid_entry ? 1 : 0,
+                        Adapter->PagingStagingDirectWbMarks,
+                        staged_wb_any,
+                        (uint32_t)index);
                 }
                 if (track_leaf_shadows) {
                     BOOLEAN frame_changed =
