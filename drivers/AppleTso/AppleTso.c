@@ -103,6 +103,7 @@ static PVOID            g_PowerCallbackReg = NULL;
 static BOOLEAN          g_ShutdownRegistered = FALSE;
 static BOOLEAN          g_ImageWatcherRegistered = FALSE;
 static BOOLEAN          g_HwTsoVerified = FALSE;
+static BOOLEAN          g_PrismDesired = FALSE;
 static BOOLEAN          g_PrismBarriersActive = FALSE;
 static uint32_t         g_ManagePrismBarriers = 1u;
 static uint32_t         g_PrismBarriersOverride = APPLE_TSO_PRISM_BARRIERS_OVERRIDE_DEFAULT;
@@ -394,6 +395,26 @@ AppleTsoUpdatePrismRegistry(_In_ BOOLEAN Enable)
 }
 
 /*
+ * SERVICE_SYSTEM_START drivers run in Phase 1 before smss.exe mounts
+ * HKLM\SOFTWARE. If Prism management was approved at DriverEntry but the
+ * initial registry write failed before SOFTWARE mounted, retry once user-mode
+ * process creation begins (e.g. csrss/wininit, before any x86/x64 app runs).
+ */
+static void
+AppleTsoTrySyncPendingPrism(void)
+{
+    if (!g_PrismDesired || g_PrismBarriersActive || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+
+    KeWaitForSingleObject(&g_ConfigMutex, Executive, KernelMode, FALSE, NULL);
+    if (g_PrismDesired && !g_PrismBarriersActive) {
+        (void)AppleTsoUpdatePrismRegistry(TRUE);
+    }
+    KeReleaseMutex(&g_ConfigMutex, FALSE);
+}
+
+/*
  * Enumerate currently running processes at PASSIVE_LEVEL and register every
  * live x86/x64 process with g_State. Must be called AFTER process/image
  * callbacks are registered. Uses a post-add exit check so a process exiting
@@ -648,6 +669,9 @@ AppleTsoProcessNotifyEx(
         return;
     }
 
+    /* Complete deferred Prism registry setup once HKLM\SOFTWARE is mounted. */
+    AppleTsoTrySyncPendingPrism();
+
     BOOLEAN shouldTrack = FALSE;
     USHORT machine = PsGetProcessMachine(Process);
     if (apple_tso_is_emulated_machine(machine) || PsGetProcessWow64Process(Process) != NULL) {
@@ -887,6 +911,7 @@ AppleTsoShutdown(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
     UNREFERENCED_PARAMETER(DeviceObject);
 
     KeWaitForSingleObject(&g_ConfigMutex, Executive, KernelMode, FALSE, NULL);
+    g_PrismDesired = FALSE;
     (void)AppleTsoUpdatePrismRegistry(FALSE);
     KeReleaseMutex(&g_ConfigMutex, FALSE);
 
@@ -1017,6 +1042,7 @@ AppleTsoDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
             KeWaitForSingleObject(&g_ConfigMutex, Executive, KernelMode, FALSE, NULL);
             if (!cfg.AutoWatchEnabled) {
                 /* Fail closed: remove Prism BarriersOverride BEFORE dropping auto sessions. */
+                g_PrismDesired = FALSE;
                 (void)AppleTsoUpdatePrismRegistry(FALSE);
                 ExAcquireFastMutex(&g_StateLock);
                 g_State.AutoWatchEnabled = 0;
@@ -1040,6 +1066,7 @@ AppleTsoDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
                                      g_ImageWatcherRegistered &&
                                      g_ManagePrismBarriers &&
                                      scanOk;
+                g_PrismDesired = allowPrism;
                 (void)AppleTsoUpdatePrismRegistry(allowPrism);
 
                 ExAcquireFastMutex(&g_StateLock);
@@ -1099,6 +1126,7 @@ AppleTsoUnload(_In_ PDRIVER_OBJECT DriverObject)
     /* Always delete BarriersOverride first so no new processes compile barrier-free. */
     KeWaitForSingleObject(&g_ConfigMutex, Executive, KernelMode, FALSE, NULL);
     BOOLEAN wasPrismManaged = g_PrismBarriersActive;
+    g_PrismDesired = FALSE;
     (void)AppleTsoUpdatePrismRegistry(FALSE);
     KeReleaseMutex(&g_ConfigMutex, FALSE);
 
@@ -1267,7 +1295,10 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
                          g_ImageWatcherRegistered &&
                          g_ManagePrismBarriers &&
                          scanOk;
+    KeWaitForSingleObject(&g_ConfigMutex, Executive, KernelMode, FALSE, NULL);
+    g_PrismDesired = allowPrism;
     (void)AppleTsoUpdatePrismRegistry(allowPrism);
+    KeReleaseMutex(&g_ConfigMutex, FALSE);
 
     g_DeviceObject->Flags |= DO_BUFFERED_IO;
     g_DeviceObject->Flags &= ~DO_DEVICE_INITIALIZING;
