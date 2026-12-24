@@ -3447,7 +3447,7 @@ Provider    = %ProviderString%
 ; 0.1.979.0: retire split render-only ACPI\AURA8152 install section, validate
 ; and map all 22 T8152/G18G _CRS windows structurally without pinned J804 PAs,
 ; and thread the _CRS DCP post-office mailbox PA into AppleDisplay.
-DriverVer   = 12/26/2026,0.1.979.0
+DriverVer   = 12/26/2026,0.1.980.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

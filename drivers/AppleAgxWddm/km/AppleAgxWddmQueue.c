@@ -4252,6 +4252,8 @@ NTSTATUS AgxwQueuePredictInitBufferLocked(
     return STATUS_SUCCESS;
 }
 
+#define AGXW_TVB_GROWTH_STEP_BLOCKS 128u /* 16 MiB */
+
 _Use_decl_annotations_
 NTSTATUS AgxwQueueEnsureTvbForRenderLocked(
     PAGXW_ADAPTER Adapter, uint32_t ContextId, uint32_t QueueGeneration,
@@ -4270,8 +4272,29 @@ NTSTATUS AgxwQueueEnsureTvbForRenderLocked(
     if (runtime == NULL || runtime->QueueGeneration != QueueGeneration ||
         !runtime->LedgerCreated)
         return STATUS_INVALID_HANDLE;
-    return AgxwQueueEnsureTvbLocked(
-        Adapter, runtime, RequiredBlocks, Grew);
+    *Grew = FALSE;
+    /* One growth is one kernel allocation, and an MDL cannot describe 32 MiB
+     * or more: an 8192x8192 target needs 64 MiB. The block list takes any
+     * number of separate runs, so grow in steps. */
+    do {
+        uint32_t current = runtime->BufferGrowth.current_blocks;
+        uint32_t target = RequiredBlocks;
+        BOOLEAN grew = FALSE;
+        NTSTATUS status;
+
+        if (target > current && target - current > AGXW_TVB_GROWTH_STEP_BLOCKS)
+            target = current + AGXW_TVB_GROWTH_STEP_BLOCKS;
+        status = AgxwQueueEnsureTvbLocked(Adapter, runtime, target, &grew);
+        if (!NT_SUCCESS(status)) {
+            /* The steps already published still need an InitBuffer. */
+            if (*Grew)
+                (void)ntasi_agx_buffer_slot_queue_invalidate(
+                    &runtime->BufferSlot);
+            return status;
+        }
+        *Grew |= grew;
+    } while (runtime->BufferGrowth.current_blocks < RequiredBlocks);
+    return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_
