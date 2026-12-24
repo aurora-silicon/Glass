@@ -26,6 +26,9 @@
  */
 #define APPLE_DART_J414S_PCIE0_BASE 0x0000000594000000ULL
 #define APPLE_DART_J414S_PCIE0_LENGTH 0x00004000UL
+/* T6000 (J314s/J316s) apcie DART: dart,t6000, T8020 register layout. Mu
+ * publishes this DRTB when PcdAppleSocIdentifier is 0x6000. */
+#define APPLE_DART_T6000_PCIE0_BASE 0x0000000581008000ULL
 
 /*
  * The 64-KiB page-table carveout is NOT a fixed silicon location: m1n1
@@ -162,6 +165,7 @@ typedef struct _APPLE_DART_DEVICE_CONTEXT {
 
     BOOLEAN InventoryReady;
     BOOLEAN InheritedDomainReady;
+    BOOLEAN T6000Layout; /* register layout picked from the DRTB base */
     BOOLEAN WirelessHandoffReady;
     BOOLEAN HardwareReady;
 

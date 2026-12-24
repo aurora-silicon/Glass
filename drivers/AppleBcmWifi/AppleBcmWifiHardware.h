@@ -238,6 +238,8 @@
  * the checks are what make it safe.
  */
 #define APPLE_BCM_WIFI_4388_RAM_BASE 0x200000u
+/* brcmf_chip_tcm_rambase() (Asahi chip.c): BCM4387 firmware RAM base. */
+#define APPLE_BCM_WIFI_4387_RAM_BASE 0x740000u
 #define APPLE_BCM_WIFI_4388_RAM_SIZE 0x2e0000u
 
 /* ==========================================================================

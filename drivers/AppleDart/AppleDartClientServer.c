@@ -139,6 +139,60 @@ AppleDartClientWriteIsPermitted(ULONG Offset, ULONG Value)
            Value == NTASI_DART_T8110_TLB_COMMAND_FLUSH_SID1;
 }
 
+/* dart,t6000: the only two writes are SID-1 stream select and INVALIDATE. */
+static BOOLEAN
+AppleDartClientT6000WriteIsPermitted(ULONG Offset, ULONG Value)
+{
+    return (Offset == NTASI_DART_T6000_STREAM_SELECT_OFFSET &&
+            Value == NTASI_DART_T6000_STREAM_SELECT_SID1) ||
+           (Offset == NTASI_DART_T6000_STREAM_COMMAND_OFFSET &&
+            Value == NTASI_DART_T6000_STREAM_COMMAND_INVALIDATE);
+}
+
+/*
+ * m1n1 dart_t8020_tlb_invalidate() / Linux apple_dart_t8020_hw_stream_command:
+ * select SID 1, write INVALIDATE to STREAM_COMMAND, poll BUSY (bit 2) clear.
+ */
+static int
+AppleDartClientFlushSid1T6000(PAPPLE_DART_CLIENT_SERVER Server)
+{
+    ULONG attempt;
+    PUCHAR regs = (PUCHAR)Server->DartRegisters;
+
+    if (NTASI_DART_T6000_STREAM_SELECT_OFFSET + sizeof(ULONG) >
+        Server->DartRegisterLength)
+        return NTASI_DART_CLIENT_ERR_NOT_READY;
+    KeMemoryBarrier();
+    if (!AppleDartClientT6000WriteIsPermitted(
+            NTASI_DART_T6000_STREAM_SELECT_OFFSET,
+            NTASI_DART_T6000_STREAM_SELECT_SID1) ||
+        !AppleDartClientT6000WriteIsPermitted(
+            NTASI_DART_T6000_STREAM_COMMAND_OFFSET,
+            NTASI_DART_T6000_STREAM_COMMAND_INVALIDATE))
+        return NTASI_DART_CLIENT_ERR_NOT_READY;
+    WRITE_REGISTER_ULONG(
+        (volatile ULONG *)(regs + NTASI_DART_T6000_STREAM_SELECT_OFFSET),
+        NTASI_DART_T6000_STREAM_SELECT_SID1);
+    WRITE_REGISTER_ULONG(
+        (volatile ULONG *)(regs + NTASI_DART_T6000_STREAM_COMMAND_OFFSET),
+        NTASI_DART_T6000_STREAM_COMMAND_INVALIDATE);
+    for (attempt = 0; attempt < APPLE_DART_CLIENT_TLB_POLL_ATTEMPTS;
+         attempt++) {
+        ULONG command = READ_REGISTER_ULONG((volatile ULONG *)(
+            regs + NTASI_DART_T6000_STREAM_COMMAND_OFFSET));
+
+        if ((command & NTASI_DART_T6000_STREAM_COMMAND_BUSY) == 0) {
+            Server->FlushCount++;
+            return NTASI_DART_CLIENT_OK;
+        }
+        KeStallExecutionProcessor(APPLE_DART_CLIENT_TLB_POLL_MICROSECONDS);
+    }
+    DARTSRV_LOG(DPFLTR_ERROR_LEVEL, "%s",
+                "T6000 STREAM_COMMAND.BUSY did not clear; SID-1 invalidate "
+                "is not known complete\n");
+    return NTASI_DART_CLIENT_ERR_TLB_TIMEOUT;
+}
+
 /*
  * Flush the SID-1 TLB.
  *
@@ -166,6 +220,8 @@ AppleDartClientFlushSid1(PAPPLE_DART_CLIENT_SERVER Server)
 
     if (Server->DartRegisters == NULL)
         return NTASI_DART_CLIENT_ERR_NOT_READY;
+    if (Server->T6000Layout)
+        return AppleDartClientFlushSid1T6000(Server);
     if (NTASI_DART_T8110_TLB_COMMAND_OFFSET + sizeof(ULONG) >
         Server->DartRegisterLength)
         return NTASI_DART_CLIENT_ERR_NOT_READY;

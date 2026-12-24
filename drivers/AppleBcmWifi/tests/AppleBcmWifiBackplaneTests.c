@@ -472,8 +472,12 @@ TestRevisionLetter(void)
     CHECK(AppleBcmWifiWifiRevisionLetter(0x000f4388u, &letter) == 1 &&
               letter == 'C',
           "chip revision 15 maps to C0");
-    CHECK(AppleBcmWifiWifiRevisionLetter(0x00004387u, &letter) == 0,
-          "a different chip id (4387) is rejected");
+    /* J314s: every BCM4387 revision is named 4387C2 by brcmfmac. */
+    CHECK(AppleBcmWifiWifiRevisionLetter(0x00074387u, &letter) == 1 &&
+              letter == 'C',
+          "BCM4387 maps to C");
+    CHECK(AppleBcmWifiWifiRevisionLetter(0x00004378u, &letter) == 0,
+          "a different chip id (4378) is rejected");
 }
 
 /*
@@ -608,9 +612,27 @@ TestSysMemGateNeverAuthorisesAnUnresetCore(void)
           "BRING_UP is returned if and only if RESET_CTL.RESET is set");
 }
 
+/*
+ * CR4 TCM sizing (BCM4387). Failure modes: an undecoded CR4 reads all-ones
+ * and must size to nothing rather than 15+15 banks of 1 MiB; CAP with no
+ * banks must size to nothing; the 1 KiB block flag must shrink the bank.
+ */
+static void
+TestCr4TcmGeometry(void)
+{
+    CHECK(AppleBcmWifiCr4BankCount(0xffffffffu) == 0u, "all-ones CAP has no banks");
+    CHECK(AppleBcmWifiCr4BankCount(0x00000000u) == 0u, "zero CAP has no banks");
+    CHECK(AppleBcmWifiCr4BankCount(0x12345a3u) == 3u + 10u, "A [3:0] + B [7:4] banks");
+    CHECK(AppleBcmWifiCr4BankSize(0xffffffffu) == 0u, "all-ones BANKINFO is no bank");
+    CHECK(AppleBcmWifiCr4BankSize(0x0000000fu) == 16u * 8192u, "8 KiB blocks");
+    CHECK(AppleBcmWifiCr4BankSize(0x0000020fu) == 16u * 1024u, "1 KiB blocks");
+    CHECK(AppleBcmWifiCr4BankSize(0xffff2c80u) == 1u * 8192u, "only [6:0] count");
+}
+
 int
 main(void)
 {
+    TestCr4TcmGeometry();
     TestThreeCoreTable();
     TestEmptyTable();
     TestMalformedTableFailsClosed();
