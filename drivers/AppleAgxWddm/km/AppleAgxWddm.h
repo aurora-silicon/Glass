@@ -7207,7 +7207,11 @@ NTSTATUS AgxwQueueEnsureTvbForRenderLocked(
     uint32_t ContextId,
     uint32_t QueueGeneration,
     uint32_t RequiredBlocks,
-    _Out_ BOOLEAN *Grew);
+    _Out_ BOOLEAN *NeedInitBuffer);
+VOID AgxwQueueInitBufferSubmittedLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    uint32_t ContextId,
+    uint32_t QueueGeneration);
 NTSTATUS AgxwQueueSceneBeginLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     uint32_t ContextId,

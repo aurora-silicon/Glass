@@ -3467,7 +3467,7 @@ Provider    = %ProviderString%
 ; notifications), and Windows 7 FIFO scheduling (PreemptionAware = 0,
 ; SupportPerEngineTDR = FALSE) with AGX3-aware AgxwQueryEngineStatus so heavy
 ; 3D + DWM VSync workloads stay locked at 120 Hz.
-DriverVer   = 12/26/2026,0.1.984.0
+DriverVer   = 12/26/2026,0.1.985.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
