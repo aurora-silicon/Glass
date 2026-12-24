@@ -2,6 +2,7 @@
 /* Apple keyboard backlight over a firmware-published FPWM/PMGR pair. */
 
 #include "AppleKbdBacklight.h"
+#include "../../include/AppleJ313SharedResources.h"
 
 #include "../ApplePmgr/ApplePmgrCore.h"
 
@@ -497,6 +498,23 @@ DriverEntry(
                            WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
 }
 
+/* Match MacBookAirMid2020Pkg DSDT.asl KBBL._CRS, keeping FPWM exclusive. */
+static const APPLE_J313_RANGE KblRanges[] = {
+    { 0, 0x235044000ULL, 0x4000U, FALSE },
+    { 1, APPLE_J313_PMGR_BASE + 0x1E0, 4, TRUE },
+    { 2, APPLE_J313_PMGR_BASE + 0x1C8, 4, TRUE },
+};
+
+static EVT_WDF_DEVICE_FILTER_RESOURCE_REQUIREMENTS AppleKblFilterRequirements;
+
+static NTSTATUS
+AppleKblFilterRequirements(WDFDEVICE Device, WDFIORESREQLIST Requirements)
+{
+    UNREFERENCED_PARAMETER(Device);
+    AppleJ313ShareResources(Requirements, KblRanges, RTL_NUMBER_OF(KblRanges));
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 AppleKblEvtDeviceAdd(
     WDFDRIVER Driver,
@@ -505,6 +523,7 @@ AppleKblEvtDeviceAdd(
 {
     WDF_OBJECT_ATTRIBUTES attributes;
     WDF_PNPPOWER_EVENT_CALLBACKS callbacks;
+    WDF_FDO_EVENT_CALLBACKS fdo;
     WDF_IO_QUEUE_CONFIG queueConfig;
     PAPPLE_KBL_DEVICE_CONTEXT context;
     WDFDEVICE device;
@@ -518,6 +537,9 @@ AppleKblEvtDeviceAdd(
     callbacks.EvtDeviceD0Entry = AppleKblEvtD0Entry;
     callbacks.EvtDeviceD0Exit = AppleKblEvtD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &callbacks);
+    WDF_FDO_EVENT_CALLBACKS_INIT(&fdo);
+    fdo.EvtDeviceFilterAddResourceRequirements = AppleKblFilterRequirements;
+    WdfFdoInitSetEventCallbacks(DeviceInit, &fdo);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes,
                                             APPLE_KBL_DEVICE_CONTEXT);

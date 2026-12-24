@@ -33,6 +33,7 @@
 #include <initguid.h>
 
 #include "AppleMcaAudio.h"
+#include "../../include/AppleJ313SharedResources.h"
 #include "AppleMcaSpeakerSafety.h"
 #include "AppleMcaIoctl.h"
 
@@ -217,9 +218,11 @@ static NTSTATUS AppleMcaMapResources(PNTASI_MCA_ADAPTER Adapter,
 
         if (desc->Type == CmResourceTypeMemory &&
             desc->ShareDisposition == CmResourceShareShared) {
-            if (memIndex == NTASI_MCA_RES_PMGR_EAST)
+            if (memIndex == NTASI_MCA_RES_PMGR_EAST &&
+                desc->u.Memory.Start.QuadPart == APPLE_J313_PMGR_BASE)
                 Adapter->PmgrResourceShared = TRUE;
-            else if (memIndex == NTASI_MCA_RES_GPIO_AP)
+            else if (memIndex == NTASI_MCA_RES_GPIO_AP &&
+                     desc->u.Memory.Start.QuadPart == APPLE_J313_GPIO_BASE)
                 Adapter->GpioResourceShared = TRUE;
         }
         Adapter->MappedLength[memIndex] = desc->u.Memory.Length;
@@ -1767,9 +1770,27 @@ VOID AppleMcaEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
 
 /* ---------------------------------------------------------------- PnP */
 
+/* Match MacBookAirMid2020Pkg MCA0.asl _CRS before sharing either page. */
+static const APPLE_J313_RANGE McaRanges[] = {
+    { NTASI_MCA_RES_MCA_CLUSTERS, 0x238400000ULL, 0x18000U, FALSE },
+    { NTASI_MCA_RES_PMGR_EAST, APPLE_J313_PMGR_BASE, APPLE_J313_MCA_WINDOW, TRUE },
+    { NTASI_MCA_RES_GPIO_AP, APPLE_J313_GPIO_BASE, APPLE_J313_MCA_WINDOW, TRUE },
+};
+
+static EVT_WDF_DEVICE_FILTER_RESOURCE_REQUIREMENTS AppleMcaFilterRequirements;
+
+static NTSTATUS
+AppleMcaFilterRequirements(WDFDEVICE Device, WDFIORESREQLIST Requirements)
+{
+    UNREFERENCED_PARAMETER(Device);
+    AppleJ313ShareResources(Requirements, McaRanges, RTL_NUMBER_OF(McaRanges));
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS AppleMcaEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 {
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
+    WDF_FDO_EVENT_CALLBACKS fdo;
     WDF_OBJECT_ATTRIBUTES attributes;
     WDF_IO_QUEUE_CONFIG queueConfig;
     WDFDEVICE device = NULL;
@@ -1794,6 +1815,9 @@ NTSTATUS AppleMcaEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     pnp.EvtDeviceD0Entry = AppleMcaEvtD0Entry;
     pnp.EvtDeviceD0Exit = AppleMcaEvtD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
+    WDF_FDO_EVENT_CALLBACKS_INIT(&fdo);
+    fdo.EvtDeviceFilterAddResourceRequirements = AppleMcaFilterRequirements;
+    WdfFdoInitSetEventCallbacks(DeviceInit, &fdo);
 
     WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered);
 
