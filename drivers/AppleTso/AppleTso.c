@@ -105,6 +105,7 @@ static BOOLEAN          g_ImageWatcherRegistered = FALSE;
 static BOOLEAN          g_HwTsoVerified = FALSE;
 static BOOLEAN          g_PrismDesired = FALSE;
 static BOOLEAN          g_PrismBarriersActive = FALSE;
+static BOOLEAN          g_BarrierFreeProcessesActive = FALSE;
 static uint32_t         g_ManagePrismBarriers = 1u;
 static uint32_t         g_PrismBarriersOverride = APPLE_TSO_PRISM_BARRIERS_OVERRIDE_DEFAULT;
 static uint32_t         g_InitialAutoWatch = 1u;
@@ -251,12 +252,12 @@ AppleTsoReadRegDword(_In_ HANDLE KeyHandle, _In_ PCWSTR ValueName, _Out_ uint32_
 static void
 AppleTsoReadServiceParams(_In_opt_ PCUNICODE_STRING RegistryPath)
 {
-    static const WCHAR paramsSuffix[] = L"\\Parameters";
+    DECLARE_CONST_UNICODE_STRING(paramsSuffix, L"\\Parameters");
     if (RegistryPath == NULL || RegistryPath->Buffer == NULL || RegistryPath->Length == 0) {
         return;
     }
 
-    ULONG totalBytes32 = (ULONG)RegistryPath->Length + (ULONG)sizeof(paramsSuffix);
+    ULONG totalBytes32 = (ULONG)RegistryPath->Length + (ULONG)paramsSuffix.Length + sizeof(WCHAR);
     if (totalBytes32 > 4096) {
         return;
     }
@@ -272,7 +273,7 @@ AppleTsoReadServiceParams(_In_opt_ PCUNICODE_STRING RegistryPath)
     paramsPath.MaximumLength = (USHORT)totalBytes32;
 
     if (NT_SUCCESS(RtlAppendUnicodeStringToString(&paramsPath, RegistryPath)) &&
-        NT_SUCCESS(RtlAppendUnicodeToString(&paramsPath, paramsSuffix))) {
+        NT_SUCCESS(RtlAppendUnicodeStringToString(&paramsPath, &paramsSuffix))) {
         OBJECT_ATTRIBUTES oa;
         HANDLE hKey = NULL;
         InitializeObjectAttributes(&oa, &paramsPath,
@@ -384,6 +385,9 @@ AppleTsoUpdatePrismRegistry(_In_ BOOLEAN Enable)
 
     if (NT_SUCCESS(st64) && NT_SUCCESS(st32)) {
         g_PrismBarriersActive = TRUE;
+        ExAcquireFastMutex(&g_StateLock);
+        g_BarrierFreeProcessesActive = TRUE;
+        ExReleaseFastMutex(&g_StateLock);
         return TRUE;
     }
 
@@ -638,6 +642,10 @@ AppleTsoProcessNotifyEx(
         APPLE_TSO_TRANSITION tr = apple_tso_state_auto_remove(&g_State, pid);
         if (tr != APPLE_TSO_TRANSITION_NONE) {
             AppleTsoApplyTransition(tr);
+        }
+        if (g_State.AutoSessions == 0 && g_State.AutoTableOverflow == 0 &&
+            !g_PrismBarriersActive) {
+            g_BarrierFreeProcessesActive = FALSE;
         }
         if (g_State.AutoWatchEnabled &&
             g_State.AutoSessions == 0 &&
@@ -1041,14 +1049,20 @@ AppleTsoDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
 
             KeWaitForSingleObject(&g_ConfigMutex, Executive, KernelMode, FALSE, NULL);
             if (!cfg.AutoWatchEnabled) {
-                /* Fail closed: remove Prism BarriersOverride BEFORE dropping auto sessions. */
+                /* Fail closed: remove Prism BarriersOverride immediately so no
+                 * future processes compile barrier-free, but keep already-tracked
+                 * barrier-free processes protected until they exit. */
                 g_PrismDesired = FALSE;
                 (void)AppleTsoUpdatePrismRegistry(FALSE);
                 ExAcquireFastMutex(&g_StateLock);
                 g_State.AutoWatchEnabled = 0;
-                APPLE_TSO_TRANSITION tr = apple_tso_state_auto_clear_all(&g_State);
-                if (tr != APPLE_TSO_TRANSITION_NONE) {
-                    AppleTsoApplyTransition(tr);
+                if (!g_BarrierFreeProcessesActive ||
+                    (g_State.AutoSessions == 0 && g_State.AutoTableOverflow == 0)) {
+                    APPLE_TSO_TRANSITION tr = apple_tso_state_auto_clear_all(&g_State);
+                    if (tr != APPLE_TSO_TRANSITION_NONE) {
+                        AppleTsoApplyTransition(tr);
+                    }
+                    g_BarrierFreeProcessesActive = FALSE;
                 }
                 if (outLen >= sizeof(APPLE_TSO_STATE_OUT)) {
                     AppleTsoSnapshotState((APPLE_TSO_STATE_OUT *)buf);
@@ -1125,7 +1139,6 @@ AppleTsoUnload(_In_ PDRIVER_OBJECT DriverObject)
 
     /* Always delete BarriersOverride first so no new processes compile barrier-free. */
     KeWaitForSingleObject(&g_ConfigMutex, Executive, KernelMode, FALSE, NULL);
-    BOOLEAN wasPrismManaged = g_PrismBarriersActive;
     g_PrismDesired = FALSE;
     (void)AppleTsoUpdatePrismRegistry(FALSE);
     KeReleaseMutex(&g_ConfigMutex, FALSE);
@@ -1156,10 +1169,12 @@ AppleTsoUnload(_In_ PDRIVER_OBJECT DriverObject)
 
     ExAcquireFastMutex(&g_StateLock);
     /* If barrier-free x86/x64 processes are still alive (e.g. during a live driver
-     * upgrade), keep hardware TSO enabled so running JIT code remains memory-safe. */
-    BOOLEAN keepHwTso = wasPrismManaged &&
+     * upgrade or after tso-ctl auto off), keep hardware TSO enabled so running JIT
+     * code remains memory-safe. */
+    BOOLEAN keepHwTso = g_BarrierFreeProcessesActive &&
                         (g_State.AutoSessions > 0 || g_State.AutoTableOverflow > 0);
     (void)apple_tso_state_auto_clear_all(&g_State);
+    g_BarrierFreeProcessesActive = FALSE;
     if (!keepHwTso && g_State.EffectiveTso) {
         g_State.ManualPin = 0;
         g_State.HandleSessions = 0;
