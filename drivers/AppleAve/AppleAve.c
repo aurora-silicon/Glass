@@ -456,6 +456,7 @@ typedef struct _AVE_SESSION {
     uint32_t FpsInt;
     uint32_t RcMode;
     uint32_t Bitrate;
+    uint32_t PeakBitrate;   /* as the caller asked, 0 = twice the bit rate */
     uint32_t LimitBytes;
     uint32_t InitialQp;
     int32_t MinQp;
@@ -565,6 +566,7 @@ struct _AVE_DEVICE_STATE {
     BOOLEAN Verified;
     BOOLEAN Suspended;
     BOOLEAN ColdSuspended;
+    BOOLEAN FrameControl;   /* Process takes a bit rate and a forced keyframe (T8142 27.2) */
     uint32_t FwState;
     uint32_t LayoutId;
     uint32_t BootStage;
@@ -3077,6 +3079,8 @@ AveBuildStart26B123(_In_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_SESSION *S,
     AvePut32(Cmd + 0x35f4u, 0x39du);
     AvePut32(Cmd + 0x35f8u, 0x18u);
     AvePut32(Cmd + 0x3600u, S->FpsInt);
+    if (Dev->LayoutId == APPLE_AVE_LAYOUT_26A428)
+        AvePut32(Cmd + 0x320cu, S->FpsInt);
 
     AvePut32(Cmd + 0x3614u, S->RcMode);
     AvePut32(Cmd + 0x3618u, S->Bitrate);
@@ -3179,7 +3183,7 @@ AveBuildStart26B123(_In_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_SESSION *S,
 static void
 AveBuildProcess26B123(_In_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_SESSION *S,
                       _Out_writes_bytes_(Len) uint8_t *Cmd, _In_ uint32_t Len,
-                      _In_ uint32_t SlotIdx)
+                      _In_ uint32_t SlotIdx, _In_ BOOLEAN ForceKey)
 {
     BOOLEAN hevc = (S->Codec == APPLE_AVE_CODEC_HEVC);
     BOOLEAN cq = (S->RcMode == APPLE_AVE_RC_CQ);
@@ -3246,6 +3250,21 @@ AveBuildProcess26B123(_In_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_SESSION *S,
         AvePut64(Cmd + 0x6058u, sl->Meta.Iova);
         AvePut32(Cmd + 0x6060u, (uint32_t)sl->Meta.Size);
         AvePutSurf(Cmd, 0x6068u, 0x10u, 0u, sl->Extra.Iova, AVE_PAGE_SIZE);
+        if (Dev->LayoutId == APPLE_AVE_LAYOUT_26A428)
+            AvePut32(Cmd + 0xce4u, 3u); /* low-delay IPPP */
+    }
+
+    if (Dev->FrameControl) {
+        uint32_t rate = hevc ? 0x1ae0u : 0x1338u;
+
+        AvePut32(Cmd + rate, S->Bitrate);
+        AvePut32(Cmd + rate + 0x8u, S->LimitBytes ? 1u : 0u);
+        if (S->LimitBytes) {
+            AvePut64(Cmd + rate + 0x10u, AveF64((uint64_t)S->LimitBytes * 8ULL, 1ULL));
+            AvePut64(Cmd + rate + 0x18u, AveF64(1ULL, 1ULL));
+        }
+        AvePut32(Cmd + rate + 0x38u, ForceKey ? 1u : 0u);
+        AvePut32(Cmd + (hevc ? 0x3180u : 0x29d8u), ForceKey ? 2u : 0u);
     }
 }
 
@@ -3411,6 +3430,22 @@ AveCloseSessionLocked(_Inout_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_SESSION *S, _In
     ExFreePoolWithTag(S, AVE_POOL_TAG);
 }
 
+/* The VBR data-rate limit, in bytes over one second. */
+static uint32_t
+AveVbrLimitBytes(_In_ uint32_t Bitrate, _In_ uint32_t PeakBitrate)
+{
+    uint64_t peak = (PeakBitrate > Bitrate) ? (uint64_t)PeakBitrate : (2ULL * Bitrate);
+    return (uint32_t)(peak / 8ULL);
+}
+
+/* FALSE if AveInitHardware() stopped before it mapped the registers: nothing may touch the encoder. */
+static BOOLEAN
+AveIsMapped(_In_ const AVE_DEVICE_STATE *Dev)
+{
+    return Dev->Pmgr && Dev->Dart0 && (Dev->Prof->Dart1Base == 0ULL || Dev->Dart1) &&
+           Dev->Mbox && Dev->Coproc;
+}
+
 static NTSTATUS
 AveOpenSessionLocked(_Inout_ AVE_DEVICE_STATE *Dev,
                      _In_ const AVE_OPEN_SESSION_IN *In,
@@ -3424,6 +3459,9 @@ AveOpenSessionLocked(_Inout_ AVE_DEVICE_STATE *Dev,
         In->Width < 128u || In->Width > 4096u || (In->Width & 1u) != 0u ||
         In->Height < 128u || In->Height > 2160u || (In->Height & 1u) != 0u)
         return STATUS_INVALID_PARAMETER;
+
+    if (!AveIsMapped(Dev))
+        return STATUS_DEVICE_NOT_READY;
 
     uint32_t freeIdx = AVE_MAX_SESSIONS;
     for (uint32_t i = 0; i < AVE_MAX_SESSIONS; ++i) {
@@ -3489,8 +3527,8 @@ AveOpenSessionLocked(_Inout_ AVE_DEVICE_STATE *Dev,
         s->LimitBytes = 0u;
     } else {
         s->InitialQp = 26u;
-        uint64_t peak = (In->MaxBitrate > s->Bitrate) ? (uint64_t)In->MaxBitrate : (2ULL * s->Bitrate);
-        s->LimitBytes = (uint32_t)(peak / 8ULL);
+        s->PeakBitrate = In->MaxBitrate;
+        s->LimitBytes = AveVbrLimitBytes(s->Bitrate, s->PeakBitrate);
     }
 
     if (!hevc) {
@@ -3688,7 +3726,9 @@ AveEncodeFrameLocked(_Inout_ AVE_DEVICE_STATE *Dev,
     if (hevc && shdrBuf->Cpu)
         RtlZeroMemory(shdrBuf->Cpu, (shdrBuf->Size < AVE_SHDR_ENTRY_BYTES) ? (size_t)shdrBuf->Size : AVE_SHDR_ENTRY_BYTES);
 
-    uint32_t procLen = counted
+    uint32_t procLen = (Dev->LayoutId == APPLE_AVE_LAYOUT_26A428)
+        ? (hevc ? AVE_26A428_HEVC_PROC_BYTES : AVE_26A428_H264_PROC_BYTES)
+        : counted
         ? (hevc ? AVE_26B123_HEVC_PROC_BYTES : AVE_26B123_H264_PROC_BYTES)
         : (hevc ? AVE_9003_HEVC_PROC_BYTES : AVE_9003_H264_PROC_BYTES);
     uint8_t *cmd = AveIpcGetCmd(Dev, procBuf, procLen);
@@ -3698,11 +3738,14 @@ AveEncodeFrameLocked(_Inout_ AVE_DEVICE_STATE *Dev,
         return STATUS_SUCCESS;
     }
 
-    if (In->Bitrate != 0u)
+    if (In->Bitrate != 0u) {
         S->Bitrate = In->Bitrate;
+        if (Dev->FrameControl && S->RcMode == APPLE_AVE_RC_VBR)
+            S->LimitBytes = AveVbrLimitBytes(S->Bitrate, S->PeakBitrate);
+    }
     BOOLEAN forceKey = (In->Flags & APPLE_AVE_ENC_FORCE_KEY) != 0u;
     if (counted)
-        AveBuildProcess26B123(Dev, S, cmd, procLen, slotIdx);
+        AveBuildProcess26B123(Dev, S, cmd, procLen, slotIdx, forceKey);
     else
         AveBuildProcess9003(Dev, S, cmd, procLen, slotIdx, S->Bitrate, forceKey);
 
@@ -3971,6 +4014,8 @@ AveDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
             out->Ready = avail ? 1u : 0u;
             out->FwState = eng->FwState;
             out->Capabilities = avail ? (APPLE_AVE_CAP_H264 | APPLE_AVE_CAP_HEVC) : 0u;
+            if (avail && (eng->FrameControl || eng->LayoutId == APPLE_AVE_LAYOUT_9003_78_0))
+                out->Capabilities |= APPLE_AVE_CAP_FORCE_KEY;
             out->LayoutId = eng->LayoutId;
             out->BootStage = eng->BootStage;
             out->BootDeviceId = eng->BootDeviceId;
@@ -4131,6 +4176,8 @@ AveDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
                 status = STATUS_DEVICE_NOT_READY;
             } else if (eng->ActiveSessions != 0u) {
                 status = STATUS_DEVICE_BUSY;
+            } else if (!AveIsMapped(eng)) {
+                status = STATUS_DEVICE_NOT_READY;
             } else {
                 AveFwColdResetLocked(eng);
                 eng->ColdSuspended = FALSE;
@@ -4160,7 +4207,8 @@ static void
 AveCleanupHardware(_Inout_ AVE_DEVICE_STATE *Dev)
 {
     const AVE_ENGINE_PROFILE *p = Dev->Prof;
-    AveFwQuiesceAndPowerOffLocked(Dev);
+    if (AveIsMapped(Dev))
+        AveFwQuiesceAndPowerOffLocked(Dev);
     AveDmaFree(Dev, &Dev->Heap, FALSE);
     AveDmaFree(Dev, &Dev->Log, FALSE);
     AveDmaFree(Dev, &Dev->BootCfg, FALSE);
@@ -4273,7 +4321,12 @@ AveSnapshotPreloadedFw(_Inout_ AVE_DEVICE_STATE *Dev)
         MmUnmapIoSpace(tva, Dev->TextSize);
     }
 
-    if (Dev->TextCrc32 == AVE_FW_TEXT_CRC_T6031_26B123 ||
+    if (Dev->Prof->SocId == 0x8142u &&
+        (Dev->TextCrc32 == AVE_FW_TEXT_CRC_T8142_26A428 ||
+         Dev->TextCrc32 == AVE_FW_TEXT_CRC_T8142_26B123)) {
+        Dev->LayoutId = APPLE_AVE_LAYOUT_26A428;
+        Dev->FrameControl = (Dev->TextCrc32 == AVE_FW_TEXT_CRC_T8142_26B123);
+    } else if (Dev->TextCrc32 == AVE_FW_TEXT_CRC_T6031_26B123 ||
         Dev->TextCrc32 == AVE_FW_TEXT_CRC_T8122_26B123 ||
         Dev->TextCrc32 == AVE_FW_TEXT_CRC_T8132_26B123 ||
         Dev->Prof->SocId == 0x8152u) {
@@ -4315,6 +4368,16 @@ AveInitHardware(_Inout_ AVE_DEVICE_STATE *Dev)
         return st;
     }
 
+    /*
+     * An M5 firmware image whose TEXT CRC matches no known build (or that was
+     * overwritten in RAM) is never powered up or booted; GET_CAPS still
+     * reports its size and CRC.
+     */
+    if (p->SocId == 0x8142u && Dev->LayoutId == APPLE_AVE_LAYOUT_UNKNOWN) {
+        Dev->LastError = (uint32_t)STATUS_NOT_SUPPORTED;
+        return STATUS_NOT_SUPPORTED;
+    }
+
     pa.QuadPart = (LONGLONG)p->PmgrBase;
     Dev->Pmgr = (PUCHAR)MmMapIoSpace(pa, p->PmgrSize, MmNonCached);
     if (p->UsePmgr2Psd) {
@@ -4336,8 +4399,7 @@ AveInitHardware(_Inout_ AVE_DEVICE_STATE *Dev)
     pa.QuadPart = (LONGLONG)p->CoprocBase;
     Dev->Coproc = (PUCHAR)MmMapIoSpace(pa, p->CoprocSize, MmNonCached);
 
-    if (!Dev->Pmgr || !Dev->Dart0 || (p->Dart1Base != 0ULL && !Dev->Dart1) ||
-        !Dev->Mbox || !Dev->Coproc) {
+    if (!AveIsMapped(Dev)) {
         Dev->LastError = (uint32_t)STATUS_INSUFFICIENT_RESOURCES;
         return STATUS_INSUFFICIENT_RESOURCES;
     }

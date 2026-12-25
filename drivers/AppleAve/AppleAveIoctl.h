@@ -73,6 +73,7 @@ typedef signed long long int64_t;
 /* Capabilities bitmask */
 #define APPLE_AVE_CAP_H264         (1u << 0)
 #define APPLE_AVE_CAP_HEVC         (1u << 1)
+#define APPLE_AVE_CAP_FORCE_KEY    (1u << 2) /* APPLE_AVE_ENC_FORCE_KEY works on any frame */
 
 /* Firmware states */
 #define APPLE_AVE_FW_OFF           0u
