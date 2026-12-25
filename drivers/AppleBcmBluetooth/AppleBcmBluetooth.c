@@ -4365,6 +4365,9 @@ AppleBcmBtDrainCompletionRings(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                                              : 0u)),
                                 0, (USHORT)completion->Length,
                                 (USHORT)aclLength, traceSlot);
+                            (VOID)InterlockedExchange64(
+                                &Context->LastAclInTime,
+                                (LONG64)KeQueryInterruptTime());
                             AppleBcmBtEnqueueInboundFrame(
                                 Context, &Context->AclRxQueue, aclData,
                                 aclLength, HciPacketAclData);
@@ -4617,6 +4620,15 @@ AppleBcmBtEvtPollTimer(WDFTIMER Timer)
                           context->PollIdleIntervalMs != 0)
                              ? context->PollIdleIntervalMs
                              : context->PollIntervalMs;
+        LONG64 lastAcl =
+            InterlockedCompareExchange64(&context->LastAclInTime, 0, 0);
+
+        /* Once interrupts are proven the DPC delivers the data. */
+        if (!context->PollTimerBackedOff && lastAcl != 0 &&
+            interval > APPLE_BCM_BT_POLL_TRAFFIC_MS &&
+            (LONG64)KeQueryInterruptTime() - lastAcl <
+                (LONG64)APPLE_BCM_BT_POLL_TRAFFIC_HOLD_MS * 10000)
+            interval = APPLE_BCM_BT_POLL_TRAFFIC_MS;
         if (interval != 0)
             (VOID)WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(interval));
     }
@@ -7789,6 +7801,8 @@ AppleBcmBtCreatePollTimer(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
      * that is the entire point. A power-managed timer would stop exactly when
      * an unsolicited event is most likely to be the thing that wakes it. */
     timerConfig.AutomaticSerialization = FALSE;
+    /* A standard timer expires on the 15.6 ms clock tick. */
+    timerConfig.UseHighResolutionTimer = TRUE;
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = Device;
     attributes.ExecutionLevel = WdfExecutionLevelDispatch;
