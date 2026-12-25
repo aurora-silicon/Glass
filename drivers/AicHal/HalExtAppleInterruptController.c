@@ -1113,7 +1113,8 @@ NtasiResolveDynamicKernel(PNTASI_AIC_CONTEXT Context,
  */
 static NTSTATUS
 NtasiResolveDynamicSelectedSlots(PNTASI_AIC_CONTEXT Context,
-                                 PVOID CarrierRecord, PVOID CarrierIpiLine)
+                                 PVOID CarrierRecord, PVOID CarrierIpiLine,
+                                 ULONG ListHeadRva)
 {
     enum ntasi_nt_resolve_status Status;
     ULONG ControllerSlot = 0;
@@ -1131,13 +1132,14 @@ NtasiResolveDynamicSelectedSlots(PNTASI_AIC_CONTEXT Context,
     }
     Status = ntasi_nt_resolve_data_pointer_slot(
         &gDynamicKernelImage, (UINT64)(ULONG_PTR)CarrierRecord,
-        &ControllerSlot);
+        ListHeadRva, &ControllerSlot);
     if (Status != NTASI_NT_RESOLVE_OK) {
         gDynamicKernelStatus = (ULONG)Status;
         return STATUS_NOT_SUPPORTED;
     }
     Status = ntasi_nt_resolve_data_pointer_slot(
-        &gDynamicKernelImage, (UINT64)(ULONG_PTR)CarrierIpiLine, &IpiSlot);
+        &gDynamicKernelImage, (UINT64)(ULONG_PTR)CarrierIpiLine, ListHeadRva,
+        &IpiSlot);
     if (Status != NTASI_NT_RESOLVE_OK) {
         gDynamicKernelStatus = (ULONG)Status;
         return STATUS_NOT_SUPPORTED;
@@ -1163,10 +1165,16 @@ NtasiResolveDynamicSlotsFromCarrier(PNTASI_AIC_CONTEXT Context,
     PLIST_ENTRY CarrierLineHead;
     PLIST_ENTRY Line;
     PVOID IpiLine = NULL;
+    ULONGLONG ListHeadRva = (ULONGLONG)(ULONG_PTR)Context->DeferredListHead -
+                            (ULONGLONG)(ULONG_PTR)Context->KernelBase;
     ULONG Walked = 0;
 
     if (!gDynamicKernelResolved) {
         return STATUS_SUCCESS;
+    }
+    /* The registered-controller list head is a kernel global. */
+    if (ListHeadRva >= gDynamicKernelIdentity.ImageSize) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     if (gDynamicKernelIdentity.InterruptControllerRva != 0u &&
         gDynamicKernelIdentity.InterruptIpiLinesRva != 0u) {
@@ -1186,8 +1194,8 @@ NtasiResolveDynamicSlotsFromCarrier(PNTASI_AIC_CONTEXT Context,
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
         if (ntasi_nt_resolve_data_pointer_slot(
-                &gDynamicKernelImage, (UINT64)(ULONG_PTR)Line, &Slot) !=
-            NTASI_NT_RESOLVE_OK) {
+                &gDynamicKernelImage, (UINT64)(ULONG_PTR)Line,
+                (ULONG)ListHeadRva, &Slot) != NTASI_NT_RESOLVE_OK) {
             continue;
         }
         if (IpiLine != NULL) {
@@ -1199,7 +1207,8 @@ NtasiResolveDynamicSlotsFromCarrier(PNTASI_AIC_CONTEXT Context,
     if (IpiLine == NULL) {
         return STATUS_NOT_SUPPORTED;
     }
-    return NtasiResolveDynamicSelectedSlots(Context, Carrier, IpiLine);
+    return NtasiResolveDynamicSelectedSlots(Context, Carrier, IpiLine,
+                                            (ULONG)ListHeadRva);
 }
 
 static NTSTATUS
@@ -3951,6 +3960,42 @@ static BOOLEAN NtasiQueryMsiBankProfile(
         }
         return TRUE;
     }
+    if (ntasi_aic3_is_t8132_msi_profile(
+            (uint32_t)Context->Firmware.generation,
+            Context->Firmware.chip_id,
+            Context->Layout.nr_irq) != 0) {
+        if (MsiFirstOut != NULL) {
+            *MsiFirstOut = NTASI_AIC3_T8132_MSI_FIRST;
+        }
+        if (MsiLastOut != NULL) {
+            *MsiLastOut = NTASI_AIC3_T8132_MSI_LAST;
+        }
+        if (NrIrqOut != NULL) {
+            *NrIrqOut = Context->Layout.nr_irq;
+        }
+        if (CarrierMaxOut != NULL) {
+            *CarrierMaxOut = NTASI_AIC2_T6020_CARRIER_MAX;
+        }
+        return TRUE;
+    }
+    if (ntasi_aic3_is_t6040_msi_profile(
+            (uint32_t)Context->Firmware.generation,
+            Context->Firmware.chip_id,
+            Context->Layout.nr_irq) != 0) {
+        if (MsiFirstOut != NULL) {
+            *MsiFirstOut = NTASI_AIC3_T6040_MSI_FIRST;
+        }
+        if (MsiLastOut != NULL) {
+            *MsiLastOut = NTASI_AIC3_T6040_MSI_LAST;
+        }
+        if (NrIrqOut != NULL) {
+            *NrIrqOut = Context->Layout.nr_irq;
+        }
+        if (CarrierMaxOut != NULL) {
+            *CarrierMaxOut = NTASI_AIC2_T6020_CARRIER_MAX;
+        }
+        return TRUE;
+    }
     if (ntasi_aic3_is_t8152_msi_profile(
             (uint32_t)Context->Firmware.generation,
             Context->Firmware.chip_id,
@@ -4090,9 +4135,14 @@ static BOOLEAN NtasiHasT6020MsiBank(PNTASI_AIC_CONTEXT Context)
                           ? NTASI_AIC3_T6030_NR_IRQ
                           : (Context->Firmware.chip_id == UINT32_C(0x8122)
                                  ? NTASI_AIC3_T8122_NR_IRQ
-                                 : (Context->Firmware.chip_id == UINT32_C(0x8152)
-                                        ? NTASI_AIC3_T8152_NR_IRQ
-                                        : NTASI_AIC2_T6020_NR_IRQ))));
+                                 : (Context->Firmware.chip_id == UINT32_C(0x8132)
+                                        ? NTASI_AIC3_T8132_NR_IRQ
+                                        : ((Context->Firmware.chip_id == UINT32_C(0x6040) ||
+                                            Context->Firmware.chip_id == UINT32_C(0x6041))
+                                               ? NTASI_AIC3_T6040_NR_IRQ
+                                               : (Context->Firmware.chip_id == UINT32_C(0x8152)
+                                                      ? NTASI_AIC3_T8152_NR_IRQ
+                                                      : NTASI_AIC2_T6020_NR_IRQ))))));
     gNtasiMsiProfileGeneration = (ULONG)Context->Firmware.generation;
     gNtasiMsiProfileChipId = (ULONG)Context->Firmware.chip_id;
     gNtasiMsiProfileNrIrq = (ULONG)Context->Layout.nr_irq;
@@ -4114,6 +4164,9 @@ static BOOLEAN NtasiHasT6020MsiBank(PNTASI_AIC_CONTEXT Context)
           (Context->Firmware.chip_id == UINT32_C(0x6031) ||
            Context->Firmware.chip_id == UINT32_C(0x6030) ||
            Context->Firmware.chip_id == UINT32_C(0x8122) ||
+           Context->Firmware.chip_id == UINT32_C(0x8132) ||
+           Context->Firmware.chip_id == UINT32_C(0x6040) ||
+           Context->Firmware.chip_id == UINT32_C(0x6041) ||
            Context->Firmware.chip_id == UINT32_C(0x8152))))) {
         gNtasiMsiProfileMismatchCount += 1;
         NTASI_MARK(NTASI_STEP_MSI_PROFILE_MISS);

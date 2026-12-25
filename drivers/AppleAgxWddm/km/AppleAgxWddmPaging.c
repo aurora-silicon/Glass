@@ -2423,6 +2423,22 @@ static NTSTATUS AgxwUpdatePageTable(
         const BOOLEAN track_leaf_shadows =
             (Update->PageTableLevel == 0u &&
              Adapter->AllocationShadowLookupCount != 0u) ? TRUE : FALSE;
+        BOOLEAN alloc_is_direct_wb = FALSE;
+
+        if (Update->PageTableLevel == 0u && Update->hAllocation != NULL &&
+            !single_page) {
+            uintptr_t wb_cookie = 0u;
+            uint64_t wb_generation = 0u;
+            enum agxw_direct_cache_class wb_cache_class =
+                AGXW_DIRECT_CACHE_UNKNOWN;
+
+            if (AgxwGetAllocationBindingIdentityLocked(
+                    Adapter, Update->hAllocation, &wb_cookie, &wb_generation,
+                    &wb_cache_class) &&
+                wb_cache_class == AGXW_DIRECT_CACHE_WRITEBACK) {
+                alloc_is_direct_wb = TRUE;
+            }
+        }
 
         for (index = 0; index < output_count; index++) {
             uint64_t old_hw;
@@ -2447,6 +2463,28 @@ static NTSTATUS AgxwUpdatePageTable(
                 new_valid++;
             }
             hardware_destination[index] = (LONG64)new_hw;
+            if (Update->PageTableLevel == 0u) {
+                BOOLEAN is_direct_wb_leaf = FALSE;
+
+                if (alloc_is_direct_wb && new_valid_entry) {
+                    uint64_t leaf_pa = new_hw & NTASI_AGX_UAT_OFFSET_MASK;
+                    PAGXW_ALLOCATION tmp_alloc = NULL;
+                    SIZE_T tmp_page = 0u;
+
+                    if (Adapter->AllocationShadowLookupCount == 0u ||
+                        AgxwFindAllocationShadowPhysicalLocked(
+                            Adapter, leaf_pa, &tmp_alloc, &tmp_page) ==
+                            STATUS_NOT_FOUND) {
+                        is_direct_wb_leaf = TRUE;
+                    }
+                }
+                if (is_direct_wb_leaf)
+                    AgxwDirectWbMarkSetLocked(
+                        table_shadow, destination_index + index);
+                else
+                    AgxwDirectWbMarkClearLocked(
+                        table_shadow, destination_index + index);
+            }
             if (track_leaf_shadows) {
                 BOOLEAN frame_changed =
                     (old_valid != new_valid_entry) ||
@@ -2564,6 +2602,11 @@ static NTSTATUS AgxwUpdatePageTable(
             else
                 AgxwG17RenderNoteFlushTlb(Adapter);
         }
+    } else if (new_valid != 0u) {
+        /* Legacy UserUat caches negative (0 -> valid) translations and
+         * intermediate table walks too; flush active ASIDs even when
+         * changed_valid == 0. */
+        AgxwFlushPublishedUserUatProcessLocked(Adapter, Update->hProcess);
     }
     if (deferred_shadows != NULL) {
         if (!AgxwUsesAgx3Backend(Adapter) &&
@@ -3591,6 +3634,7 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
     BOOLEAN past;
     BOOLEAN out_of_phase;
     BOOLEAN overlap = FALSE;
+    BOOLEAN merge_fill = FALSE;
     HANDLE owner;
     LONG left = 0;
     NTSTATUS status;
@@ -3717,6 +3761,20 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
         }
     }
 
+    /* For a G13 aperture fill the writer below targets VidMm PFNs. A
+     * bound GPU-only shadow skips the usual submit-time gather. Preserve
+     * bytes outside the fill before the write, then merge the changed PFNs
+     * while the same mappings and allocation are still locked. */
+    if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_T6000_G13 &&
+        op.Resolved && !op.Transfer && !past && !failed && !zero_and_mark &&
+        (live != 0u || established != 0u) &&
+        !AgxwAllocationBackingRevokedLocked(Adapter, Allocation)) {
+        status = AgxwMemoryPagingMergeFillLocked(
+            Adapter, Allocation, Offset, Size, TRUE, &merge_fill);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+
     /* Phase 2: the plan executed. */
     for (page = 0u; page < pages; page++) {
         const uint64_t first = page == 0u ? op.InPage : 0u;
@@ -3756,6 +3814,13 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
         (VOID)AgxwMemoryPagingFrameFillLocked(
             Adapter, Allocation, destination << NTASI_AGX_UAT_PAGE_BITS,
             (SIZE_T)first, (SIZE_T)(end - first), 0u, 0u);
+    }
+
+    if (merge_fill && !failed) {
+        status = AgxwMemoryPagingMergeFillLocked(
+            Adapter, Allocation, Offset, Size, FALSE, NULL);
+        if (!NT_SUCCESS(status))
+            return status;
     }
 
     /* G17: what the end-of-boot read finds, then the mark. */
@@ -4027,8 +4092,15 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                 }
             }
         }
-        /* Every source entry read once, before any destination entry is
-         * written (a copy within one table may overlap), then re-resolved. */
+        /* Every source entry and its DirectWb mark are staged before any
+         * destination entry is written (a copy within one table may overlap),
+         * then re-resolved. */
+        int staged_wb_any = 0;
+        if (source->TableLevel == 0u) {
+            staged_wb_any = agxw_direct_wb_marks_stage_copy(
+                &source->DirectWb, (uint32_t)first_source, (uint32_t)count,
+                Adapter->PagingStagingDirectWbMarks);
+        }
         for (index = 0u; index < (ULONG)count; index++)
             staged[index] = (uint64_t)((volatile LONG64 *)source->HardwareCpuAddress)[first_source + index];
         invalidated = AgxwTwinEntriesResolveLocked(
@@ -4070,6 +4142,15 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                     new_valid++;
                 }
                 to[index] = (LONG64)new_hw;
+                if (source->TableLevel == 0u) {
+                    agxw_direct_wb_marks_apply_staged_entry(
+                        &destination->DirectWb,
+                        (uint32_t)(first_destination + index),
+                        new_valid_entry ? 1 : 0,
+                        Adapter->PagingStagingDirectWbMarks,
+                        staged_wb_any,
+                        (uint32_t)index);
+                }
                 if (track_leaf_shadows) {
                     BOOLEAN frame_changed =
                         (old_valid != new_valid_entry) ||
@@ -4118,6 +4199,9 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                     else
                         AgxwG17RenderNoteFlushTlb(Adapter);
                 }
+            } else if (changed_valid == 0u && new_valid != 0u) {
+                AgxwFlushPublishedUserUatProcessLocked(
+                    Adapter, destination->OwnerProcess);
             }
             if (copy_deferred_shadows != NULL) {
                 if (!AgxwUsesAgx3Backend(Adapter) &&
@@ -4199,6 +4283,47 @@ static VOID AgxwPagingPersistEvidence(PAGXW_ADAPTER Adapter)
     Adapter->PagingEvidenceLastPersist = (LONG64)now;
     AgxwWritePagingEvidence(Adapter, (ULONG)(what | AGXW_PAGING_EVIDENCE_GROUPS),
                             flush != 0 ? TRUE : FALSE);
+}
+
+_Use_decl_annotations_
+VOID AgxwFlushPublishedUserUatProcessLocked(
+    PAGXW_ADAPTER Adapter,
+    HANDLE Process)
+{
+    uint32_t index;
+    BOOLEAN flushed_any = FALSE;
+
+    if (Adapter == NULL || AgxwUsesAgx3Backend(Adapter) ||
+        !Adapter->HardwarePrepared || !Adapter->FirmwareBooted ||
+        Adapter->UserUat.ops.tlbi_asid == NULL ||
+        InterlockedCompareExchange(&Adapter->TdrDmaQuiesced, 0, 0) != 0)
+        return;
+
+    KeMemoryBarrier();
+    for (index = 0u; index < AGXW_VM_MAX_USER_CONTEXTS; index++) {
+        const struct agxw_vm_slot *slot = &Adapter->VmTable.slots[index];
+        struct agxw_uat_context context;
+        uint32_t vm_id = index + 1u;
+
+        if (slot->state != AGXW_VM_SLOT_LIVE)
+            continue;
+        if (Process != NULL &&
+            slot->description.process_cookie !=
+                (uint64_t)(ULONG_PTR)Process)
+            continue;
+        RtlZeroMemory(&context, sizeof(context));
+        if (agxw_uat_backend_context_lookup(
+                &Adapter->UserUat, vm_id, &context) == AGXW_UAT_BACKEND_OK &&
+            context.state == AGXW_UAT_CONTEXT_PUBLISHED) {
+            Adapter->UserUat.ops.tlbi_asid(
+                Adapter->UserUat.ops.context, vm_id);
+            flushed_any = TRUE;
+        }
+    }
+    if (flushed_any &&
+        Adapter->Identity.gpu_generation == AGXW_T6000_GPU_GENERATION) {
+        AgxwUatInvalidateGlobalMappings();
+    }
 }
 
 static NTSTATUS AgxwFlushTlb(
@@ -4426,6 +4551,13 @@ UINT AgxwPagingClassifySystemContextLocked(
                        : AGXW_SET_ROOT_SYSTEM_CONTEXT_GLOBAL;
         }
     }
+    for (index = 0u; index < Adapter->PagingCtxRegOverflowCount; index++) {
+        if (Adapter->PagingCtxRegOverflow[index].Context == Context) {
+            return Adapter->PagingCtxRegOverflow[index].IsCompanion
+                       ? AGXW_SET_ROOT_SYSTEM_CONTEXT_COMPANION
+                       : AGXW_SET_ROOT_SYSTEM_CONTEXT_GLOBAL;
+        }
+    }
     return AGXW_SET_ROOT_SYSTEM_CONTEXT_UNKNOWN;
 }
 
@@ -4437,28 +4569,41 @@ static PAGXW_DEVICE AgxwPagingDeviceFromSystemContextLocked(
     PAGXW_ADAPTER Adapter, PVOID Context)
 {
     PAGXW_CONTEXT context = (PAGXW_CONTEXT)Context;
+    BOOLEAN found = FALSE;
+    BOOLEAN is_companion = FALSE;
     ULONG index;
 
     if (Adapter == NULL || Context == NULL)
         return NULL;
     for (index = 0u; index < Adapter->PagingCtxRegCount; index++) {
-        if (Adapter->PagingCtxReg[index].Context != Context)
-            continue;
-        if (!Adapter->PagingCtxReg[index].IsCompanion ||
-            context->Magic != AGXW_CONTEXT_MAGIC ||
-            context->Adapter != Adapter || !context->SystemContext ||
-            context->Device == NULL ||
-            context->Device->Magic != AGXW_DEVICE_MAGIC ||
-            context->Device->Adapter != Adapter ||
-            context->Device->SystemDevice ||
-            context->Device->KmdProcess == NULL ||
-            context->Device->VmId == 0u ||
-            context->Device->VmId >= AGXW_VM_CONTEXT_COUNT ||
-            Adapter->UserDevices[context->Device->VmId] != context->Device)
-            return NULL;
-        return context->Device;
+        if (Adapter->PagingCtxReg[index].Context == Context) {
+            found = TRUE;
+            is_companion = Adapter->PagingCtxReg[index].IsCompanion;
+            break;
+        }
     }
-    return NULL;
+    if (!found) {
+        for (index = 0u; index < Adapter->PagingCtxRegOverflowCount; index++) {
+            if (Adapter->PagingCtxRegOverflow[index].Context == Context) {
+                found = TRUE;
+                is_companion = Adapter->PagingCtxRegOverflow[index].IsCompanion;
+                break;
+            }
+        }
+    }
+    if (!found || !is_companion ||
+        context->Magic != AGXW_CONTEXT_MAGIC ||
+        context->Adapter != Adapter || !context->SystemContext ||
+        context->Device == NULL ||
+        context->Device->Magic != AGXW_DEVICE_MAGIC ||
+        context->Device->Adapter != Adapter ||
+        context->Device->SystemDevice ||
+        context->Device->KmdProcess == NULL ||
+        context->Device->VmId == 0u ||
+        context->Device->VmId >= AGXW_VM_CONTEXT_COUNT ||
+        Adapter->UserDevices[context->Device->VmId] != context->Device)
+        return NULL;
+    return context->Device;
 }
 
 /* DeviceLock owns the live SystemContext registry and device lifetime. Return
@@ -4478,22 +4623,33 @@ static HANDLE AgxwPagingProcessFromSystemContextLocked(
     PAGXW_ADAPTER Adapter, PVOID Context)
 {
     PAGXW_CONTEXT context = (PAGXW_CONTEXT)Context;
+    BOOLEAN found = FALSE;
     ULONG index;
 
     if (Adapter == NULL || Context == NULL)
         return NULL;
     for (index = 0u; index < Adapter->PagingCtxRegCount; index++) {
-        if (Adapter->PagingCtxReg[index].Context != Context)
-            continue;
-        if (context->Magic != AGXW_CONTEXT_MAGIC ||
-            context->Adapter != Adapter || !context->SystemContext ||
-            context->Device == NULL ||
-            context->Device->Magic != AGXW_DEVICE_MAGIC ||
-            context->Device->Adapter != Adapter)
-            return NULL;
-        return context->Device->KmdProcess;
+        if (Adapter->PagingCtxReg[index].Context == Context) {
+            found = TRUE;
+            break;
+        }
     }
-    return NULL;
+    if (!found) {
+        for (index = 0u; index < Adapter->PagingCtxRegOverflowCount; index++) {
+            if (Adapter->PagingCtxRegOverflow[index].Context == Context) {
+                found = TRUE;
+                break;
+            }
+        }
+    }
+    if (!found ||
+        context->Magic != AGXW_CONTEXT_MAGIC ||
+        context->Adapter != Adapter || !context->SystemContext ||
+        context->Device == NULL ||
+        context->Device->Magic != AGXW_DEVICE_MAGIC ||
+        context->Device->Adapter != Adapter)
+        return NULL;
+    return context->Device->KmdProcess;
 }
 
 _Use_decl_annotations_
@@ -4511,15 +4667,23 @@ VOID AgxwPagingRegisterSystemContextLocked(
             return;
         }
     }
+    for (index = 0u; index < Adapter->PagingCtxRegOverflowCount; index++) {
+        if (Adapter->PagingCtxRegOverflow[index].Context == Context) {
+            Adapter->PagingCtxRegOverflow[index].IsCompanion = IsCompanion;
+            return;
+        }
+    }
     if (Adapter->PagingCtxRegCount < AGXW_PAGING_CTX_REG_CAP) {
         Adapter->PagingCtxReg[Adapter->PagingCtxRegCount].Context = Context;
         Adapter->PagingCtxReg[Adapter->PagingCtxRegCount].IsCompanion =
             IsCompanion;
         Adapter->PagingCtxRegCount++;
+    } else if (Adapter->PagingCtxRegOverflowCount <
+               AGXW_PAGING_CTX_REG_OVERFLOW_CAP) {
+        ULONG slot = Adapter->PagingCtxRegOverflowCount++;
+        Adapter->PagingCtxRegOverflow[slot].Context = Context;
+        Adapter->PagingCtxRegOverflow[slot].IsCompanion = IsCompanion;
     }
-    /* Overflow (>AGXW_PAGING_CTX_REG_CAP live SystemContexts) leaves the newest
-     * unclassified; classify then returns UNKNOWN -> the aligned-start rule,
-     * the safe conservative default. */
 }
 
 _Use_decl_annotations_
@@ -4533,9 +4697,26 @@ VOID AgxwPagingUnregisterSystemContextLocked(
     }
     for (index = 0u; index < Adapter->PagingCtxRegCount; index++) {
         if (Adapter->PagingCtxReg[index].Context == Context) {
-            Adapter->PagingCtxReg[index] =
-                Adapter->PagingCtxReg[Adapter->PagingCtxRegCount - 1u];
-            Adapter->PagingCtxRegCount--;
+            if (Adapter->PagingCtxRegOverflowCount > 0u) {
+                ULONG last = --Adapter->PagingCtxRegOverflowCount;
+                Adapter->PagingCtxReg[index].Context =
+                    Adapter->PagingCtxRegOverflow[last].Context;
+                Adapter->PagingCtxReg[index].IsCompanion =
+                    Adapter->PagingCtxRegOverflow[last].IsCompanion;
+            } else {
+                Adapter->PagingCtxReg[index] =
+                    Adapter->PagingCtxReg[Adapter->PagingCtxRegCount - 1u];
+                Adapter->PagingCtxRegCount--;
+            }
+            return;
+        }
+    }
+    for (index = 0u; index < Adapter->PagingCtxRegOverflowCount; index++) {
+        if (Adapter->PagingCtxRegOverflow[index].Context == Context) {
+            Adapter->PagingCtxRegOverflow[index] =
+                Adapter->PagingCtxRegOverflow[
+                    Adapter->PagingCtxRegOverflowCount - 1u];
+            Adapter->PagingCtxRegOverflowCount--;
             return;
         }
     }

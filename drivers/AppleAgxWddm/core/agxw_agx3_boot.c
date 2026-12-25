@@ -1531,6 +1531,7 @@ static int drain_reports(struct agxw_g17_boot *b, int *recovery)
                     {
                         *recovery = 1;
                         b->trace.recovery_events++;
+                        b->recovery_log.reported = ld32(p, record + 12u);
                     }
                     else if (type == 1u && role == AGXW_G17_ROLE_GFX)
                     {
@@ -1570,6 +1571,37 @@ static int drain_reports(struct agxw_g17_boot *b, int *recovery)
         }
     }
     return 0;
+}
+
+/* The recovery record of the T8142 firmware (Linux fw.rs, HAL300 layouts), from
+ * the second status block of the private cluster. */
+#define RECOVERY_BASE 0x340u
+#define RECOVERY_RECORD 0x4aa0u     /* +0 slots walked, +8 slot, +0xc reason, +0x10 detail, +0x18 mask */
+#define RECOVERY_GENERATION 0x4ad0u
+#define RECOVERY_PHASE 0x4ae0u
+#define RECOVERY_IDLE 0u
+#define RECOVERY_HALTED 1u
+#define RECOVERY_HOST_DONE 2u
+#define RECOVERY_RESET_DONE 3u
+#define RECOVERY_HALT_US 100000u
+#define RECOVERY_RESET_US 1000000u
+#define RECOVERY_STEP_US 1000u
+
+/* The profiles that share this record and whose queues need nothing else after
+ * the reset. The M5 Pro/Max graphs also register host ports again, and T8140
+ * keeps the record elsewhere: both stay fatal until that is there. */
+static int recovery_profile(const struct agxw_g17_boot *b)
+{
+    switch (b->profile)
+    {
+    case AGXW_G17_PROFILE_26B123:
+    case AGXW_G17_PROFILE_26C62:
+    case AGXW_G17_PROFILE_J704_26B123:
+    case AGXW_G17_PROFILE_J704_26C62:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 /* One polling step shared by every post-graph wait: service, drain, crash. */
@@ -2082,6 +2114,83 @@ int agxw_g17_boot_m5_host_port_advance(struct agxw_g17_boot *b, uint8_t qid)
     return 0;
 }
 
+/* ---- What the host found at each halt ---- */
+
+#define SGX_CORE_PSTATE 0xe01000u /* readable with the GPU off: 0 in the low nibble */
+#define SGX_CORE_PSTATE_MASK 0xfu
+#define SGX_FAULT_INFO 0xd8c0u
+#define SGX_FAULT_ADDRESS 0xd8c8u
+
+struct agxw_g17_recovery_event *agxw_g17_boot_recovery_event(struct agxw_g17_boot *b)
+{
+    const uint32_t keep = AGXW_G17_RECOVERY_LOG_FIRST;
+    uint32_t n;
+    if (b == NULL || b->recovery_log.count == 0u)
+        return NULL;
+    n = b->recovery_log.count - 1u;
+    if (n >= AGXW_G17_RECOVERY_LOG_EVENTS)
+        n = keep + (n - keep) % (AGXW_G17_RECOVERY_LOG_EVENTS - keep);
+    return &b->recovery_log.events[n];
+}
+
+/* The fault registers answer while the GPU has power, which a halted one keeps
+ * and one with work in flight as well; its performance state says so. */
+static struct agxw_g17_recovery_event *recovery_event_add(struct agxw_g17_boot *b, uint32_t kind)
+{
+    struct agxw_g17_recovery_log *log = &b->recovery_log;
+    struct agxw_g17_recovery_event *e;
+
+    log->magic = AGXW_G17_RECOVERY_LOG_MAGIC;
+    log->version = AGXW_G17_RECOVERY_LOG_VERSION;
+    log->size = sizeof(*log);
+    log->count++;
+    e = agxw_g17_boot_recovery_event(b);
+    memset(e, 0, sizeof(*e));
+    e->ordinal = log->count;
+    e->kind = kind;
+    e->blamed = AGXW_G17_RECOVERY_UNKNOWN;
+    e->counter = ticks(b);
+    if (b->powered_off)
+        return e;
+    e->pstate = sgx_read(b, SGX_CORE_PSTATE);
+    if ((e->pstate & SGX_CORE_PSTATE_MASK) != 0u)
+    {
+        e->fault_info = hw_read64(b, AGXW_G17_WINDOW_SGX, SGX_FAULT_INFO);
+        e->fault_address = hw_read64(b, AGXW_G17_WINDOW_SGX, SGX_FAULT_ADDRESS);
+    }
+    return e;
+}
+
+void agxw_g17_boot_recovery_no_halt(struct agxw_g17_boot *b)
+{
+    if (b != NULL && agxw_g17_boot_recoverable(b))
+        (void)recovery_event_add(b, AGXW_G17_RECOVERY_EVENT_NO_HALT);
+}
+
+/* Each halt comes with one report, and either may be seen first. A report that
+ * trails the halt it belongs to is dropped; any other one is a new halt. */
+static void recovery_note(struct agxw_g17_boot *b, int reported)
+{
+    struct agxw_g17_recovery *r = &b->recovery;
+    if (r->report_owed != 0u &&
+        ld32(private_cpu(b), RECOVERY_BASE + RECOVERY_PHASE) == RECOVERY_HALTED && !r->answering)
+    {
+        r->report_owed = 0u; /* halted again: the late report never came */
+        r->pending = 1u;
+    }
+    if (!reported)
+        return;
+    if (r->report_owed != 0u)
+    {
+        struct agxw_g17_recovery_event *e = agxw_g17_boot_recovery_event(b);
+        r->report_owed = 0u;
+        if (e != NULL && e->kind == AGXW_G17_RECOVERY_EVENT_HALT)
+            e->blamed = b->recovery_log.reported;
+    }
+    else
+        r->pending = 1u;
+}
+
 int agxw_g17_boot_poll(struct agxw_g17_boot *b)
 {
     if (b != NULL && b->config.is_g15c != 0u)
@@ -2094,7 +2203,147 @@ int agxw_g17_boot_poll(struct agxw_g17_boot *b)
         return agxw_g16x_boot_poll(b);
     if (!usable(b))
         return AGXW_G17_BOOT_ERR_STATE;
-    return poll_step(b);
+    {
+        /* A type 4 report on a profile with a recovery record is not a failed
+         * boot: the firmware halted the GPU and waits for the host. It stays
+         * pending until agxw_g17_boot_recover answers it or the caller faults. */
+        int status, recovery;
+        if ((status = service(b)) != 0)
+            return status;
+        if ((status = drain_reports(b, &recovery)) != 0)
+            return status;
+        if (any_crashed(b))
+            return fail(b, AGXW_G17_BOOT_ERR_CRASHED, 0);
+        if (!recovery_profile(b))
+            return recovery ? fail(b, AGXW_G17_BOOT_ERR_REPORT, 0x4u) : AGXW_G17_BOOT_OK;
+        recovery_note(b, recovery);
+        return b->recovery.pending != 0u ? AGXW_G17_BOOT_ERR_REPORT : AGXW_G17_BOOT_OK;
+    }
+}
+
+int agxw_g17_boot_recoverable(const struct agxw_g17_boot *b)
+{
+    return usable(b) && !b->powered_off && recovery_profile(b);
+}
+
+int agxw_g17_boot_recovery_pending(const struct agxw_g17_boot *b)
+{
+    return b != NULL && b->recovery.pending != 0u;
+}
+
+/* Takes mailboxes and reports while the recovery phase keeps the value it has,
+ * for at most `budget_us`. `*phase` is the last value read. */
+static int recovery_wait(struct agxw_g17_boot *b, uint32_t keep, uint32_t budget_us,
+                         uint32_t *phase, uint32_t *elapsed_us)
+{
+    uint8_t *p = private_cpu(b) + RECOVERY_BASE;
+    const uint64_t start = ticks(b);
+    int status = 0, recovery;
+
+    for (uint64_t i = 0;; i++)
+    {
+        if ((status = service(b)) != 0 || (status = drain_reports(b, &recovery)) != 0)
+            break;
+        recovery_note(b, recovery);
+        if (any_crashed(b))
+        {
+            status = AGXW_G17_BOOT_ERR_CRASHED;
+            break;
+        }
+        *phase = ld32(p, RECOVERY_PHASE);
+        if (*phase != keep)
+            break;
+        if (wait_expired(b, start, budget_us, i, BACKSTOP(budget_us, RECOVERY_STEP_US)) != 0)
+        {
+            status = AGXW_G17_BOOT_ERR_TIMEOUT;
+            break;
+        }
+        b->ops.sleep_us(b->ops.context, RECOVERY_STEP_US);
+    }
+    *elapsed_us = wait_elapsed_us(b, start);
+    b->wait_polls = 0; /* these polls belong to no recorded wait class */
+    return status;
+}
+
+/* The firmware's handshake after it halted the GPU (Linux run_classic_recovery):
+ *   phase 1  halted; the record says why and the host publishes, per queue, the
+ *            last command to skip (`on_halted`)
+ *   phase 2  written by the host: go on
+ *   phase 3  the GPU is reset and every queue stands at its target
+ *   phase 0  written by the host: done
+ * Bounded to about a second: a caller inside a GPU timeout has two. */
+int agxw_g17_boot_recover(struct agxw_g17_boot *b, void (*on_halted)(void *ctx), void *ctx)
+{
+    struct agxw_g17_recovery *r;
+    struct agxw_g17_recovery_event *e = NULL;
+    uint8_t *p;
+    uint32_t phase = RECOVERY_IDLE;
+    int status;
+
+    if (b == NULL || !usable(b))
+        return AGXW_G17_BOOT_ERR_STATE;
+    if (!agxw_g17_boot_recoverable(b))
+        return AGXW_G17_BOOT_ERR_BUSY;
+    r = &b->recovery;
+    p = private_cpu(b) + RECOVERY_BASE;
+    r->answering = 1u;
+    status = recovery_wait(b, RECOVERY_IDLE, RECOVERY_HALT_US, &phase, &r->halt_us);
+    r->phase_first = r->phase_last = phase;
+    if (status == AGXW_G17_BOOT_ERR_TIMEOUT && r->pending == 0u)
+    {
+        r->answering = 0u;
+        return AGXW_G17_BOOT_ERR_BUSY; /* the GPU was never halted */
+    }
+    if (status == 0 && phase != RECOVERY_HALTED)
+        status = AGXW_G17_BOOT_ERR_REPORT;
+    if (status != 0)
+        goto out;
+
+    barrier(b); /* acquire: the record precedes the phase */
+    r->halts++;
+    r->report_owed = r->pending == 0u;
+    r->pending = 0u; /* a report from here on is a new halt */
+    r->last.slots_walked = ld32(p, RECOVERY_RECORD + 0x0u);
+    r->last.slot_word = ld32(p, RECOVERY_RECORD + 0x8u);
+    r->last.reason = ld32(p, RECOVERY_RECORD + 0xcu);
+    r->last.detail = ld64(p, RECOVERY_RECORD + 0x10u);
+    r->last.slot_mask = ld64(p, RECOVERY_RECORD + 0x18u);
+    if (r->halts == 1u)
+        r->first = r->last;
+    r->generation = ld64(p, RECOVERY_GENERATION);
+    e = recovery_event_add(b, AGXW_G17_RECOVERY_EVENT_HALT);
+    e->generation = r->generation;
+    e->halt = r->last;
+    e->halt_us = r->halt_us;
+    if (r->report_owed == 0u)
+        e->blamed = b->recovery_log.reported;
+    if (on_halted != NULL)
+        on_halted(ctx);
+    barrier(b); /* release: the targets precede the go-ahead */
+    st32(p, RECOVERY_PHASE, RECOVERY_HOST_DONE);
+    barrier(b);
+    status = recovery_wait(b, RECOVERY_HOST_DONE, RECOVERY_RESET_US, &phase, &r->reset_us);
+    r->phase_last = phase;
+    e->reset_us = r->reset_us;
+    if (status == 0 && phase != RECOVERY_RESET_DONE)
+        status = AGXW_G17_BOOT_ERR_REPORT;
+    if (status != 0)
+        goto out;
+    barrier(b);
+    st32(p, RECOVERY_PHASE, RECOVERY_IDLE);
+    barrier(b);
+    r->answering = 0u;
+    r->completed++;
+    r->last_error = 0;
+    return 0;
+out:
+    r->answering = 0u;
+    r->pending = 1u; /* still halted, as far as the host knows */
+    r->failed++;
+    r->last_error = status;
+    if (e != NULL)
+        e->status = status;
+    return status;
 }
 
 int agxw_g17_boot_reports_pending(struct agxw_g17_boot *b)
@@ -2142,6 +2391,8 @@ int agxw_g17_boot_reports_need_wake(struct agxw_g17_boot *b)
         return agxw_g16x_boot_reports_need_wake(b);
     if (!usable(b))
         return 0;
+    if (b->recovery.pending != 0u) /* its report is taken, its answer is owed */
+        return 1;
     p = private_cpu(b);
     if (p == NULL)
         return 0;
@@ -2797,6 +3048,8 @@ uint32_t agxw_g17_boot_power_lost(struct agxw_g17_boot *b)
 
     if (b == NULL)
         return AGXW_G17_POWER_KEPT;
+    if (b->suspended_off && !b->faulted)
+        return AGXW_G17_POWER_LOST_DOMAIN;
     if (b->config.is_g15c != 0u)
         return agxw_g15_boot_power_lost(b);
     if (b->config.is_g14_v27_2 != 0u ||

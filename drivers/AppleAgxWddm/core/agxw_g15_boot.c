@@ -399,7 +399,7 @@ static const struct agxw_g15_chip_spec g15_spec_t6030 = {
     .id_cnt_mask = 0x000fff00u,
     .pmgr_afr = PMGR_AFR,
     .pmgr_gfx = PMGR_GFX,
-    .fault_banks = 16u,
+    .fault_banks = 2u,
     .min_text_size = AGXW_G15C_TEXT_SIZE,
     .min_data_size = AGXW_G15C_DATA_SIZE,
     .root_magic = ROOT_MAGIC_G15S_26B123,
@@ -412,7 +412,7 @@ static const struct agxw_g15_chip_spec g15_spec_t6030 = {
     .globals_extra_off = 0x0e31u,
     .power_temp_ptr_off = 0x3b98u,
     .power_state_bound_off = 0u,
-    .main_core_slots = 0u,
+    .main_core_slots = 20u,
     .devctl_op_import_globals = DEVCTL_OP_IMPORT_GLOBALS,
     .devctl_op_nop = 0u,
     .dvfs_count = 9u,
@@ -1566,24 +1566,26 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             put32u(g, 0x99cu, 1500u);
             put32u(g, 0x9a0u, 1000u);
             /* Raise compute progress_check_interval_cl from 250 ms (500 ms 2-tick kill)
-             * to 1500 ms on G15C (3.0 s) and 3500 ms on G15S (7.0 s, 14-core GPU) so heavy
-             * outdoor Gen1 RT / multi-hundred-dispatch compute batches are not killed
-             * prematurely while genuine infinite loops still trigger Phase 1 in-place
-             * recovery well inside 16 s 0x9cc and 30 s COMPUTE_TIMEOUT_US. */
-            put32u(g, 0x9a4u, is_g15s ? 3500u : 1500u);
+             * to 1500 ms (3.0 s 2-tick kill) so heavy outdoor Gen1 RT / multi-dispatch
+             * compute batches are not killed prematurely while genuine infinite loops
+             * still trigger Phase 1 in-place recovery strictly inside 20 s handoff and
+             * 30 s COMPUTE_TIMEOUT_US. */
+            put32u(g, 0x9a4u, 1500u);
             /* Core / Fender idle-off timers (40 ms core-on, 2 ms fender; avoids 2 ms power-cycling
              * between frames while preserving the same 42 ms total idle window). */
             put32u(g, 0x9bcu, 40u);
             put32u(g, 0x9c0u, 2u);
             put32u(g, 0x9c4u, 5u);
-            /* Firmware DM2 (compute) & DM1/DM0 (fragment/tiler) progress-watchdog thresholds
-             * (~4 ms/tick, matching Linux 26B123 g16/fw/initdata.rs): 4000/4400 (~16.0s/~17.6s)
-             * so heavy 4.5s-9.2s first-3D-frame BVH/RT/FSR warmup passes complete without
-             * premature firmware kill while genuine hangs still trigger Phase 1 in-place
-             * recovery well inside COMPUTE_TIMEOUT_US (30s) and WDDM TdrDelay (60s). */
-            put32u(g, 0x9ccu, 4000u);
-            put32u(g, 0x9d0u, 4400u);
-            put32u(g, 0x9dcu, 4400u);
+            /* Firmware DM2 (compute) & DM1/DM0 (fragment/tiler) progress-watchdog thresholds:
+             * Keep G15C at 4000/4400/4400 for heavy 4.5s-9.2s BVH/RT/FSR warmup passes.
+             * On G15S (T6030), 4400 at 0x9d0/0x9dc exceeded both AGXW_G15_HANG_HANDOFF_MS (20s)
+             * and NEXT_RENDER_TIMEOUT_US (30s) on a silent TA hang, leaving FWDATA_PHASE==0
+             * so in-place recovery failed and AgxwG17rLose() powered off the GPU until reboot;
+             * use 1500/1600 (2x G14/Linux 750/800) and 150 at 0x9dc (3x macOS/G14/G16X/G17 50)
+             * so genuine G15S hangs enter Phase 1 in-place recovery before 20 s. */
+            put32u(g, 0x9ccu, is_g15s ? 1500u : 4000u);
+            put32u(g, 0x9d0u, is_g15s ? 1600u : 4400u);
+            put32u(g, 0x9dcu, is_g15s ? 150u : 4400u);
             /* +0xa05..+0x1215 left zeroed (G15C 4-cluster / G15S 2-cluster tables; NEVER write G16G +0xe0c!). */
             /* Unaligned soft-fault word (+0x1235 / +0x0e2d = 3) and companion policy word
              * (+0x1239 / +0x0e31 = 1), matching Linux g16/fw/initdata.rs:499,535. */
@@ -1641,8 +1643,14 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             }
             else
             {
-                put64u(m, 0x1040u, UINT64_C(0x0000000607002004));
-                put32u(m, 0x10dcu, G15C_DVFS_COUNT); /* 9 states */
+                /* T6030 G15S 2-cluster topology (chip->main_core_slots = 20,
+                 * power_up_topology = None): +0x1040 = 4, +0x10dc = main_core_slots. */
+                put64u(m, 0x1040u,
+                       chip->main_core_slots != 0u ? UINT64_C(4)
+                                                   : UINT64_C(0x0000000607002004));
+                put32u(m, 0x10dcu,
+                       chip->main_core_slots != 0u ? chip->main_core_slots
+                                                   : G15C_DVFS_COUNT);
             }
             put32u(m, 0x10e0u, G15C_TOP_STATE);  /* top_pstate = 8 */
 
@@ -1682,12 +1690,12 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             }
 
             /* Tail scalars (+0x2660..+0x2786); CRITICAL: +0x267c/+0x2684 MUST stay 0! */
-            put32u(m, 0x2660u, is_g15s ? 4u : 5u);
+            put32u(m, 0x2660u, 5u);
             put32u(m, 0x2664u, 6u);
             put32u(m, 0x2668u, 3u);
             put32u(m, 0x266cu, 7u);
             put32u(m, 0x2670u, 7u);
-            put32u(m, 0x268cu, is_g15s ? 1u : 40u);
+            put32u(m, 0x268cu, is_g15s ? (b->trace.total_cores != 0u ? b->trace.total_cores : 18u) : 40u);
             put32u(m, 0x26b8u, 1u);
             /* 26B123/26C62 G15C/G15S policy flags (shifted +4 on 27.3 for forced-idle timeout
              * at +0x2720). */
@@ -2746,6 +2754,8 @@ uint32_t agxw_g15_boot_power_lost(struct agxw_g17_boot *b)
 
     if (b == NULL || b->config.is_g15c == 0u)
         return AGXW_G17_POWER_KEPT;
+    if (b->suspended_off && !b->faulted)
+        return AGXW_G17_POWER_LOST_DOMAIN;
     if (!b->attempted || !b->running || b->faulted || b->powered_off)
         return AGXW_G17_POWER_KEPT;
     g = b->config.regions;

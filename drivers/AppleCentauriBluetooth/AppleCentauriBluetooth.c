@@ -662,6 +662,7 @@ NTSTATUS BtExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
     if (b->IoQueue) WdfIoQueueStopSynchronously(b->IoQueue);
     if (Target == WdfPowerDeviceD3 &&
         WdfDeviceGetSystemPowerAction(Device) != PowerActionHibernate &&
+        WdfDeviceGetSystemPowerAction(Device) != PowerActionShutdownOff &&
         b->Ready && !b->Bus.Faulted) {
         /* Warm S0ix: timers/queue paused cleanly while N1 stays live. */
         b->WarmSuspended = TRUE;

@@ -33,7 +33,9 @@ includes=(
     /I "$shim" /I "$wdf_include" /I "$acx_include"
     /I "$wdk_include/km/crt" /I "$wdk_include/km" /I "$wdk_include/shared"
     /I "$sdk_include/shared" /I "$sdk_include/ucrt"
-    /I "$driver" /I "$project_dir/common/dcp" /I "$project_dir/drivers/AppleDcp"
+    /I "$driver" /I "$project_dir/common/adt" /I "$project_dir/common/dcp"
+    /I "$project_dir/drivers/AppleDcp" /I "$project_dir/drivers/AppleRtkit"
+    /I "$project_dir/drivers/AppleSio"
 )
 flags=(
     --target=aarch64-pc-windows-msvc /nologo /c /O2 /W4 /WX /kernel /GS-
@@ -54,7 +56,13 @@ flags=(
 sources=(
     "$driver/AppleDpAdmacCore.c"
     "$driver/AppleDpAcx.c"
+    "$driver/AppleDpSio.c"
     "$driver/AppleDpAudio.c"
+    "$project_dir/drivers/AppleRtkit/AppleAscCore.c"
+    "$project_dir/drivers/AppleRtkit/AppleRtkitCore.c"
+    "$project_dir/drivers/AppleRtkit/AppleRtkitRuntimeCore.c"
+    "$project_dir/drivers/AppleSio/AppleSioCore.c"
+    "$project_dir/drivers/AppleSio/AppleSioDmaCore.c"
 )
 objects=()
 for source in $sources; do

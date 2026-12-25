@@ -388,6 +388,11 @@ int agxw_g17_compute_install_encode(const struct agxw_g17_compute_objects *objec
 /* counters(): graph POINTERS+0, +0x30, +0x40. installed(): the registration
  * and the graph control header/bitmap name an installed queue 12. */
 void agxw_g17_compute_counters(const uint8_t *graph, uint32_t out[3]);
+/* A GPU reset by the firmware. target(): written while the GPU is halted, queue
+ * 12 restarts behind everything published so far. rearm(): after the reset, the
+ * configuration sent with every dispatch registers the scheduler again. */
+void agxw_g17_compute_recovery_target(uint8_t *graph);
+void agxw_g17_compute_recovery_rearm(uint8_t *graph);
 int agxw_g17_compute_installed(const uint8_t *graph,
                                const struct agxw_g17_compute_registration *registration);
 

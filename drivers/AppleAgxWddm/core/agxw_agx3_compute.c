@@ -1110,6 +1110,16 @@ void agxw_g17_compute_counters(const uint8_t *graph, uint32_t out[3])
     out[2] = get32(graph, POINTERS + 0x40u);
 }
 
+void agxw_g17_compute_recovery_target(uint8_t *graph)
+{
+    put32(graph, POINTERS + AGXW_G17_POINTER_RECOVERY_TARGET, get32(graph, POINTERS + 0x40u));
+}
+
+void agxw_g17_compute_recovery_rearm(uint8_t *graph)
+{
+    put32(graph, CONFIG + 0x100u + AGXW_G17_CHANNEL_UPDATE_SCHEDULER, 1u);
+}
+
 int agxw_g17_compute_installed(const uint8_t *graph,
                                const struct agxw_g17_compute_registration *registration)
 {

@@ -5,7 +5,7 @@ Class       = MEDIA
 ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
 CatalogFile = AppleDpAudio.cat
-DriverVer   = 12/09/2026,0.1.0.1
+DriverVer   = 12/18/2026,0.2.0.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -22,6 +22,7 @@ AppleDpAudio.sys = 1,,
 
 [Standard.NTARM64.10.0...22000]
 %DeviceDesc% = AppleDpAudio_Install, ACPI\AURA8183
+%DeviceDesc% = AppleDpAudio_Install, ROOT\AURA8183
 
 [AppleDpAudio_Install.NT]
 CopyFiles = AppleDpAudio_CopyFiles

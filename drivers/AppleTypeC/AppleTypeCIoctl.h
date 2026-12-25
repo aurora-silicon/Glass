@@ -294,19 +294,19 @@ typedef struct _APPLE_TYPEC_DP_STATE_RESPONSE {
     uint32_t ActivePairs;     /* bitmask: bit0=pair0, bit1=pair1 */
     uint32_t MaxLanes;        /* 2 (USB3+DP) or 4 (DP-only) */
     uint32_t LinkRateMbps;    /* 0, 1620, 2700, 5400, 8100 */
-    uint32_t XbarState;       /* 2 (dcpext0) or 4 (dcpext1) */
+    uint32_t XbarState;       /* 0/2 (T6030) or 2/4 (T8142) */
     uint32_t XbarLinkUp;
     uint32_t RegPclkStatus;
     uint32_t RegAuxPwr;
     uint32_t RegAuxCtrl;
-    uint32_t HpdValid;        /* 1: HpdLevel is the live sink HPD from the port controller */
-    uint32_t HpdLevel;
-    uint32_t ConnGen;         /* changes whenever the DP connection was interrupted */
+    /* Extended v2 fields (optional; v1 callers pass 48-byte buffer) */
+    uint32_t HpdValid;        /* 1 = HpdLevel is the live HPD of the sink */
+    uint32_t HpdLevel;        /* 1 = HPD asserted, 0 = HPD low */
+    uint32_t ConnGen;         /* changes whenever the DP connection came, went or was interrupted */
+    uint32_t IsDp2Hdmi;       /* 1 = fixed built-in HDMI behind DP-to-HDMI PCON */
 } APPLE_TYPEC_DP_STATE_RESPONSE;
 
-/* Size of the response before HpdValid was added; still accepted from callers. */
-#define APPLE_TYPEC_DP_STATE_RESPONSE_V1_SIZE \
-    ((size_t)&((APPLE_TYPEC_DP_STATE_RESPONSE *)0)->HpdValid)
+#define APPLE_TYPEC_DP_STATE_RESPONSE_V1_SIZE 48u
 
 typedef struct _APPLE_TYPEC_DP_RATE_REQUEST {
     uint32_t PortIndex;

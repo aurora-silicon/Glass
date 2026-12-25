@@ -3975,10 +3975,32 @@ static ULONGLONG T8152FirstWindow(WDFCMRESLIST ResourcesTranslated)
 
 BOOLEAN AppleAopT8152DetectResources(WDFCMRESLIST ResourcesTranslated)
 {
-    ULONGLONG first = T8152FirstWindow(ResourcesTranslated);
+    ULONG count, i;
+    ULONG memCount = 0u;
+    ULONGLONG first = 0ULL;
 
-    return (first == NTASI_T8152_ASC_PHYS_BASE || first == NTASI_T8142_ASC_PHYS_BASE)
-               ? TRUE : FALSE;
+    if (ResourcesTranslated == NULL)
+        return FALSE;
+
+    count = WdfCmResourceListGetCount(ResourcesTranslated);
+    for (i = 0u; i < count; i++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR desc =
+            WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+        if (desc == NULL)
+            continue;
+        if (desc->Type == CmResourceTypeMemory || desc->Type == CmResourceTypeMemoryLarge) {
+            if (memCount == 0u)
+                (VOID)RtlCmDecodeMemIoResource(desc, &first);
+            memCount++;
+        }
+    }
+
+    if (first == NTASI_T8152_ASC_PHYS_BASE && memCount >= NTASI_T8152_RES_COUNT)
+        return TRUE;
+    /* Disambiguate 13-window T8142 from 4-window T8132 sharing 0x390600000ULL. */
+    if (first == NTASI_T8142_ASC_PHYS_BASE && memCount >= NTASI_T8142_RES_COUNT)
+        return TRUE;
+    return FALSE;
 }
 
 static VOID T8152SelectBoard(PNTASI_AOP_T8152_STATE State, NTASI_AOP_BOARD Board)

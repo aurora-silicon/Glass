@@ -233,7 +233,11 @@ enum agxw_g17_job_result {
     /* 0.19.20.0: a compute refused in the ENOTSUPP class (prior, profile,
      * stream length or words, session): Mesa drops the batch, the session
      * continues. Nothing written. */
-    AGXW_G17_JOB_ERR_UNSUPPORTED = -13
+    AGXW_G17_JOB_ERR_UNSUPPORTED = -13,
+    /* The firmware halted the GPU and waits for the host: nothing is faulted,
+     * everything in flight is kept. agxw_g17_job_recover() resets the GPU, or
+     * agxw_g17_job_fail_stop() gives the session up. */
+    AGXW_G17_JOB_ERR_HALTED = -14
 };
 
 /* User-VM placements, in this order in agxw_g17_job_trace.placements. */
@@ -567,6 +571,31 @@ struct agxw_g17_job_c26 {
 };
 _Static_assert(sizeof(struct agxw_g17_job_c26) == 0x58, "AgxwC26Locator layout");
 
+/* agxw_g17_job_recover(): counters since the job opened, and the last run. The
+ * generations [first, last] were ended by a GPU reset: they are retired, but
+ * their scheduler words never reach the state a finished job leaves. */
+struct agxw_g17_job_recovery {
+    uint32_t attempts;
+    uint32_t completed;
+    uint32_t failed;
+    uint32_t refused;
+    uint32_t repeats;        /* halted again before the queues stood at their targets */
+    int32_t last_status;
+    uint32_t ended_draws;
+    uint32_t ended_computes;
+    uint32_t settle_us;
+    uint32_t graphics_first, graphics_last;
+    uint32_t compute_first, compute_last;
+    uint32_t targets[3];     /* queues 10, 11, 12 */
+    uint32_t outer[3];       /* after the reset */
+    uint32_t inner[2][3];    /* after the reset */
+    uint32_t compute[3];     /* after the reset */
+    uint64_t list[2];        /* the job lists' first word after the reset */
+    uint64_t pool_submitted; /* shader pool stages counted at the halt */
+    uint64_t pool_completed[2]; /* finished ones, at the halt and after the reset */
+    uint64_t targets_cleared;   /* target slots whose render a reset ended */
+};
+
 struct agxw_g17_job {
     struct agxw_g17_job_ops ops;
     struct agxw_g17_boot *boot;
@@ -744,6 +773,8 @@ struct agxw_g17_job {
     uint32_t next_render_flags;
     uint64_t early_tiling_no_barrier;
     uint64_t early_tiling_slot_barrier;
+    struct agxw_g17_job_recovery recovery;
+    uint32_t graphics_rearm; /* a reset ended the last draws: the next one registers its queues again */
 };
 
 enum agxw_g17_job_phase {
@@ -1049,8 +1080,19 @@ int agxw_g17_job_submit_compute_ex(struct agxw_g17_job *job, const void *payload
  * publishes a split generation's fragment record once its TA retired, and
  * reports retirement (*tag) or a failure (faulted, terminal). A compute: the
  * install (1 s) then the dispatch (10 s), each from its doorbell; a timeout
- * or a firmware error faults (device lost). */
+ * or a firmware error faults (device lost). AGXW_G17_JOB_ERR_HALTED does not:
+ * a generation that finished before the halt still retires first. */
 int agxw_g17_job_service(struct agxw_g17_job *job, uint64_t *tag);
+/* The firmware stopped the GPU (AGXW_G17_JOB_ERR_HALTED, or a halt seen with
+ * nothing in flight): lets it reset the GPU and ends everything in flight. The
+ * session goes on with the next generation. May sleep.
+ *   0                       reset; nothing is in flight any more
+ *   AGXW_G17_JOB_ERR_BUSY   the GPU is not halted, or this firmware has no such
+ *                           handshake: nothing touched
+ *   other                   not recovered: agxw_g17_job_fail_stop() */
+int agxw_g17_job_recover(struct agxw_g17_job *job);
+/* Gives the session up: faults it, ends what is in flight with `status`. */
+void agxw_g17_job_fail_stop(struct agxw_g17_job *job, int status);
 /* Lockless read-only split-TA readiness peek for completion-thread fast polling:
  * inspects only immutable job/boot rings (outer pointers and TA end timestamp). */
 int agxw_g17_job_ta_split_ready_at(const struct agxw_g17_job *job, uint32_t expected_outer_head);

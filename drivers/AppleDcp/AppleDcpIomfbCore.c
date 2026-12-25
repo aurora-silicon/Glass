@@ -783,6 +783,27 @@ int asi_dcp_iomfb_client_set_digital_out_mode(
                : ASI_DCP_IOMFB_ERR_CALL;
 }
 
+int asi_dcp_iomfb_client_set_power_state(struct asi_dcp_iomfb_client *client,
+                                         bool on, uint32_t *firmware_result)
+{
+    /* {u64 state; u8 bool; u8 int_null; u8 pad[2]} -> {u32; u32 ret}
+     * (Asahi struct dcp_set_power_state_req/_resp). */
+    uint8_t request[12] = {on ? 1u : 0u};
+    uint8_t response[8];
+    int status;
+
+    if (client == NULL || firmware_result == NULL || client->ops.call == NULL)
+        return ASI_DCP_IOMFB_ERR_ARGUMENT;
+    status = iomfb_call(client, ASI_DCP_IOMFB_SET_POWER_STATE, request,
+                        sizeof(request), sizeof(response), response,
+                        sizeof(response));
+    if (status != ASI_DCP_IOMFB_OK)
+        return status;
+    return rd_u32(response, sizeof(response), 4u, firmware_result)
+               ? ASI_DCP_IOMFB_OK
+               : ASI_DCP_IOMFB_ERR_CALL;
+}
+
 /* ---- D120 boot_1: the nested boot chain ----
  *
  * Asahi issues these strictly in order from boot_1 through boot_done

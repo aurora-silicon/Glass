@@ -644,7 +644,8 @@ static int install_graphics_queues(struct agxw_g17_job *job, struct agxw_g18_job
         st32(js->gfx_graph.cpu, QG_PTR_0 + 0x40u, target);
         st32(js->gfx_graph.cpu, QG_PTR_1 + 0x40u, target);
         barrier(job);
-        if (agxw_g18_boot_publish_cl2_records(job->boot, outer, 2u, NULL) != 0)
+        if (agxw_g18_boot_publish_cl2_records(
+                job->boot, (const uint8_t(*)[24])outer, 2u, NULL) != 0)
             return AGXW_G17_JOB_ERR_FIRMWARE;
 
         start = job->boot->ops.counter ? job->boot->ops.counter(job->boot->ops.context) : 0u;
@@ -1043,7 +1044,8 @@ static int ensure_compute_ready(struct agxw_g17_job *job, struct agxw_g18_job_st
         barrier(job);
         st32(js->cmp_graph.cpu, 0x140u, target);
         barrier(job);
-        if (agxw_g18_boot_publish_cl2_records(job->boot, outer, 1u, NULL) != 0)
+        if (agxw_g18_boot_publish_cl2_records(
+                job->boot, (const uint8_t(*)[24])outer, 1u, NULL) != 0)
             return AGXW_G17_JOB_ERR_FIRMWARE;
 
         for (uint32_t poll = 0u;; poll++) {
@@ -1501,7 +1503,8 @@ int agxw_g18_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     st32(js->gfx_graph.cpu, QG_PTR_1 + 0x40u, after_inner);
     st32(js->gfx_graph.cpu, QG_PTR_0 + 0x40u, after_inner);
     barrier(job);
-    if (agxw_g18_boot_publish_cl2_records(job->boot, outer, 2u, NULL) != 0)
+    if (agxw_g18_boot_publish_cl2_records(
+            job->boot, (const uint8_t(*)[24])outer, 2u, NULL) != 0)
         return AGXW_G17_JOB_ERR_FIRMWARE;
 
     js->gfx_generation = gen;
@@ -1674,7 +1677,8 @@ int agxw_g18_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
     barrier(job);
     st32(js->cmp_graph.cpu, 0x140u, after_inner);
     barrier(job);
-    if (agxw_g18_boot_publish_cl2_records(job->boot, outer, 1u, NULL) != 0)
+    if (agxw_g18_boot_publish_cl2_records(
+            job->boot, (const uint8_t(*)[24])outer, 1u, NULL) != 0)
         return AGXW_G17_JOB_ERR_FIRMWARE;
 
     js->cmp_generation = gen;

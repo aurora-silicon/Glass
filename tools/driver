@@ -37,7 +37,6 @@ DRIVERS = {
     "cpufreq-pep": "AppleCpuFreqPep",
     "dapf": "AppleDapf",
     "dart": "AppleDart",
-    "dcp": "AppleDcp",
     "display": "AppleDisplay",
     "display-ext": "AppleDisplayExt",
     "display-ext-idd": "AppleDisplayExtIdd",
@@ -135,6 +134,7 @@ VERIFY = {
 
 TEST = {
     "bcm-wireless": "test-apple-bcm-wireless-core.sh",
+    "dcp": "test-apple-dcp-cores.sh",
     "centauri-wireless": "../../../tests/e2e/centauri-build.py",
     "centauri-platform": "../../../tests/e2e/centauri-platform.py",
 }

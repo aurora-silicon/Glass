@@ -306,24 +306,42 @@ static const struct asi_dcp_board_config *J813MatchResources(
                : NULL;
 }
 
-/* J813 and J815 have identical display resources. Before POST ownership
- * the shared DART mapping can span more than one frame, and the panel
- * dimensions are unavailable. Mu's SmbiosInfoDxe publishes the first ADT
- * root compatible string as the SMBIOS Type 2 product. Only an exact match
- * can override the length heuristic on this path. */
-static BOOLEAN DirectFirmwareReportsJ813(VOID)
+/* Shared-window board families (T8142: J813/J815; T8132: J713/J715/J604;
+ * T6040/T6041: J614s/J616s/J614c/J616c) have identical display MMIO windows.
+ * Mu's SmbiosInfoDxe publishes the first ADT root compatible string as the
+ * SMBIOS Type 2 BaseBoardProduct. Resolve exact matches within the detected
+ * window family before falling back to the framebuffer-length heuristic. */
+static const struct asi_dcp_board_config *DirectFirmwareLookupBoard(
+    _In_ const struct asi_dcp_board_config *Detected)
 {
-    static const WCHAR Compatible[] = L"J813AP";
+    static const struct {
+        const WCHAR *Product;
+        ULONG Bytes;
+        const struct asi_dcp_board_config *Board;
+    } kBoardMap[] = {
+        { L"J813AP",  sizeof(L"J813AP"),  &asi_dcp_board_j813  },
+        { L"J815AP",  sizeof(L"J815AP"),  &asi_dcp_board_j815  },
+        { L"J713AP",  sizeof(L"J713AP"),  &asi_dcp_board_j713  },
+        { L"J715AP",  sizeof(L"J715AP"),  &asi_dcp_board_j715  },
+        { L"J604AP",  sizeof(L"J604AP"),  &asi_dcp_board_j604  },
+        { L"J614sAP", sizeof(L"J614sAP"), &asi_dcp_board_j614s },
+        { L"J616sAP", sizeof(L"J616sAP"), &asi_dcp_board_j616s },
+        { L"J614cAP", sizeof(L"J614cAP"), &asi_dcp_board_j614c },
+        { L"J616cAP", sizeof(L"J616cAP"), &asi_dcp_board_j616c },
+    };
     UNICODE_STRING Path;
     UNICODE_STRING Name;
     union {
         KEY_VALUE_PARTIAL_INFORMATION Info;
-        UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(Compatible)];
+        UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 64];
     } Value;
     OBJECT_ATTRIBUTES Attributes;
     HANDLE Key;
     ULONG Bytes;
     NTSTATUS Status;
+
+    if (Detected == NULL)
+        return NULL;
 
     RtlInitUnicodeString(&Path,
                          L"\\Registry\\Machine\\HARDWARE\\DESCRIPTION\\System\\BIOS");
@@ -333,22 +351,29 @@ static BOOLEAN DirectFirmwareReportsJ813(VOID)
                                NULL, NULL);
     Status = ZwOpenKey(&Key, KEY_QUERY_VALUE, &Attributes);
     if (!NT_SUCCESS(Status))
-        return FALSE;
+        return NULL;
 
     Status = ZwQueryValueKey(Key, &Name, KeyValuePartialInformation,
                              &Value, sizeof(Value), &Bytes);
     ZwClose(Key);
-    return NT_SUCCESS(Status) && Bytes <= sizeof(Value) &&
-           Bytes >= FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) +
-                        sizeof(Compatible) &&
-           Value.Info.Type == REG_SZ &&
-           Value.Info.DataLength == sizeof(Compatible) &&
-           RtlCompareMemory(Value.Info.Data, Compatible, sizeof(Compatible)) ==
-               sizeof(Compatible);
+    if (!NT_SUCCESS(Status) || Bytes > sizeof(Value) ||
+        Value.Info.Type != REG_SZ)
+        return NULL;
+
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kBoardMap); i++) {
+        if (Value.Info.DataLength == kBoardMap[i].Bytes &&
+            RtlCompareMemory(Value.Info.Data, kBoardMap[i].Product,
+                             kBoardMap[i].Bytes) == kBoardMap[i].Bytes &&
+            kBoardMap[i].Board->windows[ASI_DIRECT_DISP_0].start ==
+                Detected->windows[ASI_DIRECT_DISP_0].start) {
+            return kBoardMap[i].Board;
+        }
+    }
+    return NULL;
 }
 
-/* Map the windows read-only, collect, unmap. *Board may be refined from the
- * framebuffer length (J815 against J813). */
+/* Map the windows read-only, collect, unmap. *Board may be refined from
+ * SMBIOS BaseBoardProduct or framebuffer length. */
 static VOID J813ProbeCollect(_Inout_ const struct asi_dcp_board_config **BoardInOut,
                              _Inout_ struct asi_direct_probe_result *Result)
 {
@@ -383,14 +408,15 @@ static VOID J813ProbeCollect(_Inout_ const struct asi_dcp_board_config **BoardIn
         Io.unmap_table = J813UnmapTable;
         Io.os_ram_overlaps = J813OsRamOverlaps;
         (VOID)asi_direct_probe_collect_ex(Board, &Io, Result);
-        if (Result->fb_status == ASI_DIRECT_OK) {
-            const struct asi_dcp_board_config *Candidate =
-                asi_dcp_board_refine_from_fb_length(Board, Result->fb_length);
+        {
+            const struct asi_dcp_board_config *Exact =
+                DirectFirmwareLookupBoard(Board);
 
-            if (Board != &asi_dcp_board_j813 ||
-                Candidate != &asi_dcp_board_j815 ||
-                !DirectFirmwareReportsJ813()) {
-                Board = Candidate;
+            if (Exact != NULL) {
+                Board = Exact;
+            } else if (Result->fb_status == ASI_DIRECT_OK) {
+                Board = asi_dcp_board_refine_from_fb_length(Board,
+                                                            Result->fb_length);
             }
         }
     }

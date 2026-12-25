@@ -6,7 +6,8 @@
  * Firmware 14.7+ / 27.x external DCP AV Audio endpoint (0x29,
  * dcpav-audio-interface-epic) protocol codec and OSSerialize element parser.
  *
- * Matches Aurora Silicon Linux drivers/gpu/drm/apple/{av.c,audio.c,parser.c}:
+ * Matches Linux drivers/gpu/drm/apple/{av.c,audio.c,parser.c}
+ * (all SPDX: GPL-2.0-only OR MIT):
  *   - Endpoint 0x29 (AV_ENDPOINT on T8142 dcpext0/1)
  *   - Group 0: open=4 (32B), close=5 (16B), prepare=6 (64B), start_link=7 (64B),
  *              stop_link=10 (64B), unprepare=11 (64B)

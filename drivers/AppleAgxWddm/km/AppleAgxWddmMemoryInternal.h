@@ -391,6 +391,15 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
     const UCHAR *SnapSrc;
     SIZE_T SnapPieceFrom;
     BOOLEAN SnapSwizzleRb;
+    BOOLEAN SnapBltActive;
+    PUCHAR SnapBltDst;
+    const UCHAR *SnapBltSrc;
+    SIZE_T SnapBltDstPitch;
+    SIZE_T SnapBltSrcPitch;
+    SIZE_T SnapBltPixels;
+    BOOLEAN SnapBltSwapRb;
+    BOOLEAN SnapBltForceOpaque;
+    BOOLEAN SnapBltCleanDstPoc;
     SIZE_T SnapSliceFrom[AGXW_SNAP_HELPER_THREADS];
     SIZE_T SnapSliceTo[AGXW_SNAP_HELPER_THREADS];
 #endif
@@ -508,6 +517,12 @@ BOOLEAN AgxwAllocationValid(const AGXW_ALLOCATION *Allocation,
                                     const PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwAllocationOwnsCanonicalBacking(
     const AGXW_ALLOCATION *Allocation);
+BOOLEAN AgxwAllocationShadowGpuAuthoritative(
+    PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
+    const struct ntasi_agx_bo_shadow_page *Page);
+BOOLEAN AgxwAllocationShadowCanPublishLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
+    PAGXW_ALLOCATION_FALLBACK_RECORD Record);
 VOID AgxwMemoryLock(PAGXW_ADAPTER Adapter);
 VOID AgxwMemoryUnlock(PAGXW_ADAPTER Adapter);
 AGXW_ALLOCATION *AgxwAllocationFromDriverHandle(
@@ -532,6 +547,30 @@ VOID AgxwStandardSnapshotCopyRange(
     SIZE_T slice_from,
     SIZE_T slice_to,
     BOOLEAN swizzle_rb);
+#if defined(__clang__) && defined(_M_ARM64) && defined(_KERNEL_MODE)
+#define AGXW_USER_BLT_NO_SIMD __attribute__((target("no-fp-armv8,no-neon")))
+#else
+#define AGXW_USER_BLT_NO_SIMD
+#endif
+AGXW_USER_BLT_NO_SIMD
+VOID AgxwUserBltCopyRow(
+    PUCHAR Dst,
+    const UCHAR *Src,
+    SIZE_T Pixels,
+    BOOLEAN SwapRb,
+    BOOLEAN ForceOpaque);
+AGXW_USER_BLT_NO_SIMD
+VOID AgxwUserBltCopyBand(
+    PUCHAR Dst,
+    SIZE_T DstPitch,
+    const UCHAR *Src,
+    SIZE_T SrcPitch,
+    SIZE_T Pixels,
+    SIZE_T RowFrom,
+    SIZE_T RowTo,
+    BOOLEAN SwapRb,
+    BOOLEAN ForceOpaque,
+    BOOLEAN CleanDstPoc);
 NTSTATUS AgxwStandardSnapshotsReserve(PAGXW_ADAPTER Adapter, ULONG Pages);
 BOOLEAN AgxwG17PrimaryPlanValid(const struct agxw_allocation_plan *Plan);
 BOOLEAN AgxwG17StandardPrimaryPlanValid(const struct agxw_allocation_plan *Plan);
@@ -657,6 +696,9 @@ static __forceinline BOOLEAN AgxwAllocationShadowSourceLiveLocked(
 NTSTATUS AgxwMemoryCopyShadowBytesToSourcePageLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     SIZE_T PageIndex);
+NTSTATUS AgxwMemoryCopyShadowRunToSourceLocked(
+    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
+    SIZE_T FirstPage, SIZE_T PageCount);
 NTSTATUS AgxwMemoryCopyShadowToSourcePageLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     SIZE_T PageIndex);

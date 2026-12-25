@@ -614,7 +614,8 @@ NTSTATUS BusD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
     if(Target==WdfPowerDeviceD3Final) {
         b->Closing=TRUE;
     } else if(b->ResourcesHeld && !b->Closing && b->Provider.OwnerHeld && b->Provider.Core.phase==CEN_READY) {
-        if(WdfDeviceGetSystemPowerAction(Device)==PowerActionHibernate) {
+        if(WdfDeviceGetSystemPowerAction(Device)==PowerActionHibernate ||
+           WdfDeviceGetSystemPowerAction(Device)==PowerActionShutdownOff) {
             WdfWaitLockAcquire(b->Lock,NULL);
             status=Quiet(b,-1)?STATUS_DEVICE_HARDWARE_ERROR:STATUS_SUCCESS;
             WdfWaitLockRelease(b->Lock);

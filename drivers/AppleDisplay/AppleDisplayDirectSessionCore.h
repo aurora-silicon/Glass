@@ -263,6 +263,9 @@ struct asi_direct_stream_context {
      * (set by map_scanout around each handoff call; never a whole stream). */
     uint64_t range_first, range_last;
     uint8_t range_pending;
+    /* The display domains are off: the invalidate is owed, not sent. Set by
+     * asi_direct_external_unmap around its handoff call only. */
+    uint8_t range_dark;
 };
 
 /* Item 78: the post-start timeline (the coordinator's ask after boot 109):
@@ -459,6 +462,12 @@ struct asi_direct_session {
     uint32_t afk_rx_type[ASI_DIRECT_RING_RECORDS];
     /* Range build (R1-R10, D1-D5). */
     uint32_t live_slots;        /* arena L1 slots a swap has named */
+    /* Arena L1 slots whose page tables changed while the display domains were
+     * off. Their invalidates run at the next power-up, before the firmware
+     * or the pipe can use the DART. */
+    uint32_t dark_slots;
+    uint32_t dark_unmaps;
+    uint32_t dark_flushes;
     uint32_t range_invalidates;
     uint32_t range_refused;
     uint32_t range_last_start;  /* TLB_START/END as written */
@@ -533,6 +542,27 @@ int asi_direct_session_blank(struct asi_direct_session *session,
  * dcp_s2r_display_on). Requires ops.s2r_power_down / ops.s2r_power_up. */
 int asi_direct_session_s2r_suspend(struct asi_direct_session *session);
 int asi_direct_session_s2r_resume(struct asi_direct_session *session);
+
+/*
+ * May the D0 check read the display DARTs? ps_sys, ps_fe and ps_cpu are the
+ * PMGR power words of the three display domains. A domain that manages itself
+ * (AUTO_ENABLE with target f) reads an actual state of 0 whenever its load
+ * idles: DISP_CPU does so while the DCP waits for a message, which is how the
+ * boot chain leaves it. Such a domain is on. Linux takes the same words for
+ * "powered" before it restarts the DCP after hibernation.
+ *   ON      all three are on: go on to the roots.
+ *   S2R     all three read as s2r_power_down leaves them, and the session
+ *           remembers doing that: still ours, s2r_resume brings them back.
+ *   REFUSE  anything else: do not touch the DARTs.
+ */
+enum {
+    ASI_DIRECT_RESUME_POWER_ON = 0,
+    ASI_DIRECT_RESUME_POWER_S2R = 1,
+    ASI_DIRECT_RESUME_POWER_REFUSE = 2,
+};
+int asi_direct_session_resume_power(const struct asi_direct_session *session,
+                                    uint32_t ps_sys, uint32_t ps_fe,
+                                    uint32_t ps_cpu);
 
 /* Hibernation (S4) resume, F16. iBoot cold-booted DCP and rebuilt the DART
  * roots; Windows RAM, with our leaf tables and buffers, came back as it was.

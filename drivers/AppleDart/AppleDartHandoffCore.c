@@ -6,7 +6,7 @@
 static int used_get(const struct ntasi_dart_handoff_runtime *runtime,
                     size_t page)
 {
-    return (runtime->used[page / 8u] >> (page % 8u)) & 1u;
+    return (int)(((unsigned)runtime->used[page / 8u] >> (page % 8u)) & 1u);
 }
 
 static void used_set(struct ntasi_dart_handoff_runtime *runtime, size_t page,

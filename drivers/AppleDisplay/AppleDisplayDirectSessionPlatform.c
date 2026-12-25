@@ -1145,6 +1145,16 @@ static uint64_t J813sNowTicks24Mhz(void *Opaque)
 #define J813S_T6031_PMGR_PWRGATE_PA  UINT64_C(0x292290000)
 #define J813S_T6031_PMGR_PWRGATE_LEN 0x4000u
 
+#define J813S_T8132_PMGR_PS_PA       UINT64_C(0x380700000)
+#define J813S_T8132_PMGR_PS_LEN      0x14000u
+#define J813S_T8132_PMGR_PWRGATE_PA  UINT64_C(0x380724000)
+#define J813S_T8132_PMGR_PWRGATE_LEN 0x2000u
+
+#define J813S_T6040_PMGR_PS_PA       UINT64_C(0x502280000)
+#define J813S_T6040_PMGR_PS_LEN      0x14000u
+#define J813S_T6040_PMGR_PWRGATE_PA  UINT64_C(0x5022a0000)
+#define J813S_T6040_PMGR_PWRGATE_LEN 0x4000u
+
 #define J813S_ASC_CPU_CONTROL        0x44u
 #define J813S_ASC_CPU_STATUS         0x48u
 #define J813S_ASC_CPU_STATUS_IDLE    (1u << 0)
@@ -1215,12 +1225,13 @@ static VOID J813sWriteS2rTelemetry(const struct asi_direct_session *Session,
                                    const J813S_CONTEXT *C)
 {
     HANDLE Key = NULL;
-    static const PCWSTR Names[10] = {
+    static const PCWSTR Names[] = {
         L"DcpS2rSuspends", L"DcpS2rResumes", L"DcpS2rLastStep",
         L"DcpS2rLastStatus", L"DcpS2rCpuPsOff", L"DcpS2rCpuPsOn",
         L"DcpS2rDiag1", L"DcpS2rDiag2", L"DcpS2rDiag3", L"DcpS2rDiag4",
+        L"DcpDarkUnmaps", L"DcpDarkFlushes", L"DcpDarkSlots",
     };
-    ULONG Vals[10];
+    ULONG Vals[RTL_NUMBER_OF(Names)];
     ULONG LastCbTag = 0;
     ULONG LastDeclTag = 0;
 
@@ -1250,10 +1261,13 @@ static VOID J813sWriteS2rTelemetry(const struct asi_direct_session *Session,
               (ULONG)(Session->dcpep.callbacks_declined & 0xffffu);
     Vals[8] = LastCbTag;
     Vals[9] = LastDeclTag;
+    Vals[10] = Session->dark_unmaps;
+    Vals[11] = Session->dark_flushes;
+    Vals[12] = Session->dark_slots;
 
     if (!NT_SUCCESS(J813sOpenParamsKey(KEY_SET_VALUE, &Key)))
         return;
-    for (ULONG i = 0; i < 10u; i++) {
+    for (ULONG i = 0; i < RTL_NUMBER_OF(Names); i++) {
         UNICODE_STRING Name;
         RtlInitUnicodeString(&Name, Names[i]);
         (VOID)ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Vals[i], sizeof(ULONG));
@@ -1460,8 +1474,10 @@ static int J813sS2rPowerDown(void *Opaque)
     if ((Val & (1u << 28)) != 0u)
         WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu),
                              Val & ~((1u << 28) | 0x300u));
-    WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_ff), 3u);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_mem), 0u);
+    if (L->ret_ff != 0u)
+        WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_ff), 3u);
+    if (L->ret_mem != 0u)
+        WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_mem), 0u);
     J813sPsLower(C->S2rPs, L->disp_cpu);
     if (L->fe_first == 0u)
         J813sPsLower(C->S2rPs, L->disp_fe);
@@ -1512,8 +1528,10 @@ static int J813sS2rPowerUp(void *Opaque)
     Val = READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu)) &
           ~(0x30fu | (1u << 28));
     WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu), Val | 0xfu);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_ff), 0u);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_mem), 1u);
+    if (L->ret_ff != 0u)
+        WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_ff), 0u);
+    if (L->ret_mem != 0u)
+        WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_mem), 1u);
     WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu),
                          Val | 0xfu | (1u << 28));
     KeMemoryBarrier();
@@ -1858,6 +1876,8 @@ typedef struct _DIRECT_SESSION_RUN {
     uint32_t ResumesCold;
     int32_t ResumeLastState;    /* J813S_RESUME_* */
     int32_t ResumeLastStatus;
+    /* Power words the last D0 check read: disp_sys, disp_fe, disp_cpu. */
+    uint32_t ResumePs[3];
     /* Item 75: this start's probe (the sid-23 runs), and the crash. */
     struct asi_direct_probe_result *Probe;
     volatile LONG CrashPending;
@@ -2850,6 +2870,36 @@ static PDIRECT_SESSION_RUN J813sOpen(PDEVICE_OBJECT Pdo,
             C->S2rPwrgateLen = J813S_T6031_PMGR_PWRGATE_LEN;
             C->S2rPs = J813sMap(J813S_T6031_PMGR_PS_PA, C->S2rPsLen, TRUE);
             C->S2rPwrgate = J813sMap(J813S_T6031_PMGR_PWRGATE_PA,
+                                     C->S2rPwrgateLen, TRUE);
+            C->S2rPsWrDis = NULL;
+            if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
+                C->S2rEnabled = TRUE;
+        } else if ((Board == &asi_dcp_board_j713 ||
+                    Board == &asi_dcp_board_j715 ||
+                    Board == &asi_dcp_board_j604) &&
+                   J813sReadS2rEnableFlag()) {
+            C->S2rLayout = &asi_dcp_s2r_layout_t8132;
+            C->S2rPsLen = J813S_T8132_PMGR_PS_LEN;
+            C->S2rPwrgateLen = J813S_T8132_PMGR_PWRGATE_LEN;
+            C->S2rPs = J813sMap(J813S_T8132_PMGR_PS_PA, C->S2rPsLen, TRUE);
+            C->S2rPwrgate = J813sMap(J813S_T8132_PMGR_PWRGATE_PA,
+                                     C->S2rPwrgateLen, TRUE);
+            C->S2rPsWrDis = NULL;
+            if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
+                C->S2rEnabled = TRUE;
+        } else if ((Board == &asi_dcp_board_j614s ||
+                    Board == &asi_dcp_board_j616s ||
+                    Board == &asi_dcp_board_j614c ||
+                    Board == &asi_dcp_board_j616c) &&
+                   J813sReadS2rEnableFlag()) {
+            C->S2rLayout = (Board == &asi_dcp_board_j614c ||
+                            Board == &asi_dcp_board_j616c)
+                               ? &asi_dcp_s2r_layout_t6041
+                               : &asi_dcp_s2r_layout_t6040;
+            C->S2rPsLen = J813S_T6040_PMGR_PS_LEN;
+            C->S2rPwrgateLen = J813S_T6040_PMGR_PWRGATE_LEN;
+            C->S2rPs = J813sMap(J813S_T6040_PMGR_PS_PA, C->S2rPsLen, TRUE);
+            C->S2rPwrgate = J813sMap(J813S_T6040_PMGR_PWRGATE_PA,
                                      C->S2rPwrgateLen, TRUE);
             C->S2rPsWrDis = NULL;
             if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
@@ -4337,7 +4387,8 @@ static VOID J813sStopTail(PDIRECT_SESSION_RUN Run)
 #define J813S_RESUME_COLD          1  /* iBoot cold-booted DCP: restarted */
 #define J813S_RESUME_MIXED         2  /* not ours to decide: stopped */
 #define J813S_RESUME_S2R_WARM      3  /* S2R domains still off: left to s2r_resume */
-#define J813S_RESUME_DOMAINS_OFF   4  /* domains off while running: stopped */
+#define J813S_RESUME_DOMAINS_OFF   4  /* domains neither on nor lowered by us:
+                                         stopped */
 #define J813S_RESUME_ATTACH        5  /* a stream did not attach: stopped */
 #define J813S_RESUME_ROOT_REFUSED  6  /* new root in OS RAM / unmappable / moved
                                          under live slots: stopped */
@@ -4345,11 +4396,12 @@ static VOID J813sStopTail(PDIRECT_SESSION_RUN Run)
 static VOID J813sWriteResumeTelemetry(const J813S_RUN *Run)
 {
     HANDLE Key = NULL;
-    static const PCWSTR Names[5] = {
+    static const PCWSTR Names[] = {
         L"DcpResumes", L"DcpResumesCold", L"DcpResumeLastState",
         L"DcpResumeLastStatus", L"DcpResumeLastStep",
+        L"DcpResumePsSys", L"DcpResumePsFe", L"DcpResumePsCpu",
     };
-    ULONG Vals[5];
+    ULONG Vals[RTL_NUMBER_OF(Names)];
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
@@ -4358,9 +4410,12 @@ static VOID J813sWriteResumeTelemetry(const J813S_RUN *Run)
     Vals[2] = (ULONG)Run->ResumeLastState;
     Vals[3] = (ULONG)Run->ResumeLastStatus;
     Vals[4] = Run->Session != NULL ? (ULONG)Run->Session->step : 0u;
+    Vals[5] = Run->ResumePs[0];
+    Vals[6] = Run->ResumePs[1];
+    Vals[7] = Run->ResumePs[2];
     if (!NT_SUCCESS(J813sOpenParamsKey(KEY_SET_VALUE, &Key)))
         return;
-    for (ULONG i = 0; i < 5u; i++) {
+    for (ULONG i = 0; i < RTL_NUMBER_OF(Names); i++) {
         UNICODE_STRING Name;
         RtlInitUnicodeString(&Name, Names[i]);
         (VOID)ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Vals[i], sizeof(ULONG));
@@ -4380,19 +4435,22 @@ VOID AppleDisplayDirectOwnerSuspend(VOID)
     J813sUnlock(Run);
 }
 
-/* All three display domains report a non-zero actual state ([7:4]). Only
- * then may the DART and ASC pages be read (an SError otherwise). */
-static BOOLEAN J813sDisplayDomainsOn(PDIRECT_SESSION_CONTEXT C)
+/* Whether the DART and ASC pages may be read (an SError with the domains
+ * off): ASI_DIRECT_RESUME_POWER_*. Keeps the words for the telemetry. */
+static int J813sResumePower(J813S_RUN *Run)
 {
+    PDIRECT_SESSION_CONTEXT C = &Run->C;
     const struct asi_dcp_s2r_layout *L =
         C->S2rLayout != NULL ? C->S2rLayout : &asi_dcp_s2r_layout_t8142;
 
-    return (READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_sys)) &
-            0xf0u) != 0u &&
-           (READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_fe)) &
-            0xf0u) != 0u &&
-           (READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu)) &
-            0xf0u) != 0u;
+    Run->ResumePs[0] =
+        READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_sys));
+    Run->ResumePs[1] =
+        READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_fe));
+    Run->ResumePs[2] =
+        READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu));
+    return asi_direct_session_resume_power(Run->Session, Run->ResumePs[0],
+                                           Run->ResumePs[1], Run->ResumePs[2]);
 }
 
 /* Mailbox ISR off, ring empty, staged message dropped: nothing the old
@@ -4463,15 +4521,17 @@ NTSTATUS AppleDisplayDirectOwnerResume(VOID)
     Run->Resumes++;
 
     /* 1. Power: the DART and the ASC are only readable with the domains on. */
-    if (C->S2rEnabled && C->S2rPs != NULL && !J813sDisplayDomainsOn(C)) {
-        if (Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
-            Run->Session->s2r_state == ASI_DIRECT_S2R_FAULTED) {
+    if (C->S2rEnabled && C->S2rPs != NULL) {
+        int Power = J813sResumePower(Run);
+
+        if (Power == ASI_DIRECT_RESUME_POWER_S2R) {
             State = J813S_RESUME_S2R_WARM;   /* we turned them off: still ours */
-        } else {
+            goto Done;
+        }
+        if (Power != ASI_DIRECT_RESUME_POWER_ON) {
             State = J813S_RESUME_DOMAINS_OFF;
             goto Refuse;
         }
-        goto Done;
     }
 
     /* 2. The roots the DARTs use now. Read only; refused as at the start. */
@@ -4789,7 +4849,15 @@ NTSTATUS AppleDisplayDirectScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
     } else if (!Run->Owner.panel_on) {
         /* Child D3 deliberately keeps external mappings intact; return
          * OCCLUDED so the GPU flip worker retires cleanly without waking the
-         * panel against Windows' display power policy. */
+         * panel against Windows' display power policy.
+         *
+         * No surface at all means the caller wants the current one released.
+         * The panel shows nothing, so no swap is needed once the pipe is done
+         * with it, as after a cold restart: QuerySurfaceRetired then says so.
+         * In every other case the surface stays current, as before. */
+        if (Handle == NULL)
+            (VOID)asi_direct_external_release_dark(&Run->External,
+                                                 &Run->Owner);
         Status = STATUS_GRAPHICS_PRESENT_OCCLUDED;
     } else {
         uint32_t FrameDoneBefore =
@@ -4862,9 +4930,8 @@ NTSTATUS AppleDisplayDirectScanoutUnmap(APPLE_DISPLAY_SCANOUT_HANDLE Handle)
     if (Run == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
     J813sLock(Run);
-    Status = (Run->Stopped || 
-              Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
-              Run->Session->s2r_state == ASI_DIRECT_S2R_FAULTED) ? 
+    Status = (Run->Stopped ||
+              Run->Session->s2r_state == ASI_DIRECT_S2R_FAULTED) ?
              STATUS_DEVICE_NOT_READY :
         J813sExternalStatus(asi_direct_external_unmap(&Run->External,
             (uint64_t)(ULONG_PTR)Handle));

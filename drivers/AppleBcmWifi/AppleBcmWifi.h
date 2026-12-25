@@ -243,14 +243,21 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
      * 512 to 32 in the BT record).
      */
     WDFTIMER PollTimer;
+    PEX_TIMER HighResPollTimer;
+    WDFWORKITEM PollWorkItem;
+    EX_RUNDOWN_REF PollTimerRundown;
+    BOOLEAN PollTimerRundownWaited;
     ULONG PollIntervalMs;
     ULONG PollIdleIntervalMs;
     BOOLEAN PollTimerBackedOff;
     BOOLEAN PollStopping;
     volatile LONG DisplayOff;
     PVOID DisplayStateHandle;
+    volatile LONG PollWorkItemOwnsRearm;
+    volatile LONG PollIdleStreak;
     volatile LONG PollTicks;
     LONG PollLastInterruptsClaimed;
+    ULONG PollNoMsiMsgStreak;
 
     /*
      * The BAR access gate (0.149.0.0). KMDF takes a started device out of D0
@@ -287,6 +294,16 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     EX_RUNDOWN_REF HwRundown;
     BOOLEAN HwRundownWaited;
     BOOLEAN FirmwareStoppedByD0Exit;
+    BOOLEAN InPlaceReattachPending;
+    BOOLEAN SuppressGetVerSetFailed;
+    ULONG ReattachAttempt;
+    WDFWORKITEM RuntimeRecoveryWorkItem;
+    volatile LONG RuntimeRecoveryScheduled;
+    volatile LONG RuntimeRecoveryInProgress;
+    volatile LONG D0ExitInProgress;
+    volatile LONG ConsecutiveIoctlTimeouts;
+    ULONG RuntimeRecoveryCount;
+    PVOID RuntimeRecoveryThread;
     volatile LONG HwBarGateRefusals;
     ULONG QuiesceSiteThisStart;
 
@@ -529,6 +546,7 @@ EVT_PACKET_QUEUE_CANCEL AppleBcmWifiEvtCancelRxQueue;
 EVT_WDF_INTERRUPT_ISR AppleBcmWifiEvtInterruptIsr;
 EVT_WDF_INTERRUPT_DPC AppleBcmWifiEvtInterruptDpc;
 EVT_WDF_TIMER AppleBcmWifiEvtPollTimer;
+EVT_WDF_WORKITEM AppleBcmWifiEvtRuntimeRecoveryWorkItem;
 
 VOID AppleBcmWifiSetOperationalMedia(
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
@@ -544,5 +562,8 @@ VOID AppleBcmWifiClearBufferedEapol(
     BOOLEAN CountAsEpochChange);
 VOID AppleBcmWifiPublishCountryState(
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context);
+VOID AppleBcmWifiScheduleRuntimeRecovery(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+    ULONG TrapAddress);
 
 #endif

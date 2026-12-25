@@ -149,6 +149,31 @@ C21. A root entry written but not invalidated before the DART walks it.
     The simulator caches each DCP and PIODMA root page at every
     whole-stream invalidate, and DMA through an entry that differs from the
     cached one is a violation.
+C22. A cold boot judged to be our own S2R power-down. Child D3 comes before
+    the image, so the image always says DOMAINS_OFF, and a DCP that iBoot
+    started and that waits for work reads actual 0 with its power manager in
+    charge. Taking "actual 0" for "off" skips the restart, and the display
+    never comes back. The words must be read with the whole rule (P2).
+C23. The external surface that was on screen stays current while the panel
+    is off, and only a swap replaces it. Windows asks for its pages back
+    before the panel comes on, waits, and gives up. With no surface asked for
+    and the panel off, release_dark retires it without a swap, but only when
+    its live_slots bit is clear (the restart cleared it): a blank on a
+    firmware that still runs does not prove that the pipe is done with it.
+    While the domains are off the current surface stays: the restart or a
+    swap has to come first.
+C24. Windows frees surfaces that are no longer on screen while the display
+    domains are off, as it does after the start of a new session with the
+    panel off. An unmap that waits for the panel keeps their memory, the new
+    desktop then finds none for its own surfaces, and with no desktop nothing
+    turns the panel on. The page tables are in RAM and can change; the TLB
+    command can't be sent to a DART without power, so the arena slot is
+    marked owed (dark_slots). The next power-up flushes it after the DARTs
+    answer and before the firmware runs. If that fails, the resume fails, the
+    slot stays owed and the next resume turns the domains off and on again
+    before it retries. Until the flush nothing can be mapped, so no slot is
+    used again with an old entry behind it. The cold restart flushes every
+    window and clears the marks.
 
 Fault injections (the code changed one fault at a time, then the
 j813-session suite rerun):
@@ -174,6 +199,17 @@ j813-session suite rerun):
 | external: target not retired | caught |
 | no client memset | not caught, and harmless: the client init during the start clears it. The memset is kept for a start that fails before that point |
 | republish skips its invalidate | not caught: the start maps SHMEM and invalidates before the firmware's first DMA, so C21 still passes. Kept, so the restart does not rely on that order |
+| resume power: "actual is not 0" means on | caught (C22) |
+| resume power: a parent that is off is ignored | caught |
+| resume power: S2R answered from the words or from s2r_state alone | caught, both |
+| dark release: no live_slots check | caught (C23) |
+| dark release: with the panel on, or with the domains off | caught, both |
+| dark release: surface not marked retired | caught |
+| dark unmap: the TLB command is sent anyway | caught (C24) |
+| dark unmap: no flush at the next power-up | caught (C24) |
+| dark unmap: a slot is cleared although its flush failed | caught (C24) |
+| dark unmap: refused, as before | caught (C24) |
+| dark unmap: the cold restart leaves the marks | caught (C24) |
 | republish skips its barriers | not observable on a single-threaded host. Checked by review |
 | rebase or republish accept a foreign root entry | cannot happen here: restart_cold has already refused MIXED (C1-C3). Kept as defense in depth |
 
@@ -189,11 +225,14 @@ P1. The service thread services a cold DCP between thaw and adapter D0,
     so the old session reads the new firmware's first messages. While
     Suspended it does not call the session.
 P2. The resume reads the DART or ASC while the display domains are off,
-    which raises an SError. With S2R on, all three PS actual states must be
-    non-zero first. If they are off after our own S2R power-down, the
-    resume is warm and s2r_resume handles it later. If they are off while
-    the session thought it was running, the run stops and nothing is
-    touched.
+    which raises an SError. The three PS words decide first
+    (asi_direct_session_resume_power, Linux's rule): a domain is on when its
+    parent is not off and it either reads fully on, or manages itself with
+    "fully on" as its target. Only then are the DARTs read. If all three
+    read the way our own S2R power-down leaves them and the session says it
+    did that, the resume is warm and s2r_resume handles it later. Anything
+    else stops the run and nothing is touched. The words go to the
+    DcpResumePs* values.
 P3. iBoot builds the new roots at a different PA. Each moved root is
     mapped and checked against OS RAM like at the start. A moved root
     whose slots still look like ours is refused.
