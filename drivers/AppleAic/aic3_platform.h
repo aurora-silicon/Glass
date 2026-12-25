@@ -70,7 +70,8 @@ const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t6031_aliases(size_t *count);
 static inline int ntasi_aic3_is_t6031_msi_profile(
     uint32_t generation, uint32_t chip_id, uint32_t nr_irq)
 {
-    return generation == 3 && chip_id == UINT32_C(0x6031) &&
+    return generation == 3 &&
+           (chip_id == UINT32_C(0x6031) || chip_id == UINT32_C(0x6034)) &&
            nr_irq == NTASI_AIC3_T6031_NR_IRQ;
 }
 

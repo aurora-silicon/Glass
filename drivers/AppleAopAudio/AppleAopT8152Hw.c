@@ -2540,6 +2540,8 @@ static VOID T8152ReadAdtIdentity(PNTASI_AOP_T8152_STATE State)
         if (State->Prof.Board == NtasiAopBoardJ813) {
             if (State->HandoffValid && State->Handoff.ext_board_id == J815_AUDIO_BOARD_ID)
                 RtlCopyMemory(State->AdtBoard, "j815\0\0\0\0", NTASI_SGV2_BOARD_MAX);
+            else if (State->HandoffValid && State->Handoff.ext_board_id == J704_AUDIO_BOARD_ID)
+                RtlCopyMemory(State->AdtBoard, "j704\0\0\0\0", NTASI_SGV2_BOARD_MAX);
             else
                 RtlCopyMemory(State->AdtBoard, "j813\0\0\0\0", NTASI_SGV2_BOARD_MAX);
             State->AdtBoardValid = TRUE;
@@ -2714,6 +2716,7 @@ static NTSTATUS T8152AmpsInit(PNTASI_AOP_T8152_STATE State)
             q.dc_blk_valid = ((State->Handoff.flags & J813_AUDIO_FLAG_DCBLK_VALID) != 0u);
             q.dc_blk[0] = State->Handoff.ext_amp_dcblk[0];
             q.dc_blk[1] = State->Handoff.ext_amp_dcblk[1];
+            q.board_id = State->Handoff.ext_board_id;
             rc = ntasi_t8142_build_amp_init_script(&q, script, RTL_NUMBER_OF(script), &count);
             if (rc != NTASI_TAS2764_OK) {
                 T8152EmergencyDropSdz(State, "amp init script build failed");
@@ -4220,7 +4223,9 @@ static NTSTATUS T8152PrepareFirmwareMemory(PNTASI_AOP_T8152_STATE st)
     st->HandoffValid = TRUE;
     if (st->Prof.Board == NtasiAopBoardJ813 &&
         st->Handoff.ext_amp_count == NTASI_T8142_J815_AMP_COUNT) {
-        st->Prof.Amps = ntasi_t8142_j815_amps;
+        st->Prof.Amps = (st->Handoff.ext_board_id == J704_AUDIO_BOARD_ID)
+                            ? ntasi_t8142_j704_amps
+                            : ntasi_t8142_j815_amps;
         st->Prof.AmpCount = NTASI_T8142_J815_AMP_COUNT;
         st->Prof.SpkrSlots = NTASI_T8142_J815_SPKR_SLOTS;
         st->Prof.SpkrFrameBytes = NTASI_T8142_J815_SPKR_FRAME_BYTES;
