@@ -252,18 +252,18 @@ ntasi_usb4_find_switch_vse(ntasi_usb4_cfg_read_fn read, void *context,
 
         if (read(context, route, NTASI_USB4_CFG_SWITCH, current, 2, header) != 0)
             return NTASI_USB4_CFG_ERR_RESPONSE;
-        next = header[0] & 0xff;
-        cap = (header[0] >> 8) & 0xff;
+        next = (uint8_t)(header[0] & 0xffu);
+        cap = (uint8_t)((header[0] >> 8) & 0xffu);
 
         if (cap == NTASI_USB4_SWITCH_CAP_VSE) {
-            uint8_t vsec = (header[0] >> 16) & 0xff;
+            uint8_t vsec = (uint8_t)((header[0] >> 16) & 0xffu);
             uint8_t short_length = (uint8_t)((header[0] >> 24) & 0xffu);
             if (vsec == vendor_capability) {
                 *offset = current;
                 return NTASI_USB4_CFG_OK;
             }
             if (short_length == 0)
-                current = header[1] & 0xffff;
+                current = (uint16_t)(header[1] & 0xffffu);
             else
                 current = next;
         } else if (cap == NTASI_USB4_SWITCH_CAP_TMU) {

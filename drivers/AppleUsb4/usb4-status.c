@@ -251,8 +251,89 @@ static int run_cli(int argc, char **argv)
         } else {
             print_fmt("CFG_READ status=0x%08x value=0x%08x\n", resp.Status, resp.Value);
         }
+    } else if (str_eq(argv[1], "cfg-write") && argc >= 8) {
+        APPLE_USB4_CFG_REQUEST req;
+        APPLE_USB4_CFG_RESPONSE resp;
+        mem_zero(&req, sizeof(req));
+        mem_zero(&resp, sizeof(resp));
+        req.PortIndex = (uint32_t)parse_u64(argv[2]);
+        req.Route = parse_u64(argv[3]);
+        req.Space = (uint8_t)parse_u64(argv[4]);
+        req.AdapterPort = (uint8_t)parse_u64(argv[5]);
+        req.Offset = (uint16_t)parse_u64(argv[6]);
+        req.Value = (uint32_t)parse_u64(argv[7]);
+        DWORD ret = 0;
+        if (!DeviceIoControl(h, IOCTL_APPLE_USB4_CFG_WRITE, &req, sizeof(req), &resp, sizeof(resp), &ret, NULL)) {
+            print_fmt("CFG_WRITE failed: err=%lu\n", GetLastError());
+            rc = 1;
+        } else {
+            print_fmt("CFG_WRITE status=0x%08x value=0x%08x\n", resp.Status, resp.Value);
+        }
+    } else if ((str_eq(argv[1], "apciec") || str_eq(argv[1], "apciec-bringup") ||
+                str_eq(argv[1], "apciec-noee") || str_eq(argv[1], "apciec-ltssm")) && argc >= 3) {
+        APPLE_USB4_PORT_REQUEST req;
+        APPLE_USB4_APCIEC_DIAG d;
+        mem_zero(&req, sizeof(req));
+        mem_zero(&d, sizeof(d));
+        req.PortIndex = (uint32_t)parse_u64(argv[2]);
+        if (str_eq(argv[1], "apciec-bringup")) req.Flags = 1u;
+        else if (str_eq(argv[1], "apciec-ltssm")) req.Flags = 3u;
+        else if (str_eq(argv[1], "apciec-noee")) req.Flags = 5u;
+        else req.Flags = 0u;
+        if (argc >= 4) req.Flags = (uint32_t)parse_u64(argv[3]);
+        DWORD ret = 0;
+        if (!DeviceIoControl(h, IOCTL_APPLE_USB4_APCIEC_DIAG, &req, sizeof(req), &d, sizeof(d), &ret, NULL)) {
+            print_fmt("APCIEC_DIAG failed: err=%lu\n", GetLastError());
+            rc = 1;
+        } else {
+            print_fmt("APCIEC port=%u chip=0x%x run=%u stage=%u err=0x%x linkUp=%u bdfs=%u\n",
+                      d.PortIndex, d.ChipId, d.BringupRun, d.BringupStage, d.BringupError,
+                      d.PcieLinkUp, d.DiscoveredBdfCount);
+            print_fmt("  PMGR   : cio=0x%08x pcie=0x%08x cio_pcie=0x%08x cio_usb=0x%08x\n",
+                      d.Pmgr[0], d.Pmgr[1], d.Pmgr[2], d.Pmgr[3]);
+            print_fmt("  RC     : 00=%08x 04=%08x 08=%08x 10=%08x 50=%08x 54=%08x 58=%08x 5c=%08x\n",
+                      d.Rc[0], d.Rc[1], d.Rc[2], d.Rc[3], d.Rc[4], d.Rc[5], d.Rc[6], d.Rc[7]);
+            print_fmt("  PORT0a : ltssm080=%08x clkrst0a8=%08x int100=%08x 130=%08x 140=%08x link208=%08x 2a0=%08x appclk800=%08x\n",
+                      d.Port0[0], d.Port0[1], d.Port0[2], d.Port0[3], d.Port0[4], d.Port0[5], d.Port0[6], d.Port0[7]);
+            print_fmt("  PORT0b : sts804=%08x 808=%08x ref810=%08x perst814=%08x 820=%08x rid828=%08x tun1088=%08x tun108c=%08x\n",
+                      d.Port0[8], d.Port0[9], d.Port0[10], d.Port0[11], d.Port0[12], d.Port0[13], d.Port0[14], d.Port0[15]);
+            print_fmt("  FABRIC : 00=%08x 04=%08x 08=%08x 10=%08x\n",
+                      d.Fabric[0], d.Fabric[1], d.Fabric[2], d.Fabric[3]);
+            print_fmt("  LTSSM  : 00=%08x 04=%08x 08=%08x 0c=%08x 10=%08x 14=%08x\n",
+                      d.Ltssm[0], d.Ltssm[1], d.Ltssm[2], d.Ltssm[3], d.Ltssm[4], d.Ltssm[5]);
+            print_fmt("  PCIADP : 00=%08x 04=%08x 08=%08x 0c=%08x 10=%08x 14=%08x\n",
+                      d.PcieAdp[0], d.PcieAdp[1], d.PcieAdp[2], d.PcieAdp[3], d.PcieAdp[4], d.PcieAdp[5]);
+            print_fmt("  ECAM0  : id=%08x cmd=%08x cls=%08x bus=%08x devctl78=%08x lnk80=%08x ltssm728=%08x dbi8bc=%08x\n",
+                      d.Ecam0[0], d.Ecam0[1], d.Ecam0[2], d.Ecam0[3], d.Ecam0[4], d.Ecam0[5], d.Ecam0[6], d.Ecam0[7]);
+            print_fmt("  ECAM0L : lnkcap7c=%08x lnkcap2_9c=%08x lnkctl2_a0=%08x portlnk710=%08x gen2_80c=%08x\n",
+                      d.Ecam0Link[0], d.Ecam0Link[1], d.Ecam0LnkCtl2, d.Ecam0Link[2], d.Ecam0Link[3]);
+            print_fmt("  ECAM1  : id=%08x cmd=%08x cls=%08x bus=%08x\n",
+                      d.Ecam1[0], d.Ecam1[1], d.Ecam1[2], d.Ecam1[3]);
+            print_fmt("  USB4RT : host(cs5=%08x cs6=%08x laneCs4=%08x laneHop9=%08x/%08x) peer(cs5=%08x cs6=%08x laneCs4=%08x laneHop9=%08x/%08x)\n",
+                      d.HostRouterCs5, d.HostRouterCs6, d.HostLaneAdpCs4, d.HostLaneHop[0], d.HostLaneHop[1],
+                      d.PeerRouterCs5, d.PeerRouterCs6, d.PeerLaneAdpCs4, d.PeerLaneHop[0], d.PeerLaneHop[1]);
+            print_fmt("  USB4PC : host(cap=0x%x cs0=%08x cs1=%08x cs4=%08x hop8=%08x/%08x) peer(cap=0x%x cs0=%08x cs1=%08x cs4=%08x hop8=%08x/%08x)\n",
+                      d.HostPcieCap, d.HostPcieCs0, d.HostPcieCs1, d.HostPcieAdpCs4, d.HostPcieHop[0], d.HostPcieHop[1],
+                      d.PeerPcieCap, d.PeerPcieCs0, d.PeerPcieCs1, d.PeerPcieAdpCs4, d.PeerPcieHop[0], d.PeerPcieHop[1]);
+            for (uint32_t i = 0; i < d.D2Count && i < 3u; i++) {
+                print_fmt("  D2[%u]  : route=0x%llx id=%04x:%04x v0x%02x dl=%u up=%u (%u Gbps x%u) pcie=%u(%u->%u) usb3=%u(%u->%u)\n",
+                          i, (unsigned long long)d.D2[i].Route,
+                          (unsigned)d.D2[i].VendorId, (unsigned)d.D2[i].DeviceId,
+                          (unsigned)d.D2[i].Usb4Version,
+                          (unsigned)d.D2[i].ParentDownLane, (unsigned)d.D2[i].UpLane,
+                          (unsigned)d.D2[i].LinkSpeedGbps, (unsigned)d.D2[i].LinkWidth,
+                          (unsigned)d.D2[i].PcieTunnelActive, (unsigned)d.D2[i].ParentPcieDown, (unsigned)d.D2[i].PcieUp,
+                          (unsigned)d.D2[i].Usb3TunnelActive, (unsigned)d.D2[i].ParentUsb3Down, (unsigned)d.D2[i].Usb3Up);
+            }
+            for (uint32_t i = 0; i < d.DiscoveredBdfCount && i < 16u; i++) {
+                uint16_t bdf = d.DiscoveredBdfs[i];
+                print_fmt("  BDF[%u] : %02x:%02x.%u id=%08x cls=%08x extra=%08x\n",
+                          i, (unsigned)((bdf >> 8) & 0xFFu), (unsigned)((bdf >> 3) & 0x1Fu),
+                          (unsigned)(bdf & 0x7u), d.DiscoveredIds[i], d.DiscoveredClass[i], d.DiscoveredExtra[i]);
+            }
+        }
     } else {
-        print_fmt("Usage: usb4-status [status | start <port> [cable_hex] | stop <port> | probe <port> | cfg-read <port> <route> <space> <adp> <off>]\n");
+        print_fmt("Usage: usb4-status [status | start <port> [cable_hex] | stop <port> | probe <port> | apciec <port> | apciec-bringup <port> | apciec-noee <port> | apciec-ltssm <port> | cfg-read <port> <route> <space> <adp> <off> | cfg-write <port> <route> <space> <adp> <off> <val>]\n");
     }
 
     CloseHandle(h);

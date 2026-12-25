@@ -33,6 +33,8 @@
     CTL_CODE(FILE_DEVICE_APPLE_USB4, 0x807, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_APPLE_USB4_NET_GET_IFACE \
     CTL_CODE(FILE_DEVICE_APPLE_USB4, 0x808, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_USB4_APCIEC_DIAG \
+    CTL_CODE(FILE_DEVICE_APPLE_USB4, 0x809, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #define APPLE_USB4_TBIP_OFF             0u
 #define APPLE_USB4_TBIP_DISCOVERING     1u
@@ -221,6 +223,66 @@ typedef struct _APPLE_USB4_NET_STATUS_RESPONSE {
     uint32_t Reserved;
     APPLE_USB4_PORT_NET_STATUS Ports[APPLE_USB4_MAX_PORTS];
 } APPLE_USB4_NET_STATUS_RESPONSE, *PAPPLE_USB4_NET_STATUS_RESPONSE;
+
+typedef struct _APPLE_USB4_APCIEC_DIAG {
+    uint32_t Present;
+    uint32_t PortIndex;
+    uint32_t ChipId;
+    uint32_t BringupRun;
+    uint32_t BringupStage;
+    uint32_t BringupError;
+    uint32_t Pmgr[4];
+    uint32_t Rc[8];
+    uint32_t Port0[16];
+    uint32_t Fabric[4];
+    uint32_t Ltssm[6];
+    uint32_t PcieAdp[6];
+    uint32_t Ecam0[8];
+    uint32_t Ecam0Link[4];
+    uint32_t Ecam0LnkCtl2;
+    uint32_t Ecam1[4];
+    uint32_t HostRouterCs5;
+    uint32_t HostRouterCs6;
+    uint32_t HostPcieCap;
+    uint32_t HostPcieCs0;
+    uint32_t HostPcieCs1;
+    uint32_t HostPcieAdpCs4;
+    uint32_t PeerPcieCap;
+    uint32_t PeerPcieCs0;
+    uint32_t PeerPcieCs1;
+    uint32_t PeerPcieAdpCs4;
+    uint32_t HostLaneAdpCs4;
+    uint32_t PeerLaneAdpCs4;
+    uint32_t PeerRouterCs5;
+    uint32_t PeerRouterCs6;
+    uint32_t HostPcieHop[2];
+    uint32_t PeerPcieHop[2];
+    uint32_t HostLaneHop[2];
+    uint32_t PeerLaneHop[2];
+    uint32_t PcieLinkUp;
+    uint32_t DiscoveredBdfCount;
+    uint16_t DiscoveredBdfs[16];
+    uint32_t DiscoveredIds[16];
+    uint32_t DiscoveredClass[16];
+    uint32_t DiscoveredExtra[16]; /* Type 1: bus numbers (0x18); Type 0: BAR0 (0x10) */
+    uint32_t D2Count;
+    struct {
+        uint64_t Route;
+        uint16_t VendorId;
+        uint16_t DeviceId;
+        uint8_t  Usb4Version;
+        uint8_t  ParentDownLane;
+        uint8_t  UpLane;
+        uint8_t  ParentPcieDown;
+        uint8_t  PcieUp;
+        uint8_t  ParentUsb3Down;
+        uint8_t  Usb3Up;
+        uint8_t  PcieTunnelActive;
+        uint8_t  Usb3TunnelActive;
+        uint8_t  LinkWidth;
+        uint16_t LinkSpeedGbps;
+    } D2[3];
+} APPLE_USB4_APCIEC_DIAG, *PAPPLE_USB4_APCIEC_DIAG;
 
 #pragma pack(pop)
 

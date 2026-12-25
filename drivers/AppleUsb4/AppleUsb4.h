@@ -196,11 +196,36 @@ typedef struct _APPLE_USB4_PORT_STATE {
     uint32_t        PcieRootId;
     uint32_t        PcieDownstreamId;
 
+    /* Depth-2 downstream USB4 routers behind a Depth-1 dock/hub (e.g., Barlow Ridge) */
+    uint32_t        D2Count;
+    BOOLEAN         D1LanesUnlocked;
+    struct {
+        uint64_t Route;
+        uint16_t VendorId;
+        uint16_t DeviceId;
+        uint8_t  Usb4Version;
+        uint8_t  MaxPort;
+        uint8_t  ParentDownLane;
+        uint8_t  UpLane;
+        uint8_t  ParentPcieDown;
+        uint8_t  PcieUp;
+        uint8_t  ParentUsb3Down;
+        uint8_t  Usb3Up;
+        uint8_t  PcieTunnelActive;
+        uint8_t  Usb3TunnelActive;
+        uint8_t  LinkWidth;
+        uint16_t LinkSpeedGbps;
+    } D2[3];
+
     /* Thunderbolt PCIe IOMMU (dart-apciec) & eGPU Resizable BAR state */
     APPLE_USB4_DART_DOMAIN       DartApciecStrictDomain;
     BOOLEAN                      DartApciecStrictReady;
     APPLE_USB4_DART_APCIEC_STATE DartApciecState;
     APPLE_USB4_PCIE_ENUM_RESULT  PcieEnum;
+    uint32_t                     LastRescannedBdfCount;
+    uint32_t                     DiagBarProbe[3];
+    /* TEMP-DIAG: strip before PR */
+    uint32_t                     DiagMsiProbe[12];
 
     uint32_t        TxPackets;
     uint32_t        RxPackets;

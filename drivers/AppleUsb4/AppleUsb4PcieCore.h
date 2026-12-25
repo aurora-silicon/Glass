@@ -96,6 +96,11 @@ extern "C" {
 
 #define USB4_PCIE_MAX_BRIDGES               16u
 #define USB4_PCIE_MAX_ENDPOINTS             32u
+#define USB4_APCIEC_REG_PORT_RID2SID        0x3000u
+#define USB4_APCIEC_REG_PORT_RID2SID_T6050  0x0828u
+#define USB4_APCIEC_REG_PORT_RID2SID_VALID  (1u << 31)
+#define USB4_APCIEC_PORT_RID2SID_SLOTS      16u
+#define USB4_APCIEC_PORT_RID2SID_SLOTS_T6050 256u
 
 /* Core return status codes */
 #define USB4_PCIE_OK                        0
@@ -185,6 +190,8 @@ typedef struct _APPLE_USB4_PCIE_ENUM_RESULT {
     uint64_t  AssignedMmio64Limit;
     uint32_t  AssignedMmio32Base;
     uint32_t  AssignedMmio32Limit;
+    uint32_t  DiscoveredBdfCount;
+    uint16_t  DiscoveredBdfs[USB4_APCIEC_PORT_RID2SID_SLOTS];
 } APPLE_USB4_PCIE_ENUM_RESULT;
 
 /* -------------------------------------------------------------------------
@@ -286,6 +293,20 @@ uint32_t apple_usb4_dart_apciec_poll_faults(
     APPLE_USB4_DART_APCIEC_STATE *state
 );
 
+size_t apple_usb4_pcie_enum_scratch_size(void);
+
+int apple_usb4_pcie_enumerate_and_configure_with_scratch(
+    const APPLE_USB4_MMIO_OPS        *ecam,
+    void                             *ecam_ctx,
+    uint32_t                          ecam_len,
+    const AURA_USB4_PORT_PCI_WINDOWS *port_win,
+    uint8_t                           rebar_enable,
+    void                             *scratch,
+    size_t                            scratch_size,
+    APPLE_USB4_PCIE_ENUM_RESULT      *out_result
+);
+
+#ifndef _KERNEL_MODE
 int apple_usb4_pcie_enumerate_and_configure(
     const APPLE_USB4_MMIO_OPS        *ecam,
     void                             *ecam_ctx,
@@ -293,6 +314,43 @@ int apple_usb4_pcie_enumerate_and_configure(
     const AURA_USB4_PORT_PCI_WINDOWS *port_win,
     uint8_t                           rebar_enable,
     APPLE_USB4_PCIE_ENUM_RESULT      *out_result
+);
+#endif
+
+int apple_usb4_apciec_program_rid2sid_at(
+    const APPLE_USB4_MMIO_OPS *port0_mmio,
+    void                      *port0_ctx,
+    uint32_t                   port0_len,
+    uint32_t                   rid2sid_off,
+    uint32_t                   max_slots,
+    const uint16_t            *bdfs,
+    uint32_t                   bdf_count,
+    uint32_t                   sid,
+    uint32_t                  *out_programmed
+);
+
+void apple_usb4_apciec_clear_rid2sid_at(
+    const APPLE_USB4_MMIO_OPS *port0_mmio,
+    void                      *port0_ctx,
+    uint32_t                   port0_len,
+    uint32_t                   rid2sid_off,
+    uint32_t                   max_slots
+);
+
+int apple_usb4_apciec_program_rid2sid(
+    const APPLE_USB4_MMIO_OPS *port0_mmio,
+    void                      *port0_ctx,
+    uint32_t                   port0_len,
+    const uint16_t            *bdfs,
+    uint32_t                   bdf_count,
+    uint32_t                   sid,
+    uint32_t                  *out_programmed
+);
+
+void apple_usb4_apciec_clear_rid2sid(
+    const APPLE_USB4_MMIO_OPS *port0_mmio,
+    void                      *port0_ctx,
+    uint32_t                   port0_len
 );
 
 #ifdef __cplusplus

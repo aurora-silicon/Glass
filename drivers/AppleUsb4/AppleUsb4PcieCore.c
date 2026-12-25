@@ -103,7 +103,16 @@ void apple_usb4_pcie_policy_init_defaults(
         out_policy->Ports[1].Pref32Base = 0x0000000E40000000ULL;
         out_policy->Ports[1].Pref32Size = 0x0000000040000000ULL;
     } else if (chip_id == 0x6050u) {
-        /* Live J714s T6050 ADT apciec1 (Port 1) & apciec2 (Port 2) aperture defaults. */
+        /* Live J714s T6050 ADT apciec0 (Port 0), apciec1 (Port 1) & apciec2 (Port 2) aperture defaults. */
+        out_policy->Ports[0].EcamBase   = 0x0000001C50000000ULL;
+        out_policy->Ports[0].EcamSize   = 0x0000000010000000ULL;
+        out_policy->Ports[0].Mmio64Base = 0x0000000800000000ULL;
+        out_policy->Ports[0].Mmio64Size = 0x0000000200000000ULL;
+        out_policy->Ports[0].Mmio32Base = 0x0000000A00100000ULL;
+        out_policy->Ports[0].Mmio32Size = 0x000000003FF00000ULL;
+        out_policy->Ports[0].Pref32Base = 0x0000000A40000000ULL;
+        out_policy->Ports[0].Pref32Size = 0x0000000040000000ULL;
+
         out_policy->Ports[1].EcamBase   = 0x0000001C60000000ULL;
         out_policy->Ports[1].EcamSize   = 0x0000000010000000ULL;
         out_policy->Ports[1].Mmio64Base = 0x0000000C00000000ULL;
@@ -665,7 +674,8 @@ int apple_usb4_dart_apciec_configure(
     uint8_t  ver_min  = (uint8_t)(p3 & 0xFFu);
     uint32_t va_width = (p3 >> 16) & 0x3Fu;
     uint32_t pa_width = (p3 >> 24) & 0x3Fu;
-    uint32_t num_sids = p4 & 0x1FFu;
+    uint32_t hw_sids  = p4 & 0x1FFu;
+    uint32_t num_sids = hw_sids;
 
     if (va_width == 0u) {
         va_width = 42u;
@@ -686,6 +696,11 @@ int apple_usb4_dart_apciec_configure(
         return USB4_PCIE_ERR_INVALID_PARAM;
     }
 
+    /* T6050 256-SID dart-apciec routes Intr2Axi MSI writes to AIC3 through
+     * internal bypass streams 253 and 255 (ADT bypass-253 / bypass-255). */
+    uint8_t has_t6050_bypass_sids =
+        (hw_sids >= 256u && dart_len >= (USB4_DART_REG_TTBR(255u) + 4u)) ? 1u : 0u;
+
     uint8_t is_v24 = ((ver_maj > 2u || (ver_maj == 2u && ver_min >= 4u)) &&
                       dart_len >= USB4_DART_REG_V24_MIN_LEN) ? 1u : 0u;
     uint32_t sid_words = (num_sids + 31u) / 32u;
@@ -702,12 +717,21 @@ int apple_usb4_dart_apciec_configure(
     for (uint32_t w = 0; w < sid_words; w++) {
         mmio->write32(mmio_ctx, USB4_DART_REG_DISABLE_STREAMS(w), 0xFFFFFFFFu);
     }
+    if (has_t6050_bypass_sids) {
+        mmio->write32(mmio_ctx, USB4_DART_REG_DISABLE_STREAMS(7u), 0xFFFFFFFFu);
+    }
 
     /* Mode 3: DISABLED — block all Thunderbolt PCIe DMA completely. */
     if (requested_mode == AURA_USB4_IOMMU_DISABLED) {
         for (uint32_t sid = 0; sid < num_sids; sid++) {
             mmio->write32(mmio_ctx, USB4_DART_REG_TTBR(sid), 0u);
             mmio->write32(mmio_ctx, USB4_DART_REG_TCR(sid), 0u);
+        }
+        if (has_t6050_bypass_sids) {
+            mmio->write32(mmio_ctx, USB4_DART_REG_TTBR(253u), 0u);
+            mmio->write32(mmio_ctx, USB4_DART_REG_TCR(253u), 0u);
+            mmio->write32(mmio_ctx, USB4_DART_REG_TTBR(255u), 0u);
+            mmio->write32(mmio_ctx, USB4_DART_REG_TCR(255u), 0u);
         }
         (void)apple_usb4_dart_apciec_flush_tlb(mmio, mmio_ctx, dart_len, ver_maj, ver_min);
         out_state->ActiveMode = AURA_USB4_IOMMU_DISABLED;
@@ -777,6 +801,21 @@ int apple_usb4_dart_apciec_configure(
     if (mask_hi != 0u && sid_words > 1u) {
         mmio->write32(mmio_ctx, USB4_DART_REG_ENABLE_STREAMS(1u), mask_hi);
     }
+    if (has_t6050_bypass_sids) {
+        uint32_t bypass_tcr = USB4_DART_REG_TCR_BYPASS_DART | USB4_DART_REG_TCR_BYPASS_DAPF;
+        mmio->write32(mmio_ctx, USB4_DART_REG_TTBR(253u), 0u);
+        mmio->write32(mmio_ctx, USB4_DART_REG_TCR(253u), bypass_tcr);
+        mmio->write32(mmio_ctx, USB4_DART_REG_TTBR(255u), 0u);
+        mmio->write32(mmio_ctx, USB4_DART_REG_TCR(255u), bypass_tcr);
+        mmio->write32(mmio_ctx, USB4_DART_REG_ENABLE_STREAMS(7u), (1u << 29) | (1u << 31));
+        if (is_v24) {
+            mmio->write32(mmio_ctx, 0x401Cu, 0xFFFFFFFFu);
+        }
+        if (dart_len >= 0xC000u) {
+            mmio->write32(mmio_ctx, 0xBF40u, 0xFFFFFFFFu);
+            mmio->write32(mmio_ctx, 0xBFC0u, 0xFFFFFFFFu);
+        }
+    }
 
     int flush_rc = apple_usb4_dart_apciec_flush_tlb(mmio, mmio_ctx, dart_len, ver_maj, ver_min);
     if (flush_rc != USB4_PCIE_OK) {
@@ -824,9 +863,21 @@ void apple_usb4_dart_apciec_disable(
     for (uint32_t w = 0; w < sid_words; w++) {
         mmio->write32(mmio_ctx, USB4_DART_REG_DISABLE_STREAMS(w), 0xFFFFFFFFu);
     }
+    uint32_t hw_sids = mmio->read32(mmio_ctx, USB4_DART_REG_PARAMS4) & 0x1FFu;
+    uint8_t has_t6050_bypass_sids =
+        (hw_sids >= 256u && dart_len >= (USB4_DART_REG_TTBR(255u) + 4u)) ? 1u : 0u;
+    if (has_t6050_bypass_sids) {
+        mmio->write32(mmio_ctx, USB4_DART_REG_DISABLE_STREAMS(7u), 0xFFFFFFFFu);
+    }
     for (uint32_t sid = 0; sid < num_sids && (USB4_DART_REG_TTBR(sid) + 4u) <= dart_len; sid++) {
         mmio->write32(mmio_ctx, USB4_DART_REG_TTBR(sid), 0u);
         mmio->write32(mmio_ctx, USB4_DART_REG_TCR(sid), 0u);
+    }
+    if (has_t6050_bypass_sids) {
+        mmio->write32(mmio_ctx, USB4_DART_REG_TTBR(253u), 0u);
+        mmio->write32(mmio_ctx, USB4_DART_REG_TCR(253u), 0u);
+        mmio->write32(mmio_ctx, USB4_DART_REG_TTBR(255u), 0u);
+        mmio->write32(mmio_ctx, USB4_DART_REG_TCR(255u), 0u);
     }
     (void)apple_usb4_dart_apciec_flush_tlb(mmio, mmio_ctx, dart_len, state->VerMaj, state->VerMin);
     state->Active     = 0u;
@@ -898,6 +949,9 @@ typedef struct _PCIE_BRIDGE_INFO {
     uint64_t  MaxPref64;
     uint32_t  MinMmio32;
     uint32_t  MaxMmio32;
+    uint64_t  SubReqSize;
+    uint64_t  SubReqAlign;
+    uint64_t  SubAllocBase;
 } PCIE_BRIDGE_INFO;
 
 typedef struct _PCIE_ENDPOINT_INFO {
@@ -922,6 +976,15 @@ typedef struct _PCIE_PACK_ITEM {
     uint64_t  Size;
     uint64_t  Addr;
 } PCIE_PACK_ITEM;
+
+typedef struct _PCIE_TREE_ITEM {
+    uint8_t   IsBridge;
+    uint8_t   Idx;
+    uint8_t   BarSlot;
+    uint8_t   Reserved;
+    uint64_t  Size;
+    uint64_t  Align;
+} PCIE_TREE_ITEM;
 
 static uint32_t ecam_off(uint8_t bus, uint8_t dev, uint8_t func, uint16_t reg)
 {
@@ -1108,86 +1171,238 @@ static void scan_endpoint_rebar_cap(
     }
 }
 
-/* Exact greedy largest-first packer for naturally aligned power-of-two 64-bit BARs. */
-static int pack_bars_64(
-    PCIE_PACK_ITEM *items,
-    uint32_t        count,
-    uint64_t        win_base,
-    uint64_t        win_size
+/* Sort direct children of a bridge (child bridges + endpoint BARs) descending by
+ * alignment, breaking ties by size then deterministic index. */
+static void sort_tree_items(PCIE_TREE_ITEM *items, uint32_t count)
+{
+    for (uint32_t i = 1u; i < count; i++) {
+        PCIE_TREE_ITEM key = items[i];
+        uint32_t j = i;
+        while (j > 0u) {
+            const PCIE_TREE_ITEM *prev = &items[j - 1u];
+            int swap = 0;
+            if (prev->Align < key.Align) {
+                swap = 1;
+            } else if (prev->Align == key.Align && prev->Size < key.Size) {
+                swap = 1;
+            } else if (prev->Align == key.Align && prev->Size == key.Size) {
+                if (prev->IsBridge > key.IsBridge ||
+                    (prev->IsBridge == key.IsBridge && prev->Idx > key.Idx) ||
+                    (prev->IsBridge == key.IsBridge && prev->Idx == key.Idx &&
+                     prev->BarSlot > key.BarSlot)) {
+                    swap = 1;
+                }
+            }
+            if (!swap) {
+                break;
+            }
+            items[j] = items[j - 1u];
+            j--;
+        }
+        items[j] = key;
+    }
+}
+
+static uint32_t collect_bridge_children(
+    const PCIE_BRIDGE_INFO   *bridges,
+    uint8_t                   bridge_count,
+    const PCIE_ENDPOINT_INFO *endpoints,
+    uint8_t                   endpoint_count,
+    int8_t                    parent_bridge,
+    uint8_t                   is_pref64,
+    PCIE_TREE_ITEM           *work,
+    uint32_t                  work_cap
 )
 {
-    if (count == 0u) {
+    uint32_t cnt = 0u;
+    uint8_t start_b = (parent_bridge >= 0) ? (uint8_t)(parent_bridge + 1) : 0u;
+
+    for (uint8_t cj = start_b; cj < bridge_count; cj++) {
+        if (bridges[cj].ParentBridge == parent_bridge && bridges[cj].SubReqSize > 0ULL) {
+            if (cnt < work_cap) {
+                work[cnt].IsBridge = 1u;
+                work[cnt].Idx      = cj;
+                work[cnt].BarSlot  = 0u;
+                work[cnt].Reserved = 0u;
+                work[cnt].Size     = bridges[cj].SubReqSize;
+                work[cnt].Align    = bridges[cj].SubReqAlign;
+                cnt++;
+            }
+        }
+    }
+
+    for (uint8_t ei = 0u; ei < endpoint_count; ei++) {
+        if (endpoints[ei].ParentBridge != parent_bridge) {
+            continue;
+        }
+        for (uint8_t b = 0u; b < 6u; b++) {
+            const PCIE_BAR_INFO *bar = &endpoints[ei].Bars[b];
+            if (!bar->Valid) {
+                continue;
+            }
+            uint8_t bar_pref64 = (bar->Is64 && bar->Prefetchable) ? 1u : 0u;
+            if (bar_pref64 != is_pref64) {
+                continue;
+            }
+            if (cnt < work_cap) {
+                work[cnt].IsBridge = 0u;
+                work[cnt].Idx      = ei;
+                work[cnt].BarSlot  = b;
+                work[cnt].Reserved = 0u;
+                work[cnt].Size     = bar->Size;
+                work[cnt].Align    = bar->Size;
+                cnt++;
+            }
+        }
+    }
+
+    sort_tree_items(work, cnt);
+    return cnt;
+}
+
+/* Bridge-aware hierarchical packer guaranteeing strictly disjoint 1 MiB-aligned
+ * apertures for every sibling PCI-to-PCI bridge subtree. Relies on bridges[]
+ * being constructed in DFS pre-order (ParentBridge < bi). */
+static int pack_bridge_tree(
+    PCIE_BRIDGE_INFO         *bridges,
+    uint8_t                   bridge_count,
+    const PCIE_ENDPOINT_INFO *endpoints,
+    uint8_t                   endpoint_count,
+    uint8_t                   is_pref64,
+    uint64_t                  win_base,
+    uint64_t                  win_size,
+    PCIE_TREE_ITEM           *work,
+    uint32_t                  work_cap,
+    PCIE_PACK_ITEM           *out_items,
+    uint32_t                  out_items_cap,
+    uint32_t                 *out_item_count
+)
+{
+    if (out_item_count) {
+        *out_item_count = 0u;
+    }
+
+    for (uint8_t bi = 0u; bi < bridge_count; bi++) {
+        bridges[bi].SubReqSize   = 0ULL;
+        bridges[bi].SubReqAlign  = 0ULL;
+        bridges[bi].SubAllocBase = 0ULL;
+    }
+
+    uint32_t total_bars = 0u;
+    for (uint8_t ei = 0u; ei < endpoint_count; ei++) {
+        for (uint8_t b = 0u; b < 6u; b++) {
+            const PCIE_BAR_INFO *bar = &endpoints[ei].Bars[b];
+            if (!bar->Valid) {
+                continue;
+            }
+            uint8_t bar_pref64 = (bar->Is64 && bar->Prefetchable) ? 1u : 0u;
+            if (bar_pref64 != is_pref64) {
+                continue;
+            }
+            if (!is_power_of_two_u64(bar->Size) || (!is_pref64 && bar->Size > UINT32_MAX)) {
+                return 0;
+            }
+            total_bars++;
+        }
+    }
+
+    if (total_bars == 0u) {
         return 1;
     }
     if (win_size == 0ULL || win_base > UINT64_MAX - win_size) {
         return 0;
     }
-
-    /* Insertion sort descending by Size (count <= 192). */
-    for (uint32_t i = 1; i < count; i++) {
-        PCIE_PACK_ITEM key = items[i];
-        uint32_t j = i;
-        while (j > 0u && items[j - 1u].Size < key.Size) {
-            items[j] = items[j - 1u];
-            j--;
-        }
-        items[j] = key;
-    }
-
-    uint64_t cur = win_base;
-    uint64_t end = win_base + win_size;
-    for (uint32_t i = 0; i < count; i++) {
-        uint64_t sz = items[i].Size;
-        if (!is_power_of_two_u64(sz)) {
-            return 0;
-        }
-        uint64_t aligned = align_up_u64(cur, sz);
-        if (aligned == UINT64_MAX || aligned > end || sz > end - aligned) {
-            return 0;
-        }
-        items[i].Addr = aligned;
-        cur = aligned + sz;
-    }
-    return 1;
-}
-
-static int pack_bars_32(
-    PCIE_PACK_ITEM *items,
-    uint32_t        count,
-    uint32_t        win_base,
-    uint32_t        win_size
-)
-{
-    if (count == 0u) {
-        return 1;
-    }
-    if (win_size == 0u || win_base > UINT32_MAX - win_size) {
+    if (!is_pref64 && (win_base > UINT32_MAX || win_size > UINT32_MAX ||
+                       win_base + win_size > 0x100000000ULL)) {
         return 0;
     }
 
-    for (uint32_t i = 1; i < count; i++) {
-        PCIE_PACK_ITEM key = items[i];
-        uint32_t j = i;
-        while (j > 0u && items[j - 1u].Size < key.Size) {
-            items[j] = items[j - 1u];
-            j--;
+    /* Pass 1 (bottom-up): compute 1 MiB-aligned window size & max alignment per bridge. */
+    for (int bi = (int)bridge_count - 1; bi >= 0; bi--) {
+        uint32_t cnt = collect_bridge_children(bridges, bridge_count, endpoints, endpoint_count,
+                                               (int8_t)bi, is_pref64, work, work_cap);
+        if (cnt == 0u) {
+            continue;
         }
-        items[j] = key;
+        uint64_t off = 0ULL;
+        uint64_t max_align = 0x100000ULL;
+        for (uint32_t k = 0u; k < cnt; k++) {
+            if (work[k].Align > max_align) {
+                max_align = work[k].Align;
+            }
+            uint64_t aligned = align_up_u64(off, work[k].Align);
+            if (aligned == UINT64_MAX || work[k].Size > UINT64_MAX - aligned) {
+                return 0;
+            }
+            off = aligned + work[k].Size;
+        }
+        uint64_t total = align_up_u64(off, 0x100000ULL);
+        if (total == UINT64_MAX) {
+            return 0;
+        }
+        bridges[bi].SubReqSize  = total;
+        bridges[bi].SubReqAlign = max_align;
     }
 
-    uint32_t cur = win_base;
-    uint32_t end = win_base + win_size;
-    for (uint32_t i = 0; i < count; i++) {
-        if (items[i].Size > UINT32_MAX || !is_power_of_two_u64(items[i].Size)) {
-            return 0;
+    /* Pass 2 (top-down): assign strictly disjoint addresses to root items and each bridge subtree. */
+    uint32_t out_n = 0u;
+    uint64_t win_end = win_base + win_size;
+    {
+        uint32_t cnt = collect_bridge_children(bridges, bridge_count, endpoints, endpoint_count,
+                                               -1, is_pref64, work, work_cap);
+        uint64_t cur = win_base;
+        for (uint32_t k = 0u; k < cnt; k++) {
+            uint64_t aligned = align_up_u64(cur, work[k].Align);
+            if (aligned == UINT64_MAX || aligned > win_end || work[k].Size > win_end - aligned) {
+                return 0;
+            }
+            if (work[k].IsBridge) {
+                bridges[work[k].Idx].SubAllocBase = aligned;
+            } else if (out_items != NULL) {
+                if (out_n >= out_items_cap) {
+                    return 0;
+                }
+                out_items[out_n].EpIdx   = work[k].Idx;
+                out_items[out_n].BarSlot = work[k].BarSlot;
+                out_items[out_n].Size    = work[k].Size;
+                out_items[out_n].Addr    = aligned;
+                out_n++;
+            }
+            cur = aligned + work[k].Size;
         }
-        uint32_t sz = (uint32_t)items[i].Size;
-        uint32_t aligned = align_up_u32(cur, sz);
-        if (aligned == UINT32_MAX || aligned > end || sz > end - aligned) {
-            return 0;
+    }
+
+    for (uint8_t bi = 0u; bi < bridge_count; bi++) {
+        if (bridges[bi].SubReqSize == 0ULL) {
+            continue;
         }
-        items[i].Addr = (uint64_t)aligned;
-        cur = aligned + sz;
+        uint32_t cnt = collect_bridge_children(bridges, bridge_count, endpoints, endpoint_count,
+                                               (int8_t)bi, is_pref64, work, work_cap);
+        uint64_t cur   = bridges[bi].SubAllocBase;
+        uint64_t limit = cur + bridges[bi].SubReqSize;
+        for (uint32_t k = 0u; k < cnt; k++) {
+            uint64_t aligned = align_up_u64(cur, work[k].Align);
+            if (aligned == UINT64_MAX || aligned > limit || work[k].Size > limit - aligned) {
+                return 0;
+            }
+            if (work[k].IsBridge) {
+                bridges[work[k].Idx].SubAllocBase = aligned;
+            } else if (out_items != NULL) {
+                if (out_n >= out_items_cap) {
+                    return 0;
+                }
+                out_items[out_n].EpIdx   = work[k].Idx;
+                out_items[out_n].BarSlot = work[k].BarSlot;
+                out_items[out_n].Size    = work[k].Size;
+                out_items[out_n].Addr    = aligned;
+                out_n++;
+            }
+            cur = aligned + work[k].Size;
+        }
+    }
+
+    if (out_item_count) {
+        *out_item_count = out_n;
     }
     return 1;
 }
@@ -1228,16 +1443,32 @@ static void propagate_bridge_windows(
     }
 }
 
-int apple_usb4_pcie_enumerate_and_configure(
+typedef struct _PCIE_ENUM_SCRATCH {
+    PCIE_BRIDGE_INFO   Bridges[USB4_PCIE_MAX_BRIDGES];
+    PCIE_ENDPOINT_INFO Endpoints[USB4_PCIE_MAX_ENDPOINTS];
+    PCIE_TREE_ITEM     TreeWork[USB4_PCIE_MAX_BRIDGES + USB4_PCIE_MAX_ENDPOINTS * 6u];
+    PCIE_PACK_ITEM     Items64[USB4_PCIE_MAX_ENDPOINTS * 3u];
+    PCIE_PACK_ITEM     Items32[USB4_PCIE_MAX_ENDPOINTS * 6u];
+} PCIE_ENUM_SCRATCH;
+
+size_t apple_usb4_pcie_enum_scratch_size(void)
+{
+    return sizeof(PCIE_ENUM_SCRATCH);
+}
+
+int apple_usb4_pcie_enumerate_and_configure_with_scratch(
     const APPLE_USB4_MMIO_OPS        *ecam,
     void                             *ecam_ctx,
     uint32_t                          ecam_len,
     const AURA_USB4_PORT_PCI_WINDOWS *port_win,
     uint8_t                           rebar_enable,
+    void                             *scratch_mem,
+    size_t                            scratch_size,
     APPLE_USB4_PCIE_ENUM_RESULT      *out_result
 )
 {
-    if (!ecam || !ecam->read32 || !ecam->write32 || !out_result || ecam_len < 0x100000u) {
+    if (!ecam || !ecam->read32 || !ecam->write32 || !out_result ||
+        ecam_len < 0x100000u || !scratch_mem || scratch_size < sizeof(PCIE_ENUM_SCRATCH)) {
         return USB4_PCIE_ERR_INVALID_PARAM;
     }
 
@@ -1258,174 +1489,225 @@ int apple_usb4_pcie_enumerate_and_configure(
         out_result->DownstreamId = ecam_read32(ecam, ecam_ctx, ecam_len, 1u, 0u, 0u, USB4_PCI_REG_VENDOR_DEVICE);
     }
 
-    PCIE_BRIDGE_INFO   bridges[USB4_PCIE_MAX_BRIDGES];
-    PCIE_ENDPOINT_INFO endpoints[USB4_PCIE_MAX_ENDPOINTS];
+    PCIE_ENUM_SCRATCH  *ws        = (PCIE_ENUM_SCRATCH *)scratch_mem;
+    PCIE_BRIDGE_INFO   *bridges   = ws->Bridges;
+    PCIE_ENDPOINT_INFO *endpoints = ws->Endpoints;
     uint8_t bridge_count   = 0u;
     uint8_t endpoint_count = 0u;
-    zero_bytes(bridges, sizeof(bridges));
-    zero_bytes(endpoints, sizeof(endpoints));
+    zero_bytes(ws, sizeof(*ws));
 
-    /* Iterative BFS bus enumeration starting from bus 0. */
-    typedef struct _BUS_WORK {
+    /* Iterative DFS bus enumeration starting from bus 0.
+     * Pre-clears sibling bridge secondary/subordinate bus numbers on each bus
+     * before descending one child bridge at a time with sub=max_bus, then
+     * tightens sub upon return so multi-level switches and rescans never
+     * produce overlapping bus apertures. */
+    typedef struct _DFS_FRAME {
         uint8_t Bus;
         int8_t  ParentBridge;
-    } BUS_WORK;
-    BUS_WORK queue[16];
-    uint8_t  visited_bus[256];
+        uint8_t NextDev;
+        uint8_t NextFunc;
+        uint8_t Cleared;
+    } DFS_FRAME;
+    DFS_FRAME stack[16];
+    uint8_t   visited_bus[256];
     zero_bytes(visited_bus, sizeof(visited_bus));
 
-    uint32_t q_head = 0u;
-    uint32_t q_tail = 0u;
+    uint32_t sp = 0u;
     uint8_t  next_free_bus = 1u;
-    queue[q_tail].Bus          = 0u;
-    queue[q_tail].ParentBridge = -1;
-    q_tail++;
+    stack[sp].Bus          = 0u;
+    stack[sp].ParentBridge = -1;
+    stack[sp].NextDev      = 0u;
+    stack[sp].NextFunc     = 0u;
+    stack[sp].Cleared      = 0u;
+    sp++;
     visited_bus[0] = 1u;
 
-    while (q_head < q_tail) {
-        BUS_WORK cur = queue[q_head++];
-        uint8_t max_dev = (cur.Bus == 0u) ? 1u : 32u;
+    while (sp > 0u) {
+        DFS_FRAME *cur = &stack[sp - 1u];
+        uint8_t max_dev = (cur->Bus == 0u) ? 1u : 32u;
 
-        for (uint8_t dev = 0u; dev < max_dev; dev++) {
-            uint32_t vd0 = ecam_read32(ecam, ecam_ctx, ecam_len, cur.Bus, dev, 0u, USB4_PCI_REG_VENDOR_DEVICE);
-            if ((vd0 & 0xFFFFu) == USB4_PCI_VENDOR_INVALID || vd0 == 0u) {
-                continue;
-            }
-            uint32_t hdr0 = ecam_read32(ecam, ecam_ctx, ecam_len, cur.Bus, dev, 0u, USB4_PCI_REG_HEADER_TYPE);
-            uint8_t  ht0  = (uint8_t)((hdr0 >> 16) & 0xFFu);
-            uint8_t  max_func = ((ht0 & USB4_PCI_HEADER_MULTIFUNC) != 0u) ? 8u : 1u;
-
-            for (uint8_t func = 0u; func < max_func; func++) {
-                uint32_t vd = (func == 0u) ? vd0 : ecam_read32(ecam, ecam_ctx, ecam_len, cur.Bus, dev, func, USB4_PCI_REG_VENDOR_DEVICE);
-                if ((vd & 0xFFFFu) == USB4_PCI_VENDOR_INVALID || vd == 0u) {
+        if (!cur->Cleared) {
+            cur->Cleared = 1u;
+            for (uint8_t d = 0u; d < max_dev; d++) {
+                uint32_t vd0 = ecam_read32(ecam, ecam_ctx, ecam_len, cur->Bus, d, 0u, USB4_PCI_REG_VENDOR_DEVICE);
+                if ((vd0 & 0xFFFFu) == USB4_PCI_VENDOR_INVALID || vd0 == 0u) {
                     continue;
                 }
-                uint32_t cls_rev = ecam_read32(ecam, ecam_ctx, ecam_len, cur.Bus, dev, func, USB4_PCI_REG_CLASS_REV);
-                uint32_t hdr_reg = (func == 0u) ? hdr0 : ecam_read32(ecam, ecam_ctx, ecam_len, cur.Bus, dev, func, USB4_PCI_REG_HEADER_TYPE);
-                uint8_t  ht      = (uint8_t)((hdr_reg >> 16) & USB4_PCI_HEADER_TYPE_MASK);
-
-                if (cur.Bus > 0u && out_result->DownstreamId == 0xFFFFFFFFu) {
-                    out_result->DownstreamId = vd;
-                }
-                if (cur.Bus > 0u) {
-                    out_result->LinkUp = 1u;
-                }
-
-                if (ht == USB4_PCI_HEADER_TYPE_BRIDGE) {
-                    if (bridge_count >= USB4_PCIE_MAX_BRIDGES) {
+                uint32_t hdr0 = ecam_read32(ecam, ecam_ctx, ecam_len, cur->Bus, d, 0u, USB4_PCI_REG_HEADER_TYPE);
+                uint8_t  ht0  = (uint8_t)((hdr0 >> 16) & 0xFFu);
+                uint8_t  mf   = ((ht0 & USB4_PCI_HEADER_MULTIFUNC) != 0u) ? 8u : 1u;
+                for (uint8_t fn = 0u; fn < mf; fn++) {
+                    uint32_t vd = (fn == 0u) ? vd0 : ecam_read32(ecam, ecam_ctx, ecam_len, cur->Bus, d, fn, USB4_PCI_REG_VENDOR_DEVICE);
+                    if ((vd & 0xFFFFu) == USB4_PCI_VENDOR_INVALID || vd == 0u) {
                         continue;
                     }
-                    uint32_t bus_reg = ecam_read32(ecam, ecam_ctx, ecam_len, cur.Bus, dev, func, USB4_PCI_REG_BUS_NUMBERS);
-                    uint8_t  sec_bus = (uint8_t)((bus_reg >> 8) & 0xFFu);
-                    uint8_t  sub_bus = (uint8_t)((bus_reg >> 16) & 0xFFu);
-
-                    if (sec_bus == 0u || sec_bus <= cur.Bus || sec_bus > max_bus) {
-                        while (next_free_bus <= max_bus && visited_bus[next_free_bus]) {
-                            next_free_bus++;
-                        }
-                        if (next_free_bus > max_bus) {
-                            continue;
-                        }
-                        sec_bus = next_free_bus++;
-                        sub_bus = max_bus;
-                        uint32_t new_bus_reg = (bus_reg & 0xFF000000u) |
-                                               ((uint32_t)sub_bus << 16) |
-                                               ((uint32_t)sec_bus << 8) |
-                                               (uint32_t)cur.Bus;
-                        ecam_write32(ecam, ecam_ctx, ecam_len, cur.Bus, dev, func,
-                                     USB4_PCI_REG_BUS_NUMBERS, new_bus_reg);
-                    } else if (sub_bus < sec_bus || sub_bus > max_bus) {
-                        sub_bus = max_bus;
+                    uint32_t hr = (fn == 0u) ? hdr0 : ecam_read32(ecam, ecam_ctx, ecam_len, cur->Bus, d, fn, USB4_PCI_REG_HEADER_TYPE);
+                    if ((uint8_t)((hr >> 16) & USB4_PCI_HEADER_TYPE_MASK) == USB4_PCI_HEADER_TYPE_BRIDGE) {
+                        uint32_t br = ecam_read32(ecam, ecam_ctx, ecam_len, cur->Bus, d, fn, USB4_PCI_REG_BUS_NUMBERS);
+                        ecam_write32(ecam, ecam_ctx, ecam_len, cur->Bus, d, fn, USB4_PCI_REG_BUS_NUMBERS,
+                                     (br & 0xFF000000u) | (uint32_t)cur->Bus);
                     }
-
-                    uint8_t bi = bridge_count++;
-                    bridges[bi].Bus            = cur.Bus;
-                    bridges[bi].Dev            = dev;
-                    bridges[bi].Func           = func;
-                    bridges[bi].ParentBridge   = cur.ParentBridge;
-                    bridges[bi].PrimaryBus     = cur.Bus;
-                    bridges[bi].SecondaryBus   = sec_bus;
-                    bridges[bi].SubordinateBus = sub_bus;
-
-                    if (sec_bus <= max_bus && !visited_bus[sec_bus] && q_tail < 16u) {
-                        visited_bus[sec_bus] = 1u;
-                        queue[q_tail].Bus          = sec_bus;
-                        queue[q_tail].ParentBridge = (int8_t)bi;
-                        q_tail++;
-                    }
-                } else if (ht == USB4_PCI_HEADER_TYPE_ENDPOINT) {
-                    if (endpoint_count >= USB4_PCIE_MAX_ENDPOINTS) {
-                        continue;
-                    }
-                    PCIE_ENDPOINT_INFO *ep = &endpoints[endpoint_count++];
-                    ep->Bus          = cur.Bus;
-                    ep->Dev          = dev;
-                    ep->Func         = func;
-                    ep->ParentBridge = cur.ParentBridge;
-                    ep->VendorId     = (uint16_t)(vd & 0xFFFFu);
-                    ep->DeviceId     = (uint16_t)((vd >> 16) & 0xFFFFu);
-                    ep->ClassCode    = (cls_rev >> 8) & 0xFFFFFFu;
-                    ep->IsDisplay    = (((ep->ClassCode >> 16) & 0xFFu) == USB4_PCI_CLASS_DISPLAY) ? 1u : 0u;
-
-                    /* Disable MSE/IOSE while probing BAR masks and Resizable BAR capabilities. */
-                    uint32_t cmd_sts = ecam_read32(ecam, ecam_ctx, ecam_len, ep->Bus, ep->Dev, ep->Func,
-                                                   USB4_PCI_REG_COMMAND_STATUS);
-                    uint16_t orig_cmd = (uint16_t)(cmd_sts & 0xFFFFu);
-                    ecam_write32(ecam, ecam_ctx, ecam_len, ep->Bus, ep->Dev, ep->Func,
-                                 USB4_PCI_REG_COMMAND_STATUS,
-                                 (uint32_t)(orig_cmd & ~(USB4_PCI_CMD_IO | USB4_PCI_CMD_MEMORY)));
-
-                    for (uint8_t b = 0u; b < 6u; ) {
-                        uint8_t is64 = 0u, pref = 0u;
-                        uint64_t sz = probe_single_bar_size(ecam, ecam_ctx, ecam_len,
-                                                            ep->Bus, ep->Dev, ep->Func,
-                                                            b, &is64, &pref);
-                        if (sz > 0ULL) {
-                            ep->Bars[b].Valid        = 1u;
-                            ep->Bars[b].BarIndex     = b;
-                            ep->Bars[b].Is64         = is64;
-                            ep->Bars[b].Prefetchable = pref;
-                            ep->Bars[b].Size         = sz;
-                        }
-                        b = (uint8_t)(b + (is64 ? 2u : 1u));
-                    }
-
-                    scan_endpoint_rebar_cap(ecam, ecam_ctx, ecam_len, ep);
                 }
             }
+        }
+
+        if (cur->NextDev >= max_dev) {
+            int8_t pb = cur->ParentBridge;
+            sp--;
+            if (pb >= 0 && (uint8_t)pb < bridge_count) {
+                uint8_t sub = (next_free_bus > 1u && (uint8_t)(next_free_bus - 1u) >= bridges[pb].SecondaryBus)
+                                  ? (uint8_t)(next_free_bus - 1u)
+                                  : bridges[pb].SecondaryBus;
+                bridges[pb].SubordinateBus = sub;
+                uint32_t bus_reg = ecam_read32(ecam, ecam_ctx, ecam_len,
+                                               bridges[pb].Bus, bridges[pb].Dev, bridges[pb].Func,
+                                               USB4_PCI_REG_BUS_NUMBERS);
+                uint32_t new_bus_reg = (bus_reg & 0xFF000000u) |
+                                       ((uint32_t)sub << 16) |
+                                       ((uint32_t)bridges[pb].SecondaryBus << 8) |
+                                       (uint32_t)bridges[pb].PrimaryBus;
+                ecam_write32(ecam, ecam_ctx, ecam_len,
+                             bridges[pb].Bus, bridges[pb].Dev, bridges[pb].Func,
+                             USB4_PCI_REG_BUS_NUMBERS, new_bus_reg);
+            }
+            continue;
+        }
+
+        uint8_t dev  = cur->NextDev;
+        uint8_t func = cur->NextFunc;
+        uint32_t vd0 = ecam_read32(ecam, ecam_ctx, ecam_len, cur->Bus, dev, 0u, USB4_PCI_REG_VENDOR_DEVICE);
+        if ((vd0 & 0xFFFFu) == USB4_PCI_VENDOR_INVALID || vd0 == 0u) {
+            cur->NextDev++;
+            cur->NextFunc = 0u;
+            continue;
+        }
+        uint32_t hdr0 = ecam_read32(ecam, ecam_ctx, ecam_len, cur->Bus, dev, 0u, USB4_PCI_REG_HEADER_TYPE);
+        uint8_t  ht0  = (uint8_t)((hdr0 >> 16) & 0xFFu);
+        uint8_t  max_func = ((ht0 & USB4_PCI_HEADER_MULTIFUNC) != 0u) ? 8u : 1u;
+        if (func >= max_func) {
+            cur->NextDev++;
+            cur->NextFunc = 0u;
+            continue;
+        }
+        if ((uint8_t)(func + 1u) < max_func) {
+            cur->NextFunc = (uint8_t)(func + 1u);
+        } else {
+            cur->NextDev++;
+            cur->NextFunc = 0u;
+        }
+
+        uint32_t vd = (func == 0u) ? vd0 : ecam_read32(ecam, ecam_ctx, ecam_len, cur->Bus, dev, func, USB4_PCI_REG_VENDOR_DEVICE);
+        if ((vd & 0xFFFFu) == USB4_PCI_VENDOR_INVALID || vd == 0u) {
+            continue;
+        }
+        uint32_t cls_rev = ecam_read32(ecam, ecam_ctx, ecam_len, cur->Bus, dev, func, USB4_PCI_REG_CLASS_REV);
+        uint32_t hdr_reg = (func == 0u) ? hdr0 : ecam_read32(ecam, ecam_ctx, ecam_len, cur->Bus, dev, func, USB4_PCI_REG_HEADER_TYPE);
+        uint8_t  ht      = (uint8_t)((hdr_reg >> 16) & USB4_PCI_HEADER_TYPE_MASK);
+
+        if (cur->Bus > 0u && out_result->DownstreamId == 0xFFFFFFFFu) {
+            out_result->DownstreamId = vd;
+        }
+        if (cur->Bus > 0u) {
+            out_result->LinkUp = 1u;
+        }
+
+        if (ht == USB4_PCI_HEADER_TYPE_BRIDGE) {
+            if (bridge_count >= USB4_PCIE_MAX_BRIDGES || sp >= 16u) {
+                continue;
+            }
+            while (next_free_bus <= max_bus && visited_bus[next_free_bus]) {
+                next_free_bus++;
+            }
+            if (next_free_bus > max_bus) {
+                continue;
+            }
+            uint8_t sec_bus = next_free_bus++;
+            uint8_t sub_bus = max_bus;
+            uint32_t bus_reg = ecam_read32(ecam, ecam_ctx, ecam_len, cur->Bus, dev, func, USB4_PCI_REG_BUS_NUMBERS);
+            uint32_t new_bus_reg = (bus_reg & 0xFF000000u) |
+                                   ((uint32_t)sub_bus << 16) |
+                                   ((uint32_t)sec_bus << 8) |
+                                   (uint32_t)cur->Bus;
+            ecam_write32(ecam, ecam_ctx, ecam_len, cur->Bus, dev, func,
+                         USB4_PCI_REG_BUS_NUMBERS, new_bus_reg);
+
+            uint8_t bi = bridge_count++;
+            bridges[bi].Bus            = cur->Bus;
+            bridges[bi].Dev            = dev;
+            bridges[bi].Func           = func;
+            bridges[bi].ParentBridge   = cur->ParentBridge;
+            bridges[bi].PrimaryBus     = cur->Bus;
+            bridges[bi].SecondaryBus   = sec_bus;
+            bridges[bi].SubordinateBus = sub_bus;
+
+            visited_bus[sec_bus]   = 1u;
+            stack[sp].Bus          = sec_bus;
+            stack[sp].ParentBridge = (int8_t)bi;
+            stack[sp].NextDev      = 0u;
+            stack[sp].NextFunc     = 0u;
+            stack[sp].Cleared      = 0u;
+            sp++;
+        } else if (ht == USB4_PCI_HEADER_TYPE_ENDPOINT) {
+            if (endpoint_count >= USB4_PCIE_MAX_ENDPOINTS) {
+                continue;
+            }
+            PCIE_ENDPOINT_INFO *ep = &endpoints[endpoint_count++];
+            ep->Bus          = cur->Bus;
+            ep->Dev          = dev;
+            ep->Func         = func;
+            ep->ParentBridge = cur->ParentBridge;
+            ep->VendorId     = (uint16_t)(vd & 0xFFFFu);
+            ep->DeviceId     = (uint16_t)((vd >> 16) & 0xFFFFu);
+            ep->ClassCode    = (cls_rev >> 8) & 0xFFFFFFu;
+            ep->IsDisplay    = (((ep->ClassCode >> 16) & 0xFFu) == USB4_PCI_CLASS_DISPLAY) ? 1u : 0u;
+
+            /* Disable MSE/IOSE while probing BAR masks and Resizable BAR capabilities. */
+            uint32_t cmd_sts = ecam_read32(ecam, ecam_ctx, ecam_len, ep->Bus, ep->Dev, ep->Func,
+                                           USB4_PCI_REG_COMMAND_STATUS);
+            uint16_t orig_cmd = (uint16_t)(cmd_sts & 0xFFFFu);
+            ecam_write32(ecam, ecam_ctx, ecam_len, ep->Bus, ep->Dev, ep->Func,
+                         USB4_PCI_REG_COMMAND_STATUS,
+                         (uint32_t)(orig_cmd & ~(USB4_PCI_CMD_IO | USB4_PCI_CMD_MEMORY)));
+
+            for (uint8_t b = 0u; b < 6u; ) {
+                uint8_t is64 = 0u, pref = 0u;
+                uint64_t sz = probe_single_bar_size(ecam, ecam_ctx, ecam_len,
+                                                    ep->Bus, ep->Dev, ep->Func,
+                                                    b, &is64, &pref);
+                if (sz > 0ULL) {
+                    ep->Bars[b].Valid        = 1u;
+                    ep->Bars[b].BarIndex     = b;
+                    ep->Bars[b].Is64         = is64;
+                    ep->Bars[b].Prefetchable = pref;
+                    ep->Bars[b].Size         = sz;
+                }
+                b = (uint8_t)(b + (is64 ? 2u : 1u));
+            }
+
+            scan_endpoint_rebar_cap(ecam, ecam_ctx, ecam_len, ep);
         }
     }
 
     out_result->BridgeCount   = bridge_count;
     out_result->EndpointCount = endpoint_count;
 
-    /* Tighten SubordinateBus on each Type 1 bridge to the exact max bus in its subtree. */
-    if (bridge_count > 0u) {
-        uint8_t subtree_max[USB4_PCIE_MAX_BRIDGES];
-        for (uint8_t bi = 0u; bi < bridge_count; bi++) {
-            subtree_max[bi] = bridges[bi].SecondaryBus;
+    /* Record discovered BDFs for PORT_RID2SID programming: endpoints first
+     * (DMA requesters), followed by bridges up to the 16-slot hardware limit. */
+    {
+        uint32_t out_n = 0u;
+        for (uint8_t ei = 0u; ei < endpoint_count && out_n < USB4_APCIEC_PORT_RID2SID_SLOTS; ei++) {
+            uint16_t bdf = (uint16_t)(((uint16_t)endpoints[ei].Bus << 8) |
+                                      ((uint16_t)(endpoints[ei].Dev & 0x1Fu) << 3) |
+                                      (uint16_t)(endpoints[ei].Func & 0x7u));
+            out_result->DiscoveredBdfs[out_n++] = bdf;
         }
-        for (int bi = (int)bridge_count - 1; bi >= 0; bi--) {
-            int8_t p = bridges[bi].ParentBridge;
-            if (p >= 0 && (uint8_t)p < bridge_count && subtree_max[bi] > subtree_max[p]) {
-                subtree_max[p] = subtree_max[bi];
-            }
+        for (uint8_t bi = 0u; bi < bridge_count && out_n < USB4_APCIEC_PORT_RID2SID_SLOTS; bi++) {
+            uint16_t bdf = (uint16_t)(((uint16_t)bridges[bi].Bus << 8) |
+                                      ((uint16_t)(bridges[bi].Dev & 0x1Fu) << 3) |
+                                      (uint16_t)(bridges[bi].Func & 0x7u));
+            out_result->DiscoveredBdfs[out_n++] = bdf;
         }
-        for (uint8_t bi = 0u; bi < bridge_count; bi++) {
-            if (bridges[bi].SubordinateBus != subtree_max[bi]) {
-                bridges[bi].SubordinateBus = subtree_max[bi];
-                uint32_t bus_reg = ecam_read32(ecam, ecam_ctx, ecam_len,
-                                               bridges[bi].Bus, bridges[bi].Dev, bridges[bi].Func,
-                                               USB4_PCI_REG_BUS_NUMBERS);
-                uint32_t new_bus_reg = (bus_reg & 0xFF000000u) |
-                                       ((uint32_t)bridges[bi].SubordinateBus << 16) |
-                                       ((uint32_t)bridges[bi].SecondaryBus << 8) |
-                                       (uint32_t)bridges[bi].PrimaryBus;
-                ecam_write32(ecam, ecam_ctx, ecam_len,
-                             bridges[bi].Bus, bridges[bi].Dev, bridges[bi].Func,
-                             USB4_PCI_REG_BUS_NUMBERS, new_bus_reg);
-            }
-        }
+        out_result->DiscoveredBdfCount = out_n;
     }
 
     if (endpoint_count == 0u) {
@@ -1457,36 +1739,14 @@ int apple_usb4_pcie_enumerate_and_configure(
 
                 for (uint8_t b = 0u; b < 6u; b++) {
                     PCIE_BAR_INFO *bar = &ep->Bars[b];
-                    if (!bar->Valid || !bar->IsRebar || !bar->Is64) {
+                    if (!bar->Valid || !bar->IsRebar || !bar->Is64 || !bar->Prefetchable) {
                         continue;
                     }
 
-                    /* Collect all 64-bit BARs across all endpoints to dry-run exact packing. */
-                    PCIE_PACK_ITEM trial[USB4_PCIE_MAX_ENDPOINTS * 3u];
-                    uint32_t       trial_cnt = 0u;
-                    uint32_t       self_slot = UINT32_MAX;
-                    for (uint8_t oe = 0u; oe < endpoint_count; oe++) {
-                        for (uint8_t ob = 0u; ob < 6u; ob++) {
-                            if (endpoints[oe].Bars[ob].Valid && endpoints[oe].Bars[ob].Is64) {
-                                if (oe == ei && ob == b) {
-                                    self_slot = trial_cnt;
-                                }
-                                if (trial_cnt < (uint32_t)(USB4_PCIE_MAX_ENDPOINTS * 3u)) {
-                                    trial[trial_cnt].EpIdx   = oe;
-                                    trial[trial_cnt].BarSlot = ob;
-                                    trial[trial_cnt].Size    = endpoints[oe].Bars[ob].Size;
-                                    trial[trial_cnt].Addr    = 0ULL;
-                                    trial_cnt++;
-                                }
-                            }
-                        }
-                    }
-                    if (self_slot == UINT32_MAX) {
-                        continue;
-                    }
-
-                    /* Pick largest supported ReBAR size code that fits with all other 64-bit BARs. */
+                    /* Pick largest supported ReBAR size code that fits with all other
+                     * 64-bit prefetchable BARs under disjoint 1 MiB bridge apertures. */
                     int best_code = -1;
+                    uint64_t orig_sz = bar->Size;
                     for (int code = 43; code >= 0; code--) {
                         if ((bar->RebarSupportedMask & (1ULL << (unsigned)code)) == 0ULL) {
                             continue;
@@ -1499,10 +1759,14 @@ int apple_usb4_pcie_enumerate_and_configure(
                             continue;
                         }
 
-                        PCIE_PACK_ITEM copy_trial[USB4_PCIE_MAX_ENDPOINTS * 3u];
-                        copy_bytes(copy_trial, trial, (size_t)trial_cnt * sizeof(PCIE_PACK_ITEM));
-                        copy_trial[self_slot].Size = cand_sz;
-                        if (pack_bars_64(copy_trial, trial_cnt, win64_base, win64_size)) {
+                        bar->Size = cand_sz;
+                        int fits = pack_bridge_tree(bridges, bridge_count, endpoints, endpoint_count,
+                                                    1u, win64_base, win64_size,
+                                                    ws->TreeWork,
+                                                    (uint32_t)(sizeof(ws->TreeWork) / sizeof(ws->TreeWork[0])),
+                                                    NULL, 0u, NULL);
+                        bar->Size = orig_sz;
+                        if (fits) {
                             best_code = code;
                             break;
                         }
@@ -1535,39 +1799,17 @@ int apple_usb4_pcie_enumerate_and_configure(
         }
     }
 
-    /* Final resource packing & BAR programming for all 64-bit and 32-bit MMIO BARs. */
-    PCIE_PACK_ITEM items64[USB4_PCIE_MAX_ENDPOINTS * 3u];
-    PCIE_PACK_ITEM items32[USB4_PCIE_MAX_ENDPOINTS * 6u];
+    /* Final bridge-aware resource packing & BAR programming for all 64-bit pref and 32-bit BARs. */
+    PCIE_PACK_ITEM *items64 = ws->Items64;
+    PCIE_PACK_ITEM *items32 = ws->Items32;
     uint32_t cnt64 = 0u;
     uint32_t cnt32 = 0u;
 
-    for (uint8_t ei = 0u; ei < endpoint_count; ei++) {
-        for (uint8_t b = 0u; b < 6u; b++) {
-            PCIE_BAR_INFO *bar = &endpoints[ei].Bars[b];
-            if (!bar->Valid) {
-                continue;
-            }
-            if (bar->Is64) {
-                if (cnt64 < (uint32_t)(USB4_PCIE_MAX_ENDPOINTS * 3u)) {
-                    items64[cnt64].EpIdx   = ei;
-                    items64[cnt64].BarSlot = b;
-                    items64[cnt64].Size    = bar->Size;
-                    items64[cnt64].Addr    = 0ULL;
-                    cnt64++;
-                }
-            } else {
-                if (cnt32 < (uint32_t)(USB4_PCIE_MAX_ENDPOINTS * 6u)) {
-                    items32[cnt32].EpIdx   = ei;
-                    items32[cnt32].BarSlot = b;
-                    items32[cnt32].Size    = bar->Size;
-                    items32[cnt32].Addr    = 0ULL;
-                    cnt32++;
-                }
-            }
-        }
-    }
-
-    if (cnt64 > 0u && pack_bars_64(items64, cnt64, win64_base, win64_size)) {
+    if (pack_bridge_tree(bridges, bridge_count, endpoints, endpoint_count,
+                         1u, win64_base, win64_size,
+                         ws->TreeWork, (uint32_t)(sizeof(ws->TreeWork) / sizeof(ws->TreeWork[0])),
+                         items64, (uint32_t)(USB4_PCIE_MAX_ENDPOINTS * 3u), &cnt64) &&
+        cnt64 > 0u) {
         uint64_t min64 = UINT64_MAX;
         uint64_t max64 = 0ULL;
         for (uint32_t i = 0; i < cnt64; i++) {
@@ -1596,7 +1838,11 @@ int apple_usb4_pcie_enumerate_and_configure(
         }
     }
 
-    if (cnt32 > 0u && pack_bars_32(items32, cnt32, win32_base, win32_size)) {
+    if (pack_bridge_tree(bridges, bridge_count, endpoints, endpoint_count,
+                         0u, (uint64_t)win32_base, (uint64_t)win32_size,
+                         ws->TreeWork, (uint32_t)(sizeof(ws->TreeWork) / sizeof(ws->TreeWork[0])),
+                         items32, (uint32_t)(USB4_PCIE_MAX_ENDPOINTS * 6u), &cnt32) &&
+        cnt32 > 0u) {
         uint32_t min32 = UINT32_MAX;
         uint32_t max32 = 0u;
         for (uint32_t i = 0; i < cnt32; i++) {
@@ -1607,6 +1853,10 @@ int apple_usb4_pcie_enumerate_and_configure(
             uint16_t reg = (uint16_t)(USB4_PCI_REG_BAR0 + 4u * bar->BarIndex);
             ecam_write32(ecam, ecam_ctx, ecam_len, ep->Bus, ep->Dev, ep->Func,
                          reg, (uint32_t)(bar->AssignedAddr & 0xFFFFFFFFULL));
+            if (bar->Is64) {
+                ecam_write32(ecam, ecam_ctx, ecam_len, ep->Bus, ep->Dev, ep->Func,
+                             (uint16_t)(reg + 4u), 0u);
+            }
 
             propagate_bridge_windows(bridges, bridge_count, ep->ParentBridge,
                                      0u, bar->AssignedAddr, bar->Size);
@@ -1719,4 +1969,122 @@ int apple_usb4_pcie_enumerate_and_configure(
     }
 
     return USB4_PCIE_OK;
+}
+
+#ifndef _KERNEL_MODE
+int apple_usb4_pcie_enumerate_and_configure(
+    const APPLE_USB4_MMIO_OPS        *ecam,
+    void                             *ecam_ctx,
+    uint32_t                          ecam_len,
+    const AURA_USB4_PORT_PCI_WINDOWS *port_win,
+    uint8_t                           rebar_enable,
+    APPLE_USB4_PCIE_ENUM_RESULT      *out_result
+)
+{
+    PCIE_ENUM_SCRATCH scratch;
+    return apple_usb4_pcie_enumerate_and_configure_with_scratch(
+        ecam, ecam_ctx, ecam_len, port_win, rebar_enable,
+        &scratch, sizeof(scratch), out_result);
+}
+#endif
+
+void apple_usb4_apciec_clear_rid2sid_at(
+    const APPLE_USB4_MMIO_OPS *port0_mmio,
+    void                      *port0_ctx,
+    uint32_t                   port0_len,
+    uint32_t                   rid2sid_off,
+    uint32_t                   max_slots
+)
+{
+    if (!port0_mmio || !port0_mmio->write32 || max_slots == 0u || max_slots > 512u ||
+        rid2sid_off > port0_len || (4u * max_slots) > (port0_len - rid2sid_off)) {
+        return;
+    }
+    for (uint32_t i = 0u; i < max_slots; i++) {
+        port0_mmio->write32(port0_ctx, rid2sid_off + 4u * i, 0u);
+    }
+}
+
+int apple_usb4_apciec_program_rid2sid_at(
+    const APPLE_USB4_MMIO_OPS *port0_mmio,
+    void                      *port0_ctx,
+    uint32_t                   port0_len,
+    uint32_t                   rid2sid_off,
+    uint32_t                   max_slots,
+    const uint16_t            *bdfs,
+    uint32_t                   bdf_count,
+    uint32_t                   sid,
+    uint32_t                  *out_programmed
+)
+{
+    if (out_programmed) {
+        *out_programmed = 0u;
+    }
+    if (!port0_mmio || !port0_mmio->read32 || !port0_mmio->write32 ||
+        max_slots == 0u || max_slots > 512u ||
+        sid >= USB4_DART_APCIEC_MAX_SIDS || (bdf_count > 0u && !bdfs)) {
+        return USB4_PCIE_ERR_INVALID_PARAM;
+    }
+    if (rid2sid_off > port0_len || (4u * max_slots) > (port0_len - rid2sid_off)) {
+        return USB4_PCIE_ERR_RANGE_UNSUPPORTED;
+    }
+
+    apple_usb4_apciec_clear_rid2sid_at(port0_mmio, port0_ctx, port0_len,
+                                       rid2sid_off, max_slots);
+
+    uint32_t slot = 0u;
+    uint16_t seen[256];
+    uint32_t slot_cap = (max_slots < 256u) ? max_slots : 256u;
+    for (uint32_t i = 0u; i < bdf_count && slot < slot_cap; i++) {
+        uint16_t bdf = bdfs[i];
+        uint8_t dup = 0u;
+        for (uint32_t j = 0u; j < slot; j++) {
+            if (seen[j] == bdf) {
+                dup = 1u;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        uint32_t val = USB4_APCIEC_REG_PORT_RID2SID_VALID |
+                       ((sid & 0x3Fu) << 16) |
+                       (uint32_t)bdf;
+        uint32_t off = rid2sid_off + 4u * slot;
+        port0_mmio->write32(port0_ctx, off, val);
+        (void)port0_mmio->read32(port0_ctx, off);
+        seen[slot++] = bdf;
+    }
+
+    if (out_programmed) {
+        *out_programmed = slot;
+    }
+    return USB4_PCIE_OK;
+}
+
+void apple_usb4_apciec_clear_rid2sid(
+    const APPLE_USB4_MMIO_OPS *port0_mmio,
+    void                      *port0_ctx,
+    uint32_t                   port0_len
+)
+{
+    apple_usb4_apciec_clear_rid2sid_at(port0_mmio, port0_ctx, port0_len,
+                                       USB4_APCIEC_REG_PORT_RID2SID,
+                                       USB4_APCIEC_PORT_RID2SID_SLOTS);
+}
+
+int apple_usb4_apciec_program_rid2sid(
+    const APPLE_USB4_MMIO_OPS *port0_mmio,
+    void                      *port0_ctx,
+    uint32_t                   port0_len,
+    const uint16_t            *bdfs,
+    uint32_t                   bdf_count,
+    uint32_t                   sid,
+    uint32_t                  *out_programmed
+)
+{
+    return apple_usb4_apciec_program_rid2sid_at(port0_mmio, port0_ctx, port0_len,
+                                                USB4_APCIEC_REG_PORT_RID2SID,
+                                                USB4_APCIEC_PORT_RID2SID_SLOTS,
+                                                bdfs, bdf_count, sid, out_programmed);
 }
