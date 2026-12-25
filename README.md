@@ -240,9 +240,10 @@ Pull requests are welcome — target **`unified-windows`** on `Glass` (and on
 
 ### PR Checklist
 
-1. Follow [`CONTRIBUTING.md`](CONTRIBUTING.md) and include `SPDX-License-Identifier: MIT` on new files (no proprietary binaries, macOS symbols, personal paths, or leaked code).
-2. Run `python3 tests/check-kernel-safety.py` and `tools/driver test all` (or the affected driver's `tests/run-host-tests.sh`).
-3. Include **`Tested:`** and **`Risk: two-way`** (or **`Risk: one-way`**) lines in the PR description.
+1. **Follow the unified model and do not break other devices:** Extend canonical drivers under `drivers/` (preferring runtime ADT/ACPI discovery over per-board forks or hardcoded single-Mac assumptions), explicitly gate silicon- or board-specific quirks, and verify changes do not regress other Apple Silicon Macs (see [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`docs/driver-unification.md`](docs/driver-unification.md)).
+2. **Meet provenance and licensing rules:** Include `SPDX-License-Identifier: MIT` on new files (no proprietary binaries, macOS symbols, personal paths, or leaked code).
+3. **Run host checks:** Run `python3 tests/check-kernel-safety.py` and `tools/driver test all` (or the affected driver's `tests/run-host-tests.sh`).
+4. **Document testing and blast radius:** Include **`Tested:`** and **`Risk: two-way`** (or **`Risk: one-way`**) lines in the PR description naming which Macs/SoCs can be affected.
 
 ---
 
