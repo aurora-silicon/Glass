@@ -22,16 +22,20 @@
 /* T8110 registers (M2/M3/M4/M5) */
 #define DART_T8110_PARAMS1         0x0000u
 #define DART_T8110_PARAMS2         0x0004u
+#define DART_T8110_PARAMS2_CTC     (1u << 4)
 #define DART_T8110_PARAMS3         0x0008u
+#define DART_T8110_PARAMS3_VER     0x0FFFu
 #define DART_T8110_PARAMS4         0x000Cu
 #define DART_T8110_TLB_CMD         0x0080u
 #define DART_T8110_TLB_BUSY        (1u << 31)
+#define DART_T8110_TLB_V2_FLUSH    (1u << 15)
 #define DART_T8110_TLB_FLUSH_SID   (1u << 8)
 #define DART_T8110_ERROR           0x0100u
 #define DART_T8110_ERROR_ADDR_LO   0x0170u
 #define DART_T8110_ERROR_ADDR_HI   0x0174u
 #define DART_T8110_PROTECT         0x0200u
 #define DART_T8110_PROTECT_TTBR    (1u << 0)
+#define DART_T8110_CTC_FLUSH       0x0600u
 #define DART_T8110_ENABLE_STREAMS  0x0C00u
 #define DART_T8110_TCR_BASE        0x1000u
 #define DART_T8110_TCR_TRANSLATE   (1u << 0)
@@ -314,8 +318,27 @@ int apple_pmp_dart_tlb_flush(struct apple_pmp_dart *dart)
         dart->ops.barrier(dart->ops.ctx);
 
     if (dart->dart_type == AURA_PMP_DART_T8110) {
-        dart->ops.write32(dart->ops.ctx, DART_T8110_TLB_CMD,
-                          DART_T8110_TLB_FLUSH_SID | (dart->sid & 0xFFu));
+        uint32_t p2 = dart->ops.read32(dart->ops.ctx, DART_T8110_PARAMS2);
+        uint32_t ver = dart->ops.read32(dart->ops.ctx, DART_T8110_PARAMS3) & DART_T8110_PARAMS3_VER;
+        uint32_t cmd = DART_T8110_TLB_FLUSH_SID | (dart->sid & 0xFFu);
+        if ((p2 & DART_T8110_PARAMS2_CTC) != 0u) {
+            dart->ops.write32(dart->ops.ctx, DART_T8110_CTC_FLUSH, 1u);
+            if (dart->ops.barrier != NULL)
+                dart->ops.barrier(dart->ops.ctx);
+            for (attempt = 0; attempt < 4096u; attempt++) {
+                if ((dart->ops.read32(dart->ops.ctx, DART_T8110_CTC_FLUSH) & 1u) == 0u)
+                    break;
+                if (dart->ops.delay_us != NULL)
+                    dart->ops.delay_us(dart->ops.ctx, 1u);
+            }
+            if (attempt >= 4096u) {
+                dart->failed = true;
+                return APPLE_PMP_DART_ERR_TIMEOUT;
+            }
+        }
+        if (ver >= 0x0202u)
+            cmd |= DART_T8110_TLB_V2_FLUSH;
+        dart->ops.write32(dart->ops.ctx, DART_T8110_TLB_CMD, cmd);
         for (attempt = 0; attempt < 4096u; attempt++) {
             if ((dart->ops.read32(dart->ops.ctx, DART_T8110_TLB_CMD) &
                  DART_T8110_TLB_BUSY) == 0u)
