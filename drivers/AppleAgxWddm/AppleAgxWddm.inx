@@ -3433,7 +3433,10 @@ Provider    = %ProviderString%
 ; strings published by AgxwPublishHardwareInformation), preserving all 25 HWIDs
 ; and Device Manager display names alongside [AppleAgxWddm_T8152_Render_Device]
 ; and legacy [AppleAgxWddm_Device].
-DriverVer   = 12/25/2026,0.1.975.0
+; 0.1.976.0: chunked 16 KiB MDL UMA shadow prewarm, O(1) direct-scanout range
+; pinning (DirectScanoutPins + DirectScanoutRangeCache), parallel WB shadow
+; copy-in, and 32-bit draw/compute job ordinals.
+DriverVer   = 12/25/2026,0.1.976.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
