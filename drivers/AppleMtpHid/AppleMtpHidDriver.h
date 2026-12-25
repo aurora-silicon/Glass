@@ -177,6 +177,7 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     /* TransportLock: coordinates concurrent bootstrap send passes across the
      * unlocked AFE reset / settle window and prevents stalled bounces. */
     APPLE_MTP_BOOTSTRAP_SEND_GATE BootstrapSendGate;
+    WDFWAITLOCK MtDiagLock;          /* PASSIVE_LEVEL: serializes MtDiag publish */
     ULONG MtDiagLastState;
     NTSTATUS MtDiagGpioStatus;
     NTSTATUS MtDiagFwStatus;
