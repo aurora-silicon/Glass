@@ -469,12 +469,23 @@ static BOOLEAN CxScanDeferred(WIFI_DEVICE *W, const UCHAR *Buffer, UINT Length) 
     WDI_MESSAGE_HEADER header;
     ULONG trigger = (W->Cx.LastScanDiag.ModeWords >> 16) & 0xffu;
     UINT64 now = CenNow(), last = W->BusyTime;
+    CHAR rssi;
+    BOOLEAN busy, healthyBg;
     if (!W->Tune.BusyScanDeferMs || !W->Cx.Associated || !W->Connected || W->Port != CenPortOpen ||
-        !W->Scan.Count || W->ScanState.Phase != CenScanDone || !last || now < last ||
-        now - last >= W->Tune.BusyScanDeferMs ||
-        (trigger && trigger != WDI_SCAN_TRIGGER_MANUAL && trigger != WDI_SCAN_TRIGGER_BACKGROUND) ||
-        !Buffer || Length < sizeof(header) ||
-        (W->Cx.LastScanDiag.SsidWords >> 16)) /* a named scan wants an answer the cache may lack */
+        !W->Scan.Count || W->ScanState.Phase != CenScanDone ||
+        !Buffer || Length < sizeof(header))
+        return FALSE;
+    /* Defer periodic Windows background scans whenever the active link has a
+     * healthy signal (> -72 dBm), even on an idle/ping link or with saved
+     * profile SSIDs: a 38-channel off-channel scan stalls latency by 56-110 ms
+     * and disrupts TCP/pings. Manual UI scans, roam scans, connect scans, and
+     * weak-signal (<= -72 dBm) background scans still scan over the air. */
+    rssi = (W->LinkStatsValid && W->LinkRssi) ? W->LinkRssi : W->Cx.Rssi;
+    healthyBg = (trigger == WDI_SCAN_TRIGGER_BACKGROUND) && (!rssi || rssi > -72);
+    busy = (last != 0 && now >= last && now - last < W->Tune.BusyScanDeferMs) &&
+           (!trigger || trigger == WDI_SCAN_TRIGGER_MANUAL || trigger == WDI_SCAN_TRIGGER_BACKGROUND) &&
+           !(W->Cx.LastScanDiag.SsidWords >> 16);
+    if (!healthyBg && !busy)
         return FALSE;
     RtlCopyMemory(&header, Buffer, sizeof(header));
     if (header.Reserved || !header.TransactionId || header.PortId == WDI_PORT_ID_ADAPTER) return FALSE;

@@ -449,6 +449,13 @@ VOID WifiDataDoorbellFlush(WIFI_DEVICE *W) {
     for (i = 0; i < 2; ++i)
         if (W->DoorbellPending[i] && !W->Bus.Faulted) WifiDataDoorbell(W, i, TRUE);
 }
+/* DataLock held: ring any deferred data doorbell whose DoorbellMinUs interval
+ * has elapsed, preserving true rate-limiting from the 250 us DataTimer. */
+VOID WifiDataDoorbellFlushDue(WIFI_DEVICE *W) {
+    ULONG i;
+    for (i = 0; i < 2; ++i)
+        if (W->DoorbellPending[i] && !W->Bus.Faulted) WifiDataDoorbell(W, i, FALSE);
+}
 BOOLEAN WifiRxLocate(const WIFI_DEVICE *W, const UCHAR *Packet, ULONG Length, ULONG Footer,
                      ULONG *Offset, ULONG *Size) {
     ULONG padding = (Footer >> 12) & 15u;
@@ -483,18 +490,39 @@ NTSTATUS WifiDataTxCompleteLocked(WIFI_DEVICE *W, BOOLEAN *Doorbell) {
             BOOLEAN eapol = ring == 24;
             BOOLEAN *busy = eapol ? W->EapolTxBusy : W->TxBusy;
             ULONG slots = eapol ? WIFI_EAPOL_SLOTS : WIFI_TX_SLOTS;
-            USHORT cookie = CenGet16(d + 4), count = CenGet16(d + 9);
+            USHORT cookie = CenGet16(d + 4), wireCount = CenGet16(d + 9), count;
+            UCHAR flags = d[1];
+            BOOLEAN counted = ((flags & 1u) != 0u) || ((flags & 0x0eu) == 8u);
             ULONG first, i;
-            /* Linux data_tx_bad: a malformed completion is counted and stepped
-             * over. Stopping here would leave it at the tail and block every
-             * completion behind it until the rings fill up. */
-            if (!cookie || cookie > slots || !count || count >= slots || !(d[1] & 1)) {
-                if (eapol) ++W->Gate.EapolTxBad; else ++W->TxFailed;
+            /* Linux t6050 data_tx_completion_span: counted completions carry an
+             * explicit count; uncounted ones carry wire_count == 0 for 1 frame. */
+            if (!cookie || cookie > slots || (counted != (wireCount != 0u)) || wireCount >= slots) {
+                if (eapol) ++W->Gate.EapolTxBad;
+                else {
+                    ++W->TxFailed;
+                    ++W->TxFlagsHist[3];
+                    W->TxLastBad[0] = CenGet32(d);
+                    W->TxLastBad[1] = CenGet32(d + 4);
+                    W->TxLastBad[2] = CenGet32(d + 8);
+                    W->TxLastBad[3] = CenGet32(d + 12);
+                }
                 goto bad;
             }
+            count = counted ? wireCount : 1u;
             first = (cookie + slots - count) % slots;
             for (i = 0; i < count; ++i) if (!busy[(first + i) % slots]) break;
-            if (i != count) { if (eapol) ++W->Gate.EapolTxBad; else ++W->TxFailed; goto bad; }
+            if (i != count) {
+                if (eapol) ++W->Gate.EapolTxBad;
+                else {
+                    ++W->TxFailed;
+                    ++W->TxFlagsHist[3];
+                    W->TxLastBad[0] = CenGet32(d);
+                    W->TxLastBad[1] = CenGet32(d + 4);
+                    W->TxLastBad[2] = CenGet32(d + 8);
+                    W->TxLastBad[3] = CenGet32(d + 12);
+                }
+                goto bad;
+            }
             if (eapol) {
                 if (!W->Gate.FirstEapolTxDoneTime) W->Gate.FirstEapolTxDoneTime = CenNow();
                 W->Gate.EapolTxStatus = d[12];
@@ -504,6 +532,14 @@ NTSTATUS WifiDataTxCompleteLocked(WIFI_DEVICE *W, BOOLEAN *Doorbell) {
                 }
             } else {
                 if (!W->FirstTxDoneTime) { W->FirstTxDoneTime = CenNow(); W->FirstTxStatus = d[12]; }
+                if (flags & 1u) ++W->TxFlagsHist[0];
+                else if ((flags & 0x0eu) == 8u) ++W->TxFlagsHist[1];
+                else ++W->TxFlagsHist[2];
+                if (count > 1u) ++W->TxCoalesced;
+                if (count > W->TxMaxCompCount) W->TxMaxCompCount = count;
+                if (d[12] == 0u) W->TxSt0 += count;
+                else if (d[12] == 0x83u) W->TxSt83 += count;
+                else { W->TxStOther += count; W->TxLastOtherSt = d[12]; }
                 for (i = 0; i < count; ++i) {
                     busy[(first + i) % slots] = FALSE; ++W->TxCompleted;
                     if (d[12] != 0 && d[12] != 0x83) ++W->TxFailed;
@@ -649,7 +685,7 @@ static NTSTATUS WifiDataDrain(WIFI_DEVICE *W) {
             RtlCopyMemory(W->Bus.Window.Va + offset, W->Scratch.Bytes, W->Scratch.Length);
             RtlZeroMemory(d, 32); CenPut32(d, 3u | (W->Scratch.Length << 8));
             CenPut64(d + 4, W->Bus.Window.DeviceAddress + offset); CenPut16(d + 12, (USHORT)(post25 + 1u));
-            CenPut64(d + 16, (6ULL << 27) | (4ULL << 15)); CenPut64(d + 24, 2000000);
+            CenPut64(d + 16, ((ULONG64)(W->TxTid & 7u) << 27) | (W->TxMetaFlags & ~(7ULL << 27))); CenPut64(d + 24, 2000000);
             W->TxBusy[post25] = TRUE; W->TxLength[post25] = (USHORT)W->Scratch.Length;
             if (!W->FirstTxTime) W->FirstTxTime = CenNow();
             ++W->TxSubmitted; CenFifoPop(&W->Tx); post25 = next; txPosted = TRUE;
@@ -740,7 +776,6 @@ NTSTATUS WifiCountryApply(WIFI_DEVICE *W, const char Alpha2[2],
     return status;
 }
 
-static const UCHAR PowerSaveOff = 3; /* setPowerSaveMode: 0 enabled, 3 disabled */
 static const UCHAR PowerSaveOn = 0;
 static const UCHAR HostAwake[3] = {0, 0, 0}; /* hostWakeup host power state 0 */
 /* configureTxDataCtrlPacketProfile: command 52, TLV 340 (0x154) length 10. */
@@ -796,15 +831,21 @@ NTSTATUS WifiRadioStart(WIFI_DEVICE *W) {
                  !(rxcStatus == STATUS_DEVICE_PROTOCOL_ERROR && W->ReplyStatus == 0x187u))
             s = rxcStatus;
     }
-    CenPut16(start + 5, W->Bus.Platform.ChipId == 0x8152u ? 386u : 385u); CenPut16(start + 7, 18);
-    for (slot = 0; slot < 3; ++slot) RtlCopyMemory(start + 9 + slot * 6, W->Address, 6);
-    if (NT_SUCCESS(s)) { W->StartStep = 32; s = WifiCommand(W, 2, start, sizeof(start)); }
+    if (W->StartTlv != 0u) {
+        CenPut16(start + 5, W->StartTlv); CenPut16(start + 7, 18);
+        for (slot = 0; slot < 3; ++slot) RtlCopyMemory(start + 9 + slot * 6, W->Address, 6);
+    }
+    if (NT_SUCCESS(s)) {
+        W->StartStep = 32;
+        s = WifiCommand(W, 2, start, W->StartTlv != 0u ? (USHORT)sizeof(start) : 5u);
+    }
     /* Linux: `ip link set wlan0 up` makes cfg80211 send setPowerSaveMode (7)
      * mode 0 before the data rings open; power save is turned off (mode 3)
      * only after them. Recorded, fatal only if the session faulted. */
     if (NT_SUCCESS(s)) {
         CenDelay(1000);
         W->StartStep = 39; W->PowerOnStatus = WifiCommand(W, 7, &PowerSaveOn, 1);
+        W->PowerOnReply = W->ReplyValid ? (ULONG)W->ReplyStatus : MAXULONG;
         if (W->Bus.Faulted) s = W->PowerOnStatus;
     }
     if (NT_SUCCESS(s)) { W->StartStep = 40; s = WifiDataStart(W); }
@@ -818,7 +859,9 @@ NTSTATUS WifiRadioStart(WIFI_DEVICE *W) {
      * 2000000 us per AC, 52 control profile) before connecting. Results are
      * recorded, fatal only if the session faulted. */
     if (NT_SUCCESS(s)) {
-        W->StartStep = 49; W->PowerStatus = WifiCommand(W, 7, &PowerSaveOff, 1);
+        UCHAR psOff = W->PowerSaveOffMode <= 3u ? W->PowerSaveOffMode : 3u;
+        W->StartStep = 49; W->PowerStartStatus = W->PowerStatus = WifiCommand(W, 7, &psOff, 1);
+        W->PowerStartReply = W->ReplyValid ? (ULONG)W->ReplyStatus : MAXULONG;
         if (W->Bus.Faulted) s = W->PowerStatus;
     }
     if (NT_SUCCESS(s)) {
@@ -910,6 +953,12 @@ static NTSTATUS WifiScanChunk(WIFI_DEVICE *W) {
     UCHAR scan[320] = {1, 0, 0, 0x80, 0, 2, 0, 0x10, 40, 0, 40, 0, 110, 0};
     CEN_SCAN_STATE *s = &W->ScanState; NTSTATUS status; ULONGLONG now = CenNow();
     USHORT used = 14;
+    if (W->Connected) {
+        /* Shorter dwell when associated so manual/roam scans minimize stalls. */
+        scan[8] = 20;
+        scan[10] = 20;
+        scan[12] = 60;
+    }
     scan[0] = (UCHAR)(s->Chunk + 1);
     s->ChunkChannels = 8u;
     if (WifiJoinV2(W) && W->ScanChannelCount > 0u) {
@@ -1090,7 +1139,7 @@ static UCHAR WifiKeyedAkm(const CEN_WIFI_BSS *Bss, const CEN_WIFI_CREDENTIAL *C)
 NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
     UCHAR payload[1024] = {0}, rsn[22] = {1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0,0,0};
     USHORT rsnLen = 18;
-    UCHAR ssid[35], timeouts[20], mld[14], zero = 0, pmf = 0;
+    UCHAR ssid[35], timeouts[20], mld[14], joinMode = W->JoinMode, pmf = 0;
     static const ULONG durations[] = {260, 6000, 2000, 15000, 300};
     CEN_WIFI_BSS *bss = NULL;
     USHORT used = 130, slot; ULONG i; UINT64 deadline; NTSTATUS status;
@@ -1345,8 +1394,11 @@ NTSTATUS WifiPortOpen(WIFI_DEVICE *W) {
             W->Join.CountryStatus = W->CountryStatus2 =
                 WifiCommand(W, CEN_CMD_SET_COUNTRY, W->Country, sizeof(W->Country));
         }
-        if (CenHealthy(&W->Bus))
-            W->PowerStatus = WifiCommand(W, 7, &PowerSaveOff, 1);
+        if (CenHealthy(&W->Bus)) {
+            UCHAR psOff = W->PowerSaveOffMode <= 3u ? W->PowerSaveOffMode : 3u;
+            W->PowerOpenStatus = W->PowerStatus = WifiCommand(W, 7, &psOff, 1);
+            W->PowerOpenReply = W->ReplyValid ? (ULONG)W->ReplyStatus : MAXULONG;
+        }
     }
     /* Linux connect_worker sends 0x20016 after every successful join unless
      * roam_scan=1: without it the firmware runs its own roam/background scans
@@ -1356,6 +1408,7 @@ NTSTATUS WifiPortOpen(WIFI_DEVICE *W) {
     if (W->Tune.RoamScanOff && CenHealthy(&W->Bus))
         W->RoamScanStatus = WifiCommandWait(W, CEN_CMD_ROAM_SCAN_OFF, NULL, 0, TRUE);
     W->LinkStatsNext = CenNow() + 1000;
+    W->PerfRecordNext = 0;
     return STATUS_SUCCESS;
 }
 /* TLV walk over a captured reply payload: the value of Tag, or NULL. */
@@ -1385,13 +1438,28 @@ static NTSTATUS WifiTxRateQuery(WIFI_DEVICE *W) {
         if (NT_SUCCESS(status) && (v = WifiFindTlv(W->Capture, W->CaptureLength, 0xf920u, &length)) != NULL &&
             (length == 280 || length == 320)) {
             UCHAR best = 0, mcs = 0, nss = 0; CHAR power = 0;
+            ULONG stride = length / 10u;
+            BOOLEAN rev92 = (stride == 32u) && WifiJoinV2(W);
             for (i = 0; i < 5; ++i) {
-                const UCHAR *r = v + i * (length / 10);
-                UCHAR any = 0, m, streams = (UCHAR)(r[3] + 1), rate = r[2];
-                for (k = 0; k < 8; ++k) any |= r[k];
+                const UCHAR *r = v + i * stride;
+                UCHAR any = 0, m, pwrByte, preByte, rate, streams, bwByte;
+                for (k = 0; k < stride; ++k) any |= r[k];
                 if (!any) continue;
-                if (r[0] && r[0] < 128 && !power) power = (CHAR)(r[0] / 4);
-                if (r[1] >= RTL_NUMBER_OF(mode) || (m = mode[r[1]]) < 3 || m <= best || r[4] > 3) continue;
+                if (rev92) {
+                    pwrByte = r[14];
+                    preByte = r[17];
+                    rate    = r[20];
+                    streams = (UCHAR)(r[21] + 1u);
+                    bwByte  = r[24];
+                } else {
+                    pwrByte = r[0];
+                    preByte = r[1];
+                    rate    = r[2];
+                    streams = (UCHAR)(r[3] + 1u);
+                    bwByte  = r[4];
+                }
+                if (pwrByte && pwrByte < 128 && !power) power = (CHAR)(pwrByte / 4);
+                if (preByte >= RTL_NUMBER_OF(mode) || (m = mode[preByte]) < 3 || m <= best || bwByte > 3) continue;
                 if (m == 3 && rate > 7 && rate <= 31) { streams = (UCHAR)(rate / 8 + 1); rate &= 7; }
                 if (!streams || streams > 4 || rate > (m == 3 ? 7 : m == 6 ? 13 : 11)) continue;
                 best = m; mcs = rate; nss = streams;
@@ -1449,7 +1517,6 @@ fail:
     return status;
 }
 /* AciGetPrivacyConfig, read-only: no key, no state change, no firmware write.
- * Tries the table id first and the 0x70000-prefixed form second, so one boot
  * reports which this firmware answers. A nonzero firmware reply comes back as
  * STATUS_DEVICE_PROTOCOL_ERROR and a fetched-but-unanswered command as
  * STATUS_IO_TIMEOUT without a fault (WifiCommandWait, Probe); the retry keys

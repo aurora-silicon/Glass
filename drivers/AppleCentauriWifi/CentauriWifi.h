@@ -288,6 +288,13 @@ typedef struct _WIFI_DEVICE {
     /* Linux-matched setup command results (non-fatal) and connect/data-path
      * diagnostics for AppleCentauriWifiConnectV1/FaultV1/FaultLateV1. */
     NTSTATUS PowerStatus, HostStatus, LifetimeStatus, ProfileStatus, PowerOnStatus;
+    NTSTATUS PowerStartStatus, PowerOpenStatus;
+    ULONG PowerOnReply, PowerStartReply, PowerOpenReply;
+    ULONG64 DataTimerLast100ns;
+    ULONG DataTimerTicks, DataTimerMaxGapUs, DataTimerFastTicks;
+    ULONG DataTimerWakeRx, DataTimerWakeTx;
+    ULONG RxAdvanceCalls, RxMaxBatch, Cr207MaxDepth;
+    ULONG TxAdvanceCalls, TxMaxBatch, TxMaxInflight;
     UINT64 ConnectEventTime, Tr25OpenTime, LinkUpTime, FirstTxTime, FirstTxDoneTime, FirstRxTime, LastRxTime;
     ULONG RxCompletions, RxBad, SettleDropped, SettleExec, EventNext;
     /* Monotonic 12-bit 802.11 sequence counter for RX frames indicated to nwifi.sys. */
@@ -354,6 +361,13 @@ typedef struct _WIFI_DEVICE {
      * 6 EHT; valid only while LinkTxMode is nonzero. LinkTxRateOff latches when
      * the firmware fetches the query and never answers it. */
     UCHAR LinkTxMode, LinkTxMcs, LinkTxNss;
+    UCHAR TxTid, PowerSaveOffMode, JoinMode;
+    USHORT StartTlv;
+    ULONG64 TxMetaFlags;
+    ULONG TxCoalesced, TxMaxCompCount;
+    ULONG TxSt0, TxSt83, TxStOther, TxLastOtherSt;
+    ULONG TxFlagsHist[4];
+    ULONG TxLastBad[4];
     CHAR LinkTxPowerDbm;
     BOOLEAN LinkTxRateOff;
     UINT64 LinkStatsNext, PerfRecordNext;
@@ -386,6 +400,7 @@ NTSTATUS WifiDataTxCompleteLocked(WIFI_DEVICE *W, BOOLEAN *Doorbell);
  * interval; the data timer and the next drain ring a deferred one. */
 VOID WifiDataDoorbell(WIFI_DEVICE *W, ULONG Which, BOOLEAN Force);
 VOID WifiDataDoorbellFlush(WIFI_DEVICE *W);
+VOID WifiDataDoorbellFlushDue(WIFI_DEVICE *W);
 /* Locates the Ethernet frame inside an RX buffer of Length bytes (Linux
  * data_rx_frame): padding from footer bits 15:12, or, for footer bit 24 and
  * WIFI_TUNE.RxExtendedPrefix, the 16-bit offset at +2. FALSE = drop. */
@@ -400,9 +415,11 @@ NTSTATUS WifiLinkStatsQuery(WIFI_DEVICE *W);
 /* Bus.Lock held, PASSIVE_LEVEL: report the current link speed to NetAdapterCx
  * if connected (does not change Connected). */
 VOID WifiLinkRefresh(WIFI_DEVICE *W);
-/* AppleCentauriWifiPerfV1 snapshot (Bus.Lock held). */
+/* AppleCentauriWifiPerfV1 / DiagV1 snapshots (Bus.Lock held). */
 #define WIFI_PERF_RECORD 24u
+#define WIFI_DIAG_RECORD 22u
 ULONG WifiPerfSnapshot(WIFI_DEVICE *W, ULONG *R);
+ULONG WifiDiagSnapshot(WIFI_DEVICE *W, ULONG *R);
 BOOLEAN WifiDataTxComplete(WIFI_DEVICE *W);
 BOOLEAN WifiDataHasRx(WIFI_DEVICE *W);
 BOOLEAN WifiDataHasTxDone(WIFI_DEVICE *W);

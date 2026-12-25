@@ -155,6 +155,7 @@ NTSTATUS CenMessage(CEN_DEVICE *C, const VOID *Message, USHORT Length);
 VOID CenDelay(ULONG Milliseconds);
 UINT64 CenNow(VOID);
 VOID CenFifoInitialize(CEN_FIFO *Q);
+BOOLEAN CenFifoHasData(CEN_FIFO *Q);
 BOOLEAN CenFifoPush(CEN_FIFO *Q, const VOID *Packet, ULONG Length);
 BOOLEAN CenFifoPeek(CEN_FIFO *Q, CEN_PACKET *Packet);
 VOID CenFifoPop(CEN_FIFO *Q);
