@@ -4050,6 +4050,24 @@ static BOOLEAN NtasiQueryMsiBankProfile(
         }
         return TRUE;
     }
+    if (ntasi_aic3_is_t6050_msi_profile(
+            (uint32_t)Context->Firmware.generation,
+            Context->Firmware.chip_id,
+            Context->Layout.nr_irq) != 0) {
+        if (MsiFirstOut != NULL) {
+            *MsiFirstOut = NTASI_AIC3_T6050_MSI_FIRST;
+        }
+        if (MsiLastOut != NULL) {
+            *MsiLastOut = NTASI_AIC3_T6050_MSI_LAST;
+        }
+        if (NrIrqOut != NULL) {
+            *NrIrqOut = NTASI_AIC3_T6050_NR_IRQ;
+        }
+        if (CarrierMaxOut != NULL) {
+            *CarrierMaxOut = NTASI_AIC2_T6020_CARRIER_MAX;
+        }
+        return TRUE;
+    }
     return FALSE;
 }
 
@@ -4184,7 +4202,9 @@ static BOOLEAN NtasiHasT6020MsiBank(PNTASI_AIC_CONTEXT Context)
                                                              ? NTASI_AIC3_T6040_NR_IRQ
                                                              : (Context->Firmware.chip_id == UINT32_C(0x8152)
                                                                     ? NTASI_AIC3_T8152_NR_IRQ
-                                                                    : NTASI_AIC2_T6020_NR_IRQ))))))));
+                                                                    : (Context->Firmware.chip_id == UINT32_C(0x6050)
+                                                                           ? NTASI_AIC3_T6050_NR_IRQ
+                                                                           : NTASI_AIC2_T6020_NR_IRQ)))))))));
     gNtasiMsiProfileGeneration = (ULONG)Context->Firmware.generation;
     gNtasiMsiProfileChipId = (ULONG)Context->Firmware.chip_id;
     gNtasiMsiProfileNrIrq = (ULONG)Context->Layout.nr_irq;
@@ -4214,7 +4234,8 @@ static BOOLEAN NtasiHasT6020MsiBank(PNTASI_AIC_CONTEXT Context)
            Context->Firmware.chip_id == UINT32_C(0x8132) ||
            Context->Firmware.chip_id == UINT32_C(0x6040) ||
            Context->Firmware.chip_id == UINT32_C(0x6041) ||
-           Context->Firmware.chip_id == UINT32_C(0x8152))))) {
+           Context->Firmware.chip_id == UINT32_C(0x8152) ||
+           Context->Firmware.chip_id == UINT32_C(0x6050))))) {
         gNtasiMsiProfileMismatchCount += 1;
         NTASI_MARK(NTASI_STEP_MSI_PROFILE_MISS);
     }
