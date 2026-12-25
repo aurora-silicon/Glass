@@ -520,6 +520,7 @@ struct asi_dcp_board_config {
     uint32_t crashlog_size;
     uint8_t dart_t8020; /* 0 = T8110/T6031 DART, 1 = T8020 (T8103) DART */
     uint8_t dart_gen3;  /* 1 = Gen3 DART (T8152): 37:10 PTEs + EL2 TLBI HVC */
+    uint8_t dart_four_level; /* 1 = 4-level (3-table) T8110 DART (T6050) */
     uint8_t asc_v8_postoffice; /* 1 = ASCWrap v8 external post-office mailbox */
     uint64_t postoffice_mbox_pa;
     uint32_t postoffice_mbox_length;

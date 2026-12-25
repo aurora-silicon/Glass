@@ -1036,6 +1036,94 @@ int main(void)
                       asi_dcp_board_j516c.windows, ASI_DIRECT_RESOURCE_COUNT,
                       15u, NULL, &mbox_len, &postoffice));
         }
+
+        /* J714s (T6050) 4-level (3-table) T8110 DART handoff replay. */
+        {
+            const struct asi_dcp_board_config *j714s = &asi_dcp_board_j714s;
+            uint64_t l0_0_pa, l1_0_pa, l2_0_pa;
+            uint64_t l0_16_pa, l1_16_pa, l2_16_pa;
+            uint64_t l0_23_pa, l1_23_pa, l2_23_pa;
+            uint64_t *l0_0, *l1_0, *l2_0;
+            uint64_t *l0_16, *l1_16, *l2_16;
+            uint64_t *l0_23, *l1_23, *l2_23;
+            const uint32_t j714s_fb_pages = 1449u; /* ~23.7 MiB >= 8 MiB */
+            const uint64_t j714s_fb_pa = UINT64_C(0x105d310c000);
+            const uint32_t top_idx = (uint32_t)(j714s->dva_base >> 36);
+            struct asi_direct_probe_io io;
+
+            CHECK(j714s->dart_four_level == 1u && top_idx == 16u);
+            memset(g, 0, sizeof(*g));
+            g->board = j714s;
+            g->fail_map_pa = UINT64_MAX;
+            g->ram_error_pa = UINT64_MAX;
+            set_reg(g, ASI_DIRECT_DISP_3, j714s->asc_offset + 0x44u, 0x10u);
+            set_reg(g, ASI_DIRECT_DISP_3, j714s->asc_offset + 0x48u, 0xecu);
+            set_reg(g, ASI_DIRECT_DISP_3, j714s->mailbox_offset + 0x110u,
+                    0x0002ee01u);
+            set_reg(g, ASI_DIRECT_DISP_3, j714s->mailbox_offset + 0x114u,
+                    0x0002aa01u);
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8110_HANDOFF_PARAMS1_OFFSET, 0x7e323010u);
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8110_HANDOFF_PARAMS3_OFFSET, 0x2a2a0204u);
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8110_HANDOFF_PARAMS4_OFFSET, 0x00021020u);
+            set_reg(g, ASI_DIRECT_DCP_DART,
+                    NTASI_DART_T8110_HANDOFF_PARAMS1_OFFSET, 0x1e313020u);
+            set_reg(g, ASI_DIRECT_DCP_DART,
+                    NTASI_DART_T8110_HANDOFF_PARAMS3_OFFSET, 0x2a2a0204u);
+            set_reg(g, ASI_DIRECT_DCP_DART,
+                    NTASI_DART_T8110_HANDOFF_PARAMS4_OFFSET, 0x00010020u);
+
+            l0_0 = new_table(g, &l0_0_pa);
+            l1_0 = new_table(g, &l1_0_pa);
+            l2_0 = new_table(g, &l2_0_pa);
+            l0_0[top_idx] = pte(l1_0_pa);
+            l1_0[1] = pte(l2_0_pa);
+            for (uint32_t i = 0; i < j714s_fb_pages; ++i)
+                l2_0[i] = pte(j714s_fb_pa + (uint64_t)i * PAGE);
+
+            l0_16 = new_table(g, &l0_16_pa);
+            l1_16 = new_table(g, &l1_16_pa);
+            l2_16 = new_table(g, &l2_16_pa);
+            l0_16[top_idx] = pte(l1_16_pa);
+            l1_16[0] = pte(l2_16_pa);
+            l2_16[0] = pte(UINT64_C(0x890000000));
+
+            l0_23 = new_table(g, &l0_23_pa);
+            l1_23 = new_table(g, &l1_23_pa);
+            l2_23 = new_table(g, &l2_23_pa);
+            l0_23[top_idx] = pte(l1_23_pa);
+            l1_23[1] = pte(l2_23_pa);
+            for (uint32_t i = 0; i < j714s_fb_pages; ++i)
+                l2_23[i] = pte(j714s_fb_pa + (uint64_t)i * PAGE);
+
+            set_reg(g, ASI_DIRECT_DISP0_DART, tcr_offset(0), 0x9u);
+            set_reg(g, ASI_DIRECT_DISP0_DART, ttbr_offset(0), ttbr(l0_0_pa));
+            set_reg(g, ASI_DIRECT_DISP0_DART, tcr_offset(16), 0x9u);
+            set_reg(g, ASI_DIRECT_DISP0_DART, ttbr_offset(16), ttbr(l0_16_pa));
+            set_reg(g, ASI_DIRECT_DCP_DART, tcr_offset(23), 0x9u);
+            set_reg(g, ASI_DIRECT_DCP_DART, ttbr_offset(23), ttbr(l0_23_pa));
+
+            io = io_for(g);
+            CHECK(asi_direct_probe_collect_ex(j714s, &io, &result) ==
+                  ASI_DIRECT_OK);
+            CHECK(g->foreign_reads == 0 && g->maps == g->unmaps);
+            CHECK(result.streams[0].attach_status == 0 &&
+                  result.streams[0].walked == 1u &&
+                  result.streams[0].root_physical == l1_0_pa);
+            CHECK(result.streams[1].attach_status == 0 &&
+                  result.streams[1].walked == 1u &&
+                  result.streams[1].root_physical == l1_16_pa);
+            CHECK(result.streams[2].attach_status == 0 &&
+                  result.streams[2].walked == 1u &&
+                  result.streams[2].root_physical == l1_23_pa);
+            CHECK(result.fb_status == ASI_DIRECT_OK &&
+                  result.fb_iova == ASI_J714S_DVA_BASE +
+                                        UINT64_C(0x2000000) &&
+                  result.fb_physical_address == j714s_fb_pa &&
+                  result.fb_length == (uint64_t)j714s_fb_pages * PAGE);
+        }
     }
     puts("apple-display-j813: resource contract and read-only probe replay "
          "passed");

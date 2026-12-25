@@ -1,0 +1,131 @@
+From: fatality <86081900+owosky@users.noreply.github.com>
+Subject: [PATCH] d3d11: expand SV_Coverage under ForcedSampleCount on 1x targets
+
+When a D3D11 pixel shader reads SV_Coverage while drawing to a 1x render target
+with D3D11_RASTERIZER_DESC1::ForcedSampleCount > 1 (Target-Independent
+Rasterization, used by Direct2D / dwmcore for vector icon masks), Vulkan without
+mixed attachment samples rasterizes at 1x and supplies SampleMask = 0x1.
+Shaders computing countbits(SV_Coverage) / ForcedSampleCount then render at
+1/N opacity (e.g. 12.5% for ForcedSampleCount=8).
+
+Add specialization constant SpecId 1 (forcedSampleMask) and, only in pixel
+shaders that read BuiltIn::eSampleMask, expand any non-zero raw coverage mask
+to ((1u << ForcedSampleCount) - 1u) when om.sampleCount == 1 and
+ForcedSampleCount > 1. Also pass the specialization constant count in uint32_t
+elements rather than bytes to setSpecConstants().
+
+Signed-off-by: fatality <86081900+owosky@users.noreply.github.com>
+---
+--- a/src/d3d11/d3d11_context.cpp
++++ b/src/d3d11/d3d11_context.cpp
+@@ -3440,20 +3440,28 @@
+     D3D11SpecData specData = {};
+     specData.sampleCount = m_state.om.sampleCount;
+ 
++    uint32_t forcedSampleCount = m_state.rs.state
++      ? m_state.rs.state->Desc().ForcedSampleCount
++      : 0u;
++
+     if (unlikely(!specData.sampleCount)) {
+-      specData.sampleCount = m_state.rs.state
+-        ? m_state.rs.state->Desc().ForcedSampleCount
+-        : 0u;
++      specData.sampleCount = forcedSampleCount;
+ 
+       if (!specData.sampleCount)
+         specData.sampleCount = 1u;
+     }
+ 
++    if (m_state.om.sampleCount == 1u && forcedSampleCount > 1u) {
++      specData.forcedSampleMask = forcedSampleCount >= 32u
++        ? ~0u
++        : ((1u << forcedSampleCount) - 1u);
++    }
++
+     EmitCs([
+       cSpecData = specData
+     ] (DxvkContext* ctx) {
+       ctx->setSpecConstants(VK_PIPELINE_BIND_POINT_GRAPHICS,
+-        0u, sizeof(cSpecData), &cSpecData);
++        0u, sizeof(cSpecData) / sizeof(uint32_t), &cSpecData);
+     });
+   }
+ 
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -118,6 +118,7 @@
+ 
+       ir::SsaDef pushData = {};
+       ir::SsaDef specSampleCount = {};
++      ir::SsaDef specForcedMask = {};
+ 
+       switch (shaderStage) {
+         case ir::ShaderStage::eHull: {
+@@ -157,6 +158,17 @@
+             rewriteBuiltIn(builder, inputDef, specSampleCount);
+           } break;
+ 
++          case ir::BuiltIn::eSampleMask: {
++            if (shaderStage == ir::ShaderStage::ePixel) {
++              if (!specForcedMask) {
++                specForcedMask = builder.add(ir::Op::DclSpecConstant(
++                  ir::ScalarType::eU32, entryPoint, 1u, 0u));
++                builder.add(ir::Op::DebugName(specForcedMask, "vForcedSampleMask"));
++              }
++              rewriteSampleMaskInput(builder, inputDef, specForcedMask);
++            }
++          } break;
++
+           case ir::BuiltIn::eTessFactorLimit: {
+             dxbc_spv_assert(pushData);
+             rewriteBuiltIn(builder, inputDef, pushData);
+@@ -168,6 +180,39 @@
+       }
+     }
+ 
++    static void rewriteSampleMaskInput(
++            dxbc_spv::ir::Builder&  builder,
++            dxbc_spv::ir::SsaDef    inputDef,
++            dxbc_spv::ir::SsaDef    specForcedMask) {
++      using namespace dxbc_spv;
++
++      small_vector<ir::SsaDef, 32u> uses;
++      builder.getUses(inputDef, uses);
++
++      ir::SsaDef zero = {};
++
++      for (auto use : uses) {
++        ir::Op loadOp = builder.getOp(use);
++
++        if (loadOp.getOpCode() != ir::OpCode::eInputLoad)
++          continue;
++
++        if (!zero)
++          zero = builder.makeConstant(0u);
++
++        auto loadType = loadOp.getType().getBaseType(0u);
++        ir::SsaDef rawCov = builder.addBefore(use, std::move(loadOp));
++        ir::SsaDef hasForced = builder.addBefore(use, ir::Op::INe(
++          ir::ScalarType::eBool, specForcedMask, zero));
++        ir::SsaDef isCovered = builder.addBefore(use, ir::Op::INe(
++          ir::ScalarType::eBool, rawCov, zero));
++        ir::SsaDef expanded = builder.addBefore(use, ir::Op::Select(
++          loadType, isCovered, specForcedMask, zero));
++        builder.rewriteOp(use, ir::Op::Select(
++          loadType, hasForced, expanded, rawCov));
++      }
++    }
++
+     static void rewriteBuiltIn(dxbc_spv::ir::Builder& builder, dxbc_spv::ir::SsaDef oldDef, dxbc_spv::ir::SsaDef newDef) {
+       using namespace dxbc_spv;
+ 
+--- a/src/d3d11/d3d11_shader.h
++++ b/src/d3d11/d3d11_shader.h
+@@ -36,6 +36,7 @@
+   /** Specialization constants */
+   struct D3D11SpecData {
+     uint32_t sampleCount = 0u;
++    uint32_t forcedSampleMask = 0u;
+   };
+ 
+   /**

@@ -4,6 +4,7 @@
 #include "AppleDisplayDirectScanoutCore.h"
 #include "AppleDisplayCursorCore.h"
 #include "AppleDisplayModeCore.h"
+#include "../../drivers/AppleDart/AppleDartCore.h"
 #include "../../drivers/AppleDart/AppleDartT8110HandoffMmioCore.h"
 #include "AppleDisplayDirectPlatform.h"
 #include "../../include/AppleSocSleepGate.h"
@@ -1970,6 +1971,50 @@ static VOID J813sUnmapAll(PDIRECT_SESSION_CONTEXT C)
         ExFreePool(C->Ram);
 }
 
+/* Attach one stream and, on four-level (three-table) T8110 boards, resolve
+ * L0[dva_base >> 36] to the L1 root covering dva_base. */
+static int J813sAttachStreamRoot(
+    PDIRECT_SESSION_CONTEXT C, const struct asi_dcp_board_config *Board,
+    const struct ntasi_dart_t8110_handoff_mmio_io *Io, uint32_t Sid,
+    struct ntasi_dart_t8110_handoff_snapshot *Snap)
+{
+    uint64_t TopIndex;
+    PUCHAR L0Map;
+    uint64_t Pte;
+    uint64_t L1Pa = 0;
+    int Status;
+
+    if (Board->dart_t8020)
+        return ntasi_dart_t8020_handoff_attach(Snap, Io, Sid);
+    if (Board->dart_four_level == 0u)
+        return ntasi_dart_t8110_handoff_attach(Snap, Io, Sid);
+    Status = ntasi_dart_t8110_handoff_attach_four_level(Snap, Io, Sid);
+    if (Status != NTASI_DART_T8110_HANDOFF_MMIO_OK || Snap->valid == 0)
+        return Status;
+    TopIndex = Board->dva_base >> 36;
+    if (TopIndex >= 64u || J813sInOsRam(C, Snap->root_physical, J813S_PAGE)) {
+        Snap->valid = 0;
+        return NTASI_DART_T8110_HANDOFF_MMIO_ERR_RANGE;
+    }
+    L0Map = J813sMap(Snap->root_physical, J813S_PAGE, FALSE);
+    if (L0Map == NULL) {
+        Snap->valid = 0;
+        return NTASI_DART_T8110_HANDOFF_MMIO_ERR_IO;
+    }
+    Pte = ((const uint64_t *)(const VOID *)L0Map)[TopIndex];
+    MmUnmapIoSpace(L0Map, J813S_PAGE);
+    if (!ntasi_dart_pte_is_valid(Pte) ||
+        ntasi_dart_pte_decode(&ntasi_dart_params_t8110, Pte, &L1Pa) !=
+            NTASI_DART_OK ||
+        L1Pa == 0 || (L1Pa & (J813S_PAGE - 1u)) != 0 ||
+        (L1Pa >> Snap->pa_width) != 0) {
+        Snap->valid = 0;
+        return NTASI_DART_T8110_HANDOFF_MMIO_ERR_TTBR;
+    }
+    Snap->root_physical = L1Pa;
+    return NTASI_DART_T8110_HANDOFF_MMIO_OK;
+}
+
 /* Items 3, 4: attach each stream again, compare with the probe, refuse a
  * root in OS RAM, then map the root read-write. */
 static int J813sAttachStreams(PDIRECT_SESSION_CONTEXT C,
@@ -1989,11 +2034,7 @@ static int J813sAttachStreams(PDIRECT_SESSION_CONTEXT C,
             i == ASI_DIRECT_STREAM_DCP ? &C->DcpDartIo : &C->Disp0DartIo;
 
         RtlZeroMemory(&Snap, sizeof(Snap));
-        G->attach_status = Board->dart_t8020
-                               ? ntasi_dart_t8020_handoff_attach(
-                                     &Snap, Io, Sid[i])
-                               : ntasi_dart_t8110_handoff_attach(
-                                     &Snap, Io, Sid[i]);
+        G->attach_status = J813sAttachStreamRoot(C, Board, Io, Sid[i], &Snap);
         G->tcr = Snap.tcr;
         G->ttbr = Snap.ttbr;
         G->pa_width = Snap.pa_width;
@@ -4842,9 +4883,7 @@ NTSTATUS AppleDisplayDirectOwnerResume(VOID)
         int Attach;
 
         RtlZeroMemory(&Snap[i], sizeof(Snap[i]));
-        Attach = Board->dart_t8020
-                     ? ntasi_dart_t8020_handoff_attach(&Snap[i], Io, Sid[i])
-                     : ntasi_dart_t8110_handoff_attach(&Snap[i], Io, Sid[i]);
+        Attach = J813sAttachStreamRoot(C, Board, Io, Sid[i], &Snap[i]);
         if (Attach != NTASI_DART_T8110_HANDOFF_MMIO_OK || Snap[i].valid == 0) {
             Status = Attach;
             State = J813S_RESUME_ATTACH;

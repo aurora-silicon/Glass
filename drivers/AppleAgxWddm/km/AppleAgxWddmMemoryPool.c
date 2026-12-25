@@ -1806,7 +1806,10 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
     pool->TotalPages =
         agxw_profile_is_g14_v27_2(profile)
             ? AGXW_G17_PRIMARY_PAGES_J313
-            : (profile->id == AGXW_PROFILE_J514S
+            : ((profile->id == AGXW_PROFILE_J514S ||
+                profile->id == AGXW_PROFILE_T6050_S ||
+                profile->id == AGXW_PROFILE_T6050_C ||
+                profile->id == AGXW_PROFILE_T6050_D)
                    ? AGXW_G17_PRIMARY_PAGES_J514S
                    : ((agxw_profile_is_g15(profile) || agxw_profile_is_g16x(profile))
                           ? AGXW_G17_PRIMARY_PAGES_J516C
@@ -4108,7 +4111,14 @@ NTSTATUS AgxwMemoryCopyShadowBytesToSourcePageLocked(
         KeFlushWriteBuffer();
         KeFlushIoBuffers(alias->Mdl, TRUE, TRUE);
     } else {
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+        if (AgxwNeedsUatTableClean(Adapter))
+            AgxwCleanDcachePoc(source_mapping, NTASI_AGX_BO_UAT_PAGE_SIZE);
+        else
+            KeFlushIoBuffers(alias->Mdl, FALSE, TRUE);
+#else
         KeFlushIoBuffers(alias->Mdl, FALSE, TRUE);
+#endif
     }
     KeMemoryBarrier();
     AgxwMemorySourceAliasUnmapLocked(

@@ -90,6 +90,7 @@
 
 /* ---- SGX / PMGR (regs.rs, pmgr-pwrstate.c) ------------------------------------ */
 #define PMGR_GPX 0xe80000u
+#define PMGR_AFR 0xe80100u
 #define PMGR_GFX 0xe80110u
 #define PS_TARGET 0xfu
 #define PS_ACTUAL(v) (((v) >> 4) & 0xfu)
@@ -708,10 +709,18 @@ static int admit(struct agxw_g17_boot *b)
     return 0;
 }
 
-static int power_domain(struct agxw_g17_boot *b, uint32_t index, uint32_t offset)
+static int ps_is_active(uint32_t v)
 {
-    uint32_t v = sgx_read(b, offset), reg;
-    b->trace.power_before[index] = v;
+    return PS_ACTUAL(v) == PS_ACTIVE ||
+           ((v & PS_AUTO_ENABLE) != 0u && (v & PS_TARGET) == PS_ACTIVE);
+}
+
+static int power_domain_raw(struct agxw_g17_boot *b, uint32_t index, uint32_t offset,
+                            uint32_t *before_out, uint32_t *after_out)
+{
+    uint32_t v = sgx_read(b, offset), reg, after;
+    if (before_out != NULL)
+        *before_out = v;
     if (PS_ACTUAL(v) == PS_ACTIVE)
     {
         /* pmgr probe: update_bits(FLAGS | AUTO_ENABLE, AUTO_ENABLE). */
@@ -741,11 +750,19 @@ static int power_domain(struct agxw_g17_boot *b, uint32_t index, uint32_t offset
         }
         sgx_write(b, offset, reg | PS_AUTO_ENABLE);
     }
-    b->trace.power_after[index] = sgx_read(b, offset);
-    if (PS_ACTUAL(b->trace.power_after[index]) != PS_ACTIVE)
+    after = sgx_read(b, offset);
+    if (after_out != NULL)
+        *after_out = after;
+    if (!ps_is_active(after))
         return fail(b, AGXW_G17_BOOT_ERR_POWER,
-                    ((uint64_t)index << 32) | b->trace.power_after[index]);
+                    ((uint64_t)index << 32) | after);
     return 0;
+}
+
+static int power_domain(struct agxw_g17_boot *b, uint32_t index, uint32_t offset)
+{
+    return power_domain_raw(b, index, offset, &b->trace.power_before[index],
+                            &b->trace.power_after[index]);
 }
 
 /* regs.rs get_g17_id + per-SoC identity gate:
@@ -757,10 +774,10 @@ static int identity(struct agxw_g17_boot *b)
     uint32_t version = sgx_read(b, ID_VERSION), counts = sgx_read(b, ID_COUNTS_1);
     uint32_t regs[3], family, variant, dies, clusters, cores, rev, total = 0, max_mask;
 
-    for (uint32_t i = 0; i < 3; i++)
-        regs[i] = b->trace.core_masks[i] = sgx_read(b, CORE_MASKS + 4u * i);
     b->trace.id_version = version;
     b->trace.id_counts_1 = counts;
+    for (uint32_t i = 0; i < 3; i++)
+        regs[i] = b->trace.core_masks[i] = sgx_read(b, CORE_MASKS + 4u * i);
     family = (version >> 24) & 0xffu;
     variant = (version >> 16) & 0xffu;
     dies = (counts >> 16) & 0xfu;
@@ -1426,6 +1443,7 @@ static int run(struct agxw_g17_boot *b)
         return status;
     enter(b, AGXW_G17_STAGE_POWER);
     if ((status = power_domain(b, 0, PMGR_GPX)) != 0 ||
+        (M5_GRAPH(b) && (status = power_domain_raw(b, 2, PMGR_AFR, NULL, NULL)) != 0) ||
         (status = power_domain(b, 1, PMGR_GFX)) != 0)
         return status;
     if (b->ops.on_power_state != NULL)
@@ -1692,6 +1710,15 @@ static void m5_gating_release(struct agxw_g17_boot *b)
     (void)sgx_read(b, GATING_CONTROL);
 }
 
+void agxw_g17_boot_m5_gating_release(struct agxw_g17_boot *b)
+{
+    if (b == NULL || !M5_GRAPH(b) || !b->m5_gating_held)
+        return;
+    if (!hw_off(b))
+        m5_gating_release(b);
+    b->m5_gating_held = 0u;
+}
+
 static uint64_t m5_ksm_payload(uint64_t engine_plus1, uint64_t va, uint8_t priority)
 {
     uint64_t completion = (3u * (4u - (uint64_t)priority) + 0x3feu) << 54;
@@ -1713,7 +1740,11 @@ int agxw_g17_boot_m5_host_port_render(struct agxw_g17_boot *b, uint8_t frag_qid,
     if (frag_qid == ta_qid || frag_qid > 127u || ta_qid > 127u || priority >= 4u ||
         (frag_va & ~KSM_ADDR_MASK) != 0u || (ta_va & ~KSM_ADDR_MASK) != 0u)
         return AGXW_G17_BOOT_ERR_ARGUMENT;
-    m5_gating_hold(b);
+    if (!b->m5_gating_held)
+    {
+        m5_gating_hold(b);
+        b->m5_gating_held = 1u;
+    }
     for (uint32_t i = 0; i < 2u; i++)
     {
         uint64_t tag = KSM_TAG_BASE | ((uint64_t)qids[i] << 44);
@@ -1736,7 +1767,36 @@ int agxw_g17_boot_m5_host_port_render(struct agxw_g17_boot *b, uint8_t frag_qid,
         hw_write64(b, AGXW_G17_WINDOW_SGX, KSM_HOST_TAG, tag);
         hw_write64(b, AGXW_G17_WINDOW_SGX, KSM_HOST_DATA, 1u);
     }
-    m5_gating_release(b);
+    return 0;
+}
+
+int agxw_g17_boot_m5_host_port_configure_compute(struct agxw_g17_boot *b, uint8_t qid,
+                                                 uint64_t va, uint8_t priority)
+{
+    uint64_t tag, lo, hi, payload;
+    int transient;
+
+    if (!usable(b))
+        return AGXW_G17_BOOT_ERR_STATE;
+    if (!M5_GRAPH(b))
+        return 0;
+    if (qid > 127u || priority >= 4u || (va & ~KSM_ADDR_MASK) != 0u)
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    tag = KSM_TAG_BASE | ((uint64_t)qid << 44);
+    lo = qid < 64u ? (UINT64_C(1) << qid) : 0u;
+    hi = qid >= 64u ? (UINT64_C(1) << (qid - 64u)) : 0u;
+    payload = m5_ksm_payload(3u, va, priority); /* Compute (2+1) */
+    transient = !b->m5_gating_held;
+    if (transient)
+        m5_gating_hold(b);
+    hw_write64(b, AGXW_G17_WINDOW_SGX, KSM_INVAL_HI, hi);
+    hw_write64(b, AGXW_G17_WINDOW_SGX, KSM_INVAL_LO, lo);
+    hw_write64(b, AGXW_G17_WINDOW_SGX, KSM_HOST_TAG, tag);
+    hw_write64(b, AGXW_G17_WINDOW_SGX, KSM_HOST_DATA, payload);
+    hw_write64(b, AGXW_G17_WINDOW_SGX, KSM_VALID_HI, hi);
+    hw_write64(b, AGXW_G17_WINDOW_SGX, KSM_VALID_LO, lo);
+    if (transient)
+        m5_gating_release(b);
     return 0;
 }
 
@@ -1752,7 +1812,11 @@ int agxw_g17_boot_m5_host_port_compute(struct agxw_g17_boot *b, uint8_t qid, uin
     if (qid > 127u || priority >= 4u || (va & ~KSM_ADDR_MASK) != 0u)
         return AGXW_G17_BOOT_ERR_ARGUMENT;
     tag = KSM_TAG_BASE | ((uint64_t)qid << 44);
-    m5_gating_hold(b);
+    if (!b->m5_gating_held)
+    {
+        m5_gating_hold(b);
+        b->m5_gating_held = 1u;
+    }
     if (configure)
     {
         uint64_t lo = qid < 64u ? (UINT64_C(1) << qid) : 0u;
@@ -1767,7 +1831,6 @@ int agxw_g17_boot_m5_host_port_compute(struct agxw_g17_boot *b, uint8_t qid, uin
     }
     hw_write64(b, AGXW_G17_WINDOW_SGX, KSM_HOST_TAG, tag + 0x10u);
     hw_write64(b, AGXW_G17_WINDOW_SGX, KSM_HOST_DATA, 1u);
-    m5_gating_release(b);
     return 0;
 }
 
@@ -1782,10 +1845,13 @@ int agxw_g17_boot_m5_host_port_advance(struct agxw_g17_boot *b, uint8_t qid)
     if (qid > 127u)
         return AGXW_G17_BOOT_ERR_ARGUMENT;
     tag = (KSM_TAG_BASE | ((uint64_t)qid << 44)) + 0x10u;
-    m5_gating_hold(b);
+    if (!b->m5_gating_held)
+    {
+        m5_gating_hold(b);
+        b->m5_gating_held = 1u;
+    }
     hw_write64(b, AGXW_G17_WINDOW_SGX, KSM_HOST_TAG, tag);
     hw_write64(b, AGXW_G17_WINDOW_SGX, KSM_HOST_DATA, 1u);
-    m5_gating_release(b);
     return 0;
 }
 
@@ -2472,6 +2538,7 @@ static int stop_confirm(struct agxw_g17_boot *b, int accept_faulted)
                     stopped++;
             }
             if (stopped == AGXW_G17_ROLES) {
+                agxw_g17_boot_m5_gating_release(b);
                 wait_done(b, AGXW_G17_WAIT_RETAINED, start);
                 b->retained_stop = 2u;
                 return 0;
@@ -2552,6 +2619,7 @@ static int agx3_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_re
         return AGXW_G17_BOOT_ERR_STATE;
     }
     /* Disarm DIRQL mailbox ISR before cutting PMGR_GFX power (SError safety). */
+    agxw_g17_boot_m5_gating_release(b);
     if (b->ops.on_power_state != NULL)
         b->ops.on_power_state(b->ops.context, 0u);
     /* 3. GFX, then GPX, each confirmed OFF; GPX untouched if GFX is not. */
@@ -3085,10 +3153,38 @@ int agxw_g17_boot_set_pstate_cap(struct agxw_g17_boot *b, uint32_t cap_x100,
     return agxw_boot_ops(b)->set_pstate_cap(b, cap_x100, power_cap_mw);
 }
 
+struct shared_perf_layout
+{
+    uint32_t max_ps;
+    uint32_t freq_table;
+    uint32_t volt_table;
+    uint32_t act_ps;
+    uint32_t tgt_ps;
+    uint32_t limiter_mask;
+    uint32_t limiter_limit;
+    uint32_t freq_f32;
+    uint32_t gpu_power_mw;
+    uint32_t max_freq_mhz;
+    uint32_t temp_c_raw;
+};
+
+static const struct shared_perf_layout shared_perf_layouts[3] = {
+    /* 0: 25G76 */
+    {0x0fc4u, 0x0fc8u, 0x1008u, 0x526cu, 0x5270u, 0x5284u, 0x5288u, 0x52dcu, 0x5d00u, 0x74e4u,
+     0x754cu},
+    /* 1: common26 (26B123 J700/J704) */
+    {0x10e0u, 0x10e4u, 0x1124u, 0x53acu, 0x53b0u, 0x53c4u, 0x53c8u, 0x542cu, 0x5e50u, 0x7634u,
+     0x769cu},
+    /* 2: M5_GRAPH (26B123 T6050 J714/J716C/J775D) */
+    {0x10e0u, 0x10e4u, 0x1124u, 0x53acu, 0x53b0u, 0x53c4u, 0x53c8u, 0x5430u, 0x5e54u, 0x7638u,
+     0x76a0u},
+};
+
 static int agx3_boot_read_perf(const struct agxw_g17_boot *b,
                                struct agxw_g17_perf_snapshot *out)
 {
     const uint8_t *sh;
+    const struct shared_perf_layout *pl;
     uint32_t max_ps, act_ps;
 
     if (out == NULL)
@@ -3101,34 +3197,35 @@ static int agx3_boot_read_perf(const struct agxw_g17_boot *b,
         return AGXW_G17_BOOT_ERR_STATE;
     barrier(b);
 
-    max_ps = ld32(sh, 0xfc4u);
+    pl = &shared_perf_layouts[layout_class(b)];
+    max_ps = ld32(sh, pl->max_ps);
     if (max_ps > 13u)
         max_ps = 13u;
-    act_ps = ld32(sh, 0x526cu);
+    act_ps = ld32(sh, pl->act_ps);
 
     out->actual_pstate = act_ps;
-    out->tgt_pstate = ld32(sh, 0x5270u);
+    out->tgt_pstate = ld32(sh, pl->tgt_ps);
     out->max_pstate = max_ps;
-    out->limiter_mask = ld32(sh, 0x5284u);
-    out->limiter_limit = ld32(sh, 0x5288u);
-    out->freq_f32_bits = ld32(sh, 0x52dcu);
-    out->gpu_power_mw = ld32(sh, 0x5d00u);
-    out->temp_c_raw = ld32(sh, 0x754cu);
-    out->max_freq_mhz = ld32(sh, 0x74e4u);
+    out->limiter_mask = ld32(sh, pl->limiter_mask);
+    out->limiter_limit = ld32(sh, pl->limiter_limit);
+    out->freq_f32_bits = ld32(sh, pl->freq_f32);
+    out->gpu_power_mw = ld32(sh, pl->gpu_power_mw);
+    out->temp_c_raw = ld32(sh, pl->temp_c_raw);
+    out->max_freq_mhz = ld32(sh, pl->max_freq_mhz);
     out->effort = b->current_effort;
 
     if (max_ps >= 1u)
     {
-        out->max_voltage_mv = ld32(sh, 0x1008u + max_ps * 0x40u);
+        out->max_voltage_mv = ld32(sh, pl->volt_table + max_ps * 0x40u);
         if (act_ps >= 1u && act_ps <= max_ps)
         {
-            out->freq_mhz = ld32(sh, 0xfc8u + act_ps * 4u);
-            out->voltage_mv = ld32(sh, 0x1008u + act_ps * 0x40u);
+            out->freq_mhz = ld32(sh, pl->freq_table + act_ps * 4u);
+            out->voltage_mv = ld32(sh, pl->volt_table + act_ps * 0x40u);
         }
         else if (act_ps == 0u)
         {
             out->freq_mhz = 0u;
-            out->voltage_mv = ld32(sh, 0x1008u);
+            out->voltage_mv = ld32(sh, pl->volt_table);
         }
     }
     return AGXW_G17_BOOT_OK;

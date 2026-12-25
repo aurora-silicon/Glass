@@ -740,18 +740,6 @@ static void test_recovery_unsupported(uint32_t profile)
     recovery_free(b, &h);
 }
 
-/*
- * Unified GPU P-state thermal capping failure modes (G6.2b):
- *  FM-PSTATE-1: G15C/S/G/G16G applies pstate_cap & max_power_mw, set_effort
- *               clamps to min(effort, thermal_cap) and never clobbers the cap,
- *               and (0, 0) restores defaults cleanly.
- *  FM-PSTATE-2: G14 v27.2 applies globals + power caps, set_effort preserves
- *               the thermal ceiling, and (0, 0) restores defaults.
- *  FM-PSTATE-3: G16X applies Region C (+0x88/+0x8c/+0x90/+0x9c) caps and
- *               restores defaults on (0, 0).
- *  FM-PSTATE-4: G18G applies Region C (+0x88/+0x8c/+0x90/+0x9c) caps and
- *               restores defaults on (0, 0).
- */
 static void test_unified_pstate_cap(void)
 {
     struct harness h;
@@ -920,6 +908,94 @@ static void test_unified_pstate_cap(void)
     }
 }
 
+static void perf_wr32_le(uint8_t *buf, size_t off, uint32_t v)
+{
+    buf[off + 0u] = (uint8_t)(v & 0xffu);
+    buf[off + 1u] = (uint8_t)((v >> 8) & 0xffu);
+    buf[off + 2u] = (uint8_t)((v >> 16) & 0xffu);
+    buf[off + 3u] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void test_shared_perf_layouts(void)
+{
+    struct agxw_g17_boot *b = (struct agxw_g17_boot *)calloc(1u, sizeof(*b));
+    uint8_t *sh = (uint8_t *)calloc(1u, 0x8000u);
+    struct agxw_g17_perf_snapshot perf;
+
+    CHECK(b != NULL && sh != NULL);
+    b->running = 1;
+    b->current_effort = 0x10000u;
+    b->graph.buffers[AGXW_G17_SHARED_CLUSTER].cpu = sh;
+
+    /* 1. 25G76 layout (class 0). */
+    memset(sh, 0, 0x8000u);
+    b->profile = AGXW_G17_PROFILE_25G76;
+    perf_wr32_le(sh, 0x0fc4u, 12u);
+    perf_wr32_le(sh, 0x0fc8u + 7u * 4u, 1084u);
+    perf_wr32_le(sh, 0x1008u + 7u * 0x40u, 720u);
+    perf_wr32_le(sh, 0x1008u + 12u * 0x40u, 910u);
+    perf_wr32_le(sh, 0x526cu, 7u);
+    perf_wr32_le(sh, 0x5270u, 9u);
+    perf_wr32_le(sh, 0x5284u, 1u);
+    perf_wr32_le(sh, 0x5288u, 1200u);
+    perf_wr32_le(sh, 0x52dcu, 0x44878000u);
+    perf_wr32_le(sh, 0x5d00u, 4200u);
+    perf_wr32_le(sh, 0x74e4u, 1578u);
+    perf_wr32_le(sh, 0x754cu, 51u);
+    CHECK(agxw_g17_boot_read_perf(b, &perf) == AGXW_G17_BOOT_OK);
+    CHECK(perf.max_pstate == 12u && perf.actual_pstate == 7u && perf.tgt_pstate == 9u);
+    CHECK(perf.freq_mhz == 1084u && perf.voltage_mv == 720u && perf.max_voltage_mv == 910u);
+    CHECK(perf.limiter_mask == 1u && perf.limiter_limit == 1200u);
+    CHECK(perf.freq_f32_bits == 0x44878000u && perf.gpu_power_mw == 4200u);
+    CHECK(perf.max_freq_mhz == 1578u && perf.temp_c_raw == 51u);
+
+    /* 2. common26 layout (class 1, J704). */
+    memset(sh, 0, 0x8000u);
+    b->profile = AGXW_G17_PROFILE_J704_26B123;
+    perf_wr32_le(sh, 0x10e0u, 13u);
+    perf_wr32_le(sh, 0x10e4u + 13u * 4u, 1620u);
+    perf_wr32_le(sh, 0x1124u + 13u * 0x40u, 950u);
+    perf_wr32_le(sh, 0x53acu, 13u);
+    perf_wr32_le(sh, 0x53b0u, 13u);
+    perf_wr32_le(sh, 0x53c4u, 2u);
+    perf_wr32_le(sh, 0x53c8u, 1300u);
+    perf_wr32_le(sh, 0x542cu, 0x44ca8000u);
+    perf_wr32_le(sh, 0x5e50u, 8500u);
+    perf_wr32_le(sh, 0x7634u, 1620u);
+    perf_wr32_le(sh, 0x769cu, 62u);
+    CHECK(agxw_g17_boot_read_perf(b, &perf) == AGXW_G17_BOOT_OK);
+    CHECK(perf.max_pstate == 13u && perf.actual_pstate == 13u && perf.freq_mhz == 1620u);
+    CHECK(perf.voltage_mv == 950u && perf.max_voltage_mv == 950u);
+    CHECK(perf.limiter_mask == 2u && perf.limiter_limit == 1300u);
+    CHECK(perf.freq_f32_bits == 0x44ca8000u && perf.gpu_power_mw == 8500u);
+    CHECK(perf.max_freq_mhz == 1620u && perf.temp_c_raw == 62u);
+
+    /* 3. M5_GRAPH layout (class 2, J714s T6050). */
+    memset(sh, 0, 0x8000u);
+    b->profile = AGXW_G17_PROFILE_J714_26B123;
+    perf_wr32_le(sh, 0x10e0u, 13u);
+    perf_wr32_le(sh, 0x10e4u + 5u * 4u, 888u);
+    perf_wr32_le(sh, 0x1124u + 5u * 0x40u, 680u);
+    perf_wr32_le(sh, 0x1124u + 13u * 0x40u, 960u);
+    perf_wr32_le(sh, 0x53acu, 5u);
+    perf_wr32_le(sh, 0x53b0u, 8u);
+    perf_wr32_le(sh, 0x53c4u, 1u);
+    perf_wr32_le(sh, 0x53c8u, 1300u);
+    perf_wr32_le(sh, 0x5430u, 0x445e0000u);
+    perf_wr32_le(sh, 0x5e54u, 11200u);
+    perf_wr32_le(sh, 0x7638u, 1620u);
+    perf_wr32_le(sh, 0x76a0u, 55u);
+    CHECK(agxw_g17_boot_read_perf(b, &perf) == AGXW_G17_BOOT_OK);
+    CHECK(perf.max_pstate == 13u && perf.actual_pstate == 5u && perf.tgt_pstate == 8u);
+    CHECK(perf.freq_mhz == 888u && perf.voltage_mv == 680u && perf.max_voltage_mv == 960u);
+    CHECK(perf.limiter_mask == 1u && perf.limiter_limit == 1300u);
+    CHECK(perf.freq_f32_bits == 0x445e0000u && perf.gpu_power_mw == 11200u);
+    CHECK(perf.max_freq_mhz == 1620u && perf.temp_c_raw == 55u);
+
+    free(sh);
+    free(b);
+}
+
 int main(void)
 {
     test_effort_profile(AGXW_G17_PROFILE_25G76);
@@ -948,7 +1024,8 @@ int main(void)
     test_recovery_log(AGXW_G17_PROFILE_26C62);
     test_recovery_unsupported(AGXW_G17_PROFILE_25G76);
     test_unified_pstate_cap();
+    test_shared_perf_layouts();
     puts("agxw-agx3-boot-regionc: PASS (25G76 + 26B123 effort order, power_assert_tally, G15C power_lost, "
-         "GPU recovery, unified pstate cap)");
+         "GPU recovery, unified pstate cap, perf layouts)");
     return 0;
 }

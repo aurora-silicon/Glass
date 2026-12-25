@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatality <86081900+owosky@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:08:00 -0800
+Subject: [PATCH] d3d11: allow default-texture Map pointers behind Windows d3d11.dll
+
+When DXVK runs behind Windows d3d11.dll through Triton's WDDM 2.0 UMD,
+d3d11.dll advertises MapOnDefaultTextures=TRUE and implements
+ID3D11Device3::WriteToSubresource and ReadFromSubresource by calling
+pfnResourceMap with a non-null D3D10DDI_MAPPED_SUBRESOURCE pointer and
+copying directly into or out of that buffer without invoking DXVK's own
+WriteToSubresource/ReadFromSubresource entrypoints.
+
+Previously, D3D11ImmediateContext::MapImage rejected non-null
+pMappedResource on D3D11_USAGE_DEFAULT + D3D11_TEXTURE_LAYOUT_UNDEFINED
+textures with E_INVALIDARG, and NeedsDirtyRegionTracking() skipped
+readback on Map and uploaded zero dirty regions on Unmap because DXVK's
+dirty-region list stayed empty. Allow returning DXVK's persistent linear
+staging buffer pointer and unconditionally read back on Map and upload
+the full subresource on Unmap.
+
+Signed-off-by: fatality <86081900+owosky@users.noreply.github.com>
+---
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -482,12 +482,7 @@
+       } break;
+     }
+ 
+-    if (likely(pMappedResource != nullptr)) {
+-      // Resources with an unknown memory layout cannot return a pointer
+-      if (pResource->Desc()->Usage         == D3D11_USAGE_DEFAULT
+-       && pResource->Desc()->TextureLayout == D3D11_TEXTURE_LAYOUT_UNDEFINED)
+-        return E_INVALIDARG;
+-    } else {
++    if (unlikely(pMappedResource == nullptr)) {
+       if (pResource->Desc()->Usage != D3D11_USAGE_DEFAULT)
+         return E_INVALIDARG;
+     }
+--- a/src/d3d11/d3d11_texture.h
++++ b/src/d3d11/d3d11_texture.h
+@@ -437,10 +437,12 @@
+      * \returns \c true if dirty regions must be tracked
+      */
+     bool NeedsDirtyRegionTracking() const {
+-      // Only set this for images where Map can't return a pointer
+-      return m_mapMode            == D3D11_COMMON_TEXTURE_MAP_MODE_BUFFER
+-          && m_desc.Usage         == D3D11_USAGE_DEFAULT
+-          && m_desc.TextureLayout == D3D11_TEXTURE_LAYOUT_UNDEFINED;
++      // When DXVK runs behind Windows d3d11.dll via Triton, the runtime maps
++      // DEFAULT+CPU_ACCESS textures with a non-null D3D11_MAPPED_SUBRESOURCE
++      // and writes directly into that staging buffer inside WriteToSubresource
++      // without invoking DXVK's own WriteToSubresource. Returning false forces
++      // readback before CPU writes and a full subresource upload on Unmap.
++      return false;
+     }
+ 
+     /**

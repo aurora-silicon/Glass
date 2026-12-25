@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatality <86081900+owosky@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:10:00 -0800
+Subject: [PATCH] dxvk: keep Aurora runtime-owned textures shared and non-relocatable
+
+Triton strips D3D11_RESOURCE_MISC_SHARED and sets the private
+D3D11_RESOURCE_MISC_AURORA_RUNTIME_RESOURCE marker on runtime-owned shared
+textures so DXVK avoids Vulkan Win32 handle export while the outer D3D
+runtime owns cross-device/cross-process sharing.
+
+Because imageInfo.shared, m_shared, and m_stableAddress remained false on
+those textures:
+
+1. DxvkImage::canRelocate() returned true. When uDWM rendered a drop shadow
+   into an intermediate render target and called CopySubresourceRegion1 into
+   its 1024x1024 shared composition atlas while that render pass was active,
+   DxvkContext::copyImageInRenderPass() called ensureImageCompatibility()
+   with VK_IMAGE_USAGE_STORAGE_BIT, allocating a new private VkImage and
+   VkDeviceMemory outside the Triton resource bridge scope and relocating the
+   atlas onto it. Every subsequent uDWM draw (drop shadows and classic Win32
+   window title bars) then wrote to the private orphaned allocation while
+   dwmcore continued sampling the original zeroed shared WDDM allocation.
+2. DxvkContext::prepareSharedImages() skipped deferred clears on
+   auroraRuntimeResource textures (both because image->info().shared was
+   false and because images in their default VK_IMAGE_LAYOUT_GENERAL layout
+   are not tracked in m_nonDefaultLayoutImages, and because hasSharedClear
+   used '=' instead of '|=').
+
+Mark auroraRuntimeResource images with imageInfo.shared = true (without
+changing m_shared / Vulkan external-memory handle export), keep them in
+VK_IMAGE_LAYOUT_GENERAL, pin m_stableAddress and disable canRelocate(), skip
+the storage-usage relocation in copyImageInRenderPass() when the destination
+cannot relocate, and flush all shared entries in m_deferredClears during
+prepareSharedImages().
+
+Signed-off-by: fatality <86081900+owosky@users.noreply.github.com>
+---
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -118,7 +118,7 @@
+     imageInfo.auroraRuntimeResource = auroraRuntimeResource;
+     imageInfo.layout          = VK_IMAGE_LAYOUT_GENERAL;
+     imageInfo.initialLayout   = VK_IMAGE_LAYOUT_UNDEFINED;
+-    imageInfo.shared          = vkImage != VK_NULL_HANDLE;
++    imageInfo.shared          = (vkImage != VK_NULL_HANDLE) || auroraRuntimeResource;
+ 
+     // Normalise hSharedhandle to INVALID_HANDLE_VALUE to allow passing in nullptr
+     if (hSharedHandle == nullptr)
+@@ -299,7 +299,8 @@
+     // We must keep LINEAR images in GENERAL layout, but we
+     // can choose a better layout for the image based on how
+     // it is going to be used by the game.
+-    if (imageInfo.tiling == VK_IMAGE_TILING_OPTIMAL && !isMultiPlane && imageInfo.sharing.mode == DxvkSharedHandleMode::None)
++    if (imageInfo.tiling == VK_IMAGE_TILING_OPTIMAL && !isMultiPlane &&
++        imageInfo.sharing.mode == DxvkSharedHandleMode::None && !auroraRuntimeResource)
+       imageInfo.layout = OptimizeLayout(imageInfo.usage);
+ 
+     // Check if we can actually create the image
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -122,7 +122,8 @@
+     m_vkd           (device->vkd()),
+     m_properties    (memFlags),
+     m_shaderStages  (util::shaderStages(createInfo.stages)),
+-    m_info          (createInfo) {
++    m_info          (createInfo),
++    m_stableAddress (createInfo.auroraRuntimeResource) {
+     m_allocator->registerResource(this);
+ 
+     copyFormatList(createInfo.viewFormatCount, createInfo.viewFormats);
+@@ -199,6 +200,7 @@
+ 
+   bool DxvkImage::canRelocate() const {
+     return !m_imageInfo.mapPtr && !m_shared && !m_stableAddress
++        && !m_info.auroraRuntimeResource
+         && !(m_info.flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT);
+   }
+ 
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -4799,6 +4799,9 @@
+     }
+ 
+     if (!(dstImage.info().usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
++      if (!dstImage.canRelocate())
++        return false;
++
+       auto formatFeatures = m_device->adapter()->getFormatFeatures(dstFormat);
+       auto features = dstImage.info().tiling == VK_IMAGE_TILING_LINEAR ? formatFeatures.linear : formatFeatures.optimal;
+ 
+@@ -9638,9 +9641,22 @@
+     // Only flush clears for shared images, and restore layouts
+     bool hasSharedClear = false;
+ 
++    if (!m_deferredClears.empty()) {
++      std::vector<Rc<DxvkImage>> sharedClearedImages;
++
++      for (const auto& clear : m_deferredClears) {
++        const auto& image = clear.imageView->image();
++        if (image->info().shared)
++          sharedClearedImages.push_back(image);
++      }
++
++      for (const auto& image : sharedClearedImages)
++        hasSharedClear |= flushDeferredClear(*image, image->getAvailableSubresources());
++    }
++
+     for (const auto& image : m_nonDefaultLayoutImages) {
+       if (image->info().shared)
+-        hasSharedClear = flushDeferredClear(*image, image->getAvailableSubresources());
++        hasSharedClear |= flushDeferredClear(*image, image->getAvailableSubresources());
+     }
+ 
+     if (hasSharedClear)

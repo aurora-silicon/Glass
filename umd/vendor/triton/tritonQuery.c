@@ -495,29 +495,33 @@ tritonDiscard(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE HandleType,
         if (r && r->pResource)
             ID3D11DeviceContext1_DiscardResource(pD->pCtx1, r->pResource);
     } else {
+        ID3D11View *pView = NULL;
         switch (HandleType) {
         case D3D10DDI_HT_SHADERRESOURCEVIEW: {
             PTRITON_SRVIEW v = (PTRITON_SRVIEW)(hResourceOrView);
-            if (v && v->pSRV) ID3D11DeviceContext1_DiscardView(pD->pCtx1, (ID3D11View *)v->pSRV);
+            if (v) pView = (ID3D11View *)v->pSRV;
             break;
         }
         case D3D10DDI_HT_RENDERTARGETVIEW: {
             PTRITON_RTVIEW v = (PTRITON_RTVIEW)(hResourceOrView);
-            if (v && v->pRTV) ID3D11DeviceContext1_DiscardView(pD->pCtx1, (ID3D11View *)v->pRTV);
+            if (v) pView = (ID3D11View *)v->pRTV;
             break;
         }
         case D3D10DDI_HT_DEPTHSTENCILVIEW: {
             PTRITON_DSVIEW v = (PTRITON_DSVIEW)(hResourceOrView);
-            if (v && v->pDSV) ID3D11DeviceContext1_DiscardView(pD->pCtx1, (ID3D11View *)v->pDSV);
+            if (v) pView = (ID3D11View *)v->pDSV;
             break;
         }
         case D3D11DDI_HT_UNORDEREDACCESSVIEW: {
             PTRITON_UAVIEW v = (PTRITON_UAVIEW)(hResourceOrView);
-            if (v && v->pUAV) ID3D11DeviceContext1_DiscardView(pD->pCtx1, (ID3D11View *)v->pUAV);
+            if (v) pView = (ID3D11View *)v->pUAV;
             break;
         }
         default: break;
         }
+        if (pView)
+            ID3D11DeviceContext1_DiscardView1(pD->pCtx1, pView,
+                                              (const D3D11_RECT *)pRects, NumRects);
     }
 }
 

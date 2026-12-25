@@ -5959,6 +5959,7 @@ BOOLEAN AgxwG17RenderRequestUmaPrewarmLocked(PAGXW_ADAPTER Adapter,
 BOOLEAN AgxwG17RenderHasUmaPrewarmRequestLocked(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderTakeUmaPrewarmRequestLocked(PAGXW_ADAPTER Adapter,
                                                  ULONG *NeededSlabsOut);
+BOOLEAN AgxwG17RenderM5ForceWcLocal(PAGXW_ADAPTER Adapter);
 /* Security fix 1 (FAILURE-MODEL.md F1). Paging path, DeviceLock held:
  * re-assert driver mappings after VidMm changed a non-leaf table of Process,
  * and journal VidMm leaf writes that were kept out of the driver range. */

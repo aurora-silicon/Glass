@@ -35,6 +35,10 @@
 #define AGXW_G17_G17P_PARTIAL_RESUME_REGISTER_COUNT 23u
 #define AGXW_G17_PARTIAL_LOAD_REGISTER_COUNT 12u
 #define AGXW_G17_G17P_PARTIAL_LOAD_REGISTER_COUNT 10u
+#define AGXW_G17_M5_TA_REGISTER_COUNT 92u
+#define AGXW_G17_M5_FRAGMENT_REGISTER_COUNT 92u
+#define AGXW_G17_M5_PARTIAL_STORE_REGISTER_COUNT 17u
+#define AGXW_G17_M5_PARTIAL_RESUME_REGISTER_COUNT 24u
 
 /* render_target.rs */
 #define AGXW_G17_TARGET_PAGE_BYTES 0x4000u
@@ -190,6 +194,27 @@ struct agxw_g17_stage_controls
     uint64_t work_key;
 };
 
+/* M5 target slices and TA extra registers (Linux g17/fw/m5/{target,render_registers}.rs). */
+struct agxw_g17_m5_target_slices
+{
+    uint64_t sizes[8];
+    uint64_t offsets[8];
+    uint64_t bytes;
+};
+
+struct agxw_g17_m5_ta_extra
+{
+    uint64_t gtp1;
+    uint64_t gtp2;
+    uint64_t gtp4;
+    uint64_t gtp5;
+    uint64_t gtp6;
+    uint64_t gtp7;
+    uint64_t segment_control;
+    uint64_t segment_index;
+    uint64_t min_free_tvb_pages;
+};
+
 /* M5RenderControls */
 struct agxw_g17_render_controls
 {
@@ -206,9 +231,13 @@ struct agxw_g17_render_controls
     uint64_t partial_tile_flags;
     /* Multi-SoC extensions (zero preserves J813 G17G 1-cluster M5 behavior):
      *   g17p_regs:    nonzero for T8140 A18 Pro G17P HAL200 register layout
-     *   num_clusters: GPU cluster count (>4 adds 0x9c topology dispatch term) */
+     *   num_clusters: GPU cluster count (>4 adds 0x9c topology dispatch term)
+     *   m5_graph:     nonzero for T6050 M5_GRAPH unshifted tail + 92-reg TA/Frag */
     uint32_t g17p_regs;
     uint32_t num_clusters;
+    uint32_t m5_graph;
+    uint32_t sample_size;
+    struct agxw_g17_m5_ta_extra m5_extra;
 };
 
 /* M5RenderUscState */
@@ -286,6 +315,16 @@ int agxw_g17_apply_usc_submission_state(uint8_t *ta, size_t ta_len, uint8_t *fra
                                         size_t fragment_len,
                                         const struct agxw_g17_usc_state *ta_state,
                                         const struct agxw_g17_usc_state *fragment_state);
+int agxw_g17_apply_usc_submission_state_ex(uint8_t *ta, size_t ta_len, uint8_t *fragment,
+                                           size_t fragment_len,
+                                           const struct agxw_g17_usc_state *ta_state,
+                                           const struct agxw_g17_usc_state *fragment_state,
+                                           uint32_t m5_graph);
+uint64_t agxw_g17_m5_min_parameter_buffer_pages(uint32_t clusters);
+int agxw_g17_m5_cluster_control(uint32_t groups, uint64_t pb_pages, uint64_t out[3]);
+int agxw_g17_m5_target_slices_new(uint64_t tilemap_bytes, uint64_t tpc_used_bytes, uint16_t layers,
+                                  uint32_t kind, uint32_t segments, uint64_t pb_bytes,
+                                  struct agxw_g17_m5_target_slices *out);
 int agxw_g17_build_ta_registers(const struct agxw_g17_render_parameters *p,
                                 const struct agxw_g17_render_controls *controls,
                                 struct agxw_g17_register_write out[AGXW_G17_TA_REGISTER_COUNT]);

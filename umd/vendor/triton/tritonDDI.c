@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright 2026 Turing Software LLC
  * SPDX-License-Identifier: MIT
  *
@@ -1361,16 +1361,18 @@ static HRESULT APIENTRY tritonGetCaps(D3D10DDI_HADAPTER hAdapter,
     }
 #if D3D11DDI_MINOR_HEADER_VERSION >= 10
     case D3DWDDM2_0DDICAPS_MEMORY_ARCHITECTURE: {
-        /* Zero-filling this said "not UMA", which is simply false for this
-         * part and contradicts what the KMD tells VidMm about the same memory:
-         * AppleAgxWddmCaps.c reports the aperture segment as UMA system memory
-         * ("There is no VRAM on this part ... the same physical pages are
-         * visible to both the CPU and the GPU") with Flags.CacheCoherent = 0.
-         * Report exactly that pair so both halves of the driver agree. */
+        /* Report UMA=FALSE at the D3D11 UMD layer to match DXVK's own
+         * UnifiedMemoryArchitecture=FALSE. Advertising UMA=TRUE causes the
+         * Windows D3D11 runtime to expose MapOnDefaultTextures=TRUE and
+         * accept CreateTexture2D1(DEFAULT, CPU_ACCESS_WRITE, UNDEFINED), then
+         * fail every Map(WRITE, NULL) with E_INVALIDARG (0x80070057) because
+         * tritonGetResourceLayout does not expose raw D3DKMT allocation
+         * layouts for DXVK's suballocated Vulkan textures. With UMA=FALSE,
+         * uDWM/dwmcore/D2D take the standard UpdateSubresource/staging path. */
         if (pArgs->DataSize >= sizeof(D3DWDDM2_0DDI_MEMORY_ARCHITECTURE_CAPS)) {
             D3DWDDM2_0DDI_MEMORY_ARCHITECTURE_CAPS *pCaps =
                 (D3DWDDM2_0DDI_MEMORY_ARCHITECTURE_CAPS *)pArgs->pData;
-            pCaps->UMA = TRUE;
+            pCaps->UMA = FALSE;
             pCaps->CacheCoherent = FALSE;
         }
         break;

@@ -822,6 +822,7 @@ const struct asi_dcp_board_config asi_dcp_board_j714s = {
     .preferred_refresh_hz = ASI_J714S_PREFERRED_REFRESH_HZ,
     .crashlog_iova = 0u,
     .crashlog_size = 0u,
+    .dart_four_level = 1u,
 };
 
 const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id)
@@ -1370,6 +1371,36 @@ static void note_page(const struct asi_direct_probe_io *io,
     r->run_count++;
 }
 
+static int resolve_four_level_l1(const struct asi_dcp_board_config *b,
+                                 const struct asi_direct_probe_io *io,
+                                 uint64_t l0_pa, uint8_t pa_width,
+                                 uint64_t *l1_pa_out)
+{
+    uint64_t top_index = b->dva_base >> 36;
+    const uint64_t *l0 = NULL;
+    uint64_t pte;
+    uint64_t l1_pa = 0;
+
+    if (top_index >= 64u)
+        return ASI_DIRECT_ERR_UNSUPPORTED;
+    if (io->os_ram_overlaps(io->context, l0_pa, NTASI_DART_PAGE_SIZE) != 0)
+        return ASI_DIRECT_ERR_TABLE_IN_OS_RAM;
+    if (io->map_table(io->context, l0_pa, &l0) != 0 || l0 == NULL)
+        return ASI_DIRECT_ERR_MAP;
+    pte = l0[top_index];
+    io->unmap_table(io->context, l0, l0_pa);
+    if (!ntasi_dart_pte_is_valid(pte))
+        return ASI_DIRECT_ERR_NOT_FOUND;
+    if (ntasi_dart_pte_decode(&ntasi_dart_params_t8110, pte, &l1_pa) !=
+            NTASI_DART_OK ||
+        l1_pa == 0 || (l1_pa & (NTASI_DART_PAGE_SIZE - 1u)) != 0 ||
+        l1_pa >= ((uint64_t)1 << pa_width)) {
+        return ASI_DIRECT_ERR_WIRE;
+    }
+    *l1_pa_out = l1_pa;
+    return ASI_DIRECT_OK;
+}
+
 static int walk_stream(const struct asi_dcp_board_config *b,
                        const struct asi_direct_probe_io *io,
                        struct asi_direct_probe_result *r, uint8_t stream)
@@ -1557,8 +1588,13 @@ int asi_direct_probe_collect_ex(const struct asi_dcp_board_config *board,
         s->attach_status = b->dart_t8020
                                ? ntasi_dart_t8020_handoff_attach(
                                      &snap, &dart_io, board_stream_sid(b, i))
-                               : ntasi_dart_t8110_handoff_attach(
-                                     &snap, &dart_io, board_stream_sid(b, i));
+                               : (b->dart_four_level != 0u
+                                      ? ntasi_dart_t8110_handoff_attach_four_level(
+                                            &snap, &dart_io,
+                                            board_stream_sid(b, i))
+                                      : ntasi_dart_t8110_handoff_attach(
+                                            &snap, &dart_io,
+                                            board_stream_sid(b, i)));
         s->tcr = snap.tcr;
         s->ttbr = snap.ttbr;
         if (s->attach_status == NTASI_DART_T8110_HANDOFF_MMIO_ERR_IO) {
@@ -1569,8 +1605,21 @@ int asi_direct_probe_collect_ex(const struct asi_dcp_board_config *board,
             s->walk_status = ASI_DIRECT_ERR_UNSUPPORTED;
             continue;
         }
-        s->root_physical = snap.root_physical;
         s->pa_width = snap.pa_width;
+        if (b->dart_four_level != 0u) {
+            uint64_t l1_pa = 0;
+            int l1_status = resolve_four_level_l1(b, io, snap.root_physical,
+                                                  snap.pa_width, &l1_pa);
+            if (l1_status != ASI_DIRECT_OK) {
+                s->root_physical = snap.root_physical;
+                s->walk_status = l1_status;
+                s->walked = 0u;
+                continue;
+            }
+            s->root_physical = l1_pa;
+        } else {
+            s->root_physical = snap.root_physical;
+        }
         s->walk_status = walk_stream(b, io, r, i);
         s->walked = s->walk_status == ASI_DIRECT_OK ? 1u : 0u;
     }
