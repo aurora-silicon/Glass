@@ -167,8 +167,8 @@ static inline int ntasi_aic3_is_t8122_msi_profile(
  * T8132 / J713 (MacBook Air 13-inch, M4, Mac16,12, Board-ID 0x2c, 10 cores:
  * 6E + 4P). Provenance from live 27.2 J713 & J773g ADTs (/arm-io/aic reg[0]
  * 0x381000000 size 0x1cc000, aic-iack-offset 0x40000, config 0x10000,
- * strides 0x4a00) and Linux t8132.dtsi. nr_irq = 1792 is provisional pending
- * first live CAP0 readout.
+ * strides 0x4a00) and Linux t8132.dtsi. nr_irq, nr_die, max_irq and max_die
+ * are live register reads on a J773g: CAP0 0x00080800, MAXNUMIRQ 0x02001000.
  */
 struct ntasi_aic3_csrt_v1 ntasi_aic3_t8132_fixture(void);
 
@@ -180,7 +180,7 @@ const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t8132_aliases(size_t *count);
  * T8132 /arm-io/apcie MSI bank from Linux t8132.dtsi:
  *   msi-ranges = <&aic AIC_IRQ 1506 ... 32> -> AIC3 lines [1506, 1538)
  *   msi-address = 0xfffff000, msi-data base = 0
- *   AIC3 provisional nr_irq = 1792.
+ *   AIC3 total lines nr_irq = 2048.
  */
 #define NTASI_AIC3_T8132_MSI_FIRST   UINT32_C(1506)
 #define NTASI_AIC3_T8132_MSI_LAST    UINT32_C(1538)
@@ -188,7 +188,7 @@ const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t8132_aliases(size_t *count);
     (NTASI_AIC3_T8132_MSI_LAST - NTASI_AIC3_T8132_MSI_FIRST)
 #define NTASI_AIC3_T8132_MSI_ADDRESS UINT64_C(0xfffff000)
 #define NTASI_AIC3_T8132_MSI_DATA    UINT32_C(0)
-#define NTASI_AIC3_T8132_NR_IRQ      UINT32_C(1792)
+#define NTASI_AIC3_T8132_NR_IRQ      UINT32_C(2048)
 
 static inline int ntasi_aic3_is_t8132_msi_profile(
     uint32_t generation, uint32_t chip_id, uint32_t nr_irq)
