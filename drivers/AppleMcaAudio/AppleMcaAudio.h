@@ -488,6 +488,9 @@ typedef struct _NTASI_MCA_ADAPTER {
     ULONG               AdtChipId;
     CHAR                Board[NTASI_SGV2_BOARD_MAX];
     BOOLEAN             BoardValid;
+    const struct ntasi_tas2764_amp_desc *Tas2764Amps;
+    ULONG               Tas2764AmpCount;
+    struct ntasi_mca_capture_desc SenseDesc;
     UCHAR               UnitIdSha256[NTASI_SGV2_UNIT_ID_BYTES];
     BOOLEAN             UnitIdValid;
     ULONG               SpeakerId;
@@ -655,6 +658,23 @@ typedef struct _NTASI_MCA_ADAPTER {
     WDFSPINLOCK         HwLock;
     NTASI_MCA_TELEMETRY Telemetry;
 } NTASI_MCA_ADAPTER, *PNTASI_MCA_ADAPTER;
+
+static __forceinline const struct ntasi_tas2764_amp_desc *
+AppleMcaTas2764Amps(const NTASI_MCA_ADAPTER *Adapter)
+{
+    return (Adapter != NULL && Adapter->Tas2764Amps != NULL)
+               ? Adapter->Tas2764Amps
+               : ntasi_tas2764_j414s_amps;
+}
+
+static __forceinline ULONG
+AppleMcaTas2764AmpCount(const NTASI_MCA_ADAPTER *Adapter)
+{
+    return (Adapter != NULL && Adapter->Tas2764AmpCount != 0u &&
+            Adapter->Tas2764AmpCount <= NTASI_TAS2764_J414S_AMP_COUNT)
+               ? Adapter->Tas2764AmpCount
+               : NTASI_TAS2764_J414S_AMP_COUNT;
+}
 
 /* ---- AppleMcaHw.c: MMIO / PMGR / GPIO / I2C ---------------------------- */
 

@@ -662,6 +662,16 @@ ApplyLiveAdtOverlayTypec(APPLE_TYPEC_SOC_PROFILE *Prof, BOOLEAN OverlayUsbPorts)
                     Prof->HpmUsid[p] = topo.HpmUsid[p];
                 }
             }
+            if (Prof->ChipId == 0x8142u) {
+                /* 3-port/4-port T8142 (J704 MBP 14" M5): populate DP crossbar
+                 * states for ports 2/3 when present in live ADT. */
+                if ((topo.PortMask & (1u << 2)) != 0u && Prof->DpXbarState[2] == 0u) {
+                    Prof->DpXbarState[2] = ((topo.DcpExtMask & (1u << 2)) != 0u) ? 6u : 2u;
+                }
+                if ((topo.PortMask & (1u << 3)) != 0u && Prof->DpXbarState[3] == 0u) {
+                    Prof->DpXbarState[3] = ((topo.DcpExtMask & (1u << 3)) != 0u) ? 8u : 4u;
+                }
+            }
         }
         if (topo.MagSafeValid) {
             Prof->HasMagSafeHpm  = TRUE;

@@ -2841,69 +2841,82 @@ static PDIRECT_SESSION_RUN J813sOpen(PDEVICE_OBJECT Pdo,
     Platform = asi_direct_gate_check_probe_ex(Board, Probe, ProbeRoot);
     if (Platform == ASI_DIRECT_GATE_OK) {
         C->Ram = MmGetPhysicalMemoryRanges();
-        if ((Board == &asi_dcp_board_j813 || Board == &asi_dcp_board_j815) &&
-            J813sReadS2rEnableFlag()) {
-            C->S2rLayout = &asi_dcp_s2r_layout_t8142;
-            C->S2rPsLen = J813S_T8142_PMGR_PS_LEN;
-            C->S2rPwrgateLen = J813S_T8142_PMGR_PWRGATE_LEN;
-            C->S2rPs = J813sMap(J813S_T8142_PMGR_PS_PA, C->S2rPsLen, TRUE);
-            C->S2rPwrgate = J813sMap(J813S_T8142_PMGR_PWRGATE_PA,
-                                     C->S2rPwrgateLen, TRUE);
-            C->S2rPsWrDis = J813sMap(J813S_T8142_PSWRDIS_PAGE_PA,
-                                     0x1000u, TRUE);
-            if (C->S2rPs != NULL && C->S2rPwrgate != NULL &&
-                C->S2rPsWrDis != NULL)
-                C->S2rEnabled = TRUE;
-        } else if (Board == &asi_dcp_board_j514s && J813sReadS2rEnableFlag()) {
-            C->S2rLayout = &asi_dcp_s2r_layout_t6030;
-            C->S2rPsLen = J813S_T6030_PMGR_PS_LEN;
-            C->S2rPwrgateLen = J813S_T6030_PMGR_PWRGATE_LEN;
-            C->S2rPs = J813sMap(J813S_T6030_PMGR_PS_PA, C->S2rPsLen, TRUE);
-            C->S2rPwrgate = J813sMap(J813S_T6030_PMGR_PWRGATE_PA,
-                                     C->S2rPwrgateLen, TRUE);
-            C->S2rPsWrDis = NULL;
-            if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
-                C->S2rEnabled = TRUE;
-        } else if (Board == &asi_dcp_board_j516c && J813sReadS2rEnableFlag()) {
-            C->S2rLayout = &asi_dcp_s2r_layout_t6031;
-            C->S2rPsLen = J813S_T6031_PMGR_PS_LEN;
-            C->S2rPwrgateLen = J813S_T6031_PMGR_PWRGATE_LEN;
-            C->S2rPs = J813sMap(J813S_T6031_PMGR_PS_PA, C->S2rPsLen, TRUE);
-            C->S2rPwrgate = J813sMap(J813S_T6031_PMGR_PWRGATE_PA,
-                                     C->S2rPwrgateLen, TRUE);
-            C->S2rPsWrDis = NULL;
-            if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
-                C->S2rEnabled = TRUE;
-        } else if ((Board == &asi_dcp_board_j713 ||
-                    Board == &asi_dcp_board_j715 ||
-                    Board == &asi_dcp_board_j604) &&
-                   J813sReadS2rEnableFlag()) {
-            C->S2rLayout = &asi_dcp_s2r_layout_t8132;
-            C->S2rPsLen = J813S_T8132_PMGR_PS_LEN;
-            C->S2rPwrgateLen = J813S_T8132_PMGR_PWRGATE_LEN;
-            C->S2rPs = J813sMap(J813S_T8132_PMGR_PS_PA, C->S2rPsLen, TRUE);
-            C->S2rPwrgate = J813sMap(J813S_T8132_PMGR_PWRGATE_PA,
-                                     C->S2rPwrgateLen, TRUE);
-            C->S2rPsWrDis = NULL;
-            if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
-                C->S2rEnabled = TRUE;
-        } else if ((Board == &asi_dcp_board_j614s ||
-                    Board == &asi_dcp_board_j616s ||
-                    Board == &asi_dcp_board_j614c ||
-                    Board == &asi_dcp_board_j616c) &&
-                   J813sReadS2rEnableFlag()) {
-            C->S2rLayout = (Board == &asi_dcp_board_j614c ||
-                            Board == &asi_dcp_board_j616c)
-                               ? &asi_dcp_s2r_layout_t6041
-                               : &asi_dcp_s2r_layout_t6040;
-            C->S2rPsLen = J813S_T6040_PMGR_PS_LEN;
-            C->S2rPwrgateLen = J813S_T6040_PMGR_PWRGATE_LEN;
-            C->S2rPs = J813sMap(J813S_T6040_PMGR_PS_PA, C->S2rPsLen, TRUE);
-            C->S2rPwrgate = J813sMap(J813S_T6040_PMGR_PWRGATE_PA,
-                                     C->S2rPwrgateLen, TRUE);
-            C->S2rPsWrDis = NULL;
-            if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
-                C->S2rEnabled = TRUE;
+        if (J813sReadS2rEnableFlag()) {
+            switch (Board->board_id) {
+            case ASI_DCP_BOARD_J813:
+            case ASI_DCP_BOARD_J815:
+            case ASI_DCP_BOARD_J704:
+                C->S2rLayout = &asi_dcp_s2r_layout_t8142;
+                C->S2rPsLen = J813S_T8142_PMGR_PS_LEN;
+                C->S2rPwrgateLen = J813S_T8142_PMGR_PWRGATE_LEN;
+                C->S2rPs = J813sMap(J813S_T8142_PMGR_PS_PA, C->S2rPsLen, TRUE);
+                C->S2rPwrgate = J813sMap(J813S_T8142_PMGR_PWRGATE_PA,
+                                         C->S2rPwrgateLen, TRUE);
+                C->S2rPsWrDis = J813sMap(J813S_T8142_PSWRDIS_PAGE_PA,
+                                         0x1000u, TRUE);
+                if (C->S2rPs != NULL && C->S2rPwrgate != NULL &&
+                    C->S2rPsWrDis != NULL)
+                    C->S2rEnabled = TRUE;
+                break;
+            case ASI_DCP_BOARD_J514S:
+            case ASI_DCP_BOARD_J516S:
+                C->S2rLayout = &asi_dcp_s2r_layout_t6030;
+                C->S2rPsLen = J813S_T6030_PMGR_PS_LEN;
+                C->S2rPwrgateLen = J813S_T6030_PMGR_PWRGATE_LEN;
+                C->S2rPs = J813sMap(J813S_T6030_PMGR_PS_PA, C->S2rPsLen, TRUE);
+                C->S2rPwrgate = J813sMap(J813S_T6030_PMGR_PWRGATE_PA,
+                                         C->S2rPwrgateLen, TRUE);
+                C->S2rPsWrDis = NULL;
+                if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
+                    C->S2rEnabled = TRUE;
+                break;
+            case ASI_DCP_BOARD_J516C:
+            case ASI_DCP_BOARD_J514C:
+            case ASI_DCP_BOARD_J514M:
+            case ASI_DCP_BOARD_J516M:
+                C->S2rLayout = &asi_dcp_s2r_layout_t6031;
+                C->S2rPsLen = J813S_T6031_PMGR_PS_LEN;
+                C->S2rPwrgateLen = J813S_T6031_PMGR_PWRGATE_LEN;
+                C->S2rPs = J813sMap(J813S_T6031_PMGR_PS_PA, C->S2rPsLen, TRUE);
+                C->S2rPwrgate = J813sMap(J813S_T6031_PMGR_PWRGATE_PA,
+                                         C->S2rPwrgateLen, TRUE);
+                C->S2rPsWrDis = NULL;
+                if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
+                    C->S2rEnabled = TRUE;
+                break;
+            case ASI_DCP_BOARD_J713:
+            case ASI_DCP_BOARD_J715:
+            case ASI_DCP_BOARD_J604:
+                C->S2rLayout = &asi_dcp_s2r_layout_t8132;
+                C->S2rPsLen = J813S_T8132_PMGR_PS_LEN;
+                C->S2rPwrgateLen = J813S_T8132_PMGR_PWRGATE_LEN;
+                C->S2rPs = J813sMap(J813S_T8132_PMGR_PS_PA, C->S2rPsLen, TRUE);
+                C->S2rPwrgate = J813sMap(J813S_T8132_PMGR_PWRGATE_PA,
+                                         C->S2rPwrgateLen, TRUE);
+                C->S2rPsWrDis = NULL;
+                if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
+                    C->S2rEnabled = TRUE;
+                break;
+            case ASI_DCP_BOARD_J614S:
+            case ASI_DCP_BOARD_J616S:
+            case ASI_DCP_BOARD_J614C:
+            case ASI_DCP_BOARD_J616C:
+                C->S2rLayout = (Board->board_id == ASI_DCP_BOARD_J614C ||
+                                Board->board_id == ASI_DCP_BOARD_J616C)
+                                   ? &asi_dcp_s2r_layout_t6041
+                                   : &asi_dcp_s2r_layout_t6040;
+                C->S2rPsLen = J813S_T6040_PMGR_PS_LEN;
+                C->S2rPwrgateLen = J813S_T6040_PMGR_PWRGATE_LEN;
+                C->S2rPs = J813sMap(J813S_T6040_PMGR_PS_PA, C->S2rPsLen, TRUE);
+                C->S2rPwrgate = J813sMap(J813S_T6040_PMGR_PWRGATE_PA,
+                                         C->S2rPwrgateLen, TRUE);
+                C->S2rPsWrDis = NULL;
+                if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
+                    C->S2rEnabled = TRUE;
+                break;
+            default:
+                break;
+            }
         }
         C->Asc = J813sMap(
             Board->windows[ASI_DIRECT_DISP_3].start + Board->asc_offset,
@@ -4960,8 +4973,6 @@ BOOLEAN AppleDisplayDirectOwnerHdrCapable(VOID)
 {
     PDIRECT_SESSION_RUN Run = J813sOwner;
     return Run != NULL && !Run->Stopped && Run->C.Board != NULL &&
-           (Run->C.Board->board_id == ASI_DCP_BOARD_J516C ||
-            Run->C.Board->board_id == ASI_DCP_BOARD_J514S) &&
            Run->C.Board->panel_peak_nits > Run->C.Board->panel_max_nits;
 }
 
