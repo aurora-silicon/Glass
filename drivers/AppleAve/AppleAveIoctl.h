@@ -117,7 +117,7 @@ typedef struct _AVE_CAPS_OUT {
     uint64_t EncodeErrors;
     uint64_t ColdBoots;
     uint32_t ActiveSessions;
-    uint32_t Reserved0;
+    uint32_t PowerOffs;       /* times the unused encoder was powered off (0 from older drivers) */
     char FwLogTail[256];
 } AVE_CAPS_OUT;
 

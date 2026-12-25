@@ -16,6 +16,26 @@
  *   - Runs hardware H.264 (Baseline/Main/High) and HEVC (Main) encoding
  *     sessions via the 9003.78.0 wire layout with zero-copy user-mapped NV12
  *     input and assembled Annex-B output (SPS/PPS/VPS + HEVC slice hdr + coded)
+ *   - Powers the encoder off when the last session closes, and after
+ *     AVE_IDLE_OFF_MS without a frame in an open session
+ *
+ * Power-off and SoC sleep. The hypervisor puts the SoC to sleep only while every guest timer is at
+ * least 12 s away, and it does not ask this driver. So a powered encoder must always have a shorter
+ * timer pending. What would break that, or the stream:
+ *   1. The timer becomes coalescable or longer, or is armed after a frame was reported done: the SoC
+ *      can sleep under a powered encoder. IdleTimer is a plain KTIMER, armed under HwLock before the
+ *      power-on and again before a request completes.
+ *   2. "Off" is assumed, not seen. DomainOn clears only once PMGR shows every VENC domain off; until
+ *      then the timer is armed again and the power-off is retried.
+ *   3. An open session outlives the firmware that held it. The power-off closes it there (FwOpen),
+ *      keeps its buffers and settings, and the next frame opens and starts it again. That frame is
+ *      firmware frame 0: an IDR with parameter sets, so the stream stays decodable.
+ *   4. State of the closed firmware session leaks into the new one: frame and slot counters, busy
+ *      slots, unacknowledged commands. AveSessionStartLocked() and the firmware boot reset them.
+ *   5. A second session dies with the first. One idle timer covers the engine, and any frame of any
+ *      session arms it.
+ *   6. The driver frees memory the encoder still writes. The last close powers down before it frees,
+ *      and the DARTs translate nothing from then on.
  */
 
 #include <ntifs.h>
@@ -32,6 +52,9 @@
 #define AVE_MAX_ENGINES                2u
 #define AVE_MAX_FABRIC_PARENTS         4u
 #define AVE_MAX_CAND_PAIRS             6u
+/* Power the encoder off this long after its last frame, as Linux does (AVE_AUTOSUSPEND_MS). */
+#define AVE_IDLE_OFF_MS                2000
+#define AVE_IDLE_OFF_TICKS             (10000LL * AVE_IDLE_OFF_MS)
 #ifndef PO_CB_SYSTEM_STATE_LOCK
 #define PO_CB_SYSTEM_STATE_LOCK        3
 #endif
@@ -438,7 +461,6 @@ typedef struct _AVE_SLOT {
 typedef struct _AVE_SESSION {
     BOOLEAN Active;
     BOOLEAN FwOpen;
-    BOOLEAN Handed;
     uint32_t Index;
     uint32_t Client;
     uint64_t Token;
@@ -471,7 +493,8 @@ typedef struct _AVE_SESSION {
     uint32_t Slots;
     uint32_t CodedCap;
 
-    uint32_t Frames;
+    uint32_t Ordinal;       /* frames of the caller's session */
+    uint32_t Frames;        /* frames since the firmware session was started */
     uint32_t NextSlot;
     int64_t CbrSurplus;
     BOOLEAN FwFills;
@@ -597,6 +620,15 @@ struct _AVE_DEVICE_STATE {
     uint64_t FramesEncoded;
     uint64_t EncodeErrors;
     uint64_t ColdBoots;
+
+    /* Power-off, see the top of this file. HwLock guards all but the thread and its events. */
+    BOOLEAN DomainOn;       /* a VENC domain was turned on and not yet seen off */
+    BOOLEAN DomainStuck;    /* ... and the last power-off did not finish */
+    ULONGLONG LastUse;      /* interrupt time */
+    uint32_t PowerOffs;
+    KTIMER IdleTimer;
+    KEVENT IdleStop;
+    PKTHREAD IdleThread;
     uint8_t MsgBuf[4096];
 };
 
@@ -954,6 +986,7 @@ AvePmgrSetModeAt(_In_ PUCHAR Base, _In_ uint32_t Off, _In_ uint8_t Mode)
 static NTSTATUS
 AvePmgrPowerOn(_Inout_ AVE_DEVICE_STATE *Dev)
 {
+    Dev->DomainOn = TRUE;
     if (Dev->Prof->UsePmgr2Psd) {
         NTSTATUS st = AvePmgr2PsdSetState(Dev, 2u);
         if (!NT_SUCCESS(st))
@@ -995,6 +1028,8 @@ AvePmgrPowerOn(_Inout_ AVE_DEVICE_STATE *Dev)
 static void
 AvePmgrPowerOff(_Inout_ AVE_DEVICE_STATE *Dev)
 {
+    BOOLEAN isOff = TRUE;
+
     if (Dev->Prof->UsePmgr2Psd) {
         if (Dev->PmgrSub) {
             static const uint32_t kSubOffs[4] = { 0x60u, 0x40u, 0x20u, 0x00u };
@@ -1007,17 +1042,29 @@ AvePmgrPowerOff(_Inout_ AVE_DEVICE_STATE *Dev)
          * so an off request is never left latched. */
         if (!NT_SUCCESS(AvePmgr2PsdSetState(Dev, 6u))) {
             (void)AvePmgr2PsdSetState(Dev, 2u);
+            isOff = FALSE;
         } else {
             Dev->Powered = FALSE;
         }
         KeStallExecutionProcessor(2000);
+        Dev->DomainOn = !isOff;
         return;
     }
     Dev->Powered = FALSE;
     /* Never power-gate shared fabric parents; only power-cycle dedicated VENC domains. */
     for (int i = 5; i >= 0; --i) {
-        (void)AvePmgrSetMode(Dev, Dev->Prof->PmgrDomains[i], APPLE_PMGR_PS_PWRGATE);
+        if (!NT_SUCCESS(AvePmgrSetMode(Dev, Dev->Prof->PmgrDomains[i], APPLE_PMGR_PS_PWRGATE))) {
+            isOff = FALSE;
+            if (!Dev->DomainStuck) {
+                DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                           "AppleAve: domain +0x%x did not power off (ps=0x%08x)\n",
+                           Dev->Prof->PmgrDomains[i],
+                           AveRead32(Dev->Pmgr, Dev->Prof->PmgrDomains[i]));
+            }
+        }
     }
+    Dev->DomainStuck = !isOff;
+    Dev->DomainOn = !isOff;
     KeStallExecutionProcessor(2000);
 }
 
@@ -2609,11 +2656,25 @@ AveFwColdResetLocked(_Inout_ AVE_DEVICE_STATE *Dev)
     }
 }
 
+/* Caller holds Dev->HwLock. The encoder is in use: AVE_IDLE_OFF_MS counts from now. */
+static void
+AveTouchLocked(_Inout_ AVE_DEVICE_STATE *Dev)
+{
+    LARGE_INTEGER due;
+
+    if (!Dev->IdleThread)
+        return;
+    due.QuadPart = -AVE_IDLE_OFF_TICKS;
+    Dev->LastUse = KeQueryInterruptTime();
+    (void)KeSetTimer(&Dev->IdleTimer, due, NULL);
+}
+
 static NTSTATUS
 AveResumeEngineLocked(_Inout_ AVE_DEVICE_STATE *Dev)
 {
     if (Dev->Suspended)
         return STATUS_DEVICE_NOT_READY;
+    AveTouchLocked(Dev);
     if (!Dev->ColdSuspended && Dev->Powered)
         return STATUS_SUCCESS;
 
@@ -2634,6 +2695,116 @@ AveResumeEngineLocked(_Inout_ AVE_DEVICE_STATE *Dev)
     return STATUS_SUCCESS;
 }
 
+/* Drain, stop and close a session in the firmware. Its buffers and settings stay. */
+static void
+AveSessionFwCloseLocked(_Inout_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_SESSION *S)
+{
+    if (S->FwOpen && Dev->FwState == APPLE_AVE_FW_RUNNING) {
+        uint32_t arg2 = AveSessionArg2(Dev, S);
+        for (uint32_t i = 0; i < 4u; ++i)
+            (void)AveCmdSessionScalar(Dev, S, AVE_OP_COMPLETE, 0u, arg2);
+        (void)AveIpcSettle(Dev, 2000u);
+        (void)AveCmdSessionScalar(Dev, S, AVE_OP_PRIORITY, AVE_SESSION_ARG0, arg2);
+        (void)AveCmdSessionScalar(Dev, S, AVE_OP_STOP, AVE_SESSION_ARG0, arg2);
+        (void)AveIpcSettle(Dev, 2000u);
+        if (Dev->FwState == APPLE_AVE_FW_RUNNING) {
+            (void)AveCmdSessionScalar(Dev, S, AVE_OP_CLOSE, AVE_SESSION_ARG0, arg2);
+            (void)AveIpcSettle(Dev, 2000u);
+        }
+    }
+    S->FwOpen = FALSE;
+}
+
+/*
+ * Caller holds Dev->HwLock, so no frame is in flight. Closes the open sessions in the firmware,
+ * halts it, parks the DARTs and power-gates the VENC domains. AveFwEnsureRunningLocked() and
+ * AveSessionStartLocked() bring it all back. If a domain does not go off, DomainOn stays set and the
+ * idle timer retries. Not on PMGR2: a failed try there turns the encoder on again and can hold the
+ * lock for two seconds, so the next try is after the next frame.
+ */
+static void
+AvePowerDownLocked(_Inout_ AVE_DEVICE_STATE *Dev)
+{
+    Dev->ColdSuspended = TRUE;
+    if (!Dev->Powered && !Dev->DomainOn)
+        return;
+    for (uint32_t i = 0; i < AVE_MAX_SESSIONS; ++i) {
+        if (Dev->Sessions[i])
+            AveSessionFwCloseLocked(Dev, Dev->Sessions[i]);
+    }
+    AveFwQuiesceAndPowerOffLocked(Dev);
+    if (!Dev->DomainOn)
+        Dev->PowerOffs++;
+    else if (!Dev->Prof->UsePmgr2Psd)
+        AveTouchLocked(Dev);
+}
+
+static VOID
+AveIdleThread(_In_ PVOID Context)
+{
+    AVE_DEVICE_STATE *dev = (AVE_DEVICE_STATE *)Context;
+    PVOID wait[2] = { &dev->IdleStop, &dev->IdleTimer };
+
+    while (KeWaitForMultipleObjects(2, wait, WaitAny, Executive, KernelMode, FALSE, NULL, NULL) ==
+           STATUS_WAIT_1) {
+        ExAcquireFastMutex(&dev->HwLock);
+        if (dev->DomainOn) {
+            LARGE_INTEGER due;
+
+            due.QuadPart = (LONGLONG)(KeQueryInterruptTime() - dev->LastUse) - AVE_IDLE_OFF_TICKS;
+            if (due.QuadPart < 0) {
+                /* A frame came in between the timer and the lock. */
+                (void)KeSetTimer(&dev->IdleTimer, due, NULL);
+            } else {
+                AvePowerDownLocked(dev);
+            }
+        }
+        ExReleaseFastMutex(&dev->HwLock);
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/* Starts the idle thread and powers the encoder off: the driver only checked that it boots. */
+static NTSTATUS
+AveIdleStart(_Inout_ AVE_DEVICE_STATE *Dev)
+{
+    HANDLE thread = NULL;
+    PVOID object = NULL;
+
+    KeInitializeTimerEx(&Dev->IdleTimer, SynchronizationTimer);
+    KeInitializeEvent(&Dev->IdleStop, NotificationEvent, FALSE);
+    NTSTATUS st = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL, NULL,
+                                       AveIdleThread, Dev);
+    if (!NT_SUCCESS(st))
+        return st;
+    st = ObReferenceObjectByHandle(thread, SYNCHRONIZE, *PsThreadType, KernelMode, &object, NULL);
+    if (!NT_SUCCESS(st)) {
+        KeSetEvent(&Dev->IdleStop, IO_NO_INCREMENT, FALSE);
+        (void)ZwWaitForSingleObject(thread, FALSE, NULL);
+    }
+    ZwClose(thread);
+    if (!NT_SUCCESS(st))
+        return st;
+
+    ExAcquireFastMutex(&Dev->HwLock);
+    Dev->IdleThread = (PKTHREAD)object;
+    AvePowerDownLocked(Dev);
+    ExReleaseFastMutex(&Dev->HwLock);
+    return STATUS_SUCCESS;
+}
+
+static void
+AveIdleEnd(_Inout_ AVE_DEVICE_STATE *Dev)
+{
+    if (!Dev->IdleThread)
+        return;
+    KeSetEvent(&Dev->IdleStop, IO_NO_INCREMENT, FALSE);
+    (void)KeWaitForSingleObject(Dev->IdleThread, Executive, KernelMode, FALSE, NULL);
+    (void)KeCancelTimer(&Dev->IdleTimer);
+    ObDereferenceObject(Dev->IdleThread);
+    Dev->IdleThread = NULL;
+}
+
 static VOID
 AvePowerStateCallback(_In_opt_ PVOID CallbackContext,
                       _In_opt_ PVOID Argument1,
@@ -2650,10 +2821,7 @@ AvePowerStateCallback(_In_opt_ PVOID CallbackContext,
         ExAcquireFastMutex(&eng->HwLock);
         if (Argument2 == NULL) {
             eng->Suspended = TRUE;
-            eng->ColdSuspended = TRUE;
-            if (eng->Powered) {
-                AveFwQuiesceAndPowerOffLocked(eng);
-            }
+            AvePowerDownLocked(eng);
         } else {
             eng->Suspended = FALSE;
         }
@@ -2690,6 +2858,18 @@ AveFwBootWithFallbackLocked(_Inout_ AVE_DEVICE_STATE *Dev,
         Dev->LastError = (uint32_t)lastSt;
     }
     return lastSt;
+}
+
+/* Power, page tables and firmware, from whatever state the engine is in. */
+static NTSTATUS
+AveFwEnsureRunningLocked(_Inout_ AVE_DEVICE_STATE *Dev)
+{
+    NTSTATUS st = AveResumeEngineLocked(Dev);
+    if (!NT_SUCCESS(st) || Dev->FwState == APPLE_AVE_FW_RUNNING)
+        return st;
+    if (Dev->FwState == APPLE_AVE_FW_BROKEN || Dev->FwState == APPLE_AVE_FW_HALTED)
+        AveFwColdResetLocked(Dev);
+    return AveFwBootWithFallbackLocked(Dev, Dev->BootDeviceId, Dev->DeviceType);
 }
 
 /* --------------------------------------------------------- 9003 Command Builders */
@@ -3392,20 +3572,7 @@ AveCloseSessionLocked(_Inout_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_SESSION *S, _In
         }
     }
 
-    if (S->FwOpen && Dev->FwState == APPLE_AVE_FW_RUNNING) {
-        uint32_t arg2 = AveSessionArg2(Dev, S);
-        for (uint32_t i = 0; i < 4u; ++i)
-            (void)AveCmdSessionScalar(Dev, S, AVE_OP_COMPLETE, 0u, arg2);
-        (void)AveIpcSettle(Dev, 2000u);
-        (void)AveCmdSessionScalar(Dev, S, AVE_OP_PRIORITY, AVE_SESSION_ARG0, arg2);
-        (void)AveCmdSessionScalar(Dev, S, AVE_OP_STOP, AVE_SESSION_ARG0, arg2);
-        (void)AveIpcSettle(Dev, 2000u);
-        if (Dev->FwState == APPLE_AVE_FW_RUNNING) {
-            (void)AveCmdSessionScalar(Dev, S, AVE_OP_CLOSE, AVE_SESSION_ARG0, arg2);
-            (void)AveIpcSettle(Dev, 2000u);
-        }
-        S->FwOpen = FALSE;
-    }
+    AveSessionFwCloseLocked(Dev, S);
 
     if (S->Index < AVE_MAX_SESSIONS && Dev->Sessions[S->Index] == S)
         Dev->Sessions[S->Index] = NULL;
@@ -3413,21 +3580,60 @@ AveCloseSessionLocked(_Inout_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_SESSION *S, _In
         Dev->ActiveSessions--;
 
     /*
-     * When the last session ends, cold-reset the AVE coprocessor (Halt + VENC
-     * PMGR power-cycle) BEFORE unmapping session DMA buffers, matching macOS
-     * and Linux ave-sess.c guarantees against post-teardown DMA.
+     * When the last session ends, halt the AVE coprocessor and power VENC off
+     * BEFORE unmapping session DMA buffers, matching macOS and Linux
+     * ave-sess.c guarantees against post-teardown DMA.
      */
-    if (Dev->ActiveSessions == 0u && S->Handed) {
-        if (Dev->Suspended || Dev->ColdSuspended) {
-            if (Dev->Powered)
-                AveFwQuiesceAndPowerOffLocked(Dev);
-        } else {
-            AveFwColdResetLocked(Dev);
-        }
-    }
+    if (Dev->ActiveSessions == 0u)
+        AvePowerDownLocked(Dev);
 
     AveSessionFreeAllBufs(Dev, S, FALSE);
     ExFreePoolWithTag(S, AVE_POOL_TAG);
+}
+
+/* Open and Start a session in the running firmware. Its next frame is an IDR with parameter sets. */
+static NTSTATUS
+AveSessionStartLocked(_Inout_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_SESSION *S)
+{
+    BOOLEAN hevc = (S->Codec == APPLE_AVE_CODEC_HEVC);
+    BOOLEAN counted = AveIsCounted(Dev);
+
+    Dev->NextClient += 10u;
+    S->Client = Dev->NextClient;
+    S->Token = 300ULL;
+    S->Frames = 0u;
+    S->NextSlot = 0u;
+    S->CbrSurplus = 0;
+    S->FwFills = FALSE;
+    for (uint32_t i = 0; i < S->Slots; ++i) {
+        S->Slot[i].Busy = FALSE;
+        S->Slot[i].Done = FALSE;
+        S->Slot[i].FwStatus = 0u;
+    }
+
+    NTSTATUS st = AveCmdSessionScalar(Dev, S, AVE_OP_OPEN, AVE_SESSION_ARG0, AveSessionSetupArg2(Dev, S));
+    if (NT_SUCCESS(st)) {
+        S->FwOpen = TRUE;
+        st = AveIpcSettle(Dev, 5000u);
+    }
+    if (NT_SUCCESS(st)) {
+        uint32_t startLen = counted
+            ? (hevc ? AVE_26B123_HEVC_START_BYTES : AVE_26B123_H264_START_BYTES)
+            : (hevc ? AVE_9003_HEVC_START_BYTES : AVE_9003_H264_START_BYTES);
+        uint8_t *cmd = AveIpcGetCmd(Dev, AVE_BUF_CMD, startLen);
+        if (!cmd) {
+            st = STATUS_DEVICE_BUSY;
+        } else {
+            if (counted)
+                AveBuildStart26B123(Dev, S, cmd, startLen);
+            else
+                AveBuildStart9003(Dev, S, cmd, startLen);
+            st = AveIpcSubmit(Dev, AVE_BUF_CMD, startLen, AVE_CMD_SESSION_TIMEOUT_US, TRUE);
+            if (NT_SUCCESS(st))
+                st = AveIpcSettle(Dev, 10000u);
+        }
+    }
+    return st;
 }
 
 /* The VBR data-rate limit, in bytes over one second. */
@@ -3473,18 +3679,9 @@ AveOpenSessionLocked(_Inout_ AVE_DEVICE_STATE *Dev,
     if (freeIdx >= AVE_MAX_SESSIONS)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    /* Ensure VENC PMGR/DART are resumed after S4/Fast Startup, then boot firmware */
-    NTSTATUS rst = AveResumeEngineLocked(Dev);
+    NTSTATUS rst = AveFwEnsureRunningLocked(Dev);
     if (!NT_SUCCESS(rst))
         return rst;
-
-    if (Dev->FwState != APPLE_AVE_FW_RUNNING) {
-        if (Dev->FwState == APPLE_AVE_FW_BROKEN || Dev->FwState == APPLE_AVE_FW_HALTED)
-            AveFwColdResetLocked(Dev);
-        NTSTATUS bst = AveFwBootWithFallbackLocked(Dev, Dev->BootDeviceId, Dev->DeviceType);
-        if (!NT_SUCCESS(bst))
-            return bst;
-    }
 
     AVE_SESSION *s = (AVE_SESSION *)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, sizeof(AVE_SESSION), AVE_POOL_TAG);
@@ -3643,34 +3840,7 @@ AveOpenSessionLocked(_Inout_ AVE_DEVICE_STATE *Dev,
     /* Send OPEN + START to firmware */
     Dev->Sessions[freeIdx] = s;
     Dev->ActiveSessions++;
-    Dev->NextClient += 10u;
-    s->Client = Dev->NextClient;
-    s->Token = 300ULL;
-
-    st = AveCmdSessionScalar(Dev, s, AVE_OP_OPEN, AVE_SESSION_ARG0, AveSessionSetupArg2(Dev, s));
-    if (NT_SUCCESS(st)) {
-        s->FwOpen = TRUE;
-        st = AveIpcSettle(Dev, 5000u);
-    }
-    if (NT_SUCCESS(st)) {
-        uint32_t startLen = counted
-            ? (hevc ? AVE_26B123_HEVC_START_BYTES : AVE_26B123_H264_START_BYTES)
-            : (hevc ? AVE_9003_HEVC_START_BYTES : AVE_9003_H264_START_BYTES);
-        uint8_t *cmd = AveIpcGetCmd(Dev, AVE_BUF_CMD, startLen);
-        if (!cmd) {
-            st = STATUS_DEVICE_BUSY;
-        } else {
-            if (counted)
-                AveBuildStart26B123(Dev, s, cmd, startLen);
-            else
-                AveBuildStart9003(Dev, s, cmd, startLen);
-            s->Handed = TRUE;
-            st = AveIpcSubmit(Dev, AVE_BUF_CMD, startLen, AVE_CMD_SESSION_TIMEOUT_US, TRUE);
-            if (NT_SUCCESS(st))
-                st = AveIpcSettle(Dev, 10000u);
-        }
-    }
-
+    st = AveSessionStartLocked(Dev, s);
     if (!NT_SUCCESS(st)) {
         Dev->LastError = (uint32_t)st;
         AveCloseSessionLocked(Dev, s, TRUE);
@@ -3698,11 +3868,27 @@ AveEncodeFrameLocked(_Inout_ AVE_DEVICE_STATE *Dev,
     RtlZeroMemory(Out, sizeof(*Out));
     Out->Pts = In->Pts;
 
-    if (!S || !S->Active || !S->FwOpen || Dev->Suspended || Dev->ColdSuspended ||
-        Dev->FwState != APPLE_AVE_FW_RUNNING)
+    if (!S || !S->Active || Dev->Suspended)
         return STATUS_DEVICE_NOT_READY;
 
     uint64_t t0 = AveNowUs();
+    AveTouchLocked(Dev);
+    if (!S->FwOpen) {
+        /* The encoder was powered off since this session's last frame. */
+        NTSTATUS rst = AveFwEnsureRunningLocked(Dev);
+        if (NT_SUCCESS(rst))
+            rst = AveSessionStartLocked(Dev, S);
+        if (!NT_SUCCESS(rst)) {
+            AveSessionFwCloseLocked(Dev, S);
+            Dev->LastError = (uint32_t)rst;
+            Dev->EncodeErrors++;
+            Out->Status = (uint32_t)rst;
+            return STATUS_SUCCESS;
+        }
+    }
+    if (Dev->FwState != APPLE_AVE_FW_RUNNING)
+        return STATUS_DEVICE_NOT_READY;
+
     BOOLEAN hevc = (S->Codec == APPLE_AVE_CODEC_HEVC);
     uint32_t slotIdx = S->NextSlot % S->Slots;
     S->NextSlot++;
@@ -3764,7 +3950,7 @@ AveEncodeFrameLocked(_Inout_ AVE_DEVICE_STATE *Dev,
         return STATUS_SUCCESS;
     }
 
-    uint32_t ord = S->Frames;
+    uint32_t ord = S->Ordinal++;
     S->Frames++;
 
     /* Wait for frame completion reply */
@@ -4052,6 +4238,7 @@ AveDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
             out->EncodeErrors = eng->EncodeErrors;
             out->ColdBoots = eng->ColdBoots;
             out->ActiveSessions = eng->ActiveSessions;
+            out->PowerOffs = eng->PowerOffs;
             AveCaptureFwLogTail(eng, out->FwLogTail);
             if (eng->LastReplyStatus != 0u) {
                 static const char kHex[] = "0123456789abcdef";
@@ -4103,6 +4290,7 @@ AveDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
             RtlCopyMemory(&req, buf, sizeof(req));
             ExAcquireFastMutex(&eng->HwLock);
             status = AveOpenSessionLocked(eng, &req, &ctx->Sess, &resp);
+            AveTouchLocked(eng);
             ExReleaseFastMutex(&eng->HwLock);
             if (NT_SUCCESS(status)) {
                 ctx->Eng = eng;
@@ -4131,6 +4319,7 @@ AveDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
             RtlCopyMemory(&req, buf, sizeof(req));
             ExAcquireFastMutex(&eng->HwLock);
             status = AveEncodeFrameLocked(eng, ctx->Sess, &req, &resp);
+            AveTouchLocked(eng);
             ExReleaseFastMutex(&eng->HwLock);
             if (NT_SUCCESS(status)) {
                 RtlCopyMemory(buf, &resp, sizeof(resp));
@@ -4183,6 +4372,7 @@ AveDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
                 eng->ColdSuspended = FALSE;
                 eng->DataDirty = TRUE;
                 status = AveFwBootWithFallbackLocked(eng, devId, devType);
+                AveTouchLocked(eng);
             }
             ExReleaseFastMutex(&eng->HwLock);
             info = 0;
@@ -4207,8 +4397,7 @@ static void
 AveCleanupHardware(_Inout_ AVE_DEVICE_STATE *Dev)
 {
     const AVE_ENGINE_PROFILE *p = Dev->Prof;
-    if (AveIsMapped(Dev))
-        AveFwQuiesceAndPowerOffLocked(Dev);
+    AvePowerDownLocked(Dev);
     AveDmaFree(Dev, &Dev->Heap, FALSE);
     AveDmaFree(Dev, &Dev->Log, FALSE);
     AveDmaFree(Dev, &Dev->BootCfg, FALSE);
@@ -4270,6 +4459,7 @@ AveUnload(_In_ PDRIVER_OBJECT DriverObject)
     }
     for (uint32_t i = 0; i < g_AveMgr.EngineCount; ++i) {
         if (g_AveMgr.Engines[i]) {
+            AveIdleEnd(g_AveMgr.Engines[i]);
             AveCleanupHardware(g_AveMgr.Engines[i]);
             ExFreePoolWithTag(g_AveMgr.Engines[i], AVE_POOL_TAG);
             g_AveMgr.Engines[i] = NULL;
@@ -4613,6 +4803,13 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     /* Initialize hardware + boot AVE firmware on each discovered engine */
     for (uint32_t i = 0; i < g_AveMgr.EngineCount; ++i)
         (void)AveInitHardware(g_AveMgr.Engines[i]);
+    for (uint32_t i = 0; i < g_AveMgr.EngineCount; ++i) {
+        st = AveIdleStart(g_AveMgr.Engines[i]);
+        if (!NT_SUCCESS(st)) {
+            AveUnload(DriverObject);
+            return st;
+        }
+    }
 
     /* Register \Callback\PowerState so AVE engines quiesce cleanly before S4/Fast Startup. */
     {

@@ -17,7 +17,7 @@ static void print_caps(const AVE_CAPS_OUT *c)
            "text=0x%x(crc=%08x) data=0x%x(crc=%08x) hello=[%u,0x%x,0x%x,0x%x] "
            "vcbar=0x%llx ctrl=0x%x st=0x%x barg=0x%x mbox=0x%x "
            "dart=v0x%x(%u/%u,pg=%u) rings=%u/%u ipc_fw=0x%llx "
-           "encoded=%llu errs=%llu boots=%llu sess=%u last_err=0x%x dart_err=0x%x@0x%llx\n",
+           "encoded=%llu errs=%llu boots=%llu offs=%u sess=%u last_err=0x%x dart_err=0x%x@0x%llx\n",
            c->Ready, c->FwState, c->Capabilities, c->LayoutId, c->BootStage,
            c->BootDeviceId, c->DeviceType,
            c->TextSize, c->TextCrc32, c->DataSize, c->DataCrc32,
@@ -27,7 +27,7 @@ static void print_caps(const AVE_CAPS_OUT *c)
            c->DartVersion, c->DartVaWidth, c->DartPaWidth, c->DartPageSize,
            c->IoSlots, c->T2hSlots, (unsigned long long)c->IpcFwBase,
            (unsigned long long)c->FramesEncoded, (unsigned long long)c->EncodeErrors,
-           (unsigned long long)c->ColdBoots, c->ActiveSessions,
+           (unsigned long long)c->ColdBoots, c->PowerOffs, c->ActiveSessions,
            c->LastError, c->LastDartError, (unsigned long long)c->LastDartFaultAddr);
     if (c->FwLogTail[0])
         printf("AVE_FW_LOG: %s\n", c->FwLogTail);
@@ -58,10 +58,25 @@ static void fill_test_nv12(uint8_t *buf, uint32_t w, uint32_t h, uint32_t stride
     }
 }
 
-/* A driver that ignores a forced keyframe still gives a stream that decodes, so check the frame. */
+/*
+ * What a passing run must show, and how a broken driver would hide it:
+ *   1. A forced keyframe is ignored: the stream still decodes, so check the frame itself.
+ *   2. The encoder stays on: every frame still encodes, so check that it is off during a pause and
+ *      after the close.
+ *   3. After a pause the session goes on without an IDR: the reply says success, but a decoder has
+ *      nothing to refer to, so the first frame after the power-off must be a keyframe with
+ *      parameter sets.
+ */
+static int query_caps(HANDLE h, AVE_CAPS_OUT *c)
+{
+    DWORD br = 0;
+    memset(c, 0, sizeof(*c));
+    return DeviceIoControl(h, IOCTL_AVE_GET_CAPS, NULL, 0, c, sizeof(*c), &br, NULL) != 0;
+}
+
 int main(int argc, char **argv)
 {
-    uint32_t force_at = 0, rate_at = 0, rate_new = 0;
+    uint32_t force_at = 0, pause_at = 0, pause_ms = 0, rate_at = 0, rate_new = 0;
     uint32_t failed = 0;
     int caps_only = 0;
     int do_reset = 0;
@@ -84,6 +99,10 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--baseline") == 0) profile = APPLE_AVE_H264_BASELINE;
         else if (strcmp(argv[i], "--main") == 0) profile = APPLE_AVE_H264_MAIN;
         else if (strcmp(argv[i], "--force-key") == 0 && i + 1 < argc) force_at = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--pause") == 0 && i + 1 < argc) {
+            /* FRAME:MS, longer than the driver's 2 s: the encoder must be off when it ends */
+            (void)sscanf(argv[++i], "%u:%u", &pause_at, &pause_ms);
+        }
         else if (strcmp(argv[i], "--rate-at") == 0 && i + 1 < argc) {
             /* FRAME:BITS_PER_SECOND */
             (void)sscanf(argv[++i], "%u:%u", &rate_at, &rate_new);
@@ -212,6 +231,18 @@ int main(int argc, char **argv)
 
     for (uint32_t f = 0; f < frames; ++f) {
         BOOL want_key = (f == 0u);
+        if (pause_ms != 0u && f == pause_at && f != 0u) {
+            uint32_t offs = query_caps(h, &caps) ? caps.PowerOffs : 0u;
+            Sleep(pause_ms);
+            if (!query_caps(h, &caps) || caps.FwState != APPLE_AVE_FW_OFF || caps.PowerOffs == offs) {
+                fprintf(stderr, "FAIL: encoder still on after %u ms without a frame (fw_state=%u offs=%u)\n",
+                        pause_ms, caps.FwState, caps.PowerOffs);
+                failed = 1;
+            } else {
+                printf("  pause before frame[%u]: encoder off, offs=%u\n", f, caps.PowerOffs);
+                want_key = TRUE;
+            }
+        }
         fill_test_nv12(in_va, width, height, oout.Stride, f);
         AVE_ENCODE_FRAME_IN ein;
         memset(&ein, 0, sizeof(ein));
@@ -302,6 +333,13 @@ int main(int argc, char **argv)
 
     if (fp) fclose(fp);
     DeviceIoControl(h, IOCTL_AVE_CLOSE_SESSION, NULL, 0, NULL, 0, &br, NULL);
+    if (query_caps(h, &caps) && caps.ActiveSessions == 0u) {
+        if (caps.FwState != APPLE_AVE_FW_OFF || caps.PowerOffs == 0u) {
+            fprintf(stderr, "FAIL: encoder still on after the last session closed\n");
+            failed = 1;
+        }
+        print_caps(&caps);
+    }
     CloseHandle(h);
     return failed ? 1 : 0;
 }
