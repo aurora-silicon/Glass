@@ -28,6 +28,31 @@ static int healthy(const struct asi_direct_external *b)
         return 0;
     return !s->dcpep.channel_dirty && !s->dart[ASI_DIRECT_STREAM_SCANOUT].faulted;
 }
+/* The display domains are off and everything else is as healthy() wants it:
+ * the page tables in RAM may change, no register may be touched. */
+static int dark(const struct asi_direct_external *b)
+{
+    const struct asi_direct_session *s = b->session;
+
+    return s != NULL && s->started && !s->crashed && !s->dart_stopped &&
+           s->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF &&
+           !s->dcpep.channel_dirty &&
+           !s->dart[ASI_DIRECT_STREAM_SCANOUT].faulted;
+}
+static int healthy_for_power_on(const struct asi_direct_external *b)
+{
+    const struct asi_direct_session *s = b->session;
+    /* Wake must be allowed to reach asi_direct_session_s2r_resume() while
+     * S2R holds domains off, idle/stopped, or faulted. */
+    if (s == NULL || !s->started || s->crashed || s->dart_stopped)
+        return 0;
+    if (s->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
+        s->s2r_state == ASI_DIRECT_S2R_IDLE_OR_STOPPED ||
+        s->s2r_state == ASI_DIRECT_S2R_REFUSED_OFF ||
+        s->s2r_state == ASI_DIRECT_S2R_FAULTED)
+        return !s->dart[ASI_DIRECT_STREAM_SCANOUT].faulted;
+    return !s->dcpep.channel_dirty && !s->dart[ASI_DIRECT_STREAM_SCANOUT].faulted;
+}
 static void release_if_empty(struct asi_direct_external *b)
 {
     uint32_t i;
@@ -433,15 +458,18 @@ int asi_direct_external_unmap(struct asi_direct_external *b, uint64_t token)
     int status;
     if (asi_direct_external_retired(b, token, &retired) != 0)
         return ASI_DIRECT_SESSION_ERR_ARGUMENT;
-    if (!retired || !healthy(b)) return ASI_DIRECT_SESSION_ERR_BUSY;
+    if (!retired || !(healthy(b) || dark(b)))
+        return ASI_DIRECT_SESSION_ERR_BUSY;
     f = find(b, token);
     sc = &b->session->streams[ASI_DIRECT_STREAM_SCANOUT];
     sc->range_first = f->fb.iova;
     sc->range_last = f->fb.iova + f->mapped - 1u;
     sc->range_pending = 1;
+    sc->range_dark = dark(b) ? 1u : 0u;
     status = ntasi_dart_handoff_unmap(
         &b->session->dart[ASI_DIRECT_STREAM_SCANOUT], f->fb.iova, f->mapped);
     sc->range_pending = 0;
+    sc->range_dark = 0;
     if (status != 0) return ASI_DIRECT_SESSION_ERR_BUSY;
     memset(f, 0, sizeof(*f));
     release_if_empty(b);
@@ -566,21 +594,25 @@ int asi_direct_external_panel_power(struct asi_direct_external *b,
         o->d0_requests++;
     else
         o->d3_requests++;
-    if (!b->active || b->closed || b->closing || !healthy(b)) {
+    if (!b->active || b->closed || b->closing ||
+        !(on ? healthy_for_power_on(b) : healthy(b))) {
         o->last_status = ASI_DIRECT_SESSION_ERR_STATE;
         return o->last_status;
     }
     s = b->session;
     if ((on != 0) == (o->panel_on != 0) &&
-        o->late_seen == s->late_submits_accepted) {
+        o->late_seen == s->late_submits_accepted &&
+        (!on || s->s2r_state == ASI_DIRECT_S2R_RUNNING)) {
         o->redundant_requests++;
         o->last_status = ASI_DIRECT_SESSION_OK;
         return ASI_DIRECT_SESSION_OK;
     }
-    status = settle_pending(b);
-    if (status != ASI_DIRECT_SESSION_OK) {
-        o->last_status = status;
-        return status;
+    if (s->s2r_state == ASI_DIRECT_S2R_RUNNING) {
+        status = settle_pending(b);
+        if (status != ASI_DIRECT_SESSION_OK) {
+            o->last_status = status;
+            return status;
+        }
     }
     if (!on) {
         uint32_t level = o->saved_nits;
@@ -625,7 +657,7 @@ int asi_direct_external_panel_power(struct asi_direct_external *b,
             return status;
         }
         o->saved_nits = level;
-        if (s->ops.s2r_power_down != NULL) {
+        if (s->ops.s2r_power_down != NULL && s->ops.s2r_power_up != NULL) {
             status = asi_direct_session_s2r_suspend(s);
             if (status != ASI_DIRECT_SESSION_OK) {
                 s->window = &o->on_window;
@@ -649,7 +681,8 @@ int asi_direct_external_panel_power(struct asi_direct_external *b,
         s->window = &o->on_window;
         if (s->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
             s->s2r_state == ASI_DIRECT_S2R_IDLE_OR_STOPPED ||
-            s->s2r_state == ASI_DIRECT_S2R_FAULTED) {
+            s->s2r_state == ASI_DIRECT_S2R_FAULTED ||
+            s->s2r_state == ASI_DIRECT_S2R_REFUSED_OFF) {
             status = asi_direct_session_s2r_resume(s);
             if (status != ASI_DIRECT_SESSION_OK) {
                 s->window = &o->off_window;
@@ -686,6 +719,70 @@ int asi_direct_external_panel_power(struct asi_direct_external *b,
     o->last_change_us = s->ops.now_us(s->opaque) - s->start_us;
     o->last_status = ASI_DIRECT_SESSION_OK;
     o->late_seen = s->late_submits_accepted;
+    return ASI_DIRECT_SESSION_OK;
+}
+
+/* F16 C13: the firmware that owned the in-flight A408 is gone. Swap ids
+ * restart with the new firmware, so the floor follows the client. */
+int asi_direct_external_cold_restarted(struct asi_direct_external *b)
+{
+    struct asi_direct_external_surface *f;
+
+    if (b == NULL)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    if (!b->active || b->session == NULL || !b->session->started)
+        return ASI_DIRECT_SESSION_ERR_STATE;
+    if (b->pending) {
+        f = find(b, b->target);
+        if (f != NULL && b->target != b->current) {
+            f->retired = 1;
+            b->session->live_slots &= ~(UINT32_C(1) <<
+                ((f->fb.iova - b->session->board->arena_base) / WINDOW));
+        }
+        event(b, APPLE_DISPLAY_PRESENT_ABANDONED);
+    }
+    b->pending = 0;
+    b->pending_id = 0;
+    b->published_id = NULL;
+    b->internal_op = 0;
+    b->internal_id = 0;
+    b->internal_done = 0;
+    b->cursor_pending = 0;
+    b->cursor_id = 0;
+    b->last_id = b->session->client.last_swap_id;
+    if (b->closing && !b->restore_complete)
+        b->closed = 1; /* the restore swap died with the old firmware */
+    return b->closed ? ASI_DIRECT_SESSION_ERR_STATE : ASI_DIRECT_SESSION_OK;
+}
+
+int asi_direct_external_release_dark(struct asi_direct_external *b,
+    const struct asi_direct_owner *o)
+{
+    struct asi_direct_external_surface *f;
+
+    if (b == NULL || o == NULL)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    if (!b->active || b->closed || b->closing || !healthy(b))
+        return ASI_DIRECT_SESSION_ERR_STATE;
+    if (o->panel_on || b->pending || b->cursor_pending || b->internal_op)
+        return ASI_DIRECT_SESSION_ERR_BUSY;
+    if (b->current == 0)
+        return ASI_DIRECT_SESSION_OK;
+    f = find(b, b->current);
+    if (f == NULL)
+        return ASI_DIRECT_SESSION_ERR_STATE;
+    /* R4: only a swap that replaced the surface, or a cold restart, says the
+     * pipe is done with this slot. A blank alone does not. */
+    if ((b->session->live_slots & (UINT32_C(1) <<
+            ((f->fb.iova - b->session->board->arena_base) / WINDOW))) != 0)
+        return ASI_DIRECT_SESSION_ERR_BUSY;
+    f->retired = 1;
+    if (b->previous == b->current)
+        b->previous = 0;
+    if (b->target == b->current)
+        b->target = 0;
+    b->current = 0;
+    b->generation++;
     return ASI_DIRECT_SESSION_OK;
 }
 

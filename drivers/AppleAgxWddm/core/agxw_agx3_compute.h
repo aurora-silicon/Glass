@@ -368,6 +368,9 @@ int agxw_g17_compute_prepare_entry_slot(uint32_t generation, uint32_t slot, uint
 int agxw_g17_compute_prepare_entry_slot_ex(uint32_t generation, uint32_t slot, uint8_t matrix_ops,
                                            uint8_t g17p_regs,
                                            struct agxw_g17_sksm_prepared *out);
+int agxw_g17_compute_prepare_entry_slot_wait(uint32_t generation, uint32_t slot, uint8_t matrix_ops,
+                                             uint8_t g17p_regs, uint32_t wait_frag_gen,
+                                             struct agxw_g17_sksm_prepared *out);
 int agxw_g17_compute_prepare_kick(uint32_t generation, uint8_t out[AGXW_G17_SKSM_ADD_KICKS_BYTES]);
 
 /* M5ApplicationCompute::new before any allocation: ENOTSUPP for a sampler
@@ -385,6 +388,11 @@ int agxw_g17_compute_install_encode(const struct agxw_g17_compute_objects *objec
 /* counters(): graph POINTERS+0, +0x30, +0x40. installed(): the registration
  * and the graph control header/bitmap name an installed queue 12. */
 void agxw_g17_compute_counters(const uint8_t *graph, uint32_t out[3]);
+/* A GPU reset by the firmware. target(): written while the GPU is halted, queue
+ * 12 restarts behind everything published so far. rearm(): after the reset, the
+ * configuration sent with every dispatch registers the scheduler again. */
+void agxw_g17_compute_recovery_target(uint8_t *graph);
+void agxw_g17_compute_recovery_rearm(uint8_t *graph);
 int agxw_g17_compute_installed(const uint8_t *graph,
                                const struct agxw_g17_compute_registration *registration);
 
@@ -407,6 +415,13 @@ int agxw_g17_compute_stage_slot(const struct agxw_g17_compute_objects *objects,
                                 uint32_t generation, uint32_t slot, int pipelined,
                                 const struct agxw_g17_compute_registration *registration,
                                 uint8_t *desc_staging);
+int agxw_g17_compute_stage_slot_wait(const struct agxw_g17_compute_objects *objects,
+                                     const struct agxw_g17_compute_owner *owner,
+                                     const struct agxw_g17_translated_compute *command,
+                                     uint32_t generation, uint32_t slot, int pipelined,
+                                     uint32_t wait_frag_gen,
+                                     const struct agxw_g17_compute_registration *registration,
+                                     uint8_t *desc_staging);
 /* publish_dispatch: POINTERS+0x40 = head(generation) after the checks. */
 int agxw_g17_compute_publish_dispatch(uint8_t *graph, uint32_t generation,
                                       const struct agxw_g17_compute_registration *registration);

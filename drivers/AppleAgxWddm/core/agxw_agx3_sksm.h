@@ -14,6 +14,11 @@
 /* ---- channel.rs: tag-15 channel configuration record ---- */
 
 #define AGXW_G17_CHANNEL_CONFIG_BYTES 0x86u
+/* The configuration's gpu_state_update, set and value: the queue's completion word. */
+#define AGXW_G17_CHANNEL_HAS_COMPLETION 0x26u
+#define AGXW_G17_CHANNEL_COMPLETION 0x2au
+/* The configuration's update_scheduler word: 1 registers the scheduler again. */
+#define AGXW_G17_CHANNEL_UPDATE_SCHEDULER 0x52u
 
 enum agxw_g17_channel_status
 {
@@ -212,6 +217,9 @@ struct agxw_g17_render_order
 
 #define AGXW_G17_MAX_GRAPHICS_GENERATION UINT32_C(0x00ffffff)
 #define AGXW_G17_GRAPHICS_POINTER_COUNT UINT32_C(0x500)
+/* In a queue's pointer block, beside consumer +0, +0x30 and producer +0x40: where
+ * the firmware restarts the queue after a GPU reset. */
+#define AGXW_G17_POINTER_RECOVERY_TARGET 0x50u
 
 /* (1 + 3g) % 0x500. Kernel Rust with overflow checks panics for
  * g >= 0x55555555; this wraps like a release build. */

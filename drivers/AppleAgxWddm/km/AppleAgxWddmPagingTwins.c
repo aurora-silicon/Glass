@@ -190,6 +190,31 @@ VOID AgxwCopyMarkClearLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Twin
     }
 }
 
+_Static_assert(sizeof(((AGXW_PAGE_TABLE_SHADOW *)0)->DirectWb.words) * 8u ==
+                   AGXW_PAGE_SIZE / sizeof(uint64_t),
+               "one DirectWb mark per entry of a 16 KiB table");
+
+VOID AgxwDirectWbMarksResetLocked(PAGXW_PAGE_TABLE_SHADOW Twin)
+{
+    if (Twin == NULL)
+        return;
+    agxw_direct_wb_marks_reset(&Twin->DirectWb);
+}
+
+VOID AgxwDirectWbMarkSetLocked(PAGXW_PAGE_TABLE_SHADOW Twin, ULONG Index)
+{
+    if (Twin == NULL)
+        return;
+    agxw_direct_wb_mark_set(&Twin->DirectWb, (uint32_t)Index);
+}
+
+VOID AgxwDirectWbMarkClearLocked(PAGXW_PAGE_TABLE_SHADOW Twin, ULONG Index)
+{
+    if (Twin == NULL)
+        return;
+    agxw_direct_wb_mark_clear(&Twin->DirectWb, (uint32_t)Index);
+}
+
 static VOID AgxwPageTableShadowDiscardBacking(
     PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Shadow)
 {
@@ -207,10 +232,12 @@ static VOID AgxwPageTableShadowDiscardBacking(
         if (twin->State != AGXW_PAGE_TABLE_TWIN_FREE && Adapter != NULL)
             (VOID)InterlockedDecrement(
                 &Adapter->PageTableTwinReserveInUse);
+        twin->OwnerShadow = NULL;
         twin->State = AGXW_PAGE_TABLE_TWIN_FREE;
     }
     /* Part 6: its COPY marks go with it. */
     AgxwCopyMarksResetLocked(Adapter, Shadow);
+    AgxwDirectWbMarksResetLocked(Shadow);
     RtlZeroMemory(Shadow, sizeof(*Shadow));
 }
 
@@ -870,7 +897,8 @@ static VOID AgxwReleasePageTableShadowLocked(
             uint64_t val = (uint64_t)entries[e];
 
             if ((val & NTASI_AGX_UAT_PTE_VALID) != 0u)
-                AgxwShadowUatLeafRefDecDeferredLocked(Adapter, val, &deferred_shadows);
+                AgxwShadowUatLeafRefDecDeferredLocked(
+                    Adapter, Shadow->OwnerProcess, val, &deferred_shadows);
         }
         if (deferred_shadows != NULL) {
             if (AgxwUsesAgx3Backend(Adapter)) {
@@ -1769,12 +1797,14 @@ static NTSTATUS AgxwPageTableTransactionPrepareNewLocked(
     shadow->Prepared = TRUE;
     /* Part 6: a twin is made with no COPY marks. */
     AgxwCopyMarksResetLocked(Adapter, shadow);
+    AgxwDirectWbMarksResetLocked(shadow);
     twin = AgxwPageTableTwinReserveLocked(Adapter, OwnerProcess);
     if (twin == NULL) {
         AgxwPageTableShadowDiscardBacking(Adapter, shadow);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     shadow->TwinRecord = twin;
+    twin->OwnerShadow = shadow;
     shadow->HardwareCpuAddress = twin->CpuAddress;
     shadow->HardwarePhysicalAddress = twin->PhysicalAddress;
     /* A13: never a copy. Built from VidMm's page through the resolution
@@ -1784,6 +1814,44 @@ static NTSTATUS AgxwPageTableTransactionPrepareNewLocked(
             Adapter, (volatile LONG64 *)twin->CpuAddress, Source, OwnerProcess);
     else
         RtlZeroMemory(twin->CpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
+    if (Source != NULL && Source->Entries != NULL &&
+        Source->Level == 0u && Source->BaseKnown &&
+        Adapter->PageTableShadows != NULL) {
+        const volatile LONG64 *rebuilt_entries =
+            (const volatile LONG64 *)twin->CpuAddress;
+        ULONG cand_idx;
+
+        for (cand_idx = 0u; cand_idx < Adapter->PageTableShadowCapacity;
+             cand_idx++) {
+            const AGXW_PAGE_TABLE_SHADOW *cand =
+                &Adapter->PageTableShadows[cand_idx];
+            ULONG w;
+
+            if (cand == shadow || !cand->InUse ||
+                cand->DirectWb.count == 0u ||
+                cand->OwnerProcess != OwnerProcess ||
+                (cand->LevelRecorded && cand->TableLevel != 0u) ||
+                cand->LeafBaseState != AGXW_LEAF_BASE_KNOWN ||
+                cand->LeafBaseVa != Source->BaseVa)
+                continue;
+            for (w = 0u; w < AGXW_DIRECT_WB_MARK_WORDS; w++) {
+                uint64_t mask = cand->DirectWb.words[w];
+                ULONG b;
+
+                if (mask == 0u)
+                    continue;
+                for (b = 0u; b < 64u && mask != 0u; b++) {
+                    if ((mask & (UINT64_C(1) << b)) == 0u)
+                        continue;
+                    mask &= ~(UINT64_C(1) << b);
+                    if ((((uint64_t)rebuilt_entries[(w << 6) | b]) &
+                         NTASI_AGX_UAT_PTE_VALID) != 0u) {
+                        AgxwDirectWbMarkSetLocked(shadow, (w << 6) | b);
+                    }
+                }
+            }
+        }
+    }
     if (AgxwNeedsUatTableClean(Adapter))
         AgxwCleanDcachePoc(twin->CpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
     /* Rule A: the twin's frame summary starts from what it now holds. */
@@ -1856,7 +1924,7 @@ ULONG AgxwTwinZeroForNewUseLocked(
                 entries[index] = 0;
                 if (track_leaf_shadows)
                     AgxwShadowUatLeafRefDecDeferredLocked(
-                        Adapter, entry, &deferred_shadows);
+                        Adapter, Twin->OwnerProcess, entry, &deferred_shadows);
             } else if (entry != 0u) {
                 entries[index] = 0;
             }
@@ -1905,6 +1973,7 @@ ULONG AgxwTwinZeroForNewUseLocked(
     Twin->LeafBaseVa = 0u;
     Twin->LeafBaseState = AGXW_LEAF_BASE_UNKNOWN;
     AgxwCopyMarksResetLocked(Adapter, Twin);
+    AgxwDirectWbMarksResetLocked(Twin);
     (VOID)InterlockedIncrement(Counter);
     (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_PART8);
     return valid;
@@ -2060,7 +2129,7 @@ static ULONG AgxwTwinFramesUnnameLocked(
                 if ((!shadow->LevelRecorded || shadow->TableLevel == 0u) &&
                     Adapter->AllocationShadowLookupCount != 0u)
                     AgxwShadowUatLeafRefDecDeferredLocked(
-                        Adapter, value, &deferred_shadows);
+                        Adapter, shadow->OwnerProcess, value, &deferred_shadows);
                 if (shadow->TableLevel == 0u && shadow->LeafBaseState == AGXW_LEAF_BASE_KNOWN)
                     AgxwG17TraceLeafEdit(Adapter, shadow, shadow->LeafBaseVa + entry * (uint64_t)NTASI_AGX_UAT_PAGE_SIZE,
                                          1u, 'T', (UCHAR)Event, NULL, 0u, 0u);
@@ -2511,6 +2580,8 @@ VOID AgxwPageTableTransactionCommitLocked(
         if (plan->NewShadow) {
             AgxwPageTableTwinOwnerNoteLocked(Adapter, plan->OwnerProcess, TRUE);
         } else if (shadow->OwnerProcess != plan->OwnerProcess) {
+            AgxwShadowUatLeafTransferOwnerLocked(
+                Adapter, shadow->OwnerProcess, plan->OwnerProcess, shadow);
             AgxwPageTableTwinOwnerNoteLocked(Adapter, shadow->OwnerProcess, FALSE);
             AgxwPageTableTwinOwnerNoteLocked(Adapter, plan->OwnerProcess, TRUE);
         }
@@ -2539,7 +2610,8 @@ VOID AgxwPageTableTransactionCommitLocked(
                 for (e = 0u; e < (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t)); e++) {
                     uint64_t val = (uint64_t)rebuilt_entries[e];
                     if ((val & NTASI_AGX_UAT_PTE_VALID) != 0u)
-                        AgxwShadowUatLeafRefIncLocked(Adapter, val);
+                        AgxwShadowUatLeafRefIncLocked(
+                            Adapter, shadow->OwnerProcess, val);
                 }
             }
             if (plan->Rebuilt && plan->RebuildInvalidated != 0u)
@@ -3775,6 +3847,48 @@ static BOOLEAN AgxwMapArgumentsValidLocked(PAGXW_ADAPTER Adapter, const DXGKARG_
                                        Args->MapApertureSegment.hAllocation);
 }
 
+/* The device a MAP names owns the entry: its handle and, N3, its process as
+ * of now, so no later lookup reads the device. NULL (the primary, a system
+ * mapping) names no owner. DeviceLock held; the MAP validated the device. */
+static VOID AgxwApertureRecordOwnerLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_APERTURE_MAPPING Mapping, HANDLE Device)
+{
+    Mapping->Device = Device;
+    Mapping->OwnerProcess = Device != NULL ? ((PAGXW_DEVICE)Device)->KmdProcess : NULL;
+    Mapping->OwnerProcessOrdinal =
+        Mapping->OwnerProcess != NULL ? AgxwProcessOrdinalLocked(Adapter, Mapping->OwnerProcess) : 0u;
+}
+
+/* What keeps the MAP from being an exact replay of the live entry it falls
+ * on (AGXW_APERTURE_DIFFERS_*, 0: it is one). DeviceLock held. */
+static uint32_t AgxwMapReplayDiffersLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_APERTURE_MAPPING *Mapping, const DXGKARG_BUILDPAGINGBUFFER *Args)
+{
+    const HANDLE allocation = Args->MapApertureSegment.hAllocation;
+    struct agxw_aperture_identity entry;
+    struct agxw_aperture_identity request;
+    BOOLEAN same_pages;
+
+    entry.offset = (uint64_t)Mapping->OffsetInPages;
+    entry.pages = (uint64_t)Mapping->NumberOfPages;
+    entry.device = (uint64_t)(ULONG_PTR)Mapping->Device;
+    entry.allocation = (uint64_t)(ULONG_PTR)Mapping->Allocation;
+    entry.stamp = Mapping->AllocationStamp;
+    entry.flags = Mapping->MapFlags;
+    request.offset = (uint64_t)Args->MapApertureSegment.OffsetInPages;
+    request.pages = (uint64_t)Args->MapApertureSegment.NumberOfPages;
+    request.device = (uint64_t)(ULONG_PTR)Args->MapApertureSegment.hDevice;
+    request.allocation = (uint64_t)(ULONG_PTR)allocation;
+    request.stamp = AgxwAllocationStampLocked(Adapter, allocation);
+    request.flags = Args->MapApertureSegment.Flags.Value;
+    if (allocation != NULL && entry.allocation == request.allocation && entry.stamp != request.stamp)
+        (VOID)InterlockedIncrement(&Adapter->PagingLedgerStampMismatches);
+    same_pages = AgxwApertureSnapshotMatchesLocked(
+        Adapter, Args->MapApertureSegment.OffsetInPages, Args->MapApertureSegment.NumberOfPages,
+        Args->MapApertureSegment.pMdl, Args->MapApertureSegment.MdlOffset);
+    return agxw_aperture_replay_differs(&entry, &request, same_pages ? 1u : 0u);
+}
+
 static NTSTATUS AgxwMapApertureSegment(
     PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args,
     BOOLEAN OwnerForced)
@@ -3801,30 +3915,22 @@ static NTSTATUS AgxwMapApertureSegment(
      * (host-tested); nothing changes unless the plan returns OK.
      *
      * Rule C (MEMORY-MODEL.md R3; integration/j813-paging-model case c4): an
-     * exact replay changes nothing, so it is answered before any owner is
-     * asked. A duplicate Map callback is harmless and can occur while VidMm
-     * rebuilds a paging buffer; refusing it because the owner is busy was a
-     * refusal of a legal request, which dxgmms2 bugchecks on. Any different
-     * overlap would destroy PFN provenance for one of the mappings and is
-     * refused atomically. */
+     * exact replay changes no translation, so it is answered before any owner
+     * is asked. A duplicate Map callback is harmless and can occur while VidMm
+     * rebuilds a paging buffer or makes its mappings again after a power-down;
+     * refusing it because the owner is busy was a refusal of a legal request,
+     * which dxgmms2 bugchecks on. It may name another device than the first
+     * MAP did (agxw_aperture_replay_differs); the entry then has that owner,
+     * as a new mapping would. Its generation stays: display references name
+     * the mapping by it, and the pages are the same. Any different overlap
+     * would destroy PFN provenance for one of the mappings and is refused
+     * atomically. */
     AgxwApertureLedger(Adapter, &ledger);
     result = agxw_aperture_map_plan(&ledger, (uint64_t)offset, (uint64_t)pages, &plan);
     if (result == AGXW_APERTURE_MAP_REPLAY) {
         overlap = &Adapter->ApertureMappings[plan.live_index];
-        if (overlap->OffsetInPages == offset &&
-            overlap->NumberOfPages == pages &&
-            overlap->Device == Args->MapApertureSegment.hDevice &&
-            /* Point 2(a): the same allocation, not only the same handle. */
-            (Args->MapApertureSegment.hAllocation == NULL
-                 ? overlap->Allocation == NULL
-                 : AgxwMappingIsAllocationLocked(
-                       Adapter, overlap, Args->MapApertureSegment.hAllocation,
-                       AgxwAllocationStampLocked(Adapter, Args->MapApertureSegment.hAllocation))) &&
-            overlap->MapFlags == Args->MapApertureSegment.Flags.Value &&
-            AgxwApertureSnapshotMatchesLocked(
-                Adapter, offset, pages,
-                Args->MapApertureSegment.pMdl,
-                Args->MapApertureSegment.MdlOffset)) {
+        if (AgxwMapReplayDiffersLocked(Adapter, overlap, Args) == 0u) {
+            AgxwApertureRecordOwnerLocked(Adapter, overlap, Args->MapApertureSegment.hDevice);
             return STATUS_SUCCESS;
         }
         return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_MAP_NOT_REPLAY,
@@ -3897,18 +4003,11 @@ static NTSTATUS AgxwMapApertureSegment(
     if (Adapter->ApertureMappingGeneration == 0u)
         Adapter->ApertureMappingGeneration++;
     overlap->Generation = Adapter->ApertureMappingGeneration;
-    overlap->Device = Args->MapApertureSegment.hDevice;
     overlap->Allocation = Args->MapApertureSegment.hAllocation;
     /* M2: the MAP's own handle, validated live above, read through only here. */
     overlap->ResolvedAllocation = AgxwAllocationResolveLocked(Adapter, Args->MapApertureSegment.hAllocation);
     overlap->AllocationStamp = AgxwAllocationStampLocked(Adapter, Args->MapApertureSegment.hAllocation);
-    /* N3: the device is the MAP's own, validated live above. */
-    overlap->OwnerProcess = Args->MapApertureSegment.hDevice != NULL
-                                ? ((PAGXW_DEVICE)Args->MapApertureSegment.hDevice)->KmdProcess
-                                : NULL;
-    overlap->OwnerProcessOrdinal = overlap->OwnerProcess != NULL
-                                       ? AgxwProcessOrdinalLocked(Adapter, overlap->OwnerProcess)
-                                       : 0u;
+    AgxwApertureRecordOwnerLocked(Adapter, overlap, Args->MapApertureSegment.hDevice);
     overlap->MapFlags = Args->MapApertureSegment.Flags.Value;
     overlap->InUse = TRUE;
     AgxwApertureSnapshotMapLocked(
@@ -4061,7 +4160,7 @@ static ULONG AgxwRevokeFramesDeferredLocked(
             if ((!shadow->LevelRecorded || shadow->TableLevel == 0u) &&
                 Adapter->AllocationShadowLookupCount != 0u)
                 AgxwShadowUatLeafRefDecDeferredLocked(
-                    Adapter, value, DeferredShadows);
+                    Adapter, shadow->OwnerProcess, value, DeferredShadows);
             if (shadow->TableLevel == 0u && shadow->LeafBaseState == AGXW_LEAF_BASE_KNOWN)
                 AgxwG17TraceLeafEdit(Adapter, shadow, shadow->LeafBaseVa + entry * (uint64_t)NTASI_AGX_UAT_PAGE_SIZE,
                                      1u, 'A', (UCHAR)Operation, NULL, 0u, 0u);
@@ -4192,8 +4291,14 @@ VOID AgxwPagingChangeEndLocked(
     AGXW_UNUSED(Operation);
     AGXW_UNUSED(Level);
     AGXW_UNUSED(Va);
-    if (Changed == 0u || !AgxwUsesAgx3Backend(Adapter))
+    if (Changed == 0u)
         return;
+    if (!AgxwUsesAgx3Backend(Adapter)) {
+        if (Process == NULL)
+            AgxwBumpUatMutationGenerationLocked(Adapter);
+        AgxwFlushPublishedUserUatProcessLocked(Adapter, Process);
+        return;
+    }
     if (Process == NULL)
         AgxwBumpUatMutationGenerationLocked(Adapter);
     AgxwG17RenderNotePteChangeLocked(Adapter, Process);
@@ -5165,5 +5270,45 @@ NTSTATUS AgxwApertureUnmapDestroyedAllocationLocked(
                         AGXW_PAGING_EVIDENCE_DROP_COUNTER | AGXW_PAGING_EVIDENCE_PART8);
     (VOID)InterlockedExchange(&Adapter->PagingEvidenceFlush, 1);
     return status;
+}
+
+/* 0.1.966.12: O(slabs) (~16 slabs) lookup from a hardware twin's CPU address
+ * (already cached in ntasi_agx_uat_walk_cache_entry.l3_base) to its owning
+ * AGXW_PAGE_TABLE_SHADOW. DeviceLock held. */
+PAGXW_PAGE_TABLE_SHADOW AgxwFindPageTableShadowByHardwareCpuLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    uint64_t HardwareCpu)
+{
+    PAGXW_PAGE_TABLE_TWIN_RESERVE reserve;
+    ULONG slab_index;
+    ULONG_PTR addr;
+
+    if (Adapter == NULL || HardwareCpu == 0u ||
+        Adapter->PageTableTwinReserveRecords == NULL)
+        return NULL;
+    reserve = (PAGXW_PAGE_TABLE_TWIN_RESERVE)Adapter->PageTableTwinReserveRecords;
+    addr = (ULONG_PTR)HardwareCpu;
+    for (slab_index = 0u; slab_index < AGXW_PAGE_TABLE_TWIN_SLAB_COUNT;
+         slab_index++) {
+        const AGXW_PAGE_TABLE_TWIN_SLAB *slab = &reserve->Slabs[slab_index];
+        ULONG_PTR base;
+        SIZE_T bytes;
+
+        if (slab->AlignedCpuAddress == NULL || slab->TwinCount == 0u)
+            continue;
+        base = (ULONG_PTR)slab->AlignedCpuAddress;
+        bytes = (SIZE_T)slab->TwinCount * (SIZE_T)AGXW_PAGE_SIZE;
+        if (addr >= base && (addr - base) < bytes) {
+            ULONG offset = (ULONG)((addr - base) / (SIZE_T)AGXW_PAGE_SIZE);
+            ULONG rec_idx = slab->FirstTwinIndex + offset;
+
+            if (rec_idx < AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY &&
+                reserve->Records[rec_idx].State == AGXW_PAGE_TABLE_TWIN_LIVE) {
+                return reserve->Records[rec_idx].OwnerShadow;
+            }
+            return NULL;
+        }
+    }
+    return NULL;
 }
 

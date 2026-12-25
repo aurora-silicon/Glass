@@ -37,7 +37,6 @@ DRIVERS = {
     "cpufreq-pep": "AppleCpuFreqPep",
     "dapf": "AppleDapf",
     "dart": "AppleDart",
-    "dcp": "AppleDcp",
     "display": "AppleDisplay",
     "display-ext": "AppleDisplayExt",
     "display-ext-idd": "AppleDisplayExtIdd",
@@ -55,6 +54,7 @@ DRIVERS = {
     "pcie": "ApplePcie",
     "platform-power": "AuroraPlatformPower",
     "pmgr": "ApplePmgr",
+    "pmp": "ApplePmp",
     "rtkit": "AppleRtkit",
     # The SD card reader has two mutually exclusive packages.  "sdhc" is an
     # upper filter that leaves inbox sdbus.sys as the function driver and is
@@ -63,6 +63,7 @@ DRIVERS = {
     # drivers/AppleSdHost/README.md.
     "sdhc": "AppleSdhc",
     "sdhost": "AppleSdHost",
+    "sep-attest": "AppleSepAttest",
     "serial": "AppleSerial",
     "sio": "AppleSio",
     "smc": "AppleSmc",
@@ -133,6 +134,7 @@ VERIFY = {
 
 TEST = {
     "bcm-wireless": "test-apple-bcm-wireless-core.sh",
+    "dcp": "test-apple-dcp-cores.sh",
     "centauri-wireless": "../../../tests/e2e/centauri-build.py",
     "centauri-platform": "../../../tests/e2e/centauri-platform.py",
 }

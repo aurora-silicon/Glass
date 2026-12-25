@@ -1440,7 +1440,7 @@ TestEventMaskOp(void)
           "the payload is the name plus the 27-byte bit array");
     mask = op.payload + 11;
 
-#define BITSET(code) ((mask[(code) / 8u] >> ((code) % 8u)) & 1u)
+#define BITSET(code) (((unsigned)mask[(code) / 8u] >> ((code) % 8u)) & 1u)
     CHECK(BITSET(APPLE_BCM_WIFI_EVENT_SET_SSID) == 1u, "SET_SSID(0) enabled");
     CHECK(BITSET(APPLE_BCM_WIFI_EVENT_DEAUTH) == 1u,
           "DEAUTH(5) enabled (0.73.0.0, audit W4-4): the AP telling us to "

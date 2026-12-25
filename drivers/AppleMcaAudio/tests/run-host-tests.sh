@@ -60,7 +60,7 @@ build_and_run_multi() {
     [ $# -gt 0 ] && shift
 
     # shellcheck disable=SC2086
-    "$compiler" $CFLAGS "$@" $sources -o "$out/$name"
+    "$compiler" $CFLAGS $sources "$@" -o "$out/$name"
     "$out/$name"
 }
 

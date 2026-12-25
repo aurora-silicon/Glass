@@ -6,6 +6,7 @@
 #include <acpiioct.h>
 
 #include "../AppleAgxGpu/cores/agx-dsd-core/agx_dsd.h"
+#include "../../common/adt/AppleAdtCore.h"
 
 /* Room for the SMCG _DSD (a few dozen properties); a longer one fails closed. */
 #define APPLE_SMCGPIO_DSD_REPLY_BYTES 4096u
@@ -579,6 +580,60 @@ AppleSmcGpioReadBoardDsd(
                 (ULONG)Context->KeyFormatStatus);
 }
 
+static VOID
+AppleSmcGpioReadLiveAdtDp2Hdmi(PAPPLE_SMCGPIO_CONTEXT Context)
+{
+    PHYSICAL_ADDRESS adtPhys;
+    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+    const uint8_t *probe;
+    const uint8_t *full;
+    uint32_t chipId;
+    uint32_t mapBytes;
+    APPLE_ADT_DP2HDMI_INFO *info;
+
+    Context->Dp2HdmiValid = FALSE;
+    adtPhys.QuadPart = (LONGLONG)adtPa;
+    probe = (const uint8_t *)MmMapIoSpaceEx(adtPhys, APPLE_ADT_PROBE_BYTES,
+                                            PAGE_READONLY);
+    if (probe == NULL)
+        return;
+    chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
+    MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
+    if (chipId == 0u)
+        return;
+
+    mapBytes = AppleAdtMapBytesForChip(chipId);
+    full = (const uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
+    if (full == NULL)
+        return;
+
+    info = (APPLE_ADT_DP2HDMI_INFO *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(*info), APPLE_SMCGPIO_POOL_TAG);
+    if (info != NULL) {
+        if (AppleAdtQueryDp2Hdmi(full, mapBytes, info) &&
+            info->Dp2HdmiPwrValid && info->HdmiPwrValid) {
+            Context->Dp2HdmiValid   = TRUE;
+            Context->Dp2HdmiPwrIs64 = (info->Dp2HdmiPwrIs64 != 0u);
+            Context->Dp2HdmiPwrKey  = info->Dp2HdmiPwrKey;
+            Context->Dp2HdmiPwrLo   = info->Dp2HdmiPwrLo;
+            Context->Dp2HdmiPwrHi   = info->Dp2HdmiPwrHi;
+            Context->HdmiPwrIs64    = (info->HdmiPwrIs64 != 0u);
+            Context->HdmiPwrKey     = info->HdmiPwrKey;
+            Context->HdmiPwrLo      = info->HdmiPwrLo;
+            Context->HdmiPwrHi      = info->HdmiPwrHi;
+            SMCGPIO_LOG(DPFLTR_INFO_LEVEL,
+                        "dp2hdmi live ADT keys: pwr=0x%08x(%s) hdmi=0x%08x(%s)\n",
+                        Context->Dp2HdmiPwrKey,
+                        Context->Dp2HdmiPwrIs64 ? "pKW8" : "pKW4",
+                        Context->HdmiPwrKey,
+                        Context->HdmiPwrIs64 ? "pKW8" : "pKW4");
+        }
+        ExFreePoolWithTag(info, APPLE_SMCGPIO_POOL_TAG);
+    }
+    MmUnmapIoSpace((PVOID)full, mapBytes);
+}
+
 NTSTATUS
 AppleSmcGpioPrepareController(
     WDFDEVICE Device,
@@ -613,6 +668,7 @@ AppleSmcGpioPrepareController(
                 context->Hw.Sram.Physical);
     AppleSmcGpioStageReached(context, APPLE_SMC_GPIO_STAGE_RESOURCES_MAPPED);
     AppleSmcGpioReadBoardDsd(context);
+    AppleSmcGpioReadLiveAdtDp2Hdmi(context);
     AppleSmcGpioPublishTelemetry(context, TRUE);
     /*
      * Publish the context to the preprocess path LAST: from this point the
@@ -792,7 +848,6 @@ AppleSmcGpioStartController(
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(RestoreContext);
-    UNREFERENCED_PARAMETER(PreviousPowerState);
 
     /*
      * Attempt the SMC session boot, but succeed either way: a transport
@@ -801,6 +856,12 @@ AppleSmcGpioStartController(
      * ConnectIoPins retries the bounded boot before serving a pin.
      */
     WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    context->ControllerStopped = FALSE;
+    if (PreviousPowerState != WdfPowerDeviceD0) {
+        /* Force a fresh RTKit hello/shmem handshake after D3/S4 cold resume
+         * even if a prior state transition left SessionUp set. */
+        AppleSmcHwStop(&context->Hw);
+    }
     status = AppleSmcGpioBootSession(context);
     /*
      * THE reason this record exists.  The status is discarded two lines
@@ -847,6 +908,7 @@ AppleSmcGpioStopController(
 
     /* Return fans to SMC auto and detach; the SMC keeps running (system PMU). */
     WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    context->ControllerStopped = TRUE;
     AppleSmcGpioFansReleaseAllLocked(context);
     AppleSmcHwStop(&context->Hw);
     WdfWaitLockRelease(AppleSmcGpioHwLock);
@@ -1828,18 +1890,62 @@ AppleSmcGpioThermalPollOnce(
     WdfWaitLockRelease(AppleSmcGpioHwLock);
 }
 
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kSmcGpioGuidConsoleDisplayState = {
+    0x6fe69556, 0x704a, 0x47a0,
+    { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
+};
+
+static NTSTATUS
+AppleSmcGpioDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+    )
+{
+    PAPPLE_SMCGPIO_CONTEXT context = (PAPPLE_SMCGPIO_CONTEXT)Context;
+    ULONG state;
+    LONG off;
+    LONG prev;
+
+    if (context == NULL || SettingGuid == NULL || Value == NULL || ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (!RtlEqualMemory(SettingGuid, &kSmcGpioGuidConsoleDisplayState, sizeof(GUID)))
+        return STATUS_SUCCESS;
+
+    state = *(const ULONG *)Value;
+    off = (state == 0u) ? 1 : 0;
+    prev = InterlockedExchange(&context->DisplayOff, off);
+    if (off == 0 && prev != 0 && context->ThermalThreadStarted)
+        (VOID)KeSetEvent(&context->ThermalDisplayWakeEvent, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
+}
+
 static VOID
 AppleSmcGpioThermalThreadRoutine(
     PVOID StartContext
     )
 {
     PAPPLE_SMCGPIO_CONTEXT context = (PAPPLE_SMCGPIO_CONTEXT)StartContext;
+    PVOID waitObjs[2];
+
+    waitObjs[0] = &context->ThermalStopEvent;
+    waitObjs[1] = &context->ThermalDisplayWakeEvent;
 
     for (;;) {
         BOOLEAN hot = FALSE;
         BOOLEAN emergencyShutdown = FALSE;
         LARGE_INTEGER timeout;
         NTSTATUS waitStatus;
+
+        if (InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0) {
+            waitStatus = KeWaitForMultipleObjects(
+                2u, waitObjs, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
+            if (waitStatus == STATUS_WAIT_0)
+                break;
+            continue;
+        }
 
         AppleSmcGpioThermalPollOnce(context, &hot, &emergencyShutdown);
         if (emergencyShutdown) {
@@ -1867,9 +1973,24 @@ AppleSmcGpioStartThermalWatchdog(
     if (Context == NULL || Context->ThermalThreadStarted)
         return;
     KeInitializeEvent(&Context->ThermalStopEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&Context->ThermalDisplayWakeEvent, SynchronizationEvent, FALSE);
+    if (Context->DisplayStateHandle == NULL && Context->Device != NULL) {
+        if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+                WdfDeviceWdmGetDeviceObject(Context->Device),
+                &kSmcGpioGuidConsoleDisplayState,
+                AppleSmcGpioDisplayStateCallback,
+                Context,
+                &Context->DisplayStateHandle))) {
+            Context->DisplayStateHandle = NULL;
+        }
+    }
     status = PsCreateSystemThread(&threadHandle, THREAD_ALL_ACCESS, NULL, NULL, NULL,
                                   AppleSmcGpioThermalThreadRoutine, Context);
     if (!NT_SUCCESS(status)) {
+        if (Context->DisplayStateHandle != NULL) {
+            PoUnregisterPowerSettingCallback(Context->DisplayStateHandle);
+            Context->DisplayStateHandle = NULL;
+        }
         SMCGPIO_LOG(DPFLTR_ERROR_LEVEL, "thermal watchdog thread create failed (%08lX)\n",
                     (ULONG)status);
         return;
@@ -1886,7 +2007,13 @@ AppleSmcGpioStopThermalWatchdog(
     PAPPLE_SMCGPIO_CONTEXT Context
     )
 {
-    if (Context == NULL || !Context->ThermalThreadStarted)
+    if (Context == NULL)
+        return;
+    if (Context->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(Context->DisplayStateHandle);
+        Context->DisplayStateHandle = NULL;
+    }
+    if (!Context->ThermalThreadStarted)
         return;
     (VOID)KeSetEvent(&Context->ThermalStopEvent, IO_NO_INCREMENT, FALSE);
     if (Context->ThermalThread != NULL) {
@@ -2214,6 +2341,95 @@ AppleSmcGpioDiagIo(
         break;
     }
 
+    case APPLE_SMCGPIO_DIAG_SET_DP2HDMI_POWER: {
+        uint32_t was = 0u;
+        uint32_t hdmi5vWasOn = 0u;
+
+        if (in.Version < 3u || in.Key[0] > 2u)
+            return AppleSmcGpioDiagResult(Context, STATUS_INVALID_PARAMETER,
+                                          FALSE);
+        if (!Context->Dp2HdmiValid)
+            return AppleSmcGpioDiagResult(Context, STATUS_NOT_SUPPORTED, FALSE);
+        status = AppleSmcGpioEnsureSession(Context);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, TRUE);
+
+        if (!Context->HdmiPwrIs64) {
+            NTSTATUS rwSt = AppleSmcHwRwU32(&Context->Hw, Context->HdmiPwrKey,
+                                            NTASI_SMCGPIO_CMD_OUTPUT, &was);
+            if (NT_SUCCESS(rwSt) && (was & 1u) != 0u)
+                hdmi5vWasOn = 1u;
+            if (in.Key[0] == 2u) {
+                status = rwSt;
+                if (!NT_SUCCESS(status))
+                    return AppleSmcGpioDiagResult(Context, status, FALSE);
+            }
+        } else if (in.Key[0] == 2u) {
+            status = STATUS_SUCCESS;
+        }
+
+        if (in.Key[0] == 1u) {
+            if (Context->Dp2HdmiPwrIs64) {
+                uint64_t val = ((uint64_t)Context->Dp2HdmiPwrHi << 32) |
+                               (uint64_t)Context->Dp2HdmiPwrLo | 1ULL;
+                status = AppleSmcHwWriteU64(&Context->Hw,
+                                            Context->Dp2HdmiPwrKey, val);
+            } else {
+                status = AppleSmcHwWriteU32(&Context->Hw,
+                                            Context->Dp2HdmiPwrKey, 0x00800001u);
+            }
+            if (!NT_SUCCESS(status))
+                return AppleSmcGpioDiagResult(Context, status, TRUE);
+
+            if (Context->HdmiPwrIs64) {
+                uint64_t val = ((uint64_t)Context->HdmiPwrHi << 32) |
+                               (uint64_t)Context->HdmiPwrLo | 1ULL;
+                status = AppleSmcHwWriteU64(&Context->Hw, Context->HdmiPwrKey,
+                                            val);
+            } else {
+                status = AppleSmcHwWriteU32(&Context->Hw, Context->HdmiPwrKey,
+                                            0x00800001u);
+            }
+            if (!NT_SUCCESS(status))
+                return AppleSmcGpioDiagResult(Context, status, TRUE);
+
+            SMCGPIO_LOG(DPFLTR_INFO_LEVEL,
+                        "dp2hdmi power ON (5v_was=%u raw=0x%x)\n",
+                        hdmi5vWasOn, was);
+        } else if (in.Key[0] == 0u) {
+            if (Context->HdmiPwrIs64) {
+                uint64_t val = (((uint64_t)Context->HdmiPwrHi << 32) |
+                                (uint64_t)Context->HdmiPwrLo) & ~1ULL;
+                status = AppleSmcHwWriteU64(&Context->Hw, Context->HdmiPwrKey,
+                                            val);
+            } else {
+                status = AppleSmcHwWriteU32(&Context->Hw, Context->HdmiPwrKey,
+                                            0x00800000u);
+            }
+            if (!NT_SUCCESS(status))
+                return AppleSmcGpioDiagResult(Context, status, TRUE);
+
+            if (Context->Dp2HdmiPwrIs64) {
+                uint64_t val = (((uint64_t)Context->Dp2HdmiPwrHi << 32) |
+                                (uint64_t)Context->Dp2HdmiPwrLo) & ~1ULL;
+                status = AppleSmcHwWriteU64(&Context->Hw,
+                                            Context->Dp2HdmiPwrKey, val);
+            } else {
+                status = AppleSmcHwWriteU32(&Context->Hw,
+                                            Context->Dp2HdmiPwrKey, 0x00800000u);
+            }
+            if (!NT_SUCCESS(status))
+                return AppleSmcGpioDiagResult(Context, status, TRUE);
+
+            SMCGPIO_LOG(DPFLTR_INFO_LEVEL, "dp2hdmi power OFF\n");
+        }
+
+        out.Size = 8u;
+        RtlCopyMemory(out.Data + 0u, &hdmi5vWasOn, sizeof(uint32_t));
+        RtlCopyMemory(out.Data + 4u, &was, sizeof(uint32_t));
+        break;
+    }
+
     default:
         /* No other function exists.  The only writable objects are the
          * firmware-enumerated fan target/mode keys, the charge limit and the
@@ -2308,6 +2524,13 @@ AppleSmcGpioEvtWdmIoctlPreprocess(
          * refusal is the status-quo answer and must come from GpioClx. */
         WdfWaitLockRelease(AppleSmcGpioHwLock);
         return AppleSmcGpioForwardPreprocessed(Device, Irp);
+    }
+    if (context->ControllerStopped) {
+        WdfWaitLockRelease(AppleSmcGpioHwLock);
+        Irp->IoStatus.Status = STATUS_DEVICE_NOT_READY;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_DEVICE_NOT_READY;
     }
     if (context->DiagPreprocessServed != MAXULONG)
         context->DiagPreprocessServed++;

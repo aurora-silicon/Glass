@@ -104,6 +104,7 @@ typedef struct _APPLE_CPUFREQ_RESOLVED_PROFILE {
     APPLE_CPUFREQ_SOC_PROFILE Profile;
     uint32_t StateMhzStorage[APPLE_CPUFREQ_CORE_MAX_DOMAINS][APPLE_CPUFREQ_CORE_MAX_STATES];
     uint32_t AdtOppDomainMask;      /* Bit i set when domain i OPP ladder came from live ADT */
+    uint32_t LiveDomainMembers[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
     bool AuraCppcOwned;             /* True when /chosen/aura,windows-cppc-v1 != 0 */
 } APPLE_CPUFREQ_RESOLVED_PROFILE;
 
@@ -186,5 +187,87 @@ bool AppleCpuFreqThermalUpdate(
     int32_t DieDeciC,
     int32_t SkinDeciC);
 
+/*
+ * One step of the Low Power Mode package power limiter. Caps[d] is domain d's
+ * current power-budget cap and LpmMaxState[d] its Energy Saver ceiling.
+ * Above TargetMw the last (fastest) domain gives up one usable state; an
+ * earlier domain steps down only once every later one is at MinState. Below
+ * 90% of TargetMw the first domain recovers first, each up to its ceiling.
+ * Dominated states in SkipStateMask are stepped over. Returns false when no
+ * cap should move.
+ */
+bool AppleCpuFreqLpmBudgetStep(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    const uint32_t *Caps,
+    const uint32_t *LpmMaxState,
+    uint32_t PkgMw,
+    uint32_t TargetMw,
+    uint32_t *OutDomain,
+    uint32_t *OutCap);
+
 /* Pure-integer IEEE-754 binary32 -> deci-Celsius conversion (no kernel FPU). */
 bool AppleCpuFreqSmcFloatBitsToDeciC(uint32_t Bits, int32_t *OutDeciC);
+
+/* Generic-timer ticks at FrequencyHz -> 100 ns units, without overflow for any tick count
+ * (saturates at UINT64_MAX). A zero frequency yields 0. */
+uint64_t AppleCpuFreqTicksTo100ns(uint64_t Ticks, uint64_t FrequencyHz);
+
+/* Unified M1-M6 Deep Sleep / Modern Standby coordination state machine. */
+#define APPLE_CPUFREQ_AURA_CAP_VALID        (UINT64_C(1) << 63)
+#define APPLE_CPUFREQ_AURA_CAP_DEEP_WFI     (UINT64_C(1) << 0)
+#define APPLE_CPUFREQ_AURA_CAP_STANDBY_WAKE (UINT64_C(1) << 1)
+#define APPLE_CPUFREQ_AURA_CAP_SOC_SLEEP    (UINT64_C(1) << 2)
+
+typedef enum _APPLE_CPUFREQ_SLEEP_ACTION {
+    APPLE_CPUFREQ_SLEEP_ACT_NONE = 0,
+    APPLE_CPUFREQ_SLEEP_ACT_STBY_ENTER = 1,
+    APPLE_CPUFREQ_SLEEP_ACT_STBY_EXIT = 2,
+    APPLE_CPUFREQ_SLEEP_ACT_SOC_PREPARE = 3,
+    APPLE_CPUFREQ_SLEEP_ACT_SOC_RESUME = 4
+} APPLE_CPUFREQ_SLEEP_ACTION;
+
+typedef struct _APPLE_CPUFREQ_SLEEP_STATE {
+    bool HasDeepWfi;
+    bool HasStandbyWake;
+    bool HasSocSleep;
+    bool DisplayOff;
+    bool LowPowerEpoch;
+    bool StandbyActive;
+    bool Prepared;
+    uint64_t DeepSleepEntries;
+    uint64_t DeepSleepTicks;
+} APPLE_CPUFREQ_SLEEP_STATE;
+
+void AppleCpuFreqSleepInit(
+    APPLE_CPUFREQ_SLEEP_STATE *State,
+    uint64_t AuraCaps,
+    bool StandbyWakeDisable);
+
+uint32_t AppleCpuFreqSleepPlatformStateCount(
+    const APPLE_CPUFREQ_SLEEP_STATE *State);
+
+APPLE_CPUFREQ_SLEEP_ACTION AppleCpuFreqSleepUpdateEpoch(
+    APPLE_CPUFREQ_SLEEP_STATE *State,
+    bool DisplayOff,
+    bool LowPowerEpoch);
+
+void AppleCpuFreqSleepSetPrepared(
+    APPLE_CPUFREQ_SLEEP_STATE *State,
+    bool Prepared);
+
+bool AppleCpuFreqSleepShouldPausePoll(
+    const APPLE_CPUFREQ_SLEEP_STATE *State);
+
+bool AppleCpuFreqSleepShouldClampMinOpp(
+    const APPLE_CPUFREQ_SLEEP_STATE *State);
+
+bool AppleCpuFreqSleepTestIdle(
+    const APPLE_CPUFREQ_SLEEP_STATE *State,
+    uint32_t ProcessorState,
+    uint32_t PlatformState,
+    uint32_t *OutVetoReason);
+
+void AppleCpuFreqSleepRecordDeepEntry(
+    APPLE_CPUFREQ_SLEEP_STATE *State,
+    uint64_t StartTick,
+    uint64_t EndTick);

@@ -69,6 +69,13 @@ static uint64_t now_us(struct asi_direct_session *s)
     return s->ops.now_us(s->opaque);
 }
 
+static uint64_t session_rtkit_now_us(void *opaque)
+{
+    struct asi_direct_session *s = opaque;
+
+    return (s != NULL && s->ops.now_us != NULL) ? s->ops.now_us(s->opaque) : 0u;
+}
+
 static void enter(struct asi_direct_session *s, uint32_t step)
 {
     s->step = step;
@@ -317,6 +324,12 @@ static int scanout_invalidate(struct asi_direct_stream_context *c)
         s->range_refused++;
         return -1; /* R4: the pipe may be scanning it */
     }
+    if (c->range_dark != 0) {
+        /* The DART has no power: only its tables in RAM can change. */
+        s->dark_slots |= UINT32_C(1) << slot;
+        s->dark_unmaps++;
+        return 0;
+    }
     t0 = s->ops.now_us(s->opaque);
     if (!s->board->require_range_inv) {
         /* Older DART (< v2.2, e.g. T6031, or T8020 on T8103): issue whole-SID
@@ -358,6 +371,42 @@ static int scanout_invalidate(struct asi_direct_stream_context *c)
         }
     }
     return status;
+}
+
+/* The invalidates the scanout stream owes from unmaps done while the display
+ * domains were off. The DART has power again, its streams are still disabled
+ * and the firmware has not started, so nothing can have used an old entry. A
+ * slot stays owed until its command completed: the caller fails the resume and
+ * the next one turns the domains off and on again before it retries, so a
+ * timeout here is no dart_stop. */
+static int scanout_flush_dark(struct asi_direct_session *s)
+{
+    const uint32_t sid = s->streams[ASI_DIRECT_STREAM_SCANOUT].sid;
+
+    for (uint32_t slot = 0; s->dark_slots != 0 && slot < 32u; slot++) {
+        const uint32_t bit = UINT32_C(1) << slot;
+        const uint64_t first = s->board->arena_base +
+                               ((uint64_t)slot << ASI_DIRECT_SLOT_SHIFT);
+        const uint64_t last =
+            first + (UINT64_C(1) << ASI_DIRECT_SLOT_SHIFT) - 1u;
+        int status;
+
+        if ((s->dark_slots & bit) == 0)
+            continue;
+        if (s->board->require_range_inv) {
+            status = s->ops.invalidate_range(s->opaque, sid, first, last);
+            s->range_invalidates++;
+        } else {
+            status = call_invalidate(s, ASI_DIRECT_STREAM_SCANOUT, sid);
+            s->whole_sid0++;
+        }
+        if (status != 0)
+            return status;
+        s->dark_flushes++;
+        /* Without the range form one command covered every slot. */
+        s->dark_slots &= s->board->require_range_inv ? ~bit : 0u;
+    }
+    return 0;
 }
 
 static int dart_invalidate(void *opaque)
@@ -1121,7 +1170,7 @@ static const struct asi_dcp_h17g_client_ops client_ops = {
 
 static int advertised(const struct ntasi_rtkit_runtime *rt, uint8_t endpoint)
 {
-    return (rt->advertised_endpoints[endpoint / 32u] >> (endpoint % 32u)) & 1u;
+    return (int)((rt->advertised_endpoints[endpoint / 32u] >> (endpoint % 32u)) & 1u);
 }
 
 int asi_direct_session_init(struct asi_direct_session *session,
@@ -1202,10 +1251,11 @@ static int wait_afk_started(struct asi_direct_session *s)
     return NTASI_RTKIT_RUNTIME_OK;
 }
 
+static int start_firmware(struct asi_direct_session *s);
+
 int asi_direct_session_start(struct asi_direct_session *session)
 {
     struct asi_direct_session *s = session;
-    struct ntasi_rtkit_runtime *rt;
     int status;
 
     if (s == NULL || s->ops.now_us == NULL || s->started ||
@@ -1245,6 +1295,16 @@ int asi_direct_session_start(struct asi_direct_session *session)
         }
     }
 
+    return start_firmware(s);
+}
+
+/* From RTKit WAKE to RUNNING, on DART runtimes that are already in place:
+ * the first start, and a cold restart after hibernation. */
+static int start_firmware(struct asi_direct_session *s)
+{
+    struct ntasi_rtkit_runtime *rt;
+    int status;
+
     /* RTKit WAKE with Linux's t8142 behaviour: no CPU_CONTROL write, INIT
      * then HELLO, placed buffers recorded without a reply, OSLog silent,
      * system endpoints started in ascending order. */
@@ -1264,6 +1324,11 @@ int asi_direct_session_start(struct asi_direct_session *session)
     rt = rtkit_of(s);
     rt->boot_mode = NTASI_RTKIT_BOOT_MODE_WAKE;
     rt->compat_flags = NTASI_RTKIT_COMPAT_LINUX_DCP_T8142;
+    /* Linux dcp.c: after an S2R warm restart DCP holds its OSLog counter and
+     * refuses its next AP_PWR_STATE(IDLE) until OSLog counters are echoed. */
+    if (s->ops.s2r_power_down != NULL && s->ops.s2r_power_up != NULL &&
+        !s->config.s2r_panel_off_only)
+        rt->compat_flags |= NTASI_RTKIT_COMPAT_OSLOG_ECHO;
     status = asi_dcp_rtkit_transport_boot(&s->rtkit);
     if (status != NTASI_RTKIT_RUNTIME_OK || s->crashed) {
         fail(s, s->crashed ? ASI_DIRECT_SESSION_ERR_CRASHED
@@ -1429,6 +1494,241 @@ int asi_direct_session_start(struct asi_direct_session *session)
 
     enter(s, ASI_DIRECT_STEP_RUNNING);
     s->started = 1;
+    return ASI_DIRECT_SESSION_OK;
+}
+
+/* ---- Cold restart after hibernation (F16) ----
+ *
+ * On S4 resume iBoot cold-boots DCP and rebuilds every stream's root table in
+ * its own carveout. Windows RAM comes back as it was: our leaf tables, the
+ * surfaces and every firmware buffer, still filled in, but no root names our
+ * tables any more and the firmware remembers nothing. The session puts its
+ * tables back under the new roots, takes back what the old firmware held,
+ * and runs the start again from RTKit WAKE. See DIRECT-SESSION-FAILURE-MODEL.md,
+ * "Cold restart after hibernation", for C1-C18. */
+
+#define PS_TARGET(w) ((w) & 0xfu)
+#define PS_ACTUAL(w) (((w) >> 4) & 0xfu)
+#define PS_FULL 0xfu
+#define PS_PARENT_OFF (UINT32_C(1) << 11) /* parent off, or still moving */
+#define PS_AUTO_ENABLE (UINT32_C(1) << 28)
+
+static int ps_domain_on(uint32_t w)
+{
+    if ((w & PS_PARENT_OFF) != 0u)
+        return 0;
+    return PS_ACTUAL(w) == PS_FULL ||
+           ((w & PS_AUTO_ENABLE) != 0u && PS_TARGET(w) == PS_FULL);
+}
+
+/* What s2r_power_down leaves: told to go off, not managing itself, and off.
+ * A domain below one that went off as well may also read PARENT_OFF. */
+static int ps_domain_lowered(uint32_t w)
+{
+    return (w & PS_AUTO_ENABLE) == 0u && PS_TARGET(w) == 0u &&
+           PS_ACTUAL(w) == 0u;
+}
+
+int asi_direct_session_resume_power(const struct asi_direct_session *session,
+                                    uint32_t ps_sys, uint32_t ps_fe,
+                                    uint32_t ps_cpu)
+{
+    if (session == NULL)
+        return ASI_DIRECT_RESUME_POWER_REFUSE;
+    /* s2r_state came back with the image, so it says what we did before the
+     * D3, not what the domains are now: the words decide first. */
+    if (ps_domain_on(ps_sys) && ps_domain_on(ps_fe) && ps_domain_on(ps_cpu))
+        return ASI_DIRECT_RESUME_POWER_ON;
+    if ((session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
+         session->s2r_state == ASI_DIRECT_S2R_FAULTED) &&
+        ps_domain_lowered(ps_sys) && ps_domain_lowered(ps_fe) &&
+        ps_domain_lowered(ps_cpu))
+        return ASI_DIRECT_RESUME_POWER_S2R;
+    return ASI_DIRECT_RESUME_POWER_REFUSE;
+}
+
+int asi_direct_session_dart_resume_state(
+    const struct asi_direct_session *session,
+    uint64_t *const roots[ASI_DIRECT_STREAM_COUNT])
+{
+    uint32_t owned = 0, empty = 0, ours = 0;
+
+    if (session == NULL || roots == NULL)
+        return ASI_DIRECT_DART_RESUME_MIXED;
+    for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
+        const struct ntasi_dart_handoff_runtime *d = &session->dart[i];
+
+        if (roots[i] == NULL || d->initialized == 0)
+            return ASI_DIRECT_DART_RESUME_MIXED;
+        for (uint32_t w = 0; w < d->window_count; w++) {
+            const struct ntasi_dart_handoff_table *t = &d->tables[w];
+            uint64_t entry;
+
+            if (t->owned == 0)
+                continue;
+            if (t->root_number >= NTASI_DART_HANDOFF_ROOT_COUNT)
+                return ASI_DIRECT_DART_RESUME_MIXED;
+            owned++;
+            entry = roots[i][t->root_index];
+            if (entry == 0)
+                empty++;
+            else if (entry == t->root_entry)
+                ours++;
+        }
+    }
+    /* C1, C2, C3: all ours, all gone, or not ours to decide. */
+    if (owned != 0 && ours == owned)
+        return ASI_DIRECT_DART_RESUME_LIVE;
+    if (owned != 0 && empty == owned)
+        return ASI_DIRECT_DART_RESUME_COLD;
+    return ASI_DIRECT_DART_RESUME_MIXED;
+}
+
+/* C4: what the old firmware held goes back to Windows, unmapped through the
+ * republished tables first. Pages whose unmap fails stay owned. */
+static int reclaim_firmware_state(struct asi_direct_session *s)
+{
+    int status = ASI_DIRECT_SESSION_OK;
+
+    asi_dcp_dcpep_runtime_abort_pending_after_quiesce(&s->dcpep);
+    asi_dcp_dcpep_runtime_stop(&s->dcpep);
+    for (uint32_t i = 0; i < ASI_DIRECT_SESSION_MAX_BUFFERS; i++) {
+        struct asi_direct_session_buffer *b = &s->buffers[i];
+
+        if (!b->used)
+            continue;
+        b->release_pending = 0; /* retry an unmap that failed before S4 */
+        client_release(s, b);
+        if (b->used)
+            status = ASI_DIRECT_SESSION_ERR_DART;
+    }
+    if (s->rtkit.dart != NULL) {
+        (void)asi_dcp_rtkit_transport_mark_firmware_quiesced(&s->rtkit);
+        if (asi_dcp_rtkit_transport_release(&s->rtkit) !=
+            ASI_DCP_RTKIT_TRANSPORT_OK)
+            status = ASI_DIRECT_SESSION_ERR_DART;
+    }
+    if (s->afk.dart != NULL) {
+        (void)asi_dcp_afk_transport_mark_firmware_quiesced(&s->afk);
+        if (asi_dcp_afk_transport_release(&s->afk) != ASI_DCP_AFK_TRANSPORT_OK)
+            status = ASI_DIRECT_SESSION_ERR_DART;
+    }
+    /* C16: a D127 property read left open by the old firmware. */
+    if (s->client.prop != NULL)
+        s->ops.prop_free(s->opaque, s->client.prop);
+    s->client.prop = NULL;
+    s->client.prop_length = 0;
+    return status;
+}
+
+int asi_direct_session_restart_cold(
+    struct asi_direct_session *session,
+    uint64_t *const roots[ASI_DIRECT_STREAM_COUNT])
+{
+    struct asi_direct_session *s = session;
+    int had_baseline;
+    int status;
+
+    if (s == NULL || roots == NULL)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
+        if (roots[i] == NULL ||
+            ((uintptr_t)roots[i] & (sizeof(uint64_t) - 1u)) != 0)
+            return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    }
+    /* C1, C3, C15: only a session with tables of its own, all of whose root
+     * entries are gone. Nothing is written otherwise. */
+    if (asi_direct_session_dart_resume_state(s, roots) !=
+        ASI_DIRECT_DART_RESUME_COLD)
+        return ASI_DIRECT_SESSION_ERR_STATE;
+    for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
+        if (ntasi_dart_handoff_rebase(&s->dart[i], &roots[i]) !=
+            NTASI_DART_HANDOFF_OK)
+            return ASI_DIRECT_SESSION_ERR_STATE; /* checked above */
+        s->config.roots[i] = roots[i];
+    }
+
+    /* From here the session is down until the start finishes (C14). */
+    s->started = 0;
+    s->serviceable = 0;
+    s->status = ASI_DIRECT_SESSION_OK;
+    s->cause = 0;
+    s->restarts_cold++;
+    /* C8: the fault baseline was taken against the DARTs iBoot reset. */
+    had_baseline = s->dart_baseline.taken != 0;
+    memset(&s->dart_baseline, 0, sizeof(s->dart_baseline));
+    s->dart_stopped = 0;
+    /* C7: the cold pipe scans nothing of ours; the next present names its
+     * slots again. */
+    s->live_slots = 0;
+
+    enter(s, ASI_DIRECT_STEP_DART);
+    for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
+        struct ntasi_dart_handoff_runtime *d = &s->dart[i];
+        struct asi_direct_stream_context *c = &s->streams[i];
+
+        for (uint32_t w = 0; w < d->window_count; w++) {
+            uint64_t first = d->iova_base +
+                             (uint64_t)w * NTASI_DART_HANDOFF_WINDOW_SIZE;
+
+            if (d->tables[w].owned == 0)
+                continue;
+            /* C7: the scanout stream flushes by range, one window. */
+            c->range_first = first;
+            c->range_last = first + NTASI_DART_HANDOFF_WINDOW_SIZE - 1u;
+            c->range_pending = 1;
+            status = ntasi_dart_handoff_republish(d, w);
+            c->range_pending = 0;
+            if (status != NTASI_DART_HANDOFF_OK) {
+                fail(s, ASI_DIRECT_SESSION_ERR_DART, status);
+                return s->status;
+            }
+        }
+    }
+    s->dark_slots = 0; /* every window was just invalidated */
+
+    status = reclaim_firmware_state(s);
+    if (status != ASI_DIRECT_SESSION_OK) {
+        fail(s, status, 0);
+        return s->status;
+    }
+
+    /* The firmware side starts from nothing, as at the first start. */
+    memset(&s->asc, 0, sizeof(s->asc));
+    memset(&s->rtkit, 0, sizeof(s->rtkit));
+    memset(&s->afk, 0, sizeof(s->afk));
+    memset(&s->dcpep, 0, sizeof(s->dcpep));
+    memset(&s->client, 0, sizeof(s->client));
+    memset(&s->shmem, 0, sizeof(s->shmem));
+    s->crashed = 0;
+    s->crash_us = 0;
+    s->stopped_early = 0;
+    s->crashlog_at_boot = 0;
+    /* C9: a suspend before the image was written may have left any state. */
+    s->s2r_state = ASI_DIRECT_S2R_RUNNING;
+    s->s2r_d572_seen = 0;
+    s->s2r_d572_on = 0;
+    s->s2r_534_failed = 0;
+    /* C10: no call is owed to, and no swap is open in, the new firmware. */
+    memset(&s->owed, 0, sizeof(s->owed));
+    s->open_swap_id = 0;
+    s->afk_started = 0;
+    s->afk_stride_blocks = 0;
+    s->powerlog_channel = 0;
+    s->syslog_entries = 0;
+    s->syslog_msg_size = 0;
+    s->rx_payload = 0;
+    s->last_swap_submit_ticks = 0;
+    s->burst_batch_now = 0;
+    /* C17: the new pipe shows no cursor. */
+    s->cursor_hw_visible = 0;
+    s->cursor_clear_pending = 0;
+
+    status = start_firmware(s);
+    if (status != ASI_DIRECT_SESSION_OK)
+        return status;
+    if (had_baseline)
+        asi_direct_session_dart_snapshot(s, &s->dart_baseline, 3u, 0);
     return ASI_DIRECT_SESSION_OK;
 }
 
@@ -2608,9 +2908,51 @@ static void s2r_drain_us(struct asi_direct_session *s, uint64_t duration_us)
     }
 }
 
+/* Service pending firmware callbacks until the mailbox has stayed quiet for
+ * quiet_us (bounded by max_us), mirroring Linux dcp.c's iomfb_channels_idle
+ * settle before A550 and before RTKit idle. */
+static void s2r_drain_quiet_us(struct asi_direct_session *s,
+                               uint64_t quiet_us,
+                               uint64_t max_us)
+{
+    uint64_t start = now_us(s);
+    uint64_t max_deadline = start + max_us;
+    uint64_t quiet_since = start;
+
+    for (;;) {
+        uint32_t handled = 0;
+        uint64_t t;
+        if (asi_direct_session_service(s, 32u, &handled) !=
+            ASI_DIRECT_SESSION_OK)
+            break;
+        t = now_us(s);
+        if (handled != 0) {
+            quiet_since = t;
+            if (t >= max_deadline)
+                break;
+            continue;
+        }
+        if (t - quiet_since >= quiet_us || t >= max_deadline)
+            break;
+        if (s->ops.pump != NULL) {
+            if (s->ops.pump(s->opaque) != 0)
+                break;
+        }
+    }
+}
+
+static void s2r_route_app_cb(void *opaque,
+                             const struct ntasi_asc_message *message)
+{
+    struct asi_direct_session *s = opaque;
+    if (s != NULL && message != NULL)
+        route_application(s, message);
+}
+
 int asi_direct_session_s2r_suspend(struct asi_direct_session *s)
 {
     int status;
+    bool display_off = false;
 
     if (s == NULL || s->ops.s2r_power_down == NULL)
         return ASI_DIRECT_SESSION_ERR_ARGUMENT;
@@ -2620,6 +2962,15 @@ int asi_direct_session_s2r_suspend(struct asi_direct_session *s)
         return ASI_DIRECT_SESSION_OK;
     if (s->s2r_state == ASI_DIRECT_S2R_FAULTED)
         return ASI_DIRECT_SESSION_ERR_STATE;
+
+    if (s->s2r_state == ASI_DIRECT_S2R_REFUSED_OFF) {
+        if (s->config.s2r_panel_off_only)
+            return ASI_DIRECT_SESSION_OK;
+        /* Display is already off from a previous refused idle; do not issue a
+         * second set_power_state(0) whose D572 may never arrive (Linux dcp.c). */
+        display_off = true;
+        goto display_is_off;
+    }
 
     s->s2r_d572_seen = 0;
     s->s2r_d572_on = 0xffffffffu;
@@ -2646,9 +2997,24 @@ int asi_direct_session_s2r_suspend(struct asi_direct_session *s)
         s->s2r_state = ASI_DIRECT_S2R_FAULTED;
         return status;
     }
+    display_off = true;
 
-    /* Step 3: 5 ms settle, then A550 release (0xaaaa0000) */
-    s2r_drain_us(s, 5000ull);
+    if (s->config.s2r_panel_off_only) {
+        /* Panel + TCON are powered down and dart-disp0 streams disabled via
+         * A534(0)/D572(0). Keep DCP firmware and DISP PMGR domains alive on
+         * SoCs where Linux dcp.c sets hw.s2r=false and pmp_report_disp is
+         * always-on (T6031), preserving live PMP DVFS and full GPU BW. */
+        s2r_drain_quiet_us(s, 5000ull, 100000ull);
+        s->s2r_state = ASI_DIRECT_S2R_REFUSED_OFF;
+        s->s2r_suspends++;
+        s->s2r_last_step = 6;
+        s->s2r_last_status = ASI_DIRECT_SESSION_OK;
+        return ASI_DIRECT_SESSION_OK;
+    }
+
+display_is_off:
+    /* Step 3: drain post-D572 callbacks until quiet, then A550 release (0xaaaa0000) */
+    s2r_drain_quiet_us(s, 5000ull, 100000ull);
     s->s2r_last_step = 3;
     
     s->dcpep.call_deadline_us = now_us(s) + 1000000ull;
@@ -2656,17 +3022,41 @@ int asi_direct_session_s2r_suspend(struct asi_direct_session *s)
     s->dcpep.call_deadline_us = 0;
     if (status != ASI_DCP_H17G_CLIENT_OK || s->crashed) {
         s->s2r_last_status = status;
+        if (display_off && !s->crashed) {
+            s->s2r_state = ASI_DIRECT_S2R_REFUSED_OFF;
+            return ASI_DIRECT_SESSION_OK;
+        }
         s->s2r_state = ASI_DIRECT_S2R_FAULTED;
         return ASI_DIRECT_SESSION_ERR_CLIENT;
     }
 
-    /* Step 4: 5 ms settle, then RTKit AP+IOP IDLE (0x201) */
-    s2r_drain_us(s, 5000ull);
+    /* Step 4: drain post-A550 callbacks (including D575/OSLog echoes) until quiet,
+     * then RTKit AP+IOP IDLE (0x201) with live callback servicing and 1x retry
+     * after 30 ms (matching Linux dcp.c:dcp_s2r_quiesce). */
+    s2r_drain_quiet_us(s, 5000ull, 100000ull);
     s->s2r_last_step = 4;
-    
-    status = ntasi_rtkit_runtime_idle(&s->rtkit.rtkit);
-    if (status != NTASI_RTKIT_RUNTIME_OK) {
+
+    status = ntasi_rtkit_runtime_idle_with_handler(
+        &s->rtkit.rtkit, session_rtkit_now_us, s, now_us(s) + 1500000ull,
+        s2r_route_app_cb, s);
+    if (status != NTASI_RTKIT_RUNTIME_OK && !s->crashed) {
+        s2r_drain_us(s, 30000ull);
+        status = ntasi_rtkit_runtime_idle_with_handler(
+            &s->rtkit.rtkit, session_rtkit_now_us, s, now_us(s) + 1500000ull,
+            s2r_route_app_cb, s);
+    }
+    if (status != NTASI_RTKIT_RUNTIME_OK || s->crashed) {
         s->s2r_last_status = status;
+        if (!s->crashed) {
+            /* Linux dcp_s2r_idle_undo: restore AP_PWR_STATE=ON and leave DCP
+             * running with the panel off; never hard-stop a live DCP. */
+            (void)ntasi_rtkit_runtime_ap_power_on_bounded(
+                &s->rtkit.rtkit, session_rtkit_now_us, s,
+                now_us(s) + 500000ull, s2r_route_app_cb, s);
+            s->serviceable = 1;
+            s->s2r_state = ASI_DIRECT_S2R_REFUSED_OFF;
+            return ASI_DIRECT_SESSION_OK;
+        }
         s->s2r_state = ASI_DIRECT_S2R_FAULTED;
         return ASI_DIRECT_SESSION_ERR_RTKIT;
     }
@@ -2698,11 +3088,20 @@ int asi_direct_session_s2r_resume(struct asi_direct_session *s)
 {
     int status;
     int oob_failed = 0;
+    bool was_refused_off = false;
 
     if (s == NULL || s->ops.s2r_power_up == NULL)
         return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     if (s->s2r_state == ASI_DIRECT_S2R_RUNNING)
         return ASI_DIRECT_SESSION_OK;
+    if (s->s2r_state == ASI_DIRECT_S2R_REFUSED_OFF) {
+        /* Firmware stayed running after a refused idle: skip domain power-up
+         * and warm restart, and light the display directly via Step 13-14. */
+        was_refused_off = true;
+        s->serviceable = 1;
+        s2r_drain_us(s, 5000ull);
+        goto power_display_on;
+    }
     if (s->s2r_state == ASI_DIRECT_S2R_FAULTED ||
         s->s2r_state == ASI_DIRECT_S2R_IDLE_OR_STOPPED) {
         /* Clean power-down before recovery so IRQ/CPU/DART/PMGR are quiescent */
@@ -2727,9 +3126,20 @@ int asi_direct_session_s2r_resume(struct asi_direct_session *s)
     }
     s->s2r_state = ASI_DIRECT_S2R_IDLE_OR_STOPPED;
 
-    /* Step 12: Warm RTKit boot (CPU_CONTROL=RUN, HELLO, warm EPMAP, IOP/AP ON) */
+    /* The surfaces freed while the domains were off, before the firmware
+     * runs and before D572(1) enables the scanout stream. */
+    status = scanout_flush_dark(s);
+    if (status != 0) {
+        s->s2r_last_status = status;
+        s->s2r_state = ASI_DIRECT_S2R_FAULTED;
+        return ASI_DIRECT_SESSION_ERR_DART;
+    }
+
+    /* Step 12: Warm RTKit boot (CPU_CONTROL=RUN, HELLO, warm EPMAP, IOP/AP ON)
+     * under a 3.0 s wall-clock deadline matching Steps 13-14. */
     s->s2r_last_step = 12;
-    status = ntasi_rtkit_runtime_warm_restart(&s->rtkit.rtkit);
+    status = ntasi_rtkit_runtime_warm_restart_bounded(
+        &s->rtkit.rtkit, session_rtkit_now_us, s, now_us(s) + 3000000ull);
     if (status != NTASI_RTKIT_RUNTIME_OK || s->crashed) {
         s->s2r_last_status = status;
         s->s2r_state = ASI_DIRECT_S2R_FAULTED;
@@ -2740,6 +3150,7 @@ int asi_direct_session_s2r_resume(struct asi_direct_session *s)
     /* Settle 5 ms after warm RTKit boot to drain any post-boot messages. */
     s2r_drain_us(s, 5000ull);
 
+power_display_on:
     /* Step 13: set_power_state(1) (A464..A534(1) OOB, with in-band fallback) */
     s->s2r_d572_seen = 0;
     s->s2r_d572_on = 0xffffffffu;
@@ -2785,7 +3196,8 @@ int asi_direct_session_s2r_resume(struct asi_direct_session *s)
     }
 
     s->s2r_state = ASI_DIRECT_S2R_RUNNING;
-    s->s2r_resumes++;
+    if (!was_refused_off || s->config.s2r_panel_off_only)
+        s->s2r_resumes++;
     s->s2r_last_step = 15;
     s->s2r_last_status = ASI_DIRECT_SESSION_OK;
     return ASI_DIRECT_SESSION_OK;
@@ -2810,9 +3222,11 @@ int asi_direct_owner_panel_power(struct asi_direct_owner *o,
         return o->last_status;
     }
     /* Item 73: after a late-accepted A408 the panel may not be what the
-     * owner thinks, so the request is carried out, not skipped. */
+     * owner thinks, so the request is carried out, not skipped. Likewise, if
+     * a prior S2R suspend faulted while panel_on stayed 1, never skip wake. */
     if ((on != 0) == (o->panel_on != 0) &&
-        o->late_seen == s->late_submits_accepted) {
+        o->late_seen == s->late_submits_accepted &&
+        (!on || s->s2r_state == ASI_DIRECT_S2R_RUNNING)) {
         o->redundant_requests++;
         return ASI_DIRECT_SESSION_OK;
     }
@@ -2863,8 +3277,9 @@ int asi_direct_owner_panel_power(struct asi_direct_owner *o,
         g->sleep.after_reports = g->sleep.nits_after = 0;
         g->sleep.after_mnits_reports = g->sleep.after_last_millinits = 0;
         s->window = &o->on_window;
-        if (s->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF || 
+        if (s->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
             s->s2r_state == ASI_DIRECT_S2R_IDLE_OR_STOPPED ||
+            s->s2r_state == ASI_DIRECT_S2R_REFUSED_OFF ||
             s->s2r_state == ASI_DIRECT_S2R_FAULTED) {
             status = asi_direct_session_s2r_resume(s);
             if (status != ASI_DIRECT_SESSION_OK) {
@@ -2893,6 +3308,34 @@ int asi_direct_owner_panel_power(struct asi_direct_owner *o,
     o->last_status = ASI_DIRECT_SESSION_OK;
     o->late_seen = s->late_submits_accepted;
     return ASI_DIRECT_SESSION_OK;
+}
+
+int asi_direct_owner_cold_restarted(struct asi_direct_owner *o,
+                                    struct asi_direct_session *s,
+                                    const struct asi_direct_scanout *boot)
+{
+    int was_on;
+
+    if (o == NULL || s == NULL)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    if (!s->started)
+        return ASI_DIRECT_SESSION_ERR_STATE;
+    if (boot != NULL)
+        o->scanout = *boot; /* C18 */
+    if (o->flip.in_flight) {
+        struct asi_direct_flip *f = &o->flip;
+
+        f->in_flight = 0;
+        memset(&f->pending, 0, sizeof(f->pending));
+        f->front = f->target;
+        o->surface = f->buffer[f->front];
+        o->surface_physical = f->physical[f->front];
+    }
+    was_on = o->panel_on != 0;
+    /* C12: off, so the next D0 is carried out, not skipped as redundant. */
+    o->panel_on = 0;
+    o->late_seen = s->late_submits_accepted;
+    return was_on;
 }
 
 int asi_direct_owner_attach_surface(struct asi_direct_owner *o,

@@ -235,6 +235,9 @@ struct asi_direct_session_config {
     uint64_t dfb_region_size;
     /* Optional enum asi_dcp_proto_override (0 = use board->proto). */
     uint32_t proto_override;
+    /* 1: S2R stops after Step 2 A534(0)/D572(0) panel-off, keeping DCP firmware
+     * and DISP PMGR domains alive (T6031 Linux hw.s2r=false / pmp_report_disp). */
+    uint8_t s2r_panel_off_only;
 };
 
 /* Linux dcp_get_disp_regs() on J813: disp-0..4, bw scratch, bw doorbell. */
@@ -260,6 +263,9 @@ struct asi_direct_stream_context {
      * (set by map_scanout around each handoff call; never a whole stream). */
     uint64_t range_first, range_last;
     uint8_t range_pending;
+    /* The display domains are off: the invalidate is owed, not sent. Set by
+     * asi_direct_external_unmap around its handoff call only. */
+    uint8_t range_dark;
 };
 
 /* Item 78: the post-start timeline (the coordinator's ask after boot 109):
@@ -357,6 +363,7 @@ struct asi_direct_session {
         ASI_DIRECT_S2R_IDLE_OR_STOPPED,   /* RTKit idle/stopped, domains may still be on */
         ASI_DIRECT_S2R_DOMAINS_OFF,       /* Display domains powered off */
         ASI_DIRECT_S2R_FAULTED,           /* Unrecoverable error, needs power cycle */
+        ASI_DIRECT_S2R_REFUSED_OFF,       /* Panel off, idle refused: firmware left running */
     } s2r_state;
     uint8_t s2r_d572_seen;
     uint32_t s2r_d572_on;
@@ -455,6 +462,12 @@ struct asi_direct_session {
     uint32_t afk_rx_type[ASI_DIRECT_RING_RECORDS];
     /* Range build (R1-R10, D1-D5). */
     uint32_t live_slots;        /* arena L1 slots a swap has named */
+    /* Arena L1 slots whose page tables changed while the display domains were
+     * off. Their invalidates run at the next power-up, before the firmware
+     * or the pipe can use the DART. */
+    uint32_t dark_slots;
+    uint32_t dark_unmaps;
+    uint32_t dark_flushes;
     uint32_t range_invalidates;
     uint32_t range_refused;
     uint32_t range_last_start;  /* TLB_START/END as written */
@@ -486,6 +499,7 @@ struct asi_direct_session {
     uint8_t cursor_clear_pending;
     uint8_t scaling_mode; /* enum asi_disp_scaling; 0 = IDENTITY default */
     struct asi_dcp_h17g_plane cursor_plane;
+    uint32_t restarts_cold;    /* asi_direct_session_restart_cold attempts */
 };
 
 /* Range build: fill `snap` from the platform (kind and batch as given). */
@@ -528,6 +542,52 @@ int asi_direct_session_blank(struct asi_direct_session *session,
  * dcp_s2r_display_on). Requires ops.s2r_power_down / ops.s2r_power_up. */
 int asi_direct_session_s2r_suspend(struct asi_direct_session *session);
 int asi_direct_session_s2r_resume(struct asi_direct_session *session);
+
+/*
+ * May the D0 check read the display DARTs? ps_sys, ps_fe and ps_cpu are the
+ * PMGR power words of the three display domains. A domain that manages itself
+ * (AUTO_ENABLE with target f) reads an actual state of 0 whenever its load
+ * idles: DISP_CPU does so while the DCP waits for a message, which is how the
+ * boot chain leaves it. Such a domain is on. Linux takes the same words for
+ * "powered" before it restarts the DCP after hibernation.
+ *   ON      all three are on: go on to the roots.
+ *   S2R     all three read as s2r_power_down leaves them, and the session
+ *           remembers doing that: still ours, s2r_resume brings them back.
+ *   REFUSE  anything else: do not touch the DARTs.
+ */
+enum {
+    ASI_DIRECT_RESUME_POWER_ON = 0,
+    ASI_DIRECT_RESUME_POWER_S2R = 1,
+    ASI_DIRECT_RESUME_POWER_REFUSE = 2,
+};
+int asi_direct_session_resume_power(const struct asi_direct_session *session,
+                                    uint32_t ps_sys, uint32_t ps_fe,
+                                    uint32_t ps_cpu);
+
+/* Hibernation (S4) resume, F16. iBoot cold-booted DCP and rebuilt the DART
+ * roots; Windows RAM, with our leaf tables and buffers, came back as it was.
+ * dart_resume_state reads, through the roots the platform probed now, the
+ * root slot of every table the session owns: LIVE when each still names its
+ * table (a warm resume: nothing to do), COLD when every one is empty, MIXED
+ * otherwise (a foreign entry, or no tables of ours: not ours to decide). */
+enum {
+    ASI_DIRECT_DART_RESUME_LIVE = 0,
+    ASI_DIRECT_DART_RESUME_COLD = 1,
+    ASI_DIRECT_DART_RESUME_MIXED = 2,
+};
+int asi_direct_session_dart_resume_state(
+    const struct asi_direct_session *session,
+    uint64_t *const roots[ASI_DIRECT_STREAM_COUNT]);
+
+/* Only on COLD (ERR_STATE and no write otherwise): adopt the new roots, put
+ * every owned table back under them, release what the old firmware held and
+ * start again from RTKit WAKE to A412. On a failure after the roots are
+ * adopted the session stays stopped with step/status saying where; tables
+ * and buffers stay mapped. The panel is not touched: see
+ * asi_direct_owner_cold_restarted. */
+int asi_direct_session_restart_cold(
+    struct asi_direct_session *session,
+    uint64_t *const roots[ASI_DIRECT_STREAM_COUNT]);
 
 /* The first present after a clear: iBoot's scanout as L10R on the primary
  * slot, slots 0..2 updated, black background, and a brightness update to
@@ -803,6 +863,17 @@ int asi_direct_owner_init(struct asi_direct_owner *owner,
 int asi_direct_owner_panel_power(struct asi_direct_owner *owner,
                                struct asi_direct_session *session,
                                struct asi_direct_gate *gate, int on);
+
+/* After asi_direct_session_restart_cold: the owner's view of the panel made
+ * true again. The cold panel shows nothing of ours, so the owner counts it
+ * off; a flip in flight before the image is taken as landed (its buffer
+ * holds the newest frame); `boot`, if given, is the scanout iBoot put up
+ * this time (C18). Returns 1 when the panel was on before, and the caller
+ * turns it on again through whichever path owns scanout (owner or
+ * external), 0 when it was off, or an error. Sends nothing. */
+int asi_direct_owner_cold_restarted(struct asi_direct_owner *owner,
+                                    struct asi_direct_session *session,
+                                    const struct asi_direct_scanout *boot);
 
 /* Gate 7: map Windows' framebuffer (the POST framebuffer dxgkrnl handed
  * over) into sid 0 and show it, BGRA8, in place of iBoot's scanout. While

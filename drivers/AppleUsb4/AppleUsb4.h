@@ -135,6 +135,7 @@ typedef struct _APPLE_USB4_PORT_STATE {
     BOOLEAN         DartActive;
     BOOLEAN         RtkitActive;
     BOOLEAN         CioResetDone;
+    BOOLEAN         CpuRunning;
     BOOLEAN         Powered;
 
     /* Runtime state & telemetry */
@@ -172,6 +173,7 @@ typedef struct _APPLE_USB4_PORT_STATE {
 
     uint32_t        PeerPresent;
     uint32_t        PeerIsXDomain;
+    BOOLEAN         BondAttempted;
     uint16_t        PeerVendorId;
     uint16_t        PeerDeviceId;
     uint8_t         PeerMaxPort;
@@ -239,6 +241,8 @@ typedef struct _APPLE_USB4_PORT_STATE {
     uint64_t        EthRxBytes;
     uint64_t        RxDrops;
 
+    BOOLEAN         PeerEnumerated;
+    volatile LONG   QuiesceGen;
     BOOLEAN         ManualOverride;
 } APPLE_USB4_PORT_STATE, *PAPPLE_USB4_PORT_STATE;
 
@@ -268,6 +272,11 @@ typedef struct _APPLE_USB4_SOC_PROFILE {
     BOOLEAN     StrictFwReadyCheck;   /* TRUE = abort immediately on M3_STAT BIT(31) assert */
     /* Per-port ACPI _CRS MMIO layout */
     BOOLEAN     HasAcioV1Layout;      /* TRUE = 16 mem/port (Pdf, Debug, Intr2Axi); FALSE = 14 mem/port */
+    /* T6050 (M5 Pro/Max) PMGR, reset, CPU run, and LSTX quirks */
+    BOOLEAN     IsT6050Pmgr;          /* Non-uniform AUSS/ATC_CIO/ATC_CIO_SUB offsets */
+    BOOLEAN     CioResetTwoPhase;     /* Wait for done assert then req|done clear (192 ms) */
+    BOOLEAN     CpuRunStore;          /* Plain store CPU_CTRL_RUN after reset, 0 on stop */
+    BOOLEAN     HoldLstxFromProbe;    /* Hold LSTX low as GPIO output while port is OFF */
 } APPLE_USB4_SOC_PROFILE, *PAPPLE_USB4_SOC_PROFILE;
 
 typedef struct _APPLE_USB4_DEVICE_CONTEXT {
@@ -275,6 +284,8 @@ typedef struct _APPLE_USB4_DEVICE_CONTEXT {
     WDFWAITLOCK     Lock;
     WDFTIMER        PollTimer;
     WDFWORKITEM     PollWorkItem;
+    PVOID           DisplayStateHandle;
+    volatile LONG   DisplayOff;
     BOOLEAN         Stopping;
 
     /* Shared MMIO windows from ACPI (\_SB.USB4) */

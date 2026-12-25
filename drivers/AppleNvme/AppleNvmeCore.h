@@ -273,6 +273,14 @@ enum ntasi_ans_pmgr_domain_id {
 #define NTASI_ANS_PMGR_T6030_OFFSET_APCIE_ST     UINT64_C(0x568)
 #define NTASI_ANS_PMGR_T6030_OFFSET_APCIE_ST_SYS UINT64_C(0x5b0)
 
+/* Verified from the live macOS 27.3 J613 ADT (MacBook Air 13-inch, M3, Mac15,12,
+ * T8122).  ANS and APCIE_ST are in pmgr@2d0700000.  There is no system-storage
+ * domain: APCIE_ST's parents are ANS and APCIE.  sart-version is 3. */
+#define NTASI_ANS_T8122_ASC_BASE                 UINT64_C(0x309400000)
+#define NTASI_ANS_PMGR_T8122_BASE                UINT64_C(0x2d0700000)
+#define NTASI_ANS_PMGR_T8122_OFFSET_ANS          UINT64_C(0x3f8)
+#define NTASI_ANS_PMGR_T8122_OFFSET_APCIE_ST     UINT64_C(0x448)
+
 /* Verified from aurora/linux t6031-nvme.dtsi, t6031-pmgr.dtsi, t6031-dieX.dtsi
  * and live 27.2 J516c ADT (M3 Max). */
 #define NTASI_ANS_T6031_ASC_BASE                 UINT64_C(0x349400000)
@@ -291,12 +299,29 @@ enum ntasi_ans_pmgr_domain_id {
 #define NTASI_ANS_PMGR_T604X_OFFSET_APCIE_ST_SYS UINT64_C(0x380)
 #define NTASI_ANS_PMGR_T604X_OFFSET_APCIE_ST1_SYS UINT64_C(0x388)
 
+/* Live-measured T6050/J714s layout from /arm-io/pmgr (ps-group[1] base 0x280900000). */
+#define NTASI_ANS_T6050_ASC_BASE                  UINT64_C(0x419600000)
+#define NTASI_ANS_PMGR_T6050_BASE                 UINT64_C(0x280900000)
+#define NTASI_ANS_PMGR_T6050_OFFSET_APCIE_ST0     UINT64_C(0x128)
+#define NTASI_ANS_PMGR_T6050_OFFSET_ANS           UINT64_C(0x140)
+#define NTASI_ANS_PMGR_T6050_OFFSET_APCIE_SYS_ST0 UINT64_C(0x150)
+
 /* Live-measured T8142/J813 layout carried by M5-Dev. */
 #define NTASI_ANS_T8142_ASC_BASE                 UINT64_C(0x481600000)
 #define NTASI_ANS_PMGR_T8142_BASE                UINT64_C(0x380700000)
 #define NTASI_ANS_PMGR_T8142_OFFSET_ANS          UINT64_C(0x300)
 #define NTASI_ANS_PMGR_T8142_OFFSET_APCIE_ST     UINT64_C(0x410)
 #define NTASI_ANS_PMGR_T8142_OFFSET_APCIE_ST_SYS UINT64_C(0x520)
+
+/* Verified from live 27.2 J713 ADT and Linux t8132-pmgr.dtsi / sleep.c.
+ * T8132 shares ASC base 0x481600000 and PMGR block 0x380700000 with T8142,
+ * but places ANS (+0x538), APCIE_ST (+0x540), and APCIE_SYS_ST (+0x548) at
+ * distinct offsets; APCIE_SYS_ST1 is absent. */
+#define NTASI_ANS_T8132_ASC_BASE                 UINT64_C(0x481600000)
+#define NTASI_ANS_PMGR_T8132_BASE                UINT64_C(0x380700000)
+#define NTASI_ANS_PMGR_T8132_OFFSET_ANS          UINT64_C(0x538)
+#define NTASI_ANS_PMGR_T8132_OFFSET_APCIE_ST     UINT64_C(0x540)
+#define NTASI_ANS_PMGR_T8132_OFFSET_APCIE_ST_SYS UINT64_C(0x548)
 
 /* Live-measured T8152/J804/J873 layout from /arm-io/pmgr-child (ps-group[0]
  * base 0x300700000). ANS (+0x8a0) and APCIE_ST0 (+0xea0) lie in page 0;
@@ -322,6 +347,8 @@ struct ntasi_ans_pmgr_soc_layout {
     uint8_t policy[NTASI_ANS_PMGR_DOMAIN_COUNT];
     const char *domain_name[NTASI_ANS_PMGR_DOMAIN_COUNT];
     uint64_t domain_block[NTASI_ANS_PMGR_DOMAIN_COUNT];
+    uint32_t chip_id;
+    uint32_t chip_id_alt;
 };
 
 static inline uint64_t
@@ -341,6 +368,18 @@ ntasi_ans_pmgr_domain_address(const struct ntasi_ans_pmgr_soc_layout *soc,
 
 const struct ntasi_ans_pmgr_soc_layout *
 ntasi_ans_pmgr_soc_for_asc_base(uint64_t asc_base);
+
+/* Disambiguate SoCs that share an ASC base (T8132 vs T8142 both use
+ * 0x481600000) by chip ID when known, falling back to asc_base alone. */
+const struct ntasi_ans_pmgr_soc_layout *
+ntasi_ans_pmgr_soc_for_asc_and_chip(uint64_t asc_base, uint32_t chip_id);
+
+/* Disambiguate SoCs sharing an ASC base using the _CRS PMGR addresses when
+ * firmware published them, falling back to asc_base alone. */
+const struct ntasi_ans_pmgr_soc_layout *
+ntasi_ans_pmgr_soc_for_crs(uint64_t asc_base,
+                           const uint64_t *addresses,
+                           unsigned int count);
 
 struct ntasi_ans_pmgr_domain_step {
     enum ntasi_ans_pmgr_domain_id domain;

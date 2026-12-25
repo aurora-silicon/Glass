@@ -510,6 +510,11 @@ int asi_dcp_iomfb_client_set_digital_out_mode(
     struct asi_dcp_iomfb_client *client, uint32_t color_mode_id,
     uint32_t timing_mode_id, uint32_t *firmware_result);
 
+/* A472 set_power_state: the only way to blank or wake the panel once the client
+ * is open.  The iBoot endpoint's SET_POWER is for the time before that. */
+int asi_dcp_iomfb_client_set_power_state(struct asi_dcp_iomfb_client *client,
+                                         bool on, uint32_t *firmware_result);
+
 /*
  * Release every resource the storm allocated (memdescs, register mappings,
  * the chunk buffer) through the ops, and clear the open record.  Call only
