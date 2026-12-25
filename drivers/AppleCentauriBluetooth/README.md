@@ -18,6 +18,8 @@ controller reset, follows the one voice link the stack sets up, and carries its
 packets on rings 3 (out) and 9 (in). The Windows stack does not pass voice data
 through BTHX, so an audio driver for the hands-free HCI bypass takes it through
 the kernel-only `IOCTL_CEN_BT_SCO_*` requests in `CentauriBluetoothIoctl.h`.
+While a voice link is up, the rings are polled at the full rate with the display
+off too: the receive ring holds only 30 ms of voice.
 That audio driver is separate; nothing here has run on hardware yet.
 
 Not implemented: ISO, so no LE Audio; power-state recovery.

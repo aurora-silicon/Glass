@@ -401,6 +401,14 @@ static VOID BtPumpSco(BT_DEVICE *B) {
         CenBtScoPop(&B->ScoTx); B->Diagnostic.ScoTxPackets++;
     }
 }
+/* With the display off the rings are read every BT_DISPLAY_OFF_POLL_MS. Not
+ * while a voice link is up: ring 9 has 8 buffers, 30 ms of voice at 3.75 ms a
+ * packet, and the controller drops what does not fit. A link that has just
+ * come or gone is seen at the next poll, so no lock is needed. */
+static BOOLEAN BtSlowPoll(BT_DEVICE *B) {
+    return InterlockedCompareExchange(&B->DisplayOff, 0, 0) != 0 && !B->Hci.Sco.Up;
+}
+static ULONG BtPollMs(BT_DEVICE *B) { return BtSlowPoll(B) ? BT_DISPLAY_OFF_POLL_MS : 2u; }
 static BOOLEAN BtPump(BT_DEVICE *b) {
     ULONG i;
     BOOLEAN ready, active, recover = FALSE;
@@ -434,8 +442,7 @@ static BOOLEAN BtPump(BT_DEVICE *b) {
         return FALSE;
     }
     BtServiceAllReads(b);
-    if (active && !InterlockedCompareExchange(&b->Stopping, 0, 0) &&
-        InterlockedCompareExchange(&b->DisplayOff, 0, 0) == 0)
+    if (active && !InterlockedCompareExchange(&b->Stopping, 0, 0) && !BtSlowPoll(b))
         WdfTimerStart(b->FastTimer, WDF_REL_TIMEOUT_IN_MS(1));
     return TRUE;
 }
@@ -448,12 +455,8 @@ VOID BtFastTimer(WDFTIMER Timer) {
 }
 VOID BtTimer(WDFTIMER Timer) {
     BT_DEVICE *b = BtGet(WdfTimerGetParentObject(Timer));
-    if (BtPump(b) && !InterlockedCompareExchange(&b->Stopping, 0, 0)) {
-        ULONG pollMs = (InterlockedCompareExchange(&b->DisplayOff, 0, 0) != 0)
-                           ? BT_DISPLAY_OFF_POLL_MS
-                           : 2u;
-        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(pollMs));
-    }
+    if (BtPump(b) && !InterlockedCompareExchange(&b->Stopping, 0, 0))
+        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(BtPollMs(b)));
 }
 
 /* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
@@ -478,7 +481,7 @@ static NTSTATUS BtDisplayStateCallback(
     prev = InterlockedExchange(&b->DisplayOff, off);
     if (InterlockedCompareExchange(&b->Stopping, 0, 0) != 0)
         return STATUS_SUCCESS;
-    if (off != 0) {
+    if (BtSlowPoll(b)) {
         WdfTimerStop(b->FastTimer, FALSE);
         if (b->Ready && !b->Bus.Faulted)
             WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(BT_DISPLAY_OFF_POLL_MS));
@@ -675,8 +678,7 @@ NTSTATUS BtEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
         if (alive) {
             if (b->IoQueue) WdfIoQueueStart(b->IoQueue);
             InterlockedExchange(&b->Stopping, 0);
-            WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(
-                InterlockedCompareExchange(&b->DisplayOff, 0, 0) != 0 ? BT_DISPLAY_OFF_POLL_MS : 2u));
+            WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(BtPollMs(b)));
             return STATUS_SUCCESS;
         }
         CenRequestRecovery(&b->Bus, CEN_RECOVERY_RESUME, FALSE);
@@ -699,14 +701,17 @@ NTSTATUS BtEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
     if (!NT_SUCCESS(status)) return status;
     status = BtCreateChild(b); if (!NT_SUCCESS(status)) return status;
     InterlockedExchange(&b->Stopping, 0);
-    WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(
-        InterlockedCompareExchange(&b->DisplayOff, 0, 0) != 0 ? BT_DISPLAY_OFF_POLL_MS : 2u));
+    WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(BtPollMs(b)));
     return STATUS_SUCCESS;
 }
 NTSTATUS BtExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
     BT_DEVICE *b = BtGet(Device); ULONG i; NTSTATUS status;
     BtStopPumps(b);
     if (b->IoQueue) WdfIoQueueStopSynchronously(b->IoQueue);
+    /* Voice from before a sleep is stale, on the warm path as well. */
+    WdfWaitLockAcquire(b->Bus.Lock, NULL);
+    CenBtScoClear(&b->ScoRx); CenBtScoClear(&b->ScoTx);
+    WdfWaitLockRelease(b->Bus.Lock);
     if (Target == WdfPowerDeviceD3 &&
         WdfDeviceGetSystemPowerAction(Device) != PowerActionHibernate &&
         WdfDeviceGetSystemPowerAction(Device) != PowerActionShutdownOff &&
@@ -720,9 +725,6 @@ NTSTATUS BtExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
     status = CenStop(&b->Bus); WdfWaitLockRelease(b->Bus.Lock);
     for (i = 0; i < 2; ++i) { if (b->Reads[i]) WdfIoQueuePurgeSynchronously(b->Reads[i]); CenFifoClear(&b->Rx[i]); }
     for (i = 0; i < 3; ++i) CenFifoClear(&b->Tx[i]);
-    WdfWaitLockAcquire(b->Bus.Lock, NULL);
-    CenBtScoClear(&b->ScoRx); CenBtScoClear(&b->ScoTx);
-    WdfWaitLockRelease(b->Bus.Lock);
     return status;
 }
 NTSTATUS BtRelease(WDFDEVICE Device, WDFCMRESLIST Resources) {
