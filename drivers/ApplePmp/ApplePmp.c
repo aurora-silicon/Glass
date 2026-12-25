@@ -64,10 +64,12 @@ ApplePmpDisplayStateCallback(
         BOOLEAN restart = FALSE;
         WdfWaitLockAcquire(ctx->Lock, NULL);
         if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) == 0 &&
-            ctx->Running && !ctx->Crashed && !ctx->Suspended &&
+            ctx->Running && !ctx->Crashed &&
             !ctx->RetiredAtProbe &&
             InterlockedCompareExchange(&g_ApplePmpRetired, 0, 0) == 0) {
-            restart = TRUE;
+            ctx->NeedDisplayOnReclaim = TRUE;
+            if (!ctx->Suspended)
+                restart = TRUE;
         }
         WdfWaitLockRelease(ctx->Lock);
         if (restart)
@@ -967,6 +969,7 @@ ApplePmpEvtD0Entry(
             ctx->Ready = FALSE;
             ctx->Crashed = FALSE;
             ctx->RetiredAtProbe = FALSE;
+            ctx->NeedDisplayOnReclaim = FALSE;
             ctx->RtkitBootStatus = 0;
             ctx->LastError = 0;
             RtlZeroMemory(&ctx->Dart, sizeof(ctx->Dart));
@@ -1270,6 +1273,10 @@ ApplePmpEvtPollWorkItem(
         if (ctx->Ready) {
             if (!ctx->Report.boot_devs_claimed)
                 apple_pmp_report_claim_boot_devices(&ctx->Report);
+            if (ctx->NeedDisplayOnReclaim) {
+                ctx->NeedDisplayOnReclaim = FALSE;
+                apple_pmp_report_reclaim_after_sleep(&ctx->Report, &ctx->Proto);
+            }
             if (ctx->Report.mc_supported && !ctx->Report.mc_initialized &&
                 ctx->Report.mc_init_attempts < 10u)
                 (void)apple_pmp_report_init_mcache(&ctx->Report);
