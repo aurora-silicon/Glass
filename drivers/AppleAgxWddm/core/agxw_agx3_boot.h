@@ -572,6 +572,77 @@ struct agxw_g17_report_log {
     struct agxw_g17_report_entry channel1[AGXW_G17_REPORT_LOG_CHANNEL1];
 };
 
+/* The firmware's record of a halt. */
+struct agxw_g17_recovery_halt {
+    uint32_t reason;       /* 0: a queue made no progress in time */
+    uint32_t slots_walked;
+    uint32_t slot_word;
+    uint32_t reserved;
+    uint64_t detail;
+    uint64_t slot_mask;
+};
+
+/* What the firmware's in-place GPU recovery did (agxw_g17_boot_recover). */
+struct agxw_g17_recovery {
+    uint32_t pending;     /* a halt was reported and not answered yet */
+    uint32_t answering;   /* agxw_g17_boot_recover is at it */
+    uint32_t report_owed; /* the last halt was answered before its report came */
+    uint32_t halts;       /* halts answered */
+    uint32_t completed;
+    uint32_t failed;
+    int32_t last_error;
+    uint32_t reserved;
+    /* Halts can follow from the one before: the first one names the cause. */
+    struct agxw_g17_recovery_halt first, last;
+    uint64_t generation;
+    uint32_t phase_first; /* the phase word the last recovery found */
+    uint32_t phase_last;  /* and the last one it read */
+    uint32_t halt_us;
+    uint32_t reset_us;
+};
+
+/* One halt the host answered, or one wait it gave up on without a halt. The boot
+ * fills what the firmware and the registers say, the job what it had in flight,
+ * the platform whose address space it was (diagnosis only). */
+#define AGXW_G17_RECOVERY_LOG_MAGIC UINT32_C(0x48373147) /* 'G17H' */
+#define AGXW_G17_RECOVERY_LOG_VERSION 1u
+#define AGXW_G17_RECOVERY_LOG_FIRST 4u /* kept; the events after them rotate */
+#define AGXW_G17_RECOVERY_LOG_EVENTS 12u
+#define AGXW_G17_RECOVERY_UNKNOWN UINT32_C(0xffffffff)
+#define AGXW_G17_RECOVERY_EVENT_HALT 0u
+#define AGXW_G17_RECOVERY_EVENT_NO_HALT 1u
+
+struct agxw_g17_recovery_event {
+    uint64_t counter;       /* when the host took it */
+    uint64_t generation;    /* the firmware's count of resets */
+    uint64_t fault_info;    /* SGX +0xd8c0: 0 is no fault, or the GPU was off */
+    uint64_t fault_address; /* SGX +0xd8c8, in units of 64 bytes */
+    struct agxw_g17_recovery_halt halt;
+    uint32_t ordinal;       /* from 1 */
+    uint32_t kind;          /* AGXW_G17_RECOVERY_EVENT_* */
+    uint32_t blamed;        /* the queue its report names, or UNKNOWN */
+    int32_t status;         /* of the handshake */
+    uint32_t halt_us, reset_us;
+    uint32_t pstate;        /* the GPU's always-on performance state word */
+    uint32_t draws, computes; /* in flight */
+    uint32_t newest[2];     /* newest generation published: draw, compute */
+    uint32_t pid;           /* of the address space's owner */
+    uint64_t list[2][2];    /* the schedulers' job lists: head and tail */
+    uint64_t root;          /* of the address space the queues ran in */
+    uint64_t walk[3];       /* its entries for the address, top down; ~0: no such table */
+};
+_Static_assert(sizeof(struct agxw_g17_recovery_event) == 176, "AgxwG17RecoveryLog layout");
+
+struct agxw_g17_recovery_log {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size;
+    uint32_t count;     /* events seen */
+    uint32_t reported;  /* the queue the last report named */
+    uint32_t reserved;
+    struct agxw_g17_recovery_event events[AGXW_G17_RECOVERY_LOG_EVENTS];
+};
+
 struct agxw_g17_boot {
     struct agxw_g17_boot_ops ops;
     struct agxw_g17_boot_config config;
@@ -605,6 +676,10 @@ struct agxw_g17_boot {
      * then on no register, mailbox or TLB access reaches the hardware; each
      * one refused is counted. The last stop readback, per role. */
     uint8_t powered_off;
+    /* Set when the GPU was cleanly halted and powered off for S4/Fast Startup
+     * suspend (not a permanent fail-stop). agxw_g17_boot_power_lost() treats
+     * this as AGXW_G17_POWER_LOST_DOMAIN so D0 resume cold-restarts the GPU. */
+    uint8_t suspended_off;
     uint32_t refused_after_off;
     uint32_t stop_last[AGXW_G17_ROLES][2]; /* CPU_CONTROL, CPU_STATUS */
     /* Set by the admit (COUNTER-RATE-FAILURES.md); 0 before it, and every wait
@@ -614,6 +689,11 @@ struct agxw_g17_boot {
     struct agxw_g17_waits_record waits; /* AgxwWaits */
     uint32_t wait_polls;                /* the current wait's failed condition tests */
     uint32_t current_effort;            /* last RegionC + 0xe4 host effort (0..0x10000) */
+    uint32_t default_max_power_mw;      /* RegionC default max power cap (mW) */
+    uint32_t default_pstate_cap_a;      /* RegionC default P-state cap A (x100) */
+    uint32_t default_pstate_cap_c;      /* RegionC default P-state cap C (x100) */
+    uint32_t current_max_power_mw;      /* active thermal power cap (mW) */
+    uint32_t current_pstate_cap;        /* active thermal P-state cap (x100) */
     uint32_t special_ch0_logged;        /* rotating slot index for non-stamp ch0 events */
     uint32_t tvb_grow_replies;          /* DeviceControlOp::TvbGrowReply (0x08) sent */
     /* Opaque G15C 26B123 boot/initdata runtime state (allocated by
@@ -631,6 +711,8 @@ struct agxw_g17_boot {
     /* Firmware profile chosen by the admit from the DATA sizes:
      * AGXW_G17_PROFILE_25G76 or AGXW_G17_PROFILE_26B123. */
     uint32_t profile;
+    struct agxw_g17_recovery recovery;
+    struct agxw_g17_recovery_log recovery_log;
 };
 
 /* GPU registers read after a failure, once both CPUs are stopped (items
@@ -694,6 +776,24 @@ void agxw_g17_boot_read_live(struct agxw_g17_boot *boot, struct agxw_g17_stopped
 int agxw_g17_boot_run(struct agxw_g17_boot *boot, const struct agxw_g17_boot_ops *ops,
                       const struct agxw_g17_boot_config *config);
 
+/* After a wake that may have cut the GPU's power (hibernation): whether this
+ * running session is gone, read from what a cold boot leaves behind. The
+ * caller holds every runtime user out. Never writes; reads no register of an
+ * unpowered block. Answers AGXW_G17_POWER_KEPT for a session that is not
+ * running, and for the firmware families with a boot of their own. */
+#define AGXW_G17_POWER_KEPT 0u
+#define AGXW_G17_POWER_LOST_HANDOFF 1u /* the handoff page is not this session's */
+#define AGXW_G17_POWER_LOST_ROOT 2u    /* nor is the kernel's TTBAT slot */
+#define AGXW_G17_POWER_LOST_DOMAIN 3u  /* GFX is not powered */
+#define AGXW_G17_POWER_LOST_CPU 4u     /* GFX is powered, a coprocessor was never started */
+uint32_t agxw_g17_boot_power_lost(struct agxw_g17_boot *boot);
+/* The complete startup again, only after agxw_g17_boot_power_lost() says so
+ * (refused otherwise). Everything the old session owned is forgotten: no
+ * firmware holds it, so its memory may be used again for the new one. The
+ * contract is agxw_g17_boot_run's. */
+int agxw_g17_boot_run_cold(struct agxw_g17_boot *boot, const struct agxw_g17_boot_ops *ops,
+                           const struct agxw_g17_boot_config *config);
+
 /* Caller has closed producers, proved all queue owners retired, and drained
  * service callbacks. Stops both ASCs with bounded readback; retains every
  * firmware-visible mapping. This is not permission to free DMA memory. */
@@ -736,6 +836,21 @@ int agxw_g17_boot_m5_host_port_advance(struct agxw_g17_boot *boot, uint8_t qid);
 /* One bounded polling step: service both mailboxes, drain report rings
  * (accumulating `signalled`), fail on a recovery report or crash. */
 int agxw_g17_boot_poll(struct agxw_g17_boot *boot);
+/* The firmware halts the GPU itself when a queue makes no progress. On the
+ * profiles where that can be answered agxw_g17_boot_poll returns
+ * AGXW_G17_BOOT_ERR_REPORT, without failing the boot, until
+ * agxw_g17_boot_recover (PASSIVE_LEVEL, about a second at most) answered it:
+ *   0         the GPU is reset, every queue goes on after its recovery target
+ *   ERR_BUSY  nothing is halted (or this profile has no recovery): untouched
+ *   other     the handshake did not finish: the caller faults the boot
+ * `on_halted` runs while the GPU stands still; it publishes the targets. */
+int agxw_g17_boot_recoverable(const struct agxw_g17_boot *boot);
+int agxw_g17_boot_recovery_pending(const struct agxw_g17_boot *boot);
+int agxw_g17_boot_recover(struct agxw_g17_boot *boot, void (*on_halted)(void *ctx), void *ctx);
+/* The log's newest event, NULL before the first; and one more for a wait that
+ * ended without a halt. A new event overwrites the oldest rotating one. */
+struct agxw_g17_recovery_event *agxw_g17_boot_recovery_event(struct agxw_g17_boot *boot);
+void agxw_g17_boot_recovery_no_halt(struct agxw_g17_boot *boot);
 /* Non-zero if any GFX/GFX1 report or trace ring still has consumer != producer
  * (e.g., after drain_reports hit REPORT_LIMIT = 128). */
 int agxw_g17_boot_reports_pending(struct agxw_g17_boot *boot);
@@ -1017,7 +1132,24 @@ enum agxw_g17_ddi_reason {
      * every other VM go on. Journalled once per VM; status = the failure,
      * where = vm | ctx << 8 | site << 16 (enum agxw_g17r_contain_site in
      * AppleAgxWddmUnifiedRender.c), detail = contained count << 32 | fence. */
-    AGXW_G17_REASON_CONTAINED = 53
+    AGXW_G17_REASON_CONTAINED = 53,
+    /* SERVICE: the GPU had lost its power while suspended (hibernation) and
+     * its firmware was started again; status = the result, where = what showed
+     * the loss (AGXW_G17_POWER_LOST_*), detail = microseconds. */
+    AGXW_G17_REASON_COLD_RESTART = 54,
+    /* 55 is kept free for the restart after a SoC sleep. */
+    /* SERVICE: AppleDisplay refused to unmap a destroyed surface, which keeps
+     * its memory; status = the refusal, where = surfaces left, detail = the
+     * display's surface handle. */
+    AGXW_G17_REASON_SURFACE_KEPT = 56,
+    /* JOB_SUBMIT: the first job after a COLD_RESTART; where = the PMP
+     * handshake was done | (busy level sent << 1) | (fragment work << 2),
+     * detail = microseconds since the restart. */
+    AGXW_G17_REASON_COLD_FIRST_JOB = 57,
+    /* SERVICE: the PMP answered the GPU handshake after a COLD_RESTART;
+     * status = the call, where = its result, detail = microseconds since the
+     * restart. */
+    AGXW_G17_REASON_COLD_PMP = 58
 };
 /* AGXW_G17_REASON_DIRECT_PRIMARY_BUSY sites (where[11:10]). */
 enum agxw_g17_direct_primary_site {
@@ -1190,6 +1322,8 @@ uint32_t agxw_g17_counters(const struct agxw_g17_boot *boot, uint32_t out[6]);
  * full M5 boost (P12, 1578 MHz) during active work; writing 0 returns to idle. */
 #define AGXW_G17_EFFORT_MAX UINT32_C(0x10000)
 int agxw_g17_boot_set_effort(struct agxw_g17_boot *boot, uint32_t effort);
+int agxw_g17_boot_set_pstate_cap(struct agxw_g17_boot *boot, uint32_t cap_x100,
+                                 uint32_t power_cap_mw);
 
 /* Live 25G76 HwDataA telemetry read from shared object 3 (read-only). */
 struct agxw_g17_perf_snapshot {

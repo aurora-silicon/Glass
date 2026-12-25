@@ -392,11 +392,14 @@ typedef struct _NTASI_ISP_DEVICE {
     NTASI_ISP_SURFACE Frame[NTASI_ISP_FRAME_BUFFERS];
     NTASI_ISP_SURFACE MetaSurface;
     NTASI_ISP_SURFACE CapMetaSurface;
+    NTASI_ISP_SURFACE AneRings[2];
 
     const NTASI_ISP_DIRECT_BACKEND *Backend;
     APPLE_ISP_DIRECT_STATE Direct;
 
     BOOLEAN IsT8152;
+    /* Set before a bring-up starts; one teardown clears it. */
+    BOOLEAN RuntimeUp;
     APPLE_ISP_T8152_STATE T8152;
 
     /* SHAREDMALLOC surfaces, kept so the buffer-return list can be read out of
@@ -422,6 +425,7 @@ typedef struct _NTASI_ISP_DEVICE {
     PKSPIN CapturePin;
     ULONG ActiveModeIndex;
     BOOLEAN Streaming;
+    BOOLEAN OutputRgb32;
 
     /* ------------------------------------------------------- the frame loop */
 

@@ -849,8 +849,7 @@ int ntasi_agx_submission_materialize_ex(
     const struct ntasi_agx_submission_binding_set *bindings,
     const struct ntasi_agx_queue_reservation *reservation,
     const struct ntasi_agx_submission_queue_resources *resources,
-    const struct ntasi_agx_submission_user_timestamps
-        user_timestamps[NTASI_AGX_SUBMIT_MAX_HW_COMMANDS],
+    const struct ntasi_agx_submission_user_timestamps *timestamps,
     const uint32_t scene_slot[NTASI_AGX_SUBMIT_MAX_HW_COMMANDS],
     struct ntasi_agx_submission_materialized *out,
     struct ntasi_agx_submission_materialize_diag *diag)
@@ -871,13 +870,13 @@ int ntasi_agx_submission_materialize_ex(
     }
     start = diag_clock(diag);
     rc = validate_topology(diag, submit, memory, bindings, reservation, resources,
-                           user_timestamps, scene_slot);
+                           timestamps, scene_slot);
     diag_elapsed(diag, diag != NULL ? &diag->validate_ticks : NULL, start);
     if (rc != NTASI_AGX_SUBMISSION_MATERIALIZE_OK)
         return rc;
     start = diag_clock(diag);
     rc = run_pass(submit, memory, bindings, reservation, resources,
-                  user_timestamps, scene_slot, false, NULL, diag);
+                  timestamps, scene_slot, false, NULL, diag);
     diag_elapsed(diag, diag != NULL ? &diag->dry_run_ticks : NULL, start);
     if (rc != NTASI_AGX_SUBMISSION_MATERIALIZE_OK)
         return rc;
@@ -912,7 +911,7 @@ int ntasi_agx_submission_materialize_ex(
     memset(out, 0, sizeof(*out));
     start = diag_clock(diag);
     rc = run_pass(submit, memory, bindings, reservation, resources,
-                  user_timestamps, scene_slot, true, out, diag);
+                  timestamps, scene_slot, true, out, diag);
     diag_elapsed(diag, diag != NULL ? &diag->write_run_ticks : NULL, start);
     return rc;
 }

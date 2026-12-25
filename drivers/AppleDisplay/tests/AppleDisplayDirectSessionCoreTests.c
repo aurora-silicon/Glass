@@ -45,6 +45,7 @@
 #define CRASHLOG_PA UINT64_C(0x100002cc000)
 #define OSLOG_IOVA UINT64_C(0x10000110000)
 #define OSLOG_PA UINT64_C(0x100002d4000)
+#define OSLOG_LOG_MSG ((UINT64_C(2) << 56) | 0x10u)
 #define GENMASK64(h, l) (((~UINT64_C(0)) >> (63 - (h))) & ~((UINT64_C(1) << (l)) - 1))
 
 /* ------------------------------------------------------------------ */
@@ -98,6 +99,8 @@ struct word {
 #define MAX_WORDS 4096u
 #define QUEUE 256u
 
+static struct asi_direct_session session;
+
 static struct sim {
     struct scenario sc;
     /* memory */
@@ -112,6 +115,9 @@ static struct sim {
     uint64_t *root[ASI_DIRECT_STREAM_COUNT];
     uint64_t root_pa[ASI_DIRECT_STREAM_COUNT];
     uint64_t root_before[ASI_DIRECT_STREAM_COUNT][ASI_DIRECT_ROOT_ENTRIES];
+    /* C21: what the DART caches of each root page, as of the last
+     * whole-stream invalidate (DCP and PIODMA; SCANOUT is range-tracked). */
+    uint64_t root_seen[ASI_DIRECT_STREAM_COUNT][ASI_DIRECT_ROOT_ENTRIES];
     uint64_t *iboot_leaf[8];
     uint64_t iboot_leaf_copy[8][2048];
     unsigned iboot_leaf_count;
@@ -134,12 +140,15 @@ static struct sim {
     uint32_t system_started_mask;
     int last_system_started;
     int iop_acked, ap_on;
+    int s2r;                  /* the S2R stop is expected: 0x201 is legal */
+    int s2r_idle;             /* both sides went idle: the CPU may stop */
     unsigned app_started;     /* 0x20, 0x2d, 0x37 in order: count */
     int syslog_ready, ioreport_ready;
     uint64_t syslog_log, ioreport_msg;
     int syslog_echoed, ioreport_echoed;
     uint64_t syslog_late;
     int syslog_late_echoed;
+    int oslog_echoed;
     unsigned syslog_owed; /* items 88-95: extra SYSLOG_LOG echoes owed */
     uint64_t syslog_iova, ioreport_iova;
     /* AFK */
@@ -267,6 +276,17 @@ static uint8_t *page_alloc(size_t bytes)
     return p;
 }
 
+static uint8_t *sim_pages[MAX_PAGES];
+static unsigned sim_page_count;
+
+static uint8_t *sim_page_alloc(void)
+{
+    uint8_t *p = page_alloc(PAGE);
+    CHECK(sim_page_count < MAX_PAGES);
+    sim_pages[sim_page_count++] = p;
+    return p;
+}
+
 /* Linux io-pgtable-dart, DART2: paddr = (pte & GENMASK(37,10)) << 4. */
 static uint64_t pte_pa(uint64_t pte)
 {
@@ -319,6 +339,15 @@ static int dma(unsigned stream, uint64_t dva, void *buf, size_t len, int write)
 
         if (chunk > len)
             chunk = len;
+        if (stream != ASI_DIRECT_STREAM_SCANOUT && dva >= ASI_J813_DVA_BASE) {
+            unsigned i = (unsigned)((dva >> 25) & 0x7ff);
+
+            if (sim.root[stream][i] != sim.root_seen[stream][i]) {
+                violation("DMA through root entry %u of stream %u before an "
+                          "invalidate", i, stream);
+                return -1;
+            }
+        }
         if (translate(stream, dva, &pa) != 0 || (h = host_of(pa)) == NULL) {
             violation("DMA fault: stream %u dva 0x%llx", stream,
                       (unsigned long long)dva);
@@ -391,7 +420,7 @@ static uint64_t carve_cursor;
 
 static uint64_t *carve_table(uint64_t *pa)
 {
-    uint8_t *h = page_alloc(PAGE);
+    uint8_t *h = sim_page_alloc();
     *pa = CARVE_PA + carve_cursor;
     carve_cursor += PAGE;
     map_page(*pa, h);
@@ -419,22 +448,9 @@ static void iboot_map(unsigned stream, uint64_t iova, uint64_t pa,
     }
 }
 
-static void sim_reset(const struct scenario *sc)
+/* Probe of boot 56: FB shared by stream 23 and 0; DCP-private runs. */
+static void sim_iboot_maps(void)
 {
-    for (unsigned i = 0; i < sim.alloc_count; i++) {
-        free(sim.allocs[i].host);
-        free(sim.allocs[i].phys);
-    }
-    memset(&sim, 0, sizeof(sim));
-    sim.sc = *sc;
-    sim.shown = sim.pending = -1;
-    async_head = async_tail = 0;
-    sim.next_swap_id = 0x40;
-    carve_cursor = 0;
-    for (unsigned s = 0; s < ASI_DIRECT_STREAM_COUNT; s++) {
-        sim.root[s] = carve_table(&sim.root_pa[s]);
-    }
-    /* Probe of boot 56: FB shared by stream 23 and 0; DCP-private runs. */
     iboot_map(ASI_DIRECT_STREAM_DCP, FB_IOVA, FB_PA, 0x3f70000);
     iboot_map(ASI_DIRECT_STREAM_SCANOUT, FB_IOVA, FB_PA, 0x3f70000);
     iboot_map(ASI_DIRECT_STREAM_DCP, CRASHLOG_IOVA, CRASHLOG_PA, 0x4000);
@@ -443,15 +459,48 @@ static void sim_reset(const struct scenario *sc)
               UINT64_C(0x100002e0000), 0x8000); /* slot 3 */
     iboot_map(ASI_DIRECT_STREAM_PIODMA, UINT64_C(0x10000400000),
               UINT64_C(0x100002f0000), 0x4000);
-    map_page(CRASHLOG_PA, page_alloc(PAGE));
-    map_page(OSLOG_PA, page_alloc(PAGE));
-    map_page(OSLOG_PA + PAGE, page_alloc(PAGE));
-    if (sc->busy_arena_stream >= 0)
-        sim.root[sc->busy_arena_stream][6] = make_table(CARVE_PA + 0x100000);
-    for (unsigned s = 0; s < ASI_DIRECT_STREAM_COUNT; s++)
+}
+
+static void sim_snapshot_iboot(void)
+{
+    for (unsigned s = 0; s < ASI_DIRECT_STREAM_COUNT; s++) {
         memcpy(sim.root_before[s], sim.root[s], sizeof(sim.root_before[s]));
+        memcpy(sim.root_seen[s], sim.root[s], sizeof(sim.root_seen[s]));
+    }
     for (unsigned i = 0; i < sim.iboot_leaf_count; i++)
         memcpy(sim.iboot_leaf_copy[i], sim.iboot_leaf[i], PAGE);
+}
+
+static void sim_free(void)
+{
+    for (unsigned i = 0; i < sim.alloc_count; i++) {
+        free(sim.allocs[i].host);
+        free(sim.allocs[i].phys);
+    }
+    for (unsigned i = 0; i < sim_page_count; i++)
+        free(sim_pages[i]);
+    sim_page_count = 0;
+    memset(&sim, 0, sizeof(sim));
+}
+
+static void sim_reset(const struct scenario *sc)
+{
+    sim_free();
+    sim.sc = *sc;
+    sim.shown = sim.pending = -1;
+    async_head = async_tail = 0;
+    sim.next_swap_id = 0x40;
+    carve_cursor = 0;
+    for (unsigned s = 0; s < ASI_DIRECT_STREAM_COUNT; s++) {
+        sim.root[s] = carve_table(&sim.root_pa[s]);
+    }
+    sim_iboot_maps();
+    map_page(CRASHLOG_PA, sim_page_alloc());
+    map_page(OSLOG_PA, sim_page_alloc());
+    map_page(OSLOG_PA + PAGE, sim_page_alloc());
+    if (sc->busy_arena_stream >= 0)
+        sim.root[sc->busy_arena_stream][6] = make_table(CARVE_PA + 0x100000);
+    sim_snapshot_iboot();
 }
 
 /* ------------------------------------------------------------------ */
@@ -487,6 +536,9 @@ static int sim_dead;
  * thread were descheduled across its deadline with the reply queued. */
 static uint64_t sim_late_a406_us;
 static uint64_t sim_late_ack_due;
+/* Storm callbacks the firmware leaves out at the end: 2 keeps the D451
+ * buffer mapped in both streams, as a firmware that holds one would. */
+static unsigned sim_storm_drop;
 static uint64_t sim_stall_after_a406_us;
 
 static void fw_system_started(uint8_t ep)
@@ -504,10 +556,10 @@ static void fw_system_started(uint8_t ep)
     case 4:
         fw_send(4, mgmt(1) | (UINT64_C(4) << 44));
         break;
-    case 8: /* OSLog placed; then a log message Linux never acks on t8142 */
+    case 8: /* OSLog placed; then a log message only an S2R session echoes */
         fw_send(8, (UINT64_C(1) << 56) | (UINT64_C(0x8000) << 36) |
                        (OSLOG_IOVA >> 12));
-        fw_send(8, (UINT64_C(2) << 56) | 0x10u);
+        fw_send(8, OSLOG_LOG_MSG);
         break;
     default:
         break;
@@ -520,6 +572,11 @@ static void fw_mgmt(uint64_t p)
 
     switch (type) {
     case 6: /* SET_IOP_PWR_STATE */
+        if (sim.s2r && !sim.ap_on && (p & 0xffff) == 0x201) {
+            sim.s2r_idle = 1;
+            fw_send(0, mgmt(7) | 0x201u);
+            break;
+        }
         if (sim.wake_seen || (p & 0xffff) != 0x220)
             violation("unexpected SET_IOP_PWR_STATE 0x%llx",
                       (unsigned long long)p);
@@ -587,6 +644,11 @@ static void fw_mgmt(uint64_t p)
     case 0xb: /* SET_AP_PWR_STATE */
         if (!sim.iop_acked)
             violation("AP power before IOP power");
+        if (sim.s2r && (p & 0xffff) == 0x201) {
+            sim.ap_on = 0;
+            fw_send(0, mgmt(0xb) | 0x201u);
+            break;
+        }
         if ((p & 0xffff) != 0x20)
             violation("AP power state 0x%llx", (unsigned long long)(p & 0xffff));
         sim.ap_on = 1;
@@ -1347,7 +1409,7 @@ static void fw_iomfb(uint64_t p)
             return;
         }
         storm_check(sim.storm_index, sim.cb_reply);
-        if (++sim.storm_index < STORM_COUNT) {
+        if (++sim.storm_index < STORM_COUNT - sim_storm_drop) {
             send_callback(sim.storm_index);
         } else {
             sim.storm_active = 0;
@@ -1430,6 +1492,11 @@ static void fw_iomfb(uint64_t p)
         return;
     }
     ack_cmd();
+    if (strcmp(tag, "A534") == 0) {
+        static const uint8_t off[4] = {0};
+
+        async_enqueue("D572", off, sizeof(off), 4); /* powerUpDART(0) */
+    }
     if (strcmp(tag, "A412") == 0 && sim.sc.report_nits)
         report_nits(140);
 }
@@ -1456,7 +1523,18 @@ static void fw_deliver(uint64_t payload, uint32_t ep)
     case 0x37:
         fw_iomfb(payload);
         break;
-    default: /* 1 and 8 are placed, 0x2d is never answered */
+    case 8:
+        /* A session with the S2R stop echoes the OSLog counter (Linux:
+         * without the echo the DCP refuses its next idle); one without it
+         * never does. */
+        if (payload != OSLOG_LOG_MSG || sim.oslog_echoed ||
+            session.ops.s2r_power_down == NULL ||
+            session.ops.s2r_power_up == NULL)
+            violation("unexpected OSLog word 0x%llx",
+                      (unsigned long long)payload);
+        sim.oslog_echoed = 1;
+        break;
+    default: /* 1 is placed, 0x2d is never answered */
         violation("unexpected message on endpoint 0x%x: 0x%llx", ep,
                   (unsigned long long)payload);
     }
@@ -1583,7 +1661,7 @@ static void op_release_pages(void *o, struct asi_direct_pages *p)
 
 static int op_allocate_table(void *o, uint64_t **cpu, uint64_t *phys)
 {
-    uint8_t *h = page_alloc(PAGE);
+    uint8_t *h = sim_page_alloc();
 
     (void)o;
     *phys = next_pool_pa();
@@ -1603,10 +1681,17 @@ static void op_release_table(void *o, uint64_t *cpu, uint64_t phys)
 static int op_invalidate(void *o, uint32_t sid)
 {
     (void)o;
-    if (sid == ASI_J813_DCP_SID)
+    if (sid == ASI_J813_DCP_SID) {
         sim.invalidations[ASI_DIRECT_STREAM_DCP]++;
-    else if (sid == ASI_J813_PIODMA_SID)
+        memcpy(sim.root_seen[ASI_DIRECT_STREAM_DCP],
+               sim.root[ASI_DIRECT_STREAM_DCP],
+               sizeof(sim.root_seen[ASI_DIRECT_STREAM_DCP]));
+    } else if (sid == ASI_J813_PIODMA_SID) {
         sim.invalidations[ASI_DIRECT_STREAM_PIODMA]++;
+        memcpy(sim.root_seen[ASI_DIRECT_STREAM_PIODMA],
+               sim.root[ASI_DIRECT_STREAM_PIODMA],
+               sizeof(sim.root_seen[ASI_DIRECT_STREAM_PIODMA]));
+    }
     else if (sid == ASI_J813_SCANOUT_SID) {
         sim.invalidations[ASI_DIRECT_STREAM_SCANOUT]++;
         if (sim.bgra_submitted)
@@ -1912,7 +1997,6 @@ static const char *const expected_calls[] = {
 };
 #define EXPECTED_CALLS (sizeof(expected_calls) / sizeof(expected_calls[0]))
 
-static struct asi_direct_session session;
 
 static void run_full(const char *dir, const char *name,
                      const struct scenario *sc)
@@ -4541,6 +4625,764 @@ static void run_external_brightness_and_sleep(void)
     memset(ext_expected, 0, sizeof(ext_expected));
 }
 
+/* ---- Hibernation (S4) resume: cold restart, F16 ---- */
+
+/* iBoot cold-booted DCP and built fresh roots (in new pages when `moved`,
+ * else the same pages cleared); the RAM holding our tables, surfaces and
+ * firmware buffers, and the iBoot framebuffer, came back as they were. The
+ * firmware remembers nothing and numbers its swaps from its own start. */
+static void sim_cold_boot(int moved)
+{
+    static struct sim keep;
+
+    keep = sim;
+    memset(&sim, 0, sizeof(sim));
+    sim.sc = keep.sc;
+    memcpy(sim.map, keep.map, sizeof(sim.map));
+    sim.map_count = keep.map_count;
+    sim.pool_cursor = keep.pool_cursor;
+    memcpy(sim.allocs, keep.allocs, sizeof(sim.allocs));
+    sim.alloc_count = keep.alloc_count;
+    sim.tables_allocated = keep.tables_allocated;
+    sim.released_handed = keep.released_handed;
+    sim.clock_us = keep.clock_us + UINT64_C(30000000);
+    sim.violations = keep.violations;
+    memcpy(sim.first_violation, keep.first_violation,
+           sizeof(sim.first_violation));
+    sim.shown = sim.pending = -1;
+    sim.next_swap_id = 0x10;
+    async_head = async_tail = 0;
+    sim_late_ack_due = 0;
+    /* C8: the reset DARTs latch a record of their own. */
+    sim.dart_state.dcp_bitmap = 0x20u;
+    for (unsigned s = 0; s < ASI_DIRECT_STREAM_COUNT; s++) {
+        if (moved) {
+            sim.root[s] = carve_table(&sim.root_pa[s]);
+        } else {
+            sim.root[s] = keep.root[s];
+            sim.root_pa[s] = keep.root_pa[s];
+            memset(sim.root[s], 0, PAGE);
+        }
+    }
+    sim_iboot_maps();
+    sim_snapshot_iboot();
+    memset(&keep, 0, sizeof(keep));
+}
+
+static void sim_roots(uint64_t *roots[ASI_DIRECT_STREAM_COUNT])
+{
+    for (unsigned s = 0; s < ASI_DIRECT_STREAM_COUNT; s++)
+        roots[s] = sim.root[s];
+}
+
+static unsigned live_allocations(void)
+{
+    unsigned n = 0;
+
+    for (unsigned i = 0; i < sim.alloc_count; i++)
+        n += !sim.allocs[i].released;
+    return n;
+}
+
+static void check_full_start_again(const char *name)
+{
+    if (session.status != ASI_DIRECT_SESSION_OK || sim.violations != 0)
+        fprintf(stderr, "%s: status %d step %u cause %d; %u violations: %s\n",
+                name, session.status, session.step, session.cause,
+                sim.violations, sim.first_violation);
+    CHECK(session.started && session.step == ASI_DIRECT_STEP_RUNNING);
+    CHECK(sim.wake_seen && sim.epmap_done && sim.system_started_mask == 0x51eu);
+    CHECK(sim.ap_on && sim.app_started == 3 && sim.shmem_set);
+    CHECK(sim.afk_started && session.afk_started);
+    CHECK(sim.call_count == EXPECTED_CALLS);
+    for (unsigned i = 0; i < EXPECTED_CALLS; i++)
+        CHECK(strcmp(sim.calls[i].tag, expected_calls[i]) == 0);
+    CHECK(sim.a411 == 1 && session.client.start_complete);
+    CHECK(sim.d451_checked && sim.d452_checked && sim.d202_checked);
+    CHECK(session.s2r_state == ASI_DIRECT_S2R_RUNNING);
+    /* C8: the baseline is the reset DARTs' record, not the old one. */
+    CHECK(session.dart_baseline.taken != 0 &&
+          session.dart_baseline.dcp_bitmap == 0x20u && !session.dart_stopped);
+}
+
+static unsigned s2r_downs;
+static unsigned s2r_ups;
+
+static int op_s2r_down(void *o)
+{
+    (void)o;
+    s2r_downs++;
+    return 0;
+}
+
+static int op_s2r_up(void *o)
+{
+    (void)o;
+    s2r_ups++;
+    return 0;
+}
+
+/* The panel is off: the whole S2R stop, as the platform runs it. */
+static void sim_s2r_suspend(void)
+{
+    unsigned downs = s2r_downs, ups = s2r_ups;
+
+    session.ops.s2r_power_down = op_s2r_down;
+    session.ops.s2r_power_up = op_s2r_up;
+    session.client.proto_v27_2 = 1;
+    sim.s2r = 1;
+    CHECK(asi_direct_session_s2r_suspend(&session) == ASI_DIRECT_SESSION_OK);
+    sim.s2r = 0;
+    CHECK(session.s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF && sim.s2r_idle &&
+          s2r_downs == downs + 1u && s2r_ups == ups &&
+          !session.serviceable);
+    if (sim.violations != 0)
+        fprintf(stderr, "s2r suspend: %s\n", sim.first_violation);
+}
+
+/* C1-C12, C17, C18: two resumes, the first after a D3 with the roots in the
+ * same pages, the second with the panel left on and the roots moved. Each
+ * runs the whole start again, shows Windows' surface at the saved level
+ * through the new roots and ends with as many live buffers as before. */
+static void run_cold_restart(const char *dir)
+{
+    static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 0};
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
+    uint64_t *roots[ASI_DIRECT_STREAM_COUNT];
+    unsigned before, live_before, tables_before;
+
+    start_for_5d(&sc);
+    serve(100000);
+    sim.dart_state.dcp_bitmap = 0x10u; /* latched before the owner came */
+    memset(&gate, 0, sizeof(gate));
+    gate.arm = ASI_DIRECT_GATE_ARM_H;
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(session.dart_baseline.taken != 0 &&
+          session.dart_baseline.dcp_bitmap == 0x10u);
+    CHECK(asi_direct_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
+                                        FB_W, FB_H, FB_STRIDE) == 0);
+    CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 90) == 0);
+    serve(100000);
+    CHECK(session.live_slots != 0);
+    live_before = live_allocations();
+    tables_before = sim.tables_allocated;
+
+    /* C1, C15: a warm resume is LIVE and the restart writes nothing. */
+    sim_roots(roots);
+    CHECK(asi_direct_session_dart_resume_state(&session, roots) ==
+          ASI_DIRECT_DART_RESUME_LIVE);
+    before = sim.word_count;
+    CHECK(asi_direct_session_restart_cold(&session, roots) ==
+          ASI_DIRECT_SESSION_ERR_STATE);
+    CHECK(sim.word_count == before && session.started &&
+          session.restarts_cold == 0);
+
+    for (unsigned cycle = 0; cycle < 2u; cycle++) {
+        int panel_was_on = cycle == 1u;
+
+        if (!panel_was_on) {
+            CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 0) == 0);
+            /* C9: a suspend that never resumed before the image was written. */
+            sim_s2r_suspend();
+        }
+        session.cursor_hw_visible = 1; /* C17 */
+        sim_cold_boot((int)cycle);
+        sim_roots(roots);
+        /* P2: the words a cold boot leaves, with the DCP idle. */
+        CHECK(asi_direct_session_resume_power(&session, 0x000020ffu,
+                                              0x000020ffu, 0x1000030fu) ==
+              ASI_DIRECT_RESUME_POWER_ON);
+        CHECK(asi_direct_session_dart_resume_state(&session, roots) ==
+              ASI_DIRECT_DART_RESUME_COLD);
+        (void)asi_direct_session_restart_cold(&session, roots);
+        check_full_start_again("cold-restart");
+        CHECK(session.restarts_cold == cycle + 1u && session.live_slots == 0 &&
+              !session.cursor_hw_visible);
+        /* C12: the owner's view is reset without a swap. */
+        before = sim.swaps_started;
+        CHECK(asi_direct_owner_cold_restarted(&owner, &session, NULL) ==
+              panel_was_on);
+        CHECK(!owner.panel_on && sim.swaps_started == before);
+        /* C6: D0 shows Windows' surface through the new roots. */
+        CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 1) == 0);
+        CHECK(owner.panel_on && sim.last_kind == 2 &&
+              sim.last_present_nits == 90 && sim.swaps_started > before);
+        serve(100000);
+        CHECK(!session.dart_stopped && session.live_slots != 0);
+        CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 90) == 0);
+        /* C4, C5: what the old firmware held went back; nothing grew. */
+        CHECK(live_allocations() == live_before);
+        CHECK(sim.tables_allocated == tables_before);
+        check_iboot_untouched();
+        if (sim.violations != 0)
+            fprintf(stderr, "cold-restart: %s\n", sim.first_violation);
+        CHECK(sim.violations == 0 && session.cpu_writes_refused == 0);
+    }
+    write_transcript(dir, "j813-session-cold-restart", &session);
+}
+
+/* P2: the domains' own words decide, and what the image remembers of an S2R
+ * only names who lowered them. */
+static void run_resume_power(void)
+{
+    static const uint32_t on[] = {
+        0x000020ffu,  /* held on, no AUTO_ENABLE */
+        0x1f0003ffu,  /* AUTO_ENABLE, busy */
+        0x1000030fu,  /* AUTO_ENABLE, target f, idle: actual 0 */
+    };
+    static const uint32_t lowered[] = {
+        0x0f000100u,  /* as s2r_power_down left DISP_CPU */
+        0x00000300u,
+        0x0f000900u,  /* the parent went off as well */
+    };
+    static const uint32_t odd[] = {
+        0x000028ffu,  /* PARENT_OFF or still moving, whatever actual says */
+        0x1000080fu,
+        0x0000000fu,  /* asked to go on by hand, not there yet */
+        0x000000f0u + 0x00000800u,
+        0x10000000u,  /* AUTO_ENABLE with target 0: nobody here writes that */
+        0x00000044u,  /* a retention state */
+    };
+    static const enum asi_direct_s2r_state states[] = {
+        ASI_DIRECT_S2R_RUNNING, ASI_DIRECT_S2R_IDLE_OR_STOPPED,
+        ASI_DIRECT_S2R_DOMAINS_OFF, ASI_DIRECT_S2R_FAULTED,
+        ASI_DIRECT_S2R_REFUSED_OFF,
+    };
+    static struct asi_direct_session s;
+    uint32_t w[3];
+
+    for (unsigned k = 0; k < sizeof(states) / sizeof(states[0]); k++) {
+        int ours = states[k] == ASI_DIRECT_S2R_DOMAINS_OFF ||
+                   states[k] == ASI_DIRECT_S2R_FAULTED;
+
+        memset(&s, 0, sizeof(s));
+        s.s2r_state = states[k];
+        for (unsigned i = 0; i < 27u; i++)
+            CHECK(asi_direct_session_resume_power(&s, on[i % 3u],
+                      on[i / 3u % 3u], on[i / 9u]) ==
+                  ASI_DIRECT_RESUME_POWER_ON);
+        for (unsigned i = 0; i < 27u; i++)
+            CHECK(asi_direct_session_resume_power(&s, lowered[i % 3u],
+                      lowered[i / 3u % 3u], lowered[i / 9u]) ==
+                  (ours ? ASI_DIRECT_RESUME_POWER_S2R
+                        : ASI_DIRECT_RESUME_POWER_REFUSE));
+        for (unsigned at = 0; at < 3u; at++) {
+            for (unsigned i = 0; i < sizeof(odd) / sizeof(odd[0]); i++) {
+                w[0] = w[1] = w[2] = 0x000020ffu;
+                w[at] = odd[i];
+                CHECK(asi_direct_session_resume_power(&s, w[0], w[1], w[2]) ==
+                      ASI_DIRECT_RESUME_POWER_REFUSE);
+                w[0] = w[1] = w[2] = 0x0f000100u;
+                w[at] = odd[i];
+                CHECK(asi_direct_session_resume_power(&s, w[0], w[1], w[2]) ==
+                      ASI_DIRECT_RESUME_POWER_REFUSE);
+            }
+            /* One domain off under two that are on, and the reverse. */
+            w[0] = w[1] = w[2] = 0x000020ffu;
+            w[at] = 0x0f000100u;
+            CHECK(asi_direct_session_resume_power(&s, w[0], w[1], w[2]) ==
+                  ASI_DIRECT_RESUME_POWER_REFUSE);
+            w[0] = w[1] = w[2] = 0x0f000100u;
+            w[at] = 0x1000030fu;
+            CHECK(asi_direct_session_resume_power(&s, w[0], w[1], w[2]) ==
+                  ASI_DIRECT_RESUME_POWER_REFUSE);
+        }
+    }
+    CHECK(asi_direct_session_resume_power(NULL, 0x20ffu, 0x20ffu, 0x20ffu) ==
+          ASI_DIRECT_RESUME_POWER_REFUSE);
+    puts("resume power words: passed");
+}
+
+/* C3, C15: a foreign entry where one of our tables was, or a session that
+ * never started: refused, and nothing written anywhere. */
+static void run_cold_restart_refused(void)
+{
+    static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 0};
+    struct asi_direct_session_config cfg;
+    uint64_t *roots[ASI_DIRECT_STREAM_COUNT];
+    uint64_t snapshot[ASI_DIRECT_STREAM_COUNT][ASI_DIRECT_ROOT_ENTRIES];
+    const struct ntasi_dart_handoff_table *t = NULL;
+    unsigned before, invals, live;
+
+    sim_reset(&sc);
+    session_config(&cfg);
+    CHECK(asi_direct_session_init(&session, &ops, NULL, &cfg) ==
+          ASI_DIRECT_SESSION_OK);
+    sim_roots(roots);
+    CHECK(asi_direct_session_dart_resume_state(&session, roots) ==
+          ASI_DIRECT_DART_RESUME_MIXED);
+    CHECK(asi_direct_session_restart_cold(&session, roots) ==
+          ASI_DIRECT_SESSION_ERR_STATE);
+    CHECK(sim.word_count == 0 && sim.alloc_count == 0);
+
+    start_for_5d(&sc);
+    serve(100000);
+    sim_cold_boot(0);
+    for (uint32_t w = 0; w < session.dart[ASI_DIRECT_STREAM_DCP].window_count;
+         w++) {
+        if (session.dart[ASI_DIRECT_STREAM_DCP].tables[w].owned) {
+            t = &session.dart[ASI_DIRECT_STREAM_DCP].tables[w];
+            break;
+        }
+    }
+    CHECK(t != NULL);
+    sim.root[ASI_DIRECT_STREAM_DCP][t->root_index] =
+        make_table(CARVE_PA + 0x180000); /* iBoot put something there */
+    for (unsigned s = 0; s < ASI_DIRECT_STREAM_COUNT; s++)
+        memcpy(snapshot[s], sim.root[s], sizeof(snapshot[s]));
+    sim_roots(roots);
+    CHECK(asi_direct_session_dart_resume_state(&session, roots) ==
+          ASI_DIRECT_DART_RESUME_MIXED);
+    before = sim.word_count;
+    live = live_allocations();
+    invals = sim.invalidations[0] + sim.invalidations[1] + sim.invalidations[2];
+    CHECK(asi_direct_session_restart_cold(&session, roots) ==
+          ASI_DIRECT_SESSION_ERR_STATE);
+    CHECK(sim.word_count == before && session.restarts_cold == 0 &&
+          sim.invalidations[0] + sim.invalidations[1] + sim.invalidations[2] ==
+              invals);
+    for (unsigned s = 0; s < ASI_DIRECT_STREAM_COUNT; s++)
+        CHECK(memcmp(snapshot[s], sim.root[s], sizeof(snapshot[s])) == 0);
+    CHECK(live_allocations() == live);
+    CHECK(sim.violations == 0);
+}
+
+/* C14: the new firmware never answers SET_SHMEM. The restart stops at
+ * INIT_COMPLETE with the session down, every new buffer still mapped, and
+ * a D0 afterwards sends nothing. */
+static void run_cold_restart_fails(void)
+{
+    static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 0};
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
+    uint64_t *roots[ASI_DIRECT_STREAM_COUNT];
+    unsigned before;
+
+    start_for_5d(&sc);
+    serve(100000);
+    memset(&gate, 0, sizeof(gate));
+    gate.arm = ASI_DIRECT_GATE_ARM_H;
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_direct_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
+                                        FB_W, FB_H, FB_STRIDE) == 0);
+    sim_cold_boot(1);
+    sim.sc.init_complete = 0;
+    sim_roots(roots);
+    CHECK(asi_direct_session_restart_cold(&session, roots) ==
+          ASI_DIRECT_SESSION_ERR_DCPEP);
+    CHECK(session.step == ASI_DIRECT_STEP_INIT_COMPLETE && !session.started &&
+          session.restarts_cold == 1);
+    CHECK(range_mapped_ram(0, sim.shmem_dva, ASI_DIRECT_SESSION_SHMEM_SIZE));
+    CHECK(range_mapped_ram(0, sim.afk_dva, sim.afk_bufsz));
+    CHECK(asi_direct_owner_cold_restarted(&owner, &session, NULL) ==
+          ASI_DIRECT_SESSION_ERR_STATE);
+    before = sim.word_count;
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 1) != 0);
+    CHECK(sim.word_count == before);
+    /* C15: not again on top of a failed one. */
+    CHECK(asi_direct_session_restart_cold(&session, roots) ==
+          ASI_DIRECT_SESSION_ERR_STATE);
+    check_iboot_untouched();
+    CHECK(sim.violations == 0 && session.cpu_writes_refused == 0);
+}
+
+/* C13: hibernation with an external flip in flight. Its completion died with
+ * the old firmware: ABANDONED, its surface retired, the current one shown
+ * again on D0, and flips numbered by the new firmware go through. */
+/* C19/C20: what the old firmware left behind. A D451 buffer it still held is
+ * unmapped from both streams and its pages go back; a swap a late A406 left
+ * started, or a call still owed, belongs to the old firmware and the new one
+ * never sees an A408 for it. */
+static unsigned buffers_used(void)
+{
+    unsigned n = 0;
+
+    for (unsigned i = 0; i < ASI_DIRECT_SESSION_MAX_BUFFERS; i++)
+        n += session.buffers[i].used != 0;
+    return n;
+}
+
+static void run_cold_restart_leftovers(void)
+{
+    static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 0};
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
+    uint64_t *roots[ASI_DIRECT_STREAM_COUNT];
+    uint64_t held = 0, pa = 0;
+    unsigned live = 0, reused = 0;
+
+    for (unsigned pass = 0; pass < 2u; pass++) {
+        sim_storm_drop = pass == 0 ? 2u : 0u;
+        start_for_5d(&sc);
+        sim_storm_drop = 0;
+        serve(100000);
+        memset(&gate, 0, sizeof(gate));
+        CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+        CHECK(asi_direct_owner_attach_surface(&owner, &session, &gate,
+                  SHADOW_PA, FB_W, FB_H, FB_STRIDE) == 0 &&
+              owner.attach.completed);
+        if (pass == 0) {
+            held = sim.d451_dva;
+            CHECK(buffers_used() == 1 &&
+                  translate(ASI_DIRECT_STREAM_DCP, held, &pa) == 0 &&
+                  translate(ASI_DIRECT_STREAM_PIODMA, held, &pa) == 0);
+        }
+        sim_late_a406_us = 700000;
+        CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 249) ==
+              ASI_DIRECT_SESSION_ERR_SWAP);
+        CHECK(session.owed.active && session.dcpep.channel_dirty);
+        if (pass == 0) {
+            /* The late reply lands: the swap stays open in the old firmware. */
+            serve(800000);
+            CHECK(!session.owed.active && session.open_swap_id != 0);
+        }
+        live = live_allocations();
+        reused = session.late_swaps_reused;
+
+        sim_cold_boot(0);
+        sim_roots(roots);
+        CHECK(asi_direct_session_restart_cold(&session, roots) ==
+              ASI_DIRECT_SESSION_OK);
+        check_full_start_again(pass == 0 ? "leftover buffer, open swap"
+                                         : "call owed");
+        CHECK(session.open_swap_id == 0 && !session.owed.active &&
+              !session.dcpep.channel_dirty && buffers_used() == 0);
+        if (pass == 0) {
+            CHECK(translate(ASI_DIRECT_STREAM_DCP, held, &pa) != 0 &&
+                  translate(ASI_DIRECT_STREAM_PIODMA, held, &pa) != 0);
+            CHECK(live_allocations() < live);
+        } else {
+            CHECK(live_allocations() == live);
+        }
+        CHECK(asi_direct_owner_cold_restarted(&owner, &session, NULL) == 1);
+        CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 1) == 0 &&
+              sim.last_present_nits == owner.saved_nits);
+        serve(800000);
+        CHECK(session.late_replies == (pass == 0 ? 1u : 0u) &&
+              session.late_swaps_reused == reused);
+        CHECK(asi_direct_owner_set_brightness(&owner, &session, &gate, 120) == 0 &&
+              sim.last_present_nits == 120);
+        CHECK(sim.violations == 0 && !session.crashed &&
+              !session.dart_stopped);
+    }
+    printf("cold restart drops what the old firmware held: passed\n");
+}
+
+static void run_cold_restart_external(void)
+{
+    static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 16000};
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
+    static struct asi_direct_external b;
+    struct apple_display_present_completion e;
+    uint64_t *roots[ASI_DIRECT_STREAM_COUNT];
+    uint64_t a = 0, c = 0, dva = 0;
+    uint32_t id1 = 0, id2 = 0, id3 = 0, retired = 9;
+
+    start_for_5d(&sc);
+    serve(100000);
+    memset(&gate, 0, sizeof(gate));
+    memset(ext_expected, 0, sizeof(ext_expected));
+    gate.arm = ASI_DIRECT_GATE_ARM_H;
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_direct_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
+                                        FB_W, FB_H, FB_STRIDE) == 0);
+    asi_direct_external_init(&b);
+    CHECK(asi_direct_external_acquire(&b, &session, &owner) == 0);
+    for (unsigned k = 0; k < 2u; k++) {
+        ext_expected[k].bytes = page_alloc((size_t)EXT_PAGES * PAGE);
+        ext_expected[k].seed = 0xc5000000u + k;
+        for (uint32_t n = 0; n < EXT_PAGES; n++) {
+            uint64_t pa = UINT64_C(0x10c00000000) + (uint64_t)k * 0x10000000u +
+                (uint64_t)(EXT_PAGES - n) * PAGE * 2u;
+            uint32_t *words = (uint32_t *)(void *)(ext_expected[k].bytes +
+                                                  (size_t)n * PAGE);
+            ext_expected[k].pages[n] = pa;
+            map_page(pa, (uint8_t *)(void *)words);
+            for (uint32_t w = 0; w < PAGE / 4u; w++)
+                words[w] = ext_word(ext_expected[k].seed, n, w);
+        }
+    }
+    CHECK(asi_direct_external_map(&b, ext_expected[0].pages, EXT_PAGES,
+              FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888, &a, &dva) == 0);
+    ext_expected[0].dva = dva;
+    CHECK(asi_direct_external_map(&b, ext_expected[1].pages, EXT_PAGES,
+              FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888, &c, &dva) == 0);
+    ext_expected[1].dva = dva;
+    CHECK(external_submit(&b, a, owner.saved_nits, &id1) == 0 && id1 != 0);
+    serve(20000);
+    CHECK(asi_direct_external_event(&b, &e) && e.swap_id == id1 && b.current == a);
+    CHECK(external_submit(&b, c, owner.saved_nits, &id2) == 0 && b.pending);
+
+    sim_cold_boot(1); /* the D590 for id2 never comes */
+    sim_roots(roots);
+    CHECK(asi_direct_session_restart_cold(&session, roots) ==
+          ASI_DIRECT_SESSION_OK);
+    CHECK(asi_direct_owner_cold_restarted(&owner, &session, NULL) == 1);
+    CHECK(asi_direct_external_cold_restarted(&b) == ASI_DIRECT_SESSION_OK);
+    CHECK(!b.pending && !b.closed && b.current == a);
+    CHECK(asi_direct_external_event(&b, &e) && e.swap_id == id2 &&
+          e.status == APPLE_DISPLAY_PRESENT_ABANDONED);
+    CHECK(asi_direct_external_retired(&b, c, &retired) == 0 && retired);
+    CHECK(asi_direct_external_retired(&b, a, &retired) == 0 && !retired);
+    CHECK(asi_direct_external_panel_power(&b, &owner, &gate, 1) == 0);
+    CHECK(owner.panel_on && sim.last_present_nits == owner.saved_nits);
+    /* The new firmware's ids start below id2. */
+    CHECK(external_submit(&b, c, owner.saved_nits, &id3) == 0 && id3 != 0 &&
+          id3 < id2);
+    serve(20000);
+    CHECK(asi_direct_external_event(&b, &e) && e.swap_id == id3 &&
+          e.status == APPLE_DISPLAY_PRESENT_COMPLETED && b.current == c);
+    CHECK(asi_direct_external_retired(&b, a, &retired) == 0 && retired);
+    check_iboot_untouched();
+    if (sim.violations != 0)
+        fprintf(stderr, "cold-restart-external: %s\n", sim.first_violation);
+    CHECK(sim.violations == 0 && !session.dart_stopped);
+
+    for (unsigned k = 0; k < 2u; k++) {
+        for (uint32_t n = 0; n < EXT_PAGES; n++)
+            unmap_page(ext_expected[k].pages[n]);
+        free(ext_expected[k].bytes);
+    }
+    memset(ext_expected, 0, sizeof(ext_expected));
+}
+
+/* The panel is off, the machine was hibernated and the new firmware runs:
+ * the surface that was on screen must be releasable without a swap, or its
+ * pages stay mapped until the panel comes on. */
+static void run_release_dark(void)
+{
+    static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 16000};
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
+    static struct asi_direct_external b;
+    struct apple_display_present_completion e;
+    uint64_t *roots[ASI_DIRECT_STREAM_COUNT];
+    uint64_t a = 0, c = 0, dva = 0, generation;
+    uint32_t id = 0, retired = 9, live;
+
+    start_for_5d(&sc);
+    serve(100000);
+    memset(&gate, 0, sizeof(gate));
+    memset(ext_expected, 0, sizeof(ext_expected));
+    gate.arm = ASI_DIRECT_GATE_ARM_H;
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_direct_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
+                                        FB_W, FB_H, FB_STRIDE) == 0);
+    asi_direct_external_init(&b);
+    CHECK(asi_direct_external_release_dark(NULL, &owner) ==
+          ASI_DIRECT_SESSION_ERR_ARGUMENT);
+    CHECK(asi_direct_external_release_dark(&b, NULL) ==
+          ASI_DIRECT_SESSION_ERR_ARGUMENT);
+    CHECK(asi_direct_external_release_dark(&b, &owner) ==
+          ASI_DIRECT_SESSION_ERR_STATE); /* no lease */
+    CHECK(asi_direct_external_acquire(&b, &session, &owner) == 0);
+    for (unsigned k = 0; k < 2u; k++) {
+        ext_expected[k].bytes = page_alloc((size_t)EXT_PAGES * PAGE);
+        ext_expected[k].seed = 0xd5000000u + k;
+        for (uint32_t n = 0; n < EXT_PAGES; n++) {
+            uint64_t pa = UINT64_C(0x10c00000000) + (uint64_t)k * 0x10000000u +
+                (uint64_t)(EXT_PAGES - n) * PAGE * 2u;
+            uint32_t *words = (uint32_t *)(void *)(ext_expected[k].bytes +
+                                                  (size_t)n * PAGE);
+            ext_expected[k].pages[n] = pa;
+            map_page(pa, (uint8_t *)(void *)words);
+            for (uint32_t w = 0; w < PAGE / 4u; w++)
+                words[w] = ext_word(ext_expected[k].seed, n, w);
+        }
+    }
+    CHECK(asi_direct_external_map(&b, ext_expected[0].pages, EXT_PAGES,
+              FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888, &a, &dva) == 0);
+    ext_expected[0].dva = dva;
+    CHECK(asi_direct_external_map(&b, ext_expected[1].pages, EXT_PAGES,
+              FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888, &c, &dva) == 0);
+    ext_expected[1].dva = dva;
+    /* Nothing of ours is on screen yet: nothing to release, panel on. */
+    CHECK(asi_direct_external_release_dark(&b, &owner) ==
+          ASI_DIRECT_SESSION_ERR_BUSY);
+    CHECK(external_submit(&b, a, owner.saved_nits, &id) == 0 && id != 0);
+    serve(20000);
+    CHECK(asi_direct_external_event(&b, &e) && b.current == a);
+
+    CHECK(owner.panel_on && asi_direct_external_release_dark(&b, &owner) ==
+          ASI_DIRECT_SESSION_ERR_BUSY);
+    CHECK(asi_direct_external_panel_power(&b, &owner, &gate, 0) == 0);
+    CHECK(!owner.panel_on && b.current == a);
+    /* The same firmware still runs: a blank does not prove the slot idle. */
+    live = session.live_slots;
+    CHECK(live != 0 && asi_direct_external_release_dark(&b, &owner) ==
+          ASI_DIRECT_SESSION_ERR_BUSY);
+    CHECK(b.current == a && session.live_slots == live);
+    CHECK(asi_direct_external_retired(&b, a, &retired) == 0 && !retired);
+
+    sim_s2r_suspend();
+    CHECK(asi_direct_external_release_dark(&b, &owner) ==
+          ASI_DIRECT_SESSION_ERR_STATE);
+
+    sim_cold_boot(1);
+    sim_roots(roots);
+    CHECK(asi_direct_session_restart_cold(&session, roots) ==
+          ASI_DIRECT_SESSION_OK);
+    (void)asi_direct_owner_cold_restarted(&owner, &session, NULL);
+    CHECK(asi_direct_external_cold_restarted(&b) == ASI_DIRECT_SESSION_OK);
+    CHECK(!owner.panel_on && b.current == a);
+    CHECK(asi_direct_external_retired(&b, a, &retired) == 0 && !retired);
+    CHECK(asi_direct_external_unmap(&b, a) != 0);
+    generation = b.generation;
+    CHECK(asi_direct_external_release_dark(&b, &owner) == ASI_DIRECT_SESSION_OK);
+    CHECK(b.current == 0 && b.generation == generation + 1u);
+    CHECK(asi_direct_external_release_dark(&b, &owner) == ASI_DIRECT_SESSION_OK);
+    CHECK(b.generation == generation + 1u); /* once is enough */
+    CHECK(asi_direct_external_retired(&b, a, &retired) == 0 && retired);
+    CHECK(asi_direct_external_unmap(&b, a) == 0);
+    /* The pages go back to Windows here; the firmware must never read them. */
+    for (uint32_t n = 0; n < EXT_PAGES; n++)
+        unmap_page(ext_expected[0].pages[n]);
+    free(ext_expected[0].bytes);
+    memset(&ext_expected[0], 0, sizeof(ext_expected[0]));
+
+    CHECK(asi_direct_external_panel_power(&b, &owner, &gate, 1) == 0);
+    CHECK(owner.panel_on && sim.last_present_nits == owner.saved_nits);
+    CHECK(external_submit(&b, c, owner.saved_nits, &id) == 0 && id != 0);
+    serve(20000);
+    CHECK(asi_direct_external_event(&b, &e) && e.swap_id == id &&
+          e.status == APPLE_DISPLAY_PRESENT_COMPLETED && b.current == c);
+    check_iboot_untouched();
+    if (sim.violations != 0)
+        fprintf(stderr, "release-dark: %s\n", sim.first_violation);
+    CHECK(sim.violations == 0 && !session.dart_stopped);
+
+    for (uint32_t n = 0; n < EXT_PAGES; n++)
+        unmap_page(ext_expected[1].pages[n]);
+    free(ext_expected[1].bytes);
+    memset(ext_expected, 0, sizeof(ext_expected));
+    printf("surface released while the panel is dark: passed\n");
+}
+
+static unsigned dark_up_range_calls, dark_up_words;
+static int dark_flush_fail;
+
+static int op_dark_up(void *o)
+{
+    (void)o;
+    s2r_ups++;
+    dark_up_range_calls = sim.range_calls;
+    dark_up_words = sim.word_count;
+    return 0;
+}
+
+static int op_dark_flush_fails(void *o, uint32_t sid, uint64_t first,
+                               uint64_t last)
+{
+    (void)o; (void)sid; (void)first; (void)last;
+    dark_flush_fail++;
+    return ASI_DIRECT_INVALIDATE_TIMEOUT;
+}
+
+/* A surface Windows frees while the display domains are off goes back at once.
+ * The TLB command waits for the power, and runs before the firmware does. */
+static void run_unmap_dark(void)
+{
+    static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 16000};
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
+    static struct asi_direct_external b;
+    struct apple_display_present_completion e;
+    int (*range)(void *, uint32_t, uint64_t, uint64_t);
+    uint64_t *roots[ASI_DIRECT_STREAM_COUNT];
+    uint64_t t[2] = {0, 0}, extra = 0, dva = 0;
+    uint32_t id = 0, retired = 9, slot, calls, words;
+
+    start_for_5d(&sc);
+    serve(100000);
+    memset(&gate, 0, sizeof(gate));
+    memset(ext_expected, 0, sizeof(ext_expected));
+    gate.arm = ASI_DIRECT_GATE_ARM_H;
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_direct_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
+                                        FB_W, FB_H, FB_STRIDE) == 0);
+    asi_direct_external_init(&b);
+    CHECK(asi_direct_external_acquire(&b, &session, &owner) == 0);
+    for (unsigned k = 0; k < 2u; k++) {
+        ext_expected[k].bytes = page_alloc((size_t)EXT_PAGES * PAGE);
+        ext_expected[k].seed = 0xd6000000u + k;
+        for (uint32_t n = 0; n < EXT_PAGES; n++) {
+            uint64_t pa = UINT64_C(0x10c00000000) + (uint64_t)k * 0x10000000u +
+                (uint64_t)(EXT_PAGES - n) * PAGE * 2u;
+            uint32_t *w32 = (uint32_t *)(void *)(ext_expected[k].bytes +
+                                                (size_t)n * PAGE);
+            ext_expected[k].pages[n] = pa;
+            map_page(pa, (uint8_t *)(void *)w32);
+            for (uint32_t w = 0; w < PAGE / 4u; w++)
+                w32[w] = ext_word(ext_expected[k].seed, n, w);
+        }
+        CHECK(asi_direct_external_map(&b, ext_expected[k].pages, EXT_PAGES,
+                  FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888, &t[k],
+                  &dva) == 0);
+        ext_expected[k].dva = dva;
+    }
+    for (unsigned k = 0; k < 2u; k++) {
+        CHECK(external_submit(&b, t[k], owner.saved_nits, &id) == 0 && id != 0);
+        serve(20000);
+        CHECK(asi_direct_external_event(&b, &e) && b.current == t[k]);
+    }
+    CHECK(asi_direct_external_retired(&b, t[0], &retired) == 0 && retired);
+    CHECK(asi_direct_external_panel_power(&b, &owner, &gate, 0) == 0);
+    sim_s2r_suspend();
+
+    /* Off: no register, no word; the surface on screen stays. */
+    calls = sim.range_calls;
+    words = sim.word_count;
+    slot = (uint32_t)((ext_expected[0].dva - session.board->arena_base) >> 25);
+    CHECK(asi_direct_external_unmap(&b, t[1]) != 0 && b.current == t[1]);
+    CHECK(asi_direct_external_unmap(&b, t[0]) == 0);
+    CHECK(session.dark_slots == UINT32_C(1) << slot &&
+          session.dark_unmaps != 0 && session.dark_flushes == 0);
+    CHECK(sim.range_calls == calls && sim.word_count == words);
+    CHECK(asi_direct_external_retired(&b, t[0], &retired) != 0); /* gone */
+    /* The slot can't be used again before the flush. */
+    CHECK(asi_direct_external_map(&b, ext_expected[0].pages, EXT_PAGES,
+              FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888, &extra,
+              &dva) != 0);
+    for (uint32_t n = 0; n < EXT_PAGES; n++)
+        unmap_page(ext_expected[0].pages[n]);
+
+    /* A flush that fails stops the resume before the firmware, and is owed. */
+    session.ops.s2r_power_up = op_dark_up;
+    range = session.ops.invalidate_range;
+    session.ops.invalidate_range = op_dark_flush_fails;
+    CHECK(asi_direct_session_s2r_resume(&session) ==
+          ASI_DIRECT_SESSION_ERR_DART);
+    CHECK(dark_flush_fail == 1 && sim.word_count == dark_up_words &&
+          session.s2r_state == ASI_DIRECT_S2R_FAULTED &&
+          session.dark_slots == UINT32_C(1) << slot && !session.dart_stopped);
+    session.ops.invalidate_range = range;
+
+    /* The next resume runs it. The simulated firmware has no warm start, so
+     * the resume itself ends there. */
+    (void)asi_direct_session_s2r_resume(&session);
+    CHECK(sim.range_calls == dark_up_range_calls + 1u &&
+          session.dark_slots == 0 && session.dark_flushes == 1u);
+
+    /* A cold restart flushes every window itself. */
+    session.dark_slots = UINT32_C(1) << slot;
+    sim_cold_boot(1);
+    sim_roots(roots);
+    CHECK(asi_direct_session_restart_cold(&session, roots) ==
+          ASI_DIRECT_SESSION_OK);
+    CHECK(session.dark_slots == 0 && session.dark_flushes == 1u);
+    CHECK(sim.violations == 0 && !session.dart_stopped);
+
+    for (unsigned k = 0; k < 2u; k++) {
+        for (uint32_t n = 0; k != 0 && n < EXT_PAGES; n++)
+            unmap_page(ext_expected[k].pages[n]);
+        free(ext_expected[k].bytes);
+    }
+    memset(ext_expected, 0, sizeof(ext_expected));
+    printf("surface freed while the display domains are off: passed\n");
+}
+
 struct t8020_mmio_mock {
     uint32_t stream_select;
     uint32_t stream_command;
@@ -5081,9 +5923,17 @@ int main(int argc, char **argv)
     for (unsigned fault = 0; fault < 9u; fault++)
         run_external_scanout(dir, fault);
     run_external_brightness_and_sleep();
+    run_resume_power();
+    run_cold_restart(dir);
+    run_cold_restart_refused();
+    run_cold_restart_fails();
+    run_cold_restart_external();
+    run_release_dark();
+    run_unmap_dark();
+    run_cold_restart_leftovers();
     run_j313_t8020_contract();
     run_scaled_external_scanout();
-    sim_reset(&linux_0x40);
+    sim_free();
     puts("J813 DCP session: simulated-DCP replay (RTKit WAKE, AFK rings at "
          "0x40/0x80, remote allocator, SET_SHMEM, A401..A412, DART buffers) "
          "passed");

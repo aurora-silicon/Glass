@@ -13,6 +13,7 @@
 typedef struct _APPLE_TYPEC_PORT_STATE {
     BOOLEAN         Present;
     BOOLEAN         ProxyUsb4Only; /* Aura owns USB2PHY/DWC3/PIPE; driver touches ACIOPHY core + HPM only */
+    BOOLEAN         FixedHdmi;     /* Fixed 4-lane DP-to-HDMI port (atc-phyN port-type=6, no HPM/USB2/PIPE) */
     uint32_t        PortIndex;
     uint8_t         SpmiBus;      /* 0 = nub-spmi-a0, 1 = nub-spmi-a1 (J516c Port 2) */
     uint8_t         HpmUsid;
@@ -50,6 +51,17 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     uint32_t        ModeRetryCooldown;
     uint32_t        LastFailedDesiredMode;
 
+    /* Proxy-port USB2 UFP role enforcement (Aura owns DWC3 device gadget) */
+    uint32_t        ProxyPlugSettleTicks;
+    uint32_t        ProxyUfpSwapAttempts;
+    uint32_t        ProxyUfpSwapCooldown;
+    uint32_t        ProxyUnplugStreakTicks;
+    uint32_t        ProxyGaidWaitTicks;
+    uint32_t        ProxyGaidWakeRetries;
+    BOOLEAN         ProxyGaidAttempted;
+    BOOLEAN         ProxyGaidNeedsWake;
+    uint8_t         ProxyUsb2State;
+
     /* DisplayPort Alt Mode state */
     BOOLEAN         DpAuxOn;
     BOOLEAN         DpXbarRouted;
@@ -60,6 +72,36 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     uint32_t        DpRegPclkStatus;
     uint32_t        DpRegAuxPwr;
     uint32_t        DpRegAuxCtrl;
+    uint32_t        DpConnGen;
+    BOOLEAN         DpHpdValid;
+    BOOLEAN         DpHpdLevel;
+
+    /* Fixed built-in HDMI (dp2hdmi / atc-phyN port-type=6) state */
+    BOOLEAN                   HdmiPowerRequested;
+    BOOLEAN                   Hdmi5vWasOn;
+    BOOLEAN                   HdmiInitialSettleDone;
+    BOOLEAN                   HdmiHpdActiveHigh;
+    uint32_t                  HdmiHpdPin;
+    volatile uint8_t         *HdmiHpdGpio;
+    ULONG                     HdmiHpdGpioLen;
+    uint32_t                  HdmiLastGpioCfg;
+    uint32_t                  HdmiPmgrCount;
+    uint32_t                  HdmiPmgrPageCount;
+    uint64_t                  HdmiPmgrPagePas[8];
+    volatile uint8_t         *HdmiPmgrPages[8];
+    uint8_t                   HdmiPmgrEntryPage[8];
+    uint16_t                  HdmiPmgrEntryOff[8];
+    uint32_t                  AdtAxiTunableCount;
+    AURA_USBC_TUNABLE_TRIPLE *AdtAxiTunables;
+    uint32_t                  AdtCmnTunableCount;
+    AURA_USBC_TUNABLE_TRIPLE *AdtCmnTunables;
+
+    /* T6050 combo-PHY runtime state */
+    BOOLEAN         T6050Usb2Active;
+    BOOLEAN         T6050Usb3Prepared;
+    BOOLEAN         T6050CioPrepared;
+    BOOLEAN         T6050FwRunning;
+    uint8_t        *T6050FwDataSaved;
 
     APPLE_TYPEC_PORT_STATUS Snapshot;
 } APPLE_TYPEC_PORT_STATE, *PAPPLE_TYPEC_PORT_STATE;
@@ -92,7 +134,9 @@ typedef struct _APPLE_TYPEC_SOC_PROFILE {
     BOOLEAN     WakeAndRcalAllModes;
     BOOLEAN     HasLioaAperture;     /* TRUE: 7 mem/port, FALSE: 6 mem/port */
     uint32_t    Usb2HostVbusForce;   /* USB2PHY_SIG bits 0-3 to force in host mode */
+    uint32_t    Usb2HostSigMask;     /* USB2PHY_SIG host bits (0 => USB2PHY_SIG_HOST (7<<12); T8132 => (7<<4)) */
     BOOLEAN     PowerOffUsb2WhenIdle; /* TRUE: isolate/reset USB2PHY on OFF and cycle on attach */
+    BOOLEAN     IsT6050ComboPhy;      /* TRUE: T6050 combo-PHY backend (AppleTypeCT6050Phy.h) */
     /* DisplayPort Alt Mode PHY + crossbar configuration */
     BOOLEAN                 SupportsDpAltMode;
     APPLE_TYPEC_DPXBAR_KIND DpXbarKind;
@@ -101,6 +145,10 @@ typedef struct _APPLE_TYPEC_SOC_PROFILE {
     /* Per-port Ace3 HPM SPMI bus and USID mapping */
     uint8_t     HpmBus[APPLE_TYPEC_MAX_PORTS];
     uint8_t     HpmUsid[APPLE_TYPEC_MAX_PORTS];
+    /* Power-only MagSafe 3 HPM (hpm5, port-type 0x11), discovered from live ADT */
+    BOOLEAN     HasMagSafeHpm;
+    uint8_t     MagSafeHpmBus;
+    uint8_t     MagSafeHpmUsid;
 } APPLE_TYPEC_SOC_PROFILE, *PAPPLE_TYPEC_SOC_PROFILE;
 
 typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
@@ -112,18 +160,24 @@ typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     WDFTIMER        PollTimer;
     WDFWORKITEM     PollWorkItem;
     BOOLEAN         Stopping;
+    PVOID           DisplayStateHandle;
+    volatile LONG   DisplayOff;
+    BOOLEAN         HibernateExit; /* last D0Exit was for S4: hardware is cold on the next D0Entry */
 
     /* Shared MMIO windows from ACPI (\_SB.TYPC) */
     volatile uint8_t *SpmiBase[2];   /* [0]=nub-spmi-a0, [1]=nub-spmi-a1 (dual-bus SoCs) */
     ULONG             SpmiLen[2];
+    PHYSICAL_ADDRESS  PmgrNubPa;
     volatile uint8_t *PmgrNubBase;
     ULONG             PmgrNubLen;
+    PHYSICAL_ADDRESS  PmgrAtcPa;
     volatile uint8_t *PmgrAtcBase;
     ULONG             PmgrAtcLen;
     uint8_t          *HandoffBase;   /* 0x10000 reserved memory ('AUCT') */
     ULONG             HandoffLen;
 
     BOOLEAN         HandoffValid;
+    BOOLEAN         AuraUsbProxyCtlSupported;
     APPLE_TYPEC_SOC_PROFILE        RuntimeProfile;
     const APPLE_TYPEC_SOC_PROFILE *Profile;
     uint32_t        ChipId;
@@ -132,7 +186,9 @@ typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     uint32_t        ProxyUsb4PortMask;
     uint32_t        HandoffSections;
 
-    APPLE_TYPEC_PORT_STATE Ports[APPLE_TYPEC_MAX_PORTS];
+    APPLE_TYPEC_PORT_STATE     Ports[APPLE_TYPEC_MAX_PORTS];
+    APPLE_TYPEC_PORT_STATE     MagSafePort;
+    APPLE_TYPEC_MAGSAFE_STATUS MagSafeStatus;
 
     volatile LONG   InterruptCount;
     uint32_t        PollTicks;

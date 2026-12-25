@@ -687,12 +687,10 @@ static NTSTATUS T6031ResetAndStage1(_Inout_ PNTASI_ISP_DEVICE Device)
                                   ? g_T6030SubDomains
                                   : g_T6031SubDomains;
     const CHAR *socTag = Device->Backend ? Device->Backend->Name : "T6031";
-    for (ULONG i = 0; i < RTL_NUMBER_OF(g_T6031SubDomains); ++i) {
-        st = AppleIspDirectPmgrSet(socTag, s->PmgrSub, subDomains[i], NTASI_ISP_PMGR_PS_ACTIVE);
-        if (!NT_SUCCESS(st))
-            return st;
-    }
-    s->PmgrSubUp = TRUE;
+    st = AppleIspDirectSubDomainsUp(Device, socTag, s->PmgrSub, subDomains,
+                                    RTL_NUMBER_OF(g_T6031SubDomains));
+    if (!NT_SUCCESS(st))
+        return st;
     AppleIspAdvancePhase(Device, NtasiIspPhasePowerDomainsUp);
 
     /* Re-apply DAPF after sub-domains come up */
@@ -1245,7 +1243,7 @@ static VOID AppleIspT6031Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
 
     if (Device->Telemetry.Phase >= (ULONG)NtasiIspPhaseCommandChannelLive &&
         Device->Telemetry.CommandTimeouts == 0u &&
-        Device->CommandBlock && s->Gpio) {
+        Device->CommandBlock && s->Gpio && s->PmgrSubUp) {
         size_t len = ntasi_isp_cmd_stop(Device->CommandBlock, (size_t)Device->Layout.cmd_space, 0u);
         if (len)
             (VOID)AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
@@ -1265,29 +1263,30 @@ static VOID AppleIspT6031Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
         (VOID)AppleIspDirectPollGpio("T6031", s->Gpio, 0u, NTASI_ISP_FW_MAGIC_ALIVE, 500u);
     }
 
-    if (s->Mbox)
+    /*
+     * The mailbox, GPIO and coprocessor sit in the sub-domains.  Bring-up can
+     * stop before it raised them, and then there is no firmware to quiet.
+     */
+    if (s->PmgrSubUp) {
         AppleIspWr32(s->Mbox, T6031_MBOX_IRQ_ENABLE, 0u);
-    if (s->Gpio)
         AppleIspWr32(s->Gpio, 4u, NTASI_ISP_FW_MARKER_IRQ_TEARDOWN);
+    }
 
-    if (s->CoprocStarted && s->Coproc) {
+    if (s->CoprocStarted && s->PmgrSubUp) {
         for (ULONG i = 0; i < 200u; ++i) {
             if ((AppleIspRd32(s->Coproc, T6031_COPROC_STATUS) & T6031_COPROC_IN_WFI) != 0u)
                 break;
             AppleIspDelayMs(1);
         }
-        s->CoprocStarted = FALSE;
     }
+    s->CoprocStarted = FALSE;
 
-    if (s->PmgrSubUp && s->PmgrSub) {
-        const ULONG *subDomains = (Device->Backend && Device->Backend->ChipId == 0x6030u)
-                                      ? g_T6030SubDomains
-                                      : g_T6031SubDomains;
-        const CHAR *socTag = Device->Backend ? Device->Backend->Name : "T6031";
-        for (ULONG i = RTL_NUMBER_OF(g_T6031SubDomains); i > 0u; --i)
-            (VOID)AppleIspDirectPmgrSet(socTag, s->PmgrSub, subDomains[i - 1u], NTASI_ISP_PMGR_PS_PWRGATE);
-        s->PmgrSubUp = FALSE;
-    }
+    const ULONG *subDomains = (Device->Backend && Device->Backend->ChipId == 0x6030u)
+                                  ? g_T6030SubDomains
+                                  : g_T6031SubDomains;
+    const CHAR *socTag = Device->Backend ? Device->Backend->Name : "T6031";
+    AppleIspDirectSubDomainsDown(Device, socTag, s->PmgrSub, subDomains,
+                                 RTL_NUMBER_OF(g_T6031SubDomains));
 
     AppleIspDirectStreamRelease(Device);
     for (ULONG i = 0; i < Device->SharedSurfaceCount; ++i) {
@@ -1324,7 +1323,6 @@ static VOID AppleIspT6031Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
 const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6030 = {
     .Name                    = "T6030",
     .ChipId                  = 0x6030u,
-    .AdtMapBytes             = APPLE_ADT_MAP_BYTES_LARGE,
     .DefaultPlatformId       = NTASI_ISP_T6031_PLATFORM_ID,
     .FwIovaMask              = ~0ULL,
     .CoprocStatusOff         = T6031_COPROC_STATUS,
@@ -1339,7 +1337,6 @@ const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6030 = {
     .CapMetaStride           = 0u,
     .HasCapMeta              = FALSE,
     .DeferFramesUntilStart   = FALSE,
-    .RequirePmgrSubUpForMbox = TRUE,
     .Detect                  = AppleIspT6030Detect,
     .MapResources            = AppleIspT6031MapResources,
     .UnmapResources          = AppleIspT6031UnmapResources,
@@ -1357,7 +1354,6 @@ const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6030 = {
 const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6031 = {
     .Name                    = "T6031",
     .ChipId                  = 0x6031u,
-    .AdtMapBytes             = APPLE_ADT_MAP_BYTES_LARGE,
     .DefaultPlatformId       = NTASI_ISP_T6031_PLATFORM_ID,
     .FwIovaMask              = ~0ULL,
     .CoprocStatusOff         = T6031_COPROC_STATUS,
@@ -1372,7 +1368,6 @@ const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6031 = {
     .CapMetaStride           = 0u,
     .HasCapMeta              = FALSE,
     .DeferFramesUntilStart   = FALSE,
-    .RequirePmgrSubUpForMbox = TRUE,
     .Detect                  = AppleIspT6031Detect,
     .MapResources            = AppleIspT6031MapResources,
     .UnmapResources          = AppleIspT6031UnmapResources,

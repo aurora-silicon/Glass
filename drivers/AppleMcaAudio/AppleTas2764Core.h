@@ -215,9 +215,30 @@ struct ntasi_tas2764_amp_desc {
 };
 
 #define NTASI_TAS2764_J414S_AMP_COUNT 6u
+#define NTASI_TAS2764_J713_AMP_COUNT  4u
+#define NTASI_TAS2764_J715_AMP_COUNT  6u
+#define NTASI_TAS2764_J604_AMP_COUNT  6u
+#define NTASI_TAS2764_J614_J616_AMP_COUNT 6u
+#define NTASI_TAS2764_J773_AMP_COUNT  1u
 
 extern const struct ntasi_tas2764_amp_desc
     ntasi_tas2764_j414s_amps[NTASI_TAS2764_J414S_AMP_COUNT];
+extern const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j713_amps[NTASI_TAS2764_J713_AMP_COUNT];
+extern const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j715_amps[NTASI_TAS2764_J715_AMP_COUNT];
+extern const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j604_amps[NTASI_TAS2764_J604_AMP_COUNT];
+extern const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j614_j616_amps[NTASI_TAS2764_J614_J616_AMP_COUNT];
+extern const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j773_amps[NTASI_TAS2764_J773_AMP_COUNT];
+
+/* Lookup verified TAS2764/SN012776 amp table by lowercase board codename
+ * ("j414s", "j713", "j715", "j604", "j614s", "j616s", "j614c", "j616c",
+ * "j773g", "j773s"). Returns NULL for unknown boards. */
+const struct ntasi_tas2764_amp_desc *
+ntasi_tas2764_amps_for_board(const char *board, size_t *count_out);
 
 /* -- write-script representation ---------------------------------------- */
 

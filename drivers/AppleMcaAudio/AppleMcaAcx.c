@@ -288,6 +288,7 @@ static NTSTATUS AppleMcaEvtStreamRun(ACXSTREAM Stream)
     if (ctx == NULL || ctx->Adapter == NULL)
         return STATUS_INVALID_DEVICE_STATE;
 
+    AppleMcaWakeCaptureTimer(ctx->Adapter);
     status = AppleMcaJackStartCapture(ctx->Adapter, ctx->SampleRate,
                                       NTASI_MCA_MIC_SAMPLE_BITS);
     if (!NT_SUCCESS(status))
@@ -662,6 +663,93 @@ static NTSTATUS AppleMcaEvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circ
 
 /* ---------------------------------------------------------- the circuit -- */
 
+typedef struct _NTASI_MCA_JACK_CONTEXT {
+    PNTASI_MCA_ADAPTER Adapter;
+    BOOLEAN            Headphones;
+} NTASI_MCA_JACK_CONTEXT, *PNTASI_MCA_JACK_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NTASI_MCA_JACK_CONTEXT, AppleMcaGetJackContext)
+
+static NTSTATUS AppleMcaEvtJackPresence(ACXJACK Jack, PBOOLEAN IsConnected)
+{
+    PNTASI_MCA_JACK_CONTEXT ctx = AppleMcaGetJackContext(Jack);
+    PNTASI_MCA_ADAPTER adapter;
+
+    if (ctx == NULL || ctx->Adapter == NULL || IsConnected == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    adapter = ctx->Adapter;
+
+    *IsConnected = (BOOLEAN)(adapter->JackReady &&
+        (ctx->Headphones ? adapter->JackTipState == NTASI_CS42L84_PLUG
+                         : adapter->JackHeadsetType == NTASI_CS42L84_HS_HEADSET));
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleMcaAcxCreateJack(PNTASI_MCA_ADAPTER Adapter, PVOID Pin,
+                               BOOLEAN Headphones, PVOID *OutJack)
+{
+    ACX_JACK_CONFIG config;
+    ACX_JACK_CALLBACKS callbacks;
+    ACXJACK jack = NULL;
+    PNTASI_MCA_JACK_CONTEXT ctx;
+    WDF_OBJECT_ATTRIBUTES attributes;
+    NTSTATUS status;
+
+    if (Adapter == NULL || Pin == NULL || OutJack == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    ACX_JACK_CALLBACKS_INIT(&callbacks);
+    callbacks.EvtAcxJackRetrievePresenceState = AppleMcaEvtJackPresence;
+    ACX_JACK_CONFIG_INIT(&config);
+    /* On J316s the headphone pin is the only safe render endpoint, so keep it
+     * enumerated across unplug while still requiring a detected tip and
+     * verified speaker shutdown before unmuting the DAC. */
+    if (Headphones && Adapter->J316s) {
+        config.Flags = AcxJackConfigNoFlags;
+    } else {
+        config.Flags = AcxJackConfigJackDetection;
+        config.Callbacks = &callbacks;
+    }
+    config.Description.ChannelMapping = Headphones
+                                            ? (SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT)
+                                            : SPEAKER_FRONT_CENTER;
+    config.Description.ConnectionType = AcxConnType3Point5mm;
+    config.Description.GeoLocation = AcxGeoLocLeft;
+    config.Description.GenLocation = AcxGenLocPrimaryBox;
+    config.Description.PortConnection = AcxPortConnJack;
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, NTASI_MCA_JACK_CONTEXT);
+    attributes.ParentObject = (ACXPIN)Pin;
+    status = AcxJackCreate((ACXPIN)Pin, &attributes, &config, &jack);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    ctx = AppleMcaGetJackContext(jack);
+    ctx->Adapter = Adapter;
+    ctx->Headphones = Headphones;
+    status = AcxPinAddJacks((ACXPIN)Pin, &jack, 1u);
+    if (NT_SUCCESS(status)) {
+        *OutJack = jack;
+    }
+    return status;
+}
+
+VOID AppleMcaAcxNotifyJackState(PNTASI_MCA_ADAPTER Adapter)
+{
+    if (Adapter == NULL) {
+        return;
+    }
+    if (!Adapter->J316s && Adapter->AcxHeadphoneJack != NULL) {
+        AcxJackChangeStateNotification((ACXJACK)Adapter->AcxHeadphoneJack);
+    }
+    if (Adapter->AcxHeadsetMicJack != NULL) {
+        AcxJackChangeStateNotification((ACXJACK)Adapter->AcxHeadsetMicJack);
+    }
+}
+
 NTSTATUS AppleMcaAcxCreateCaptureCircuit(PNTASI_MCA_ADAPTER Adapter)
 {
     WDFDEVICE device = Adapter->Device;
@@ -735,6 +823,10 @@ NTSTATUS AppleMcaAcxCreateCaptureCircuit(PNTASI_MCA_ADAPTER Adapter)
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = circuit;
     status = AcxPinCreate(circuit, &attributes, &pinConfig, &pins[1]);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = AppleMcaAcxCreateJack(Adapter, pins[1], FALSE, &Adapter->AcxHeadsetMicJack);
     if (!NT_SUCCESS(status))
         return status;
 

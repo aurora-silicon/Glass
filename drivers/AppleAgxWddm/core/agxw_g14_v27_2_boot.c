@@ -2985,7 +2985,7 @@ int agxw_g14_v27_2_boot_stage_and_publish(struct agxw_g17_boot *b, uint32_t dm,
     st32(sring, entry_off + 16u, dm);
     st16(sring, entry_off + 20u, (uint16_t)target);
     sring[entry_off + 22u] = (uint8_t)q->event_slot;
-    sring[entry_off + 23u] = q->announced ? 0u : 1u;
+    sring[entry_off + 23u] = (uint8_t)(q->announced ? 0u : 1u);
     clean_poc(b, sring + entry_off, G14V27_SUBMISSION_BYTES);
     barrier(b);
 

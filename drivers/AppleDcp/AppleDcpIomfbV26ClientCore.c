@@ -871,10 +871,33 @@ static int client_callback_v27(struct asi_dcp_h17g_client *c,
     case 3: /* rt_bandwidth */
         if (!need(c, number, in_len, 4) || (get32(in) & 1u))
             break;
-        memset(r->buf, 0, 0x14);
-        put64(r->buf, c->bw_scratch);
-        put64(r->buf + 8, c->bw_doorbell);
-        reply_commit(r, r->buf, 0x14);
+        if (out_len >= 0x2cu) {
+            /* UPPipeDCP_H13P (T6030/T6031 v27.2) expects a 0x2c-byte D003 reply
+             * where +0x14 is the u32 scratch offset inside D411[4] mapped by
+             * DCP ARM64 and +0x1c is the u32 slot size (8 bytes). Leaving
+             * either zero on PTD-dashboard chips causes A534(0) to write 0 to
+             * D411[4]+0 (PTD entry 0x000 NULL), triggering a PMP PTD abort.
+             * On separate-doorbell dashboards (4-byte PMGR scratch), keep both
+             * zero so firmware never issues an 8-byte store to a 4-byte reg. */
+            memset(r->buf, 0, 0x2cu);
+            put64(r->buf + 0x00u, c->bw_scratch);
+            put64(r->buf + 0x08u, c->bw_doorbell);
+            if (c->bw_doorbell == 0u && c->reg_count > 4u &&
+                c->regs[4].length >= 8u && c->bw_scratch >= c->regs[4].base) {
+                uint64_t delta = c->bw_scratch - c->regs[4].base;
+                if (delta <= c->regs[4].length - 8u && delta <= UINT32_MAX &&
+                    (delta & 7u) == 0u) {
+                    put32(r->buf + 0x14u, (uint32_t)delta);
+                    put32(r->buf + 0x1cu, 8u); /* scratch_size = sizeof(uint64_t) */
+                }
+            }
+            reply_commit(r, r->buf, 0x2cu);
+        } else {
+            memset(r->buf, 0, 0x14u);
+            put64(r->buf, c->bw_scratch);
+            put64(r->buf + 8, c->bw_doorbell);
+            reply_commit(r, r->buf, 0x14u);
+        }
         break;
     case 6: /* set_frame_sync_props */
         memset(r->buf, 0, 0x50);
@@ -1445,6 +1468,92 @@ const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t8142 = {
     .disp_streams = (UINT32_C(1) << 0) | (UINT32_C(1) << 16),
     .pmc_dcp = 0u,
     .no_secure_port = 1u,
+    .fe_first = 0u,
+    .has_ps_wr_dis = 1u,
+    .panel_off_only = 0u,
+};
+
+const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t6030 = {
+    .disp_cpu = 0x10000u,
+    .disp_fe = 0x258u,
+    .disp_sys = 0x1c0u,
+    .ret_ff = 0xe6cu,
+    .ret_mem = 0xe90u,
+    .dcp_streams = (UINT32_C(1) << 5),
+    .disp_streams = (UINT32_C(1) << 0) | (UINT32_C(1) << 4),
+    .pmc_dcp = 0u,
+    .no_secure_port = 1u,
+    .fe_first = 0u,
+    .has_ps_wr_dis = 0u,
+    .panel_off_only = 1u,
+};
+
+const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t6031 = {
+    .disp_cpu = 0x2a0u,
+    .disp_fe = 0x298u,
+    .disp_sys = 0x200u,
+    .ret_ff = 0xa1cu,
+    .ret_mem = 0xa40u,
+    .dcp_streams = (UINT32_C(1) << 5),
+    .disp_streams = (UINT32_C(1) << 0) | (UINT32_C(1) << 4),
+    .pmc_dcp = 0u,
+    .no_secure_port = 1u,
+    .fe_first = 1u,
+    .has_ps_wr_dis = 0u,
+    .panel_off_only = 1u,
+};
+
+/* T8132 (Apple M4: J713/J715/J604) verified from Linux sleep.c & t8132-pmgr.dtsi:
+ * PMGR_PS base 0x380700000 (ps_disp_sys=+0x240, ps_disp_fe=+0x248, ps_disp_cpu=+0x10000),
+ * PMGR_PWRGATE base 0x380724000 (ret_ff=+0x104c, ret_mem=+0x1070).
+ * panel_off_only=1 until live Windows S2R power-down is validated on M4 hardware. */
+const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t8132 = {
+    .disp_cpu = 0x10000u,
+    .disp_fe = 0x248u,
+    .disp_sys = 0x240u,
+    .ret_ff = 0x104cu,
+    .ret_mem = 0x1070u,
+    .dcp_streams = (UINT32_C(1) << 23) | (UINT32_C(1) << 24),
+    .disp_streams = (UINT32_C(1) << 0) | (UINT32_C(1) << 16),
+    .pmc_dcp = 0u,
+    .no_secure_port = 1u,
+    .fe_first = 0u,
+    .has_ps_wr_dis = 0u,
+    .panel_off_only = 1u,
+};
+
+/* T6040 (Apple M4 Pro: J614s/J616s) verified from t6040-pmgr.dtsi & live J616s ADT:
+ * PMGR_PS base 0x502280000 (ps_disp_sys=+0x258, ps_disp_fe=+0x368, ps_disp_cpu=+0x10000).
+ * Retention offsets (ret_ff/ret_mem) are unmeasured and left 0 (guarded before MMIO). */
+const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t6040 = {
+    .disp_cpu = 0x10000u,
+    .disp_fe = 0x368u,
+    .disp_sys = 0x258u,
+    .ret_ff = 0u,
+    .ret_mem = 0u,
+    .dcp_streams = (UINT32_C(1) << 23),
+    .disp_streams = (UINT32_C(1) << 0) | (UINT32_C(1) << 16),
+    .pmc_dcp = 0u,
+    .no_secure_port = 1u,
+    .fe_first = 0u,
+    .has_ps_wr_dis = 0u,
+    .panel_off_only = 1u,
+};
+
+/* T6041 (Apple M4 Max: J614c/J616c): identical display PMGR block/offsets to T6040. */
+const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t6041 = {
+    .disp_cpu = 0x10000u,
+    .disp_fe = 0x368u,
+    .disp_sys = 0x258u,
+    .ret_ff = 0u,
+    .ret_mem = 0u,
+    .dcp_streams = (UINT32_C(1) << 23),
+    .disp_streams = (UINT32_C(1) << 0) | (UINT32_C(1) << 16),
+    .pmc_dcp = 0u,
+    .no_secure_port = 1u,
+    .fe_first = 0u,
+    .has_ps_wr_dis = 0u,
+    .panel_off_only = 1u,
 };
 
 int asi_dcp_h17g_client_s2r_power(struct asi_dcp_h17g_client *client,

@@ -104,6 +104,7 @@ typedef struct _AGXW_PAGE_TABLE_TWIN_RECORD {
     PVOID CpuAddress;
     PHYSICAL_ADDRESS PhysicalAddress;
     ULONG State;
+    PAGXW_PAGE_TABLE_SHADOW OwnerShadow;
 } AGXW_PAGE_TABLE_TWIN_RECORD, *PAGXW_PAGE_TABLE_TWIN_RECORD;
 
 typedef struct _AGXW_PAGE_TABLE_TWIN_SLAB {
@@ -272,6 +273,9 @@ static __inline ULONGLONG AgxwPagingOwnerWait100nsLocked(PAGXW_ADAPTER Adapter)
 
 VOID AgxwCopyMarkSetLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Twin, ULONG Index);
 VOID AgxwCopyMarkClearLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Twin, ULONG Index);
+VOID AgxwDirectWbMarksResetLocked(PAGXW_PAGE_TABLE_SHADOW Twin);
+VOID AgxwDirectWbMarkSetLocked(PAGXW_PAGE_TABLE_SHADOW Twin, ULONG Index);
+VOID AgxwDirectWbMarkClearLocked(PAGXW_PAGE_TABLE_SHADOW Twin, ULONG Index);
 uint64_t AgxwUatEntryFrame(uint64_t Entry);
 uint64_t AgxwFrameBloomBit(uint64_t Frame);
 BOOLEAN AgxwFindPageTableShadowByCanonicalPhysicalLocked(
@@ -331,6 +335,9 @@ BOOLEAN AgxwPagingGpuDeadLocked(PAGXW_ADAPTER Adapter);
 VOID AgxwPagingChangeEndLocked(
     PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Kind, ULONG Changed, UINT Operation,
     UINT Level, uint64_t Va);
+VOID AgxwFlushPublishedUserUatProcessLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_opt_ HANDLE Process);
 NTSTATUS AgxwPagingWalkedIdleWaitLocked(
     PAGXW_ADAPTER Adapter, HANDLE Process, BOOLEAN AnyProcess, UINT Operation, BOOLEAN *LockHeld);
 NTSTATUS AgxwApertureRequestLocked(
