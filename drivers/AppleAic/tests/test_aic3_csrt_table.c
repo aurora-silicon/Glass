@@ -128,6 +128,23 @@ static void test_m4_family_aliased_round_trip(void)
     assert(ntasi_aic3_is_t6040_msi_profile(3, UINT32_C(0x6041),
                                            NTASI_AIC3_T6040_NR_IRQ) != 0);
     assert(ntasi_aic3_is_t6040_msi_profile(3, UINT32_C(0x6040), 2102u) == 0);
+
+    assert(NTASI_AIC3_T6050_MSI_FIRST == UINT32_C(1824));
+    assert(NTASI_AIC3_T6050_MSI_LAST == UINT32_C(1856));
+    assert(NTASI_AIC3_T6050_MSI_COUNT == UINT32_C(32));
+    assert(NTASI_AIC3_T6050_MSI_ADDRESS == UINT64_C(0xfffff000));
+    assert(NTASI_AIC3_T6050_MSI_DATA == UINT32_C(0));
+    assert(NTASI_AIC3_T6050_NR_IRQ == UINT32_C(3104));
+    assert(ntasi_aic3_is_t6050_msi_profile(3, UINT32_C(0x6050),
+                                           NTASI_AIC3_T6050_NR_IRQ) != 0);
+    assert(ntasi_aic3_is_t6050_msi_profile(2, UINT32_C(0x6050),
+                                           NTASI_AIC3_T6050_NR_IRQ) == 0);
+    assert(ntasi_aic3_is_t6050_msi_profile(3, UINT32_C(0x6051),
+                                           NTASI_AIC3_T6050_NR_IRQ) == 0);
+    assert(ntasi_aic3_is_t6050_msi_profile(3, UINT32_C(0x6050),
+                                           NTASI_AIC3_T6050_NR_IRQ - 1u) == 0);
+    assert(ntasi_aic3_is_t6050_msi_profile(3, UINT32_C(0x6050),
+                                           NTASI_AIC3_T6050_NR_IRQ + 1u) == 0);
 }
 
 int main(void)

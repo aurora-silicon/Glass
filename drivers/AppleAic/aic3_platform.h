@@ -19,6 +19,27 @@ struct ntasi_aic3_csrt_v1 ntasi_aic3_t6050_j714s_fixture(void);
 const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t6050_aliases(size_t *count);
 
 /*
+ * T6050 / J714s /arm-io/apcie MSI bank (32 edge interrupts at AIC 0x720):
+ *   msi-vector-offset = 1824 (0x720), #msi-vectors = 32 -> AIC3 lines [1824, 1856)
+ *   msi-address = 0xfffff000, msi-data base = 0
+ *   AIC3 total lines nr_irq = 3104.
+ */
+#define NTASI_AIC3_T6050_MSI_FIRST   UINT32_C(1824)
+#define NTASI_AIC3_T6050_MSI_LAST    UINT32_C(1856)
+#define NTASI_AIC3_T6050_MSI_COUNT                                       \
+    (NTASI_AIC3_T6050_MSI_LAST - NTASI_AIC3_T6050_MSI_FIRST)
+#define NTASI_AIC3_T6050_MSI_ADDRESS UINT64_C(0xfffff000)
+#define NTASI_AIC3_T6050_MSI_DATA    UINT32_C(0)
+#define NTASI_AIC3_T6050_NR_IRQ      UINT32_C(3104)
+
+static inline int ntasi_aic3_is_t6050_msi_profile(
+    uint32_t generation, uint32_t chip_id, uint32_t nr_irq)
+{
+    return generation == 3 && chip_id == UINT32_C(0x6050) &&
+           nr_irq == NTASI_AIC3_T6050_NR_IRQ;
+}
+
+/*
  * T8142 / J813 (M5 MacBook Air).  Every value below was read off the live
  * machine by m1n1's src/aic.c, which takes them from the ADT and from CAP0 /
  * MAXNUMIRQ on the controller itself -- see the per-field provenance in
