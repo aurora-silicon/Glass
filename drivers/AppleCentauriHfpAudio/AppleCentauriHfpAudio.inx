@@ -19,7 +19,7 @@ Signature = "$WINDOWS NT$"
 Class = MEDIA
 ClassGuid = {4D36E96C-E325-11CE-BFC1-08002BE10318}
 Provider = %ProviderName%
-DriverVer = 12/16/2026,0.1.0.0
+DriverVer = 12/26/2026,0.1.1.0
 CatalogFile = AppleCentauriHfpAudio.cat
 PnpLockdown = 1
 

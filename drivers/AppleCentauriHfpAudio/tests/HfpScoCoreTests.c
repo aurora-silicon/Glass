@@ -179,6 +179,28 @@ static size_t make_rx(uint16_t handle, uint8_t status, uint8_t payload,
     return (size_t)payload + 3u;
 }
 
+static void test_pick_headset(void)
+{
+    /* nobody connected: nobody has the endpoints */
+    CHECK(hfp_pick_headset(0, HFP_NO_HEADSET, false) == HFP_NO_HEADSET);
+    /* the first paired headset is off, the second one is in use */
+    CHECK(hfp_pick_headset(0x2u, HFP_NO_HEADSET, false) == 1u);
+    /* another one connecting takes nothing away, streaming or not */
+    CHECK(hfp_pick_headset(0x3u, 1, false) == 1u);
+    CHECK(hfp_pick_headset(0x3u, 1, true) == 1u);
+    /* the one in use goes: the other gets them once its stream is gone */
+    CHECK(hfp_pick_headset(0x1u, 1, true) == HFP_NO_HEADSET);
+    CHECK(hfp_pick_headset(0x1u, HFP_NO_HEADSET, true) == HFP_NO_HEADSET);
+    CHECK(hfp_pick_headset(0x1u, HFP_NO_HEADSET, false) == 0u);
+    CHECK(hfp_pick_headset(0x1u, 1, false) == 0u);
+    /* the last one goes */
+    CHECK(hfp_pick_headset(0, 0, false) == HFP_NO_HEADSET);
+    CHECK(hfp_pick_headset(0, 0, true) == HFP_NO_HEADSET);
+    /* the highest bit there is */
+    CHECK(hfp_pick_headset(0x80000000u, HFP_NO_HEADSET, false) == 31u);
+    CHECK(hfp_pick_headset(0x80000001u, 31, true) == 31u);
+}
+
 static void test_session_sync(void)
 {
     HFP_SCO_SESSION s;
@@ -562,6 +584,7 @@ int main(void)
     test_fifo_limit_trims_to_target();
     test_fifo_wraps();
     test_parse_and_header();
+    test_pick_headset();
     test_session_sync();
     test_rx();
     test_tx_and_prime();

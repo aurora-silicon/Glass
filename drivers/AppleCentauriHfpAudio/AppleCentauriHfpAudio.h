@@ -11,7 +11,7 @@
  *
  * This driver is that audio driver for the Centauri controller.  It publishes
  * one render and one capture endpoint, 8 kHz mono 16-bit, whose jack is
- * plugged while a hands-free device is bound and connected.  Streaming opens
+ * plugged while a paired headset is connected.  Streaming opens
  * the voice link through the profile driver and moves the audio as HCI SCO
  * packets through AppleCentauriBluetooth's internal voice IOCTLs.
  *
@@ -29,10 +29,9 @@
 
 #define HFP_POOL_TAG 'pfHC'
 
-/* At most this many hands-free interfaces are tracked; only one is bound. */
-#define HFP_MAX_INTERFACES    4u
+/* At most this many paired headsets are watched. */
+#define HFP_MAX_HEADSETS      4u
 #define HFP_LINK_NAME_CHARS   256u
-#define HFP_NO_INTERFACE      0xffffffffu
 
 /* The engine's packet ring: at most this many packets. */
 #define HFP_RT_MAX_PACKETS    16u
@@ -79,13 +78,36 @@ typedef struct _HFP_STREAM {
     HFP_RENDER_GATE Gate;
 } HFP_STREAM, *PHFP_STREAM;
 
-typedef struct _HFP_INTERFACE {
-    BOOLEAN Present;
-    BOOLEAN Failed;   /* bring-up failed: not retried until it arrives again */
-    USHORT  Length;   /* bytes */
-    ULONG   Arrival;  /* which arrival this is; a re-arrival is a new device */
-    WCHAR   Name[HFP_LINK_NAME_CHARS];
-} HFP_INTERFACE;
+/*
+ * One paired headset.  Its interface is there for as long as it is paired,
+ * switched on or not, so every one is opened and watched, and the endpoints
+ * follow the one that is connected.
+ */
+typedef struct _HFP_HEADSET {
+    PHFP_ADAPTER    Adapter;
+
+    /* The interface, under InterfaceLock: copied out of the PnP callback. */
+    BOOLEAN         Present;
+    BOOLEAN         Failed;   /* not opened again until it arrives again */
+    USHORT          Length;   /* bytes */
+    ULONG           Arrival;  /* a re-arrival is a new device */
+    WCHAR           Name[HFP_LINK_NAME_CHARS];
+
+    /* The profile driver behind it, under Lock; NULL while not open. */
+    WDFIOTARGET     Target;
+    ULONG           TargetArrival;
+    BOOLEAN         Connected;
+
+    /* Connection status: one request kept pending with the profile driver. */
+    WDFREQUEST      StatusRequest;
+    WDFMEMORY       StatusIn;
+    WDFMEMORY       StatusOut;
+    BOOL            StatusImmediate;
+    BOOL            StatusConnected;
+    KEVENT          StatusIdle;      /* signalled while nothing is pending */
+    volatile LONG   StatusDone;      /* completed, not yet looked at */
+    NTSTATUS        StatusResult;
+} HFP_HEADSET, *PHFP_HEADSET;
 
 /* Everything the pump thread alone touches. */
 typedef struct _HFP_PUMP {
@@ -112,41 +134,27 @@ struct _HFP_ADAPTER {
     ACXJACK         RenderJack;
     ACXJACK         CaptureJack;
 
-    /* Interface arrivals and removals, copied out of the PnP callback. */
     WDFWAITLOCK     InterfaceLock;
-    HFP_INTERFACE   Interfaces[HFP_MAX_INTERFACES];
+    HFP_HEADSET     Headsets[HFP_MAX_HEADSETS];
     ULONG           Arrivals;
     PVOID           NotificationEntry;
     WDFWORKITEM     WorkItem;
     volatile LONG   Stopping;
 
     /*
-     * The bound hands-free device.  Lock is a wait lock held across the
-     * profile driver's IOCTLs, which can take seconds; nothing at DISPATCH
-     * takes it.
+     * The headset the endpoints belong to; NULL while none is connected.  Lock
+     * is a wait lock held across the profile driver's IOCTLs, which can take
+     * seconds; nothing at DISPATCH takes it.
      */
     WDFWAITLOCK     Lock;
-    WDFIOTARGET     HfpTarget;
-    ULONG           BoundIndex;
-    ULONG           BoundArrival;
-    WCHAR           BoundName[HFP_LINK_NAME_CHARS];
+    PHFP_HEADSET    Active;
+    WCHAR           OpenName[HFP_LINK_NAME_CHARS];
     LONG            StreamOpens;     /* STREAM_OPEN references */
     BOOLEAN         StreamOpenSent;
     LONG            PumpUsers;       /* prepared streams */
 
-    /* Connection status: one request kept pending with the profile driver. */
-    WDFREQUEST      StatusRequest;
-    WDFMEMORY       StatusIn;
-    WDFMEMORY       StatusOut;
-    BOOL            StatusImmediate;
-    BOOL            StatusConnected;
-    KEVENT          StatusIdle;      /* signalled while nothing is pending */
-    volatile LONG   StatusDone;      /* completed, not yet looked at */
-    NTSTATUS        StatusResult;
-
-    /* Read by the jack callbacks; written under Lock. */
-    volatile LONG   Bound;
-    volatile LONG   Connected;
+    /* Active != NULL, for the jack callbacks; written under Lock. */
+    volatile LONG   Plugged;
 
     /* The two streams, under StreamLock. */
     WDFSPINLOCK     StreamLock;

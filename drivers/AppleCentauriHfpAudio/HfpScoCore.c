@@ -155,6 +155,23 @@ size_t hfp_sco_header(uint8_t *out, uint16_t handle, uint8_t payload_len)
     return HFP_SCO_HEADER_BYTES;
 }
 
+/* --------------------------------------------------------- the headsets -- */
+
+uint32_t hfp_pick_headset(uint32_t connected, uint32_t current, bool busy)
+{
+    uint32_t i;
+
+    if (current < 32u && (connected & (1u << current)) != 0u)
+        return current;
+    if (busy)
+        return HFP_NO_HEADSET;
+    for (i = 0; i < 32u; i++) {
+        if ((connected & (1u << i)) != 0u)
+            return i;
+    }
+    return HFP_NO_HEADSET;
+}
+
 /* ---------------------------------------------------------- the session -- */
 
 void hfp_sco_session_init(HFP_SCO_SESSION *s)

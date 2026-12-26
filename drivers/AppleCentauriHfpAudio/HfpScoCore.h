@@ -88,6 +88,16 @@ size_t hfp_sco_parse(const uint8_t *buf, size_t avail, uint16_t *handle,
 /* Writes the header of a host-to-controller SCO packet; returns 3. */
 size_t hfp_sco_header(uint8_t *out, uint16_t handle, uint8_t payload_len);
 
+/*
+ * Which paired headset the endpoints belong to.  `connected` has one bit per
+ * headset.  The one that has them keeps them while it is connected; then the
+ * first other connected one gets them.  Not while `busy`: a stream prepared
+ * for one headset does not reopen on the next, so the endpoints stay
+ * unplugged until Windows has let go of it.
+ */
+#define HFP_NO_HEADSET 0xffffffffu
+uint32_t hfp_pick_headset(uint32_t connected, uint32_t current, bool busy);
+
 typedef struct _HFP_SCO_SESSION {
     bool     Valid;       /* Generation below has been seen */
     uint32_t Generation;

@@ -5,8 +5,8 @@
  *
  * ACX only lets a driver add circuits while the device prepares its hardware,
  * so the two circuits are always there.  What follows the headset is the jack
- * on each bridge pin: plugged while a hands-free device is bound and its
- * service-level connection is up, unplugged otherwise.  Windows shows an
+ * on each bridge pin: plugged while a paired headset's service-level
+ * connection is up, unplugged otherwise.  Windows shows an
  * unplugged endpoint as disconnected and does not offer it.
  *
  * The streams keep their own clock.  The pump thread advances each stream's
@@ -213,7 +213,7 @@ static NTSTATUS HfpEvtStreamPrepareHardware(ACXSTREAM AcxStream)
     if (s->Adapter == NULL)
         return STATUS_INVALID_DEVICE_STATE;
 
-    /* Opens the voice link: no headset bound, no stream. */
+    /* Opens the voice link: no connected headset, no stream. */
     status = HfpStreamAcquire(s->Adapter, s);
     if (!NT_SUCCESS(status)) {
         HfpStreamRelease(s->Adapter, s); /* undoes whatever half was taken */
@@ -437,7 +437,7 @@ static NTSTATUS HfpEvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, 
     UNREFERENCED_PARAMETER(SignalProcessingMode);
     UNREFERENCED_PARAMETER(VarArguments);
 
-    if (ReadAcquire(&adapter->Bound) == 0)
+    if (ReadAcquire(&adapter->Plugged) == 0)
         return STATUS_DEVICE_NOT_READY;
     if (AcxPinGetId(Pin) != HFP_PIN_HOST)
         return STATUS_NOT_SUPPORTED;
@@ -505,8 +505,8 @@ static NTSTATUS HfpEvtJackRetrievePresence(ACXJACK Jack, PBOOLEAN IsConnected)
 {
     PHFP_JACK_CONTEXT j = HfpGetJack(Jack);
 
-    *IsConnected = (j->Adapter != NULL && ReadAcquire(&j->Adapter->Bound) != 0 &&
-                    ReadAcquire(&j->Adapter->Connected) != 0) ? TRUE : FALSE;
+    *IsConnected = (j->Adapter != NULL && ReadAcquire(&j->Adapter->Plugged) != 0) ? TRUE
+                                                                                  : FALSE;
     return STATUS_SUCCESS;
 }
 

@@ -19,14 +19,20 @@ paired hands-free device and leaves the audio to a driver like this one.
   ACX circuits: "Hands-Free Headset" (render) and "Hands-Free Headset
   Microphone" (capture). Both are 8 kHz, mono, 16-bit PCM. ACX accepts circuits
   only while the device is being prepared, so the circuits are always there.
-  Their jacks show plugged in only while a headset is bound and its
-  service-level connection is up.
-- **Binding.** A PnP notification records bypass interfaces as they arrive and
-  leave. A work item binds the first usable one. Binding does three things:
+  Their jacks show plugged in only while the service-level connection of the
+  headset that has the endpoints is up.
+- **Headsets.** The bypass interface stays as long as the headset is paired,
+  also when it is switched off. A PnP notification records the interfaces as
+  they arrive and leave, up to four, and a work item opens every one of them.
+  Opening does three things:
   - tells the profile driver this side is narrowband only, so the link comes up
     as CVSD and the controller converts it to and from PCM;
   - reads the connection state;
-  - keeps a connection-status request pending, so the jacks follow the headset.
+  - keeps a connection-status request pending, which completes when the headset
+    connects or disconnects.
+- **Which headset.** The endpoints go to a headset that is connected. It keeps
+  them until it disconnects. Another one then gets them once no stream is
+  prepared any more, so a stream never moves to a different headset.
 - **Streaming.** Preparing either stream opens the voice link
   (`IOCTL_BTHHFP_STREAM_OPEN`, counted across both streams) and starts the
   pump. Releasing both closes the link and stops the pump. The pump is a system
@@ -65,11 +71,11 @@ devgen /add /bus ROOT /hardwareid "Root\AppleCentauriHfpAudio"
 - **Per-headset endpoints.** The endpoints are not named after the headset or
   grouped with it in Settings. That needs one circuit device per headset
   instead of fixed circuits.
-- **Several headsets.** One headset is bound at a time.
-- **Retries.** A headset whose binding fails is not tried again until its
-  interface goes away and comes back. A stream prepared before its headset
-  was unbound and bound again does not reopen the voice link; it has to be
-  restarted.
+- **Two connected headsets.** Only one has the endpoints, and it keeps them
+  while it stays connected. There is no way to choose the other one.
+- **Retries.** A headset whose profile driver cannot be opened is not tried
+  again until its interface goes away and comes back. A stream that was
+  prepared when its headset disconnected stays silent and has to be restarted.
 - **Stream status.** The driver does not use
   `IOCTL_BTHHFP_STREAM_GET_STATUS_UPDATE`. If the voice link drops while a
   stream runs, the stream plays into silence until it is restarted.

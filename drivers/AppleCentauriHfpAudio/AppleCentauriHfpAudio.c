@@ -1,15 +1,15 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * AppleCentauriHfpAudio: the device, the hands-free binding and the pump.
+ * AppleCentauriHfpAudio: the device, the headsets and the pump.
  *
- * Binding.  The profile driver publishes one HCI-bypass interface per paired
- * hands-free device.  The PnP callback only records arrivals and removals in
- * a small table; a work item compares that table with what is bound and binds
- * or unbinds.  One device is bound at a time.  Binding opens the interface,
- * tells the profile driver this side does narrowband only (so the link comes
- * up as CVSD, which the controller converts to PCM), reads whether the
- * service-level connection is up, and keeps a connection-status request
- * pending so the jacks follow the headset as it connects and disconnects.
+ * Headsets.  The profile driver publishes one HCI-bypass interface per paired
+ * hands-free device, also while it is switched off.  The PnP callback only
+ * records arrivals and removals in a small table; a work item opens and closes
+ * the interfaces to match.  Opening one tells the profile driver this side does
+ * narrowband only (so the link comes up as CVSD, which the controller converts
+ * to PCM), reads whether the service-level connection is up, and keeps a
+ * connection-status request pending, which completes when that changes.  The
+ * endpoints then go to a connected headset (hfp_pick_headset).
  *
  * Streaming.  A stream's prepare opens the voice link (STREAM_OPEN, counted
  * across the render and capture streams) and starts the pump; its release
@@ -19,11 +19,12 @@
  * packet answered by one of the same size from the render FIFO), and
  * advances the capture ring out of the capture FIFO.
  *
- * Locks.  Lock (a wait lock) covers the binding and the STREAM_OPEN count and
- * is held across the profile driver's IOCTLs.  InterfaceLock (a wait lock)
- * covers the interface table.  StreamLock (a spin lock) covers the streams'
- * positions and rings, which the pump touches at DISPATCH.  Order: Lock, then
- * InterfaceLock or StreamLock; nothing holds StreamLock while it waits.
+ * Locks.  Lock (a wait lock) covers the open headsets, which of them has the
+ * endpoints, and the STREAM_OPEN count, and is held across the profile driver's
+ * IOCTLs.  InterfaceLock (a wait lock) covers the interface table.  StreamLock
+ * (a spin lock) covers the streams' positions and rings, which the pump touches
+ * at DISPATCH.  Order: Lock, then InterfaceLock or StreamLock; nothing holds
+ * StreamLock while it waits.
  */
 
 #include <initguid.h>
@@ -102,56 +103,81 @@ static NTSTATUS HfpIoctl(WDFIOTARGET Target, BOOLEAN Internal, ULONG Code, PVOID
 static VOID HfpStatusComplete(WDFREQUEST Request, WDFIOTARGET Target,
                               PWDF_REQUEST_COMPLETION_PARAMS Params, WDFCONTEXT Context)
 {
-    PHFP_ADAPTER a = (PHFP_ADAPTER)Context;
+    PHFP_HEADSET h = (PHFP_HEADSET)Context;
 
     UNREFERENCED_PARAMETER(Request);
     UNREFERENCED_PARAMETER(Target);
 
-    a->StatusResult = Params->IoStatus.Status;
-    InterlockedExchange(&a->StatusDone, 1);
-    WdfWorkItemEnqueue(a->WorkItem);
-    /* Last: once idle, the unbind may delete this request. */
-    KeSetEvent(&a->StatusIdle, IO_NO_INCREMENT, FALSE);
+    h->StatusResult = Params->IoStatus.Status;
+    InterlockedExchange(&h->StatusDone, 1);
+    WdfWorkItemEnqueue(h->Adapter->WorkItem);
+    /* Last: once idle, the request may be sent again or deleted. */
+    KeSetEvent(&h->StatusIdle, IO_NO_INCREMENT, FALSE);
 }
 
 /* Sends the pending connection-status request.  Lock held. */
-static VOID HfpStatusSendLocked(PHFP_ADAPTER a)
+static VOID HfpStatusSendLocked(PHFP_HEADSET h)
 {
     WDF_REQUEST_REUSE_PARAMS reuse;
     NTSTATUS status;
 
-    if (a->StatusRequest == NULL || a->HfpTarget == NULL || ReadAcquire(&a->Stopping) != 0)
+    if (h->StatusRequest == NULL || h->Target == NULL || ReadAcquire(&h->Adapter->Stopping) != 0)
         return;
 
+    /* The work item can get here before the last completion is through: its
+     * KeSetEvent must not mark the request sent below as idle. */
+    (VOID)KeWaitForSingleObject(&h->StatusIdle, Executive, KernelMode, FALSE, NULL);
+
     WDF_REQUEST_REUSE_PARAMS_INIT(&reuse, WDF_REQUEST_REUSE_NO_FLAGS, STATUS_SUCCESS);
-    status = WdfRequestReuse(a->StatusRequest, &reuse);
+    status = WdfRequestReuse(h->StatusRequest, &reuse);
     if (!NT_SUCCESS(status))
         return;
 
-    a->StatusImmediate = FALSE; /* answer when it changes */
-    a->StatusConnected = FALSE;
-    status = WdfIoTargetFormatRequestForIoctl(a->HfpTarget, a->StatusRequest,
+    h->StatusImmediate = FALSE; /* answer when it changes */
+    h->StatusConnected = FALSE;
+    status = WdfIoTargetFormatRequestForIoctl(h->Target, h->StatusRequest,
                                               IOCTL_BTHHFP_DEVICE_GET_CONNECTION_STATUS_UPDATE,
-                                              a->StatusIn, NULL, a->StatusOut, NULL);
+                                              h->StatusIn, NULL, h->StatusOut, NULL);
     if (!NT_SUCCESS(status)) {
         HFP_LOG("connection status request not formatted: %08x", status);
         return;
     }
-    WdfRequestSetCompletionRoutine(a->StatusRequest, HfpStatusComplete, a);
+    WdfRequestSetCompletionRoutine(h->StatusRequest, HfpStatusComplete, h);
 
-    KeClearEvent(&a->StatusIdle);
-    if (!WdfRequestSend(a->StatusRequest, a->HfpTarget, WDF_NO_SEND_OPTIONS)) {
-        KeSetEvent(&a->StatusIdle, IO_NO_INCREMENT, FALSE);
+    KeClearEvent(&h->StatusIdle);
+    if (!WdfRequestSend(h->StatusRequest, h->Target, WDF_NO_SEND_OPTIONS)) {
+        KeSetEvent(&h->StatusIdle, IO_NO_INCREMENT, FALSE);
         HFP_LOG("connection status request not sent: %08x",
-                WdfRequestGetStatus(a->StatusRequest));
+                WdfRequestGetStatus(h->StatusRequest));
     }
 }
 
-/* ------------------------------------------------------------- binding -- */
-
-/* Lock held.  The link name is already in BoundName. */
-static NTSTATUS HfpBindLocked(PHFP_ADAPTER a, ULONG Index, ULONG Arrival, USHORT Length)
+/* Lock held.  Looks at a completed status request and sends the next one. */
+static VOID HfpStatusTakeLocked(PHFP_HEADSET h)
 {
+    NTSTATUS status;
+
+    if (h->Target == NULL || InterlockedExchange(&h->StatusDone, 0) == 0)
+        return;
+
+    status = h->StatusResult;
+    if (NT_SUCCESS(status)) {
+        h->Connected = h->StatusConnected ? TRUE : FALSE;
+        HfpStatusSendLocked(h);
+    } else if (status != STATUS_CANCELLED) {
+        /* Not re-sent: the interface is most likely going away, and its
+         * removal closes it here. */
+        HFP_LOG("connection status failed: %08x", status);
+    }
+}
+
+/* ------------------------------------------------------------ headsets -- */
+
+/* Lock held.  Opens the profile driver of one headset; the interface name is
+ * already in OpenName. */
+static NTSTATUS HfpOpenLocked(PHFP_HEADSET h, ULONG Arrival, USHORT Length)
+{
+    PHFP_ADAPTER a = h->Adapter;
     WDF_OBJECT_ATTRIBUTES attributes;
     WDF_IO_TARGET_OPEN_PARAMS open;
     BTHHFP_AUDIO_DEVICE_CAPABILTIES caps;
@@ -161,9 +187,9 @@ static NTSTATUS HfpBindLocked(PHFP_ADAPTER a, ULONG Index, ULONG Arrival, USHORT
     BOOL connected = FALSE;
     NTSTATUS status;
 
-    link.Buffer = a->BoundName;
+    link.Buffer = a->OpenName;
     link.Length = Length;
-    link.MaximumLength = (USHORT)sizeof(a->BoundName);
+    link.MaximumLength = (USHORT)sizeof(a->OpenName);
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = a->Device;
@@ -194,53 +220,44 @@ static NTSTATUS HfpBindLocked(PHFP_ADAPTER a, ULONG Index, ULONG Arrival, USHORT
     /* The request kept pending; a child of the target, so it goes with it. */
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = target;
-    status = WdfRequestCreate(&attributes, target, &a->StatusRequest);
+    status = WdfRequestCreate(&attributes, target, &h->StatusRequest);
     if (!NT_SUCCESS(status))
         goto fail;
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-    attributes.ParentObject = a->StatusRequest;
-    status = WdfMemoryCreatePreallocated(&attributes, &a->StatusImmediate,
-                                         sizeof(a->StatusImmediate), &a->StatusIn);
+    attributes.ParentObject = h->StatusRequest;
+    status = WdfMemoryCreatePreallocated(&attributes, &h->StatusImmediate,
+                                         sizeof(h->StatusImmediate), &h->StatusIn);
     if (!NT_SUCCESS(status))
         goto fail;
-    status = WdfMemoryCreatePreallocated(&attributes, &a->StatusConnected,
-                                         sizeof(a->StatusConnected), &a->StatusOut);
+    status = WdfMemoryCreatePreallocated(&attributes, &h->StatusConnected,
+                                         sizeof(h->StatusConnected), &h->StatusOut);
     if (!NT_SUCCESS(status))
         goto fail;
 
-    a->HfpTarget = target;
-    a->BoundIndex = Index;
-    a->BoundArrival = Arrival;
-    a->StreamOpens = 0;
-    a->StreamOpenSent = FALSE;
-    InterlockedExchange(&a->Connected, connected ? 1 : 0);
-    InterlockedExchange(&a->Bound, 1);
-    HfpStatusSendLocked(a);
-    HFP_LOG("bound, %s", connected ? "connected" : "not connected");
+    h->Target = target;
+    h->TargetArrival = Arrival;
+    h->Connected = connected ? TRUE : FALSE;
+    HfpStatusSendLocked(h);
+    HFP_LOG("headset %u opened, %s", (ULONG)(h - a->Headsets),
+            connected ? "connected" : "not connected");
     return STATUS_SUCCESS;
 
 fail:
-    a->StatusRequest = NULL;
-    a->StatusIn = NULL;
-    a->StatusOut = NULL;
+    h->StatusRequest = NULL;
+    h->StatusIn = NULL;
+    h->StatusOut = NULL;
     WdfObjectDelete(target); /* closes it and deletes its children */
     return status;
 }
 
-/* Lock held. */
-static VOID HfpUnbindLocked(PHFP_ADAPTER a)
+/* Lock held.  Takes the endpoints away from the headset that has them. */
+static VOID HfpDeactivateLocked(PHFP_ADAPTER a)
 {
-    if (a->HfpTarget == NULL)
+    PHFP_HEADSET h = a->Active;
+
+    if (h == NULL)
         return;
-
-    InterlockedExchange(&a->Bound, 0);
-    InterlockedExchange(&a->Connected, 0);
-
-    if (a->StatusRequest != NULL) {
-        (VOID)WdfRequestCancelSentRequest(a->StatusRequest);
-        (VOID)KeWaitForSingleObject(&a->StatusIdle, Executive, KernelMode, FALSE, NULL);
-        InterlockedExchange(&a->StatusDone, 0);
-    }
+    InterlockedExchange(&a->Plugged, 0);
 
     /* Streams still prepared lose their reference to this link; their
      * release will not close it a second time. */
@@ -251,99 +268,113 @@ static VOID HfpUnbindLocked(PHFP_ADAPTER a)
         a->CaptureStream->Opened = FALSE;
     WdfSpinLockRelease(a->StreamLock);
     if (a->StreamOpenSent)
-        (VOID)HfpIoctl(a->HfpTarget, FALSE, IOCTL_BTHHFP_STREAM_CLOSE, NULL, 0, NULL, 0,
+        (VOID)HfpIoctl(h->Target, FALSE, IOCTL_BTHHFP_STREAM_CLOSE, NULL, 0, NULL, 0,
                        HFP_PROFILE_IOCTL_MS, NULL);
     a->StreamOpens = 0;
     a->StreamOpenSent = FALSE;
-
-    WdfObjectDelete(a->HfpTarget);
-    a->HfpTarget = NULL;
-    a->StatusRequest = NULL;
-    a->StatusIn = NULL;
-    a->StatusOut = NULL;
-    a->BoundIndex = HFP_NO_INTERFACE;
-    a->BoundArrival = 0;
-    HFP_LOG("%s", "unbound");
+    a->Active = NULL;
+    HFP_LOG("headset %u gave the endpoints up", (ULONG)(h - a->Headsets));
 }
 
-/* Brings the binding in line with the interface table and the last status. */
+/* Lock held. */
+static VOID HfpCloseLocked(PHFP_HEADSET h)
+{
+    PHFP_ADAPTER a = h->Adapter;
+
+    if (h->Target == NULL)
+        return;
+    if (a->Active == h)
+        HfpDeactivateLocked(a);
+
+    (VOID)WdfRequestCancelSentRequest(h->StatusRequest);
+    (VOID)KeWaitForSingleObject(&h->StatusIdle, Executive, KernelMode, FALSE, NULL);
+    InterlockedExchange(&h->StatusDone, 0);
+
+    WdfObjectDelete(h->Target);
+    h->Target = NULL;
+    h->TargetArrival = 0;
+    h->Connected = FALSE;
+    h->StatusRequest = NULL;
+    h->StatusIn = NULL;
+    h->StatusOut = NULL;
+    HFP_LOG("headset %u closed", (ULONG)(h - a->Headsets));
+}
+
+/* Lock held.  Brings one headset in line with its interface. */
+static VOID HfpFollowInterfaceLocked(PHFP_HEADSET h)
+{
+    PHFP_ADAPTER a = h->Adapter;
+    BOOLEAN present;
+    BOOLEAN failed;
+    ULONG arrival;
+    USHORT length;
+    NTSTATUS status;
+
+    WdfWaitLockAcquire(a->InterfaceLock, NULL);
+    present = h->Present;
+    failed = h->Failed;
+    arrival = h->Arrival;
+    length = h->Length;
+    RtlCopyMemory(a->OpenName, h->Name, length);
+    WdfWaitLockRelease(a->InterfaceLock);
+
+    if (h->Target != NULL && (!present || h->TargetArrival != arrival))
+        HfpCloseLocked(h);
+    if (h->Target != NULL || !present || failed)
+        return;
+
+    status = HfpOpenLocked(h, arrival, length);
+    if (!NT_SUCCESS(status)) {
+        HFP_LOG("headset %u not opened: %08x", (ULONG)(h - a->Headsets), status);
+        WdfWaitLockAcquire(a->InterfaceLock, NULL);
+        if (h->Arrival == arrival)
+            h->Failed = TRUE;
+        WdfWaitLockRelease(a->InterfaceLock);
+    }
+}
+
+/* Brings the headsets in line with their interfaces and their last status,
+ * and the endpoints in line with the headsets. */
 static VOID HfpReconcile(PHFP_ADAPTER a)
 {
-    BOOLEAN notify = FALSE;
-    BOOLEAN boundPresent = FALSE;
-    ULONG candidate = HFP_NO_INTERFACE;
-    ULONG arrival = 0;
-    USHORT length = 0;
+    PHFP_HEADSET before;
+    BOOLEAN notify;
+    uint32_t connected = 0;
+    uint32_t current;
+    uint32_t pick;
     ULONG i;
 
     WdfWaitLockAcquire(a->Lock, NULL);
+    before = a->Active;
 
     if (ReadAcquire(&a->Stopping) != 0) {
-        if (a->HfpTarget != NULL) {
-            HfpUnbindLocked(a);
-            notify = TRUE;
-        }
+        for (i = 0; i < HFP_MAX_HEADSETS; i++)
+            HfpCloseLocked(&a->Headsets[i]);
         goto out;
     }
 
-    if (InterlockedExchange(&a->StatusDone, 0) != 0 && a->HfpTarget != NULL) {
-        NTSTATUS status = a->StatusResult;
+    for (i = 0; i < HFP_MAX_HEADSETS; i++) {
+        PHFP_HEADSET h = &a->Headsets[i];
 
-        if (NT_SUCCESS(status)) {
-            LONG now = a->StatusConnected ? 1 : 0;
-
-            if (InterlockedExchange(&a->Connected, now) != now) {
-                notify = TRUE;
-                HFP_LOG("%s", now ? "connected" : "disconnected");
-            }
-            HfpStatusSendLocked(a);
-        } else if (status != STATUS_CANCELLED) {
-            /* Not re-sent: the interface is most likely going away, and its
-             * removal unbinds. */
-            HFP_LOG("connection status failed: %08x", status);
-        }
+        HfpStatusTakeLocked(h);
+        HfpFollowInterfaceLocked(h);
+        if (h->Target != NULL && h->Connected)
+            connected |= 1u << i;
     }
 
-    WdfWaitLockAcquire(a->InterfaceLock, NULL);
-    if (a->BoundIndex < HFP_MAX_INTERFACES) {
-        HFP_INTERFACE *bound = &a->Interfaces[a->BoundIndex];
-
-        boundPresent = (bound->Present && bound->Arrival == a->BoundArrival) ? TRUE : FALSE;
-    }
-    if (a->HfpTarget == NULL || !boundPresent) {
-        for (i = 0; i < HFP_MAX_INTERFACES; i++) {
-            HFP_INTERFACE *e = &a->Interfaces[i];
-
-            if (e->Present && !e->Failed) {
-                candidate = i;
-                arrival = e->Arrival;
-                length = e->Length;
-                RtlCopyMemory(a->BoundName, e->Name, e->Length);
-                break;
-            }
-        }
-    }
-    WdfWaitLockRelease(a->InterfaceLock);
-
-    if (a->HfpTarget != NULL && !boundPresent) {
-        HfpUnbindLocked(a);
-        notify = TRUE;
-    }
-    if (a->HfpTarget == NULL && candidate != HFP_NO_INTERFACE) {
-        NTSTATUS status = HfpBindLocked(a, candidate, arrival, length);
-
-        if (NT_SUCCESS(status)) {
-            notify = TRUE;
-        } else {
-            HFP_LOG("bind failed: %08x", status);
-            WdfWaitLockAcquire(a->InterfaceLock, NULL);
-            if (a->Interfaces[candidate].Arrival == arrival)
-                a->Interfaces[candidate].Failed = TRUE;
-            WdfWaitLockRelease(a->InterfaceLock);
+    current = a->Active != NULL ? (uint32_t)(a->Active - a->Headsets) : HFP_NO_HEADSET;
+    pick = hfp_pick_headset(connected, current, a->PumpUsers != 0);
+    if (pick != current) {
+        HfpDeactivateLocked(a);
+        if (pick != HFP_NO_HEADSET) {
+            a->Active = &a->Headsets[pick];
+            InterlockedExchange(&a->Plugged, 1);
+            HFP_LOG("headset %u has the endpoints", pick);
         }
     }
 
 out:
+    notify = (a->Active != before) ? TRUE : FALSE;
     WdfWaitLockRelease(a->Lock);
     if (notify)
         HfpAcxNotifyJacks(a);
@@ -360,8 +391,8 @@ static NTSTATUS HfpInterfaceChange(PVOID NotificationStructure, PVOID Context)
     PDEVICE_INTERFACE_CHANGE_NOTIFICATION n =
         (PDEVICE_INTERFACE_CHANGE_NOTIFICATION)NotificationStructure;
     PHFP_ADAPTER a = (PHFP_ADAPTER)Context;
-    ULONG match = HFP_NO_INTERFACE;
-    ULONG unused = HFP_NO_INTERFACE;
+    ULONG match = HFP_NO_HEADSET;
+    ULONG unused = HFP_NO_HEADSET;
     BOOLEAN arrival;
     USHORT length;
     ULONG i;
@@ -381,8 +412,8 @@ static NTSTATUS HfpInterfaceChange(PVOID NotificationStructure, PVOID Context)
         return STATUS_SUCCESS;
 
     WdfWaitLockAcquire(a->InterfaceLock, NULL);
-    for (i = 0; i < HFP_MAX_INTERFACES; i++) {
-        HFP_INTERFACE *e = &a->Interfaces[i];
+    for (i = 0; i < HFP_MAX_HEADSETS; i++) {
+        PHFP_HEADSET e = &a->Headsets[i];
         UNICODE_STRING name;
 
         name.Buffer = e->Name;
@@ -392,15 +423,15 @@ static NTSTATUS HfpInterfaceChange(PVOID NotificationStructure, PVOID Context)
             match = i;
             break;
         }
-        if (!e->Present && (unused == HFP_NO_INTERFACE || e->Length == 0u))
+        if (!e->Present && (unused == HFP_NO_HEADSET || e->Length == 0u))
             unused = i;
     }
 
     if (arrival) {
-        if (match == HFP_NO_INTERFACE)
+        if (match == HFP_NO_HEADSET)
             match = unused;
-        if (match != HFP_NO_INTERFACE) {
-            HFP_INTERFACE *e = &a->Interfaces[match];
+        if (match != HFP_NO_HEADSET) {
+            PHFP_HEADSET e = &a->Headsets[match];
 
             if (++a->Arrivals == 0u)
                 a->Arrivals = 1u;
@@ -410,12 +441,12 @@ static NTSTATUS HfpInterfaceChange(PVOID NotificationStructure, PVOID Context)
             e->Failed = FALSE;
             e->Present = TRUE;
         }
-    } else if (match != HFP_NO_INTERFACE) {
-        a->Interfaces[match].Present = FALSE;
+    } else if (match != HFP_NO_HEADSET) {
+        a->Headsets[match].Present = FALSE;
     }
     WdfWaitLockRelease(a->InterfaceLock);
 
-    if (match != HFP_NO_INTERFACE)
+    if (match != HFP_NO_HEADSET)
         WdfWorkItemEnqueue(a->WorkItem);
     return STATUS_SUCCESS;
 }
@@ -740,7 +771,7 @@ NTSTATUS HfpStreamAcquire(PHFP_ADAPTER Adapter, PHFP_STREAM Stream)
     BOOLEAN pumped;
 
     WdfWaitLockAcquire(Adapter->Lock, NULL);
-    if (Adapter->HfpTarget == NULL || ReadAcquire(&Adapter->Stopping) != 0) {
+    if (Adapter->Active == NULL || ReadAcquire(&Adapter->Stopping) != 0) {
         status = STATUS_DEVICE_NOT_READY;
         goto out;
     }
@@ -753,8 +784,8 @@ NTSTATUS HfpStreamAcquire(PHFP_ADAPTER Adapter, PHFP_STREAM Stream)
     if (!opened) {
         if (Adapter->StreamOpens == 0) {
             /* Sets up the voice link; busy means it is up already. */
-            status = HfpIoctl(Adapter->HfpTarget, FALSE, IOCTL_BTHHFP_STREAM_OPEN, NULL, 0,
-                              NULL, 0, HFP_STREAM_OPEN_MS, NULL);
+            status = HfpIoctl(Adapter->Active->Target, FALSE, IOCTL_BTHHFP_STREAM_OPEN,
+                              NULL, 0, NULL, 0, HFP_STREAM_OPEN_MS, NULL);
             if (status == STATUS_DEVICE_BUSY)
                 status = STATUS_SUCCESS;
             if (!NT_SUCCESS(status)) {
@@ -804,13 +835,17 @@ VOID HfpStreamRelease(PHFP_ADAPTER Adapter, PHFP_STREAM Stream)
 
     if (opened && Adapter->StreamOpens > 0 && --Adapter->StreamOpens == 0 &&
         Adapter->StreamOpenSent) {
-        if (Adapter->HfpTarget != NULL)
-            (VOID)HfpIoctl(Adapter->HfpTarget, FALSE, IOCTL_BTHHFP_STREAM_CLOSE, NULL, 0,
-                           NULL, 0, HFP_PROFILE_IOCTL_MS, NULL);
+        if (Adapter->Active != NULL)
+            (VOID)HfpIoctl(Adapter->Active->Target, FALSE, IOCTL_BTHHFP_STREAM_CLOSE, NULL,
+                           0, NULL, 0, HFP_PROFILE_IOCTL_MS, NULL);
         Adapter->StreamOpenSent = FALSE;
     }
-    if (pumped && Adapter->PumpUsers > 0 && --Adapter->PumpUsers == 0)
+    if (pumped && Adapter->PumpUsers > 0 && --Adapter->PumpUsers == 0) {
         HfpPumpStop(Adapter);
+        /* A connected headset may have waited for this stream to go. */
+        if (Adapter->Active == NULL && ReadAcquire(&Adapter->Stopping) == 0)
+            WdfWorkItemEnqueue(Adapter->WorkItem);
+    }
 
     WdfWaitLockRelease(Adapter->Lock);
 }
@@ -847,6 +882,7 @@ static NTSTATUS HfpEvtSelfManagedIoInit(WDFDEVICE Device)
 static VOID HfpEvtSelfManagedIoCleanup(WDFDEVICE Device)
 {
     PHFP_ADAPTER a = HfpGetAdapter(Device);
+    ULONG i;
 
     InterlockedExchange(&a->Stopping, 1);
     if (a->NotificationEntry != NULL) {
@@ -856,10 +892,11 @@ static VOID HfpEvtSelfManagedIoCleanup(WDFDEVICE Device)
     WdfWorkItemFlush(a->WorkItem);
 
     WdfWaitLockAcquire(a->Lock, NULL);
-    HfpUnbindLocked(a);
+    for (i = 0; i < HFP_MAX_HEADSETS; i++)
+        HfpCloseLocked(&a->Headsets[i]);
     WdfWaitLockRelease(a->Lock);
 
-    /* A status completion during the unbind may have queued one more pass. */
+    /* A status completion during the close may have queued one more pass. */
     WdfWorkItemFlush(a->WorkItem);
     HfpAcxNotifyJacks(a);
 }
@@ -880,6 +917,7 @@ static NTSTATUS HfpEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     WDFDEVICE device;
     PHFP_ADAPTER a;
     NTSTATUS status;
+    ULONG i;
 
     UNREFERENCED_PARAMETER(Driver);
 
@@ -902,9 +940,11 @@ static NTSTATUS HfpEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
 
     a = HfpGetAdapter(device);
     a->Device = device;
-    a->BoundIndex = HFP_NO_INTERFACE;
+    for (i = 0; i < HFP_MAX_HEADSETS; i++) {
+        a->Headsets[i].Adapter = a;
+        KeInitializeEvent(&a->Headsets[i].StatusIdle, NotificationEvent, TRUE);
+    }
     (VOID)KeQueryPerformanceCounter(&a->QpcFrequency);
-    KeInitializeEvent(&a->StatusIdle, NotificationEvent, TRUE);
     KeInitializeEvent(&a->Pump.Stop, NotificationEvent, FALSE);
     KeInitializeEvent(&a->Pump.Tick, SynchronizationEvent, FALSE);
 
