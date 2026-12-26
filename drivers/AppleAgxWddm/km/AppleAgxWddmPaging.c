@@ -5046,6 +5046,61 @@ static BOOLEAN AgxwUpdatePageTableCanSkipWalkedWaitLocked(
     return TRUE;
 }
 
+/* An update of a table above the leaves (a leaf update into invalid entries
+ * never waits, AgxwUpdatePageTableCanSkipWalkedWaitLocked) that leaves every
+ * valid entry of the live twin valid. Anything it cannot tell is FALSE.
+ * DeviceLock held. */
+BOOLEAN AgxwUpdatePageTableTakesNothingLocked(
+    PAGXW_ADAPTER Adapter,
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update)
+{
+    PHYSICAL_ADDRESS canonical;
+    PAGXW_PAGE_TABLE_SHADOW shadow = NULL;
+    const volatile LONG64 *hw;
+    uint32_t entries;
+    uint32_t index;
+    UINT flags;
+    BOOLEAN repeat;
+
+    if (Update->PageTableLevel == 0u || Update->hProcess == NULL ||
+        Update->PageTableAddress.CpuVirtual == NULL ||
+        Update->UpdateMode != DXGK_PAGETABLEUPDATE_CPU_VIRTUAL ||
+        Update->pPageTableEntries == NULL)
+        return FALSE;
+    flags = AgxwUpdateFlagsValue(&Update->Flags);
+    if ((flags & ~0x3u) != 0u) /* Repeat and InitialUpdate only: no eviction */
+        return FALSE;
+    repeat = (flags & 0x1u) != 0u ? TRUE : FALSE;
+    entries = agxw_page_table_entry_count(Update->PageTableLevel);
+    if (Update->StartIndex >= entries ||
+        Update->NumPageTableEntries > entries - Update->StartIndex)
+        return FALSE;
+    canonical = MmGetPhysicalAddress(Update->PageTableAddress.CpuVirtual);
+    if (canonical.QuadPart <= 0 ||
+        !AgxwFindPageTableShadowByCanonicalPhysicalLocked(
+            Adapter, (uint64_t)canonical.QuadPart, Update->hProcess, &shadow))
+        return FALSE;
+    if (shadow == NULL) /* a new table: nothing refers to it yet */
+        return (flags & 0x2u) != 0u ? TRUE : FALSE;
+    if (!AgxwPageTableShadowLiveValid(shadow) || shadow->HardwareCpuAddress == NULL ||
+        shadow->OwnerProcess != Update->hProcess)
+        return FALSE;
+    hw = (const volatile LONG64 *)shadow->HardwareCpuAddress;
+    for (index = 0u; index < entries; index++) {
+        const BOOLEAN written = index >= Update->StartIndex &&
+                                index - Update->StartIndex < Update->NumPageTableEntries;
+
+        if (((uint64_t)hw[index] & NTASI_AGX_UAT_PTE_VALID) == 0u)
+            continue;
+        /* An initial update clears what it does not write. */
+        if (written
+                ? !Update->pPageTableEntries[repeat ? 0u : index - Update->StartIndex].Valid
+                : (flags & 0x2u) != 0u)
+            return FALSE;
+    }
+    return TRUE;
+}
+
 /* 0.51.0.0: Inspect COPY_PAGE_TABLE_ENTRIES ranges under DeviceLock to narrow
  * the walked-process idle wait to a single known destination->OwnerProcess
  * when every range targets the same owner; fall back to AnyProcess = TRUE on
@@ -5288,7 +5343,8 @@ NTSTATUS AgxwBuildPagingBuffer(
              * while its work is in flight. */
             status = AgxwPagingWalkedIdleWaitLocked(
                 adapter, pBuildPagingBuffer->UpdatePageTable.hProcess, FALSE,
-                (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, &paging_lock_held);
+                (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE,
+                &pBuildPagingBuffer->UpdatePageTable, &paging_lock_held);
             if (!NT_SUCCESS(status)) {
                 AgxwCaptureUpdate(adapter, &pBuildPagingBuffer->UpdatePageTable, TRUE);
                 break;
@@ -5329,7 +5385,7 @@ NTSTATUS AgxwBuildPagingBuffer(
                     status = AgxwPagingWalkedIdleWaitLocked(
                         adapter, pBuildPagingBuffer->UpdatePageTable.hProcess,
                         FALSE, (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE,
-                        &paging_lock_held);
+                        &pBuildPagingBuffer->UpdatePageTable, &paging_lock_held);
                     if (!NT_SUCCESS(status)) {
                         AgxwCaptureUpdate(
                             adapter, &pBuildPagingBuffer->UpdatePageTable, TRUE);
@@ -5381,7 +5437,7 @@ NTSTATUS AgxwBuildPagingBuffer(
                 status = AgxwPagingWalkedIdleWaitLocked(
                     adapter, pBuildPagingBuffer->UpdatePageTable.hProcess,
                     FALSE, (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE,
-                    &paging_lock_held);
+                    &pBuildPagingBuffer->UpdatePageTable, &paging_lock_held);
                 if (!NT_SUCCESS(status)) {
                     break;
                 }
@@ -5415,7 +5471,8 @@ NTSTATUS AgxwBuildPagingBuffer(
                     status = STATUS_DEVICE_NOT_READY;
                 } else if (!NT_SUCCESS(status = AgxwPagingWalkedIdleWaitLocked(
                                adapter, pBuildPagingBuffer->UpdatePageTable.hProcess, FALSE,
-                               (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, &paging_lock_held))) {
+                               (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE,
+                               &pBuildPagingBuffer->UpdatePageTable, &paging_lock_held))) {
                     /* Boot 2 (M3): the lock was released; the walked check
                      * again, and an off not confirmed stands. */
                 } else {
@@ -5458,7 +5515,8 @@ NTSTATUS AgxwBuildPagingBuffer(
                         }
                         status = AgxwPagingWalkedIdleWaitLocked(
                             adapter, pBuildPagingBuffer->UpdatePageTable.hProcess, FALSE,
-                            (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, &paging_lock_held);
+                            (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE,
+                            &pBuildPagingBuffer->UpdatePageTable, &paging_lock_held);
                         if (!NT_SUCCESS(status))
                             break;
                         status = AgxwUpdatePageTable(
@@ -5504,7 +5562,8 @@ NTSTATUS AgxwBuildPagingBuffer(
                 walked = AgxwPagingAdapterReady(adapter)
                              ? AgxwPagingWalkedIdleWaitLocked(
                                    adapter, pBuildPagingBuffer->UpdatePageTable.hProcess, FALSE,
-                                   (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, &paging_lock_held)
+                                   (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE,
+                                   &pBuildPagingBuffer->UpdatePageTable, &paging_lock_held)
                              : STATUS_SUCCESS;
                 if (!NT_SUCCESS(walked)) {
                     AgxwCaptureUpdate(adapter, &pBuildPagingBuffer->UpdatePageTable, TRUE);
@@ -5682,7 +5741,8 @@ NTSTATUS AgxwBuildPagingBuffer(
         } else if (single_owner && copy_owner != NULL) {
             status = AgxwPagingWalkedIdleWaitLocked(
                 adapter, copy_owner, FALSE,
-                (UINT)DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES, &paging_lock_held);
+                (UINT)DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES,
+                NULL, &paging_lock_held);
             if (NT_SUCCESS(status)) {
                 /* Re-verify destination owner if the wait released DeviceLock. */
                 HANDLE verify_owner = NULL;
@@ -5695,7 +5755,7 @@ NTSTATUS AgxwBuildPagingBuffer(
                     status = AgxwPagingWalkedIdleWaitLocked(
                         adapter, NULL, TRUE,
                         (UINT)DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES,
-                        &paging_lock_held);
+                        NULL, &paging_lock_held);
                 }
             }
         } else {
@@ -5703,7 +5763,8 @@ NTSTATUS AgxwBuildPagingBuffer(
              * owners span multiple processes or cannot be resolved upfront. */
             status = AgxwPagingWalkedIdleWaitLocked(
                 adapter, NULL, TRUE,
-                (UINT)DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES, &paging_lock_held);
+                (UINT)DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES,
+                NULL, &paging_lock_held);
         }
         if (!NT_SUCCESS(status))
             break;

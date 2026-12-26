@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""A draw without the shader helper page (FAILURE-MODES.md).
+
+Cuts the driver's own functions out of km/, compiles them unchanged against
+model.h and cases.c (clang, ASan/UBSan) and runs one case per failure mode.
+Then it plants one error per mode in the driver's code: each must be caught by
+that mode's own case, or the case proves nothing. Writes OUT/result.json.
+"""
+import argparse
+import concurrent.futures as cf
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+KM = ROOT / 'drivers/AppleAgxWddm/km'
+CORE = ROOT / 'drivers/AppleAgxWddm/core'
+INCLUDES = [HERE, CORE, ROOT / 'drivers/AppleAgxGpu/cores/agx-uat-core',
+            ROOT / 'drivers/AppleAgxGpu/cores/kmd-uapi-core']
+RENDER = 'AppleAgxWddmUnifiedRender.c'
+FUNCTIONS = [
+    (RENDER, 'AgxwG17rSyncFastPollLocked'), (RENDER, 'AgxwG17rWalkLocked'), (RENDER, 'AgxwG17rHelperPageReadyLocked'),
+    (RENDER, 'AgxwG17rHelperHoldEndLocked'), (RENDER, 'AgxwG17rDropOutstanding'),
+    (RENDER, 'AgxwG17rContainableLocked'), (RENDER, 'AgxwG17rContainLocked'),
+    (RENDER, 'AgxwG17rLastInflightOfFence'), (RENDER, 'AgxwG17rContainWritesLocked'),
+    (RENDER, 'AgxwG17rAbandonFenceLocked'), (RENDER, 'AgxwG17rNoteRanLocked'), (RENDER, 'AgxwG17rFenceRanLocked'),
+    (RENDER, 'AgxwG17rHelperHoldLocked'), (RENDER, 'AgxwG17rRefillPipelineLocked'),
+    (RENDER, 'AgxwG17rDrainPendingLocked'), (RENDER, 'AgxwG17RenderProcessInflightLocked'),
+    (RENDER, 'AgxwG17RenderProcessHeldLocked'), (RENDER, 'AgxwG17RenderPageTableChangedLocked'),
+    (RENDER, 'AgxwG17RenderNoteDroppedLocked'), ('AppleAgxWddmPaging.c', 'AgxwUpdatePageTableTakesNothingLocked'),
+    ('AppleAgxWddmPagingTwins.c', 'AgxwPagingWalkedBusyLocked'),
+    ('AppleAgxWddmPagingTwins.c', 'AgxwPagingWalkedIdleWaitLocked')]
+# One planted error per mode: (mode, what the driver says, what it says instead).
+PLANTED = [
+    ('H1 drain', 'if (hold == AGXW_G17R_HELPER_WAIT)\n            break;', ''),
+    ('H1 refill', 'if (St->HelperHoldMs != 0u && !AgxwG17rHelperPageReadyLocked(St, ownerVm, pSlot, p->Fence))\n'
+                  '            break;', ''),
+    ('H2', 'other->WindowBaseUsed)\n            return FALSE;\n    }\n    return TRUE;',
+     'other->WindowBaseUsed)\n            return FALSE;\n    }\n    return FALSE;'),
+    ('H3', 'other->Process == Vm->Process &&\n            other->WindowBaseUsed)', 'FALSE)'),
+    ('H4 gives', 'Update != NULL && AgxwG17RenderProcessHeldLocked(Adapter, Process)', 'FALSE'),
+    ('H4 takes', '? !Update->pPageTableEntries[repeat ? 0u : index - Update->StartIndex].Valid', '? FALSE'),
+    ('H5 poll', 'if (St->HelperHoldSlot != 0u && St->PendingCount != 0u)\n        need = 2;', ''),
+    ('H5 clock', 'if (St->HelperHoldSlot != p->Slot || St->HelperHoldFence != p->Fence)', 'if (TRUE)'),
+    ('H6', 'step < AGXW_G17R_HELPER_HOLD_STEP_100NS\n                                  ? step : '
+           'AGXW_G17R_HELPER_HOLD_STEP_100NS', 'step'),
+    ('H7', 'if (AgxwG17rFenceRanLocked(vm, p->Fence) ||\n        (p->PrimaryWrites', 'if (FALSE &&\n        (p->PrimaryWrites'),
+    ('H9', 'AgxwG17rHelperHoldEndLocked(St);\n    (VOID)InterlockedExchange(&St->FastPollNeeded, 0);',
+     '(VOID)InterlockedExchange(&St->FastPollNeeded, 0);'),
+    ('H10', '    Vm->JobBroken = TRUE;\n    if (Vm->ContainedNoted)', '    if (Vm->ContainedNoted)'),
+    ('H11 hole', 'if (AgxwG17RenderProcessHeldLocked(Adapter, Process))\n            continue;', ''),
+    ('H11 drop', 'if (AgxwG17RenderProcessHeldLocked(Adapter, Process))\n        {', 'if (FALSE)\n        {')]
+
+
+def function(text, name):
+    """The definition of name, with its return type, as written."""
+    for m in re.finditer(r'^[^\n]*\b' + name + r'\(', text, re.M):
+        brace, semi = text.find('{', m.end()), text.find(';', m.end())
+        if m.group(0).startswith((' ', '\t', '*', '/')) or brace < 0 or (0 <= semi < brace):
+            continue
+        return text[m.start():text.index('\n}\n', brace) + 3]
+    raise SystemExit(f'{name}: not found')
+
+
+def block(text, start, end):
+    i = text.index(start)
+    return text[i:text.index(end, i) + len(end)]
+
+
+def sources():
+    texts = {f: (KM / f).read_text() for f in {f for f, _ in FUNCTIONS}}
+    r = texts[RENDER]
+    types = '\n'.join([''.join(re.findall(r'^#define AGXW_G17R_HELPER_HOLD_\w+ .*\n', r, re.M)),
+                       block(r, 'enum {\n    AGXW_G17R_CONTAIN_HANDOFF', '};') if 'enum {\n    AGXW_G17R_CONTAIN_HANDOFF' in r
+                       else re.search(r'^(?:typedef )?enum[^{;]*\{\s*AGXW_G17R_CONTAIN_HANDOFF.*?\}[^;]*;', r, re.M | re.S).group(0),
+                       block(r, 'typedef enum _AGXW_G17R_HELPER_HOLD {', '} AGXW_G17R_HELPER_HOLD;'),
+                       block(r, 'typedef struct _AGXW_G17R_PENDING_SUBMIT {', '} AGXW_G17R_PENDING_SUBMIT;')])
+    bodies = [function(texts[f], n) for f, n in FUNCTIONS]
+    protos = [re.sub(r'\s*\{.*', ';', b, count=1, flags=re.S) for b in bodies]
+    return types, '\n'.join(protos) + '\n\n' + '\n'.join(bodies)
+
+
+def build_and_run(out, types, code):
+    out.mkdir(parents=True, exist_ok=True)
+    (out / 'gen-types.h').write_text(types + '\n')
+    (out / 'gen-functions.c').write_text(code)
+    cmd = ['clang', '-std=gnu11', '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined',
+           '-Wall', '-Werror', '-Wno-unused-function', '-Wno-unused-variable', '-Wno-unused-but-set-variable',
+           '-Wno-pointer-bool-conversion', f'-I{out}', *(f'-I{i}' for i in INCLUDES), str(HERE / 'cases.c'),
+           str(CORE / 'agxw_vm.c'), str(CORE / 'agxw_profile.c'), str(CORE / 'agxw_contract.c'), '-o', str(out / 'cases')]
+    b = subprocess.run(cmd, capture_output=True, text=True)
+    if b.returncode:
+        return None, b.stderr
+    r = subprocess.run([str(out / 'cases')], capture_output=True, text=True, timeout=30)
+    return r.returncode, r.stdout + r.stderr
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--out', type=Path, required=True)
+    out = ap.parse_args().out.resolve()
+    types, code = sources()
+    rc, text = build_and_run(out / 'driver', types, code)
+    print(text, end='')
+    if rc != 0:  # a planted error proves nothing on cases that already fail
+        return 1
+
+    def plant(item):
+        name, old, new = item
+        if code.count(old) != 1:
+            return name, f'the driver says this {code.count(old)} times, not once'
+        prc, ptext = build_and_run(out / re.sub(r'\W+', '-', name), types, code.replace(old, new))
+        if prc is None:
+            return name, 'does not build:\n' + ptext
+        own = f'FAIL {name.split()[0]} ' in ptext
+        return name, 'caught' if prc and own else 'NOT CAUGHT by its own case'
+    with cf.ThreadPoolExecutor(4) as pool:
+        planted = dict(pool.map(plant, PLANTED))
+    for name, verdict in planted.items():
+        print(f'planted {name}: {verdict}')
+    ok = rc == 0 and all(v == 'caught' for v in planted.values())
+    (out / 'result.json').write_text(json.dumps({
+        'verdict': 'PASS' if ok else 'FAIL', 'cases': text.strip().splitlines()[-1], 'planted': planted,
+        'sha256': {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
+                   for p in [*(KM / f for f in sorted({f for f, _ in FUNCTIONS})), HERE / 'model.h', HERE / 'cases.c',
+                             Path(__file__).resolve()]}}, indent=1) + '\n')
+    print('PASS' if ok else 'FAIL')
+    return 0 if ok else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -4738,9 +4738,14 @@ static VOID AgxwPagingWalkedWaitNoteLocked(PAGXW_ADAPTER Adapter, ULONGLONG Star
  * under DeviceLock too). Past the bound (the firmware's job timeout, 11 s)
  * the GPU is taken off, confirmed, and the change goes on; an off not
  * confirmed fails the request (detail 198, the one stop). Counted: waits,
- * the longest, the offs. */
+ * the longest, the offs.
+ * Update (NULL for a COPY): work that is only queued, behind a command that
+ * waits for the process's shader helper page, does not hold back an update
+ * that takes no valid entry away. That update may be the one that brings the
+ * page back (integration/agx-wddm-g17-helper-page/FAILURE-MODES.md H4). */
 NTSTATUS AgxwPagingWalkedIdleWaitLocked(
-    PAGXW_ADAPTER Adapter, HANDLE Process, BOOLEAN AnyProcess, UINT Operation, BOOLEAN *LockHeld)
+    PAGXW_ADAPTER Adapter, HANDLE Process, BOOLEAN AnyProcess, UINT Operation,
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update, BOOLEAN *LockHeld)
 {
     ULONGLONG start = 0u;
     ULONGLONG deadline = 0u;
@@ -4751,7 +4756,9 @@ NTSTATUS AgxwPagingWalkedIdleWaitLocked(
         ULONGLONG now;
         LARGE_INTEGER interval;
 
-        if (!AgxwPagingWalkedBusyLocked(Adapter, Process, AnyProcess))
+        if (!AgxwPagingWalkedBusyLocked(Adapter, Process, AnyProcess) ||
+            (Update != NULL && AgxwG17RenderProcessHeldLocked(Adapter, Process) &&
+             AgxwUpdatePageTableTakesNothingLocked(Adapter, Update)))
             break;
         now = KeQueryInterruptTime();
         if (!waited) {

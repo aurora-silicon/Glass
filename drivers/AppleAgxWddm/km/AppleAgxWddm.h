@@ -5964,6 +5964,9 @@ BOOLEAN AgxwG17RenderProcessWalkedLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HA
  * generation in flight or queued, an unproven retirement, a faulted job or a
  * broken VM, or any job on a lost session. */
 BOOLEAN AgxwG17RenderProcessInflightLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HANDLE Process);
+/* Held: TRUE while Process is busy only with commands queued behind one that
+ * waits for its shader helper page (integration/agx-wddm-g17-helper-page/). */
+BOOLEAN AgxwG17RenderProcessHeldLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HANDLE Process);
 /* Reclaim UAT page tables owned by a process that has no remaining live/retained
  * VMs (called from AgxwDestroyProcess under DeviceLock). */
 VOID AgxwG17RenderDestroyProcessLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HANDLE Process);
