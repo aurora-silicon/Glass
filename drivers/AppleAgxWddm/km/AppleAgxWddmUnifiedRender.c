@@ -5712,6 +5712,7 @@ static VOID AgxwG17rUmaPrewarmThreadProc(_In_ PVOID Context)
     LONG lastLeased = 0;
     ULONG idleSecs = 0u;
     BOOLEAN allocFailed = FALSE;
+    BOOLEAN idleTrimmed = FALSE;
     ULONGLONG tightBackoffUntil = 0u;
 
     if (st == NULL || adapter == NULL)
@@ -5749,7 +5750,7 @@ static VOID AgxwG17rUmaPrewarmThreadProc(_In_ PVOID Context)
                 AgxwG17RenderFreePrewarmedUmaChunksUnlocked(deferredFree);
         }
 
-        if (!allocFailed &&
+        if (!allocFailed && !idleTrimmed &&
             InterlockedCompareExchange(&st->PowerSuspended, 0, 0) == 0 &&
             InterlockedCompareExchange(&st->UmaSlabsLive, 0, 0) >=
                 AGXW_G17R_UMA_PREWARM_ACTIVATE_LIVE)
@@ -5884,7 +5885,7 @@ static VOID AgxwG17rUmaPrewarmThreadProc(_In_ PVOID Context)
         if (InterlockedCompareExchangePointer(
                 (PVOID volatile *)&st->UmaDeferredFreeHead, NULL, NULL) != NULL)
             continue;
-        if (!allocFailed &&
+        if (!allocFailed && !idleTrimmed &&
             InterlockedCompareExchange(&st->PowerSuspended, 0, 0) == 0 &&
             InterlockedCompareExchange(&st->UmaSlabsLive, 0, 0) >=
                 AGXW_G17R_UMA_PREWARM_ACTIVATE_LIVE)
@@ -5963,17 +5964,20 @@ static VOID AgxwG17rUmaPrewarmThreadProc(_In_ PVOID Context)
 
                     if (trimHead != NULL)
                         AgxwG17RenderFreePrewarmedUmaChunksUnlocked(trimHead);
+                    idleTrimmed = TRUE;
                 }
             }
             else
             {
                 idleSecs = 0u;
+                idleTrimmed = FALSE;
             }
             lastLeased = leasedNow;
         }
         else
         {
             idleSecs = 0u;
+            idleTrimmed = FALSE;
             lastLeased = InterlockedCompareExchange(&st->UmaSlabsLeased, 0, 0);
         }
     }
