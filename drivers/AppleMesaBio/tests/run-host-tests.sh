@@ -47,13 +47,28 @@ build_and_run_j804() {
     "$out/$name"
 }
 
+build_and_run_sleep() {
+    compiler=$1
+    name=$2
+    shift 2
+
+    "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        "$@" \
+        "$root/AppleMesaBioSleepCore.c" \
+        "$root/tests/AppleMesaBioSleepCoreTests.c" \
+        -o "$out/$name"
+    "$out/$name"
+}
+
 compiler=${CC:-cc}
 build_and_run "$compiler" mesa-bio-core
 build_and_run_j804 "$compiler" mesa-bio-j804
+build_and_run_sleep "$compiler" mesa-bio-sleep
 
 if command -v clang >/dev/null 2>&1; then
     build_and_run clang mesa-bio-core-sanitize -fsanitize=address,undefined
     build_and_run_j804 clang mesa-bio-j804-sanitize -fsanitize=address,undefined
+    build_and_run_sleep clang mesa-bio-sleep-sanitize -fsanitize=address,undefined
 fi
 
 # ---- 2. WBDI ABI transcription ----

@@ -96,6 +96,9 @@
 #define MESA_J804_SBIO_TIMEOUT_MS       5000U
 #define MESA_J804_REBRINGUP_MS          20000U
 #define MESA_J804_IDLE_REFRESH_MS       45000U
+#define MESA_BIO_DRAIN_QUIET_MS         10U
+#define MESA_BIO_DRAIN_MS               200U
+#define MESA_BIO_SENSOR_BACK_TRIES      3U
 #define MESA_J804_LIFT_WAIT_MS          30000U
 #define MESA_J804_SENSOR_OFF_MS         10U
 #define MESA_J804_SENSOR_ON_MS          7U
@@ -2938,6 +2941,45 @@ MesaJ804BringupSensor(PMESA_J804_BACKEND B)
     return rc;
 }
 
+/*
+ * The sensor after a park. The sleep (or the power-off alone) took its patch,
+ * its session and its calibration, so it is calibrated again, and a sensor that
+ * was calibrated in this bring-up goes through the whole of it once more before
+ * its first capture, as Linux does after every resume. After a few failures in
+ * a row the sensor counts as failed (AppleMesaBioSleepCore.h B8, B9).
+ */
+static int
+MesaBioSensorBack(PMESA_J804_BACKEND B)
+{
+    int rc;
+
+    if (!B->SensorOwed)
+        return B->SensorReady ? MESA_BIO_OK : MESA_BIO_EIO;
+
+    B->Calibrated   = FALSE;
+    B->AwaitLift    = FALSE;
+    B->StartPending = FALSE;
+    rc = MesaJ804BringupSensor(B);
+    if (rc == MESA_BIO_OK)
+        rc = MesaJ804BringupSensor(B);
+
+    if (rc != MESA_BIO_OK) {
+        B->SensorReady = FALSE;
+        if (++B->SensorBackFailures >= MESA_BIO_SENSOR_BACK_TRIES) {
+            B->SensorOwed   = FALSE;
+            B->SensorState  = MESA_BIO_SENSOR_FAILURE;
+        } else {
+            B->SensorState  = MESA_BIO_SENSOR_READY; /* the next request tries again */
+        }
+        MesaJ804LogMsg(B, "the sensor did not come back after a park");
+        return rc;
+    }
+
+    B->SensorOwed         = FALSE;
+    B->SensorBackFailures = 0U;
+    return MESA_BIO_OK;
+}
+
 /* ------------------------------------------------------------------ */
 /* Enclave identity <-> WBDI slot mirror helpers                       */
 /* ------------------------------------------------------------------ */
@@ -3476,12 +3518,12 @@ static int J804Status(void *Self, mesa_bio_sensor_state_t *Out)
     if (Out == NULL)
         return MESA_BIO_EINVAL;
 
-    if (B->HwMapped && B->SepAttached)
+    if (B->HwMapped && B->SepAttached && !B->Parked)
         (void)MesaJ804PumpMailbox(B, 16U);
 
     if (B->HasLockState && (B->LockState & MESA_SBIO_LOCK_NEEDS_PASSWORD) != 0U)
         *Out = MESA_BIO_SENSOR_LOCKED_OUT;
-    else if (B->CaptureArmed)
+    else if (B->CaptureArmed || B->KeptCapture)
         *Out = MESA_BIO_SENSOR_BUSY;
     else
         *Out = B->SensorState;
@@ -3497,6 +3539,25 @@ static int J804BeginCapture(void *Self, mesa_bio_purpose_t Purpose,
 
     B->DiagCapBegins++;
     MesaJ804CapNote(B, 100U + (uint32_t)Purpose, 0);
+    if (B->Parked) {
+        /* Started at unpark. An enrolment unparks before it gets here. */
+        if (Purpose == MESA_BIO_PURPOSE_ENROLL || !B->SensorOwed || !B->SbioReady)
+            return MESA_BIO_EIO;
+        if (B->KeptCapture)
+            return MESA_BIO_EBUSY;
+        B->KeptCapture = TRUE;
+        B->KeptPurpose = Purpose;
+        B->KeptFaction = Faction;
+        B->KeptSlot    = Slot;
+        return MESA_BIO_OK;
+    }
+    if (B->SensorOwed) {
+        rc = MesaBioSensorBack(B);
+        if (rc != MESA_BIO_OK) {
+            MesaJ804CapNote(B, 116U, rc);
+            return rc;
+        }
+    }
     if (!B->SensorReady || !B->SbioReady)
         return MESA_BIO_EIO;
     if (B->CaptureArmed)
@@ -3723,6 +3784,7 @@ static int J804Cancel(void *Self)
 {
     PMESA_J804_BACKEND B = (PMESA_J804_BACKEND)Self;
 
+    B->KeptCapture = FALSE;
     if (!B->CaptureArmed)
         return MESA_BIO_OK;
 
@@ -3745,6 +3807,103 @@ static int J804Indicator(void *Self, int On)
     UNREFERENCED_PARAMETER(Self);
     UNREFERENCED_PARAMETER(On);
     return MESA_BIO_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* SoC sleep (AppleMesaBioSleepCore.h)                                  */
+/* ------------------------------------------------------------------ */
+
+int
+MesaBioPark(PMESA_J804_BACKEND B)
+{
+    BOOLEAN capture = B->CaptureArmed;
+
+    if (!B->HwMapped || !B->SepAttached || B->Parked)
+        return 0;
+
+    (void)J804Cancel(B); /* ends the match in the enclave and its context */
+    if (capture) {
+        B->KeptCapture = TRUE;
+        B->KeptPurpose = B->CapturePurpose;
+        B->KeptFaction = B->CaptureFaction;
+        B->KeptSlot    = B->CaptureSlot;
+    }
+    if (B->MatchOpen) { /* kept open between two touches of one prompt */
+        if (B->SbioReady)
+            (void)MesaJ804SbioCallOk(B, MESA_SBIO_OP_MATCH_CANCEL, NULL, 0U, NULL, 0U, NULL);
+        B->MatchOpen = FALSE;
+        MesaJ804CloseAcm(B);
+    }
+    if (B->base.host != NULL && B->base.host->cancel_timer != NULL)
+        B->base.host->cancel_timer(B->base.host_ctx);
+
+    if (B->SensorReady) {
+        (void)MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_sleep);
+        MesaJ804SetSensorPower(B, FALSE);
+        B->SensorReady = FALSE; /* a tick that still comes does nothing */
+        B->SensorOwed  = TRUE;
+    }
+    B->Parked = TRUE;
+    return 1;
+}
+
+int
+MesaBioDrain(PMESA_J804_BACKEND B)
+{
+    ULONGLONG start = MesaJ804NowMs();
+    ULONGLONG quiet = start;
+
+    for (;;) {
+        ULONGLONG now;
+        ULONG     got = MesaJ804PumpMailbox(B, 32U);
+
+        now = MesaJ804NowMs();
+        if (got != 0U)
+            quiet = now;
+        else if (now - quiet >= MESA_BIO_DRAIN_QUIET_MS)
+            return 1;
+        if (now - start >= MESA_BIO_DRAIN_MS)
+            return 0;
+        MesaJ804SleepMs(1U);
+    }
+}
+
+int
+MesaBioMailWaiting(PMESA_J804_BACKEND B)
+{
+    volatile ULONG *status = (volatile ULONG *)((PUCHAR)B->MboxWin.Va + MESA_J804_MBOX_STATUS);
+
+    return (READ_REGISTER_ULONG(status) & MESA_J804_MBOX_RX_OCC_MASK) != 0U;
+}
+
+VOID
+MesaBioUnpark(PMESA_J804_BACKEND B)
+{
+    mesa_bio_result_t res;
+    int rc;
+
+    if (!B->Parked)
+        return;
+    B->Parked = FALSE;
+    rc = MesaBioSensorBack(B);
+    if (!B->KeptCapture)
+        return;
+
+    B->KeptCapture = FALSE;
+    if (rc == MESA_BIO_OK)
+        rc = J804BeginCapture(B, B->KeptPurpose, B->KeptFaction, B->KeptSlot);
+    if (rc == MESA_BIO_OK)
+        return;
+
+    /* B9: Windows asks again, and that tries again. */
+    RtlZeroMemory(&res, sizeof(res));
+    res.verdict       = MESA_BIO_VERDICT_RETRY;
+    res.faction       = B->KeptFaction;
+    res.slot          = MESA_BIO_SLOT_NONE;
+    res.reject_detail = MESA_BIO_REJECT_POOR_QUALITY;
+    res.sequence      = ++B->ResultSequence;
+    if (B->base.host != NULL && B->base.host->complete != NULL)
+        B->base.host->complete(B->base.host_ctx, &res);
 }
 
 static int J804CommitSlot(void *Self, uint8_t Faction, uint8_t Slot)

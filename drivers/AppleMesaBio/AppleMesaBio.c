@@ -1105,6 +1105,7 @@ AppleMesaBioEvtIoDeviceControl(
     }
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
+    AppleMesaBioSleepUse(ctx, IoControlCode);
 
     switch (IoControlCode) {
     case IOCTL_BIOMETRIC_GET_ATTRIBUTES:
@@ -1245,6 +1246,7 @@ AppleMesaBioEvtPrepareHardware(
     }
 #endif
 
+    AppleMesaBioSleepOpen(ctx);
     MESA_LOG(DPFLTR_INFO_LEVEL, "backend '%s' attached\n", ctx->Backend->ops->name);
     return STATUS_SUCCESS;
 }
@@ -1261,7 +1263,7 @@ AppleMesaBioEvtReleaseHardware(
 
     if (ctx->ReattachWorkItem != NULL)
         WdfWorkItemFlush(ctx->ReattachWorkItem);
-
+    AppleMesaBioSleepClose(ctx);
     if (ctx->Backend != NULL) {
         ctx->Backend->ops->release(ctx->Backend);
         ctx->Backend = NULL;
@@ -1350,6 +1352,8 @@ AppleMesaBioEvtReattachWorkItem(
         MESA_LOG(DPFLTR_ERROR_LEVEL,
                  "in-place S4 cold re-attach failed (%d); requesting PnP restart\n", rc);
         WdfDeviceSetFailed(device, WdfDeviceFailedAttemptRestart);
+    } else {
+        AppleMesaBioSleepKick(ctx);
     }
 }
 
@@ -1398,6 +1402,8 @@ AppleMesaBioEvtD0Entry(
     UNREFERENCED_PARAMETER(needsRestart);
     UNREFERENCED_PARAMETER(cancelEnroll);
 #endif
+
+    AppleMesaBioSleepStart(ctx);
     return STATUS_SUCCESS;
 }
 
@@ -1414,6 +1420,7 @@ AppleMesaBioEvtD0Exit(
     /* Wait for any async S4 re-attach to finish before acquiring ctx->Lock. */
     if (ctx->ReattachWorkItem != NULL)
         WdfWorkItemFlush(ctx->ReattachWorkItem);
+    AppleMesaBioSleepStop(ctx);
 
     /* Never leave a capture armed across a power transition: the SEP would be
      * resumed with an operation outstanding that nobody is waiting on. */
