@@ -2962,6 +2962,12 @@ int asi_direct_session_s2r_suspend(struct asi_direct_session *s)
         return ASI_DIRECT_SESSION_OK;
     if (s->s2r_state == ASI_DIRECT_S2R_FAULTED)
         return ASI_DIRECT_SESSION_ERR_STATE;
+    /* S1: no S2R call on a firmware whose tags are not known; the blank
+     * alone keeps the panel dark and the DCP keeps running. */
+    if (!asi_dcp_h17g_client_s2r_capable(&s->client)) {
+        s->s2r_skipped++;
+        return ASI_DIRECT_SESSION_OK;
+    }
 
     if (s->s2r_state == ASI_DIRECT_S2R_REFUSED_OFF) {
         if (s->config.s2r_panel_off_only)
@@ -3203,6 +3209,58 @@ power_display_on:
     return ASI_DIRECT_SESSION_OK;
 }
 
+int asi_direct_s2r_dart_check(const struct asi_direct_s2r_dart_regs *before,
+                              const struct asi_direct_s2r_dart_regs *now,
+                              uint32_t streams, uint32_t *sid,
+                              uint32_t *stray)
+{
+    const uint32_t live_tcr = NTASI_DART_T8110_HANDOFF_TCR_TRANSLATE_ENABLE |
+                              NTASI_DART_T8110_HANDOFF_TCR_BYPASS_DART;
+    const uint32_t valid = NTASI_DART_T8110_HANDOFF_TTBR_VALID;
+    uint32_t i;
+    int live = 0;
+
+    if (sid != NULL)
+        *sid = 0;
+    if (stray != NULL)
+        *stray = 0;
+    if (now == NULL || streams == 0)
+        return ASI_DIRECT_S2R_DART_ARGUMENT;
+    if (before != NULL) {
+        if (now->protect != before->protect)
+            return ASI_DIRECT_S2R_DART_PROTECT;
+        if (now->protect_lock != before->protect_lock)
+            return ASI_DIRECT_S2R_DART_LOCK;
+    }
+    for (i = 0; i < ASI_DIRECT_S2R_DART_SIDS; i++) {
+        uint32_t bit = UINT32_C(1) << i;
+
+        if ((streams & bit) == 0)
+            continue;
+        if (before != NULL) {
+            if (now->tcr[i] != before->tcr[i]) {
+                if (sid != NULL)
+                    *sid = i;
+                return ASI_DIRECT_S2R_DART_TCR;
+            }
+            if (now->ttbr[i] != before->ttbr[i]) {
+                /* S4: off before the sleep, no valid bit either way. */
+                if ((before->enabled & bit) != 0 ||
+                    ((now->ttbr[i] | before->ttbr[i]) & valid) != 0) {
+                    if (sid != NULL)
+                        *sid = i;
+                    return ASI_DIRECT_S2R_DART_TTBR;
+                }
+                if (stray != NULL)
+                    *stray |= bit;
+            }
+        }
+        if ((now->tcr[i] & live_tcr) != 0 || (now->ttbr[i] & valid) != 0)
+            live = 1;
+    }
+    return live ? ASI_DIRECT_S2R_DART_SAME : ASI_DIRECT_S2R_DART_RESET;
+}
+
 int asi_direct_owner_panel_power(struct asi_direct_owner *o,
                                struct asi_direct_session *s,
                                struct asi_direct_gate *g, int on)
@@ -3249,7 +3307,8 @@ int asi_direct_owner_panel_power(struct asi_direct_owner *o,
         g->sleep.hold_last_nits = 0;
         g->sleep.hold_mnits_reports = g->sleep.hold_min_millinits = 0;
         s->window = &o->off_window;
-        if (s->ops.s2r_power_down != NULL && s->ops.s2r_power_up != NULL) {
+        if (s->ops.s2r_power_down != NULL && s->ops.s2r_power_up != NULL &&
+            asi_dcp_h17g_client_s2r_capable(&s->client)) {
             status = asi_direct_session_s2r_suspend(s);
             if (status != ASI_DIRECT_SESSION_OK) {
                 s->window = &o->on_window;
