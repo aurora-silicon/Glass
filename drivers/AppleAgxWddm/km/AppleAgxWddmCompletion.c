@@ -22,25 +22,25 @@
  * desktop frame was therefore held 250-500ms before its copy cost even
  * counted, inside a 2s TDR window. */
 #define AGXW_100NS_PER_MS 10000ll
-/* 500us: off the caller's stack without gating the frame. */
-#define AGXW_SCHEDULER_COMPLETION_DELAY_100NS (AGXW_100NS_PER_MS / 2ll)
+/* 250us: off the caller's stack without gating 120Hz/uncapped frames. */
+#define AGXW_SCHEDULER_COMPLETION_DELAY_100NS (AGXW_100NS_PER_MS / 4ll)
 #define AGXW_PAGING_QUIET_WINDOW_100NS (AGXW_100NS_PER_MS / 4ll)
 /* 100us: high-resolution retry when DxgkCbQueueDpc returns FALSE in the
  * callback-tail window. */
 #define AGXW_SCHEDULER_DPC_RETRY_DELAY_100NS (1000ll)
-/* 2ms.  Armed only while submissions are outstanding on legacy G14.  At 10ms
- * this pump added 5ms mean / 10ms worst-case to every GPU completion -- 30% of
- * a 60Hz frame, and more than a whole frame at 120Hz. */
-#define AGXW_HARDWARE_COMPLETION_POLL_DELAY_100NS (2ll * AGXW_100NS_PER_MS)
+/* 500us.  Armed only while submissions are outstanding on legacy G13/G14.
+ * Tightened from 2ms (1ms mean / 2ms worst-case) to 500us with zero wake
+ * tolerance so non-IRQ render completions stay well under a 120Hz frame. */
+#define AGXW_HARDWARE_COMPLETION_POLL_DELAY_100NS (AGXW_100NS_PER_MS / 2ll)
 /* G17 completion timer rates:
  * - When Pillar 1 hardware GPU completion IRQ (AIC 1126/1130) is active, the
  *   ISR->HighImportance DPC->LOW_REALTIME_PRIORITY completion thread wakes
- *   immediately; the timer uses 250 us during no-IRQ phases (TA split fallback
- *   after the bounded 300 us watch, compute install, or signalled memory
- *   settle), 50 ms as a lost-IRQ watchdog while fences are in flight, and
- *   250 ms when idle.
- * - On legacy no-IRQ firmware (0 interrupts), use 250 us busy / 16 ms idle. */
-#define AGXW_G17_HARDWARE_POLL_BUSY_100NS (2500ll)
+ *   immediately; the timer uses 150 us (zero wake tolerance) during no-IRQ
+ *   phases (TA split fallback after the bounded 300 us watch, compute install,
+ *   or signalled memory settle), 50 ms as a lost-IRQ watchdog while fences are
+ *   in flight, and 250 ms when idle.
+ * - On legacy no-IRQ firmware (0 interrupts), use 150 us busy / 16 ms idle. */
+#define AGXW_G17_HARDWARE_POLL_BUSY_100NS (1500ll)
 #define AGXW_G17_HARDWARE_POLL_IRQ_ACTIVE_100NS (50ll * AGXW_100NS_PER_MS)
 #define AGXW_G17_HARDWARE_POLL_IDLE_100NS (16ll * AGXW_100NS_PER_MS)
 #define AGXW_G17_HARDWARE_POLL_IRQ_WATCHDOG_100NS (250ll * AGXW_100NS_PER_MS)
@@ -1248,7 +1248,10 @@ static BOOLEAN AgxwCompletionArmDeferredWithDelay(
         return TRUE;
     ex_timer = Adapter->SchedulerCompletionExTimer;
     if (ex_timer != NULL) {
-        (void)ExSetTimer(ex_timer, -Delay100ns, 0, NULL);
+        EXT_SET_PARAMETERS timer_params;
+        ExInitializeSetTimerParameters(&timer_params);
+        timer_params.NoWakeTolerance = 0;
+        (void)ExSetTimer(ex_timer, -Delay100ns, 0, &timer_params);
     } else {
         due.QuadPart = -Delay100ns;
         (void)KeSetTimer(
@@ -1379,7 +1382,14 @@ static BOOLEAN AgxwCompletionArmHardwarePollInternal(
     (void)InterlockedIncrement(&Adapter->HardwareCompletionPollArmCount);
     ex_timer = Adapter->HardwareCompletionPollExTimer;
     if (ex_timer != NULL) {
-        (void)ExSetTimer(ex_timer, -delay100ns, 0, NULL);
+        if (poll_tier >= 1) {
+            EXT_SET_PARAMETERS timer_params;
+            ExInitializeSetTimerParameters(&timer_params);
+            timer_params.NoWakeTolerance = 0;
+            (void)ExSetTimer(ex_timer, -delay100ns, 0, &timer_params);
+        } else {
+            (void)ExSetTimer(ex_timer, -delay100ns, 0, NULL);
+        }
     } else {
         due.QuadPart = -delay100ns;
         (void)KeSetTimer(
@@ -2336,7 +2346,11 @@ VOID AgxwCompletionNotePagingActivity(PAGXW_ADAPTER Adapter)
         return;
     ex_timer = Adapter->SchedulerCompletionExTimer;
     if (ex_timer != NULL) {
-        (void)ExSetTimer(ex_timer, -AGXW_PAGING_QUIET_WINDOW_100NS, 0, NULL);
+        EXT_SET_PARAMETERS timer_params;
+        ExInitializeSetTimerParameters(&timer_params);
+        timer_params.NoWakeTolerance = 0;
+        (void)ExSetTimer(
+            ex_timer, -AGXW_PAGING_QUIET_WINDOW_100NS, 0, &timer_params);
     } else {
         due.QuadPart = -AGXW_PAGING_QUIET_WINDOW_100NS;
         (void)KeSetTimer(
@@ -4354,7 +4368,7 @@ static VOID AgxwLegacyDrainRelease(PAGXW_ADAPTER Adapter)
                         BOOLEAN more_wake =
                             AgxwLegacyDrainReleaseCheckWake(Adapter);
                         AgxwCompletionDispatchHardwarePollClaim(
-                            Adapter, claim, IO_NO_INCREMENT);
+                            Adapter, claim, IO_VIDEO_INCREMENT);
                         if (more_wake &&
                             ReadULongAcquire(&Adapter->LegacySchedulerCount) != 0u)
                             (void)AgxwCompletionQueueHardwarePollWorker(Adapter);
@@ -5229,6 +5243,8 @@ NTSTATUS AgxwPreemptCommand(
     if (drain_owned)
         AgxwPreemptDrainRelease(adapter);
     (void)AgxwCompletionKickSchedulerWorker(adapter);
+    if (AgxwUsesAgx3Backend(adapter))
+        (void)AgxwCompletionWakeFromG17Irq(adapter);
     AgxwSubmitDrainGateRelease(adapter);
     return STATUS_SUCCESS;
 }
@@ -6462,6 +6478,54 @@ NTSTATUS AgxwVideoNodePreempt(
     node->PreemptFenceId = Preempt->PreemptionFenceId;
     AgxwVideoNodeQueueNotifyWorker(node);
     KeReleaseSpinLock(&node->Lock, oldIrql);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwVideoNodeResetEngine(
+    PAGXW_ADAPTER Adapter,
+    UINT NodeOrdinal,
+    UINT *LastAbortedFenceId)
+{
+    PAGXW_VIDEO_NODE_STATE node;
+    LARGE_INTEGER nowQpc;
+    KIRQL oldIrql;
+    BOOLEAN needNotify = FALSE;
+    UINT abortedFence = 0u;
+    ULONG i;
+
+    if (LastAbortedFenceId != NULL)
+        *LastAbortedFenceId = 0u;
+    if (Adapter == NULL || LastAbortedFenceId == NULL)
+        return STATUS_INVALID_PARAMETER;
+    node = AgxwVideoNodeGet(Adapter, NodeOrdinal);
+    if (node == NULL || !node->Initialized)
+        return STATUS_INVALID_PARAMETER;
+
+    nowQpc = KeQueryPerformanceCounter(NULL);
+    KeAcquireSpinLock(&node->Lock, &oldIrql);
+    if (node->Active) {
+        abortedFence = (UINT)InterlockedCompareExchange(&node->LastCompletedFence, 0, 0);
+        for (i = 0u; i < node->Count; i++) {
+            ULONG idx = (node->Head + i) % AGXW_VIDEO_NODE_RING_CAPACITY;
+            PAGXW_VIDEO_NODE_SLOT slot = &node->Ring[idx];
+            if (slot->Active) {
+                abortedFence = (UINT)slot->SubmissionFenceId;
+                slot->Done = TRUE;
+            }
+        }
+        AgxwVideoNodeAdvanceLocked(node, nowQpc.QuadPart, &needNotify);
+        node->PreemptPending = FALSE;
+        if (needNotify)
+            AgxwVideoNodeQueueNotifyWorker(node);
+    } else {
+        abortedFence = (UINT)InterlockedCompareExchange(&node->LastCompletedFence, 0, 0);
+    }
+    KeReleaseSpinLock(&node->Lock, oldIrql);
+
+    *LastAbortedFenceId = abortedFence;
+    if (needNotify && KeGetCurrentIrql() == PASSIVE_LEVEL)
+        AgxwVideoNodeFlushNotifyPassive(node);
     return STATUS_SUCCESS;
 }
 

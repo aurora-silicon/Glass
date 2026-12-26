@@ -3447,7 +3447,19 @@ Provider    = %ProviderString%
 ; 0.1.979.0: retire split render-only ACPI\AURA8152 install section, validate
 ; and map all 22 T8152/G18G _CRS windows structurally without pinned J804 PAs,
 ; and thread the _CRS DCP post-office mailbox PA into AppleDisplay.
-DriverVer   = 12/26/2026,0.1.979.0
+; 0.1.980.0: display pacing uplift -- enable FlipImmediate tearing flips with
+; latest-wins slot superseding, raise queued MPO VSync depth to 3 with bounded
+; in-flight FIFO retirement, deliver inline combined MPO3 + CRTC_VSYNC on
+; PASSIVE DCP completions with P-core pinned VSync thread and zero-tolerance
+; active completion polling, and implement WDDM 2.2 periodic frame
+; notifications phase-locked to hardware VBlank.
+; 0.1.981.0: Glass Wave G3 + G6 GPU KMD core -- multi-context hardware TTBAT
+; LRU slot pool across G13-G18, event-driven unlocked idle/paging waits,
+; per-engine TDR + DMA-buffer preemption caps, 50% RAM UMA DedicatedVideoMemory
+; cap uplift, ARM64 2 MiB PTE_CONT contiguous large pages with BBM split,
+; cold-compute targeted cache clean replacing all-core IPI, unified G13-G18 GPU
+; P-state thermal capping, and VRR telemetry + opt-in WDDM PoFx runtime PM.
+DriverVer   = 12/26/2026,0.1.981.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

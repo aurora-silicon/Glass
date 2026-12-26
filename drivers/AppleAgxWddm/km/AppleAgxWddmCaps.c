@@ -173,6 +173,10 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
         caps->PointerCaps.MaskedColor = 1;
     }
 #endif
+    /* AppleDisplay's v3 direct-session contract maps a single primary swap
+     * surface alongside the dedicated hardware cursor plane across M1-M6, so
+     * advertise one hardware overlay/MPO plane truthfully until a multi-layer
+     * v4 scanout ABI exists. */
     caps->MaxOverlays = 1;
     caps->MaxOverlayPlanes = 1;
     caps->SupportNonVGA = TRUE; /* there is no VGA on this platform, ever */
@@ -233,18 +237,20 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * IRQL_UNEXPECTED_VALUE and a boot that never reached ssh), where 0.1.590
      * booted reliably. An unjustified change that buys nothing does not stay. */
     caps->SupportMultiPlaneOverlay = TRUE;
-    /* The DCP request runs on the PASSIVE flip worker and completes at the
-     * panel latch, so it is VSync-only—not an MMIO-immediate MPO engine.
-     * Keep one MPO present outstanding until PresentId/type-10 retirement is
-     * live-proven; the eight software slots are buffering, not proof that
-     * dxgkrnl may safely run eight unretired MPO flips ahead.
+    /* Immediate flips (DXGI_PRESENT_ALLOW_TEARING) are accepted by
+     * SetVidPnSourceAddress{WithMultiPlaneOverlay3} with
+     * HsyncInterruptCompletion = 0 (completing on DDI return while DCP scans
+     * out the newest frame via latest-wins slot superseding), and up to
+     * AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS (3) VSync MPO flips may be
+     * pipelined into the 8-slot flip ring while honoring the backend's
+     * max_outstanding_presents cap dynamically.
      *
-     * CursorScaledWithMultiPlaneOverlayPlane0 stays FALSE: the cursor is drawn
-     * by software into the primary, so no hardware cursor is scaled with the
-     * plane.  HybridAcpiChainingRequired stays FALSE for the same reason
-     * HybridDiscrete/HybridIntegrated do -- there is one adapter. */
-    caps->SupportMultiPlaneOverlayImmediateFlip = FALSE;
-    caps->MaxQueuedMultiPlaneOverlayFlipVSync = 1;
+     * CursorScaledWithMultiPlaneOverlayPlane0 stays FALSE: no hardware cursor
+     * scaling with the plane.  HybridAcpiChainingRequired stays FALSE for the
+     * same reason HybridDiscrete/HybridIntegrated do -- there is one adapter. */
+    caps->SupportMultiPlaneOverlayImmediateFlip = TRUE;
+    caps->MaxQueuedMultiPlaneOverlayFlipVSync =
+        AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS;
 
     /* DXGK_PRESENTATIONCAPS dimensions are 2^(shift + 11).  Leaving this
      * structure zero advertised a 2048x2048 ceiling, smaller than the native
@@ -313,35 +319,32 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * DxgkDdiSetVidPnSourceAddress already programs DCP by MMIO the moment it
      * is called, which IS an immediate MMIO flip. */
     caps->FlipCaps.DdiPresentForIFlip = TRUE;
-    caps->FlipCaps.FlipImmediateMmIo = FALSE;
+    caps->FlipCaps.FlipImmediateMmIo = TRUE;
 
     /* One NTAS0024 FDO owns AGX render/compute and the DCP panel. It is not a
      * hybrid pair and must not trigger dList selection or cross-adapter DWM. */
     caps->HybridDiscrete = FALSE;
     caps->HybridIntegrated = FALSE;
 
-    /* --- scheduling and TDR --- */
-    /* This driver creates and consumes real context handles, so it remains
-     * multi-engine aware. It cannot stop current AGX work or prevent pending
-     * firmware queue entries from running. Its PreemptCommand DDI can only
-     * report natural completion after the whole queue drains. Advertising the
-     * Windows 8 preemption model made dxgkrnl issue mandatory preempts that
-     * this implementation could not finish before TDR. Select the Windows 7
-     * scheduler policy until AGX has a real stop or cancel operation. This is
-     * consistent with the two NONE granularities below. */
+    /* --- scheduling and TDR (Wave G3.3) --- */
+    /* PreemptionCommand cleanly closes admission and acknowledges at the
+     * DMA-buffer boundary (sub-ms IRQ-driven wake on AGX3). Per-engine TDR
+     * resets/contains the affected node/context in DxgkDdiResetEngine before
+     * escalating to full adapter TDR if firmware does not respond. */
     caps->SchedulingCaps.MultiEngineAware = 1;
-    caps->SchedulingCaps.PreemptionAware = 0;
-    /* Per-engine TDR is claimed only when ResetEngine actually resets an
-     * engine. It does not yet (Stage 5), so claiming it would be a lie that
-     * costs a whole-adapter reset the first time a job hangs. */
-    caps->SupportPerEngineTDR = FALSE;
+    caps->SchedulingCaps.PreemptionAware = 1;
+    caps->SupportPerEngineTDR = TRUE;
     caps->PreemptionCaps.GraphicsPreemptionGranularity =
-        D3DKMDT_GRAPHICS_PREEMPTION_NONE;
+        D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
     caps->PreemptionCaps.ComputePreemptionGranularity =
-        D3DKMDT_COMPUTE_PREEMPTION_NONE;
+        D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
 
     caps->SupportSurpriseRemoval = FALSE;
-    caps->SupportRuntimePowerManagement = FALSE;
+    /* G6.4: opt-in WDDM PoFx runtime PM (AgxwEnableRuntimePm, default 0 on AGX3)
+     * so default Modern Standby (Glass#248) & legacy D3 fail-stop remain untouched
+     * unless explicitly enabled for hardware PoFx/DRIPS validation. */
+    caps->SupportRuntimePowerManagement =
+        (Adapter->RuntimePmEnabled && AgxwUsesAgx3Backend(Adapter)) ? TRUE : FALSE;
 
     /* Every allocation is system memory behind the UAT.  This is the bounded
      * software-aperture commit budget, not a claim of dedicated VRAM. */
@@ -4283,17 +4286,104 @@ VOID AgxwCapturePagingDiagnostics(
 
 /* ------------------------------------------------------------------------- */
 
+#define AGXW_POFX_COMPONENT_ENGINE 0u
+#define AGXW_POFX_COMPONENT_MONITOR 1u
+#define AGXW_POFX_COMPONENT_MONITOR_REFRESH 2u
+#define AGXW_POFX_COMPONENT_D3_TRANSITION 3u
+#define AGXW_POFX_COMPONENT_COUNT 4u
+
 static NTSTATUS AgxwQueryNumPowerComponents(
+    PAGXW_ADAPTER Adapter,
     const DXGKARG_QUERYADAPTERINFO *Query)
 {
     if (Query->OutputDataSize < sizeof(UINT)) {
         return STATUS_BUFFER_TOO_SMALL;
     }
 
-    /* Runtime component power management is not advertised in DRIVERCAPS and
-     * no component-power DDIs are registered.  Zero is the complete topology,
-     * not a temporary placeholder. */
-    *(UINT *)Query->pOutputData = 0u;
+    *(UINT *)Query->pOutputData =
+        (Adapter != NULL && Adapter->RuntimePmEnabled &&
+         AgxwUsesAgx3Backend(Adapter))
+            ? AGXW_POFX_COMPONENT_COUNT
+            : 0u;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwQueryPowerComponentInfo(
+    PAGXW_ADAPTER Adapter,
+    const DXGKARG_QUERYADAPTERINFO *Query)
+{
+    UINT componentIndex;
+    DXGK_POWER_RUNTIME_COMPONENT *comp;
+
+    if (Adapter == NULL || !Adapter->RuntimePmEnabled ||
+        !AgxwUsesAgx3Backend(Adapter)) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (Query->pInputData == NULL || Query->InputDataSize < sizeof(UINT)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Query->OutputDataSize < sizeof(DXGK_POWER_RUNTIME_COMPONENT)) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    componentIndex = *(const UINT *)Query->pInputData;
+    if (componentIndex >= AGXW_POFX_COMPONENT_COUNT) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    comp = (DXGK_POWER_RUNTIME_COMPONENT *)Query->pOutputData;
+    RtlZeroMemory(comp, sizeof(*comp));
+
+    switch (componentIndex) {
+    case AGXW_POFX_COMPONENT_ENGINE:
+        comp->ComponentMapping.ComponentType = DXGK_POWER_COMPONENT_ENGINE;
+        comp->ComponentMapping.EngineDesc.NodeIndex = 0u;
+        comp->StateCount = 2u;
+        /* F0: Active GPU execution. */
+        comp->States[0].TransitionLatency = 0ull;
+        comp->States[0].ResidencyRequirement = 0ull;
+        comp->States[0].NominalPower = 15000000u; /* 15 W nominal active */
+        /* F1: Firmware autonomous idle power-gating (1.5 ms idle timeout). */
+        comp->States[1].TransitionLatency = 5000ull;       /* 0.5 ms */
+        comp->States[1].ResidencyRequirement = 50000ull;   /* 5 ms */
+        comp->States[1].NominalPower = 50000u;             /* 50 mW idle */
+        comp->Flags.TransitionTo_F0_OnDx = 1u;
+        RtlCopyMemory(comp->ComponentName, "AGX_ENGINE0", sizeof("AGX_ENGINE0"));
+        break;
+    case AGXW_POFX_COMPONENT_MONITOR:
+        comp->ComponentMapping.ComponentType = DXGK_POWER_COMPONENT_MONITOR;
+        comp->ComponentMapping.MonitorDesc.VidPnTargetID =
+            APPLE_DISPLAY_VIDPN_TARGET_ID;
+        comp->StateCount = 1u;
+        comp->States[0].TransitionLatency = 0ull;
+        comp->States[0].ResidencyRequirement = 0ull;
+        comp->States[0].NominalPower = 3000000u;
+        comp->Flags.ActiveInD3 = 0u;
+        RtlCopyMemory(comp->ComponentName, "DCP_MONITOR", sizeof("DCP_MONITOR"));
+        break;
+    case AGXW_POFX_COMPONENT_MONITOR_REFRESH:
+        comp->ComponentMapping.ComponentType = DXGK_POWER_COMPONENT_MONITOR_REFRESH;
+        comp->ComponentMapping.MonitorRefreshDesc.VidPnSourceID =
+            APPLE_DISPLAY_VIDPN_SOURCE_ID;
+        comp->StateCount = 1u;
+        comp->States[0].TransitionLatency = 0ull;
+        comp->States[0].ResidencyRequirement = 0ull;
+        comp->States[0].NominalPower = 500000u;
+        comp->Flags.ActiveInD3 = 0u;
+        RtlCopyMemory(comp->ComponentName, "DCP_REFRESH", sizeof("DCP_REFRESH"));
+        break;
+    case AGXW_POFX_COMPONENT_D3_TRANSITION:
+        comp->ComponentMapping.ComponentType = DXGK_POWER_COMPONENT_D3_TRANSITION;
+        comp->StateCount = 1u;
+        comp->States[0].TransitionLatency = 0ull;
+        comp->States[0].ResidencyRequirement = 0ull;
+        comp->States[0].NominalPower = 100000u;
+        RtlCopyMemory(comp->ComponentName, "AGX_D3", sizeof("AGX_D3"));
+        break;
+    default:
+        return STATUS_INVALID_PARAMETER;
+    }
+
     return STATUS_SUCCESS;
 }
 
@@ -4571,7 +4661,10 @@ NTSTATUS AgxwQueryAdapterInfo(PAGXW_ADAPTER Adapter,
         status = AgxwQueryPageTableLevelDesc(Adapter, Query);
         break;
     case DXGKQAITYPE_NUMPOWERCOMPONENTS:
-        status = AgxwQueryNumPowerComponents(Query);
+        status = AgxwQueryNumPowerComponents(Adapter, Query);
+        break;
+    case DXGKQAITYPE_POWERCOMPONENTINFO:
+        status = AgxwQueryPowerComponentInfo(Adapter, Query);
         break;
     case DXGKQAITYPE_HISTORYBUFFERPRECISION:
         status = AgxwQueryHistoryBufferPrecision(Query);

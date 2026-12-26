@@ -3368,6 +3368,20 @@ int agxw_g15_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_resul
     return 0;
 }
 
+static uint32_t g15_compute_effort_cap(uint32_t effort, uint32_t max_cap, uint32_t thermal_cap)
+{
+    uint32_t span = (max_cap > 100u) ? (max_cap - 100u) : 0u;
+    uint32_t cap = 100u + (uint32_t)(((uint64_t)effort * (uint64_t)span) / AGXW_G17_EFFORT_MAX);
+    cap = ((cap + 50u) / 100u) * 100u;
+    if (cap < 100u)
+        cap = 100u;
+    if (cap > max_cap)
+        cap = max_cap;
+    if (thermal_cap != 0u && cap > thermal_cap)
+        cap = thermal_cap;
+    return cap;
+}
+
 int agxw_g15_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
 {
     struct agxw_g15_boot_state *s = (b != NULL) ? (struct agxw_g15_boot_state *)b->g15 : NULL;
@@ -3377,13 +3391,7 @@ int agxw_g15_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
         effort = AGXW_G17_EFFORT_MAX;
     uint32_t top_st = (s->chip != NULL) ? s->chip->top_state : G15C_TOP_STATE;
     uint32_t max_cap = top_st * 100u;
-    uint32_t span = (max_cap > 100u) ? (max_cap - 100u) : 0u;
-    uint32_t cap = 100u + (uint32_t)(((uint64_t)effort * (uint64_t)span) / AGXW_G17_EFFORT_MAX);
-    cap = ((cap + 50u) / 100u) * 100u;
-    if (cap < 100u)
-        cap = 100u;
-    if (cap > max_cap)
-        cap = max_cap;
+    uint32_t cap = g15_compute_effort_cap(effort, max_cap, s->thermal_pstate_cap);
     if (cap == s->pstate_cap)
     {
         b->current_effort = effort;
@@ -3391,17 +3399,116 @@ int agxw_g15_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
     }
     uint8_t *g = (uint8_t *)s->init[AGXW_G15_ID_GLOBALS].buf.cpu;
     uint8_t *pp = (uint8_t *)s->init[AGXW_G15_ID_POWER_PERFORMANCE].buf.cpu;
+    if (g == NULL)
+        return AGXW_G17_BOOT_ERR_STATE;
     st32(g, 0x08cu, cap);
     st32(g, 0x090u, cap);
     st32(g, 0x09cu, cap);
     if (pp != NULL)
         st32(pp, 0x2220u, cap);
+    if (b->ops.clean_poc)
+        b->ops.clean_poc(b->ops.context, g + 0x040u, 0x080u);
     barrier(b);
     s->pstate_cap = cap;
     b->current_effort = effort;
     b->perf.updates++;
     b->perf.last_state = cap / 100u;
     return 0;
+}
+
+int agxw_g15_boot_set_pstate_cap(struct agxw_g17_boot *b, uint32_t cap_x100,
+                                 uint32_t power_cap_mw)
+{
+    struct agxw_g15_boot_state *s = (b != NULL) ? (struct agxw_g15_boot_state *)b->g15 : NULL;
+    uint8_t *g;
+    uint8_t *pp;
+    uint32_t top_st, max_cap, thermal_cap, eff_cap, pwr_mw, def_pwr;
+    int has_pwr;
+
+    if (b == NULL || s == NULL || !b->running || b->faulted || b->powered_off)
+        return AGXW_G17_BOOT_ERR_STATE;
+    g = (uint8_t *)s->init[AGXW_G15_ID_GLOBALS].buf.cpu;
+    pp = (uint8_t *)s->init[AGXW_G15_ID_POWER_PERFORMANCE].buf.cpu;
+    if (g == NULL)
+        return AGXW_G17_BOOT_ERR_STATE;
+
+    top_st = (s->chip != NULL) ? s->chip->top_state : G15C_TOP_STATE;
+    max_cap = top_st * 100u;
+    has_pwr = (s->chip != NULL && s->chip->is_t6031_legacy != 0u);
+
+    if (b->default_pstate_cap_a == 0u)
+    {
+        b->default_pstate_cap_a = max_cap;
+        b->default_pstate_cap_c = max_cap;
+    }
+    def_pwr = s->default_max_power_mw;
+    if (has_pwr && def_pwr == 0u)
+    {
+        def_pwr = ld32(g, 0x07cu);
+        if (def_pwr == 0u)
+            def_pwr = (s->chip->chip_id == 0x6030u) ? 40000u : 116739u;
+        s->default_max_power_mw = def_pwr;
+        s->current_max_power_mw = def_pwr;
+        b->default_max_power_mw = def_pwr;
+        b->current_max_power_mw = def_pwr;
+    }
+
+    if (cap_x100 == 0u || cap_x100 >= max_cap)
+    {
+        thermal_cap = 0u;
+    }
+    else
+    {
+        thermal_cap = ((cap_x100 + 50u) / 100u) * 100u;
+        if (thermal_cap < 100u)
+            thermal_cap = 100u;
+        if (thermal_cap > max_cap)
+            thermal_cap = max_cap;
+    }
+
+    if (!has_pwr || def_pwr == 0u || power_cap_mw == 0u || power_cap_mw >= def_pwr)
+    {
+        pwr_mw = def_pwr;
+    }
+    else
+    {
+        pwr_mw = power_cap_mw < 3000u ? 3000u : power_cap_mw;
+    }
+
+    s->thermal_pstate_cap = thermal_cap;
+    /* Effective ceiling: respect both current effort and thermal cap. When effort == 0
+     * (uninitialized or idle) and cap is being set/released directly, target thermal_cap
+     * or max_cap unless effort was already lowered below it. */
+    if (b->current_effort != 0u)
+        eff_cap = g15_compute_effort_cap(b->current_effort, max_cap, thermal_cap);
+    else
+        eff_cap = (thermal_cap != 0u) ? thermal_cap : max_cap;
+
+    if (eff_cap == s->pstate_cap && (!has_pwr || pwr_mw == s->current_max_power_mw))
+    {
+        b->current_pstate_cap = (thermal_cap != 0u) ? thermal_cap : max_cap;
+        b->current_max_power_mw = pwr_mw;
+        return AGXW_G17_BOOT_OK;
+    }
+
+    st32(g, 0x08cu, eff_cap);
+    st32(g, 0x090u, eff_cap);
+    st32(g, 0x09cu, eff_cap);
+    if (has_pwr && def_pwr != 0u)
+        st32(g, 0x07cu, pwr_mw);
+    if (pp != NULL)
+        st32(pp, 0x2220u, eff_cap);
+    if (b->ops.clean_poc)
+        b->ops.clean_poc(b->ops.context, g + 0x040u, 0x080u);
+    barrier(b);
+
+    s->pstate_cap = eff_cap;
+    s->current_max_power_mw = pwr_mw;
+    b->current_pstate_cap = (thermal_cap != 0u) ? thermal_cap : max_cap;
+    b->current_max_power_mw = pwr_mw;
+    b->perf.updates++;
+    b->perf.last_state = eff_cap / 100u;
+    return AGXW_G17_BOOT_OK;
 }
 
 int agxw_g15_boot_read_perf(const struct agxw_g17_boot *b, struct agxw_g17_perf_snapshot *out)

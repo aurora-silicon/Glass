@@ -38,4 +38,54 @@ static inline int agxw_vsync_callback_next_due(int64_t StoredDue, int64_t Now,
     return 1;
 }
 
+/* Computes the next deadline (AnchorVsync + k * Period - Offset) in
+ * performance-counter ticks for a WDDM 2.2+ periodic frame notification.
+ *
+ * Preconditions: Period > 0, 0 <= Offset <= Period, MinDelay >= 0, Next != 0.
+ * Guarantees:
+ * - Returned *Next >= Now + MinDelay (never fires immediately / storms).
+ * - When PrevDue > 0, *Next >= PrevDue + Period / 2 (re-phasing or early
+ *   timer jitter never produces two notifications for the same frame).
+ * - Bounded arithmetic: cannot overflow int64_t even when AnchorVsync is
+ *   unset or far from Now (falls back to Now + Period - Offset). */
+static inline int agxw_periodic_frame_next_due(
+    int64_t AnchorVsync, int64_t PrevDue, int64_t Now,
+    int64_t Period, int64_t Offset, int64_t MinDelay, int64_t *Next)
+{
+    int64_t floor_due;
+    int64_t base;
+    int64_t diff;
+    int64_t next;
+
+    if (Period <= 0 || Offset < 0 || Offset > Period || MinDelay < 0 ||
+        Next == 0)
+        return 0;
+
+    floor_due = Now + MinDelay;
+    if (PrevDue > 0) {
+        int64_t min_from_prev = PrevDue + (Period / 2);
+        if (min_from_prev > floor_due)
+            floor_due = min_from_prev;
+    }
+
+    if (AnchorVsync <= 0 ||
+        (Now > AnchorVsync && (Now - AnchorVsync) > 64 * Period) ||
+        (AnchorVsync > Now && (AnchorVsync - Now) > 64 * Period)) {
+        base = Now + Period - Offset;
+    } else {
+        base = AnchorVsync - Offset;
+    }
+
+    if (base >= floor_due) {
+        diff = base - floor_due;
+        next = base - (diff / Period) * Period;
+    } else {
+        diff = floor_due - base;
+        next = base + ((diff + Period - 1) / Period) * Period;
+    }
+
+    *Next = next;
+    return 1;
+}
+
 #endif /* AGXW_VSYNC_SCHEDULE_H */
