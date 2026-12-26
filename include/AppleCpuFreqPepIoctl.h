@@ -58,3 +58,35 @@ typedef struct _APPLE_CPUFREQ_PEP_STATUS {
     ULONG FastDieFailures;       /* Requests that failed or were not answered in time */
     ULONG FastDieBackups;        /* Times the die reached the target */
 } APPLE_CPUFREQ_PEP_STATUS;
+
+/* The memory and fabric speed floor (AppleMemoryFloorCore.h). Mode 0: this part is off. */
+#define IOCTL_APPLE_CPUFREQ_MEMORY_FLOOR_STATUS \
+    CTL_CODE(APPLE_CPUFREQ_DEVICE_TYPE, 0x801u, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define APPLE_CPUFREQ_MEMORY_FLOOR_STATUS_VERSION 1u
+
+/* MemFloorMode in Services\AppleCpuFreqPep. */
+#define APPLE_MEMORY_FLOOR_MODE_OFF    0u
+#define APPLE_MEMORY_FLOOR_MODE_VOTERS 1u    /* let the PMP's, CLPC's and AP's votes count */
+#define APPLE_MEMORY_FLOOR_MODE_FOLLOW 2u    /* and hold the floor by demand */
+
+typedef struct _APPLE_CPUFREQ_MEMORY_FLOOR_STATUS {
+    ULONG Version;
+    ULONG Mode;
+    ULONG Attached;              /* One bit per unit: 1 GPU, 2 ANE */
+    ULONG Following;             /* The floor moves with demand */
+    ULONG GaveUp;                /* 0, or 1: someone else wrote the word, 2: writes did not stick */
+    ULONG RestFloor;
+    ULONG Word;                  /* Last voted: 4 bits per rail (DCS, fabric) */
+    ULONG Reasons;               /* 1 CPU, 2 GPU, 4 ANE, 8 held after the last demand */
+    ULONG Floor[4];              /* Live, per agent: PMP, CLPC, GFX, AP */
+    ULONG Counted[4];            /* What the PMC counts of it */
+    ULONG Enable[3];             /* Live, per rail: one bit per agent */
+    ULONG EnableAtBoot[3];
+    ULONG EnableLost;            /* Times the bits were gone */
+    ULONG Errors;
+    ULONG Samples;
+    ULONG Writes;
+    ULONG GpuReports;
+    ULONG GpuPermille;
+    ULONGLONG StateMs[2][8];     /* Time per rail and state */
+} APPLE_CPUFREQ_MEMORY_FLOOR_STATUS;

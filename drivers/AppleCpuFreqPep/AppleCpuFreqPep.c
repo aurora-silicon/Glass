@@ -17,6 +17,7 @@
 #include "AppleAdtCore.h"
 #include "AppleCpuFreqCore.h"
 #include "AppleCpuFreqPepIoctl.h"
+#include "AppleMemoryFloor.h"
 #include "AppleSocSleepGateCore.h"
 #include "../AppleSmcGpio/AppleSmcGpioIoctl.h"
 #include "../ApplePmp/ApplePmpIoctl.h"
@@ -1031,6 +1032,7 @@ UpdateStandbyEpoch(BOOLEAN UpdateDisplay, BOOLEAN NewDisplayOff,
     InterlockedExchange(&gDisplayOff, dispOff ? 1 : 0);
     InterlockedExchange(&gStandbyDisplayOff, dispOff ? 1 : 0);
     InterlockedExchange(&gLowPowerEpoch, lpe ? 1 : 0);
+    MemoryFloorDisplay(dispOff || lpe);
 
     if (clampNow) {
         ClampAllDomainsMinOpp();
@@ -1042,6 +1044,36 @@ UpdateStandbyEpoch(BOOLEAN UpdateDisplay, BOOLEAN NewDisplayOff,
     }
     return act != APPLE_CPUFREQ_SLEEP_ACT_NONE;
 }
+
+/* What the memory speed floor asks about the clusters (AppleMemoryFloor.c). */
+static ULONG
+MemoryFloorClusterOfCpu(ULONG Cpu)
+{
+    return Cpu < APPLE_CPUFREQ_CORE_MAX_CPUS && gCpus[Cpu].Registered ? gCpus[Cpu].Domain : MAXULONG;
+}
+
+static ULONG
+MemoryFloorLevelPct(ULONG Cluster)
+{
+    const APPLE_PEP_DOMAIN *d = &gDomains[Cluster];
+    const ULONG top = AppleCpuFreqStateMhz(gProfile, Cluster, d->MaxState);
+    ULONG state = (ULONG)d->CurrentState;
+
+    /* On its way up already: the clock changes in steps, after this. */
+    if (d->HasPendingTarget && d->TargetState > state)
+        state = d->TargetState;
+    return top != 0u ? AppleCpuFreqStateMhz(gProfile, Cluster, state) * 100u / top : 100u;
+}
+
+static BOOLEAN
+MemoryFloorLowPower(VOID)
+{
+    return gLowPowerActive != 0;
+}
+
+static MEMORY_FLOOR_CPUS gMemoryFloorCpus = {
+    0u, APPLE_CPUFREQ_CORE_MAX_CPUS, MemoryFloorClusterOfCpu, MemoryFloorLevelPct, MemoryFloorLowPower
+};
 
 static BOOLEAN
 PepDeviceNotify(ULONG Notification, PVOID Data)
@@ -1352,6 +1384,7 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         BOOLEAN platformEnter = (p->PlatformState == 0u);
         if (plat1Ok && (p->ProcessorState == 0u || (gDeepWfiSupported && p->ProcessorState == 1u))) {
             InterlockedExchange(&cpu->IsIdle, 1);
+            MemoryFloorIdleEnter((ULONG)(cpu - gCpus));
             if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) == 0 &&
                 InterlockedCompareExchange(&gAuraSleepPrepared, 0, 0) != 0 &&
                 (InterlockedCompareExchange(&gLowPowerEpoch, 0, 0) != 0 ||
@@ -1372,6 +1405,7 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
             }
             PlatformIdleLeave();
             SocGateIdleExit();
+            MemoryFloorIdleExit((ULONG)(cpu - gCpus));
             InterlockedExchange(&cpu->IsIdle, 0);
             InterlockedIncrement64(&gIdleExecutes);
             p->Status = STATUS_SUCCESS;
@@ -1379,6 +1413,7 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         }
         if (p->ProcessorState == 0u && plat0Ok) {
             InterlockedExchange(&cpu->IsIdle, 1);
+            MemoryFloorIdleEnter((ULONG)(cpu - gCpus));
             if (platformEnter) {
                 InterlockedIncrement64(&gPlatformIdleEntries);
                 InterlockedExchange64(&gPlatformIdleStart, (LONG64)ReadGenericTimerCount());
@@ -1386,6 +1421,7 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
             __asm__ volatile("dsb sy\n\twfi" ::: "memory");
             PlatformIdleLeave();
             SocGateIdleExit();
+            MemoryFloorIdleExit((ULONG)(cpu - gCpus));
             InterlockedExchange(&cpu->IsIdle, 0);
             InterlockedIncrement64(&gIdleExecutes);
             p->Status = STATUS_SUCCESS;
@@ -1393,6 +1429,7 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         }
         if (gDeepWfiSupported && p->ProcessorState == 1u && plat0Ok) {
             InterlockedExchange(&cpu->IsIdle, 1);
+            MemoryFloorIdleEnter((ULONG)(cpu - gCpus));
             if (platformEnter) {
                 InterlockedIncrement64(&gPlatformIdleEntries);
                 InterlockedExchange64(&gPlatformIdleStart, (LONG64)ReadGenericTimerCount());
@@ -1400,6 +1437,7 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
             ExecuteAuraDeepWfi();
             PlatformIdleLeave();
             SocGateIdleExit();
+            MemoryFloorIdleExit((ULONG)(cpu - gCpus));
             InterlockedExchange(&cpu->IsIdle, 0);
             InterlockedIncrement64(&gDeepIdleExecutes);
             InterlockedIncrement64(&gIdleExecutes);
@@ -1512,9 +1550,11 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
             KIRQL oldIrql;
             ULONG aggState = desiredState;
             ULONG targetState;
+            ULONG before;
             ULONG i;
 
             KeAcquireSpinLock(&d->Lock, &oldIrql);
+            before = (ULONG)InterlockedCompareExchange(&d->CurrentState, 0, 0);
             /* SW_ANY cluster aggregation: never let an idle or low-load sibling
              * core slam a shared clock domain down while another active core in
              * the same cluster still wants a higher P-state (e.g. dwm.exe on
@@ -1537,6 +1577,8 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
             if (!NT_SUCCESS(st))
                 d->Failures++;
             KeReleaseSpinLock(&d->Lock, oldIrql);
+            if (NT_SUCCESS(st) && targetState > before)
+                MemoryFloorRising(cpu->Domain);
 
             if (NT_SUCCESS(st)) {
                 p->DesiredPerformance =
@@ -2077,6 +2119,7 @@ ThermalMonitorThread(PVOID Context)
     HANDLE smcHandle = NULL;
     PFILE_OBJECT smcFile = NULL;
     PDEVICE_OBJECT smcDev = NULL;
+    BOOLEAN memoryFloorArmed = FALSE;
     LARGE_INTEGER delay;
 
     UNREFERENCED_PARAMETER(Context);
@@ -2106,6 +2149,8 @@ ThermalMonitorThread(PVOID Context)
                                         KernelMode, FALSE, NULL);
             continue;
         }
+        if (!memoryFloorArmed)
+            memoryFloorArmed = MemoryFloorArm();
         if (smcHandle == NULL &&
             OpenDeviceInterface(&kAppleSmcInterfaceGuid, &smcHandle, &smcFile, &smcDev)) {
             APPLE_PEP_SMC_CTX smcCtx;
@@ -2258,8 +2303,16 @@ PepControlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
     UNREFERENCED_PARAMETER(DeviceObject);
     if (s->MajorFunction == IRP_MJ_DEVICE_CONTROL) {
-        if (s->Parameters.DeviceIoControl.IoControlCode !=
-            IOCTL_APPLE_CPUFREQ_PEP_STATUS) {
+        if (s->Parameters.DeviceIoControl.IoControlCode == IOCTL_APPLE_CPUFREQ_MEMORY_FLOOR_STATUS) {
+            if (s->Parameters.DeviceIoControl.OutputBufferLength <
+                sizeof(APPLE_CPUFREQ_MEMORY_FLOOR_STATUS)) {
+                status = STATUS_BUFFER_TOO_SMALL;
+            } else {
+                MemoryFloorStatus((APPLE_CPUFREQ_MEMORY_FLOOR_STATUS *)Irp->AssociatedIrp.SystemBuffer);
+                info = sizeof(APPLE_CPUFREQ_MEMORY_FLOOR_STATUS);
+            }
+        } else if (s->Parameters.DeviceIoControl.IoControlCode !=
+                   IOCTL_APPLE_CPUFREQ_PEP_STATUS) {
             status = STATUS_INVALID_DEVICE_REQUEST;
         } else if (s->Parameters.DeviceIoControl.OutputBufferLength <
                    FIELD_OFFSET(APPLE_CPUFREQ_PEP_STATUS, FastDieState)) {
@@ -2944,8 +2997,10 @@ PowerStateCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argument2)
             KeReleaseSpinLock(&dom->Lock, domIrql);
         }
         (VOID)UpdateStandbyEpoch(TRUE, FALSE, TRUE, FALSE);
+        MemoryFloorSuspend(TRUE);
         return;
     }
+    MemoryFloorSuspend(FALSE);
 
     /* Resuming to S0: cold Aura EL2 has no prepared sleep epoch. Reset cached
      * sleep state and stale pre-hibernate DVFS state, restore cluster P-states,
@@ -3184,6 +3239,8 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         gAuraHasSocSleep = gSleep.HasSocSleep ? TRUE : FALSE;
     }
 
+    gMemoryFloorCpus.Clusters = gProfile->DomainCount;
+    MemoryFloorStart(gProfile->MemoryFloor, &gMemoryFloorCpus, gLpmKey);
     EntryTraceWrite(6u, STATUS_PENDING);
     gRegistrationStatus = PoFxRegisterPlugin(&pepInfo, &gKernelInfo);
     if (!NT_SUCCESS(gRegistrationStatus)) {
