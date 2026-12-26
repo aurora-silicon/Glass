@@ -25,7 +25,8 @@ typedef struct _BUS_CONTEXT {
     BOOLEAN InitialDrain,ColdAdmitted,Closing,ResourcesHeld;
     volatile LONG ConfigReferences;
     ULONG StopCount,StopTrail[12][2]; /* AppleCentauriBusStopV1: step, status */
-    volatile LONG RecoveryRequested; /* one owner restart per start */
+    volatile LONG RecoveryRequested; /* one fault-recovery restart per start */
+    volatile LONG ResumeRequested; /* one standby/hibernate resume restart per start */
     BOOLEAN Suspended; /* D3 hibernate: the N1 is clamped, D0 must reload */
     BOOLEAN WarmSuspended; /* D3 warm S0ix: N1 kept alive; D0 verifies hardware liveness */
     BOOLEAN StandbyClamped; /* Modern Standby SoC sleep: clamped + DART SID0 disabled before sleep */
@@ -560,7 +561,10 @@ static VOID BusRecover(PVOID Context,ULONG Function,ULONG Reason,BOOLEAN Capture
     rec[0]=0x31594243u;rec[1]++;rec[3]=Function;rec[4]=Reason;
     for(i=0;i<4;i++){LONGLONG t=(LONGLONG)rec[6+2*i]|((LONGLONG)rec[7+2*i]<<32);if(t && now.QuadPart-t<BUS_RECOVERY_WINDOW)recent++;}
     if(InterlockedExchange(&b->RecoveryRequested,1))outcome=3;
-    else if(recent>=BUS_RECOVERY_LIMIT)outcome=2;
+    else if(recent>=BUS_RECOVERY_LIMIT) {
+        outcome=2;
+        (void)InterlockedExchange(&b->RecoveryRequested,0);
+    }
     else outcome=1;
     if(outcome!=1)rec[2]++;
     else{for(i=3;i>0;i--){rec[6+2*i]=rec[4+2*i];rec[7+2*i]=rec[5+2*i];}rec[6]=now.LowPart;rec[7]=(ULONG)now.HighPart;}
@@ -657,7 +661,7 @@ static VOID BusStandbyWork(WDFWORKITEM Item) {
     epochActive=g!=NULL && g->EpochActive!=0 && g->GenerationValid!=0;
     if(b->StandbyClamped) {
         if(!b->Closing && (!displayOff || !epochActive)) {
-            if(!InterlockedExchange(&b->RecoveryRequested,1) && b->ResumeWork) {
+            if(!InterlockedExchange(&b->ResumeRequested,1) && b->ResumeWork) {
                 WdfWorkItemEnqueue(b->ResumeWork);BusMark(b,0x18,STATUS_SUCCESS);
             }
         }
@@ -688,7 +692,9 @@ static VOID BusStandbyWork(WDFWORKITEM Item) {
     epochActive=g->EpochActive!=0 && g->GenerationValid!=0;
     WdfWaitLockAcquire(b->Lock,NULL);
     if(b->Closing || b->Suspended || !b->ResourcesHeld || !b->Provider.OwnerHeld ||
-       b->Provider.Core.phase!=CEN_READY || !displayOff || !epochActive) {
+       b->Provider.Core.phase!=CEN_READY || !displayOff || !epochActive ||
+       (b->Provider.Leases[0].Live && !q0Done) ||
+       (b->Provider.Leases[1].Live && !q1Done)) {
         WdfWaitLockRelease(b->Lock);
         if(q1Done)(void)q1(c1,FALSE);
         if(q0Done)(void)q0(c0,FALSE);
@@ -701,14 +707,14 @@ static VOID BusStandbyWork(WDFWORKITEM Item) {
         BusMark(b,0x17,STATUS_SUCCESS);
         WdfWaitLockRelease(b->Lock);
         if(InterlockedCompareExchange(&b->DisplayOff,0,0)==0 || !g->EpochActive) {
-            if(!InterlockedExchange(&b->RecoveryRequested,1) && b->ResumeWork) {
+            if(!InterlockedExchange(&b->ResumeRequested,1) && b->ResumeWork) {
                 WdfWorkItemEnqueue(b->ResumeWork);BusMark(b,0x18,STATUS_SUCCESS);
             }
         }
     } else {
         BusMark(b,0x19,STATUS_DEVICE_HARDWARE_ERROR);
         WdfWaitLockRelease(b->Lock);
-        if(!InterlockedExchange(&b->RecoveryRequested,1) && b->ResumeWork)
+        if(!InterlockedExchange(&b->ResumeRequested,1) && b->ResumeWork)
             WdfWorkItemEnqueue(b->ResumeWork);
     }
     WdfWaitLockRelease(b->StandbyLock);
@@ -750,6 +756,7 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
         b->Suspended=FALSE;
         b->StandbyClamped=FALSE;
         (void)InterlockedExchange(&b->RecoveryRequested,0);
+        (void)InterlockedExchange(&b->ResumeRequested,0);
     }
     count=WdfCmResourceListGetCount(Translated);
     if(count<6 || count>24 || WdfCmResourceListGetCount(Raw)!=count)return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -928,7 +935,7 @@ NTSTATUS BusD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
     if(needReload) {
         /* No new leases and no consumer recovery calls on this load. */
         WdfWaitLockAcquire(b->Lock,NULL);b->Provider.Closing=TRUE;WdfWaitLockRelease(b->Lock);
-        if(!InterlockedExchange(&b->RecoveryRequested,1) && b->ResumeWork) {
+        if(!InterlockedExchange(&b->ResumeRequested,1) && b->ResumeWork) {
             WdfWorkItemEnqueue(b->ResumeWork);BusMark(b,0x11,(NTSTATUS)Previous);
         } else BusMark(b,0x14,(NTSTATUS)Previous);
         return STATUS_SUCCESS;
