@@ -62,6 +62,8 @@ sources=(
     "$driver/AppleCpuFreqCore.c"
     "$driver/AppleCpuFreqPep.c"
     "$driver/AppleSocSleepGateCore.c"
+    "$driver/AppleMemoryFloorCore.c"
+    "$driver/AppleMemoryFloor.c"
 )
 objects=()
 for source in $sources; do

@@ -163,6 +163,11 @@ void apple_pmp_report_init(struct apple_pmp_report *rep,
 bool apple_pmp_report_is_ready(struct apple_pmp_report *rep);
 void apple_pmp_report_mark_crashed(struct apple_pmp_report *rep);
 void apple_pmp_report_sample_telemetry(struct apple_pmp_report *rep);
+/* The fast die-temperature effort, one byte per CPU cluster, and when the PMP published it (24 MHz
+ * ticks, 0: never, or not known this time). The PMP publishes when the effort changes, so a steady
+ * one keeps its stamp. False when the PMP does not run or has no effort: both then say nothing. */
+bool apple_pmp_report_fast_die_effort(struct apple_pmp_report *rep, uint32_t *effort,
+                                      uint64_t *stamp);
 void apple_pmp_report_pre_seed_boot_devices(struct apple_pmp_report *rep);
 void apple_pmp_report_claim_boot_devices(struct apple_pmp_report *rep);
 int  apple_pmp_report_init_mcache(struct apple_pmp_report *rep);

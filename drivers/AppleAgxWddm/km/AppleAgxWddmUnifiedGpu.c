@@ -127,6 +127,8 @@ struct agxw_g17_platform
     PUCHAR gfx_data_view;
     /* T8142 PMC voter interface (integration/agx-wddm-g17-pmc), job probe only. */
     PUCHAR pmc_windows[2];
+    APPLE_MEMORY_FLOOR_INTERFACE *memory_floor; /* holds the floor for us, once Attach said so */
+    BOOLEAN memory_floor_asked; /* only the first look needs PASSIVE_LEVEL, and only it is made there */
     ULONG pmc_floor;    /* 0 capture only (default), 1 CLPC-style DCS/fabric floor for the jobs */
     ULONG trace_flags;  /* firmware trace classes for an armed job (default recovery 0x200) */
     struct agxw_g17_pmc pmc;
@@ -2531,8 +2533,41 @@ static BOOLEAN AgxwG17SessionLowerRoot(struct agxw_g17_platform *P)
     return P->config.lower_root.cpu_cookie != 0u;
 }
 
+/* TRUE: AppleCpuFreqPep holds the DCS/fabric floor and follows our reports, so nothing here may touch
+ * the voters. FALSE: nobody does, and the floor is ours as before. */
+static BOOLEAN AgxwG17SessionAttachFloor(struct agxw_g17_platform *P)
+{
+    APPLE_MEMORY_FLOOR_INTERFACE *floor = P->memory_floor;
+
+    if (P->pmc_floor == 0u)
+        return FALSE;
+    if (floor == NULL && P->memory_floor_asked)
+        return FALSE;
+    P->memory_floor_asked = TRUE;
+    if (floor == NULL)
+    {
+        UNICODE_STRING name;
+        OBJECT_ATTRIBUTES oa;
+        PCALLBACK_OBJECT callback = NULL;
+
+        RtlInitUnicodeString(&name, APPLE_MEMORY_FLOOR_CALLBACK_NAME);
+        InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+        if (!NT_SUCCESS(ExCreateCallback(&callback, &oa, FALSE, TRUE)))
+            return FALSE;
+        ExNotifyCallback(callback, APPLE_MEMORY_FLOOR_HELLO, &floor);
+        ObDereferenceObject(callback);
+    }
+    if (floor == NULL || floor->Version != APPLE_MEMORY_FLOOR_VERSION ||
+        floor->Size < sizeof(*floor) || !floor->Attach(AppleMemoryFloorGpu))
+        floor = NULL;
+    P->memory_floor = floor;
+    return floor != NULL;
+}
+
 static VOID AgxwG17SessionRaiseFloor(struct agxw_g17_platform *P)
 {
+    if (AgxwG17SessionAttachFloor(P))
+        return;
     if (P->pmc_floor != 0u && P->pmc_windows[0] != NULL && P->pmc_windows[1] != NULL)
     {
         struct agxw_g17_pmc_ops pmcOps = {P, AgxwG17PmcRead32, AgxwG17PmcWrite32};
@@ -2850,7 +2885,7 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
             agxw_g17_pmc_init(&p->pmc, (p->pmc_windows[0] && p->pmc_windows[1]) ? &pmcOps : NULL);
             if (p->pmc_windows[0] && p->pmc_windows[1])
             {
-                if (p->pmc_floor)
+                if (p->pmc_floor && !AgxwG17SessionAttachFloor(p))
                     (VOID)agxw_g17_pmc_raise(&p->pmc);
                 else
                     agxw_g17_pmc_capture(&p->pmc, &p->pmc.before);
@@ -3002,6 +3037,8 @@ NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter)
     r = agxw_g17_boot_stop_retained(AgxwG17SessionBoot(Adapter));
     if (r == 0)
     {
+        if (p != NULL && p->memory_floor != NULL)
+            p->memory_floor->Report(AppleMemoryFloorGpu, false);
         if (p != NULL && p->pmc.raised)
             (VOID)agxw_g17_pmc_restore(&p->pmc);
         AgxwG17IrqSilence(Adapter);
@@ -3053,6 +3090,8 @@ NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 
                     ((ULONG64)(r.control[1] & 0xffffu) << 16) | (ULONG64)(r.status[1] & 0xffffu);
         return STATUS_INVALID_DEVICE_STATE;
     }
+    if (p->memory_floor != NULL)
+        p->memory_floor->Report(AppleMemoryFloorGpu, false);
     if (p->pmc.raised)
         (VOID)agxw_g17_pmc_restore(&p->pmc);
     (VOID)InterlockedExchange(&p->dead, 1);
@@ -3083,6 +3122,8 @@ NTSTATUS AgxwG17SessionSuspendGpuOffLocked(PAGXW_ADAPTER Adapter)
     }
     if (agxw_g17_boot_gpu_off(&p->boot, &r) != 0)
         return STATUS_DEVICE_HARDWARE_ERROR;
+    if (p->memory_floor != NULL)
+        p->memory_floor->Report(AppleMemoryFloorGpu, false);
     if (p->pmc.raised)
         (VOID)agxw_g17_pmc_restore(&p->pmc);
     p->boot.suspended_off = 1u;
@@ -3171,6 +3212,14 @@ VOID AgxwG17SessionPmcCounters(PAGXW_ADAPTER Adapter, ULONG *Raised, LONG *Statu
         *Raised = p != NULL ? p->pmc.raised : 0u;
     if (Status != NULL)
         *Status = p != NULL ? p->pmc.status : 0;
+}
+
+VOID AgxwG17SessionReportWork(PAGXW_ADAPTER Adapter, BOOLEAN Working)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+
+    if (p != NULL && p->memory_floor != NULL)
+        p->memory_floor->Report(AppleMemoryFloorGpu, Working != FALSE);
 }
 
 const uint8_t *AgxwG17SessionGfxData(PAGXW_ADAPTER Adapter)
