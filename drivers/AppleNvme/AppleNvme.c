@@ -4118,6 +4118,7 @@ ReturnFailed(
     ULONG cpuStatus = CpuRead32(Adapter, NTASI_ASC_CPU_STATUS);
     ULONG bootStatus = NvmeRead32(Adapter, NTASI_ANS_REG_BOOT_STATUS);
 
+    Adapter->SleepReturnFailed = TRUE;
     Adapter->SleepLastStatus = Status;
     ANS_LOG("SoC sleep: the disk did NOT come back: stage=%d step=%lu status=%d "
             "CPU_CONTROL=%08lx CPU_STATUS=%08lx boot=%08lx rx=%lu "
@@ -6757,7 +6758,10 @@ AppleNvmeHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
 
         ntasi_ans_sleep_expect_stop(&adapter->Sleep, false); /* R9 */
         if (power->DevicePowerState == StorPowerDeviceD0) {
-            if (adapter->SleepParked && adapter->DumpMode == 0)
+            if (adapter->SleepReturnFailed) {
+                ANS_LOG("power SRB D0: refusing cold start after failed SoC sleep return\n");
+                adapter->HardwareReady = FALSE;
+            } else if (adapter->SleepParked && adapter->DumpMode == 0)
                 adapter->HardwareReady = ReturnFromSocSleep(adapter);
             else if (!adapter->HardwareReady && adapter->DumpMode == 0)
                 adapter->HardwareReady = RestartAfterPowerDown(adapter);
@@ -6795,15 +6799,22 @@ AppleNvmeHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
                         false, true);
 
                 if (power->PowerAction == StorPowerActionNone &&
-                    AppleNvmeSocSleep != 0 && AppleNvmeMember.Gate != NULL) {
-                    /* Runtime D3 (Modern Standby): park cleanly for S2R without
-                     * falling through to destructive StopHardware() if busy. */
-                    ok = ParkForSocSleep(adapter);
-                    if (!ok && adapter->HardwareReady && !adapter->Fatal &&
-                        !adapter->Stopping) {
-                        if (adapter->AsyncSlotCount > 0 &&
-                            adapter->Controller.enabled)
-                            InterlockedExchange(&adapter->AsyncIoActive, 1);
+                    AppleNvmeSocSleep != 0) {
+                    if (AppleNvmeMember.Gate != NULL) {
+                        /* Runtime D3 (Modern Standby): park cleanly for S2R without
+                         * falling through to destructive StopHardware() if busy. */
+                        ok = ParkForSocSleep(adapter);
+                        if (!ok && adapter->HardwareReady && !adapter->Fatal &&
+                            !adapter->Stopping) {
+                            if (adapter->AsyncSlotCount > 0 &&
+                                adapter->Controller.enabled)
+                                InterlockedExchange(&adapter->AsyncIoActive, 1);
+                        }
+                    } else {
+                        /* No SoC sleep gate (older AppleCpuFreqPep, version mismatch,
+                         * or aura without the standby epoch): stay up rather than
+                         * falling through to StopHardware() + cold ps_ans2 reset. */
+                        ok = FALSE;
                     }
                     /* R9: the stop that follows keeps the park, or the role that stayed up. A
                      * failed adapter takes the full stop: the D0 after it starts it again. */
@@ -7003,6 +7014,10 @@ AppleNvmeHwResetBus(PVOID DeviceExtension, ULONG PathId)
     /* Crash-dump StorPort requests no destructive bus reset. */
     if (adapter->DumpMode != 0)
         return TRUE;
+    if (adapter->SleepReturnFailed) {
+        ANS_LOG("bus reset: refusing cold start after failed SoC sleep return\n");
+        return FALSE;
+    }
     if (!adapter->HardwareReady) {
         if (adapter->SleepParked) {
             adapter->HardwareReady = ReturnFromSocSleep(adapter);
@@ -7074,6 +7089,10 @@ AppleNvmeHwAdapterControl(
     case ScsiRestartAdapter:
         if (adapter->DumpMode != 0)
             return ScsiAdapterControlUnsuccessful;
+        if (adapter->SleepReturnFailed) {
+            ANS_LOG("ScsiRestartAdapter: refusing cold start after failed SoC sleep return\n");
+            return ScsiAdapterControlUnsuccessful;
+        }
         /*
          * StorPort invokes ScsiRestartAdapter at DIRQL right after
          * SRB_FUNCTION_POWER(D0) completes; skip a redundant StartHardware().

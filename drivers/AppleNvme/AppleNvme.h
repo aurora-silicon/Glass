@@ -518,6 +518,7 @@ typedef struct _APPLE_NVME_ADAPTER {
      */
     BOOLEAN SleepParked;
     BOOLEAN SleepForbidReset; /* the RTKIT return: never the ps_ans2 reset (R3) */
+    BOOLEAN SleepReturnFailed; /* R14: failed return must refuse later cold restarts */
     ULONG SleepParks;
     ULONG SleepReturns;
     ULONG SleepRefusals;
