@@ -56,6 +56,8 @@ dlltool=${LLVM_DLLTOOL:-/opt/homebrew/opt/llvm/bin/llvm-dlltool}
 cat > "$out/idd_kernel32.def" <<'DEF'
 LIBRARY kernel32.dll
 EXPORTS
+AcquireSRWLockExclusive
+AcquireSRWLockShared
 CancelSynchronousIo
 CloseHandle
 CreateEventW
@@ -70,6 +72,8 @@ GetProcessHeap
 HeapAlloc
 HeapFree
 LoadLibraryA
+ReleaseSRWLockExclusive
+ReleaseSRWLockShared
 ResetEvent
 SetEvent
 SetThreadPriority

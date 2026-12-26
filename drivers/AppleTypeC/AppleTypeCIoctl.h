@@ -300,9 +300,9 @@ typedef struct _APPLE_TYPEC_DP_STATE_RESPONSE {
     uint32_t RegAuxPwr;
     uint32_t RegAuxCtrl;
     /* Extended v2 fields (optional; v1 callers pass 48-byte buffer) */
-    uint32_t HpdValid;        /* 1 = HpdLevel reflects live HPD pin/status */
+    uint32_t HpdValid;        /* 1 = HpdLevel is the live HPD of the sink */
     uint32_t HpdLevel;        /* 1 = HPD asserted, 0 = HPD low */
-    uint32_t ConnGen;         /* monotonic counter incremented on connect/disconnect */
+    uint32_t ConnGen;         /* changes whenever the DP connection came, went or was interrupted */
     uint32_t IsDp2Hdmi;       /* 1 = fixed built-in HDMI behind DP-to-HDMI PCON */
 } APPLE_TYPEC_DP_STATE_RESPONSE;
 
