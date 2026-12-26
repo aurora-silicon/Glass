@@ -823,4 +823,18 @@ static __forceinline VOID AgxwShadowCopySlice(
     }
 }
 
+static __forceinline VOID AgxwFlushShadowBackingForCpu(
+    _In_ const AGXW_KERNEL_ALLOCATION *Backing,
+    _In_ BOOLEAN ReadOperation)
+{
+    if (Backing == NULL)
+        return;
+    if (Backing->CacheType == MmCached && Backing->CpuAddress != NULL &&
+        Backing->Size != 0u) {
+        AgxwCleanInvalDcachePoc(Backing->CpuAddress, Backing->Size);
+    } else if (Backing->Mdl != NULL) {
+        KeFlushIoBuffers(Backing->Mdl, ReadOperation, TRUE);
+    }
+}
+
 #endif /* APPLE_AGX_WDDM_MEMORY_INTERNAL_H */
