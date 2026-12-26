@@ -462,6 +462,13 @@ struct _AGXW_PRIMARY_WRITE_SET {
         uint64_t StartVa;
         uint64_t EndVa;
     } DirectWriteRanges[20];
+    uint32_t DirectScanoutPinCount;
+    struct {
+        PAGXW_ALLOCATION Allocation;
+        uint64_t StartVa;
+        uint64_t EndVa;
+        BOOLEAN Write;
+    } DirectScanoutPins[8];
     struct {
         uint64_t VirtualAddress, PhysicalAddress;
         BOOLEAN Write;
