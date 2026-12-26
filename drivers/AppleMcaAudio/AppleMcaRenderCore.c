@@ -810,3 +810,146 @@ int ntasi_mca_render_map_stereo_to_amps(const int32_t *in, size_t frames,
     }
     return NTASI_MCA_RENDER_OK;
 }
+
+/*
+ * Q2.28 2nd-order Butterworth (Q = sqrt(0.5)) biquad coefficients at 48 kHz.
+ * Two identical stages in cascade form a 4th-order Linkwitz-Riley (LR4,
+ * 24 dB/oct) crossover whose low-pass and high-pass outputs sum in phase to
+ * unity magnitude (0.00 dB ripple) with >80 dB bass rejection below 200 Hz
+ * on the tweeters and 48 dB subsonic rejection at 20 Hz on the woofers.
+ */
+struct ntasi_mca_biquad_coeffs {
+    int64_t b0;
+    int64_t b1;
+    int64_t b2;
+    int64_t a1;
+    int64_t a2;
+};
+
+#define NTASI_MCA_BQ_SHIFT 28
+#define NTASI_MCA_BQ_HALF  (1LL << (NTASI_MCA_BQ_SHIFT - 1))
+
+static const struct ntasi_mca_biquad_coeffs ntasi_bq_sub_hpf_80hz = {
+    266455085LL, -532910170LL, 266455085LL, -532895559LL, 264489324LL
+};
+
+static const struct ntasi_mca_biquad_coeffs ntasi_bq_xov_lpf_2000hz = {
+    3865857LL, 7731714LL, 3865857LL, -438353264LL, 185381237LL
+};
+
+static const struct ntasi_mca_biquad_coeffs ntasi_bq_xov_hpf_2000hz = {
+    223042489LL, -446084978LL, 223042489LL, -438353264LL, 185381237LL
+};
+
+static int64_t ntasi_bq_step(struct ntasi_mca_biquad_state *s,
+                             const struct ntasi_mca_biquad_coeffs *c,
+                             int64_t x)
+{
+    int64_t acc = c->b0 * x + c->b1 * s->x1 + c->b2 * s->x2 -
+                  c->a1 * s->y1 - c->a2 * s->y2;
+    int64_t y;
+
+    if (acc >= 0) {
+        y = (acc + NTASI_MCA_BQ_HALF) >> NTASI_MCA_BQ_SHIFT;
+    } else {
+        y = -((-acc + NTASI_MCA_BQ_HALF) >> NTASI_MCA_BQ_SHIFT);
+    }
+
+    s->x2 = s->x1;
+    s->x1 = x;
+    s->y2 = s->y1;
+    s->y1 = y;
+    return y;
+}
+
+static int32_t ntasi_sat_i32(int64_t v)
+{
+    if (v > (int64_t)INT32_MAX) {
+        return INT32_MAX;
+    }
+    if (v < (int64_t)INT32_MIN) {
+        return INT32_MIN;
+    }
+    return (int32_t)v;
+}
+
+void ntasi_mca_xover_reset(struct ntasi_mca_xover_state *st)
+{
+    size_t c;
+    size_t k;
+
+    if (st == NULL) {
+        return;
+    }
+    for (c = 0; c < 2u; c++) {
+        for (k = 0; k < 2u; k++) {
+            st->ch[c].w_hpf[k].x1 = 0;
+            st->ch[c].w_hpf[k].x2 = 0;
+            st->ch[c].w_hpf[k].y1 = 0;
+            st->ch[c].w_hpf[k].y2 = 0;
+            st->ch[c].w_lpf[k].x1 = 0;
+            st->ch[c].w_lpf[k].x2 = 0;
+            st->ch[c].w_lpf[k].y1 = 0;
+            st->ch[c].w_lpf[k].y2 = 0;
+            st->ch[c].t_hpf[k].x1 = 0;
+            st->ch[c].t_hpf[k].x2 = 0;
+            st->ch[c].t_hpf[k].y1 = 0;
+            st->ch[c].t_hpf[k].y2 = 0;
+        }
+    }
+}
+
+int ntasi_mca_render_map_stereo_to_amps_xover(struct ntasi_mca_xover_state *st,
+                                              const int32_t *in, size_t frames,
+                                              int32_t *out, size_t out_capacity)
+{
+    size_t f;
+
+    if (st == NULL || in == NULL || out == NULL) {
+        return NTASI_MCA_RENDER_ERR_ARGUMENT;
+    }
+    if (frames > (size_t)-1 / NTASI_SPKSAFE_SPEAKER_COUNT) {
+        return NTASI_MCA_RENDER_ERR_GEOMETRY;
+    }
+    if (out_capacity < frames * NTASI_SPKSAFE_SPEAKER_COUNT) {
+        return NTASI_MCA_RENDER_ERR_CAPACITY;
+    }
+
+    for (f = 0; f < frames; f++) {
+        int64_t in_l = ((int64_t)in[f * 2u]) >> 1;
+        int64_t in_r = ((int64_t)in[f * 2u + 1u]) >> 1;
+        int64_t wl, wr, tl, tr;
+        int32_t wl32, wr32, tl32, tr32;
+        size_t base = f * NTASI_SPKSAFE_SPEAKER_COUNT;
+
+        wl = ntasi_bq_step(&st->ch[0].w_hpf[0], &ntasi_bq_sub_hpf_80hz, in_l);
+        wl = ntasi_bq_step(&st->ch[0].w_hpf[1], &ntasi_bq_sub_hpf_80hz, wl);
+        wl = ntasi_bq_step(&st->ch[0].w_lpf[0], &ntasi_bq_xov_lpf_2000hz, wl);
+        wl = ntasi_bq_step(&st->ch[0].w_lpf[1], &ntasi_bq_xov_lpf_2000hz, wl);
+
+        wr = ntasi_bq_step(&st->ch[1].w_hpf[0], &ntasi_bq_sub_hpf_80hz, in_r);
+        wr = ntasi_bq_step(&st->ch[1].w_hpf[1], &ntasi_bq_sub_hpf_80hz, wr);
+        wr = ntasi_bq_step(&st->ch[1].w_lpf[0], &ntasi_bq_xov_lpf_2000hz, wr);
+        wr = ntasi_bq_step(&st->ch[1].w_lpf[1], &ntasi_bq_xov_lpf_2000hz, wr);
+
+        tl = ntasi_bq_step(&st->ch[0].t_hpf[0], &ntasi_bq_xov_hpf_2000hz, in_l);
+        tl = ntasi_bq_step(&st->ch[0].t_hpf[1], &ntasi_bq_xov_hpf_2000hz, tl);
+
+        tr = ntasi_bq_step(&st->ch[1].t_hpf[0], &ntasi_bq_xov_hpf_2000hz, in_r);
+        tr = ntasi_bq_step(&st->ch[1].t_hpf[1], &ntasi_bq_xov_hpf_2000hz, tr);
+
+        wl32 = ntasi_sat_i32(wl * 2LL);
+        wr32 = ntasi_sat_i32(wr * 2LL);
+        tl32 = ntasi_sat_i32(tl * 2LL);
+        tr32 = ntasi_sat_i32(tr * 2LL);
+
+        /* Slot order: LW1, RW1, LT, RT, LW2, RW2 */
+        out[base + NTASI_SPKSAFE_LEFT_WOOFER_1]  = wl32;
+        out[base + NTASI_SPKSAFE_RIGHT_WOOFER_1] = wr32;
+        out[base + NTASI_SPKSAFE_LEFT_TWEETER]   = tl32;
+        out[base + NTASI_SPKSAFE_RIGHT_TWEETER]  = tr32;
+        out[base + NTASI_SPKSAFE_LEFT_WOOFER_2]  = wl32;
+        out[base + NTASI_SPKSAFE_RIGHT_WOOFER_2] = wr32;
+    }
+    return NTASI_MCA_RENDER_OK;
+}

@@ -572,4 +572,60 @@ struct ntasi_smc_thermal_cadence {
 /* T1..T4; NULL: today's cadence. */
 struct ntasi_smc_thermal_cadence ntasi_smc_thermal_cadence(const struct ntasi_smc_thermal_poll *p);
 
+/* -- _CRS MMIO window classification (ASCWrap-v4 vs ASCWrap-v8) ----------- *
+ *
+ * Classifies translated ACPI memory descriptors by shape:
+ *  - 2 valid pairwise-disjoint windows -> legacy ASCWrap-v4 (mailbox at
+ *    window[0] + 0x8000), EXCEPT the known T8152 2-window tuple which fails
+ *    closed so T8152 never touches +0x8000 without its separate mailbox page.
+ *  - 3 valid pairwise-disjoint windows -> ASCWrap-v8 post-office (mailbox at
+ *    window[2] + 0x80), for T8152 and any future ASCWrap-v8 SoC regardless of
+ *    exact physical base addresses.
+ */
+#define NTASI_SMC_MAILBOX_OFFSET        0x8000u
+#define NTASI_SMC_POSTOFFICE_OFFSET     0x80u
+#define NTASI_SMC_ASC_WINDOW_MIN        (NTASI_SMC_MAILBOX_OFFSET + 0x4000u)
+#define NTASI_SMC_SRAM_WINDOW_MIN       0x1000u
+#define NTASI_SMC_POSTOFFICE_WINDOW_MIN 0x1000u
+
+#define NTASI_SMC_T8152_ASC_BASE        UINT64_C(0x30C600000)
+#define NTASI_SMC_T8152_ASC_LENGTH      0x74000u
+#define NTASI_SMC_T8152_SRAM_BASE       UINT64_C(0x30DE00000)
+#define NTASI_SMC_T8152_SRAM_LENGTH     0x120000u
+#define NTASI_SMC_T8152_MBOX_BASE       UINT64_C(0x30C710000)
+#define NTASI_SMC_T8152_MBOX_LENGTH     0x4000u
+
+enum ntasi_smc_mmio_variant {
+    NTASI_SMC_MMIO_VARIANT_ASCWRAP_V4 = 0,
+    NTASI_SMC_MMIO_VARIANT_ASCWRAP_V8 = 1,
+};
+
+enum ntasi_smc_mmio_result {
+    NTASI_SMC_MMIO_OK = 0,
+    NTASI_SMC_MMIO_ERR_ARGUMENT = -1,
+    NTASI_SMC_MMIO_ERR_COUNT = -2,
+    NTASI_SMC_MMIO_ERR_BASE_ZERO = -3,
+    NTASI_SMC_MMIO_ERR_SIZE = -4,
+    NTASI_SMC_MMIO_ERR_OVERFLOW = -5,
+    NTASI_SMC_MMIO_ERR_OVERLAP = -6,
+    NTASI_SMC_MMIO_ERR_MISSING_POSTOFFICE = -7,
+};
+
+struct ntasi_smc_mmio_window {
+    uint64_t base;
+    uint64_t length;
+};
+
+struct ntasi_smc_mmio_layout {
+    enum ntasi_smc_mmio_variant variant;
+    bool postoffice;
+    uint32_t mailbox_window_index;
+    uint32_t mailbox_offset;
+};
+
+int ntasi_smc_classify_mmio_windows(
+    const struct ntasi_smc_mmio_window *windows,
+    size_t window_count,
+    struct ntasi_smc_mmio_layout *out);
+
 #endif

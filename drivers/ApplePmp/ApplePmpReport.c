@@ -952,6 +952,67 @@ void apple_pmp_report_quiesce_floors(struct apple_pmp_report *rep)
     }
 }
 
+void apple_pmp_report_reclaim_after_sleep(struct apple_pmp_report *rep,
+                                          struct apple_pmp_protocol *proto)
+{
+    uint64_t claim = 0u;
+    uint64_t ack;
+    uint64_t missing;
+    uint32_t i;
+
+    if (rep == NULL || rep->crashed || !rep->has_ptd ||
+        !rep->has_ps_req || !rep->has_ps_ack)
+        return;
+    if (!apple_pmp_report_is_ready(rep))
+        return;
+
+    /*
+     * After a Modern Standby SoC deep sleep, firmware restores only devices
+     * that were powered ON at wake (skipping DISPINT/AGX while display and GPU
+     * were off). Re-assert any missing boot device bits and display DVFS
+     * floors once the display turns back on, and re-run the AGX handshake if
+     * AGX was previously enabled but its PS-REQ bit is currently clear.
+     */
+    if (rep->disp_found && rep->disp_bit < 64u)
+        claim |= (UINT64_C(1) << rep->disp_bit);
+    for (i = 0u; i < rep->dispext_count; i++) {
+        if (rep->dispext[i].bit < 64u)
+            claim |= (UINT64_C(1) << rep->dispext[i].bit);
+    }
+    if (rep->ans_found && rep->ans_bit < 64u)
+        claim |= (UINT64_C(1) << rep->ans_bit);
+    if (rep->ps_group_mask != 0u)
+        claim &= rep->ps_group_mask;
+
+    if (claim != 0u) {
+        ack = ptd_read64(rep, rep->ps_ack_base);
+        missing = claim & ~ack;
+        for (i = 0u; i < 64u && missing != 0u; i++) {
+            if ((missing & (UINT64_C(1) << i)) != 0u) {
+                (void)ptd_ps_step(rep, i, true, false);
+            }
+        }
+    }
+
+    if (rep->disp_has_dvfs && rep->disp_dvfs_word != 0u) {
+        ptd_write64(rep, rep->disp_dvfs_entry, rep->disp_dvfs_word);
+    }
+    for (i = 0u; i < rep->dispext_count; i++) {
+        struct apple_pmp_dispext_dev *de = &rep->dispext[i];
+        if (de->has_dvfs && de->dvfs_word != 0u) {
+            ptd_write64(rep, de->dvfs_entry, de->dvfs_word);
+        }
+    }
+
+    if (rep->agx_enabled && rep->agx_found && rep->agx_bit < 64u) {
+        uint64_t req = ptd_read64(rep, rep->ps_req_base);
+        uint64_t agx_mask = UINT64_C(1) << rep->agx_bit;
+        if ((req & agx_mask) == 0u) {
+            (void)apple_pmp_report_agx_handshake(rep, proto, true);
+        }
+    }
+}
+
 void apple_pmp_report_shutdown(struct apple_pmp_report *rep,
                                struct apple_pmp_protocol *proto)
 {

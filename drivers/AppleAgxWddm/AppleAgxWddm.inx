@@ -3433,7 +3433,21 @@ Provider    = %ProviderString%
 ; strings published by AgxwPublishHardwareInformation), preserving all 25 HWIDs
 ; and Device Manager display names alongside [AppleAgxWddm_T8152_Render_Device]
 ; and legacy [AppleAgxWddm_Device].
-DriverVer   = 12/25/2026,0.1.975.0
+; 0.1.976.0: chunked 16 KiB MDL UMA shadow prewarm, O(1) direct-scanout range
+; pinning (DirectScanoutPins + DirectScanoutRangeCache), parallel WB shadow
+; copy-in, and 32-bit draw/compute job ordinals.
+; 0.1.977.0: preserve persistent Parameters\DcpSessionArm across live PnP
+; upgrade restarts (DcpSessionPersist != 0) and enumerate active Aurora
+; display class keys dynamically across all unified ACPI HIDs in Triton.
+; 0.1.978.0: resolve unified DCP IRQ mailbox directly from ACPI _CRS windows
+; (never defaulting to J813 PA), deduplicate SMBIOS/ADT DCP board lookup,
+; use SDR-safe fallback peak/EDR metadata, and ship NOCLOBBER unified boot
+; defaults in [AppleAgxWddm_Unified_Settings] so fresh installs boot directly
+; to desktop without manual registry arming.
+; 0.1.979.0: retire split render-only ACPI\AURA8152 install section, validate
+; and map all 22 T8152/G18G _CRS windows structurally without pinned J804 PAs,
+; and thread the _CRS DCP post-office mailbox PA into AppleDisplay.
+DriverVer   = 12/26/2026,0.1.979.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -3474,7 +3488,6 @@ asahi_d3dkmt_icd.json     = 1,,
 %AppleAgxWddm.T8103DeviceDesc% = AppleAgxWddm_Unified_Device, ACPI\AURA8101
 %AppleAgxWddm.T8142DeviceDesc% = AppleAgxWddm_Unified_Device, ACPI\AURA8171
 %AppleAgxWddm.T8152DeviceDesc% = AppleAgxWddm_Unified_Device, ACPI\AURA8151
-%AppleAgxWddm.T8152RenderDesc% = AppleAgxWddm_T8152_Render_Device, ACPI\AURA8152
 %AppleAgxWddm.T8112DeviceDesc% = AppleAgxWddm_Unified_Device, ACPI\AURA8112
 %AppleAgxWddm.T6000DeviceDesc% = AppleAgxWddm_Unified_Device, ACPI\AURA6000
 %AppleAgxWddm.T6001DeviceDesc% = AppleAgxWddm_Unified_Device, ACPI\AURA6001
@@ -3512,30 +3525,18 @@ HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,Auror
 HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
 HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
 HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
+; Fresh-install unified boot defaults (FLG_ADDREG_NOCLOBBER preserves any
+; explicit operator override, e.g. setting a gate to 0 or crashlog arm).
+HKR,, AgxwUnifiedArm, %REG_DWORD_NOCLOBBER%, 0x4a313355
+HKR,, AgxwUnifiedPersist, %REG_DWORD_NOCLOBBER%, 1
+HKR, Parameters, DcpSessionArm, %REG_DWORD_NOCLOBBER%, 0x44313349
+HKR, Parameters, DcpSessionPersist, %REG_DWORD_NOCLOBBER%, 1
+HKR,, AgxwFirstDrawLift, %REG_DWORD_NOCLOBBER%, 0x4631334a
+HKR,, AgxwFirstDrawUmd, %REG_DWORD_NOCLOBBER%, 0x4631334a
+HKR,, AgxwFirstDrawAll, %REG_DWORD_NOCLOBBER%, 0x4631334a
+HKR,, AgxwFirstDrawPresent, %REG_DWORD_NOCLOBBER%, 0x4631334a
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple Silicon AGX GPU"
 HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple Silicon AGX GPU"
-HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
-HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
-
-[AppleAgxWddm_T8152_Render_Device.NT]
-FeatureScore = D6
-CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
-AddReg       = AppleAgxWddm_T8152_Render_Settings, AppleAgxWddm_VulkanIcd, AppleAgxWddm_RtcUtc
-
-[AppleAgxWddm_T8152_Render_Device.NT.Services]
-AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
-
-[AppleAgxWddm_T8152_Render_Device.NT.HW]
-AddReg = AppleAgxWddm_Security_AddReg
-
-[AppleAgxWddm_T8152_Render_Settings]
-HKR,, AgxwStartMode, %REG_DWORD%, 0x47313752
-HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 6
-HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
-HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
-HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
-HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M6 G18G"
-HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M6 G18G"
 HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
 HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
 
@@ -3768,7 +3769,6 @@ AppleAgxWddm.T6031DeviceDesc  = "Apple M3 Max G15C"
 AppleAgxWddm.T8103DeviceDesc  = "Apple M1 G13G"
 AppleAgxWddm.T8142DeviceDesc  = "Apple M5 G17G"
 AppleAgxWddm.T8152DeviceDesc  = "Apple M6 G18G"
-AppleAgxWddm.T8152RenderDesc  = "Apple M6 G18G (Render)"
 AppleAgxWddm.T8112DeviceDesc  = "Apple M2 G14G"
 AppleAgxWddm.T6000DeviceDesc  = "Apple M1 Pro G13S"
 AppleAgxWddm.T6001DeviceDesc  = "Apple M1 Max G13C"
@@ -3789,6 +3789,7 @@ AppleAgxWddm.GenericDeviceDesc= "Apple Silicon AGX GPU (ADT)"
 AppleAgxWddm.ProbeDeviceDesc  = "Apple AGX WDDM capability probe (no hardware)"
 AppleAgxWddm.SVCDESC          = "Apple AGX/DCP Full WDDM Miniport"
 
-REG_MULTI_SZ = 0x00010000
-REG_DWORD    = 0x00010001
-REG_SZ       = 0x00000000
+REG_MULTI_SZ        = 0x00010000
+REG_DWORD           = 0x00010001
+REG_DWORD_NOCLOBBER = 0x00010003
+REG_SZ              = 0x00000000

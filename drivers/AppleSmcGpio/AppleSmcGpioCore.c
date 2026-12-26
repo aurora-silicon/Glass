@@ -672,3 +672,67 @@ struct ntasi_smc_thermal_cadence ntasi_smc_thermal_cadence(const struct ntasi_sm
     c.no_wake_ms = NTASI_SMC_THERMAL_NO_WAKE_MS;
     return c;
 }
+
+int ntasi_smc_classify_mmio_windows(
+    const struct ntasi_smc_mmio_window *windows,
+    size_t window_count,
+    struct ntasi_smc_mmio_layout *out)
+{
+    size_t i;
+    size_t j;
+
+    if (windows == NULL || out == NULL)
+        return NTASI_SMC_MMIO_ERR_ARGUMENT;
+
+    out->variant = NTASI_SMC_MMIO_VARIANT_ASCWRAP_V4;
+    out->postoffice = false;
+    out->mailbox_window_index = 0u;
+    out->mailbox_offset = NTASI_SMC_MAILBOX_OFFSET;
+
+    if (window_count != 2u && window_count != 3u)
+        return NTASI_SMC_MMIO_ERR_COUNT;
+
+    for (i = 0u; i < window_count; ++i) {
+        if (windows[i].base == 0u)
+            return NTASI_SMC_MMIO_ERR_BASE_ZERO;
+        if (windows[i].length == 0u)
+            return NTASI_SMC_MMIO_ERR_SIZE;
+        if (windows[i].base > UINT64_MAX - windows[i].length)
+            return NTASI_SMC_MMIO_ERR_OVERFLOW;
+    }
+
+    if (windows[0].length < NTASI_SMC_ASC_WINDOW_MIN ||
+        windows[1].length < NTASI_SMC_SRAM_WINDOW_MIN)
+        return NTASI_SMC_MMIO_ERR_SIZE;
+    if (window_count == 3u &&
+        windows[2].length < NTASI_SMC_POSTOFFICE_WINDOW_MIN)
+        return NTASI_SMC_MMIO_ERR_SIZE;
+
+    for (i = 0u; i < window_count; ++i) {
+        uint64_t end_i = windows[i].base + windows[i].length;
+
+        for (j = i + 1u; j < window_count; ++j) {
+            uint64_t end_j = windows[j].base + windows[j].length;
+
+            if (windows[i].base < end_j && windows[j].base < end_i)
+                return NTASI_SMC_MMIO_ERR_OVERLAP;
+        }
+    }
+
+    if (window_count == 3u) {
+        out->variant = NTASI_SMC_MMIO_VARIANT_ASCWRAP_V8;
+        out->postoffice = true;
+        out->mailbox_window_index = 2u;
+        out->mailbox_offset = NTASI_SMC_POSTOFFICE_OFFSET;
+        return NTASI_SMC_MMIO_OK;
+    }
+
+    /* Fail closed on a T8152 SMC that lost its separate post-office mailbox. */
+    if (windows[0].base == NTASI_SMC_T8152_ASC_BASE &&
+        windows[0].length == NTASI_SMC_T8152_ASC_LENGTH &&
+        windows[1].base == NTASI_SMC_T8152_SRAM_BASE &&
+        windows[1].length == NTASI_SMC_T8152_SRAM_LENGTH)
+        return NTASI_SMC_MMIO_ERR_MISSING_POSTOFFICE;
+
+    return NTASI_SMC_MMIO_OK;
+}

@@ -122,6 +122,14 @@ class StageAuroraVendorFwContractTests(unittest.TestCase):
         # Centauri must still enforce FirmwareSha256 authentication.
         self.assertIn('L"FirmwareSha256"', centauri)
         self.assertIn("Authenticate(b,b->Firmware,b->FirmwareLength)", centauri)
+        # No hardcoded J804 legacy firmware/calibration fallbacks.
+        self.assertNotIn("j804-aop-als-cal.bin", aop)
+        self.assertNotIn("j804-ftab", centauri)
+
+    def test_script_uses_wildcard_als_calibration_detection(self) -> None:
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("apple/*-aop-als-cal.bin", text)
+        self.assertNotIn("apple/j804-aop-als-cal.bin", text)
 
 
 if __name__ == "__main__":

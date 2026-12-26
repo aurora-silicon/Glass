@@ -3128,7 +3128,7 @@ int agxw_g14_v27_2_job_can_pipeline(const struct agxw_g17_job *job, const void *
     return gs->pb_initialized != 0u && gs->pb_blocks == gs->pb_published_blocks &&
            gs->cp_inflight_count == 0u && gs->order_count > 0u &&
            gs->order_count < G14V27_ORDER_RING && gs->inflight_count < limit &&
-           gs->draw_ordinal < 0x00fffeffu;
+           gs->draw_ordinal < 0xfffffeffu;
 }
 
 int agxw_g14_v27_2_job_can_pipeline_compute_cmd(const struct agxw_g17_job *job, const void *payload,
@@ -3144,7 +3144,7 @@ int agxw_g14_v27_2_job_can_pipeline_compute_cmd(const struct agxw_g17_job *job, 
     /* Serialize compute against active renders; pipeline compute-to-compute on CP queue. */
     return gs->inflight_count == 0u && gs->order_count > 0u &&
            gs->order_count < G14V27_ORDER_RING && gs->cp_inflight_count < G14V27_COMPUTE_UNITS &&
-           gs->compute_ordinal < 0x00fffeffu;
+           gs->compute_ordinal < 0xfffffeffu;
 }
 
 int agxw_g14_v27_2_job_can_pipeline_compute(const struct agxw_g17_job *job)

@@ -765,7 +765,7 @@ AppleDartDiscoverAcpiPlan(
     Context->AcpiPlan.reservation_size = reservationSize.Value;
 
     coreStatus = ntasi_dart_acpi_plan_validate(
-        &Context->AcpiPlan, APPLE_DART_J414S_PCIE0_BASE,
+        &Context->AcpiPlan, UINT64_C(0),
         APPLE_DART_J414S_PCIE0_LENGTH, APPLE_DART_J414S_PT_CARVEOUT_LENGTH);
     if (coreStatus != NTASI_DART_ACPI_OK) {
         PCSTR reason = ntasi_dart_acpi_status_text(coreStatus);
@@ -785,7 +785,8 @@ AppleDartDiscoverAcpiPlan(
          * turns a second hardware boot into a firmware reflash.
          */
         if (!Context->AcpiHighHalvesPublished &&
-            (ntasi_dart_acpi_is_truncation_of(dartBase.Value,
+            (coreStatus == NTASI_DART_ACPI_ERR_DART_BASE_TRUNCATED ||
+             ntasi_dart_acpi_is_truncation_of(dartBase.Value,
                                               APPLE_DART_J414S_PCIE0_BASE) ||
              coreStatus == NTASI_DART_ACPI_ERR_RESERVATION_TRUNCATED)) {
             DART_LOG(DPFLTR_ERROR_LEVEL,

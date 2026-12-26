@@ -1,6 +1,6 @@
 ; SPDX-License-Identifier: MIT
 ;
-; AppleAne.inx - Apple M5 (T8142 / J813) H17 Neural Engine MCDM NPU Driver
+; AppleAne.inx - Apple Neural Engine MCDM NPU Driver
 ;
 ; Uses custom Class=ComputeAcceleratorA ({a7c4e812-3ff6-48d2-9f97-c8a7004be10c})
 ; with DXCORE_HARDWARE_TYPE_ATTRIBUTE_NPU ({D46140C4-ADD7-451B-9E56-06FE8C3B58ED}):
@@ -15,7 +15,7 @@ Signature   = "$WINDOWS NT$"
 Class       = ComputeAcceleratorA
 ClassGuid   = {a7c4e812-3ff6-48d2-9f97-c8a7004be10c}
 Provider    = %ProviderName%
-DriverVer   = 12/23/2026,0.2.8.0
+DriverVer   = 12/26/2026,0.2.10.0
 CatalogFile = AppleAne.cat
 PnpLockdown = 1
 
@@ -39,10 +39,10 @@ AppleAne.sys = 1,,
 %ManufacturerName% = Models,NT$ARCH$.10.0...26100
 
 [Models.NT$ARCH$.10.0...26100]
-%AppleAne.DeviceDesc%    = AppleAne_Device, ACPI\AURA8145
-%AppleAneH15.DeviceDesc% = AppleAneH15_Device, ACPI\AURA6035
-%AppleAneH18.DeviceDesc% = AppleAneH18_Device, ACPI\AURA815A
-%AppleAne.DeviceDesc%    = AppleAne_Device, ROOT\APPLEANE
+%AppleAne.DeviceDesc% = AppleAne_Device, ACPI\AURA8145
+%AppleAne.DeviceDesc% = AppleAne_Device, ACPI\AURA6035
+%AppleAne.DeviceDesc% = AppleAne_Device, ACPI\AURA815A
+%AppleAne.DeviceDesc% = AppleAne_Device, ROOT\APPLEANE
 
 [AppleAne_Device.NT]
 FeatureScore = F6
@@ -55,44 +55,12 @@ AppleAne.sys
 [AppleAne_AddReg]
 ; DXCORE_HARDWARE_TYPE_ATTRIBUTE_NPU (mutually exclusive hardware type attribute)
 HKR,, DXCoreAttributes, %REG_MULTI_SZ%, "{D46140C4-ADD7-451B-9E56-06FE8C3B58ED}"
-HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple Neural Engine (H17)"
-HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M5 ANE (T8142 H17)"
+HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple Neural Engine"
+HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple Neural Engine"
 HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated"
-HKR,, HardwareInformation.BiosString, %REG_SZ%, "Apple H17 RTKit"
+HKR,, HardwareInformation.BiosString, %REG_SZ%, "Apple ANE RTKit"
 
 [AppleAne_Device.NT.Services]
-AddService = AppleAne, 0x00000002, AppleAne_Service_Inst
-
-[AppleAneH15_Device.NT]
-FeatureScore = F6
-CopyFiles    = AppleAne_CopyFiles
-AddReg       = AppleAneH15_AddReg
-
-[AppleAneH15_AddReg]
-; DXCORE_HARDWARE_TYPE_ATTRIBUTE_NPU (mutually exclusive hardware type attribute)
-HKR,, DXCoreAttributes, %REG_MULTI_SZ%, "{D46140C4-ADD7-451B-9E56-06FE8C3B58ED}"
-HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple Neural Engine (H15)"
-HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M3 Series ANE (T6030/T6031 H15)"
-HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated"
-HKR,, HardwareInformation.BiosString, %REG_SZ%, "Apple H15 RTKit"
-
-[AppleAneH15_Device.NT.Services]
-AddService = AppleAne, 0x00000002, AppleAne_Service_Inst
-
-[AppleAneH18_Device.NT]
-FeatureScore = F6
-CopyFiles    = AppleAne_CopyFiles
-AddReg       = AppleAneH18_AddReg
-
-[AppleAneH18_AddReg]
-; DXCORE_HARDWARE_TYPE_ATTRIBUTE_NPU (mutually exclusive hardware type attribute)
-HKR,, DXCoreAttributes, %REG_MULTI_SZ%, "{D46140C4-ADD7-451B-9E56-06FE8C3B58ED}"
-HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple Neural Engine (H18)"
-HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M6 ANE (T8152 H18)"
-HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated"
-HKR,, HardwareInformation.BiosString, %REG_SZ%, "Apple H18 RTKit"
-
-[AppleAneH18_Device.NT.Services]
 AddService = AppleAne, 0x00000002, AppleAne_Service_Inst
 
 [AppleAne_Service_Inst]
@@ -107,10 +75,8 @@ ClassName           = "Neural processors"
 ProviderName        = "Aurora Silicon"
 ManufacturerName    = "Aurora Silicon"
 DiskName            = "Aurora Silicon Apple Neural Engine Driver Disk"
-AppleAne.DeviceDesc    = "Apple Neural Engine (H17)"
-AppleAneH15.DeviceDesc = "Apple Neural Engine (H15)"
-AppleAneH18.DeviceDesc = "Apple Neural Engine (H18)"
-AppleAne.ServiceDesc   = "Apple Neural Engine MCDM NPU Driver"
+AppleAne.DeviceDesc = "Apple Neural Engine"
+AppleAne.ServiceDesc = "Apple Neural Engine MCDM NPU Driver"
 REG_MULTI_SZ        = 0x00010000
 REG_SZ              = 0x00000000
 REG_DWORD           = 0x00010001

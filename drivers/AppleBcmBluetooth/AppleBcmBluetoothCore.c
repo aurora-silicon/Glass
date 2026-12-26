@@ -246,6 +246,27 @@ AppleBcmBtValidateBarCoverage(uint32_t Bar0Length, uint32_t Bar2Length,
 }
 
 int
+AppleBcmBtVariantValidateBarCoverage(const APPLE_BCM_BT_VARIANT *Variant,
+                                     uint32_t Bar0Length, uint32_t Bar2Length)
+{
+    uint64_t bar0Required;
+    uint64_t bar2Required;
+
+    if (Variant == NULL)
+        return 0;
+    bar0Required = (uint64_t)Variant->OtpOffset + APPLE_BCM_BT_OTP_SIZE;
+    if (bar0Required < 0x59cu)
+        bar0Required = 0x59cu;
+    bar2Required =
+        (uint64_t)Variant->Bar2Offset + APPLE_BCM_BT_BAR2_HIGHEST_TOUCHED;
+    if ((uint64_t)Bar0Length < bar0Required)
+        return 0;
+    if ((uint64_t)Bar2Length < bar2Required)
+        return 0;
+    return 1;
+}
+
+int
 AppleBcmBtPlanBarAccess(uint32_t MappedLength, uint32_t Offset,
                         uint32_t AccessLength)
 {
@@ -278,13 +299,56 @@ AppleBcmBtPlanBar2Access(uint32_t MappedLength, uint32_t Bar2Offset,
 }
 
 /*
- * hci_bcm4377.c bcm4377_hw_variants[BCM4388] (:2503-2516) and
- * bcm4377_devid_table (:2525-2531). Only the fields this driver actually uses
- * are carried; see the header for why BCM4387 has no entry.
+ * hci_bcm4377.c bcm4377_hw_variants[] and bcm4377_devid_table[] for the
+ * supported Apple Silicon Broadcom Bluetooth variants (BCM4378 M1, BCM4387 M2,
+ * BCM4388 M2/M3/M4). Unknown IDs still fail closed with NULL.
  */
 static const APPLE_BCM_BT_VARIANT AppleBcmBtVariantTable[] = {
-    { APPLE_BCM4388_BT_DEVICE_ID, /* ChipId */ 0x4388u,
-      /* OtpOffset */ 0x415cu, /* Bar2Offset */ 0x200000u },
+    {
+        APPLE_BCM4378_BT_DEVICE_ID,
+        /* ChipId */ 0x4378u,
+        /* OtpOffset */ 0x4120u,
+        /* Bar2Offset */ 0u,
+        /* Bar0Window1 */ 0x18002000u,
+        /* Bar0Window2 */ 0x1810a000u,
+        /* Core2Window1 */ 0x18011000u,
+        /* Core2Window2 */ 0x18107000u,
+        /* Bar2Window */ 0x19000000u,
+        /* HasCore2Window2 */ 1u,
+        /* ClearSubsysCtrlBit19 */ 0u,
+        /* CalibrationMode */ (uint8_t)AppleBcmBtCalB1B3,
+        /* ManifestPciId */ "14e4:5f69",
+    },
+    {
+        APPLE_BCM4387_BT_DEVICE_ID,
+        /* ChipId */ 0x4387u,
+        /* OtpOffset */ 0x413cu,
+        /* Bar2Offset */ 0u,
+        /* Bar0Window1 */ 0x18002000u,
+        /* Bar0Window2 */ 0x18109000u,
+        /* Core2Window1 */ 0x18011000u,
+        /* Core2Window2 */ 0x18106000u,
+        /* Bar2Window */ 0x19000000u,
+        /* HasCore2Window2 */ 1u,
+        /* ClearSubsysCtrlBit19 */ 1u,
+        /* CalibrationMode */ (uint8_t)AppleBcmBtCalC2,
+        /* ManifestPciId */ "14e4:5f71",
+    },
+    {
+        APPLE_BCM4388_BT_DEVICE_ID,
+        /* ChipId */ 0x4388u,
+        /* OtpOffset */ 0x415cu,
+        /* Bar2Offset */ 0x200000u,
+        /* Bar0Window1 */ 0x18002000u,
+        /* Bar0Window2 */ 0x18109000u,
+        /* Core2Window1 */ 0x18011000u,
+        /* Core2Window2 */ 0x18106000u,
+        /* Bar2Window */ 0x19000000u,
+        /* HasCore2Window2 */ 1u,
+        /* ClearSubsysCtrlBit19 */ 0u,
+        /* CalibrationMode */ (uint8_t)AppleBcmBtCalAlwaysBf,
+        /* ManifestPciId */ "14e4:5f72",
+    },
 };
 
 const APPLE_BCM_BT_VARIANT *
@@ -336,29 +400,91 @@ AppleBcmBtSteppingAgreesWithSilicon(const char *OtpStepping,
     return otpLetter == siliconUpper ? 1 : 0;
 }
 
+int
+AppleBcmBtVariantGetConfigWindows(const APPLE_BCM_BT_VARIANT *Variant,
+                                  APPLE_BCM_BT_CONFIG_WINDOWS *Windows)
+{
+    if (Variant == NULL || Windows == NULL)
+        return 0;
+    Windows->Bar0Window1 = Variant->Bar0Window1;
+    Windows->Bar0Window2 = Variant->Bar0Window2;
+    Windows->Core2Window1 = Variant->Core2Window1;
+    Windows->Core2Window2 = Variant->Core2Window2;
+    Windows->Bar2Window = Variant->Bar2Window;
+    return 1;
+}
+
 void
 AppleBcmBt4388GetConfigWindows(APPLE_BCM_BT_CONFIG_WINDOWS *Windows)
 {
-    if (Windows == NULL)
+    const APPLE_BCM_BT_VARIANT *v =
+        AppleBcmBtGetVariant(APPLE_BCM4388_BT_DEVICE_ID);
+
+    if (Windows == NULL || v == NULL)
         return;
-    /* hci_bcm4377.c bcm4377_hw_variants[BCM4388]. */
-    Windows->Bar0Window1 = 0x18002000u;
-    Windows->Bar0Window2 = 0x18109000u;
-    /* BCM4377_PCIECFG_BAR0_CORE2_WINDOW1_DEFAULT, written unconditionally
-     * for every chip variant in bcm4377_init_cfg(). */
-    Windows->Core2Window1 = 0x18011000u;
-    Windows->Core2Window2 = 0x18106000u;
-    /* BCM4377_PCIECFG_BAR2_WINDOW_DEFAULT, written unconditionally. */
-    Windows->Bar2Window = 0x19000000u;
+    (void)AppleBcmBtVariantGetConfigWindows(v, Windows);
+}
+
+uint32_t
+AppleBcmBtVariantApplySubsystemControl(const APPLE_BCM_BT_VARIANT *Variant,
+                                       uint32_t CurrentValue)
+{
+    uint32_t value = CurrentValue | (1u << 16);
+
+    if (Variant != NULL && Variant->ClearSubsysCtrlBit19 != 0u)
+        value &= ~(1u << 19);
+    return value;
 }
 
 uint32_t
 AppleBcmBt4388ApplySubsystemControl(uint32_t CurrentValue)
 {
-    /* bcm4377_init_cfg(): BCM4388's hw->clear_pciecfg_subsystem_ctrl_bit19
-     * is false (only BCM4387 sets it), so bit 19 must be left untouched
-     * here; only bit 16 is unconditionally set for every variant. */
-    return CurrentValue | (1u << 16);
+    return AppleBcmBtVariantApplySubsystemControl(
+        AppleBcmBtGetVariant(APPLE_BCM4388_BT_DEVICE_ID), CurrentValue);
+}
+
+static int
+AppleBcmBtAsciiCaseEq(const char *A, const char *B)
+{
+    size_t i;
+
+    if (A == NULL || B == NULL)
+        return 0;
+    for (i = 0; A[i] != '\0' && B[i] != '\0'; i++) {
+        char ca = A[i];
+        char cb = B[i];
+
+        if (ca >= 'A' && ca <= 'Z')
+            ca = (char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z')
+            cb = (char)(cb - 'A' + 'a');
+        if (ca != cb)
+            return 0;
+    }
+    return A[i] == B[i];
+}
+
+int
+AppleBcmBtVariantUsesBeamformingCalibration(
+    const APPLE_BCM_BT_VARIANT *Variant, const char *Stepping)
+{
+    if (Variant == NULL)
+        return 0;
+    switch (Variant->CalibrationMode) {
+    case AppleBcmBtCalAlwaysBf:
+        return 1;
+    case AppleBcmBtCalB1B3:
+        return (Stepping != NULL &&
+                (AppleBcmBtAsciiCaseEq(Stepping, "b1") ||
+                 AppleBcmBtAsciiCaseEq(Stepping, "b3")))
+                   ? 1
+                   : 0;
+    case AppleBcmBtCalC2:
+        return (Stepping != NULL && AppleBcmBtAsciiCaseEq(Stepping, "c2")) ? 1
+                                                                           : 0;
+    default:
+        return 0;
+    }
 }
 
 int
