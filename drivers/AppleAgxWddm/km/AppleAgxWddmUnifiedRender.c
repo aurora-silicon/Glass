@@ -5537,9 +5537,11 @@ static AGXW_G17_UMA_CHUNK *AgxwG17rUmaAllocateChunkUnlocked(
     }
 
     /* Pre-zero newly allocated slabs here (outside DeviceLock on the prewarm
-     * path) so leasing under DeviceLock skips redundant zeroing. */
+     * path) so leasing under DeviceLock skips redundant zeroing. Clean and
+     * invalidate the cached slab lines to PoC so dirty zero lines cannot later
+     * evict over GPU-written shadow data on non-coherent UAT walks. */
     RtlZeroMemory(alignedCpu, usableBytes);
-    KeMemoryBarrier();
+    AgxwCleanInvalDcachePoc(alignedCpu, usableBytes);
 
     chunk->BackingMdl = backingMdl;
     chunk->RawBase = raw;
@@ -5712,6 +5714,7 @@ static VOID AgxwG17rUmaPrewarmThreadProc(_In_ PVOID Context)
     LONG lastLeased = 0;
     ULONG idleSecs = 0u;
     BOOLEAN allocFailed = FALSE;
+    BOOLEAN idleTrimmed = FALSE;
     ULONGLONG tightBackoffUntil = 0u;
 
     if (st == NULL || adapter == NULL)
@@ -5749,7 +5752,7 @@ static VOID AgxwG17rUmaPrewarmThreadProc(_In_ PVOID Context)
                 AgxwG17RenderFreePrewarmedUmaChunksUnlocked(deferredFree);
         }
 
-        if (!allocFailed &&
+        if (!allocFailed && !idleTrimmed &&
             InterlockedCompareExchange(&st->PowerSuspended, 0, 0) == 0 &&
             InterlockedCompareExchange(&st->UmaSlabsLive, 0, 0) >=
                 AGXW_G17R_UMA_PREWARM_ACTIVATE_LIVE)
@@ -5884,7 +5887,7 @@ static VOID AgxwG17rUmaPrewarmThreadProc(_In_ PVOID Context)
         if (InterlockedCompareExchangePointer(
                 (PVOID volatile *)&st->UmaDeferredFreeHead, NULL, NULL) != NULL)
             continue;
-        if (!allocFailed &&
+        if (!allocFailed && !idleTrimmed &&
             InterlockedCompareExchange(&st->PowerSuspended, 0, 0) == 0 &&
             InterlockedCompareExchange(&st->UmaSlabsLive, 0, 0) >=
                 AGXW_G17R_UMA_PREWARM_ACTIVATE_LIVE)
@@ -5963,17 +5966,20 @@ static VOID AgxwG17rUmaPrewarmThreadProc(_In_ PVOID Context)
 
                     if (trimHead != NULL)
                         AgxwG17RenderFreePrewarmedUmaChunksUnlocked(trimHead);
+                    idleTrimmed = TRUE;
                 }
             }
             else
             {
                 idleSecs = 0u;
+                idleTrimmed = FALSE;
             }
             lastLeased = leasedNow;
         }
         else
         {
             idleSecs = 0u;
+            idleTrimmed = FALSE;
             lastLeased = InterlockedCompareExchange(&st->UmaSlabsLeased, 0, 0);
         }
     }
@@ -6489,7 +6495,7 @@ NTSTATUS AgxwG17RenderLeaseShadowPageEx(
     if (!slab->PreZeroed)
     {
         RtlZeroMemory(slab->AlignedCpu, AGXW_G17R_PAGE);
-        KeMemoryBarrier();
+        AgxwCleanInvalDcachePoc(slab->AlignedCpu, AGXW_G17R_PAGE);
     }
     slab->PreZeroed = FALSE;
     slab->CpuNext = NULL;

@@ -786,6 +786,11 @@ static __forceinline VOID AgxwShadowCleanPageNoDsb(const VOID *Ptr)
     uintptr_t end = (uintptr_t)Ptr + NTASI_AGX_BO_UAT_PAGE_SIZE;
     __dsb(_ARM64_BARRIER_ISHST);
     while (addr < end) {
+        /* Clean to PoC without invalidating: CPU->GPU shadow copy-in only needs
+         * dirty lines pushed to PoC (clean lines cannot evict-overwrite GPU
+         * writes, and all GPU->CPU readback/zero/lease paths use dc civac).
+         * Keeping lines clean in L1/L2 avoids write-allocate DRAM misses on
+         * repeated copy-ins into reused shadow slabs. */
         __asm__ __volatile__("dc cvac, %0" :: "r"(addr) : "memory");
         addr += 64u;
     }
@@ -815,6 +820,20 @@ static __forceinline VOID AgxwShadowCopySlice(
         if (backing->CacheType == MmCached)
             KeFlushIoBuffers(backing->Mdl, FALSE, TRUE);
 #endif
+    }
+}
+
+static __forceinline VOID AgxwFlushShadowBackingForCpu(
+    _In_ const AGXW_KERNEL_ALLOCATION *Backing,
+    _In_ BOOLEAN ReadOperation)
+{
+    if (Backing == NULL)
+        return;
+    if (Backing->CacheType == MmCached && Backing->CpuAddress != NULL &&
+        Backing->Size != 0u) {
+        AgxwCleanInvalDcachePoc(Backing->CpuAddress, Backing->Size);
+    } else if (Backing->Mdl != NULL) {
+        KeFlushIoBuffers(Backing->Mdl, ReadOperation, TRUE);
     }
 }
 

@@ -3459,7 +3459,10 @@ Provider    = %ProviderString%
 ; clean replacing all-core IPI, unified G13-G18 GPU P-state thermal capping,
 ; 32-bit WoW64 Vulkan ICD manifest, and VRR telemetry + opt-in WDDM PoFx
 ; runtime PM.
-DriverVer   = 12/26/2026,0.1.982.0
+; 0.1.982.1: latch idle UMA trim to stop 60s prewarm/trim churn; clean and
+; invalidate MmCached shadow slabs to PoC on zero, lease, commit, and readback
+; while keeping clean-only dc cvac on the hot CPU->GPU shadow copy-in path.
+DriverVer   = 12/26/2026,0.1.982.1
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

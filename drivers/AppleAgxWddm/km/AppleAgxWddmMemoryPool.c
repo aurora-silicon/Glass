@@ -4038,7 +4038,11 @@ NTSTATUS AgxwMemoryCopyShadowBytesToSourcePageLocked(
         Adapter, alias, 0u);
     if (source_mapping == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
-    KeFlushIoBuffers(backing->Mdl, TRUE, TRUE);
+    if (backing->CacheType == MmCached)
+        AgxwCleanInvalDcachePoc(
+            backing->CpuAddress, NTASI_AGX_BO_UAT_PAGE_SIZE);
+    else
+        KeFlushIoBuffers(backing->Mdl, TRUE, TRUE);
     if (alias->CacheType != MmCached) {
         KeFlushIoBuffers(alias->Mdl, TRUE, TRUE);
     }
@@ -4093,7 +4097,10 @@ NTSTATUS AgxwMemoryCopyShadowRunToSourceLocked(
         if (run >= 2u) {
             SIZE_T bytes = run * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE;
 
-            KeFlushIoBuffers(batch.BackingMdl, TRUE, TRUE);
+            if (batch.BackingAlias.CacheType == MmCached)
+                AgxwCleanInvalDcachePoc(batch.BackingMapping, bytes);
+            else
+                KeFlushIoBuffers(batch.BackingMdl, TRUE, TRUE);
             if (batch.Alias.CacheType != MmCached)
                 KeFlushIoBuffers(batch.Alias.Mdl, TRUE, TRUE);
             KeMemoryBarrier();

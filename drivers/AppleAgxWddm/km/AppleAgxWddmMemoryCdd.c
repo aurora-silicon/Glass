@@ -5814,7 +5814,7 @@ static NTSTATUS AgxwMemoryPagingVirtualMapSideLocked(
             Adapter, Allocation, record->PageIndex);
         if (!NT_SUCCESS(status))
             return status;
-        KeFlushIoBuffers(record->Backing.Mdl, TRUE, TRUE);
+        AgxwFlushShadowBackingForCpu(&record->Backing, TRUE);
         KeMemoryBarrier();
         Mapping->Bytes =
             (PUCHAR)record->Backing.CpuAddress + PageOffset;
@@ -5857,7 +5857,7 @@ static NTSTATUS AgxwMemoryPagingVirtualUnmapSideLocked(
     if (Mapping->Write && Mapping->Shadow != NULL) {
         PAGXW_ALLOCATION_FALLBACK_RECORD record = Mapping->Shadow;
 
-        KeFlushIoBuffers(record->Backing.Mdl, FALSE, TRUE);
+        AgxwFlushShadowBackingForCpu(&record->Backing, FALSE);
         KeMemoryBarrier();
         status = AgxwMemoryCopyShadowBytesToSourcePageLocked(
             Adapter, Allocation, record->PageIndex);
@@ -6922,7 +6922,7 @@ static NTSTATUS AgxwCddCopyFallbackRowFromGpuVaLocked(
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         KeFlushIoBuffers(record->Alias.Mdl, TRUE, TRUE);
-        KeFlushIoBuffers(record->Backing.Mdl, TRUE, TRUE);
+        AgxwFlushShadowBackingForCpu(&record->Backing, TRUE);
         KeMemoryBarrier();
         result = agxw_dma_copy_from_gpu(
             CopySource,
@@ -7109,7 +7109,7 @@ static NTSTATUS AgxwCddCopyFallbackRowFromGpuVaLocked(
                 (PUCHAR)mapping + page_offset, chunk);
         }
         KeFlushIoBuffers(record->Alias.Mdl, FALSE, TRUE);
-        KeFlushIoBuffers(record->Backing.Mdl, FALSE, TRUE);
+        AgxwFlushShadowBackingForCpu(&record->Backing, FALSE);
         KeMemoryBarrier();
         AgxwMemorySourceAliasUnmapLocked(
             Adapter, &record->Alias, mapping, 0u);
@@ -7676,7 +7676,7 @@ static NTSTATUS AgxwCddCopyLinearFromGpuVaLocked(
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
             KeFlushIoBuffers(record->Alias.Mdl, TRUE, TRUE);
-            KeFlushIoBuffers(record->Backing.Mdl, TRUE, TRUE);
+            AgxwFlushShadowBackingForCpu(&record->Backing, TRUE);
             KeMemoryBarrier();
             /* Same content-based authority as the batch run above: alias
              * first (skipping the walk when it holds content), walk into the
@@ -7698,7 +7698,7 @@ static NTSTATUS AgxwCddCopyLinearFromGpuVaLocked(
                             Adapter, page_index,
                             AGXW_CDD_ALIAS_SITE_LINEAR_OVERLAY);
                         KeFlushIoBuffers(record->Alias.Mdl, FALSE, TRUE);
-                        KeFlushIoBuffers(record->Backing.Mdl, FALSE, TRUE);
+                        AgxwFlushShadowBackingForCpu(&record->Backing, FALSE);
                         KeMemoryBarrier();
                         AgxwMemorySourceAliasUnmapLocked(
                             Adapter, &record->Alias, mapping, 0u);
@@ -7752,7 +7752,7 @@ static NTSTATUS AgxwCddCopyLinearFromGpuVaLocked(
                 RtlCopyMemory(record->Backing.CpuAddress, mapping, chunk);
             }
             KeFlushIoBuffers(record->Alias.Mdl, FALSE, TRUE);
-            KeFlushIoBuffers(record->Backing.Mdl, FALSE, TRUE);
+            AgxwFlushShadowBackingForCpu(&record->Backing, FALSE);
             KeMemoryBarrier();
             AgxwMemorySourceAliasUnmapLocked(
                 Adapter, &record->Alias, mapping, 0u);
@@ -7806,7 +7806,7 @@ static NTSTATUS AgxwCddFillFallbackRowLocked(
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         KeFlushIoBuffers(record->Alias.Mdl, TRUE, TRUE);
-        KeFlushIoBuffers(record->Backing.Mdl, TRUE, TRUE);
+        AgxwFlushShadowBackingForCpu(&record->Backing, TRUE);
         KeMemoryBarrier();
         for (index = 0u; index < pixels; index++) {
             ((UINT32 *)((PUCHAR)destination_mapping + page_offset))[index]
@@ -7815,7 +7815,7 @@ static NTSTATUS AgxwCddFillFallbackRowLocked(
                 = (UINT32)Color;
         }
         KeFlushIoBuffers(record->Alias.Mdl, FALSE, TRUE);
-        KeFlushIoBuffers(record->Backing.Mdl, FALSE, TRUE);
+        AgxwFlushShadowBackingForCpu(&record->Backing, FALSE);
         KeMemoryBarrier();
         AgxwMemorySourceAliasUnmapLocked(
             adapter, &record->Alias, destination_mapping, 0u);

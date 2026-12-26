@@ -5550,6 +5550,24 @@ static __forceinline VOID AgxwCleanDcachePoc(const VOID *Ptr, SIZE_T Len)
     UNREFERENCED_PARAMETER(Len);
 #endif
 }
+static __forceinline VOID AgxwCleanInvalDcachePoc(const VOID *Ptr, SIZE_T Len)
+{
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    if (Ptr != NULL && Len != 0u) {
+        uintptr_t addr = (uintptr_t)Ptr & ~(uintptr_t)63u;
+        uintptr_t end = (uintptr_t)Ptr + Len;
+        __dsb(_ARM64_BARRIER_ISHST);
+        while (addr < end) {
+            __asm__ __volatile__("dc civac, %0" :: "r"(addr) : "memory");
+            addr += 64u;
+        }
+        __dsb(_ARM64_BARRIER_SY);
+    }
+#else
+    UNREFERENCED_PARAMETER(Ptr);
+    UNREFERENCED_PARAMETER(Len);
+#endif
+}
 static __forceinline BOOLEAN AgxwUsesAgx3Backend(const AGXW_ADAPTER *Adapter)
 {
     return Adapter != NULL && Adapter->G17Session != NULL &&

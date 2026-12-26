@@ -1799,7 +1799,11 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(
                 status = STATUS_INVALID_DEVICE_STATE;
                 goto fail;
             }
-            KeFlushIoBuffers(canonical->Mdl, TRUE, TRUE);
+            if (canonical->CacheType == MmCached)
+                AgxwCleanInvalDcachePoc(
+                    canonical->CpuAddress, NTASI_AGX_BO_UAT_PAGE_SIZE);
+            else
+                KeFlushIoBuffers(canonical->Mdl, TRUE, TRUE);
             KeMemoryBarrier();
             RtlCopyMemory(
                 Adapter->AllocationShadowStaging,
@@ -2081,7 +2085,11 @@ static VOID AgxwMemoryCopyShadowBytesCommittedLocked(
                      0x41575836u, (ULONG_PTR)Adapter,
                      (ULONG_PTR)Record, 0x200u);
 
-    KeFlushIoBuffers(Record->Backing.Mdl, TRUE, TRUE);
+    if (Record->Backing.CacheType == MmCached)
+        AgxwCleanInvalDcachePoc(
+            Record->Backing.CpuAddress, NTASI_AGX_BO_UAT_PAGE_SIZE);
+    else
+        KeFlushIoBuffers(Record->Backing.Mdl, TRUE, TRUE);
     if (Record->Alias.CacheType != MmCached) {
         KeFlushIoBuffers(Record->Alias.Mdl, TRUE, TRUE);
     }
@@ -2223,7 +2231,12 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
                 (PUCHAR)adapter->AllocationLeafTransactionStaging +
                     (SIZE_T)index * NTASI_AGX_BO_UAT_PAGE_SIZE,
                 NTASI_AGX_BO_UAT_PAGE_SIZE);
-            KeFlushIoBuffers(old_record->Backing.Mdl, FALSE, TRUE);
+            if (old_record->Backing.CacheType == MmCached)
+                AgxwCleanInvalDcachePoc(
+                    old_record->Backing.CpuAddress,
+                    NTASI_AGX_BO_UAT_PAGE_SIZE);
+            else
+                KeFlushIoBuffers(old_record->Backing.Mdl, FALSE, TRUE);
             KeMemoryBarrier();
             AgxwMemorySourceAliasAdoptCommitted(
                 old_record->Allocation,
@@ -2247,7 +2260,12 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
                     (PUCHAR)adapter->AllocationLeafTransactionStaging +
                         (SIZE_T)index * NTASI_AGX_BO_UAT_PAGE_SIZE,
                     NTASI_AGX_BO_UAT_PAGE_SIZE);
-                KeFlushIoBuffers(publish_record->Backing.Mdl, FALSE, TRUE);
+                if (publish_record->Backing.CacheType == MmCached)
+                    AgxwCleanInvalDcachePoc(
+                        publish_record->Backing.CpuAddress,
+                        NTASI_AGX_BO_UAT_PAGE_SIZE);
+                else
+                    KeFlushIoBuffers(publish_record->Backing.Mdl, FALSE, TRUE);
                 KeMemoryBarrier();
             }
             if (publish_record->Allocation->Plan.sparse_shadow != 0u &&
@@ -5916,7 +5934,10 @@ NTSTATUS AgxwCopyAllocationShadowReferenceRunForCpuLocked(
      * the GPU-owned cached shadow only after invalidation, copy into the
      * cache-class-correct VidMm alias, then clean it for all CPU consumers.
      * The only change is one map/flush/unmap per run instead of per page. */
-    KeFlushIoBuffers(batch.BackingMdl, TRUE, TRUE);
+    if (batch.BackingAlias.CacheType == MmCached)
+        AgxwCleanInvalDcachePoc(batch.BackingMapping, byte_count);
+    else
+        KeFlushIoBuffers(batch.BackingMdl, TRUE, TRUE);
     if (batch.Alias.CacheType != MmCached) {
         KeFlushIoBuffers(batch.Alias.Mdl, TRUE, TRUE);
     }
