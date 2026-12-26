@@ -6832,13 +6832,6 @@ NTSTATUS AgxwCreatePeriodicFrameNotification(
     _Inout_ DXGKARG_CREATEPERIODICFRAMENOTIFICATION *Args);
 NTSTATUS AgxwDestroyPeriodicFrameNotification(
     _In_ CONST DXGKARG_DESTROYPERIODICFRAMENOTIFICATION *Args);
-NTSTATUS AgxwDisplayCreatePeriodicFrameNotification(
-    _Inout_ DXGKARG_CREATEPERIODICFRAMENOTIFICATION *Args);
-NTSTATUS AgxwDisplayDestroyPeriodicFrameNotification(
-    _In_ CONST DXGKARG_DESTROYPERIODICFRAMENOTIFICATION *Args);
-VOID AgxwDisplaySetPeriodicNotificationsPaused(
-    _Inout_ PAGXW_ADAPTER Adapter,
-    _In_ BOOLEAN Paused);
 #endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_2 */
 
 /* AppleAgxWddmRender.c -- UTM-style classic command-to-DMA translation.

@@ -4097,6 +4097,7 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     PAGXW_DEVICE range_cache_dev = NULL;
     BOOLEAN vm_has_any_shadow_leaves = TRUE;
     BOOLEAN need_direct_wb_clean =
+        !AgxwSkipDirectFlush(Adapter) &&
         InterlockedCompareExchange(&Adapter->PagingGroupsDirectWb, 0, 0) != 0
             ? TRUE
             : FALSE;

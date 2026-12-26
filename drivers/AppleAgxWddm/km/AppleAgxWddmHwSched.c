@@ -134,25 +134,25 @@ NTSTATUS AgxwResetHwEngine(
 /* ---------------------------------------------------------------------------
  * Periodic frame notifications.
  *
- * Delegated to AppleAgxWddmDisplay.c, which phase-locks high-resolution
- * one-shot timers to DCP's hardware VBlank timestamps (DisplayVsyncLastHwQpc)
- * and delivers DXGK_INTERRUPT_PERIODIC_MONITORED_FENCE_SIGNALED on the
- * dedicated P-core priority-24 VSync thread under the PASSIVE fast-mutex
- * synchronization boundary.
+ * DCP exposes completed swaps but no raster scanline counter or periodic
+ * hardware vblank edge; report STATUS_NOT_SUPPORTED so DWM uses standard
+ * D590-locked CRTC_VSYNC / MPO2 retirement pacing.
  * ------------------------------------------------------------------------- */
 
 _Use_decl_annotations_
 NTSTATUS AgxwCreatePeriodicFrameNotification(
     DXGKARG_CREATEPERIODICFRAMENOTIFICATION *Args)
 {
-    return AgxwDisplayCreatePeriodicFrameNotification(Args);
+    UNREFERENCED_PARAMETER(Args);
+    return STATUS_NOT_SUPPORTED;
 }
 
 _Use_decl_annotations_
 NTSTATUS AgxwDestroyPeriodicFrameNotification(
     CONST DXGKARG_DESTROYPERIODICFRAMENOTIFICATION *Args)
 {
-    return AgxwDisplayDestroyPeriodicFrameNotification(Args);
+    UNREFERENCED_PARAMETER(Args);
+    return STATUS_NOT_SUPPORTED;
 }
 
 #endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_2 */

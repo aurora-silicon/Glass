@@ -153,23 +153,6 @@ enum agxw_set_address_reject_reason {
 
 #define AGXW_DISPLAY_MIN_BACKEND_OUTSTANDING_PRESENTS 1u
 #define AGXW_DISPLAY_THREAD_TAG 'T41D'
-#define AGXW_DISPLAY_PERIODIC_NOTIFICATION_COUNT 8u
-#define AGXW_DISPLAY_PERIODIC_MAGIC UINT32_C(0x50464E31) /* 'PFN1' */
-
-typedef struct _AGXW_DISPLAY_PERIODIC_SLOT {
-    ULONG Magic;
-    ULONG SlotIndex;
-    PAGXW_ADAPTER Adapter;
-    PEX_TIMER Timer;
-    EX_RUNDOWN_REF Rundown;
-    KSPIN_LOCK Lock;
-    volatile LONG InUse;
-    volatile LONG Active;
-    volatile LONG PendingNotify;
-    UINT NotificationId;
-    ULONG64 Offset100ns;
-    LONGLONG LastDueQpc;
-} AGXW_DISPLAY_PERIODIC_SLOT, *PAGXW_DISPLAY_PERIODIC_SLOT;
 
 typedef struct _AGXW_DISPLAY_THREAD_STATE {
     PAGXW_ADAPTER Adapter;
@@ -184,10 +167,6 @@ typedef struct _AGXW_DISPLAY_THREAD_STATE {
     PKTHREAD VsyncThreadObject;
     volatile LONG VsyncRunning;
     volatile LONG VsyncStop;
-    volatile LONG PeriodicPaused;
-    volatile LONG PeriodicWake;
-    AGXW_DISPLAY_PERIODIC_SLOT
-        PeriodicSlots[AGXW_DISPLAY_PERIODIC_NOTIFICATION_COUNT];
 } AGXW_DISPLAY_THREAD_STATE, *PAGXW_DISPLAY_THREAD_STATE;
 
 static const GUID AgxwDisplayGpuInterfaceV3Guid =
@@ -220,21 +199,8 @@ static NTSTATUS AgxwSetVidPnSourceAddressInternal(
 static NTSTATUS AgxwDisplayQueueMpoPlaneDisable(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ const AGXW_DISPLAY_MPO_STATE *MpoState);
-static BOOLEAN AgxwDisplayTryFastNotifyCompletion(
-    _Inout_ PAGXW_ADAPTER Adapter,
-    _In_ const struct apple_display_present_completion *Completion);
 static VOID AgxwDisplayPhaseLockHardwareVsync(
     _Inout_ PAGXW_ADAPTER Adapter);
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
-static BOOLEAN AgxwDisplayServiceThreadPeriodic(
-    _Inout_ PAGXW_DISPLAY_THREAD_STATE ThreadState);
-static VOID AgxwDisplayRephasePeriodicNotifications(
-    _Inout_ PAGXW_ADAPTER Adapter);
-static VOID AgxwDisplayCancelPeriodicNotifications(
-    _Inout_ PAGXW_ADAPTER Adapter);
-static VOID AgxwDisplayDestroyAllPeriodicNotifications(
-    _Inout_ PAGXW_ADAPTER Adapter);
-#endif
 
 static VOID AgxwDisplayRecordScanoutEvent(
     _Inout_ PAGXW_ADAPTER Adapter, uint32_t Phase, ULONG64 Generation,
@@ -406,25 +372,6 @@ static BOOLEAN AgxwDisplayPendingSurfaceInFlight(
     return FALSE;
 }
 
-static VOID AgxwDisplayPendingArmFastNotifyHead(
-    _Inout_ PAGXW_ADAPTER Adapter,
-    _In_ const AGXW_DISPLAY_PENDING_ENTRY *Entry)
-{
-    if (Adapter == NULL || Entry == NULL || Entry->SwapId == 0u ||
-        Entry->Generation == 0u) {
-        if (Adapter != NULL)
-            (VOID)InterlockedExchange(&Adapter->DisplayFastNotifySwapId, 0);
-        return;
-    }
-    Adapter->DisplayFastNotifyGeneration = Entry->Generation;
-    Adapter->DisplayFastNotifyPrimaryAddress = Entry->PrimaryAddress;
-    Adapter->DisplayFastNotifySetAddressFlags = Entry->SetAddressFlags;
-    Adapter->DisplayFastNotifyMpoState = Entry->MpoState;
-    KeMemoryBarrier();
-    (VOID)InterlockedExchange(&Adapter->DisplayFastNotifySwapId,
-                              (LONG)Entry->SwapId);
-}
-
 /* Mirror DisplayPendingQueue[0] into the frozen DisplayPendingPresent fields
  * so crash diagnostics and legacy inspection stay exact. */
 static VOID AgxwDisplayPendingSyncHead(_Inout_ PAGXW_ADAPTER Adapter)
@@ -495,9 +442,6 @@ static BOOLEAN AgxwDisplayPendingPush(
     (VOID)InterlockedExchange(&entry->InUse, 1);
     (VOID)InterlockedExchange(&Adapter->DisplayPendingCount, count + 1);
     AgxwDisplayPendingSyncHead(Adapter);
-    if (count == 0) {
-        AgxwDisplayPendingArmFastNotifyHead(Adapter, entry);
-    }
     return TRUE;
 }
 
@@ -505,20 +449,13 @@ static VOID AgxwDisplayPendingPopHead(_Inout_ PAGXW_ADAPTER Adapter)
 {
     LONG count;
     LONG i;
-    uint32_t headSwapId;
 
     if (Adapter == NULL)
         return;
     count = AgxwDisplayPendingCount(Adapter);
     if (count <= 0) {
-        (VOID)InterlockedExchange(&Adapter->DisplayFastNotifySwapId, 0);
         AgxwDisplayPendingSyncHead(Adapter);
         return;
-    }
-    headSwapId = Adapter->DisplayPendingQueue[0].SwapId;
-    if (headSwapId != 0u) {
-        (VOID)InterlockedCompareExchange(
-            &Adapter->DisplayFastNotifySwapId, 0, (LONG)headSwapId);
     }
     for (i = 0; i + 1 < count; i++) {
         Adapter->DisplayPendingQueue[i] = Adapter->DisplayPendingQueue[i + 1];
@@ -528,12 +465,6 @@ static VOID AgxwDisplayPendingPopHead(_Inout_ PAGXW_ADAPTER Adapter)
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&Adapter->DisplayPendingCount, count - 1);
     AgxwDisplayPendingSyncHead(Adapter);
-    if (count - 1 > 0) {
-        AgxwDisplayPendingArmFastNotifyHead(
-            Adapter, &Adapter->DisplayPendingQueue[0]);
-    } else {
-        (VOID)InterlockedExchange(&Adapter->DisplayFastNotifySwapId, 0);
-    }
 }
 
 static VOID AgxwDisplayPendingReset(_Inout_ PAGXW_ADAPTER Adapter)
@@ -1052,27 +983,18 @@ static VOID AgxwDisplayVsyncThreadMain(_In_ PVOID StartContext)
     GROUP_AFFINITY prev_affinity;
     BOOLEAN pinned_perf;
 
-    /* Dedicated P-core pinned priority-24 VSync thread so CRTC_VSYNC and
-     * periodic frame notifications to DWM are never stalled behind E-core
-     * scheduling latency or AgxwDisplayFlipWorkerRun waiting on DeviceLock
-     * or synchronous DCP swaps. */
+    /* Dedicated P-core pinned priority-24 VSync thread so CRTC_VSYNC
+     * notifications to DWM are never stalled behind E-core scheduling
+     * latency or AgxwDisplayFlipWorkerRun waiting on DeviceLock or
+     * synchronous DCP swaps. */
     pinned_perf = AgxwPinCurrentThreadToPerfCores(&prev_affinity);
     (VOID)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 8);
 
     for (;;) {
         (VOID)KeWaitForSingleObject(
             &thread_state->VsyncWakeEvent, Executive, KernelMode, FALSE, NULL);
-        for (;;) {
-            BOOLEAN did_work = FALSE;
-
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
-            if (AgxwDisplayServiceThreadPeriodic(thread_state))
-                did_work = TRUE;
-#endif
-            if (AgxwDisplayServiceThreadVsync(thread_state))
-                did_work = TRUE;
-            if (!did_work)
-                break;
+        while (AgxwDisplayServiceThreadVsync(thread_state)) {
+            /* Drain any back-to-back VSync wake before sleeping. */
         }
         if (InterlockedCompareExchange(&thread_state->VsyncStop, 0, 0) != 0)
             break;
@@ -1152,13 +1074,9 @@ static VOID AgxwDisplayWorkerThreadMain(_In_ PVOID StartContext)
                 did_work = TRUE;
             }
             if (InterlockedCompareExchange(
-                    &thread_state->VsyncRunning, 0, 0) == 0) {
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
-                if (AgxwDisplayServiceThreadPeriodic(thread_state))
-                    did_work = TRUE;
-#endif
-                if (AgxwDisplayServiceThreadVsync(thread_state))
-                    did_work = TRUE;
+                    &thread_state->VsyncRunning, 0, 0) == 0 &&
+                AgxwDisplayServiceThreadVsync(thread_state)) {
+                did_work = TRUE;
             }
             if (!did_work)
                 break;
@@ -1328,21 +1246,6 @@ VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
             KeInitializeDpc(
                 &thread_state->WakeDpc, AgxwDisplayFlipWakeDpc, thread_state);
             KeSetImportanceDpc(&thread_state->WakeDpc, HighImportance);
-            {
-                ULONG pslot;
-
-                for (pslot = 0u;
-                     pslot < AGXW_DISPLAY_PERIODIC_NOTIFICATION_COUNT;
-                     pslot++) {
-                    PAGXW_DISPLAY_PERIODIC_SLOT slot =
-                        &thread_state->PeriodicSlots[pslot];
-
-                    slot->Magic = AGXW_DISPLAY_PERIODIC_MAGIC;
-                    slot->SlotIndex = pslot;
-                    slot->Adapter = Adapter;
-                    KeInitializeSpinLock(&slot->Lock);
-                }
-            }
             Adapter->DisplayFlipThread = thread_state;
         }
     }
@@ -1904,9 +1807,6 @@ OpenPublication:
         &Adapter->DisplayFlipImmediateLatestGeneration, 0);
     AgxwDisplayPendingReset(Adapter);
     AgxwDisplayStartThread(Adapter);
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
-    AgxwDisplaySetPeriodicNotificationsPaused(Adapter, FALSE);
-#endif
     KeMemoryBarrier();
     (VOID)InterlockedExchange(
         &Adapter->DisplayFlipPublicationGate, 0);
@@ -1973,9 +1873,6 @@ NTSTATUS AgxwQuiesceDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
     if (Adapter->DisplayVsyncTimer != NULL) {
         (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);
     }
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
-    AgxwDisplayCancelPeriodicNotifications(Adapter);
-#endif
     (VOID)InterlockedExchange(&Adapter->DisplayFastNotifySwapId, 0);
     (VOID)InterlockedExchange64(
         &Adapter->DisplayFlipImmediateLatestGeneration, 0);
@@ -2162,9 +2059,6 @@ VOID AgxwFinalizeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
          * for a callback already inside the synchronization boundary is safe. */
         (VOID)ExDeleteTimer(timer, TRUE, TRUE, NULL);
     }
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
-    AgxwDisplayDestroyAllPeriodicNotifications(Adapter);
-#endif
     AgxwDisplayStopThread(Adapter, TRUE);
     AgxwDisplayQuiesceSnapshotTelemetry(Adapter, TRUE);
 #if AGXW_FLIP_DROPS_ENABLED
@@ -2231,12 +2125,9 @@ BOOLEAN AgxwDisplayScanoutIsLiveForAllocation(
 typedef struct _AGXW_DISPLAY_VSYNC_NOTIFY {
     PAGXW_ADAPTER Adapter;
     DXGKARGCB_NOTIFY_INTERRUPT_DATA Data;
-    DXGKARGCB_NOTIFY_INTERRUPT_DATA SecondaryData;
     DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO MpoInfo;
     DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 MpoInfo2;
-    BOOLEAN NotifySecondary;
     BOOLEAN Notified;
-    BOOLEAN SecondaryNotified;
 } AGXW_DISPLAY_VSYNC_NOTIFY, *PAGXW_DISPLAY_VSYNC_NOTIFY;
 
 static BOOLEAN AgxwDisplayNotifyVsyncSynchronized(_In_ PVOID Context)
@@ -2252,12 +2143,6 @@ static BOOLEAN AgxwDisplayNotifyVsyncSynchronized(_In_ PVOID Context)
     notify->Adapter->DxgkInterface.DxgkCbNotifyInterrupt(
         notify->Adapter->DxgkInterface.DeviceHandle, &notify->Data);
     notify->Notified = TRUE;
-    if (notify->NotifySecondary) {
-        notify->Adapter->DxgkInterface.DxgkCbNotifyInterrupt(
-            notify->Adapter->DxgkInterface.DeviceHandle,
-            &notify->SecondaryData);
-        notify->SecondaryNotified = TRUE;
-    }
     return TRUE;
 }
 
@@ -2347,21 +2232,14 @@ static VOID AgxwDisplayAccountRetirementPublished(
     (VOID)InterlockedExchange64(&Adapter->PresentArmNotifyQpc, NotifyQpc);
 }
 
-static BOOLEAN AgxwDisplayNotifyMpo3AndOptionalLegacy(
-    _Inout_ PAGXW_ADAPTER Adapter,
-    _In_ ULONG64 PresentId,
-    _In_ BOOLEAN IncludeLegacy,
-    _In_ ULONG MaxSyncTries,
-    _Out_opt_ BOOLEAN *LegacyNotifiedOut)
+static BOOLEAN AgxwDisplayNotifyMpo3PresentId(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ ULONG64 PresentId)
 {
     AGXW_DISPLAY_VSYNC_NOTIFY notify;
     uint64_t counter_ns = 0u;
     BOOLEAN callback_result = FALSE;
     NTSTATUS status = STATUS_UNSUCCESSFUL;
-    LONG64 legacy_addr = 0;
 
-    if (LegacyNotifiedOut != NULL)
-        *LegacyNotifiedOut = FALSE;
     if (PresentId == 0u ||
         InterlockedCompareExchange(
             &Adapter->DisplayVsyncEnabled, 0, 0) == 0) {
@@ -2392,27 +2270,11 @@ static BOOLEAN AgxwDisplayNotifyMpo3AndOptionalLegacy(
         AGXW_GPU_TIMESTAMP_FREQUENCY_HZ;
     notify.Data.CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter =
         counter_ns;
-    /* When dxgkrnl subscribed to legacy CRTC_VSYNC alongside MPO3, deliver
-     * both notifications inside the same DIRQL synchronized execution and a
-     * single DxgkCbQueueDpc to eliminate a second mutex/DPC hop per VBlank. */
-    if (IncludeLegacy &&
-        InterlockedCompareExchange(
-            &Adapter->DisplayVsyncLegacyEnabled, 0, 0) != 0) {
-        legacy_addr = InterlockedCompareExchange64(
-            &Adapter->DisplayFlipDisplayedAddress, 0, 0);
-        notify.SecondaryData.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-        notify.SecondaryData.CrtcVsync.VidPnTargetId =
-            APPLE_DISPLAY_VIDPN_TARGET_ID;
-        notify.SecondaryData.CrtcVsync.PhysicalAddress.QuadPart = legacy_addr;
-        notify.NotifySecondary = TRUE;
-    }
     {
         ULONG syncTry;
-        ULONG limit = (MaxSyncTries != 0u) ? MaxSyncTries : 1u;
 
-        for (syncTry = 0u; syncTry < limit; syncTry++) {
+        for (syncTry = 0u; syncTry < 16u; syncTry++) {
             notify.Notified = FALSE;
-            notify.SecondaryNotified = FALSE;
             callback_result = FALSE;
             status = AgxwSynchronizeDxgkInterrupt(
                 Adapter, AgxwDisplayNotifyVsyncSynchronized, &notify,
@@ -2432,161 +2294,17 @@ static BOOLEAN AgxwDisplayNotifyMpo3AndOptionalLegacy(
     }
     (VOID)AgxwCompletionQueueDpc(Adapter);
     (VOID)InterlockedIncrement(&Adapter->DisplayMpoTypedNotifyCount);
-    if (notify.SecondaryNotified) {
-        (VOID)InterlockedExchange64(
-            &Adapter->DisplayVsyncLastReportedAddress, legacy_addr);
-        (VOID)InterlockedIncrement64(
-            &Adapter->DisplayVsyncNotifyLegacyCount);
-        (VOID)InterlockedIncrement64(&Adapter->DisplayVsyncNotifyCount);
-        if (LegacyNotifiedOut != NULL)
-            *LegacyNotifiedOut = TRUE;
-    }
     AgxwDisplayAccountRetirementPublished(
         Adapter, KeQueryPerformanceCounter(NULL).QuadPart);
     return TRUE;
 }
 
-#if AGXW_FLIP_DROPS_ENABLED
-static BOOLEAN AgxwDisplayNotifyMpo3PresentId(
-    _Inout_ PAGXW_ADAPTER Adapter, _In_ ULONG64 PresentId)
-{
-    return AgxwDisplayNotifyMpo3AndOptionalLegacy(
-        Adapter, PresentId, FALSE, 16u, NULL);
-}
-#endif
-
-static BOOLEAN AgxwDisplayNotifyLegacyOnlyInline(
-    _Inout_ PAGXW_ADAPTER Adapter, _In_ ULONG MaxSyncTries)
-{
-    AGXW_DISPLAY_VSYNC_NOTIFY notify;
-    AGXW_DISPLAY_MPO_STATE mpo_state;
-    BOOLEAN callback_result = FALSE;
-    NTSTATUS status = STATUS_UNSUCCESSFUL;
-    LONG64 notifyStart;
-    LONG64 notifyEnd;
-    ULONG syncTry;
-    ULONG limit = (MaxSyncTries != 0u) ? MaxSyncTries : 1u;
-
-    if (Adapter == NULL ||
-        InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) == 0) {
-        return FALSE;
-    }
-    RtlZeroMemory(&notify, sizeof(notify));
-    notify.Adapter = Adapter;
-    if (InterlockedCompareExchange(
-            &Adapter->DisplayVsyncLegacyEnabled, 0, 0) != 0) {
-        notify.Data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-        notify.Data.CrtcVsync.VidPnTargetId = APPLE_DISPLAY_VIDPN_TARGET_ID;
-        notify.Data.CrtcVsync.PhysicalAddress.QuadPart =
-            InterlockedCompareExchange64(
-                &Adapter->DisplayFlipDisplayedAddress, 0, 0);
-        (VOID)InterlockedExchange64(
-            &Adapter->DisplayVsyncLastReportedAddress,
-            notify.Data.CrtcVsync.PhysicalAddress.QuadPart);
-        (VOID)InterlockedIncrement64(&Adapter->DisplayVsyncNotifyLegacyCount);
-    } else if (InterlockedCompareExchange(
-                   &Adapter->DisplayVsyncMpo2Enabled, 0, 0) != 0) {
-        uint64_t counter_ns = 0u;
-
-        if (agxw_clock_ticks_to_ns(
-                (uint64_t)_ReadStatusReg(ARM64_CNTFRQ_EL0),
-                (uint64_t)_ReadStatusReg(AGXW_ARM64_CNTPCT_EL0),
-                &counter_ns) != AGXW_CLOCK_OK) {
-            return FALSE;
-        }
-        notify.Data.InterruptType =
-            DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
-        notify.Data.CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId =
-            APPLE_DISPLAY_VIDPN_TARGET_ID;
-        notify.Data.CrtcVsyncWithMultiPlaneOverlay2.PhysicalAdapterMask = 1u;
-        notify.Data.CrtcVsyncWithMultiPlaneOverlay2
-            .MultiPlaneOverlayVsyncInfoCount = 0u;
-        notify.Data.CrtcVsyncWithMultiPlaneOverlay2
-            .pMultiPlaneOverlayVsyncInfo = NULL;
-        notify.Data.CrtcVsyncWithMultiPlaneOverlay2.GpuFrequency =
-            AGXW_GPU_TIMESTAMP_FREQUENCY_HZ;
-        notify.Data.CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter =
-            counter_ns;
-        notify.Data.Flags.ValidPhysicalAdapterMask = 1u;
-        (VOID)InterlockedIncrement64(&Adapter->DisplayVsyncNotifyMpo2Count);
-    } else if (InterlockedCompareExchange(
-                   &Adapter->DisplayVsyncMpoEnabled, 0, 0) != 0) {
-        notify.Data.InterruptType =
-            DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY;
-        notify.Data.CrtcVsyncWithMultiPlaneOverlay.VidPnTargetId =
-            APPLE_DISPLAY_VIDPN_TARGET_ID;
-        notify.Data.CrtcVsyncWithMultiPlaneOverlay.PhysicalAdapterMask = 1u;
-        notify.Data.Flags.ValidPhysicalAdapterMask = 1u;
-        if (AgxwDisplayReadActiveMpoState(Adapter, &mpo_state) &&
-            mpo_state.Kind == AGXW_DISPLAY_MPO_BASE) {
-            notify.MpoInfo.LayerIndex = 0u;
-            notify.MpoInfo.Enabled = mpo_state.Enabled;
-            notify.MpoInfo.PhysicalAddress.QuadPart =
-                mpo_state.Enabled
-                    ? InterlockedCompareExchange64(
-                          &Adapter->DisplayFlipDisplayedAddress, 0, 0)
-                    : 0;
-            notify.MpoInfo.PlaneAttributes = mpo_state.BaseAttributes;
-            notify.Data.CrtcVsyncWithMultiPlaneOverlay
-                .MultiPlaneOverlayVsyncInfoCount = 1u;
-            notify.Data.CrtcVsyncWithMultiPlaneOverlay
-                .pMultiPlaneOverlayVsyncInfo = &notify.MpoInfo;
-        }
-        (VOID)InterlockedIncrement64(&Adapter->DisplayVsyncNotifyMpoCount);
-    } else {
-        notify.Data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-        notify.Data.CrtcVsync.VidPnTargetId = APPLE_DISPLAY_VIDPN_TARGET_ID;
-        notify.Data.CrtcVsync.PhysicalAddress.QuadPart =
-            InterlockedCompareExchange64(
-                &Adapter->DisplayFlipDisplayedAddress, 0, 0);
-        (VOID)InterlockedExchange64(
-            &Adapter->DisplayVsyncLastReportedAddress,
-            notify.Data.CrtcVsync.PhysicalAddress.QuadPart);
-        (VOID)InterlockedIncrement64(&Adapter->DisplayVsyncNotifyLegacyCount);
-    }
-
-    notifyStart = KeQueryPerformanceCounter(NULL).QuadPart;
-    for (syncTry = 0u; syncTry < limit; syncTry++) {
-        notify.Notified = FALSE;
-        callback_result = FALSE;
-        status = AgxwSynchronizeDxgkInterrupt(
-            Adapter, AgxwDisplayNotifyVsyncSynchronized, &notify,
-            AGXW_SYNC_DEFAULT_MSG, &callback_result);
-        if (NT_SUCCESS(status) || status != STATUS_DEVICE_BUSY ||
-            Adapter->Stopping || Adapter->PnpRetainedStop ||
-            !Adapter->Started) {
-            break;
-        }
-        KeStallExecutionProcessor(20u);
-    }
-    notifyEnd = KeQueryPerformanceCounter(NULL).QuadPart;
-    AgxwDisplayAccountWait(
-        &Adapter->PresentVsyncNotifyTicks,
-        &Adapter->PresentVsyncNotifyCostCount,
-        &Adapter->PresentVsyncNotifyMaxTicks,
-        notifyStart, notifyEnd);
-    if (!NT_SUCCESS(status) || !callback_result || !notify.Notified) {
-        if (!NT_SUCCESS(status)) {
-            (VOID)InterlockedIncrement64(
-                &Adapter->PresentVsyncSynchronizeBusy);
-        }
-        return FALSE;
-    }
-    AgxwDisplayAccountRetirementPublished(Adapter, notifyEnd);
-    (VOID)AgxwCompletionQueueDpc(Adapter);
-    (VOID)InterlockedIncrement64(&Adapter->DisplayVsyncNotifyCount);
-    return TRUE;
-}
-
-/* TRUE if this latch already published its VSync with the MPO3 ID.
- * When LegacyAlreadyNotifiedOut is non-NULL, sets it TRUE if legacy CRTC_VSYNC
- * was piggybacked into the same DIRQL synchronized call. */
+/* TRUE if this latch already published its VSync with the MPO3 ID. */
 static BOOLEAN AgxwDisplayPublishLatchedMpoState(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const AGXW_DISPLAY_MPO_STATE *State,
     _In_ ULONG64 Generation,
-    _In_ ULONG SetAddressFlags,
-    _Out_opt_ BOOLEAN *LegacyAlreadyNotifiedOut)
+    _In_ ULONG SetAddressFlags)
 {
     BOOLEAN mpo3_notified = FALSE;
     BOOLEAN is_immediate =
@@ -2595,8 +2313,6 @@ static BOOLEAN AgxwDisplayPublishLatchedMpoState(
     BOOLEAN superseded =
         AgxwDisplayMpo3SupersededByImmediate(Adapter, Generation);
 
-    if (LegacyAlreadyNotifiedOut != NULL)
-        *LegacyAlreadyNotifiedOut = FALSE;
     AgxwDisplayPublishActiveMpoState(Adapter, State);
     if (State->Kind != AGXW_DISPLAY_MPO_NONE && !State->Enabled) {
         /* The inherited surface has physically latched.  Do not let the
@@ -2606,7 +2322,7 @@ static BOOLEAN AgxwDisplayPublishLatchedMpoState(
         (VOID)InterlockedExchange64(&Adapter->DisplayResyncAddress, 0);
     }
     if (State->Kind == AGXW_DISPLAY_MPO3 && State->PresentId != 0u &&
-        !superseded) {
+        !is_immediate && !superseded) {
 #if AGXW_FLIP_DROPS_ENABLED
         LONG64 gen64 = (Generation != 0u)
                            ? (LONG64)Generation
@@ -2615,9 +2331,7 @@ static BOOLEAN AgxwDisplayPublishLatchedMpoState(
                                  0, 0);
 
         if (!AgxwDisplayFlipDropOwedBefore(Adapter, gen64) &&
-            AgxwDisplayNotifyMpo3AndOptionalLegacy(
-                Adapter, State->PresentId, TRUE, 16u,
-                LegacyAlreadyNotifiedOut)) {
+            AgxwDisplayNotifyMpo3PresentId(Adapter, State->PresentId)) {
             mpo3_notified = TRUE;
         } else if (!is_immediate) {
             (VOID)InterlockedExchange64(
@@ -2630,9 +2344,7 @@ static BOOLEAN AgxwDisplayPublishLatchedMpoState(
                 &Adapter->DisplayMpo3CompletionPending, 1);
         }
 #else
-        if (AgxwDisplayNotifyMpo3AndOptionalLegacy(
-                Adapter, State->PresentId, TRUE, 16u,
-                LegacyAlreadyNotifiedOut)) {
+        if (AgxwDisplayNotifyMpo3PresentId(Adapter, State->PresentId)) {
             mpo3_notified = TRUE;
         } else if (!is_immediate) {
             (VOID)InterlockedExchange64(
@@ -3115,8 +2827,7 @@ RetryNotify:
                     (ULONG64)InterlockedCompareExchange64(
                         &adapter->DisplayMpo3PendingPresentId, 0, 0);
 
-                if (AgxwDisplayNotifyMpo3AndOptionalLegacy(
-                        adapter, present_id, TRUE, 16u, NULL)) {
+                if (AgxwDisplayNotifyMpo3PresentId(adapter, present_id)) {
                     (VOID)InterlockedExchange(
                         &adapter->DisplayMpo3CompletionPending, 0);
                     AgxwQueueDisplayFlipWorker(adapter);
@@ -3448,18 +3159,13 @@ static VOID AgxwDisplayPhaseLockHardwareVsync(_Inout_ PAGXW_ADAPTER Adapter)
         AgxwDisplayVsyncArmFromNow(Adapter, period100ns + 15000);
     }
     KeReleaseSpinLock(&Adapter->DisplayVsyncTimerLock, oldIrql);
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
-    AgxwDisplayRephasePeriodicNotifications(Adapter);
-#endif
 }
 
 /* Phase-lock the fallback periodic VSync timer to DCP's real hardware VBlank
- * (D590 swap completion) and immediately publish any remaining retirement
- * cookie when not already delivered inside the combined MPO3 DIRQL call. */
+ * (D590 swap completion) and immediately deliver CRTC_VSYNC when legacy VSync
+ * is subscribed (each interrupt gets its own DIRQL synchronize + DPC hop). */
 static VOID AgxwDisplayTriggerHardwareVsync(
-    _Inout_ PAGXW_ADAPTER Adapter,
-    _In_ BOOLEAN AlreadyNotified,
-    _In_ BOOLEAN LegacyAlreadyNotified)
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN AlreadyNotified)
 {
     LONG cur;
 
@@ -3473,12 +3179,10 @@ static VOID AgxwDisplayTriggerHardwareVsync(
     }
     AgxwDisplayPhaseLockHardwareVsync(Adapter);
     if (AlreadyNotified &&
-        (LegacyAlreadyNotified ||
-         InterlockedCompareExchange(
-             &Adapter->DisplayVsyncLegacyEnabled, 0, 0) == 0)) {
-        /* MPO3 PresentId VSync (and legacy CRTC_VSYNC when enabled) were
-         * already delivered inside one synchronized DIRQL call; timers are
-         * now phase-locked to hardware VBlank. */
+        InterlockedCompareExchange(
+            &Adapter->DisplayVsyncLegacyEnabled, 0, 0) == 0) {
+        /* MPO3 PresentId VSync was already delivered and legacy CRTC_VSYNC is
+         * not subscribed; fallback timer is now phase-locked to hardware VBlank. */
         ExReleaseRundownProtection(&Adapter->DisplayVsyncRundown);
         return;
     }
@@ -3504,154 +3208,6 @@ static VOID AgxwDisplayTriggerHardwareVsync(
         }
         cur = seen;
     }
-}
-
-/* Inline fast-path VSync/PresentId retirement invoked directly from the
- * PASSIVE DCP completion callback (before slot->Ready is published, so
- * DisplayFlipThread cannot drain or overwrite DisplayFastNotify*).
- * Eliminates the extra thread wake hop on every 120 Hz hardware VBlank while
- * preserving the PASSIVE ExTryToAcquireFastMutex boundary around
- * DxgkCbSynchronizeExecution. */
-static BOOLEAN AgxwDisplayTryFastNotifyCompletion(
-    _Inout_ PAGXW_ADAPTER Adapter,
-    _In_ const struct apple_display_present_completion *Completion)
-{
-    ULONG64 gen;
-    PHYSICAL_ADDRESS addr;
-    ULONG flags;
-    AGXW_DISPLAY_MPO_STATE mpo_state;
-    LONG64 nowQpc;
-    LONG64 completedGeneration;
-    BOOLEAN is_immediate;
-    BOOLEAN superseded;
-    BOOLEAN want_mpo3;
-    BOOLEAN notified = FALSE;
-    BOOLEAN legacy_done = FALSE;
-
-    if (Adapter == NULL || Completion == NULL ||
-        KeGetCurrentIrql() != PASSIVE_LEVEL ||
-        Completion->status != APPLE_DISPLAY_PRESENT_COMPLETED ||
-        Completion->swap_id == 0u ||
-        Adapter->Stopping || Adapter->PnpRetainedStop || !Adapter->Started) {
-        return FALSE;
-    }
-#if AGXW_FLIP_DROPS_ENABLED
-    if (AgxwDisplayFlipDropPending(Adapter))
-        return FALSE;
-#endif
-    if (InterlockedCompareExchange(
-            &Adapter->DisplayMpo3CompletionPending, 0, 0) != 0) {
-        return FALSE;
-    }
-    if (!ExAcquireRundownProtection(&Adapter->DisplayVsyncRundown))
-        return FALSE;
-    if (!AgxwDisplayVsyncCanNotify(Adapter)) {
-        ExReleaseRundownProtection(&Adapter->DisplayVsyncRundown);
-        return FALSE;
-    }
-    if (InterlockedCompareExchange(
-            &Adapter->DisplayFastNotifySwapId, 0,
-            (LONG)Completion->swap_id) != (LONG)Completion->swap_id) {
-        ExReleaseRundownProtection(&Adapter->DisplayVsyncRundown);
-        return FALSE;
-    }
-    KeMemoryBarrier();
-    gen = Adapter->DisplayFastNotifyGeneration;
-    addr = Adapter->DisplayFastNotifyPrimaryAddress;
-    flags = Adapter->DisplayFastNotifySetAddressFlags;
-    mpo_state = Adapter->DisplayFastNotifyMpoState;
-    if (gen == 0u) {
-        ExReleaseRundownProtection(&Adapter->DisplayVsyncRundown);
-        return FALSE;
-    }
-    completedGeneration = InterlockedCompareExchange64(
-        &Adapter->DisplayFlipCompletedGeneration, 0, 0);
-    if ((LONG64)gen <= completedGeneration) {
-        ExReleaseRundownProtection(&Adapter->DisplayVsyncRundown);
-        return FALSE;
-    }
-    nowQpc = KeQueryPerformanceCounter(NULL).QuadPart;
-    AgxwDisplayAdvanceCompletedGeneration(Adapter, gen);
-    if (AgxwDisplayFlipHasCookie(Adapter, flags) &&
-        (mpo_state.Kind == AGXW_DISPLAY_MPO_NONE || mpo_state.Enabled)) {
-        (VOID)InterlockedExchange64(
-            &Adapter->DisplayFlipDisplayedAddress, addr.QuadPart);
-        (VOID)InterlockedExchange(
-            &Adapter->DisplayFlipDisplayedAddressValid, 1);
-    } else {
-        (VOID)InterlockedIncrement64(
-            &Adapter->DisplayFlipZeroCookieRefusals);
-    }
-    (VOID)InterlockedExchange64(
-        &Adapter->DisplayFlipReportedScanoutPa, addr.QuadPart);
-    (VOID)InterlockedExchange64(
-        &Adapter->PresentArmRetireVsyncBase,
-        InterlockedCompareExchange64(
-            &Adapter->DisplayVsyncCallbackCount, 0, 0));
-    (VOID)InterlockedExchange64(&Adapter->PresentArmRetireQpc, nowQpc);
-
-    AgxwDisplayPublishActiveMpoState(Adapter, &mpo_state);
-    if (mpo_state.Kind != AGXW_DISPLAY_MPO_NONE && !mpo_state.Enabled) {
-        (VOID)InterlockedExchangePointer(
-            (PVOID volatile *)&Adapter->DisplayResyncAllocation, NULL);
-        (VOID)InterlockedExchange64(&Adapter->DisplayResyncAddress, 0);
-    }
-
-    is_immediate =
-        ((flags & AGXW_DISPLAY_FLIP_FLAG_IMMEDIATE) != 0u) ||
-        (mpo_state.FlipImmediate != 0u);
-    superseded = AgxwDisplayMpo3SupersededByImmediate(Adapter, gen);
-    want_mpo3 =
-        (mpo_state.Kind == AGXW_DISPLAY_MPO3 && mpo_state.PresentId != 0u &&
-         !superseded);
-
-    if (want_mpo3) {
-        notified = AgxwDisplayNotifyMpo3AndOptionalLegacy(
-            Adapter, mpo_state.PresentId, TRUE, 2u, &legacy_done);
-        if (notified && !legacy_done &&
-            InterlockedCompareExchange(
-                &Adapter->DisplayVsyncLegacyEnabled, 0, 0) != 0) {
-            notified = FALSE;
-        }
-    } else {
-        notified = AgxwDisplayNotifyLegacyOnlyInline(Adapter, 2u);
-    }
-
-    AgxwDisplayPhaseLockHardwareVsync(Adapter);
-    if (!notified) {
-        if (want_mpo3 && !is_immediate) {
-            (VOID)InterlockedExchange64(
-                &Adapter->DisplayMpo3PendingGeneration, (LONG64)gen);
-            (VOID)InterlockedExchange64(
-                &Adapter->DisplayMpo3PendingPresentId,
-                (LONG64)mpo_state.PresentId);
-            KeMemoryBarrier();
-            (VOID)InterlockedExchange(
-                &Adapter->DisplayMpo3CompletionPending, 1);
-        }
-        {
-            LONG cur = InterlockedCompareExchange(
-                &Adapter->DisplayVsyncWorkQueued, 0, 0);
-            for (;;) {
-                LONG next = (cur == 0) ? 1 : (cur | 2);
-                LONG seen = InterlockedCompareExchange(
-                    &Adapter->DisplayVsyncWorkQueued, next, cur);
-                if (seen == cur) {
-                    if (cur == 0) {
-                        (VOID)InterlockedExchange64(
-                            &Adapter->DisplayVsyncWorkerQueueQpc,
-                            KeQueryPerformanceCounter(NULL).QuadPart);
-                        AgxwDisplayDispatchVsyncWork(Adapter);
-                        return TRUE; /* rundown transferred to VsyncThread */
-                    }
-                    break;
-                }
-                cur = seen;
-            }
-        }
-    }
-    ExReleaseRundownProtection(&Adapter->DisplayVsyncRundown);
-    return TRUE;
 }
 
 static VOID AgxwDisplayVsyncTimerCallback(
@@ -3806,14 +3362,6 @@ NTSTATUS AgxwControlDisplayVsync(
         return STATUS_SUCCESS;
     }
 
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
-    /* Periodic frame notifications are controlled per-object via Create/Destroy
-     * DDI calls; acknowledge ControlInterrupt without disturbing VSync state. */
-    if (Adapter != NULL &&
-        InterruptType == DXGK_INTERRUPT_PERIODIC_MONITORED_FENCE_SIGNALED) {
-        return STATUS_SUCCESS;
-    }
-#endif
     if (Adapter == NULL ||
         (InterruptType != DXGK_INTERRUPT_CRTC_VSYNC &&
          InterruptType !=
@@ -3940,462 +3488,6 @@ NTSTATUS AgxwGetScanLine(
     Args->ScanLine = 0u;
     return STATUS_SUCCESS;
 }
-
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
-static VOID AgxwDisplayDispatchPeriodicWork(_Inout_ PAGXW_ADAPTER Adapter)
-{
-    PAGXW_DISPLAY_THREAD_STATE thread_state;
-
-    if (Adapter == NULL)
-        return;
-    thread_state = (PAGXW_DISPLAY_THREAD_STATE)Adapter->DisplayFlipThread;
-    if (thread_state == NULL)
-        return;
-    (VOID)InterlockedExchange(&thread_state->PeriodicWake, 1);
-    if (InterlockedCompareExchange(&thread_state->VsyncRunning, 0, 0) != 0) {
-        (VOID)KeSetEvent(
-            &thread_state->VsyncWakeEvent, IO_VIDEO_INCREMENT, FALSE);
-        return;
-    }
-    if (InterlockedCompareExchange(&thread_state->Running, 0, 0) != 0) {
-        (VOID)KeSetEvent(&thread_state->WakeEvent, IO_VIDEO_INCREMENT, FALSE);
-    }
-}
-
-/* Caller holds Slot->Lock at IRQL <= DISPATCH_LEVEL. */
-static VOID AgxwDisplayPeriodicArmLocked(
-    _Inout_ PAGXW_ADAPTER Adapter,
-    _Inout_ PAGXW_DISPLAY_PERIODIC_SLOT Slot,
-    _In_ BOOLEAN Advance)
-{
-    PAGXW_DISPLAY_THREAD_STATE thread_state;
-    LONG64 freq;
-    LONG period100ns;
-    LONGLONG periodQpc;
-    LONGLONG offset100ns;
-    LONGLONG offsetQpc;
-    LONGLONG minDelayQpc;
-    LONGLONG nowQpc;
-    LONGLONG anchorQpc;
-    int64_t nextDueQpc = 0;
-    LONGLONG delayQpc;
-    LONGLONG delay100ns;
-    EXT_SET_PARAMETERS timerParams;
-
-    if (Adapter == NULL || Slot == NULL || Slot->Timer == NULL ||
-        InterlockedCompareExchange(&Slot->Active, 0, 0) == 0 ||
-        !AgxwDisplayLive(Adapter) ||
-        InterlockedCompareExchange(&Adapter->DisplayFlipPoisoned, 0, 0) != 0) {
-        return;
-    }
-    thread_state = (PAGXW_DISPLAY_THREAD_STATE)Adapter->DisplayFlipThread;
-    if (thread_state != NULL &&
-        InterlockedCompareExchange(&thread_state->PeriodicPaused, 0, 0) != 0) {
-        return;
-    }
-    freq = AgxwVsyncQpcFrequency();
-    period100ns = InterlockedCompareExchange(
-        &Adapter->DisplayVsyncPeriod100ns, 0, 0);
-    if (freq <= 0 || period100ns <= 0)
-        return;
-    periodQpc = AgxwVsyncPeriodQpc(period100ns, freq);
-    if (periodQpc <= 0)
-        return;
-    offset100ns = (Slot->Offset100ns <= (ULONG64)period100ns)
-                      ? (LONGLONG)Slot->Offset100ns
-                      : (LONGLONG)period100ns;
-    offsetQpc = (offset100ns * freq) / 10000000ll;
-    if (offsetQpc < 0)
-        offsetQpc = 0;
-    if (offsetQpc > periodQpc)
-        offsetQpc = periodQpc;
-    minDelayQpc = (AGXW_VSYNC_MIN_DELAY_100NS * freq) / 10000000ll;
-    if (minDelayQpc < 1)
-        minDelayQpc = 1;
-    nowQpc = AgxwQpcAnyIrql();
-    anchorQpc = InterlockedCompareExchange64(
-        &Adapter->DisplayVsyncLastHwQpc, 0, 0);
-    if (anchorQpc <= 0) {
-        anchorQpc = InterlockedCompareExchange64(&g_AgxwVsyncNextDueQpc, 0, 0);
-    }
-    if (!agxw_periodic_frame_next_due(
-            anchorQpc, Advance ? Slot->LastDueQpc : 0, nowQpc,
-            periodQpc, offsetQpc, minDelayQpc, &nextDueQpc)) {
-        return;
-    }
-    delayQpc = nextDueQpc - nowQpc;
-    if (delayQpc > freq) {
-        delayQpc = freq;
-        nextDueQpc = nowQpc + freq;
-    }
-    delay100ns = delayQpc > 0 ? (delayQpc * 10000000ll) / freq : 0;
-    if (delay100ns < AGXW_VSYNC_MIN_DELAY_100NS)
-        delay100ns = AGXW_VSYNC_MIN_DELAY_100NS;
-    Slot->LastDueQpc = nextDueQpc;
-    ExInitializeSetTimerParameters(&timerParams);
-    timerParams.NoWakeTolerance = 0;
-    (VOID)ExSetTimer(Slot->Timer, -delay100ns, 0, &timerParams);
-    if (InterlockedCompareExchange(&Slot->Active, 0, 0) == 0) {
-        (VOID)ExCancelTimer(Slot->Timer, NULL);
-    }
-}
-
-static VOID AgxwDisplayPeriodicTimerCallback(
-    _In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
-{
-    PAGXW_DISPLAY_PERIODIC_SLOT slot = (PAGXW_DISPLAY_PERIODIC_SLOT)Context;
-    PAGXW_ADAPTER adapter;
-    KIRQL oldIrql;
-    BOOLEAN shouldWake = FALSE;
-
-    AGXW_UNUSED(Timer);
-    if (slot == NULL || slot->Magic != AGXW_DISPLAY_PERIODIC_MAGIC)
-        return;
-    adapter = slot->Adapter;
-    if (adapter == NULL || !ExAcquireRundownProtection(&slot->Rundown))
-        return;
-    KeAcquireSpinLock(&slot->Lock, &oldIrql);
-    if (InterlockedCompareExchange(&slot->Active, 0, 0) != 0 &&
-        AgxwDisplayLive(adapter) &&
-        InterlockedCompareExchange(&adapter->DisplayFlipPoisoned, 0, 0) == 0) {
-        AgxwDisplayPeriodicArmLocked(adapter, slot, TRUE);
-        (VOID)InterlockedExchange(&slot->PendingNotify, 1);
-        shouldWake = TRUE;
-    }
-    KeReleaseSpinLock(&slot->Lock, oldIrql);
-    if (shouldWake)
-        AgxwDisplayDispatchPeriodicWork(adapter);
-    ExReleaseRundownProtection(&slot->Rundown);
-}
-
-static BOOLEAN AgxwDisplayServiceThreadPeriodic(
-    _Inout_ PAGXW_DISPLAY_THREAD_STATE ThreadState)
-{
-    PAGXW_ADAPTER adapter;
-    ULONG index;
-
-    if (ThreadState == NULL ||
-        InterlockedExchange(&ThreadState->PeriodicWake, 0) == 0) {
-        return FALSE;
-    }
-    adapter = ThreadState->Adapter;
-    if (adapter == NULL || !AgxwDisplayLive(adapter) ||
-        InterlockedCompareExchange(&adapter->DisplayFlipPoisoned, 0, 0) != 0) {
-        return TRUE;
-    }
-    for (index = 0u; index < AGXW_DISPLAY_PERIODIC_NOTIFICATION_COUNT;
-         index++) {
-        PAGXW_DISPLAY_PERIODIC_SLOT slot = &ThreadState->PeriodicSlots[index];
-
-        if (InterlockedCompareExchange(&slot->PendingNotify, 0, 0) == 0)
-            continue;
-        if (!ExAcquireRundownProtection(&slot->Rundown))
-            continue;
-        if (InterlockedExchange(&slot->PendingNotify, 0) != 0 &&
-            InterlockedCompareExchange(&slot->Active, 0, 0) != 0 &&
-            AgxwDisplayLive(adapter) &&
-            InterlockedCompareExchange(
-                &adapter->DisplayFlipPoisoned, 0, 0) == 0) {
-            AGXW_DISPLAY_VSYNC_NOTIFY notify;
-            BOOLEAN callbackResult = FALSE;
-            NTSTATUS status = STATUS_UNSUCCESSFUL;
-            ULONG syncTry;
-
-            RtlZeroMemory(&notify, sizeof(notify));
-            notify.Adapter = adapter;
-            notify.Data.InterruptType =
-                DXGK_INTERRUPT_PERIODIC_MONITORED_FENCE_SIGNALED;
-            notify.Data.PeriodicMonitoredFenceSignaled.VidPnTargetId =
-                APPLE_DISPLAY_VIDPN_TARGET_ID;
-            notify.Data.PeriodicMonitoredFenceSignaled.NotificationID =
-                slot->NotificationId;
-            for (syncTry = 0u; syncTry < 16u; syncTry++) {
-                notify.Notified = FALSE;
-                callbackResult = FALSE;
-                status = AgxwSynchronizeDxgkInterrupt(
-                    adapter, AgxwDisplayNotifyVsyncSynchronized, &notify,
-                    AGXW_SYNC_DEFAULT_MSG, &callbackResult);
-                if (NT_SUCCESS(status) || status != STATUS_DEVICE_BUSY ||
-                    adapter->Stopping || adapter->PnpRetainedStop ||
-                    !adapter->Started) {
-                    break;
-                }
-                KeStallExecutionProcessor(20u);
-            }
-            if (NT_SUCCESS(status) && callbackResult && notify.Notified) {
-                (VOID)AgxwCompletionQueueDpc(adapter);
-            }
-        }
-        ExReleaseRundownProtection(&slot->Rundown);
-    }
-    return TRUE;
-}
-
-static VOID AgxwDisplayRephasePeriodicNotifications(
-    _Inout_ PAGXW_ADAPTER Adapter)
-{
-    PAGXW_DISPLAY_THREAD_STATE thread_state;
-    ULONG index;
-
-    if (Adapter == NULL)
-        return;
-    thread_state = (PAGXW_DISPLAY_THREAD_STATE)Adapter->DisplayFlipThread;
-    if (thread_state == NULL ||
-        InterlockedCompareExchange(&thread_state->PeriodicPaused, 0, 0) != 0) {
-        return;
-    }
-    for (index = 0u; index < AGXW_DISPLAY_PERIODIC_NOTIFICATION_COUNT;
-         index++) {
-        PAGXW_DISPLAY_PERIODIC_SLOT slot = &thread_state->PeriodicSlots[index];
-        KIRQL oldIrql;
-
-        if (InterlockedCompareExchange(&slot->Active, 0, 0) == 0)
-            continue;
-        if (!ExAcquireRundownProtection(&slot->Rundown))
-            continue;
-        KeAcquireSpinLock(&slot->Lock, &oldIrql);
-        if (InterlockedCompareExchange(&slot->Active, 0, 0) != 0 &&
-            slot->Timer != NULL) {
-            AgxwDisplayPeriodicArmLocked(Adapter, slot, TRUE);
-        }
-        KeReleaseSpinLock(&slot->Lock, oldIrql);
-        ExReleaseRundownProtection(&slot->Rundown);
-    }
-}
-
-static VOID AgxwDisplayCancelPeriodicNotifications(
-    _Inout_ PAGXW_ADAPTER Adapter)
-{
-    PAGXW_DISPLAY_THREAD_STATE thread_state;
-    ULONG index;
-
-    if (Adapter == NULL)
-        return;
-    thread_state = (PAGXW_DISPLAY_THREAD_STATE)Adapter->DisplayFlipThread;
-    if (thread_state == NULL)
-        return;
-    (VOID)InterlockedExchange(&thread_state->PeriodicPaused, 1);
-    for (index = 0u; index < AGXW_DISPLAY_PERIODIC_NOTIFICATION_COUNT;
-         index++) {
-        PAGXW_DISPLAY_PERIODIC_SLOT slot = &thread_state->PeriodicSlots[index];
-        KIRQL oldIrql;
-
-        KeAcquireSpinLock(&slot->Lock, &oldIrql);
-        (VOID)InterlockedExchange(&slot->PendingNotify, 0);
-        if (slot->Timer != NULL)
-            (VOID)ExCancelTimer(slot->Timer, NULL);
-        KeReleaseSpinLock(&slot->Lock, oldIrql);
-    }
-}
-
-static VOID AgxwDisplayDestroyAllPeriodicNotifications(
-    _Inout_ PAGXW_ADAPTER Adapter)
-{
-    PAGXW_DISPLAY_THREAD_STATE thread_state;
-    ULONG index;
-
-    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return;
-    thread_state = (PAGXW_DISPLAY_THREAD_STATE)Adapter->DisplayFlipThread;
-    if (thread_state == NULL)
-        return;
-    (VOID)InterlockedExchange(&thread_state->PeriodicPaused, 1);
-    for (index = 0u; index < AGXW_DISPLAY_PERIODIC_NOTIFICATION_COUNT;
-         index++) {
-        PAGXW_DISPLAY_PERIODIC_SLOT slot = &thread_state->PeriodicSlots[index];
-        PEX_TIMER timer = NULL;
-        BOOLEAN wasInUse;
-        KIRQL oldIrql;
-
-        KeAcquireSpinLock(&slot->Lock, &oldIrql);
-        (VOID)InterlockedExchange(&slot->Active, 0);
-        (VOID)InterlockedExchange(&slot->PendingNotify, 0);
-        timer = slot->Timer;
-        slot->Timer = NULL;
-        KeReleaseSpinLock(&slot->Lock, oldIrql);
-
-        if (timer != NULL)
-            (VOID)ExDeleteTimer(timer, TRUE, TRUE, NULL);
-        wasInUse =
-            InterlockedCompareExchange(&slot->InUse, 0, 0) != 0;
-        if (wasInUse) {
-            ExWaitForRundownProtectionRelease(&slot->Rundown);
-            slot->NotificationId = 0u;
-            slot->Offset100ns = 0u;
-            slot->LastDueQpc = 0;
-            KeMemoryBarrier();
-            (VOID)InterlockedExchange(&slot->InUse, 0);
-        }
-    }
-}
-
-_Use_decl_annotations_
-VOID AgxwDisplaySetPeriodicNotificationsPaused(
-    PAGXW_ADAPTER Adapter, BOOLEAN Paused)
-{
-    PAGXW_DISPLAY_THREAD_STATE thread_state;
-    ULONG index;
-
-    if (Adapter == NULL)
-        return;
-    if (Paused) {
-        AgxwDisplayCancelPeriodicNotifications(Adapter);
-        return;
-    }
-    thread_state = (PAGXW_DISPLAY_THREAD_STATE)Adapter->DisplayFlipThread;
-    if (thread_state == NULL)
-        return;
-    (VOID)InterlockedExchange(&thread_state->PeriodicPaused, 0);
-    for (index = 0u; index < AGXW_DISPLAY_PERIODIC_NOTIFICATION_COUNT;
-         index++) {
-        PAGXW_DISPLAY_PERIODIC_SLOT slot = &thread_state->PeriodicSlots[index];
-        KIRQL oldIrql;
-
-        if (InterlockedCompareExchange(&slot->Active, 0, 0) == 0)
-            continue;
-        if (!ExAcquireRundownProtection(&slot->Rundown))
-            continue;
-        KeAcquireSpinLock(&slot->Lock, &oldIrql);
-        if (InterlockedCompareExchange(&slot->Active, 0, 0) != 0 &&
-            slot->Timer != NULL) {
-            slot->LastDueQpc = 0;
-            AgxwDisplayPeriodicArmLocked(Adapter, slot, FALSE);
-        }
-        KeReleaseSpinLock(&slot->Lock, oldIrql);
-        ExReleaseRundownProtection(&slot->Rundown);
-    }
-}
-
-_Use_decl_annotations_
-NTSTATUS AgxwDisplayCreatePeriodicFrameNotification(
-    DXGKARG_CREATEPERIODICFRAMENOTIFICATION *Args)
-{
-    PAGXW_ADAPTER adapter;
-    PAGXW_DISPLAY_THREAD_STATE thread_state;
-    LONG period100ns;
-    PAGXW_DISPLAY_PERIODIC_SLOT slot = NULL;
-    PEX_TIMER timer;
-    ULONG index;
-    KIRQL oldIrql;
-
-    if (Args == NULL || Args->hAdapter == NULL ||
-        KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    adapter = (PAGXW_ADAPTER)Args->hAdapter;
-    if (Args->VidPnTargetId != APPLE_DISPLAY_VIDPN_TARGET_ID)
-        return STATUS_INVALID_PARAMETER;
-    if (!AgxwDisplayLive(adapter) ||
-        InterlockedCompareExchange(&adapter->DisplayFlipPoisoned, 0, 0) != 0 ||
-        InterlockedCompareExchange(
-            &adapter->DisplayVsyncRundownCompleted, 0, 0) != 0) {
-        return STATUS_DEVICE_NOT_READY;
-    }
-    period100ns = InterlockedCompareExchange(
-        &adapter->DisplayVsyncPeriod100ns, 0, 0);
-    if (period100ns <= 0)
-        return STATUS_DEVICE_NOT_READY;
-    if (Args->Time > (UINT64)period100ns)
-        return STATUS_INVALID_PARAMETER;
-    thread_state = (PAGXW_DISPLAY_THREAD_STATE)adapter->DisplayFlipThread;
-    if (thread_state == NULL)
-        return STATUS_DEVICE_NOT_READY;
-
-    for (index = 0u; index < AGXW_DISPLAY_PERIODIC_NOTIFICATION_COUNT;
-         index++) {
-        if (InterlockedCompareExchange(
-                &thread_state->PeriodicSlots[index].InUse, 1, 0) == 0) {
-            slot = &thread_state->PeriodicSlots[index];
-            break;
-        }
-    }
-    if (slot == NULL)
-        return STATUS_INSUFFICIENT_RESOURCES;
-
-    ExInitializeRundownProtection(&slot->Rundown);
-    slot->NotificationId = Args->NotificationID;
-    slot->Offset100ns = Args->Time;
-    slot->LastDueQpc = 0;
-    (VOID)InterlockedExchange(&slot->PendingNotify, 0);
-    slot->Timer = NULL;
-
-    timer = ExAllocateTimer(
-        AgxwDisplayPeriodicTimerCallback, slot, EX_TIMER_HIGH_RESOLUTION);
-    if (timer == NULL)
-        timer = ExAllocateTimer(AgxwDisplayPeriodicTimerCallback, slot, 0);
-    if (timer == NULL) {
-        slot->NotificationId = 0u;
-        slot->Offset100ns = 0u;
-        (VOID)InterlockedExchange(&slot->InUse, 0);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    KeAcquireSpinLock(&slot->Lock, &oldIrql);
-    slot->Timer = timer;
-    (VOID)InterlockedExchange(&slot->Active, 1);
-    if (InterlockedCompareExchange(&thread_state->PeriodicPaused, 0, 0) == 0) {
-        AgxwDisplayPeriodicArmLocked(adapter, slot, FALSE);
-    }
-    KeReleaseSpinLock(&slot->Lock, oldIrql);
-
-    Args->hNotification = (HANDLE)slot;
-    return STATUS_SUCCESS;
-}
-
-_Use_decl_annotations_
-NTSTATUS AgxwDisplayDestroyPeriodicFrameNotification(
-    CONST DXGKARG_DESTROYPERIODICFRAMENOTIFICATION *Args)
-{
-    PAGXW_ADAPTER adapter;
-    PAGXW_DISPLAY_THREAD_STATE thread_state;
-    PAGXW_DISPLAY_PERIODIC_SLOT slot;
-    PEX_TIMER timer = NULL;
-    ULONG_PTR slotIdx;
-    KIRQL oldIrql;
-
-    if (Args == NULL || Args->hAdapter == NULL || Args->hNotification == NULL ||
-        KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    adapter = (PAGXW_ADAPTER)Args->hAdapter;
-    thread_state = (PAGXW_DISPLAY_THREAD_STATE)adapter->DisplayFlipThread;
-    if (thread_state == NULL)
-        return STATUS_INVALID_PARAMETER;
-    slot = (PAGXW_DISPLAY_PERIODIC_SLOT)Args->hNotification;
-    if (slot < &thread_state->PeriodicSlots[0] ||
-        slot >= &thread_state->PeriodicSlots[
-                    AGXW_DISPLAY_PERIODIC_NOTIFICATION_COUNT]) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    slotIdx = (ULONG_PTR)(slot - &thread_state->PeriodicSlots[0]);
-    if (slot != &thread_state->PeriodicSlots[slotIdx] ||
-        slot->Magic != AGXW_DISPLAY_PERIODIC_MAGIC ||
-        slot->Adapter != adapter ||
-        InterlockedCompareExchange(&slot->InUse, 0, 0) == 0) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    KeAcquireSpinLock(&slot->Lock, &oldIrql);
-    if (InterlockedExchange(&slot->Active, 0) == 0) {
-        KeReleaseSpinLock(&slot->Lock, oldIrql);
-        return STATUS_INVALID_PARAMETER;
-    }
-    (VOID)InterlockedExchange(&slot->PendingNotify, 0);
-    timer = slot->Timer;
-    slot->Timer = NULL;
-    KeReleaseSpinLock(&slot->Lock, oldIrql);
-
-    if (timer != NULL)
-        (VOID)ExDeleteTimer(timer, TRUE, TRUE, NULL);
-    ExWaitForRundownProtectionRelease(&slot->Rundown);
-    slot->NotificationId = 0u;
-    slot->Offset100ns = 0u;
-    slot->LastDueQpc = 0;
-    KeMemoryBarrier();
-    (VOID)InterlockedExchange(&slot->InUse, 0);
-    return STATUS_SUCCESS;
-}
-#endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_2 */
 
 static PAGXW_DISPLAY_FLIP_SLOT AgxwDisplayTakeNextFlip(
     _Inout_ PAGXW_ADAPTER Adapter)
@@ -4620,12 +3712,7 @@ static VOID AgxwDisplayPresentCompletion(
             InterlockedExchange64(
                 &adapter->PresentArmPresentReturnQpc, 0),
             now);
-        /* Deliver MPO3 PresentId + legacy CRTC_VSYNC + hardware timer
-         * phase-lock inline on the PASSIVE DCP callback thread BEFORE
-         * publishing slot->Ready so DisplayFlipThread cannot drain or reuse
-         * DisplayFastNotify* while we read it. */
-        adapter->DisplayCompletionFastNotified[slotIdx] =
-            AgxwDisplayTryFastNotifyCompletion(adapter, Completion);
+        adapter->DisplayCompletionFastNotified[slotIdx] = FALSE;
     }
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&slot->Ready, AGXW_DISPLAY_FLIP_READY);
@@ -5443,7 +4530,6 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
     PAGXW_DISPLAY_COMPLETION_SLOT slot =
         AgxwDisplayTakeNextCompletion(Adapter);
     ULONG slotIdx;
-    BOOLEAN fastNotified;
     LONG pendingCount;
     uint32_t expectedToken = 0u;
     ULONG64 expectedGeneration = 0u;
@@ -5453,7 +4539,6 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
         return FALSE;
     }
     slotIdx = (ULONG)(slot - &Adapter->DisplayCompletionSlots[0]);
-    fastNotified = Adapter->DisplayCompletionFastNotified[slotIdx];
     Adapter->DisplayCompletionFastNotified[slotIdx] = FALSE;
     drainQpc = KeQueryPerformanceCounter(NULL).QuadPart;
     /* Terminal event published -> the sole PASSIVE drain owner ran. */
@@ -5492,7 +4577,7 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
             &Adapter->DisplayScanoutCompletionCount);
         (VOID)InterlockedIncrement(
             &Adapter->DisplayScanoutCompletionCompletedCount);
-        if (!fastNotified) {
+        {
             LONG64 completedGeneration = InterlockedCompareExchange64(
                 &Adapter->DisplayFlipCompletedGeneration, 0, 0);
 
@@ -5521,12 +4606,10 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
                 (VOID)InterlockedExchange64(
                     &Adapter->PresentArmRetireQpc, drainQpc);
                 {
-                    BOOLEAN legacyNotified = FALSE;
                     BOOLEAN mpo3Notified = AgxwDisplayPublishLatchedMpoState(
                         Adapter, &head.MpoState, head.Generation,
-                        head.SetAddressFlags, &legacyNotified);
-                    AgxwDisplayTriggerHardwareVsync(
-                        Adapter, mpo3Notified, legacyNotified);
+                        head.SetAddressFlags);
+                    AgxwDisplayTriggerHardwareVsync(Adapter, mpo3Notified);
                 }
             }
         }
@@ -6671,8 +5754,7 @@ static VOID AgxwDisplayFlipWorkerRun(
                         &adapter->DisplayFlipReportedScanoutPa,
                         address.QuadPart);
                     (VOID)AgxwDisplayPublishLatchedMpoState(
-                        adapter, &mpo_state, generation, set_address_flags,
-                        NULL);
+                        adapter, &mpo_state, generation, set_address_flags);
                 } else {
                     status = STATUS_DEVICE_BUSY;
                 }
@@ -7093,8 +6175,7 @@ static VOID AgxwDisplayFlipWorkerRun(
                             &adapter->DisplayFlipReportedScanoutPa,
                             address.QuadPart);
                         (VOID)AgxwDisplayPublishLatchedMpoState(
-                            adapter, &mpo_state, generation, set_address_flags,
-                            NULL);
+                            adapter, &mpo_state, generation, set_address_flags);
                         if (surface != NULL) {
                             (VOID)InterlockedExchangePointer(
                                 (PVOID volatile *)
@@ -7210,13 +6291,12 @@ static VOID AgxwDisplayFlipWorkerRun(
                                 &adapter->DisplayFlipDisplayedAddressValid, 1);
                         }
                         {
-                            BOOLEAN legacyNotified = FALSE;
                             BOOLEAN mpo3Notified =
                                 AgxwDisplayPublishLatchedMpoState(
                                     adapter, &mpo_state, generation,
-                                    set_address_flags, &legacyNotified);
+                                    set_address_flags);
                             AgxwDisplayTriggerHardwareVsync(
-                                adapter, mpo3Notified, legacyNotified);
+                                adapter, mpo3Notified);
                         }
                         /* Retired, so it is NOT deferred.
                          *
@@ -7942,10 +7022,10 @@ NTSTATUS AgxwGetMultiPlaneOverlayCaps(
     Caps->MaxRGBPlanes = 1;
     Caps->MaxYUVPlanes = 0;
     Caps->OverlayCaps.Value = 0;
-    /* Immediate (tearing) flips complete on DDI return (HsyncInterruptCompletion
-     * = 0) and coalesce latest-wins into the DCP swap queue.  Rotation,
-     * filtering, and stretch remain absent. */
-    Caps->OverlayCaps.Immediate = 1;
+    /* DCP v3 latches flips asynchronously at panel VBlank rather than via
+     * immediate MMIO scanout updates; rotation, filtering, and stretch
+     * remain absent. */
+    Caps->OverlayCaps.Immediate = 0;
     Caps->MaxStretchFactor = 1.0f;
     Caps->MaxShrinkFactor = 1.0f;
     return STATUS_SUCCESS;
@@ -8060,9 +7140,8 @@ NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3(
     plane->OutputFlags.Value = 0u;
     if (Args->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID ||
         plane->LayerIndex != 0u ||
-        (plane->InputFlags.Value & ~UINT32_C(0x0000001f)) != 0u ||
-        (plane->InputFlags.FlipImmediate &&
-         plane->InputFlags.FlipOnNextVSync)) {
+        (plane->InputFlags.Value & ~UINT32_C(0x0000001d)) != 0u ||
+        plane->InputFlags.FlipImmediate) {
         return STATUS_INVALID_PARAMETER;
     }
     RtlZeroMemory(&mpo_state, sizeof(mpo_state));
@@ -8713,7 +7792,8 @@ static NTSTATUS AgxwSetVidPnSourceAddressInternal(
             &adapter->DisplayFlipGeneration, 1);
         generation = 1;
     }
-    if (Args->Flags.FlipImmediate) {
+    if (Args->Flags.FlipImmediate &&
+        MpoState != NULL && MpoState->Kind == AGXW_DISPLAY_MPO3) {
         AgxwDisplayAdvanceFlipImmediateGeneration(
             adapter, (ULONG64)generation);
     }
