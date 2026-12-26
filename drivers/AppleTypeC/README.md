@@ -151,6 +151,35 @@ starts TRUE in DeviceAdd. The telemetry IOCTLs (`GET_STATUS`,
 IOCTL fails with `STATUS_DEVICE_NOT_READY` while `Stopping`. AppleUsb4 got
 the same change for its queue.
 
+## Sleep of the SoC (failure model)
+
+In Modern Standby the whole SoC can lose its power while Windows keeps this
+device in D0. Nothing calls D0Exit or D0Entry, and only the poll timer stops
+with the display and starts again with it. What can go wrong:
+
+- S1: the port context still says "USB3" while the PHY and the pipe handler
+  are back at their reset values. The port controller reports the same plug as
+  before, so the poll sees nothing to do and the USB3 link stays away until the
+  plug is pulled. The USB2 side of the port is not affected.
+- S2: in USB2 and off mode the driver powers the PHY core down itself. It reads
+  the same as a lost one, so a check there would set the port up again on every
+  poll. Only USB3 and DisplayPort ports are checked.
+- S3: a sleep that kept the power must not touch a working link. The check goes
+  by the registers, not by the sleep.
+- S4: the loader may already have parked the pipe handler on the dummy PHY
+  while the PHY core still looks set up. The multiplexer is therefore read as
+  well when the driver had switched it to USB3.
+- S5: the setup can fail. The port is then in "off" and is no longer checked;
+  the normal retry with its pause goes on from there.
+- S6: a DisplayPort link on the port is gone as well. `DpConnGen` counts up, so
+  that the display driver sees an interruption.
+- S7: a USB4 port also needs AppleUsb4 to start over. It is left as it was.
+
+The change: each poll first asks whether a USB3 or DisplayPort port lost its
+setup. If it did, the port state goes back to what PrepareHardware leaves and
+the poll applies the mode again, as after a hibernation. The T6050 combo PHY,
+the fixed HDMI port and a port shared with the loader are not checked.
+
 ## Building the KMDF driver
 
 ```text

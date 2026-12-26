@@ -15,15 +15,18 @@ build_and_run() {
     shift 4
 
     "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        "$@" "$root/$source" "$root/tests/$test_source" \
+        "$@" ${source:+"$root/$source"} "$root/tests/$test_source" \
         -o "$out/$name"
     "$out/$name"
 }
 
 compiler=${CC:-cc}
 build_and_run "$compiler" tps6598x AppleTypeCCore.c AppleTypeCCoreTests.c
+build_and_run "$compiler" link-loss "" AppleTypeCLinkLossTests.c
 
 if command -v clang >/dev/null 2>&1; then
     build_and_run clang tps6598x-sanitize AppleTypeCCore.c AppleTypeCCoreTests.c \
+        -fsanitize=address,undefined
+    build_and_run clang link-loss-sanitize "" AppleTypeCLinkLossTests.c \
         -fsanitize=address,undefined
 fi

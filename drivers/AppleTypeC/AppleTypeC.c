@@ -15,6 +15,7 @@
 #include "AppleTypeC.h"
 #include "../../common/adt/AppleAdtCore.h"
 #include "AppleTypeCDpT8142.h"
+#include "AppleTypeCLinkLoss.h"
 #include "AppleTypeCT6050Phy.h"
 #include "../AppleUsb4/AppleUsb4Ioctl.h"
 #include "../AppleSmcGpio/AppleSmcGpioIoctl.h"
@@ -3363,6 +3364,85 @@ static void PollMagSafeLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, BOOLEAN ForceDeta
     Ctx->MagSafeStatus  = snap;
 }
 
+/* The state PrepareHardware leaves, for a port whose hardware lost its power.
+ * Soft state only; no MMIO. */
+static void ResetPortAfterPowerLossLocked(PAPPLE_TYPEC_PORT_STATE port) {
+    port->HpmAwake              = FALSE;
+    port->ActivePhyMode         = APPLE_TYPEC_MODE_OFF;
+    port->ActiveFlipped         = FALSE;
+    port->PipeState             = APPLE_TYPEC_PIPE_DUMMY;
+    port->ReconfigCount         = 0u;
+    port->ModeRetryCooldown     = 0u;
+    port->LastFailedDesiredMode = APPLE_TYPEC_MODE_AUTO;
+    port->ProxyPlugSettleTicks   = 0u;
+    port->ProxyUfpSwapAttempts   = 0u;
+    port->ProxyUfpSwapCooldown   = 0u;
+    port->ProxyUnplugStreakTicks = 0u;
+    port->ProxyGaidWaitTicks     = 0u;
+    port->ProxyGaidWakeRetries   = 0u;
+    port->ProxyGaidAttempted     = FALSE;
+    port->ProxyGaidNeedsWake     = FALSE;
+    port->ProxyUsb2State         = 0u;
+    port->DpAuxOn               = FALSE;
+    port->DpXbarRouted          = FALSE;
+    port->DpXbarLinkUp          = FALSE;
+    port->DpActivePairs         = 0u;
+    port->DpLinkRateMbps        = 0u;
+    port->DpXbarState           = 0u;
+    port->HdmiPowerRequested    = FALSE;
+    port->Hdmi5vWasOn           = FALSE;
+    port->HdmiInitialSettleDone = FALSE;
+    port->T6050Usb2Active       = FALSE;
+    port->T6050Usb3Prepared     = FALSE;
+    port->T6050CioPrepared      = FALSE;
+    port->T6050FwRunning        = FALSE;
+    if (port->T6050FwDataSaved != NULL) {
+        ExFreePoolWithTag(port->T6050FwDataSaved, APPLE_TYPEC_TAG);
+        port->T6050FwDataSaved = NULL;
+    }
+    port->Snapshot.ActivePhyMode = APPLE_TYPEC_MODE_OFF;
+}
+
+/* A sleep of the SoC cuts the power of the ports while this device stays in D0,
+ * so no D0Entry runs after it (README "Sleep of the SoC", S1-S7). */
+static BOOLEAN PortLinkLostLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port) {
+    ntasi_typec_link_regs regs;
+
+    if (!Port->Present || Port->FixedHdmi || Port->ProxyUsb4Only || Port->Core == NULL ||
+        Ctx->Profile == NULL || Ctx->Profile->IsT6050ComboPhy) {
+        return FALSE;
+    }
+    if (Port->ActivePhyMode != APPLE_TYPEC_MODE_USB3 &&
+        Port->ActivePhyMode != APPLE_TYPEC_MODE_DP) {
+        return FALSE;
+    }
+    RtlZeroMemory(&regs, sizeof(regs));
+    regs.misc         = RegRead32(Port->Core, ATCPHY_MISC);
+    regs.power_stat   = RegRead32(Port->Core, ATCPHY_POWER_STAT);
+    regs.on_usb3_pipe = Port->Pipe != NULL && Port->PipeState == APPLE_TYPEC_PIPE_USB3;
+    if (regs.on_usb3_pipe) {
+        regs.mux      = RegRead32(Port->Pipe, PIPE_MUX_CTRL);
+        regs.mux_mask = Ctx->Profile->PipeMuxReadbackMask;
+        regs.mux_usb3 = Ctx->Profile->PipeMuxUsb3Expected;
+    }
+    if (!ntasi_typec_link_lost(&regs)) {
+        return FALSE;
+    }
+    TYPEC_LOG(DPFLTR_INFO_LEVEL,
+              "port%u: mode %u lost its power (MISC=0x%x STAT=0x%x MUX=0x%x); setting it up again\n",
+              Port->PortIndex, Port->ActivePhyMode, regs.misc, regs.power_stat, regs.mux);
+    return TRUE;
+}
+
+static void RecoverLostPortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port) {
+    WdfWaitLockAcquire(Ctx->DpLock, NULL);
+    if (Port->DpAuxOn) {
+        Port->DpConnGen++; /* the display driver's link is gone too */
+    }
+    ResetPortAfterPowerLossLocked(Port);
+    WdfWaitLockRelease(Ctx->DpLock);
+}
+
 VOID AppleTypeCEvtPollWorkItem(WDFWORKITEM WorkItem) {
     WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
     PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(device);
@@ -3371,7 +3451,11 @@ VOID AppleTypeCEvtPollWorkItem(WDFWORKITEM WorkItem) {
     if (!ctx->Stopping) {
         ctx->PollTicks++;
         for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
-            PollOnePortLocked(ctx, &ctx->Ports[i], FALSE);
+            BOOLEAN lost = PortLinkLostLocked(ctx, &ctx->Ports[i]);
+            if (lost) {
+                RecoverLostPortLocked(ctx, &ctx->Ports[i]);
+            }
+            PollOnePortLocked(ctx, &ctx->Ports[i], lost);
         }
         PollMagSafeLocked(ctx, FALSE);
     }
@@ -4148,44 +4232,9 @@ NTSTATUS AppleTypeCEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resou
  * leaves (README "Hibernation", H1-H6). Soft state only; no MMIO. */
 static void ResetPortsAfterColdBootLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
     for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
-        PAPPLE_TYPEC_PORT_STATE port = &Ctx->Ports[p];
-        if (!port->Present) {
-            continue;
+        if (Ctx->Ports[p].Present) {
+            ResetPortAfterPowerLossLocked(&Ctx->Ports[p]);
         }
-        port->HpmAwake              = FALSE;
-        port->ActivePhyMode         = APPLE_TYPEC_MODE_OFF;
-        port->ActiveFlipped         = FALSE;
-        port->PipeState             = APPLE_TYPEC_PIPE_DUMMY;
-        port->ReconfigCount         = 0u;
-        port->ModeRetryCooldown     = 0u;
-        port->LastFailedDesiredMode = APPLE_TYPEC_MODE_AUTO;
-        port->ProxyPlugSettleTicks   = 0u;
-        port->ProxyUfpSwapAttempts   = 0u;
-        port->ProxyUfpSwapCooldown   = 0u;
-        port->ProxyUnplugStreakTicks = 0u;
-        port->ProxyGaidWaitTicks     = 0u;
-        port->ProxyGaidWakeRetries   = 0u;
-        port->ProxyGaidAttempted     = FALSE;
-        port->ProxyGaidNeedsWake     = FALSE;
-        port->ProxyUsb2State         = 0u;
-        port->DpAuxOn               = FALSE;
-        port->DpXbarRouted          = FALSE;
-        port->DpXbarLinkUp          = FALSE;
-        port->DpActivePairs         = 0u;
-        port->DpLinkRateMbps        = 0u;
-        port->DpXbarState           = 0u;
-        port->HdmiPowerRequested    = FALSE;
-        port->Hdmi5vWasOn           = FALSE;
-        port->HdmiInitialSettleDone = FALSE;
-        port->T6050Usb2Active       = FALSE;
-        port->T6050Usb3Prepared     = FALSE;
-        port->T6050CioPrepared      = FALSE;
-        port->T6050FwRunning        = FALSE;
-        if (port->T6050FwDataSaved != NULL) {
-            ExFreePoolWithTag(port->T6050FwDataSaved, APPLE_TYPEC_TAG);
-            port->T6050FwDataSaved = NULL;
-        }
-        port->Snapshot.ActivePhyMode = APPLE_TYPEC_MODE_OFF;
     }
     Ctx->MagSafePort.HpmAwake = FALSE;
 }
