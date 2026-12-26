@@ -9,6 +9,8 @@
  *      compared byte-for-byte against FFmpeg software NV12 reference pixels!
  *   4. Optional best-effort WDDM Node 1 (Video Decode) utilization brackets
  *      and D3DKMTQueryStatistics counter verification.
+ *   5. IOCTL_AVD_RESET, then a bit-exact decode.
+ *   6. Idle power-off (--idle ROUNDS, default 3, 0 = skip): see idle_rounds().
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -100,10 +102,189 @@ static void pb_pusha(struct prog_builder *pb, uint64_t addr)
     pb_push(pb, (uint32_t)(addr >> 32));
 }
 
+/* One 128x128 IDR frame: slice data at slice_iova, NV12 and compression data at dst_iova. */
+static void build_idr_prog(struct prog_builder *pb, uint64_t slice_iova, uint64_t dst_iova,
+                           uint64_t scratch_iova)
+{
+    const uint32_t w = AVD_VEC_WIDTH;
+    const uint32_t h_px = AVD_VEC_HEIGHT;
+    const uint32_t bpl = w;
+    uint32_t comp_offs[4], comp_size = 0;
+    fill_comp_420_8bit(w, h_px, comp_offs, &comp_size);
+
+    uint64_t y_iova = dst_iova;
+    uint64_t uv_iova = y_iova + (uint64_t)bpl * h_px;
+    uint64_t comp_iova = y_iova + align_up(bpl * h_px * 3u / 2u, 256u);
+
+    /* 256-byte aligned scratch regions inside scratch_buf */
+    uint64_t above_info_iova    = scratch_iova + 0x0000u;
+    uint64_t pipe_state_iova    = scratch_iova + 0x1000u;
+    uint64_t ip_above_iova      = scratch_iova + 0x2000u;
+    uint64_t lf_above_iova      = scratch_iova + 0x4000u;
+    uint64_t lf_above_info_iova = scratch_iova + 0x8000u;
+
+    /* Build AVD H.264 IDR program matching Linux avd-h264.c (revision 4, T8142) */
+    memset(pb, 0, sizeof(*pb));
+
+    /* Leading AVD_OP_EXEC (START_REV4 | FIFO_IDX(0)) */
+    pb_push(pb, 0x2b000200u);
+
+    /* Segment 0: Picture Header */
+    pb_push(pb, 0x2db00000u | (1u << 12) | (1u << 13) | 0x2e0u | (1u << 19));
+    pb_push(pb, (APPLE_AVD_CODEC_H264 << 24));
+    pb_push(pb, ((h_px - 1u) << 16) | (w - 1u));
+    pb_push(pb, 0u);
+    pb_push(pb, (((h_px - 1u) >> 3) << 16) | ((w - 1u) >> 3));
+    /* chroma_format=1 (4:2:0), bit_depth=0 (8-bit), min_cbs=1, cbs=1, 8x8=1, direct_8x8=1 */
+    pb_push(pb, (1u << 24) | (1u << 13) | (1u << 11) | (1u << 7) | 1u);
+    /* entropy_coding_mode=1 (CABAC), not_idr=0, ci_pred=0 */
+    pb_push(pb, (1u << 20));
+    /* chroma QP offsets (-2, -2) */
+    pb_push(pb, (((uint32_t)AVD_VEC_CB_QP_OFF & 0x1fu) << 5) |
+                 ((uint32_t)AVD_VEC_CR_QP_OFF & 0x1fu));
+    /* FEAT_H26X | FEAT_COMMON | FEAT_H264 | FEAT_PIPE_STATE_EN */
+    pb_push(pb, (1u << 20) | (1u << 21) | 10u | (3u << 4));
+    pb_push(pb, 0u);
+    pb_push(pb, 0u);
+    pb_pusha(pb, above_info_iova);
+    pb_push(pb, 0u);
+    pb_push(pb, 0u);
+    pb_pusha(pb, pipe_state_iova);
+    pb_pusha(pb, ip_above_iova);
+    pb_pusha(pb, lf_above_iova);
+    pb_pusha(pb, lf_above_info_iova);
+    pb_push(pb, 0u);
+    for (int i = 0; i < 4; ++i)
+        pb_pusha(pb, comp_iova + comp_offs[i]);
+    pb_pusha(pb, y_iova);
+    pb_push(pb, bpl);
+    pb_pusha(pb, uv_iova);
+    pb_push(pb, bpl);
+    pb_push(pb, 0u); /* end section */
+    pb_push(pb, ((h_px - 1u) << 16) | (w - 1u));
+    pb_push(pb, 0u); /* flat scaling */
+
+    /* Segment 1: IDR Slice */
+    uint64_t slc_va = slice_iova + AVD_VEC_SLICE_DATA_OFF;
+    uint32_t slc_len = (uint32_t)sizeof(g_AvdVecH264Idr) - AVD_VEC_SLICE_DATA_OFF;
+    pb_push(pb, 0x2d800000u | (uint32_t)((slc_va >> 32) & 0x1fffu));
+    pb_push(pb, (uint32_t)(slc_va & 0xffffffffu));
+    pb_push(pb, slc_len);
+    pb_push(pb, 0x2c000000u); /* first_mb (0, 0) */
+    pb_push(pb, 0x2d900000u | (AVD_VEC_QP << 10));
+    pb_push(pb, 0x2da00000u | (1u << 17) | (1u << 16) |
+                 (((uint32_t)AVD_VEC_BETA_DIV2 & 0xfu) << 12) |
+                 (((uint32_t)AVD_VEC_ALPHA_DIV2 & 0xfu) << 8));
+    pb_push(pb, 0x2a000000u); /* SL_DIM_START */
+    pb_push(pb, (((h_px / 16u) - 1u) << 12) | ((w / 16u) - 1u));
+    pb_push(pb, 0x2d000000u | (1u << 17)); /* SLICE_I */
+    /* Trailing AVD_OP_EXEC (END=1 | FIFO_IDX(0)) */
+    pb_push(pb, 0x2b000400u);
+}
+
+/* Bytes of the decoded NV12 frame that differ from the reference. */
+static uint32_t frame_diff(const uint8_t *dst)
+{
+    uint32_t diff = 0;
+    for (uint32_t i = 0; i < AVD_VEC_WIDTH * AVD_VEC_HEIGHT * 3u / 2u; ++i)
+        diff += dst[i] != g_AvdVecRefNv12[i];
+    return diff;
+}
+
+static int read_idle_offs(HANDLE h, uint32_t *out)
+{
+    AVD_CAPS_OUT caps;
+    DWORD br = 0;
+    memset(&caps, 0, sizeof(caps));
+    if (!DeviceIoControl(h, IOCTL_AVD_GET_CAPS, NULL, 0, &caps, sizeof(caps), &br, NULL) ||
+        !caps.Ready || !caps.QfwActive) {
+        printf("FAIL: idle GET_CAPS gle=%lu ready=%u qfw=%u last_err=0x%x\n",
+               (unsigned long)GetLastError(), caps.Ready, caps.QfwActive, caps.LastError);
+        return -1;
+    }
+    *out = caps.IdleOffs;
+    return 0;
+}
+
+/*
+ * Idle power-off. In each round the decoder must turn off once, must still be off after its caps
+ * were read and its frame buffer was swapped for one at another address (a second power-off would
+ * mean that one of them turned it on), and must then decode bit-exact into the new buffer.
+ */
+static int idle_rounds(HANDLE h, int rounds, AVD_SUBMIT_IN *sub_in, size_t in_bytes,
+                       uint64_t slice_iova, uint64_t scratch_iova, AVD_ALLOC_BUF_OUT *dst_buf)
+{
+    LARGE_INTEGER freq, t0, t1;
+    uint32_t before, off, still;
+
+    QueryPerformanceFrequency(&freq);
+    for (int round = 0; round < rounds; ++round) {
+        AVD_SUBMIT_OUT out;
+        struct prog_builder pb;
+        AVD_ALLOC_BUF_OUT fresh = {0};
+        DWORD br = 0;
+
+        /* Off for certain, then one frame turns it on for 100 ms. */
+        Sleep(400);
+        memset(&out, 0, sizeof(out));
+        if (read_idle_offs(h, &before) != 0)
+            return 11;
+        if (!DeviceIoControl(h, IOCTL_AVD_SUBMIT, sub_in, (DWORD)in_bytes, &out, sizeof(out), &br, NULL) ||
+            out.Status != 0u) {
+            printf("FAIL: idle round %d first frame gle=%lu status=%u\n", round,
+                   (unsigned long)GetLastError(), out.Status);
+            return 11;
+        }
+        Sleep(400);
+        if (read_idle_offs(h, &off) != 0)
+            return 11;
+
+        if (alloc_buf(h, 256u * 1024u, &fresh) != 0)
+            return 12;
+        free_buf(h, dst_buf->Handle);
+        uint64_t old_iova = dst_buf->Iova;
+        *dst_buf = fresh;
+        uint8_t *dst = (uint8_t *)(uintptr_t)fresh.UserVa;
+        memset(dst, 0xaa, AVD_VEC_WIDTH * AVD_VEC_HEIGHT * 3u / 2u);
+        build_idr_prog(&pb, slice_iova, fresh.Iova, scratch_iova);
+        memcpy(sub_in->Words, pb.words, (size_t)pb.n * sizeof(uint32_t));
+        Sleep(400);
+        if (read_idle_offs(h, &still) != 0)
+            return 11;
+
+        memset(&out, 0, sizeof(out));
+        QueryPerformanceCounter(&t0);
+        BOOL ok = DeviceIoControl(h, IOCTL_AVD_SUBMIT, sub_in, (DWORD)in_bytes,
+                                  &out, sizeof(out), &br, NULL);
+        DWORD gle = ok ? 0u : GetLastError();
+        QueryPerformanceCounter(&t1);
+        uint32_t diff = frame_diff(dst);
+        printf("IDLE[%d]: offs=%u->%u->%u iova=0x%llx->0x%llx gle=%lu status=%u dart_err=0x%x diff=%u "
+               "decode_us=%u with_wake_us=%lld\n",
+               round, before, off, still, (unsigned long long)old_iova,
+               (unsigned long long)fresh.Iova, (unsigned long)gle, out.Status, out.DartError, diff,
+               out.ElapsedUs, (long long)((t1.QuadPart - t0.QuadPart) * 1000000LL / freq.QuadPart));
+        if (off != before + 1u) {
+            printf("FAIL: the idle decoder did not turn off exactly once\n");
+            return 13;
+        }
+        if (still != off) {
+            printf("FAIL: reading caps or swapping a buffer turned the idle decoder on\n");
+            return 14;
+        }
+        if (!ok || out.Status != 0u || out.DartError != 0u || diff != 0u) {
+            printf("FAIL: wrong frame after the idle power-off\n");
+            return 15;
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int use_wddm = 1;
     int iters = 4;
+    int idle = 3;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--wddm") == 0) use_wddm = 1;
@@ -112,6 +293,8 @@ int main(int argc, char **argv)
             iters = atoi(argv[++i]);
             if (iters < 1) iters = 1;
         }
+        else if (strcmp(argv[i], "--idle") == 0 && i + 1 < argc)
+            idle = atoi(argv[++i]);
     }
 
     HANDLE h = CreateFileA(APPLE_AVD_USER_PATH, GENERIC_READ | GENERIC_WRITE,
@@ -186,79 +369,8 @@ int main(int argc, char **argv)
 
     const uint32_t w = AVD_VEC_WIDTH;
     const uint32_t h_px = AVD_VEC_HEIGHT;
-    const uint32_t bpl = w;
-    uint32_t comp_offs[4], comp_size = 0;
-    fill_comp_420_8bit(w, h_px, comp_offs, &comp_size);
-
-    uint64_t y_iova = dst_buf.Iova;
-    uint64_t uv_iova = y_iova + (uint64_t)bpl * h_px;
-    uint64_t comp_iova = y_iova + align_up(bpl * h_px * 3u / 2u, 256u);
-
-    /* 256-byte aligned scratch regions inside scratch_buf */
-    uint64_t above_info_iova    = scratch_buf.Iova + 0x0000u;
-    uint64_t pipe_state_iova    = scratch_buf.Iova + 0x1000u;
-    uint64_t ip_above_iova      = scratch_buf.Iova + 0x2000u;
-    uint64_t lf_above_iova      = scratch_buf.Iova + 0x4000u;
-    uint64_t lf_above_info_iova = scratch_buf.Iova + 0x8000u;
-
-    /* Build AVD H.264 IDR program matching Linux avd-h264.c (revision 4, T8142) */
     struct prog_builder pb;
-    memset(&pb, 0, sizeof(pb));
-
-    /* Leading AVD_OP_EXEC (START_REV4 | FIFO_IDX(0)) */
-    pb_push(&pb, 0x2b000200u);
-
-    /* Segment 0: Picture Header */
-    pb_push(&pb, 0x2db00000u | (1u << 12) | (1u << 13) | 0x2e0u | (1u << 19));
-    pb_push(&pb, (APPLE_AVD_CODEC_H264 << 24));
-    pb_push(&pb, ((h_px - 1u) << 16) | (w - 1u));
-    pb_push(&pb, 0u);
-    pb_push(&pb, (((h_px - 1u) >> 3) << 16) | ((w - 1u) >> 3));
-    /* chroma_format=1 (4:2:0), bit_depth=0 (8-bit), min_cbs=1, cbs=1, 8x8=1, direct_8x8=1 */
-    pb_push(&pb, (1u << 24) | (1u << 13) | (1u << 11) | (1u << 7) | 1u);
-    /* entropy_coding_mode=1 (CABAC), not_idr=0, ci_pred=0 */
-    pb_push(&pb, (1u << 20));
-    /* chroma QP offsets (-2, -2) */
-    pb_push(&pb, (((uint32_t)AVD_VEC_CB_QP_OFF & 0x1fu) << 5) |
-                 ((uint32_t)AVD_VEC_CR_QP_OFF & 0x1fu));
-    /* FEAT_H26X | FEAT_COMMON | FEAT_H264 | FEAT_PIPE_STATE_EN */
-    pb_push(&pb, (1u << 20) | (1u << 21) | 10u | (3u << 4));
-    pb_push(&pb, 0u);
-    pb_push(&pb, 0u);
-    pb_pusha(&pb, above_info_iova);
-    pb_push(&pb, 0u);
-    pb_push(&pb, 0u);
-    pb_pusha(&pb, pipe_state_iova);
-    pb_pusha(&pb, ip_above_iova);
-    pb_pusha(&pb, lf_above_iova);
-    pb_pusha(&pb, lf_above_info_iova);
-    pb_push(&pb, 0u);
-    for (int i = 0; i < 4; ++i)
-        pb_pusha(&pb, comp_iova + comp_offs[i]);
-    pb_pusha(&pb, y_iova);
-    pb_push(&pb, bpl);
-    pb_pusha(&pb, uv_iova);
-    pb_push(&pb, bpl);
-    pb_push(&pb, 0u); /* end section */
-    pb_push(&pb, ((h_px - 1u) << 16) | (w - 1u));
-    pb_push(&pb, 0u); /* flat scaling */
-
-    /* Segment 1: IDR Slice */
-    uint64_t slc_va = slice_buf.Iova + AVD_VEC_SLICE_DATA_OFF;
-    uint32_t slc_len = (uint32_t)sizeof(g_AvdVecH264Idr) - AVD_VEC_SLICE_DATA_OFF;
-    pb_push(&pb, 0x2d800000u | (uint32_t)((slc_va >> 32) & 0x1fffu));
-    pb_push(&pb, (uint32_t)(slc_va & 0xffffffffu));
-    pb_push(&pb, slc_len);
-    pb_push(&pb, 0x2c000000u); /* first_mb (0, 0) */
-    pb_push(&pb, 0x2d900000u | (AVD_VEC_QP << 10));
-    pb_push(&pb, 0x2da00000u | (1u << 17) | (1u << 16) |
-                 (((uint32_t)AVD_VEC_BETA_DIV2 & 0xfu) << 12) |
-                 (((uint32_t)AVD_VEC_ALPHA_DIV2 & 0xfu) << 8));
-    pb_push(&pb, 0x2a000000u); /* SL_DIM_START */
-    pb_push(&pb, (((h_px / 16u) - 1u) << 12) | ((w / 16u) - 1u));
-    pb_push(&pb, 0x2d000000u | (1u << 17)); /* SLICE_I */
-    /* Trailing AVD_OP_EXEC (END=1 | FIFO_IDX(0)) */
-    pb_push(&pb, 0x2b000400u);
+    build_idr_prog(&pb, slice_buf.Iova, dst_buf.Iova, scratch_buf.Iova);
 
     size_t in_bytes = offsetof(AVD_SUBMIT_IN, Words) + (size_t)pb.n * sizeof(uint32_t);
     AVD_SUBMIT_IN *sub_in = (AVD_SUBMIT_IN *)calloc(1, in_bytes);
@@ -383,6 +495,13 @@ int main(int argc, char **argv)
         }
     }
 
+    if (rc == 0 && idle > 0) {
+        if ((caps.Quirks & APPLE_AVD_QUIRK_DIRECT_HOST) != 0u)
+            printf("IDLE: SKIP (this decoder is never power-cycled)\n");
+        else
+            rc = idle_rounds(h, idle, sub_in, in_bytes, slice_buf.Iova, scratch_buf.Iova, &dst_buf);
+    }
+
     if (use_wddm && wddm.hAdapter != 0) {
         int have_after = AvdWddmQueryNodeStats(&wddm, 1u, &wddm_after);
         int64_t d_run = (wddm_have_before && have_after)
@@ -406,7 +525,7 @@ int main(int argc, char **argv)
     AvdWddmVideoClose(&wddm);
 
     if (rc == 0)
-        printf("AVD_HW_DECODE_PASS: %dx + post-reset bit-exact Apple Silicon hardware H.264 128x128 NV12 decodes!\n",
+        printf("AVD_HW_DECODE_PASS: %dx + post-reset + post-idle bit-exact Apple Silicon hardware H.264 128x128 NV12 decodes!\n",
                iters);
 
     free(sub_in);

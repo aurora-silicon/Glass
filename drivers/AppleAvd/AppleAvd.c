@@ -12,6 +12,21 @@
  *     caller's user-mode address space (with process-safe IRP_MJ_CLEANUP)
  *   - Executes hardware decode programs with automatic fault diagnostics and
  *     reset recovery.
+ *   - Powers the decoder off (T6030 / T6031 / T8142) once it was idle for AVD_IDLE_OFF_MS
+ *
+ * Idle power-off and SoC sleep. The hypervisor puts the SoC to sleep only while every guest timer
+ * is seconds away, and it does not ask this driver. So a powered decoder must always have a short
+ * timer pending. What would break that:
+ *   1. The timer becomes coalescable or longer, or is armed after the frame was reported done: the
+ *      SoC can sleep under a powered decoder. IdleTimer is a plain KTIMER, armed under HwLock before
+ *      the power-on and again before a request completes.
+ *   2. "Off" is assumed, not seen. DomainOn clears only once PMGR shows the domain off; until then
+ *      the timer is armed again and the power-off is retried.
+ *   3. The power-off sleeps for long without a timer. It waits 5 ms once; the rest are bounded polls.
+ *   4. The next frame trusts registers or firmware memory from before. ColdSuspended forces the
+ *      power-on, the DART set-up and a firmware load.
+ *   5. A decoder that failed, or whose driver is unloaded, stays on. Both are powered off as well; a
+ *      failed one gets a cold start with the next request.
  */
 
 #include <ntifs.h>
@@ -28,6 +43,9 @@
 
 #define AVD_POOL_TAG                  'dvAA'
 #define AVD_MAX_FABRIC_PARENTS        4u
+/* Power the decoder off this long after its last frame, as Linux does (AVD_AUTOSUSPEND_MS). */
+#define AVD_IDLE_OFF_MS               100
+#define AVD_IDLE_OFF_TICKS            (10000LL * AVD_IDLE_OFF_MS)
 #ifndef PO_CB_SYSTEM_STATE_LOCK
 #define PO_CB_SYSTEM_STATE_LOCK       3
 #endif
@@ -432,6 +450,15 @@ typedef struct _AVD_DEVICE_STATE {
     BOOLEAN Powered;
     BOOLEAN Suspended;
     BOOLEAN ColdSuspended;
+
+    /* Idle power-off, see the top of this file. HwLock guards all but the thread and its events. */
+    BOOLEAN DomainOn;       /* AVD_SYS was turned on and not yet seen off */
+    BOOLEAN DomainStuck;    /* ... and the last power-off did not finish */
+    ULONGLONG LastUse;      /* interrupt time */
+    uint32_t IdleOffs;
+    KTIMER IdleTimer;
+    KEVENT IdleStop;
+    PKTHREAD IdleThread;
 } AVD_DEVICE_STATE;
 
 static AVD_DEVICE_STATE g_Avd;
@@ -625,15 +652,16 @@ AvdPmgrPowerOn(_Inout_ AVD_DEVICE_STATE *Dev)
     return AvdPmgrEnableOne(Dev, Dev->Profile->AvdSysOff, TRUE);
 }
 
-static void
+/* TRUE once AVD_SYS reports itself off. */
+static BOOLEAN
 AvdPmgrPowerOffLocked(_Inout_ AVD_DEVICE_STATE *Dev)
 {
     if (!Dev->Pmgr || !Dev->Profile)
-        return;
+        return FALSE;
 
     if (Dev->Profile->UsePmgr2Psd) {
         /* Respect AVD_QUIRK_NO_RECOVERY_RESET: do not power-cycle PSD #50. */
-        return;
+        return FALSE;
     }
 
     /* Power-gate ONLY AVD_SYS; never touch shared FabricParentOff[] domains. */
@@ -651,12 +679,20 @@ AvdPmgrPowerOffLocked(_Inout_ AVD_DEVICE_STATE *Dev)
     uint32_t off = (reg & ~(APPLE_PMGR_PS_TARGET_MASK | APPLE_PMGR_DEV_DISABLE | AVD_PMGR_PS_RESET)) |
                    APPLE_PMGR_PS_PWRGATE;
     AvdWrite32(Dev->Pmgr, sysOff, off);
-    for (uint32_t i = 0; i < 2000u; ++i) {
-        if (apple_pmgr_ps_actual(AvdRead32(Dev->Pmgr, sysOff)) == 0u)
-            break;
-        KeStallExecutionProcessor(1);
+    BOOLEAN isOff = FALSE;
+    for (uint32_t i = 0; i < 2000u && !isOff; ++i) {
+        isOff = apple_pmgr_ps_actual(AvdRead32(Dev->Pmgr, sysOff)) == 0u;
+        if (!isOff)
+            KeStallExecutionProcessor(1);
     }
+    if (!isOff && !Dev->DomainStuck) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAvd: the decoder did not power off (ps=0x%08x)\n",
+                   AvdRead32(Dev->Pmgr, sysOff));
+    }
+    Dev->DomainStuck = !isOff;
     KeStallExecutionProcessor(100);
+    return isOff;
 }
 
 /* --------------------------------------------------------- IOVA allocator */
@@ -1760,7 +1796,137 @@ AvdResetAndRebootLocked(_Inout_ AVD_DEVICE_STATE *Dev)
     return st;
 }
 
-/* Caller holds Dev->HwLock. Re-powers AVD, restores DART streams, and cold-boots FW after S4. */
+/* Caller holds Dev->HwLock. The decoder is in use: AVD_IDLE_OFF_MS counts from now. */
+static void
+AvdTouchLocked(_Inout_ AVD_DEVICE_STATE *Dev)
+{
+    LARGE_INTEGER due;
+
+    if (!Dev->IdleThread)
+        return;
+    due.QuadPart = -AVD_IDLE_OFF_TICKS;
+    Dev->LastUse = KeQueryInterruptTime();
+    (void)KeSetTimer(&Dev->IdleTimer, due, NULL);
+}
+
+/*
+ * Caller holds Dev->HwLock, so no frame is in flight. Stops the firmware, parks and disables the
+ * DART streams and power-gates AVD_SYS. AvdEnsureResumedLocked() brings it all back. If the domain
+ * does not go off, DomainOn stays set and the idle timer retries that part.
+ */
+static void
+AvdPowerDownLocked(_Inout_ AVD_DEVICE_STATE *Dev)
+{
+    Dev->ColdSuspended = TRUE;
+    if (Dev->Powered) {
+        AvdFirmwareShutdownLocked(Dev);
+        KeStallExecutionProcessor(1000);
+
+        ExAcquireFastMutex(&Dev->DartLock);
+        AvdDartParkLocked(Dev);
+        ExReleaseFastMutex(&Dev->DartLock);
+
+        AvdDelayMs(5u);
+
+        ExAcquireFastMutex(&Dev->DartLock);
+        if (Dev->Dart) {
+            AvdWrite32(Dev->Dart, AVD_DART_STREAM_DISABLE, 0x7u);
+            for (uint32_t sid = 0; sid < AVD_DART_SID_COUNT_USED; ++sid) {
+                AvdWrite32(Dev->Dart, AVD_DART_TCR_BASE + sid * 4u, 0u);
+                AvdWrite32(Dev->Dart, AVD_DART_TTBR_BASE + sid * 4u, 0u);
+            }
+            AvdDartFlushTlbLocked(Dev);
+        }
+        /* From here on buffer frees only edit the page tables; the DART gets them at power-on. */
+        Dev->Powered = FALSE;
+        ExReleaseFastMutex(&Dev->DartLock);
+    }
+    if (Dev->DomainOn) {
+        Dev->DomainOn = !AvdPmgrPowerOffLocked(Dev);
+        if (Dev->DomainOn)
+            AvdTouchLocked(Dev);
+    }
+}
+
+/*
+ * Powers the decoder off once it was idle for AVD_IDLE_OFF_MS. Ready and the negotiated state stay
+ * as they are: only the next frame needs the hardware, and it starts the decoder cold.
+ */
+static VOID
+AvdIdleThread(_In_ PVOID Context)
+{
+    AVD_DEVICE_STATE *dev = (AVD_DEVICE_STATE *)Context;
+    PVOID wait[2] = { &dev->IdleStop, &dev->IdleTimer };
+
+    while (KeWaitForMultipleObjects(2, wait, WaitAny, Executive, KernelMode, FALSE, NULL, NULL) ==
+           STATUS_WAIT_1) {
+        ExAcquireFastMutex(&dev->HwLock);
+        if (dev->DomainOn) {
+            LARGE_INTEGER due;
+
+            due.QuadPart = (LONGLONG)(KeQueryInterruptTime() - dev->LastUse) - AVD_IDLE_OFF_TICKS;
+            if (due.QuadPart < 0) {
+                /* A frame came in between the timer and the lock. */
+                (void)KeSetTimer(&dev->IdleTimer, due, NULL);
+            } else {
+                AvdPowerDownLocked(dev);
+                if (!dev->DomainOn)
+                    dev->IdleOffs++;
+            }
+        }
+        ExReleaseFastMutex(&dev->HwLock);
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static NTSTATUS
+AvdIdleStart(_Inout_ AVD_DEVICE_STATE *Dev)
+{
+    HANDLE thread = NULL;
+    PVOID object = NULL;
+
+    /* A PMGR2 PSD decoder is never power-cycled (AvdPmgrPowerOffLocked), so it has no idle state. */
+    if (Dev->Profile->UsePmgr2Psd)
+        return STATUS_SUCCESS;
+
+    KeInitializeTimerEx(&Dev->IdleTimer, SynchronizationTimer);
+    KeInitializeEvent(&Dev->IdleStop, NotificationEvent, FALSE);
+    NTSTATUS st = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL, NULL,
+                                       AvdIdleThread, Dev);
+    if (!NT_SUCCESS(st))
+        return st;
+    st = ObReferenceObjectByHandle(thread, SYNCHRONIZE, *PsThreadType, KernelMode, &object, NULL);
+    if (!NT_SUCCESS(st)) {
+        KeSetEvent(&Dev->IdleStop, IO_NO_INCREMENT, FALSE);
+        (void)ZwWaitForSingleObject(thread, FALSE, NULL);
+    }
+    ZwClose(thread);
+    if (!NT_SUCCESS(st))
+        return st;
+
+    ExAcquireFastMutex(&Dev->HwLock);
+    Dev->IdleThread = (PKTHREAD)object;
+    AvdTouchLocked(Dev);
+    ExReleaseFastMutex(&Dev->HwLock);
+    return STATUS_SUCCESS;
+}
+
+static void
+AvdIdleEnd(_Inout_ AVD_DEVICE_STATE *Dev)
+{
+    if (!Dev->IdleThread)
+        return;
+    KeSetEvent(&Dev->IdleStop, IO_NO_INCREMENT, FALSE);
+    (void)KeWaitForSingleObject(Dev->IdleThread, Executive, KernelMode, FALSE, NULL);
+    (void)KeCancelTimer(&Dev->IdleTimer);
+    ObDereferenceObject(Dev->IdleThread);
+    Dev->IdleThread = NULL;
+}
+
+/*
+ * Caller holds Dev->HwLock. Re-powers AVD, restores DART streams, and cold-boots FW after S4 or an
+ * idle power-off.
+ */
 static NTSTATUS
 AvdEnsureResumedLocked(_Inout_ AVD_DEVICE_STATE *Dev)
 {
@@ -1769,8 +1935,11 @@ AvdEnsureResumedLocked(_Inout_ AVD_DEVICE_STATE *Dev)
     if (!Dev->ColdSuspended)
         return STATUS_SUCCESS;
 
+    Dev->DomainOn = TRUE;
+    AvdTouchLocked(Dev);
     NTSTATUS st = AvdPmgrPowerOn(Dev);
     if (!NT_SUCCESS(st)) {
+        Dev->Ready = FALSE;
         Dev->LastError = (uint32_t)st;
         return st;
     }
@@ -1823,33 +1992,9 @@ AvdPowerStateCallback(_In_opt_ PVOID CallbackContext,
         /* Leaving S0 (hibernate/Fast Startup/sleep): quiesce FW, park/disable DART, power-gate AVD. */
         ExAcquireFastMutex(&dev->HwLock);
         dev->Suspended = TRUE;
-        dev->ColdSuspended = TRUE;
         dev->Ready = FALSE;
         dev->QfwActive = 0u;
-        if (dev->Powered) {
-            AvdFirmwareShutdownLocked(dev);
-            KeStallExecutionProcessor(1000);
-
-            ExAcquireFastMutex(&dev->DartLock);
-            AvdDartParkLocked(dev);
-            ExReleaseFastMutex(&dev->DartLock);
-
-            AvdDelayMs(5u);
-
-            ExAcquireFastMutex(&dev->DartLock);
-            if (dev->Dart && dev->Powered) {
-                AvdWrite32(dev->Dart, AVD_DART_STREAM_DISABLE, 0x7u);
-                for (uint32_t sid = 0; sid < AVD_DART_SID_COUNT_USED; ++sid) {
-                    AvdWrite32(dev->Dart, AVD_DART_TCR_BASE + sid * 4u, 0u);
-                    AvdWrite32(dev->Dart, AVD_DART_TTBR_BASE + sid * 4u, 0u);
-                }
-                AvdDartFlushTlbLocked(dev);
-            }
-            dev->Powered = FALSE;
-            ExReleaseFastMutex(&dev->DartLock);
-
-            AvdPmgrPowerOffLocked(dev);
-        }
+        AvdPowerDownLocked(dev);
         ExReleaseFastMutex(&dev->HwLock);
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
                    "AppleAvd: quiesced and powered off for system suspend\n");
@@ -2602,7 +2747,9 @@ AvdDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
         AVD_CAPS_OUT *out = (AVD_CAPS_OUT *)buf;
         RtlZeroMemory(out, sizeof(*out));
         ExAcquireFastMutex(&g_Avd.HwLock);
-        (void)AvdEnsureResumedLocked(&g_Avd);
+        /* Every D3D11 device asks: a decoder that is only idle answers without being turned on. */
+        if (!g_Avd.Ready)
+            (void)AvdEnsureResumedLocked(&g_Avd);
         out->AbiVersion = 1u;
         out->HwVersion = g_Avd.HwVersion;
         out->Capabilities = g_Avd.Capabilities;
@@ -2623,6 +2770,7 @@ AvdDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
         out->FramesDecoded = g_Avd.FramesDecoded;
         out->FrameErrors = g_Avd.FrameErrors;
         out->Resets = g_Avd.Resets;
+        out->IdleOffs = g_Avd.IdleOffs;
         ExReleaseFastMutex(&g_Avd.HwLock);
         info = sizeof(AVD_CAPS_OUT);
         status = STATUS_SUCCESS;
@@ -2636,8 +2784,11 @@ AvdDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
         }
         AVD_ALLOC_BUF_IN req = *(const AVD_ALLOC_BUF_IN *)buf;
         AVD_ALLOC_BUF_OUT res;
+        /* A buffer needs only the page tables, so an idle decoder stays off. */
         ExAcquireFastMutex(&g_Avd.HwLock);
-        status = AvdEnsureResumedLocked(&g_Avd);
+        status = STATUS_SUCCESS;
+        if (!g_Avd.Ready)
+            status = AvdEnsureResumedLocked(&g_Avd);
         ExReleaseFastMutex(&g_Avd.HwLock);
         if (NT_SUCCESS(status)) {
             status = AvdAllocUserBuf(&g_Avd, ctx, req.Size, &res);
@@ -2699,6 +2850,7 @@ AvdDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
         if (NT_SUCCESS(status)) {
             status = AvdSubmitLocked(&g_Avd, inCopy, &res);
         }
+        AvdTouchLocked(&g_Avd);
         ExReleaseFastMutex(&g_Avd.HwLock);
 
         ExFreePoolWithTag(inCopy, AVD_POOL_TAG);
@@ -2719,6 +2871,7 @@ AvdDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
         } else {
             status = AvdResetAndRebootLocked(&g_Avd);
         }
+        AvdTouchLocked(&g_Avd);
         ExReleaseFastMutex(&g_Avd.HwLock);
         break;
     }
@@ -2773,12 +2926,11 @@ AvdUnload(_In_ PDRIVER_OBJECT DriverObject)
         ObDereferenceObject(g_Avd.PowerCallbackObj);
         g_Avd.PowerCallbackObj = NULL;
     }
+    AvdIdleEnd(&g_Avd);
 
     ExAcquireFastMutex(&g_Avd.HwLock);
     g_Avd.Ready = FALSE;
-    if (g_Avd.Powered) {
-        AvdFirmwareShutdownLocked(&g_Avd);
-    }
+    AvdPowerDownLocked(&g_Avd);
     AvdFreeTunableBlob(&g_Avd);
     ExReleaseFastMutex(&g_Avd.HwLock);
 
@@ -2928,6 +3080,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
         return status;
     }
     g_Avd.Powered = TRUE;
+    g_Avd.DomainOn = TRUE;
 
     /* Initialize dart-avd and internal 12 MiB instruction FIFO. */
     status = AvdDartInit(&g_Avd);
@@ -3027,6 +3180,12 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
                        "AppleAvd: \\Callback\\PowerState unavailable (st=0x%08x)\n",
                        (unsigned)cbSt);
         }
+    }
+
+    status = AvdIdleStart(&g_Avd);
+    if (!NT_SUCCESS(status)) {
+        AvdUnload(DriverObject);
+        return status;
     }
 
     g_Avd.DeviceObject->Flags |= DO_BUFFERED_IO;
