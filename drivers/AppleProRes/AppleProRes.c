@@ -32,8 +32,9 @@ typedef struct _PRORES_SOC {
     uint32_t ChipId;
     uint32_t EngineId;
     uint32_t Stream;
-    CODEC_PLACE Place;
-    uint64_t Address[ProResBlocks];
+    const char *Dart;
+    const char *Engine;         /* nodes of the device tree */
+    uint8_t Window[ProResBlocks];       /* number in the engine's "reg" */
     uint32_t Bytes[ProResBlocks];
     PCWSTR Table;
 } PRORES_SOC;
@@ -42,8 +43,9 @@ static const PRORES_SOC g_T8142 = {
     .ChipId = 0x8142u,
     .EngineId = PRORES_ID_T8142,
     .Stream = 1u,
-    .Place = { .Power = 0x380700000ull, .PowerOffset = 0x2c0u, .Dart = 0x3a1020000ull, .DartBytes = 0xc000u },
-    .Address = { 0x3a10c0000ull, 0x3a1000000ull, 0x3a0000000ull, 0x3a1070000ull },
+    .Dart = "dart-apr",
+    .Engine = "apr",
+    .Window = { 2u, 0u, 1u, 3u },
     .Bytes = { 0x4000u, PRORES_REG_BYTES, 0x1000000u, 0x4000u },
     .Table = L"\\SystemRoot\\System32\\drivers\\apple-prores-t8142.bin",
 };
@@ -51,12 +53,14 @@ static const PRORES_SOC g_T8142 = {
 typedef struct _PRORES_DRIVER {
     PDEVICE_OBJECT Device;
     const PRORES_SOC *Soc;
+    CODEC_PLACE Place;
     CODEC_BLOCK Block;
     CODEC_STREAM Stream;
     CODEC_CLOCK Clock;
     CODEC_MEMORY Work;
     CODEC_MEMORY Input;
     CODEC_MEMORY Output;
+    uint64_t Address[ProResBlocks];
     PUCHAR Registers[ProResBlocks];
     uint32_t Mapped[ProResBlocks];
 
@@ -599,6 +603,22 @@ static NTSTATUS LoadTable(void)
     return Status;
 }
 
+/* The engine of this Mac: every part the table may write to has to be there in full. */
+static NTSTATUS EngineFind(void)
+{
+    CODEC_TREE_NODE Node;
+    NTSTATUS Status = CodecPlaceFind(g_ProRes.Soc->Engine, g_ProRes.Soc->Dart, &Node, &g_ProRes.Place);
+    uint32_t Block;
+
+    for (Block = 0; NT_SUCCESS(Status) && Block < ProResBlocks; Block++) {
+        g_ProRes.Address[Block] = CodecTreeWindow(&Node, g_ProRes.Soc->Window[Block], g_ProRes.Soc->Bytes[Block]);
+        if (g_ProRes.Address[Block] == 0ull) {
+            Status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+    }
+    return Status;
+}
+
 /* Power is on. Maps what the table touches and checks that this is the engine it was made for. */
 static NTSTATUS EngineCreate(void)
 {
@@ -611,7 +631,7 @@ static NTSTATUS EngineCreate(void)
             Bytes = max(Bytes, g_ProRes.Table.Row[Block][i].Offset + 4u);
         }
         g_ProRes.Mapped[Block] = (uint32_t)ROUND_TO_PAGES(Bytes);
-        g_ProRes.Registers[Block] = CodecMap(g_ProRes.Soc->Address[Block], g_ProRes.Mapped[Block]);
+        g_ProRes.Registers[Block] = CodecMap(g_ProRes.Address[Block], g_ProRes.Mapped[Block]);
         if (g_ProRes.Registers[Block] == NULL) {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -682,7 +702,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
     }
     Status = CodecClockCreate(&g_ProRes.Clock);
     if (NT_SUCCESS(Status)) {
-        Status = CodecBlockOpen(&g_ProRes.Block, &g_ProRes.Soc->Place, g_ProRes.Soc->Stream + 1u);
+        Status = EngineFind();
+    }
+    if (NT_SUCCESS(Status)) {
+        Status = CodecBlockOpen(&g_ProRes.Block, &g_ProRes.Place, g_ProRes.Soc->Stream + 1u);
         if (NT_SUCCESS(Status)) {
             Status = EngineCreate();
             (void)CodecPowerSet(&g_ProRes.Block, APPLE_PMGR_PS_PWRGATE);

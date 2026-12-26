@@ -11,6 +11,7 @@
 
 #define CODEC_GROW_BYTES        (1024u * 1024u)
 #define CODEC_SPIN_MICROSECONDS 100u
+#define CODEC_DART_MAX_BYTES    0x100000u
 
 #ifndef PO_CB_SYSTEM_STATE_LOCK
 #define PO_CB_SYSTEM_STATE_LOCK 3
@@ -101,7 +102,7 @@ uint32_t CodecChipId(void)
     uint32_t ChipId;
 
     Physical.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
-    Tree = (const uint8_t *)MmMapIoSpace(Physical, APPLE_ADT_PROBE_BYTES, MmCached);
+    Tree = (const uint8_t *)MmMapIoSpaceEx(Physical, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
     if (Tree == NULL) {
         return 0u;
     }
@@ -114,8 +115,48 @@ PUCHAR CodecMap(uint64_t Address, SIZE_T Bytes)
 {
     PHYSICAL_ADDRESS Physical;
 
+    if (Address == 0ull) {
+        return NULL;
+    }
     Physical.QuadPart = (LONGLONG)Address;
     return (PUCHAR)MmMapIoSpaceEx(Physical, Bytes, PAGE_READWRITE | PAGE_NOCACHE);
+}
+
+NTSTATUS CodecPlaceFind(const char *Engine, const char *Dart, CODEC_TREE_NODE *Node, CODEC_PLACE *Place)
+{
+    const uint32_t Bytes = AppleAdtMapBytesForChip(CodecChipId());
+    PHYSICAL_ADDRESS Physical;
+    CODEC_TREE_NODE DartNode;
+    const uint8_t *Tree;
+    uint64_t Power, Second = 0ull;
+    NTSTATUS Status = STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    RtlZeroMemory(Place, sizeof(*Place));
+    Physical.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
+    Tree = (const uint8_t *)MmMapIoSpaceEx(Physical, Bytes, PAGE_READONLY);
+    if (Tree == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (CodecTreeNode(Tree, Bytes, Engine, Node) && CodecTreeNode(Tree, Bytes, Dart, &DartNode) && Node->Gates != 0u) {
+        Power = CodecTreePower(Tree, Bytes, Node->Gate[0]);
+        if (Node->Gates > 1u) {
+            Second = CodecTreePower(Tree, Bytes, Node->Gate[1]);
+        }
+        Place->Power = Power & ~(uint64_t)(PAGE_SIZE - 1u);
+        Place->PowerOffset = (uint32_t)(Power - Place->Power);
+        if (Second != 0ull && (Second & ~(uint64_t)(PAGE_SIZE - 1u)) == Place->Power) {
+            Place->SecondOffset = (uint32_t)(Second - Place->Power);
+        }
+        Place->Dart = DartNode.Address[0];
+        Place->DartBytes = (uint32_t)DartNode.Bytes[0];
+        /* What this file touches of a DART ends below 0x4000. */
+        if (Power != 0ull && Place->Dart != 0ull && DartNode.Bytes[0] >= CODEC_PAGE_BYTES &&
+            DartNode.Bytes[0] <= CODEC_DART_MAX_BYTES) {
+            Status = STATUS_SUCCESS;
+        }
+    }
+    MmUnmapIoSpace((PVOID)(ULONG_PTR)Tree, Bytes);
+    return Status;
 }
 
 /* -------------------------------------------------------- power domain */

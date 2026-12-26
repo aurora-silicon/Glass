@@ -26,18 +26,19 @@
 typedef struct _JPEG_SOC {
     uint32_t ChipId;
     uint32_t Revision;
-    CODEC_PLACE Place;
-    uint64_t Engine[JPEG_ENGINES];
+    const char *Dart;
+    const char *Engine[JPEG_ENGINES];   /* nodes of the device tree */
 } JPEG_SOC;
 
 static const JPEG_SOC g_T8142 = {
     .ChipId = 0x8142u,
     .Revision = JPEG_REV_T8142,
-    .Place = { .Power = 0x380700000ull, .PowerOffset = 0x2a0u, .Dart = 0x301020000ull, .DartBytes = 0xc000u },
-    .Engine = { 0x301000000ull, 0x301060000ull },
+    .Dart = "dart-jpeg",
+    .Engine = { "jpeg0", "jpeg1" },
 };
 
 typedef struct _JPEG_ENGINE {
+    uint64_t Address;
     PUCHAR Registers;
     uint32_t Number;            /* also its DART stream */
     BOOLEAN Busy;
@@ -52,6 +53,7 @@ typedef struct _JPEG_ENGINE {
 typedef struct _JPEG_DRIVER {
     PDEVICE_OBJECT Device;
     const JPEG_SOC *Soc;
+    CODEC_PLACE Place;
     CODEC_BLOCK Block;
     JPEG_ENGINE Engines[JPEG_ENGINES];
 
@@ -621,17 +623,42 @@ static void SleepChanged(BOOLEAN Sleeping)
     }
 }
 
+/* The engines of this Mac. They share one DART and one power switch, or this is not the block this driver knows. */
+static NTSTATUS EnginesFind(void)
+{
+    CODEC_TREE_NODE Node;
+    CODEC_PLACE Place;
+    NTSTATUS Status;
+    uint32_t i;
+
+    for (i = 0; i < JPEG_ENGINES; i++) {
+        Status = CodecPlaceFind(g_Jpeg.Soc->Engine[i], g_Jpeg.Soc->Dart, &Node, &Place);
+        if (!NT_SUCCESS(Status)) {
+            return Status;
+        }
+        if (i == 0u) {
+            g_Jpeg.Place = Place;
+        }
+        g_Jpeg.Engines[i].Number = i;
+        g_Jpeg.Engines[i].Address = CodecTreeWindow(&Node, 0u, JPEG_REG_BYTES);
+        if (g_Jpeg.Engines[i].Address == 0ull || Place.Power != g_Jpeg.Place.Power ||
+            Place.PowerOffset != g_Jpeg.Place.PowerOffset) {
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 /* Power is on. Checks that this is an engine we know. */
 static NTSTATUS EngineCreate(uint32_t Number)
 {
     JPEG_ENGINE *Engine = &g_Jpeg.Engines[Number];
 
-    Engine->Number = Number;
     Engine->Input.Stream = &Engine->Stream;
     Engine->Input.Device = CODEC_DEVICE_ADDRESS(0u);
     Engine->Output.Stream = &Engine->Stream;
     Engine->Output.Device = CODEC_DEVICE_ADDRESS(1u);
-    Engine->Registers = CodecMap(g_Jpeg.Soc->Engine[Number], JPEG_REG_BYTES);
+    Engine->Registers = CodecMap(Engine->Address, JPEG_REG_BYTES);
     if (Engine->Registers == NULL || !NT_SUCCESS(CodecClockCreate(&Engine->Clock))) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -690,7 +717,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
         return STATUS_NOT_SUPPORTED;
     }
     g_Jpeg.Soc = &g_T8142;
-    Status = CodecBlockOpen(&g_Jpeg.Block, &g_Jpeg.Soc->Place, JPEG_ENGINES);
+    Status = EnginesFind();
+    if (NT_SUCCESS(Status)) {
+        Status = CodecBlockOpen(&g_Jpeg.Block, &g_Jpeg.Place, JPEG_ENGINES);
+    }
     if (NT_SUCCESS(Status)) {
         for (i = 0; NT_SUCCESS(Status) && i < JPEG_ENGINES; i++) {
             Status = EngineCreate(i);

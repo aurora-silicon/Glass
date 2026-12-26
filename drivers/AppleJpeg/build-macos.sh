@@ -66,6 +66,7 @@ sources=(
     "$driver/../AppleDart/AppleDartCore.c"
     "$driver/../AppleCodecCommon/AppleCodec.c"
     "$driver/../AppleCodecCommon/AppleCodecPlane.c"
+    "$driver/../AppleCodecCommon/AppleCodecTree.c"
     "$driver/AppleJpegCore.c"
     "$driver/AppleJpeg.c"
 )

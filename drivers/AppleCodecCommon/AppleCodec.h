@@ -15,6 +15,7 @@
 #include <stdint.h>
 
 #include "AppleCodecPlane.h"
+#include "AppleCodecTree.h"
 
 #define CODEC_PAGE_BYTES        0x4000u
 #define CODEC_PAGE_SHIFT        14u
@@ -29,7 +30,8 @@
 /* Where one block is. */
 typedef struct _CODEC_PLACE {
     uint64_t Power;             /* PMGR page */
-    uint32_t PowerOffset;
+    uint32_t PowerOffset;       /* the switch of the engine's first gate */
+    uint32_t SecondOffset;      /* that of its second gate on the same page, 0: none */
     uint32_t DartBytes;
     uint64_t Dart;
 } CODEC_PLACE;
@@ -98,7 +100,10 @@ uint32_t CodecClockRead(const CODEC_CLOCK *Clock);      /* microseconds since th
 void CodecClockPause(const CODEC_CLOCK *Clock);         /* before the next look at an engine */
 
 uint32_t CodecChipId(void);                             /* 0: not an Apple Silicon Mac */
-PUCHAR CodecMap(uint64_t Address, SIZE_T Bytes);
+PUCHAR CodecMap(uint64_t Address, SIZE_T Bytes);        /* NULL also for address 0 */
+
+/* Reads /arm-io/<Engine> and /arm-io/<Dart> of this Mac's device tree. */
+NTSTATUS CodecPlaceFind(const char *Engine, const char *Dart, CODEC_TREE_NODE *Node, CODEC_PLACE *Place);
 
 /* Maps the block, turns it on and checks the DART. CodecBlockClose also takes a half-open block. */
 NTSTATUS CodecBlockOpen(CODEC_BLOCK *Block, const CODEC_PLACE *Place, uint32_t Streams);
