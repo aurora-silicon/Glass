@@ -522,9 +522,12 @@ static NTSTATUS AppleMcaReadAcpiProfile(PNTASI_MCA_ADAPTER Adapter)
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         Adapter->J316s = TRUE;
         Adapter->PmgrWindowBaseOffset = 0u;
-    } else if (soc != 0 && soc != 0x6001u && soc != 0x6020u && soc != 0x6021u &&
-               soc != 0x6030u && soc != 0x6031u && soc != 0x6034u &&
-               soc != 0x8103u && soc != 0x8112u && soc != 0x8122u) {
+    } else if (soc != 0 && soc != 0x6001u && soc != 0x6002u &&
+               soc != 0x6020u && soc != 0x6021u && soc != 0x6022u &&
+               soc != 0x6030u && soc != 0x6031u && soc != 0x6032u &&
+               soc != 0x6034u && soc != 0x6040u && soc != 0x6041u &&
+               soc != 0x8103u && soc != 0x8112u && soc != 0x8122u &&
+               soc != 0x8132u) {
         return STATUS_NOT_SUPPORTED;
     } else {
         Adapter->AcpiRenderOptIn =

@@ -65,6 +65,15 @@ int AppleBcmBtTranslateVendorToken(const char *Vendor, char *Out,
  * Suffix is "bin" or "ptb". Returns 1 on success, 0 if any input is too long
  * to fit the fixed-size output buffers.
  */
+int AppleBcmBtBuildFirmwareNamesForChip(uint16_t ChipId,
+                                        const char *BoardType,
+                                        const char *Stepping,
+                                        const char *VendorToken,
+                                        const char *Suffix, char *PrimaryOut,
+                                        size_t PrimaryOutSize,
+                                        char *FallbackOut,
+                                        size_t FallbackOutSize);
+
 int AppleBcmBtBuildFirmwareNamesForBoard(const char *BoardType,
                                          const char *Stepping,
                                          const char *VendorToken,

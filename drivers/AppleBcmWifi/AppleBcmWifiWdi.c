@@ -1483,10 +1483,13 @@ WdiSynthesizeAssocReqIes(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, uint8_t *Out,
 
             rsnBody[n++] = 0x01u; /* Version 1 (LE) */
             rsnBody[n++] = 0x00u;
-            rsnBody[n++] = 0x00u; /* Group cipher 00-0F-AC-04 (CCMP) */
+            rsnBody[n++] = 0x00u; /* Group cipher 00-0F-AC-02 (TKIP) or -04 (CCMP) */
             rsnBody[n++] = 0x0fu;
             rsnBody[n++] = 0xacu;
-            rsnBody[n++] = 0x04u;
+            rsnBody[n++] =
+                (wdi->ConnectMulticastCipher == (uint32_t)WDI_CIPHER_ALGO_TKIP)
+                    ? 0x02u
+                    : 0x04u;
             rsnBody[n++] = 0x01u; /* Pairwise count 1 */
             rsnBody[n++] = 0x00u;
             rsnBody[n++] = 0x00u; /* Pairwise 00-0F-AC-04 (CCMP) */
@@ -1824,7 +1827,9 @@ WdiCompleteConnectWorker(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         assoc.AssociationResultParameters.UnicastCipherAlgorithm =
             WDI_CIPHER_ALGO_CCMP;
         assoc.AssociationResultParameters.MulticastDataCipherAlgorithm =
-            WDI_CIPHER_ALGO_CCMP;
+            (wdi->ConnectMulticastCipher != 0u)
+                ? (WDI_CIPHER_ALGORITHM)wdi->ConnectMulticastCipher
+                : WDI_CIPHER_ALGO_CCMP;
         /*
          * 802.11w (0.99.0.0, updated 0.150.0.0 for WPA2/WPA3-Enterprise):
          * report BIP-CMAC-128 whenever MFP was actually negotiated -- either
@@ -2220,6 +2225,7 @@ WdiResetPortStateToInit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     wdi->ConnectMfp = (uint8_t)APPLE_BCM_WIFI_MFP_NONE;
     wdi->ConnectMfpFromRsne = (uint8_t)APPLE_BCM_WIFI_MFP_NONE;
     wdi->ConnectAuthAlgo = (uint32_t)WDI_AUTH_ALGO_80211_OPEN;
+    wdi->ConnectMulticastCipher = (uint32_t)WDI_CIPHER_ALGO_NONE;
     wdi->ConnectBssMfpCapable = 0u;
     wdi->ConnectPairwiseKeyInstalled = 0u;
     wdi->ConnectHasPmkid = 0u;
@@ -3266,11 +3272,14 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
         BOOLEAN wantWpa3Ent = FALSE;
         BOOLEAN allowNone = FALSE;
         BOOLEAN allowCcmp = FALSE;
+        BOOLEAN allowMcastCcmp = FALSE;
+        BOOLEAN allowMcastTkip = FALSE;
         BOOLEAN hasApRsn = FALSE;
         struct apple_bcm_wifi_rsn_info apRsn;
         struct apple_bcm_wifi_rsn_info osRsn;
         BOOLEAN hasOsRsn = FALSE;
         uint32_t connectAuthAlgo = (uint32_t)WDI_AUTH_ALGO_80211_OPEN;
+        uint32_t connectMulticastCipher = (uint32_t)WDI_CIPHER_ALGO_NONE;
         const UINT8 *ie = NULL;
         size_t ieLength = 0;
         const UINT8 *reqIeBlob = NULL;
@@ -3337,9 +3346,16 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
                 parsed.ConnectParameters.MulticastCipherAlgorithms.pElements[i];
 
             if (algorithm == WDI_CIPHER_ALGO_NONE ||
-                algorithm == WDI_CIPHER_ALGO_CCMP ||
                 algorithm == WDI_CIPHER_ALGO_BIP)
                 continue;
+            if (algorithm == WDI_CIPHER_ALGO_CCMP) {
+                allowMcastCcmp = TRUE;
+                continue;
+            }
+            if (algorithm == WDI_CIPHER_ALGO_TKIP) {
+                allowMcastTkip = TRUE;
+                continue;
+            }
             CleanupParsedWdiTaskConnect(&parsed);
             WDI_LOG(DPFLTR_WARNING_LEVEL,
                     "connect asks for unsupported multicast cipher 0x%08lx\n",
@@ -3349,6 +3365,10 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
                       APPLE_BCM_WIFI_WDI_SECURITY_NOT_SUPPORTED,
                       STATUS_NOT_SUPPORTED);
             return;
+        }
+        if (parsed.ConnectParameters.MulticastCipherAlgorithms.ElementCount == 0) {
+            allowMcastCcmp = TRUE;
+            allowMcastTkip = TRUE;
         }
 
         /* Extract AP RSN IE & optional PMKID/VendorIE from PreferredBSSEntryList[0]. */
@@ -3495,6 +3515,65 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
             return;
         }
 
+        if (security == APPLE_BCM_WIFI_SECURITY_OPEN) {
+            connectMulticastCipher = (uint32_t)WDI_CIPHER_ALGO_NONE;
+        } else {
+            uint8_t rsnGroupCipher = APPLE_BCM_WIFI_RSN_CIPHER_NONE;
+            BOOLEAN tkipAllowedForAuth =
+                (connectAuthAlgo != (uint32_t)WDI_AUTH_ALGO_WPA3_ENT &&
+                 security !=
+                     APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_SHA256_HOST);
+
+            if (hasApRsn && apRsn.has_group_cipher != 0u)
+                rsnGroupCipher = apRsn.group_cipher;
+            else if (hasOsRsn && osRsn.has_group_cipher != 0u)
+                rsnGroupCipher = osRsn.group_cipher;
+
+            if (rsnGroupCipher == APPLE_BCM_WIFI_RSN_CIPHER_TKIP) {
+                if (!allowMcastTkip || !tkipAllowedForAuth) {
+                    CleanupParsedWdiTaskConnect(&parsed);
+                    WDI_LOG(DPFLTR_WARNING_LEVEL,
+                            "AP advertises TKIP group cipher but caller/auth "
+                            "disallowed TKIP multicast (auth=0x%lx sec=%d)\n",
+                            (ULONG)connectAuthAlgo, (int)security);
+                    WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer,
+                              OutputLength, PortId, TransactionId,
+                              APPLE_BCM_WIFI_WDI_SECURITY_NOT_SUPPORTED,
+                              STATUS_NOT_SUPPORTED);
+                    return;
+                }
+                connectMulticastCipher = (uint32_t)WDI_CIPHER_ALGO_TKIP;
+            } else if (rsnGroupCipher == APPLE_BCM_WIFI_RSN_CIPHER_CCMP) {
+                if (!allowMcastCcmp) {
+                    CleanupParsedWdiTaskConnect(&parsed);
+                    WDI_LOG(DPFLTR_WARNING_LEVEL,
+                            "AP advertises CCMP group cipher but caller "
+                            "disallowed CCMP multicast\n");
+                    WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer,
+                              OutputLength, PortId, TransactionId,
+                              APPLE_BCM_WIFI_WDI_SECURITY_NOT_SUPPORTED,
+                              STATUS_NOT_SUPPORTED);
+                    return;
+                }
+                connectMulticastCipher = (uint32_t)WDI_CIPHER_ALGO_CCMP;
+            } else if (allowMcastCcmp) {
+                connectMulticastCipher = (uint32_t)WDI_CIPHER_ALGO_CCMP;
+            } else if (allowMcastTkip && tkipAllowedForAuth) {
+                connectMulticastCipher = (uint32_t)WDI_CIPHER_ALGO_TKIP;
+            } else {
+                CleanupParsedWdiTaskConnect(&parsed);
+                WDI_LOG(DPFLTR_WARNING_LEVEL,
+                        "connect multicast cipher set unsupported for secured "
+                        "network (auth=0x%lx sec=%d)\n",
+                        (ULONG)connectAuthAlgo, (int)security);
+                WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer,
+                          OutputLength, PortId, TransactionId,
+                          APPLE_BCM_WIFI_WDI_SECURITY_NOT_SUPPORTED,
+                          STATUS_NOT_SUPPORTED);
+                return;
+            }
+        }
+
         {
             struct apple_bcm_wifi_connect_options options;
             struct apple_bcm_wifi_iovar_op fallbackOp;
@@ -3524,6 +3603,10 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
             options.vendor = (uint8_t)APPLE_BCM_WIFI_FW_VENDOR_WCC;
             options.ie = ie;
             options.ie_length = ieLength;
+            options.group_tkip =
+                (connectMulticastCipher == (uint32_t)WDI_CIPHER_ALGO_TKIP)
+                    ? 1u
+                    : 0u;
 
             if (connectAuthAlgo == (uint32_t)WDI_AUTH_ALGO_WPA3_ENT ||
                 (hasApRsn && apRsn.has_rsn_caps != 0u &&
@@ -3640,6 +3723,7 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
                               sizeof(wdi->ConnectBssid));
                 wdi->ConnectSecurity = (uint8_t)security;
                 wdi->ConnectAuthAlgo = connectAuthAlgo;
+                wdi->ConnectMulticastCipher = connectMulticastCipher;
                 wdi->ConnectReqIesLength = localReqIesLen;
                 if (localReqIesLen > 0) {
                     RtlCopyMemory(wdi->ConnectReqIes, localReqIes,
@@ -3765,12 +3849,15 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         const WDI_SET_ADD_CIPHER_KEYS_CONTAINER *entry =
             &parsed.SetCipherKey.pElements[i];
         enum apple_bcm_wifi_key_kind kind;
+        uint8_t tkipKey[APPLE_BCM_WIFI_MAX_KEY_LEN];
+        uint32_t cryptoAlgo = APPLE_BCM_WIFI_CRYPTO_ALGO_AES_CCM;
         const uint8_t *keyData = NULL;
         size_t keyLength = 0;
         const uint8_t *rsc = NULL;
         size_t rscLength = 0;
         uint8_t peer[6];
 
+        RtlZeroMemory(tkipKey, sizeof(tkipKey));
         Context->StartTelemetry.key_last_type =
             (uint32_t)entry->CipherKeyTypeInfo.KeyType;
         Context->StartTelemetry.key_last_algorithm =
@@ -3786,12 +3873,8 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
             break;
 
         /*
-         * CCMP and BIP-CMAC-128 (0.99.0.0). The container can also carry
-         * TKIP/WEP/GCMP blobs and this driver refuses those for the same
-         * reason the connect path does: it has no way to have tested any of
-         * them, TKIP additionally needs a MIC-key swap that is not
-         * implemented, and GCMP-128 has no arm in the reference's add_key
-         * cipher map at all.
+         * CCMP, BIP-CMAC-128, and mixed-mode TKIP group keys (0.151.10.0).
+         * WEP and GCMP remain refused until proven on Apple firmware.
          *
          * The BIP blob is the 802.11w IGTK the host supplicant derives from
          * the 4-way handshake's GTK KDE. brcmfmac programs it as an
@@ -3800,13 +3883,44 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
          * (key->algo = CRYPTO_ALGO_AES_CCM; val = AES_ENABLED) -- at key
          * index 4 or 5 with the group-key conventions (mac_addr NULL means
          * ext_key false: ea zero, BRCMF_PRIMARY_KEY), and the 6-byte IPN
-         * rides the same rxiv fields the GTK's RSC does. WHICH BIP flavor
-         * the index-4/5 key belongs to was already named to firmware by the
-         * connect sequence's "bip" iovar (cfg80211.c:2011-2022).
+         * rides the same rxiv fields the GTK's RSC does.
+         *
+         * Mixed-mode WPA2 APs (CCMP pairwise + TKIP group) deliver a TKIP GTK
+         * via entry->Optional.TKIPInfo_IsPresent (16-byte TKIPKey + 16-byte
+         * STA [TX_MIC|RX_MIC] TKIPMIC), packed directly into Broadcom's 32-byte
+         * [TK|TX_MIC|RX_MIC] wsec_key layout with CRYPTO_ALGO_TKIP.
          */
         if (entry->Optional.CCMPKey_IsPresent) {
             keyData = (const uint8_t *)entry->CCMPKey.pElements;
             keyLength = (size_t)entry->CCMPKey.ElementCount;
+            cryptoAlgo = APPLE_BCM_WIFI_CRYPTO_ALGO_AES_CCM;
+        } else if (entry->Optional.TKIPInfo_IsPresent) {
+            if (entry->CipherKeyTypeInfo.KeyType !=
+                WDI_CIPHER_KEY_TYPE_GROUP_KEY) {
+                WDI_LOG(DPFLTR_WARNING_LEVEL,
+                        "cipher key %lu is a non-group TKIP key (type=%lu); "
+                        "only TKIP group keys are supported\n",
+                        (ULONG)i,
+                        (ULONG)entry->CipherKeyTypeInfo.KeyType);
+                continue;
+            }
+            if (!AppleBcmWifiFormatStaTkipKey(
+                    (const uint8_t *)entry->TKIPInfo.TKIPKey.pElements,
+                    (size_t)entry->TKIPInfo.TKIPKey.ElementCount,
+                    (const uint8_t *)entry->TKIPInfo.TKIPMIC.pElements,
+                    (size_t)entry->TKIPInfo.TKIPMIC.ElementCount,
+                    tkipKey)) {
+                WDI_LOG(DPFLTR_WARNING_LEVEL,
+                        "cipher key %lu has invalid TKIP key/MIC lengths "
+                        "(%lu/%lu); skipped\n",
+                        (ULONG)i,
+                        (ULONG)entry->TKIPInfo.TKIPKey.ElementCount,
+                        (ULONG)entry->TKIPInfo.TKIPMIC.ElementCount);
+                continue;
+            }
+            keyData = tkipKey;
+            keyLength = sizeof(tkipKey);
+            cryptoAlgo = APPLE_BCM_WIFI_CRYPTO_ALGO_TKIP;
         } else if (entry->Optional.BIPKey_IsPresent) {
             if (entry->CipherKeyTypeInfo.KeyType ==
                 WDI_CIPHER_KEY_TYPE_PAIRWISE_KEY) {
@@ -3830,11 +3944,11 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
             }
             keyData = (const uint8_t *)entry->BIPKey.pElements;
             keyLength = (size_t)entry->BIPKey.ElementCount;
+            cryptoAlgo = APPLE_BCM_WIFI_CRYPTO_ALGO_AES_CCM;
         } else {
             WDI_LOG(DPFLTR_WARNING_LEVEL,
-                    "cipher key %lu carries no CCMP or BIP blob; only CCMP "
-                    "data keys and the BIP-CMAC-128 IGTK are programmed by "
-                    "this driver\n", (ULONG)i);
+                    "cipher key %lu carries no CCMP, TKIP, or BIP blob; "
+                    "skipped\n", (ULONG)i);
             continue;
         }
         Context->StartTelemetry.key_last_length = (uint32_t)keyLength;
@@ -3870,8 +3984,9 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                 entry->Optional.CipherKeyID_IsPresent
                     ? (uint32_t)entry->CipherKeyID.CipherKeyID
                     : 0u,
-                keyData, keyLength, APPLE_BCM_WIFI_CRYPTO_ALGO_AES_CCM, kind,
+                keyData, keyLength, cryptoAlgo, kind,
                 peer, rsc, rscLength, &ops[opCount])) {
+            RtlSecureZeroMemory(tkipKey, sizeof(tkipKey));
             CleanupParsedWdiSetAddCipherKeys(&parsed);
             WDI_LOG(DPFLTR_ERROR_LEVEL,
                     "cipher key %lu (kind=%d, %Iu bytes) could not be encoded; "
@@ -3884,6 +3999,7 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                       STATUS_INVALID_PARAMETER);
             return;
         }
+        RtlSecureZeroMemory(tkipKey, sizeof(tkipKey));
         if (kind == APPLE_BCM_WIFI_KEY_PAIRWISE)
             Context->StartTelemetry.key_pairwise_queued++;
         else
@@ -4491,7 +4607,9 @@ WdiPublishCapabilities(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     static DOT11_AUTH_CIPHER_PAIR multicastAlgorithms[] = {
         { DOT11_AUTH_ALGO_80211_OPEN, DOT11_CIPHER_ALGO_NONE },
         { DOT11_AUTH_ALGO_RSNA_PSK, DOT11_CIPHER_ALGO_CCMP },
+        { DOT11_AUTH_ALGO_RSNA_PSK, DOT11_CIPHER_ALGO_TKIP },
         { DOT11_AUTH_ALGO_RSNA, DOT11_CIPHER_ALGO_CCMP },
+        { DOT11_AUTH_ALGO_RSNA, DOT11_CIPHER_ALGO_TKIP },
         { DOT11_AUTH_ALGO_WPA3_ENT, DOT11_CIPHER_ALGO_CCMP },
     };
     /*

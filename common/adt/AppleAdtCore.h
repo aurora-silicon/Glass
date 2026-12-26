@@ -179,8 +179,10 @@ AppleAdtMapBytesForChip(uint32_t chipId)
     case 0x6041u:
     case 0x8132u:
     case 0x8142u:
+    case 0x8152u:
         return APPLE_ADT_MAP_BYTES_LARGE;
     case 0x6050u:
+    case 0x6051u:
         return APPLE_ADT_MAP_BYTES_T6050;
     default:
         return APPLE_ADT_MAP_BYTES_DEFAULT;
@@ -343,6 +345,7 @@ AppleAdtChipIdFromCompatible(const uint8_t *value, uint32_t size)
         { "arm-io,t8122", 0x8122u },
         { "arm-io,t8112", 0x8112u },
         { "arm-io,t8103", 0x8103u },
+        { "arm-io,t6051", 0x6051u },
         { "arm-io,t6050", 0x6050u },
         { "arm-io,t6041", 0x6041u },
         { "arm-io,t6040", 0x6040u },
@@ -2225,6 +2228,217 @@ AppleAdtQuerySioDpAudio(const uint8_t *buf, uint32_t size, APPLE_ADT_SIO_DPAUDIO
 
     out->Valid = 1u;
     return 1;
+}
+
+/* -------------------------------------------------------------------------
+ * Live-ADT MMIO resource discovery for T8152+ ANE (engine, ASCWrap-v8
+ * post-office mailbox, PMGR2 PSD, PMGR0/PMGR sub-bank) with /arm-io/ranges
+ * translation. Zero allocation, fail-closed on malformed properties.
+ * ------------------------------------------------------------------------- */
+
+#define APPLE_ADT_ANE_RES_ENGINE    (1u << 0)
+#define APPLE_ADT_ANE_RES_POSTMBOX  (1u << 1)
+#define APPLE_ADT_ANE_RES_PSD       (1u << 2)
+#define APPLE_ADT_ANE_RES_PMGR0     (1u << 3)
+#define APPLE_ADT_ANE_RES_PMGR_SUB  (1u << 4)
+
+typedef struct _APPLE_ADT_ANE_MMIO_RESOURCES {
+    uint64_t EnginePa;
+    uint64_t EngineSize;
+    uint64_t PostOfficeMboxPa;
+    uint64_t PsdPa;
+    uint64_t Pmgr0Pa;
+    uint64_t PmgrSubPa;
+    uint32_t ValidMask;
+} APPLE_ADT_ANE_MMIO_RESOURCES;
+
+typedef struct _APPLE_ADT_ANE_MMIO_QUERY {
+    APPLE_ADT_ARMIO_RANGE Ranges[APPLE_ADT_MAX_ARMIO_RANGES];
+    uint32_t RangeCount;
+
+    uint64_t EngineBus;
+    uint64_t EngineSize;
+    uint32_t HasEngine;
+
+    uint64_t MboxBankBus;
+    uint64_t MboxBankSize;
+    uint32_t HasMboxBank;
+    uint32_t MboxNum;
+    uint32_t MboxUsingPostOffice;
+    uint32_t MboxUsingAlias;
+    uint32_t MboxPropError;
+
+    uint64_t PmgrBus;
+    uint64_t PmgrSize;
+    uint32_t HasPmgr;
+    uint32_t PmgrIsPmgr2;
+
+    uint64_t PmgrChildBus;
+    uint64_t PmgrChildSize;
+    uint64_t PmgrChildSubBus;
+    uint64_t PmgrChildSubSize;
+    uint32_t HasPmgrChild;
+    uint32_t HasPmgrChildSub;
+} APPLE_ADT_ANE_MMIO_QUERY;
+
+static __inline int
+AppleAdtParseBoolProp(const uint8_t *val, uint32_t size, uint32_t *outVal)
+{
+    if (size == 0u) {
+        *outVal = 1u;
+        return 1;
+    }
+    if (size == 4u) {
+        *outVal = (AppleAdtRd32(val) != 0u) ? 1u : 0u;
+        return 1;
+    }
+    if (size == 1u) {
+        *outVal = (val[0] != 0u) ? 1u : 0u;
+        return 1;
+    }
+    return 0;
+}
+
+static __inline int
+AppleAdtAneMmioCallback(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx)
+{
+    APPLE_ADT_ANE_MMIO_QUERY *q = (APPLE_ADT_ANE_MMIO_QUERY *)userCtx;
+    (void)propRawSize;
+
+    if (depth == 1u && AppleAdtStrEq(path[1], pathLen[1], "arm-io") &&
+        AppleAdtStrEq(propName, 32u, "ranges") && propSize >= 24u) {
+        q->RangeCount = AppleAdtParseArmIoRanges(propVal, propSize,
+                                                q->Ranges, APPLE_ADT_MAX_ARMIO_RANGES);
+        return 1;
+    }
+
+    if (depth != 2u || !AppleAdtStrEq(path[1], pathLen[1], "arm-io"))
+        return 1;
+
+    if (AppleAdtStrEq(path[2], pathLen[2], "ane") ||
+        AppleAdtStrEq(path[2], pathLen[2], "ane0")) {
+        if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u) {
+            q->EngineBus = AppleAdtRd64(propVal + 0u);
+            q->EngineSize = AppleAdtRd64(propVal + 8u);
+            q->HasEngine = (q->EngineSize != 0ULL) ? 1u : 0u;
+            if (propSize >= 48u) {
+                q->MboxBankBus = AppleAdtRd64(propVal + 32u);
+                q->MboxBankSize = AppleAdtRd64(propVal + 40u);
+                q->HasMboxBank = (q->MboxBankSize >= 0x80ULL) ? 1u : 0u;
+            }
+        } else if (AppleAdtStrEq(propName, 32u, "msgbox-mailbox-num")) {
+            if (propSize == 4u)
+                q->MboxNum = AppleAdtRd32(propVal);
+            else
+                q->MboxPropError = 1u;
+        } else if (AppleAdtStrEq(propName, 32u, "msgbox-using-postoffice")) {
+            if (!AppleAdtParseBoolProp(propVal, propSize, &q->MboxUsingPostOffice))
+                q->MboxPropError = 1u;
+        } else if (AppleAdtStrEq(propName, 32u, "msgbox-using-alias")) {
+            if (!AppleAdtParseBoolProp(propVal, propSize, &q->MboxUsingAlias))
+                q->MboxPropError = 1u;
+        }
+    } else if (AppleAdtStrEq(path[2], pathLen[2], "pmgr")) {
+        if (AppleAdtStrEq(propName, 32u, "compatible")) {
+            if (AppleAdtCompatListContains(propVal, propSize, "pmgr2,arch") ||
+                AppleAdtCompatListContains(propVal, propSize, "pmgr2,t8152")) {
+                q->PmgrIsPmgr2 = 1u;
+            }
+        } else if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u) {
+            q->PmgrBus = AppleAdtRd64(propVal + 0u);
+            q->PmgrSize = AppleAdtRd64(propVal + 8u);
+            q->HasPmgr = (q->PmgrSize != 0ULL) ? 1u : 0u;
+        }
+    } else if (AppleAdtStrEq(path[2], pathLen[2], "pmgr-child")) {
+        if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u) {
+            q->PmgrChildBus = AppleAdtRd64(propVal + 0u);
+            q->PmgrChildSize = AppleAdtRd64(propVal + 8u);
+            q->HasPmgrChild = (q->PmgrChildSize != 0ULL) ? 1u : 0u;
+            if (propSize >= 32u) {
+                q->PmgrChildSubBus = AppleAdtRd64(propVal + 16u);
+                q->PmgrChildSubSize = AppleAdtRd64(propVal + 24u);
+                q->HasPmgrChildSub = (q->PmgrChildSubSize != 0ULL) ? 1u : 0u;
+            }
+        }
+    }
+    return 1;
+}
+
+static __inline int
+AppleAdtQueryAneMmioResources(
+    const uint8_t *buf,
+    uint32_t size,
+    APPLE_ADT_ANE_MMIO_RESOURCES *out)
+{
+    APPLE_ADT_ANE_MMIO_QUERY q;
+    uint8_t *p;
+
+    if (!buf || size < 64u || !out)
+        return 0;
+    p = (uint8_t *)out;
+    for (size_t i = 0u; i < sizeof(*out); ++i)
+        p[i] = 0u;
+    p = (uint8_t *)&q;
+    for (size_t i = 0u; i < sizeof(q); ++i)
+        p[i] = 0u;
+
+    if (!AppleAdtWalkProps(buf, size, AppleAdtAneMmioCallback, &q))
+        return 0;
+
+    if (q.HasEngine) {
+        out->EnginePa = AppleAdtTranslateArmIoAddr(q.Ranges, q.RangeCount,
+                                                  q.EngineBus, q.EngineSize);
+        out->EngineSize = q.EngineSize;
+        if (out->EnginePa != 0ULL)
+            out->ValidMask |= APPLE_ADT_ANE_RES_ENGINE;
+    }
+
+    if (q.HasMboxBank && !q.MboxPropError && q.MboxNum < 256u) {
+        uint64_t bankPa = AppleAdtTranslateArmIoAddr(q.Ranges, q.RangeCount,
+                                                    q.MboxBankBus, q.MboxBankSize);
+        uint64_t off = (2ULL * (uint64_t)q.MboxNum + (q.MboxUsingPostOffice ? 0ULL : 1ULL)) * 0x80ULL;
+        if (!q.MboxUsingAlias)
+            off += 0x10000ULL;
+        if (bankPa != 0ULL && off <= q.MboxBankSize && q.MboxBankSize - off >= 0x80ULL &&
+            bankPa <= UINT64_MAX - off) {
+            out->PostOfficeMboxPa = bankPa + off;
+            out->ValidMask |= APPLE_ADT_ANE_RES_POSTMBOX;
+        }
+    }
+
+    if (q.HasPmgr && q.PmgrIsPmgr2) {
+        out->PsdPa = AppleAdtTranslateArmIoAddr(q.Ranges, q.RangeCount,
+                                               q.PmgrBus, q.PmgrSize);
+        if (out->PsdPa != 0ULL)
+            out->ValidMask |= APPLE_ADT_ANE_RES_PSD;
+    }
+
+    if (q.HasPmgrChild) {
+        out->Pmgr0Pa = AppleAdtTranslateArmIoAddr(q.Ranges, q.RangeCount,
+                                                 q.PmgrChildBus, q.PmgrChildSize);
+        if (out->Pmgr0Pa != 0ULL) {
+            out->ValidMask |= APPLE_ADT_ANE_RES_PMGR0;
+            if (q.PmgrChildSize >= 0x10000ULL && out->Pmgr0Pa <= UINT64_MAX - 0xC000ULL) {
+                out->PmgrSubPa = out->Pmgr0Pa + 0xC000ULL;
+                out->ValidMask |= APPLE_ADT_ANE_RES_PMGR_SUB;
+            } else if (q.HasPmgrChildSub) {
+                out->PmgrSubPa = AppleAdtTranslateArmIoAddr(q.Ranges, q.RangeCount,
+                                                           q.PmgrChildSubBus, q.PmgrChildSubSize);
+                if (out->PmgrSubPa != 0ULL)
+                    out->ValidMask |= APPLE_ADT_ANE_RES_PMGR_SUB;
+            }
+        }
+    }
+
+    return (out->ValidMask != 0u) ? 1 : 0;
 }
 
 #endif /* APPLE_ADT_CORE_H_ */

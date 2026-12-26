@@ -4509,6 +4509,17 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 AllocationShadowGpuAuthCopyInSkips;
     volatile LONG64 AllocationShadowGpuAuthPublishes;
     KSPIN_LOCK DisplayVsyncTimerLock;
+    /* Per-source shadow copy-in & direct WB clean telemetry
+     * (appended at tail; all earlier crash-forensics offsets frozen). */
+    volatile LONG ShadowCopyLastPid;
+    volatile LONG64 ShadowCopyWbPages;
+    volatile LONG64 ShadowCopyWcPages;
+    volatile LONG64 ShadowCopyWbFlushes;
+    volatile LONG64 ShadowCopyWcFlushes;
+    volatile LONG64 ShadowCopyVdmPages;
+    volatile LONG64 ShadowCopyReadRangePages;
+    volatile LONG64 DirectWbCleanCalls;
+    volatile LONG64 DirectWbCleanPages;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* AgxwLoadTunables runs with a provisional G14 identity. Resolve auto
@@ -4995,6 +5006,8 @@ _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, TopoBlankTimer) ==
                "AGXW_ADAPTER TopoBlank append offset");
 _Static_assert((FIELD_OFFSET(AGXW_ADAPTER, SubmitSyncTotalUs) & 7u) == 0u,
                "AGXW_ADAPTER shadow copy 64-bit interlocked alignment");
+_Static_assert((FIELD_OFFSET(AGXW_ADAPTER, ShadowCopyWbPages) & 7u) == 0u,
+               "AGXW_ADAPTER shadow copy breakdown 64-bit interlocked alignment");
 _Static_assert((FIELD_OFFSET(AGXW_ADAPTER, DeviceCreateLastFailTime) & 7u) == 0u,
                "AGXW_ADAPTER G15H 64-bit interlocked alignment");
 /* ARM64 64-bit interlocked operations need natural alignment. */
@@ -5102,6 +5115,14 @@ typedef struct _AGXW_DEVICE {
     uint32_t DirectReadRangeCacheVictim;
     struct agxw_direct_range_cache_slot DirectReadRangeCache[AGXW_DIRECT_RANGE_CACHE_SETS]
                                                             [AGXW_DIRECT_RANGE_CACHE_WAYS];
+    uint32_t DirectScanoutRangeCacheVictim;
+    struct {
+        uint32_t Epoch;
+        BOOLEAN Writable;
+        uint64_t StartVa;
+        uint64_t EndVa;
+        struct _AGXW_ALLOCATION *Allocation;
+    } DirectScanoutRangeCache[8];
 } AGXW_DEVICE, *PAGXW_DEVICE;
 
 #define AGXW_PROCESS_MAGIC 0x50585847u /* 'GXXP' */
@@ -5830,6 +5851,18 @@ VOID AgxwG17RenderDrainRetiredUmaSlabsLocked(PAGXW_ADAPTER Adapter,
                                              BOOLEAN FlushTlbFirst);
 VOID AgxwG17RenderDrainRetiredUmaSlabsBatchedLocked(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderHasLiveShadowSlabs(PAGXW_ADAPTER Adapter);
+PVOID AgxwG17RenderPrewarmUmaChunksUnlocked(PAGXW_ADAPTER Adapter,
+                                            ULONG NeededSlabs);
+VOID AgxwG17RenderCommitPrewarmedUmaChunksLocked(PAGXW_ADAPTER Adapter,
+                                                 PVOID ChunkList);
+VOID AgxwG17RenderFreePrewarmedUmaChunksUnlocked(PVOID ChunkList);
+VOID AgxwG17RenderSetUmaPrewarmAllowLocked(PAGXW_ADAPTER Adapter,
+                                           BOOLEAN Allow);
+BOOLEAN AgxwG17RenderRequestUmaPrewarmLocked(PAGXW_ADAPTER Adapter,
+                                             ULONG NeededSlabs);
+BOOLEAN AgxwG17RenderHasUmaPrewarmRequestLocked(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwG17RenderTakeUmaPrewarmRequestLocked(PAGXW_ADAPTER Adapter,
+                                                 ULONG *NeededSlabsOut);
 /* Security fix 1 (FAILURE-MODEL.md F1). Paging path, DeviceLock held:
  * re-assert driver mappings after VidMm changed a non-leaf table of Process,
  * and journal VidMm leaf writes that were kept out of the driver range. */

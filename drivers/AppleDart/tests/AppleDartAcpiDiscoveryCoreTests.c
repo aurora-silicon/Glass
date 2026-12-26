@@ -379,6 +379,78 @@ static void test_plan(void)
                                         TEST_RESERVATION_SIZE) ==
               NTASI_DART_ACPI_ERR_ARGUMENT,
           "null plan rejected");
+
+    /*
+     * Wildcard mode (expected_dart_base == 0): cross-Mac unification for M1/M2/
+     * M3/M4 machines whose PCIe DART aperture is not J414s's 0x594000000.
+     * Must enforce >= 4 GiB floor, 16-KiB alignment, non-overflow, exact
+     * dart_length (0x4000), and disjointness from the carveout.
+     */
+    plan.dart_base = UINT64_C(0x694000000);
+    plan.dart_length = TEST_DART_LENGTH;
+    plan.reservation_base = TEST_RESERVATION_BASE;
+    plan.reservation_size = TEST_RESERVATION_SIZE;
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_OK,
+          "wildcard accepts a valid non-J414s 16-KiB-aligned >=4GiB DART base");
+
+    /* Original J414s aperture also validates under wildcard. */
+    plan.dart_base = TEST_DART_BASE;
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_OK,
+          "wildcard accepts J414s DART base");
+
+    /* Zero base is still rejected as ZERO. */
+    plan.dart_base = 0u;
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_ERR_DART_BASE_ZERO,
+          "wildcard rejects zero DRTB");
+
+    /* Truncated 32-bit DRTB (< 4 GiB) is rejected as TRUNCATED even though it
+     * is 16-KiB aligned. */
+    plan.dart_base = TEST_DART_BASE & 0xffffffffu;
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_ERR_DART_BASE_TRUNCATED,
+          "wildcard rejects 32-bit-truncated DRTB below 4 GiB");
+
+    /* Misaligned (4-KiB) DART base rejected. */
+    plan.dart_base = UINT64_C(0x694001000);
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_ERR_DART_BASE_ALIGN,
+          "wildcard rejects 4-KiB-aligned DRTB");
+
+    /* Overflow on dart_base + dart_length rejected. */
+    plan.dart_base = UINT64_MAX - 0x3fffu;
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_ERR_DART_BASE_OVERFLOW,
+          "wildcard rejects DRTB + DRTL 64-bit wrap");
+
+    /* Wrong dart_length rejected. */
+    plan.dart_base = UINT64_C(0x694000000);
+    plan.dart_length = 0x8000u;
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_ERR_DART_LENGTH,
+          "wildcard enforces exact dart_length == 0x4000");
+    plan.dart_length = TEST_DART_LENGTH;
+
+    /* Overlap between arbitrary wildcard DART aperture and carveout rejected. */
+    plan.reservation_base = UINT64_C(0x694000000);
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_ERR_RESERVATION_OVERLAPS_DART,
+          "wildcard rejects carveout overlapping DART aperture");
+    plan.reservation_base = UINT64_C(0x693ff4000);
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_ERR_RESERVATION_OVERLAPS_DART,
+          "wildcard rejects carveout tail overlapping DART aperture");
 }
 
 static void test_crs_cross_check(void)
@@ -425,6 +497,9 @@ static void test_status_text(void)
         NTASI_DART_ACPI_ERR_HIGH_HALF_MISMATCH,
         NTASI_DART_ACPI_ERR_DART_BASE_ZERO,
         NTASI_DART_ACPI_ERR_DART_BASE_MISMATCH,
+        NTASI_DART_ACPI_ERR_DART_BASE_ALIGN,
+        NTASI_DART_ACPI_ERR_DART_BASE_TRUNCATED,
+        NTASI_DART_ACPI_ERR_DART_BASE_OVERFLOW,
         NTASI_DART_ACPI_ERR_DART_LENGTH,
         NTASI_DART_ACPI_ERR_RESERVATION_ZERO,
         NTASI_DART_ACPI_ERR_RESERVATION_SIZE,

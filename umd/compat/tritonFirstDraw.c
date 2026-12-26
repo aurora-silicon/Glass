@@ -16,15 +16,143 @@
 #include "tritonFdGate.h"
 #include "tritonFirstDraw.h"
 
-static const WCHAR *const g_fd_device_keys[] = {
-    L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA6030\\0",
-    L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA6031\\0",
-    L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA8171\\0",
-    L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\NTAS0024\\0",
-};
-#define FD_CLASS_ROOT L"SYSTEM\\CurrentControlSet\\Control\\Class\\"
+#define FD_DISPLAY_CLASS_PATH \
+    L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}"
 #define FD_ENV "HONEYKRISP_RT_DEVICE"
 #define FD_LINE_CAP 2000
+
+static int
+tritonFdWstrContainsCi(const WCHAR *haystack, const WCHAR *needle)
+{
+    size_t nlen;
+
+    if (haystack == NULL || needle == NULL || needle[0] == L'\0')
+        return 0;
+    nlen = wcslen(needle);
+    for (; *haystack != L'\0'; ++haystack) {
+        size_t i = 0;
+        while (i < nlen && haystack[i] != L'\0') {
+            WCHAR a = haystack[i];
+            WCHAR b = needle[i];
+            if (a >= L'A' && a <= L'Z') a = (WCHAR)(a + (L'a' - L'A'));
+            if (b >= L'A' && b <= L'Z') b = (WCHAR)(b + (L'a' - L'A'));
+            if (a != b)
+                break;
+            ++i;
+        }
+        if (i == nlen)
+            return 1;
+    }
+    return 0;
+}
+
+static int
+tritonFdKeyHasAnySwitch(HKEY sub)
+{
+    static const WCHAR *const kSwitches[] = {
+        L"AgxwFirstDrawUmd",
+        L"AgxwFirstDrawAll",
+        L"AgxwFirstDrawTest",
+    };
+    size_t i;
+
+    for (i = 0; i < ARRAYSIZE(kSwitches); ++i) {
+        DWORD val = 0u, type = REG_NONE, sz = sizeof(val);
+        if (RegGetValueW(sub, NULL, kSwitches[i], RRF_RT_REG_DWORD, &type,
+                         &val, &sz) == ERROR_SUCCESS &&
+            type == REG_DWORD && sz == sizeof(val) && val != 0u) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Open the active Aurora display adapter software key dynamically across all
+ * unified M1-M6 ACPI HIDs (ACPI\AURA*, ACPI\NTAS0024) and Root\AppleAgxWddm.
+ * Priority: (1) Aurora device key with a non-zero AgxwFirstDraw* switch,
+ * (2) first Aurora device key, (3) any display class key with a switch. */
+static LONG
+tritonFdOpenDriverKey(HKEY *outKey)
+{
+    HKEY cls = NULL;
+    HKEY auroraFallback = NULL;
+    HKEY switchFallback = NULL;
+    DWORD idx;
+    LONG status;
+
+    *outKey = NULL;
+    status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, FD_DISPLAY_CLASS_PATH, 0,
+                           KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE, &cls);
+    if (status != ERROR_SUCCESS)
+        return status;
+
+    for (idx = 0; idx < 64u; ++idx) {
+        WCHAR subname[32];
+        DWORD sublen = (DWORD)ARRAYSIZE(subname);
+        HKEY sub = NULL;
+        WCHAR matchId[128];
+        DWORD msz = sizeof(matchId);
+        int isAurora = 0;
+        int hasSwitch;
+
+        if (RegEnumKeyExW(cls, idx, subname, &sublen, NULL, NULL, NULL,
+                          NULL) != ERROR_SUCCESS) {
+            break;
+        }
+        if (sublen != 4u || subname[0] < L'0' || subname[0] > L'9' ||
+            subname[1] < L'0' || subname[1] > L'9' ||
+            subname[2] < L'0' || subname[2] > L'9' ||
+            subname[3] < L'0' || subname[3] > L'9') {
+            continue;
+        }
+        if (RegOpenKeyExW(cls, subname, 0, KEY_QUERY_VALUE, &sub) !=
+            ERROR_SUCCESS) {
+            continue;
+        }
+
+        memset(matchId, 0, sizeof(matchId));
+        if (RegGetValueW(sub, NULL, L"MatchingDeviceId", RRF_RT_REG_SZ, NULL,
+                         matchId, &msz) == ERROR_SUCCESS &&
+            (tritonFdWstrContainsCi(matchId, L"acpi\\aura") ||
+             tritonFdWstrContainsCi(matchId, L"acpi\\ntas0024") ||
+             tritonFdWstrContainsCi(matchId, L"root\\appleagxwddm"))) {
+            isAurora = 1;
+        }
+        hasSwitch = tritonFdKeyHasAnySwitch(sub);
+
+        if (isAurora && hasSwitch) {
+            if (auroraFallback != NULL)
+                RegCloseKey(auroraFallback);
+            if (switchFallback != NULL)
+                RegCloseKey(switchFallback);
+            RegCloseKey(cls);
+            *outKey = sub;
+            return ERROR_SUCCESS;
+        }
+        if (isAurora && auroraFallback == NULL) {
+            auroraFallback = sub;
+            continue;
+        }
+        if (hasSwitch && switchFallback == NULL) {
+            switchFallback = sub;
+            continue;
+        }
+        RegCloseKey(sub);
+    }
+
+    RegCloseKey(cls);
+    if (auroraFallback != NULL) {
+        if (switchFallback != NULL)
+            RegCloseKey(switchFallback);
+        *outKey = auroraFallback;
+        return ERROR_SUCCESS;
+    }
+    if (switchFallback != NULL) {
+        *outKey = switchFallback;
+        return ERROR_SUCCESS;
+    }
+    return ERROR_FILE_NOT_FOUND;
+}
 
 _Static_assert(TRITON_FD_MAGIC == AGXW_AGREE_SWITCH_ON,
                "the DLL's switch value is the agreement's");
@@ -60,45 +188,19 @@ tritonFdReadSwitch(HKEY key, const WCHAR *name, LONG *status, DWORD *raw)
     return tritonFdDwordRead(*status, type, size, value);
 }
 
-/* Read-only, local registry: the device's Driver value names its driver
- * (software) key under Control\Class. Run once per process, from
- * CreateDevice or a log call, never from DllMain. */
+/* Read-only, local registry: find the active Aurora display adapter software
+ * key under Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}. Run once
+ * per process, from CreateDevice or a log call, never from DllMain. */
 static BOOL CALLBACK
 tritonFdReadKey(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
-    WCHAR driver[64], path[128];
     DWORD size;
-    HKEY key;
-    LONG status = ERROR_FILE_NOT_FOUND;
-    size_t i;
+    HKEY key = NULL;
+    LONG status;
 
     (void)once; (void)param; (void)ctx;
-    g_fd_step = "open Enum\\ACPI device key";
-    for (i = 0; i < ARRAYSIZE(g_fd_device_keys); ++i) {
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, g_fd_device_keys[i], 0,
-                          KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
-            g_fd_step = "read Driver";
-            size = sizeof(driver);
-            status = RegGetValueW(key, NULL, L"Driver", RRF_RT_REG_SZ, NULL,
-                                  driver, &size);
-            RegCloseKey(key);
-            if (status == ERROR_SUCCESS)
-                break;
-        }
-    }
-    if (status == ERROR_SUCCESS &&
-        (driver[0] != L'{' || wcschr(driver, L'\\') == NULL ||
-         wcslen(FD_CLASS_ROOT) + wcslen(driver) >= ARRAYSIZE(path))) {
-        g_fd_step = "Driver value shape";
-        status = ERROR_BAD_FORMAT;
-    }
-    if (status == ERROR_SUCCESS) {
-        wcscpy(path, FD_CLASS_ROOT);
-        wcscat(path, driver);
-        g_fd_step = "open driver key";
-        status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_QUERY_VALUE,
-                               &key);
-    }
+    g_fd_step = "open display class driver key";
+    status = tritonFdOpenDriverKey(&key);
     if (status == ERROR_SUCCESS) {
         size = sizeof(g_fd_log);
         if (RegGetValueW(key, NULL, L"AgxwFirstDrawLog", RRF_RT_REG_SZ, NULL,

@@ -417,25 +417,26 @@ uint32_t mesa_j804_handoff_default_xart_guard(uint32_t flags)
     return ((flags & MESA_J804_FLAG_COLD_BOOT) != 0U) ? 0U : 1U;
 }
 
-void mesa_j804_format_board_tag(uint32_t board_tag, char out_name[5])
+int mesa_j804_format_board_tag(uint32_t board_tag, char out_name[5])
 {
     size_t i;
 
-    out_name[0] = 'j';
-    out_name[1] = '8';
-    out_name[2] = '0';
-    out_name[3] = '4';
-    out_name[4] = '\0';
+    if (out_name == NULL)
+        return MESA_BIO_EINVAL;
+
+    out_name[0] = '\0';
     if (board_tag == 0U)
-        return;
+        return MESA_BIO_EINVAL;
     for (i = 0U; i < 4U; i++) {
         unsigned char c = (unsigned char)((board_tag >> (8U * i)) & 0xFFU);
         if (!((c >= (unsigned char)'a' && c <= (unsigned char)'z') ||
               (c >= (unsigned char)'0' && c <= (unsigned char)'9')))
-            return;
+            return MESA_BIO_EINVAL;
     }
     for (i = 0U; i < 4U; i++)
         out_name[i] = (char)((board_tag >> (8U * i)) & 0xFFU);
+    out_name[4] = '\0';
+    return MESA_BIO_OK;
 }
 
 int mesa_j804_format_fw_filename(uint32_t board_tag, const char *kind,
@@ -456,7 +457,8 @@ int mesa_j804_format_fw_filename(uint32_t board_tag, const char *kind,
     if (out_cap < need)
         return MESA_BIO_ENOSPC;
 
-    mesa_j804_format_board_tag(board_tag, board);
+    if (mesa_j804_format_board_tag(board_tag, board) != MESA_BIO_OK)
+        return MESA_BIO_EINVAL;
     memcpy(out, kind, klen);
     out[klen] = '-';
     memcpy(out + klen + 1U, board, 4U);

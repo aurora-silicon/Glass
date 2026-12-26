@@ -773,53 +773,8 @@ AveF64(_In_ uint64_t Num, _In_ uint64_t Den)
 
 /* --------------------------------------------------------- Live EL2 ADT Parser */
 
-#define AVE_J804_MEDIA_CAPS_CALL 0x4A384D4544434150ULL /* "J8MEDCAP" */
-#define AVE_J804_MEDIA_CAPS_ACK  0x4A384D45444F4BULL   /* "J8MEDOK\0" */
-#define AVE_J804_MEDIA_CAP_AVE   (1ULL << 6)
-#define AVE_J804_HANDOFF_PA      0xF7003C000ULL
-#define AVE_J804_HANDOFF_SIZE    0x4000u
-#define AVE_J804_HANDOFF_MAGIC   0x4556384Au /* "J8VE" */
 #define AVE_J804_TLBI_CALL       0x415645544C420001ULL /* "AVETLB\0\1" */
 #define AVE_J804_TLBI_ACK        0x415645544C424F4BULL /* "AVETLBOK" */
-
-#pragma pack(push, 1)
-typedef struct _AVE_J804_HANDOFF {
-    uint32_t Magic;
-    uint32_t Version;
-    uint32_t ChipId;
-    uint32_t Flags;
-    uint64_t TextPhys;
-    uint64_t TextIova;
-    uint32_t TextSize;
-    uint32_t TextCrc32;
-    uint64_t DataPhys;
-    uint64_t DataIova;
-    uint32_t DataSize;
-    uint32_t Reserved0;
-    uint64_t PsdPa;
-    uint64_t DartPa;
-    uint64_t MboxPa;
-    uint64_t CoprocPa;
-    uint32_t CoprocSize;
-    uint32_t Reserved1;
-    uint64_t CodecPa;
-    uint64_t TlbiHvcCall;
-} AVE_J804_HANDOFF;
-#pragma pack(pop)
-
-static BOOLEAN
-AveQueryJ804MediaCap(VOID)
-{
-#if defined(_M_ARM64) && defined(__clang__)
-    register ULONGLONG x0 __asm__("x0") = AVE_J804_MEDIA_CAPS_CALL;
-    register ULONGLONG x1 __asm__("x1") = 0ULL;
-    __asm__ __volatile__("hvc #0" : "+r"(x0), "+r"(x1) : : "x2", "x3", "memory");
-    return (x0 == AVE_J804_MEDIA_CAPS_ACK && (x1 & AVE_J804_MEDIA_CAP_AVE) != 0ULL)
-               ? TRUE : FALSE;
-#else
-    return FALSE;
-#endif
-}
 
 static void
 AveInvokeGen3TlbiHvc(_In_ uint32_t Sid)
@@ -835,32 +790,22 @@ AveInvokeGen3TlbiHvc(_In_ uint32_t Sid)
 #endif
 }
 
-static BOOLEAN
-AveReadJ804Handoff(_Out_ AVE_J804_HANDOFF *Out)
+static uint64_t
+AveAuraEl2AdtPa(VOID)
 {
-    RtlZeroMemory(Out, sizeof(*Out));
-    PHYSICAL_ADDRESS pa;
-    pa.QuadPart = (LONGLONG)AVE_J804_HANDOFF_PA;
-    PVOID va = MmMapIoSpaceEx(pa, AVE_J804_HANDOFF_SIZE, PAGE_READONLY);
-    if (!va)
-        return FALSE;
-    RtlCopyMemory(Out, va, sizeof(*Out));
-    MmUnmapIoSpace(va, AVE_J804_HANDOFF_SIZE);
-    return (Out->Magic == AVE_J804_HANDOFF_MAGIC && Out->Version >= 1u &&
-            Out->TextPhys != 0ULL && Out->TextSize != 0u &&
-            Out->DataPhys != 0ULL && Out->DataSize != 0u)
-               ? TRUE : FALSE;
+#if defined(_M_ARM64)
+    return AppleAdtAuraEl2PaFromMmfr0((uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0)));
+#else
+    return APPLE_ADT_AURA_EL2_PA_42BIT;
+#endif
 }
 
 static uint32_t
 AveDetectSocFromAdt(VOID)
 {
-    if (AveQueryJ804MediaCap())
-        return 0x8152u;
-
     PHYSICAL_ADDRESS pa;
-    pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
-    const uint8_t *adt = (const uint8_t *)MmMapIoSpace(pa, APPLE_ADT_PROBE_BYTES, MmCached);
+    pa.QuadPart = (LONGLONG)AveAuraEl2AdtPa();
+    const uint8_t *adt = (const uint8_t *)MmMapIoSpaceEx(pa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
     if (!adt)
         return 0u;
 
@@ -868,7 +813,7 @@ AveDetectSocFromAdt(VOID)
     MmUnmapIoSpace((PVOID)adt, APPLE_ADT_PROBE_BYTES);
     if (soc == 0x6034u)
         soc = 0x6031u;
-    if (soc != 0x6030u && soc != 0x6031u && soc != 0x8142u)
+    if (soc != 0x6030u && soc != 0x6031u && soc != 0x8142u && soc != 0x8152u)
         return 0u;
     return soc;
 }
@@ -881,8 +826,8 @@ AveLookupAdtSegments(_In_ uint32_t SocId,
     RtlZeroMemory(OutInfo, sizeof(*OutInfo));
     uint32_t mapBytes = AppleAdtMapBytesForChip(SocId);
     PHYSICAL_ADDRESS pa;
-    pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
-    const uint8_t *adt = (const uint8_t *)MmMapIoSpace(pa, mapBytes, MmCached);
+    pa.QuadPart = (LONGLONG)AveAuraEl2AdtPa();
+    const uint8_t *adt = (const uint8_t *)MmMapIoSpaceEx(pa, mapBytes, PAGE_READONLY);
     if (!adt)
         return FALSE;
 
@@ -4234,43 +4179,33 @@ static NTSTATUS
 AveSnapshotPreloadedFw(_Inout_ AVE_DEVICE_STATE *Dev)
 {
     PHYSICAL_ADDRESS pa;
-    BOOLEAN crcFromHandoff = FALSE;
+    AVE_ADT_SEG_INFO seg;
 
-    if (Dev->Prof->SocId == 0x8152u) {
-        AVE_J804_HANDOFF ho;
-        if (!AveReadJ804Handoff(&ho))
-            return STATUS_DEVICE_DOES_NOT_EXIST;
-        Dev->TextPhys = ho.TextPhys;
-        Dev->TextSize = ho.TextSize;
-        Dev->DataPhys = ho.DataPhys;
-        Dev->DataSize = ho.DataSize;
-        Dev->TextCrc32 = ho.TextCrc32;
-        crcFromHandoff = TRUE;
+    if (AveLookupAdtSegments(Dev->Prof->SocId, Dev->Prof->AdtNodeName, &seg)) {
+        Dev->TextPhys = seg.TextPhys;
+        Dev->TextSize = seg.TextSize;
+        Dev->DataPhys = seg.DataPhys;
+        Dev->DataSize = seg.DataSize;
+    } else if (Dev->Prof->FallbackTextPhys != 0ULL && Dev->Prof->FallbackTextSize != 0u) {
+        Dev->TextPhys = Dev->Prof->FallbackTextPhys;
+        Dev->TextSize = Dev->Prof->FallbackTextSize;
+        Dev->DataPhys = Dev->Prof->FallbackDataPhys;
+        Dev->DataSize = Dev->Prof->FallbackDataSize;
     } else {
-        AVE_ADT_SEG_INFO seg;
-        if (AveLookupAdtSegments(Dev->Prof->SocId, Dev->Prof->AdtNodeName, &seg)) {
-            Dev->TextPhys = seg.TextPhys;
-            Dev->TextSize = seg.TextSize;
-            Dev->DataPhys = seg.DataPhys;
-            Dev->DataSize = seg.DataSize;
-        } else if (Dev->Prof->FallbackTextPhys != 0ULL && Dev->Prof->FallbackTextSize != 0u) {
-            Dev->TextPhys = Dev->Prof->FallbackTextPhys;
-            Dev->TextSize = Dev->Prof->FallbackTextSize;
-            Dev->DataPhys = Dev->Prof->FallbackDataPhys;
-            Dev->DataSize = Dev->Prof->FallbackDataSize;
-        } else {
-            return STATUS_DEVICE_DOES_NOT_EXIST;
-        }
+        return STATUS_DEVICE_DOES_NOT_EXIST;
     }
 
-    if (!crcFromHandoff) {
-        /* Compute __TEXT CRC32 (and check known 26B123 vs 9003.78.0 builds) */
+    if (Dev->Prof->SocId != 0x8152u) {
+        /* Compute __TEXT CRC32 (and check known 26B123 vs 9003.78.0 builds).
+         * On T8152, __TEXT is Stage-2 denied (DART-only RO) and uses 26B123. */
         pa.QuadPart = (LONGLONG)Dev->TextPhys;
-        PVOID tva = MmMapIoSpace(pa, Dev->TextSize, MmCached);
+        PVOID tva = MmMapIoSpaceEx(pa, Dev->TextSize, PAGE_READONLY);
         if (!tva)
             return STATUS_INSUFFICIENT_RESOURCES;
         Dev->TextCrc32 = AveCrc32((const uint8_t *)tva, Dev->TextSize);
         MmUnmapIoSpace(tva, Dev->TextSize);
+    } else {
+        Dev->TextCrc32 = 0u;
     }
 
     if (Dev->TextCrc32 == AVE_FW_TEXT_CRC_T6031_26B123 ||
