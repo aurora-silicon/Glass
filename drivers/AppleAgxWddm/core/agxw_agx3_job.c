@@ -4256,6 +4256,10 @@ _Static_assert(AGXW_G17_COMPUTE_GRAPH >= JOB_LIST + JOB_LIST_BYTES &&
                    AGXW_G17_COMPUTE_DESC_LOW >= JOB_LOW + JOB_BYTES &&
                    AGXW_G17_COMPUTE_DESC_RING_LOW + AGXW_G17_COMPUTE_DESC_RING_BYTES <= ENTRY_LOW,
                "queue-12 objects clear of the render job's (F50)");
+_Static_assert(AGXW_G17_COMPUTE_USAGE >=
+                       AGXW_G17_COMPUTE_SIGNALS + AGXW_G17_COMPUTE_SIGNALS_OBJECT_BYTES &&
+                   AGXW_G17_COMPUTE_USAGE + PAGE <= AGXW_G17_COMPUTE_DESC_RING,
+               "the usage page's firmware view is clear of the queue-12 objects");
 
 static struct agxw_g17_job_memory *compute_memory(struct agxw_g17_job *j, unsigned i)
 {
@@ -4809,7 +4813,17 @@ static int compute_allocate(struct agxw_g17_job *j)
 static int compute_map(struct agxw_g17_job *j)
 {
     struct agxw_kernel_uat_mapper *kernel = &j->boot->mapper;
+    /* The page the GPU records private-memory use in (register 0x14070). The
+     * firmware reads the record, so it needs its own view of the same page. */
+    const uint64_t usage_off =
+        agxw_g17_compute_operand_bytes(job_num_clusters(j), job_cores_per_cluster(j)) + PAGE;
+    struct agxw_g17_job_memory usage = j->compute.memory;
     int status;
+    if (usage_off + PAGE > j->compute.bytes)
+        return fail(j, AGXW_G17_JOB_ERR_ARGUMENT, usage_off);
+    usage.physical += usage_off;
+    usage.cpu = (uint8_t *)usage.cpu + usage_off;
+    usage.bytes = PAGE;
     j->compute_owner = 1; /* from the first leaf on: one owner per boot */
     if ((status = map_kernel(j, AGXW_G17_COMPUTE_DESC, &j->compute_descriptor, &prot_fw_shared_rw)) != 0 ||
         (status = map_kernel(j, AGXW_G17_COMPUTE_DESC_LOW, &j->compute_descriptor, &prot_lower_rw)) != 0 ||
@@ -4826,7 +4840,10 @@ static int compute_map(struct agxw_g17_job *j)
                                AGXW_G17_COMPUTE_ENTRY_OBJECT_BYTES)) != 0 ||
         (status = map_kernel(j, AGXW_G17_COMPUTE_SIGNALS, &j->compute_signals, &prot_fw_shared_rw)) != 0 ||
         (status = map_kernel(j, AGXW_G17_COMPUTE_GRAPH, &j->compute_graph, &prot_fw_shared_rw)) != 0 ||
-        (status = map_kernel(j, AGXW_G17_COMPUTE_LIST, &j->compute_list, &prot_fw_shared_rw)) != 0)
+        (status = map_kernel(j, AGXW_G17_COMPUTE_LIST, &j->compute_list, &prot_fw_shared_rw)) != 0 ||
+        (status = map_kernel(j, AGXW_G17_COMPUTE_USAGE, &usage, &prot_fw_shared_rw)) != 0 ||
+        (status = same_backing(j, kernel, AGXW_G17_COMPUTE_USAGE, j->vm,
+                               j->compute.va + usage_off, PAGE)) != 0)
         return status;
     agxw_g17_boot_invalidate(j->boot);
     barrier(j);

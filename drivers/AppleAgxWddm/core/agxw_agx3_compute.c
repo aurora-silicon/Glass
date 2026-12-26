@@ -62,7 +62,6 @@ _Static_assert(AGXW_G17_COMPUTE_CONFIG + 0x200u +
 #define DESC_RING_LOW AGXW_G17_COMPUTE_DESC_RING_LOW
 #define DESC_SLOT_BYTES AGXW_G17_COMPUTE_DESC_SLOT_BYTES
 #define SCHEDULER AGXW_G17_COMPUTE_SCHEDULER
-#define ZERO AGXW_G17_COMPUTE_ZERO
 #define SIGNALS AGXW_G17_COMPUTE_SIGNALS
 #define POINTER_COUNT AGXW_G17_GRAPHICS_POINTER_COUNT
 
@@ -749,7 +748,7 @@ int agxw_g17_encode_compute_descriptor(const struct agxw_g17_compute_descriptor 
     put64(raw, 0xf8c, p->timestamps[0]);
     put64(raw, 0xf94, p->timestamps[1]);
     put64(raw, tail_off + 0x00u, p->shared_control);
-    put64(raw, tail_off + 0x19u, p->zero_page);
+    put64(raw, tail_off + 0x19u, p->usage);
     for (size_t i = 0; i < 4u; i++)
         put16(raw, 0x18u + i * 2u, counts[i]);
     for (size_t i = 0; i < reg_count; i++)
@@ -908,7 +907,7 @@ static int compute_encode_descriptor_slot_impl(uint8_t *descriptor, uint8_t *des
     }
     d.shared_control = owner->usc_control;
     d.shared_control_enabled = 1u;
-    d.zero_page = ZERO;
+    d.usage = AGXW_G17_COMPUTE_USAGE;
     d.completion_identity = 1u;
     d.descriptor_work_ordinal = 0u;
     if (single_cluster)

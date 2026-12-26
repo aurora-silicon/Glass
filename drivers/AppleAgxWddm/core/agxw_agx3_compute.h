@@ -228,7 +228,7 @@ struct agxw_g17_compute_descriptor
     uint64_t shared_control;
     uint8_t shared_control_enabled;
     uint8_t event_metadata[16];
-    uint64_t zero_page;
+    uint64_t usage; /* firmware address of the private-memory usage record */
     uint64_t completion_identity;
     uint32_t descriptor_work_ordinal;
 };
@@ -260,6 +260,9 @@ int agxw_g17_encode_compute_descriptor(const struct agxw_g17_compute_descriptor 
 #define AGXW_G17_COMPUTE_SCHEDULER (AGXW_G17_COMPUTE_DESC + UINT64_C(0x4000))
 #define AGXW_G17_COMPUTE_ZERO (AGXW_G17_COMPUTE_DESC + UINT64_C(0x8000))
 #define AGXW_G17_COMPUTE_SIGNALS (AGXW_G17_COMPUTE_DESC + UINT64_C(0x10000))
+/* The firmware's view of the page in the job's compute storage where the GPU
+ * records how much private memory the compute commands used. */
+#define AGXW_G17_COMPUTE_USAGE (AGXW_G17_COMPUTE_DESC + UINT64_C(0x14000))
 /* Dedicated 16 KiB-per-slot compute descriptor ring for pipelined slots 1..7
  * (Linux g17/fw/compute.rs COMPUTE_DESCRIPTOR_SIZE = 0x4000; slot 0 stays at
  * DESC/DESC_LOW, keeping SCHEDULER [0x4000..0x8000) and the full 16 KiB ZERO
@@ -284,7 +287,7 @@ int agxw_g17_encode_compute_descriptor(const struct agxw_g17_compute_descriptor 
 /* graphics_usc.rs HARDWARE_ID: the USC owner compute shares. */
 #define AGXW_G17_COMPUTE_USC_HARDWARE_ID 1u
 /* The job's compute storage: 128 KiB operands, a preemption page at +0x20000
- * and a zero robustness page at +0x24000 (job.c COMPUTE_STORAGE_BYTES). */
+ * and the private-memory usage page at +0x24000 (job.c COMPUTE_STORAGE_BYTES). */
 #define AGXW_G17_COMPUTE_STORAGE_BYTES UINT64_C(0x28000)
 /* live_boot.rs: install retires within 1 s, a dispatch within 10 s, polled
  * every 50 us; the doorbell is the graphics one. */
