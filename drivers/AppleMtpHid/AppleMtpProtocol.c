@@ -369,6 +369,29 @@ AppleMtpBuildEnableInterfacePacket(
 }
 
 APPLE_MTP_STATUS
+AppleMtpBuildHostStatePacket(
+    uint8_t Sequence,
+    uint8_t State,
+    uint8_t *Output,
+    size_t OutputCapacity,
+    size_t *OutputLength
+    )
+{
+    uint8_t payload[2];
+
+    if (State != APPLE_MTP_HOST_STATE_SLEEP &&
+        State != APPLE_MTP_HOST_STATE_AWAKE)
+        return AppleMtpUnsupportedMessage;
+    payload[0] = APPLE_MTP_COMMAND_HOST_STATE;
+    payload[1] = State;
+    return AppleMtpBuildMessagePacket(
+        APPLE_DOCKCHANNEL_CHANNEL_COMMAND, Sequence,
+        APPLE_MTP_INTERFACE_COMM, AppleMtpFeatureReport,
+        AppleMtpSetReport, 0U, payload, sizeof(payload), Output,
+        OutputCapacity, OutputLength);
+}
+
+APPLE_MTP_STATUS
 AppleMtpBuildResetInterfacePacket(
     uint8_t Sequence,
     uint8_t TargetInterface,
