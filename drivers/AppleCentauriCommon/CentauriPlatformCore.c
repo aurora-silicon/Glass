@@ -179,7 +179,7 @@ int cen_core_init(struct cen_core *c,const struct cen_host *h,const struct cen_c
        !h->quiet || !h->prepare || !h->cycle || !h->authenticate)return CEN_ARGUMENT;
     if(!((cfg->chip==0x8142 && (cfg->board==0x24 || cfg->board==0x26)) ||
          (cfg->chip==0x8152 && cfg->board==0x22) ||
-         (cfg->chip==0x6050 && cfg->board!=0 && cfg->board<=0xffu)) ||
+         ((cfg->chip==0x6050 || cfg->chip==0x6051) && cfg->board!=0 && cfg->board<=0xffu)) ||
        cfg->profile!=CEN_CORE_PROFILE || cfg->sid ||
        cfg->rid[0]!=0x100 || cfg->rid[1]!=0x101 || cfg->rid[2]!=0x102 ||
        cfg->iova_base<0x2000000 || cfg->iova_base>UINT64_C(0x100000000)-CEN_CORE_APERTURE ||

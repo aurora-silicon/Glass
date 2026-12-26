@@ -181,6 +181,7 @@ AppleAdtMapBytesForChip(uint32_t chipId)
     case 0x8142u:
         return APPLE_ADT_MAP_BYTES_LARGE;
     case 0x6050u:
+    case 0x6051u:
         return APPLE_ADT_MAP_BYTES_T6050;
     default:
         return APPLE_ADT_MAP_BYTES_DEFAULT;
@@ -343,6 +344,7 @@ AppleAdtChipIdFromCompatible(const uint8_t *value, uint32_t size)
         { "arm-io,t8122", 0x8122u },
         { "arm-io,t8112", 0x8112u },
         { "arm-io,t8103", 0x8103u },
+        { "arm-io,t6051", 0x6051u },
         { "arm-io,t6050", 0x6050u },
         { "arm-io,t6041", 0x6041u },
         { "arm-io,t6040", 0x6040u },
