@@ -813,6 +813,29 @@ int agxw_g18_translate_render_command(const struct agxw_g17_render_command *comm
                                                   space, internal, capacity, 1, out);
 }
 
+/* ISP sample allocation of a multisample render (register 0x10051 and fragment
+ * descriptor +0x1f38), in bits 16..20. It follows the tile and the bytes per
+ * sample, not only the sample count. */
+static uint64_t isp_sample_control(const struct agxw_g17_render_command *command)
+{
+    const uint64_t sample_bytes = command->sample_size > 8u ? command->sample_size : 8u;
+    const uint64_t units = (uint64_t)(command->utile_width >> 3) * (command->utile_height >> 2) *
+                           div_ceil(sample_bytes, 32u);
+    uint64_t value;
+
+    if (command->samples == 2u)
+    {
+        value = (units > 8u ? units : 8u) >> 3;
+        if (command->utile_width != 16u || command->utile_height != 16u)
+            value >>= 1;
+    }
+    else
+    {
+        value = units >> 2;
+    }
+    return (value & 0x1fu) << 16;
+}
+
 /* drm.rs M5Queue::submit, render command (lines 304-362). */
 int agxw_g17_translate_render(const uint8_t *payload, size_t bytes,
                               const struct agxw_g17_attachment_list *vertex_attachments,
@@ -854,7 +877,7 @@ int agxw_g17_translate_render(const uint8_t *payload, size_t bytes,
     }
     if (command.samples > 1u)
     {
-        p->tib_blocks = (uint64_t)command.samples << 16;
+        p->tib_blocks = isp_sample_control(&command);
         controls.fragment.resource_flags |= UINT64_C(1) << 32;
         controls.fragment.ptc_max = 0xd6u;
     }

@@ -1169,11 +1169,11 @@ static int translate_to(struct agxw_g17_job *j, const void *payload, size_t byte
         return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 5);
     }
     /* 0.19.19.0: tib_blocks above the forced +0x1fb0 (FAILURE-MODES-stage1-tib.md).
-     * 0.47.12.0: 2x/4x MSAA (admitted at sample_size_B == 8 matching +0x1fb0 = 8)
-     * encodes tib_blocks = samples << 16 (25G76 Linux m5/drm.rs:344). */
+     * For 2x/4x MSAA the translator puts the ISP sample allocation there, in
+     * bits 16..20 only. */
     const uint32_t msaa_samples = 1u << (uint32_t)(p->utile_config & 3u);
     const int msaa_tib_ok = (msaa_samples == 2u || msaa_samples == 4u) &&
-                            p->tib_blocks == ((uint64_t)msaa_samples << 16);
+                            p->tib_blocks != 0u && (p->tib_blocks & ~UINT64_C(0x1f0000)) == 0u;
     if (!msaa_tib_ok && p->tib_blocks > AGXW_G17_JOB_TIB_BLOCKS_MAX)
     {
         if (refusal != NULL)
@@ -1713,6 +1713,14 @@ static int apply_owned_state_slot(struct agxw_g17_job *j, uint32_t slot)
     const struct agxw_g17_job_object *dfl = target_slot_obj_c(j, tslot, 2u);
     const uint64_t scene_off = (uint64_t)(slot + 1u) * 0x40u;
     const uint64_t ts_base = JOB_HIGH + slot_timestamps_off(slot);
+    struct agxw_g17_target_layout layout;
+
+    /* The firmware is told the size this render needs, not the size of the
+     * (possibly larger) object it runs on. */
+    if (agxw_g17_render_target_layout(p->width, p->height, p->layers, p->utile_width,
+                                      p->utile_height, job_num_clusters(j), &layout) != 0)
+        return fail(j, AGXW_G17_JOB_ERR_ENCODE, p->utile_config);
+    p->tpc_size = layout.tpc_geometry_bytes;
     p->context_base = DRIVER_BASE;
     p->tilemap = tgt->va;
     p->layermeta = tgt->va + j->layermeta_offset;
@@ -1872,7 +1880,6 @@ static int encode_descriptors_slot(struct agxw_g17_job *j, uint32_t slot, uint8_
     put32(fragment, 0x215c, 0);
     put64(fragment, 0x2160, (UINT64_C(1) << 40) | 1u);
     /* Fixed 256x256 reference controls observed in the successful 25G76 draw. */
-    put8(ta, 0x789, 8u);
     put8(ta, 0x85f, 7u);
     put32(ta, 0x892, 0);
     put8(ta, 0x932, 0);

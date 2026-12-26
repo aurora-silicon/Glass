@@ -229,6 +229,7 @@ struct agxw_g17_target_layout
     uint64_t heapmeta_bytes;
     uint64_t target_bytes;
     uint64_t tpc_bytes;
+    uint64_t tpc_geometry_bytes; /* before page rounding: TA descriptor +0x788 */
 };
 
 /* ---- render_desc.rs (G17P common layer) ---- */
