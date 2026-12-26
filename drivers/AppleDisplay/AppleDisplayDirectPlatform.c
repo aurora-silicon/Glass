@@ -390,30 +390,6 @@ static const struct asi_dcp_board_config *DirectAdtLookupBoard(
 static const struct asi_dcp_board_config *DirectFirmwareLookupBoard(
     _In_ const struct asi_dcp_board_config *Detected)
 {
-    static const struct {
-        const WCHAR *Product;
-        ULONG Bytes;
-        const struct asi_dcp_board_config *Board;
-    } kBoardMap[] = {
-        { L"J813AP",  sizeof(L"J813AP"),  &asi_dcp_board_j813  },
-        { L"J815AP",  sizeof(L"J815AP"),  &asi_dcp_board_j815  },
-        { L"J704AP",  sizeof(L"J704AP"),  &asi_dcp_board_j704  },
-        { L"J514sAP", sizeof(L"J514sAP"), &asi_dcp_board_j514s },
-        { L"J516sAP", sizeof(L"J516sAP"), &asi_dcp_board_j516s },
-        { L"J514cAP", sizeof(L"J514cAP"), &asi_dcp_board_j514c },
-        { L"J516cAP", sizeof(L"J516cAP"), &asi_dcp_board_j516c },
-        { L"J514mAP", sizeof(L"J514mAP"), &asi_dcp_board_j514m },
-        { L"J516mAP", sizeof(L"J516mAP"), &asi_dcp_board_j516m },
-        { L"J313AP",  sizeof(L"J313AP"),  &asi_dcp_board_j313  },
-        { L"J804AP",  sizeof(L"J804AP"),  &asi_dcp_board_j804  },
-        { L"J713AP",  sizeof(L"J713AP"),  &asi_dcp_board_j713  },
-        { L"J715AP",  sizeof(L"J715AP"),  &asi_dcp_board_j715  },
-        { L"J604AP",  sizeof(L"J604AP"),  &asi_dcp_board_j604  },
-        { L"J614sAP", sizeof(L"J614sAP"), &asi_dcp_board_j614s },
-        { L"J616sAP", sizeof(L"J616sAP"), &asi_dcp_board_j616s },
-        { L"J614cAP", sizeof(L"J614cAP"), &asi_dcp_board_j614c },
-        { L"J616cAP", sizeof(L"J616cAP"), &asi_dcp_board_j616c },
-    };
     UNICODE_STRING Path;
     UNICODE_STRING Name;
     union {
@@ -425,6 +401,10 @@ static const struct asi_dcp_board_config *DirectFirmwareLookupBoard(
     ULONG Bytes;
     NTSTATUS Status;
     const struct asi_dcp_board_config *AdtExact;
+    char ProductAscii[32];
+    ULONG WcharCount;
+    ULONG OutLen = 0u;
+    const WCHAR *ProductWide;
 
     if (Detected == NULL)
         return NULL;
@@ -447,19 +427,25 @@ static const struct asi_dcp_board_config *DirectFirmwareLookupBoard(
                              &Value, sizeof(Value), &Bytes);
     ZwClose(Key);
     if (!NT_SUCCESS(Status) || Bytes > sizeof(Value) ||
-        Value.Info.Type != REG_SZ)
+        Value.Info.Type != REG_SZ ||
+        Value.Info.DataLength < sizeof(WCHAR) ||
+        (Value.Info.DataLength % sizeof(WCHAR)) != 0u)
         return NULL;
 
-    for (ULONG i = 0; i < RTL_NUMBER_OF(kBoardMap); i++) {
-        if (Value.Info.DataLength == kBoardMap[i].Bytes &&
-            RtlCompareMemory(Value.Info.Data, kBoardMap[i].Product,
-                             kBoardMap[i].Bytes) == kBoardMap[i].Bytes &&
-            kBoardMap[i].Board->windows[ASI_DIRECT_DISP_0].start ==
-                Detected->windows[ASI_DIRECT_DISP_0].start) {
-            return kBoardMap[i].Board;
-        }
+    WcharCount = Value.Info.DataLength / sizeof(WCHAR);
+    ProductWide = (const WCHAR *)Value.Info.Data;
+    for (ULONG i = 0; i < WcharCount; i++) {
+        WCHAR ch = ProductWide[i];
+        if (ch == L'\0')
+            break;
+        if (ch > 0x7fu || OutLen + 1u >= sizeof(ProductAscii))
+            return NULL;
+        ProductAscii[OutLen++] = (char)ch;
     }
-    return NULL;
+    if (OutLen == 0u)
+        return NULL;
+    ProductAscii[OutLen] = '\0';
+    return asi_dcp_board_lookup_by_target_type(ProductAscii, Detected);
 }
 
 /* Map the windows read-only, collect, unmap. *Board may be refined from

@@ -78,9 +78,11 @@ ServiceBinary = %13%\AppleAopAudio.sys
 AddReg = AppleAopAudio_Service_AddReg
 
 [AppleAopAudio_Service_AddReg]
-; T8152 / J804 speaker audibility gate (1 = protected audible playback with I/V sense & BOP supervision).
-; Operating DVC stays permanently hard-clamped >= 40 (-20.0 dB) with 800 Hz tweeter HPF and thermal supervisor.
-HKR, Parameters, SpeakerAudible, %REG_DWORD%, 1
+; Speakers stay muted by default across all AOP Macs (NOCLOBBER preserves any
+; explicit operator opt-in). Hardware output requires BOTH SpeakerAudible = 1
+; AND an active speakerguardd v2 lease with verified protection + APO processing.
+HKR, Parameters, SpeakerAudible, %REG_DWORD_NOCLOBBER%, 0
+HKR, Parameters, SpeakerguardRequired, %REG_DWORD%, 1
 
 ; BootPolicy selects how the legacy J414s path treats the AOP coprocessor's state.
 ; The validated J316s layout uses J316sBootPolicy and defaults to AUTO after

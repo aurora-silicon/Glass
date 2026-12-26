@@ -203,6 +203,46 @@ const struct ntasi_ans_pmgr_domain_step
 
 static const struct ntasi_ans_pmgr_soc_layout ntasi_ans_pmgr_soc_layouts[] = {
     {
+        "T8103", NTASI_ANS_T8103_ASC_BASE, NTASI_ANS_PMGR_T8103_BASE,
+        {
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] =
+                NTASI_ANS_PMGR_T8103_OFFSET_APCIE_ST,
+            [NTASI_ANS_PMGR_DOMAIN_ANS2] =
+                NTASI_ANS_PMGR_T8103_OFFSET_ANS2,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] = 0,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = 0,
+        },
+        {
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_ANS2] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] = NTASI_ANS_PMGR_POLICY_ABSENT,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = NTASI_ANS_PMGR_POLICY_ABSENT,
+        },
+        {"APCIE_ST", "ANS2", "(absent)", "(absent)"},
+        {0},
+        0x8103u, 0u,
+    },
+    {
+        "T8112", NTASI_ANS_T8112_ASC_BASE, NTASI_ANS_PMGR_T8112_BASE,
+        {
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] =
+                NTASI_ANS_PMGR_T8112_OFFSET_APCIE_ST,
+            [NTASI_ANS_PMGR_DOMAIN_ANS2] =
+                NTASI_ANS_PMGR_T8112_OFFSET_ANS,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] = 0,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = 0,
+        },
+        {
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_ANS2] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] = NTASI_ANS_PMGR_POLICY_ABSENT,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = NTASI_ANS_PMGR_POLICY_ABSENT,
+        },
+        {"APCIE_ST", "ANS", "(absent)", "(absent)"},
+        {0},
+        0x8112u, 0u,
+    },
+    {
         "T6000/T6001", NTASI_ANS_T600X_ASC_BASE, NTASI_ANS_PMGR_T600X_BASE,
         {
             [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] =
@@ -330,7 +370,7 @@ static const struct ntasi_ans_pmgr_soc_layout ntasi_ans_pmgr_soc_layouts[] = {
         0x6040u, 0x6041u,
     },
     {
-        "T6050", NTASI_ANS_T6050_ASC_BASE, NTASI_ANS_PMGR_T6050_BASE,
+        "T6050/T6051", NTASI_ANS_T6050_ASC_BASE, NTASI_ANS_PMGR_T6050_BASE,
         {
             [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] =
                 NTASI_ANS_PMGR_T6050_OFFSET_APCIE_ST0,
@@ -347,7 +387,7 @@ static const struct ntasi_ans_pmgr_soc_layout ntasi_ans_pmgr_soc_layouts[] = {
         },
         {"APCIE_ST0", "ANS", "APCIE_SYS_ST0", "(absent)"},
         {0},
-        0x6050u, 0u,
+        0x6050u, 0x6051u,
     },
     {
         "T8142", NTASI_ANS_T8142_ASC_BASE, NTASI_ANS_PMGR_T8142_BASE,
@@ -424,6 +464,24 @@ ntasi_ans_pmgr_soc_for_asc_base(uint64_t asc_base)
         if (ntasi_ans_pmgr_soc_layouts[index].asc_base == asc_base)
             return &ntasi_ans_pmgr_soc_layouts[index];
     return NULL;
+}
+
+bool
+ntasi_ans_pmgr_asc_base_is_shared(uint64_t asc_base)
+{
+    unsigned int index;
+    unsigned int matches = 0;
+
+    for (index = 0;
+         index < sizeof(ntasi_ans_pmgr_soc_layouts) /
+                 sizeof(ntasi_ans_pmgr_soc_layouts[0]);
+         ++index) {
+        if (ntasi_ans_pmgr_soc_layouts[index].asc_base == asc_base) {
+            if (++matches >= 2u)
+                return true;
+        }
+    }
+    return false;
 }
 
 const struct ntasi_ans_pmgr_soc_layout *

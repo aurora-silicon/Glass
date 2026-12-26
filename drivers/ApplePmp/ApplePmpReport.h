@@ -188,6 +188,10 @@ void apple_pmp_report_tick_30ms(struct apple_pmp_report *rep);
 /* Release active GPU/AGX/memory floor votes during display-off or warm D3 without retiring PMP. */
 void apple_pmp_report_quiesce_floors(struct apple_pmp_report *rep);
 
+/* Re-assert boot device PS-REQ bits, display DVFS floors and AGX handshake after display-on/sleep. */
+void apple_pmp_report_reclaim_after_sleep(struct apple_pmp_report *rep,
+                                          struct apple_pmp_protocol *proto);
+
 /* Force safe release of floor + AGX vote on suspend/shutdown/unload. */
 void apple_pmp_report_shutdown(struct apple_pmp_report *rep,
                                struct apple_pmp_protocol *proto);

@@ -848,20 +848,29 @@ static void test_universal_m1_m6_flags_and_board_tag(void)
         CHECK(mesa_xart_guard_decide(1U, &k, 1, 0) == MESA_XART_VERDICT_REFUSE);
     }
 
-    /* 7. board_tag "j516" (0x3631356A) -> mesacal-j516.bin (+ fallback for 0 / bad tags) */
-    mesa_j804_format_board_tag(0x3631356AU, board);
+    /* 7. board_tag "j516" (0x3631356A) -> mesacal-j516.bin; fail closed on 0 / invalid tags */
+    CHECK(mesa_j804_format_board_tag(0x3631356AU, board) == MESA_BIO_OK);
     CHECK(strcmp(board, "j516") == 0);
+    CHECK(mesa_j804_format_board_tag(0x3430386AU, board) == MESA_BIO_OK);
+    CHECK(strcmp(board, "j804") == 0);
     CHECK(mesa_j804_format_fw_filename(0x3631356AU, "mesacal", fname, sizeof(fname)) == MESA_BIO_OK);
     CHECK(strcmp(fname, "mesacal-j516.bin") == 0);
     CHECK(mesa_j804_format_fw_filename(0x3631356AU, "msrk", fname, sizeof(fname)) == MESA_BIO_OK);
     CHECK(strcmp(fname, "msrk-j516.bin") == 0);
 
-    CHECK(mesa_j804_format_fw_filename(0U, "mesacal", fname, sizeof(fname)) == MESA_BIO_OK);
-    CHECK(strcmp(fname, "mesacal-j804.bin") == 0);
-    CHECK(mesa_j804_format_fw_filename(0x2F2E2E2FU, "mesacal", fname, sizeof(fname)) == MESA_BIO_OK);
-    CHECK(strcmp(fname, "mesacal-j804.bin") == 0);
-    CHECK(mesa_j804_format_fw_filename(0x3631354AU, "mesacal", fname, sizeof(fname)) == MESA_BIO_OK);
-    CHECK(strcmp(fname, "mesacal-j804.bin") == 0);
+    CHECK(mesa_j804_format_board_tag(0U, board) == MESA_BIO_EINVAL);
+    CHECK(board[0] == '\0');
+    CHECK(mesa_j804_format_board_tag(0x2F2E2E2FU, board) == MESA_BIO_EINVAL);
+    CHECK(board[0] == '\0');
+    CHECK(mesa_j804_format_board_tag(0x3631354AU, board) == MESA_BIO_EINVAL);
+    CHECK(board[0] == '\0');
+    CHECK(mesa_j804_format_board_tag(0x3631356AU, NULL) == MESA_BIO_EINVAL);
+
+    CHECK(mesa_j804_format_fw_filename(0U, "mesacal", fname, sizeof(fname)) == MESA_BIO_EINVAL);
+    CHECK(mesa_j804_format_fw_filename(0x2F2E2E2FU, "mesacal", fname, sizeof(fname)) == MESA_BIO_EINVAL);
+    CHECK(mesa_j804_format_fw_filename(0x3631354AU, "mesacal", fname, sizeof(fname)) == MESA_BIO_EINVAL);
+    CHECK(mesa_j804_format_fw_filename_for_board(NULL, 0U, "mesacal", fname, sizeof(fname)) == MESA_BIO_EINVAL);
+    CHECK(mesa_j804_format_fw_filename_for_board("", 0U, "mesacal", fname, sizeof(fname)) == MESA_BIO_EINVAL);
 
     /* 8. ACPI _DSD "ntasp,board" parsing & 5-char board filename priority (e.g. j516c -> mesacal-j516c.bin) */
     {

@@ -566,7 +566,7 @@ int mesa_j804_handoff_spi_mode2(uint32_t flags);
 int mesa_j804_handoff_shmem_cnip(uint32_t flags);
 size_t mesa_j804_handoff_shmem_size(uint32_t flags);
 uint32_t mesa_j804_handoff_default_xart_guard(uint32_t flags);
-void mesa_j804_format_board_tag(uint32_t board_tag, char out_name[5]);
+int mesa_j804_format_board_tag(uint32_t board_tag, char out_name[5]);
 int mesa_j804_format_fw_filename(uint32_t board_tag, const char *kind,
                                  char *out, size_t out_cap);
 int mesa_j804_format_fw_filename_for_board(const char *board_override,

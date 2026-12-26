@@ -827,7 +827,24 @@ static VOID AppleMcaEvtRenderStreamCleanup(WDFOBJECT Object)
         }
     }
     WdfSpinLockRelease(ctx->Adapter->CaptureLock);
-    AppleMcaFreeRenderPacketArray(ctx);
+    /*
+     * Do NOT free RT packets/MDLs here.  WDF invokes the client
+     * EvtCleanupCallback before ACX's class-extension cleanup
+     * (AfxRtStream::Deinitialize -> FreeStreamAllocations -> UnmapMdls ->
+     * MmUnmapLockedPages); freeing MDLs or backing pages here causes a UAF
+     * bugcheck (0x1A / 0x1230) in MiUnmapLockedPagesInUserSpace.  ACX calls
+     * AppleMcaEvtRenderStreamFreeRtPackets after UnmapMdls, and
+     * AppleMcaEvtRenderStreamDestroy acts as a post-cleanup fallback.
+     */
+}
+
+static VOID AppleMcaEvtRenderStreamDestroy(WDFOBJECT Object)
+{
+    PNTASI_MCA_RENDER_STREAM_CONTEXT ctx =
+        AppleMcaGetRenderStreamContext((ACXSTREAM)Object);
+
+    if (ctx != NULL)
+        AppleMcaFreeRenderPacketArray(ctx);
 }
 
 static NTSTATUS AppleMcaEvtRenderCircuitCreateStream(WDFDEVICE Device,
@@ -908,6 +925,7 @@ static NTSTATUS AppleMcaEvtRenderCircuitCreateStream(WDFDEVICE Device,
      * callback the adapter would keep a pointer to it after ACX deleted the
      * stream, and the next tick would read freed pool. */
     attributes.EvtCleanupCallback = AppleMcaEvtRenderStreamCleanup;
+    attributes.EvtDestroyCallback = AppleMcaEvtRenderStreamDestroy;
     status = AcxRtStreamCreate(Device, Circuit, &attributes, &StreamInit, &stream);
     if (!NT_SUCCESS(status))
         return status;

@@ -1372,6 +1372,14 @@ static NTSTATUS AgxwPrepareSinglePageLeafEntries(
                 Apply->Verdict = verdict;
                 return STATUS_SUCCESS;
             }
+            if (shadow_status == STATUS_RETRY &&
+                AgxwG17RenderHasUmaPrewarmRequestLocked(Adapter)) {
+                if (*TransactionOut != NULL) {
+                    AgxwAbortAllocationLeafTransactionLocked(*TransactionOut);
+                    *TransactionOut = NULL;
+                }
+                return STATUS_RETRY;
+            }
             if (*TransactionOut != NULL) {
                 AgxwAbortAllocationLeafTransactionLocked(*TransactionOut);
                 *TransactionOut = NULL;
@@ -2114,6 +2122,10 @@ static NTSTATUS AgxwUpdatePageTable(
             LONG cur_detail = InterlockedCompareExchange(
                 &Adapter->PagingFailureDetail, 0, 0);
 
+            if (status == STATUS_RETRY &&
+                AgxwG17RenderHasUmaPrewarmRequestLocked(Adapter)) {
+                return STATUS_RETRY;
+            }
             if ((!use64k && cur_detail >= 161) ||
                 cur_detail == (LONG)AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE ||
                 cur_detail == (LONG)AGXW_PAGING_DETAIL_SHADOW_DISPLAY_ACTIVE) {
@@ -4972,6 +4984,7 @@ NTSTATUS AgxwBuildPagingBuffer(
     BOOLEAN paging_lock_held = FALSE;
     BOOLEAN shadow_gate_acquired = FALSE;
     BOOLEAN process_latched = FALSE;
+    PVOID prewarmed_uma = NULL;
     UINT pctx = AGXW_SET_ROOT_SYSTEM_CONTEXT_UNKNOWN;
     NTSTATUS status;
 
@@ -5036,13 +5049,60 @@ NTSTATUS AgxwBuildPagingBuffer(
         return AgxwPagingFailClosed(
             adapter, pBuildPagingBuffer, STATUS_INVALID_PARAMETER, FALSE);
     }
+    if (pBuildPagingBuffer->Operation == DXGK_OPERATION_UPDATE_PAGE_TABLE &&
+        AgxwUsesAgx3Backend(adapter)) {
+        const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *upt =
+            &pBuildPagingBuffer->UpdatePageTable;
+        if (upt->PageTableLevel == 0u && upt->hAllocation != NULL &&
+            upt->pPageTableEntries != NULL &&
+            upt->NumPageTableEntries >= AGXW_PTE_GROUP_COALESCE_4K) {
+            UINT uflags = AgxwUpdateFlagsValue(&upt->Flags);
+            if ((uflags & (0x1u | 0x4u | 0x8u)) == 0u) {
+                ULONG groups =
+                    upt->NumPageTableEntries / AGXW_PTE_GROUP_COALESCE_4K;
+                ULONG est_shadows = 0u;
+                ULONG g;
+
+                if (groups > AGXW_PAGING_MAX_STAGED_ENTRIES)
+                    groups = AGXW_PAGING_MAX_STAGED_ENTRIES;
+                for (g = 0u; g < groups; g++) {
+                    const DXGK_PTE *e =
+                        &upt->pPageTableEntries[g * AGXW_PTE_GROUP_COALESCE_4K];
+                    if (e[0].Valid && e[0].Segment == 0u &&
+                        e[1].Valid && e[1].Segment == 0u &&
+                        e[2].Valid && e[2].Segment == 0u &&
+                        e[3].Valid && e[3].Segment == 0u) {
+                        ULONGLONG p0 = e[0].PageAddress;
+                        if ((p0 & 3u) != 0u ||
+                            e[1].PageAddress != p0 + 1u ||
+                            e[2].PageAddress != p0 + 2u ||
+                            e[3].PageAddress != p0 + 3u) {
+                            est_shadows++;
+                        }
+                    }
+                }
+                if (est_shadows != 0u) {
+                    prewarmed_uma = AgxwG17RenderPrewarmUmaChunksUnlocked(
+                        adapter, est_shadows);
+                }
+            }
+        }
+    }
     AgxwPagingLock(adapter);
     paging_lock_held = TRUE;
     if (!AgxwPagingAdapterReady(adapter)) {
         AgxwPagingUnlock(adapter);
         paging_lock_held = FALSE;
+        if (prewarmed_uma != NULL) {
+            AgxwG17RenderFreePrewarmedUmaChunksUnlocked(prewarmed_uma);
+            prewarmed_uma = NULL;
+        }
         return AgxwPagingFailClosed(
             adapter, pBuildPagingBuffer, STATUS_DEVICE_NOT_READY, FALSE);
+    }
+    if (prewarmed_uma != NULL) {
+        AgxwG17RenderCommitPrewarmedUmaChunksLocked(adapter, prewarmed_uma);
+        prewarmed_uma = NULL;
     }
     if (emit_token) {
         BOOLEAN aligned =
@@ -5114,8 +5174,52 @@ NTSTATUS AgxwBuildPagingBuffer(
                 break;
             }
         }
+        AgxwG17RenderSetUmaPrewarmAllowLocked(adapter, TRUE);
         status = AgxwUpdatePageTable(
             adapter, &pBuildPagingBuffer->UpdatePageTable);
+        AgxwG17RenderSetUmaPrewarmAllowLocked(adapter, FALSE);
+        if (status == STATUS_RETRY) {
+            ULONG uma_needed = 0u;
+            if (AgxwG17RenderTakeUmaPrewarmRequestLocked(adapter, &uma_needed)) {
+                AgxwPagingUnlock(adapter);
+                paging_lock_held = FALSE;
+                prewarmed_uma = AgxwG17RenderPrewarmUmaChunksUnlocked(
+                    adapter, uma_needed);
+                AgxwPagingLock(adapter);
+                paging_lock_held = TRUE;
+                if (!AgxwPagingAdapterReady(adapter)) {
+                    AgxwPagingUnlock(adapter);
+                    paging_lock_held = FALSE;
+                    if (prewarmed_uma != NULL) {
+                        AgxwG17RenderFreePrewarmedUmaChunksUnlocked(prewarmed_uma);
+                        prewarmed_uma = NULL;
+                    }
+                    status = STATUS_DEVICE_NOT_READY;
+                    break;
+                }
+                if (prewarmed_uma != NULL) {
+                    AgxwG17RenderCommitPrewarmedUmaChunksLocked(
+                        adapter, prewarmed_uma);
+                    prewarmed_uma = NULL;
+                }
+                skipped_walked_wait =
+                    AgxwUpdatePageTableCanSkipWalkedWaitLocked(
+                        adapter, &pBuildPagingBuffer->UpdatePageTable);
+                if (!skipped_walked_wait) {
+                    status = AgxwPagingWalkedIdleWaitLocked(
+                        adapter, pBuildPagingBuffer->UpdatePageTable.hProcess,
+                        FALSE, (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE,
+                        &paging_lock_held);
+                    if (!NT_SUCCESS(status)) {
+                        AgxwCaptureUpdate(
+                            adapter, &pBuildPagingBuffer->UpdatePageTable, TRUE);
+                        break;
+                    }
+                }
+                status = AgxwUpdatePageTable(
+                    adapter, &pBuildPagingBuffer->UpdatePageTable);
+            }
+        }
         if (status == STATUS_DEVICE_BUSY &&
             InterlockedCompareExchange(
                 &adapter->PagingFailureDetail, 0, 0) ==

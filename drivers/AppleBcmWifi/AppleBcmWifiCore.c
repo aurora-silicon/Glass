@@ -4074,7 +4074,7 @@ AppleBcmWifiBuildConnectSequenceEx(
     struct apple_bcm_wifi_iovar_op *Ops, size_t MaxOps)
 {
     static const struct apple_bcm_wifi_connect_options kDefaults = {
-        0u, (uint8_t)APPLE_BCM_WIFI_FW_VENDOR_WCC, 0u, NULL, 0u, 0u, {0u, 0u, 0u, 0u},
+        0u, (uint8_t)APPLE_BCM_WIFI_FW_VENDOR_WCC, 0u, NULL, 0u, 0u, {0u, 0u, 0u, 0u}, 0u,
     };
     size_t n = 0;
     uint32_t wsec;
@@ -4108,6 +4108,8 @@ AppleBcmWifiBuildConnectSequenceEx(
             PskLength > APPLE_BCM_WIFI_PSK_MAX_LEN)
             return 0;
         wsec = APPLE_BCM_WIFI_WSEC_AES_ENABLED;
+        if (Options->group_tkip != 0u)
+            wsec |= APPLE_BCM_WIFI_WSEC_TKIP_ENABLED;
         wpa_auth = APPLE_BCM_WIFI_WPA2_AUTH_PSK;
         auth = APPLE_BCM_WIFI_AUTH_OPEN_SYSTEM;
         break;
@@ -4132,6 +4134,8 @@ AppleBcmWifiBuildConnectSequenceEx(
         if (Psk != NULL || PskLength != 0)
             return 0;
         wsec = APPLE_BCM_WIFI_WSEC_AES_ENABLED;
+        if (Options->group_tkip != 0u)
+            wsec |= APPLE_BCM_WIFI_WSEC_TKIP_ENABLED;
         wpa_auth = APPLE_BCM_WIFI_WPA2_AUTH_PSK;
         auth = APPLE_BCM_WIFI_AUTH_OPEN_SYSTEM;
         break;
@@ -4139,6 +4143,8 @@ AppleBcmWifiBuildConnectSequenceEx(
         if (Psk != NULL || PskLength != 0)
             return 0;
         wsec = APPLE_BCM_WIFI_WSEC_AES_ENABLED;
+        if (Options->group_tkip != 0u)
+            wsec |= APPLE_BCM_WIFI_WSEC_TKIP_ENABLED;
         wpa_auth = APPLE_BCM_WIFI_WPA2_AUTH_UNSPECIFIED;
         auth = APPLE_BCM_WIFI_AUTH_OPEN_SYSTEM;
         break;
@@ -4469,6 +4475,29 @@ AppleBcmWifiSizingQuirkPrecondition(int Bar0Mapped, uint32_t Bar0Length,
  * Cipher key programming (see AppleBcmWifiCore.h for the wire layout and the
  * pairwise/group conventions this encodes)
  * ========================================================================== */
+
+int
+AppleBcmWifiFormatStaTkipKey(const uint8_t *TkipKey, size_t TkipKeyLength,
+                             const uint8_t *TkipMic, size_t TkipMicLength,
+                             uint8_t OutKey[APPLE_BCM_WIFI_MAX_KEY_LEN])
+{
+    if (TkipKey == NULL || TkipMic == NULL || OutKey == NULL ||
+        TkipKeyLength != 16u || (TkipMicLength != 16u && TkipMicLength != 8u))
+        return 0;
+
+    memcpy(OutKey, TkipKey, 16u);
+    if (TkipMicLength == 16u) {
+        /* Windows WDI TKIPMIC is already STA-perspective [TX_MIC(8) | RX_MIC(8)],
+         * matching Broadcom wsec_key.data[16..31] directly (proven on BCM4388
+         * hardware: swapping triggers BRCMF_E_MIC_ERROR on broadcast GTK RX). */
+        memcpy(OutKey + 16u, TkipMic, 16u);
+    } else {
+        /* 8-byte RX-only GTK MIC: mirror into both slots. */
+        memcpy(OutKey + 16u, TkipMic, 8u);
+        memcpy(OutKey + 24u, TkipMic, 8u);
+    }
+    return 1;
+}
 
 int
 AppleBcmWifiBuildAddCipherKeyOp(uint32_t KeyIndex, const uint8_t *KeyData,

@@ -105,21 +105,24 @@
  * Per-Mac calibration files, loaded at runtime (never embedded):
  * aurora-firmware\apple\<kind>-<board>.bin. Prefer ACPI _DSD "ntasp,board"
  * (preserves full 5-char target names like "j516c", "j514s", "j616c") before
- * falling back to the 4-char EL2 handoff board_tag (0 = j804).
+ * falling back to the 4-char EL2 handoff board_tag (failing closed if absent).
  */
 #define MESA_J804_FW_DIR            L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\"
 #define MESA_J804_ACPI_DSD_BUF_SIZE 1024U
 #define MESA_J804_ACPI_TIMEOUT_SEC  5
 
-static VOID MesaJ804BoardName(const mesa_j804_handoff_t *H, WCHAR Out[5])
+static BOOLEAN MesaJ804BoardName(const mesa_j804_handoff_t *H, WCHAR Out[5])
 {
     uint32_t tag = (H != NULL) ? H->board_tag : 0U;
     char ascii[5];
     ULONG i;
 
-    mesa_j804_format_board_tag(tag, ascii);
+    Out[0] = L'\0';
+    if (mesa_j804_format_board_tag(tag, ascii) != MESA_BIO_OK)
+        return FALSE;
     for (i = 0U; i < 5U; i++)
         Out[i] = (WCHAR)(unsigned char)ascii[i];
+    return TRUE;
 }
 
 static NTSTATUS MesaJ804FwPathForBoard(PCWSTR Kind, PCWSTR Board,
@@ -224,7 +227,8 @@ static NTSTATUS MesaJ804LoadBoardFirmware(_In_  PMESA_J804_BACKEND B,
     }
 
     /* 2. Fall back to the 4-char EL2 handoff board_tag (e.g. mesacal-j516.bin). */
-    MesaJ804BoardName(&B->Handoff, tagBoard);
+    if (!MesaJ804BoardName(&B->Handoff, tagBoard))
+        return st;
     if (B->AcpiBoardName[0] != L'\0' && wcscmp(B->AcpiBoardName, tagBoard) == 0)
         return st;
 
