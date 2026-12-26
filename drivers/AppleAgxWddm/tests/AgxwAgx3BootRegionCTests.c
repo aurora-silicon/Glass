@@ -656,6 +656,9 @@ static void test_recovery(uint32_t profile)
     b->powered_off = 1;
     CHECK(!agxw_g17_boot_recoverable(b));
     b->powered_off = 0;
+    b->soc_held = 1;
+    CHECK(!agxw_g17_boot_recoverable(b));
+    b->soc_held = 0;
     b->faulted = 1;
     CHECK(!agxw_g17_boot_recoverable(b));
     CHECK(agxw_g17_boot_recover(b, recovery_halted, &h) == AGXW_G17_BOOT_ERR_STATE);

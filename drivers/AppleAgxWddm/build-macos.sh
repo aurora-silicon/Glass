@@ -157,6 +157,7 @@ sources=(
     "$driver_dir/core/agxw_unified_noprod.c"
     "$driver_dir/core/agxw_unified_cadence.c"
     "$driver_dir/km/AppleAgxWddmUnifiedRender.c"
+    "$driver_dir/km/AppleAgxWddmUnifiedSocSleep.c"
     "$driver_dir/km/AppleAgxWddmHardware.c"
     "$driver_dir/km/AppleAgxWddmHwSched.c"
     "$driver_dir/km/AppleAgxWddmMemory.c"

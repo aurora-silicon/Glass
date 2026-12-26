@@ -19,6 +19,7 @@
 #define AGXW_G17_CHANNEL_COMPLETION 0x2au
 /* The configuration's update_scheduler word: 1 registers the scheduler again. */
 #define AGXW_G17_CHANNEL_UPDATE_SCHEDULER 0x52u
+#define AGXW_G17_CHANNEL_PB_TOKEN 0x76u /* the parameter buffer's: tiler queues only */
 
 enum agxw_g17_channel_status
 {

@@ -149,7 +149,11 @@ enum agxw_g17_stage {
     AGXW_G17_STAGE_INITDATA_GFX,
     AGXW_G17_STAGE_OPENINGS,
     AGXW_G17_STAGE_IDLE_POLICY,
-    AGXW_G17_STAGE_RUNNING
+    AGXW_G17_STAGE_RUNNING,
+    /* After a SoC sleep (agxw_g17_boot_soc_release); RUNNING again at its end. */
+    AGXW_G17_STAGE_SOC_RAISE,
+    AGXW_G17_STAGE_SOC_RESTART_GFX1,
+    AGXW_G17_STAGE_SOC_RESTART_GFX
 };
 
 enum agxw_g17_boot_result {
@@ -208,8 +212,15 @@ struct agxw_g17_boot_ops {
     /* Optional power-gate hook for DIRQL ISR gating: called with powered_on=1
      * right after PMGR GPX+GFX reach PS_ACTIVE (before CPU_START_GFX1), and
      * with powered_on=0 right after stop_confirm confirms both CPUs stopped
-     * and BEFORE power_off_domain(PMGR_GFX). */
+     * and BEFORE power_off_domain(PMGR_GFX). A SoC sleep adds two values
+     * (AGXW_G17_POWER_HOOK_*): HELD at the hold, the domain up until the
+     * sleep's commit takes it down; RESTART once awake after a real sleep,
+     * the domain down and every message read before it void. */
     void (*on_power_state)(void *context, uint32_t powered_on);
+#define AGXW_G17_POWER_HOOK_OFF 0u
+#define AGXW_G17_POWER_HOOK_ON 1u
+#define AGXW_G17_POWER_HOOK_HELD 2u
+#define AGXW_G17_POWER_HOOK_RESTART 3u
     /* Optional data-cache clean to Point of Coherency (`dc cvac` + `dsb sy`).
      * Required on T6031 G15C where the GPU UAT table walker does not snoop CPU
      * caches (Linux asahi mmu.rs clean_poc: true). NULL-safe on snooping SoCs. */
@@ -681,6 +692,15 @@ struct agxw_g17_boot {
      * this as AGXW_G17_POWER_LOST_DOMAIN so D0 resume cold-restarts the GPU. */
     uint8_t suspended_off;
     uint32_t refused_after_off;
+    /* A SoC sleep (agxw_g17_boot_soc_hold): no register or mailbox access
+     * until the release, each one refused counted; warm while the release
+     * restarts the firmware. The GPX and GFX power words as the hold read them
+     * and as the release found them, and the restarts so far. */
+    uint8_t soc_held;
+    uint8_t warm;
+    uint32_t refused_held;
+    uint32_t soc_saved[2], soc_found[2];
+    uint32_t soc_restarts;
     uint32_t stop_last[AGXW_G17_ROLES][2]; /* CPU_CONTROL, CPU_STATUS */
     /* Set by the admit (COUNTER-RATE-FAILURES.md); 0 before it, and every wait
      * then expires at once (fail closed). */
@@ -777,10 +797,12 @@ int agxw_g17_boot_run(struct agxw_g17_boot *boot, const struct agxw_g17_boot_ops
                       const struct agxw_g17_boot_config *config);
 
 /* After a wake that may have cut the GPU's power (hibernation): whether this
- * running session is gone, read from what a cold boot leaves behind. The
- * caller holds every runtime user out. Never writes; reads no register of an
- * unpowered block. Answers AGXW_G17_POWER_KEPT for a session that is not
- * running, and for the firmware families with a boot of their own. */
+ * running session is gone, read from the boot loader's pages, which a restored
+ * system image does not bring back. The caller holds every runtime user out.
+ * Touches no register: an idle GPU's power word reads like a cold one's.
+ * Answers AGXW_G17_POWER_KEPT for a session that is not running, and for the
+ * firmware families with a boot of their own. A SoC sleep keeps those pages;
+ * agxw_g17_boot_soc_release() is what follows one. */
 #define AGXW_G17_POWER_KEPT 0u
 #define AGXW_G17_POWER_LOST_HANDOFF 1u /* the handoff page is not this session's */
 #define AGXW_G17_POWER_LOST_ROOT 2u    /* nor is the kernel's TTBAT slot */
@@ -793,6 +815,24 @@ uint32_t agxw_g17_boot_power_lost(struct agxw_g17_boot *boot);
  * contract is agxw_g17_boot_run's. */
 int agxw_g17_boot_run_cold(struct agxw_g17_boot *boot, const struct agxw_g17_boot_ops *ops,
                            const struct agxw_g17_boot_config *config);
+
+/* A SoC sleep (T8142): DRAM stays, the hypervisor stops both coprocessors and
+ * takes the GPU's domain down at the sleep's commit. The hold closes the idle
+ * session before the GPU's vote for the sleep; the caller has no work in
+ * flight and holds every runtime user out until the release. While held no
+ * register or mailbox access is made (a fault only marks the session), context
+ * updates and TLB invalidations are. 0, or ERR_STATE / ERR_BUSY with the
+ * session as it was. */
+int agxw_g17_boot_soc_hold(struct agxw_g17_boot *boot);
+/* Opens it again. `slept`: whether the SoC slept since the hold, or that it is
+ * unknown. Without a sleep the firmware never stopped and nothing is touched;
+ * after one the domain is raised and the firmware restarted with the state it
+ * kept in DRAM. A session not held answers KEPT. */
+#define AGXW_G17_SOC_KEPT 0u      /* as it was at the hold */
+#define AGXW_G17_SOC_RESTARTED 1u /* running again after the sleep */
+#define AGXW_G17_SOC_COLD 2u      /* memory is a new boot's too: agxw_g17_boot_run_cold() */
+#define AGXW_G17_SOC_LOST 3u      /* faulted while held, or the restart failed: closed */
+uint32_t agxw_g17_boot_soc_release(struct agxw_g17_boot *boot, uint32_t slept);
 
 /* Caller has closed producers, proved all queue owners retired, and drained
  * service callbacks. Stops both ASCs with bounded readback; retains every
@@ -1137,7 +1177,10 @@ enum agxw_g17_ddi_reason {
      * its firmware was started again; status = the result, where = what showed
      * the loss (AGXW_G17_POWER_LOST_*), detail = microseconds. */
     AGXW_G17_REASON_COLD_RESTART = 54,
-    /* 55 is kept free for the restart after a SoC sleep. */
+    /* SERVICE: a session held for a SoC sleep was opened after one (a hold no
+     * sleep came to is only counted); status = the result, where = an
+     * AGXW_G17_SOC_* value, detail = microseconds. */
+    AGXW_G17_REASON_SOC_RESTART = 55,
     /* SERVICE: AppleDisplay refused to unmap a destroyed surface, which keeps
      * its memory; status = the refusal, where = surfaces left, detail = the
      * display's surface handle. */
@@ -1149,7 +1192,13 @@ enum agxw_g17_ddi_reason {
     /* SERVICE: the PMP answered the GPU handshake after a COLD_RESTART;
      * status = the call, where = its result, detail = microseconds since the
      * restart. */
-    AGXW_G17_REASON_COLD_PMP = 58
+    AGXW_G17_REASON_COLD_PMP = 58,
+    /* The first page of the shader code window. JOB_SUBMIT: a VM that ran with
+     * it is about to run without it; where = its slot, detail = the walk's last
+     * level << 32 | fence. BUILD_PAGING: a change took the page or a table on
+     * the way to it; status = the walked change's kind, where = the table's
+     * level, detail = the process id. */
+    AGXW_G17_REASON_WINDOW_BASE = 59
 };
 /* AGXW_G17_REASON_DIRECT_PRIMARY_BUSY sites (where[11:10]). */
 enum agxw_g17_direct_primary_site {

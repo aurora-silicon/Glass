@@ -63,6 +63,8 @@
 /* Slots 1..63 are live device VMs (indexed by VmId); 64..127 hold the jobs of
  * destroyed devices, still serviced by the poll until reboot (fix 2). */
 #define AGXW_G17R_RETAINED 64u
+/* Held for a SoC sleep only this long after the last work (W7): 200 ms. */
+#define AGXW_G17R_SOC_QUIET_100NS 2000000ULL
 #define AGXW_G17R_SLOTS (AGXW_VM_CONTEXT_COUNT + AGXW_G17R_RETAINED)
 /* Driver objects per job (agxw_agx3_job.h user objects) and the largest one. */
 #define AGXW_G17R_OBJECTS AGXW_G17_JOB_MAX_USER_OBJECTS
@@ -192,6 +194,7 @@ typedef struct _AGXW_G17R_VM {
     BOOLEAN Recovered;  /* G15C same-boot recovery proved GPU idle & retracted TTBAT */
     BOOLEAN Inflight;
     BOOLEAN Retained;   /* a destroyed device's job (slot >= AGXW_VM_CONTEXT_COUNT) */
+    BOOLEAN WindowBaseSeen; /* ran with the shader code window's first page mapped */
     BOOLEAN Redirected; /* TTBAT names the empty root: VidMm's root may be freed */
     /* A11: this device took a retained job over at CreateDevice (with its
      * TTBAT slot); the job is rebound to this VM at the first submit. */
@@ -1195,6 +1198,7 @@ static VOID AgxwG17rRecord(AGXW_G17R_STATE *St, USHORT Ddi, USHORT Reason, LONG 
               Reason == AGXW_G17_REASON_PARTIAL_LEAF ||
               Reason == AGXW_G17_REASON_DRIVER_RANGE_SKIP ||
               Reason == AGXW_G17_REASON_TIB ||
+              Reason == AGXW_G17_REASON_WINDOW_BASE ||
               Reason == AGXW_G17_REASON_PRESENT_PACKET));
         if (!routine_ok)
         {
@@ -2667,6 +2671,13 @@ static VOID AgxwG17rSmcPollWorker(PDEVICE_OBJECT IoObject, PVOID Context)
     (VOID)InterlockedExchange(&st->SmcPollPending, 0);
 }
 
+/* The session is held for a SoC sleep (AgxwG17RenderSocHold). DeviceLock, or a
+ * look that may be stale: what rests on one is asked again by the next. */
+static BOOLEAN AgxwG17rSocHeld(const AGXW_G17R_STATE *St)
+{
+    return St->Boot != NULL && *(volatile const uint8_t *)&St->Boot->soc_held != 0u;
+}
+
 /* Any IRQL <= DISPATCH_LEVEL, lock-free: schedule the low-priority 1 Hz SMC
  * thermal poll onto DelayedWorkQueue without ever blocking the realtime
  * completion thread or submit/journal callers. */
@@ -2679,7 +2690,7 @@ static VOID AgxwG17rQueueSmcThermal(AGXW_G17R_STATE *St)
         return;
     if (InterlockedCompareExchange(&St->SmcPollStopping, 0, 0) != 0 ||
         InterlockedCompareExchange(&St->PowerSuspended, 0, 0) != 0 ||
-        InterlockedCompareExchange(&St->DisplayOff, 0, 0) != 0)
+        InterlockedCompareExchange(&St->DisplayOff, 0, 0) != 0 || AgxwG17rSocHeld(St))
         return;
     now = KeQueryInterruptTime();
     last = (ULONGLONG)InterlockedCompareExchange64(&St->LastSmcPoll, 0, 0);
@@ -4100,6 +4111,7 @@ static VOID AgxwG17rFreeVmMapperLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm)
 static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN DeferCrossVmDrain);
 static int AgxwG17rServiceActiveLocked(AGXW_G17R_STATE *St, BOOLEAN DeferCrossVmDrain);
 static VOID AgxwG17rHaltLocked(AGXW_G17R_STATE *St, LONG Result, ULONG Tag);
+static BOOLEAN AgxwG17rIdlePollLocked(AGXW_G17R_STATE *St, ULONGLONG Now);
 static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St);
 static VOID AgxwG17rSyncOutstanding(AGXW_G17R_STATE *St);
 static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result);
@@ -4404,6 +4416,50 @@ static BOOLEAN AgxwG17rKeepsRoot(const AGXW_G17R_STATE *St)
     return !AgxwG17rIsV27Recoverable(St->Boot) && agxw_g17_boot_recoverable(St->Boot);
 }
 
+/* DeviceLock held: the entries at Va under Root, level by level. UINT64_MAX is a
+ * table without a CPU address, an entry without VALID ends the walk. Returns the
+ * level it ended at, 3 when the page is mapped. */
+static ULONG AgxwG17rWalkLocked(AGXW_G17R_STATE *St, uint64_t Root, uint64_t Va, uint64_t Walk[3])
+{
+    const ULONG index[3] = {(ULONG)(Va >> 36), (ULONG)(Va >> 25) & 2047u, (ULONG)(Va >> 14) & 2047u};
+    uint64_t table = Root;
+
+    for (ULONG level = 0u; level < 3u; level++)
+    {
+        const uint64_t cpu = AgxwG17rResolveTableCpuLocked(St, table);
+        if (cpu == 0u)
+        {
+            Walk[level] = UINT64_MAX; /* no such table: not an empty entry */
+            return level;
+        }
+        Walk[level] = *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)cpu +
+                                                   (SIZE_T)index[level] * sizeof(uint64_t));
+        if ((Walk[level] & NTASI_AGX_UAT_PTE_VALID) == 0u)
+            return level;
+        table = Walk[level] & NTASI_AGX_UAT_OFFSET_MASK;
+    }
+    return 3u;
+}
+
+/* DeviceLock held, right before a command goes to the firmware. Every shader
+ * stage reads the first page of the code window, which all devices of a process
+ * share: a command that runs without it halts the GPU for everybody. Diagnosis
+ * only, once for each time the page goes away. */
+static VOID AgxwG17rNoteWindowBaseLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, UINT Fence, ULONG Where)
+{
+    uint64_t walk[3] = {0u, 0u, 0u};
+    ULONG level;
+
+    if (St->SharedContext == 0u || AgxwG17rProfileVaLimit(St) <= AGXW_42BIT_USC_EXEC_BASE)
+        return;
+    level = AgxwG17rWalkLocked(St, Vm->Root, AGXW_42BIT_USC_EXEC_BASE, walk);
+    if (level < 3u && Vm->WindowBaseSeen)
+        AgxwG17rRecord(St, AGXW_G17_DDI_JOB_SUBMIT, AGXW_G17_REASON_WINDOW_BASE,
+                       walk[level] == UINT64_MAX ? STATUS_NOT_FOUND : STATUS_SUCCESS, Where,
+                       ((ULONGLONG)level << 32) | Fence);
+    Vm->WindowBaseSeen = level == 3u;
+}
+
 /* DeviceLock held, after a recovery: whose address space the halts belong to and
  * what it holds at the fault address (AgxwG17RecoveryLog, diagnosis only). */
 static VOID AgxwG17rDescribeRecoveryLocked(AGXW_G17R_STATE *St)
@@ -4415,9 +4471,6 @@ static VOID AgxwG17rDescribeRecoveryLocked(AGXW_G17R_STATE *St)
     {
         struct agxw_g17_recovery_event *e = &log->events[i];
         const uint64_t va = (e->fault_address << 6) & ((UINT64_C(1) << 42) - 1u);
-        const ULONG index[3] = {(ULONG)(va >> 36), (ULONG)(va >> 25) & 2047u,
-                                (ULONG)(va >> 14) & 2047u};
-        uint64_t table = root;
 
         if (e->ordinal == 0u || e->root != 0u)
             continue;
@@ -4431,20 +4484,7 @@ static VOID AgxwG17rDescribeRecoveryLocked(AGXW_G17R_STATE *St)
         }
         if (e->fault_info == 0u || ((e->fault_info >> 17) & 0x3fu) != St->SharedContext)
             continue;
-        for (ULONG level = 0u; level < 3u; level++)
-        {
-            const uint64_t cpu = AgxwG17rResolveTableCpuLocked(St, table);
-            if (cpu == 0u)
-            {
-                e->walk[level] = UINT64_MAX; /* no such table: not an empty entry */
-                break;
-            }
-            e->walk[level] = *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)cpu +
-                                                          (SIZE_T)index[level] * sizeof(uint64_t));
-            if ((e->walk[level] & NTASI_AGX_UAT_PTE_VALID) == 0u)
-                break;
-            table = e->walk[level] & NTASI_AGX_UAT_OFFSET_MASK;
-        }
+        (VOID)AgxwG17rWalkLocked(St, root, va, e->walk);
     }
 }
 
@@ -9142,6 +9182,36 @@ static NTSTATUS AgxwG17rColdRestartLocked(AGXW_G17R_STATE *St)
     return STATUS_DEVICE_HARDWARE_ERROR;
 }
 
+/* DeviceLock held, PASSIVE: the one way back from AgxwG17RenderSocHold (W1),
+ * before the first use of the session. A session that is not held costs one
+ * look. Failure is the loss every later submit reports. */
+static NTSTATUS AgxwG17rSocReleaseLocked(AGXW_G17R_STATE *St)
+{
+    ULONGLONG start;
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONG result;
+
+    if (!AgxwG17rSocHeld(St))
+        return STATUS_SUCCESS;
+    start = KeQueryInterruptTime();
+    result = AgxwG17SessionSocReleaseLocked(St->Adapter);
+    if (result == AGXW_G17_SOC_COLD)
+        status = AgxwG17rColdRestartLocked(St); /* W8 */
+    else if (result == AGXW_G17_SOC_LOST)
+    {
+        status = STATUS_DEVICE_HARDWARE_ERROR; /* W9 */
+        AgxwG17rLose(St, St->SharedJob, AGXW_G17_JOB_ERR_STATE);
+        AgxwG17rDropOutstanding(St);
+    }
+    if (result != AGXW_G17_SOC_KEPT) /* W13 */
+        AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_SOC_RESTART, status, result,
+                       (KeQueryInterruptTime() - start) / 10u);
+    (VOID)InterlockedExchange64(&St->LastIdlePoll, (LONG64)KeQueryInterruptTime());
+    (VOID)AgxwCompletionArmPoll(St->Adapter);
+    AgxwG17SocSleepKick(St->Adapter);
+    return status;
+}
+
 /* Publish one generation, render or compute by the header's type (F73: the
  * pending queue keeps the header). Returns STATUS_SUCCESS, a refusal
  * (nothing written; a compute's ENOTSUPP class is STATUS_NOT_SUPPORTED), or
@@ -9358,6 +9428,7 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
     {
         agxw_g17_job_set_barriers(Vm->Job, Header->vdm_barrier, Header->cdm_barrier);
     }
+    AgxwG17rNoteWindowBaseLocked(St, Vm, Fence, where);
     result = compute ? agxw_g17_job_submit_compute_ex(Vm->Job, Payload, Bytes,
                                                       ComputeResourcePlan, Fence)
                      : agxw_g17_job_submit_ex(Vm->Job, Payload, Bytes, RenderResourcePlan,
@@ -9947,6 +10018,13 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_LOST,
                        STATUS_DEVICE_HARDWARE_ERROR, where, SubmissionFenceId);
         return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    status = AgxwG17rSocReleaseLocked(st);
+    if (!NT_SUCCESS(status))
+    {
+        AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_LOST, status, where,
+                       SubmissionFenceId);
+        return status;
     }
     /* A submit may come before the explicit resume (see below): after a power
      * loss it must not reach the session that went with it. */
@@ -11243,7 +11321,7 @@ BOOLEAN AgxwG17RenderWorkOutstanding(PAGXW_ADAPTER Adapter)
 
     return st != NULL && (InterlockedCompareExchange(&st->Outstanding, 0, 0) > 0 ||
                           InterlockedCompareExchange(&st->TimeoutPending, 0, 0) != 0 ||
-                          (st->IdleServiceMs != 0u &&
+                          (st->IdleServiceMs != 0u && !AgxwG17rSocHeld(st) &&
                            InterlockedCompareExchange(&st->Lost, 0, 0) == 0 &&
                            InterlockedCompareExchange(&st->PowerSuspended, 0, 0) == 0 &&
                            InterlockedCompareExchange(&st->DisplayOff, 0, 0) == 0 &&
@@ -11278,6 +11356,7 @@ BOOLEAN AgxwG17RenderIdlePollDue(PAGXW_ADAPTER Adapter)
         InterlockedCompareExchange(&st->RefusalCountPending, 0, 0) != 0)
         return TRUE;
     if (InterlockedCompareExchange(&st->Lost, 0, 0) != 0 ||
+        AgxwG17rSocHeld(st) ||
         st->Boot == NULL || !st->Boot->running || st->Boot->faulted)
         return FALSE;
     now = KeQueryInterruptTime();
@@ -11312,7 +11391,7 @@ BOOLEAN AgxwG17RenderIsPowerSuspended(PAGXW_ADAPTER Adapter)
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
 
     return st != NULL &&
-           InterlockedCompareExchange(&st->PowerSuspended, 0, 0) != 0;
+           (InterlockedCompareExchange(&st->PowerSuspended, 0, 0) != 0 || AgxwG17rSocHeld(st));
 }
 
 _Use_decl_annotations_
@@ -11462,6 +11541,7 @@ NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter, BOOLEAN PowerOffGpu)
                 AgxwG17rPollLocked(st);
             }
             (VOID)InterlockedExchange(&st->PowerSuspended, 1);
+            (VOID)AgxwG17rSocReleaseLocked(st);
             if (PowerOffGpu)
                 offStatus = AgxwG17SessionSuspendGpuOffLocked(Adapter);
         }
@@ -11489,6 +11569,7 @@ NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter, BOOLEAN PowerOffGpu)
         idle = (st->InflightSlot == 0u && st->PendingCount == 0u &&
                 InterlockedCompareExchange(&st->Outstanding, 0, 0) == 0);
         (VOID)InterlockedExchange(&st->PowerSuspended, 1);
+        (VOID)AgxwG17rSocReleaseLocked(st);
         if (st->Boot != NULL && st->Boot->running && !st->Boot->faulted &&
             st->Boot->current_effort != 0u)
             (VOID)agxw_g17_boot_set_effort(st->Boot, 0u);
@@ -11513,6 +11594,7 @@ NTSTATUS AgxwG17RenderResume(PAGXW_ADAPTER Adapter)
         return STATUS_SUCCESS;
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    status = AgxwG17rSocReleaseLocked(st);
     if (AgxwG17rPowerLostLocked(st))
         status = AgxwG17rColdRestartLocked(st);
     wasSuspended = (InterlockedExchange(&st->PowerSuspended, 0) != 0);
@@ -11527,6 +11609,70 @@ NTSTATUS AgxwG17RenderResume(PAGXW_ADAPTER Adapter)
     if (wasSuspended)
         (VOID)AgxwCompletionArmPoll(Adapter);
     return status;
+}
+
+/* DeviceLock held: anything that still runs, waits or was not reported, or
+ * that ended less than AGXW_G17R_SOC_QUIET_100NS ago (W7). */
+static BOOLEAN AgxwG17rSocBusyLocked(AGXW_G17R_STATE *St)
+{
+    const ULONGLONG now = KeQueryInterruptTime();
+    const ULONGLONG work = (ULONGLONG)InterlockedCompareExchange64(&St->LastWorkTime, 0, 0);
+    const ULONGLONG retire = (ULONGLONG)InterlockedCompareExchange64(&St->LastRetireTime, 0, 0);
+    const ULONGLONG last = work > retire ? work : retire;
+
+    return St->InflightSlot != 0u || St->PendingCount != 0u || St->Fences.count != 0u ||
+           InterlockedCompareExchange(&St->Outstanding, 0, 0) != 0 ||
+           InterlockedCompareExchange(&St->TimeoutPending, 0, 0) != 0 ||
+           InterlockedCompareExchange(&St->TaWatchActive, 0, 0) != 0 ||
+           now < last || now - last < AGXW_G17R_SOC_QUIET_100NS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwG17RenderSocHold(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    NTSTATUS status;
+
+    if (st == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    if (AgxwG17rSocHeld(st))
+        status = STATUS_SUCCESS;
+    else if (Adapter->Stopping || Adapter->PnpRetainedStop || st->Boot == NULL ||
+             !st->Boot->running || st->Boot->faulted ||
+             InterlockedCompareExchange(&st->PowerSuspended, 0, 0) != 0 ||
+             InterlockedCompareExchange(&st->Lost, 0, 0) != 0 ||
+             InterlockedCompareExchange(&Adapter->G17GpuOff, 0, 0) != 0)
+        status = STATUS_INVALID_DEVICE_STATE;
+    else if (AgxwG17rSocBusyLocked(st))
+        status = STATUS_DEVICE_BUSY;
+    else if (st->Boot->current_effort != 0u)
+    {
+        (VOID)agxw_g17_boot_set_effort(st->Boot, 0u);
+        status = STATUS_DEVICE_BUSY; /* the firmware is given its time to see it */
+    }
+    else if (!AgxwG17rIdlePollLocked(st, KeQueryInterruptTime())) /* W4 */
+        status = STATUS_INVALID_DEVICE_STATE;
+    else
+        status = AgxwG17SessionSocHoldLocked(Adapter);
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    return status;
+}
+
+_Use_decl_annotations_
+VOID AgxwG17RenderSocRelease(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    if (st == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    (VOID)AgxwG17rSocReleaseLocked(st);
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
 }
 
 _Use_decl_annotations_
@@ -12532,6 +12678,10 @@ static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St, BOOLEAN DeferCrossVmDrain
     if (AgxwG17rTakeTimeoutLocked(St))
         return;
     if (InterlockedCompareExchange(&St->Lost, 0, 0) != 0)
+        return;
+    /* Held for a SoC sleep: nothing to service but a message (W1, W6). */
+    if (AgxwG17rSocHeld(St) && (!AgxwG17IrqRingHasPending(St->Adapter) ||
+                                !NT_SUCCESS(AgxwG17rSocReleaseLocked(St))))
         return;
     if (St->Boot != NULL && St->Boot->current_effort != 0u)
     {

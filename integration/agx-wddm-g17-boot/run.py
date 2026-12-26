@@ -21,6 +21,53 @@ PINNED_TRACE_V1_SHA256 = "853749f413947dc4f7ce7c0ae8b9f916e9589e6d07f307f6ad0e2d
 TRACE_V1_SIZE = 784
 TRACE_V2_SIZE = 1024
 TRACE_V3_SIZE = 1184  # stage B group 3: + struct agxw_kmd_wait_record
+# Mutants of the code after a power loss or a SoC sleep: replayed with those
+# sections alone.
+SLEEP_MUTANTS = [
+    ("hold-reads-a-coprocessor", "    b->soc_saved[0] = sgx_read(b, PMGR_GPX);\n",
+     "    b->soc_saved[0] = sgx_read(b, PMGR_GPX) + 0u * hw_read32(b, AGXW_G17_WINDOW_GFX, CPU_CONTROL);\n",
+     "S1 S14"),
+    ("hold-ignores-the-floor", "b->current_effort != 0u || b->roles", "b->roles", "S2: a floor set"),
+    ("hold-ignores-a-report", "|| agxw_g17_boot_reports_need_wake(b))\n        return AGXW_G17_BOOT_ERR_BUSY",
+     ")\n        return AGXW_G17_BOOT_ERR_BUSY", "S2: a report waiting"),
+    ("held-access-let-through", "    if (!b->soc_held)\n        return 0;", "    if (b != NULL)\n        return 0;",
+     "S3: a doorbell"),
+    ("held-stop-allowed", "b->retained_stop == 0u) || b->soc_held ||", "b->retained_stop == 0u) ||",
+     "S3: no stop"),
+    ("held-tlb-swallowed", "static int tlb_off(struct agxw_g17_boot *b)\n{\n",
+     "static int tlb_off(struct agxw_g17_boot *b)\n{\n    if (b->soc_held)\n        return 1;\n",
+     "S3: a TLB invalidation"),
+    ("restart-without-a-sleep", "    if (slept == 0u)\n", "    if (0)\n", "S5: no sleep"),
+    ("raise-not-waited-for", "PS_ACTUAL(v = sgx_read(b, offset)) != PS_ACTIVE; i++)",
+     "PS_ACTUAL(v = sgx_read(b, offset)) != PS_ACTIVE && i < 1; i++)", "S7"),
+    ("gfx-before-gfx1", "order[AGXW_G17_ROLES] = {AGXW_G17_ROLE_GFX1, AGXW_G17_ROLE_GFX};\n    uint32_t v,",
+     "order[AGXW_G17_ROLES] = {AGXW_G17_ROLE_GFX, AGXW_G17_ROLE_GFX1};\n    uint32_t v,", "S4 S6 S14"),
+    ("mailbox-left-off", "hw_read32(b, w, I2A_CONTROL) | CONTROL_RECV_ENABLE", "hw_read32(b, w, I2A_CONTROL)",
+     "S7"),
+    ("gating-forgotten", "    sgx_write(b, GATING_CONTROL, sgx_read(b, GATING_CONTROL) & ~GATING_DISABLE);\n",
+     "", "S4 S6 S14"),
+    ("boot-control-forgotten", "    if (v == 0x30000u)\n        sgx_write(b, BOOT_CONTROL, v | 1u);\n    else if",
+     "    if (v == 0x30000u)\n        (void)v;\n    else if", "S4 S6 S14"),
+    ("cold-epmap-reply", "        if (b->warm)\n        {", "        if (0)\n        {", "S7"),
+    ("ring-from-before", "        r->rx.head = r->rx.count = 0;\n", "", "S8: the old message"),
+    ("flags-from-before", "        r->hello_done = r->epmap_done = r->iop_ack = r->ap_ack = r->crashed = 0;\n", "",
+     "S8 S10"),
+    ("set-run-bit-ignored", "    if (b->roles[0].cpu_started || b->roles[1].cpu_started)\n", "    if (0)\n", "S9"),
+    ("cold-patience", "b->warm ? RTKIT_WARM_WAIT_US : RTKIT_WAIT_US", "RTKIT_WAIT_US", "S8 S10"),
+    ("failed-restart-left-open", "        agxw_g17_boot_fault(b, status, b->trace.detail);\n", "", "S9"),
+    ("faulted-touched-after-a-sleep", "if (slept != 0u || memory_lost(b) != AGXW_G17_POWER_KEPT || soc_raise",
+     "if (memory_lost(b) != AGXW_G17_POWER_KEPT || soc_raise", "S11: after a sleep"),
+    ("owed-stop-forgotten", "        power_hook(b, AGXW_G17_POWER_HOOK_ON);\n        cpu_stop_all(b);\n",
+     "        power_hook(b, AGXW_G17_POWER_HOOK_ON);\n", "S11: without one"),
+    ("new-memory-not-seen", "    if (memory_lost(b) != AGXW_G17_POWER_KEPT)\n    {\n", "    if (0)\n    {\n", "S12"),
+    ("auto-state-lost", "    return v | (saved & PS_AUTO) | PS_ACTIVE;", "    return v | (saved & 0u) | PS_ACTIVE;",
+     "S13 S15"),
+    ("auto-enable-lost", "(b->soc_saved[index] & PS_AUTO_ENABLE));", "0u);", "S4 S6 S14"),
+    ("handler-not-told-restart", "    power_hook(b, AGXW_G17_POWER_HOOK_RESTART);\n", "", "S4 S6 S14"),
+    ("power-on-note-dropped", "        if ((status = send(b, role, EP_CONTROL, POWER_TRANSITION_END)) != 0)\n"
+     "            return status;\n    return 0;", "        (void)status;\n    return 0;", "S4 S6 S14"),
+]
+POWER_MUTANTS = {"idle-domain-is-a-loss", "upper-root-not-seen"} | {m[0] for m in SLEEP_MUTANTS}
 TIMESTAMP_OFFSET = 216  # offsetof(struct agxw_g17_boot_trace, timestamp), uint64
 
 
@@ -159,7 +206,13 @@ def main():
              "    if (hz != UINT64_C(24000000) || hz % 1000000u != 0u",
              "1 GHz (boot 160): admitted and RUNNING"),
             ("deadline-24mhz-constant", "now - start >= (uint64_t)deadline_us * b->ticks_per_us",
-             "now - start >= (uint64_t)deadline_us * 24u", "expires at")]:
+             "now - start >= (uint64_t)deadline_us * 24u", "expires at"),
+            ("idle-domain-is-a-loss", "    return memory_lost(b);\n",
+             "    if (PS_ACTUAL(sgx_read(b, PMGR_GFX)) != PS_ACTIVE)\n"
+             "        return AGXW_G17_POWER_LOST_ROOT;\n"
+             "    return memory_lost(b);\n", "R6: a GFX word"),
+            ("upper-root-not-seen", "ld64(g[AGXW_G17_REGION_TTBS].cpu, 8) != (b->trace.upper_root | TTB_VALID)",
+             "0", "R2: a new TTBAT root 1"), *SLEEP_MUTANTS]:
             assert boot_c.count(old) == 1, name
             d = out / ("mutant-" + name)
             d.mkdir()
@@ -167,7 +220,9 @@ def main():
             mb = [str(x) if x != core / "agxw_agx3_boot.c" else str(d / "agxw_agx3_boot.c") for x in build]
             mb[mb.index("-o") + 1] = str(d / "replay")
             assert run(mb, "mutant-" + name + "-build.log") == 0, "mutant build " + name
-            mrc = run([d / "replay", d], "mutant-" + name + ".log", timeout=900)
+            # A power-loss mutant needs only those sections (seconds, not the whole replay).
+            section = ["power"] if name in POWER_MUTANTS else []
+            mrc = run([d / "replay", d, *section], "mutant-" + name + ".log", timeout=900)
             mlog = (out / ("mutant-" + name + ".log")).read_text()
             fails = [l for l in mlog.splitlines() if l.startswith("FAIL") and witness in l]
             killed = mrc != 0 and bool(fails)

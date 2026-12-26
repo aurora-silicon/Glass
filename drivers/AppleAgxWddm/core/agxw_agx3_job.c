@@ -1979,10 +1979,10 @@ static void encode_scene_record(const struct agxw_g17_job *j, uint32_t slot, uin
     put64(dst, 0x4cu, 1u);
 }
 
-/* Every record the open writes into a zeroed graph for the two allocators:
+/* Every record the open writes into a zeroed graph for the parameter buffer:
  * the PB manager (state, control with its host reset request at +0x60,
- * counter, block table; g17/fw/buffer.rs State/Control) with scenes 1..K, and
- * the USC owner (pool state). The open and the hand-off scrub (item 92). */
+ * counter, block table; g17/fw/buffer.rs State/Control) with scenes 1..K. The
+ * open, the hand-off scrub (item 92) and a reset that ended a render. */
 static int encode_allocator_records(struct agxw_g17_job *j, uint8_t *g)
 {
     const uint32_t nb = job_pb_blocks(j);
@@ -2022,8 +2022,6 @@ static int encode_allocator_records(struct agxw_g17_job *j, uint8_t *g)
     /* This job owns scenes 1..K (64-byte M5 metrics/scene spacing). */
     for (uint32_t slot = 0; slot < AGXW_G17_JOB_MAX_INFLIGHT; slot++)
         encode_scene_record(j, slot, g + slot_scene_off(slot));
-    if (!j->common_ready)
-        encode_usc_owner(j, g);
     return 0;
 }
 
@@ -2065,6 +2063,8 @@ static int build_job_graph(struct agxw_g17_job *j)
     g = j->graph.cpu;
     put64(g, SCHEDULER, SIGNALS_HIGH + SUBMITTED);
     put32(g, SCHEDULER + 0x10u, 0x50u);
+    if (!j->common_ready)
+        encode_usc_owner(j, g);
     if ((status = encode_allocator_records(j, g)) != 0 || (status = encode_descriptors(j, g)) != 0)
         return status;
     /* Item 52: generation N restores exactly these bytes. */
@@ -5350,6 +5350,9 @@ static void recovery_describe(struct agxw_g17_job *j)
         const struct agxw_g17_job_inflight_entry *ie =
             &j->inflight[(j->inflight_head + i) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u)];
         const uint32_t compute = ie->phase == AGXW_G17_JOB_PHASE_COMPUTE;
+        if (!compute && e->draws == 0u)
+            (void)agxw_g17_job_read_timestamps(j, ie->generation, &j->recovery.draw_start, NULL,
+                                               NULL, NULL);
         *(compute ? &e->computes : &e->draws) += 1u;
         e->newest[compute] = ie->generation;
     }
@@ -5481,13 +5484,42 @@ static int recovery_clear_targets(struct agxw_g17_job *j)
     return 0;
 }
 
+/* The parameter buffer is one for the renders of every process. A render the
+ * reset ended keeps the pages it had taken, and its half written scene. Start
+ * the buffer again as the open makes it: the list, the records and the ring
+ * counters in PB slot 0 together (item 92), under a new token, which tells the
+ * firmware that this is another buffer (drm_aurora never gives a render the
+ * buffer of one that failed). The shader pool stays: compute uses it too, and
+ * it needs a release message to start again. Nothing runs on the GPU here. */
+static int recovery_reset_parameter_buffer(struct agxw_g17_job *j)
+{
+    struct agxw_g17_job_object *objects[4] = {&j->page_list, &j->metrics, &j->scene, &j->discard};
+    uint8_t *g = j->graph.cpu, *config = j->queues.cpu + config_at[0] + 0x100u;
+    uint64_t umad[4];
+    uint32_t pb[4];
+    int status;
+
+    if ((status = encode_slots(j, pb, umad)) != 0)
+        return status;
+    for (uint32_t i = 0; i < 4u; i++)
+        memset(objects[i]->memory.cpu, 0, (size_t)objects[i]->bytes);
+    memset(g + PM, 0, USC - PM);
+    if ((status = encode_page_list(j)) != 0 || (status = encode_allocator_records(j, g)) != 0)
+        return status;
+    write_slots(j, pb, NULL);
+    put64(config, AGXW_G17_CHANNEL_PB_TOKEN, get64(config, AGXW_G17_CHANNEL_PB_TOKEN) + 1u);
+    j->recovery.pb_resets++;
+    barrier(j);
+    return 0;
+}
+
 int agxw_g17_job_recover(struct agxw_g17_job *j)
 {
     struct agxw_g17_job_recovery *r;
     struct agxw_g17_compute_objects objects;
     struct agxw_g17_compute_registration reg;
     uint32_t draws = 0u, computes = 0u;
-    int status;
+    int status, ended_draw = 0;
 
     if (j == NULL || j->boot == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
@@ -5541,7 +5573,11 @@ int agxw_g17_job_recover(struct agxw_g17_job *j)
     }
 
     r->pool_completed[1] = get64(j->graph.cpu, USC + USC_COMPLETED);
-    if ((status = recovery_clear_targets(j)) != 0)
+    for (uint32_t i = 0; i < j->inflight_count; i++)
+        ended_draw |= j->inflight[(j->inflight_head + i) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u)].phase ==
+                      AGXW_G17_JOB_PHASE_DRAW;
+    if ((status = recovery_clear_targets(j)) != 0 ||
+        (ended_draw && (status = recovery_reset_parameter_buffer(j)) != 0))
     {
         r->failed++;
         return r->last_status = status;
