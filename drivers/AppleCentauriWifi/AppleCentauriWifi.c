@@ -1182,7 +1182,6 @@ NTSTATUS WifiPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated
     /* Tunables first: the capabilities below depend on them. */
     WifiTuneLoad(w);
     if (NT_SUCCESS(status)) {
-        CenRegisterStandby(&w->Bus, WifiStandbyQuiet, w);
         /* The station capabilities must be published before WifiCx calls
          * EvtWifiDeviceCreateAdapter, which happens after this callback returns. */
         status = WifiCxSetCapabilities(w); record[4] = (ULONG)status;
@@ -1275,6 +1274,9 @@ NTSTATUS WifiEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
         if (w->DataTimer && InterlockedCompareExchange(&w->DisplayOff, 0, 0) == 0)
             WdfTimerStart(w->DataTimer, WDF_REL_TIMEOUT_IN_US(w->Tune.DataIdleUs));
     }
+    /* Register standby quiet only after start completes so a display-off during
+     * bring-up cannot silence CenStart/WifiRadioStart mid-handshake. */
+    CenRegisterStandby(&w->Bus, WifiStandbyQuiet, w);
     return status;
 }
 NTSTATUS WifiExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {

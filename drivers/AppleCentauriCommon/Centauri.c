@@ -100,10 +100,15 @@ BOOLEAN CenHealthy(CEN_DEVICE *C) {
     }
     return TRUE;
 }
+/* CenHealthy() also fails without a fault, while the bus quiets the radio for
+ * a standby; LastError is then still a success and must not be returned. */
+static NTSTATUS CenUnhealthy(CEN_DEVICE *C) {
+    return NT_SUCCESS(C->LastError) ? STATUS_DEVICE_NOT_READY : C->LastError;
+}
 static NTSTATUS CenWait(CEN_DEVICE *C, ULONG Offset, ULONG Expected) {
     UINT64 deadline = CenNow() + 2000;
     do {
-        if (!CenHealthy(C)) return C->LastError;
+        if (!CenHealthy(C)) return CenUnhealthy(C);
         if (CenRead(C, Offset) == Expected) return STATUS_SUCCESS;
         CenDelay(1);
     } while (CenNow() < deadline);
@@ -324,7 +329,7 @@ NTSTATUS CenMessage(CEN_DEVICE *C, const VOID *Message, USHORT Length) {
     CenDoorbell(C, C->Doorbell, C->Function == CEN_BETA ? next : 1);
     deadline = CenNow() + (alpha ? 2000 : 1500);
     while (CenIndex(C, 1, 0) != next || (!alpha && CenIndex(C, 0, 0) != next)) {
-        if (!CenHealthy(C)) return C->LastError;
+        if (!CenHealthy(C)) return CenUnhealthy(C);
         if (CenNow() >= deadline) return CenFault(C, STATUS_IO_TIMEOUT);
         CenDelay(1);
     }
