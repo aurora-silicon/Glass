@@ -520,6 +520,7 @@ NTSTATUS AppleMcaAmpOutputEnableAll(PNTASI_MCA_ADAPTER Adapter,
             if (!NT_SUCCESS(status)) {
                 Adapter->SafetyProgrammedDvc[i] = 0xFF;
                 first_error = status;
+                any = TRUE;
                 break;
             }
             {
