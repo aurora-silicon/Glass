@@ -255,6 +255,74 @@ P10. The panel was on at hibernation with no child D3 first. The resume
     turns it on through SetPanelPower, which owns the external and cursor
     ordering.
 
+### S2R: the firmware check, the display DARTs and the DCP's SoC sleep vote
+
+The S2R power-down at panel off (asi_direct_session_s2r_suspend) and the
+warm restart at panel on (asi_direct_session_s2r_resume) are the DCP's
+whole part in a SoC sleep: Linux's dcp_s2r_restart(real) after a real sleep
+runs the same domains-on, streams-on and RTKit warm restart as a DPMS on.
+What a SoC sleep adds is that the DARTs' registers went through a power
+loss, and that AppleCpuFreqPep needs the DCP role's vote. The failure
+list, written before the code:
+
+S1. A firmware whose S2R call tags are not known. Linux's 27.3 table has
+    no set_power_state, pipe or release tags, and an empty or wrong tag
+    panics the firmware. Only H17G and 27.2 are S2R-capable
+    (asi_dcp_h17g_client_s2r_capable); on any other firmware the suspend
+    does nothing, the session stays RUNNING, the panel goes dark through
+    the blank alone and nothing votes.
+S2. A board picked by its pointer (`Board == &asi_dcp_board_j813`) leaves
+    every other T8142 board (J815) without S2R, and a new board would need
+    a code change. The board table carries the capability
+    (`s2r_t8142`), and the registry knob still decides.
+S3. The DARTs lost their state in the sleep. Linux never writes the
+    display DARTs' TCR or TTBR; the sleep engine restores them as they
+    were. The power-up reads them back before anything uses them: PROTECT,
+    PROTECT_LOCK and each watched stream's TCR and TTBR (dcp DART 23/24,
+    disp0 DART 0/16) must equal what the power-down read. If they differ,
+    the power-up fails (-40), the session goes FAULTED and the display
+    stays off. Nothing writes those registers back, because the DCP
+    firmware's tables are not ours to rebuild.
+S4. A stream that was off with no table can read a different table word
+    after a real sleep (Linux v27_same). A TTBR that changed is not a loss
+    only when the stream was off at the power-down and neither word has
+    the valid bit. Every other change is a loss.
+S5. A DART that came back reset: no watched stream translates or
+    bypasses, and none has a valid table word. A reset DART can equal a
+    snapshot that was itself taken from a reset DART, so this is checked
+    on its own.
+S6. A loss found once and then forgotten: the FAULTED recovery runs the
+    power-down again, which would take a new snapshot of the lost state,
+    and the next power-up would pass. The loss is latched; every later
+    power-up fails at once.
+S7. The DART read while its power domain is off, which raises an SError.
+    Either DART is read only while all three display domains (DISP_SYS,
+    DISP_FE, DISP_CPU) report a non-zero actual state, at the power-down
+    and at the power-up. A domain that is off at the power-down gives no
+    snapshot; with no snapshot the power-up checks S5 only. A power-up
+    whose domains are not up within 5 ms fails without reading.
+S8. The vote given before the DCP stopped. The DCP role votes only after
+    the power-down returned 0: CPU stopped, dcp DART streams off and
+    flushed, domains off.
+S9. A vote left in place while the DCP runs again. The power-up clears
+    it (AppleSocSleepMemberStarting) before its first register write. A
+    power-down that fails votes nothing, and its rollback's power-up
+    clears nothing that was not there (gate item 16).
+S10. A vote the PEP lost at the start of an epoch (its QUERY clears every
+    vote): the gate callback votes again from the member's state.
+S11. The owner stops (driver stop or unload) with the vote in place: the
+    stop leaves the member (AppleSocSleepMemberLeave) and unregisters the
+    gate callback before the run can go away.
+S12. The vote turned on by the S2R knob alone. It has its own knob,
+    `DcpSocSleep` (DWORD, AppleAgxWddm Parameters, absent = 0), and needs
+    `DcpS2rEnable` as well: without the S2R power-down nothing is ever
+    stopped.
+S13. An external display owns the panel path: its panel power does not
+    run the S2R power-down, so nothing votes.
+S14. Hibernation with the vote in place: the generation word changes with
+    Aura's boot tag, so Starting says cold; the resume path is the same
+    warm restart, and the DART check (S3, S5) decides.
+
 ## Tests
 
 The RTKit flags are tested in AppleRtkitRuntimeCoreTests.c next to the

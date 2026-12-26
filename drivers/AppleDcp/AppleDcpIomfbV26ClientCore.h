@@ -318,4 +318,12 @@ int asi_dcp_h17g_client_s2r_power(struct asi_dcp_h17g_client *client,
  */
 int asi_dcp_h17g_client_s2r_release(struct asi_dcp_h17g_client *client);
 
+/*
+ * Whether this firmware's S2R calls are known: H17G (26.x) and 27.2. Linux's
+ * 27.3 table has no set_power_state, pipe or release tags, and a call with a
+ * wrong tag panics the firmware, so 27.3 (and an uninitialized client) is
+ * not capable and the caller must not start the S2R sequence.
+ */
+bool asi_dcp_h17g_client_s2r_capable(const struct asi_dcp_h17g_client *client);
+
 #endif
