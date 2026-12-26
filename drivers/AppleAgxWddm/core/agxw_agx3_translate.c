@@ -416,7 +416,8 @@ int agxw_g17_validate_m5_reference_depth(const struct agxw_g17_render_command *c
     if (width < 1u || width > AGXW_G17_M5_MAX_RENDER_DIMENSION || height < 1u ||
         height > AGXW_G17_M5_MAX_RENDER_DIMENSION || command->layers < 1u ||
         command->layers > 2048u ||
-        !(command->samples == 1u || command->samples == 2u || command->samples == 4u))
+        !(command->samples == 1u || command->samples == 2u || command->samples == 4u ||
+          command->samples == 8u))
         return AGXW_G17_TRANSLATE_ZLS_FIELDS;
     if (has_zls)
     {
@@ -459,7 +460,7 @@ int agxw_g17_validate_m5_reference_depth(const struct agxw_g17_render_command *c
         compressed = plane->compression_base != 0u;
         if ((plane->base & 0x7fu) != 0u || (plane->compression_base & 0x7fu) != 0u ||
             (!compressed && plane->compression_stride != 0u) ||
-            (compressed && (sample_width < 16u || sample_height < 16u)))
+            (compressed && (sample_width < 16u || sample_height < 16u || command->samples == 8u)))
             return AGXW_G17_TRANSLATE_ZLS_FIELDS;
         expected_control |= command->zls_control & transfers;
         if (compressed)
@@ -483,9 +484,13 @@ int agxw_g17_validate_m5_reference_depth(const struct agxw_g17_render_command *c
             tile_width = 64u;
             tile_height = 32u;
             break;
-        default: /* 16: four samples of four bytes */
+        case 16u:
             tile_width = 32u;
             tile_height = 32u;
+            break;
+        default: /* 32: eight samples of four bytes */
+            tile_width = 32u;
+            tile_height = 16u;
             break;
         }
         if (zls_width >= tile_width && zls_height >= tile_height)
@@ -568,29 +573,24 @@ int agxw_g17_admit_reference_render(const struct agxw_g17_render_command *comman
 {
     const struct agxw_g17_uapi_stamps *v = &command->vertex_timestamps;
     const struct agxw_g17_uapi_stamps *f = &command->fragment_timestamps;
-    int sample_layout;
+    int sample_layout = (command->utile_width == 32u && command->utile_height == 32u) ||
+                        (command->utile_width == 32u && command->utile_height == 16u) ||
+                        (command->utile_width == 16u && command->utile_height == 16u);
 
     switch (command->samples)
     {
     case 1:
-        sample_layout = (command->utile_width == 32u && command->utile_height == 32u) ||
-                        (command->utile_width == 32u && command->utile_height == 16u) ||
-                        (command->utile_width == 16u && command->utile_height == 16u);
         break;
     case 2:
-        sample_layout = ((command->utile_width == 32u && command->utile_height == 32u) ||
-                         (command->utile_width == 32u && command->utile_height == 16u) ||
-                         (command->utile_width == 16u && command->utile_height == 16u)) &&
-                        command->sample_size >= 8u && command->sample_size <= 64u &&
-                        (command->sample_size & 7u) == 0u &&
-                        command->multisample_control == 0x44ccu;
-        break;
     case 4:
-        sample_layout = ((command->utile_width == 32u && command->utile_height == 16u) ||
-                         (command->utile_width == 16u && command->utile_height == 16u)) &&
-                        command->sample_size >= 8u && command->sample_size <= 32u &&
-                        (command->sample_size & 7u) == 0u &&
-                        command->multisample_control == UINT64_C(0xeaa26e26);
+    case 8:
+        /* A tile holds 2048 samples and AGXW_G17_TRANSLATE_TILE_CAPACITY bytes;
+         * the translation checks the bytes. The sample positions are the
+         * program's own choice. */
+        if (command->sample_size < 8u || (command->sample_size & 7u) != 0u ||
+            (uint32_t)command->utile_width * command->utile_height * command->samples >
+                AGXW_G17_M5_MAX_TILE_SAMPLES)
+            sample_layout = 0;
         break;
     default:
         sample_layout = 0;
@@ -660,6 +660,9 @@ static int translate_render_command_with_capacity(
         break;
     case 4:
         samples_log2 = 2;
+        break;
+    case 8:
+        samples_log2 = 3;
         break;
     default:
         return AGXW_G17_TRANSLATE_SAMPLES;
@@ -831,7 +834,7 @@ static uint64_t isp_sample_control(const struct agxw_g17_render_command *command
     }
     else
     {
-        value = units >> 2;
+        value = command->samples == 8u ? units >> 1 : units >> 2;
     }
     return (value & 0x1fu) << 16;
 }
