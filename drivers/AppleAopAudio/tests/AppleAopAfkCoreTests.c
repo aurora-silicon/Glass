@@ -259,6 +259,19 @@ static void test_endpoint_handshake(void)
                                       &ev) == NTASI_AOP_OK);
     check(ev.action == NTASI_AOP_ACT_NONE);
 
+    /*
+     * A sleep answer, and the start answer that follows a wake, leave a
+     * running endpoint running (aop.rs sleep_answered).
+     */
+    check(ntasi_aop_afk_endpoint_recv(&ep, ((uint64_t)NTASI_AOP_AFK_OPC_SLEEP_ACK << 48),
+                                      &ev) == NTASI_AOP_OK);
+    check(ev.action == NTASI_AOP_ACT_NONE);
+    check(ep.state == NTASI_AOP_EP_RUNNING);
+    check(ntasi_aop_afk_endpoint_recv(&ep, ((uint64_t)NTASI_AOP_AFK_OPC_START_ACK << 48),
+                                      &ev) == NTASI_AOP_OK);
+    check(ev.action == NTASI_AOP_ACT_NONE);
+    check(ep.state == NTASI_AOP_EP_RUNNING);
+
     /* An unknown opcode fails closed rather than being ignored. */
     {
         struct ntasi_aop_afk_endpoint bad = ep;
