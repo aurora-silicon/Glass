@@ -1775,10 +1775,22 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
             if (adapter->IsJ804Unified &&
                 adapter->J804ExtraResources.windows[5].start != 0u &&
                 adapter->J804ExtraResources.windows[5].length != 0u) {
-                dcpMboxPhys = adapter->J804ExtraResources.windows[5].start;
-                dcpMboxLen = (uint32_t)adapter->J804ExtraResources.windows[5].length;
-                dcpPostOffice = 1u;
-                resolved = TRUE;
+                struct asi_direct_range poWindows[ASI_DIRECT_RESOURCE_COUNT + 1u];
+
+                RtlCopyMemory(poWindows, adapter->J813UnifiedResources.display,
+                              sizeof(adapter->J813UnifiedResources.display));
+                poWindows[ASI_DIRECT_RESOURCE_COUNT].start =
+                    adapter->J804ExtraResources.windows[5].start;
+                poWindows[ASI_DIRECT_RESOURCE_COUNT].length =
+                    adapter->J804ExtraResources.windows[5].length;
+                resolved = asi_dcp_resolve_mailbox_from_windows(
+                               poWindows,
+                               ASI_DIRECT_RESOURCE_COUNT + 1u,
+                               gpuGen,
+                               &dcpMboxPhys,
+                               &dcpMboxLen,
+                               &dcpPostOffice)
+                               ? TRUE : FALSE;
             } else if (asi_dcp_resolve_mailbox_from_windows(
                            adapter->J813UnifiedResources.display,
                            ASI_DIRECT_RESOURCE_COUNT,

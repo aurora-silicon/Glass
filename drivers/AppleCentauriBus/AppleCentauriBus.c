@@ -298,11 +298,6 @@ static NTSTATUS LoadFirmware(BUS_CONTEXT *b) {
         {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j813-ftab.bin",0x24},
         {L"\\SystemRoot\\System32\\drivers\\AppleN1-25G76.ftab",0x24},
     };
-    static const FTAB_PATH j804Paths[3]={
-        {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j804-ftab.bin",0x22},
-        {L"\\SystemRoot\\System32\\drivers\\j804-ftab-ticket.bin",0x22},
-        {L"\\SystemRoot\\System32\\drivers\\j804-ftab.bin",0x22},
-    };
     static const FTAB_PATH t6050Paths[8]={
         {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j714s-ftab.bin",0x22},
         {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j716s-ftab.bin",0x22},
@@ -314,8 +309,8 @@ static NTSTATUS LoadFirmware(BUS_CONTEXT *b) {
         {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\k116c-ftab.bin",0x22},
     };
     BOOLEAN isT605x=(b->ChipId==0x6050u || b->ChipId==0x6051u);
-    const FTAB_PATH *paths=isT605x?t6050Paths:(b->Pcie.t8152?j804Paths:j813Paths);
-    ULONG pathCount=isT605x?RTL_NUMBER_OF(t6050Paths):(b->Pcie.t8152?RTL_NUMBER_OF(j804Paths):RTL_NUMBER_OF(j813Paths));
+    const FTAB_PATH *paths=isT605x?t6050Paths:(b->Pcie.t8152?NULL:j813Paths);
+    ULONG pathCount=isT605x?RTL_NUMBER_OF(t6050Paths):(b->Pcie.t8152?0u:RTL_NUMBER_OF(j813Paths));
     WDFKEY key;ULONG length=0,type=0,i,adtBoardId=0;
     NTSTATUS status,lastStatus=STATUS_OBJECT_NAME_NOT_FOUND;
     b->BoardId=(isT605x || b->Pcie.t8152)?0x22:0x24;
@@ -577,7 +572,7 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     } BUS_MMIO_PROFILE;
     static const BUS_MMIO_PROFILE kProfiles[3]={
         {0x8142u,0x24u,0u,{0x1cb0000000ULL,0x488000000ULL,0x488028000ULL,0x48f010000ULL,0x39a000300ULL,0xb80000000ULL},0ULL,0ULL},
-        {0x8152u,0x22u,1u,{0x1cb0000000ULL,0x388000000ULL,0x388028000ULL,0x38f010000ULL,0x31a00000cULL,0xb80000000ULL},0ULL,0ULL},
+        {0x8152u,0x22u,1u,{0x1cb0000000ULL,0x388000000ULL,0x388028000ULL,0x38f010000ULL,0ULL,0xb80000000ULL},0x31a000000ULL,0x31a044000ULL},
         {0x6050u,0x22u,0u,{0x1cb0000000ULL,0x410000000ULL,0x410028000ULL,0x417010000ULL,0ULL,0xb80000000ULL},0x29c000000ULL,0x29c044000ULL},
     };
     BUS_CONTEXT *b=BusContext(Device);

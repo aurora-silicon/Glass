@@ -5,6 +5,9 @@
  * with no GPU producer. Anything else refuses exactly as before. The arms are
  * only read here; the start consumes them. */
 #include "AppleAgxWddm.h"
+#if APPLE_DISPLAY_DIRECT_SESSION
+#include "AppleDisplayDirectSessionPlatform.h"
+#endif
 #include "agxw_unified_resources.h"
 #include "agxw_agx3_boot.h"
 #include "agxw_unified_noprod.h"
@@ -398,6 +401,16 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
     status = AppleDisplayLibrarySetDirectResourceInventory(&Adapter->Display,
                          inventory.display, ASI_DIRECT_RESOURCE_COUNT);
     if (NT_SUCCESS(status)) {
+#if APPLE_DISPLAY_DIRECT_SESSION
+        if (isJ804 && j804_extra.windows[5].start != 0u &&
+            j804_extra.windows[5].length != 0u) {
+            AppleDisplayDirectSetPostOfficeMailbox(
+                j804_extra.windows[5].start,
+                (uint32_t)j804_extra.windows[5].length);
+        } else {
+            AppleDisplayDirectSetPostOfficeMailbox(0u, 0u);
+        }
+#endif
         Adapter->J813UnifiedResources = inventory;
         Adapter->J804ExtraResources = j804_extra;
         Adapter->UnifiedProfileId = profileId;

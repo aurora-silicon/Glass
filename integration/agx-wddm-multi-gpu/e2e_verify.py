@@ -7,13 +7,14 @@ resources + profiles + params) and Mesa (agx_chip.c, agx_d3dkmt_core.c),
 audits clean-room/license hygiene, and verifies all 21 ACPI HWIDs (with
 T6032 M3 Ultra excluded) in the built ARM64 AppleAgxWddm.inf.
 """
+import os
 import subprocess
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]  # .../Glass
 UNIF_ROOT = ROOT.parent                      # .../j804/work/unification
-MESA_ROOT = UNIF_ROOT / "mesa"
+MESA_ROOT = Path(os.environ.get("AURORA_MESA_ROOT", UNIF_ROOT / "mesa"))
 MESA_LIB = (
     MESA_ROOT / "src/aurora/lib"
     if (MESA_ROOT / "src/aurora/lib").is_dir()

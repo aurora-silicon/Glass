@@ -11,9 +11,18 @@
 
 typedef struct _ANE_DEVICE_STATE *ANE_HW_HANDLE;
 
+typedef struct _ANE_HW_MEM_WINDOW {
+    uint64_t Base;
+    uint32_t Length;
+} ANE_HW_MEM_WINDOW;
+
 NTSTATUS AneHwCreate(_Out_ ANE_HW_HANDLE *OutHandle);
 VOID AneHwDestroy(_In_opt_ ANE_HW_HANDLE Handle);
 VOID AneHwConfigureFromResources(_In_ ANE_HW_HANDLE Handle, _In_ uint64_t EnginePhysBase);
+VOID AneHwConfigureFromResourcesEx(
+    _In_ ANE_HW_HANDLE Handle,
+    _In_reads_(WindowCount) const ANE_HW_MEM_WINDOW *Windows,
+    _In_ uint32_t WindowCount);
 VOID AneHwGetVersionStrings(
     _In_opt_ ANE_HW_HANDLE Handle,
     _Out_ const WCHAR **OutBios,
