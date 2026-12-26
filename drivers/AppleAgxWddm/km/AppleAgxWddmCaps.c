@@ -173,6 +173,10 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
         caps->PointerCaps.MaskedColor = 1;
     }
 #endif
+    /* AppleDisplay's v3 direct-session contract maps a single primary swap
+     * surface alongside the dedicated hardware cursor plane across M1-M6, so
+     * advertise one hardware overlay/MPO plane truthfully until a multi-layer
+     * v4 scanout ABI exists. */
     caps->MaxOverlays = 1;
     caps->MaxOverlayPlanes = 1;
     caps->SupportNonVGA = TRUE; /* there is no VGA on this platform, ever */
@@ -233,18 +237,20 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * IRQL_UNEXPECTED_VALUE and a boot that never reached ssh), where 0.1.590
      * booted reliably. An unjustified change that buys nothing does not stay. */
     caps->SupportMultiPlaneOverlay = TRUE;
-    /* The DCP request runs on the PASSIVE flip worker and completes at the
-     * panel latch, so it is VSync-only—not an MMIO-immediate MPO engine.
-     * Keep one MPO present outstanding until PresentId/type-10 retirement is
-     * live-proven; the eight software slots are buffering, not proof that
-     * dxgkrnl may safely run eight unretired MPO flips ahead.
+    /* Immediate flips (DXGI_PRESENT_ALLOW_TEARING) are accepted by
+     * SetVidPnSourceAddress{WithMultiPlaneOverlay3} with
+     * HsyncInterruptCompletion = 0 (completing on DDI return while DCP scans
+     * out the newest frame via latest-wins slot superseding), and up to
+     * AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS (3) VSync MPO flips may be
+     * pipelined into the 8-slot flip ring while honoring the backend's
+     * max_outstanding_presents cap dynamically.
      *
-     * CursorScaledWithMultiPlaneOverlayPlane0 stays FALSE: the cursor is drawn
-     * by software into the primary, so no hardware cursor is scaled with the
-     * plane.  HybridAcpiChainingRequired stays FALSE for the same reason
-     * HybridDiscrete/HybridIntegrated do -- there is one adapter. */
-    caps->SupportMultiPlaneOverlayImmediateFlip = FALSE;
-    caps->MaxQueuedMultiPlaneOverlayFlipVSync = 1;
+     * CursorScaledWithMultiPlaneOverlayPlane0 stays FALSE: no hardware cursor
+     * scaling with the plane.  HybridAcpiChainingRequired stays FALSE for the
+     * same reason HybridDiscrete/HybridIntegrated do -- there is one adapter. */
+    caps->SupportMultiPlaneOverlayImmediateFlip = TRUE;
+    caps->MaxQueuedMultiPlaneOverlayFlipVSync =
+        AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS;
 
     /* DXGK_PRESENTATIONCAPS dimensions are 2^(shift + 11).  Leaving this
      * structure zero advertised a 2048x2048 ceiling, smaller than the native
@@ -313,7 +319,7 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * DxgkDdiSetVidPnSourceAddress already programs DCP by MMIO the moment it
      * is called, which IS an immediate MMIO flip. */
     caps->FlipCaps.DdiPresentForIFlip = TRUE;
-    caps->FlipCaps.FlipImmediateMmIo = FALSE;
+    caps->FlipCaps.FlipImmediateMmIo = TRUE;
 
     /* One NTAS0024 FDO owns AGX render/compute and the DCP panel. It is not a
      * hybrid pair and must not trigger dList selection or cross-adapter DWM. */

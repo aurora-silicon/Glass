@@ -783,8 +783,10 @@ typedef struct _AGXW_DISPLAY_ALLOCATION_VIEW {
 #define AGXW_DISPLAY_FLIP_SLOT_COUNT 8u
 #define AGXW_DISPLAY_COMPLETION_SLOT_COUNT 8u
 #define AGXW_DISPLAY_SCANOUT_SURFACE_COUNT 8u
+#define AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS 3u
 #define AGXW_DISPLAY_FLIP_READY 1
 #define AGXW_DISPLAY_FLIP_DEFERRED_OCCLUDED 2
+#define AGXW_DISPLAY_FLIP_CLAIMED 3
 
 _Static_assert(
     AGXW_DISPLAY_FLIP_SLOT_COUNT == AGXW_DISPLAY_DIAG_FLIP_SLOT_COUNT,
@@ -830,7 +832,8 @@ typedef struct _AGXW_DISPLAY_MPO_STATE {
     ULONG Kind;
     BOOLEAN Enabled;
     UCHAR ColorSpaceTag; /* 0=sRGB/P3, 1=PQ/BT2020, 2=Linear/BT709, 3=sRGB/BT2020 */
-    UCHAR Reserved[2];
+    UCHAR FlipImmediate;
+    UCHAR Reserved;
     ULONG64 PresentId;
     DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES BaseAttributes;
 } AGXW_DISPLAY_MPO_STATE, *PAGXW_DISPLAY_MPO_STATE;
@@ -884,6 +887,21 @@ typedef struct _AGXW_DISPLAY_PENDING_PRESENT {
     PHYSICAL_ADDRESS PrimaryAddress;
     ULONG64 Generation;
 } AGXW_DISPLAY_PENDING_PRESENT, *PAGXW_DISPLAY_PENDING_PRESENT;
+
+/* Multi-outstanding in-flight present FIFO entry stored at the tail of
+ * AGXW_ADAPTER so the frozen AGXW_DISPLAY_PENDING_PRESENT offset does not
+ * move.  The head entry (index 0) is mirrored into DisplayPendingPresent so
+ * crash diagnostics and legacy readers continue to observe the active swap. */
+typedef struct _AGXW_DISPLAY_PENDING_ENTRY {
+    volatile LONG InUse;
+    uint32_t SwapId;
+    PAGXW_DISPLAY_SCANOUT_SURFACE Surface;
+    PHYSICAL_ADDRESS PrimaryAddress;
+    ULONG64 Generation;
+    ULONG SetAddressFlags;
+    uint64_t ScanoutBasePa;
+    AGXW_DISPLAY_MPO_STATE MpoState;
+} AGXW_DISPLAY_PENDING_ENTRY, *PAGXW_DISPLAY_PENDING_ENTRY;
 
 /* One pending scanout-content donor for one process (AGXW_ALLOC_SCANOUT_DONOR
  * / AGXW_ALLOC_ADOPT_EXISTING; see agxw_contract.h).  Allocation is the
@@ -4491,6 +4509,24 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 ShadowCopyReadRangePages;
     volatile LONG64 DirectWbCleanCalls;
     volatile LONG64 DirectWbCleanPages;
+    /* Display pacing state (appended at tail; all earlier crash-forensics
+     * offsets remain frozen):
+     * - Multi-outstanding in-flight present FIFO queue (head mirrored into
+     *   DisplayPendingPresent, gated dynamically by backend caps).
+     * - Monotonic FlipImmediate generation ceiling to prevent obsolete VSync
+     *   PresentId regression after immediate flips complete on DDI return.
+     * - One-shot inline VSync/PresentId fast-notify snapshot consumed by
+     *   PASSIVE hardware completion callbacks without a thread-wake bounce. */
+    AGXW_DISPLAY_PENDING_ENTRY
+        DisplayPendingQueue[AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS];
+    volatile LONG DisplayPendingCount;
+    volatile LONG64 DisplayFlipImmediateLatestGeneration;
+    volatile LONG DisplayFastNotifySwapId;
+    ULONG64 DisplayFastNotifyGeneration;
+    PHYSICAL_ADDRESS DisplayFastNotifyPrimaryAddress;
+    ULONG DisplayFastNotifySetAddressFlags;
+    AGXW_DISPLAY_MPO_STATE DisplayFastNotifyMpoState;
+    BOOLEAN DisplayCompletionFastNotified[AGXW_DISPLAY_COMPLETION_SLOT_COUNT];
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* AgxwLoadTunables runs with a provisional G14 identity. Resolve auto
@@ -6782,6 +6818,13 @@ NTSTATUS AgxwCreatePeriodicFrameNotification(
     _Inout_ DXGKARG_CREATEPERIODICFRAMENOTIFICATION *Args);
 NTSTATUS AgxwDestroyPeriodicFrameNotification(
     _In_ CONST DXGKARG_DESTROYPERIODICFRAMENOTIFICATION *Args);
+NTSTATUS AgxwDisplayCreatePeriodicFrameNotification(
+    _Inout_ DXGKARG_CREATEPERIODICFRAMENOTIFICATION *Args);
+NTSTATUS AgxwDisplayDestroyPeriodicFrameNotification(
+    _In_ CONST DXGKARG_DESTROYPERIODICFRAMENOTIFICATION *Args);
+VOID AgxwDisplaySetPeriodicNotificationsPaused(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ BOOLEAN Paused);
 #endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_2 */
 
 /* AppleAgxWddmRender.c -- UTM-style classic command-to-DMA translation.

@@ -5019,6 +5019,9 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
              ActionType == PowerActionShutdownOff ||
              ActionType == PowerActionSleep);
         if (DevicePowerState != PowerDeviceD0) {
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+            AgxwDisplaySetPeriodicNotificationsPaused(adapter, TRUE);
+#endif
             if (AgxwUsesAgx3Backend(adapter) && !isHardShutdown) {
                 NTSTATUS suspendStatus =
                     AgxwG17RenderSuspend(adapter, shouldPowerOffGpu);
@@ -5041,13 +5044,29 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
                                  (ULONG_PTR)DevicePowerState, 0u, 0u);
                 }
             }
-        } else if (AgxwUsesAgx3Backend(adapter)) {
-            (VOID)AgxwG17RenderResume(adapter);
+        } else {
+            if (AgxwUsesAgx3Backend(adapter)) {
+                (VOID)AgxwG17RenderResume(adapter);
+            }
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+            if (adapter->DisplayStarted &&
+                AppleDisplayLibraryIsPanelPowered(&adapter->Display)) {
+                AgxwDisplaySetPeriodicNotificationsPaused(adapter, FALSE);
+            }
+#endif
         }
     }
     if (adapter != NULL && adapter->DisplayStarted) {
-        if (DeviceUid == APPLE_DISPLAY_CHILD_UID && AgxwUsesAgx3Backend(adapter)) {
-            AgxwG17RenderSetDisplayOff(adapter, DevicePowerState != PowerDeviceD0);
+        if (DeviceUid == APPLE_DISPLAY_CHILD_UID) {
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+            if (DevicePowerState != PowerDeviceD0) {
+                AgxwDisplaySetPeriodicNotificationsPaused(adapter, TRUE);
+            }
+#endif
+            if (AgxwUsesAgx3Backend(adapter)) {
+                AgxwG17RenderSetDisplayOff(
+                    adapter, DevicePowerState != PowerDeviceD0);
+            }
         }
         if (DeviceUid == APPLE_DISPLAY_CHILD_UID &&
             DevicePowerState == PowerDeviceD0) {
@@ -5076,12 +5095,18 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
              * Coalesce every slot published while the worker was gated, then
              * retry only the newest exact direct present.  A successful no-op
              * with PanelPowered false must not promote deferred ownership. */
+            BOOLEAN panelPowered =
+                AppleDisplayLibraryIsPanelPowered(&adapter->Display);
             transitionEndStatus = AgxwEndDisplayPowerWakeTransition(
-                adapter,
-                AppleDisplayLibraryIsPanelPowered(&adapter->Display));
+                adapter, panelPowered);
             if (!NT_SUCCESS(transitionEndStatus)) {
                 return transitionEndStatus;
             }
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+            if (panelPowered) {
+                AgxwDisplaySetPeriodicNotificationsPaused(adapter, FALSE);
+            }
+#endif
         }
     }
     return STATUS_SUCCESS;
