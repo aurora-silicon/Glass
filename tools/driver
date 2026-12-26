@@ -18,9 +18,6 @@ DRIVERS = {
     "agx-wddm": "AppleAgxWddm",
     "ane": "AppleAne",
     "aop-audio": "AppleAopAudio",
-    # Portable AOP bus design/core. It is not an installable FDO yet;
-    # aop-audio and lid-angle still bind their standalone ACPI devices.
-    "aop-bus": "AppleAopBus",
     "aop-sensors": "AppleAopSensors",
     "avd": "AppleAvd",
     "ave": "AppleAve",
@@ -33,7 +30,6 @@ DRIVERS = {
     "centauri-wireless": "AppleCentauriCommon",
     "centauri-platform": "AppleCentauriCommon",
     "clk": "AppleClk",
-    "cpu-freq": "AppleCpuFreq",
     "cpufreq-pep": "AppleCpuFreqPep",
     "dapf": "AppleDapf",
     "dart": "AppleDart",
@@ -42,7 +38,6 @@ DRIVERS = {
     "display-ext-idd": "AppleDisplayExtIdd",
     "efuse": "AppleEfuse",
     "gpio": "AppleGpio",
-    "gpu": "AppleGpu",
     "i2c": "AppleI2c",
     "isp": "AppleIsp",
     "kbd-backlight": "AppleKbdBacklight",
@@ -56,12 +51,6 @@ DRIVERS = {
     "pmgr": "ApplePmgr",
     "pmp": "ApplePmp",
     "rtkit": "AppleRtkit",
-    # The SD card reader has two mutually exclusive packages.  "sdhc" is an
-    # upper filter that leaves inbox sdbus.sys as the function driver and is
-    # now a diagnostic instrument only; "sdhost" REPLACES sdbus with an
-    # sdport.sys miniport and is the fix.  Install exactly one -- see
-    # drivers/AppleSdHost/README.md.
-    "sdhc": "AppleSdhc",
     "sdhost": "AppleSdHost",
     "sep-attest": "AppleSepAttest",
     "serial": "AppleSerial",
@@ -107,7 +96,6 @@ PACKAGE = {
     "kbd-backlight": "build-apple-kbd-backlight-package.sh",
     "mca-audio": "build-apple-mca-audio-package.sh",
     "mtp-hid": "build-apple-mtp-hid-package.sh",
-    "sdhc": "build-apple-sdhc-filter-macos.sh",
     "sdhost": "build-apple-sdhost-package.sh",
     "serial": "build-apple-serial-package.sh",
     "smc-battery": "build-apple-smc-battery-package.sh",
@@ -126,7 +114,6 @@ VERIFY = {
     "kbd-backlight": "verify-apple-kbd-backlight-package.sh",
     "mtp-hid": "verify-apple-mtp-hid-package.py",
     "nvme": "verify-apple-nvme-package.sh",
-    "sdhc": "verify-apple-sdhc-filter-package.sh",
     "serial": "verify-apple-serial-package.sh",
     "smc-battery": "verify-apple-smc-battery-package.sh",
     "smc-gpio": "verify-apple-smc-gpio-package.sh",

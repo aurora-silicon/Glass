@@ -911,6 +911,64 @@ const struct asi_dcp_board_config *asi_dcp_board_detect_from_windows(
     return NULL;
 }
 
+bool asi_dcp_resolve_mailbox_from_windows(
+    const struct asi_direct_range *memory, size_t memory_count,
+    uint32_t gpu_gen, uint64_t *mailbox_phys_out, uint32_t *mailbox_len_out,
+    uint8_t *asc_v8_postoffice_out)
+{
+    const struct asi_dcp_board_config *board;
+    uint32_t mailbox_offset;
+    uint64_t disp3_start;
+    uint64_t disp3_len;
+
+    if (memory == NULL || memory_count != ASI_DIRECT_RESOURCE_COUNT ||
+        mailbox_phys_out == NULL || mailbox_len_out == NULL ||
+        asc_v8_postoffice_out == NULL)
+        return false;
+
+    board = asi_dcp_board_detect_from_windows(memory, memory_count);
+    if (board != NULL) {
+        if (board->asc_v8_postoffice != 0u) {
+            *mailbox_phys_out = board->postoffice_mbox_pa;
+            *mailbox_len_out = board->postoffice_mbox_length != 0u
+                                   ? board->postoffice_mbox_length
+                                   : 0x80u;
+            *asc_v8_postoffice_out = 1u;
+        } else {
+            *mailbox_phys_out =
+                board->windows[ASI_DIRECT_DISP_3].start + board->mailbox_offset;
+            *mailbox_len_out = 0x4000u;
+            *asc_v8_postoffice_out = 0u;
+        }
+        return *mailbox_phys_out != 0u;
+    }
+
+    /* Unified fallback for SoCs whose display windows are not in the static
+     * board table yet (M1 Pro/Max/Ultra, M2 family, M3 base, M5 Pro/Max):
+     * derive strictly from _CRS disp-3 using the generation's ASC mailbox
+     * offset. Gen 18+ uses an external ASCWrap v8 post-office window and
+     * unknown generations fail closed rather than guessing a hardcoded PA. */
+    if (gpu_gen >= 13u && gpu_gen <= 15u) {
+        mailbox_offset = UINT32_C(0x408000);
+    } else if (gpu_gen >= 16u && gpu_gen <= 17u) {
+        mailbox_offset = UINT32_C(0x608000);
+    } else {
+        return false;
+    }
+
+    disp3_start = memory[ASI_DIRECT_DISP_3].start;
+    disp3_len = memory[ASI_DIRECT_DISP_3].length;
+    if (disp3_start == 0u ||
+        disp3_len < (uint64_t)mailbox_offset + UINT64_C(0x4000) ||
+        disp3_start > UINT64_MAX - (uint64_t)mailbox_offset - UINT64_C(0x4000))
+        return false;
+
+    *mailbox_phys_out = disp3_start + (uint64_t)mailbox_offset;
+    *mailbox_len_out = 0x4000u;
+    *asc_v8_postoffice_out = 0u;
+    return true;
+}
+
 const struct asi_dcp_board_config *asi_dcp_board_refine_from_fb_length(
     const struct asi_dcp_board_config *board, uint64_t fb_length)
 {

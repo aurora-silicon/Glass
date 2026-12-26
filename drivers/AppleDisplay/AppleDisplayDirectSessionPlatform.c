@@ -339,6 +339,42 @@ static VOID J813sIrqWakeDpcRoutine(
 
 static PUCHAR J813sMap(uint64_t Physical, SIZE_T Length, BOOLEAN Writable);
 
+NTSTATUS AppleDisplayDirectIrqPreparePhys(
+    _In_ uint64_t MailboxPhys,
+    _In_ SIZE_T MailboxLen,
+    _In_ BOOLEAN PostOffice,
+    _In_opt_ APPLE_DISPLAY_DIRECT_SYNC_EXEC SyncExec,
+    _In_opt_ PVOID SyncContext)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || MailboxPhys == 0u ||
+        MailboxLen == 0u || MailboxPhys > UINT64_MAX - (uint64_t)MailboxLen)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (J813sIrq.Mailbox == NULL) {
+        J813sIrq.Mailbox = J813sMap(MailboxPhys, MailboxLen, TRUE);
+        if (J813sIrq.Mailbox == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        J813sIrq.MailboxLength = MailboxLen;
+    }
+    J813sIrq.PostOffice = PostOffice;
+    if (!J813sIrq.WakeDpcInitialized) {
+        KeInitializeDpc(&J813sIrq.WakeDpc, J813sIrqWakeDpcRoutine, NULL);
+        KeSetImportanceDpc(&J813sIrq.WakeDpc, HighImportance);
+        J813sIrq.WakeDpcInitialized = TRUE;
+    }
+    J813sIrq.SyncExec = SyncExec;
+    J813sIrq.SyncContext = SyncContext;
+    (VOID)InterlockedExchange(&J813sIrq.Head, 0);
+    (VOID)InterlockedExchange(&J813sIrq.Tail, 0);
+    (VOID)InterlockedExchange(&J813sIrq.ProducerBusy, 0);
+    (VOID)InterlockedExchange(&J813sIrq.Redrain, 0);
+    (VOID)InterlockedExchange(&J813sIrq.Observed, 0);
+    (VOID)InterlockedExchange(&J813sIrq.InBoot, 1);
+    KeMemoryBarrier();
+    (VOID)InterlockedExchange(&J813sIrq.Armed, 1);
+    KeMemoryBarrier();
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS AppleDisplayDirectIrqPrepareEx(
     _In_ const struct asi_dcp_board_config *Board,
     _In_opt_ APPLE_DISPLAY_DIRECT_SYNC_EXEC SyncExec,
@@ -358,30 +394,9 @@ NTSTATUS AppleDisplayDirectIrqPrepareEx(
         MailboxPhys = Board->windows[ASI_DIRECT_DISP_3].start + Board->mailbox_offset;
         MailboxLen = J813S_PAGE;
     }
-    if (J813sIrq.Mailbox == NULL) {
-        J813sIrq.Mailbox = J813sMap(MailboxPhys, MailboxLen, TRUE);
-        if (J813sIrq.Mailbox == NULL)
-            return STATUS_INSUFFICIENT_RESOURCES;
-        J813sIrq.MailboxLength = MailboxLen;
-    }
-    J813sIrq.PostOffice = (Board->asc_v8_postoffice != 0u);
-    if (!J813sIrq.WakeDpcInitialized) {
-        KeInitializeDpc(&J813sIrq.WakeDpc, J813sIrqWakeDpcRoutine, NULL);
-        KeSetImportanceDpc(&J813sIrq.WakeDpc, HighImportance);
-        J813sIrq.WakeDpcInitialized = TRUE;
-    }
-    J813sIrq.SyncExec = SyncExec;
-    J813sIrq.SyncContext = SyncContext;
-    (VOID)InterlockedExchange(&J813sIrq.Head, 0);
-    (VOID)InterlockedExchange(&J813sIrq.Tail, 0);
-    (VOID)InterlockedExchange(&J813sIrq.ProducerBusy, 0);
-    (VOID)InterlockedExchange(&J813sIrq.Redrain, 0);
-    (VOID)InterlockedExchange(&J813sIrq.Observed, 0);
-    (VOID)InterlockedExchange(&J813sIrq.InBoot, 1);
-    KeMemoryBarrier();
-    (VOID)InterlockedExchange(&J813sIrq.Armed, 1);
-    KeMemoryBarrier();
-    return STATUS_SUCCESS;
+    return AppleDisplayDirectIrqPreparePhys(
+        MailboxPhys, MailboxLen, Board->asc_v8_postoffice != 0u, SyncExec,
+        SyncContext);
 }
 
 NTSTATUS AppleDisplayDirectIrqPrepare(

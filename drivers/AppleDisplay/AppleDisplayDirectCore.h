@@ -109,6 +109,10 @@ enum asi_direct_role {
 #define ASI_J516C_EDR_CEILING_X1000 16000u    /* ADT EDRPotentialHeadroom = 16.0x */
 #define ASI_J516C_PREFERRED_REFRESH_HZ 120u   /* ProMotion 120 Hz */
 
+/* Conservative SDR defaults when board-specific panel metadata is absent. */
+#define ASI_DCP_DEFAULT_PANEL_PEAK_NITS 500u
+#define ASI_DCP_DEFAULT_EDR_CEILING_X1000 1000u
+
 /* J514s (Mac15,6, T6030) internal display windows (GPUF.asl indices 9..15). */
 #define ASI_J514S_DISP_0_BASE UINT64_C(0x28c000000)
 #define ASI_J514S_DISP_0_LENGTH UINT64_C(0x690000)
@@ -506,6 +510,10 @@ const struct asi_dcp_board_config *asi_dcp_board_lookup_by_target_type(
     const struct asi_dcp_board_config *window_family);
 const struct asi_dcp_board_config *asi_dcp_board_detect_from_windows(
     const struct asi_direct_range *memory, size_t memory_count);
+bool asi_dcp_resolve_mailbox_from_windows(
+    const struct asi_direct_range *memory, size_t memory_count,
+    uint32_t gpu_gen, uint64_t *mailbox_phys_out, uint32_t *mailbox_len_out,
+    uint8_t *asc_v8_postoffice_out);
 const struct asi_dcp_board_config *asi_dcp_board_refine_from_fb_length(
     const struct asi_dcp_board_config *board, uint64_t fb_length);
 

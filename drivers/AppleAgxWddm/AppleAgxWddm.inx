@@ -3439,7 +3439,12 @@ Provider    = %ProviderString%
 ; 0.1.977.0: preserve persistent Parameters\DcpSessionArm across live PnP
 ; upgrade restarts (DcpSessionPersist != 0) and enumerate active Aurora
 ; display class keys dynamically across all unified ACPI HIDs in Triton.
-DriverVer   = 12/25/2026,0.1.977.0
+; 0.1.978.0: resolve unified DCP IRQ mailbox directly from ACPI _CRS windows
+; (never defaulting to J813 PA), deduplicate SMBIOS/ADT DCP board lookup,
+; use SDR-safe fallback peak/EDR metadata, and ship NOCLOBBER unified boot
+; defaults in [AppleAgxWddm_Unified_Settings] so fresh installs boot directly
+; to desktop without manual registry arming.
+DriverVer   = 12/25/2026,0.1.978.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -3518,6 +3523,16 @@ HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,Auror
 HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
 HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
 HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
+; Fresh-install unified boot defaults (FLG_ADDREG_NOCLOBBER preserves any
+; explicit operator override, e.g. setting a gate to 0 or crashlog arm).
+HKR,, AgxwUnifiedArm, %REG_DWORD_NOCLOBBER%, 0x4a313355
+HKR,, AgxwUnifiedPersist, %REG_DWORD_NOCLOBBER%, 1
+HKR, Parameters, DcpSessionArm, %REG_DWORD_NOCLOBBER%, 0x44313349
+HKR, Parameters, DcpSessionPersist, %REG_DWORD_NOCLOBBER%, 1
+HKR,, AgxwFirstDrawLift, %REG_DWORD_NOCLOBBER%, 0x4631334a
+HKR,, AgxwFirstDrawUmd, %REG_DWORD_NOCLOBBER%, 0x4631334a
+HKR,, AgxwFirstDrawAll, %REG_DWORD_NOCLOBBER%, 0x4631334a
+HKR,, AgxwFirstDrawPresent, %REG_DWORD_NOCLOBBER%, 0x4631334a
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple Silicon AGX GPU"
 HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple Silicon AGX GPU"
 HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
@@ -3795,6 +3810,7 @@ AppleAgxWddm.GenericDeviceDesc= "Apple Silicon AGX GPU (ADT)"
 AppleAgxWddm.ProbeDeviceDesc  = "Apple AGX WDDM capability probe (no hardware)"
 AppleAgxWddm.SVCDESC          = "Apple AGX/DCP Full WDDM Miniport"
 
-REG_MULTI_SZ = 0x00010000
-REG_DWORD    = 0x00010001
-REG_SZ       = 0x00000000
+REG_MULTI_SZ        = 0x00010000
+REG_DWORD           = 0x00010001
+REG_DWORD_NOCLOBBER = 0x00010003
+REG_SZ              = 0x00000000
