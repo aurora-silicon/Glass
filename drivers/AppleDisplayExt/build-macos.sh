@@ -39,6 +39,7 @@ flags=(
 )
 sources=(
     "$driver/AppleDisplayExt.c"
+    "$driver/AppleDisplayExtSleepCore.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplayDartPlatform.c"
     "$project_dir/drivers/AppleDart/AppleDartCore.c"
     "$project_dir/drivers/AppleDart/AppleDartHandoffCore.c"
