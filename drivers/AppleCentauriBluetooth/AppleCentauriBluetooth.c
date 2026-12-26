@@ -358,7 +358,8 @@ static VOID BtServiceAllReads(BT_DEVICE *B) {
 static BOOLEAN BtPump(BT_DEVICE *b) {
     ULONG i;
     BOOLEAN ready, active, recover = FALSE;
-    if (InterlockedCompareExchange(&b->Stopping, 0, 0)) return FALSE;
+    if (InterlockedCompareExchange(&b->Stopping, 0, 0) ||
+        InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0)) return FALSE;
     WdfWaitLockAcquire(b->Bus.Lock, NULL);
     if (b->Ready && NT_SUCCESS(BtReceive(b))) {
         for (i = 0; i < 3; ++i) {
@@ -388,6 +389,7 @@ static BOOLEAN BtPump(BT_DEVICE *b) {
     }
     BtServiceAllReads(b);
     if (active && !InterlockedCompareExchange(&b->Stopping, 0, 0) &&
+        !InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0) &&
         InterlockedCompareExchange(&b->DisplayOff, 0, 0) == 0)
         WdfTimerStart(b->FastTimer, WDF_REL_TIMEOUT_IN_MS(1));
     return TRUE;
@@ -397,11 +399,15 @@ VOID BtWorkItem(WDFWORKITEM WorkItem) {
     (VOID)BtPump(b);
 }
 VOID BtFastTimer(WDFTIMER Timer) {
-    (VOID)BtPump(BtGet(WdfTimerGetParentObject(Timer)));
+    BT_DEVICE *b = BtGet(WdfTimerGetParentObject(Timer));
+    if (InterlockedCompareExchange(&b->DisplayOff, 0, 0) ||
+        InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0)) return;
+    (VOID)BtPump(b);
 }
 VOID BtTimer(WDFTIMER Timer) {
     BT_DEVICE *b = BtGet(WdfTimerGetParentObject(Timer));
-    if (BtPump(b) && !InterlockedCompareExchange(&b->Stopping, 0, 0)) {
+    if (BtPump(b) && !InterlockedCompareExchange(&b->Stopping, 0, 0) &&
+        !InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0)) {
         ULONG pollMs = (InterlockedCompareExchange(&b->DisplayOff, 0, 0) != 0)
                            ? BT_DISPLAY_OFF_POLL_MS
                            : 2u;
@@ -429,7 +435,8 @@ static NTSTATUS BtDisplayStateCallback(
         return STATUS_SUCCESS;
     off = (*(const ULONG *)Value == 0u) ? 1 : 0;
     prev = InterlockedExchange(&b->DisplayOff, off);
-    if (InterlockedCompareExchange(&b->Stopping, 0, 0) != 0)
+    if (InterlockedCompareExchange(&b->Stopping, 0, 0) != 0 ||
+        InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0) != 0)
         return STATUS_SUCCESS;
     if (off != 0) {
         WdfTimerStop(b->FastTimer, FALSE);
@@ -439,6 +446,29 @@ static NTSTATUS BtDisplayStateCallback(
         WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(2));
     }
     return STATUS_SUCCESS;
+}
+static BOOLEAN BtStandbyQuiet(PVOID Context, BOOLEAN Enter) {
+    BT_DEVICE *b = (BT_DEVICE *)Context;
+    ULONG i;
+    if (!b) return TRUE;
+    if (Enter) {
+        InterlockedExchange(&b->Bus.StandbyQuiet, 1);
+        for (i = 0; i < 2; ++i) {
+            if (b->Timer) WdfTimerStop(b->Timer, TRUE);
+            if (b->FastTimer) WdfTimerStop(b->FastTimer, TRUE);
+            if (b->ServiceWork) WdfWorkItemFlush(b->ServiceWork);
+        }
+        if (b->Bus.Lock) {
+            WdfWaitLockAcquire(b->Bus.Lock, NULL);
+            WdfWaitLockRelease(b->Bus.Lock);
+        }
+        return TRUE;
+    }
+    InterlockedExchange(&b->Bus.StandbyQuiet, 0);
+    if (!InterlockedCompareExchange(&b->Stopping, 0, 0) && b->Ready && !b->Bus.Faulted)
+        WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(
+            InterlockedCompareExchange(&b->DisplayOff, 0, 0) != 0 ? BT_DISPLAY_OFF_POLL_MS : 2u));
+    return TRUE;
 }
 /* Stopping is set first, so a callback still running restarts nothing once it
  * has seen it; the second pass catches one that had just passed the check. */
@@ -502,7 +532,8 @@ VOID BtIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength,
             status = STATUS_NOT_SUPPORTED; break;
         }
         WdfWaitLockAcquire(b->Bus.Lock, NULL);
-        if (!b->Ready || !b->Negotiated || b->Stopping) status = STATUS_DEVICE_NOT_READY;
+        if (!b->Ready || !b->Negotiated || b->Stopping ||
+            InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0)) status = STATUS_DEVICE_NOT_READY;
         else if (hci->Type == HciPacketCommand && CenGet16(hci->Data) == 0x0c03) {
             if (b->Initialized) {
                 status = BtResetController(b);
@@ -545,7 +576,8 @@ VOID BtIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength,
         else if (*(UCHAR *)input == HciPacketAclData) type = 1;
         else { status = STATUS_NOT_SUPPORTED; break; }
         WdfWaitLockAcquire(b->Bus.Lock, NULL);
-        if (!b->Ready || !b->Negotiated || b->Stopping) status = STATUS_DEVICE_NOT_READY;
+        if (!b->Ready || !b->Negotiated || b->Stopping ||
+            InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0)) status = STATUS_DEVICE_NOT_READY;
         else {
             status = WdfRequestForwardToIoQueue(Request, b->Reads[type]);
         }
@@ -598,13 +630,37 @@ fail:
     return status;
 }
 
+/* Start diagnostics, written to the device key on every attempt:
+ * AppleCentauriBluetoothAddV1 = {CBA1, step (1 device, 2 timers, work item and
+ *   queue, 3 symbolic link, 0 ok), status (a success at step 3: the link still
+ *   belongs to the previous radio), name used (0 the usual one)};
+ * AppleCentauriBluetoothPrepareV1 = {CBP1, CenPrepare step (0 ok, see Centauri.c,
+ *   all-ones for no address), status};
+ * AppleCentauriBluetoothD0V1 = {CBD1, stage (1 CenStart, 2 BtOpenRings,
+ *   3 BtCreateChild, 0 ok), status, LastError, fault exec, fault ipc,
+ *   StandbyQuiet, main head}. */
+static VOID BtRecord(WDFDEVICE Device, PCUNICODE_STRING Name, ULONG *Values, ULONG Count) {
+    WDFKEY key;
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ | KEY_WRITE,
+                                            WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        (void)WdfRegistryAssignValue(key, Name, REG_BINARY, Count * sizeof(ULONG), Values);
+        WdfRegistryClose(key);
+    }
+}
 NTSTATUS BtPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated) {
+    DECLARE_CONST_UNICODE_STRING(recordName, L"AppleCentauriBluetoothPrepareV1");
+    ULONG record[3];
     DECLARE_CONST_UNICODE_STRING(addressName, L"BluetoothAddress");
     BT_DEVICE *b = BtGet(Device); NTSTATUS status;
     UNREFERENCED_PARAMETER(Raw);
     status = CenReadAddress(Device, &addressName, b->Address);
-    if (!NT_SUCCESS(status)) return status; /* Stable identity required for bonds. */
-    status = CenPrepare(&b->Bus, Device, Translated, CEN_BETA);
+    record[0] = 0x31504243u; record[1] = MAXULONG;
+    if (NT_SUCCESS(status)) { /* Stable identity required for bonds. */
+        status = CenPrepare(&b->Bus, Device, Translated, CEN_BETA);
+        record[1] = b->Bus.Step;
+    }
+    record[2] = (ULONG)status;
+    BtRecord(Device, &recordName, record, RTL_NUMBER_OF(record));
     if (NT_SUCCESS(status) && b->DisplayStateHandle == NULL) {
         if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
                 WdfDeviceWdmGetDeviceObject(Device),
@@ -618,12 +674,13 @@ NTSTATUS BtPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated) 
     return status;
 }
 NTSTATUS BtEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
-    BT_DEVICE *b = BtGet(Device); NTSTATUS status;
+    DECLARE_CONST_UNICODE_STRING(recordName, L"AppleCentauriBluetoothD0V1");
+    BT_DEVICE *b = BtGet(Device); NTSTATUS status; ULONG record[8], stage = 1;
     if (b->WarmSuspended && Previous == WdfPowerDeviceD3) {
         BOOLEAN alive;
         b->WarmSuspended = FALSE;
         WdfWaitLockAcquire(b->Bus.Lock, NULL);
-        alive = b->Ready && !b->Bus.Faulted && CenHealthy(&b->Bus);
+        alive = b->Ready && !b->Bus.Faulted && !InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0) && CenHealthy(&b->Bus);
         WdfWaitLockRelease(b->Bus.Lock);
         if (alive) {
             if (b->IoQueue) WdfIoQueueStart(b->IoQueue);
@@ -646,15 +703,24 @@ NTSTATUS BtEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
     }
     WdfWaitLockAcquire(b->Bus.Lock, NULL);
     status = CenStart(&b->Bus);
-    if (NT_SUCCESS(status)) status = BtOpenRings(b);
+    if (NT_SUCCESS(status)) { stage = 2; status = BtOpenRings(b); }
     b->Ready = NT_SUCCESS(status);
     WdfWaitLockRelease(b->Bus.Lock);
-    if (!NT_SUCCESS(status)) return status;
-    status = BtCreateChild(b); if (!NT_SUCCESS(status)) return status;
-    InterlockedExchange(&b->Stopping, 0);
-    WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(
-        InterlockedCompareExchange(&b->DisplayOff, 0, 0) != 0 ? BT_DISPLAY_OFF_POLL_MS : 2u));
-    return STATUS_SUCCESS;
+    if (NT_SUCCESS(status)) { stage = 3; status = BtCreateChild(b); }
+    record[0] = 0x31444243u; record[1] = NT_SUCCESS(status) ? 0 : stage; record[2] = (ULONG)status;
+    record[3] = (ULONG)b->Bus.LastError; record[4] = b->Bus.FaultExec; record[5] = b->Bus.FaultIpc;
+    record[6] = (ULONG)InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0); record[7] = b->Bus.MainHead;
+    BtRecord(Device, &recordName, record, RTL_NUMBER_OF(record));
+    if (NT_SUCCESS(status)) {
+        InterlockedExchange(&b->Stopping, 0);
+        WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(
+            InterlockedCompareExchange(&b->DisplayOff, 0, 0) != 0 ? BT_DISPLAY_OFF_POLL_MS : 2u));
+    }
+    /* Only now, good or bad: quieting a radio that is still starting breaks
+     * its start. The bus does not clamp the N1 under a lease that has no
+     * callback yet, and looks again as soon as this one is registered. */
+    CenRegisterStandby(&b->Bus, BtStandbyQuiet, b);
+    return status;
 }
 NTSTATUS BtExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
     BT_DEVICE *b = BtGet(Device); ULONG i; NTSTATUS status;
@@ -663,7 +729,7 @@ NTSTATUS BtExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
     if (Target == WdfPowerDeviceD3 &&
         WdfDeviceGetSystemPowerAction(Device) != PowerActionHibernate &&
         WdfDeviceGetSystemPowerAction(Device) != PowerActionShutdownOff &&
-        b->Ready && !b->Bus.Faulted) {
+        b->Ready && !b->Bus.Faulted && !InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0)) {
         /* Warm S0ix: timers/queue paused cleanly while N1 stays live. */
         b->WarmSuspended = TRUE;
         return STATUS_SUCCESS;
@@ -679,6 +745,7 @@ NTSTATUS BtRelease(WDFDEVICE Device, WDFCMRESLIST Resources) {
     BT_DEVICE *b = BtGet(Device);
     ULONG i;
     UNREFERENCED_PARAMETER(Resources);
+    CenRegisterStandby(&b->Bus, NULL, NULL);
     if (b->DisplayStateHandle != NULL) {
         PoUnregisterPowerSettingCallback(b->DisplayStateHandle);
         b->DisplayStateHandle = NULL;
@@ -714,16 +781,18 @@ VOID BtDiagnosticIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t Out, size_t In
     }
     WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? sizeof(*out) : 0);
 }
-NTSTATUS BtAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
+static NTSTATUS BtAddSteps(PWDFDEVICE_INIT Init, WDFDEVICE *Device, ULONG *Step, ULONG *NameIndex) {
     WDFDEVICE device; WDF_OBJECT_ATTRIBUTES attributes;
     WDF_PNPPOWER_EVENT_CALLBACKS callbacks; WDF_TIMER_CONFIG timer;
     WDF_WORKITEM_CONFIG work; WDF_IO_QUEUE_CONFIG diagnosticQueue;
     BT_DEVICE *b; ULONG i; NTSTATUS status;
-    DECLARE_CONST_UNICODE_STRING(name, L"\\Device\\AppleCentauriBluetooth");
+    DECLARE_CONST_UNICODE_STRING(name0, L"\\Device\\AppleCentauriBluetooth");
+    DECLARE_CONST_UNICODE_STRING(name1, L"\\Device\\AppleCentauriBluetooth1");
+    DECLARE_CONST_UNICODE_STRING(name2, L"\\Device\\AppleCentauriBluetooth2");
+    const UNICODE_STRING *const names[] = {&name0, &name1, &name2};
     DECLARE_CONST_UNICODE_STRING(link, L"\\DosDevices\\AppleCentauriBluetooth");
     DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
-    UNREFERENCED_PARAMETER(Driver);
-    status = WdfDeviceInitAssignName(Init, &name); if (!NT_SUCCESS(status)) return status;
+    *Step = 1;
     status = WdfDeviceInitAssignSDDLString(Init, &sddl); if (!NT_SUCCESS(status)) return status;
     WdfDeviceInitSetCharacteristics(Init, FILE_DEVICE_SECURE_OPEN, TRUE);
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&callbacks);
@@ -732,7 +801,16 @@ NTSTATUS BtAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
     WdfDeviceInitSetPnpPowerEventCallbacks(Init, &callbacks);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, BT_DEVICE);
     attributes.ExecutionLevel = WdfExecutionLevelPassive;
-    status = WdfDeviceCreate(&Init, &attributes, &device); if (!NT_SUCCESS(status)) return status;
+    /* A bus restart can present the new radio while the old one, already
+     * removed, still exists because something holds it open. The old one keeps
+     * its name until then, so take the next name instead of failing. */
+    for (i = 0;; ++i) {
+        status = WdfDeviceInitAssignName(Init, names[i]); if (!NT_SUCCESS(status)) return status;
+        status = WdfDeviceCreate(&Init, &attributes, &device);
+        if (status != STATUS_OBJECT_NAME_COLLISION || i + 1 == RTL_NUMBER_OF(names)) break;
+    }
+    if (!NT_SUCCESS(status)) return status;
+    *Device = device; *NameIndex = i; *Step = 2;
     b = BtGet(device); b->Stopping = 1;
     for (i = 0; i < 3; ++i) CenFifoInitialize(&b->Tx[i]);
     for (i = 0; i < 2; ++i) {
@@ -755,7 +833,19 @@ NTSTATUS BtAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
     diagnosticQueue.PowerManaged = WdfTrue; diagnosticQueue.EvtIoDeviceControl = BtDiagnosticIoctl;
     status = WdfIoQueueCreate(device, &diagnosticQueue, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
     if (!NT_SUCCESS(status)) return status;
-    return WdfDeviceCreateSymbolicLink(device, &link);
+    /* For the diagnostic tool only: the radio works without it. */
+    status = WdfDeviceCreateSymbolicLink(device, &link);
+    *Step = NT_SUCCESS(status) ? 0 : 3;
+    return status == STATUS_OBJECT_NAME_COLLISION ? STATUS_SUCCESS : status;
+}
+NTSTATUS BtAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
+    DECLARE_CONST_UNICODE_STRING(recordName, L"AppleCentauriBluetoothAddV1");
+    WDFDEVICE device = NULL; ULONG record[4], step = 0, index = 0; NTSTATUS status;
+    UNREFERENCED_PARAMETER(Driver);
+    status = BtAddSteps(Init, &device, &step, &index);
+    record[0] = 0x31414243u; record[1] = step; record[2] = (ULONG)status; record[3] = index;
+    if (device) BtRecord(device, &recordName, record, RTL_NUMBER_OF(record));
+    return status;
 }
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING Registry) {
     WDF_DRIVER_CONFIG config; WDF_DRIVER_CONFIG_INIT(&config, BtAdd);

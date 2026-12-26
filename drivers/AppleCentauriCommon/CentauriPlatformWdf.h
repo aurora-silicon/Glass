@@ -30,6 +30,9 @@ struct _CEN_PLATFORM_PROVIDER {
     /* Owner hook for RequestRecovery (set by the owner after Initialize). */
     VOID (*Recover)(PVOID Context, ULONG Function, ULONG Reason, BOOLEAN CaptureCrash);
     PVOID RecoverContext;
+    /* Owner hook for RegisterStandby (set by the owner after Initialize). */
+    VOID (*Standby)(PVOID Context, ULONG Function, BOOLEAN (*Quiet)(PVOID, BOOLEAN), PVOID QuietContext);
+    PVOID StandbyContext;
 };
 
 NTSTATUS CenPlatformProviderInitialize(CEN_PLATFORM_PROVIDER *Provider,

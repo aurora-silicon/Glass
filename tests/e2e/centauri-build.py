@@ -23,7 +23,9 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     fixture = out / "source"
     files = [REPO / "tools/driver", REPO / "tests/e2e/centauri-build.py",
-             REPO / "tools/internal/driver/verify-windows-arm64-pe.py"]
+             REPO / "tools/internal/driver/verify-windows-arm64-pe.py",
+             REPO / "common/adt/AppleAdtCore.h",
+             REPO / "include/AppleSocSleepGate.h"]
     files += list((REPO / "tools/internal/driver").glob("*-apple-centauri.py"))
     for component in ("AppleCentauriCommon", "AppleCentauriWifi", "AppleCentauriBluetooth", "AppleCentauriBus", "AppleWifiCommon"):
         files += [p for p in (REPO / "drivers" / component).iterdir() if p.is_file()]
