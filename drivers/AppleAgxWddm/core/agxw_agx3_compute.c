@@ -761,7 +761,7 @@ int agxw_g17_encode_compute_descriptor(const struct agxw_g17_compute_descriptor 
     }
     raw[tail_off + 0x08u] = p->shared_control_enabled ? 1u : 0u;
     memcpy(raw + tail_off + 0x09u, p->event_metadata, 16u);
-    raw[tail_off + 0x21u] = p->owner_id;
+    put64(raw, tail_off + 0x21u, p->completion_identity);
     return 0;
 }
 
@@ -834,6 +834,8 @@ static int compute_encode_descriptor_slot_impl(uint8_t *descriptor, uint8_t *des
     uint8_t *target = desc_staging != NULL ? desc_staging : desc_dst;
     const uint64_t op_size =
         agxw_g17_compute_operand_bytes(owner->num_clusters, owner->cores_per_cluster);
+    /* The base M5 and the A18 Pro; the M5 Pro, Max and Ultra have the M5 graph. */
+    const int single_cluster = owner->m5_graph == 0u;
     int e;
 
     if (!agxw_g17_compute_generation_admitted(generation) ||
@@ -863,18 +865,25 @@ static int compute_encode_descriptor_slot_impl(uint8_t *descriptor, uint8_t *des
     d.registers.robustness = owner->storage + op_size + UINT64_C(0x4000);
     d.registers.operand_state_base = owner->storage;
     d.registers.private_pool_hw_id = AGXW_G17_COMPUTE_USC_HARDWARE_ID;
-    d.registers.descriptor_control_530 =
-        command->resource_plan.valid ? command->resource_plan.resource_flags : UINT64_C(0x54b);
+    /* Without a plan the single-cluster parts also reserve one secondary and
+     * one imageblock unit beside the primary one. */
+    d.registers.descriptor_control_530 = command->resource_plan.valid
+                                             ? command->resource_plan.resource_flags
+                                             : (single_cluster ? UINT64_C(0x0104054b)
+                                                               : UINT64_C(0x54b));
     d.registers.descriptor_control_538 =
-        command->resource_plan.valid ? (uint64_t)command->resource_plan.pressure : UINT64_C(0xf5);
-    d.registers.descriptor_flag_60a = 0u;
+        command->resource_plan.valid ? (uint64_t)command->resource_plan.pressure
+                                     : (owner->g17p_regs != 0u ? UINT64_C(0x60) : UINT64_C(0xf5));
+    d.registers.descriptor_flag_60a = (single_cluster && owner->g17p_regs == 0u) ? 1u : 0u;
     d.registers.descriptor_flag_60b = 0u;
     d.registers.matrix_ops = owner->g17p_regs != 0u ? 0u : command->matrix_ops;
     d.registers.g17p_regs = owner->g17p_regs;
     d.registers.m5_graph = owner->m5_graph;
     d.registers.num_clusters = owner->num_clusters;
     d.registers.cores_per_cluster = owner->cores_per_cluster;
-    d.submit_sequence = 0u;
+    /* The single-cluster firmware counts the compute commands of a queue: the
+     * sequence is one-based, the ordinal is what the queue published before. */
+    d.submit_sequence = single_cluster ? (uint64_t)generation : 0u;
     d.scheduler_record = DESC + (uint64_t)sched_off;
     d.descriptor_low_alias = agxw_g17_compute_slot_desc_low_va(slot);
     d.cdm_terminator = command->control_stream_terminator;
@@ -900,8 +909,15 @@ static int compute_encode_descriptor_slot_impl(uint8_t *descriptor, uint8_t *des
     d.shared_control = owner->usc_control;
     d.shared_control_enabled = 1u;
     d.zero_page = ZERO;
-    d.owner_id = 1u;
+    d.completion_identity = 1u;
     d.descriptor_work_ordinal = 0u;
+    if (single_cluster)
+    {
+        static const uint8_t metadata[16] = {0, 0, 0x55, 0x01, 0, 0, 0, 0, 0, 0, 0x85};
+        memcpy(d.event_metadata, metadata, sizeof(metadata));
+        d.completion_identity = UINT64_C(0x0400000000000002);
+        d.descriptor_work_ordinal = generation - 1u;
+    }
     e = agxw_g17_encode_compute_descriptor(&d, target, AGXW_G17_COMPUTE_DESCRIPTOR_BYTES);
     if (e != 0)
         return AGXW_G17_COMPUTE_EINVAL;
