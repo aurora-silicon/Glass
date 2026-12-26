@@ -34,7 +34,6 @@
 #define AURA_SECBOOT_FLAG_TBPM_VALID        (1u << 9)
 #define AURA_SECBOOT_FLAG_LP_COIH_VALID     (1u << 10)
 #define AURA_SECBOOT_FLAG_LPOL_VALID        (1u << 11)
-#define AURA_SECBOOT_FLAG_SEP_DEFERRED_J804 (1u << 12)
 
 /* Aura Stage 1/2 policy, state, and flavour enums */
 #define AURA_SECBOOT_POLICY_OFF     0u

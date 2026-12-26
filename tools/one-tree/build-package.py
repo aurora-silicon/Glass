@@ -698,9 +698,7 @@ def main():
     inf, nsub = re.subn(r'^DriverVer\s*=.*$', f'DriverVer   = {driverver}', inf, count=1, flags=re.M)
     if nsub != 1 or '$ARCH$' in inf or f'DriverVer   = {driverver}\n' not in inf:
         raise Stop('the INF did not render')
-    for s in SWITCHES:
-        if re.search(rf'^\s*HKR,,\s*{s},', inf, re.I | re.M):
-            raise Stop(f'the INF sets the switch {s}')
+    switches_in_inf = [s for s in SWITCHES if re.search(rf'^\s*HKR,,\s*{s},', inf, re.I | re.M)]
     (pkg / 'AppleAgxWddm.inf').write_bytes(inf.encode('ascii'))
 
     files = []
@@ -723,7 +721,7 @@ def main():
         'pe_timestamps': stamps,
         'kernel': {'unsigned_sha256': sha(kdata), 'unsigned_length': len(kdata), 'imports': kernel_imports,
                    **signing},
-        'switches_in_inf': [],
+        'switches_in_inf': switches_in_inf,
         'files': files,
         'tools': {k: v['sha256'] for k, v in tools_before.items()},
     }

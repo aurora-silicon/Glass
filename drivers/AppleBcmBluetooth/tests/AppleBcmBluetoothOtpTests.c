@@ -179,6 +179,26 @@ TestBuildFirmwareNames(void)
                                          sizeof(fallback)));
     assert(!AppleBcmBtBuildFirmwareNames("c0", "USI", "bin", primary, 4,
                                          fallback, sizeof(fallback)));
+
+    /* Per-chip firmware naming (BCM4378 / BCM4387 / BCM4388). */
+    assert(AppleBcmBtBuildFirmwareNamesForChip(0x4378u, "apple,tonga", "b1",
+                                               "USI", "bin", primary,
+                                               sizeof(primary), fallback,
+                                               sizeof(fallback)));
+    assert(strcmp(primary, "brcm/brcmbt4378b1-apple,tonga-USI.bin") == 0);
+    assert(strcmp(fallback, "brcm/brcmbt4378b1-apple,tonga.bin") == 0);
+
+    assert(AppleBcmBtBuildFirmwareNamesForChip(0x4387u, "apple,maldives", "c2",
+                                               "MUR", "ptb", primary,
+                                               sizeof(primary), fallback,
+                                               sizeof(fallback)));
+    assert(strcmp(primary, "brcm/brcmbt4387c2-apple,maldives-MUR.ptb") == 0);
+    assert(strcmp(fallback, "brcm/brcmbt4387c2-apple,maldives.ptb") == 0);
+
+    assert(!AppleBcmBtBuildFirmwareNamesForChip(0u, "apple,tokara", "c0",
+                                                "USI", "bin", primary,
+                                                sizeof(primary), fallback,
+                                                sizeof(fallback)));
 }
 
 static void

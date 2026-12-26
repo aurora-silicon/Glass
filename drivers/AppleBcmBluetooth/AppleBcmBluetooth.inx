@@ -11,7 +11,7 @@ ClassGuid = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
 ; - retain the running RTI context across same-devnode PnP restarts;
 ; - retain BCM4388 capability quirks without runtime A/B rewrites;
 ; - keep telemetry persistence configurable for hardware diagnostics.
-DriverVer = 12/25/2026,0.37.14.0
+DriverVer = 12/26/2026,0.37.15.1
 CatalogFile = AppleBcmBluetooth.cat
 PnpLockdown = 1
 
@@ -29,6 +29,7 @@ AppleBcmBluetooth.sys = 1,,
 
 [Models.NT$ARCH$.10.0...26100]
 %Bcm4388Qemu.DeviceDesc% = Synthetic_Install, PCI\VEN_14E4&DEV_5F72&SUBSYS_00021B36
+%Bcm4378.DeviceDesc% = Physical_Install, PCI\VEN_14E4&DEV_5F69
 %Bcm4387.DeviceDesc% = Physical_Install, PCI\VEN_14E4&DEV_5F71
 %Bcm4388.DeviceDesc% = Physical_Install, PCI\VEN_14E4&DEV_5F72
 
@@ -107,6 +108,7 @@ SPSVCINST_ASSOCSERVICE = 0x00000002
 ProviderName = "Aurora Silicon"
 ManufacturerName = "Aurora Silicon"
 DiskName = "Aurora Silicon Apple Broadcom Bluetooth driver"
+Bcm4378.DeviceDesc = "Apple BCM4378 Bluetooth"
 Bcm4387.DeviceDesc = "Apple BCM4387 Bluetooth"
 Bcm4388.DeviceDesc = "Apple BCM4388 Bluetooth"
 Bcm4388Qemu.DeviceDesc = "Apple BCM4388 Bluetooth synthetic test transport"

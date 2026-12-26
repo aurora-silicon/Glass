@@ -612,12 +612,18 @@ enum apple_bcm_wifi_bss_security {
 #define APPLE_BCM_WIFI_RSN_AKM_SAE         (1u << 4) /* 00-0F-AC:08 */
 #define APPLE_BCM_WIFI_RSN_AKM_SUITE_B_192 (1u << 5) /* 00-0F-AC:0C */
 
+#define APPLE_BCM_WIFI_RSN_CIPHER_NONE 0u
+#define APPLE_BCM_WIFI_RSN_CIPHER_TKIP 2u /* 00-0F-AC:02 */
+#define APPLE_BCM_WIFI_RSN_CIPHER_CCMP 4u /* 00-0F-AC:04 */
+
 struct apple_bcm_wifi_rsn_info {
     uint32_t akm_mask;
     uint16_t rsn_caps; /* bit 6 = MFPR (0x0040), bit 7 = MFPC (0x0080) */
     uint8_t has_rsn_caps;
     uint8_t has_bip;
     uint8_t bip_suite[4];
+    uint8_t has_group_cipher;
+    uint8_t group_cipher; /* 00-0F-AC selector (2=TKIP, 4=CCMP), or 0 */
 };
 
 int AppleBcmWifiParseRsnBody(const uint8_t *Body, size_t BodyLength,

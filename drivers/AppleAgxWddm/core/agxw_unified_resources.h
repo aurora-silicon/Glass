@@ -116,9 +116,11 @@ int agxw_j514s_unified_resources(const struct agxw_unified_resource *memory,
 int agxw_j313_unified_resources(const struct agxw_unified_resource *memory,
     size_t count, size_t interrupt_count, agxw_unified_ram_overlap overlap,
     void *context, struct agxw_unified_inventory *out);
-/* J804 (T8152, M6 G18G) unified _CRS walk (22 memory entries + 0..3 IRQs) and
- * resource validation (3 GPU MMIO + 6 Cacheable 42-bit carveouts + 7 J804
- * display windows + 6 disjoint subpage post-office/PSD MMIO windows). */
+/* T8152 / G18G unified _CRS walk (22 memory entries + 0..3 IRQs) and generic
+ * structural validation for any 22-window T8152/G18G board (3 GPU MMIO + 6
+ * Cacheable 42-bit carveouts + 7 display MMIO windows + 6 disjoint subpage
+ * post-office/PSD MMIO windows, validated by alignment, bounds, non-overlap,
+ * and OS RAM disjointness without pinned J804 PAs). */
 int agxw_unified_resource_walk_j804(const uint8_t *list, size_t bytes,
     struct agxw_unified_resource memory[AGXW_J804_UNIFIED_RESOURCES], size_t *count,
     size_t *interrupt_count, struct agxw_unified_walk_report *report);
