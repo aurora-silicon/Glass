@@ -3436,7 +3436,10 @@ Provider    = %ProviderString%
 ; 0.1.976.0: chunked 16 KiB MDL UMA shadow prewarm, O(1) direct-scanout range
 ; pinning (DirectScanoutPins + DirectScanoutRangeCache), parallel WB shadow
 ; copy-in, and 32-bit draw/compute job ordinals.
-DriverVer   = 12/25/2026,0.1.976.0
+; 0.1.977.0: preserve persistent Parameters\DcpSessionArm across live PnP
+; upgrade restarts (DcpSessionPersist != 0) and enumerate active Aurora
+; display class keys dynamically across all unified ACPI HIDs in Triton.
+DriverVer   = 12/25/2026,0.1.977.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
