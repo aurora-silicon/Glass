@@ -229,7 +229,7 @@ struct agxw_g17_compute_descriptor
     uint8_t shared_control_enabled;
     uint8_t event_metadata[16];
     uint64_t zero_page;
-    uint8_t owner_id;
+    uint64_t completion_identity;
     uint32_t descriptor_work_ordinal;
 };
 

@@ -505,7 +505,7 @@ static void run_case(const char *op, struct rd *r, struct wr *w, char *status, s
         d.has_event = u8(r); d.submission_index = u32(r); d.status[0] = u64(r); d.status[1] = u64(r);
         d.shared_control = u64(r); d.shared_control_enabled = u8(r);
         memcpy(d.event_metadata, take(r, 16), 16);
-        d.zero_page = u64(r); d.owner_id = u8(r); d.descriptor_work_ordinal = u32(r);
+        d.zero_page = u64(r); d.completion_identity = u8(r); d.descriptor_work_ordinal = u32(r);
         len = u32(r);
         fill = u8(r);
         buf = malloc(len ? len : 1);

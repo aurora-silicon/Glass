@@ -1474,8 +1474,8 @@ static void test_compute_matrix_descriptor_and_sksm(void)
     check(rd32(desc, 0x748u) == ((40u * 12u) << 16 | 40u),
           "matrix desc: plain register header encodes 40 regs");
     check(rd32(desc, 0x40u + 10u * 12u) == 0x1a458u &&
-              rd64(desc, 0x40u + 10u * 12u + 4u) == UINT64_C(0x10c08860),
-          "matrix desc: 25G76 descriptor_flag_60a=0 encodes 0x10c08860");
+              rd64(desc, 0x40u + 10u * 12u + 4u) == UINT64_C(0x14c08a60),
+          "matrix desc: the single-cluster parts dispatch with 0x14c08a60");
     check(rd32(desc, 0x40u + 22u * 12u) == 0x107a1u &&
               rd64(desc, 0x40u + 22u * 12u + 4u) == UINT64_C(0xff0000),
           "matrix desc: plain 0x107a1 omits bit 25");
