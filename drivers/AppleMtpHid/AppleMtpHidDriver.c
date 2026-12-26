@@ -3330,7 +3330,26 @@ AppleMtpPublishMtDiag(
     ULONG gpioPresent = 0U;
     ULONG gpioOpen = 0U;
     ULONG reportsTranslated = 0U;
+    ULONG gpioWrites = 0U;
+    ULONG gpioSmcWrites = 0U;
+    ULONG lastCmd = 0U;
+    NTSTATUS gpioStatus = STATUS_SUCCESS;
+    NTSTATUS gpioSmcStatus = STATUS_SUCCESS;
+    NTSTATUS fwStatus = STATUS_SUCCESS;
+    NTSTATUS lastCmdStatus = STATUS_SUCCESS;
+    NTSTATUS vhfStatus = STATUS_SUCCESS;
     ULONG fingerprint;
+
+    if (Context->MtDiagLock == NULL)
+        return;
+
+    /*
+     * EndpointWorkItem can run on two worker threads at once.  Hold MtDiagLock
+     * across snapshot -> registry publish -> MtDiagLastState so an earlier
+     * WaitResetReleaseHas (0xd) pass cannot overwrite a later Ready (0xf) pass
+     * after MtDiagLastState has already latched 0xf.
+     */
+    WdfWaitLockAcquire(Context->MtDiagLock, NULL);
 
     KeAcquireSpinLock(&Context->TransportLock, &oldIrql);
     mtEndpoint = AppleMtpFindEndpointByKind(Context, AppleMtpHidMultiTouch);
@@ -3345,22 +3364,32 @@ AppleMtpPublishMtDiag(
         vhfCreated = mtEndpoint->Vhf != NULL ? 1U : 0U;
         reportsTranslated = mtEndpoint->PrecisionReportsTranslated;
     }
+    gpioWrites = Context->MtDiagGpioWrites;
+    gpioSmcWrites = Context->MtDiagGpioSmcWrites;
+    lastCmd = Context->MtDiagLastCmd;
+    gpioStatus = Context->MtDiagGpioStatus;
+    gpioSmcStatus = Context->MtDiagGpioSmcStatus;
+    fwStatus = Context->MtDiagFwStatus;
+    lastCmdStatus = Context->MtDiagLastCmdStatus;
+    vhfStatus = Context->MtDiagVhfStatus;
     fingerprint = (state & 0xFFU) | ((powerMethod & 0xFU) << 8) |
                   ((readyObserved & 1U) << 12) | ((vhfCreated & 1U) << 13) |
                   ((gpioPresent & 1U) << 14) | ((gpioOpen & 1U) << 15) |
-                  ((Context->MtDiagGpioWrites & 0xFFU) << 16) |
-                  ((Context->MtDiagLastCmd & 0xFFU) << 24);
+                  ((gpioWrites & 0xFFU) << 16) |
+                  ((lastCmd & 0xFFU) << 24);
+    KeReleaseSpinLock(&Context->TransportLock, oldIrql);
+
     if (fingerprint == Context->MtDiagLastState) {
-        KeReleaseSpinLock(&Context->TransportLock, oldIrql);
+        WdfWaitLockRelease(Context->MtDiagLock);
         return;
     }
-    Context->MtDiagLastState = fingerprint;
-    KeReleaseSpinLock(&Context->TransportLock, oldIrql);
 
     if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
             WdfDeviceGetDriver(Context->Device), KEY_READ | KEY_WRITE,
-            WDF_NO_OBJECT_ATTRIBUTES, &paramsKey)))
+            WDF_NO_OBJECT_ATTRIBUTES, &paramsKey))) {
+        WdfWaitLockRelease(Context->MtDiagLock);
         return;
+    }
 
     RtlInitUnicodeString(&subkeyName, L"MtDiag");
     if (NT_SUCCESS(WdfRegistryCreateKey(
@@ -3373,28 +3402,25 @@ AppleMtpPublishMtDiag(
         AppleMtpWriteStatusUlong(diagKey, L"ReadyObserved", readyObserved);
         AppleMtpWriteStatusUlong(diagKey, L"GpioPresent", gpioPresent);
         AppleMtpWriteStatusUlong(diagKey, L"GpioOpen", gpioOpen);
-        AppleMtpWriteStatusUlong(diagKey, L"GpioStatus",
-                                 (ULONG)Context->MtDiagGpioStatus);
-        AppleMtpWriteStatusUlong(diagKey, L"GpioWrites",
-                                 Context->MtDiagGpioWrites);
-        AppleMtpWriteStatusUlong(diagKey, L"GpioSmcWrites",
-                                 Context->MtDiagGpioSmcWrites);
+        AppleMtpWriteStatusUlong(diagKey, L"GpioStatus", (ULONG)gpioStatus);
+        AppleMtpWriteStatusUlong(diagKey, L"GpioWrites", gpioWrites);
+        AppleMtpWriteStatusUlong(diagKey, L"GpioSmcWrites", gpioSmcWrites);
         AppleMtpWriteStatusUlong(diagKey, L"GpioSmcStatus",
-                                 (ULONG)Context->MtDiagGpioSmcStatus);
-        AppleMtpWriteStatusUlong(diagKey, L"FwStatus",
-                                 (ULONG)Context->MtDiagFwStatus);
+                                 (ULONG)gpioSmcStatus);
+        AppleMtpWriteStatusUlong(diagKey, L"FwStatus", (ULONG)fwStatus);
         AppleMtpWriteStatusUlong(diagKey, L"FwLen", fwLen);
-        AppleMtpWriteStatusUlong(diagKey, L"LastCmd", Context->MtDiagLastCmd);
+        AppleMtpWriteStatusUlong(diagKey, L"LastCmd", lastCmd);
         AppleMtpWriteStatusUlong(diagKey, L"LastCmdStatus",
-                                 (ULONG)Context->MtDiagLastCmdStatus);
+                                 (ULONG)lastCmdStatus);
         AppleMtpWriteStatusUlong(diagKey, L"VhfCreated", vhfCreated);
-        AppleMtpWriteStatusUlong(diagKey, L"VhfStatus",
-                                 (ULONG)Context->MtDiagVhfStatus);
+        AppleMtpWriteStatusUlong(diagKey, L"VhfStatus", (ULONG)vhfStatus);
         AppleMtpWriteStatusUlong(diagKey, L"ReportsTranslated",
                                  reportsTranslated);
         WdfRegistryClose(diagKey);
+        Context->MtDiagLastState = fingerprint;
     }
     WdfRegistryClose(paramsKey);
+    WdfWaitLockRelease(Context->MtDiagLock);
 }
 
 VOID
@@ -4476,6 +4502,11 @@ AppleMtpEvtDeviceAdd(
     context->Device = device;
     AppleMtpLoadSettings(Driver, context);
     KeInitializeSpinLock(&context->TransportLock);
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = device;
+    status = WdfWaitLockCreate(&attributes, &context->MtDiagLock);
+    if (!NT_SUCCESS(status))
+        return status;
     for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++)
         context->Endpoints[index].Device = context;
 
