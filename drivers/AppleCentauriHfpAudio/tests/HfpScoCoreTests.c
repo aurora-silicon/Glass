@@ -194,9 +194,23 @@ static void test_session_sync(void)
     CHECK(s.PrimeLeft == HFP_SCO_PRIME_PACKETS);
     CHECK(s.Resets == 2u);
 
-    /* the same generation changes nothing, whatever else is passed */
-    CHECK(!hfp_sco_session_sync(&s, false, 0, 0, 1));
-    CHECK(s.Up);
+    /* the same link again changes nothing, whatever else is passed */
+    CHECK(!hfp_sco_session_sync(&s, true, 0, 0, 1));
+    CHECK(s.Up && s.Handle == 0x047u && s.Resets == 2u);
+
+    /* the radio stops and comes back without another link in between */
+    CHECK(hfp_sco_session_sync(&s, false, 0x1047, HFP_SCO_AIR_MODE_CVSD, 1));
+    CHECK(!s.Up && !s.Pcm && s.PrimeLeft == 0u);
+    CHECK(!hfp_sco_session_sync(&s, false, 0x1047, HFP_SCO_AIR_MODE_CVSD, 1));
+    CHECK(hfp_sco_session_sync(&s, true, 0x1047, HFP_SCO_AIR_MODE_CVSD, 1));
+    CHECK(s.Up && s.Pcm && s.Handle == 0x047u);
+    CHECK(s.PrimeLeft == HFP_SCO_PRIME_PACKETS);
+
+    /* a link whose first look found the radio not ready */
+    hfp_sco_session_init(&s);
+    CHECK(hfp_sco_session_sync(&s, false, 0x46, HFP_SCO_AIR_MODE_CVSD, 9));
+    CHECK(hfp_sco_session_sync(&s, true, 0x46, HFP_SCO_AIR_MODE_CVSD, 9));
+    CHECK(s.Up && s.Pcm && s.Handle == 0x46u);
 
     CHECK(hfp_sco_session_sync(&s, true, 0x47, HFP_SCO_AIR_MODE_TRANSPARENT, 2));
     CHECK(s.Up && !s.Pcm);

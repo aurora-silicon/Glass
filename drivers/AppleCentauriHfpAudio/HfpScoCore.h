@@ -111,8 +111,9 @@ void hfp_sco_session_init(HFP_SCO_SESSION *s);
 
 /*
  * Feeds the transport's view of the link.  Returns true when the link changed
- * (another generation), in which case the caller resets both FIFOs: audio
- * queued for one link must not be played on the next.
+ * (another generation, or the same link seen up after a look at which the
+ * radio was not ready, or the other way round), in which case the caller
+ * resets both FIFOs: audio queued for one link must not be played on the next.
  */
 bool hfp_sco_session_sync(HFP_SCO_SESSION *s, bool up, uint32_t handle,
                           uint32_t air_mode, uint32_t generation);

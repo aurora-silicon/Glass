@@ -387,10 +387,8 @@ static VOID HfpEvtStreamCleanup(WDFOBJECT Object)
     PHFP_ADAPTER adapter = s->Adapter;
     BOOLEAN held;
 
-    if (adapter == NULL) {
-        HfpFreePackets(s);
+    if (adapter == NULL)
         return;
-    }
 
     /* The pump reaches the stream through these pointers; clear them first. */
     WdfSpinLockAcquire(adapter->StreamLock);
@@ -409,8 +407,16 @@ static VOID HfpEvtStreamCleanup(WDFOBJECT Object)
     if (held && KeGetCurrentIrql() == PASSIVE_LEVEL)
         HfpStreamRelease(adapter, s);
 
-    HfpFreePackets(s);
+    /* The packets stay: this runs before ACX's own cleanup, which still has
+     * their MDLs mapped into the audio engine.  ACX unmaps them and then calls
+     * HfpEvtStreamFreeRtPackets. */
     s->Adapter = NULL;
+}
+
+/* After ACX's cleanup.  Frees what no HfpEvtStreamFreeRtPackets took. */
+static VOID HfpEvtStreamDestroy(WDFOBJECT Object)
+{
+    HfpFreePackets(HfpGetStream((ACXSTREAM)Object));
 }
 
 static NTSTATUS HfpEvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, ACXPIN Pin,
@@ -468,6 +474,7 @@ static NTSTATUS HfpEvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, 
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, HFP_STREAM);
     attributes.EvtCleanupCallback = HfpEvtStreamCleanup;
+    attributes.EvtDestroyCallback = HfpEvtStreamDestroy;
     status = AcxRtStreamCreate(Device, Circuit, &attributes, &StreamInit, &stream);
     if (!NT_SUCCESS(status))
         return status;

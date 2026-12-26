@@ -165,7 +165,7 @@ void hfp_sco_session_init(HFP_SCO_SESSION *s)
 bool hfp_sco_session_sync(HFP_SCO_SESSION *s, bool up, uint32_t handle,
                           uint32_t air_mode, uint32_t generation)
 {
-    if (s->Valid && s->Generation == generation)
+    if (s->Valid && s->Generation == generation && s->Up == up)
         return false;
 
     s->Valid = true;
