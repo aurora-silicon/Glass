@@ -616,9 +616,12 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
      * the J813 G17 path: SOFT_FAULTS, RENDER_RESOURCES (SET_RENDER_RESOURCES
      * per-program TA/fragment USC storage planning), COMPUTE_MATRIX (16x16x16
      * AGX3C matrix ops), COMPUTE_RESOURCES (SET_COMPUTE_RESOURCES per-dispatch
-     * USC storage planning), and COMPUTE_VISIBLE_COMPLETION (memory-scoped
-     * strong completion flush on CDM streams). */
+     * USC storage planning), COMPUTE_VISIBLE_COMPLETION (memory-scoped
+     * strong completion flush on CDM streams), and FEW_PRIMITIVES (a pass of at
+     * most four primitives; with more than one cluster the target layout would
+     * have to change with it, so the parts above do not report it). */
     out->features = AGXW_G17_FEATURE_SOFT_FAULTS |
+                    AGXW_G17_FEATURE_FEW_PRIMITIVES |
                     AGXW_G17_FEATURE_FRAGMENT_BARRIERS |
                     AGXW_G17_FEATURE_RENDER_RESOURCES |
                     AGXW_G17_FEATURE_COMPUTE_MATRIX |
