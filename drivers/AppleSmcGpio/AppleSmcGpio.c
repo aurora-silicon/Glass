@@ -6,6 +6,7 @@
 #include <acpiioct.h>
 
 #include "../AppleAgxGpu/cores/agx-dsd-core/agx_dsd.h"
+#include "../../include/AppleSocSleepGate.h"
 #include "../../common/adt/AppleAdtCore.h"
 
 /* Room for the SMCG _DSD (a few dozen properties); a longer one fails closed. */
@@ -104,6 +105,52 @@ static PAPPLE_SMCGPIO_CONTEXT AppleSmcGpioDiagContext;
  * into GpioClx, so no ordering cycle with its internal locks can form.
  */
 static WDFWAITLOCK AppleSmcGpioHwLock;
+
+/*
+ * The SoC sleep: this driver owns the "smc" role of the gate
+ * (include/AppleSocSleepGate.h) and the SMC side of a sleep
+ * (AppleSmcGpioCore.h W1..W16).  Between two holds of the lock no command
+ * runs, so the role is "down" then.  Failure modes of the wiring:
+ *
+ * D1. A command runs while the role is voted down.  Every hold goes through
+ *     AppleSmcGpioLock, which calls the member's Starting before anything
+ *     else runs under the lock; only AppleSmcGpioUnlock votes, last.
+ * D2. The lock is dropped inside one operation (FanEnterManual's waits):
+ *     another hold's release would vote in the middle of it.  The operation
+ *     counts itself open; no release votes while one is.
+ * D3. The gate's callback runs outside the lock, on the PEP's thread.  It
+ *     only binds the member and votes as the member's State says (atomics);
+ *     the wake state is touched under the lock only: the next hold sees the
+ *     new gate and registers.
+ * D4. Our own HELLO reaches our own callback, with a pointer to a pointer as
+ *     Argument2.  Only ANNOUNCE and QUERY carry a gate.
+ * D5. A session boot inside a hold (start, ensure-session, the restart) goes
+ *     around the helpers, so nothing recurses; the release registers the new
+ *     buffer before any vote (W15).
+ * D6. The controller stops (D0 exit) or goes away: op 7 with 0 first, so
+ *     Aura never holds a buffer nobody watches.  A stopped controller never
+ *     votes, so the SoC does not sleep then (fail-closed).
+ * D7. The driver unloads: the callback registration goes first (no callback
+ *     into an unloaded image), then the vote (Leave).  It is made last in
+ *     DriverEntry, so no failure path there has one to undo.
+ * D8. No context (before PrepareController, after ReleaseController):
+ *     nothing to sync and no vote.
+ */
+static APPLE_SOC_SLEEP_MEMBER AppleSmcGpioMember;
+/* Under AppleSmcGpioHwLock, as everything below. */
+static struct ntasi_smc_wake AppleSmcGpioWake;
+static APPLE_SOC_SLEEP_GATE *AppleSmcGpioGateSeen; /* D3 */
+static ULONG AppleSmcGpioOpenOps;                  /* D2 */
+static PCALLBACK_OBJECT AppleSmcGpioGateObject;
+static PVOID AppleSmcGpioGateRegistration;
+/* What a hardware run reads back (AppleSmcGpioPublishWakeDiag). */
+static uint64_t AppleSmcGpioWakeLastWord;
+static ULONG AppleSmcGpioWakeOp7Calls;
+static ULONG AppleSmcGpioWakeRestarts;
+static ULONG AppleSmcGpioWakePublished[6];
+
+static VOID AppleSmcGpioLock(VOID);
+static VOID AppleSmcGpioUnlock(VOID);
 
 typedef enum _APPLE_SMC_SHUTDOWN_ACTION {
     AppleSmcShutdownNoReboot = 0,
@@ -314,7 +361,256 @@ AppleSmcGpioBootSession(
     status = AppleSmcHwStart(&Context->Hw);
     if (NT_SUCCESS(status) && Context->BootSuccesses != MAXULONG)
         Context->BootSuccesses++;
+    if (NT_SUCCESS(status))
+        ntasi_smc_wake_booted(&AppleSmcGpioWake); /* W15 */
     return status;
+}
+
+/* -- the SoC sleep gate (D1..D8 above) -------------------------------------- */
+
+static uint64_t
+AppleSmcGpioWakeSmcBuffer(void *Ctx, uint64_t Pa)
+{
+    APPLE_SOC_SLEEP_GATE *gate = AppleSmcGpioMember.Gate;
+
+    uint64_t word;
+
+    UNREFERENCED_PARAMETER(Ctx);
+    if (gate == NULL || gate->SmcBuffer == NULL)
+        return 0;
+    word = gate->SmcBuffer(gate, Pa);
+    if (AppleSmcGpioWakeOp7Calls != MAXULONG)
+        AppleSmcGpioWakeOp7Calls++;
+    if (Pa != 0)
+        AppleSmcGpioWakeLastWord = word;
+    return word;
+}
+
+static uint64_t
+AppleSmcGpioWakeShmem(void *Ctx)
+{
+    PAPPLE_SMCGPIO_CONTEXT context = Ctx;
+
+    if (!AppleSmcHwIsUp(&context->Hw) || !context->Hw.Session.shmem_valid)
+        return 0;
+    return context->Hw.Session.shmem_address;
+}
+
+/* W6: a sleep's command was answered late; the session starts again. */
+static bool
+AppleSmcGpioWakeBoot(void *Ctx)
+{
+    PAPPLE_SMCGPIO_CONTEXT context = Ctx;
+    NTSTATUS status;
+
+    if (AppleSmcGpioWakeRestarts != MAXULONG)
+        AppleSmcGpioWakeRestarts++;
+    AppleSmcHwStop(&context->Hw);
+    status = AppleSmcGpioBootSession(context);
+    context->StartTelemetry.last_retry_status = (int32_t)status;
+    SMCGPIO_LOG(NT_SUCCESS(status) ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
+                "SMC session restarted after a SoC sleep (%08lX)\n",
+                (ULONG)status);
+    return NT_SUCCESS(status);
+}
+
+static bool
+AppleSmcGpioWakeSetNextId(void *Ctx, uint8_t Id)
+{
+    PAPPLE_SMCGPIO_CONTEXT context = Ctx;
+
+    return ntasi_smc_session_set_next_id(&context->Hw.Session, Id);
+}
+
+static bool
+AppleSmcGpioWakeWriteU32(void *Ctx, uint32_t Key, uint32_t Value)
+{
+    PAPPLE_SMCGPIO_CONTEXT context = Ctx;
+
+    return NT_SUCCESS(AppleSmcHwWriteU32(&context->Hw, Key, Value));
+}
+
+/* PASSIVE_LEVEL: every caller holds the wait lock. */
+static void
+AppleSmcGpioWakeDelayMs(void *Ctx, uint32_t Ms)
+{
+    LARGE_INTEGER delay;
+
+    UNREFERENCED_PARAMETER(Ctx);
+    delay.QuadPart = -(LONGLONG)Ms * 10000LL;
+    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+}
+
+static const struct ntasi_smc_wake_ops AppleSmcGpioWakeOps = {
+    .smc_buffer = AppleSmcGpioWakeSmcBuffer,
+    .shmem = AppleSmcGpioWakeShmem,
+    .boot = AppleSmcGpioWakeBoot,
+    .set_next_id = AppleSmcGpioWakeSetNextId,
+    .write_u32 = AppleSmcGpioWakeWriteU32,
+    .delay_ms = AppleSmcGpioWakeDelayMs,
+};
+
+/* D1, D3, D8: every hold of the SMC lock starts here. */
+static VOID
+AppleSmcGpioLock(VOID)
+{
+    PAPPLE_SMCGPIO_CONTEXT context;
+    APPLE_SOC_SLEEP_GATE *gate;
+
+    WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    /* W4: kept as "register" until a hold has a session to register. */
+    if (AppleSocSleepMemberStarting(&AppleSmcGpioMember) != 0)
+        ntasi_smc_wake_ask(&AppleSmcGpioWake);
+    gate = AppleSmcGpioMember.Gate;
+    if (gate != AppleSmcGpioGateSeen) {
+        AppleSmcGpioGateSeen = gate; /* D3, W13 */
+        ntasi_smc_wake_ask(&AppleSmcGpioWake);
+    }
+    context = AppleSmcGpioDiagContext;
+    if (gate != NULL && context != NULL)
+        ntasi_smc_wake_sync(&AppleSmcGpioWake, &AppleSmcGpioWakeOps, context,
+                            false);
+}
+
+/*
+ * Plain DWORDs in the driver key, rewritten only when one changed: the op 7
+ * word last read, how often op 7 and the restart ran, and the wake state
+ * (bit 0 registered, 1 register owed, 2 restart owed, 3 next id owed,
+ * 4 waka owed, 5 pmVC owed, 6 stuck, 7 a word was read, 8 gate bound,
+ * bits 16..23 failures this sleep).  PASSIVE_LEVEL, under the lock.
+ */
+static VOID
+AppleSmcGpioPublishWakeDiag(
+    PAPPLE_SMCGPIO_CONTEXT Context
+    )
+{
+    static const PCWSTR names[RTL_NUMBER_OF(AppleSmcGpioWakePublished)] = {
+        L"AppleSmcGpioWakeState",
+        L"AppleSmcGpioWakeWakes",
+        L"AppleSmcGpioWakeLastWordLow",
+        L"AppleSmcGpioWakeLastWordHigh",
+        L"AppleSmcGpioWakeOp7Calls",
+        L"AppleSmcGpioWakeRestarts",
+    };
+    const struct ntasi_smc_wake *w = &AppleSmcGpioWake;
+    ULONG values[RTL_NUMBER_OF(names)];
+    WDFKEY key;
+    ULONG index;
+
+    values[0] = (w->registered ? 1u : 0u) | (w->ask ? 2u : 0u) |
+                (w->restart ? 4u : 0u) | (w->next_id_owed ? 8u : 0u) |
+                (w->waka ? 0x10u : 0u) | (w->pmvc ? 0x20u : 0u) |
+                (w->stuck ? 0x40u : 0u) | (w->known ? 0x80u : 0u) |
+                (AppleSmcGpioMember.Gate != NULL ? 0x100u : 0u) |
+                ((w->failures & 0xffu) << 16);
+    values[1] = w->wakes;
+    values[2] = (ULONG)AppleSmcGpioWakeLastWord;
+    values[3] = (ULONG)(AppleSmcGpioWakeLastWord >> 32);
+    values[4] = AppleSmcGpioWakeOp7Calls;
+    values[5] = AppleSmcGpioWakeRestarts;
+    if (Context->Device == NULL ||
+        RtlCompareMemory(values, AppleSmcGpioWakePublished, sizeof(values)) ==
+            sizeof(values))
+        return;
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Context->Device,
+                                             PLUGPLAY_REGKEY_DRIVER,
+                                             KEY_SET_VALUE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    for (index = 0; index < RTL_NUMBER_OF(names); index++) {
+        UNICODE_STRING name;
+
+        RtlInitUnicodeString(&name, names[index]);
+        (void)WdfRegistryAssignULong(key, &name, values[index]);
+    }
+    WdfRegistryClose(key);
+    RtlCopyMemory(AppleSmcGpioWakePublished, values, sizeof(values));
+}
+
+/* D1, D2, D8, W16: every hold of the SMC lock ends here. */
+static VOID
+AppleSmcGpioUnlock(VOID)
+{
+    PAPPLE_SMCGPIO_CONTEXT context = AppleSmcGpioDiagContext;
+
+    if (context != NULL && AppleSmcGpioMember.Gate != NULL &&
+        AppleSmcGpioMember.Gate == AppleSmcGpioGateSeen &&
+        AppleSmcGpioOpenOps == 0 &&
+        ntasi_smc_wake_release(
+            &AppleSmcGpioWake, &AppleSmcGpioWakeOps, context,
+            AppleSmcHwIsUp(&context->Hw) != FALSE,
+            ntasi_smc_session_answer_owed(&context->Hw.Session)))
+        AppleSocSleepMemberStopped(&AppleSmcGpioMember);
+    if (context != NULL)
+        AppleSmcGpioPublishWakeDiag(context);
+    WdfWaitLockRelease(AppleSmcGpioHwLock);
+}
+
+/* D6: under the lock, before the session goes. */
+static VOID
+AppleSmcGpioWakeDetach(VOID)
+{
+    if (AppleSmcGpioMember.Gate != NULL)
+        (VOID)AppleSmcGpioWakeSmcBuffer(NULL, 0);
+    ntasi_smc_wake_unregistered(&AppleSmcGpioWake);
+}
+
+/* D3, D4: the PEP's ANNOUNCE (gate ready) and QUERY (a standby epoch). */
+static VOID
+AppleSmcGpioGateCallback(PVOID Context, PVOID Argument1, PVOID Argument2)
+{
+    UNREFERENCED_PARAMETER(Context);
+    if (Argument1 != APPLE_SOC_SLEEP_GATE_ANNOUNCE &&
+        Argument1 != APPLE_SOC_SLEEP_GATE_QUERY)
+        return;
+    AppleSocSleepMemberQuery(&AppleSmcGpioMember, Argument2);
+}
+
+/* D7: last in DriverEntry.  Without a gate the driver runs as before. */
+static VOID
+AppleSmcGpioGateOpen(VOID)
+{
+    APPLE_SOC_SLEEP_GATE *gate = NULL;
+    OBJECT_ATTRIBUTES oa;
+    UNICODE_STRING name;
+
+    RtlInitUnicodeString(&name, APPLE_SOC_SLEEP_GATE_CALLBACK_NAME);
+    /* As the PEP opens it: whichever comes first creates it. */
+    InitializeObjectAttributes(
+        &oa, &name, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE,
+        NULL, NULL);
+    if (!NT_SUCCESS(ExCreateCallback(&AppleSmcGpioGateObject, &oa, TRUE,
+                                     TRUE))) {
+        AppleSmcGpioGateObject = NULL;
+        return;
+    }
+    AppleSmcGpioGateRegistration = ExRegisterCallback(
+        AppleSmcGpioGateObject, AppleSmcGpioGateCallback, NULL);
+    if (AppleSmcGpioGateRegistration == NULL) {
+        ObDereferenceObject(AppleSmcGpioGateObject);
+        AppleSmcGpioGateObject = NULL;
+        return;
+    }
+    /* A PEP that published already fills the pointer in; one that comes
+     * later announces itself to the callback. */
+    ExNotifyCallback(AppleSmcGpioGateObject, APPLE_SOC_SLEEP_GATE_HELLO, &gate);
+    if (gate != NULL)
+        AppleSocSleepMemberQuery(&AppleSmcGpioMember, gate);
+}
+
+/* D7 */
+static VOID
+AppleSmcGpioGateClose(VOID)
+{
+    if (AppleSmcGpioGateRegistration != NULL) {
+        ExUnregisterCallback(AppleSmcGpioGateRegistration);
+        AppleSmcGpioGateRegistration = NULL;
+    }
+    if (AppleSmcGpioGateObject != NULL) {
+        ObDereferenceObject(AppleSmcGpioGateObject);
+        AppleSmcGpioGateObject = NULL;
+    }
+    AppleSocSleepMemberLeave(&AppleSmcGpioMember);
 }
 
 NTSTATUS
@@ -343,6 +639,8 @@ DriverEntry(
     status = WdfWaitLockCreate(&lockAttributes, &AppleSmcGpioHwLock);
     if (!NT_SUCCESS(status))
         return status;
+    AppleSocSleepMemberInit(&AppleSmcGpioMember, APPLE_SOC_ROLE_SMC);
+    ntasi_smc_wake_init(&AppleSmcGpioWake);
 
     RtlZeroMemory(&packet, sizeof(packet));
     packet.Version = GPIO_CLIENT_VERSION;
@@ -368,7 +666,11 @@ DriverEntry(
     packet.CLIENT_ControllerSpecificFunction =
         AppleSmcGpioControllerSpecificFunction;
 
-    return GPIO_CLX_RegisterClient(driver, &packet, RegistryPath);
+    status = GPIO_CLX_RegisterClient(driver, &packet, RegistryPath);
+    if (!NT_SUCCESS(status))
+        return status;
+    AppleSmcGpioGateOpen(); /* D7 */
+    return STATUS_SUCCESS;
 }
 
 VOID
@@ -376,6 +678,7 @@ AppleSmcGpioEvtDriverUnload(
     WDFDRIVER Driver
     )
 {
+    AppleSmcGpioGateClose(); /* D7 */
     (VOID)GPIO_CLX_UnregisterClient(Driver);
 }
 
@@ -687,9 +990,9 @@ AppleSmcGpioPrepareController(
      * diagnostic surface may run concurrently with GpioClx's callbacks,
      * excluded only by AppleSmcGpioHwLock.
      */
-    WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    AppleSmcGpioLock();
     AppleSmcGpioDiagContext = context;
-    WdfWaitLockRelease(AppleSmcGpioHwLock);
+    AppleSmcGpioUnlock();
     return STATUS_SUCCESS;
 }
 
@@ -714,12 +1017,13 @@ AppleSmcGpioReleaseController(
      * holds the lock until it completes, so after this acquire none can be
      * running and none can start -- the context may then be torn down.
      */
-    WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    AppleSmcGpioLock();
     AppleSmcGpioFansReleaseAllLocked(context);
+    AppleSmcGpioWakeDetach(); /* D6 */
     AppleSmcGpioDiagContext = NULL;
     context->ConnectedMask = 0;
     AppleSmcHwRelease(&context->Hw);
-    WdfWaitLockRelease(AppleSmcGpioHwLock);
+    AppleSmcGpioUnlock();
     return STATUS_SUCCESS;
 }
 
@@ -869,7 +1173,7 @@ AppleSmcGpioStartController(
      * not to a dead controller that poisons NTAS0050's resource binding.
      * ConnectIoPins retries the bounded boot before serving a pin.
      */
-    WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    AppleSmcGpioLock();
     context->ControllerStopped = FALSE;
     if (PreviousPowerState != WdfPowerDeviceD0) {
         /* Force a fresh RTKit hello/shmem handshake after D3/S4 cold resume
@@ -899,7 +1203,7 @@ AppleSmcGpioStartController(
     context->StartTelemetry.terminal_status = (int32_t)STATUS_SUCCESS;
     AppleSmcGpioPublishTelemetry(context, TRUE);
     AppleSmcGpioPublishPinDiag(context);
-    WdfWaitLockRelease(AppleSmcGpioHwLock);
+    AppleSmcGpioUnlock();
 
     if (NT_SUCCESS(status))
         AppleSmcGpioStartThermalWatchdog(context);
@@ -921,11 +1225,12 @@ AppleSmcGpioStopController(
     AppleSmcGpioStopThermalWatchdog(context);
 
     /* Return fans to SMC auto and detach; the SMC keeps running (system PMU). */
-    WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    AppleSmcGpioLock();
     context->ControllerStopped = TRUE;
     AppleSmcGpioFansReleaseAllLocked(context);
+    AppleSmcGpioWakeDetach(); /* D6 */
     AppleSmcHwStop(&context->Hw);
-    WdfWaitLockRelease(AppleSmcGpioHwLock);
+    AppleSmcGpioUnlock();
     return STATUS_SUCCESS;
 }
 
@@ -1074,7 +1379,7 @@ AppleSmcGpioConnectIoPins(
         refusal = STATUS_INVALID_PARAMETER;
     }
 
-    WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    AppleSmcGpioLock();
     if (context->ConnectCalls != MAXULONG)
         context->ConnectCalls++;
     if (!NT_SUCCESS(refusal)) {
@@ -1089,7 +1394,7 @@ AppleSmcGpioConnectIoPins(
         context->StartTelemetry.last_connect_status = (int32_t)refusal;
         AppleSmcGpioPublishTelemetry(context, TRUE);
         AppleSmcGpioPublishPinDiag(context);
-        WdfWaitLockRelease(AppleSmcGpioHwLock);
+        AppleSmcGpioUnlock();
         return refusal;
     }
     for (index = 0; index < ConnectParameters->PinCount; index++) {
@@ -1111,7 +1416,7 @@ AppleSmcGpioConnectIoPins(
             context->LastConnectRefusal = STATUS_INVALID_PARAMETER;
             AppleSmcGpioPublishTelemetry(context, TRUE);
             AppleSmcGpioPublishPinDiag(context);
-            WdfWaitLockRelease(AppleSmcGpioHwLock);
+            AppleSmcGpioUnlock();
             return STATUS_INVALID_PARAMETER;
         }
         requestMask |= UINT64_C(1) << pin;
@@ -1128,7 +1433,7 @@ AppleSmcGpioConnectIoPins(
         context->StartTelemetry.terminal_status =
             (int32_t)STATUS_DEVICE_NOT_READY;
         AppleSmcGpioPublishTelemetry(context, TRUE);
-        WdfWaitLockRelease(AppleSmcGpioHwLock);
+        AppleSmcGpioUnlock();
         return STATUS_DEVICE_NOT_READY;
     }
 
@@ -1140,7 +1445,7 @@ AppleSmcGpioConnectIoPins(
     AppleSmcGpioStageReached(context, APPLE_SMC_GPIO_STAGE_PINS_CONNECTED);
     AppleSmcGpioPublishTelemetry(context, TRUE);
     AppleSmcGpioPublishPinDiag(context);
-    WdfWaitLockRelease(AppleSmcGpioHwLock);
+    AppleSmcGpioUnlock();
     return STATUS_SUCCESS;
 }
 
@@ -1155,7 +1460,7 @@ AppleSmcGpioDisconnectIoPins(
 
     if (DisconnectParameters->BankId != 0)
         return STATUS_INVALID_PARAMETER;
-    WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    AppleSmcGpioLock();
     if (context->DisconnectCalls != MAXULONG)
         context->DisconnectCalls++;
     for (index = 0; index < DisconnectParameters->PinCount; index++) {
@@ -1165,7 +1470,7 @@ AppleSmcGpioDisconnectIoPins(
             context->ConnectedMask &= ~(UINT64_C(1) << pin);
     }
     AppleSmcGpioPublishPinDiag(context);
-    WdfWaitLockRelease(AppleSmcGpioHwLock);
+    AppleSmcGpioUnlock();
     return STATUS_SUCCESS;
 }
 
@@ -1197,7 +1502,7 @@ AppleSmcGpioWriteGpioPinsUsingMask(
     if (WriteParameters->BankId != 0)
         return STATUS_INVALID_PARAMETER;
 
-    WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    AppleSmcGpioLock();
     /* The host-tested policy core refuses the whole request before any
      * pin is driven if it names an overlapping, unconnected, or
      * unpublished pin. */
@@ -1219,14 +1524,14 @@ AppleSmcGpioWriteGpioPinsUsingMask(
         context->StartTelemetry.terminal_status =
             (int32_t)STATUS_ACCESS_DENIED;
         AppleSmcGpioPublishTelemetry(context, TRUE);
-        WdfWaitLockRelease(AppleSmcGpioHwLock);
+        AppleSmcGpioUnlock();
         return STATUS_ACCESS_DENIED;
     }
     if (plan != NTASI_SMCGPIO_OK) {
         context->StartTelemetry.last_write_status =
             (int32_t)STATUS_INVALID_PARAMETER;
         AppleSmcGpioPublishTelemetry(context, TRUE);
-        WdfWaitLockRelease(AppleSmcGpioHwLock);
+        AppleSmcGpioUnlock();
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -1236,7 +1541,7 @@ AppleSmcGpioWriteGpioPinsUsingMask(
         context->StartTelemetry.terminal_status =
             (int32_t)STATUS_DEVICE_NOT_READY;
         AppleSmcGpioPublishTelemetry(context, TRUE);
-        WdfWaitLockRelease(AppleSmcGpioHwLock);
+        AppleSmcGpioUnlock();
         return STATUS_DEVICE_NOT_READY;
     }
 
@@ -1250,7 +1555,7 @@ AppleSmcGpioWriteGpioPinsUsingMask(
             context->StartTelemetry.last_write_status =
                 (int32_t)STATUS_INVALID_PARAMETER;
             AppleSmcGpioPublishTelemetry(context, TRUE);
-            WdfWaitLockRelease(AppleSmcGpioHwLock);
+            AppleSmcGpioUnlock();
             return STATUS_INVALID_PARAMETER;
         }
         command = ntasi_smcgpio_output_command(ops[index].level);
@@ -1264,7 +1569,7 @@ AppleSmcGpioWriteGpioPinsUsingMask(
             context->StartTelemetry.last_write_status = (int32_t)status;
             context->StartTelemetry.terminal_status = (int32_t)status;
             AppleSmcGpioPublishTelemetry(context, TRUE);
-            WdfWaitLockRelease(AppleSmcGpioHwLock);
+            AppleSmcGpioUnlock();
             return status;
         }
         if (context->PinWrites != MAXULONG)
@@ -1279,7 +1584,7 @@ AppleSmcGpioWriteGpioPinsUsingMask(
     context->StartTelemetry.terminal_status = (int32_t)STATUS_SUCCESS;
     AppleSmcGpioStageReached(context, APPLE_SMC_GPIO_STAGE_PIN_WRITTEN);
     AppleSmcGpioPublishTelemetry(context, TRUE);
-    WdfWaitLockRelease(AppleSmcGpioHwLock);
+    AppleSmcGpioUnlock();
     return STATUS_SUCCESS;
 }
 
@@ -1500,9 +1805,13 @@ AppleSmcGpioFanEnterManualLocked(
                 if (NT_SUCCESS(status))
                     return STATUS_SUCCESS;
             }
+            /* D2: the lock is dropped inside this operation; no release
+             * votes until it is taken back. */
+            AppleSmcGpioOpenOps++;
             WdfWaitLockRelease(AppleSmcGpioHwLock);
             (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
             WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+            AppleSmcGpioOpenOps--;
             if (AppleSmcGpioDiagContext != Context || !Context->Hw.SessionUp) {
                 status = STATUS_DEVICE_NOT_READY;
                 break;
@@ -1714,7 +2023,8 @@ static VOID
 AppleSmcGpioThermalPollOnce(
     PAPPLE_SMCGPIO_CONTEXT Context,
     BOOLEAN *HotOut,
-    BOOLEAN *EmergencyShutdownOut
+    BOOLEAN *EmergencyShutdownOut,
+    struct ntasi_smc_thermal_poll *PollOut
     )
 {
     /*
@@ -1746,10 +2056,11 @@ AppleSmcGpioThermalPollOnce(
 
     *HotOut = FALSE;
     *EmergencyShutdownOut = FALSE;
+    RtlZeroMemory(PollOut, sizeof(*PollOut)); /* T1: a poll that did not run is not cool */
 
-    WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    AppleSmcGpioLock();
     if (AppleSmcGpioDiagContext != Context || !Context->Hw.SessionUp) {
-        WdfWaitLockRelease(AppleSmcGpioHwLock);
+        AppleSmcGpioUnlock();
         return;
     }
 
@@ -1906,7 +2217,30 @@ AppleSmcGpioThermalPollOnce(
     }
 
     AppleSmcGpioPublishThermalRegistryLocked(Context, stateChanged);
-    WdfWaitLockRelease(AppleSmcGpioHwLock);
+    PollOut->read_ok = gotTemp != FALSE;
+    PollOut->hot = *HotOut != FALSE;
+    PollOut->hotspot_decic = (int32_t)peakDeciC; /* the emergency keys count too */
+    PollOut->critical_streak = Context->ThermalCriticalStreak;
+    PollOut->fan_manual = Context->ThermalCurveActive ||
+                          (Context->FanUserManualMask | Context->FanKernelManualMask) != 0u;
+    PollOut->epoch = AppleSmcGpioGateSeen != NULL && AppleSmcGpioGateSeen->EpochActive != 0u;
+    PollOut->role_up = AppleSmcGpioWake.registered && !AppleSmcGpioWake.stuck;
+    AppleSmcGpioUnlock();
+}
+
+/* DISPATCH_LEVEL: wake the watchdog for its poll. */
+static EXT_CALLBACK AppleSmcGpioThermalTimerFired;
+
+static VOID
+AppleSmcGpioThermalTimerFired(
+    PEX_TIMER Timer,
+    PVOID Context
+    )
+{
+    PAPPLE_SMCGPIO_CONTEXT context = (PAPPLE_SMCGPIO_CONTEXT)Context;
+
+    UNREFERENCED_PARAMETER(Timer);
+    (VOID)KeSetEvent(&context->ThermalPollEvent, IO_NO_INCREMENT, FALSE);
 }
 
 /* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
@@ -1947,6 +2281,8 @@ AppleSmcGpioThermalThreadRoutine(
     )
 {
     PAPPLE_SMCGPIO_CONTEXT context = (PAPPLE_SMCGPIO_CONTEXT)StartContext;
+    /* T8: no timer, no tolerance.  Never with EX_TIMER_HIGH_RESOLUTION. */
+    PEX_TIMER timer = ExAllocateTimer(AppleSmcGpioThermalTimerFired, context, EX_TIMER_NO_WAKE);
     PVOID waitObjs[2];
 
     waitObjs[0] = &context->ThermalStopEvent;
@@ -1955,6 +2291,8 @@ AppleSmcGpioThermalThreadRoutine(
     for (;;) {
         BOOLEAN hot = FALSE;
         BOOLEAN emergencyShutdown = FALSE;
+        struct ntasi_smc_thermal_poll poll;
+        struct ntasi_smc_thermal_cadence cadence;
         LARGE_INTEGER timeout;
         NTSTATUS waitStatus;
 
@@ -1966,18 +2304,38 @@ AppleSmcGpioThermalThreadRoutine(
             continue;
         }
 
-        AppleSmcGpioThermalPollOnce(context, &hot, &emergencyShutdown);
+        AppleSmcGpioThermalPollOnce(context, &hot, &emergencyShutdown, &poll);
         if (emergencyShutdown) {
             SMCGPIO_LOG(DPFLTR_ERROR_LEVEL,
                         "CRITICAL OVERHEAT (>= 110 C x3): initiating immediate power-off\n");
             (VOID)NtShutdownSystem(AppleSmcShutdownPowerOff);
         }
-        timeout.QuadPart = hot ? -10000000LL : -20000000LL; /* 1 s when >= 80 C, else 2 s */
-        waitStatus = KeWaitForSingleObject(&context->ThermalStopEvent, Executive, KernelMode,
-                                           FALSE, &timeout);
-        if (waitStatus == STATUS_SUCCESS)
+        /* 1 s when hot, else 2 s; T4: the due time never moves. */
+        cadence = ntasi_smc_thermal_cadence(&poll);
+        timeout.QuadPart = -(LONGLONG)cadence.due_ms * 10000LL;
+        if (timer != NULL && cadence.no_wake_ms != 0u) {
+            PVOID objects[2] = { &context->ThermalStopEvent, &context->ThermalPollEvent };
+            EXT_SET_PARAMETERS parameters;
+
+            ExInitializeSetTimerParameters(&parameters);
+            parameters.NoWakeTolerance = (LONGLONG)cadence.no_wake_ms * 10000LL;
+            KeClearEvent(&context->ThermalPollEvent); /* a callback that beat the cancel */
+            (VOID)ExSetTimer(timer, timeout.QuadPart, 0, &parameters);
+            /* T5: the backstop, an ordinary timeout past the tolerance. */
+            timeout.QuadPart = -((LONGLONG)cadence.due_ms + (LONGLONG)cadence.no_wake_ms +
+                                 1000LL) * 10000LL;
+            waitStatus = KeWaitForMultipleObjects(RTL_NUMBER_OF(objects), objects, WaitAny,
+                                                  Executive, KernelMode, FALSE, &timeout, NULL);
+            (VOID)ExCancelTimer(timer, NULL);
+        } else {
+            waitStatus = KeWaitForSingleObject(&context->ThermalStopEvent, Executive, KernelMode,
+                                               FALSE, &timeout);
+        }
+        if (waitStatus == STATUS_WAIT_0) /* T7 */
             break;
     }
+    if (timer != NULL)
+        (VOID)ExDeleteTimer(timer, TRUE, TRUE, NULL); /* T7: waits out a running callback */
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -1992,6 +2350,7 @@ AppleSmcGpioStartThermalWatchdog(
     if (Context == NULL || Context->ThermalThreadStarted)
         return;
     KeInitializeEvent(&Context->ThermalStopEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&Context->ThermalPollEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&Context->ThermalDisplayWakeEvent, SynchronizationEvent, FALSE);
     if (Context->DisplayStateHandle == NULL && Context->Device != NULL) {
         if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
@@ -2472,13 +2831,13 @@ AppleSmcGpioControllerSpecificFunction(
     ULONG bytesWritten = 0;
     NTSTATUS status;
 
-    WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    AppleSmcGpioLock();
     status = AppleSmcGpioDiagIo(context, Parameters->InputBuffer,
                                 Parameters->InputBufferLength,
                                 Parameters->OutputBuffer,
                                 Parameters->OutputBufferLength,
                                 &bytesWritten);
-    WdfWaitLockRelease(AppleSmcGpioHwLock);
+    AppleSmcGpioUnlock();
     Parameters->BytesWritten = bytesWritten;
     return status;
 }
@@ -2536,12 +2895,12 @@ AppleSmcGpioEvtWdmIoctlPreprocess(
         KeGetCurrentIrql() != PASSIVE_LEVEL)
         return AppleSmcGpioForwardPreprocessed(Device, Irp);
 
-    WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    AppleSmcGpioLock();
     context = AppleSmcGpioDiagContext;
     if (context == NULL) {
         /* No controller yet, or teardown already unpublished it.  GpioClx's
          * refusal is the status-quo answer and must come from GpioClx. */
-        WdfWaitLockRelease(AppleSmcGpioHwLock);
+        AppleSmcGpioUnlock();
         return AppleSmcGpioForwardPreprocessed(Device, Irp);
     }
     if (context->ControllerStopped) {
@@ -2558,7 +2917,7 @@ AppleSmcGpioEvtWdmIoctlPreprocess(
         stack->Parameters.DeviceIoControl.InputBufferLength,
         Irp->AssociatedIrp.SystemBuffer,
         stack->Parameters.DeviceIoControl.OutputBufferLength, &bytesWritten);
-    WdfWaitLockRelease(AppleSmcGpioHwLock);
+    AppleSmcGpioUnlock();
 
     Irp->IoStatus.Status = status;
     Irp->IoStatus.Information = bytesWritten;
