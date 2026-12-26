@@ -322,8 +322,11 @@ int agxw_g17_build_fragment_descriptor_base(const struct agxw_g17_render_paramet
 int agxw_g17_render_target_layout(uint32_t width, uint32_t height, uint16_t layers,
                                   uint8_t utile_width, uint8_t utile_height, uint32_t clusters,
                                   struct agxw_g17_target_layout *layout);
-/* initialize_deflake; page_len must be a positive multiple of 0x4000. Refusal leaves page unchanged. */
-int agxw_g17_initialize_deflake(uint8_t *page, size_t page_len, uint32_t width, uint32_t height);
+/* The tiler's context store: zeroed, with the viewport at the start of its
+ * state stream. page_len must be a multiple of 0x4000 that holds the store of
+ * this many clusters. Refusal leaves page unchanged. */
+int agxw_g17_initialize_deflake(uint8_t *page, size_t page_len, uint32_t clusters, uint32_t width,
+                                uint32_t height);
 /* Tiler context store offsets (Linux g17/fw/m5/render_registers.rs ContextStore::of(N)). */
 void agxw_g17_context_store_offsets(uint32_t clusters, uint32_t *aux_off,
                                     uint32_t *stream_off, uint32_t *extent);

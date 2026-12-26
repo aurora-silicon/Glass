@@ -639,11 +639,8 @@ static uint64_t job_compute_storage_bytes(const struct agxw_g17_job *j)
 }
 static uint64_t job_deflake_bytes(const struct agxw_g17_job *j)
 {
-    const uint32_t clusters = job_num_clusters(j);
     uint32_t extent = 0u;
-    if (clusters <= 1u)
-        return AGXW_G17_TARGET_PAGE_BYTES;
-    agxw_g17_context_store_offsets(clusters, NULL, NULL, &extent);
+    agxw_g17_context_store_offsets(job_num_clusters(j), NULL, NULL, &extent);
     return ((uint64_t)extent + AGXW_G17_TARGET_PAGE_BYTES - 1u) &
            ~(uint64_t)(AGXW_G17_TARGET_PAGE_BYTES - 1u);
 }
@@ -1653,7 +1650,8 @@ static int encode_deflake_slot(struct agxw_g17_job *j, uint32_t target_slot, uin
                                uint32_t height)
 {
     struct agxw_g17_job_object *dfl = target_slot_obj(j, target_slot, 2u);
-    if (agxw_g17_initialize_deflake(dfl->memory.cpu, (size_t)dfl->bytes, width, height) != 0)
+    if (agxw_g17_initialize_deflake(dfl->memory.cpu, (size_t)dfl->bytes, job_num_clusters(j), width,
+                                    height) != 0)
         return fail(j, AGXW_G17_JOB_ERR_ENCODE, 0xdf);
     return 0;
 }
@@ -1714,6 +1712,7 @@ static int apply_owned_state_slot(struct agxw_g17_job *j, uint32_t slot)
     const uint64_t scene_off = (uint64_t)(slot + 1u) * 0x40u;
     const uint64_t ts_base = JOB_HIGH + slot_timestamps_off(slot);
     struct agxw_g17_target_layout layout;
+    uint32_t aux_off, stream_off;
 
     /* The firmware is told the size this render needs, not the size of the
      * (possibly larger) object it runs on. */
@@ -1727,18 +1726,9 @@ static int apply_owned_state_slot(struct agxw_g17_job *j, uint32_t slot)
     p->heapmeta = tgt->va + j->heapmeta_offset;
     p->tpc = tpc->va;
     p->deflake_3 = dfl->va;
-    if (job_num_clusters(j) > 1u)
-    {
-        uint32_t aux_off = 0x40u, stream_off = 0x340u;
-        agxw_g17_context_store_offsets(job_num_clusters(j), &aux_off, &stream_off, NULL);
-        p->deflake_2 = dfl->va + aux_off;
-        p->deflake_1 = dfl->va + stream_off;
-    }
-    else
-    {
-        p->deflake_2 = dfl->va + 0x40u;
-        p->deflake_1 = dfl->va + 0x340u;
-    }
+    agxw_g17_context_store_offsets(job_num_clusters(j), &aux_off, &stream_off, NULL);
+    p->deflake_2 = dfl->va + aux_off;
+    p->deflake_1 = dfl->va + stream_off;
     p->ta_status = j->ta_status.va;
     p->fragment_status = j->fragment_status.va;
     p->aux_fb = j->auxiliary.va;
