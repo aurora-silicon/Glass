@@ -112,6 +112,7 @@ typedef struct _APPLE_CPUFREQ_SOC_PROFILE {
     APPLE_CPUFREQ_ACPI_PATH_KIND AcpiPathKind;
     APPLE_CPUFREQ_DOMAIN_DESC Domains[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
     APPLE_CPUFREQ_THERMAL_CFG Thermal;
+    const struct _APPLE_MEMORY_FLOOR_DESC *MemoryFloor; /* AppleMemoryFloorCore.h; NULL: unknown here */
 } APPLE_CPUFREQ_SOC_PROFILE;
 
 /*

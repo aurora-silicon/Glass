@@ -2,6 +2,7 @@
 /* Portable multi-SoC Apple Silicon CPU DVFS & thermal throttling core. */
 
 #include "AppleCpuFreqCore.h"
+#include "AppleMemoryFloorCore.h"
 #include "AppleAdtCore.h"
 
 /* ---- SoC OPP & SMC Sensor Tables ----------------------------------------- */
@@ -204,6 +205,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8142 = {
     .Name = "Apple M5 (T8142)",
     .DomainCount = 2u,
     .MaxCpus = 10u,
+    .MemoryFloor = &AppleMemoryFloorT8142,
     .TransitionTimeoutUs = APPLE_CPUFREQ_PSTATE_TIMEOUT_T8142_US,
     .HasStatusCurPs = false,
     .StepUpOnly = true,
