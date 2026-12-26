@@ -5537,9 +5537,11 @@ static AGXW_G17_UMA_CHUNK *AgxwG17rUmaAllocateChunkUnlocked(
     }
 
     /* Pre-zero newly allocated slabs here (outside DeviceLock on the prewarm
-     * path) so leasing under DeviceLock skips redundant zeroing. */
+     * path) so leasing under DeviceLock skips redundant zeroing. Clean and
+     * invalidate the cached slab lines to PoC so dirty zero lines cannot later
+     * evict over GPU-written shadow data on non-coherent UAT walks. */
     RtlZeroMemory(alignedCpu, usableBytes);
-    KeMemoryBarrier();
+    AgxwCleanInvalDcachePoc(alignedCpu, usableBytes);
 
     chunk->BackingMdl = backingMdl;
     chunk->RawBase = raw;
@@ -6493,7 +6495,7 @@ NTSTATUS AgxwG17RenderLeaseShadowPageEx(
     if (!slab->PreZeroed)
     {
         RtlZeroMemory(slab->AlignedCpu, AGXW_G17R_PAGE);
-        KeMemoryBarrier();
+        AgxwCleanInvalDcachePoc(slab->AlignedCpu, AGXW_G17R_PAGE);
     }
     slab->PreZeroed = FALSE;
     slab->CpuNext = NULL;

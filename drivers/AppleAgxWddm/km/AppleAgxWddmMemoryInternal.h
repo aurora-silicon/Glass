@@ -786,7 +786,7 @@ static __forceinline VOID AgxwShadowCleanPageNoDsb(const VOID *Ptr)
     uintptr_t end = (uintptr_t)Ptr + NTASI_AGX_BO_UAT_PAGE_SIZE;
     __dsb(_ARM64_BARRIER_ISHST);
     while (addr < end) {
-        __asm__ __volatile__("dc cvac, %0" :: "r"(addr) : "memory");
+        __asm__ __volatile__("dc civac, %0" :: "r"(addr) : "memory");
         addr += 64u;
     }
 #else
