@@ -170,6 +170,7 @@ static LONG g_fd_test_status = ERROR_FILE_NOT_FOUND;
 static LONG g_fd_all_status = ERROR_FILE_NOT_FOUND;
 static DWORD g_fd_umd_raw, g_fd_test_raw, g_fd_all_raw;
 static DWORD g_fd_present;               /* AgxwFirstDrawPresent, 0 if absent */
+static DWORD g_shared_flush_wait = 1u;   /* AgxwSharedFlushWait, 1 if absent */
 static LONG g_fd_present_status = ERROR_FILE_NOT_FOUND;
 static WCHAR g_fd_log[MAX_PATH];         /* AgxwFirstDrawLog, empty = silent */
 static LONG g_fd_lines;
@@ -212,6 +213,10 @@ tritonFdReadKey(PINIT_ONCE once, PVOID param, PVOID *ctx)
                                            &g_fd_present, &size);
         if (g_fd_present_status != ERROR_SUCCESS)
             g_fd_present = 0u;
+        size = sizeof(g_shared_flush_wait);
+        if (RegGetValueW(key, NULL, L"AgxwSharedFlushWait", RRF_RT_REG_DWORD,
+                         NULL, &g_shared_flush_wait, &size) != ERROR_SUCCESS)
+            g_shared_flush_wait = 1u;
         /* The admission switches. A failed read is an absent input to the
          * decision, never a failure of the key: the other switch still
          * counts. */
@@ -688,6 +693,15 @@ tritonFirstDrawGate(void)
     else if (verdict == TRITON_FD_ADMIT_TEST)
         tritonFdSetEars(0);
     return 2;
+}
+
+/* AgxwSharedFlushWait (REG_DWORD in the driver key): 0 turns the wait
+ * in tritonSharedWait() off. Absent or nonzero: on. */
+int
+tritonSharedFlushWaitOn(void)
+{
+    InitOnceExecuteOnce(&g_fd_once, tritonFdReadKey, NULL, NULL);
+    return g_shared_flush_wait != 0u;
 }
 
 /* The present switch. Default LOOK ONLY: the kernel's present path for a user

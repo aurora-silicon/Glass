@@ -146,6 +146,8 @@ typedef void (WINAPI *PFN_TRITON_VK_GET_IMAGE_SUBRESOURCE_LAYOUT)(
 
 static void tritonResourceHoldDevice(PTRITON_DEVICE pD, PTRITON_RESOURCE r);
 static void tritonResourceReleaseDevice(PTRITON_DEVICE pD, PTRITON_RESOURCE r);
+static void tritonResourceNoteShared(PTRITON_DEVICE pD, PTRITON_RESOURCE r);
+static void tritonResourceForgetShared(PTRITON_DEVICE pD, PTRITON_RESOURCE r);
 
 static const GUID TRITON_IID_IDXGIVkInteropSurface = {
     0x5546cf8c, 0x77e7, 0x4341,
@@ -2115,6 +2117,7 @@ tritonCreateResourceNow(D3D10DDI_HDEVICE hDevice,
                     pArgs->pInitialDataUP[0].SysMemSlicePitch);
             }
             tritonResourceHoldDevice(pD, r);
+            tritonResourceNoteShared(pD, r);
             TR_LOG("CreateResource: aliased allocation=%u %ux%u fmt=%u",
                    (unsigned)r->hKMAllocation, (unsigned)r->Width,
                    (unsigned)r->Height, (unsigned)r->Format);
@@ -2209,6 +2212,30 @@ static void tritonResourceHoldDevice(PTRITON_DEVICE pD, PTRITON_RESOURCE r)
     r->HoldsDeviceRef = TRUE;
 }
 
+/* A shared surface that is not a swap-chain buffer (an app's composition or
+ * redirection surface) must be finished before another process reads it; see
+ * tritonSharedWait() in tritonView.c. */
+static void tritonResourceNoteShared(PTRITON_DEVICE pD, PTRITON_RESOURCE r)
+{
+    if (pD == NULL || r == NULL || r->CountsSharedSurface)
+        return;
+    /* Swap-chain buffers are excluded: their presents already wait
+     * (tritonPresentFlushAndWait), and counting them would stall every
+     * game's mid-frame Flush. */
+    if (!r->IsShared || r->CreatedAsPrimary || r->IsPresentable)
+        return;
+    r->CountsSharedSurface = TRUE;
+    InterlockedIncrement(&pD->sharedSurfacesLive);
+}
+
+static void tritonResourceForgetShared(PTRITON_DEVICE pD, PTRITON_RESOURCE r)
+{
+    if (pD == NULL || r == NULL || !r->CountsSharedSurface)
+        return;
+    r->CountsSharedSurface = FALSE;
+    InterlockedDecrement(&pD->sharedSurfacesLive);
+}
+
 static void tritonResourceReleaseDevice(PTRITON_DEVICE pD, PTRITON_RESOURCE r)
 {
     if (pD == NULL || r == NULL || !r->HoldsDeviceRef)
@@ -2277,6 +2304,7 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
         r->hKMAllocation = 0;
         r->hAllocationRTResource.handle = NULL;
     }
+    tritonResourceForgetShared(pD, r);
     /* Last: the texture is gone, so the device may go now. */
     tritonResourceReleaseDevice(pD, r);
 }
@@ -2478,6 +2506,7 @@ tritonOpenResourceNow(D3D10DDI_HDEVICE hDevice,
     r->hKMResource = pArgs->hKMResource.handle;
     r->hKMAllocation = open_info->hAllocation;
     tritonResourceHoldDevice(pD, r);
+    tritonResourceNoteShared(pD, r);
     TR_LOG("OpenResource: aliased resource=%u allocation=%u %ux%u fmt=%u",
            (unsigned)r->hKMResource, (unsigned)r->hKMAllocation,
            (unsigned)width,
@@ -2960,10 +2989,19 @@ void APIENTRY tritonAcquireResource(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE r, HA
 {
     TRITON_DDI_GUARD(d.pDrvPrivate, return);
     TRITON_DDI_PROGRESS(); (void)d; (void)r; (void)h; }
+/* The runtime hands a shared surface to its next user. The reader's
+ * AcquireResource has nothing to wait for: the writes are complete here. */
 void APIENTRY tritonReleaseResource(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE r, HANDLE h)
 {
+    PTRITON_DEVICE pD = (PTRITON_DEVICE)d.pDrvPrivate;
+    PTRITON_RESOURCE res = (PTRITON_RESOURCE)r.pDrvPrivate;
+
     TRITON_DDI_GUARD(d.pDrvPrivate, return);
-    TRITON_DDI_PROGRESS(); (void)d; (void)r; (void)h; }
+    TRITON_DDI_PROGRESS();
+    (void)h;
+    if (pD != NULL && res != NULL && res->CountsSharedSurface)
+        (void)tritonSharedWait(pD, "release");
+}
 
 /* First-draw call map: the first 32 resource creations and the first 16
  * opens of this process, one line each, after the DDI has run. */

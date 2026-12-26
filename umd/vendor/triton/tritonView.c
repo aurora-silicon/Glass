@@ -16,6 +16,8 @@
 #include "triton.h"
 #include "triton_log.h"
 #include "tritonFirstDraw.h"
+#include "tritonDxgi.h"
+#include "tritonFdGate.h"
 
 /* ---------- per-resource view list + rotation support ---------- */
 
@@ -728,6 +730,55 @@ tritonCheckDeviceRemovedAt(PTRITON_DEVICE pD, const char *who)
     return TRUE;
 }
 
+/* A surface another process samples (a DirectComposition or redirection
+ * surface dwm.exe composes) has no GPU ordering between the two processes:
+ * drawing runs on the Vulkan driver's own contexts, which the runtime's sync
+ * tokens never reach. So the producer finishes its work before the hand-over,
+ * as presents and shared destroys already do. Without the wait the reader can
+ * compose the previous pixels and keep them until that region is drawn again.
+ *
+ * dwm.exe never waits: it is the reader, and one slow frame would stop the
+ * whole desktop. AgxwSharedFlushWait = 0 in the driver key turns this off. */
+static INIT_ONCE g_shared_wait_once = INIT_ONCE_STATIC_INIT;
+static BOOL g_shared_wait_is_dwm;
+static volatile LONG g_shared_wait_logged;
+
+static BOOL CALLBACK
+tritonSharedWaitReadProcess(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+    WCHAR image[MAX_PATH];
+    DWORD len;
+
+    (void)once; (void)param; (void)ctx;
+    len = GetModuleFileNameW(NULL, image, ARRAYSIZE(image));
+    g_shared_wait_is_dwm = len != 0u && len < ARRAYSIZE(image) &&
+        tritonFdBaseNameIs((const uint16_t *)image, len, "dwm.exe");
+    return TRUE;
+}
+
+/* Returns FALSE when the device was removed. */
+BOOL
+tritonSharedWait(PTRITON_DEVICE pD, const char *who)
+{
+    LONG live;
+    HRESULT hr;
+
+    live = InterlockedCompareExchange(&pD->sharedSurfacesLive, 0, 0);
+    if (live <= 0)
+        return TRUE;
+    InitOnceExecuteOnce(&g_shared_wait_once, tritonSharedWaitReadProcess,
+                        NULL, NULL);
+    if (g_shared_wait_is_dwm || !tritonSharedFlushWaitOn())
+        return TRUE;
+    hr = tritonDeviceFlushAndWait(pD);
+    if (FAILED(hr) || g_shared_wait_logged < 8) {
+        if (InterlockedIncrement(&g_shared_wait_logged) <= 32)
+            tritonFdLog("shared-wait: %s shared=%ld hr=0x%08lx", who,
+                        (long)live, (unsigned long)hr);
+    }
+    return !tritonCheckDeviceRemoved(pD);
+}
+
 void APIENTRY
 tritonFlush(D3D10DDI_HDEVICE hDevice)
 {
@@ -737,7 +788,9 @@ tritonFlush(D3D10DDI_HDEVICE hDevice)
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD || !pD->pCtx1) return;
     ID3D11DeviceContext1_Flush(pD->pCtx1);
-    (void)tritonCheckDeviceRemoved(pD);
+    if (tritonCheckDeviceRemoved(pD))
+        return;
+    (void)tritonSharedWait(pD, "flush");
 }
 
 BOOL APIENTRY
@@ -752,7 +805,7 @@ tritonFlush11_1(D3D10DDI_HDEVICE hDevice, UINT FlushFlags)
     ID3D11DeviceContext1_Flush(pD->pCtx1);
     if (tritonCheckDeviceRemoved(pD))
         return FALSE;
-    return TRUE;
+    return tritonSharedWait(pD, "flush11_1");
 }
 
 void APIENTRY
@@ -1569,7 +1622,7 @@ tritonFlush_WDDM2_0(D3D10DDI_HDEVICE hDevice, UINT ContextType, UINT FlushFlags)
         ID3D11DeviceContext3_Flush1(pD->pCtx3, tritonContextFlagToEnum(ContextType), NULL);
         if (tritonCheckDeviceRemoved(pD))
             return FALSE;
-        return TRUE;
+        return tritonSharedWait(pD, "flush-wddm2");
     }
     return tritonFlush11_1(hDevice, FlushFlags);
 }
