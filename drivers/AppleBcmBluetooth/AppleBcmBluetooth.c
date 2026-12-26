@@ -2667,7 +2667,8 @@ AppleBcmBtReadVendorWindowMask(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
     ULONG mask = 0;
     ULONG index;
 
-    AppleBcmBt4388GetConfigWindows(&expected);
+    if (!AppleBcmBtVariantGetConfigWindows(Context->Variant, &expected))
+        AppleBcmBt4388GetConfigWindows(&expected);
     /* The struct's declaration order IS the offsets array's order; both are
      * stated once, next to each other, so they cannot drift apart silently. */
     values = &expected.Bar0Window1;
@@ -2736,7 +2737,8 @@ AppleBcmBtProgramConfigWindows(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
     ULONG subsystemControl;
     NTSTATUS status;
 
-    AppleBcmBt4388GetConfigWindows(&windows);
+    if (!AppleBcmBtVariantGetConfigWindows(Context->Variant, &windows))
+        AppleBcmBt4388GetConfigWindows(&windows);
 
     /*
      * CLEARED FIRST, SET ONLY ON THE SUCCESSFUL RETURN.
@@ -2759,9 +2761,11 @@ AppleBcmBtProgramConfigWindows(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
     status = AppleBcmBtConfigWrite32(Context, 0x74, windows.Core2Window1);
     if (!NT_SUCCESS(status))
         return status;
-    status = AppleBcmBtConfigWrite32(Context, 0x78, windows.Core2Window2);
-    if (!NT_SUCCESS(status))
-        return status;
+    if (Context->Variant == NULL || Context->Variant->HasCore2Window2 != 0u) {
+        status = AppleBcmBtConfigWrite32(Context, 0x78, windows.Core2Window2);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
     status = AppleBcmBtConfigWrite32(Context, 0x84, windows.Bar2Window);
     if (!NT_SUCCESS(status))
         return status;
@@ -2769,7 +2773,8 @@ AppleBcmBtProgramConfigWindows(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
     status = AppleBcmBtConfigRead32(Context, 0x88, &subsystemControl);
     if (!NT_SUCCESS(status))
         return status;
-    subsystemControl = AppleBcmBt4388ApplySubsystemControl(subsystemControl);
+    subsystemControl = AppleBcmBtVariantApplySubsystemControl(
+        Context->Variant, subsystemControl);
     status = AppleBcmBtConfigWrite32(Context, 0x88, subsystemControl);
     if (!NT_SUCCESS(status))
         return status;
@@ -2972,7 +2977,8 @@ AppleBcmBtReadOtp(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
      * a loud line rather than silent trust. Not fatal here: the manifest's own
      * OTP provenance check is the authority on whether a usable package exists.
      */
-    if (!AppleBcmBtSteppingAgreesWithSilicon(Context->Otp.Stepping, 'C')) {
+    if (Context->Variant->ChipId == APPLE_BCM_BT_CHIP_ID &&
+        !AppleBcmBtSteppingAgreesWithSilicon(Context->Otp.Stepping, 'C')) {
         BT_LOG(DPFLTR_ERROR_LEVEL,
               "OTP reports stepping '%s' but J414s silicon identifies as "
               "BCM4388 C0 (ChipCommon chipid 0x10044388, revision 4). These "
@@ -3413,8 +3419,12 @@ AppleBcmBtResolveFirmwareManifest(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
         return status;
     }
 
-    if (!AppleBcmBtParseManifestEx((const char *)manifestData, manifestLength,
-                                   &Context->Manifest, &reject)) {
+    if (!AppleBcmBtParseManifestForPciEx(
+            (const char *)manifestData, manifestLength,
+            Context->Variant != NULL && Context->Variant->ManifestPciId != NULL
+                ? Context->Variant->ManifestPciId
+                : APPLE_BCM_BT_MANIFEST_EXPECTED_PCI,
+            &Context->Manifest, &reject)) {
         /*
          * Names the exact check that failed. "failed schema_version==2
          * validation" was true of five different defects at once, and telling
@@ -5249,10 +5259,18 @@ AppleBcmBtSendCalibrationAndPtb(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
         return status;
     }
 
-    /* BCM4388 always uses the beamforming blob (hci_bcm4377.c:1204-1210). */
-    status = AppleBcmBtSendChunkedBlob(
-        Context, &directory, &Context->Manifest.BeamformingCalibration,
-        "bluetooth_taurus_bf_calibration", FALSE);
+    {
+        BOOLEAN useBf = (BOOLEAN)(AppleBcmBtVariantUsesBeamformingCalibration(
+            Context->Variant, Context->OtpValid ? Context->Otp.Stepping : NULL) != 0);
+        const APPLE_BCM_BT_MANIFEST_ENTRY *calEntry =
+            useBf ? &Context->Manifest.BeamformingCalibration
+                  : &Context->Manifest.Calibration;
+        const char *calRole = useBf ? "bluetooth_taurus_bf_calibration"
+                                    : "bluetooth_taurus_calibration";
+
+        status = AppleBcmBtSendChunkedBlob(Context, &directory, calEntry,
+                                           calRole, FALSE);
+    }
     if (!NT_SUCCESS(status)) {
         BT_LOG(DPFLTR_ERROR_LEVEL,
               "stage=hci-calibration status=0x%x the controller rejected its "
@@ -5876,14 +5894,15 @@ AppleBcmBtPrepareHardwarePhysical(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
      * per-access planner in AppleBcmBtBar0Plan/AppleBcmBtBar2Plan is what
      * actually cannot drift.
      */
-    if (!AppleBcmBtValidateBarCoverage(Context->Bar0Length,
-                                      Context->Bar2Length,
-                                      Context->Bar2Offset)) {
+    if (!AppleBcmBtVariantValidateBarCoverage(Context->Variant,
+                                              Context->Bar0Length,
+                                              Context->Bar2Length)) {
         BT_LOG(DPFLTR_ERROR_LEVEL,
               "stage=bar-coverage BAR0=0x%lx BAR2=0x%lx do not cover the "
-              "offsets this driver must touch (BAR0 needs >=0x423c, BAR2 needs "
+              "offsets this driver must touch (BAR0 needs >=0x%lx, BAR2 needs "
               ">=0x%lx). Refusing rather than reading outside an aperture\n",
               Context->Bar0Length, Context->Bar2Length,
+              (ULONG)(Context->Variant->OtpOffset + APPLE_BCM_BT_OTP_SIZE),
               Context->Bar2Offset + 0x2004a0u);
         AppleBcmBtCleanupPhysicalFailure(Context);
         AppleBcmBtTelemetrySetTerminalGate(

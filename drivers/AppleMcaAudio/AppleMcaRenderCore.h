@@ -495,6 +495,34 @@ int ntasi_mca_render_map_stereo_to_amps(const int32_t *in, size_t frames,
                                         int32_t *out, size_t out_capacity);
 
 /*
+ * Fixed-point 2-way Linkwitz-Riley (LR4, 24 dB/oct) crossover at 2000 Hz
+ * plus 80 Hz LR4 subsonic HPF on the woofers (fs = 48 kHz, pure int64_t,
+ * zero floating-point registers).
+ */
+struct ntasi_mca_biquad_state {
+    int64_t x1;
+    int64_t x2;
+    int64_t y1;
+    int64_t y2;
+};
+
+struct ntasi_mca_xover_channel {
+    struct ntasi_mca_biquad_state w_hpf[2]; /* 80 Hz LR4 subsonic HPF */
+    struct ntasi_mca_biquad_state w_lpf[2]; /* 2000 Hz LR4 woofer LPF */
+    struct ntasi_mca_biquad_state t_hpf[2]; /* 2000 Hz LR4 tweeter HPF */
+};
+
+struct ntasi_mca_xover_state {
+    struct ntasi_mca_xover_channel ch[2]; /* 0 = left, 1 = right */
+};
+
+void ntasi_mca_xover_reset(struct ntasi_mca_xover_state *st);
+
+int ntasi_mca_render_map_stereo_to_amps_xover(struct ntasi_mca_xover_state *st,
+                                              const int32_t *in, size_t frames,
+                                              int32_t *out, size_t out_capacity);
+
+/*
  * Per-slot peak and summed magnitude over one mapped period.
  *
  * This is the arithmetic behind bring-up phase 1's evidence: with a left-only
