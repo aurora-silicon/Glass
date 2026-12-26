@@ -905,6 +905,11 @@ AppleBcmWifiParseRsnBody(const uint8_t *Body, size_t BodyLength,
     /* group cipher suite */
     if (BodyLength - offset < 4u)
         return 0;
+    if (Body[offset + 0] == 0x00u && Body[offset + 1] == 0x0fu &&
+        Body[offset + 2] == 0xacu) {
+        Out->group_cipher = Body[offset + 3];
+        Out->has_group_cipher = 1u;
+    }
     offset += 4u;
 
     /* pairwise cipher suite count + list */

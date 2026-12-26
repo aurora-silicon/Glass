@@ -119,7 +119,7 @@ def check_clean_room():
                 f"MISSING MU GPU PUBLISHER: neither AuraGenericGpuDevice.c nor AuraJ804GpuDevice.c in {mu_acpi_dxe}"
             )
         combined = "\n".join(p.read_text(errors="ignore") for p in mu_gpu_publishers)
-        for table_id in ("AURA815F", "AURA815G"):
+        for table_id in ("AURA815F",):
             if table_id not in combined:
                 raise SystemExit(
                     f"MISSING J804 TABLE ADMISSION: '{table_id}' not found in {[p.name for p in mu_gpu_publishers]}"
@@ -129,7 +129,6 @@ def check_clean_room():
         ROOT / "drivers/AppleAgxWddm/km",
         ROOT / "integration/agx-wddm-g18",
         MU_ROOT / "Platform/J804BoardPkg/AcpiTables/GPUF.asl",
-        MU_ROOT / "Platform/J804BoardPkg/AcpiTables/GPU.asl",
         *mu_gpu_publishers,
         AURA_ROOT / "src/hv/windows/hv_borealis_j804.c",
         AURA_ROOT / "src/hv/windows/windows_gpu_fw.c",

@@ -457,13 +457,13 @@ int main(int argc, char **argv) {
         CHECK(AppleCpuFreqSleepTestIdle(&slp, 0u, 1u, &veto) && veto == 1u,
               "FM-PEP-4: State 1 vetoed immediately on wake");
 
-        /* FM-PEP-7: Verify all M1-M6 profiles including T6031 (3-cluster) resolve & have valid MinState */
+        /* FM-PEP-7: Verify all M1-M6 profiles including Ultra dual-die and T6051 resolve & have valid MinState */
         static const uint32_t kAllChips[] = {
-            0x8103u, 0x6000u, 0x6001u,
-            0x8112u, 0x6020u, 0x6021u,
+            0x8103u, 0x6000u, 0x6001u, 0x6002u,
+            0x8112u, 0x6020u, 0x6021u, 0x6022u,
             0x8122u, 0x6030u, 0x6031u, 0x6034u,
             0x8132u, 0x6040u, 0x6041u,
-            0x8142u, 0x8152u
+            0x8142u, 0x6050u, 0x6051u, 0x8152u
         };
         for (size_t ci = 0; ci < sizeof(kAllChips) / sizeof(kAllChips[0]); ci++) {
             const APPLE_CPUFREQ_SOC_PROFILE *p = AppleCpuFreqProfileForChipId(kAllChips[ci]);
@@ -475,6 +475,78 @@ int main(int argc, char **argv) {
                           p->Domains[di].MinState <= p->Domains[di].MaxState,
                           "FM-PEP-7: domain MinState <= MaxState");
                 }
+            }
+        }
+    }
+
+    /* 10. Dual-die Ultra (T6002, T6022) + T6051 (M5 Max) profiles & DIE1 ACPI path parsing */
+    {
+        const APPLE_CPUFREQ_SOC_PROFILE *p6051 = AppleCpuFreqProfileForChipId(0x6051u);
+        const APPLE_CPUFREQ_SOC_PROFILE *p6002 = AppleCpuFreqProfileForChipId(0x6002u);
+        const APPLE_CPUFREQ_SOC_PROFILE *p6022 = AppleCpuFreqProfileForChipId(0x6022u);
+        const APPLE_CPUFREQ_SOC_PROFILE *p6021 = AppleCpuFreqProfileForChipId(0x6021u);
+        CHECK(p6051 != NULL && p6051->ChipId == 0x6051u && p6051->DomainCount == 3u && p6051->MaxCpus == 18u,
+              "T6051 profile has 3 domains and 18 CPUs");
+        CHECK(p6002 != NULL && p6002->ChipId == 0x6002u && p6002->DomainCount == 6u && p6002->MaxCpus == 20u &&
+              p6002->HasDesired2 == true,
+              "T6002 M1 Ultra profile has 6 domains, 20 CPUs, HasDesired2");
+        CHECK(p6022 != NULL && p6022->ChipId == 0x6022u && p6022->DomainCount == 6u && p6022->MaxCpus == 24u &&
+              p6022->HasStatusCurPs == true && p6022->HasDesired2 == false,
+              "T6022 M2 Ultra profile has 6 domains, 24 CPUs, HasStatusCurPs");
+
+        if (p6002 != NULL && p6022 != NULL) {
+            for (uint32_t d = 0u; d < 3u; d++) {
+                CHECK(p6002->Domains[d + 3u].BasePa == p6002->Domains[d].BasePa + UINT64_C(0x2000000000),
+                      "T6002 die-1 domain BasePa is die-0 + 0x20_0000_0000");
+                CHECK(p6022->Domains[d + 3u].BasePa == p6022->Domains[d].BasePa + UINT64_C(0x2000000000),
+                      "T6022 die-1 domain BasePa is die-0 + 0x20_0000_0000");
+            }
+        }
+
+        /* Helper to convert ASCII path to UTF-16 and run AppleCpuFreqIdentifyAcpiProcessor */
+        struct {
+            const APPLE_CPUFREQ_SOC_PROFILE *prof;
+            const char *path;
+            bool expect_ok;
+            uint32_t expect_uid;
+            uint32_t expect_dom;
+            const char *desc;
+        } path_cases[] = {
+            /* T6002 DIE0 + DIE1.CL1<d>.C1<uu> + Mu DIE1.CL08..10.C0<uu> */
+            { p6002, "\\_SB.DIE0.CL00.C000", true,  0u,  0u, "T6002 DIE0 ECPU0 C000" },
+            { p6002, "\\_SB.DIE0.CL02.C009", true,  9u,  2u, "T6002 DIE0 PCPU1 C009" },
+            { p6002, "\\_SB.DIE1.CL10.C110", true,  10u, 3u, "T6002 DIE1 CL10 C110 -> dom 3" },
+            { p6002, "\\_SB.DIE1.CL11.C114", true,  14u, 4u, "T6002 DIE1 CL11 C114 -> dom 4" },
+            { p6002, "\\_SB.DIE1.CL12.C119", true,  19u, 5u, "T6002 DIE1 CL12 C119 -> dom 5" },
+            { p6002, "\\_SB.DIE1.CL08.C010", true,  10u, 3u, "T6002 Mu DIE1 CL08 C010 -> dom 3" },
+            { p6002, "\\_SB.DIE1.CL09.C015", true,  15u, 4u, "T6002 Mu DIE1 CL09 C015 -> dom 4" },
+            { p6002, "\\_SB.DIE1.CL10.C019", true,  19u, 5u, "T6002 Mu DIE1 CL10 C019 -> dom 5" },
+            /* T6022 DIE1 up to UID 23 */
+            { p6022, "\\_SB.DIE1.CL10.C112", true,  12u, 3u, "T6022 DIE1 CL10 C112 -> dom 3" },
+            { p6022, "\\_SB.DIE1.CL12.C123", true,  23u, 5u, "T6022 DIE1 CL12 C123 -> dom 5" },
+            { p6022, "\\_SB.DIE1.CL10.C023", true,  23u, 5u, "T6022 Mu DIE1 CL10 C023 -> dom 5" },
+            /* T6051 flexible single-die paths */
+            { p6051, "\\_SB.DIE0.CL02.C017", true,  17u, 2u, "T6051 DIE0 PCPU0 C017" },
+            { p6051, "\\_SB.SOC.CLU2.CP17",  true,  17u, 2u, "T6051 SOC CLU2 CP17" },
+            /* Negative fail-closed cases */
+            { p6021, "\\_SB.DIE1.CL10.C100", false, 0u,  0u, "DIE1 rejected on single-die T6021" },
+            { p6051, "\\_SB.DIE1.CL10.C100", false, 0u,  0u, "DIE1 rejected on single-die T6051" },
+            { p6002, "\\_SB.DIE1.CL13.C110", false, 0u,  0u, "T6002 DIE1 CL13 out of domain range" },
+            { p6002, "\\_SB.DIE1.CL12.C120", false, 0u,  0u, "T6002 UID 20 >= MaxCpus rejected" },
+            { p6002, "\\_SB.DIE0.CL10.C110", false, 0u,  0u, "DIE0 + CL1x mismatch rejected" },
+            { p6002, "\\_SB.DIE1.CL00.C000", false, 0u,  0u, "DIE1 + CL00 (<8) mismatch rejected" },
+        };
+        for (size_t pi = 0; pi < sizeof(path_cases) / sizeof(path_cases[0]); pi++) {
+            uint16_t u16[64];
+            size_t plen = strlen(path_cases[pi].path);
+            uint32_t uid = 999u, dom = 999u;
+            for (size_t ci = 0; ci < plen; ci++)
+                u16[ci] = (uint16_t)(unsigned char)path_cases[pi].path[ci];
+            bool ok = AppleCpuFreqIdentifyAcpiProcessor(path_cases[pi].prof, u16, plen, &uid, &dom);
+            CHECK(ok == path_cases[pi].expect_ok, path_cases[pi].desc);
+            if (ok && path_cases[pi].expect_ok) {
+                CHECK(uid == path_cases[pi].expect_uid && dom == path_cases[pi].expect_dom,
+                      path_cases[pi].desc);
             }
         }
     }

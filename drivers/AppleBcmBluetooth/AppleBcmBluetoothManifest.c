@@ -589,9 +589,10 @@ AppleBcmBtNormalizePackageDirectory(uint16_t *Path, size_t Length,
 }
 
 int
-AppleBcmBtParseManifestEx(const char *Json, size_t Length,
-                          APPLE_BCM_BT_MANIFEST *Manifest,
-                          APPLE_BCM_BT_MANIFEST_REJECT *Reject)
+AppleBcmBtParseManifestForPciEx(const char *Json, size_t Length,
+                                const char *ExpectedPci,
+                                APPLE_BCM_BT_MANIFEST *Manifest,
+                                APPLE_BCM_BT_MANIFEST_REJECT *Reject)
 {
     static const struct {
         const char *Name;
@@ -620,7 +621,8 @@ AppleBcmBtParseManifestEx(const char *Json, size_t Length,
     Reject->Reason = (uint8_t)AppleBcmBtManifestRejectNone;
     Reject->Role = (uint8_t)AppleBcmBtManifestRoleNone;
 
-    if (Json == NULL || Manifest == NULL || Length == 0) {
+    if (Json == NULL || Manifest == NULL || Length == 0 ||
+        ExpectedPci == NULL || ExpectedPci[0] == '\0') {
         Reject->Reason = (uint8_t)AppleBcmBtManifestRejectBadArguments;
         return 0;
     }
@@ -639,7 +641,7 @@ AppleBcmBtParseManifestEx(const char *Json, size_t Length,
     if (keyEnd == (size_t)-1 ||
         !AppleBcmBtExtractStringValue(Json, Length, keyEnd, pciBluetooth,
                                       sizeof(pciBluetooth)) ||
-        strcmp(pciBluetooth, APPLE_BCM_BT_MANIFEST_EXPECTED_PCI) != 0)
+        strcmp(pciBluetooth, ExpectedPci) != 0)
         return 0;
 
     Reject->Reason = (uint8_t)AppleBcmBtManifestRejectOtpStepping;
@@ -687,6 +689,15 @@ AppleBcmBtParseManifestEx(const char *Json, size_t Length,
     Reject->Reason = (uint8_t)AppleBcmBtManifestRejectNone;
     Reject->Role = (uint8_t)AppleBcmBtManifestRoleNone;
     return 1;
+}
+
+int
+AppleBcmBtParseManifestEx(const char *Json, size_t Length,
+                          APPLE_BCM_BT_MANIFEST *Manifest,
+                          APPLE_BCM_BT_MANIFEST_REJECT *Reject)
+{
+    return AppleBcmBtParseManifestForPciEx(
+        Json, Length, APPLE_BCM_BT_MANIFEST_EXPECTED_PCI, Manifest, Reject);
 }
 
 int

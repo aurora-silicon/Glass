@@ -4181,17 +4181,18 @@ MapResources(
             Adapter->PmgrSoc = ntasi_ans_pmgr_soc_for_crs(
                 Adapter->AscAperturePhysical, Adapter->PmgrPowerPhysical,
                 APPLE_NVME_PMGR_DOMAIN_COUNT);
-        } else if (Adapter->AscAperturePhysical == NTASI_ANS_T8132_ASC_BASE) {
-            /* T8132 (M4) and T8142 (M5) share ASC base 0x481600000 and PMGR
-             * block 0x380700000 but use distinct domain offsets. Disambiguate
-             * via live ADT chip ID at PASSIVE_LEVEL before deriving ps_ans. */
+        } else if (ntasi_ans_pmgr_asc_base_is_shared(
+                       Adapter->AscAperturePhysical)) {
+            /* Multiple SoC families share an ASC base (T8103/T8112 at
+             * 0x277400000 and T8132/T8142 at 0x481600000) with distinct PMGR
+             * domain offsets. Disambiguate via live ADT chip ID at
+             * PASSIVE_LEVEL before deriving ps_ans. */
             uint32_t chipId = DetectLiveAdtChipId();
 
             Adapter->PmgrSoc = ntasi_ans_pmgr_soc_for_asc_and_chip(
                 Adapter->AscAperturePhysical, chipId);
-            ANS_LOG("ASC base 0x481600000 shared by T8132/T8142: ADT chip=0x%x "
-                    "-> PMGR layout %s\n",
-                    chipId,
+            ANS_LOG("shared ASC base 0x%llx: ADT chip=0x%x -> PMGR layout %s\n",
+                    (unsigned long long)Adapter->AscAperturePhysical, chipId,
                     Adapter->PmgrSoc != NULL ? Adapter->PmgrSoc->name : "none");
         }
     }
@@ -6448,7 +6449,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      * image (service/registry/signature problem), which is a completely
      * different investigation from the driver failing to bind.
      */
-    ANS_LOG("DriverEntry: build-policy=%s DriverVer=0.26.2.0\n",
+    ANS_LOG("DriverEntry: build-policy=%s DriverVer=0.26.3.0\n",
             APPLE_NVME_BUILD_POLICY);
     /*
      * Keep the service key path for the telemetry publisher's fallback. One
