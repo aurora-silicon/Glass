@@ -7311,7 +7311,8 @@ static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Res
  * hardware refused, a TDR, a device whose work does not drain at destroy, a
  * VidMm change that cut a driver mapping under work in flight, a driver
  * object of work already in flight found unmapped, and a refused command
- * whose primary write set cannot be completed through the work that ran.
+ * whose submit's primary write set cannot be finished: work of it ran, and
+ * its retirement is not proven or the set fails to validate or complete.
  * AgxwLegacyGlobalLose=1 restores the old behaviour everywhere. */
 enum agxw_g17r_contain_site {
     AGXW_G17R_CONTAIN_HANDOFF = 1,    /* hand-off to the VM refused (TTBAT roots, rebind, objects) */
@@ -7370,47 +7371,93 @@ static AGXW_G17R_INFLIGHT_SLOT *AgxwG17rLastInflightOfFence(AGXW_G17R_VM *Vm, UI
         return NULL;
     for (uint32_t i = Vm->InflightCount; i > 0u; i--)
     {
-        const uint32_t idx = (Vm->InflightHead + i - 1u) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
+        const uint32_t idx = (Vm->InflightHead + i - 1u) & (AGXW_G17R_MAX_INFLIGHT - 1u);
         if (Vm->InflightSlots[idx].Fence == Fence)
             return &Vm->InflightSlots[idx];
     }
     return NULL;
 }
 
-/* DeviceLock held, containment: the refused command's primary write set.
+/* DeviceLock held: the primary write set of the submit (Slot, Fence) that a
+ * refused command belongs to. A submit has one set and only its final command
+ * carries it: *Own when that is the refused command, else the entry of the
+ * same submit still queued behind it (the global queue under a shared
+ * context, else Vm's own). By reference, so that finishing the set clears the
+ * one place that owns it. Only *Own on the chips whose drain drops the queue
+ * of a broken VM (AgxwG17rIsV27Recoverable): the queued set is released
+ * there, and a set that fails to finish here would lose the adapter. */
+static AGXW_PRIMARY_WRITE_SET **AgxwG17rWritesOfFenceLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm,
+                                                            ULONG Slot, UINT Fence,
+                                                            AGXW_PRIMARY_WRITE_SET **Own)
+{
+    const BOOLEAN shared = St->SharedContext != 0u;
+    const ULONG count =
+        shared ? St->PendingCount : (Vm != NULL && Vm->Pending != NULL ? Vm->PendingCount : 0u);
+
+    if (*Own != NULL || AgxwG17rIsV27Recoverable(St->Boot))
+        return Own;
+    for (ULONG i = 0u; i < count; i++)
+    {
+        AGXW_G17R_PENDING_SUBMIT *p =
+            shared ? &St->PendingQueue[(St->PendingHead + i) % AGXW_G17R_PENDING_GLOBAL]
+                   : &Vm->Pending[(Vm->PendingHead + i) % AGXW_G17R_PENDING];
+        if (p->Slot == Slot && p->Fence == Fence && p->PrimaryWrites != NULL)
+            return &p->PrimaryWrites;
+    }
+    return Own;
+}
+
+/* DeviceLock held, containment: finish the primary write set of the refused
+ * command's submit (Slot, Fence), at its first refused command: the fence is
+ * reported completed from there on, so a set left for the final command would
+ * only be met after that report. Vm hosts the submit's work in flight; Own is
+ * the refused command's own set.
  * - Some command of the fence still in flight: the set rides on its newest
- *   generation (validated and published first if it was not) and completes
- *   when that retires, as a final command's would.
+ *   generation and completes when that retires, as a final command's would.
  * - Nothing of the fence ever reached the firmware (Ran FALSE): cancelled,
  *   as for a submit refused before publication.
- * - Otherwise (work of it ran and retired through a set never completed):
- *   FALSE, the caller loses the adapter as before; a cancel would skip the
- *   shadow copy-out and a quarantine stops CPU access adapter-wide. */
-static BOOLEAN AgxwG17rContainWritesLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, UINT Fence,
-                                           BOOLEAN Ran, AGXW_PRIMARY_WRITE_SET **Set)
+ * - Otherwise all of it that ran has retired: with the job's retirement
+ *   proven the set completes now, the step a final command's retirement takes.
+ * A set not published yet is validated and published first. One that names a
+ * standard primary was published with command 0, so this never copies the CPU
+ * contents over what the GPU wrote.
+ * FALSE when that fails: the set stays where it is and the caller loses the
+ * adapter; a cancel would skip the shadow copy-out and a quarantine stops CPU
+ * access adapter-wide. */
+static BOOLEAN AgxwG17rContainWritesLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot,
+                                           UINT Fence, BOOLEAN Ran, AGXW_PRIMARY_WRITE_SET **Own)
 {
+    AGXW_PRIMARY_WRITE_SET **set = AgxwG17rWritesOfFenceLocked(St, Vm, Slot, Fence, Own);
     AGXW_G17R_INFLIGHT_SLOT *last;
 
-    if (Set == NULL || *Set == NULL)
+    if (*set == NULL)
         return TRUE;
     last = AgxwG17rLastInflightOfFence(Vm, Fence);
+    if (last == NULL && !Ran)
+    {
+        if (AgxwPrimaryWritesPublished(*set))
+            return FALSE;
+        AgxwPrimaryWritesCancelLocked(St->Adapter, set);
+        return TRUE;
+    }
     if (last != NULL)
     {
         if (last->PrimaryWrites != NULL)
             return FALSE;
-        if (!AgxwPrimaryWritesPublished(*Set))
-        {
-            if (!NT_SUCCESS(AgxwPrimaryWritesValidateLocked(St->Adapter, *Set, TRUE)))
-                return FALSE;
-            AgxwPrimaryWritesPublishedLocked(*Set);
-        }
-        last->PrimaryWrites = *Set;
-        *Set = NULL;
-        return TRUE;
     }
-    if (Ran || AgxwPrimaryWritesPublished(*Set))
+    else if (Vm == NULL || Vm->InflightCount != 0u ||
+             !agxw_g17_job_retirement_proven(St->SharedContext != 0u ? St->SharedJob : Vm->Job))
         return FALSE;
-    AgxwPrimaryWritesCancelLocked(St->Adapter, Set);
+    if (!AgxwPrimaryWritesPublished(*set))
+    {
+        if (!NT_SUCCESS(AgxwPrimaryWritesValidateLocked(St->Adapter, *set, TRUE)))
+            return FALSE;
+        AgxwPrimaryWritesPublishedLocked(*set);
+    }
+    if (last == NULL)
+        return NT_SUCCESS(AgxwPrimaryWritesCompleteLocked(St->Adapter, set));
+    last->PrimaryWrites = *set;
+    *set = NULL;
     return TRUE;
 }
 
@@ -7459,6 +7506,8 @@ static BOOLEAN AgxwG17rFenceRanLocked(const AGXW_G17R_VM *Vm, UINT Fence)
  * the firmware queues and GPU DMA are completely drained & idle. Unlike
  * AgxwG17rDropOutstanding, this NEVER halts or powers off the GPU and NEVER
  * sets St->Lost. Preserves any fence already marked AGXW_VM_G17_FENCE_FAULTED.
+ * A queued set is released through PrimaryWrites alone: PrepPrimaryWrites of
+ * command 0 only names the set its submit's final entry owns.
  */
 static VOID AgxwG17rDropAfterRecoveryLocked(AGXW_G17R_STATE *St, BOOLEAN DropAll, ULONG FaultSlot)
 {
@@ -7472,7 +7521,7 @@ static VOID AgxwG17rDropAfterRecoveryLocked(AGXW_G17R_STATE *St, BOOLEAN DropAll
                 ULONG idx = (St->PendingHead + i) % AGXW_G17R_PENDING_GLOBAL;
                 AGXW_G17R_PENDING_SUBMIT *p = &St->PendingQueue[idx];
                 AgxwPrimaryWritesCancelLocked(St->Adapter, &p->PrimaryWrites);
-                AgxwPrimaryWritesCancelLocked(St->Adapter, &p->PrepPrimaryWrites);
+                p->PrepPrimaryWrites = NULL;
             }
             St->PendingHead = 0u;
             St->PendingCount = 0u;
@@ -7491,7 +7540,7 @@ static VOID AgxwG17rDropAfterRecoveryLocked(AGXW_G17R_STATE *St, BOOLEAN DropAll
                 if (src->Slot == FaultSlot)
                 {
                     AgxwPrimaryWritesCancelLocked(St->Adapter, &src->PrimaryWrites);
-                    AgxwPrimaryWritesCancelLocked(St->Adapter, &src->PrepPrimaryWrites);
+                    src->PrepPrimaryWrites = NULL;
                 }
                 else
                 {
@@ -7540,7 +7589,7 @@ static VOID AgxwG17rDropAfterRecoveryLocked(AGXW_G17R_STATE *St, BOOLEAN DropAll
             for (ULONG p = 0; p < AGXW_G17R_PENDING; p++)
             {
                 AgxwPrimaryWritesCancelLocked(St->Adapter, &St->Vm[v].Pending[p].PrimaryWrites);
-                AgxwPrimaryWritesCancelLocked(St->Adapter, &St->Vm[v].Pending[p].PrepPrimaryWrites);
+                St->Vm[v].Pending[p].PrepPrimaryWrites = NULL;
             }
         }
         St->Vm[v].PendingCount = 0u;
@@ -10251,7 +10300,8 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                 AGXW_G17R_INFLIGHT_SLOT *lastRan =
                     publishedAny ? AgxwG17rLastInflightOfFence(pubHostVm, SubmissionFenceId) : NULL;
                 if (!lost && lastRan != NULL && AgxwG17rContainableLocked(st, pubHostVm->Job) &&
-                    AgxwG17rContainWritesLocked(st, pubHostVm, SubmissionFenceId, TRUE, &primaryWrites))
+                    AgxwG17rContainWritesLocked(st, pubHostVm, VmId, SubmissionFenceId, TRUE,
+                                                &primaryWrites))
                 {
                     int dbStatus = 0;
                     if (deferJob != NULL)
@@ -11184,8 +11234,8 @@ static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot)
         }
         /* Containment: a refusal (not lost) of one VM's queued command. */
         if (!lost && AgxwG17rContainableLocked(St, vm->Job) &&
-            AgxwG17rContainWritesLocked(St, vm, p->Fence, AgxwG17rFenceRanLocked(ownerVm, p->Fence),
-                                        &primaryWrites))
+            AgxwG17rContainWritesLocked(St, vm, pSlot, p->Fence,
+                                        AgxwG17rFenceRanLocked(ownerVm, p->Fence), &primaryWrites))
         {
             int dbStatus = 0;
             if (deferJob != NULL)
@@ -11270,8 +11320,9 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
         if (nextVm != NULL && nextVm->JobBroken &&
             (AgxwG17rIsV27Recoverable(St->Boot) || nextVm->Recovered))
         {
+            /* prepPrimary only names the set the submit's final entry owns,
+             * still queued behind: released there, once. */
             AgxwPrimaryWritesCancelLocked(St->Adapter, &primaryWrites);
-            AgxwPrimaryWritesCancelLocked(St->Adapter, &prepPrimary);
             if (f != NULL && f->state != AGXW_VM_G17_FENCE_FAULTED)
                 f->state = AGXW_VM_G17_FENCE_DROPPED;
             continue;
@@ -11346,11 +11397,12 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
         }
         /* Containment: a hand-off or publication refused for one VM's queued
          * command (not lost). Nothing is in flight (InflightSlot == 0), so
-         * its fence completes at once; its prep set, if any, is owned by the
-         * fence's final entry. A VM that is gone (NULL, unassigned) only
-         * drops the command. */
+         * its write set, found in the fence's final entry when it is not its
+         * own (prepPrimary only names that one), is finished and its fence
+         * completes at once. A VM that is gone (NULL, unassigned) only drops
+         * the command. */
         if (!lost && AgxwG17rContainableLocked(St, St->SharedJob) &&
-            AgxwG17rContainWritesLocked(St, nextVm, p->Fence,
+            AgxwG17rContainWritesLocked(St, nextVm, nextSlot, p->Fence,
                                         AgxwG17rFenceRanLocked(nextVm, p->Fence), &primaryWrites))
         {
             AgxwG17rContainLocked(St, nextVm != NULL && nextVm->Assigned ? nextVm : NULL,
@@ -11751,8 +11803,8 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
         }
         /* Containment, as at the cross-VM drain. */
         if (!lost && AgxwG17rContainableLocked(St, vm->Job) &&
-            AgxwG17rContainWritesLocked(St, vm, p->Fence, AgxwG17rFenceRanLocked(vm, p->Fence),
-                                        &primaryWrites))
+            AgxwG17rContainWritesLocked(St, vm, Slot, p->Fence,
+                                        AgxwG17rFenceRanLocked(vm, p->Fence), &primaryWrites))
         {
             AgxwG17rContainLocked(St, vm, Slot, AGXW_G17_DDI_SERVICE,
                                   AGXW_G17R_CONTAIN_VM_PENDING, (LONG)status, p->Fence, TRUE);
