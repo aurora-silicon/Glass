@@ -165,6 +165,29 @@ static void test_lid_switch(void)
           "poclass SYS_BUTTON values");
 }
 
+static void test_wake_press(void)
+{
+    struct ntasi_smcbtn_wake w = { false };
+
+    /* 2: the rest of the press that woke the Mac, then the user's next one. */
+    check(ntasi_smcbtn_wake_filter(&w, true), "a press without a wake passes");
+    ntasi_smcbtn_wake_arm(&w);
+    check(!ntasi_smcbtn_wake_filter(&w, true), "the waking press is swallowed");
+    check(!ntasi_smcbtn_wake_filter(&w, true), "as long as it is held");
+    check(!ntasi_smcbtn_wake_filter(&w, false), "its release is up");
+    check(ntasi_smcbtn_wake_filter(&w, true), "the next press passes");
+    /* 4: up already at the first read. */
+    ntasi_smcbtn_wake_arm(&w);
+    check(!ntasi_smcbtn_wake_filter(&w, false), "up already");
+    check(ntasi_smcbtn_wake_filter(&w, true), "nothing left to swallow");
+    /* 5: armed twice before the first read is still one press. */
+    ntasi_smcbtn_wake_arm(&w);
+    ntasi_smcbtn_wake_arm(&w);
+    check(!ntasi_smcbtn_wake_filter(&w, true), "armed twice: swallowed");
+    check(!ntasi_smcbtn_wake_filter(&w, false), "armed twice: released");
+    check(ntasi_smcbtn_wake_filter(&w, true), "armed twice: one press only");
+}
+
 int main(void)
 {
     test_constants();
@@ -174,6 +197,7 @@ int main(void)
     test_classify_lid_and_foreign();
     test_bhld_and_edges();
     test_lid_switch();
+    test_wake_press();
     printf("apple-smc-buttons: all core tests passed\n");
     return 0;
 }
