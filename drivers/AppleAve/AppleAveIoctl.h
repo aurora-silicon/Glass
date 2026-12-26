@@ -73,6 +73,7 @@ typedef signed long long int64_t;
 /* Capabilities bitmask */
 #define APPLE_AVE_CAP_H264         (1u << 0)
 #define APPLE_AVE_CAP_HEVC         (1u << 1)
+#define APPLE_AVE_CAP_FORCE_KEY    (1u << 2) /* APPLE_AVE_ENC_FORCE_KEY works on any frame */
 
 /* Firmware states */
 #define APPLE_AVE_FW_OFF           0u
@@ -116,7 +117,7 @@ typedef struct _AVE_CAPS_OUT {
     uint64_t EncodeErrors;
     uint64_t ColdBoots;
     uint32_t ActiveSessions;
-    uint32_t Reserved0;
+    uint32_t PowerOffs;       /* times the unused encoder was powered off (0 from older drivers) */
     char FwLogTail[256];
 } AVE_CAPS_OUT;
 

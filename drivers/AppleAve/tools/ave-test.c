@@ -17,7 +17,7 @@ static void print_caps(const AVE_CAPS_OUT *c)
            "text=0x%x(crc=%08x) data=0x%x(crc=%08x) hello=[%u,0x%x,0x%x,0x%x] "
            "vcbar=0x%llx ctrl=0x%x st=0x%x barg=0x%x mbox=0x%x "
            "dart=v0x%x(%u/%u,pg=%u) rings=%u/%u ipc_fw=0x%llx "
-           "encoded=%llu errs=%llu boots=%llu sess=%u last_err=0x%x dart_err=0x%x@0x%llx\n",
+           "encoded=%llu errs=%llu boots=%llu offs=%u sess=%u last_err=0x%x dart_err=0x%x@0x%llx\n",
            c->Ready, c->FwState, c->Capabilities, c->LayoutId, c->BootStage,
            c->BootDeviceId, c->DeviceType,
            c->TextSize, c->TextCrc32, c->DataSize, c->DataCrc32,
@@ -27,7 +27,7 @@ static void print_caps(const AVE_CAPS_OUT *c)
            c->DartVersion, c->DartVaWidth, c->DartPaWidth, c->DartPageSize,
            c->IoSlots, c->T2hSlots, (unsigned long long)c->IpcFwBase,
            (unsigned long long)c->FramesEncoded, (unsigned long long)c->EncodeErrors,
-           (unsigned long long)c->ColdBoots, c->ActiveSessions,
+           (unsigned long long)c->ColdBoots, c->PowerOffs, c->ActiveSessions,
            c->LastError, c->LastDartError, (unsigned long long)c->LastDartFaultAddr);
     if (c->FwLogTail[0])
         printf("AVE_FW_LOG: %s\n", c->FwLogTail);
@@ -58,13 +58,32 @@ static void fill_test_nv12(uint8_t *buf, uint32_t w, uint32_t h, uint32_t stride
     }
 }
 
+/*
+ * What a passing run must show, and how a broken driver would hide it:
+ *   1. A forced keyframe is ignored: the stream still decodes, so check the frame itself.
+ *   2. The encoder stays on: every frame still encodes, so check that it is off during a pause and
+ *      after the close.
+ *   3. After a pause the session goes on without an IDR: the reply says success, but a decoder has
+ *      nothing to refer to, so the first frame after the power-off must be a keyframe with
+ *      parameter sets.
+ */
+static int query_caps(HANDLE h, AVE_CAPS_OUT *c)
+{
+    DWORD br = 0;
+    memset(c, 0, sizeof(*c));
+    return DeviceIoControl(h, IOCTL_AVE_GET_CAPS, NULL, 0, c, sizeof(*c), &br, NULL) != 0;
+}
+
 int main(int argc, char **argv)
 {
+    uint32_t force_at = 0, pause_at = 0, pause_ms = 0, rate_at = 0, rate_new = 0;
+    uint32_t failed = 0;
     int caps_only = 0;
     int do_reset = 0;
     int use_wddm = 1;
     uint32_t reset_devid = 0, reset_devtype = 0;
     uint32_t codec = APPLE_AVE_CODEC_H264;
+    uint32_t profile = APPLE_AVE_PROF_AUTO;
     uint32_t width = 1920, height = 1080, fps = 60, bitrate = 8000000, frames = 60, gop = 60;
     uint32_t rc_mode = APPLE_AVE_RC_VBR;
     const char *out_path = NULL;
@@ -77,6 +96,17 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--no-wddm") == 0) use_wddm = 0;
         else if (strcmp(argv[i], "--h264") == 0) codec = APPLE_AVE_CODEC_H264;
         else if (strcmp(argv[i], "--hevc") == 0) codec = APPLE_AVE_CODEC_HEVC;
+        else if (strcmp(argv[i], "--baseline") == 0) profile = APPLE_AVE_H264_BASELINE;
+        else if (strcmp(argv[i], "--main") == 0) profile = APPLE_AVE_H264_MAIN;
+        else if (strcmp(argv[i], "--force-key") == 0 && i + 1 < argc) force_at = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--pause") == 0 && i + 1 < argc) {
+            /* FRAME:MS, longer than the driver's 2 s: the encoder must be off when it ends */
+            (void)sscanf(argv[++i], "%u:%u", &pause_at, &pause_ms);
+        }
+        else if (strcmp(argv[i], "--rate-at") == 0 && i + 1 < argc) {
+            /* FRAME:BITS_PER_SECOND */
+            (void)sscanf(argv[++i], "%u:%u", &rate_at, &rate_new);
+        }
         else if (strcmp(argv[i], "--cbr") == 0) rc_mode = APPLE_AVE_RC_CBR;
         else if (strcmp(argv[i], "--cq") == 0) rc_mode = APPLE_AVE_RC_CQ;
         else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) width = (uint32_t)atoi(argv[++i]);
@@ -136,6 +166,7 @@ int main(int argc, char **argv)
     oin.RcMode = rc_mode;
     oin.Quality = 70u;
     oin.GopSize = gop;
+    oin.Profile = profile;
 
     AVE_OPEN_SESSION_OUT oout;
     memset(&oout, 0, sizeof(oout));
@@ -199,11 +230,30 @@ int main(int argc, char **argv)
     QueryPerformanceCounter(&t0);
 
     for (uint32_t f = 0; f < frames; ++f) {
+        BOOL want_key = (f == 0u);
+        if (pause_ms != 0u && f == pause_at && f != 0u) {
+            uint32_t offs = query_caps(h, &caps) ? caps.PowerOffs : 0u;
+            Sleep(pause_ms);
+            if (!query_caps(h, &caps) || caps.FwState != APPLE_AVE_FW_OFF || caps.PowerOffs == offs) {
+                fprintf(stderr, "FAIL: encoder still on after %u ms without a frame (fw_state=%u offs=%u)\n",
+                        pause_ms, caps.FwState, caps.PowerOffs);
+                failed = 1;
+            } else {
+                printf("  pause before frame[%u]: encoder off, offs=%u\n", f, caps.PowerOffs);
+                want_key = TRUE;
+            }
+        }
         fill_test_nv12(in_va, width, height, oout.Stride, f);
         AVE_ENCODE_FRAME_IN ein;
         memset(&ein, 0, sizeof(ein));
         ein.Pts = f;
         ein.Flags = (f == 0u) ? APPLE_AVE_ENC_FORCE_KEY : 0u;
+        if (force_at != 0u && f == force_at) {
+            ein.Flags = APPLE_AVE_ENC_FORCE_KEY;
+            want_key = TRUE;
+        }
+        if (rate_new != 0u && f == rate_at)
+            ein.Bitrate = rate_new;
         AVE_ENCODE_FRAME_OUT eout;
         memset(&eout, 0, sizeof(eout));
         uint64_t wtag = AgxwWddmVideoBegin(&wddm, 1500u);
@@ -233,7 +283,16 @@ int main(int argc, char **argv)
         total_hw_us += eout.ElapsedUs;
         if (eout.IsKeyframe) keys++;
         if (fp) fwrite(out_va, 1, eout.CodedBytes, fp);
-        if (f < 3u || f == frames - 1u) {
+        if (want_key && (!eout.IsKeyframe || (f != force_at && eout.ParamSetBytes == 0u))) {
+            fprintf(stderr, "FAIL: frame %u must be a keyframe with parameter sets (key=%u ps=%u)\n",
+                    f, eout.IsKeyframe, eout.ParamSetBytes);
+            failed = 1;
+        }
+        if (rate_new != 0u && f + 1u == rate_at) {
+            printf("  bytes before the new bit rate: %llu in %u frames\n",
+                   (unsigned long long)total_bytes, f + 1u);
+        }
+        if (f < 3u || f == frames - 1u || want_key) {
             printf("  frame[%u]: bytes=%u ps=%u shdr=%u key=%u hw_us=%u head=%02x%02x%02x%02x%02x\n",
                    f, eout.CodedBytes, eout.ParamSetBytes, eout.SliceHdrBytes,
                    eout.IsKeyframe, eout.ElapsedUs,
@@ -245,8 +304,8 @@ int main(int argc, char **argv)
     double wall_s = (double)(t1.QuadPart - t0.QuadPart) / (double)freq.QuadPart;
     double hw_fps = total_hw_us > 0 ? ((double)frames * 1e6 / (double)total_hw_us) : 0.0;
     double wall_fps = wall_s > 0.0 ? ((double)frames / wall_s) : 0.0;
-    printf("AVE_ENCODE_PASS: codec=%s frames=%u keys=%u bytes=%llu avg_hw_us=%.1f hw_fps=%.1f wall_fps=%.1f\n",
-           codec == APPLE_AVE_CODEC_HEVC ? "HEVC" : "H264",
+    printf("AVE_ENCODE_%s: codec=%s frames=%u keys=%u bytes=%llu avg_hw_us=%.1f hw_fps=%.1f wall_fps=%.1f\n",
+           failed ? "FAIL" : "PASS", codec == APPLE_AVE_CODEC_HEVC ? "HEVC" : "H264",
            frames, keys, (unsigned long long)total_bytes,
            (double)total_hw_us / (double)frames, hw_fps, wall_fps);
 
@@ -274,6 +333,13 @@ int main(int argc, char **argv)
 
     if (fp) fclose(fp);
     DeviceIoControl(h, IOCTL_AVE_CLOSE_SESSION, NULL, 0, NULL, 0, &br, NULL);
+    if (query_caps(h, &caps) && caps.ActiveSessions == 0u) {
+        if (caps.FwState != APPLE_AVE_FW_OFF || caps.PowerOffs == 0u) {
+            fprintf(stderr, "FAIL: encoder still on after the last session closed\n");
+            failed = 1;
+        }
+        print_caps(&caps);
+    }
     CloseHandle(h);
-    return 0;
+    return failed ? 1 : 0;
 }
