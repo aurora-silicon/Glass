@@ -513,6 +513,62 @@ static uint32_t DispExtMbpsToRateEnum(uint32_t Mbps)
     return ASI_DCPDPTX_LINK_RATE_HBR2;
 }
 
+#define DISPEXT_ALLOC_KIND_CONTIG       0ULL
+#define DISPEXT_ALLOC_KIND_SINGLE_MDL   1ULL
+#define DISPEXT_ALLOC_KIND_CHUNKED_MDL  2ULL
+#define DISPEXT_SMALL_CONTIG_LIMIT      (256u * 1024u)
+
+typedef struct _DISPEXT_ALLOC_BACKING {
+    uint64_t            Kind;
+    MEMORY_CACHING_TYPE CacheType;
+    PMDL                Mdl;
+    PVOID               MappedVa;
+    PVOID              *Chunks;
+    SIZE_T             *ChunkSizes;
+    size_t              ChunkCount;
+} DISPEXT_ALLOC_BACKING;
+
+static VOID DispExtFreeBacking(_In_opt_ DISPEXT_ALLOC_BACKING *Backing)
+{
+    size_t i;
+
+    if (Backing == NULL) {
+        return;
+    }
+    if (Backing->Kind == DISPEXT_ALLOC_KIND_SINGLE_MDL) {
+        if (Backing->MappedVa != NULL && Backing->Mdl != NULL) {
+            MmUnmapLockedPages(Backing->MappedVa, Backing->Mdl);
+        }
+        if (Backing->Mdl != NULL) {
+            MmFreePagesFromMdl(Backing->Mdl);
+            ExFreePool(Backing->Mdl);
+        }
+    } else if (Backing->Kind == DISPEXT_ALLOC_KIND_CHUNKED_MDL) {
+        if (Backing->MappedVa != NULL && Backing->Mdl != NULL) {
+            MmUnmapLockedPages(Backing->MappedVa, Backing->Mdl);
+        }
+        if (Backing->Mdl != NULL) {
+            IoFreeMdl(Backing->Mdl);
+        }
+        if (Backing->Chunks != NULL) {
+            for (i = 0; i < Backing->ChunkCount; i++) {
+                if (Backing->Chunks[i] != NULL) {
+                    SIZE_T sz = (Backing->ChunkSizes != NULL && Backing->ChunkSizes[i] != 0)
+                        ? Backing->ChunkSizes[i]
+                        : DISPEXT_DART_PAGE_SIZE;
+                    MmFreeContiguousMemorySpecifyCache(
+                        Backing->Chunks[i], sz, Backing->CacheType);
+                }
+            }
+            ExFreePoolWithTag(Backing->Chunks, DISPEXT_TAG);
+        }
+        if (Backing->ChunkSizes != NULL) {
+            ExFreePoolWithTag(Backing->ChunkSizes, DISPEXT_TAG);
+        }
+    }
+    ExFreePoolWithTag(Backing, DISPEXT_TAG);
+}
+
 static int DispExtAllocContigPages(
     _In_ size_t Size,
     _In_ MEMORY_CACHING_TYPE CacheType,
@@ -525,14 +581,8 @@ static int DispExtAllocContigPages(
     PHYSICAL_ADDRESS High;
     PHYSICAL_ADDRESS Boundary = { 0 };
     size_t Rounded;
-    size_t AllocSize;
     size_t Pages;
-    uint8_t *RawVa;
-    uint8_t *AlignedVa;
     uint64_t *PhysArr;
-    uint64_t RawPa;
-    uint64_t AlignedPa;
-    size_t Offset;
     size_t i;
 
     High.QuadPart = -1LL;
@@ -540,40 +590,236 @@ static int DispExtAllocContigPages(
     if (Rounded == 0) {
         Rounded = DISPEXT_DART_PAGE_SIZE;
     }
+    if (Rounded > (size_t)MAXULONG) {
+        return -1;
+    }
     Pages = Rounded / DISPEXT_DART_PAGE_SIZE;
-    /* Over-allocate by 16 KiB so we can always align physical address to 16 KiB DART page boundary */
-    AllocSize = Rounded + DISPEXT_DART_PAGE_SIZE;
 
-    RawVa = (uint8_t *)MmAllocateContiguousMemorySpecifyCache(
-        AllocSize, Low, High, Boundary, CacheType);
-    if (RawVa == NULL) {
-        return -1;
+    /* Fast path for small RTKit/AFK/DPTX control buffers: single contiguous allocation */
+    if (Rounded <= DISPEXT_SMALL_CONTIG_LIMIT) {
+        size_t AllocSize = Rounded + DISPEXT_DART_PAGE_SIZE;
+        uint8_t *RawVa = (uint8_t *)MmAllocateContiguousMemorySpecifyCache(
+            AllocSize, Low, High, Boundary, CacheType);
+        if (RawVa != NULL) {
+            uint64_t RawPa = (uint64_t)MmGetPhysicalAddress(RawVa).QuadPart;
+            uint64_t AlignedPa = (RawPa + DISPEXT_DART_PAGE_SIZE - 1u) &
+                                 ~((uint64_t)DISPEXT_DART_PAGE_SIZE - 1u);
+            size_t Offset = (size_t)(AlignedPa - RawPa);
+            uint8_t *AlignedVa = RawVa + Offset;
+
+            RtlZeroMemory(RawVa, AllocSize);
+            DispExtDrainWriteCombine();
+
+            PhysArr = (uint64_t *)ExAllocatePool2(
+                POOL_FLAG_NON_PAGED, (Pages + 2u) * sizeof(uint64_t), DISPEXT_TAG);
+            if (PhysArr == NULL) {
+                MmFreeContiguousMemorySpecifyCache(RawVa, AllocSize, CacheType);
+                return -1;
+            }
+            for (i = 0; i < Pages; i++) {
+                PhysArr[i] = AlignedPa + (uint64_t)i * DISPEXT_DART_PAGE_SIZE;
+            }
+            PhysArr[Pages] = (uint64_t)(uintptr_t)RawVa;
+            PhysArr[Pages + 1u] = DISPEXT_ALLOC_KIND_CONTIG;
+
+            *OutCpuVa = AlignedVa;
+            *OutPhysPages = PhysArr;
+            *OutPageCount = Pages;
+            *OutRoundedSize = Rounded;
+            return 0;
+        }
     }
-    RtlZeroMemory(RawVa, AllocSize);
 
-    RawPa = (uint64_t)MmGetPhysicalAddress(RawVa).QuadPart;
-    AlignedPa = (RawPa + DISPEXT_DART_PAGE_SIZE - 1u) & ~((uint64_t)DISPEXT_DART_PAGE_SIZE - 1u);
-    Offset = (size_t)(AlignedPa - RawPa);
-    AlignedVa = RawVa + Offset;
+    /* Fragmentation-proof DART-page allocation (used for 36 MiB scanout framebuffers
+     * and any large or fragmented buffer): DART maps independent 16 KiB physical pages,
+     * so we never require a multi-megabyte physically contiguous run.
+     *
+     * Phase 1: Single-call 16 KiB-chunked MDL via MmAllocatePagesForMdlEx. */
+    if (PAGE_SIZE <= DISPEXT_DART_PAGE_SIZE && (DISPEXT_DART_PAGE_SIZE % PAGE_SIZE) == 0u) {
+        const ULONG PagesPerDart = (ULONG)(DISPEXT_DART_PAGE_SIZE / PAGE_SIZE);
+        PHYSICAL_ADDRESS SkipBytes;
+        PMDL Mdl;
 
-    /* Store RawVa at PhysArr[Pages] so Free can recover it if needed */
-    PhysArr = (uint64_t *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, (Pages + 1u) * sizeof(uint64_t), DISPEXT_TAG);
-    if (PhysArr == NULL) {
-        MmFreeContiguousMemory(RawVa);
-        return -1;
+        SkipBytes.QuadPart = (LONGLONG)DISPEXT_DART_PAGE_SIZE;
+        Mdl = MmAllocatePagesForMdlEx(
+            Low, High, SkipBytes, Rounded, CacheType,
+            MM_ALLOCATE_FULLY_REQUIRED | MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS);
+        if (Mdl != NULL) {
+            BOOLEAN Valid = (MmGetMdlByteOffset(Mdl) == 0u &&
+                             MmGetMdlByteCount(Mdl) == (ULONG)Rounded);
+            PPFN_NUMBER Pfns = MmGetMdlPfnArray(Mdl);
+
+            if (Valid) {
+                for (i = 0; i < Pages; i++) {
+                    uint64_t P0 = (uint64_t)Pfns[i * PagesPerDart];
+                    ULONG Sub;
+                    if (P0 == 0u || (P0 & (uint64_t)(PagesPerDart - 1u)) != 0u) {
+                        Valid = FALSE;
+                        break;
+                    }
+                    for (Sub = 1u; Sub < PagesPerDart; Sub++) {
+                        if ((uint64_t)Pfns[i * PagesPerDart + Sub] != P0 + (uint64_t)Sub) {
+                            Valid = FALSE;
+                            break;
+                        }
+                    }
+                    if (!Valid) {
+                        break;
+                    }
+                }
+            }
+
+            if (Valid) {
+                PVOID Mapped = MmMapLockedPagesSpecifyCache(
+                    Mdl, KernelMode, CacheType, NULL, FALSE,
+                    NormalPagePriority | MdlMappingNoExecute);
+                if (Mapped != NULL) {
+                    DISPEXT_ALLOC_BACKING *Backing = (DISPEXT_ALLOC_BACKING *)ExAllocatePool2(
+                        POOL_FLAG_NON_PAGED, sizeof(*Backing), DISPEXT_TAG);
+                    PhysArr = (uint64_t *)ExAllocatePool2(
+                        POOL_FLAG_NON_PAGED, (Pages + 2u) * sizeof(uint64_t), DISPEXT_TAG);
+                    if (Backing != NULL && PhysArr != NULL) {
+                        RtlZeroMemory(Backing, sizeof(*Backing));
+                        Backing->Kind = DISPEXT_ALLOC_KIND_SINGLE_MDL;
+                        Backing->CacheType = CacheType;
+                        Backing->Mdl = Mdl;
+                        Backing->MappedVa = Mapped;
+
+                        for (i = 0; i < Pages; i++) {
+                            PhysArr[i] = ((uint64_t)Pfns[i * PagesPerDart]) << PAGE_SHIFT;
+                        }
+                        PhysArr[Pages] = 0ULL;
+                        PhysArr[Pages + 1u] = (uint64_t)(uintptr_t)Backing;
+                        DispExtDrainWriteCombine();
+
+                        *OutCpuVa = (uint8_t *)Mapped;
+                        *OutPhysPages = PhysArr;
+                        *OutPageCount = Pages;
+                        *OutRoundedSize = Rounded;
+                        return 0;
+                    }
+                    if (Backing != NULL) {
+                        ExFreePoolWithTag(Backing, DISPEXT_TAG);
+                    }
+                    if (PhysArr != NULL) {
+                        ExFreePoolWithTag(PhysArr, DISPEXT_TAG);
+                    }
+                    MmUnmapLockedPages(Mapped, Mdl);
+                }
+            }
+
+            MmFreePagesFromMdl(Mdl);
+            ExFreePool(Mdl);
+        }
     }
 
-    for (i = 0; i < Pages; i++) {
-        PhysArr[i] = AlignedPa + (uint64_t)i * DISPEXT_DART_PAGE_SIZE;
-    }
-    PhysArr[Pages] = (uint64_t)(uintptr_t)RawVa;
+    /* Phase 2: Per-16 KiB contiguous chunk fallback stitched into one virtual MDL. */
+    if (PAGE_SIZE <= DISPEXT_DART_PAGE_SIZE && (DISPEXT_DART_PAGE_SIZE % PAGE_SIZE) == 0u) {
+        const ULONG PagesPerDart = (ULONG)(DISPEXT_DART_PAGE_SIZE / PAGE_SIZE);
+        DISPEXT_ALLOC_BACKING *Backing;
+        PPFN_NUMBER Pfns;
+        size_t PfnIdx = 0;
 
-    *OutCpuVa = AlignedVa;
-    *OutPhysPages = PhysArr;
-    *OutPageCount = Pages;
-    *OutRoundedSize = Rounded;
-    return 0;
+        Backing = (DISPEXT_ALLOC_BACKING *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, sizeof(*Backing), DISPEXT_TAG);
+        PhysArr = (uint64_t *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, (Pages + 2u) * sizeof(uint64_t), DISPEXT_TAG);
+        if (Backing == NULL || PhysArr == NULL) {
+            if (Backing != NULL) ExFreePoolWithTag(Backing, DISPEXT_TAG);
+            if (PhysArr != NULL) ExFreePoolWithTag(PhysArr, DISPEXT_TAG);
+            return -1;
+        }
+        RtlZeroMemory(Backing, sizeof(*Backing));
+        Backing->Kind = DISPEXT_ALLOC_KIND_CHUNKED_MDL;
+        Backing->CacheType = CacheType;
+        Backing->Chunks = (PVOID *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, Pages * sizeof(PVOID), DISPEXT_TAG);
+        Backing->ChunkSizes = (SIZE_T *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, Pages * sizeof(SIZE_T), DISPEXT_TAG);
+        if (Backing->Chunks == NULL || Backing->ChunkSizes == NULL) {
+            DispExtFreeBacking(Backing);
+            ExFreePoolWithTag(PhysArr, DISPEXT_TAG);
+            return -1;
+        }
+        RtlZeroMemory(Backing->Chunks, Pages * sizeof(PVOID));
+        RtlZeroMemory(Backing->ChunkSizes, Pages * sizeof(SIZE_T));
+
+        Boundary.QuadPart = (LONGLONG)DISPEXT_DART_PAGE_SIZE;
+        for (i = 0; i < Pages; i++) {
+            SIZE_T ChunkSz = DISPEXT_DART_PAGE_SIZE;
+            PVOID Ch = MmAllocateContiguousMemorySpecifyCache(
+                ChunkSz, Low, High, Boundary, CacheType);
+            uint64_t AlignedPa = 0;
+
+            if (Ch != NULL) {
+                uint64_t Pa = (uint64_t)MmGetPhysicalAddress(Ch).QuadPart;
+                if ((Pa & (DISPEXT_DART_PAGE_SIZE - 1u)) == 0u) {
+                    AlignedPa = Pa;
+                } else {
+                    MmFreeContiguousMemorySpecifyCache(Ch, ChunkSz, CacheType);
+                    Ch = NULL;
+                }
+            }
+            if (Ch == NULL) {
+                PHYSICAL_ADDRESS ZeroBoundary = { 0 };
+                ChunkSz = 2u * DISPEXT_DART_PAGE_SIZE;
+                Ch = MmAllocateContiguousMemorySpecifyCache(
+                    ChunkSz, Low, High, ZeroBoundary, CacheType);
+                if (Ch == NULL) {
+                    DispExtFreeBacking(Backing);
+                    ExFreePoolWithTag(PhysArr, DISPEXT_TAG);
+                    return -1;
+                }
+                {
+                    uint64_t RawPa = (uint64_t)MmGetPhysicalAddress(Ch).QuadPart;
+                    AlignedPa = (RawPa + DISPEXT_DART_PAGE_SIZE - 1u) &
+                                ~((uint64_t)DISPEXT_DART_PAGE_SIZE - 1u);
+                }
+            }
+            RtlZeroMemory(Ch, ChunkSz);
+            Backing->Chunks[i] = Ch;
+            Backing->ChunkSizes[i] = ChunkSz;
+            Backing->ChunkCount = i + 1u;
+            PhysArr[i] = AlignedPa;
+        }
+
+        Backing->Mdl = IoAllocateMdl(NULL, (ULONG)Rounded, FALSE, FALSE, NULL);
+        if (Backing->Mdl == NULL) {
+            DispExtFreeBacking(Backing);
+            ExFreePoolWithTag(PhysArr, DISPEXT_TAG);
+            return -1;
+        }
+        Backing->Mdl->MdlFlags |= MDL_PAGES_LOCKED;
+        Pfns = MmGetMdlPfnArray(Backing->Mdl);
+        for (i = 0; i < Pages; i++) {
+            PFN_NUMBER BasePfn = (PFN_NUMBER)(PhysArr[i] >> PAGE_SHIFT);
+            ULONG Sub;
+            for (Sub = 0; Sub < PagesPerDart; Sub++) {
+                Pfns[PfnIdx++] = BasePfn + Sub;
+            }
+        }
+
+        Backing->MappedVa = MmMapLockedPagesSpecifyCache(
+            Backing->Mdl, KernelMode, CacheType, NULL, FALSE,
+            NormalPagePriority | MdlMappingNoExecute);
+        if (Backing->MappedVa == NULL) {
+            DispExtFreeBacking(Backing);
+            ExFreePoolWithTag(PhysArr, DISPEXT_TAG);
+            return -1;
+        }
+        DispExtDrainWriteCombine();
+
+        PhysArr[Pages] = 0ULL;
+        PhysArr[Pages + 1u] = (uint64_t)(uintptr_t)Backing;
+
+        *OutCpuVa = (uint8_t *)Backing->MappedVa;
+        *OutPhysPages = PhysArr;
+        *OutPageCount = Pages;
+        *OutRoundedSize = Rounded;
+        return 0;
+    }
+
+    return -1;
 }
 
 static VOID DispExtFreeContigPages(
@@ -583,7 +829,15 @@ static VOID DispExtFreeContigPages(
 {
     uint8_t *RawVa = CpuVa;
     if (PhysPages != NULL) {
-        if (PageCount > 0 && PhysPages[PageCount] != 0) {
+        if (PageCount > 0 && PhysPages[PageCount] == 0ULL &&
+            PhysPages[PageCount + 1u] != DISPEXT_ALLOC_KIND_CONTIG) {
+            DISPEXT_ALLOC_BACKING *Backing =
+                (DISPEXT_ALLOC_BACKING *)(uintptr_t)PhysPages[PageCount + 1u];
+            DispExtFreeBacking(Backing);
+            ExFreePoolWithTag(PhysPages, DISPEXT_TAG);
+            return;
+        }
+        if (PageCount > 0 && PhysPages[PageCount] != 0ULL) {
             RawVa = (uint8_t *)(uintptr_t)PhysPages[PageCount];
         }
         ExFreePoolWithTag(PhysPages, DISPEXT_TAG);
