@@ -8,6 +8,7 @@ SEP-backed backend that compiles the vendored `touchid/` protocol core.
 
 - WBDI structures, capture-result codec, template index, enrollment state,
   presence/wake behavior, deletion policy, and stub backend are host-tested.
+- Taking part in the SoC sleep is host-tested only, and off by default.
 - Both ARM64 kernel backends compile and link at `/W4 /WX`.
 - Universal Apple Silicon M1–M6 Touch ID support via EL2 handoff flags
   (`MESA_J804_FLAG_SENSOR_R3`, `MESA_J804_FLAG_SPI_MODE2`,
@@ -67,6 +68,20 @@ The simulated-finger control surface is privileged and is refused by the SEP
 backend. It exists only to exercise WBDI match, retry, lockout, enrollment, and
 wake flows before hardware is available.
 
+### SoC sleep
+
+With the DWORD `SocSleep` set to 1 in the driver key, the driver takes part in
+the SoC sleep of Modern Standby. While the display is off and no enrolment is
+open, it puts a waiting match capture aside, switches the sensor off, waits
+until the enclave's mailbox stays empty, and gives its vote to the gate in
+`include/AppleSocSleepGate.h`. When the display comes on, or a request needs the
+enclave, it takes the vote back, calibrates the sensor again, and starts the
+capture that was put aside. Touch does not wake the machine meanwhile.
+
+It is off by default and has not run on hardware. Aura must be built with
+`WINDOWS_TOUCHID=1` to put the enclave to sleep. The device key value
+`AppleMesaBioSleepV1` counts what happened.
+
 ## Hardware gates
 
 - `dart-sep` must provide a verified mapping policy for every SEP/SBIO buffer.
@@ -88,6 +103,8 @@ wake flows before hardware is available.
   state.
 - `AppleMesaBioStub.c`: hardware-independent backend.
 - `AppleMesaBioSep.c`, `AppleMesaBioPlat.c`: SEP/SBIO and platform glue.
+- `AppleMesaBioSleepCore.c`, `.h`: portable decisions of the SoC sleep.
+- `AppleMesaBioSleep.c`: its gate, display state, and timers.
 - `AppleMesaBioWbdi.h`: pinned WBDI ABI.
 - `adapters/`: sensor, engine, and storage adapter sources.
 - `tests/`: portable behavior and SDK ABI checks.
