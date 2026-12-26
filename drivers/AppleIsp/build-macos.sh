@@ -159,13 +159,28 @@ DEF
         "/out:$out/isp-capture.exe" "$out/isp-capture.obj" "$out/kernel32.lib"
 fi
 
-sed 's/\$ARCH\$/arm64/g' "$driver/AppleIsp.inx" > "$out/AppleIsp.inf"
+# The camera plug-in is part of the package when its compiler is there.
+# AURORA_CAMERA_EFFECTS=0 leaves it out, 1 insists on it.
+effects=${AURORA_CAMERA_EFFECTS:-}
+if [[ -z $effects ]]; then
+    effects=0
+    command -v "${AURORA_LLVM_MINGW_BIN:+$AURORA_LLVM_MINGW_BIN/}aarch64-w64-mingw32-clang" >/dev/null && effects=1
+fi
+plugin=()
+if [[ $effects == 1 ]]; then
+    zsh "$driver/effects/build-macos.sh" "$out"
+    plugin=("$out/AuroraCameraMft.dll")
+    sed 's/ *;effects$//; s/\$ARCH\$/arm64/g' "$driver/AppleIsp.inx" > "$out/AppleIsp.inf"
+else
+    print "without the camera plug-in (noise filter, automatic framing)"
+    sed '/;effects$/d; s/\$ARCH\$/arm64/g' "$driver/AppleIsp.inx" > "$out/AppleIsp.inf"
+fi
 headers=$("$readobj" --file-headers --coff-imports "$out/AppleIsp.sys")
 [[ $headers == *IMAGE_FILE_MACHINE_ARM64* && $headers == *"Name: ks.sys"* ]] || {
     print -u2 "AppleIsp architecture or AVStream import is invalid"
     exit 3
 }
-shasum -a 256 "$out/AppleIsp.sys" "$out/AppleIsp.pdb" "$out/AppleIsp.inf" \
+shasum -a 256 "$out/AppleIsp.sys" "$out/AppleIsp.pdb" "$out/AppleIsp.inf" $plugin \
     > "$out/SHA256SUMS.txt"
 print "AppleIsp ARM64 package built at $out"
 cat "$out/SHA256SUMS.txt"

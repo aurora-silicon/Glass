@@ -44,6 +44,9 @@ static VOID AppleIspT8142Teardown(_Inout_ PNTASI_ISP_DEVICE Device);
 #define NTASI_ISP_T8142_SENSOR_IMX958     0x958u
 #define NTASI_ISP_T8142_CONFIG_INDEX      8u
 #define NTASI_ISP_T8142_MLVNR_CONFIG_INDEX 7u
+#define NTASI_ISP_T8142_DESK_CONFIG_INDEX 6u
+#define NTASI_ISP_T8142_FAST_CONFIG_INDEX 7u
+#define NTASI_ISP_T8142_FAST_MAX_RATE     0x3c08u /* 60.03 fps, in 1/256 */
 #define NTASI_ISP_T8142_BASE_INPUT_W      1520u
 #define NTASI_ISP_T8142_BASE_INPUT_H      1440u
 #define T8142_PEER_DOORBELL_PA            0x4a1668000ULL
@@ -239,7 +242,33 @@ static const T8142_MMIO_WIN g_T8142FwMmio[] = {
 /* H17 CISP opcodes */
 #define H17_CMD_SET_DSID_MULTI_BC  0x3206u
 #define H17_CMD_LOCAL_RAW_ENABLE   0x0125u
+#define H17_CMD_DESKVIEW_MODE_SET  0x0a50u
 #define H17_CMD_MASTER_SLAVE_SYNC  0x0138u
+#define H17_CMD_MAX_RATE_ALLOW     0x0167u
+#define H17_CMD_CAR_ENABLE         0x0164u
+#define H17_CMD_AE_BIAS_EXPOSURE   0x0204u
+#define H17_CMD_AE_GAIN_CAP        0x020cu
+#define H17_CMD_AE_INTEGRATION_TBL 0x0240u
+#define H17_CMD_AE_2WAY_SPEED      0x0243u
+#define H17_CMD_YCC_HISTOGRAM      0x0a38u
+#define H17_CMD_MBNR_CONFIG        0x0a3bu
+#define H17_CMD_RNF_STRENGTH       0x0a3du
+#define H17_CMD_LCE_STRENGTH       0x0a40u
+#define H17_CMD_HDRC_ENABLE        0x0a48u
+#define H17_CMD_CPP_MODE           0x0a4bu
+#define H17_CMD_LSC_STRENGTH       0x0a4cu
+#define H17_CMD_KNOB_MANUAL_ON     0x0a13u
+#define H17_CMD_KNOB_MANUAL_OFF    0x0a14u
+#define H17_CMD_SEMANTIC_VIDEO     0x0b17u
+#define H17_CMD_SEMANTIC_AWB       0x0b18u
+#define H17_CMD_HR_ENABLE          0x1005u
+#define H17_CMD_VHDR_ENABLE        0x1006u
+#define H17_CMD_VHDR_METADATA      0x1007u
+#define H17_CMD_SIFR_SKIP          0x1008u
+#define H17_CMD_LTM_MODE           0x2004u
+#define H17_CMD_LTM_GAMMA          0x200au
+#define H17_CMD_AWB_RGB_COLORSPACE 0x831du
+#define H17_CMD_AWB_STABILIZER     0x8327u
 #define H17_CMD_AE_FLICKER_FREQ    0x8212u
 #define H17_CMD_TNR_BAND0_MOD      0xc11cu
 #define H17_CMD_TNR_BAND0_THRESH   0xc11du
@@ -1045,6 +1074,8 @@ static NTSTATUS AppleIspT8142Bring(_Inout_ PNTASI_ISP_DEVICE Device)
 {
     NTSTATUS st;
 
+    Device->Direct.DeskViewUsed = FALSE;
+
     st = AppleIspDirectLoadAdtAndSnapshot(Device);
     if (!NT_SUCCESS(st))
         goto fail;
@@ -1080,6 +1111,102 @@ fail:
 
 /* ----------------------------------------------------- H17 IMX958 Capture Config */
 
+/*
+ * Picture settings of the H17 firmware, in the order they are sent: after the
+ * sensor configuration is chosen and before the crop.  Size is the whole
+ * message, Word[] what follows the channel number in it; the rest is zero.
+ * With Reply the firmware answers with a message of the same size.
+ */
+#define T8142_ALWAYS   0u
+#define T8142_MLVNR    1u   /* with the MLVNR networks */
+#define T8142_NOT_FAST 2u   /* not with the single exposure at 60 fps */
+
+typedef struct _T8142_PICTURE_SETTING {
+    USHORT Opcode;
+    USHORT Size;
+    BOOLEAN Reply;
+    UCHAR Only;
+    ULONG Word[6];
+} T8142_PICTURE_SETTING;
+
+#define T8142_NEUTRAL          0x80u
+#define T8142_NEUTRAL_BANDS    0x80808080u
+#define T8142_LSC_AUTO         0xbf800000u      /* -1.0f */
+
+static const T8142_PICTURE_SETTING g_T8142PictureSettings[] = {
+    { H17_CMD_AE_GAIN_CAP,        0x10u, TRUE,  T8142_ALWAYS, { 96u << 8 } },
+    { H17_CMD_LTM_GAMMA,          0x10u, TRUE,  T8142_ALWAYS, { 0u } },
+    { H17_CMD_LTM_MODE,           0x10u, TRUE,  T8142_ALWAYS, { 1u } },
+    { H17_CMD_HDRC_ENABLE,        0x10u, TRUE,  T8142_ALWAYS, { 0u } },
+    { H17_CMD_AWB_RGB_COLORSPACE, 0x10u, TRUE,  T8142_ALWAYS, { 0u } },   /* Rec.709 */
+    { H17_CMD_CAR_ENABLE,         0x10u, TRUE,  T8142_ALWAYS, { 1u } },
+    /* Noise reduction, sharpness and local contrast, all neutral. */
+    { H17_CMD_RNF_STRENGTH,       0x14u, TRUE,  T8142_ALWAYS, { 0u, T8142_NEUTRAL } },
+    { H17_CMD_KNOB_MANUAL_ON,     0x10u, TRUE,  T8142_ALWAYS, { 1u } },
+    { NTASI_ISP_CMD_CH_SHARPNESS_SET, 0x14u, FALSE, T8142_ALWAYS, { 0u, T8142_NEUTRAL } },
+    { H17_CMD_LCE_STRENGTH,       0x14u, TRUE,  T8142_ALWAYS, { 0u, T8142_NEUTRAL } },
+    { NTASI_ISP_CMD_CH_MBNR_ENABLE, 0x18u, FALSE, T8142_ALWAYS,
+      { 0u, NTASI_ISP_MBNR_MODE_ENABLE, 0u } },
+    /* Ten band weights, then five band enables. */
+    { H17_CMD_MBNR_CONFIG,        0x20u, TRUE,  T8142_ALWAYS,
+      { 0u, T8142_NEUTRAL_BANDS, T8142_NEUTRAL_BANDS, 0x01018080u, 0x00010101u } },
+    { H17_CMD_YCC_HISTOGRAM,      0x10u, TRUE,  T8142_ALWAYS, { 0u } },
+    { H17_CMD_SEMANTIC_VIDEO,     0x10u, FALSE, T8142_MLVNR, { 1u } },
+    { H17_CMD_SEMANTIC_AWB,       0x10u, FALSE, T8142_MLVNR, { 1u } },
+    { H17_CMD_CPP_MODE,           0x10u, TRUE,  T8142_ALWAYS, { 1u } },
+    { H17_CMD_LSC_STRENGTH,       0x10u, TRUE,  T8142_ALWAYS, { T8142_LSC_AUTO } },
+    { H17_CMD_SIFR_SKIP,          0x10u, TRUE,  T8142_NOT_FAST, { 1u } },
+    { H17_CMD_HR_ENABLE,          0x14u, TRUE,  T8142_NOT_FAST, { 0u, 1u } },
+    { H17_CMD_VHDR_METADATA,      0x10u, TRUE,  T8142_NOT_FAST, { 0u } },
+    { H17_CMD_VHDR_ENABLE,        0x10u, TRUE,  T8142_NOT_FAST, { 0u } },
+    { H17_CMD_AE_INTEGRATION_TBL, 0xd4u, TRUE,  T8142_ALWAYS, { 4u } },
+    { H17_CMD_KNOB_MANUAL_OFF,    0x10u, TRUE,  T8142_ALWAYS, { 0u } },
+    { NTASI_ISP_CMD_APPLE_CH_AE_FD_SCENE_METERING_CONFIG_SET, 0x24u, TRUE,
+      T8142_ALWAYS, { 0xb8u, 0x2000200u, 0x280800u, 0xe10028u, 0xa0399u, 0x3cc02ccu } },
+    { NTASI_ISP_CMD_APPLE_CH_AE_METERING_MODE_SET, 0x10u, FALSE, T8142_ALWAYS,
+      { NTASI_ISP_AE_METERING_MODE } },
+    { H17_CMD_AE_BIAS_EXPOSURE,   0x14u, TRUE,  T8142_ALWAYS, { 0x100u, 0u } },  /* 1.0 */
+    { NTASI_ISP_CMD_CH_AE_STABILITY_SET, 0x10u, FALSE, T8142_ALWAYS, { 16u } },
+    { NTASI_ISP_CMD_CH_AE_STABILITY_TO_STABLE_SET, 0x10u, FALSE, T8142_ALWAYS, { 8u } },
+    { H17_CMD_AE_2WAY_SPEED,      0x10u, TRUE,  T8142_ALWAYS, { (28u << 8) | 28u } },
+    { H17_CMD_AWB_STABILIZER,     0x10u, TRUE,  T8142_ALWAYS, { 1u } },
+};
+
+/*
+ * A command without an answer leaves the command channel out of step, so the
+ * stream does not start then, whichever setting it was.
+ */
+static NTSTATUS AppleIspT8142SendPictureSettings(_Inout_ PNTASI_ISP_DEVICE Device,
+                                                 _In_ BOOLEAN Mlvnr)
+{
+    PUCHAR blk = Device->CommandBlock;
+
+    for (ULONG i = 0u; i < RTL_NUMBER_OF(g_T8142PictureSettings); ++i) {
+        const T8142_PICTURE_SETTING *p = &g_T8142PictureSettings[i];
+        ULONG words = ((ULONG)p->Size - 0x0cu) / sizeof(ULONG);
+        NTSTATUS st;
+
+        if ((p->Only == T8142_MLVNR && !Mlvnr) ||
+            (p->Only == T8142_NOT_FAST && Device->FastRate))
+            continue;
+        if (p->Size > Device->Layout.cmd_space)
+            return STATUS_BUFFER_TOO_SMALL;
+
+        RtlZeroMemory(blk, p->Size);
+        AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(p->Opcode));
+        AppleIspPut32(blk + 0x08u, 0u);
+        for (ULONG w = 0u; w < words && w < RTL_NUMBER_OF(p->Word); ++w)
+            AppleIspPut32(blk + 0x0cu + w * sizeof(ULONG), p->Word[w]);
+
+        st = AppleIspDirectCommandSend(Device, p->Size, p->Reply ? p->Size : 0u);
+        if (!NT_SUCCESS(st)) {
+            NTASI_ISP_ERR("T8142 picture setting 0x%04x failed 0x%08lx", p->Opcode, st);
+            return st;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
                                        _In_ ULONG ModeIndex)
 {
@@ -1101,6 +1228,8 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
      * pool or hit CImageFlowH17.cpp hithOutputBuffer != 0.
      */
     if (Device->Direct.NeedColdRestart ||
+        /* Desk View mode stays set until the firmware starts again. */
+        (Device->Direct.DeskViewUsed && !Device->DeskView) ||
         Device->SharedSurfaceCount > 180u ||
         Device->Telemetry.CommandTimeouts > 0u) {
         st = AppleIspDirectColdRestart(Device);
@@ -1122,15 +1251,35 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
     /* Select IMX958 config 8 (1520x1440) or config 7 (MLVNR 3040x2880) crop. */
     ULONG cropX, cropY, cropW, cropH;
     ULONG cfgIndex = NTASI_ISP_T8142_CONFIG_INDEX;
-    BOOLEAN useMlvnr = AppleIspAneMlvnrUsable(Device);
-    if ((ULONGLONG)mode->output_width * 9ULL == (ULONGLONG)mode->output_height * 16ULL) {
+    BOOLEAN useMlvnr = !Device->DeskView && !Device->FastRate &&
+                       AppleIspAneMlvnrUsable(Device);
+    if (Device->DeskView) {
+        /* The lower 4:3 window of config 6 (3040x2880, two exposures). */
+        if (Device->Telemetry.SensorVersion != NTASI_ISP_T8142_SENSOR_IMX958 ||
+            Device->Telemetry.PresetCount <= NTASI_ISP_T8142_DESK_CONFIG_INDEX)
+            return STATUS_NOT_SUPPORTED;
+        cfgIndex = NTASI_ISP_T8142_DESK_CONFIG_INDEX;
+        cropX = 240u; cropY = 960u; cropW = 2560u; cropH = 1920u;
+    } else if (Device->FastRate) {
+        /* Config 7 (3040x2880) once per frame instead of twice, for 60 fps. */
+        if (Device->Telemetry.SensorVersion != NTASI_ISP_T8142_SENSOR_IMX958 ||
+            Device->Telemetry.PresetCount <= NTASI_ISP_T8142_FAST_CONFIG_INDEX)
+            return STATUS_NOT_SUPPORTED;
+        cfgIndex = NTASI_ISP_T8142_FAST_CONFIG_INDEX;
+        cropY = 684u; cropH = 1512u;
+        if ((ULONGLONG)mode->output_width * 9ULL == (ULONGLONG)mode->output_height * 16ULL) {
+            cropX = 176u; cropW = 2688u;
+        } else {
+            cropX = 512u; cropW = 2016u;
+        }
+    } else if ((ULONGLONG)mode->output_width * 9ULL == (ULONGLONG)mode->output_height * 16ULL) {
         /* 16:9 (1280x720, 1920x1080) -> preset0 / preset3 */
         cropX = 0u;  cropY = 292u; cropW = 1520u; cropH = 856u;
     } else {
         /* 4:3 (1920x1440, 1280x960, 640x480) -> preset1 */
         cropX = 40u; cropY = 180u; cropW = 1440u; cropH = 1080u;
     }
-    {
+    if (!Device->DeskView && !Device->FastRate) {
         uint32_t fx = cropX, fy = cropY, fw = cropW, fh = cropH;
         if (ntasi_isp_crop_fit_circle(NTASI_ISP_T8142_BASE_INPUT_W,
                                       NTASI_ISP_T8142_BASE_INPUT_H,
@@ -1219,7 +1368,8 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
     if (!NT_SUCCESS(st))
         return st;
 
-    /* 6. CAMERA_CONFIG_SELECT (config 7 with MLVNR, config 8 without) */
+    /* 6. CAMERA_CONFIG_SELECT (config 7 with MLVNR or 60 fps, 8 without, 6 for
+     * Desk View) */
     RtlZeroMemory(blk, 0x10u);
     AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(NTASI_ISP_CMD_CH_CAMERA_CONFIG_SELECT));
     AppleIspPut32(blk + 0x08u, 0u);
@@ -1241,6 +1391,11 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
     if (!NT_SUCCESS(st))
         return st;
 
+    st = AppleIspT8142SendPictureSettings(Device, AppleIspAneMlvnrUsable(Device) &&
+                                                      !Device->DeskView);
+    if (!NT_SUCCESS(st))
+        return st;
+
     /* 8. CH_CROP_SCL1_SET (x, y, width, height — NOT x+w, y+h!) */
     len = ntasi_isp_cmd_ch_crop_set(blk, spc, true, 0u, cropX, cropY, cropW, cropH);
     st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
@@ -1259,7 +1414,19 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
         return st;
 
     /* 10. H17 BEFORE PREVIEW_STREAM_SET: frame rates, 3 buffer pools, LOCAL_RAW_BUFFER_ENABLE */
-    len = ntasi_isp_cmd_ch_ae_frame_rate_max_set(blk, spc, 0u, NTASI_ISP_FRAME_RATE_DEN_MAX);
+    if (Device->FastRate) {
+        RtlZeroMemory(blk, 0x10u);
+        AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(H17_CMD_MAX_RATE_ALLOW));
+        AppleIspPut32(blk + 0x08u, 0u);
+        AppleIspPut32(blk + 0x0cu, NTASI_ISP_T8142_FAST_MAX_RATE);
+        st = AppleIspDirectCommandSend(Device, 0x10u, 0u);
+        if (!NT_SUCCESS(st))
+            return st;
+    }
+
+    len = ntasi_isp_cmd_ch_ae_frame_rate_max_set(
+        blk, spc, 0u, Device->FastRate ? NTASI_ISP_FAST_FPS * NTASI_ISP_FRAME_RATE_NUM
+                                       : NTASI_ISP_FRAME_RATE_DEN_MAX);
     st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
@@ -1311,34 +1478,13 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
     if (!NT_SUCCESS(st))
         return st;
 
-    /* 11. PREVIEW_STREAM_SET(1), CNR, MBNR, AE (skip AE_FD_SCENE_METERING on H17!) */
+    /* 11. PREVIEW_STREAM_SET(1), CNR.  MBNR and AE went with the picture settings. */
     len = ntasi_isp_cmd_ch_preview_stream_set(blk, spc, 0u, 1u);
     st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
 
     len = ntasi_isp_cmd_ch_cnr_start(blk, spc, 0u);
-    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
-    if (!NT_SUCCESS(st))
-        return st;
-
-    len = ntasi_isp_cmd_ch_mbnr_enable(blk, spc, 0u, 0u, NTASI_ISP_MBNR_MODE_ENABLE, 1u);
-    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
-    if (!NT_SUCCESS(st))
-        return st;
-
-    len = ntasi_isp_cmd_apple_ch_ae_metering_mode_set(blk, spc, 0u, NTASI_ISP_AE_METERING_MODE);
-    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
-    if (!NT_SUCCESS(st))
-        return st;
-
-    len = ntasi_isp_cmd_ch_ae_stability_set(blk, spc, 0u, NTASI_ISP_AE_STABILITY);
-    st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
-    if (!NT_SUCCESS(st))
-        return st;
-
-    len = ntasi_isp_cmd_ch_ae_stability_to_stable_set(blk, spc, 0u,
-                                                      NTASI_ISP_AE_STABILITY_TO_STABLE);
     st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
@@ -1353,6 +1499,7 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
     AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(NTASI_ISP_CMD_APPLE_CH_TEMPORAL_FILTER_START));
     AppleIspPut32(blk + 0x08u, 0u);
     AppleIspPut32(blk + 0x0cu, 1u);
+    AppleIspPut32(blk + 0x10u, 1u); /* high strength, with the next command */
     st = AppleIspDirectCommandSend(Device, 0x18u, 0u);
     if (!NT_SUCCESS(st))
         return st;
@@ -1360,7 +1507,7 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
     RtlZeroMemory(blk, 0x10u);
     AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(H17_CMD_TNR_HIGH_STRENGTH));
     AppleIspPut32(blk + 0x08u, 0u);
-    AppleIspPut32(blk + 0x0cu, 0u);
+    AppleIspPut32(blk + 0x0cu, 1u);
     st = AppleIspDirectCommandSend(Device, 0x10u, 0u);
     if (!NT_SUCCESS(st))
         return st;
@@ -1408,7 +1555,8 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
         st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
         if (!NT_SUCCESS(st))
             return st;
-        len = ntasi_isp_cmd_ch_sharpness_set(blk, spc, 0u, NTASI_ISP_MLVNR_SHARPNESS);
+        /* Sharper than neutral brings back the noise MLVNR just removed. */
+        len = ntasi_isp_cmd_ch_sharpness_set(blk, spc, 0u, NTASI_ISP_DEFAULT_SHARPNESS);
         st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
         if (!NT_SUCCESS(st))
             return st;
@@ -1425,6 +1573,19 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
     } else if (Device->Direct.AneFailed) {
         len = ntasi_isp_cmd_ch_sharpness_set(blk, spc, 0u, NTASI_ISP_DEFAULT_SHARPNESS);
         (VOID)AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
+    }
+
+    /* 15. Desk View mode.  This ISP has no tile GDC, so there is nothing else to
+     * set up for it; without the mode the stream is the plain window. */
+    if (Device->DeskView) {
+        Device->Direct.DeskViewUsed = TRUE;
+        RtlZeroMemory(blk, 0x10u);
+        AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(H17_CMD_DESKVIEW_MODE_SET));
+        AppleIspPut32(blk + 0x08u, 0u);
+        AppleIspPut32(blk + 0x0cu, 1u);
+        st = AppleIspDirectCommandSend(Device, 0x10u, 0u);
+        if (!NT_SUCCESS(st))
+            NTASI_ISP_ERR("T8142 Desk View mode refused 0x%08lx (continuing)", st);
     }
 
     Device->ActiveModeIndex = ModeIndex;
@@ -1551,6 +1712,9 @@ const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT8142 = {
     .CapMetaStride           = NTASI_ISP_T8142_CAPMETA_STRIDE,
     .HasCapMeta              = TRUE,
     .DeferFramesUntilStart   = TRUE,
+    .HasDeskView             = TRUE,
+    .HasFastRate             = TRUE,
+    .FwIdleMs                = 5000u,
     .PeerDoorbell            = T8142_PEER_DOORBELL_PA,
     .PeerDoorbellValue       = T8142_PEER_DOORBELL_VAL,
     .Detect                  = AppleIspT8142Detect,

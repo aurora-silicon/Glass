@@ -626,21 +626,33 @@ static VOID AppleIspServiceRoutine(_In_ PVOID Context)
 
     for (;;) {
         PVOID objects[2];
+        LARGE_INTEGER idle;
+        BOOLEAN idling;
         NTSTATUS wait;
 
         objects[0] = &device->ServiceExit;
         objects[1] = &device->ServiceWake;
 
+        /* A limit only while idle firmware waits to be powered off. */
+        idling = AppleIspDirectIdleTimeout(device, &idle);
         wait = KeWaitForMultipleObjects(2, objects, WaitAny, Executive,
-                                        KernelMode, FALSE, NULL, NULL);
+                                        KernelMode, FALSE,
+                                        idling ? &idle : NULL, NULL);
         if (wait == STATUS_WAIT_0)
             break;
+
+        /* Not only on a timeout: wakes that keep coming must not put it off. */
+        if (AppleIspDirectIdleTimeout(device, &idle) && idle.QuadPart == 0)
+            AppleIspDirectIdlePowerOff(device);
+        if (wait == STATUS_TIMEOUT)
+            continue;
 
         if (device->Backend != NULL &&
             InterlockedExchange(&device->Direct.BgRestartPending, 0) != 0) {
             (VOID)KeWaitForSingleObject(&device->RestartLock, Executive,
                                         KernelMode, FALSE, NULL);
             if (!device->Streaming && device->CapturePin == NULL &&
+                !device->Direct.IdleOff &&
                 (device->Direct.NeedColdRestart ||
                  device->SharedSurfaceCount > 100u ||
                  device->Telemetry.CommandTimeouts > 0u)) {
@@ -812,7 +824,11 @@ static FORCEINLINE UCHAR AppleIspClampByte(_In_ LONG Value)
     return (UCHAR)Value;
 }
 
-/* Pure-integer BT.601 NV12 -> top-down BGRA32 (MEDIASUBTYPE_RGB32) conversion. */
+/*
+ * Pure-integer NV12 -> top-down BGRA32 (MEDIASUBTYPE_RGB32) conversion.  Every
+ * backend asks the firmware for BT.709 limited range, so that is what this
+ * undoes: 1.1644 Y, 1.7927 Cr, -0.2132 Cb - 0.5329 Cr, 2.1124 Cb, times 256.
+ */
 static VOID AppleIspConvertNv12ToBgra32(_In_reads_bytes_(Stride * Height * 3 / 2) const UCHAR *SrcNv12,
                                         _Out_writes_bytes_(Width * Height * 4) UCHAR *DstBgra,
                                         _In_ ULONG Width,
@@ -831,9 +847,9 @@ static VOID AppleIspConvertNv12ToBgra32(_In_reads_bytes_(Stride * Height * 3 / 2
         for (x = 0; x + 1u < Width; x += 2u) {
             LONG d = (LONG)uvRow[x] - 128;
             LONG e = (LONG)uvRow[x + 1u] - 128;
-            LONG rAdd = 409 * e + 128;
-            LONG gAdd = -100 * d - 208 * e + 128;
-            LONG bAdd = 516 * d + 128;
+            LONG rAdd = 459 * e + 128;
+            LONG gAdd = -55 * d - 136 * e + 128;
+            LONG bAdd = 541 * d + 128;
 
             LONG c0 = 298 * ((LONG)yRow[x] - 16);
             dstRow[x * 4u + 0u] = AppleIspClampByte((c0 + bAdd) >> 8);
@@ -955,7 +971,8 @@ static NTASI_ISP_DELIVERY AppleIspDeliverOneFrame(_In_ PKSPIN Pin,
     }
 
     header->DataUsed = frameBytes;
-    header->Duration = (LONGLONG)NTASI_ISP_FRAME_INTERVAL_100NS;
+    header->Duration = Device->FastRate ? NTASI_ISP_FAST_INTERVAL_100NS
+                                        : NTASI_ISP_FRAME_INTERVAL_100NS;
     header->PresentationTime.Time = pts;
     header->PresentationTime.Numerator = 1;
     header->PresentationTime.Denominator = 1;
