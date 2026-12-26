@@ -32,40 +32,9 @@
 #define PO_CB_SYSTEM_STATE_LOCK       3
 #endif
 
-/* J804 (T8152) Aura EL2 Borealis media handoff + Gen3 DART TLBI HVC contract. */
-#define AVD_J804_MEDIA_CAPS_CALL      0x4A384D4544434150ULL /* "J8MEDCAP" */
-#define AVD_J804_MEDIA_CAPS_ACK       0x4A384D45444F4BULL   /* "J8MEDOK\0" */
-#define AVD_J804_MEDIA_CAP_AVD        (1ULL << 5)
-#define AVD_J804_HANDOFF_PA           0xF70040000ULL
-#define AVD_J804_HANDOFF_SIZE         0x4000u
-#define AVD_J804_HANDOFF_MAGIC        0x4456384Au /* "J8VD" */
+/* T8152 (M6) Gen3 DART TLBI HVC contract. */
 #define AVD_J804_TLBI_CALL            0x415644544C420001ULL /* "AVDTLB\0\1" */
 #define AVD_J804_TLBI_ACK             0x415644544C424F4BULL /* "AVDTLBOK" */
-
-#pragma pack(push, 1)
-typedef struct _AVD_J804_HANDOFF {
-    uint32_t Magic;
-    uint32_t Version;
-    uint32_t ChipId;
-    uint32_t Flags;
-    uint64_t PsdPa;
-    uint64_t DartPa;
-    uint32_t DartSize;
-    uint32_t Reserved0;
-    uint64_t CtrlPa;
-    uint32_t CtrlSize;
-    uint32_t Reserved1;
-    uint64_t WrapCtrlPa;
-    uint32_t WrapCtrlSize;
-    uint32_t Reserved2;
-    uint64_t PioDmaPa;
-    uint32_t PioDmaSize;
-    uint32_t Reserved3;
-    uint64_t DmaBase;
-    uint64_t DmaSize;
-    uint64_t TlbiHvcCall;
-} AVD_J804_HANDOFF;
-#pragma pack(pop)
 
 typedef struct _AVD_SOC_PROFILE {
     uint32_t SocId;
@@ -220,8 +189,6 @@ static const AVD_SOC_PROFILE g_AvdProfileT8152Template = {
     .Quirks = APPLE_AVD_QUIRK_HEVC_V5_HEADER | APPLE_AVD_QUIRK_H264_MV_128 |
               APPLE_AVD_QUIRK_NO_RECOVERY_RESET | APPLE_AVD_QUIRK_DIRECT_HOST,
 };
-
-static AVD_SOC_PROFILE g_AvdProfileT8152Runtime;
 
 #define AVD_DART_SID_COUNT_USED       3u /* SIDs 0, 1, 2 */
 
@@ -501,20 +468,6 @@ AvdDelayUs(_In_ uint32_t Us)
 
 /* --------------------------------------------------------- SoC Detection */
 
-static BOOLEAN
-AvdQueryJ804MediaCap(VOID)
-{
-#if defined(_M_ARM64) && defined(__clang__)
-    register ULONGLONG x0 __asm__("x0") = AVD_J804_MEDIA_CAPS_CALL;
-    register ULONGLONG x1 __asm__("x1") = 0ULL;
-    __asm__ __volatile__("hvc #0" : "+r"(x0), "+r"(x1) : : "x2", "x3", "memory");
-    return (x0 == AVD_J804_MEDIA_CAPS_ACK && (x1 & AVD_J804_MEDIA_CAP_AVD) != 0ULL)
-               ? TRUE : FALSE;
-#else
-    return FALSE;
-#endif
-}
-
 static void
 AvdInvokeGen3TlbiHvc(_In_ const AVD_DEVICE_STATE *Dev, _In_ uint32_t Sid)
 {
@@ -531,70 +484,22 @@ AvdInvokeGen3TlbiHvc(_In_ const AVD_DEVICE_STATE *Dev, _In_ uint32_t Sid)
 #endif
 }
 
-static BOOLEAN
-AvdReadJ804Handoff(_Out_ AVD_J804_HANDOFF *Out)
-{
-    RtlZeroMemory(Out, sizeof(*Out));
-    PHYSICAL_ADDRESS pa;
-    pa.QuadPart = (LONGLONG)AVD_J804_HANDOFF_PA;
-    PVOID va = MmMapIoSpaceEx(pa, AVD_J804_HANDOFF_SIZE, PAGE_READONLY);
-    if (!va)
-        return FALSE;
-    RtlCopyMemory(Out, va, sizeof(*Out));
-    MmUnmapIoSpace(va, AVD_J804_HANDOFF_SIZE);
-    return (Out->Magic == AVD_J804_HANDOFF_MAGIC && Out->Version >= 1u &&
-            Out->ChipId == 0x8152u &&
-            Out->DartPa != 0ULL && Out->DartSize >= 0xC000u &&
-            Out->CtrlPa != 0ULL && Out->CtrlSize >= 0x10000u &&
-            Out->WrapCtrlPa != 0ULL && Out->WrapCtrlSize >= 0x4000u &&
-            Out->PioDmaPa != 0ULL && Out->PioDmaSize >= 0x4000u &&
-            Out->PsdPa != 0ULL)
-               ? TRUE : FALSE;
-}
-
 static const AVD_SOC_PROFILE *
 AvdSelectProfileFromAdt(_Inout_ AVD_DEVICE_STATE *Dev)
 {
     /*
-     * Check J804 (T8152) Aura EL2 media capability HVC FIRST: J804 does not
-     * map the EL2 ADT alias at APPLE_ADT_AURA_EL2_PA (0x5300000000).
-     */
-    if (AvdQueryJ804MediaCap()) {
-        AVD_J804_HANDOFF ho;
-        if (AvdReadJ804Handoff(&ho)) {
-            g_AvdProfileT8152Runtime = g_AvdProfileT8152Template;
-            g_AvdProfileT8152Runtime.PmgrBase = ho.PsdPa & ~0x3FFFULL;
-            g_AvdProfileT8152Runtime.PmgrSize = 0x4000u;
-            g_AvdProfileT8152Runtime.PsdOffset = (uint32_t)(ho.PsdPa & 0x3FFFULL);
-            g_AvdProfileT8152Runtime.DartBase = ho.DartPa;
-            g_AvdProfileT8152Runtime.DartSize = ho.DartSize;
-            g_AvdProfileT8152Runtime.CtrlBase = ho.CtrlPa;
-            g_AvdProfileT8152Runtime.CtrlSize = ho.CtrlSize;
-            g_AvdProfileT8152Runtime.WrapCtrlBase = ho.WrapCtrlPa;
-            g_AvdProfileT8152Runtime.WrapCtrlSize = ho.WrapCtrlSize;
-            g_AvdProfileT8152Runtime.PioDmaBase = ho.PioDmaPa;
-            g_AvdProfileT8152Runtime.PioDmaSize = ho.PioDmaSize;
-            if (ho.DmaBase != 0ULL && ho.DmaSize > 0x200000ULL) {
-                uint64_t avail = ho.DmaSize - 0x100000ULL;
-                g_AvdProfileT8152Runtime.IovaBase = ho.DmaBase + 0x100000ULL;
-                g_AvdProfileT8152Runtime.IovaSize =
-                    (avail < AVD_IOVA_SIZE) ? (avail & ~(uint64_t)(AVD_DART_PAGE_SIZE - 1u))
-                                            : AVD_IOVA_SIZE;
-            }
-            Dev->TlbiHvcCall = ho.TlbiHvcCall;
-            return &g_AvdProfileT8152Runtime;
-        }
-        return NULL;
-    }
-
-    /*
-     * On T6031/T8142, Aura EL2 maps the live unfiltered ADT at
-     * APPLE_ADT_AURA_EL2_PA with Stage-2 Normal WB. Map with MmCached
-     * (never MmNonCached, which is Device-nGnRnE and faults on unaligned accesses).
+     * Aura EL2 maps the live unfiltered ADT at AppleAdtAuraEl2PaFromMmfr0()
+     * with Stage-2 Normal WB across T6030/T6031/T8142/T8152. Map with
+     * PAGE_READONLY (cached) so unaligned reads never fault.
      */
     PHYSICAL_ADDRESS pa;
-    pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
-    const uint8_t *adt = (const uint8_t *)MmMapIoSpace(pa, APPLE_ADT_PROBE_BYTES, MmCached);
+#if defined(_M_ARM64)
+    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0((uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0)));
+#else
+    uint64_t adtPa = APPLE_ADT_AURA_EL2_PA_42BIT;
+#endif
+    pa.QuadPart = (LONGLONG)adtPa;
+    const uint8_t *adt = (const uint8_t *)MmMapIoSpaceEx(pa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
     if (!adt)
         return NULL;
 
@@ -607,6 +512,10 @@ AvdSelectProfileFromAdt(_Inout_ AVD_DEVICE_STATE *Dev)
         return &g_AvdProfileT6031;
     if (chipId == 0x8142u)
         return &g_AvdProfileT8142;
+    if (chipId == 0x8152u) {
+        Dev->TlbiHvcCall = AVD_J804_TLBI_CALL;
+        return &g_AvdProfileT8152Template;
+    }
     return NULL;
 }
 

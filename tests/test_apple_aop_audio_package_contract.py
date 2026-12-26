@@ -172,5 +172,36 @@ class ProbeOnlyIsShipped(unittest.TestCase):
         self.assertIn("does not ship BootPolicy", text)
 
 
+class SpeakerProtectionIsUnified(unittest.TestCase):
+    """Speakers must ship muted by default with speakerguardd v2 required across
+    every AppleAopAudio INF install section (never bypassing on T8152/J804)."""
+
+    def test_all_service_addreg_sections_ship_muted_with_speakerguard_required(self):
+        text = INX.read_text(encoding="utf-8")
+        sections = {}
+        current = None
+        for raw in text.splitlines():
+            line = raw.split(";", 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                current = line[1:-1]
+                sections.setdefault(current, [])
+            elif current is not None:
+                sections[current].append(line)
+
+        for section in ("AppleAopAudio_Service_AddReg", "AppleAopAudio_J813_Service_AddReg"):
+            with self.subTest(section=section):
+                entries = sections.get(section, [])
+                self.assertIn(
+                    "HKR, Parameters, SpeakerAudible, %REG_DWORD_NOCLOBBER%, 0",
+                    entries,
+                )
+                self.assertIn(
+                    "HKR, Parameters, SpeakerguardRequired, %REG_DWORD%, 1",
+                    entries,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

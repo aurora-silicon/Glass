@@ -128,6 +128,10 @@ const char *AppleBcmBtManifestRoleName(uint8_t Role);
  *
  * The Ex form additionally reports WHICH check failed. Reject may be NULL.
  */
+int AppleBcmBtParseManifestForPciEx(const char *Json, size_t Length,
+                                    const char *ExpectedPci,
+                                    APPLE_BCM_BT_MANIFEST *Manifest,
+                                    APPLE_BCM_BT_MANIFEST_REJECT *Reject);
 int AppleBcmBtParseManifestEx(const char *Json, size_t Length,
                               APPLE_BCM_BT_MANIFEST *Manifest,
                               APPLE_BCM_BT_MANIFEST_REJECT *Reject);

@@ -1689,6 +1689,27 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(
             goto fail;
     }
 
+    /* Phase 3 pre-check (AGX3 UMA): if this transaction needs more fresh sparse
+     * shadow slabs than are currently available/retirable in the UMA pool and
+     * AgxwBuildPagingBuffer allows an unlocked prewarm retry, abort before
+     * leasing any slab so BuildPagingBuffer can allocate multi-slab contiguous
+     * chunks OUTSIDE Adapter->DeviceLock. */
+    if (AgxwUsesAgx3Backend(Adapter) && allocation->Plan.sparse_shadow != 0u) {
+        ULONG needed_slabs = 0u;
+
+        for (index = 0u; index < GroupCount; index++) {
+            PAGXW_LEAF_TRANSACTION_PAGE plan = &transaction->Page[index];
+
+            if (plan->Action == AGXW_LEAF_TRANSACTION_REPLACE && !plan->WasBound)
+                needed_slabs++;
+        }
+        if (needed_slabs != 0u &&
+            AgxwG17RenderRequestUmaPrewarmLocked(Adapter, needed_slabs)) {
+            status = STATUS_RETRY;
+            goto fail;
+        }
+    }
+
     /* Phase 3: prepare every representational fallback.  These objects remain
      * transaction-private until commit; a failure releases all of them and
      * cannot publish a prefix of the update. */
@@ -2669,6 +2690,15 @@ NTSTATUS AgxwFlushShadowCopyInQueueLocked(PAGXW_ADAPTER Adapter)
     (VOID)InterlockedIncrement64(&Adapter->ShadowCopyInFlushes);
     (VOID)InterlockedExchangeAdd64(&Adapter->ShadowCopyInQueuedPages,
                                    (LONG64)count);
+    if (cache == MmCached) {
+        (VOID)InterlockedIncrement64(&Adapter->ShadowCopyWbFlushes);
+        (VOID)InterlockedExchangeAdd64(&Adapter->ShadowCopyWbPages,
+                                       (LONG64)count);
+    } else {
+        (VOID)InterlockedIncrement64(&Adapter->ShadowCopyWcFlushes);
+        (VOID)InterlockedExchangeAdd64(&Adapter->ShadowCopyWcPages,
+                                       (LONG64)count);
+    }
 
     can_batch =
         count >= 2u &&
@@ -2737,36 +2767,43 @@ NTSTATUS AgxwFlushShadowCopyInQueueLocked(PAGXW_ADAPTER Adapter)
                 __dmb(_ARM64_BARRIER_ISH);
             else
                 __dsb(_ARM64_BARRIER_SY);
-            if (cache != MmCached && count >= 12u &&
-                Adapter->ShadowCopyWorkers != NULL &&
-                Adapter->ShadowCopyWorkers->HelperCount != 0u) {
-                PAGXW_SHADOW_COPY_WORKERS w = Adapter->ShadowCopyWorkers;
-                ULONG active = w->HelperCount;
-                if (active + 1u > count / 2u)
-                    active = (count / 2u) > 1u ? (count / 2u - 1u) : 1u;
-                ULONG total_threads = active + 1u;
-                ULONG base_chunk = count / total_threads;
-                ULONG rem = count % total_threads;
-                ULONG cursor = base_chunk + (rem > 0u ? 1u : 0u);
-                ULONG caller_end = cursor;
+            {
+                ULONG parallel_min = (cache != MmCached) ? 12u : 24u;
+                ULONG pages_per_thread = (cache != MmCached) ? 2u : 4u;
+                if (count >= parallel_min &&
+                    Adapter->ShadowCopyWorkers != NULL &&
+                    Adapter->ShadowCopyWorkers->HelperCount != 0u) {
+                    PAGXW_SHADOW_COPY_WORKERS w = Adapter->ShadowCopyWorkers;
+                    ULONG active = w->HelperCount;
+                    ULONG max_threads = count / pages_per_thread;
+                    if (max_threads < 2u)
+                        max_threads = 2u;
+                    if (active + 1u > max_threads)
+                        active = max_threads - 1u;
+                    ULONG total_threads = active + 1u;
+                    ULONG base_chunk = count / total_threads;
+                    ULONG rem = count % total_threads;
+                    ULONG cursor = base_chunk + (rem > 0u ? 1u : 0u);
+                    ULONG caller_end = cursor;
 
-                w->SourceMapping = (const UCHAR *)source_mapping;
-                w->Items = items;
-                (VOID)InterlockedExchange(&w->Remaining, (LONG)active);
-                for (ULONG h = 0u; h < active; h++) {
-                    ULONG len = base_chunk + ((h + 1u) < rem ? 1u : 0u);
-                    w->SliceStart[h] = cursor;
-                    cursor += len;
-                    w->SliceEnd[h] = cursor;
-                    (VOID)KeSetEvent(&w->WakeEvents[h], IO_NO_INCREMENT, FALSE);
+                    w->SourceMapping = (const UCHAR *)source_mapping;
+                    w->Items = items;
+                    (VOID)InterlockedExchange(&w->Remaining, (LONG)active);
+                    for (ULONG h = 0u; h < active; h++) {
+                        ULONG len = base_chunk + ((h + 1u) < rem ? 1u : 0u);
+                        w->SliceStart[h] = cursor;
+                        cursor += len;
+                        w->SliceEnd[h] = cursor;
+                        (VOID)KeSetEvent(&w->WakeEvents[h], IO_NO_INCREMENT, FALSE);
+                    }
+                    AgxwShadowCopySlice((const UCHAR *)source_mapping, items,
+                                        0u, caller_end);
+                    (VOID)KeWaitForSingleObject(&w->DoneEvent, Executive,
+                                                KernelMode, FALSE, NULL);
+                } else {
+                    AgxwShadowCopySlice((const UCHAR *)source_mapping, items,
+                                        0u, count);
                 }
-                AgxwShadowCopySlice((const UCHAR *)source_mapping, items,
-                                    0u, caller_end);
-                (VOID)KeWaitForSingleObject(&w->DoneEvent, Executive,
-                                            KernelMode, FALSE, NULL);
-            } else {
-                AgxwShadowCopySlice((const UCHAR *)source_mapping, items,
-                                    0u, count);
             }
             __dsb(_ARM64_BARRIER_SY);
 #else
@@ -3869,6 +3906,9 @@ NTSTATUS AgxwFlushDirectWbCleanBatchLocked(
         return STATUS_SUCCESS;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_DEVICE_STATE;
+
+    (VOID)InterlockedIncrement64(&Adapter->DirectWbCleanCalls);
+    (VOID)InterlockedExchangeAdd64(&Adapter->DirectWbCleanPages, (LONG64)Count);
 
     if (Adapter->AllocationSourceAliasBatchScratch != NULL &&
         Adapter->AllocationSourceAliasBatchMdl != NULL &&

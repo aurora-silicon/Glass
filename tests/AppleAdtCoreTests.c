@@ -146,14 +146,130 @@ static void verify_magsafe_hpm5_discovery(void)
     puts("ADT MagSafe 3 hpm5 discovery: 4/4 cases passed");
 }
 
+static void put_u64_le(uint8_t *dst, uint64_t value)
+{
+    for (unsigned int i = 0; i < 8; ++i)
+        dst[i] = (uint8_t)(value >> (i * 8));
+}
+
+static void verify_t8152_ane_mmio_discovery(void)
+{
+    struct tree t = {0};
+    uint8_t ranges[24];
+    uint8_t ane_regs[48];
+    uint8_t pmgr_reg[16];
+    uint8_t pmgr_child_reg[16];
+
+    /* /arm-io/ranges: bus 0x0 -> parent 0x300000000, size 0x200000000 */
+    put_u64_le(ranges + 0, 0x0ULL);
+    put_u64_le(ranges + 8, 0x300000000ULL);
+    put_u64_le(ranges + 16, 0x200000000ULL);
+
+    /* /arm-io/ane reg[0]=engine (+0x118000000 -> 0x418000000), reg[1]=unused,
+     * reg[2]=postoffice (+0x16020000 -> 0x316020000, size 0x20000). */
+    put_u64_le(ane_regs + 0, 0x118000000ULL);
+    put_u64_le(ane_regs + 8, 0x01970000ULL);
+    put_u64_le(ane_regs + 16, 0x119600000ULL);
+    put_u64_le(ane_regs + 24, 0x00074000ULL);
+    put_u64_le(ane_regs + 32, 0x016020000ULL);
+    put_u64_le(ane_regs + 40, 0x00020000ULL);
+
+    /* /arm-io/pmgr (pmgr2,t8152): reg[0]=+0x03A10000 -> 0x303A10000 */
+    put_u64_le(pmgr_reg + 0, 0x003A10000ULL);
+    put_u64_le(pmgr_reg + 8, 0x00010000ULL);
+
+    /* /arm-io/pmgr-child: reg[0]=+0x00700000 -> 0x300700000, size 0x10000 */
+    put_u64_le(pmgr_child_reg + 0, 0x000700000ULL);
+    put_u64_le(pmgr_child_reg + 8, 0x00010000ULL);
+
+    node(&t, 1, 2);
+    prop(&t, "name", "device-tree", sizeof("device-tree"));
+    chosen_node(&t, 0x8152u);
+    node(&t, 3, 3);
+    prop(&t, "name", "arm-io", sizeof("arm-io"));
+    prop(&t, "compatible", "arm-io,t8152", sizeof("arm-io,t8152"));
+    prop(&t, "ranges", ranges, sizeof(ranges));
+
+    node(&t, 5, 0);
+    prop(&t, "name", "ane", sizeof("ane"));
+    prop(&t, "reg", ane_regs, sizeof(ane_regs));
+    prop_u32(&t, "msgbox-mailbox-num", 12u);
+    prop_u32(&t, "msgbox-using-postoffice", 1u);
+    prop_u32(&t, "msgbox-using-alias", 1u);
+
+    node(&t, 3, 0);
+    prop(&t, "name", "pmgr", sizeof("pmgr"));
+    prop(&t, "compatible", "pmgr2,t8152\0pmgr2,arch", sizeof("pmgr2,t8152\0pmgr2,arch"));
+    prop(&t, "reg", pmgr_reg, sizeof(pmgr_reg));
+
+    node(&t, 2, 0);
+    prop(&t, "name", "pmgr-child", sizeof("pmgr-child"));
+    prop(&t, "reg", pmgr_child_reg, sizeof(pmgr_child_reg));
+
+    APPLE_ADT_ANE_MMIO_RESOURCES res = {0};
+    assert(AppleAdtQueryAneMmioResources(t.bytes, t.length, &res) == 1);
+    assert((res.ValidMask & APPLE_ADT_ANE_RES_ENGINE) != 0u);
+    assert(res.EnginePa == 0x418000000ULL && res.EngineSize == 0x01970000ULL);
+    assert((res.ValidMask & APPLE_ADT_ANE_RES_POSTMBOX) != 0u);
+    assert(res.PostOfficeMboxPa == 0x316020C00ULL);
+    assert((res.ValidMask & APPLE_ADT_ANE_RES_PSD) != 0u);
+    assert(res.PsdPa == 0x303A10000ULL);
+    assert((res.ValidMask & APPLE_ADT_ANE_RES_PMGR0) != 0u);
+    assert(res.Pmgr0Pa == 0x300700000ULL);
+    assert((res.ValidMask & APPLE_ADT_ANE_RES_PMGR_SUB) != 0u);
+    assert(res.PmgrSubPa == 0x30070C000ULL);
+
+    /* Shifted non-J804 T8152 ADT (non-alias bank, mailbox 15, shifted ranges). */
+    struct tree t2 = {0};
+    put_u64_le(ranges + 8, 0x310000000ULL);
+    node(&t2, 1, 2);
+    prop(&t2, "name", "device-tree", sizeof("device-tree"));
+    chosen_node(&t2, 0x8152u);
+    node(&t2, 3, 3);
+    prop(&t2, "name", "arm-io", sizeof("arm-io"));
+    prop(&t2, "compatible", "arm-io,t8152", sizeof("arm-io,t8152"));
+    prop(&t2, "ranges", ranges, sizeof(ranges));
+
+    node(&t2, 5, 0);
+    prop(&t2, "name", "ane", sizeof("ane"));
+    prop(&t2, "reg", ane_regs, sizeof(ane_regs));
+    prop_u32(&t2, "msgbox-mailbox-num", 15u);
+    prop_u32(&t2, "msgbox-using-postoffice", 1u);
+    prop_u32(&t2, "msgbox-using-alias", 0u);
+
+    node(&t2, 3, 0);
+    prop(&t2, "name", "pmgr", sizeof("pmgr"));
+    prop(&t2, "compatible", "pmgr2,arch", sizeof("pmgr2,arch"));
+    prop(&t2, "reg", pmgr_reg, sizeof(pmgr_reg));
+
+    node(&t2, 2, 0);
+    prop(&t2, "name", "pmgr-child", sizeof("pmgr-child"));
+    prop(&t2, "reg", pmgr_child_reg, sizeof(pmgr_child_reg));
+
+    memset(&res, 0, sizeof(res));
+    assert(AppleAdtQueryAneMmioResources(t2.bytes, t2.length, &res) == 1);
+    assert(res.EnginePa == 0x428000000ULL);
+    assert(res.PostOfficeMboxPa == 0x326030F00ULL);
+    assert(res.PsdPa == 0x313A10000ULL);
+    assert(res.Pmgr0Pa == 0x310700000ULL);
+    assert(res.PmgrSubPa == 0x31070C000ULL);
+    puts("ADT T8152 ANE MMIO discovery: 2/2 cases passed");
+}
+
 int main(void)
 {
     static const char list[] = "other\0arm-io,t8112";
     static const char both[] = "arm-io,t8112\0arm-io,t8142";
+    static const char t8152[] = "arm-io,t8152";
+    static const char t6051[] = "arm-io,t6051";
+    static const char t6051_extra[] = "arm-io,t6051-extra";
     static const char longer[] = "arm-io,t8112-extra";
     static const char unknown[] = "arm-io,unknown";
     assert(detect("arm-io", "compatible", list, sizeof(list), 0, 0, 0) == 0x8112);
     assert(detect("arm-io", "compatible", both, sizeof(both), 0, 0, 0) == 0x8142);
+    assert(detect("arm-io", "compatible", t8152, sizeof(t8152), 0, 0, 0) == 0x8152);
+    assert(detect("arm-io", "compatible", t6051, sizeof(t6051), 0, 0, 0) == 0x6051);
+    assert(detect("arm-io", "compatible", t6051_extra, sizeof(t6051_extra), 0, 0, 0) == 0);
     assert(detect("arm-io", "compatible", list, sizeof(list), 0x8103, 1, 0) == 0x8103);
     assert(detect("arm-io", "compatible", list, sizeof(list), 0x8103, 0, 0) == 0x8103);
     assert(detect("arm-io", "compatible", list, sizeof(list), 1, 0, 0) == 0x8112);
@@ -162,17 +278,20 @@ int main(void)
     assert(detect("arm-io", "compatible", longer, sizeof(longer), 0, 0, 0) == 0);
     assert(detect("arm-io", "name-extra", list, sizeof(list), 0, 0, 0) == 0);
     assert(detect("other", "compatible", list, sizeof(list), 0, 0, 0) == 0);
-    puts("ADT chip detection: 10/10 cases passed");
+    puts("ADT chip detection: 13/13 cases passed");
 
     /* The whole tree has to fit in the window a driver maps, or the walk fails at its end. J815: 0x7c290. */
     assert(AppleAdtMapBytesForChip(0x8142u) >= 0x7c290u);
     verify_magsafe_hpm5_discovery();
+    verify_t8152_ane_mmio_discovery();
     assert(AppleAdtMapBytesForChip(0x8103u) == APPLE_ADT_MAP_BYTES_M1);
     assert(AppleAdtMapBytesForChip(0x8132u) == APPLE_ADT_MAP_BYTES_LARGE);
     assert(AppleAdtMapBytesForChip(0x6040u) == APPLE_ADT_MAP_BYTES_LARGE);
     assert(AppleAdtMapBytesForChip(0x6041u) == APPLE_ADT_MAP_BYTES_LARGE);
     assert(AppleAdtMapBytesForChip(0x8142u) == APPLE_ADT_MAP_BYTES_LARGE);
     assert(AppleAdtMapBytesForChip(0x8142u) > 0x7C290u);
+    assert(AppleAdtMapBytesForChip(0x8152u) == APPLE_ADT_MAP_BYTES_LARGE);
     assert(AppleAdtMapBytesForChip(0x6050u) == APPLE_ADT_MAP_BYTES_T6050);
-    puts("ADT map size selection: 7/7 cases passed");
+    assert(AppleAdtMapBytesForChip(0x6051u) == APPLE_ADT_MAP_BYTES_T6050);
+    puts("ADT map size selection: 9/9 cases passed");
 }

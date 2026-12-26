@@ -365,9 +365,10 @@ AneDdiStartDevice(
     RtlCopyMemory(&a->DxgkInterface, DxgkInterface, copySz);
 
     /* Query device info to check if ACPI/PnP provided a hardware interrupt resource
-     * and capture the primary ANE engine MMIO base for SoC profile selection. */
+     * and capture all _CRS memory windows (engine + optional post-office/PMGR). */
     a->HasInterrupt = FALSE;
-    uint64_t enginePhys = 0ULL;
+    ANE_HW_MEM_WINDOW memWindows[8];
+    uint32_t memCount = 0u;
     if (a->DxgkInterface.DxgkCbGetDeviceInformation) {
         RtlZeroMemory(&a->DeviceInfo, sizeof(a->DeviceInfo));
         if (NT_SUCCESS(a->DxgkInterface.DxgkCbGetDeviceInformation(
@@ -381,16 +382,19 @@ AneDdiStartDevice(
                     if (desc->Type == CmResourceTypeInterrupt) {
                         a->HasInterrupt = TRUE;
                     } else if (desc->Type == CmResourceTypeMemory &&
-                               enginePhys == 0ULL &&
-                               desc->u.Memory.Length >= 0x1000000u) {
-                        enginePhys = (uint64_t)desc->u.Memory.Start.QuadPart;
+                               desc->u.Memory.Start.QuadPart > 0 &&
+                               desc->u.Memory.Length > 0u &&
+                               memCount < RTL_NUMBER_OF(memWindows)) {
+                        memWindows[memCount].Base = (uint64_t)desc->u.Memory.Start.QuadPart;
+                        memWindows[memCount].Length = desc->u.Memory.Length;
+                        memCount++;
                     }
                 }
             }
         }
     }
-    if (enginePhys != 0ULL && a->Hw) {
-        AneHwConfigureFromResources(a->Hw, enginePhys);
+    if (memCount > 0u && a->Hw) {
+        AneHwConfigureFromResourcesEx(a->Hw, memWindows, memCount);
     }
 
     /* MCDM ComputeOnly adapter: 0 video sources, 0 display children */
@@ -983,8 +987,8 @@ AneDdiQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
         }
         DXGK_GPUVERSION *ver = (DXGK_GPUVERSION *)pQueryAdapterInfo->pOutputData;
         RtlZeroMemory(ver, pQueryAdapterInfo->OutputDataSize);
-        const WCHAR *bios = L"Apple H17 RTKit";
-        const WCHAR *arch = L"Apple M5 ANE (T8142 H17)";
+        const WCHAR *bios = L"Apple ANE RTKit";
+        const WCHAR *arch = L"Apple Neural Engine";
         AneHwGetVersionStrings(a->Hw, &bios, &arch);
         SIZE_T biosBytes = (wcslen(bios) + 1u) * sizeof(WCHAR);
         SIZE_T archBytes = (wcslen(arch) + 1u) * sizeof(WCHAR);
