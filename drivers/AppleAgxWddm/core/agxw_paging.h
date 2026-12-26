@@ -518,24 +518,6 @@ uint32_t agxw_aperture_replay_differs(const struct agxw_aperture_identity *entry
 int agxw_aperture_history_blocks(const struct agxw_aperture_entry *e, uint64_t first_page,
                                  uint64_t pages);
 
-/*
- * ARM64 16 KiB granule contiguous-TLB hint (PTE_CONT, bit 52): 128 consecutive
- * 16 KiB L3 entries (2 MiB) sharing a 2 MiB-aligned contiguous physical run and
- * identical protection attributes coalesce into a single 2 MiB TLB entry on AGX
- * UAT (matching drm/asahi). Break-Before-Make requires stripping PTE_CONT from
- * all 128 entries (followed by TLBI) before any subrange is unmapped or altered.
- */
-#define AGXW_UAT_PTE_CONT (UINT64_C(1) << 52)
-#define AGXW_UAT_CONT_2M_ENTRIES 128u
-#define AGXW_UAT_CONT_2M_BYTES (UINT64_C(2) * 1024u * 1024u)
-
-int agxw_uat_leaf_has_cont_2m(const uint64_t *hw, uint32_t start, uint32_t count);
-uint32_t agxw_uat_leaf_split_cont_2m(uint64_t *hw, uint64_t *canonical,
-                                     uint32_t start, uint32_t count);
-uint32_t agxw_uat_leaf_promote_cont_2m(uint64_t *hw, uint64_t *canonical,
-                                       uint32_t start, uint32_t count,
-                                       uint32_t skip_first, uint32_t skip_count);
-
 #if defined(__cplusplus)
 }
 #endif

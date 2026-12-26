@@ -4531,8 +4531,6 @@ typedef struct _AGXW_ADAPTER {
      * tail; all earlier crash-forensics offsets remain frozen). */
     volatile LONG ResetEngineCount;
     volatile LONG ResetEngineSuccessCount;
-    volatile LONG64 PagingContig2mPromotions;
-    volatile LONG64 PagingContig2mSplits;
     volatile LONG DisplayLastSwapDuration;
     volatile LONG64 DisplayNonZeroDurationCount;
     BOOLEAN RuntimePmEnabled;
