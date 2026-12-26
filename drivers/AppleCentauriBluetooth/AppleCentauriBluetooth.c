@@ -358,7 +358,8 @@ static VOID BtServiceAllReads(BT_DEVICE *B) {
 static BOOLEAN BtPump(BT_DEVICE *b) {
     ULONG i;
     BOOLEAN ready, active, recover = FALSE;
-    if (InterlockedCompareExchange(&b->Stopping, 0, 0)) return FALSE;
+    if (InterlockedCompareExchange(&b->Stopping, 0, 0) ||
+        InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0)) return FALSE;
     WdfWaitLockAcquire(b->Bus.Lock, NULL);
     if (b->Ready && NT_SUCCESS(BtReceive(b))) {
         for (i = 0; i < 3; ++i) {
@@ -388,6 +389,7 @@ static BOOLEAN BtPump(BT_DEVICE *b) {
     }
     BtServiceAllReads(b);
     if (active && !InterlockedCompareExchange(&b->Stopping, 0, 0) &&
+        !InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0) &&
         InterlockedCompareExchange(&b->DisplayOff, 0, 0) == 0)
         WdfTimerStart(b->FastTimer, WDF_REL_TIMEOUT_IN_MS(1));
     return TRUE;
@@ -397,11 +399,15 @@ VOID BtWorkItem(WDFWORKITEM WorkItem) {
     (VOID)BtPump(b);
 }
 VOID BtFastTimer(WDFTIMER Timer) {
-    (VOID)BtPump(BtGet(WdfTimerGetParentObject(Timer)));
+    BT_DEVICE *b = BtGet(WdfTimerGetParentObject(Timer));
+    if (InterlockedCompareExchange(&b->DisplayOff, 0, 0) ||
+        InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0)) return;
+    (VOID)BtPump(b);
 }
 VOID BtTimer(WDFTIMER Timer) {
     BT_DEVICE *b = BtGet(WdfTimerGetParentObject(Timer));
-    if (BtPump(b) && !InterlockedCompareExchange(&b->Stopping, 0, 0)) {
+    if (BtPump(b) && !InterlockedCompareExchange(&b->Stopping, 0, 0) &&
+        !InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0)) {
         ULONG pollMs = (InterlockedCompareExchange(&b->DisplayOff, 0, 0) != 0)
                            ? BT_DISPLAY_OFF_POLL_MS
                            : 2u;
@@ -429,7 +435,8 @@ static NTSTATUS BtDisplayStateCallback(
         return STATUS_SUCCESS;
     off = (*(const ULONG *)Value == 0u) ? 1 : 0;
     prev = InterlockedExchange(&b->DisplayOff, off);
-    if (InterlockedCompareExchange(&b->Stopping, 0, 0) != 0)
+    if (InterlockedCompareExchange(&b->Stopping, 0, 0) != 0 ||
+        InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0) != 0)
         return STATUS_SUCCESS;
     if (off != 0) {
         WdfTimerStop(b->FastTimer, FALSE);
@@ -439,6 +446,29 @@ static NTSTATUS BtDisplayStateCallback(
         WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(2));
     }
     return STATUS_SUCCESS;
+}
+static BOOLEAN BtStandbyQuiet(PVOID Context, BOOLEAN Enter) {
+    BT_DEVICE *b = (BT_DEVICE *)Context;
+    ULONG i;
+    if (!b) return TRUE;
+    if (Enter) {
+        InterlockedExchange(&b->Bus.StandbyQuiet, 1);
+        for (i = 0; i < 2; ++i) {
+            if (b->Timer) WdfTimerStop(b->Timer, TRUE);
+            if (b->FastTimer) WdfTimerStop(b->FastTimer, TRUE);
+            if (b->ServiceWork) WdfWorkItemFlush(b->ServiceWork);
+        }
+        if (b->Bus.Lock) {
+            WdfWaitLockAcquire(b->Bus.Lock, NULL);
+            WdfWaitLockRelease(b->Bus.Lock);
+        }
+        return TRUE;
+    }
+    InterlockedExchange(&b->Bus.StandbyQuiet, 0);
+    if (!InterlockedCompareExchange(&b->Stopping, 0, 0) && b->Ready && !b->Bus.Faulted)
+        WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(
+            InterlockedCompareExchange(&b->DisplayOff, 0, 0) != 0 ? BT_DISPLAY_OFF_POLL_MS : 2u));
+    return TRUE;
 }
 /* Stopping is set first, so a callback still running restarts nothing once it
  * has seen it; the second pass catches one that had just passed the check. */
@@ -502,7 +532,8 @@ VOID BtIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength,
             status = STATUS_NOT_SUPPORTED; break;
         }
         WdfWaitLockAcquire(b->Bus.Lock, NULL);
-        if (!b->Ready || !b->Negotiated || b->Stopping) status = STATUS_DEVICE_NOT_READY;
+        if (!b->Ready || !b->Negotiated || b->Stopping ||
+            InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0)) status = STATUS_DEVICE_NOT_READY;
         else if (hci->Type == HciPacketCommand && CenGet16(hci->Data) == 0x0c03) {
             if (b->Initialized) {
                 status = BtResetController(b);
@@ -545,7 +576,8 @@ VOID BtIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength,
         else if (*(UCHAR *)input == HciPacketAclData) type = 1;
         else { status = STATUS_NOT_SUPPORTED; break; }
         WdfWaitLockAcquire(b->Bus.Lock, NULL);
-        if (!b->Ready || !b->Negotiated || b->Stopping) status = STATUS_DEVICE_NOT_READY;
+        if (!b->Ready || !b->Negotiated || b->Stopping ||
+            InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0)) status = STATUS_DEVICE_NOT_READY;
         else {
             status = WdfRequestForwardToIoQueue(Request, b->Reads[type]);
         }
@@ -605,6 +637,9 @@ NTSTATUS BtPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated) 
     status = CenReadAddress(Device, &addressName, b->Address);
     if (!NT_SUCCESS(status)) return status; /* Stable identity required for bonds. */
     status = CenPrepare(&b->Bus, Device, Translated, CEN_BETA);
+    if (NT_SUCCESS(status)) {
+        CenRegisterStandby(&b->Bus, BtStandbyQuiet, b);
+    }
     if (NT_SUCCESS(status) && b->DisplayStateHandle == NULL) {
         if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
                 WdfDeviceWdmGetDeviceObject(Device),
@@ -623,7 +658,7 @@ NTSTATUS BtEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
         BOOLEAN alive;
         b->WarmSuspended = FALSE;
         WdfWaitLockAcquire(b->Bus.Lock, NULL);
-        alive = b->Ready && !b->Bus.Faulted && CenHealthy(&b->Bus);
+        alive = b->Ready && !b->Bus.Faulted && !InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0) && CenHealthy(&b->Bus);
         WdfWaitLockRelease(b->Bus.Lock);
         if (alive) {
             if (b->IoQueue) WdfIoQueueStart(b->IoQueue);
@@ -663,7 +698,7 @@ NTSTATUS BtExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
     if (Target == WdfPowerDeviceD3 &&
         WdfDeviceGetSystemPowerAction(Device) != PowerActionHibernate &&
         WdfDeviceGetSystemPowerAction(Device) != PowerActionShutdownOff &&
-        b->Ready && !b->Bus.Faulted) {
+        b->Ready && !b->Bus.Faulted && !InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0)) {
         /* Warm S0ix: timers/queue paused cleanly while N1 stays live. */
         b->WarmSuspended = TRUE;
         return STATUS_SUCCESS;
@@ -679,6 +714,7 @@ NTSTATUS BtRelease(WDFDEVICE Device, WDFCMRESLIST Resources) {
     BT_DEVICE *b = BtGet(Device);
     ULONG i;
     UNREFERENCED_PARAMETER(Resources);
+    CenRegisterStandby(&b->Bus, NULL, NULL);
     if (b->DisplayStateHandle != NULL) {
         PoUnregisterPowerSettingCallback(b->DisplayStateHandle);
         b->DisplayStateHandle = NULL;

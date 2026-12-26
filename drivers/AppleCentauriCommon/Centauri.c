@@ -47,12 +47,14 @@ NTSTATUS CenFaultAt(CEN_DEVICE *C, NTSTATUS Status, ULONG Site) {
     return Status;
 }
 static ULONG CenRead(CEN_DEVICE *C, ULONG Offset) {
+    if (InterlockedCompareExchange(&C->StandbyQuiet, 0, 0)) return MAXULONG;
     if (!C->Bar || Offset > C->BarLength || C->BarLength - Offset < 4) {
         CenFault(C, STATUS_DEVICE_CONFIGURATION_ERROR); return MAXULONG;
     }
     return READ_REGISTER_ULONG((PULONG)(C->Bar + Offset));
 }
 ULONG CenRaw(CEN_DEVICE *C, ULONG Offset) {
+    if (InterlockedCompareExchange(&C->StandbyQuiet, 0, 0)) return CEN_DIAGNOSTIC_UNAVAILABLE;
     /* Fault telemetry must not retry an MMIO access after failure/quiescence. */
     if (C->Faulted) return CEN_DIAGNOSTIC_UNAVAILABLE;
     /* The first fault saw exec all-ones: the link is lost, issue no more MMIO. */
@@ -68,6 +70,7 @@ USHORT CenRawIndex(CEN_DEVICE *C, ULONG Array, USHORT Ring) {
     return *(volatile USHORT *)(C->Context.Va + C->Index[Array] + Ring * 2);
 }
 VOID CenDoorbell(CEN_DEVICE *C, ULONG Offset, ULONG Value) {
+    if (InterlockedCompareExchange(&C->StandbyQuiet, 0, 0)) return;
     if (!C->Bar || C->Faulted || Offset > C->BarLength || C->BarLength - Offset < 4) {
         CenFault(C, STATUS_DEVICE_CONFIGURATION_ERROR); return;
     }
@@ -77,7 +80,7 @@ VOID CenDoorbell(CEN_DEVICE *C, ULONG Offset, ULONG Value) {
 BOOLEAN CenHealthy(CEN_DEVICE *C) {
     ULONG exec, ipc = 2;
     BOOLEAN ipcSampled = FALSE;
-    if (C->Faulted || !C->Lease) return FALSE;
+    if (InterlockedCompareExchange(&C->StandbyQuiet, 0, 0) || C->Faulted || !C->Lease) return FALSE;
     /* Linux reads Alpha ipc_status only during the handshake; afterwards
      * every Alpha path checks exec_stage alone (centauri_wifi.c). Keep the
      * values that failed: 3 is the firmware abort stage, all-ones is a lost
@@ -348,6 +351,11 @@ VOID CenRequestRecovery(CEN_DEVICE *C, ULONG Reason, BOOLEAN CaptureCrash) {
     PAGED_CODE();
     if (C->Lease && CEN_PLATFORM_HAS_RECOVERY(&C->Platform))
         C->Platform.RequestRecovery(C->Lease, Reason, CaptureCrash);
+}
+VOID CenRegisterStandby(CEN_DEVICE *C, BOOLEAN (*Quiet)(PVOID Context, BOOLEAN Enter), PVOID Context) {
+    PAGED_CODE();
+    if (C->Lease && CEN_PLATFORM_HAS_STANDBY(&C->Platform))
+        C->Platform.RegisterStandby(C->Lease, Quiet, Context);
 }
 NTSTATUS CenRelease(CEN_DEVICE *C) {
     NTSTATUS status = CenStop(C);

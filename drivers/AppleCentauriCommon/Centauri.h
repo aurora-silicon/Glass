@@ -59,11 +59,17 @@ typedef struct _CEN_PLATFORM_INTERFACE {
     /* Appended; present only when Header.Size covers it. The loaded image's own
      * "Rev a.b.c" as a << 16 | b << 8 | c (0 = not found). */
     ULONG FirmwareRevision;
+    /* Appended; present only when Header.Size covers it (CEN_PLATFORM_HAS_STANDBY).
+     * Registers a PASSIVE_LEVEL standby-quiet callback so the bus can stop radio
+     * timers/workers and clamp the N1 for Modern Standby SoC deep sleep. */
+    VOID (*RegisterStandby)(PVOID Lease, BOOLEAN (*Quiet)(PVOID Context, BOOLEAN Enter), PVOID Context);
 } CEN_PLATFORM_INTERFACE;
 #define CEN_PLATFORM_FIRMWARE_REVISION(I) \
     ((I)->Header.Size >= RTL_SIZEOF_THROUGH_FIELD(CEN_PLATFORM_INTERFACE, FirmwareRevision) ? (I)->FirmwareRevision : 0u)
 #define CEN_PLATFORM_HAS_RECOVERY(I) \
     ((I)->Header.Size >= RTL_SIZEOF_THROUGH_FIELD(CEN_PLATFORM_INTERFACE, RequestRecovery) && (I)->RequestRecovery)
+#define CEN_PLATFORM_HAS_STANDBY(I) \
+    ((I)->Header.Size >= RTL_SIZEOF_THROUGH_FIELD(CEN_PLATFORM_INTERFACE, RegisterStandby) && (I)->RegisterStandby)
 #define CEN_RECOVERY_FAULT 1u /* session fault seen by the consumer's poll */
 #define CEN_RECOVERY_START 2u /* D0 entry failed with a session fault */
 #define CEN_RECOVERY_TEST  3u /* admin-armed one-shot test fault */
@@ -88,6 +94,7 @@ typedef struct _CEN_DEVICE {
     ULONG ExecRegister, IpcRegister, ContextRegister, ControlRegister;
     ULONG Doorbell;
     BOOLEAN InterfaceHeld, Published, Faulted, Running;
+    volatile LONG StandbyQuiet;
     NTSTATUS LastError;
     /* Diagnostics only: last CenPrepare/CenPrepareWindow check entered (0 after
      * success) and the identity read (vendor | device << 16). */
@@ -128,6 +135,7 @@ NTSTATUS CenRelease(CEN_DEVICE *C);
 /* Ask the platform owner to recover the N1 (see RequestRecovery); a no-op
  * without a lease or on an owner that does not provide it. PASSIVE_LEVEL. */
 VOID CenRequestRecovery(CEN_DEVICE *C, ULONG Reason, BOOLEAN CaptureCrash);
+VOID CenRegisterStandby(CEN_DEVICE *C, BOOLEAN (*Quiet)(PVOID Context, BOOLEAN Enter), PVOID Context);
 /* CenFault keeps the FIRST fault's site (file id << 16 | line), status and ms
  * time (AppleCentauriWifiFaultV1); later faults do not overwrite LastError. */
 NTSTATUS CenFaultAt(CEN_DEVICE *C, NTSTATUS Status, ULONG Site);
