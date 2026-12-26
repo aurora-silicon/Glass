@@ -626,21 +626,33 @@ static VOID AppleIspServiceRoutine(_In_ PVOID Context)
 
     for (;;) {
         PVOID objects[2];
+        LARGE_INTEGER idle;
+        BOOLEAN idling;
         NTSTATUS wait;
 
         objects[0] = &device->ServiceExit;
         objects[1] = &device->ServiceWake;
 
+        /* A limit only while idle firmware waits to be powered off. */
+        idling = AppleIspDirectIdleTimeout(device, &idle);
         wait = KeWaitForMultipleObjects(2, objects, WaitAny, Executive,
-                                        KernelMode, FALSE, NULL, NULL);
+                                        KernelMode, FALSE,
+                                        idling ? &idle : NULL, NULL);
         if (wait == STATUS_WAIT_0)
             break;
+
+        /* Not only on a timeout: wakes that keep coming must not put it off. */
+        if (AppleIspDirectIdleTimeout(device, &idle) && idle.QuadPart == 0)
+            AppleIspDirectIdlePowerOff(device);
+        if (wait == STATUS_TIMEOUT)
+            continue;
 
         if (device->Backend != NULL &&
             InterlockedExchange(&device->Direct.BgRestartPending, 0) != 0) {
             (VOID)KeWaitForSingleObject(&device->RestartLock, Executive,
                                         KernelMode, FALSE, NULL);
             if (!device->Streaming && device->CapturePin == NULL &&
+                !device->Direct.IdleOff &&
                 (device->Direct.NeedColdRestart ||
                  device->SharedSurfaceCount > 100u ||
                  device->Telemetry.CommandTimeouts > 0u)) {
