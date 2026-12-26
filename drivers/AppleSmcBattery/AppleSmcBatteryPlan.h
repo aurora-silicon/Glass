@@ -80,6 +80,25 @@ uint32_t ntasi_smc_battery_poll_interval_ms(
     const struct ntasi_smc_battery_report *report, bool publishable);
 
 /*
+ * The cadence with the display off.  A SoC sleep in Modern Standby needs every
+ * coprocessor quiet, and each pass brings the SMC up again.
+ *
+ * Ways this goes wrong:
+ *   - as fast as with the display on: the SMC and, through its record, the
+ *     disk are up every few seconds, and the SoC never sleeps;
+ *   - too slow near empty: Windows hears of the critical level too late to
+ *     hibernate.  At or below NTASI_SMC_BATTERY_LOW_PERCENT, and while there
+ *     is no battery to publish, it stays at the idle rate;
+ *   - slower than the staleness limit below: the battery would vanish between
+ *     two good passes, so the limit follows the interval in use.
+ * The display coming on polls at once, whatever the interval was.
+ */
+#define NTASI_SMC_BATTERY_POLL_DARK_MS    300000u
+
+uint32_t ntasi_smc_battery_dark_interval_ms(
+    const struct ntasi_smc_battery_report *report, bool publishable);
+
+/*
  * True when `next` differs from `previous` in a way Windows must be told
  * about (BatteryClassStatusNotify).  Rate and voltage jitter on their own are
  * deliberately not a notification: they move on every single poll, and waking
@@ -108,13 +127,17 @@ bool ntasi_smc_battery_status_changed(
  * "plugged in" are exactly the fabricated readings this driver refuses to
  * invent from scratch, arrived at the other way round.
  *
- * Three idle intervals.  The cadence is at most NTASI_SMC_BATTERY_POLL_IDLE_MS
- * (30 s), so this tolerates two consecutive lost passes and refuses on the
- * third; anything tighter would fire on a single slow SMC round trip, and
- * anything looser leaves a stale battery on screen for longer than a user
- * takes to notice.
+ * Three idle intervals.  With the display on the cadence is at most
+ * NTASI_SMC_BATTERY_POLL_IDLE_MS (30 s), so this tolerates two consecutive lost
+ * passes and refuses on the third; anything tighter would fire on a single slow
+ * SMC round trip, and anything looser leaves a stale battery on screen for
+ * longer than a user takes to notice.
  */
 #define NTASI_SMC_BATTERY_STALE_LIMIT_MS (3u * NTASI_SMC_BATTERY_POLL_IDLE_MS)
+
+/* The limit while passes come every `interval_ms`: three of them, and never
+ * less than the above. */
+uint32_t ntasi_smc_battery_stale_limit_ms(uint32_t interval_ms);
 
 /*
  * True when a report last refreshed at `last_good_ms` is too old to present at

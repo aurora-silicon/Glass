@@ -64,7 +64,10 @@ Provider = %ProviderName%
 ; 0.5.2.0: battery IOCTLs reach battc as raw IRPs (WDM preprocess), never as
 ;          WDFREQUESTs battc completes behind KMDF: query-remove (driver
 ;          update) hung forever on J815 and held the PnP engine.
-DriverVer = 12/07/2026,0.5.2.0
+; 0.5.3.0: the pause with the display off (30 s, already in the source of
+;          0.5.2.0 but in no build with that stamp) is five minutes above 20 %
+;          charge, without the registry record, so that the SoC can sleep.
+DriverVer = 12/25/2026,0.5.4.0
 CatalogFile = AppleSmcBattery.cat
 PnpLockdown = 1
 

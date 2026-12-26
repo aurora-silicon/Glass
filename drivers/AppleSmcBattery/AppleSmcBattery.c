@@ -217,7 +217,8 @@ AppleSmcBatteryRefreshTelemetry(
     record->notify_power_state = Context->Notify.PowerState;
     record->notify_low_capacity_mwh = Context->Notify.LowCapacity;
     record->notify_high_capacity_mwh = Context->Notify.HighCapacity;
-    record->stale_limit_ms = NTASI_SMC_BATTERY_STALE_LIMIT_MS;
+    record->stale_limit_ms =
+        ntasi_smc_battery_stale_limit_ms(Context->PollIntervalMs);
 
     /*
      * The success marker is written once and never cleared: its ABSENCE is
@@ -737,7 +738,7 @@ AppleSmcBatteryReportIsLive(
     if (!ntasi_smc_battery_report_is_stale(
             Context->Trace.LastGoodPollInterruptTime / 10000ull,
             AppleSmcBatteryMonotonicMs(),
-            NTASI_SMC_BATTERY_STALE_LIMIT_MS))
+            ntasi_smc_battery_stale_limit_ms(Context->PollIntervalMs)))
         return TRUE;
 
     /*
@@ -1024,6 +1025,7 @@ AppleSmcBatteryPollThread(
     for (;;) {
         struct ntasi_smc_battery_report snapshot;
         BOOLEAN publishable;
+        BOOLEAN dark;
         ULONG intervalMs;
 
         /*
@@ -1069,19 +1071,24 @@ AppleSmcBatteryPollThread(
          * bounded by the poll interval itself (3 s while unpublishable, up to
          * 30 s once a battery is present), i.e. by the same budget as the SMC
          * traffic, so this cannot become a hot registry writer.
+         *
+         * Not with the display off: the write brings the disk up, and in
+         * Modern Standby no SoC sleep follows for seconds.  The pass that the
+         * display's return asks for publishes.
          */
-        AppleSmcBatteryPublishTelemetry(context);
+        dark = InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0;
+        if (!dark)
+            AppleSmcBatteryPublishTelemetry(context);
 
         ExAcquireFastMutex(&context->Lock);
         snapshot = context->Report;
         publishable = context->Publishable;
+        intervalMs = dark ? ntasi_smc_battery_dark_interval_ms(
+                                &snapshot, publishable != FALSE)
+                          : ntasi_smc_battery_poll_interval_ms(
+                                &snapshot, publishable != FALSE);
+        context->PollIntervalMs = intervalMs;
         ExReleaseFastMutex(&context->Lock);
-
-        intervalMs = ntasi_smc_battery_poll_interval_ms(
-            &snapshot, publishable != FALSE);
-        if (InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0 &&
-            intervalMs < 30000u)
-            intervalMs = 30000u;
 
         /* Relative timeout, 100 ns units. */
         timeout.QuadPart = -((LONGLONG)intervalMs * 10000);
