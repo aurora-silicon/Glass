@@ -52,7 +52,17 @@ binding, and re-reports it once; an already bound child is never changed.
   bootstrap.
 - Portable cores cover stream reassembly, HID extraction, trackpad geometry,
   contact translation, and bounded request ownership.
+- `AppleMtpSleepCore.c`, `.h`: the MTP's side of a SoC sleep (AP idle notice,
+  HOST_STATE, and the way back), in the order Linux uses on T8142.
 - `tests/`: protocol, parser, HID, PTP, and source-contract tests.
+
+On DockChannel machines, a driver-key DWORD `SocSleep=1` lets the driver tell
+the MTP that the host sleeps, for the SoC sleep gate
+(`include/AppleSocSleepGate.h`). This happens only when the display is off, every
+other role is down, and there was no input for 5 seconds. A key or a touch, or
+30 seconds without a SoC sleep, brings the MTP back. The value is off by default
+and has not been tried on hardware yet. Counters are published as
+`AppleMtpSleepV1` on the device key.
 
 ## Build and test
 

@@ -72,7 +72,7 @@ typedef struct _AVD_CAPS_OUT {
     uint32_t Ready;              /* 1 when HW + FW booted cleanly */
     uint32_t LastError;          /* last NTSTATUS or FW error */
     uint32_t LastDartError;      /* last DART error register snapshot */
-    uint32_t Reserved0;
+    uint32_t IdleOffs;           /* times the idle decoder was powered off (0 from older drivers) */
     uint64_t LastDartFaultAddr;  /* last DART faulting IOVA */
     uint64_t FramesDecoded;      /* total successful submissions */
     uint64_t FrameErrors;        /* total failed/timed-out submissions */

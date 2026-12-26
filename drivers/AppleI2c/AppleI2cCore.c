@@ -77,3 +77,20 @@ bool ntasi_i2c_status_xfer_busy(uint32_t status)
 {
     return (status & NTASI_I2C_SMSTA_XFER_BUSY) != 0;
 }
+
+bool ntasi_i2c_ctl_after_power(uint32_t *kept, uint32_t found, uint32_t *write)
+{
+    uint32_t setup = found & ~NTASI_I2C_CTL_CLEAR_FIFOS; /* K4 */
+
+    if (kept == NULL || write == NULL || found == 0xFFFFFFFFu)
+        return false; /* K3, K6 */
+    if (*kept == 0u) {
+        if ((setup & NTASI_I2C_CTL_DIVIDER_MASK) != 0u)
+            *kept = setup; /* K2 */
+        return false;
+    }
+    if (setup == *kept)
+        return false; /* K5 */
+    *write = *kept | NTASI_I2C_CTL_CLEAR_FIFOS; /* K1 */
+    return true;
+}

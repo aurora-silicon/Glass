@@ -122,6 +122,7 @@ extern "C" {
  * agxw_adapter_identity.features so UMD/Mesa can negotiate EL1 direct-WB cache
  * cleaning and sandboxed AppContainer/UWP/WinUI3 processes (which cannot open
  * HKLM service or display-class keys) read KMD policy over QueryAdapterInfo. */
+#define AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC (UINT64_C(1) << 57)
 #define AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN (UINT64_C(1) << 58)
 #define AGXW_IDENTITY_FEAT_D3D11_TEST    (UINT64_C(1) << 59)
 #define AGXW_IDENTITY_FEAT_D3D11_PRESENT (UINT64_C(1) << 60)
@@ -3813,11 +3814,21 @@ _Static_assert(sizeof(struct agxw_sync) == 16, "sizeof agxw_sync");
 /* Negotiated v6 only: every possible primary write in this one hardware
  * command is covered by its write vector. Not a claim about private scratch. */
 #define AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE 0x00000010u
-/* Negotiated v6 only: UMD overflowed the bounded read_ranges vector for
- * AGXW_ALLOC_EXPLICIT_CPU_SYNC command-memory allocations in this submit; KMD
- * must include explicit-sync allocations in its pre-submit CpuAuthShadow walk
- * for this submission. */
+/* Negotiated v6 only: legacy all-inclusive shadow sweep. UMD overflowed
+ * read_ranges; KMD sweeps explicit-sync, WB, and WC non-primary CPU-visible
+ * shadow slabs before this submission. */
 #define AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS  0x00000020u
+/* Negotiated v6 only (requires AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC):
+ * granular shadow-sweep flags so a WC-only overflow never forces redundant WB
+ * or explicit-sync shadow copies, and vice versa. */
+#define AGXW_SUBMIT_SYNC_WC_SHADOWS            0x00000040u
+#define AGXW_SUBMIT_SYNC_WB_SHADOWS            0x00000080u
+#define AGXW_SUBMIT_SYNC_EXPLICIT_ONLY         0x00000100u
+#define AGXW_SUBMIT_V6_SYNC_FLAGS_MASK         \
+    (AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS |   \
+     AGXW_SUBMIT_SYNC_WC_SHADOWS |             \
+     AGXW_SUBMIT_SYNC_WB_SHADOWS |             \
+     AGXW_SUBMIT_SYNC_EXPLICIT_ONLY)
 #define AGXW_SUBMIT_FLAGS_ALL \
     (AGXW_SUBMIT_WRITE_SET_COMPLETE | AGXW_SUBMIT_READ_SET_COMPLETE | \
      AGXW_SUBMIT_CLEAN_SET_COMPLETE)

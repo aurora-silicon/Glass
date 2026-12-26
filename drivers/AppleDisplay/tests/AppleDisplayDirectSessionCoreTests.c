@@ -5889,6 +5889,161 @@ static void run_scaled_external_scanout(void)
     CHECK(asi_direct_external_reconfigure(&ext, token, 256u, 192u, 1024u) == 0);
 }
 
+/* Failure model S1: on a firmware whose S2R tags are not known (27.3) the
+ * suspend sends nothing and powers nothing down; the session keeps running. */
+static void run_s2r_firmware_gate(void)
+{
+    static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 0};
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
+    struct asi_dcp_h17g_client idle;
+    unsigned words;
+
+    start_for_5d(&sc);
+    serve(100000);
+    CHECK(session.started && session.s2r_state == ASI_DIRECT_S2R_RUNNING);
+    CHECK(asi_dcp_h17g_client_s2r_capable(&session.client));
+    session.ops.s2r_power_down = op_s2r_down;
+    session.ops.s2r_power_up = op_s2r_up;
+    s2r_downs = s2r_ups = 0;
+
+    session.client.proto_v27_2 = 1;
+    session.client.proto_v27_3 = 1;
+    CHECK(!asi_dcp_h17g_client_s2r_capable(&session.client));
+    words = sim.word_count;
+    CHECK(asi_direct_session_s2r_suspend(&session) == ASI_DIRECT_SESSION_OK);
+    CHECK(session.s2r_skipped == 1u && session.s2r_suspends == 0u);
+    CHECK(session.s2r_state == ASI_DIRECT_S2R_RUNNING);
+    CHECK(sim.word_count == words && s2r_downs == 0u && s2r_ups == 0u);
+    /* Nothing to resume: the panel-on path finds RUNNING. */
+    CHECK(asi_direct_session_s2r_resume(&session) == ASI_DIRECT_SESSION_OK);
+    CHECK(sim.word_count == words && s2r_ups == 0u);
+
+    /* Internal owner panel-off on non-S2R-capable firmware (27.3) must fall
+     * back to a blank swap even when S2R callbacks are registered, rather than
+     * skipping both S2R and blank and leaving the panel lit. Keep proto_v27_2
+     * clear so the 26.x simulator's D590 swap-complete layout matches. */
+    session.client.proto_v27_2 = 0;
+    CHECK(!asi_dcp_h17g_client_s2r_capable(&session.client));
+    memset(&gate, 0, sizeof(gate));
+    gate.arm = ASI_DIRECT_GATE_ARM_G;
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) ==
+          ASI_DIRECT_SESSION_OK);
+    CHECK(owner.panel_on);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 0) ==
+          ASI_DIRECT_SESSION_OK);
+    CHECK(!owner.panel_on && owner.blanks == 1u && sim.swaps_started == 1u &&
+          sim.blank_checked && gate.sleep.blank.completed &&
+          s2r_downs == 0u && session.s2r_state == ASI_DIRECT_S2R_RUNNING);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 1) ==
+          ASI_DIRECT_SESSION_OK);
+    CHECK(owner.panel_on && owner.restores == 1u && sim.swaps_started == 2u &&
+          sim.restore_checked && gate.sleep.restore.completed &&
+          s2r_ups == 0u);
+
+    session.client.proto_v27_3 = 0;
+    CHECK(asi_dcp_h17g_client_s2r_capable(&session.client));
+    session.client.proto_v27_2 = 0;
+    CHECK(asi_dcp_h17g_client_s2r_capable(&session.client));
+    memset(&idle, 0, sizeof(idle));
+    CHECK(!asi_dcp_h17g_client_s2r_capable(&idle));
+    CHECK(!asi_dcp_h17g_client_s2r_capable(NULL));
+    session.ops.s2r_power_down = NULL;
+    session.ops.s2r_power_up = NULL;
+}
+
+/* Failure model S3-S5: the display DARTs read back after the power-off. */
+static void run_s2r_dart_check(void)
+{
+    const uint32_t dcp = (UINT32_C(1) << 23) | (UINT32_C(1) << 24);
+    const uint32_t disp = (UINT32_C(1) << 0) | (UINT32_C(1) << 16);
+    struct asi_direct_s2r_dart_regs before, now;
+    uint32_t sid = 99, stray = 99;
+
+    memset(&before, 0, sizeof(before));
+    before.protect = 0x1u;
+    before.protect_lock = 0x1u;
+    before.enabled = dcp;
+    before.tcr[23] = 0x81u;               /* translate, remap */
+    before.ttbr[23] = 0x00a40001u;        /* valid */
+    before.tcr[24] = 0x0u;                /* off, no table */
+    before.ttbr[24] = 0x00000000u;
+    before.tcr[7] = 0x1u;                 /* not watched */
+    now = before;
+
+    CHECK(asi_direct_s2r_dart_check(&before, &now, dcp, &sid, &stray) ==
+          ASI_DIRECT_S2R_DART_SAME);
+    CHECK(sid == 0u && stray == 0u);
+    CHECK(asi_direct_s2r_dart_check(&before, &now, 0u, NULL, NULL) ==
+          ASI_DIRECT_S2R_DART_ARGUMENT);
+    CHECK(asi_direct_s2r_dart_check(&before, NULL, dcp, NULL, NULL) ==
+          ASI_DIRECT_S2R_DART_ARGUMENT);
+
+    /* S3: each watched register, alone. */
+    now.protect = 0u;
+    CHECK(asi_direct_s2r_dart_check(&before, &now, dcp, NULL, NULL) ==
+          ASI_DIRECT_S2R_DART_PROTECT);
+    now = before;
+    now.protect_lock = 0u;
+    CHECK(asi_direct_s2r_dart_check(&before, &now, dcp, NULL, NULL) ==
+          ASI_DIRECT_S2R_DART_LOCK);
+    now = before;
+    now.tcr[24] = 0x1u;
+    CHECK(asi_direct_s2r_dart_check(&before, &now, dcp, &sid, NULL) ==
+          ASI_DIRECT_S2R_DART_TCR);
+    CHECK(sid == 24u);
+    now = before;
+    now.ttbr[23] = 0x00b00001u;
+    CHECK(asi_direct_s2r_dart_check(&before, &now, dcp, &sid, NULL) ==
+          ASI_DIRECT_S2R_DART_TTBR);
+    CHECK(sid == 23u);
+    /* An unwatched stream is not compared. */
+    now = before;
+    now.tcr[7] = 0u;
+    CHECK(asi_direct_s2r_dart_check(&before, &now, dcp, NULL, NULL) ==
+          ASI_DIRECT_S2R_DART_SAME);
+
+    /* S4: stream 24 enabled before: any table word change is a loss. */
+    now = before;
+    now.ttbr[24] = 0x00c00000u;
+    CHECK(asi_direct_s2r_dart_check(&before, &now, dcp, &sid, NULL) ==
+          ASI_DIRECT_S2R_DART_TTBR);
+    /* Off before, no valid bit either way: not a loss, reported. */
+    before.enabled = UINT32_C(1) << 23;
+    CHECK(asi_direct_s2r_dart_check(&before, &now, dcp, &sid, &stray) ==
+          ASI_DIRECT_S2R_DART_SAME);
+    CHECK(stray == (UINT32_C(1) << 24) && sid == 0u);
+    /* Off before, but a valid bit after (or before): a loss. */
+    now.ttbr[24] = 0x00c00001u;
+    CHECK(asi_direct_s2r_dart_check(&before, &now, dcp, NULL, NULL) ==
+          ASI_DIRECT_S2R_DART_TTBR);
+    before.ttbr[24] = 0x00d00001u;
+    now.ttbr[24] = 0x00c00000u;
+    CHECK(asi_direct_s2r_dart_check(&before, &now, dcp, NULL, NULL) ==
+          ASI_DIRECT_S2R_DART_TTBR);
+
+    /* S5: a reset DART is a loss even against a reset snapshot, and with
+     * no snapshot at all (S7). */
+    memset(&before, 0, sizeof(before));
+    memset(&now, 0, sizeof(now));
+    CHECK(asi_direct_s2r_dart_check(&before, &now, dcp, NULL, NULL) ==
+          ASI_DIRECT_S2R_DART_RESET);
+    CHECK(asi_direct_s2r_dart_check(NULL, &now, dcp, NULL, NULL) ==
+          ASI_DIRECT_S2R_DART_RESET);
+    /* A bypassed stream is live without a table. */
+    now.tcr[0] = 0x2u;
+    CHECK(asi_direct_s2r_dart_check(NULL, &now, disp, NULL, NULL) ==
+          ASI_DIRECT_S2R_DART_SAME);
+    now.tcr[0] = 0u;
+    now.ttbr[16] = 0x1u;
+    CHECK(asi_direct_s2r_dart_check(NULL, &now, disp, NULL, NULL) ==
+          ASI_DIRECT_S2R_DART_SAME);
+    /* No snapshot: nothing else is compared. */
+    now.protect = 0x55u;
+    CHECK(asi_direct_s2r_dart_check(NULL, &now, disp, NULL, NULL) ==
+          ASI_DIRECT_S2R_DART_SAME);
+}
+
 int main(int argc, char **argv)
 {
     const char *dir = argc > 1 ? argv[1] : getenv("J813_SESSION_REPLAY_DIR");
@@ -5933,6 +6088,8 @@ int main(int argc, char **argv)
     run_cold_restart_leftovers();
     run_j313_t8020_contract();
     run_scaled_external_scanout();
+    run_s2r_firmware_gate();
+    run_s2r_dart_check();
     sim_free();
     puts("J813 DCP session: simulated-DCP replay (RTKit WAKE, AFK rings at "
          "0x40/0x80, remote allocator, SET_SHMEM, A401..A412, DART buffers) "

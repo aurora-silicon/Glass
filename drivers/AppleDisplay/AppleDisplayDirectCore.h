@@ -483,6 +483,9 @@ struct asi_dcp_board_config {
     uint8_t asc_v8_postoffice; /* 1 = ASCWrap v8 external post-office mailbox */
     uint64_t postoffice_mbox_pa;
     uint32_t postoffice_mbox_length;
+    /* 1 = the T8142 DCP S2R power-off and warm restart (asi_dcp_s2r_layout_t8142
+     * and its PMGR pages) applies; DcpS2rEnable still decides. Failure model S2. */
+    uint8_t s2r_t8142;
 };
 
 extern const struct asi_dcp_board_config asi_dcp_board_j813;

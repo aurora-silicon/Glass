@@ -215,6 +215,15 @@ typedef struct _MESA_J804_BACKEND {
     uint32_t                DiagAssessErr;
     uint32_t                DiagAssessLen;
     uint32_t                DiagRelayErr;
+
+    /* SoC sleep (AppleMesaBioSleepCore.h B3, B8, B9, B14). Under the driver's lock. */
+    BOOLEAN                 Parked;             /* sensor off, nothing goes to the SEP */
+    BOOLEAN                 SensorOwed;         /* switched off by a park; not back yet */
+    BOOLEAN                 KeptCapture;        /* a match capture put aside */
+    mesa_bio_purpose_t      KeptPurpose;
+    uint8_t                 KeptFaction;
+    uint8_t                 KeptSlot;
+    ULONG                   SensorBackFailures; /* in a row */
 } MESA_J804_BACKEND, *PMESA_J804_BACKEND;
 
 /* Helpers shared by AppleMesaBioJ804.c and AppleMesaBioJ804Keystore.c */
@@ -286,6 +295,16 @@ int
 MesaJ804ColdReattachInPlace(
     _Inout_ PMESA_J804_BACKEND Backend
     );
+
+/*
+ * A SoC sleep's way down and back (AppleMesaBioSleepCore.h), all under the
+ * driver's lock at PASSIVE_LEVEL. Park: 0 if there is no SEP to park. Drain: 1
+ * once the SEP's mailbox stayed empty for a moment.
+ */
+int  MesaBioPark(PMESA_J804_BACKEND B);
+int  MesaBioDrain(PMESA_J804_BACKEND B);
+int  MesaBioMailWaiting(PMESA_J804_BACKEND B);
+VOID MesaBioUnpark(PMESA_J804_BACKEND B);
 
 mesa_bio_backend_t *
 mesa_bio_j804_construct(

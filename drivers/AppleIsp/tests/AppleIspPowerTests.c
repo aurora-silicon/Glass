@@ -12,12 +12,16 @@
 #define PAGED_CODE()
 #define _In_
 #define _Inout_
+#define _Out_
 #define _In_z_
 #define _In_reads_(n)
 #define RTL_NUMBER_OF(a) (sizeof(a) / sizeof((a)[0]))
 #define NT_SUCCESS(s) ((s) >= 0)
 #define STATUS_SUCCESS 0
 #define STATUS_DEVICE_POWER_FAILURE (-1)
+#define STATUS_INVALID_DEVICE_REQUEST (-2)
+#define STATUS_DEVICE_NOT_READY (-3)
+#define NTASI_ISP_INFO(...)
 #define NTASI_ISP_ERR(...)
 #define KernelMode 0
 #define Executive 0
@@ -28,6 +32,10 @@ typedef uint32_t ULONG;
 typedef int32_t NTSTATUS;
 typedef unsigned char BOOLEAN, UCHAR, *PUCHAR, KIRQL;
 typedef char CHAR;
+typedef uint64_t ULONGLONG;
+typedef int64_t LONGLONG;
+typedef struct { LONGLONG QuadPart; } LARGE_INTEGER, *PLARGE_INTEGER;
+typedef VOID *PKSPIN;
 
 /* Register blocks of the ISP, as tokens: nothing is dereferenced. */
 enum { BLK_PMGR, BLK_SYS, BLK_MBOX, BLK_GPIO, BLK_COPROC, BLK_COUNT };
@@ -57,24 +65,33 @@ static const ULONG g_T8142SubDomains[] = { 0x4000u, 0x4008u, 0x4018u };
 static const ULONG g_T6031SubDomains[] = { 0x4000u, 0x4008u, 0x4018u };
 static const ULONG g_T6030SubDomains[] = { 0x4000u, 0x4008u, 0x4018u };
 
-enum { NtasiIspPhaseUnstarted, NtasiIspPhaseCommandChannelLive };
+enum { NtasiIspPhaseUnstarted, NtasiIspPhaseResourcesMapped, NtasiIspPhaseCommandChannelLive };
 enum { NTASI_ISP_CHAN_IO };
 struct ntasi_isp_channel { ULONG cursor; };
 struct ntasi_isp_message { ULONG arg; };
 struct channels { struct ntasi_isp_channel channels[1]; int role_index[1]; };
 struct _DEV;
 typedef struct { int x; } SURFACE;
-typedef struct { ULONG ChipId; const CHAR *Name; VOID (*Teardown)(struct _DEV *); } BACKEND;
+typedef struct {
+    ULONG ChipId;
+    const CHAR *Name;
+    VOID (*Teardown)(struct _DEV *);
+    NTSTATUS (*Bring)(struct _DEV *);
+    ULONG FwIdleMs;
+} BACKEND, NTASI_ISP_DIRECT_BACKEND;
 typedef struct {
     PUCHAR Pmgr, PmgrSub, PmgrSys, PmgrSens, Mbox, Gpio, Coproc;
     BOOLEAN PmgrSensUp, PmgrSysUp, PmgrSubUp, CoprocStarted, AneAttached;
     int SharedChunks[1], ExtraChunks;
     PUCHAR FwDataMap, PristineData;
     size_t PristineDataSize;
+    BOOLEAN NeedColdRestart, IdleOff;
+    ULONGLONG IdleSince;
+    ULONG IdleOffCount;
 } APPLE_ISP_DIRECT_STATE;
 typedef struct _DEV {
     APPLE_ISP_DIRECT_STATE Direct;
-    struct { ULONG Phase, CommandTimeouts; } Telemetry;
+    struct { ULONG Phase, CommandTimeouts; NTSTATUS FailureStatus; } Telemetry;
     struct { ULONG cmd_space; } Layout;
     const BACKEND *Backend;
     struct channels Channels;
@@ -82,7 +99,7 @@ typedef struct _DEV {
     ULONG CommandIova, SharedSurfaceCount;
     SURFACE SharedSurface[1], ExtraSurface, DataSurface, IpcSurface;
     BOOLEAN RuntimeUp, IsT8152, Streaming, InterruptConnected;
-    int CommandLock, *Interrupt;
+    int CommandLock, RestartLock, StateLock, *Interrupt;
     VOID *CapturePin;
 } NTASI_ISP_DEVICE, *PNTASI_ISP_DEVICE;
 
@@ -134,6 +151,15 @@ static int KeReleaseMutex(int *o, int w) { (void)o; (void)w; g_Locked = false; r
 static KIRQL KeAcquireInterruptSpinLock(int *i) { if (!i) fail("no interrupt"); g_IrqLocked = true; return 0; }
 static void KeReleaseInterruptSpinLock(int *i, KIRQL q) { (void)i; (void)q; g_IrqLocked = false; }
 
+static void KeAcquireSpinLock(int *l, KIRQL *q) { (void)l; *q = 0; }
+static void KeReleaseSpinLock(int *l, KIRQL q) { (void)l; (void)q; }
+static ULONGLONG g_Now = 1000u; /* 100 ns units */
+static ULONGLONG KeQueryInterruptTime(void) { return g_Now; }
+static int g_Signals;
+static void AppleIspServiceSignal(PNTASI_ISP_DEVICE d) { (void)d; ++g_Signals; }
+static void AppleIspDirectLogStr(APPLE_ISP_DIRECT_STATE *s, const CHAR *t) { (void)s; (void)t; }
+static void AppleIspDirectLogHex(APPLE_ISP_DIRECT_STATE *s, ULONGLONG v) { (void)s; (void)v; }
+
 static size_t ntasi_isp_cmd_stop(PUCHAR b, size_t s, ULONG c) { (void)b; (void)s; (void)c; return 8; }
 static size_t ntasi_isp_cmd_power_down(PUCHAR b, size_t s) { (void)b; (void)s; return 8; }
 static struct ntasi_isp_channel *ntasi_isp_channel_for_role(struct channels *c, int r) { (void)r; return &c->channels[0]; }
@@ -156,6 +182,12 @@ static void AppleIspAneDetach(PNTASI_ISP_DEVICE d)
 static void T8142DartDeactivateAndFree(APPLE_ISP_DIRECT_STATE *s) { (void)s; }
 static void T6031DartDeactivateAndFree(APPLE_ISP_DIRECT_STATE *s) { (void)s; }
 static void AppleIspServiceStop(PNTASI_ISP_DEVICE d) { (void)d; }
+static void thread_runs(PNTASI_ISP_DEVICE d);
+static NTSTATUS g_ServiceStart;
+static NTSTATUS AppleIspServiceStart(PNTASI_ISP_DEVICE d) { thread_runs(d); return g_ServiceStart; }
+static void AppleIspRecordFailure(PNTASI_ISP_DEVICE d, NTSTATUS st) { d->Telemetry.FailureStatus = st; }
+static NTSTATUS AppleIspT8152Bring(PNTASI_ISP_DEVICE d) { (void)d; return 0; }
+static NTSTATUS AppleIspBring(PNTASI_ISP_DEVICE d) { (void)d; return 0; }
 static void AppleIspDirectStreamHalt(PNTASI_ISP_DEVICE d) { (void)d; }
 static void AppleIspT8152StreamHalt(PNTASI_ISP_DEVICE d) { (void)d; }
 static void AppleIspT8152Teardown(PNTASI_ISP_DEVICE d) { (void)d; }
@@ -209,13 +241,147 @@ static void check_down(const NTASI_ISP_DEVICE *d)
     CHECK(!g_Locked && !g_IrqLocked);
 }
 
+/* ---- idle power-off ---- */
+
+#define MS 10000ull
+static int g_Brings;
+static NTSTATUS bring(NTASI_ISP_DEVICE *d)
+{
+    ++g_Brings;
+    d->Direct.PmgrSysUp = TRUE;
+    thread_runs(d);
+    if (AppleIspDirectSubDomainsUp(d, "t", d->Direct.PmgrSub, g_T8142SubDomains, 3) < 0)
+        return STATUS_DEVICE_POWER_FAILURE;
+    firmware_up(d);
+    return STATUS_SUCCESS;
+}
+/* One round of the service thread, as if it had waited out its timeout. */
+static bool service(NTASI_ISP_DEVICE *d)
+{
+    LARGE_INTEGER t;
+    if (!AppleIspDirectIdleTimeout(d, &t) || t.QuadPart != 0)
+        return false;
+    AppleIspDirectIdlePowerOff(d);
+    return true;
+}
+/* The thread gets the processor now.  It cannot get past a lock that is held. */
+static void thread_runs(PNTASI_ISP_DEVICE d)
+{
+    if (!g_Locked)
+        (void)service(d);
+}
+static void test_idle(void)
+{
+    static const BACKEND idle = { 0x8142u, "T8142", AppleIspT8142Teardown, bring, 5000u };
+    static const BACKEND resident = { 0x6031u, "T6031", AppleIspT6031Teardown, bring, 0u };
+    LARGE_INTEGER t;
+    int pin;
+
+    NTASI_ISP_DEVICE d = setup("idle after the start", &idle);
+    track(&d);
+    g_Signals = 0;
+    CHECK(AppleIspDirectBring(&d) == 0 && g_Signals == 1);
+    CHECK(AppleIspDirectIdleTimeout(&d, &t) && t.QuadPart == -(LONGLONG)(5000u * MS));
+    g_Now += 4999u * MS;
+    CHECK(AppleIspDirectIdleTimeout(&d, &t) && t.QuadPart == -(LONGLONG)MS);
+    AppleIspDirectIdlePowerOff(&d); /* too early: nothing happens */
+    CHECK(d.Direct.PmgrSubUp && !d.Direct.IdleOff && d.Direct.IdleSince != 0u);
+    g_Now += MS;
+    CHECK(service(&d));
+    check_down(&d);
+    CHECK(d.Direct.IdleOff && d.Direct.NeedColdRestart && d.Direct.IdleOffCount == 1u);
+    CHECK(d.Telemetry.Phase == NtasiIspPhaseCommandChannelLive);
+
+    g_Case = "off: no timer, and a pin that only opened does not start one";
+    CHECK(!AppleIspDirectIdleTimeout(&d, &t));
+    AppleIspDirectIdleUpdate(&d);
+    CHECK(!AppleIspDirectIdleTimeout(&d, &t));
+
+    g_Case = "the next capture starts the firmware again";
+    d.CapturePin = &pin;
+    CHECK(AppleIspDirectColdRestart(&d) == 0);
+    CHECK(d.CapturePin == &pin && d.Direct.PmgrSubUp);
+    CHECK(!d.Direct.IdleOff && !d.Direct.NeedColdRestart);
+    g_Now += 60000u * MS;
+    CHECK(!service(&d) && d.Direct.PmgrSubUp);
+
+    g_Case = "off again after the stream";
+    d.CapturePin = NULL;
+    AppleIspDirectIdleUpdate(&d);
+    CHECK(!service(&d));
+    g_Now += 5000u * MS;
+    CHECK(service(&d));
+    check_down(&d);
+
+    g_Case = "a pin took the camera while the thread waited for the lock";
+    CHECK(AppleIspDirectColdRestart(&d) == 0);
+    g_Now += 5000u * MS;
+    d.CapturePin = &pin;
+    AppleIspDirectIdlePowerOff(&d);
+    CHECK(d.Direct.PmgrSubUp && !d.Direct.IdleOff && !service(&d));
+
+    g_Case = "the device left D0 first";
+    d.CapturePin = NULL;
+    AppleIspDirectIdleUpdate(&d);
+    g_Now += 5000u * MS;
+    AppleIspTeardownRuntime(&d);
+    CHECK(!AppleIspDirectIdleTimeout(&d, &t));
+    g_Writes = 0;
+    d.Direct.IdleSince = 1u;
+    CHECK(service(&d) && g_Writes == 0 && !d.Direct.IdleOff);
+    CHECK(!AppleIspDirectIdleTimeout(&d, &t));
+
+    d = setup("back in D0 with an idle time from before", &idle);
+    track(&d);
+    CHECK(AppleIspStartRuntime(&d) == 0 && d.Direct.IdleSince != 0u);
+    AppleIspTeardownRuntime(&d);
+    check_down(&d);
+    CHECK(d.Direct.IdleSince == 0u);
+    d.Direct.IdleSince = g_Now; /* the lock must be enough on its own */
+    g_Now += 60000u * MS;
+    d.Direct.IdleOffCount = 0u;
+    CHECK(AppleIspStartRuntime(&d) == 0 && !g_Locked);
+    CHECK(d.RuntimeUp && d.Direct.PmgrSubUp && !d.Direct.IdleOff && d.Direct.IdleOffCount == 0u);
+    CHECK(d.Direct.IdleSince == g_Now);
+    g_Now += 5000u * MS;
+    CHECK(service(&d) && d.Direct.IdleOff);
+    check_down(&d);
+
+    g_Case = "no service thread, no bring-up";
+    AppleIspTeardownRuntime(&d);
+    g_Brings = 0;
+    g_ServiceStart = STATUS_DEVICE_POWER_FAILURE;
+    CHECK(AppleIspStartRuntime(&d) < 0 && g_Brings == 0 && !g_Locked);
+    CHECK(d.Telemetry.FailureStatus == STATUS_DEVICE_POWER_FAILURE);
+    g_ServiceStart = STATUS_SUCCESS;
+
+    d = setup("a bring-up that failed is powered off and may be tried again", &idle);
+    track(&d);
+    g_FailDomain = (int)g_T8142SubDomains[1];
+    CHECK(AppleIspDirectBring(&d) < 0 && d.Direct.PmgrSysUp);
+    g_Now += 5000u * MS;
+    CHECK(service(&d) && d.Direct.IdleOff);
+    check_down(&d);
+    g_FailDomain = -1;
+    g_Brings = 0;
+    CHECK(AppleIspDirectColdRestart(&d) == 0 && d.Direct.PmgrSubUp && g_Brings == 1);
+
+    d = setup("no idle time: the firmware stays", &resident);
+    track(&d);
+    CHECK(AppleIspDirectBring(&d) == 0);
+    g_Now += 60000u * MS;
+    CHECK(!service(&d) && d.Direct.PmgrSubUp);
+}
+
 int main(void)
 {
     static const BACKEND b[] = {
-        { 0x8142u, "T8142", AppleIspT8142Teardown },
-        { 0x6031u, "T6031", AppleIspT6031Teardown },
-        { 0x6030u, "T6030", AppleIspT6031Teardown },
+        { 0x8142u, "T8142", AppleIspT8142Teardown, NULL, 0u },
+        { 0x6031u, "T6031", AppleIspT6031Teardown, NULL, 0u },
+        { 0x6030u, "T6030", AppleIspT6031Teardown, NULL, 0u },
     };
+
+    test_idle();
 
     for (size_t i = 0; i < RTL_NUMBER_OF(b); ++i) {
         NTASI_ISP_DEVICE d = setup("one power-down", &b[i]);

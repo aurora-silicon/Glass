@@ -236,6 +236,27 @@ TestControlBuildersAndAcks(void)
     assert(command.Kind == AppleMtpControlCommandEnable &&
            command.TargetInterface == 3U);
 
+    /* HOST_STATE is c1 <state>, two bytes, on the comm interface; only 1 and 2 exist. */
+    assert(AppleMtpBuildHostStatePacket(
+               11, APPLE_MTP_HOST_STATE_SLEEP, packet, sizeof(packet),
+               &length) == AppleMtpSuccess);
+    ParsePacketAndMessage(packet, length, &packetView, &message);
+    assert(packetView.Channel == 0x11U && packetView.Interface == 0U &&
+           packetView.Sequence == 11U);
+    assert(message.Flags == 0x80U && message.PayloadLength == 2U &&
+           message.Payload[0] == 0xc1U && message.Payload[1] == 1U);
+    assert(AppleMtpBuildHostStatePacket(
+               12, APPLE_MTP_HOST_STATE_AWAKE, packet, sizeof(packet),
+               &length) == AppleMtpSuccess);
+    ParsePacketAndMessage(packet, length, &packetView, &message);
+    assert(message.PayloadLength == 2U && message.Payload[1] == 2U);
+    assert(AppleMtpBuildHostStatePacket(
+               13, 0U, packet, sizeof(packet), &length) ==
+           AppleMtpUnsupportedMessage);
+    assert(AppleMtpBuildHostStatePacket(
+               13, 3U, packet, sizeof(packet), &length) ==
+           AppleMtpUnsupportedMessage);
+
     /*
      * Power method 2 on the wire.  Apple's setInterfacePowerHasChanged is
      * 40 02 <iface> <state> 01 <status le32>; the four-byte method-1 form this

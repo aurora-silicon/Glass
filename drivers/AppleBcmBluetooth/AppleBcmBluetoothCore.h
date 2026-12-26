@@ -1296,6 +1296,14 @@ int AppleBcmBtHciReplyMatchesPending(uint16_t ReplyOpcode,
 #define APPLE_BCM_BT_POLL_IDLE_DEFAULT_MS     512u
 #define APPLE_BCM_BT_POLL_INTERVAL_MIN_MS     8u
 #define APPLE_BCM_BT_POLL_INTERVAL_MAX_MS     4000u
+/*
+ * A connected mouse reports every 7.5-15 ms, so the 32 ms poll delivers its
+ * movement in clumps. While ACL data keeps arriving the timer runs at this
+ * rate instead; the quiet period ends it, so an idle radio still pays only for
+ * the slow tick.
+ */
+#define APPLE_BCM_BT_POLL_TRAFFIC_MS          2u
+#define APPLE_BCM_BT_POLL_TRAFFIC_HOLD_MS     1000u
 uint32_t AppleBcmBtClampPollIntervalMs(uint32_t Requested, int Present);
 
 /*

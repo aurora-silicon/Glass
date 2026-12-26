@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "../../AppleSmc/AppleSmcSessionCore.h"
+#include "../AppleSmcGpioCore.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +36,10 @@ struct fake_smc_bus {
     bool ap_power_requested;
     bool ap_power_acked;
     bool started_ep20_before_ap_ack;
+    /* While set, key answers are kept back, as an SMC that answers late. */
+    bool hold_answers;
+    uint64_t held[8];
+    size_t held_count;
     uint8_t sram[0x2000];
 };
 
@@ -127,10 +132,17 @@ static void handle_tx(struct fake_smc_bus *bus, uint32_t ep, uint64_t payload)
         uint8_t mtype = ntasi_smc_msg_type(payload);
         if (mtype == NTASI_SMC_INITIALIZE) {
             enqueue_rx(bus, NTASI_SMC_ENDPOINT, SHMEM_ADDR);
-        } else if (mtype == NTASI_SMC_READ_KEY) {
+        } else if (mtype == NTASI_SMC_READ_KEY || mtype == NTASI_SMC_WRITE_KEY) {
             uint8_t id = ntasi_smc_msg_id(payload);
-            enqueue_rx(bus, NTASI_SMC_ENDPOINT,
-                       ntasi_smc_build_result(0, id, 1, 0x42u));
+            uint64_t answer = mtype == NTASI_SMC_READ_KEY
+                                  ? ntasi_smc_build_result(0, id, 1, 0x42u)
+                                  : ntasi_smc_build_result(0, id, 0, 0);
+            if (bus->hold_answers) {
+                check(bus->held_count < 8, "held answer space");
+                bus->held[bus->held_count++] = answer;
+            } else {
+                enqueue_rx(bus, NTASI_SMC_ENDPOINT, answer);
+            }
         }
     }
 }
@@ -210,6 +222,149 @@ static void bus_shmem_read(void *opaque, uint64_t addr, uint32_t off,
     memcpy(out, bus->sram + off, len);
 }
 
+static void release_held(struct fake_smc_bus *bus)
+{
+    size_t i;
+
+    for (i = 0; i < bus->held_count; i++)
+        enqueue_rx(bus, NTASI_SMC_ENDPOINT, bus->held[i]);
+    bus->held_count = 0;
+}
+
+static const struct scripted_msg *last_smc_tx(const struct fake_smc_bus *bus)
+{
+    size_t i = bus->tx_count;
+
+    while (i > 0) {
+        i--;
+        if (bus->tx[i].endpoint == NTASI_SMC_ENDPOINT)
+            return &bus->tx[i];
+    }
+    check(false, "an SMC message was sent");
+    return NULL;
+}
+
+static void boot_session(struct fake_smc_bus *bus, struct ntasi_asc_transport *asc,
+                         struct ntasi_smc_session *session, bool postoffice);
+
+static int read_fnum(struct ntasi_smc_session *session, uint8_t *val)
+{
+    *val = 0;
+    return ntasi_smc_session_read(session, ntasi_smc_key_encode("FNum"), 1, val);
+}
+
+/* AppleSmcGpioCore.h W2: a command that timed out may still be answered; until it is, or the
+ * session boots again, the SMC owes an answer and the driver does not vote. */
+static void run_answer_owed_test(void)
+{
+    struct fake_smc_bus bus;
+    struct ntasi_asc_transport asc;
+    struct ntasi_smc_session session;
+    uint8_t val;
+    uint8_t id;
+
+    boot_session(&bus, &asc, &session, true);
+    check(!ntasi_smc_session_answer_owed(&session), "W2 nothing owed after boot");
+    check(!ntasi_smc_session_answer_owed(NULL), "W2 NULL session owes nothing");
+
+    bus.hold_answers = true;
+    check(read_fnum(&session, &val) == NTASI_SMC_SESSION_ERR_TIMEOUT,
+          "W2 a held answer times out");
+    check(ntasi_smc_session_answer_owed(&session), "W2 owed after a timeout");
+
+    /* The late answer arrives ahead of the next command's own: taken, not an error. */
+    bus.hold_answers = false;
+    release_held(&bus);
+    check(read_fnum(&session, &val) == NTASI_SMC_SESSION_OK && val == 0x42u,
+          "W2 a late answer does not fail the next command");
+    check(!ntasi_smc_session_answer_owed(&session), "W2 a late answer settles it");
+
+    /* A second answer for the same id is still a protocol error. */
+    id = ntasi_smc_msg_id(last_smc_tx(&bus)->payload);
+    enqueue_rx(&bus, NTASI_SMC_ENDPOINT, ntasi_smc_build_result(0, id, 1, 0x42u));
+    check(read_fnum(&session, &val) == NTASI_SMC_SESSION_ERR_PROTOCOL,
+          "an answer nobody owes is refused");
+
+    /* A boot settles it too: the SMC starts again and owes nothing. */
+    boot_session(&bus, &asc, &session, true);
+    bus.hold_answers = true;
+    check(read_fnum(&session, &val) == NTASI_SMC_SESSION_ERR_TIMEOUT, "W2 time out again");
+    check(ntasi_smc_session_answer_owed(&session), "W2 owed again");
+    bus.hold_answers = false;
+    bus.held_count = 0;
+    bus.rx_head = bus.rx_tail = 0;
+    bus.ap_power_acked = false;
+    bus.ap_power_requested = false;
+    check(ntasi_smc_session_boot(&session) == NTASI_SMC_SESSION_OK, "W2 boot again");
+    check(!ntasi_smc_session_answer_owed(&session), "W2 a boot settles it");
+
+    /* An id taken again by a command that is answered: settled for that id. */
+    bus.hold_answers = true;
+    check(read_fnum(&session, &val) == NTASI_SMC_SESSION_ERR_TIMEOUT, "W2 time out a third time");
+    id = ntasi_smc_msg_id(last_smc_tx(&bus)->payload);
+    bus.hold_answers = false;
+    bus.held_count = 0;
+    check(ntasi_smc_session_set_next_id(&session, id), "W7 set the id that timed out");
+    check(read_fnum(&session, &val) == NTASI_SMC_SESSION_OK, "W2 the id answered again");
+    check(!ntasi_smc_session_answer_owed(&session), "W2 settled by the id's answer");
+}
+
+/* AppleSmcGpioCore.h W7: after a sleep that did not restart the SMC, ids go on from where
+ * Aura left them. */
+static void run_next_id_test(void)
+{
+    struct fake_smc_bus bus;
+    struct ntasi_asc_transport asc;
+    struct ntasi_smc_session session;
+    uint8_t val;
+
+    boot_session(&bus, &asc, &session, false);
+    check(ntasi_smc_session_set_next_id(&session, 9u), "W7 set id 9");
+    check(read_fnum(&session, &val) == NTASI_SMC_SESSION_OK, "W7 command after setting");
+    check(ntasi_smc_msg_id(last_smc_tx(&bus)->payload) == 9u, "W7 the command used id 9");
+    check(read_fnum(&session, &val) == NTASI_SMC_SESSION_OK, "W7 next command");
+    check(ntasi_smc_msg_id(last_smc_tx(&bus)->payload) == 10u, "W7 then id 10");
+    check(ntasi_smc_session_set_next_id(&session, 15u), "W7 set id 15");
+    check(read_fnum(&session, &val) == NTASI_SMC_SESSION_OK, "W7 command at 15");
+    check(read_fnum(&session, &val) == NTASI_SMC_SESSION_OK, "W7 command after 15");
+    check(ntasi_smc_msg_id(last_smc_tx(&bus)->payload) == 0u, "W7 ids wrap at 16");
+    check(!ntasi_smc_session_set_next_id(&session, 16u), "W7 16 is not an id");
+    check(read_fnum(&session, &val) == NTASI_SMC_SESSION_OK, "W7 command after a refusal");
+    check(ntasi_smc_msg_id(last_smc_tx(&bus)->payload) == 1u, "W7 a refused id changes nothing");
+    check(!ntasi_smc_session_set_next_id(NULL, 1u), "W7 NULL session");
+}
+
+/* AppleSmcGpioCore.h W8: the two notices Linux's smc_rtkit sends on resume, as wire bytes. */
+static void run_wake_notice_wire_test(void)
+{
+    struct fake_smc_bus bus;
+    struct ntasi_asc_transport asc;
+    struct ntasi_smc_session session;
+    const struct scripted_msg *tx;
+
+    boot_session(&bus, &asc, &session, true);
+    check(ntasi_smc_session_write_u32(&session, NTASI_SMC_KEY_MBSE, NTASI_SMC_MBSE_WAKA) ==
+              NTASI_SMC_SESSION_OK,
+          "W8 MBSE = waka written");
+    tx = last_smc_tx(&bus);
+    check(ntasi_smc_msg_type(tx->payload) == NTASI_SMC_WRITE_KEY, "W8 waka is a key write");
+    check((uint32_t)(tx->payload >> 32) == 0x4d425345u, "W8 key MBSE");
+    check(((tx->payload >> 16) & 0xffu) == 4u, "W8 waka is 4 bytes");
+    check(bus.sram[0] == 0x61u && bus.sram[1] == 0x6bu && bus.sram[2] == 0x61u &&
+              bus.sram[3] == 0x77u,
+          "W8 waka little-endian in the buffer");
+
+    check(ntasi_smc_session_write_u32(&session, NTASI_SMC_KEY_PMVC, NTASI_SMC_PMVC_WAKE) ==
+              NTASI_SMC_SESSION_OK,
+          "W8 pmVC = 0x100 written");
+    tx = last_smc_tx(&bus);
+    check((uint32_t)(tx->payload >> 32) == 0x706d5643u, "W8 key pmVC");
+    check(((tx->payload >> 16) & 0xffu) == 4u, "W8 pmVC is 4 bytes");
+    check(bus.sram[0] == 0x00u && bus.sram[1] == 0x01u && bus.sram[2] == 0x00u &&
+              bus.sram[3] == 0x00u,
+          "W8 0x100 little-endian in the buffer");
+}
+
 static void run_boot_test(bool postoffice)
 {
     struct fake_smc_bus bus;
@@ -259,10 +414,45 @@ static void run_boot_test(bool postoffice)
           "inline key read works after boot");
 }
 
+static struct ntasi_asc_ops g_asc_ops = {
+    .cpu_read32 = bus_cpu_read32,
+    .cpu_write32 = bus_cpu_write32,
+    .mailbox_read32 = bus_mbox_read32,
+    .mailbox_read64 = bus_mbox_read64,
+    .mailbox_write64 = bus_mbox_write64,
+    .service = bus_service,
+    .mailbox_read_pair = bus_mbox_read_pair,
+    .mailbox_write_pair = bus_mbox_write_pair,
+};
+
+static struct ntasi_smc_shmem_ops g_shmem_ops = {
+    .write = bus_shmem_write,
+    .read = bus_shmem_read,
+};
+
+static void boot_session(struct fake_smc_bus *bus, struct ntasi_asc_transport *asc,
+                         struct ntasi_smc_session *session, bool postoffice)
+{
+    memset(bus, 0, sizeof(*bus));
+    bus->postoffice = postoffice;
+    check(ntasi_asc_init_variant(asc, &g_asc_ops,
+                                 postoffice ? &ntasi_asc_hw_v8 : &ntasi_asc_hw_v4, bus,
+                                 64) == NTASI_ASC_OK,
+          "asc init");
+    check(ntasi_smc_session_init(session, asc, &g_shmem_ops, bus, 64, SRAM_BASE, SRAM_SIZE) ==
+              NTASI_SMC_SESSION_OK,
+          "session init");
+    check(ntasi_smc_session_boot(session) == NTASI_SMC_SESSION_OK, "session boot");
+}
+
 int main(void)
 {
     run_boot_test(false);
     run_boot_test(true);
+    run_answer_owed_test();
+    run_next_id_test();
+    run_wake_notice_wire_test();
     puts("apple-smc-gpio-session: v4 legacy + v8 T8152 postoffice boot passed");
+    puts("apple-smc-gpio-session: late answers, next id, wake notices passed");
     return 0;
 }

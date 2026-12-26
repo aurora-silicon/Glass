@@ -99,6 +99,12 @@ static VOID RequestRecovery(PVOID Lease,ULONG Reason,BOOLEAN CaptureCrash) {
     if(p->Closing || !p->Recover)return;
     p->Recover(p->RecoverContext,l->Function,Reason,CaptureCrash);
 }
+static VOID RegisterStandby(PVOID Lease,BOOLEAN (*Quiet)(PVOID Context,BOOLEAN Enter),PVOID Context) {
+    CEN_PROVIDER_LEASE *l=Lease;CEN_PLATFORM_PROVIDER *p;
+    if(!LeaseValid(l))return;p=l->Provider;
+    if((p->Closing && Quiet) || !p->Standby)return;
+    p->Standby(p->StandbyContext,l->Function,Quiet,Context);
+}
 
 NTSTATUS CenPlatformProviderInitialize(CEN_PLATFORM_PROVIDER *p,WDFOBJECT Owner,WDFWAITLOCK Lock,
     const struct cen_host *Host,const struct cen_config *Config) {
@@ -142,6 +148,7 @@ NTSTATUS CenPlatformProviderDescribe(CEN_PLATFORM_PROVIDER *p,CEN_PLATFORM_INTER
     Interface->ChipId=p->Core.config.chip;Interface->BoardId=(p->Core.config.chip==0x6050 || p->Core.config.chip==0x6051 || p->Core.config.chip==0x8152)?p->Core.config.board:(p->Core.config.board==0x26?815:813);Interface->FirmwareProfile=p->Core.config.profile;Interface->FirmwareRevision=p->Core.config.fw_rev;
     Interface->Acquire=Acquire;Interface->Allocate=Allocate;Interface->Quiesce=Quiesce;
     Interface->Free=Free;Interface->Release=Release;Interface->RequestRecovery=RequestRecovery;
+    Interface->RegisterStandby=RegisterStandby;
     WdfWaitLockRelease(p->Lock);return STATUS_SUCCESS;
 }
 NTSTATUS CenPlatformProviderStop(CEN_PLATFORM_PROVIDER *p) {

@@ -374,6 +374,8 @@ struct asi_direct_session {
     int32_t s2r_last_dcpep_status;
     uint8_t s2r_534_failed; /* A534 OOB failed during resume, use in-band fallback */
     uint32_t s2r_last_call_idx;
+    /* S1: suspends skipped because the firmware is not S2R-capable. */
+    uint32_t s2r_skipped;
     /* Item 72: the J813 firmware never announces a crashlog buffer at boot
      * (EPMAP has no endpoint 1), so the first crashlog message after RTKit
      * is up IS the crash (boots 77, 83, 85: last rx 0x116100070c4000, then
@@ -542,6 +544,44 @@ int asi_direct_session_blank(struct asi_direct_session *session,
  * dcp_s2r_display_on). Requires ops.s2r_power_down / ops.s2r_power_up. */
 int asi_direct_session_s2r_suspend(struct asi_direct_session *session);
 int asi_direct_session_s2r_resume(struct asi_direct_session *session);
+
+/*
+ * The display DARTs across an S2R power-off (failure model S3-S7). The
+ * power-down reads each DART's PROTECT, PROTECT_LOCK, ENABLE_STREAMS and the
+ * TCR and TTBR of the watched streams; the power-up reads them again before
+ * anything uses the DART, and asi_direct_s2r_dart_check compares. Linux
+ * never writes these registers across a sleep, and neither does Glass: a
+ * difference is a loss, and the display stays off.
+ */
+#define ASI_DIRECT_S2R_DART_SIDS 32u
+struct asi_direct_s2r_dart_regs {
+    uint32_t protect;
+    uint32_t protect_lock;
+    uint32_t enabled; /* ENABLE_STREAMS word 0 at the read */
+    uint32_t tcr[ASI_DIRECT_S2R_DART_SIDS];
+    uint32_t ttbr[ASI_DIRECT_S2R_DART_SIDS];
+};
+
+enum asi_direct_s2r_dart_verdict {
+    ASI_DIRECT_S2R_DART_SAME = 0,
+    ASI_DIRECT_S2R_DART_PROTECT = 1,  /* PROTECT changed */
+    ASI_DIRECT_S2R_DART_LOCK = 2,     /* PROTECT_LOCK changed */
+    ASI_DIRECT_S2R_DART_TCR = 3,      /* a watched stream's TCR changed */
+    ASI_DIRECT_S2R_DART_TTBR = 4,     /* a TTBR changed, not the S4 exception */
+    ASI_DIRECT_S2R_DART_RESET = 5,    /* S5: reads as reset */
+    ASI_DIRECT_S2R_DART_ARGUMENT = 6,
+};
+
+/*
+ * before may be NULL (no snapshot, S7): then only S5 is checked. streams is
+ * the watched stream mask (T8110 layout). *sid gets the stream a TCR or TTBR
+ * verdict is about (0 otherwise); *stray gets the streams that took the S4
+ * exception. Both may be NULL.
+ */
+int asi_direct_s2r_dart_check(const struct asi_direct_s2r_dart_regs *before,
+                              const struct asi_direct_s2r_dart_regs *now,
+                              uint32_t streams, uint32_t *sid,
+                              uint32_t *stray);
 
 /*
  * May the D0 check read the display DARTs? ps_sys, ps_fe and ps_cpu are the

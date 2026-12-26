@@ -46,6 +46,8 @@
 
 #if defined(MESA_BIO_ENABLE_J804) && MESA_BIO_ENABLE_J804
 #include "AppleMesaBioJ804.h"
+#include "AppleMesaBioSleepCore.h"
+#include "../../include/AppleSocSleepGate.h"
 #endif
 
 #if defined(MESA_BIO_ENABLE_SEP) && MESA_BIO_ENABLE_SEP
@@ -119,6 +121,24 @@ typedef struct _APPLE_MESA_BIO_CONTEXT {
     ULONG    CapturePurpose;    /* mesa_bio_purpose_t of the armed capture  */
     BOOLEAN  PresenceArmed;     /* finger-detect running in the backend     */
     BOOLEAN  FingerOn;          /* last presence edge we saw                */
+
+#if defined(MESA_BIO_ENABLE_J804) && MESA_BIO_ENABLE_J804
+    /* SoC sleep (AppleMesaBioSleep.c). Not used, and the objects do not exist,
+     * unless SleepEnabled. */
+    BOOLEAN                SleepEnabled;
+    WDFWORKITEM            SleepWork;
+    WDFTIMER               SleepTimer;
+    WDFTIMER               SleepLazyTimer;  /* B11: expires only while a CPU runs */
+    PCALLBACK_OBJECT       SleepGateObject;
+    PVOID                  SleepGateRegistration;
+    PVOID                  SleepDisplayRegistration;
+    APPLE_SOC_SLEEP_MEMBER SleepMember;
+    volatile LONG          SleepStopping;   /* B12: set outside of D0 */
+    volatile LONG          SleepDisplayOn;
+    volatile LONG64        SleepEpoch;
+    APPLE_MESA_SLEEP       Sleep;           /* under Lock */
+    ULONG                  SleepPublished;  /* Sleep.Unparks last written out */
+#endif
 } APPLE_MESA_BIO_CONTEXT, *PAPPLE_MESA_BIO_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_MESA_BIO_CONTEXT, AppleMesaBioGetContext)
@@ -132,6 +152,25 @@ EVT_WDF_DEVICE_D0_EXIT              AppleMesaBioEvtD0Exit;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL  AppleMesaBioEvtIoDeviceControl;
 EVT_WDF_TIMER                       AppleMesaBioEvtTimer;
 EVT_WDF_WORKITEM                    AppleMesaBioEvtReattachWorkItem;
+
+/* SoC sleep (AppleMesaBioSleep.c). All at PASSIVE_LEVEL. */
+#if defined(MESA_BIO_ENABLE_J804) && MESA_BIO_ENABLE_J804
+EVT_WDF_WORKITEM                    AppleMesaBioEvtSleepWork;
+EVT_WDF_TIMER                       AppleMesaBioEvtSleepTimer;
+VOID AppleMesaBioSleepOpen(PAPPLE_MESA_BIO_CONTEXT ctx);  /* the backend is up */
+VOID AppleMesaBioSleepStart(PAPPLE_MESA_BIO_CONTEXT ctx); /* D0 entry */
+VOID AppleMesaBioSleepStop(PAPPLE_MESA_BIO_CONTEXT ctx);  /* D0 exit, without Lock */
+VOID AppleMesaBioSleepClose(PAPPLE_MESA_BIO_CONTEXT ctx); /* before the backend goes */
+VOID AppleMesaBioSleepUse(PAPPLE_MESA_BIO_CONTEXT ctx, ULONG IoControlCode); /* with Lock */
+VOID AppleMesaBioSleepKick(PAPPLE_MESA_BIO_CONTEXT ctx);
+#else
+#define AppleMesaBioSleepOpen(_ctx)        ((void)(_ctx))
+#define AppleMesaBioSleepStart(_ctx)       ((void)(_ctx))
+#define AppleMesaBioSleepStop(_ctx)        ((void)(_ctx))
+#define AppleMesaBioSleepClose(_ctx)       ((void)(_ctx))
+#define AppleMesaBioSleepUse(_ctx, _code)  ((void)(_ctx), (void)(_code))
+#define AppleMesaBioSleepKick(_ctx)        ((void)(_ctx))
+#endif
 
 /* MESA_BIO_MAX_SID_BYTES is the widest identity the index stores; the flat
  * identity the adapters pass down must not outgrow it. */

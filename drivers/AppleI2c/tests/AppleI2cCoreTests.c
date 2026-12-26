@@ -211,8 +211,40 @@ static void test_rejects(void)
           "build read req null out");
 }
 
+static void test_ctl_after_power(void)
+{
+    uint32_t kept = 0u, w = 0xDEADu;
+
+    /* K3: neither a dead block nor one without a divider is taken for the loader's setup. */
+    check(!ntasi_i2c_ctl_after_power(&kept, 0xFFFFFFFFu, &w) && kept == 0u, "K3: all ones not kept");
+    check(!ntasi_i2c_ctl_after_power(&kept, 0x900u, &w) && kept == 0u, "K3: no divider not kept");
+    check(w == 0xDEADu, "K3: nothing to write");
+
+    /* K2, K4: the loader's word is kept without the clear bits, and nothing is written. */
+    check(!ntasi_i2c_ctl_after_power(&kept, 0xF0Fu, &w), "K2: first use writes nothing");
+    check(kept == 0x90Fu, "K2, K4: enable, jam and divider kept, clear bits not");
+
+    /* K5, K4: still set up. */
+    check(!ntasi_i2c_ctl_after_power(&kept, 0x90Fu, &w), "K5: same word, no write");
+    check(!ntasi_i2c_ctl_after_power(&kept, 0xF0Fu, &w), "K4: clear bits are no difference");
+    check(w == 0xDEADu, "K5: nothing to write");
+
+    /* K1: reset value, or only a part of the setup left. */
+    check(ntasi_i2c_ctl_after_power(&kept, 0u, &w) && w == 0xF0Fu, "K1: whole word back, FIFOs clear");
+    w = 0u;
+    check(ntasi_i2c_ctl_after_power(&kept, 0x00Fu, &w) && w == 0xF0Fu, "K1: a lost enable bit counts");
+    w = 0u;
+    check(ntasi_i2c_ctl_after_power(&kept, 0x904u, &w) && w == 0xF0Fu, "K1: a changed divider counts");
+    check(kept == 0x90Fu, "K1: the kept word stays");
+
+    /* K6 */
+    w = 0xDEADu;
+    check(!ntasi_i2c_ctl_after_power(&kept, 0xFFFFFFFFu, &w) && w == 0xDEADu, "K6: dead block left alone");
+}
+
 int main(void)
 {
+    test_ctl_after_power();
     test_register_offsets();
     test_bit_constants();
     test_start_word();

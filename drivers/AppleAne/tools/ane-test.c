@@ -707,6 +707,7 @@ typedef struct _ANE_CHANNEL {
     D3DKMT_HANDLE_T hContext;
     void           *CmdBuf;
     uint32_t        CmdBufSize;
+    uint32_t        LastStatus; /* NTSTATUS of the last request, or its Win32 error without MCDM */
     PFN_D3DKMTOpenAdapterFromLuid pOpenLuid;
     PFN_D3DKMTCloseAdapter        pCloseAdp;
     PFN_D3DKMTEscape              pEscape;
@@ -815,9 +816,11 @@ static BOOL ane_ioctl(ANE_CHANNEL *ch, uint32_t code,
 {
     if (outBytes) *outBytes = 0;
     if (!ch->UseMcdm) {
-        return DeviceIoControl(ch->LegacyHandle, code,
-                               (LPVOID)inBuf, inLen,
-                               outBuf, outLen, outBytes, NULL);
+        BOOL done = DeviceIoControl(ch->LegacyHandle, code,
+                                    (LPVOID)inBuf, inLen,
+                                    outBuf, outLen, outBytes, NULL);
+        ch->LastStatus = done ? 0u : (uint32_t)GetLastError();
+        return done;
     }
 
     uint32_t payloadSz = (inLen > outLen) ? inLen : outLen;
@@ -846,6 +849,7 @@ static BOOL ane_ioctl(ANE_CHANNEL *ch, uint32_t code,
 
     int32_t st = ch->pEscape(&esc);
     BOOL ok = (st >= 0 && hdr->Status >= 0);
+    ch->LastStatus = (uint32_t)((st < 0) ? st : hdr->Status);
     if (outBuf && outLen > 0u && hdr->OutWritten > 0u) {
         uint32_t copyLen = (hdr->OutWritten < outLen) ? hdr->OutWritten : outLen;
         mem_copy(outBuf, buf + sizeof(ANE_ESCAPE_HEADER), copyLen);
@@ -886,6 +890,16 @@ static int ane_submit_node0_burst(ANE_CHANNEL *ch, uint32_t progHandle, uint32_t
 }
 
 /* --------------------------------------------------------- Telemetry Printer */
+
+/*
+ * The driver refuses a power cycle while the camera firmware is attached to the
+ * engine: it would ring the doorbell of a block without power.
+ */
+static int ane_held_by_camera(const ANE_CHANNEL *ch)
+{
+    return ch->UseMcdm ? (ch->LastStatus == 0x80000011u)   /* STATUS_DEVICE_BUSY */
+                       : (ch->LastStatus == ERROR_BUSY);
+}
 
 static void print_caps(const ANE_CAPS_OUT *c)
 {
@@ -1272,7 +1286,15 @@ void mainCRTStartup(void)
         mem_zero(&caps, sizeof(caps));
         br = 0;
         if (!ane_ioctl(&ch, IOCTL_ANE_POWER_CYCLE, NULL, 0, &caps, sizeof(caps), &br)) {
-            out_str("ERR: IOCTL_ANE_POWER_CYCLE failed\r\n");
+            print_caps(&caps);
+            if (ane_held_by_camera(&ch) && caps.Stage == ANE_STAGE_READY && caps.LastError == 0u) {
+                out_str("PASS: Apple H"); out_u64(caps.ChipFamily);
+                out_str(" ANE is up; power cycle not tested, the camera firmware is attached\r\n");
+                ane_channel_close(&ch);
+                ExitProcess(0);
+            }
+            out_str("ERR: IOCTL_ANE_POWER_CYCLE failed, status 0x"); out_hex(ch.LastStatus, 8);
+            out_str("\r\n");
             ane_channel_close(&ch);
             ExitProcess(20);
         }
@@ -1304,7 +1326,9 @@ void mainCRTStartup(void)
     mem_zero(&caps, sizeof(caps));
     br = 0;
     if (!ane_ioctl(&ch, IOCTL_ANE_POWER_CYCLE, NULL, 0, &caps, sizeof(caps), &br)) {
-        out_str("ERR: IOCTL_ANE_POWER_CYCLE failed\r\n");
+        print_caps(&caps);
+        out_str("ERR: IOCTL_ANE_POWER_CYCLE failed, status 0x"); out_hex(ch.LastStatus, 8);
+        out_str("\r\n");
         ane_channel_close(&ch);
         ExitProcess(20);
     }

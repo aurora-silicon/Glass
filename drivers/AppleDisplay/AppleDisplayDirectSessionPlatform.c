@@ -6,6 +6,7 @@
 #include "AppleDisplayModeCore.h"
 #include "../AppleDart/AppleDartT8110HandoffMmioCore.h"
 #include "AppleDisplayDirectPlatform.h"
+#include "../../include/AppleSocSleepGate.h"
 
 /*
  * Numbers in comments ("item N") refer to tests/DIRECT-GATE-FAILURE-MODEL.md.
@@ -64,6 +65,25 @@ typedef struct _DIRECT_SESSION_CONTEXT {
     PUCHAR S2rPsWrDis;   /* T8142 only: 0x380717000+0x1000 (+0xfdc bit 6) */
     uint32_t S2rCpuPsOff;
     uint32_t S2rCpuPsOn;
+    /* Failure model S3-S7: the display DARTs across the power-off. A snapshot
+     * is pending from the power-down that took it until a power-up checked
+     * it, so a recovery power-down never replaces it with a lost state. */
+    struct asi_direct_s2r_dart_regs S2rDcpDartSnap;
+    struct asi_direct_s2r_dart_regs S2rDisp0DartSnap;
+    BOOLEAN S2rDartSnapValid;
+    BOOLEAN S2rDartSnapPending;
+    BOOLEAN S2rDartLost;     /* S6: latched until a cold restart */
+    ULONG S2rDartChecks;
+    ULONG S2rDartVerdict;    /* (dart << 16) | (verdict << 8) | sid; dart 1 dcp, 2 disp0 */
+    ULONG S2rDartStray;      /* S4 streams: dcp DART 23/24 | disp0 DART 0/16 */
+    /* Failure model S8-S12: the DCP role's SoC sleep vote (DcpSocSleep=1). */
+    BOOLEAN S2rVoteEnabled;
+    APPLE_SOC_SLEEP_MEMBER S2rMember;
+    PCALLBACK_OBJECT S2rGateObject;
+    PVOID S2rGateRegistration;
+    ULONG S2rVotes;
+    ULONG S2rStarts;
+    ULONG S2rColdStarts;
 } J813S_CONTEXT, *PDIRECT_SESSION_CONTEXT;
 
 /* ---- IRQ-driven DCP mailbox SPSC ring (AIC 779 -> GSIV 779) ---- */
@@ -1210,6 +1230,10 @@ static uint64_t J813sNowTicks24Mhz(void *Opaque)
 #define J813S_DART_DISABLE_STREAMS   0xc20u
 #define J813S_DART_EXCEPTION0        0x4000u
 #define J813S_DART_V2_ERROR_MASK     0x4060u
+#define J813S_DART_PROTECT           NTASI_DART_T8110_HANDOFF_PROTECT_OFFSET
+#define J813S_DART_PROTECT_LOCK      0x208u
+#define J813S_DART_TCR(sid)  (NTASI_DART_T8110_HANDOFF_TCR_BASE_OFFSET + 4u * (sid))
+#define J813S_DART_TTBR(sid) (NTASI_DART_T8110_HANDOFF_TTBR_BASE_OFFSET + 4u * (sid))
 
 static NTSTATUS J813sOpenParamsKey(ACCESS_MASK Access, PHANDLE OutKey)
 {
@@ -1233,7 +1257,8 @@ static NTSTATUS J813sOpenParamsKey(ACCESS_MASK Access, PHANDLE OutKey)
     return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
-static BOOLEAN J813sReadS2rEnableFlag(VOID)
+/* A DWORD under the AppleAgxWddm/AppleDisplay Parameters key; absent or not a DWORD: DefaultVal. */
+static BOOLEAN J813sReadParamFlagDefault(PCWSTR ValueName, BOOLEAN DefaultVal)
 {
     UNICODE_STRING Name;
     HANDLE Key = NULL;
@@ -1242,12 +1267,10 @@ static BOOLEAN J813sReadS2rEnableFlag(VOID)
     ULONG Bytes = 0;
     NTSTATUS Status;
 
-    /* Default ON for supported boards with verified S2R layouts (T8142/T6030/T6031);
-     * explicit DcpS2rEnable = 0 in Parameters acts as a kill-switch. */
     Status = J813sOpenParamsKey(KEY_QUERY_VALUE, &Key);
     if (!NT_SUCCESS(Status))
-        return TRUE;
-    RtlInitUnicodeString(&Name, L"DcpS2rEnable");
+        return DefaultVal;
+    RtlInitUnicodeString(&Name, ValueName);
     Status = ZwQueryValueKey(Key, &Name, KeyValuePartialInformation, Buf,
                              sizeof(Buf), &Bytes);
     ZwClose(Key);
@@ -1257,7 +1280,19 @@ static BOOLEAN J813sReadS2rEnableFlag(VOID)
         RtlCopyMemory(&Val, Info->Data, sizeof(ULONG));
         return Val != 0u;
     }
-    return TRUE;
+    return DefaultVal;
+}
+
+static BOOLEAN J813sReadParamFlag(PCWSTR ValueName)
+{
+    return J813sReadParamFlagDefault(ValueName, FALSE);
+}
+
+static BOOLEAN J813sReadS2rEnableFlag(VOID)
+{
+    /* Default ON for supported boards with verified S2R layouts (T8142/T6030/T6031);
+     * explicit DcpS2rEnable = 0 in Parameters acts as a kill-switch. */
+    return J813sReadParamFlagDefault(L"DcpS2rEnable", TRUE);
 }
 
 static VOID J813sWriteS2rTelemetry(const struct asi_direct_session *Session,
@@ -1268,6 +1303,9 @@ static VOID J813sWriteS2rTelemetry(const struct asi_direct_session *Session,
         L"DcpS2rSuspends", L"DcpS2rResumes", L"DcpS2rLastStep",
         L"DcpS2rLastStatus", L"DcpS2rCpuPsOff", L"DcpS2rCpuPsOn",
         L"DcpS2rDiag1", L"DcpS2rDiag2", L"DcpS2rDiag3", L"DcpS2rDiag4",
+        L"DcpS2rSkipped", L"DcpS2rDartChecks", L"DcpS2rDartVerdict",
+        L"DcpS2rDartStray", L"DcpSocSleepBound", L"DcpSocSleepVotes",
+        L"DcpSocSleepStarts", L"DcpSocSleepCold",
         L"DcpDarkUnmaps", L"DcpDarkFlushes", L"DcpDarkSlots",
     };
     ULONG Vals[RTL_NUMBER_OF(Names)];
@@ -1300,9 +1338,18 @@ static VOID J813sWriteS2rTelemetry(const struct asi_direct_session *Session,
               (ULONG)(Session->dcpep.callbacks_declined & 0xffffu);
     Vals[8] = LastCbTag;
     Vals[9] = LastDeclTag;
-    Vals[10] = Session->dark_unmaps;
-    Vals[11] = Session->dark_flushes;
-    Vals[12] = Session->dark_slots;
+    Vals[10] = Session->s2r_skipped;
+    Vals[11] = C->S2rDartChecks;
+    Vals[12] = C->S2rDartVerdict | (C->S2rDartLost ? 0x80000000u : 0u);
+    Vals[13] = C->S2rDartStray;
+    Vals[14] = (C->S2rVoteEnabled ? 1u : 0u) |
+               (C->S2rMember.Gate != NULL ? 2u : 0u);
+    Vals[15] = C->S2rVotes;
+    Vals[16] = C->S2rStarts;
+    Vals[17] = C->S2rColdStarts;
+    Vals[18] = Session->dark_unmaps;
+    Vals[19] = Session->dark_flushes;
+    Vals[20] = Session->dark_slots;
 
     if (!NT_SUCCESS(J813sOpenParamsKey(KEY_SET_VALUE, &Key)))
         return;
@@ -1413,6 +1460,193 @@ static VOID J813sPsLower(PUCHAR PsBase, uint32_t Offset)
     KeMemoryBarrier();
 }
 
+/* The PS actual state ([7:4]) of each display domain is non-zero: only then
+ * may a display DART be read (an SError otherwise). Failure model S7. */
+static BOOLEAN J813sS2rDomainsUp(PDIRECT_SESSION_CONTEXT C,
+                                 const struct asi_dcp_s2r_layout *L)
+{
+    return (READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_sys)) &
+            0xf0u) != 0u &&
+           (READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_fe)) &
+            0xf0u) != 0u &&
+           (READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu)) &
+            0xf0u) != 0u;
+}
+
+static BOOLEAN J813sS2rDartRead(const J813S_DART_WINDOW *W, uint32_t Streams,
+                                struct asi_direct_s2r_dart_regs *R)
+{
+    RtlZeroMemory(R, sizeof(*R));
+    if (W->Base == NULL || W->Length < J813S_DART_TTBR(ASI_DIRECT_S2R_DART_SIDS))
+        return FALSE;
+    R->protect = READ_REGISTER_ULONG((volatile ULONG *)(W->Base + J813S_DART_PROTECT));
+    R->protect_lock =
+        READ_REGISTER_ULONG((volatile ULONG *)(W->Base + J813S_DART_PROTECT_LOCK));
+    R->enabled =
+        READ_REGISTER_ULONG((volatile ULONG *)(W->Base + J813S_DART_ENABLE_STREAMS));
+    for (uint32_t sid = 0; sid < ASI_DIRECT_S2R_DART_SIDS; sid++) {
+        if ((Streams & (1u << sid)) == 0u)
+            continue;
+        R->tcr[sid] = READ_REGISTER_ULONG((volatile ULONG *)(W->Base + J813S_DART_TCR(sid)));
+        R->ttbr[sid] =
+            READ_REGISTER_ULONG((volatile ULONG *)(W->Base + J813S_DART_TTBR(sid)));
+    }
+    return TRUE;
+}
+
+/* S3, S6, S7: at the power-down, before anything is turned off. A pending
+ * snapshot (not yet checked by a power-up) is kept. */
+static VOID J813sS2rDartSnapshot(PDIRECT_SESSION_CONTEXT C,
+                                 const struct asi_dcp_s2r_layout *L)
+{
+    if (C->S2rDartLost || C->S2rDartSnapPending)
+        return;
+    C->S2rDartSnapValid = FALSE;
+    if (!J813sS2rDomainsUp(C, L))
+        return;
+    if (!J813sS2rDartRead(&C->DcpDart, L->dcp_streams, &C->S2rDcpDartSnap) ||
+        !J813sS2rDartRead(&C->Disp0Dart, L->disp_streams, &C->S2rDisp0DartSnap))
+        return;
+    C->S2rDartSnapValid = TRUE;
+    C->S2rDartSnapPending = TRUE;
+}
+
+/* S3-S7: at the power-up, after the domains came on and before anything
+ * uses either DART. 0, or the power-up's error (-40 a loss, latched; -41
+ * a loss found before; -42 the domains are not up, -43 a DART unmapped). */
+static int J813sS2rDartVerify(PDIRECT_SESSION_CONTEXT C,
+                              const struct asi_dcp_s2r_layout *L)
+{
+    struct asi_direct_s2r_dart_regs Now;
+    uint32_t Sid = 0;
+    uint32_t StrayDcp = 0;
+    uint32_t StrayDisp0 = 0;
+    int Verdict;
+    ULONG i;
+
+    if (C->S2rDartLost)
+        return -41;
+    C->S2rDartChecks++;
+    for (i = 0; i < 50u && !J813sS2rDomainsUp(C, L); i++)
+        KeStallExecutionProcessor(100u);
+    if (!J813sS2rDomainsUp(C, L))
+        return -42;
+
+    if (!J813sS2rDartRead(&C->DcpDart, L->dcp_streams, &Now))
+        return -43;
+    Verdict = asi_direct_s2r_dart_check(
+        C->S2rDartSnapValid ? &C->S2rDcpDartSnap : NULL, &Now, L->dcp_streams,
+        &Sid, &StrayDcp);
+    if (Verdict != ASI_DIRECT_S2R_DART_SAME) {
+        C->S2rDartVerdict = (1u << 16) | ((ULONG)Verdict << 8) | Sid;
+        C->S2rDartLost = TRUE;
+        return -40;
+    }
+    if (!J813sS2rDartRead(&C->Disp0Dart, L->disp_streams, &Now))
+        return -43;
+    Verdict = asi_direct_s2r_dart_check(
+        C->S2rDartSnapValid ? &C->S2rDisp0DartSnap : NULL, &Now,
+        L->disp_streams, &Sid, &StrayDisp0);
+    if (Verdict != ASI_DIRECT_S2R_DART_SAME) {
+        C->S2rDartVerdict = (2u << 16) | ((ULONG)Verdict << 8) | Sid;
+        C->S2rDartLost = TRUE;
+        return -40;
+    }
+    C->S2rDartVerdict = 0u;
+    C->S2rDartStray = StrayDcp | StrayDisp0;
+    C->S2rDartSnapPending = FALSE;
+    return 0;
+}
+
+/* A cold restart (S4) rebuilt the DCP and its roots: the snapshot and a
+ * latched loss belong to the old firmware. */
+static VOID J813sS2rDartForget(PDIRECT_SESSION_CONTEXT C)
+{
+    C->S2rDartSnapValid = FALSE;
+    C->S2rDartSnapPending = FALSE;
+    C->S2rDartLost = FALSE;
+}
+
+/* S8: the DCP is stopped and its domains are off. Any IRQL. */
+static VOID J813sS2rVoteDown(PDIRECT_SESSION_CONTEXT C)
+{
+    if (!C->S2rVoteEnabled)
+        return;
+    AppleSocSleepMemberStopped(&C->S2rMember);
+    if (APPLE_SOC_GATE_LOAD64(&C->S2rMember.Gen) != 0u)
+        C->S2rVotes++;
+}
+
+/* S9: first on the way back, before any register write. Any IRQL. */
+static VOID J813sS2rVoteUp(PDIRECT_SESSION_CONTEXT C)
+{
+    if (!C->S2rVoteEnabled ||
+        (APPLE_SOC_GATE_LOAD64(&C->S2rMember.State) & 1u) == 0u)
+        return;
+    C->S2rStarts++;
+    if (AppleSocSleepMemberStarting(&C->S2rMember))
+        C->S2rColdStarts++;
+}
+
+/* S10: the PEP's ANNOUNCE (gate ready) and QUERY (an epoch starts). */
+static VOID J813sS2rGateCallback(PVOID Context, PVOID Argument1, PVOID Argument2)
+{
+    PDIRECT_SESSION_CONTEXT C = (PDIRECT_SESSION_CONTEXT)Context;
+
+    if (Argument1 != APPLE_SOC_SLEEP_GATE_ANNOUNCE &&
+        Argument1 != APPLE_SOC_SLEEP_GATE_QUERY)
+        return;
+    AppleSocSleepMemberQuery(&C->S2rMember, (APPLE_SOC_SLEEP_GATE *)Argument2);
+}
+
+/* S12: only with the S2R power-down on and DcpSocSleep=1. Whatever fails
+ * leaves the role without a vote and the display as it was. PASSIVE_LEVEL. */
+static VOID J813sS2rGateOpen(PDIRECT_SESSION_CONTEXT C)
+{
+    APPLE_SOC_SLEEP_GATE *Gate = NULL;
+    OBJECT_ATTRIBUTES Attr;
+    UNICODE_STRING Name;
+
+    if (!C->S2rEnabled || C->S2rVoteEnabled ||
+        !J813sReadParamFlag(L"DcpSocSleep"))
+        return;
+    AppleSocSleepMemberInit(&C->S2rMember, APPLE_SOC_ROLE_DCP);
+    RtlInitUnicodeString(&Name, APPLE_SOC_SLEEP_GATE_CALLBACK_NAME);
+    InitializeObjectAttributes(&Attr, &Name,
+                               OBJ_CASE_INSENSITIVE | OBJ_PERMANENT |
+                                   OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    if (!NT_SUCCESS(ExCreateCallback(&C->S2rGateObject, &Attr, TRUE, TRUE))) {
+        C->S2rGateObject = NULL;
+        return;
+    }
+    C->S2rVoteEnabled = TRUE;
+    C->S2rGateRegistration =
+        ExRegisterCallback(C->S2rGateObject, J813sS2rGateCallback, C);
+    if (C->S2rGateRegistration == NULL) {
+        C->S2rVoteEnabled = FALSE;
+        ObDereferenceObject(C->S2rGateObject);
+        C->S2rGateObject = NULL;
+        return;
+    }
+    ExNotifyCallback(C->S2rGateObject, APPLE_SOC_SLEEP_GATE_HELLO, &Gate);
+    if (Gate != NULL)
+        AppleSocSleepMemberQuery(&C->S2rMember, Gate);
+}
+
+/* S11: the owner stopped; no session call (and so no power op) follows. */
+static VOID J813sS2rGateClose(PDIRECT_SESSION_CONTEXT C)
+{
+    if (!C->S2rVoteEnabled)
+        return;
+    ExUnregisterCallback(C->S2rGateRegistration);
+    C->S2rGateRegistration = NULL;
+    ObDereferenceObject(C->S2rGateObject);
+    C->S2rGateObject = NULL;
+    C->S2rVoteEnabled = FALSE;
+    AppleSocSleepMemberLeave(&C->S2rMember);
+}
+
 static int J813sS2rPowerDown(void *Opaque)
 {
     PDIRECT_SESSION_CONTEXT C = Opaque;
@@ -1441,6 +1675,9 @@ static int J813sS2rPowerDown(void *Opaque)
             break;
         KeStallExecutionProcessor(5u);
     }
+
+    /* S3: the DARTs as they are now, before anything is turned off. */
+    J813sS2rDartSnapshot(C, L);
 
     /* POWER-DOWN MUST BE SAFE ON ALREADY-POWERED-OFF DOMAINS.
      *
@@ -1527,6 +1764,7 @@ static int J813sS2rPowerDown(void *Opaque)
         Val = READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu));
         if ((Val & 0xf0u) == 0u) {
             C->S2rCpuPsOff = Val;
+            J813sS2rVoteDown(C);
             return 0;
         }
         KeStallExecutionProcessor(100u);
@@ -1547,6 +1785,7 @@ static int J813sS2rPowerUp(void *Opaque)
     if (!C->S2rEnabled || C->S2rPs == NULL || C->S2rPwrgate == NULL ||
         (L->has_ps_wr_dis != 0u && C->S2rPsWrDis == NULL))
         return -1;
+    J813sS2rVoteUp(C);
 
     /* PMGR domains on:
      * T8142 (fe_first == 0): DISP_SYS -> DISP_FE -> DISP_CPU + ret ungating.
@@ -1608,13 +1847,18 @@ static int J813sS2rPowerUp(void *Opaque)
             return Ret;
     }
 
-    /* Restore shared ps-wr-dis bit 6 on T8142, then re-enable dart-dcp streams. */
+    /* Restore shared ps-wr-dis bit 6 on T8142, then verify & re-enable dart-dcp streams. */
     if (L->has_ps_wr_dis != 0u) {
         PsWrDis = (volatile ULONG *)(C->S2rPsWrDis + J813S_T8142_PSWRDIS_OFF);
         Val = READ_REGISTER_ULONG(PsWrDis);
         WRITE_REGISTER_ULONG(PsWrDis, Val | J813S_T8142_PSWRDIS_BIT);
         KeMemoryBarrier();
     }
+
+    /* S3-S7: both DARTs as the power-down left them, before any use. */
+    Ret = J813sS2rDartVerify(C, L);
+    if (Ret != 0)
+        return Ret;
 
     Ret = J813sDartStreamsControl(&C->DcpDart, L->dcp_streams, TRUE, FALSE);
     if (Ret != 0)
@@ -3828,6 +4072,7 @@ NTSTATUS AppleDisplayDirectOwnerStartEx(
 #endif
     KeMemoryBarrier();
     (VOID)InterlockedExchangePointer((PVOID volatile *)&J813sOwner, Run);
+    J813sS2rGateOpen(&Run->C);
     if (Run->C.S2rEnabled)
         J813sWriteS2rTelemetry(Run->Session, &Run->C);
     if (J813sIrqRingDepth() != 0u)
@@ -4410,6 +4655,7 @@ static VOID J813sStopTail(PDIRECT_SESSION_RUN Run)
         Run->Thread = NULL;
     }
     AppleDisplayDirectIrqSilence();
+    J813sS2rGateClose(&Run->C);
     (VOID)KeWaitForSingleObject(&Run->RecordWorkDoneEvent, Executive,
                                 KernelMode, FALSE, NULL);
     if (Run->ServiceTimer != NULL) {
@@ -4639,6 +4885,8 @@ NTSTATUS AppleDisplayDirectOwnerResume(VOID)
     /* 4. Cold. iBoot's scanout this boot, for the owner's view (C18). */
     State = J813S_RESUME_COLD;
     Run->ResumesCold++;
+    /* S14: the DCP runs again; no vote stays down across the restart. */
+    J813sS2rVoteUp(C);
     if (Probe != NULL &&
         !NT_SUCCESS(AppleDisplayDirectPlatformProbeCollect(Board, Probe)) &&
         Probe->fb_status != ASI_DIRECT_OK) {
@@ -4664,6 +4912,7 @@ NTSTATUS AppleDisplayDirectOwnerResume(VOID)
         }
         goto Refuse;
     }
+    J813sS2rDartForget(C);
     for (i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
         struct asi_direct_gate_stream *G = &Run->Gate->streams[i];
 

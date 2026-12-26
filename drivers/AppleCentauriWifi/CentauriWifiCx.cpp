@@ -1374,6 +1374,7 @@ static VOID CxWorker(WDFWORKITEM Item) {
         (void)WifiCxGuard(W, 0x51);
         CxDisassocIndicate(W);
         (void)WifiCxGuard(W, 0x52);
+        if (InterlockedCompareExchange(&W->Bus.StandbyQuiet, 0, 0)) break;
         CxLinkStats(W);
         if (!CxConnectRun(W)) break;
     }

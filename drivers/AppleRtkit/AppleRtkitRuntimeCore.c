@@ -300,6 +300,8 @@ int ntasi_rtkit_runtime_service(struct ntasi_rtkit_runtime *runtime,
     case NTASI_RTKIT_EP_MGMT:
         if (type == NTASI_RTKIT_MGMT_HELLO)
             return NTASI_RTKIT_RUNTIME_OK;
+        if (type == NTASI_RTKIT_MGMT_EPMAP && runtime->warm_restart)
+            return NTASI_RTKIT_RUNTIME_OK; /* receive_warm_epmap() takes it */
         if (type == MGMT_IOP_POWER_STATE_ACK) {
             runtime->iop_power = (enum ntasi_rtkit_power_state)
                 (message.payload & MGMT_POWER_STATE_MASK);
@@ -583,9 +585,44 @@ static int wait_for_ap_power(struct ntasi_rtkit_runtime *runtime,
                                 NULL, NULL);
 }
 
+/*
+ * The next endpoint map part of a warm restart. The firmware goes on with its old session, so its
+ * system endpoints may log at any point: those messages are answered and the wait goes on.
+ */
+static int receive_warm_epmap(struct ntasi_rtkit_runtime *runtime,
+                              struct ntasi_asc_message *message,
+                              const struct ntasi_rtkit_wait_deadline *dl)
+{
+    uint32_t attempt;
+
+    runtime->poll_attempts = 0;
+    for (attempt = 0; attempt < runtime->poll_limit; ++attempt) {
+        int status;
+
+        if (attempt > 0u && wait_deadline_expired(dl))
+            return NTASI_RTKIT_RUNTIME_ERR_TIMEOUT;
+        runtime->poll_attempts = attempt + 1u;
+        status = ntasi_rtkit_runtime_service(runtime, NULL);
+        if (status == NTASI_RTKIT_RUNTIME_NO_MESSAGE)
+            continue;
+        if (status < 0)
+            return status;
+        if (status == NTASI_RTKIT_RUNTIME_APP_MESSAGE)
+            return NTASI_RTKIT_RUNTIME_ERR_PROTOCOL;
+        message->payload = runtime->last_rx_payload;
+        message->endpoint = runtime->last_rx_endpoint;
+        if (message->endpoint == NTASI_RTKIT_EP_MGMT &&
+            ntasi_rtkit_mgmt_type(message->payload) == NTASI_RTKIT_MGMT_EPMAP)
+            return NTASI_RTKIT_RUNTIME_OK;
+    }
+    return NTASI_RTKIT_RUNTIME_ERR_TIMEOUT;
+}
+
+/* `warm_last_mask`: the last map part's answer in a warm restart; NULL for started_endpoints. */
 static int rtkit_runtime_boot_internal(
     struct ntasi_rtkit_runtime *runtime,
-    const struct ntasi_rtkit_wait_deadline *dl)
+    const struct ntasi_rtkit_wait_deadline *dl,
+    const uint32_t *warm_last_mask)
 {
     struct ntasi_asc_message message;
     uint16_t min_version;
@@ -888,7 +925,9 @@ static int rtkit_runtime_boot_internal(
 
         runtime->epmap_rounds = epmap_count + 1u;
         runtime->boot_step = NTASI_RTKIT_BOOT_STEP_WAIT_EPMAP;
-        status = receive_bounded(runtime, &message, dl);
+        status = runtime->warm_restart
+                     ? receive_warm_epmap(runtime, &message, dl)
+                     : receive_bounded(runtime, &message, dl);
         if (status != 0)
             return status;
         if (message.endpoint != NTASI_RTKIT_EP_MGMT ||
@@ -945,7 +984,9 @@ static int rtkit_runtime_boot_internal(
             } else {
                 uint32_t started_mask = 0;
 
-                if (base < NTASI_RTKIT_ENDPOINT_BITMAP_WORDS)
+                if (warm_last_mask != NULL)
+                    started_mask = *warm_last_mask & bitmap;
+                else if (base < NTASI_RTKIT_ENDPOINT_BITMAP_WORDS)
                     started_mask = runtime->started_endpoints[base] & bitmap;
                 /* started_mask goes in bits 31:0, NOT shifted by 32. */
                 reply |= (uint64_t)started_mask;
@@ -1113,7 +1154,7 @@ static int rtkit_runtime_boot_internal(
 
 int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
 {
-    return rtkit_runtime_boot_internal(runtime, NULL);
+    return rtkit_runtime_boot_internal(runtime, NULL, NULL);
 }
 
 static int switch_power_state(struct ntasi_rtkit_runtime *runtime,
@@ -1267,10 +1308,10 @@ int ntasi_rtkit_runtime_idle(struct ntasi_rtkit_runtime *runtime)
     return ntasi_rtkit_runtime_idle_bounded(runtime, NULL, NULL, 0);
 }
 
-int ntasi_rtkit_runtime_warm_restart_bounded(struct ntasi_rtkit_runtime *runtime,
-                                             uint64_t (*now_us)(void *opaque),
-                                             void *now_opaque,
-                                             uint64_t deadline_us)
+static int warm_restart(struct ntasi_rtkit_runtime *runtime,
+                        const uint32_t *last_mask,
+                        uint64_t (*now_us)(void *opaque), void *now_opaque,
+                        uint64_t deadline_us)
 {
     struct ntasi_rtkit_wait_deadline dl = {
         .now_us = now_us,
@@ -1287,10 +1328,27 @@ int ntasi_rtkit_runtime_warm_restart_bounded(struct ntasi_rtkit_runtime *runtime
     saved_mode = runtime->boot_mode;
     runtime->boot_mode = NTASI_RTKIT_BOOT_MODE_COLD;
     runtime->warm_restart = true;
-    status = rtkit_runtime_boot_internal(runtime, dlp);
+    status = rtkit_runtime_boot_internal(runtime, dlp, last_mask);
     runtime->warm_restart = false;
     runtime->boot_mode = saved_mode;
     return status;
+}
+
+int ntasi_rtkit_runtime_warm_restart_bounded(struct ntasi_rtkit_runtime *runtime,
+                                             uint64_t (*now_us)(void *opaque),
+                                             void *now_opaque,
+                                             uint64_t deadline_us)
+{
+    return warm_restart(runtime, NULL, now_us, now_opaque, deadline_us);
+}
+
+int ntasi_rtkit_runtime_warm_restart_masked(struct ntasi_rtkit_runtime *runtime,
+                                            uint32_t last_mask,
+                                            uint64_t (*now_us)(void *opaque),
+                                            void *now_opaque,
+                                            uint64_t deadline_us)
+{
+    return warm_restart(runtime, &last_mask, now_us, now_opaque, deadline_us);
 }
 
 int ntasi_rtkit_runtime_warm_restart(struct ntasi_rtkit_runtime *runtime)

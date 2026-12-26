@@ -37,6 +37,8 @@
 #include "../AppleDcp/AppleDcpDptxCore.h"
 #include "../AppleDcp/AppleDcpAvAudioCore.h"
 #include "../../common/dcp/AppleDcpExtBridge.h"
+#include "../../include/AppleSocSleepGate.h"
+#include "AppleDisplayExtSleepCore.h"
 
 #define DISPEXT_TAG 'txED'
 
@@ -354,7 +356,19 @@ typedef struct _DISPEXT_HEAD {
     BOOLEAN  AvAudioUseCookie;
     uint8_t  AvLinkCookie[ASI_DCP_AV_COOKIE_SIZE_V27];
     uint8_t  AvLinkCookieLen;
+    /* This head's hardware was used since its last power loss, so its firmware may be running. */
+    BOOLEAN  HardwareUsed;
 } DISPEXT_HEAD, *PDISPEXT_HEAD;
+
+/* The gate has a role for dcpext0 and dcpext1 (AppleSocSleepGate.h). */
+#define DISPEXT_SLEEP_SLOTS 2u
+
+/* SoC sleep, one per dcpext slot (AppleDisplayExtSleepCore.h). The worker is the only owner. */
+typedef struct _DISPEXT_SLEEP {
+    APPLE_SOC_SLEEP_MEMBER  Member; /* Role = COUNT until the ADT showed the slot (D8) */
+    struct ntasi_dext_sleep Core;
+    uint32_t                Votes;  /* holds that voted with a generation */
+} DISPEXT_SLEEP;
 
 typedef struct _DISPEXT_CONTEXT {
     WDFDEVICE Device;
@@ -403,6 +417,12 @@ typedef struct _DISPEXT_CONTEXT {
     PVOID    DisplayStateHandle;
     BOOLEAN  ParkedForSleep;      /* D0Exit to D3 stopped the worker; D0Entry restarts it */
     BOOLEAN  ParkedForHibernate;  /* D0Exit observed a hibernate or a Fast Startup shutdown */
+
+    /* SoC sleep (D11: DcpExtSocSleep=1 in the service's Parameters key, default off) */
+    BOOLEAN          SleepEnabled;
+    PCALLBACK_OBJECT SleepGateObject;
+    PVOID            SleepGateRegistration;
+    DISPEXT_SLEEP    Sleep[DISPEXT_SLEEP_SLOTS];
 
     /* Public telemetry snapshot */
     APPLE_DISPEXT_STATUS Status;
@@ -3574,6 +3594,33 @@ static NTSTATUS DispExtResolveHeadHardware(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_
 
 static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_opt_ PDISPEXT_HEAD Head);
 
+static BOOLEAN DispExtIsPortSinkConnected(
+    _In_ uint32_t PortIndex,
+    _Out_opt_ BOOLEAN *OutQueryOk)
+{
+    APPLE_TYPEC_STATUS_RESPONSE TcSt;
+
+    if (OutQueryOk != NULL) {
+        *OutQueryOk = FALSE;
+    }
+    if (PortIndex >= APPLE_TYPEC_MAX_PORTS) {
+        return FALSE;
+    }
+    RtlZeroMemory(&TcSt, sizeof(TcSt));
+    if (!NT_SUCCESS(DispExtCallTypeCIoctl(
+            IOCTL_APPLE_TYPEC_GET_STATUS, NULL, 0, &TcSt, sizeof(TcSt)))) {
+        return FALSE;
+    }
+    if (OutQueryOk != NULL) {
+        *OutQueryOk = TRUE;
+    }
+    return ntasi_dext_port_has_dp_sink(
+        TcSt.Ports[PortIndex].Present,
+        TcSt.Ports[PortIndex].DpConn,
+        TcSt.Ports[PortIndex].ModeFourCc,
+        TcSt.Ports[PortIndex].AceDataStatus) ? TRUE : FALSE;
+}
+
 static NTSTATUS DispExtFindConnectedPort(
     _In_ PDISPEXT_CONTEXT Ctx,
     _Out_ uint32_t *OutPort,
@@ -3591,21 +3638,28 @@ static NTSTATUS DispExtFindConnectedPort(
             IOCTL_APPLE_TYPEC_GET_STATUS, NULL, 0, &TcSt, sizeof(TcSt)))) {
         return STATUS_DEVICE_NOT_READY;
     }
-    /* Prefer the currently selected port if it still has DP connected (e.g. reconnect). */
+    /* Prefer the currently selected port if it still has an active DP sink (e.g. reconnect). */
     if (Ctx->PortIndex < APPLE_TYPEC_MAX_PORTS &&
-        TcSt.Ports[Ctx->PortIndex].Present == 1u &&
-        TcSt.Ports[Ctx->PortIndex].DpConn != 0u) {
+        ntasi_dext_port_has_dp_sink(
+            TcSt.Ports[Ctx->PortIndex].Present,
+            TcSt.Ports[Ctx->PortIndex].DpConn,
+            TcSt.Ports[Ctx->PortIndex].ModeFourCc,
+            TcSt.Ports[Ctx->PortIndex].AceDataStatus)) {
         *OutPort = Ctx->PortIndex;
         if (OutIsDp2Hdmi != NULL) {
-            *OutIsDp2Hdmi = (TcSt.Ports[Ctx->PortIndex].ModeFourCc == 0x494D4448u) ? TRUE : FALSE;
+            *OutIsDp2Hdmi = (TcSt.Ports[Ctx->PortIndex].ModeFourCc == NTASI_DEXT_MODE_FOURCC_HDMI) ? TRUE : FALSE;
         }
         return STATUS_SUCCESS;
     }
     for (i = 0u; i < APPLE_TYPEC_MAX_PORTS; i++) {
-        if (TcSt.Ports[i].Present == 1u && TcSt.Ports[i].DpConn != 0u) {
+        if (ntasi_dext_port_has_dp_sink(
+                TcSt.Ports[i].Present,
+                TcSt.Ports[i].DpConn,
+                TcSt.Ports[i].ModeFourCc,
+                TcSt.Ports[i].AceDataStatus)) {
             *OutPort = i;
             if (OutIsDp2Hdmi != NULL) {
-                *OutIsDp2Hdmi = (TcSt.Ports[i].ModeFourCc == 0x494D4448u) ? TRUE : FALSE;
+                *OutIsDp2Hdmi = (TcSt.Ports[i].ModeFourCc == NTASI_DEXT_MODE_FOURCC_HDMI) ? TRUE : FALSE;
             }
             return STATUS_SUCCESS;
         }
@@ -3732,6 +3786,9 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         Ctx->Status.State = APPLE_DISPEXT_STATE_ERROR;
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
+
+    /* From here on the firmware may run: no vote for a SoC sleep (DispExtSleepHoldLocked). */
+    Head->HardwareUsed = TRUE;
 
     /* Step 1: Resolve MMIO via PnP/ADT and map registers for this head */
     if (Head->CoprocBase == NULL) {
@@ -4186,12 +4243,15 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
     {
         APPLE_TYPEC_DP_STATE_REQUEST SReq;
         APPLE_TYPEC_DP_STATE_RESPONSE SResp;
+        BOOLEAN StatusOk = FALSE;
+        BOOLEAN SinkConnected = DispExtIsPortSinkConnected(Head->PortIndex, &StatusOk);
         RtlZeroMemory(&SReq, sizeof(SReq));
         RtlZeroMemory(&SResp, sizeof(SResp));
         SReq.PortIndex = Head->PortIndex;
-        if (NT_SUCCESS(DispExtCallTypeCIoctl(
+        if ((StatusOk && !SinkConnected) ||
+            (NT_SUCCESS(DispExtCallTypeCIoctl(
                 IOCTL_APPLE_TYPEC_DP_GET_STATE, &SReq, sizeof(SReq), &SResp, sizeof(SResp))) &&
-            SResp.DpConn == 0u) {
+             SResp.DpConn == 0u)) {
             Ctx->Status.DpConnected = 0u;
             return STATUS_DEVICE_NOT_CONNECTED;
         }
@@ -4610,10 +4670,215 @@ static NTSTATUS DispExtDisplayStateCallback(
     return STATUS_SUCCESS;
 }
 
+/* -------------------------------------------------------------------------
+ * SoC sleep: the dcpext0/1 roles (AppleDisplayExtSleepCore.h D1-D12)
+ *
+ * One worker drives every dcpext, so one worker casts both votes. It holds right before the wait
+ * that has no timeout (console display off) and leaves the hold right after it, whatever ended the
+ * wait: nothing else runs in between, and a stopped worker is never held (D9).
+ *
+ * A dcpext whose hardware was used since its last power loss does not vote. Its firmware keeps
+ * running when the link is down, with its own power domains on, and a SoC sleep under a running
+ * dcpext firmware hangs the Mac. Such a head counts as busy (D3) until the firmware can be powered
+ * down here; one that no display was ever connected to has never been started (D7).
+ * ------------------------------------------------------------------------- */
+
+/* The PEP's ANNOUNCE (gate ready) and QUERY (an epoch starts): bind, and say again what each
+ * member's State says. Never a stop or a start here (the worker owns those). */
+static VOID DispExtSleepGateCallback(
+    _In_opt_ PVOID Context,
+    _In_opt_ PVOID Argument1,
+    _In_opt_ PVOID Argument2)
+{
+    PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)Context;
+    uint32_t s;
+
+    if (Ctx == NULL ||
+        (Argument1 != APPLE_SOC_SLEEP_GATE_ANNOUNCE && Argument1 != APPLE_SOC_SLEEP_GATE_QUERY)) {
+        return;
+    }
+    for (s = 0u; s < DISPEXT_SLEEP_SLOTS; s++) {
+        AppleSocSleepMemberQuery(&Ctx->Sleep[s].Member, (APPLE_SOC_SLEEP_GATE *)Argument2);
+    }
+}
+
+/* D11: Services\AppleDisplayExt\Parameters DcpExtSocSleep (DWORD, absent = 0 = off). */
+static BOOLEAN DispExtSleepKnob(VOID)
+{
+    DECLARE_CONST_UNICODE_STRING(Name, L"DcpExtSocSleep");
+    WDFKEY Key = NULL;
+    ULONG Value = 0u;
+
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &Key))) {
+        return FALSE;
+    }
+    if (!NT_SUCCESS(WdfRegistryQueryULong(Key, &Name, &Value))) {
+        Value = 0u;
+    }
+    WdfRegistryClose(Key);
+    return Value != 0u;
+}
+
+/* D11: with the knob on, join the gate. Whatever fails leaves the roles without a vote and the
+ * ports as before. PASSIVE_LEVEL, before the worker starts. */
+static VOID DispExtSleepOpen(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    APPLE_SOC_SLEEP_GATE *Gate = NULL;
+    OBJECT_ATTRIBUTES Attr;
+    UNICODE_STRING Name;
+
+    if (Ctx->SleepEnabled || !DispExtSleepKnob()) {
+        return;
+    }
+    RtlInitUnicodeString(&Name, APPLE_SOC_SLEEP_GATE_CALLBACK_NAME);
+    InitializeObjectAttributes(
+        &Attr, &Name, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ExCreateCallback(&Ctx->SleepGateObject, &Attr, TRUE, TRUE))) {
+        Ctx->SleepGateObject = NULL;
+        return;
+    }
+    Ctx->SleepGateRegistration = ExRegisterCallback(Ctx->SleepGateObject, DispExtSleepGateCallback, Ctx);
+    if (Ctx->SleepGateRegistration == NULL) {
+        ObDereferenceObject(Ctx->SleepGateObject);
+        Ctx->SleepGateObject = NULL;
+        return;
+    }
+    Ctx->SleepEnabled = TRUE;
+    ExNotifyCallback(Ctx->SleepGateObject, APPLE_SOC_SLEEP_GATE_HELLO, &Gate);
+    if (Gate != NULL) {
+        DispExtSleepGateCallback(Ctx, APPLE_SOC_SLEEP_GATE_ANNOUNCE, Gate);
+    }
+}
+
+/* After the worker stopped (it left its holds): no more callbacks. */
+static VOID DispExtSleepClose(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    if (!Ctx->SleepEnabled) {
+        return;
+    }
+    Ctx->SleepEnabled = FALSE;
+    ExUnregisterCallback(Ctx->SleepGateRegistration);
+    Ctx->SleepGateRegistration = NULL;
+    ObDereferenceObject(Ctx->SleepGateObject);
+    Ctx->SleepGateObject = NULL;
+}
+
+/* D8: the role once the ADT showed the slot. It only goes from none to one value, while the slot
+ * is not held, so the gate's callback may read it at any time. Caller holds Ctx->Lock. */
+static VOID DispExtSleepSetRoleLocked(_Inout_ PDISPEXT_CONTEXT Ctx, _In_ uint32_t Slot)
+{
+    APPLE_SOC_SLEEP_MEMBER *Member = &Ctx->Sleep[Slot].Member;
+    int Role = ntasi_dext_sleep_role(Slot, Ctx->AdtSlots[Slot].Valid != FALSE, Slot);
+
+    if (Role >= 0 && Member->Role >= APPLE_SOC_ROLE_COUNT) {
+        WriteULongRelease((volatile ULONG *)&Member->Role,
+                          (ULONG)APPLE_SOC_ROLE_DCPEXT0 + (ULONG)Role);
+    }
+}
+
+/*
+ * The console display is off and the worker is about to wait for an event: hold and vote with every
+ * slot that has no reason against it. AppleTypeC is asked once (D2): a slot that cannot vote now
+ * stays up until the next event, because a retry timer would itself keep the SoC awake.
+ * Caller is the worker and holds Ctx->Lock.
+ */
+static VOID DispExtSleepHoldLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    struct ntasi_dext_sleep_inputs In;
+    uint32_t Port;
+    uint32_t s;
+    NTSTATUS Sink;
+
+    if (!Ctx->SleepEnabled) {
+        return;   /* D11 */
+    }
+    DispExtEnsureAdtScanned(Ctx);
+    Sink = DispExtFindConnectedPort(Ctx, &Port, NULL);
+
+    for (s = 0u; s < DISPEXT_SLEEP_SLOTS; s++) {
+        DISPEXT_SLEEP *Sleep = &Ctx->Sleep[s];
+
+        DispExtSleepSetRoleLocked(Ctx, s);
+        RtlZeroMemory(&In, sizeof(In));
+        In.enabled = Sleep->Member.Role < APPLE_SOC_ROLE_COUNT;
+        In.console_off = InterlockedCompareExchange(&Ctx->DisplayOff, 0, 0) != 0;
+        In.wake_asked = InterlockedCompareExchange(&Ctx->Stopping, 0, 0) != 0;
+        /* A display on any port keeps both up: the port decides which dcpext it gets. */
+        In.sink_known = NT_SUCCESS(Sink) || Sink == STATUS_DEVICE_NOT_CONNECTED;
+        In.sink_present = NT_SUCCESS(Sink);
+        In.link_asserted = Ctx->Heads[s] != NULL &&
+                           Ctx->Heads[s]->State == APPLE_DISPEXT_STATE_STREAMING;
+        In.fw = ntasi_dext_sleep_fw_class(
+            false, Ctx->Heads[s] != NULL && Ctx->Heads[s]->HardwareUsed, false, false);
+        if (ntasi_dext_sleep_veto(&Sleep->Core, &In) != NTASI_DEXT_VETO_NONE) {
+            continue;
+        }
+        (VOID)ntasi_dext_sleep_hold(&Sleep->Core, In.fw);
+        AppleSocSleepMemberStopped(&Sleep->Member);
+        if (APPLE_SOC_GATE_LOAD64(&Sleep->Member.Gen) != 0u) {
+            Sleep->Votes++;
+        }
+    }
+}
+
+/* D5, D6: the wait ended. Leave every hold before anything else; only a dcpext that never ran was
+ * held (D7), so there is no firmware to look at. Caller is the worker. */
+static VOID DispExtSleepRelease(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    uint32_t s;
+
+    for (s = 0u; s < DISPEXT_SLEEP_SLOTS; s++) {
+        if (Ctx->Sleep[s].Core.held) {
+            bool Cold = AppleSocSleepMemberStarting(&Ctx->Sleep[s].Member) != 0;
+            (VOID)ntasi_dext_sleep_release(&Ctx->Sleep[s].Core, Cold, false);
+        }
+    }
+}
+
+/* What the sleep side did, in the device's registry key. Written when the console display comes back
+ * on, never while it is off (a registry write wakes the disk). */
+static VOID DispExtSleepPublish(_In_ PDISPEXT_CONTEXT Ctx)
+{
+    static const PCWSTR Names[DISPEXT_SLEEP_SLOTS][6] = {
+        { L"SocSleep0Role", L"SocSleep0Bound", L"SocSleep0Holds",
+          L"SocSleep0Votes", L"SocSleep0Cold", L"SocSleep0Veto" },
+        { L"SocSleep1Role", L"SocSleep1Bound", L"SocSleep1Holds",
+          L"SocSleep1Votes", L"SocSleep1Cold", L"SocSleep1Veto" },
+    };
+    WDFKEY Key = NULL;
+    uint32_t s, v;
+
+    if (!Ctx->SleepEnabled) {
+        return;
+    }
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(
+            Ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &Key))) {
+        return;
+    }
+    for (s = 0u; s < DISPEXT_SLEEP_SLOTS; s++) {
+        const DISPEXT_SLEEP *Sleep = &Ctx->Sleep[s];
+        const ULONG Values[6] = {
+            Sleep->Member.Role, Sleep->Member.Gate != NULL ? 1u : 0u, Sleep->Core.holds,
+            Sleep->Votes, Sleep->Core.cold, Sleep->Core.last_veto,
+        };
+
+        for (v = 0u; v < ARRAYSIZE(Values); v++) {
+            UNICODE_STRING Name;
+
+            RtlInitUnicodeString(&Name, Names[s][v]);
+            (VOID)WdfRegistryAssignULong(Key, &Name, Values[v]);
+        }
+    }
+    WdfRegistryClose(Key);
+}
+
 static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
 {
     PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)StartContext;
     uint32_t HotplugTick = 0;
+    struct ntasi_dext_unplug Unplug;
+    ntasi_dext_unplug_reset(&Unplug);
 
     /* Short initial delay so AppleTypeC is up first */
     DispExtSleepMs(250u);
@@ -4633,16 +4898,21 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
         if (DispOff) {
             /* Zero timer wakeups during Modern Standby; wake on DisplayOn, Reconnect, or Stop. */
             TimeoutPtr = NULL;
+            KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+            DispExtSleepHoldLocked(Ctx);
+            KeReleaseMutex(&Ctx->Lock, FALSE);
         } else {
             Timeout.QuadPart = -(10LL * 10000LL); /* 10 ms poll */
             TimeoutPtr = &Timeout;
         }
         WaitSt = KeWaitForMultipleObjects(3, Events, WaitAny, Executive, KernelMode, FALSE, TimeoutPtr, NULL);
+        DispExtSleepRelease(Ctx);
         if (WaitSt == STATUS_WAIT_0) {
             break;
         }
         if (WaitSt == STATUS_WAIT_2) {
             HotplugTick = 25u; /* immediate hotplug re-check on DisplayOn */
+            DispExtSleepPublish(Ctx);
             continue;
         }
 
@@ -4685,30 +4955,32 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
 
         if (WaitSt == STATUS_WAIT_1) {
             KeClearEvent(&Ctx->ReconnectEvent);
+            ntasi_dext_unplug_reset(&Unplug);
             if (Ctx->Status.State == APPLE_DISPEXT_STATE_STREAMING && Ctx->ActiveHead != NULL) {
                 DispExtTeardownLink(Ctx, Ctx->ActiveHead);
                 DispExtSleepMs(100u);
             }
             (VOID)DispExtBringupPipeline(Ctx);
         } else if (Ctx->Status.State == APPLE_DISPEXT_STATE_STREAMING && Ctx->ActiveHead != NULL) {
-            /* While streaming, poll the active port every 50 ms for unplug */
+            /* While streaming, poll every 50 ms; DpConn==0 tears down immediately, low HPD_LEVEL after 3 distinct AppleTypeC PollTicks (~0.5-0.75 s). */
             HotplugTick++;
             if (HotplugTick >= 5u) {
-                APPLE_TYPEC_DP_STATE_REQUEST StateReq;
-                APPLE_TYPEC_DP_STATE_RESPONSE StateResp;
+                APPLE_TYPEC_STATUS_RESPONSE TcSt;
                 HotplugTick = 0;
-                RtlZeroMemory(&StateReq, sizeof(StateReq));
-                RtlZeroMemory(&StateResp, sizeof(StateResp));
-                StateReq.PortIndex = Ctx->PortIndex;
-                if (NT_SUCCESS(DispExtCallTypeCIoctl(
-                        IOCTL_APPLE_TYPEC_DP_GET_STATE,
-                        &StateReq, sizeof(StateReq),
-                        &StateResp, sizeof(StateResp))) &&
-                    StateResp.DpConn == 0u) {
-                    DispExtTeardownLink(Ctx, Ctx->ActiveHead);
+                RtlZeroMemory(&TcSt, sizeof(TcSt));
+                if (Ctx->PortIndex < APPLE_TYPEC_MAX_PORTS &&
+                    NT_SUCCESS(DispExtCallTypeCIoctl(
+                        IOCTL_APPLE_TYPEC_GET_STATUS, NULL, 0, &TcSt, sizeof(TcSt)))) {
+                    const APPLE_TYPEC_PORT_STATUS *P = &TcSt.Ports[Ctx->PortIndex];
+                    if (ntasi_dext_unplug_should_teardown(
+                            &Unplug, TcSt.PollTicks,
+                            P->Present, P->DpConn, P->ModeFourCc, P->AceDataStatus)) {
+                        DispExtTeardownLink(Ctx, Ctx->ActiveHead);
+                    }
                 }
             }
         } else {
+            ntasi_dext_unplug_reset(&Unplug);
             /* While idle/unplugged, scan ALL USB-C ports so plugging into any port works */
             uint32_t ScanPeriod = (Ctx->ActiveHead != NULL) ? 10u : 25u;
             HotplugTick++;
@@ -5028,15 +5300,20 @@ static VOID DispExtEvtIoDeviceControl(
                     RtlZeroMemory(&SReq, sizeof(SReq));
                     RtlZeroMemory(&SResp, sizeof(SResp));
                     SReq.PortIndex = Head->PortIndex;
-                    if (NT_SUCCESS(DispExtCallTypeCIoctl(
-                            IOCTL_APPLE_TYPEC_DP_GET_STATE, &SReq, sizeof(SReq), &SResp, sizeof(SResp))) &&
-                        SResp.DpConn != 0u && (SResp.LinkRateMbps == 0u || SResp.XbarLinkUp == 0u)) {
-                        APPLE_TYPEC_DP_RATE_REQUEST RReq;
-                        RtlZeroMemory(&RReq, sizeof(RReq));
-                        RReq.PortIndex = Head->PortIndex;
-                        RReq.LinkRateMbps = Head->LinkRateMbps ? Head->LinkRateMbps : 5400u;
-                        RReq.BringXbarUp = 1u;
-                        (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_SET_RATE, &RReq, sizeof(RReq), NULL, 0);
+                    {
+                        BOOLEAN StatusOk = FALSE;
+                        BOOLEAN SinkConnected = DispExtIsPortSinkConnected(Head->PortIndex, &StatusOk);
+                        if ((!StatusOk || SinkConnected) &&
+                            NT_SUCCESS(DispExtCallTypeCIoctl(
+                                IOCTL_APPLE_TYPEC_DP_GET_STATE, &SReq, sizeof(SReq), &SResp, sizeof(SResp))) &&
+                            SResp.DpConn != 0u && (SResp.LinkRateMbps == 0u || SResp.XbarLinkUp == 0u)) {
+                            APPLE_TYPEC_DP_RATE_REQUEST RReq;
+                            RtlZeroMemory(&RReq, sizeof(RReq));
+                            RReq.PortIndex = Head->PortIndex;
+                            RReq.LinkRateMbps = Head->LinkRateMbps ? Head->LinkRateMbps : 5400u;
+                            RReq.BringXbarUp = 1u;
+                            (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_SET_RATE, &RReq, sizeof(RReq), NULL, 0);
+                        }
                     }
                     /* Clear backbuffer to opaque black at the new stride before swapping
                      * so the monitor never flashes a mis-strided previous-resolution frame. */
@@ -5429,6 +5706,7 @@ static VOID DispExtResetColdHeadLocked(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_ PDI
         Head->FbIova[i] = 0u;
     }
     Head->State = APPLE_DISPEXT_STATE_INIT;
+    Head->HardwareUsed = FALSE;
 
     if (Ctx->ActiveHead == Head) {
         RtlZeroMemory(Ctx->RawTimingModes, sizeof(Ctx->RawTimingModes));
@@ -5518,6 +5796,7 @@ static NTSTATUS DispExtEvtDevicePrepareHardware(
         }
     }
 
+    DispExtSleepOpen(Ctx);
     return DispExtStartWorker(Ctx);
 }
 
@@ -5538,6 +5817,7 @@ static NTSTATUS DispExtEvtDeviceReleaseHardware(
         Ctx->DisplayStateHandle = NULL;
     }
     DispExtStopWorker(Ctx);
+    DispExtSleepClose(Ctx);
     for (h = 0u; h < DISPEXT_ADT_MAX_SLOTS; h++) {
         if (Ctx->Heads[h] != NULL) {
             DispExtFreeAvMessages(Ctx->Heads[h]);
@@ -5589,6 +5869,7 @@ static NTSTATUS DispExtEvtDeviceAdd(
         0x4d36e97du, 0xe325u, 0x11ceu, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 }
     };
     NTSTATUS Status;
+    uint32_t s;
 
     UNREFERENCED_PARAMETER(Driver);
 
@@ -5629,6 +5910,9 @@ static NTSTATUS DispExtEvtDeviceAdd(
     KeInitializeEvent(&Ctx->StopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&Ctx->ReconnectEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&Ctx->DisplayWakeEvent, SynchronizationEvent, FALSE);
+    for (s = 0u; s < DISPEXT_SLEEP_SLOTS; s++) {
+        AppleSocSleepMemberInit(&Ctx->Sleep[s].Member, APPLE_SOC_ROLE_COUNT);   /* D8: no role yet */
+    }
 
     Ctx->PortIndex = 0u;
     Ctx->Status.Version = 1u;

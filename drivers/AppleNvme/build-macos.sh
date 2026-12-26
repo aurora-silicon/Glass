@@ -13,6 +13,8 @@ readobj=${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
 out=${OUT_DIR:-$project_dir/build/apple-nvme}
 readonly_validation=${NTASI_APPLE_NVME_READONLY_VALIDATION:-0}
 internal_boot=${NTASI_APPLE_NVME_INTERNAL_BOOT:-0}
+# A disk that does not come back from a SoC sleep ends the session with its reason.
+trial_return_stop=${NTASI_APPLE_NVME_TRIAL_RETURN_STOP:-0}
 shim=$out/wdk-clang-include
 wdk_include=$wdk/Include/10.0.26100.0
 sdk_include=$sdk/Include/10.0.26100.0
@@ -69,6 +71,7 @@ flags=(
     /DAPPLE_NVME_ENABLE_DIAGNOSTICS=0
     /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00
 )
+(( trial_return_stop )) && flags+=(/DAPPLE_NVME_TRIAL_RETURN_STOP)
 sources=(
     "$driver/AppleNvmeCore.c"
     "$driver/AppleNvmePrpCore.c"
@@ -76,6 +79,7 @@ sources=(
     "$driver/AppleNvmeHibernateCore.c"
     "$driver/AppleNvmeControllerCore.c"
     "$driver/AppleNvmeBlockCore.c"
+    "$driver/AppleNvmeSleepCore.c"
     "$driver/../AppleDart/AppleSartCore.c"
     "$driver/../AppleDart/AppleSartRuntimeCore.c"
     "$driver/../AppleRtkit/AppleAscCore.c"

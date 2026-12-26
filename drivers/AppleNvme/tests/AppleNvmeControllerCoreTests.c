@@ -45,6 +45,7 @@ struct fixture {
     uint16_t completion_tag;
     uint32_t tcb_status;
     uint32_t tcb_invalidation_count;
+    uint64_t tcb_invalidated;
     uint64_t completion_result;
     bool complete_commands;
     bool interrupt_on_completion;
@@ -151,6 +152,8 @@ static void fake_write32(void *opaque, uint32_t offset, uint32_t value)
         }
     } else if (offset == NTASI_ANS_REG_NVMMU_TCB_INVAL) {
         fixture->tcb_invalidation_count++;
+        if (value < 64u)
+            fixture->tcb_invalidated |= UINT64_C(1) << value;
     } else if (offset == NTASI_ANS_REG_DB_LINEAR_ASQ) {
         complete_queue(fixture, &fixture->controller.admin, value);
         command_doorbell = true;
@@ -492,6 +495,57 @@ static void test_read_command(void)
           "I/O CQ head acknowledged");
 }
 
+/* T1: Windows reads the drive's health while each possible write is out. */
+static void test_admin_command_beside_async_write(void)
+{
+    struct fixture *fixture = &g_fixture;
+    uint64_t tags;
+
+    fixture_reset(fixture);
+    check(start_fixture(fixture) == NTASI_ANS_CONTROLLER_OK,
+          "start for the admin command beside a write");
+    tags = ntasi_ans_async_tags(fixture->controller.hw,
+                                fixture->controller.slots,
+                                NTASI_ANS_QUEUE_SLOTS);
+    check(tags != 0, "there are tags for asynchronous I/O");
+    for (uint32_t tag = 0; tag < NTASI_ANS_QUEUE_SLOTS; ++tag) {
+        struct ntasi_ans_io_completion out;
+        struct ntasi_ans_cqe *completion;
+        struct ntasi_ans_sqe command;
+
+        if ((tags >> tag & 1u) == 0)
+            continue;
+        fixture->complete_commands = false;
+        ntasi_ans_cmd_rw(&command, NTASI_ANS_CMD_WRITE, 1, 100u + tag, 0,
+                         0x200000, 0);
+        check(ntasi_ans_controller_submit_io_async(
+                  &fixture->controller, (uint8_t)tag, &command,
+                  NTASI_ANS_DMA_TO_DEVICE) == NTASI_ANS_CONTROLLER_OK,
+              "write submitted");
+        fixture->tcb_invalidated = 0;
+        fixture->complete_commands = true;
+        memset(&command, 0, sizeof(command));
+        command.opcode = NTASI_ANS_ADMIN_CMD_GET_LOG_PAGE;
+        command.prp1 = 0x300000;
+        check(ntasi_ans_controller_execute(
+                  &fixture->controller, &fixture->controller.admin, &command,
+                  NTASI_ANS_DMA_FROM_DEVICE, NULL) == NTASI_ANS_CONTROLLER_OK,
+              "health query beside a write succeeds");
+        check(fixture->tcb_invalidated != 0 &&
+                  (fixture->tcb_invalidated >> tag & 1u) == 0,
+              "the health query leaves the running write's TCB alone");
+        completion = &fixture->controller.io.memory
+                          .completions[fixture->controller.io.completion.head];
+        memset(completion, 0, sizeof(*completion));
+        completion->tag = (uint8_t)tag;
+        completion->status = fixture->controller.io.completion.phase ? 1u : 0u;
+        check(ntasi_ans_controller_drain_io_completions(
+                  &fixture->controller, &out, 1) == 1 && out.tag == tag &&
+                  (fixture->tcb_invalidated >> tag & 1u) != 0,
+              "the write's own completion invalidates it");
+    }
+}
+
 static void test_completion_acquire_ordering(void)
 {
     struct fixture *fixture = &g_fixture;
@@ -817,6 +871,7 @@ static void test_clean_stop(void)
 static void test_secure_bar_io_queue_registration(void)
 {
     struct fixture *fixture = &g_fixture;
+    struct ntasi_ans_sqe command;
     int status;
 
     fixture_reset(fixture);
@@ -837,6 +892,26 @@ static void test_secure_bar_io_queue_registration(void)
           "secure IOSQ address is programmed low/high");
     check(fixture->mmio[NTASI_ANS_REG_NVMMU_NUM / 4u] == UINT32_C(0x3f),
           "NVMMU slot count remains in the ANS aperture");
+
+    ntasi_ans_cmd_rw(&command, NTASI_ANS_CMD_WRITE, 1, 9, 0,
+                     UINT64_C(0x200000), 0);
+    fixture->io_tcbs[0].opcode = 0xff;
+    check(ntasi_ans_controller_execute(
+              &fixture->controller, &fixture->controller.io, &command,
+              NTASI_ANS_DMA_TO_DEVICE, NULL) == NTASI_ANS_CONTROLLER_OK &&
+              fixture->io_commands[0].opcode == NTASI_ANS_CMD_WRITE &&
+              fixture->io_tcbs[0].opcode == 0 &&
+              fixture->io_tcbs[0].dma_flags == NTASI_ANS_TCB_DMA_TO_DEVICE,
+          "secure BAR sync write zeroes only the TCB opcode");
+    fixture->complete_commands = false;
+    fixture->io_tcbs[1].opcode = 0xff;
+    check(ntasi_ans_controller_submit_io_async(
+              &fixture->controller, 1, &command, NTASI_ANS_DMA_TO_DEVICE) ==
+                  NTASI_ANS_CONTROLLER_OK &&
+              fixture->io_commands[1].opcode == NTASI_ANS_CMD_WRITE &&
+              fixture->io_tcbs[1].opcode == 0 &&
+              fixture->io_tcbs[1].dma_flags == NTASI_ANS_TCB_DMA_TO_DEVICE,
+          "secure BAR async write zeroes only the TCB opcode");
 
     fixture_reset(fixture);
     check(start_fixture(fixture) == NTASI_ANS_CONTROLLER_OK,
@@ -950,6 +1025,7 @@ int main(void)
     test_secure_bar_io_queue_registration();
     test_read_command();
     test_async_multi_tag_batch_drain();
+    test_admin_command_beside_async_write();
     test_completion_acquire_ordering();
     test_interrupt_delayed_claim();
     test_interrupt_handoff_exactly_once();

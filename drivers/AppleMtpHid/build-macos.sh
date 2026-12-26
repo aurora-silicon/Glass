@@ -50,6 +50,7 @@ flags=(
 sources=(
     "$driver/AppleDockChannel.c"
     "$driver/AppleKeyboardFn.c"
+    "$driver/AppleMtpSleepCore.c"
     "$driver/AppleMtpStream.c"
     "$driver/AppleMtpScmTransport.c"
     "$driver/AppleMtpProtocol.c"

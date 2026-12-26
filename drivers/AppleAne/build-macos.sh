@@ -137,7 +137,7 @@ QueryPerformanceCounter
 Sleep
 ExitProcess
 DEF
-/opt/homebrew/opt/llvm/bin/llvm-dlltool -m arm64 -d "$out/kernel32.def" -l "$out/kernel32.lib"
+${LLVM_DLLTOOL:-/opt/homebrew/opt/llvm/bin/llvm-dlltool} -m arm64 -d "$out/kernel32.def" -l "$out/kernel32.lib"
 
 "$linker" /machine:arm64 /subsystem:console /osversion:10.0 /nodefaultlib \
     /entry:mainCRTStartup /timestamp:0 /dynamicbase /nxcompat \

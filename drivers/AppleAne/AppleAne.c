@@ -182,7 +182,6 @@
 #define ANE_PEER_SETTLE_QUIET_US      10000ULL
 #define ANE_PEER_SETTLE_LIMIT_US      100000ULL
 #define ANE_PEER_POLL_100NS           (-20000LL)     /* 2 ms */
-#define ANE_PEER_IDLE_100NS           (-1000000LL)   /* 100 ms */
 #define ANE_PEER_REF_WAIT_100NS       (-300000000LL) /* 30 s */
 
 /* H16/H17 command sizes & offsets */
@@ -308,6 +307,12 @@ typedef struct _ANE_SOC_PROFILE {
     uint32_t PeerDoorbellOff;
     uint32_t PeerDoorbellValue;
     uint32_t PeerSpillDsid;
+
+    /*
+     * Power the engine off after this long without work; 0 keeps it on. Linux'
+     * autosuspend delay: the next request waits 10-18 ms for a cold boot.
+     */
+    uint32_t IdleOffMs;
 } ANE_SOC_PROFILE;
 
 static const ANE_SOC_PROFILE g_ProfileT8142 = {
@@ -331,6 +336,7 @@ static const ANE_SOC_PROFILE g_ProfileT8142 = {
     L"Apple H17 RTKit",
     L"Apple M5 ANE (T8142 H17)",
     0x1660000u, 1u, 0x0eu,
+    2000u,
 };
 
 static const ANE_SOC_PROFILE g_ProfileT6030 = {
@@ -354,6 +360,7 @@ static const ANE_SOC_PROFILE g_ProfileT6030 = {
     L"Apple H15 RTKit",
     L"Apple M3 Pro ANE (T6030 H15)",
     0u, 0u, 0u,
+    0u,
 };
 
 static const ANE_SOC_PROFILE g_ProfileT6031 = {
@@ -377,6 +384,7 @@ static const ANE_SOC_PROFILE g_ProfileT6031 = {
     L"Apple H15 RTKit",
     L"Apple M3 Max ANE (T6031 H15)",
     0u, 0u, 0u,
+    0u,
 };
 
 static const ANE_SOC_PROFILE g_ProfileT6034 = {
@@ -400,6 +408,7 @@ static const ANE_SOC_PROFILE g_ProfileT6034 = {
     L"Apple H15 RTKit",
     L"Apple M3 Max ANE (T6034 H15)",
     0u, 0u, 0u,
+    0u,
 };
 
 static const ANE_SOC_PROFILE g_ProfileT8152 = {
@@ -423,6 +432,7 @@ static const ANE_SOC_PROFILE g_ProfileT8152 = {
     L"Apple H18 RTKit",
     L"Apple M6 ANE (T8152 H18)",
     0u, 0u, 0u,
+    0u,
 };
 
 typedef struct _ANE_RTK_TX {
@@ -649,6 +659,16 @@ typedef struct _ANE_DEVICE_STATE {
     /* D3: stopped and powered off, nothing may start it before D0. */
     BOOLEAN Suspended;
     BOOLEAN ResumeToReady;
+
+    /*
+     * Idle power-off (Profile->IdleOffMs), changed under Lock. IdleOff: a READY
+     * engine that is powered off until the next request; Stage stays READY and
+     * the programs and their handles stay valid. IdleSince: interrupt time of
+     * the last work, 0 when no power-off is due.
+     */
+    BOOLEAN IdleOff;
+    volatile ULONGLONG IdleSince;
+    uint32_t IdleOffCount;
 } ANE_DEVICE_STATE;
 
 #ifndef APPLE_ANE_MCDM
@@ -3671,6 +3691,7 @@ AneRestartLocked(_Inout_ ANE_DEVICE_STATE *Dev)
     uint32_t failStep = 0u;
     NTSTATUS st = STATUS_SUCCESS;
 
+    Dev->IdleOff = FALSE;
     if (Dev->Powered) {
         st = AneCleanStop(Dev);
         if (!NT_SUCCESS(st))
@@ -3721,12 +3742,15 @@ AneInitHardwareStaged(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t TargetStage)
 
     if (Dev->Suspended)
         return STATUS_DEVICE_NOT_READY;
-    if (Dev->Stage == ANE_STAGE_READY)
+    if (Dev->Stage == ANE_STAGE_READY && !Dev->IdleOff)
         return STATUS_SUCCESS;
 
     NTSTATUS st = STATUS_SUCCESS;
     Dev->FailStep = 0u;
     Dev->LastError = 0u;
+
+    if (Dev->IdleOff)
+        return AneRestartLocked(Dev);
 
     /* The mappings of an earlier start are still there: boot on them, do not make them again. */
     if (Dev->Stage == ANE_STAGE_ERROR && Dev->Pool.Cpu)
@@ -4041,6 +4065,84 @@ AneFillCapsLocked(_Inout_ ANE_DEVICE_STATE *Dev, _Out_ ANE_CAPS_OUT *Out)
 
 #ifdef APPLE_ANE_MCDM
 
+/* --------------------------------------------------------- Idle Power-Off */
+
+/*
+ * The engine used to stay on from device start to D3. Modern Standby never sends
+ * D3, so ANE_SYS was still on when the SoC was told to sleep. Off after
+ * Profile->IdleOffMs without work, as Linux' autosuspend does; the next request
+ * boots it again and gives it back its programs.
+ */
+
+/* After work, a boot or a detach: the idle time starts now. */
+static void
+AneIdleStartLocked(_Inout_ ANE_DEVICE_STATE *Dev)
+{
+    ULONGLONG before = Dev->IdleSince;
+
+    if (AneProf(Dev)->IdleOffMs == 0u || !Dev->PeerPlumbed || !Dev->Powered)
+        return;
+    Dev->IdleSince = KeQueryInterruptTime();
+    /* A thread that already has a limit looks at the new time when it ends. */
+    if (before == 0ULL)
+        KeSetEvent(&Dev->PeerWake, IO_NO_INCREMENT, FALSE);
+}
+
+/* The time left as a relative timeout, 0 when it is over. FALSE: nothing is due. */
+static BOOLEAN
+AneIdleTimeout(_In_ const ANE_DEVICE_STATE *Dev, _Out_ LARGE_INTEGER *Timeout)
+{
+    ULONGLONG since = Dev->IdleSince;
+    ULONGLONG limit = (ULONGLONG)AneProf(Dev)->IdleOffMs * 10000ULL;
+
+    Timeout->QuadPart = 0;
+    if (since == 0ULL)
+        return FALSE;
+    ULONGLONG spent = KeQueryInterruptTime() - since;
+    if (spent < limit)
+        Timeout->QuadPart = -(LONGLONG)(limit - spent);
+    return TRUE;
+}
+
+static void
+AneIdlePowerOffLocked(_Inout_ ANE_DEVICE_STATE *Dev)
+{
+    LARGE_INTEGER left;
+    BOOLEAN ready;
+
+    /* A peer's detach and a resume start the time again. */
+    if (!Dev->Powered || Dev->PeerOn || Dev->Suspended) {
+        Dev->IdleSince = 0ULL;
+        return;
+    }
+    if (!AneIdleTimeout(Dev, &left) || left.QuadPart != 0)
+        return;
+
+    ready = Dev->Stage == ANE_STAGE_READY && Dev->Booted;
+    (void)AneCleanStop(Dev);
+    for (uint32_t i = 0; i < ANE_MAX_PROGRAMS; ++i)
+        Dev->Programs[i].OnFirmware = FALSE;
+    Dev->IdleSince = 0ULL;
+    Dev->IdleOff = ready;
+    /* An engine that failed goes off as well, but only an init starts it again. */
+    if (!ready)
+        Dev->Stage = ANE_STAGE_ERROR;
+    Dev->IdleOffCount++;
+}
+
+/* Before anything that needs the engine. */
+static NTSTATUS
+AneWakeLocked(_Inout_ ANE_DEVICE_STATE *Dev)
+{
+    if (!Dev->IdleOff)
+        return STATUS_SUCCESS;
+    if (Dev->Suspended)
+        return STATUS_DEVICE_NOT_READY;
+    Dev->FailStep = 0u;
+    Dev->LastError = 0u;
+    return AneRestartLocked(Dev);
+}
+
 NTSTATUS
 AneHwCreate(_Out_ ANE_HW_HANDLE *OutHandle)
 {
@@ -4140,6 +4242,7 @@ AneHwInit(_In_ ANE_HW_HANDLE Handle, _In_ uint32_t TargetStage)
         return STATUS_INVALID_PARAMETER;
     ExAcquireFastMutex(&dev->Lock);
     NTSTATUS st = AneInitHardwareStaged(dev, TargetStage);
+    AneIdleStartLocked(dev);
     ExReleaseFastMutex(&dev->Lock);
     return st;
 }
@@ -4185,7 +4288,7 @@ AneHwSuspend(_In_ ANE_HW_HANDLE Handle)
     ExReleaseFastMutex(&dev->Lock);
 }
 
-/* D0 after AneHwSuspend(). An engine that was not running before stays off. */
+/* D0 after AneHwSuspend(). An engine that was off before, also for idleness, stays off. */
 NTSTATUS
 AneHwResume(_In_ ANE_HW_HANDLE Handle)
 {
@@ -4196,10 +4299,11 @@ AneHwResume(_In_ ANE_HW_HANDLE Handle)
     ExAcquireFastMutex(&dev->Lock);
     if (dev->Suspended) {
         dev->Suspended = FALSE;
-        if (dev->ResumeToReady) {
+        if (dev->ResumeToReady && !dev->IdleOff) {
             dev->FailStep = 0u;
             dev->LastError = 0u;
             st = AneRestartLocked(dev);
+            AneIdleStartLocked(dev);
         }
     }
     ExReleaseFastMutex(&dev->Lock);
@@ -4245,9 +4349,12 @@ AneHwDispatch(
             status = STATUS_BUFFER_TOO_SMALL;
         } else {
             ANE_LOAD_PROGRAM_OUT outRes;
+            /* If this fails the load refuses, with its own fail step. */
+            (void)AneWakeLocked(dev);
             status = AneLoadProgramLocked(dev, (const ANE_LOAD_PROGRAM_IN *)InBuf, InLen, &outRes);
             RtlCopyMemory(OutBuf, &outRes, sizeof(outRes));
             written = sizeof(outRes);
+            AneIdleStartLocked(dev);
         }
         break;
 
@@ -4257,8 +4364,10 @@ AneHwDispatch(
             OutLen < sizeof(ANE_EXECUTE_OUT)) {
             status = STATUS_BUFFER_TOO_SMALL;
         } else {
+            (void)AneWakeLocked(dev);
             status = AneExecuteLocked(dev, (const ANE_EXECUTE_IN *)InBuf, InLen,
                                       (ANE_EXECUTE_OUT *)OutBuf, OutLen, &written);
+            AneIdleStartLocked(dev);
         }
         break;
 
@@ -4273,6 +4382,7 @@ AneHwDispatch(
 
     case IOCTL_ANE_POWER_CYCLE:
         status = AnePowerCycleLocked(dev);
+        AneIdleStartLocked(dev);
         if (OutBuf && OutLen >= sizeof(ANE_CAPS_OUT)) {
             AneFillCapsLocked(dev, (ANE_CAPS_OUT *)OutBuf);
             written = sizeof(ANE_CAPS_OUT);
@@ -4284,6 +4394,7 @@ AneHwDispatch(
         if (InBuf && InLen >= sizeof(ANE_INIT_IN))
             target = ((const ANE_INIT_IN *)InBuf)->TargetStage;
         status = AneInitHardwareStaged(dev, target);
+        AneIdleStartLocked(dev);
         if (OutBuf && OutLen >= sizeof(ANE_CAPS_OUT)) {
             AneFillCapsLocked(dev, (ANE_CAPS_OUT *)OutBuf);
             written = sizeof(ANE_CAPS_OUT);
@@ -4346,6 +4457,7 @@ AneHwExecuteExisting(
 
     NTSTATUS st = STATUS_SUCCESS;
     ExAcquireFastMutex(&dev->Lock);
+    (void)AneWakeLocked(dev);
     for (uint32_t i = 0; i < RepeatCount; ++i) {
         ANE_EXECUTE_OUT out;
         uint32_t written = 0u;
@@ -4353,6 +4465,7 @@ AneHwExecuteExisting(
         if (!NT_SUCCESS(st) || out.EventState != 1u)
             break;
     }
+    AneIdleStartLocked(dev);
     ExReleaseFastMutex(&dev->Lock);
     return st;
 }
@@ -4395,7 +4508,10 @@ AnePeerIfAttach(_In_ PVOID EngineContext, _In_ const APPLE_ANE_PEER *Peer,
     ExAcquireFastMutex(&dev->Lock);
     NTSTATUS st = dev->PeerStopping ? STATUS_DEVICE_REMOVED :
                   dev->Suspended ? STATUS_DEVICE_NOT_READY :
-                  AnePeerAttachLocked(dev, Peer, &db, &dbv, Info);
+                  AneWakeLocked(dev);
+    if (NT_SUCCESS(st))
+        st = AnePeerAttachLocked(dev, Peer, &db, &dbv, Info);
+    AneIdleStartLocked(dev);
     if (NT_SUCCESS(st)) {
         dev->PeerRevoke = Peer->Revoke;
         dev->PeerRevokeContext = Peer->Context;
@@ -4421,6 +4537,7 @@ AnePeerIfDetach(_In_ PVOID EngineContext)
     dev->PeerRevoke = NULL;
     dev->PeerRevokeContext = NULL;
     AnePeerDetachLocked(dev);
+    AneIdleStartLocked(dev);
     ExReleaseFastMutex(&dev->Lock);
 }
 
@@ -4469,7 +4586,10 @@ AnePeerCallback(_In_opt_ PVOID CallbackContext, _In_opt_ PVOID Argument1,
 /*
  * Serve the firmware while the peer is attached: the ISP's work comes while
  * no request of ours waits. Woken by the IRQ (DPC) and every 2 ms, since the
- * IRQ line is not guaranteed to be connected.
+ * IRQ line is not guaranteed to be connected. Without a peer there is only the
+ * idle power-off, one wait after the last work; with the engine off there is no
+ * timer, which would keep the SoC from sleeping in standby. Attach sets PeerWake
+ * once PeerOn is set.
  */
 static VOID
 AnePeerThread(_In_ PVOID StartContext)
@@ -4479,14 +4599,18 @@ AnePeerThread(_In_ PVOID StartContext)
 
     for (;;) {
         LARGE_INTEGER timeout;
-        timeout.QuadPart = dev->PeerOn ? ANE_PEER_POLL_100NS : ANE_PEER_IDLE_100NS;
+        BOOLEAN limited = AneIdleTimeout(dev, &timeout);
+        if (dev->PeerOn) {
+            timeout.QuadPart = ANE_PEER_POLL_100NS;
+            limited = TRUE;
+        }
         NTSTATUS wt = KeWaitForMultipleObjects(2u, objs, WaitAny, Executive, KernelMode,
-                                               FALSE, &timeout, NULL);
+                                               FALSE, limited ? &timeout : NULL, NULL);
         if (wt == STATUS_WAIT_0)
             break;
-        if (!dev->PeerOn)
-            continue;
         ExAcquireFastMutex(&dev->Lock);
+        if (!dev->PeerOn)
+            AneIdlePowerOffLocked(dev);
         if (dev->PeerOn) {
             NTSTATUS st = AnePeerServiceLocked(dev);
             if (!NT_SUCCESS(st)) {
@@ -4552,6 +4676,9 @@ AneHwPeerStart(_In_ ANE_HW_HANDLE Handle)
         return st;
     }
     dev->PeerPlumbed = TRUE;
+    ExAcquireFastMutex(&dev->Lock);
+    AneIdleStartLocked(dev);        /* the boot was before this thread */
+    ExReleaseFastMutex(&dev->Lock);
     return STATUS_SUCCESS;
 }
 
