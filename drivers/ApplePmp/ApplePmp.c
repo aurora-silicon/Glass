@@ -1332,6 +1332,40 @@ ApplePmpEvtIoDeviceControl(
         break;
     }
 
+    case IOCTL_APPLE_PMP_QUERY_FAST_DIE: {
+        PAPPLE_PMP_FAST_DIE_OUT out = NULL;
+        uint32_t effort = 0u;
+        uint64_t stamp = 0u;
+        LONGLONG noWait = 0;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+        /* Never waits: the caller asks every few milliseconds, also around a power-down. */
+        if (WdfWaitLockAcquire(ctx->Lock, &noWait) != STATUS_SUCCESS) {
+            status = STATUS_DEVICE_BUSY;
+            break;
+        }
+        /* Set before a power-down takes the lock: no register access from here on. */
+        if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) != 0) {
+            WdfWaitLockRelease(ctx->Lock);
+            status = STATUS_DEVICE_POWERED_OFF;
+            break;
+        }
+        RtlZeroMemory(out, sizeof(*out));
+        out->Version = APPLE_PMP_FAST_DIE_VERSION;
+        /* Suspended ends once the PMP is back after a power-up. */
+        if (ctx->Running && ctx->Ready && !ctx->Crashed && !ctx->Suspended &&
+            apple_pmp_report_fast_die_effort(&ctx->Report, &effort, &stamp)) {
+            out->Valid = 1u;
+            out->Effort = effort;
+            out->Stamp = stamp;
+        }
+        WdfWaitLockRelease(ctx->Lock);
+        bytes = sizeof(*out);
+        status = STATUS_SUCCESS;
+        break;
+    }
+
     case IOCTL_APPLE_PMP_AGX_HANDSHAKE: {
         PAPPLE_PMP_AGX_HANDSHAKE_IN in = NULL;
         PAPPLE_PMP_AGX_HANDSHAKE_OUT out = NULL;

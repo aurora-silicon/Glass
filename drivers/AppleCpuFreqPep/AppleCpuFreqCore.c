@@ -207,6 +207,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8142 = {
     .TransitionTimeoutUs = APPLE_CPUFREQ_PSTATE_TIMEOUT_T8142_US,
     .HasStatusCurPs = false,
     .StepUpOnly = true,
+    .PmpFastDie = true,
     .AcpiPathKind = AppleCpuFreqAcpiPathCluCpu,
     .Domains = {
         {
@@ -251,7 +252,10 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8142 = {
          * Step voltage/OPP down early at 85/91/95.5 C to stay below the HW
          * clamp and sustain unstretched 3.30-3.88 GHz on sustained all-core
          * loads while preserving full 4.46 GHz P20 turbo for single-core and
-         * short bursts. */
+         * short bursts.
+         * While the PMP publishes its effort (PmpFastDie) the die steps only
+         * back it up. With that loop in charge, a cycle counter under Linux
+         * showed no stretching at 102 C (P8 3072 MHz, E8 2964 MHz). */
         .DieWarmUpDc = 850,  .DieWarmDnDc = 810,
         .DieHotUpDc  = 910,  .DieHotDnDc  = 870,
         .DieCritUpDc = 955,  .DieCritDnDc = 920,
@@ -1685,13 +1689,74 @@ typedef struct _APPLE_CPUFREQ_PMGR_SLOT {
     uint32_t State0;
     const uint8_t *OppVal[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
     uint32_t OppSize[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
+    const uint8_t *VoltVal[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
+    uint32_t VoltSize[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
 } APPLE_CPUFREQ_PMGR_SLOT;
+
+/* ADT record layouts of the PMP's fast die-temperature loop (/arm-io/pmp/iop-pmp-nub). */
+#define PTD_RANGE_RECORD_SIZE       32u     /* name at +16, 16 bytes */
+#define FAST_DIE_CE_RECORD_SIZE     44u     /* name at +28, 16 bytes */
+#define FAST_DIE_CE_NAME_OFFSET     28u
+#define FAST_DIE_LOOP_RECORD_SIZE   132u    /* target at +0x14, Q16.16 degrees C */
+#define FAST_DIE_LOOP_TARGET_OFFSET 0x14u
 
 typedef struct _APPLE_CPUFREQ_PMGR_SCAN {
     const APPLE_CPUFREQ_SOC_PROFILE *Profile;
     APPLE_CPUFREQ_PMGR_SLOT Slots[2]; /* 0: /arm-io/pmgr, 1: /arm-io/pmgr-child */
     uint32_t LiveCpuMask[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
+    bool HasFastDieEffort;          /* ptd-range lists FAST-DIE-CE */
+    const uint8_t *CeMap;           /* fast-die-ctrl-ce-map */
+    uint32_t CeMapSize;
+    const uint8_t *Loop;            /* fast-die-ctrl-loop */
+    uint32_t LoopSize;
 } APPLE_CPUFREQ_PMGR_SCAN;
+
+static void
+CpuFreqScanPmpNub(
+    APPLE_CPUFREQ_PMGR_SCAN *Scan,
+    const char *PropName,
+    const uint8_t *PropVal,
+    uint32_t PropSize)
+{
+    uint32_t off;
+
+    if (AppleAdtStrEq(PropName, 32u, "fast-die-ctrl-ce-map")) {
+        Scan->CeMap = PropVal;
+        Scan->CeMapSize = PropSize;
+    } else if (AppleAdtStrEq(PropName, 32u, "fast-die-ctrl-loop")) {
+        Scan->Loop = PropVal;
+        Scan->LoopSize = PropSize;
+    } else if (AppleAdtStrEq(PropName, 32u, "ptd-range")) {
+        for (off = 0u; off + PTD_RANGE_RECORD_SIZE <= PropSize; off += PTD_RANGE_RECORD_SIZE) {
+            if (AppleAdtStrEq((const char *)PropVal + off + 16u, 16u, "FAST-DIE-CE"))
+                Scan->HasFastDieEffort = true;
+        }
+    }
+}
+
+/* True when Name is Want without its "-sram" ending: the cluster's own supply. */
+static bool
+IsCoreSupplyOf(const char *Name, const char *Want)
+{
+    static const char kEnd[] = "-sram";
+    uint32_t len = 0u;
+    uint32_t i;
+
+    while (len < 32u && Want[len] != '\0')
+        len++;
+    if (len <= sizeof(kEnd) - 1u || len >= 32u)
+        return false;
+    len -= (uint32_t)sizeof(kEnd) - 1u;
+    for (i = 0u; i < sizeof(kEnd); i++) {
+        if (Want[len + i] != kEnd[i])
+            return false;
+    }
+    for (i = 0u; i < len; i++) {
+        if (Name[i] != Want[i])
+            return false;
+    }
+    return Name[len] == '\0';
+}
 
 static int
 CpuFreqPmgrScanCallback(
@@ -1726,6 +1791,12 @@ CpuFreqPmgrScanCallback(
         return 1;
     }
 
+    if (depth == 3u && AppleAdtStrEq(path[1], pathLen[1], "arm-io") &&
+        AppleAdtStrEq(path[2], pathLen[2], "pmp") &&
+        AppleAdtStrEq(path[3], pathLen[3], "iop-pmp-nub")) {
+        CpuFreqScanPmpNub(scan, propName, propVal, propSize);
+        return 1;
+    }
     if (depth != 2u || !AppleAdtStrEq(path[1], pathLen[1], "arm-io"))
         return 1;
     if (AppleAdtStrEq(path[2], pathLen[2], "pmgr")) {
@@ -1757,6 +1828,9 @@ CpuFreqPmgrScanCallback(
         if (want != NULL && AppleAdtStrEq(propName, 32u, want)) {
             slot->OppVal[i] = propVal;
             slot->OppSize[i] = propSize;
+        } else if (want != NULL && IsCoreSupplyOf(propName, want)) {
+            slot->VoltVal[i] = propVal;
+            slot->VoltSize[i] = propSize;
         }
     }
     return 1;
@@ -1901,6 +1975,70 @@ ApplyAdtOppToDomain(
     return true;
 }
 
+/* Fill Out->FastDie, or leave it absent (FD-3, FD-4). Runs after the OPP ladders are resolved. */
+static void
+ResolveFastDie(APPLE_CPUFREQ_RESOLVED_PROFILE *Out, const APPLE_CPUFREQ_PMGR_SCAN *Scan)
+{
+    const APPLE_CPUFREQ_SOC_PROFILE *prof = &Out->Profile;
+    APPLE_CPUFREQ_FAST_DIE *fd = &Out->FastDie;
+    uint32_t target = 0u;
+    uint32_t off;
+    uint32_t i;
+    uint32_t s;
+
+    if (!prof->PmpFastDie || !Scan->HasFastDieEffort ||
+        prof->DomainCount > APPLE_CPUFREQ_FAST_DIE_MAX_LANES ||
+        Out->AdtOppDomainMask != (1u << prof->DomainCount) - 1u)
+        return;
+
+    /* One lane per domain, in the same order: "EACC" is ECPU0, "PACC_ANE" is PCPU0. */
+    if (Scan->CeMap == NULL ||
+        Scan->CeMapSize != prof->DomainCount * FAST_DIE_CE_RECORD_SIZE)
+        return;
+    for (i = 0u; i < prof->DomainCount; i++) {
+        const uint8_t *name = Scan->CeMap + i * FAST_DIE_CE_RECORD_SIZE + FAST_DIE_CE_NAME_OFFSET;
+        if (name[0] != (uint8_t)prof->Domains[i].Name[0] ||
+            name[1] != 'A' || name[2] != 'C' || name[3] != 'C')
+            return;
+    }
+
+    /* The lowest target of all loops, in deci-degrees. */
+    if (Scan->Loop == NULL || Scan->LoopSize < FAST_DIE_LOOP_RECORD_SIZE ||
+        (Scan->LoopSize % FAST_DIE_LOOP_RECORD_SIZE) != 0u)
+        return;
+    for (off = 0u; off < Scan->LoopSize; off += FAST_DIE_LOOP_RECORD_SIZE) {
+        uint32_t q16 = AppleAdtRd32(Scan->Loop + off + FAST_DIE_LOOP_TARGET_OFFSET);
+        uint32_t dc;
+
+        if (q16 < (50u << 16) || q16 > (125u << 16))
+            return;
+        dc = (uint32_t)(((uint64_t)q16 * 10u) >> 16);
+        if (target == 0u || dc < target)
+            target = dc;
+    }
+
+    for (i = 0u; i < prof->DomainCount; i++) {
+        const APPLE_CPUFREQ_DOMAIN_DESC *d = &prof->Domains[i];
+        const APPLE_CPUFREQ_PMGR_SLOT *slot =
+            (Scan->Slots[0].OppVal[i] != NULL) ? &Scan->Slots[0] : &Scan->Slots[1];
+        uint32_t state0 = slot->HasState0 ? slot->State0 : d->AdtState0Default;
+
+        /* Same rows as the OPP table; the second word is the supply in mV. */
+        if (slot->VoltVal[i] == NULL || slot->VoltSize[i] != slot->OppSize[i])
+            return;
+        for (s = d->MinState; s <= d->MaxState; s++) {
+            uint32_t mv = AppleAdtRd32(slot->VoltVal[i] + (s - state0) * 8u + 4u);
+
+            if (mv < 300u || mv > 2000u)
+                return;
+            fd->StatePower[i][s] = (uint64_t)Out->StateMhzStorage[i][s] * mv * mv;
+        }
+    }
+
+    fd->TargetDeciC = (int32_t)target;
+    fd->Present = true;
+}
+
 bool
 AppleCpuFreqResolveProfileFromAdt(
     uint32_t ChipId,
@@ -1976,6 +2114,7 @@ AppleCpuFreqResolveProfileFromAdt(
                     Out->AdtOppDomainMask |= (1u << i);
                 }
             }
+            ResolveFastDie(Out, &scan);
         }
     }
 
@@ -2612,6 +2751,143 @@ AppleCpuFreqThermalInit(
             ? Profile->Domains[i].ThermalMaxState[AppleCpuFreqThermalNormal]
             : 0u;
     }
+    State->FastDie = NULL;
+    State->FastDieValid = false;
+    State->FastDieBackup = false;
+    State->FastDieRising = false;
+    State->FastDieEffort = 0u;
+    State->FastDieStamp = 0u;
+    State->FastDieAskedMs = 0u;
+    State->FastDieNewsMs = 0u;
+    State->FastDiePublications = 0u;
+    State->FastDieLosses = 0u;
+}
+
+void
+AppleCpuFreqThermalUseFastDie(
+    APPLE_CPUFREQ_THERMAL_STATE *State,
+    const APPLE_CPUFREQ_FAST_DIE *FastDie)
+{
+    if (State != NULL)
+        State->FastDie = (FastDie != NULL && FastDie->Present) ? FastDie : NULL;
+}
+
+uint32_t
+AppleCpuFreqFastDieState(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    const APPLE_CPUFREQ_FAST_DIE *FastDie,
+    uint32_t Domain,
+    uint32_t Effort)
+{
+    const APPLE_CPUFREQ_DOMAIN_DESC *d = &Profile->Domains[Domain];
+    uint64_t budget;
+    uint32_t best = d->MinState;
+    uint32_t s;
+
+    if (Effort == 0u)
+        return d->MaxState;
+    if (Effort > APPLE_CPUFREQ_FAST_DIE_EFFORT_MAX)
+        Effort = APPLE_CPUFREQ_FAST_DIE_EFFORT_MAX;
+    budget = FastDie->StatePower[Domain][d->MaxState] *
+             (APPLE_CPUFREQ_FAST_DIE_EFFORT_MAX - Effort) / APPLE_CPUFREQ_FAST_DIE_EFFORT_MAX;
+    for (s = d->MinState; s <= d->MaxState; s++) {
+        if ((d->SkipStateMask & (1u << s)) == 0u && FastDie->StatePower[Domain][s] <= budget)
+            best = s;
+    }
+    return best;
+}
+
+bool
+AppleCpuFreqFastDieWanted(const APPLE_CPUFREQ_THERMAL_STATE *State)
+{
+    if (State == NULL || State->FastDie == NULL)
+        return false;
+    return State->LastDieDeciC >= APPLE_CPUFREQ_FAST_DIE_WATCH_DECIC ||
+           AppleCpuFreqFastDieBusy(State);
+}
+
+bool
+AppleCpuFreqFastDieBusy(const APPLE_CPUFREQ_THERMAL_STATE *State)
+{
+    return State != NULL && State->FastDieValid &&
+           (State->FastDieEffort != 0u || State->FastDieRising);
+}
+
+/* One usable state up from State, at most to Limit. */
+static uint32_t
+NextStateUp(const APPLE_CPUFREQ_DOMAIN_DESC *Desc, uint32_t State, uint32_t Limit)
+{
+    do {
+        State++;
+    } while (State < Limit && (Desc->SkipStateMask & (1u << State)) != 0u);
+    return State < Limit ? State : Limit;
+}
+
+static bool ThermalEvaluate(
+    APPLE_CPUFREQ_THERMAL_STATE *State,
+    int32_t DieDeciC,
+    int32_t SkinDeciC,
+    bool News);
+
+bool
+AppleCpuFreqFastDieUpdate(
+    APPLE_CPUFREQ_THERMAL_STATE *State,
+    const APPLE_CPUFREQ_FAST_DIE_SAMPLE *Sample,
+    uint64_t NowMs)
+{
+    uint32_t before[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
+    bool published;
+    bool news = false;
+    bool valid;
+    bool changed = false;
+    uint32_t i;
+
+    if (State == NULL || State->Profile == NULL || State->FastDie == NULL || Sample == NULL)
+        return false;
+    valid = State->FastDieValid;
+
+    switch (Sample->Answer) {
+    case AppleCpuFreqFastDieAnswer:
+        if (Sample->Stamp == 0u)    /* FD-18 */
+            break;
+        /* FD-8: the stamp changed after the sample before this one, so the effort is as young. */
+        published = State->FastDieStamp != 0u && Sample->Stamp != State->FastDieStamp &&
+                    NowMs - State->FastDieAskedMs <= APPLE_CPUFREQ_FAST_DIE_STALE_MS;
+        if (published)
+            State->FastDiePublications++;
+        news = published || Sample->Effort == 0u;   /* FD-17 */
+        if (news) {
+            State->FastDieEffort = Sample->Effort;
+            State->FastDieNewsMs = NowMs;
+            valid = true;
+        }
+        State->FastDieStamp = Sample->Stamp;
+        State->FastDieAskedMs = NowMs;
+        break;
+    case AppleCpuFreqFastDieNoAnswer:
+        break;
+    default:
+        State->FastDieStamp = 0u;
+        valid = false;
+        break;
+    }
+    if (valid && NowMs - State->FastDieNewsMs > APPLE_CPUFREQ_FAST_DIE_STALE_MS)
+        valid = false;
+    if (!valid) {
+        if (State->FastDieValid && Sample->Answer != AppleCpuFreqFastDieNotAsked)
+            State->FastDieLosses++;
+        State->FastDieEffort = 0u;
+    }
+    State->FastDieValid = valid;
+
+    for (i = 0u; i < State->Profile->DomainCount; i++)
+        before[i] = State->MaxState[i];
+    (void)ThermalEvaluate(State, State->LastDieDeciC, State->LastSkinDeciC, news);
+    for (i = 0u; i < State->Profile->DomainCount; i++) {
+        if (State->MaxState[i] != before[i])
+            changed = true;
+    }
+    return changed;
 }
 
 bool
@@ -2620,19 +2896,42 @@ AppleCpuFreqThermalUpdate(
     int32_t DieDeciC,
     int32_t SkinDeciC)
 {
+    if (State == NULL || State->Profile == NULL)
+        return false;
+    return ThermalEvaluate(State, DieDeciC, SkinDeciC, false);
+}
+
+/* News: called for an effort that is news, the only time a ceiling may rise under the PMP (FD-9). */
+static bool
+ThermalEvaluate(
+    APPLE_CPUFREQ_THERMAL_STATE *State,
+    int32_t DieDeciC,
+    int32_t SkinDeciC,
+    bool News)
+{
     const APPLE_CPUFREQ_THERMAL_CFG *cfg;
     APPLE_CPUFREQ_THERMAL_LEVEL prev;
     APPLE_CPUFREQ_THERMAL_LEVEL next;
     uint32_t i;
-
-    if (State == NULL || State->Profile == NULL)
-        return false;
 
     cfg = &State->Profile->Thermal;
     prev = State->Level;
     next = prev;
     State->LastDieDeciC = DieDeciC;
     State->LastSkinDeciC = cfg->UseSkinTemp ? SkinDeciC : 0;
+
+    /* While the PMP limits the die, the steps below see it only from the ADT target on (FD-2),
+     * and until it is below that target again by the warm step's hysteresis (FD-7). */
+    if (State->FastDie != NULL && State->FastDieValid) {
+        if (DieDeciC >= State->FastDie->TargetDeciC)
+            State->FastDieBackup = true;
+        else if (DieDeciC <= State->FastDie->TargetDeciC - (cfg->DieWarmUpDc - cfg->DieWarmDnDc))
+            State->FastDieBackup = false;
+        if (!State->FastDieBackup)
+            DieDeciC = INT32_MIN;
+    } else {
+        State->FastDieBackup = false;
+    }
 
     if (DieDeciC >= cfg->DieCritUpDc ||
         (cfg->UseSkinTemp && SkinDeciC >= cfg->SkinCritUpDc)) {
@@ -2664,8 +2963,28 @@ AppleCpuFreqThermalUpdate(
     }
 
     State->Level = next;
-    for (i = 0; i < State->Profile->DomainCount; i++)
-        State->MaxState[i] = State->Profile->Domains[i].ThermalMaxState[next];
+    State->FastDieRising = false;
+    for (i = 0; i < State->Profile->DomainCount; i++) {
+        const APPLE_CPUFREQ_DOMAIN_DESC *d = &State->Profile->Domains[i];
+        uint32_t limit = d->ThermalMaxState[next];
+
+        if (State->FastDie != NULL && State->FastDieValid) {
+            uint32_t effort = (State->FastDieEffort >> (i * 8u)) & 0xFFu;
+            uint32_t fast = AppleCpuFreqFastDieState(State->Profile, State->FastDie, i, effort);
+
+            if (fast < limit)
+                limit = fast;
+            if (limit > State->MaxState[i]) {
+                uint32_t up = News ? NextStateUp(d, State->MaxState[i], limit)
+                                   : State->MaxState[i];
+
+                if (up != limit)
+                    State->FastDieRising = true;
+                limit = up;
+            }
+        }
+        State->MaxState[i] = limit;
+    }
     return next != prev;
 }
 
