@@ -53,6 +53,7 @@ run_suite aop-afk     AppleAopAfkCore.c   "$root/AppleAopAudioCore.c"
 run_suite aop-boot    AppleAopBootCore.c  "$root/AppleAopAudioCore.c"
 run_suite aop-capture AppleAopCaptureCore.c "$admac"
 run_suite aop-t8152   AppleAopT8152Core.c "-DNTASI_SPKSAFE_OUTPUT_AUTHORISED=1 $root/AppleAopAudioCore.c $tas2764 $cs42l84 $spksafe"
+run_suite aop-sleep   AppleAopSleepCore.c
 run_suite aop-t8142   AppleAopT8142Core.c "-DNTASI_SPKSAFE_OUTPUT_AUTHORISED=1 $root/AppleAopT8152Core.c $root/AppleAopAudioCore.c $tas2764 $cs42l84 $spksafe"
 run_suite aop-t6030   AppleAopT6030Core.c "-DNTASI_SPKSAFE_OUTPUT_AUTHORISED=1 $root/AppleAopT8152Core.c $root/AppleAopAudioCore.c $tas2764 $cs42l84 $spksafe -lm"
 

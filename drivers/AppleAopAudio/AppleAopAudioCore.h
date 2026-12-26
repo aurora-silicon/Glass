@@ -104,6 +104,7 @@
 #define NTASI_AOP_AFK_OPC_SEND         0xa2u
 #define NTASI_AOP_AFK_OPC_RECV         0x85u
 #define NTASI_AOP_AFK_OPC_START_ACK    0x86u
+#define NTASI_AOP_AFK_OPC_SLEEP_ACK    0x87u
 #define NTASI_AOP_AFK_OPC_SHUTDOWN_ACK 0xc1u
 
 /* -- EPIC constants (aop.rs:53-63, aop_audio.rs:45) --------------------- */

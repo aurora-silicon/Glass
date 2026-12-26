@@ -59,11 +59,19 @@ discovers the audio service and microphone configuration succeeds.
 - `AppleAopAfkCore.c`, `AppleAopAudioCore.c`: AFK/EPIC transport and service
   codecs.
 - `AppleAopCaptureCore.c`: stream and ADMAC planning.
+- `AppleAopSleepCore.c`: the AOP's side of a SoC sleep (endpoint SLEEP, AP
+  idle, and the way back), after Linux `aop.rs`.
 - `AppleAopIoctl.h`: read-only telemetry contract.
 
 Start telemetry is signature-bearing V3 with a sampled bitmap. Unsampled zero
 values are reported as absent, configuration echoes are distinguished from
 hardware readbacks, and the decoder derives field offsets from the C header.
+
+On the T8142 profile, a driver-key DWORD `SocSleep=1` lets the driver put the
+AOP's endpoints to sleep for the SoC sleep gate. This happens only when the
+display is off, no stream or clock is running, and the amps are idle. The
+value is off by default. State and counters are published as
+`AppleAopSleepV1` on the device key.
 
 ## Build and test
 
