@@ -25,7 +25,7 @@ enum agxw_profile_id
     /* Compatibility alias for multi-GPU callers referencing T6030 by chip ID. */
     AGXW_PROFILE_T6030 = AGXW_PROFILE_J514S,
     /* J804 / J873 (T8152, Apple M6 G18G, macOS 27.0 / 26A428 & 27.2 / 26B123):
-     * unified ACPI\AURA8151 (GPU+DCP) / ACPI\AURA8152 (render-only) adapter with
+     * unified ACPI\AURA8151 (GPU+DCP) adapter with
      * 42-bit IAS / 42-bit OAS UAT, dual ASCWrap-v8 post-office mailboxes, and
      * HAL400 UMA/SMA firmware backend (DRM_ASAHI_GPU_HAL_300 uAPI). */
     AGXW_PROFILE_J804 = 6,

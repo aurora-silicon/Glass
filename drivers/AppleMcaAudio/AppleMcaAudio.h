@@ -454,6 +454,9 @@ typedef struct _NTASI_MCA_RENDER {
     /* How many periods have been handed to the controller.  Used to decide
      * how far ahead of the hardware the refill is allowed to get. */
     ULONG64 PeriodsQueued;
+
+    /* 2-way LR4 crossover state (80 Hz woofer subsonic HPF + 2 kHz split). */
+    struct ntasi_mca_xover_state Xover;
 } NTASI_MCA_RENDER, *PNTASI_MCA_RENDER;
 
 #define NTASI_MCA_MAX_PENDING_NOTIFIES 16u

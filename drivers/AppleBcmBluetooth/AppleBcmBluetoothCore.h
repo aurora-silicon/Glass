@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define APPLE_BCM4378_BT_DEVICE_ID           0x5f69u
 #define APPLE_BCM4387_BT_DEVICE_ID           0x5f71u
 #define APPLE_BCM4388_BT_DEVICE_ID           0x5f72u
 #define APPLE_BCM_BT_SYNTHETIC_BAR0_SIZE     0x00010000u
@@ -398,23 +399,48 @@ int AppleBcmBtPlanBar2Access(uint32_t MappedLength, uint32_t Bar2Offset,
  * actually live -- the exact shape of the defect that has frozen this machine
  * three times.
  *
- * BCM4387 is deliberately NOT given a table entry. Its correct bring-up also
- * needs the 4387-only `clear_pciecfg_subsystem_ctrl_bit19` errata workaround
- * (hci_bcm4377.c:2496), a different calibration selector
- * (bcm4387_send_calibration, :1191-1202) and `brcmbt4387*` firmware names, none
- * of which exist here and none of which have ever run. Publishing a
- * half-populated entry would make an untested part look supported; returning
- * NULL makes the driver stop with a named telemetry code instead.
+ * Every supported variant (BCM4378, BCM4387, BCM4388) therefore carries its
+ * own verified windows, OTP/BAR2 offsets, subsystem-control errata, manifest
+ * PCI ID, and calibration selector. Unknown IDs fail closed with NULL.
  * ------------------------------------------------------------------ */
+enum APPLE_BCM_BT_CALIBRATION_MODE {
+    /* BCM4388 always sends the beamforming calibration blob. */
+    AppleBcmBtCalAlwaysBf = 0,
+    /* BCM4378 sends beamforming calibration on b1/b3, else regular. */
+    AppleBcmBtCalB1B3 = 1,
+    /* BCM4387 sends beamforming calibration on c2, else regular. */
+    AppleBcmBtCalC2 = 2,
+};
+
+/*
+ * Per-chip variant constants from hci_bcm4377.c's bcm4377_hw_variants[] and
+ * bcm4377_devid_table[] (BCM4378 0x5f69, BCM4387 0x5f71, BCM4388 0x5f72).
+ * Unknown device IDs fail closed with NULL from AppleBcmBtGetVariant().
+ */
 typedef struct _APPLE_BCM_BT_VARIANT {
-    uint16_t PciDeviceId;   /* PCI device id, from bcm4377_devid_table */
-    uint16_t ChipId;        /* bcm4377_hw.id -- NOT the PCI device id */
-    uint32_t OtpOffset;     /* bcm4377_hw.otp_offset, an offset within BAR0 */
-    uint32_t Bar2Offset;    /* bcm4377_hw.bar2_offset */
+    uint16_t PciDeviceId;         /* PCI device id, from bcm4377_devid_table */
+    uint16_t ChipId;              /* bcm4377_hw.id -- NOT the PCI device id */
+    uint32_t OtpOffset;           /* bcm4377_hw.otp_offset, offset within BAR0 */
+    uint32_t Bar2Offset;          /* bcm4377_hw.bar2_offset */
+    uint32_t Bar0Window1;         /* config offset 0x80 */
+    uint32_t Bar0Window2;         /* config offset 0x70 */
+    uint32_t Core2Window1;        /* config offset 0x74 */
+    uint32_t Core2Window2;        /* config offset 0x78 */
+    uint32_t Bar2Window;          /* config offset 0x84 */
+    uint8_t HasCore2Window2;      /* 1 when offset 0x78 is programmed */
+    uint8_t ClearSubsysCtrlBit19; /* 1 for BCM4387 subsystem-control erratum */
+    uint8_t CalibrationMode;      /* APPLE_BCM_BT_CALIBRATION_MODE */
+    const char *ManifestPciId;    /* expected pci.bluetooth manifest string */
 } APPLE_BCM_BT_VARIANT;
 
-/* Returns NULL for any device id this driver has no measured constants for. */
+/* Returns NULL for any device id this driver has no verified constants for. */
 const APPLE_BCM_BT_VARIANT *AppleBcmBtGetVariant(uint16_t PciDeviceId);
+
+/* Per-variant BAR0/BAR2 coverage check using Variant->OtpOffset and
+ * Variant->Bar2Offset. Returns 1 when both apertures are large enough. */
+int AppleBcmBtVariantValidateBarCoverage(const APPLE_BCM_BT_VARIANT *Variant,
+                                         uint32_t Bar0Length,
+                                         uint32_t Bar2Length);
 
 /* Extracts the device id from a raw read of configuration dword 0x00
  * (vendor in the low half, device in the high half). */
@@ -464,6 +490,8 @@ typedef struct _APPLE_BCM_BT_CONFIG_WINDOWS {
 } APPLE_BCM_BT_CONFIG_WINDOWS;
 
 void AppleBcmBt4388GetConfigWindows(APPLE_BCM_BT_CONFIG_WINDOWS *Windows);
+int AppleBcmBtVariantGetConfigWindows(const APPLE_BCM_BT_VARIANT *Variant,
+                                      APPLE_BCM_BT_CONFIG_WINDOWS *Windows);
 
 /*
  * Classify cold versus warm state from configuration space before touching a
@@ -507,6 +535,14 @@ const char *AppleBcmBtStartPathName(uint8_t Path);
 /* Applies BCM4388's read-modify-write rule to the raw offset-0x88
  * subsystem-control dword: set bit 16, leave bit 19 untouched. */
 uint32_t AppleBcmBt4388ApplySubsystemControl(uint32_t CurrentValue);
+/* Applies Variant's read-modify-write rule to offset 0x88: sets bit 16 for
+ * every variant and clears bit 19 only when Variant->ClearSubsysCtrlBit19. */
+uint32_t AppleBcmBtVariantApplySubsystemControl(
+    const APPLE_BCM_BT_VARIANT *Variant, uint32_t CurrentValue);
+/* Returns 1 when Variant should push the beamforming calibration blob for the
+ * given OTP Stepping token, 0 when it should push the regular calibration blob. */
+int AppleBcmBtVariantUsesBeamformingCalibration(
+    const APPLE_BCM_BT_VARIANT *Variant, const char *Stepping);
 
 /* Type-0 header fields this module reads. */
 #define APPLE_BCM_BT_CFG_VENDOR_DEVICE       0x00u

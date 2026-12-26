@@ -3170,6 +3170,8 @@ BOOLEAN AgxwStandardQuarantined(const AGXW_ALLOCATION *Allocation)
 
 static BOOLEAN AgxwPrimaryWritesNamePrimary(const AGXW_PRIMARY_WRITE_SET *Set)
 {
+    if (Set->DirectScanoutPinCount != 0u)
+        return TRUE;
     for (uint32_t i = 0; i < Set->Count; i++) {
         PAGXW_ALLOCATION a = Set->Pages[i].Reference.Allocation;
         if (a != NULL && (AgxwStandardPrimary(a) || a->DirectScanout))
@@ -3185,6 +3187,12 @@ VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER Adapter,
     if (Adapter == NULL || Set == NULL || *Set == NULL) return;
     /* B3: the set's written pages stay referenced for the boot; count them
      * once, here, so WriteSetsLive falls for the allocations it names. */
+    for (uint32_t i = 0; i < (*Set)->DirectScanoutPinCount; i++) {
+        if ((*Set)->DirectScanoutPins[i].Write &&
+            (*Set)->DirectScanoutPins[i].Allocation != NULL)
+            (VOID)InterlockedIncrement(
+                &(*Set)->DirectScanoutPins[i].Allocation->QuarantinedWriteRefs);
+    }
     for (uint32_t i = 0; i < (*Set)->Count; i++)
         if ((*Set)->Pages[i].Write && !(*Set)->Pages[i].NonPrimaryShadowWrite &&
             (*Set)->Pages[i].Reference.Allocation != NULL)
@@ -3234,7 +3242,8 @@ VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter,
         AgxwPrimaryWritesQuarantineLocked(Adapter, Set);
         return;
     }
-    if (set->Acquired && !set->HasPrimaryPages && !set->HasNonPrimaryShadowWrites) {
+    if (set->Acquired && !set->HasPrimaryPages && !set->HasNonPrimaryShadowWrites &&
+        set->DirectScanoutPinCount == 0u) {
 #ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
         AGXW_PRIMARY_WRITE_SET *cached =
             (AGXW_PRIMARY_WRITE_SET *)Adapter->G17PrimaryWriteCache;
@@ -3250,6 +3259,7 @@ VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter,
             set->HasStandardPrimaryPages = FALSE;
             set->HasNonPrimaryShadowWrites = FALSE;
             set->DirectWriteRangeCount = 0u;
+            set->DirectScanoutPinCount = 0u;
             Adapter->G17PrimaryWriteCache = set;
         } else {
             ExFreePoolWithTag(set, 'wPGA');
@@ -3261,6 +3271,20 @@ VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter,
         return;
     }
     wake_display = AgxwPrimaryWritesNamePrimary(set);
+    for (uint32_t i = 0; i < set->DirectScanoutPinCount; i++) {
+        PAGXW_ALLOCATION a = set->DirectScanoutPins[i].Allocation;
+        if (a != NULL && AgxwAllocationValid(a, Adapter)) {
+            if (set->DirectScanoutPins[i].Write) {
+                if (InterlockedDecrement(&a->PrimaryWriteReferenceCount) < 0)
+                    (VOID)InterlockedExchange(&a->PrimaryWriteReferenceCount, 0);
+            }
+            if (InterlockedDecrement(&a->SubmissionReferenceCount) < 0)
+                (VOID)InterlockedExchange(&a->SubmissionReferenceCount, 0);
+        }
+        set->DirectScanoutPins[i].Allocation = NULL;
+        set->DirectScanoutPins[i].Write = FALSE;
+    }
+    set->DirectScanoutPinCount = 0u;
     for (uint32_t i = 0; i < set->Count; i++) {
         if (set->Pages[i].NonPrimaryShadowWrite &&
             set->Pages[i].Reference.Allocation != NULL) {
@@ -3300,6 +3324,7 @@ VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter,
             set->HasStandardPrimaryPages = FALSE;
             set->HasNonPrimaryShadowWrites = FALSE;
             set->DirectWriteRangeCount = 0u;
+            set->DirectScanoutPinCount = 0u;
             Adapter->G17PrimaryWriteCache = set;
         } else {
             ExFreePoolWithTag(set, 'wPGA');
@@ -3669,10 +3694,12 @@ NTSTATUS AgxwSyncLinkedCdmStreamForGpuLocked(
     len = EndVa - BaseVa;
     if (len > UINT64_C(0x100000))
         len = UINT64_C(0x100000);
+    RtlZeroMemory(&walk_cache, sizeof(walk_cache));
     {
         ULONG q_before = Adapter->ShadowCopyInQueueCount;
         LONG64 f_before = Adapter->ShadowCopyInFlushes;
-        status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(Adapter, VmId, BaseVa, len);
+        status = AgxwSyncNonPrimaryShadowRangeCachedForGpuLocked(
+            Adapter, VmId, BaseVa, len, &walk_cache);
         if (!NT_SUCCESS(status))
             return status;
         if ((Adapter->ShadowCopyInQueueCount != q_before ||
@@ -3688,7 +3715,6 @@ NTSTATUS AgxwSyncLinkedCdmStreamForGpuLocked(
      * (AGX_CDM_BLOCK_TYPE_STREAM_LINK = 1, matching HK_CMD_BO_SIZE) so
      * shadow-backed continuation chunks are never read as stale/zero memory by
      * CDM. */
-    RtlZeroMemory(&walk_cache, sizeof(walk_cache));
     va = BaseVa;
     chunk_end = BaseVa + len;
     visited[0] = BaseVa;
@@ -3736,8 +3762,8 @@ NTSTATUS AgxwSyncLinkedCdmStreamForGpuLocked(
             if (!seen) {
                 ULONG q_before = Adapter->ShadowCopyInQueueCount;
                 LONG64 f_before = Adapter->ShadowCopyInFlushes;
-                status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
-                    Adapter, VmId, target, UINT64_C(0x20000));
+                status = AgxwSyncNonPrimaryShadowRangeCachedForGpuLocked(
+                    Adapter, VmId, target, UINT64_C(0x20000), &walk_cache);
                 if (!NT_SUCCESS(status))
                     return status;
                 if (!with_return &&
@@ -3879,6 +3905,7 @@ static NTSTATUS AgxwPrimaryWritesEnsureCapacityLocked(
             new_set->AcquiredUatGeneration = 0u;
             new_set->AcquiredShadowGeneration = 0u;
             new_set->DirectWriteRangeCount = 0u;
+            new_set->DirectScanoutPinCount = 0u;
         }
     }
 #endif
@@ -3901,6 +3928,55 @@ static NTSTATUS AgxwPrimaryWritesEnsureCapacityLocked(
     *Set = new_set;
     return STATUS_SUCCESS;
 }
+
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+static NTSTATUS AgxwPrimaryWritesAddDirectScanoutPinLocked(
+    PAGXW_ADAPTER Adapter,
+    uint32_t VmId,
+    PAGXW_ALLOCATION Allocation,
+    uint64_t StartVa,
+    uint64_t EndVa,
+    BOOLEAN Write,
+    AGXW_PRIMARY_WRITE_SET **Set,
+    uint32_t *FailSiteOut)
+{
+    AGXW_PRIMARY_WRITE_SET *set = *Set;
+    NTSTATUS status;
+    uint32_t pi;
+
+    if (set == NULL) {
+        status = AgxwPrimaryWritesEnsureCapacityLocked(Adapter, VmId, 1u, Set);
+        if (!NT_SUCCESS(status)) {
+            if (FailSiteOut != NULL) *FailSiteOut = 6u;
+            return status;
+        }
+        set = *Set;
+    }
+    if (set->DirectScanoutPinCount >= 8u) {
+        if (FailSiteOut != NULL) *FailSiteOut = 6u;
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (InterlockedIncrement(&Allocation->SubmissionReferenceCount) <= 0) {
+        (VOID)InterlockedDecrement(&Allocation->SubmissionReferenceCount);
+        if (FailSiteOut != NULL) *FailSiteOut = 9u;
+        return STATUS_INTEGER_OVERFLOW;
+    }
+    if (Write &&
+        InterlockedIncrement(&Allocation->PrimaryWriteReferenceCount) <= 0) {
+        (VOID)InterlockedDecrement(&Allocation->PrimaryWriteReferenceCount);
+        (VOID)InterlockedDecrement(&Allocation->SubmissionReferenceCount);
+        if (FailSiteOut != NULL) *FailSiteOut = 10u;
+        return STATUS_INTEGER_OVERFLOW;
+    }
+    pi = set->DirectScanoutPinCount++;
+    set->DirectScanoutPins[pi].Allocation = Allocation;
+    set->DirectScanoutPins[pi].StartVa = StartVa;
+    set->DirectScanoutPins[pi].EndVa = EndVa;
+    set->DirectScanoutPins[pi].Write = Write;
+    set->HasPrimaryPages = TRUE;
+    return STATUS_SUCCESS;
+}
+#endif
 
 NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     const struct agxw_submit_private *Private, uint32_t Bytes,
@@ -4016,6 +4092,8 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
                 if (cand_dev->DirectReadRangeCacheEpoch == 0u) {
                     RtlZeroMemory(cand_dev->DirectReadRangeCache,
                                   sizeof(cand_dev->DirectReadRangeCache));
+                    RtlZeroMemory(cand_dev->DirectScanoutRangeCache,
+                                  sizeof(cand_dev->DirectScanoutRangeCache));
                     cand_dev->DirectReadRangeCacheEpoch = 1u;
                 }
             }
@@ -4064,6 +4142,10 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
         BOOLEAN range_hit_direct_wb = FALSE;
         uint64_t direct_run_start = 0u;
         uint64_t direct_run_end = 0u;
+        PAGXW_ALLOCATION ds_run_alloc = NULL;
+        uint64_t ds_run_start = 0u;
+        uint64_t ds_run_end = 0u;
+        BOOLEAN ds_range_pure = TRUE;
 #endif
         if (i < read_count) {
 #ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
@@ -4105,6 +4187,48 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
             }
         }
 #ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+        if (range_cache_dev != NULL &&
+            (set == NULL || set->DirectScanoutPinCount < 8u)) {
+            BOOLEAN range_is_write = (i >= read_count) ? TRUE : FALSE;
+            PAGXW_ALLOCATION ds_cached = NULL;
+            for (uint32_t ds_i = 0u; ds_i < 8u; ds_i++) {
+                if (range_cache_dev->DirectScanoutRangeCache[ds_i].Epoch == range_cache_epoch &&
+                    range_cache_dev->DirectScanoutRangeCache[ds_i].Writable == range_is_write &&
+                    range_cache_dev->DirectScanoutRangeCache[ds_i].StartVa == start_va &&
+                    range_cache_dev->DirectScanoutRangeCache[ds_i].EndVa == end_va &&
+                    range_cache_dev->DirectScanoutRangeCache[ds_i].Allocation != NULL) {
+                    ds_cached = range_cache_dev->DirectScanoutRangeCache[ds_i].Allocation;
+                    break;
+                }
+            }
+            if (ds_cached != NULL &&
+                AgxwAllocationValid(ds_cached, Adapter) &&
+                ds_cached->DirectScanout && !AgxwStandardPrimary(ds_cached) &&
+                AgxwPrimaryWriteAllocationValid(ds_cached) &&
+                ds_cached->ShadowPageCount != 0u &&
+                ds_cached->FallbackRecords != NULL) {
+                prev_alloc = NULL;
+                if (shadow_run_alloc != NULL) {
+                    status = AgxwSyncAllocationShadowRunForGpuLocked(
+                        Adapter, shadow_run_alloc, shadow_run_start,
+                        shadow_run_count);
+                    shadow_run_alloc = NULL;
+                    shadow_run_count = 0u;
+                    if (!NT_SUCCESS(status)) {
+                        fail_site = 8u; fail_range = shadow_run_range;
+                        fail_detail = shadow_run_va; goto Fail;
+                    }
+                }
+                status = AgxwPrimaryWritesAddDirectScanoutPinLocked(
+                    Adapter, VmId, ds_cached, start_va, end_va, range_is_write,
+                    Set, &fail_site);
+                if (!NT_SUCCESS(status)) {
+                    fail_range = i; fail_detail = start_va; goto Fail;
+                }
+                set = *Set;
+                continue;
+            }
+        }
         if (i >= read_count && range_cache_dev != NULL &&
             (set == NULL || set->DirectWriteRangeCount < 20u) &&
             agxw_direct_range_cache_lookup(
@@ -4157,6 +4281,21 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
                     (i < read_count && status == STATUS_ACCESS_DENIED &&
                      walk_result == NTASI_AGX_UAT_OK)) {
                     prev_alloc = NULL;
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+                    ds_range_pure = FALSE;
+                    if (ds_run_alloc != NULL) {
+                        status = AgxwPrimaryWritesAddDirectScanoutPinLocked(
+                            Adapter, VmId, ds_run_alloc, ds_run_start, ds_run_end,
+                            i >= read_count, Set, &fail_site);
+                        ds_run_alloc = NULL;
+                        ds_run_start = 0u;
+                        ds_run_end = 0u;
+                        if (!NT_SUCCESS(status)) {
+                            fail_range = i; fail_detail = va; goto Fail;
+                        }
+                        set = *Set;
+                    }
+#endif
                     if (shadow_run_alloc != NULL) {
                         status = AgxwSyncAllocationShadowRunForGpuLocked(
                             Adapter, shadow_run_alloc, shadow_run_start,
@@ -4202,6 +4341,21 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
             }
             if (status == STATUS_NOT_FOUND) {
                 prev_alloc = NULL;
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+                ds_range_pure = FALSE;
+                if (ds_run_alloc != NULL) {
+                    status = AgxwPrimaryWritesAddDirectScanoutPinLocked(
+                        Adapter, VmId, ds_run_alloc, ds_run_start, ds_run_end,
+                        i >= read_count, Set, &fail_site);
+                    ds_run_alloc = NULL;
+                    ds_run_start = 0u;
+                    ds_run_end = 0u;
+                    if (!NT_SUCCESS(status)) {
+                        fail_range = i; fail_detail = va; goto Fail;
+                    }
+                    set = *Set;
+                }
+#endif
                 if (shadow_run_alloc != NULL) {
                     status = AgxwSyncAllocationShadowRunForGpuLocked(
                         Adapter, shadow_run_alloc, shadow_run_start,
@@ -4329,6 +4483,21 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
             if (!allocation->Plan.primary && !allocation->DirectScanout) {
                 BOOLEAN needs_source_sync =
                     AgxwAllocationShadowNeedsSourceCoherency(allocation);
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+                ds_range_pure = FALSE;
+                if (ds_run_alloc != NULL) {
+                    status = AgxwPrimaryWritesAddDirectScanoutPinLocked(
+                        Adapter, VmId, ds_run_alloc, ds_run_start, ds_run_end,
+                        i >= read_count, Set, &fail_site);
+                    ds_run_alloc = NULL;
+                    ds_run_start = 0u;
+                    ds_run_end = 0u;
+                    if (!NT_SUCCESS(status)) {
+                        fail_range = i; fail_detail = va; goto Fail;
+                    }
+                    set = *Set;
+                }
+#endif
                 if (i < read_count && needs_source_sync) {
                     if (shadow_run_alloc == allocation &&
                         shadow_run_start + shadow_run_count == page_index) {
@@ -4445,6 +4614,59 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
                               (page_index & 0xffffu);
                 status = STATUS_DEVICE_BUSY; goto Fail;
             }
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+            if (allocation->DirectScanout && !AgxwStandardPrimary(allocation) &&
+                record->State == 2u &&
+                record->Allocation == allocation &&
+                record->PageIndex == page_index &&
+                record->Lookup.Allocation == allocation &&
+                record->Lookup.PageIndex == page_index &&
+                record->Lookup.PhysicalAddress == page_base &&
+                record->Lookup.Generation != 0u &&
+                record->Backing.PhysicalPages != NULL &&
+                record->Backing.PhysicalPages[0] == page_base &&
+                record->Page.bound != 0u &&
+                record->Page.source_count == NTASI_AGX_BO_SHADOW_MAX_SUBPAGES) {
+                if (ds_run_alloc == allocation && ds_run_end == va) {
+                    ds_run_end = va + NTASI_AGX_UAT_PAGE_SIZE;
+                    continue;
+                }
+                if (ds_run_alloc != NULL) {
+                    ds_range_pure = FALSE;
+                    status = AgxwPrimaryWritesAddDirectScanoutPinLocked(
+                        Adapter, VmId, ds_run_alloc, ds_run_start, ds_run_end,
+                        i >= read_count, Set, &fail_site);
+                    ds_run_alloc = NULL;
+                    ds_run_start = 0u;
+                    ds_run_end = 0u;
+                    if (!NT_SUCCESS(status)) {
+                        fail_range = i; fail_detail = va; goto Fail;
+                    }
+                    set = *Set;
+                }
+                if (set == NULL || set->DirectScanoutPinCount < 8u) {
+                    ds_run_alloc = allocation;
+                    ds_run_start = va;
+                    ds_run_end = va + NTASI_AGX_UAT_PAGE_SIZE;
+                    continue;
+                }
+                ds_range_pure = FALSE;
+            } else {
+                ds_range_pure = FALSE;
+                if (ds_run_alloc != NULL) {
+                    status = AgxwPrimaryWritesAddDirectScanoutPinLocked(
+                        Adapter, VmId, ds_run_alloc, ds_run_start, ds_run_end,
+                        i >= read_count, Set, &fail_site);
+                    ds_run_alloc = NULL;
+                    ds_run_start = 0u;
+                    ds_run_end = 0u;
+                    if (!NT_SUCCESS(status)) {
+                        fail_range = i; fail_detail = va; goto Fail;
+                    }
+                    set = *Set;
+                }
+            }
+#endif
             status = AgxwPrimaryWritesEnsureCapacityLocked(
                 Adapter, VmId, capacity, Set);
             if (!NT_SUCCESS(status)) {
@@ -4486,6 +4708,43 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
             }
         }
 #ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+        if (ds_run_alloc != NULL) {
+            PAGXW_ALLOCATION cache_alloc = ds_run_alloc;
+            BOOLEAN can_cache =
+                ds_range_pure && ds_run_start == start_va && ds_run_end == end_va &&
+                range_cache_dev != NULL;
+            status = AgxwPrimaryWritesAddDirectScanoutPinLocked(
+                Adapter, VmId, ds_run_alloc, ds_run_start, ds_run_end,
+                i >= read_count, Set, &fail_site);
+            ds_run_alloc = NULL;
+            ds_run_start = 0u;
+            ds_run_end = 0u;
+            if (!NT_SUCCESS(status)) {
+                fail_range = i; fail_detail = start_va; goto Fail;
+            }
+            set = *Set;
+            if (can_cache) {
+                BOOLEAN range_is_write = (i >= read_count) ? TRUE : FALSE;
+                uint32_t slot_idx = 8u;
+                for (uint32_t ds_i = 0u; ds_i < 8u; ds_i++) {
+                    if (range_cache_dev->DirectScanoutRangeCache[ds_i].Epoch == range_cache_epoch &&
+                        range_cache_dev->DirectScanoutRangeCache[ds_i].Writable == range_is_write &&
+                        range_cache_dev->DirectScanoutRangeCache[ds_i].StartVa == start_va &&
+                        range_cache_dev->DirectScanoutRangeCache[ds_i].EndVa == end_va) {
+                        slot_idx = ds_i;
+                        break;
+                    }
+                }
+                if (slot_idx == 8u) {
+                    slot_idx = range_cache_dev->DirectScanoutRangeCacheVictim++ & 7u;
+                }
+                range_cache_dev->DirectScanoutRangeCache[slot_idx].Epoch = range_cache_epoch;
+                range_cache_dev->DirectScanoutRangeCache[slot_idx].Writable = range_is_write;
+                range_cache_dev->DirectScanoutRangeCache[slot_idx].StartVa = start_va;
+                range_cache_dev->DirectScanoutRangeCache[slot_idx].EndVa = end_va;
+                range_cache_dev->DirectScanoutRangeCache[slot_idx].Allocation = cache_alloc;
+            }
+        }
         if (i >= read_count && direct_run_end > direct_run_start) {
             if (set == NULL) {
                 status = AgxwPrimaryWritesEnsureCapacityLocked(
@@ -4570,7 +4829,8 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
         }
     }
     if (set != NULL) {
-        if (set->Count == 0u && set->DirectWriteRangeCount == 0u) {
+        if (set->Count == 0u && set->DirectWriteRangeCount == 0u &&
+            set->DirectScanoutPinCount == 0u) {
             set->Acquired = TRUE;
             AgxwPrimaryWritesCancelLocked(Adapter, Set);
             return STATUS_SUCCESS;
@@ -4646,8 +4906,67 @@ NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
         walk_mappings = FALSE;
     }
 #endif
-    if (!walk_mappings && Set->Acquired && !Set->HasPrimaryPages && !Set->HasNonPrimaryShadowWrites)
+    if (!walk_mappings && Set->Acquired && !Set->HasPrimaryPages &&
+        !Set->HasNonPrimaryShadowWrites && Set->DirectScanoutPinCount == 0u)
         return STATUS_SUCCESS;
+    for (uint32_t pi = 0u; pi < Set->DirectScanoutPinCount; pi++) {
+        PAGXW_ALLOCATION a = Set->DirectScanoutPins[pi].Allocation;
+        if (a == NULL || !AgxwAllocationValid(a, Adapter) ||
+            !a->DirectScanout || !AgxwPrimaryWriteAllocationValid(a) ||
+            a->ShadowPageCount == 0u || a->FallbackRecords == NULL ||
+            InterlockedCompareExchange(&a->SubmissionReferenceCount, 0, 0) <= 0 ||
+            (Set->DirectScanoutPins[pi].Write &&
+             InterlockedCompareExchange(&a->PrimaryWriteReferenceCount, 0, 0) <= 0)) {
+            AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                                 STATUS_DEVICE_BUSY, (0x17u << 24) | ((pi & 0xffffu) << 8) | (Set->VmId & 0xffu),
+                                 Set->DirectScanoutPins[pi].StartVa);
+            return STATUS_DEVICE_BUSY;
+        }
+        if (walk_mappings) {
+            for (uint64_t va = Set->DirectScanoutPins[pi].StartVa;
+                 va < Set->DirectScanoutPins[pi].EndVa;
+                 va += NTASI_AGX_UAT_PAGE_SIZE) {
+                uint64_t physical = 0u;
+                uint64_t page_base;
+                PAGXW_ALLOCATION cur_alloc = NULL;
+                SIZE_T cur_page_index = 0u;
+                PAGXW_ALLOCATION_FALLBACK_RECORD cur_rec;
+                NTSTATUS st = AgxwMemoryPagingVirtualWalkLocked(Adapter, Set->VmId, va,
+                    Set->DirectScanoutPins[pi].Write ? NTASI_AGX_UAT_PERM_W : NTASI_AGX_UAT_PERM_R,
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+                    &walk_cache,
+#else
+                    NULL,
+#endif
+                    &physical, NULL);
+                if (!NT_SUCCESS(st)) {
+                    AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                                         st, (0x11u << 24) | ((pi & 0xffffu) << 8) | (Set->VmId & 0xffu),
+                                         va);
+                    return st;
+                }
+                page_base = physical & ~(uint64_t)(NTASI_AGX_BO_UAT_PAGE_SIZE - 1u);
+                st = AgxwFindAllocationShadowPhysicalLocked(Adapter, physical,
+                    &cur_alloc, &cur_page_index);
+                if (!NT_SUCCESS(st) || cur_alloc != a) {
+                    AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                                         STATUS_RETRY, (0x12u << 24) | ((pi & 0xffffu) << 8) | (Set->VmId & 0xffu),
+                                         va);
+                    return STATUS_RETRY;
+                }
+                cur_rec = AgxwMemoryFallbackAtLocked(a, cur_page_index);
+                if (cur_rec == NULL || cur_rec->State != 2u ||
+                    cur_rec->Page.bound == 0u ||
+                    cur_rec->Backing.PhysicalPages == NULL ||
+                    cur_rec->Backing.PhysicalPages[0] != page_base) {
+                    AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                                         STATUS_DEVICE_BUSY, (0x16u << 24) | ((pi & 0xffffu) << 8) | (Set->VmId & 0xffu),
+                                         va);
+                    return STATUS_DEVICE_BUSY;
+                }
+            }
+        }
+    }
 #ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
     if (walk_mappings && Set->DirectWriteRangeCount > 0u) {
         for (uint32_t ri = 0u; ri < Set->DirectWriteRangeCount; ri++) {
@@ -4873,7 +5192,8 @@ NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER Adapter,
     if (!set->Published) return STATUS_INVALID_DEVICE_STATE;
     /* Wave 3: fast O(1) completion when AcquireLocked proved this set holds
      * zero primary/direct-scanout or non-primary shadow write page references. */
-    if (set->Acquired && !set->HasPrimaryPages && !set->HasNonPrimaryShadowWrites) {
+    if (set->Acquired && !set->HasPrimaryPages && !set->HasNonPrimaryShadowWrites &&
+        set->DirectScanoutPinCount == 0u) {
         if (!Adapter->G17PrimaryWriteContract || set->Count > set->Capacity ||
             set->Capacity > AGXW_MAX_PRIMARY_REFERENCE_PAGES)
             return STATUS_INVALID_DEVICE_STATE;
@@ -4972,6 +5292,12 @@ NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER Adapter,
             PAGXW_ALLOCATION a = set->Pages[i].Reference.Allocation;
             if (AgxwStandardPrimary(a)) a->StandardGpuActive = FALSE;
         }
+    }
+    for (uint32_t i = 0; i < set->DirectScanoutPinCount; i++) {
+        if (set->DirectScanoutPins[i].Write &&
+            set->DirectScanoutPins[i].Allocation != NULL)
+            InterlockedExchange(
+                &set->DirectScanoutPins[i].Allocation->GpuWriteCompletedCount, 1);
     }
     for (uint32_t i = 0; i < set->Count; i++) {
         /* A nonzero terminal history is sufficient; saturation avoids signed
