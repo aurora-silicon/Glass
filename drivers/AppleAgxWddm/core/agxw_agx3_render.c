@@ -659,7 +659,22 @@ int agxw_g17_desc_build_fragment_descriptor_base(
     put_u64(raw, 0x1e80, p->load_pipeline);
     put_u64(raw, 0x1ea8, p->partial_load_pipeline_bind);
     put_u64(raw, 0x1eb0, p->partial_load_pipeline);
+    /* The firmware reads the depth/stencil state from the command as well as
+     * from the register programs. */
+    put_u64(raw, 0x1eb8, p->depth_flags);
     put_u32(raw, 0x1ec0, 0x04040404);
+    put_u64(raw, 0x1ec8, p->depth_buffer);
+    put_u64(raw, 0x1ed0, p->depth_stride);
+    put_u64(raw, 0x1ed8, p->depth_aux_stride);
+    put_u64(raw, 0x1ee0, p->depth_buffer);
+    put_u64(raw, 0x1ee8, p->depth_buffer);
+    put_u64(raw, 0x1ef0, p->depth_aux_buffer);
+    put_u64(raw, 0x1ef8, p->stencil_buffer);
+    put_u64(raw, 0x1f00, p->stencil_stride);
+    put_u64(raw, 0x1f08, p->stencil_aux_stride);
+    put_u64(raw, 0x1f10, p->stencil_buffer);
+    put_u64(raw, 0x1f18, p->stencil_buffer);
+    put_u64(raw, 0x1f20, p->stencil_aux_buffer);
     put_u64(raw, 0x1f38, p->tib_blocks);
     put_u64(raw, 0x1f40, p->aux_fb_flags);
     put_u32(raw, 0x1f48, p->width);
@@ -671,7 +686,8 @@ int agxw_g17_desc_build_fragment_descriptor_base(
     put_u32(raw, 0x1f98, (uint32_t)p->partial_store_pipeline_bind);
     put_u64(raw, 0x1f9c, p->partial_store_pipeline);
     put_u32(raw, 0x1fa8, p->depth_clear_value_bits);
-    put_u64(raw, 0x1fac, (p->tib_blocks << 33) | 0x300);
+    put_u64(raw, 0x1fac, (p->tib_blocks << 33) | (uint64_t)(p->stencil_clear_value | 0x300u));
+    put_u64(raw, 0x1fd0, p->depth_dimensions);
     put_u8(raw, 0x2100, 0);
     put_u32(raw, 0x2104, p->gpc_perf_state_control);
     put_u32(raw, 0x2108, (uint32_t)(p->fragment_lifecycle >> 32));
@@ -1209,7 +1225,6 @@ int agxw_g17_build_fragment_descriptor_base(const struct agxw_g17_render_paramet
     if ((e = agxw_g17_desc_build_fragment_descriptor_base(p, objects, metadata, &programs, raw,
                                                           raw_len)) != 0)
         return e;
-    put_u32(raw, 0x50, 1);
     put_u32(raw, 0x90, 1);
     put_u16(raw, 0x80, (uint16_t)(AGXW_G17_FRAGMENT_REGISTER_COUNT - 3));
     put_u16(raw, 0x82, (uint16_t)(AGXW_G17_FRAGMENT_REGISTER_COUNT - 1));
