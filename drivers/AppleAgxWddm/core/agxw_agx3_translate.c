@@ -442,6 +442,10 @@ int agxw_g17_validate_m5_reference_depth(const struct agxw_g17_render_command *c
         const uint64_t bytes_per_sample = plane_index == 0u ? (z16 ? 2u : 4u) : 1u;
         const uint64_t transfers = plane_index == 0u ? UINT64_C(0x88000) : UINT64_C(0x44000);
         const uint64_t compression = plane_index == 0u ? UINT64_C(0x44) : UINT64_C(0x110);
+        /* The layout folds the samples into the element of the data plane,
+         * so its tiles count pixels. Only the compression metadata uses the
+         * expanded surface. */
+        const uint64_t bytes_per_element = bytes_per_sample * command->samples;
         uint32_t tile_width, tile_height;
         uint64_t data_bytes;
         int compressed;
@@ -460,27 +464,36 @@ int agxw_g17_validate_m5_reference_depth(const struct agxw_g17_render_command *c
         expected_control |= command->zls_control & transfers;
         if (compressed)
             expected_control |= compression;
-        if (bytes_per_sample == 4u)
+        /* A tile is 16 KiB, its shape follows the element size. */
+        switch (bytes_per_element)
         {
-            tile_width = 64u;
-            tile_height = 64u;
-        }
-        else if (bytes_per_sample == 2u)
-        {
-            tile_width = 128u;
-            tile_height = 64u;
-        }
-        else
-        {
+        case 1u:
             tile_width = 128u;
             tile_height = 128u;
+            break;
+        case 2u:
+            tile_width = 128u;
+            tile_height = 64u;
+            break;
+        case 4u:
+            tile_width = 64u;
+            tile_height = 64u;
+            break;
+        case 8u:
+            tile_width = 64u;
+            tile_height = 32u;
+            break;
+        default: /* 16: four samples of four bytes */
+            tile_width = 32u;
+            tile_height = 32u;
+            break;
         }
-        if (sample_width >= tile_width && sample_height >= tile_height)
-            data_bytes = div_ceil(sample_width, tile_width) * div_ceil(sample_height, tile_height) *
-                         UINT64_C(0x4000);
+        if (zls_width >= tile_width && zls_height >= tile_height)
+            data_bytes =
+                div_ceil(zls_width, tile_width) * div_ceil(zls_height, tile_height) * UINT64_C(0x4000);
         else
-            data_bytes = div_ceil((uint64_t)next_power_of_two(sample_width) *
-                                      next_power_of_two(sample_height) * bytes_per_sample,
+            data_bytes = div_ceil((uint64_t)next_power_of_two(zls_width) *
+                                      next_power_of_two(zls_height) * bytes_per_element,
                                   128u) *
                          128u;
         if (command->layers > 1u)
