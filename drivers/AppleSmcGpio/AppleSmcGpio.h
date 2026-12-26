@@ -66,6 +66,24 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     NTSTATUS MtpResetMaskStatus;
     UINT32 MtpResetDrives;
     UINT32 MtpResetLastLevel;
+    UINT32 MtpAfePin;
+    BOOLEAN MtpAfePinValid;
+    UINT32 MtpStmPin;
+    BOOLEAN MtpStmPinValid;
+    /* Live ADT pKW4/pKW8 SMC functions for /arm-io/dockchannel-mtp/mtp-transport
+     * multi-touch function-afe-reset and stm function-stm-reset (e.g. T6050
+     * pKW8 'pcIO'). Used automatically when the board uses pKW8 instead of
+     * algorithmic gP%02x/gp%02x pKW4 keys. */
+    BOOLEAN MtpAfeResetValid;
+    BOOLEAN MtpAfeResetIs64;
+    UINT32  MtpAfeResetKey;
+    UINT32  MtpAfeResetLo;
+    UINT32  MtpAfeResetHi;
+    BOOLEAN MtpStmResetValid;
+    BOOLEAN MtpStmResetIs64;
+    UINT32  MtpStmResetKey;
+    UINT32  MtpStmResetLo;
+    UINT32  MtpStmResetHi;
     /* The key family of every pin this driver writes
      * (NTASI_SMCGPIO_KEY_FORMAT_*), from the SMCG _DSD
      * "ntasp,smc-gpio-key-format" read at prepare, and the status of that
