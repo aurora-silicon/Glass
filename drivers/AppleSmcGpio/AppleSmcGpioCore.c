@@ -440,6 +440,239 @@ uint32_t ntasi_smc_fan_slew_rpm(uint32_t current_rpm,
     }
 }
 
+/* -- the SoC's sleep (AppleSmcGpioCore.h W1..W12) ------------------------ */
+
+void ntasi_smc_wake_init(struct ntasi_smc_wake *w)
+{
+    if (w)
+        memset(w, 0, sizeof(*w));
+}
+
+static void ntasi_smc_wake_clear_owed(struct ntasi_smc_wake *w)
+{
+    w->restart = false;
+    w->next_id_owed = false;
+    w->waka = false;
+    w->pmvc = false;
+}
+
+void ntasi_smc_wake_word(struct ntasi_smc_wake *w, uint64_t word, bool fresh)
+{
+    uint32_t wakes;
+    bool late;
+
+    if (!w)
+        return;
+    /* W3: an Aura without op 7 answers 0; nothing in an unaccepted word counts. */
+    if (!(word & NTASI_SMC_WAKE_WORD_ACCEPTED)) {
+        w->registered = false;
+        return;
+    }
+    w->registered = true;
+    wakes = (uint32_t)(word & NTASI_SMC_WAKE_WORD_WAKES);
+    late = (word & NTASI_SMC_WAKE_WORD_LATE) != 0;
+
+    /* W5, W11: a sleep is new when the count differs (equality: Aura's count starts again
+     * after a hibernation), or on the first word this load sees. */
+    if (!w->known || wakes != w->wakes) {
+        w->known = true;
+        w->wakes = wakes;
+        w->failures = 0;
+        ntasi_smc_wake_clear_owed(w);
+        if (wakes == 0)
+            return;
+        /* W6, W7: a session booted just before this registration has already started
+         * again, so it owes neither a restart nor an id. */
+        w->restart = late && !fresh;
+        w->next_id_owed = !late && !fresh;
+        w->next_id = (uint8_t)((word >> NTASI_SMC_WAKE_WORD_NEXT_ID_SHIFT) & 0xfu);
+        w->waka = (word & NTASI_SMC_WAKE_WORD_WARNED) != 0;
+        w->pmvc = (word & NTASI_SMC_WAKE_WORD_PMVC) != 0;
+        return;
+    }
+    /* W6, W7: the same sleep seen again after a boot: the boot settled both. */
+    if (fresh) {
+        w->restart = false;
+        w->next_id_owed = false;
+    }
+}
+
+void ntasi_smc_wake_unregistered(struct ntasi_smc_wake *w)
+{
+    if (w)
+        w->registered = false;
+}
+
+enum ntasi_smc_wake_action ntasi_smc_wake_next(const struct ntasi_smc_wake *w)
+{
+    if (!w || w->stuck)
+        return NTASI_SMC_WAKE_NONE;
+    if (w->restart)
+        return NTASI_SMC_WAKE_RESTART;
+    if (w->next_id_owed)
+        return NTASI_SMC_WAKE_NEXT_ID;
+    if (w->waka)
+        return NTASI_SMC_WAKE_WAKA;
+    if (w->pmvc)
+        return NTASI_SMC_WAKE_PMVC;
+    return NTASI_SMC_WAKE_NONE;
+}
+
+void ntasi_smc_wake_done(struct ntasi_smc_wake *w, enum ntasi_smc_wake_action action, bool ok)
+{
+    bool *owed;
+
+    if (!w)
+        return;
+    switch (action) {
+    case NTASI_SMC_WAKE_RESTART:
+        /* W6: recorded before it is tried, so a failing boot cannot loop. */
+        w->restart = false;
+        return;
+    case NTASI_SMC_WAKE_NEXT_ID:
+        w->next_id_owed = false;
+        return;
+    case NTASI_SMC_WAKE_WAKA:
+        owed = &w->waka;
+        break;
+    case NTASI_SMC_WAKE_PMVC:
+        owed = &w->pmvc;
+        break;
+    case NTASI_SMC_WAKE_NONE:
+    default:
+        return;
+    }
+    if (!*owed)
+        return;
+    if (ok) {
+        *owed = false;
+        return;
+    }
+    /* W9 */
+    if (++w->failures >= NTASI_SMC_WAKE_TRIES) {
+        w->stuck = true;
+        w->waka = false;
+        w->pmvc = false;
+    }
+}
+
+bool ntasi_smc_wake_may_vote(const struct ntasi_smc_wake *w, bool session_up, bool answer_owed)
+{
+    if (!w)
+        return false;
+    /* W1, W2, W3, W9, W10, W15 */
+    return w->registered && !w->ask && session_up && !answer_owed && !w->stuck && !w->restart &&
+           !w->next_id_owed && !w->waka && !w->pmvc;
+}
+
+void ntasi_smc_wake_booted(struct ntasi_smc_wake *w)
+{
+    if (!w)
+        return;
+    w->fresh = true;
+    w->ask = true;
+}
+
+void ntasi_smc_wake_ask(struct ntasi_smc_wake *w)
+{
+    if (w)
+        w->ask = true;
+}
+
+/* W3, W13: op 7 with the session's buffer; nothing while the session is down. */
+static void ntasi_smc_wake_register(struct ntasi_smc_wake *w, const struct ntasi_smc_wake_ops *ops,
+                                    void *ctx)
+{
+    uint64_t pa = ops->shmem(ctx);
+
+    if (pa == 0)
+        return;
+    w->ask = false;
+    ntasi_smc_wake_word(w, ops->smc_buffer(ctx, pa), w->fresh);
+    w->fresh = false;
+}
+
+void ntasi_smc_wake_sync(struct ntasi_smc_wake *w, const struct ntasi_smc_wake_ops *ops, void *ctx,
+                         bool cold)
+{
+    enum ntasi_smc_wake_action action;
+    bool ok;
+
+    if (!w || !ops)
+        return;
+    if (cold)
+        w->ask = true; /* W4: kept while the session is down */
+    if (w->ask)
+        ntasi_smc_wake_register(w, ops, ctx);
+
+    while ((action = ntasi_smc_wake_next(w)) != NTASI_SMC_WAKE_NONE) {
+        if (ops->shmem(ctx) == 0)
+            return; /* W14 */
+        switch (action) {
+        case NTASI_SMC_WAKE_RESTART:
+            ntasi_smc_wake_done(w, action, true); /* W6: before it is tried */
+            ntasi_smc_wake_booted(w);
+            if (!ops->boot(ctx)) {
+                (void)ops->smc_buffer(ctx, 0); /* W14 */
+                ntasi_smc_wake_unregistered(w);
+                return;
+            }
+            ntasi_smc_wake_register(w, ops, ctx);
+            break;
+        case NTASI_SMC_WAKE_NEXT_ID:
+            ok = ops->set_next_id(ctx, w->next_id);
+            ntasi_smc_wake_done(w, action, ok);
+            break;
+        case NTASI_SMC_WAKE_WAKA:
+            ok = ops->write_u32(ctx, NTASI_SMC_KEY_MBSE, NTASI_SMC_MBSE_WAKA);
+            ntasi_smc_wake_done(w, action, ok);
+            if (!ok)
+                return; /* W8, W9: the next hold tries again */
+            break;
+        case NTASI_SMC_WAKE_PMVC:
+            ops->delay_ms(ctx, NTASI_SMC_WAKE_PMVC_DELAY_MS);
+            ok = ops->write_u32(ctx, NTASI_SMC_KEY_PMVC, NTASI_SMC_PMVC_WAKE);
+            ntasi_smc_wake_done(w, action, ok);
+            if (!ok)
+                return;
+            break;
+        case NTASI_SMC_WAKE_NONE:
+        default:
+            return;
+        }
+    }
+}
+
+bool ntasi_smc_wake_release(struct ntasi_smc_wake *w, const struct ntasi_smc_wake_ops *ops, void *ctx,
+                            bool session_up, bool answer_owed)
+{
+    if (!w || !ops)
+        return false;
+    if (w->ask)
+        ntasi_smc_wake_sync(w, ops, ctx, false); /* W15 */
+    return ntasi_smc_wake_may_vote(w, session_up, answer_owed); /* W16 */
+}
+
+struct ntasi_smc_thermal_cadence ntasi_smc_thermal_cadence(const struct ntasi_smc_thermal_poll *p)
+{
+    struct ntasi_smc_thermal_cadence c = {NTASI_SMC_THERMAL_POLL_MS, 0u};
+
+    if (p == NULL)
+        return c;
+    if (p->hot) {
+        c.due_ms = NTASI_SMC_THERMAL_HOT_POLL_MS; /* T1 */
+        return c;
+    }
+    if (!p->read_ok || p->hotspot_decic >= NTASI_SMC_FAN_START_DECIC || p->critical_streak != 0u)
+        return c; /* T1 */
+    if (p->fan_manual)
+        return c; /* T2 */
+    if (!p->epoch || !p->role_up)
+        return c; /* T3 */
+    c.no_wake_ms = NTASI_SMC_THERMAL_NO_WAKE_MS;
+    return c;
+}
+
 int ntasi_smc_classify_mmio_windows(
     const struct ntasi_smc_mmio_window *windows,
     size_t window_count,

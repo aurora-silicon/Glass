@@ -15,6 +15,7 @@ enum apple_nvme_telemetry_record_type {
     AppleNvmeTelemetrySqe,
     AppleNvmeTelemetryTcb,
     AppleNvmeTelemetryCqe,
+    AppleNvmeTelemetrySleep, /* trial builds only */
 };
 
 #pragma pack(push, 1)
@@ -105,6 +106,23 @@ struct apple_nvme_telemetry_tcb {
 struct apple_nvme_telemetry_cqe {
     struct apple_nvme_telemetry_header header;
     uint8_t bytes[16];
+};
+
+/* A disk that came back from a SoC sleep (AppleNvmeSleepCore.h R4, R17). */
+struct apple_nvme_telemetry_sleep {
+    struct apple_nvme_telemetry_header header;
+    uint32_t parks;
+    uint32_t returns;
+    uint32_t refusals;
+    uint32_t restart_us; /* from the run bit to the controller's start */
+    uint32_t sart_written;
+    uint16_t sart_changed;
+    uint16_t sart_armed;
+    uint16_t sart_refused;
+    uint16_t sart_slot;
+    uint32_t sart_config; /* what that slot read */
+    uint32_t sart_paddr;
+    uint32_t sart_size;
 };
 #pragma pack(pop)
 

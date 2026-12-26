@@ -47,6 +47,20 @@ typedef struct _AVE_WORD_RUN {
 #define AVE_FW_TEXT_CRC_T8122_26B123 0x918d70d3u
 #define AVE_FW_TEXT_CRC_T8132_26B123 0x99fc929au
 
+/*
+ * T8142 (M5) builds. macOS 27.0 (26A428) and 27.2 (26B123, AppleAVE2FW
+ * 9013.55.1; 27.2.1 ships it unchanged) both preload TEXT 0x154000 / DATA
+ * 0x12c000. The M5 27.2 build speaks 26A428's command layout, not the M3/M4
+ * 26B123 one: Start as 26B123, Process 0x10 bytes shorter per codec. On top of
+ * the 26B123 fields it takes the frame rate a second time in Start and a
+ * low-delay word in HEVC Process; the 27.2 build also takes a bit rate and a
+ * forced keyframe with every frame.
+ */
+#define AVE_FW_TEXT_CRC_T8142_26A428 0x8a3784bdu
+#define AVE_FW_TEXT_CRC_T8142_26B123 0x24eb4625u
+#define AVE_26A428_H264_PROC_BYTES   0x6df8u
+#define AVE_26A428_HEVC_PROC_BYTES   0x78b8u
+
 /* Common Start invariant words (9003.78.0) */
 static const AVE_WORD_RUN g_AveStartCommon[] = {
     AVE_W(0x50u, 0x12c000u),

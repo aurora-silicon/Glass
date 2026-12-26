@@ -19,6 +19,8 @@
 #include "AppleAopT8142Core.h"
 #include "AppleAopAfkCore.h"
 #include "AppleAopIoctl.h"
+#include "AppleAopSleepCore.h"
+#include "../../include/AppleSocSleepGate.h"
 #include "../AppleI2c/AppleI2cCore.h"
 #include "../AppleMcaAudio/AppleMcaIoctl.h"
 #include "../AppleMcaAudio/AppleMcaSgv2Core.h"
@@ -116,6 +118,8 @@ typedef struct _NTASI_T8152_BOARD_PROFILE {
     ULONG   SpkrSlots;
     ULONG   SenseFrameBytes;
     BOOLEAN SenseFeedsSupervisor; /* J804's 12-word sense matches the supervisor */
+    /* SoC sleep: Linux stops this AOP for s2idle (aop.rs sleep_in_s2idle, T8142 only). */
+    BOOLEAN SleepInS2idle;
 } NTASI_T8152_BOARD_PROFILE, *PNTASI_T8152_BOARD_PROFILE;
 
 /* Generic paged-ADMAC cyclic DMA channel state */
@@ -189,6 +193,7 @@ typedef struct _NTASI_T8152_AOP_SERVICE {
 } NTASI_T8152_AOP_SERVICE, *PNTASI_T8152_AOP_SERVICE;
 
 #define NTASI_T8152_AFK_SLOT_COUNT 17u /* endpoints 0x20..0x30 */
+#define NTASI_T8152_SLEEP_ANSWER_AP (1u << 31) /* SleepAnswers: an AP power answer came */
 
 typedef struct _NTASI_T8152_AFK_SLOT {
     struct ntasi_aop_afk_endpoint Ep;
@@ -346,6 +351,36 @@ typedef struct _NTASI_AOP_T8152_STATE {
     ULONG              ColdRestarts;
     ULONG              WatchdogTicks;
     ULONGLONG          DmaTimerTicks;
+
+    /*
+     * SoC sleep, the AOP role (AppleAopSleepCore.h S1-S18). SleepLock is taken before CtrlLock,
+     * never by a timer; it covers the stop, the wake and a stream start (S12). The core state is
+     * read and changed under CtrlLock. The answer fields are set by the pump.
+     */
+    WDFWAITLOCK        SleepLock;
+    WDFWORKITEM        SleepWork;
+    struct ntasi_aop_sleep Sleep;
+    APPLE_SOC_SLEEP_MEMBER SleepMember;
+    PCALLBACK_OBJECT   SleepGateObject;
+    PVOID              SleepGateRegistration;
+    PVOID              SleepDisplayRegistration;
+    volatile LONG      SleepDisplayOn;     /* GUID_CONSOLE_DISPLAY_STATE != 0; 1 until told */
+    BOOLEAN            SleepEnabled;       /* S14: driver key SocSleep, T8142 profile */
+    BOOLEAN            SleepClosing;       /* release: no more kicks (under SleepLock) */
+    BOOLEAN            SleepAmpsBack;      /* S11: amps were up, nothing latched */
+    BOOLEAN            SleepSensorResync;  /* S10: fail the next sensor poll once (CtrlLock) */
+    BOOLEAN            SleepD0Pending;     /* S17: a wake in D3 left the amps/timers to D0 entry */
+    BOOLEAN            SleepD0Cold;        /* S17: that wake was cold: the jack codec too */
+    ULONG              SleepAnswers;       /* S13: bit (ep - 0x20) answered; ..._ANSWER_AP */
+    ULONG              ApPwrState;         /* the state the last 0xB answer named */
+    ULONG              SleepLastResult;    /* enum ntasi_aop_sleep_result of the last stop */
+    ULONG              SleepLastWake;      /* enum ntasi_aop_wake_result of the last wake */
+    ULONG              SleepColdWakes;
+    NTSTATUS           SleepAmpsStatus;    /* S11: the amps' last boot init after a wake */
+    NTSTATUS           SleepJackStatus;    /* S16: the codec's */
+    uint32_t           I2cCtlKept[2];      /* S18: the loader's control words, I2C1 and I2C3 */
+    ULONG              I2cCtlFound[2];     /* as found at the last power-up */
+    ULONG              I2cCtlRestores;
 
     /* ACX circuits, jacks & active stream hooks */
     ACXCIRCUIT         CircuitHpai;

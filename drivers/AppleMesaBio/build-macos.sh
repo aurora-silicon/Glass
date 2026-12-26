@@ -86,6 +86,8 @@ build_driver() {
             "$driver/AppleMesaBioJ804Xart.c"
             "$driver/AppleMesaBioJ804.c"
             "$driver/AppleMesaBioJ804Keystore.c"
+            "$driver/AppleMesaBioSleepCore.c"
+            "$driver/AppleMesaBioSleep.c"
         )
     fi
     if (( sep_enabled )); then

@@ -1639,3 +1639,8 @@ int asi_dcp_h17g_client_s2r_release(struct asi_dcp_h17g_client *client)
                           (uint32_t)sizeof(in4), 0u, NULL);
     return rc == 0 ? ASI_DCP_H17G_CLIENT_OK : ASI_DCP_H17G_CLIENT_ERR_CALL;
 }
+
+bool asi_dcp_h17g_client_s2r_capable(const struct asi_dcp_h17g_client *client)
+{
+    return client != NULL && client->initialized && !client->proto_v27_3;
+}

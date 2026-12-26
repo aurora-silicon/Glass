@@ -263,6 +263,7 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
 
         status = AppleMcaAmpOutputEnableAll(Adapter, auth);
         if (!NT_SUCCESS(status)) {
+            (VOID)AppleMcaAmpOutputDisableAll(Adapter);
             AppleMcaSafetySetOutputActive(Adapter, FALSE);
             Adapter->Telemetry.RenderStatus = status;
             goto fail;

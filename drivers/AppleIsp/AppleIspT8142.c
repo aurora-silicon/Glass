@@ -1551,6 +1551,7 @@ const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT8142 = {
     .CapMetaStride           = NTASI_ISP_T8142_CAPMETA_STRIDE,
     .HasCapMeta              = TRUE,
     .DeferFramesUntilStart   = TRUE,
+    .FwIdleMs                = 5000u,
     .PeerDoorbell            = T8142_PEER_DOORBELL_PA,
     .PeerDoorbellValue       = T8142_PEER_DOORBELL_VAL,
     .Detect                  = AppleIspT8142Detect,

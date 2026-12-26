@@ -10,6 +10,7 @@
 #include "AppleNvmeHibernateCore.h"
 #include "AppleNvmePrpCore.h"
 #include "AppleNvmeScsiPolicyCore.h"
+#include "AppleNvmeSleepCore.h"
 #include "AppleNvmeTelemetry.h"
 #include "../AppleDart/AppleSartRuntimeCore.h"
 #include "../AppleRtkit/AppleRtkitRuntimeCore.h"
@@ -65,6 +66,7 @@
 #define APPLE_NVME_DUMP_POOL_MIN_SIZE   (128u * 1024u)
 #define APPLE_NVME_DUMP_POOL_ALIGNED_MIN (112u * 1024u)
 #define APPLE_NVME_DUMP_POOL_SIZE       (256u * 1024u)
+#define APPLE_NVME_DUMP_POOL_REQUEST    (384u * 1024u)
 #define APPLE_NVME_DUMP_BOUNCE_SIZE     (64u * 1024u)
 #define APPLE_NVME_MAX_TRANSFER         (1024u * 1024u)
 #define APPLE_NVME_MAX_BREAKS           257u
@@ -73,6 +75,13 @@
 #define APPLE_NVME_ASYNC_COMP_RING      128u
 #define APPLE_NVME_ASYNC_COMP_MASK      (APPLE_NVME_ASYNC_COMP_RING - 1u)
 #define APPLE_NVME_POLL_LIMIT           2000000u
+/*
+ * How long a drain waits for the controller to finish the commands it owns:
+ * 1,000,000 x 10 us = 10 s, the flush bound aura uses on T8142 (a write can
+ * sit behind the drive's cache and background work for seconds).
+ */
+#define APPLE_NVME_DRAIN_POLLS          1000000u
+#define APPLE_NVME_DRAIN_POLL_US        10u
 #define APPLE_NVME_DUMP_POLL_LIMIT      1000000u
 #define APPLE_NVME_ASC_STOP_SETTLE_POLLS 1000u
 #define APPLE_NVME_NAMESPACE_ID         1u
@@ -469,6 +478,11 @@ typedef struct _APPLE_NVME_ADAPTER {
      * CrashDumpMode stays on the synchronous tag-0 path inside DumpRegion).
      */
     volatile LONG AsyncIoActive;
+    /*
+     * Commands this adapter may have outstanding: "qd=N" in DriverParameter,
+     * else the hardware contract's default (ntasi_ans_queue_depth_limit).
+     */
+    ULONG QueueDepthLimit;
     ULONG AsyncSlotCount;
     volatile LONG64 AsyncFreeMask;
     volatile LONG AsyncInFlightCount;
@@ -497,6 +511,19 @@ typedef struct _APPLE_NVME_ADAPTER {
     BOOLEAN HasIdentifyController;
     BOOLEAN HasIdentifyNamespace;
     BOOLEAN HasSmartLog;
+    /*
+     * The SoC sleep (AppleNvmeSleepCore.h, include/AppleSocSleepGate.h): off unless the service
+     * key's Parameters\SocSleep is 1 and a gate is bound. Parked: HardwareReady is FALSE, the
+     * controller is shut down with CC.EN kept and RTKit runs for Aura's last check.
+     */
+    BOOLEAN SleepParked;
+    BOOLEAN SleepForbidReset; /* the RTKIT return: never the ps_ans2 reset (R3) */
+    BOOLEAN SleepReturnFailed; /* R14: failed return must refuse later cold restarts */
+    ULONG SleepParks;
+    ULONG SleepReturns;
+    ULONG SleepRefusals;
+    LONG SleepLastStatus;
+    struct ntasi_ans_sleep Sleep;
 } APPLE_NVME_ADAPTER, *PAPPLE_NVME_ADAPTER;
 
 DRIVER_INITIALIZE DriverEntry;

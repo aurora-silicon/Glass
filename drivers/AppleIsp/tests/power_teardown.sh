@@ -12,7 +12,7 @@ out=$1
 # Copy one function: from the line that names it to the closing brace.
 cut_fn() {
     awk -v name="$2" '
-        !on && $0 ~ "^(static )?(VOID|NTSTATUS) " name "\\(" { buf = ""; on = 1 }
+        !on && $0 ~ "^(static )?(VOID|NTSTATUS|BOOLEAN) " name "\\(" { buf = ""; on = 1 }
         on == 1 { buf = buf $0 "\n"
                   if ($0 ~ /;$/ && buf !~ /\{/) { on = 0; next }
                   if ($0 ~ /^\{/) on = 2
@@ -28,6 +28,12 @@ cut_fn() {
     cut_fn AppleIspT8142.c AppleIspT8142Teardown
     cut_fn AppleIspT6031.c AppleIspT6031Teardown
     cut_fn AppleIsp.c AppleIspTeardownRuntime
+    cut_fn AppleIspDirect.c AppleIspDirectIdleUpdate
+    cut_fn AppleIspDirect.c AppleIspDirectBring
+    cut_fn AppleIspDirect.c AppleIspDirectIdleTimeout
+    cut_fn AppleIspDirect.c AppleIspDirectIdlePowerOff
+    cut_fn AppleIspDirect.c AppleIspDirectColdRestart
+    cut_fn AppleIsp.c AppleIspStartRuntime
 } > "$out/power_teardown.inc"
 
 "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -I"$out" \

@@ -105,6 +105,8 @@ typedef struct _AGXW_QUEUE_RUNTIME {
     struct agxw_queue_materialized Materialized;
     struct agxw_queue_buffer_materialized BufferMaterialized;
     struct ntasi_agx_buffer_growth_state BufferGrowth;
+    /* The TVB grew and no submission has carried an InitBuffer since. */
+    BOOLEAN BufferInitPending;
     struct ntasi_agx_buffer_slot_queue BufferSlot;
     struct ntasi_agx_queue_tpc_tracker Tpc;
     struct ntasi_agx_devctrl_destroy_transaction ContextDestroy;
@@ -4248,19 +4250,25 @@ NTSTATUS AgxwQueuePredictInitBufferLocked(
         TRUE : FALSE;
     rebind = ntasi_agx_buffer_slot_scene_would_rebind(
         &state->BufferSlots, &runtime->BufferSlot) ? TRUE : FALSE;
-    *NeedInitBuffer = grow || rebind;
+    *NeedInitBuffer = grow || rebind || runtime->BufferInitPending;
     return STATUS_SUCCESS;
 }
+
+#define AGXW_TVB_GROWTH_STEP_BLOCKS 128u /* 16 MiB */
+
+static PAGXW_QUEUE_RUNTIME AgxwQueueGenerationRuntimeLocked(
+    _In_ PAGXW_ADAPTER Adapter, uint32_t ContextId,
+    uint32_t QueueGeneration);
 
 _Use_decl_annotations_
 NTSTATUS AgxwQueueEnsureTvbForRenderLocked(
     PAGXW_ADAPTER Adapter, uint32_t ContextId, uint32_t QueueGeneration,
-    uint32_t RequiredBlocks, BOOLEAN *Grew)
+    uint32_t RequiredBlocks, BOOLEAN *NeedInitBuffer)
 {
     PAGXW_QUEUE_BACKEND_STATE state;
     PAGXW_QUEUE_RUNTIME runtime;
 
-    if (Adapter == NULL || Grew == NULL || ContextId == 0u ||
+    if (Adapter == NULL || NeedInitBuffer == NULL || ContextId == 0u ||
         ContextId > AGXW_MAX_CONTEXTS || QueueGeneration == 0u)
         return STATUS_INVALID_PARAMETER;
     state = Adapter->QueueBackendState;
@@ -4270,8 +4278,38 @@ NTSTATUS AgxwQueueEnsureTvbForRenderLocked(
     if (runtime == NULL || runtime->QueueGeneration != QueueGeneration ||
         !runtime->LedgerCreated)
         return STATUS_INVALID_HANDLE;
-    return AgxwQueueEnsureTvbLocked(
-        Adapter, runtime, RequiredBlocks, Grew);
+    *NeedInitBuffer = FALSE;
+    /* One growth is one kernel allocation, and an MDL cannot describe 32 MiB
+     * or more: an 8192x8192 target needs 64 MiB. The block list takes any
+     * number of separate runs, so grow in steps. If a later step fails, the
+     * published ones stay and the next render submits their InitBuffer. */
+    do {
+        uint32_t current = runtime->BufferGrowth.current_blocks;
+        uint32_t target = RequiredBlocks;
+        BOOLEAN grew = FALSE;
+        NTSTATUS status;
+
+        if (target > current && target - current > AGXW_TVB_GROWTH_STEP_BLOCKS)
+            target = current + AGXW_TVB_GROWTH_STEP_BLOCKS;
+        status = AgxwQueueEnsureTvbLocked(Adapter, runtime, target, &grew);
+        if (!NT_SUCCESS(status))
+            return status;
+        if (grew)
+            runtime->BufferInitPending = TRUE;
+    } while (runtime->BufferGrowth.current_blocks < RequiredBlocks);
+    *NeedInitBuffer = runtime->BufferInitPending;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+VOID AgxwQueueInitBufferSubmittedLocked(
+    PAGXW_ADAPTER Adapter, uint32_t ContextId, uint32_t QueueGeneration)
+{
+    PAGXW_QUEUE_RUNTIME runtime =
+        AgxwQueueGenerationRuntimeLocked(Adapter, ContextId, QueueGeneration);
+
+    if (runtime != NULL)
+        runtime->BufferInitPending = FALSE;
 }
 
 _Use_decl_annotations_

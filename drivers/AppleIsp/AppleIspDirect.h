@@ -134,6 +134,16 @@ typedef struct _APPLE_ISP_DIRECT_STATE {
     BOOLEAN NeedColdRestart;
     volatile LONG BgRestartPending;
 
+    /*
+     * Idle power-off (Backend->FwIdleMs), changed under RestartLock.  IdleSince
+     * is the interrupt time of the last use, 0 while a pin uses the camera or
+     * the firmware is off.  IdleOff: powered off by it, the next
+     * ConfigureCapture starts the firmware again.
+     */
+    volatile ULONGLONG IdleSince;
+    BOOLEAN IdleOff;
+    ULONG IdleOffCount;
+
     /* Chunk lists for large (>2 MiB) non-contiguous DMA surfaces */
     APPLE_ISP_CHUNK_LIST ExtraChunks;
     APPLE_ISP_CHUNK_LIST SharedChunks[NTASI_ISP_DIRECT_SHARED_MAX];
@@ -210,6 +220,12 @@ typedef struct _NTASI_ISP_DIRECT_BACKEND {
 
     BOOLEAN HasCapMeta;
     BOOLEAN DeferFramesUntilStart;
+
+    /*
+     * Power the firmware and every ISP domain off after this long without a
+     * capture client; 0 keeps it running (Linux fw_idle_ms).
+     */
+    ULONG FwIdleMs;
 
     /* Optional ANE peer endpoint (MLVNR) doorbell; 0 if unsupported. */
     ULONGLONG PeerDoorbell;
@@ -418,6 +434,25 @@ VOID AppleIspDirectSubDomainsDown(_Inout_ struct _NTASI_ISP_DEVICE *Device,
 _IRQL_requires_max_(PASSIVE_LEVEL)
 VOID AppleIspDirectStreamHalt(_Inout_ struct _NTASI_ISP_DEVICE *Device);
 NTSTATUS AppleIspDirectColdRestart(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+/* Bring the firmware up from off, then count it as idle until a pin uses it. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS AppleIspDirectBring(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+/* After every change of use: start the idle time, or end it. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspDirectIdleUpdate(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+/*
+ * How long the service thread may wait before the idle firmware is due off, as
+ * a relative timeout.  FALSE: nothing is due, wait for an event only.
+ */
+BOOLEAN AppleIspDirectIdleTimeout(_In_ const struct _NTASI_ISP_DEVICE *Device,
+                                  _Out_ PLARGE_INTEGER Timeout);
+
+/* Service thread: power the ISP off if it has been idle for the whole time. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspDirectIdlePowerOff(_Inout_ struct _NTASI_ISP_DEVICE *Device);
 
 /* ---- ANE peer endpoint (MLVNR, AppleIspAne.c) ---------------------------- */
 

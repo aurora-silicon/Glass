@@ -5,7 +5,8 @@
  *   on both 25G76 (0xe4/0xe8) and common26/26B123 (0xe8/0xec),
  * - clamping, idempotency, and state guards,
  * - TVB-grow reply power_assert_tally increment on both 25G76 (0xe71) and
- *   common26/26B123 (0xe75).
+ *   common26/26B123 (0xe75),
+ * - the vertex progress limit, in the built graph of every profile.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -247,6 +248,67 @@ static void test_tvb_grow_tally_profile(uint32_t profile)
     free(priv);
     free(shared);
     free(region_c);
+}
+
+static int graph_allocate(void *ctx, uint32_t object, uint32_t page_count,
+                          struct agxw_g17_buffer *b)
+{
+    (void)ctx;
+    b->cpu = malloc((size_t)page_count * 0x4000u);
+    b->pages = (uint64_t *)malloc((size_t)page_count * sizeof(uint64_t));
+    CHECK(b->cpu != NULL && b->pages != NULL);
+    for (uint32_t i = 0; i < page_count; i++)
+        b->pages[i] = UINT64_C(0x10020000000) + (uint64_t)object * 0x200000u + i * 0x4000u;
+    b->cookie = object + 1u;
+    b->page_count = page_count;
+    return 0;
+}
+
+static int graph_release(void *ctx, struct agxw_g17_buffer *b)
+{
+    (void)ctx;
+    free(b->cpu);
+    free(b->pages);
+    memset(b, 0, sizeof(*b));
+    return 0;
+}
+
+static int graph_sync(void *ctx, const struct agxw_g17_buffer *b)
+{
+    (void)ctx;
+    (void)b;
+    return 0;
+}
+
+/* The limit is the middle word of 40 (fragment), 10 (vertex), 250 (compute).
+ * A wrong offset for one profile would hit a neighbour or an unrelated word. */
+static void test_ta_progress_profile(uint32_t profile, size_t offset)
+{
+    struct agxw_g17_boot *b = (struct agxw_g17_boot *)calloc(1u, sizeof(*b));
+    struct agxw_g17_ops ops = {b, graph_allocate, graph_release, graph_sync};
+    const struct agxw_g17_object_info *info =
+        agxw_g17_profile_object(profile, AGXW_G17_REGION_C);
+    uint8_t *before, *rc;
+
+    CHECK(b != NULL && info != NULL);
+    b->profile = profile;
+    CHECK(agxw_g17_graph_build(&b->graph, &ops, profile, 0u) == AGXW_G17_OK);
+    rc = (uint8_t *)b->graph.buffers[AGXW_G17_REGION_C].cpu;
+    before = (uint8_t *)malloc(info->bytes);
+    CHECK(before != NULL);
+    memcpy(before, rc, info->bytes);
+    CHECK(rd32_le(before, offset - 4u) == 40u);
+    CHECK(rd32_le(before, offset) == 10u);
+    CHECK(rd32_le(before, offset + 4u) == 250u);
+
+    agxw_g17_boot_set_ta_progress(b);
+    CHECK(rd32_le(rc, offset) == 100u);
+    wr32_le(before, offset, 100u);
+    CHECK(memcmp(before, rc, info->bytes) == 0);
+
+    free(before);
+    CHECK(agxw_g17_graph_release(&b->graph, NULL, 0u) == 0);
+    free(b);
 }
 
 /*
@@ -861,6 +923,19 @@ int main(void)
     test_effort_profile(AGXW_G17_PROFILE_26B123);
     test_tvb_grow_tally_profile(AGXW_G17_PROFILE_25G76);
     test_tvb_grow_tally_profile(AGXW_G17_PROFILE_26B123);
+    test_ta_progress_profile(AGXW_G17_PROFILE_25G76, 0x99cu);
+    test_ta_progress_profile(AGXW_G17_PROFILE_26B123, 0x9a0u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_J700_26B123, 0x9a0u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_J704_26B123, 0x9a0u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_J714_26B123, 0x9a4u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_J716C_26B123, 0x9a4u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_J775D_26B123, 0x9a4u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_26C62, 0x9a0u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_J700_26C62, 0x9a0u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_J704_26C62, 0x9a0u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_J714_26C62, 0x9a4u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_J716C_26C62, 0x9a4u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_J775D_26C62, 0x9a4u);
     test_g15c_power_lost();
     test_recovery(AGXW_G17_PROFILE_26B123);
     test_recovery(AGXW_G17_PROFILE_26C62);

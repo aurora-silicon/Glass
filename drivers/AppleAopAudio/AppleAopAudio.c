@@ -640,10 +640,11 @@ NTSTATUS AppleAopEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
 NTSTATUS AppleAopEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
     PNTASI_AOP_ADAPTER adapter = AppleAopGetContext(Device);
+    POWER_ACTION powerAction = WdfDeviceGetSystemPowerAction(Device);
     BOOLEAN hibernating =
         (TargetState == WdfPowerDeviceD3 &&
-         (WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate ||
-          WdfDeviceGetSystemPowerAction(Device) == PowerActionShutdownOff)) ? TRUE : FALSE;
+         (powerAction == PowerActionHibernate ||
+          powerAction == PowerActionShutdownOff)) ? TRUE : FALSE;
 
     if (adapter->IsT8152) {
         AppleAopT8152D0Exit(adapter, hibernating);

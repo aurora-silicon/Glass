@@ -62,6 +62,7 @@ flags=(
 sources=(
     "$driver/AppleAopAudioCore.c"
     "$driver/AppleAopAfkCore.c"
+    "$driver/AppleAopSleepCore.c"
     "$driver/AppleAopBootCore.c"
     "$driver/AppleAopCaptureCore.c"
     "$driver/AppleAopT8152Core.c"

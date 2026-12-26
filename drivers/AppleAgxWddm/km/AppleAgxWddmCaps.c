@@ -237,20 +237,16 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * IRQL_UNEXPECTED_VALUE and a boot that never reached ssh), where 0.1.590
      * booted reliably. An unjustified change that buys nothing does not stay. */
     caps->SupportMultiPlaneOverlay = TRUE;
-    /* Immediate flips (DXGI_PRESENT_ALLOW_TEARING) are accepted by
-     * SetVidPnSourceAddress{WithMultiPlaneOverlay3} with
-     * HsyncInterruptCompletion = 0 (completing on DDI return while DCP scans
-     * out the newest frame via latest-wins slot superseding), and up to
-     * AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS (3) VSync MPO flips may be
-     * pipelined into the 8-slot flip ring while honoring the backend's
-     * max_outstanding_presents cap dynamically.
+    /* The DCP request runs on the PASSIVE flip worker and completes at the
+     * panel latch, so it is VSync-only -- not an MMIO-immediate MPO engine.
+     * Keep MaxQueuedMultiPlaneOverlayFlipVSync = 1 to match AppleDisplay v3's
+     * max_outstanding_presents == 1 and strict-FIFO VSync slot retirement.
      *
      * CursorScaledWithMultiPlaneOverlayPlane0 stays FALSE: no hardware cursor
      * scaling with the plane.  HybridAcpiChainingRequired stays FALSE for the
      * same reason HybridDiscrete/HybridIntegrated do -- there is one adapter. */
-    caps->SupportMultiPlaneOverlayImmediateFlip = TRUE;
-    caps->MaxQueuedMultiPlaneOverlayFlipVSync =
-        AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS;
+    caps->SupportMultiPlaneOverlayImmediateFlip = FALSE;
+    caps->MaxQueuedMultiPlaneOverlayFlipVSync = 1;
 
     /* DXGK_PRESENTATIONCAPS dimensions are 2^(shift + 11).  Leaving this
      * structure zero advertised a 2048x2048 ceiling, smaller than the native
@@ -319,25 +315,27 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * DxgkDdiSetVidPnSourceAddress already programs DCP by MMIO the moment it
      * is called, which IS an immediate MMIO flip. */
     caps->FlipCaps.DdiPresentForIFlip = TRUE;
-    caps->FlipCaps.FlipImmediateMmIo = TRUE;
+    caps->FlipCaps.FlipImmediateMmIo = FALSE;
 
     /* One NTAS0024 FDO owns AGX render/compute and the DCP panel. It is not a
      * hybrid pair and must not trigger dList selection or cross-adapter DWM. */
     caps->HybridDiscrete = FALSE;
     caps->HybridIntegrated = FALSE;
 
-    /* --- scheduling and TDR (Wave G3.3) --- */
-    /* PreemptionCommand cleanly closes admission and acknowledges at the
-     * DMA-buffer boundary (sub-ms IRQ-driven wake on AGX3). Per-engine TDR
-     * resets/contains the affected node/context in DxgkDdiResetEngine before
-     * escalating to full adapter TDR if firmware does not respond. */
+    /* --- scheduling and TDR --- */
+    /* This driver creates and consumes real context handles, so it remains
+     * multi-engine aware. AGX has no hardware mid-command cancel/preempt yet,
+     * so advertising PreemptionAware=1 / DMA_BUFFER_BOUNDARY causes VidSch to
+     * issue mandatory preempts under concurrent 3D + DWM contention that stall
+     * Node 0 and trigger repeating per-engine resets. Keep Windows 7 FIFO
+     * scheduling and full-adapter TDR until real hardware preemption exists. */
     caps->SchedulingCaps.MultiEngineAware = 1;
-    caps->SchedulingCaps.PreemptionAware = 1;
-    caps->SupportPerEngineTDR = TRUE;
+    caps->SchedulingCaps.PreemptionAware = 0;
+    caps->SupportPerEngineTDR = FALSE;
     caps->PreemptionCaps.GraphicsPreemptionGranularity =
-        D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
+        D3DKMDT_GRAPHICS_PREEMPTION_NONE;
     caps->PreemptionCaps.ComputePreemptionGranularity =
-        D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
+        D3DKMDT_COMPUTE_PREEMPTION_NONE;
 
     caps->SupportSurpriseRemoval = FALSE;
     /* G6.4: opt-in WDDM PoFx runtime PM (AgxwEnableRuntimePm, default 0 on AGX3)

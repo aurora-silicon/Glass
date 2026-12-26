@@ -26,13 +26,30 @@ build_and_run() {
     "$out/$name"
 }
 
+build_and_run_sleep() {
+    compiler=$1
+    name=$2
+    shift 2
+    "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        "$@" \
+        "$root/AppleMtpSleepCore.c" \
+        "$root/tests/AppleMtpSleepCoreTests.c" \
+        -o "$out/$name"
+    "$out/$name"
+}
+
 compiler=${CC:-cc}
 build_and_run "$compiler" apple-mtp-hid
+build_and_run_sleep "$compiler" apple-mtp-sleep
 
 if command -v clang >/dev/null 2>&1; then
     ASAN_OPTIONS=halt_on_error=1 \
     UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
         build_and_run clang apple-mtp-hid-sanitize \
+            -fno-omit-frame-pointer -fsanitize=address,undefined
+    ASAN_OPTIONS=halt_on_error=1 \
+    UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+        build_and_run_sleep clang apple-mtp-sleep-sanitize \
             -fno-omit-frame-pointer -fsanitize=address,undefined
 fi
 

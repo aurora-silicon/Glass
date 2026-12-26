@@ -3459,10 +3459,28 @@ Provider    = %ProviderString%
 ; clean replacing all-core IPI, unified G13-G18 GPU P-state thermal capping,
 ; 32-bit WoW64 Vulkan ICD manifest, and VRR telemetry + opt-in WDDM PoFx
 ; runtime PM.
-; 0.1.982.1: latch idle UMA trim to stop 60s prewarm/trim churn; clean and
-; invalidate MmCached shadow slabs to PoC on zero, lease, commit, and readback
-; while keeping clean-only dc cvac on the hot CPU->GPU shadow copy-in path.
-DriverVer   = 12/26/2026,0.1.982.1
+; 0.1.984.0: gate direct WB clean in AgxwPrimaryWritesAcquireLocked on
+; !AgxwSkipDirectFlush(Adapter) so hardware IO-coherent GPUs skip redundant
+; DC CVAC storms; restore single-interrupt VSync/MPO2 separation, truthful
+; VSync-only MPO caps (MaxQueuedMultiPlaneOverlayFlipVSync = 1,
+; SupportMultiPlaneOverlayImmediateFlip = FALSE, STATUS_NOT_SUPPORTED periodic
+; notifications), and Windows 7 FIFO scheduling (PreemptionAware = 0,
+; SupportPerEngineTDR = FALSE) with AGX3-aware AgxwQueryEngineStatus so heavy
+; 3D + DWM VSync workloads stay locked at 120 Hz.
+; 0.1.985.0: support multi-root (up to 4) and 256-mid DriverPdeSnap so G15C
+; driver objects across root[1]+root[7] keep ObjectsVerified and fast handoffs
+; intact; fix AgxwG17RenderHasLiveShadowSlabs to check bound non-primary shadow
+; pages and ShadowLive instead of idle UmaSlabsLive; add per-VM
+; DirectRangeUatGen so UpdatePageTable in one process does not wipe another
+; VM's DirectReadRangeCache or AcquiredUatGeneration; and gate
+; UmaPrewarmThreadProc on actually in-use UMA slabs plus an idle-trim latch to
+; stop the 192 MiB allocate/trim thrash loop.
+; 0.1.986.0: grow the TVB in 16 MiB MDL-safe steps and track BufferInitPending
+; until a submission carrying an InitBuffer is published.
+; 0.1.987.0: clean and invalidate MmCached shadow slabs to PoC via explicit
+; dc civac on zero, lease, commit, readback, and MemoryCdd paths while keeping
+; clean-only dc cvac on the hot CPU->GPU shadow copy-in path.
+DriverVer   = 12/26/2026,0.1.987.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

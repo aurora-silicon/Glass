@@ -248,3 +248,107 @@ int ntasi_sart_runtime_close_all(struct ntasi_sart_runtime *runtime,
     return armed == 0 ? NTASI_SART_RUNTIME_OK
                       : NTASI_SART_RUNTIME_ERR_NOT_CLEARED;
 }
+
+/* The bits of the config word that are the entry's: v3 and v4 keep the flags alone in it. */
+static uint32_t config_bits(const struct ntasi_sart_params *params)
+{
+    return has_size_reg(params) ?
+        UINT32_C(0xff) : params->config_flags_mask | params->config_size_mask;
+}
+
+static bool same_entry(const struct ntasi_sart_params *params,
+                       const struct ntasi_sart_entry_values *left,
+                       const struct ntasi_sart_entry_values *right)
+{
+    return ((left->config ^ right->config) & config_bits(params)) == 0 &&
+           left->paddr == right->paddr &&
+           (!has_size_reg(params) || left->size == right->size);
+}
+
+int ntasi_sart_runtime_save(struct ntasi_sart_runtime *runtime, uint16_t mask,
+                            struct ntasi_sart_saved *saved)
+{
+    unsigned int entry;
+
+    if (runtime == NULL || runtime->params == NULL || saved == NULL)
+        return NTASI_SART_RUNTIME_ERR_ARGUMENT;
+    *saved = (struct ntasi_sart_saved){.mask = mask};
+    for (entry = 0; entry < NTASI_SART_MAX_ENTRIES; ++entry)
+        if ((mask & entry_bit(entry)) != 0)
+            saved->entries[entry] = read_entry(runtime, entry);
+    return NTASI_SART_RUNTIME_OK;
+}
+
+int ntasi_sart_runtime_replay(struct ntasi_sart_runtime *runtime,
+                              const struct ntasi_sart_saved *saved,
+                              struct ntasi_sart_replay *report)
+{
+    struct ntasi_sart_replay seen = {0};
+    unsigned int entry;
+
+    if (report != NULL)
+        *report = seen;
+    if (runtime == NULL || runtime->params == NULL || saved == NULL)
+        return NTASI_SART_RUNTIME_ERR_ARGUMENT;
+
+    /*
+     * Clear every non-protected slot not in saved->mask before the saved
+     * entries come back: unsaved own grants go (R7), and after SoC power loss
+     * SARTv3 resets idle slots to non-zero hardware defaults (cfg=0x000000c0,
+     * paddr=0, size=0) which would otherwise make a later
+     * ntasi_sart_runtime_init() (such as S4 dump-stack init) classify every
+     * slot as protected and fail with NO_SPACE.
+     */
+    for (entry = 0; entry < NTASI_SART_MAX_ENTRIES; ++entry)
+        if ((saved->mask & entry_bit(entry)) == 0 &&
+            (runtime->protected_entries & entry_bit(entry)) == 0)
+            clear_entry(runtime, entry);
+    runtime->used_entries &= saved->mask;
+
+    for (entry = 0; entry < NTASI_SART_MAX_ENTRIES; ++entry) {
+        const struct ntasi_sart_entry_values *values = &saved->entries[entry];
+        struct ntasi_sart_entry_values found;
+        struct ntasi_sart_entry_values back;
+        uint64_t paddr;
+        uint64_t size;
+        uint8_t flags;
+
+        if ((saved->mask & entry_bit(entry)) == 0)
+            continue;
+        found = read_entry(runtime, entry);
+        if (!same_entry(runtime->params, &found, values)) {
+            if (seen.changed == 0) {
+                seen.slot = (uint16_t)entry;
+                seen.found = found;
+            }
+            seen.changed |= entry_bit(entry);
+            if (ntasi_sart_entry_decode(runtime->params, &found, &flags, &paddr,
+                                        &size) != NTASI_SART_OK || flags != 0)
+                seen.armed |= entry_bit(entry);
+        }
+        /* R4: whatever it read. */
+        runtime->ops.write32(runtime->opaque,
+                             paddr_offset(runtime->params, entry),
+                             values->paddr);
+        if (has_size_reg(runtime->params))
+            runtime->ops.write32(runtime->opaque,
+                                 size_offset(runtime->params, entry),
+                                 values->size);
+        barrier(runtime);
+        runtime->ops.write32(runtime->opaque, NTASI_SART_CONFIG_OFFSET(entry),
+                             values->config & config_bits(runtime->params));
+        barrier(runtime);
+        seen.written++;
+        back = read_entry(runtime, entry);
+        if (!same_entry(runtime->params, &back, values)) { /* R17 */
+            if (seen.refused == 0) {
+                seen.slot = (uint16_t)entry;
+                seen.found = back;
+            }
+            seen.refused |= entry_bit(entry);
+        }
+    }
+    if (report != NULL)
+        *report = seen;
+    return NTASI_SART_RUNTIME_OK;
+}

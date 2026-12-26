@@ -4536,6 +4536,10 @@ typedef struct _AGXW_ADAPTER {
     BOOLEAN RuntimePmEnabled;
     volatile LONG EnginePowerFState;
     volatile LONG RuntimePmFStateTransitions;
+    /* Non-primary, non-explicit, CPU-visible shadow counts split by cache class
+     * (DeviceLock, appended at tail; all earlier crash-forensics offsets frozen). */
+    ULONG NonPrimaryCpuVisibleWbShadowCount;
+    ULONG NonPrimaryCpuVisibleWcShadowCount;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* AgxwLoadTunables runs with a provisional G14 identity. Resolve auto
@@ -5731,6 +5735,7 @@ BOOLEAN AgxwG17RenderQueryFailureWriteDue(PAGXW_ADAPTER Adapter, BOOLEAN FirstPa
 VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter);
 VOID AgxwG17RenderFlushAsidLocked(PAGXW_ADAPTER Adapter, uint32_t Context);
 VOID AgxwG17RenderNotePteChangeLocked(PAGXW_ADAPTER Adapter, HANDLE Process);
+VOID AgxwG17RenderNoteVmUatMutationLocked(PAGXW_ADAPTER Adapter, HANDLE Process);
 uint64_t AgxwG17RenderVmUatGenLocked(PAGXW_ADAPTER Adapter, ULONG VmId);
 VOID AgxwG17RenderFlushTlbForRootLocked(PAGXW_ADAPTER Adapter, HANDLE Process,
                                         uint64_t RootPhysical);
@@ -6237,7 +6242,7 @@ VOID AgxwCaptureFaultShadowMetaLocked(
 NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ uint32_t VmId,
-    _In_ BOOLEAN SyncExplicit);
+    _In_ uint32_t SyncFlags);
 NTSTATUS AgxwSyncExplicitSubmitReadRangesForGpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ uint32_t VmId,
@@ -6850,13 +6855,6 @@ NTSTATUS AgxwCreatePeriodicFrameNotification(
     _Inout_ DXGKARG_CREATEPERIODICFRAMENOTIFICATION *Args);
 NTSTATUS AgxwDestroyPeriodicFrameNotification(
     _In_ CONST DXGKARG_DESTROYPERIODICFRAMENOTIFICATION *Args);
-NTSTATUS AgxwDisplayCreatePeriodicFrameNotification(
-    _Inout_ DXGKARG_CREATEPERIODICFRAMENOTIFICATION *Args);
-NTSTATUS AgxwDisplayDestroyPeriodicFrameNotification(
-    _In_ CONST DXGKARG_DESTROYPERIODICFRAMENOTIFICATION *Args);
-VOID AgxwDisplaySetPeriodicNotificationsPaused(
-    _Inout_ PAGXW_ADAPTER Adapter,
-    _In_ BOOLEAN Paused);
 #endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_2 */
 
 /* AppleAgxWddmRender.c -- UTM-style classic command-to-DMA translation.
@@ -7232,7 +7230,11 @@ NTSTATUS AgxwQueueEnsureTvbForRenderLocked(
     uint32_t ContextId,
     uint32_t QueueGeneration,
     uint32_t RequiredBlocks,
-    _Out_ BOOLEAN *Grew);
+    _Out_ BOOLEAN *NeedInitBuffer);
+VOID AgxwQueueInitBufferSubmittedLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    uint32_t ContextId,
+    uint32_t QueueGeneration);
 NTSTATUS AgxwQueueSceneBeginLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     uint32_t ContextId,

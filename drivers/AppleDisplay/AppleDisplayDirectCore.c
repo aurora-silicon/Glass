@@ -56,6 +56,7 @@ const struct asi_dcp_board_config asi_dcp_board_j813 = {
     .preferred_refresh_hz = 60u,
     .crashlog_iova = UINT64_C(0x100070c4000),
     .crashlog_size = 0x16000u,
+    .s2r_t8142 = 1u,
 };
 
 const struct asi_dcp_board_config asi_dcp_board_j815 = {
@@ -107,6 +108,7 @@ const struct asi_dcp_board_config asi_dcp_board_j815 = {
     .preferred_refresh_hz = 60u,
     .crashlog_iova = UINT64_C(0x100081fc000),
     .crashlog_size = 0x17000u,
+    .s2r_t8142 = 1u,
 };
 
 const struct asi_dcp_board_config asi_dcp_board_j704 = {

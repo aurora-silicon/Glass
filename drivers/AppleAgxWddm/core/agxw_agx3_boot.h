@@ -1317,6 +1317,9 @@ void agxw_g17_boot_fault(struct agxw_g17_boot *boot, int status, uint64_t detail
 uint64_t agxw_g17_initdata_doorbell(uint64_t root_va, int *valid);
 uint32_t agxw_g17_counters(const struct agxw_g17_boot *boot, uint32_t out[6]);
 
+/* Raise the vertex progress limit in the built graph, before it is bound. */
+void agxw_g17_boot_set_ta_progress(struct agxw_g17_boot *boot);
+
 /* Host performance effort floor (Linux M5 parity: RegionC + 0xe4, 16.16 fixed
  * point 0..0x10000). Writing 0x10000 lifts GFX1 from idle P1 (338 MHz) up to
  * full M5 boost (P12, 1578 MHz) during active work; writing 0 returns to idle. */

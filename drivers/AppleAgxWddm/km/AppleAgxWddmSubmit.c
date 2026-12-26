@@ -2074,7 +2074,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     BOOLEAN fallback_gate_acquired = FALSE;
     BOOLEAN fallback_gate_fault = FALSE;
     BOOLEAN need_init_buffer = FALSE;
-    BOOLEAN tvb_grew = FALSE;
+    BOOLEAN tvb_needs_init = FALSE;
     BOOLEAN perf_measure = FALSE;
     BOOLEAN perf_lock_held = FALSE;
     struct agxw_perf_scope perf_scope = { 0 };
@@ -2558,10 +2558,10 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         diag_stage = 13;
         status = AgxwQueueEnsureTvbForRenderLocked(
             adapter, view.ContextId, view.QueueGeneration,
-            required_tvb_blocks, &tvb_grew);
+            required_tvb_blocks, &tvb_needs_init);
         if (!NT_SUCCESS(status))
             goto unlock;
-        if (tvb_grew)
+        if (tvb_needs_init)
             actual_init_mask |= UINT64_C(1) << first_render;
         for (index = 0u;
              index < preflight->plan.hardware_command_count; index++) {
@@ -3047,6 +3047,9 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
                 if (NT_SUCCESS(publish_status)) {
                     queue_published = TRUE;
                     queue_armed = FALSE;
+                    if (actual_init_mask != 0u)
+                        AgxwQueueInitBufferSubmittedLocked(
+                            adapter, view.ContextId, view.QueueGeneration);
                     publish_status = AgxwCompletionOwnerPublishLocked(
                         adapter, owner_slot,
                         transaction->reservation.token);

@@ -115,6 +115,9 @@ struct ntasi_smc_session {
     uint32_t msgid;
     bool outstanding[NTASI_SMC_NUM_IDS];
     uint64_t completion[NTASI_SMC_NUM_IDS];
+    /* Ids whose command timed out: the SMC may still answer them.  A late answer or a boot
+     * clears the bit (AppleSmcGpioCore.h W2).  Only AppleSmcGpio's session keeps it. */
+    uint16_t timed_out_ids;
 
     uint32_t notification_count;
     uint32_t last_notification;
@@ -123,6 +126,22 @@ struct ntasi_smc_session {
     bool booted;
     bool crashed;
 };
+
+/* AppleSmcGpioCore.h W2: true while a command that timed out may still be answered. */
+static inline bool ntasi_smc_session_answer_owed(const struct ntasi_smc_session *session)
+{
+    return session != NULL && session->timed_out_ids != 0;
+}
+
+/* AppleSmcGpioCore.h W7: the id the next command takes, after a sleep in which Aura spoke to
+ * the SMC for us.  Refuses anything that is not an id. */
+static inline bool ntasi_smc_session_set_next_id(struct ntasi_smc_session *session, uint32_t id)
+{
+    if (session == NULL || id >= NTASI_SMC_NUM_IDS)
+        return false;
+    session->msgid = id;
+    return true;
+}
 
 int ntasi_smc_session_init(struct ntasi_smc_session *session,
                            struct ntasi_asc_transport *asc,

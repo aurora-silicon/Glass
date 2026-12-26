@@ -390,6 +390,13 @@ uint8_t ntasi_spksafe_gain_to_dvc(ntasi_fx_t gain_db, uint8_t base_dvc);
 #define NTASI_SPKSAFE_OUTPUT_AUTHORISED 0
 #endif
 
+/*
+ * Default resting DVC for supervisor initialisation: NTASI_TAS2764_DVC_LOCKED
+ * (~-100 dB) in shipped builds where NTASI_SPKSAFE_OUTPUT_AUTHORISED == 0, or
+ * NTASI_TAS2764_DVC_FLOOR (-20 dB) when explicitly authorised at build time.
+ */
+uint8_t ntasi_spksafe_default_base_dvc(void);
+
 enum ntasi_spksafe_verdict {
     /* Output is not permitted.  All six amps must be at the locked DVC and in
      * MUTE or SHUTDOWN.  This is the power-on state and the trip state. */

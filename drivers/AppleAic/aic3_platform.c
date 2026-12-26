@@ -493,7 +493,8 @@ const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t8152_aliases(size_t *count)
  * T8132 / J713 (MacBook Air 13-inch, M4, Mac16,12, Board-ID 0x2c, 10 cores:
  * 6 E + 4 P). Live 27.2 J713 & J773g ADTs (/arm-io/aic reg[0] 0x381000000
  * size 0x1cc000, aic-iack-offset 0x40000, config 0x10000, strides 0x4a00).
- * nr_irq = 1792 is provisional pending first live CAP0 readout.
+ * nr_irq = 2048, nr_die = 1, max_irq = 4096 and max_die = 2 are live register
+ * reads on a J773g (CAP0 0x00080800, MAXNUMIRQ 0x02001000).
  */
 struct ntasi_aic3_csrt_v1 ntasi_aic3_t8132_fixture(void)
 {

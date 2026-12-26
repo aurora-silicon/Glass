@@ -410,6 +410,17 @@ int main(void)
            NTASI_AIC_NATIVE_OK);
     assert(begin.flat_irq == NTASI_AIC_LINE_TIMER_VIRT);
 
+    /*
+     * CAP0 and MAXNUMIRQ as read on a J773g. AicHal compares them with the CSRT
+     * before it takes the controller, so the T8132 table has to match.
+     */
+    aic3 = ntasi_aic3_t8132_fixture();
+    assert(ntasi_aic_native_from_payload(&aic3, 144, &firmware, &layout) ==
+           NTASI_AIC_NATIVE_OK);
+    assert(ntasi_aic_native_validate_capabilities(
+               &firmware, UINT32_C(0x00080800), UINT32_C(0x02001000)) ==
+           NTASI_AIC_NATIVE_OK);
+
     aic3.reserved[0] = 0;
     assert(ntasi_aic_native_from_payload(&aic3, 144, &firmware, &layout) ==
            NTASI_AIC_NATIVE_ERR_ABI);
