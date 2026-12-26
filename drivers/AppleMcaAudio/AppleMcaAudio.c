@@ -417,6 +417,7 @@ static NTSTATUS AppleMcaReadAcpiProfile(PNTASI_MCA_ADAPTER Adapter)
     Adapter->JackResetNubGpio = 0u;
     Adapter->JackResetNubGpioFromAcpi = FALSE;
     Adapter->NcoRefHz = 0u;
+    Adapter->AdmacIrqIndex = NTASI_ADMAC_T6020_AUDIO_IRQ_IDX;
 
     if (Adapter->Device == NULL)
         return STATUS_SUCCESS;
@@ -487,6 +488,13 @@ static NTSTATUS AppleMcaReadAcpiProfile(PNTASI_MCA_ADAPTER Adapter)
                                       &dsd_u32) == NTASI_AGX_DSD_OK) {
         Adapter->JackResetNubGpio = dsd_u32;
         Adapter->JackResetNubGpioFromAcpi = TRUE;
+    }
+
+    if (ntasi_agx_dsd_parse_named_u32(output->Argument, arg_bytes, output->Count,
+                                      "ntasp,admac-irq-output-index",
+                                      &dsd_u32) == NTASI_AGX_DSD_OK &&
+        dsd_u32 < NTASI_ADMAC_IRQ_NOUTPUTS) {
+        Adapter->AdmacIrqIndex = dsd_u32;
     }
 
     soc = AppleMcaAcpiProperty(output, "ntasp,audio-soc-id");
@@ -836,51 +844,92 @@ static VOID AppleMcaJackPollWorkFunc(WDFWORKITEM WorkItem)
     }
 }
 
-static VOID AppleMcaCaptureTimerFunc(WDFTIMER Timer)
+static VOID AppleMcaServiceDma(PNTASI_MCA_ADAPTER Adapter, BOOLEAN FromTimer)
 {
-    WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
-    PNTASI_MCA_ADAPTER adapter = AppleMcaAdapterFromDevice(device);
     BOOLEAN enqueueJackPoll = FALSE;
     NTASI_MCA_PACKET_NOTIFY notifies[NTASI_MCA_MAX_PENDING_NOTIFIES];
     ULONG notifyCount = 0u;
     ULONG ni;
 
-    if (adapter == NULL) {
+    if (Adapter == NULL) {
         return;
     }
 
-    WdfSpinLockAcquire(adapter->CaptureLock);
-    AppleMcaSenseDrainLocked(adapter);
+    WdfSpinLockAcquire(Adapter->CaptureLock);
+    AppleMcaSenseDrainLocked(Adapter);
     /*
      * Render refill AFTER the sense drain, not before.  The block just
      * submitted has already updated the supervisor's verdict, so the
      * authorisation the refill mints is at most one tick old; the other order
      * would authorise a period against a verdict computed a tick ago.
      */
-    AppleMcaRenderRefillLocked(adapter);
-    AppleMcaHeadphoneRefillLocked(adapter);
-    AppleMcaJackDrainLocked(adapter);
-    if (adapter->JackReady && adapter->JackPollWork != NULL &&
-        (InterlockedCompareExchange(&adapter->DisplayOff, 0, 0) == 0 ||
-         adapter->HeadphoneRender.Running || adapter->HeadphonePrepared ||
-         adapter->Mic.Running) &&
-        InterlockedCompareExchange(&adapter->CaptureStopping, 0, 0) == 0) {
-        adapter->JackPollTicks++;
-        if (adapter->JackPollTicks >= NTASI_MCA_JACK_POLL_TICKS) {
-            adapter->JackPollTicks = 0;
-            enqueueJackPoll = TRUE;
+    AppleMcaRenderRefillLocked(Adapter);
+    AppleMcaHeadphoneRefillLocked(Adapter);
+    AppleMcaJackDrainLocked(Adapter);
+    if (FromTimer) {
+        ULONG jackThreshold = Adapter->CaptureTimerWatchdogMode
+                                  ? NTASI_MCA_JACK_POLL_WATCHDOG_TICKS
+                                  : NTASI_MCA_JACK_POLL_TICKS;
+        BOOLEAN audioActive = (BOOLEAN)(Adapter->AcxRenderStreamRunning ||
+                                        Adapter->Render.Running ||
+                                        Adapter->AcxHeadphoneStreamRunning ||
+                                        Adapter->HeadphoneRender.Running ||
+                                        Adapter->HeadphonePrepared ||
+                                        Adapter->AcxStreamRunning ||
+                                        Adapter->Mic.Running);
+        BOOLEAN displayOn = (InterlockedCompareExchange(&Adapter->DisplayOff, 0, 0) == 0);
+        LONG irqCount = InterlockedCompareExchange(&Adapter->AdmacIrqCount, 0, 0);
+        ULONG64 totalPeriods = Adapter->Sense.Ring.periods_done +
+                               Adapter->Mic.Ring.periods_done +
+                               Adapter->Render.Ring.periods_done +
+                               Adapter->HeadphoneRender.Ring.periods_done;
+
+        /* Switch to low-rate watchdog cadence only once hardware ADMAC IRQ
+         * delivery is actively proven; fall back to 2 ms immediately if DMA
+         * periods advance without new IRQ counts (e.g. unrouted AIC alias). */
+        if (Adapter->AdmacIrqConnected && irqCount > 0) {
+            if (irqCount != Adapter->LastTimerIrqCount) {
+                Adapter->CaptureTimerWatchdogMode = TRUE;
+            } else if (totalPeriods != Adapter->LastTimerTotalPeriods) {
+                Adapter->CaptureTimerWatchdogMode = FALSE;
+            }
+        } else {
+            Adapter->CaptureTimerWatchdogMode = FALSE;
+        }
+        Adapter->LastTimerIrqCount = irqCount;
+        Adapter->LastTimerTotalPeriods = totalPeriods;
+
+        if (Adapter->JackReady && Adapter->JackPollWork != NULL &&
+            (displayOn || audioActive) &&
+            InterlockedCompareExchange(&Adapter->CaptureStopping, 0, 0) == 0) {
+            Adapter->JackPollTicks++;
+            if (Adapter->JackPollTicks >= jackThreshold) {
+                Adapter->JackPollTicks = 0;
+                enqueueJackPoll = TRUE;
+            }
+        }
+
+        if (Adapter->CaptureTimer != NULL &&
+            InterlockedCompareExchange(&Adapter->CaptureStopping, 0, 0) == 0 &&
+            (displayOn || audioActive || Adapter->Sense.Running)) {
+            ULONG nextDelayMs = Adapter->CaptureTimerWatchdogMode
+                                    ? NTASI_MCA_CAPTURE_WATCHDOG_MS
+                                    : (Adapter->J316s ? NTASI_MCA_HEADPHONE_TIMER_MS
+                                                      : NTASI_MCA_CAPTURE_TIMER_MS);
+            (VOID)WdfTimerStart(Adapter->CaptureTimer,
+                                WDF_REL_TIMEOUT_IN_MS(nextDelayMs));
         }
     }
-    notifyCount = adapter->PendingNotifyCount;
+    notifyCount = Adapter->PendingNotifyCount;
     if (notifyCount > NTASI_MCA_MAX_PENDING_NOTIFIES) {
         notifyCount = NTASI_MCA_MAX_PENDING_NOTIFIES;
     }
     if (notifyCount > 0u) {
-        RtlCopyMemory(notifies, adapter->PendingNotifies,
+        RtlCopyMemory(notifies, Adapter->PendingNotifies,
                       notifyCount * sizeof(notifies[0]));
-        adapter->PendingNotifyCount = 0u;
+        Adapter->PendingNotifyCount = 0u;
     }
-    WdfSpinLockRelease(adapter->CaptureLock);
+    WdfSpinLockRelease(Adapter->CaptureLock);
 
     for (ni = 0u; ni < notifyCount; ni++) {
         (VOID)AcxRtStreamNotifyPacketComplete((ACXSTREAM)notifies[ni].Stream,
@@ -890,7 +939,236 @@ static VOID AppleMcaCaptureTimerFunc(WDFTIMER Timer)
     }
 
     if (enqueueJackPoll) {
-        WdfWorkItemEnqueue(adapter->JackPollWork);
+        WdfWorkItemEnqueue(Adapter->JackPollWork);
+    }
+}
+
+static VOID AppleMcaCaptureTimerFunc(WDFTIMER Timer)
+{
+    WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
+    PNTASI_MCA_ADAPTER adapter = AppleMcaAdapterFromDevice(device);
+
+    AppleMcaServiceDma(adapter, TRUE);
+}
+
+static BOOLEAN AppleMcaEvtInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
+{
+    WDFDEVICE device = WdfInterruptGetDevice(Interrupt);
+    PNTASI_MCA_ADAPTER adapter = AppleMcaAdapterFromDevice(device);
+    PVOID admac;
+    ULONG irqIdx;
+    ULONG txState;
+    ULONG rxState;
+    ULONG bit;
+    BOOLEAN handled = FALSE;
+
+    UNREFERENCED_PARAMETER(MessageID);
+
+    if (adapter == NULL ||
+        InterlockedCompareExchange(&adapter->AdmacIrqEnabled, 0, 0) == 0 ||
+        !adapter->HardwareReady) {
+        return FALSE;
+    }
+
+    admac = adapter->Mapped[NTASI_MCA_RES_ADMAC];
+    if (admac == NULL) {
+        return FALSE;
+    }
+
+    irqIdx = adapter->AdmacIrqIndex;
+    txState = AppleMcaRead32(admac, ntasi_admac_reg_tx_intstate(irqIdx));
+    rxState = AppleMcaRead32(admac, ntasi_admac_reg_rx_intstate(irqIdx));
+    if ((txState | rxState) == 0u) {
+        return FALSE;
+    }
+
+    for (bit = 0u; bit < (NTASI_ADMAC_T6020_CHANNELS / 2u); bit++) {
+        if ((txState & (1u << bit)) != 0u) {
+            ULONG ch = ntasi_admac_tx_intstate_channel(bit);
+            ULONG st = AppleMcaRead32(admac, ntasi_admac_reg_chan_intstatus(ch, irqIdx));
+            BOOLEAN active = (BOOLEAN)(
+                (adapter->Render.Running && adapter->Render.Desc != NULL &&
+                 adapter->Render.Desc->admac_channel == ch) ||
+                (adapter->HeadphoneRender.Running && adapter->HeadphoneRender.Desc != NULL &&
+                 adapter->HeadphoneRender.Desc->admac_channel == ch));
+
+            AppleMcaWrite32(admac, ntasi_admac_reg_chan_intstatus(ch, irqIdx),
+                            (st != 0u) ? st : (NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR));
+            if (!active) {
+                AppleMcaWrite32(admac, ntasi_admac_reg_chan_intmask(ch, irqIdx), 0u);
+            }
+            handled = TRUE;
+        }
+        if ((rxState & (1u << bit)) != 0u) {
+            ULONG ch = ntasi_admac_rx_intstate_channel(bit);
+            ULONG st = AppleMcaRead32(admac, ntasi_admac_reg_chan_intstatus(ch, irqIdx));
+            BOOLEAN active = (BOOLEAN)(
+                (adapter->Sense.Running && adapter->Sense.Desc != NULL &&
+                 adapter->Sense.Desc->admac_channel == ch) ||
+                (adapter->Mic.Running && adapter->Mic.Desc != NULL &&
+                 adapter->Mic.Desc->admac_channel == ch));
+
+            AppleMcaWrite32(admac, ntasi_admac_reg_chan_intstatus(ch, irqIdx),
+                            (st != 0u) ? st : (NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR));
+            if (!active) {
+                AppleMcaWrite32(admac, ntasi_admac_reg_chan_intmask(ch, irqIdx), 0u);
+            }
+            handled = TRUE;
+        }
+    }
+
+    if (handled) {
+        InterlockedIncrement(&adapter->AdmacIrqCount);
+        WdfInterruptQueueDpcForIsr(Interrupt);
+    }
+    return handled;
+}
+
+static VOID AppleMcaEvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject)
+{
+    PNTASI_MCA_ADAPTER adapter = AppleMcaAdapterFromDevice((WDFDEVICE)AssociatedObject);
+
+    UNREFERENCED_PARAMETER(Interrupt);
+
+    if (adapter == NULL || InterlockedCompareExchange(&adapter->CaptureStopping, 0, 0) != 0) {
+        return;
+    }
+    AppleMcaServiceDma(adapter, FALSE);
+}
+
+static NTSTATUS AppleMcaEvtInterruptEnable(WDFINTERRUPT Interrupt, WDFDEVICE AssociatedDevice)
+{
+    PNTASI_MCA_ADAPTER adapter = AppleMcaAdapterFromDevice(AssociatedDevice);
+    PVOID admac;
+    ULONG irqIdx;
+    ULONG ch;
+
+    UNREFERENCED_PARAMETER(Interrupt);
+
+    if (adapter == NULL || !adapter->HardwareReady) {
+        return STATUS_SUCCESS;
+    }
+    admac = adapter->Mapped[NTASI_MCA_RES_ADMAC];
+    if (admac == NULL) {
+        return STATUS_SUCCESS;
+    }
+
+    irqIdx = adapter->AdmacIrqIndex;
+    for (ch = 0u; ch < NTASI_ADMAC_T6020_CHANNELS; ch++) {
+        AppleMcaWrite32(admac, ntasi_admac_reg_chan_intmask(ch, irqIdx), 0u);
+        AppleMcaWrite32(admac, ntasi_admac_reg_chan_intstatus(ch, irqIdx),
+                        NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
+    }
+
+    InterlockedExchange(&adapter->AdmacIrqEnabled, 1);
+
+    if (adapter->Sense.Running && adapter->Sense.Desc != NULL) {
+        AppleMcaWrite32(admac,
+                        ntasi_admac_reg_chan_intmask(adapter->Sense.Desc->admac_channel, irqIdx),
+                        NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
+    }
+    if (adapter->Mic.Running && adapter->Mic.Desc != NULL) {
+        AppleMcaWrite32(admac,
+                        ntasi_admac_reg_chan_intmask(adapter->Mic.Desc->admac_channel, irqIdx),
+                        NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
+    }
+    if (adapter->Render.Running && adapter->Render.Desc != NULL) {
+        AppleMcaWrite32(admac,
+                        ntasi_admac_reg_chan_intmask(adapter->Render.Desc->admac_channel, irqIdx),
+                        NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
+    }
+    if (adapter->HeadphoneRender.Running && adapter->HeadphoneRender.Desc != NULL) {
+        AppleMcaWrite32(admac,
+                        ntasi_admac_reg_chan_intmask(adapter->HeadphoneRender.Desc->admac_channel, irqIdx),
+                        NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AppleMcaEvtInterruptDisable(WDFINTERRUPT Interrupt, WDFDEVICE AssociatedDevice)
+{
+    PNTASI_MCA_ADAPTER adapter = AppleMcaAdapterFromDevice(AssociatedDevice);
+    PVOID admac;
+    ULONG irqIdx;
+    ULONG ch;
+
+    UNREFERENCED_PARAMETER(Interrupt);
+
+    if (adapter == NULL) {
+        return STATUS_SUCCESS;
+    }
+
+    InterlockedExchange(&adapter->AdmacIrqEnabled, 0);
+    if (!adapter->HardwareReady) {
+        return STATUS_SUCCESS;
+    }
+    admac = adapter->Mapped[NTASI_MCA_RES_ADMAC];
+    if (admac == NULL) {
+        return STATUS_SUCCESS;
+    }
+
+    irqIdx = adapter->AdmacIrqIndex;
+    for (ch = 0u; ch < NTASI_ADMAC_T6020_CHANNELS; ch++) {
+        AppleMcaWrite32(admac, ntasi_admac_reg_chan_intmask(ch, irqIdx), 0u);
+        AppleMcaWrite32(admac, ntasi_admac_reg_chan_intstatus(ch, irqIdx),
+                        NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID AppleMcaConnectOptionalAdmacInterrupt(PNTASI_MCA_ADAPTER Adapter,
+                                                  WDFCMRESLIST ResourcesRaw,
+                                                  WDFCMRESLIST ResourcesTranslated)
+{
+    ULONG count;
+    ULONG i;
+
+    if (Adapter == NULL || Adapter->AdmacInterrupt != NULL ||
+        ResourcesRaw == NULL || ResourcesTranslated == NULL) {
+        return;
+    }
+
+    count = WdfCmResourceListGetCount(ResourcesTranslated);
+    if (WdfCmResourceListGetCount(ResourcesRaw) < count) {
+        count = WdfCmResourceListGetCount(ResourcesRaw);
+    }
+
+    for (i = 0u; i < count; i++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR descRaw = WdfCmResourceListGetDescriptor(ResourcesRaw, i);
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR descTrans =
+            WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+        WDF_INTERRUPT_CONFIG irqCfg;
+        WDF_OBJECT_ATTRIBUTES attrs;
+        NTSTATUS st;
+
+        if (descRaw == NULL || descTrans == NULL) {
+            continue;
+        }
+        if (descTrans->Type != CmResourceTypeInterrupt ||
+            descRaw->Type != CmResourceTypeInterrupt) {
+            continue;
+        }
+
+        /* Interrupt descriptor 0 is the audio ADMAC line (e.g. J414s MCA.asl
+         * GSIV 40 -> AIC 1218). Connect it optionally; boards without an
+         * interrupt descriptor remain cleanly on the high-resolution timer. */
+        WDF_INTERRUPT_CONFIG_INIT(&irqCfg, AppleMcaEvtInterruptIsr, AppleMcaEvtInterruptDpc);
+        irqCfg.EvtInterruptEnable = AppleMcaEvtInterruptEnable;
+        irqCfg.EvtInterruptDisable = AppleMcaEvtInterruptDisable;
+        irqCfg.InterruptRaw = descRaw;
+        irqCfg.InterruptTranslated = descTrans;
+        irqCfg.AutomaticSerialization = FALSE;
+
+        WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+        attrs.ParentObject = Adapter->Device;
+        st = WdfInterruptCreate(Adapter->Device, &irqCfg, &attrs, &Adapter->AdmacInterrupt);
+        if (NT_SUCCESS(st)) {
+            Adapter->AdmacIrqConnected = TRUE;
+        } else {
+            Adapter->AdmacInterrupt = NULL;
+            Adapter->AdmacIrqConnected = FALSE;
+        }
+        break;
     }
 }
 
@@ -982,8 +1260,7 @@ static NTSTATUS AppleMcaStartCaptureTimer(PNTASI_MCA_ADAPTER Adapter)
         return STATUS_SUCCESS;
     }
 
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&config, AppleMcaCaptureTimerFunc,
-                                   periodMs);
+    WDF_TIMER_CONFIG_INIT(&config, AppleMcaCaptureTimerFunc);
     config.AutomaticSerialization = FALSE;
     config.UseHighResolutionTimer = WdfTrue;
     config.TolerableDelay = 0;
@@ -1084,7 +1361,9 @@ static VOID AppleMcaStartCapture(PNTASI_MCA_ADAPTER Adapter)
 
 static VOID AppleMcaStopCapture(PNTASI_MCA_ADAPTER Adapter)
 {
+    WdfSpinLockAcquire(Adapter->CaptureLock);
     InterlockedExchange(&Adapter->CaptureStopping, 1);
+    WdfSpinLockRelease(Adapter->CaptureLock);
     if (Adapter->CaptureTimer != NULL) {
         (VOID)WdfTimerStop(Adapter->CaptureTimer, TRUE);
     }
@@ -1189,8 +1468,6 @@ NTSTATUS AppleMcaEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
     PNTASI_MCA_ADAPTER adapter = &ctx->Adapter;
     NTSTATUS status;
 
-    UNREFERENCED_PARAMETER(ResourcesRaw);
-
     status = AppleMcaReadAcpiProfile(adapter);
     AppleMcaReadRegistryRenderOptIn(adapter);
     if (NT_SUCCESS(status))
@@ -1203,6 +1480,7 @@ NTSTATUS AppleMcaEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
         AppleMcaUnmapResources(adapter);
         return status;
     }
+    AppleMcaConnectOptionalAdmacInterrupt(adapter, ResourcesRaw, ResourcesTranslated);
     adapter->RenderPermitted = (BOOLEAN)(adapter->AcpiRenderOptIn &&
                                          adapter->RegistryRenderOptIn);
     adapter->Telemetry.RenderPermitted = adapter->RenderPermitted;
@@ -1434,6 +1712,13 @@ NTSTATUS AppleMcaEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTran
     if (!adapter->J316s)
         AppleMcaSafetyStop(adapter);
     AppleMcaPowerDownHardware(adapter);
+
+    InterlockedExchange(&adapter->AdmacIrqEnabled, 0);
+    adapter->AdmacIrqConnected = FALSE;
+    if (adapter->AdmacInterrupt != NULL) {
+        WdfObjectDelete(adapter->AdmacInterrupt);
+        adapter->AdmacInterrupt = NULL;
+    }
 
     AppleMcaUnmapResources(adapter);
     return STATUS_SUCCESS;

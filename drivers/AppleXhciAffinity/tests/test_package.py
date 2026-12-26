@@ -16,7 +16,7 @@ spec.loader.exec_module(validator)
 
 
 class XhciAffinityPackageTests(unittest.TestCase):
-    def test_tracked_package_is_inf_only_and_all_processor(self):
+    def test_tracked_package_is_inf_only_and_ecore_affinity(self):
         with tempfile.TemporaryDirectory() as temporary:
             package = pathlib.Path(temporary)
             inf = package / "AppleXhciAffinity.inf"
@@ -31,7 +31,9 @@ class XhciAffinityPackageTests(unittest.TestCase):
                 .read_bytes()
             )
             result = validator.validate(inf, cdf, package)
-            self.assertEqual(result["device_policy"], 3)
+            self.assertEqual(result["device_policy"], 4)
+            self.assertEqual(result["device_priority"], 2)
+            self.assertEqual(result["assignment_set_override"], "03,00,00,00,00,00,00,00")
             self.assertEqual(result["binary_payloads"], [])
 
 
