@@ -80,21 +80,3 @@ driver, or combined bundle:
 
 No current document claims that a combined distributable firmware image has
 passed this gate.
-
-## Imports into `targets/j804`
-
-All rows are original J804 work, copied from the project's own private
-sources into this repository by file (no history carried), with every file
-given an `SPDX-License-Identifier: MIT` line. None of them contains code
-from Asahi Linux, m1n1, NT-for-ASi, Project Mu, the WDK or another Apple
-Silicon Windows project, and none contains Apple code, firmware or data
-copied from Apple files; values that only the user's own macOS holds (the
-trackpad firmware container) are named at run time and never committed.
-
-| Destination | Source and revision | Original header | Method | License | Notices | Review |
-| --- | --- | --- | --- | --- | --- | --- |
-| `targets/j804/windows/drivers/m6input/` | project-private `m6input` repository (no public remote), `main` `32d2d44` | none (MIT intent stated in its README) | copied and adapted: host paths and device names made configurable, internal references replaced by `docs/DEVICE.md`/`docs/PROTOCOL.md`, a socket publish race in `m6type serve` fixed; `m6input.sys` builds byte-identical to the source revision | MIT | none | written from the HID 1.11 specification, the HID Usage Tables, the UEFI/ACPI specifications and Microsoft's public driver documentation; `driver/include/m6_km.h` and `m6_hid.h` are hand-written declarations of documented WDM/HID interfaces with no WDK text |
-| `targets/j804/windows/tools/` (session scripts, `dayrule.py`, `gpu-desktop/`, `qemu-desktop/`, `qemu-display/`) | project-private Windows-on-J804 tool directory (unversioned), snapshot 2026-11-21 | none | copied and adapted: every host path, artifact hash and machine value moved to environment variables; internal references removed | MIT | none | own code; guest `.cmd` scripts use only inbox Windows tools; the ETW provider GUID in `qemu-desktop/guest/g6dprep.cmd` is Microsoft's public DxgKrnl provider ID |
-| `targets/j804/windows/tools/lib/m6winlib.py` | the same tool directory's QEMU/WinRE harness | none | extracted (the helpers the carried tools use) and reorganized | MIT | none | own code |
-| `targets/j804/windows/tools/fbdump.py`, `serial-reader.py`, `scandump.py` | the project's private helper scripts | none | rewritten / copied with the proxyclient path as an argument | MIT | none | own code; reads aura's proxy interface only |
-| `targets/j804/windows/tools/qemu-display/` | the same tool directory | none | copied | MIT | none | own code from the UEFI specification (GOP, ACPI table protocol, simple file system); QEMU-only |

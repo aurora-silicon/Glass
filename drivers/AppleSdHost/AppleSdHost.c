@@ -733,21 +733,6 @@ static VOID AppleSdHostProgramHighSpeedPll(PAPPLE_SDHOST_SLOT Slot,
     }
 }
 
-static BOOLEAN AppleSdHostQueryCarrierSdxcIdentityDart(VOID)
-{
-#if defined(_M_ARM64) && defined(__clang__)
-    /* Query Aura EL2 J8MEDCAP ("J8MEDCAP" -> "J8MEDOK\0", bit 3 = SDXC). */
-    register ULONGLONG x0 __asm__("x0") = 0x4A384D4544434150ULL;
-    register ULONGLONG x1 __asm__("x1") = 0ULL;
-    __asm__ __volatile__("hvc #0" : "+r"(x0), "+r"(x1) : : "x2", "x3", "memory");
-    return (x0 == 0x4A384D45444F4BULL && ((x1 & (1ULL << 3)) != 0ULL))
-               ? TRUE
-               : FALSE;
-#else
-    return FALSE;
-#endif
-}
-
 static VOID AppleSdHostProbeDart(PAPPLE_SDHOST_SLOT Slot)
 {
     APPLE_SDHOST_DART_PROBE_CONTEXT context;
@@ -775,10 +760,6 @@ static VOID AppleSdHostProbeDart(PAPPLE_SDHOST_SLOT Slot)
             Slot->DartProbeStatus = NTASI_SD_DART_ERR_UNSUPPORTED;
             return;
         }
-    } else if (AppleSdHostQueryCarrierSdxcIdentityDart()) {
-        Slot->DartCarrierManaged = TRUE;
-        Slot->DartProbeStatus = NTASI_SD_DART_OK;
-        return;
     }
 
     physical.QuadPart = (LONGLONG)APPLE_SDHOST_DART_PHYSICAL_BASE;

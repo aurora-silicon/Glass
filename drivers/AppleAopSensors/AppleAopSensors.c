@@ -893,13 +893,11 @@ static void AopFormatBoardAlsPath(WCHAR *Out, size_t OutChars, PCWSTR Prefix,
 
 static void AopLoadAlsCalFile(PAOP_DEVICE_CONTEXT Dev)
 {
-    static const PCWSTR paths[6] = {
+    static const PCWSTR paths[4] = {
         L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\aop-als-cal.bin",
         L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\j700-aop-als-cal.bin",
-        L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\j804-aop-als-cal.bin",
         L"\\SystemRoot\\System32\\drivers\\aop-als-cal.bin",
-        L"\\SystemRoot\\System32\\drivers\\apple\\aop-als-cal.bin",
-        L"\\SystemRoot\\System32\\drivers\\apple\\j804-aop-als-cal.bin"
+        L"\\SystemRoot\\System32\\drivers\\apple\\aop-als-cal.bin"
     };
     uint32_t i;
 

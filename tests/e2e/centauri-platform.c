@@ -84,6 +84,10 @@ static int read_reg(void *p,enum cen_space space,unsigned fn,uint32_t reg,uint32
     struct model *m=p;
     if(fn>2 || reg%4)return -1;
     if(space==CEN_DART) {
+        if(reg==CEN_DART_GEN3_TLBI_REG) {
+            CHECK((m->dart[8/4]&0xffff)>=0x300 && v==0);
+            return 0;
+        }
         if(reg>=0x20000)return -1;
         if(reg==0x1000+4*17 && (fault(m,"dart-stream-read-fail") ||
            (fault(m,"dart-pre-unlock-stream-read-fail") && m->diagnostic_reads)))return -1;
@@ -137,6 +141,10 @@ static int write_reg(void *p,enum cen_space space,unsigned fn,uint32_t reg,uint3
     m->writes++;
     printf("{\"event\":\"write32\",\"space\":%u,\"function\":%u,\"offset\":%u,\"value\":%u}\n",(unsigned)space,fn,reg,v);
     if(space==CEN_DART) {
+        if(reg==CEN_DART_GEN3_TLBI_REG) {
+            CHECK((m->dart[8/4]&0xffff)>=0x300 && v==0);
+            return 0;
+        }
         if(reg>=0x20000)return -1;
         if(reg>=0x4000 && reg<0x4020) {
             CHECK(reg==0x4000 && v==1 && m->dart[reg/4]==1 && m->status_reads==7);
@@ -168,7 +176,7 @@ static int write_reg(void *p,enum cen_space space,unsigned fn,uint32_t reg,uint3
         d=dma(m,address,32);CHECK(d && m->bar[0][0x804c/4]==32);
         b=dma(m,u64(d),0x30);CHECK(b && !memcmp(b+0x20,"rkosftab",8));
         CHECK(u32(d+8)==0x1000 && u32(d+12)==0 && u64(d+16)==0 && u64(d+24)==0);
-        CHECK(m->bar[0][0x807c/4]==0x248142);
+        CHECK(m->bar[0][0x807c/4]==(fault(m,"t8152-board-any")?0x258152u:0x248142u));
         m->bar[0][0x8040/4]=!strcmp(m->fault,"rom-timeout")?0:1;
         m->bar[0][0x8000/4]=!strcmp(m->fault,"rom")?3:4;
     } else if(reg==0x9070) {
@@ -240,6 +248,9 @@ int main(int argc,char **argv) {
         p32(fw+0x38,0x70);p32(fw+0x80+0x28,4);memcpy(fw+0x80+0x60,"cras",4);p32(fw+0x80+0x64,0x4000);p32(fw+0x80+0x68,0x200);
     }
     if(!strcmp(m->fault,"identity"))cfg.rid[2]=0x101;
+    if(!strcmp(m->fault,"t8152-board-any")){cfg.chip=0x8152;cfg.board=0x25;m->dart[8/4]=42u<<24|40u<<16|0x300;}
+    if(!strcmp(m->fault,"t8152-board-zero-reject")){cfg.chip=0x8152;cfg.board=0;m->dart[8/4]=42u<<24|40u<<16|0x300;}
+    if(!strcmp(m->fault,"t8152-board-over-reject")){cfg.chip=0x8152;cfg.board=0x100;m->dart[8/4]=42u<<24|40u<<16|0x300;}
     if(!strcmp(m->fault,"locked"))m->dart[0x200/4]=1;
     if(!strcmp(m->fault,"inherited"))m->dart[0x1400/4]=1;
     if(!strcmp(m->fault,"page-size"))m->dart[0]=12u<<24;
@@ -290,7 +301,8 @@ int main(int argc,char **argv) {
         }
         CHECK(result==0);
     }
-    if(!strcmp(m->fault,"identity") || !strcmp(m->fault,"locked") || !strcmp(m->fault,"busy-pre") ||
+    if(!strcmp(m->fault,"identity") || !strcmp(m->fault,"t8152-board-zero-reject") ||
+       !strcmp(m->fault,"t8152-board-over-reject") || !strcmp(m->fault,"locked") || !strcmp(m->fault,"busy-pre") ||
        !strcmp(m->fault,"allocation") || !strcmp(m->fault,"alignment") || !strcmp(m->fault,"va-alignment") || !strcmp(m->fault,"pa-width") ||
        !strcmp(m->fault,"inherited") || !strcmp(m->fault,"page-size")) {
         CHECK(result!=0 && m->writes==0);goto done;
@@ -301,7 +313,7 @@ int main(int argc,char **argv) {
     if(!strcmp(m->fault,"sparse-overlap"))p32(fw+0x80+0x44,0x1000);
     before=m->prepares;
     result=cen_core_boot(c,fw,sizeof(fw));
-    if(!dart_case(m) && strcmp(m->fault,"success") && strcmp(m->fault,"quiet-one") && strcmp(m->fault,"quiet-one-abandon") && strcmp(m->fault,"crash-region") && strcmp(m->fault,"quiet-all") && strcmp(m->fault,"unmap-busy") && strcmp(m->fault,"va-4k")) {
+    if(!dart_case(m) && strcmp(m->fault,"success") && strcmp(m->fault,"t8152-board-any") && strcmp(m->fault,"quiet-one") && strcmp(m->fault,"quiet-one-abandon") && strcmp(m->fault,"crash-region") && strcmp(m->fault,"quiet-all") && strcmp(m->fault,"unmap-busy") && strcmp(m->fault,"va-4k")) {
         CHECK(result!=0 && cen_core_acquire(c,1)!=0);
         if(!strcmp(m->fault,"authentication") || !strcmp(m->fault,"duplicate") || !strcmp(m->fault,"sparse-overlap"))CHECK(m->prepares==before);
         goto done;

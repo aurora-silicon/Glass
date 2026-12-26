@@ -269,7 +269,38 @@ int main(void) {
         translated = raw;
         admit("j804-t8152-six-memory-ranges");
         assert(bus.ChipId == 0x8152u && bus.Pcie.t8152 == 1u &&
+               bus.WindowBases[4] == 0x31a00000cULL &&
                bus.WindowBases[5] == 0xb80000000ULL);
+
+        /* Non-J804 T8152 board with alternate PERST pad inside pinctrl_ap range
+         * [0x31a000000, 0x31a044000) must be admitted via kProfiles[1] pad range. */
+        fresh();
+        for (unsigned i = 0; i < 6; ++i)
+            raw.d[i].u.Memory.Start.QuadPart = (int64_t)j804_base[i];
+        raw.d[4].u.Memory.Start.QuadPart = (int64_t)0x31a000100ULL;
+        translated = raw;
+        admit("t8152-non-j804-perst-pad-in-range");
+        assert(bus.ChipId == 0x8152u && bus.Pcie.t8152 == 1u &&
+               bus.WindowBases[4] == 0x31a000100ULL &&
+               bus.WindowBases[5] == 0xb80000000ULL);
+
+        /* T8152 PERST pad outside [0x31a000000, 0x31a044000) rejected without ADT. */
+        fresh();
+        for (unsigned i = 0; i < 6; ++i)
+            raw.d[i].u.Memory.Start.QuadPart = (int64_t)j804_base[i];
+        raw.d[4].u.Memory.Start.QuadPart = (int64_t)0x31a044000ULL;
+        translated = raw;
+        reject("t8152-perst-pad-out-of-range-without-adt");
+
+        /* Non-J804 T8152 board with shifted MMIO bases admitted via live ADT fallback. */
+        fresh();
+        for (unsigned i = 0; i < 6; ++i)
+            raw.d[i].u.Memory.Start.QuadPart = (int64_t)novel_t6051_base[i];
+        translated = raw;
+        fake_adt_chip_id = 0x8152u;
+        admit("novel-t8152-bases-admitted-with-adt");
+        assert(bus.ChipId == 0x8152u && bus.Pcie.t8152 == 1u &&
+               bus.WindowBases[5] == 0xc80000000ULL);
 
         fresh();
         for (unsigned i = 0; i < 6; ++i)
