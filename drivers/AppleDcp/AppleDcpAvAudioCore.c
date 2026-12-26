@@ -349,6 +349,7 @@ int asi_dcp_av_pack_osobj_req(uint64_t max_output_size,
 int asi_dcp_av_parse_osobj_reply(const uint8_t *reply, size_t reply_len,
                                  const uint8_t **payload_out, size_t *payload_len_out)
 {
+    uint32_t ioret;
     uint64_t used;
 
     if (!reply || !payload_out || !payload_len_out)
@@ -356,7 +357,14 @@ int asi_dcp_av_parse_osobj_reply(const uint8_t *reply, size_t reply_len,
     if (reply_len < ASI_DCP_AV_OSOBJ_HDR_SIZE)
         return ASI_DCP_AV_ERR_RANGE;
 
-    /* Linux av.c: used_size sits at hdr+32 (after max_size + 24 pad bytes). */
+    /* Firmware writes the inner IOReturn at hdr+16 (0xe00002bd = kIOReturnNoSpace
+     * when the serialized object exceeds max_output_size) and used_size at hdr+32. */
+    ioret = rd32(reply + 16u);
+    if (ioret == ASI_DCP_AV_IORET_NO_SPACE)
+        return ASI_DCP_AV_ERR_NOSPACE;
+    if (ioret != 0u)
+        return ASI_DCP_AV_ERR_FIRMWARE;
+
     used = rd64(reply + 32u);
     if (used > (uint64_t)(reply_len - ASI_DCP_AV_OSOBJ_HDR_SIZE))
         return ASI_DCP_AV_ERR_RANGE;

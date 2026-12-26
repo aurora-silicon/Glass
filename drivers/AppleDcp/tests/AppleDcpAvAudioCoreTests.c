@@ -6,7 +6,7 @@
 #include "../AppleDcpAvAudioCore.h"
 
 struct os_writer {
-    uint8_t buf[2048];
+    uint8_t buf[32768];
     size_t pos;
 };
 
@@ -159,10 +159,10 @@ static void test_open_close_link_replies(void)
 
 static void test_osobj_and_elements_parser(void)
 {
-    struct os_writer w;
+    static struct os_writer w;
     uint8_t cookie48[32], cookie44[32], picked[32];
     uint8_t osobj_req[ASI_DCP_AV_OSOBJ_HDR_SIZE];
-    uint8_t osobj_rep[ASI_DCP_AV_OSOBJ_HDR_SIZE + 2048u];
+    static uint8_t osobj_rep[ASI_DCP_AV_OSOBJ_HDR_SIZE + 32768u];
     const uint8_t *payload = NULL;
     size_t payload_len = 0u;
     struct asi_dcp_av_element_table tbl;
@@ -238,6 +238,47 @@ static void test_osobj_and_elements_parser(void)
 
     /* Truncated blob must fail cleanly */
     assert(asi_dcp_av_parse_elements_blob(payload, 12u, &tbl, &caps) != ASI_DCP_AV_OK);
+
+    /* Inner IOReturn at hdr+16: kIOReturnNoSpace (0xe00002bd) -> ASI_DCP_AV_ERR_NOSPACE */
+    memset(osobj_rep, 0, ASI_DCP_AV_OSOBJ_HDR_SIZE);
+    osobj_rep[16] = 0xbdu;
+    osobj_rep[17] = 0x02u;
+    osobj_rep[18] = 0x00u;
+    osobj_rep[19] = 0xe0u;
+    assert(asi_dcp_av_parse_osobj_reply(osobj_rep, ASI_DCP_AV_OSOBJ_HDR_SIZE + 64u,
+                                        &payload, &payload_len) == ASI_DCP_AV_ERR_NOSPACE);
+
+    /* Other non-zero inner IOReturn -> ASI_DCP_AV_ERR_FIRMWARE */
+    osobj_rep[16] = 0xc0u;
+    assert(asi_dcp_av_parse_osobj_reply(osobj_rep, ASI_DCP_AV_OSOBJ_HDR_SIZE + 64u,
+                                        &payload, &payload_len) == ASI_DCP_AV_ERR_FIRMWARE);
+
+    /* Multi-format TV/AVR with > 64 elements preserves cookies past index 64 */
+    memset(&w, 0, sizeof(w));
+    ow_u32(&w, 0x000000d3u);
+    ow_tag(&w, 2u, 70u);
+    for (i = 0u; i < 70u; ++i) {
+        uint8_t c[32];
+        memset(c, (int)(0x10u + i), sizeof(c));
+        ow_tag(&w, 1u, 4u);
+        ow_str(&w, "StreamSampleRate"); ow_int(&w, (i == 69u) ? 48000 : 32000);
+        ow_str(&w, "SampleSize");       ow_int(&w, (i == 69u) ? 24 : 16);
+        ow_str(&w, "AudioChannelLayoutElements");
+        ow_tag(&w, 2u, 1u);
+        ow_tag(&w, 1u, 1u); ow_str(&w, "ActiveChannelCount"); ow_int(&w, (i == 69u) ? 6 : 2);
+        ow_str(&w, "ElementData"); ow_blob(&w, c, sizeof(c));
+    }
+    memset(osobj_rep, 0, ASI_DCP_AV_OSOBJ_HDR_SIZE);
+    osobj_rep[32] = (uint8_t)(w.pos & 0xffu);
+    osobj_rep[33] = (uint8_t)((w.pos >> 8) & 0xffu);
+    memcpy(osobj_rep + ASI_DCP_AV_OSOBJ_HDR_SIZE, w.buf, w.pos);
+    assert(asi_dcp_av_parse_osobj_reply(osobj_rep, ASI_DCP_AV_OSOBJ_HDR_SIZE + w.pos,
+                                        &payload, &payload_len) == ASI_DCP_AV_OK);
+    assert(asi_dcp_av_parse_elements_blob(payload, payload_len, &tbl, &caps) == ASI_DCP_AV_OK);
+    assert(tbl.count == 70u);
+    assert(caps.max_channels == 6u);
+    assert(asi_dcp_av_select_cookie(&tbl, 48000u, 24u, 6u, picked, &picked_len) == ASI_DCP_AV_OK);
+    assert(picked_len == 32u && picked[0] == (uint8_t)(0x10u + 69u));
 }
 
 static void test_terminate_report(void)

@@ -78,10 +78,12 @@
 
 #define DISPEXT_DART_PAGE_SIZE      0x4000u
 #define DISPEXT_OOL_BUF_SIZE        0x4000u
-/* The sink's audio formats come in one up-to-32 KiB reply. */
-#define DISPEXT_AV_BUF_SIZE         0x10000u
-#define DISPEXT_AV_MSG_SIZE         0x11000u
-#define DISPEXT_AV_ELEMENTS_MAX     0x8000u
+/* Standard monitors fit in 32 KiB; multi-format HDMI TVs/AVRs can exceed 100 KiB. */
+#define DISPEXT_AV_BUF_SIZE         0x40000u
+#define DISPEXT_AV_MSG_SIZE         0x41000u
+#define DISPEXT_AV_ELEMENTS_INIT    0x8000u
+#define DISPEXT_AV_ELEMENTS_MED     0x20000u
+#define DISPEXT_AV_ELEMENTS_MAX     0x3C000u
 #define DISPEXT_AV_QUEUE_LEN        8u
 #define DISPEXT_AV_REPLY_MAX        (ASI_DCP_AV_FRAG_BODY_MAX - 16u)
 #define DISPEXT_AV_CALL_TIMEOUT_MS  3000ULL
@@ -2685,12 +2687,13 @@ static VOID DispExtPublishAvAudioTelemetry(_In_ PDISPEXT_HEAD Head)
 
 static VOID DispExtAvAudioProbeElementsLocked(_Inout_ PDISPEXT_HEAD Head)
 {
+    static const size_t ProbeSizes[] = {
+        DISPEXT_AV_ELEMENTS_INIT,
+        DISPEXT_AV_ELEMENTS_MED,
+        DISPEXT_AV_ELEMENTS_MAX,
+    };
     uint8_t ReqHdr[ASI_DCP_AV_OSOBJ_HDR_SIZE];
-    uint8_t *ReplyBuf;
-    const size_t MaxOut = DISPEXT_AV_ELEMENTS_MAX;
-    const size_t ReplyCap = ASI_DCP_AV_OSOBJ_HDR_SIZE + MaxOut;
-    size_t GotLen = 0;
-    NTSTATUS St;
+    uint32_t s;
 
     Head->AvAudioNeedsProbe = FALSE;
     RtlZeroMemory(&Head->AvElements, sizeof(Head->AvElements));
@@ -2700,15 +2703,24 @@ static VOID DispExtAvAudioProbeElementsLocked(_Inout_ PDISPEXT_HEAD Head)
         return;
     }
 
-    ReplyBuf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, ReplyCap, DISPEXT_TAG);
-    if (ReplyBuf != NULL) {
+    for (s = 0u; s < ARRAYSIZE(ProbeSizes); s++) {
+        const size_t MaxOut = ProbeSizes[s];
+        const size_t ReplyCap = ASI_DCP_AV_OSOBJ_HDR_SIZE + MaxOut;
+        uint8_t *ReplyBuf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, ReplyCap, DISPEXT_TAG);
+        size_t GotLen = 0;
+        int rc = ASI_DCP_AV_ERR_FIRMWARE;
+        NTSTATUS St;
+
+        if (ReplyBuf == NULL) {
+            break;
+        }
         if (asi_dcp_av_pack_osobj_req((uint64_t)MaxOut, ReqHdr) == ASI_DCP_AV_OK) {
             St = DispExtAvAudioSvcCall(Head, ASI_DCP_AV_GROUP_INFO, ASI_DCP_AV_V27_CMD_GET_ELEMENTS,
                                        ReqHdr, sizeof(ReqHdr), MaxOut, ReplyBuf, ReplyCap, &GotLen);
             if (NT_SUCCESS(St) && GotLen >= ASI_DCP_AV_OSOBJ_HDR_SIZE) {
                 const uint8_t *Blob = NULL;
                 size_t BlobLen = 0;
-                int rc = asi_dcp_av_parse_osobj_reply(ReplyBuf, GotLen, &Blob, &BlobLen);
+                rc = asi_dcp_av_parse_osobj_reply(ReplyBuf, GotLen, &Blob, &BlobLen);
 
                 if (rc == ASI_DCP_AV_OK) {
                     struct asi_dcp_av_sink_caps ParsedCaps;
@@ -2718,17 +2730,23 @@ static VOID DispExtAvAudioProbeElementsLocked(_Inout_ PDISPEXT_HEAD Head)
                     if (rc == ASI_DCP_AV_OK) {
                         Head->AvCaps = ParsedCaps;
                         KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-                                   "AppleDisplayExt: slot %u: %u audio elements (maxCh=%u rates=0x%x bits=0x%x)\n",
-                                   Head->SlotIndex, Head->AvElements.count, Head->AvCaps.max_channels,
-                                   Head->AvCaps.rate_mask, Head->AvCaps.bitdepth_mask));
+                                   "AppleDisplayExt: slot %u: %u audio elements (%u B, maxCh=%u rates=0x%x bits=0x%x)\n",
+                                   Head->SlotIndex, Head->AvElements.count, Head->AvAudioElementsLen,
+                                   Head->AvCaps.max_channels, Head->AvCaps.rate_mask,
+                                   Head->AvCaps.bitdepth_mask));
                     } else {
-                        DispExtPublishAvBlob(Head, Blob, BlobLen);
+                        DispExtPublishAvBlob(Head, Blob, (BlobLen > 4096u) ? 4096u : BlobLen);
                     }
                 }
                 Head->AvAudioElementsResult = (uint32_t)rc;
             }
         }
         ExFreePoolWithTag(ReplyBuf, DISPEXT_TAG);
+
+        /* Step up the GET_ELEMENTS reply buffer only when firmware reports kIOReturnNoSpace. */
+        if (rc != ASI_DCP_AV_ERR_NOSPACE) {
+            break;
+        }
     }
 
     if (Head->AvElements.count != 0u) {
@@ -5036,6 +5054,11 @@ static VOID DispExtEvtIoDeviceControl(
                         Status = DispExtSwapBuffer(Ctx, Head, Back);
                     } else {
                         Status = DispExtSwapBuffer(Ctx, Head, Ctx->FrontFb);
+                    }
+                    if (Head->AvAudioAnnounced && Head->AvElements.count == 0u) {
+                        Head->AvAudioNeedsProbe = TRUE;
+                        Head->AvAudioProbeTries = 0u;
+                        Head->AvAudioNextProbeMs = DispExtNowMs() + 500ULL;
                     }
                 }
             }
