@@ -56,31 +56,36 @@ static BOOLEAN AgxwUnifiedReadParameter(PDEVICE_OBJECT Pdo, PCWSTR Name, ULONG *
     return found;
 }
 
-/* FP23: after the unified arm was consumed, a failed start leaves no DCP arm
- * set either. The display core consumes them itself when its start runs;
- * deleting an absent value is harmless. */
+/* FP23: after the unified arm was consumed, a failed start leaves no one-shot
+ * DCP arm set either. When Parameters\DcpSessionPersist is non-zero, keep
+ * DcpSessionArm intact so a live driver upgrade that refuses restart with
+ * STATUS_PNP_REBOOT_REQUIRED does not disarm the subsequent cold boot;
+ * DcpProbeArm is always one-shot and still deleted. */
 VOID AgxwUnifiedDeleteDcpArms(PAGXW_ADAPTER Adapter)
 {
-    static const PCWSTR names[] = {L"DcpSessionArm", L"DcpProbeArm"};
     OBJECT_ATTRIBUTES attributes;
     UNICODE_STRING subkey, value;
     HANDLE key = NULL, parameters = NULL;
+    ULONG persist = 0u;
     NTSTATUS status;
 
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
         !NT_SUCCESS(IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER,
                                             KEY_READ, &key)))
         return;
+    (VOID)AgxwUnifiedReadParameter(Adapter->PhysicalDeviceObject, L"DcpSessionPersist", &persist);
     RtlInitUnicodeString(&subkey, L"Parameters");
     InitializeObjectAttributes(&attributes, &subkey, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, key, NULL);
     status = ZwOpenKey(&parameters, KEY_SET_VALUE, &attributes);
     ZwClose(key);
     if (!NT_SUCCESS(status))
         return;
-    for (ULONG i = 0; i < RTL_NUMBER_OF(names); i++) {
-        RtlInitUnicodeString(&value, names[i]);
+    if (persist == 0u) {
+        RtlInitUnicodeString(&value, L"DcpSessionArm");
         (VOID)ZwDeleteValueKey(parameters, &value);
     }
+    RtlInitUnicodeString(&value, L"DcpProbeArm");
+    (VOID)ZwDeleteValueKey(parameters, &value);
     (VOID)ZwFlushKey(parameters);
     ZwClose(parameters);
 }
