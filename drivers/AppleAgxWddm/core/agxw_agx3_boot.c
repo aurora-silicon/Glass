@@ -207,13 +207,22 @@ struct region_c_layout
     uint32_t effort;
     uint32_t effort_override;
     uint32_t idle_off_us;
+    uint32_t ta_progress_polls;
     uint32_t power_assert_tally;
 };
 static const struct region_c_layout region_c_layouts[3] = {
-    {0x84u, 0x88u, 0x8cu, 0x98u, 0xe4u, 0xe8u, 0x7c4u, 0xe71u},  /* 25G76 */
-    {0x88u, 0x8cu, 0x90u, 0x9cu, 0xe8u, 0xecu, 0x7c8u, 0xe75u},  /* common26 (26B123) */
-    {0x88u, 0x8cu, 0x90u, 0x9cu, 0xe8u, 0xecu, 0x7c8u, 0x1c99u}, /* M5_GRAPH 26B123 (T6050) */
+    /* 25G76 */
+    {0x84u, 0x88u, 0x8cu, 0x98u, 0xe4u, 0xe8u, 0x7c4u, 0x99cu, 0xe71u},
+    /* common26 (26B123) */
+    {0x88u, 0x8cu, 0x90u, 0x9cu, 0xe8u, 0xecu, 0x7c8u, 0x9a0u, 0xe75u},
+    /* M5_GRAPH 26B123 (T6050) */
+    {0x88u, 0x8cu, 0x90u, 0x9cu, 0xe8u, 0xecu, 0x7c8u, 0x9a4u, 0x1c99u},
 };
+/* Firmware polls a vertex pass may go without visible progress before the
+ * firmware reports a hang and stops. The generated tables hold 10, and one
+ * long vertex shader loop runs past that. On G13 and G14, Linux
+ * (TA_PROGRESS_POLLS) and agxw_g14_v27_2_boot.c use 100. */
+#define TA_PROGRESS_POLLS 100u
 #define STATUS_A_GFX 0xee40u
 #define REPORT_RECORD 0x48u
 #define REPORT_LIMIT 128u
@@ -1735,6 +1744,11 @@ static int retire_idle_policy(struct agxw_g17_boot *b)
 }
 
 /* ---- Top level --------------------------------------------------------------------------- */
+void agxw_g17_boot_set_ta_progress(struct agxw_g17_boot *b)
+{
+    st32((uint8_t *)b->graph.buffers[AGXW_G17_REGION_C].cpu,
+         region_c_layouts[layout_class(b)].ta_progress_polls, TA_PROGRESS_POLLS);
+}
 
 static int ops_complete(const struct agxw_g17_boot_ops *o)
 {
@@ -1837,6 +1851,7 @@ static int run(struct agxw_g17_boot *b)
         const size_t enabled_off = M5_GRAPH(b) ? 0x268cu : 0x2684u;
         st32(sh, enabled_off, b->trace.total_cores);
     }
+    agxw_g17_boot_set_ta_progress(b);
     /* The trace, perf-policy and idle words below are 25G76 offsets; common26
      * and M5_GRAPH run with the encoder's values. */
     if (b->config.trace_flags && !IS_26B123_FAMILY(b))
