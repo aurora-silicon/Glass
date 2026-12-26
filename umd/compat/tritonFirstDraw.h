@@ -48,6 +48,9 @@ int tritonFdPresentReal(void);
  * surfaces, FP16/10-bit surfaces) was then created process-local, so DWM
  * could never open it. Absent or any other value: those formats are shared. */
 int tritonFdSharedBgraOnly(void);
+/* Driver key AgxwSharedFlushWait: nonzero (the default) when handing a shared
+ * surface to another process waits for the GPU; see tritonSharedWait(). */
+int tritonSharedFlushWaitOn(void);
 /* Device call map, first-draw (latch winner) process only. */
 int tritonFdMapOn(void);
 void tritonFdRuntimeError(const char *where, HRESULT hr);

@@ -178,6 +178,11 @@ typedef struct TRITON_DEVICE {
      * so DestroyDevice must wait for this to reach zero before touching
      * anything it uses. */
     volatile LONG                   presentInFlight;
+    /* Live shared, non-primary resources this device created or opened
+     * (composition surfaces another process, normally dwm.exe, samples).
+     * While nonzero, Flush and ReleaseResource wait for the GPU; see
+     * tritonSharedWait() in tritonView.c. */
+    volatile LONG                   sharedSurfacesLive;
 
     /* Stretch/convert blit rig for the DXGI Blt DDI (tritonDxgiBltStretch):
      * a plain CopySubresourceRegion cannot stretch and the host silently
@@ -261,6 +266,7 @@ static inline void tritonSetErrorAt(PTRITON_DEVICE pD, HRESULT hr,
  * and report D3DDDIERR_DEVICEREMOVED via pfnSetErrorCb when non-S_OK. */
 BOOL tritonCheckDeviceRemovedAt(PTRITON_DEVICE pD, const char *who);
 #define tritonCheckDeviceRemoved(pD) tritonCheckDeviceRemovedAt((pD), __func__)
+BOOL tritonSharedWait(PTRITON_DEVICE pD, const char *who);
 
 /* Map the DDI's D3DWDDM2_0DDI_CONTEXTTYPE_FLAG bit flag to the sequential
  * D3D11_CONTEXT_TYPE enum (they diverge at COPY/VIDEO). Defined in
@@ -332,6 +338,8 @@ typedef struct TRITON_RESOURCE {
      * stack DxvkImage::~DxvkImage -> DxvkMemoryAllocator::unregisterResource
      * -> unordered_map<uint64,DxvkPagedResource*>::erase. */
     BOOL                   HoldsDeviceRef;
+    /* Counted in the device's sharedSurfacesLive. */
+    BOOL                   CountsSharedSurface;
 
     /* Consumer-side import rig: WDDM handles of the transport-device
      * TYPE_IMPORT allocation that keeps the blob attached to this
