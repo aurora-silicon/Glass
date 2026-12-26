@@ -66,10 +66,22 @@ trap '[[ -d $sign_dir ]] && rm -rf "$sign_dir"' EXIT HUP INT TERM
     -in "$build/AppleIsp.sys" -out "$sign_dir/AppleIsp.sys" >/dev/null
 mv "$sign_dir/AppleIsp.sys" "$build/AppleIsp.sys"
 
+# The camera plug-in, when this build has it (see drivers/AppleIsp/build-macos.sh).
+plugin=()
+if grep -q '^AuroraCameraMft.dll' "$build/AppleIsp.inf"; then
+    "$signer" sign -pkcs12 "$certs/OEM_Test_Cert_2017.pfx" -pass '' \
+        -ac "$certs/OEM_Intermediate_Cert_2017.cer" -h sha256 \
+        -n 'Aurora Silicon camera effects' \
+        -in "$build/AuroraCameraMft.dll" -out "$sign_dir/AuroraCameraMft.dll" >/dev/null
+    mv "$sign_dir/AuroraCameraMft.dll" "$build/AuroraCameraMft.dll"
+    plugin=("$build/AuroraCameraMft.dll")
+fi
+
 rm -rf "$stage"
 mkdir -p "$stage/package" "$stage/makecat" "$stage/results"
-cp -f "$build/AppleIsp.sys" "$build/AppleIsp.pdb" "$build/AppleIsp.inf" \
+cp -f "$build/AppleIsp.sys" "$build/AppleIsp.pdb" "$build/AppleIsp.inf" $plugin \
     "$input_dir/AppleIsp.cdf" "$stage/package/"
+(( $#plugin )) && print '<hash>AuroraCameraMft.dll=AuroraCameraMft.dll' >> "$stage/package/AppleIsp.cdf"
 cp -f "$input_dir/make-apple-isp-catalog.cmd" "$stage/"
 cp -f "$sdk/bin/10.0.26100.0/arm64/makecat.exe" "$stage/makecat/"
 # The SSDT travels with the package as a reference copy so that whoever
@@ -77,7 +89,7 @@ cp -f "$sdk/bin/10.0.26100.0/arm64/makecat.exe" "$stage/makecat/"
 cp -f "$input_dir/ISP.asl" "$stage/"
 print 'Aurora Silicon Apple ISP catalog stage v1' > "$stage/NTASI-APPLE-ISP-STAGE.TAG"
 
-shasum -a 256 "$build/AppleIsp.sys" "$build/AppleIsp.inf" "$build/AppleIsp.pdb" \
+shasum -a 256 "$build/AppleIsp.sys" "$build/AppleIsp.inf" "$build/AppleIsp.pdb" $plugin \
     > "$build/SHA256SUMS.signed.txt"
 print "AppleIsp signed package staged at $stage"
 cat "$build/SHA256SUMS.signed.txt"

@@ -19,8 +19,11 @@
  *       3. Stops cleanly and runs a 2nd start/stop cycle (5 frames) to verify
  *          repeated streaming stability, then re-reads driver telemetry.
  *
- *   isp-capture.exe --desk-view [DIR]
  *   isp-capture.exe --60fps [DIR]
+ *       The 60 fps modes of the main camera; the last frame of each is saved
+ *       in DIR.  Exit code 100: they work but are slower than 60 fps.
+ *
+ *   isp-capture.exe --desk-view [DIR]
  *       Main camera, Desk View camera (1920x1440), main camera again, and the
  *       Desk View camera while the main one runs: it must be refused and the
  *       main one must go on.  The last frame of both is saved in DIR
