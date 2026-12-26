@@ -1759,43 +1759,45 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
         }
 #if APPLE_DISPLAY_DIRECT_SESSION
         /* Pre-arm DCP mailbox DIRQL SPSC ring when ACPI exposes DCP IRQ
-         * (J813: 3rd IRQ GSIV 779 -> AIC 779; J516c: 2nd IRQ GSIV 993 -> AIC 1032)
-         * so level-high dcp-mbox recv-not-empty can never storm during bring-up. */
+         * so level-high dcp-mbox recv-not-empty can never storm during bring-up.
+         * Resolve the mailbox address strictly from ACPI _CRS windows (and the
+         * J804 post-office window when present), failing closed rather than
+         * falling back to a hardcoded J813 physical address on other SoCs. */
         if (AgxwHasDcpInterrupt(adapter)) {
-            const struct asi_dcp_board_config *dcpBoard = &asi_dcp_board_j813;
-            if (adapter->HardwareProfile != NULL) {
-                switch (adapter->HardwareProfile->id) {
-                case AGXW_PROFILE_J804:
-                    dcpBoard = &asi_dcp_board_j804;
-                    break;
-                case AGXW_PROFILE_J313:
-                    dcpBoard = &asi_dcp_board_j313;
-                    break;
-                case AGXW_PROFILE_J514S:
-                    dcpBoard = &asi_dcp_board_j514s;
-                    break;
-                case AGXW_PROFILE_J516C:
-                    dcpBoard = &asi_dcp_board_j516c;
-                    break;
-                case AGXW_PROFILE_T8132:
-                    dcpBoard = &asi_dcp_board_j713;
-                    break;
-                case AGXW_PROFILE_T6040:
-                    dcpBoard = &asi_dcp_board_j614s;
-                    break;
-                case AGXW_PROFILE_T6041:
-                    dcpBoard = &asi_dcp_board_j614c;
-                    break;
-                case AGXW_PROFILE_J704:
-                    dcpBoard = &asi_dcp_board_j704;
-                    break;
-                default:
-                    dcpBoard = &asi_dcp_board_j813;
-                    break;
-                }
+            uint64_t dcpMboxPhys = 0u;
+            uint32_t dcpMboxLen = 0u;
+            uint8_t dcpPostOffice = 0u;
+            uint32_t gpuGen = adapter->HardwareProfile != NULL
+                ? agxw_profile_gpu_generation(adapter->HardwareProfile)
+                : 0u;
+            BOOLEAN resolved = FALSE;
+
+            if (adapter->IsJ804Unified &&
+                adapter->J804ExtraResources.windows[5].start != 0u &&
+                adapter->J804ExtraResources.windows[5].length != 0u) {
+                dcpMboxPhys = adapter->J804ExtraResources.windows[5].start;
+                dcpMboxLen = (uint32_t)adapter->J804ExtraResources.windows[5].length;
+                dcpPostOffice = 1u;
+                resolved = TRUE;
+            } else if (asi_dcp_resolve_mailbox_from_windows(
+                           adapter->J813UnifiedResources.display,
+                           ASI_DIRECT_RESOURCE_COUNT,
+                           gpuGen,
+                           &dcpMboxPhys,
+                           &dcpMboxLen,
+                           &dcpPostOffice)) {
+                resolved = TRUE;
             }
-            status = AppleDisplayDirectIrqPrepareEx(
-                dcpBoard, AgxwUnifiedDcpSyncExec, adapter);
+            if (!resolved) {
+                status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            } else {
+                status = AppleDisplayDirectIrqPreparePhys(
+                    dcpMboxPhys,
+                    (SIZE_T)dcpMboxLen,
+                    dcpPostOffice != 0u,
+                    AgxwUnifiedDcpSyncExec,
+                    adapter);
+            }
             if (!NT_SUCCESS(status)) {
                 adapter->G17PrimaryWriteContract = FALSE;
                 AgxwLifecycleRecordStartFailure(adapter, status);

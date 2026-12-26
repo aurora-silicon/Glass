@@ -197,6 +197,12 @@ NTSTATUS AppleDisplayDirectIrqPrepareEx(
     _In_ const struct asi_dcp_board_config *Board,
     _In_opt_ APPLE_DISPLAY_DIRECT_SYNC_EXEC SyncExec,
     _In_opt_ PVOID SyncContext);
+NTSTATUS AppleDisplayDirectIrqPreparePhys(
+    _In_ uint64_t MailboxPhys,
+    _In_ SIZE_T MailboxLen,
+    _In_ BOOLEAN PostOffice,
+    _In_opt_ APPLE_DISPLAY_DIRECT_SYNC_EXEC SyncExec,
+    _In_opt_ PVOID SyncContext);
 VOID AppleDisplayDirectIrqEnterRuntime(VOID);
 VOID AppleDisplayDirectIrqSilence(VOID);
 BOOLEAN AppleDisplayDirectIrqActive(VOID);
