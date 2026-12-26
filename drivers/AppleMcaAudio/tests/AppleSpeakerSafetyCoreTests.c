@@ -631,13 +631,14 @@ static void test_supervisor_starts_closed(void)
     check(ntasi_spksafe_supervisor_dvc(NULL, 0u) == NTASI_TAS2764_DVC_CHIP_MAX);
     check(!ntasi_spksafe_render_permitted(NULL, 0u));
 
-    /* A base DVC louder than the locked value is refused. */
+    /* A base DVC louder than the build's permitted floor is refused. */
     ntasi_spksafe_supervisor_init(&sup, &ntasi_spksafe_j414s_globals,
                                   ntasi_spksafe_j414s_speakers, 0u, true, 0u);
-    check(sup.base_dvc == NTASI_TAS2764_DVC_LOCKED);
+    check(sup.base_dvc == ntasi_spksafe_default_base_dvc());
 }
 
-static void test_output_is_not_authorised(void)
+#if !NTASI_SPKSAFE_OUTPUT_AUTHORISED
+static void test_output_authorisation_posture(void)
 {
     struct ntasi_spksafe_supervisor sup;
 
@@ -648,6 +649,7 @@ static void test_output_is_not_authorised(void)
      * driver change.
      */
     check(NTASI_SPKSAFE_OUTPUT_AUTHORISED == 0);
+    check(ntasi_spksafe_default_base_dvc() == NTASI_TAS2764_DVC_LOCKED);
 
     /*
      * While unauthorised, NO caller-supplied resting attenuation can produce
@@ -673,6 +675,76 @@ static void test_output_is_not_authorised(void)
           NTASI_TAS2764_DVC_FLOOR);
     check(NTASI_TAS2764_DVC_FLOOR == 40);
 }
+#else
+static void test_output_authorisation_posture(void)
+{
+    const struct ntasi_spksafe_globals *g = &ntasi_spksafe_j414s_globals;
+    struct ntasi_spksafe_supervisor sup;
+    int16_t *buf = live_block(g);
+    uint64_t now = 0;
+    unsigned int i;
+
+    check(buf != NULL);
+    if (buf == NULL) {
+        return;
+    }
+
+    check(NTASI_SPKSAFE_OUTPUT_AUTHORISED == 1);
+    check(ntasi_spksafe_default_base_dvc() == NTASI_TAS2764_DVC_FLOOR);
+    check(NTASI_TAS2764_DVC_FLOOR == 40);
+
+    /* Authorised resting posture starts at NTASI_TAS2764_DVC_FLOOR (-20 dB),
+     * still assumes hot coils, starts unarmed, and returns CHIP_MAX until
+     * armed with live sense blocks. */
+    ntasi_spksafe_supervisor_init(&sup, g, ntasi_spksafe_j414s_speakers,
+                                  ntasi_spksafe_default_base_dvc(), true, now);
+    check(sup.base_dvc == NTASI_TAS2764_DVC_FLOOR);
+    check(!sup.armed);
+    check(!sup.tripped);
+    check(!ntasi_spksafe_render_permitted(&sup, now));
+    for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
+        check(ntasi_spksafe_supervisor_dvc(&sup, i) == NTASI_TAS2764_DVC_CHIP_MAX);
+    }
+
+    /* Requesting louder than the -20 dB hardware floor (e.g. 0 dB) is still
+     * clamped to NTASI_TAS2764_DVC_FLOOR. */
+    ntasi_spksafe_supervisor_init(&sup, g, ntasi_spksafe_j414s_speakers,
+                                  0u, true, now);
+    check(sup.base_dvc == NTASI_TAS2764_DVC_FLOOR);
+
+    /* Requesting quieter than the floor stays quieter. */
+    ntasi_spksafe_supervisor_init(&sup, g, ntasi_spksafe_j414s_speakers,
+                                  NTASI_TAS2764_DVC_LOCKED, true, now);
+    check(sup.base_dvc == NTASI_TAS2764_DVC_LOCKED);
+
+    /* Cold-init + live sense arming permits render at the -20 dB floor, and a
+     * trip or expired lease immediately snaps DVC back to CHIP_MAX. */
+    ntasi_spksafe_supervisor_init(&sup, g, ntasi_spksafe_j414s_speakers,
+                                  ntasi_spksafe_default_base_dvc(), false, now);
+    for (i = 0; i < NTASI_SPKSAFE_ARM_MIN_BLOCKS; i++) {
+        now += MS_100NS(85);
+        (void)ntasi_spksafe_supervisor_on_sense_block(&sup, now, buf, g->period, 48000u);
+    }
+    check(!sup.tripped);
+    check(ntasi_spksafe_supervisor_arm(&sup, now));
+    check(ntasi_spksafe_render_permitted(&sup, now));
+    for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
+        check(ntasi_spksafe_supervisor_dvc(&sup, i) == NTASI_TAS2764_DVC_FLOOR);
+    }
+
+    /* Lease expiry revokes render and clamps every channel to CHIP_MAX. */
+    ntasi_spksafe_supervisor_set_output_active(&sup, true, now);
+    now += MS_100NS(NTASI_SPKSAFE_LEASE_MS + 1);
+    check(ntasi_spksafe_supervisor_tick(&sup, now) == NTASI_SPKSAFE_VERDICT_MUTED);
+    check(sup.tripped);
+    check(!ntasi_spksafe_render_permitted(&sup, now));
+    for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
+        check(ntasi_spksafe_supervisor_dvc(&sup, i) == NTASI_TAS2764_DVC_CHIP_MAX);
+    }
+
+    free(buf);
+}
+#endif
 
 static void test_supervisor_refuses_to_arm_without_sense(void)
 {
@@ -1021,7 +1093,7 @@ int main(void)
     test_idle_is_conservative();
     test_gain_to_dvc();
     test_supervisor_starts_closed();
-    test_output_is_not_authorised();
+    test_output_authorisation_posture();
     test_supervisor_refuses_to_arm_without_sense();
     test_supervisor_arms_and_gates();
     test_supervisor_lease_expiry_trips();
