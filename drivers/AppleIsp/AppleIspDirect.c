@@ -15,6 +15,7 @@ static const NTASI_ISP_DIRECT_BACKEND *const g_DirectBackends[] = {
     &g_AppleIspBackendT6030,
     &g_AppleIspBackendT6034,
     &g_AppleIspBackendT6031,
+    &g_AppleIspBackendT6050,
     &g_AppleIspBackendT8142,
 };
 
@@ -234,7 +235,7 @@ NTSTATUS AppleIspDirectLoadAdtAndSnapshot(_Inout_ PNTASI_ISP_DEVICE Device)
         dataPa.QuadPart = (LONGLONG)s->Adt.IspData.Phys;
         s->FwDataMapSize = (SIZE_T)s->Adt.IspData.Size;
         s->FwDataMap = (PUCHAR)MmMapIoSpaceEx(dataPa, s->FwDataMapSize,
-                                              PAGE_READWRITE | PAGE_NOCACHE);
+                                              PAGE_READWRITE | PAGE_WRITECOMBINE);
         if (s->FwDataMap == NULL)
             return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -1024,7 +1025,11 @@ NTSTATUS AppleIspDirectCommandSend(_Inout_ PNTASI_ISP_DEVICE Device,
 
     NTSTATUS status = STATUS_IO_TIMEOUT;
     ULONGLONG start100ns = KeQueryInterruptTime();
-    ULONGLONG deadline100ns = start100ns + (ULONGLONG)NTASI_ISP_CISP_TIMEOUT_MS * 10000ULL;
+    ULONGLONG timeoutMs = (Device->Direct.LastCispOpcode == NTASI_ISP_CMD_CH_START ||
+                           Device->Direct.LastCispOpcode == NTASI_ISP_CMD_START)
+                              ? 15000ULL
+                              : (ULONGLONG)NTASI_ISP_CISP_TIMEOUT_MS;
+    ULONGLONG deadline100ns = start100ns + timeoutMs * 10000ULL;
     ULONG spins = 0;
     for (;;) {
         DirectReadMsg(Device, mut, slot, &rsp);
@@ -1258,7 +1263,7 @@ NTSTATUS AppleIspDirectStreamSubmit(_Inout_ PNTASI_ISP_DEVICE Device,
     AppleIspDirectRingDoorbell(Device, mut);
 
     NTSTATUS status = STATUS_IO_TIMEOUT;
-    ULONGLONG deadline100ns = KeQueryInterruptTime() + (ULONGLONG)NTASI_ISP_SUBMIT_TIMEOUT_MS * 10000ULL;
+    ULONGLONG deadline100ns = KeQueryInterruptTime() + (ULONGLONG)NTASI_ISP_BUFFER_TIMEOUT_MS * 10000ULL;
     ULONG spins = 0;
     for (;;) {
         DirectReadMsg(Device, mut, slot, &rsp);
@@ -1283,8 +1288,14 @@ NTSTATUS AppleIspDirectStreamSubmit(_Inout_ PNTASI_ISP_DEVICE Device,
         mut->cursor = ntasi_isp_channel_next_cursor(mut->cursor, mut->num);
         Device->Telemetry.BuffersSubmitted += written;
     } else {
+        APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
         Device->Telemetry.SubmitFailures++;
-        b->DartCaptureErrors(&Device->Direct);
+        b->DartCaptureErrors(s);
+        AppleIspDirectLogStr(s, "SUB_TO sl=0x"); AppleIspDirectLogHex(s, slot);
+        AppleIspDirectLogStr(s, " n=0x"); AppleIspDirectLogHex(s, written);
+        AppleIspDirectLogStr(s, " req0=0x"); AppleIspDirectLogHex(s, req.arg[0]);
+        AppleIspDirectLogStr(s, " rsp0=0x"); AppleIspDirectLogHex(s, rsp.arg[0]);
+        AppleIspDirectLogStr(s, "\n");
         KeAcquireSpinLock(&Device->StateLock, &irql);
         for (ULONG i = 0; i < nMeta; ++i)  Device->MetaSlot[metaIdx[i]].submitted = false;
         for (ULONG i = 0; i < nCap; ++i)   Device->CapMetaSlot[capIdx[i]].submitted = false;

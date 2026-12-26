@@ -37,6 +37,7 @@ aurora_kmdf_build_driver AppleIsp "$driver/AppleIsp.inx" \
     "$driver/AppleIspDirect.c" \
     "$driver/AppleIspAne.c" \
     "$driver/AppleIspT6031.c" \
+    "$driver/AppleIspT6050.c" \
     "$driver/AppleIspT8142.c" \
     "$driver/AppleIspT8152.c" \
     "$driver/AppleIsp.c"

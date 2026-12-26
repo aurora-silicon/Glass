@@ -260,6 +260,7 @@ typedef struct _NTASI_ISP_DIRECT_BACKEND {
 extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6030;
 extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6034;
 extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6031;
+extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6050;
 extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT8142;
 
 /* Probe all registered direct backends against the translated resource list. */
