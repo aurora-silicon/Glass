@@ -4288,9 +4288,6 @@ VOID AgxwPagingChangeEndLocked(
     uint32_t active_context = 0u;
     BOOLEAN needs_flush;
 
-    AGXW_UNUSED(Operation);
-    AGXW_UNUSED(Level);
-    AGXW_UNUSED(Va);
     if (Changed == 0u)
         return;
     if (!AgxwUsesAgx3Backend(Adapter)) {
@@ -4298,6 +4295,16 @@ VOID AgxwPagingChangeEndLocked(
             AgxwBumpUatMutationGenerationLocked(Adapter);
         AgxwFlushPublishedUserUatProcessLocked(Adapter, Process);
         return;
+    }
+    /* Who takes the first page of the shader code window away, and when. It is
+     * entry 0 of its leaf and of its mid table, so a change starts there. */
+    if (Operation == (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE && Va == AGXW_42BIT_USC_EXEC_BASE) {
+        const PAGXW_PROCESS process = (PAGXW_PROCESS)Process;
+
+        AgxwG17RenderJournal(
+            Adapter, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_WINDOW_BASE, (LONG)Kind, Level,
+            process != NULL && process->Magic == AGXW_PROCESS_MAGIC
+                ? (ULONGLONG)(ULONG_PTR)process->OwnerProcessId : 0u);
     }
     if (Process == NULL)
         AgxwBumpUatMutationGenerationLocked(Adapter);

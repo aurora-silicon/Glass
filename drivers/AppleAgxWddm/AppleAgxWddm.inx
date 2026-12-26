@@ -3433,7 +3433,9 @@ Provider    = %ProviderString%
 ; strings published by AgxwPublishHardwareInformation), preserving all 25 HWIDs
 ; and Device Manager display names alongside [AppleAgxWddm_T8152_Render_Device]
 ; and legacy [AppleAgxWddm_Device].
-DriverVer   = 12/25/2026,0.1.975.0
+; 0.1.976.0: Modern Standby SoC sleep gate participation (GpuSocSleep) and
+; in-place T8142 GPU reset/render recovery across S2R.
+DriverVer   = 12/26/2026,0.1.976.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

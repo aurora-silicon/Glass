@@ -390,6 +390,8 @@ static __forceinline BOOLEAN AgxwIsG18gAdapter(const AGXW_ADAPTER *Adapter)
 #define AGXW_G17_IRQ_RING_SLOTS 256u
 #define AGXW_G17_IRQ_RING_MASK (AGXW_G17_IRQ_RING_SLOTS - 1u)
 #define AGXW_G17_IRQ_DRAIN_LIMIT 64u
+/* G17IrqArmed while the session is held for a SoC sleep. */
+#define AGXW_G17_IRQ_HELD 3
 /* Secondary GFX1 mailbox emits high-rate periodic perf/telemetry notifications
  * on app endpoints (>= 0x20) that never carry GPU completion stamps. Coalesce
  * GFX1-only DPC wakes until the ring reaches this depth (leaving 224 slots of
@@ -452,6 +454,25 @@ static ULONG AgxwG17IrqRingDepth(const AGXW_G17_IRQ_RING *Ring)
     ULONG head = (ULONG)InterlockedCompareExchange((volatile LONG *)&Ring->Head, 0, 0);
     ULONG tail = (ULONG)InterlockedCompareExchange((volatile LONG *)&Ring->Tail, 0, 0);
     return (tail - head) & AGXW_G17_IRQ_RING_MASK;
+}
+
+/* G17IrqArmed as the interrupt routine acts on it (W5). Held: no sleep can
+ * begin while this routine runs, so the generation of the hold means that the
+ * domain is as it was; another one, that a sleep took it down and nothing
+ * raised it yet. Any IRQL. */
+static LONG AgxwG17IrqArmedNow(PAGXW_ADAPTER Adapter)
+{
+    const LONG armed = InterlockedCompareExchange(&Adapter->G17IrqArmed, 0, 0);
+    APPLE_SOC_SLEEP_GATE *gate;
+
+    if (armed != AGXW_G17_IRQ_HELD)
+        return armed;
+    gate = Adapter->G17Soc.Member.Gate;
+    return gate != NULL &&
+                   gate->Generation(gate) ==
+                       (uint64_t)InterlockedCompareExchange64(&Adapter->G17Soc.HoldGeneration, 0, 0)
+               ? 1
+               : 0;
 }
 
 static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LONG Armed,
@@ -680,7 +701,7 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
         }
     }
 #endif
-    armed = InterlockedCompareExchange(&Adapter->G17IrqArmed, 0, 0);
+    armed = AgxwG17IrqArmedNow(Adapter);
     if (armed == 0)
     {
         if (diag)
@@ -783,10 +804,12 @@ BOOLEAN AgxwG17IrqRingHasPending(PAGXW_ADAPTER Adapter)
 _Use_decl_annotations_
 BOOLEAN AgxwG17IrqActive(PAGXW_ADAPTER Adapter)
 {
-    return Adapter != NULL &&
-           Adapter->J813InterruptCount != 0u &&
-           Adapter->G17IrqRings != NULL &&
-           InterlockedCompareExchange(&Adapter->G17IrqArmed, 0, 0) == 1;
+    LONG armed;
+
+    if (Adapter == NULL || Adapter->J813InterruptCount == 0u || Adapter->G17IrqRings == NULL)
+        return FALSE;
+    armed = InterlockedCompareExchange(&Adapter->G17IrqArmed, 0, 0);
+    return armed == 1 || armed == AGXW_G17_IRQ_HELD;
 }
 
 static BOOLEAN AgxwG17SynchronizedDrainOne(PVOID Context)
@@ -798,8 +821,11 @@ static BOOLEAN AgxwG17SynchronizedDrainOne(PVOID Context)
         return FALSE;
     if (AgxwG17IrqRingPop(ctx->Adapter, ctx->Role, &ctx->Low, &ctx->High))
         return TRUE;
-    if (InterlockedCompareExchange(&ctx->Adapter->G17IrqArmed, 0, 0) == 0)
-        return FALSE;
+    {
+        const LONG armed = InterlockedCompareExchange(&ctx->Adapter->G17IrqArmed, 0, 0);
+        if (armed == 0 || armed == AGXW_G17_IRQ_HELD)
+            return FALSE;
+    }
     base = ctx->Adapter->G17IrqWindows[ctx->Role];
     if (base == NULL)
         return FALSE;
@@ -950,6 +976,14 @@ VOID AgxwG17IrqSilence(PAGXW_ADAPTER Adapter)
         return;
     if (InterlockedCompareExchange(&Adapter->G17IrqArmed, 2, 1) == 1)
         needSync = TRUE;
+    /* Held for a SoC sleep: the same when none came, else nothing to discard
+     * and nothing to read. */
+    else if (InterlockedCompareExchange(&Adapter->G17IrqArmed, 0, 0) == AGXW_G17_IRQ_HELD)
+    {
+        (VOID)InterlockedCompareExchange(
+            &Adapter->G17IrqArmed, AgxwG17IrqArmedNow(Adapter) == 1 ? 2 : 0, AGXW_G17_IRQ_HELD);
+        needSync = TRUE;
+    }
 #if APPLE_DISPLAY_DIRECT_SESSION
     if (AgxwIsSingleAscUnifiedOwner(Adapter) ? Adapter->J813InterruptCount >= 2u
                                              : Adapter->J813InterruptCount >= 3u)
@@ -1004,8 +1038,8 @@ static int AgxwG17RxPop(void *Context, uint32_t Role, uint64_t *Low, uint64_t *H
             return 0;
         {
             PUCHAR base = adapter->G17IrqWindows[Role];
-            if (base != NULL &&
-                InterlockedCompareExchange(&adapter->G17IrqArmed, 0, 0) != 0)
+            const LONG armed = InterlockedCompareExchange(&adapter->G17IrqArmed, 0, 0);
+            if (base != NULL && armed != 0 && armed != AGXW_G17_IRQ_HELD)
             {
                 if (AgxwIsG18gAdapter(adapter))
                 {
@@ -1064,6 +1098,21 @@ static BOOLEAN AgxwG17SynchronizedDrainHwOnly(PVOID Context)
     return drained != 0u;
 }
 
+/* No interrupt routine in the mailbox windows, and no word of the session so
+ * far left in the rings; the boot core's polls read the mailboxes themselves
+ * until the caller clears G17IrqInBoot again. */
+static VOID AgxwG17IrqRestart(PAGXW_ADAPTER Adapter)
+{
+    (VOID)InterlockedExchange(&Adapter->G17IrqArmed, 0);
+    __dsb(_ARM64_BARRIER_SY);
+    AgxwG17SyncAllMessages(Adapter);
+    if (Adapter->G17IrqRings != NULL)
+        RtlZeroMemory(Adapter->G17IrqRings, sizeof(AGXW_G17_IRQ_RING) * AGXW_G17_ROLES);
+    if (Adapter->J813InterruptCount != 0u)
+        (VOID)InterlockedExchange(&Adapter->G17IrqInBoot, 1);
+    __dsb(_ARM64_BARRIER_SY);
+}
+
 static VOID AgxwG17DisarmIrqCold(PAGXW_ADAPTER Adapter)
 {
     if (Adapter == NULL || Adapter->J813InterruptCount == 0u)
@@ -1073,6 +1122,7 @@ static VOID AgxwG17DisarmIrqCold(PAGXW_ADAPTER Adapter)
     AgxwG17SyncAllMessages(Adapter);
 }
 
+/* The boot core's power hook, an AGXW_G17_POWER_HOOK_* value. */
 static void AgxwG17OnPowerState(void *Context, uint32_t PoweredOn)
 {
     struct agxw_g17_platform *p = (struct agxw_g17_platform *)Context;
@@ -1080,7 +1130,14 @@ static void AgxwG17OnPowerState(void *Context, uint32_t PoweredOn)
 
     if (adapter == NULL || adapter->J813InterruptCount == 0u)
         return;
-    if (PoweredOn != 0u)
+    if (PoweredOn == AGXW_G17_POWER_HOOK_RESTART)
+        AgxwG17IrqRestart(adapter);
+    else if (PoweredOn == AGXW_G17_POWER_HOOK_HELD)
+    {
+        __dsb(_ARM64_BARRIER_SY);
+        (VOID)InterlockedExchange(&adapter->G17IrqArmed, AGXW_G17_IRQ_HELD);
+    }
+    else if (PoweredOn != AGXW_G17_POWER_HOOK_OFF)
     {
         __dsb(_ARM64_BARRIER_SY);
         (VOID)InterlockedExchange(&adapter->G17IrqArmed, 1);
@@ -2974,6 +3031,10 @@ NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter)
         Adapter->J813UnifiedStopStage != 3u || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_DEVICE_STATE;
     AgxwG17RenderStopThermal(Adapter);
+    /* W14: the SoC sleep's stop opened the session before this; one held all
+     * the same is opened here. Its memory gone: nothing to confirm a stop of. */
+    if (AgxwG17SessionSocReleaseLocked(Adapter) == AGXW_G17_SOC_COLD)
+        return STATUS_DEVICE_BUSY;
     r = agxw_g17_boot_stop_retained(AgxwG17SessionBoot(Adapter));
     if (r == 0)
     {
@@ -2999,6 +3060,7 @@ NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 
 {
     struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
     struct agxw_g17_gpu_off_result r;
+    BOOLEAN gone; /* W14: the GPU's power and memory went: nothing runs */
 
     *Step = 0u;
     *Last = 0u;
@@ -3008,6 +3070,7 @@ NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 
         *Step = AGXW_G17_GPU_OFF_STEP_FW_STOP;
         return STATUS_INVALID_DEVICE_STATE;
     }
+    gone = AgxwG17SessionSocReleaseLocked(Adapter) == AGXW_G17_SOC_COLD;
     /* Capture faulted stopped-register state (including GMMU FAULT_INFO at
      * SGX+0xd8c0) after ASC halt and before PMGR_GFX power-gating clears it.
      * Skip on G17+ where GFX1 idle power-gating can clock-gate SGX +0x21168. */
@@ -3016,7 +3079,7 @@ NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 
         (p->boot.config.is_g14_v27_2 != 0u &&
          (p->boot.faulted || agxw_g14_v27_2_boot_has_fault_snapshot(&p->boot))))
         agxw_g17_boot_read_stopped(&p->boot, &p->stopped);
-    if (agxw_g17_boot_gpu_off(&p->boot, &r) != 0) {
+    if (!gone && agxw_g17_boot_gpu_off(&p->boot, &r) != 0) {
         *Step = r.step != 0u ? r.step : AGXW_G17_GPU_OFF_STEP_FW_STOP;
         if (*Step == AGXW_G17_GPU_OFF_STEP_POWER)
             *Last = ((ULONG64)r.domain << 32) |
@@ -3136,6 +3199,76 @@ NTSTATUS AgxwG17SessionColdRestartLocked(PAGXW_ADAPTER Adapter)
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&Adapter->G17GpuOff, 1);
     return STATUS_DEVICE_HARDWARE_ERROR;
+}
+
+/* Messages the interrupt routine took and nobody read yet, of either role.
+ * Unlike AgxwG17IrqRingHasPending also the few of GFX1 that wake nobody. */
+static BOOLEAN AgxwG17IrqRingsEmpty(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17_IRQ_RING *rings = (AGXW_G17_IRQ_RING *)Adapter->G17IrqRings;
+
+    return rings == NULL || (AgxwG17IrqRingDepth(&rings[AGXW_G17_ROLE_GFX]) == 0u &&
+                             AgxwG17IrqRingDepth(&rings[AGXW_G17_ROLE_GFX1]) == 0u);
+}
+
+/* DeviceLock held, PASSIVE. The session closed first, then the vote (W4). */
+NTSTATUS AgxwG17SessionSocHoldLocked(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+    AGXW_G17_SOC_SLEEP *soc = &Adapter->G17Soc;
+    APPLE_SOC_SLEEP_GATE *gate = soc->Member.Gate;
+    uint64_t generation;
+    int result;
+
+    if (p == NULL || gate == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        InterlockedCompareExchange(&Adapter->G17GpuOff, 0, 0) != 0)
+        return STATUS_INVALID_DEVICE_STATE;
+    generation = gate->Generation(gate);
+    if ((generation & APPLE_SOC_SLEEP_GEN_VALID) == 0u)
+        return STATUS_NOT_SUPPORTED; /* W12 */
+    if (!AgxwG17IrqRingsEmpty(Adapter))
+        return STATUS_DEVICE_BUSY;
+    (VOID)InterlockedExchange64(&soc->HoldGeneration, (LONG64)generation);
+    result = agxw_g17_boot_soc_hold(&p->boot);
+    if (result != AGXW_G17_BOOT_OK)
+        return result == AGXW_G17_BOOT_ERR_BUSY ? STATUS_DEVICE_BUSY : STATUS_INVALID_DEVICE_STATE;
+    if (!AgxwG17IrqRingsEmpty(Adapter))
+    {
+        (VOID)agxw_g17_boot_soc_release(&p->boot, 0u);
+        return STATUS_DEVICE_BUSY;
+    }
+    AppleSocSleepMemberStopped(&soc->Member);
+    (VOID)InterlockedIncrement(&soc->Holds);
+    return STATUS_SUCCESS;
+}
+
+/* DeviceLock held, PASSIVE. The vote first (W2), then the session. */
+ULONG AgxwG17SessionSocReleaseLocked(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+    AGXW_G17_SOC_SLEEP *soc = &Adapter->G17Soc;
+    uint32_t result;
+    uint32_t slept;
+
+    if (p == NULL || p->boot.soc_held == 0u)
+        return AGXW_G17_SOC_KEPT;
+    slept = AppleSocSleepMemberStarting(&soc->Member) ? 1u : 0u; /* W3 */
+    if (slept != 0u)
+        (VOID)ExSetTimerResolution(5000u, TRUE);
+    result = agxw_g17_boot_soc_release(&p->boot, slept);
+    if (slept != 0u)
+    {
+        (VOID)ExSetTimerResolution(0u, FALSE);
+        /* W10. */
+        agxw_g17_pmc_init(&p->pmc, NULL);
+        if (result == AGXW_G17_SOC_RESTARTED)
+            AgxwG17SessionRaiseFloor(p);
+    }
+    (VOID)InterlockedExchange(&Adapter->G17IrqInBoot, 0);
+    (VOID)InterlockedIncrement(result == AGXW_G17_SOC_KEPT        ? &soc->Kept
+                               : result == AGXW_G17_SOC_RESTARTED ? &soc->Restarts
+                                                                  : &soc->Losses);
+    return result;
 }
 
 VOID AgxwG17SessionPmcCounters(PAGXW_ADAPTER Adapter, ULONG *Raised, LONG *Status)

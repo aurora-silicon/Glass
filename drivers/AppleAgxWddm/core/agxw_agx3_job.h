@@ -594,6 +594,8 @@ struct agxw_g17_job_recovery {
     uint64_t pool_submitted; /* shader pool stages counted at the halt */
     uint64_t pool_completed[2]; /* finished ones, at the halt and after the reset */
     uint64_t targets_cleared;   /* target slots whose render a reset ended */
+    uint64_t draw_start;        /* oldest draw at the last halt or wait: its tiler start, 0 = none */
+    uint64_t pb_resets;         /* resets that also started the parameter buffer again */
 };
 
 struct agxw_g17_job {
