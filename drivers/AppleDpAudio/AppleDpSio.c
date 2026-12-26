@@ -109,13 +109,32 @@ static VOID DpSioDartFlushSid0(PDP_AUDIO_SIO Sio)
 {
     ULONG i;
     UINT32 Sid;
+    UINT32 Params2;
+    UINT32 Params3;
+    UINT32 Cmd;
 
     if (Sio == NULL || Sio->DartVa == NULL)
         return;
     Sid = Sio->Adt.SioDartSid & 0xFFu;
     KeMemoryBarrier();
-    WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Sio->DartVa + DART_T8110_TLB_OP),
-                         DART_T8110_TLB_OP_FLUSH_SID | Sid);
+    Params2 = READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Sio->DartVa + DART_T8110_PARAMS2));
+    if ((Params2 & DART_T8110_PARAMS2_CTC_FLUSH) != 0u) {
+        WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Sio->DartVa + DART_T8110_CTC_FLUSH),
+                             DART_T8110_CTC_FLUSH_BUSY);
+        KeMemoryBarrier();
+        for (i = 0; i < 4096u; ++i) {
+            if ((READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Sio->DartVa + DART_T8110_CTC_FLUSH)) &
+                 DART_T8110_CTC_FLUSH_BUSY) == 0u) {
+                break;
+            }
+            KeStallExecutionProcessor(1);
+        }
+    }
+    Params3 = READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Sio->DartVa + DART_T8110_PARAMS3));
+    Cmd = DART_T8110_TLB_OP_FLUSH_SID | Sid;
+    if ((Params3 & DART_T8110_PARAMS3_VER_MASK) >= 0x202u)
+        Cmd |= DART_T8110_TLB_OP_V2_FLUSH;
+    WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Sio->DartVa + DART_T8110_TLB_OP), Cmd);
     for (i = 0; i < 4096u; ++i) {
         if ((READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Sio->DartVa + DART_T8110_TLB_OP)) &
              DART_T8110_TLB_OP_BUSY) == 0u) {

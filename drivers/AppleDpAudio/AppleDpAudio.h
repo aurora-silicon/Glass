@@ -48,16 +48,23 @@ C_ASSERT(DP_AUDIO_MAX_PORTS * DP_AUDIO_SIO_DESC_STRIDE <= NTASI_SIO_MAX_DESC_SLO
  * Matches Linux drivers/iommu/apple-dart.c and Glass AppleDartT8110DomainCore.h. */
 #define DART_T8110_PARAMS1           0x0000u
 #define DART_T8110_PARAMS2           0x0004u
+#define DART_T8110_PARAMS2_CTC_FLUSH (UINT32_C(1) << 4)
+#define DART_T8110_PARAMS3           0x0008u
+#define DART_T8110_PARAMS3_VER_MASK  0x0fffu
 #define DART_T8110_TLB_OP            0x0080u
 #define DART_T8110_TLB_OP_FLUSH_SID  (UINT32_C(1) << 8)
+#define DART_T8110_TLB_OP_V2_FLUSH   (UINT32_C(1) << 15)
 #define DART_T8110_TLB_OP_BUSY       (UINT32_C(1) << 31)
 #define DART_T8110_ERROR             0x0100u
 #define DART_T8110_ERROR_ADDR_LO     0x0170u
 #define DART_T8110_ERROR_ADDR_HI     0x0174u
+#define DART_T8110_CTC_FLUSH         0x0600u
+#define DART_T8110_CTC_FLUSH_BUSY    (UINT32_C(1) << 0)
 #define DART_T8110_STREAM_ENABLE     0x0c00u
 #define DART_T8110_STREAM_DISABLE    0x0c20u
 #define DART_T8110_TCR(sid)          (0x1000u + (sid) * 4u)
 #define DART_T8110_TCR_TXEN          UINT32_C(0x00000001)
+#define DART_T8110_TCR_FOUR_LEVEL    UINT32_C(0x00000008)
 #define DART_T8110_TTBR(sid)         (0x1400u + (sid) * 4u)
 #define DART_T8110_TTBR_VALID        UINT32_C(0x00000001)
 #define DART_T8110_TTBR_PA_SHIFT     14u
@@ -78,6 +85,9 @@ typedef struct _DP_AUDIO_DART_RING {
     PVOID            RingVa;
     PHYSICAL_ADDRESS RingPa;
     ULONG            RingBytes;
+    PVOID            L0RawVa;
+    PVOID            L0Va;
+    PHYSICAL_ADDRESS L0Pa;
     PVOID            L1RawVa;
     PVOID            L1Va;
     PHYSICAL_ADDRESS L1Pa;

@@ -77,6 +77,7 @@ AppleAvdAdtSupportedSoc(uint32_t chipId)
     case 0x6030u: return 0x6030u;
     case 0x6031u:
     case 0x6034u: return 0x6031u;
+    case 0x6050u: return 0x6050u;
     case 0x8142u: return 0x8142u;
     case 0x8152u: return 0x8152u;
     default:      return 0u;

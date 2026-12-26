@@ -158,6 +158,43 @@ static const AVE_ENGINE_PROFILE g_AveProfT8152 = {
     .PsdOffset = 0x3300u,
 };
 
+/* T6050 (J714s / M5 Pro): single encoder /arm-io/ave0, ave_coproc_v40, 26B123.
+ * Live ADT: PMGR ps_groups[4] 0x2380600000 (FAB0_SOC=0x1a8 -> VENC0_SYS=0x1c0 ->
+ * VENC0_DMA=0x8000 -> PIPE4/PIPE5/ME0/ME1=0x8008..0x8020),
+ * dart-ave0 reg[0]=0x22830a0000 reg[1]=0x2283080000,
+ * ave0 reg[1]=0x2283800000 reg[2]=0x2283050000. */
+static const AVE_ENGINE_PROFILE g_AveProfT6050 = {
+    .SocId = 0x6050u,
+    .EngineIndex = 0u,
+    .AdtNodeName = "ave0",
+    .PmgrBase = 0x2380600000ULL,
+    .PmgrSize = 0x10000u,
+    .FabricParentCount = 1u,
+    .FabricParents = { 0x01a8u, 0u, 0u, 0u },
+    .PmgrDomains = { 0x01c0u, 0x8000u, 0x8008u, 0x8010u, 0x8018u, 0x8020u },
+    .Dart0Base = 0x22830A0000ULL,
+    .Dart1Base = 0x2283080000ULL,
+    .DartSize = 0xC000u,
+    .MboxBase = 0x2283050000ULL,
+    .MboxSize = 0x4000u,
+    .MboxIdleOff = 0x118u,
+    .CoprocBase = 0x2283800000ULL,
+    .CoprocSize = 0x800000u,
+    .Regs = &g_AveCoprocV40,
+    .VcbarMask = ~0ULL,
+    .RestoreDataFirst = TRUE,
+    .LfsRefScale = 2u,
+    .FallbackTextPhys = 0ULL,
+    .FallbackTextSize = 0u,
+    .FallbackDataPhys = 0ULL,
+    .FallbackDataSize = 0u,
+    .CandPairCount = 6u,
+    .CandPairs = {
+        { 27u, 27u }, { 28u, 28u }, { 29u, 29u },
+        { 30u, 30u }, { 31u, 31u }, { 29u, 27u },
+    },
+};
+
 /* T8142 (J813 / M5): single encoder, ave_coproc_v40, 9003.78.0 / 26A428 */
 static const AVE_ENGINE_PROFILE g_AveProfT8142 = {
     .SocId = 0x8142u,
@@ -309,12 +346,15 @@ static const AVE_ENGINE_PROFILE g_AveProfT6030 = {
 /* T8110/T8142 DART registers */
 #define AVE_DART_PARAMS1               0x0000u
 #define AVE_DART_PARAMS2               0x0004u
+#define AVE_DART_PARAMS2_CTC_FLUSH     (1u << 4)
 #define AVE_DART_PARAMS3               0x0008u
 #define AVE_DART_PARAMS4               0x000cu
 #define AVE_DART_TLB_CMD               0x0080u
 #define AVE_DART_TLB_CMD_BUSY          (1u << 31)
 #define AVE_DART_TLB_CMD_V2            (1u << 15)
 #define AVE_DART_TLB_CMD_FLUSH_SID     (1u << 8)
+#define AVE_DART_CTC_FLUSH             0x0600u
+#define AVE_DART_CTC_FLUSH_BUSY        1u
 #define AVE_DART_ERROR                 0x0100u
 #define AVE_DART_ERROR_FLAG            (1u << 31)
 #define AVE_DART_ERROR_ADDR_LO         0x0170u
@@ -579,6 +619,7 @@ struct _AVE_DEVICE_STATE {
     uint32_t DartPageSize;
     uint32_t DartNumSids;
     BOOLEAN DartFourLevel;
+    BOOLEAN DartHasCtcFlush;
     uint64_t DartPaLimit;
     volatile uint64_t *DartRoot;
     uint64_t DartRootPhys;
@@ -1128,9 +1169,17 @@ AveDartTableDesc(_In_ uint64_t Phys)
 }
 
 static void
-AveDartFlushOne(_In_ PUCHAR Dart, _In_ uint32_t Version)
+AveDartFlushOne(_In_ PUCHAR Dart, _In_ uint32_t Version, _In_ BOOLEAN HasCtcFlush)
 {
     static const uint32_t sids[2] = { AVE_DART_SID0, AVE_DART_SID12 };
+    if (HasCtcFlush) {
+        AveWrite32(Dart, AVE_DART_CTC_FLUSH, AVE_DART_CTC_FLUSH_BUSY);
+        for (uint32_t t = 0; t < 2000u; ++t) {
+            if ((AveRead32(Dart, AVE_DART_CTC_FLUSH) & AVE_DART_CTC_FLUSH_BUSY) == 0u)
+                break;
+            KeStallExecutionProcessor(1);
+        }
+    }
     uint32_t v2Flag = (Version >= 0x0202u) ? AVE_DART_TLB_CMD_V2 : 0u;
     for (uint32_t k = 0; k < 2u; ++k) {
         for (uint32_t t = 0; t < 2000u; ++t) {
@@ -1160,9 +1209,9 @@ AveDartFlushAllLocked(_Inout_ AVE_DEVICE_STATE *Dev)
         return;
     }
     if (Dev->Dart0)
-        AveDartFlushOne(Dev->Dart0, Dev->DartVersion);
+        AveDartFlushOne(Dev->Dart0, Dev->DartVersion, Dev->DartHasCtcFlush);
     if (Dev->Dart1)
-        AveDartFlushOne(Dev->Dart1, Dev->DartVersion);
+        AveDartFlushOne(Dev->Dart1, Dev->DartVersion, Dev->DartHasCtcFlush);
 }
 
 static void
@@ -1519,6 +1568,7 @@ static NTSTATUS
 AveDartInit(_Inout_ AVE_DEVICE_STATE *Dev)
 {
     uint32_t p1 = AveRead32(Dev->Dart0, AVE_DART_PARAMS1);
+    uint32_t p2 = AveRead32(Dev->Dart0, AVE_DART_PARAMS2);
     uint32_t p3 = AveRead32(Dev->Dart0, AVE_DART_PARAMS3);
     uint32_t p4 = AveRead32(Dev->Dart0, AVE_DART_PARAMS4);
 
@@ -1540,6 +1590,7 @@ AveDartInit(_Inout_ AVE_DEVICE_STATE *Dev)
     Dev->DartVersion = version;
     Dev->DartNumSids = numSids;
     Dev->DartFourLevel = TRUE;
+    Dev->DartHasCtcFlush = ((p2 & AVE_DART_PARAMS2_CTC_FLUSH) != 0u) ? TRUE : FALSE;
     Dev->DartPaLimit = 1ULL << paWidth;
 
     PHYSICAL_ADDRESS low, high, boundary;
@@ -4474,6 +4525,7 @@ AveSnapshotPreloadedFw(_Inout_ AVE_DEVICE_STATE *Dev)
     } else if (Dev->TextCrc32 == AVE_FW_TEXT_CRC_T6031_26B123 ||
         Dev->TextCrc32 == AVE_FW_TEXT_CRC_T8122_26B123 ||
         Dev->TextCrc32 == AVE_FW_TEXT_CRC_T8132_26B123 ||
+        Dev->Prof->SocId == 0x6050u ||
         Dev->Prof->SocId == 0x8152u) {
         Dev->LayoutId = APPLE_AVE_LAYOUT_26B123;
     } else if ((Dev->Prof->SocId == 0x6030u || Dev->Prof->SocId == 0x6031u) &&
@@ -4787,9 +4839,11 @@ AveEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
     for (uint32_t i = 0; i < numProfiles; ++i) {
         const AVE_ENGINE_PROFILE *prof = (g_AveMgr.SocId == 0x8152u)
             ? &g_AveProfT8152
-            : ((g_AveMgr.SocId == 0x6030u)
-                ? &g_AveProfT6030
-                : ((g_AveMgr.SocId == 0x6031u) ? &g_AveProfT6031[i] : &g_AveProfT8142));
+            : ((g_AveMgr.SocId == 0x6050u)
+                ? &g_AveProfT6050
+                : ((g_AveMgr.SocId == 0x6030u)
+                    ? &g_AveProfT6030
+                    : ((g_AveMgr.SocId == 0x6031u) ? &g_AveProfT6031[i] : &g_AveProfT8142)));
 
         /* On T6031, skip ave1 cleanly if iBoot did not preload it. */
         if (i > 0u) {

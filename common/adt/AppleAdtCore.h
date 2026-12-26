@@ -1957,6 +1957,67 @@ AppleAdtQueryDp2Hdmi(const uint8_t *buf, uint32_t size, APPLE_ADT_DP2HDMI_INFO *
     return 0;
 }
 
+typedef struct _APPLE_ADT_MTP_RESET_INFO {
+    uint32_t AfeResetValid;
+    uint32_t AfeResetIs64;
+    uint32_t AfeResetKey;
+    uint32_t AfeResetLo;
+    uint32_t AfeResetHi;
+
+    uint32_t StmResetValid;
+    uint32_t StmResetIs64;
+    uint32_t StmResetKey;
+    uint32_t StmResetLo;
+    uint32_t StmResetHi;
+} APPLE_ADT_MTP_RESET_INFO;
+
+static __inline int
+AppleAdtMtpResetCallback(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx)
+{
+    APPLE_ADT_MTP_RESET_INFO *o = (APPLE_ADT_MTP_RESET_INFO *)userCtx;
+    (void)propRawSize;
+
+    if (depth == 4u &&
+        AppleAdtStrEq(path[1], pathLen[1], "arm-io") &&
+        AppleAdtStrEq(path[2], pathLen[2], "dockchannel-mtp") &&
+        AppleAdtStrEq(path[3], pathLen[3], "mtp-transport")) {
+        if (AppleAdtStrEq(path[4], pathLen[4], "multi-touch") &&
+            AppleAdtStrEq(propName, 32u, "function-afe-reset")) {
+            AppleAdtParseSmcFunc(propVal, propSize,
+                &o->AfeResetValid, &o->AfeResetIs64,
+                &o->AfeResetKey, &o->AfeResetLo, &o->AfeResetHi);
+        } else if (AppleAdtStrEq(path[4], pathLen[4], "stm") &&
+                   AppleAdtStrEq(propName, 32u, "function-stm-reset")) {
+            AppleAdtParseSmcFunc(propVal, propSize,
+                &o->StmResetValid, &o->StmResetIs64,
+                &o->StmResetKey, &o->StmResetLo, &o->StmResetHi);
+        }
+    }
+    return 1;
+}
+
+static __inline int
+AppleAdtQueryMtpReset(const uint8_t *buf, uint32_t size, APPLE_ADT_MTP_RESET_INFO *out)
+{
+    uint8_t *p;
+
+    if (!buf || size < 64u || !out)
+        return 0;
+    p = (uint8_t *)out;
+    for (size_t i = 0; i < sizeof(*out); ++i)
+        p[i] = 0u;
+    (void)AppleAdtWalkProps(buf, size, AppleAdtMtpResetCallback, out);
+    return (out->AfeResetValid || out->StmResetValid) ? 1 : 0;
+}
+
 typedef struct _APPLE_ADT_TUNABLE_TRIPLE {
     uint32_t Offset;
     uint32_t Mask;

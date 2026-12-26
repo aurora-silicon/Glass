@@ -2578,6 +2578,12 @@ static VOID T8152ReadAdtIdentity(PNTASI_AOP_T8152_STATE State)
             RtlCopyMemory(State->AdtBoard, "j813\0\0\0\0", NTASI_SGV2_BOARD_MAX);
         State->AdtBoardValid = TRUE;
     }
+
+    if (!State->AdtSpeakerIdValid && State->HandoffValid &&
+        State->Handoff.speaker_id < 0xFFFFu) {
+        State->AdtSpeakerId = State->Handoff.speaker_id;
+        State->AdtSpeakerIdValid = TRUE;
+    }
 }
 
 static VOID T8152AmpClearLatches(PNTASI_AOP_T8152_STATE State, UCHAR Addr)

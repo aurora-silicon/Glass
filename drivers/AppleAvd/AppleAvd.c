@@ -92,6 +92,36 @@ typedef struct _AVD_SOC_PROFILE {
 #define AVD_IOVA_BASE                 0x00100000ULL
 #define AVD_IOVA_SIZE                 0x3FE00000ULL
 
+/* T6050 (J714s / M5 Pro): v5-t2 CM3 firmware, 3 AV1 VPs, v5 quirks.
+ * Live ADT (/arm-io/avd0 @ 0x2308000000, /arm-io/dart-avd0 @ 0x2309020000,
+ * PMGR ps_groups[4] 0x2380600000: FAB1_SOC=0x1b0 -> AVD_SYS=0x1d8). */
+static const AVD_SOC_PROFILE g_AvdProfileT6050 = {
+    .SocId = 0x6050u,
+    .UsePmgr2Psd = FALSE,
+    .UseDirectHost = FALSE,
+    .PmgrBase = 0x2380600000ULL,
+    .PmgrSize = 0x1000u,
+    .FabricParentCount = 1u,
+    .FabricParentOff = { 0x1b0u, 0u, 0u, 0u },
+    .AvdSysOff = 0x1d8u,
+    .DartBase = 0x2309020000ULL,
+    .DartSize = 0x20000u,
+    .CodeBase = 0x2309080000ULL,
+    .CodeSize = 0x14000u,
+    .SramBase = 0x2309094000ULL,
+    .SramSize = 0x14000u,
+    .MboxBase = 0x23090A8000ULL,
+    .MboxSize = 0x4000u,
+    .CtrlBase = 0x2309100000ULL,
+    .CtrlSize = 0x10000u,
+    .IovaBase = AVD_IOVA_BASE,
+    .IovaSize = AVD_IOVA_SIZE,
+    .ExpectedAperture = 0x01094000u,
+    .FwWords = g_AppleAvdFwV5T2,
+    .FwWordCount = APPLE_AVD_FW_V5_T2_WORDS,
+    .Quirks = APPLE_AVD_QUIRK_HEVC_V5_HEADER | APPLE_AVD_QUIRK_H264_MV_128,
+};
+
 /* T8142 (J813 / M5): v5-t2 CM3 firmware, 3 AV1 VPs, v5 quirks. */
 static const AVD_SOC_PROFILE g_AvdProfileT8142 = {
     .SocId = 0x8142u,
@@ -216,12 +246,15 @@ static const AVD_SOC_PROFILE g_AvdProfileT8152Template = {
 /* T8110 / T8142 DART registers */
 #define AVD_DART_PARAMS1              0x0000u
 #define AVD_DART_PARAMS2              0x0004u
+#define AVD_DART_PARAMS2_CTC_FLUSH    (1u << 4)
 #define AVD_DART_PARAMS3              0x0008u
 #define AVD_DART_PARAMS4              0x000cu
 #define AVD_DART_TLB_CMD              0x0080u
 #define AVD_DART_TLB_CMD_BUSY         (1u << 31)
 #define AVD_DART_TLB_CMD_V2           (1u << 15)
 #define AVD_DART_TLB_CMD_FLUSH_SID    (1u << 8)
+#define AVD_DART_CTC_FLUSH            0x0600u
+#define AVD_DART_CTC_FLUSH_BUSY       1u
 #define AVD_DART_ERROR                0x0100u
 #define AVD_DART_ERROR_FLAG           (1u << 31)
 #define AVD_DART_ERROR_ADDR_LO        0x0170u
@@ -413,6 +446,7 @@ typedef struct _AVD_DEVICE_STATE {
     uint32_t DartPageSize;
     uint32_t DartNumSids;
     BOOLEAN DartFourLevel;
+    BOOLEAN DartHasCtcFlush;
     uint64_t DartPaLimit;
     volatile uint64_t *DartRoot;
     uint64_t DartRootPhys;
@@ -595,6 +629,8 @@ AvdSelectProfileFromAdt(_Inout_ AVD_DEVICE_STATE *Dev)
         tmpl = &g_AvdProfileT6030;
     else if (supportedSoc == 0x6031u)
         tmpl = &g_AvdProfileT6031;
+    else if (supportedSoc == 0x6050u)
+        tmpl = &g_AvdProfileT6050;
     else if (supportedSoc == 0x8142u)
         tmpl = &g_AvdProfileT8142;
     else if (supportedSoc == 0x8152u) {
@@ -886,6 +922,15 @@ AvdDartFlushTlbLocked(_Inout_ AVD_DEVICE_STATE *Dev)
         /* Gen3 DART (T8152): +0x80 is translation query, not TLBI; use EL2 TLBI HVC for SIDs 0..2. */
         AvdInvokeGen3TlbiHvc(Dev, 0xFFFFu);
         return;
+    }
+
+    if (Dev->DartHasCtcFlush) {
+        AvdWrite32(Dev->Dart, AVD_DART_CTC_FLUSH, AVD_DART_CTC_FLUSH_BUSY);
+        for (uint32_t t = 0; t < 2000u; ++t) {
+            if ((AvdRead32(Dev->Dart, AVD_DART_CTC_FLUSH) & AVD_DART_CTC_FLUSH_BUSY) == 0u)
+                break;
+            KeStallExecutionProcessor(1);
+        }
     }
 
     uint32_t v2Flag = (Dev->DartVersion >= 0x0202u) ? AVD_DART_TLB_CMD_V2 : 0u;
@@ -1217,6 +1262,7 @@ static NTSTATUS
 AvdDartInit(_Inout_ AVD_DEVICE_STATE *Dev)
 {
     uint32_t p1 = AvdRead32(Dev->Dart, AVD_DART_PARAMS1);
+    uint32_t p2 = AvdRead32(Dev->Dart, AVD_DART_PARAMS2);
     uint32_t p3 = AvdRead32(Dev->Dart, AVD_DART_PARAMS3);
     uint32_t p4 = AvdRead32(Dev->Dart, AVD_DART_PARAMS4);
 
@@ -1237,6 +1283,7 @@ AvdDartInit(_Inout_ AVD_DEVICE_STATE *Dev)
     Dev->DartVersion = version;
     Dev->DartNumSids = numSids;
     Dev->DartFourLevel = (vaWidth > 36u) ? TRUE : FALSE;
+    Dev->DartHasCtcFlush = ((p2 & AVD_DART_PARAMS2_CTC_FLUSH) != 0u) ? TRUE : FALSE;
     Dev->DartPaLimit = 1ULL << paWidth;
 
     /* Allocate 16 KiB root table. */

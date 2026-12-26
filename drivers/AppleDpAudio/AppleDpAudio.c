@@ -54,11 +54,27 @@ PVOID DpAllocAligned16K(ULONG Bytes, PVOID *RawOut, PHYSICAL_ADDRESS *PaOut)
 static VOID DpDartFlushSid(volatile UINT32 *DartVa, ULONG Sid)
 {
     ULONG i;
+    UINT32 Params2;
+    UINT32 Params3;
+    UINT32 Cmd;
 
     if (DartVa == NULL)
         return;
-    DpMmioWrite32((void *)DartVa, DART_T8110_TLB_OP,
-                  DART_T8110_TLB_OP_FLUSH_SID | (Sid & 0xFFu));
+    Params2 = DpMmioRead32((void *)DartVa, DART_T8110_PARAMS2);
+    if ((Params2 & DART_T8110_PARAMS2_CTC_FLUSH) != 0u) {
+        DpMmioWrite32((void *)DartVa, DART_T8110_CTC_FLUSH, DART_T8110_CTC_FLUSH_BUSY);
+        KeMemoryBarrier();
+        for (i = 0; i < 4096u; ++i) {
+            if ((DpMmioRead32((void *)DartVa, DART_T8110_CTC_FLUSH) & DART_T8110_CTC_FLUSH_BUSY) == 0u)
+                break;
+            KeStallExecutionProcessor(1);
+        }
+    }
+    Params3 = DpMmioRead32((void *)DartVa, DART_T8110_PARAMS3);
+    Cmd = DART_T8110_TLB_OP_FLUSH_SID | (Sid & 0xFFu);
+    if ((Params3 & DART_T8110_PARAMS3_VER_MASK) >= 0x202u)
+        Cmd |= DART_T8110_TLB_OP_V2_FLUSH;
+    DpMmioWrite32((void *)DartVa, DART_T8110_TLB_OP, Cmd);
     for (i = 0; i < 4096u; ++i) {
         if ((DpMmioRead32((void *)DartVa, DART_T8110_TLB_OP) & DART_T8110_TLB_OP_BUSY) == 0u)
             break;
@@ -68,22 +84,42 @@ static VOID DpDartFlushSid(volatile UINT32 *DartVa, ULONG Sid)
 
 static VOID DpDartProgramSid30(PDP_AUDIO_PORT Port)
 {
+    UINT64 *L0;
     UINT64 *L1;
     UINT64 *L2;
     ULONG NumPages;
     ULONG i;
     UINT64 BasePa;
+    UINT64 RootPa;
+    UINT32 Params3;
+    UINT32 VaWidth;
+    BOOLEAN FourLevel;
     UINT32 Ttbr;
+    UINT32 Tcr;
 
     if (Port == NULL || Port->DartVa == NULL || !Port->Ring.Mapped ||
         Port->Ring.L1Va == NULL || Port->Ring.L2Va == NULL) {
         return;
     }
 
+    Params3 = DpMmioRead32((void *)Port->DartVa, DART_T8110_PARAMS3);
+    VaWidth = (Params3 >> 16) & 0x3fu;
+    FourLevel = (VaWidth > 36u && Port->Ring.L0Va != NULL) ? TRUE : FALSE;
+
     L1 = (UINT64 *)Port->Ring.L1Va;
     L2 = (UINT64 *)Port->Ring.L2Va;
     RtlZeroMemory(L1, DP_AUDIO_DART_PAGE_SIZE);
     RtlZeroMemory(L2, DP_AUDIO_DART_PAGE_SIZE);
+
+    if (FourLevel) {
+        L0 = (UINT64 *)Port->Ring.L0Va;
+        RtlZeroMemory(L0, DP_AUDIO_DART_PAGE_SIZE);
+        L0[0] = (((UINT64)Port->Ring.L1Pa.QuadPart >> DART_T8110_PTE_PA_SHIFT) << DART_T8110_PTE_OFFSET_SHIFT) |
+                DART_T8110_PTE_VALID;
+        RootPa = (UINT64)Port->Ring.L0Pa.QuadPart;
+    } else {
+        RootPa = (UINT64)Port->Ring.L1Pa.QuadPart;
+    }
 
     L1[0] = (((UINT64)Port->Ring.L2Pa.QuadPart >> DART_T8110_PTE_PA_SHIFT) << DART_T8110_PTE_OFFSET_SHIFT) |
             DART_T8110_PTE_VALID;
@@ -98,11 +134,11 @@ static VOID DpDartProgramSid30(PDP_AUDIO_PORT Port)
 
     KeMemoryBarrier();
 
-    Ttbr = (UINT32)(((UINT64)Port->Ring.L1Pa.QuadPart >> DART_T8110_TTBR_PA_SHIFT) << DART_T8110_TTBR_FIELD_SHIFT) |
+    Ttbr = (UINT32)((RootPa >> DART_T8110_TTBR_PA_SHIFT) << DART_T8110_TTBR_FIELD_SHIFT) |
            DART_T8110_TTBR_VALID;
+    Tcr = DART_T8110_TCR_TXEN | (FourLevel ? DART_T8110_TCR_FOUR_LEVEL : 0u);
     DpMmioWrite32((void *)Port->DartVa, DART_T8110_TTBR(DP_AUDIO_ISOC_DART_SID), Ttbr);
-    DpMmioWrite32((void *)Port->DartVa, DART_T8110_TCR(DP_AUDIO_ISOC_DART_SID),
-                  DART_T8110_TCR_TXEN);
+    DpMmioWrite32((void *)Port->DartVa, DART_T8110_TCR(DP_AUDIO_ISOC_DART_SID), Tcr);
     DpMmioWrite32((void *)Port->DartVa, DART_T8110_STREAM_ENABLE,
                   UINT32_C(1) << DP_AUDIO_ISOC_DART_SID);
     KeMemoryBarrier();
@@ -263,11 +299,13 @@ NTSTATUS DpAudioPortConfigureRing(PDP_AUDIO_PORT Port, ULONG PeriodBytes)
     IsAdmac = (Port->Device->Backend == DP_AUDIO_BACKEND_ADMAC);
     Port->Ring.RingVa = DpAllocAligned16K(TotalBytes, &Port->Ring.RingRawVa, &Port->Ring.RingPa);
     if (IsAdmac) {
+        Port->Ring.L0Va = DpAllocAligned16K(DP_AUDIO_DART_PAGE_SIZE, &Port->Ring.L0RawVa, &Port->Ring.L0Pa);
         Port->Ring.L1Va = DpAllocAligned16K(DP_AUDIO_DART_PAGE_SIZE, &Port->Ring.L1RawVa, &Port->Ring.L1Pa);
         Port->Ring.L2Va = DpAllocAligned16K(DP_AUDIO_DART_PAGE_SIZE, &Port->Ring.L2RawVa, &Port->Ring.L2Pa);
     }
 
-    if (Port->Ring.RingVa == NULL || (IsAdmac && (Port->Ring.L1Va == NULL || Port->Ring.L2Va == NULL))) {
+    if (Port->Ring.RingVa == NULL ||
+        (IsAdmac && (Port->Ring.L0Va == NULL || Port->Ring.L1Va == NULL || Port->Ring.L2Va == NULL))) {
         DpAudioPortReleaseRing(Port);
         Port->StartStatus = (ULONG)STATUS_INSUFFICIENT_RESOURCES;
         DpAudioPublishTelemetry(Port);
@@ -295,6 +333,11 @@ VOID DpAudioPortReleaseRing(PDP_AUDIO_PORT Port)
         MmFreeContiguousMemory(Port->Ring.RingRawVa);
         Port->Ring.RingRawVa = NULL;
         Port->Ring.RingVa = NULL;
+    }
+    if (Port->Ring.L0RawVa != NULL) {
+        MmFreeContiguousMemory(Port->Ring.L0RawVa);
+        Port->Ring.L0RawVa = NULL;
+        Port->Ring.L0Va = NULL;
     }
     if (Port->Ring.L1RawVa != NULL) {
         MmFreeContiguousMemory(Port->Ring.L1RawVa);
