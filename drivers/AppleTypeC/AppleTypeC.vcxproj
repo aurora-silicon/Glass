@@ -63,6 +63,7 @@
     <ClCompile Include="AppleTypeCCore.c" />
     <ClInclude Include="AppleTypeC.h" />
     <ClInclude Include="AppleTypeCCore.h" />
+    <ClInclude Include="AppleTypeCLinkLoss.h" />
     <Inf Include="AppleTypeC.inx">
       <Architecture>$(InfArch)</Architecture>
       <SpecifyArchitecture>true</SpecifyArchitecture>
