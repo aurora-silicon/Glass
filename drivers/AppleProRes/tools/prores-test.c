@@ -213,7 +213,10 @@ static void OneRoundTrip(HANDLE Device, const PRORES_FORMAT *Format)
         } else if (Chroma) {
             In[i] = (uint8_t)(100u + (Sample & 1u) * 40u + At / Stride % 256u / 16u);
         } else {
-            In[i] = (uint8_t)(40u + (Sample + At / Stride) % 512u / 4u);
+            /* Up and down again, with no edge: at the lowest quality an edge comes back with ringing around it. */
+            const uint32_t Ramp = (Sample + At / Stride) % 512u;
+
+            In[i] = (uint8_t)(40u + (Ramp < 256u ? Ramp : 511u - Ramp) / 4u);
         }
     }
     if (Check(AppleProResEncode(Device, Format, &Planes, In, Bytes, Frame, FrameRoom, &Reply),
