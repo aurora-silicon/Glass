@@ -1,0 +1,54 @@
+# Failure modes: a draw without the shader helper page
+
+Every shader stage starts in the first page of the shader code window (`AGXW_42BIT_USC_EXEC_BASE`).
+All devices of a process share that page, but only the device that bound it keeps it resident. When
+Windows takes the process's memory away (sleep, a suspended program, memory pressure) and gives it
+back, it waits for the memory of the device that draws, not for the memory of its sibling. A draw can
+therefore reach the driver while the page is not mapped. The GPU halts on it for everybody.
+
+The driver holds such a command at the head of the queue until the page is back, for a bounded time
+(`AgxwG17HelperPageHoldMs`, default 100 ms of polling, 0 = off). Past the bound it refuses the
+command and breaks only that program's device, with the containment that already exists.
+
+## What can go wrong
+
+- **H1. The command still runs.** Any path that publishes without asking: the direct publish at
+  submit (GPU idle, or behind this program's own work), the refill behind work in flight, the drain.
+- **H2. A program that never had the page is held.** A client that does not use the window must run
+  as before. Only a process one of whose commands ran with the page mapped can be held.
+- **H3. A second device of the same process is not recognised.** The device that lost the page may
+  be a new one that never drew. The question is asked for the process, not for the device.
+- **H4. The page cannot come back because of the hold.** The page-table update that restores it
+  waits for the process's queued work, which waits for the page. An update that takes no valid entry
+  away must pass while the head is held and nothing of the process runs. One that takes an entry
+  away keeps waiting.
+- **H5. The hold never ends.** Nothing polls while no work is in flight (the watchdog is 250 ms), or
+  the clock restarts on each look. The hold asks for the fast poll, and its clock is per command.
+- **H6. The hold ends at once after a sleep.** The time asleep is not time the page had to come back.
+  One look adds at most 10 ms to the clock.
+- **H7. The end of the hold takes the GPU off.** The containment refuses to drop a command whose
+  frame already ran in part (its primary write set would be lost) and then loses the adapter. Such a
+  command is published as before this change, never dropped into that path.
+- **H8. Order.** Fences are reported in order, so no later command passes a held one. Every other
+  program waits with it, which is why the bound is short.
+- **H9. A stale hold.** The queue is dropped (loss, recovery, a device going away) while its head is
+  held: the next command must start with a fresh clock, and the fast poll must stop.
+- **H10. Other commands of a refused program.** They sit behind the refused one in the queue and
+  must be refused too, not published.
+- **H11. An update under queued work.** With H4's exception a table change can now meet queued
+  commands of its own process. Two places take "queued" for "the firmware may run it" and turn the
+  GPU off: a table change that uncovers a hole in the driver's own mappings, and an update that had
+  to be dropped. While the head is held nothing of the process is with the firmware, so the first
+  leaves it to the check before the next publication and the second breaks that program's device.
+
+## The check
+
+`python3 run.py --out DIR` compiles the driver's own functions, copied unchanged, against a small
+queue, page-table and clock model, and runs a case for each of H1 to H11. It then plants an error in
+the driver's code for each mode (H8 shares H1's) and requires that mode's own case to catch it.
+
+It proves the driver's decisions, not that the page comes back on real Windows. It does not compile
+`SubmitCommand` itself: that the direct publish asks first (H1) is by reading. On a real machine the
+driver key shows the rest: `AgxwG17HelperHolds` counts holds, `AgxwG17HelperHoldLongestMs` is the
+longest, `AgxwG17HelperHoldExpired` counts those that ended without the page.
+Holds, none expired and no new GPU recovery is the pass.
