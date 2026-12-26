@@ -8549,6 +8549,14 @@ static NTSTATUS AgxwSetVidPnSourceAddressInternal(
     if (Args == NULL)
         return AgxwTraceSetAddressResult(
             adapter, STATUS_INVALID_PARAMETER, AGXW_SET_ADDRESS_NULL_ARGS);
+    /* G6.4 VRR telemetry: record caller's requested frame Duration (100 ns units).
+     * DCP direct session currently maintains fixed ProMotion 120 Hz pacing (clamped
+     * <= 8 ms swap delta in AppleDisplayDirectSessionCore.c to prevent DCP v27.2
+     * 80 Hz oscillation), so non-zero Duration is accepted cleanly without breaking
+     * DirectFlip while telemetry tracks desktop/game VRR demand. */
+    (VOID)InterlockedExchange(&adapter->DisplayLastSwapDuration, (LONG)Args->Duration);
+    if (Args->Duration != 0u)
+        (VOID)InterlockedIncrement64(&adapter->DisplayNonZeroDurationCount);
     if (Args->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID)
         return AgxwTraceSetAddressResult(
             adapter, STATUS_INVALID_PARAMETER, AGXW_SET_ADDRESS_SOURCE);

@@ -5243,6 +5243,8 @@ NTSTATUS AgxwPreemptCommand(
     if (drain_owned)
         AgxwPreemptDrainRelease(adapter);
     (void)AgxwCompletionKickSchedulerWorker(adapter);
+    if (AgxwUsesAgx3Backend(adapter))
+        (void)AgxwCompletionWakeFromG17Irq(adapter);
     AgxwSubmitDrainGateRelease(adapter);
     return STATUS_SUCCESS;
 }
@@ -6476,6 +6478,54 @@ NTSTATUS AgxwVideoNodePreempt(
     node->PreemptFenceId = Preempt->PreemptionFenceId;
     AgxwVideoNodeQueueNotifyWorker(node);
     KeReleaseSpinLock(&node->Lock, oldIrql);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwVideoNodeResetEngine(
+    PAGXW_ADAPTER Adapter,
+    UINT NodeOrdinal,
+    UINT *LastAbortedFenceId)
+{
+    PAGXW_VIDEO_NODE_STATE node;
+    LARGE_INTEGER nowQpc;
+    KIRQL oldIrql;
+    BOOLEAN needNotify = FALSE;
+    UINT abortedFence = 0u;
+    ULONG i;
+
+    if (LastAbortedFenceId != NULL)
+        *LastAbortedFenceId = 0u;
+    if (Adapter == NULL || LastAbortedFenceId == NULL)
+        return STATUS_INVALID_PARAMETER;
+    node = AgxwVideoNodeGet(Adapter, NodeOrdinal);
+    if (node == NULL || !node->Initialized)
+        return STATUS_INVALID_PARAMETER;
+
+    nowQpc = KeQueryPerformanceCounter(NULL);
+    KeAcquireSpinLock(&node->Lock, &oldIrql);
+    if (node->Active) {
+        abortedFence = (UINT)InterlockedCompareExchange(&node->LastCompletedFence, 0, 0);
+        for (i = 0u; i < node->Count; i++) {
+            ULONG idx = (node->Head + i) % AGXW_VIDEO_NODE_RING_CAPACITY;
+            PAGXW_VIDEO_NODE_SLOT slot = &node->Ring[idx];
+            if (slot->Active) {
+                abortedFence = (UINT)slot->SubmissionFenceId;
+                slot->Done = TRUE;
+            }
+        }
+        AgxwVideoNodeAdvanceLocked(node, nowQpc.QuadPart, &needNotify);
+        node->PreemptPending = FALSE;
+        if (needNotify)
+            AgxwVideoNodeQueueNotifyWorker(node);
+    } else {
+        abortedFence = (UINT)InterlockedCompareExchange(&node->LastCompletedFence, 0, 0);
+    }
+    KeReleaseSpinLock(&node->Lock, oldIrql);
+
+    *LastAbortedFenceId = abortedFence;
+    if (needNotify && KeGetCurrentIrql() == PASSIVE_LEVEL)
+        AgxwVideoNodeFlushNotifyPassive(node);
     return STATUS_SUCCESS;
 }
 

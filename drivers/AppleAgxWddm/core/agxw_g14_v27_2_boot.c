@@ -3610,10 +3610,27 @@ int agxw_g14_v27_2_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off
     return 0;
 }
 
+static uint32_t g14_compute_effort_ceiling(uint32_t effort, uint32_t max_cap, uint32_t thermal_cap)
+{
+    uint32_t ceiling;
+    if (effort == 0u || effort >= AGXW_G17_EFFORT_MAX)
+        ceiling = max_cap;
+    else
+    {
+        uint32_t base_cap = G14V27_T8103_BASE_PSTATE * 100u;
+        uint32_t span = (max_cap > base_cap) ? (max_cap - base_cap) : 0u;
+        ceiling = base_cap + (uint32_t)(((uint64_t)effort * span) >> 16);
+    }
+    if (thermal_cap != 0u && ceiling > thermal_cap)
+        ceiling = thermal_cap;
+    return ceiling;
+}
+
 int agxw_g14_v27_2_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
 {
     struct agxw_g14v27_boot_state *s =
         (b != NULL) ? (struct agxw_g14v27_boot_state *)b->g14 : NULL;
+    uint32_t max_cap = G14V27_T8103_MAX_PSTATE * 100u;
     uint32_t ceiling;
 
     if (b == NULL || s == NULL || !b->running || b->faulted)
@@ -3622,20 +3639,17 @@ int agxw_g14_v27_2_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
         effort = AGXW_G17_EFFORT_MAX;
     b->current_effort = effort;
 
-    /* Map effort [0..0x10000] to Globals ceiling [100..600]; 0 restores full top ceiling
-     * so firmware utilization governor scales freely across P1..P6. */
-    if (effort == 0u || effort >= AGXW_G17_EFFORT_MAX)
-        ceiling = G14V27_T8103_MAX_PSTATE * 100u;
-    else
-    {
-        uint32_t span = (G14V27_T8103_MAX_PSTATE - G14V27_T8103_BASE_PSTATE) * 100u;
-        ceiling = G14V27_T8103_BASE_PSTATE * 100u + (uint32_t)(((uint64_t)effort * span) >> 16);
-    }
+    if (b->default_pstate_cap_a != 0u)
+        max_cap = b->default_pstate_cap_a;
+    /* Map effort [0..0x10000] to Globals ceiling [100..max_cap], clamped by thermal_pstate_cap. */
+    ceiling = g14_compute_effort_ceiling(effort, max_cap, s->thermal_pstate_cap);
 
     if (ceiling != s->pstate_ceiling)
     {
         int is_x = g14_is_x(s);
         uint8_t *g = s->globals.buf.cpu;
+        if (g == NULL)
+            return AGXW_G17_BOOT_ERR_STATE;
         size_t o0 = g14_glb_at(is_x, 0x0088u);
         size_t o1 = g14_glb_at(is_x, 0x008cu);
         size_t o2 = g14_glb_at(is_x, 0x0098u);
@@ -3647,6 +3661,98 @@ int agxw_g14_v27_2_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
         s->pstate_ceiling = ceiling;
     }
     return 0;
+}
+
+int agxw_g14_v27_2_boot_set_pstate_cap(struct agxw_g17_boot *b, uint32_t cap_x100,
+                                       uint32_t power_cap_mw)
+{
+    struct agxw_g14v27_boot_state *s =
+        (b != NULL) ? (struct agxw_g14v27_boot_state *)b->g14 : NULL;
+    int is_x;
+    uint8_t *g;
+    uint8_t *pw;
+    size_t opwr, o0, o1, o2;
+    uint32_t def_cap, def_pwr, thermal_cap, ceiling, pwr_mw;
+
+    if (b == NULL || s == NULL || !b->running || b->faulted || b->powered_off)
+        return AGXW_G17_BOOT_ERR_STATE;
+    g = (uint8_t *)s->globals.buf.cpu;
+    pw = (uint8_t *)s->power.buf.cpu;
+    if (g == NULL)
+        return AGXW_G17_BOOT_ERR_STATE;
+
+    is_x = g14_is_x(s);
+    opwr = g14_glb_at(is_x, 0x0084u);
+    o0 = g14_glb_at(is_x, 0x0088u);
+    o1 = g14_glb_at(is_x, 0x008cu);
+    o2 = g14_glb_at(is_x, 0x0098u);
+
+    def_cap = b->default_pstate_cap_a;
+    if (def_cap == 0u)
+    {
+        def_cap = ld32(g, o0);
+        if (def_cap == 0u)
+            def_cap = G14V27_T8103_MAX_PSTATE * 100u;
+        b->default_pstate_cap_a = def_cap;
+        b->default_pstate_cap_c = def_cap;
+    }
+    def_pwr = s->default_max_power_mw;
+    if (def_pwr == 0u)
+    {
+        def_pwr = ld32(g, opwr);
+        if (def_pwr == 0u)
+            def_pwr = G14V27_T8103_MAX_POWER_MW;
+        s->default_max_power_mw = def_pwr;
+        s->current_max_power_mw = def_pwr;
+        b->default_max_power_mw = def_pwr;
+        b->current_max_power_mw = def_pwr;
+    }
+
+    if (cap_x100 == 0u || cap_x100 >= def_cap)
+    {
+        thermal_cap = 0u;
+    }
+    else
+    {
+        thermal_cap = ((cap_x100 + 50u) / 100u) * 100u;
+        if (thermal_cap < 100u)
+            thermal_cap = 100u;
+        if (thermal_cap > def_cap)
+            thermal_cap = def_cap;
+    }
+
+    if (def_pwr == 0u || power_cap_mw == 0u || power_cap_mw >= def_pwr)
+        pwr_mw = def_pwr;
+    else
+        pwr_mw = power_cap_mw < 3000u ? 3000u : power_cap_mw;
+
+    s->thermal_pstate_cap = thermal_cap;
+    ceiling = g14_compute_effort_ceiling(b->current_effort, def_cap, thermal_cap);
+
+    if (ceiling == s->pstate_ceiling && pwr_mw == s->current_max_power_mw)
+    {
+        b->current_pstate_cap = (thermal_cap != 0u) ? thermal_cap : def_cap;
+        b->current_max_power_mw = pwr_mw;
+        return AGXW_G17_BOOT_OK;
+    }
+
+    st32(g, opwr, pwr_mw);
+    st32(g, o0, ceiling);
+    st32(g, o1, ceiling);
+    st32(g, o2, ceiling);
+    clean_poc(b, g + (opwr & ~(size_t)63u), 64u);
+    if (pw != NULL)
+    {
+        st32(pw, 0x012cu, pwr_mw);
+        clean_poc(b, pw + 0x0100u, 64u);
+    }
+    barrier(b);
+
+    s->pstate_ceiling = ceiling;
+    s->current_max_power_mw = pwr_mw;
+    b->current_pstate_cap = (thermal_cap != 0u) ? thermal_cap : def_cap;
+    b->current_max_power_mw = pwr_mw;
+    return AGXW_G17_BOOT_OK;
 }
 
 int agxw_g14_v27_2_boot_read_perf(const struct agxw_g17_boot *b, struct agxw_g17_perf_snapshot *out)

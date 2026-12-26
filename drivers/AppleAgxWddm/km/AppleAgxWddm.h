@@ -4527,6 +4527,17 @@ typedef struct _AGXW_ADAPTER {
     ULONG DisplayFastNotifySetAddressFlags;
     AGXW_DISPLAY_MPO_STATE DisplayFastNotifyMpoState;
     BOOLEAN DisplayCompletionFastNotified[AGXW_DISPLAY_COMPLETION_SLOT_COUNT];
+    /* Wave G3 + G6 telemetry & PoFx runtime PM state (appended strictly at
+     * tail; all earlier crash-forensics offsets remain frozen). */
+    volatile LONG ResetEngineCount;
+    volatile LONG ResetEngineSuccessCount;
+    volatile LONG64 PagingContig2mPromotions;
+    volatile LONG64 PagingContig2mSplits;
+    volatile LONG DisplayLastSwapDuration;
+    volatile LONG64 DisplayNonZeroDurationCount;
+    BOOLEAN RuntimePmEnabled;
+    volatile LONG EnginePowerFState;
+    volatile LONG RuntimePmFStateTransitions;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* AgxwLoadTunables runs with a provisional G14 identity. Resolve auto
@@ -5821,6 +5832,11 @@ ULONG AgxwQueryPerfCoreCount(VOID);
 BOOLEAN AgxwG17RenderHoldsFence(PAGXW_ADAPTER Adapter, UINT Fence);
 /* DxgkDdiResetFromTimeout / RestartFromTimeout: no G17 recovery. */
 NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart);
+/* DxgkDdiResetEngine (G3.3): per-engine Node 0 recovery/containment before TDR escalation. */
+NTSTATUS AgxwG17RenderResetEngine(PAGXW_ADAPTER Adapter, UINT NodeOrdinal,
+                                  UINT *LastAbortedFenceId);
+/* DxgkDdiSetPowerComponentFState (G6.4, <= DISPATCH_LEVEL, lock-free): engine F-state hook. */
+VOID AgxwG17RenderOnEngineFState(PAGXW_ADAPTER Adapter, UINT FState);
 /* Dynamic UMA shadow slabs (DeviceLock held, PASSIVE): 16 KiB contiguous cached
  * slabs backed by Windows RAM, refcounted by 4x4K source PFNs for cross-process
  * shared aliasing, and reclaimed via MmFreeContiguousMemorySpecifyCache strictly
@@ -6844,6 +6860,9 @@ VOID AgxwDestroyPagingState(_Inout_ PAGXW_ADAPTER Adapter);
 /* Live SystemContext registry maintenance.  Both must be called with
  * DeviceLock held (Create/DestroyContext hold it via AgxwContextLock, which is
  * the same push lock BuildPagingBuffer takes via AgxwPagingLock). */
+VOID AgxwPagingLock(PAGXW_ADAPTER Adapter);
+VOID AgxwPagingUnlock(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwPagingAdapterReady(const PAGXW_ADAPTER Adapter);
 VOID AgxwPagingRegisterSystemContextLocked(
     _Inout_ PAGXW_ADAPTER Adapter, _In_ PVOID Context,
     _In_ BOOLEAN IsCompanion);
@@ -7669,6 +7688,10 @@ NTSTATUS AgxwVideoNodeSubmitLegacy(
 NTSTATUS AgxwVideoNodePreempt(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ CONST DXGKARG_PREEMPTCOMMAND *Preempt);
+NTSTATUS AgxwVideoNodeResetEngine(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    UINT NodeOrdinal,
+    _Out_ UINT *LastAbortedFenceId);
 UINT AgxwVideoNodeQueryCurrentFence(
     _Inout_ PAGXW_ADAPTER Adapter,
     UINT NodeOrdinal);

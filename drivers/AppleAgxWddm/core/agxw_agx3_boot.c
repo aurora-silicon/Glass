@@ -3295,9 +3295,14 @@ int agxw_g17_boot_set_pstate_cap(struct agxw_g17_boot *b, uint32_t cap_x100,
 
     if (b == NULL)
         return AGXW_G17_BOOT_ERR_STATE;
-    if (b->config.is_g15c != 0u || b->config.is_g14_v27_2 != 0u ||
-        b->config.is_g18g != 0u || b->config.is_g16x != 0u)
-        return AGXW_G17_BOOT_OK;
+    if (b->config.is_g15c != 0u)
+        return agxw_g15_boot_set_pstate_cap(b, cap_x100, power_cap_mw);
+    if (b->config.is_g14_v27_2 != 0u)
+        return agxw_g14_v27_2_boot_set_pstate_cap(b, cap_x100, power_cap_mw);
+    if (b->config.is_g16x != 0u)
+        return agxw_g16x_boot_set_pstate_cap(b, cap_x100, power_cap_mw);
+    if (b->config.is_g18g != 0u)
+        return agxw_g18_boot_set_pstate_cap(b, cap_x100, power_cap_mw);
     if (!b->running || b->faulted || b->powered_off)
         return AGXW_G17_BOOT_ERR_STATE;
     rc = (uint8_t *)b->graph.buffers[AGXW_G17_REGION_C].cpu;
