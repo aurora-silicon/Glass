@@ -687,7 +687,7 @@ try {
     }
 
     $ispCount = @($verifiedFiles | Where-Object { $_.RelativePath -like 'apple/isp_*.dat' }).Count
-    $alsPresent = $verifiedByName.ContainsKey('apple/aop-als-cal.bin') -or $verifiedByName.ContainsKey('apple/j700-aop-als-cal.bin') -or $verifiedByName.ContainsKey('apple/j804-aop-als-cal.bin')
+    $alsPresent = $verifiedByName.ContainsKey('apple/aop-als-cal.bin') -or (@($verifiedFiles | Where-Object { $_.RelativePath -like 'apple/*-aop-als-cal.bin' }).Count -gt 0)
     $centauriList = @($verifiedFiles | Where-Object { $_.RelativePath -like 'apple/centauri/*-ftab.bin' })
     $brcmCount = @($verifiedFiles | Where-Object { $_.RelativePath -like 'brcm/*' }).Count
     $mtpCount = @($verifiedFiles | Where-Object { $_.RelativePath -like 'apple/tpmtfw-*.bin' }).Count

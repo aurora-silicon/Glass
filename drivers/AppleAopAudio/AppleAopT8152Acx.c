@@ -759,7 +759,22 @@ static VOID T8152EvtStreamCleanup(WDFOBJECT Object)
     WdfSpinLockRelease(ctx->State->DmaLock);
 
     AppleAopT8152StreamStop(ctx->State, ctx->Kind);
-    T8152FreePackets(ctx);
+    /*
+     * Do NOT free RT packets/MDLs in EvtCleanupCallback: WDF runs client
+     * cleanup before ACX's AfxRtStream::Deinitialize -> UnmapMdls ->
+     * MmUnmapLockedPages.  ACX invokes T8152EvtStreamFreeRtPackets after
+     * unmapping the MDL from audiodg.exe.
+     */
+}
+
+static VOID T8152EvtStreamDestroy(WDFOBJECT Object)
+{
+    PT8152_STREAM_CTX ctx = T8152GetStreamCtx((ACXSTREAM)Object);
+
+    if (ctx != NULL && (ctx->Packets != NULL || ctx->PacketMdl != NULL) &&
+        KeGetCurrentIrql() <= APC_LEVEL) {
+        T8152FreePackets(ctx);
+    }
 }
 
 static NTSTATUS T8152EvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit,
@@ -867,6 +882,7 @@ static NTSTATUS T8152EvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, T8152_STREAM_CTX);
     attrs.EvtCleanupCallback = T8152EvtStreamCleanup;
+    attrs.EvtDestroyCallback = T8152EvtStreamDestroy;
     attrs.ExecutionLevel = WdfExecutionLevelPassive;
     status = AcxRtStreamCreate(Device, Circuit, &attrs, &StreamInit, &stream);
     if (!NT_SUCCESS(status)) {

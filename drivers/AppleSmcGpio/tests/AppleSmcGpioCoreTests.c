@@ -389,6 +389,218 @@ static void test_charge_limit_mapping(void)
           "CHLS 100 -> no limit");
 }
 
+/*
+ * Portable _CRS MMIO window classification (ASCWrap-v4 2-window vs ASCWrap-v8
+ * 3-window).
+ *
+ * Failure modes enumerated before implementation:
+ *  - NULL window array or NULL output struct;
+ *  - window count other than 2 or 3 (0, 1, 4);
+ *  - zero physical base on any window (ASC, SRAM, or Mailbox);
+ *  - undersized ASC (< 0xC000), SRAM (< 0x1000), or Mailbox (< 0x1000);
+ *  - uint64 base + length overflow on any window;
+ *  - pairwise overlapping windows (partial, contained, or identical);
+ *  - 2-window T8152 tuple missing its separate post-office mailbox window
+ *    (must fail closed so T8152 never touches +0x8000);
+ *  - 3-window ASCWrap-v8 at non-T8152 physical addresses (future M6+/T605x
+ *    boards must be detected by shape, not pinned to T8152 constants).
+ */
+static void test_mmio_window_classification(void)
+{
+    struct ntasi_smc_mmio_layout layout;
+
+    /* Valid 2-window legacy ASCWrap-v4 (e.g. J414s / J516c / J813). */
+    {
+        const struct ntasi_smc_mmio_window v4[2] = {
+            { UINT64_C(0x290400000), 0x10000u },
+            { UINT64_C(0x290500000), 0x100000u },
+        };
+
+        check(ntasi_smc_classify_mmio_windows(v4, 2u, &layout) ==
+                  NTASI_SMC_MMIO_OK,
+              "legacy 2-window ASCWrap-v4 accepted");
+        check(layout.variant == NTASI_SMC_MMIO_VARIANT_ASCWRAP_V4 &&
+                  !layout.postoffice && layout.mailbox_window_index == 0u &&
+                  layout.mailbox_offset == NTASI_SMC_MAILBOX_OFFSET,
+              "v4 selects ASC window +0x8000 mailbox");
+    }
+
+    /* Valid 3-window T8152 (J804/J873) ASCWrap-v8. */
+    {
+        const struct ntasi_smc_mmio_window t8152[3] = {
+            { NTASI_SMC_T8152_ASC_BASE, NTASI_SMC_T8152_ASC_LENGTH },
+            { NTASI_SMC_T8152_SRAM_BASE, NTASI_SMC_T8152_SRAM_LENGTH },
+            { NTASI_SMC_T8152_MBOX_BASE, NTASI_SMC_T8152_MBOX_LENGTH },
+        };
+
+        check(ntasi_smc_classify_mmio_windows(t8152, 3u, &layout) ==
+                  NTASI_SMC_MMIO_OK,
+              "T8152 3-window ASCWrap-v8 accepted");
+        check(layout.variant == NTASI_SMC_MMIO_VARIANT_ASCWRAP_V8 &&
+                  layout.postoffice && layout.mailbox_window_index == 2u &&
+                  layout.mailbox_offset == NTASI_SMC_POSTOFFICE_OFFSET,
+              "T8152 v8 selects window[2] +0x80 post-office mailbox");
+    }
+
+    /* Valid 3-window ASCWrap-v8 at DIFFERENT PAs (future M6+/T605x board). */
+    {
+        const struct ntasi_smc_mmio_window future_v8[3] = {
+            { UINT64_C(0x410600000), 0x74000u },
+            { UINT64_C(0x411E00000), 0x120000u },
+            { UINT64_C(0x410710000), 0x4000u },
+        };
+
+        check(ntasi_smc_classify_mmio_windows(future_v8, 3u, &layout) ==
+                  NTASI_SMC_MMIO_OK,
+              "generic 3-window ASCWrap-v8 accepted by shape");
+        check(layout.variant == NTASI_SMC_MMIO_VARIANT_ASCWRAP_V8 &&
+                  layout.postoffice && layout.mailbox_window_index == 2u &&
+                  layout.mailbox_offset == NTASI_SMC_POSTOFFICE_OFFSET,
+              "generic v8 selects window[2] +0x80 post-office mailbox");
+    }
+
+    /* Fail-closed: 2-window T8152 missing its separate mailbox window. */
+    {
+        const struct ntasi_smc_mmio_window t8152_two[2] = {
+            { NTASI_SMC_T8152_ASC_BASE, NTASI_SMC_T8152_ASC_LENGTH },
+            { NTASI_SMC_T8152_SRAM_BASE, NTASI_SMC_T8152_SRAM_LENGTH },
+        };
+
+        check(ntasi_smc_classify_mmio_windows(t8152_two, 2u, &layout) ==
+                  NTASI_SMC_MMIO_ERR_MISSING_POSTOFFICE,
+              "2-window T8152 without mailbox fails closed");
+    }
+
+    /* Argument & count guards. */
+    {
+        const struct ntasi_smc_mmio_window w[4] = {
+            { UINT64_C(0x290400000), 0x10000u },
+            { UINT64_C(0x290500000), 0x10000u },
+            { UINT64_C(0x290600000), 0x4000u },
+            { UINT64_C(0x290700000), 0x4000u },
+        };
+
+        check(ntasi_smc_classify_mmio_windows(NULL, 2u, &layout) ==
+                  NTASI_SMC_MMIO_ERR_ARGUMENT,
+              "NULL windows rejected");
+        check(ntasi_smc_classify_mmio_windows(w, 2u, NULL) ==
+                  NTASI_SMC_MMIO_ERR_ARGUMENT,
+              "NULL out rejected");
+        check(ntasi_smc_classify_mmio_windows(w, 0u, &layout) ==
+                  NTASI_SMC_MMIO_ERR_COUNT,
+              "0 windows rejected");
+        check(ntasi_smc_classify_mmio_windows(w, 1u, &layout) ==
+                  NTASI_SMC_MMIO_ERR_COUNT,
+              "1 window rejected");
+        check(ntasi_smc_classify_mmio_windows(w, 4u, &layout) ==
+                  NTASI_SMC_MMIO_ERR_COUNT,
+              "4 windows rejected");
+    }
+
+    /* Zero base rejected on every slot. */
+    {
+        const struct ntasi_smc_mmio_window z0[2] = {
+            { 0u, 0x10000u },
+            { UINT64_C(0x290500000), 0x10000u },
+        };
+        const struct ntasi_smc_mmio_window z1[2] = {
+            { UINT64_C(0x290400000), 0x10000u },
+            { 0u, 0x10000u },
+        };
+        const struct ntasi_smc_mmio_window z2[3] = {
+            { UINT64_C(0x410600000), 0x74000u },
+            { UINT64_C(0x411E00000), 0x120000u },
+            { 0u, 0x4000u },
+        };
+
+        check(ntasi_smc_classify_mmio_windows(z0, 2u, &layout) ==
+                  NTASI_SMC_MMIO_ERR_BASE_ZERO,
+              "zero ASC base rejected");
+        check(ntasi_smc_classify_mmio_windows(z1, 2u, &layout) ==
+                  NTASI_SMC_MMIO_ERR_BASE_ZERO,
+              "zero SRAM base rejected");
+        check(ntasi_smc_classify_mmio_windows(z2, 3u, &layout) ==
+                  NTASI_SMC_MMIO_ERR_BASE_ZERO,
+              "zero mailbox base rejected");
+    }
+
+    /* Undersized windows rejected. */
+    {
+        const struct ntasi_smc_mmio_window short_asc[2] = {
+            { UINT64_C(0x290400000), NTASI_SMC_ASC_WINDOW_MIN - 1u },
+            { UINT64_C(0x290500000), 0x10000u },
+        };
+        const struct ntasi_smc_mmio_window short_sram[2] = {
+            { UINT64_C(0x290400000), 0x10000u },
+            { UINT64_C(0x290500000), NTASI_SMC_SRAM_WINDOW_MIN - 1u },
+        };
+        const struct ntasi_smc_mmio_window short_mbox[3] = {
+            { UINT64_C(0x410600000), 0x74000u },
+            { UINT64_C(0x411E00000), 0x120000u },
+            { UINT64_C(0x410710000), NTASI_SMC_POSTOFFICE_WINDOW_MIN - 1u },
+        };
+
+        check(ntasi_smc_classify_mmio_windows(short_asc, 2u, &layout) ==
+                  NTASI_SMC_MMIO_ERR_SIZE,
+              "undersized ASC rejected");
+        check(ntasi_smc_classify_mmio_windows(short_sram, 2u, &layout) ==
+                  NTASI_SMC_MMIO_ERR_SIZE,
+              "undersized SRAM rejected");
+        check(ntasi_smc_classify_mmio_windows(short_mbox, 3u, &layout) ==
+                  NTASI_SMC_MMIO_ERR_SIZE,
+              "undersized mailbox rejected");
+    }
+
+    /* uint64 overflow rejected. */
+    {
+        const struct ntasi_smc_mmio_window wrap[3] = {
+            { UINT64_C(0x410600000), 0x74000u },
+            { UINT64_C(0x411E00000), 0x120000u },
+            { UINT64_MAX - 0x1000u, 0x4000u },
+        };
+
+        check(ntasi_smc_classify_mmio_windows(wrap, 3u, &layout) ==
+                  NTASI_SMC_MMIO_ERR_OVERFLOW,
+              "uint64 wrap on window rejected");
+    }
+
+    /* Pairwise overlap rejected (all 3 pairs + adjacent boundary accepted). */
+    {
+        const struct ntasi_smc_mmio_window ov01[2] = {
+            { UINT64_C(0x290400000), 0x20000u },
+            { UINT64_C(0x290410000), 0x10000u },
+        };
+        const struct ntasi_smc_mmio_window ov02[3] = {
+            { UINT64_C(0x410600000), 0x74000u },
+            { UINT64_C(0x411E00000), 0x120000u },
+            { UINT64_C(0x410670000), 0x4000u },
+        };
+        const struct ntasi_smc_mmio_window ov12[3] = {
+            { UINT64_C(0x410600000), 0x74000u },
+            { UINT64_C(0x411E00000), 0x120000u },
+            { UINT64_C(0x411F1F000), 0x4000u },
+        };
+        const struct ntasi_smc_mmio_window adjacent[3] = {
+            { UINT64_C(0x410600000), 0x10000u },
+            { UINT64_C(0x410610000), 0x10000u },
+            { UINT64_C(0x410620000), 0x4000u },
+        };
+
+        check(ntasi_smc_classify_mmio_windows(ov01, 2u, &layout) ==
+                  NTASI_SMC_MMIO_ERR_OVERLAP,
+              "ASC/SRAM overlap rejected");
+        check(ntasi_smc_classify_mmio_windows(ov02, 3u, &layout) ==
+                  NTASI_SMC_MMIO_ERR_OVERLAP,
+              "ASC/Mailbox overlap rejected");
+        check(ntasi_smc_classify_mmio_windows(ov12, 3u, &layout) ==
+                  NTASI_SMC_MMIO_ERR_OVERLAP,
+              "SRAM/Mailbox overlap rejected");
+        check(ntasi_smc_classify_mmio_windows(adjacent, 3u, &layout) ==
+                  NTASI_SMC_MMIO_OK && layout.postoffice,
+              "touching-but-disjoint 3 windows accepted");
+    }
+}
+
 int main(void)
 {
     test_key_map();
@@ -400,6 +612,7 @@ int main(void)
     test_mask_planning();
     test_diag_preprocess_ownership();
     test_charge_limit_mapping();
+    test_mmio_window_classification();
     printf("AppleSmcGpioCore: pin/key policy contract passed\n");
     return 0;
 }

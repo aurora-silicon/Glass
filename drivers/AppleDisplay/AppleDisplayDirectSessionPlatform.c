@@ -359,24 +359,39 @@ static VOID J813sIrqWakeDpcRoutine(
 
 static PUCHAR J813sMap(uint64_t Physical, SIZE_T Length, BOOLEAN Writable);
 
-NTSTATUS AppleDisplayDirectIrqPrepareEx(
-    _In_ const struct asi_dcp_board_config *Board,
+static uint64_t J813sPostOfficeMboxPhys;
+static SIZE_T J813sPostOfficeMboxLen;
+
+VOID AppleDisplayDirectSetPostOfficeMailbox(_In_ uint64_t Phys,
+                                            _In_ uint32_t Length)
+{
+    if (Phys != 0u && Length >= 0x80u && Length <= 0x4000u &&
+        ((Phys | (uint64_t)Length) & 0x7fu) == 0u &&
+        Phys <= UINT64_MAX - (uint64_t)Length) {
+        J813sPostOfficeMboxPhys = Phys;
+        J813sPostOfficeMboxLen = (SIZE_T)Length;
+    } else {
+        J813sPostOfficeMboxPhys = 0u;
+        J813sPostOfficeMboxLen = 0u;
+    }
+    KeMemoryBarrier();
+}
+
+NTSTATUS AppleDisplayDirectIrqPreparePhys(
+    _In_ uint64_t MailboxPhys,
+    _In_ SIZE_T MailboxLen,
+    _In_ BOOLEAN PostOffice,
     _In_opt_ APPLE_DISPLAY_DIRECT_SYNC_EXEC SyncExec,
     _In_opt_ PVOID SyncContext)
 {
-    uint64_t MailboxPhys;
-    SIZE_T MailboxLen;
-
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL || Board == NULL)
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || MailboxPhys == 0u ||
+        MailboxLen == 0u || MailboxPhys > UINT64_MAX - (uint64_t)MailboxLen)
         return STATUS_INVALID_DEVICE_STATE;
-    if (Board->asc_v8_postoffice != 0u) {
-        MailboxPhys = Board->postoffice_mbox_pa;
-        MailboxLen = Board->postoffice_mbox_length != 0u
-                         ? (SIZE_T)Board->postoffice_mbox_length
-                         : 0x80u;
-    } else {
-        MailboxPhys = Board->windows[ASI_DIRECT_DISP_3].start + Board->mailbox_offset;
-        MailboxLen = J813S_PAGE;
+    if (PostOffice && J813sPostOfficeMboxPhys == 0u &&
+        MailboxLen >= 0x80u && MailboxLen <= 0x4000u &&
+        ((MailboxPhys | (uint64_t)MailboxLen) & 0x7fu) == 0u) {
+        J813sPostOfficeMboxPhys = MailboxPhys;
+        J813sPostOfficeMboxLen = MailboxLen;
     }
     if (J813sIrq.Mailbox == NULL) {
         J813sIrq.Mailbox = J813sMap(MailboxPhys, MailboxLen, TRUE);
@@ -384,7 +399,7 @@ NTSTATUS AppleDisplayDirectIrqPrepareEx(
             return STATUS_INSUFFICIENT_RESOURCES;
         J813sIrq.MailboxLength = MailboxLen;
     }
-    J813sIrq.PostOffice = (Board->asc_v8_postoffice != 0u);
+    J813sIrq.PostOffice = PostOffice;
     if (!J813sIrq.WakeDpcInitialized) {
         KeInitializeDpc(&J813sIrq.WakeDpc, J813sIrqWakeDpcRoutine, NULL);
         KeSetImportanceDpc(&J813sIrq.WakeDpc, HighImportance);
@@ -402,6 +417,30 @@ NTSTATUS AppleDisplayDirectIrqPrepareEx(
     (VOID)InterlockedExchange(&J813sIrq.Armed, 1);
     KeMemoryBarrier();
     return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleDisplayDirectIrqPrepareEx(
+    _In_ const struct asi_dcp_board_config *Board,
+    _In_opt_ APPLE_DISPLAY_DIRECT_SYNC_EXEC SyncExec,
+    _In_opt_ PVOID SyncContext)
+{
+    uint64_t MailboxPhys;
+    SIZE_T MailboxLen;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || Board == NULL)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (Board->asc_v8_postoffice != 0u) {
+        if (J813sPostOfficeMboxPhys == 0u || J813sPostOfficeMboxLen == 0u)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        MailboxPhys = J813sPostOfficeMboxPhys;
+        MailboxLen = J813sPostOfficeMboxLen;
+    } else {
+        MailboxPhys = Board->windows[ASI_DIRECT_DISP_3].start + Board->mailbox_offset;
+        MailboxLen = J813S_PAGE;
+    }
+    return AppleDisplayDirectIrqPreparePhys(
+        MailboxPhys, MailboxLen, Board->asc_v8_postoffice != 0u, SyncExec,
+        SyncContext);
 }
 
 NTSTATUS AppleDisplayDirectIrqPrepare(
@@ -3166,11 +3205,14 @@ static PDIRECT_SESSION_RUN J813sOpen(PDEVICE_OBJECT Pdo,
             Board->windows[ASI_DIRECT_DISP_3].start + Board->asc_offset,
             J813S_PAGE, C->S2rEnabled);
         if (Board->asc_v8_postoffice != 0u) {
-            C->MailboxLength = Board->postoffice_mbox_length != 0u
-                                   ? (SIZE_T)Board->postoffice_mbox_length
-                                   : 0x80u;
-            C->Mailbox = J813sMap(Board->postoffice_mbox_pa, C->MailboxLength,
-                                  TRUE);
+            if (J813sPostOfficeMboxPhys != 0u && J813sPostOfficeMboxLen != 0u) {
+                C->MailboxLength = J813sPostOfficeMboxLen;
+                C->Mailbox = J813sMap(J813sPostOfficeMboxPhys, C->MailboxLength,
+                                      TRUE);
+            } else {
+                C->MailboxLength = 0u;
+                C->Mailbox = NULL;
+            }
         } else {
             C->MailboxLength = J813S_PAGE;
             C->Mailbox = J813sMap(

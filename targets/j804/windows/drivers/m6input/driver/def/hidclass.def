@@ -1,8 +1,0 @@
-; SPDX-License-Identifier: MIT
-; Import library definition for m6input.sys: hidclass.sys exports
-; HidRegisterMinidriver (checked against the ARM64 26100.4349 hidclass.sys
-; export table: DllInitialize, DllUnload, HidNotifyPresence,
-; HidRegisterMinidriver).
-LIBRARY hidclass.sys
-EXPORTS
-    HidRegisterMinidriver

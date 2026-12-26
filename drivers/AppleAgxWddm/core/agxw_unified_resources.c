@@ -439,23 +439,10 @@ int agxw_j804_unified_resources(const struct agxw_unified_resource *memory,
     void *context, struct agxw_unified_inventory *out,
     struct agxw_j804_extra_resources *extra_out)
 {
-    const uint64_t bases[3] = {
-        AGXW_G18_SGX_BASE, AGXW_G18_GFX_WRAPPER_BASE, AGXW_G18_GFX1_WRAPPER_BASE};
-    const uint64_t sizes[3] = {
-        AGXW_G18_SGX_SIZE, AGXW_G18_WRAPPER_SIZE, AGXW_G18_WRAPPER_SIZE};
     const uint64_t minimum[4] = {
         AGXW_G17_HANDOFF_MIN, AGXW_G17_TTBS_MIN, AGXW_G17_PAGETABLES_MIN, 0x4000u};
-    const uint64_t extra_bases[AGXW_J804_EXTRA_RESOURCES] = {
-        AGXW_G18_MBOX_GFX_BASE, AGXW_G18_MBOX_GFX1_BASE,
-        AGXW_G18_PSD_SGX_BASE,  AGXW_G18_PSD_GFX_BASE,
-        AGXW_G18_PSD_GFX1_BASE, ASI_J804_POSTOFFICE_MBOX_BASE};
-    const uint64_t extra_sizes[AGXW_J804_EXTRA_RESOURCES] = {
-        AGXW_G18_MBOX_SIZE, AGXW_G18_MBOX_SIZE,
-        AGXW_G18_PSD_SIZE,  AGXW_G18_PSD_SIZE,
-        AGXW_G18_PSD_SIZE,  ASI_J804_POSTOFFICE_MBOX_LENGTH};
     struct agxw_unified_inventory result;
     struct agxw_j804_extra_resources extra;
-    struct asi_direct_range display[ASI_DIRECT_RESOURCE_COUNT];
 
     if (out == NULL) return -1;
     memset(out, 0, sizeof(*out));
@@ -468,7 +455,8 @@ int agxw_j804_unified_resources(const struct agxw_unified_resource *memory,
     memset(&extra, 0, sizeof(extra));
     for (size_t i = 0; i < count; i++) {
         uint32_t flags = (i >= 3u && i < 9u) ? AGXW_UNIFIED_MEMORY_CACHEABLE : 0u;
-        if (memory[i].length == 0u || memory[i].start > UINT64_MAX - memory[i].length ||
+        if (memory[i].start == 0u || memory[i].length == 0u ||
+            memory[i].start > UINT64_MAX - memory[i].length ||
             memory[i].flags != flags)
             return -2;
         if (i < AGXW_UNIFIED_RESOURCES &&
@@ -478,9 +466,12 @@ int agxw_j804_unified_resources(const struct agxw_unified_resource *memory,
             if (memory[i].start < memory[j].start + memory[j].length &&
                 memory[j].start < memory[i].start + memory[i].length)
                 return -2;
-        if (i < 3u && (memory[i].start != bases[i] || memory[i].length != sizes[i]))
-            return -2;
-        if (i >= 3u && i < 9u) {
+        if (i < 3u) {
+            uint64_t min_len = (i == 0u) ? UINT64_C(0x1000000) : UINT64_C(0x4000);
+            if (memory[i].length < min_len || memory[i].length > (64u << 20) ||
+                overlap(context, memory[i].start, memory[i].length) != 0)
+                return -2;
+        } else if (i < 9u) {
             size_t r = i - 3u;
             if (memory[i].start < UINT64_C(0x10000000000) ||
                 memory[i].start >= (UINT64_C(1) << 42) ||
@@ -496,25 +487,30 @@ int agxw_j804_unified_resources(const struct agxw_unified_resource *memory,
                 if (memory[i].length < 0x4000u || memory[i].length > 0x400000u)
                     return -3;
             }
+        } else if (i < AGXW_UNIFIED_RESOURCES) {
+            if (memory[i].length > (64u << 20) ||
+                overlap(context, memory[i].start, memory[i].length) != 0)
+                return -4;
+        } else {
+            size_t e = i - AGXW_UNIFIED_RESOURCES;
+            /* Subpage MMIO slots:
+             *   [0]=mbox_gfx, [1]=mbox_gfx1, [5]=mbox_dcp: 128 B aligned, [0x80, 0x4000]
+             *   [2]=psd_sgx,  [3]=psd_gfx,   [4]=psd_gfx1: 256 B aligned, [0x100, 0x4000] */
+            uint64_t min_len = (e >= 2u && e <= 4u) ? UINT64_C(0x100) : UINT64_C(0x80);
+            uint64_t align_mask = min_len - 1u;
+            if (((memory[i].start | memory[i].length) & align_mask) != 0u ||
+                memory[i].length < min_len || memory[i].length > UINT64_C(0x4000) ||
+                overlap(context, memory[i].start, memory[i].length) != 0)
+                return -2;
+            extra.windows[e] = memory[i];
         }
         if (i < AGXW_UNIFIED_GPU_RESOURCES) {
             result.gpu[i] = memory[i];
         } else if (i < AGXW_UNIFIED_RESOURCES) {
-            display[i - AGXW_UNIFIED_GPU_RESOURCES].start = memory[i].start;
-            display[i - AGXW_UNIFIED_GPU_RESOURCES].length = memory[i].length;
-        } else {
-            size_t e = i - AGXW_UNIFIED_RESOURCES;
-            if (memory[i].start != extra_bases[e] || memory[i].length != extra_sizes[e])
-                return -2;
-            extra.windows[e] = memory[i];
+            result.display[i - AGXW_UNIFIED_GPU_RESOURCES].start = memory[i].start;
+            result.display[i - AGXW_UNIFIED_GPU_RESOURCES].length = memory[i].length;
         }
     }
-    if (asi_direct_resources_validate_ex(&asi_dcp_board_j804, display,
-                                       ASI_DIRECT_RESOURCE_COUNT, 0,
-                                       result.display) != ASI_DIRECT_OK)
-        return -4;
-    if (memcmp(display, result.display, sizeof(display)) != 0)
-        return -4;
     *out = result;
     if (extra_out != NULL) *extra_out = extra;
     return 0;

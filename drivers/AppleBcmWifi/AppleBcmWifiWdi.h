@@ -269,6 +269,7 @@ typedef struct _APPLE_BCM_WIFI_WDI_STATE {
      */
     uint8_t ConnectMfpFromRsne;
     uint32_t ConnectAuthAlgo; /* WDI_AUTH_ALGORITHM negotiated for connect */
+    uint32_t ConnectMulticastCipher; /* WDI_CIPHER_ALGORITHM negotiated for GTK */
     uint8_t ConnectBssMfpCapable;
     uint8_t ConnectPairwiseKeyInstalled;
     uint8_t ConnectHasPmkid;

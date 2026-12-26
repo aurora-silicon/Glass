@@ -579,8 +579,20 @@ static VOID AppleMcaEvtStreamCleanup(WDFOBJECT Object)
         ctx->Adapter->AcxStreamRunning = FALSE;
     }
     WdfSpinLockRelease(ctx->Adapter->CaptureLock);
+    /*
+     * Do NOT free RT packets/MDLs in EvtCleanupCallback: WDF runs client
+     * cleanup before ACX's AfxRtStream::Deinitialize -> UnmapMdls ->
+     * MmUnmapLockedPages.  ACX invokes AppleMcaEvtStreamFreeRtPackets after
+     * unmapping, and AppleMcaEvtStreamDestroy covers any post-cleanup fallback.
+     */
+}
 
-    AppleMcaFreePacketArray(ctx);
+static VOID AppleMcaEvtStreamDestroy(WDFOBJECT Object)
+{
+    PNTASI_MCA_STREAM_CONTEXT ctx = AppleMcaGetStreamContext((ACXSTREAM)Object);
+
+    if (ctx != NULL)
+        AppleMcaFreePacketArray(ctx);
 }
 
 static NTSTATUS AppleMcaEvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit,
@@ -645,6 +657,7 @@ static NTSTATUS AppleMcaEvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circ
      * pool.  Registering the callback is not optional bookkeeping.
      */
     attributes.EvtCleanupCallback = AppleMcaEvtStreamCleanup;
+    attributes.EvtDestroyCallback = AppleMcaEvtStreamDestroy;
     status = AcxRtStreamCreate(Device, Circuit, &attributes, &StreamInit, &stream);
     if (!NT_SUCCESS(status))
         return status;

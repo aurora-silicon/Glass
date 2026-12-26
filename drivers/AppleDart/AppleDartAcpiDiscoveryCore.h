@@ -143,6 +143,9 @@ enum ntasi_dart_acpi_status {
     NTASI_DART_ACPI_ERR_RESERVATION_OVERLAPS_DART = -137,
     NTASI_DART_ACPI_ERR_CRS_BASE_MISMATCH = -138,
     NTASI_DART_ACPI_ERR_CRS_LENGTH_MISMATCH = -139,
+    NTASI_DART_ACPI_ERR_DART_BASE_ALIGN = -140,
+    NTASI_DART_ACPI_ERR_DART_BASE_TRUNCATED = -141,
+    NTASI_DART_ACPI_ERR_DART_BASE_OVERFLOW = -142,
 };
 
 /* Human-readable, log-ready reason for every status above. */
@@ -216,16 +219,17 @@ struct ntasi_dart_acpi_plan {
 };
 
 /*
- * Validate a composed plan against the J414s platform contract before a
- * single byte of it is handed to MmMapIoSpaceEx.
+ * Validate a composed plan against the platform contract before a single byte
+ * of it is handed to MmMapIoSpaceEx.
  *
- * The DART aperture is checked against the caller's source-pinned silicon
- * constant (it is a fixed location on every J414s, so exact equality is
- * legitimate and catches a truncated DRTB). The reservation is NOT checked
- * against any constant -- that is the whole point of the discovery ABI -- only
- * against invariants that hold for every valid boot: nonzero, exactly
- * 0x10000 bytes, 16-KiB aligned, above the 4-GiB truncation floor, no
- * arithmetic overflow, and disjoint from the register aperture.
+ * When `expected_dart_base` is non-zero, the DART aperture is checked for exact
+ * equality against that silicon constant. When `expected_dart_base == 0`
+ * (wildcard mode for cross-Mac unification), the DART aperture is validated
+ * against invariants that hold on every Apple Silicon SoC: non-zero, 16-KiB
+ * aligned, above the 4-GiB truncation floor, exact `expected_dart_length`, and
+ * no 64-bit arithmetic overflow. The reservation is always validated against
+ * those same invariants plus exact `expected_reservation_size` and disjointness
+ * from the register aperture.
  */
 int ntasi_dart_acpi_plan_validate(const struct ntasi_dart_acpi_plan *plan,
                                   uint64_t expected_dart_base,
