@@ -5039,9 +5039,6 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
              ActionType == PowerActionShutdownOff ||
              ActionType == PowerActionSleep);
         if (DevicePowerState != PowerDeviceD0) {
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
-            AgxwDisplaySetPeriodicNotificationsPaused(adapter, TRUE);
-#endif
             if (AgxwUsesAgx3Backend(adapter) && !isHardShutdown) {
                 NTSTATUS suspendStatus =
                     AgxwG17RenderSuspend(adapter, shouldPowerOffGpu);
@@ -5068,21 +5065,10 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
             if (AgxwUsesAgx3Backend(adapter)) {
                 (VOID)AgxwG17RenderResume(adapter);
             }
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
-            if (adapter->DisplayStarted &&
-                AppleDisplayLibraryIsPanelPowered(&adapter->Display)) {
-                AgxwDisplaySetPeriodicNotificationsPaused(adapter, FALSE);
-            }
-#endif
         }
     }
     if (adapter != NULL && adapter->DisplayStarted) {
         if (DeviceUid == APPLE_DISPLAY_CHILD_UID) {
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
-            if (DevicePowerState != PowerDeviceD0) {
-                AgxwDisplaySetPeriodicNotificationsPaused(adapter, TRUE);
-            }
-#endif
             if (AgxwUsesAgx3Backend(adapter)) {
                 AgxwG17RenderSetDisplayOff(
                     adapter, DevicePowerState != PowerDeviceD0);
@@ -5122,11 +5108,6 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
             if (!NT_SUCCESS(transitionEndStatus)) {
                 return transitionEndStatus;
             }
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
-            if (panelPowered) {
-                AgxwDisplaySetPeriodicNotificationsPaused(adapter, FALSE);
-            }
-#endif
         }
     }
     return STATUS_SUCCESS;
@@ -5671,8 +5652,11 @@ static NTSTATUS AgxwQueryEngineStatus(const PVOID hAdapter,
                      adapter->VideoNodes[pQueryEngineStatus->NodeOrdinal - 1u].Active;
     } else if (adapter != NULL && adapter->Started && !adapter->Stopping &&
         adapter->HardwarePrepared && adapter->FirmwareBooted &&
-        adapter->RtkitInitialized && adapter->AscCpuStarted &&
-        adapter->FirmwareState.recovery_required == 0u &&
+        (AgxwUsesAgx3Backend(adapter)
+             ? (!AgxwG17RenderIsPowerSuspended(adapter) &&
+                InterlockedCompareExchange(&adapter->AdapterWedged, 0, 0) == 0)
+             : (adapter->RtkitInitialized && adapter->AscCpuStarted &&
+                adapter->FirmwareState.recovery_required == 0u)) &&
         InterlockedCompareExchange(
             &adapter->PagingPoisoned, 0, 0) == 0 &&
         InterlockedCompareExchange(
@@ -5744,59 +5728,12 @@ _Use_decl_annotations_
 static NTSTATUS AgxwResetEngine(const PVOID hAdapter,
                                 DXGKARG_RESETENGINE *pResetEngine)
 {
-    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
-    NTSTATUS status;
-
-    if (adapter == NULL || pResetEngine == NULL)
-        return STATUS_INVALID_PARAMETER;
-    if (pResetEngine->NodeOrdinal >= AGXW_NODE_COUNT ||
-        pResetEngine->EngineOrdinal != 0u)
-        return STATUS_INVALID_PARAMETER;
-
-    pResetEngine->LastAbortedFenceId = 0u;
-    (VOID)InterlockedIncrement(&adapter->ResetEngineCount);
-
-    /* Auxiliary video/copy nodes (1..4): abort only that node's ring without
-     * perturbing Node 0 3D/compute or display scanout. */
-    if (AgxwNodeIsAuxiliary(pResetEngine->NodeOrdinal)) {
-        status = AgxwVideoNodeResetEngine(
-            adapter, pResetEngine->NodeOrdinal,
-            &pResetEngine->LastAbortedFenceId);
-        if (NT_SUCCESS(status))
-            (VOID)InterlockedIncrement(&adapter->ResetEngineSuccessCount);
-        return status;
-    }
-
-    /* Unified AGX3 Node 0: contain/recover the offending context in-place; if
-     * firmware is non-recoverable or does not settle, return an error so
-     * dxgkrnl cleanly escalates to full adapter TDR (AgxwResetFromTimeout). */
-    if (AgxwTdrUsesG17Handler(adapter)) {
-        status = AgxwG17RenderResetEngine(
-            adapter, pResetEngine->NodeOrdinal,
-            &pResetEngine->LastAbortedFenceId);
-        if (NT_SUCCESS(status))
-            (VOID)InterlockedIncrement(&adapter->ResetEngineSuccessCount);
-        return status;
-    }
-
-    /* Legacy G13/G14 Node 0: handle benign idle TDR or in-place firmware
-     * channel recovery + epoch restart; escalate to full adapter TDR on failure. */
-    if (AgxwTryBenignIdleTdr(adapter)) {
-        pResetEngine->LastAbortedFenceId =
-            (UINT)InterlockedCompareExchange(&adapter->LastCompletedFence, 0, 0);
-        (VOID)InterlockedIncrement(&adapter->ResetEngineSuccessCount);
-        return STATUS_SUCCESS;
-    }
-    status = AgxwTryInPlaceTdrRecovery(adapter);
-    if (NT_SUCCESS(status))
-        status = AgxwRestartInPlaceGpuEpoch(adapter);
-    if (NT_SUCCESS(status)) {
-        pResetEngine->LastAbortedFenceId =
-            (UINT)InterlockedCompareExchange(&adapter->LastCompletedFence, 0, 0);
-        (VOID)InterlockedIncrement(&adapter->ResetEngineSuccessCount);
-        return STATUS_SUCCESS;
-    }
-    return STATUS_DEVICE_HARDWARE_ERROR;
+    AGXW_UNUSED(hAdapter);
+    if (pResetEngine != NULL)
+        pResetEngine->LastAbortedFenceId = 0u;
+    /* SupportPerEngineTDR is FALSE: keep full-adapter TDR path until AGX3 has
+     * hardware preemption and lock-free per-engine teardown. */
+    return STATUS_NOT_IMPLEMENTED;
 }
 
 /* M4 (FULL-NO-PRODUCER-FAILURES.md): which TDR handler serves this adapter.

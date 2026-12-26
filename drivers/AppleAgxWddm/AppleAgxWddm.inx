@@ -3459,7 +3459,15 @@ Provider    = %ProviderString%
 ; clean replacing all-core IPI, unified G13-G18 GPU P-state thermal capping,
 ; 32-bit WoW64 Vulkan ICD manifest, and VRR telemetry + opt-in WDDM PoFx
 ; runtime PM.
-DriverVer   = 12/26/2026,0.1.982.0
+; 0.1.984.0: gate direct WB clean in AgxwPrimaryWritesAcquireLocked on
+; !AgxwSkipDirectFlush(Adapter) so hardware IO-coherent GPUs skip redundant
+; DC CVAC storms; restore single-interrupt VSync/MPO2 separation, truthful
+; VSync-only MPO caps (MaxQueuedMultiPlaneOverlayFlipVSync = 1,
+; SupportMultiPlaneOverlayImmediateFlip = FALSE, STATUS_NOT_SUPPORTED periodic
+; notifications), and Windows 7 FIFO scheduling (PreemptionAware = 0,
+; SupportPerEngineTDR = FALSE) with AGX3-aware AgxwQueryEngineStatus so heavy
+; 3D + DWM VSync workloads stay locked at 120 Hz.
+DriverVer   = 12/26/2026,0.1.984.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
