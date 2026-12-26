@@ -152,6 +152,39 @@ static inline void ntasi_smcbtn_edge_init(struct ntasi_smcbtn_edge *e)
 enum ntasi_smcbtn_action ntasi_smcbtn_edge_update(struct ntasi_smcbtn_edge *e,
                                                   bool down);
 
+/* -- the press that woke the SoC ------------------------------------------ */
+
+/*
+ * A press can end a SoC sleep (../../include/AppleSocSleepGate.h, 28).  Aura takes the SMC's
+ * notice of it and says afterwards that the button woke the SoC.  What can go wrong:
+ *  1. The key is up again before the first read of bHLD: nothing here ever sees the press.  So
+ *     the display comes on from Aura's word, not from an edge.
+ *  2. The key is still down then: its release reads as a short press, and Windows goes straight
+ *     back to sleep.  The rest of that press is swallowed until bHLD reads up once.
+ *  3. The press began before the sleep and is half known: the caller forgets it as it arms this.
+ *  4. The key is up already: nothing is left to swallow, and the next press is the user's own.
+ *  5. The SMC does not answer the first read: the swallowing waits for the first one it answers.
+ */
+struct ntasi_smcbtn_wake {
+    bool swallow;
+};
+
+/* Aura said that the button woke the SoC. */
+static inline void ntasi_smcbtn_wake_arm(struct ntasi_smcbtn_wake *w)
+{
+    w->swallow = true;
+}
+
+/* One bHLD read: what the press state machine may see of it. */
+static inline bool ntasi_smcbtn_wake_filter(struct ntasi_smcbtn_wake *w, bool down)
+{
+    if (!w->swallow)
+        return down;
+    if (!down)
+        w->swallow = false;
+    return false;
+}
+
 /* -- lid switch for Windows (GUID_DEVICE_LID) ----------------------------- */
 
 /*

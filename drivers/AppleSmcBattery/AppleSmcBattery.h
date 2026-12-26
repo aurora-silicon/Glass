@@ -89,6 +89,8 @@ typedef struct _APPLE_SMC_BATTERY_CONTEXT {
     ULONG PollCount;
     ULONG PublishCount;
     volatile LONG DisplayOff;
+    /* Under Lock: the wait after the last pass; the staleness limit follows it. */
+    ULONG PollIntervalMs;
     PVOID DisplayStateHandle;
 
     /*

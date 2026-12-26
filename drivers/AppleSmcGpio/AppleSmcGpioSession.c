@@ -40,6 +40,7 @@
 #define OSLOG_TYPE_SHIFT 56u
 #define OSLOG_TYPE_MASK (UINT64_C(0xff) << OSLOG_TYPE_SHIFT)
 #define OSLOG_BUFFER_REQUEST 1u
+#define OSLOG_LOG 2u
 #define OSLOG_SIZE_SHIFT 36u
 #define OSLOG_SIZE_MASK (UINT64_C(0xfffff) << OSLOG_SIZE_SHIFT)
 #define OSLOG_IOVA_MASK ((UINT64_C(1) << 36) - 1u)
@@ -162,9 +163,16 @@ static int handle_smc_message(struct ntasi_smc_session *session, uint64_t payloa
     }
 
     id = ntasi_smc_result_id(payload);
-    if (!session->outstanding[id])
+    if (!session->outstanding[id]) {
+        /* W2: the answer to a command that timed out; the SMC owes it no longer. */
+        if (session->timed_out_ids & (1u << id)) {
+            session->timed_out_ids &= (uint16_t)~(1u << id);
+            return NTASI_SMC_SESSION_OK;
+        }
         return NTASI_SMC_SESSION_ERR_PROTOCOL;
+    }
     session->outstanding[id] = false;
+    session->timed_out_ids &= (uint16_t)~(1u << id);
     session->completion[id] = payload;
     return NTASI_SMC_SESSION_OK;
 }
@@ -225,9 +233,17 @@ int ntasi_smc_session_service(struct ntasi_smc_session *session)
     case NTASI_RTKIT_EP_DEBUG:
         return NTASI_SMC_SESSION_OK;
     case NTASI_RTKIT_EP_OSLOG:
-        if (((message.payload & OSLOG_TYPE_MASK) >> OSLOG_TYPE_SHIFT) ==
-            OSLOG_BUFFER_REQUEST)
+        type = (uint8_t)((message.payload & OSLOG_TYPE_MASK) >> OSLOG_TYPE_SHIFT);
+        if (type == OSLOG_BUFFER_REQUEST)
             return handle_buffer_request(session, &message);
+        /*
+         * The count of the firmware's log writes. It holds the next one until
+         * this is echoed, and with one outstanding takes no AP power notice:
+         * the SoC could not sleep (Linux's apple_rtkit_oslog_rx).
+         */
+        if (type == OSLOG_LOG)
+            return send_message(session, (uint8_t)message.endpoint,
+                                message.payload);
         return NTASI_SMC_SESSION_OK;
     case TRACEKIT_ENDPOINT:
         return NTASI_SMC_SESSION_OK;
@@ -328,6 +344,7 @@ int ntasi_smc_session_boot(struct ntasi_smc_session *session)
     session->shmem_address = 0;
     session->msgid = 0;
     memset(session->outstanding, 0, sizeof(session->outstanding));
+    session->timed_out_ids = 0;
 
     ntasi_asc_cpu_start(session->asc);
 
@@ -484,12 +501,16 @@ static int smc_command(struct ntasi_smc_session *session, uint64_t message,
             break;
         status = ntasi_smc_session_service(session);
         if (status < 0) {
+            /* Sent, so it may still be answered (W2). */
+            if (session->outstanding[id])
+                session->timed_out_ids |= (uint16_t)(1u << id);
             session->outstanding[id] = false;
             return status;
         }
     }
     if (session->outstanding[id]) {
         session->outstanding[id] = false;
+        session->timed_out_ids |= (uint16_t)(1u << id);
         return NTASI_SMC_SESSION_ERR_TIMEOUT;
     }
 

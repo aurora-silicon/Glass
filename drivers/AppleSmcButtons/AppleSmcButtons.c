@@ -251,6 +251,7 @@ AppleSmcButtonsEvtDeviceAdd(
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&callbacks);
     callbacks.EvtDevicePrepareHardware = AppleSmcButtonsEvtPrepareHardware;
+    callbacks.EvtDeviceReleaseHardware = AppleSmcButtonsEvtReleaseHardware;
     callbacks.EvtDeviceD0Entry = AppleSmcButtonsEvtD0Entry;
     callbacks.EvtDeviceD0Exit = AppleSmcButtonsEvtD0Exit;
     callbacks.EvtDeviceSelfManagedIoCleanup =
@@ -312,9 +313,78 @@ AppleSmcButtonsDisplayStateCallback(
 
     off = (*(const ULONG *)Value == 0u) ? 1 : 0;
     prev = InterlockedExchange(&context->DisplayOff, off);
-    if (off == 0 && prev != 0 && context->PollRunning)
+    if (off != prev && context->PollRunning)
         KeSetEvent(&context->PollWake, IO_NO_INCREMENT, FALSE);
     return STATUS_SUCCESS;
+}
+
+/* At or below DISPATCH_LEVEL, on two CPUs at once if it comes to that. */
+static VOID
+AppleSmcButtonsGateCallback(
+    PVOID CallbackContext,
+    PVOID Argument1,
+    PVOID Argument2
+    )
+{
+    PAPPLE_SMC_BUTTONS_CONTEXT context = (PAPPLE_SMC_BUTTONS_CONTEXT)CallbackContext;
+    APPLE_SOC_SLEEP_GATE *gate = (APPLE_SOC_SLEEP_GATE *)Argument2;
+
+    if (Argument1 == APPLE_SOC_SLEEP_GATE_LOOK) {
+        KeSetEvent(&context->PollWake, IO_NO_INCREMENT, FALSE);
+    } else if ((Argument1 == APPLE_SOC_SLEEP_GATE_ANNOUNCE ||
+                Argument1 == APPLE_SOC_SLEEP_GATE_QUERY) &&
+               gate != NULL && gate->Version == APPLE_SOC_SLEEP_GATE_VERSION) {
+        (VOID)APPLE_SOC_GATE_CASPTR(&context->Gate, gate);
+    }
+}
+
+/* Without a gate the thread keeps its timer, as before. */
+static VOID
+AppleSmcButtonsGateOpen(
+    PAPPLE_SMC_BUTTONS_CONTEXT Context
+    )
+{
+    APPLE_SOC_SLEEP_GATE *gate = NULL;
+    OBJECT_ATTRIBUTES oa;
+    UNICODE_STRING name;
+
+    if (Context->GateObject != NULL)
+        return;
+    RtlInitUnicodeString(&name, APPLE_SOC_SLEEP_GATE_CALLBACK_NAME);
+    /* As the sleep driver opens it: whichever comes first creates it. */
+    InitializeObjectAttributes(&oa, &name,
+                               OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    if (!NT_SUCCESS(ExCreateCallback(&Context->GateObject, &oa, TRUE, TRUE))) {
+        Context->GateObject = NULL;
+        return;
+    }
+    Context->GateRegistration = ExRegisterCallback(Context->GateObject,
+                                                   AppleSmcButtonsGateCallback, Context);
+    if (Context->GateRegistration == NULL) {
+        ObDereferenceObject(Context->GateObject);
+        Context->GateObject = NULL;
+        return;
+    }
+    ExNotifyCallback(Context->GateObject, APPLE_SOC_SLEEP_GATE_HELLO, &gate);
+    if (gate != NULL)
+        AppleSmcButtonsGateCallback(Context, APPLE_SOC_SLEEP_GATE_ANNOUNCE, gate);
+}
+
+/* ExUnregisterCallback waits for a callback that runs. */
+static VOID
+AppleSmcButtonsGateClose(
+    PAPPLE_SMC_BUTTONS_CONTEXT Context
+    )
+{
+    if (Context->GateRegistration != NULL) {
+        ExUnregisterCallback(Context->GateRegistration);
+        Context->GateRegistration = NULL;
+    }
+    if (Context->GateObject != NULL) {
+        ObDereferenceObject(Context->GateObject);
+        Context->GateObject = NULL;
+    }
 }
 
 NTSTATUS
@@ -354,6 +424,28 @@ AppleSmcButtonsEvtPrepareHardware(
             context->DisplayStateHandle = NULL;
         }
     }
+    AppleSmcButtonsGateOpen(context);
+    return STATUS_SUCCESS;
+}
+
+/* What PrepareHardware registered points at the device context. The poll thread is gone by now. */
+NTSTATUS
+AppleSmcButtonsEvtReleaseHardware(
+    WDFDEVICE Device,
+    WDFCMRESLIST ResourcesTranslated
+    )
+{
+    PAPPLE_SMC_BUTTONS_CONTEXT context = AppleSmcButtonsGetContext(Device);
+
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
+
+    PAGED_CODE();
+
+    if (context->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(context->DisplayStateHandle);
+        context->DisplayStateHandle = NULL;
+    }
+    AppleSmcButtonsGateClose(context);
     return STATUS_SUCCESS;
 }
 
@@ -459,10 +551,6 @@ AppleSmcButtonsEvtSelfManagedIoCleanup(
 
     PAGED_CODE();
 
-    if (context->DisplayStateHandle != NULL) {
-        PoUnregisterPowerSettingCallback(context->DisplayStateHandle);
-        context->DisplayStateHandle = NULL;
-    }
     AppleSmcButtonsStopPolling(context);
     AppleSmcButtonsDeleteVhf(context);
     AppleSmcButtonsLinkClose(&context->Link);

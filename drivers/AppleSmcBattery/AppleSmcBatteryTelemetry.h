@@ -109,7 +109,7 @@
  * without anyone having to correlate timestamps.  Must track
  * AppleSmcBattery.inx; tests/test_ntasi_driver_telemetry.py asserts it does.
  */
-#define APPLE_SMC_BATTERY_TELEMETRY_DRIVER_VERSION UINT32_C(0x00050200)
+#define APPLE_SMC_BATTERY_TELEMETRY_DRIVER_VERSION UINT32_C(0x00050400)
 
 /*
  * Written into success_marker at the moment the report first passes
@@ -314,7 +314,7 @@ struct apple_smc_battery_start_telemetry_v1 {
     uint32_t notify_power_state;
     uint32_t notify_low_capacity_mwh;
     uint32_t notify_high_capacity_mwh;
-    /* NTASI_SMC_BATTERY_STALE_LIMIT_MS as this build was compiled with, so a
+    /* The staleness limit in use (ntasi_smc_battery_stale_limit_ms), so a
      * decoder can apply the rule without knowing the constant. */
     uint32_t stale_limit_ms;
 
