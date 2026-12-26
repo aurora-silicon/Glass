@@ -1506,37 +1506,15 @@ static void AcioT6050ArmMsi(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STA
     /* Clear RC +0x3C bit 0 (matches T602X/T6031 RC MSI forwarding gate). */
     if (Port->ApciecRc != NULL && Port->ApciecRcLen >= 0x40u) {
         uint32_t rc3c = RegRead32(Port->ApciecRc, 0x3Cu);
-        Port->DiagMsiProbe[0] = rc3c;
         if ((rc3c & 1u) != 0u) {
             RegWrite32(Port->ApciecRc, 0x3Cu, rc3c & ~1u);
             KeMemoryBarrier();
         }
-        Port->DiagMsiProbe[1] = RegRead32(Port->ApciecRc, 0x3Cu);
-    } else {
-        Port->DiagMsiProbe[0] = 0xDEAD003Cu;
-        Port->DiagMsiProbe[1] = 0xDEAD003Cu;
     }
 
-    if (Port->ApciecIntr2Axi != NULL && Port->ApciecIntr2AxiLen >= 0x88u) {
-        Port->DiagMsiProbe[2] = RegRead32(Port->ApciecIntr2Axi, 0x00u);
-        Port->DiagMsiProbe[3] = RegRead32(Port->ApciecIntr2Axi, 0x04u);
-    } else {
-        Port->DiagMsiProbe[2] = 0xDEAD0000u;
-        Port->DiagMsiProbe[3] = 0xDEAD0004u;
-    }
-
-    /* Probe PORT_MSICFG[6:4] (L2MSINUM) and PORT_MSIBASE (0x128) while disabled. */
-    Port->DiagMsiProbe[11] = RegRead32(Port->ApciecPort0, APCIEC_PORT_MSICFG);
     RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, 0u);
-    RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSIBASE, 0x10u);
-    KeMemoryBarrier();
-    uint32_t probe128 = RegRead32(Port->ApciecPort0, APCIEC_PORT_MSIBASE);
     RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSIBASE, 0u);
-    RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, 4u << APCIEC_PORT_MSICFG_L2NUM_SHIFT);
     KeMemoryBarrier();
-    uint32_t probe124 = RegRead32(Port->ApciecPort0, APCIEC_PORT_MSICFG);
-    Port->DiagMsiProbe[6] = probe124;
-    Port->DiagMsiProbe[7] = probe128;
 
     /* Route T6050 apciec MSIs for Windows FEAT_NV2 GICv2m (SPIs 208..239)
      * and bare-metal EL1 native AIC3 (MessageData 0..31) using each port's
@@ -1560,30 +1538,19 @@ static void AcioT6050ArmMsi(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STA
                    APCIEC_PORT_MSIMAP_EN | (vecBase + v));
     }
     AcioPulseApciecIntr2Axi(Ctx, Port);
-    if (Port->ApciecIntr2Axi != NULL && Port->ApciecIntr2AxiLen >= 0x88u) {
-        Port->DiagMsiProbe[4] = RegRead32(Port->ApciecIntr2Axi, 0x80u);
-        Port->DiagMsiProbe[5] = RegRead32(Port->ApciecIntr2Axi, 0x84u);
-    } else {
-        Port->DiagMsiProbe[4] = 0xDEAD0080u;
-        Port->DiagMsiProbe[5] = 0xDEAD0084u;
-    }
 
     uint32_t msiCfg = APCIEC_PORT_MSICFG_EN;
     RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, msiCfg);
     RegWrite32(Port->ApciecPort0, APCIEC_PORT_INTSTAT, 0xC0000u);
     KeMemoryBarrier();
 
-    Port->DiagMsiProbe[8]  = RegRead32(Port->ApciecPort0, APCIEC_PORT_MSIMAP + 4u * T6050_GICV2M_SPI_BASE);
-    Port->DiagMsiProbe[9]  = RegRead32(Port->ApciecPort0, APCIEC_PORT_MSIMAP + 4u * (T6050_GICV2M_SPI_BASE + 1u));
-    Port->DiagMsiProbe[10] = RegRead32(Port->ApciecPort0, APCIEC_PORT_MSICFG);
     USB4_LOG(DPFLTR_INFO_LEVEL,
-             "port%u: T6050 apciec MSI armed (doorbell=0x%08x rb=0x%08x:%08x spi=%u..%u msicfg=0x%x rc3c=0x%x->0x%x p124=0x%x p128=0x%x)\n",
+             "port%u: T6050 apciec MSI armed (doorbell=0x%08x rb=0x%08x:%08x spi=%u..%u msicfg=0x%x)\n",
              Port->PortIndex, T6050_GICV2M_MSI_DOORBELL,
              RegRead32(Port->ApciecPort0, APCIEC_PORT_MSIADDR),
              RegRead32(Port->ApciecPort0, APCIEC_PORT_MSIADDR_HI),
              T6050_GICV2M_SPI_BASE, T6050_GICV2M_SPI_BASE + T6050_GICV2M_SPI_COUNT - 1u,
-             Port->DiagMsiProbe[10], Port->DiagMsiProbe[0], Port->DiagMsiProbe[1],
-             probe124, probe128);
+             RegRead32(Port->ApciecPort0, APCIEC_PORT_MSICFG));
 }
 
 static uint32_t AcioApciecRid2SidOffset(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
@@ -2321,205 +2288,6 @@ static NTSTATUS Usb4ConfigurePcieTunnel(
 
 static void Usb4ProbeDepth2Routers(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE Port);
 
-/* TEMP-DIAG: strip before PR */
-static void AcioDiagStorePair(APPLE_USB4_APCIEC_DIAG *Out, ULONG PairIdx, uint32_t Off, uint32_t Val)
-{
-    if (PairIdx < 8u) {
-        Out->Port0[2u * PairIdx]      = Off;
-        Out->Port0[2u * PairIdx + 1u] = Val;
-    } else if (PairIdx < 12u) {
-        ULONG k = PairIdx - 8u;
-        Out->Rc[2u * k]      = Off;
-        Out->Rc[2u * k + 1u] = Val;
-    } else if (PairIdx < 15u) {
-        ULONG k = PairIdx - 12u;
-        Out->Ltssm[2u * k]      = Off;
-        Out->Ltssm[2u * k + 1u] = Val;
-    } else if (PairIdx < 18u) {
-        ULONG k = PairIdx - 15u;
-        Out->PcieAdp[2u * k]      = Off;
-        Out->PcieAdp[2u * k + 1u] = Val;
-    }
-}
-
-/* TEMP-DIAG: strip before PR */
-static void AcioDiagClearT6050Errs(PAPPLE_USB4_PORT_STATE Port)
-{
-    if (Port->DartApciec != NULL && Port->DartApciecLen >= 0x8040u) {
-        RegWrite32(Port->DartApciec, 0x704u, 0xFFFFFFFFu);
-        RegWrite32(Port->DartApciec, 0x4000u, 0xFFFFFFFFu);
-        RegWrite32(Port->DartApciec, USB4_DART_REG_V24_ERR_IRQ_STATUS, 0xFFFFFFFFu);
-        RegWrite32(Port->DartApciec, 0x8000u, 0xFFFFFFFFu);
-    }
-    if (Port->ApciecPort0 != NULL && Port->ApciecPort0Len >= 0x214u) {
-        RegWrite32(Port->ApciecPort0, APCIEC_PORT_INTSTAT, 0xFFFFFFFFu);
-        RegWrite32(Port->ApciecPort0, 0x148u, 0xFFFFFFFFu);
-        RegWrite32(Port->ApciecPort0, APCIEC_PORT_LINKCMDSTS, 0xFFFFFFFFu);
-    }
-}
-
-/* TEMP-DIAG: strip before PR - watch 06:00.0 MSI-X Entry 0 and rewrite 0xFFFFF040 -> 0xFFFFF000 */
-static void AcioDiagPatch0600MsixF000(PAPPLE_USB4_PORT_STATE Port, uint32_t Out6[6])
-{
-    for (ULONG i = 0u; i < 6u; i++) {
-        Out6[i] = 0u;
-    }
-    if (!Port->PcieLinkUp || Port->ApciecEcam == NULL || Port->ApciecEcamLen < 0x700000u) {
-        Out6[0] = 0xDEAD0001u;
-        return;
-    }
-    ULONG ecamOff = 0x600000u;
-    uint32_t patchCount = 0u;
-    uint32_t seenCount  = 0u;
-    ULONG afterPatchTicks = 0u;
-    for (ULONG tick = 0u; tick < 3000u; tick++) {
-        uint32_t cmdSts = RegRead32(Port->ApciecEcam, ecamOff + 0x04u);
-        uint32_t bar0   = RegRead32(Port->ApciecEcam, ecamOff + 0x10u);
-        if ((cmdSts & 0x0002u) != 0u &&
-            (bar0 & ~0xFu) >= 0x00100000u && (bar0 & ~0xFu) < 0x3FF00000u) {
-            ULONG cap = RegRead32(Port->ApciecEcam, ecamOff + 0x34u) & 0xFCu;
-            for (ULONG step = 0u; step < 32u && cap >= 0x40u && cap <= 0xFCu; step++) {
-                uint32_t hdr = RegRead32(Port->ApciecEcam, ecamOff + cap);
-                if ((hdr & 0xFFu) == 0x11u) {
-                    uint32_t ctrl = (hdr >> 16) & 0xFFFFu;
-                    uint32_t tbl  = RegRead32(Port->ApciecEcam, ecamOff + cap + 0x04u);
-                    if ((ctrl & 0x8000u) != 0u && (tbl & 7u) == 0u) {
-                        uint64_t mmPa = 0x0000000E00000000ULL |
-                                        ((uint64_t)(bar0 & ~0xFu) + (uint64_t)(tbl & ~7u));
-                        uint64_t pgPa = mmPa & ~0xFFFULL;
-                        ULONG inPg    = (ULONG)(mmPa & 0xFFFULL);
-                        if (inPg <= 0xFF0u) {
-                            PHYSICAL_ADDRESS pa;
-                            pa.QuadPart = (LONGLONG)pgPa;
-                            volatile uint8_t *mm = (volatile uint8_t *)MmMapIoSpaceEx(
-                                pa, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
-                            if (mm != NULL) {
-                                uint32_t aLo = RegRead32(mm, inPg + 0x00u);
-                                uint32_t aHi = RegRead32(mm, inPg + 0x04u);
-                                uint32_t dat = RegRead32(mm, inPg + 0x08u);
-                                uint32_t ctl = RegRead32(mm, inPg + 0x0Cu);
-                                seenCount++;
-                                if (aLo == T6050_GICV2M_MSI_DOORBELL) {
-                                    RegWrite32(mm, inPg + 0x00u, 0xFFFFF000u);
-                                    KeMemoryBarrier();
-                                    aLo = RegRead32(mm, inPg + 0x00u);
-                                    patchCount++;
-                                    afterPatchTicks = 0u;
-                                }
-                                Out6[0] = (patchCount << 16) | (seenCount & 0xFFFFu);
-                                Out6[1] = aLo;
-                                Out6[2] = aHi;
-                                Out6[3] = ((ctl & 0xFFFFu) << 16) | (dat & 0xFFFFu);
-                                Out6[4] = (ctrl << 16) | (cmdSts & 0xFFFFu);
-                                Out6[5] = tick;
-                                MmUnmapIoSpace((PVOID)mm, 0x1000u);
-                            }
-                        }
-                    }
-                    break;
-                }
-                ULONG next = (hdr >> 8) & 0xFCu;
-                if (next == 0u || next == cap) break;
-                cap = next;
-            }
-        }
-        if (patchCount > 0u) {
-            afterPatchTicks++;
-            if (afterPatchTicks >= 400u) {
-                break;
-            }
-        }
-        DelayUs(1000u);
-    }
-}
-
-/* TEMP-DIAG: strip before PR */
-static void AcioDiagReadPciMsi(
-    PAPPLE_USB4_DEVICE_CONTEXT Ctx,
-    PAPPLE_USB4_PORT_STATE Port,
-    ULONG EcamOff,
-    uint32_t Out6[6]
-)
-{
-    for (ULONG i = 0u; i < 6u; i++) {
-        Out6[i] = 0xFFFFFFFFu;
-    }
-    if (!Port->PcieLinkUp || Port->ApciecEcam == NULL || EcamOff + 0x1000u > Port->ApciecEcamLen) {
-        return;
-    }
-    uint32_t id = RegRead32(Port->ApciecEcam, EcamOff + 0x00u);
-    if (id == 0xFFFFFFFFu || id == 0u) {
-        return;
-    }
-    uint32_t cmdSts = RegRead32(Port->ApciecEcam, EcamOff + 0x04u);
-    uint32_t bar0   = RegRead32(Port->ApciecEcam, EcamOff + 0x10u);
-    Out6[4] = cmdSts;
-    Out6[5] = bar0;
-
-    ULONG cap = RegRead32(Port->ApciecEcam, EcamOff + 0x34u) & 0xFCu;
-    for (ULONG step = 0u; step < 32u && cap >= 0x40u && cap <= 0xFCu; step++) {
-        uint32_t hdr = RegRead32(Port->ApciecEcam, EcamOff + cap);
-        uint32_t capId = hdr & 0xFFu;
-        uint32_t ctrl = (hdr >> 16) & 0xFFFFu;
-        if (capId == 0x05u) {
-            BOOLEAN is64 = ((ctrl & (1u << 7)) != 0u) ? TRUE : FALSE;
-            uint32_t addrLo = RegRead32(Port->ApciecEcam, EcamOff + cap + 0x04u);
-            uint32_t addrHi = is64 ? RegRead32(Port->ApciecEcam, EcamOff + cap + 0x08u) : 0u;
-            uint32_t data   = RegRead32(Port->ApciecEcam, EcamOff + cap + (is64 ? 0x0Cu : 0x08u));
-            if (Out6[0] == 0xFFFFFFFFu || (ctrl & 1u) != 0u) {
-                Out6[0] = (ctrl << 16) | ((uint32_t)cap << 8) | capId;
-                Out6[1] = addrLo;
-                Out6[2] = addrHi;
-                Out6[3] = data;
-            }
-            if ((ctrl & 1u) != 0u) {
-                break;
-            }
-        } else if (capId == 0x11u) {
-            uint32_t tbl = RegRead32(Port->ApciecEcam, EcamOff + cap + 0x04u);
-            uint32_t pba = RegRead32(Port->ApciecEcam, EcamOff + cap + 0x08u);
-            if (Out6[0] == 0xFFFFFFFFu || (ctrl & 0x8000u) != 0u) {
-                Out6[0] = (ctrl << 16) | ((uint32_t)cap << 8) | capId;
-                Out6[1] = tbl;
-                Out6[2] = pba;
-                Out6[3] = 0xDEAD0011u;
-                if (Ctx->ChipId == 0x6050u && (cmdSts & 0x0002u) != 0u &&
-                    (tbl & 7u) == 0u && (bar0 & ~0xFu) >= 0x00100000u &&
-                    (bar0 & ~0xFu) < 0x3FF00000u) {
-                    uint32_t tOff = tbl & ~7u;
-                    uint64_t mmPa = 0x0000000E00000000ULL | ((uint64_t)(bar0 & ~0xFu) + (uint64_t)tOff);
-                    uint64_t pgPa = mmPa & ~0xFFFULL;
-                    ULONG inPg    = (ULONG)(mmPa & 0xFFFULL);
-                    if (inPg <= 0xFF0u) {
-                        PHYSICAL_ADDRESS pa;
-                        pa.QuadPart = (LONGLONG)pgPa;
-                        volatile uint8_t *mm = (volatile uint8_t *)MmMapIoSpaceEx(
-                            pa, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
-                        if (mm != NULL) {
-                            uint32_t eAddrLo = RegRead32(mm, inPg + 0x00u);
-                            uint32_t eAddrHi = RegRead32(mm, inPg + 0x04u);
-                            uint32_t eData   = RegRead32(mm, inPg + 0x08u);
-                            uint32_t eCtrl   = RegRead32(mm, inPg + 0x0Cu);
-                            Out6[1] = eAddrLo;
-                            Out6[2] = eAddrHi;
-                            Out6[3] = ((eCtrl & 0xFFFFu) << 16) | (eData & 0xFFFFu);
-                            MmUnmapIoSpace((PVOID)mm, 0x1000u);
-                        }
-                    }
-                }
-            }
-            if ((ctrl & 0x8000u) != 0u) {
-                break;
-            }
-        }
-        ULONG next = (hdr >> 8) & 0xFCu;
-        if (next == 0u || next == cap) {
-            break;
-        }
-        cap = next;
-    }
-}
-
 static void AcioApciecDiagRun(
     PAPPLE_USB4_DEVICE_CONTEXT Ctx,
     PAPPLE_USB4_PORT_STATE Port,
@@ -2578,755 +2346,7 @@ static void AcioApciecDiagRun(
     for (ULONG i = 0; i < 16u; i++) Out->Port0[i]   = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, kPort0Off[i]);
     for (ULONG i = 0; i < 4u; i++)  Out->Fabric[i]  = SafeRead32(Port->ApciecFabric, Port->ApciecFabricLen, kFabricOff[i]);
     for (ULONG i = 0; i < 6u; i++)  Out->Ltssm[i]   = SafeRead32(Port->ApciecLtssm, Port->ApciecLtssmLen, kLtssmOff[i]);
-    if (Ctx->ChipId == 0x6050u && (Flags & 0x200u) != 0u) {
-        /* TEMP-DIAG: knob 0x200 - pulse Intr2Axi +0x00 = 1 and dump +00..+88 */
-        if (Port->ApciecIntr2Axi != NULL && Port->ApciecIntr2AxiLen >= 0x90u) {
-            Out->Rc[0] = RegRead32(Port->ApciecIntr2Axi, 0x00u);
-            RegWrite32(Port->ApciecIntr2Axi, 0x00u, 1u);
-            KeMemoryBarrier();
-            Out->Rc[1] = RegRead32(Port->ApciecIntr2Axi, 0x00u);
-            Out->Rc[2] = RegRead32(Port->ApciecIntr2Axi, 0x04u);
-            Out->Rc[3] = RegRead32(Port->ApciecIntr2Axi, 0x08u);
-            Out->Rc[4] = RegRead32(Port->ApciecIntr2Axi, 0x0Cu);
-            Out->Rc[5] = RegRead32(Port->ApciecIntr2Axi, 0x80u);
-            Out->Rc[6] = RegRead32(Port->ApciecIntr2Axi, 0x84u);
-            Out->Rc[7] = RegRead32(Port->ApciecIntr2Axi, 0x88u);
-        }
-    }
-    if (Ctx->ChipId == 0x6050u && (Flags & 0x400u) != 0u) {
-        /* TEMP-DIAG: knob 0x400 - map PORT_MSIMAP[208+v] -> 160+v (pcic1-bridge msi-vector-base=160) */
-        if (Port->ApciecPort0 != NULL && Port->ApciecPort0Len >= 0x3C00u) {
-            for (uint32_t v = 0u; v < T6050_GICV2M_SPI_COUNT; v++) {
-                RegWrite32(Port->ApciecPort0,
-                           APCIEC_PORT_MSIMAP + 4u * (T6050_GICV2M_SPI_BASE + v),
-                           APCIEC_PORT_MSIMAP_EN | (160u + v));
-            }
-            AcioPulseApciecIntr2Axi(Ctx, Port);
-            KeMemoryBarrier();
-        }
-    }
-    if (Ctx->ChipId == 0x6050u && (Flags & 0x800u) != 0u) {
-        /* TEMP-DIAG: knob 0x800 - set PORT_MSICFG = 0x101 (bit8 + EN) */
-        if (Port->ApciecPort0 != NULL && Port->ApciecPort0Len >= 0x128u) {
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, 0x101u);
-            KeMemoryBarrier();
-        }
-    }
-    if (Ctx->ChipId == 0x6050u && (Flags & 0x1000u) != 0u) {
-        /* TEMP-DIAG: knob 0x1000 - restore PORT_MSIMAP[208+v] -> v & PORT_MSICFG = 0x1 */
-        if (Port->ApciecPort0 != NULL && Port->ApciecPort0Len >= 0x3C00u) {
-            for (uint32_t v = 0u; v < T6050_GICV2M_SPI_COUNT; v++) {
-                RegWrite32(Port->ApciecPort0,
-                           APCIEC_PORT_MSIMAP + 4u * (T6050_GICV2M_SPI_BASE + v),
-                           APCIEC_PORT_MSIMAP_EN | v);
-            }
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, APCIEC_PORT_MSICFG_EN);
-            KeMemoryBarrier();
-        }
-    }
-    if (Ctx->ChipId == 0x6050u && (Flags & 0x2000u) != 0u) {
-        /* TEMP-DIAG: knob 0x2000 - disable PORT_MSICFG=0 + clear DART v2.4 errors */
-        if (Port->ApciecPort0 != NULL && Port->ApciecPort0Len >= 0x170u) {
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, 0u);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_INTSTAT, 0xFFFFFFFFu);
-        }
-        if (Port->DartApciec != NULL && Port->DartApciecLen >= 0x8040u) {
-            RegWrite32(Port->DartApciec, USB4_DART_REG_T8110_ERROR, 0xFFFFFFFFu);
-            RegWrite32(Port->DartApciec, 0x704u, 0xFFFFFFFFu);
-            RegWrite32(Port->DartApciec, 0x4000u, 0xFFFFFFFFu);
-            RegWrite32(Port->DartApciec, USB4_DART_REG_V24_ERR_IRQ_STATUS, 0xFFFFFFFFu);
-            RegWrite32(Port->DartApciec, 0x8000u, 0xFFFFFFFFu);
-        }
-        KeMemoryBarrier();
-    }
-    if (Ctx->ChipId == 0x6050u && (Flags & 0xF0000u) != 0u) {
-        /* TEMP-DIAG: knobs 0x10000..0x80000 - test all-256 PORT_MSIMAP + 0xFFFFF040 vs 0xFFFFF000 + base 160 vs 0 */
-        uint32_t msiAddr = ((Flags & 0xC0000u) != 0u) ? 0xFFFFF000u : T6050_GICV2M_MSI_DOORBELL;
-        uint32_t vecBase = ((Flags & 0x50000u) != 0u) ? 160u : 0u;
-        if (Port->DartApciec != NULL && Port->DartApciecLen >= 0x8040u) {
-            RegWrite32(Port->DartApciec, 0x704u, 0xFFFFFFFFu);
-            RegWrite32(Port->DartApciec, 0x4000u, 0xFFFFFFFFu);
-            RegWrite32(Port->DartApciec, USB4_DART_REG_V24_ERR_IRQ_STATUS, 0xFFFFFFFFu);
-            RegWrite32(Port->DartApciec, 0x8000u, 0xFFFFFFFFu);
-        }
-        if (Port->ApciecPort0 != NULL && Port->ApciecPort0Len >= 0x4000u) {
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, 0u);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_INTSTAT, 0xFFFFFFFFu);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSIADDR, msiAddr);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSIADDR_HI, 0u);
-            for (uint32_t v = 0u; v < 256u; v++) {
-                RegWrite32(Port->ApciecPort0,
-                           APCIEC_PORT_MSIMAP + 4u * v,
-                           APCIEC_PORT_MSIMAP_EN | (vecBase + (v & 0xFu)));
-            }
-            if ((Flags & 0x80000u) != 0u) {
-                if (Port->ApciecIntr2Axi != NULL && Port->ApciecIntr2AxiLen >= 0x10u) {
-                    RegWrite32(Port->ApciecIntr2Axi, 0x00u, 1u);
-                }
-            } else {
-                AcioPulseApciecIntr2Axi(Ctx, Port);
-            }
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, APCIEC_PORT_MSICFG_EN);
-        }
-        KeMemoryBarrier();
-    }
-    if (Ctx->ChipId == 0x6050u && (Flags & 0x7E00000u) != 0u) {
-        /* TEMP-DIAG: strip before PR - knobs:
-         *   0x0200000: base 160 + 0x13C=0 + 0x4020=3
-         *   0x0400000: base 0   + 0x13C=0 + 0x4020=3
-         *   0x0800000: also clear PORT_INTMSK + pulse Ltssm +0x80
-         *   0x1000000: also set Intr2Axi +0x00 = 1 (with 0xFFFFF040!)
-         *   0x2000000: use PORT_MSICFG = 0x101 (bit8 + EN) instead of 0x1
-         *   0x4000000: also clear ApciecRc +0x40 bit 0 (shifted RC +0x3C gate) */
-        uint32_t vecBase = ((Flags & 0x400000u) != 0u) ? 0u : 160u;
-        uint32_t msiCfgVal = ((Flags & 0x2000000u) != 0u) ? 0x101u : APCIEC_PORT_MSICFG_EN;
-        if (Port->DartApciec != NULL && Port->DartApciecLen >= 0x8040u) {
-            RegWrite32(Port->DartApciec, 0x704u, 0xFFFFFFFFu);
-            RegWrite32(Port->DartApciec, 0x4000u, 0xFFFFFFFFu);
-            RegWrite32(Port->DartApciec, USB4_DART_REG_V24_ERR_IRQ_STATUS, 0xFFFFFFFFu);
-            RegWrite32(Port->DartApciec, 0x8000u, 0xFFFFFFFFu);
-        }
-        if ((Flags & 0x4000000u) != 0u &&
-            Port->ApciecRc != NULL && Port->ApciecRcLen >= 0x44u) {
-            uint32_t rc40 = RegRead32(Port->ApciecRc, 0x40u);
-            if ((rc40 & 1u) != 0u) {
-                RegWrite32(Port->ApciecRc, 0x40u, rc40 & ~1u);
-                KeMemoryBarrier();
-                DelayUs(2000u);
-                if (Port->ApciecPort0 != NULL &&
-                    (RegRead32(Port->ApciecPort0, APCIEC_PORT_LINKSTS) & APCIEC_PORT_LINKSTS_UP) == 0u) {
-                    RegWrite32(Port->ApciecRc, 0x40u, rc40);
-                    KeMemoryBarrier();
-                }
-            }
-        }
-        if (Port->ApciecPort0 != NULL && Port->ApciecPort0Len >= 0x4024u) {
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, 0u);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_INTSTAT, 0xFFFFFFFFu);
-            RegWrite32(Port->ApciecPort0, 0x13Cu, 0u);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_COUNTER_CTRL, APCIEC_PORT_COUNTER_ENABLE);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSIADDR, T6050_GICV2M_MSI_DOORBELL);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSIADDR_HI, 0u);
-            for (uint32_t v = 0u; v < 256u; v++) {
-                RegWrite32(Port->ApciecPort0,
-                           APCIEC_PORT_MSIMAP + 4u * v,
-                           APCIEC_PORT_MSIMAP_EN | (vecBase + (v & 0xFu)));
-            }
-            if ((Flags & 0x800000u) != 0u) {
-                RegWrite32(Port->ApciecPort0, APCIEC_PORT_INTMSK, 0u);
-                if (Port->ApciecLtssm != NULL && Port->ApciecLtssmLen >= 0x88u) {
-                    RegWrite32(Port->ApciecLtssm, 0x80u, 1u);
-                }
-            } else {
-                RegWrite32(Port->ApciecPort0, APCIEC_PORT_INTMSK, 0xFFFFFFFFu);
-            }
-            AcioPulseApciecIntr2Axi(Ctx, Port);
-            if ((Flags & 0x1000000u) != 0u &&
-                Port->ApciecIntr2Axi != NULL && Port->ApciecIntr2AxiLen >= 0x04u) {
-                RegWrite32(Port->ApciecIntr2Axi, 0x00u, 1u);
-            }
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, msiCfgVal);
-        }
-        KeMemoryBarrier();
-    }
-    if (Ctx->ChipId == 0x6050u && (Flags & 0x08000000u) != 0u) {
-        /* TEMP-DIAG: strip before PR - BIF-ZERO: MSIMAP[0..255]=0, MSICFG=1, MSIADDR=0xFFFFF040
-         *   bit3 (0x08): also unmask PORT_INTMSK bit 19 (~0x80000) to test wired AIC3 1437 path */
-        AcioDiagClearT6050Errs(Port);
-        Port->DiagMsiProbe[7] = 0u;
-        if (Port->ApciecPort0 != NULL && Port->ApciecPort0Len >= 0x4000u) {
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, 0u);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSIADDR, T6050_GICV2M_MSI_DOORBELL);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSIADDR_HI, 0u);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_INTMSK,
-                       ((Flags & 0x08u) != 0u) ? ~0x00080000u : 0xFFFFFFFFu);
-            for (uint32_t v = 0u; v < 256u; v++) {
-                RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSIMAP + 4u * v, 0u);
-            }
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, APCIEC_PORT_MSICFG_EN);
-        }
-        KeMemoryBarrier();
-    }
-    if (Ctx->ChipId == 0x6050u && (Flags & 0x10000000u) != 0u) {
-        /* TEMP-DIAG: strip before PR - BIF-WRONGSID: MSICFG=0x101, MSIMAP[0..255]=EN|(1<<16)|(160+v&15) */
-        AcioDiagClearT6050Errs(Port);
-        if (Port->ApciecPort0 != NULL && Port->ApciecPort0Len >= 0x4000u) {
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, 0u);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSIADDR, T6050_GICV2M_MSI_DOORBELL);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSIADDR_HI, 0u);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_INTMSK, 0xFFFFFFFFu);
-            for (uint32_t v = 0u; v < 256u; v++) {
-                RegWrite32(Port->ApciecPort0,
-                           APCIEC_PORT_MSIMAP + 4u * v,
-                           APCIEC_PORT_MSIMAP_EN | (1u << 16) | (160u + (v & 0xFu)));
-            }
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, 0x101u);
-        }
-        KeMemoryBarrier();
-    }
-    if (Ctx->ChipId == 0x6050u && (Flags & 0x20000000u) != 0u) {
-        /* TEMP-DIAG: strip before PR - I2A-BIT2 + pcie_t6050.c Stage B/C diff knobs:
-         *   bit3 (0x08): vecBase=0 (else 160)
-         *   bit4 (0x10): Intr2Axi+0x00 = 0x04 only (else 0x05, or 0x00 when bit6/7 set)
-         *   bit5 (0x20): PORT_MSICFG = 0x101 (else 0x001)
-         *   bit6 (0x40): match pcie_t6050.c (0x130=0x03020000, 0x800|=BIT8, 0x808=0x001001FF)
-         *   bit7 (0x80): also clear 0x130=0x03000000, 0x110=0, 0x14C=0, 0x150=0; if bit6+bit7 also clear i2a+0x40 */
-        uint32_t vecBase   = ((Flags & 0x08u) != 0u) ? 0u : 160u;
-        uint32_t i2a00Val  = ((Flags & 0xC0u) != 0u) ? 0u : (((Flags & 0x10u) != 0u) ? 0x04u : 0x05u);
-        uint32_t msiCfgVal = ((Flags & 0x20u) != 0u) ? 0x101u : APCIEC_PORT_MSICFG_EN;
-        AcioDiagClearT6050Errs(Port);
-        if (Port->ApciecPort0 != NULL && Port->ApciecPort0Len >= 0x4024u) {
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, 0u);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_INTMSK, 0xFFFFFFFFu);
-            RegWrite32(Port->ApciecPort0, 0x13Cu, 0u);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_COUNTER_CTRL, APCIEC_PORT_COUNTER_ENABLE);
-            if ((Flags & 0xC0u) != 0u) {
-                uint32_t s130 = RegRead32(Port->ApciecPort0, 0x130u);
-                uint32_t s800 = RegRead32(Port->ApciecPort0, APCIEC_PORT_APPCLK);
-                uint32_t s808 = RegRead32(Port->ApciecPort0, 0x808u);
-                uint32_t s110 = RegRead32(Port->ApciecPort0, 0x110u);
-                uint32_t s14c = RegRead32(Port->ApciecPort0, 0x14Cu);
-                uint32_t s150 = RegRead32(Port->ApciecPort0, 0x150u);
-                RegWrite32(Port->ApciecPort0, 0x130u,
-                           ((Flags & 0x80u) != 0u) ? 0x03000000u : 0x03020000u);
-                RegWrite32(Port->ApciecPort0, APCIEC_PORT_APPCLK, s800 | (1u << 8));
-                RegWrite32(Port->ApciecPort0, 0x808u, 0x001001FFu);
-                if ((Flags & 0x80u) != 0u) {
-                    RegWrite32(Port->ApciecPort0, 0x110u, 0u);
-                    RegWrite32(Port->ApciecPort0, 0x14Cu, 0u);
-                    RegWrite32(Port->ApciecPort0, 0x150u, 0u);
-                }
-                KeMemoryBarrier();
-                DelayUs(2000u);
-                if ((RegRead32(Port->ApciecPort0, APCIEC_PORT_LINKSTS) & APCIEC_PORT_LINKSTS_UP) == 0u) {
-                    RegWrite32(Port->ApciecPort0, 0x130u, s130);
-                    RegWrite32(Port->ApciecPort0, APCIEC_PORT_APPCLK, s800);
-                    RegWrite32(Port->ApciecPort0, 0x808u, s808);
-                    RegWrite32(Port->ApciecPort0, 0x110u, s110);
-                    RegWrite32(Port->ApciecPort0, 0x14Cu, s14c);
-                    RegWrite32(Port->ApciecPort0, 0x150u, s150);
-                    KeMemoryBarrier();
-                }
-            }
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSIADDR, T6050_GICV2M_MSI_DOORBELL);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSIADDR_HI, 0u);
-            for (uint32_t v = 0u; v < 256u; v++) {
-                RegWrite32(Port->ApciecPort0,
-                           APCIEC_PORT_MSIMAP + 4u * v,
-                           APCIEC_PORT_MSIMAP_EN | (vecBase + (v & 0xFu)));
-            }
-            if (Port->ApciecIntr2Axi != NULL && Port->ApciecIntr2AxiLen >= 0x88u) {
-                RegWrite32(Port->ApciecIntr2Axi, 0x00u, i2a00Val);
-                if ((Flags & 0xC0u) == 0xC0u) {
-                    RegWrite32(Port->ApciecIntr2Axi, 0x40u, 0x00000002u); /* W1C try */
-                    KeMemoryBarrier();
-                    if (RegRead32(Port->ApciecIntr2Axi, 0x40u) != 0u) {
-                        RegWrite32(Port->ApciecIntr2Axi, 0x40u, 0u); /* RW clear try */
-                    }
-                }
-                KeMemoryBarrier();
-            }
-            AcioPulseApciecIntr2Axi(Ctx, Port);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, msiCfgVal);
-        }
-        KeMemoryBarrier();
-    }
-    if (Ctx->ChipId == 0x6050u && (Flags & 0x80000000u) != 0u) {
-        /* TEMP-DIAG: strip before PR - ALIGN-F000:
-         *   bit4 (0x10): poll 06:00.0 MSI-X Entry 0 and rewrite 0xFFFFF040 -> 0xFFFFF000
-         *   otherwise  : arm PORT_MSIADDR=0xFFFFF000 + MSIMAP[0..255] (bit3=base0 else 160) + i2a+0x00=5 */
-        if ((Flags & 0x10u) == 0u) {
-            uint32_t vecBase = ((Flags & 0x08u) != 0u) ? 0u : 160u;
-            AcioDiagClearT6050Errs(Port);
-            if (Port->ApciecPort0 != NULL && Port->ApciecPort0Len >= 0x4024u) {
-                RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, 0u);
-                RegWrite32(Port->ApciecPort0, 0x13Cu, 0u);
-                RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSIADDR, 0xFFFFF000u);
-                RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSIADDR_HI, 0u);
-                for (uint32_t v = 0u; v < 256u; v++) {
-                    RegWrite32(Port->ApciecPort0,
-                               APCIEC_PORT_MSIMAP + 4u * v,
-                               APCIEC_PORT_MSIMAP_EN | (vecBase + (v & 0xFu)));
-                }
-                if (Port->ApciecIntr2Axi != NULL && Port->ApciecIntr2AxiLen >= 0x04u) {
-                    RegWrite32(Port->ApciecIntr2Axi, 0x00u, 0x05u);
-                    KeMemoryBarrier();
-                }
-                AcioPulseApciecIntr2Axi(Ctx, Port);
-                RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, APCIEC_PORT_MSICFG_EN);
-            }
-            KeMemoryBarrier();
-        }
-    }
-    if (Ctx->ChipId == 0x6050u && (Flags & 0x80000010u) == 0x80000010u) {
-        /* TEMP-DIAG: strip before PR - execute live 06:00.0 MSI-X Entry 0 patch loop */
-        AcioDiagPatch0600MsixF000(Port, Out->PcieAdp);
-    } else if (Ctx->ChipId == 0x6050u && (Flags & 0x40000000u) != 0u) {
-        /* TEMP-DIAG: strip before PR - deep read-only full-32b (off, val) scans:
-         *   sub 0x00: Intr2Axi 0x000..0x3FFC full scan + safe +0x00 bit2 probe
-         *   sub 0x08: ApciecPort0 0x110..0x1FC & 0x3C00..0x41FC full scan
-         *   sub 0x10: ApciecPort0 0x200..0x3FC full scan + key status (100,148,210)
-         *   sub 0x18: ATC1AXI2AF (0x2A8000000) + ApciecRc 0..0x3FC + ApciecDebug 0..0x1040 + Port0 err regs
-         *   sub 0x20: ApciecFabric 0..0x1FC + ApciecPort0 0..0x0FC */
-        ULONG sub = Flags & 0x78u;
-        for (ULONG i = 0u; i < 8u; i++)  Out->Rc[i] = 0u;
-        for (ULONG i = 0u; i < 16u; i++) Out->Port0[i] = 0u;
-        for (ULONG i = 0u; i < 4u; i++)  Out->Fabric[i] = 0u;
-        for (ULONG i = 0u; i < 6u; i++)  Out->Ltssm[i] = 0u;
-        for (ULONG i = 0u; i < 6u; i++)  Out->PcieAdp[i] = 0u;
-        if (sub == 0x00u) {
-            ULONG total = 0u;
-            if (Port->ApciecIntr2Axi != NULL) {
-                ULONG lim = (Port->ApciecIntr2AxiLen > 0x4000u) ? 0x4000u : Port->ApciecIntr2AxiLen;
-                for (ULONG off = 0u; off + 4u <= lim; off += 4u) {
-                    uint32_t v = RegRead32(Port->ApciecIntr2Axi, off);
-                    if (v != 0u) {
-                        if (total < 18u) AcioDiagStorePair(Out, total, (uint32_t)off, v);
-                        total++;
-                    }
-                }
-                uint32_t orig0 = RegRead32(Port->ApciecIntr2Axi, 0x00u);
-                RegWrite32(Port->ApciecIntr2Axi, 0x00u, 0x05u);
-                KeMemoryBarrier();
-                uint32_t rb05 = RegRead32(Port->ApciecIntr2Axi, 0x00u);
-                RegWrite32(Port->ApciecIntr2Axi, 0x00u, orig0);
-                KeMemoryBarrier();
-                Out->Fabric[1] = orig0;
-                Out->Fabric[2] = rb05;
-            }
-            Out->Fabric[0] = total;
-            Out->Fabric[3] = Port->ApciecIntr2AxiLen;
-        } else if (sub == 0x08u) {
-            ULONG p = 0u, n1 = 0u, n2 = 0u;
-            if (Port->ApciecPort0 != NULL && Port->ApciecPort0Len >= 0x4200u) {
-                for (ULONG off = 0x110u; off < 0x200u; off += 4u) {
-                    uint32_t v = RegRead32(Port->ApciecPort0, off);
-                    if (v != 0u) {
-                        if (p < 18u) AcioDiagStorePair(Out, p, (uint32_t)off, v);
-                        p++;
-                        n1++;
-                    }
-                }
-                for (ULONG off = 0x3C00u; off < 0x4200u; off += 4u) {
-                    uint32_t v = RegRead32(Port->ApciecPort0, off);
-                    if (v != 0u) {
-                        if (p < 18u) AcioDiagStorePair(Out, p, (uint32_t)off, v);
-                        p++;
-                        n2++;
-                    }
-                }
-                Out->Fabric[3] = RegRead32(Port->ApciecPort0, 0x148u);
-            }
-            Out->Fabric[0] = n1;
-            Out->Fabric[1] = n2;
-            Out->Fabric[2] = p;
-        } else if (sub == 0x10u) {
-            ULONG p = 0u;
-            if (Port->ApciecPort0 != NULL && Port->ApciecPort0Len >= 0x400u) {
-                for (ULONG off = 0x200u; off < 0x400u; off += 4u) {
-                    uint32_t v = RegRead32(Port->ApciecPort0, off);
-                    if (v != 0u) {
-                        if (p < 18u) AcioDiagStorePair(Out, p, (uint32_t)off, v);
-                        p++;
-                    }
-                }
-                Out->Fabric[0] = p;
-                Out->Fabric[1] = RegRead32(Port->ApciecPort0, APCIEC_PORT_INTSTAT);
-                Out->Fabric[2] = RegRead32(Port->ApciecPort0, 0x148u);
-                Out->Fabric[3] = RegRead32(Port->ApciecPort0, APCIEC_PORT_LINKCMDSTS);
-            }
-        } else if (sub == 0x18u) {
-            if (Port->PortIndex == 1u) {
-                PHYSICAL_ADDRESS axPa;
-                axPa.QuadPart = (LONGLONG)0x00000002A8000000ULL;
-                volatile uint8_t *ax = (volatile uint8_t *)MmMapIoSpaceEx(
-                    axPa, 0x5000u, PAGE_READONLY | PAGE_NOCACHE);
-                if (ax != NULL) {
-                    static const ULONG kAxOff[8] = { 0x600u, 0x604u, 0x608u, 0x1000u, 0x1004u, 0x4008u, 0x400Cu, 0x4014u };
-                    for (ULONG i = 0u; i < 8u; i++) Out->Rc[i] = RegRead32(ax, kAxOff[i]);
-                    Out->Fabric[0] = RegRead32(ax, 0x4018u);
-                    Out->Fabric[1] = RegRead32(ax, 0x401Cu);
-                    Out->Fabric[2] = RegRead32(ax, 0x0108u);
-                    Out->Fabric[3] = RegRead32(ax, 0x0000u);
-                    MmUnmapIoSpace((PVOID)ax, 0x5000u);
-                }
-            }
-            if (Port->ApciecRc != NULL && Port->ApciecRcLen >= 0x400u) {
-                ULONG slot = 0u;
-                for (ULONG off = 0u; off < 0x400u && slot < 8u; off += 4u) {
-                    if (off == 0x50u) continue;
-                    uint32_t v = RegRead32(Port->ApciecRc, off);
-                    if (v != 0u) {
-                        Out->Port0[2u * slot]      = (uint32_t)off;
-                        Out->Port0[2u * slot + 1u] = v;
-                        slot++;
-                    }
-                }
-            }
-            if (Port->ApciecDebug != NULL && Port->ApciecDebugLen >= 0x1040u) {
-                ULONG slot = 0u;
-                for (ULONG off = 0u; off < 0x1040u && slot < 3u; off += 4u) {
-                    uint32_t v = RegRead32(Port->ApciecDebug, off);
-                    if (v != 0u) {
-                        Out->Ltssm[2u * slot]      = (uint32_t)off;
-                        Out->Ltssm[2u * slot + 1u] = v;
-                        slot++;
-                    }
-                }
-            }
-            Out->PcieAdp[0] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, APCIEC_PORT_INTSTAT);
-            Out->PcieAdp[1] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, 0x110u);
-            Out->PcieAdp[2] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, 0x148u);
-            Out->PcieAdp[3] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, APCIEC_PORT_LINKCMDSTS);
-            Out->PcieAdp[4] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, 0x144u);
-            Out->PcieAdp[5] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, 0x130u);
-        } else if (sub == 0x20u) {
-            ULONG p = 0u, nFab = 0u, nP0 = 0u;
-            if (Port->ApciecPort0 != NULL && Port->ApciecPort0Len >= 0x100u) {
-                for (ULONG off = 0u; off < 0x100u; off += 4u) {
-                    uint32_t v = RegRead32(Port->ApciecPort0, off);
-                    if (v != 0u) {
-                        if (p < 18u) AcioDiagStorePair(Out, p, (uint32_t)off, v);
-                        p++;
-                        nP0++;
-                    }
-                }
-            }
-            if (Port->ApciecFabric != NULL && Port->ApciecFabricLen >= 0x200u) {
-                for (ULONG off = 0u; off < 0x200u; off += 4u) {
-                    uint32_t v = RegRead32(Port->ApciecFabric, off);
-                    if (v != 0u) {
-                        if (p < 18u) AcioDiagStorePair(Out, p, 0xF0000000u | (uint32_t)off, v);
-                        p++;
-                        nFab++;
-                    }
-                }
-            }
-            Out->Fabric[0] = nP0;
-            Out->Fabric[1] = nFab;
-            Out->Fabric[2] = p;
-        } else if (sub == 0x28u) {
-            /* TEMP-DIAG: strip before PR - scan remaining ApciecPort0 ranges:
-             * 0x400..0x7FC, 0x830..0x1084 (skip RID2SID 0x828..0xC24), 0x1090..0x37FC, 0x4200..0x7FFC */
-            ULONG p = 0u, n1 = 0u, n2 = 0u, n3 = 0u, n4 = 0u;
-            if (Port->ApciecPort0 != NULL && Port->ApciecPort0Len >= 0x8000u) {
-                for (ULONG off = 0x400u; off < 0x800u; off += 4u) {
-                    uint32_t v = RegRead32(Port->ApciecPort0, off);
-                    if (v != 0u) { if (p < 18u) AcioDiagStorePair(Out, p, (uint32_t)off, v); p++; n1++; }
-                }
-                for (ULONG off = 0xC28u; off < 0x1088u; off += 4u) {
-                    uint32_t v = RegRead32(Port->ApciecPort0, off);
-                    if (v != 0u) { if (p < 18u) AcioDiagStorePair(Out, p, (uint32_t)off, v); p++; n2++; }
-                }
-                for (ULONG off = 0x1090u; off < 0x3800u; off += 4u) {
-                    uint32_t v = RegRead32(Port->ApciecPort0, off);
-                    if (v != 0u) { if (p < 18u) AcioDiagStorePair(Out, p, (uint32_t)off, v); p++; n3++; }
-                }
-                for (ULONG off = 0x4200u; off < 0x8000u; off += 4u) {
-                    uint32_t v = RegRead32(Port->ApciecPort0, off);
-                    if (v != 0u) { if (p < 18u) AcioDiagStorePair(Out, p, (uint32_t)off, v); p++; n4++; }
-                }
-            }
-            Out->Fabric[0] = n1;
-            Out->Fabric[1] = n2;
-            Out->Fabric[2] = n3;
-            Out->Fabric[3] = n4;
-        } else if (sub == 0x30u) {
-            /* TEMP-DIAG: strip before PR - scan ApciecRc 0x400..0x3FFC + ATC1AXI2AF_LIOA (0x2A8020000) 0..0x100 */
-            ULONG p = 0u, nRc = 0u, nLioa = 0u;
-            if (Port->ApciecRc != NULL && Port->ApciecRcLen >= 0x4000u) {
-                for (ULONG off = 0x400u; off < 0x4000u; off += 4u) {
-                    uint32_t v = RegRead32(Port->ApciecRc, off);
-                    if (v != 0u) { if (p < 18u) AcioDiagStorePair(Out, p, (uint32_t)off, v); p++; nRc++; }
-                }
-            }
-            if (Port->PortIndex == 1u) {
-                PHYSICAL_ADDRESS lioaPa;
-                lioaPa.QuadPart = (LONGLONG)0x00000002A8020000ULL;
-                volatile uint8_t *lioa = (volatile uint8_t *)MmMapIoSpaceEx(
-                    lioaPa, 0x1000u, PAGE_READONLY | PAGE_NOCACHE);
-                if (lioa != NULL) {
-                    for (ULONG off = 0u; off < 0x100u; off += 4u) {
-                        uint32_t v = RegRead32(lioa, off);
-                        if (v != 0u) {
-                            if (p < 18u) AcioDiagStorePair(Out, p, 0xA0000000u | (uint32_t)off, v);
-                            p++;
-                            nLioa++;
-                        }
-                    }
-                    MmUnmapIoSpace((PVOID)lioa, 0x1000u);
-                }
-            }
-            Out->Fabric[0] = nRc;
-            Out->Fabric[1] = nLioa;
-            Out->Fabric[2] = p;
-        } else if (sub == 0x38u) {
-            /* TEMP-DIAG: strip before PR - dump Port0 100/104/108/10C/110/130/14C/150/800/808 + i2a40 probe + wired ISR count */
-            Out->Rc[0] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, 0x100u);
-            Out->Rc[1] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, 0x104u);
-            Out->Rc[2] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, 0x108u);
-            Out->Rc[3] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, 0x10Cu);
-            Out->Rc[4] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, 0x110u);
-            Out->Rc[5] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, 0x130u);
-            Out->Rc[6] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, 0x14Cu);
-            Out->Rc[7] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, 0x150u);
-            Out->Fabric[0] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, 0x800u);
-            Out->Fabric[1] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, 0x808u);
-            Out->Fabric[2] = (uint32_t)Port->IrqCount;
-            Out->Fabric[3] = Port->DiagMsiProbe[7];
-            if (Port->ApciecIntr2Axi != NULL && Port->ApciecIntr2AxiLen >= 0x90u) {
-                uint32_t o40 = RegRead32(Port->ApciecIntr2Axi, 0x40u);
-                RegWrite32(Port->ApciecIntr2Axi, 0x40u, 0x00000002u);
-                KeMemoryBarrier();
-                uint32_t aW1c = RegRead32(Port->ApciecIntr2Axi, 0x40u);
-                RegWrite32(Port->ApciecIntr2Axi, 0x40u, 0u);
-                KeMemoryBarrier();
-                uint32_t aZero = RegRead32(Port->ApciecIntr2Axi, 0x40u);
-                RegWrite32(Port->ApciecIntr2Axi, 0x40u, o40);
-                KeMemoryBarrier();
-                Out->Ltssm[0] = o40;
-                Out->Ltssm[1] = aW1c;
-                Out->Ltssm[2] = aZero;
-                Out->Ltssm[3] = RegRead32(Port->ApciecIntr2Axi, 0x00u);
-                Out->Ltssm[4] = RegRead32(Port->ApciecIntr2Axi, 0x80u);
-                Out->Ltssm[5] = RegRead32(Port->ApciecIntr2Axi, 0x84u);
-            }
-        } else if (sub == 0x40u) {
-            /* TEMP-DIAG: strip before PR - read-only dart-apciec1 SID 253/255 + 0x4000..0x401C + raw AIC3 HW_STATE/SW_SET */
-            if (Port->DartApciec != NULL) {
-                for (ULONG i = 0u; i < 8u; i++) {
-                    Out->Rc[i] = SafeRead32(Port->DartApciec, Port->DartApciecLen, 0x4000u + 4u * i);
-                }
-                Out->Port0[0]  = SafeRead32(Port->DartApciec, Port->DartApciecLen, 0xBF40u);
-                Out->Port0[1]  = SafeRead32(Port->DartApciec, Port->DartApciecLen, 0xBF48u);
-                Out->Port0[2]  = SafeRead32(Port->DartApciec, Port->DartApciecLen, 0xBF4Cu);
-                Out->Port0[3]  = SafeRead32(Port->DartApciec, Port->DartApciecLen, 0xBFC0u);
-                Out->Port0[4]  = SafeRead32(Port->DartApciec, Port->DartApciecLen, 0xBFC8u);
-                Out->Port0[5]  = SafeRead32(Port->DartApciec, Port->DartApciecLen, 0xBFCCu);
-                Out->Port0[6]  = SafeRead32(Port->DartApciec, Port->DartApciecLen, USB4_DART_REG_PARAMS2);
-                Out->Port0[7]  = SafeRead32(Port->DartApciec, Port->DartApciecLen, USB4_DART_REG_PARAMS4);
-                Out->Port0[8]  = SafeRead32(Port->DartApciec, Port->DartApciecLen, USB4_DART_REG_ENABLE_STREAMS(7u));
-                Out->Port0[9]  = SafeRead32(Port->DartApciec, Port->DartApciecLen, USB4_DART_REG_TCR(253u));
-                Out->Port0[10] = SafeRead32(Port->DartApciec, Port->DartApciecLen, USB4_DART_REG_TCR(255u));
-                Out->Port0[11] = SafeRead32(Port->DartApciec, Port->DartApciecLen, USB4_DART_REG_V24_ERR_IRQ_STATUS);
-                Out->Port0[12] = (uint32_t)Port->DartApciecLen;
-                Out->Port0[13] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, 0x10C0u);
-                Out->Port0[14] = SafeRead32(Port->DartApciec, Port->DartApciecLen, USB4_DART_REG_TTBR(253u));
-                Out->Port0[15] = SafeRead32(Port->DartApciec, Port->DartApciecLen, USB4_DART_REG_TTBR(255u));
-            }
-            {
-                PHYSICAL_ADDRESS aicPa;
-                aicPa.QuadPart = (LONGLONG)0x0000000280414000ULL;
-                volatile uint8_t *aic = (volatile uint8_t *)MmMapIoSpaceEx(
-                    aicPa, 0x1000u, PAGE_READONLY | PAGE_NOCACHE);
-                if (aic != NULL) {
-                    /* SW_SET = +0x000 + 4*w, HW_STATE = +0x800 + 4*w */
-                    Out->Fabric[0]  = RegRead32(aic, 0x800u + 4u * 44u);
-                    Out->Fabric[1]  = RegRead32(aic, 0x800u + 4u * 45u);
-                    Out->Fabric[2]  = RegRead32(aic, 0x800u + 4u * 57u);
-                    Out->Fabric[3]  = RegRead32(aic, 0x800u + 4u * 62u);
-                    for (ULONG i = 0u; i < 6u; i++) {
-                        Out->Ltssm[i] = RegRead32(aic, 0x000u + 4u * (57u + i));
-                    }
-                    Out->PcieAdp[0] = RegRead32(aic, 0x800u + 4u * 58u);
-                    Out->PcieAdp[1] = RegRead32(aic, 0x800u + 4u * 59u);
-                    Out->PcieAdp[2] = RegRead32(aic, 0x800u + 4u * 60u);
-                    Out->PcieAdp[3] = RegRead32(aic, 0x800u + 4u * 61u);
-                    Out->PcieAdp[4] = RegRead32(aic, 0x000u + 4u * 44u);
-                    Out->PcieAdp[5] = RegRead32(aic, 0x000u + 4u * 45u);
-                    MmUnmapIoSpace((PVOID)aic, 0x1000u);
-                }
-            }
-        } else if (sub == 0x48u || sub == 0x50u || sub == 0x58u) {
-            /* TEMP-DIAG: strip before PR - enable dart-apciec1 bypass SIDs 253 & 255 (+254 on 0x58) + flush TLB + re-arm MSI */
-            uint32_t vecBase = (sub == 0x50u) ? 0u : 160u;
-            uint32_t bypassTcr = USB4_DART_REG_TCR_BYPASS_DART | USB4_DART_REG_TCR_BYPASS_DAPF;
-            uint32_t enMask7 = (1u << 29) | (1u << 31) | ((sub == 0x58u) ? (1u << 30) : 0u);
-            int flushRc = -99;
-            if (Port->DartApciec != NULL && Port->DartApciecLen >= 0x1800u) {
-                RegWrite32(Port->DartApciec, USB4_DART_REG_UNPROTECT, 1u);
-                RegWrite32(Port->DartApciec, USB4_DART_REG_TTBR(253u), 0u);
-                RegWrite32(Port->DartApciec, USB4_DART_REG_TCR(253u), bypassTcr);
-                RegWrite32(Port->DartApciec, USB4_DART_REG_TTBR(255u), 0u);
-                RegWrite32(Port->DartApciec, USB4_DART_REG_TCR(255u), bypassTcr);
-                if (sub == 0x58u) {
-                    RegWrite32(Port->DartApciec, USB4_DART_REG_TTBR(254u), 0u);
-                    RegWrite32(Port->DartApciec, USB4_DART_REG_TCR(254u), bypassTcr);
-                }
-                RegWrite32(Port->DartApciec, USB4_DART_REG_ENABLE_STREAMS(7u), enMask7);
-                KeMemoryBarrier();
-                if (Port->DartApciecLen >= 0xC000u) {
-                    RegWrite32(Port->DartApciec, 0x401Cu, 0xFFFFFFFFu);
-                    RegWrite32(Port->DartApciec, 0xBF40u, 0xFFFFFFFFu);
-                    RegWrite32(Port->DartApciec, 0xBFC0u, 0xFFFFFFFFu);
-                    RegWrite32(Port->DartApciec, USB4_DART_REG_V24_ERR_IRQ_STATUS, 0xFFFFFFFFu);
-                }
-                static const APPLE_USB4_MMIO_OPS kMmioOps = { KernelMmioRead32, KernelMmioWrite32 };
-                USB4_MMIO_WINDOW_CTX dartCtx = { Port->DartApciec, Port->DartApciecLen };
-                flushRc = apple_usb4_dart_apciec_flush_tlb(
-                    &kMmioOps, &dartCtx, (uint32_t)Port->DartApciecLen,
-                    Port->DartApciecState.VerMaj ? Port->DartApciecState.VerMaj : 2u,
-                    Port->DartApciecState.VerMaj ? Port->DartApciecState.VerMin : 4u);
-                KeMemoryBarrier();
-            }
-            AcioDiagClearT6050Errs(Port);
-            if (Port->ApciecPort0 != NULL && Port->ApciecPort0Len >= 0x4024u) {
-                RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, 0u);
-                RegWrite32(Port->ApciecPort0, APCIEC_PORT_INTMSK, 0xFFFFFFFFu);
-                RegWrite32(Port->ApciecPort0, 0x13Cu, 0u);
-                RegWrite32(Port->ApciecPort0, APCIEC_PORT_COUNTER_CTRL, APCIEC_PORT_COUNTER_ENABLE);
-                RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSIADDR, T6050_GICV2M_MSI_DOORBELL);
-                RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSIADDR_HI, 0u);
-                for (uint32_t v = 0u; v < 256u; v++) {
-                    RegWrite32(Port->ApciecPort0,
-                               APCIEC_PORT_MSIMAP + 4u * v,
-                               APCIEC_PORT_MSIMAP_EN | (vecBase + (v & 0xFu)));
-                }
-                AcioPulseApciecIntr2Axi(Ctx, Port);
-                RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, APCIEC_PORT_MSICFG_EN);
-                KeMemoryBarrier();
-            }
-            Out->Rc[0] = SafeRead32(Port->DartApciec, Port->DartApciecLen, USB4_DART_REG_TCR(253u));
-            Out->Rc[1] = SafeRead32(Port->DartApciec, Port->DartApciecLen, USB4_DART_REG_TCR(254u));
-            Out->Rc[2] = SafeRead32(Port->DartApciec, Port->DartApciecLen, USB4_DART_REG_TCR(255u));
-            Out->Rc[3] = SafeRead32(Port->DartApciec, Port->DartApciecLen, USB4_DART_REG_ENABLE_STREAMS(7u));
-            Out->Rc[4] = SafeRead32(Port->DartApciec, Port->DartApciecLen, 0x401Cu);
-            Out->Rc[5] = (uint32_t)flushRc;
-            Out->Rc[6] = vecBase;
-            Out->Rc[7] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, APCIEC_PORT_MSIMAP + 4u * 210u);
-        } else if (sub == 0x60u) {
-            /* TEMP-DIAG: strip before PR - Intr2Axi (0x2AC028000) RW-mask probe 0x00..0xFC (skip 0x80) + apcie0 Intr2Axi (0x411024000) RO diff */
-            ULONG p = 0u, nRw = 0u, nAp0 = 0u;
-            if (Port->ApciecIntr2Axi != NULL && Port->ApciecIntr2AxiLen >= 0x100u) {
-                for (ULONG off = 0u; off < 0x100u; off += 4u) {
-                    if (off == 0x80u) continue;
-                    uint32_t orig = RegRead32(Port->ApciecIntr2Axi, off);
-                    RegWrite32(Port->ApciecIntr2Axi, off, 0xFFFFFFFFu);
-                    KeMemoryBarrier();
-                    uint32_t ones = RegRead32(Port->ApciecIntr2Axi, off);
-                    RegWrite32(Port->ApciecIntr2Axi, off, orig);
-                    KeMemoryBarrier();
-                    if (ones != orig || orig != 0u) {
-                        if (p < 18u) AcioDiagStorePair(Out, p, (uint32_t)off, ones);
-                        p++;
-                        nRw++;
-                    }
-                }
-            }
-            {
-                PHYSICAL_ADDRESS ap0Pa;
-                ap0Pa.QuadPart = (LONGLONG)0x0000000411024000ULL;
-                volatile uint8_t *ap0 = (volatile uint8_t *)MmMapIoSpaceEx(
-                    ap0Pa, 0x1000u, PAGE_READONLY | PAGE_NOCACHE);
-                if (ap0 != NULL) {
-                    for (ULONG off = 0u; off < 0x100u; off += 4u) {
-                        uint32_t v = RegRead32(ap0, off);
-                        if (v != 0u) {
-                            if (p < 18u) AcioDiagStorePair(Out, p, 0xE0000000u | (uint32_t)off, v);
-                            p++;
-                            nAp0++;
-                        }
-                    }
-                    MmUnmapIoSpace((PVOID)ap0, 0x1000u);
-                }
-            }
-            Out->Fabric[0] = nRw;
-            Out->Fabric[1] = nAp0;
-            Out->Fabric[2] = p;
-            Out->Fabric[3] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, 0x10C0u);
-        }
-    } else if (Ctx->ChipId == 0x6050u && (Flags & 0x100000u) != 0u) {
-        /* TEMP-DIAG: knob 0x100000 - non-zero scan of ApciecRc, ApciecLtssm(reg6), Port0 0x100..0x200 & 0x4000..0x4100 */
-        for (ULONG i = 0u; i < 8u; i++) Out->Rc[i] = 0u;
-        for (ULONG i = 0u; i < 4u; i++) Out->Fabric[i] = 0u;
-        for (ULONG i = 0u; i < 6u; i++) Out->Ltssm[i] = 0u;
-        for (ULONG i = 0u; i < 6u; i++) Out->PcieAdp[i] = 0u;
-        if (Port->ApciecRc != NULL && Port->ApciecRcLen >= 0x200u) {
-            ULONG slot = 0u;
-            for (ULONG off = 0u; off < 0x200u && slot < 8u; off += 4u) {
-                if (off == 0x50u) continue;
-                uint32_t v = RegRead32(Port->ApciecRc, off);
-                if (v != 0u) Out->Rc[slot++] = ((uint32_t)off << 16) | (v & 0xFFFFu);
-            }
-        }
-        if (Port->ApciecLtssm != NULL && Port->ApciecLtssmLen >= 0x200u) {
-            ULONG slot = 0u;
-            for (ULONG off = 0u; off < 0x200u && slot < 4u; off += 4u) {
-                uint32_t v = RegRead32(Port->ApciecLtssm, off);
-                if (v != 0u) Out->Fabric[slot++] = ((uint32_t)off << 16) | (v & 0xFFFFu);
-            }
-        }
-        if (Port->ApciecPort0 != NULL && Port->ApciecPort0Len >= 0x4100u) {
-            ULONG slot = 0u;
-            for (ULONG off = 0x100u; off < 0x200u && slot < 6u; off += 4u) {
-                uint32_t v = RegRead32(Port->ApciecPort0, off);
-                if (v != 0u) Out->Ltssm[slot++] = ((uint32_t)off << 16) | (v & 0xFFFFu);
-            }
-            slot = 0u;
-            for (ULONG off = 0x4000u; off < 0x4100u && slot < 6u; off += 4u) {
-                uint32_t v = RegRead32(Port->ApciecPort0, off);
-                if (v != 0u) Out->PcieAdp[slot++] = ((uint32_t)(off - 0x4000u) << 16) | (v & 0xFFFFu);
-            }
-        }
-    } else if (Ctx->ChipId == 0x6050u && (Flags & 0x4000u) != 0u) {
-        /* TEMP-DIAG: knob 0x4000 - dump DART v2.4 SID0 fault record, Port0 MSI regs, MSIMAP[255] & MSICFG RW masks, Intr2Axi scan */
-        Out->Rc[0] = SafeRead32(Port->DartApciec, Port->DartApciecLen, 0x4000u);
-        Out->Rc[1] = SafeRead32(Port->DartApciec, Port->DartApciecLen, 0x704u);
-        Out->Rc[2] = SafeRead32(Port->DartApciec, Port->DartApciecLen, 0x8000u);
-        Out->Rc[3] = SafeRead32(Port->DartApciec, Port->DartApciecLen, 0x8008u);
-        Out->Rc[4] = SafeRead32(Port->DartApciec, Port->DartApciecLen, 0x800Cu);
-        Out->Rc[5] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, APCIEC_PORT_INTSTAT);
-        Out->Rc[6] = SafeRead32(Port->ApciecIntr2Axi, Port->ApciecIntr2AxiLen, 0x00u);
-        Out->Rc[7] = SafeRead32(Port->ApciecIntr2Axi, Port->ApciecIntr2AxiLen, 0x84u);
-        Out->Fabric[0] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, APCIEC_PORT_MSICFG);
-        Out->Fabric[1] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, APCIEC_PORT_MSIADDR);
-        Out->Fabric[2] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, APCIEC_PORT_MSIADDR_HI);
-        Out->Fabric[3] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len,
-                                    APCIEC_PORT_MSIMAP + 4u * (T6050_GICV2M_SPI_BASE + 2u));
-        Out->Ltssm[0] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, APCIEC_PORT_MSIMAP + 4u * 18u);
-        uint32_t msimapMask = 0xDEAD2550u;
-        uint32_t msicfgMask = 0xDEAD1240u;
-        if (Port->ApciecPort0 != NULL && Port->ApciecPort0Len >= 0x3C00u) {
-            uint32_t saved255 = RegRead32(Port->ApciecPort0, APCIEC_PORT_MSIMAP + 4u * 255u);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSIMAP + 4u * 255u, 0xFFFFFFFFu);
-            KeMemoryBarrier();
-            msimapMask = RegRead32(Port->ApciecPort0, APCIEC_PORT_MSIMAP + 4u * 255u);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSIMAP + 4u * 255u, saved255);
-            uint32_t savedCfg = RegRead32(Port->ApciecPort0, APCIEC_PORT_MSICFG);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, 0xFFFFFFFEu);
-            KeMemoryBarrier();
-            msicfgMask = RegRead32(Port->ApciecPort0, APCIEC_PORT_MSICFG);
-            RegWrite32(Port->ApciecPort0, APCIEC_PORT_MSICFG, savedCfg);
-            KeMemoryBarrier();
-        }
-        Out->Ltssm[1] = msimapMask;
-        Out->Ltssm[2] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, APCIEC_PORT_INTMSK);
-        Out->Ltssm[3] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, 0x13Cu);
-        Out->Ltssm[4] = msicfgMask;
-        Out->Ltssm[5] = SafeRead32(Port->ApciecRc, Port->ApciecRcLen, 0x40u);
-        for (ULONG i = 0u; i < 6u; i++) Out->PcieAdp[i] = 0u;
-        if (Port->ApciecIntr2Axi != NULL && Port->ApciecIntr2AxiLen >= 0x200u) {
-            ULONG slot = 0u;
-            for (ULONG off = 0u; off < 0x200u && slot < 6u; off += 4u) {
-                uint32_t v = RegRead32(Port->ApciecIntr2Axi, off);
-                if (v != 0u) {
-                    Out->PcieAdp[slot++] = ((uint32_t)off << 16) | (v & 0xFFFFu);
-                }
-            }
-        }
-    } else if (Ctx->ChipId == 0x6050u && (Flags & 0x100u) != 0u) {
-        /* TEMP-DIAG: MSI/Intr2Axi/RC+0x3C/06:00.0/07:00.0 cap+table dump */
-        for (ULONG i = 0u; i < 8u; i++) {
-            Out->Rc[i] = Port->DiagMsiProbe[i];
-        }
-        Out->Fabric[0] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, APCIEC_PORT_INTMSK);
-        Out->Fabric[1] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, APCIEC_PORT_MSIBASE);
-        Out->Fabric[2] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len,
-                                    APCIEC_PORT_MSIMAP + 4u * (T6050_GICV2M_SPI_BASE + 1u));
-        Out->Fabric[3] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, APCIEC_PORT_COUNTER_CTRL);
-        AcioDiagReadPciMsi(Ctx, Port, 0x700000u, Out->Ltssm);
-        AcioDiagReadPciMsi(Ctx, Port, 0x600000u, Out->PcieAdp);
-    } else if (Ctx->ChipId == 0x6050u) {
+    if (Ctx->ChipId == 0x6050u) {
         Out->Ltssm[0] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, APCIEC_PORT_MSICFG);
         Out->Ltssm[1] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, APCIEC_PORT_MSIADDR);
         Out->Ltssm[2] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, APCIEC_PORT_MSIADDR_HI);
@@ -3334,11 +2354,9 @@ static void AcioApciecDiagRun(
                                    APCIEC_PORT_MSIMAP + 4u * T6050_GICV2M_SPI_BASE);
         Out->Ltssm[4] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len,
                                    APCIEC_PORT_MSIMAP + 4u * (T6050_GICV2M_SPI_BASE + 1u));
-        Out->Ltssm[5] = Port->DiagMsiProbe[11];
-        for (ULONG i = 0; i < 6u; i++) Out->PcieAdp[i] = SafeRead32(Port->PcieAdapter, Port->PcieAdapterLen, kPcieAdpOff[i]);
-    } else {
-        for (ULONG i = 0; i < 6u; i++) Out->PcieAdp[i] = SafeRead32(Port->PcieAdapter, Port->PcieAdapterLen, kPcieAdpOff[i]);
+        Out->Ltssm[5] = SafeRead32(Port->ApciecPort0, Port->ApciecPort0Len, APCIEC_PORT_INTSTAT);
     }
+    for (ULONG i = 0; i < 6u; i++) Out->PcieAdp[i] = SafeRead32(Port->PcieAdapter, Port->PcieAdapterLen, kPcieAdpOff[i]);
     for (ULONG i = 0; i < 8u; i++)  Out->Ecam0[i]   = SafeRead32(Port->ApciecEcam, Port->ApciecEcamLen, kEcam0Off[i]);
     for (ULONG i = 0; i < 4u; i++)  Out->Ecam0Link[i] = SafeRead32(Port->ApciecEcam, Port->ApciecEcamLen, kEcam0Lnk[i]);
     Out->Ecam0LnkCtl2 = SafeRead32(Port->ApciecEcam, Port->ApciecEcamLen, 0xA0u);
@@ -5641,9 +4659,40 @@ static void AcioLstxSetMux(PAPPLE_USB4_DEVICE_CONTEXT Ctx, uint32_t PortIndex,
 
 static void AcioStopPort(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE Port)
 {
+    BOOLEAN hadT6050Pcie = (Ctx->ChipId == 0x6050u &&
+                            (Port->PcieTunnelActive != 0u ||
+                             Port->PcieLinkUp != 0u ||
+                             Port->PcieEnum.EndpointCount > 0u ||
+                             Port->LastRescannedBdfCount > 0u ||
+                             Port->DartApciecState.Active != 0u)) ? TRUE : FALSE;
+
     if (Port->PipeRoutedUsb4 && !Port->ProxyUsb4Only) {
         (void)SetTypecPipeTarget(Port->PortIndex, APPLE_TYPEC_PIPE_DUMMY);
         Port->PipeRoutedUsb4 = 0;
+    }
+    if (hadT6050Pcie) {
+        /* Stop LTSSM while APPCLK and ATC_PCIE are still active, then read
+         * downstream ECAM 01:00.0 so EL2 fences BAR64/BAR32 back to its UR
+         * guard hook across all CPUs before APPCLK or PMGR_PS_OFF can wedge
+         * any in-flight USBXHCI/stornvme BAR access. Queue a BusRelations
+         * rescan so Windows pci.sys cleanly surprise-removes the children. */
+        if (Port->ApciecPort0 != NULL && Port->ApciecPort0Len >= 0x1090u &&
+            Port->Powered && Port->CioResetDone &&
+            (RegRead32(Port->ApciecPort0, APCIEC_PORT_STATUS) & APCIEC_PORT_STATUS_READY) != 0u) {
+            RegWrite32(Port->ApciecPort0, APCIEC_PORT_LTSSMCTL,
+                       RegRead32(Port->ApciecPort0, APCIEC_PORT_LTSSMCTL) & ~APCIEC_PORT_LTSSMCTL_START);
+            DelayUs(2000u);
+        }
+        if (Port->ApciecEcam != NULL && Port->ApciecEcamLen >= 0x100004u) {
+            (void)RegRead32(Port->ApciecEcam, 0x100000u);
+        }
+        RtlZeroMemory(&Port->PcieEnum, sizeof(Port->PcieEnum));
+        Port->LastRescannedBdfCount = 0u;
+        Port->PcieLinkUp = 0;
+        Port->PcieTunnelActive = 0;
+        if (!Ctx->Stopping) {
+            AcioRescanHostPciBridge(Ctx, Port);
+        }
     }
     /* Quiesce T6050 tunneled PCIe-C while NHI is still alive so the tunnel reset handshake completes. */
     AcioT6050ApciecStopTunnel(Ctx, Port);
@@ -6178,7 +5227,6 @@ BOOLEAN AppleUsb4EvtInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
             uint32_t unmasked = pint & ~pmsk;
             if (unmasked != 0u) {
                 RegWrite32(port->ApciecPort0, APCIEC_PORT_INTSTAT, unmasked);
-                port->DiagMsiProbe[7] |= unmasked;
                 InterlockedIncrement(&port->IrqCount);
             }
         }
@@ -6935,18 +5983,39 @@ NTSTATUS AppleUsb4EvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState
     /* Taking Lock also fences any hardware IOCTL already past its Stopping check. */
     WdfWaitLockAcquire(ctx->Lock, NULL);
     POWER_ACTION powerAction = WdfDeviceGetSystemPowerAction(Device);
+    BOOLEAN isSystemPowerDown =
+        (powerAction == PowerActionHibernate ||
+         powerAction == PowerActionShutdown ||
+         powerAction == PowerActionShutdownReset ||
+         powerAction == PowerActionShutdownOff) ? TRUE : FALSE;
     if (TargetState == WdfPowerDeviceD3Final ||
         (TargetState == WdfPowerDeviceD3 &&
          (powerAction == PowerActionHibernate ||
           powerAction == PowerActionShutdownOff))) {
         /* Hibernate (S4), Fast Startup, or final disable/remove (D3Final):
          * stop ACIO cleanly under Lock while hardware is still powered (README U1-U3).
-         * Warm S0ix preserves live tunnels. */
+         * Warm S0ix preserves live tunnels. On system shutdown/restart/hibernate,
+         * keep any port with an active tunneled PCIe hierarchy powered so sibling
+         * PCIe children (e.g. stornvme.sys on a TB4 NVMe) finish BAR shutdown
+         * before PSCI SYSTEM_OFF/SYSTEM_RESET without an SError; cold S4/Fast
+         * Startup resume resets software state in D0Entry via Usb4PortLostPowerLocked(). */
         for (uint32_t p = 0; p < APPLE_USB4_MAX_PORTS; p++) {
             PAPPLE_USB4_PORT_STATE port = &ctx->Ports[p];
-            if (port->Present && port->State != APPLE_USB4_STATE_OFF) {
-                AcioStopPort(ctx, port);
+            if (!port->Present || port->State == APPLE_USB4_STATE_OFF) {
+                continue;
             }
+            BOOLEAN hasLivePcie =
+                (port->PcieTunnelActive != 0u ||
+                 port->PcieLinkUp != 0u ||
+                 port->PcieEnum.EndpointCount > 0u ||
+                 port->DartApciecState.Active != 0u) ? TRUE : FALSE;
+            if (isSystemPowerDown && hasLivePcie) {
+                USB4_LOG(DPFLTR_INFO_LEVEL,
+                         "D0Exit: preserving port%u active PCIe tunnel for powerAction=%u\n",
+                         p, (unsigned)powerAction);
+                continue;
+            }
+            AcioStopPort(ctx, port);
         }
     }
     WdfWaitLockRelease(ctx->Lock);

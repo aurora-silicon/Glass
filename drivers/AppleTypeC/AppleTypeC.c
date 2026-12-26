@@ -4241,9 +4241,12 @@ NTSTATUS AppleTypeCEvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Targ
     }
     /* Fence: a hardware IOCTL already past its Stopping check finishes here (README Q4). */
     WdfWaitLockAcquire(ctx->Lock, NULL);
-    if (ctx->Profile != NULL && ctx->Profile->IsT6050ComboPhy) {
+    POWER_ACTION powerAction = WdfDeviceGetSystemPowerAction(Device);
+    if (ctx->Profile != NULL && ctx->Profile->IsT6050ComboPhy &&
+        TargetState == WdfPowerDeviceD3Final &&
+        powerAction == PowerActionNone) {
         for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
-            if (ctx->Ports[p].Present) {
+            if (ctx->Ports[p].Present && !ctx->Ports[p].T6050CioPrepared) {
                 T6050ComboStop(ctx, &ctx->Ports[p]);
                 ctx->Ports[p].ActivePhyMode = APPLE_TYPEC_MODE_OFF;
             }
@@ -4257,8 +4260,8 @@ NTSTATUS AppleTypeCEvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Targ
     WdfWaitLockRelease(ctx->Lock);
     ctx->HibernateExit =
         (TargetState == WdfPowerDeviceD3 &&
-         (WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate ||
-          WdfDeviceGetSystemPowerAction(Device) == PowerActionShutdownOff)) ? TRUE : FALSE;
+         (powerAction == PowerActionHibernate ||
+          powerAction == PowerActionShutdownOff)) ? TRUE : FALSE;
     return STATUS_SUCCESS;
 }
 

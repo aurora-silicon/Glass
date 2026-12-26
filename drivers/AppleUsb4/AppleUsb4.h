@@ -224,8 +224,6 @@ typedef struct _APPLE_USB4_PORT_STATE {
     APPLE_USB4_PCIE_ENUM_RESULT  PcieEnum;
     uint32_t                     LastRescannedBdfCount;
     uint32_t                     DiagBarProbe[3];
-    /* TEMP-DIAG: strip before PR */
-    uint32_t                     DiagMsiProbe[12];
 
     uint32_t        TxPackets;
     uint32_t        RxPackets;
