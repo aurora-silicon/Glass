@@ -8,13 +8,14 @@
 
 /* T8103 (Apple M1 / J313, J293, J274, J456) cluster OPP ladders.
  * Matches Linux t8103.dtsi (ecluster_opp 1..5, pcluster_opp 1..12 non-turbo;
- * opp13..15 3096..3204 MHz require CPU deep-sleep core-count gating). */
+ * opp13..15 3096..3204 MHz are turbo-mode states unlocked only when active
+ * SMC thermal monitoring protects the package). */
 static const uint32_t kT8103EcpuMhz[6] = {
     0u, 600u, 972u, 1332u, 1704u, 2064u
 };
-static const uint32_t kT8103PcpuMhz[13] = {
-    0u,    600u,  828u,  1056u, 1284u, 1500u, 1728u,
-    1956u, 2184u, 2388u, 2592u, 2772u, 2988u
+static const uint32_t kT8103PcpuMhz[16] = {
+    0u,    600u,  828u,  1056u, 1284u, 1500u, 1728u, 1956u,
+    2184u, 2388u, 2592u, 2772u, 2988u, 3096u, 3144u, 3204u
 };
 static const char kT8103DieKeys[5][4] = {
     { 'T', 'p', '0', '1' },
@@ -28,7 +29,7 @@ static const char kT8103SkinKeys[2][4] = {
     { 'T', 's', '0', 'S' },
 };
 
-/* T8152 (Apple M6 / J804) cluster OPP ladders. Index 0 unused; state 1 = 300 MHz;
+/* T8152 (Apple M6 / J804, J873g) cluster OPP ladders. Index 0 unused; state 1 = 300 MHz;
  * states 2..8 (ECPU0) and 2..21 (PCPU0) match ADT voltage-states1/5-sram. */
 static const uint32_t kT8152EcpuMhz[9] = {
     0u, 300u, 972u, 1152u, 1584u, 1980u, 2304u, 2640u, 2940u
@@ -38,10 +39,15 @@ static const uint32_t kT8152PcpuMhz[22] = {
     3216u, 3468u, 3696u, 3924u, 4092u, 4272u, 4416u, 4476u,
     4512u, 4536u, 4584u, 4644u, 4692u, 4788u
 };
-static const char kT8152DieKeys[4][4] = {
+/* Verified on J804/J873g (AppleCpuFreqPep + Aura boot_j873.py TCMb/Tg0a/Tg0b). */
+static const char kT8152DieKeys[8][4] = {
+    { 'T', 'C', 'M', 'b' },
     { 'T', 'V', 'D', '0' },
     { 'T', 'p', '0', '0' },
+    { 'T', 'e', '0', '4' },
     { 'T', 'g', '0', '4' },
+    { 'T', 'g', '0', 'a' },
+    { 'T', 'g', '0', 'b' },
     { 'T', 'a', '0', '0' },
 };
 static const char kT8152SkinKeys[2][4] = {
@@ -49,7 +55,7 @@ static const char kT8152SkinKeys[2][4] = {
     { 'T', 's', '1', 'P' },
 };
 
-/* T8142 (Apple M5) cluster OPP ladders. Index 0 unused; state 1 = 300 MHz.
+/* T8142 (Apple M5 / J704, J813, J815) cluster OPP ladders. Index 0 unused; state 1 = 300 MHz.
  * E8 (2964 MHz) and E9 (3048 MHz) match ADT pmgr J813_CPU_OPP_KHZ[0]. */
 static const uint32_t kT8142EcpuMhz[10] = {
     0u, 300u, 972u, 1152u, 1584u, 1992u, 2352u, 2700u, 2964u, 3048u
@@ -58,10 +64,16 @@ static const uint32_t kT8142PcpuMhz[21] = {
     0u, 300u, 1308u, 1608u, 1932u, 2220u, 2508u, 2820u, 3072u, 3300u, 3516u,
     3720u, 3876u, 4020u, 4176u, 4248u, 4272u, 4332u, 4428u, 4416u, 4464u
 };
-static const char kT8142DieKeys[4][4] = {
+/* Verified on J704/J813/J815 (Linux t8142-j704-hwmon.dtsi, t8142-j815.dts, AppleSmcSensors). */
+static const char kT8142DieKeys[9][4] = {
     { 'T', 'V', 'D', '0' },
     { 'T', 'p', '0', '0' },
+    { 'T', 'e', '0', '4' },
+    { 'T', 'p', '0', '4' },
+    { 'T', 'p', '0', 'C' },
     { 'T', 'g', '0', '4' },
+    { 'T', 'g', '0', 'U' },
+    { 'T', 'g', '0', 'X' },
     { 'T', 'a', '0', '0' },
 };
 static const char kT8142SkinKeys[2][4] = {
@@ -89,12 +101,100 @@ static const uint32_t kT6031PcpuMhz[22] = {
     2616u, 2808u, 2988u, 3144u, 3288u, 3420u, 3516u, 3576u,
     3624u, 3708u, 3780u, 3864u, 3960u, 4056u
 };
-static const char kT6031DieKeys[10][4] = {
+/* Verified live M3 Pro/Max die & fabric sensors (Linux t6030/t6031.dtsi + AppleSmcGpio;
+ * excludes boot-latched peak-hold Tf*6 and burst-spiky Tp3P). */
+static const char kT6031DieKeys[13][4] = {
     { 'T', 'V', 'D', '0' }, { 'T', 'p', '0', 'b' },
     { 'T', 'p', '2', 'A' }, { 'T', 'f', '0', '4' },
-    { 'T', 'f', '4', '4' }, { 'T', 'g', '0', '4' },
-    { 'T', 'g', '0', 'C' }, { 'T', 'g', '1', '6' },
-    { 'T', 'g', '2', '1' }, { 'T', 'g', '3', '3' },
+    { 'T', 'f', '1', '4' }, { 'T', 'f', '2', '4' },
+    { 'T', 'f', '3', '4' }, { 'T', 'f', '4', '4' },
+    { 'T', 'g', '0', '4' }, { 'T', 'g', '0', 'C' },
+    { 'T', 'g', '1', '6' }, { 'T', 'g', '2', '1' },
+    { 'T', 'g', '3', '3' },
+};
+
+/* T6000 / T6001 / T6002 (Apple M1 Pro / Max / Ultra) SMC die keys verified in
+ * Linux t600x-j314-j316.dtsi (Te01 E-cluster, Tp01..Tp0H P0, Tp0L..Tp0b P1,
+ * Tg04/Tg0C GPU reading 0 C when GPU off) + AppleSmcGpio TCMb/TVD0. */
+static const char kT6000DieKeys[15][4] = {
+    { 'T', 'C', 'M', 'b' }, { 'T', 'V', 'D', '0' },
+    { 'T', 'e', '0', '1' },
+    { 'T', 'p', '0', '1' }, { 'T', 'p', '0', '5' },
+    { 'T', 'p', '0', '9' }, { 'T', 'p', '0', 'D' },
+    { 'T', 'p', '0', 'H' }, { 'T', 'p', '0', 'L' },
+    { 'T', 'p', '0', 'P' }, { 'T', 'p', '0', 'T' },
+    { 'T', 'p', '0', 'X' }, { 'T', 'p', '0', 'b' },
+    { 'T', 'g', '0', '4' }, { 'T', 'g', '0', 'C' },
+};
+
+/* T6020 / T6021 / T6022 (Apple M2 Pro / Max / Ultra) SMC die keys verified across
+ * Linux t8112.dtsi/t8112-j413.dts, AppleSmcGpio, and M2 Pro/Max/Ultra SMC sweeps. */
+static const char kT6020DieKeys[17][4] = {
+    { 'T', 'C', 'M', 'b' }, { 'T', 'V', 'D', '0' },
+    { 'T', 'e', '0', '5' },
+    { 'T', 'p', '0', '1' }, { 'T', 'p', '0', '5' },
+    { 'T', 'p', '0', '9' }, { 'T', 'p', '0', 'D' },
+    { 'T', 'p', '0', 'X' }, { 'T', 'p', '0', 'b' },
+    { 'T', 'p', '0', 'f' }, { 'T', 'p', '0', 'j' },
+    { 'T', 'p', '1', 'h' }, { 'T', 'p', '1', 'l' },
+    { 'T', 'p', '1', 'p' }, { 'T', 'p', '1', 't' },
+    { 'T', 'g', '0', 'f' }, { 'T', 'g', '0', 'j' },
+};
+
+/* T8132 (Apple M4 / J604, J713, J715, J623, J624, J773g) SMC die & skin keys
+ * verified in Linux t8132-j604-hwmon-rails.dtsi live macOS 26B123 SMC sweep
+ * (excludes burst-spiky Tp3P). */
+static const char kT8132DieKeys[14][4] = {
+    { 'T', 'C', 'M', 'b' }, { 'T', 'V', 'D', '0' },
+    { 'T', 'e', '0', '5' }, { 'T', 'e', '0', '9' },
+    { 'T', 'e', '0', 'H' }, { 'T', 'e', '0', 'S' },
+    { 'T', 'p', '0', '1' }, { 'T', 'p', '0', '5' },
+    { 'T', 'p', '0', '9' }, { 'T', 'p', '0', 'D' },
+    { 'T', 'p', '0', 'V' }, { 'T', 'p', '0', 'Y' },
+    { 'T', 'p', '0', 'b' }, { 'T', 'p', '0', 'e' },
+};
+static const char kT8132SkinKeys[3][4] = {
+    { 'T', 's', '0', 'P' },
+    { 'T', 's', '0', 'S' },
+    { 'T', 's', '1', 'P' },
+};
+
+/* T6040 / T6041 (Apple M4 Pro / M4 Max) SMC die keys verified in Linux
+ * t6040-gpu-thermal.dtsi, t6041-j614c-j616c.dtsi, and t604x-j614-j616.dtsi
+ * (Tex* E-cluster, Tpx* P0/P1 clusters, Tg* hottest GPU sensors, TCMb/TVD0). */
+static const char kT6040DieKeys[14][4] = {
+    { 'T', 'C', 'M', 'b' }, { 'T', 'V', 'D', '0' },
+    { 'T', 'e', 'x', '0' }, { 'T', 'e', 'x', '2' },
+    { 'T', 'p', 'x', '0' }, { 'T', 'p', 'x', '2' },
+    { 'T', 'p', 'x', '4' }, { 'T', 'p', 'x', '8' },
+    { 'T', 'p', 'x', 'A' }, { 'T', 'p', 'x', 'C' },
+    { 'T', 'g', '0', '5' }, { 'T', 'g', '0', 'S' },
+    { 'T', 'g', '0', 'k' }, { 'T', 'g', '1', 'V' },
+};
+
+/* T6050 / T6051 (Apple M5 Pro / M5 Max) SMC die keys verified in Linux
+ * t6050-die0.dtsi (TCMb SMC hotspot) and drivers/gpu/drm/asahi/g17/thermal.rs
+ * (J714_HOTSPOT_ZONE TCMb + J714_GPU_DIE_ZONES Tg08..Tg43) + M5 CPU keys. */
+static const char kT6050DieKeys[13][4] = {
+    { 'T', 'C', 'M', 'b' }, { 'T', 'V', 'D', '0' },
+    { 'T', 'p', '0', '0' }, { 'T', 'p', '0', '4' },
+    { 'T', 'e', '0', '4' },
+    { 'T', 'g', '0', '8' }, { 'T', 'g', '1', '2' },
+    { 'T', 'g', '0', 'O' }, { 'T', 'g', '0', 'X' },
+    { 'T', 'g', '2', '9' }, { 'T', 'g', '2', 'P' },
+    { 'T', 'g', '1', 'U' }, { 'T', 'g', '4', '3' },
+};
+
+/* Curated universal live die-key fallback set used ONLY if zero SoC-specific
+ * keys respond on an unforeseen sibling SKU (excludes peak-hold Tf*6 and
+ * burst-spiky TCMz/Tp3P). */
+static const char kUniversalFallbackDieKeys[11][4] = {
+    { 'T', 'C', 'M', 'b' }, { 'T', 'V', 'D', '0' },
+    { 'T', 'p', '0', '0' }, { 'T', 'p', '0', '1' },
+    { 'T', 'p', '0', '5' }, { 'T', 'p', '0', 'b' },
+    { 'T', 'e', '0', '4' }, { 'T', 'e', '0', '5' },
+    { 'T', 'f', '0', '4' }, { 'T', 'p', 'x', '0' },
+    { 'T', 'e', 'x', '0' },
 };
 
 /* ---- Declarative SoC Profiles -------------------------------------------- */
@@ -121,6 +221,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8142 = {
             .LowestNonlinearState = 2u,
             .MaxState = 9u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 525u,
             .StateTableLen = 10u,
             .StateMhz = kT8142EcpuMhz,
             .ThermalMaxState = { 9u, 7u, 6u, 5u },
@@ -138,6 +239,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8142 = {
             .MaxState = 20u,
             /* P19 (4416 MHz @ 1125 mV) is dominated by P18 (4428 MHz @ 1090 mV). */
             .SkipStateMask = (1u << 19),
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 21u,
             .StateMhz = kT8142PcpuMhz,
             .ThermalMaxState = { 20u, 12u, 10u, 9u },
@@ -157,7 +259,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8142 = {
         .SkinWarmUpDc = 480, .SkinWarmDnDc = 450,
         .SkinHotUpDc  = 520, .SkinHotDnDc  = 490,
         .SkinCritUpDc = 560, .SkinCritDnDc = 530,
-        .DieSmcKeyCount = 4u,
+        .DieSmcKeyCount = 9u,
         .DieSmcKeys = kT8142DieKeys,
         .SkinSmcKeyCount = 2u,
         .SkinSmcKeys = kT8142SkinKeys,
@@ -185,6 +287,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6031 = {
             .LowestNonlinearState = 1u,
             .MaxState = 6u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 550u,
             .StateTableLen = 7u,
             .StateMhz = kT6031EcpuMhz,
             .ThermalMaxState = { 6u, 5u, 4u, 2u },
@@ -200,6 +303,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6031 = {
             .LowestNonlinearState = 2u,
             .MaxState = 21u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 22u,
             .StateMhz = kT6031PcpuMhz,
             .ThermalMaxState = { 21u, 18u, 13u, 8u },
@@ -215,6 +319,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6031 = {
             .LowestNonlinearState = 2u,
             .MaxState = 21u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 22u,
             .StateMhz = kT6031PcpuMhz,
             .ThermalMaxState = { 21u, 18u, 13u, 8u },
@@ -225,10 +330,10 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6031 = {
         .DieHotUpDc  = 980,  .DieHotDnDc  = 940,
         .DieCritUpDc = 1040, .DieCritDnDc = 1000,
         .UseSkinTemp = false,
-        .DieSmcKeyCount = 10u,
+        .DieSmcKeyCount = 13u,
         .DieSmcKeys = kT6031DieKeys,
-        .SkinSmcKeyCount = 0u,
-        .SkinSmcKeys = NULL,
+        .SkinSmcKeyCount = 2u,
+        .SkinSmcKeys = kT8103SkinKeys,
     },
 };
 
@@ -253,6 +358,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8152 = {
             .LowestNonlinearState = 2u,
             .MaxState = 8u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 525u,
             .StateTableLen = 9u,
             .StateMhz = kT8152EcpuMhz,
             .ThermalMaxState = { 8u, 7u, 6u, 5u },
@@ -268,6 +374,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8152 = {
             .LowestNonlinearState = 2u,
             .MaxState = 21u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 22u,
             .StateMhz = kT8152PcpuMhz,
             .ThermalMaxState = { 21u, 14u, 11u, 9u },
@@ -281,7 +388,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8152 = {
         .SkinWarmUpDc = 480, .SkinWarmDnDc = 450,
         .SkinHotUpDc  = 520, .SkinHotDnDc  = 490,
         .SkinCritUpDc = 560, .SkinCritDnDc = 530,
-        .DieSmcKeyCount = 4u,
+        .DieSmcKeyCount = 8u,
         .DieSmcKeys = kT8152DieKeys,
         .SkinSmcKeyCount = 2u,
         .SkinSmcKeys = kT8152SkinKeys,
@@ -309,6 +416,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6030 = {
             .LowestNonlinearState = 2u,
             .MaxState = 8u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 550u,
             .StateTableLen = 9u,
             .StateMhz = kT6030EcpuMhz,
             .ThermalMaxState = { 8u, 6u, 5u, 3u },
@@ -324,6 +432,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6030 = {
             .LowestNonlinearState = 2u,
             .MaxState = 20u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 21u,
             .StateMhz = kT6030PcpuMhz,
             .ThermalMaxState = { 20u, 17u, 13u, 8u },
@@ -334,10 +443,10 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6030 = {
         .DieHotUpDc  = 980,  .DieHotDnDc  = 940,
         .DieCritUpDc = 1040, .DieCritDnDc = 1000,
         .UseSkinTemp = false,
-        .DieSmcKeyCount = 10u,
+        .DieSmcKeyCount = 13u,
         .DieSmcKeys = kT6031DieKeys,
-        .SkinSmcKeyCount = 0u,
-        .SkinSmcKeys = NULL,
+        .SkinSmcKeyCount = 2u,
+        .SkinSmcKeys = kT8103SkinKeys,
     },
 };
 
@@ -363,6 +472,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8103 = {
             .LowestNonlinearState = 2u,
             .MaxState = 5u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 550u,
             .StateTableLen = 6u,
             .StateMhz = kT8103EcpuMhz,
             .ThermalMaxState = { 5u, 4u, 3u, 2u },
@@ -377,8 +487,11 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8103 = {
             .MinState = 1u,
             .LowestNonlinearState = 2u,
             .MaxState = 12u,
+            .TurboMaxState = 15u,
+            .UnmanagedMaxState = 12u,
             .SkipStateMask = 0u,
-            .StateTableLen = 13u,
+            .IpcWeightPermille = 1000u,
+            .StateTableLen = 16u,
             .StateMhz = kT8103PcpuMhz,
             .ThermalMaxState = { 12u, 10u, 8u, 6u },
         },
@@ -428,6 +541,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6000 = {
             .LowestNonlinearState = 1u,
             .MaxState = 5u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 550u,
             .StateTableLen = 6u,
             .StateMhz = kT6000EcpuMhz,
             .ThermalMaxState = { 5u, 4u, 3u, 2u },
@@ -443,6 +557,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6000 = {
             .LowestNonlinearState = 2u,
             .MaxState = 15u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 16u,
             .StateMhz = kT6000PcpuMhz,
             .ThermalMaxState = { 15u, 12u, 9u, 6u },
@@ -458,6 +573,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6000 = {
             .LowestNonlinearState = 2u,
             .MaxState = 15u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 16u,
             .StateMhz = kT6000PcpuMhz,
             .ThermalMaxState = { 15u, 12u, 9u, 6u },
@@ -468,10 +584,10 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6000 = {
         .DieHotUpDc  = 980,  .DieHotDnDc  = 940,
         .DieCritUpDc = 1040, .DieCritDnDc = 1000,
         .UseSkinTemp = false,
-        .DieSmcKeyCount = 0u,
-        .DieSmcKeys = NULL,
-        .SkinSmcKeyCount = 0u,
-        .SkinSmcKeys = NULL,
+        .DieSmcKeyCount = 15u,
+        .DieSmcKeys = kT6000DieKeys,
+        .SkinSmcKeyCount = 2u,
+        .SkinSmcKeys = kT8103SkinKeys,
     },
 };
 
@@ -497,6 +613,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6001 = {
             .LowestNonlinearState = 1u,
             .MaxState = 5u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 550u,
             .StateTableLen = 6u,
             .StateMhz = kT6000EcpuMhz,
             .ThermalMaxState = { 5u, 4u, 3u, 2u },
@@ -512,6 +629,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6001 = {
             .LowestNonlinearState = 2u,
             .MaxState = 15u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 16u,
             .StateMhz = kT6000PcpuMhz,
             .ThermalMaxState = { 15u, 12u, 9u, 6u },
@@ -527,6 +645,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6001 = {
             .LowestNonlinearState = 2u,
             .MaxState = 15u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 16u,
             .StateMhz = kT6000PcpuMhz,
             .ThermalMaxState = { 15u, 12u, 9u, 6u },
@@ -537,10 +656,10 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6001 = {
         .DieHotUpDc  = 980,  .DieHotDnDc  = 940,
         .DieCritUpDc = 1040, .DieCritDnDc = 1000,
         .UseSkinTemp = false,
-        .DieSmcKeyCount = 0u,
-        .DieSmcKeys = NULL,
-        .SkinSmcKeyCount = 0u,
-        .SkinSmcKeys = NULL,
+        .DieSmcKeyCount = 15u,
+        .DieSmcKeys = kT6000DieKeys,
+        .SkinSmcKeyCount = 2u,
+        .SkinSmcKeys = kT8103SkinKeys,
     },
 };
 
@@ -566,6 +685,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6002 = {
             .LowestNonlinearState = 1u,
             .MaxState = 5u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 550u,
             .StateTableLen = 6u,
             .StateMhz = kT6000EcpuMhz,
             .ThermalMaxState = { 5u, 4u, 3u, 2u },
@@ -581,6 +701,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6002 = {
             .LowestNonlinearState = 2u,
             .MaxState = 15u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 16u,
             .StateMhz = kT6000PcpuMhz,
             .ThermalMaxState = { 15u, 12u, 9u, 6u },
@@ -596,6 +717,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6002 = {
             .LowestNonlinearState = 2u,
             .MaxState = 15u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 16u,
             .StateMhz = kT6000PcpuMhz,
             .ThermalMaxState = { 15u, 12u, 9u, 6u },
@@ -611,6 +733,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6002 = {
             .LowestNonlinearState = 1u,
             .MaxState = 5u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 550u,
             .StateTableLen = 6u,
             .StateMhz = kT6000EcpuMhz,
             .ThermalMaxState = { 5u, 4u, 3u, 2u },
@@ -626,6 +749,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6002 = {
             .LowestNonlinearState = 2u,
             .MaxState = 15u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 16u,
             .StateMhz = kT6000PcpuMhz,
             .ThermalMaxState = { 15u, 12u, 9u, 6u },
@@ -641,6 +765,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6002 = {
             .LowestNonlinearState = 2u,
             .MaxState = 15u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 16u,
             .StateMhz = kT6000PcpuMhz,
             .ThermalMaxState = { 15u, 12u, 9u, 6u },
@@ -651,8 +776,8 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6002 = {
         .DieHotUpDc  = 980,  .DieHotDnDc  = 940,
         .DieCritUpDc = 1040, .DieCritDnDc = 1000,
         .UseSkinTemp = false,
-        .DieSmcKeyCount = 0u,
-        .DieSmcKeys = NULL,
+        .DieSmcKeyCount = 15u,
+        .DieSmcKeys = kT6000DieKeys,
         .SkinSmcKeyCount = 0u,
         .SkinSmcKeys = NULL,
     },
@@ -697,6 +822,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8112 = {
             .LowestNonlinearState = 2u,
             .MaxState = 7u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 550u,
             .StateTableLen = 8u,
             .StateMhz = kT8112EcpuMhz,
             .ThermalMaxState = { 7u, 6u, 5u, 3u },
@@ -712,6 +838,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8112 = {
             .LowestNonlinearState = 2u,
             .MaxState = 17u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 18u,
             .StateMhz = kT8112PcpuMhz,
             .ThermalMaxState = { 17u, 14u, 11u, 8u },
@@ -763,6 +890,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6020 = {
             .LowestNonlinearState = 2u,
             .MaxState = 7u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 550u,
             .StateTableLen = 8u,
             .StateMhz = kT6020EcpuMhz,
             .ThermalMaxState = { 7u, 6u, 5u, 3u },
@@ -778,6 +906,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6020 = {
             .LowestNonlinearState = 2u,
             .MaxState = 17u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 18u,
             .StateMhz = kT6020PcpuMhz,
             .ThermalMaxState = { 17u, 14u, 11u, 8u },
@@ -793,6 +922,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6020 = {
             .LowestNonlinearState = 2u,
             .MaxState = 17u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 18u,
             .StateMhz = kT6020PcpuMhz,
             .ThermalMaxState = { 17u, 14u, 11u, 8u },
@@ -803,10 +933,10 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6020 = {
         .DieHotUpDc  = 980,  .DieHotDnDc  = 940,
         .DieCritUpDc = 1040, .DieCritDnDc = 1000,
         .UseSkinTemp = false,
-        .DieSmcKeyCount = 0u,
-        .DieSmcKeys = NULL,
-        .SkinSmcKeyCount = 0u,
-        .SkinSmcKeys = NULL,
+        .DieSmcKeyCount = 17u,
+        .DieSmcKeys = kT6020DieKeys,
+        .SkinSmcKeyCount = 2u,
+        .SkinSmcKeys = kT8103SkinKeys,
     },
 };
 
@@ -832,6 +962,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6021 = {
             .LowestNonlinearState = 2u,
             .MaxState = 7u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 550u,
             .StateTableLen = 8u,
             .StateMhz = kT6020EcpuMhz,
             .ThermalMaxState = { 7u, 6u, 5u, 3u },
@@ -847,6 +978,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6021 = {
             .LowestNonlinearState = 2u,
             .MaxState = 17u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 18u,
             .StateMhz = kT6020PcpuMhz,
             .ThermalMaxState = { 17u, 14u, 11u, 8u },
@@ -862,6 +994,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6021 = {
             .LowestNonlinearState = 2u,
             .MaxState = 17u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 18u,
             .StateMhz = kT6020PcpuMhz,
             .ThermalMaxState = { 17u, 14u, 11u, 8u },
@@ -872,10 +1005,10 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6021 = {
         .DieHotUpDc  = 980,  .DieHotDnDc  = 940,
         .DieCritUpDc = 1040, .DieCritDnDc = 1000,
         .UseSkinTemp = false,
-        .DieSmcKeyCount = 0u,
-        .DieSmcKeys = NULL,
-        .SkinSmcKeyCount = 0u,
-        .SkinSmcKeys = NULL,
+        .DieSmcKeyCount = 17u,
+        .DieSmcKeys = kT6020DieKeys,
+        .SkinSmcKeyCount = 2u,
+        .SkinSmcKeys = kT8103SkinKeys,
     },
 };
 
@@ -901,6 +1034,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6022 = {
             .LowestNonlinearState = 2u,
             .MaxState = 7u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 550u,
             .StateTableLen = 8u,
             .StateMhz = kT6020EcpuMhz,
             .ThermalMaxState = { 7u, 6u, 5u, 3u },
@@ -916,6 +1050,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6022 = {
             .LowestNonlinearState = 2u,
             .MaxState = 17u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 18u,
             .StateMhz = kT6020PcpuMhz,
             .ThermalMaxState = { 17u, 14u, 11u, 8u },
@@ -931,6 +1066,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6022 = {
             .LowestNonlinearState = 2u,
             .MaxState = 17u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 18u,
             .StateMhz = kT6020PcpuMhz,
             .ThermalMaxState = { 17u, 14u, 11u, 8u },
@@ -946,6 +1082,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6022 = {
             .LowestNonlinearState = 2u,
             .MaxState = 7u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 550u,
             .StateTableLen = 8u,
             .StateMhz = kT6020EcpuMhz,
             .ThermalMaxState = { 7u, 6u, 5u, 3u },
@@ -961,6 +1098,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6022 = {
             .LowestNonlinearState = 2u,
             .MaxState = 17u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 18u,
             .StateMhz = kT6020PcpuMhz,
             .ThermalMaxState = { 17u, 14u, 11u, 8u },
@@ -976,6 +1114,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6022 = {
             .LowestNonlinearState = 2u,
             .MaxState = 17u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 18u,
             .StateMhz = kT6020PcpuMhz,
             .ThermalMaxState = { 17u, 14u, 11u, 8u },
@@ -986,8 +1125,8 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6022 = {
         .DieHotUpDc  = 980,  .DieHotDnDc  = 940,
         .DieCritUpDc = 1040, .DieCritDnDc = 1000,
         .UseSkinTemp = false,
-        .DieSmcKeyCount = 0u,
-        .DieSmcKeys = NULL,
+        .DieSmcKeyCount = 17u,
+        .DieSmcKeys = kT6020DieKeys,
         .SkinSmcKeyCount = 0u,
         .SkinSmcKeys = NULL,
     },
@@ -1033,6 +1172,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8122 = {
             .LowestNonlinearState = 2u,
             .MaxState = 7u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 550u,
             .StateTableLen = 8u,
             .StateMhz = kT8122EcpuMhz,
             .ThermalMaxState = { 7u, 6u, 5u, 3u },
@@ -1048,6 +1188,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8122 = {
             .LowestNonlinearState = 2u,
             .MaxState = 20u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 21u,
             .StateMhz = kT8122PcpuMhz,
             .ThermalMaxState = { 20u, 16u, 12u, 8u },
@@ -1100,6 +1241,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8132 = {
             .LowestNonlinearState = 2u,
             .MaxState = 8u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 525u,
             .StateTableLen = 9u,
             .StateMhz = kT8132EcpuMhz,
             .ThermalMaxState = { 8u, 6u, 5u, 4u },
@@ -1115,6 +1257,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8132 = {
             .LowestNonlinearState = 2u,
             .MaxState = 20u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 21u,
             .StateMhz = kT8132PcpuMhz,
             .ThermalMaxState = { 20u, 14u, 11u, 8u },
@@ -1124,11 +1267,14 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8132 = {
         .DieWarmUpDc = 880,  .DieWarmDnDc = 840,
         .DieHotUpDc  = 930,  .DieHotDnDc  = 890,
         .DieCritUpDc = 970,  .DieCritDnDc = 930,
-        .UseSkinTemp = false,
-        .DieSmcKeyCount = 0u,
-        .DieSmcKeys = NULL,
-        .SkinSmcKeyCount = 0u,
-        .SkinSmcKeys = NULL,
+        .UseSkinTemp = true,
+        .SkinWarmUpDc = 480, .SkinWarmDnDc = 450,
+        .SkinHotUpDc  = 520, .SkinHotDnDc  = 490,
+        .SkinCritUpDc = 560, .SkinCritDnDc = 530,
+        .DieSmcKeyCount = 14u,
+        .DieSmcKeys = kT8132DieKeys,
+        .SkinSmcKeyCount = 3u,
+        .SkinSmcKeys = kT8132SkinKeys,
     },
 };
 
@@ -1169,6 +1315,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6040 = {
             .LowestNonlinearState = 2u,
             .MaxState = 7u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 525u,
             .StateTableLen = 8u,
             .StateMhz = kT604xEcpuMhz,
             .ThermalMaxState = { 7u, 6u, 5u, 3u },
@@ -1184,6 +1331,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6040 = {
             .LowestNonlinearState = 2u,
             .MaxState = 19u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 20u,
             .StateMhz = kT6040PcpuMhz,
             .ThermalMaxState = { 19u, 15u, 11u, 8u },
@@ -1199,6 +1347,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6040 = {
             .LowestNonlinearState = 2u,
             .MaxState = 19u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 20u,
             .StateMhz = kT6040PcpuMhz,
             .ThermalMaxState = { 19u, 15u, 11u, 8u },
@@ -1209,10 +1358,10 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6040 = {
         .DieHotUpDc  = 980,  .DieHotDnDc  = 940,
         .DieCritUpDc = 1040, .DieCritDnDc = 1000,
         .UseSkinTemp = false,
-        .DieSmcKeyCount = 0u,
-        .DieSmcKeys = NULL,
-        .SkinSmcKeyCount = 0u,
-        .SkinSmcKeys = NULL,
+        .DieSmcKeyCount = 14u,
+        .DieSmcKeys = kT6040DieKeys,
+        .SkinSmcKeyCount = 2u,
+        .SkinSmcKeys = kT8142SkinKeys,
     },
 };
 
@@ -1238,6 +1387,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6041 = {
             .LowestNonlinearState = 2u,
             .MaxState = 7u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 525u,
             .StateTableLen = 8u,
             .StateMhz = kT604xEcpuMhz,
             .ThermalMaxState = { 7u, 6u, 5u, 3u },
@@ -1253,6 +1403,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6041 = {
             .LowestNonlinearState = 2u,
             .MaxState = 20u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 21u,
             .StateMhz = kT6041PcpuMhz,
             .ThermalMaxState = { 20u, 16u, 12u, 8u },
@@ -1268,6 +1419,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6041 = {
             .LowestNonlinearState = 2u,
             .MaxState = 20u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 21u,
             .StateMhz = kT6041PcpuMhz,
             .ThermalMaxState = { 20u, 16u, 12u, 8u },
@@ -1278,10 +1430,10 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6041 = {
         .DieHotUpDc  = 980,  .DieHotDnDc  = 940,
         .DieCritUpDc = 1040, .DieCritDnDc = 1000,
         .UseSkinTemp = false,
-        .DieSmcKeyCount = 0u,
-        .DieSmcKeys = NULL,
-        .SkinSmcKeyCount = 0u,
-        .SkinSmcKeys = NULL,
+        .DieSmcKeyCount = 14u,
+        .DieSmcKeys = kT6040DieKeys,
+        .SkinSmcKeyCount = 2u,
+        .SkinSmcKeys = kT8142SkinKeys,
     },
 };
 
@@ -1318,6 +1470,8 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6050 = {
             .LowestNonlinearState = 2u,
             .MaxState = 15u,
             .SkipStateMask = 0u,
+            /* Measured 794/1024 = 0.775 IPC/MHz vs P-core in Linux t6050-base.dtsi. */
+            .IpcWeightPermille = 775u,
             .StateTableLen = 16u,
             .StateMhz = kT6050McpuMhz,
             .ThermalMaxState = { 15u, 12u, 9u, 6u },
@@ -1333,6 +1487,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6050 = {
             .LowestNonlinearState = 2u,
             .MaxState = 15u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 775u,
             .StateTableLen = 16u,
             .StateMhz = kT6050McpuMhz,
             .ThermalMaxState = { 15u, 12u, 9u, 6u },
@@ -1348,6 +1503,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6050 = {
             .LowestNonlinearState = 2u,
             .MaxState = 20u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 21u,
             .StateMhz = kT6050PcpuMhz,
             .ThermalMaxState = { 20u, 16u, 12u, 8u },
@@ -1358,10 +1514,10 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6050 = {
         .DieHotUpDc  = 980,  .DieHotDnDc  = 940,
         .DieCritUpDc = 1040, .DieCritDnDc = 1000,
         .UseSkinTemp = false,
-        .DieSmcKeyCount = 0u,
-        .DieSmcKeys = NULL,
-        .SkinSmcKeyCount = 0u,
-        .SkinSmcKeys = NULL,
+        .DieSmcKeyCount = 13u,
+        .DieSmcKeys = kT6050DieKeys,
+        .SkinSmcKeyCount = 2u,
+        .SkinSmcKeys = kT8142SkinKeys,
     },
 };
 
@@ -1387,6 +1543,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6051 = {
             .LowestNonlinearState = 2u,
             .MaxState = 15u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 775u,
             .StateTableLen = 16u,
             .StateMhz = kT6050McpuMhz,
             .ThermalMaxState = { 15u, 12u, 9u, 6u },
@@ -1402,6 +1559,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6051 = {
             .LowestNonlinearState = 2u,
             .MaxState = 15u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 775u,
             .StateTableLen = 16u,
             .StateMhz = kT6050McpuMhz,
             .ThermalMaxState = { 15u, 12u, 9u, 6u },
@@ -1417,6 +1575,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6051 = {
             .LowestNonlinearState = 2u,
             .MaxState = 20u,
             .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
             .StateTableLen = 21u,
             .StateMhz = kT6050PcpuMhz,
             .ThermalMaxState = { 20u, 16u, 12u, 8u },
@@ -1427,10 +1586,10 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6051 = {
         .DieHotUpDc  = 980,  .DieHotDnDc  = 940,
         .DieCritUpDc = 1040, .DieCritDnDc = 1000,
         .UseSkinTemp = false,
-        .DieSmcKeyCount = 0u,
-        .DieSmcKeys = NULL,
-        .SkinSmcKeyCount = 0u,
-        .SkinSmcKeys = NULL,
+        .DieSmcKeyCount = 13u,
+        .DieSmcKeys = kT6050DieKeys,
+        .SkinSmcKeyCount = 2u,
+        .SkinSmcKeys = kT8142SkinKeys,
     },
 };
 
@@ -1621,6 +1780,8 @@ ApplyAdtOppToDomain(
     uint32_t adtMaxState;
     uint32_t effMin;
     uint32_t effMax;
+    uint32_t effTurboMax;
+    uint32_t loadMax;
     uint32_t skipMask = 0u;
     uint32_t i;
 
@@ -1678,11 +1839,19 @@ ApplyAdtOppToDomain(
     if (effMax < effMin)
         return false;
 
-    for (i = 0u; i < count && (state0 + i) <= effMax; i++)
+    effTurboMax = 0u;
+    if (Desc->TurboMaxState > Desc->MaxState) {
+        effTurboMax = (adtMaxState < Desc->TurboMaxState) ? adtMaxState : Desc->TurboMaxState;
+        if (effTurboMax <= effMax)
+            effTurboMax = 0u;
+    }
+    loadMax = (effTurboMax > effMax) ? effTurboMax : effMax;
+
+    for (i = 0u; i < count && (state0 + i) <= loadMax; i++)
         StateMhzOut[state0 + i] = decoded[i];
 
     peakMhz = 0u;
-    for (i = effMin; i <= effMax; i++) {
+    for (i = effMin; i <= loadMax; i++) {
         uint32_t mhz = StateMhzOut[i];
         if (mhz <= peakMhz) {
             skipMask |= (1u << i);
@@ -1690,14 +1859,24 @@ ApplyAdtOppToDomain(
             peakMhz = mhz;
         }
     }
+    while (effTurboMax > effMax && (skipMask & (1u << effTurboMax)) != 0u) {
+        skipMask &= ~(1u << effTurboMax);
+        effTurboMax--;
+    }
+    if (effTurboMax <= effMax)
+        effTurboMax = 0u;
     while (effMax > effMin && (skipMask & (1u << effMax)) != 0u) {
         skipMask &= ~(1u << effMax);
         effMax--;
     }
+    loadMax = (effTurboMax > effMax) ? effTurboMax : effMax;
 
     Desc->MinState = effMin;
     Desc->MaxState = effMax;
-    Desc->StateTableLen = effMax + 1u;
+    Desc->TurboMaxState = effTurboMax;
+    if (Desc->UnmanagedMaxState > effMax)
+        Desc->UnmanagedMaxState = effMax;
+    Desc->StateTableLen = loadMax + 1u;
     Desc->SkipStateMask = skipMask;
 
     if (Desc->LowestNonlinearState < effMin)
@@ -1801,6 +1980,168 @@ AppleCpuFreqResolveProfileFromAdt(
     }
 
     return true;
+}
+
+bool
+AppleCpuFreqEnableTurboStates(APPLE_CPUFREQ_RESOLVED_PROFILE *Resolved)
+{
+    uint32_t i;
+    bool unlocked = false;
+
+    if (Resolved == NULL)
+        return false;
+    if (Resolved->Profile.Thermal.DieSmcKeyCount == 0u ||
+        Resolved->Profile.Thermal.DieSmcKeys == NULL) {
+        return false;
+    }
+
+    for (i = 0u; i < Resolved->Profile.DomainCount && i < APPLE_CPUFREQ_CORE_MAX_DOMAINS; i++) {
+        APPLE_CPUFREQ_DOMAIN_DESC *d = &Resolved->Profile.Domains[i];
+        uint32_t target = d->TurboMaxState;
+
+        if (target <= d->MaxState || target >= d->StateTableLen ||
+            target >= APPLE_CPUFREQ_CORE_MAX_STATES) {
+            continue;
+        }
+        /* M1-gen DESIRED2[15:12] is 4 bits wide (max state 15). */
+        if (Resolved->Profile.HasDesired2 && target > 15u)
+            target = 15u;
+        while (target > d->MaxState && target < 32u &&
+               (d->SkipStateMask & (1u << target)) != 0u) {
+            target--;
+        }
+        if (target <= d->MaxState || d->StateMhz == NULL || d->StateMhz[target] == 0u)
+            continue;
+
+        if (d->UnmanagedMaxState == 0u || d->UnmanagedMaxState > d->MaxState)
+            d->UnmanagedMaxState = d->MaxState;
+        d->MaxState = target;
+        d->ThermalMaxState[AppleCpuFreqThermalNormal] = target;
+        unlocked = true;
+    }
+    return unlocked;
+}
+
+uint32_t
+AppleCpuFreqDomainUnmanagedCap(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    uint32_t Domain)
+{
+    const APPLE_CPUFREQ_DOMAIN_DESC *d;
+
+    if (Profile == NULL || Domain >= Profile->DomainCount)
+        return 0u;
+    d = &Profile->Domains[Domain];
+    if (d->UnmanagedMaxState >= d->MinState && d->UnmanagedMaxState <= d->MaxState)
+        return d->UnmanagedMaxState;
+    return d->MaxState;
+}
+
+uint32_t
+AppleCpuFreqDomainIpcWeightPermille(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    uint32_t Domain)
+{
+    uint32_t w;
+
+    if (Profile == NULL || Domain >= Profile->DomainCount)
+        return APPLE_CPUFREQ_IPC_WEIGHT_BASE;
+    w = Profile->Domains[Domain].IpcWeightPermille;
+    if (w == 0u || w > APPLE_CPUFREQ_IPC_WEIGHT_BASE)
+        return APPLE_CPUFREQ_IPC_WEIGHT_BASE;
+    return w;
+}
+
+uint32_t
+AppleCpuFreqStatePerf(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    uint32_t Domain,
+    uint32_t State)
+{
+    uint32_t mhz = AppleCpuFreqStateMhz(Profile, Domain, State);
+    uint32_t weight;
+    uint64_t scaled;
+
+    if (mhz == 0u)
+        return 0u;
+    weight = AppleCpuFreqDomainIpcWeightPermille(Profile, Domain);
+    if (weight == APPLE_CPUFREQ_IPC_WEIGHT_BASE)
+        return mhz;
+    scaled = ((uint64_t)mhz * (uint64_t)weight + (APPLE_CPUFREQ_IPC_WEIGHT_BASE / 2u)) /
+             APPLE_CPUFREQ_IPC_WEIGHT_BASE;
+    return (scaled == 0u) ? 1u : (uint32_t)scaled;
+}
+
+bool
+AppleCpuFreqQueryPerfCaps(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    uint32_t Domain,
+    APPLE_CPUFREQ_PERF_CAPS *OutCaps)
+{
+    const APPLE_CPUFREQ_DOMAIN_DESC *d;
+    uint32_t lo, lnl, hi;
+
+    if (Profile == NULL || OutCaps == NULL || Domain >= Profile->DomainCount)
+        return false;
+    d = &Profile->Domains[Domain];
+    lo = AppleCpuFreqStatePerf(Profile, Domain, d->MinState);
+    lnl = AppleCpuFreqStatePerf(Profile, Domain, d->LowestNonlinearState);
+    hi = AppleCpuFreqStatePerf(Profile, Domain, d->MaxState);
+    if (lo == 0u || hi == 0u)
+        return false;
+    if (hi < lo)
+        hi = lo;
+    if (lnl < lo)
+        lnl = lo;
+    if (lnl > hi)
+        lnl = hi;
+
+    OutCaps->LowestPerformance = lo;
+    OutCaps->LowestNonlinearPerformance = lnl;
+    OutCaps->NominalPerformance = hi;
+    OutCaps->HighestPerformance = hi;
+    return true;
+}
+
+uint32_t
+AppleCpuFreqPerfToNearestState(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    uint32_t Domain,
+    uint32_t Perf)
+{
+    const APPLE_CPUFREQ_DOMAIN_DESC *d;
+    uint32_t lo, hi, bestState, bestDist, bestPerf, s;
+
+    if (Profile == NULL || Domain >= Profile->DomainCount)
+        return 0u;
+    d = &Profile->Domains[Domain];
+    lo = d->MinState;
+    hi = d->MaxState;
+    if (lo == 0u || hi < lo)
+        return 0u;
+    if (Perf <= AppleCpuFreqStatePerf(Profile, Domain, lo))
+        return lo;
+    if (Perf >= AppleCpuFreqStatePerf(Profile, Domain, hi))
+        return hi;
+
+    bestState = lo;
+    bestDist = UINT32_MAX;
+    bestPerf = 0u;
+    for (s = lo; s <= hi; s++) {
+        uint32_t curPerf;
+        uint32_t dist;
+
+        if (s < 32u && (d->SkipStateMask & (1u << s)) != 0u)
+            continue;
+        curPerf = AppleCpuFreqStatePerf(Profile, Domain, s);
+        dist = (curPerf >= Perf) ? (curPerf - Perf) : (Perf - curPerf);
+        if (dist < bestDist || (dist == bestDist && curPerf > bestPerf)) {
+            bestDist = dist;
+            bestPerf = curPerf;
+            bestState = s;
+        }
+    }
+    return bestState;
 }
 
 uint32_t
@@ -2328,6 +2669,139 @@ AppleCpuFreqThermalUpdate(
     return next != prev;
 }
 
+bool
+AppleCpuFreqThermalSampleValid(int32_t DeciC, bool IsSkin)
+{
+    if (IsSkin) {
+        return DeciC >= APPLE_CPUFREQ_THERMAL_SKIN_MIN_DC &&
+               DeciC <= APPLE_CPUFREQ_THERMAL_SKIN_MAX_DC;
+    }
+    return DeciC >= APPLE_CPUFREQ_THERMAL_DIE_MIN_DC &&
+           DeciC <= APPLE_CPUFREQ_THERMAL_DIE_MAX_DC;
+}
+
+bool
+AppleCpuFreqThermalProbeKeys(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    APPLE_CPUFREQ_SMC_KEY_EXISTS_FN ExistsFn,
+    void *Ctx,
+    APPLE_CPUFREQ_THERMAL_SENSOR_SET *OutSet)
+{
+    const APPLE_CPUFREQ_THERMAL_CFG *cfg;
+    uint8_t *raw;
+    size_t k;
+    uint32_t i;
+
+    if (Profile == NULL || ExistsFn == NULL || OutSet == NULL)
+        return false;
+
+    raw = (uint8_t *)OutSet;
+    for (k = 0u; k < sizeof(*OutSet); k++)
+        raw[k] = 0u;
+
+    cfg = &Profile->Thermal;
+    if (cfg->DieSmcKeys != NULL) {
+        for (i = 0u; i < cfg->DieSmcKeyCount && OutSet->DieKeyCount < APPLE_CPUFREQ_THERMAL_MAX_KEYS; i++) {
+            if (ExistsFn(cfg->DieSmcKeys[i], Ctx)) {
+                uint32_t dst = OutSet->DieKeyCount++;
+                OutSet->DieKeys[dst][0] = cfg->DieSmcKeys[i][0];
+                OutSet->DieKeys[dst][1] = cfg->DieSmcKeys[i][1];
+                OutSet->DieKeys[dst][2] = cfg->DieSmcKeys[i][2];
+                OutSet->DieKeys[dst][3] = cfg->DieSmcKeys[i][3];
+                if (i < 32u)
+                    OutSet->DieKeyMask |= (1u << i);
+            }
+        }
+    }
+
+    if (OutSet->DieKeyCount == 0u) {
+        uint32_t fbCount = (uint32_t)(sizeof(kUniversalFallbackDieKeys) /
+                                      sizeof(kUniversalFallbackDieKeys[0]));
+        for (i = 0u; i < fbCount && OutSet->DieKeyCount < APPLE_CPUFREQ_THERMAL_MAX_KEYS; i++) {
+            if (ExistsFn(kUniversalFallbackDieKeys[i], Ctx)) {
+                uint32_t dst = OutSet->DieKeyCount++;
+                OutSet->DieKeys[dst][0] = kUniversalFallbackDieKeys[i][0];
+                OutSet->DieKeys[dst][1] = kUniversalFallbackDieKeys[i][1];
+                OutSet->DieKeys[dst][2] = kUniversalFallbackDieKeys[i][2];
+                OutSet->DieKeys[dst][3] = kUniversalFallbackDieKeys[i][3];
+                if (i < 32u)
+                    OutSet->DieKeyMask |= (1u << i);
+            }
+        }
+        if (OutSet->DieKeyCount > 0u)
+            OutSet->UsedFallbackDieKeys = true;
+    }
+
+    if (cfg->SkinSmcKeys != NULL) {
+        for (i = 0u; i < cfg->SkinSmcKeyCount && OutSet->SkinKeyCount < APPLE_CPUFREQ_THERMAL_MAX_KEYS; i++) {
+            if (ExistsFn(cfg->SkinSmcKeys[i], Ctx)) {
+                uint32_t dst = OutSet->SkinKeyCount++;
+                OutSet->SkinKeys[dst][0] = cfg->SkinSmcKeys[i][0];
+                OutSet->SkinKeys[dst][1] = cfg->SkinSmcKeys[i][1];
+                OutSet->SkinKeys[dst][2] = cfg->SkinSmcKeys[i][2];
+                OutSet->SkinKeys[dst][3] = cfg->SkinSmcKeys[i][3];
+                if (i < 32u)
+                    OutSet->SkinKeyMask |= (1u << i);
+            }
+        }
+    }
+
+    return (OutSet->DieKeyCount > 0u || OutSet->SkinKeyCount > 0u);
+}
+
+bool
+AppleCpuFreqThermalPollSensors(
+    APPLE_CPUFREQ_THERMAL_SENSOR_SET *Set,
+    APPLE_CPUFREQ_SMC_KEY_READ_FN ReadFn,
+    void *Ctx,
+    APPLE_CPUFREQ_THERMAL_SAMPLE *OutSample)
+{
+    uint32_t i;
+    int32_t val = 0;
+
+    if (Set == NULL || ReadFn == NULL || OutSample == NULL)
+        return false;
+
+    OutSample->DieValidCount = 0u;
+    OutSample->SkinValidCount = 0u;
+    OutSample->MaxDieDeciC = 0;
+    OutSample->MaxSkinDeciC = 0;
+    OutSample->ShouldReconnect = false;
+
+    for (i = 0u; i < Set->DieKeyCount && i < APPLE_CPUFREQ_THERMAL_MAX_KEYS; i++) {
+        if (ReadFn(Set->DieKeys[i], &val, Ctx) &&
+            AppleCpuFreqThermalSampleValid(val, false)) {
+            if (OutSample->DieValidCount == 0u || val > OutSample->MaxDieDeciC)
+                OutSample->MaxDieDeciC = val;
+            OutSample->DieValidCount++;
+        }
+    }
+    for (i = 0u; i < Set->SkinKeyCount && i < APPLE_CPUFREQ_THERMAL_MAX_KEYS; i++) {
+        if (ReadFn(Set->SkinKeys[i], &val, Ctx) &&
+            AppleCpuFreqThermalSampleValid(val, true)) {
+            if (OutSample->SkinValidCount == 0u || val > OutSample->MaxSkinDeciC)
+                OutSample->MaxSkinDeciC = val;
+            OutSample->SkinValidCount++;
+        }
+    }
+
+    {
+        bool primaryOk = (Set->DieKeyCount > 0u)
+                             ? (OutSample->DieValidCount > 0u)
+                             : (OutSample->SkinValidCount > 0u);
+        if (!primaryOk) {
+            if (Set->ConsecutiveMisses < UINT32_MAX)
+                Set->ConsecutiveMisses++;
+            if (Set->ConsecutiveMisses >= APPLE_CPUFREQ_THERMAL_MISS_LIMIT)
+                OutSample->ShouldReconnect = true;
+        } else {
+            Set->ConsecutiveMisses = 0u;
+        }
+    }
+
+    return (OutSample->DieValidCount > 0u || OutSample->SkinValidCount > 0u);
+}
+
 static bool
 LpmStateSkipped(const APPLE_CPUFREQ_DOMAIN_DESC *Desc, uint32_t State)
 {
@@ -2411,7 +2885,7 @@ AppleCpuFreqSmcFloatBitsToDeciC(uint32_t Bits, int32_t *OutDeciC)
 
     sig = (UINT64_C(1) << 23) | (uint64_t)frac;
     deci = (((sig * UINT64_C(10)) << (unsigned int)exp) + (UINT64_C(1) << 22)) >> 23;
-    if (deci < 50u || deci > 1350u)
+    if (deci < 50u || deci > 1500u)
         return false;
 
     *OutDeciC = (int32_t)deci;

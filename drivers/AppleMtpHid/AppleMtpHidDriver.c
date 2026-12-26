@@ -107,6 +107,8 @@ AppleMtpLoadSettings(
         (USHORT)APPLE_TRACKPAD_PALM_TOUCH_MAJOR_DEFAULT;
     Context->PalmTypingDelayMs =
         (USHORT)APPLE_TRACKPAD_PALM_TYPING_DELAY_MS_DEFAULT;
+    Context->PalmDwtReleaseDistanceRaw =
+        (USHORT)APPLE_TRACKPAD_PALM_DWT_RELEASE_DISTANCE_DEFAULT;
     Context->PalmEdgeZonePercent =
         (UCHAR)APPLE_TRACKPAD_PALM_EDGE_ZONE_PERCENT_DEFAULT;
     Context->HapticFeedbackEnabled = TRUE;
@@ -158,6 +160,7 @@ AppleMtpLoadSettings(
         ULONG palmLargeToolMajor;
         ULONG palmTouchMajor;
         ULONG palmTypingDelayMs;
+        ULONG palmDwtReleaseDistance;
         ULONG palmEdgeZonePercent;
 
         Context->PalmRejectionEnabled = AppleMtpReadParameterUlong(
@@ -175,6 +178,9 @@ AppleMtpLoadSettings(
         palmTypingDelayMs = AppleMtpReadParameterUlong(
             key, L"PalmTypingDelayMs",
             APPLE_TRACKPAD_PALM_TYPING_DELAY_MS_DEFAULT);
+        palmDwtReleaseDistance = AppleMtpReadParameterUlong(
+            key, L"PalmDwtReleaseDistanceRaw",
+            APPLE_TRACKPAD_PALM_DWT_RELEASE_DISTANCE_DEFAULT);
         palmEdgeZonePercent = AppleMtpReadParameterUlong(
             key, L"PalmEdgeZonePercent",
             APPLE_TRACKPAD_PALM_EDGE_ZONE_PERCENT_DEFAULT);
@@ -186,6 +192,9 @@ AppleMtpLoadSettings(
             Context->PalmTouchMajor = (USHORT)palmTouchMajor;
         if (palmTypingDelayMs <= APPLE_MTP_HID_PALM_TYPING_DELAY_MS_MAX)
             Context->PalmTypingDelayMs = (USHORT)palmTypingDelayMs;
+        if (palmDwtReleaseDistance <=
+            APPLE_MTP_HID_PALM_DWT_RELEASE_DISTANCE_MAX)
+            Context->PalmDwtReleaseDistanceRaw = (USHORT)palmDwtReleaseDistance;
         if (palmEdgeZonePercent <= APPLE_MTP_HID_PALM_EDGE_ZONE_PERCENT_MAX)
             Context->PalmEdgeZonePercent = (UCHAR)palmEdgeZonePercent;
     }
@@ -481,6 +490,8 @@ AppleMtpFindOrCreateEndpoint(
                 Context->PalmClassToolMajor, Context->PalmLargeToolMajor,
                 Context->PalmTouchMajor, Context->PalmTypingDelayMs,
                 Context->PalmEdgeZonePercent);
+            AppleTrackpadPrecisionConfigureDwtRelease(
+                &endpoint->Precision, Context->PalmDwtReleaseDistanceRaw);
             AppleTrackpadPrecisionConfigureHaptics(
                 &endpoint->Precision, 1,
                 Context->HapticFeedbackEnabled ? Context->HapticIntensity : 0U,
@@ -3249,6 +3260,9 @@ AppleMtpPublishTelemetry(
         AppleMtpWriteStatusUlong(
             statusKey, L"PalmTypingDelayMs", Context->PalmTypingDelayMs);
         AppleMtpWriteStatusUlong(
+            statusKey, L"PalmDwtReleaseDistanceRaw",
+            Context->PalmDwtReleaseDistanceRaw);
+        AppleMtpWriteStatusUlong(
             statusKey, L"PalmEdgeZonePercent", Context->PalmEdgeZonePercent);
         AppleMtpWriteStatusUlong(
             statusKey, L"SensorWidthHundredthsMm", widthMm);
@@ -3740,6 +3754,8 @@ AppleMtpEvtIoDeviceControl(
                 context->PalmClassToolMajor, context->PalmLargeToolMajor,
                 context->PalmTouchMajor, context->PalmTypingDelayMs,
                 context->PalmEdgeZonePercent);
+            AppleTrackpadPrecisionConfigureDwtRelease(
+                &mtEndpoint->Precision, context->PalmDwtReleaseDistanceRaw);
             AppleTrackpadPrecisionConfigureHaptics(
                 &mtEndpoint->Precision, 1,
                 context->HapticFeedbackEnabled ? context->HapticIntensity : 0U,
