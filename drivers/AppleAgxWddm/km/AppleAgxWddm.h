@@ -5713,6 +5713,7 @@ BOOLEAN AgxwG17RenderQueryFailureWriteDue(PAGXW_ADAPTER Adapter, BOOLEAN FirstPa
 VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter);
 VOID AgxwG17RenderFlushAsidLocked(PAGXW_ADAPTER Adapter, uint32_t Context);
 VOID AgxwG17RenderNotePteChangeLocked(PAGXW_ADAPTER Adapter, HANDLE Process);
+VOID AgxwG17RenderNoteVmUatMutationLocked(PAGXW_ADAPTER Adapter, HANDLE Process);
 uint64_t AgxwG17RenderVmUatGenLocked(PAGXW_ADAPTER Adapter, ULONG VmId);
 VOID AgxwG17RenderFlushTlbForRootLocked(PAGXW_ADAPTER Adapter, HANDLE Process,
                                         uint64_t RootPhysical);

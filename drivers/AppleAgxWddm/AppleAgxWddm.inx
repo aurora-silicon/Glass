@@ -3467,7 +3467,15 @@ Provider    = %ProviderString%
 ; notifications), and Windows 7 FIFO scheduling (PreemptionAware = 0,
 ; SupportPerEngineTDR = FALSE) with AGX3-aware AgxwQueryEngineStatus so heavy
 ; 3D + DWM VSync workloads stay locked at 120 Hz.
-DriverVer   = 12/26/2026,0.1.984.0
+; 0.1.985.0: support multi-root (up to 4) and 256-mid DriverPdeSnap so G15C
+; driver objects across root[1]+root[7] keep ObjectsVerified and fast handoffs
+; intact; fix AgxwG17RenderHasLiveShadowSlabs to check bound non-primary shadow
+; pages and ShadowLive instead of idle UmaSlabsLive; add per-VM
+; DirectRangeUatGen so UpdatePageTable in one process does not wipe another
+; VM's DirectReadRangeCache or AcquiredUatGeneration; and gate
+; UmaPrewarmThreadProc on actually in-use UMA slabs plus an idle-trim latch to
+; stop the 192 MiB allocate/trim thrash loop.
+DriverVer   = 12/26/2026,0.1.985.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
