@@ -838,6 +838,7 @@ static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
         adapterString = L"Apple M3 Pro G15S";
         chipType = L"Apple M3 Pro G15S";
     } else if (Adapter->Identity.chip_id == 0x6031u ||
+               Adapter->Identity.chip_id == 0x6034u ||
                Adapter->Identity.gpu_generation == 15u) {
         adapterString = L"Apple M3 Max G15C";
         chipType = L"Apple M3 Max G15C";
@@ -1758,21 +1759,57 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
         }
 #if APPLE_DISPLAY_DIRECT_SESSION
         /* Pre-arm DCP mailbox DIRQL SPSC ring when ACPI exposes DCP IRQ
-         * (J813: 3rd IRQ GSIV 779 -> AIC 779; J516c: 2nd IRQ GSIV 993 -> AIC 1032)
-         * so level-high dcp-mbox recv-not-empty can never storm during bring-up. */
+         * so level-high dcp-mbox recv-not-empty can never storm during bring-up.
+         * Resolve the mailbox address strictly from ACPI _CRS windows (and the
+         * J804 post-office window when present), failing closed rather than
+         * falling back to a hardcoded J813 physical address on other SoCs. */
         if (AgxwHasDcpInterrupt(adapter)) {
-            const struct asi_dcp_board_config *dcpBoard =
-                AgxwIsJ804UnifiedOwner(adapter)
-                    ? &asi_dcp_board_j804
-                    : (AgxwIsJ313UnifiedOwner(adapter)
-                           ? &asi_dcp_board_j313
-                           : (AgxwIsJ514sUnifiedOwner(adapter)
-                                  ? &asi_dcp_board_j514s
-                                  : (AgxwIsJ516cUnifiedOwner(adapter)
-                                         ? &asi_dcp_board_j516c
-                                         : &asi_dcp_board_j813)));
-            status = AppleDisplayDirectIrqPrepareEx(
-                dcpBoard, AgxwUnifiedDcpSyncExec, adapter);
+            uint64_t dcpMboxPhys = 0u;
+            uint32_t dcpMboxLen = 0u;
+            uint8_t dcpPostOffice = 0u;
+            uint32_t gpuGen = adapter->HardwareProfile != NULL
+                ? agxw_profile_gpu_generation(adapter->HardwareProfile)
+                : 0u;
+            BOOLEAN resolved = FALSE;
+
+            if (adapter->IsJ804Unified &&
+                adapter->J804ExtraResources.windows[5].start != 0u &&
+                adapter->J804ExtraResources.windows[5].length != 0u) {
+                struct asi_direct_range poWindows[ASI_DIRECT_RESOURCE_COUNT + 1u];
+
+                RtlCopyMemory(poWindows, adapter->J813UnifiedResources.display,
+                              sizeof(adapter->J813UnifiedResources.display));
+                poWindows[ASI_DIRECT_RESOURCE_COUNT].start =
+                    adapter->J804ExtraResources.windows[5].start;
+                poWindows[ASI_DIRECT_RESOURCE_COUNT].length =
+                    adapter->J804ExtraResources.windows[5].length;
+                resolved = asi_dcp_resolve_mailbox_from_windows(
+                               poWindows,
+                               ASI_DIRECT_RESOURCE_COUNT + 1u,
+                               gpuGen,
+                               &dcpMboxPhys,
+                               &dcpMboxLen,
+                               &dcpPostOffice)
+                               ? TRUE : FALSE;
+            } else if (asi_dcp_resolve_mailbox_from_windows(
+                           adapter->J813UnifiedResources.display,
+                           ASI_DIRECT_RESOURCE_COUNT,
+                           gpuGen,
+                           &dcpMboxPhys,
+                           &dcpMboxLen,
+                           &dcpPostOffice)) {
+                resolved = TRUE;
+            }
+            if (!resolved) {
+                status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            } else {
+                status = AppleDisplayDirectIrqPreparePhys(
+                    dcpMboxPhys,
+                    (SIZE_T)dcpMboxLen,
+                    dcpPostOffice != 0u,
+                    AgxwUnifiedDcpSyncExec,
+                    adapter);
+            }
             if (!NT_SUCCESS(status)) {
                 adapter->G17PrimaryWriteContract = FALSE;
                 AgxwLifecycleRecordStartFailure(adapter, status);

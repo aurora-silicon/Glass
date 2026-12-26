@@ -1,6 +1,16 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "AppleSmcGpioHw.h"
+#include "AppleSmcGpioCore.h"
+
+_Static_assert(APPLE_SMC_MAILBOX_OFFSET == NTASI_SMC_MAILBOX_OFFSET,
+               "SMC v4 mailbox offset drift");
+_Static_assert(APPLE_SMC_POSTOFFICE_OFFSET == NTASI_SMC_POSTOFFICE_OFFSET,
+               "SMC v8 postoffice offset drift");
+_Static_assert(APPLE_SMC_ASC_WINDOW_MIN == NTASI_SMC_ASC_WINDOW_MIN,
+               "SMC ASC minimum window size drift");
+_Static_assert(APPLE_SMC_SRAM_WINDOW_MIN == NTASI_SMC_SRAM_WINDOW_MIN,
+               "SMC SRAM minimum window size drift");
 
 /* -- ASC transport MMIO ops ------------------------------------------------ */
 
@@ -268,39 +278,31 @@ AppleSmcHwPrepare(
         }
     }
 
-    if ((memoryIndex != 2 && memoryIndex != 3) ||
-        (devicePrivateCount != 0 && devicePrivateCount != memoryIndex) ||
-        Hw->Asc.Length < APPLE_SMC_ASC_WINDOW_MIN ||
-        Hw->Sram.Length < APPLE_SMC_SRAM_WINDOW_MIN ||
-        Hw->Sram.Physical == 0) {
+    if (devicePrivateCount != 0 && devicePrivateCount != memoryIndex) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto Fail;
     }
 
-    if (memoryIndex == 3) {
-        /* Exact T8152 (J804/J873) 3-window resource tuple selects ASCWrap-v8. */
-        if (Hw->Asc.Physical != APPLE_SMC_T8152_ASC_BASE ||
-            Hw->Asc.Length != APPLE_SMC_T8152_ASC_LENGTH ||
-            Hw->Sram.Physical != APPLE_SMC_T8152_SRAM_BASE ||
-            Hw->Sram.Length != APPLE_SMC_T8152_SRAM_LENGTH ||
-            Hw->Mailbox.Physical != APPLE_SMC_T8152_MBOX_BASE ||
-            Hw->Mailbox.Length != APPLE_SMC_T8152_MBOX_LENGTH) {
+    {
+        struct ntasi_smc_mmio_window windows[3];
+        struct ntasi_smc_mmio_layout layout;
+
+        windows[0].base = Hw->Asc.Physical;
+        windows[0].length = Hw->Asc.Length;
+        windows[1].base = Hw->Sram.Physical;
+        windows[1].length = Hw->Sram.Length;
+        windows[2].base = Hw->Mailbox.Physical;
+        windows[2].length = Hw->Mailbox.Length;
+
+        if (ntasi_smc_classify_mmio_windows(windows, memoryIndex, &layout) !=
+            NTASI_SMC_MMIO_OK) {
             status = STATUS_DEVICE_CONFIGURATION_ERROR;
             goto Fail;
         }
-        Hw->Postoffice = TRUE;
-        Hw->MailboxBase = Hw->Mailbox.Base + APPLE_SMC_POSTOFFICE_OFFSET;
-    } else {
-        /* A T8152 SMC without its separate mailbox must never use +0x8000. */
-        if (Hw->Asc.Physical == APPLE_SMC_T8152_ASC_BASE &&
-            Hw->Asc.Length == APPLE_SMC_T8152_ASC_LENGTH &&
-            Hw->Sram.Physical == APPLE_SMC_T8152_SRAM_BASE &&
-            Hw->Sram.Length == APPLE_SMC_T8152_SRAM_LENGTH) {
-            status = STATUS_DEVICE_CONFIGURATION_ERROR;
-            goto Fail;
-        }
-        Hw->Postoffice = FALSE;
-        Hw->MailboxBase = Hw->Asc.Base + APPLE_SMC_MAILBOX_OFFSET;
+        Hw->Postoffice = layout.postoffice ? TRUE : FALSE;
+        Hw->MailboxBase =
+            (layout.mailbox_window_index == 2u ? Hw->Mailbox.Base : Hw->Asc.Base) +
+            layout.mailbox_offset;
     }
 
     Hw->Mapped = TRUE;

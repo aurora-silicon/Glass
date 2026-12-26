@@ -175,14 +175,6 @@ static const uint64_t AgxwG14V27WindowBase[3] = {
     G14V27_SGX_BASE, G14V27_ASC_BASE, G14V27_PMGR_BASE};
 static const uint64_t AgxwG14V27WindowSize[3] = {
     G14V27_SGX_SIZE, G14V27_ASC_SIZE, G14V27_PMGR_SIZE};
-static const uint64_t AgxwG18WindowBase[AGXW_G18_WINDOWS] = {
-    AGXW_G18_SGX_BASE,       AGXW_G18_GFX_WRAPPER_BASE, AGXW_G18_GFX1_WRAPPER_BASE,
-    AGXW_G18_MBOX_GFX_BASE,  AGXW_G18_MBOX_GFX1_BASE,   AGXW_G18_PSD_SGX_BASE,
-    AGXW_G18_PSD_GFX_BASE,   AGXW_G18_PSD_GFX1_BASE};
-static const uint64_t AgxwG18WindowSize[AGXW_G18_WINDOWS] = {
-    AGXW_G18_SGX_SIZE,     AGXW_G18_WRAPPER_SIZE, AGXW_G18_WRAPPER_SIZE,
-    AGXW_G18_MBOX_SIZE,    AGXW_G18_MBOX_SIZE,    AGXW_G18_PSD_SIZE,
-    AGXW_G18_PSD_SIZE,     AGXW_G18_PSD_SIZE};
 static uint64_t g_AgxwG17PaLimit = (UINT64_C(1) << 42) - 1u;
 
 /* ---- Memory ------------------------------------------------------------------ */
@@ -1428,7 +1420,8 @@ static NTSTATUS AgxwG17FinalizeResources(struct agxw_g17_platform *P)
             (P->config.is_g15c == 2u ||
              (P->config.is_g15c != 0u && P->config.chip_id == 0x6030u));
         BOOLEAN pinned = (P->config.chip_id == 0u || P->config.chip_id == 0x8103u ||
-                          P->config.chip_id == 0x6031u || is_g15s_pinned);
+                          P->config.chip_id == 0x6031u || P->config.chip_id == 0x6034u ||
+                          is_g15s_pinned);
         if (pinned)
         {
             const uint64_t *wb = P->config.is_g14_v27_2 != 0u
@@ -1473,14 +1466,39 @@ static NTSTATUS AgxwG17FinalizeResources(struct agxw_g17_platform *P)
     }
     if (P->config.is_g18g != 0u)
     {
+        uint64_t all_base[AGXW_G18_WINDOWS];
+        uint64_t all_size[AGXW_G18_WINDOWS];
+
         for (uint32_t w = 0; w < 3u; w++)
-            if (P->resources.base[w] != AgxwG18WindowBase[w] ||
-                P->resources.size[w] != AgxwG18WindowSize[w])
+        {
+            uint64_t min_len = (w == 0u) ? UINT64_C(0x1000000) : UINT64_C(0x4000);
+            if (P->resources.base[w] == 0u ||
+                P->resources.size[w] < min_len ||
+                P->resources.size[w] > (64u << 20) ||
+                P->resources.base[w] > UINT64_MAX - P->resources.size[w] ||
+                ((P->resources.base[w] | P->resources.size[w]) & 0x3fffu) != 0u)
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
+            all_base[w] = P->resources.base[w];
+            all_size[w] = P->resources.size[w];
+        }
         for (uint32_t e = 0; e < 5u; e++)
-            if (P->g18_extra_base[e] != AgxwG18WindowBase[3u + e] ||
-                P->g18_extra_size[e] != AgxwG18WindowSize[3u + e])
+        {
+            uint64_t min_len = (e < 2u) ? UINT64_C(0x80) : UINT64_C(0x100);
+            uint64_t align_mask = min_len - 1u;
+            if (P->g18_extra_base[e] == 0u ||
+                P->g18_extra_size[e] < min_len ||
+                P->g18_extra_size[e] > UINT64_C(0x4000) ||
+                P->g18_extra_base[e] > UINT64_MAX - P->g18_extra_size[e] ||
+                ((P->g18_extra_base[e] | P->g18_extra_size[e]) & align_mask) != 0u)
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
+            all_base[3u + e] = P->g18_extra_base[e];
+            all_size[3u + e] = P->g18_extra_size[e];
+        }
+        for (uint32_t i = 0; i < AGXW_G18_WINDOWS; i++)
+            for (uint32_t j = 0; j < i; j++)
+                if (all_base[i] < all_base[j] + all_size[j] &&
+                    all_base[j] < all_base[i] + all_size[i])
+                    return STATUS_DEVICE_CONFIGURATION_ERROR;
         for (uint32_t r = 0; r < AGXW_G17_REGIONS; r++)
         {
             P->config.regions[r].physical = P->resources.base[3u + r];
@@ -1610,8 +1628,16 @@ static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
         uint64_t size;
         if (P->config.is_g18g != 0u)
         {
-            base = AgxwG18WindowBase[w];
-            size = AgxwG18WindowSize[w];
+            if (w < 3u)
+            {
+                base = P->resources.base[w];
+                size = P->resources.size[w];
+            }
+            else
+            {
+                base = P->g18_extra_base[w - 3u];
+                size = P->g18_extra_size[w - 3u];
+            }
         }
         else if (is_j313_pinned)
         {
@@ -1625,7 +1651,8 @@ static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
             size = AgxwG15sWindowSize[w];
         }
         else if (P->config.is_g15c != 0u &&
-                 (P->config.chip_id == 0u || P->config.chip_id == 0x6031u))
+                 (P->config.chip_id == 0u || P->config.chip_id == 0x6031u ||
+                  P->config.chip_id == 0x6034u))
         {
             base = AgxwG15cWindowBase[w];
             size = AgxwG15cWindowSize[w];

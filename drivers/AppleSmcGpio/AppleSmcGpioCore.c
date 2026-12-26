@@ -15,11 +15,16 @@ bool ntasi_smcgpio_pin_valid(uint32_t pin)
     return pin < NTASI_SMCGPIO_TOTAL_PINS;
 }
 
-bool ntasi_smcgpio_pin_allowed(uint32_t pin)
+bool ntasi_smcgpio_pin_allowed_in_mask(uint32_t pin, uint64_t allowed_mask)
 {
     if (!ntasi_smcgpio_pin_valid(pin))
         return false;
-    return (NTASI_SMCGPIO_ALLOWED_MASK & (UINT64_C(1) << pin)) != 0;
+    return (allowed_mask & (UINT64_C(1) << pin)) != 0;
+}
+
+bool ntasi_smcgpio_pin_allowed(uint32_t pin)
+{
+    return ntasi_smcgpio_pin_allowed_in_mask(pin, NTASI_SMCGPIO_ALLOWED_MASK);
 }
 
 int ntasi_smcgpio_key_for_pin_format(uint32_t pin, uint32_t format,
@@ -82,6 +87,17 @@ int ntasi_smcgpio_mtp_reset_mask(uint32_t pin, uint32_t *mask)
     return NTASI_SMCGPIO_OK;
 }
 
+int ntasi_smcgpio_mtp_reset_mask_any(uint32_t pin, uint32_t *mask)
+{
+    if (mask == NULL)
+        return NTASI_SMCGPIO_ERR_ARGUMENT;
+    *mask = 0;
+    if (pin >= 32u)
+        return NTASI_SMCGPIO_ERR_REFUSED;
+    *mask = UINT32_C(1) << pin;
+    return NTASI_SMCGPIO_OK;
+}
+
 uint32_t ntasi_smcgpio_output_command(bool level)
 {
     return NTASI_SMCGPIO_CMD_OUTPUT | (level ? UINT32_C(1) : UINT32_C(0));
@@ -115,12 +131,13 @@ bool ntasi_smcgpio_diag_preprocess_owns(uint32_t ioctl_code,
     return file_name_bytes == 0;
 }
 
-int ntasi_smcgpio_plan_mask_write(uint64_t set_mask,
-                                  uint64_t clear_mask,
-                                  uint64_t connected_mask,
-                                  struct ntasi_smcgpio_op *ops,
-                                  size_t capacity,
-                                  size_t *count)
+int ntasi_smcgpio_plan_mask_write_allowed(uint64_t set_mask,
+                                          uint64_t clear_mask,
+                                          uint64_t connected_mask,
+                                          uint64_t allowed_mask,
+                                          struct ntasi_smcgpio_op *ops,
+                                          size_t capacity,
+                                          size_t *count)
 {
     uint64_t touched = set_mask | clear_mask;
     size_t emitted = 0;
@@ -138,9 +155,9 @@ int ntasi_smcgpio_plan_mask_write(uint64_t set_mask,
         return NTASI_SMCGPIO_ERR_REFUSED;
     if ((touched & ~connected_mask) != 0)
         return NTASI_SMCGPIO_ERR_REFUSED;
-    if ((touched & ~NTASI_SMCGPIO_ALLOWED_MASK) != 0)
+    if ((touched & ~allowed_mask) != 0)
         return NTASI_SMCGPIO_ERR_REFUSED;
-    if ((connected_mask & ~NTASI_SMCGPIO_ALLOWED_MASK) != 0)
+    if ((connected_mask & ~allowed_mask) != 0)
         return NTASI_SMCGPIO_ERR_REFUSED;
 
     for (pin = 0; pin < NTASI_SMCGPIO_TOTAL_PINS; ++pin) {
@@ -156,6 +173,18 @@ int ntasi_smcgpio_plan_mask_write(uint64_t set_mask,
     }
     *count = emitted;
     return NTASI_SMCGPIO_OK;
+}
+
+int ntasi_smcgpio_plan_mask_write(uint64_t set_mask,
+                                  uint64_t clear_mask,
+                                  uint64_t connected_mask,
+                                  struct ntasi_smcgpio_op *ops,
+                                  size_t capacity,
+                                  size_t *count)
+{
+    return ntasi_smcgpio_plan_mask_write_allowed(
+        set_mask, clear_mask, connected_mask, NTASI_SMCGPIO_ALLOWED_MASK,
+        ops, capacity, count);
 }
 
 int ntasi_smc_plan_charge_limit(uint32_t percent,
@@ -409,4 +438,68 @@ uint32_t ntasi_smc_fan_slew_rpm(uint32_t current_rpm,
             return target_rpm;
         return current_rpm - (uint32_t)max_step;
     }
+}
+
+int ntasi_smc_classify_mmio_windows(
+    const struct ntasi_smc_mmio_window *windows,
+    size_t window_count,
+    struct ntasi_smc_mmio_layout *out)
+{
+    size_t i;
+    size_t j;
+
+    if (windows == NULL || out == NULL)
+        return NTASI_SMC_MMIO_ERR_ARGUMENT;
+
+    out->variant = NTASI_SMC_MMIO_VARIANT_ASCWRAP_V4;
+    out->postoffice = false;
+    out->mailbox_window_index = 0u;
+    out->mailbox_offset = NTASI_SMC_MAILBOX_OFFSET;
+
+    if (window_count != 2u && window_count != 3u)
+        return NTASI_SMC_MMIO_ERR_COUNT;
+
+    for (i = 0u; i < window_count; ++i) {
+        if (windows[i].base == 0u)
+            return NTASI_SMC_MMIO_ERR_BASE_ZERO;
+        if (windows[i].length == 0u)
+            return NTASI_SMC_MMIO_ERR_SIZE;
+        if (windows[i].base > UINT64_MAX - windows[i].length)
+            return NTASI_SMC_MMIO_ERR_OVERFLOW;
+    }
+
+    if (windows[0].length < NTASI_SMC_ASC_WINDOW_MIN ||
+        windows[1].length < NTASI_SMC_SRAM_WINDOW_MIN)
+        return NTASI_SMC_MMIO_ERR_SIZE;
+    if (window_count == 3u &&
+        windows[2].length < NTASI_SMC_POSTOFFICE_WINDOW_MIN)
+        return NTASI_SMC_MMIO_ERR_SIZE;
+
+    for (i = 0u; i < window_count; ++i) {
+        uint64_t end_i = windows[i].base + windows[i].length;
+
+        for (j = i + 1u; j < window_count; ++j) {
+            uint64_t end_j = windows[j].base + windows[j].length;
+
+            if (windows[i].base < end_j && windows[j].base < end_i)
+                return NTASI_SMC_MMIO_ERR_OVERLAP;
+        }
+    }
+
+    if (window_count == 3u) {
+        out->variant = NTASI_SMC_MMIO_VARIANT_ASCWRAP_V8;
+        out->postoffice = true;
+        out->mailbox_window_index = 2u;
+        out->mailbox_offset = NTASI_SMC_POSTOFFICE_OFFSET;
+        return NTASI_SMC_MMIO_OK;
+    }
+
+    /* Fail closed on a T8152 SMC that lost its separate post-office mailbox. */
+    if (windows[0].base == NTASI_SMC_T8152_ASC_BASE &&
+        windows[0].length == NTASI_SMC_T8152_ASC_LENGTH &&
+        windows[1].base == NTASI_SMC_T8152_SRAM_BASE &&
+        windows[1].length == NTASI_SMC_T8152_SRAM_LENGTH)
+        return NTASI_SMC_MMIO_ERR_MISSING_POSTOFFICE;
+
+    return NTASI_SMC_MMIO_OK;
 }

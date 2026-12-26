@@ -5648,11 +5648,11 @@ static VOID AgxwDisplayFlipWorkerRun(
                                     uint32_t peakNits =
                                         (dcpBoard != NULL && dcpBoard->panel_peak_nits != 0u)
                                             ? dcpBoard->panel_peak_nits
-                                            : ASI_J516C_PANEL_PEAK_NITS;
+                                            : ASI_DCP_DEFAULT_PANEL_PEAK_NITS;
                                     uint32_t edrCeil =
                                         (dcpBoard != NULL && dcpBoard->edr_ceiling_x1000 != 0u)
                                             ? dcpBoard->edr_ceiling_x1000
-                                            : ASI_J516C_EDR_CEILING_X1000;
+                                            : ASI_DCP_DEFAULT_EDR_CEILING_X1000;
                                     edrHm = (peakNits * 1000u) / sdrNits;
                                     if (edrHm > edrCeil)
                                         edrHm = edrCeil;

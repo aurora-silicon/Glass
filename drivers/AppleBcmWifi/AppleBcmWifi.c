@@ -201,6 +201,54 @@ AppleBcmWifiReadLiveAdtMac(UCHAR Mac[6])
 }
 
 static BOOLEAN
+AppleBcmWifiReadLiveAdtIdentity(struct apple_bcm_wifi_adt_identity *Out)
+{
+    if (Out == NULL)
+        return FALSE;
+    RtlZeroMemory(Out, sizeof(*Out));
+#if defined(_M_ARM64) || defined(__aarch64__)
+    PHYSICAL_ADDRESS adtPhys;
+    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+    const uint8_t *probe;
+    const uint8_t *full;
+    uint32_t chipId;
+    uint32_t mapBytes;
+    APPLE_ADT_WIRELESS_IDENTITY id;
+    int found;
+
+    adtPhys.QuadPart = (LONGLONG)adtPa;
+    probe = (const uint8_t *)MmMapIoSpaceEx(adtPhys, APPLE_ADT_PROBE_BYTES,
+                                            PAGE_READONLY);
+    if (probe == NULL)
+        return FALSE;
+    chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
+    MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
+    if (chipId == 0u)
+        return FALSE;
+
+    mapBytes = AppleAdtMapBytesForChip(chipId);
+    full = (const uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
+    if (full == NULL)
+        return FALSE;
+    found = AppleAdtQueryWirelessIdentity(full, mapBytes, &id);
+    MmUnmapIoSpace((PVOID)full, mapBytes);
+    if (!found || !id.TargetValid || !id.BoardValid)
+        return FALSE;
+
+    RtlCopyMemory(Out->target, id.Target,
+                  min(sizeof(Out->target) - 1u, strlen(id.Target)));
+    RtlCopyMemory(Out->compatible, id.Compatible,
+                  min(sizeof(Out->compatible) - 1u, strlen(id.Compatible)));
+    RtlCopyMemory(Out->board_type, id.BoardType,
+                  min(sizeof(Out->board_type) - 1u, strlen(id.BoardType)));
+    return TRUE;
+#else
+    return FALSE;
+#endif
+}
+
+static BOOLEAN
 AppleBcmWifiResolveInitialCountry(WDFDEVICE Device, char Alpha2Out[2],
                                   enum apple_wifi_country_source *SourceOut,
                                   BOOLEAN *PinnedOut)
@@ -1160,9 +1208,14 @@ AppleBcmWifiLoadManifest(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     }
 
     RtlZeroMemory(error, sizeof(error));
-    parsed = AppleBcmWifiManifestParse((const char *)manifestBuffer,
-                                       manifestLength, &Context->Manifest,
-                                       error, sizeof(error));
+    {
+        struct apple_bcm_wifi_adt_identity liveId;
+        BOOLEAN haveLiveId = AppleBcmWifiReadLiveAdtIdentity(&liveId);
+        parsed = AppleBcmWifiManifestParseForMachine(
+            (const char *)manifestBuffer, manifestLength,
+            haveLiveId ? &liveId : NULL, &Context->Manifest,
+            error, sizeof(error));
+    }
     ExFreePoolWithTag(manifestBuffer, APPLE_BCM_WIFI_POOL_TAG);
     if (!parsed) {
         WIFI_LOG(DPFLTR_ERROR_LEVEL, "manifest failed validation: %s\n",
@@ -5079,22 +5132,17 @@ AppleBcmWifiIndicateEvent(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         return;
     case APPLE_BCM_WIFI_EVENT_MIC_ERROR:
         /*
-         * MIC_ERROR(17), newly enabled. brcmfmac forwards this to
-         * cfg80211_michael_mic_failure -- TKIP countermeasures. This driver
-         * refuses TKIP outright at both the connect and the key-programming
-         * boundary, so a MIC error against a CCMP-only configuration is a
-         * firmware-level anomaly worth shouting about, not a state change
-         * to fabricate. BRCMF_EVENT_MSG_GROUP (0x04) in flags names the
-         * key kind, exactly as brcmf_notify_mic_status reads it.
+         * MIC_ERROR(17): BRCMF_EVENT_MSG_GROUP (0x04) in flags names the
+         * key kind, matching brcmf_notify_mic_status(). Log the event so
+         * TKIP group MIC failures (e.g. key/MIC-swap mismatch) are visible.
          */
         WIFI_LOG(DPFLTR_ERROR_LEVEL,
                 "firmware MIC_ERROR event (%s key, flags=0x%04x, "
-                "peer %02x:%02x:%02x:%02x:%02x:%02x): this driver programs "
-                "CCMP only, so a MIC failure should be impossible -- "
-                "investigate before trusting this link\n",
+                "peer %02x:%02x:%02x:%02x:%02x:%02x, mcast_cipher=0x%lx)\n",
                 (Event->flags & 0x0004u) ? "group" : "pairwise", Event->flags,
                 Event->address[0], Event->address[1], Event->address[2],
-                Event->address[3], Event->address[4], Event->address[5]);
+                Event->address[3], Event->address[4], Event->address[5],
+                (ULONG)Context->Wdi.ConnectMulticastCipher);
         return;
     case APPLE_BCM_WIFI_EVENT_SET_SSID:
         WIFI_LOG(DPFLTR_INFO_LEVEL,

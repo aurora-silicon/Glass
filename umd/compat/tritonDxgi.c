@@ -248,10 +248,10 @@ tritonPresentFlushAndWait(PTRITON_DEVICE pD)
         LeaveCriticalSection(&pD->presentLock);
         return hr;
     }
-    /* DXVK Signal already executes an explicit flush. A second flush
-     * on every G13 present adds a redundant submission boundary. */
-    if (pD->GpuGeneration != 13u)
-        ID3D11DeviceContext1_Flush(pD->pCtx1);
+    /* DXVK patch 0011 makes ID3D11DeviceContext4::Signal execute an explicit
+     * flush through vkQueueSubmit2 on every GPU generation; a second Flush()
+     * immediately afterward adds a redundant submission boundary on every
+     * redirected window present. */
     completed = ID3D11Fence_GetCompletedValue(pD->pPresentFence);
     if (completed >= value) {
         LeaveCriticalSection(&pD->presentLock);

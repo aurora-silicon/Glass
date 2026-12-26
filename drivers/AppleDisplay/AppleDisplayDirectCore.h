@@ -37,6 +37,11 @@ enum asi_dcp_board_id {
     ASI_DCP_BOARD_J616S = 10,
     ASI_DCP_BOARD_J614C = 11,
     ASI_DCP_BOARD_J616C = 12,
+    ASI_DCP_BOARD_J516S = 13,
+    ASI_DCP_BOARD_J514C = 14,
+    ASI_DCP_BOARD_J514M = 15,
+    ASI_DCP_BOARD_J516M = 16,
+    ASI_DCP_BOARD_J704 = 17,
 };
 
 enum asi_dcp_proto_kind {
@@ -103,6 +108,10 @@ enum asi_direct_role {
 #define ASI_J516C_PANEL_PEAK_NITS 1600u       /* ADT LmaxProduct = 1600 nits (XDR mini-LED) */
 #define ASI_J516C_EDR_CEILING_X1000 16000u    /* ADT EDRPotentialHeadroom = 16.0x */
 #define ASI_J516C_PREFERRED_REFRESH_HZ 120u   /* ProMotion 120 Hz */
+
+/* Conservative SDR defaults when board-specific panel metadata is absent. */
+#define ASI_DCP_DEFAULT_PANEL_PEAK_NITS 500u
+#define ASI_DCP_DEFAULT_EDR_CEILING_X1000 1000u
 
 /* J514s (Mac15,6, T6030) internal display windows (GPUF.asl indices 9..15). */
 #define ASI_J514S_DISP_0_BASE UINT64_C(0x28c000000)
@@ -232,6 +241,19 @@ enum asi_direct_role {
  * scanout streams ends below slot 5 on J815. */
 #define ASI_J815_ARENA_BASE UINT64_C(0x10010000000)
 #define ASI_J815_ARENA_LENGTH UINT64_C(0x10000000)
+
+/* J704 (MacBook Pro 14", T8142 / Apple M5): shares T8142 display MMIO windows
+ * with J813/J815, uses the higher arena slots like J815, and drives a 14"
+ * 3024x1964 XDR ProMotion 120 Hz panel (1000 nits SDR / 1600 nits peak). */
+#define ASI_J704_PANEL_WIDTH 3024u
+#define ASI_J704_PANEL_HEIGHT 1964u
+#define ASI_J704_PANEL_STRIDE 12096u
+#define ASI_J704_PANEL_WIDTH_MM 302u
+#define ASI_J704_PANEL_HEIGHT_MM 196u
+#define ASI_J704_PANEL_MAX_NITS 1000u
+#define ASI_J704_PANEL_PEAK_NITS 1600u
+#define ASI_J704_EDR_CEILING_X1000 16000u
+#define ASI_J704_PREFERRED_REFRESH_HZ 120u
 
 /* J804 (MacBook Pro 14", T8152 / Apple M6, macOS 27.2) internal display
  * windows (live 27.2 ADT t8152-j804.txt, GPUF.asl indices 9..15).
@@ -476,10 +498,22 @@ extern const struct asi_dcp_board_config asi_dcp_board_j614s;
 extern const struct asi_dcp_board_config asi_dcp_board_j616s;
 extern const struct asi_dcp_board_config asi_dcp_board_j614c;
 extern const struct asi_dcp_board_config asi_dcp_board_j616c;
+extern const struct asi_dcp_board_config asi_dcp_board_j516s;
+extern const struct asi_dcp_board_config asi_dcp_board_j514c;
+extern const struct asi_dcp_board_config asi_dcp_board_j514m;
+extern const struct asi_dcp_board_config asi_dcp_board_j516m;
+extern const struct asi_dcp_board_config asi_dcp_board_j704;
 
 const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id);
+const struct asi_dcp_board_config *asi_dcp_board_lookup_by_target_type(
+    const char *target_type,
+    const struct asi_dcp_board_config *window_family);
 const struct asi_dcp_board_config *asi_dcp_board_detect_from_windows(
     const struct asi_direct_range *memory, size_t memory_count);
+bool asi_dcp_resolve_mailbox_from_windows(
+    const struct asi_direct_range *memory, size_t memory_count,
+    uint32_t gpu_gen, uint64_t *mailbox_phys_out, uint32_t *mailbox_len_out,
+    uint8_t *asc_v8_postoffice_out);
 const struct asi_dcp_board_config *asi_dcp_board_refine_from_fb_length(
     const struct asi_dcp_board_config *board, uint64_t fb_length);
 

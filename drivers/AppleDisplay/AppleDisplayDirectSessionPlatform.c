@@ -339,24 +339,39 @@ static VOID J813sIrqWakeDpcRoutine(
 
 static PUCHAR J813sMap(uint64_t Physical, SIZE_T Length, BOOLEAN Writable);
 
-NTSTATUS AppleDisplayDirectIrqPrepareEx(
-    _In_ const struct asi_dcp_board_config *Board,
+static uint64_t J813sPostOfficeMboxPhys;
+static SIZE_T J813sPostOfficeMboxLen;
+
+VOID AppleDisplayDirectSetPostOfficeMailbox(_In_ uint64_t Phys,
+                                            _In_ uint32_t Length)
+{
+    if (Phys != 0u && Length >= 0x80u && Length <= 0x4000u &&
+        ((Phys | (uint64_t)Length) & 0x7fu) == 0u &&
+        Phys <= UINT64_MAX - (uint64_t)Length) {
+        J813sPostOfficeMboxPhys = Phys;
+        J813sPostOfficeMboxLen = (SIZE_T)Length;
+    } else {
+        J813sPostOfficeMboxPhys = 0u;
+        J813sPostOfficeMboxLen = 0u;
+    }
+    KeMemoryBarrier();
+}
+
+NTSTATUS AppleDisplayDirectIrqPreparePhys(
+    _In_ uint64_t MailboxPhys,
+    _In_ SIZE_T MailboxLen,
+    _In_ BOOLEAN PostOffice,
     _In_opt_ APPLE_DISPLAY_DIRECT_SYNC_EXEC SyncExec,
     _In_opt_ PVOID SyncContext)
 {
-    uint64_t MailboxPhys;
-    SIZE_T MailboxLen;
-
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL || Board == NULL)
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || MailboxPhys == 0u ||
+        MailboxLen == 0u || MailboxPhys > UINT64_MAX - (uint64_t)MailboxLen)
         return STATUS_INVALID_DEVICE_STATE;
-    if (Board->asc_v8_postoffice != 0u) {
-        MailboxPhys = Board->postoffice_mbox_pa;
-        MailboxLen = Board->postoffice_mbox_length != 0u
-                         ? (SIZE_T)Board->postoffice_mbox_length
-                         : 0x80u;
-    } else {
-        MailboxPhys = Board->windows[ASI_DIRECT_DISP_3].start + Board->mailbox_offset;
-        MailboxLen = J813S_PAGE;
+    if (PostOffice && J813sPostOfficeMboxPhys == 0u &&
+        MailboxLen >= 0x80u && MailboxLen <= 0x4000u &&
+        ((MailboxPhys | (uint64_t)MailboxLen) & 0x7fu) == 0u) {
+        J813sPostOfficeMboxPhys = MailboxPhys;
+        J813sPostOfficeMboxLen = MailboxLen;
     }
     if (J813sIrq.Mailbox == NULL) {
         J813sIrq.Mailbox = J813sMap(MailboxPhys, MailboxLen, TRUE);
@@ -364,7 +379,7 @@ NTSTATUS AppleDisplayDirectIrqPrepareEx(
             return STATUS_INSUFFICIENT_RESOURCES;
         J813sIrq.MailboxLength = MailboxLen;
     }
-    J813sIrq.PostOffice = (Board->asc_v8_postoffice != 0u);
+    J813sIrq.PostOffice = PostOffice;
     if (!J813sIrq.WakeDpcInitialized) {
         KeInitializeDpc(&J813sIrq.WakeDpc, J813sIrqWakeDpcRoutine, NULL);
         KeSetImportanceDpc(&J813sIrq.WakeDpc, HighImportance);
@@ -382,6 +397,30 @@ NTSTATUS AppleDisplayDirectIrqPrepareEx(
     (VOID)InterlockedExchange(&J813sIrq.Armed, 1);
     KeMemoryBarrier();
     return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleDisplayDirectIrqPrepareEx(
+    _In_ const struct asi_dcp_board_config *Board,
+    _In_opt_ APPLE_DISPLAY_DIRECT_SYNC_EXEC SyncExec,
+    _In_opt_ PVOID SyncContext)
+{
+    uint64_t MailboxPhys;
+    SIZE_T MailboxLen;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || Board == NULL)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (Board->asc_v8_postoffice != 0u) {
+        if (J813sPostOfficeMboxPhys == 0u || J813sPostOfficeMboxLen == 0u)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        MailboxPhys = J813sPostOfficeMboxPhys;
+        MailboxLen = J813sPostOfficeMboxLen;
+    } else {
+        MailboxPhys = Board->windows[ASI_DIRECT_DISP_3].start + Board->mailbox_offset;
+        MailboxLen = J813S_PAGE;
+    }
+    return AppleDisplayDirectIrqPreparePhys(
+        MailboxPhys, MailboxLen, Board->asc_v8_postoffice != 0u, SyncExec,
+        SyncContext);
 }
 
 NTSTATUS AppleDisplayDirectIrqPrepare(
@@ -2841,79 +2880,95 @@ static PDIRECT_SESSION_RUN J813sOpen(PDEVICE_OBJECT Pdo,
     Platform = asi_direct_gate_check_probe_ex(Board, Probe, ProbeRoot);
     if (Platform == ASI_DIRECT_GATE_OK) {
         C->Ram = MmGetPhysicalMemoryRanges();
-        if ((Board == &asi_dcp_board_j813 || Board == &asi_dcp_board_j815) &&
-            J813sReadS2rEnableFlag()) {
-            C->S2rLayout = &asi_dcp_s2r_layout_t8142;
-            C->S2rPsLen = J813S_T8142_PMGR_PS_LEN;
-            C->S2rPwrgateLen = J813S_T8142_PMGR_PWRGATE_LEN;
-            C->S2rPs = J813sMap(J813S_T8142_PMGR_PS_PA, C->S2rPsLen, TRUE);
-            C->S2rPwrgate = J813sMap(J813S_T8142_PMGR_PWRGATE_PA,
-                                     C->S2rPwrgateLen, TRUE);
-            C->S2rPsWrDis = J813sMap(J813S_T8142_PSWRDIS_PAGE_PA,
-                                     0x1000u, TRUE);
-            if (C->S2rPs != NULL && C->S2rPwrgate != NULL &&
-                C->S2rPsWrDis != NULL)
-                C->S2rEnabled = TRUE;
-        } else if (Board == &asi_dcp_board_j514s && J813sReadS2rEnableFlag()) {
-            C->S2rLayout = &asi_dcp_s2r_layout_t6030;
-            C->S2rPsLen = J813S_T6030_PMGR_PS_LEN;
-            C->S2rPwrgateLen = J813S_T6030_PMGR_PWRGATE_LEN;
-            C->S2rPs = J813sMap(J813S_T6030_PMGR_PS_PA, C->S2rPsLen, TRUE);
-            C->S2rPwrgate = J813sMap(J813S_T6030_PMGR_PWRGATE_PA,
-                                     C->S2rPwrgateLen, TRUE);
-            C->S2rPsWrDis = NULL;
-            if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
-                C->S2rEnabled = TRUE;
-        } else if (Board == &asi_dcp_board_j516c && J813sReadS2rEnableFlag()) {
-            C->S2rLayout = &asi_dcp_s2r_layout_t6031;
-            C->S2rPsLen = J813S_T6031_PMGR_PS_LEN;
-            C->S2rPwrgateLen = J813S_T6031_PMGR_PWRGATE_LEN;
-            C->S2rPs = J813sMap(J813S_T6031_PMGR_PS_PA, C->S2rPsLen, TRUE);
-            C->S2rPwrgate = J813sMap(J813S_T6031_PMGR_PWRGATE_PA,
-                                     C->S2rPwrgateLen, TRUE);
-            C->S2rPsWrDis = NULL;
-            if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
-                C->S2rEnabled = TRUE;
-        } else if ((Board == &asi_dcp_board_j713 ||
-                    Board == &asi_dcp_board_j715 ||
-                    Board == &asi_dcp_board_j604) &&
-                   J813sReadS2rEnableFlag()) {
-            C->S2rLayout = &asi_dcp_s2r_layout_t8132;
-            C->S2rPsLen = J813S_T8132_PMGR_PS_LEN;
-            C->S2rPwrgateLen = J813S_T8132_PMGR_PWRGATE_LEN;
-            C->S2rPs = J813sMap(J813S_T8132_PMGR_PS_PA, C->S2rPsLen, TRUE);
-            C->S2rPwrgate = J813sMap(J813S_T8132_PMGR_PWRGATE_PA,
-                                     C->S2rPwrgateLen, TRUE);
-            C->S2rPsWrDis = NULL;
-            if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
-                C->S2rEnabled = TRUE;
-        } else if ((Board == &asi_dcp_board_j614s ||
-                    Board == &asi_dcp_board_j616s ||
-                    Board == &asi_dcp_board_j614c ||
-                    Board == &asi_dcp_board_j616c) &&
-                   J813sReadS2rEnableFlag()) {
-            C->S2rLayout = (Board == &asi_dcp_board_j614c ||
-                            Board == &asi_dcp_board_j616c)
-                               ? &asi_dcp_s2r_layout_t6041
-                               : &asi_dcp_s2r_layout_t6040;
-            C->S2rPsLen = J813S_T6040_PMGR_PS_LEN;
-            C->S2rPwrgateLen = J813S_T6040_PMGR_PWRGATE_LEN;
-            C->S2rPs = J813sMap(J813S_T6040_PMGR_PS_PA, C->S2rPsLen, TRUE);
-            C->S2rPwrgate = J813sMap(J813S_T6040_PMGR_PWRGATE_PA,
-                                     C->S2rPwrgateLen, TRUE);
-            C->S2rPsWrDis = NULL;
-            if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
-                C->S2rEnabled = TRUE;
+        if (J813sReadS2rEnableFlag()) {
+            switch (Board->board_id) {
+            case ASI_DCP_BOARD_J813:
+            case ASI_DCP_BOARD_J815:
+            case ASI_DCP_BOARD_J704:
+                C->S2rLayout = &asi_dcp_s2r_layout_t8142;
+                C->S2rPsLen = J813S_T8142_PMGR_PS_LEN;
+                C->S2rPwrgateLen = J813S_T8142_PMGR_PWRGATE_LEN;
+                C->S2rPs = J813sMap(J813S_T8142_PMGR_PS_PA, C->S2rPsLen, TRUE);
+                C->S2rPwrgate = J813sMap(J813S_T8142_PMGR_PWRGATE_PA,
+                                         C->S2rPwrgateLen, TRUE);
+                C->S2rPsWrDis = J813sMap(J813S_T8142_PSWRDIS_PAGE_PA,
+                                         0x1000u, TRUE);
+                if (C->S2rPs != NULL && C->S2rPwrgate != NULL &&
+                    C->S2rPsWrDis != NULL)
+                    C->S2rEnabled = TRUE;
+                break;
+            case ASI_DCP_BOARD_J514S:
+            case ASI_DCP_BOARD_J516S:
+                C->S2rLayout = &asi_dcp_s2r_layout_t6030;
+                C->S2rPsLen = J813S_T6030_PMGR_PS_LEN;
+                C->S2rPwrgateLen = J813S_T6030_PMGR_PWRGATE_LEN;
+                C->S2rPs = J813sMap(J813S_T6030_PMGR_PS_PA, C->S2rPsLen, TRUE);
+                C->S2rPwrgate = J813sMap(J813S_T6030_PMGR_PWRGATE_PA,
+                                         C->S2rPwrgateLen, TRUE);
+                C->S2rPsWrDis = NULL;
+                if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
+                    C->S2rEnabled = TRUE;
+                break;
+            case ASI_DCP_BOARD_J516C:
+            case ASI_DCP_BOARD_J514C:
+            case ASI_DCP_BOARD_J514M:
+            case ASI_DCP_BOARD_J516M:
+                C->S2rLayout = &asi_dcp_s2r_layout_t6031;
+                C->S2rPsLen = J813S_T6031_PMGR_PS_LEN;
+                C->S2rPwrgateLen = J813S_T6031_PMGR_PWRGATE_LEN;
+                C->S2rPs = J813sMap(J813S_T6031_PMGR_PS_PA, C->S2rPsLen, TRUE);
+                C->S2rPwrgate = J813sMap(J813S_T6031_PMGR_PWRGATE_PA,
+                                         C->S2rPwrgateLen, TRUE);
+                C->S2rPsWrDis = NULL;
+                if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
+                    C->S2rEnabled = TRUE;
+                break;
+            case ASI_DCP_BOARD_J713:
+            case ASI_DCP_BOARD_J715:
+            case ASI_DCP_BOARD_J604:
+                C->S2rLayout = &asi_dcp_s2r_layout_t8132;
+                C->S2rPsLen = J813S_T8132_PMGR_PS_LEN;
+                C->S2rPwrgateLen = J813S_T8132_PMGR_PWRGATE_LEN;
+                C->S2rPs = J813sMap(J813S_T8132_PMGR_PS_PA, C->S2rPsLen, TRUE);
+                C->S2rPwrgate = J813sMap(J813S_T8132_PMGR_PWRGATE_PA,
+                                         C->S2rPwrgateLen, TRUE);
+                C->S2rPsWrDis = NULL;
+                if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
+                    C->S2rEnabled = TRUE;
+                break;
+            case ASI_DCP_BOARD_J614S:
+            case ASI_DCP_BOARD_J616S:
+            case ASI_DCP_BOARD_J614C:
+            case ASI_DCP_BOARD_J616C:
+                C->S2rLayout = (Board->board_id == ASI_DCP_BOARD_J614C ||
+                                Board->board_id == ASI_DCP_BOARD_J616C)
+                                   ? &asi_dcp_s2r_layout_t6041
+                                   : &asi_dcp_s2r_layout_t6040;
+                C->S2rPsLen = J813S_T6040_PMGR_PS_LEN;
+                C->S2rPwrgateLen = J813S_T6040_PMGR_PWRGATE_LEN;
+                C->S2rPs = J813sMap(J813S_T6040_PMGR_PS_PA, C->S2rPsLen, TRUE);
+                C->S2rPwrgate = J813sMap(J813S_T6040_PMGR_PWRGATE_PA,
+                                         C->S2rPwrgateLen, TRUE);
+                C->S2rPsWrDis = NULL;
+                if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
+                    C->S2rEnabled = TRUE;
+                break;
+            default:
+                break;
+            }
         }
         C->Asc = J813sMap(
             Board->windows[ASI_DIRECT_DISP_3].start + Board->asc_offset,
             J813S_PAGE, C->S2rEnabled);
         if (Board->asc_v8_postoffice != 0u) {
-            C->MailboxLength = Board->postoffice_mbox_length != 0u
-                                   ? (SIZE_T)Board->postoffice_mbox_length
-                                   : 0x80u;
-            C->Mailbox = J813sMap(Board->postoffice_mbox_pa, C->MailboxLength,
-                                  TRUE);
+            if (J813sPostOfficeMboxPhys != 0u && J813sPostOfficeMboxLen != 0u) {
+                C->MailboxLength = J813sPostOfficeMboxLen;
+                C->Mailbox = J813sMap(J813sPostOfficeMboxPhys, C->MailboxLength,
+                                      TRUE);
+            } else {
+                C->MailboxLength = 0u;
+                C->Mailbox = NULL;
+            }
         } else {
             C->MailboxLength = J813S_PAGE;
             C->Mailbox = J813sMap(
@@ -4960,8 +5015,6 @@ BOOLEAN AppleDisplayDirectOwnerHdrCapable(VOID)
 {
     PDIRECT_SESSION_RUN Run = J813sOwner;
     return Run != NULL && !Run->Stopped && Run->C.Board != NULL &&
-           (Run->C.Board->board_id == ASI_DCP_BOARD_J516C ||
-            Run->C.Board->board_id == ASI_DCP_BOARD_J514S) &&
            Run->C.Board->panel_peak_nits > Run->C.Board->panel_max_nits;
 }
 

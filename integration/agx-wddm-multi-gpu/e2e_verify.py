@@ -7,13 +7,19 @@ resources + profiles + params) and Mesa (agx_chip.c, agx_d3dkmt_core.c),
 audits clean-room/license hygiene, and verifies all 21 ACPI HWIDs (with
 T6032 M3 Ultra excluded) in the built ARM64 AppleAgxWddm.inf.
 """
+import os
 import subprocess
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]  # .../Glass
 UNIF_ROOT = ROOT.parent                      # .../j804/work/unification
-MESA_ROOT = UNIF_ROOT / "mesa"
+MESA_ROOT = Path(os.environ.get("AURORA_MESA_ROOT", UNIF_ROOT / "mesa"))
+MESA_LIB = (
+    MESA_ROOT / "src/aurora/lib"
+    if (MESA_ROOT / "src/aurora/lib").is_dir()
+    else MESA_ROOT / "src/asahi/lib"
+)
 
 C_SOURCES = [
     ROOT / "integration/agx-wddm-multi-gpu/e2e_verify.c",
@@ -48,10 +54,15 @@ C_SOURCES = [
     ROOT / "drivers/AppleDart/AppleDartHandoffCore.c",
     ROOT / "drivers/AppleDart/AppleDartT8110HandoffMmioCore.c",
     ROOT / "drivers/AppleDisplay/AppleDisplayDirectCore.c",
-    MESA_ROOT / "src/asahi/lib/agx_chip.c",
-    MESA_ROOT / "src/asahi/lib/agx_d3dkmt_core.c",
-    MESA_ROOT / "src/asahi/lib/agx_va_runtime_hole.c",
+    MESA_LIB / "agx_chip.c",
+    MESA_LIB / "agx_d3dkmt_core.c",
+    MESA_LIB / "agx_va_runtime_hole.c",
     MESA_ROOT / "src/util/vma.c",
+    *(
+        [MESA_ROOT / "src/util/rb_tree.c"]
+        if (MESA_ROOT / "src/util/rb_tree.c").is_file()
+        else []
+    ),
 ]
 
 INCLUDES = [
@@ -60,7 +71,7 @@ INCLUDES = [
     ROOT / "drivers/AppleAgxGpu/cores/kmd-uapi-core",
     ROOT / "drivers/AppleDart",
     ROOT / "drivers/AppleDisplay",
-    MESA_ROOT / "src/asahi/lib",
+    MESA_LIB,
     MESA_ROOT / "include",
     MESA_ROOT / "include/drm-uapi",
     MESA_ROOT / "src",

@@ -289,7 +289,7 @@ struct agxw_aperture_resolve_diag {
 #define AGXW_G17_PRIMARY_PAGES_J313 4096u  /* 64 MiB: lean for 8 GiB J313 (2560x1600) */
 #define AGXW_G17_PRIMARY_PAGES_J813 8192u
 #define AGXW_G17_PRIMARY_PAGES_J514S 24576u /* 384 MiB: fits DWM + dual-display + fullscreen 3024x1964 games */
-#define AGXW_G17_PRIMARY_PAGES_J804 16384u /* 256 MiB: fits DWM + fullscreen 3024x1964 games */
+#define AGXW_G17_PRIMARY_PAGES_G18 16384u /* 256 MiB: fits DWM + fullscreen 3024x1964 games on G18 */
 #define AGXW_G17_PRIMARY_PAGES_J516C 24576u /* 384 MiB: fits DWM + fullscreen 3456x2234 games */
 #define AGXW_G17_PRIMARY_PAGES_MAX AGXW_G17_PRIMARY_PAGES_J516C
 #define AGXW_G17_PRIMARY_CHUNK_PAGES 256u
@@ -462,6 +462,13 @@ struct _AGXW_PRIMARY_WRITE_SET {
         uint64_t StartVa;
         uint64_t EndVa;
     } DirectWriteRanges[20];
+    uint32_t DirectScanoutPinCount;
+    struct {
+        PAGXW_ALLOCATION Allocation;
+        uint64_t StartVa;
+        uint64_t EndVa;
+        BOOLEAN Write;
+    } DirectScanoutPins[8];
     struct {
         uint64_t VirtualAddress, PhysicalAddress;
         BOOLEAN Write;
