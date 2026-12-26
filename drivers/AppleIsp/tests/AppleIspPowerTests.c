@@ -182,6 +182,12 @@ static void AppleIspAneDetach(PNTASI_ISP_DEVICE d)
 static void T8142DartDeactivateAndFree(APPLE_ISP_DIRECT_STATE *s) { (void)s; }
 static void T6031DartDeactivateAndFree(APPLE_ISP_DIRECT_STATE *s) { (void)s; }
 static void AppleIspServiceStop(PNTASI_ISP_DEVICE d) { (void)d; }
+static void thread_runs(PNTASI_ISP_DEVICE d);
+static NTSTATUS g_ServiceStart;
+static NTSTATUS AppleIspServiceStart(PNTASI_ISP_DEVICE d) { thread_runs(d); return g_ServiceStart; }
+static void AppleIspRecordFailure(PNTASI_ISP_DEVICE d, NTSTATUS st) { d->Telemetry.FailureStatus = st; }
+static NTSTATUS AppleIspT8152Bring(PNTASI_ISP_DEVICE d) { (void)d; return 0; }
+static NTSTATUS AppleIspBring(PNTASI_ISP_DEVICE d) { (void)d; return 0; }
 static void AppleIspDirectStreamHalt(PNTASI_ISP_DEVICE d) { (void)d; }
 static void AppleIspT8152StreamHalt(PNTASI_ISP_DEVICE d) { (void)d; }
 static void AppleIspT8152Teardown(PNTASI_ISP_DEVICE d) { (void)d; }
@@ -243,6 +249,7 @@ static NTSTATUS bring(NTASI_ISP_DEVICE *d)
 {
     ++g_Brings;
     d->Direct.PmgrSysUp = TRUE;
+    thread_runs(d);
     if (AppleIspDirectSubDomainsUp(d, "t", d->Direct.PmgrSub, g_T8142SubDomains, 3) < 0)
         return STATUS_DEVICE_POWER_FAILURE;
     firmware_up(d);
@@ -256,6 +263,12 @@ static bool service(NTASI_ISP_DEVICE *d)
         return false;
     AppleIspDirectIdlePowerOff(d);
     return true;
+}
+/* The thread gets the processor now.  It cannot get past a lock that is held. */
+static void thread_runs(PNTASI_ISP_DEVICE d)
+{
+    if (!g_Locked)
+        (void)service(d);
 }
 static void test_idle(void)
 {
@@ -312,9 +325,35 @@ static void test_idle(void)
     AppleIspDirectIdleUpdate(&d);
     g_Now += 5000u * MS;
     AppleIspTeardownRuntime(&d);
+    CHECK(!AppleIspDirectIdleTimeout(&d, &t));
     g_Writes = 0;
+    d.Direct.IdleSince = 1u;
     CHECK(service(&d) && g_Writes == 0 && !d.Direct.IdleOff);
     CHECK(!AppleIspDirectIdleTimeout(&d, &t));
+
+    d = setup("back in D0 with an idle time from before", &idle);
+    track(&d);
+    CHECK(AppleIspStartRuntime(&d) == 0 && d.Direct.IdleSince != 0u);
+    AppleIspTeardownRuntime(&d);
+    check_down(&d);
+    CHECK(d.Direct.IdleSince == 0u);
+    d.Direct.IdleSince = g_Now; /* the lock must be enough on its own */
+    g_Now += 60000u * MS;
+    d.Direct.IdleOffCount = 0u;
+    CHECK(AppleIspStartRuntime(&d) == 0 && !g_Locked);
+    CHECK(d.RuntimeUp && d.Direct.PmgrSubUp && !d.Direct.IdleOff && d.Direct.IdleOffCount == 0u);
+    CHECK(d.Direct.IdleSince == g_Now);
+    g_Now += 5000u * MS;
+    CHECK(service(&d) && d.Direct.IdleOff);
+    check_down(&d);
+
+    g_Case = "no service thread, no bring-up";
+    AppleIspTeardownRuntime(&d);
+    g_Brings = 0;
+    g_ServiceStart = STATUS_DEVICE_POWER_FAILURE;
+    CHECK(AppleIspStartRuntime(&d) < 0 && g_Brings == 0 && !g_Locked);
+    CHECK(d.Telemetry.FailureStatus == STATUS_DEVICE_POWER_FAILURE);
+    g_ServiceStart = STATUS_SUCCESS;
 
     d = setup("a bring-up that failed is powered off and may be tried again", &idle);
     track(&d);

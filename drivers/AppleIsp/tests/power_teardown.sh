@@ -33,6 +33,7 @@ cut_fn() {
     cut_fn AppleIspDirect.c AppleIspDirectIdleTimeout
     cut_fn AppleIspDirect.c AppleIspDirectIdlePowerOff
     cut_fn AppleIspDirect.c AppleIspDirectColdRestart
+    cut_fn AppleIsp.c AppleIspStartRuntime
 } > "$out/power_teardown.inc"
 
 "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -I"$out" \

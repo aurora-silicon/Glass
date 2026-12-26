@@ -843,6 +843,34 @@ static NTSTATUS AppleIspDeviceAdd(_In_ PKSDEVICE Device)
     return STATUS_SUCCESS;
 }
 
+/*
+ * The service thread and the bring-up.
+ *
+ * RestartLock is taken before the thread exists: it powers idle firmware off
+ * and restarts it after a failure, both under this lock, so neither can take
+ * the domains or the DART tables away in the middle of a bring-up.
+ */
+static NTSTATUS AppleIspStartRuntime(_Inout_ PNTASI_ISP_DEVICE Device)
+{
+    NTSTATUS status;
+
+    PAGED_CODE();
+
+    (VOID)KeWaitForSingleObject(&Device->RestartLock, Executive, KernelMode, FALSE, NULL);
+    Device->RuntimeUp = TRUE;
+    status = AppleIspServiceStart(Device);
+    if (!NT_SUCCESS(status))
+        AppleIspRecordFailure(Device, status);
+    else if (Device->IsT8152)
+        status = AppleIspT8152Bring(Device);
+    else if (Device->Backend != NULL)
+        status = AppleIspDirectBring(Device);
+    else
+        status = AppleIspBring(Device);
+    (VOID)KeReleaseMutex(&Device->RestartLock, FALSE);
+    return status;
+}
+
 static NTSTATUS AppleIspDeviceStart(_In_ PKSDEVICE Device, _In_ PIRP Irp,
                                     _In_opt_ PCM_RESOURCE_LIST Translated,
                                     _In_opt_ PCM_RESOURCE_LIST Untranslated)
@@ -910,23 +938,12 @@ static NTSTATUS AppleIspDeviceStart(_In_ PKSDEVICE Device, _In_ PIRP Irp,
     }
 
     /*
-     * Before AppleIspBring, not after.  The firmware issues SHAREDMALLOC
+     * The thread before the bring-up, not after.  The firmware issues SHAREDMALLOC
      * requests during the boot handshake, and although AppleIspCommandSend
      * drains them inline while it polls, an unsolicited request that arrives
      * between two commands has nothing else to answer it.
      */
-    device->RuntimeUp = TRUE;
-    status = AppleIspServiceStart(device);
-    if (!NT_SUCCESS(status)) {
-        AppleIspRecordFailure(device, status);
-        return STATUS_SUCCESS;
-    }
-
-    status = device->IsT8152
-                 ? AppleIspT8152Bring(device)
-                 : (device->Backend != NULL)
-                       ? AppleIspDirectBring(device)
-                       : AppleIspBring(device);
+    status = AppleIspStartRuntime(device);
     if (!NT_SUCCESS(status)) {
         /*
          * Stay loaded.  A driver that unloads on failure takes its telemetry
@@ -972,6 +989,8 @@ static VOID AppleIspTeardownRuntime(_Inout_ PNTASI_ISP_DEVICE Device)
      * unmapped, or a thread reading a ring whose surface is gone.
      */
     AppleIspServiceStop(Device);
+    /* Or the next thread finds it long over, before its bring-up is done. */
+    Device->Direct.IdleSince = 0ULL;
     if (Device->IsT8152) {
         AppleIspT8152StreamHalt(Device);
         AppleIspT8152Teardown(Device);
@@ -1037,18 +1056,7 @@ static VOID AppleIspDeviceSetPower(_In_ PKSDEVICE Device, _In_ PIRP Irp,
      * the driver likes it or not -- so a failed bring-up is recorded and the
      * pin refuses to run instead, exactly as a failed boot does.
      */
-    device->RuntimeUp = TRUE;
-    status = AppleIspServiceStart(device);
-    if (!NT_SUCCESS(status)) {
-        AppleIspRecordFailure(device, status);
-        return;
-    }
-
-    status = device->IsT8152
-                 ? AppleIspT8152Bring(device)
-                 : (device->Backend != NULL)
-                       ? AppleIspDirectBring(device)
-                       : AppleIspBring(device);
+    status = AppleIspStartRuntime(device);
     if (!NT_SUCCESS(status)) {
         NTASI_ISP_ERR("resume bring-up stopped at phase %lu with 0x%08lx",
                       device->Telemetry.Phase, status);
