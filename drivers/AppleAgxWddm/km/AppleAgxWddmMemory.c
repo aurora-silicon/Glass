@@ -2017,9 +2017,16 @@ static VOID AgxwMemoryShadowLookupRemoveCommittedLocked(
         AgxwAllocationShadowNeedsSourceCoherency(Record->Allocation)) {
         if (Adapter->NonPrimaryCpuVisibleShadowCount != 0u)
             Adapter->NonPrimaryCpuVisibleShadowCount--;
-        if (Record->Allocation->Plan.explicit_cpu_sync != 0u &&
-            Adapter->ExplicitCpuSyncShadowPageCount != 0u)
-            Adapter->ExplicitCpuSyncShadowPageCount--;
+        if (Record->Allocation->Plan.explicit_cpu_sync != 0u) {
+            if (Adapter->ExplicitCpuSyncShadowPageCount != 0u)
+                Adapter->ExplicitCpuSyncShadowPageCount--;
+        } else if (Record->Allocation->Plan.cached != 0u) {
+            if (Adapter->NonPrimaryCpuVisibleWbShadowCount != 0u)
+                Adapter->NonPrimaryCpuVisibleWbShadowCount--;
+        } else {
+            if (Adapter->NonPrimaryCpuVisibleWcShadowCount != 0u)
+                Adapter->NonPrimaryCpuVisibleWcShadowCount--;
+        }
     }
     if (Record->Page.cpu_authoritative != 0u)
         AgxwCpuAuthShadowRemoveLocked(Adapter, Record->Allocation);
@@ -2064,6 +2071,10 @@ static VOID AgxwMemoryShadowLookupPublishCommittedLocked(
         Adapter->NonPrimaryCpuVisibleShadowCount++;
         if (Record->Allocation->Plan.explicit_cpu_sync != 0u)
             Adapter->ExplicitCpuSyncShadowPageCount++;
+        else if (Record->Allocation->Plan.cached != 0u)
+            Adapter->NonPrimaryCpuVisibleWbShadowCount++;
+        else
+            Adapter->NonPrimaryCpuVisibleWcShadowCount++;
     }
     if (Record->Page.cpu_authoritative != 0u)
         AgxwCpuAuthShadowAddLocked(Adapter, Record->Allocation, Record->PageIndex);
@@ -3023,17 +3034,33 @@ NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
 
 _Use_decl_annotations_
 NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
-    PAGXW_ADAPTER Adapter, uint32_t VmId, BOOLEAN SyncExplicit)
+    PAGXW_ADAPTER Adapter, uint32_t VmId, uint32_t SyncFlags)
 {
     PAGXW_ALLOCATION alloc;
     HANDLE submit_kmd_process = NULL;
     LONG64 cand_before;
     LONG64 skip_before;
+    BOOLEAN sync_legacy;
+    BOOLEAN sync_explicit;
+    BOOLEAN sync_wb;
+    BOOLEAN sync_wc;
+    BOOLEAN need_lookup_sweep;
 
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_SUCCESS;
-    if (Adapter->CpuAuthShadowPageCount == 0u &&
-        (!SyncExplicit || Adapter->NonPrimaryCpuVisibleShadowCount == 0u))
+    sync_legacy = (SyncFlags & AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS) != 0u;
+    sync_explicit =
+        sync_legacy || (SyncFlags & AGXW_SUBMIT_SYNC_EXPLICIT_ONLY) != 0u;
+    sync_wb =
+        sync_legacy || (SyncFlags & AGXW_SUBMIT_SYNC_WB_SHADOWS) != 0u;
+    sync_wc =
+        sync_legacy || (SyncFlags & AGXW_SUBMIT_SYNC_WC_SHADOWS) != 0u;
+    need_lookup_sweep =
+        Adapter->NonPrimaryCpuVisibleShadowCount != 0u &&
+        ((sync_explicit && Adapter->ExplicitCpuSyncShadowPageCount != 0u) ||
+         (sync_wb && Adapter->NonPrimaryCpuVisibleWbShadowCount != 0u) ||
+         (sync_wc && Adapter->NonPrimaryCpuVisibleWcShadowCount != 0u));
+    if (Adapter->CpuAuthShadowPageCount == 0u && !need_lookup_sweep)
         return STATUS_SUCCESS;
     cand_before = Adapter->AllocationShadowCopyInCandidatePages;
     skip_before = Adapter->AllocationShadowCopyInSameSyncSkips;
@@ -3053,7 +3080,7 @@ NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
             alloc->CpuAuthShadowMaxPage >= alloc->ShadowPageCount ||
             alloc->CpuAuthShadowMinPage > alloc->CpuAuthShadowMaxPage)
             continue;
-        if (!SyncExplicit && alloc->Plan.explicit_cpu_sync != 0u)
+        if (!sync_explicit && alloc->Plan.explicit_cpu_sync != 0u)
             continue;
         /* Keep cross-process shareable allocations and same-process multi-device
          * allocations coherent across devices (DWM/Explorer/WinUI), while
@@ -3097,7 +3124,7 @@ NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
             idx = run_end;
         }
     }
-    if (SyncExplicit && Adapter->NonPrimaryCpuVisibleShadowCount != 0u &&
+    if (need_lookup_sweep &&
         Adapter->AllocationShadowLookupBuckets != NULL &&
         Adapter->AllocationShadowLookupCapacity != 0u) {
         ULONG pass;
@@ -3105,10 +3132,21 @@ NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
         /* Group by source alias cache type (MmCached first, then WC/other) so
          * the gather queue coalesces into 512-page (8 MiB) batches instead of
          * flushing on every WB<->WC transition across physical-address hash
-         * buckets. */
+         * buckets. Skip an entire cache pass when neither that cache class nor
+         * explicit-sync overflow was requested. */
         for (pass = 0u; pass < 2u; pass++) {
             BOOLEAN want_cached = (pass == 0u);
             ULONG bucket;
+
+            if (want_cached) {
+                if (!(sync_wb && Adapter->NonPrimaryCpuVisibleWbShadowCount != 0u) &&
+                    !(sync_explicit && Adapter->ExplicitCpuSyncShadowPageCount != 0u))
+                    continue;
+            } else {
+                if (!(sync_wc && Adapter->NonPrimaryCpuVisibleWcShadowCount != 0u) &&
+                    !(sync_explicit && Adapter->ExplicitCpuSyncShadowPageCount != 0u))
+                    continue;
+            }
 
             for (bucket = 0u; bucket < Adapter->AllocationShadowLookupCapacity;
                  bucket++) {
@@ -3128,6 +3166,16 @@ NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
                         !AgxwCpuAuthShadowEligible(a) ||
                         (r->Alias.CacheType == MmCached) != want_cached)
                         continue;
+                    if (a->Plan.explicit_cpu_sync != 0u) {
+                        if (!sync_explicit)
+                            continue;
+                    } else if (a->Plan.cached != 0u) {
+                        if (!sync_wb)
+                            continue;
+                    } else {
+                        if (!sync_wc)
+                            continue;
+                    }
                     if (VmId != 0u && a->Plan.shareable == 0u) {
                         if (a->Plan.vm_private != 0u && a->OwnerVmId != 0u &&
                             a->OwnerVmId != VmId)

@@ -4538,6 +4538,10 @@ typedef struct _AGXW_ADAPTER {
     BOOLEAN RuntimePmEnabled;
     volatile LONG EnginePowerFState;
     volatile LONG RuntimePmFStateTransitions;
+    /* Non-primary, non-explicit, CPU-visible shadow counts split by cache class
+     * (DeviceLock, appended at tail; all earlier crash-forensics offsets frozen). */
+    ULONG NonPrimaryCpuVisibleWbShadowCount;
+    ULONG NonPrimaryCpuVisibleWcShadowCount;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* AgxwLoadTunables runs with a provisional G14 identity. Resolve auto
@@ -6221,7 +6225,7 @@ VOID AgxwCaptureFaultShadowMetaLocked(
 NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ uint32_t VmId,
-    _In_ BOOLEAN SyncExplicit);
+    _In_ uint32_t SyncFlags);
 NTSTATUS AgxwSyncExplicitSubmitReadRangesForGpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ uint32_t VmId,

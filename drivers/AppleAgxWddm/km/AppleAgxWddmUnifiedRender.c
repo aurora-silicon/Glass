@@ -10239,18 +10239,22 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                     return status;
                 ownsPreEpoch = TRUE;
             }
-            BOOLEAN syncExplicit =
+            uint32_t syncFlags =
                 (Private != NULL &&
                  PrivateBytes >= sizeof(struct agxw_submit_private) &&
-                 Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
-                 (Private->flags & AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS) != 0u)
+                 Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6)
+                    ? (Private->flags & AGXW_SUBMIT_V6_SYNC_FLAGS_MASK)
+                    : 0u;
+            BOOLEAN syncExplicit =
+                (syncFlags & (AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS |
+                              AGXW_SUBMIT_SYNC_EXPLICIT_ONLY)) != 0u
                     ? TRUE
                     : FALSE;
             {
-                if (syncExplicit)
+                if (syncFlags != 0u)
                     (VOID)InterlockedIncrement64(&Adapter->ShadowCopyInSyncExplicitHits);
                 status = AgxwSyncAllCpuAuthShadowsForGpuLocked(
-                    Adapter, VmId, syncExplicit);
+                    Adapter, VmId, syncFlags);
                 /* When G17PrimaryWriteContract is active, AgxwPrimaryWritesAcquireLocked
                  * below walks and syncs all v6 read_ranges (including explicit_cpu_sync
                  * allocations) within this same shadow copy epoch; CDM/VDM/scissor/dbias/
