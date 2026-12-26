@@ -1256,7 +1256,7 @@ int agxw_g17_render_target_layout(uint32_t width, uint32_t height, uint16_t laye
 {
     uint64_t tiles_x, tiles_y, ax, ay, per_mtile, utiles, t, tilemap_bytes;
     uint64_t layermeta_offset, layermeta_bytes, heapmeta_offset, heapmeta_bytes;
-    uint64_t target_bytes, tpc_bytes;
+    uint64_t target_bytes, tpc_bytes, tpc_geometry_bytes;
 
     if (width < 1 || width > 16384 || height < 1 || height > 16384 || layers < 1 ||
         layers > 2048 || clusters == 0 ||
@@ -1281,8 +1281,9 @@ int agxw_g17_render_target_layout(uint32_t width, uint32_t height, uint16_t laye
         !checked_align(t, AGXW_G17_TARGET_PAGE_BYTES, &target_bytes))
         return AGXW_G17_RENDER_TARGET_REFUSED;
     if (!checked_mul(8, per_mtile, &t) || !checked_mul(t, utiles, &t) ||
-        !checked_mul(t, 16, &t) || !checked_mul(t, layers, &t) || !checked_mul(t, clusters, &t) ||
-        !checked_align(t, AGXW_G17_TARGET_PAGE_BYTES, &tpc_bytes))
+        !checked_mul(t, 16, &t) || !checked_mul(t, layers, &t) ||
+        !checked_mul(t, clusters, &tpc_geometry_bytes) ||
+        !checked_align(tpc_geometry_bytes, AGXW_G17_TARGET_PAGE_BYTES, &tpc_bytes))
         return AGXW_G17_RENDER_TARGET_REFUSED;
     layout->tilemap_bytes = tilemap_bytes;
     layout->layermeta_offset = layermeta_offset;
@@ -1290,6 +1291,7 @@ int agxw_g17_render_target_layout(uint32_t width, uint32_t height, uint16_t laye
     layout->heapmeta_bytes = heapmeta_bytes;
     layout->target_bytes = target_bytes;
     layout->tpc_bytes = tpc_bytes;
+    layout->tpc_geometry_bytes = tpc_geometry_bytes;
     return AGXW_G17_RENDER_OK;
 }
 
