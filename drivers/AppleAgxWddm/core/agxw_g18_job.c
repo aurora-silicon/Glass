@@ -1976,11 +1976,8 @@ int agxw_g18_job_rebind_ex(struct agxw_g17_job *job, const struct agxw_g17_job_v
         return AGXW_G17_JOB_ERR_BUSY;
     job->vm = vm->mapper;
     job->context = vm->context;
-    job->trace.context_id = vm->context;
     job->vm_ttb[0] = vm->ttb0;
     job->vm_ttb[1] = vm->ttb1;
-    job->trace.ttbat[0] = vm->ttb0;
-    job->trace.ttbat[1] = vm->ttb1;
     job->boot->job_contexts |= UINT64_C(1) << vm->context;
     rc = map_into_client_vm(job, js, vm->mapper);
     if (rc == 0) {

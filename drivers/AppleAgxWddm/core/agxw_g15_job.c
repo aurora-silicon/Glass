@@ -5812,30 +5812,6 @@ int agxw_g15_job_scrub(struct agxw_g17_job *job)
     return 0;
 }
 
-static void g15_update_notifier_ctx(struct agxw_g17_job *job, struct agxw_g15_job_state *gs,
-                                    uint32_t ctx)
-{
-    uint8_t *rn = (uint8_t *)gs->render_notifier.mem.cpu;
-    uint8_t *cn = (uint8_t *)gs->compute_notifier.mem.cpu;
-
-    for (uint32_t e = 0u; e < 3u; e++)
-    {
-        size_t off = (size_t)e * 0x200u + 0x24u;
-        if (rn != NULL)
-            put32(rn, off, ctx);
-        if (cn != NULL)
-            put32(cn, off, ctx);
-    }
-    if (job->boot != NULL && job->boot->ops.clean_poc != NULL)
-    {
-        if (rn != NULL)
-            job->boot->ops.clean_poc(job->boot->ops.context, rn, 0x600u);
-        if (cn != NULL)
-            job->boot->ops.clean_poc(job->boot->ops.context, cn, 0x600u);
-    }
-    mem_barrier(job->boot);
-}
-
 int agxw_g15_job_rebind_ex(struct agxw_g17_job *job, const struct agxw_g17_job_vm *vm,
                            uint32_t flags)
 {
@@ -5844,8 +5820,7 @@ int agxw_g15_job_rebind_ex(struct agxw_g17_job *job, const struct agxw_g17_job_v
     int allow_aliased = (flags & AGXW_G17_JOB_REBIND_ALLOW_ALIASED) != 0u;
     int st;
 
-    if (job == NULL || gs == NULL || vm == NULL || vm->mapper == NULL ||
-        vm->context < 5u || vm->context > 62u)
+    if (job == NULL || gs == NULL || vm == NULL || vm->mapper == NULL || vm->context != job->context)
         return AGXW_G17_JOB_ERR_ARGUMENT;
     if (!agxw_g15_job_handoff_ready(job))
         return AGXW_G17_JOB_ERR_STATE;
@@ -5862,15 +5837,6 @@ int agxw_g15_job_rebind_ex(struct agxw_g17_job *job, const struct agxw_g17_job_v
         }
     }
     agxw_kernel_uat_batch_end(vm->mapper);
-
-    if (vm->context != job->context)
-    {
-        g15_update_notifier_ctx(job, gs, vm->context);
-        job->context = vm->context;
-        job->trace.context_id = vm->context;
-    }
-    if (job->boot != NULL)
-        job->boot->job_contexts |= (UINT64_C(1) << vm->context);
 
     if (vm->ttb0 != job->vm_ttb[0] || vm->ttb1 != job->vm_ttb[1])
     {
@@ -5900,20 +5866,10 @@ int agxw_g15_job_handoff_fast(struct agxw_g17_job *job, const struct agxw_g17_jo
 {
     struct agxw_g15_job_state *gs =
         (job != NULL) ? (struct agxw_g15_job_state *)job->g15 : NULL;
-    if (job == NULL || gs == NULL || vm == NULL || vm->mapper == NULL ||
-        vm->context < 5u || vm->context > 62u)
+    if (job == NULL || gs == NULL || vm == NULL || vm->mapper == NULL || vm->context != job->context)
         return AGXW_G17_JOB_ERR_ARGUMENT;
     if (!agxw_g15_job_handoff_ready(job))
         return AGXW_G17_JOB_ERR_STATE;
-
-    if (vm->context != job->context)
-    {
-        g15_update_notifier_ctx(job, gs, vm->context);
-        job->context = vm->context;
-        job->trace.context_id = vm->context;
-    }
-    if (job->boot != NULL)
-        job->boot->job_contexts |= (UINT64_C(1) << vm->context);
 
     if (vm->ttb0 != job->vm_ttb[0] || vm->ttb1 != job->vm_ttb[1])
     {

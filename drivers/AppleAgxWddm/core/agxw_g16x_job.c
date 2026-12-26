@@ -1780,13 +1780,8 @@ int agxw_g16x_job_rebind_ex(struct agxw_g17_job *job, const struct agxw_g17_job_
     js->context_gen++;
     job->vm = vm->mapper;
     job->context = js->context_id;
-    job->trace.context_id = js->context_id;
     job->vm_ttb[0] = vm->ttb0;
     job->vm_ttb[1] = vm->ttb1;
-    job->trace.ttbat[0] = vm->ttb0;
-    job->trace.ttbat[1] = vm->ttb1;
-    if (job->boot != NULL && js->context_id < 64u)
-        job->boot->job_contexts |= (UINT64_C(1) << js->context_id);
     job->external_vm = (vm->mapper != NULL) ? 1u : 0u;
     if (js->mapped_vm != NULL) {
         struct ntasi_agx_uat_prot uprot = prot_user_rw();

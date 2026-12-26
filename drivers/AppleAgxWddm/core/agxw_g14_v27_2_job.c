@@ -3318,8 +3318,7 @@ int agxw_g14_v27_2_job_rebind_ex(struct agxw_g17_job *job, const struct agxw_g17
     int allow_aliased = (flags & AGXW_G17_JOB_REBIND_ALLOW_ALIASED) != 0u;
     int st;
 
-    if (job == NULL || gs == NULL || vm == NULL || vm->mapper == NULL ||
-        vm->context < 5u || vm->context > 62u)
+    if (job == NULL || gs == NULL || vm == NULL || vm->mapper == NULL || vm->context != job->context)
         return AGXW_G17_JOB_ERR_ARGUMENT;
     if (!agxw_g14_v27_2_job_handoff_ready(job))
         return AGXW_G17_JOB_ERR_STATE;
@@ -3337,10 +3336,6 @@ int agxw_g14_v27_2_job_rebind_ex(struct agxw_g17_job *job, const struct agxw_g17
     }
     agxw_kernel_uat_batch_end(vm->mapper);
 
-    job->context = vm->context;
-    job->trace.context_id = vm->context;
-    if (job->boot != NULL)
-        job->boot->job_contexts |= (UINT64_C(1) << vm->context);
     job->vm = vm->mapper;
     job->vm_ttb[0] = vm->ttb0;
     job->vm_ttb[1] = vm->ttb1;
@@ -3361,8 +3356,7 @@ int agxw_g14_v27_2_job_handoff_fast(struct agxw_g17_job *job, const struct agxw_
         (job != NULL) ? (struct agxw_g14v27_job_state *)job->g14 : NULL;
     int mapped_extra = 0;
 
-    if (job == NULL || gs == NULL || vm == NULL || vm->mapper == NULL ||
-        vm->context < 5u || vm->context > 62u)
+    if (job == NULL || gs == NULL || vm == NULL || vm->mapper == NULL || vm->context != job->context)
         return AGXW_G17_JOB_ERR_ARGUMENT;
     if (!agxw_g14_v27_2_job_handoff_ready(job))
         return AGXW_G17_JOB_ERR_STATE;
@@ -3391,10 +3385,6 @@ int agxw_g14_v27_2_job_handoff_fast(struct agxw_g17_job *job, const struct agxw_
         }
     }
 
-    job->context = vm->context;
-    job->trace.context_id = vm->context;
-    if (job->boot != NULL)
-        job->boot->job_contexts |= (UINT64_C(1) << vm->context);
     job->vm = vm->mapper;
     job->vm_ttb[0] = vm->ttb0;
     job->vm_ttb[1] = vm->ttb1;

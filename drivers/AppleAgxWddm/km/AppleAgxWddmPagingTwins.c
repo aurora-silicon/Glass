@@ -4156,15 +4156,6 @@ static ULONG AgxwRevokeFramesDeferredLocked(
                 !AgxwFramesContain(Frames, FrameCount,
                                    AgxwUatEntryFrame(value)))
                 continue;
-            if ((!shadow->LevelRecorded || shadow->TableLevel == 0u) &&
-                (value & AGXW_UAT_PTE_CONT) != 0u) {
-                uint32_t split_blocks = agxw_uat_leaf_split_cont_2m(
-                    (uint64_t *)shadow->HardwareCpuAddress, NULL,
-                    (uint32_t)entry, 1u);
-                if (split_blocks != 0u)
-                    (VOID)InterlockedAdd64(
-                        &Adapter->PagingContig2mSplits, (LONG64)split_blocks);
-            }
             entries[entry] = 0;
             if ((!shadow->LevelRecorded || shadow->TableLevel == 0u) &&
                 Adapter->AllocationShadowLookupCount != 0u)
