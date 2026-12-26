@@ -13,6 +13,7 @@ DirectShow clients.
 | Shared runtime (`AppleIspDirect`) & backend vtable | Implemented and host-tested (`tests/run-host-tests.sh`). |
 | **J813 (`T8142` ISP17a + IMX958)** | **Hardware-verified** — streams FaceTime HD NV12 frames to Windows Media Foundation & Camera app (`isp_2224_01XX.dat`). |
 | Desk View camera (`T8142`) | Second camera, "Apple Desk View Camera", 1920x1440: the lower window of the full sensor picture, as on Linux. One of the two cameras can run at a time. Test: `isp-capture.exe --desk-view`. Not run on hardware yet. |
+| 60 fps (`T8142`) | NV12 1920x1080, 1280x720 and 640x480, from the sensor's single-exposure 60 fps configuration, without MLVNR, as on Linux. Listed after the 30 fps modes. Test: `isp-capture.exe --60fps`. Not run on hardware yet. |
 | **J516c (`T6031` ISP15 + IMX558, `AURA6037`)** | **Active bring-up** — driver loads (`State=Running`), consumes `isp_1921_01XX.dat`, full capture streaming validation ongoing. |
 | **J414s (`T6020` / `NTAS0090`)** | Topology checked against ADT fixture; hardware capture unverified. |
 

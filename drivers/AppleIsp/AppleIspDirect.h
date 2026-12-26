@@ -222,6 +222,7 @@ typedef struct _NTASI_ISP_DIRECT_BACKEND {
     BOOLEAN HasCapMeta;
     BOOLEAN DeferFramesUntilStart;
     BOOLEAN HasDeskView;    /* publish the Desk View camera */
+    BOOLEAN HasFastRate;    /* offer the 60 fps modes */
 
     /*
      * Power the firmware and every ISP domain off after this long without a

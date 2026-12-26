@@ -45,6 +45,8 @@ static VOID AppleIspT8142Teardown(_Inout_ PNTASI_ISP_DEVICE Device);
 #define NTASI_ISP_T8142_CONFIG_INDEX      8u
 #define NTASI_ISP_T8142_MLVNR_CONFIG_INDEX 7u
 #define NTASI_ISP_T8142_DESK_CONFIG_INDEX 6u
+#define NTASI_ISP_T8142_FAST_CONFIG_INDEX 7u
+#define NTASI_ISP_T8142_FAST_MAX_RATE     0x3c08u /* 60.03 fps, in 1/256 */
 #define NTASI_ISP_T8142_BASE_INPUT_W      1520u
 #define NTASI_ISP_T8142_BASE_INPUT_H      1440u
 #define T8142_PEER_DOORBELL_PA            0x4a1668000ULL
@@ -242,6 +244,7 @@ static const T8142_MMIO_WIN g_T8142FwMmio[] = {
 #define H17_CMD_LOCAL_RAW_ENABLE   0x0125u
 #define H17_CMD_DESKVIEW_MODE_SET  0x0a50u
 #define H17_CMD_MASTER_SLAVE_SYNC  0x0138u
+#define H17_CMD_MAX_RATE_ALLOW     0x0167u
 #define H17_CMD_CAR_ENABLE         0x0164u
 #define H17_CMD_AE_BIAS_EXPOSURE   0x0204u
 #define H17_CMD_AE_GAIN_CAP        0x020cu
@@ -1114,11 +1117,15 @@ fail:
  * message, Word[] what follows the channel number in it; the rest is zero.
  * With Reply the firmware answers with a message of the same size.
  */
+#define T8142_ALWAYS   0u
+#define T8142_MLVNR    1u   /* with the MLVNR networks */
+#define T8142_NOT_FAST 2u   /* not with the single exposure at 60 fps */
+
 typedef struct _T8142_PICTURE_SETTING {
     USHORT Opcode;
     USHORT Size;
     BOOLEAN Reply;
-    BOOLEAN MlvnrOnly;
+    UCHAR Only;
     ULONG Word[6];
 } T8142_PICTURE_SETTING;
 
@@ -1127,43 +1134,42 @@ typedef struct _T8142_PICTURE_SETTING {
 #define T8142_LSC_AUTO         0xbf800000u      /* -1.0f */
 
 static const T8142_PICTURE_SETTING g_T8142PictureSettings[] = {
-    { H17_CMD_AE_GAIN_CAP,        0x10u, TRUE,  FALSE, { 96u << 8 } },
-    { H17_CMD_LTM_GAMMA,          0x10u, TRUE,  FALSE, { 0u } },
-    { H17_CMD_LTM_MODE,           0x10u, TRUE,  FALSE, { 1u } },
-    { H17_CMD_HDRC_ENABLE,        0x10u, TRUE,  FALSE, { 0u } },
-    { H17_CMD_AWB_RGB_COLORSPACE, 0x10u, TRUE,  FALSE, { 0u } },   /* Rec.709 */
-    { H17_CMD_CAR_ENABLE,         0x10u, TRUE,  FALSE, { 1u } },
+    { H17_CMD_AE_GAIN_CAP,        0x10u, TRUE,  T8142_ALWAYS, { 96u << 8 } },
+    { H17_CMD_LTM_GAMMA,          0x10u, TRUE,  T8142_ALWAYS, { 0u } },
+    { H17_CMD_LTM_MODE,           0x10u, TRUE,  T8142_ALWAYS, { 1u } },
+    { H17_CMD_HDRC_ENABLE,        0x10u, TRUE,  T8142_ALWAYS, { 0u } },
+    { H17_CMD_AWB_RGB_COLORSPACE, 0x10u, TRUE,  T8142_ALWAYS, { 0u } },   /* Rec.709 */
+    { H17_CMD_CAR_ENABLE,         0x10u, TRUE,  T8142_ALWAYS, { 1u } },
     /* Noise reduction, sharpness and local contrast, all neutral. */
-    { H17_CMD_RNF_STRENGTH,       0x14u, TRUE,  FALSE, { 0u, T8142_NEUTRAL } },
-    { H17_CMD_KNOB_MANUAL_ON,     0x10u, TRUE,  FALSE, { 1u } },
-    { NTASI_ISP_CMD_CH_SHARPNESS_SET, 0x14u, FALSE, FALSE, { 0u, T8142_NEUTRAL } },
-    { H17_CMD_LCE_STRENGTH,       0x14u, TRUE,  FALSE, { 0u, T8142_NEUTRAL } },
-    { NTASI_ISP_CMD_CH_MBNR_ENABLE, 0x18u, FALSE, FALSE,
+    { H17_CMD_RNF_STRENGTH,       0x14u, TRUE,  T8142_ALWAYS, { 0u, T8142_NEUTRAL } },
+    { H17_CMD_KNOB_MANUAL_ON,     0x10u, TRUE,  T8142_ALWAYS, { 1u } },
+    { NTASI_ISP_CMD_CH_SHARPNESS_SET, 0x14u, FALSE, T8142_ALWAYS, { 0u, T8142_NEUTRAL } },
+    { H17_CMD_LCE_STRENGTH,       0x14u, TRUE,  T8142_ALWAYS, { 0u, T8142_NEUTRAL } },
+    { NTASI_ISP_CMD_CH_MBNR_ENABLE, 0x18u, FALSE, T8142_ALWAYS,
       { 0u, NTASI_ISP_MBNR_MODE_ENABLE, 0u } },
     /* Ten band weights, then five band enables. */
-    { H17_CMD_MBNR_CONFIG,        0x20u, TRUE,  FALSE,
+    { H17_CMD_MBNR_CONFIG,        0x20u, TRUE,  T8142_ALWAYS,
       { 0u, T8142_NEUTRAL_BANDS, T8142_NEUTRAL_BANDS, 0x01018080u, 0x00010101u } },
-    { H17_CMD_YCC_HISTOGRAM,      0x10u, TRUE,  FALSE, { 0u } },
-    { H17_CMD_SEMANTIC_VIDEO,     0x10u, FALSE, TRUE,  { 1u } },
-    { H17_CMD_SEMANTIC_AWB,       0x10u, FALSE, TRUE,  { 1u } },
-    { H17_CMD_CPP_MODE,           0x10u, TRUE,  FALSE, { 1u } },
-    { H17_CMD_LSC_STRENGTH,       0x10u, TRUE,  FALSE, { T8142_LSC_AUTO } },
-    /* These four are for streams of up to 30 fps, which is all we offer. */
-    { H17_CMD_SIFR_SKIP,          0x10u, TRUE,  FALSE, { 1u } },
-    { H17_CMD_HR_ENABLE,          0x14u, TRUE,  FALSE, { 0u, 1u } },
-    { H17_CMD_VHDR_METADATA,      0x10u, TRUE,  FALSE, { 0u } },
-    { H17_CMD_VHDR_ENABLE,        0x10u, TRUE,  FALSE, { 0u } },
-    { H17_CMD_AE_INTEGRATION_TBL, 0xd4u, TRUE,  FALSE, { 4u } },
-    { H17_CMD_KNOB_MANUAL_OFF,    0x10u, TRUE,  FALSE, { 0u } },
-    { NTASI_ISP_CMD_APPLE_CH_AE_FD_SCENE_METERING_CONFIG_SET, 0x24u, TRUE, FALSE,
-      { 0xb8u, 0x2000200u, 0x280800u, 0xe10028u, 0xa0399u, 0x3cc02ccu } },
-    { NTASI_ISP_CMD_APPLE_CH_AE_METERING_MODE_SET, 0x10u, FALSE, FALSE,
+    { H17_CMD_YCC_HISTOGRAM,      0x10u, TRUE,  T8142_ALWAYS, { 0u } },
+    { H17_CMD_SEMANTIC_VIDEO,     0x10u, FALSE, T8142_MLVNR, { 1u } },
+    { H17_CMD_SEMANTIC_AWB,       0x10u, FALSE, T8142_MLVNR, { 1u } },
+    { H17_CMD_CPP_MODE,           0x10u, TRUE,  T8142_ALWAYS, { 1u } },
+    { H17_CMD_LSC_STRENGTH,       0x10u, TRUE,  T8142_ALWAYS, { T8142_LSC_AUTO } },
+    { H17_CMD_SIFR_SKIP,          0x10u, TRUE,  T8142_NOT_FAST, { 1u } },
+    { H17_CMD_HR_ENABLE,          0x14u, TRUE,  T8142_NOT_FAST, { 0u, 1u } },
+    { H17_CMD_VHDR_METADATA,      0x10u, TRUE,  T8142_NOT_FAST, { 0u } },
+    { H17_CMD_VHDR_ENABLE,        0x10u, TRUE,  T8142_NOT_FAST, { 0u } },
+    { H17_CMD_AE_INTEGRATION_TBL, 0xd4u, TRUE,  T8142_ALWAYS, { 4u } },
+    { H17_CMD_KNOB_MANUAL_OFF,    0x10u, TRUE,  T8142_ALWAYS, { 0u } },
+    { NTASI_ISP_CMD_APPLE_CH_AE_FD_SCENE_METERING_CONFIG_SET, 0x24u, TRUE,
+      T8142_ALWAYS, { 0xb8u, 0x2000200u, 0x280800u, 0xe10028u, 0xa0399u, 0x3cc02ccu } },
+    { NTASI_ISP_CMD_APPLE_CH_AE_METERING_MODE_SET, 0x10u, FALSE, T8142_ALWAYS,
       { NTASI_ISP_AE_METERING_MODE } },
-    { H17_CMD_AE_BIAS_EXPOSURE,   0x14u, TRUE,  FALSE, { 0x100u, 0u } },  /* 1.0 */
-    { NTASI_ISP_CMD_CH_AE_STABILITY_SET, 0x10u, FALSE, FALSE, { 16u } },
-    { NTASI_ISP_CMD_CH_AE_STABILITY_TO_STABLE_SET, 0x10u, FALSE, FALSE, { 8u } },
-    { H17_CMD_AE_2WAY_SPEED,      0x10u, TRUE,  FALSE, { (28u << 8) | 28u } },
-    { H17_CMD_AWB_STABILIZER,     0x10u, TRUE,  FALSE, { 1u } },
+    { H17_CMD_AE_BIAS_EXPOSURE,   0x14u, TRUE,  T8142_ALWAYS, { 0x100u, 0u } },  /* 1.0 */
+    { NTASI_ISP_CMD_CH_AE_STABILITY_SET, 0x10u, FALSE, T8142_ALWAYS, { 16u } },
+    { NTASI_ISP_CMD_CH_AE_STABILITY_TO_STABLE_SET, 0x10u, FALSE, T8142_ALWAYS, { 8u } },
+    { H17_CMD_AE_2WAY_SPEED,      0x10u, TRUE,  T8142_ALWAYS, { (28u << 8) | 28u } },
+    { H17_CMD_AWB_STABILIZER,     0x10u, TRUE,  T8142_ALWAYS, { 1u } },
 };
 
 /*
@@ -1180,7 +1186,8 @@ static NTSTATUS AppleIspT8142SendPictureSettings(_Inout_ PNTASI_ISP_DEVICE Devic
         ULONG words = ((ULONG)p->Size - 0x0cu) / sizeof(ULONG);
         NTSTATUS st;
 
-        if (p->MlvnrOnly && !Mlvnr)
+        if ((p->Only == T8142_MLVNR && !Mlvnr) ||
+            (p->Only == T8142_NOT_FAST && Device->FastRate))
             continue;
         if (p->Size > Device->Layout.cmd_space)
             return STATUS_BUFFER_TOO_SMALL;
@@ -1244,7 +1251,8 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
     /* Select IMX958 config 8 (1520x1440) or config 7 (MLVNR 3040x2880) crop. */
     ULONG cropX, cropY, cropW, cropH;
     ULONG cfgIndex = NTASI_ISP_T8142_CONFIG_INDEX;
-    BOOLEAN useMlvnr = !Device->DeskView && AppleIspAneMlvnrUsable(Device);
+    BOOLEAN useMlvnr = !Device->DeskView && !Device->FastRate &&
+                       AppleIspAneMlvnrUsable(Device);
     if (Device->DeskView) {
         /* The lower 4:3 window of config 6 (3040x2880, two exposures). */
         if (Device->Telemetry.SensorVersion != NTASI_ISP_T8142_SENSOR_IMX958 ||
@@ -1252,6 +1260,18 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
             return STATUS_NOT_SUPPORTED;
         cfgIndex = NTASI_ISP_T8142_DESK_CONFIG_INDEX;
         cropX = 240u; cropY = 960u; cropW = 2560u; cropH = 1920u;
+    } else if (Device->FastRate) {
+        /* Config 7 (3040x2880) once per frame instead of twice, for 60 fps. */
+        if (Device->Telemetry.SensorVersion != NTASI_ISP_T8142_SENSOR_IMX958 ||
+            Device->Telemetry.PresetCount <= NTASI_ISP_T8142_FAST_CONFIG_INDEX)
+            return STATUS_NOT_SUPPORTED;
+        cfgIndex = NTASI_ISP_T8142_FAST_CONFIG_INDEX;
+        cropY = 684u; cropH = 1512u;
+        if ((ULONGLONG)mode->output_width * 9ULL == (ULONGLONG)mode->output_height * 16ULL) {
+            cropX = 176u; cropW = 2688u;
+        } else {
+            cropX = 512u; cropW = 2016u;
+        }
     } else if ((ULONGLONG)mode->output_width * 9ULL == (ULONGLONG)mode->output_height * 16ULL) {
         /* 16:9 (1280x720, 1920x1080) -> preset0 / preset3 */
         cropX = 0u;  cropY = 292u; cropW = 1520u; cropH = 856u;
@@ -1259,7 +1279,7 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
         /* 4:3 (1920x1440, 1280x960, 640x480) -> preset1 */
         cropX = 40u; cropY = 180u; cropW = 1440u; cropH = 1080u;
     }
-    if (!Device->DeskView) {
+    if (!Device->DeskView && !Device->FastRate) {
         uint32_t fx = cropX, fy = cropY, fw = cropW, fh = cropH;
         if (ntasi_isp_crop_fit_circle(NTASI_ISP_T8142_BASE_INPUT_W,
                                       NTASI_ISP_T8142_BASE_INPUT_H,
@@ -1348,7 +1368,8 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
     if (!NT_SUCCESS(st))
         return st;
 
-    /* 6. CAMERA_CONFIG_SELECT (config 7 with MLVNR, 8 without, 6 for Desk View) */
+    /* 6. CAMERA_CONFIG_SELECT (config 7 with MLVNR or 60 fps, 8 without, 6 for
+     * Desk View) */
     RtlZeroMemory(blk, 0x10u);
     AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(NTASI_ISP_CMD_CH_CAMERA_CONFIG_SELECT));
     AppleIspPut32(blk + 0x08u, 0u);
@@ -1393,7 +1414,19 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
         return st;
 
     /* 10. H17 BEFORE PREVIEW_STREAM_SET: frame rates, 3 buffer pools, LOCAL_RAW_BUFFER_ENABLE */
-    len = ntasi_isp_cmd_ch_ae_frame_rate_max_set(blk, spc, 0u, NTASI_ISP_FRAME_RATE_DEN_MAX);
+    if (Device->FastRate) {
+        RtlZeroMemory(blk, 0x10u);
+        AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(H17_CMD_MAX_RATE_ALLOW));
+        AppleIspPut32(blk + 0x08u, 0u);
+        AppleIspPut32(blk + 0x0cu, NTASI_ISP_T8142_FAST_MAX_RATE);
+        st = AppleIspDirectCommandSend(Device, 0x10u, 0u);
+        if (!NT_SUCCESS(st))
+            return st;
+    }
+
+    len = ntasi_isp_cmd_ch_ae_frame_rate_max_set(
+        blk, spc, 0u, Device->FastRate ? NTASI_ISP_FAST_FPS * NTASI_ISP_FRAME_RATE_NUM
+                                       : NTASI_ISP_FRAME_RATE_DEN_MAX);
     st = AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     if (!NT_SUCCESS(st))
         return st;
@@ -1680,6 +1713,7 @@ const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT8142 = {
     .HasCapMeta              = TRUE,
     .DeferFramesUntilStart   = TRUE,
     .HasDeskView             = TRUE,
+    .HasFastRate             = TRUE,
     .FwIdleMs                = 5000u,
     .PeerDoorbell            = T8142_PEER_DOORBELL_PA,
     .PeerDoorbellValue       = T8142_PEER_DOORBELL_VAL,

@@ -971,7 +971,8 @@ static NTASI_ISP_DELIVERY AppleIspDeliverOneFrame(_In_ PKSPIN Pin,
     }
 
     header->DataUsed = frameBytes;
-    header->Duration = (LONGLONG)NTASI_ISP_FRAME_INTERVAL_100NS;
+    header->Duration = Device->FastRate ? NTASI_ISP_FAST_INTERVAL_100NS
+                                        : NTASI_ISP_FRAME_INTERVAL_100NS;
     header->PresentationTime.Time = pts;
     header->PresentationTime.Numerator = 1;
     header->PresentationTime.Denominator = 1;
