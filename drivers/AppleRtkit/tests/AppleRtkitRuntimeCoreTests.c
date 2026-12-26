@@ -1300,6 +1300,45 @@ static void test_warm_restart_epmap_reply(void)
           "base=1 done echoes started_endpoints[1] & bitmap (endpoint 0x20)");
 }
 
+/* The masked restart answers the last part by its mask, whatever was started here. */
+static void test_warm_restart_masked(void)
+{
+    static const struct {
+        uint32_t started, mask, answer;
+    } cases[] = {
+        {0, 1, 1},          /* adopted: nothing started, the endpoint still answered */
+        {1, 0, 0},          /* the mask wins over the list */
+        {0, UINT32_MAX, 1}, /* the whole map echoed: never more than the firmware offered */
+    };
+
+    for (unsigned int i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        struct fake_runtime fake;
+        struct ntasi_asc_transport asc;
+        struct ntasi_rtkit_runtime runtime;
+        uint64_t last = 0;
+
+        memset(&fake, 0, sizeof(fake));
+        fake.boot_on_release = true;
+        fake.warm_epmap_boot = true;
+        check(ntasi_asc_init(&asc, &g_asc_ops, &fake, 8) == 0, "masked ASC init");
+        check(ntasi_rtkit_runtime_init(&runtime, &asc, &g_runtime_ops, &fake, 16) == 0,
+              "masked runtime init");
+        runtime.started_endpoints[1] = cases[i].started;
+        check(ntasi_rtkit_runtime_warm_restart_masked(&runtime, cases[i].mask, NULL, NULL,
+                                                      0) == 0,
+              "a masked warm restart succeeds");
+        for (unsigned int m = 0; m < fake.outgoing_count; ++m)
+            if (fake.outgoing[m].endpoint == NTASI_RTKIT_EP_MGMT &&
+                ntasi_rtkit_mgmt_type(fake.outgoing[m].payload) == NTASI_RTKIT_MGMT_EPMAP)
+                last = fake.outgoing[m].payload;
+        check((last & NTASI_RTKIT_EPMAP_DONE) != 0 &&
+                  (last & UINT64_C(0xffffffff)) == cases[i].answer,
+              "the last part is answered with its bitmap under the mask");
+        check(runtime.started_endpoints[1] == cases[i].started,
+              "the mask does not change what the runtime started");
+    }
+}
+
 int main(void)
 {
     test_the_first_management_message_is_byte_exact();
@@ -1319,6 +1358,7 @@ int main(void)
     test_linux_dcp_t8142_compat();
     test_linux_dcp_t8142_startep_order();
     test_warm_restart_epmap_reply();
+    test_warm_restart_masked();
     puts("apple-rtkit-runtime: boot/system-buffer/service/sleep contract passed");
     return 0;
 }
