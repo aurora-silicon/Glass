@@ -936,16 +936,19 @@ int agxw_g17_compute_encode_descriptor_object(uint8_t *descriptor,
 }
 
 int agxw_g17_compute_prepare_entry_slot_wait(uint32_t generation, uint32_t slot, uint8_t matrix_ops,
-                                             uint8_t g17p_regs, uint32_t wait_frag_gen,
+                                             const struct agxw_g17_compute_owner *owner,
+                                             uint32_t wait_frag_gen,
                                              struct agxw_g17_sksm_prepared *out)
 {
+    const int g17p_regs = owner != NULL && owner->g17p_regs != 0u;
     struct agxw_g17_sksm_queue queue;
     struct agxw_g17_sksm_dependency barrier_dep;
     struct agxw_g17_sksm_operands o;
     const uint64_t desc_va = agxw_g17_compute_slot_desc_va(slot);
     const uint64_t desc_low_va = agxw_g17_compute_slot_desc_low_va(slot);
 
-    if (!agxw_g17_compute_generation_admitted(generation) || slot >= AGXW_G17_COMPUTE_MAX_INFLIGHT)
+    if (!agxw_g17_compute_generation_admitted(generation) ||
+        slot >= AGXW_G17_COMPUTE_MAX_INFLIGHT || (owner != NULL && owner->context_id >= 64u))
         return AGXW_G17_COMPUTE_EINVAL;
     memset(&queue, 0, sizeof(queue));
     queue.id = (uint8_t)QUEUE_ID;
@@ -978,9 +981,13 @@ int agxw_g17_compute_prepare_entry_slot_wait(uint32_t generation, uint32_t slot,
     o.qos_byte_32 = 3u;
     o.qos_class_40 = 8u;
     o.qos_word_48 = 0xffffu;
+    /* Event 64 + the context: the single-cluster firmware holds it while it
+     * works on the memory pool of that context's compute commands. */
+    if (owner != NULL && owner->m5_graph == 0u)
+        o.event_mask[1] = UINT64_C(1) << owner->context_id;
     o.rce_kind = 0u;
     o.rce[0].address = desc_low_va + 0x40u;
-    o.rce[0].tag = g17p_regs != 0u ? 34u : (matrix_ops != 0u ? 39u : 37u);
+    o.rce[0].tag = g17p_regs ? 34u : (matrix_ops != 0u ? 39u : 37u);
     o.rce[1].address = desc_low_va + 0x760u;
     o.rce[1].tag = 4u;
     o.auxiliary = UINT64_C(0x3fffffffffffff);
@@ -988,17 +995,16 @@ int agxw_g17_compute_prepare_entry_slot_wait(uint32_t generation, uint32_t slot,
 }
 
 int agxw_g17_compute_prepare_entry_slot_ex(uint32_t generation, uint32_t slot, uint8_t matrix_ops,
-                                           uint8_t g17p_regs,
+                                           const struct agxw_g17_compute_owner *owner,
                                            struct agxw_g17_sksm_prepared *out)
 {
-    return agxw_g17_compute_prepare_entry_slot_wait(generation, slot, matrix_ops, g17p_regs, 0u,
-                                                    out);
+    return agxw_g17_compute_prepare_entry_slot_wait(generation, slot, matrix_ops, owner, 0u, out);
 }
 
 int agxw_g17_compute_prepare_entry_slot(uint32_t generation, uint32_t slot, uint8_t matrix_ops,
                                         struct agxw_g17_sksm_prepared *out)
 {
-    return agxw_g17_compute_prepare_entry_slot_ex(generation, slot, matrix_ops, 0u, out);
+    return agxw_g17_compute_prepare_entry_slot_ex(generation, slot, matrix_ops, NULL, out);
 }
 
 int agxw_g17_compute_prepare_entry(uint32_t generation, struct agxw_g17_sksm_prepared *out)
@@ -1080,8 +1086,7 @@ int agxw_g17_compute_install_encode(const struct agxw_g17_compute_objects *objec
                                                  0u)) != 0)
         return e;
     put64(objects->list, 8, LIST);
-    if ((e = agxw_g17_compute_prepare_entry_slot_ex(1u, 0u, command->matrix_ops,
-                                                    owner->g17p_regs != 0u ? 1u : 0u,
+    if ((e = agxw_g17_compute_prepare_entry_slot_ex(1u, 0u, command->matrix_ops, owner,
                                                     &prepared)) != 0)
         return e;
     memcpy(objects->entry + prepared.offset, prepared.bytes, sizeof(prepared.bytes));
@@ -1184,8 +1189,7 @@ int agxw_g17_compute_stage_slot_wait(const struct agxw_g17_compute_objects *obje
                                                  generation, slot)) != 0)
         return e;
     if ((e = agxw_g17_compute_prepare_entry_slot_wait(generation, slot, command->matrix_ops,
-                                                      owner->g17p_regs != 0u ? 1u : 0u,
-                                                      wait_frag_gen, &prepared)) != 0)
+                                                      owner, wait_frag_gen, &prepared)) != 0)
         return e;
     /* Every preceding user of this 256-entry SKSM slot has retired (inflight <= 8).
      * Preserve the first-use check. */

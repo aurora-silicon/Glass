@@ -361,15 +361,17 @@ int agxw_g17_compute_encode_descriptor_object(uint8_t *descriptor,
                                               const struct agxw_g17_compute_owner *owner,
                                               const struct agxw_g17_translated_compute *command,
                                               uint32_t generation);
-/* prepare_entry / prepare_kick (EINVAL on refusal, output unchanged). */
+/* prepare_entry / prepare_kick (EINVAL on refusal, output unchanged). `owner`
+ * may be NULL: an M5 register program that waits for no pool event. */
 int agxw_g17_compute_prepare_entry(uint32_t generation, struct agxw_g17_sksm_prepared *out);
 int agxw_g17_compute_prepare_entry_slot(uint32_t generation, uint32_t slot, uint8_t matrix_ops,
                                         struct agxw_g17_sksm_prepared *out);
 int agxw_g17_compute_prepare_entry_slot_ex(uint32_t generation, uint32_t slot, uint8_t matrix_ops,
-                                           uint8_t g17p_regs,
+                                           const struct agxw_g17_compute_owner *owner,
                                            struct agxw_g17_sksm_prepared *out);
 int agxw_g17_compute_prepare_entry_slot_wait(uint32_t generation, uint32_t slot, uint8_t matrix_ops,
-                                             uint8_t g17p_regs, uint32_t wait_frag_gen,
+                                             const struct agxw_g17_compute_owner *owner,
+                                             uint32_t wait_frag_gen,
                                              struct agxw_g17_sksm_prepared *out);
 int agxw_g17_compute_prepare_kick(uint32_t generation, uint8_t out[AGXW_G17_SKSM_ADD_KICKS_BYTES]);
 
