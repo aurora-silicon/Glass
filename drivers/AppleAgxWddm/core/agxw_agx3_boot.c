@@ -26,6 +26,7 @@
 #define I2A_CONTROL 0x8114u
 #define CONTROL_FULL (1u << 16)
 #define CONTROL_EMPTY (1u << 17)
+#define CONTROL_RECV_ENABLE (1u << 0)
 #define A2I_SEND0 0x8800u
 #define A2I_SEND1 0x8808u
 #define I2A_RECV0 0x8830u
@@ -69,6 +70,8 @@
 /* 1b-1d: Linux allows 1 s each; the old 1000 counted 1 ms sleeps gave 8-24 s. */
 #define RTKIT_WAIT_US 25000000u
 #define RTKIT_STEP_US 1000u
+/* A restart after a SoC sleep: Linux's 1 s for each part of the handshake. */
+#define RTKIT_WARM_WAIT_US 1000000u
 
 /* ---- Firmware messages (fw_msg.rs, live_boot.rs) ------------------------------ */
 #define INITDATA_TAG UINT64_C(0x0081000000000000)
@@ -99,6 +102,10 @@
 /* 1g: busy-wait in 1 us stalls, read on the counter (never the OS tick). */
 #define PS_WAIT_US 5000u
 #define PS_STEP_US 1u
+/* The raise after a SoC sleep (Linux g17/sleep.c): 50 ms, 10 us steps. */
+#define PS_SOC_WAIT_US 50000u
+#define PS_SOC_STEP_US 10u
+#define PS_AUTO (0xfu << 24)
 #define ID_VERSION 0xd04000u
 #define ID_COUNTS_1 0xd04010u
 #define CORE_MASKS 0xe01500u
@@ -272,14 +279,27 @@ static void add32_unaligned(uint8_t *p, size_t off, uint32_t delta)
 
 /* Every register, mailbox and TLB access of this file goes through these:
  * once the GPU is off (powered_off) none reaches the hardware, a read of an
- * unpowered block being its own system stop; each refused one is counted. */
-static int hw_off(struct agxw_g17_boot *b)
+ * unpowered block being its own system stop; each refused one is counted. The
+ * same while the session is held for a SoC sleep, with a count of its own. */
+static int hw_held(struct agxw_g17_boot *b)
+{
+    if (!b->soc_held)
+        return 0;
+    if (b->refused_held != UINT32_MAX)
+        b->refused_held++;
+    return 1;
+}
+static int tlb_off(struct agxw_g17_boot *b)
 {
     if (!b->powered_off)
         return 0;
     if (b->refused_after_off != UINT32_MAX)
         b->refused_after_off++;
     return 1;
+}
+static int hw_off(struct agxw_g17_boot *b)
+{
+    return hw_held(b) || tlb_off(b);
 }
 static uint32_t hw_read32(struct agxw_g17_boot *b, uint32_t window, uint32_t off)
 {
@@ -299,14 +319,15 @@ static void hw_write64(struct agxw_g17_boot *b, uint32_t window, uint32_t off, u
     if (!hw_off(b))
         b->ops.write64(b->ops.context, window, off, v);
 }
+/* A processor instruction, not a GPU register: a held session still does it. */
 static void hw_tlbi(struct agxw_g17_boot *b)
 {
-    if (!hw_off(b))
+    if (!tlb_off(b))
         b->ops.tlbi_all(b->ops.context);
 }
 static void hw_tlbi_asid(struct agxw_g17_boot *b, uint32_t asid)
 {
-    if (hw_off(b))
+    if (tlb_off(b))
         return;
     if (b->ops.tlbi_asid != NULL)
         b->ops.tlbi_asid(b->ops.context, asid);
@@ -437,7 +458,7 @@ static void rx_fill(struct agxw_g17_boot *b, uint32_t role)
     struct agxw_g17_rx_ring *ring = &b->roles[role].rx;
     uint32_t window = b->roles[role].window;
 
-    if (b->powered_off)
+    if (hw_held(b) || b->powered_off)
         return;
 
     if (b->ops.rx_pop != NULL)
@@ -491,13 +512,14 @@ static int send(struct agxw_g17_boot *b, uint32_t role, uint8_t endpoint, uint64
 {
     uint32_t window = b->roles[role].window;
     /* 1a: 12 s while booting; 1.5 s once running (the submit DDI's TDR). */
-    const uint32_t cls = b->running ? AGXW_G17_WAIT_TX_RUN : AGXW_G17_WAIT_TX_BOOT;
-    const uint32_t deadline = b->running ? TX_RUN_US : TX_BOOT_US;
+    const int run = b->running || b->warm;
+    const uint32_t cls = run ? AGXW_G17_WAIT_TX_RUN : AGXW_G17_WAIT_TX_BOOT;
+    const uint32_t deadline = run ? TX_RUN_US : TX_BOOT_US;
     uint64_t start = 0, waited = 0;
     int why;
 
-    if (b->powered_off)
-        return AGXW_G17_BOOT_ERR_STATE; /* no mailbox traffic after the GPU off */
+    if (hw_held(b) || b->powered_off)
+        return AGXW_G17_BOOT_ERR_STATE; /* no mailbox traffic while held or after the GPU off */
 
     while (hw_read32(b, window, A2I_CONTROL) & CONTROL_FULL)
     {
@@ -631,6 +653,17 @@ static int handle_mgmt(struct agxw_g17_boot *b, uint32_t role, uint64_t m)
         t->epmap_messages++;
         r->endpoints[base] |= bitmap;
         t->endpoint_bitmap[base] = r->endpoints[base];
+        if (b->warm)
+        {
+            /* rtkit.c: a restarted firmware gets its map back, with bit 1 but
+             * in the last part, and no endpoint is started again. */
+            status = send(b, role, EP_MGMT,
+                          UINT64_C(0x0080000000000000) | ((uint64_t)base << 32) | bitmap |
+                              (last ? (UINT64_C(1) << 51) : UINT64_C(3)));
+            if (status == 0 && last)
+                r->epmap_done = 1;
+            return status;
+        }
         status = send(b, role, EP_MGMT,
                       UINT64_C(0x0080000000000000) | ((uint64_t)base << 32) |
                           (last ? (UINT64_C(1) << 51) : UINT64_C(1)));
@@ -797,7 +830,8 @@ static int any_crashed(const struct agxw_g17_boot *b)
 static int rtkit_boot(struct agxw_g17_boot *b, uint32_t role)
 {
     struct agxw_g17_role *r = &b->roles[role];
-    const uint64_t backstop = BACKSTOP(RTKIT_WAIT_US, RTKIT_STEP_US);
+    const uint32_t wait = b->warm ? RTKIT_WARM_WAIT_US : RTKIT_WAIT_US;
+    const uint64_t backstop = BACKSTOP(wait, RTKIT_STEP_US);
     uint64_t start, i;
     int status, why;
 
@@ -808,7 +842,7 @@ static int rtkit_boot(struct agxw_g17_boot *b, uint32_t role)
             return status;
         if (r->epmap_done)
             break;
-        if ((why = wait_expired(b, start, RTKIT_WAIT_US, i, backstop)) != 0)
+        if ((why = wait_expired(b, start, wait, i, backstop)) != 0)
             return fail(b, AGXW_G17_BOOT_ERR_TIMEOUT,
                         wait_timeout(b, AGXW_G17_WAIT_EPMAP, start, why,
                                      ((uint64_t)r->hello_done << 8) |
@@ -823,7 +857,7 @@ static int rtkit_boot(struct agxw_g17_boot *b, uint32_t role)
             return status;
         if (r->iop_ack)
             break;
-        if ((why = wait_expired(b, start, RTKIT_WAIT_US, i, backstop)) != 0)
+        if ((why = wait_expired(b, start, wait, i, backstop)) != 0)
             return fail(b, AGXW_G17_BOOT_ERR_TIMEOUT,
                         wait_timeout(b, AGXW_G17_WAIT_IOP, start, why, 0x7u));
         b->ops.sleep_us(b->ops.context, RTKIT_STEP_US);
@@ -839,7 +873,7 @@ static int rtkit_boot(struct agxw_g17_boot *b, uint32_t role)
             return status;
         if (r->ap_ack)
             break;
-        if ((why = wait_expired(b, start, RTKIT_WAIT_US, i, backstop)) != 0)
+        if ((why = wait_expired(b, start, wait, i, backstop)) != 0)
             return fail(b, AGXW_G17_BOOT_ERR_TIMEOUT,
                         wait_timeout(b, AGXW_G17_WAIT_AP, start, why, 0xbu));
         b->ops.sleep_us(b->ops.context, RTKIT_STEP_US);
@@ -2150,7 +2184,7 @@ static struct agxw_g17_recovery_event *recovery_event_add(struct agxw_g17_boot *
     e->kind = kind;
     e->blamed = AGXW_G17_RECOVERY_UNKNOWN;
     e->counter = ticks(b);
-    if (b->powered_off)
+    if (b->powered_off || b->soc_held)
         return e;
     e->pstate = sgx_read(b, SGX_CORE_PSTATE);
     if ((e->pstate & SGX_CORE_PSTATE_MASK) != 0u)
@@ -2203,6 +2237,8 @@ int agxw_g17_boot_poll(struct agxw_g17_boot *b)
         return agxw_g16x_boot_poll(b);
     if (!usable(b))
         return AGXW_G17_BOOT_ERR_STATE;
+    if (hw_held(b))
+        return AGXW_G17_BOOT_OK; /* the firmware is idle or stopped: nothing to take */
     {
         /* A type 4 report on a profile with a recovery record is not a failed
          * boot: the firmware halted the GPU and waits for the host. It stays
@@ -2223,7 +2259,7 @@ int agxw_g17_boot_poll(struct agxw_g17_boot *b)
 
 int agxw_g17_boot_recoverable(const struct agxw_g17_boot *b)
 {
-    return usable(b) && !b->powered_off && recovery_profile(b);
+    return usable(b) && !b->powered_off && !b->soc_held && recovery_profile(b);
 }
 
 int agxw_g17_boot_recovery_pending(const struct agxw_g17_boot *b)
@@ -2829,7 +2865,8 @@ void agxw_g17_boot_fault(struct agxw_g17_boot *b, int status, uint64_t detail)
     }
     (void)fail(b, status, detail);
     b->faulted = 1;
-    cpu_stop_all(b);
+    if (!b->soc_held) /* held: the release makes the stop, if there is one to make */
+        cpu_stop_all(b);
     b->trace.retained = 1;
 }
 
@@ -2839,7 +2876,7 @@ void agxw_g17_boot_fault(struct agxw_g17_boot *b, int status, uint64_t detail)
 static int stop_confirm(struct agxw_g17_boot *b, int accept_faulted)
 {
     if (b == NULL || !b->attempted || (b->faulted && !accept_faulted) ||
-        (!b->running && !b->faulted && b->retained_stop == 0u) ||
+        (!b->running && !b->faulted && b->retained_stop == 0u) || b->soc_held ||
         b->ops.read32 == NULL || b->ops.write32 == NULL || b->ops.sleep_us == NULL)
         return AGXW_G17_BOOT_ERR_STATE;
     if (b->retained_stop == 2u)
@@ -3041,11 +3078,20 @@ int agxw_g17_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
 
 /* ---- After a power loss (hibernation) ------------------------------------------------ */
 
+static uint32_t memory_lost(const struct agxw_g17_boot *b)
+{
+    const struct agxw_g17_memory_region *g = b->config.regions;
+
+    if (ld64(g[AGXW_G17_REGION_HANDOFF].cpu, 0) != HANDOFF_MAGIC_AP)
+        return AGXW_G17_POWER_LOST_HANDOFF;
+    if (ld64(g[AGXW_G17_REGION_TTBS].cpu, 0) != (b->trace.lower_root | TTB_VALID) ||
+        ld64(g[AGXW_G17_REGION_TTBS].cpu, 8) != (b->trace.upper_root | TTB_VALID))
+        return AGXW_G17_POWER_LOST_ROOT;
+    return AGXW_G17_POWER_KEPT;
+}
+
 uint32_t agxw_g17_boot_power_lost(struct agxw_g17_boot *b)
 {
-    const struct agxw_g17_memory_region *g;
-    uint32_t role;
-
     if (b == NULL)
         return AGXW_G17_POWER_KEPT;
     if (b->suspended_off && !b->faulted)
@@ -3057,22 +3103,11 @@ uint32_t agxw_g17_boot_power_lost(struct agxw_g17_boot *b)
         return AGXW_G17_POWER_KEPT;
     if (!b->attempted || !b->running || b->faulted || b->powered_off)
         return AGXW_G17_POWER_KEPT;
-    g = b->config.regions;
-    /* Memory first: these pages are the boot loader's, so a restored system
-     * image does not bring this session's words back. No register is read. */
-    if (ld64(g[AGXW_G17_REGION_HANDOFF].cpu, 0) != HANDOFF_MAGIC_AP)
-        return AGXW_G17_POWER_LOST_HANDOFF;
-    if (ld64(g[AGXW_G17_REGION_TTBS].cpu, 0) != (b->trace.lower_root | TTB_VALID) ||
-        ld64(g[AGXW_G17_REGION_TTBS].cpu, 8) != (b->trace.upper_root | TTB_VALID))
-        return AGXW_G17_POWER_LOST_ROOT;
-    /* The PS words read in any state; the ASC ones only with GFX powered,
-     * which running firmware always keeps. */
-    if (PS_ACTUAL(sgx_read(b, PMGR_GFX)) != PS_ACTIVE)
-        return AGXW_G17_POWER_LOST_DOMAIN;
-    for (role = 0; role < AGXW_G17_ROLES; role++)
-        if ((hw_read32(b, b->roles[role].window, CPU_CONTROL) & 0x30u) == 0u)
-            return AGXW_G17_POWER_LOST_CPU;
-    return AGXW_G17_POWER_KEPT;
+    /* Memory only: these pages are the boot loader's, so a restored system
+     * image does not bring this session's words back. The registers cannot
+     * tell: an idle GPU gates its domain off and reads as a cold one does, and
+     * a coprocessor register read below full power stalls the bus. */
+    return memory_lost(b);
 }
 
 int agxw_g17_boot_run_cold(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,
@@ -3084,6 +3119,195 @@ int agxw_g17_boot_run_cold(struct agxw_g17_boot *b, const struct agxw_g17_boot_o
         return AGXW_G17_BOOT_ERR_STATE; /* the firmware still runs */
     b->attempted = 0;
     return agxw_g17_boot_run(b, ops, config);
+}
+
+/* ---- SoC sleep (Linux g17/sleep.rs) ---------------------------------------------------- */
+
+static void power_hook(struct agxw_g17_boot *b, uint32_t state)
+{
+    if (b->ops.on_power_state != NULL)
+        b->ops.on_power_state(b->ops.context, state);
+}
+
+int agxw_g17_boot_soc_hold(struct agxw_g17_boot *b)
+{
+    if (b == NULL || b->config.is_g15c != 0u || b->config.is_g14_v27_2 != 0u ||
+        b->config.is_g18g != 0u || b->config.is_g16x != 0u || b->config.g17p_regs != 0u ||
+        b->config.m5_graph != 0u)
+        return AGXW_G17_BOOT_ERR_STATE;
+    if (!usable(b) || b->powered_off || b->soc_held || b->retained_stop != 0u)
+        return AGXW_G17_BOOT_ERR_STATE;
+    if (b->current_effort != 0u || b->roles[AGXW_G17_ROLE_GFX].rx.count != 0u ||
+        b->roles[AGXW_G17_ROLE_GFX1].rx.count != 0u || agxw_g17_boot_reports_need_wake(b))
+        return AGXW_G17_BOOT_ERR_BUSY;
+    /* Only the power words: a coprocessor register of an idle GPU may be
+     * behind a gated domain. */
+    b->soc_saved[0] = sgx_read(b, PMGR_GPX);
+    b->soc_saved[1] = sgx_read(b, PMGR_GFX);
+    b->soc_held = 1;
+    power_hook(b, AGXW_G17_POWER_HOOK_HELD);
+    return AGXW_G17_BOOT_OK;
+}
+
+/* sleep.c asahi_g17_ps_on(): the target on, the automatic state as saved, the
+ * floor (bits 19:16) as found. */
+static uint32_t ps_on(uint32_t v, uint32_t saved)
+{
+    v &= ~(PS_AUTO_ENABLE | PS_AUTO | PS_RESET | PS_BUSY | PS_DEV_DISABLE | PS_WAS_CLKGATED |
+           PS_WAS_PWRGATED | (0xfu << 4) | PS_TARGET);
+    return v | (saved & PS_AUTO) | PS_ACTIVE;
+}
+
+static int soc_raise_domain(struct agxw_g17_boot *b, uint32_t index, uint32_t offset)
+{
+    const uint64_t start = ticks(b);
+    uint32_t v = sgx_read(b, offset);
+    int why;
+
+    b->soc_found[index] = v;
+    sgx_write(b, offset, ps_on(v, b->soc_saved[index]));
+    for (uint64_t i = 0; PS_ACTUAL(v = sgx_read(b, offset)) != PS_ACTIVE; i++)
+    {
+        if ((why = wait_expired(b, start, PS_SOC_WAIT_US, i,
+                                BACKSTOP(PS_SOC_WAIT_US, PS_SOC_STEP_US))) != 0)
+            return fail(b, AGXW_G17_BOOT_ERR_POWER,
+                        wait_timeout(b, AGXW_G17_WAIT_POWER, start, why, ((uint64_t)index << 32) | v));
+        b->ops.stall_us(b->ops.context, PS_SOC_STEP_US);
+    }
+    wait_done(b, AGXW_G17_WAIT_POWER, start);
+    return 0;
+}
+
+/* GPX is raised only if it went down; both words then hold full power. */
+static int soc_raise(struct agxw_g17_boot *b)
+{
+    int status;
+
+    b->soc_found[0] = sgx_read(b, PMGR_GPX);
+    if (PS_ACTUAL(b->soc_found[0]) != PS_ACTIVE &&
+        (status = soc_raise_domain(b, 0, PMGR_GPX)) != 0)
+        return status;
+    return soc_raise_domain(b, 1, PMGR_GFX);
+}
+
+/* The domain could not be raised, or lost its power with a faulted session:
+ * nothing may touch it again. */
+static uint32_t soc_lost(struct agxw_g17_boot *b)
+{
+    b->faulted = 1;
+    b->powered_off = 1;
+    b->trace.retained = 1;
+    power_hook(b, AGXW_G17_POWER_HOOK_OFF);
+    return AGXW_G17_SOC_LOST;
+}
+
+static void soc_auto_on(struct agxw_g17_boot *b, uint32_t index, uint32_t offset)
+{
+    sgx_write(b, offset, ps_on(sgx_read(b, offset), b->soc_saved[index]) |
+                             (b->soc_saved[index] & PS_AUTO_ENABLE));
+}
+
+/* sleep.rs up() after the raise. The hypervisor stopped both coprocessors;
+ * the firmware kept its rings and state, so it is not initialised again. */
+static int soc_restart(struct agxw_g17_boot *b)
+{
+    static const uint32_t order[AGXW_G17_ROLES] = {AGXW_G17_ROLE_GFX1, AGXW_G17_ROLE_GFX};
+    uint32_t v, run = 0;
+    int status;
+
+    for (uint32_t role = 0; role < AGXW_G17_ROLES; role++)
+    {
+        v = hw_read32(b, b->roles[role].window, CPU_CONTROL);
+        b->roles[role].cpu_started = (v & (CPU_RUN | CPU_STOP_SECOND_CLEAR)) != 0u;
+        run |= (v & 0xffffu) << (16u * role);
+    }
+    if (b->roles[0].cpu_started || b->roles[1].cpu_started)
+        return fail(b, AGXW_G17_BOOT_ERR_STATE, 0x50c0000000000000u | run);
+
+    v = sgx_read(b, BOOT_CONTROL);
+    if (v == 0x30000u)
+        sgx_write(b, BOOT_CONTROL, v | 1u);
+    else if (v != 0x30001u)
+        return fail(b, AGXW_G17_BOOT_ERR_BOOT_CONTROL, v);
+    if (PS_ACTUAL(b->soc_found[0]) != PS_ACTIVE)
+        soc_auto_on(b, 0, PMGR_GPX);
+    soc_auto_on(b, 1, PMGR_GFX);
+    sgx_write(b, GATING_CONTROL, sgx_read(b, GATING_CONTROL) & ~GATING_DISABLE);
+
+    for (uint32_t role = 0; role < AGXW_G17_ROLES; role++)
+    {
+        struct agxw_g17_role *r = &b->roles[role];
+        r->rx.head = r->rx.count = 0;
+        r->hello_done = r->epmap_done = r->iop_ack = r->ap_ack = r->crashed = 0;
+        memset(r->endpoints, 0, sizeof(r->endpoints));
+    }
+    hw_tlbi(b);
+    power_hook(b, AGXW_G17_POWER_HOOK_ON);
+    for (uint32_t i = 0; i < AGXW_G17_ROLES; i++)
+    {
+        const uint32_t w = b->roles[order[i]].window;
+
+        enter(b, order[i] == AGXW_G17_ROLE_GFX1 ? AGXW_G17_STAGE_SOC_RESTART_GFX1
+                                                 : AGXW_G17_STAGE_SOC_RESTART_GFX);
+        hw_write32(b, w, I2A_CONTROL, hw_read32(b, w, I2A_CONTROL) | CONTROL_RECV_ENABLE);
+        cpu_start(b, order[i]);
+        if ((status = rtkit_boot(b, order[i])) != 0)
+            return status;
+    }
+    for (uint32_t role = 0; role < AGXW_G17_ROLES; role++) /* GFX, then GFX1 */
+        if ((status = send(b, role, EP_CONTROL, POWER_TRANSITION_END)) != 0)
+            return status;
+    return 0;
+}
+
+uint32_t agxw_g17_boot_soc_release(struct agxw_g17_boot *b, uint32_t slept)
+{
+    int status;
+
+    if (b == NULL || !b->soc_held)
+        return AGXW_G17_SOC_KEPT;
+    b->soc_held = 0;
+    if (b->faulted)
+    {
+        /* The stop the fault owes, if the coprocessors can still run. */
+        if (slept != 0u || memory_lost(b) != AGXW_G17_POWER_KEPT || soc_raise(b) != 0)
+            return soc_lost(b);
+        power_hook(b, AGXW_G17_POWER_HOOK_ON);
+        cpu_stop_all(b);
+        return AGXW_G17_SOC_LOST;
+    }
+    if (memory_lost(b) != AGXW_G17_POWER_KEPT)
+    {
+        power_hook(b, AGXW_G17_POWER_HOOK_OFF);
+        return AGXW_G17_SOC_COLD;
+    }
+    if (slept == 0u)
+    {
+        power_hook(b, AGXW_G17_POWER_HOOK_ON);
+        return AGXW_G17_SOC_KEPT;
+    }
+
+    b->running = 0;
+    b->warm = 1;
+    enter(b, AGXW_G17_STAGE_SOC_RAISE);
+    power_hook(b, AGXW_G17_POWER_HOOK_RESTART);
+    if (soc_raise(b) != 0)
+    {
+        b->warm = 0;
+        return soc_lost(b);
+    }
+    status = soc_restart(b);
+    b->warm = 0;
+    if (status != 0)
+    {
+        agxw_g17_boot_fault(b, status, b->trace.detail);
+        return AGXW_G17_SOC_LOST;
+    }
+    b->running = 1;
+    if (b->soc_restarts != UINT32_MAX)
+        b->soc_restarts++;
+    enter(b, AGXW_G17_STAGE_RUNNING);
+    return AGXW_G17_SOC_RESTARTED;
 }
 
 /* ---- Stopped-register read (items 48-50) ------------------------------------------------ */
@@ -3119,7 +3343,7 @@ void agxw_g17_boot_read_stopped(struct agxw_g17_boot *b, struct agxw_g17_stopped
     out->magic = AGXW_G17_STOPPED_MAGIC;
     out->version = AGXW_G17_STOPPED_VERSION;
     out->size = (uint32_t)sizeof(*out);
-    if (b == NULL || !b->faulted || b->ops.read32 == NULL || b->ops.read64 == NULL)
+    if (b == NULL || !b->faulted || b->soc_held || b->ops.read32 == NULL || b->ops.read64 == NULL)
     {
         out->flags = AGXW_G17_STOPPED_NOT_FAULTED;
         return;
@@ -3235,8 +3459,8 @@ void agxw_g17_boot_read_live(struct agxw_g17_boot *b, struct agxw_g17_stopped_re
     out->version = AGXW_G17_STOPPED_VERSION;
     out->size = (uint32_t)sizeof(*out);
     out->flags = AGXW_G17_STOPPED_LIVE;
-    if (b == NULL || !b->running || b->faulted || b->powered_off || b->ops.read32 == NULL ||
-        b->ops.read64 == NULL)
+    if (b == NULL || !b->running || b->faulted || b->powered_off || b->soc_held ||
+        b->ops.read32 == NULL || b->ops.read64 == NULL)
     {
         out->flags |= AGXW_G17_STOPPED_NOT_RUNNING;
         return;
@@ -3262,7 +3486,7 @@ int agxw_g17_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
         return agxw_g18_boot_set_effort(b, effort);
     if (b != NULL && b->config.is_g16x != 0u)
         return agxw_g16x_boot_set_effort(b, effort);
-    if (b == NULL || !b->running || b->faulted || b->powered_off)
+    if (b == NULL || !b->running || b->faulted || b->powered_off || b->soc_held)
         return AGXW_G17_BOOT_ERR_STATE;
     if (effort > AGXW_G17_EFFORT_MAX)
         effort = AGXW_G17_EFFORT_MAX;

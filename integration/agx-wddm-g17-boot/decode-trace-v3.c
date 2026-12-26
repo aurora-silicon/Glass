@@ -21,7 +21,8 @@ static const char *stage_name(uint32_t s)
                                   "CPU_START_GFX", "RTKIT_GFX", "ADOPT_ROOTS", "GRAPH_BUILD",
                                   "GRAPH_BIND", "CONFIRM_ROOTS", "MIRROR_ROOT", "GATING",
                                   "INITDATA_GFX1", "INITDATA_GFX", "OPENINGS", "IDLE_POLICY",
-                                  "RUNNING"};
+                                  "RUNNING", "SOC_RAISE", "SOC_RESTART_GFX1",
+                                  "SOC_RESTART_GFX"};
     return s < sizeof(names) / sizeof(names[0]) ? names[s] : "?";
 }
 

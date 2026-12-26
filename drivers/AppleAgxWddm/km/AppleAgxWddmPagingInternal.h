@@ -339,7 +339,10 @@ VOID AgxwFlushPublishedUserUatProcessLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_opt_ HANDLE Process);
 NTSTATUS AgxwPagingWalkedIdleWaitLocked(
-    PAGXW_ADAPTER Adapter, HANDLE Process, BOOLEAN AnyProcess, UINT Operation, BOOLEAN *LockHeld);
+    PAGXW_ADAPTER Adapter, HANDLE Process, BOOLEAN AnyProcess, UINT Operation,
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update, BOOLEAN *LockHeld);
+BOOLEAN AgxwUpdatePageTableTakesNothingLocked(
+    PAGXW_ADAPTER Adapter, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update);
 NTSTATUS AgxwApertureRequestLocked(
     PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args,
     BOOLEAN *LockHeld);

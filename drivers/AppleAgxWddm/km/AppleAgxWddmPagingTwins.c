@@ -4297,9 +4297,6 @@ VOID AgxwPagingChangeEndLocked(
     uint32_t active_context = 0u;
     BOOLEAN needs_flush;
 
-    AGXW_UNUSED(Operation);
-    AGXW_UNUSED(Level);
-    AGXW_UNUSED(Va);
     if (Changed == 0u)
         return;
     if (!AgxwUsesAgx3Backend(Adapter)) {
@@ -4307,6 +4304,16 @@ VOID AgxwPagingChangeEndLocked(
             AgxwBumpUatMutationGenerationLocked(Adapter);
         AgxwFlushPublishedUserUatProcessLocked(Adapter, Process);
         return;
+    }
+    /* Who takes the first page of the shader code window away, and when. It is
+     * entry 0 of its leaf and of its mid table, so a change starts there. */
+    if (Operation == (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE && Va == AGXW_42BIT_USC_EXEC_BASE) {
+        const PAGXW_PROCESS process = (PAGXW_PROCESS)Process;
+
+        AgxwG17RenderJournal(
+            Adapter, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_WINDOW_BASE, (LONG)Kind, Level,
+            process != NULL && process->Magic == AGXW_PROCESS_MAGIC
+                ? (ULONGLONG)(ULONG_PTR)process->OwnerProcessId : 0u);
     }
     if (Process == NULL)
         AgxwBumpUatMutationGenerationLocked(Adapter);
@@ -4731,9 +4738,14 @@ static VOID AgxwPagingWalkedWaitNoteLocked(PAGXW_ADAPTER Adapter, ULONGLONG Star
  * under DeviceLock too). Past the bound (the firmware's job timeout, 11 s)
  * the GPU is taken off, confirmed, and the change goes on; an off not
  * confirmed fails the request (detail 198, the one stop). Counted: waits,
- * the longest, the offs. */
+ * the longest, the offs.
+ * Update (NULL for a COPY): work that is only queued, behind a command that
+ * waits for the process's shader helper page, does not hold back an update
+ * that takes no valid entry away. That update may be the one that brings the
+ * page back (integration/agx-wddm-g17-helper-page/FAILURE-MODES.md H4). */
 NTSTATUS AgxwPagingWalkedIdleWaitLocked(
-    PAGXW_ADAPTER Adapter, HANDLE Process, BOOLEAN AnyProcess, UINT Operation, BOOLEAN *LockHeld)
+    PAGXW_ADAPTER Adapter, HANDLE Process, BOOLEAN AnyProcess, UINT Operation,
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update, BOOLEAN *LockHeld)
 {
     ULONGLONG start = 0u;
     ULONGLONG deadline = 0u;
@@ -4744,7 +4756,9 @@ NTSTATUS AgxwPagingWalkedIdleWaitLocked(
         ULONGLONG now;
         LARGE_INTEGER interval;
 
-        if (!AgxwPagingWalkedBusyLocked(Adapter, Process, AnyProcess))
+        if (!AgxwPagingWalkedBusyLocked(Adapter, Process, AnyProcess) ||
+            (Update != NULL && AgxwG17RenderProcessHeldLocked(Adapter, Process) &&
+             AgxwUpdatePageTableTakesNothingLocked(Adapter, Update)))
             break;
         now = KeQueryInterruptTime();
         if (!waited) {

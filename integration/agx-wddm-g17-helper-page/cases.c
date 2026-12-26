@@ -1,0 +1,395 @@
+/* SPDX-License-Identifier: MIT
+ * The model around the driver's functions (gen-functions.c) and one case for
+ * each failure of FAILURE-MODES.md. */
+#include "model.h"
+
+static struct {
+    AGXW_G17R_STATE st;
+    struct _AGXW_ADAPTER adapter;
+    struct model_boot boot;
+    struct agxw_g17_job job;
+    AGXW_G17R_PENDING_SUBMIT queue[AGXW_G17R_PENDING_GLOBAL];
+    AGXW_PROCESS process[4];
+    /* One three-level table per process, in 16 KiB pages. */
+    _Alignas(16384) uint64_t root[4][2048];
+    uint64_t mid[4][2048], leaf[4][2048];
+    AGXW_PAGE_TABLE_SHADOW shadow[4];
+    ULONGLONG now;
+    UINT ran[64], last_told;
+    unsigned nran, halts, loses, polls, waits, gpu_offs, objects_hole;
+    UINT restore_at_ms;  /* 0 = never: the page comes back when the clock gets there */
+    unsigned restore_process;
+} m;
+static unsigned checks, failed;
+static const char *current;
+#define CHECK(x) do { checks++; if (!(x)) { failed++; printf("FAIL %s: %s (line %d)\n", current, #x, __LINE__); } } while (0)
+
+static AGXW_G17R_STATE *AgxwG17rState(PAGXW_ADAPTER A) { return A->Render; }
+static ULONGLONG KeQueryInterruptTime(void) { return m.now; }
+static uint64_t AgxwG17rProfileVaLimit(const AGXW_G17R_STATE *St) { (void)St; return 1ull << 42; }
+static uint64_t AgxwG17rResolveTableCpuLocked(AGXW_G17R_STATE *St, uint64_t P) { (void)St; return P; }
+static BOOLEAN AgxwG17rIsV27Recoverable(const struct model_boot *B) { (void)B; return FALSE; }
+static VOID AgxwG17rRecord(AGXW_G17R_STATE *St, USHORT D, USHORT R, LONG S, ULONG W, ULONGLONG X)
+{ (void)St; (void)D; (void)R; (void)S; (void)W; (void)X; }
+static VOID AgxwG17rSyncHeadNotifyLocked(AGXW_G17R_STATE *St) { (void)St; }
+static VOID AgxwG17rHaltLocked(AGXW_G17R_STATE *St, LONG R, ULONG W) { (void)St; (void)R; (void)W; }
+static VOID AgxwG17rVmSyncHead(AGXW_G17R_VM *V) { V->Inflight = V->InflightCount != 0u; }
+static VOID AgxwDetachSourceAliasesOnResetLocked(PAGXW_ADAPTER A, BOOLEAN B, ULONG C) { (void)A; (void)B; (void)C; }
+static VOID AgxwG17rSyncOutstanding(AGXW_G17R_STATE *St) { (void)St; }
+static int agxw_g17_job_needs_settle(const struct agxw_g17_job *J) { (void)J; return 0; }
+static int agxw_g17_job_tail_needs_settle(const struct agxw_g17_job *J) { (void)J; return 0; }
+static int agxw_g17_job_retirement_proven(const struct agxw_g17_job *J) { (void)J; return m.st.InflightSlot == 0u; }
+static int agxw_g17_job_can_pipeline(struct agxw_g17_job *J, const void *P, uint32_t B) { (void)J; (void)P; (void)B; return 1; }
+static int agxw_g17_job_can_pipeline_compute_cmd(struct agxw_g17_job *J, const void *P, uint32_t B) { (void)J; (void)P; (void)B; return 1; }
+static int agxw_g17_job_flush_doorbell(struct agxw_g17_job *J) { J->defer_doorbell = 0u; return 0; }
+static BOOLEAN AgxwG17rVmHasStandardPrimaryInflight(const AGXW_G17R_VM *V) { (void)V; return FALSE; }
+static BOOLEAN AgxwG17rVmHasTimestampInflight(const AGXW_G17R_VM *V) { (void)V; return FALSE; }
+static BOOLEAN AgxwG17rComputeTouchesQueries(const void *P, uint32_t B) { (void)P; (void)B; return FALSE; }
+static BOOLEAN AgxwG17rSameRootPipelineAllowedLocked(AGXW_G17R_STATE *St, ULONG A, ULONG B)
+{ return St->Vm[A].Root == St->Vm[B].Root; }
+static BOOLEAN AgxwPrimaryWritesHasStandardPrimary(const AGXW_PRIMARY_WRITE_SET *S) { (void)S; return FALSE; }
+static BOOLEAN AgxwPrimaryWritesPublished(const AGXW_PRIMARY_WRITE_SET *S) { return S->published; }
+static BOOLEAN AgxwPrimaryWritesIsPublished(const AGXW_PRIMARY_WRITE_SET *S) { return S != NULL && S->published; }
+static NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER A, AGXW_PRIMARY_WRITE_SET *S, BOOLEAN C)
+{ (void)A; (void)S; (void)C; return STATUS_SUCCESS; }
+static VOID AgxwPrimaryWritesPublishedLocked(AGXW_PRIMARY_WRITE_SET *S) { S->published = TRUE; }
+static VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER A, AGXW_PRIMARY_WRITE_SET **S) { (void)A; *S = NULL; }
+static VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER A, AGXW_PRIMARY_WRITE_SET **S) { (void)A; *S = NULL; }
+
+static unsigned proc_of(const AGXW_G17R_VM *V) { return (unsigned)((AGXW_PROCESS *)V->Process - m.process); }
+static BOOLEAN page_mapped(unsigned p)
+{ return (m.root[p][16] & 1u) != 0u && (m.mid[p][0] & 1u) != 0u && (m.leaf[p][0] & 1u) != 0u; }
+static void take_page(unsigned p) { m.mid[p][0] = 0u; m.leaf[p][0] = 0u; }
+static void give_page(unsigned p) { m.leaf[p][0] = 0x4000u | 1u; m.mid[p][0] = (uint64_t)(uintptr_t)m.leaf[p] | 1u; }
+
+static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *J, LONG R) { (void)J; (void)R; m.loses++; St->Lost = 1; }
+
+/* What the GPU does with a published command. */
+static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot, ULONG OwnerSlot,
+                                const struct ntasi_kmd_uapi_cmd_header *H, const void *P, uint32_t B,
+                                const struct agxw_g17_compute_resource_plan *C,
+                                const struct agxw_g17_render_resource_plan *R, UINT Fence, ULONG Ctx, ULONG Gen,
+                                uint64_t Usc, AGXW_PRIMARY_WRITE_SET *W, BOOLEAN Skip, BOOLEAN Final, BOOLEAN *Lost)
+{
+    AGXW_G17R_INFLIGHT_SLOT *s;
+    (void)H; (void)P; (void)B; (void)C; (void)R; (void)Ctx; (void)Gen; (void)Usc; (void)Skip;
+    *Lost = FALSE;
+    if (Vm->Redirected || Vm->Stale || Vm->JobBroken)
+        return STATUS_INVALID_PARAMETER;
+    if (!page_mapped(proc_of(Vm)))
+        m.halts++;
+    m.ran[m.nran++] = Fence;
+    s = &Vm->InflightSlots[(Vm->InflightHead + Vm->InflightCount++) % AGXW_G17R_MAX_INFLIGHT];
+    *s = (AGXW_G17R_INFLIGHT_SLOT){Fence, OwnerSlot, Final, W};
+    Vm->Inflight = TRUE;
+    Vm->InflightFence = Fence;
+    St->InflightSlot = Slot;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS AgxwG17rHandOffToVmLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot, USHORT Ddi, ULONG Ctx,
+                                          BOOLEAN *Lost)
+{
+    (void)Ddi; (void)Ctx;
+    *Lost = FALSE;
+    if (Vm->Stale || Vm->JobBroken)
+        return STATUS_INVALID_DEVICE_STATE;
+    St->SharedJobOwner = St->ActiveSlot = Slot;
+    return STATUS_SUCCESS;
+}
+static BOOLEAN AgxwG17rDriverPdesIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *V) { (void)St; (void)V; return FALSE; }
+static BOOLEAN AgxwG17rObjectsIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *V, ULONG S, USHORT D, ULONG M)
+{ (void)St; (void)V; (void)S; (void)D; (void)M; return m.objects_hole == 0u; }
+static VOID AgxwG17rCaptureDriverPdesLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *V) { (void)St; (void)V; }
+
+static BOOLEAN AgxwUsesAgx3Backend(PAGXW_ADAPTER A) { (void)A; return TRUE; }
+static BOOLEAN AgxwPagingGpuDeadLocked(PAGXW_ADAPTER A) { return A->G17GpuOff != 0; }
+static BOOLEAN AgxwPagingAdapterReady(PAGXW_ADAPTER A) { (void)A; return TRUE; }
+static ULONGLONG AgxwPagingOwnerWait100nsLocked(PAGXW_ADAPTER A) { (void)A; return 11000ull * 10000ull; }
+static NTSTATUS AgxwPagingGpuOffLocked(PAGXW_ADAPTER A, UINT O) { (void)O; m.gpu_offs++; A->G17GpuOff = 1; return STATUS_SUCCESS; }
+static VOID AgxwPagingWalkedWaitNoteLocked(PAGXW_ADAPTER A, ULONGLONG S) { (void)A; (void)S; }
+static BOOLEAN AgxwG17RenderProcessWalkedLocked(PAGXW_ADAPTER A, HANDLE P) { (void)A; (void)P; return TRUE; }
+static VOID AgxwG17RenderPrepareIdleWaitLocked(PAGXW_ADAPTER A) { (void)A; }
+static VOID AgxwPagingUnlock(PAGXW_ADAPTER A) { (void)A; }
+static VOID AgxwPagingLock(PAGXW_ADAPTER A) { (void)A; }
+static VOID KeDelayExecutionThread(int M, int A, LARGE_INTEGER *T) { (void)M; (void)A; (void)T; }
+#define KernelMode 0
+#define AGXW_PAGING_OWNER_POLL_MS 10
+#define PASSIVE 0
+static VOID AgxwG17RenderWaitIdleEvent(PAGXW_ADAPTER A, LONGLONG T);
+static UINT AgxwUpdateFlagsValue(const MODEL_UPDATE_FLAGS *F) { return F->Value; }
+static PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID V) { return (PHYSICAL_ADDRESS){(LONGLONG)(uintptr_t)V}; }
+static uint32_t agxw_page_table_entry_count(uint32_t L) { (void)L; return 2048u; }
+static BOOLEAN AgxwPageTableShadowLiveValid(PAGXW_PAGE_TABLE_SHADOW S) { return S->Live; }
+static BOOLEAN AgxwFindPageTableShadowByCanonicalPhysicalLocked(PAGXW_ADAPTER A, uint64_t P, HANDLE H, PAGXW_PAGE_TABLE_SHADOW *Out)
+{
+    (void)A; (void)H;
+    *Out = NULL;
+    for (unsigned i = 0; i < 4u; i++)
+        if (m.shadow[i].CanonicalPhysicalAddress == P)
+            *Out = &m.shadow[i];
+    return TRUE;
+}
+
+#include "gen-functions.c"
+
+/* ---- driving it ------------------------------------------------------------ */
+static void begin(const char *name)
+{
+    current = name;
+    memset(&m, 0, sizeof(m));
+    m.now = 1000000000ull;
+    m.boot.running = 1;
+    m.adapter.Render = &m.st;
+    m.st.Adapter = &m.adapter;
+    m.st.Boot = &m.boot;
+    m.st.SharedContext = 5u;
+    m.st.SharedJob = &m.job;
+    m.st.PendingQueue = m.queue;
+    m.st.HelperHoldMs = AGXW_G17R_HELPER_HOLD_MS;
+    for (unsigned p = 0; p < 4u; p++) {
+        m.process[p] = (AGXW_PROCESS){AGXW_PROCESS_MAGIC, (HANDLE)(uintptr_t)(100u + p)};
+        m.root[p][16] = (uint64_t)(uintptr_t)m.mid[p] | 1u;
+        m.shadow[p] = (AGXW_PAGE_TABLE_SHADOW){0x1000u + p, &m.process[p], (volatile LONG64 *)m.mid[p], TRUE};
+        give_page(p);
+    }
+}
+static void vm(ULONG slot, unsigned p)
+{
+    AGXW_G17R_VM *v = &m.st.Vm[slot];
+    v->Assigned = v->Published = TRUE;
+    v->Context = 5u;
+    v->Process = &m.process[p];
+    v->Root = (uint64_t)(uintptr_t)m.root[p];
+    v->Job = &m.job;
+}
+static void queue(ULONG slot, UINT fence, BOOLEAN final, AGXW_PRIMARY_WRITE_SET *w)
+{
+    AGXW_G17R_PENDING_SUBMIT *p = &m.queue[(m.st.PendingHead + m.st.PendingCount++) % AGXW_G17R_PENDING_GLOBAL];
+    memset(p, 0, sizeof(*p));
+    p->Slot = slot;
+    p->Fence = fence;
+    p->FinalInSubmit = final;
+    p->PrimaryWrites = w;
+    p->Header.cmd_type = NTASI_KMD_UAPI_CMD_RENDER;
+    m.st.Vm[slot].PendingCount++;
+    if (final)
+        (void)agxw_vm_g17_fence_push(&m.st.Fences, fence, slot, AGXW_VM_G17_FENCE_QUEUED);
+}
+static void retire(void)
+{
+    AGXW_G17R_VM *v = &m.st.Vm[m.st.InflightSlot];
+    for (uint32_t i = 0u; i < v->InflightCount; i++) {
+        AGXW_G17R_INFLIGHT_SLOT *s = &v->InflightSlots[(v->InflightHead + i) % AGXW_G17R_MAX_INFLIGHT];
+        struct agxw_vm_g17_fence *f = agxw_vm_g17_fence_find(&m.st.Fences, s->Fence, s->OwnerSlot);
+        if (s->FinalInSubmit && f != NULL)
+            f->state = AGXW_VM_G17_FENCE_RETIRED;
+    }
+    v->InflightHead = (v->InflightHead + v->InflightCount) % AGXW_G17R_MAX_INFLIGHT;
+    v->InflightCount = 0u;
+    v->Inflight = FALSE;
+    m.st.InflightSlot = 0u;
+}
+/* The driver's poll: `ms` later, look again. */
+static void poll(unsigned ms)
+{
+    m.now += (ULONGLONG)ms * 10000u;
+    m.polls++;
+    if (m.restore_at_ms != 0u && m.now >= 1000000000ull + (ULONGLONG)m.restore_at_ms * 10000u)
+        give_page(m.restore_process);
+    if (m.st.InflightSlot == 0u && m.st.PendingCount != 0u && m.st.Lost == 0)
+        (void)AgxwG17rDrainPendingLocked(&m.st);
+}
+static VOID AgxwG17RenderWaitIdleEvent(PAGXW_ADAPTER A, LONGLONG T) { (void)A; (void)T; m.waits++; poll(1u); }
+/* One command of `slot` that ran with the page mapped. */
+static void warm(ULONG slot, UINT fence) { queue(slot, fence, TRUE, NULL); poll(0u); retire(); }
+/* The fences the notify path would report to Windows by now, in its order:
+ * 1 when they are exactly the `n` in `want`. */
+static int told(const UINT *want, unsigned n)
+{
+    struct agxw_vm_g17_fence f;
+    unsigned k = 0u;
+
+    while (agxw_vm_g17_fence_report(&m.st.Fences, m.last_told, &f) == AGXW_VM_G17_REPORT_SEND) {
+        if (k >= n || f.fence != want[k++])
+            return 0;
+        m.last_told = f.fence;
+        (void)agxw_vm_g17_fence_pop(&m.st.Fences, f.fence);
+    }
+    return k == n;
+}
+#define TOLD(...) told((const UINT[]){__VA_ARGS__}, (unsigned)(sizeof((const UINT[]){__VA_ARGS__}) / sizeof(UINT)))
+
+static void h1(void)
+{
+    begin("H1 drain"); vm(1u, 0u); warm(1u, 1u); take_page(0u);
+    queue(1u, 2u, TRUE, NULL);
+    poll(1u); poll(1u);
+    CHECK(m.nran == 1u && m.st.PendingCount == 1u && m.st.HelperHolds == 1);
+    give_page(0u); poll(1u);
+    CHECK(m.nran == 2u && m.ran[1] == 2u && m.halts == 0u && m.st.PendingCount == 0u);
+    CHECK(m.st.HelperHoldSlot == 0u && m.st.HelperHoldExpired == 0 && m.st.HelperHoldLongestMs == 1);
+
+    begin("H1 refill"); vm(1u, 0u); warm(1u, 1u);
+    queue(1u, 2u, TRUE, NULL); poll(0u);          /* in flight */
+    take_page(0u); queue(1u, 3u, TRUE, NULL);
+    (void)AgxwG17rRefillPipelineLocked(&m.st, 1u);
+    CHECK(m.nran == 2u && m.st.PendingCount == 1u && m.halts == 0u);
+    retire(); poll(1u); give_page(0u); poll(1u);
+    CHECK(m.nran == 3u && m.halts == 0u);
+}
+static void h2(void)
+{
+    begin("H2 never used"); vm(1u, 0u); take_page(0u);
+    queue(1u, 1u, TRUE, NULL); poll(0u);
+    CHECK(m.nran == 1u && m.st.HelperHolds == 0);
+    begin("H2 switched off"); vm(1u, 0u); warm(1u, 1u); take_page(0u); m.st.HelperHoldMs = 0u;
+    queue(1u, 2u, TRUE, NULL); poll(0u);
+    CHECK(m.nran == 2u && m.st.HelperHolds == 0 && m.halts == 1u); /* the driver before this change */
+}
+static void h3(void)
+{
+    begin("H3 sibling device"); vm(1u, 0u); vm(2u, 0u); vm(3u, 1u); warm(1u, 1u); take_page(0u); take_page(1u);
+    queue(2u, 2u, TRUE, NULL); poll(1u);
+    CHECK(m.nran == 1u && m.st.HelperHolds == 1 && m.st.HelperHoldLastPid == 100);
+    give_page(0u); poll(1u); retire();
+    queue(3u, 3u, TRUE, NULL); poll(1u);          /* another program, which never had it */
+    CHECK(m.nran == 3u && m.st.HelperHolds == 1);
+}
+static NTSTATUS update(unsigned p, UINT level, UINT flags, UINT start, UINT count, MODEL_PTE *e)
+{
+    DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE u = {level, DXGK_PAGETABLEUPDATE_CPU_VIRTUAL, start, count, &m.process[p],
+                                               {(PVOID)(uintptr_t)(0x1000u + p)}, e, {flags}};
+    BOOLEAN held = TRUE;
+    return AgxwPagingWalkedIdleWaitLocked(&m.adapter, &m.process[p], FALSE, DXGK_OPERATION_UPDATE_PAGE_TABLE, &u, &held);
+}
+static void h4(void)
+{
+    MODEL_PTE on = {1u}, off = {0u}, two[2] = {{1u}, {0u}};
+
+    begin("H4 update that gives"); vm(1u, 0u); warm(1u, 1u); take_page(0u); queue(1u, 2u, TRUE, NULL); poll(1u);
+    CHECK(update(0u, 1u, 0u, 0u, 1u, &on) == STATUS_SUCCESS && m.waits == 0u);
+    CHECK(update(0u, 1u, 0u, 0u, 2u, two) == STATUS_SUCCESS && m.waits == 0u); /* entry 1 was empty already */
+    CHECK(update(0u, 1u, 2u, 0u, 1u, &on) == STATUS_SUCCESS && m.waits == 0u);
+    give_page(0u); poll(1u);
+    CHECK(m.nran == 2u && m.halts == 0u && m.st.HelperHoldExpired == 0);
+
+    begin("H4 update that takes"); vm(1u, 0u); m.mid[0][7] = 0x8000u | 1u; warm(1u, 1u); take_page(0u);
+    queue(1u, 2u, TRUE, NULL); poll(1u);
+    CHECK(update(0u, 1u, 0u, 7u, 1u, &off) == STATUS_SUCCESS && m.waits >= 90u); /* until the hold ended */
+    CHECK(m.gpu_offs == 0u && m.st.HelperHoldExpired == 1 && m.nran == 1u);
+
+    begin("H4 other shapes"); vm(1u, 0u); m.mid[0][7] = 0x8000u | 1u; warm(1u, 1u); take_page(0u);
+    queue(1u, 2u, TRUE, NULL); poll(1u);
+    DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE u = {1u, 0u, 0u, 1u, &m.process[0], {(PVOID)(uintptr_t)0x1000u}, &on, {0u}};
+    CHECK(AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &u));
+    u.Flags.Value = 2u; CHECK(!AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &u)); /* clears entry 7 */
+    u.Flags.Value = 4u; CHECK(!AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &u)); /* eviction */
+    u.Flags.Value = 0u; u.StartIndex = 2047u; u.NumPageTableEntries = 2u;
+    CHECK(!AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &u));                     /* past the table */
+    u.StartIndex = 0u; u.NumPageTableEntries = 1u; u.PageTableLevel = 0u;
+    CHECK(!AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &u));
+    CHECK(!AgxwG17RenderProcessHeldLocked(&m.adapter, &m.process[1]));                 /* not its hold */
+
+    begin("H4 work of the process runs"); vm(1u, 0u); warm(1u, 1u); queue(1u, 2u, TRUE, NULL); poll(0u);
+    take_page(0u); queue(1u, 3u, TRUE, NULL);
+    CHECK(!AgxwG17RenderProcessHeldLocked(&m.adapter, &m.process[0]));
+}
+static void h5(void)
+{
+    unsigned n;
+
+    begin("H5 ends"); vm(1u, 0u); warm(1u, 1u); take_page(0u); queue(1u, 2u, TRUE, NULL); poll(0u);
+    CHECK(m.st.FastPollNeeded == 2);
+    for (n = 0u; m.st.PendingCount != 0u && n < 1000u; n++)
+        poll(1u);
+    CHECK(n == AGXW_G17R_HELPER_HOLD_MS && m.nran == 1u && m.halts == 0u && m.loses == 0u);
+    CHECK(m.st.HelperHoldExpired == 1 && m.st.Vm[1].JobBroken && TOLD(1u, 2u));
+    CHECK(m.st.ContainedLastSite == (LONG)((AGXW_G17R_CONTAIN_HELPER_PAGE << 8) | 1u) && m.st.FastPollNeeded == 0);
+}
+static void h6(void)
+{
+    begin("H6 sleep in between"); vm(1u, 0u); warm(1u, 1u); take_page(0u); queue(1u, 2u, TRUE, NULL); poll(1u);
+    poll(3600000u);
+    CHECK(m.st.PendingCount == 1u && m.st.HelperHoldExpired == 0 && m.nran == 1u);
+    give_page(0u); poll(1u);
+    CHECK(m.nran == 2u && m.halts == 0u);
+}
+static void h7(void)
+{
+    AGXW_PRIMARY_WRITE_SET w = {FALSE};
+
+    begin("H7 part of the submit ran"); vm(1u, 0u); warm(1u, 1u);
+    queue(1u, 2u, FALSE, NULL); poll(0u); retire();
+    take_page(0u); queue(1u, 2u, FALSE, NULL); queue(1u, 2u, TRUE, &w);
+    for (unsigned n = 0u; n < 300u && m.st.InflightSlot == 0u; n++)
+        poll(1u);
+    CHECK(m.loses == 0u && m.nran >= 3u && !m.st.Vm[1].JobBroken); /* as before this change */
+    begin("H7 write set given back"); vm(1u, 0u); warm(1u, 1u); take_page(0u); queue(1u, 2u, TRUE, &w);
+    for (unsigned n = 0u; n < 300u && m.st.PendingCount != 0u; n++)
+        poll(1u);
+    CHECK(m.loses == 0u && m.nran == 1u && m.halts == 0u);
+}
+static void h8(void)
+{
+    begin("H8 order"); vm(1u, 0u); vm(2u, 1u); warm(1u, 1u); warm(2u, 2u); take_page(0u);
+    queue(1u, 3u, TRUE, NULL); queue(2u, 4u, TRUE, NULL); poll(1u);
+    CHECK(m.nran == 2u && TOLD(1u, 2u));
+    give_page(0u); poll(1u); retire(); poll(1u);
+    CHECK(m.nran == 4u && m.ran[2] == 3u && m.ran[3] == 4u && m.halts == 0u);
+    CHECK(TOLD(3u));
+    retire();
+    CHECK(TOLD(4u));
+}
+static void h9(void)
+{
+    begin("H9 queue dropped"); vm(1u, 0u); vm(2u, 1u); warm(1u, 1u); warm(2u, 2u); take_page(0u); take_page(1u);
+    queue(1u, 3u, TRUE, NULL);
+    for (unsigned n = 0u; n < 60u; n++)
+        poll(1u);
+    AgxwG17rDropOutstanding(&m.st);
+    CHECK(m.st.FastPollNeeded == 0 && m.st.HelperHoldSlot == 0u);
+    queue(1u, 9u, TRUE, NULL);                    /* the same program, with nothing held */
+    CHECK(!AgxwG17RenderProcessHeldLocked(&m.adapter, &m.process[0]));
+    AgxwG17rDropOutstanding(&m.st);
+    queue(2u, 10u, TRUE, NULL);
+    for (unsigned n = 0u; n < 60u; n++)
+        poll(1u);
+    CHECK(m.st.PendingCount == 1u && m.st.HelperHoldExpired == 0 && m.st.HelperHolds == 2);
+}
+static void h10(void)
+{
+    unsigned n;
+
+    begin("H10 the rest of a refused program"); vm(1u, 0u); vm(2u, 1u); warm(1u, 1u); warm(2u, 2u); take_page(0u);
+    queue(1u, 3u, TRUE, NULL); queue(1u, 4u, TRUE, NULL); queue(2u, 5u, TRUE, NULL);
+    for (n = 0u; n < 300u && m.st.PendingCount != 0u; n++)
+        poll(1u);
+    CHECK(n <= AGXW_G17R_HELPER_HOLD_MS + 2u);    /* one wait for the program, not one per command */
+    CHECK(m.nran == 3u && m.ran[2] == 5u && m.halts == 0u && m.loses == 0u);
+    CHECK(TOLD(1u, 2u, 3u, 4u));
+    retire();
+    CHECK(TOLD(5u));
+    CHECK(!m.st.Vm[2].JobBroken);
+}
+static void h11(void)
+{
+    begin("H11 hole under queued work"); vm(1u, 0u); warm(1u, 1u); take_page(0u); queue(1u, 2u, TRUE, NULL); poll(1u);
+    m.objects_hole = 1u;
+    AgxwG17RenderPageTableChangedLocked(&m.adapter, &m.process[0], 1u);
+    CHECK(m.loses == 0u && !m.st.Vm[1].ObjectsVerified && m.st.PendingCount == 1u);
+    begin("H11 dropped update"); vm(1u, 0u); warm(1u, 1u); take_page(0u); queue(1u, 2u, TRUE, NULL); poll(1u);
+    AgxwG17RenderNoteDroppedLocked(&m.adapter, &m.process[0], 0u, STATUS_INVALID_PARAMETER, 0u, 1);
+    CHECK(m.loses == 0u && m.st.Vm[1].JobBroken);
+    give_page(0u); poll(1u);
+    CHECK(m.nran == 1u && m.st.PendingCount == 0u && m.halts == 0u);
+    begin("H11 running work still loses"); vm(1u, 0u); warm(1u, 1u); queue(1u, 2u, TRUE, NULL); poll(0u);
+    AgxwG17RenderNoteDroppedLocked(&m.adapter, &m.process[0], 0u, STATUS_INVALID_PARAMETER, 0u, 1);
+    CHECK(m.loses == 1u);
+}
+
+int main(void)
+{
+    h1(); h2(); h3(); h4(); h5(); h6(); h7(); h8(); h9(); h10(); h11();
+    printf("%u checks, %u failed\n", checks, failed);
+    return failed != 0u;
+}
