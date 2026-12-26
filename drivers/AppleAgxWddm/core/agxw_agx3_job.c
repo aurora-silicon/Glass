@@ -1166,11 +1166,11 @@ static int translate_to(struct agxw_g17_job *j, const void *payload, size_t byte
         return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 5);
     }
     /* 0.19.19.0: tib_blocks above the forced +0x1fb0 (FAILURE-MODES-stage1-tib.md).
-     * For 2x/4x MSAA the translator puts the ISP sample allocation there, in
+     * For MSAA the translator puts the ISP sample allocation there, in
      * bits 16..20 only. */
     const uint32_t msaa_samples = 1u << (uint32_t)(p->utile_config & 3u);
-    const int msaa_tib_ok = (msaa_samples == 2u || msaa_samples == 4u) &&
-                            p->tib_blocks != 0u && (p->tib_blocks & ~UINT64_C(0x1f0000)) == 0u;
+    const int msaa_tib_ok = msaa_samples > 1u && p->tib_blocks != 0u &&
+                            (p->tib_blocks & ~UINT64_C(0x1f0000)) == 0u;
     if (!msaa_tib_ok && p->tib_blocks > AGXW_G17_JOB_TIB_BLOCKS_MAX)
     {
         if (refusal != NULL)
@@ -1185,13 +1185,22 @@ static int translate_to(struct agxw_g17_job *j, const void *payload, size_t byte
 }
 
 static int apply_render_resource_plan(struct agxw_g17_job *j,
+                                      const struct agxw_g17_render_parameters *p,
                                       struct agxw_g17_render_controls *controls,
                                       uint64_t usc_required[2],
                                       const struct agxw_g17_render_resource_plan *plan,
                                       struct agxw_g17_job_refusal *refusal)
 {
     if (controls == NULL || usc_required == NULL || plan == NULL || !plan->valid)
-        return 0;
+    {
+        /* The translator's own reservation for a multisample pass covers up to
+         * four samples. Eight need the sizes the client declares. */
+        if ((p->utile_config & 3u) != 3u)
+            return 0;
+        if (refusal != NULL)
+            refusal->job_check = AGXW_G17_JOB_CHECK_USC;
+        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 7);
+    }
     controls->ta.resource_flags = plan->ta_resource_flags;
     controls->ta.ptc_max = plan->ta_ptc_max;
     controls->fragment.resource_flags = plan->fragment_resource_flags;
@@ -3599,6 +3608,9 @@ int agxw_g17_job_can_pipeline(const struct agxw_g17_job *j, const void *command,
     case 4u:
         samples_log2 = 2u;
         break;
+    case 8u:
+        samples_log2 = 3u;
+        break;
     default:
         return 0;
     }
@@ -4079,8 +4091,8 @@ int agxw_g17_job_submit_ex(struct agxw_g17_job *j, const void *command, size_t c
         j->render_flags = j->next_render_flags;
         j->usc_required[0] = j->next_usc_required[0];
         j->usc_required[1] = j->next_usc_required[1];
-        if ((status = apply_render_resource_plan(j, &j->controls, j->usc_required, render_plan,
-                                                 &j->refusal)) != 0)
+        if ((status = apply_render_resource_plan(j, &j->parameters, &j->controls, j->usc_required,
+                                                 render_plan, &j->refusal)) != 0)
             goto failed;
         j->needs_command = 0;
         /* The driver objects' addresses, as build() applied them to generation 1. */
@@ -5909,8 +5921,8 @@ static int build_rest(struct agxw_g17_job *j, const void *first, size_t first_by
     enter(j, AGXW_G17_JOB_STAGE_TRANSLATE);
     if ((status = translate(j, first, first_bytes)) != 0)
         return status;
-    if ((status = apply_render_resource_plan(j, &j->controls, j->usc_required, render_plan,
-                                             &j->refusal)) != 0)
+    if ((status = apply_render_resource_plan(j, &j->parameters, &j->controls, j->usc_required,
+                                             render_plan, &j->refusal)) != 0)
         return status;
     if ((status = claim_context(j)) != 0)
         return status;
@@ -6773,8 +6785,8 @@ int agxw_g17_job_prepare_graphics_ex(struct agxw_g17_job *j, const void *command
             return j->needs_command ? AGXW_G17_JOB_ERR_STATE : 0;
         status = reused_checked ? 0 : check_command(j, command, bytes, 0, &j->refusal);
         if (status == 0)
-            status = apply_render_resource_plan(j, &j->next_controls, j->next_usc_required,
-                                                render_plan, &j->refusal);
+            status = apply_render_resource_plan(j, &j->next_parameters, &j->next_controls,
+                                                j->next_usc_required, render_plan, &j->refusal);
         j->trace.failed_stage = saved_stage;
         j->trace.status = saved_status;
         j->trace.detail = saved_detail;
@@ -6829,8 +6841,8 @@ int agxw_g17_job_prepare_graphics_ex(struct agxw_g17_job *j, const void *command
     j->controls = j->next_controls;
     j->sample_size = j->next_sample_size;
     memcpy(j->usc_required, j->next_usc_required, sizeof(j->usc_required));
-    if ((status = apply_render_resource_plan(j, &j->controls, j->usc_required, render_plan,
-                                             &j->refusal)) != 0)
+    if ((status = apply_render_resource_plan(j, &j->parameters, &j->controls, j->usc_required,
+                                             render_plan, &j->refusal)) != 0)
         return status;
     /* No job backing-release API: a failed extension is terminal and retained. */
     if ((status = build_parameter_buffer(j)) != 0 || (status = build_target(j)) != 0 ||
