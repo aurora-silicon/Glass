@@ -15,8 +15,6 @@
 #define G17P_USER_BASE UINT64_C(0x1000000000)
 #define G17P_VDM_USER_WINDOW_SIZE (UINT64_C(1) << 39)
 #define G17P_FRAGMENT_TAIL_SETUP_WORD UINT32_C(0xffffffff)
-#define G17P_NEO_FRAGMENT_SHARED_RUNTIME_FLAG_0 UINT32_C(1)
-#define G17P_NEO_FRAGMENT_SHARED_RUNTIME_FLAG_1 UINT32_C(1)
 #define G17P_FRG_HWDSID_MODE UINT8_C(1)
 #define FIRMWARE_BASE UINT64_C(0xfffffc0000000000)
 
@@ -607,6 +605,53 @@ static void put_embedded_registers(uint8_t *raw, size_t header_offset, size_t pr
     encode_registers(raw, program_offset, registers, count);
 }
 
+#define TILE_EMPTY (UINT64_C(1) << 16)
+#define TILE_SKIP_EMPTY (UINT64_C(1) << 17)
+#define TILE_DEPTH_ACTION (UINT64_C(1) << 18)
+#define TILE_STENCIL_ACTION (UINT64_C(1) << 19)
+#define ZLS_STENCIL_LOAD (UINT64_C(1) << 14)
+#define ZLS_DEPTH_LOAD (UINT64_C(1) << 15)
+#define ZLS_STENCIL_STORE (UINT64_C(1) << 18)
+#define ZLS_DEPTH_STORE (UINT64_C(1) << 19)
+
+/* Which phases of a pass visit tiles that no primitive touched. A multisample
+ * pass resolves in its last phase, so that phase follows the pass, and its
+ * partial store needs them only when the background program clears (resource
+ * word bit 6). */
+struct empty_tiles
+{
+    uint32_t main, partial_store, partial_load;
+};
+
+static struct empty_tiles empty_tiles(const struct agxw_g17_render_parameters *p)
+{
+    struct empty_tiles e;
+    const int multisample = (p->utile_config & 3u) != 0u;
+
+    e.main = (p->tile_config & TILE_EMPTY) != 0u;
+    e.partial_store =
+        e.main != 0u && (!multisample || (p->load_pipeline_bind & (UINT64_C(1) << 6)) != 0u);
+    e.partial_load = e.main != 0u && multisample;
+    return e;
+}
+
+/* The main tile word also says that a pass skips untouched tiles, and that a
+ * depth or stencil surface is loaded or thrown away. */
+static uint64_t main_tile_config(const struct agxw_g17_render_parameters *p)
+{
+    uint64_t value = p->tile_config;
+
+    if ((value & TILE_EMPTY) == 0u)
+        value |= TILE_SKIP_EMPTY;
+    if (p->depth_buffer != 0u &&
+        ((p->depth_flags & ZLS_DEPTH_LOAD) != 0u || (p->depth_flags & ZLS_DEPTH_STORE) == 0u))
+        value |= TILE_DEPTH_ACTION;
+    if (p->stencil_buffer != 0u &&
+        ((p->depth_flags & ZLS_STENCIL_LOAD) != 0u || (p->depth_flags & ZLS_STENCIL_STORE) == 0u))
+        value |= TILE_STENCIL_ACTION;
+    return value;
+}
+
 int agxw_g17_desc_build_fragment_descriptor_base(
     const struct agxw_g17_render_parameters *p,
     const struct agxw_g17_descriptor_objects *objects,
@@ -614,6 +659,7 @@ int agxw_g17_desc_build_fragment_descriptor_base(
     const struct agxw_g17_fragment_programs *programs,
     uint8_t *raw, size_t raw_len)
 {
+    const struct empty_tiles empty = empty_tiles(p);
     struct geometry g;
     size_t register_count;
     int e;
@@ -659,7 +705,22 @@ int agxw_g17_desc_build_fragment_descriptor_base(
     put_u64(raw, 0x1e80, p->load_pipeline);
     put_u64(raw, 0x1ea8, p->partial_load_pipeline_bind);
     put_u64(raw, 0x1eb0, p->partial_load_pipeline);
+    /* The firmware reads the depth/stencil state from the command as well as
+     * from the register programs. */
+    put_u64(raw, 0x1eb8, p->depth_flags);
     put_u32(raw, 0x1ec0, 0x04040404);
+    put_u64(raw, 0x1ec8, p->depth_buffer);
+    put_u64(raw, 0x1ed0, p->depth_stride);
+    put_u64(raw, 0x1ed8, p->depth_aux_stride);
+    put_u64(raw, 0x1ee0, p->depth_buffer);
+    put_u64(raw, 0x1ee8, p->depth_buffer);
+    put_u64(raw, 0x1ef0, p->depth_aux_buffer);
+    put_u64(raw, 0x1ef8, p->stencil_buffer);
+    put_u64(raw, 0x1f00, p->stencil_stride);
+    put_u64(raw, 0x1f08, p->stencil_aux_stride);
+    put_u64(raw, 0x1f10, p->stencil_buffer);
+    put_u64(raw, 0x1f18, p->stencil_buffer);
+    put_u64(raw, 0x1f20, p->stencil_aux_buffer);
     put_u64(raw, 0x1f38, p->tib_blocks);
     put_u64(raw, 0x1f40, p->aux_fb_flags);
     put_u32(raw, 0x1f48, p->width);
@@ -671,14 +732,16 @@ int agxw_g17_desc_build_fragment_descriptor_base(
     put_u32(raw, 0x1f98, (uint32_t)p->partial_store_pipeline_bind);
     put_u64(raw, 0x1f9c, p->partial_store_pipeline);
     put_u32(raw, 0x1fa8, p->depth_clear_value_bits);
-    put_u64(raw, 0x1fac, (p->tib_blocks << 33) | 0x300);
+    put_u64(raw, 0x1fac, (p->tib_blocks << 33) | (uint64_t)(p->stencil_clear_value | 0x300u));
+    put_u64(raw, 0x1fd0, p->depth_dimensions);
     put_u8(raw, 0x2100, 0);
     put_u32(raw, 0x2104, p->gpc_perf_state_control);
     put_u32(raw, 0x2108, (uint32_t)(p->fragment_lifecycle >> 32));
     put_u32(raw, 0x210c, p->gpc_perf_state_map_low);
     put_u32(raw, 0x2110, G17P_FRAGMENT_TAIL_SETUP_WORD);
-    put_u32(raw, 0x2124, G17P_NEO_FRAGMENT_SHARED_RUNTIME_FLAG_0);
-    put_u32(raw, 0x2128, G17P_NEO_FRAGMENT_SHARED_RUNTIME_FLAG_1);
+    put_u32(raw, 0x2124, empty.main);
+    put_u32(raw, 0x2128, empty.partial_store);
+    put_u32(raw, 0x212c, empty.partial_load);
     put_u64(raw, 0x2168, (uint64_t)(uint32_t)p->fragment_lifecycle);
     put_u64(raw, 0x2198, p->fragment_timestamp_start);
     put_u64(raw, 0x21a0, p->fragment_timestamp_end);
@@ -1049,6 +1112,9 @@ static int partial_registers(const struct agxw_g17_register_write *common, size_
     for (size_t i = 0; i < count; i++)
     {
         uint64_t bits = common[i].number == 0x10039 ? controls->partial_tile_flags : 0;
+        /* Only the older register programs carry this word. */
+        if (common[i].number == 0x15359)
+            continue;
         if ((e = list_push(&list, common[i].number, common[i].value | bits)) != 0)
             return e;
         if (!g17p && common[i].number == insert_after &&
@@ -1148,6 +1214,7 @@ int agxw_g17_build_fragment_descriptor_base(const struct agxw_g17_render_paramet
     static const uint32_t pointers[4][2] = {
         {0x7a0, 0xa0}, {0xec0, 0x7c0}, {0x15e0, 0xee0}, {0x1d00, 0x1600}};
     struct agxw_g17_render_controls c = *controls;
+    struct agxw_g17_render_parameters main_p = *p;
     struct agxw_g17_render_parameters store_p = *p;
     struct agxw_g17_render_parameters load_p = *p;
     struct agxw_g17_register_write main_program[AGXW_G17_FRAGMENT_REGISTER_COUNT];
@@ -1155,8 +1222,18 @@ int agxw_g17_build_fragment_descriptor_base(const struct agxw_g17_render_paramet
     struct agxw_g17_register_write resume[AGXW_G17_PARTIAL_RESUME_REGISTER_COUNT];
     struct agxw_g17_register_write load[AGXW_G17_PARTIAL_LOAD_REGISTER_COUNT];
     struct agxw_g17_fragment_programs programs;
+    const struct empty_tiles empty = empty_tiles(p);
     uint64_t unused, address;
     int e;
+
+    main_p.tile_config = main_tile_config(p);
+    /* The base M5 takes a sample allocation here, which a single-sample pass
+     * does not have. The A18 Pro takes the tile buffer blocks. */
+    if (c.g17p_regs == 0u && (p->utile_config & 3u) == 0u)
+        main_p.tib_blocks = 0u;
+    store_p.tile_config &= ~TILE_EMPTY;
+    if (empty.partial_store != 0u)
+        store_p.tile_config |= TILE_EMPTY;
 
     /* On the first partial render (PARTIAL_STORE), preserve loadOp from
      * depth_flags (never force z_load/s_load on an uninitialized buffer) and
@@ -1171,7 +1248,7 @@ int agxw_g17_build_fragment_descriptor_base(const struct agxw_g17_render_paramet
             (p->stencil_buffer != 0u ? (UINT64_C(1) << 18) : 0u);
         /* Linux g17/fw/render.rs:1085-1091: partial store forces empty tiles
          * when either stored ZLS address (depth or stencil) exists. */
-        store_p.tile_config |= UINT64_C(0x10000);
+        store_p.tile_config |= TILE_EMPTY;
         load_p.partial_depth_flags =
             p->depth_flags | (p->depth_buffer != 0u ? (UINT64_C(1) << 15) : 0u) |
             (p->stencil_buffer != 0u ? (UINT64_C(1) << 14) : 0u);
@@ -1179,7 +1256,7 @@ int agxw_g17_build_fragment_descriptor_base(const struct agxw_g17_render_paramet
 
     if ((e = work_key(p, metadata, &c.fragment.work_key)) != 0 ||
         (e = alias_offset(low_alias, AGXW_G17_FRAGMENT_DESCRIPTOR_SIZE, &unused)) != 0 ||
-        (e = agxw_g17_build_fragment_registers(p, &c, main_program)) != 0 ||
+        (e = agxw_g17_build_fragment_registers(&main_p, &c, main_program)) != 0 ||
         (e = agxw_g17_build_partial_store_registers(&store_p, &c, store)) != 0 ||
         (e = agxw_g17_build_partial_resume_registers(p, &c, resume)) != 0 ||
         (e = agxw_g17_build_partial_load_registers(&load_p, &c, load)) != 0)
@@ -1191,12 +1268,10 @@ int agxw_g17_build_fragment_descriptor_base(const struct agxw_g17_render_paramet
                                      : AGXW_G17_PARTIAL_RESUME_REGISTER_COUNT;
     const size_t load_count = g17p ? AGXW_G17_G17P_PARTIAL_LOAD_REGISTER_COUNT
                                    : AGXW_G17_PARTIAL_LOAD_REGISTER_COUNT;
-    /* Linux g17/fw/render.rs:1012-1014: partial load must process empty tiles
-     * so the main end-of-tile program resolves tiles drawn in earlier segments. */
     for (size_t i = 0; i < load_count; i++)
     {
-        if (load[i].number == 0x10039u)
-            load[i].value |= UINT64_C(0x10000);
+        if (load[i].number == 0x10039u && empty.partial_load != 0u)
+            load[i].value |= TILE_EMPTY;
     }
     programs.main = main_program;
     programs.main_count = AGXW_G17_FRAGMENT_REGISTER_COUNT;
@@ -1206,10 +1281,9 @@ int agxw_g17_build_fragment_descriptor_base(const struct agxw_g17_render_paramet
     programs.resume_count = resume_count;
     programs.load = load;
     programs.load_count = load_count;
-    if ((e = agxw_g17_desc_build_fragment_descriptor_base(p, objects, metadata, &programs, raw,
-                                                          raw_len)) != 0)
+    if ((e = agxw_g17_desc_build_fragment_descriptor_base(&main_p, objects, metadata, &programs,
+                                                          raw, raw_len)) != 0)
         return e;
-    put_u32(raw, 0x50, 1);
     put_u32(raw, 0x90, 1);
     put_u16(raw, 0x80, (uint16_t)(AGXW_G17_FRAGMENT_REGISTER_COUNT - 3));
     put_u16(raw, 0x82, (uint16_t)(AGXW_G17_FRAGMENT_REGISTER_COUNT - 1));
@@ -1256,7 +1330,7 @@ int agxw_g17_render_target_layout(uint32_t width, uint32_t height, uint16_t laye
 {
     uint64_t tiles_x, tiles_y, ax, ay, per_mtile, utiles, t, tilemap_bytes;
     uint64_t layermeta_offset, layermeta_bytes, heapmeta_offset, heapmeta_bytes;
-    uint64_t target_bytes, tpc_bytes;
+    uint64_t target_bytes, tpc_bytes, tpc_geometry_bytes;
 
     if (width < 1 || width > 16384 || height < 1 || height > 16384 || layers < 1 ||
         layers > 2048 || clusters == 0 ||
@@ -1281,8 +1355,9 @@ int agxw_g17_render_target_layout(uint32_t width, uint32_t height, uint16_t laye
         !checked_align(t, AGXW_G17_TARGET_PAGE_BYTES, &target_bytes))
         return AGXW_G17_RENDER_TARGET_REFUSED;
     if (!checked_mul(8, per_mtile, &t) || !checked_mul(t, utiles, &t) ||
-        !checked_mul(t, 16, &t) || !checked_mul(t, layers, &t) || !checked_mul(t, clusters, &t) ||
-        !checked_align(t, AGXW_G17_TARGET_PAGE_BYTES, &tpc_bytes))
+        !checked_mul(t, 16, &t) || !checked_mul(t, layers, &t) ||
+        !checked_mul(t, clusters, &tpc_geometry_bytes) ||
+        !checked_align(tpc_geometry_bytes, AGXW_G17_TARGET_PAGE_BYTES, &tpc_bytes))
         return AGXW_G17_RENDER_TARGET_REFUSED;
     layout->tilemap_bytes = tilemap_bytes;
     layout->layermeta_offset = layermeta_offset;
@@ -1290,6 +1365,7 @@ int agxw_g17_render_target_layout(uint32_t width, uint32_t height, uint16_t laye
     layout->heapmeta_bytes = heapmeta_bytes;
     layout->target_bytes = target_bytes;
     layout->tpc_bytes = tpc_bytes;
+    layout->tpc_geometry_bytes = tpc_geometry_bytes;
     return AGXW_G17_RENDER_OK;
 }
 
@@ -1306,7 +1382,8 @@ static uint32_t half_float_bits(uint32_t value)
 void agxw_g17_context_store_offsets(uint32_t clusters, uint32_t *aux_off,
                                     uint32_t *stream_off, uint32_t *extent)
 {
-    const uint32_t n = clusters == 0u ? 1u : clusters;
+    /* A single-cluster GPU keeps the two-cluster store. */
+    const uint32_t n = clusters < 2u ? 2u : clusters;
     const uint32_t aux = (0x20u + 0x40u * n + 63u) & ~63u;
     const uint32_t stream = aux + ((0x2e0u * (n + 1u) + 63u) & ~63u);
     const uint32_t ext = stream + 0x680u * n + 0x800u;
@@ -1318,23 +1395,29 @@ void agxw_g17_context_store_offsets(uint32_t clusters, uint32_t *aux_off,
         *extent = ext;
 }
 
-int agxw_g17_initialize_deflake(uint8_t *page, size_t page_len, uint32_t width, uint32_t height)
+int agxw_g17_initialize_deflake(uint8_t *page, size_t page_len, uint32_t clusters, uint32_t width,
+                                uint32_t height)
 {
-    uint32_t x, y;
+    uint32_t x, y, stream, extent;
+    agxw_g17_context_store_offsets(clusters, NULL, &stream, &extent);
     if (page_len < AGXW_G17_TARGET_PAGE_BYTES ||
         (page_len & (AGXW_G17_TARGET_PAGE_BYTES - 1u)) != 0u ||
-        width < 1 || width > 16384 || height < 1 || height > 16384)
+        extent > page_len || width < 1 || width > 16384 || height < 1 || height > 16384)
         return AGXW_G17_RENDER_TARGET_REFUSED;
     memset(page, 0, page_len);
+    /* With more than four clusters the hardware writes the whole stream. */
+    if (clusters > 4u)
+        return AGXW_G17_RENDER_OK;
+    page += stream + 0x40u;
     x = half_float_bits(width);
     y = half_float_bits(height);
-    put_u32(page, 0x9c0, 0x3000);
-    put_u32(page, 0x9c4, UINT32_C(0x80000000) | ((width + 31) / 32 - 1));
-    put_u32(page, 0x9c8, (height + 31) / 32 - 1);
-    put_u32(page, 0x9d0, x);
-    put_u32(page, 0x9d4, x);
-    put_u32(page, 0x9d8, y);
-    put_u32(page, 0x9dc, y | UINT32_C(0x80000000));
-    put_u32(page, 0x9e4, UINT32_C(0x3f800000));
+    put_u32(page, 0x00, 0x3000);
+    put_u32(page, 0x04, UINT32_C(0x80000000) | ((width + 31) / 32 - 1));
+    put_u32(page, 0x08, (height + 31) / 32 - 1);
+    put_u32(page, 0x10, x);
+    put_u32(page, 0x14, x);
+    put_u32(page, 0x18, y);
+    put_u32(page, 0x1c, y | UINT32_C(0x80000000));
+    put_u32(page, 0x24, UINT32_C(0x3f800000));
     return AGXW_G17_RENDER_OK;
 }
