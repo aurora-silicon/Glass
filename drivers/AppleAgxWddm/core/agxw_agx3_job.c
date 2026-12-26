@@ -1901,6 +1901,20 @@ static int encode_descriptors_slot(struct agxw_g17_job *j, uint32_t slot, uint8_
     }
     put8(fragment, 0x21cc, 0);
     put8(fragment, 0x222d, 0);
+    if (agxw_g17_profile_is_common26(j->boot->profile))
+    {
+        /* The 27.x firmware names the context in both commands by one token,
+         * the context slot above its reuse generation, and reads the last two
+         * fragment flags seven bytes further on. */
+        const uint64_t token =
+            ((uint64_t)j->context << 58) | (uint64_t)j->parameters.context_generation;
+        put64(ta, 0x94d, token);
+        put64(fragment, 0x21e7, token);
+        put8(fragment, 0x2208, 0);
+        put8(fragment, 0x220c, 0);
+        put32(fragment, 0x220f, 1u);
+        put8(fragment, 0x2213, 1u);
+    }
     return 0;
 }
 
