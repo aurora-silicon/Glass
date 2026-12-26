@@ -730,6 +730,10 @@ static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
     Output->struct_size = sizeof(*Output);
     Output->flags = AGXW_UNIFIED_RUNTIME_BRIDGE_REQUIRED;
     Output->identity = Adapter->Identity;
+    if (AgxwSkipDirectFlush(Adapter))
+        Output->identity.features |= AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT;
+    else
+        Output->identity.features &= ~AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT;
     return STATUS_SUCCESS;
 }
 
@@ -4259,8 +4263,17 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
     if (Query->OutputDataSize < sizeof(struct agxw_adapter_identity)) {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    RtlCopyMemory(Query->pOutputData, &Adapter->Identity,
-                  sizeof(struct agxw_adapter_identity));
+    {
+        struct agxw_adapter_identity identity = Adapter->Identity;
+
+        if (identity.gpu_generation != 0u) {
+            if (AgxwSkipDirectFlush(Adapter))
+                identity.features |= AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT;
+            else
+                identity.features &= ~AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT;
+        }
+        RtlCopyMemory(Query->pOutputData, &identity, sizeof(identity));
+    }
     return STATUS_SUCCESS;
 }
 

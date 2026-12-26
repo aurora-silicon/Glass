@@ -7097,6 +7097,8 @@ BOOLEAN AgxwResolveGpuReadbackCpuSpanLocked(
 PAGXW_PAGE_TABLE_SHADOW AgxwFindPageTableShadowByHardwareCpuLocked(
     _In_ PAGXW_ADAPTER Adapter,
     uint64_t HardwareCpu);
+BOOLEAN AgxwPageTableShadowLiveValid(
+    PAGXW_PAGE_TABLE_SHADOW Shadow);
 NTSTATUS AgxwFlushDirectWbCleanBatchLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_reads_(Count) const uint64_t *PhysicalPages,

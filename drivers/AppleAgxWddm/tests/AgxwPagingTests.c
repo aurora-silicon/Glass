@@ -1828,6 +1828,85 @@ static void test_direct_wb_range_cache_write_exclusion(void)
           "write lookup does not hit read-only cached range");
 }
 
+static void test_direct_wb_collect_valid_pas(void)
+{
+    struct agxw_direct_wb_marks marks;
+    uint64_t ptes[AGXW_DIRECT_WB_MARK_ENTRIES];
+    uint64_t out[4];
+    uint64_t collected[8];
+    uint32_t collected_count = 0u;
+    uint32_t cursor = 0u;
+    uint32_t n;
+    const uint64_t valid_mask = UINT64_C(1);
+    const uint64_t pa_mask = UINT64_C(0x0000ffffffffc000);
+    const uint64_t max_pa = UINT64_C(0x0000ffffffffc000) - UINT64_C(0x4000);
+
+    agxw_direct_wb_marks_reset(&marks);
+    memset(ptes, 0, sizeof(ptes));
+
+    /* Empty marks fast-skip directly to end of table. */
+    n = agxw_direct_wb_collect_valid_pas(
+        &marks, ptes, valid_mask, pa_mask, max_pa, &cursor, out, 4u);
+    check(n == 0u && cursor == AGXW_DIRECT_WB_MARK_ENTRIES,
+          "empty direct-wb marks fast-skip to table end");
+
+    /* Valid marked PTEs across multiple 64-bit words, plus invalid/revoked,
+     * zero-PA, out-of-range-PA, and unmarked valid PTEs. */
+    ptes[0] = UINT64_C(0x100004000) | valid_mask;
+    agxw_direct_wb_mark_set(&marks, 0u);
+
+    /* Unmarked valid PTE must be ignored. */
+    ptes[5] = UINT64_C(0x100008000) | valid_mask;
+
+    /* Revoked/invalid PTE with stale WB mark must be skipped. */
+    ptes[63] = UINT64_C(0x10000c000);
+    agxw_direct_wb_mark_set(&marks, 63u);
+
+    /* Zero PA and out-of-range PA must be skipped. */
+    ptes[64] = valid_mask;
+    agxw_direct_wb_mark_set(&marks, 64u);
+    ptes[65] = UINT64_C(0x0000ffffffffc000) | valid_mask;
+    agxw_direct_wb_mark_set(&marks, 65u);
+
+    /* Valid marked PTEs across word boundaries and at the last slot (2047). */
+    ptes[66] = UINT64_C(0x100010000) | valid_mask | UINT64_C(0x700);
+    agxw_direct_wb_mark_set(&marks, 66u);
+    ptes[1024] = UINT64_C(0x200020000) | valid_mask;
+    agxw_direct_wb_mark_set(&marks, 1024u);
+    ptes[2047] = UINT64_C(0x300030000) | valid_mask;
+    agxw_direct_wb_mark_set(&marks, 2047u);
+
+    /* Batched resumption with out_cap == 2 must return exact valid PAs in order. */
+    cursor = 0u;
+    while (cursor < AGXW_DIRECT_WB_MARK_ENTRIES) {
+        n = agxw_direct_wb_collect_valid_pas(
+            &marks, ptes, valid_mask, pa_mask, max_pa, &cursor, out, 2u);
+        for (uint32_t i = 0u; i < n; i++) {
+            check(collected_count < 8u, "collected PA buffer bounded");
+            collected[collected_count++] = out[i];
+        }
+    }
+    check(collected_count == 4u, "collects exactly 4 valid marked direct-WB PAs");
+    check(collected[0] == UINT64_C(0x100004000), "PA[0] matches slot 0");
+    check(collected[1] == UINT64_C(0x100010000), "PA[1] masks attrs at slot 66");
+    check(collected[2] == UINT64_C(0x200020000), "PA[2] matches slot 1024");
+    check(collected[3] == UINT64_C(0x300030000), "PA[3] matches slot 2047");
+
+    /* Single-entry fallback (out_cap == 1) yields identical sequence. */
+    cursor = 0u;
+    collected_count = 0u;
+    while (cursor < AGXW_DIRECT_WB_MARK_ENTRIES) {
+        uint64_t pa = 0u;
+        if (agxw_direct_wb_collect_valid_pas(
+                &marks, ptes, valid_mask, pa_mask, max_pa, &cursor, &pa, 1u) != 0u) {
+            check(collected_count < 8u, "single-entry PA buffer bounded");
+            check(pa == collected[collected_count], "single-entry PA matches batched PA");
+            collected_count++;
+        }
+    }
+    check(collected_count == 4u, "single-entry resumption collects all 4 PAs");
+}
+
 int main(void)
 {
     test_entry_counts();
@@ -1851,6 +1930,7 @@ int main(void)
     test_aperture_unmap_bookkeeping();
     test_direct_wb_marks_overlapping_copy();
     test_direct_wb_range_cache_write_exclusion();
+    test_direct_wb_collect_valid_pas();
 
     printf("agxw-paging: OK (%d checks)\n", g_checks);
     return 0;

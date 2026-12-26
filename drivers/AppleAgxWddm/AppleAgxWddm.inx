@@ -3482,7 +3482,12 @@ Provider    = %ProviderString%
 ; clean-only dc cvac on the hot CPU->GPU shadow copy-in path.
 ; 0.1.988.0: Modern Standby SoC sleep gate participation (GpuSocSleep) and
 ; in-place T8142 GPU reset/render recovery across S2R.
-DriverVer   = 12/26/2026,0.1.988.0
+; 0.1.989.0: advertise AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT (derived from
+; AgxwSkipDirectFlush) and AGXW_IDENTITY_FEAT_KMD_WB_OVERFLOW_CLEAN, and
+; batch-clean L3 direct-WB leaves via EL1 DC CVAC on WB/explicit v6 submit
+; read_ranges overflow for non-coherent GPUs while skipping in O(1) on hardware
+; IO-coherent GPUs.
+DriverVer   = 12/26/2026,0.1.989.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

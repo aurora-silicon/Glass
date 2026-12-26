@@ -978,6 +978,11 @@ static int32_t AgxwMeasureGpuParams(PAGXW_ADAPTER Adapter)
         Adapter->Identity.submit_private_max_version =
             AGXW_SUBMIT_PRIVATE_VERSION_V6;
     }
+    if (AgxwSkipDirectFlush(Adapter)) {
+        Adapter->Identity.features |= AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT;
+    } else {
+        Adapter->Identity.features &= ~AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT;
+    }
     /* AcquireBackingPool runs before PMGR power, so it admits either boot
      * identity. Once the fuses are readable, close that gap. */
     if (Adapter->BackingPoolReady &&

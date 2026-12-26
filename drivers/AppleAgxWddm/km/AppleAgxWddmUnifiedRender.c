@@ -10273,6 +10273,28 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
             }
             }
         }
+        else if (!AgxwSkipDirectFlush(Adapter) &&
+                 InterlockedCompareExchange(&Adapter->PagingGroupsDirectWb, 0, 0) != 0 &&
+                 Private != NULL &&
+                 PrivateBytes >= sizeof(struct agxw_submit_private) &&
+                 Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6)
+        {
+            /* Even when a VM has zero non-primary shadow slabs, a non-coherent
+             * GPU with direct-WB leaves must still batch-clean those leaves via
+             * EL1 DC CVAC when UMD overflows v6 read_ranges and requests a WB
+             * or explicit-sync sweep. Hardware IO-coherent GPUs skip in O(1). */
+            uint32_t syncFlags = Private->flags & AGXW_SUBMIT_V6_SYNC_FLAGS_MASK;
+            if ((syncFlags & (AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS |
+                              AGXW_SUBMIT_SYNC_WB_SHADOWS |
+                              AGXW_SUBMIT_SYNC_EXPLICIT_ONLY)) != 0u)
+            {
+                (VOID)InterlockedIncrement64(&Adapter->ShadowCopyInSyncExplicitHits);
+                status = AgxwSyncAllCpuAuthShadowsForGpuLocked(
+                    Adapter, VmId, syncFlags);
+                if (!NT_SUCCESS(status))
+                    return status;
+            }
+        }
 
         /* Validate all commands against THIS VM synchronously before handoff,
          * primary acquisition, publication or queuing so refusals return atomically. */

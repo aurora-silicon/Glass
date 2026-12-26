@@ -120,8 +120,11 @@ extern "C" {
 
 /* High-bit KMD capability & UMD admission policy flags mirrored in
  * agxw_adapter_identity.features so UMD/Mesa can negotiate EL1 direct-WB cache
- * cleaning and sandboxed AppContainer/UWP/WinUI3 processes (which cannot open
- * HKLM service or display-class keys) read KMD policy over QueryAdapterInfo. */
+ * cleaning (including overflow sweeps and hardware IO-coherency) and sandboxed
+ * AppContainer/UWP/WinUI3 processes (which cannot open HKLM service or
+ * display-class keys) read KMD policy over QueryAdapterInfo. */
+#define AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT   (UINT64_C(1) << 55)
+#define AGXW_IDENTITY_FEAT_KMD_WB_OVERFLOW_CLEAN (UINT64_C(1) << 56)
 #define AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC (UINT64_C(1) << 57)
 #define AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN (UINT64_C(1) << 58)
 #define AGXW_IDENTITY_FEAT_D3D11_TEST    (UINT64_C(1) << 59)
