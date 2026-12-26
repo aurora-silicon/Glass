@@ -3307,7 +3307,8 @@ int asi_direct_owner_panel_power(struct asi_direct_owner *o,
         g->sleep.hold_last_nits = 0;
         g->sleep.hold_mnits_reports = g->sleep.hold_min_millinits = 0;
         s->window = &o->off_window;
-        if (s->ops.s2r_power_down != NULL && s->ops.s2r_power_up != NULL) {
+        if (s->ops.s2r_power_down != NULL && s->ops.s2r_power_up != NULL &&
+            asi_dcp_h17g_client_s2r_capable(&s->client)) {
             status = asi_direct_session_s2r_suspend(s);
             if (status != ASI_DIRECT_SESSION_OK) {
                 s->window = &o->on_window;

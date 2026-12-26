@@ -5894,6 +5894,8 @@ static void run_scaled_external_scanout(void)
 static void run_s2r_firmware_gate(void)
 {
     static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 0};
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
     struct asi_dcp_h17g_client idle;
     unsigned words;
 
@@ -5916,6 +5918,28 @@ static void run_s2r_firmware_gate(void)
     /* Nothing to resume: the panel-on path finds RUNNING. */
     CHECK(asi_direct_session_s2r_resume(&session) == ASI_DIRECT_SESSION_OK);
     CHECK(sim.word_count == words && s2r_ups == 0u);
+
+    /* Internal owner panel-off on non-S2R-capable firmware (27.3) must fall
+     * back to a blank swap even when S2R callbacks are registered, rather than
+     * skipping both S2R and blank and leaving the panel lit. Keep proto_v27_2
+     * clear so the 26.x simulator's D590 swap-complete layout matches. */
+    session.client.proto_v27_2 = 0;
+    CHECK(!asi_dcp_h17g_client_s2r_capable(&session.client));
+    memset(&gate, 0, sizeof(gate));
+    gate.arm = ASI_DIRECT_GATE_ARM_G;
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) ==
+          ASI_DIRECT_SESSION_OK);
+    CHECK(owner.panel_on);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 0) ==
+          ASI_DIRECT_SESSION_OK);
+    CHECK(!owner.panel_on && owner.blanks == 1u && sim.swaps_started == 1u &&
+          sim.blank_checked && gate.sleep.blank.completed &&
+          s2r_downs == 0u && session.s2r_state == ASI_DIRECT_S2R_RUNNING);
+    CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 1) ==
+          ASI_DIRECT_SESSION_OK);
+    CHECK(owner.panel_on && owner.restores == 1u && sim.swaps_started == 2u &&
+          sim.restore_checked && gate.sleep.restore.completed &&
+          s2r_ups == 0u);
 
     session.client.proto_v27_3 = 0;
     CHECK(asi_dcp_h17g_client_s2r_capable(&session.client));
