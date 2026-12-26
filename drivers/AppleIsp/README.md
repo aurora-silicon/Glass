@@ -12,6 +12,7 @@ DirectShow clients.
 | ARM64 AVStream binary | Built and linked against `ks.sys` (`build-macos.sh`). |
 | Shared runtime (`AppleIspDirect`) & backend vtable | Implemented and host-tested (`tests/run-host-tests.sh`). |
 | **J813 (`T8142` ISP17a + IMX958)** | **Hardware-verified** — streams FaceTime HD NV12 frames to Windows Media Foundation & Camera app (`isp_2224_01XX.dat`). |
+| Desk View camera (`T8142`) | Second camera, "Apple Desk View Camera", 1920x1440: the lower window of the full sensor picture, as on Linux. One of the two cameras can run at a time. Test: `isp-capture.exe --desk-view`. Not run on hardware yet. |
 | **J516c (`T6031` ISP15 + IMX558, `AURA6037`)** | **Active bring-up** — driver loads (`State=Running`), consumes `isp_1921_01XX.dat`, full capture streaming validation ongoing. |
 | **J414s (`T6020` / `NTAS0090`)** | Topology checked against ADT fixture; hardware capture unverified. |
 

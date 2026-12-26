@@ -18,6 +18,12 @@
  *          per-frame Y-plane luma stats + FPS, writes the last frame to disk.
  *       3. Stops cleanly and runs a 2nd start/stop cycle (5 frames) to verify
  *          repeated streaming stability, then re-reads driver telemetry.
+ *
+ *   isp-capture.exe --desk-view [DIR]
+ *       Main camera, Desk View camera (1920x1440), main camera again, and the
+ *       Desk View camera while the main one runs: it must be refused and the
+ *       main one must go on.  The last frame of both is saved in DIR
+ *       (C:\Temp) as raw NV12.
  */
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
@@ -403,8 +409,15 @@ typedef HRESULT (WINAPI *PFN_MFCreateAttributes)(IMFAttributes **, UINT32);
 typedef HRESULT (WINAPI *PFN_MFEnumDeviceSources)(IMFAttributes *, IMFActivate ***, UINT32 *);
 typedef HRESULT (WINAPI *PFN_MFCreateSourceReaderFromMediaSource)(IMFMediaSource *, IMFAttributes *, IMFSourceReader **);
 
-static int run_mf_capture(uint32_t numFrames, const char *savePath, uint32_t wantW, uint32_t wantH)
+/*
+ * Reads numFrames from the camera whose name contains `camera`.  With `rival`,
+ * the other camera is tried after half of them, and must not deliver a frame.
+ */
+static int run_mf_capture(const WCHAR *camera, uint32_t numFrames, const char *savePath,
+                          uint32_t wantW, uint32_t wantH, const WCHAR *rival)
 {
+    int rivalRan = 0;
+
     HMODULE hOle = LoadLibraryA("ole32.dll");
     HMODULE hMfPlat = LoadLibraryA("mfplat.dll");
     HMODULE hMf = LoadLibraryA("mf.dll");
@@ -454,20 +467,22 @@ static int run_mf_capture(uint32_t numFrames, const char *savePath, uint32_t wan
     }
 
     out_str("MF_CAMERAS: count="); out_u64(count); out_str("\r\n");
-    UINT32 pick = 0u;
+    UINT32 pick = count;
     for (UINT32 i = 0; i < count; ++i) {
         WCHAR *name = NULL;
         UINT32 cch = 0;
         if (SUCCEEDED(IMFActivate_GetAllocatedString(devs[i], &kMF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name, &cch))) {
             out_str("  ["); out_u64(i); out_str("] "); out_wstr(name); out_str("\r\n");
-            if (wstr_contains(name, L"Apple FaceTime"))
+            if (wstr_contains(name, camera))
                 pick = i;
             pCoFree(name);
         }
     }
 
     IMFMediaSource *src = NULL;
-    hr = IMFActivate_ActivateObject(devs[pick], &kIID_IMFMediaSource, (void **)&src);
+    hr = pick < count
+             ? IMFActivate_ActivateObject(devs[pick], &kIID_IMFMediaSource, (void **)&src)
+             : HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
     for (UINT32 i = 0; i < count; ++i) IMFActivate_Release(devs[i]);
     pCoFree(devs);
     if (FAILED(hr) || !src) {
@@ -521,6 +536,12 @@ static int run_mf_capture(uint32_t numFrames, const char *savePath, uint32_t wan
     QueryPerformanceCounter(&tStart);
 
     for (uint32_t attempt = 0; attempt < numFrames + 60u && got < numFrames; ++attempt) {
+        if (rival && got == numFrames / 2u) {
+            out_str("  --- the other camera, which must be refused ---\r\n");
+            rivalRan = run_mf_capture(rival, 1u, NULL, 1920u, 1440u, NULL) == 0;
+            out_str(rivalRan ? "ERR: both cameras delivered\r\n" : "  --- refused ---\r\n");
+            rival = NULL;
+        }
         DWORD streamIdx = 0, flags = 0;
         LONGLONG ts = 0;
         IMFSample *sample = NULL;
@@ -604,7 +625,34 @@ static int run_mf_capture(uint32_t numFrames, const char *savePath, uint32_t wan
     pMfShutdown();
     pCoUninit();
 
-    return (got == numFrames && nonBlank > 0u) ? 0 : 10;
+    return (got == numFrames && nonBlank > 0u && !rivalRan) ? 0 : 10;
+}
+
+static int run_desk_view(const char *dir)
+{
+    static const WCHAR kMain[] = L"Apple FaceTime", kDesk[] = L"Apple Desk View";
+    char mainFile[300], deskFile[300];
+    int n = 0, i, rc;
+
+    for (; dir[n] && n < 259; ++n) mainFile[n] = deskFile[n] = dir[n];
+    for (i = 0; (mainFile[n + i] = "\\main-1280x720.nv12"[i]) != 0; ++i) { }
+    for (i = 0; (deskFile[n + i] = "\\desk-1920x1440.nv12"[i]) != 0; ++i) { }
+
+    out_str("=== DESK VIEW 1/5: main camera ===\r\n");
+    rc = run_mf_capture(kMain, 30u, mainFile, 1280u, 720u, NULL);
+    if (rc != 0) return 1;
+    out_str("=== DESK VIEW 2/5: Desk View camera ===\r\n");
+    rc = run_mf_capture(kDesk, 30u, deskFile, 1920u, 1440u, NULL);
+    if (rc != 0) return 2;
+    out_str("=== DESK VIEW 3/5: main camera again ===\r\n");
+    rc = run_mf_capture(kMain, 30u, NULL, 1280u, 720u, NULL);
+    if (rc != 0) return 3;
+    out_str("=== DESK VIEW 4/5: Desk View while the main camera runs ===\r\n");
+    rc = run_mf_capture(kMain, 30u, NULL, 1280u, 720u, kDesk);
+    if (rc != 0) return 4;
+    out_str("=== DESK VIEW 5/5: Desk View camera again ===\r\n");
+    rc = run_mf_capture(kDesk, 15u, NULL, 1920u, 1440u, NULL);
+    return rc != 0 ? 5 : 0;
 }
 
 /* ----------------------------------------------------- Entry Point */
@@ -618,7 +666,7 @@ static int streq(const char *a, const char *b)
 void mainCRTStartup(void)
 {
     const char *cmd = GetCommandLineA();
-    /* Parse simple args: [--install-root <path>] | [--telemetry-only] */
+    /* Parse simple args: [--install-root <path>] | [--telemetry-only] | [--desk-view [dir]] */
     char arg1[260], arg2[260];
     arg1[0] = 0; arg2[0] = 0;
 
@@ -656,8 +704,15 @@ void mainCRTStartup(void)
     if (streq(arg1, "--telemetry-only"))
         ExitProcess(0);
 
+    if (streq(arg1, "--desk-view")) {
+        int bad = run_desk_view(arg2[0] ? arg2 : "C:\\Temp");
+        query_isp_telemetry(1);
+        out_str(bad ? "FAIL: Desk View\r\n" : "PASS: Desk View and main camera\r\n");
+        ExitProcess((UINT)bad);
+    }
+
     out_str("=== STEP 2: Media Foundation Capture (1280x720 NV12, 30 frames) ===\r\n");
-    int rc = run_mf_capture(30u, "C:\\Temp\\j813_camera_1280x720.nv12", 1280u, 720u);
+    int rc = run_mf_capture(L"Apple FaceTime", 30u, "C:\\Temp\\j813_camera_1280x720.nv12", 1280u, 720u, NULL);
     if (rc != 0) {
         out_str("=== POST-FAIL TELEMETRY ===\r\n");
         query_isp_telemetry(1);
@@ -665,7 +720,7 @@ void mainCRTStartup(void)
     }
 
     out_str("=== STEP 3: 2nd Start/Stop Cycle (1280x720 NV12, 5 frames) ===\r\n");
-    rc = run_mf_capture(5u, NULL, 1280u, 720u);
+    rc = run_mf_capture(L"Apple FaceTime", 5u, NULL, 1280u, 720u, NULL);
     if (rc != 0) {
         query_isp_telemetry(1);
         ExitProcess((UINT)(30 + rc));

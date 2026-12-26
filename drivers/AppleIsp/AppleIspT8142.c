@@ -44,6 +44,7 @@ static VOID AppleIspT8142Teardown(_Inout_ PNTASI_ISP_DEVICE Device);
 #define NTASI_ISP_T8142_SENSOR_IMX958     0x958u
 #define NTASI_ISP_T8142_CONFIG_INDEX      8u
 #define NTASI_ISP_T8142_MLVNR_CONFIG_INDEX 7u
+#define NTASI_ISP_T8142_DESK_CONFIG_INDEX 6u
 #define NTASI_ISP_T8142_BASE_INPUT_W      1520u
 #define NTASI_ISP_T8142_BASE_INPUT_H      1440u
 #define T8142_PEER_DOORBELL_PA            0x4a1668000ULL
@@ -239,6 +240,7 @@ static const T8142_MMIO_WIN g_T8142FwMmio[] = {
 /* H17 CISP opcodes */
 #define H17_CMD_SET_DSID_MULTI_BC  0x3206u
 #define H17_CMD_LOCAL_RAW_ENABLE   0x0125u
+#define H17_CMD_DESKVIEW_MODE_SET  0x0a50u
 #define H17_CMD_MASTER_SLAVE_SYNC  0x0138u
 #define H17_CMD_AE_FLICKER_FREQ    0x8212u
 #define H17_CMD_TNR_BAND0_MOD      0xc11cu
@@ -1045,6 +1047,8 @@ static NTSTATUS AppleIspT8142Bring(_Inout_ PNTASI_ISP_DEVICE Device)
 {
     NTSTATUS st;
 
+    Device->Direct.DeskViewUsed = FALSE;
+
     st = AppleIspDirectLoadAdtAndSnapshot(Device);
     if (!NT_SUCCESS(st))
         goto fail;
@@ -1101,6 +1105,8 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
      * pool or hit CImageFlowH17.cpp hithOutputBuffer != 0.
      */
     if (Device->Direct.NeedColdRestart ||
+        /* Desk View mode stays set until the firmware starts again. */
+        (Device->Direct.DeskViewUsed && !Device->DeskView) ||
         Device->SharedSurfaceCount > 180u ||
         Device->Telemetry.CommandTimeouts > 0u) {
         st = AppleIspDirectColdRestart(Device);
@@ -1122,15 +1128,22 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
     /* Select IMX958 config 8 (1520x1440) or config 7 (MLVNR 3040x2880) crop. */
     ULONG cropX, cropY, cropW, cropH;
     ULONG cfgIndex = NTASI_ISP_T8142_CONFIG_INDEX;
-    BOOLEAN useMlvnr = AppleIspAneMlvnrUsable(Device);
-    if ((ULONGLONG)mode->output_width * 9ULL == (ULONGLONG)mode->output_height * 16ULL) {
+    BOOLEAN useMlvnr = !Device->DeskView && AppleIspAneMlvnrUsable(Device);
+    if (Device->DeskView) {
+        /* The lower 4:3 window of config 6 (3040x2880, two exposures). */
+        if (Device->Telemetry.SensorVersion != NTASI_ISP_T8142_SENSOR_IMX958 ||
+            Device->Telemetry.PresetCount <= NTASI_ISP_T8142_DESK_CONFIG_INDEX)
+            return STATUS_NOT_SUPPORTED;
+        cfgIndex = NTASI_ISP_T8142_DESK_CONFIG_INDEX;
+        cropX = 240u; cropY = 960u; cropW = 2560u; cropH = 1920u;
+    } else if ((ULONGLONG)mode->output_width * 9ULL == (ULONGLONG)mode->output_height * 16ULL) {
         /* 16:9 (1280x720, 1920x1080) -> preset0 / preset3 */
         cropX = 0u;  cropY = 292u; cropW = 1520u; cropH = 856u;
     } else {
         /* 4:3 (1920x1440, 1280x960, 640x480) -> preset1 */
         cropX = 40u; cropY = 180u; cropW = 1440u; cropH = 1080u;
     }
-    {
+    if (!Device->DeskView) {
         uint32_t fx = cropX, fy = cropY, fw = cropW, fh = cropH;
         if (ntasi_isp_crop_fit_circle(NTASI_ISP_T8142_BASE_INPUT_W,
                                       NTASI_ISP_T8142_BASE_INPUT_H,
@@ -1219,7 +1232,7 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
     if (!NT_SUCCESS(st))
         return st;
 
-    /* 6. CAMERA_CONFIG_SELECT (config 7 with MLVNR, config 8 without) */
+    /* 6. CAMERA_CONFIG_SELECT (config 7 with MLVNR, 8 without, 6 for Desk View) */
     RtlZeroMemory(blk, 0x10u);
     AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(NTASI_ISP_CMD_CH_CAMERA_CONFIG_SELECT));
     AppleIspPut32(blk + 0x08u, 0u);
@@ -1427,6 +1440,19 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
         (VOID)AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
     }
 
+    /* 15. Desk View mode.  This ISP has no tile GDC, so there is nothing else to
+     * set up for it; without the mode the stream is the plain window. */
+    if (Device->DeskView) {
+        Device->Direct.DeskViewUsed = TRUE;
+        RtlZeroMemory(blk, 0x10u);
+        AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(H17_CMD_DESKVIEW_MODE_SET));
+        AppleIspPut32(blk + 0x08u, 0u);
+        AppleIspPut32(blk + 0x0cu, 1u);
+        st = AppleIspDirectCommandSend(Device, 0x10u, 0u);
+        if (!NT_SUCCESS(st))
+            NTASI_ISP_ERR("T8142 Desk View mode refused 0x%08lx (continuing)", st);
+    }
+
     Device->ActiveModeIndex = ModeIndex;
     AppleIspAdvancePhase(Device, NtasiIspPhaseCaptureConfigured);
     return STATUS_SUCCESS;
@@ -1551,6 +1577,7 @@ const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT8142 = {
     .CapMetaStride           = NTASI_ISP_T8142_CAPMETA_STRIDE,
     .HasCapMeta              = TRUE,
     .DeferFramesUntilStart   = TRUE,
+    .HasDeskView             = TRUE,
     .FwIdleMs                = 5000u,
     .PeerDoorbell            = T8142_PEER_DOORBELL_PA,
     .PeerDoorbellValue       = T8142_PEER_DOORBELL_VAL,

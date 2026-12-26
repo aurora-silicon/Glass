@@ -132,6 +132,7 @@ typedef struct _APPLE_ISP_DIRECT_STATE {
     ULONG LastCispOpcode;
     ULONG LastCispStep;
     BOOLEAN NeedColdRestart;
+    BOOLEAN DeskViewUsed;   /* this firmware run was put into Desk View mode */
     volatile LONG BgRestartPending;
 
     /*
@@ -220,6 +221,7 @@ typedef struct _NTASI_ISP_DIRECT_BACKEND {
 
     BOOLEAN HasCapMeta;
     BOOLEAN DeferFramesUntilStart;
+    BOOLEAN HasDeskView;    /* publish the Desk View camera */
 
     /*
      * Power the firmware and every ISP domain off after this long without a

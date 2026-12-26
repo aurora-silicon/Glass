@@ -29,7 +29,7 @@ Signature = "$WINDOWS NT$"
 Class = Camera
 ClassGuid = {ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
 Provider = %ProviderName%
-DriverVer = 12/26/2026,0.3.33.0
+DriverVer = 12/26/2026,0.3.34.0
 CatalogFile = AppleIsp.cat
 PnpLockdown = 1
 
@@ -68,12 +68,23 @@ AppleIsp.sys
 AddInterface = %KSCATEGORY_CAPTURE%,      %Reference%, AppleIsp.Interface
 AddInterface = %KSCATEGORY_VIDEO%,        %Reference%, AppleIsp.Interface
 AddInterface = %KSCATEGORY_VIDEO_CAMERA%, %Reference%, AppleIsp.Interface
+; Stays invisible unless the driver finds an ISP with Desk View.
+AddInterface = %KSCATEGORY_CAPTURE%,      %DeskViewReference%, AppleIsp.DeskView.Interface
+AddInterface = %KSCATEGORY_VIDEO%,        %DeskViewReference%, AppleIsp.DeskView.Interface
+AddInterface = %KSCATEGORY_VIDEO_CAMERA%, %DeskViewReference%, AppleIsp.DeskView.Interface
 
 [AppleIsp.Interface]
 AddReg = AppleIsp.Interface.AddReg
 
 [AppleIsp.Interface.AddReg]
 HKR,, FriendlyName, , %AppleIsp.PinDesc%
+HKR,, CLSID, , %ProxyVCap.CLSID%
+
+[AppleIsp.DeskView.Interface]
+AddReg = AppleIsp.DeskView.Interface.AddReg
+
+[AppleIsp.DeskView.Interface.AddReg]
+HKR,, FriendlyName, , %AppleIsp.DeskViewDesc%
 HKR,, CLSID, , %ProxyVCap.CLSID%
 
 [AppleIsp_Install.NT.Services]
@@ -92,6 +103,7 @@ ProviderName = "Aurora Silicon"
 ManufacturerName = "Aurora Silicon"
 DiskName = "Aurora Silicon Apple ISP camera bring-up driver"
 Reference = ""
+DeskViewReference = "DeskView"
 ProxyVCap.CLSID = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
 KSCATEGORY_CAPTURE = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
 KSCATEGORY_VIDEO = "{6994AD05-93EF-11D0-A3CC-00A0C9223196}"
@@ -99,3 +111,4 @@ KSCATEGORY_VIDEO_CAMERA = "{E5323777-F976-4F5B-9B55-B94699C46E44}"
 AppleIsp.DeviceDesc = "Apple FaceTime Camera"
 AppleIsp.ServiceDesc = "Apple ISP camera driver"
 AppleIsp.PinDesc = "Apple FaceTime Camera"
+AppleIsp.DeskViewDesc = "Apple Desk View Camera"

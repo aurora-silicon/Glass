@@ -426,6 +426,7 @@ typedef struct _NTASI_ISP_DEVICE {
     ULONG ActiveModeIndex;
     BOOLEAN Streaming;
     BOOLEAN OutputRgb32;
+    BOOLEAN DeskView;     /* CapturePin is the Desk View camera's */
 
     /* ------------------------------------------------------- the frame loop */
 
