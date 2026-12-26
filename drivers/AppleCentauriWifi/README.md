@@ -136,7 +136,10 @@ Limits:
 - Once an access point has been heard that offers only SAE, a WPA2 one of the
   same name is refused until the driver starts again. Otherwise a copy of the
   network could collect a handshake to guess the password from. The driver
-  remembers the first 64 such names; this protection does not cover later ones.
+  remembers the first 64 such names it hears, and apart from them the last 16
+  it joined. If invented names filled the 64 first, a WPA3-only network that was
+  not joined yet is protected only while it is among the last 64 access points
+  heard.
 
 `AppleCentauriWifiCredentialV1` (10 DWORDs, after each such join): CWK1;
 questions asked; taken by the service; answers accepted; answers refused;

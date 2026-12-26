@@ -513,8 +513,24 @@ static BOOLEAN Rescan(const FW_AP *Aps, ULONG Count) {
     Send(WDI_TASK_SCAN, ScanM1(&size, ++Tid), &size);
     return OsPumpUntilIndication(WDI_INDICATION_SCAN_COMPLETE, from, 4000) && FwCountCommand(65551) > scans;
 }
-static void ScenarioWeakerCopyLater(void) {
+/* A scan that hears 44 access points no other call uses. */
+static BOOLEAN RescanCrowd(UCHAR Round, UCHAR Akms, USHORT Caps) {
     static FW_AP crowd[44];
+    for (UCHAR k = 0; k < RTL_NUMBER_OF(crowd); ++k) {
+        UCHAR bssid[6] = {2, 0, 0, 7, Round, k};
+        char name[] = "K-crowd-00";
+        name[8] = (char)('0' + Round);
+        name[9] = (char)('0' + k);
+        crowd[k] = KeyedAp(bssid, 11, name, Akms, Caps);
+    }
+    return Rescan(crowd, RTL_NUMBER_OF(crowd));
+}
+static void KeyedLeave(void) {
+    ULONG size = 0;
+    Send(WDI_TASK_DISCONNECT, DisconnectM1(&size, ++Tid), &size);
+    OsPump(3000); /* a scan soon after traffic is answered from the cache */
+}
+static void ScenarioWeakerCopyLater(void) {
     FW_AP real = KeyedAp(ApBssid, 36, ApSsid, FW_AP_SAE, 0xc0);
     FW_AP copy = KeyedAp(CopyBssid, 6, ApSsid, FW_AP_PSK, 0), twin = KeyedAp(ApBssid, 36, ApSsid, FW_AP_PSK, 0);
     for (ULONG i = 0; i < 2; ++i) {
@@ -525,16 +541,7 @@ static void ScenarioWeakerCopyLater(void) {
         FW_AP first[2] = {KeyedAp(OpenBssid, 1, "K-first", FW_AP_PSK, 0), real};
         if (!KeyedBoot(first, 2)) { Teardown(); continue; }
         BOOLEAN ok = TRUE;
-        for (UCHAR round = 0; !i && round < 3; ++round) {
-            for (UCHAR k = 0; k < RTL_NUMBER_OF(crowd); ++k) {
-                UCHAR bssid[6] = {2, 0, 0, 7, round, k};
-                char name[] = "K-crowd-00";
-                name[8] = (char)('0' + round);
-                name[9] = (char)('0' + k);
-                crowd[k] = KeyedAp(bssid, 11, name, FW_AP_PSK, 0);
-            }
-            ok = ok && Rescan(crowd, RTL_NUMBER_OF(crowd));
-        }
+        for (UCHAR round = 0; !i && round < 3; ++round) ok = ok && RescanCrowd(round, FW_AP_PSK, 0);
         ok = ok && Rescan(&fake, 1);
         ReplayCheck("infra", ok, "the later scans run in the firmware");
         GoodScript();
@@ -548,6 +555,49 @@ static void ScenarioWeakerCopyLater(void) {
                     "once the real one is back it is joined");
         Teardown();
     }
+}
+
+static void ScenarioWeakerCopyFlood(void) {
+    FW_AP real = KeyedAp(ApBssid, 36, ApSsid, FW_AP_SAE, 0xc0), copy = KeyedAp(CopyBssid, 6, ApSsid, FW_AP_PSK, 0);
+    FW_AP both[2] = {real, copy}, first = KeyedAp(OpenBssid, 1, "K-first", FW_AP_PSK, 0);
+    Scenario("88 invented WPA3-only names before the real network is heard");
+    if (!KeyedBoot(&first, 1)) { Teardown(); return; }
+    BOOLEAN ok = RescanCrowd(0, FW_AP_SAE, 0xc0) && RescanCrowd(1, FW_AP_SAE, 0xc0) && Rescan(both, 2);
+    ReplayCheck("infra", ok, "the later scans run in the firmware");
+    FW_CONNECT_SCRIPT refused = Script(0x187);
+    FwSetConnectScript(&refused);
+    ConnectRun c = KeyedConnect(KeyedSpec(copy));
+    ReplayCheck("K8", Failed(c) && JoinsTo(ApBssid) && !JoinsTo(CopyBssid), "the copy is not joined while the real one is in range");
+    OsPump(50);
+    GoodScript();
+    c = KeyedConnect(KeyedSpec(copy));
+    ReplayCheck("K8", Succeeded(c) && !JoinsTo(CopyBssid), "asked for the copy, the driver joins the WPA3 one");
+    KeyedLeave();
+    ok = TRUE;
+    for (UCHAR round = 2; round < 5; ++round) ok = ok && RescanCrowd(round, FW_AP_SAE, 0xc0);
+    ok = ok && Rescan(&copy, 1);
+    ReplayCheck("infra", ok, "the later scans run in the firmware");
+    GoodScript();
+    c = KeyedConnect(KeyedSpec(copy));
+    ReplayCheck("K8", Failed(c) && NoJoin(c) && NoResidue(), "a network joined once stays protected after another 132 invented names");
+    Teardown();
+
+    Scenario("a WPA2 access point of a joined WPA2/WPA3 network");
+    real = KeyedAp(ApBssid, 36, ApSsid, FW_AP_PSK | FW_AP_SAE, 0x80);
+    both[0] = first; /* the cache of beacons keeps its first entry longest */
+    both[1] = real;
+    if (!KeyedBoot(both, 2)) { Teardown(); return; }
+    GoodScript();
+    c = KeyedConnect(KeyedSpec(real));
+    KeyedLeave();
+    ok = Succeeded(c);
+    /* While the cache has the first access point, the driver prefers that one. */
+    for (UCHAR round = 0; round < 3; ++round) ok = ok && RescanCrowd(round, FW_AP_PSK, 0);
+    ok = ok && Rescan(&copy, 1);
+    GoodScript();
+    c = KeyedConnect(KeyedSpec(copy));
+    ReplayCheck("K8", ok && Succeeded(c) && JoinsTo(CopyBssid) == 1, "it is joined: the network itself offers WPA2");
+    Teardown();
 }
 
 /* ------------------------------------------------------------ K10 K11 */
@@ -811,6 +861,7 @@ static void KeyedScenarios(void) {
     ScenarioWrongPassword();
     ScenarioWeakerCopy();
     ScenarioWeakerCopyLater();
+    ScenarioWeakerCopyFlood();
     ScenarioHelperAbsent();
     ScenarioBadAnswers();
     ScenarioKeyedAborts();

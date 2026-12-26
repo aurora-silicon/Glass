@@ -131,12 +131,31 @@ static ULONG WifiPresentPsk(UCHAR *Frame, ULONG Size) {
     return Size;
 }
 
+static BOOLEAN WifiNameIn(const CEN_SCAN_SSID *Names, ULONG Count, const UCHAR *Ssid, UCHAR Length) {
+    ULONG i;
+    for (i = 0; i < Count; ++i)
+        if (Names[i].Length == Length && RtlCompareMemory(Names[i].Ssid, Ssid, Length) == Length) return TRUE;
+    return FALSE;
+}
+static VOID WifiNameSet(CEN_SCAN_SSID *Name, const CEN_WIFI_BSS *B) {
+    Name->Length = B->SsidLength; RtlCopyMemory(Name->Ssid, B->Ssid, B->SsidLength);
+}
+BOOLEAN WifiSaeOnlyBss(const CEN_WIFI_BSS *B) {
+    return !B->Wpa2Ccmp && (B->Flags & (CEN_BSS_AKM_SAE | CEN_BSS_AKM_PSK256)) == CEN_BSS_AKM_SAE;
+}
 BOOLEAN WifiSaeOnlyName(const WIFI_DEVICE *W, const UCHAR *Ssid, UCHAR Length) {
     ULONG i;
-    for (i = 0; i < W->SaeOnlyCount; ++i)
-        if (W->SaeOnly[i].Length == Length &&
-            RtlCompareMemory(W->SaeOnly[i].Ssid, Ssid, Length) == Length) return TRUE;
+    if (WifiNameIn(W->SaeJoined, min(W->SaeJoinedCount, CEN_SAE_JOINED_LIMIT), Ssid, Length) ||
+        WifiNameIn(W->SaeOnly, W->SaeOnlyCount, Ssid, Length)) return TRUE;
+    /* With SaeOnly full, at least as long as the last beacons are remembered. */
+    for (i = 0; i < W->KnownCount; ++i)
+        if (WifiSaeOnlyBss(&W->Known[i]) && W->Known[i].SsidLength == Length &&
+            RtlCompareMemory(W->Known[i].Ssid, Ssid, Length) == Length) return TRUE;
     return FALSE;
+}
+VOID WifiSaeOnlyJoined(WIFI_DEVICE *W, const CEN_WIFI_BSS *B) {
+    if (WifiNameIn(W->SaeJoined, min(W->SaeJoinedCount, CEN_SAE_JOINED_LIMIT), B->Ssid, B->SsidLength)) return;
+    WifiNameSet(&W->SaeJoined[W->SaeJoinedCount++ % CEN_SAE_JOINED_LIMIT], B);
 }
 
 /* Parse only bounded beacon IEs, never the vendor frame-length field that
@@ -200,12 +219,9 @@ next:
      * has the Privacy bit and neither element. */
     if (!(CenGet16(frame + 34) & 0x10u) && !rsn && !wpa) bss.Flags |= CEN_BSS_OPEN;
     /* Before the scan table, which may be full. */
-    if (W->Tune.FirmwareHandshake && named && !bss.Wpa2Ccmp &&
-        (bss.Flags & (CEN_BSS_AKM_SAE | CEN_BSS_AKM_PSK256)) == CEN_BSS_AKM_SAE &&
-        W->SaeOnlyCount < CEN_SAE_ONLY_LIMIT && !WifiSaeOnlyName(W, bss.Ssid, bss.SsidLength)) {
-        CEN_SCAN_SSID *name = &W->SaeOnly[W->SaeOnlyCount++];
-        name->Length = bss.SsidLength; RtlCopyMemory(name->Ssid, bss.Ssid, bss.SsidLength);
-    }
+    if (W->Tune.FirmwareHandshake && named && WifiSaeOnlyBss(&bss) && W->SaeOnlyCount < CEN_SAE_ONLY_LIMIT &&
+        !WifiNameIn(W->SaeOnly, W->SaeOnlyCount, bss.Ssid, bss.SsidLength))
+        WifiNameSet(&W->SaeOnly[W->SaeOnlyCount++], &bss);
     for (i = 0; i < W->Scan.Count; ++i)
         if (RtlCompareMemory(W->Scan.Entries[i].Bssid, bss.Bssid, 6) == 6) break;
     /* A hidden network names itself only in the probe response. Its next

@@ -628,7 +628,7 @@ static BOOLEAN IsCanceled(PWDF_DRIVER_GLOBALS, WDFREQUEST Request) {
 static OS_REQUEST Requests[48];
 static UCHAR RequestBuffers[48][8192];
 static ULONG RequestCount, CompleteSeq;
-static OS_INDICATION Indications[160];
+static OS_INDICATION Indications[320];
 static ULONG IndicationCount;
 static OS_REQUEST *Req(WIFIREQUEST R) {
     OS_REQUEST *r = (OS_REQUEST *)R;

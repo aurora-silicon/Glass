@@ -204,6 +204,7 @@ typedef struct _WIFI_CX {
 } WIFI_CX;
 
 #define CEN_SAE_ONLY_LIMIT 64u
+#define CEN_SAE_JOINED_LIMIT 16u
 typedef struct _WIFI_DEVICE {
     CEN_DEVICE Bus;
     NETADAPTER Adapter;
@@ -228,11 +229,13 @@ typedef struct _WIFI_DEVICE {
     BOOLEAN ScanPassive;
     CEN_WIFI_BSS Known[CEN_BSS_LIMIT];
     ULONG KnownCount;
-    /* WIFI_TUNE.FirmwareHandshake: names of networks heard with an access point
-     * that offers SAE only, see CxWeakerCopy. Known forgets, this does not: an
-     * entry is never replaced, and a full table takes no more names. */
-    CEN_SCAN_SSID SaeOnly[CEN_SAE_ONLY_LIMIT];
-    ULONG SaeOnlyCount;
+    /* WIFI_TUNE.FirmwareHandshake: names of networks whose access points offer
+     * SAE only, see CxWeakerCopy. SaeOnly: heard. An entry is never replaced and
+     * a full table takes no more, so invented names can fill it before the real
+     * network is heard. SaeJoined: joined, which a beacon cannot fake; the
+     * oldest makes room for a new one. */
+    CEN_SCAN_SSID SaeOnly[CEN_SAE_ONLY_LIMIT], SaeJoined[CEN_SAE_JOINED_LIMIT];
+    ULONG SaeOnlyCount, SaeJoinedCount;
     USHORT AssociationStatus;
     ULONG AssociationEvents, DisconnectEvents;
     /* Event 0x80000003: the peer's 802.11 reason code, or 0 when the firmware
@@ -361,8 +364,12 @@ typedef struct _WIFI_DEVICE {
     WIFI_CX Cx;
 } WIFI_DEVICE;
 
-/* TRUE: an access point of this name offered SAE only since the device started. */
+BOOLEAN WifiSaeOnlyBss(const CEN_WIFI_BSS *B);
+/* TRUE: an access point of this name offered SAE only since the device started,
+ * as far as the driver remembers. */
 BOOLEAN WifiSaeOnlyName(const WIFI_DEVICE *W, const UCHAR *Ssid, UCHAR Length);
+/* B, which offers SAE only, was joined. */
+VOID WifiSaeOnlyJoined(WIFI_DEVICE *W, const CEN_WIFI_BSS *B);
 NTSTATUS WifiRadioStart(WIFI_DEVICE *W);
 NTSTATUS WifiPoll(WIFI_DEVICE *W);
 /* Regulatory country & channel-list helpers (CentauriWifiRadio.c, Bus.Lock). */

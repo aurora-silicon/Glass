@@ -846,6 +846,7 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
             /* Only the last attempt's record survives (one registry value). */
             connectCount = WifiConnectSnapshot(W, connectRecord);
             if (NT_SUCCESS(status)) {
+                if (keyed && WifiSaeOnlyBss(&chosenBss)) WifiSaeOnlyJoined(W, &chosenBss);
                 cx->Associated = TRUE;
                 cx->AssociatedPort = portId;
                 cx->IndicatedTxKbps = cx->IndicatedRxKbps = cx->IndicatedBandwidth = 0;
