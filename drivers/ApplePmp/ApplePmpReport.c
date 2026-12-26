@@ -371,6 +371,33 @@ void apple_pmp_report_mark_crashed(struct apple_pmp_report *rep)
     }
 }
 
+/*
+ * The second half of a PTD entry says when the PMP published it: 24 MHz ticks above ten flag bits.
+ * The flags change when the entry is read, so they must not look like a new publication.
+ *
+ * It reads 0 unless the read before it was a 64-bit read of the same entry's value. Measured on
+ * T8142: in 1235 of 1236 reads after a 32-bit one, in 1207 of 1236 when the stamp was read first,
+ * in 1 of 1236 this way round.
+ */
+static uint64_t ptd_read_stamp(const struct apple_pmp_report *rep, uint32_t entry)
+{
+    if (!rep->has_ptd || (uint64_t)entry * 16u + 16u > rep->ptd_update_off)
+        return 0u;
+    return rep->ops.read64(rep->ops.ctx, entry * 16u + 8u) >> 10;
+}
+
+bool apple_pmp_report_fast_die_effort(struct apple_pmp_report *rep, uint32_t *effort,
+                                      uint64_t *stamp)
+{
+    if (rep == NULL || !rep->has_fast_die || rep->profile->fast_die_lanes == 0u)
+        return false;
+    /* 64 bits on every SoC, whatever fast_die_wide says: the stamp needs it. */
+    *effort = (uint32_t)ptd_read64(rep, rep->fast_die_base);
+    *stamp = ptd_read_stamp(rep, rep->fast_die_base);
+    /* Checked after the reads: a stopped PMP reads 0, which would mean "no limit". */
+    return apple_pmp_report_is_ready(rep);
+}
+
 void apple_pmp_report_sample_telemetry(struct apple_pmp_report *rep)
 {
     if (rep == NULL || !rep->has_ptd)

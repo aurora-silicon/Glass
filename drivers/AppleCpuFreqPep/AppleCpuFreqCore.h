@@ -108,10 +108,74 @@ typedef struct _APPLE_CPUFREQ_SOC_PROFILE {
     bool HasStatusCurPs;
     bool HasDesired2;               /* M1-gen dual DESIRED1[4:0] + DESIRED2[15:12] */
     bool StepUpOnly;                /* Ramp upward one state at a time (cur + 1); jump directly down */
+    bool PmpFastDie;                /* The PMP's FAST-DIE-CE effort was seen to hold the die on this SoC */
     APPLE_CPUFREQ_ACPI_PATH_KIND AcpiPathKind;
     APPLE_CPUFREQ_DOMAIN_DESC Domains[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
     APPLE_CPUFREQ_THERMAL_CFG Thermal;
 } APPLE_CPUFREQ_SOC_PROFILE;
+
+/*
+ * Fast die-temperature limit.
+ *
+ * The PMP runs a control loop on its own die sensors, every few milliseconds, and publishes one
+ * effort byte per CPU cluster (ptd-range FAST-DIE-CE): 0 asks for no limit, 255 for the lowest
+ * state. The OS has to apply it. While it does, the die may run up to the ADT's own target
+ * (fast-die-ctrl-loop) instead of being cut by the SMC steps far below it.
+ *
+ * What can go wrong, and the rule against it:
+ *  FD-1  A stopped PMP reads 0, which looks like "no limit". An effort counts only together with
+ *        the PMP's running status; otherwise the SMC steps are back at once, with the last real
+ *        temperature.
+ *  FD-2  The PMP runs and publishes, but never asks for less. The SMC temperature is still read: at
+ *        the ADT target the SMC steps take over, below the smaller of both limits.
+ *  FD-3  The lanes are in another order than the domains, so the wrong cluster is limited. The
+ *        names in fast-die-ctrl-ce-map must match the domains one by one, else no fast limit.
+ *  FD-4  A part of the ADT is missing or nonsense. The fast limit is all or nothing per SoC, and no
+ *        number in this source stands in for the missing part.
+ *  FD-5  The limit falls below MinState, or on a dominated state. It never does either.
+ *  FD-6  The skin limits are lost with the die steps. They always stay in force.
+ *  FD-7  Both limits take turns around the target. The SMC steps let go only below the target by
+ *        the warm step's own hysteresis.
+ *  FD-8  The effort is old: the PMP says it runs but publishes no more, it does not answer, or
+ *        nobody asked for a while (display off, sleep). Every publication has its own stamp. An
+ *        effort counts for APPLE_CPUFREQ_FAST_DIE_STALE_MS after a new stamp was seen, and a stamp
+ *        is new only if the sample before it is not older than that.
+ *  FD-9  The clock jumps up when the effort drops or when the PMP takes over from the SMC steps,
+ *        and the die overshoots. A ceiling falls at once and rises one usable state per sample that
+ *        carries news.
+ *  FD-10 The PMP limit is dropped with a high clock while nobody will read a temperature for a
+ *        while. A pause hands the ceilings back to the SMC steps first.
+ *  FD-17 "No limit" is taken for silence. The PMP publishes when the effort changes, every few
+ *        milliseconds while it limits, and never while the effort stays 0. So a 0 from a running
+ *        PMP is news in every sample, whatever its stamp says. If the PMP is stuck at 0 instead,
+ *        FD-2 still holds: the SMC steps act from the target on.
+ *  FD-18 A stamp reads 0 although the PMP did publish. That sample is no answer, not a loss.
+ */
+#define APPLE_CPUFREQ_FAST_DIE_EFFORT_MAX 255u
+#define APPLE_CPUFREQ_FAST_DIE_MAX_LANES  4u    /* one byte each in the 32-bit effort word */
+#define APPLE_CPUFREQ_FAST_DIE_STALE_MS   100u
+#define APPLE_CPUFREQ_FAST_DIE_WATCH_DECIC 700  /* below it the PMP does not limit: not asked */
+#define APPLE_CPUFREQ_DIE_WATCH_DECIC     800   /* below it the SMC steps do not act: poll slowly */
+
+typedef enum _APPLE_CPUFREQ_FAST_DIE_ANSWER {
+    AppleCpuFreqFastDieNotAsked = 0,    /* the caller pauses */
+    AppleCpuFreqFastDieNotRunning,      /* the PMP is stopped, asleep or gone */
+    AppleCpuFreqFastDieNoAnswer,        /* busy, or not in time: the last effort may still count */
+    AppleCpuFreqFastDieAnswer           /* Effort and Stamp are from a running PMP */
+} APPLE_CPUFREQ_FAST_DIE_ANSWER;
+
+typedef struct _APPLE_CPUFREQ_FAST_DIE_SAMPLE {
+    APPLE_CPUFREQ_FAST_DIE_ANSWER Answer;
+    uint32_t Effort;                /* one byte per domain, domain 0 lowest */
+    uint64_t Stamp;                 /* differs for every publication; 0: none, or not known */
+} APPLE_CPUFREQ_FAST_DIE_SAMPLE;
+
+typedef struct _APPLE_CPUFREQ_FAST_DIE {
+    bool Present;
+    int32_t TargetDeciC;
+    /* Relative power of each state: MHz * mV^2 from the ADT's own OPP and voltage tables. */
+    uint64_t StatePower[APPLE_CPUFREQ_FAST_DIE_MAX_LANES][APPLE_CPUFREQ_CORE_MAX_STATES];
+} APPLE_CPUFREQ_FAST_DIE;
 
 typedef struct _APPLE_CPUFREQ_RESOLVED_PROFILE {
     APPLE_CPUFREQ_SOC_PROFILE Profile;
@@ -119,6 +183,7 @@ typedef struct _APPLE_CPUFREQ_RESOLVED_PROFILE {
     uint32_t AdtOppDomainMask;      /* Bit i set when domain i OPP ladder came from live ADT */
     uint32_t LiveDomainMembers[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
     bool AuraCppcOwned;             /* True when /chosen/aura,windows-cppc-v1 != 0 */
+    APPLE_CPUFREQ_FAST_DIE FastDie;
 } APPLE_CPUFREQ_RESOLVED_PROFILE;
 
 typedef struct _APPLE_CPUFREQ_THERMAL_STATE {
@@ -127,6 +192,16 @@ typedef struct _APPLE_CPUFREQ_THERMAL_STATE {
     int32_t LastDieDeciC;
     int32_t LastSkinDeciC;
     uint32_t MaxState[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
+    const APPLE_CPUFREQ_FAST_DIE *FastDie;  /* NULL: SMC steps only */
+    bool FastDieValid;              /* FastDieEffort is fresh and limits the domains */
+    bool FastDieBackup;             /* The die reached the target: SMC steps in force as well */
+    bool FastDieRising;             /* A ceiling is still on its way up */
+    uint32_t FastDieEffort;         /* Effort word of the last publication, 0 unless FastDieValid */
+    uint64_t FastDieStamp;          /* Stamp of the last answer, 0 without one */
+    uint64_t FastDieAskedMs;        /* When that answer came */
+    uint64_t FastDieNewsMs;         /* When a new stamp or an effort of 0 was last seen */
+    uint32_t FastDiePublications;   /* New stamps so far */
+    uint32_t FastDieLosses;         /* Times a counting effort became stale or the PMP stopped */
 } APPLE_CPUFREQ_THERMAL_STATE;
 
 typedef struct _APPLE_CPUFREQ_PERF_CAPS {
@@ -290,6 +365,31 @@ bool AppleCpuFreqThermalPollSensors(
     APPLE_CPUFREQ_SMC_KEY_READ_FN ReadFn,
     void *Ctx,
     APPLE_CPUFREQ_THERMAL_SAMPLE *OutSample);
+
+/* Let the PMP's effort replace the SMC die steps in State. No effect unless FastDie->Present. */
+void AppleCpuFreqThermalUseFastDie(
+    APPLE_CPUFREQ_THERMAL_STATE *State,
+    const APPLE_CPUFREQ_FAST_DIE *FastDie);
+
+/* Take over one sample at NowMs (any steady clock) and update MaxState with the last temperatures.
+ * Returns true when any MaxState changed. */
+bool AppleCpuFreqFastDieUpdate(
+    APPLE_CPUFREQ_THERMAL_STATE *State,
+    const APPLE_CPUFREQ_FAST_DIE_SAMPLE *Sample,
+    uint64_t NowMs);
+
+/* False while an effort could change nothing: the die is cool and no ceiling is held or rising. */
+bool AppleCpuFreqFastDieWanted(const APPLE_CPUFREQ_THERMAL_STATE *State);
+
+/* Is a ceiling held or on its way up? Then the PMP's next word matters within milliseconds. */
+bool AppleCpuFreqFastDieBusy(const APPLE_CPUFREQ_THERMAL_STATE *State);
+
+/* The highest usable state whose power fits (255 - Effort) / 255 of the top state's power. */
+uint32_t AppleCpuFreqFastDieState(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    const APPLE_CPUFREQ_FAST_DIE *FastDie,
+    uint32_t Domain,
+    uint32_t Effort);
 
 /*
  * One step of the Low Power Mode package power limiter. Caps[d] is domain d's

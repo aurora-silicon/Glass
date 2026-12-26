@@ -37,5 +37,18 @@ int main(void) {
                d.MaximumState, d.MaxMhz, d.ThermalMaxState,
                (unsigned long long)d.Requests, (unsigned long long)d.Failures);
     }
+    if (br >= sizeof(st)) {
+        static const char *const kWho[] = {
+            "SMC steps (PMP limit not switched on, or not usable in the ADT)",
+            "SMC steps (die cool, or no fresh effort from the PMP)",
+            "PMP", "PMP, and the SMC steps at the target",
+        };
+        printf("  Die held by: %s; effort", st.FastDieState < 4 ? kWho[st.FastDieState] : "?");
+        for (ULONG i = 0; i < st.Domains && i < 4; i++)
+            printf(" %lu", (st.FastDieEffort >> (i * 8)) & 0xFF);
+        printf(" of 255, target=%.1fC samples=%lu published=%lu lost=%lu failed=%lu backups=%lu\n",
+               st.FastDieTargetDeciC / 10.0, st.FastDieSamples, st.FastDiePublications,
+               st.FastDieLosses, st.FastDieFailures, st.FastDieBackups);
+    }
     return 0;
 }
