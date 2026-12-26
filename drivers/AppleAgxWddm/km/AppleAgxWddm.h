@@ -123,6 +123,7 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "agxw_agx3_params.h"
 #include "agxw_unified_resources.h"
 #include "AppleDisplayLibrary.h"
+#include "../../../include/AppleMemoryFloorInterface.h"
 
 /*
  * AGXW_ADAPTER embeds APPLE_DISPLAY_DEVICE, which embeds DXGKRNL_INTERFACE,
@@ -5613,6 +5614,9 @@ VOID AgxwG17SessionPoolRefill(PAGXW_ADAPTER Adapter);
 VOID AgxwG17SessionPoolCounters(PAGXW_ADAPTER Adapter, AGXW_G17_POOL_COUNTERS *Counters);
 struct agxw_g17_perf_snapshot;
 VOID AgxwG17SessionPmcCounters(PAGXW_ADAPTER Adapter, ULONG *Raised, LONG *Status);
+/* AppleCpuFreqPep's memory speed floor (include/AppleMemoryFloorInterface.h): work is about to be
+ * given to the GPU, or the last of it has ended. Under the render session's DeviceLock. */
+VOID AgxwG17SessionReportWork(PAGXW_ADAPTER Adapter, BOOLEAN Working);
 BOOLEAN AgxwG17SessionReadPerf(PAGXW_ADAPTER Adapter, struct agxw_g17_perf_snapshot *Out);
 BOOLEAN AgxwG17RenderVmBusyLocked(PAGXW_ADAPTER Adapter, uint32_t VmId);
 /* G15H teardown evidence (DestroyDevice, PASSIVE). BusyAtEntry: the VM had
