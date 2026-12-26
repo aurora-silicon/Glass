@@ -18,6 +18,13 @@
  *          per-frame Y-plane luma stats + FPS, writes the last frame to disk.
  *       3. Stops cleanly and runs a 2nd start/stop cycle (5 frames) to verify
  *          repeated streaming stability, then re-reads driver telemetry.
+ *
+ *   isp-capture.exe --desk-view [DIR]
+ *   isp-capture.exe --60fps [DIR]
+ *       Main camera, Desk View camera (1920x1440), main camera again, and the
+ *       Desk View camera while the main one runs: it must be refused and the
+ *       main one must go on.  The last frame of both is saved in DIR
+ *       (C:\Temp) as raw NV12.
  */
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
@@ -73,6 +80,8 @@ static const GUID kMF_MT_MAJOR_TYPE = {
 static const GUID kMF_MT_SUBTYPE = {
     0xf7e34c9au, 0x42e8u, 0x4714u, { 0xb7u, 0x4bu, 0xcbu, 0x29u, 0xd7u, 0x2cu, 0x35u, 0xe5u }
 };
+static const GUID kMF_MT_FRAME_RATE = {
+    0xc459a2e8, 0x3d2c, 0x4e44, {0xb1, 0x32, 0xfe, 0xe5, 0x15, 0x6c, 0x7b, 0xb0}};
 static const GUID kMF_MT_FRAME_SIZE = {
     0x1652c33du, 0xd6b2u, 0x4012u, { 0xb8u, 0x34u, 0x72u, 0x03u, 0x08u, 0x49u, 0xa3u, 0x7du }
 };
@@ -403,8 +412,18 @@ typedef HRESULT (WINAPI *PFN_MFCreateAttributes)(IMFAttributes **, UINT32);
 typedef HRESULT (WINAPI *PFN_MFEnumDeviceSources)(IMFAttributes *, IMFActivate ***, UINT32 *);
 typedef HRESULT (WINAPI *PFN_MFCreateSourceReaderFromMediaSource)(IMFMediaSource *, IMFAttributes *, IMFSourceReader **);
 
-static int run_mf_capture(uint32_t numFrames, const char *savePath, uint32_t wantW, uint32_t wantH)
+/*
+ * Reads numFrames from the camera whose name contains `camera`.  With `rival`,
+ * the other camera is tried after half of them, and must not deliver a frame.
+ */
+static uint32_t g_wantFps = 30u;      /* the rate run_mf_capture() picks */
+static uint32_t g_fpsX10;             /* and what it measured */
+
+static int run_mf_capture(const WCHAR *camera, uint32_t numFrames, const char *savePath,
+                          uint32_t wantW, uint32_t wantH, const WCHAR *rival)
 {
+    int rivalRan = 0;
+
     HMODULE hOle = LoadLibraryA("ole32.dll");
     HMODULE hMfPlat = LoadLibraryA("mfplat.dll");
     HMODULE hMf = LoadLibraryA("mf.dll");
@@ -454,20 +473,22 @@ static int run_mf_capture(uint32_t numFrames, const char *savePath, uint32_t wan
     }
 
     out_str("MF_CAMERAS: count="); out_u64(count); out_str("\r\n");
-    UINT32 pick = 0u;
+    UINT32 pick = count;
     for (UINT32 i = 0; i < count; ++i) {
         WCHAR *name = NULL;
         UINT32 cch = 0;
         if (SUCCEEDED(IMFActivate_GetAllocatedString(devs[i], &kMF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name, &cch))) {
             out_str("  ["); out_u64(i); out_str("] "); out_wstr(name); out_str("\r\n");
-            if (wstr_contains(name, L"Apple FaceTime"))
+            if (wstr_contains(name, camera))
                 pick = i;
             pCoFree(name);
         }
     }
 
     IMFMediaSource *src = NULL;
-    hr = IMFActivate_ActivateObject(devs[pick], &kIID_IMFMediaSource, (void **)&src);
+    hr = pick < count
+             ? IMFActivate_ActivateObject(devs[pick], &kIID_IMFMediaSource, (void **)&src)
+             : HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
     for (UINT32 i = 0; i < count; ++i) IMFActivate_Release(devs[i]);
     pCoFree(devs);
     if (FAILED(hr) || !src) {
@@ -493,17 +514,21 @@ static int run_mf_capture(uint32_t numFrames, const char *savePath, uint32_t wan
         hr = IMFSourceReader_GetNativeMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, mi, &mt);
         if (FAILED(hr) || !mt) break;
         GUID maj, sub;
-        UINT64 fs = 0;
+        UINT64 fs = 0, fr = 0;
+        uint32_t fps;
         mem_zero(&maj, sizeof(maj)); mem_zero(&sub, sizeof(sub));
         IMFMediaType_GetGUID(mt, &kMF_MT_MAJOR_TYPE, &maj);
         IMFMediaType_GetGUID(mt, &kMF_MT_SUBTYPE, &sub);
         IMFMediaType_GetUINT64(mt, &kMF_MT_FRAME_SIZE, &fs);
+        IMFMediaType_GetUINT64(mt, &kMF_MT_FRAME_RATE, &fr);
+        fps = (uint32_t)fr ? (uint32_t)(((fr >> 32) + (uint32_t)fr / 2u) / (uint32_t)fr) : 0u;
         UINT32 w = (UINT32)(fs >> 32), h = (UINT32)(fs & 0xffffffffu);
         out_str("  NATIVE_FMT["); out_u64(mi); out_str("]: "); out_u64(w); out_str("x"); out_u64(h);
-        out_str(guid_eq(&sub, &kMFVideoFormat_NV12) ? " NV12" : " other");
+        out_str(guid_eq(&sub, &kMFVideoFormat_NV12) ? " NV12 " : " other ");
+        out_u64(fps); out_str(" fps");
         out_str("\r\n");
         if (guid_eq(&maj, &kMFMediaType_Video) && guid_eq(&sub, &kMFVideoFormat_NV12) &&
-            w == wantW && h == wantH && selW == 0u) {
+            w == wantW && h == wantH && fps == g_wantFps && selW == 0u) {
             hr = IMFSourceReader_SetCurrentMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, mt);
             if (SUCCEEDED(hr)) {
                 selW = w; selH = h;
@@ -516,11 +541,18 @@ static int run_mf_capture(uint32_t numFrames, const char *savePath, uint32_t wan
     /* Capture loop */
     uint32_t got = 0;
     uint32_t nonBlank = 0;
+    LONGLONG firstTs = 0, lastTs = 0;
     LARGE_INTEGER freq, tStart, tEnd;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&tStart);
 
     for (uint32_t attempt = 0; attempt < numFrames + 60u && got < numFrames; ++attempt) {
+        if (rival && got == numFrames / 2u) {
+            out_str("  --- the other camera, which must be refused ---\r\n");
+            rivalRan = run_mf_capture(rival, 1u, NULL, 1920u, 1440u, NULL) == 0;
+            out_str(rivalRan ? "ERR: both cameras delivered\r\n" : "  --- refused ---\r\n");
+            rival = NULL;
+        }
         DWORD streamIdx = 0, flags = 0;
         LONGLONG ts = 0;
         IMFSample *sample = NULL;
@@ -545,6 +577,8 @@ static int run_mf_capture(uint32_t numFrames, const char *savePath, uint32_t wan
             DWORD maxLen = 0, curLen = 0;
             if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &ptr, &maxLen, &curLen)) && ptr && curLen > 0u) {
                 got++;
+                if (got == 1u) firstTs = ts;
+                lastTs = ts;
 
                 /* Compute Y-plane stats */
                 uint32_t yBytes = (selW && selH) ? (selW * selH) : (curLen * 2u / 3u);
@@ -596,6 +630,11 @@ static int run_mf_capture(uint32_t numFrames, const char *savePath, uint32_t wan
     if (elapsedMs > 0u && got > 1u) {
         out_str(" fps_x10="); out_u64((uint64_t)got * 10000ULL / elapsedMs);
     }
+    /* Without the time the stream took to start. */
+    g_fpsX10 = lastTs > firstTs
+                   ? (uint32_t)((uint64_t)(got - 1u) * 100000000ULL / (uint64_t)(lastTs - firstTs))
+                   : 0u;
+    out_str(" stream_fps_x10="); out_u64(g_fpsX10);
     out_str("\r\n");
 
     IMFSourceReader_Release(reader);
@@ -604,7 +643,68 @@ static int run_mf_capture(uint32_t numFrames, const char *savePath, uint32_t wan
     pMfShutdown();
     pCoUninit();
 
-    return (got == numFrames && nonBlank > 0u) ? 0 : 10;
+    return (got == numFrames && nonBlank > 0u && !rivalRan) ? 0 : 10;
+}
+
+/* The 60 fps modes, and 30 fps before and after them.  In a dark room exposure
+ * lowers the rate, so a slow stream is not a failure of the mode by itself. */
+static int run_60fps(const char *dir)
+{
+    static const WCHAR kMain[] = L"Apple FaceTime";
+    static const struct { uint32_t w, h, fps; const char *file; } kRun[] = {
+        {1920u, 1080u, 30u, "\\cam-1080p30.nv12"},
+        {1920u, 1080u, 60u, "\\cam-1080p60.nv12"},
+        {1280u, 720u, 60u, "\\cam-720p60.nv12"},
+        {640u, 480u, 60u, "\\cam-480p60.nv12"},
+        {1920u, 1080u, 30u, "\\cam-1080p30-after.nv12"},
+    };
+    char file[300];
+    int n = 0, i, slow = 0;
+
+    for (; dir[n] && n < 259; ++n) file[n] = dir[n];
+    for (uint32_t r = 0; r < sizeof(kRun) / sizeof(kRun[0]); ++r) {
+        for (i = 0; (file[n + i] = kRun[r].file[i]) != 0; ++i) { }
+        out_str("=== "); out_u64(kRun[r].w); out_str("x"); out_u64(kRun[r].h);
+        out_str(" at "); out_u64(kRun[r].fps); out_str(" fps ===\r\n");
+        g_wantFps = kRun[r].fps;
+        if (run_mf_capture(kMain, kRun[r].fps * 4u, file, kRun[r].w, kRun[r].h, NULL) != 0) {
+            out_str("FAIL: no picture in this mode\r\n");
+            return (int)r + 1;
+        }
+        if (g_fpsX10 < kRun[r].fps * 9u) {
+            out_str("SLOW: below 90 % of the rate; repeat it in bright light\r\n");
+            slow = 1;
+        }
+    }
+    out_str(slow ? "PASS with SLOW modes\r\n" : "PASS: 30 and 60 fps\r\n");
+    return slow ? 100 : 0;
+}
+
+static int run_desk_view(const char *dir)
+{
+    static const WCHAR kMain[] = L"Apple FaceTime", kDesk[] = L"Apple Desk View";
+    char mainFile[300], deskFile[300];
+    int n = 0, i, rc;
+
+    for (; dir[n] && n < 259; ++n) mainFile[n] = deskFile[n] = dir[n];
+    for (i = 0; (mainFile[n + i] = "\\main-1280x720.nv12"[i]) != 0; ++i) { }
+    for (i = 0; (deskFile[n + i] = "\\desk-1920x1440.nv12"[i]) != 0; ++i) { }
+
+    out_str("=== DESK VIEW 1/5: main camera ===\r\n");
+    rc = run_mf_capture(kMain, 30u, mainFile, 1280u, 720u, NULL);
+    if (rc != 0) return 1;
+    out_str("=== DESK VIEW 2/5: Desk View camera ===\r\n");
+    rc = run_mf_capture(kDesk, 30u, deskFile, 1920u, 1440u, NULL);
+    if (rc != 0) return 2;
+    out_str("=== DESK VIEW 3/5: main camera again ===\r\n");
+    rc = run_mf_capture(kMain, 30u, NULL, 1280u, 720u, NULL);
+    if (rc != 0) return 3;
+    out_str("=== DESK VIEW 4/5: Desk View while the main camera runs ===\r\n");
+    rc = run_mf_capture(kMain, 30u, NULL, 1280u, 720u, kDesk);
+    if (rc != 0) return 4;
+    out_str("=== DESK VIEW 5/5: Desk View camera again ===\r\n");
+    rc = run_mf_capture(kDesk, 15u, NULL, 1920u, 1440u, NULL);
+    return rc != 0 ? 5 : 0;
 }
 
 /* ----------------------------------------------------- Entry Point */
@@ -618,7 +718,7 @@ static int streq(const char *a, const char *b)
 void mainCRTStartup(void)
 {
     const char *cmd = GetCommandLineA();
-    /* Parse simple args: [--install-root <path>] | [--telemetry-only] */
+    /* Parse simple args: [--install-root <path>] | [--telemetry-only] | [--desk-view [dir]] */
     char arg1[260], arg2[260];
     arg1[0] = 0; arg2[0] = 0;
 
@@ -656,8 +756,20 @@ void mainCRTStartup(void)
     if (streq(arg1, "--telemetry-only"))
         ExitProcess(0);
 
+    if (streq(arg1, "--60fps")) {
+        int bad = run_60fps(arg2[0] ? arg2 : "C:\\Temp");
+        ExitProcess((UINT)bad);
+    }
+
+    if (streq(arg1, "--desk-view")) {
+        int bad = run_desk_view(arg2[0] ? arg2 : "C:\\Temp");
+        query_isp_telemetry(1);
+        out_str(bad ? "FAIL: Desk View\r\n" : "PASS: Desk View and main camera\r\n");
+        ExitProcess((UINT)bad);
+    }
+
     out_str("=== STEP 2: Media Foundation Capture (1280x720 NV12, 30 frames) ===\r\n");
-    int rc = run_mf_capture(30u, "C:\\Temp\\j813_camera_1280x720.nv12", 1280u, 720u);
+    int rc = run_mf_capture(L"Apple FaceTime", 30u, "C:\\Temp\\j813_camera_1280x720.nv12", 1280u, 720u, NULL);
     if (rc != 0) {
         out_str("=== POST-FAIL TELEMETRY ===\r\n");
         query_isp_telemetry(1);
@@ -665,7 +777,7 @@ void mainCRTStartup(void)
     }
 
     out_str("=== STEP 3: 2nd Start/Stop Cycle (1280x720 NV12, 5 frames) ===\r\n");
-    rc = run_mf_capture(5u, NULL, 1280u, 720u);
+    rc = run_mf_capture(L"Apple FaceTime", 5u, NULL, 1280u, 720u, NULL);
     if (rc != 0) {
         query_isp_telemetry(1);
         ExitProcess((UINT)(30 + rc));

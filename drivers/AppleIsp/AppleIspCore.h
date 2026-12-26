@@ -413,6 +413,10 @@ bool ntasi_isp_mode_geometry(uint32_t mode_index,
 #define NTASI_ISP_FRAME_RATE_FPS_MIN  15u
 #define NTASI_ISP_FRAME_INTERVAL_100NS 333333u
 
+/* The 60 fps modes, on a sensor that has a configuration for them. */
+#define NTASI_ISP_FAST_FPS            60u
+#define NTASI_ISP_FAST_INTERVAL_100NS 166667u
+
 /* -- the reset / stage-1 boot step list -------------------------------- *
  *
  * Modelled as data so the driver's sequence and the tests agree on it, and so
