@@ -398,6 +398,10 @@ DetectSocProfileFromAdt(VOID)
 
     if (!resolved)
         return NULL;
+    /* Unlock thermal-gated turbo states (e.g. T8103 P13..P15 3096..3204 MHz)
+     * when SMC die thermal keys are configured. Hardware remains clamped to
+     * UnmanagedMaxState (P12) until ThermalMonitorThread confirms live readings. */
+    (void)AppleCpuFreqEnableTurboStates(&gResolvedProfile);
     return &gResolvedProfile.Profile;
 }
 
@@ -1357,32 +1361,37 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
             (PPEP_PPM_QUERY_FEEDBACK_COUNTERS)Data;
         PPEP_PROCESSOR_FEEDBACK_COUNTER counters;
         ULONG nominalMhz;
+        ULONG nominalPerf;
 
         if (p->Count != 2)
             return FALSE;
         counters = p->Counters;
         RtlZeroMemory(counters, 2 * sizeof(*counters));
         nominalMhz = AppleCpuFreqStateMhz(gProfile, cpu->Domain, d->MaxState);
+        nominalPerf = AppleCpuFreqStatePerf(gProfile, cpu->Domain, d->MaxState);
+        /* Counter 0 reports raw clock frequency (MHz) for Task Manager / PPM frequency;
+         * Counter 1 reports IPC-weighted CPPC performance matching NominalPerformance. */
         counters[0].Type = PROCESSOR_FEEDBACK_TYPE_INSTANTANEOUS;
         counters[0].Counter = PROCESSOR_FEEDBACK_COUNTER_FREQUENCY;
         counters[0].NominalRate = nominalMhz;
         counters[1].Type = PROCESSOR_FEEDBACK_TYPE_INSTANTANEOUS;
         counters[1].Counter = PROCESSOR_FEEDBACK_COUNTER_PERFORMANCE;
-        counters[1].NominalRate = nominalMhz;
-        return nominalMhz != 0;
+        counters[1].NominalRate = nominalPerf;
+        return (nominalMhz != 0u && nominalPerf != 0u);
     }
     case PEP_NOTIFY_PPM_FEEDBACK_READ: {
         PPEP_PPM_FEEDBACK_READ p = (PPEP_PPM_FEEDBACK_READ)Data;
         ULONG curState;
-        ULONG curMhz;
 
         if (p->CounterIndex > 1)
             return FALSE;
         curState = ReadDomainCurrentState(cpu->Domain);
         if (curState < d->MinState || curState > d->MaxState)
             return FALSE;
-        curMhz = AppleCpuFreqStateMhz(gProfile, cpu->Domain, curState);
-        p->InstantaneousValue = curMhz;
+        if (p->CounterIndex == 0u)
+            p->InstantaneousValue = AppleCpuFreqStateMhz(gProfile, cpu->Domain, curState);
+        else
+            p->InstantaneousValue = AppleCpuFreqStatePerf(gProfile, cpu->Domain, curState);
         return p->InstantaneousValue != 0;
     }
     case PEP_NOTIFY_PPM_PERF_CONSTRAINTS: {
@@ -1391,7 +1400,7 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         ULONG cap = DomainCapState(cpu->Domain);
         if (thermal < d->MinState || thermal > d->MaxState)
             thermal = d->MaxState;
-        p->GuaranteedPerformanceLimit = AppleCpuFreqStateMhz(gProfile, cpu->Domain, cap);
+        p->GuaranteedPerformanceLimit = AppleCpuFreqStatePerf(gProfile, cpu->Domain, cap);
         p->LimitReasons = ((thermal < d->MaxState) ? PERFORMANCE_LIMIT_THERMAL : 0u) |
                           ((cap < thermal) ? PERFORMANCE_LIMIT_POWER : 0u);
         return TRUE;
@@ -1401,35 +1410,35 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
     case PEP_NOTIFY_PPM_QUERY_PERF_CAPABILITIES: {
         PPEP_PPM_QUERY_PERF_CAPABILITIES p =
             (PPEP_PPM_QUERY_PERF_CAPABILITIES)Data;
-        const APPLE_CPUFREQ_DOMAIN_DESC *desc = &gProfile->Domains[cpu->Domain];
-        ULONG maxMhz = AppleCpuFreqStateMhz(gProfile, cpu->Domain, d->MaxState);
-        p->HighestPerformance = maxMhz;
-        p->NominalPerformance = maxMhz;
-        p->LowestNonlinearPerformance =
-            AppleCpuFreqStateMhz(gProfile, cpu->Domain, desc->LowestNonlinearState);
-        p->LowestPerformance = AppleCpuFreqStateMhz(gProfile, cpu->Domain, d->MinState);
+        APPLE_CPUFREQ_PERF_CAPS caps;
+        if (!AppleCpuFreqQueryPerfCaps(gProfile, cpu->Domain, &caps))
+            return FALSE;
+        p->HighestPerformance = caps.HighestPerformance;
+        p->NominalPerformance = caps.NominalPerformance;
+        p->LowestNonlinearPerformance = caps.LowestNonlinearPerformance;
+        p->LowestPerformance = caps.LowestPerformance;
         p->DomainId = cpu->Domain;
         p->DomainMembers = d->Members;
         return TRUE;
     }
     case PEP_NOTIFY_PPM_PERF_SET: {
         PPEP_PPM_PERF_SET p = (PPEP_PPM_PERF_SET)Data;
-        ULONG minMhz = AppleCpuFreqStateMhz(gProfile, cpu->Domain, d->MinState);
-        ULONG maxMhz = AppleCpuFreqStateMhz(gProfile, cpu->Domain, d->MaxState);
-        ULONG loMhz = p->MinimumPerformance;
-        ULONG hiMhz = p->MaximumPerformance;
-        ULONG wantMhz = p->DesiredPerformance;
+        ULONG minPerf = AppleCpuFreqStatePerf(gProfile, cpu->Domain, d->MinState);
+        ULONG maxPerf = AppleCpuFreqStatePerf(gProfile, cpu->Domain, d->MaxState);
+        ULONG loPerf = p->MinimumPerformance;
+        ULONG hiPerf = p->MaximumPerformance;
+        ULONG wantPerf = p->DesiredPerformance;
         ULONG desiredState;
         NTSTATUS st;
 
-        if (loMhz < minMhz) loMhz = minMhz;
-        if (hiMhz > maxMhz) hiMhz = maxMhz;
-        if (hiMhz < minMhz) hiMhz = minMhz;
-        if (loMhz > hiMhz)  loMhz = hiMhz;
-        if (wantMhz < loMhz) wantMhz = loMhz;
-        if (wantMhz > hiMhz) wantMhz = hiMhz;
+        if (loPerf < minPerf) loPerf = minPerf;
+        if (hiPerf > maxPerf) hiPerf = maxPerf;
+        if (hiPerf < minPerf) hiPerf = minPerf;
+        if (loPerf > hiPerf)  loPerf = hiPerf;
+        if (wantPerf < loPerf) wantPerf = loPerf;
+        if (wantPerf > hiPerf) wantPerf = hiPerf;
 
-        desiredState = AppleCpuFreqMhzToNearestState(gProfile, cpu->Domain, wantMhz);
+        desiredState = AppleCpuFreqPerfToNearestState(gProfile, cpu->Domain, wantPerf);
         if (desiredState < d->MinState)
             desiredState = d->MinState;
         if (desiredState > d->MaxState)
@@ -1470,11 +1479,11 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
 
             if (NT_SUCCESS(st)) {
                 p->DesiredPerformance =
-                    AppleCpuFreqStateMhz(gProfile, cpu->Domain, targetState);
+                    AppleCpuFreqStatePerf(gProfile, cpu->Domain, targetState);
             } else {
                 p->DesiredPerformance =
-                    AppleCpuFreqStateMhz(gProfile, cpu->Domain,
-                                         ReadDomainCurrentState(cpu->Domain));
+                    AppleCpuFreqStatePerf(gProfile, cpu->Domain,
+                                          ReadDomainCurrentState(cpu->Domain));
             }
         }
         return TRUE;
@@ -1493,6 +1502,36 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
 
 /* -- Passive-level SMC thermal protection thread --------------------------- */
 
+static NTSTATUS
+SmcDiagCall(
+    PFILE_OBJECT FileObj,
+    PDEVICE_OBJECT DevObj,
+    const APPLE_SMCGPIO_DIAG_IN *InBuf,
+    APPLE_SMCGPIO_DIAG_OUT *OutBuf)
+{
+    KEVENT evt;
+    IO_STATUS_BLOCK iosb;
+    PIRP irp;
+    NTSTATUS status;
+
+    RtlZeroMemory(OutBuf, sizeof(*OutBuf));
+    KeInitializeEvent(&evt, NotificationEvent, FALSE);
+    irp = IoBuildDeviceIoControlRequest(
+        IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION_RAW,
+        DevObj, (PVOID)InBuf, sizeof(*InBuf), OutBuf, sizeof(*OutBuf),
+        FALSE, &evt, &iosb);
+    if (irp == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    IoGetNextIrpStackLocation(irp)->FileObject = FileObj;
+    status = IoCallDriver(DevObj, irp);
+    if (status == STATUS_PENDING) {
+        (VOID)KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE, NULL);
+        status = iosb.Status;
+    }
+    return status;
+}
+
 static BOOLEAN
 SmcReadTempDeciC(
     PFILE_OBJECT FileObj,
@@ -1502,33 +1541,16 @@ SmcReadTempDeciC(
 {
     APPLE_SMCGPIO_DIAG_IN inBuf;
     APPLE_SMCGPIO_DIAG_OUT outBuf;
-    KEVENT evt;
-    IO_STATUS_BLOCK iosb;
-    PIRP irp;
     NTSTATUS status;
     uint32_t bits;
 
     RtlZeroMemory(&inBuf, sizeof(inBuf));
-    RtlZeroMemory(&outBuf, sizeof(outBuf));
     inBuf.Version = APPLE_SMCGPIO_DIAG_VERSION;
     inBuf.Function = APPLE_SMCGPIO_DIAG_READ_KEY;
     RtlCopyMemory(inBuf.Key, Key, 4u);
     inBuf.Size = 4u;
 
-    KeInitializeEvent(&evt, NotificationEvent, FALSE);
-    irp = IoBuildDeviceIoControlRequest(
-        IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION_RAW,
-        DevObj, &inBuf, sizeof(inBuf), &outBuf, sizeof(outBuf),
-        FALSE, &evt, &iosb);
-    if (irp == NULL)
-        return FALSE;
-
-    IoGetNextIrpStackLocation(irp)->FileObject = FileObj;
-    status = IoCallDriver(DevObj, irp);
-    if (status == STATUS_PENDING) {
-        (VOID)KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE, NULL);
-        status = iosb.Status;
-    }
+    status = SmcDiagCall(FileObj, DevObj, &inBuf, &outBuf);
     if (!NT_SUCCESS(status) || outBuf.Size < 4u)
         return FALSE;
 
@@ -1557,16 +1579,164 @@ SmcReadPowerMw(
     return TRUE;
 }
 
+typedef struct _APPLE_PEP_SMC_CTX {
+    PFILE_OBJECT FileObj;
+    PDEVICE_OBJECT DevObj;
+} APPLE_PEP_SMC_CTX;
+
+/* Probe whether an SMC temperature key exists as a 4-byte IEEE-754 float on
+ * the running firmware (without discarding powered-off GPU sensors that read
+ * 0 C at idle). Falls back to READ_KEY if GET_KEY_INFO is unsupported. */
+static bool
+SmcKeyExistsCb(const char Key[4], void *Ctx)
+{
+    const APPLE_PEP_SMC_CTX *smc = (const APPLE_PEP_SMC_CTX *)Ctx;
+    APPLE_SMCGPIO_DIAG_IN inBuf;
+    APPLE_SMCGPIO_DIAG_OUT outBuf;
+    NTSTATUS status;
+
+    if (smc == NULL || smc->FileObj == NULL || smc->DevObj == NULL ||
+        InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0) {
+        return false;
+    }
+
+    RtlZeroMemory(&inBuf, sizeof(inBuf));
+    inBuf.Version = APPLE_SMCGPIO_DIAG_VERSION;
+    inBuf.Function = APPLE_SMCGPIO_DIAG_GET_KEY_INFO;
+    RtlCopyMemory(inBuf.Key, Key, 4u);
+
+    status = SmcDiagCall(smc->FileObj, smc->DevObj, &inBuf, &outBuf);
+    if (NT_SUCCESS(status)) {
+        /* Note: AppleSmcGpio populates outBuf.SessionUp before calling
+         * EnsureSession(), so on the first call that brings SMC up it can be 0
+         * while status is STATUS_SUCCESS and KeySize/KeyTypeCode are valid. */
+        return (outBuf.KeySize == 4u &&
+                outBuf.KeyTypeCode[0] == 'f' &&
+                outBuf.KeyTypeCode[1] == 'l' &&
+                outBuf.KeyTypeCode[2] == 't' &&
+                outBuf.KeyTypeCode[3] == ' ' &&
+                (outBuf.KeyFlags == 0u || (outBuf.KeyFlags & 0x80u) != 0u));
+    }
+
+    if (status == STATUS_INVALID_PARAMETER || status == STATUS_NOT_SUPPORTED) {
+        uint32_t bits;
+        uint32_t expRaw;
+
+        RtlZeroMemory(&inBuf, sizeof(inBuf));
+        inBuf.Version = APPLE_SMCGPIO_DIAG_VERSION;
+        inBuf.Function = APPLE_SMCGPIO_DIAG_READ_KEY;
+        RtlCopyMemory(inBuf.Key, Key, 4u);
+        inBuf.Size = 4u;
+        status = SmcDiagCall(smc->FileObj, smc->DevObj, &inBuf, &outBuf);
+        if (!NT_SUCCESS(status) || outBuf.Size < 4u)
+            return false;
+        bits = (uint32_t)outBuf.Data[0] |
+               ((uint32_t)outBuf.Data[1] << 8) |
+               ((uint32_t)outBuf.Data[2] << 16) |
+               ((uint32_t)outBuf.Data[3] << 24);
+        expRaw = (bits >> 23) & 0xFFu;
+        return expRaw != 0xFFu;
+    }
+
+    return false;
+}
+
+static bool
+SmcKeyReadCb(const char Key[4], int32_t *OutDeciC, void *Ctx)
+{
+    const APPLE_PEP_SMC_CTX *smc = (const APPLE_PEP_SMC_CTX *)Ctx;
+
+    if (smc == NULL || smc->FileObj == NULL || smc->DevObj == NULL ||
+        InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0) {
+        return false;
+    }
+    return SmcReadTempDeciC(smc->FileObj, smc->DevObj, Key, OutDeciC) ? true : false;
+}
+
+static VOID
+ThermalTraceProbe(const APPLE_CPUFREQ_THERMAL_SENSOR_SET *Set)
+{
+    UNICODE_STRING name;
+    ULONG v;
+    WCHAR keyNames[256];
+    ULONG pos = 0u;
+    ULONG i;
+
+    if (gLpmKey == NULL || Set == NULL)
+        return;
+
+    v = Set->DieKeyCount;
+    RtlInitUnicodeString(&name, L"ThermalActiveDieKeys");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+
+    v = Set->SkinKeyCount;
+    RtlInitUnicodeString(&name, L"ThermalActiveSkinKeys");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+
+    v = Set->DieKeyMask;
+    RtlInitUnicodeString(&name, L"ThermalDieKeyMask");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+
+    v = Set->SkinKeyMask;
+    RtlInitUnicodeString(&name, L"ThermalSkinKeyMask");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+
+    v = Set->UsedFallbackDieKeys ? 1u : 0u;
+    RtlInitUnicodeString(&name, L"ThermalUsedFallbackKeys");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+
+    for (i = 0u; i < Set->DieKeyCount && pos + 5u < RTL_NUMBER_OF(keyNames); i++) {
+        if (pos > 0u)
+            keyNames[pos++] = L' ';
+        keyNames[pos++] = (WCHAR)(UCHAR)Set->DieKeys[i][0];
+        keyNames[pos++] = (WCHAR)(UCHAR)Set->DieKeys[i][1];
+        keyNames[pos++] = (WCHAR)(UCHAR)Set->DieKeys[i][2];
+        keyNames[pos++] = (WCHAR)(UCHAR)Set->DieKeys[i][3];
+    }
+    for (i = 0u; i < Set->SkinKeyCount && pos + 5u < RTL_NUMBER_OF(keyNames); i++) {
+        if (pos > 0u)
+            keyNames[pos++] = L' ';
+        keyNames[pos++] = (WCHAR)(UCHAR)Set->SkinKeys[i][0];
+        keyNames[pos++] = (WCHAR)(UCHAR)Set->SkinKeys[i][1];
+        keyNames[pos++] = (WCHAR)(UCHAR)Set->SkinKeys[i][2];
+        keyNames[pos++] = (WCHAR)(UCHAR)Set->SkinKeys[i][3];
+    }
+    keyNames[pos] = L'\0';
+    RtlInitUnicodeString(&name, L"ThermalActiveKeyNames");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_SZ, keyNames,
+                        (pos + 1u) * (ULONG)sizeof(WCHAR));
+}
+
+static VOID
+ReclampUnmanagedThermalDomains(VOID)
+{
+    ULONG i;
+
+    for (i = 0u; i < gProfile->DomainCount; i++) {
+        ULONG safeCap = AppleCpuFreqDomainUnmanagedCap(gProfile, i);
+        ULONG prevCap = DomainCapState(i);
+        ULONG curThermal = (ULONG)InterlockedCompareExchange(&gDomains[i].ThermalMaxState, 0, 0);
+
+        if (safeCap >= gDomains[i].MinState && safeCap < curThermal) {
+            InterlockedExchange(&gDomains[i].ThermalMaxState, (LONG)safeCap);
+            ReapplyDomainCap(i, prevCap);
+        }
+    }
+}
+
 static VOID
 ThermalMonitorThread(PVOID Context)
 {
     const APPLE_CPUFREQ_THERMAL_CFG *cfg = &gProfile->Thermal;
+    APPLE_CPUFREQ_THERMAL_SENSOR_SET sensorSet;
     HANDLE smcHandle = NULL;
     PFILE_OBJECT smcFile = NULL;
     PDEVICE_OBJECT smcDev = NULL;
+    BOOLEAN haveValidDie = FALSE;
     LARGE_INTEGER delay;
 
     UNREFERENCED_PARAMETER(Context);
+    RtlZeroMemory(&sensorSet, sizeof(sensorSet));
     AppleCpuFreqThermalInit(&gThermal, gProfile);
 
     /* Wait 10 s after boot before probing SMC (AppleSmcGpio loads in PnP). */
@@ -1604,8 +1774,25 @@ ThermalMonitorThread(PVOID Context)
                     if (NT_SUCCESS(ObReferenceObjectByHandle(
                             smcHandle, 0, *IoFileObjectType, KernelMode,
                             (PVOID *)&smcFile, NULL))) {
+                        APPLE_PEP_SMC_CTX smcCtx;
                         smcDev = IoGetRelatedDeviceObject(smcFile);
-                        InterlockedExchange(&gSmcConnected, 1);
+                        smcCtx.FileObj = smcFile;
+                        smcCtx.DevObj = smcDev;
+                        haveValidDie = FALSE;
+                        if (AppleCpuFreqThermalProbeKeys(gProfile, SmcKeyExistsCb,
+                                                         &smcCtx, &sensorSet)) {
+                            ThermalTraceProbe(&sensorSet);
+                            InterlockedExchange(&gSmcConnected, 1);
+                        } else {
+                            ThermalTraceProbe(&sensorSet);
+                            ObDereferenceObject(smcFile);
+                            ZwClose(smcHandle);
+                            smcFile = NULL;
+                            smcDev = NULL;
+                            smcHandle = NULL;
+                            InterlockedExchange(&gSmcConnected, 0);
+                            ReclampUnmanagedThermalDomains();
+                        }
                     } else {
                         ZwClose(smcHandle);
                         smcHandle = NULL;
@@ -1617,55 +1804,72 @@ ThermalMonitorThread(PVOID Context)
         }
 
         if (smcHandle != NULL && smcFile != NULL && smcDev != NULL) {
-            int32_t maxDie = 0;
-            int32_t maxSkin = 0;
-            int32_t val = 0;
-            ULONG okCount = 0;
+            APPLE_PEP_SMC_CTX smcCtx;
+            APPLE_CPUFREQ_THERMAL_SAMPLE sample;
+            BOOLEAN pollOk;
             ULONG i;
 
-            for (i = 0; i < cfg->DieSmcKeyCount; i++) {
-                if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0)
-                    break;
-                if (SmcReadTempDeciC(smcFile, smcDev, cfg->DieSmcKeys[i], &val)) {
-                    if (val > maxDie)
-                        maxDie = val;
-                    okCount++;
-                }
-            }
-            for (i = 0; i < cfg->SkinSmcKeyCount; i++) {
-                if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0)
-                    break;
-                if (SmcReadTempDeciC(smcFile, smcDev, cfg->SkinSmcKeys[i], &val)) {
-                    if (val > maxSkin)
-                        maxSkin = val;
-                    okCount++;
-                }
-            }
+            smcCtx.FileObj = smcFile;
+            smcCtx.DevObj = smcDev;
+            pollOk = AppleCpuFreqThermalPollSensors(&sensorSet, SmcKeyReadCb,
+                                                    &smcCtx, &sample) ? TRUE : FALSE;
 
             if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0) {
                 continue;
             }
 
-            if (okCount == 0u) {
+            if (sample.ShouldReconnect) {
                 ObDereferenceObject(smcFile);
                 ZwClose(smcHandle);
                 smcFile = NULL;
                 smcDev = NULL;
                 smcHandle = NULL;
+                haveValidDie = FALSE;
                 InterlockedExchange(&gSmcConnected, 0);
-            } else {
-                BOOLEAN changed = AppleCpuFreqThermalUpdate(&gThermal, maxDie, maxSkin) ? TRUE : FALSE;
+                /* Immediately re-clamp thermal-gated turbo (e.g. T8103 P13..P15 -> P12)
+                 * whenever live SMC telemetry drops out. */
+                ReclampUnmanagedThermalDomains();
+            } else if (pollOk) {
+                int32_t effDie = (sample.DieValidCount > 0u)
+                                     ? sample.MaxDieDeciC
+                                     : gThermal.LastDieDeciC;
+                int32_t effSkin = (sample.SkinValidCount > 0u)
+                                      ? sample.MaxSkinDeciC
+                                      : gThermal.LastSkinDeciC;
+                BOOLEAN changed = FALSE;
+
+                if (sample.DieValidCount > 0u) {
+                    haveValidDie = TRUE;
+                    InterlockedExchange(&gDieDeciC, sample.MaxDieDeciC);
+                }
+                if (sample.SkinValidCount > 0u) {
+                    InterlockedExchange(&gSkinDeciC, sample.MaxSkinDeciC);
+                } else if (!cfg->UseSkinTemp) {
+                    InterlockedExchange(&gSkinDeciC, 0);
+                }
+
+                /* Never feed a missing die channel (0 C) into AppleCpuFreqThermalUpdate;
+                 * carry forward LastDieDeciC so a transient die miss cannot clear a clamp. */
+                if (sample.DieValidCount > 0u ||
+                    (cfg->UseSkinTemp && sample.SkinValidCount > 0u)) {
+                    changed = AppleCpuFreqThermalUpdate(&gThermal, effDie, effSkin)
+                                  ? TRUE : FALSE;
+                }
                 InterlockedIncrement(&gSmcPolls);
-                InterlockedExchange(&gDieDeciC, maxDie);
-                InterlockedExchange(&gSkinDeciC, cfg->UseSkinTemp ? maxSkin : 0);
                 InterlockedExchange(&gThermalLevel, (LONG)gThermal.Level);
                 if (changed && gThermal.Level > AppleCpuFreqThermalNormal)
                     InterlockedIncrement(&gThermalThrottleEvents);
 
                 for (i = 0; i < gProfile->DomainCount; i++) {
                     ULONG prevCap = DomainCapState(i);
+                    ULONG nextThermalMax = gThermal.MaxState[i];
+                    if (!haveValidDie) {
+                        ULONG safeCap = AppleCpuFreqDomainUnmanagedCap(gProfile, i);
+                        if (safeCap >= gDomains[i].MinState && safeCap < nextThermalMax)
+                            nextThermalMax = safeCap;
+                    }
                     InterlockedExchange(&gDomains[i].ThermalMaxState,
-                                        (LONG)gThermal.MaxState[i]);
+                                        (LONG)nextThermalMax);
                     ReapplyDomainCap(i, prevCap);
                 }
 
@@ -2528,7 +2732,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
             gDomains[i].DomainIndex = i;
             gDomains[i].MinState = desc->MinState;
             gDomains[i].MaxState = desc->MaxState;
-            gDomains[i].ThermalMaxState = (LONG)desc->MaxState;
+            gDomains[i].ThermalMaxState = (LONG)AppleCpuFreqDomainUnmanagedCap(gProfile, i);
             gDomains[i].LpmMaxState = desc->MaxState;
             gDomains[i].PowerCapState = (LONG)desc->MaxState;
             gDomains[i].Members =
@@ -2649,15 +2853,12 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     RegisterStandbyWake(devObj, auraCaps);
     RegisterPowerStateCallback();
 
-    /* Best-effort passive SMC thermal monitor thread. */
-    if (gProfile->Thermal.DieSmcKeyCount > 0u ||
-        gProfile->Thermal.SkinSmcKeyCount > 0u) {
-        InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
-        if (NT_SUCCESS(PsCreateSystemThread(
-                &threadHandle, THREAD_ALL_ACCESS, &oa, NULL, NULL,
-                ThermalMonitorThread, NULL))) {
-            ZwClose(threadHandle);
-        }
+    /* Passive SMC thermal monitor thread (probes SoC keys + universal fallback). */
+    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(PsCreateSystemThread(
+            &threadHandle, THREAD_ALL_ACCESS, &oa, NULL, NULL,
+            ThermalMonitorThread, NULL))) {
+        ZwClose(threadHandle);
     }
 
     DriverObject->DriverUnload = NULL;
