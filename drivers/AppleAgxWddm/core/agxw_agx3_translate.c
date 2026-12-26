@@ -15,10 +15,12 @@
 #define RENDER_NO_VERTEX_CLUSTERING (1u << 2)
 #define RENDER_RSRC_SPEC_HI (1u << 4)
 #define RENDER_DBIAS_IS_INT (1u << 18)
+#define RENDER_FEW_PRIMITIVES (1u << 19)
 #define RENDER_FRAGMENT_BARRIERS (1u << 20)
 #define RENDER_FLAGS (RENDER_VERTEX_SCRATCH | RENDER_PROCESS_EMPTY_TILES | \
                       RENDER_NO_VERTEX_CLUSTERING | RENDER_RSRC_SPEC_HI | \
-                      RENDER_DBIAS_IS_INT | RENDER_FRAGMENT_BARRIERS)
+                      RENDER_DBIAS_IS_INT | RENDER_FEW_PRIMITIVES | \
+                      RENDER_FRAGMENT_BARRIERS)
 #define SAMPLER_SIZE UINT64_C(8)
 #define MAX_SAMPLERS 1024u
 #define PAGE_SIZE UINT64_C(0x4000)
@@ -33,6 +35,7 @@
 _Static_assert(RENDER_FLAGS == AGXW_G17_TRANSLATE_RENDER_FLAGS, "RENDER_FLAGS");
 _Static_assert(RENDER_PROCESS_EMPTY_TILES == AGXW_G17_RENDER_PROCESS_EMPTY_TILES, "flag");
 _Static_assert(RENDER_RSRC_SPEC_HI == AGXW_G17_RENDER_RSRC_SPEC_HI, "flag");
+_Static_assert(RENDER_FEW_PRIMITIVES == AGXW_G17_RENDER_FEW_PRIMITIVES, "flag");
 _Static_assert(RENDER_FRAGMENT_BARRIERS == AGXW_G17_RENDER_FRAGMENT_BARRIERS, "flag");
 /* The offsets UapiRenderCommand::parse reads, against the shared header
  * (asahi_drm.h). Linux m5 reads prior_vdm/prior_cdm at 0x100/0x108, inside
@@ -845,6 +848,7 @@ int agxw_g17_translate_render(const uint8_t *payload, size_t bytes,
     z16 = (command.zls_control & (UINT64_C(3) << 25)) == (UINT64_C(2) << 25);
     p->aux_fb_flags = UINT64_C(0x10c000) |
                       (uint64_t)(command.flags & RENDER_DBIAS_IS_INT) |
+                      ((command.flags & RENDER_FEW_PRIMITIVES) != 0u ? UINT64_C(1) : 0u) |
                       (z16 ? UINT64_C(0x40000) : 0u);
     controls.store_pipeline_2 = p->store_pipeline;
     controls.store_pipeline_2_bind = p->store_pipeline_bind;
