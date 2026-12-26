@@ -764,6 +764,17 @@ static VOID AgxwG17rVmPushInflight(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG 
     AgxwG17rVmSyncHead(Vm);
 }
 
+/* DeviceLock held: after work ended, tell the memory speed floor when it was the last. */
+static VOID AgxwG17rReportWorkEndLocked(AGXW_G17R_STATE *St)
+{
+    for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
+    {
+        if (St->Vm[v].InflightCount != 0u)
+            return;
+    }
+    AgxwG17SessionReportWork(St->Adapter, FALSE);
+}
+
 static VOID AgxwG17rVmPopInflight(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG HostSlot)
 {
     ULONG ownerSlot;
@@ -777,6 +788,8 @@ static VOID AgxwG17rVmPopInflight(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG H
         ownerSlot < AGXW_G17R_SLOTS && St->Vm[ownerSlot].AliasInflightCount != 0u)
         St->Vm[ownerSlot].AliasInflightCount--;
     AgxwG17rVmSyncHead(Vm);
+    if (St != NULL && Vm->InflightCount == 0u)
+        AgxwG17rReportWorkEndLocked(St);
 }
 
 /* DeviceLock held: TRUE when IncomingSlot belongs to the exact same process and
@@ -7128,6 +7141,7 @@ static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St)
         St->Vm[v].PendingHead = 0;
     }
     AgxwDetachSourceAliasesOnResetLocked(St->Adapter, TRUE, 0u);
+    AgxwG17rReportWorkEndLocked(St);
 }
 
 static VOID AgxwG17rCaptureFaultVdmLocked(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job,
@@ -7826,6 +7840,7 @@ static VOID AgxwG17rDropAfterRecoveryLocked(AGXW_G17R_STATE *St, BOOLEAN DropAll
             ? (uint32_t)FaultSlot
             : 0u);
     AgxwG17rSyncOutstanding(St);
+    AgxwG17rReportWorkEndLocked(St);
     AgxwG17rSyncFastPollLocked(St, TRUE);
     (VOID)KeSetEvent(&St->WorkRetiredEvent, IO_NO_INCREMENT, FALSE);
 }
@@ -9144,6 +9159,7 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
         agxw_g17_job_set_barriers(Vm->Job, Header->vdm_barrier, Header->cdm_barrier);
     }
     AgxwG17rNoteWindowBaseLocked(St, Vm, Fence, where);
+    AgxwG17SessionReportWork(St->Adapter, TRUE);
     result = compute ? agxw_g17_job_submit_compute_ex(Vm->Job, Payload, Bytes,
                                                       ComputeResourcePlan, Fence)
                      : agxw_g17_job_submit_ex(Vm->Job, Payload, Bytes, RenderResourcePlan,
@@ -9324,6 +9340,7 @@ completed:
             AgxwG17rNoteTib(St, Vm, Slot);
         return STATUS_SUCCESS;
     }
+    AgxwG17rReportWorkEndLocked(St);
     if (Vm->Job->faulted || St->Boot->faulted)
     {
         *Lost = TRUE;
