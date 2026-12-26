@@ -1217,6 +1217,7 @@ def main() -> int:
             f"-I{REPO / 'common' / 'adt'}",
             str(REPO / "drivers" / "AppleCpuFreqPep" / "AppleCpuFreqCore.c"),
             str(REPO / "drivers" / "ApplePmp" / "ApplePmpReport.c"),
+            str(REPO / "drivers" / "AppleCpuFreqPep" / "AppleMemoryFloorCore.c"),
             str(harness_c),
             "-o", str(harness_bin),
         ]

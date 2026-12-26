@@ -18,4 +18,6 @@ KMDF_REQUIRE_IMPORTS=("Symbol: PoFxRegisterPlugin")
 aurora_kmdf_build_driver AppleCpuFreqPep - \
     "$driver/AppleCpuFreqCore.c" \
     "$driver/AppleCpuFreqPep.c" \
-    "$driver/AppleSocSleepGateCore.c"
+    "$driver/AppleSocSleepGateCore.c" \
+    "$driver/AppleMemoryFloorCore.c" \
+    "$driver/AppleMemoryFloor.c"
