@@ -62,6 +62,7 @@ HARNESS_C = r"""
 
 #include "AppleAdtCore.h"
 #include "AppleCpuFreqCore.h"
+#include "ApplePmpReport.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -139,10 +140,207 @@ static int sim_apply(const APPLE_CPUFREQ_SOC_PROFILE *prof, uint32_t dom,
     return 0;
 }
 
+/* The PMP and the clock of section 11. Fresh: published again since the last sample. */
+static uint64_t g_pmp_ms = 1000u;
+static uint64_t g_pmp_stamp = 1u;
+
+static bool
+pmp_says(APPLE_CPUFREQ_THERMAL_STATE *ts, APPLE_CPUFREQ_FAST_DIE_ANSWER answer,
+         uint32_t effort, uint32_t after_ms, bool fresh)
+{
+    APPLE_CPUFREQ_FAST_DIE_SAMPLE sample = { answer, effort, 0u };
+
+    g_pmp_ms += after_ms;
+    if (fresh)
+        g_pmp_stamp++;
+    if (answer == AppleCpuFreqFastDieAnswer)
+        sample.Stamp = g_pmp_stamp;
+    return AppleCpuFreqFastDieUpdate(ts, &sample, g_pmp_ms);
+}
+
+static uint32_t
+NextUsable(const APPLE_CPUFREQ_DOMAIN_DESC *d, uint32_t s)
+{
+    do {
+        s++;
+    } while (s < d->MaxState && (d->SkipStateMask & (1u << s)) != 0u);
+    return s;
+}
+
+static void
+pmp_holds(APPLE_CPUFREQ_THERMAL_STATE *ts, uint32_t effort)
+{
+    for (int i = 0; i < 40; i++)
+        pmp_says(ts, AppleCpuFreqFastDieAnswer, effort, 5u, true);
+}
+
+/*
+ * The PMP's report table as measured on T8142: entry 1 says that the PMP runs, entry 15 is the
+ * effort. A stamp is there only right after a 64-bit read of the same entry's value, else it is 0.
+ */
+typedef struct {
+    uint64_t value[32];
+    uint64_t stamp[32];
+    int latched;
+} sim_ptd;
+
+static uint64_t sim_ptd_read64(void *ctx, uint32_t offset) {
+    sim_ptd *t = (sim_ptd *)ctx;
+    uint32_t entry = offset / 16u;
+    uint64_t v = 0u;
+
+    if (entry < 32u && offset % 16u == 0u) {
+        t->latched = (int)entry;
+        return t->value[entry];
+    }
+    if (entry < 32u && t->latched == (int)entry)
+        v = (t->stamp[entry] << 10) | 0x201u;   /* the flag bits below it */
+    t->latched = -1;
+    return v;
+}
+
+static uint32_t sim_ptd_read32(void *ctx, uint32_t offset) {
+    sim_ptd *t = (sim_ptd *)ctx;
+
+    t->latched = -1;
+    return offset / 16u < 32u && offset % 16u == 0u ? (uint32_t)t->value[offset / 16u] : 0u;
+}
+
+static void sim_ptd_write64(void *ctx, uint32_t offset, uint64_t value) {
+    (void)ctx; (void)offset; (void)value;
+    CHECK(false, "reading the effort writes nothing");
+}
+
+/* Only the GPU handshake sends messages to the PMP. */
+int apple_pmp_protocol_set_device_power(struct apple_pmp_protocol *proto, uint8_t cmd, uint8_t dev_id,
+                                        bool enable, uint32_t max_polls,
+                                        void (*delay_us)(void *ctx, uint32_t us), void *delay_ctx) {
+    (void)proto; (void)cmd; (void)dev_id; (void)enable; (void)max_polls; (void)delay_us; (void)delay_ctx;
+    CHECK(false, "reading the effort sends nothing");
+    return -1;
+}
+
+/* Published only when the effort changes. */
+static void sim_ptd_publish(sim_ptd *t, uint32_t effort, uint64_t ms) {
+    if (t->value[15] != effort) {
+        t->value[15] = effort;
+        t->stamp[15] = ms * 24000u;
+    }
+}
+
+/* What the two drivers do together every few milliseconds. */
+static void sim_ask(struct apple_pmp_report *rep, APPLE_CPUFREQ_THERMAL_STATE *ts, uint64_t ms) {
+    APPLE_CPUFREQ_FAST_DIE_SAMPLE sample = { AppleCpuFreqFastDieNotRunning, 0u, 0u };
+    uint32_t effort = 0u;
+    uint64_t stamp = 0u;
+
+    if (apple_pmp_report_fast_die_effort(rep, &effort, &stamp)) {
+        sample.Answer = AppleCpuFreqFastDieAnswer;
+        sample.Effort = effort;
+        sample.Stamp = stamp;
+    }
+    AppleCpuFreqFastDieUpdate(ts, &sample, ms);
+}
+
+/* 11. The effort on its whole way: table, ApplePmp's reader, limit. Wide: the SoC's profile. */
+static void test_effort_from_table(const APPLE_CPUFREQ_RESOLVED_PROFILE *rp, bool wide) {
+    static const struct { uint32_t id, base; const char *name; } range[2] = {
+        { 2u, 1u, "PMP-STATUS" }, { 31u, 15u, "FAST-DIE-CE" } };
+    uint8_t *blob = (uint8_t *)calloc(1u, 4096u);
+    AURA_PMP_HANDOFF_HEADER *hdr = (AURA_PMP_HANDOFF_HEADER *)blob;
+    AURA_PMP_PROP_ENTRY *prop = (AURA_PMP_PROP_ENTRY *)(blob + 2048u);
+    struct apple_pmp_soc_profile profile;
+    struct apple_pmp_report rep;
+    struct apple_pmp_ptd_ops ops;
+    APPLE_CPUFREQ_THERMAL_STATE ts;
+    sim_ptd ptd;
+    uint32_t effort = 1u, count, lost;
+    uint64_t stamp = 1u, ms = 1000u;
+
+    CHECK(blob != NULL && sizeof(*hdr) <= 2048u && sizeof(*prop) <= 1024u, "room for the handoff");
+    if (blob == NULL)
+        return;
+    memset(&profile, 0, sizeof(profile));
+    profile.running_any = true;
+    profile.fast_die_lanes = 2u;
+    profile.fast_die_wide = wide;
+    memset(&ptd, 0, sizeof(ptd));
+    ptd.latched = -1;
+    memset(&ops, 0, sizeof(ops));
+    ops.ctx = &ptd;
+    ops.read32 = sim_ptd_read32;
+    ops.read64 = sim_ptd_read64;
+    ops.write64 = sim_ptd_write64;
+    hdr->Flags = AURA_PMP_FLAG_HAS_PTD;
+    hdr->PtdBase = 0x100000u;
+    hdr->PtdSize = 0x20000u;
+    hdr->PropCount = 1u;
+    hdr->PropTableOffset = 2048u;
+    strcpy(prop->Name, "ptd-range");
+    prop->DataOffset = 3072u;
+    prop->DataSize = 64u;
+    for (uint32_t i = 0u; i < 2u; i++) {
+        const uint32_t w[3] = { range[i].id, range[i].base, 1u };
+
+        memcpy(blob + 3072u + i * 32u, w, sizeof(w));
+        strcpy((char *)blob + 3072u + i * 32u + 16u, range[i].name);
+    }
+    apple_pmp_report_init(&rep, &ops, &profile, hdr, blob);
+
+    CHECK(!apple_pmp_report_fast_die_effort(&rep, &effort, &stamp), "FD-8: a stopped PMP is no answer");
+    ptd.value[1] = 1u;
+    CHECK(apple_pmp_report_fast_die_effort(&rep, &effort, &stamp) && effort == 0u && stamp == 0u,
+          "no publication yet");
+    sim_ptd_publish(&ptd, 0x4700u, ms);
+    CHECK(apple_pmp_report_fast_die_effort(&rep, &effort, &stamp) && effort == 0x4700u &&
+              stamp == ms * 24000u,
+          "FD-18: the effort comes with its stamp");
+
+    /* A load: a new effort every 5 ms, as under Linux. The SMC reads 80 C, no step of its own. */
+    AppleCpuFreqThermalInit(&ts, &rp->Profile);
+    AppleCpuFreqThermalUseFastDie(&ts, &rp->FastDie);
+    AppleCpuFreqThermalUpdate(&ts, 800, 300);
+    for (int i = 0; i < 200; i++) {
+        ms += 5u;
+        sim_ptd_publish(&ptd, (0x60u + (uint32_t)(i % 7) * 4u) << 8, ms);
+        sim_ask(&rep, &ts, ms);
+    }
+    count = ts.FastDiePublications;
+    CHECK(count >= 199u && ts.FastDieLosses == 0u, "every effort arrives");
+    CHECK(ts.MaxState[1] > 2u && ts.MaxState[1] < 20u && ts.MaxState[0] == 9u,
+          "and limits the P cluster only");
+
+    /* The load ends. The effort goes to 0 and stays. */
+    sim_ptd_publish(&ptd, 0u, ms + 1u);
+    for (int i = 0; i < 400; i++) {
+        ms += AppleCpuFreqFastDieBusy(&ts) ? 5u : 50u;
+        sim_ask(&rep, &ts, ms);
+    }
+    CHECK(ts.FastDiePublications == count + 1u && ts.FastDieLosses == 0u, "FD-6: one publication, no loss");
+    CHECK(ts.MaxState[1] == 20u && ts.MaxState[0] == 9u, "and the clock is free again");
+
+    /* Heavy again: seen by the slow samples too, and it stays while the word does not change. */
+    sim_ptd_publish(&ptd, 0x8000u, ms + 1u);
+    for (int i = 0; i < 100; i++) {
+        ms += 50u;
+        sim_ask(&rep, &ts, ms);
+        CHECK(ts.MaxState[1] == AppleCpuFreqFastDieState(&rp->Profile, &rp->FastDie, 1u, 0x80u),
+              "FD-6: found by a slow sample, in force for 5 s of the same word");
+    }
+    lost = ts.FastDieLosses;
+    ptd.value[1] = 0u;
+    ms += 5u;
+    sim_ask(&rep, &ts, ms);
+    CHECK(ts.FastDieEffort == 0u && ts.FastDieLosses == lost + 1u && ts.MaxState[1] == 20u,
+          "FD-2: PMP stopped");
+    free(blob);
+}
+
 int main(int argc, char **argv) {
-    if (argc < 8) {
+    if (argc < 12) {
         fprintf(stderr, "usage: harness <t8142_full> <t8142_binned> <t8142_traildom> "
-                        "<t8103_hz> <t8152_child> <corrupt> <cppc_owned>\n");
+                        "<t8103_hz> <t8152_child> <corrupt> <cppc_owned> <fastdie> "
+                        "<fastdie_no_effort> <fastdie_swapped> <fastdie_no_volts>\n");
         return 2;
     }
 
@@ -562,6 +760,199 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* 11. The PMP's fast die-temperature limit (AppleCpuFreqCore.h, FD-1 to FD-8) */
+    {
+        APPLE_CPUFREQ_THERMAL_STATE ts, base;
+        uint32_t e, prev, held;
+
+        buf = load_file(argv[8], &len);
+        CHECK(buf != NULL, "load fastdie");
+        CHECK(AppleCpuFreqResolveProfileFromAdt(0x8142u, buf, len, &rp), "resolve fastdie");
+        free(buf);
+        CHECK(rp.FastDie.Present, "fast limit found");
+
+        for (uint32_t d = 0u; d < 2u; d++) {
+            const APPLE_CPUFREQ_DOMAIN_DESC *desc = &rp.Profile.Domains[d];
+            CHECK(AppleCpuFreqFastDieState(&rp.Profile, &rp.FastDie, d, 0u) == desc->MaxState,
+                  "FD-5: effort 0 is no limit");
+            CHECK(AppleCpuFreqFastDieState(&rp.Profile, &rp.FastDie, d, 255u) == desc->MinState,
+                  "FD-5: effort 255 is MinState, not below");
+            prev = desc->MaxState;
+            for (e = 0u; e <= 255u; e++) {
+                uint32_t s = AppleCpuFreqFastDieState(&rp.Profile, &rp.FastDie, d, e);
+                CHECK(s <= prev && s >= desc->MinState, "more effort never gives a higher state");
+                CHECK((desc->SkipStateMask & (1u << s)) == 0u, "FD-5: never a dominated state");
+                prev = s;
+            }
+        }
+
+        test_effort_from_table(&rp, true);
+        test_effort_from_table(&rp, false);
+
+        /* FD-1: a running PMP whose effort stays 0 up to 120 C, as seen on this machine. */
+        AppleCpuFreqThermalInit(&ts, &rp.Profile);
+        AppleCpuFreqThermalInit(&base, &rp.Profile);
+        AppleCpuFreqThermalUseFastDie(&ts, &rp.FastDie);
+        CHECK(!AppleCpuFreqFastDieWanted(&ts), "a cool die needs no samples");
+        for (int32_t t = 400; t <= 1200; t += 5) {
+            AppleCpuFreqThermalUpdate(&ts, t, 300);
+            AppleCpuFreqThermalUpdate(&base, t, 300);
+            CHECK(AppleCpuFreqFastDieWanted(&ts) == (t >= 700), "asked from 70 C on");
+            pmp_holds(&ts, 0u);
+            CHECK(ts.Level == base.Level && ts.MaxState[0] == base.MaxState[0] &&
+                      ts.MaxState[1] == base.MaxState[1],
+                  "FD-1: effort 0 changes nothing at any temperature");
+        }
+        CHECK(ts.MaxState[1] == 9u && ts.MaxState[0] == 5u, "FD-1: the SMC steps hold the hot die");
+
+        /* FD-1 for everything else: any temperature, any answer, any effort, any delay. */
+        AppleCpuFreqThermalInit(&ts, &rp.Profile);
+        AppleCpuFreqThermalInit(&base, &rp.Profile);
+        AppleCpuFreqThermalUseFastDie(&ts, &rp.FastDie);
+        {
+            uint32_t rng = 1u, lower = 0u, skin = 300u;
+            int32_t die = 600;
+            bool ok = true, order = true, state = true;
+
+            for (int i = 0; i < 400000; i++) {
+                uint32_t r = (rng = rng * 1664525u + 1013904223u) >> 8;
+                uint32_t r2 = (rng = rng * 1664525u + 1013904223u) >> 8;
+
+                if (r % 40u == 0u) {
+                    die += (int32_t)(r2 % 101u) - 50;
+                    die = die < 300 ? 300 : die > 1200 ? 1200 : die;
+                    skin = 300u + r2 % 300u;
+                    if (AppleCpuFreqThermalUpdate(&ts, die, (int32_t)skin) !=
+                        AppleCpuFreqThermalUpdate(&base, die, (int32_t)skin))
+                        order = false;
+                } else {
+                    pmp_says(&ts, (r % 16u) < 13u ? AppleCpuFreqFastDieAnswer
+                                                  : (APPLE_CPUFREQ_FAST_DIE_ANSWER)(r2 % 4u),
+                             (r2 & 0x700u) == 0u ? 0u : r2 & 0xFFFFu, 5u + (r2 >> 16) % 90u, (r & 3u) != 0u);
+                }
+                order = order && ts.Level == base.Level;
+                for (uint32_t d = 0u; d < 2u; d++) {
+                    const APPLE_CPUFREQ_DOMAIN_DESC *desc = &rp.Profile.Domains[d];
+
+                    ok = ok && ts.MaxState[d] <= base.MaxState[d];
+                    state = state && ts.MaxState[d] >= desc->MinState &&
+                            (ts.MaxState[d] == base.MaxState[d] ||
+                             (desc->SkipStateMask & (1u << ts.MaxState[d])) == 0u);
+                    lower += ts.MaxState[d] < base.MaxState[d] ? 1u : 0u;
+                }
+            }
+            CHECK(ok, "FD-1: never above the SMC steps");
+            CHECK(order, "FD-1: the steps themselves do not notice the PMP");
+            CHECK(state, "FD-5: never below MinState or on a dominated state");
+            CHECK(lower > 100000u, "and the PMP did lower the ceilings");
+        }
+
+        /* From here on the SMC reads 80 C: no step of its own, every ceiling below is the PMP's. */
+        AppleCpuFreqThermalInit(&ts, &rp.Profile);
+        AppleCpuFreqThermalUseFastDie(&ts, &rp.FastDie);
+        AppleCpuFreqThermalUpdate(&ts, 800, 300);
+        CHECK(!pmp_says(&ts, AppleCpuFreqFastDieAnswer, 128u << 8, 5u, true) && ts.MaxState[1] == 20u,
+              "FD-2: the first stamp may be of any age");
+        held = AppleCpuFreqFastDieState(&rp.Profile, &rp.FastDie, 1u, 128u);
+        CHECK(pmp_says(&ts, AppleCpuFreqFastDieAnswer, 128u << 8, 5u, true) && ts.MaxState[1] == held &&
+                  held < 20u && held > 2u,
+              "FD-7: down at once");
+        CHECK(ts.MaxState[0] == 9u, "lane 1 limits the P cluster only");
+        pmp_holds(&ts, 128u);
+        CHECK(ts.MaxState[0] < 9u && ts.MaxState[1] == 20u, "lane 0 limits the E cluster only");
+
+        /* The way up */
+        pmp_holds(&ts, 255u << 8);
+        CHECK(ts.MaxState[1] == rp.Profile.Domains[1].MinState && ts.MaxState[0] == 9u, "at the bottom");
+        prev = ts.MaxState[1];
+        for (e = 0u; ts.MaxState[1] != 20u && e < 40u; e++) {
+            uint32_t up = NextUsable(&rp.Profile.Domains[1], prev);
+
+            CHECK(AppleCpuFreqFastDieBusy(&ts), "sampling goes on until the ceiling is up");
+            CHECK(!pmp_says(&ts, AppleCpuFreqFastDieNoAnswer, 0u, 5u, false) && ts.MaxState[1] == prev,
+                  "FD-7: no answer, no rise");
+            pmp_says(&ts, AppleCpuFreqFastDieAnswer, 0u, 5u, e == 0u);
+            CHECK(ts.MaxState[1] == up, "FD-7: one usable state per answer");
+            prev = ts.MaxState[1];
+        }
+        CHECK(ts.MaxState[1] == 20u && !AppleCpuFreqFastDieBusy(&ts) && ts.FastDieLosses == 0u, "up again");
+
+        /* Same word for 10 s: in force while the die is hot, dropped once it is cool. */
+        pmp_holds(&ts, 128u << 8);
+        for (int i = 0; i < 2000; i++)
+            pmp_says(&ts, AppleCpuFreqFastDieAnswer, 128u << 8, 5u, false);
+        CHECK(ts.MaxState[1] == held && ts.FastDieLosses == 0u, "FD-6: a steady effort is no silence");
+        AppleCpuFreqThermalUpdate(&ts, 600, 300);
+        CHECK(ts.MaxState[1] == held && AppleCpuFreqFastDieWanted(&ts), "a cool die alone does not end it");
+        pmp_says(&ts, AppleCpuFreqFastDieAnswer, 128u << 8, 5u, false);
+        CHECK(ts.MaxState[1] == 20u && ts.FastDieLosses == 1u && !AppleCpuFreqFastDieWanted(&ts),
+              "FD-2: a stuck PMP does not hold a cool die down");
+        AppleCpuFreqThermalUpdate(&ts, 800, 300);
+        pmp_says(&ts, AppleCpuFreqFastDieAnswer, 128u << 8, 5u, false);
+        CHECK(ts.MaxState[1] == 20u && ts.FastDieLosses == 1u, "FD-2: nor does its old word come back");
+        AppleCpuFreqThermalUpdate(&ts, 600, 300);
+        for (int i = 0; i < 100; i++)
+            pmp_says(&ts, AppleCpuFreqFastDieAnswer, 128u << 8, 5u, true);
+        CHECK(ts.MaxState[1] == held && AppleCpuFreqFastDieWanted(&ts) && ts.FastDieLosses == 1u,
+              "a hot core counts long before the SMC sees it");
+        AppleCpuFreqThermalUpdate(&ts, 800, 300);
+
+        /* PMP stopped */
+        CHECK(pmp_says(&ts, AppleCpuFreqFastDieNotRunning, 0u, 5u, false) && ts.MaxState[1] == 20u &&
+                  ts.FastDieLosses == 2u && ts.FastDieEffort == 0u,
+              "FD-2: a stopped PMP limits nothing");
+
+        /* No answer in time */
+        pmp_holds(&ts, 128u << 8);
+        pmp_says(&ts, AppleCpuFreqFastDieNoAnswer, 0u, 50u, true);
+        CHECK(ts.MaxState[1] == held && ts.FastDieLosses == 2u, "FD-2: one missing answer is no loss");
+        pmp_says(&ts, AppleCpuFreqFastDieNoAnswer, 0u, 51u, true);
+        CHECK(ts.MaxState[1] == 20u && ts.FastDieLosses == 3u, "FD-2: for more than 100 ms it is");
+
+        /* Nobody asks */
+        pmp_holds(&ts, 128u << 8);
+        CHECK(pmp_says(&ts, AppleCpuFreqFastDieNotAsked, 0u, 5u, false) && ts.MaxState[1] == 20u &&
+                  ts.FastDieLosses == 3u,
+              "FD-2: a pause drops the effort, and is no loss");
+        pmp_says(&ts, AppleCpuFreqFastDieAnswer, 200u << 8, 60000u, true);
+        CHECK(ts.MaxState[1] == 20u, "FD-2: after a pause the first stamp does not count");
+
+        /* An entry the PMP never wrote, and a stamp that reads 0 */
+        {
+            APPLE_CPUFREQ_FAST_DIE_SAMPLE never = { AppleCpuFreqFastDieAnswer, 200u << 8, 0u };
+
+            pmp_says(&ts, AppleCpuFreqFastDieNotRunning, 0u, 5u, false);
+            for (int i = 0; i < 5; i++)
+                AppleCpuFreqFastDieUpdate(&ts, &never, g_pmp_ms += 5u);
+            CHECK(ts.MaxState[1] == 20u && ts.FastDiePublications != 0u, "FD-8: stamp 0 is no publication");
+            pmp_holds(&ts, 128u << 8);
+            e = ts.FastDieLosses;
+            for (int i = 0; i < 20; i++)
+                AppleCpuFreqFastDieUpdate(&ts, &never, g_pmp_ms += 5u);
+            CHECK(ts.MaxState[1] == held && ts.FastDieLosses == e, "FD-8: no loss, and no effort");
+            pmp_says(&ts, AppleCpuFreqFastDieAnswer, 60u << 8, 5u, true);
+            CHECK(ts.FastDieEffort == 60u << 8, "FD-8: the next stamp counts");
+            for (int i = 0; i < 21; i++)
+                AppleCpuFreqFastDieUpdate(&ts, &never, g_pmp_ms += 5u);
+            CHECK(ts.MaxState[1] == 20u && ts.FastDieLosses == e + 1u, "FD-8: for more than 100 ms it is a loss");
+        }
+
+        for (int a = 9; a <= 11; a++) {
+            buf = load_file(argv[a], &len);
+            CHECK(buf != NULL, "load incomplete fastdie");
+            CHECK(AppleCpuFreqResolveProfileFromAdt(0x8142u, buf, len, &rp), "resolve incomplete fastdie");
+            free(buf);
+            CHECK(rp.AdtOppDomainMask == 0x3u && !rp.FastDie.Present,
+                  "FD-3/FD-4: no effort, swapped lanes or no voltages: no fast limit");
+            AppleCpuFreqThermalInit(&ts, &rp.Profile);
+            AppleCpuFreqThermalUseFastDie(&ts, &rp.FastDie);
+            AppleCpuFreqThermalUpdate(&ts, 1000, 300);
+            pmp_holds(&ts, 255u | 255u << 8);
+            CHECK(ts.MaxState[1] == 9u && !AppleCpuFreqFastDieWanted(&ts),
+                  "FD-4: SMC steps as before, whatever the PMP says");
+        }
+    }
+
     printf("CHECKS=%d FAILURES=%d\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
@@ -658,15 +1049,29 @@ def main() -> int:
         ]
 
         def make_adt(chip_id: int, pmgr_name: str, pmgr_props: list[tuple[str, bytes]],
-                     chosen_extra: list[tuple[str, bytes]] | None = None) -> bytes:
+                     chosen_extra: list[tuple[str, bytes]] | None = None,
+                     arm_io_extra: list[bytes] | None = None) -> bytes:
             chosen = build_adt_node(
                 "chosen",
                 [("chip-id", struct.pack("<I", chip_id))] + (chosen_extra or []),
                 [],
             )
             pmgr = build_adt_node(pmgr_name, pmgr_props, [])
-            arm_io = build_adt_node("arm-io", [], [pmgr])
+            arm_io = build_adt_node("arm-io", [], [pmgr] + (arm_io_extra or []))
             return build_adt_node("device-tree", [], [chosen, arm_io])
+
+        def fast_die_adt(effort: bytes = b"FAST-DIE-CE", lanes: tuple[bytes, ...] = (b"EACC", b"PACC_ANE"),
+                         volts: bool = True) -> bytes:
+            """T8142 with the PMP's fast die-temperature effort. The voltages are made up."""
+            ptd = b"".join(struct.pack("<4I16s", i, i, 1, 0, n)
+                           for i, n in ((2, b"PMP-STATUS"), (31, effort)))
+            ce_map = b"".join(struct.pack("<7I16s", i + 1, 0, 0, 0, 0, 0, 0, n) for i, n in enumerate(lanes))
+            nub = build_adt_node("iop-pmp-nub", [("ptd-range", ptd), ("fast-die-ctrl-ce-map", ce_map)], [])
+            props = [("voltage-states1-sram", opp_pairs(t8142_e, 800)),
+                     ("voltage-states5-sram", opp_pairs(t8142_p, 800))]
+            if volts:
+                props += [("voltage-states1", opp_pairs(t8142_e)), ("voltage-states5", opp_pairs(t8142_p))]
+            return make_adt(0x8142, "pmgr", props, arm_io_extra=[build_adt_node("pmp", [], [nub])])
 
         fixtures = {
             "t8142_full.adt": make_adt(0x8142, "pmgr", [
@@ -698,6 +1103,10 @@ def main() -> int:
                 ("voltage-states1-sram", opp_pairs(t8142_e)),
                 ("voltage-states5-sram", opp_pairs(t8142_p)),
             ], chosen_extra=[("aura,windows-cppc-v1", struct.pack("<I", 1))]),
+            "fastdie.adt": fast_die_adt(),
+            "fastdie_no_effort.adt": fast_die_adt(effort=b"FAST-DIE-OTHER"),
+            "fastdie_swapped.adt": fast_die_adt(lanes=(b"PACC_ANE", b"EACC")),
+            "fastdie_no_volts.adt": fast_die_adt(volts=False),
         }
         fixture_paths: list[str] = []
         for fname, blob in fixtures.items():
@@ -712,8 +1121,10 @@ def main() -> int:
             "clang", "-std=c11", "-Wall", "-Wextra", "-Werror",
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
             f"-I{REPO / 'drivers' / 'AppleCpuFreqPep'}",
+            f"-I{REPO / 'drivers' / 'ApplePmp'}",
             f"-I{REPO / 'common' / 'adt'}",
             str(REPO / "drivers" / "AppleCpuFreqPep" / "AppleCpuFreqCore.c"),
+            str(REPO / "drivers" / "ApplePmp" / "ApplePmpReport.c"),
             str(harness_c),
             "-o", str(harness_bin),
         ]
