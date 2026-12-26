@@ -63,7 +63,7 @@
 #define ASI_DCP_AV_OSOBJ_HDR_SIZE       48u
 #define ASI_DCP_AV_COOKIE_SIZE_V27      32u
 #define ASI_DCP_AV_COOKIE_SIZE_LEGACY   24u
-#define ASI_DCP_AV_MAX_ELEMENTS         64u
+#define ASI_DCP_AV_MAX_ELEMENTS         256u
 
 #define ASI_DCP_AV_FMT_LPCM             1u
 
@@ -81,7 +81,8 @@
 #define ASI_DCP_AV_INLINE_DESC_SIZE     8u
 #define ASI_DCP_AV_CALL_HDR_SIZE        64u
 
-/* IOReturn of a call refused while the firmware replaces the interface */
+/* IOReturn of a call refused while the firmware replaces the interface or runs out of reply space */
+#define ASI_DCP_AV_IORET_NO_SPACE       0xe00002bdu
 #define ASI_DCP_AV_IORET_NO_DEVICE      0xe00002c0u
 #define ASI_DCP_AV_IORET_OFFLINE        0xe00002d7u
 #define ASI_DCP_AV_IORET_NOT_READY      0xe00002d8u
@@ -107,6 +108,7 @@ enum asi_dcp_av_status {
     ASI_DCP_AV_ERR_PROTO = -3,
     ASI_DCP_AV_ERR_FIRMWARE = -4,
     ASI_DCP_AV_ERR_NOT_FOUND = -5,
+    ASI_DCP_AV_ERR_NOSPACE = -6,
 };
 
 enum asi_dcp_av_link_op {

@@ -652,6 +652,7 @@ TestMtpPalmTypingDwtAndWraparound(void)
 {
     APPLE_TRACKPAD_PRECISION_STATE state;
     uint8_t apple[1U + 38U + 3U * 30U];
+    uint8_t spiApple[46U + 3U * 30U];
     uint8_t report[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
     MTP_TEST_FINGER fingers[2];
     size_t length;
@@ -679,8 +680,10 @@ TestMtpPalmTypingDwtAndWraparound(void)
            AppleTrackpadPrecisionSuccess);
     assert(report[1] == 0x03U && report[10] == 0x02U);
 
-    /* Lift both, then land a brand-new contact during DWT window (t=1250 ms):
-     * immediately rejected (0x02) and stays rejected past t=1500 ms. */
+    /* Lift both, then land a brand-new small center-pad contact during DWT
+     * (t=1250 ms): temporarily held off-report (NEVER latched as 0x02 palm).
+     * When DWT expires (t=1500 ms), it cleanly releases to Confident (0x03)
+     * without requiring lift-off, and lifting does not synthesize a tap. */
     length = MakeRichMtpReport(apple, NULL, 0, 0);
     assert(AppleTrackpadPrecisionTranslateMtpAtTime(
                &state, apple, length, 1200, 1200, report) ==
@@ -690,28 +693,112 @@ TestMtpPalmTypingDwtAndWraparound(void)
     assert(AppleTrackpadPrecisionTranslateMtpAtTime(
                &state, apple, length, 1700, 1250, report) ==
            AppleTrackpadPrecisionSuccess);
-    assert(report[1] == 0x02U);
+    assert(report[48] == 0U && report[1] == 0x00U);
     fingers[0].TouchState = 4;
     length = MakeRichMtpReport(apple, fingers, 1, 0);
     assert(AppleTrackpadPrecisionTranslateMtpAtTime(
                &state, apple, length, 4200, 1500, report) ==
            AppleTrackpadPrecisionSuccess);
-    assert(report[1] == 0x02U);
+    assert(report[48] == 1U && report[1] == 0x03U);
 
-    /* Lift path 3 without tap; 6.6 s later 16-bit ScanTime wraps around to
-     * near 1100, but 64-bit NowMs=7700 ms must NOT falsely trigger DWT! */
+    /* Lifting a DWT-released contact must not synthesize a spurious tap. */
     length = MakeRichMtpReport(apple, NULL, 0, 0);
     assert(AppleTrackpadPrecisionTranslateMtpAtTime(
                &state, apple, length, 4300, 1510, report) ==
            AppleTrackpadPrecisionSuccess);
     assert(report[49] == 0U && AppleTrackpadPrecisionTakeTapRelease(&state) == 0);
 
+    /* WASD + trackpad gaming: continuous keypresses keep DWT active, yet a
+     * small center-pad aiming contact releases IMMEDIATELY (still inside DWT)
+     * once intentional pointer displacement (>= 150 raw units) is seen, and
+     * remains confident across subsequent keypresses. */
+    AppleTrackpadPrecisionNotifyKeyActivity(&state, 2000);
+    fingers[0] = (MTP_TEST_FINGER){ 5, 3, 2, 0, 3000, 700, 600, 450, 400 };
+    length = MakeRichMtpReport(apple, fingers, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 5000, 2050, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 0U);
+    fingers[0].TouchState = 4;
+    fingers[0].X = 180;
+    length = MakeRichMtpReport(apple, fingers, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 5080, 2058, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 1U && report[1] == 0x03U);
+    AppleTrackpadPrecisionNotifyKeyActivity(&state, 2060);
+    fingers[0].X = 320;
+    length = MakeRichMtpReport(apple, fingers, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 5160, 2066, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 1U && report[1] == 0x03U);
+    length = MakeRichMtpReport(apple, NULL, 0, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 5240, 2074, report) ==
+           AppleTrackpadPrecisionSuccess);
+
+    /* Edge-zone resting palm arriving during DWT STILL permanently latches as
+     * 0x02 even after DWT expires and even if it shifts slightly. */
+    AppleTrackpadPrecisionNotifyKeyActivity(&state, 3000);
+    fingers[0] = (MTP_TEST_FINGER){ 6, 3, 2, -5600, 3000, 700, 600, 450, 400 };
+    length = MakeRichMtpReport(apple, fingers, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 6000, 3050, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 1U && report[1] == 0x02U);
+    fingers[0].TouchState = 4;
+    fingers[0].X = -5300;
+    length = MakeRichMtpReport(apple, fingers, 1, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 9500, 3400, report) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(report[48] == 1U && report[1] == 0x02U);
+    length = MakeRichMtpReport(apple, NULL, 0, 0);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 9600, 3410, report) ==
+           AppleTrackpadPrecisionSuccess);
+
+    /* 6.6 s later 16-bit ScanTime wraps around to near 1100, but 64-bit
+     * NowMs=10000 ms must NOT falsely trigger DWT! */
     fingers[0] = (MTP_TEST_FINGER){ 4, 3, 2, 0, 3000, 700, 600, 450, 400 };
     length = MakeRichMtpReport(apple, fingers, 1, 0);
     assert(AppleTrackpadPrecisionTranslateMtpAtTime(
-               &state, apple, length, 1150, 7700, report) ==
+               &state, apple, length, 1150, 10000, report) ==
            AppleTrackpadPrecisionSuccess);
-    assert(report[1] == 0x03U);
+    assert(report[48] == 1U && report[1] == 0x03U);
+
+    /* SPI parity: unified non-latching DWT policy via TranslateAtTime. */
+    AppleTrackpadPrecisionReset(&state);
+    AppleTrackpadPrecisionNotifyKeyActivity(&state, 4000);
+    {
+        const int16_t centerStart[] = { 0, 3000 };
+        const int16_t centerMoved[] = { 200, 3000 };
+        const int16_t edgeTouch[] = { -5600, 3000 };
+
+        length = MakeReport(spiApple, centerStart, 1, 0);
+        assert(AppleTrackpadPrecisionTranslateAtTime(
+                   &state, spiApple, length, 100, 4050, report) ==
+               AppleTrackpadPrecisionSuccess);
+        assert(report[48] == 0U);
+
+        length = MakeReport(spiApple, centerMoved, 1, 0);
+        assert(AppleTrackpadPrecisionTranslateAtTime(
+                   &state, spiApple, length, 180, 4058, report) ==
+               AppleTrackpadPrecisionSuccess);
+        assert(report[48] == 1U && report[1] == 0x03U);
+
+        length = MakeReport(spiApple, NULL, 0, 0);
+        assert(AppleTrackpadPrecisionTranslateAtTime(
+                   &state, spiApple, length, 260, 4066, report) ==
+               AppleTrackpadPrecisionSuccess);
+
+        length = MakeReport(spiApple, edgeTouch, 1, 0);
+        assert(AppleTrackpadPrecisionTranslateAtTime(
+                   &state, spiApple, length, 340, 4080, report) ==
+               AppleTrackpadPrecisionSuccess);
+        assert(report[48] == 1U && report[1] == 0x02U);
+    }
 }
 
 static void

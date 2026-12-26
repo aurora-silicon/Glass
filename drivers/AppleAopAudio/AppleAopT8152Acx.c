@@ -17,6 +17,7 @@
 
 #include "AppleAopAudio.h"
 #include "AppleAopT8152.h"
+#include "AppleAopT6030Core.h"
 
 /* Same minimal SDK-header shim as AppleAopAcx.c (no FPU usage anywhere). */
 #ifndef CDECL
@@ -120,6 +121,75 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(T8152_STREAM_CTX, T8152GetStreamCtx)
 /*  DMA Timer Data Pump (called under State->DmaLock at DISPATCH_LEVEL)     */
 /* ======================================================================== */
 
+/* Pure-integer float32 converters (ZERO FPU / NEON instructions). */
+static VOID T8152ConvertCinFloatFrames(const int32_t *Src1ChS32, PUCHAR Dst, ULONG Frames)
+{
+    uint32_t *out = (uint32_t *)Dst;
+    ULONG f;
+
+    for (f = 0u; f < Frames; f++)
+        out[f] = ntasi_t6030_s32_to_f32bits(Src1ChS32[f]);
+}
+
+static VOID T8152ConvertFloatRenderFrames(const UCHAR *Src, int32_t *Dst, ULONG Frames,
+                                          ULONG Channels, ULONG Slots,
+                                          NTASI_T8152_STREAM_KIND Kind)
+{
+    ULONG f;
+    ULONG c;
+
+    if (Kind == NtasiT8152StreamCout) {
+        for (f = 0u; f < Frames; f++) {
+            uint32_t lBits, rBits;
+            RtlCopyMemory(&lBits, Src + (SIZE_T)(f * 2u + 0u) * 4u, sizeof(lBits));
+            RtlCopyMemory(&rBits, Src + (SIZE_T)(f * 2u + 1u) * 4u, sizeof(rBits));
+            Dst[f * 2u + 0u] = ntasi_t8152_f32bits_to_s32(lBits) >> 8;
+            Dst[f * 2u + 1u] = ntasi_t8152_f32bits_to_s32(rBits) >> 8;
+        }
+        return;
+    }
+
+    if (Channels == Slots) {
+        /* 4ch->4ch (J813) or 6ch->6ch (J815/J704) direct multi-lane mapping */
+        for (f = 0u; f < Frames; f++) {
+            for (c = 0u; c < Slots; c++) {
+                uint32_t bits;
+                RtlCopyMemory(&bits, Src + (SIZE_T)(f * Slots + c) * 4u, sizeof(bits));
+                Dst[f * Slots + c] = ntasi_t8152_f32bits_to_s32(bits) >> 8;
+            }
+        }
+        return;
+    }
+
+    /* Stereo float32 -> 4-slot or 6-slot speaker TDM */
+    for (f = 0u; f < Frames; f++) {
+        uint32_t lBits, rBits;
+        int32_t left, right;
+        RtlCopyMemory(&lBits, Src + (SIZE_T)(f * 2u + 0u) * 4u, sizeof(lBits));
+        RtlCopyMemory(&rBits, Src + (SIZE_T)(f * 2u + 1u) * 4u, sizeof(rBits));
+        left = ntasi_t8152_f32bits_to_s32(lBits) >> 8;
+        right = ntasi_t8152_f32bits_to_s32(rBits) >> 8;
+        for (c = 0u; c < Slots; c++)
+            Dst[f * Slots + c] = ((c & 1u) == 0u) ? left : right;
+    }
+}
+
+static VOID T8152QueuePacketNotifyLocked(PNTASI_T8152_ACX_STREAM_HOOK Hook,
+                                         ULONG Completed, ULONGLONG Qpc)
+{
+    if (Hook->State != NULL &&
+        Hook->State->PendingNotifyCount < NTASI_T8152_MAX_PENDING_NOTIFIES) {
+        NTASI_T8152_PACKET_NOTIFY *pn =
+            &Hook->State->PendingNotifies[Hook->State->PendingNotifyCount++];
+        WdfObjectReference(Hook->Stream);
+        pn->Stream = Hook->Stream;
+        pn->Packet = Completed;
+        pn->Qpc = Qpc;
+    } else {
+        (VOID)AcxRtStreamNotifyPacketComplete(Hook->Stream, Completed, Qpc);
+    }
+}
+
 VOID AppleAopT8152AcxDeliverCaptureLocked(PNTASI_T8152_ACX_STREAM_HOOK Hook,
                                           const VOID *DmaData,
                                           ULONG Frames,
@@ -154,7 +224,10 @@ VOID AppleAopT8152AcxDeliverCaptureLocked(PNTASI_T8152_ACX_STREAM_HOOK Hook,
                                             Hook->IsFloat != FALSE);
         } else if (Kind == NtasiT8152StreamCin) {
             const int32_t *src = ((const int32_t *)DmaData) + (SIZE_T)srcFrame;
-            ntasi_t8152_convert_cin_frames(src, dst, chunkFrames, Hook->BitsPerSample);
+            if (Hook->IsFloat && Hook->BitsPerSample == 32u)
+                T8152ConvertCinFloatFrames(src, dst, chunkFrames);
+            else
+                ntasi_t8152_convert_cin_frames(src, dst, chunkFrames, Hook->BitsPerSample);
         }
 
         Hook->ByteOffset += chunkFrames * Hook->FrameBytes;
@@ -172,8 +245,7 @@ VOID AppleAopT8152AcxDeliverCaptureLocked(PNTASI_T8152_ACX_STREAM_HOOK Hook,
             if (Hook->ByteOffset >= totalBytes)
                 Hook->ByteOffset = 0u;
 
-            (VOID)AcxRtStreamNotifyPacketComplete(Hook->Stream, completed,
-                                                  Hook->LastPacketQpc);
+            T8152QueuePacketNotifyLocked(Hook, completed, Hook->LastPacketQpc);
         }
     }
 }
@@ -228,6 +300,8 @@ ULONG AppleAopT8152AcxFetchRenderLocked(PNTASI_T8152_ACX_STREAM_HOOK Hook,
         if (silence) {
             RtlZeroMemory(dst, (SIZE_T)chunkFrames * slots * sizeof(int32_t));
             Hook->UnderrunFrames += chunkFrames;
+        } else if (Hook->IsFloat && Hook->BitsPerSample == 32u) {
+            T8152ConvertFloatRenderFrames(src, dst, chunkFrames, Hook->Channels, slots, Kind);
         } else if (Kind == NtasiT8152StreamSpkr && Hook->SpkrSlots == NTASI_T8142_J815_SPKR_SLOTS &&
                    Hook->Channels == NTASI_T8142_J815_SPKR_SLOTS) {
             ntasi_t8142_convert_6ch_to_spkr_frames(src, dst, chunkFrames, Hook->BitsPerSample);
@@ -257,8 +331,7 @@ ULONG AppleAopT8152AcxFetchRenderLocked(PNTASI_T8152_ACX_STREAM_HOOK Hook,
             if (Hook->ByteOffset >= totalBytes)
                 Hook->ByteOffset = 0u;
 
-            (VOID)AcxRtStreamNotifyPacketComplete(Hook->Stream, completed,
-                                                  Hook->LastPacketQpc);
+            T8152QueuePacketNotifyLocked(Hook, completed, Hook->LastPacketQpc);
         }
     }
     Hook->LastFetchFrames = produced;
@@ -350,10 +423,12 @@ static NTSTATUS T8152PopulateFormatList(PNTASI_AOP_T8152_STATE State,
         break;
 
     case NtasiT8152StreamCout:
-        /* Stereo 48 kHz: 32-bit (24 valid) default, 32-bit (32 valid), 24-bit, 16-bit. */
+        /* Stereo 48 kHz: 32-bit (24 valid) default, 32/32 PCM, 32-bit float, 24-bit, 16-bit. */
         status = T8152AddFormat(Device, List, 2u, 32u, 24u, maskStereo, FALSE, TRUE);
         if (NT_SUCCESS(status))
             status = T8152AddFormat(Device, List, 2u, 32u, 32u, maskStereo, FALSE, FALSE);
+        if (NT_SUCCESS(status))
+            status = T8152AddFormat(Device, List, 2u, 32u, 32u, maskStereo, TRUE, FALSE);
         if (NT_SUCCESS(status))
             status = T8152AddFormat(Device, List, 2u, 24u, 24u, maskStereo, FALSE, FALSE);
         if (NT_SUCCESS(status))
@@ -363,20 +438,24 @@ static NTSTATUS T8152PopulateFormatList(PNTASI_AOP_T8152_STATE State,
     case NtasiT8152StreamSpkr:
         if (State->Prof.Board == NtasiAopBoardJ813) {
             /* T8142: 4 (J813) or 6 (J815) distinct speaker lanes fed by sgv2_apo.dll. */
-            ULONG spkrCh = State->Prof.SpkrSlots;
+            WORD spkrCh = (WORD)State->Prof.SpkrSlots;
             DWORD spkrMask = (spkrCh == NTASI_T8142_J815_SPKR_SLOTS) ? mask51 : maskQuad;
             status = T8152AddFormat(Device, List, spkrCh, 32u, 24u, spkrMask, FALSE, TRUE);
             if (NT_SUCCESS(status))
                 status = T8152AddFormat(Device, List, spkrCh, 32u, 32u, spkrMask, FALSE, FALSE);
             if (NT_SUCCESS(status))
+                status = T8152AddFormat(Device, List, spkrCh, 32u, 32u, spkrMask, TRUE, FALSE);
+            if (NT_SUCCESS(status))
                 status = T8152AddFormat(Device, List, spkrCh, 24u, 24u, spkrMask, FALSE, FALSE);
             if (NT_SUCCESS(status))
                 status = T8152AddFormat(Device, List, spkrCh, 16u, 16u, spkrMask, FALSE, FALSE);
         } else {
-            /* J804: Stereo 48 kHz: 32-bit (24 valid) default, 32/32, 24/24, 16/16. */
+            /* J804: Stereo 48 kHz: 32-bit (24 valid) default, 32/32 PCM, 32-bit float, 24/24, 16/16. */
             status = T8152AddFormat(Device, List, 2u, 32u, 24u, maskStereo, FALSE, TRUE);
             if (NT_SUCCESS(status))
                 status = T8152AddFormat(Device, List, 2u, 32u, 32u, maskStereo, FALSE, FALSE);
+            if (NT_SUCCESS(status))
+                status = T8152AddFormat(Device, List, 2u, 32u, 32u, maskStereo, TRUE, FALSE);
             if (NT_SUCCESS(status))
                 status = T8152AddFormat(Device, List, 2u, 24u, 24u, maskStereo, FALSE, FALSE);
             if (NT_SUCCESS(status))
@@ -385,8 +464,10 @@ static NTSTATUS T8152PopulateFormatList(PNTASI_AOP_T8152_STATE State,
         break;
 
     case NtasiT8152StreamCin:
-        /* Mono 48 kHz headset mic: 32-bit (24 valid) default, 24-bit, 16-bit. */
+        /* Mono 48 kHz headset mic: 32-bit (24 valid) default, 32-bit float, 24-bit, 16-bit. */
         status = T8152AddFormat(Device, List, 1u, 32u, 24u, SPEAKER_FRONT_CENTER, FALSE, TRUE);
+        if (NT_SUCCESS(status))
+            status = T8152AddFormat(Device, List, 1u, 32u, 32u, SPEAKER_FRONT_CENTER, TRUE, FALSE);
         if (NT_SUCCESS(status))
             status = T8152AddFormat(Device, List, 1u, 24u, 24u, SPEAKER_FRONT_CENTER, FALSE, FALSE);
         if (NT_SUCCESS(status))
@@ -522,7 +603,9 @@ static NTSTATUS T8152EvtStreamGetHwLatency(ACXSTREAM Stream, ULONG *FifoSize, UL
     PT8152_STREAM_CTX ctx = T8152GetStreamCtx(Stream);
 
     *FifoSize = (ctx != NULL && ctx->Kind == NtasiT8152StreamHpai) ? 16u : 0x240u;
-    *Delay = (NTASI_T8152_DMA_TIMER_MS + 10u) * 10000u;
+    /* 2 in-flight 5 ms periods -> 5 ms hardware queueing delay + 2 ms high-res
+     * DMA timer = 7 ms total latency (<= 10 ms target). */
+    *Delay = (NTASI_T8152_DMA_TIMER_MS + 5u) * 10000u;
     return STATUS_SUCCESS;
 }
 
@@ -814,44 +897,56 @@ static NTSTATUS T8152EvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit
     bits = AcxDataFormatGetBitsPerSample(StreamFormat);
     subFmt = AcxDataFormatGetSubFormat(StreamFormat);
     isFloat = IsEqualGUID(&subFmt, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) ? TRUE : FALSE;
-    isRender = (kind == NtasiT8152StreamCout || kind == NtasiT8152StreamSpkr) ? TRUE : FALSE;
+    {
+        BOOLEAN isPcm = IsEqualGUID(&subFmt, &KSDATAFORMAT_SUBTYPE_PCM) ? TRUE : FALSE;
+        isRender = (kind == NtasiT8152StreamCout || kind == NtasiT8152StreamSpkr) ? TRUE : FALSE;
 
-    if (rate != 48000u) {
-        AppleAopT8152RecordStreamDiag(st, (ULONG)kind, 11u, STATUS_NOT_SUPPORTED, rate);
-        return STATUS_NOT_SUPPORTED;
-    }
+        if (rate != 48000u) {
+            AppleAopT8152RecordStreamDiag(st, (ULONG)kind, 11u, STATUS_NOT_SUPPORTED, rate);
+            return STATUS_NOT_SUPPORTED;
+        }
 
-    if (kind == NtasiT8152StreamHpai) {
-        BOOLEAN ok = (channels == 3u && bits == 32u && isFloat) ||
-                     (channels == 2u && bits == 32u && isFloat) ||
-                     (channels == 2u && bits == 32u && !isFloat) ||
-                     (channels == 2u && bits == 16u && !isFloat);
-        if (!ok) {
-            AppleAopT8152RecordStreamDiag(st, (ULONG)kind, 12u, STATUS_NOT_SUPPORTED,
-                                          (channels << 16) | (bits << 8) | (isFloat ? 1u : 0u));
+        if (kind == NtasiT8152StreamHpai) {
+            BOOLEAN ok = (channels == 3u && bits == 32u && isFloat) ||
+                         (channels == 2u && bits == 32u && isFloat) ||
+                         (channels == 2u && bits == 32u && isPcm) ||
+                         (channels == 2u && bits == 16u && isPcm);
+            if (!ok) {
+                AppleAopT8152RecordStreamDiag(st, (ULONG)kind, 12u, STATUS_NOT_SUPPORTED,
+                                              (channels << 16) | (bits << 8) | (isFloat ? 1u : 0u));
+                return STATUS_NOT_SUPPORTED;
+            }
+        } else if (kind == NtasiT8152StreamCout) {
+            BOOLEAN ok = (channels == 2u) &&
+                         ((isPcm && (bits == 16u || bits == 24u || bits == 32u)) ||
+                          (isFloat && bits == 32u));
+            if (!ok) {
+                AppleAopT8152RecordStreamDiag(st, (ULONG)kind, 12u, STATUS_NOT_SUPPORTED,
+                                              (channels << 16) | (bits << 8) | (isFloat ? 1u : 0u));
+                return STATUS_NOT_SUPPORTED;
+            }
+        } else if (kind == NtasiT8152StreamSpkr) {
+            ULONG wantCh = (st->Prof.Board == NtasiAopBoardJ813) ? st->Prof.SpkrSlots : 2u;
+            BOOLEAN ok = (channels == wantCh) &&
+                         ((isPcm && (bits == 16u || bits == 24u || bits == 32u)) ||
+                          (isFloat && bits == 32u));
+            if (!ok) {
+                AppleAopT8152RecordStreamDiag(st, (ULONG)kind, 12u, STATUS_NOT_SUPPORTED,
+                                              (channels << 16) | (bits << 8) | (isFloat ? 1u : 0u));
+                return STATUS_NOT_SUPPORTED;
+            }
+        } else if (kind == NtasiT8152StreamCin) {
+            BOOLEAN ok = (channels == 1u) &&
+                         ((isPcm && (bits == 16u || bits == 24u || bits == 32u)) ||
+                          (isFloat && bits == 32u));
+            if (!ok) {
+                AppleAopT8152RecordStreamDiag(st, (ULONG)kind, 12u, STATUS_NOT_SUPPORTED,
+                                              (channels << 16) | (bits << 8) | (isFloat ? 1u : 0u));
+                return STATUS_NOT_SUPPORTED;
+            }
+        } else {
             return STATUS_NOT_SUPPORTED;
         }
-    } else if (kind == NtasiT8152StreamCout) {
-        if (isFloat || channels != 2u || (bits != 16u && bits != 24u && bits != 32u)) {
-            AppleAopT8152RecordStreamDiag(st, (ULONG)kind, 12u, STATUS_NOT_SUPPORTED,
-                                          (channels << 16) | (bits << 8) | (isFloat ? 1u : 0u));
-            return STATUS_NOT_SUPPORTED;
-        }
-    } else if (kind == NtasiT8152StreamSpkr) {
-        ULONG wantCh = (st->Prof.Board == NtasiAopBoardJ813) ? st->Prof.SpkrSlots : 2u;
-        if (isFloat || channels != wantCh || (bits != 16u && bits != 24u && bits != 32u)) {
-            AppleAopT8152RecordStreamDiag(st, (ULONG)kind, 12u, STATUS_NOT_SUPPORTED,
-                                          (channels << 16) | (bits << 8) | (isFloat ? 1u : 0u));
-            return STATUS_NOT_SUPPORTED;
-        }
-    } else if (kind == NtasiT8152StreamCin) {
-        if (isFloat || channels != 1u || (bits != 16u && bits != 24u && bits != 32u)) {
-            AppleAopT8152RecordStreamDiag(st, (ULONG)kind, 12u, STATUS_NOT_SUPPORTED,
-                                          (channels << 16) | (bits << 8) | (isFloat ? 1u : 0u));
-            return STATUS_NOT_SUPPORTED;
-        }
-    } else {
-        return STATUS_NOT_SUPPORTED;
     }
 
     ACX_STREAM_CALLBACKS_INIT(&streamCb);
@@ -895,6 +990,7 @@ static NTSTATUS T8152EvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit
     RtlZeroMemory(sctx, sizeof(*sctx));
     sctx->State = st;
     sctx->Kind = kind;
+    sctx->Hook.State = st;
     sctx->Hook.Stream = stream;
     sctx->Hook.Channels = channels;
     sctx->Hook.BitsPerSample = bits;

@@ -50,7 +50,7 @@ AppleUsb4DisplayStateCallback(
         if (ctx->PollTimer != NULL)
             WdfTimerStop(ctx->PollTimer, FALSE);
     } else if (prev != 0 && !ctx->Stopping && ctx->PollTimer != NULL) {
-        WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(200));
+        WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(APPLE_USB4_POLL_FAST_MS));
     }
     return STATUS_SUCCESS;
 }
@@ -3868,7 +3868,7 @@ static uint32_t BuildCableInfoFromTypec(const APPLE_TYPEC_PORT_STATUS *Tp)
     return info;
 }
 
-static void PollAllPorts(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
+static ULONG PollAllPorts(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
 {
     LONG preQuiesceGen[APPLE_USB4_MAX_PORTS];
     for (uint32_t p = 0; p < APPLE_USB4_MAX_PORTS; p++) {
@@ -3877,11 +3877,12 @@ static void PollAllPorts(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
 
     APPLE_TYPEC_STATUS_RESPONSE typec;
     BOOLEAN haveTypec = NT_SUCCESS(QueryTypecStatus(&typec));
+    ULONG nextPollMs = APPLE_USB4_POLL_IDLE_MS;
 
     WdfWaitLockAcquire(Ctx->Lock, NULL);
     if (Ctx->Stopping) {
         WdfWaitLockRelease(Ctx->Lock);
-        return;
+        return 0u;
     }
     Ctx->PollTicks++;
 
@@ -3933,16 +3934,36 @@ static void PollAllPorts(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
                                                      (uint32_t)port->DartApciecLen,
                                                      &port->DartApciecState);
         }
+
+        /* Adaptive cadence: fast 200 ms during bring-up/XDomain/TBIP login,
+         * 500 ms for steady-state tunnels/connected TBIP, 1000 ms when idle. */
+        if (port->State != APPLE_USB4_STATE_OFF && port->State != APPLE_USB4_STATE_ERROR) {
+            BOOLEAN steadyState = (BOOLEAN)(
+                (port->State == APPLE_USB4_STATE_TUNNELS_UP && port->PeerEnumerated) ||
+                (port->State == APPLE_USB4_STATE_XDOMAIN &&
+                 port->TbIpState == APPLE_USB4_TBIP_CONNECTED));
+            ULONG portPollMs = steadyState ? APPLE_USB4_POLL_ACTIVE_MS
+                                           : APPLE_USB4_POLL_FAST_MS;
+            if (portPollMs < nextPollMs) {
+                nextPollMs = portPollMs;
+            }
+        }
     }
 
     WdfWaitLockRelease(Ctx->Lock);
+    return nextPollMs;
 }
 
 VOID AppleUsb4EvtPollWorkItem(WDFWORKITEM WorkItem)
 {
     PAPPLE_USB4_DEVICE_CONTEXT ctx = AppleUsb4GetContext(WdfWorkItemGetParentObject(WorkItem));
     if (!ctx->Stopping) {
-        PollAllPorts(ctx);
+        ULONG nextMs = PollAllPorts(ctx);
+        if (nextMs != 0u && !ctx->Stopping &&
+            InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0 &&
+            ctx->PollTimer != NULL) {
+            WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(nextMs));
+        }
     }
 }
 
@@ -4175,6 +4196,11 @@ VOID AppleUsb4EvtIoDeviceControl(
                 } else {
                     ctx->Ports[req->PortIndex].ManualOverride = TRUE;
                     st = AcioStartPort(ctx, &ctx->Ports[req->PortIndex], cable);
+                    if (NT_SUCCESS(st) && ctx->PollTimer != NULL &&
+                        InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0) {
+                        WdfTimerStart(ctx->PollTimer,
+                                      WDF_REL_TIMEOUT_IN_MS(APPLE_USB4_POLL_FAST_MS));
+                    }
                 }
                 WdfWaitLockRelease(ctx->Lock);
             }
@@ -4239,6 +4265,11 @@ VOID AppleUsb4EvtIoDeviceControl(
                     st = STATUS_DEVICE_NOT_READY; /* README U5 */
                 } else {
                     Usb4ProbeLinkAndTunnels(ctx, &ctx->Ports[req->PortIndex]);
+                    if (ctx->PollTimer != NULL &&
+                        InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0) {
+                        WdfTimerStart(ctx->PollTimer,
+                                      WDF_REL_TIMEOUT_IN_MS(APPLE_USB4_POLL_FAST_MS));
+                    }
                     st = STATUS_SUCCESS;
                 }
                 WdfWaitLockRelease(ctx->Lock);
@@ -4648,9 +4679,8 @@ NTSTATUS AppleUsb4EvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSt
     ctx->Stopping = FALSE;
     if (ctx->PollWorkItem) {
         WdfWorkItemEnqueue(ctx->PollWorkItem);
-    }
-    if (ctx->PollTimer && InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0) {
-        WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(200));
+    } else if (ctx->PollTimer && InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0) {
+        WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(APPLE_USB4_POLL_FAST_MS));
     }
     return STATUS_SUCCESS;
 }
@@ -4659,11 +4689,17 @@ NTSTATUS AppleUsb4EvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState
 {
     PAPPLE_USB4_DEVICE_CONTEXT ctx = AppleUsb4GetContext(Device);
     ctx->Stopping = TRUE;
+    KeMemoryBarrier();
     if (ctx->PollTimer) {
         WdfTimerStop(ctx->PollTimer, TRUE);
     }
     if (ctx->PollWorkItem) {
         WdfWorkItemFlush(ctx->PollWorkItem);
+    }
+    /* Re-stop after flushing PollWorkItem in case a racing work item re-armed
+     * the one-shot timer immediately before observing ctx->Stopping = TRUE. */
+    if (ctx->PollTimer) {
+        WdfTimerStop(ctx->PollTimer, TRUE);
     }
     /* Taking Lock also fences any hardware IOCTL already past its Stopping check. */
     WdfWaitLockAcquire(ctx->Lock, NULL);
@@ -4744,7 +4780,8 @@ NTSTATUS AppleUsb4EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     }
 
     WDF_TIMER_CONFIG tmrCfg;
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&tmrCfg, AppleUsb4EvtPollTimer, 200);
+    WDF_TIMER_CONFIG_INIT(&tmrCfg, AppleUsb4EvtPollTimer);
+    tmrCfg.TolerableDelay = APPLE_USB4_POLL_COALESCE_MS;
     WDF_OBJECT_ATTRIBUTES tmrAttrs;
     WDF_OBJECT_ATTRIBUTES_INIT(&tmrAttrs);
     tmrAttrs.ParentObject = device;

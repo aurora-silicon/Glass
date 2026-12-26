@@ -1604,23 +1604,27 @@ NTSTATUS AppleAopCaptureStart(PNTASI_AOP_ADAPTER Adapter)
     AppleAopAdmacWrite(Adapter, ntasi_admac_reg_chan_fifoctl(channel), fifoctl);
 
     /*
-     * Mask the channel's interrupt at the AOP instance's OWN output index.
-     * Index 2, not 1.  This driver polls, so the mask is set to zero
-     * deliberately: an unmasked line with no ISR connected would be a
-     * permanently asserted level interrupt nobody acknowledges.
+     * Clear any stale channel status at the AOP instance's IRQ output index (2),
+     * keeping the interrupt masked until descriptors are primed. Unmask only
+     * when a hardware ADMAC interrupt is connected and enabled.
      */
     AppleAopAdmacWrite(Adapter, ntasi_admac_reg_chan_intmask(channel, irqIndex), 0);
+    AppleAopAdmacWrite(Adapter, ntasi_admac_reg_chan_intstatus(channel, irqIndex),
+                       NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
 
     /*
      * Everything above ran at PASSIVE_LEVEL without the ring spin lock, because
      * the power transitions are EPIC calls: they allocate, they poll for
      * milliseconds, and they must not happen under a spin lock.  Only the ring
-     * state below is shared with the poll timer.
+     * state below is shared with the poll timer / ADMAC DPC.
      */
     WdfSpinLockAcquire(Adapter->HwLock);
     Adapter->Submitted = 0;
     Adapter->PacketsCompleted = 0;
     Adapter->LastPeriodIndex = 0;
+    Adapter->CaptureTimerWatchdogMode = FALSE;
+    Adapter->LastTimerIrqCount = InterlockedCompareExchange(&Adapter->AdmacIrqCount, 0, 0);
+    Adapter->LastTimerPackets = 0;
 
     /* Prime the descriptor ring; it is 4 slots deep. */
     for (index = 0; index < NTASI_ADMAC_RING_DEPTH && index < Adapter->Plan.periods;
@@ -1635,6 +1639,14 @@ NTSTATUS AppleAopCaptureStart(PNTASI_AOP_ADAPTER Adapter)
     AppleAopAdmacWrite(Adapter, ntasi_admac_reg_start_for(channel),
                        ntasi_admac_start_stop_bit(channel));
     Adapter->CaptureRunning = TRUE;
+    KeMemoryBarrier();
+    if (Adapter->AdmacIrqConnected &&
+        InterlockedCompareExchange(&Adapter->AdmacIrqEnabled, 0, 0) != 0) {
+        AppleAopAdmacWrite(Adapter, ntasi_admac_reg_chan_intstatus(channel, irqIndex),
+                           NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
+        AppleAopAdmacWrite(Adapter, ntasi_admac_reg_chan_intmask(channel, irqIndex),
+                           NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
+    }
     WdfSpinLockRelease(Adapter->HwLock);
 
     WdfTimerStart(Adapter->CaptureTimer,
@@ -1652,6 +1664,7 @@ NTSTATUS AppleAopCaptureStart(PNTASI_AOP_ADAPTER Adapter)
 VOID AppleAopCaptureStop(PNTASI_AOP_ADAPTER Adapter)
 {
     ULONG channel = ntasi_aop_capture_channel();
+    ULONG irqIndex = ntasi_aop_capture_irq_index();
 
     WdfSpinLockAcquire(Adapter->HwLock);
     if (!Adapter->CaptureRunning) {
@@ -1659,6 +1672,11 @@ VOID AppleAopCaptureStop(PNTASI_AOP_ADAPTER Adapter)
         return;
     }
     Adapter->CaptureRunning = FALSE;
+    if (Adapter->Mapped[NTASI_AOP_RES_ADMAC] != NULL) {
+        AppleAopAdmacWrite(Adapter, ntasi_admac_reg_chan_intmask(channel, irqIndex), 0);
+        AppleAopAdmacWrite(Adapter, ntasi_admac_reg_chan_intstatus(channel, irqIndex),
+                           NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
+    }
     WdfSpinLockRelease(Adapter->HwLock);
 
     WdfTimerStop(Adapter->CaptureTimer, TRUE);
@@ -1717,7 +1735,10 @@ NTSTATUS AppleAopCapturePosition(PNTASI_AOP_ADAPTER Adapter, PULONG Position)
  * doing it on a timer costs latency and nothing else, which is exactly the
  * trade that lets first light happen without a GSIV.
  */
-VOID AppleAopCapturePoll(PNTASI_AOP_ADAPTER Adapter)
+static BOOLEAN AppleAopCapturePollLocked(PNTASI_AOP_ADAPTER Adapter,
+                                         ACXSTREAM *OutStream,
+                                         ULONGLONG *OutPacket,
+                                         ULONGLONG *OutQpc)
 {
     ULONG channel = ntasi_aop_capture_channel();
     ULONG reports = 0;
@@ -1725,23 +1746,13 @@ VOID AppleAopCapturePoll(PNTASI_AOP_ADAPTER Adapter)
     ULONG periodIndex;
     ULONG index;
 
+    if (OutStream != NULL)
+        *OutStream = NULL;
     if (!Adapter->CaptureRunning)
-        return;
+        return FALSE;
 
     (VOID)AppleAopCaptureResidue(Adapter, &reports);
     Adapter->Telemetry.PollTicks++;
-    /*
-     * MSI NEVER DELIVERS ON THIS PLATFORM, so this timer is the capture path's
-     * only completion drain -- the same rule Bluetooth runs under.  With this
-     * bit clear, PollTicks/PollOverruns/PacketsCompleted all being 0 means the
-     * DPC never ran; with it set, 0 packets against a non-zero tick count is a
-     * real "the timer fires but ADMAC completes nothing" measurement.  Those
-     * are different faults and they must not share a representation.
-     *
-     * These three counters are written at DISPATCH_LEVEL and are NOT flushed
-     * here -- AppleAopPublishTelemetry is PASSIVE-only.  They reach the
-     * registry when the next PnP callback publishes, i.e. at RELEASED.
-     */
     Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_POLL;
 
     for (index = 0; index < reports && index < NTASI_ADMAC_RING_DEPTH; index++) {
@@ -1752,9 +1763,9 @@ VOID AppleAopCapturePoll(PNTASI_AOP_ADAPTER Adapter)
     }
 
     if (!NT_SUCCESS(AppleAopCapturePosition(Adapter, &position)))
-        return;
+        return FALSE;
     if (Adapter->Plan.period_bytes == 0)
-        return;
+        return FALSE;
 
     periodIndex = position / Adapter->Plan.period_bytes;
     if (periodIndex != Adapter->LastPeriodIndex) {
@@ -1767,13 +1778,70 @@ VOID AppleAopCapturePoll(PNTASI_AOP_ADAPTER Adapter)
         Adapter->LastPeriodIndex = periodIndex;
         Adapter->Telemetry.PacketsCompleted = Adapter->PacketsCompleted;
 
-        if (Adapter->Stream != NULL) {
+        if (Adapter->Stream != NULL && OutStream != NULL &&
+            OutPacket != NULL && OutQpc != NULL) {
             LARGE_INTEGER qpc = KeQueryPerformanceCounter(NULL);
 
-            (VOID)AcxRtStreamNotifyPacketComplete(Adapter->Stream,
-                                                  Adapter->PacketsCompleted - 1ull,
-                                                  (ULONGLONG)qpc.QuadPart);
+            WdfObjectReference(Adapter->Stream);
+            *OutStream = Adapter->Stream;
+            *OutPacket = Adapter->PacketsCompleted - 1ull;
+            *OutQpc = (ULONGLONG)qpc.QuadPart;
+            return TRUE;
         }
+    }
+    return FALSE;
+}
+
+VOID AppleAopCapturePoll(PNTASI_AOP_ADAPTER Adapter)
+{
+    ACXSTREAM notifyStream = NULL;
+    ULONGLONG notifyPacket = 0;
+    ULONGLONG notifyQpc = 0;
+
+    if (AppleAopCapturePollLocked(Adapter, &notifyStream, &notifyPacket, &notifyQpc) &&
+        notifyStream != NULL) {
+        (VOID)AcxRtStreamNotifyPacketComplete(notifyStream, notifyPacket, notifyQpc);
+        WdfObjectDereference(notifyStream);
+    }
+}
+
+VOID AppleAopServiceCapture(PNTASI_AOP_ADAPTER Adapter, BOOLEAN FromTimer)
+{
+    ACXSTREAM notifyStream = NULL;
+    ULONGLONG notifyPacket = 0;
+    ULONGLONG notifyQpc = 0;
+    BOOLEAN notify;
+
+    if (Adapter == NULL)
+        return;
+
+    WdfSpinLockAcquire(Adapter->HwLock);
+    notify = AppleAopCapturePollLocked(Adapter, &notifyStream, &notifyPacket, &notifyQpc);
+    if (FromTimer && Adapter->CaptureRunning && Adapter->CaptureTimer != NULL) {
+        LONG irqCount = InterlockedCompareExchange(&Adapter->AdmacIrqCount, 0, 0);
+        ULONG nextMs;
+
+        if (Adapter->AdmacIrqConnected && irqCount > 0) {
+            if (irqCount != Adapter->LastTimerIrqCount) {
+                Adapter->CaptureTimerWatchdogMode = TRUE;
+            } else if (Adapter->PacketsCompleted != Adapter->LastTimerPackets) {
+                Adapter->CaptureTimerWatchdogMode = FALSE;
+            }
+        } else {
+            Adapter->CaptureTimerWatchdogMode = FALSE;
+        }
+        Adapter->LastTimerIrqCount = irqCount;
+        Adapter->LastTimerPackets = Adapter->PacketsCompleted;
+        nextMs = Adapter->CaptureTimerWatchdogMode
+                     ? NTASI_AOP_CAPTURE_WATCHDOG_MS
+                     : NTASI_AOP_CAPTURE_POLL_MS;
+        (VOID)WdfTimerStart(Adapter->CaptureTimer, WDF_REL_TIMEOUT_IN_MS(nextMs));
+    }
+    WdfSpinLockRelease(Adapter->HwLock);
+
+    if (notify && notifyStream != NULL) {
+        (VOID)AcxRtStreamNotifyPacketComplete(notifyStream, notifyPacket, notifyQpc);
+        WdfObjectDereference(notifyStream);
     }
 }
 
@@ -1782,9 +1850,7 @@ VOID AppleAopEvtCaptureTimer(WDFTIMER Timer)
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
     PNTASI_AOP_ADAPTER adapter = AppleAopGetContext(device);
 
-    WdfSpinLockAcquire(adapter->HwLock);
-    AppleAopCapturePoll(adapter);
-    WdfSpinLockRelease(adapter->HwLock);
+    AppleAopServiceCapture(adapter, TRUE);
 }
 
 /* ----------------------------------------------------- telemetry refresh - */

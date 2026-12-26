@@ -140,8 +140,18 @@ VOID AppleAopT6030AcxDeliverCaptureLocked(PNTASI_T6030_ACX_HOOK Hook,
             if (Hook->ByteOffset >= totalBytes)
                 Hook->ByteOffset = 0u;
 
-            (VOID)AcxRtStreamNotifyPacketComplete(Hook->Stream, completed,
-                                                  Hook->LastPacketQpc);
+            if (Hook->State != NULL &&
+                Hook->State->PendingNotifyCount < NTASI_T6030_MAX_PENDING_NOTIFIES) {
+                NTASI_T6030_PACKET_NOTIFY *pn =
+                    &Hook->State->PendingNotifies[Hook->State->PendingNotifyCount++];
+                WdfObjectReference(Hook->Stream);
+                pn->Stream = Hook->Stream;
+                pn->Packet = completed;
+                pn->Qpc = Hook->LastPacketQpc;
+            } else {
+                (VOID)AcxRtStreamNotifyPacketComplete(Hook->Stream, completed,
+                                                      Hook->LastPacketQpc);
+            }
         }
     }
 }
@@ -339,9 +349,15 @@ static NTSTATUS T6030EvtStreamPause(ACXSTREAM Stream)
 
 static NTSTATUS T6030EvtStreamGetHwLatency(ACXSTREAM Stream, ULONG *FifoSize, ULONG *Delay)
 {
-    UNREFERENCED_PARAMETER(Stream);
+    PT6030_STREAM_CTX ctx = T6030GetStreamCtx(Stream);
+    ULONG pollMs = NTASI_T6030_DMA_TIMER_MS;
+
+    if (ctx != NULL && ctx->State != NULL && ctx->State->AdmacIrqConnected &&
+        InterlockedCompareExchange(&ctx->State->AdmacIrqCount, 0, 0) > 0) {
+        pollMs = 0u;
+    }
     *FifoSize = 16u;
-    *Delay = (NTASI_T6030_DMA_TIMER_MS + 10u) * 10000u;
+    *Delay = (pollMs + 5u) * 10000u;
     return STATUS_SUCCESS;
 }
 
@@ -615,6 +631,7 @@ static NTSTATUS T6030EvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit
     sctx = T6030GetStreamCtx(stream);
     RtlZeroMemory(sctx, sizeof(*sctx));
     sctx->State = st;
+    sctx->Hook.State = st;
     sctx->Hook.Stream = stream;
     sctx->Hook.Channels = channels;
     sctx->Hook.BitsPerSample = bits;

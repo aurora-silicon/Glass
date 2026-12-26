@@ -134,30 +134,25 @@ NTSTATUS AgxwResetHwEngine(
 /* ---------------------------------------------------------------------------
  * Periodic frame notifications.
  *
- * These ask the display engine to raise an interrupt a fixed offset BEFORE
- * each VSync, so a compositor can be woken just in time to produce the next
- * frame.  This driver does not own that timer: VSync here is synthesised from
- * DCP's swap-completion callbacks (see AppleAgxWddmDisplay.c), and the offset
- * a caller asks for is measured against a real scanout clock we do not read.
- * Manufacturing an approximation would produce a notification that drifts
- * against the panel, which is worse than none -- the caller would schedule
- * work for a deadline that is not the panel's.
+ * Delegated to AppleAgxWddmDisplay.c, which phase-locks high-resolution
+ * one-shot timers to DCP's hardware VBlank timestamps (DisplayVsyncLastHwQpc)
+ * and delivers DXGK_INTERRUPT_PERIODIC_MONITORED_FENCE_SIGNALED on the
+ * dedicated P-core priority-24 VSync thread under the PASSIVE fast-mutex
+ * synchronization boundary.
  * ------------------------------------------------------------------------- */
 
 _Use_decl_annotations_
 NTSTATUS AgxwCreatePeriodicFrameNotification(
     DXGKARG_CREATEPERIODICFRAMENOTIFICATION *Args)
 {
-    UNREFERENCED_PARAMETER(Args);
-    return STATUS_NOT_SUPPORTED;
+    return AgxwDisplayCreatePeriodicFrameNotification(Args);
 }
 
 _Use_decl_annotations_
 NTSTATUS AgxwDestroyPeriodicFrameNotification(
     CONST DXGKARG_DESTROYPERIODICFRAMENOTIFICATION *Args)
 {
-    UNREFERENCED_PARAMETER(Args);
-    return STATUS_NOT_SUPPORTED;
+    return AgxwDisplayDestroyPeriodicFrameNotification(Args);
 }
 
 #endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_2 */

@@ -1,8 +1,11 @@
 ; SPDX-License-Identifier: MIT
 ;
-; J414s platform extension for the inbox USBXHCI function driver.  This is an
-; INF-only package: it installs no service and changes only the interrupt
-; affinity policy on ACPI PNP0D15 controllers.
+; Unified M1-M6 Apple Silicon platform extension for the inbox USBXHCI function
+; driver.  This is an INF-only package: it installs no service and steers xHCI
+; interrupts on ACPI\PNP0D15 controllers onto Cluster 0 efficiency/mid cores
+; (CPUs 0..1, KAFFINITY 0x03) so USB interrupt handling stays off performance
+; cores across every 8-to-24-core Apple Silicon topology (including 2-E-core
+; M1 Pro/Max/Ultra through M6).
 
 [Version]
 Signature = "$WINDOWS NT$"
@@ -10,7 +13,7 @@ Class = Extension
 ClassGuid = {E2F84CE7-8EFA-411C-AA69-97454CA4CB57}
 ExtensionId = {1D3A6136-BDEB-452D-BDA5-8880F7EC869A}
 Provider = %ProviderName%
-DriverVer = 07/28/2026,0.1.0.0
+DriverVer = 12/26/2026,0.2.0.0
 CatalogFile = AppleXhciAffinity.cat
 PnpLockdown = 1
 
@@ -26,9 +29,13 @@ PnpLockdown = 1
 AddReg = AppleXhciAffinity_InterruptPolicy
 
 [AppleXhciAffinity_InterruptPolicy]
-HKR,"Interrupt Management\Affinity Policy","DevicePolicy",0x00010001,3
+; IrqPolicySpecifiedProcessors (4) + IrqPriorityNormal (2) + CPUs 0..1 (0x03):
+; Cluster 0 CPUs 0..1 are guaranteed non-P-core across all M1-M6 SoCs.
+HKR,"Interrupt Management\Affinity Policy","DevicePolicy",0x00010001,4
+HKR,"Interrupt Management\Affinity Policy","DevicePriority",0x00010001,2
+HKR,"Interrupt Management\Affinity Policy","AssignmentSetOverride",0x00000001,03,00,00,00,00,00,00,00
 
 [Strings]
 ProviderName = "Aurora Silicon"
 ManufacturerName = "Aurora Silicon"
-DeviceDesc = "Apple Silicon xHCI interrupt policy extension"
+DeviceDesc = "Apple Silicon xHCI E-core interrupt policy extension"

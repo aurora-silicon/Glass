@@ -300,17 +300,15 @@ static NTSTATUS AppleAopEvtStreamGetHwLatency(ACXSTREAM Stream, ULONG *FifoSize,
                                               ULONG *Delay)
 {
     PNTASI_AOP_STREAM_CONTEXT ctx = AppleAopGetStreamContext(Stream);
+    ULONG pollMs = NTASI_AOP_CAPTURE_POLL_MS;
 
-    UNREFERENCED_PARAMETER(ctx);
+    if (ctx != NULL && ctx->Adapter != NULL && ctx->Adapter->AdmacIrqConnected &&
+        InterlockedCompareExchange(&ctx->Adapter->AdmacIrqCount, 0, 0) > 0) {
+        pollMs = 0u;
+    }
 
-    /*
-     * aop_pcm_open reports fifo_size = 16.  The added delay is the poll
-     * cadence: with no interrupt connected, a completed period is not visible
-     * to the host until the next timer tick, so the honest number is the tick
-     * period expressed in the units ACX wants (100 ns).
-     */
     *FifoSize = NTASI_AOP_MIC_FIFO_SIZE;
-    *Delay = NTASI_AOP_CAPTURE_POLL_MS * 10000u;
+    *Delay = pollMs * 10000u;
     return STATUS_SUCCESS;
 }
 

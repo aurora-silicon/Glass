@@ -336,7 +336,10 @@ struct agxw_g15_boot_state {
     uint8_t pad0;
     uint32_t devctl_producer;    /* DevCtl ring producer (mod 256) */
     uint32_t devctl_tally;       /* total submitted DevCtl records */
-    uint32_t pstate_cap;         /* current GLOBALS p-state selector (100..800) */
+    uint32_t pstate_cap;         /* current GLOBALS p-state selector (100..900) */
+    uint32_t thermal_pstate_cap; /* thermal ceiling (0 = uncapped, else 100..top*100) */
+    uint32_t default_max_power_mw;
+    uint32_t current_max_power_mw;
     uint32_t last_stats_pstate;  /* newest STATS ring tag 0x0b power-state index */
     uint8_t has_stats_pstate;
     uint8_t pad1[3];
@@ -395,6 +398,8 @@ void agxw_g15_boot_fault(struct agxw_g17_boot *b, int status, uint64_t detail);
 int agxw_g15_boot_stop_retained(struct agxw_g17_boot *b);
 int agxw_g15_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_result *out);
 int agxw_g15_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort);
+int agxw_g15_boot_set_pstate_cap(struct agxw_g17_boot *b, uint32_t cap_x100,
+                                 uint32_t power_cap_mw);
 int agxw_g15_boot_read_perf(const struct agxw_g17_boot *b, struct agxw_g17_perf_snapshot *out);
 void agxw_g15_boot_read_stopped(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out);
 void agxw_g15_boot_copy_xray(const struct agxw_g17_boot *b, uint8_t *dst, size_t dst_cap);
