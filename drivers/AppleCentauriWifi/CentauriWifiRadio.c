@@ -131,6 +131,14 @@ static ULONG WifiPresentPsk(UCHAR *Frame, ULONG Size) {
     return Size;
 }
 
+BOOLEAN WifiSaeOnlyName(const WIFI_DEVICE *W, const UCHAR *Ssid, UCHAR Length) {
+    ULONG i;
+    for (i = 0; i < W->SaeOnlyCount; ++i)
+        if (W->SaeOnly[i].Length == Length &&
+            RtlCompareMemory(W->SaeOnly[i].Ssid, Ssid, Length) == Length) return TRUE;
+    return FALSE;
+}
+
 /* Parse only bounded beacon IEs, never the vendor frame-length field that
  * includes a stripped FCS on the measured firmware. */
 static VOID WifiBeacon(WIFI_DEVICE *W, const UCHAR *Payload, ULONG Size) {
@@ -191,6 +199,13 @@ next:
     /* Open only when nothing in the frame asks for protection: a WEP network
      * has the Privacy bit and neither element. */
     if (!(CenGet16(frame + 34) & 0x10u) && !rsn && !wpa) bss.Flags |= CEN_BSS_OPEN;
+    /* Before the scan table, which may be full. */
+    if (W->Tune.FirmwareHandshake && named && !bss.Wpa2Ccmp &&
+        (bss.Flags & (CEN_BSS_AKM_SAE | CEN_BSS_AKM_PSK256)) == CEN_BSS_AKM_SAE &&
+        W->SaeOnlyCount < CEN_SAE_ONLY_LIMIT && !WifiSaeOnlyName(W, bss.Ssid, bss.SsidLength)) {
+        CEN_SCAN_SSID *name = &W->SaeOnly[W->SaeOnlyCount++];
+        name->Length = bss.SsidLength; RtlCopyMemory(name->Ssid, bss.Ssid, bss.SsidLength);
+    }
     for (i = 0; i < W->Scan.Count; ++i)
         if (RtlCompareMemory(W->Scan.Entries[i].Bssid, bss.Bssid, 6) == 6) break;
     /* A hidden network names itself only in the probe response. Its next

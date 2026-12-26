@@ -133,9 +133,10 @@ Limits:
   first (`netsh wlan add profile`).
 - A profile that holds the 256-bit key instead of a password cannot be used for
   SAE.
-- Once an access point has been seen that offers only SAE, a WPA2 one of the
+- Once an access point has been heard that offers only SAE, a WPA2 one of the
   same name is refused until the driver starts again. Otherwise a copy of the
-  network could collect a handshake to guess the password from.
+  network could collect a handshake to guess the password from. The driver
+  remembers the first 64 such names; this protection does not cover later ones.
 
 `AppleCentauriWifiCredentialV1` (10 DWORDs, after each such join): CWK1;
 questions asked; taken by the service; answers accepted; answers refused;

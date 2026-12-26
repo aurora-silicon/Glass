@@ -46,7 +46,7 @@ static ULONG Exec = 2;
 static ULONG Recoveries, Quiesces, Frees, Releases, ModelErrors, RxNoBuffer, Doorbells, ControlDoorbells;
 static BOOLEAN RecoveryCapture;
 static USHORT Producer[5];
-static FW_AP Aps[4];
+static FW_AP Aps[48];
 static ULONG ApCount;
 static FW_CONNECT_SCRIPT Scripts[6];
 static ULONG ScriptCount, ScriptUsed;

@@ -602,20 +602,13 @@ static NTSTATUS CxConnectBegin(WIFI_DEVICE *W, const WDI_MESSAGE_HEADER *Header,
 }
 
 /* WIFI_TUNE.FirmwareHandshake: B would not be joined with SAE (it does not offer
- * it, or lacks the frame protection SAE needs) although another BSS of the same
- * name was SAE only when it was last heard since the device started (Known
- * does not age, so jamming the real one does not help). Windows sees both as
+ * it, or lacks the frame protection SAE needs) although a BSS of the same name
+ * was SAE only at some time since the device started. Windows sees both as
  * WPA2-Personal, so the driver has to keep a weaker copy of a WPA3 network
  * from getting a handshake that can be attacked offline. */
 static BOOLEAN CxWeakerCopy(const WIFI_DEVICE *W, const CEN_WIFI_BSS *B) {
     if ((B->Flags & CEN_BSS_AKM_SAE) && (B->RsnCapabilities & 0x80u)) return FALSE; /* joined with SAE */
-    for (ULONG i = 0; i < W->KnownCount && i < CEN_BSS_LIMIT; ++i) {
-        const CEN_WIFI_BSS *k = &W->Known[i];
-        if ((k->Flags & CEN_BSS_AKM_SAE) && !(k->Flags & CEN_BSS_AKM_PSK256) && !k->Wpa2Ccmp &&
-            k->SsidLength == B->SsidLength && RtlCompareMemory(k->Ssid, B->Ssid, B->SsidLength) == B->SsidLength)
-            return TRUE;
-    }
-    return FALSE;
+    return WifiSaeOnlyName(W, B->Ssid, B->SsidLength);
 }
 /* A BSS the join can use with this AKM (CEN_JOIN_AKM_*): the keyless one needs
  * WPA2-Personal, the firmware also does SAE and PSK-SHA256. */

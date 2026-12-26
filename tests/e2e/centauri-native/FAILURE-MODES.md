@@ -212,7 +212,8 @@ entries here are their counterparts for the value 1.
   forgets what the network really offers.
 - K8. A weaker copy of a network is joined: a WPA2 access point with the name
   of a WPA3-only network the driver has seen gets a handshake to attack
-  offline.
+  offline. Also after many other access points were heard since, and when the
+  copy uses the address of the real one.
 - K9. A wrong password. Must be a clean failure: no fault, no recovery, no
   open port, and the next connect works.
 - K10. No helper, or one that never answers. The connect must fail within a

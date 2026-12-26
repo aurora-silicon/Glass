@@ -507,6 +507,49 @@ static void ScenarioWeakerCopy(void) {
     }
 }
 
+static BOOLEAN Rescan(const FW_AP *Aps, ULONG Count) {
+    ULONG size = 0, from = OsIndicationCount(), scans = FwCountCommand(65551);
+    FwSetAps(Aps, Count);
+    Send(WDI_TASK_SCAN, ScanM1(&size, ++Tid), &size);
+    return OsPumpUntilIndication(WDI_INDICATION_SCAN_COMPLETE, from, 4000) && FwCountCommand(65551) > scans;
+}
+static void ScenarioWeakerCopyLater(void) {
+    static FW_AP crowd[44];
+    FW_AP real = KeyedAp(ApBssid, 36, ApSsid, FW_AP_SAE, 0xc0);
+    FW_AP copy = KeyedAp(CopyBssid, 6, ApSsid, FW_AP_PSK, 0), twin = KeyedAp(ApBssid, 36, ApSsid, FW_AP_PSK, 0);
+    for (ULONG i = 0; i < 2; ++i) {
+        const FW_AP &fake = i ? twin : copy;
+        Scenario(i ? "a WPA2 copy with the address of the WPA3-only network"
+                   : "a WPA2 copy after 132 other access points");
+        /* The real one second: the cache of beacons keeps its first entry longest. */
+        FW_AP first[2] = {KeyedAp(OpenBssid, 1, "K-first", FW_AP_PSK, 0), real};
+        if (!KeyedBoot(first, 2)) { Teardown(); continue; }
+        BOOLEAN ok = TRUE;
+        for (UCHAR round = 0; !i && round < 3; ++round) {
+            for (UCHAR k = 0; k < RTL_NUMBER_OF(crowd); ++k) {
+                UCHAR bssid[6] = {2, 0, 0, 7, round, k};
+                char name[] = "K-crowd-00";
+                name[8] = (char)('0' + round);
+                name[9] = (char)('0' + k);
+                crowd[k] = KeyedAp(bssid, 11, name, FW_AP_PSK, 0);
+            }
+            ok = ok && Rescan(crowd, RTL_NUMBER_OF(crowd));
+        }
+        ok = ok && Rescan(&fake, 1);
+        ReplayCheck("infra", ok, "the later scans run in the firmware");
+        GoodScript();
+        ConnectRun c = KeyedConnect(KeyedSpec(fake));
+        ReplayCheck("K8", Failed(c) && NoJoin(c) && NoResidue(), "the copy is not joined and the password is wiped");
+        FW_AP both[2] = {real, copy};
+        ok = Rescan(both, 2);
+        GoodScript();
+        c = KeyedConnect(KeyedSpec(copy));
+        ReplayCheck("K8", ok && Succeeded(c) && JoinsTo(CopyBssid) == 0 && !memcmp(ParseAssoc(c.Assoc).Bssid, ApBssid, 6),
+                    "once the real one is back it is joined");
+        Teardown();
+    }
+}
+
 /* ------------------------------------------------------------ K10 K11 */
 static BOOLEAN StatusAsked, StatusAnswered;
 static ULONGLONG StatusAt;
@@ -767,6 +810,7 @@ static void KeyedScenarios(void) {
     ScenarioKeyedPort();
     ScenarioWrongPassword();
     ScenarioWeakerCopy();
+    ScenarioWeakerCopyLater();
     ScenarioHelperAbsent();
     ScenarioBadAnswers();
     ScenarioKeyedAborts();
