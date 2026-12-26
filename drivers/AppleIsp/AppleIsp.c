@@ -925,7 +925,7 @@ static NTSTATUS AppleIspDeviceStart(_In_ PKSDEVICE Device, _In_ PIRP Irp,
     status = device->IsT8152
                  ? AppleIspT8152Bring(device)
                  : (device->Backend != NULL)
-                       ? device->Backend->Bring(device)
+                       ? AppleIspDirectBring(device)
                        : AppleIspBring(device);
     if (!NT_SUCCESS(status)) {
         /*
@@ -1047,7 +1047,7 @@ static VOID AppleIspDeviceSetPower(_In_ PKSDEVICE Device, _In_ PIRP Irp,
     status = device->IsT8152
                  ? AppleIspT8152Bring(device)
                  : (device->Backend != NULL)
-                       ? device->Backend->Bring(device)
+                       ? AppleIspDirectBring(device)
                        : AppleIspBring(device);
     if (!NT_SUCCESS(status)) {
         NTASI_ISP_ERR("resume bring-up stopped at phase %lu with 0x%08lx",
@@ -1387,8 +1387,11 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
      * say which step it stopped at rather than returning a generic failure.  A
      * camera application that gets "device not ready" here has a phase number
      * it can quote; one that gets a hang has nothing.
+     *
+     * Not while the firmware is powered off for idleness: preparing the pin
+     * brings it up again, also after a bring-up that failed.
      */
-    if (ToState > KSSTATE_ACQUIRE &&
+    if (ToState > KSSTATE_ACQUIRE && !device->Direct.IdleOff &&
         device->Telemetry.Phase < (ULONG)NtasiIspPhaseSensorIdentified) {
         NTASI_ISP_ERR("pin refused: bring-up reached phase %lu of %u (0x%08lx)",
                       device->Telemetry.Phase,
@@ -1554,7 +1557,15 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
         /* Clears device->CapturePin as part of releasing the stream state,
          * under the lock that excludes the service thread. */
         AppleIspStreamRelease(device);
-        if (device->Backend != NULL &&
+        if (device->Backend != NULL) {
+            /* The direct release keeps the pin, because StreamAllocate runs it
+             * too.  Same locks, same reason. */
+            (VOID)KeWaitForSingleObject(&device->CommandLock, Executive,
+                                        KernelMode, FALSE, NULL);
+            device->CapturePin = NULL;
+            (VOID)KeReleaseMutex(&device->CommandLock, FALSE);
+        }
+        if (device->Backend != NULL && !device->Direct.IdleOff &&
             (device->Direct.NeedColdRestart ||
              device->Telemetry.CommandTimeouts > 0u ||
              (ToState == KSSTATE_STOP && device->SharedSurfaceCount > 100u))) {
@@ -1567,6 +1578,7 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
     }
 
 done:
+    AppleIspDirectIdleUpdate(device);
     (VOID)KeReleaseMutex(&device->RestartLock, FALSE);
     KsPinReleaseProcessingMutex(Pin);
     if (queueBgRestart) {
