@@ -824,7 +824,11 @@ static FORCEINLINE UCHAR AppleIspClampByte(_In_ LONG Value)
     return (UCHAR)Value;
 }
 
-/* Pure-integer BT.601 NV12 -> top-down BGRA32 (MEDIASUBTYPE_RGB32) conversion. */
+/*
+ * Pure-integer NV12 -> top-down BGRA32 (MEDIASUBTYPE_RGB32) conversion.  Every
+ * backend asks the firmware for BT.709 limited range, so that is what this
+ * undoes: 1.1644 Y, 1.7927 Cr, -0.2132 Cb - 0.5329 Cr, 2.1124 Cb, times 256.
+ */
 static VOID AppleIspConvertNv12ToBgra32(_In_reads_bytes_(Stride * Height * 3 / 2) const UCHAR *SrcNv12,
                                         _Out_writes_bytes_(Width * Height * 4) UCHAR *DstBgra,
                                         _In_ ULONG Width,
@@ -843,9 +847,9 @@ static VOID AppleIspConvertNv12ToBgra32(_In_reads_bytes_(Stride * Height * 3 / 2
         for (x = 0; x + 1u < Width; x += 2u) {
             LONG d = (LONG)uvRow[x] - 128;
             LONG e = (LONG)uvRow[x + 1u] - 128;
-            LONG rAdd = 409 * e + 128;
-            LONG gAdd = -100 * d - 208 * e + 128;
-            LONG bAdd = 516 * d + 128;
+            LONG rAdd = 459 * e + 128;
+            LONG gAdd = -55 * d - 136 * e + 128;
+            LONG bAdd = 541 * d + 128;
 
             LONG c0 = 298 * ((LONG)yRow[x] - 16);
             dstRow[x * 4u + 0u] = AppleIspClampByte((c0 + bAdd) >> 8);
