@@ -2,8 +2,10 @@
 #pragma once
 /* Include windows.h/winioctl.h in user mode, ntddk.h in kernel mode first.
  * All controls are METHOD_BUFFERED and restricted to administrators by the
- * device ACL. No pointer or CPU/DMA address crosses this interface, and no
- * control takes key material: Windows' own supplicant runs the handshake.
+ * device ACL. No pointer or CPU/DMA address crosses this interface. By default
+ * no control takes key material: Windows' own supplicant runs the handshake.
+ * Only with WifiFirmwareHandshake = 1 do the two credential controls below
+ * exist; with the default value they are invalid device requests.
  * ABI 2 retired the connect (0xa12) and key-staging (0xa14) controls; those
  * function codes complete as invalid device requests and are not reused. */
 #define CEN_WIFI_ABI 2u
@@ -15,6 +17,30 @@
 #define IOCTL_CEN_WIFI_STATUS CTL_CODE(FILE_DEVICE_UNKNOWN, 0xa10, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define IOCTL_CEN_WIFI_SCAN CTL_CODE(FILE_DEVICE_UNKNOWN, 0xa11, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #define IOCTL_CEN_WIFI_DISCONNECT CTL_CODE(FILE_DEVICE_UNKNOWN, 0xa13, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+/* Password hand-over for a firmware-run handshake (WifiFirmwareHandshake = 1).
+ * The helper service keeps one WAIT pending; it completes with the network
+ * Windows is connecting to, and the helper answers it once with SET. The
+ * answer serves that one join: the driver wipes it when the join is over, and
+ * the caller must wipe its own copy. An answer to no question, to an older one
+ * or a second one is refused. */
+#define IOCTL_CEN_WIFI_CREDENTIAL_WAIT CTL_CODE(FILE_DEVICE_UNKNOWN, 0xa15, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define IOCTL_CEN_WIFI_CREDENTIAL_SET CTL_CODE(FILE_DEVICE_UNKNOWN, 0xa16, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define CEN_WIFI_CREDENTIAL_VERSION 1u
+#define CEN_WIFI_PASSWORD_MAX 63u
+typedef struct _CEN_WIFI_CREDENTIAL_REQUEST {
+    ULONG Version, RequestId;
+    UCHAR SsidLength, Reserved[3];
+    UCHAR Ssid[32];
+} CEN_WIFI_CREDENTIAL_REQUEST;
+typedef struct _CEN_WIFI_CREDENTIAL {
+    ULONG Version, RequestId;
+    ULONG Status;          /* Win32 error of the lookup; nonzero: no secret follows */
+    UCHAR PasswordLength;  /* 0: only the 256-bit key is known, so no SAE */
+    UCHAR HavePmk;
+    UCHAR Reserved[2];
+    UCHAR Password[CEN_WIFI_PASSWORD_MAX + 1u];
+    UCHAR Pmk[32];
+} CEN_WIFI_CREDENTIAL;
 #define CEN_BSS_LIMIT 64u
 
 typedef struct _CEN_WIFI_BSS {
@@ -31,8 +57,8 @@ typedef struct _CEN_WIFI_BSS {
  * element's group and a pairwise cipher are CCMP-128. PHY bits name the
  * highest capability elements the BSS advertises. */
 #define CEN_BSS_AKM_8021X 0x01u  /* 00-0f-ac:1, WPA2-Enterprise */
-#define CEN_BSS_AKM_SAE 0x02u    /* 00-0f-ac:8 (informational: SAE is not implemented) */
-#define CEN_BSS_AKM_PSK256 0x04u /* 00-0f-ac:6 (informational) */
+#define CEN_BSS_AKM_SAE 0x02u    /* 00-0f-ac:8; joined only with WifiFirmwareHandshake */
+#define CEN_BSS_AKM_PSK256 0x04u /* 00-0f-ac:6; joined only with WifiFirmwareHandshake */
 #define CEN_BSS_OPEN 0x08u       /* Privacy bit clear, no RSN and no WPA element */
 #define CEN_BSS_PHY_HT 0x10u
 #define CEN_BSS_PHY_VHT 0x20u

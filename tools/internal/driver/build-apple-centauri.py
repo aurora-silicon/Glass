@@ -15,8 +15,8 @@ import sys
 
 REPO = Path(__file__).resolve().parents[3]
 COMPONENTS = {
-    "AppleCentauriWifi": ["AppleCentauriWifi.c", "CentauriWifiRadio.c", "CentauriWifiScanTlv.cpp",
-                          "CentauriWifiWdi.cpp", "CentauriWifiCx.cpp"],
+    "AppleCentauriWifi": ["AppleCentauriWifi.c", "CentauriWifiRadio.c", "CentauriWifiCredential.c",
+                          "CentauriWifiScanTlv.cpp", "CentauriWifiWdi.cpp", "CentauriWifiCx.cpp"],
     "AppleCentauriBluetooth": ["AppleCentauriBluetooth.c", "CentauriBluetoothHci.c"],
     "AppleCentauriBus": ["AppleCentauriBus.c"],
 }
@@ -73,9 +73,12 @@ def build(out: Path) -> None:
     wificxlib = lib / "wificx/1.0/wificxstub.lib"
     control_libraries = [sdk / "um/arm64" / name for name in
                          ("kernel32.Lib", "shell32.lib", "BufferOverflowU.lib")]
+    helper_libraries = [sdk / "um/arm64" / name for name in
+                        ("kernel32.Lib", "advapi32.lib", "wlanapi.lib", "bcrypt.lib", "crypt32.lib", "cfgmgr32.lib",
+                         "ole32.lib", "BufferOverflowU.lib")]
     for path in [Path(compiler), Path(linker), Path(readobj), Path(librarian), inc / "km/wdm.h",
                  inc / "km/netcx/kmdf/adapter/2.5/netadaptercx.h", inc / "km/wificx/1.0/wificx.h",
-                 *libraries, netlib, scanlib, wificxlib, *control_libraries]:
+                 *libraries, netlib, scanlib, wificxlib, *control_libraries, *helper_libraries]:
         if not path.is_file():
             raise RuntimeError(f"missing dependency: {path}")
     # Refuse reuse: an old success receipt must never survive a failed build.
@@ -94,6 +97,8 @@ def build(out: Path) -> None:
     source_paths.add(control_source)
     control_runtime = control_source.with_name("CentauriControlRuntime.c")
     source_paths.add(control_runtime)
+    helper_sources = [control_source.with_name(name) for name in ("CentauriWifiHelper.c", "CentauriWifiProfile.c")]
+    source_paths.update(helper_sources)
     for component, names in COMPONENTS.items():
         source_paths.update(REPO / "drivers" / component / name for name in names)
         source_paths.add(REPO / "drivers" / component / (component + ".inx"))
@@ -210,8 +215,9 @@ def build(out: Path) -> None:
         inf.write_text(text)
         for path in (binary, inf):
             artifacts[str(path.relative_to(out))] = digest(path)
-    # The administrator utility is a real user-mode executable, not kernel
-    # code and not a file silently omitted from the package/receipt.
+    # The administrator utility and the credential helper service are real
+    # user-mode executables, not kernel code and not files silently omitted
+    # from the package/receipt.
     control_flags = ["--target=aarch64-pc-windows-msvc", "/nologo", "/c", "/W4", "/WX",
                      "/showIncludes", "/GS", "/guard:cf", "/Zl", "/Oi", "/O2", "/std:c17", "/Brepro",
                      "/D_ARM64_", "/D_WIN64", "/D_WIN32_WINNT=0x0A00"]
@@ -220,22 +226,25 @@ def build(out: Path) -> None:
     control_flags += [arg for path in (sdkinc / "um", sdkinc / "shared", inc / "km/crt")
                       for arg in ("-imsvc", str(path))]
     target = out / "AppleCentauriWifi"
-    obj = compile_source(control_source, target, control_flags)
     runtime_obj = compile_source(control_runtime, target, control_flags)
-    binary = target / "CentauriWifiControl.exe"
-    run([linker, "/machine:arm64", "/subsystem:console,6.2", "/osversion:10.0", "/guard:cf",
-         "/nodefaultlib", "/entry:CentauriWifiControlEntry", "/timestamp:0", "/Brepro",
-         "/dynamicbase", "/nxcompat", f"/out:{binary}", obj, runtime_obj, *map(str, control_libraries)], log)
-    headers = run([readobj, "--file-headers", "--coff-imports", str(binary)], log)
-    for required in ("IMAGE_FILE_MACHINE_ARM64", "IMAGE_SUBSYSTEM_WINDOWS_CUI", "Name: KERNEL32.dll",
-                     "Name: SHELL32.dll"):
-        if required not in headers:
-            raise RuntimeError(f"control utility: missing {required}")
-    (target / "control-pe.txt").write_text(headers)
-    pe_receipt = target / "control-pe-validation.json"
-    run([sys.executable, str(pe_gate), "--kind", "console", "--receipt", str(pe_receipt), str(binary)], log)
-    artifacts[str(pe_receipt.relative_to(out))] = digest(pe_receipt)
-    artifacts[str(binary.relative_to(out))] = digest(binary)
+    for name, receipt_prefix, sources, user_libraries, dlls in (
+            ("CentauriWifiControl", "control", [control_source], control_libraries, ("KERNEL32.dll", "SHELL32.dll")),
+            ("CentauriWifiHelper", "helper", helper_sources, helper_libraries,
+             ("KERNEL32.dll", "ADVAPI32.dll", "wlanapi.dll", "bcrypt.dll", "CRYPT32.dll"))):
+        objects = [compile_source(source, target, control_flags) for source in sources]
+        binary = target / (name + ".exe")
+        run([linker, "/machine:arm64", "/subsystem:console,6.2", "/osversion:10.0", "/guard:cf",
+             "/nodefaultlib", f"/entry:{name}Entry", "/timestamp:0", "/Brepro",
+             "/dynamicbase", "/nxcompat", f"/out:{binary}", *objects, runtime_obj, *map(str, user_libraries)], log)
+        headers = run([readobj, "--file-headers", "--coff-imports", str(binary)], log)
+        for required in ("IMAGE_FILE_MACHINE_ARM64", "IMAGE_SUBSYSTEM_WINDOWS_CUI", *("Name: " + dll for dll in dlls)):
+            if required not in headers:
+                raise RuntimeError(f"{name}: missing {required}")
+        (target / f"{receipt_prefix}-pe.txt").write_text(headers)
+        pe_receipt = target / f"{receipt_prefix}-pe-validation.json"
+        run([sys.executable, str(pe_gate), "--kind", "console", "--receipt", str(pe_receipt), str(binary)], log)
+        artifacts[str(pe_receipt.relative_to(out))] = digest(pe_receipt)
+        artifacts[str(binary.relative_to(out))] = digest(binary)
     dependency_headers = {}
     for path in sorted(headers_used):
         if path.is_relative_to(REPO) and not path.is_relative_to(out):
@@ -254,11 +263,12 @@ def build(out: Path) -> None:
         "artifacts": artifacts,
         "sources": {str(p.relative_to(REPO)): digest(p) for p in sorted(source_paths)},
         "tools": {str(Path(p).resolve()): digest(Path(p)) for p in (compiler, linker, readobj, librarian)},
-        "libraries": {str(p): digest(p) for p in [*libraries, netlib, scanlib, wificxlib, *control_libraries]},
+        "libraries": {str(p): digest(p) for p in
+                      [*libraries, netlib, scanlib, wificxlib, *control_libraries, *helper_libraries]},
         "headers": dependency_headers,
     }
     (out / "build-receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
-    print(f"Built unsigned N1 bus, radio consumers, platform library and Wi-Fi control executable; hardware unqualified: {out}")
+    print(f"Built unsigned N1 bus, radio consumers, platform library, Wi-Fi control executable and credential helper; hardware unqualified: {out}")
 
 
 def main() -> int:

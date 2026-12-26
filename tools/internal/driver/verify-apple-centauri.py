@@ -36,12 +36,13 @@ def verify(out):
         raise ValueError("receipt does not identify the built platform provider")
     expected = {f"{name}/{name}.{ext}" for name in DEVICES for ext in ("sys", "inf")}
     expected.add("AppleCentauriPlatform/AppleCentauriPlatform.lib")
-    expected.add("AppleCentauriWifi/CentauriWifiControl.exe")
+    expected.update(f"AppleCentauriWifi/{name}.exe" for name in ("CentauriWifiControl", "CentauriWifiHelper"))
     pe_receipts = {f"{name}/pe-validation.json": (f"{name}/{name}.sys", "native") for name in DEVICES}
     pe_receipts["AppleCentauriWifi/control-pe-validation.json"] = ("AppleCentauriWifi/CentauriWifiControl.exe", "console")
+    pe_receipts["AppleCentauriWifi/helper-pe-validation.json"] = ("AppleCentauriWifi/CentauriWifiHelper.exe", "console")
     expected.update(pe_receipts)
     if set(receipt["artifacts"]) != expected:
-        raise ValueError("receipt must contain all three drivers, INFs, platform library, Wi-Fi control executable and PE validation receipts")
+        raise ValueError("receipt must contain all three drivers, INFs, platform library, Wi-Fi control and helper executables and PE validation receipts")
     for category, base in (("artifacts", out), ("sources", REPO), ("tools", None),
                            ("libraries", None), ("headers", None)):
         entries = receipt[category]
@@ -106,19 +107,28 @@ def verify(out):
                 raise ValueError(f"{name}: INF missing {required}")
         if re.search(r"\$[A-Z][A-Z0-9_]*\$", inf):
             raise ValueError(f"{name}: unresolved INF token")
-    control = out / "AppleCentauriWifi/CentauriWifiControl.exe"
-    headers = subprocess.run([readobj, "--file-headers", "--coff-imports", str(control)],
-                             text=True, capture_output=True, check=True).stdout
-    for required in ("IMAGE_FILE_MACHINE_ARM64", "IMAGE_SUBSYSTEM_WINDOWS_CUI", "Symbol: DeviceIoControl",
-                     "IMAGE_DLL_CHARACTERISTICS_GUARD_CF", "IMAGE_DLL_CHARACTERISTICS_NX_COMPAT"):
-        if required not in headers:
-            raise ValueError(f"Wi-Fi control executable missing {required}")
-    imports = re.findall(r"^  Name: (.+)$", headers, re.MULTILINE)
-    if any(name.lower() not in {"kernel32.dll", "shell32.dll", "ntdll.dll"}
-           and not name.lower().startswith("api-ms-win-crt-") for name in imports):
-        raise ValueError(f"unexpected user-mode imports: {imports}")
-    if re.search(r"AddressOfEntryPoint: 0x0\s", headers):
-        raise ValueError("Wi-Fi control executable has no entry point")
+    # The control utility never touches a password. The helper service reads one
+    # saved profile (wlanapi), decrypts and derives the key (crypt32, bcrypt)
+    # and has no console, file or network path.
+    for name, title, libraries, symbols in (
+            ("CentauriWifiControl", "Wi-Fi control executable", {"kernel32.dll", "shell32.dll", "ntdll.dll"},
+             ("DeviceIoControl",)),
+            ("CentauriWifiHelper", "Wi-Fi helper service",
+             {"kernel32.dll", "advapi32.dll", "wlanapi.dll", "bcrypt.dll", "crypt32.dll", "cfgmgr32.dll", "ole32.dll", "ntdll.dll"},
+             ("DeviceIoControl", "StartServiceCtrlDispatcherW", "WlanGetProfile", "CM_Register_Notification"))):
+        headers = subprocess.run([readobj, "--file-headers", "--coff-imports", str(out / f"AppleCentauriWifi/{name}.exe")],
+                                 text=True, capture_output=True, check=True).stdout
+        for required in ("IMAGE_FILE_MACHINE_ARM64", "IMAGE_SUBSYSTEM_WINDOWS_CUI", "IMAGE_DLL_CHARACTERISTICS_GUARD_CF",
+                         "IMAGE_DLL_CHARACTERISTICS_NX_COMPAT", *(f"Symbol: {symbol}" for symbol in symbols)):
+            if required not in headers:
+                raise ValueError(f"{title} missing {required}")
+        imports = re.findall(r"^  Name: (.+)$", headers, re.MULTILINE)
+        if any(entry.lower() not in libraries and not entry.lower().startswith("api-ms-win-crt-") for entry in imports):
+            raise ValueError(f"{title}: unexpected user-mode imports: {imports}")
+        if name == "CentauriWifiHelper" and re.search(r"Symbol: (Write|Read)(File|Console)", headers):
+            raise ValueError(f"{title} can write or read a file or console")
+        if re.search(r"AddressOfEntryPoint: 0x0\s", headers):
+            raise ValueError(f"{title} has no entry point")
     print(json.dumps({"result": "verified", "artifacts": receipt["artifacts"],
                       "hardware_qualified": False}, sort_keys=True))
 

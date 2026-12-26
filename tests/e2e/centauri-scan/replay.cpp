@@ -30,6 +30,15 @@ extern "C" void *memcpy(void *D, const void *S, size_t N) {
         *d++ = *s++;
     return D;
 }
+extern "C" void *memmove(void *D, const void *S, size_t N) {
+    auto d = (volatile UCHAR *)D;
+    auto s = (const volatile UCHAR *)S;
+    if (d < s)
+        for (size_t i = 0; i < N; ++i) d[i] = s[i];
+    else
+        while (N--) d[N] = s[N];
+    return D;
+}
 extern "C" int memcmp(const void *A, const void *B, size_t N) {
     const UCHAR *a = (const UCHAR *)A, *b = (const UCHAR *)B;
     while (N--) {
