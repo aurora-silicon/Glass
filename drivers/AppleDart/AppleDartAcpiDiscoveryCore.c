@@ -69,6 +69,14 @@ ntasi_dart_acpi_status_text(int status)
         return "DRTB does not equal the source-pinned J414s T8110 aperture "
                "0x594000000 (wrong board, or a 32-bit-truncated DRTB with no "
                "DRTH to repair it)";
+    case NTASI_DART_ACPI_ERR_DART_BASE_ALIGN:
+        return "DRTB is not aligned to the 16-KiB DART register granule";
+    case NTASI_DART_ACPI_ERR_DART_BASE_TRUNCATED:
+        return "DRTB is below 4 GiB, which is not a valid Apple Silicon PCIe "
+               "DART aperture: ACPI truncated the 64-bit method result and no "
+               "DRTH high-half method repaired it";
+    case NTASI_DART_ACPI_ERR_DART_BASE_OVERFLOW:
+        return "DRTB + DRTL overflows 64 bits";
     case NTASI_DART_ACPI_ERR_DART_LENGTH:
         return "DRTL is not the T8110 aperture length 0x4000";
     case NTASI_DART_ACPI_ERR_RESERVATION_ZERO:
@@ -240,10 +248,19 @@ ntasi_dart_acpi_plan_validate(const struct ntasi_dart_acpi_plan *plan,
 
     if (plan->dart_base == 0u)
         return NTASI_DART_ACPI_ERR_DART_BASE_ZERO;
-    if (plan->dart_base != expected_dart_base)
-        return NTASI_DART_ACPI_ERR_DART_BASE_MISMATCH;
+    if (expected_dart_base != 0u) {
+        if (plan->dart_base != expected_dart_base)
+            return NTASI_DART_ACPI_ERR_DART_BASE_MISMATCH;
+    } else {
+        if ((plan->dart_base % NTASI_DART_ACPI_RESERVATION_ALIGNMENT) != 0u)
+            return NTASI_DART_ACPI_ERR_DART_BASE_ALIGN;
+        if (plan->dart_base < NTASI_DART_ACPI_MIN_PHYSICAL_BASE)
+            return NTASI_DART_ACPI_ERR_DART_BASE_TRUNCATED;
+    }
     if (plan->dart_length != expected_dart_length)
         return NTASI_DART_ACPI_ERR_DART_LENGTH;
+    if (plan->dart_base > UINT64_MAX - plan->dart_length)
+        return NTASI_DART_ACPI_ERR_DART_BASE_OVERFLOW;
 
     if (plan->reservation_base == 0u)
         return NTASI_DART_ACPI_ERR_RESERVATION_ZERO;

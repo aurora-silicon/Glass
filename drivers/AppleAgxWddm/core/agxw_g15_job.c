@@ -4113,7 +4113,7 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     }
 
     uint32_t next_draw = gs->draw_ordinal + 1u;
-    if (next_draw >= 0x00ffff00u)
+    if (next_draw >= 0xffffff00u)
         return AGXW_G17_JOB_ERR_BUSY;
     uint32_t target = stamp_of(next_draw);
     uint64_t next_uma = gs->r_uma_submitted + 2u;
@@ -4236,7 +4236,8 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
                                                                 gs->draw_ordinal)
                                       : (early_tiling ? 0u : whole_fs));
         fs_want_cp = whole_cp;
-        if (want_cp > gs->ta_waited_cp_ord && gs->cp_inflight_count > 0u)
+        if (want_cp > gs->ta_waited_cp_ord && gs->cp_inflight_count > 0u &&
+            want_cp >= gs->cp_inflight[gs->cp_inflight_head].generation)
         {
             uint32_t cp_wait_stamp = stamp_of(want_cp);
             if (!stamp_reached(get32_v(gs->q_cp.user_stamp.mem.cpu, 0u), cp_wait_stamp,
@@ -4256,7 +4257,8 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
             if (want_cp > gs->fs_waited_cp_ord)
                 gs->fs_waited_cp_ord = want_cp;
         }
-        if (want_fs > gs->ta_waited_fs_ord && gs->inflight_count > 0u)
+        if (want_fs > gs->ta_waited_fs_ord && gs->inflight_count > 0u &&
+            want_fs >= gs->inflight[gs->inflight_head].generation)
         {
             uint32_t fs_wait_stamp = stamp_of(want_fs);
             if (!stamp_reached(get32_v(gs->q_fs.fw_stamp.mem.cpu, 0u), fs_wait_stamp,
@@ -4304,7 +4306,8 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
                    target, uuid, 0u);
     put64_v(gs->q_fs.ring.mem.cpu, (size_t)fs_head * 8u, ru->own_barrier.va);
     fs_head = (fs_head + 1u) % G15_QUEUE_CAP;
-    if (fs_want_cp > gs->fs_waited_cp_ord && gs->cp_inflight_count > 0u)
+    if (fs_want_cp > gs->fs_waited_cp_ord && gs->cp_inflight_count > 0u &&
+        fs_want_cp >= gs->cp_inflight[gs->cp_inflight_head].generation)
     {
         uint32_t cp_wait_stamp = stamp_of(fs_want_cp);
         if (!stamp_reached(get32_v(gs->q_cp.user_stamp.mem.cpu, 0u), cp_wait_stamp,
@@ -4535,7 +4538,7 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
     }
 
     uint32_t next_ord = gs->compute_ordinal + 1u;
-    if (next_ord >= 0x00ffff00u)
+    if (next_ord >= 0xffffff00u)
         return AGXW_G17_JOB_ERR_BUSY;
     uint32_t target = stamp_of(next_ord);
     uint64_t next_uma = gs->cp_submitted + 1u;
@@ -4594,7 +4597,8 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
                                                          cmd.prior_vdm, gs->submit_base_fs_ord,
                                                          gs->submit_vdm_ords, gs->submit_vdm_count,
                                                          gs->draw_ordinal);
-        if (want_fs > gs->cp_waited_fs_ord && gs->inflight_count > 0u)
+        if (want_fs > gs->cp_waited_fs_ord && gs->inflight_count > 0u &&
+            want_fs >= gs->inflight[gs->inflight_head].generation)
         {
             uint32_t fs_wait_stamp = stamp_of(want_fs);
             if (!stamp_reached(get32_v(gs->q_fs.user_stamp.mem.cpu, 0u), fs_wait_stamp,
@@ -5490,11 +5494,18 @@ int agxw_g15_job_compute_generation_retired_proven(struct agxw_g17_job *job, uin
         if (gs->cp_inflight[idx].generation == generation)
             return 0;
     }
-    uint32_t want = stamp_of(generation);
-    uint32_t cp_fw = get32_v(gs->q_cp.fw_stamp.mem.cpu, 0u);
-    uint32_t cp_us = get32_v(gs->q_cp.user_stamp.mem.cpu, 0u);
-    if (!stamp_reached(cp_fw, want, gs->q_cp.target_stamp) ||
-        !stamp_reached(cp_us, want, gs->q_cp.target_stamp))
+    if (gs->compute_ordinal - generation < 0x00800000u)
+    {
+        uint32_t want = stamp_of(generation);
+        uint32_t cp_fw = get32_v(gs->q_cp.fw_stamp.mem.cpu, 0u);
+        uint32_t cp_us = get32_v(gs->q_cp.user_stamp.mem.cpu, 0u);
+        if (!stamp_reached(cp_fw, want, gs->q_cp.target_stamp) ||
+            !stamp_reached(cp_us, want, gs->q_cp.target_stamp))
+            return 0;
+    }
+    if (gs->cp_exposed &&
+        (int64_t)(get64_unaligned_v(gs->cp_descriptor.mem.cpu, UMA_COMPLETED_OFF) -
+                  (uint64_t)generation) < 0)
         return 0;
     return 1;
 }
@@ -5515,12 +5526,15 @@ int agxw_g15_job_generation_retired_proven(struct agxw_g17_job *job, uint32_t ge
         if (gs->inflight[idx].generation == generation)
             return 0;
     }
-    uint32_t want = stamp_of(generation);
-    uint32_t fs_fw = get32_v(gs->q_fs.fw_stamp.mem.cpu, 0u);
-    uint32_t fs_us = get32_v(gs->q_fs.user_stamp.mem.cpu, 0u);
-    if (!stamp_reached(fs_fw, want, gs->q_fs.target_stamp) ||
-        !stamp_reached(fs_us, want, gs->q_fs.target_stamp))
-        return 0;
+    if (gs->draw_ordinal - generation < 0x00800000u)
+    {
+        uint32_t want = stamp_of(generation);
+        uint32_t fs_fw = get32_v(gs->q_fs.fw_stamp.mem.cpu, 0u);
+        uint32_t fs_us = get32_v(gs->q_fs.user_stamp.mem.cpu, 0u);
+        if (!stamp_reached(fs_fw, want, gs->q_fs.target_stamp) ||
+            !stamp_reached(fs_us, want, gs->q_fs.target_stamp))
+            return 0;
+    }
     if (gs->r_uma_exposed &&
         (int64_t)(get64_unaligned_v(gs->r_descriptor.mem.cpu, UMA_COMPLETED_OFF) -
                   (uint64_t)generation * 2u) < 0)
@@ -5545,7 +5559,7 @@ int agxw_g15_job_can_pipeline(const struct agxw_g17_job *job, const void *comman
            gs->inflight_count < g15_render_pipeline_limit(job) &&
            gs->inflight_rt_render == 0u &&
            !render_payload_is_rt(command, bytes) &&
-           gs->draw_ordinal < 0x00fffeffu;
+           gs->draw_ordinal < 0xfffffeffu;
 }
 
 int agxw_g15_job_can_pipeline_compute_cmd(const struct agxw_g17_job *job, const void *payload,
@@ -5571,7 +5585,7 @@ int agxw_g15_job_can_pipeline_compute_cmd(const struct agxw_g17_job *job, const 
                     : (render_ok && gs->inflight_rt_compute == 0u);
     return gs->order_count > 0u && gs->order_count < G15_TOTAL_INFLIGHT &&
            gs->cp_inflight_count < G15_CP_UNITS && rt_ok &&
-           gs->compute_ordinal < 0x00fffeffu;
+           gs->compute_ordinal < 0xfffffeffu;
 }
 
 int agxw_g15_job_can_pipeline_compute(const struct agxw_g17_job *job)

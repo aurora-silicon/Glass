@@ -885,6 +885,157 @@ int main(void)
             CHECK(asi_dcp_board_refine_from_fb_length(
                       j614c, (uint64_t)j616c->panel_stride * j616c->panel_height) == j616c);
         }
+
+        /* Unified DCP mailbox resolution from _CRS windows across all known
+         * families + dynamic M1-M5 derivation + fail-closed invalid cases. */
+        {
+            uint64_t mbox_pa = 0u;
+            uint32_t mbox_len = 0u;
+            uint8_t postoffice = 0xffu;
+            struct asi_direct_range synthetic[ASI_DIRECT_RESOURCE_COUNT];
+
+            /* Known boards resolve exact mailbox without depending on gpu_gen. */
+            CHECK(asi_dcp_resolve_mailbox_from_windows(
+                      asi_dcp_board_j516c.windows, ASI_DIRECT_RESOURCE_COUNT,
+                      0u, &mbox_pa, &mbox_len, &postoffice));
+            CHECK(mbox_pa == ASI_J516C_DISP_3_BASE + ASI_J516C_MAILBOX_OFFSET);
+            CHECK(mbox_len == 0x4000u && postoffice == 0u);
+
+            CHECK(asi_dcp_resolve_mailbox_from_windows(
+                      asi_dcp_board_j813.windows, ASI_DIRECT_RESOURCE_COUNT,
+                      0u, &mbox_pa, &mbox_len, &postoffice));
+            CHECK(mbox_pa == ASI_J813_DISP_3_BASE + ASI_J813_MAILBOX_OFFSET);
+            CHECK(mbox_len == 0x4000u && postoffice == 0u);
+
+            /* Post-office boards (e.g. J804 / Gen 18+) MUST NOT fall back to a
+             * hardcoded postoffice_mbox_pa when only the 7 display windows are
+             * given: the caller must thread the _CRS post-office window as [7]. */
+            CHECK(!asi_dcp_resolve_mailbox_from_windows(
+                      asi_dcp_board_j804.windows, ASI_DIRECT_RESOURCE_COUNT,
+                      0u, &mbox_pa, &mbox_len, &postoffice));
+            CHECK(!asi_dcp_resolve_mailbox_from_windows(
+                      asi_dcp_board_j804.windows, ASI_DIRECT_RESOURCE_COUNT,
+                      18u, &mbox_pa, &mbox_len, &postoffice));
+
+            {
+                struct asi_direct_range po_windows[ASI_DIRECT_RESOURCE_COUNT + 1u];
+
+                memcpy(po_windows, asi_dcp_board_j804.windows,
+                       sizeof(asi_dcp_board_j804.windows));
+                po_windows[ASI_DIRECT_RESOURCE_COUNT].start = ASI_J804_POSTOFFICE_MBOX_BASE;
+                po_windows[ASI_DIRECT_RESOURCE_COUNT].length = ASI_J804_POSTOFFICE_MBOX_LENGTH;
+                CHECK(asi_dcp_resolve_mailbox_from_windows(
+                          po_windows, ASI_DIRECT_RESOURCE_COUNT + 1u,
+                          0u, &mbox_pa, &mbox_len, &postoffice));
+                CHECK(mbox_pa == ASI_J804_POSTOFFICE_MBOX_BASE);
+                CHECK(mbox_len == ASI_J804_POSTOFFICE_MBOX_LENGTH && postoffice == 1u);
+
+                /* Shifted _CRS post-office PA overrides static J804 address. */
+                po_windows[ASI_DIRECT_RESOURCE_COUNT].start = UINT64_C(0x326020500);
+                po_windows[ASI_DIRECT_RESOURCE_COUNT].length = 0x80u;
+                CHECK(asi_dcp_resolve_mailbox_from_windows(
+                          po_windows, ASI_DIRECT_RESOURCE_COUNT + 1u,
+                          0u, &mbox_pa, &mbox_len, &postoffice));
+                CHECK(mbox_pa == UINT64_C(0x326020500) && mbox_len == 0x80u &&
+                      postoffice == 1u);
+
+                /* Shifted unknown Gen 18+ board with _CRS post-office window. */
+                memset(po_windows, 0, sizeof(po_windows));
+                po_windows[ASI_DIRECT_DISP_3].start = UINT64_C(0x390000000);
+                po_windows[ASI_DIRECT_DISP_3].length = UINT64_C(0x800000);
+                po_windows[ASI_DIRECT_RESOURCE_COUNT].start = UINT64_C(0x326020600);
+                po_windows[ASI_DIRECT_RESOURCE_COUNT].length = 0x80u;
+                CHECK(asi_dcp_resolve_mailbox_from_windows(
+                          po_windows, ASI_DIRECT_RESOURCE_COUNT + 1u,
+                          18u, &mbox_pa, &mbox_len, &postoffice));
+                CHECK(mbox_pa == UINT64_C(0x326020600) && mbox_len == 0x80u &&
+                      postoffice == 1u);
+
+                /* Negative guards: misaligned, undersized, oversized, zero, or
+                 * non-postoffice board passing an 8th window must fail closed. */
+                po_windows[ASI_DIRECT_RESOURCE_COUNT].start = UINT64_C(0x326020640);
+                CHECK(!asi_dcp_resolve_mailbox_from_windows(
+                          po_windows, ASI_DIRECT_RESOURCE_COUNT + 1u,
+                          18u, &mbox_pa, &mbox_len, &postoffice));
+                po_windows[ASI_DIRECT_RESOURCE_COUNT].start = UINT64_C(0x326020600);
+                po_windows[ASI_DIRECT_RESOURCE_COUNT].length = 0x40u;
+                CHECK(!asi_dcp_resolve_mailbox_from_windows(
+                          po_windows, ASI_DIRECT_RESOURCE_COUNT + 1u,
+                          18u, &mbox_pa, &mbox_len, &postoffice));
+                po_windows[ASI_DIRECT_RESOURCE_COUNT].length = 0x8000u;
+                CHECK(!asi_dcp_resolve_mailbox_from_windows(
+                          po_windows, ASI_DIRECT_RESOURCE_COUNT + 1u,
+                          18u, &mbox_pa, &mbox_len, &postoffice));
+                po_windows[ASI_DIRECT_RESOURCE_COUNT].start = 0u;
+                po_windows[ASI_DIRECT_RESOURCE_COUNT].length = 0x80u;
+                CHECK(!asi_dcp_resolve_mailbox_from_windows(
+                          po_windows, ASI_DIRECT_RESOURCE_COUNT + 1u,
+                          18u, &mbox_pa, &mbox_len, &postoffice));
+                memcpy(po_windows, asi_dcp_board_j516c.windows,
+                       sizeof(asi_dcp_board_j516c.windows));
+                po_windows[ASI_DIRECT_RESOURCE_COUNT].start = UINT64_C(0x326020600);
+                po_windows[ASI_DIRECT_RESOURCE_COUNT].length = 0x80u;
+                CHECK(!asi_dcp_resolve_mailbox_from_windows(
+                          po_windows, ASI_DIRECT_RESOURCE_COUNT + 1u,
+                          15u, &mbox_pa, &mbox_len, &postoffice));
+            }
+
+            CHECK(asi_dcp_resolve_mailbox_from_windows(
+                      asi_dcp_board_j614s.windows, ASI_DIRECT_RESOURCE_COUNT,
+                      0u, &mbox_pa, &mbox_len, &postoffice));
+            CHECK(mbox_pa == ASI_T604X_DISP_3_BASE + ASI_T604X_MAILBOX_OFFSET);
+            CHECK(mbox_len == 0x4000u && postoffice == 0u);
+
+            /* Unknown SoC windows (e.g. M1 Pro T6000 / M2 Pro T6020 / M5 Pro T6050):
+             * derive strictly from _CRS disp-3, never falling back to J813 PA. */
+            memset(synthetic, 0, sizeof(synthetic));
+            synthetic[ASI_DIRECT_DISP_3].start = UINT64_C(0x38b800000);
+            synthetic[ASI_DIRECT_DISP_3].length = UINT64_C(0x800000);
+            CHECK(asi_dcp_resolve_mailbox_from_windows(
+                      synthetic, ASI_DIRECT_RESOURCE_COUNT,
+                      13u, &mbox_pa, &mbox_len, &postoffice));
+            CHECK(mbox_pa == UINT64_C(0x38bc08000) && mbox_len == 0x4000u &&
+                  postoffice == 0u);
+
+            synthetic[ASI_DIRECT_DISP_3].start = UINT64_C(0x482800000);
+            synthetic[ASI_DIRECT_DISP_3].length = UINT64_C(0x800000);
+            CHECK(asi_dcp_resolve_mailbox_from_windows(
+                      synthetic, ASI_DIRECT_RESOURCE_COUNT,
+                      17u, &mbox_pa, &mbox_len, &postoffice));
+            CHECK(mbox_pa == UINT64_C(0x482e08000) && mbox_len == 0x4000u &&
+                  postoffice == 0u);
+
+            /* Fail closed: Gen 18+ unknown windows, unknown gpu_gen, truncated
+             * disp-3, zero disp-3, overflow, wrong count, or NULL pointers. */
+            CHECK(!asi_dcp_resolve_mailbox_from_windows(
+                      synthetic, ASI_DIRECT_RESOURCE_COUNT,
+                      18u, &mbox_pa, &mbox_len, &postoffice));
+            CHECK(!asi_dcp_resolve_mailbox_from_windows(
+                      synthetic, ASI_DIRECT_RESOURCE_COUNT,
+                      0u, &mbox_pa, &mbox_len, &postoffice));
+            synthetic[ASI_DIRECT_DISP_3].length = UINT64_C(0x608000);
+            CHECK(!asi_dcp_resolve_mailbox_from_windows(
+                      synthetic, ASI_DIRECT_RESOURCE_COUNT,
+                      17u, &mbox_pa, &mbox_len, &postoffice));
+            synthetic[ASI_DIRECT_DISP_3].start = 0u;
+            synthetic[ASI_DIRECT_DISP_3].length = UINT64_C(0x800000);
+            CHECK(!asi_dcp_resolve_mailbox_from_windows(
+                      synthetic, ASI_DIRECT_RESOURCE_COUNT,
+                      15u, &mbox_pa, &mbox_len, &postoffice));
+            synthetic[ASI_DIRECT_DISP_3].start = UINT64_MAX - 0x1000u;
+            CHECK(!asi_dcp_resolve_mailbox_from_windows(
+                      synthetic, ASI_DIRECT_RESOURCE_COUNT,
+                      15u, &mbox_pa, &mbox_len, &postoffice));
+            CHECK(!asi_dcp_resolve_mailbox_from_windows(
+                      NULL, ASI_DIRECT_RESOURCE_COUNT,
+                      15u, &mbox_pa, &mbox_len, &postoffice));
+            CHECK(!asi_dcp_resolve_mailbox_from_windows(
+                      asi_dcp_board_j516c.windows, ASI_DIRECT_RESOURCE_COUNT - 1u,
+                      15u, &mbox_pa, &mbox_len, &postoffice));
+            CHECK(!asi_dcp_resolve_mailbox_from_windows(
+                      asi_dcp_board_j516c.windows, ASI_DIRECT_RESOURCE_COUNT,
+                      15u, NULL, &mbox_len, &postoffice));
+        }
     }
     puts("apple-display-j813: resource contract and read-only probe replay "
          "passed");

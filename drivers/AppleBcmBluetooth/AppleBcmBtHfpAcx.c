@@ -1645,10 +1645,6 @@ AppleBcmHfpEvtCapStreamCleanup(_In_ WDFOBJECT Object)
 {
     APPLE_BCM_BT_HFP_CAPTURE_STREAM *ctx =
         AppleBcmHfpGetCaptureStream((ACXSTREAM)Object);
-    PACX_RTPACKET oldPkts = NULL;
-    PMDL *oldMdls = NULL;
-    PUCHAR *oldBufs = NULL;
-    ULONG oldCount = 0u;
 
     if (ctx == NULL || ctx->Manager == NULL)
         return;
@@ -1657,14 +1653,6 @@ AppleBcmHfpEvtCapStreamCleanup(_In_ WDFOBJECT Object)
     ctx->Running = FALSE;
     if (ctx->Manager->ActiveCapture == ctx)
         ctx->Manager->ActiveCapture = NULL;
-    oldPkts = ctx->Packets;
-    oldMdls = ctx->PacketMdls;
-    oldBufs = ctx->PacketBuffers;
-    oldCount = ctx->PacketCount;
-    ctx->Packets = NULL;
-    ctx->PacketMdls = NULL;
-    ctx->PacketBuffers = NULL;
-    ctx->PacketCount = 0u;
     AppleBcmHfpUpdateAudioTimerLocked(ctx->Manager);
     WdfSpinLockRelease(ctx->Manager->HfpLock);
 
@@ -1672,7 +1660,12 @@ AppleBcmHfpEvtCapStreamCleanup(_In_ WDFOBJECT Object)
         ctx->Prepared = FALSE;
         AppleBcmHfpReleaseScoChannel(ctx->HfpDev);
     }
-    AppleBcmHfpFreeRtPacketArrays(&oldPkts, &oldMdls, &oldBufs, oldCount);
+    /*
+     * Do NOT free RT packets/MDLs in EvtCleanupCallback: WDF runs client
+     * cleanup before ACX's AfxRtStream::Deinitialize -> UnmapMdls ->
+     * MmUnmapLockedPages.  ACX invokes AppleBcmHfpEvtCapFreePackets after
+     * unmapping, and AppleBcmHfpEvtCapStreamDestroy acts as a fallback.
+     */
 }
 
 static VOID
@@ -1681,10 +1674,16 @@ AppleBcmHfpEvtCapStreamDestroy(_In_ WDFOBJECT Object)
     APPLE_BCM_BT_HFP_CAPTURE_STREAM *ctx =
         AppleBcmHfpGetCaptureStream((ACXSTREAM)Object);
 
-    if (ctx != NULL && ctx->HfpDev != NULL) {
-        APPLE_BCM_BT_HFP_DEVICE *dev = ctx->HfpDev;
-        ctx->HfpDev = NULL;
-        AppleBcmHfpDevRelease(dev);
+    if (ctx != NULL) {
+        AppleBcmHfpFreeRtPacketArrays(&ctx->Packets, &ctx->PacketMdls,
+                                      &ctx->PacketBuffers, ctx->PacketCount);
+        ctx->PacketCount = 0u;
+        ctx->PacketSize = 0u;
+        if (ctx->HfpDev != NULL) {
+            APPLE_BCM_BT_HFP_DEVICE *dev = ctx->HfpDev;
+            ctx->HfpDev = NULL;
+            AppleBcmHfpDevRelease(dev);
+        }
     }
 }
 
@@ -2014,10 +2013,6 @@ AppleBcmHfpEvtRenStreamCleanup(_In_ WDFOBJECT Object)
 {
     APPLE_BCM_BT_HFP_RENDER_STREAM *ctx =
         AppleBcmHfpGetRenderStream((ACXSTREAM)Object);
-    PACX_RTPACKET oldPkts = NULL;
-    PMDL *oldMdls = NULL;
-    PUCHAR *oldBufs = NULL;
-    ULONG oldCount = 0u;
 
     if (ctx == NULL || ctx->Manager == NULL)
         return;
@@ -2026,14 +2021,6 @@ AppleBcmHfpEvtRenStreamCleanup(_In_ WDFOBJECT Object)
     ctx->Running = FALSE;
     if (ctx->Manager->ActiveRender == ctx)
         ctx->Manager->ActiveRender = NULL;
-    oldPkts = ctx->Packets;
-    oldMdls = ctx->PacketMdls;
-    oldBufs = ctx->PacketBuffers;
-    oldCount = ctx->PacketCount;
-    ctx->Packets = NULL;
-    ctx->PacketMdls = NULL;
-    ctx->PacketBuffers = NULL;
-    ctx->PacketCount = 0u;
     AppleBcmHfpUpdateAudioTimerLocked(ctx->Manager);
     WdfSpinLockRelease(ctx->Manager->HfpLock);
 
@@ -2041,7 +2028,12 @@ AppleBcmHfpEvtRenStreamCleanup(_In_ WDFOBJECT Object)
         ctx->Prepared = FALSE;
         AppleBcmHfpReleaseScoChannel(ctx->HfpDev);
     }
-    AppleBcmHfpFreeRtPacketArrays(&oldPkts, &oldMdls, &oldBufs, oldCount);
+    /*
+     * Do NOT free RT packets/MDLs in EvtCleanupCallback: WDF runs client
+     * cleanup before ACX's AfxRtStream::Deinitialize -> UnmapMdls ->
+     * MmUnmapLockedPages.  ACX invokes AppleBcmHfpEvtRenFreePackets after
+     * unmapping, and AppleBcmHfpEvtRenStreamDestroy acts as a fallback.
+     */
 }
 
 static VOID
@@ -2050,10 +2042,16 @@ AppleBcmHfpEvtRenStreamDestroy(_In_ WDFOBJECT Object)
     APPLE_BCM_BT_HFP_RENDER_STREAM *ctx =
         AppleBcmHfpGetRenderStream((ACXSTREAM)Object);
 
-    if (ctx != NULL && ctx->HfpDev != NULL) {
-        APPLE_BCM_BT_HFP_DEVICE *dev = ctx->HfpDev;
-        ctx->HfpDev = NULL;
-        AppleBcmHfpDevRelease(dev);
+    if (ctx != NULL) {
+        AppleBcmHfpFreeRtPacketArrays(&ctx->Packets, &ctx->PacketMdls,
+                                      &ctx->PacketBuffers, ctx->PacketCount);
+        ctx->PacketCount = 0u;
+        ctx->PacketSize = 0u;
+        if (ctx->HfpDev != NULL) {
+            APPLE_BCM_BT_HFP_DEVICE *dev = ctx->HfpDev;
+            ctx->HfpDev = NULL;
+            AppleBcmHfpDevRelease(dev);
+        }
     }
 }
 

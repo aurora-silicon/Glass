@@ -81,6 +81,12 @@ NTSTATUS AppleDisplayDirectCrashlogDumpEx(
  * default, 2 = v27.2, 3 = v27.3). */
 VOID AppleDisplayDirectSetFirmwareProtoOverride(_In_ uint32_t ProtoOverride);
 
+/* Thread the _CRS-supplied ASCWrap v8 DCP post-office mailbox window
+ * (e.g. unified _CRS[21] / J804ExtraResources.windows[5]) into the direct DCP
+ * session/IRQ layer so post-office boards map _CRS instead of a hardcoded PA. */
+VOID AppleDisplayDirectSetPostOfficeMailbox(_In_ uint64_t Phys,
+                                            _In_ uint32_t Length);
+
 NTSTATUS AppleDisplayDirectOwnerStart(
     _In_ PDEVICE_OBJECT PhysicalDeviceObject, _In_ ULONG Arm,
     _In_ const struct asi_direct_probe_result *Probe);
@@ -195,6 +201,12 @@ NTSTATUS AppleDisplayDirectIrqPrepare(
     _In_opt_ PVOID SyncContext);
 NTSTATUS AppleDisplayDirectIrqPrepareEx(
     _In_ const struct asi_dcp_board_config *Board,
+    _In_opt_ APPLE_DISPLAY_DIRECT_SYNC_EXEC SyncExec,
+    _In_opt_ PVOID SyncContext);
+NTSTATUS AppleDisplayDirectIrqPreparePhys(
+    _In_ uint64_t MailboxPhys,
+    _In_ SIZE_T MailboxLen,
+    _In_ BOOLEAN PostOffice,
     _In_opt_ APPLE_DISPLAY_DIRECT_SYNC_EXEC SyncExec,
     _In_opt_ PVOID SyncContext);
 VOID AppleDisplayDirectIrqEnterRuntime(VOID);
