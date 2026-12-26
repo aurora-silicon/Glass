@@ -1476,22 +1476,23 @@ static VOID T6030AdmacSubmitDescLocked(PNTASI_AOP_T6030_STATE State, ULONG SlotI
     T6030Wr32(admac, T6030_ADMAC_RX0_DESC_WRITE, flags);
 }
 
-static VOID T6030EvtDmaTimer(WDFTIMER Timer)
+static VOID T6030ServiceDma(PNTASI_AOP_T6030_STATE st, BOOLEAN FromTimer)
 {
-    PNTASI_AOP_ADAPTER parent = AppleAopGetContext(WdfTimerGetParentObject(Timer));
-    PNTASI_AOP_T6030_STATE st;
     PVOID admac;
     ULONG done = 0u;
+    NTASI_T6030_PACKET_NOTIFY notifies[NTASI_T6030_MAX_PENDING_NOTIFIES];
+    ULONG notifyCount = 0u;
+    ULONG ni;
 
-    if (parent == NULL || parent->T6030 == NULL)
+    if (st == NULL)
         return;
-    st = parent->T6030;
     admac = st->Mapped[NTASI_T6030_RES_ADMAC];
     if (admac == NULL)
         return;
 
     WdfSpinLockAcquire(st->DmaLock);
-    st->DmaTimerTicks++;
+    if (FromTimer)
+        st->DmaTimerTicks++;
     if (!st->HpaiDmaActive) {
         WdfSpinLockRelease(st->DmaLock);
         return;
@@ -1511,6 +1512,7 @@ static VOID T6030EvtDmaTimer(WDFTIMER Timer)
     while (done < NTASI_T6030_HPAI_PERIODS) {
         ULONG ringState = T6030Rd32(admac, T6030_ADMAC_CH1_BASE + T6030_ADMAC_CH_REPORT_RING);
         ULONG slot;
+        ULONG submitSlot;
         PUCHAR ptr;
         const uint32_t *words;
         ULONG f;
@@ -1526,11 +1528,12 @@ static VOID T6030EvtDmaTimer(WDFTIMER Timer)
         done++;
 
         slot = st->HpaiNextCompleteIdx;
+        submitSlot = st->HpaiNextSubmitIdx;
         ptr = st->HpaiRing.Va + (SIZE_T)slot * NTASI_T6030_HPAI_PERIOD_BYTES;
         KeMemoryBarrier();
 
         /* Latch initial non-zero diagnostic words once, then skip scanning
-         * uncached HpaiRing memory twice per 10 ms period on the hot path. */
+         * uncached HpaiRing memory twice per period on the hot path. */
         if (!st->FirstRawValid) {
             words = (const uint32_t *)ptr;
             for (f = 0u; f < NTASI_T6030_HPAI_PERIOD_FRAMES; f++) {
@@ -1552,12 +1555,125 @@ static VOID T6030EvtDmaTimer(WDFTIMER Timer)
                                                  NTASI_T6030_HPAI_PERIOD_FRAMES);
         }
 
-        T6030AdmacSubmitDescLocked(st, slot);
+        T6030AdmacSubmitDescLocked(st, submitSlot);
         st->HpaiNextCompleteIdx = (slot + 1u) % NTASI_T6030_HPAI_PERIODS;
+        st->HpaiNextSubmitIdx = (submitSlot + 1u) % NTASI_T6030_HPAI_PERIODS;
         st->HpaiPeriodsCompleted++;
     }
 
+    if (FromTimer && st->HpaiDmaActive && st->DmaTimer != NULL) {
+        LONG irqCount = InterlockedCompareExchange(&st->AdmacIrqCount, 0, 0);
+        ULONG nextMs;
+
+        if (st->AdmacIrqConnected && irqCount > 0) {
+            if (irqCount != st->LastTimerIrqCount) {
+                st->DmaTimerWatchdogMode = TRUE;
+            } else if (st->HpaiPeriodsCompleted != st->LastTimerPeriods) {
+                st->DmaTimerWatchdogMode = FALSE;
+            }
+        } else {
+            st->DmaTimerWatchdogMode = FALSE;
+        }
+        st->LastTimerIrqCount = irqCount;
+        st->LastTimerPeriods = st->HpaiPeriodsCompleted;
+        nextMs = st->DmaTimerWatchdogMode ? NTASI_T6030_DMA_WATCHDOG_MS
+                                          : NTASI_T6030_DMA_TIMER_MS;
+        (VOID)WdfTimerStart(st->DmaTimer, WDF_REL_TIMEOUT_IN_MS(nextMs));
+    }
+
+    notifyCount = st->PendingNotifyCount;
+    if (notifyCount > NTASI_T6030_MAX_PENDING_NOTIFIES)
+        notifyCount = NTASI_T6030_MAX_PENDING_NOTIFIES;
+    if (notifyCount > 0u) {
+        RtlCopyMemory(notifies, st->PendingNotifies, notifyCount * sizeof(notifies[0]));
+        st->PendingNotifyCount = 0u;
+    }
+
     WdfSpinLockRelease(st->DmaLock);
+
+    for (ni = 0u; ni < notifyCount; ni++) {
+        (VOID)AcxRtStreamNotifyPacketComplete(notifies[ni].Stream,
+                                              notifies[ni].Packet,
+                                              notifies[ni].Qpc);
+        WdfObjectDereference(notifies[ni].Stream);
+    }
+}
+
+static VOID T6030EvtDmaTimer(WDFTIMER Timer)
+{
+    PNTASI_AOP_ADAPTER parent = AppleAopGetContext(WdfTimerGetParentObject(Timer));
+
+    if (parent != NULL && parent->T6030 != NULL)
+        T6030ServiceDma(parent->T6030, TRUE);
+}
+
+static BOOLEAN T6030EvtInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
+{
+    PNTASI_AOP_ADAPTER parent = AppleAopGetContext(WdfInterruptGetDevice(Interrupt));
+    PNTASI_AOP_T6030_STATE st;
+    PVOID admac;
+    ULONG irqIdx = NTASI_ADMAC_T6020_AOP_IRQ_IDX;
+    ULONG ist;
+
+    UNREFERENCED_PARAMETER(MessageID);
+
+    if (parent == NULL || parent->T6030 == NULL)
+        return FALSE;
+    st = parent->T6030;
+    if (InterlockedCompareExchange(&st->AdmacIrqEnabled, 0, 0) == 0 || !st->HpaiDmaActive)
+        return FALSE;
+    admac = st->Mapped[NTASI_T6030_RES_ADMAC];
+    if (admac == NULL)
+        return FALSE;
+
+    ist = T6030Rd32(admac, T6030_ADMAC_CH1_BASE + T6030_ADMAC_CH_INTSTATUS(irqIdx));
+    if (ist == 0u)
+        return FALSE;
+
+    T6030Wr32(admac, T6030_ADMAC_CH1_BASE + T6030_ADMAC_CH_INTSTATUS(irqIdx), ist);
+    InterlockedIncrement(&st->AdmacIrqCount);
+    WdfInterruptQueueDpcForIsr(Interrupt);
+    return TRUE;
+}
+
+static VOID T6030EvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject)
+{
+    PNTASI_AOP_ADAPTER parent = AppleAopGetContext((WDFDEVICE)AssociatedObject);
+
+    UNREFERENCED_PARAMETER(Interrupt);
+
+    if (parent != NULL && parent->T6030 != NULL)
+        T6030ServiceDma(parent->T6030, FALSE);
+}
+
+static NTSTATUS T6030EvtInterruptEnable(WDFINTERRUPT Interrupt, WDFDEVICE AssociatedDevice)
+{
+    PNTASI_AOP_ADAPTER parent = AppleAopGetContext(AssociatedDevice);
+    PNTASI_AOP_T6030_STATE st = (parent != NULL) ? parent->T6030 : NULL;
+
+    UNREFERENCED_PARAMETER(Interrupt);
+    if (st != NULL)
+        InterlockedExchange(&st->AdmacIrqEnabled, 1);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS T6030EvtInterruptDisable(WDFINTERRUPT Interrupt, WDFDEVICE AssociatedDevice)
+{
+    PNTASI_AOP_ADAPTER parent = AppleAopGetContext(AssociatedDevice);
+    PNTASI_AOP_T6030_STATE st = (parent != NULL) ? parent->T6030 : NULL;
+    ULONG irqIdx = NTASI_ADMAC_T6020_AOP_IRQ_IDX;
+
+    UNREFERENCED_PARAMETER(Interrupt);
+    if (st != NULL) {
+        InterlockedExchange(&st->AdmacIrqEnabled, 0);
+        if (st->HpaiDmaActive && st->Mapped[NTASI_T6030_RES_ADMAC] != NULL) {
+            T6030Wr32(st->Mapped[NTASI_T6030_RES_ADMAC],
+                      T6030_ADMAC_CH1_BASE + T6030_ADMAC_CH_INTMASK(irqIdx), 0u);
+            T6030Wr32(st->Mapped[NTASI_T6030_RES_ADMAC],
+                      T6030_ADMAC_CH1_BASE + T6030_ADMAC_CH_INTSTATUS(irqIdx), 0x41u);
+        }
+    }
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS AppleAopT6030StreamStart(PNTASI_AOP_T6030_STATE State)
@@ -1639,14 +1755,28 @@ NTSTATUS AppleAopT6030StreamStart(PNTASI_AOP_T6030_STATE State)
 
     WdfSpinLockAcquire(State->DmaLock);
     State->HpaiNextCompleteIdx = 0u;
+    State->HpaiNextSubmitIdx = NTASI_T6030_HPAI_INFLIGHT % NTASI_T6030_HPAI_PERIODS;
     State->HpaiDescId = 0u;
+    State->DmaTimerWatchdogMode = FALSE;
+    State->LastTimerIrqCount = InterlockedCompareExchange(&State->AdmacIrqCount, 0, 0);
+    State->LastTimerPeriods = State->HpaiPeriodsCompleted;
     T6030AdmacSubmitDescLocked(State, 0u);
     T6030Wr32(admac, T6030_ADMAC_RX_START, 1u);
     started = T6030Rd32(admac, T6030_ADMAC_RX_START);
     State->Status.AdmacStartLatched = (started & 1u) ? 1u : 0u;
-    for (i = 1u; i < NTASI_T6030_HPAI_PERIODS; i++)
+    for (i = 1u; i < NTASI_T6030_HPAI_INFLIGHT; i++)
         T6030AdmacSubmitDescLocked(State, i);
     State->HpaiDmaActive = TRUE;
+    KeMemoryBarrier();
+    if (State->AdmacIrqConnected &&
+        InterlockedCompareExchange(&State->AdmacIrqEnabled, 0, 0) != 0) {
+        T6030Wr32(admac,
+                  T6030_ADMAC_CH1_BASE + T6030_ADMAC_CH_INTSTATUS(NTASI_ADMAC_T6020_AOP_IRQ_IDX),
+                  0x41u);
+        T6030Wr32(admac,
+                  T6030_ADMAC_CH1_BASE + T6030_ADMAC_CH_INTMASK(NTASI_ADMAC_T6020_AOP_IRQ_IDX),
+                  0x41u);
+    }
     WdfSpinLockRelease(State->DmaLock);
 
     if ((started & 1u) == 0u) {
@@ -1720,6 +1850,12 @@ VOID AppleAopT6030StreamStop(PNTASI_AOP_T6030_STATE State)
     }
 
     if (State->HpaiPowerState == 1u && admac != NULL) {
+        T6030Wr32(admac,
+                  T6030_ADMAC_CH1_BASE + T6030_ADMAC_CH_INTMASK(NTASI_ADMAC_T6020_AOP_IRQ_IDX),
+                  0u);
+        T6030Wr32(admac,
+                  T6030_ADMAC_CH1_BASE + T6030_ADMAC_CH_INTSTATUS(NTASI_ADMAC_T6020_AOP_IRQ_IDX),
+                  0x41u);
         T6030Wr32(admac, T6030_ADMAC_RX_STOP, 1u);
         for (i = 0u; i < 200u; i++) {
             if ((T6030Rd32(admac, T6030_ADMAC_RX_START) & 1u) == 0u)
@@ -1946,6 +2082,7 @@ static VOID T6030UnmapAndFree(PNTASI_AOP_T6030_STATE State)
 }
 
 NTSTATUS AppleAopT6030PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
+                                      WDFCMRESLIST ResourcesRaw,
                                       WDFCMRESLIST ResourcesTranslated)
 {
     PNTASI_AOP_T6030_STATE st;
@@ -1978,14 +2115,50 @@ NTSTATUS AppleAopT6030PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
     if (!NT_SUCCESS(status))
         goto fail;
 
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&timerCfg, T6030EvtDmaTimer, NTASI_T6030_DMA_TIMER_MS);
+    WDF_TIMER_CONFIG_INIT(&timerCfg, T6030EvtDmaTimer);
     timerCfg.AutomaticSerialization = FALSE;
+    timerCfg.UseHighResolutionTimer = WdfTrue;
+    timerCfg.TolerableDelay = 0;
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = Adapter->Device;
     attrs.ExecutionLevel = WdfExecutionLevelDispatch;
     status = WdfTimerCreate(&timerCfg, &attrs, &st->DmaTimer);
     if (!NT_SUCCESS(status))
         goto fail;
+
+    /* Connect optional ADMAC interrupt when ACPI _CRS publishes one. */
+    if (ResourcesRaw != NULL && ResourcesTranslated != NULL) {
+        ULONG rawCount = WdfCmResourceListGetCount(ResourcesRaw);
+        ULONG transCount = WdfCmResourceListGetCount(ResourcesTranslated);
+        ULONG lim = (rawCount < transCount) ? rawCount : transCount;
+
+        for (i = 0u; i < lim; i++) {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR descRaw =
+                WdfCmResourceListGetDescriptor(ResourcesRaw, i);
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR descTrans =
+                WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+            WDF_INTERRUPT_CONFIG irqCfg;
+
+            if (descRaw == NULL || descTrans == NULL ||
+                descRaw->Type != CmResourceTypeInterrupt ||
+                descTrans->Type != CmResourceTypeInterrupt)
+                continue;
+
+            WDF_INTERRUPT_CONFIG_INIT(&irqCfg, T6030EvtInterruptIsr, T6030EvtInterruptDpc);
+            irqCfg.EvtInterruptEnable = T6030EvtInterruptEnable;
+            irqCfg.EvtInterruptDisable = T6030EvtInterruptDisable;
+            irqCfg.InterruptRaw = descRaw;
+            irqCfg.InterruptTranslated = descTrans;
+            irqCfg.AutomaticSerialization = FALSE;
+            WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+            attrs.ParentObject = Adapter->Device;
+            if (NT_SUCCESS(WdfInterruptCreate(Adapter->Device, &irqCfg, &attrs,
+                                              &st->AdmacInterrupt))) {
+                st->AdmacIrqConnected = TRUE;
+            }
+            break;
+        }
+    }
 
     /* Stage 1: Map the 4 _CRS windows [ASC, SRAM, DART, ADMAC] */
     st->Status.Stage = 1u;
@@ -2219,6 +2392,12 @@ VOID AppleAopT6030ReleaseHardware(PNTASI_AOP_ADAPTER Adapter)
 
     AppleAopT6030AcxDetachCircuit(st);
     AppleAopT6030StreamStop(st);
+    InterlockedExchange(&st->AdmacIrqEnabled, 0);
+    st->AdmacIrqConnected = FALSE;
+    if (st->AdmacInterrupt != NULL) {
+        WdfObjectDelete(st->AdmacInterrupt);
+        st->AdmacInterrupt = NULL;
+    }
     T6030UnmapAndFree(st);
     ExFreePoolWithTag(st, NTASI_T6030_POOL_TAG);
 }

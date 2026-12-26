@@ -1942,6 +1942,8 @@ static NTSTATUS T8142AdmacStartChannel(PNTASI_AOP_T8152_STATE State,
     ULONG sram;
     ULONG bw;
     ULONG started;
+    ULONG prime = (Ch->InFlight > 0u && Ch->InFlight <= Ch->Periods)
+                      ? Ch->InFlight : Ch->Periods;
     ULONG i;
 
     if (!T8152ChanReachable(State, Ch, TRUE)) {
@@ -1988,10 +1990,10 @@ static NTSTATUS T8142AdmacStartChannel(PNTASI_AOP_T8152_STATE State,
                   Ch->Channel, started);
         return STATUS_IO_DEVICE_ERROR;
     }
-    for (i = 1u; i < Ch->Periods; i++)
+    for (i = 1u; i < prime; i++)
         T8152AdmacSubmitDesc(Ch, i);
 
-    Ch->NextSubmitIdx = 0u;
+    Ch->NextSubmitIdx = prime % Ch->Periods;
     Ch->NextCompleteIdx = 0u;
     Ch->Active = TRUE;
     return STATUS_SUCCESS;
@@ -2023,6 +2025,8 @@ static NTSTATUS T8152AdmacStartChannel(PNTASI_AOP_T8152_STATE State,
     PVOID base = Ch->AdmacBase;
     ULONG chBase = ntasi_t8152_admac_chan_base(Ch->Channel);
     ULONG n = Ch->Channel / 2u;
+    ULONG prime = (Ch->InFlight > 0u && Ch->InFlight <= Ch->Periods)
+                      ? Ch->InFlight : Ch->Periods;
     ULONG i;
 
     if (State->Prof.EvolvedAdmac)
@@ -2089,8 +2093,8 @@ static NTSTATUS T8152AdmacStartChannel(PNTASI_AOP_T8152_STATE State,
             return STATUS_IO_DEVICE_ERROR;
         }
 
-        /* Queue remaining descriptors. */
-        for (i = 1u; i < Ch->Periods; i++)
+        /* Queue remaining in-flight descriptors (<= Periods). */
+        for (i = 1u; i < prime; i++)
             T8152AdmacSubmitDesc(Ch, i);
     } else {
         /* admac_leap_s RX2 (hpai): NEVER touch global CTL; use CARVEOUT_KEEP. */
@@ -2121,12 +2125,12 @@ static NTSTATUS T8152AdmacStartChannel(PNTASI_AOP_T8152_STATE State,
         T8152Write32(base, chBase + NTASI_T8152_ADMAC_CH_FIFOCTL, NTASI_T8152_LEAP_FIFOCTL);
 
         KeMemoryBarrier();
-        for (i = 0u; i < Ch->Periods; i++)
+        for (i = 0u; i < prime; i++)
             T8152AdmacSubmitDesc(Ch, i);
         T8152Write32(base, NTASI_T8152_ADMAC_RX_START, 1u << n);
     }
 
-    Ch->NextSubmitIdx = 0u;
+    Ch->NextSubmitIdx = prime % Ch->Periods;
     Ch->NextCompleteIdx = 0u;
     Ch->Active = TRUE;
     return STATUS_SUCCESS;
@@ -3034,10 +3038,47 @@ static ULONG T8152DrainReportsLocked(PNTASI_AOP_T8152_STATE State,
     return count;
 }
 
+static BOOLEAN T8152AnyChannelActiveLocked(PNTASI_AOP_T8152_STATE st)
+{
+    return (BOOLEAN)(st->ChHpai.Active || st->ChSpkr.Active || st->ChSense.Active ||
+                     st->ChCout.Active || st->ChCin.Active);
+}
+
+/* Start the 2 ms high-resolution DMA timer on demand when any channel becomes
+ * active, and stop it when all channels go idle (zero 500 Hz idle CPU churn). */
+static VOID T8152SyncDmaTimer(PNTASI_AOP_T8152_STATE st)
+{
+    BOOLEAN want;
+    BOOLEAN startNow = FALSE;
+    BOOLEAN stopNow = FALSE;
+
+    if (st == NULL || st->DmaTimer == NULL || st->DmaLock == NULL)
+        return;
+
+    WdfSpinLockAcquire(st->DmaLock);
+    want = T8152AnyChannelActiveLocked(st);
+    if (want && !st->DmaTimerRunning) {
+        st->DmaTimerRunning = TRUE;
+        startNow = TRUE;
+    } else if (!want && st->DmaTimerRunning) {
+        st->DmaTimerRunning = FALSE;
+        stopNow = TRUE;
+    }
+    WdfSpinLockRelease(st->DmaLock);
+
+    if (startNow)
+        (VOID)WdfTimerStart(st->DmaTimer, WDF_REL_TIMEOUT_IN_MS(NTASI_T8152_DMA_TIMER_MS));
+    else if (stopNow)
+        (VOID)WdfTimerStop(st->DmaTimer, FALSE);
+}
+
 static VOID T8152EvtDmaTimer(WDFTIMER Timer)
 {
     PNTASI_AOP_ADAPTER parent = AppleAopGetContext(WdfTimerGetParentObject(Timer));
     PNTASI_AOP_T8152_STATE st;
+    NTASI_T8152_PACKET_NOTIFY notifies[NTASI_T8152_MAX_PENDING_NOTIFIES];
+    ULONG notifyCount = 0u;
+    ULONG ni;
     ULONG done;
     ULONG i;
     ULONGLONG now100ns;
@@ -3055,6 +3096,7 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
         done = T8152DrainReportsLocked(st, &st->ChHpai);
         for (i = 0u; i < done; i++) {
             ULONG slot = st->ChHpai.NextCompleteIdx;
+            ULONG subSlot = st->ChHpai.NextSubmitIdx;
             PUCHAR ptr = st->ChHpai.RingVa + (SIZE_T)slot * st->ChHpai.PeriodBytes;
             KeMemoryBarrier();
             if (st->StreamHooks[NtasiT8152StreamHpai] != NULL) {
@@ -3062,8 +3104,9 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
                                                      ptr, NTASI_T8152_HPAI_PERIOD_FRAMES,
                                                      NtasiT8152StreamHpai);
             }
-            T8152AdmacSubmitDesc(&st->ChHpai, slot);
+            T8152AdmacSubmitDesc(&st->ChHpai, subSlot);
             st->ChHpai.NextCompleteIdx = (slot + 1u) % st->ChHpai.Periods;
+            st->ChHpai.NextSubmitIdx = (subSlot + 1u) % st->ChHpai.Periods;
             st->ChHpai.PeriodsCompleted++;
         }
     }
@@ -3073,6 +3116,7 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
         done = T8152DrainReportsLocked(st, &st->ChSense);
         for (i = 0u; i < done; i++) {
             ULONG slot = st->ChSense.NextCompleteIdx;
+            ULONG subSlot = st->ChSense.NextSubmitIdx;
             const INT16 *ptr = (const INT16 *)(st->ChSense.RingVa +
                                                (SIZE_T)slot * st->ChSense.PeriodBytes);
             KeMemoryBarrier();
@@ -3099,13 +3143,13 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
                 }
             }
 
-            T8152AdmacSubmitDesc(&st->ChSense, slot);
+            T8152AdmacSubmitDesc(&st->ChSense, subSlot);
             st->ChSense.NextCompleteIdx = (slot + 1u) % st->ChSense.Periods;
+            st->ChSense.NextSubmitIdx = (subSlot + 1u) % st->ChSense.Periods;
             st->ChSense.PeriodsCompleted++;
         }
     }
 
-    /* Run speaker safety / speakerguardd v2 lease watchdog tick right here too! */
     /* Run unified speakerguardd v2 lease watchdog tick across T8142 and T8152. */
     (VOID)ntasi_sgv2_tick(&st->Sgv2, now100ns);
     if (st->Prof.SenseFeedsSupervisor && st->AmpsReady &&
@@ -3117,12 +3161,14 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
         T8152EmergencyDropSdz(st, ntasi_spksafe_trip_reason_name(st->Supervisor.trip_mask));
     }
 
-    /* 3. Speaker playback (admac_base_ns TX1/TX0) */
+    /* 3. Speaker playback (admac_base_ns TX1/TX0): fill NextSubmitIdx before
+     * submitting so the freshly queued slot is disjoint from in-flight DMA. */
     if (st->ChSpkr.Active) {
         done = T8152DrainReportsLocked(st, &st->ChSpkr);
         for (i = 0u; i < done; i++) {
             ULONG slot = st->ChSpkr.NextCompleteIdx;
-            PUCHAR ptr = st->ChSpkr.RingVa + (SIZE_T)slot * st->ChSpkr.PeriodBytes;
+            ULONG subSlot = st->ChSpkr.NextSubmitIdx;
+            PUCHAR ptr = st->ChSpkr.RingVa + (SIZE_T)subSlot * st->ChSpkr.PeriodBytes;
             BOOLEAN permitted;
 
             permitted = T8152SpeakerOutputPermitted(st) &&
@@ -3154,8 +3200,9 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
                 RtlZeroMemory(ptr, st->ChSpkr.PeriodBytes);
             }
             KeMemoryBarrier();
-            T8152AdmacSubmitDesc(&st->ChSpkr, slot);
+            T8152AdmacSubmitDesc(&st->ChSpkr, subSlot);
             st->ChSpkr.NextCompleteIdx = (slot + 1u) % st->ChSpkr.Periods;
+            st->ChSpkr.NextSubmitIdx = (subSlot + 1u) % st->ChSpkr.Periods;
             st->ChSpkr.PeriodsCompleted++;
         }
     }
@@ -3165,7 +3212,8 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
         done = T8152DrainReportsLocked(st, &st->ChCout);
         for (i = 0u; i < done; i++) {
             ULONG slot = st->ChCout.NextCompleteIdx;
-            PUCHAR ptr = st->ChCout.RingVa + (SIZE_T)slot * st->ChCout.PeriodBytes;
+            ULONG subSlot = st->ChCout.NextSubmitIdx;
+            PUCHAR ptr = st->ChCout.RingVa + (SIZE_T)subSlot * st->ChCout.PeriodBytes;
             ULONG produced = 0u;
 
             if (st->StreamHooks[NtasiT8152StreamCout] != NULL) {
@@ -3178,8 +3226,9 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
                               (SIZE_T)(NTASI_T8152_COUT_PERIOD_FRAMES - produced) * 8u);
             }
             KeMemoryBarrier();
-            T8152AdmacSubmitDesc(&st->ChCout, slot);
+            T8152AdmacSubmitDesc(&st->ChCout, subSlot);
             st->ChCout.NextCompleteIdx = (slot + 1u) % st->ChCout.Periods;
+            st->ChCout.NextSubmitIdx = (subSlot + 1u) % st->ChCout.Periods;
             st->ChCout.PeriodsCompleted++;
         }
     }
@@ -3189,6 +3238,7 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
         done = T8152DrainReportsLocked(st, &st->ChCin);
         for (i = 0u; i < done; i++) {
             ULONG slot = st->ChCin.NextCompleteIdx;
+            ULONG subSlot = st->ChCin.NextSubmitIdx;
             PUCHAR ptr = st->ChCin.RingVa + (SIZE_T)slot * st->ChCin.PeriodBytes;
             KeMemoryBarrier();
             if (st->StreamHooks[NtasiT8152StreamCin] != NULL) {
@@ -3196,13 +3246,29 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
                                                      ptr, NTASI_T8152_CIN_PERIOD_FRAMES,
                                                      NtasiT8152StreamCin);
             }
-            T8152AdmacSubmitDesc(&st->ChCin, slot);
+            T8152AdmacSubmitDesc(&st->ChCin, subSlot);
             st->ChCin.NextCompleteIdx = (slot + 1u) % st->ChCin.Periods;
+            st->ChCin.NextSubmitIdx = (subSlot + 1u) % st->ChCin.Periods;
             st->ChCin.PeriodsCompleted++;
         }
     }
 
+    notifyCount = st->PendingNotifyCount;
+    if (notifyCount > NTASI_T8152_MAX_PENDING_NOTIFIES)
+        notifyCount = NTASI_T8152_MAX_PENDING_NOTIFIES;
+    if (notifyCount > 0u) {
+        RtlCopyMemory(notifies, st->PendingNotifies, notifyCount * sizeof(notifies[0]));
+        st->PendingNotifyCount = 0u;
+    }
+
     WdfSpinLockRelease(st->DmaLock);
+
+    for (ni = 0u; ni < notifyCount; ni++) {
+        (VOID)AcxRtStreamNotifyPacketComplete(notifies[ni].Stream,
+                                              notifies[ni].Packet,
+                                              notifies[ni].Qpc);
+        WdfObjectDereference(notifies[ni].Stream);
+    }
 }
 
 static VOID T8152EvtWatchdogTimer(WDFTIMER Timer)
@@ -3742,6 +3808,7 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
         break;
     }
 
+    T8152SyncDmaTimer(State);
     WdfWaitLockRelease(State->CtrlLock);
     return status;
 }
@@ -3883,6 +3950,7 @@ VOID AppleAopT8152StreamStop(PNTASI_AOP_T8152_STATE State,
         break;
     }
 
+    T8152SyncDmaTimer(State);
     WdfWaitLockRelease(State->CtrlLock);
 }
 
@@ -4072,6 +4140,7 @@ static VOID T8152InitChannelDesc(PNTASI_T8152_DMA_CHANNEL Ch, PVOID AdmacBase,
     Ch->RingDva = Sid0Base + (ULONGLONG)ArenaOffset;
     Ch->PeriodBytes = PeriodBytes;
     Ch->Periods = NTASI_T8152_RING_PERIODS;
+    Ch->InFlight = NTASI_T8152_LOW_LAT_INFLIGHT;
 }
 
 static VOID T8152UnmapResources(PNTASI_AOP_T8152_STATE State)
@@ -4232,6 +4301,7 @@ static NTSTATUS T8152PrepareFirmwareMemory(PNTASI_AOP_T8152_STATE st)
         st->ChHpai.WordBytes = 4u;
         st->ChSpkr.WordBytes = 4u;
         st->ChSense.WordBytes = 2u;
+        st->ChSense.InFlight = NTASI_T8152_RING_PERIODS;
         st->ChCout.WordBytes = 4u;
         st->ChCin.WordBytes = 4u;
     } else {
@@ -4247,6 +4317,7 @@ static NTSTATUS T8152PrepareFirmwareMemory(PNTASI_AOP_T8152_STATE st)
                          TRUE, FALSE, NTASI_T8152_CH_SENSE_RX, NTASI_T8152_NS_SLICE_SPKR,
                          NTASI_T8152_BW_SENSE_RX, st->ArenaVa, st->Handoff.dva_sid0_base,
                          NTASI_T8152_ARENA_SENSE_OFF, NTASI_T8152_SENSE_PERIOD_FRAMES * 24u);
+    st->ChSense.InFlight = NTASI_T8152_RING_PERIODS;
     T8152InitChannelDesc(&st->ChCout, st->Mapped[NTASI_T8152_RES_ADMAC_BASE_NS],
                          TRUE, TRUE, NTASI_T8152_CH_COUT_TX, NTASI_T8152_NS_SLICE_JACK,
                          NTASI_T8152_BW_COUT_TX, st->ArenaVa, st->Handoff.dva_sid0_base,
@@ -4426,7 +4497,8 @@ static VOID T8152ForgetHardware(PNTASI_AOP_T8152_STATE st)
 static VOID T8152StartTimers(PNTASI_AOP_T8152_STATE st)
 {
     st->WatchdogActive = TRUE;
-    (VOID)WdfTimerStart(st->DmaTimer, WDF_REL_TIMEOUT_IN_MS(NTASI_T8152_DMA_TIMER_MS));
+    /* Start the 2 ms high-resolution DMA timer only when a DMA stream is active. */
+    T8152SyncDmaTimer(st);
     (VOID)WdfTimerStart(st->WatchdogTimer,
                         WDF_REL_TIMEOUT_IN_MS(NTASI_T8152_WATCHDOG_TIMER_MS));
 }
@@ -4439,6 +4511,11 @@ static VOID T8152StopTimers(PNTASI_AOP_T8152_STATE st)
         WdfWaitLockAcquire(st->CtrlLock, NULL);
         st->WatchdogActive = FALSE;
         WdfWaitLockRelease(st->CtrlLock);
+    }
+    if (st->DmaLock != NULL) {
+        WdfSpinLockAcquire(st->DmaLock);
+        st->DmaTimerRunning = FALSE;
+        WdfSpinLockRelease(st->DmaLock);
     }
     if (st->DmaTimer != NULL)
         (VOID)WdfTimerStop(st->DmaTimer, TRUE);
@@ -4500,6 +4577,8 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
 
     WDF_TIMER_CONFIG_INIT_PERIODIC(&timerCfg, T8152EvtDmaTimer, NTASI_T8152_DMA_TIMER_MS);
     timerCfg.AutomaticSerialization = FALSE;
+    timerCfg.UseHighResolutionTimer = WdfTrue;
+    timerCfg.TolerableDelay = 0;
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = Adapter->Device;
     attrs.ExecutionLevel = WdfExecutionLevelDispatch;

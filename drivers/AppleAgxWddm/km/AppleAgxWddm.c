@@ -723,8 +723,9 @@ static SIZE_T AgxwComputeDynamicApertureSize(PDEVICE_OBJECT PhysicalDeviceObject
  * Windows Settings -> System -> About (AboutSettingsHandlers.dll) skips any
  * DXGI adapter with DedicatedVideoMemory == 0, and games/engines check
  * DedicatedVideoMemory for texture-budget / VRAM-minimum gates. Default scales
- * to 25% of OS RAM aligned to 64 MiB and clamped [512 MiB, 4096 MiB] (capped
- * at ApertureSegmentSize); override via driver-key DWORD
+ * proportionally to unified OS RAM aligned to 64 MiB: 50% on >= 16 GiB Macs
+ * (25% on < 16 GiB to preserve OS headroom), clamped [512 MiB, 32 GiB] and
+ * capped at ApertureSegmentSize; override via driver-key DWORD
  * AgxwUmaDedicatedVramMb (0 disables). */
 static SIZE_T AgxwComputeUmaDedicatedVramSize(
     PDEVICE_OBJECT PhysicalDeviceObject,
@@ -734,7 +735,8 @@ static SIZE_T AgxwComputeUmaDedicatedVramSize(
     const UINT64 kDefaultBytes = UINT64_C(512) * 1024u * 1024u;
     const UINT64 kMinOverrideBytes = UINT64_C(64) * 1024u * 1024u;
     const UINT64 kMinAutoBytes = UINT64_C(512) * 1024u * 1024u;
-    const UINT64 kMaxBytes = UINT64_C(4096) * 1024u * 1024u;
+    const UINT64 kSixteenGiB = UINT64_C(16) * 1024u * 1024u * 1024u;
+    const UINT64 kMaxBytes = UINT64_C(32) * 1024u * 1024u * 1024u;
     ULONG overrideMb = 0u;
     UINT64 target = kDefaultBytes;
 
@@ -769,7 +771,14 @@ static SIZE_T AgxwComputeUmaDedicatedVramSize(
             }
             ExFreePool(ranges);
             if (totalBytes >= kMinAutoBytes * 4u) {
-                target = (totalBytes / 4u) & ~(kAlign - 1u);
+                /* On >= 16 GiB Apple Silicon Macs (16/18/24/36/48/64/128 GB),
+                 * expose 50% of unified RAM (capped at 32 GiB and ApertureSegmentSize)
+                 * so modern AAA games and Vulkan/DX12 memory budgets see realistic
+                 * VRAM (8..32 GiB) without hitting legacy 4 GiB texture-budget walls. */
+                UINT64 fraction = (totalBytes >= kSixteenGiB)
+                                      ? (totalBytes / 2u)
+                                      : (totalBytes / 4u);
+                target = fraction & ~(kAlign - 1u);
                 if (target < kMinAutoBytes)
                     target = kMinAutoBytes;
                 if (target > kMaxBytes)
@@ -1727,6 +1736,16 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
         return STATUS_PNP_REBOOT_REQUIRED;
     }
     AgxwLoadTunables(adapter);
+    {
+        ULONG runtimePm = 0u;
+        adapter->RuntimePmEnabled =
+            (Unified && adapter->PhysicalDeviceObject != NULL &&
+             AgxwReadDriverKeyDword(adapter->PhysicalDeviceObject,
+                                    L"AgxwEnableRuntimePm", &runtimePm) &&
+             runtimePm != 0u)
+                ? TRUE
+                : FALSE;
+    }
     (VOID)InterlockedExchange(&adapter->SubmitStopping, 0);
     (VOID)InterlockedExchange(&adapter->SubmitInFlight, 0);
     agxw_probe_init(&adapter->Probe, adapter->StartMode);
@@ -2027,6 +2046,7 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
     /* Snapshot the devnode knobs while we are still at PASSIVE_LEVEL: every
      * reader below this point may be running at DISPATCH or above. */
     AgxwLoadTunables(adapter);
+    adapter->RuntimePmEnabled = FALSE;
 
     /* Reopen the submit drain gate: this adapter object can survive the stop
      * that closed it, and a restarted device must accept submits again. */
@@ -5024,6 +5044,9 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
              ActionType == PowerActionShutdownOff ||
              ActionType == PowerActionSleep);
         if (DevicePowerState != PowerDeviceD0) {
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+            AgxwDisplaySetPeriodicNotificationsPaused(adapter, TRUE);
+#endif
             if (AgxwUsesAgx3Backend(adapter) && !isHardShutdown) {
                 NTSTATUS suspendStatus =
                     AgxwG17RenderSuspend(adapter, shouldPowerOffGpu);
@@ -5046,13 +5069,29 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
                                  (ULONG_PTR)DevicePowerState, 0u, 0u);
                 }
             }
-        } else if (AgxwUsesAgx3Backend(adapter)) {
-            (VOID)AgxwG17RenderResume(adapter);
+        } else {
+            if (AgxwUsesAgx3Backend(adapter)) {
+                (VOID)AgxwG17RenderResume(adapter);
+            }
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+            if (adapter->DisplayStarted &&
+                AppleDisplayLibraryIsPanelPowered(&adapter->Display)) {
+                AgxwDisplaySetPeriodicNotificationsPaused(adapter, FALSE);
+            }
+#endif
         }
     }
     if (adapter != NULL && adapter->DisplayStarted) {
-        if (DeviceUid == APPLE_DISPLAY_CHILD_UID && AgxwUsesAgx3Backend(adapter)) {
-            AgxwG17RenderSetDisplayOff(adapter, DevicePowerState != PowerDeviceD0);
+        if (DeviceUid == APPLE_DISPLAY_CHILD_UID) {
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+            if (DevicePowerState != PowerDeviceD0) {
+                AgxwDisplaySetPeriodicNotificationsPaused(adapter, TRUE);
+            }
+#endif
+            if (AgxwUsesAgx3Backend(adapter)) {
+                AgxwG17RenderSetDisplayOff(
+                    adapter, DevicePowerState != PowerDeviceD0);
+            }
         }
         if (DeviceUid == APPLE_DISPLAY_CHILD_UID &&
             DevicePowerState == PowerDeviceD0) {
@@ -5081,12 +5120,18 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
              * Coalesce every slot published while the worker was gated, then
              * retry only the newest exact direct present.  A successful no-op
              * with PanelPowered false must not promote deferred ownership. */
+            BOOLEAN panelPowered =
+                AppleDisplayLibraryIsPanelPowered(&adapter->Display);
             transitionEndStatus = AgxwEndDisplayPowerWakeTransition(
-                adapter,
-                AppleDisplayLibraryIsPanelPowered(&adapter->Display));
+                adapter, panelPowered);
             if (!NT_SUCCESS(transitionEndStatus)) {
                 return transitionEndStatus;
             }
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+            if (panelPowered) {
+                AgxwDisplaySetPeriodicNotificationsPaused(adapter, FALSE);
+            }
+#endif
         }
     }
     return STATUS_SUCCESS;
@@ -5656,20 +5701,107 @@ static NTSTATUS AgxwQueryEngineStatus(const PVOID hAdapter,
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN AgxwTdrUsesG17Handler(const AGXW_ADAPTER *Adapter);
+
+_Use_decl_annotations_
+static NTSTATUS AgxwSetPowerComponentFState(
+    const HANDLE DriverContext,
+    UINT ComponentIndex,
+    UINT FState)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)DriverContext;
+
+    /* G6.4 PoFx F-state transition: may be called up to DISPATCH_LEVEL.
+     * Must NEVER acquire push locks or block. */
+    if (adapter == NULL)
+        return STATUS_INVALID_PARAMETER;
+    (VOID)InterlockedIncrement(&adapter->RuntimePmFStateTransitions);
+    if (ComponentIndex == 0u) {
+        (VOID)InterlockedExchange(&adapter->EnginePowerFState, (LONG)FState);
+        if (AgxwUsesAgx3Backend(adapter))
+            AgxwG17RenderOnEngineFState(adapter, FState);
+    }
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS AgxwPowerRuntimeControlRequest(
+    const HANDLE DriverContext,
+    LPCGUID PowerControlCode,
+    PVOID InBuffer,
+    SIZE_T InBufferSize,
+    PVOID OutBuffer,
+    SIZE_T OutBufferSize,
+    PSIZE_T BytesReturned)
+{
+    AGXW_UNUSED(DriverContext);
+    AGXW_UNUSED(PowerControlCode);
+    AGXW_UNUSED(InBuffer);
+    AGXW_UNUSED(InBufferSize);
+    AGXW_UNUSED(OutBuffer);
+    AGXW_UNUSED(OutBufferSize);
+    if (BytesReturned != NULL)
+        *BytesReturned = 0u;
+    return STATUS_NOT_SUPPORTED;
+}
+
 _Use_decl_annotations_
 static NTSTATUS AgxwResetEngine(const PVOID hAdapter,
                                 DXGKARG_RESETENGINE *pResetEngine)
 {
-    AGXW_UNUSED(hAdapter);
-    AGXW_UNUSED(pResetEngine);
-    /*
-     * SEAM (Stage 5): TDR. agx-recovery-core already implements the AGX
-     * fault/timeout halt-resume sequence and the RecoverChannel handshake
-     * (recovery.c, 370 lines, host-tested). Until it is wired, returning
-     * NOT_IMPLEMENTED means a hang escalates to adapter reset rather than
-     * being silently "recovered" -- which is the honest failure.
-     */
-    return STATUS_NOT_IMPLEMENTED;
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    NTSTATUS status;
+
+    if (adapter == NULL || pResetEngine == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (pResetEngine->NodeOrdinal >= AGXW_NODE_COUNT ||
+        pResetEngine->EngineOrdinal != 0u)
+        return STATUS_INVALID_PARAMETER;
+
+    pResetEngine->LastAbortedFenceId = 0u;
+    (VOID)InterlockedIncrement(&adapter->ResetEngineCount);
+
+    /* Auxiliary video/copy nodes (1..4): abort only that node's ring without
+     * perturbing Node 0 3D/compute or display scanout. */
+    if (AgxwNodeIsAuxiliary(pResetEngine->NodeOrdinal)) {
+        status = AgxwVideoNodeResetEngine(
+            adapter, pResetEngine->NodeOrdinal,
+            &pResetEngine->LastAbortedFenceId);
+        if (NT_SUCCESS(status))
+            (VOID)InterlockedIncrement(&adapter->ResetEngineSuccessCount);
+        return status;
+    }
+
+    /* Unified AGX3 Node 0: contain/recover the offending context in-place; if
+     * firmware is non-recoverable or does not settle, return an error so
+     * dxgkrnl cleanly escalates to full adapter TDR (AgxwResetFromTimeout). */
+    if (AgxwTdrUsesG17Handler(adapter)) {
+        status = AgxwG17RenderResetEngine(
+            adapter, pResetEngine->NodeOrdinal,
+            &pResetEngine->LastAbortedFenceId);
+        if (NT_SUCCESS(status))
+            (VOID)InterlockedIncrement(&adapter->ResetEngineSuccessCount);
+        return status;
+    }
+
+    /* Legacy G13/G14 Node 0: handle benign idle TDR or in-place firmware
+     * channel recovery + epoch restart; escalate to full adapter TDR on failure. */
+    if (AgxwTryBenignIdleTdr(adapter)) {
+        pResetEngine->LastAbortedFenceId =
+            (UINT)InterlockedCompareExchange(&adapter->LastCompletedFence, 0, 0);
+        (VOID)InterlockedIncrement(&adapter->ResetEngineSuccessCount);
+        return STATUS_SUCCESS;
+    }
+    status = AgxwTryInPlaceTdrRecovery(adapter);
+    if (NT_SUCCESS(status))
+        status = AgxwRestartInPlaceGpuEpoch(adapter);
+    if (NT_SUCCESS(status)) {
+        pResetEngine->LastAbortedFenceId =
+            (UINT)InterlockedCompareExchange(&adapter->LastCompletedFence, 0, 0);
+        (VOID)InterlockedIncrement(&adapter->ResetEngineSuccessCount);
+        return STATUS_SUCCESS;
+    }
+    return STATUS_DEVICE_HARDWARE_ERROR;
 }
 
 /* M4 (FULL-NO-PRODUCER-FAILURES.md): which TDR handler serves this adapter.
@@ -6308,6 +6440,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     init.DxgkDdiCalibrateGpuClock = AgxwCalibrateGpuClock;
     init.DxgkDdiFormatHistoryBuffer = AgxwFormatHistoryBuffer;
     init.DxgkDdiSetStablePowerState = AgxwSetStablePowerState;
+    init.DxgkDdiSetPowerComponentFState = AgxwSetPowerComponentFState;
+    init.DxgkDdiPowerRuntimeControlRequest = AgxwPowerRuntimeControlRequest;
 
 #if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
     /* Inert at the 0x6003 pin.  Present so that raising

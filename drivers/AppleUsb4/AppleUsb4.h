@@ -13,6 +13,12 @@
 
 #define APPLE_USB4_TAG '4BsU'
 
+/* Adaptive hotplug / link management poll cadences (one-shot self-rearming timer) */
+#define APPLE_USB4_POLL_FAST_MS      200u   /* active bring-up / XDomain / TBIP login */
+#define APPLE_USB4_POLL_ACTIVE_MS    500u   /* steady-state tunnels / connected TBIP */
+#define APPLE_USB4_POLL_IDLE_MS      1000u  /* all ports OFF / idle hotplug watch */
+#define APPLE_USB4_POLL_COALESCE_MS  50u    /* WDF timer coalescing tolerance */
+
 /* Apple DART page size & NHI control/data ring sizes */
 #define USB4_DART_PAGE_SIZE      0x4000u  /* 16 KiB */
 #define USB4_DMA_IOVA_BASE       0x10000004000ULL /* Inside dart-acio vm-base 0x100_0000_0000 */

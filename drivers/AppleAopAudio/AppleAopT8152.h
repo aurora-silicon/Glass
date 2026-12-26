@@ -33,14 +33,25 @@ typedef struct _NTASI_AOP_ADAPTER NTASI_AOP_ADAPTER, *PNTASI_AOP_ADAPTER;
 #define NTASI_T8152_WATCHDOG_TIMER_MS    50u
 #define NTASI_T8152_JACK_POLL_DIVIDER    4u   /* 4 * 50 ms = 200 ms */
 
-/* Default DMA ring period geometries (all 48 kHz, 4 periods per ring). */
+/* Default DMA ring period geometries (all 48 kHz, 4 ring slots, 2 in-flight
+ * for low-latency streams -> 5 ms period / 5 ms hardware queueing delay).
+ * Sense keeps 1024-frame periods (4 in-flight) to feed AppleSpeakerSafetyCore
+ * 4096-frame thermal blocks without altering safety timing. */
 #define NTASI_T8152_RING_PERIODS         4u
-#define NTASI_T8152_HPAI_PERIOD_FRAMES   480u  /* 10 ms: 480 * 12 B = 5760 B */
-#define NTASI_T8152_SPKR_PERIOD_FRAMES   480u  /* 10 ms: 480 * 24 B = 11520 B */
+#define NTASI_T8152_LOW_LAT_INFLIGHT     2u
+#define NTASI_T8152_HPAI_PERIOD_FRAMES   240u  /* 5 ms: 240 * 12 B = 2880 B */
+#define NTASI_T8152_SPKR_PERIOD_FRAMES   240u  /* 5 ms: 240 * 24 B = 5760 B (J804) / 3840 B (J813) */
 #define NTASI_T8152_SENSE_PERIOD_FRAMES  1024u /* 21.3 ms: 1024 * 24 B = 24576 B */
-#define NTASI_T8152_COUT_PERIOD_FRAMES   480u  /* 10 ms: 480 * 8 B = 3840 B */
-#define NTASI_T8152_CIN_PERIOD_FRAMES    480u  /* 10 ms: 480 * 4 B = 1920 B */
+#define NTASI_T8152_COUT_PERIOD_FRAMES   240u  /* 5 ms: 240 * 8 B = 1920 B */
+#define NTASI_T8152_CIN_PERIOD_FRAMES    240u  /* 5 ms: 240 * 4 B = 960 B */
 #define NTASI_T8152_SENSE_BLOCK_FRAMES   4096u /* AppleSpeakerSafetyCore period */
+#define NTASI_T8152_MAX_PENDING_NOTIFIES 16u
+
+typedef struct _NTASI_T8152_PACKET_NOTIFY {
+    ACXSTREAM Stream;
+    ULONG     Packet;
+    ULONGLONG Qpc;
+} NTASI_T8152_PACKET_NOTIFY;
 
 /* Stream identifiers for ACX callbacks */
 typedef enum _NTASI_T8152_STREAM_KIND {
@@ -120,6 +131,7 @@ typedef struct _NTASI_T8152_DMA_CHANNEL {
     ULONGLONG RingDva;          /* DVA_SID0 */
     ULONG     PeriodBytes;
     ULONG     Periods;
+    ULONG     InFlight;         /* Primed hardware descriptors (<= Periods) */
     ULONG     NextSubmitIdx;
     ULONG     NextCompleteIdx;
     ULONGLONG PeriodsCompleted;
@@ -128,6 +140,7 @@ typedef struct _NTASI_T8152_DMA_CHANNEL {
 
 /* ACX stream hook (allocated in ACXSTREAM context, pointed to under DmaLock) */
 typedef struct _NTASI_T8152_ACX_STREAM_HOOK {
+    PNTASI_AOP_T8152_STATE State;
     ACXSTREAM Stream;
     PUCHAR    PacketBuffer;
     ULONG     PacketCount;
@@ -321,7 +334,10 @@ typedef struct _NTASI_AOP_T8152_STATE {
     WDFWAITLOCK        CtrlLock;
     WDFTIMER           DmaTimer;
     WDFTIMER           WatchdogTimer;
+    BOOLEAN            DmaTimerRunning;
     BOOLEAN            WatchdogActive;
+    NTASI_T8152_PACKET_NOTIFY PendingNotifies[NTASI_T8152_MAX_PENDING_NOTIFIES];
+    ULONG              PendingNotifyCount;
 
     /* Power (protected by CtrlLock) */
     BOOLEAN            Suspended;       /* D0 exit .. D0 entry: no hardware access */

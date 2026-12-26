@@ -141,7 +141,10 @@ struct agxw_g14v27_boot_state {
     uint64_t sram_va;
 
     /* Runtime tracking & telemetry. */
-    uint32_t pstate_ceiling; /* current Globals ceiling (100..600) */
+    uint32_t pstate_ceiling;     /* current Globals ceiling (100..600) */
+    uint32_t thermal_pstate_cap; /* thermal ceiling (0 = uncapped, else 100..max*100) */
+    uint32_t default_max_power_mw;
+    uint32_t current_max_power_mw;
     uint32_t stage_events;
     uint32_t compute_events;
     uint32_t recovery_events;
@@ -189,6 +192,8 @@ void agxw_g14_v27_2_boot_fault(struct agxw_g17_boot *b, int status, uint64_t det
 int agxw_g14_v27_2_boot_stop_retained(struct agxw_g17_boot *b);
 int agxw_g14_v27_2_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_result *out);
 int agxw_g14_v27_2_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort);
+int agxw_g14_v27_2_boot_set_pstate_cap(struct agxw_g17_boot *b, uint32_t cap_x100,
+                                       uint32_t power_cap_mw);
 int agxw_g14_v27_2_boot_read_perf(const struct agxw_g17_boot *b,
                                   struct agxw_g17_perf_snapshot *out);
 void agxw_g14_v27_2_boot_read_stopped(struct agxw_g17_boot *b,
