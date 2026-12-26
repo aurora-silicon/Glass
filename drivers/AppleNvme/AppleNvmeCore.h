@@ -254,7 +254,22 @@ enum ntasi_ans_pmgr_domain_id {
 #define NTASI_ANS_PMGR_T600X_OFFSET_APCIE_ST_SYS  UINT64_C(0x2e8)
 #define NTASI_ANS_PMGR_T600X_OFFSET_APCIE_ST1_SYS UINT64_C(0x2f0)
 
-#define NTASI_ANS_T8103_ASC_BASE            UINT64_C(0x27BC00000)
+/*
+ * T8103 (M1) and T8112 (M2) share /arm-io/ans reg[0] ASC base 0x277400000 and
+ * PMGR block 0x23b700000 (verified against Linux t8103/t8112-pmgr.dtsi,
+ * t8103/t8112.dtsi, and live J274/J313/J413/J473 ADTs), with distinct offsets
+ * for ANS/ANS2 and APCIE_ST; APCIE_ST_SYS and APCIE_ST1_SYS are absent.
+ */
+#define NTASI_ANS_T8103_ASC_BASE                 UINT64_C(0x277400000)
+#define NTASI_ANS_PMGR_T8103_BASE                UINT64_C(0x23b700000)
+#define NTASI_ANS_PMGR_T8103_OFFSET_ANS2         UINT64_C(0x3f0)
+#define NTASI_ANS_PMGR_T8103_OFFSET_APCIE_ST     UINT64_C(0x418)
+
+#define NTASI_ANS_T8112_ASC_BASE                 UINT64_C(0x277400000)
+#define NTASI_ANS_PMGR_T8112_BASE                UINT64_C(0x23b700000)
+#define NTASI_ANS_PMGR_T8112_OFFSET_ANS          UINT64_C(0x428)
+#define NTASI_ANS_PMGR_T8112_OFFSET_APCIE_ST     UINT64_C(0x450)
+
 #define NTASI_ANS_T602X_ASC_BASE            UINT64_C(0x347400000)
 
 #define NTASI_ANS_PMGR_T602X_EAST_BASE      UINT64_C(0x290280000)
@@ -369,8 +384,14 @@ ntasi_ans_pmgr_domain_address(const struct ntasi_ans_pmgr_soc_layout *soc,
 const struct ntasi_ans_pmgr_soc_layout *
 ntasi_ans_pmgr_soc_for_asc_base(uint64_t asc_base);
 
-/* Disambiguate SoCs that share an ASC base (T8132 vs T8142 both use
- * 0x481600000) by chip ID when known, falling back to asc_base alone. */
+/* Returns true when two or more SoC layouts share asc_base (e.g. T8103/T8112
+ * at 0x277400000 and T8132/T8142 at 0x481600000) and therefore need ADT chip
+ * ID or _CRS PMGR disambiguation. */
+bool ntasi_ans_pmgr_asc_base_is_shared(uint64_t asc_base);
+
+/* Disambiguate SoCs that share an ASC base (T8103 vs T8112 at 0x277400000,
+ * T8132 vs T8142 at 0x481600000) by chip ID when known, falling back to
+ * asc_base alone. */
 const struct ntasi_ans_pmgr_soc_layout *
 ntasi_ans_pmgr_soc_for_asc_and_chip(uint64_t asc_base, uint32_t chip_id);
 

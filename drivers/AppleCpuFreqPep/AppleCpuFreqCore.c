@@ -544,6 +544,120 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6001 = {
     },
 };
 
+static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6002 = {
+    .ChipId = 0x6002u,
+    .Name = "Apple M1 Ultra (T6002)",
+    .DomainCount = 6u,
+    .MaxCpus = 20u,
+    .TransitionTimeoutUs = APPLE_CPUFREQ_PSTATE_TIMEOUT_DEFAULT_US,
+    .HasStatusCurPs = false,
+    .HasDesired2 = true,
+    .StepUpOnly = false,
+    .AcpiPathKind = AppleCpuFreqAcpiPathFlexible,
+    .Domains = {
+        {
+            .Name = "ECPU0",
+            .AdtOppPropName = "voltage-states1-sram",
+            .AdtState0Default = 1u,
+            .BasePa = UINT64_C(0x210E20000),
+            .FirstCpuUid = 0u,
+            .Members = 2u,
+            .MinState = 1u,
+            .LowestNonlinearState = 1u,
+            .MaxState = 5u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 6u,
+            .StateMhz = kT6000EcpuMhz,
+            .ThermalMaxState = { 5u, 4u, 3u, 2u },
+        },
+        {
+            .Name = "PCPU0",
+            .AdtOppPropName = "voltage-states5-sram",
+            .AdtState0Default = 1u,
+            .BasePa = UINT64_C(0x211E20000),
+            .FirstCpuUid = 2u,
+            .Members = 4u,
+            .MinState = 1u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 15u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 16u,
+            .StateMhz = kT6000PcpuMhz,
+            .ThermalMaxState = { 15u, 12u, 9u, 6u },
+        },
+        {
+            .Name = "PCPU1",
+            .AdtOppPropName = "voltage-states13-sram",
+            .AdtState0Default = 1u,
+            .BasePa = UINT64_C(0x212E20000),
+            .FirstCpuUid = 6u,
+            .Members = 4u,
+            .MinState = 1u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 15u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 16u,
+            .StateMhz = kT6000PcpuMhz,
+            .ThermalMaxState = { 15u, 12u, 9u, 6u },
+        },
+        {
+            .Name = "ECPU1",
+            .AdtOppPropName = "voltage-states1-sram",
+            .AdtState0Default = 1u,
+            .BasePa = UINT64_C(0x2210E20000),
+            .FirstCpuUid = 10u,
+            .Members = 2u,
+            .MinState = 1u,
+            .LowestNonlinearState = 1u,
+            .MaxState = 5u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 6u,
+            .StateMhz = kT6000EcpuMhz,
+            .ThermalMaxState = { 5u, 4u, 3u, 2u },
+        },
+        {
+            .Name = "PCPU2",
+            .AdtOppPropName = "voltage-states5-sram",
+            .AdtState0Default = 1u,
+            .BasePa = UINT64_C(0x2211E20000),
+            .FirstCpuUid = 12u,
+            .Members = 4u,
+            .MinState = 1u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 15u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 16u,
+            .StateMhz = kT6000PcpuMhz,
+            .ThermalMaxState = { 15u, 12u, 9u, 6u },
+        },
+        {
+            .Name = "PCPU3",
+            .AdtOppPropName = "voltage-states13-sram",
+            .AdtState0Default = 1u,
+            .BasePa = UINT64_C(0x2212E20000),
+            .FirstCpuUid = 16u,
+            .Members = 4u,
+            .MinState = 1u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 15u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 16u,
+            .StateMhz = kT6000PcpuMhz,
+            .ThermalMaxState = { 15u, 12u, 9u, 6u },
+        },
+    },
+    .Thermal = {
+        .DieWarmUpDc = 920,  .DieWarmDnDc = 880,
+        .DieHotUpDc  = 980,  .DieHotDnDc  = 940,
+        .DieCritUpDc = 1040, .DieCritDnDc = 1000,
+        .UseSkinTemp = false,
+        .DieSmcKeyCount = 0u,
+        .DieSmcKeys = NULL,
+        .SkinSmcKeyCount = 0u,
+        .SkinSmcKeys = NULL,
+    },
+};
+
 /* T8112 (Apple M2 / J413, J415, J473, J493) cluster OPP ladders from Linux t8112.dtsi. */
 static const uint32_t kT8112EcpuMhz[8] = {
     0u, 600u, 912u, 1284u, 1752u, 2004u, 2256u, 2424u
@@ -743,6 +857,120 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6021 = {
             .AdtState0Default = 1u,
             .BasePa = UINT64_C(0x212E20000),
             .FirstCpuUid = 8u,
+            .Members = 4u,
+            .MinState = 1u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 17u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 18u,
+            .StateMhz = kT6020PcpuMhz,
+            .ThermalMaxState = { 17u, 14u, 11u, 8u },
+        },
+    },
+    .Thermal = {
+        .DieWarmUpDc = 920,  .DieWarmDnDc = 880,
+        .DieHotUpDc  = 980,  .DieHotDnDc  = 940,
+        .DieCritUpDc = 1040, .DieCritDnDc = 1000,
+        .UseSkinTemp = false,
+        .DieSmcKeyCount = 0u,
+        .DieSmcKeys = NULL,
+        .SkinSmcKeyCount = 0u,
+        .SkinSmcKeys = NULL,
+    },
+};
+
+static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6022 = {
+    .ChipId = 0x6022u,
+    .Name = "Apple M2 Ultra (T6022)",
+    .DomainCount = 6u,
+    .MaxCpus = 24u,
+    .TransitionTimeoutUs = APPLE_CPUFREQ_PSTATE_TIMEOUT_DEFAULT_US,
+    .HasStatusCurPs = true,
+    .HasDesired2 = false,
+    .StepUpOnly = false,
+    .AcpiPathKind = AppleCpuFreqAcpiPathFlexible,
+    .Domains = {
+        {
+            .Name = "ECPU0",
+            .AdtOppPropName = "voltage-states1-sram",
+            .AdtState0Default = 2u,
+            .BasePa = UINT64_C(0x210E20000),
+            .FirstCpuUid = 0u,
+            .Members = 4u,
+            .MinState = 2u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 7u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 8u,
+            .StateMhz = kT6020EcpuMhz,
+            .ThermalMaxState = { 7u, 6u, 5u, 3u },
+        },
+        {
+            .Name = "PCPU0",
+            .AdtOppPropName = "voltage-states5-sram",
+            .AdtState0Default = 1u,
+            .BasePa = UINT64_C(0x211E20000),
+            .FirstCpuUid = 4u,
+            .Members = 4u,
+            .MinState = 1u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 17u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 18u,
+            .StateMhz = kT6020PcpuMhz,
+            .ThermalMaxState = { 17u, 14u, 11u, 8u },
+        },
+        {
+            .Name = "PCPU1",
+            .AdtOppPropName = "voltage-states13-sram",
+            .AdtState0Default = 1u,
+            .BasePa = UINT64_C(0x212E20000),
+            .FirstCpuUid = 8u,
+            .Members = 4u,
+            .MinState = 1u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 17u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 18u,
+            .StateMhz = kT6020PcpuMhz,
+            .ThermalMaxState = { 17u, 14u, 11u, 8u },
+        },
+        {
+            .Name = "ECPU1",
+            .AdtOppPropName = "voltage-states1-sram",
+            .AdtState0Default = 2u,
+            .BasePa = UINT64_C(0x2210E20000),
+            .FirstCpuUid = 12u,
+            .Members = 4u,
+            .MinState = 2u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 7u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 8u,
+            .StateMhz = kT6020EcpuMhz,
+            .ThermalMaxState = { 7u, 6u, 5u, 3u },
+        },
+        {
+            .Name = "PCPU2",
+            .AdtOppPropName = "voltage-states5-sram",
+            .AdtState0Default = 1u,
+            .BasePa = UINT64_C(0x2211E20000),
+            .FirstCpuUid = 16u,
+            .Members = 4u,
+            .MinState = 1u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 17u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 18u,
+            .StateMhz = kT6020PcpuMhz,
+            .ThermalMaxState = { 17u, 14u, 11u, 8u },
+        },
+        {
+            .Name = "PCPU3",
+            .AdtOppPropName = "voltage-states13-sram",
+            .AdtState0Default = 1u,
+            .BasePa = UINT64_C(0x2212E20000),
+            .FirstCpuUid = 20u,
             .Members = 4u,
             .MinState = 1u,
             .LowestNonlinearState = 2u,
@@ -1137,6 +1365,75 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6050 = {
     },
 };
 
+static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6051 = {
+    .ChipId = 0x6051u,
+    .Name = "Apple M5 Max (T6051)",
+    .DomainCount = 3u,
+    .MaxCpus = 18u,
+    .TransitionTimeoutUs = APPLE_CPUFREQ_PSTATE_TIMEOUT_T8142_US,
+    .HasStatusCurPs = true,
+    .HasDesired2 = false,
+    .StepUpOnly = false,
+    .AcpiPathKind = AppleCpuFreqAcpiPathFlexible,
+    .Domains = {
+        {
+            .Name = "MCPU0",
+            .AdtOppPropName = "voltage-states22-sram",
+            .AdtState0Default = 1u,
+            .BasePa = UINT64_C(0x210E20000),
+            .FirstCpuUid = 0u,
+            .Members = 6u,
+            .MinState = 1u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 15u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 16u,
+            .StateMhz = kT6050McpuMhz,
+            .ThermalMaxState = { 15u, 12u, 9u, 6u },
+        },
+        {
+            .Name = "MCPU1",
+            .AdtOppPropName = "voltage-states23-sram",
+            .AdtState0Default = 1u,
+            .BasePa = UINT64_C(0x211E20000),
+            .FirstCpuUid = 6u,
+            .Members = 6u,
+            .MinState = 1u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 15u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 16u,
+            .StateMhz = kT6050McpuMhz,
+            .ThermalMaxState = { 15u, 12u, 9u, 6u },
+        },
+        {
+            .Name = "PCPU0",
+            .AdtOppPropName = "voltage-states5-sram",
+            .AdtState0Default = 1u,
+            .BasePa = UINT64_C(0x212E20000),
+            .FirstCpuUid = 12u,
+            .Members = 6u,
+            .MinState = 1u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 20u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 21u,
+            .StateMhz = kT6050PcpuMhz,
+            .ThermalMaxState = { 20u, 16u, 12u, 8u },
+        },
+    },
+    .Thermal = {
+        .DieWarmUpDc = 920,  .DieWarmDnDc = 880,
+        .DieHotUpDc  = 980,  .DieHotDnDc  = 940,
+        .DieCritUpDc = 1040, .DieCritDnDc = 1000,
+        .UseSkinTemp = false,
+        .DieSmcKeyCount = 0u,
+        .DieSmcKeys = NULL,
+        .SkinSmcKeyCount = 0u,
+        .SkinSmcKeys = NULL,
+    },
+};
+
 const APPLE_CPUFREQ_SOC_PROFILE *
 AppleCpuFreqProfileForChipId(uint32_t ChipId)
 {
@@ -1145,6 +1442,8 @@ AppleCpuFreqProfileForChipId(uint32_t ChipId)
         return &kProfileT6000;
     case 0x6001u:
         return &kProfileT6001;
+    case 0x6002u:
+        return &kProfileT6002;
     case 0x8103u:
         return &kProfileT8103;
     case 0x8112u:
@@ -1153,6 +1452,8 @@ AppleCpuFreqProfileForChipId(uint32_t ChipId)
         return &kProfileT6020;
     case 0x6021u:
         return &kProfileT6021;
+    case 0x6022u:
+        return &kProfileT6022;
     case 0x8122u:
         return &kProfileT8122;
     case 0x6030u:
@@ -1168,6 +1469,8 @@ AppleCpuFreqProfileForChipId(uint32_t ChipId)
         return &kProfileT6041;
     case 0x6050u:
         return &kProfileT6050;
+    case 0x6051u:
+        return &kProfileT6051;
     case 0x8142u:
         return &kProfileT8142;
     case 0x8152u:
@@ -1820,7 +2123,9 @@ AppleCpuFreqIdentifyAcpiProcessor(
             return false;
         }
     } else if (Profile->AcpiPathKind == AppleCpuFreqAcpiPathFlexible) {
-        /* Accept optional SOC. / SOC_. / DIE0. container */
+        bool isDie1 = false;
+
+        /* Accept optional SOC. / SOC_. / DIE0. / DIE1. container */
         if (pos + 4u <= CharCount && MatchAscii(Name + pos, 3u, "SOC")) {
             pos += 3u;
             if (pos < CharCount && Name[pos] == (uint16_t)'_')
@@ -1831,9 +2136,58 @@ AppleCpuFreqIdentifyAcpiProcessor(
         } else if (pos + 5u <= CharCount && MatchAscii(Name + pos, 4u, "DIE0") &&
                    Name[pos + 4u] == (uint16_t)'.') {
             pos += 5u;
+        } else if (pos + 5u <= CharCount && MatchAscii(Name + pos, 4u, "DIE1") &&
+                   Name[pos + 4u] == (uint16_t)'.') {
+            isDie1 = true;
+            pos += 5u;
         }
 
-        if (pos + 5u <= CharCount && MatchAscii(Name + pos, 3u, "CLU") &&
+        if (isDie1) {
+            uint32_t die1FirstDomain = Profile->DomainCount;
+            uint32_t idx;
+            uint16_t clD0, clD1;
+
+            for (idx = 0u; idx < Profile->DomainCount; idx++) {
+                if (Profile->Domains[idx].BasePa >= UINT64_C(0x2000000000)) {
+                    die1FirstDomain = idx;
+                    break;
+                }
+            }
+            if (die1FirstDomain >= Profile->DomainCount)
+                return false;
+
+            /* CL<d0><d1>. followed by C1<uu> (CL1<d>.C1<uu>) or C0<uu> (Mu CL08..10.C0<uu>). */
+            if (pos + 5u > CharCount || !MatchAscii(Name + pos, 2u, "CL") ||
+                Name[pos + 2u] < (uint16_t)'0' || Name[pos + 2u] > (uint16_t)'9' ||
+                Name[pos + 3u] < (uint16_t)'0' || Name[pos + 3u] > (uint16_t)'9' ||
+                Name[pos + 4u] != (uint16_t)'.') {
+                return false;
+            }
+            clD0 = Name[pos + 2u];
+            clD1 = Name[pos + 3u];
+            pos += 5u;
+
+            if (pos + 4u != CharCount || AsciiUpper16(Name[pos]) != (uint16_t)'C' ||
+                Name[pos + 2u] < (uint16_t)'0' || Name[pos + 2u] > (uint16_t)'9' ||
+                Name[pos + 3u] < (uint16_t)'0' || Name[pos + 3u] > (uint16_t)'9') {
+                return false;
+            }
+            if (Name[pos + 1u] == (uint16_t)'1') {
+                if (clD0 != (uint16_t)'1')
+                    return false;
+                domain = die1FirstDomain + (uint32_t)(clD1 - (uint16_t)'0');
+            } else if (Name[pos + 1u] == (uint16_t)'0') {
+                uint32_t cl = (uint32_t)(clD0 - (uint16_t)'0') * 10u +
+                              (uint32_t)(clD1 - (uint16_t)'0');
+                if (cl < 8u)
+                    return false;
+                domain = die1FirstDomain + (cl - 8u);
+            } else {
+                return false;
+            }
+            uid = (uint32_t)(Name[pos + 2u] - (uint16_t)'0') * 10u +
+                  (uint32_t)(Name[pos + 3u] - (uint16_t)'0');
+        } else if (pos + 5u <= CharCount && MatchAscii(Name + pos, 3u, "CLU") &&
             Name[pos + 3u] >= (uint16_t)'0' && Name[pos + 3u] <= (uint16_t)'9' &&
             Name[pos + 4u] == (uint16_t)'.') {
             domain = (uint32_t)(Name[pos + 3u] - (uint16_t)'0');

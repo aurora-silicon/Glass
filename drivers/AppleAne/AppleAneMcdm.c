@@ -983,8 +983,8 @@ AneDdiQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
         }
         DXGK_GPUVERSION *ver = (DXGK_GPUVERSION *)pQueryAdapterInfo->pOutputData;
         RtlZeroMemory(ver, pQueryAdapterInfo->OutputDataSize);
-        const WCHAR *bios = L"Apple H17 RTKit";
-        const WCHAR *arch = L"Apple M5 ANE (T8142 H17)";
+        const WCHAR *bios = L"Apple ANE RTKit";
+        const WCHAR *arch = L"Apple Neural Engine";
         AneHwGetVersionStrings(a->Hw, &bios, &arch);
         SIZE_T biosBytes = (wcslen(bios) + 1u) * sizeof(WCHAR);
         SIZE_T archBytes = (wcslen(arch) + 1u) * sizeof(WCHAR);

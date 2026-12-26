@@ -150,10 +150,14 @@ int main(void)
 {
     static const char list[] = "other\0arm-io,t8112";
     static const char both[] = "arm-io,t8112\0arm-io,t8142";
+    static const char t6051[] = "arm-io,t6051";
+    static const char t6051_extra[] = "arm-io,t6051-extra";
     static const char longer[] = "arm-io,t8112-extra";
     static const char unknown[] = "arm-io,unknown";
     assert(detect("arm-io", "compatible", list, sizeof(list), 0, 0, 0) == 0x8112);
     assert(detect("arm-io", "compatible", both, sizeof(both), 0, 0, 0) == 0x8142);
+    assert(detect("arm-io", "compatible", t6051, sizeof(t6051), 0, 0, 0) == 0x6051);
+    assert(detect("arm-io", "compatible", t6051_extra, sizeof(t6051_extra), 0, 0, 0) == 0);
     assert(detect("arm-io", "compatible", list, sizeof(list), 0x8103, 1, 0) == 0x8103);
     assert(detect("arm-io", "compatible", list, sizeof(list), 0x8103, 0, 0) == 0x8103);
     assert(detect("arm-io", "compatible", list, sizeof(list), 1, 0, 0) == 0x8112);
@@ -162,7 +166,7 @@ int main(void)
     assert(detect("arm-io", "compatible", longer, sizeof(longer), 0, 0, 0) == 0);
     assert(detect("arm-io", "name-extra", list, sizeof(list), 0, 0, 0) == 0);
     assert(detect("other", "compatible", list, sizeof(list), 0, 0, 0) == 0);
-    puts("ADT chip detection: 10/10 cases passed");
+    puts("ADT chip detection: 12/12 cases passed");
 
     /* The whole tree has to fit in the window a driver maps, or the walk fails at its end. J815: 0x7c290. */
     assert(AppleAdtMapBytesForChip(0x8142u) >= 0x7c290u);
@@ -174,5 +178,6 @@ int main(void)
     assert(AppleAdtMapBytesForChip(0x8142u) == APPLE_ADT_MAP_BYTES_LARGE);
     assert(AppleAdtMapBytesForChip(0x8142u) > 0x7C290u);
     assert(AppleAdtMapBytesForChip(0x6050u) == APPLE_ADT_MAP_BYTES_T6050);
-    puts("ADT map size selection: 7/7 cases passed");
+    assert(AppleAdtMapBytesForChip(0x6051u) == APPLE_ADT_MAP_BYTES_T6050);
+    puts("ADT map size selection: 8/8 cases passed");
 }
