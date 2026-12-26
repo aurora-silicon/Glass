@@ -1382,7 +1382,8 @@ static uint32_t half_float_bits(uint32_t value)
 void agxw_g17_context_store_offsets(uint32_t clusters, uint32_t *aux_off,
                                     uint32_t *stream_off, uint32_t *extent)
 {
-    const uint32_t n = clusters == 0u ? 1u : clusters;
+    /* A single-cluster GPU keeps the two-cluster store. */
+    const uint32_t n = clusters < 2u ? 2u : clusters;
     const uint32_t aux = (0x20u + 0x40u * n + 63u) & ~63u;
     const uint32_t stream = aux + ((0x2e0u * (n + 1u) + 63u) & ~63u);
     const uint32_t ext = stream + 0x680u * n + 0x800u;
@@ -1394,23 +1395,29 @@ void agxw_g17_context_store_offsets(uint32_t clusters, uint32_t *aux_off,
         *extent = ext;
 }
 
-int agxw_g17_initialize_deflake(uint8_t *page, size_t page_len, uint32_t width, uint32_t height)
+int agxw_g17_initialize_deflake(uint8_t *page, size_t page_len, uint32_t clusters, uint32_t width,
+                                uint32_t height)
 {
-    uint32_t x, y;
+    uint32_t x, y, stream, extent;
+    agxw_g17_context_store_offsets(clusters, NULL, &stream, &extent);
     if (page_len < AGXW_G17_TARGET_PAGE_BYTES ||
         (page_len & (AGXW_G17_TARGET_PAGE_BYTES - 1u)) != 0u ||
-        width < 1 || width > 16384 || height < 1 || height > 16384)
+        extent > page_len || width < 1 || width > 16384 || height < 1 || height > 16384)
         return AGXW_G17_RENDER_TARGET_REFUSED;
     memset(page, 0, page_len);
+    /* With more than four clusters the hardware writes the whole stream. */
+    if (clusters > 4u)
+        return AGXW_G17_RENDER_OK;
+    page += stream + 0x40u;
     x = half_float_bits(width);
     y = half_float_bits(height);
-    put_u32(page, 0x9c0, 0x3000);
-    put_u32(page, 0x9c4, UINT32_C(0x80000000) | ((width + 31) / 32 - 1));
-    put_u32(page, 0x9c8, (height + 31) / 32 - 1);
-    put_u32(page, 0x9d0, x);
-    put_u32(page, 0x9d4, x);
-    put_u32(page, 0x9d8, y);
-    put_u32(page, 0x9dc, y | UINT32_C(0x80000000));
-    put_u32(page, 0x9e4, UINT32_C(0x3f800000));
+    put_u32(page, 0x00, 0x3000);
+    put_u32(page, 0x04, UINT32_C(0x80000000) | ((width + 31) / 32 - 1));
+    put_u32(page, 0x08, (height + 31) / 32 - 1);
+    put_u32(page, 0x10, x);
+    put_u32(page, 0x14, x);
+    put_u32(page, 0x18, y);
+    put_u32(page, 0x1c, y | UINT32_C(0x80000000));
+    put_u32(page, 0x24, UINT32_C(0x3f800000));
     return AGXW_G17_RENDER_OK;
 }
