@@ -5132,22 +5132,17 @@ AppleBcmWifiIndicateEvent(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         return;
     case APPLE_BCM_WIFI_EVENT_MIC_ERROR:
         /*
-         * MIC_ERROR(17), newly enabled. brcmfmac forwards this to
-         * cfg80211_michael_mic_failure -- TKIP countermeasures. This driver
-         * refuses TKIP outright at both the connect and the key-programming
-         * boundary, so a MIC error against a CCMP-only configuration is a
-         * firmware-level anomaly worth shouting about, not a state change
-         * to fabricate. BRCMF_EVENT_MSG_GROUP (0x04) in flags names the
-         * key kind, exactly as brcmf_notify_mic_status reads it.
+         * MIC_ERROR(17): BRCMF_EVENT_MSG_GROUP (0x04) in flags names the
+         * key kind, matching brcmf_notify_mic_status(). Log the event so
+         * TKIP group MIC failures (e.g. key/MIC-swap mismatch) are visible.
          */
         WIFI_LOG(DPFLTR_ERROR_LEVEL,
                 "firmware MIC_ERROR event (%s key, flags=0x%04x, "
-                "peer %02x:%02x:%02x:%02x:%02x:%02x): this driver programs "
-                "CCMP only, so a MIC failure should be impossible -- "
-                "investigate before trusting this link\n",
+                "peer %02x:%02x:%02x:%02x:%02x:%02x, mcast_cipher=0x%lx)\n",
                 (Event->flags & 0x0004u) ? "group" : "pairwise", Event->flags,
                 Event->address[0], Event->address[1], Event->address[2],
-                Event->address[3], Event->address[4], Event->address[5]);
+                Event->address[3], Event->address[4], Event->address[5],
+                (ULONG)Context->Wdi.ConnectMulticastCipher);
         return;
     case APPLE_BCM_WIFI_EVENT_SET_SSID:
         WIFI_LOG(DPFLTR_INFO_LEVEL,

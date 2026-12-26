@@ -2022,6 +2022,7 @@ struct apple_bcm_wifi_connect_options {
     size_t ie_length;
     uint8_t have_bip_suite;
     uint8_t bip_suite[4];
+    uint8_t group_tkip; /* 1 = enable TKIP_ENABLED alongside AES_ENABLED for mixed-mode GTK */
 };
 
 /* Worst case the versioned builder can emit: wpaie, infra, auth, wsec, mfp,
@@ -2207,6 +2208,18 @@ enum apple_bcm_wifi_key_kind {
  * a multicast peer MAC, each of which would install a key the firmware
  * accepts and never uses.
  */
+/*
+ * Packs a Windows WDI STA TKIP key (16-byte temporal key + 16-byte
+ * [TX_MIC(8) | RX_MIC(8)] or 8-byte RX-only group MIC) into the 32-byte
+ * Broadcom wsec_key.data[] layout ([TK(16) | TX_MIC(8) | RX_MIC(8)]).
+ * Unlike Linux nl80211 (which passes IEEE 802.11i [AP->STA | STA->AP] order
+ * and therefore swaps in brcmf_cfg80211_add_key), Windows WDI already delivers
+ * STA-perspective [TX_MIC(8) | RX_MIC(8)] matching Broadcom firmware directly.
+ */
+int AppleBcmWifiFormatStaTkipKey(const uint8_t *TkipKey, size_t TkipKeyLength,
+                                 const uint8_t *TkipMic, size_t TkipMicLength,
+                                 uint8_t OutKey[APPLE_BCM_WIFI_MAX_KEY_LEN]);
+
 int AppleBcmWifiBuildAddCipherKeyOp(uint32_t KeyIndex, const uint8_t *KeyData,
                                     size_t KeyLength, uint32_t Algo,
                                     enum apple_bcm_wifi_key_kind Kind,
