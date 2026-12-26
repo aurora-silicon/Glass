@@ -84,6 +84,8 @@
 #define NTASI_I2C_CTL_CLEAR_TX (1u << 9)  /* i2c.c: PASEMI_CONTROL_CLEAR_TX */
 #define NTASI_I2C_CTL_CLEAR_RX (1u << 10) /* i2c.c: PASEMI_CONTROL_CLEAR_RX */
 #define NTASI_I2C_CTL_CLEAR_FIFOS (NTASI_I2C_CTL_CLEAR_TX | NTASI_I2C_CTL_CLEAR_RX)
+/* Linux i2c-pasemi-core.c CTL_CLK_M: the bus clock's divider. */
+#define NTASI_I2C_CTL_DIVIDER_MASK 0xFFu
 
 enum ntasi_i2c_status {
     NTASI_I2C_OK = 0,
@@ -133,5 +135,24 @@ void ntasi_i2c_mrxfifo_decode(uint32_t word, uint8_t *byte, bool *empty);
 /* SMSTA decoders, mirroring the poll32()/status checks in i2c.c. */
 bool ntasi_i2c_status_xfer_ended(uint32_t status);
 bool ntasi_i2c_status_xfer_busy(uint32_t status);
+
+/*
+ * The control word across a power loss. The boot loader sets the block up (bus clock divider,
+ * enable bit) and the transfers here only ever set the two FIFO clear bits on top, so a sleep that
+ * takes the block's power leaves it at its reset value and every transfer after it times out. Linux
+ * writes the whole word again (pasemi_i2c_hw_init()).
+ *
+ * K1. The block lost power: the word found is not the one kept. The kept one goes back.
+ * K2. The first use of a boot. Nothing is kept yet: the word found is the loader's and is kept, and
+ *     nothing is written.
+ * K3. A first use that finds no divider, or a block that does not answer (all ones). No word is made
+ *     up and none is kept, so a later use can still keep a good one.
+ * K4. The clear bits are commands, not setup: they are not kept and do not count as a difference.
+ * K5. The block kept its power: nothing is written.
+ * K6. The block does not answer although a word is kept: nothing is written to it.
+ *
+ * Returns true if *write has to go to CTL. *kept starts at 0 and belongs to one controller.
+ */
+bool ntasi_i2c_ctl_after_power(uint32_t *kept, uint32_t found, uint32_t *write);
 
 #endif
