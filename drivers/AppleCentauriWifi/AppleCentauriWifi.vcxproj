@@ -39,6 +39,7 @@
     <ClInclude Include="..\AppleWifiCommon\WifiCountry.h" />
     <ClInclude Include="..\AppleWifiCommon\WifiCountryWin.h" />
     <ClCompile Include="CentauriWifiRadio.c" />
+    <ClCompile Include="CentauriWifiCredential.c" />
     <ClInclude Include="CentauriWifi.h" />
     <ClInclude Include="CentauriWifiIoctl.h" />
     <Inf Include="AppleCentauriWifi.inx"><Architecture>$(InfArch)</Architecture><SpecifyArchitecture>true</SpecifyArchitecture></Inf>

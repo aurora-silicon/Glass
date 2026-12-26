@@ -23,7 +23,8 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     fixture = out / "source"
     files = [REPO / "tools/driver", REPO / "tests/e2e/centauri-build.py",
-             REPO / "tools/internal/driver/verify-windows-arm64-pe.py"]
+             REPO / "tools/internal/driver/verify-windows-arm64-pe.py",
+             REPO / "common/adt/AppleAdtCore.h"]
     files += list((REPO / "tools/internal/driver").glob("*-apple-centauri.py"))
     for component in ("AppleCentauriCommon", "AppleCentauriWifi", "AppleCentauriBluetooth", "AppleCentauriBus", "AppleWifiCommon"):
         files += [p for p in (REPO / "drivers" / component).iterdir() if p.is_file()]
@@ -109,14 +110,32 @@ def main():
                 success=False, message="hash mismatch in artifacts")
     finally:
         artifact.write_bytes(original)
-    utility = first / "AppleCentauriWifi/CentauriWifiControl.exe"
-    original = utility.read_bytes()
+    for label, name in (("control", "CentauriWifiControl.exe"), ("helper", "CentauriWifiHelper.exe")):
+        utility = first / "AppleCentauriWifi" / name
+        original = utility.read_bytes()
+        try:
+            utility.write_bytes(original + b"tamper")
+            command(label + "-artifact-tamper-refused", ["verify", "centauri-wireless", "--out", str(first)],
+                    success=False, message="hash mismatch in artifacts")
+        finally:
+            utility.write_bytes(original)
+    # A helper that is swapped for the control utility, with matching hashes, is refused by its content.
+    helper, helper_pe = (first / "AppleCentauriWifi" / name for name in ("CentauriWifiHelper.exe", "helper-pe-validation.json"))
+    kept = helper.read_bytes(), helper_pe.read_text()
     try:
-        utility.write_bytes(original + b"tamper")
-        command("control-artifact-tamper-refused", ["verify", "centauri-wireless", "--out", str(first)],
-                success=False, message="hash mismatch in artifacts")
+        shutil.copyfile(control, helper)
+        helper_pe.write_text(json.dumps({**json.loads((first / "AppleCentauriWifi/control-pe-validation.json").read_text()),
+                                         "artifact": helper.name}))
+        for file in (helper, helper_pe):
+            receipt["artifacts"][str(file.relative_to(first))] = hashlib.sha256(file.read_bytes()).hexdigest()
+        receipt_file.write_text(json.dumps(receipt))
+        command("helper-with-other-content-refused", ["verify", "centauri-wireless", "--out", str(first)],
+                success=False, message="Wi-Fi helper service missing")
     finally:
-        utility.write_bytes(original)
+        helper.write_bytes(kept[0])
+        helper_pe.write_text(kept[1])
+        receipt_file.write_text(receipt_text)
+        receipt = json.loads(receipt_text)
     source = fixture / "drivers/AppleCentauriWifi/AppleCentauriWifi.c"
     original = source.read_bytes()
     try:

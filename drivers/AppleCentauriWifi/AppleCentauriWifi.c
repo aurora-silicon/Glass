@@ -859,6 +859,7 @@ VOID WifiIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength, size_t I
     PVOID output = NULL; SIZE_T size = 0; ULONG_PTR info = 0;
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
     UNREFERENCED_PARAMETER(InputLength); UNREFERENCED_PARAMETER(OutputLength);
+    if (WifiCredentialControl(w, Request, Code)) return;
     WdfWaitLockAcquire(w->Bus.Lock, NULL);
     switch (Code) {
     case IOCTL_CEN_WIFI_STATUS: {
@@ -878,7 +879,8 @@ VOID WifiIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength, size_t I
         break;
     case IOCTL_CEN_WIFI_DISCONNECT:
         status = w->Ready ? WifiDisconnect(w) : STATUS_DEVICE_NOT_READY; break;
-    /* The retired connect (0xa12) and key-staging (0xa14) codes land here. */
+    /* The retired connect (0xa12) and key-staging (0xa14) codes land here, and
+     * without WifiFirmwareHandshake the credential controls do too. */
     default: status = STATUS_INVALID_DEVICE_REQUEST; break;
     }
     /* Keep the first fault's status; only report request failures otherwise. */
@@ -1021,11 +1023,11 @@ VOID WifiRecordValues(WDFDEVICE Device, PCUNICODE_STRING Name, ULONG *Values, UL
 }
 /* RTL_CONSTANT_STRING's type check trips clang's -Wsizeof-array-div on wide literals. */
 #define WIFI_TUNE_NAME(S) { (USHORT)(sizeof(S) - sizeof(WCHAR)), (USHORT)sizeof(S), (PWCH)(S) }
-C_ASSERT(sizeof(WIFI_TUNE) == 13u * sizeof(ULONG));
-C_ASSERT(WIFI_TUNE_RECORD == 15u);
+C_ASSERT(sizeof(WIFI_TUNE) == 14u * sizeof(ULONG));
+C_ASSERT(WIFI_TUNE_RECORD == 16u);
 /* Registry tunables (see WIFI_TUNE). A value that is absent, not a DWORD or
- * outside its range keeps the default. AppleCentauriWifiTuneV1 = {CWU1,
- * then the 13 effective values in WIFI_TUNE order, then a bit mask of the
+ * outside its range keeps the default. AppleCentauriWifiTuneV1 = {CWU2,
+ * then the 14 effective values in WIFI_TUNE order, then a bit mask of the
  * values that came from the registry}. */
 VOID WifiTuneLoad(WIFI_DEVICE *W) {
     static const struct { UNICODE_STRING Name; ULONG Default, Min, Max; } table[] = {
@@ -1042,6 +1044,7 @@ VOID WifiTuneLoad(WIFI_DEVICE *W) {
         { WIFI_TUNE_NAME(L"WifiEnterprise"), 1, 0, 1 },
         { WIFI_TUNE_NAME(L"WifiEnterpriseFwAkm"), 3, 1, 255 },
         { WIFI_TUNE_NAME(L"WifiPhyExtended"), 1, 0, 1 },
+        { WIFI_TUNE_NAME(L"WifiFirmwareHandshake"), 0, 0, 1 },
     };
     DECLARE_CONST_UNICODE_STRING(tuneName, L"AppleCentauriWifiTuneV1");
     ULONG values[RTL_NUMBER_OF(table)], record[WIFI_TUNE_RECORD], i, fromRegistry = 0;
@@ -1060,8 +1063,11 @@ VOID WifiTuneLoad(WIFI_DEVICE *W) {
     }
     if (key) WdfRegistryClose(key);
     RtlCopyMemory(&W->Tune, values, sizeof(values));
-    record[0] = 0x31555743u;
-    RtlCopyMemory(record + 1, values, sizeof(values));
+    /* Windows' supplicant gets no EAPOL while the firmware runs the handshake,
+     * and 802.1X needs it. */
+    if (W->Tune.FirmwareHandshake) W->Tune.Enterprise = 0;
+    record[0] = 0x32555743u;
+    RtlCopyMemory(record + 1, &W->Tune, sizeof(W->Tune));
     record[WIFI_TUNE_RECORD - 1] = fromRegistry;
     WifiRecord(W->Bus.Device, &tuneName, record, WIFI_TUNE_RECORD);
 }
@@ -1274,6 +1280,7 @@ NTSTATUS WifiRelease(WDFDEVICE Device, WDFCMRESLIST Resources) {
     if (w->DataTimer) WdfTimerStop(w->DataTimer, TRUE);
     WdfTimerStop(w->Timer, TRUE);
     WifiCxStop(w); WifiStopMark(w, 0x22);
+    WifiCredentialStop(w);
     /* No NetAdapterStop: WiFiCx has already halted (and may have deleted) its
      * station adapter by the time release runs on removal. Stopping it here
      * dereferenced the deleted adapter inside NetAdapterCx: bugcheck 0xA
@@ -1284,6 +1291,9 @@ NTSTATUS WifiRelease(WDFDEVICE Device, WDFCMRESLIST Resources) {
     WifiPortClose(w);
     if (w->PortDirty) portCount = WifiPortSnapshot(w, port);
     if (portCount) WifiRecord(Device, &portName, port, portCount);
+    /* A join that faulted the session leaves its command, and with it the
+     * secret, in the DMA window until the device can no longer read it. */
+    if (w->Tune.FirmwareHandshake && NT_SUCCESS(CenStop(&w->Bus))) WifiCommandScrub(w);
     status = CenRelease(&w->Bus);
     WifiStopMark(w, NT_SUCCESS(status) ? 0x24 : 0x25);
     return status;
@@ -1386,6 +1396,7 @@ static NTSTATUS WifiAddSteps(WDFDRIVER Driver, PWDFDEVICE_INIT Init, ULONG *Step
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes); attributes.ExecutionLevel = WdfExecutionLevelPassive;
     *Step = 11; status = WdfIoQueueCreate(device, &queue, &attributes, &w->ControlQueue);
     if (!NT_SUCCESS(status)) return status;
+    *Step = 14; status = WifiCredentialInitialize(w); if (!NT_SUCCESS(status)) return status;
     /* One-shot and passive, so KMDF accepts a high-resolution timer here
      * (TolerableDelay stays 0; only periodic passive timers are refused). */
     WDF_TIMER_CONFIG_INIT(&timer, WifiTimer); timer.AutomaticSerialization = FALSE;

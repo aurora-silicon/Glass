@@ -33,14 +33,17 @@ extern "C" {
  * requests may arrive while a task is outstanding. */
 #define WIFI_CX_QUEUE 16u
 
-/* Internal join request (WiFiCx connect task -> WifiConnect). It carries no
- * key material: the connect is keyless (spec 3.2) and Windows' supplicant runs
- * the 4-way handshake over the EAPOL gate below. */
+/* Internal join request (WiFiCx connect task -> WifiConnect). By default it
+ * carries no key material: the connect is keyless (spec 3.2) and Windows'
+ * supplicant runs the 4-way handshake over the EAPOL gate below. With
+ * WIFI_TUNE.FirmwareHandshake, Credential points at the helper's answer and
+ * the firmware runs SAE or the 4-way handshake itself. */
 typedef struct _CEN_WIFI_JOIN {
     UCHAR Bssid[6];
     UCHAR SsidLength;
     UCHAR Ssid[32];
     UCHAR Akm; /* CEN_JOIN_AKM_*; the RSN AKM the association request names */
+    const CEN_WIFI_CREDENTIAL *Credential; /* NULL: keyless */
 } CEN_WIFI_JOIN;
 #define CEN_JOIN_AKM_PSK 0u   /* 00-0f-ac:2, firmware AKM 4 (measured) */
 #define CEN_JOIN_AKM_8021X 1u /* 00-0f-ac:1, firmware AKM WIFI_TUNE.EnterpriseFwAkm */
@@ -66,14 +69,16 @@ typedef struct _WIFI_TUNE {
     ULONG Enterprise;       /* WifiEnterprise 1: advertise and join WPA2-Enterprise (RSNA 802.1X / CCMP) */
     ULONG EnterpriseFwAkm;  /* WifiEnterpriseFwAkm 3: firmware AKM byte (connect +0x47) for 802.1X; unmeasured, see README */
     ULONG PhyExtended;      /* WifiPhyExtended 1: advertise HE/EHT and 160 MHz to WiFiCx (falls back to HT/VHT if refused) */
+    ULONG FirmwareHandshake; /* WifiFirmwareHandshake 0: 1 lets the firmware run SAE and the 4-way handshake (WPA3); needs the helper service, turns Enterprise off */
 } WIFI_TUNE;
-#define WIFI_TUNE_RECORD 15u
+#define WIFI_TUNE_RECORD 16u
 #define WIFI_BUSY_FRAMES 25u /* per 500 ms: 50 frames/s, well above idle ARP/mDNS chatter */
 
 /* 802.1X controlled port (spec 4.3). Closed: nothing passes. EapolOnly:
  * associated, unauthorized; only ethertype 0x888e frames pass either way.
  * Open: everything passes; only WifiPortOpen sets it, called by the WiFiCx
- * layer once this association's pairwise key has reached the firmware. */
+ * layer once this association's pairwise key has reached the firmware, or once
+ * the firmware reported its own handshake complete. */
 typedef enum _CEN_WIFI_PORT {
     CenPortClosed = 0,
     CenPortEapolOnly = 1,
@@ -131,6 +136,27 @@ typedef struct _WIFI_PORT_DIAG {
     NTSTATUS PrivacyStatus;
 } WIFI_PORT_DIAG;
 
+/* The password hand-over (CentauriWifiCredential.c), used only with
+ * WIFI_TUNE.FirmwareHandshake; Bus.Lock. Idle: nothing asked. Wanted: asked,
+ * no helper has taken it yet. Delivered: a helper has it. Answered: Answer
+ * holds the secret for the join in progress. Counters never leave the driver
+ * with anything but counts and status codes (AppleCentauriWifiCredentialV1). */
+typedef enum _WIFI_CREDENTIAL_PHASE {
+    CenCredentialIdle = 0,
+    CenCredentialWanted = 1,
+    CenCredentialDelivered = 2,
+    CenCredentialAnswered = 3
+} WIFI_CREDENTIAL_PHASE;
+typedef struct _WIFI_CREDENTIAL_STATE {
+    WDFQUEUE Waiters; /* manual, not power managed: a pending WAIT must not hold up sleep */
+    WIFI_CREDENTIAL_PHASE Phase;
+    ULONG Requests; /* also the id of the latest question */
+    ULONG Delivered, Answered, Refused, Timeouts, HelperStatus, FirmwareAkm, PortOpens;
+    NTSTATUS LastStatus;
+    CEN_WIFI_CREDENTIAL Answer;
+} WIFI_CREDENTIAL_STATE;
+#define WIFI_CREDENTIAL_RECORD 10u
+
 /* WiFiCx (native WLAN) owner state. Lock order: Cx.Lock (spin) may be taken
  * under Bus.Lock, never the reverse. Indications are sent with Bus.Lock held
  * only by the worker's scan loop, which no other WiFiCx path needs. */
@@ -177,6 +203,8 @@ typedef struct _WIFI_CX {
     NTSTATUS LastScanStatus;
 } WIFI_CX;
 
+#define CEN_SAE_ONLY_LIMIT 64u
+#define CEN_SAE_JOINED_LIMIT 16u
 typedef struct _WIFI_DEVICE {
     CEN_DEVICE Bus;
     NETADAPTER Adapter;
@@ -201,6 +229,13 @@ typedef struct _WIFI_DEVICE {
     BOOLEAN ScanPassive;
     CEN_WIFI_BSS Known[CEN_BSS_LIMIT];
     ULONG KnownCount;
+    /* WIFI_TUNE.FirmwareHandshake: names of networks whose access points offer
+     * SAE only, see CxWeakerCopy. SaeOnly: heard. An entry is never replaced and
+     * a full table takes no more, so invented names can fill it before the real
+     * network is heard. SaeJoined: joined, which a beacon cannot fake; the
+     * oldest makes room for a new one. */
+    CEN_SCAN_SSID SaeOnly[CEN_SAE_ONLY_LIMIT], SaeJoined[CEN_SAE_JOINED_LIMIT];
+    ULONG SaeOnlyCount, SaeJoinedCount;
     USHORT AssociationStatus;
     ULONG AssociationEvents, DisconnectEvents;
     /* Event 0x80000003: the peer's 802.11 reason code, or 0 when the firmware
@@ -300,6 +335,10 @@ typedef struct _WIFI_DEVICE {
     /* Join AKM in use (CEN_JOIN_AKM_*), the RoamScanOff (0x20016) result of
      * the last port open (~0 = not sent). */
     UCHAR JoinAkm;
+    /* This association's handshake is the firmware's (Bus.Lock): set by
+     * WifiConnect, cleared by WifiPortClose. */
+    BOOLEAN JoinKeyed;
+    WIFI_CREDENTIAL_STATE Credential;
     NTSTATUS RoamScanStatus;
     /* Link status (command 20) and station rate (0xb0001 TLV 0xf901), Bus.Lock.
      * Capture* hold the payload of the one reply being captured. */
@@ -325,6 +364,12 @@ typedef struct _WIFI_DEVICE {
     WIFI_CX Cx;
 } WIFI_DEVICE;
 
+BOOLEAN WifiSaeOnlyBss(const CEN_WIFI_BSS *B);
+/* TRUE: an access point of this name offered SAE only since the device started,
+ * as far as the driver remembers. */
+BOOLEAN WifiSaeOnlyName(const WIFI_DEVICE *W, const UCHAR *Ssid, UCHAR Length);
+/* B, which offers SAE only, was joined. */
+VOID WifiSaeOnlyJoined(WIFI_DEVICE *W, const CEN_WIFI_BSS *B);
 NTSTATUS WifiRadioStart(WIFI_DEVICE *W);
 NTSTATUS WifiPoll(WIFI_DEVICE *W);
 /* Regulatory country & channel-list helpers (CentauriWifiRadio.c, Bus.Lock). */
@@ -368,8 +413,9 @@ NTSTATUS WifiDisconnect(WIFI_DEVICE *W);
  * gate to Closed, clears RxHold and both FIFOs and marks the port record dirty
  * when the gate was not already Closed. WifiPortOpen is the only writer of
  * CenPortOpen: it opens TR25 and then opens the gate, and fails (gate stays
- * EapolOnly) unless this association's pairwise key was installed or the join
- * itself was an explicit open-system one (CEN_JOIN_AKM_OPEN), which has none. */
+ * EapolOnly) unless this association's pairwise key was installed, the firmware
+ * completed its own handshake (JoinKeyed) or the join itself was an explicit
+ * open-system one (CEN_JOIN_AKM_OPEN), which has none. */
 VOID WifiPortClose(WIFI_DEVICE *W);
 NTSTATUS WifiPortOpen(WIFI_DEVICE *W);
 /* Key install (CentauriWifiRadio.c), Bus.Lock held. WifiKeyInstall sends
@@ -379,6 +425,23 @@ NTSTATUS WifiPortOpen(WIFI_DEVICE *W);
  * KeyGen_SetKeyToFwDB programs hardware CCMP tables and enables TR25 TX
  * encryption when the pairwise key installs. */
 NTSTATUS WifiKeyInstall(WIFI_DEVICE *W, const CEN_WDI_KEY_DESC *Key);
+/* Password hand-over (CentauriWifiCredential.c). WifiCredentialInitialize
+ * creates the waiter queue at device add. WifiCredentialControl handles the two
+ * credential controls and returns FALSE for every other one, and for all of
+ * them while WIFI_TUNE.FirmwareHandshake is 0. WifiCredentialFetch
+ * (PASSIVE_LEVEL, no lock held, WiFiCx worker only) asks the helper for one
+ * network's secret and waits a bounded time for it; on success
+ * W->Credential.Answer is valid until WifiCredentialWipe (Bus.Lock held).
+ * WifiCredentialStop completes every pending WAIT at release. */
+NTSTATUS WifiCredentialInitialize(WIFI_DEVICE *W);
+BOOLEAN WifiCredentialControl(WIFI_DEVICE *W, WDFREQUEST Request, ULONG Code);
+NTSTATUS WifiCredentialFetch(WIFI_DEVICE *W, const UCHAR *Ssid, UCHAR SsidLength);
+VOID WifiCredentialWipe(WIFI_DEVICE *W);
+VOID WifiCredentialStop(WIFI_DEVICE *W);
+VOID WifiCredentialRecord(WIFI_DEVICE *W);
+/* Zeroes every command slot of the DMA window (CentauriWifiRadio.c); only
+ * after CenStop succeeded, when the device can no longer read them. */
+VOID WifiCommandScrub(WIFI_DEVICE *W);
 /* Read-only AciGetPrivacyConfig probe, sent once at device start: tries 0x31,
  * then 0x70031 when the firmware refuses or ignores the first. Records which
  * answered in PrivacyCommand / PrivacyStatus. Sends no write command, and an

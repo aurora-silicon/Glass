@@ -50,6 +50,7 @@ EVT_WDF_TIMER WifiTimer;
 EVT_WDF_DEVICE_D0_EXIT WifiExit;
 EVT_WDF_DEVICE_RELEASE_HARDWARE WifiRelease;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL WifiIoctl;
+NTSTATUS WifiCredentialInitialize(struct _WIFI_DEVICE *W);
 NTSTATUS WifiCxInitialize(struct _WIFI_DEVICE *W, WDFDEVICE Device);
 NTSTATUS WifiCxSetCapabilities(struct _WIFI_DEVICE *W);
 }
@@ -520,11 +521,21 @@ static VOID RegistryClose(PWDF_DRIVER_GLOBALS, WDFKEY Key) {
     o->Deleted = TRUE;
     --OpenKeys;
 }
+/* The one registry value a scenario can set; it survives OsBoot, because the
+ * driver reads its tunables there. */
+static const char *RegistryName;
+static ULONG RegistryValue;
+extern "C" VOID OsSetRegistryValue(const char *Name, ULONG Value) {
+    RegistryName = Name;
+    RegistryValue = Value;
+}
 static NTSTATUS QueryULong(PWDF_DRIVER_GLOBALS, WDFKEY Key, PCUNICODE_STRING Name, PULONG Value) {
-    UNREFERENCED_PARAMETER(Name);
-    UNREFERENCED_PARAMETER(Value);
+    char name[64] = {0};
     Obj(Key, KKey, "registry query on a non-key handle");
-    return STATUS_OBJECT_NAME_NOT_FOUND;
+    for (ULONG i = 0; Name && i < Name->Length / 2u && i < sizeof(name) - 1; ++i) name[i] = (char)Name->Buffer[i];
+    if (!RegistryName || !Streq(name, RegistryName)) return STATUS_OBJECT_NAME_NOT_FOUND;
+    *Value = RegistryValue;
+    return STATUS_SUCCESS;
 }
 static NTSTATUS RemoveValue(PWDF_DRIVER_GLOBALS, WDFKEY Key, PCUNICODE_STRING Name) {
     UNREFERENCED_PARAMETER(Name);
@@ -532,39 +543,81 @@ static NTSTATUS RemoveValue(PWDF_DRIVER_GLOBALS, WDFKEY Key, PCUNICODE_STRING Na
     return STATUS_SUCCESS;
 }
 
-/* Legacy IOCTL queue (diagnostic controls). */
+/* I/O requests of the device's control interface. A request is owned by the
+ * driver from OsIoctlStart until it is completed; the driver may park it in a
+ * manual queue meanwhile. */
 struct IoRequest {
+    OS_IO Public; /* first member: OS_IO * is the handle scenarios hold */
     PVOID In, Out;
     size_t InLength, OutLength;
-    BOOLEAN Completed;
-    NTSTATUS Status;
-    ULONG_PTR Information;
+    FakeObject *Object, *Queue;
 };
-static IoRequest CurrentIo;
+static IoRequest Ios[64];
+static ULONG IoCount;
+static WDF_IO_QUEUE_CONFIG ManualConfig;
+static FakeObject *ManualQueue;
+static IoRequest *Io(WDFREQUEST Request) {
+    FakeObject *o = Obj(Request, KIoRequest, "request handle");
+    IoRequest *r = o ? (IoRequest *)o->Context : NULL;
+    if (r && r->Public.Completed) {
+        ShimError("I/O request used after completion");
+        return NULL;
+    }
+    return r;
+}
 static WDFDEVICE QueueDevice(PWDF_DRIVER_GLOBALS, WDFQUEUE Queue) {
     FakeObject *o = Obj(Queue, KIoQueue, "I/O queue handle");
     return o ? (WDFDEVICE)o->Parent : NULL;
 }
 static NTSTATUS RetrieveInput(PWDF_DRIVER_GLOBALS, WDFREQUEST Request, size_t Minimum, PVOID *Buffer, size_t *Length) {
-    if (!Obj(Request, KIoRequest, "request handle")) return STATUS_INVALID_HANDLE;
-    if (!CurrentIo.In || CurrentIo.InLength < Minimum) return STATUS_BUFFER_TOO_SMALL;
-    *Buffer = CurrentIo.In;
-    if (Length) *Length = CurrentIo.InLength;
+    IoRequest *r = Io(Request);
+    if (!r) return STATUS_INVALID_HANDLE;
+    if (!r->In || r->InLength < Minimum) return STATUS_BUFFER_TOO_SMALL;
+    *Buffer = r->In;
+    if (Length) *Length = r->InLength;
     return STATUS_SUCCESS;
 }
 static NTSTATUS RetrieveOutput(PWDF_DRIVER_GLOBALS, WDFREQUEST Request, size_t Minimum, PVOID *Buffer, size_t *Length) {
-    if (!Obj(Request, KIoRequest, "request handle")) return STATUS_INVALID_HANDLE;
-    if (!CurrentIo.Out || CurrentIo.OutLength < Minimum) return STATUS_BUFFER_TOO_SMALL;
-    *Buffer = CurrentIo.Out;
-    if (Length) *Length = CurrentIo.OutLength;
+    IoRequest *r = Io(Request);
+    if (!r) return STATUS_INVALID_HANDLE;
+    if (!r->Out || r->OutLength < Minimum) return STATUS_BUFFER_TOO_SMALL;
+    *Buffer = r->Out;
+    if (Length) *Length = r->OutLength;
     return STATUS_SUCCESS;
 }
 static VOID CompleteWithInformation(PWDF_DRIVER_GLOBALS, WDFREQUEST Request, NTSTATUS Status, ULONG_PTR Information) {
-    if (!Obj(Request, KIoRequest, "request handle")) return;
-    if (CurrentIo.Completed) ShimError("I/O request completed twice");
-    CurrentIo.Completed = TRUE;
-    CurrentIo.Status = Status;
-    CurrentIo.Information = Information;
+    IoRequest *r = Io(Request);
+    if (!r) return;
+    if (r->Queue) ShimError("I/O request completed while it sits in a queue");
+    r->Public.Completed = TRUE;
+    r->Public.Status = Status;
+    r->Public.Information = Information;
+}
+static NTSTATUS IoQueueCreate(PWDF_DRIVER_GLOBALS, WDFDEVICE Dev, PWDF_IO_QUEUE_CONFIG Config, PWDF_OBJECT_ATTRIBUTES,
+                              WDFQUEUE *Queue) {
+    if (!Obj(Dev, KDevice, "I/O queue for a non-device handle")) return STATUS_INVALID_HANDLE;
+    if (Config->DispatchType != WdfIoQueueDispatchManual || ManualQueue) ShimError("only one manual queue is modelled");
+    ManualConfig = *Config;
+    ManualQueue = NewObject(KIoQueue, Device);
+    *Queue = (WDFQUEUE)ManualQueue;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS ForwardToIoQueue(PWDF_DRIVER_GLOBALS, WDFREQUEST Request, WDFQUEUE Queue) {
+    IoRequest *r = Io(Request);
+    if (!r || Obj(Queue, KIoQueue, "I/O queue handle") != ManualQueue) return STATUS_INVALID_HANDLE;
+    if (r->Queue) ShimError("I/O request forwarded twice");
+    r->Queue = ManualQueue;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS RetrieveNextRequest(PWDF_DRIVER_GLOBALS, WDFQUEUE Queue, WDFREQUEST *Request) {
+    if (Obj(Queue, KIoQueue, "I/O queue handle") != ManualQueue) return STATUS_INVALID_HANDLE;
+    for (ULONG i = 0; i < IoCount; ++i)
+        if (Ios[i].Queue == ManualQueue) {
+            Ios[i].Queue = NULL;
+            *Request = (WDFREQUEST)Ios[i].Object;
+            return STATUS_SUCCESS;
+        }
+    return STATUS_NO_MORE_ENTRIES;
 }
 static BOOLEAN IsCanceled(PWDF_DRIVER_GLOBALS, WDFREQUEST Request) {
     Obj(Request, KIoRequest, "request handle");
@@ -575,7 +628,7 @@ static BOOLEAN IsCanceled(PWDF_DRIVER_GLOBALS, WDFREQUEST Request) {
 static OS_REQUEST Requests[48];
 static UCHAR RequestBuffers[48][8192];
 static ULONG RequestCount, CompleteSeq;
-static OS_INDICATION Indications[160];
+static OS_INDICATION Indications[320];
 static ULONG IndicationCount;
 static OS_REQUEST *Req(WIFIREQUEST R) {
     OS_REQUEST *r = (OS_REQUEST *)R;
@@ -853,6 +906,9 @@ extern "C" VOID OsBoot(void) {
     INSTALL(WdfTable, WdfRegistryQueryULongTableIndex, PFN_WDFREGISTRYQUERYULONG, QueryULong);
     INSTALL(WdfTable, WdfRegistryRemoveValueTableIndex, PFN_WDFREGISTRYREMOVEVALUE, RemoveValue);
     INSTALL(WdfTable, WdfIoQueueGetDeviceTableIndex, PFN_WDFIOQUEUEGETDEVICE, QueueDevice);
+    INSTALL(WdfTable, WdfIoQueueCreateTableIndex, PFN_WDFIOQUEUECREATE, IoQueueCreate);
+    INSTALL(WdfTable, WdfIoQueueRetrieveNextRequestTableIndex, PFN_WDFIOQUEUERETRIEVENEXTREQUEST, RetrieveNextRequest);
+    INSTALL(WdfTable, WdfRequestForwardToIoQueueTableIndex, PFN_WDFREQUESTFORWARDTOIOQUEUE, ForwardToIoQueue);
     INSTALL(WdfTable, WdfRequestRetrieveInputBufferTableIndex, PFN_WDFREQUESTRETRIEVEINPUTBUFFER, RetrieveInput);
     INSTALL(WdfTable, WdfRequestRetrieveOutputBufferTableIndex, PFN_WDFREQUESTRETRIEVEOUTPUTBUFFER, RetrieveOutput);
     INSTALL(WdfTable, WdfRequestCompleteWithInformationTableIndex, PFN_WDFREQUESTCOMPLETEWITHINFORMATION,
@@ -925,7 +981,10 @@ extern "C" VOID OsBoot(void) {
     StationCapsSet = DeviceCapsSet = FALSE;
     OsIndicationHook = NULL;
     memset(Queues, 0, sizeof(Queues));
-    memset(&CurrentIo, 0, sizeof(CurrentIo));
+    memset(Ios, 0, sizeof(Ios));
+    memset(&ManualConfig, 0, sizeof(ManualConfig));
+    IoCount = 0;
+    ManualQueue = NULL;
 
     FwReset();
     Device = NewObject(KDevice, NULL);
@@ -935,6 +994,7 @@ extern "C" VOID OsBoot(void) {
     Timer = NewObject(KTimer, Device);
     IoQueue = NewObject(KIoQueue, Device);
     FwBind(Device, BusLock, Timer);
+    if (!NT_SUCCESS(WifiCredentialInitialize(FwDevice()))) ShimError("credential waiter queue");
 }
 extern "C" PVOID OsDevice(void) { return Device; }
 extern "C" const WIFI_STATION_CAPABILITIES *OsStationCaps(void) { return StationCapsSet ? &StationCaps : NULL; }
@@ -1301,15 +1361,31 @@ extern "C" ULONG OsLiveMemoryObjects(void) {
     return n;
 }
 extern "C" ULONG OsOpenKeys(void) { return OpenKeys; }
-extern "C" NTSTATUS OsIoctl(ULONG Code, PVOID In, ULONG InLength, PVOID Out, ULONG OutLength, ULONG_PTR *Information) {
-    memset(&CurrentIo, 0, sizeof(CurrentIo));
-    CurrentIo.In = In;
-    CurrentIo.InLength = InLength;
-    CurrentIo.Out = Out;
-    CurrentIo.OutLength = OutLength;
-    FakeObject *request = NewObject(KIoRequest, IoQueue);
-    WifiIoctl((WDFQUEUE)IoQueue, (WDFREQUEST)request, OutLength, InLength, Code);
-    if (!CurrentIo.Completed) ShimError("IOCTL returned without completing its request");
-    if (Information) *Information = CurrentIo.Information;
-    return CurrentIo.Completed ? CurrentIo.Status : STATUS_PENDING;
+extern "C" const OS_IO *OsIoctlStart(ULONG Code, PVOID In, ULONG InLength, PVOID Out, ULONG OutLength) {
+    if (IoCount >= RTL_NUMBER_OF(Ios)) {
+        ReplayFatal("I/O request bound");
+        return NULL;
+    }
+    IoRequest *r = &Ios[IoCount++];
+    memset(r, 0, sizeof(*r));
+    r->In = In;
+    r->InLength = InLength;
+    r->Out = Out;
+    r->OutLength = OutLength;
+    r->Object = NewObject(KIoRequest, IoQueue);
+    r->Object->Context = r;
+    WifiIoctl((WDFQUEUE)IoQueue, (WDFREQUEST)r->Object, OutLength, InLength, Code);
+    if (!r->Public.Completed && !r->Queue) ShimError("IOCTL returned with its request neither completed nor queued");
+    return &r->Public;
 }
+extern "C" NTSTATUS OsIoctl(ULONG Code, PVOID In, ULONG InLength, PVOID Out, ULONG OutLength, ULONG_PTR *Information) {
+    const OS_IO *r = OsIoctlStart(Code, In, InLength, Out, OutLength);
+    if (Information) *Information = r->Information;
+    return r->Completed ? r->Status : STATUS_PENDING;
+}
+extern "C" ULONG OsPendingIo(void) {
+    ULONG n = 0;
+    for (ULONG i = 0; i < IoCount; ++i) n += !Ios[i].Public.Completed;
+    return n;
+}
+extern "C" BOOLEAN OsManualQueuePowerManaged(void) { return !ManualQueue || ManualConfig.PowerManaged != WdfFalse; }

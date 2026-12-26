@@ -145,12 +145,15 @@ The Wi-Fi utility opens the single present private control interface
 administrators). It offers `status`, `scan` and `disconnect` (control ABI 2).
 The connect and key-staging controls of ABI 1 were removed; their codes now
 complete as invalid device requests. Connecting is done from Windows, whose
-supplicant owns the credentials. The utility does not install the driver,
-change boot settings or handle secrets.
+supplicant owns the credentials by default. The utility does not install the
+driver, change boot settings or handle secrets. The build also produces
+`CentauriWifiHelper.exe`, a service that is needed only for WPA3
+([Wi-Fi README](../AppleCentauriWifi/README.md#wpa3-the-firmware-runs-the-handshake)).
 
 It supports 2.4/5-GHz WPA2-PSK/CCMP and WPA2-Enterprise (RSNA 802.1X/CCMP,
-Windows-run EAP; firmware AKM code unmeasured, see the Wi-Fi README). WPA3,
-roaming, 6 GHz/MLO, power save, wake and suspend/resume remain outside this
+Windows-run EAP; firmware AKM code unmeasured, see the Wi-Fi README), and
+WPA3 in a mode that is off by default and untested on hardware. Roaming,
+6 GHz/MLO, power save, wake and suspend/resume remain outside this
 implementation. The NetAdapterCx capability ceiling is 5.76 Gbit/s; the link
 speed is the firmware's measured station rate (commands 20 and 0xb0001) once
 read, the previous static estimate before. Packet-copy acceptance and actual

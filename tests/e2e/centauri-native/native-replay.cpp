@@ -509,9 +509,8 @@ static BOOLEAN Teardown(void) {
 /* StartPolicy runs after OsBoot has reset the firmware model and before
  * FwRadioStart, the only window in which reply policies for start-time
  * commands (the privacy probe) can be installed. */
+static BOOLEAN BootWith(const FW_AP *Aps, ULONG ApCount, VOID (*StartPolicy)(void) = NULL);
 static BOOLEAN Boot(BOOLEAN WithExtraAps = FALSE, VOID (*StartPolicy)(void) = NULL) {
-    OsBoot();
-    if (StartPolicy) StartPolicy();
     FW_AP aps[3] = {};
     memcpy(aps[0].Bssid, ApBssid, 6);
     aps[0].Channel = 36;
@@ -530,7 +529,12 @@ static BOOLEAN Boot(BOOLEAN WithExtraAps = FALSE, VOID (*StartPolicy)(void) = NU
     aps[2].Rsn = TRUE;
     aps[2].RsnCapabilities = 0x000c;
     aps[2].Probe = TRUE;
-    FwSetAps(aps, WithExtraAps ? 3 : 1);
+    return BootWith(aps, WithExtraAps ? 3 : 1, StartPolicy);
+}
+static BOOLEAN BootWith(const FW_AP *Aps, ULONG ApCount, VOID (*StartPolicy)(void)) {
+    OsBoot();
+    if (StartPolicy) StartPolicy();
+    FwSetAps(Aps, ApCount);
     NTSTATUS s = OsCreateAdapterAndQueues();
     if (!NT_SUCCESS(s)) {
         ReplayCheck("infra", FALSE, "WiFiCx device, station adapter and both packet queues created");
@@ -2147,6 +2151,9 @@ static void ScenarioRecordShapes(void) {
     Teardown();
 }
 
+#include "native-keyed.inc"
+#include "native-profile.inc"
+
 extern "C" void CenNativeReplayMain(void) {
     Scenario("boot");
     ReplayCheck("infra", Boot(TRUE), "boot: adapter, queues, radio start and a WiFiCx scan through the real driver");
@@ -2195,6 +2202,8 @@ extern "C" void CenNativeReplayMain(void) {
     ScenarioMaxSsid();
     ScenarioRecordShapes();
     ScenarioRecords();
+    KeyedScenarios();
+    ProfileScenarios();
     ReplayCheck("infra", !FwModelErrors() && !OsShimErrors() && !PoolBadFrees(),
                 "no firmware-model, Windows-model or pool accounting error in the whole run");
     ReplayExit();
