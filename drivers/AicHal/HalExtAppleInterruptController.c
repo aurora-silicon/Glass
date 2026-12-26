@@ -3860,6 +3860,85 @@ static VOID NtasiPublishAliasSnapshot(PNTASI_AIC_CONTEXT Context)
     gNtasiAliasSnapshotCount = Count;
 }
 
+typedef struct _NTASI_MSI_PROFILE_ENTRY {
+    uint32_t Generation;
+    uint32_t ChipId;
+    uint32_t ChipIdAlt;
+    uint32_t MsiFirst;
+    uint32_t MsiLast;
+    uint32_t ExpectedNrIrq;
+    uint32_t CarrierMax;
+    BOOLEAN  ExactNrIrq;
+    int (*Matches)(uint32_t generation, uint32_t chip_id, uint32_t nr_irq);
+} NTASI_MSI_PROFILE_ENTRY;
+
+static const NTASI_MSI_PROFILE_ENTRY kMsiProfiles[] = {
+    { 1u, UINT32_C(0x8103), 0u,
+      NTASI_AIC1_T8103_MSI_FIRST, NTASI_AIC1_T8103_MSI_LAST,
+      NTASI_AIC1_T8103_NR_IRQ, NTASI_AIC1_T8103_CARRIER_MAX,
+      TRUE, ntasi_aic1_is_t8103_msi_profile },
+    { 2u, UINT32_C(0x6020), UINT32_C(0x6021),
+      NTASI_AIC2_T6020_MSI_FIRST, NTASI_AIC2_T6020_MSI_LAST,
+      NTASI_AIC2_T6020_NR_IRQ, NTASI_AIC2_T6020_CARRIER_MAX,
+      TRUE, ntasi_aic2_is_t6020_m2_pro_msi_profile },
+    { 2u, UINT32_C(0x6000), UINT32_C(0x6001),
+      NTASI_AIC2_T6000_MSI_FIRST, NTASI_AIC2_T6000_MSI_LAST,
+      NTASI_AIC2_T6000_NR_IRQ, NTASI_AIC2_T6020_CARRIER_MAX,
+      FALSE, ntasi_aic2_is_t6000_msi_profile },
+    { 2u, UINT32_C(0x8112), 0u,
+      NTASI_AIC2_T8112_MSI_FIRST, NTASI_AIC2_T8112_MSI_LAST,
+      NTASI_AIC2_T8112_NR_IRQ, NTASI_AIC2_T8112_CARRIER_MAX,
+      FALSE, ntasi_aic2_is_t8112_msi_profile },
+    { 3u, UINT32_C(0x6031), UINT32_C(0x6034),
+      NTASI_AIC3_T6031_MSI_FIRST, NTASI_AIC3_T6031_MSI_LAST,
+      NTASI_AIC3_T6031_NR_IRQ, NTASI_AIC2_T6020_CARRIER_MAX,
+      TRUE, ntasi_aic3_is_t6031_msi_profile },
+    { 3u, UINT32_C(0x6030), 0u,
+      NTASI_AIC3_T6030_MSI_FIRST, NTASI_AIC3_T6030_MSI_LAST,
+      NTASI_AIC3_T6030_NR_IRQ, NTASI_AIC2_T6020_CARRIER_MAX,
+      TRUE, ntasi_aic3_is_t6030_msi_profile },
+    { 3u, UINT32_C(0x8122), 0u,
+      NTASI_AIC3_T8122_MSI_FIRST, NTASI_AIC3_T8122_MSI_LAST,
+      NTASI_AIC3_T8122_NR_IRQ, NTASI_AIC2_T6020_CARRIER_MAX,
+      TRUE, ntasi_aic3_is_t8122_msi_profile },
+    { 3u, UINT32_C(0x8132), 0u,
+      NTASI_AIC3_T8132_MSI_FIRST, NTASI_AIC3_T8132_MSI_LAST,
+      NTASI_AIC3_T8132_NR_IRQ, NTASI_AIC2_T6020_CARRIER_MAX,
+      FALSE, ntasi_aic3_is_t8132_msi_profile },
+    { 3u, UINT32_C(0x6040), UINT32_C(0x6041),
+      NTASI_AIC3_T6040_MSI_FIRST, NTASI_AIC3_T6040_MSI_LAST,
+      NTASI_AIC3_T6040_NR_IRQ, NTASI_AIC2_T6020_CARRIER_MAX,
+      FALSE, ntasi_aic3_is_t6040_msi_profile },
+    { 3u, UINT32_C(0x8152), 0u,
+      NTASI_AIC3_T8152_MSI_FIRST, NTASI_AIC3_T8152_MSI_LAST,
+      NTASI_AIC3_T8152_NR_IRQ, NTASI_AIC2_T6020_CARRIER_MAX,
+      TRUE, ntasi_aic3_is_t8152_msi_profile },
+    { 3u, UINT32_C(0x6050), 0u,
+      NTASI_AIC3_T6050_MSI_FIRST, NTASI_AIC3_T6050_MSI_LAST,
+      NTASI_AIC3_T6050_NR_IRQ, NTASI_AIC2_T6020_CARRIER_MAX,
+      TRUE, ntasi_aic3_is_t6050_msi_profile },
+};
+
+static const NTASI_MSI_PROFILE_ENTRY *NtasiLookupMsiProfile(
+    uint32_t Generation,
+    uint32_t ChipId)
+{
+    size_t Index;
+
+    for (Index = 0; Index < RTL_NUMBER_OF(kMsiProfiles); ++Index) {
+        const NTASI_MSI_PROFILE_ENTRY *Entry = &kMsiProfiles[Index];
+        BOOLEAN ChipMatches =
+            (ChipId == Entry->ChipId ||
+             (Entry->ChipIdAlt != 0u && ChipId == Entry->ChipIdAlt));
+
+        if (ChipMatches &&
+            (Generation == 0u || Generation == Entry->Generation)) {
+            return Entry;
+        }
+    }
+    return NULL;
+}
+
 static BOOLEAN NtasiQueryMsiBankProfile(
     PNTASI_AIC_CONTEXT Context,
     uint32_t *MsiFirstOut,
@@ -3867,154 +3946,34 @@ static BOOLEAN NtasiQueryMsiBankProfile(
     uint32_t *NrIrqOut,
     uint32_t *CarrierMaxOut)
 {
+    const NTASI_MSI_PROFILE_ENTRY *Entry;
+
     if (Context == NULL) {
         return FALSE;
     }
-    if (ntasi_aic1_is_t8103_msi_profile(
+    Entry = NtasiLookupMsiProfile(
+        (uint32_t)Context->Firmware.generation, Context->Firmware.chip_id);
+    if (Entry == NULL ||
+        Entry->Matches(
             (uint32_t)Context->Firmware.generation,
             Context->Firmware.chip_id,
-            Context->Layout.nr_irq) != 0) {
-        if (MsiFirstOut != NULL) {
-            *MsiFirstOut = NTASI_AIC1_T8103_MSI_FIRST;
-        }
-        if (MsiLastOut != NULL) {
-            *MsiLastOut = NTASI_AIC1_T8103_MSI_LAST;
-        }
-        if (NrIrqOut != NULL) {
-            *NrIrqOut = NTASI_AIC1_T8103_NR_IRQ;
-        }
-        if (CarrierMaxOut != NULL) {
-            *CarrierMaxOut = NTASI_AIC1_T8103_CARRIER_MAX;
-        }
-        return TRUE;
+            Context->Layout.nr_irq) == 0) {
+        return FALSE;
     }
-    if (ntasi_aic2_is_t6020_m2_pro_msi_profile(
-            (uint32_t)Context->Firmware.generation,
-            Context->Firmware.chip_id,
-            Context->Layout.nr_irq) != 0) {
-        if (MsiFirstOut != NULL) {
-            *MsiFirstOut = NTASI_AIC2_T6020_MSI_FIRST;
-        }
-        if (MsiLastOut != NULL) {
-            *MsiLastOut = NTASI_AIC2_T6020_MSI_LAST;
-        }
-        if (NrIrqOut != NULL) {
-            *NrIrqOut = NTASI_AIC2_T6020_NR_IRQ;
-        }
-        if (CarrierMaxOut != NULL) {
-            *CarrierMaxOut = NTASI_AIC2_T6020_CARRIER_MAX;
-        }
-        return TRUE;
+    if (MsiFirstOut != NULL) {
+        *MsiFirstOut = Entry->MsiFirst;
     }
-    if (ntasi_aic3_is_t6031_msi_profile(
-            (uint32_t)Context->Firmware.generation,
-            Context->Firmware.chip_id,
-            Context->Layout.nr_irq) != 0) {
-        if (MsiFirstOut != NULL) {
-            *MsiFirstOut = NTASI_AIC3_T6031_MSI_FIRST;
-        }
-        if (MsiLastOut != NULL) {
-            *MsiLastOut = NTASI_AIC3_T6031_MSI_LAST;
-        }
-        if (NrIrqOut != NULL) {
-            *NrIrqOut = NTASI_AIC3_T6031_NR_IRQ;
-        }
-        if (CarrierMaxOut != NULL) {
-            *CarrierMaxOut = NTASI_AIC2_T6020_CARRIER_MAX;
-        }
-        return TRUE;
+    if (MsiLastOut != NULL) {
+        *MsiLastOut = Entry->MsiLast;
     }
-    if (ntasi_aic3_is_t6030_msi_profile(
-            (uint32_t)Context->Firmware.generation,
-            Context->Firmware.chip_id,
-            Context->Layout.nr_irq) != 0) {
-        if (MsiFirstOut != NULL) {
-            *MsiFirstOut = NTASI_AIC3_T6030_MSI_FIRST;
-        }
-        if (MsiLastOut != NULL) {
-            *MsiLastOut = NTASI_AIC3_T6030_MSI_LAST;
-        }
-        if (NrIrqOut != NULL) {
-            *NrIrqOut = NTASI_AIC3_T6030_NR_IRQ;
-        }
-        if (CarrierMaxOut != NULL) {
-            *CarrierMaxOut = NTASI_AIC2_T6020_CARRIER_MAX;
-        }
-        return TRUE;
+    if (NrIrqOut != NULL) {
+        *NrIrqOut = Entry->ExactNrIrq ? Entry->ExpectedNrIrq
+                                      : Context->Layout.nr_irq;
     }
-    if (ntasi_aic3_is_t8122_msi_profile(
-            (uint32_t)Context->Firmware.generation,
-            Context->Firmware.chip_id,
-            Context->Layout.nr_irq) != 0) {
-        if (MsiFirstOut != NULL) {
-            *MsiFirstOut = NTASI_AIC3_T8122_MSI_FIRST;
-        }
-        if (MsiLastOut != NULL) {
-            *MsiLastOut = NTASI_AIC3_T8122_MSI_LAST;
-        }
-        if (NrIrqOut != NULL) {
-            *NrIrqOut = NTASI_AIC3_T8122_NR_IRQ;
-        }
-        if (CarrierMaxOut != NULL) {
-            *CarrierMaxOut = NTASI_AIC2_T6020_CARRIER_MAX;
-        }
-        return TRUE;
+    if (CarrierMaxOut != NULL) {
+        *CarrierMaxOut = Entry->CarrierMax;
     }
-    if (ntasi_aic3_is_t8132_msi_profile(
-            (uint32_t)Context->Firmware.generation,
-            Context->Firmware.chip_id,
-            Context->Layout.nr_irq) != 0) {
-        if (MsiFirstOut != NULL) {
-            *MsiFirstOut = NTASI_AIC3_T8132_MSI_FIRST;
-        }
-        if (MsiLastOut != NULL) {
-            *MsiLastOut = NTASI_AIC3_T8132_MSI_LAST;
-        }
-        if (NrIrqOut != NULL) {
-            *NrIrqOut = Context->Layout.nr_irq;
-        }
-        if (CarrierMaxOut != NULL) {
-            *CarrierMaxOut = NTASI_AIC2_T6020_CARRIER_MAX;
-        }
-        return TRUE;
-    }
-    if (ntasi_aic3_is_t6040_msi_profile(
-            (uint32_t)Context->Firmware.generation,
-            Context->Firmware.chip_id,
-            Context->Layout.nr_irq) != 0) {
-        if (MsiFirstOut != NULL) {
-            *MsiFirstOut = NTASI_AIC3_T6040_MSI_FIRST;
-        }
-        if (MsiLastOut != NULL) {
-            *MsiLastOut = NTASI_AIC3_T6040_MSI_LAST;
-        }
-        if (NrIrqOut != NULL) {
-            *NrIrqOut = Context->Layout.nr_irq;
-        }
-        if (CarrierMaxOut != NULL) {
-            *CarrierMaxOut = NTASI_AIC2_T6020_CARRIER_MAX;
-        }
-        return TRUE;
-    }
-    if (ntasi_aic3_is_t8152_msi_profile(
-            (uint32_t)Context->Firmware.generation,
-            Context->Firmware.chip_id,
-            Context->Layout.nr_irq) != 0) {
-        if (MsiFirstOut != NULL) {
-            *MsiFirstOut = NTASI_AIC3_T8152_MSI_FIRST;
-        }
-        if (MsiLastOut != NULL) {
-            *MsiLastOut = NTASI_AIC3_T8152_MSI_LAST;
-        }
-        if (NrIrqOut != NULL) {
-            *NrIrqOut = NTASI_AIC3_T8152_NR_IRQ;
-        }
-        if (CarrierMaxOut != NULL) {
-            *CarrierMaxOut = NTASI_AIC2_T6020_CARRIER_MAX;
-        }
-        return TRUE;
-    }
-    return FALSE;
+    return TRUE;
 }
 
 static int NtasiBuildInitialMsiLinePartition(
@@ -4117,6 +4076,7 @@ static int NtasiGraftMsiLinePartition(
 
 static BOOLEAN NtasiHasT6020MsiBank(PNTASI_AIC_CONTEXT Context)
 {
+    const NTASI_MSI_PROFILE_ENTRY *ChipProfile;
     BOOLEAN HasBank;
     uint32_t MsiFirst = 0;
     uint32_t MsiLast = 0;
@@ -4126,23 +4086,10 @@ static BOOLEAN NtasiHasT6020MsiBank(PNTASI_AIC_CONTEXT Context)
         return FALSE;
     }
 
+    ChipProfile = NtasiLookupMsiProfile(0u, Context->Firmware.chip_id);
     gNtasiMsiProfileExpectedNrIrq =
-        Context->Firmware.chip_id == UINT32_C(0x8103)
-            ? NTASI_AIC1_T8103_NR_IRQ
-            : (Context->Firmware.chip_id == UINT32_C(0x6031)
-                   ? NTASI_AIC3_T6031_NR_IRQ
-                   : (Context->Firmware.chip_id == UINT32_C(0x6030)
-                          ? NTASI_AIC3_T6030_NR_IRQ
-                          : (Context->Firmware.chip_id == UINT32_C(0x8122)
-                                 ? NTASI_AIC3_T8122_NR_IRQ
-                                 : (Context->Firmware.chip_id == UINT32_C(0x8132)
-                                        ? NTASI_AIC3_T8132_NR_IRQ
-                                        : ((Context->Firmware.chip_id == UINT32_C(0x6040) ||
-                                            Context->Firmware.chip_id == UINT32_C(0x6041))
-                                               ? NTASI_AIC3_T6040_NR_IRQ
-                                               : (Context->Firmware.chip_id == UINT32_C(0x8152)
-                                                      ? NTASI_AIC3_T8152_NR_IRQ
-                                                      : NTASI_AIC2_T6020_NR_IRQ))))));
+        ChipProfile != NULL ? ChipProfile->ExpectedNrIrq
+                            : NTASI_AIC2_T6020_NR_IRQ;
     gNtasiMsiProfileGeneration = (ULONG)Context->Firmware.generation;
     gNtasiMsiProfileChipId = (ULONG)Context->Firmware.chip_id;
     gNtasiMsiProfileNrIrq = (ULONG)Context->Layout.nr_irq;
@@ -4156,18 +4103,9 @@ static BOOLEAN NtasiHasT6020MsiBank(PNTASI_AIC_CONTEXT Context)
         gNtasiMsiBankActive = 1;
     }
     if (!HasBank &&
-        (((ULONG)Context->Firmware.generation == 1 &&
-          Context->Firmware.chip_id == UINT32_C(0x8103)) ||
-         ((ULONG)Context->Firmware.generation == 2 &&
-          Context->Firmware.chip_id == UINT32_C(0x6020)) ||
-         ((ULONG)Context->Firmware.generation == 3 &&
-          (Context->Firmware.chip_id == UINT32_C(0x6031) ||
-           Context->Firmware.chip_id == UINT32_C(0x6030) ||
-           Context->Firmware.chip_id == UINT32_C(0x8122) ||
-           Context->Firmware.chip_id == UINT32_C(0x8132) ||
-           Context->Firmware.chip_id == UINT32_C(0x6040) ||
-           Context->Firmware.chip_id == UINT32_C(0x6041) ||
-           Context->Firmware.chip_id == UINT32_C(0x8152))))) {
+        NtasiLookupMsiProfile(
+            (uint32_t)Context->Firmware.generation,
+            Context->Firmware.chip_id) != NULL) {
         gNtasiMsiProfileMismatchCount += 1;
         NTASI_MARK(NTASI_STEP_MSI_PROFILE_MISS);
     }

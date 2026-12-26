@@ -1077,9 +1077,11 @@ static void test_g18_full_lifecycle(void)
  * ============================================================================ */
 static int ram_overlap_mock(void *ctx, uint64_t base, uint64_t len)
 {
+    /* Apple Silicon 42-bit DRAM starts at 0x10000000000; OS RAM occupies
+     * [0x10000000000, os_ram_end). MMIO below 0x10000000000 is disjoint. */
     uint64_t os_ram_end = *(const uint64_t *)ctx;
-    (void)len;
-    return (base < os_ram_end) ? 1 : 0;
+    uint64_t end = (len <= UINT64_MAX - base) ? (base + len) : UINT64_MAX;
+    return (base < os_ram_end && end > UINT64_C(0x10000000000)) ? 1 : 0;
 }
 
 static void test_j804_unified_resources(void)
@@ -1155,11 +1157,62 @@ static void test_j804_unified_resources(void)
                                       &extra) != 0,
           "OS RAM overlap must be rejected");
 
-    walked[16].start += 0x80u;
-    CHECK(agxw_j804_unified_resources(walked, wcount, wirqs, ram_overlap_mock, &os_ram_end, &inv,
+    /* Non-J804 T8152 board with shifted MMIO PAs (GPU, Display, post-office, PSD)
+     * must be admitted structurally and preserve the shifted _CRS addresses. */
+    struct agxw_unified_resource shifted[AGXW_J804_UNIFIED_RESOURCES];
+    memcpy(shifted, walked, sizeof(shifted));
+    for (size_t i = 0; i < AGXW_J804_UNIFIED_RESOURCES; i++) {
+        if (i < 3u || i >= 9u)
+            shifted[i].start += 0x10000000ULL;
+    }
+    CHECK(agxw_j804_unified_resources(shifted, wcount, wirqs, ram_overlap_mock, &os_ram_end, &inv,
+                                      &extra) == 0,
+          "shifted non-J804 T8152 PA vector must be admitted structurally");
+    CHECK(inv.gpu[0].start == AGXW_G18_SGX_BASE + 0x10000000ULL &&
+              inv.display[0].start == asi_dcp_board_j804.windows[0].start + 0x10000000ULL &&
+              extra.windows[0].start == AGXW_G18_MBOX_GFX_BASE + 0x10000000ULL &&
+              extra.windows[5].start == ASI_J804_POSTOFFICE_MBOX_BASE + 0x10000000ULL,
+          "shifted T8152 PA vector preserved across GPU, display, and extra windows");
+
+    /* Negative structural guards on subpage post-office & PSD windows. */
+    struct agxw_unified_resource bad[AGXW_J804_UNIFIED_RESOURCES];
+    memcpy(bad, walked, sizeof(bad));
+    bad[16].start += 0x40u; /* misaligned post-office slot (not 128 B aligned) */
+    CHECK(agxw_j804_unified_resources(bad, wcount, wirqs, ram_overlap_mock, &os_ram_end, &inv,
                                       &extra) != 0,
-          "bad mbox_gfx base must be rejected");
-    printf("  PASS: J804 unified 22-entry _CRS walk + validation + negative guards\n");
+          "misaligned mbox_gfx base must be rejected");
+
+    memcpy(bad, walked, sizeof(bad));
+    bad[16].start = bad[17].start; /* overlaps mbox_gfx1 */
+    CHECK(agxw_j804_unified_resources(bad, wcount, wirqs, ram_overlap_mock, &os_ram_end, &inv,
+                                      &extra) != 0,
+          "overlapping post-office slots must be rejected");
+
+    memcpy(bad, walked, sizeof(bad));
+    bad[18].start += 0x80u; /* misaligned PSD slot (not 256 B aligned) */
+    CHECK(agxw_j804_unified_resources(bad, wcount, wirqs, ram_overlap_mock, &os_ram_end, &inv,
+                                      &extra) != 0,
+          "misaligned PSD window must be rejected");
+
+    memcpy(bad, walked, sizeof(bad));
+    bad[18].length = 0x80u; /* undersized PSD slot (< 0x100) */
+    CHECK(agxw_j804_unified_resources(bad, wcount, wirqs, ram_overlap_mock, &os_ram_end, &inv,
+                                      &extra) != 0,
+          "undersized PSD window must be rejected");
+
+    memcpy(bad, walked, sizeof(bad));
+    bad[21].length = 0x8000u; /* oversized post-office slot (> 0x4000) */
+    CHECK(agxw_j804_unified_resources(bad, wcount, wirqs, ram_overlap_mock, &os_ram_end, &inv,
+                                      &extra) != 0,
+          "oversized post-office window must be rejected");
+
+    memcpy(bad, walked, sizeof(bad));
+    bad[0].length = 0x8000u; /* undersized SGX window (< 16 MiB) */
+    CHECK(agxw_j804_unified_resources(bad, wcount, wirqs, ram_overlap_mock, &os_ram_end, &inv,
+                                      &extra) != 0,
+          "undersized SGX MMIO window must be rejected");
+
+    printf("  PASS: T8152/G18G unified 22-entry _CRS walk + shifted PA + negative guards\n");
 }
 
 /* ============================================================================

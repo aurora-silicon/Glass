@@ -60,6 +60,7 @@ typedef struct _APPLE_PMP_DEVICE_CONTEXT {
     BOOLEAN Crashed;
     BOOLEAN RetiredAtProbe;
     BOOLEAN Suspended;
+    BOOLEAN NeedDisplayOnReclaim;
     INT32   RtkitBootStatus;
     INT32   LastError;
     ULONG   TelemetryTickCount;

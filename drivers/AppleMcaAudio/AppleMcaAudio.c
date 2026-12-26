@@ -522,7 +522,12 @@ static NTSTATUS AppleMcaReadAcpiProfile(PNTASI_MCA_ADAPTER Adapter)
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         Adapter->J316s = TRUE;
         Adapter->PmgrWindowBaseOffset = 0u;
-    } else if (soc != 0 && soc != 0x6020u && soc != 0x6030u && soc != 0x6031u && soc != 0x8103u) {
+    } else if (soc != 0 && soc != 0x6001u && soc != 0x6002u &&
+               soc != 0x6020u && soc != 0x6021u && soc != 0x6022u &&
+               soc != 0x6030u && soc != 0x6031u && soc != 0x6032u &&
+               soc != 0x6034u && soc != 0x6040u && soc != 0x6041u &&
+               soc != 0x8103u && soc != 0x8112u && soc != 0x8122u &&
+               soc != 0x8132u) {
         return STATUS_NOT_SUPPORTED;
     } else {
         Adapter->AcpiRenderOptIn =
@@ -1106,18 +1111,38 @@ static NTSTATUS AppleMcaIdentifyResources(PNTASI_MCA_ADAPTER Adapter)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
     AppleMcaReadAdtIdentity(Adapter);
-    Adapter->IsT8103 = (!Adapter->J316s &&
-                        (Adapter->AcpiSocId == 0x8103u ||
-                         Adapter->AdtChipId == 0x8103u || Adapter->ClusterCount == 6u))
-                           ? TRUE : FALSE;
+    {
+        BOOLEAN knownNonT8103Soc =
+            (Adapter->AcpiSocId != 0u && Adapter->AcpiSocId != 0x8103u) ||
+            (Adapter->AdtChipId != 0u && Adapter->AdtChipId != 0x8103u);
+        Adapter->IsT8103 = (!Adapter->J316s &&
+                            (Adapter->AcpiSocId == 0x8103u ||
+                             Adapter->AdtChipId == 0x8103u ||
+                             (!knownNonT8103Soc && Adapter->ClusterCount == 6u)))
+                               ? TRUE : FALSE;
+    }
     Adapter->IsT6030 = (!Adapter->J316s && !Adapter->IsT8103 &&
                          (Adapter->AcpiSocId == 0x6030u ||
                           Adapter->AdtChipId == 0x6030u))
                            ? TRUE : FALSE;
     Adapter->IsT6031 = (!Adapter->J316s && !Adapter->IsT8103 && !Adapter->IsT6030 &&
                          (Adapter->AcpiSocId == 0x6031u ||
-                          Adapter->AdtChipId == 0x6031u))
+                          Adapter->AdtChipId == 0x6031u ||
+                          Adapter->AcpiSocId == 0x6034u ||
+                          Adapter->AdtChipId == 0x6034u))
                            ? TRUE : FALSE;
+    Adapter->Tas2764Amps = ntasi_tas2764_j414s_amps;
+    Adapter->Tas2764AmpCount = NTASI_TAS2764_J414S_AMP_COUNT;
+    if (!Adapter->IsT8103 && Adapter->BoardValid) {
+        size_t boardAmpCount = 0u;
+        const struct ntasi_tas2764_amp_desc *boardAmps =
+            ntasi_tas2764_amps_for_board(Adapter->Board, &boardAmpCount);
+        if (boardAmps != NULL && boardAmpCount > 0u &&
+            boardAmpCount <= NTASI_TAS2764_J414S_AMP_COUNT) {
+            Adapter->Tas2764Amps = boardAmps;
+            Adapter->Tas2764AmpCount = (ULONG)boardAmpCount;
+        }
+    }
     if (Adapter->IsT6030) {
         if (!Adapter->PmgrWindowBaseFromAcpi)
             Adapter->PmgrWindowBaseOffset = NTASI_MCA_T6030_PMGR_WINDOW_OFFSET;
@@ -2095,7 +2120,7 @@ VOID AppleMcaEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
             break;
         if (prov->Version != NTASI_MCA_SGV2_VERSION || prov->Size != sizeof(*prov) ||
             prov->ParamsCrc == 0u ||
-            prov->Channels != NTASI_TAS2764_J414S_AMP_COUNT ||
+            prov->Channels != AppleMcaTas2764AmpCount(adapter) ||
             prov->SampleRate != NTASI_MCA_DEFAULT_RATE ||
             (prov->UnitKind != NTASI_MCA_SGV2_UNIT_ATSP &&
              prov->UnitKind != NTASI_MCA_SGV2_UNIT_SPP3 &&
