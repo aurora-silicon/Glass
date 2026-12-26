@@ -1112,6 +1112,9 @@ static int partial_registers(const struct agxw_g17_register_write *common, size_
     for (size_t i = 0; i < count; i++)
     {
         uint64_t bits = common[i].number == 0x10039 ? controls->partial_tile_flags : 0;
+        /* Only the older register programs carry this word. */
+        if (common[i].number == 0x15359)
+            continue;
         if ((e = list_push(&list, common[i].number, common[i].value | bits)) != 0)
             return e;
         if (!g17p && common[i].number == insert_after &&
@@ -1224,6 +1227,10 @@ int agxw_g17_build_fragment_descriptor_base(const struct agxw_g17_render_paramet
     int e;
 
     main_p.tile_config = main_tile_config(p);
+    /* The base M5 takes a sample allocation here, which a single-sample pass
+     * does not have. The A18 Pro takes the tile buffer blocks. */
+    if (c.g17p_regs == 0u && (p->utile_config & 3u) == 0u)
+        main_p.tib_blocks = 0u;
     store_p.tile_config &= ~TILE_EMPTY;
     if (empty.partial_store != 0u)
         store_p.tile_config |= TILE_EMPTY;

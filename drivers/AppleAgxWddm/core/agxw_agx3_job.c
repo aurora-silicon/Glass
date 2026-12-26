@@ -1114,7 +1114,7 @@ static void triangle_parameters(struct agxw_g17_render_parameters *p,
     c->ta_tile_control = 0x10c08860u;
     c->ta_dispatch_control = 0x700u;
     c->fragment_raster_control = UINT64_C(0x200000ff0200);
-    c->fragment_tile_flags = UINT64_C(0x200003717f);
+    c->fragment_tile_flags = UINT64_C(0x2000036011);
     c->store_pipeline_2_bind = 0;
     c->store_pipeline_2 = UINT64_C(0x10000170400);
     c->partial_store_pipeline_2_bind = 0;
@@ -2190,8 +2190,16 @@ static int prepare_entry(struct agxw_g17_job *j, uint32_t stage, uint32_t genera
     }
     else
     {
-        static const uint32_t rce_m5[4][2] = {{0xa0, 87}, {0x7c0, 18}, {0xee0, 25}, {0x1600, 12}};
-        static const uint32_t rce_g17p[4][2] = {{0xa0, 87}, {0x7c0, 16}, {0xee0, 23}, {0x1600, 10}};
+        /* The three partial programs run as one segment, so each names its full length. */
+        static const uint32_t rce_m5[4][2] = {{0xa0, 87},
+                                              {0x7c0, AGXW_G17_PARTIAL_STORE_REGISTER_COUNT},
+                                              {0xee0, AGXW_G17_PARTIAL_RESUME_REGISTER_COUNT},
+                                              {0x1600, AGXW_G17_PARTIAL_LOAD_REGISTER_COUNT}};
+        static const uint32_t rce_g17p[4][2] = {
+            {0xa0, 87},
+            {0x7c0, AGXW_G17_G17P_PARTIAL_STORE_REGISTER_COUNT},
+            {0xee0, AGXW_G17_G17P_PARTIAL_RESUME_REGISTER_COUNT},
+            {0x1600, AGXW_G17_G17P_PARTIAL_LOAD_REGISTER_COUNT}};
         const uint32_t (*rce)[2] = job_is_g17p(j) ? rce_g17p : rce_m5;
         for (unsigned i = 0; i < 4u; i++)
         {
