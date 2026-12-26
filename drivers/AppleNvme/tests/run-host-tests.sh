@@ -44,7 +44,7 @@ build_and_run "$compiler" ans-e2e \
     ../AppleDart/AppleSartCore.c ../AppleDart/AppleSartRuntimeCore.c \
     ../AppleRtkit/AppleAscCore.c ../AppleRtkit/AppleRtkitCore.c \
     ../AppleRtkit/AppleRtkitRuntimeCore.c \
-    tests/AppleAnsEndToEndTests.c --
+    AppleNvmeSleepCore.c tests/AppleAnsEndToEndTests.c --
 # Header-only: the REG_BINARY start-telemetry ABI (the desktop-readable
 # channel, as opposed to the StorPort event-log records).
 build_and_run "$compiler" nvme-start-telemetry \
@@ -85,7 +85,7 @@ if command -v clang >/dev/null 2>&1; then
         ../AppleDart/AppleSartCore.c ../AppleDart/AppleSartRuntimeCore.c \
         ../AppleRtkit/AppleAscCore.c ../AppleRtkit/AppleRtkitCore.c \
         ../AppleRtkit/AppleRtkitRuntimeCore.c \
-        tests/AppleAnsEndToEndTests.c -- \
+        AppleNvmeSleepCore.c tests/AppleAnsEndToEndTests.c -- \
         -fsanitize=address,undefined
     build_and_run clang nvme-start-telemetry-sanitize \
         tests/AppleNvmeStartTelemetryTests.c -- \

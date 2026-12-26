@@ -312,6 +312,38 @@ static void test_secure_bar_hardware_contract(void)
               !ntasi_ans_hw_secure_bar.prp_null_check_ctrl_present &&
               !ntasi_ans_hw_secure_bar.max_pend_cmds_ctrl_present,
           "secure-BAR hardware never touches deleted ANS2 controls");
+    check(ntasi_ans_hw_secure_bar.tcb_opcode_zero &&
+              !ntasi_ans_hw_t8103.tcb_opcode_zero &&
+              !ntasi_ans_hw_t603x.tcb_opcode_zero &&
+              !ntasi_ans_hw_t8152.tcb_opcode_zero,
+          "only the split secure BAR zeroes the TCB opcode");
+    check(ntasi_ans_queue_depth_limit(&ntasi_ans_hw_secure_bar, 0, 64) == 1 &&
+              ntasi_ans_queue_depth_limit(&ntasi_ans_hw_secure_bar, 8, 64) == 8 &&
+              ntasi_ans_queue_depth_limit(&ntasi_ans_hw_secure_bar, 64, 64) == 61,
+          "split secure BAR defaults to one command; a request raises it");
+    check(ntasi_ans_queue_depth_limit(&ntasi_ans_hw_t8015, 0, 64) == 16 &&
+              ntasi_ans_queue_depth_limit(&ntasi_ans_hw_t8103, 0, 64) == 61 &&
+              ntasi_ans_queue_depth_limit(&ntasi_ans_hw_t603x, 0, 64) == 61 &&
+              ntasi_ans_queue_depth_limit(&ntasi_ans_hw_t8152, 0, 64) == 61,
+          "other contracts use every tag they have by default");
+    check(ntasi_ans_async_tags(&ntasi_ans_hw_secure_bar, 64, 1) == 0x4 &&
+              ntasi_ans_async_tags(&ntasi_ans_hw_t8103, 64, 3) == 0x1c,
+          "T1: NVMMU I/O starts above the admin queue's tags");
+    check(ntasi_ans_async_tags(&ntasi_ans_hw_t8103, 64, 61) ==
+                  UINT64_C(0x7ffffffffffffffc) &&
+              ntasi_ans_async_tags(&ntasi_ans_hw_t8103, 64, 64) ==
+                  UINT64_C(0x7ffffffffffffffc) &&
+              ntasi_ans_async_tags(&ntasi_ans_hw_t8103, 4, 64) == 0x4 &&
+              ntasi_ans_async_tags(&ntasi_ans_hw_t8103, 3, 64) == 0,
+          "T2: one slot of an NVMMU queue stays free");
+    check(ntasi_ans_async_tags(&ntasi_ans_hw_t8015, 16, 16) == 0xffff &&
+              ntasi_ans_async_tags(&ntasi_ans_hw_t8015, 16, 2) == 0x3,
+          "T4: a conventional queue keeps every tag");
+    check(ntasi_ans_queue_depth_limit(&ntasi_ans_hw_t8015, 64, 64) == 16 &&
+              ntasi_ans_queue_depth_limit(&ntasi_ans_hw_t8103, 64, 32) == 32 &&
+              ntasi_ans_queue_depth_limit(&ntasi_ans_hw_t8103, 4, 64) == 4 &&
+              ntasi_ans_queue_depth_limit(&ntasi_ans_hw_t8103, 0, 0) == 1,
+          "depth stays within the hardware, the caller's cap and one");
     check(ntasi_ans_hw_secure_bar.secure_io_queue_registers,
           "secure-BAR hardware programs the queue-admission window");
     check(NTASI_ANS_REG_SECURE_IOQA == NTASI_ANS_REG_MAX_PEND_CMDS,
