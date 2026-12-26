@@ -283,6 +283,14 @@ static BOOLEAN T8152PmgrG0SetPower(PNTASI_AOP_T8152_STATE State, ULONG PageOffse
 static BOOLEAN T8152GpioAllowed(PNTASI_AOP_T8152_STATE State, ULONG Res, ULONG Pin,
                                 BOOLEAN Write)
 {
+    if (State->Prof.IsT6050) {
+        if (Res == NTASI_T8142_RES_NUB_GPIO)
+            return ntasi_t6050_jack_reset_gpio_can_write(Pin) ? TRUE : FALSE;
+        if (Res != NTASI_T8152_RES_PINCTRL_AP)
+            return FALSE;
+        return (Write ? ntasi_t6050_ap_gpio_can_write(Pin)
+                      : ntasi_t6050_ap_gpio_can_read(Pin)) ? TRUE : FALSE;
+    }
     if (State->Prof.Board == NtasiAopBoardJ813) {
         if (Res == NTASI_T8142_RES_NUB_GPIO)
             return ntasi_t8142_nub_gpio_can_write(Pin) ? TRUE : FALSE;
@@ -661,27 +669,34 @@ static NTSTATUS T8152I2cWriteRead(PVOID Base, UCHAR Addr7, const UCHAR *TxBuf,
     return STATUS_SUCCESS;
 }
 
-/* 8-bit register helpers for SN012776 on I2C3 */
+/* 8-bit register helpers for SN012776 (I2C3 on J804/J813; I2C1/I2C3 split on J714s) */
+static PVOID T8152AmpI2cBase(PNTASI_AOP_T8152_STATE State, UCHAR Addr7)
+{
+    if (State->Prof.AmpsSplitI2c1I2c3 && ntasi_t6050_amp_uses_i2c1(Addr7))
+        return State->Mapped[NTASI_T8152_RES_I2C1];
+    return State->Mapped[NTASI_T8152_RES_I2C3];
+}
+
 static NTSTATUS T8152AmpWriteReg(PNTASI_AOP_T8152_STATE State, UCHAR Addr7,
                                  UCHAR Reg, UCHAR Val)
 {
     UCHAR buf[2] = { Reg, Val };
-    return T8152I2cWriteBytes(State->Mapped[NTASI_T8152_RES_I2C3], Addr7,
+    return T8152I2cWriteBytes(T8152AmpI2cBase(State, Addr7), Addr7,
                               buf, sizeof(buf), TRUE);
 }
 
 static NTSTATUS T8152AmpReadReg(PNTASI_AOP_T8152_STATE State, UCHAR Addr7,
                                 UCHAR Reg, PUCHAR OutVal)
 {
-    return T8152I2cWriteRead(State->Mapped[NTASI_T8152_RES_I2C3], Addr7,
+    return T8152I2cWriteRead(T8152AmpI2cBase(State, Addr7), Addr7,
                              &Reg, 1u, OutVal, 1u);
 }
 
-/* 16-bit big-endian register helpers for CS42L84 on I2C1 */
+/* 16-bit big-endian register helpers for CS42L84 (I2C1 on J804/J813, I2C2 on J714s) */
 static NTSTATUS T8152JackWriteReg(PNTASI_AOP_T8152_STATE State, USHORT Reg, UCHAR Val)
 {
     UCHAR buf[3] = { (UCHAR)(Reg >> 8), (UCHAR)(Reg & 0xFFu), Val };
-    return T8152I2cWriteBytes(State->Mapped[NTASI_T8152_RES_I2C1],
+    return T8152I2cWriteBytes(State->Mapped[State->Prof.ResJackI2c],
                               NTASI_CS42L84_I2C_ADDRESS, buf, sizeof(buf), TRUE);
 }
 
@@ -689,7 +704,7 @@ static NTSTATUS T8152JackReadRegs(PNTASI_AOP_T8152_STATE State, USHORT Reg,
                                   PUCHAR OutBuf, ULONG Len)
 {
     UCHAR addr[2] = { (UCHAR)(Reg >> 8), (UCHAR)(Reg & 0xFFu) };
-    return T8152I2cWriteRead(State->Mapped[NTASI_T8152_RES_I2C1],
+    return T8152I2cWriteRead(State->Mapped[State->Prof.ResJackI2c],
                              NTASI_CS42L84_I2C_ADDRESS, addr, 2u, OutBuf, Len);
 }
 
@@ -2317,8 +2332,9 @@ static NTSTATUS T8152JackInit(PNTASI_AOP_T8152_STATE State)
     size_t count = 0u;
     NTSTATUS status;
 
-    if (!T8152PmgrG0SetPower(State, State->Prof.PmgrPsI2c1, TRUE, 10u, 2u)) {
-        T8152_LOG(DPFLTR_ERROR_LEVEL, "PMGR ps_i2c1 failed to power up");
+    if (!T8152PmgrG0SetPower(State, State->Prof.PmgrPsJackI2c, TRUE, 10u, 2u)) {
+        T8152_LOG(DPFLTR_ERROR_LEVEL, "PMGR jack I2C (0x%x) failed to power up",
+                  State->Prof.PmgrPsJackI2c);
         return STATUS_DEVICE_NOT_READY;
     }
     T8152I2cAfterPower(State, 0u);
@@ -2556,6 +2572,8 @@ static VOID T8152ReadAdtIdentity(PNTASI_AOP_T8152_STATE State)
             RtlCopyMemory(State->AdtBoard, "j815\0\0\0\0", NTASI_SGV2_BOARD_MAX);
         else if (State->HandoffValid && State->Handoff.ext_board_id == J704_AUDIO_BOARD_ID)
             RtlCopyMemory(State->AdtBoard, "j704\0\0\0\0", NTASI_SGV2_BOARD_MAX);
+        else if (State->HandoffValid && State->Handoff.ext_board_id == J714S_AUDIO_BOARD_ID)
+            RtlCopyMemory(State->AdtBoard, "j714s\0\0\0", NTASI_SGV2_BOARD_MAX);
         else
             RtlCopyMemory(State->AdtBoard, "j813\0\0\0\0", NTASI_SGV2_BOARD_MAX);
         State->AdtBoardValid = TRUE;
@@ -2677,6 +2695,11 @@ static NTSTATUS T8152AmpsInit(PNTASI_AOP_T8152_STATE State)
     bopValid = ((State->Handoff.flags & J804_AUDIO_FLAG_BOP_VALID) != 0u);
     bopPtr = bopValid ? State->Handoff.bop_config : ntasi_tas2764_bop_presets;
 
+    if (State->Prof.AmpsSplitI2c1I2c3 &&
+        !T8152PmgrG0SetPower(State, State->Prof.PmgrPsI2c1, TRUE, 10u, 2u)) {
+        T8152_LOG(DPFLTR_ERROR_LEVEL, "PMGR ps_i2c1 (left amps) failed to power up");
+        return STATUS_DEVICE_NOT_READY;
+    }
     if (!T8152PmgrG0SetPower(State, State->Prof.PmgrPsI2c3, TRUE, 10u, 2u)) {
         T8152_LOG(DPFLTR_ERROR_LEVEL, "PMGR ps_i2c3 failed to power up");
         return STATUS_DEVICE_NOT_READY;
@@ -4474,22 +4497,31 @@ BOOLEAN AppleAopT8152DetectResources(WDFCMRESLIST ResourcesTranslated)
         return TRUE;
     if (first == NTASI_T8142_ASC_PHYS_BASE && memCount >= NTASI_T8142_RES_COUNT)
         return TRUE;
+    /* T6050/J714s: 14-window evolved ADMAC + 3-bus I2C audio at 0x290600000ULL. */
+    if (first == NTASI_T6050_ASC_PHYS_BASE && memCount >= NTASI_T6050_RES_COUNT)
+        return TRUE;
     return FALSE;
 }
 
-static VOID T8152SelectBoard(PNTASI_AOP_T8152_STATE State, NTASI_AOP_BOARD Board)
+static VOID T8152SelectBoard(PNTASI_AOP_T8152_STATE State, NTASI_AOP_BOARD Board,
+                             BOOLEAN IsT6050)
 {
     PNTASI_T8152_BOARD_PROFILE p = &State->Prof;
 
     RtlZeroMemory(p, sizeof(*p));
     p->Board = Board;
+    p->IsT6050 = IsT6050;
     if (Board == NtasiAopBoardJ813) {
-        p->ResCount = NTASI_T8142_RES_COUNT;
-        p->GpioAmpSdz = NTASI_T8142_GPIO_AMP_SDZ;
-        p->GpioJackReset = NTASI_T8142_NUB_GPIO_JACK_RESET;
+        p->ResCount = IsT6050 ? NTASI_T6050_RES_COUNT : NTASI_T8142_RES_COUNT;
+        p->GpioAmpSdz = IsT6050 ? NTASI_T6050_GPIO_AMP_SDZ : NTASI_T8142_GPIO_AMP_SDZ;
+        p->GpioJackReset = IsT6050 ? NTASI_T6050_GPIO_JACK_RESET
+                                   : NTASI_T8142_NUB_GPIO_JACK_RESET;
         p->JackResetOnNub = TRUE;
-        p->PmgrPsI2c1 = NTASI_T8142_PMGR_G0_PS_I2C1;
-        p->PmgrPsI2c3 = NTASI_T8142_PMGR_G0_PS_I2C3;
+        p->PmgrPsI2c1 = IsT6050 ? NTASI_T6050_PMGR_G0_PS_I2C1 : NTASI_T8142_PMGR_G0_PS_I2C1;
+        p->PmgrPsJackI2c = IsT6050 ? NTASI_T6050_PMGR_G0_PS_I2C2 : NTASI_T8142_PMGR_G0_PS_I2C1;
+        p->PmgrPsI2c3 = IsT6050 ? NTASI_T6050_PMGR_G0_PS_I2C3 : NTASI_T8142_PMGR_G0_PS_I2C3;
+        p->ResJackI2c = IsT6050 ? NTASI_T6050_RES_I2C2 : NTASI_T8152_RES_I2C1;
+        p->AmpsSplitI2c1I2c3 = IsT6050;
         p->PmgrBaseNsA = NTASI_T8142_PMGR_AOP_BASE_NS_A;
         p->LeapLeaves[0] = NTASI_T8142_PMGR_AOP_LEAP_S_A;
         p->LeapLeaves[1] = NTASI_T8142_PMGR_AOP_LEAP_RX0;
@@ -4503,11 +4535,13 @@ static VOID T8152SelectBoard(PNTASI_AOP_T8152_STATE State, NTASI_AOP_BOARD Board
         p->ChCout = NTASI_T8142_CH_COUT_TX;
         p->ChCin = NTASI_T8142_CH_CIN_RX;
         p->ChHpai = NTASI_T8142_CH_HPAI_RX;
-        p->Amps = ntasi_t8142_j813_amps;
-        p->AmpCount = NTASI_T8142_AMP_COUNT;
-        p->SpkrFrameBytes = NTASI_T8142_SPKR_FRAME_BYTES;
-        p->SpkrSlots = NTASI_T8142_SPKR_SLOTS;
-        p->SenseFrameBytes = NTASI_T8142_SENSE_FRAME_BYTES;
+        p->Amps = IsT6050 ? ntasi_t8142_j704_amps : ntasi_t8142_j813_amps;
+        p->AmpCount = IsT6050 ? NTASI_T8142_J815_AMP_COUNT : NTASI_T8142_AMP_COUNT;
+        p->SpkrFrameBytes = IsT6050 ? NTASI_T8142_J815_SPKR_FRAME_BYTES
+                                    : NTASI_T8142_SPKR_FRAME_BYTES;
+        p->SpkrSlots = IsT6050 ? NTASI_T8142_J815_SPKR_SLOTS : NTASI_T8142_SPKR_SLOTS;
+        p->SenseFrameBytes = IsT6050 ? NTASI_T8142_J815_SENSE_FRAME_BYTES
+                                     : NTASI_T8142_SENSE_FRAME_BYTES;
         p->SenseFeedsSupervisor = FALSE;
         p->SleepInS2idle = TRUE; /* aop.rs HW_CFG_T8142.sleep_in_s2idle */
     } else {
@@ -4516,7 +4550,10 @@ static VOID T8152SelectBoard(PNTASI_AOP_T8152_STATE State, NTASI_AOP_BOARD Board
         p->GpioJackReset = NTASI_T8152_GPIO_JACK_RESET;
         p->JackResetOnNub = FALSE;
         p->PmgrPsI2c1 = NTASI_T8152_PMGR_G0_PS_I2C1;
+        p->PmgrPsJackI2c = NTASI_T8152_PMGR_G0_PS_I2C1;
         p->PmgrPsI2c3 = NTASI_T8152_PMGR_G0_PS_I2C3;
+        p->ResJackI2c = NTASI_T8152_RES_I2C1;
+        p->AmpsSplitI2c1I2c3 = FALSE;
         p->PmgrBaseNsA = NTASI_T8152_PMGR_G1_AUDIO_BASE_NS_A;
         p->LeapLeaves[0] = NTASI_T8152_PMGR_G1_AUDIO_LEAP_S_A;
         p->LeapLeaves[1] = NTASI_T8152_PMGR_G1_AUDIO_LEAP_RX2;
@@ -4696,7 +4733,8 @@ static NTSTATUS T8152PrepareFirmwareMemory(PNTASI_AOP_T8152_STATE st)
     st->HandoffValid = TRUE;
     if (st->Prof.Board == NtasiAopBoardJ813 &&
         st->Handoff.ext_amp_count == NTASI_T8142_J815_AMP_COUNT) {
-        st->Prof.Amps = (st->Handoff.ext_board_id == J704_AUDIO_BOARD_ID)
+        st->Prof.Amps = (st->Handoff.ext_board_id == J704_AUDIO_BOARD_ID ||
+                         st->Handoff.ext_board_id == J714S_AUDIO_BOARD_ID)
                             ? ntasi_t8142_j704_amps
                             : ntasi_t8142_j815_amps;
         st->Prof.AmpCount = NTASI_T8142_J815_AMP_COUNT;
@@ -4992,9 +5030,11 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
         ULONGLONG first = 0ULL;
         ULONG memCount = T8152CountMemoryWindows(ResourcesTranslated, &first);
         uint32_t chipId = T8152DetectAdtChipId();
+        BOOLEAN isT6050 = (chipId == 0x6050u || chipId == 0x6051u ||
+                           first == NTASI_T6050_ASC_PHYS_BASE) ? TRUE : FALSE;
         NTASI_AOP_BOARD board;
 
-        if (chipId == 0x8142u) {
+        if (chipId == 0x8142u || isT6050) {
             board = NtasiAopBoardJ813;
         } else if (chipId == 0x8152u) {
             board = NtasiAopBoardJ804;
@@ -5002,7 +5042,7 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
             board = (memCount >= NTASI_T8142_RES_COUNT || first == NTASI_T8142_ASC_PHYS_BASE)
                         ? NtasiAopBoardJ813 : NtasiAopBoardJ804;
         }
-        T8152SelectBoard(st, board);
+        T8152SelectBoard(st, board, isT6050);
     }
     ntasi_t8152_arbiter_init(&st->BaseNsArbiter);
 
@@ -5067,8 +5107,18 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
             goto fail;
         }
         start.QuadPart = (LONGLONG)startVal;
-        st->Mapped[memIdx] = MmMapIoSpaceEx(start, (SIZE_T)len,
-                                            PAGE_NOCACHE | PAGE_READWRITE);
+        /* Map DRAM handoff (RO) and 16 MiB DMA arena (RW) as Normal-NC
+         * (PAGE_WRITECOMBINE) so unaligned RtlCopyMemory/memcpy never raises
+         * an ARM64 Device-memory alignment fault while staying uncached for
+         * dart-aop DMA coherency. Hardware MMIO windows stay PAGE_NOCACHE. */
+        {
+            ULONG mapProtect = PAGE_NOCACHE | PAGE_READWRITE;
+            if (memIdx == NTASI_T8152_RES_HANDOFF)
+                mapProtect = PAGE_READONLY | PAGE_WRITECOMBINE;
+            else if (memIdx == NTASI_T8152_RES_ARENA)
+                mapProtect = PAGE_READWRITE | PAGE_WRITECOMBINE;
+            st->Mapped[memIdx] = MmMapIoSpaceEx(start, (SIZE_T)len, mapProtect);
+        }
         if (st->Mapped[memIdx] == NULL) {
             status = STATUS_INSUFFICIENT_RESOURCES;
             goto fail;
@@ -5156,6 +5206,9 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
         if (st->Prof.Board == NtasiAopBoardJ804) {
             (VOID)T8152GpioRead(st, NTASI_T8152_GPIO_SPKR_ID0, &id0);
             (VOID)T8152GpioRead(st, NTASI_T8152_GPIO_SPKR_ID1, &id1);
+        } else if (st->Prof.IsT6050) {
+            (VOID)T8152GpioRead(st, NTASI_T6050_GPIO_SPKR_ID0, &id0);
+            (VOID)T8152GpioRead(st, NTASI_T6050_GPIO_SPKR_ID1, &id1);
         }
         T8152_LOG(DPFLTR_INFO_LEVEL,
                   "T8152 audio bring-up COMPLETE (flags=0x%x spkrId=%u gpioId=%u/%u hpai=%u jack=%u spkr=%u)",

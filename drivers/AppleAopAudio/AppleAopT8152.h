@@ -64,8 +64,8 @@ typedef enum _NTASI_T8152_STREAM_KIND {
     NtasiT8152StreamCount = 4,
 } NTASI_T8152_STREAM_KIND;
 
-/* Largest _CRS any board publishes (J813: J804's 12 + the NUB GPIO window). */
-#define NTASI_T8152_RES_MAX              NTASI_T8142_RES_COUNT
+/* Largest _CRS any board publishes (J714s/T6050: 14 windows including I2C2). */
+#define NTASI_T8152_RES_MAX              NTASI_T6050_RES_COUNT
 
 typedef enum _NTASI_AOP_BOARD {
     NtasiAopBoardJ804 = 0, /* T8152, ACPI\NTAS0081 */
@@ -91,14 +91,18 @@ typedef struct _NTASI_T8152_MBOX {
 /* Everything that differs between the boards and is not a pure computation. */
 typedef struct _NTASI_T8152_BOARD_PROFILE {
     NTASI_AOP_BOARD Board;
+    BOOLEAN IsT6050;            /* J714s/T6050: 3-bus I2C + gpio0 audio pins */
     ULONG   ResCount;
     /* GPIO (pin numbers on pinctrl_ap unless noted) */
     ULONG   GpioAmpSdz;
     ULONG   GpioJackReset;
-    BOOLEAN JackResetOnNub;     /* J813: NUB GPIO window (_CRS 12) */
+    BOOLEAN JackResetOnNub;     /* J813/J714s: reset lives in _CRS window 12 */
     /* PMGR */
     ULONG   PmgrPsI2c1;         /* main PMGR page offsets */
+    ULONG   PmgrPsJackI2c;      /* CS42L84 I2C PMGR offset (I2C1 J804/J813, I2C2 J714s) */
     ULONG   PmgrPsI2c3;
+    ULONG   ResJackI2c;         /* _CRS window for CS42L84 (I2C1 J804/J813, I2C2 J714s) */
+    BOOLEAN AmpsSplitI2c1I2c3;  /* J714s: left amps on I2C1, right amps on I2C3 */
     ULONG   PmgrBaseNsA;        /* AOP PMGR page (_CRS 5), read-only */
     ULONG   LeapLeaves[3];      /* raised in order after hpai pw0 */
     ULONG   LeapLeafCount;
