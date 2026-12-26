@@ -420,40 +420,27 @@ NTSTATUS AgxwDestroyDevice(HANDLE hDevice)
             return status;
         }
 
-        /* Drop the process edge while DeviceLock excludes DestroyProcess.
-         * If the hardware-first VM destroy asks for a retry, restore that
-         * reference before exposing the failure. This avoids the previous
-         * irreversible VM-destroy -> mapper-unconfigure ordering and keeps
-         * every remaining failure retryable. */
-        if (!AgxwProcessDeviceDereferenceLocked(
-                adapter, device->KmdProcess)) {
-            AgxwDeviceUnlock(adapter);
-            AgxwTraceDestroyDeviceResult(
-                adapter, 5u, AGXW_VM_ERR_STATE, STATUS_SUCCESS,
-                STATUS_INVALID_DEVICE_STATE);
-            return STATUS_INVALID_DEVICE_STATE;
-        }
+        /* Retain the KMD process edge across agxw_vm_destroy so that if
+         * AgxwG17rWaitIdleLocked releases DeviceLock while waiting for in-flight
+         * GPU work to retire (G3.2a), DxgkDdiDestroyProcess cannot free
+         * device->KmdProcess underneath this device teardown. Only drop the
+         * process reference after agxw_vm_destroy succeeds under DeviceLock. */
+        AGXW_UNUSED(restored_system_process_owner);
         result = agxw_vm_destroy(&adapter->VmTable, &adapter->VmBackend,
                                  device->VmId, &backend_status);
-        if (result != AGXW_VM_OK) {
-            if (!AgxwProcessDeviceReferenceLocked(
-                    adapter, device->KmdProcess, device->Pasid,
-                    &restored_system_process_owner) ||
-                restored_system_process_owner !=
-                    device->SystemProcessOwner) {
-                (VOID)InterlockedExchange(&adapter->PagingPoisoned, 1);
-                result = AGXW_VM_ERR_STATE;
-                backend_status = STATUS_INVALID_DEVICE_STATE;
-                AgxwDeviceUnlock(adapter);
-                AgxwTraceDestroyDeviceResult(
-                    adapter, 7u, result, backend_status,
-                    STATUS_INVALID_DEVICE_STATE);
-                return STATUS_INVALID_DEVICE_STATE;
-            }
-        } else {
+        if (result == AGXW_VM_OK) {
             adapter->UserDevices[device->VmId] = NULL;
             AgxwSubmitResolutionInvalidateLocked(adapter);
             AgxwDetachSourceAliasesOnResetLocked(adapter, FALSE, device->VmId);
+            if (!AgxwProcessDeviceDereferenceLocked(
+                    adapter, device->KmdProcess)) {
+                (VOID)InterlockedExchange(&adapter->PagingPoisoned, 1);
+                AgxwDeviceUnlock(adapter);
+                AgxwTraceDestroyDeviceResult(
+                    adapter, 5u, AGXW_VM_ERR_STATE, STATUS_SUCCESS,
+                    STATUS_INVALID_DEVICE_STATE);
+                return STATUS_INVALID_DEVICE_STATE;
+            }
         }
     }
     AgxwDeviceUnlock(adapter);

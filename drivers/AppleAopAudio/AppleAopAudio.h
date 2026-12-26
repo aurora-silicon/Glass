@@ -114,8 +114,10 @@
 #define NTASI_AOP_CALL_POLL_LIMIT      200000u /* 200 ms per EPIC call */
 #define NTASI_AOP_POLL_STALL_US        1u
 
-/* Capture ring poll cadence.  A 10 ms period at 48 kHz wants ~2 ms ticks. */
-#define NTASI_AOP_CAPTURE_POLL_MS 2u
+/* Capture ring poll cadence (when polling/fallback) and low-rate watchdog
+ * cadence (once hardware ADMAC IRQ delivery is confirmed). */
+#define NTASI_AOP_CAPTURE_POLL_MS     2u
+#define NTASI_AOP_CAPTURE_WATCHDOG_MS 10u
 
 /* The AFK endpoint window the AOP publishes (aop.rs AFK_ENDPOINT_START/COUNT). */
 #define NTASI_AOP_AFK_EP_FIRST NTASI_AOP_AFK_ENDPOINT_START
@@ -197,9 +199,16 @@ typedef struct _NTASI_AOP_ADAPTER {
     ULONGLONG PacketsCompleted;
     ULONG     LastPeriodIndex;
 
-    WDFTIMER    CaptureTimer;
-    WDFSPINLOCK HwLock;
-    WDFWAITLOCK TransportLock;
+    WDFTIMER     CaptureTimer;
+    WDFINTERRUPT AdmacInterrupt;
+    BOOLEAN      AdmacIrqConnected;
+    volatile LONG AdmacIrqEnabled;
+    volatile LONG AdmacIrqCount;
+    LONG         LastTimerIrqCount;
+    ULONGLONG    LastTimerPackets;
+    BOOLEAN      CaptureTimerWatchdogMode;
+    WDFSPINLOCK  HwLock;
+    WDFWAITLOCK  TransportLock;
 
     /* ACX */
     ACXCIRCUIT Circuit;
@@ -236,6 +245,7 @@ NTSTATUS AppleAopCaptureStart(PNTASI_AOP_ADAPTER Adapter);
 VOID     AppleAopCaptureStop(PNTASI_AOP_ADAPTER Adapter);
 VOID     AppleAopCaptureRelease(PNTASI_AOP_ADAPTER Adapter);
 VOID     AppleAopCapturePoll(PNTASI_AOP_ADAPTER Adapter);
+VOID     AppleAopServiceCapture(PNTASI_AOP_ADAPTER Adapter, BOOLEAN FromTimer);
 NTSTATUS AppleAopCapturePosition(PNTASI_AOP_ADAPTER Adapter, PULONG Position);
 
 VOID     AppleAopRefreshVolatile(PNTASI_AOP_ADAPTER Adapter);

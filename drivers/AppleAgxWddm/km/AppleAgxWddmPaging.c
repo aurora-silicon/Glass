@@ -2431,11 +2431,51 @@ static NTSTATUS AgxwUpdatePageTable(
         }
     }
     PVOID deferred_shadows = NULL;
+    uint32_t cont_promoted = 0u;
     {
         const BOOLEAN track_leaf_shadows =
             (Update->PageTableLevel == 0u &&
              Adapter->AllocationShadowLookupCount != 0u) ? TRUE : FALSE;
         BOOLEAN alloc_is_direct_wb = FALSE;
+
+        /* G3.4b BBM-safe 2 MiB PTE_CONT split: before modifying any subrange of
+         * a leaf table, strip AGXW_UAT_PTE_CONT across every touched 128-entry
+         * block and issue a targeted TLB invalidation so hardware never observes
+         * a half-contiguous 2 MiB block. */
+        if (Update->PageTableLevel == 0u && output_count != 0u) {
+            uint32_t cont_splits = agxw_uat_leaf_split_cont_2m(
+                (uint64_t *)table_shadow->HardwareCpuAddress,
+                (uint64_t *)Update->PageTableAddress.CpuVirtual,
+                destination_index, output_count);
+
+            if (cont_splits != 0u) {
+                if (AgxwNeedsUatTableClean(Adapter))
+                    AgxwCleanDcachePoc(table_shadow->HardwareCpuAddress,
+                                       (SIZE_T)AGXW_PAGE_SIZE);
+                KeMemoryBarrier();
+                if (AgxwUsesAgx3Backend(Adapter)) {
+                    if (!AgxwPagingGpuDeadLocked(Adapter)) {
+                        uint32_t active_ctx = 0u;
+                        if (Update->hProcess != NULL &&
+                            AgxwG17RenderProcessPublishedLocked(
+                                Adapter, Update->hProcess, &active_ctx)) {
+                            if (active_ctx != 0u)
+                                AgxwG17RenderFlushAsidLocked(Adapter, active_ctx);
+                            else
+                                AgxwG17RenderNoteFlushTlb(Adapter);
+                        } else if (Update->hProcess == NULL) {
+                            AgxwG17RenderNoteFlushTlb(Adapter);
+                        }
+                    }
+                } else {
+                    AgxwFlushPublishedUserUatProcessLocked(
+                        Adapter, Update->hProcess);
+                }
+                changed_valid += cont_splits;
+                (VOID)InterlockedAdd64(
+                    &Adapter->PagingContig2mSplits, (LONG64)cont_splits);
+            }
+        }
 
         if (Update->PageTableLevel == 0u && Update->hAllocation != NULL &&
             !single_page) {
@@ -2520,10 +2560,32 @@ static NTSTATUS AgxwUpdatePageTable(
                 table_shadow->LeafFrameBloom |=
                     AgxwFrameBloomBit(AgxwUatEntryFrame(new_hw));
         }
+        /* G3.4b: promote aligned 128-entry (2 MiB) physically contiguous leaf
+         * runs with uniform attributes to ARM64 PTE_CONT (bit 52), skipping
+         * any block overlapping the driver-object VA span. */
+        if (Update->PageTableLevel == 0u && !initial_table_leaf &&
+            !single_page && output_count != 0u) {
+            uint32_t abs_skip_first =
+                g17_skip_count != 0u ? (destination_index + g17_skip_first) : 0u;
+            cont_promoted = agxw_uat_leaf_promote_cont_2m(
+                (uint64_t *)table_shadow->HardwareCpuAddress,
+                (uint64_t *)Update->PageTableAddress.CpuVirtual,
+                destination_index, output_count,
+                abs_skip_first, g17_skip_count);
+            if (cont_promoted != 0u) {
+                (VOID)InterlockedAdd64(
+                    &Adapter->PagingContig2mPromotions, (LONG64)cont_promoted);
+            }
+        }
     }
-    if (output_count != 0u && AgxwNeedsUatTableClean(Adapter))
-        AgxwCleanDcachePoc((const VOID *)hardware_destination,
-                           (SIZE_T)output_count * sizeof(uint64_t));
+    if (output_count != 0u && AgxwNeedsUatTableClean(Adapter)) {
+        if (cont_promoted != 0u)
+            AgxwCleanDcachePoc(table_shadow->HardwareCpuAddress,
+                               (SIZE_T)AGXW_PAGE_SIZE);
+        else
+            AgxwCleanDcachePoc((const VOID *)hardware_destination,
+                               (SIZE_T)output_count * sizeof(uint64_t));
+    }
     KeMemoryBarrier();
     if (base_known)
         AgxwG17TraceLeafEdit(Adapter, table_shadow,
@@ -4114,7 +4176,9 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                 Adapter->PagingStagingDirectWbMarks);
         }
         for (index = 0u; index < (ULONG)count; index++)
-            staged[index] = (uint64_t)((volatile LONG64 *)source->HardwareCpuAddress)[first_source + index];
+            staged[index] =
+                ((uint64_t)((volatile LONG64 *)source->HardwareCpuAddress)[first_source + index]) &
+                ~(source->TableLevel == 0u ? AGXW_UAT_PTE_CONT : 0u);
         invalidated = AgxwTwinEntriesResolveLocked(
             Adapter, (volatile LONG64 *)staged, (ULONG)count, source->TableLevel,
             destination->OwnerProcess, FALSE, NULL);
@@ -4131,6 +4195,41 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                 (source->TableLevel == 0u &&
                  Adapter->AllocationShadowLookupCount != 0u) ? TRUE : FALSE;
             PVOID copy_deferred_shadows = NULL;
+            uint32_t copy_promoted = 0u;
+
+            if (source->TableLevel == 0u && count != 0u) {
+                uint32_t copy_splits = agxw_uat_leaf_split_cont_2m(
+                    (uint64_t *)destination->HardwareCpuAddress, NULL,
+                    (uint32_t)first_destination, (uint32_t)count);
+
+                if (copy_splits != 0u) {
+                    if (AgxwNeedsUatTableClean(Adapter))
+                        AgxwCleanDcachePoc(destination->HardwareCpuAddress,
+                                           (SIZE_T)AGXW_PAGE_SIZE);
+                    KeMemoryBarrier();
+                    if (AgxwUsesAgx3Backend(Adapter)) {
+                        if (!AgxwPagingGpuDeadLocked(Adapter)) {
+                            uint32_t active_ctx = 0u;
+                            if (destination->OwnerProcess != NULL &&
+                                AgxwG17RenderProcessPublishedLocked(
+                                    Adapter, destination->OwnerProcess, &active_ctx)) {
+                                if (active_ctx != 0u)
+                                    AgxwG17RenderFlushAsidLocked(Adapter, active_ctx);
+                                else
+                                    AgxwG17RenderNoteFlushTlb(Adapter);
+                            } else if (destination->OwnerProcess == NULL) {
+                                AgxwG17RenderNoteFlushTlb(Adapter);
+                            }
+                        }
+                    } else {
+                        AgxwFlushPublishedUserUatProcessLocked(
+                            Adapter, destination->OwnerProcess);
+                    }
+                    changed_valid += copy_splits;
+                    (VOID)InterlockedAdd64(
+                        &Adapter->PagingContig2mSplits, (LONG64)copy_splits);
+                }
+            }
 
             for (index = 0u; index < (ULONG)count; index++) {
                 uint64_t old_hw;
@@ -4185,10 +4284,27 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                 if (new_valid_entry)
                     destination->LeafFrameBloom |= AgxwFrameBloomBit(AgxwUatEntryFrame(new_hw));
             }
+            if (source->TableLevel == 0u && count != 0u) {
+                uint32_t abs_skip =
+                    skip_count != 0u ? ((uint32_t)first_destination + skip_first) : 0u;
+                copy_promoted = agxw_uat_leaf_promote_cont_2m(
+                    (uint64_t *)destination->HardwareCpuAddress, NULL,
+                    (uint32_t)first_destination, (uint32_t)count,
+                    abs_skip, skip_count);
+                if (copy_promoted != 0u) {
+                    (VOID)InterlockedAdd64(
+                        &Adapter->PagingContig2mPromotions, (LONG64)copy_promoted);
+                }
+            }
             destination->LeafInitialUnit = 0u;
-            if (count != 0u && AgxwNeedsUatTableClean(Adapter))
-                AgxwCleanDcachePoc((const VOID *)to,
-                                   (SIZE_T)count * sizeof(uint64_t));
+            if (count != 0u && AgxwNeedsUatTableClean(Adapter)) {
+                if (copy_promoted != 0u)
+                    AgxwCleanDcachePoc(destination->HardwareCpuAddress,
+                                       (SIZE_T)AGXW_PAGE_SIZE);
+                else
+                    AgxwCleanDcachePoc((const VOID *)to,
+                                       (SIZE_T)count * sizeof(uint64_t));
+            }
             KeMemoryBarrier();
             if (source->TableLevel == 0u)
                 AgxwG17TraceLeafEdit(Adapter, destination, first_va, (ULONG)count,
@@ -4922,6 +5038,10 @@ static BOOLEAN AgxwUpdatePageTableCanSkipWalkedWaitLocked(
             if (((uint64_t)hw[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
                 return FALSE;
         }
+        if (agxw_uat_leaf_has_cont_2m(
+                (const uint64_t *)shadow->HardwareCpuAddress,
+                destination_index, output_count))
+            return FALSE;
     }
     return TRUE;
 }

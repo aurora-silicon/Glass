@@ -31,7 +31,9 @@ def validate(inf: pathlib.Path, cdf: pathlib.Path, package: pathlib.Path) -> dic
         "ARM64 model": "%manufacturername%=models,ntarm64.10.0...26100",
         "xHCI hardware ID": "%devicedesc%=applexhciaffinity_install,acpi\\pnp0d15",
         "hardware AddReg": "addreg=applexhciaffinity_interruptpolicy",
-        "all-processor policy": "hkr,\"interruptmanagement\\affinitypolicy\",\"devicepolicy\",0x00010001,3",
+        "specified-processor policy": "hkr,\"interruptmanagement\\affinitypolicy\",\"devicepolicy\",0x00010001,4",
+        "normal interrupt priority": "hkr,\"interruptmanagement\\affinitypolicy\",\"devicepriority\",0x00010001,2",
+        "E-core assignment mask": "hkr,\"interruptmanagement\\affinitypolicy\",\"assignmentsetoverride\",0x00000001,03,00,00,00,00,00,00,00",
         "catalog": "catalogfile=applexhciaffinity.cat",
         "PnP lockdown": "pnplockdown=1",
     }
@@ -71,7 +73,9 @@ def validate(inf: pathlib.Path, cdf: pathlib.Path, package: pathlib.Path) -> dic
         "gate": "pass",
         "architecture": "ARM64",
         "hardware_ids": [r"ACPI\PNP0D15"],
-        "device_policy": 3,
+        "device_policy": 4,
+        "device_priority": 2,
+        "assignment_set_override": "03,00,00,00,00,00,00,00",
         "binary_payloads": binaries,
     }
 

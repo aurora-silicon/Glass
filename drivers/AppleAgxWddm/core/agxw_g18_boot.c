@@ -1457,6 +1457,78 @@ int agxw_g18_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
     return 0;
 }
 
+int agxw_g18_boot_set_pstate_cap(struct agxw_g17_boot *b, uint32_t cap_x100,
+                                 uint32_t power_cap_mw)
+{
+    struct agxw_g18_boot_state *s = agxw_g18_state(b);
+    uint8_t *rc;
+    uint32_t def_a, def_c, def_pwr;
+    uint32_t cap_a, cap_c, pwr_mw;
+
+    if (s == NULL || !b->running || b->faulted || b->powered_off)
+        return AGXW_G17_BOOT_ERR_STATE;
+    rc = (uint8_t *)s->objects[AGXW_G18_OBJ_REGION_C].cpu;
+    if (rc == NULL)
+        return AGXW_G17_BOOT_ERR_STATE;
+
+    def_a = b->default_pstate_cap_a;
+    def_c = b->default_pstate_cap_c;
+    def_pwr = b->default_max_power_mw;
+    if (def_a == 0u)
+    {
+        def_a = ld32(rc, 0x8cu);
+        def_c = ld32(rc, 0x9cu);
+        def_pwr = ld32(rc, 0x88u);
+        if (def_a == 0u)
+            def_a = 1300u;
+        if (def_c == 0u)
+            def_c = def_a;
+        b->default_pstate_cap_a = def_a;
+        b->default_pstate_cap_c = def_c;
+        b->default_max_power_mw = def_pwr;
+        if (b->current_pstate_cap == 0u)
+            b->current_pstate_cap = def_a;
+        if (b->current_max_power_mw == 0u)
+            b->current_max_power_mw = def_pwr;
+    }
+
+    if (cap_x100 == 0u || cap_x100 >= def_a)
+    {
+        cap_a = def_a;
+        cap_c = def_c;
+    }
+    else
+    {
+        cap_a = ((cap_x100 + 50u) / 100u) * 100u;
+        if (cap_a < 100u)
+            cap_a = 100u;
+        if (cap_a > def_a)
+            cap_a = def_a;
+        cap_c = cap_a < def_c ? cap_a : def_c;
+    }
+
+    if (def_pwr == 0u || power_cap_mw == 0u || power_cap_mw >= def_pwr)
+        pwr_mw = def_pwr;
+    else
+        pwr_mw = power_cap_mw < 3000u ? 3000u : power_cap_mw;
+
+    if (cap_a == b->current_pstate_cap && pwr_mw == b->current_max_power_mw)
+        return AGXW_G17_BOOT_OK;
+
+    st32(rc, 0x8cu, cap_a);
+    st32(rc, 0x90u, cap_a);
+    st32(rc, 0x9cu, cap_c);
+    if (def_pwr != 0u)
+        st32(rc, 0x88u, pwr_mw);
+    if (b->ops.clean_poc)
+        b->ops.clean_poc(b->ops.context, rc + 0x80u, 64u);
+    barrier(b);
+
+    b->current_pstate_cap = cap_a;
+    b->current_max_power_mw = pwr_mw;
+    return AGXW_G17_BOOT_OK;
+}
+
 int agxw_g18_boot_read_perf(const struct agxw_g17_boot *b, struct agxw_g17_perf_snapshot *out)
 {
     const struct agxw_g18_boot_state *s = agxw_g18_state_const(b);

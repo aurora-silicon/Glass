@@ -51,9 +51,18 @@ typedef struct _NTASI_AOP_ADAPTER NTASI_AOP_ADAPTER, *PNTASI_AOP_ADAPTER;
 
 #define NTASI_T6030_PAGE_SIZE            0x4000u
 #define NTASI_T6030_DMA_TIMER_MS         2u
-#define NTASI_T6030_HPAI_PERIOD_FRAMES   480u   /* 10 ms @ 48 kHz */
-#define NTASI_T6030_HPAI_PERIOD_BYTES    (NTASI_T6030_HPAI_PERIOD_FRAMES * 12u) /* 5760 B */
-#define NTASI_T6030_HPAI_PERIODS         4u     /* 23040 B -> 2 x 16 KiB DART pages */
+#define NTASI_T6030_DMA_WATCHDOG_MS      10u
+#define NTASI_T6030_HPAI_PERIOD_FRAMES   240u   /* 5 ms @ 48 kHz */
+#define NTASI_T6030_HPAI_PERIOD_BYTES    (NTASI_T6030_HPAI_PERIOD_FRAMES * 12u) /* 2880 B */
+#define NTASI_T6030_HPAI_PERIODS         4u     /* 11520 B -> fits inside 32 KiB HpaiRing */
+#define NTASI_T6030_HPAI_INFLIGHT        2u     /* 2 in-flight = 10 ms pipeline, 5 ms period */
+#define NTASI_T6030_MAX_PENDING_NOTIFIES 8u
+
+typedef struct _NTASI_T6030_PACKET_NOTIFY {
+    ACXSTREAM Stream;
+    ULONG     Packet;
+    ULONGLONG Qpc;
+} NTASI_T6030_PACKET_NOTIFY;
 
 #define NTASI_T6030_AFK_EP_FIRST         0x20u
 #define NTASI_T6030_AFK_EP_COUNT         0x11u  /* 0x20..0x30 */
@@ -188,6 +197,7 @@ typedef struct _NTASI_T6030_AFK_EP {
 } NTASI_T6030_AFK_EP;
 
 typedef struct _NTASI_T6030_ACX_HOOK {
+    PNTASI_AOP_T6030_STATE State;
     ACXSTREAM Stream;
     PUCHAR    PacketBuffer;
     ULONG     PacketCount;
@@ -290,6 +300,7 @@ typedef struct _NTASI_AOP_T6030_STATE {
     /* ADMAC-AOP-AUDIO ch 1 RX state (protected by DmaLock during Active) */
     BOOLEAN              HpaiDmaActive;
     ULONG                HpaiNextCompleteIdx;
+    ULONG                HpaiNextSubmitIdx;
     ULONG                HpaiDescId;
     ULONGLONG            HpaiPeriodsCompleted;
     ULONGLONG            DmaTimerTicks;
@@ -298,10 +309,19 @@ typedef struct _NTASI_AOP_T6030_STATE {
     ULONG                FirstRawWords[12];
     BOOLEAN              FirstRawValid;
 
-    /* Locks, timer & ACX capture circuit */
+    /* Locks, timer, optional ADMAC IRQ & ACX capture circuit */
     WDFSPINLOCK          DmaLock;
     WDFWAITLOCK          CtrlLock;
     WDFTIMER             DmaTimer;
+    WDFINTERRUPT         AdmacInterrupt;
+    BOOLEAN              AdmacIrqConnected;
+    volatile LONG        AdmacIrqEnabled;
+    volatile LONG        AdmacIrqCount;
+    LONG                 LastTimerIrqCount;
+    ULONGLONG            LastTimerPeriods;
+    BOOLEAN              DmaTimerWatchdogMode;
+    NTASI_T6030_PACKET_NOTIFY PendingNotifies[NTASI_T6030_MAX_PENDING_NOTIFIES];
+    ULONG                PendingNotifyCount;
     ACXCIRCUIT           CircuitHpai;
     PNTASI_T6030_ACX_HOOK StreamHook;
 
@@ -313,6 +333,7 @@ typedef struct _NTASI_AOP_T6030_STATE {
 
 BOOLEAN  AppleAopT6030DetectResources(WDFCMRESLIST ResourcesTranslated);
 NTSTATUS AppleAopT6030PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
+                                      WDFCMRESLIST ResourcesRaw,
                                       WDFCMRESLIST ResourcesTranslated);
 VOID     AppleAopT6030ReleaseHardware(PNTASI_AOP_ADAPTER Adapter);
 VOID     AppleAopT6030D0Entry(PNTASI_AOP_ADAPTER Adapter);

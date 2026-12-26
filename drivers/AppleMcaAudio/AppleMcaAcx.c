@@ -240,15 +240,24 @@ VOID AppleMcaAcxDeliverLocked(PNTASI_MCA_ADAPTER Adapter, const VOID *Frames,
 
         if (ctx->WriteOffset % ctx->PacketSize == 0u) {
             LARGE_INTEGER qpc = KeQueryPerformanceCounter(NULL);
+            ULONG completed = (ULONG)ctx->PacketsCompleted;
 
             ctx->LastPacketQpc = (ULONGLONG)qpc.QuadPart;
             ctx->PacketsCompleted++;
             if (ctx->WriteOffset >= ctx->PacketSize * ctx->PacketCount) {
                 ctx->WriteOffset = 0;
             }
-            (VOID)AcxRtStreamNotifyPacketComplete(ctx->Stream,
-                                                  ctx->PacketsCompleted - 1ull,
-                                                  ctx->LastPacketQpc);
+            if (Adapter->PendingNotifyCount < NTASI_MCA_MAX_PENDING_NOTIFIES) {
+                NTASI_MCA_PACKET_NOTIFY *pn =
+                    &Adapter->PendingNotifies[Adapter->PendingNotifyCount++];
+                WdfObjectReference(ctx->Stream);
+                pn->Stream = ctx->Stream;
+                pn->Packet = completed;
+                pn->Qpc = ctx->LastPacketQpc;
+            } else {
+                (VOID)AcxRtStreamNotifyPacketComplete(ctx->Stream, completed,
+                                                      ctx->LastPacketQpc);
+            }
         }
     }
 }
@@ -324,17 +333,15 @@ static NTSTATUS AppleMcaEvtStreamGetHwLatency(ACXSTREAM Stream, ULONG *FifoSize,
                                               ULONG *Delay)
 {
     PNTASI_MCA_STREAM_CONTEXT ctx = AppleMcaGetStreamContext(Stream);
+    ULONG pollMs = NTASI_MCA_CAPTURE_TIMER_MS;
 
-    UNREFERENCED_PARAMETER(ctx);
+    if (ctx != NULL && ctx->Adapter != NULL && ctx->Adapter->AdmacIrqConnected &&
+        InterlockedCompareExchange(&ctx->Adapter->AdmacIrqCount, 0, 0) > 0) {
+        pollMs = 0u;
+    }
 
-    /*
-     * ADMAC's per-channel FIFO threshold for a 4-byte word is 0x18 * 4 bytes.
-     * The added delay is the poll cadence: with no interrupt connected, a
-     * completed period is not visible to the host until the next timer tick, so
-     * the honest number is the tick period in 100 ns units.
-     */
     *FifoSize = 0x18u * (NTASI_MCA_MIC_SAMPLE_BITS / 8u);
-    *Delay = NTASI_MCA_CAPTURE_TIMER_MS * 10000u;
+    *Delay = pollMs * 10000u;
     return STATUS_SUCCESS;
 }
 
