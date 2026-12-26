@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * What the drivers of the small picture engines (JPEG, ProRes) share: one
+ * What the drivers of the small picture engines (JPEG, ProRes, scaler) share: one
  * power domain and one DART per block, the driver's own buffers that the
  * engines work on, and copying from and to programs.
  *
@@ -55,6 +55,7 @@ typedef struct _CODEC_TABLE {
 typedef struct _CODEC_STREAM {
     CODEC_BLOCK *Block;
     uint32_t Number;
+    uint32_t Also;              /* other streams that see the same, one bit each */
     CODEC_TABLE Root;
     CODEC_TABLE Level1;
 } CODEC_STREAM;
@@ -110,10 +111,12 @@ NTSTATUS CodecBlockOpen(CODEC_BLOCK *Block, const CODEC_PLACE *Place, uint32_t S
 void CodecBlockClose(CODEC_BLOCK *Block);
 
 NTSTATUS CodecPowerSet(CODEC_BLOCK *Block, uint32_t State);
+NTSTATUS CodecPowerSetAt(CODEC_BLOCK *Block, uint32_t Offset, uint32_t State); /* another domain on the page */
 NTSTATUS CodecPowerReset(CODEC_BLOCK *Block);           /* the engines lose everything, power stays on */
 
 /* After power on: every stream in Mask off, then StreamLoad for each, then on again. */
 NTSTATUS CodecDartStart(CODEC_BLOCK *Block, uint32_t Mask);
+uint32_t CodecStreamMask(const CODEC_STREAM *Stream);
 void CodecStreamLoad(const CODEC_STREAM *Stream);
 void CodecDartEnable(CODEC_BLOCK *Block, uint32_t Mask);
 void CodecDartStop(CODEC_BLOCK *Block, uint32_t Mask);

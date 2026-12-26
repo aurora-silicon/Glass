@@ -161,19 +161,23 @@ NTSTATUS CodecPlaceFind(const char *Engine, const char *Dart, CODEC_TREE_NODE *N
 
 /* -------------------------------------------------------- power domain */
 
-NTSTATUS CodecPowerSet(CODEC_BLOCK *Block, uint32_t State)
+NTSTATUS CodecPowerSetAt(CODEC_BLOCK *Block, uint32_t Offset, uint32_t State)
 {
     uint32_t i;
 
-    CodecWrite(Block->Power, Block->PowerOffset,
-               apple_pmgr_set_mode_value(CodecRead(Block->Power, Block->PowerOffset), (uint8_t)State));
+    CodecWrite(Block->Power, Offset, apple_pmgr_set_mode_value(CodecRead(Block->Power, Offset), (uint8_t)State));
     for (i = 0; i < APPLE_PMGR_POLL_TIMEOUT; i++) {
-        if (apple_pmgr_mode_reached(CodecRead(Block->Power, Block->PowerOffset), (uint8_t)State)) {
+        if (apple_pmgr_mode_reached(CodecRead(Block->Power, Offset), (uint8_t)State)) {
             return STATUS_SUCCESS;
         }
         KeStallExecutionProcessor(1);
     }
     return STATUS_DEVICE_POWER_FAILURE;
+}
+
+NTSTATUS CodecPowerSet(CODEC_BLOCK *Block, uint32_t State)
+{
+    return CodecPowerSetAt(Block, Block->PowerOffset, State);
 }
 
 NTSTATUS CodecPowerReset(CODEC_BLOCK *Block)
@@ -213,6 +217,23 @@ static void DartCommand(CODEC_BLOCK *Block, uint32_t Command, uint32_t Stream)
     ExReleaseFastMutex(&Block->CommandLock);
 }
 
+uint32_t CodecStreamMask(const CODEC_STREAM *Stream)
+{
+    return 1u << Stream->Number | Stream->Also;
+}
+
+static void StreamFlush(const CODEC_STREAM *Stream)
+{
+    const uint32_t Mask = CodecStreamMask(Stream);
+    uint32_t i;
+
+    for (i = 0; Mask >> i != 0u; i++) {
+        if ((Mask >> i & 1u) != 0u) {
+            DartCommand(Stream->Block, DART_COMMAND_FLUSH, i);
+        }
+    }
+}
+
 /* A stream that faulted can stay locked until it is told otherwise. */
 static void DartUnlock(CODEC_BLOCK *Block)
 {
@@ -235,11 +256,17 @@ NTSTATUS CodecDartStart(CODEC_BLOCK *Block, uint32_t Mask)
 void CodecStreamLoad(const CODEC_STREAM *Stream)
 {
     CODEC_BLOCK *Block = Stream->Block;
+    const uint32_t Mask = CodecStreamMask(Stream);
+    uint32_t i;
 
-    CodecWrite(Block->Dart, DART_ROOT(Stream->Number),
-               (uint32_t)((Stream->Root.Physical >> CODEC_PAGE_SHIFT) << 2) | DART_ROOT_VALID);
-    CodecWrite(Block->Dart, DART_CONTROL(Stream->Number), DART_CONTROL_TRANSLATE | DART_CONTROL_FOUR_LEVEL);
-    DartCommand(Block, DART_COMMAND_FLUSH, Stream->Number);
+    for (i = 0; Mask >> i != 0u; i++) {
+        if ((Mask >> i & 1u) != 0u) {
+            CodecWrite(Block->Dart, DART_ROOT(i),
+                       (uint32_t)((Stream->Root.Physical >> CODEC_PAGE_SHIFT) << 2) | DART_ROOT_VALID);
+            CodecWrite(Block->Dart, DART_CONTROL(i), DART_CONTROL_TRANSLATE | DART_CONTROL_FOUR_LEVEL);
+        }
+    }
+    StreamFlush(Stream);
 }
 
 void CodecDartEnable(CODEC_BLOCK *Block, uint32_t Mask)
@@ -262,20 +289,24 @@ void CodecDartStop(CODEC_BLOCK *Block, uint32_t Mask)
 
 void CodecStreamCut(const CODEC_STREAM *Stream)
 {
-    CodecWrite(Stream->Block->Dart, DART_STREAM_DISABLE, 1u << Stream->Number);
-    DartCommand(Stream->Block, DART_COMMAND_FLUSH, Stream->Number);
+    CodecWrite(Stream->Block->Dart, DART_STREAM_DISABLE, CodecStreamMask(Stream));
+    StreamFlush(Stream);
 }
 
 uint32_t CodecStreamFault(const CODEC_STREAM *Stream)
 {
     CODEC_BLOCK *Block = Stream->Block;
-    uint32_t Fault;
+    const uint32_t Faults = CodecRead(Block->Dart, DART_FAULTS) & CodecStreamMask(Stream);
+    uint32_t Fault, i = 0u;
 
-    if ((CodecRead(Block->Dart, DART_FAULTS) & (1u << Stream->Number)) == 0u) {
+    if (Faults == 0u) {
         return 0u;
     }
-    Fault = CodecRead(Block->Dart, DART_FAULT_INFO(Stream->Number));
-    CodecWrite(Block->Dart, DART_FAULTS, 1u << Stream->Number);
+    while ((Faults >> i & 1u) == 0u) {
+        i++;
+    }
+    Fault = CodecRead(Block->Dart, DART_FAULT_INFO(i));
+    CodecWrite(Block->Dart, DART_FAULTS, Faults);
     DartUnlock(Block);
     return Fault;
 }
@@ -406,7 +437,7 @@ void CodecMemoryFree(CODEC_MEMORY *Memory, BOOLEAN Powered)
         Memory->Leaf[i >> 11].Entries[i & 0x7ffu] = 0ull;
     }
     if (Powered) {
-        DartCommand(Memory->Stream->Block, DART_COMMAND_FLUSH, Memory->Stream->Number);
+        StreamFlush(Memory->Stream);
     }
     if (Memory->Address != NULL) {
         MmUnmapLockedPages(Memory->Address, Memory->Mdl);
@@ -507,7 +538,7 @@ NTSTATUS CodecMemoryGrow(CODEC_MEMORY *Memory, uint32_t Bytes)
         CodecMemoryFree(Memory, TRUE);
         return Status;
     }
-    DartCommand(Stream->Block, DART_COMMAND_FLUSH, Stream->Number);
+    StreamFlush(Stream);
     CodecMemorySync(Memory, 0u, Bytes);                 /* Windows cleared the pages in the cache */
     return STATUS_SUCCESS;
 }
