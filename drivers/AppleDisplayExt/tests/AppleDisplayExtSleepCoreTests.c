@@ -243,6 +243,64 @@ static void test_epoch_sequence(void)
     check(s.lost == 1u && s.holds == 2u && s.cold == 2u);
 }
 
+static void test_port_has_dp_sink(void)
+{
+    const uint32_t app = 0x20505041u; /* 'APP ' */
+    const uint32_t hdmi = NTASI_DEXT_MODE_FOURCC_HDMI;
+
+    /* Empty port: no sink. */
+    check(!ntasi_dext_port_has_dp_sink(1u, 0u, app, 0x00000000u));
+    /* USB-C hub in DP Alt-Mode with no monitor attached (HPD_LEVEL bit 15 clear). */
+    check(!ntasi_dext_port_has_dp_sink(1u, 1u, app, 0x80000533u));
+    /* HPD_IRQ pulse alone (bit 14) without HPD_LEVEL (bit 15) is not an active sink. */
+    check(!ntasi_dext_port_has_dp_sink(1u, 1u, app, 0x80004533u));
+    /* USB-C DP sink with HPD_LEVEL bit 15 asserted (with or without HPD_IRQ bit 14). */
+    check(ntasi_dext_port_has_dp_sink(1u, 1u, app, 0x80008533u));
+    check(ntasi_dext_port_has_dp_sink(1u, 1u, app, 0x8000c533u));
+    /* Proxy-reserved / absent port never reports a sink even if bits are set. */
+    check(!ntasi_dext_port_has_dp_sink(0u, 1u, app, 0x80008533u));
+    check(!ntasi_dext_port_has_dp_sink(2u, 1u, app, 0x80008533u));
+    /* Built-in HDMI (dp2hdmi) gates DpConn on its own GPIO HPD and leaves AceDataStatus 0. */
+    check(ntasi_dext_port_has_dp_sink(1u, 1u, hdmi, 0x00000000u));
+    check(!ntasi_dext_port_has_dp_sink(1u, 0u, hdmi, 0x00000000u));
+}
+
+static void test_unplug_debounce(void)
+{
+    const uint32_t app = 0x20505041u; /* 'APP ' */
+    const uint32_t hdmi = NTASI_DEXT_MODE_FOURCC_HDMI;
+    struct ntasi_dext_unplug u;
+
+    /* Same PollTicks three times with HPD_LEVEL=0: only counts once, no teardown. */
+    ntasi_dext_unplug_reset(&u);
+    check(!ntasi_dext_unplug_should_teardown(&u, 10u, 1u, 1u, app, 0x80000533u));
+    check(!ntasi_dext_unplug_should_teardown(&u, 10u, 1u, 1u, app, 0x80000533u));
+    check(!ntasi_dext_unplug_should_teardown(&u, 10u, 1u, 1u, app, 0x80000533u));
+    check(u.misses == 1u);
+
+    /* Three distinct PollTicks with HPD_LEVEL=0: tears down on the third and resets. */
+    check(!ntasi_dext_unplug_should_teardown(&u, 11u, 1u, 1u, app, 0x80000533u));
+    check(u.misses == 2u);
+    check(ntasi_dext_unplug_should_teardown(&u, 12u, 1u, 1u, app, 0x80000533u));
+    check(u.misses == 0u && !u.has_tick);
+
+    /* HPD_LEVEL high in between resets the miss counter. */
+    check(!ntasi_dext_unplug_should_teardown(&u, 20u, 1u, 1u, app, 0x80000533u));
+    check(!ntasi_dext_unplug_should_teardown(&u, 21u, 1u, 1u, app, 0x80000533u));
+    check(u.misses == 2u);
+    check(!ntasi_dext_unplug_should_teardown(&u, 22u, 1u, 1u, app, 0x80008533u));
+    check(u.misses == 0u && !u.has_tick);
+    check(!ntasi_dext_unplug_should_teardown(&u, 23u, 1u, 1u, app, 0x80000533u));
+    check(u.misses == 1u);
+
+    /* DpConn==0 or Present!=1 tears down immediately on the very first poll. */
+    ntasi_dext_unplug_reset(&u);
+    check(ntasi_dext_unplug_should_teardown(&u, 30u, 1u, 0u, app, 0x80000033u));
+    check(ntasi_dext_unplug_should_teardown(&u, 30u, 0u, 1u, app, 0x80008533u));
+    check(ntasi_dext_unplug_should_teardown(&u, 30u, 1u, 0u, hdmi, 0x00000000u));
+    check(!ntasi_dext_unplug_should_teardown(&u, 30u, 1u, 1u, hdmi, 0x00000000u));
+}
+
 int main(void)
 {
     test_idle_holds();
@@ -257,6 +315,8 @@ int main(void)
     test_fw_class();
     test_role();
     test_epoch_sequence();
+    test_port_has_dp_sink();
+    test_unplug_debounce();
     if (failures != 0) {
         printf("apple-display-ext-sleep: %d failure(s)\n", failures);
         return 1;

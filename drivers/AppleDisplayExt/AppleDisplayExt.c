@@ -3322,6 +3322,33 @@ static NTSTATUS DispExtResolveHeadHardware(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_
 
 static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_opt_ PDISPEXT_HEAD Head);
 
+static BOOLEAN DispExtIsPortSinkConnected(
+    _In_ uint32_t PortIndex,
+    _Out_opt_ BOOLEAN *OutQueryOk)
+{
+    APPLE_TYPEC_STATUS_RESPONSE TcSt;
+
+    if (OutQueryOk != NULL) {
+        *OutQueryOk = FALSE;
+    }
+    if (PortIndex >= APPLE_TYPEC_MAX_PORTS) {
+        return FALSE;
+    }
+    RtlZeroMemory(&TcSt, sizeof(TcSt));
+    if (!NT_SUCCESS(DispExtCallTypeCIoctl(
+            IOCTL_APPLE_TYPEC_GET_STATUS, NULL, 0, &TcSt, sizeof(TcSt)))) {
+        return FALSE;
+    }
+    if (OutQueryOk != NULL) {
+        *OutQueryOk = TRUE;
+    }
+    return ntasi_dext_port_has_dp_sink(
+        TcSt.Ports[PortIndex].Present,
+        TcSt.Ports[PortIndex].DpConn,
+        TcSt.Ports[PortIndex].ModeFourCc,
+        TcSt.Ports[PortIndex].AceDataStatus) ? TRUE : FALSE;
+}
+
 static NTSTATUS DispExtFindConnectedPort(
     _In_ PDISPEXT_CONTEXT Ctx,
     _Out_ uint32_t *OutPort,
@@ -3339,21 +3366,28 @@ static NTSTATUS DispExtFindConnectedPort(
             IOCTL_APPLE_TYPEC_GET_STATUS, NULL, 0, &TcSt, sizeof(TcSt)))) {
         return STATUS_DEVICE_NOT_READY;
     }
-    /* Prefer the currently selected port if it still has DP connected (e.g. reconnect). */
+    /* Prefer the currently selected port if it still has an active DP sink (e.g. reconnect). */
     if (Ctx->PortIndex < APPLE_TYPEC_MAX_PORTS &&
-        TcSt.Ports[Ctx->PortIndex].Present == 1u &&
-        TcSt.Ports[Ctx->PortIndex].DpConn != 0u) {
+        ntasi_dext_port_has_dp_sink(
+            TcSt.Ports[Ctx->PortIndex].Present,
+            TcSt.Ports[Ctx->PortIndex].DpConn,
+            TcSt.Ports[Ctx->PortIndex].ModeFourCc,
+            TcSt.Ports[Ctx->PortIndex].AceDataStatus)) {
         *OutPort = Ctx->PortIndex;
         if (OutIsDp2Hdmi != NULL) {
-            *OutIsDp2Hdmi = (TcSt.Ports[Ctx->PortIndex].ModeFourCc == 0x494D4448u) ? TRUE : FALSE;
+            *OutIsDp2Hdmi = (TcSt.Ports[Ctx->PortIndex].ModeFourCc == NTASI_DEXT_MODE_FOURCC_HDMI) ? TRUE : FALSE;
         }
         return STATUS_SUCCESS;
     }
     for (i = 0u; i < APPLE_TYPEC_MAX_PORTS; i++) {
-        if (TcSt.Ports[i].Present == 1u && TcSt.Ports[i].DpConn != 0u) {
+        if (ntasi_dext_port_has_dp_sink(
+                TcSt.Ports[i].Present,
+                TcSt.Ports[i].DpConn,
+                TcSt.Ports[i].ModeFourCc,
+                TcSt.Ports[i].AceDataStatus)) {
             *OutPort = i;
             if (OutIsDp2Hdmi != NULL) {
-                *OutIsDp2Hdmi = (TcSt.Ports[i].ModeFourCc == 0x494D4448u) ? TRUE : FALSE;
+                *OutIsDp2Hdmi = (TcSt.Ports[i].ModeFourCc == NTASI_DEXT_MODE_FOURCC_HDMI) ? TRUE : FALSE;
             }
             return STATUS_SUCCESS;
         }
@@ -3937,12 +3971,15 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
     {
         APPLE_TYPEC_DP_STATE_REQUEST SReq;
         APPLE_TYPEC_DP_STATE_RESPONSE SResp;
+        BOOLEAN StatusOk = FALSE;
+        BOOLEAN SinkConnected = DispExtIsPortSinkConnected(Head->PortIndex, &StatusOk);
         RtlZeroMemory(&SReq, sizeof(SReq));
         RtlZeroMemory(&SResp, sizeof(SResp));
         SReq.PortIndex = Head->PortIndex;
-        if (NT_SUCCESS(DispExtCallTypeCIoctl(
+        if ((StatusOk && !SinkConnected) ||
+            (NT_SUCCESS(DispExtCallTypeCIoctl(
                 IOCTL_APPLE_TYPEC_DP_GET_STATE, &SReq, sizeof(SReq), &SResp, sizeof(SResp))) &&
-            SResp.DpConn == 0u) {
+             SResp.DpConn == 0u)) {
             Ctx->Status.DpConnected = 0u;
             return STATUS_DEVICE_NOT_CONNECTED;
         }
@@ -4568,6 +4605,8 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
 {
     PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)StartContext;
     uint32_t HotplugTick = 0;
+    struct ntasi_dext_unplug Unplug;
+    ntasi_dext_unplug_reset(&Unplug);
 
     /* Short initial delay so AppleTypeC is up first */
     DispExtSleepMs(250u);
@@ -4644,30 +4683,32 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
 
         if (WaitSt == STATUS_WAIT_1) {
             KeClearEvent(&Ctx->ReconnectEvent);
+            ntasi_dext_unplug_reset(&Unplug);
             if (Ctx->Status.State == APPLE_DISPEXT_STATE_STREAMING && Ctx->ActiveHead != NULL) {
                 DispExtTeardownLink(Ctx, Ctx->ActiveHead);
                 DispExtSleepMs(100u);
             }
             (VOID)DispExtBringupPipeline(Ctx);
         } else if (Ctx->Status.State == APPLE_DISPEXT_STATE_STREAMING && Ctx->ActiveHead != NULL) {
-            /* While streaming, poll the active port every 50 ms for unplug */
+            /* While streaming, poll every 50 ms; DpConn==0 tears down immediately, low HPD_LEVEL after 3 distinct AppleTypeC PollTicks (~0.5-0.75 s). */
             HotplugTick++;
             if (HotplugTick >= 5u) {
-                APPLE_TYPEC_DP_STATE_REQUEST StateReq;
-                APPLE_TYPEC_DP_STATE_RESPONSE StateResp;
+                APPLE_TYPEC_STATUS_RESPONSE TcSt;
                 HotplugTick = 0;
-                RtlZeroMemory(&StateReq, sizeof(StateReq));
-                RtlZeroMemory(&StateResp, sizeof(StateResp));
-                StateReq.PortIndex = Ctx->PortIndex;
-                if (NT_SUCCESS(DispExtCallTypeCIoctl(
-                        IOCTL_APPLE_TYPEC_DP_GET_STATE,
-                        &StateReq, sizeof(StateReq),
-                        &StateResp, sizeof(StateResp))) &&
-                    StateResp.DpConn == 0u) {
-                    DispExtTeardownLink(Ctx, Ctx->ActiveHead);
+                RtlZeroMemory(&TcSt, sizeof(TcSt));
+                if (Ctx->PortIndex < APPLE_TYPEC_MAX_PORTS &&
+                    NT_SUCCESS(DispExtCallTypeCIoctl(
+                        IOCTL_APPLE_TYPEC_GET_STATUS, NULL, 0, &TcSt, sizeof(TcSt)))) {
+                    const APPLE_TYPEC_PORT_STATUS *P = &TcSt.Ports[Ctx->PortIndex];
+                    if (ntasi_dext_unplug_should_teardown(
+                            &Unplug, TcSt.PollTicks,
+                            P->Present, P->DpConn, P->ModeFourCc, P->AceDataStatus)) {
+                        DispExtTeardownLink(Ctx, Ctx->ActiveHead);
+                    }
                 }
             }
         } else {
+            ntasi_dext_unplug_reset(&Unplug);
             /* While idle/unplugged, scan ALL USB-C ports so plugging into any port works */
             uint32_t ScanPeriod = (Ctx->ActiveHead != NULL) ? 10u : 25u;
             HotplugTick++;
@@ -4987,15 +5028,20 @@ static VOID DispExtEvtIoDeviceControl(
                     RtlZeroMemory(&SReq, sizeof(SReq));
                     RtlZeroMemory(&SResp, sizeof(SResp));
                     SReq.PortIndex = Head->PortIndex;
-                    if (NT_SUCCESS(DispExtCallTypeCIoctl(
-                            IOCTL_APPLE_TYPEC_DP_GET_STATE, &SReq, sizeof(SReq), &SResp, sizeof(SResp))) &&
-                        SResp.DpConn != 0u && (SResp.LinkRateMbps == 0u || SResp.XbarLinkUp == 0u)) {
-                        APPLE_TYPEC_DP_RATE_REQUEST RReq;
-                        RtlZeroMemory(&RReq, sizeof(RReq));
-                        RReq.PortIndex = Head->PortIndex;
-                        RReq.LinkRateMbps = Head->LinkRateMbps ? Head->LinkRateMbps : 5400u;
-                        RReq.BringXbarUp = 1u;
-                        (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_SET_RATE, &RReq, sizeof(RReq), NULL, 0);
+                    {
+                        BOOLEAN StatusOk = FALSE;
+                        BOOLEAN SinkConnected = DispExtIsPortSinkConnected(Head->PortIndex, &StatusOk);
+                        if ((!StatusOk || SinkConnected) &&
+                            NT_SUCCESS(DispExtCallTypeCIoctl(
+                                IOCTL_APPLE_TYPEC_DP_GET_STATE, &SReq, sizeof(SReq), &SResp, sizeof(SResp))) &&
+                            SResp.DpConn != 0u && (SResp.LinkRateMbps == 0u || SResp.XbarLinkUp == 0u)) {
+                            APPLE_TYPEC_DP_RATE_REQUEST RReq;
+                            RtlZeroMemory(&RReq, sizeof(RReq));
+                            RReq.PortIndex = Head->PortIndex;
+                            RReq.LinkRateMbps = Head->LinkRateMbps ? Head->LinkRateMbps : 5400u;
+                            RReq.BringXbarUp = 1u;
+                            (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_SET_RATE, &RReq, sizeof(RReq), NULL, 0);
+                        }
                     }
                     /* Clear backbuffer to opaque black at the new stride before swapping
                      * so the monitor never flashes a mis-strided previous-resolution frame. */

@@ -96,3 +96,44 @@ int ntasi_dext_sleep_role(uint32_t port, bool slot_known, uint32_t slot)
         return -1;                                /* D8 */
     return (int)slot;
 }
+
+bool ntasi_dext_port_has_dp_sink(uint32_t present, uint32_t dp_conn,
+                                 uint32_t mode_fourcc, uint32_t ace_data_status)
+{
+    if (present != 1u || dp_conn == 0u)
+        return false;
+    if (mode_fourcc == NTASI_DEXT_MODE_FOURCC_HDMI)
+        return true;
+    return (ace_data_status & NTASI_DEXT_ACE_DATA_HPD_LEVEL) != 0u;
+}
+
+void ntasi_dext_unplug_reset(struct ntasi_dext_unplug *u)
+{
+    u->has_tick = false;
+    u->last_tick = 0u;
+    u->misses = 0u;
+}
+
+bool ntasi_dext_unplug_should_teardown(struct ntasi_dext_unplug *u, uint32_t poll_ticks,
+                                       uint32_t present, uint32_t dp_conn,
+                                       uint32_t mode_fourcc, uint32_t ace_data_status)
+{
+    if (present != 1u || dp_conn == 0u) {
+        ntasi_dext_unplug_reset(u);
+        return true;
+    }
+    if (ntasi_dext_port_has_dp_sink(present, dp_conn, mode_fourcc, ace_data_status)) {
+        ntasi_dext_unplug_reset(u);
+        return false;
+    }
+    if (!u->has_tick || poll_ticks != u->last_tick) {
+        u->has_tick = true;
+        u->last_tick = poll_ticks;
+        u->misses++;
+    }
+    if (u->misses >= 3u) {
+        ntasi_dext_unplug_reset(u);
+        return true;
+    }
+    return false;
+}

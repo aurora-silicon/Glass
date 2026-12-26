@@ -140,4 +140,35 @@ enum ntasi_dext_fw ntasi_dext_sleep_fw_class(bool dead, bool boot_tried, bool rt
 /* D8: the role offset from dcpext0 (0 or 1), or -1 for no role. */
 int ntasi_dext_sleep_role(uint32_t port, bool slot_known, uint32_t slot);
 
+/*
+ * Built-in HDMI (dp2hdmi) reports ModeFourCc == 'HDMI' and gates DpConn on the
+ * live HDMI HPD GPIO. On Apple CD321x/ACE3 Type-C ports, DATA_STATUS bit 8
+ * (DpConn) is set whenever a hub or dock enters DP Alt-Mode even with no
+ * monitor plugged in; bit 15 (CD321X_DATA_STATUS_HPD_LEVEL) reports live sink
+ * HPD (matching Linux tipd cd321x-dp.h). Bit 14 (HPD_IRQ) is a pulse, not an
+ * unplug.
+ */
+#define NTASI_DEXT_MODE_FOURCC_HDMI   0x494D4448u
+#define NTASI_DEXT_ACE_DATA_HPD_LEVEL (1u << 15)
+
+bool ntasi_dext_port_has_dp_sink(uint32_t present, uint32_t dp_conn,
+                                 uint32_t mode_fourcc, uint32_t ace_data_status);
+
+/*
+ * Debounce a low Type-C HPD level while streaming: AppleTypeC refreshes its
+ * snapshot every 250 ms (PollTicks), so only distinct PollTicks count toward
+ * the 3-tick threshold (~0.5-0.75 s). Present != 1 or DpConn == 0 tears down
+ * immediately.
+ */
+struct ntasi_dext_unplug {
+    bool     has_tick;
+    uint32_t last_tick;
+    uint32_t misses;
+};
+
+void ntasi_dext_unplug_reset(struct ntasi_dext_unplug *u);
+bool ntasi_dext_unplug_should_teardown(struct ntasi_dext_unplug *u, uint32_t poll_ticks,
+                                       uint32_t present, uint32_t dp_conn,
+                                       uint32_t mode_fourcc, uint32_t ace_data_status);
+
 #endif /* NTASI_APPLE_DISPLAY_EXT_SLEEP_CORE_H */
