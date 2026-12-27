@@ -1183,9 +1183,10 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
     HANDLE WaitHandles[2] = { MCtx->StopEvent, MCtx->AvailableEvent };
     IDDCX_SWAPCHAIN SwapChain = MCtx->SwapChain;
     BOOL Lost = FALSE;
+    BOOL PresentedFirstFrame = FALSE;
     UINT32 ConsecMapFail = 0u;
 
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
 
     MCtx->DispExtHandle = OpenPort(MCtx->PortCtx->Port);
     IddTraceHex("SwapThread: CreateFileA err=", (MCtx->DispExtHandle == INVALID_HANDLE_VALUE) ? GetLastError() : 0);
@@ -1203,6 +1204,9 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
             IDXGIResource *AcquiredSurface = NULL;
             IDDCX_SYSTEM_BUFFER_INFO SysBuf;
             BOOL HasSysBuf = FALSE;
+            BOOL SkipEmptyFrame = FALSE;
+            UINT DirtyRectCount = 0u;
+            UINT MoveRegionCount = 0u;
             HRESULT hr;
 
             memset(&SysBuf, 0, sizeof(SysBuf));
@@ -1212,10 +1216,11 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
                 memset(&AcqIn2, 0, sizeof(AcqIn2));
                 memset(&AcqOut2, 0, sizeof(AcqOut2));
                 AcqIn2.Size = sizeof(AcqIn2);
-                AcqIn2.AcquireSystemMemoryBuffer = TRUE;
+                AcqIn2.AcquireSystemMemoryBuffer = FALSE;
                 hr = IddCxSwapChainReleaseAndAcquireBuffer2(MCtx->SwapChain, &AcqIn2, &AcqOut2);
                 if (SUCCEEDED(hr)) {
                     AcquiredSurface = AcqOut2.MetaData.pSurface;
+                    DirtyRectCount = AcqOut2.MetaData.DirtyRectCount;
                     if ((AcqOut2.MetaData.ValidFlags & IDDCX_METADATA2_VALID_FLAGS_SYSTEMBUFFERINFO) != 0 &&
                         AcqOut2.MetaData.SystemBufferInfo.pBuffer != NULL) {
                         SysBuf = AcqOut2.MetaData.SystemBufferInfo;
@@ -1228,6 +1233,8 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
                 hr = IddCxSwapChainReleaseAndAcquireBuffer(MCtx->SwapChain, &AcqOut);
                 if (SUCCEEDED(hr)) {
                     AcquiredSurface = AcqOut.MetaData.pSurface;
+                    DirtyRectCount = AcqOut.MetaData.DirtyRectCount;
+                    MoveRegionCount = AcqOut.MetaData.MoveRegionCount;
                 }
             }
             if (hr == E_PENDING) {
@@ -1242,6 +1249,34 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
             if (sLoggedFrames < 3) {
                 sLoggedFrames++;
                 IddTraceHex("SwapThread: Frame #", sLoggedFrames);
+                if (sLoggedFrames == 1) {
+                    IddTraceHex("SwapThread: HasSysBuf=", HasSysBuf ? 1u : 0u);
+                }
+            }
+
+            if (PresentedFirstFrame && MoveRegionCount == 0u) {
+                if (DirtyRectCount == 0u) {
+                    SkipEmptyFrame = TRUE;
+                } else if (DirtyRectCount == 1u) {
+                    RECT SingleRect;
+                    IDARG_IN_GETDIRTYRECTS DrIn;
+                    IDARG_OUT_GETDIRTYRECTS DrOut;
+                    memset(&SingleRect, 0, sizeof(SingleRect));
+                    DrIn.DirtyRectInCount = 1u;
+                    DrIn.pDirtyRects = &SingleRect;
+                    memset(&DrOut, 0, sizeof(DrOut));
+                    if (SUCCEEDED(IddCxSwapChainGetDirtyRects(MCtx->SwapChain, &DrIn, &DrOut)) &&
+                        DrOut.DirtyRectOutCount == 1u &&
+                        SingleRect.left == 0 && SingleRect.top == 0 &&
+                        SingleRect.right == 0 && SingleRect.bottom == 0) {
+                        SkipEmptyFrame = TRUE;
+                    }
+                }
+            }
+
+            if (SkipEmptyFrame) {
+                IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
+                continue;
             }
 
             if (HasSysBuf) {
@@ -1254,6 +1289,7 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
                     SysBuf.Height,
                     SysBuf.Pitch,
                     SysBuf.Format);
+                PresentedFirstFrame = TRUE;
                 continue;
             }
 
@@ -1325,6 +1361,7 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
                                 Desc.Height,
                                 Mapped.RowPitch,
                                 Desc.Format);
+                            PresentedFirstFrame = TRUE;
                             ID3D11DeviceContext_Unmap(MCtx->D3dCtx, (ID3D11Resource *)MCtx->StagingTex, 0);
                         }
                     }
@@ -1502,10 +1539,11 @@ static NTSTATUS IddEvtAdapterInitFinished(
         BOOL HavePref = FALSE;
         /*
          * Prefer WARP for IddCx swapchain acquisition so WUDFHost.exe never
-         * opens a second hardware GPU VM alongside dwm.exe. On unified-VM
-         * AGX GPUs, alternating dwm <-> WUDFHost submissions triggers two full
-         * cross-process GPU context handoffs per external frame and stutters
-         * primary-display animations.
+         * opens a second hardware AGX VM alongside dwm.exe (which triggers
+         * dwmcore.dll fail-fast crashes and cross-process GPU handoff stutter
+         * on the primary 120 Hz panel). Keep AcquireSystemMemoryBuffer=FALSE
+         * in IddCxSwapChainReleaseAndAcquireBuffer2 to avoid ARM64 DWM
+         * crash loops, and skip empty dirty-rect frames at THREAD_PRIORITY_NORMAL.
          */
         if (FindWarpAdapterLuid(&PrefLuid)) {
             IddTraceHex("AdapterInitFinished: prefer WARP LUID.Low=", PrefLuid.LowPart);
