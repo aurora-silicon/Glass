@@ -597,6 +597,7 @@ tritonCreateRenderTargetView(D3D10DDI_HDEVICE hDevice,
         return;
     }
     tritonResourceLinkView(r, &v->link, TRITON_VIEW_RTV);
+    tritonResourceNoteOpenedDrawn(pD, r);
 }
 
 void APIENTRY
@@ -1508,7 +1509,10 @@ tritonCreateRenderTargetView_WDDM2_0(D3D10DDI_HDEVICE hDevice,
         pD->pDev3, r->pResource, &d, &pView1);
     if (FAILED(hr)) { TR_LOG("CreateRTV_WDDM2_0: 0x%08lx", hr); pView1 = NULL; tritonSetError(pD, hr); }
     v->pRTV = (ID3D11RenderTargetView *)pView1;
-    if (v->pRTV) tritonResourceLinkView(r, &v->link, TRITON_VIEW_RTV);
+    if (v->pRTV) {
+        tritonResourceLinkView(r, &v->link, TRITON_VIEW_RTV);
+        tritonResourceNoteOpenedDrawn(pD, r);
+    }
 }
 
 SIZE_T APIENTRY

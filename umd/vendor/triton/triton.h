@@ -178,9 +178,9 @@ typedef struct TRITON_DEVICE {
      * so DestroyDevice must wait for this to reach zero before touching
      * anything it uses. */
     volatile LONG                   presentInFlight;
-    /* Live shared, non-primary resources this device created or opened
-     * (composition surfaces another process, normally dwm.exe, samples).
-     * While nonzero, Flush and ReleaseResource wait for the GPU; see
+    /* Live shared, non-primary resources this device created, or opened and
+     * may draw into (composition surfaces another process, normally dwm.exe,
+     * samples). While nonzero, Flush and ReleaseResource wait for the GPU; see
      * tritonSharedWait() in tritonView.c. */
     volatile LONG                   sharedSurfacesLive;
 
@@ -340,6 +340,9 @@ typedef struct TRITON_RESOURCE {
     BOOL                   HoldsDeviceRef;
     /* Counted in the device's sharedSurfacesLive. */
     BOOL                   CountsSharedSurface;
+    /* Opened from another device and not a swap-chain buffer: counted from
+     * its first render target view on. */
+    BOOL                   IsOpenedSurface;
 
     /* Consumer-side import rig: WDDM handles of the transport-device
      * TYPE_IMPORT allocation that keeps the blob attached to this
@@ -466,6 +469,7 @@ void tritonResourceLinkView(PTRITON_RESOURCE r, TRITON_VIEWLINK *l,
                             TRITON_VIEW_KIND kind);
 void tritonViewUnlink(TRITON_VIEWLINK *l);
 HRESULT tritonResourceRecreateViews(PTRITON_DEVICE pD, PTRITON_RESOURCE r);
+void tritonResourceNoteOpenedDrawn(PTRITON_DEVICE pD, PTRITON_RESOURCE r);
 HRESULT tritonRotateResourceViews(
     PTRITON_DEVICE pD,
     const DXGI_DDI_HRESOURCE *resources,

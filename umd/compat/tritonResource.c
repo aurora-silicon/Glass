@@ -2219,10 +2219,24 @@ static void tritonResourceNoteShared(PTRITON_DEVICE pD, PTRITON_RESOURCE r)
 {
     if (pD == NULL || r == NULL || r->CountsSharedSurface)
         return;
-    /* Swap-chain buffers are excluded: their presents already wait
-     * (tritonPresentFlushAndWait), and counting them would stall every
-     * game's mid-frame Flush. */
+    /* Swap-chain buffers that the runtime marks as such (pPrimaryDesc) are
+     * left out: their presents already wait (tritonPresentFlushAndWait), and
+     * counting them would stall a game's mid-frame Flush. Other swap-chain
+     * buffers look like a composition surface here, so they do count. That is
+     * only slower. */
     if (!r->IsShared || r->CreatedAsPrimary || r->IsPresentable)
+        return;
+    r->CountsSharedSurface = TRUE;
+    InterlockedIncrement(&pD->sharedSurfacesLive);
+}
+
+/* A surface this device opened is normally only read, and a reader has nothing
+ * to finish. It counts from its first render target view on: from then on this
+ * device may draw into it and hand it back. */
+void tritonResourceNoteOpenedDrawn(PTRITON_DEVICE pD, PTRITON_RESOURCE r)
+{
+    if (pD == NULL || r == NULL || !r->IsOpenedSurface ||
+        r->CountsSharedSurface)
         return;
     r->CountsSharedSurface = TRUE;
     InterlockedIncrement(&pD->sharedSurfacesLive);
@@ -2505,8 +2519,10 @@ tritonOpenResourceNow(D3D10DDI_HDEVICE hDevice,
     r->OwnsKmResource = FALSE;
     r->hKMResource = pArgs->hKMResource.handle;
     r->hKMAllocation = open_info->hAllocation;
+    /* IsPresentable is set for every format that can be a render target, so
+     * only the allocation says whether this is a swap-chain buffer. */
+    r->IsOpenedSurface = !linear_primary;
     tritonResourceHoldDevice(pD, r);
-    tritonResourceNoteShared(pD, r);
     TR_LOG("OpenResource: aliased resource=%u allocation=%u %ux%u fmt=%u",
            (unsigned)r->hKMResource, (unsigned)r->hKMAllocation,
            (unsigned)width,
