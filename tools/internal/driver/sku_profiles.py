@@ -653,6 +653,13 @@ def register_subparser(subparsers: Any) -> None:
     )
     build_p.add_argument("--json", action="store_true", help="emit JSON build plan or summary")
 
+    sign_p = profile_sub.add_parser(
+        "sign",
+        help="batch embed-sign and catalog all built drivers for a Mac SKU",
+    )
+    sign_p.add_argument("sku", help="board SKU (e.g. j516c, j813) or alias (case-insensitive)")
+    sign_p.add_argument("arguments", nargs=argparse.REMAINDER)
+
 
 def dispatch(
     repo: Path,
@@ -672,4 +679,11 @@ def dispatch(
         return cmd_show(lookup, args)
     if args.profile_action == "build":
         return cmd_build(repo, lookup, env, args)
+    if args.profile_action == "sign":
+        profile = resolve_sku(args.sku, lookup)
+        tool = repo / "tools" / "internal" / "driver" / "batch-sign-and-catalog.py"
+        if not tool.is_file():
+            raise SystemExit(f"missing batch signing tool: {tool}")
+        cmd = [sys.executable, str(tool), "--sku", profile["sku"], *args.arguments]
+        return subprocess.run(cmd, cwd=repo, env=env).returncode
     raise SystemExit(f"unknown profile action: {args.profile_action}")

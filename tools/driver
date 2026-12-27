@@ -228,6 +228,13 @@ def main() -> int:
         child.add_argument("driver")
         child.add_argument("arguments", nargs=argparse.REMAINDER)
 
+    sign_parser = subparsers.add_parser(
+        "sign",
+        help="batch embed-sign PEs, generate .cat catalogs, and verify driver packages",
+        add_help=False,
+    )
+    sign_parser.add_argument("arguments", nargs=argparse.REMAINDER)
+
     # Register profile subcommands lazily when the profile module is present so
     # standalone fixtures copying only tools/driver keep working.
     profile_module = None
@@ -241,6 +248,9 @@ def main() -> int:
         )
         profile_stub.add_argument("arguments", nargs=argparse.REMAINDER)
 
+    if len(sys.argv) >= 2 and sys.argv[1] == "sign":
+        return run(INTERNAL / "batch-sign-and-catalog.py", sys.argv[2:])
+
     args = parser.parse_args()
     if args.action == "list":
         table()
@@ -249,6 +259,8 @@ def main() -> int:
         if profile_module is None:
             profile_module = _load_profile_module()
         return profile_module.dispatch(REPO, DRIVERS, HOST_BUILD, environment(), args)
+    if args.action == "sign":
+        return run(INTERNAL / "batch-sign-and-catalog.py", args.arguments)
     if args.action == "build":
         return build(args.driver, args.arguments)
     if args.action == "test":
