@@ -71,10 +71,12 @@ typedef struct _FW_ITEM {
     UCHAR Kind;          /* 1 reply, 2 event, 3 beacon, 4 rx, 5 tx completion */
     USHORT Ring, Sequence, Status, Cookie;
     ULONG Id, Padding, Length;
+    UCHAR Interface;
     BOOLEAN Bit24, Bad; /* Bad: RX completion with a nonzero status word (+8) */
     UCHAR Bytes[2048];
 } FW_ITEM;
 static FW_ITEM Items[96];
+static UCHAR ItemInterface;
 static ULONG ItemCount, ItemOrder;
 
 static VOID ModelError(const char *Text) {
@@ -254,7 +256,7 @@ NTSTATUS CenMessage(CEN_DEVICE *C, const VOID *M, USHORT L) {
 
 /* ------------------------------------------------------------- model */
 static BOOLEAN WriteControl(USHORT Ring, ULONG Id, USHORT Sequence, USHORT Status,
-                            const UCHAR *Payload, ULONG Size) {
+                            const UCHAR *Payload, ULONG Size, UCHAR Interface) {
     USHORT slot = Producer[Ring];
     UCHAR *d = Window + FW_TR_CONTROL(Ring) + slot * 16;
     UCHAR *p = Window + FwControlBuffer[Ring] + slot * 2048;
@@ -263,7 +265,7 @@ static BOOLEAN WriteControl(USHORT Ring, ULONG Id, USHORT Sequence, USHORT Statu
         return FALSE; /* host has not posted this slot yet */
     }
     RtlZeroMemory(p, 2048);
-    CenPut16(p + 14, Status);
+    p[13] = Interface; CenPut16(p + 14, Status);
     CenPut16(p + 16, (USHORT)(Size + 24));
     CenPut16(p + 18, Sequence);
     CenPut32(p + 20, Id);
@@ -332,7 +334,7 @@ static BOOLEAN DeliverRx(const FW_ITEM *It) {
     CenPut32(c, 12u << 16);
     CenPut16(c + 4, cookie);
     CenPut16(c + 6, (USHORT)total);
-    CenPut32(c + 12, (It->Padding << 12) | (It->Bit24 ? 1u << 24 : 0));
+    CenPut32(c + 12, (It->Padding << 12) | ((ULONG)It->Interface << 8) | (It->Bit24 ? 1u << 24 : 0));
     if (It->Bad) CenPut32(c + 8, 1);
     Indices[1][12] = (USHORT)((slot + 1u) % FW_RX_SLOTS);
     Indices[0][207] = (USHORT)((head + 1u) % FW_RX_SLOTS);
@@ -391,10 +393,10 @@ VOID FwStep(void) {
         {
             FW_ITEM *it = &Items[best];
             switch (it->Kind) {
-            case 1: done = WriteControl(2, it->Id, it->Sequence, it->Status, it->Length ? it->Bytes : NULL, it->Length); break;
+            case 1: done = WriteControl(2, it->Id, it->Sequence, it->Status, it->Length ? it->Bytes : NULL, it->Length, 0); break;
             case 2:
-                done = WriteControl(3, it->Id, 0, it->Status, NULL, 0);
-                if (done && it->Id == 0x80000005) ScanActive = FALSE;
+                done = WriteControl(3, it->Id, 0, it->Status, NULL, 0, it->Interface);
+                if (done && it->Id == 0x80000005 && !it->Interface) ScanActive = FALSE;
                 break;
             case 3: {
                 UCHAR frame[256], payload[96 + 256];
@@ -402,7 +404,7 @@ VOID FwStep(void) {
                 RtlZeroMemory(payload, sizeof(payload));
                 payload[0x16] = (UCHAR)-48; payload[0x17] = (UCHAR)-60;
                 RtlCopyMemory(payload + 96, frame, n);
-                done = WriteControl(4, 0, 0, 0, payload, 96 + n);
+                done = WriteControl(4, 0, 0, 0, payload, 96 + n, Aps[it->Id].Interface);
                 break;
             }
             case 4: done = DeliverRx(it); break;
@@ -431,7 +433,7 @@ VOID FwQueueEvent(ULONG DelayMs, ULONG Id, USHORT Status) {
     it = &Items[ItemCount++];
     RtlZeroMemory(it, FIELD_OFFSET(FW_ITEM, Bytes));
     it->Due = Clock + DelayMs; it->Order = ++ItemOrder; it->Kind = 2; it->Ring = 3;
-    it->Id = Id; it->Status = Status;
+    it->Id = Id; it->Status = Status; it->Interface = ItemInterface;
 }
 VOID FwQueueRx(ULONG DelayMs, const UCHAR *Frame, ULONG Length, ULONG Padding, BOOLEAN Bit24) {
     FW_ITEM *it;
@@ -442,10 +444,12 @@ VOID FwQueueRx(ULONG DelayMs, const UCHAR *Frame, ULONG Length, ULONG Padding, B
     it = &Items[ItemCount++];
     RtlZeroMemory(it, FIELD_OFFSET(FW_ITEM, Bytes));
     it->Due = Clock + DelayMs; it->Order = ++ItemOrder; it->Kind = 4;
-    it->Padding = Padding; it->Bit24 = Bit24; it->Length = Length;
+    it->Padding = Padding; it->Bit24 = Bit24; it->Length = Length; it->Interface = ItemInterface;
     RtlCopyMemory(it->Bytes, Frame, Length);
 }
+VOID FwSetInterface(UCHAR Interface) { ItemInterface = Interface; }
 VOID FwReset(void) {
+    ItemInterface = 0;
     RtlZeroMemory(&Device, sizeof(Device));
     RtlZeroMemory(Window, sizeof(Window));
     RtlZeroMemory(Indices, sizeof(Indices));

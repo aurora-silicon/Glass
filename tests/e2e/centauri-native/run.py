@@ -31,7 +31,7 @@ def sha(p):
 
 def failure_mode_ids():
     text = (HERE / "FAILURE-MODES.md").read_text()
-    return re.findall(r"^- ([A-M]\d+)\.", text, re.M)
+    return re.findall(r"^- ([A-N]\d+)\.", text, re.M)
 
 
 def strip_comments(text):
@@ -177,6 +177,7 @@ def main():
     wifi = driver / "AppleCentauriWifi"
     bound = (set(rig + production + included + [pathlib.Path(__file__).resolve(), HERE / "native.h",
                                                 HERE / "native-keyed.inc", HERE / "native-power-save.inc",
+                                                HERE / "native-interface.inc",
                                                 HERE / "native-profile.inc",
                                                 HERE / "FAILURE-MODES.md"])
              | set(wifi.glob("*.c")) | set(wifi.glob("*.h")) | set(wifi.glob("*.cpp"))

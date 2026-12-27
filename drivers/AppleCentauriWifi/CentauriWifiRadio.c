@@ -284,6 +284,9 @@ static NTSTATUS WifiControlDrain(WIFI_DEVICE *W) {
             /* Linux refills a malformed control reply and continues. */
             if (length < 24 || length > 2048) { InterlockedIncrement((volatile LONG *)&W->RxDropped); goto refill; }
             command = CenGet32(p + 0x14) & ~(1u << 30); status = CenGet16(p + 0xe);
+            /* Same numbers, another interface: not the station's link, scan or
+             * join. Replies are matched by command and sequence instead. */
+            if (p[0xd] == WIFI_IF_AWDL && (ring == 4 || (command & 0x80000000u))) goto refill;
             if (ring != 4) {
                 ULONG e = W->EventNext++ % RTL_NUMBER_OF(W->Events);
                 W->Events[e].Command = command; W->Events[e].Status = status;
@@ -572,6 +575,7 @@ static NTSTATUS WifiDataDrain(WIFI_DEVICE *W) {
                 continue;
             }
             if (next == CenIndex(&W->Bus, 1, 12)) break;
+            if (WIFI_RX_INTERFACE(footer) == WIFI_IF_AWDL) goto repost; /* only the buffer is shared */
             if (!W->RxCompletions++) W->FirstRxTime = CenNow();
             W->LastRxTime = CenNow();
             packet = W->Bus.Window.Va + WIFI_RX_DATA + (ULONG)(cookie - 1u) * 4096u;
@@ -597,6 +601,7 @@ static NTSTATUS WifiDataDrain(WIFI_DEVICE *W) {
                 }
                 InterlockedIncrement((volatile LONG *)&W->RxDropped);
             }
+repost:
             WifiDataPostRxSlot(W, post, cookie); post = next; tail = (USHORT)((tail + 1u) % WIFI_RX_SLOTS); ++processed;
         }
         /* Linux drain_data_rx writes the indices and rings 0x1050 only when it
