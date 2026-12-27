@@ -127,6 +127,15 @@ typedef struct _FW_PREPARE {
     SIZE_T Asked[4], Length;
 } FW_PREPARE;
 VOID FwPrepare(ULONG Function, SIZE_T Wanted, ULONG Refuse, FW_PREPARE *P);
+/* The driver's own CenMessage, Count messages in a row. Wrong: doorbells or
+ * messages that are not as they should be; Stale: messages after the first whose
+ * index [3][8] did not follow [3][0], and the first of them. */
+typedef struct _FW_MESSAGES {
+    NTSTATUS Status;
+    ULONG Doorbells, Wrong, Stale, FirstStale;
+    USHORT FirstMirror;
+} FW_MESSAGES;
+VOID FwMessages(ULONG Count, FW_MESSAGES *M);
 ULONG FwRecoveryRequests(void);
 BOOLEAN FwRecoveryCapture(void);
 ULONG FwQuiesceCalls(void);

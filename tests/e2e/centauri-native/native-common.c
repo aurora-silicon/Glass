@@ -17,6 +17,10 @@ static ULONG PrepareRead(volatile ULONG *Register) {
     return offset >= sizeof(PrepareBar) ? ReplayRegisterRead(Register) : offset == 8 || offset == 0x18 ? 2 : 0;
 }
 #define READ_REGISTER_ULONG PrepareRead
+/* The doorbell of FwMessages below; nothing else in this file's copy writes one. */
+static VOID MessageDoorbell(volatile ULONG *Register, ULONG Value);
+#undef WRITE_REGISTER_ULONG
+#define WRITE_REGISTER_ULONG MessageDoorbell
 #define MmUnmapIoSpace ReplayUnmapIoSpace
 #define CenGet16 CommonCenGet16
 #define CenGet32 CommonCenGet32
@@ -100,4 +104,31 @@ VOID FwPrepare(ULONG Function, SIZE_T Wanted, ULONG Refuse, FW_PREPARE *P) {
     device.WindowWanted = Wanted;
     P->Status = CenPrepareWindow(&device, NULL, start, 0x4000, Function);
     P->Length = device.Window.Length;
+}
+/* The real CenMessage on a context of its own, against a firmware that takes each
+ * message at its doorbell. */
+#define MESSAGE_INDEX(Array) (0x100u * (Array))
+static __declspec(align(8)) UCHAR MessageContext[0x2800];
+static FW_MESSAGES *Messages;
+static USHORT *MessageIndex(ULONG Array, USHORT Ring) { return (USHORT *)(MessageContext + MESSAGE_INDEX(Array)) + Ring; }
+static VOID MessageDoorbell(volatile ULONG *Register, ULONG Value) {
+    ULONG n = Messages->Doorbells++;
+    USHORT head = *MessageIndex(3, 0), mirror = *MessageIndex(3, 8);
+    const UCHAR *d = MessageContext + 0x400 + n % 16 * 16;
+    if ((PUCHAR)Register != PrepareBar + 0x1004 || Value != 1 || head != (n + 1) % 16) ++Messages->Wrong;
+    if (CommonCenGet32(d) != (1u | 4u << 8) || CommonCenGet32(MessageContext + 0x800 + n % 16 * 512) != n) ++Messages->Wrong;
+    if (!n) Messages->FirstMirror = mirror;
+    else if (mirror != head && !Messages->Stale++) Messages->FirstStale = n;
+    *MessageIndex(1, 0) = head;
+}
+VOID FwMessages(ULONG Count, FW_MESSAGES *M) {
+    static CEN_DEVICE device;
+    RtlZeroMemory(M, sizeof(*M)); RtlZeroMemory(&device, sizeof(device)); RtlZeroMemory(MessageContext, sizeof(MessageContext));
+    Messages = M;
+    device.Function = CEN_ALPHA; device.Bar = PrepareBar; device.BarLength = 0x4000; device.Lease = PrepareMemory;
+    device.ExecRegister = 8; device.Doorbell = 0x1004; device.Running = TRUE;
+    device.TrCount = device.CrCount = 64; device.MainTr = 0x400; device.MainCr = 0x500; device.Messages = 0x800;
+    for (ULONG i = 0; i < 4; ++i) device.Index[i] = MESSAGE_INDEX(i);
+    device.Context.Va = MessageContext; device.Context.Length = sizeof(MessageContext);
+    for (ULONG i = 0; i < Count && NT_SUCCESS(M->Status); ++i) M->Status = CommonCenMessage(&device, &i, sizeof(i));
 }

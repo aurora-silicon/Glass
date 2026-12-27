@@ -334,3 +334,7 @@ Off by default.
 - N15. The request for more memory fails half way and the function cannot start
   at all. Show: a refused large request is followed by one for 16 MiB, a refused
   small one ends the start, and Bluetooth asks for what it always did.
+- N16. The 17th message since the firmware was loaded, the first one the new rings
+  bring about, starts a new round of the message ring and is announced only half,
+  as only the very first one may be. Show: the driver's own `CenMessage` sets the
+  second index with every message but the first, also after 65536 of them.

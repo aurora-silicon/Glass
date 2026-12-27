@@ -94,6 +94,7 @@ typedef struct _CEN_DEVICE {
     SIZE_T WindowWanted;
     ULONG Index[4];
     USHORT TrCount, CrCount, MainHead, MainTag;
+    BOOLEAN MainMirror; /* a message has been sent: mirror the TR head from now on */
     ULONG MainTr, MainCr, Messages;
     ULONG ExecRegister, IpcRegister, ContextRegister, ControlRegister;
     ULONG Doorbell;
