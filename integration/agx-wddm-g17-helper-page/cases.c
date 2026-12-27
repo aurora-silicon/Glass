@@ -17,7 +17,7 @@ static struct {
     ULONGLONG now;
     UINT ran[64], last_told;
     unsigned nran, halts, loses, polls, waits, gpu_offs, objects_hole;
-    unsigned opens, open_refused, open_lost, replays, no_job;
+    unsigned opens, open_refused, open_lost, replays, no_job, completed, cancelled, unproven;
     UINT restore_at_ms;  /* 0 = never: the page comes back when the clock gets there */
     unsigned restore_process;
 } m;
@@ -29,7 +29,7 @@ static AGXW_G17R_STATE *AgxwG17rState(PAGXW_ADAPTER A) { return A->Render; }
 static ULONGLONG KeQueryInterruptTime(void) { return m.now; }
 static uint64_t AgxwG17rProfileVaLimit(const AGXW_G17R_STATE *St) { (void)St; return 1ull << 42; }
 static uint64_t AgxwG17rResolveTableCpuLocked(AGXW_G17R_STATE *St, uint64_t P) { (void)St; return P; }
-static BOOLEAN AgxwG17rIsV27Recoverable(const struct model_boot *B) { (void)B; return FALSE; }
+static BOOLEAN AgxwG17rIsV27Recoverable(const struct model_boot *B) { return B->v27 != 0; }
 static VOID AgxwG17rRecord(AGXW_G17R_STATE *St, USHORT D, USHORT R, LONG S, ULONG W, ULONGLONG X)
 { (void)St; (void)D; (void)R; (void)S; (void)W; (void)X; }
 static VOID AgxwG17rSyncHeadNotifyLocked(AGXW_G17R_STATE *St) { (void)St; }
@@ -39,7 +39,7 @@ static VOID AgxwDetachSourceAliasesOnResetLocked(PAGXW_ADAPTER A, BOOLEAN B, ULO
 static VOID AgxwG17rSyncOutstanding(AGXW_G17R_STATE *St) { (void)St; }
 static int agxw_g17_job_needs_settle(const struct agxw_g17_job *J) { (void)J; return 0; }
 static int agxw_g17_job_tail_needs_settle(const struct agxw_g17_job *J) { (void)J; return 0; }
-static int agxw_g17_job_retirement_proven(const struct agxw_g17_job *J) { return J != NULL && m.st.InflightSlot == 0u; }
+static int agxw_g17_job_retirement_proven(const struct agxw_g17_job *J) { return J != NULL && m.st.InflightSlot == 0u && m.unproven == 0u; }
 static int agxw_g17_job_can_pipeline(struct agxw_g17_job *J, const void *P, uint32_t B) { (void)J; (void)P; (void)B; return 1; }
 static int agxw_g17_job_can_pipeline_compute_cmd(struct agxw_g17_job *J, const void *P, uint32_t B) { (void)J; (void)P; (void)B; return 1; }
 static int agxw_g17_job_flush_doorbell(struct agxw_g17_job *J) { J->defer_doorbell = 0u; return 0; }
@@ -54,9 +54,9 @@ static BOOLEAN AgxwPrimaryWritesIsPublished(const AGXW_PRIMARY_WRITE_SET *S) { r
 static NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER A, AGXW_PRIMARY_WRITE_SET *S, BOOLEAN C)
 { (void)A; (void)C; return S != NULL && S->moved ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS; }
 static VOID AgxwPrimaryWritesPublishedLocked(AGXW_PRIMARY_WRITE_SET *S) { S->published = TRUE; }
-static VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER A, AGXW_PRIMARY_WRITE_SET **S) { (void)A; *S = NULL; }
+static VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER A, AGXW_PRIMARY_WRITE_SET **S) { (void)A; m.cancelled += *S != NULL; *S = NULL; }
 static NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER A, AGXW_PRIMARY_WRITE_SET **S)
-{ (void)A; if (*S != NULL && !(*S)->published) return STATUS_INVALID_DEVICE_STATE; *S = NULL; return STATUS_SUCCESS; }
+{ (void)A; if (*S != NULL && !(*S)->published) return STATUS_INVALID_DEVICE_STATE; m.completed += *S != NULL; *S = NULL; return STATUS_SUCCESS; }
 static VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER A, AGXW_PRIMARY_WRITE_SET **S) { (void)A; *S = NULL; }
 
 static unsigned proc_of(const AGXW_G17R_VM *V) { return (unsigned)((AGXW_PROCESS *)V->Process - m.process); }
@@ -366,16 +366,35 @@ static void h6(void)
     give_page(0u); poll(1u);
     CHECK(m.nran == 2u && m.halts == 0u);
 }
+/* Fence 3 of VM 1 ran in part when its page goes away; the rest of it is held
+ * until the hold ends. Another program's command waits behind it. */
+static void part_ran(const char *name, BOOLEAN moved, unsigned unproven, int v27)
+{
+    static AGXW_PRIMARY_WRITE_SET w;
+
+    w = (AGXW_PRIMARY_WRITE_SET){FALSE, moved};
+    begin(name); vm(1u, 0u); vm(2u, 1u); warm(1u, 1u); warm(2u, 2u);
+    queue(1u, 3u, FALSE, NULL); poll(0u); retire();
+    m.unproven = unproven; m.boot.v27 = v27;
+    take_page(0u); queue(1u, 3u, FALSE, NULL); queue(1u, 3u, TRUE, &w); queue(2u, 4u, TRUE, NULL);
+    for (unsigned n = 0u; n < 300u && m.st.InflightSlot == 0u && m.st.Lost == 0; n++)
+        poll(1u);
+}
 static void h7(void)
 {
-    AGXW_PRIMARY_WRITE_SET w = {FALSE};
+    AGXW_PRIMARY_WRITE_SET w = {FALSE, FALSE};
 
-    begin("H7 part of the submit ran"); vm(1u, 0u); warm(1u, 1u);
-    queue(1u, 2u, FALSE, NULL); poll(0u); retire();
-    take_page(0u); queue(1u, 2u, FALSE, NULL); queue(1u, 2u, TRUE, &w);
-    for (unsigned n = 0u; n < 300u && m.st.InflightSlot == 0u; n++)
-        poll(1u);
-    CHECK(m.loses == 0u && m.nran >= 3u && !m.st.Vm[1].JobBroken); /* as before this change */
+    part_ran("H7 part of the submit ran", FALSE, 0u, 0);
+    CHECK(m.loses == 0u && m.halts == 0u && m.st.Vm[1].JobBroken && !m.st.Vm[2].JobBroken);
+    CHECK(m.completed == 1u && m.cancelled == 0u && m.nran == 4u && m.ran[3] == 4u);
+    retire(); CHECK(TOLD(1u, 2u, 3u, 4u));
+    /* Where the refusal could not finish the frame, the rest runs. */
+    part_ran("H7 retirement not proven", FALSE, 1u, 0);
+    CHECK(m.loses == 0u && m.nran == 4u && m.ran[3] == 3u && !m.st.Vm[1].JobBroken);
+    part_ran("H7 target moved", TRUE, 0u, 0);
+    CHECK(m.loses == 0u && m.nran == 4u && m.ran[3] == 3u && !m.st.Vm[1].JobBroken);
+    part_ran("H7 queue dropped with the program", FALSE, 0u, 1);
+    CHECK(m.loses == 0u && m.cancelled == 0u && m.nran == 4u && m.ran[3] == 3u && !m.st.Vm[1].JobBroken);
     begin("H7 write set given back"); vm(1u, 0u); warm(1u, 1u); take_page(0u); queue(1u, 2u, TRUE, &w);
     for (unsigned n = 0u; n < 300u && m.st.PendingCount != 0u; n++)
         poll(1u);
