@@ -933,12 +933,23 @@ ULONG WifiPortSnapshot(WIFI_DEVICE *W, ULONG *R) {
 C_ASSERT(WIFI_PORT_RECORD == 41);
 VOID WifiPortRecord(WIFI_DEVICE *W) {
     DECLARE_CONST_UNICODE_STRING(portName, L"AppleCentauriWifiPortV1");
-    ULONG record[WIFI_PORT_RECORD], count;
+    DECLARE_CONST_UNICODE_STRING(eapolName, L"AppleCentauriWifiEapolV1");
+    ULONG record[WIFI_PORT_RECORD], count, er[8];
     PAGED_CODE();
     WdfWaitLockAcquire(W->Bus.Lock, NULL);
     count = WifiPortSnapshot(W, record);
+    er[0] = 0x31455743u;
+    er[1] = (W->LocalEapol.M1Sent & 0xffu) | ((W->LocalEapol.M2Seen & 0xffu) << 8) |
+            ((W->LocalEapol.M2BadMic & 0xffu) << 16) | ((W->LocalEapol.M3Sent & 0xffu) << 24);
+    er[2] = (W->LocalEapol.DiagPlainLen & 0xffffu) | ((W->LocalEapol.DiagFrameLen & 0xffffu) << 16);
+    er[3] = W->LocalEapol.DiagRsnHdr;
+    er[4] = W->LocalEapol.DiagPlain0;
+    er[5] = W->LocalEapol.DiagPlainMid;
+    er[6] = W->LocalEapol.DiagPlainEnd;
+    er[7] = (ULONG)W->LocalEapol.State | ((ULONG)W->LocalEapol.Active << 8) | ((W->LocalEapol.M4Seen & 0xffffu) << 16);
     WdfWaitLockRelease(W->Bus.Lock);
     WifiRecord(W->Bus.Device, &portName, record, count);
+    if (er[1] || er[2]) WifiRecord(W->Bus.Device, &eapolName, er, RTL_NUMBER_OF(er));
 }
 VOID WifiRxRelease(WIFI_DEVICE *W) {
     InterlockedExchange(&W->RxHold, 0);
@@ -1173,12 +1184,14 @@ VOID WifiTuneLoad(WIFI_DEVICE *W) {
         DECLARE_CONST_UNICODE_STRING(psName, L"WifiPowerSaveMode");
         DECLARE_CONST_UNICODE_STRING(startTlvName, L"WifiStartTlv");
         DECLARE_CONST_UNICODE_STRING(joinModeName, L"WifiJoinMode");
+        DECLARE_CONST_UNICODE_STRING(fwAkmName, L"WifiFwAkmOverride");
         ULONG v = 0;
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &tidName, &v)) && v <= 7u) W->TxTid = (UCHAR)v;
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &psName, &v)) && v <= 3u) W->PowerSaveOffMode = (UCHAR)v;
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &startTlvName, &v)) &&
             (v == 0u || v == 385u || v == 386u)) W->StartTlv = (USHORT)v;
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &joinModeName, &v)) && v <= 5u) W->JoinMode = (UCHAR)v;
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &fwAkmName, &v)) && v <= 15u) W->FwAkmOverride = (UCHAR)v;
         WdfRegistryClose(key);
     }
     RtlCopyMemory(&W->Tune, values, sizeof(values));

@@ -192,7 +192,8 @@ static ULONG ExpectedKeyed(const FW_AP &Ap, UCHAR Akm) {
         memcpy(PasswordTlv + 2, Secret, sizeof(Secret) - 1);
         n = Tlv(p, n, 313, PasswordTlv, (USHORT)(2 + sizeof(Secret) - 1));
     }
-    n = Tlv(p, n, 316, &zero, 1);
+    UCHAR pmf = Akm == AKM_SAE ? 0x06 : 0x00;
+    n = Tlv(p, n, 316, &pmf, 1);
     return Tlv(p, n, 376, mld, sizeof(mld));
 }
 static BOOLEAN JoinIs(const ConnectRun &C, const FW_AP &Ap, UCHAR Akm) {

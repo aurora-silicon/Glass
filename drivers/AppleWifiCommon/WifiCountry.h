@@ -35,10 +35,11 @@ extern "C" {
 #define APPLE_WIFI_WIDTH_80       0x04u
 #define APPLE_WIFI_WIDTH_160      0x08u
 
-/* Maximum 20 MHz primary channels across 2.4 GHz (14) + 5 GHz (28) = 42. */
+/* Maximum 20 MHz primary channels across 2.4 GHz (14) + 5 GHz (28) + 6 GHz (59) = 101. */
 #define APPLE_WIFI_MAX_24GHZ_CHANNELS 14u
 #define APPLE_WIFI_MAX_5GHZ_CHANNELS  28u
-#define APPLE_WIFI_MAX_SCAN_CHANNELS  48u
+#define APPLE_WIFI_MAX_6GHZ_CHANNELS  59u
+#define APPLE_WIFI_MAX_SCAN_CHANNELS  128u
 
 /* Source provenance for telemetry & policy decisions (e.g. pinned registry
  * overrides are never replaced by 802.11d beacons). */
@@ -167,6 +168,15 @@ uint16_t AppleWifiChannelCenterMhz(uint8_t Band, uint8_t Channel);
 size_t AppleWifiCountryBuildBandPlan(const char *Alpha2, int ForCapabilities,
                                      struct apple_wifi_reg_channel *Out,
                                      size_t Capacity);
+
+/*
+ * Build the 6 GHz (UNII-5..8) channel plan: all 59 20 MHz primary channels
+ * (1, 5, ..., 233) when ForCapabilities is non-zero, or the 15 Preferred
+ * Scanning Channels (5, 21, ..., 229) for active scans.
+ */
+size_t AppleWifiCountryBuild6GhzBandPlan(int ForCapabilities,
+                                         struct apple_wifi_reg_channel *Out,
+                                         size_t Capacity);
 
 /*
  * Parse Apple Centauri (N1) firmware command 19 (getChannelList) reply payload

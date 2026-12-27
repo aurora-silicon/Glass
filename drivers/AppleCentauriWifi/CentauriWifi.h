@@ -157,6 +157,26 @@ typedef struct _WIFI_CREDENTIAL_STATE {
 } WIFI_CREDENTIAL_STATE;
 #define WIFI_CREDENTIAL_RECORD 10u
 
+/* Local 4-way EAPOL responder (CentauriWifiLocalEapol.c), used with
+ * WIFI_TUNE.FirmwareHandshake: Windows 11 WlanSvc ignores PortAuthorized=TRUE
+ * on WDI_AUTH_ALGO_RSNA_PSK and disconnects after 5 s waiting for EAPOL-Key M1.
+ * Protected by DataLock and scrubbed once M3 is built or the port closes. */
+#define CEN_LOCAL_EAPOL_RSN_MAX 128u
+#define CEN_LOCAL_EAPOL_RSNXE_MAX 18u
+typedef struct _CEN_LOCAL_EAPOL {
+    BOOLEAN Active;
+    UCHAR State; /* 0 idle, 1 M1 sent, 2 M3 sent, 3 M4 seen */
+    UCHAR PmkValid;
+    UCHAR RsnLength;
+    UCHAR RsnxeLength;
+    UCHAR Pmk[32];
+    UCHAR ANonce[32];
+    UCHAR RsnIe[CEN_LOCAL_EAPOL_RSN_MAX];
+    UCHAR RsnxeIe[CEN_LOCAL_EAPOL_RSNXE_MAX];
+    ULONG M1Sent, M2Seen, M2BadMic, M3Sent, M4Seen;
+    ULONG DiagFrameLen, DiagPlainLen, DiagRsnHdr, DiagPlain0, DiagPlainMid, DiagPlainEnd;
+} CEN_LOCAL_EAPOL;
+
 /* WiFiCx (native WLAN) owner state. Lock order: Cx.Lock (spin) may be taken
  * under Bus.Lock, never the reverse. Indications are sent with Bus.Lock held
  * only by the worker's scan loop, which no other WiFiCx path needs. */
@@ -186,7 +206,7 @@ typedef struct _WIFI_CX {
     UINT64 LinkRecordTime;
     ULONG BusyScansDeferred;
     /* Connection owned by Windows. */
-    BOOLEAN Associated, ConnectPending, ConnectAbort, DisconnectNotify;
+    BOOLEAN Associated, ConnectPending, ConnectRunning, ConnectAbort, DisconnectNotify, FirstConnectRecorded;
     USHORT ConnectPort, DisconnectPort, AssociatedPort;
     ULONG ConnectTransaction, DefaultKeyId;
     UCHAR Bssid[6], DisconnectBssid[6], Band, Channel;
@@ -283,6 +303,11 @@ typedef struct _WIFI_DEVICE {
     struct apple_wifi_reg_channel ScanChannels[APPLE_WIFI_MAX_SCAN_CHANNELS];
     ULONG ScanChannelCount;
     BOOLEAN ScanChannelsFromFw;
+    struct apple_wifi_reg_channel ActiveScanChannels[APPLE_WIFI_MAX_SCAN_CHANNELS];
+    ULONG ActiveScanChannelCount;
+    UCHAR Rnr6GhzChannels[16];
+    ULONG Rnr6GhzCount;
+    ULONG PscScanCursor;
     struct apple_wifi_country_votes CountryVotes;
     ULONG StartStep; /* Diagnostics: last WifiRadioStart step (see AppleCentauriWifiD0V1). */
     /* Linux-matched setup command results (non-fatal) and connect/data-path
@@ -346,6 +371,7 @@ typedef struct _WIFI_DEVICE {
      * WifiConnect, cleared by WifiPortClose. */
     BOOLEAN JoinKeyed;
     WIFI_CREDENTIAL_STATE Credential;
+    CEN_LOCAL_EAPOL LocalEapol;
     NTSTATUS RoamScanStatus;
     /* Link status (command 20) and station rate (0xb0001 TLV 0xf901), Bus.Lock.
      * Capture* hold the payload of the one reply being captured. */
@@ -361,7 +387,7 @@ typedef struct _WIFI_DEVICE {
      * 6 EHT; valid only while LinkTxMode is nonzero. LinkTxRateOff latches when
      * the firmware fetches the query and never answers it. */
     UCHAR LinkTxMode, LinkTxMcs, LinkTxNss;
-    UCHAR TxTid, PowerSaveOffMode, JoinMode;
+    UCHAR TxTid, PowerSaveOffMode, JoinMode, FwAkmOverride;
     USHORT StartTlv;
     ULONG64 TxMetaFlags;
     ULONG TxCoalesced, TxMaxCompCount;
@@ -456,6 +482,12 @@ NTSTATUS WifiCredentialFetch(WIFI_DEVICE *W, const UCHAR *Ssid, UCHAR SsidLength
 VOID WifiCredentialWipe(WIFI_DEVICE *W);
 VOID WifiCredentialStop(WIFI_DEVICE *W);
 VOID WifiCredentialRecord(WIFI_DEVICE *W);
+/* Local WPA2-PSK 4-way EAPOL responder (CentauriWifiLocalEapol.c). */
+VOID WifiLocalEapolResetLocked(WIFI_DEVICE *W);
+VOID WifiLocalEapolReset(WIFI_DEVICE *W);
+BOOLEAN WifiLocalEapolStart(WIFI_DEVICE *W, const UCHAR Pmk[32],
+                            const UCHAR *BeaconFrame, ULONG BeaconLength);
+VOID WifiLocalEapolOnTx(WIFI_DEVICE *W, const UCHAR *Frame, ULONG Length);
 /* Zeroes every command slot of the DMA window (CentauriWifiRadio.c); only
  * after CenStop succeeded, when the device can no longer read them. */
 VOID WifiCommandScrub(WIFI_DEVICE *W);
