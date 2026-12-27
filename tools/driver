@@ -26,6 +26,7 @@ DRIVERS = {
     "bcm-wifi": "AppleBcmWifi",
     "centauri-bluetooth": "AppleCentauriBluetooth",
     "centauri-bus": "AppleCentauriBus",
+    "centauri-hfp-audio": "AppleCentauriHfpAudio",
     "centauri-wifi": "AppleCentauriWifi",
     "centauri-wireless": "AppleCentauriCommon",
     "centauri-platform": "AppleCentauriCommon",
@@ -36,6 +37,7 @@ DRIVERS = {
     "display": "AppleDisplay",
     "display-ext": "AppleDisplayExt",
     "display-ext-idd": "AppleDisplayExtIdd",
+    "dp-audio": "AppleDpAudio",
     "efuse": "AppleEfuse",
     "gpio": "AppleGpio",
     "i2c": "AppleI2c",
@@ -66,7 +68,9 @@ DRIVERS = {
     "tso": "AppleTso",
     "typec": "AppleTypeC",
     "uart": "AppleUart",
+    "uasp": "AuroraUasp",
     "usb4": "AppleUsb4",
+    "usb4-net": "AppleUsb4Net",
     "usb-dwc3": "AppleUsbDwc3",
     "usb-bot": "AuroraUsbBot",
     "wdt": "AppleWdt",
@@ -195,18 +199,56 @@ def table() -> None:
         print(name + "\t" + "\t".join("yes" if value else "-" for value in flags))
 
 
+def _load_profile_module():
+    import importlib.util
+
+    module_path = INTERNAL / "sku_profiles.py"
+    if not module_path.is_file():
+        raise SystemExit(f"missing profile module: {module_path}")
+    spec = importlib.util.spec_from_file_location("aurora_sku_profiles", module_path)
+    if spec is None or spec.loader is None:
+        raise SystemExit(f"unable to load profile module: {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="tools/driver")
+    parser = argparse.ArgumentParser(
+        prog="tools/driver",
+        epilog=(
+            "Mac SKU profiles: run 'tools/driver profile list' or "
+            "'tools/driver profile build <sku> --jobs 8' (see docs/mac-sku-profiles.md)."
+        ),
+    )
     subparsers = parser.add_subparsers(dest="action", required=True)
     subparsers.add_parser("list", help="show supported operations")
     for action in ("build", "package", "verify", "test"):
         child = subparsers.add_parser(action)
         child.add_argument("driver")
         child.add_argument("arguments", nargs=argparse.REMAINDER)
+
+    # Register profile subcommands lazily when the profile module is present so
+    # standalone fixtures copying only tools/driver keep working.
+    profile_module = None
+    if (INTERNAL / "sku_profiles.py").is_file():
+        profile_module = _load_profile_module()
+        profile_module.register_subparser(subparsers)
+    else:
+        profile_stub = subparsers.add_parser(
+            "profile",
+            help="list, inspect, or cross-build declarative Mac SKU driver profiles",
+        )
+        profile_stub.add_argument("arguments", nargs=argparse.REMAINDER)
+
     args = parser.parse_args()
     if args.action == "list":
         table()
         return 0
+    if args.action == "profile":
+        if profile_module is None:
+            profile_module = _load_profile_module()
+        return profile_module.dispatch(REPO, DRIVERS, HOST_BUILD, environment(), args)
     if args.action == "build":
         return build(args.driver, args.arguments)
     if args.action == "test":

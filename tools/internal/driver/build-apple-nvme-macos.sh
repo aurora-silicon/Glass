@@ -97,6 +97,7 @@ sources=(
     "$driver/AppleNvmePrpCore.c"
     "$driver/AppleNvmeScsiPolicyCore.c"
     "$driver/AppleNvmeHibernateCore.c"
+    "$driver/AppleNvmeSleepCore.c"
     "$dart/AppleSartCore.c"
     "$dart/AppleSartRuntimeCore.c"
     "$rtkit/AppleAscCore.c"

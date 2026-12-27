@@ -1,0 +1,583 @@
+{
+  "schema_version": 1,
+  "skus": [
+    {
+      "sku": "j313",
+      "name": "MacBook Air (13-inch, M1, 2020)",
+      "family": "t8103",
+      "form_factor": "laptop",
+      "status": "bringup",
+      "mu_target": "j313",
+      "aliases": ["mba13-m1", "mba-m1"]
+    },
+    {
+      "sku": "j293",
+      "name": "MacBook Pro (13-inch, M1, 2020)",
+      "family": "t8103",
+      "form_factor": "laptop",
+      "status": "untested",
+      "mu_target": "j293",
+      "aliases": ["mbp13-m1"]
+    },
+    {
+      "sku": "j274",
+      "name": "Mac mini (M1, 2020)",
+      "family": "t8103",
+      "form_factor": "desktop",
+      "status": "untested",
+      "mu_target": "j274",
+      "aliases": ["macmini-m1"]
+    },
+    {
+      "sku": "j456",
+      "name": "iMac (24-inch, 4x USB-C, M1, 2021)",
+      "family": "t8103",
+      "form_factor": "imac",
+      "status": "untested",
+      "mu_target": "j456",
+      "aliases": ["imac24-m1-4p"]
+    },
+    {
+      "sku": "j457",
+      "name": "iMac (24-inch, 2x USB-C, M1, 2021)",
+      "family": "t8103",
+      "form_factor": "imac",
+      "status": "untested",
+      "mu_target": "j457",
+      "aliases": ["imac24-m1-2p"]
+    },
+    {
+      "sku": "j314s",
+      "name": "MacBook Pro (14-inch, M1 Pro, 2021)",
+      "family": "t6000",
+      "form_factor": "laptop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j314s",
+      "aliases": ["mbp14-m1pro"]
+    },
+    {
+      "sku": "j316s",
+      "name": "MacBook Pro (16-inch, M1 Pro, 2021)",
+      "family": "t6000",
+      "form_factor": "laptop",
+      "status": "bringup",
+      "traits": ["sdxc"],
+      "mu_target": "j316s",
+      "aliases": ["mbp16-m1pro"]
+    },
+    {
+      "sku": "j314c",
+      "name": "MacBook Pro (14-inch, M1 Max, 2021)",
+      "family": "t6001",
+      "form_factor": "laptop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j314c",
+      "aliases": ["mbp14-m1max"]
+    },
+    {
+      "sku": "j316c",
+      "name": "MacBook Pro (16-inch, M1 Max, 2021)",
+      "family": "t6001",
+      "form_factor": "laptop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j316c",
+      "aliases": ["mbp16-m1max"]
+    },
+    {
+      "sku": "j375c",
+      "name": "Mac Studio (M1 Max, 2022)",
+      "family": "t6001",
+      "form_factor": "desktop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j375c",
+      "aliases": ["macstudio-m1max"]
+    },
+    {
+      "sku": "j375d",
+      "name": "Mac Studio (M1 Ultra, 2022)",
+      "family": "t6002",
+      "form_factor": "desktop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j375d",
+      "aliases": ["macstudio-m1ultra"]
+    },
+    {
+      "sku": "j413",
+      "name": "MacBook Air (13-inch, M2, 2022)",
+      "family": "t8112",
+      "form_factor": "laptop",
+      "status": "untested",
+      "mu_target": "j413",
+      "aliases": ["mba13-m2"]
+    },
+    {
+      "sku": "j415",
+      "name": "MacBook Air (15-inch, M2, 2023)",
+      "family": "t8112",
+      "form_factor": "laptop",
+      "status": "untested",
+      "mu_target": "j415",
+      "aliases": ["mba15-m2"]
+    },
+    {
+      "sku": "j493",
+      "name": "MacBook Pro (13-inch, M2, 2022)",
+      "family": "t8112",
+      "form_factor": "laptop",
+      "status": "untested",
+      "mu_target": "j493",
+      "aliases": ["mbp13-m2"]
+    },
+    {
+      "sku": "j473",
+      "name": "Mac mini (M2, 2023)",
+      "family": "t8112",
+      "form_factor": "desktop",
+      "status": "untested",
+      "mu_target": "j473",
+      "aliases": ["macmini-m2"]
+    },
+    {
+      "sku": "j414s",
+      "name": "MacBook Pro (14-inch, M2 Pro, 2023)",
+      "family": "t6020",
+      "form_factor": "laptop",
+      "status": "verified",
+      "traits": ["sdxc"],
+      "mu_target": "j414s",
+      "aliases": ["mbp14-m2pro"]
+    },
+    {
+      "sku": "j416s",
+      "name": "MacBook Pro (16-inch, M2 Pro, 2023)",
+      "family": "t6020",
+      "form_factor": "laptop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j416s",
+      "aliases": ["mbp16-m2pro"]
+    },
+    {
+      "sku": "j474s",
+      "name": "Mac mini (M2 Pro, 2023)",
+      "family": "t6020",
+      "form_factor": "desktop",
+      "status": "untested",
+      "mu_target": "j474s",
+      "aliases": ["macmini-m2pro"]
+    },
+    {
+      "sku": "j414c",
+      "name": "MacBook Pro (14-inch, M2 Max, 2023)",
+      "family": "t6021",
+      "form_factor": "laptop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j414c",
+      "aliases": ["mbp14-m2max"]
+    },
+    {
+      "sku": "j416c",
+      "name": "MacBook Pro (16-inch, M2 Max, 2023)",
+      "family": "t6021",
+      "form_factor": "laptop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j416c",
+      "aliases": ["mbp16-m2max"]
+    },
+    {
+      "sku": "j475c",
+      "name": "Mac Studio (M2 Max, 2023)",
+      "family": "t6021",
+      "form_factor": "desktop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j475c",
+      "aliases": ["macstudio-m2max"]
+    },
+    {
+      "sku": "j475d",
+      "name": "Mac Studio (M2 Ultra, 2023)",
+      "family": "t6022",
+      "form_factor": "desktop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j475d",
+      "aliases": ["macstudio-m2ultra"]
+    },
+    {
+      "sku": "j180d",
+      "name": "Mac Pro (M2 Ultra, 2023)",
+      "family": "t6022",
+      "form_factor": "desktop",
+      "status": "untested",
+      "mu_target": "j180d",
+      "aliases": ["macpro-m2ultra"]
+    },
+    {
+      "sku": "j504",
+      "name": "MacBook Pro (14-inch, M3, 2023)",
+      "family": "t8122",
+      "form_factor": "laptop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j504",
+      "aliases": ["mbp14-m3"]
+    },
+    {
+      "sku": "j613",
+      "name": "MacBook Air (13-inch, M3, 2024)",
+      "family": "t8122",
+      "form_factor": "laptop",
+      "status": "bringup",
+      "mu_target": "j613",
+      "aliases": ["mba13-m3"]
+    },
+    {
+      "sku": "j615",
+      "name": "MacBook Air (15-inch, M3, 2024)",
+      "family": "t8122",
+      "form_factor": "laptop",
+      "status": "untested",
+      "mu_target": "j615",
+      "aliases": ["mba15-m3"]
+    },
+    {
+      "sku": "j433",
+      "name": "iMac (24-inch, 2x USB-C, M3, 2023)",
+      "family": "t8122",
+      "form_factor": "imac",
+      "status": "untested",
+      "mu_target": "j433",
+      "aliases": ["imac24-m3-2p"]
+    },
+    {
+      "sku": "j434",
+      "name": "iMac (24-inch, 4x USB-C, M3, 2023)",
+      "family": "t8122",
+      "form_factor": "imac",
+      "status": "untested",
+      "mu_target": "j434",
+      "aliases": ["imac24-m3-4p"]
+    },
+    {
+      "sku": "j514s",
+      "name": "MacBook Pro (14-inch, M3 Pro, 2023)",
+      "family": "t6030",
+      "form_factor": "laptop",
+      "status": "verified",
+      "traits": ["sdxc"],
+      "mu_target": "j514s",
+      "aliases": ["mbp14-m3pro"]
+    },
+    {
+      "sku": "j516s",
+      "name": "MacBook Pro (16-inch, M3 Pro, 2023)",
+      "family": "t6030",
+      "form_factor": "laptop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j516s",
+      "aliases": ["mbp16-m3pro"]
+    },
+    {
+      "sku": "j514c",
+      "name": "MacBook Pro (14-inch, M3 Max, 16-core, 2023)",
+      "family": "t6031",
+      "form_factor": "laptop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j514c",
+      "aliases": ["mbp14-m3max"]
+    },
+    {
+      "sku": "j516c",
+      "name": "MacBook Pro (16-inch, M3 Max, 16-core, 2023)",
+      "family": "t6031",
+      "form_factor": "laptop",
+      "status": "verified",
+      "traits": ["sdxc"],
+      "mu_target": "j516c",
+      "aliases": ["mbp16-m3max"]
+    },
+    {
+      "sku": "j514m",
+      "name": "MacBook Pro (14-inch, M3 Max, 14-core, 2023)",
+      "family": "t6034",
+      "form_factor": "laptop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j514m",
+      "aliases": ["mbp14-m3max-14c"]
+    },
+    {
+      "sku": "j516m",
+      "name": "MacBook Pro (16-inch, M3 Max, 14-core, 2023)",
+      "family": "t6034",
+      "form_factor": "laptop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j516m",
+      "aliases": ["mbp16-m3max-14c"]
+    },
+    {
+      "sku": "j575d",
+      "name": "Mac Studio (M3 Ultra, 2025)",
+      "family": "t6032",
+      "form_factor": "desktop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j575d",
+      "aliases": ["macstudio-m3ultra"]
+    },
+    {
+      "sku": "j604",
+      "name": "MacBook Pro (14-inch, M4, 2024)",
+      "family": "t8132",
+      "form_factor": "laptop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j604",
+      "aliases": ["mbp14-m4"]
+    },
+    {
+      "sku": "j623",
+      "name": "iMac (24-inch, 2x USB-C, M4, 2024)",
+      "family": "t8132",
+      "form_factor": "imac",
+      "status": "untested",
+      "mu_target": "j623",
+      "aliases": ["imac24-m4-2p"]
+    },
+    {
+      "sku": "j624",
+      "name": "iMac (24-inch, 4x USB-C, M4, 2024)",
+      "family": "t8132",
+      "form_factor": "imac",
+      "status": "untested",
+      "mu_target": "j624",
+      "aliases": ["imac24-m4-4p"]
+    },
+    {
+      "sku": "j713",
+      "name": "MacBook Air (13-inch, M4, 2025)",
+      "family": "t8132",
+      "form_factor": "laptop",
+      "status": "bringup",
+      "mu_target": "j713",
+      "aliases": ["mba13-m4"]
+    },
+    {
+      "sku": "j715",
+      "name": "MacBook Air (15-inch, M4, 2025)",
+      "family": "t8132",
+      "form_factor": "laptop",
+      "status": "untested",
+      "mu_target": "j715",
+      "aliases": ["mba15-m4"]
+    },
+    {
+      "sku": "j773g",
+      "name": "Mac mini (M4, 2024)",
+      "family": "t8132",
+      "form_factor": "desktop",
+      "status": "bringup",
+      "mu_target": "j773g",
+      "aliases": ["macmini-m4"]
+    },
+    {
+      "sku": "j614s",
+      "name": "MacBook Pro (14-inch, M4 Pro, 2024)",
+      "family": "t6040",
+      "form_factor": "laptop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j614s",
+      "aliases": ["mbp14-m4pro"]
+    },
+    {
+      "sku": "j616s",
+      "name": "MacBook Pro (16-inch, M4 Pro, 2024)",
+      "family": "t6040",
+      "form_factor": "laptop",
+      "status": "bringup",
+      "traits": ["sdxc"],
+      "mu_target": "j616s",
+      "aliases": ["mbp16-m4pro"]
+    },
+    {
+      "sku": "j773s",
+      "name": "Mac mini (M4 Pro, 2024)",
+      "family": "t6040",
+      "form_factor": "desktop",
+      "status": "untested",
+      "mu_target": null,
+      "aliases": ["macmini-m4pro"]
+    },
+    {
+      "sku": "j614c",
+      "name": "MacBook Pro (14-inch, M4 Max, 2024)",
+      "family": "t6041",
+      "form_factor": "laptop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j614c",
+      "aliases": ["mbp14-m4max"]
+    },
+    {
+      "sku": "j616c",
+      "name": "MacBook Pro (16-inch, M4 Max, 2024)",
+      "family": "t6041",
+      "form_factor": "laptop",
+      "status": "bringup",
+      "traits": ["sdxc"],
+      "mu_target": "j616c",
+      "aliases": ["mbp16-m4max"]
+    },
+    {
+      "sku": "j575c",
+      "name": "Mac Studio (M4 Max, 2025)",
+      "family": "t6041",
+      "form_factor": "desktop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": null,
+      "aliases": ["macstudio-m4max"]
+    },
+    {
+      "sku": "j700",
+      "name": "MacBook Neo (A18 Pro, 2026)",
+      "family": "t8140",
+      "form_factor": "laptop",
+      "status": "untested",
+      "exclude_drivers": ["kbd-backlight"],
+      "mu_target": "j700",
+      "aliases": ["macbook-neo", "neo"]
+    },
+    {
+      "sku": "j704",
+      "name": "MacBook Pro (14-inch, M5, 2025)",
+      "family": "t8142",
+      "form_factor": "laptop",
+      "status": "bringup",
+      "traits": ["sdxc", "wireless-bcm"],
+      "exclude_traits": ["wireless-centauri"],
+      "mu_target": "j704",
+      "aliases": ["mbp14-m5"]
+    },
+    {
+      "sku": "j813",
+      "name": "MacBook Air (13-inch, M5, 2026)",
+      "family": "t8142",
+      "form_factor": "laptop",
+      "status": "verified",
+      "mu_target": "j813",
+      "aliases": ["mba13-m5"]
+    },
+    {
+      "sku": "j815",
+      "name": "MacBook Air (15-inch, M5, 2026)",
+      "family": "t8142",
+      "form_factor": "laptop",
+      "status": "verified",
+      "mu_target": "j815",
+      "aliases": ["mba15-m5"]
+    },
+    {
+      "sku": "j714s",
+      "name": "MacBook Pro (14-inch, M5 Pro, 2026)",
+      "family": "t6050",
+      "form_factor": "laptop",
+      "status": "bringup",
+      "traits": ["sdxc"],
+      "mu_target": "j714s",
+      "aliases": ["mbp14-m5pro"]
+    },
+    {
+      "sku": "j716s",
+      "name": "MacBook Pro (16-inch, M5 Pro, 2026)",
+      "family": "t6050",
+      "form_factor": "laptop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j716s",
+      "aliases": ["mbp16-m5pro"]
+    },
+    {
+      "sku": "j873s",
+      "name": "Mac mini (M5 Pro, 2026)",
+      "family": "t6050",
+      "form_factor": "desktop",
+      "status": "untested",
+      "mu_target": null,
+      "aliases": ["macmini-m5pro"]
+    },
+    {
+      "sku": "j714c",
+      "name": "MacBook Pro (14-inch, M5 Max, 2026)",
+      "family": "t6051",
+      "form_factor": "laptop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j714c",
+      "aliases": ["mbp14-m5max"]
+    },
+    {
+      "sku": "j716c",
+      "name": "MacBook Pro (16-inch, M5 Max, 2026)",
+      "family": "t6051",
+      "form_factor": "laptop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": "j716c",
+      "aliases": ["mbp16-m5max"]
+    },
+    {
+      "sku": "j775c",
+      "name": "Mac Studio (M5 Max, 2026)",
+      "family": "t6051",
+      "form_factor": "desktop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": null,
+      "aliases": ["macstudio-m5max"]
+    },
+    {
+      "sku": "j775d",
+      "name": "Mac Studio (M5 Ultra, 2026)",
+      "family": "t6050",
+      "marketing_chip": "M5 Ultra",
+      "form_factor": "desktop",
+      "status": "untested",
+      "traits": ["sdxc"],
+      "mu_target": null,
+      "aliases": ["macstudio-m5ultra"]
+    },
+    {
+      "sku": "j804",
+      "name": "MacBook Pro (14-inch, M6, 2026)",
+      "family": "t8152",
+      "form_factor": "laptop",
+      "status": "bringup",
+      "traits": ["sdxc"],
+      "mu_target": "j804",
+      "aliases": ["mbp14-m6"]
+    },
+    {
+      "sku": "j873g",
+      "name": "Mac mini (M6, 2026)",
+      "family": "t8152",
+      "form_factor": "desktop",
+      "status": "untested",
+      "mu_target": null,
+      "mu_hint": "MacMini2026Pkg (Tools/build-j873-native.sh / stuart_build)",
+      "aliases": ["j873", "macmini-m6"]
+    }
+  ]
+}

@@ -189,6 +189,19 @@ drivers/AppleAgxWddm/tests/run-host-tests.sh
 
 ### Cross-Build ARM64 Drivers on macOS
 
+Build the exact ARM64 driver set for any Apple Silicon Mac SKU in parallel
+(see [`docs/mac-sku-profiles.md`](docs/mac-sku-profiles.md)):
+
+```sh
+tools/driver profile list
+tools/driver profile show j516c
+
+AURORA_ASAHI_WORKSPACE=/path/to/asahi-workspace \
+  tools/driver profile build j516c --jobs 8
+```
+
+Or build an individual driver directly:
+
 ```sh
 WDK_ROOT=/path/to/wdk-arm64-26100.6584/package/c \
 SDK_ROOT=/path/to/windows-sdk-cpp-26100.6584/package/c \
@@ -218,8 +231,8 @@ with `pnputil /add-driver <driver>.inf /install`.
 | [`targets/`](targets/) | Per-machine manifests and profiles (`j414s`, `j514s`, `j714s`) |
 | [`integration/`](integration/) | Host/hardware integration and differential test harnesses |
 | [`tests/`](tests/) | Repo-wide host contracts, platform test runner, and `check-kernel-safety.py` |
-| [`tools/`](tools/) | Unified driver CLI (`tools/driver`), signing, packaging, and firmware staging |
-| [`docs/`](docs/) | Architecture notes, subsystem guides, and [`driver-unification.md`](docs/driver-unification.md) |
+| [`tools/`](tools/) | Unified driver CLI (`tools/driver`), [Mac SKU build profiles](docs/mac-sku-profiles.md) (`tools/profiles/`), signing, packaging, and firmware staging |
+| [`docs/`](docs/) | Architecture notes, subsystem guides, [`mac-sku-profiles.md`](docs/mac-sku-profiles.md), and [`driver-unification.md`](docs/driver-unification.md) |
 | [`LICENSES/`](LICENSES/) | Full license texts (`MIT.txt`, `GPL-2.0-only.txt`, `Apache-2.0.txt`) |
 
 ---
