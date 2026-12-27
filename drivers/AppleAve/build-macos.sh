@@ -1,6 +1,6 @@
 #!/bin/zsh
 # SPDX-License-Identifier: MIT
-# Cross-build and test-sign AppleAve.sys (ARM64 Windows kernel driver for M5 / T8142 AVE).
+# Cross-build and test-sign AppleAve.sys (KMDF 1.33, ARM64) + AppleAve.inf.
 set -euo pipefail
 
 driver=${0:A:h}
@@ -16,9 +16,13 @@ out=${OUT_DIR:-$project_dir/build/apple-ave}
 shim=$out/wdk-clang-include
 wdk_include=$wdk/Include/10.0.26100.0
 sdk_include=$sdk/Include/10.0.26100.0
+wdf_include=$wdk/Include/wdf/kmdf/1.33
+wdf_lib=$wdk/Lib/wdf/kmdf/ARM64/1.33
 wdk_lib=$wdk/Lib/10.0.26100.0/km/ARM64
 
-for required in "$compiler" "$linker" "$readobj" "$wdk_lib/ntoskrnl.lib" "$wdk_lib/wdmsec.lib"; do
+for required in "$compiler" "$linker" "$readobj" \
+    "$wdf_lib/wdfdriverentry.lib" "$wdf_lib/wdfldr.lib" \
+    "$wdk_lib/ntoskrnl.lib" "$wdk_lib/wdmsec.lib"; do
     [[ -e $required ]] || { print -u2 "missing dependency: $required"; exit 2; }
 done
 
@@ -29,6 +33,7 @@ sed -i '' 's/\&##_variable/\&_variable/' "$shim/wdm.h"
 typeset -a includes flags sources objects
 includes=(
     /I "$shim"
+    /I "$wdf_include"
     /I "$wdk_include/km/crt"
     /I "$wdk_include/km"
     /I "$wdk_include/shared"
@@ -56,7 +61,8 @@ flags=(
     /clang:-Wno-extra-tokens
     /clang:-Wno-static-in-inline
     /clang:-Wno-microsoft-include
-    /D_ARM64_ /DARM64 /D_WIN64 /D_KERNEL_MODE
+    /D_ARM64_ /DARM64 /D_WIN64 /D_KERNEL_MODE /DPOOL_NX_OPTIN=1
+    /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=33
     /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00
 )
 
@@ -76,9 +82,10 @@ done
     /stack:0x40000 /guard:cf /nodefaultlib /tsaware:no /integritycheck \
     /merge:memcmp_=.text /merge:memcpy_=.text /merge:memmove_=.text \
     /merge:memset_=.text /section:.text,ERP /section:.rdata,RP \
-    /section:.data,RWP /section:.pdata,RP /entry:DriverEntry \
+    /section:.data,RWP /section:.pdata,RP /entry:FxDriverEntry \
     /debug:full /timestamp:0 "/out:$out/AppleAve.unsigned.sys" \
     "/pdb:$out/AppleAve.pdb" $objects \
+    "$wdf_lib/wdfdriverentry.lib" "$wdf_lib/wdfldr.lib" \
     "$wdk_lib/ntoskrnl.lib" "$wdk_lib/hal.lib" "$wdk_lib/wdmsec.lib" \
     "$wdk_lib/libcntpr.lib" "$wdk_lib/bufferoverflowfastfailk.lib"
 
@@ -92,6 +99,15 @@ osslsigncode sign \
     -in "$out/AppleAve.unsigned.sys" \
     -out "$out/AppleAve.sys"
 
-"$readobj" --file-headers "$out/AppleAve.sys" | grep -E "Machine:|Characteristics"
-shasum -a 256 "$out/AppleAve.sys"
+sed 's/\$ARCH\$/arm64/g' "$driver/AppleAve.inx" > "$out/AppleAve.inf"
+
+sys_headers=$("$readobj" --file-headers --coff-imports "$out/AppleAve.sys")
+[[ $sys_headers == *IMAGE_FILE_MACHINE_ARM64* &&
+   $sys_headers == *"Name: WDFLDR.SYS"* ]] || {
+    print -u2 "AppleAve.sys architecture or KMDF import is invalid"
+    exit 3
+}
+
+print -- "$sys_headers" | grep -E "Machine:|Characteristics|Name: WDFLDR.SYS"
+shasum -a 256 "$out/AppleAve.sys" "$out/AppleAve.inf"
 print "Built and signed: $out/AppleAve.sys"

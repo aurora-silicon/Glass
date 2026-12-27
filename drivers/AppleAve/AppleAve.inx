@@ -1,0 +1,63 @@
+; SPDX-License-Identifier: MIT
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+DriverVer   = 12/27/2026,0.2.0.0
+CatalogFile = AppleAve.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleAve.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleAve.DeviceDesc% = AppleAve_Install, ACPI\AURAAVE0
+%AppleAve.DeviceDesc% = AppleAve_Install, ROOT\AURAAVE0
+
+[AppleAve_Install.NT]
+CopyFiles = DriverCopyFiles
+
+[DriverCopyFiles]
+AppleAve.sys
+
+[AppleAve_Install.NT.HW]
+AddReg = AppleAve_Security_AddReg
+
+[AppleAve_Security_AddReg]
+; Base PDO security (driver also applies LPAC S-1-15-2-2 DACL to FDO, PDO, and control devices at runtime).
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(A;;GRGW;;;AC)"
+
+[AppleAve_Install.NT.Services]
+AddService = AppleAve, %SPSVCINST_ASSOCSERVICE%, AppleAve_Service
+
+[AppleAve_Service]
+DisplayName   = %AppleAve.ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\AppleAve.sys
+
+[AppleAve_Install.NT.Wdf]
+KmdfService = AppleAve, AppleAve_Wdf
+
+[AppleAve_Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderName           = "Aurora Silicon"
+ManufacturerName       = "Aurora Silicon"
+DiskName               = "Aurora Silicon Apple Video Encoder Driver Disk"
+AppleAve.DeviceDesc    = "Apple Hardware Video Encoder (AVE)"
+AppleAve.ServiceDesc   = "Apple Hardware Video Encoder (AVE) Driver"

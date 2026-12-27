@@ -186,6 +186,45 @@ class KmdfInfBindingTests(unittest.TestCase):
         self.assertIn("[AppleDart_WdfSection]", text)
         self.assertIn("KmdfLibraryVersion = 1.33", text)
 
+    def test_apple_avd_and_ave_bind_kmdf_and_preserve_caller_context(self) -> None:
+        """AppleAvd and AppleAve must bind KMDF 1.33 ACPI/ROOT PnP cleanly.
+
+        Both map user-mode DMA views (MmMapLockedPagesSpecifyCache UserMode),
+        so they must register EvtIoInCallerContext, use KMDF WDFFILEOBJECT
+        contexts instead of touching WDM FileObject->FsContext/FsContext2,
+        rely on KMDF D0Entry/D0Exit instead of \\Callback\\PowerState, and
+        preserve the LPAC DACL.
+        """
+        specs = (
+            ("AppleAvd", "ACPI\\AURAAVD0", "ROOT\\AURAAVD0",
+             "[AppleAvd_Install.NT.Wdf]", "KmdfService = AppleAvd, AppleAvd_Wdf",
+             "[AppleAvd_Wdf]"),
+            ("AppleAve", "ACPI\\AURAAVE0", "ROOT\\AURAAVE0",
+             "[AppleAve_Install.NT.Wdf]", "KmdfService = AppleAve, AppleAve_Wdf",
+             "[AppleAve_Wdf]"),
+        )
+        for name, acpi_hid, root_hid, wdf_sec, kmdf_svc, wdf_ver_sec in specs:
+            with self.subTest(driver=name):
+                inx_path = DRIVERS / name / f"{name}.inx"
+                self.assertTrue(inx_path.is_file(), f"missing {inx_path}")
+                inx = inx_path.read_text(encoding="utf-8")
+                self.assertIn(acpi_hid, inx)
+                self.assertIn(root_hid, inx)
+                self.assertIn(wdf_sec, inx)
+                self.assertIn(kmdf_svc, inx)
+                self.assertIn(wdf_ver_sec, inx)
+                self.assertIn("KmdfLibraryVersion = 1.33", inx)
+
+                src = (DRIVERS / name / f"{name}.c").read_text(encoding="utf-8")
+                self.assertIn("WdfDriverCreate", src)
+                self.assertIn("WdfDeviceInitSetIoInCallerContextCallback", src)
+                self.assertIn("WdfFileObjectWdfCanUseFsContext2", src)
+                self.assertIn("ExInitializeDriverRuntime(DrvRtPoolNxOptIn)", src)
+                self.assertNotIn("->FsContext2", src)
+                self.assertNotIn("->FsContext", src)
+                self.assertNotIn("PowerCallbackObj", src)
+                self.assertNotIn("Callback\\\\PowerState", src)
+
 
 class WifiCxInfPlumbingTests(unittest.TestCase):
     """A WiFiCx miniport must pull in the inbox virtual WiFi bus.
