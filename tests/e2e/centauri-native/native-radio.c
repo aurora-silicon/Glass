@@ -11,11 +11,14 @@
 #include "CentauriWifi.h"
 #include "native.h"
 static ULONGLONG Clock;
+ULONGLONG ReplayInterruptTime(void);
 static VOID ReplaySystemTime(PLARGE_INTEGER Time) {
     Time->QuadPart = 130000000000000000ULL + Clock * 10000;
 }
 #undef KeQuerySystemTime
 #define KeQuerySystemTime ReplaySystemTime
+#undef KeQueryInterruptTime
+#define KeQueryInterruptTime ReplayInterruptTime
 #include "CentauriWifiRadio.c"
 #undef KeQuerySystemTime
 
@@ -65,6 +68,11 @@ static ULONG ScanStart;
 VOID (*FwTickHook)(ULONGLONG Now);
 static BOOLEAN InHook;
 
+static BOOLEAN IrqOn, IrqMuted, IrqRaise;
+static ULONG DataDoorbells;
+static VOID (*IrqNotify)(PVOID Context);
+static PVOID IrqContext;
+
 typedef struct _FW_ITEM {
     ULONGLONG Due;
     ULONG Order;
@@ -94,6 +102,14 @@ static VOID FwRecovery(PVOID Lease, ULONG Reason, BOOLEAN Capture) {
     UNREFERENCED_PARAMETER(Lease); UNREFERENCED_PARAMETER(Reason);
     ++Recoveries; RecoveryCapture = Capture;
 }
+static BOOLEAN FwRegisterInterrupt(PVOID Lease, VOID (*Notify)(PVOID Context), PVOID Context) {
+    UNREFERENCED_PARAMETER(Lease);
+    IrqNotify = Notify; IrqContext = Context;
+    return TRUE;
+}
+VOID FwSetInterrupts(BOOLEAN On) { IrqOn = On; }
+VOID FwMuteInterrupts(BOOLEAN Mute) { IrqMuted = Mute; }
+BOOLEAN FwInterruptRegistered(void) { return IrqNotify != NULL; }
 ULONGLONG ReplayInterruptTime(void) { return Clock * 10000; }
 ULONG ReplayRegisterRead(volatile ULONG *Register) {
     return (PUCHAR)Register == Device.Bus.Bar + Device.Bus.ExecRegister ? Exec : 2;
@@ -239,6 +255,7 @@ VOID CenDoorbell(CEN_DEVICE *C, ULONG R, ULONG V) {
     if (C->Faulted) { CenFaultAt(C, STATUS_DEVICE_CONFIGURATION_ERROR, 0xfe0003u); return; }
     ++Doorbells;
     if (R == 0x1004) ++ControlDoorbells;
+    if (R == 0x1030 || R == 0x1050) ++DataDoorbells;
 }
 NTSTATUS CenMessage(CEN_DEVICE *C, const VOID *M, USHORT L) {
     const UCHAR *m = M;
@@ -410,11 +427,16 @@ VOID FwStep(void) {
             default: break;
             }
             if (!done) break; /* ring not posted yet: retry on a later step */
+            IrqRaise = TRUE;
             Items[best] = Items[--ItemCount];
         }
     }
     ScanTx(24);
     ScanTx(25);
+    if (IrqRaise) {
+        IrqRaise = FALSE;
+        if (IrqNotify && !IrqMuted) OsInterrupt(IrqNotify, IrqContext);
+    }
     if (FwTickHook && !InHook) {
         InHook = TRUE;
         FwTickHook(Clock);
@@ -452,6 +474,7 @@ VOID FwReset(void) {
     RtlZeroMemory(Producer, sizeof(Producer));
     Clock = 100;
     CommandCount = CommandSeen = TxCount = RingOpenCount = ItemCount = ItemOrder = 0;
+    IrqMuted = IrqRaise = FALSE; IrqNotify = NULL; IrqContext = NULL; DataDoorbells = 0;
     Recoveries = Quiesces = Frees = Releases = ModelErrors = RxNoBuffer = Doorbells = ControlDoorbells = 0;
     RecoveryCapture = FALSE;
     Exec = 2;
@@ -507,6 +530,7 @@ VOID FwBind(PVOID DeviceHandle, PVOID Lock, PVOID Timer) {
     Device.Bus.Platform.Free = FwFree;
     Device.Bus.Platform.Release = FwRelease;
     Device.Bus.Platform.RequestRecovery = FwRecovery;
+    if (IrqOn) Device.Bus.RegisterInterrupt = FwRegisterInterrupt;
     Device.Bus.Published = TRUE;
     Device.Bus.Running = TRUE; /* CenStart completed (not modelled) */
     /* WifiPrepare loads the registry tunables before the capabilities; the
@@ -588,3 +612,13 @@ BOOLEAN FwReady(void) { return Device.Ready; }
 VOID FwSetReady(BOOLEAN Ready) { Device.Ready = Ready; }
 VOID FwSetStopping(LONG Stopping) { InterlockedExchange(&Device.Stopping, Stopping); }
 ULONG FwControlDoorbells(void) { return ControlDoorbells; }
+ULONG FwDataDoorbells(void) { return DataDoorbells; }
+VOID FwInterruptStart(void) { WifiInterruptStart(&Device); }
+VOID FwSetDisplayOff(LONG Off) { InterlockedExchange(&Device.DisplayOff, Off); }
+VOID FwSetDataTimer(PVOID Timer) { Device.DataTimer = (WDFTIMER)Timer; }
+VOID FwIrq(FW_IRQ *I) {
+    ULONG r[WIFI_INTERRUPT_RECORD];
+    (void)WifiInterruptSnapshot(&Device, r);
+    I->Taken = r[1] & 1; I->Live = (r[1] >> 8) & 1; I->Off = (r[1] >> 16) & 1;
+    I->Count = r[2]; I->Polls = r[3]; I->DataPasses = r[4]; I->Late = r[5]; I->Missed = r[6];
+}

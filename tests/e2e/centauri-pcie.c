@@ -17,6 +17,30 @@ static void delay(void *p,unsigned us){((struct model *)p)->now+=us;}
 #ifdef CEN_ADV_PORT_IDLE
 static uint64_t now(void *p){return ((struct model *)p)->now;}
 static int named(const char *a,const char *b){return !strcmp(a,b);}
+/* BUS.md I1-I5: where the port and the functions send their interrupts. */
+#define MEMORY(f) (0x20000000u+(f)*0x400u)
+static int routes(unsigned s,uint32_t off,uint32_t v) {
+    return s==M_PORT && ((off==0x124 && (v&1)) || (v && (off==0x16c || (off>=0x3800 && off<0x3c00))));
+}
+static void watch_route(struct model *m,unsigned s,unsigned f,uint32_t off,unsigned width,uint32_t v) {
+    print_write(m,s,f,off,width,v);
+    /* The port cycle clears the routing. Only a port that was asked for an
+     * interrupt gets one, and never while the function could raise it. */
+    if(routes(s,off,v)){CHECK(!strncmp(m->fault,"irq",3));CHECK(!(m->cfg[1][0xa0/4]&0x00010000));}
+}
+static void check_msi(const struct model *m,unsigned f,uint32_t address,uint32_t data) {
+    CHECK(m->cfg[f][0xa4/4]==address && !m->cfg[f][0xa8/4] && (m->cfg[f][0xac/4]&0xffff)==data);
+    CHECK(m->cfg[f][0xa0/4]&0x00010000);
+}
+static void check_route(const struct model *m,const struct cen_pcie *p,int on) {
+    unsigned i;
+    CHECK(p->irq_on==(on?1u:0u) && !!(p->advisory&CEN_ADV_NO_IRQ)==(p->irq && !on));
+    CHECK(m->port[0x16c/4]==(on?CEN_MSI_ADDRESS:0) && (m->port[0x124/4]&1)==(on?1u:0u));
+    for(i=0;on && i<32;i++)CHECK(m->port[0x3800/4+i]==0x80000000u);
+    /* Control and Bluetooth keep their memory pages whatever Wi-Fi does. */
+    check_msi(m,0,MEMORY(0),0xa5a0);check_msi(m,2,MEMORY(2),0xa7a0);
+    if(on)check_msi(m,1,CEN_MSI_ADDRESS,0);else check_msi(m,1,MEMORY(1),0xa6a0);
+}
 static unsigned relinks;
 /* Aura's guest relink as the hypervisor performs it: SMC N1 reset and port
  * sequence, buses restored, Control BAR assigned, endpoint in cold ROM. */
@@ -40,6 +64,7 @@ int main(int argc,char **argv) {
     CHECK(argc==2 && m);c=argv[1];memset(&p,0,sizeof(p));
     model_init(m,c);m->on_write=print_write;
 #ifdef CEN_ADV_PORT_IDLE
+    m->on_write=watch_route;if(!strncmp(c,"irq",3))p.irq=1;
     if(!strncmp(c,"relink-",7))io.relink=relink;
 #endif
     result=cen_pcie_init(&p,&io);
@@ -107,15 +132,32 @@ int main(int argc,char **argv) {
     } else CHECK(p.advisory==0);
     if(named(c,"bar-readback"))m->cfg[1][0x10/4]=0x88000004;
     for(i=0;i<3;i++) {
-        result=cen_pcie_prepare(&p,i,0x20000000+i*0x400);
+        result=cen_pcie_prepare(&p,i,MEMORY(i));
+        if(i==1 && named(c,"irq-io")) {
+            /* The register bus itself failed: the function stays silent. */
+            CHECK(result!=0 && p.failed && !(m->cfg[i][0xa0/4]&0x00010000) && !(m->cfg[i][1]&4));goto done;
+        }
         if(i==1 && (named(c,"msi-readback") || named(c,"bar-readback"))) {
             CHECK(result!=0 && !(m->cfg[i][1]&4));goto done;
         }
         CHECK(result==0);
     }
-    before=m->reset;result=cen_pcie_quiet(&p,1);
+    check_route(m,&p,named(c,"irq"));
+    if(named(c,"irq")) {
+        /* The firmware boot cycles the port once more: nothing is left of the
+         * routing until the function is prepared again, and each time the port
+         * is asked anew whether it takes it. */
+        static const char *const next[]={"irq","irq-no-map","irq"};unsigned n;
+        for(n=0;n<3;n++) {
+            m->fault=next[n];CHECK(cen_pcie_cycle(&p)==0 && !m->port[0x16c/4] && !m->port[0x3800/4]);
+            if(n==2)m->cfg[1][0xa0/4]|=0x00010000; /* Left on by whoever had it before. */
+            for(i=0;i<3;i++)CHECK(cen_pcie_prepare(&p,i,MEMORY(i))==0);
+            check_route(m,&p,n!=1);
+        }
+    }
+    before=m->reset;i=m->flr;result=cen_pcie_quiet(&p,1);
     if(named(c,"no-flr") || named(c,"pending"))CHECK(result!=0 && m->flr==0);
-    else CHECK(result==0 && m->flr==1 && (m->cfg[2][1]&4));
+    else CHECK(result==0 && m->flr==i+1 && (m->cfg[2][1]&4));
     CHECK(m->reset==before);CHECK(cen_pcie_quiet(&p,-1)==0 && m->down && cen_pcie_cold(&p)!=0);
 done:
     printf("{\"case\":\"%s\",\"result\":\"passed\",\"writes\":%u,\"resets\":%u,\"flr\":%u,"

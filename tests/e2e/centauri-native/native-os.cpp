@@ -46,7 +46,7 @@ ULONG NetFunctionCount = NetFunctionTableNumEntries;
 ULONGLONG __security_cookie = 0xfeedface12345678ULL;
 
 /* Production entry points that are not declared in a shared header. */
-EVT_WDF_TIMER WifiTimer;
+EVT_WDF_TIMER WifiTimer, WifiDataTimer;
 EVT_WDF_DEVICE_D0_EXIT WifiExit;
 EVT_WDF_DEVICE_RELEASE_HARDWARE WifiRelease;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL WifiIoctl;
@@ -272,6 +272,7 @@ struct FakeObject {
     BOOLEAN Deleted, Armed, Queued, Started, Stopped, Held, Receive;
     ULONG Owner;
     LONG Refs;
+    ULONGLONG Due; /* armed timers with OsSetInterrupts: us */
     PVOID Buffer;
     SIZE_T Length;
     PFN_WDF_WORKITEM WorkFunc;
@@ -282,7 +283,10 @@ static FakeObject Objects[4096];
 static ULONG ObjectCount;
 static __declspec(align(16)) UCHAR ContextArena[0x10000];
 static SIZE_T ContextTop;
-static FakeObject *Device, *BusLock, *Timer, *Worker, *Adapter, *TxQueue, *RxQueue, *IoQueue;
+static FakeObject *Device, *BusLock, *Timer, *DataTimer, *Worker, *Adapter, *TxQueue, *RxQueue, *IoQueue;
+static BOOLEAN Interrupts;
+static ULONG SubUs; /* within the current millisecond of FwNow */
+static ULONGLONG NowUs(void) { return FwNow() * 1000 + SubUs; }
 static PFN_WIFI_DEVICE_SEND_COMMAND SendCommand;
 static PFN_WIFI_DEVICE_CREATE_ADAPTER CreateAdapter;
 static NET_ADAPTER_DATAPATH_CALLBACKS Datapath;
@@ -384,11 +388,12 @@ static VOID WaitLockRelease(PWDF_DRIVER_GLOBALS, WDFWAITLOCK Lock) {
     if (HeldBy[Thread]) --HeldBy[Thread];
 }
 static BOOLEAN TimerStart(PWDF_DRIVER_GLOBALS, WDFTIMER T, LONGLONG Due) {
-    UNREFERENCED_PARAMETER(Due);
     FakeObject *o = Obj(T, KTimer, "timer handle");
     if (!o) return FALSE;
     BOOLEAN was = o->Armed;
+    if (Due >= 0) ShimError("timer started with an absolute time");
     o->Armed = TRUE;
+    o->Due = NowUs() + (ULONGLONG)(-Due) / 10;
     return was;
 }
 static BOOLEAN TimerStop(PWDF_DRIVER_GLOBALS, WDFTIMER T, BOOLEAN Wait) {
@@ -744,6 +749,8 @@ struct OsQueue {
     UCHAR ExemptionAction[RING_N];
     __declspec(align(16)) UCHAR Buffers[RING_N][4096];
     ULONG Tokens[RING_N];
+    BOOLEAN Awake, Enabled; /* OsSetInterrupts: has to be advanced; waits for a notification */
+    ULONG Advances;
 };
 static OsQueue Queues[2];
 static ULONG TxToken;
@@ -869,11 +876,31 @@ static VOID Extension(PNET_DRIVER_GLOBALS, NETPACKETQUEUE Q, NET_EXTENSION_QUERY
     ReplayNote("driver queried a packet extension the Windows model does not provide");
 }
 static ULONG TxNotifies, RxNotifies;
+extern "C" VOID (*OsArmHook)(BOOLEAN Receive) = NULL;
+extern "C" VOID (*OsNotifyHook)(BOOLEAN Receive) = NULL;
+static VOID Notified(OsQueue *Q) {
+    Q->Awake = TRUE;
+    Q->Enabled = FALSE;
+    if (OsNotifyHook) OsNotifyHook(Q->Receive);
+}
 static VOID TxNotify(PNET_DRIVER_GLOBALS, NETPACKETQUEUE Q) {
-    if (QueueOf(Q, "TX notify of an unknown queue")) ++TxNotifies;
+    OsQueue *q = QueueOf(Q, "TX notify of an unknown queue");
+    if (q) { ++TxNotifies; Notified(q); }
 }
 static VOID RxNotify(PNET_DRIVER_GLOBALS, NETPACKETQUEUE Q) {
-    if (QueueOf(Q, "RX notify of an unknown queue")) ++RxNotifies;
+    OsQueue *q = QueueOf(Q, "RX notify of an unknown queue");
+    if (q) { ++RxNotifies; Notified(q); }
+}
+
+extern "C" VOID OsSetInterrupts(BOOLEAN On) { Interrupts = On; FwSetInterrupts(On); }
+extern "C" VOID OsInterrupt(VOID (*Notify)(PVOID Context), PVOID Context) {
+    KIRQL old = Irql;
+    if (old > DISPATCH_LEVEL) ShimError("interrupt while above DISPATCH_LEVEL");
+    if (Device && Device->Deleted) ShimError("interrupt after the device is gone");
+    Irql = DISPATCH_LEVEL;
+    Notify(Context);
+    if (Irql != DISPATCH_LEVEL) ShimError("interrupt callback changed the IRQL");
+    Irql = old;
 }
 
 /* ------------------------------------------------------------ boot */
@@ -966,7 +993,9 @@ extern "C" VOID OsBoot(void) {
     WaitLocksHeld = 0;
     HeldBy[0] = HeldBy[1] = 0;
     Thread = 0;
-    Device = BusLock = Timer = Worker = Adapter = TxQueue = RxQueue = IoQueue = NULL;
+    SubUs = 0;
+    OsArmHook = OsNotifyHook = NULL;
+    Device = BusLock = Timer = DataTimer = Worker = Adapter = TxQueue = RxQueue = IoQueue = NULL;
     SendCommand = NULL;
     CreateAdapter = NULL;
     memset(&Datapath, 0, sizeof(Datapath));
@@ -994,6 +1023,10 @@ extern "C" VOID OsBoot(void) {
     Timer = NewObject(KTimer, Device);
     IoQueue = NewObject(KIoQueue, Device);
     FwBind(Device, BusLock, Timer);
+    if (Interrupts) {
+        DataTimer = NewObject(KTimer, Device);
+        FwSetDataTimer(DataTimer);
+    }
     if (!NT_SUCCESS(WifiCredentialInitialize(FwDevice()))) ShimError("credential waiter queue");
 }
 extern "C" PVOID OsDevice(void) { return Device; }
@@ -1020,6 +1053,7 @@ static VOID PostRx(void) {
     OsQueue *q = &Queues[1];
     NET_RING *p = PacketRing(q), *f = FragmentRing(q);
     if (!RxPosting) return;
+    if (p->EndIndex != ((p->BeginIndex + RING_N - 1) & (RING_N - 1))) q->Awake = TRUE;
     ULONG target = (p->BeginIndex + RING_N - 1) & (RING_N - 1);
     while (p->EndIndex != target) {
         ULONG i = p->EndIndex;
@@ -1063,8 +1097,15 @@ extern "C" VOID OsSetRxPosting(BOOLEAN Post) {
     NET_RING *p = PacketRing(q), *f = FragmentRing(q);
     p->EndIndex = p->BeginIndex;
     f->EndIndex = f->BeginIndex;
+    q->Awake = TRUE;
 }
-extern "C" VOID OsArmTimer(void) { Timer->Armed = TRUE; }
+/* The end of WifiEnter, which the rig does not run. */
+extern "C" VOID OsArmTimer(void) {
+    if (Interrupts) FwInterruptStart();
+    Timer->Armed = TRUE;
+    Timer->Due = NowUs();
+    if (DataTimer) { DataTimer->Armed = TRUE; DataTimer->Due = NowUs(); }
+}
 extern "C" BOOLEAN OsTimerArmed(void) { return Timer && Timer->Armed; }
 extern "C" VOID OsRunWorker(void) {
     for (ULONG n = 0; Worker && Worker->Queued && n < 64; ++n) {
@@ -1130,20 +1171,8 @@ extern "C" VOID OsAdvanceTx(void) {
         }
     }
 }
-extern "C" VOID OsAdvanceQueues(void) {
-    OsQueue *t = &Queues[0], *r = &Queues[1];
-    if (t->Object && t->Object->Started && !t->Object->Stopped) {
-        NET_RING *p = PacketRing(t);
-        ULONG before = p->BeginIndex;
-        if (before != p->EndIndex) {
-            t->Object->Queue.EvtAdvance((NETPACKETQUEUE)t->Object);
-            for (ULONG i = before; i != p->BeginIndex; i = (i + 1) & (RING_N - 1))
-                if (TxReturnCount < RTL_NUMBER_OF(TxReturns)) {
-                    TxReturns[TxReturnCount].Token = t->Tokens[i];
-                    TxReturns[TxReturnCount++].Ignore = NetRingGetPacketAtIndex(p, i)->Ignore;
-                }
-        }
-    }
+static VOID AdvanceRx(void) {
+    OsQueue *r = &Queues[1];
     if (r->Object && r->Object->Started && !r->Object->Stopped) {
         NET_RING *p = PacketRing(r), *f = FragmentRing(r);
         ULONG before = p->BeginIndex;
@@ -1199,6 +1228,33 @@ extern "C" VOID OsAdvanceQueues(void) {
         PostRx();
     }
 }
+extern "C" VOID OsAdvanceQueues(void) {
+    OsAdvanceTx();
+    AdvanceRx();
+}
+/* One queue as NetAdapterCx runs it: advance while that moves packets, then
+ * ask for a notification and sleep. */
+static VOID RunQueue(OsQueue *Q) {
+    for (ULONG n = 0; Q->Awake && Q->Object && Q->Object->Started && !Q->Object->Stopped; ++n) {
+        NET_RING *p = PacketRing(Q);
+        ULONG before = p->BeginIndex;
+        if (n > 256) { ShimError("packet queue never comes to rest"); break; }
+        Q->Awake = FALSE;
+        if (Q->Enabled) { /* woken by Windows, not by the driver */
+            Q->Enabled = FALSE;
+            Q->Object->Queue.EvtSetNotificationEnabled((NETPACKETQUEUE)Q->Object, FALSE);
+        }
+        ++Q->Advances;
+        if (Q->Receive) AdvanceRx();
+        else OsAdvanceTx();
+        if (p->BeginIndex != before) { Q->Awake = TRUE; continue; }
+        if (Q->Awake) continue;
+        if (OsArmHook) OsArmHook(Q->Receive);
+        Q->Enabled = TRUE;
+        Q->Object->Queue.EvtSetNotificationEnabled((NETPACKETQUEUE)Q->Object, TRUE);
+    }
+}
+extern "C" ULONG OsAdvances(BOOLEAN Receive) { return Queues[Receive != FALSE].Advances; }
 extern "C" ULONG OsTxSubmit(const UCHAR *Frame, ULONG Length) {
     OsQueue *q = &Queues[0];
     NET_RING *p = PacketRing(q), *f = FragmentRing(q);
@@ -1247,6 +1303,7 @@ extern "C" ULONG OsTxSubmit(const UCHAR *Frame, ULONG Length) {
     q->Tokens[i] = ++TxToken;
     p->EndIndex = (i + 1) & (RING_N - 1);
     f->EndIndex = p->EndIndex;
+    q->Awake = TRUE;
     ReplayHex("windows-tx", Frame, Length);
     return TxToken;
 }
@@ -1254,9 +1311,28 @@ extern "C" ULONG OsTxReturnCount(void) { return TxReturnCount; }
 extern "C" const OS_TX_RETURN *OsTxReturn(ULONG I) { return I < TxReturnCount ? &TxReturns[I] : NULL; }
 extern "C" ULONG OsRxCount(void) { return RxCount; }
 extern "C" const OS_RX *OsRx(ULONG I) { return I < RxCount ? &RxLog[I] : NULL; }
+static VOID RunDue(FakeObject *T, PFN_WDF_TIMER Function, KIRQL Level) {
+    if (!T || !T->Armed || T->Due > NowUs()) return;
+    T->Armed = FALSE;
+    Irql = Level;
+    Function((WDFTIMER)T);
+    if (Irql != Level) ShimError("timer callback changed the IRQL");
+    Irql = PASSIVE_LEVEL;
+}
 extern "C" VOID OsPump(ULONG Ms) {
     while (Ms--) {
         FwAdvance(1);
+        if (Interrupts) {
+            for (SubUs = 0; SubUs < 1000; SubUs += 250) {
+                RunDue(DataTimer, WifiDataTimer, DISPATCH_LEVEL);
+                RunDue(Timer, WifiTimer, PASSIVE_LEVEL);
+                OsRunWorker();
+                RunQueue(&Queues[0]);
+                RunQueue(&Queues[1]);
+            }
+            SubUs = 0;
+            continue;
+        }
         if (Timer->Armed) {
             Timer->Armed = FALSE;
             WifiTimer((WDFTIMER)Timer);

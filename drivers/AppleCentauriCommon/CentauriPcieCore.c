@@ -94,7 +94,7 @@ static void snapshot(struct cen_pcie *p,uint16_t exp,uint32_t endpoint) {
 int cen_pcie_init(struct cen_pcie *p,const struct cen_pcie_io *io) {
     uint32_t id,link;uint16_t exp;
     if(!p || !io || !io->read || !io->write || !io->delay_us || p->ready)return -1;
-    p->io=*io;p->step=1;p->msi_multi=0;
+    p->io=*io;p->step=1;p->msi_multi=0;p->irq_on=0;
     if(rd(p,CEN_ECAM,3,0,4,&id))return -1;p->last=id;
     if(p->t8152 ? ((id&0xffff)!=0x106b || (id>>16)<0x1000 || (id>>16)>0x10ff) : id!=0x100c106b)return -1;
     p->step=2;if(rd(p,CEN_PAD,0,0,4,&p->pad) || (p->pad&(1u<<21)))return -1;
@@ -244,18 +244,42 @@ int cen_pcie_cold(struct cen_pcie *p) {
     }
     return 0;
 }
+/* All 32 vectors to interrupt 0 of the port (BUS.md I3): 0 routed, 1 the port
+ * did not take it, <0 transport error. */
+static int route(struct cen_pcie *p) {
+    unsigned i;uint32_t v;
+    if(wr(p,CEN_PORT,0,0x16c,4,CEN_MSI_ADDRESS) || rd(p,CEN_PORT,0,0x16c,4,&v))return -1;
+    if(v!=CEN_MSI_ADDRESS)return 1;
+    for(i=0;i<32;i++) {
+        if(wr(p,CEN_PORT,0,0x3800+4*i,4,0x80000000u) || rd(p,CEN_PORT,0,0x3800+4*i,4,&v))return -1;
+        if(v!=0x80000000u)return 1;
+    }
+    if(change(p,CEN_PORT,0,0x124,0,1) || rd(p,CEN_PORT,0,0x124,4,&v))return -1;
+    return v&1?0:1;
+}
 int cen_pcie_prepare(struct cen_pcie *p,unsigned f,uint64_t address) {
-    uint32_t flags,command;uint16_t m;
+    uint32_t flags,command,data=0xa5a0u+0x100u*f;uint16_t m;
     if(!p || !p->ready || p->failed || p->clamped || f>2 || address>UINT64_C(0xffffffff))return -1;
     DO(assign(p,f));m=p->msi[f];DO(rd(p,CEN_ECAM,f,m+2,2,&flags));
     if(!(flags&0x80))return -1;
     DO(checked_write(p,f,m+2,2,flags&~0x71u,0x71));
+    /* The function's own MSIs are off here, so none meets a half-set route. */
+    if(f && f==p->irq) {
+        int r=route(p);DO(r<0);
+        p->irq_on=r==0;
+        if(r) {
+            p->advisory|=CEN_ADV_NO_IRQ;
+            DO(change(p,CEN_PORT,0,0x124,1,0));DO(wr(p,CEN_PORT,0,0x16c,4,0));
+        }
+        else{address=CEN_MSI_ADDRESS;data=0;}
+    }
     DO(checked_write(p,f,m+4,4,(uint32_t)address,UINT32_MAX));DO(checked_write(p,f,m+8,4,0,UINT32_MAX));
     /* Linux: data 0xa5a0 + 0x100 * f. After the port cycle MME is 5 regardless
      * of the advertised count (only enable must read back; MME may clamp). The
      * Alpha firmware raises data-path vectors (data-tx 3, data-rx 8), so a
-     * single vector with data 0 diverged exactly where Windows aborted. */
-    DO(checked_write(p,f,m+12,2,0xa5a0u+0x100u*f,0xffff));
+     * single vector with data 0 diverged exactly where Windows aborted.
+     * Routed to the port the data is the first vector, so 0. */
+    DO(checked_write(p,f,m+12,2,data,0xffff));
     DO(checked_write(p,f,m+2,2,(flags&~0x70u)|(p->msi_multi?0x50u:0u)|1u,p->msi_multi?1u:0x71u));
     DO(rd(p,CEN_ECAM,f,m+2,2,&flags));p->msi_flags[f]=(uint16_t)flags;
     if(p->pm[f]){DO(wr(p,CEN_ECAM,f,p->pm[f]+4,2,0));p->io.delay_us(p->io.context,10000);}

@@ -11,7 +11,9 @@
  * silent until a PERST cycle (N1-09); "buses-cleared" starts with the root
  * secondary bus cleared; "held-reset" starts with PERST asserted and buses
  * cleared (N1-06 after quarantine); "endpoint-dead" never answers or trains;
- * the remaining names keep their earlier meaning. Endpoint reads that cannot
+ * "irq-no-address", "irq-no-map" and "irq-no-enable" do not take one register
+ * of the interrupt routing, "irq-io" fails its write; the remaining names keep
+ * their earlier meaning. Endpoint reads that cannot
  * be routed return all-ones and are counted; such writes abort the test. */
 #ifndef CENTAURI_PCIE_MODEL_H
 #define CENTAURI_PCIE_MODEL_H
@@ -52,9 +54,11 @@ static void model_init(struct model *m,const char *fault) {
     if(model_has(m,"buses-cleared"))m->cfg[3][0x18/4]=0;
     if(model_has(m,"held-reset")){m->pad=(m->pad&~15u)|2;m->down=1;m->cfg[3][0x18/4]=0;}
 }
-/* PERST is a fundamental reset: endpoint command, PM state and BARs revert. */
+/* PERST is a fundamental reset: endpoint command, PM state, BARs and MSI
+ * revert. */
 static void model_endpoint_reset(struct model *m) {
     unsigned i;
+    for(i=0;i<3;i++){m->cfg[i][0xa0/4]=0x00800005;m->cfg[i][0xa4/4]=m->cfg[i][0xa8/4]=m->cfg[i][0xac/4]=0;}
     for(i=0;i<3;i++){m->cfg[i][1]&=0xffff0000u;m->cfg[i][0x44/4]&=~3u;m->cfg[i][0x10/4]=4;m->cfg[i][0x14/4]=0;}
 }
 static uint32_t model_read(struct model *m,unsigned s,unsigned f,uint32_t off,unsigned width) {
@@ -106,6 +110,10 @@ static int model_write(struct model *m,unsigned s,unsigned f,uint32_t off,unsign
     } else if(s==M_PORT) {
         CHECK(off<0x4000);reg=&m->port[off/4];
         if(off==0x88 && v==0x11)m->pme=1;
+        if(off==0x16c && model_has(m,"irq-no-address"))return 0;
+        if(off==0x3800+4*31 && model_has(m,"irq-no-map")){*reg=0;return 0;}
+        if(off==0x3800+4*31 && v && model_has(m,"irq-io"))return -1;
+        if(off==0x124 && model_has(m,"irq-no-enable"))return 0;
     } else if(s==M_PHY)reg=&m->phy;
     else {
         reg=&m->pad;

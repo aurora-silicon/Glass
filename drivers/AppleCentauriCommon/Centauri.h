@@ -64,6 +64,21 @@ typedef struct _CEN_PLATFORM_INTERFACE {
      * timers/workers and clamp the N1 for Modern Standby SoC deep sleep. */
     VOID (*RegisterStandby)(PVOID Lease, BOOLEAN (*Quiet)(PVOID Context, BOOLEAN Enter), PVOID Context);
 } CEN_PLATFORM_INTERFACE;
+C_ASSERT(sizeof(CEN_PLATFORM_INTERFACE) == 128);
+/* Notify runs at DISPATCH_LEVEL, with a spin lock of the owner held, after the
+ * function raised an interrupt; one call can stand for several. It may start
+ * before Register returns. FALSE: this function has no interrupt and must poll.
+ * Notify = NULL takes the callback back and returns only when it is not running.
+ * <= DISPATCH_LEVEL, never from inside Notify.
+ * An interface of its own instead of one more field above: WDF refuses a
+ * requester whose buffer is smaller than the registered interface, so a field
+ * there would stop every radio driver built before it (BUS.md I8). Lease comes
+ * from the platform interface, whose reference also keeps this one valid. */
+#define CEN_INTERRUPT_VERSION 1
+typedef struct _CEN_INTERRUPT_INTERFACE {
+    INTERFACE Header;
+    BOOLEAN (*Register)(PVOID Lease, VOID (*Notify)(PVOID Context), PVOID Context);
+} CEN_INTERRUPT_INTERFACE;
 #define CEN_PLATFORM_FIRMWARE_REVISION(I) \
     ((I)->Header.Size >= RTL_SIZEOF_THROUGH_FIELD(CEN_PLATFORM_INTERFACE, FirmwareRevision) ? (I)->FirmwareRevision : 0u)
 #define CEN_PLATFORM_HAS_RECOVERY(I) \
@@ -78,6 +93,7 @@ typedef struct _CEN_PLATFORM_INTERFACE {
 
 /* New interface, deliberately distinct from AppleBcmCommon's v1 ABI. */
 extern const GUID GUID_CENTAURI_PLATFORM_INTERFACE;
+extern const GUID GUID_CENTAURI_INTERRUPT_INTERFACE;
 
 typedef struct _CEN_DEVICE {
     WDFDEVICE Device;
@@ -87,6 +103,8 @@ typedef struct _CEN_DEVICE {
     ULONG Function;
     CEN_PLATFORM_INTERFACE Platform;
     PVOID Lease;
+    /* CEN_INTERRUPT_INTERFACE.Register; NULL on an owner without it. */
+    BOOLEAN (*RegisterInterrupt)(PVOID Lease, VOID (*Notify)(PVOID Context), PVOID Context);
     CEN_DMA Context, Window;
     ULONG Index[4];
     USHORT TrCount, CrCount, MainHead, MainTag;
@@ -136,6 +154,8 @@ NTSTATUS CenRelease(CEN_DEVICE *C);
  * without a lease or on an owner that does not provide it. PASSIVE_LEVEL. */
 VOID CenRequestRecovery(CEN_DEVICE *C, ULONG Reason, BOOLEAN CaptureCrash);
 VOID CenRegisterStandby(CEN_DEVICE *C, BOOLEAN (*Quiet)(PVOID Context, BOOLEAN Enter), PVOID Context);
+/* See CEN_INTERRUPT_INTERFACE; FALSE also without a lease or on an owner without it. */
+BOOLEAN CenRegisterInterrupt(CEN_DEVICE *C, VOID (*Notify)(PVOID Context), PVOID Context);
 /* CenFault keeps the FIRST fault's site (file id << 16 | line), status and ms
  * time (AppleCentauriWifiFaultV1); later faults do not overwrite LastError. */
 NTSTATUS CenFaultAt(CEN_DEVICE *C, NTSTATUS Status, ULONG Site);

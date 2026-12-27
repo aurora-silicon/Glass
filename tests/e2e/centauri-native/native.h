@@ -127,6 +127,17 @@ BOOLEAN FwReady(void);
 VOID FwSetReady(BOOLEAN Ready);
 VOID FwSetStopping(LONG Stopping);
 ULONG FwControlDoorbells(void);
+ULONG FwDataDoorbells(void);
+/* Interrupts: On before FwBind gives the bus an interrupt interface. The model
+ * raises one whenever it wrote a completion ring, unless the line is Muted. */
+VOID FwSetInterrupts(BOOLEAN On);
+VOID FwMuteInterrupts(BOOLEAN Mute);
+VOID FwInterruptStart(void);
+BOOLEAN FwInterruptRegistered(void);
+VOID FwSetDisplayOff(LONG Off);
+VOID FwSetDataTimer(PVOID Timer);
+typedef struct _FW_IRQ { BOOLEAN Taken, Live, Off; ULONG Count, Polls, DataPasses, Late, Missed; } FW_IRQ;
+VOID FwIrq(FW_IRQ *I);
 
 /* -------------------------------------------------------- Windows model */
 typedef struct _OS_REQUEST {
@@ -166,6 +177,17 @@ typedef struct _OS_TX_RETURN {
     BOOLEAN Ignore;
 } OS_TX_RETURN;
 
+/* The next boots have a bus with interrupts: timers get due times (in steps of
+ * 250 us) and packet queues run only after a notification, a submitted packet
+ * or posted buffers, then arm their notification and sleep. */
+VOID OsSetInterrupts(BOOLEAN On);
+/* The bus calls the driver at DISPATCH_LEVEL. */
+VOID OsInterrupt(VOID (*Notify)(PVOID Context), PVOID Context);
+/* Called between a queue's last advance without progress and its arming, and
+ * when the driver notifies a queue. */
+extern VOID (*OsArmHook)(BOOLEAN Receive);
+extern VOID (*OsNotifyHook)(BOOLEAN Receive);
+ULONG OsAdvances(BOOLEAN Receive);
 VOID OsBoot(void);
 PVOID OsDevice(void);
 NTSTATUS OsCreateAdapterAndQueues(void);

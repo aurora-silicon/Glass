@@ -12,6 +12,7 @@
 
 static const GUID BusGuid={0x496b8280,0x6f25,0x11d0,{0xbe,0xaf,0x08,0,0x2b,0xe2,9,0x2f}};
 static const GUID PlatformGuid={0xcf29579d,0x3b50,0x4662,{0xa4,0xb1,0xc2,0x76,0x0c,0xe8,0x22,0x61}};
+static const GUID InterruptGuid={0xa2f8ff5d,0xd452,0x4d0f,{0xa4,0x01,0xac,0xf4,0xde,0xe2,0x46,0xe0}};
 static const GUID kBusGuidConsoleDisplayState={0x6fe69556u,0x704au,0x47a0u,{0x8fu,0x24u,0xc2u,0x8du,0x93u,0x6fu,0xdau,0x47u}};
 static const UINT64 Bases[]={0x1cb0000000,0x488000000,0x488028000,0x48f010000,0x39a000300,0xb80000000};
 static const ULONG Sizes[]={0x200000,0x20000,0x4000,0x1000,4,0x600000};
@@ -41,11 +42,19 @@ typedef struct _BUS_CONTEXT {
     volatile LONG DisplayOff;
     BOOLEAN (*StandbyQuiet[2])(PVOID Context, BOOLEAN Enter);
     PVOID StandbyContext[2];
+    /* The Wi-Fi function's interrupt (BUS.md I1-I13); NULL without one. It
+     * belongs to one start: KMDF deletes it after release. NotifyLock covers
+     * both and the call itself. */
+    WDFINTERRUPT Interrupt;
+    KSPIN_LOCK NotifyLock;
+    VOID (*Notify)(PVOID Context);
+    PVOID NotifyContext;
+    volatile LONG Interrupts;
 } BUS_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BUS_CONTEXT,BusContext)
 typedef struct _CHILD_CONTEXT {
     BUS_CONTEXT *Bus;WDFDEVICE Device;ULONG Function;
-    CEN_PLATFORM_INTERFACE Platform;BUS_INTERFACE_STANDARD Config;
+    CEN_PLATFORM_INTERFACE Platform;CEN_INTERRUPT_INTERFACE Interrupt;BUS_INTERFACE_STANDARD Config;
     UCHAR Identity[PCI_COMMON_HDR_LENGTH];
 } CHILD_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CHILD_CONTEXT,ChildContext)
@@ -60,6 +69,8 @@ EVT_WDF_DEVICE_QUERY_STOP BusQueryStop;
 EVT_WDF_DEVICE_QUERY_REMOVE BusQueryRemove;
 EVT_WDF_DEVICE_SURPRISE_REMOVAL BusSurpriseRemoval;
 EVT_WDF_DEVICE_PROCESS_QUERY_INTERFACE_REQUEST ChildQuery;
+EVT_WDF_INTERRUPT_ISR BusInterruptIsr;
+EVT_WDF_INTERRUPT_DPC BusInterruptDpc;
 
 static VOID DelayUs(void *Context,unsigned Us) {
     LARGE_INTEGER interval;UNREFERENCED_PARAMETER(Context);
@@ -440,6 +451,11 @@ static NTSTATUS MakeChildren(BUS_CONTEXT *b) {
         c->Platform.BarStart.QuadPart=(LONGLONG)((b->WindowBases[5]?b->WindowBases[5]:Bases[5])+(UINT64)c->Function*0x200000ULL);c->Platform.BarLength=(ULONG)b->BarLengths[c->Function];
         WDF_QUERY_INTERFACE_CONFIG_INIT(&query,(PINTERFACE)&c->Platform,&PlatformGuid,ChildQuery);
         status=WdfDeviceAddQueryInterface(b->Children[i],&query);if(!NT_SUCCESS(status))return status;
+        if(c->Function==CEN_ALPHA) {
+            CenPlatformProviderDescribeInterrupt(&b->Provider,&c->Interrupt);
+            WDF_QUERY_INTERFACE_CONFIG_INIT(&query,(PINTERFACE)&c->Interrupt,&InterruptGuid,ChildQuery);
+            status=WdfDeviceAddQueryInterface(b->Children[i],&query);if(!NT_SUCCESS(status))return status;
+        }
         c->Config.Size=sizeof(c->Config);c->Config.Version=1;c->Config.Context=c;c->Config.InterfaceReference=ConfigReference;
         c->Config.InterfaceDereference=ConfigDereference;c->Config.GetBusData=ConfigRead;c->Config.SetBusData=ConfigWrite;
         WDF_QUERY_INTERFACE_CONFIG_INIT(&query,(PINTERFACE)&c->Config,&BusGuid,ChildQuery);
@@ -465,7 +481,8 @@ static VOID RecordStart(WDFDEVICE Device,BUS_CONTEXT *b,ULONG Phase,NTSTATUS Sta
     rec[4]=b->Pcie.last;rec[5]=b->Pcie.advisory;rec[6]=pad;rec[7]=b->Pcie.lanes;
     rec[8]=(ULONG)b->Provider.Core.phase;rec[9]=(ULONG)b->Provider.Core.error;
     rec[10]=(b->Pcie.clamped?1u:0)|(b->Pcie.link_up?2u:0)|(b->Pcie.failed?4u:0)|(b->InitialDrain?8u:0)|
-        (b->Pcie.recovery?16u:0)|(b->Pcie.recovery==2?32u:0)|(b->Pcie.relinked<<6)|(b->ColdAdmitted?256u:0);
+        (b->Pcie.recovery?16u:0)|(b->Pcie.recovery==2?32u:0)|(b->Pcie.relinked<<6)|(b->ColdAdmitted?256u:0)|
+        (b->Interrupt?512u:0)|(b->Pcie.irq_on?1024u:0);
     rec[11]=b->Pcie.pad;
     if(!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device,PLUGPLAY_REGKEY_DEVICE,KEY_READ|KEY_WRITE,
         WDF_NO_OBJECT_ATTRIBUTES,&key)))return;
@@ -592,6 +609,31 @@ static VOID BusStandbyRegister(PVOID Context,ULONG Function,BOOLEAN (*Quiet)(PVO
     b->StandbyContext[Function-1]=Quiet?QuietContext:NULL;
     WdfWaitLockRelease(b->StandbyLock);
     if(Quiet && b->StandbyWork)WdfWorkItemEnqueue(b->StandbyWork);
+}
+/* The line is an edge the port raises for this one function: always ours. */
+BOOLEAN BusInterruptIsr(WDFINTERRUPT Interrupt,ULONG MessageId) {
+    BUS_CONTEXT *b=BusContext(WdfInterruptGetDevice(Interrupt));UNREFERENCED_PARAMETER(MessageId);
+    (void)InterlockedIncrement(&b->Interrupts);
+    (void)WdfInterruptQueueDpcForIsr(Interrupt);return TRUE;
+}
+VOID BusInterruptDpc(WDFINTERRUPT Interrupt,WDFOBJECT Device) {
+    BUS_CONTEXT *b=BusContext((WDFDEVICE)Device);KIRQL irql;UNREFERENCED_PARAMETER(Interrupt);
+    KeAcquireSpinLock(&b->NotifyLock,&irql);
+    if(b->Notify)b->Notify(b->NotifyContext);
+    KeReleaseSpinLock(&b->NotifyLock,irql);
+}
+static NTSTATUS BusInterruptCreate(BUS_CONTEXT *b,PCM_PARTIAL_RESOURCE_DESCRIPTOR Raw,PCM_PARTIAL_RESOURCE_DESCRIPTOR Translated) {
+    WDF_INTERRUPT_CONFIG config;WDF_INTERRUPT_CONFIG_INIT(&config,BusInterruptIsr,BusInterruptDpc);
+    config.InterruptRaw=Raw;config.InterruptTranslated=Translated;
+    return WdfInterruptCreate(b->Device,&config,WDF_NO_OBJECT_ATTRIBUTES,&b->Interrupt);
+}
+static BOOLEAN BusInterruptRegister(PVOID Context,ULONG Function,VOID (*Notify)(PVOID),PVOID NotifyContext) {
+    BUS_CONTEXT *b=Context;KIRQL irql;BOOLEAN taken;
+    if(!b || Function!=CEN_ALPHA)return FALSE;
+    KeAcquireSpinLock(&b->NotifyLock,&irql);
+    taken=Notify && b->Interrupt && b->Pcie.irq_on;
+    b->Notify=taken?Notify:NULL;b->NotifyContext=taken?NotifyContext:NULL;
+    KeReleaseSpinLock(&b->NotifyLock,irql);return taken;
 }
 static VOID BusGateCallback(PVOID Context,PVOID Argument1,PVOID Argument2) {
     BUS_CONTEXT *b=Context;APPLE_SOC_SLEEP_GATE *g=Argument2;
@@ -737,6 +779,7 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     ULONG i,count,memCount=0,phase;
     UINT64 crsBases[6]={0,0,0,0,0,0};
     ULONG crsLens[6]={0,0,0,0,0,0};
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR irqRaw=NULL,irq=NULL;
     NTSTATUS status;
     struct cen_pcie_io io={b,ReadPcie,WritePcie,DelayUs,NowUs,Relink};
     struct cen_host host={b,Allocate,Free,ReadCore,WriteCore,Barrier,DelayMs,Quiet,PrepareRadio,Cycle,Authenticate};
@@ -761,6 +804,13 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
         if(!raw || !r || raw->Type!=r->Type)return STATUS_DEVICE_CONFIGURATION_ERROR;
         /* ACPI private metadata is opaque, not another owned address range. */
         if(r->Type==CmResourceTypeDevicePrivate)continue;
+        /* At most one interrupt, and only an edge of our own (BUS.md I1, I2). */
+        if(r->Type==CmResourceTypeInterrupt) {
+            if(irq || (raw->Flags&3)!=CM_RESOURCE_INTERRUPT_LATCHED || (r->Flags&3)!=CM_RESOURCE_INTERRUPT_LATCHED ||
+               raw->ShareDisposition!=CmResourceShareDeviceExclusive ||
+               r->ShareDisposition!=CmResourceShareDeviceExclusive)return STATUS_DEVICE_CONFIGURATION_ERROR;
+            irqRaw=raw;irq=r;continue;
+        }
         if(r->Type!=CmResourceTypeMemory ||
            raw->u.Memory.Start.QuadPart!=r->u.Memory.Start.QuadPart || raw->u.Memory.Length!=r->u.Memory.Length ||
            raw->Flags!=CM_RESOURCE_MEMORY_READ_WRITE || r->Flags!=CM_RESOURCE_MEMORY_READ_WRITE ||
@@ -878,6 +928,8 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
             for(i=0;i<4;i++)b->Pcie.relink_info[i]=info[i];
         }
     }
+    /* Without an interrupt object the radio polls, as on firmware without the line. */
+    b->Pcie.irq=irq && NT_SUCCESS(BusInterruptCreate(b,irqRaw,irq))?CEN_ALPHA:0;
     if(cen_pcie_init(&b->Pcie,&io)){phase=1;status=STATUS_DEVICE_HARDWARE_ERROR;}
     else if(MapBar(b,0)){phase=2;status=STATUS_DEVICE_HARDWARE_ERROR;}
     else {
@@ -887,6 +939,7 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
             phase=4;status=CenPlatformProviderInitialize(&b->Provider,Device,b->Lock,&host,&config);
             b->Provider.Recover=BusRecover;b->Provider.RecoverContext=b;
             b->Provider.Standby=BusStandbyRegister;b->Provider.StandbyContext=b;
+            b->Provider.Interrupt=BusInterruptRegister;b->Provider.InterruptContext=b;
             if(NT_SUCCESS(status)){phase=5;status=CenPlatformProviderBoot(&b->Provider,b->Firmware,b->FirmwareLength);}
             if(NT_SUCCESS(status)){phase=6;status=MakeChildren(b);}
             if(NT_SUCCESS(status)){phase=0;BusStandbyOpen(b);}
@@ -896,7 +949,10 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     return status;
 }
 NTSTATUS BusRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
-    BUS_CONTEXT *b=BusContext(Device);NTSTATUS status;UNREFERENCED_PARAMETER(Resources);b->Closing=TRUE;
+    BUS_CONTEXT *b=BusContext(Device);NTSTATUS status;KIRQL irql;UNREFERENCED_PARAMETER(Resources);b->Closing=TRUE;
+    KeAcquireSpinLock(&b->NotifyLock,&irql);
+    b->Interrupt=NULL;b->Notify=NULL;
+    KeReleaseSpinLock(&b->NotifyLock,irql);
     BusStandbyClose(b);
     if(b->StandbyWork)WdfWorkItemFlush(b->StandbyWork);
     BusMark(b,0x20,STATUS_SUCCESS);
@@ -992,6 +1048,7 @@ NTSTATUS BusAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
     WdfDeviceInitSetPnpPowerEventCallbacks(Init,&pnp);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&a,BUS_CONTEXT);a.ExecutionLevel=WdfExecutionLevelPassive;
     status=WdfDeviceCreate(&Init,&a,&device);if(!NT_SUCCESS(status))return status;b=BusContext(device);b->Device=device;
+    KeInitializeSpinLock(&b->NotifyLock);
     {
         WDF_WORKITEM_CONFIG work;WDF_WORKITEM_CONFIG_INIT(&work,BusResumeRestart);
         WDF_OBJECT_ATTRIBUTES_INIT(&a);a.ParentObject=device;

@@ -83,6 +83,32 @@ statuses, queries, failures (bit 31 = queries turned off); TX kbit/s, RX
 kbit/s, width MHz | primary channel << 16 | band << 24, RSSI; scans answered
 from the cache; WDI auth algorithm (7 = RSNA-PSK, 6 = RSNA).
 
+## Interrupts and polling
+
+The driver finds its work by looking at the rings. Without an interrupt it does
+that from two timers, a poll every millisecond and the data timer above, about
+2,000 times a second even when nothing happens. If the bus has an interrupt for
+the Wi-Fi function
+([when it has one](../AppleCentauriCommon/BUS.md#wi-fi-interrupts-failure-model-written-before-the-change)),
+the interrupt says when to look, the data timer runs only for a deferred
+doorbell, and the poll drops to ten safety passes a second. While something
+needs the poll step by step (a scan, a connect, the 4-way handshake, a rest in
+a ring) it runs every millisecond as before.
+
+Nothing has to be configured, and a line that does not work costs no packets:
+the slow poll starts only after the first real interrupt, and three safety
+passes that find work nobody announced, with no interrupt in between, put the
+driver back to polling until the next start.
+
+`AppleCentauriWifiInterruptV1` (7 DWORDs, written with the record above): CWI1;
+the bus has the interrupt | live << 8 | given up << 16; interrupts; poll passes;
+data timer passes; safety passes that found unannounced work, in all and since
+the last interrupt. The counts run from the time the device was added.
+
+The rig in `tests/e2e/centauri-native` runs its whole suite with and without
+the interrupt, and section L of its `FAILURE-MODES.md` covers lost, late and
+missing ones. **Not run on hardware yet.**
+
 Not available through this driver: 6 GHz; GCMP/Suite-B; MLO; fast roaming
 (Windows roams by disconnect and connect); networks with a TKIP group key. By
 default also WPA3-SAE, networks that require PMF and networks that offer only

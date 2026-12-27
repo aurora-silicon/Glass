@@ -29,6 +29,11 @@ struct cen_pcie_io {
 #define CEN_ADV_PIPE_LANES   (1u << 7)
 #define CEN_ADV_RUN_CLEAR    (1u << 8)
 #define CEN_ADV_PIPE_RELEASE (1u << 9)
+/* The port did not take the interrupt routing; that function polls. */
+#define CEN_ADV_NO_IRQ       (1u << 10)
+/* The port takes writes to this bus address as interrupts instead of passing
+ * them on to memory. It lies above every DMA window handed to the radios. */
+#define CEN_MSI_ADDRESS      0xfffff000u
 struct cen_pcie {
     struct cen_pcie_io io;
     uint32_t bridge[6], bars[3][2], pad;
@@ -54,8 +59,14 @@ struct cen_pcie {
     /* Nonzero on T8152 (J804): selects T8152 port+0x130 tunable (0x208) and
      * T8152 Apple root port ID range. Zero preserves J813 (T8142) verbatim. */
     unsigned t8152;
+    /* Set by the owner before init: the function whose vectors all raise the
+     * port's first interrupt, 0 for none. irq_on: the port took that routing
+     * the last time the function was prepared (BUS.md I1-I5). */
+    unsigned irq,irq_on;
 };
 /* Function 3 means the root bridge. Caller exclusively owns the controller. */
+/* prepare: msi_address is where the function's MSI writes go when they are not
+ * routed to an interrupt. */
 int cen_pcie_init(struct cen_pcie *, const struct cen_pcie_io *);
 int cen_pcie_cycle(struct cen_pcie *);
 int cen_pcie_prepare(struct cen_pcie *, unsigned function, uint64_t msi_address);

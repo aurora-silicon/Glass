@@ -205,6 +205,8 @@ typedef struct _WIFI_CX {
 
 #define CEN_SAE_ONLY_LIMIT 64u
 #define CEN_SAE_JOINED_LIMIT 16u
+#define WIFI_TX_FULL 1
+#define WIFI_TX_ROOM 2
 typedef struct _WIFI_DEVICE {
     CEN_DEVICE Bus;
     NETADAPTER Adapter;
@@ -217,6 +219,18 @@ typedef struct _WIFI_DEVICE {
     WDFTIMER Timer, DataTimer;
     volatile LONG64 LastDataActivity;
     volatile LONG DataTimerFast;
+    /* Interrupts from the bus (AppleCentauriCommon/BUS.md I1-I13). IrqLive: one
+     * has arrived since the radio registered, so the rings are looked at when
+     * it says so and Timer is only a safety pass. IrqOff: IrqMissed safety
+     * passes found work and no interrupt came in between; this start polls.
+     * IrqSeen and PollSlow belong to the last pass of Timer; PollKick asks for
+     * another one at once. TxBlocked: WifiAdvanceTx left packets behind for a
+     * full ring (WIFI_TX_FULL), and completions have made room since
+     * (WIFI_TX_ROOM). RxStarved: WifiAdvanceRx ended with no buffer left. */
+    volatile LONG IrqLive, IrqOff, IrqCount, PollKick, TxBlocked, RxStarved;
+    LONG IrqSeen;
+    ULONG IrqMissed, IrqLate, PollPasses, DataPasses;
+    BOOLEAN IrqTaken, PollSlow;
     WDFQUEUE ControlQueue;
     CEN_FIFO Tx, Rx;
     CEN_PACKET Scratch;
@@ -400,6 +414,19 @@ NTSTATUS WifiLinkStatsQuery(WIFI_DEVICE *W);
 /* Bus.Lock held, PASSIVE_LEVEL: report the current link speed to NetAdapterCx
  * if connected (does not change Connected). */
 VOID WifiLinkRefresh(WIFI_DEVICE *W);
+/* Run the poll now rather than at its next time: after new work for it was
+ * recorded. <= DISPATCH_LEVEL, any lock but QueueLock. */
+VOID WifiPollKick(WIFI_DEVICE *W);
+/* Register for the function's interrupt when the radio runs and Stopping is
+ * clear, and start polling until the first one arrives (WifiEnter). */
+VOID WifiInterruptStart(WIFI_DEVICE *W);
+/* A control ring has completions the poll has not taken yet; no lock needed. */
+BOOLEAN WifiControlPending(WIFI_DEVICE *W);
+/* The poll, not WifiAdvanceRx, has to take received frames in this state. */
+BOOLEAN WifiDataPollOwnsRx(WIFI_DEVICE *W);
+/* AppleCentauriWifiInterruptV1 snapshot (Bus.Lock held). */
+#define WIFI_INTERRUPT_RECORD 7u
+ULONG WifiInterruptSnapshot(WIFI_DEVICE *W, ULONG *R);
 /* AppleCentauriWifiPerfV1 snapshot (Bus.Lock held). */
 #define WIFI_PERF_RECORD 24u
 ULONG WifiPerfSnapshot(WIFI_DEVICE *W, ULONG *R);

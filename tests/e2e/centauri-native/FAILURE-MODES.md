@@ -243,3 +243,35 @@ entries here are their counterparts for the value 1.
   removed.
 - K19. Windows does not accept a port the driver authorized for a WPA2
   network and disconnects, or waits for a handshake that never comes.
+
+## L. Interrupts from the bus
+
+Written before the rig code, 2026-12-27. The bus side and the whole list are in
+`drivers/AppleCentauriCommon/BUS.md` (I1-I13); these are the entries this rig
+can show. With interrupts the driver looks at the rings when it is told to, so
+everything that used to be found "at the next tick" has to be announced. Every
+scenario of this file therefore runs twice: with a bus that has no interrupt,
+and with one that passes them on. In the second run Windows' packet queues
+sleep until they are notified, as NetAdapterCx does, and timers have due times.
+
+- L1. No interrupt, or a bus driver that does not know them. The radio must
+  poll as before. Show: a pass per millisecond, and the record says so.
+- L2. With interrupts the idle radio still polls. Show: about ten passes a
+  second, before and after an association.
+- L3. A received frame, a transmitted one or a firmware event waits for the
+  slow safety pass. Show: each is handled within a millisecond, also with the
+  display off.
+- L4. A full transmit ring. Frames left in Windows' ring stay there after the
+  completions, or the driver spins while nothing completes. Show both.
+- L5. A completion or a frame arrives after a queue looked and before it is
+  armed. Its interrupt is spent. Show: handled within a millisecond.
+- L6. Windows has no receive buffers. The driver must not spin, must not take
+  the waiting frame for a lost interrupt, and delivers it with the next buffer.
+- L7. The line dies. The safety pass finds the work, and after three such
+  passes without any interrupt the radio polls every millisecond again.
+- L8. Work is announced while the poll runs. Its own next start, 100 ms away,
+  must not overrule that.
+- L9. The interrupt fires while the device stops or after it. Show: nothing is
+  registered any more once the device has stopped.
+- L10. A doorbell held back for coalescing is never rung. Show: rung within a
+  millisecond, also with the display off.

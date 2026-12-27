@@ -55,8 +55,9 @@ static const char PortName[] = "AppleCentauriWifiPortV1";
 static const char ConnectName[] = "AppleCentauriWifiConnectV2";
 static ULONG Tid = 0x1000;
 
+static BOOLEAN WithInterrupts;
 static void Scenario(const char *Name) {
-    ReplayPrint("SCENARIO ");
+    ReplayPrint(WithInterrupts ? "SCENARIO interrupts: " : "SCENARIO ");
     ReplayPrint(Name);
     ReplayPrint("\n");
 }
@@ -2151,10 +2152,11 @@ static void ScenarioRecordShapes(void) {
     Teardown();
 }
 
+#include "native-interrupts.inc"
 #include "native-keyed.inc"
 #include "native-profile.inc"
 
-extern "C" void CenNativeReplayMain(void) {
+static void AllScenarios(void) {
     Scenario("boot");
     ReplayCheck("infra", Boot(TRUE), "boot: adapter, queues, radio start and a WiFiCx scan through the real driver");
     ReplayCheck("infra", RingOpens(24) == 1 && RingOpens(12) == 1, "radio start opens TR24 and TR12 once");
@@ -2203,7 +2205,15 @@ extern "C" void CenNativeReplayMain(void) {
     ScenarioRecordShapes();
     ScenarioRecords();
     KeyedScenarios();
+}
+extern "C" void CenNativeReplayMain(void) {
+    AllScenarios();
     ProfileScenarios();
+    ScenarioNoInterrupt();
+    WithInterrupts = TRUE;
+    OsSetInterrupts(TRUE);
+    AllScenarios();
+    InterruptScenarios();
     ReplayCheck("infra", !FwModelErrors() && !OsShimErrors() && !PoolBadFrees(),
                 "no firmware-model, Windows-model or pool accounting error in the whole run");
     ReplayExit();
