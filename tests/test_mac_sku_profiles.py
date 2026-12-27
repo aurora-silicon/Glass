@@ -16,6 +16,13 @@ Failure modes guarded (written before implementation):
   FM8: profile build CLI errors (--dry-run requiring WDK, missing workspace not
        failing fast, centauri-wireless missing --out, invalid --jobs / --only).
   FM9: Non-JSON stdout pollution under --json flags.
+  FM10: Missing WINDOWS=1 (or family-required WINDOWS_AUDIO=1 / WINDOWS_TOUCHID=1
+        / FILE_LIMIT=0x200000) in aura_hint / aura_make_flags (P0-5).
+  FM11: Missing or wrong per-family NVMe boot storage metadata
+        (nvme_storage_service, nvme_storage_id, nvme_boot_sart) (P2-1).
+  FM12: Missing, overlapping, or incomplete installer driver stage routing
+        (installer_storage_drivers, installer_oobe_drivers,
+        installer_post_setup_drivers) across resolved SKU profiles (P2-1).
 """
 
 from __future__ import annotations
@@ -367,6 +374,110 @@ class MacSkuProfilesContractTests(unittest.TestCase):
             bad_only = run_cli("profile", "build", "j813", "--only", "sdhost", "--dry-run", env=clean_env)
             self.assertNotEqual(bad_only.returncode, 0)
             self.assertIn("sdhost", bad_only.stderr)
+
+    def test_fm10_fm11_fm12_aura_windows_flags_and_installer_routing_metadata(self) -> None:
+        families_data = json.loads(FAMILIES_PATH.read_text(encoding="utf-8"))
+        stages = families_data.get("installer_driver_stages")
+        self.assertIsInstance(stages, dict, "families.json must define installer_driver_stages")
+        self.assertEqual(set(stages.keys()), {"storage", "oobe", "post_setup"})
+        self.assertEqual(stages["storage"], ["nvme"])
+
+        expected_sart = {
+            "t8103": ("AppleNvmeSart2", "NTAS2002", "sart2"),
+            "t6000": ("AppleNvmeSart3", "NTAS2003", "sart3"),
+            "t6001": ("AppleNvmeSart3", "NTAS2003", "sart3"),
+            "t6002": ("AppleNvmeSart3", "NTAS2003", "sart3"),
+            "t8112": ("AppleNvmeSart3", "NTAS2003", "sart3"),
+            "t6020": ("AppleNvmeSart3", "NTAS2003", "sart3"),
+            "t6021": ("AppleNvmeSart3", "NTAS2003", "sart3"),
+            "t6022": ("AppleNvmeSart3", "NTAS2003", "sart3"),
+            "t8122": ("AppleNvmeSart3", "NTAS2003", "sart3"),
+            "t6030": ("AppleNvmeSart3", "NTAS2003", "sart3"),
+            "t6031": ("AppleNvmeSart3", "NTAS2003", "sart3"),
+            "t6034": ("AppleNvmeSart3", "NTAS2003", "sart3"),
+            "t6032": ("AppleNvmeSart3", "NTAS2003", "sart3"),
+            "t8132": ("AppleNvmeSart3", "NTAS2003", "sart3"),
+            "t6040": ("AppleNvmeSart3", "NTAS2003", "sart3"),
+            "t6041": ("AppleNvmeSart3", "NTAS2003", "sart3"),
+            "t8140": ("AppleNvmeSart3", "NTAS2003", "sart3"),
+            "t8142": ("AppleNvmeSart3", "NTAS2003", "sart3"),
+            "t6050": ("AppleNvmeSart4", "NTAS2004", "sart4"),
+            "t6051": ("AppleNvmeSart4", "NTAS2004", "sart4"),
+            "t8152": ("AppleNvmeSart4", "NTAS2004", "sart4"),
+        }
+        soc_families = families_data["soc_families"]
+        self.assertEqual(set(soc_families.keys()), set(expected_sart.keys()))
+
+        desktop_only_families = {"t6002", "t6022", "t6032"}
+        for fam_id, fam in soc_families.items():
+            # FM10: aura_hint and aura_make_flags must include WINDOWS=1 and family flags.
+            hint = fam["aura_hint"]
+            flags = fam.get("aura_make_flags")
+            self.assertIsInstance(flags, list, f"{fam_id}: missing aura_make_flags list")
+            for req_flag in ("USE_CLANG=1", "RELEASE=1", "CHAINLOADING=1", "ESP_STAGE2=1", "WINDOWS=1", "BUILDSTD=1"):
+                self.assertIn(req_flag, flags, f"{fam_id}: missing {req_flag} in aura_make_flags")
+                self.assertIn(req_flag, hint, f"{fam_id}: missing {req_flag} in aura_hint")
+            if fam_id == "t8142":
+                self.assertIn("WINDOWS_AUDIO=1", flags)
+                self.assertIn("WINDOWS_AUDIO=1", hint)
+            else:
+                self.assertNotIn("WINDOWS_AUDIO=1", flags)
+            if fam_id in desktop_only_families:
+                self.assertNotIn("WINDOWS_TOUCHID=1", flags)
+            else:
+                self.assertIn("WINDOWS_TOUCHID=1", flags)
+                self.assertIn("WINDOWS_TOUCHID=1", hint)
+            if fam_id == "t8152":
+                self.assertIn("FILE_LIMIT=0x200000", flags)
+                self.assertIn("FILE_LIMIT=0x200000", hint)
+            else:
+                self.assertNotIn("FILE_LIMIT=0x200000", flags)
+
+            # FM11: exact NVMe boot storage service/ID/SART metadata.
+            exp_svc, exp_id, exp_sart = expected_sart[fam_id]
+            self.assertEqual(fam.get("nvme_storage_service"), exp_svc, fam_id)
+            self.assertEqual(fam.get("nvme_storage_id"), exp_id, fam_id)
+            self.assertEqual(fam.get("nvme_boot_sart"), exp_sart, fam_id)
+
+        # FM12: resolved CLI profiles expose complete, disjoint installer routing lists.
+        res = run_cli("profile", "list", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for entry in json.loads(res.stdout)["profiles"]:
+            sku = entry["sku"]
+            fam_id = entry["family"]
+            exp_svc, exp_id, exp_sart = expected_sart[fam_id]
+            self.assertEqual(entry.get("nvme_storage_service"), exp_svc, sku)
+            self.assertEqual(entry.get("nvme_storage_id"), exp_id, sku)
+            self.assertEqual(entry.get("nvme_boot_sart"), exp_sart, sku)
+            self.assertIn("WINDOWS=1", entry.get("aura_make_flags", []), sku)
+
+            storage = entry.get("installer_storage_drivers")
+            oobe = entry.get("installer_oobe_drivers")
+            post = entry.get("installer_post_setup_drivers")
+            self.assertEqual(storage, ["nvme"], sku)
+            self.assertIsInstance(oobe, list, sku)
+            self.assertIsInstance(post, list, sku)
+
+            s_set, o_set, p_set = set(storage), set(oobe), set(post)
+            self.assertFalse(s_set & o_set, f"{sku}: overlap storage/oobe")
+            self.assertFalse(s_set & p_set, f"{sku}: overlap storage/post_setup")
+            self.assertFalse(o_set & p_set, f"{sku}: overlap oobe/post_setup")
+            self.assertEqual(
+                s_set | o_set | p_set,
+                set(entry["drivers"]),
+                f"{sku}: installer routing lists do not partition drivers exactly",
+            )
+            self.assertIn("agx-wddm", p_set, f"{sku}: agx-wddm should be post_setup")
+            self.assertIn("smc-gpio", o_set, f"{sku}: smc-gpio should be oobe")
+            if "bcm-wifi" in entry["drivers"]:
+                self.assertIn("bcm-wifi", o_set, sku)
+                self.assertIn("dart", o_set, sku)
+            if "centauri-wireless" in entry["drivers"]:
+                self.assertIn("centauri-wireless", o_set, sku)
+            if "mtp-hid" in entry["drivers"]:
+                self.assertIn("mtp-hid", o_set, sku)
+            if "spi3-diag" in entry["drivers"]:
+                self.assertIn("spi3-diag", o_set, sku)
 
 
 if __name__ == "__main__":

@@ -7158,7 +7158,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      * image (service/registry/signature problem), which is a completely
      * different investigation from the driver failing to bind.
      */
-    ANS_LOG("DriverEntry: build-policy=%s DriverVer=0.27.11.0\n",
+    ANS_LOG("DriverEntry: build-policy=%s DriverVer=0.27.12.0\n",
             APPLE_NVME_BUILD_POLICY);
     /*
      * Keep the service key path for the telemetry publisher's fallback. One

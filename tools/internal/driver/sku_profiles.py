@@ -20,6 +20,11 @@ from typing import Any
 
 VALID_FORM_FACTORS = ("laptop", "desktop", "imac")
 VALID_STATUSES = ("verified", "bringup", "untested")
+VALID_NVME_BOOT_TRIPLES = {
+    ("AppleNvmeSart2", "NTAS2002", "sart2"),
+    ("AppleNvmeSart3", "NTAS2003", "sart3"),
+    ("AppleNvmeSart4", "NTAS2004", "sart4"),
+}
 OUT_ARG_DRIVERS = {"centauri-wireless", "centauri-platform"}
 ARTIFACT_SUFFIXES = {".sys", ".dll", ".inf", ".exe", ".cat", ".cdf"}
 
@@ -65,6 +70,25 @@ def load_catalog(
     form_factors: dict[str, list[str]] = families_doc["form_factors"]
     traits_map: dict[str, list[str]] = families_doc["traits"]
     soc_families: dict[str, dict[str, Any]] = families_doc["soc_families"]
+    stages_doc = families_doc.get("installer_driver_stages")
+    if not isinstance(stages_doc, dict) or set(stages_doc.keys()) != {"storage", "oobe", "post_setup"}:
+        raise ValueError("families.json must define installer_driver_stages with keys storage, oobe, post_setup")
+    stage_storage = set(stages_doc["storage"])
+    stage_oobe = set(stages_doc["oobe"])
+    stage_post_setup = set(stages_doc["post_setup"])
+    if (stage_storage & stage_oobe) or (stage_storage & stage_post_setup) or (stage_oobe & stage_post_setup):
+        raise ValueError("families.json installer_driver_stages must be pairwise disjoint")
+
+    for fam_id, fam in soc_families.items():
+        nvme_triple = (
+            fam.get("nvme_storage_service"),
+            fam.get("nvme_storage_id"),
+            fam.get("nvme_boot_sart"),
+        )
+        if nvme_triple not in VALID_NVME_BOOT_TRIPLES:
+            raise ValueError(f"family {fam_id}: invalid NVMe boot metadata {nvme_triple!r}")
+        if not isinstance(fam.get("aura_make_flags"), list) or "WINDOWS=1" not in fam["aura_make_flags"]:
+            raise ValueError(f"family {fam_id}: aura_make_flags must be a list including WINDOWS=1")
 
     resolved_list: list[dict[str, Any]] = []
     lookup: dict[str, dict[str, Any]] = {}
@@ -149,6 +173,17 @@ def load_catalog(
             if alias != alias.lower():
                 raise ValueError(f"{sku}: alias must be lowercase: {alias!r}")
 
+        installer_storage_drivers = [d for d in drivers if d in stage_storage]
+        installer_oobe_drivers = [d for d in drivers if d in stage_oobe]
+        installer_post_setup_drivers = [d for d in drivers if d in stage_post_setup]
+        unclassified = [
+            d
+            for d in drivers
+            if d not in stage_storage and d not in stage_oobe and d not in stage_post_setup
+        ]
+        if unclassified:
+            raise ValueError(f"{sku}: unclassified installer driver(s): {unclassified}")
+
         profile = {
             "sku": sku,
             "name": raw["name"],
@@ -160,11 +195,18 @@ def load_catalog(
             "status": status,
             "mu_target": mu_target,
             "mu_hint": mu_hint,
+            "aura_make_flags": list(raw.get("aura_make_flags", family["aura_make_flags"])),
             "aura_hint": raw.get("aura_hint", family["aura_hint"]),
+            "nvme_storage_service": raw.get("nvme_storage_service", family["nvme_storage_service"]),
+            "nvme_storage_id": raw.get("nvme_storage_id", family["nvme_storage_id"]),
+            "nvme_boot_sart": raw.get("nvme_boot_sart", family["nvme_boot_sart"]),
             "aliases": aliases,
             "traits": active_traits,
             "driver_count": len(drivers),
             "drivers": drivers,
+            "installer_storage_drivers": installer_storage_drivers,
+            "installer_oobe_drivers": installer_oobe_drivers,
+            "installer_post_setup_drivers": installer_post_setup_drivers,
             "driver_dirs": {drv: drivers_map[drv] for drv in drivers},
         }
         resolved_list.append(profile)
@@ -281,6 +323,10 @@ def cmd_show(lookup: dict[str, dict[str, Any]], args: argparse.Namespace) -> int
     if profile["aliases"]:
         print(f"Aliases:    {', '.join(profile['aliases'])}")
     print(f"Mu target:  {profile['mu_hint'] or '(none)'}")
+    print(
+        f"NVMe boot:  {profile['nvme_storage_service']} "
+        f"({profile['nvme_storage_id']}, boot_sart={profile['nvme_boot_sart']})"
+    )
     print(f"Aura hint:  {profile['aura_hint']}")
     print(f"Traits:     {', '.join(profile['traits'])}")
     print(f"\nDrivers ({profile['driver_count']}):")

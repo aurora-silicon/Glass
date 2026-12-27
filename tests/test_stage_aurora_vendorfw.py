@@ -131,6 +131,59 @@ class StageAuroraVendorFwContractTests(unittest.TestCase):
         self.assertIn("apple/*-aop-als-cal.bin", text)
         self.assertNotIn("apple/j804-aop-als-cal.bin", text)
 
+    def test_script_supports_explicit_esp_volume_guid_and_dual_esp_fallback(self) -> None:
+        """Failure modes guarded (P0-1):
+        - FM-VF1: -EspVolumeGuid not accepted, not validated/normalized, leaks mount on
+          failure, or conflicts silently with -VendorFwDir.
+        - FM-VF2: Dual-ESP layout where mountvol /S mounts the Windows Boot ESP without
+          vendorfw/firmware.tar fails instead of unmounting /S and scanning other GPT
+          EFI System Partitions ({c12a7328-f81f-11d2-ba4b-00a0c93ec93b}) cleanly.
+        """
+        text = SCRIPT.read_text(encoding="utf-8")
+        # Explicit -EspVolumeGuid parameter documented and declared in param().
+        self.assertIn(".PARAMETER EspVolumeGuid", text)
+        self.assertIn("[string]$EspVolumeGuid", text)
+        # Mutual exclusion guard with -VendorFwDir.
+        self.assertIn("Cannot specify both -VendorFwDir and -EspVolumeGuid", text)
+        # Strict \\?\Volume{GUID}\ validation and normalization.
+        self.assertIn(r"Volume\{", text)
+        # Dual-ESP GPT EFI System Partition GUID constant and discovery helpers.
+        self.assertIn("{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}", text.lower())
+        self.assertIn("Get-Partition", text)
+        self.assertIn("AccessPaths", text)
+        self.assertIn("Test-VendorFwDirectory", text)
+        self.assertIn("Get-CandidateEspVolumeGuids", text)
+        # Must unmount a non-matching /S or candidate mount before trying the next.
+        self.assertGreaterEqual(text.count("/D"), 2)
+        # Outer finally block must guard against null $sourceInfo and unmount cleanly.
+        self.assertIn("finally {", text)
+        self.assertIn("MountedLetter", text)
+        self.assertEqual(text.count("{"), text.count("}"))
+
+    def test_script_supports_auto_provision_centauri_hash_preserving_strict_mode(self) -> None:
+        """Failure modes guarded (P1-2):
+        - FM-VF3: -AutoProvisionCentauriHash throws on Broadcom M1-M4 Macs lacking
+          apple/centauri/*-ftab.bin or HKLM:\\...\\Enum\\ACPI\\AURA8130, diverges from
+          -ProvisionCentauriHash logic, or weakens strict -ProvisionCentauriHash errors.
+        """
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn(".PARAMETER AutoProvisionCentauriHash", text)
+        self.assertIn("[switch]$AutoProvisionCentauriHash", text)
+        self.assertIn("[switch]$ProvisionCentauriHash", text)
+        # Shared helper guarantees identical provisioning semantics for both switches.
+        self.assertIn("function Invoke-ProvisionCentauriHash", text)
+        # Strict error messages for -ProvisionCentauriHash must remain intact.
+        self.assertIn("Cannot provision Centauri hash:", text)
+        self.assertIn("ACPI\\AURA8130 device enum key not found; install AppleCentauriBus first.", text)
+        self.assertIn("No ACPI\\AURA8130 device instances found in registry.", text)
+        # Auto mode must check both staged FTAB and ACPI\AURA8130 before provisioning,
+        # and log an informational skip message instead of throwing when absent.
+        self.assertIn("HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA8130", text)
+        self.assertIn("apple/centauri/*-ftab.bin", text)
+        self.assertIn("AutoProvisionCentauriHash", text)
+        self.assertIn("Skipping Centauri hash provisioning", text)
+        self.assertEqual(text.count("{"), text.count("}"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ readobj=${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
 out=${OUT_DIR:-$project_dir/build/apple-nvme}
 readonly_validation=${NTASI_APPLE_NVME_READONLY_VALIDATION:-0}
 internal_boot=${NTASI_APPLE_NVME_INTERNAL_BOOT:-0}
+boot_sart=${NTASI_APPLE_NVME_BOOT_SART:-}
 driver=$project_dir/drivers/AppleNvme
 dart=$project_dir/drivers/AppleDart
 rtkit=$project_dir/drivers/AppleRtkit
@@ -38,6 +39,17 @@ done
 }
 if (( readonly_validation && internal_boot )); then
     print -u2 'read-only validation and internal-boot are mutually exclusive'
+    exit 2
+fi
+case $boot_sart in
+    ''|all|sart2|sart3|sart4|none) ;;
+    *)
+        print -u2 'NTASI_APPLE_NVME_BOOT_SART must be all, sart2, sart3, sart4, or none'
+        exit 2
+        ;;
+esac
+if (( ! internal_boot )) && [[ -n $boot_sart && $boot_sart != none ]]; then
+    print -u2 'NTASI_APPLE_NVME_BOOT_SART requires NTASI_APPLE_NVME_INTERNAL_BOOT=1'
     exit 2
 fi
 
@@ -73,21 +85,46 @@ flags=(
     /D_ARM64_ /DARM64 /D_WIN64 /D_KERNEL_MODE
     /DNTDDI_VERSION=0x0A00000C /D_WIN32_WINNT=0x0A00
 )
+sart2_start_type=3
+sart3_start_type=3
+sart4_start_type=3
 if (( readonly_validation )); then
     flags+=(/DNTASI_APPLE_NVME_REQUIRE_READ_ONLY=1)
     readonly_parameter=';readonly=1'
     build_mode=readonly-validation
-    sart3_start_type=3
 elif (( internal_boot )); then
     flags+=(/DNTASI_APPLE_NVME_REQUIRE_READ_ONLY=0)
     readonly_parameter=''
     build_mode=internal-boot
-    sart3_start_type=0
+    case $boot_sart in
+        '')
+            # Backward-compatible default when NTASI_APPLE_NVME_BOOT_SART is unset:
+            # preserve legacy SART3+SART4 BOOT_START while keeping SART2 DEMAND.
+            sart2_start_type=3
+            sart3_start_type=0
+            sart4_start_type=0
+            ;;
+        all)
+            sart2_start_type=0
+            sart3_start_type=0
+            sart4_start_type=0
+            ;;
+        sart2)
+            sart2_start_type=0
+            ;;
+        sart3)
+            sart3_start_type=0
+            ;;
+        sart4)
+            sart4_start_type=0
+            ;;
+        none)
+            ;;
+    esac
 else
     flags+=(/DNTASI_APPLE_NVME_REQUIRE_READ_ONLY=0)
     readonly_parameter=''
     build_mode=standard
-    sart3_start_type=3
 fi
 sources=(
     "$driver/AppleNvme.c"
@@ -128,9 +165,11 @@ done
 
 sed -e 's/\$ARCH\$/arm64/g' \
     -e "s/\\\$READONLY_PARAMETER\\\$/$readonly_parameter/g" \
+    -e "s/\\\$SART2_START_TYPE\\\$/$sart2_start_type/g" \
     -e "s/\\\$SART3_START_TYPE\\\$/$sart3_start_type/g" \
+    -e "s/\\\$SART4_START_TYPE\\\$/$sart4_start_type/g" \
     "$driver/AppleNvme.inx" > "$out/AppleNvme.inf"
-if rg -q '\$[A-Za-z][A-Za-z0-9_]*\$' "$out/AppleNvme.inf"; then
+if grep -qE '\$[A-Za-z][A-Za-z0-9_]*\$' "$out/AppleNvme.inf"; then
     print -u2 "AppleNvme.inf contains unresolved stamp variables"
     exit 3
 fi
@@ -141,7 +180,10 @@ fi
     print "binary_marker=NTASI_APPLE_NVME_READONLY_REQUIRED=$readonly_validation"
     if (( internal_boot )); then
         print 'internal_boot=1'
-        print 'sart3_start_type=0'
+        print "boot_sart=${boot_sart:-default}"
+        print "sart2_start_type=$sart2_start_type"
+        print "sart3_start_type=$sart3_start_type"
+        print "sart4_start_type=$sart4_start_type"
     fi
 } > "$out/BUILD-MODE.txt"
 headers=$("$readobj" --file-headers --coff-imports "$out/AppleNvme.sys")

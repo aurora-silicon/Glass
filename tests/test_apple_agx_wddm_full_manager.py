@@ -317,5 +317,164 @@ class AppleAgxWddmFullManagerTests(unittest.TestCase):
         self.assertIn("failed stage is out of range", completed.stderr)
 
 
+class AppleAgxWddmPackageTriadContractTests(unittest.TestCase):
+    """Contract tests for P1-3: AuroraD3D12 triad consistency across INX, CDF,
+    build-apple-agx-wddm-package.sh, and tools/one-tree/build-package.py.
+
+    Failure modes guarded (written before editing production files):
+      FM-AGX1: AppleAgxWddm.cdf omits files required by AppleAgxWddm.inx
+               [SourceDisksFiles] (specifically AuroraD3D12.dll,
+               AuroraD3D12_arm64.dll, AuroraD3D12_ec.dll).
+      FM-AGX2: [AppleAgxWddm_Driver]/[AppleAgxWddm_UMD] CopyFiles disagree with
+               [SourceDisksFiles].
+      FM-AGX3: tools/one-tree/build-package.py ships an INF referencing absent
+               AuroraD3D12*.dll files, omits AppleAgxWddm.cdf, or fails to gate
+               on-disk completeness against both INF and CDF.
+      FM-AGX4: build-apple-agx-wddm-package.sh cannot stage D3D12 UMDs when
+               provided, accepts partial D3D12 triads, or fails to keep stamped
+               INF and generated CDF in lockstep.
+    """
+
+    INX = ROOT / "drivers" / "AppleAgxWddm" / "AppleAgxWddm.inx"
+    CDF = ROOT / "drivers" / "AppleAgxWddm" / "AppleAgxWddm.cdf"
+    PKG_SCRIPT = ROOT / "tools" / "internal" / "driver" / "build-apple-agx-wddm-package.sh"
+    ONE_TREE = ROOT / "tools" / "one-tree" / "build-package.py"
+
+    @staticmethod
+    def _load_one_tree_module():
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "aurora_one_tree_build_package",
+            ROOT / "tools" / "one-tree" / "build-package.py",
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_fm_agx1_fm_agx2_inx_and_cdf_triad_consistency(self):
+        import re
+
+        inx = self.INX.read_text(encoding="utf-8")
+        cdf = self.CDF.read_text(encoding="utf-8")
+
+        sd_match = re.search(
+            r"^\[SourceDisksFiles\]\s*$(.*?)(?=^\[|\Z)", inx, re.M | re.S
+        )
+        self.assertIsNotNone(sd_match)
+        source_files = [
+            line.split(";", 1)[0].split("=", 1)[0].strip()
+            for line in sd_match.group(1).splitlines()
+            if "=" in line.split(";", 1)[0]
+        ]
+
+        # CopyFiles sections must agree 1-for-1 with [SourceDisksFiles].
+        copy_files: list[str] = []
+        for sec in ("AppleAgxWddm_Driver", "AppleAgxWddm_UMD"):
+            m = re.search(rf"^\[{sec}\]\s*$(.*?)(?=^\[|\Z)", inx, re.M | re.S)
+            self.assertIsNotNone(m, f"missing [{sec}]")
+            for raw in m.group(1).splitlines():
+                clean = raw.split(";", 1)[0].strip()
+                if clean:
+                    copy_files.append(clean.split(",", 1)[0].strip())
+        self.assertEqual(set(copy_files), set(source_files))
+
+        # Every [SourceDisksFiles] entry (including the D3D12 triad) plus
+        # AppleAgxWddm.inf must be covered by AppleAgxWddm.cdf [CatalogFiles].
+        for d3d12 in ("AuroraD3D12.dll", "AuroraD3D12_arm64.dll", "AuroraD3D12_ec.dll"):
+            self.assertIn(d3d12, source_files)
+
+        cf_match = re.search(
+            r"^\[CatalogFiles\]\s*$(.*?)(?=^\[|\Z)", cdf, re.M | re.S
+        )
+        self.assertIsNotNone(cf_match)
+        cdf_files = []
+        for raw in cf_match.group(1).splitlines():
+            clean = raw.split(";", 1)[0].strip()
+            if not clean or "=" not in clean:
+                continue
+            lhs, rhs = clean.split("=", 1)
+            self.assertTrue(lhs.startswith("<HASH>"), f"missing <HASH> prefix: {clean}")
+            self.assertEqual(lhs[len("<HASH>"):].strip(), rhs.strip())
+            cdf_files.append(rhs.strip())
+
+        self.assertEqual(
+            set(cdf_files),
+            {"AppleAgxWddm.inf"} | set(source_files),
+            "AppleAgxWddm.cdf [CatalogFiles] must match AppleAgxWddm.inx [SourceDisksFiles] + AppleAgxWddm.inf",
+        )
+
+    def test_fm_agx3_one_tree_inf_cdf_rendering_and_completeness_gate(self):
+        import tempfile
+
+        mod = self._load_one_tree_module()
+        inx_text = self.INX.read_text(encoding="utf-8")
+        cdf_template = self.CDF.read_text(encoding="utf-8")
+
+        base_files = [
+            "AppleAgxWddm.sys",
+            "AuroraD3D11Triton.dll",
+            "dxvk_d3d11.dll",
+            "dxvk_dxgi.dll",
+            "vulkan_asahi.dll",
+            "asahi_d3dkmt_icd.json",
+        ]
+        d3d12_files = [
+            "AuroraD3D12.dll",
+            "AuroraD3D12_arm64.dll",
+            "AuroraD3D12_ec.dll",
+        ]
+
+        # Case 1: With D3D12 triad staged.
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            inf = mod.render_agx_inf(inx_text, "12/27/2026,0.1.991.0", include_d3d12=True)
+            cdf = mod.render_agx_cdf(cdf_template, inf)
+            (pkg / "AppleAgxWddm.inf").write_text(inf, encoding="ascii")
+            (pkg / "AppleAgxWddm.cdf").write_text(cdf, encoding="ascii")
+            for name in base_files + d3d12_files:
+                (pkg / name).write_bytes(b"stub")
+            checked = mod.validate_package_completeness(pkg, inf, cdf)
+            self.assertEqual(set(checked), set(base_files + d3d12_files))
+            for name in d3d12_files:
+                self.assertIn(f"<HASH>{name}={name}", cdf)
+
+            # Negative: removing one D3D12 member must fail closed.
+            (pkg / "AuroraD3D12_ec.dll").unlink()
+            with self.assertRaises(mod.Stop):
+                mod.validate_package_completeness(pkg, inf, cdf)
+
+        # Case 2: Without D3D12 triad staged (D3D11 + Vulkan package).
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            inf = mod.render_agx_inf(inx_text, "12/27/2026,0.1.991.0", include_d3d12=False)
+            cdf = mod.render_agx_cdf(cdf_template, inf)
+            (pkg / "AppleAgxWddm.inf").write_text(inf, encoding="ascii")
+            (pkg / "AppleAgxWddm.cdf").write_text(cdf, encoding="ascii")
+            for name in base_files:
+                (pkg / name).write_bytes(b"stub")
+            for name in d3d12_files:
+                self.assertNotIn(name, inf)
+                self.assertNotIn(name, cdf)
+            checked = mod.validate_package_completeness(pkg, inf, cdf)
+            self.assertEqual(set(checked), set(base_files))
+
+            # Negative: stale CDF containing AuroraD3D12.dll must be rejected.
+            with self.assertRaises(mod.Stop):
+                mod.validate_package_completeness(pkg, inf, cdf_template)
+
+    def test_fm_agx4_package_script_supports_d3d12_staging_and_cdf_sync(self):
+        script = self.PKG_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("AURORA_D3D12_BUILD_DIR", script)
+        for name in ("AuroraD3D12.dll", "AuroraD3D12_arm64.dll", "AuroraD3D12_ec.dll"):
+            self.assertIn(name, script)
+        # Must fail closed on a partial D3D12 triad.
+        self.assertIn("partial AuroraD3D12 triad", script)
+        # Must validate CDF [CatalogFiles] against INF [SourceDisksFiles] in completeness gate.
+        self.assertIn("[CatalogFiles]", script)
+        self.assertIn("AppleAgxWddm.cdf", script)
+
+
 if __name__ == "__main__":
     unittest.main()

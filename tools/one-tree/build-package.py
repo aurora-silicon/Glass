@@ -58,6 +58,7 @@ BAN = re.compile(r'wifi|wlan|password|passwd|psk|credential|secret|wpa', re.I)
 BAN_EXCEPT = {'drivers/AppleAgxWddm/tests/AgxwPagingTests.c'}   # "wpa" inside "AgxwPaging" (ruled, 0.20.3.0 record)
 SWITCHES = ('AgxwFirstDrawLift', 'AgxwFirstDrawUmd', 'AgxwFirstDrawPresent',
             'AgxwFirstDrawTest', 'AgxwFirstDrawAll')
+D3D12_UMD_FILES = ('AuroraD3D12.dll', 'AuroraD3D12_arm64.dll', 'AuroraD3D12_ec.dll')
 
 
 class Stop(Exception):
@@ -493,9 +494,118 @@ def record_generated(build, native, dest, native_record, src, mp, logs):
             'reference_toolchain': nt['reference']}
 
 
+def parse_inf_source_disks_files(inf_text):
+    """Parse ordered filenames from [SourceDisksFiles] of an INF."""
+    m = re.search(r'^\[SourceDisksFiles\]\s*$(.*?)(?=^\[|\Z)', inf_text, re.M | re.S)
+    if not m:
+        raise Stop('AppleAgxWddm.inf has no [SourceDisksFiles] section')
+    files = []
+    for raw in m.group(1).splitlines():
+        code = raw.split(';', 1)[0].strip()
+        if not code or '=' not in code:
+            continue
+        files.append(code.split('=', 1)[0].strip())
+    if not files:
+        raise Stop('AppleAgxWddm.inf [SourceDisksFiles] is empty')
+    return files
+
+
+def parse_inf_copy_files(inf_text, sections=('AppleAgxWddm_Driver', 'AppleAgxWddm_UMD')):
+    """Parse ordered filenames from the named INF CopyFiles sections."""
+    files = []
+    for section in sections:
+        m = re.search(rf'^\[{re.escape(section)}\]\s*$(.*?)(?=^\[|\Z)', inf_text, re.M | re.S)
+        if not m:
+            raise Stop(f'AppleAgxWddm.inf is missing [{section}]')
+        for raw in m.group(1).splitlines():
+            code = raw.split(';', 1)[0].strip()
+            if code:
+                files.append(code.split(',', 1)[0].strip())
+    return files
+
+
+def parse_cdf_catalog_files(cdf_text):
+    """Parse <HASH>name=name entries from [CatalogFiles] of a MakeCat CDF."""
+    m = re.search(r'^\[CatalogFiles\]\s*$(.*?)(?=^\[|\Z)', cdf_text, re.M | re.S)
+    if not m:
+        raise Stop('AppleAgxWddm.cdf has no [CatalogFiles] section')
+    files = []
+    for raw in m.group(1).splitlines():
+        code = raw.split(';', 1)[0].strip()
+        if not code or '=' not in code:
+            continue
+        lhs, rhs = code.split('=', 1)
+        if not lhs.startswith('<HASH>') or lhs[len('<HASH>'):].strip() != rhs.strip():
+            raise Stop(f'AppleAgxWddm.cdf malformed [CatalogFiles] entry: {code!r}')
+        files.append(rhs.strip())
+    return files
+
+
+def render_agx_inf(inx_text, driverver, include_d3d12):
+    """Render AppleAgxWddm.inx into AppleAgxWddm.inf with optional D3D12 triad pruning."""
+    inf = inx_text.replace('$ARCH$', 'arm64')
+    inf, nsub = re.subn(r'^DriverVer\s*=.*$', f'DriverVer   = {driverver}', inf, count=1, flags=re.M)
+    if nsub != 1 or '$ARCH$' in inf or f'DriverVer   = {driverver}\n' not in inf:
+        raise Stop('the INF did not render')
+    if not include_d3d12:
+        d3d12_lower = {name.lower() for name in D3D12_UMD_FILES}
+        pruned = []
+        for line in inf.splitlines():
+            code = line.split(';', 1)[0].strip()
+            head = re.split(r'[=,]', code, maxsplit=1)[0].strip().lower()
+            if head in d3d12_lower:
+                continue
+            if re.match(r'^\s*HKR\s*,\s*,\s*InstalledDisplayDrivers\b', code, re.I):
+                line = re.sub(r',\s*AuroraD3D12\b', '', line, flags=re.I)
+            elif re.match(r'^\s*HKR\s*,\s*,\s*UserModeDriverName\b', code, re.I):
+                line = re.sub(r',\s*"?%13%\\AuroraD3D12\.dll"?', '', line, flags=re.I)
+            pruned.append(line)
+        inf = '\n'.join(pruned) + '\n'
+    if re.search(r'\$[A-Za-z][A-Za-z0-9_]*\$', inf):
+        raise Stop('AppleAgxWddm.inf contains unresolved stamp variables')
+    return inf
+
+
+def render_agx_cdf(cdf_template_text, inf_text):
+    """Generate AppleAgxWddm.cdf matching AppleAgxWddm.inf [SourceDisksFiles]."""
+    parts = re.split(r'^\[CatalogFiles\]\s*$', cdf_template_text, maxsplit=1, flags=re.M)
+    if len(parts) != 2:
+        raise Stop('AppleAgxWddm.cdf template is missing [CatalogFiles]')
+    members = ['AppleAgxWddm.inf', *parse_inf_source_disks_files(inf_text)]
+    return (
+        parts[0].rstrip()
+        + '\n\n[CatalogFiles]\n'
+        + '\n'.join(f'<HASH>{name}={name}' for name in members)
+        + '\n'
+    )
+
+
+def validate_package_completeness(pkg_dir, inf_text, cdf_text):
+    """Fail-closed completeness gate across INF [SourceDisksFiles], CopyFiles, CDF, and pkg_dir."""
+    pkg = Path(pkg_dir)
+    source_files = parse_inf_source_disks_files(inf_text)
+    copy_files = parse_inf_copy_files(inf_text)
+    if set(copy_files) != set(source_files):
+        raise Stop(
+            f'INF CopyFiles {sorted(set(copy_files))} disagree with [SourceDisksFiles] {sorted(set(source_files))}'
+        )
+    cdf_files = parse_cdf_catalog_files(cdf_text)
+    expected_cdf = {'AppleAgxWddm.inf'} | set(source_files)
+    if set(cdf_files) != expected_cdf:
+        raise Stop(
+            f'CDF [CatalogFiles] {sorted(set(cdf_files))} disagree with INF {sorted(expected_cdf)}'
+        )
+    missing = [name for name in ['AppleAgxWddm.inf', *source_files] if not (pkg / name).is_file()]
+    if missing:
+        raise Stop(f'package is missing [SourceDisksFiles]/[CatalogFiles] members: {missing}')
+    return source_files
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--out', type=Path, required=True, help='a new folder for this run')
+    ap.add_argument('--d3d12-dir', type=Path, default=None,
+                    help='optional folder containing AuroraD3D12.dll, AuroraD3D12_arm64.dll, and AuroraD3D12_ec.dll')
     a = ap.parse_args()
     if not (sys.flags.isolated and sys.flags.dont_write_bytecode):
         raise Stop('run under python3.11 -I -B (the signing check needs it)')
@@ -679,6 +789,26 @@ def main():
     shutil.copy2(mesa_out / 'bin/vulkan_asahi.dll', pkg / 'vulkan_asahi.dll')
     shutil.copy2(mesa_out / 'symbols/vulkan_asahi.unstripped.dll', out / 'symbols/vulkan_asahi.unstripped.dll')
     shutil.copy2(src / 'drivers/AppleAgxWddm/asahi_d3dkmt_icd.json', pkg / 'asahi_d3dkmt_icd.json')
+
+    include_d3d12 = False
+    d3d12_src = None
+    if a.d3d12_dir is not None:
+        d3d12_src = a.d3d12_dir.resolve()
+        missing_d3d12 = [n for n in D3D12_UMD_FILES if not (d3d12_src / n).is_file()]
+        if missing_d3d12:
+            raise Stop(f'--d3d12-dir {d3d12_src} is missing AuroraD3D12 triad member(s): {missing_d3d12}')
+        include_d3d12 = True
+    else:
+        present_in_umd = [n for n in D3D12_UMD_FILES if (umd_out / n).is_file()]
+        if present_in_umd:
+            if len(present_in_umd) != len(D3D12_UMD_FILES):
+                raise Stop(f'partial AuroraD3D12 triad in {umd_out}: {present_in_umd}')
+            d3d12_src = umd_out
+            include_d3d12 = True
+    if include_d3d12 and d3d12_src is not None:
+        for n in D3D12_UMD_FILES:
+            shutil.copy2(d3d12_src / n, pkg / n)
+
     if 'offscreen_test' in builds:
         shutil.copy2(work / 'test/aurora-offscreen-test.exe', pkg / 'aurora-offscreen-test.exe')
     if 'gears_test' in builds:
@@ -694,12 +824,13 @@ def main():
               ('AppleAgxWddm.sys', 'AuroraD3D11Triton.dll', 'vulkan_asahi.dll')}
 
     inx = (src / 'drivers/AppleAgxWddm/AppleAgxWddm.inx').read_text()
-    inf = inx.replace('$ARCH$', 'arm64')
-    inf, nsub = re.subn(r'^DriverVer\s*=.*$', f'DriverVer   = {driverver}', inf, count=1, flags=re.M)
-    if nsub != 1 or '$ARCH$' in inf or f'DriverVer   = {driverver}\n' not in inf:
-        raise Stop('the INF did not render')
+    inf = render_agx_inf(inx, driverver, include_d3d12=include_d3d12)
+    cdf_template = (src / 'drivers/AppleAgxWddm/AppleAgxWddm.cdf').read_text()
+    cdf = render_agx_cdf(cdf_template, inf)
     switches_in_inf = [s for s in SWITCHES if re.search(rf'^\s*HKR,,\s*{s},', inf, re.I | re.M)]
     (pkg / 'AppleAgxWddm.inf').write_bytes(inf.encode('ascii'))
+    (pkg / 'AppleAgxWddm.cdf').write_bytes(cdf.encode('ascii'))
+    validate_package_completeness(pkg, inf, cdf)
 
     files = []
     for p in sorted(pkg.iterdir()):
@@ -721,6 +852,7 @@ def main():
         'pe_timestamps': stamps,
         'kernel': {'unsigned_sha256': sha(kdata), 'unsigned_length': len(kdata), 'imports': kernel_imports,
                    **signing},
+        'd3d12_umd_included': include_d3d12,
         'switches_in_inf': switches_in_inf,
         'files': files,
         'tools': {k: v['sha256'] for k, v in tools_before.items()},

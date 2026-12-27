@@ -329,17 +329,24 @@ class AppleNvmeBootContractTests(unittest.TestCase):
         # when the builder is explicitly told the OS boot source is internal.
         sections = dict(
             re.findall(
-                r"\[(AppleNvme_(?:T8015|Sart2|Sart3)_Service)\]\n"
+                r"\[(AppleNvme_(?:T8015|Sart2|Sart3|Sart4)_Service)\]\n"
                 r"(.*?)(?=\n\[|\Z)",
                 self.inf,
                 re.DOTALL,
             )
         )
-        self.assertEqual(len(sections), 3)
-        self.assertRegex(sections["AppleNvme_Sart2_Service"], r"StartType\s*=\s*3")
+        self.assertEqual(len(sections), 4)
+        self.assertRegex(
+            sections["AppleNvme_Sart2_Service"],
+            r"StartType\s*=\s*\$SART2_START_TYPE\$",
+        )
         self.assertRegex(
             sections["AppleNvme_Sart3_Service"],
             r"StartType\s*=\s*\$SART3_START_TYPE\$",
+        )
+        self.assertRegex(
+            sections["AppleNvme_Sart4_Service"],
+            r"StartType\s*=\s*\$SART4_START_TYPE\$",
         )
         self.assertRegex(sections["AppleNvme_T8015_Service"], r"StartType\s*=\s*3")
         self.assertIn(
@@ -350,12 +357,36 @@ class AppleNvmeBootContractTests(unittest.TestCase):
             "%AppleNvme.Sart3.DeviceDesc% = AppleNvme_Sart3, ACPI\\NTAS2003",
             self.inf,
         )
+        self.assertIn(
+            "%AppleNvme.Sart4.DeviceDesc% = AppleNvme_Sart4, ACPI\\NTAS2004",
+            self.inf,
+        )
 
-        for mode, start_type in (("standard", "3"), ("internal-boot", "0")):
-            rendered = self.inf.replace("$SART3_START_TYPE$", start_type)
+        # Render matrix matching build-apple-nvme-macos.sh stamp rules:
+        #   standard / none -> (3, 3, 3)
+        #   internal-boot (unset BOOT_SART, legacy default) -> (3, 0, 0)
+        #   internal-boot + sart2 -> (0, 3, 3)
+        #   internal-boot + sart3 -> (3, 0, 3)
+        #   internal-boot + sart4 -> (3, 3, 0)
+        #   internal-boot + all   -> (0, 0, 0)
+        render_matrix = (
+            ("standard", "3", "3", "3"),
+            ("internal-boot-default", "3", "0", "0"),
+            ("internal-boot-sart2", "0", "3", "3"),
+            ("internal-boot-sart3", "3", "0", "3"),
+            ("internal-boot-sart4", "3", "3", "0"),
+            ("internal-boot-all", "0", "0", "0"),
+            ("internal-boot-none", "3", "3", "3"),
+        )
+        for mode, s2, s3, s4 in render_matrix:
+            rendered = (
+                self.inf.replace("$SART2_START_TYPE$", s2)
+                .replace("$SART3_START_TYPE$", s3)
+                .replace("$SART4_START_TYPE$", s4)
+            )
             rendered_sections = dict(
                 re.findall(
-                    r"\[(AppleNvme_(?:T8015|Sart2|Sart3)_Service)\]\n"
+                    r"\[(AppleNvme_(?:T8015|Sart2|Sart3|Sart4)_Service)\]\n"
                     r"(.*?)(?=\n\[|\Z)",
                     rendered,
                     re.DOTALL,
@@ -363,16 +394,28 @@ class AppleNvmeBootContractTests(unittest.TestCase):
             )
             with self.subTest(mode=mode):
                 self.assertRegex(
-                    rendered_sections["AppleNvme_Sart3_Service"],
-                    rf"StartType\s*=\s*{start_type}",
+                    rendered_sections["AppleNvme_T8015_Service"],
+                    r"StartType\s*=\s*3",
                 )
                 self.assertRegex(
                     rendered_sections["AppleNvme_Sart2_Service"],
-                    r"StartType\s*=\s*3",
+                    rf"StartType\s*=\s*{s2}",
+                )
+                self.assertRegex(
+                    rendered_sections["AppleNvme_Sart3_Service"],
+                    rf"StartType\s*=\s*{s3}",
+                )
+                self.assertRegex(
+                    rendered_sections["AppleNvme_Sart4_Service"],
+                    rf"StartType\s*=\s*{s4}",
                 )
 
         self.assertIn(
             "internal_boot=${NTASI_APPLE_NVME_INTERNAL_BOOT:-0}",
+            self.build_script,
+        )
+        self.assertIn(
+            "boot_sart=${NTASI_APPLE_NVME_BOOT_SART:-}",
             self.build_script,
         )
         self.assertIn("build_mode=internal-boot", self.build_script)
@@ -381,7 +424,25 @@ class AppleNvmeBootContractTests(unittest.TestCase):
             "read-only validation and internal-boot are mutually exclusive",
             self.build_script,
         )
-        self.assertIn("$SART3_START_TYPE", self.build_script)
+        self.assertIn(
+            "NTASI_APPLE_NVME_BOOT_SART requires NTASI_APPLE_NVME_INTERNAL_BOOT=1",
+            self.build_script,
+        )
+        for token in ("$SART2_START_TYPE", "$SART3_START_TYPE", "$SART4_START_TYPE"):
+            self.assertIn(token, self.build_script)
+        driver_build = (REPO / "drivers" / "AppleNvme" / "build-macos.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("boot_sart=${NTASI_APPLE_NVME_BOOT_SART:-}", driver_build)
+        for token in ("$SART2_START_TYPE", "$SART3_START_TYPE", "$SART4_START_TYPE"):
+            self.assertIn(token, driver_build)
+        # DriverVer monotonically bumped for per-SART StartType stamping.
+        ver_match = re.search(r"^DriverVer\s*=\s*[\d/]+,([\d.]+)\s*$", self.inf, re.M)
+        self.assertIsNotNone(ver_match)
+        self.assertGreaterEqual(
+            tuple(int(part) for part in ver_match.group(1).split(".")),
+            (0, 27, 12, 0),
+        )
         self.assertIn("$build_mode == internal-boot", self.stage_script)
         self.assertIn("$build_mode == internal-boot", self.verify_script)
 
