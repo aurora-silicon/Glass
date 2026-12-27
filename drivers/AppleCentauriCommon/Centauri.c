@@ -305,8 +305,8 @@ NTSTATUS CenStart(CEN_DEVICE *C) {
 }
 
 /* Alpha follows Linux alpha_message() (centauri_wifi.c @ 78828af3): publish the
- * main TR head at index[3][0] and, after the first message, mirror it at
- * index[3][8] (MTR_VEC); complete when the TR tail index[1][0] reaches it
+ * main TR head at index[3][0] and, for every message but the very first, mirror
+ * it at index[3][8] (MTR_VEC), also in slot 0 of a later round; complete when the TR tail index[1][0] reaches it
  * (2 s); then ack completion vector 0 by copying its head. Linux never reads
  * the main completion record or requires the CR head to match. */
 NTSTATUS CenMessage(CEN_DEVICE *C, const VOID *Message, USHORT Length) {
@@ -330,7 +330,7 @@ NTSTATUS CenMessage(CEN_DEVICE *C, const VOID *Message, USHORT Length) {
     CenPut64(d + 4, C->Context.DeviceAddress + C->Messages + slot * 512);
     CenPut16(d + 12, tag);
     CenPublish(C, 3, 0, next);
-    if (alpha && slot) CenPublish(C, 3, 8, next);
+    if (alpha && C->MainMirror) CenPublish(C, 3, 8, next);
     CenDoorbell(C, C->Doorbell, C->Function == CEN_BETA ? next : 1);
     deadline = CenNow() + (alpha ? 2000 : 1500);
     while (CenIndex(C, 1, 0) != next || (!alpha && CenIndex(C, 0, 0) != next)) {
@@ -341,7 +341,7 @@ NTSTATUS CenMessage(CEN_DEVICE *C, const VOID *Message, USHORT Length) {
     KeMemoryBarrier();
     if (!alpha && (CenGet16(r + 4) != tag || CenGet16(r + 6) != Length || CenGet32(r + 8)))
         return CenFault(C, STATUS_DEVICE_PROTOCOL_ERROR);
-    C->MainHead = next; C->MainTag = tag;
+    C->MainHead = next; C->MainTag = tag; C->MainMirror = TRUE;
     CenPublish(C, 2, 0, alpha ? CenIndex(C, 0, 0) : next);
     return STATUS_SUCCESS;
 }

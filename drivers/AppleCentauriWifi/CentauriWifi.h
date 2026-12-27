@@ -321,7 +321,8 @@ typedef struct _WIFI_DEVICE {
     BOOLEAN TxBusy[WIFI_TX_SLOTS];
     BOOLEAN Ready, Connected, ConnectDone, DisconnectDone, DataReady;
     /* Set by WifiDataStart before DataReady. Large: the 32-MiB layout is in use;
-     * AwdlRings: 18, 78 and 79 are open. Counts under DataLock. */
+     * AwdlRings: the firmware took the messages that open 18, 78 and 79; it
+     * does not say whether it uses them. Counts under DataLock. */
     BOOLEAN Large, AwdlRings;
     ULONG AwdlRx, AwdlRxBad, AwdlTxDone, AwdlEvents;
     BOOLEAN ReplyValid, AdapterStarted, NormalTxOpened, UsedSession, WarmSuspended;

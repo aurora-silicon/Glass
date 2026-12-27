@@ -341,7 +341,15 @@ static void ScenarioAwdlPrepare(void) {
     FwPrepare(2, 0x2000000, 0, &p);
     ReplayCheck("N15", NT_SUCCESS(p.Status) && p.Requests == 1 && p.Asked[0] == 0x100000, "Bluetooth asks for its 1 MiB");
 }
+static void ScenarioMessages(void) {
+    Scenario("more messages than the message ring has places");
+    FW_MESSAGES m;
+    FwMessages(66000, &m);
+    ReplayCheck("N16", NT_SUCCESS(m.Status) && m.Doorbells == 66000 && !m.Wrong, "every message goes out whole and in its place");
+    ReplayCheck("N16", !m.FirstMirror && !m.Stale, "the second index follows from the second message on");
+}
 static void InterfaceScenarios(void) {
+    ScenarioMessages();
     ScenarioInterfaceEvents();
     ScenarioInterfaceScan();
     ScenarioInterfaceFrames();
