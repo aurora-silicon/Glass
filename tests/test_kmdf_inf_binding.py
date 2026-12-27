@@ -55,8 +55,8 @@ EXEMPT = {
 #: that driver's own build script.
 KNOWN_UNREGISTERED = {
     "AppleClk", "AppleDapf", "AppleEfuse",
-    "AppleGpio", "AppleI2c", "AppleMesaBio", "ApplePcie", "ApplePmgr",
-    "AppleSio", "AppleSpmi", "AppleTypeC", "AppleUart",
+    "AppleGpio", "AppleI2c", "ApplePcie", "ApplePmgr",
+    "AppleSio", "AppleSpmi", "AppleUart",
     "AppleUsbDwc3", "AppleWdt",
 }
 
@@ -154,6 +154,8 @@ class KmdfInfBindingTests(unittest.TestCase):
             script = REPO / "tools" / "internal" / "driver" / (
                 "build-" + re.sub(r"(?<!^)(?=[A-Z0-9])", "-", name).lower()
                 + "-macos.sh")
+            if not script.exists():
+                script = DRIVERS / name / "build-macos.sh"
             if not script.exists():
                 continue
             build = script.read_text(encoding="utf-8")

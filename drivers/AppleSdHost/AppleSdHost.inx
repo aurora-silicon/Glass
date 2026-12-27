@@ -17,7 +17,7 @@ Signature = "$WINDOWS NT$"
 Class = SDHost
 ClassGuid = {a0a588a4-c46f-4b37-b7ea-c82fe89870c6}
 Provider = %ProviderName%
-DriverVer = 12/26/2026,0.51.4.0
+DriverVer = 12/26/2026,0.51.5.0
 CatalogFile = AppleSdHost.cat
 PnpLockdown = 1
 
@@ -81,11 +81,13 @@ AddReg = AppleSdHost_ServiceParameters
 [AppleSdHost_ServiceParameters]
 ; Zero disables the only completion path, so the driver clamps this to 1..50 ms.
 HKR,"Parameters","NtasiSdHostPollIntervalMs",0x00010001,1
-; Disable inbox sdport.sys PoFx runtime power management (FdoExt->PoHandle = NULL):
-; across S4->S0 resume, sdport completes D0 without PoFxReportDevicePoweredOn while
-; POP_FX_DEVICE retains bit 11 (0x800), causing PopFxNotifyPostSIrpCompletion to pend
-; the S0 IRP until bugcheck 0x9F. SaveContext/RestoreContext still run on S4.
-HKLM,"SYSTEM\CurrentControlSet\Services\Sdhost\Parameters","DisableRuntimePower",0x00010001,1
+; Keep inbox sdport.sys PoFx registration enabled (DisableRuntimePower = 0) so
+; SdPortRegisterPoFx initializes PendingRequestsList and prevents the 0xD1 crash
+; at sdport+0x3570 when a card is present (Glass#273), while resetting any stale
+; value left by 0.51.3.0/0.51.4.0 upgrades. AppleSdHostFilter.sys instead denies
+; GUID_D3COLD_SUPPORT_INTERFACE per-device so sdport skips runtime D3 and never
+; stalls S4->S0 resume with bugcheck 0x9F (Glass#189).
+HKLM,"SYSTEM\CurrentControlSet\Services\Sdhost\Parameters","DisableRuntimePower",0x00010001,0
 ;
 ; SDPORT validates every client-issued command against tables stored under the
 ; active host miniport's service key. Keep these byte-for-byte equivalent to

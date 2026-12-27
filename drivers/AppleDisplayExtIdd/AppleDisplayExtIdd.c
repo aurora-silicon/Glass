@@ -120,6 +120,10 @@ typedef struct _IDD_PORT_CTX {
 typedef struct _IDD_ADAPTER_CTX {
     WDFDEVICE     WdfDevice;
     IDDCX_ADAPTER Adapter;
+    HANDLE        PresenceStopEvent;
+    HANDLE        PresenceThread;
+    volatile LONG AdapterInitInFlight;
+    volatile LONG RestartRequested;
     IDD_PORT_CTX  Ports[IDD_PORT_COUNT];   /* used in the adapter object's context only */
 } IDD_ADAPTER_CTX, *PIDD_ADAPTER_CTX;
 
@@ -1682,23 +1686,6 @@ static VOID StopHotplugThreads(_Inout_ PIDD_ADAPTER_CTX ACtx)
     }
 }
 
-static NTSTATUS IddEvtDeviceD0Exit(
-    _In_ WDFDEVICE Device,
-    _In_ WDF_POWER_DEVICE_STATE TargetState)
-{
-    PIDD_ADAPTER_CTX ACtx = IddGetAdapterCtx(Device);
-    UNREFERENCED_PARAMETER(TargetState);
-    if (ACtx != NULL) {
-        if (ACtx->Adapter != NULL) {
-            PIDD_ADAPTER_CTX AdapterObjCtx = IddGetAdapterCtx(ACtx->Adapter);
-            if (AdapterObjCtx != NULL) {
-                StopHotplugThreads(AdapterObjCtx);
-            }
-        }
-    }
-    return STATUS_SUCCESS;
-}
-
 static VOID IddEvtAdapterCleanup(_In_ WDFOBJECT Object)
 {
     PIDD_ADAPTER_CTX ACtx = IddGetAdapterCtx(Object);
@@ -1707,25 +1694,18 @@ static VOID IddEvtAdapterCleanup(_In_ WDFOBJECT Object)
     }
 }
 
-static NTSTATUS IddEvtDeviceD0Entry(
-    _In_ WDFDEVICE Device,
-    _In_ WDF_POWER_DEVICE_STATE PreviousState)
+static NTSTATUS StartIddAdapter(_Inout_ PIDD_ADAPTER_CTX DevCtx)
 {
-    PIDD_ADAPTER_CTX ACtx = IddGetAdapterCtx(Device);
     IDDCX_ADAPTER_CAPS Caps;
     IDARG_IN_ADAPTER_INIT InitIn;
     IDARG_OUT_ADAPTER_INIT InitOut;
     WDF_OBJECT_ATTRIBUTES Attr;
     NTSTATUS Status;
 
-    UNREFERENCED_PARAMETER(PreviousState);
-
-    IddTrace("D0Entry: enter");
-    if (ACtx->Adapter != NULL) {
-        PIDD_ADAPTER_CTX AdapterObjCtx = IddGetAdapterCtx(ACtx->Adapter);
-        if (AdapterObjCtx != NULL) {
-            StartHotplugThreads(AdapterObjCtx);
-        }
+    if (DevCtx == NULL || DevCtx->WdfDevice == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (DevCtx->Adapter != NULL) {
         return STATUS_SUCCESS;
     }
 
@@ -1745,18 +1725,184 @@ static NTSTATUS IddEvtDeviceD0Entry(
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attr, IDD_ADAPTER_CTX);
     Attr.EvtCleanupCallback = IddEvtAdapterCleanup;
     memset(&InitIn, 0, sizeof(InitIn));
-    InitIn.WdfDevice = Device;
+    InitIn.WdfDevice = DevCtx->WdfDevice;
     InitIn.pCaps = &Caps;
     InitIn.ObjectAttributes = &Attr;
 
     memset(&InitOut, 0, sizeof(InitOut));
     Status = IddCxAdapterInitAsync(&InitIn, &InitOut);
-    IddTraceHex("D0Entry: IddCxAdapterInitAsync=", (UINT32)Status);
+    IddTraceHex("StartIddAdapter: IddCxAdapterInitAsync=", (UINT32)Status);
     if (NT_SUCCESS(Status)) {
-        /* The adapter object's context is set up in EvtIddCxAdapterInitFinished. */
-        ACtx->Adapter = InitOut.AdapterObject;
+        /* The adapter object's context is populated in EvtIddCxAdapterInitFinished. */
+        DevCtx->Adapter = InitOut.AdapterObject;
     }
     return Status;
+}
+
+static BOOL AllAdapterMonitorsDeparted(_In_ IDDCX_ADAPTER AdapterObject)
+{
+    PIDD_ADAPTER_CTX AdapterObjCtx = IddGetAdapterCtx(AdapterObject);
+    UINT32 i;
+
+    if (AdapterObjCtx == NULL) {
+        return TRUE;
+    }
+    for (i = 0u; i < IDD_PORT_COUNT; i++) {
+        if (AdapterObjCtx->Ports[i].Monitor != NULL) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+/*
+ * Defer IddCxAdapterInitAsync until at least one external DisplayPort / HDMI
+ * port is actually streaming. Registering an idle IndirectKmd adapter at boot
+ * exposes a display-only DXGI adapter with RenderSupported=0 ahead of the
+ * hardware render GPU in Session 0, causing D3D12CreateDevice(NULL) to return
+ * DXGI_ERROR_DRIVER_INTERNAL_ERROR (0x887A0020).
+ *
+ * After the last external monitor disconnects and departs for ~5 s, request a
+ * clean UMDF restart so the now-idle IndirectKmd adapter is torn down.
+ */
+static DWORD WINAPI PresenceMonitorThreadProc(LPVOID Param)
+{
+    PIDD_ADAPTER_CTX DevCtx = (PIDD_ADAPTER_CTX)Param;
+    HANDLE hDev[IDD_PORT_COUNT];
+    DWORD Wait = 0u;
+    UINT32 IdlePolls = 0u;
+    UINT32 i;
+
+    for (i = 0u; i < IDD_PORT_COUNT; i++) {
+        hDev[i] = INVALID_HANDLE_VALUE;
+    }
+
+    while (WaitForSingleObject(DevCtx->PresenceStopEvent, Wait) == WAIT_TIMEOUT) {
+        BOOL AnyOnline = FALSE;
+        Wait = 250u;
+
+        for (i = 0u; i < IDD_PORT_COUNT; i++) {
+            if (IsExternalDisplayStreamingHandle(i, &hDev[i])) {
+                AnyOnline = TRUE;
+            }
+        }
+
+        if (AnyOnline) {
+            IdlePolls = 0u;
+            if (DevCtx->Adapter == NULL &&
+                InterlockedCompareExchange(&DevCtx->AdapterInitInFlight, 1, 0) == 0) {
+                if (!NT_SUCCESS(StartIddAdapter(DevCtx))) {
+                    InterlockedExchange(&DevCtx->AdapterInitInFlight, 0);
+                    Wait = 1000u;
+                }
+            }
+        } else if (DevCtx->Adapter != NULL) {
+            if (AllAdapterMonitorsDeparted(DevCtx->Adapter)) {
+                IdlePolls++;
+                if (IdlePolls >= 20u &&
+                    InterlockedCompareExchange(&DevCtx->RestartRequested, 1, 0) == 0) {
+                    IddTrace("PresenceMonitor: all external displays departed; restarting idle IDD");
+                    WdfDeviceSetFailed(DevCtx->WdfDevice, WdfDeviceFailedAttemptRestart);
+                    break;
+                }
+            } else {
+                IdlePolls = 0u;
+            }
+        } else {
+            IdlePolls = 0u;
+        }
+    }
+
+    for (i = 0u; i < IDD_PORT_COUNT; i++) {
+        if (hDev[i] != INVALID_HANDLE_VALUE) {
+            CloseHandle(hDev[i]);
+        }
+    }
+    return 0;
+}
+
+static VOID StartPresenceMonitorThread(_Inout_ PIDD_ADAPTER_CTX DevCtx)
+{
+    if (DevCtx == NULL || DevCtx->PresenceThread != NULL) {
+        return;
+    }
+    if (DevCtx->PresenceStopEvent == NULL) {
+        DevCtx->PresenceStopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    } else {
+        ResetEvent(DevCtx->PresenceStopEvent);
+    }
+    if (DevCtx->PresenceStopEvent != NULL) {
+        DevCtx->PresenceThread = CreateThread(NULL, 0, PresenceMonitorThreadProc, DevCtx, 0, NULL);
+    }
+}
+
+static VOID StopPresenceMonitorThread(_Inout_ PIDD_ADAPTER_CTX DevCtx)
+{
+    if (DevCtx == NULL) {
+        return;
+    }
+    if (DevCtx->PresenceStopEvent != NULL) {
+        SetEvent(DevCtx->PresenceStopEvent);
+    }
+    if (DevCtx->PresenceThread != NULL) {
+        for (;;) {
+            CancelSynchronousIo(DevCtx->PresenceThread);
+            if (WaitForSingleObject(DevCtx->PresenceThread, 100) == WAIT_OBJECT_0) {
+                break;
+            }
+        }
+        CloseHandle(DevCtx->PresenceThread);
+        DevCtx->PresenceThread = NULL;
+    }
+    if (DevCtx->PresenceStopEvent != NULL) {
+        CloseHandle(DevCtx->PresenceStopEvent);
+        DevCtx->PresenceStopEvent = NULL;
+    }
+}
+
+static NTSTATUS IddEvtDeviceD0Exit(
+    _In_ WDFDEVICE Device,
+    _In_ WDF_POWER_DEVICE_STATE TargetState)
+{
+    PIDD_ADAPTER_CTX ACtx = IddGetAdapterCtx(Device);
+    UNREFERENCED_PARAMETER(TargetState);
+    if (ACtx != NULL) {
+        StopPresenceMonitorThread(ACtx);
+        if (ACtx->Adapter != NULL) {
+            PIDD_ADAPTER_CTX AdapterObjCtx = IddGetAdapterCtx(ACtx->Adapter);
+            if (AdapterObjCtx != NULL) {
+                StopHotplugThreads(AdapterObjCtx);
+            }
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID IddEvtDeviceCleanup(_In_ WDFOBJECT Object)
+{
+    PIDD_ADAPTER_CTX ACtx = IddGetAdapterCtx(Object);
+    if (ACtx != NULL) {
+        StopPresenceMonitorThread(ACtx);
+    }
+}
+
+static NTSTATUS IddEvtDeviceD0Entry(
+    _In_ WDFDEVICE Device,
+    _In_ WDF_POWER_DEVICE_STATE PreviousState)
+{
+    PIDD_ADAPTER_CTX ACtx = IddGetAdapterCtx(Device);
+
+    UNREFERENCED_PARAMETER(PreviousState);
+
+    IddTrace("D0Entry: enter");
+    if (ACtx->Adapter != NULL) {
+        PIDD_ADAPTER_CTX AdapterObjCtx = IddGetAdapterCtx(ACtx->Adapter);
+        if (AdapterObjCtx != NULL) {
+            StartHotplugThreads(AdapterObjCtx);
+        }
+    }
+    StartPresenceMonitorThread(ACtx);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS IddEvtDeviceAdd(
@@ -1794,6 +1940,7 @@ static NTSTATUS IddEvtDeviceAdd(
     }
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attr, IDD_ADAPTER_CTX);
+    Attr.EvtCleanupCallback = IddEvtDeviceCleanup;
     Status = WdfDeviceCreate(&DeviceInit, &Attr, &Device);
     if (!NT_SUCCESS(Status)) {
         IddTrace("EvtDeviceAdd: WdfDeviceCreate FAILED");

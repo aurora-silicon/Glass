@@ -2441,4 +2441,215 @@ AppleAdtQueryAneMmioResources(
     return (out->ValidMask != 0u) ? 1 : 0;
 }
 
+/*
+ * SDXC / PCIe SD card reader DART discovery from live ADT.
+ *
+ * Resolves the SD reader endpoint under /arm-io/apcie* (pcie-sdreader / sdxc /
+ * pci17a0,9755), follows its iommu-parent phandle to the owning
+ * /arm-io/dart-apcie* node (either directly or via its child iommu-mapper),
+ * translates reg[0] through /arm-io/ranges, and checks whether the DART is a
+ * T8110-compatible DART ("dart,t8110"). Fails closed (returns 0) if no SD
+ * reader or valid 16 KiB-aligned DART aperture is found.
+ */
+typedef struct _APPLE_ADT_SDXC_DART_INFO {
+    uint32_t Found;
+    uint32_t IsT8110;
+    uint32_t IommuPhandle;
+    uint32_t Reserved;
+    uint64_t DartPa;
+    uint64_t DartSize;
+} APPLE_ADT_SDXC_DART_INFO;
+
+typedef struct _APPLE_ADT_SDXC_DART_WALK_CTX {
+    uint32_t Pass;
+    uint32_t RangeCount;
+    APPLE_ADT_ARMIO_RANGE Ranges[APPLE_ADT_MAX_ARMIO_RANGES];
+
+    /* Pass 0: track current PCIe endpoint under /arm-io/apcie* */
+    const char *CurEpPtr;
+    uint32_t CurEpIsSdxc;
+    uint32_t CurEpIommuPhandle;
+    uint32_t TargetPhandle;
+
+    /* Pass 1: track current /arm-io/dart-apcie* node and its child mappers */
+    const char *CurDartPtr;
+    uint64_t CurDartBus;
+    uint64_t CurDartSize;
+    uint32_t CurDartIsT8110;
+    uint32_t CurDartMatched;
+
+    uint32_t Matched;
+    uint32_t MatchedIsT8110;
+    uint64_t MatchedBus;
+    uint64_t MatchedSize;
+} APPLE_ADT_SDXC_DART_WALK_CTX;
+
+static __inline int
+AppleAdtHasPrefix(const char *s, uint32_t maxLen, const char *prefix)
+{
+    uint32_t i = 0u;
+    if (!s || !prefix)
+        return 0;
+    while (prefix[i] != '\0') {
+        if (i >= maxLen || s[i] != prefix[i])
+            return 0;
+        ++i;
+    }
+    return 1;
+}
+
+static __inline void
+AppleAdtSdxcCommitEndpoint(APPLE_ADT_SDXC_DART_WALK_CTX *w)
+{
+    if (w->CurEpIsSdxc && w->CurEpIommuPhandle != 0u && w->TargetPhandle == 0u)
+        w->TargetPhandle = w->CurEpIommuPhandle;
+    w->CurEpPtr = NULL;
+    w->CurEpIsSdxc = 0u;
+    w->CurEpIommuPhandle = 0u;
+}
+
+static __inline void
+AppleAdtSdxcCommitDart(APPLE_ADT_SDXC_DART_WALK_CTX *w)
+{
+    if (w->CurDartMatched && w->CurDartSize != 0ULL && !w->Matched) {
+        w->Matched = 1u;
+        w->MatchedIsT8110 = w->CurDartIsT8110;
+        w->MatchedBus = w->CurDartBus;
+        w->MatchedSize = w->CurDartSize;
+    }
+    w->CurDartPtr = NULL;
+    w->CurDartBus = 0ULL;
+    w->CurDartSize = 0ULL;
+    w->CurDartIsT8110 = 0u;
+    w->CurDartMatched = 0u;
+}
+
+static __inline int
+AppleAdtSdxcDartCallback(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx)
+{
+    APPLE_ADT_SDXC_DART_WALK_CTX *w = (APPLE_ADT_SDXC_DART_WALK_CTX *)userCtx;
+    (void)propRawSize;
+
+    if (depth == 1u && AppleAdtStrEq(path[1], pathLen[1], "arm-io")) {
+        if (w->Pass == 0u && AppleAdtStrEq(propName, 32u, "ranges") && propSize >= 24u) {
+            w->RangeCount = AppleAdtParseArmIoRanges(
+                propVal, propSize, w->Ranges, APPLE_ADT_MAX_ARMIO_RANGES);
+        }
+        return 1;
+    }
+
+    if (depth < 2u || !AppleAdtStrEq(path[1], pathLen[1], "arm-io"))
+        return 1;
+
+    if (w->Pass == 0u) {
+        if (depth >= 3u && AppleAdtHasPrefix(path[2], pathLen[2], "apcie")) {
+            const char *leaf = path[depth];
+            uint32_t leafLen = pathLen[depth];
+            if (leaf != w->CurEpPtr) {
+                AppleAdtSdxcCommitEndpoint(w);
+                w->CurEpPtr = leaf;
+                if (AppleAdtStrEq(leaf, leafLen, "pcie-sdreader") ||
+                    AppleAdtStrEq(leaf, leafLen, "sdxc")) {
+                    w->CurEpIsSdxc = 1u;
+                }
+            }
+            if (AppleAdtStrEq(propName, 32u, "compatible")) {
+                if (AppleAdtCompatListContains(propVal, propSize, "pci17a0,9755") ||
+                    AppleAdtCompatListContains(propVal, propSize, "pcie-sdreader") ||
+                    AppleAdtCompatListContains(propVal, propSize, "sdxc")) {
+                    w->CurEpIsSdxc = 1u;
+                }
+            } else if (AppleAdtStrEq(propName, 32u, "iommu-parent") && propSize >= 4u) {
+                w->CurEpIommuPhandle = AppleAdtRd32(propVal);
+            }
+        } else if (w->CurEpPtr != NULL) {
+            AppleAdtSdxcCommitEndpoint(w);
+        }
+        return 1;
+    }
+
+    /* Pass 1: match /arm-io/dart-apcie* (or its direct child mapper) against TargetPhandle. */
+    if (AppleAdtHasPrefix(path[2], pathLen[2], "dart-apcie")) {
+        if (path[2] != w->CurDartPtr) {
+            AppleAdtSdxcCommitDart(w);
+            w->CurDartPtr = path[2];
+        }
+        if (depth == 2u) {
+            if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u) {
+                w->CurDartBus = AppleAdtRd64(propVal + 0u);
+                w->CurDartSize = AppleAdtRd64(propVal + 8u);
+            } else if (AppleAdtStrEq(propName, 32u, "compatible")) {
+                if (AppleAdtCompatListContains(propVal, propSize, "dart,t8110"))
+                    w->CurDartIsT8110 = 1u;
+            } else if (AppleAdtStrEq(propName, 32u, "AAPL,phandle") && propSize >= 4u) {
+                if (AppleAdtRd32(propVal) == w->TargetPhandle)
+                    w->CurDartMatched = 1u;
+            }
+        } else if (depth == 3u) {
+            if (AppleAdtStrEq(propName, 32u, "AAPL,phandle") && propSize >= 4u) {
+                if (AppleAdtRd32(propVal) == w->TargetPhandle)
+                    w->CurDartMatched = 1u;
+            }
+        }
+    } else if (w->CurDartPtr != NULL) {
+        AppleAdtSdxcCommitDart(w);
+    }
+
+    return 1;
+}
+
+static __inline int
+AppleAdtQuerySdxcDart(
+    const uint8_t *buf,
+    uint32_t size,
+    APPLE_ADT_SDXC_DART_INFO *out)
+{
+    APPLE_ADT_SDXC_DART_WALK_CTX w;
+    uint8_t *p;
+    uint64_t pa;
+
+    if (!buf || size < 8u || !out)
+        return 0;
+
+    p = (uint8_t *)out;
+    for (size_t i = 0u; i < sizeof(*out); ++i)
+        p[i] = 0u;
+    p = (uint8_t *)&w;
+    for (size_t i = 0u; i < sizeof(w); ++i)
+        p[i] = 0u;
+
+    w.Pass = 0u;
+    if (!AppleAdtWalkProps(buf, size, AppleAdtSdxcDartCallback, &w))
+        return 0;
+    AppleAdtSdxcCommitEndpoint(&w);
+    if (w.TargetPhandle == 0u)
+        return 0;
+
+    w.Pass = 1u;
+    if (!AppleAdtWalkProps(buf, size, AppleAdtSdxcDartCallback, &w))
+        return 0;
+    AppleAdtSdxcCommitDart(&w);
+    if (!w.Matched || w.MatchedSize < 0x4000ULL)
+        return 0;
+
+    pa = AppleAdtTranslateArmIoAddr(w.Ranges, w.RangeCount, w.MatchedBus, w.MatchedSize);
+    if (pa == 0ULL || (pa & 0x3FFFULL) != 0ULL)
+        return 0;
+
+    out->Found = 1u;
+    out->IsT8110 = w.MatchedIsT8110;
+    out->IommuPhandle = w.TargetPhandle;
+    out->DartPa = pa;
+    out->DartSize = w.MatchedSize;
+    return 1;
+}
+
 #endif /* APPLE_ADT_CORE_H_ */

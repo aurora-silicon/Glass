@@ -21,15 +21,21 @@
 /* Bump on every change that alters behaviour or the telemetry layout, and
  * change AppleSdHost.inx's DriverVer in the same commit.  This repo has twice
  * paid for a changed package under an unchanged stamp. */
-#define APPLE_SDHOST_DRIVER_REVISION 0x00330000u /* 0.51.0.0 */
+#define APPLE_SDHOST_DRIVER_REVISION 0x00330500u /* 0.51.5.0 */
 
-/* J414s/T8110 dart-apcie1. This package is board-specific, and its verified
- * ADT describes this exact register aperture and SID for PCI requester 0200.
- * Revision 0.44 maps it read-only for one bounded capability snapshot only;
- * DMA and every DART write remain disabled. */
-#define APPLE_SDHOST_DART_PHYSICAL_BASE UINT64_C(0x0000000595000000)
+/* Explicit legacy J414s/T8110 dart-apcie1 physical base, used ONLY when
+ * NtasiSdHostDartMode == 3 (explicit legacy fallback for J414s boots without
+ * live Aura EL2 ADT). Default mode (0) discovers the SDXC DART physical base
+ * from live ADT via AppleAdtQuerySdxcDart() and fails closed to PIO if no
+ * verified dart,t8110 SDXC DART is present (Glass#272). */
+#define APPLE_SDHOST_DART_LEGACY_J414S_BASE UINT64_C(0x0000000595000000)
 #define APPLE_SDHOST_DART_REGISTER_LENGTH 0x4000u
 #define APPLE_SDHOST_DART_SID 1u
+
+#define APPLE_SDHOST_DART_SOURCE_NONE 0u
+#define APPLE_SDHOST_DART_SOURCE_LIVE_ADT 1u
+#define APPLE_SDHOST_DART_SOURCE_CARRIER 2u
+#define APPLE_SDHOST_DART_SOURCE_LEGACY_J414S 3u
 
 /* The service key this driver publishes telemetry under.  A miniport has no
  * PDO handle of its own, so unlike the AppleSdhc filter there is no
@@ -185,8 +191,11 @@ typedef struct _APPLE_SDHOST_SLOT {
 
     LONG DartProbeStatus;
     struct ntasi_sd_dart_snapshot DartSnapshot;
+    ULONGLONG DartPhysicalBase;
+    ULONG DartDiscoverySource;
+    BOOLEAN DartIsT8110;
 
-    /* Full bypass for the GL9755's own dart-apcie1 stream.  Until this
+    /* Full bypass for the GL9755's own dart-apcie stream.  Until this
      * succeeds the controller's scatter/gather addresses are translated by a
      * DART with no table for them, so every DMA would fault; DMA is advertised
      * only once bypass is proved by read-back. */

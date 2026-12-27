@@ -80,6 +80,7 @@
  */
 
 #include "AppleSdHost.h"
+#include "AppleAdtCore.h"
 
 #include <initguid.h>
 #include <wdmguid.h>
@@ -245,8 +246,12 @@ static VOID AppleSdHostEnableDartBypass(PAPPLE_SDHOST_SLOT Slot,
     /* The read-only probe has to have succeeded and reported a stream this
      * driver is allowed to take over.  An inherited live translation is not
      * ours to overwrite. */
-    if (Slot->DartProbeStatus != NTASI_SD_DART_OK) {
-        Slot->DartBypassStatus = Slot->DartProbeStatus;
+    if (Slot->DartProbeStatus != NTASI_SD_DART_OK ||
+        Slot->DartPhysicalBase == 0ULL ||
+        !Slot->DartIsT8110) {
+        Slot->DartBypassStatus = Slot->DartProbeStatus != NTASI_SD_DART_OK
+                                     ? Slot->DartProbeStatus
+                                     : NTASI_SD_DART_ERR_UNSUPPORTED;
         return;
     }
     if ((Slot->DartSnapshot.params4 & NTASI_SD_DART_PARAMS4_FULL_BYPASS) == 0u) {
@@ -260,7 +265,7 @@ static VOID AppleSdHostEnableDartBypass(PAPPLE_SDHOST_SLOT Slot,
         return;
     }
 
-    physical.QuadPart = (LONGLONG)APPLE_SDHOST_DART_PHYSICAL_BASE;
+    physical.QuadPart = (LONGLONG)Slot->DartPhysicalBase;
     context.Base = (PUCHAR)MmMapIoSpaceEx(
         physical, APPLE_SDHOST_DART_REGISTER_LENGTH,
         PAGE_READWRITE | PAGE_NOCACHE);
@@ -319,11 +324,16 @@ static VOID AppleSdHostDisableDartBypass(PAPPLE_SDHOST_SLOT Slot,
         Slot->DmaEnabled = FALSE;
         return;
     }
+    if (Slot->DartPhysicalBase == 0ULL) {
+        Slot->DartBypassEnabled = FALSE;
+        Slot->DmaEnabled = FALSE;
+        return;
+    }
     if (!NT_SUCCESS(AppleSdHostSetBusMaster(Miniport, FALSE, &previousCommand))) {
         return;
     }
 
-    physical.QuadPart = (LONGLONG)APPLE_SDHOST_DART_PHYSICAL_BASE;
+    physical.QuadPart = (LONGLONG)Slot->DartPhysicalBase;
     context.Base = (PUCHAR)MmMapIoSpaceEx(
         physical, APPLE_SDHOST_DART_REGISTER_LENGTH,
         PAGE_READWRITE | PAGE_NOCACHE);
@@ -733,6 +743,59 @@ static VOID AppleSdHostProgramHighSpeedPll(PAPPLE_SDHOST_SLOT Slot,
     }
 }
 
+static VOID AppleSdHostDiscoverDartFromAdt(PAPPLE_SDHOST_SLOT Slot)
+{
+    PHYSICAL_ADDRESS adtPhys;
+    uint64_t adtPa;
+    const uint8_t *probe;
+    const uint8_t *fullAdt;
+    uint32_t chipId;
+    uint32_t mapBytes;
+    APPLE_ADT_SDXC_DART_INFO info;
+
+    Slot->DartPhysicalBase = 0ULL;
+    Slot->DartDiscoverySource = APPLE_SDHOST_DART_SOURCE_NONE;
+    Slot->DartIsT8110 = FALSE;
+
+#if defined(_M_ARM64)
+    adtPa = AppleAdtAuraEl2PaFromMmfr0(
+        (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0)));
+#else
+    adtPa = APPLE_ADT_AURA_EL2_PA_42BIT;
+#endif
+    adtPhys.QuadPart = (LONGLONG)adtPa;
+
+    probe = (const uint8_t *)MmMapIoSpaceEx(
+        adtPhys, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
+    if (probe == NULL) {
+        return;
+    }
+    chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
+    MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
+    if (chipId == 0u) {
+        return;
+    }
+
+    mapBytes = AppleAdtMapBytesForChip(chipId);
+    fullAdt = (const uint8_t *)MmMapIoSpaceEx(
+        adtPhys, mapBytes, PAGE_READONLY);
+    if (fullAdt == NULL) {
+        return;
+    }
+
+    RtlZeroMemory(&info, sizeof(info));
+    if (AppleAdtQuerySdxcDart(fullAdt, mapBytes, &info) &&
+        info.Found != 0u &&
+        info.IsT8110 != 0u &&
+        info.DartPa != 0ULL) {
+        Slot->DartPhysicalBase = info.DartPa;
+        Slot->DartIsT8110 = TRUE;
+        Slot->DartDiscoverySource = APPLE_SDHOST_DART_SOURCE_LIVE_ADT;
+    }
+
+    MmUnmapIoSpace((PVOID)fullAdt, mapBytes);
+}
+
 static VOID AppleSdHostProbeDart(PAPPLE_SDHOST_SLOT Slot)
 {
     APPLE_SDHOST_DART_PROBE_CONTEXT context;
@@ -744,6 +807,9 @@ static VOID AppleSdHostProbeDart(PAPPLE_SDHOST_SLOT Slot)
     Slot->DartProbeStatus = NTASI_SD_DART_ERR_IO;
     Slot->DartCarrierManaged = FALSE;
     Slot->DartForcePio = FALSE;
+    Slot->DartPhysicalBase = 0ULL;
+    Slot->DartDiscoverySource = APPLE_SDHOST_DART_SOURCE_NONE;
+    Slot->DartIsT8110 = FALSE;
     if (Slot->CrashdumpMode) {
         return;
     }
@@ -752,6 +818,7 @@ static VOID AppleSdHostProbeDart(PAPPLE_SDHOST_SLOT Slot)
                                         L"NtasiSdHostDartMode", &dartMode))) {
         if (dartMode == 1u) {
             Slot->DartCarrierManaged = TRUE;
+            Slot->DartDiscoverySource = APPLE_SDHOST_DART_SOURCE_CARRIER;
             Slot->DartProbeStatus = NTASI_SD_DART_OK;
             return;
         }
@@ -760,9 +827,24 @@ static VOID AppleSdHostProbeDart(PAPPLE_SDHOST_SLOT Slot)
             Slot->DartProbeStatus = NTASI_SD_DART_ERR_UNSUPPORTED;
             return;
         }
+        if (dartMode == 3u) {
+            Slot->DartPhysicalBase = APPLE_SDHOST_DART_LEGACY_J414S_BASE;
+            Slot->DartIsT8110 = TRUE;
+            Slot->DartDiscoverySource = APPLE_SDHOST_DART_SOURCE_LEGACY_J414S;
+        }
     }
 
-    physical.QuadPart = (LONGLONG)APPLE_SDHOST_DART_PHYSICAL_BASE;
+    if (Slot->DartPhysicalBase == 0ULL) {
+        AppleSdHostDiscoverDartFromAdt(Slot);
+    }
+    if (Slot->DartPhysicalBase == 0ULL || !Slot->DartIsT8110) {
+        /* Fail closed to PIO rather than mapping an unverified physical
+         * address that may be unmapped on non-J414s SoCs (Glass#272). */
+        Slot->DartProbeStatus = NTASI_SD_DART_ERR_UNSUPPORTED;
+        return;
+    }
+
+    physical.QuadPart = (LONGLONG)Slot->DartPhysicalBase;
     context.Base = (PUCHAR)MmMapIoSpaceEx(
         physical, APPLE_SDHOST_DART_REGISTER_LENGTH,
         PAGE_READONLY | PAGE_NOCACHE);
@@ -1123,10 +1205,12 @@ static VOID AppleSdHostPublishTelemetry(PAPPLE_SDHOST_SLOT Slot)
                                    AppleSdHostPciPmResult.Status);
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartProbeStatus",
                                    (ULONG)Slot->DartProbeStatus);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartDiscoverySource",
+                                   Slot->DartDiscoverySource);
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartBaseLow",
-                                   (ULONG)APPLE_SDHOST_DART_PHYSICAL_BASE);
+                                   (ULONG)Slot->DartPhysicalBase);
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartBaseHigh",
-                                   (ULONG)(APPLE_SDHOST_DART_PHYSICAL_BASE >> 32));
+                                   (ULONG)(Slot->DartPhysicalBase >> 32));
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartParams0",
                                    Slot->DartSnapshot.params0);
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartParams4",
