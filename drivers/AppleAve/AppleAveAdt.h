@@ -361,8 +361,21 @@ AppleAveAdtApplyOverrides(const APPLE_AVE_ADT_MMIO *adt, APPLE_AVE_MMIO_BASES *b
                 resolvedPmgr = wantBase;
             }
         }
-        if (resolvedPmgr == 0ULL && bases->EngineIndex == 0u && adt->PmgrRegCount > 0u)
-            resolvedPmgr = adt->PmgrRegPa[0];
+        if (resolvedPmgr == 0ULL && bases->EngineIndex == 0u) {
+            if (adt->PmgrRegCount == 1u) {
+                resolvedPmgr = adt->PmgrRegPa[0];
+            } else {
+                /* Multi-bank /arm-io/pmgr (e.g. T6050 ps_groups[4] 0x2380600000):
+                 * preserve profile bank if present in ADT rather than clobbering
+                 * it with reg[0] (0x280900000). */
+                for (uint32_t k = 0u; k < adt->PmgrRegCount; ++k) {
+                    if (adt->PmgrRegPa[k] == bases->PmgrBase) {
+                        resolvedPmgr = bases->PmgrBase;
+                        break;
+                    }
+                }
+            }
+        }
         if (resolvedPmgr != 0ULL) {
             bases->PmgrBase = resolvedPmgr;
             applied |= APPLE_AVE_ADT_RES_PMGR;

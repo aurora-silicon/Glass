@@ -563,14 +563,29 @@ static VOID T8152I2cClear(PVOID Base)
 }
 
 /*
- * S18: right after an I2C block's power domain came up, before its first transfer. @Which is 0 for
- * the jack codec's bus and 1 for the amplifiers'. AppleI2cCore.h K1-K6.
+ * S18: right after an I2C block's power domain came up, before its first transfer.
+ * @Which: 0 = jack codec bus (ResJackI2c: I2C1 on T8142/T8152, I2C2 on T6050),
+ *         1 = primary amp bus (I2C3),
+ *         2 = secondary split amp bus (I2C1 on T6050).
+ * AppleI2cCore.h K1-K6.
  */
 static VOID T8152I2cAfterPower(PNTASI_AOP_T8152_STATE State, ULONG Which)
 {
-    PVOID base = State->Mapped[Which == 0u ? NTASI_T8152_RES_I2C1 : NTASI_T8152_RES_I2C3];
+    ULONG resIdx;
+    PVOID base;
     uint32_t word = 0u;
 
+    if (Which == 0u)
+        resIdx = State->Prof.ResJackI2c;
+    else if (Which == 1u)
+        resIdx = NTASI_T8152_RES_I2C3;
+    else if (Which == 2u)
+        resIdx = NTASI_T8152_RES_I2C1;
+    else
+        return;
+    if (resIdx >= NTASI_T8152_RES_MAX)
+        return;
+    base = State->Mapped[resIdx];
     if (base == NULL)
         return;
     State->I2cCtlFound[Which] = T8152Read32(base, NTASI_I2C_REG_CTL);
@@ -2701,10 +2716,12 @@ static NTSTATUS T8152AmpsInit(PNTASI_AOP_T8152_STATE State)
     bopValid = ((State->Handoff.flags & J804_AUDIO_FLAG_BOP_VALID) != 0u);
     bopPtr = bopValid ? State->Handoff.bop_config : ntasi_tas2764_bop_presets;
 
-    if (State->Prof.AmpsSplitI2c1I2c3 &&
-        !T8152PmgrG0SetPower(State, State->Prof.PmgrPsI2c1, TRUE, 10u, 2u)) {
-        T8152_LOG(DPFLTR_ERROR_LEVEL, "PMGR ps_i2c1 (left amps) failed to power up");
-        return STATUS_DEVICE_NOT_READY;
+    if (State->Prof.AmpsSplitI2c1I2c3) {
+        if (!T8152PmgrG0SetPower(State, State->Prof.PmgrPsI2c1, TRUE, 10u, 2u)) {
+            T8152_LOG(DPFLTR_ERROR_LEVEL, "PMGR ps_i2c1 (left amps) failed to power up");
+            return STATUS_DEVICE_NOT_READY;
+        }
+        T8152I2cAfterPower(State, 2u);
     }
     if (!T8152PmgrG0SetPower(State, State->Prof.PmgrPsI2c3, TRUE, 10u, 2u)) {
         T8152_LOG(DPFLTR_ERROR_LEVEL, "PMGR ps_i2c3 failed to power up");
@@ -4495,6 +4512,8 @@ BOOLEAN AppleAopT8152DetectResources(WDFCMRESLIST ResourcesTranslated)
         return (memCount >= NTASI_T8152_RES_COUNT) ? TRUE : FALSE;
     if (chipId == 0x8142u)
         return (memCount >= NTASI_T8142_RES_COUNT) ? TRUE : FALSE;
+    if (chipId == 0x6050u || chipId == 0x6051u)
+        return (memCount >= NTASI_T6050_RES_COUNT) ? TRUE : FALSE;
     if (chipId != 0u)
         return FALSE;
 

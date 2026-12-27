@@ -382,8 +382,8 @@ typedef struct _NTASI_AOP_T8152_STATE {
     ULONG              SleepColdWakes;
     NTSTATUS           SleepAmpsStatus;    /* S11: the amps' last boot init after a wake */
     NTSTATUS           SleepJackStatus;    /* S16: the codec's */
-    uint32_t           I2cCtlKept[2];      /* S18: the loader's control words, I2C1 and I2C3 */
-    ULONG              I2cCtlFound[2];     /* as found at the last power-up */
+    uint32_t           I2cCtlKept[3];      /* S18: loader control words: [0]=jack bus, [1]=I2C3, [2]=I2C1 (T6050 split) */
+    ULONG              I2cCtlFound[3];     /* as found at the last power-up */
     ULONG              I2cCtlRestores;
 
     /* ACX circuits, jacks & active stream hooks */

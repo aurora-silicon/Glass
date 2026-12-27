@@ -14,6 +14,7 @@
 
 #define APPLE_AVD_CTRL_OFFSET_FROM_BASE 0x1100000ULL
 #define APPLE_AVD_MIN_APERTURE_SIZE     0x1110000ULL
+#define APPLE_AVD_ADT_MAX_PMGR_REGS     16u
 
 #define APPLE_AVD_ADT_RES_AVD           (1u << 0)
 #define APPLE_AVD_ADT_RES_DART          (1u << 1)
@@ -31,6 +32,9 @@ typedef struct _APPLE_AVD_ADT_MMIO {
     uint64_t DartSize;
     uint64_t PmgrPa;
     uint64_t PmgrSize;
+    uint32_t PmgrRegCount;
+    uint64_t PmgrRegPa[APPLE_AVD_ADT_MAX_PMGR_REGS];
+    uint64_t PmgrRegSize[APPLE_AVD_ADT_MAX_PMGR_REGS];
 } APPLE_AVD_ADT_MMIO;
 
 typedef struct _APPLE_AVD_MMIO_BASES {
@@ -169,8 +173,12 @@ AppleAvdAdtQueryMmio(const uint8_t *buf, uint32_t size, APPLE_AVD_ADT_MMIO *out)
         }
     }
 
-    if (AppleAdtTranslatePmgrBanks(&w.Pmgr, w.Root.Ranges, w.Root.RangeCount,
-                                   &out->PmgrPa, &out->PmgrSize, 1u) > 0u) {
+    out->PmgrRegCount = AppleAdtTranslatePmgrBanks(
+        &w.Pmgr, w.Root.Ranges, w.Root.RangeCount,
+        out->PmgrRegPa, out->PmgrRegSize, APPLE_AVD_ADT_MAX_PMGR_REGS);
+    if (out->PmgrRegCount > 0u) {
+        out->PmgrPa = out->PmgrRegPa[0];
+        out->PmgrSize = out->PmgrRegSize[0];
         out->ValidMask |= APPLE_AVD_ADT_RES_PMGR;
     }
 
@@ -208,8 +216,21 @@ AppleAvdAdtApplyOverrides(const APPLE_AVD_ADT_MMIO *adt, APPLE_AVD_MMIO_BASES *b
     if ((adt->ValidMask & APPLE_AVD_ADT_RES_PMGR) != 0u) {
         int pmgrGenOk = bases->UsePmgr2Psd ? !adt->PmgrIsPmgr1 : !adt->PmgrIsPmgr2;
         if (pmgrGenOk) {
-            bases->PmgrBase = adt->PmgrPa;
-            applied |= APPLE_AVD_ADT_RES_PMGR;
+            /* Single-bank /arm-io/pmgr overrides PmgrBase directly. On multi-bank
+             * SoCs (e.g. T6050 where AVD_SYS lives in ps_groups[4] 0x2380600000
+             * while reg[0] is 0x280900000), never clobber the profile's bank with
+             * reg[0]; match the bank in PmgrRegPa[] instead. */
+            if (adt->PmgrRegCount == 1u) {
+                bases->PmgrBase = adt->PmgrRegPa[0];
+                applied |= APPLE_AVD_ADT_RES_PMGR;
+            } else {
+                for (uint32_t k = 0u; k < adt->PmgrRegCount; ++k) {
+                    if (adt->PmgrRegPa[k] == bases->PmgrBase) {
+                        applied |= APPLE_AVD_ADT_RES_PMGR;
+                        break;
+                    }
+                }
+            }
         }
     }
 
