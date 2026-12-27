@@ -12964,14 +12964,21 @@ static BOOLEAN AgxwG17rTryRecoverTimeoutLocked(AGXW_G17R_STATE *St)
 {
     ULONGLONG since;
 
-    if (St == NULL || !AgxwG17rCanRecover(St->Boot) || !St->Boot->running ||
+    if (St == NULL || St->Boot == NULL || !St->Boot->running ||
         St->Boot->faulted || InterlockedCompareExchange(&St->Lost, 0, 0) != 0)
         return FALSE;
 
-    /* Case 1: GPU is already idle (recovered earlier in ServiceSlotLocked or benign TDR). */
+    /* Case 1: GPU is already idle (recovered earlier in ServiceSlotLocked or benign TDR).
+     * Profiles without firmware halt-recovery (e.g. T6050 M5_GRAPH) still recover
+     * cleanly from benign idle TDRs once agxw_g17_boot_poll proves firmware alive. */
     if (St->InflightSlot == 0u)
     {
-        if (AgxwG17rV27Halted(St->Boot))
+        if (!AgxwG17rCanRecover(St->Boot))
+        {
+            if (agxw_g17_boot_poll(St->Boot) != AGXW_G17_BOOT_OK || St->Boot->faulted)
+                return FALSE;
+        }
+        else if (AgxwG17rV27Halted(St->Boot))
         {
             int rst = (St->SharedJob != NULL && St->SharedJob->published)
                           ? AgxwG17rV27JobRecover(St->SharedJob)
@@ -13212,8 +13219,7 @@ NTSTATUS AgxwG17RenderResetEngine(PAGXW_ADAPTER Adapter, UINT NodeOrdinal,
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&Adapter->DeviceLock);
     if (InterlockedCompareExchange(&st->Lost, 0, 0) != 0 ||
-        st->Boot == NULL || !st->Boot->running || st->Boot->faulted ||
-        !AgxwG17rCanRecover(st->Boot))
+        st->Boot == NULL || !st->Boot->running || st->Boot->faulted)
     {
         status = STATUS_DEVICE_HARDWARE_ERROR;
         goto unlock;
@@ -13221,7 +13227,15 @@ NTSTATUS AgxwG17RenderResetEngine(PAGXW_ADAPTER Adapter, UINT NodeOrdinal,
 
     if (st->InflightSlot == 0u)
     {
-        if (AgxwG17rV27Halted(st->Boot))
+        if (!AgxwG17rCanRecover(st->Boot))
+        {
+            if (agxw_g17_boot_poll(st->Boot) != AGXW_G17_BOOT_OK || st->Boot->faulted)
+            {
+                status = STATUS_DEVICE_HARDWARE_ERROR;
+                goto unlock;
+            }
+        }
+        else if (AgxwG17rV27Halted(st->Boot))
         {
             int rst = (st->SharedJob != NULL && st->SharedJob->published)
                           ? AgxwG17rV27JobRecover(st->SharedJob)

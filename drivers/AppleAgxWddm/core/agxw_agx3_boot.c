@@ -2532,9 +2532,13 @@ static int stop_confirm(struct agxw_g17_boot *b, int accept_faulted)
                 /* T8140/T8142 ASCWrap v6 clears CPU_STATUS.RUNNING (bit 0) and
                  * sets IDLE (bit 5, e.g. 0x6c) on halt without asserting
                  * STOPPED (bit 1); accept either IDLE or STOPPED once RUNNING
-                 * is clear. */
-                if ((control & 0x30u) == 0u && (status & 0x01u) == 0u &&
-                    ((status & 0x20u) != 0u || (status & 0x02u) != 0u))
+                 * is clear. T6050 (M5_GRAPH) ASCWrap v6 leaves bit 0 set while
+                 * halted (CPU_CONTROL=0x0000, CPU_STATUS=0x006d, bit 5 IDLE=1);
+                 * accept IDLE once CPU_CONTROL run bits read back zero. */
+                if ((control & 0x30u) == 0u &&
+                    (((status & 0x01u) == 0u &&
+                      ((status & 0x20u) != 0u || (status & 0x02u) != 0u)) ||
+                     (M5_GRAPH(b) && (status & 0x20u) != 0u)))
                     stopped++;
             }
             if (stopped == AGXW_G17_ROLES) {

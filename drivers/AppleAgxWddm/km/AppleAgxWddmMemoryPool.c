@@ -1664,7 +1664,13 @@ static VOID AgxwSnapCopyWorker(_In_ PVOID Context)
         if (InterlockedCompareExchange(&pool->SnapStop, 0, 0) != 0)
             break;
         if (pool->SnapSliceFrom[idx] < pool->SnapSliceTo[idx]) {
-            if (pool->SnapBltActive) {
+            if (pool->SnapRawActive) {
+                AgxwCopyRangeFast128(
+                    pool->SnapRawDst + pool->SnapSliceFrom[idx],
+                    pool->SnapRawSrc + pool->SnapSliceFrom[idx],
+                    pool->SnapSliceTo[idx] - pool->SnapSliceFrom[idx]);
+                _DataSynchronizationBarrier();
+            } else if (pool->SnapBltActive) {
                 AgxwUserBltCopyBand(
                     pool->SnapBltDst, pool->SnapBltDstPitch,
                     pool->SnapBltSrc, pool->SnapBltSrcPitch,
@@ -1824,7 +1830,7 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
         uint64_t raw, aligned;
         pool->Raw[chunk] = MmAllocateContiguousMemorySpecifyCacheNode(
             AGXW_G17_PRIMARY_CHUNK_BYTES, low, high, boundary,
-            MmNonCached, MM_ANY_NODE_OK);
+            MmWriteCombined, MM_ANY_NODE_OK);
         if (pool->Raw[chunk] == NULL) goto Fail;
         raw = (uint64_t)MmGetPhysicalAddress(pool->Raw[chunk]).QuadPart;
         if (raw == 0 || raw > paLimit - AGXW_G17_PRIMARY_CHUNK_BYTES) {
@@ -1880,7 +1886,7 @@ Fail:
     for (ULONG chunk = 0; chunk < pool->TotalChunks; chunk++)
         if (pool->Raw[chunk] != NULL)
             MmFreeContiguousMemorySpecifyCache(pool->Raw[chunk],
-                AGXW_G17_PRIMARY_CHUNK_BYTES, MmNonCached);
+                AGXW_G17_PRIMARY_CHUNK_BYTES, MmWriteCombined);
     ExFreePoolWithTag(pool, 'pPGA');
     return status;
 }
@@ -1977,12 +1983,16 @@ static NTSTATUS AgxwG17PrimaryPoolLease(PAGXW_ADAPTER Adapter, ULONG Pages,
         *IndicesOut = indices;
         AgxwMemoryUnlock(Adapter);
     }
-    /* Pages are exclusively reserved in pool->Used; zero MmNonCached backing
+    /* Pages are exclusively reserved in pool->Used; zero MmWriteCombined backing
      * outside DeviceLock so primary creation never stalls DWM submits. */
     for (ULONG i = 0; i < Pages; i++) {
         RtlZeroMemory(Cpu[i], NTASI_AGX_BO_UAT_PAGE_SIZE);
     }
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    _DataSynchronizationBarrier();
+#else
     KeMemoryBarrier();
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -3138,7 +3148,7 @@ NTSTATUS AgxwMemoryFallbackRecordsProvision(
             if (!NT_SUCCESS(status)) goto fail;
             block->G17PrimaryLease = TRUE;
             block->PoolPageCount = (ULONG)RecordCount;
-            block->PoolCacheType = MmNonCached;
+            block->PoolCacheType = MmWriteCombined;
         }
         /* Shared, imported and display-capable allocations remain eager until
          * their backing ledger becomes per-VM. Keep those leases inside the
@@ -4063,7 +4073,9 @@ NTSTATUS AgxwMemoryCopyShadowBytesToSourcePageLocked(
     PAGXW_ALLOCATION_SOURCE_ALIAS alias;
     PAGXW_KERNEL_ALLOCATION backing;
     PVOID source_mapping;
+#if !(defined(_M_ARM64) && defined(_KERNEL_MODE))
     SIZE_T subpage;
+#endif
 
     if (Adapter == NULL || Allocation == NULL ||
         PageIndex >= Allocation->ShadowPageCount) {
@@ -4090,6 +4102,22 @@ NTSTATUS AgxwMemoryCopyShadowBytesToSourcePageLocked(
         Adapter, alias, 0u);
     if (source_mapping == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    if (backing->CacheType == MmCached) {
+        if (!AgxwSkipDirectFlush(Adapter))
+            AgxwCleanInvalDcachePoc(
+                backing->CpuAddress, NTASI_AGX_BO_UAT_PAGE_SIZE);
+    } else {
+        __dsb(_ARM64_BARRIER_SY);
+    }
+    AgxwShadowCopy16K((PUCHAR)source_mapping, (const UCHAR *)backing->CpuAddress);
+    if (alias->CacheType == MmCached) {
+        if (!AgxwSkipDirectFlush(Adapter))
+            AgxwCleanDcachePoc(source_mapping, NTASI_AGX_BO_UAT_PAGE_SIZE);
+    } else {
+        __dsb(_ARM64_BARRIER_SY);
+    }
+#else
     if (backing->CacheType == MmCached) {
         if (!AgxwSkipDirectFlush(Adapter))
             AgxwCleanInvalDcachePoc(
@@ -4111,16 +4139,10 @@ NTSTATUS AgxwMemoryCopyShadowBytesToSourcePageLocked(
         KeFlushWriteBuffer();
         KeFlushIoBuffers(alias->Mdl, TRUE, TRUE);
     } else {
-#if defined(_M_ARM64) && defined(_KERNEL_MODE)
-        if (AgxwNeedsUatTableClean(Adapter))
-            AgxwCleanDcachePoc(source_mapping, NTASI_AGX_BO_UAT_PAGE_SIZE);
-        else
-            KeFlushIoBuffers(alias->Mdl, FALSE, TRUE);
-#else
         KeFlushIoBuffers(alias->Mdl, FALSE, TRUE);
-#endif
     }
     KeMemoryBarrier();
+#endif
     AgxwMemorySourceAliasUnmapLocked(
         Adapter, alias, source_mapping, 0u);
     (VOID)InterlockedExchangeAdd64(
@@ -4158,6 +4180,22 @@ NTSTATUS AgxwMemoryCopyShadowRunToSourceLocked(
         if (run >= 2u) {
             SIZE_T bytes = run * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE;
 
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+            if (batch.BackingAlias.CacheType == MmCached) {
+                if (!AgxwSkipDirectFlush(Adapter))
+                    AgxwCleanInvalDcachePoc(batch.BackingMapping, bytes);
+            } else {
+                __dsb(_ARM64_BARRIER_SY);
+            }
+            AgxwCopyRangeFast128(
+                (PUCHAR)batch.Mapping, (const UCHAR *)batch.BackingMapping, bytes);
+            if (batch.Alias.CacheType == MmCached) {
+                if (!AgxwSkipDirectFlush(Adapter))
+                    AgxwCleanDcachePoc(batch.Mapping, bytes);
+            } else {
+                __dsb(_ARM64_BARRIER_SY);
+            }
+#else
             if (batch.BackingAlias.CacheType == MmCached) {
                 if (!AgxwSkipDirectFlush(Adapter))
                     AgxwCleanInvalDcachePoc(batch.BackingMapping, bytes);
@@ -4175,6 +4213,7 @@ NTSTATUS AgxwMemoryCopyShadowRunToSourceLocked(
                 KeFlushIoBuffers(batch.Alias.Mdl, FALSE, TRUE);
             }
             KeMemoryBarrier();
+#endif
             AgxwMemorySourceAliasBatchUnmapLocked(&batch);
             (VOID)InterlockedExchangeAdd64(
                 &Adapter->AllocationShadowCopyOutBytes, (LONG64)bytes);

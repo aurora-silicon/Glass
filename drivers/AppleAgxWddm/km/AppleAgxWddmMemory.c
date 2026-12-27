@@ -6121,6 +6121,22 @@ NTSTATUS AgxwCopyAllocationShadowReferenceRunForCpuLocked(
      * the GPU-owned cached shadow only after invalidation, copy into the
      * cache-class-correct VidMm alias, then clean it for all CPU consumers.
      * The only change is one map/flush/unmap per run instead of per page. */
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    if (batch.BackingAlias.CacheType == MmCached) {
+        if (!AgxwSkipDirectFlush(Adapter))
+            AgxwCleanInvalDcachePoc(batch.BackingMapping, byte_count);
+    } else {
+        __dsb(_ARM64_BARRIER_SY);
+    }
+    AgxwCopyRangeFast128(
+        (PUCHAR)batch.Mapping, (const UCHAR *)batch.BackingMapping, byte_count);
+    if (batch.Alias.CacheType == MmCached) {
+        if (!AgxwSkipDirectFlush(Adapter))
+            AgxwCleanDcachePoc(batch.Mapping, byte_count);
+    } else {
+        __dsb(_ARM64_BARRIER_SY);
+    }
+#else
     if (batch.BackingAlias.CacheType == MmCached) {
         if (!AgxwSkipDirectFlush(Adapter))
             AgxwCleanInvalDcachePoc(batch.BackingMapping, byte_count);
@@ -6139,6 +6155,7 @@ NTSTATUS AgxwCopyAllocationShadowReferenceRunForCpuLocked(
         KeFlushIoBuffers(batch.Alias.Mdl, FALSE, TRUE);
     }
     KeMemoryBarrier();
+#endif
     AgxwMemorySourceAliasBatchUnmapLocked(&batch);
     (VOID)InterlockedExchangeAdd64(
         &Adapter->AllocationShadowCopyOutBytes, (LONG64)byte_count);
