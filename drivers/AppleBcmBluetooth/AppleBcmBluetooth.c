@@ -89,6 +89,164 @@ AppleBcmBtReadLiveAdtBoardType(CHAR *BoardTypeOut, SIZE_T BoardTypeOutSize)
 #endif
 }
 
+static BOOLEAN
+AppleBcmBtIsDartBypass(WDFDEVICE Device)
+{
+    DECLARE_CONST_UNICODE_STRING(valueName, L"DartBypass");
+    WDFKEY key;
+    ULONG value = 0;
+    NTSTATUS status;
+
+    status = WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
+                                      WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (!NT_SUCCESS(status))
+        return FALSE;
+    status = WdfRegistryQueryULong(key, &valueName, &value);
+    WdfRegistryClose(key);
+    return NT_SUCCESS(status) && value != 0;
+}
+
+#if defined(_M_ARM64) || defined(__aarch64__)
+typedef struct _APPLE_BCM_BT_ADT_DART_QUERY {
+    APPLE_ADT_ARMIO_RANGE Ranges[APPLE_ADT_MAX_ARMIO_RANGES];
+    uint32_t RangeCount;
+    uint64_t DartBus;
+    uint64_t DartSize;
+    uint32_t HaveReg;
+    uint32_t HavePteFormat;
+    uint32_t PteFormat;
+} APPLE_BCM_BT_ADT_DART_QUERY;
+
+static int
+AppleBcmBtAdtDartCallback(const char *const *path, const uint32_t *pathLen,
+                          uint32_t depth, const char *propName,
+                          const uint8_t *propVal, uint32_t propSize,
+                          uint32_t propRawSize, void *userCtx)
+{
+    APPLE_BCM_BT_ADT_DART_QUERY *q = (APPLE_BCM_BT_ADT_DART_QUERY *)userCtx;
+    (void)propRawSize;
+
+    if (depth == 1u && AppleAdtStrEq(path[1], pathLen[1], "arm-io") &&
+        AppleAdtStrEq(propName, 32u, "ranges")) {
+        q->RangeCount = AppleAdtParseArmIoRanges(propVal, propSize, q->Ranges,
+                                                 APPLE_ADT_MAX_ARMIO_RANGES);
+        return 1;
+    }
+
+    if (depth == 2u && AppleAdtStrEq(path[1], pathLen[1], "arm-io") &&
+        AppleAdtStrEq(path[2], pathLen[2], "dart-apcie0")) {
+        if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u) {
+            uint64_t bus = AppleAdtRd64(propVal);
+            uint64_t sz = AppleAdtRd64(propVal + 8u);
+            if (sz >= 0x4000ULL) {
+                q->DartBus = bus;
+                q->DartSize = sz;
+                q->HaveReg = 1u;
+            }
+        } else if (AppleAdtStrEq(propName, 32u, "compatible")) {
+            if (AppleAdtCompatListContains(propVal, propSize, "dart,t8020")) {
+                q->PteFormat = (uint32_t)APPLE_BCM_DART_BYPASS_PTE_T8020;
+                q->HavePteFormat = 1u;
+            } else if (AppleAdtCompatListContains(propVal, propSize,
+                                                  "dart,t6000")) {
+                q->PteFormat = (uint32_t)APPLE_BCM_DART_BYPASS_PTE_T6000;
+                q->HavePteFormat = 1u;
+            }
+        }
+    }
+    return 1;
+}
+
+static BOOLEAN
+AppleBcmBtReadLiveAdtApcie0Dart(uint64_t *DartBaseOut, uint32_t *PteFormatOut,
+                                BOOLEAN *HavePteFormatOut)
+{
+    PHYSICAL_ADDRESS adtPhys;
+    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+    const uint8_t *probe;
+    const uint8_t *full;
+    uint32_t chipId;
+    uint32_t mapBytes;
+    APPLE_BCM_BT_ADT_DART_QUERY query;
+    uint64_t pa;
+
+    if (DartBaseOut == NULL)
+        return FALSE;
+    if (HavePteFormatOut != NULL)
+        *HavePteFormatOut = FALSE;
+
+    adtPhys.QuadPart = (LONGLONG)adtPa;
+    probe = (const uint8_t *)MmMapIoSpaceEx(adtPhys, APPLE_ADT_PROBE_BYTES,
+                                            PAGE_READONLY);
+    if (probe == NULL)
+        return FALSE;
+    chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
+    MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
+    if (chipId == 0u)
+        return FALSE;
+
+    mapBytes = AppleAdtMapBytesForChip(chipId);
+    full = (const uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
+    if (full == NULL)
+        return FALSE;
+    RtlZeroMemory(&query, sizeof(query));
+    (void)AppleAdtWalkProps(full, mapBytes, AppleBcmBtAdtDartCallback, &query);
+    MmUnmapIoSpace((PVOID)full, mapBytes);
+
+    if (!query.HaveReg)
+        return FALSE;
+    pa = AppleAdtTranslateArmIoAddr(query.Ranges, query.RangeCount,
+                                   query.DartBus, query.DartSize);
+    if (pa < 0x100000000ULL || (pa & 0x3FFFULL) != 0ULL)
+        return FALSE;
+
+    *DartBaseOut = pa;
+    if (query.HavePteFormat && PteFormatOut != NULL) {
+        *PteFormatOut = query.PteFormat;
+        if (HavePteFormatOut != NULL)
+            *HavePteFormatOut = TRUE;
+    }
+    return TRUE;
+}
+#endif
+
+static VOID
+AppleBcmBtConfigureDartBypassTarget(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+{
+    uint64_t dartBase = 0;
+    uint32_t sid = 0;
+    uint32_t pteFormat = 0;
+
+    if (Context == NULL || !Context->DartClient.BypassMode)
+        return;
+    if (!AppleBcmBtVariantGetBypassDefaults(Context->Variant, &dartBase, &sid,
+                                            &pteFormat))
+        return;
+
+#if defined(_M_ARM64) || defined(__aarch64__)
+    {
+        uint64_t adtBase = 0;
+        uint32_t adtPte = 0;
+        BOOLEAN haveAdtPte = FALSE;
+
+        if (AppleBcmBtReadLiveAdtApcie0Dart(&adtBase, &adtPte, &haveAdtPte)) {
+            dartBase = adtBase;
+            if (haveAdtPte)
+                pteFormat = adtPte;
+        }
+    }
+#endif
+
+    AppleBcmDartClientSetBypassTarget(&Context->DartClient, dartBase, sid,
+                                      pteFormat);
+    BT_LOG(DPFLTR_INFO_LEVEL,
+           "stage=dart-bypass chip=0x%04x target dart=0x%llx sid=%lu "
+           "pte-fmt=%lu\n",
+           Context->Variant != NULL ? (ULONG)Context->Variant->ChipId : 0ul,
+           (unsigned long long)dartBase, (ULONG)sid, (ULONG)pteFormat);
+}
+
 static NTSTATUS AppleBcmBtPrepareHardwareSynthetic(
     PAPPLE_BCM_BT_DEVICE_CONTEXT Context, WDFCMRESLIST ResourcesRaw,
     WDFCMRESLIST ResourcesTranslated);
@@ -2385,54 +2543,43 @@ AppleBcmBtEnqueueInboundFrame(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
              */
             uint32_t reportsSeen = 0;
             uint32_t repliesSeen = 0;
-            uint32_t fixed = AppleBcmBtFixupLeExtAdvReportPhy(
-                slot->Data, Length, &reportsSeen);
+            BOOLEAN applyExtAdvPhy =
+                (BOOLEAN)(Context->Variant == NULL ||
+                          Context->Variant->BrokenLeExtAdvPhy != 0u);
+            BOOLEAN applyLeCoded =
+                (BOOLEAN)(Context->Variant == NULL ||
+                          Context->Variant->BrokenLeCoded != 0u);
+            BOOLEAN applyMws =
+                (BOOLEAN)(Context->Variant == NULL ||
+                          Context->Variant->BrokenMwsTransportConfig != 0u);
 
-            if (reportsSeen != 0) {
-                (VOID)InterlockedExchangeAdd(&Context->LeExtAdvReports,
-                                             (LONG)reportsSeen);
-                if (fixed != 0)
-                    (VOID)InterlockedExchangeAdd(&Context->LeExtAdvPhyFixups,
-                                                 (LONG)fixed);
+            if (applyExtAdvPhy) {
+                uint32_t fixed = AppleBcmBtFixupLeExtAdvReportPhy(
+                    slot->Data, Length, &reportsSeen);
+
+                if (reportsSeen != 0) {
+                    (VOID)InterlockedExchangeAdd(&Context->LeExtAdvReports,
+                                                 (LONG)reportsSeen);
+                    if (fixed != 0)
+                        (VOID)InterlockedExchangeAdd(&Context->LeExtAdvPhyFixups,
+                                                     (LONG)fixed);
+                }
             }
 
-            /*
-             * THE SAME NORMALISATION FOR THE OTHER TWO QUIRKS IN THE
-             * REFERENCE'S BCM4388 ENTRY (hci_bcm4377.c:2520-2522 declares
-             * three; 0.21.0.0 ported only the PHY fixup above).
-             *
-             * broken_le_coded: the chip falsely claims LE Coded PHY in the
-             * LE_Read_Local_Supported_Features (0x2003) reply. Linux's
-             * HCI_QUIRK_BROKEN_LE_CODED (:2395-2396) makes le_coded_capable()
-             * false (hci_core.h:1984-1986) so the host never scans or
-             * connects on Coded PHY -- the configuration upstream commit
-             * 41e9cdea9c4a measured as "fail to pair (reliably) ... pairing
-             * appears to be completely broken" on this silicon family, and
-             * the exact configuration the Add-a-device modal's LE EXTENDED
-             * scan drives. Windows has no quirk mechanism, so the claim is
-             * cleared here, in the reply itself, before BthPort reads it.
-             *
-             * broken_mws_transport_config: same shape, lower stakes -- the
-             * Get_MWS_Transport_Layer_Configuration claim (octet 30 bit 3 of
-             * the 0x1002 reply) is stripped so a host consulting it skips a
-             * command whose implementation the vendor marks broken
-             * (hci_core.h:2080, hci_sync.c:4810-4817).
-             *
-             * Both operate on our own copy, match their opcode on both bytes
-             * (no other Command Complete is ever touched), and count
-             * seen/stripped so the next capture PROVES whether the chip made
-             * the claim and whether BthPort was ever shown it.
-             */
-            if (AppleBcmBtMaskLeCodedPhyClaim(slot->Data, Length,
-                                              &repliesSeen))
-                (VOID)InterlockedIncrement(&Context->LeCodedPhyStripped);
-            if (repliesSeen != 0)
-                (VOID)InterlockedIncrement(&Context->LeFeaturesReplies);
-            if (AppleBcmBtMaskMwsTransportConfigClaim(slot->Data, Length,
-                                                      &repliesSeen))
-                (VOID)InterlockedIncrement(&Context->MwsSupportStripped);
-            if (repliesSeen != 0)
-                (VOID)InterlockedIncrement(&Context->LocalCommandsReplies);
+            if (applyLeCoded) {
+                if (AppleBcmBtMaskLeCodedPhyClaim(slot->Data, Length,
+                                                  &repliesSeen))
+                    (VOID)InterlockedIncrement(&Context->LeCodedPhyStripped);
+                if (repliesSeen != 0)
+                    (VOID)InterlockedIncrement(&Context->LeFeaturesReplies);
+            }
+            if (applyMws) {
+                if (AppleBcmBtMaskMwsTransportConfigClaim(slot->Data, Length,
+                                                          &repliesSeen))
+                    (VOID)InterlockedIncrement(&Context->MwsSupportStripped);
+                if (repliesSeen != 0)
+                    (VOID)InterlockedIncrement(&Context->LocalCommandsReplies);
+            }
         }
         /*
          * HOW CLOSE THE RING EVER CAME. A zero drop count only says the ring
@@ -5873,15 +6020,26 @@ AppleBcmBtPrepareHardwarePhysical(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
     }
     Context->Bar2Offset = Context->Variant->Bar2Offset;
 
-    Context->Bar0 = MmMapIoSpaceEx(
-        memoryDescriptors[bar0Index]->u.Memory.Start, Context->Bar0Length,
-        PAGE_READWRITE | PAGE_NOCACHE);
-    Context->Bar2 = Context->Bar0 != NULL
-                        ? MmMapIoSpaceEx(
-                              memoryDescriptors[bar2Index]->u.Memory.Start,
-                              Context->Bar2Length,
-                              PAGE_READWRITE | PAGE_NOCACHE)
-                        : NULL;
+    /*
+     * On T8103/T6000 (DartBypass=1), apcie hardware-rejects Device-nGnRnE writes
+     * (PAGE_NOCACHE) with SError (matches AppleBcmWifi.c). Mapping BAR0/BAR2 with
+     * PAGE_WRITECOMBINE combines with Aura's Stage-2 Device-nGnRE attribute,
+     * while BCM4388 (DartBypass=0) stays PAGE_NOCACHE verbatim.
+     */
+    {
+        ULONG barProtect = PAGE_READWRITE |
+                           (AppleBcmBtIsDartBypass(Context->Device)
+                                ? PAGE_WRITECOMBINE
+                                : PAGE_NOCACHE);
+        Context->Bar0 = MmMapIoSpaceEx(
+            memoryDescriptors[bar0Index]->u.Memory.Start, Context->Bar0Length,
+            barProtect);
+        Context->Bar2 = Context->Bar0 != NULL
+                            ? MmMapIoSpaceEx(
+                                  memoryDescriptors[bar2Index]->u.Memory.Start,
+                                  Context->Bar2Length, barProtect)
+                            : NULL;
+    }
     if (Context->Bar0 == NULL || Context->Bar2 == NULL) {
         BT_LOG(DPFLTR_ERROR_LEVEL, "%s",
               "stage=bar-map status=STATUS_INSUFFICIENT_RESOURCES "
@@ -6218,6 +6376,7 @@ AppleBcmBtPrepareHardwarePhysical(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                                                 "AppleBcmBluetooth");
             status = openStatus;
             if (NT_SUCCESS(status)) {
+                AppleBcmBtConfigureDartBypassTarget(Context);
                 acquireStatus = AppleBcmDartClientAcquire(
                     &Context->DartClient, APPLE_BCM_BT_DART_RID,
                     APPLE_BCM_BT_DART_SID, "AppleBcmBluetooth");
@@ -6749,6 +6908,7 @@ AppleBcmBtColdReattachInPlace(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
                                         "AppleBcmBluetooth");
     status = openStatus;
     if (NT_SUCCESS(status)) {
+        AppleBcmBtConfigureDartBypassTarget(Context);
         acquireStatus = AppleBcmDartClientAcquire(
             &Context->DartClient, APPLE_BCM_BT_DART_RID,
             APPLE_BCM_BT_DART_SID, "AppleBcmBluetooth");
@@ -7426,10 +7586,10 @@ AppleBcmBtEvtChildD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 static NTSTATUS
 AppleBcmBtCreateChild(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
 {
-    DECLARE_CONST_UNICODE_STRING(deviceId, L"APPLEBCM\\BCM4388_HCI");
+    UNICODE_STRING deviceId;
     DECLARE_CONST_UNICODE_STRING(compatibleId, L"MS_BTHX_BTHMINI");
     DECLARE_CONST_UNICODE_STRING(instanceId, L"0");
-    DECLARE_CONST_UNICODE_STRING(description, L"Apple BCM4388 Bluetooth HCI");
+    UNICODE_STRING description;
     DECLARE_CONST_UNICODE_STRING(location, L"Internal PCIe wireless module");
     PWDFDEVICE_INIT childInit;
     WDF_IO_QUEUE_CONFIG queueConfig;
@@ -7438,6 +7598,21 @@ AppleBcmBtCreateChild(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
     WDFDEVICE child = NULL;
     UCHAR step = AppleBcmBtChildStepInitAllocate;
     NTSTATUS status;
+
+    switch (Context->Variant != NULL ? Context->Variant->ChipId : 0u) {
+    case 0x4378u:
+        RtlInitUnicodeString(&deviceId, L"APPLEBCM\\BCM4378_HCI");
+        RtlInitUnicodeString(&description, L"Apple BCM4378 Bluetooth HCI");
+        break;
+    case 0x4387u:
+        RtlInitUnicodeString(&deviceId, L"APPLEBCM\\BCM4387_HCI");
+        RtlInitUnicodeString(&description, L"Apple BCM4387 Bluetooth HCI");
+        break;
+    default:
+        RtlInitUnicodeString(&deviceId, L"APPLEBCM\\BCM4388_HCI");
+        RtlInitUnicodeString(&description, L"Apple BCM4388 Bluetooth HCI");
+        break;
+    }
 
     childInit = WdfPdoInitAllocate(Context->Device);
     if (childInit == NULL) {

@@ -471,7 +471,7 @@ AppleBcmBtManifestRejectReasonName(uint8_t Reason)
     case AppleBcmBtManifestRejectSchemaVersion:
         return "schema_version is absent or is not 2";
     case AppleBcmBtManifestRejectPciBluetooth:
-        return "pci.bluetooth is absent or is not " APPLE_BCM_BT_MANIFEST_EXPECTED_PCI;
+        return "pci.bluetooth is absent or does not match the device PCI ID";
     case AppleBcmBtManifestRejectOtpStepping:
         return "otp.bluetooth_stepping is absent or empty";
     case AppleBcmBtManifestRejectOtpVendor:

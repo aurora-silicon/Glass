@@ -48,8 +48,12 @@
  */
 
 #include "AppleDart.h"
+#include "AppleDartAdtDiscovery.h"
 
 #include <acpiioct.h>
+#if defined(_M_ARM64) || defined(__aarch64__)
+#include <intrin.h>
+#endif
 
 /*
  * AppleDart.h's APPLE_DART_J414S_PT_* offsets and
@@ -669,6 +673,48 @@ AppleDartEvaluateAcpiMethod(
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN
+AppleDartDiscoverAdtDartBases(
+    APPLE_DART_ADT_INVENTORY *Inventory
+    )
+{
+    if (Inventory == NULL)
+        return FALSE;
+    RtlZeroMemory(Inventory, sizeof(*Inventory));
+#if defined(_M_ARM64) || defined(__aarch64__)
+    {
+        PHYSICAL_ADDRESS adtPhys;
+        uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+        uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+        const uint8_t *probe;
+        const uint8_t *full;
+        uint32_t chipId;
+        uint32_t mapBytes;
+        int found;
+
+        adtPhys.QuadPart = (LONGLONG)adtPa;
+        probe = (const uint8_t *)MmMapIoSpaceEx(
+            adtPhys, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
+        if (probe == NULL)
+            return FALSE;
+        chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
+        MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
+        if (chipId == 0u)
+            return FALSE;
+
+        mapBytes = AppleAdtMapBytesForChip(chipId);
+        full = (const uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
+        if (full == NULL)
+            return FALSE;
+        found = AppleDartAdtDiscoverAll(full, mapBytes, Inventory);
+        MmUnmapIoSpace((PVOID)full, mapBytes);
+        return found != 0 ? TRUE : FALSE;
+    }
+#else
+    return FALSE;
+#endif
+}
+
 /*
  * Evaluate every DRT0 method and compose the two 64-bit physical ranges.
  * Returns the plan in Context->AcpiPlan, fully validated, or fails with a log
@@ -799,6 +845,55 @@ AppleDartDiscoverAcpiPlan(
         }
         Context->StartTelemetry.acpi_core_status = (int32_t)coreStatus;
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    /*
+     * Cross-check DRTB against the running SoC's live ADT /arm-io/dart-*
+     * inventory so any valid Apple Silicon SoC DART aperture is accepted
+     * while a spoofed, stale, or wrong-board PA fails closed before mapping.
+     */
+    {
+        APPLE_DART_ADT_INVENTORY adtInventory;
+        uint64_t adtBases[APPLE_DART_ADT_MAX_INSTANCES];
+        size_t adtBaseCount = 0u;
+        uint32_t idx;
+
+        if (AppleDartDiscoverAdtDartBases(&adtInventory)) {
+            for (idx = 0u;
+                 idx < adtInventory.Count && idx < APPLE_DART_ADT_MAX_INSTANCES;
+                 ++idx) {
+                if (adtInventory.Entries[idx].Size >=
+                    Context->AcpiPlan.dart_length) {
+                    adtBases[adtBaseCount++] =
+                        adtInventory.Entries[idx].PhysBase;
+                }
+            }
+        }
+
+        coreStatus = ntasi_dart_acpi_plan_validate_adt(
+            &Context->AcpiPlan, adtBaseCount > 0u ? adtBases : NULL,
+            adtBaseCount, APPLE_DART_J414S_PCIE0_LENGTH,
+            APPLE_DART_J414S_PT_CARVEOUT_LENGTH);
+        if (coreStatus != NTASI_DART_ACPI_OK) {
+            PCSTR reason = ntasi_dart_acpi_status_text(coreStatus);
+
+            UNREFERENCED_PARAMETER(reason);
+            DART_LOG(DPFLTR_ERROR_LEVEL,
+                     "DRT0 aperture rejected by live ADT: %s (status=%d) "
+                     "dart=0x%llx/+0x%llx adt-chip=0x%04lx adt-darts=%lu\n",
+                     reason, coreStatus,
+                     (unsigned long long)Context->AcpiPlan.dart_base,
+                     (unsigned long long)Context->AcpiPlan.dart_length,
+                     (ULONG)adtInventory.ChipId, (ULONG)adtBaseCount);
+            Context->StartTelemetry.acpi_core_status = (int32_t)coreStatus;
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        DART_LOG(DPFLTR_INFO_LEVEL,
+                 "stage=prepare-hardware adt-verified: chip=0x%04lx "
+                 "dart=0x%llx matched among %lu /arm-io/dart-* ADT instances\n",
+                 (ULONG)adtInventory.ChipId,
+                 (unsigned long long)Context->AcpiPlan.dart_base,
+                 (ULONG)adtBaseCount);
     }
 
     DART_LOG(DPFLTR_INFO_LEVEL,
