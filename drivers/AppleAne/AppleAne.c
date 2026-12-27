@@ -3489,18 +3489,22 @@ AneDiscoverAdt(_Inout_ ANE_DEVICE_STATE *Dev)
 
     if (ok && Dev->Adt.AneFound) {
         if (!Dev->ProfilePinned) {
-            if (detectedChip == 0x8152u || Dev->Adt.AneType == 0x310u)
+            if (detectedChip == 0x8152u || (detectedChip == 0u && Dev->Adt.AneType == 0x310u))
                 Dev->Profile = &g_ProfileT8152;
-            else if (detectedChip == 0x6030u || Dev->Adt.AneType == 0xc0u)
+            else if (detectedChip == 0x6030u || (detectedChip == 0u && Dev->Adt.AneType == 0xc0u))
                 Dev->Profile = &g_ProfileT6030;
             else if (detectedChip == 0x6034u)
                 Dev->Profile = &g_ProfileT6034;
-            else if (detectedChip == 0x6031u || Dev->Adt.AneType == 0xe0u)
+            else if (detectedChip == 0x6031u || (detectedChip == 0u && Dev->Adt.AneType == 0xe0u))
                 Dev->Profile = &g_ProfileT6031;
-            else if (detectedChip == 0x8142u)
+            else if (detectedChip == 0x8142u || (detectedChip == 0u && Dev->Adt.AneType == 0x210u))
                 Dev->Profile = &g_ProfileT8142;
         } else if (Dev->Profile == &g_ProfileT6031 && detectedChip == 0x6034u) {
             Dev->Profile = &g_ProfileT6034;
+        }
+        if (Dev->Profile == NULL) {
+            Dev->FailStep = 10u;
+            return STATUS_NOT_SUPPORTED;
         }
 
         /* Populate runtime MMIO bases from live ADT unless already supplied by _CRS. */

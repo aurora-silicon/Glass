@@ -3,7 +3,8 @@
 """
 End-to-end verification suite for ADT-driven cross-device unification across
 AppleAdtCore.h, AppleAgxWddm (ACPI\\AURAAGX0), AppleTypeC (ACPI\\AURAUSBC),
-AppleUsb4 (ACPI\\AURAUSB4), and AppleDisplayExt.
+AppleUsb4 (ACPI\\AURAUSB4), AppleIsp (ACPI\\AURAISP0), AppleAne (ACPI\\AURAANE0),
+and AppleDisplayExt (ACPI\\AURA8181).
 
 Verifies:
   1. Structural /chosen/chip-id & /arm-io/compatible detection (all 20 chips,
@@ -16,7 +17,8 @@ Verifies:
      MagSafe hpm5, dcpext mask, AOP GPIO ranges translation, ACIO gpio-lstx pins)
      plus AURA_USBC_SEC_HW_DESC (0x36, 88-byte packed wire ABI) round-trip.
   4. Real 608 KiB Apple Silicon ADT dump validation when present on disk.
-  5. Built ARM64 .sys and .inx contract checks (AURAAGX0, AURAUSBC, AURAUSB4).
+  5. Built ARM64 .sys and .inx contract checks (AURAAGX0, AURAUSBC, AURAUSB4,
+     AURAISP0, AURAANE0, AURA8181, plus legacy per-SoC compat aliases).
 """
 
 import os
@@ -412,23 +414,38 @@ def main() -> int:
             args.append(real_adt_env)
         subprocess.run(args, check=True)
 
-    # Verify INF generic HID registrations
+    # Verify INF canonical HID registrations and legacy alias preservation
     checks = [
         (GLASS_ROOT / "drivers/AppleAgxWddm/AppleAgxWddm.inx", "ACPI\\AURAAGX0"),
         (GLASS_ROOT / "drivers/AppleTypeC/AppleTypeC.inx", "ACPI\\AURAUSBC"),
         (GLASS_ROOT / "drivers/AppleUsb4/AppleUsb4.inx", "ACPI\\AURAUSB4"),
+        (GLASS_ROOT / "drivers/AppleUsb4/AppleUsb4.inx", "ACPI\\AURA8159"),
+        (GLASS_ROOT / "drivers/AppleUsb4/AppleUsb4.inx", "ACPI\\AURA6039"),
+        (GLASS_ROOT / "drivers/AppleIsp/AppleIsp.inx", "ACPI\\AURAISP0"),
+        (GLASS_ROOT / "drivers/AppleIsp/AppleIsp.inx", "ACPI\\NTAS0090"),
+        (GLASS_ROOT / "drivers/AppleIsp/AppleIsp.inx", "ACPI\\AURA6037"),
+        (GLASS_ROOT / "drivers/AppleIsp/AppleIsp.inx", "ACPI\\AURA8190"),
+        (GLASS_ROOT / "drivers/AppleIsp/AppleIsp.inx", "ROOT\\AURORA_ISP"),
+        (GLASS_ROOT / "drivers/AppleAne/AppleAne.inx", "ACPI\\AURAANE0"),
+        (GLASS_ROOT / "drivers/AppleAne/AppleAne.inx", "ACPI\\AURA8145"),
+        (GLASS_ROOT / "drivers/AppleAne/AppleAne.inx", "ACPI\\AURA6035"),
+        (GLASS_ROOT / "drivers/AppleAne/AppleAne.inx", "ACPI\\AURA815A"),
+        (GLASS_ROOT / "drivers/AppleAne/AppleAne.inx", "ROOT\\APPLEANE"),
+        (GLASS_ROOT / "drivers/AppleDisplayExt/AppleDisplayExt.inx", "ACPI\\AURA8181"),
     ]
     for path, token in checks:
         text = path.read_text()
         if token not in text:
             print(f"MISSING INF TOKEN {token} in {path}", file=sys.stderr)
             return 1
-    print("[INF] PASS: ACPI\\AURAAGX0, ACPI\\AURAUSBC, ACPI\\AURAUSB4 registered")
+    print("[INF] PASS: ACPI\\AURAAGX0, AURAUSBC, AURAUSB4, AURAISP0, AURAANE0, AURA8181 + legacy aliases registered")
 
     # Verify built ARM64 driver binaries if present
     bins = [
         GLASS_ROOT / "build/apple-agx-wddm/AppleAgxWddm.sys",
+        GLASS_ROOT / "build/apple-ane/AppleAne.sys",
         GLASS_ROOT / "build/apple-display-ext/AppleDisplayExt.sys",
+        GLASS_ROOT / "build/apple-isp/AppleIsp.sys",
         GLASS_ROOT / "build/apple-typec/AppleTypeC.sys",
         GLASS_ROOT / "build/apple-usb4/AppleUsb4.sys",
     ]

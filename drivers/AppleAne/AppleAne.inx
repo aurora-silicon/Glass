@@ -15,7 +15,7 @@ Signature   = "$WINDOWS NT$"
 Class       = ComputeAcceleratorA
 ClassGuid   = {a7c4e812-3ff6-48d2-9f97-c8a7004be10c}
 Provider    = %ProviderName%
-DriverVer   = 12/26/2026,0.2.15.0
+DriverVer   = 12/26/2026,0.2.16.0
 CatalogFile = AppleAne.cat
 PnpLockdown = 1
 
@@ -39,6 +39,7 @@ AppleAne.sys = 1,,
 %ManufacturerName% = Models,NT$ARCH$.10.0...26100
 
 [Models.NT$ARCH$.10.0...26100]
+%AppleAne.DeviceDesc% = AppleAne_Device, ACPI\AURAANE0
 %AppleAne.DeviceDesc% = AppleAne_Device, ACPI\AURA8145
 %AppleAne.DeviceDesc% = AppleAne_Device, ACPI\AURA6035
 %AppleAne.DeviceDesc% = AppleAne_Device, ACPI\AURA815A

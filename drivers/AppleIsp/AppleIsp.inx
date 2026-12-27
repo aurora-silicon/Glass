@@ -29,7 +29,7 @@ Signature = "$WINDOWS NT$"
 Class = Camera
 ClassGuid = {ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
 Provider = %ProviderName%
-DriverVer = 12/26/2026,0.3.33.0
+DriverVer = 12/26/2026,0.3.34.0
 CatalogFile = AppleIsp.cat
 PnpLockdown = 1
 
@@ -46,6 +46,7 @@ AppleIsp.sys = 1,,
 %ManufacturerName% = Models,NT$ARCH$.10.0...26100
 
 [Models.NT$ARCH$.10.0...26100]
+%AppleIsp.DeviceDesc% = AppleIsp_Install, ACPI\AURAISP0
 %AppleIsp.DeviceDesc% = AppleIsp_Install, ACPI\NTAS0090
 %AppleIsp.DeviceDesc% = AppleIsp_Install, ACPI\AURA6037
 %AppleIsp.DeviceDesc% = AppleIsp_Install, ACPI\AURA8190
