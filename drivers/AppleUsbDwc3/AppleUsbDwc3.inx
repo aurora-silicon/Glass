@@ -5,7 +5,7 @@ Signature = "$WINDOWS NT$"
 Class = System
 ClassGuid = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider = %ProviderName%
-DriverVer = 07/23/2026,0.1.0.0
+DriverVer = 12/26/2026,0.1.1.0
 CatalogFile = AppleUsbDwc3.cat
 PnpLockdown = 1
 
@@ -39,6 +39,12 @@ ServiceType = 1
 StartType = 3
 ErrorControl = 1
 ServiceBinary = %13%\AppleUsbDwc3.sys
+
+[AppleUsbDwc3_Install.NT.Wdf]
+KmdfService = AppleUsbDwc3, AppleUsbDwc3_WdfSection
+
+[AppleUsbDwc3_WdfSection]
+KmdfLibraryVersion = 1.33
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002

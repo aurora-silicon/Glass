@@ -14,6 +14,7 @@
     <ProjectGuid>{45D8852C-0084-4C44-A0B5-B92A29970CE8}</ProjectGuid>
     <RootNamespace>AppleUsbDwc3</RootNamespace>
     <KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR>
+    <KMDF_VERSION_MINOR>33</KMDF_VERSION_MINOR>
     <Configuration Condition="'$(Configuration)' == ''">Debug</Configuration>
     <Platform Condition="'$(Platform)' == ''">ARM64</Platform>
   </PropertyGroup>

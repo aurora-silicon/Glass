@@ -14,6 +14,7 @@
     <ProjectGuid>{84461803-CC37-4B62-9C30-D170A08D8A9D}</ProjectGuid>
     <RootNamespace>AppleEfuse</RootNamespace>
     <KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR>
+    <KMDF_VERSION_MINOR>33</KMDF_VERSION_MINOR>
     <Configuration Condition="'$(Configuration)' == ''">Debug</Configuration>
     <Platform Condition="'$(Platform)' == ''">ARM64</Platform>
   </PropertyGroup>

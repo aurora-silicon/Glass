@@ -14,6 +14,7 @@
     <ProjectGuid>{FBCCB919-F85D-4AA5-B29A-B39B5B40D88F}</ProjectGuid>
     <RootNamespace>AppleWdt</RootNamespace>
     <KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR>
+    <KMDF_VERSION_MINOR>33</KMDF_VERSION_MINOR>
     <Configuration Condition="'$(Configuration)' == ''">Debug</Configuration>
     <Platform Condition="'$(Platform)' == ''">ARM64</Platform>
   </PropertyGroup>

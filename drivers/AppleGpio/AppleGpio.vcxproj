@@ -14,6 +14,7 @@
     <ProjectGuid>{B99CC846-5B51-4145-A449-C3961D0C0E64}</ProjectGuid>
     <RootNamespace>AppleGpio</RootNamespace>
     <KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR>
+    <KMDF_VERSION_MINOR>33</KMDF_VERSION_MINOR>
     <Configuration Condition="'$(Configuration)' == ''">Debug</Configuration>
     <Platform Condition="'$(Platform)' == ''">ARM64</Platform>
   </PropertyGroup>

@@ -14,6 +14,7 @@
     <ProjectGuid>{316D872E-3410-4910-A5F7-80A18370E727}</ProjectGuid>
     <RootNamespace>AppleI2c</RootNamespace>
     <KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR>
+    <KMDF_VERSION_MINOR>33</KMDF_VERSION_MINOR>
     <Configuration Condition="'$(Configuration)' == ''">Debug</Configuration>
     <Platform Condition="'$(Platform)' == ''">ARM64</Platform>
   </PropertyGroup>

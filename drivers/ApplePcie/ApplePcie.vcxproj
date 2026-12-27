@@ -14,6 +14,7 @@
     <ProjectGuid>{2FE7A82A-BEF5-42C2-AA44-CB6F6FF6E0CD}</ProjectGuid>
     <RootNamespace>ApplePcie</RootNamespace>
     <KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR>
+    <KMDF_VERSION_MINOR>33</KMDF_VERSION_MINOR>
     <Configuration Condition="'$(Configuration)' == ''">Debug</Configuration>
     <Platform Condition="'$(Platform)' == ''">ARM64</Platform>
   </PropertyGroup>

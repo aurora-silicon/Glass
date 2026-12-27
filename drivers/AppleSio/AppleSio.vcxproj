@@ -14,6 +14,7 @@
     <ProjectGuid>{BF2E2E0B-559D-4781-84CB-280DDBE0FD8F}</ProjectGuid>
     <RootNamespace>AppleSio</RootNamespace>
     <KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR>
+    <KMDF_VERSION_MINOR>33</KMDF_VERSION_MINOR>
     <Configuration Condition="'$(Configuration)' == ''">Debug</Configuration>
     <Platform Condition="'$(Platform)' == ''">ARM64</Platform>
   </PropertyGroup>

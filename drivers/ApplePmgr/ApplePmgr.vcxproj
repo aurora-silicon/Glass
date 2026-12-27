@@ -14,6 +14,7 @@
     <ProjectGuid>{ADD6F671-16FE-44A9-8D4B-BCF56FBDC096}</ProjectGuid>
     <RootNamespace>ApplePmgr</RootNamespace>
     <KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR>
+    <KMDF_VERSION_MINOR>33</KMDF_VERSION_MINOR>
     <Configuration Condition="'$(Configuration)' == ''">Debug</Configuration>
     <Platform Condition="'$(Platform)' == ''">ARM64</Platform>
   </PropertyGroup>

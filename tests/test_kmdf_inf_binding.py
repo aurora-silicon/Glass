@@ -53,12 +53,7 @@ EXEMPT = {
 #: this test, and so does fixing one without deleting it from here.  Every
 #: entry needs the same three lines AppleDart got, with the version taken from
 #: that driver's own build script.
-KNOWN_UNREGISTERED = {
-    "AppleClk", "AppleDapf", "AppleEfuse",
-    "AppleGpio", "AppleI2c", "ApplePcie", "ApplePmgr",
-    "AppleSio", "AppleSpmi", "AppleUart",
-    "AppleUsbDwc3", "AppleWdt",
-}
+KNOWN_UNREGISTERED: set[str] = set()
 
 
 def _kmdf_drivers() -> list[tuple[str, Path]]:
