@@ -63,6 +63,11 @@ static ULONG ReplyPolicyCount;
 /* Reply payloads (after the 24-byte header) for read-only query commands. */
 static struct { ULONG Command, Size; UCHAR Bytes[512]; } ReplyPayload[4];
 static ULONG ReplyPayloadCount;
+/* The answer to command 8 on the second interface, whose start values it names.
+ * The values are made up; only the frame of the entries and the first byte of
+ * 0xfe09, the number of peers, are the protocol's. */
+static const UCHAR AwdlDefaults[] = {0x05, 0xff, 3, 0, 1, 2, 3, 0x01, 0xfe, 2, 0, 0x09, 0xfe,
+                                     0x09, 0xfe, 5, 0, FW_AWDL_PEERS, 0, 0, 0, 0, 0x04, 0xff, 1, 0, 6};
 static BOOLEAN TxHold[2], TxSilent[2];
 static UCHAR TxStatus[2];
 static BOOLEAN ScanActive;
@@ -211,6 +216,11 @@ static VOID CaptureCommands(USHORT Head) {
                 RtlZeroMemory(it, FIELD_OFFSET(FW_ITEM, Bytes));
                 it->Due = Clock; it->Order = ++ItemOrder; it->Kind = 1; it->Ring = 2;
                 it->Id = id; it->Sequence = c->Sequence; it->Status = (USHORT)status;
+                it->Interface = p[13];
+                if (id == 8 && it->Interface == 1 && !status) {
+                    it->Length = sizeof(AwdlDefaults);
+                    RtlCopyMemory(it->Bytes, AwdlDefaults, sizeof(AwdlDefaults));
+                }
                 for (i = 0; i < ReplyPayloadCount; ++i)
                     if (ReplyPayload[i].Command == id) {
                         it->Length = ReplyPayload[i].Size;
@@ -253,7 +263,7 @@ NTSTATUS CenMessage(CEN_DEVICE *C, const VOID *M, USHORT L) {
     if (RingOpenCount < RTL_NUMBER_OF(RingOpens)) {
         FW_RING_OPEN *o = &RingOpens[RingOpenCount++];
         o->Kind = m[0]; o->Id = CenGet16(m + 4); o->Length = L;
-        o->Offset = (ULONG)(FwGet64(m + 8) - FW_DEVICE_ADDRESS);
+        o->Offset = (ULONG)(FwGet64(m + 8) - FW_DEVICE_ADDRESS); o->Commands = CommandCount;
         RtlZeroMemory(o->Bytes, sizeof(o->Bytes));
         RtlCopyMemory(o->Bytes, m, L > sizeof(o->Bytes) ? sizeof(o->Bytes) : L);
     }
@@ -403,7 +413,7 @@ VOID FwStep(void) {
         {
             FW_ITEM *it = &Items[best];
             switch (it->Kind) {
-            case 1: done = WriteControl(2, it->Id, it->Sequence, it->Status, it->Length ? it->Bytes : NULL, it->Length, 0); break;
+            case 1: done = WriteControl(2, it->Id, it->Sequence, it->Status, it->Length ? it->Bytes : NULL, it->Length, it->Interface); break;
             case 2:
                 done = WriteControl(3, it->Id, 0, it->Status, NULL, 0, it->Interface);
                 if (done && it->Id == 0x80000005 && !it->Interface) ScanActive = FALSE;
@@ -558,6 +568,19 @@ VOID FwSetReplyPayload(ULONG Command, const UCHAR *Payload, ULONG Size) {
         ReplyPayload[ReplyPayloadCount].Command = Command;
         ReplyPayload[ReplyPayloadCount].Size = Size;
         RtlCopyMemory(ReplyPayload[ReplyPayloadCount++].Bytes, Payload, Size);
+    }
+}
+/* The answer to a command that got none (FW_NONE), as if it had come now. */
+VOID FwAnswerLate(ULONG Command) {
+    LONG at = -1; ULONG i;
+    for (i = 0; i < CommandCount; ++i) if (Commands[i].Id == Command) at = (LONG)i;
+    if (at < 0 || ItemCount >= RTL_NUMBER_OF(Items)) { ModelError("firmware model: no command to answer"); return; }
+    {
+        FW_ITEM *it = &Items[ItemCount++];
+        RtlZeroMemory(it, FIELD_OFFSET(FW_ITEM, Bytes));
+        it->Due = Clock; it->Order = ++ItemOrder; it->Kind = 1; it->Ring = 2;
+        it->Id = Command; it->Sequence = Commands[at].Sequence; it->Interface = Commands[at].Bytes[13];
+        if (Command == 8) { it->Length = sizeof(AwdlDefaults); RtlCopyMemory(it->Bytes, AwdlDefaults, sizeof(AwdlDefaults)); }
     }
 }
 VOID FwQueueRxBad(ULONG DelayMs) {

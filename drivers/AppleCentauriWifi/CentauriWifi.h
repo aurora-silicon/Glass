@@ -324,7 +324,8 @@ typedef struct _WIFI_DEVICE {
      * AwdlRings: the firmware took the messages that open 18, 78 and 79; it
      * does not say whether it uses them. Counts under DataLock. */
     BOOLEAN Large, AwdlRings;
-    ULONG AwdlRx, AwdlRxBad, AwdlTxDone, AwdlEvents;
+    UCHAR AwdlAnswer, AwdlPeers; /* to the question before the rings: WifiAwdl..., and the peer limit */
+    ULONG AwdlRx, AwdlRxBad, AwdlTxDone, AwdlEvents, AwdlBadIndex;
     BOOLEAN ReplyValid, AdapterStarted, NormalTxOpened, UsedSession, WarmSuspended, FaultBeforeStop;
     volatile LONG Stopping, TxNotify, RxNotify, TxActive, RxActive;
     volatile LONG DisplayOff;
@@ -443,7 +444,8 @@ ULONG WifiPowerSaveSnapshot(WIFI_DEVICE *W, ULONG *R);
 static __inline ULONG WifiRxSlots(const WIFI_DEVICE *W) { return W->Large ? WIFI_RX_SLOTS_LARGE : WIFI_RX_SLOTS; }
 static __inline ULONG WifiRxData(const WIFI_DEVICE *W) { return W->Large ? WIFI_RX_DATA_LARGE : WIFI_RX_DATA; }
 /* AppleCentauriWifiAwdlV1 snapshot (Bus.Lock held). */
-#define WIFI_AWDL_RECORD 7u
+#define WIFI_AWDL_RECORD 9u
+enum { WifiAwdlNotAsked, WifiAwdlAnswered, WifiAwdlRefused, WifiAwdlSilent };
 ULONG WifiAwdlSnapshot(WIFI_DEVICE *W, ULONG *R);
 BOOLEAN WifiDataTxComplete(WIFI_DEVICE *W);
 BOOLEAN WifiDataHasRx(WIFI_DEVICE *W);

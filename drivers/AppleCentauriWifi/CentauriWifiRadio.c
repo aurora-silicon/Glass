@@ -95,12 +95,13 @@ static NTSTATUS WifiRingSettle(WIFI_DEVICE *W) {
     }
     return CenHealthy(&W->Bus) ? STATUS_SUCCESS : W->Bus.LastError;
 }
+static NTSTATUS WifiAwdlAsk(WIFI_DEVICE *W);
 static NTSTATUS WifiDataStart(WIFI_DEVICE *W) {
     USHORT i, slots; NTSTATUS s;
     /* The layout is fixed for this start. Without the larger window there is no
      * room for the second interface, and the station starts as it always did. */
     W->Large = W->Tune.Awdl && W->Bus.Window.Length >= WIFI_WINDOW_LARGE;
-    W->AwdlRings = FALSE;
+    W->AwdlRings = FALSE; W->AwdlAnswer = WifiAwdlNotAsked; W->AwdlPeers = 0;
     slots = (USHORT)WifiRxSlots(W);
     W->StartStep = 41; s = WifiDataRing(W, FALSE, 76, 192, WIFI_CR192, 2048, 0xffff, 18, 3);
     if (NT_SUCCESS(s)) s = WifiRingSettle(W);
@@ -115,6 +116,10 @@ static NTSTATUS WifiDataStart(WIFI_DEVICE *W) {
     CenPublish(&W->Bus, 3, 12, (USHORT)(slots - 1u)); CenDoorbell(&W->Bus, 0x1050, 1);
     CenDelay(100);
     if (W->Large) {
+        W->StartStep = 48; s = WifiAwdlAsk(W);
+        if (!NT_SUCCESS(s)) return s;
+    }
+    if (W->AwdlPeers) {
         /* 18: frames of the second interface, in buffers of TR12. 78: its
          * transmit completions. 79: other events. */
         W->StartStep = 45; s = WifiDataRing(W, FALSE, 18, 210, WIFI_CR210, slots, 12, 11, 8);
@@ -399,8 +404,8 @@ refill:
     if (posted) CenDoorbell(&W->Bus, 0x1004, 1);
     return STATUS_SUCCESS;
 }
-static NTSTATUS WifiCommandStart(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, USHORT Size,
-                                USHORT *Sequence) {
+static NTSTATUS WifiCommandStartOn(WIFI_DEVICE *W, UCHAR Interface, ULONG Id, const VOID *Payload, USHORT Size,
+                                   USHORT *Sequence) {
     USHORT slot = W->CommandHead, next = (USHORT)((slot + 1) % 64), sequence;
     UCHAR *p, *d;
     if (Size > 2024 || (Size && !Payload)) return STATUS_INVALID_PARAMETER;
@@ -410,6 +415,7 @@ static NTSTATUS WifiCommandStart(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, 
     p = W->Bus.Window.Va + ControlBuffers[1] + slot * 2048;
     d = W->Bus.Window.Va + ControlTr(1) + slot * 16;
     RtlZeroMemory(p, 2048); RtlZeroMemory(d, 16);
+    p[0xd] = Interface;
     CenPut16(p + 0x10, (USHORT)(Size + 24)); CenPut16(p + 0x12, sequence); CenPut32(p + 0x14, Id);
     if (Size) RtlCopyMemory(p + 24, Payload, Size);
     CenPut32(d, 1u | ((Size + 24u) << 8));
@@ -420,6 +426,9 @@ static NTSTATUS WifiCommandStart(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, 
     *Sequence = sequence;
     return STATUS_SUCCESS;
 }
+static NTSTATUS WifiCommandStart(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, USHORT Size, USHORT *Sequence) {
+    return WifiCommandStartOn(W, 0, Id, Payload, Size, Sequence);
+}
 VOID WifiCommandScrub(WIFI_DEVICE *W) {
     if (W->Bus.Window.Va) RtlSecureZeroMemory(W->Bus.Window.Va + ControlBuffers[1], ControlSlots[1] * 2048u);
 }
@@ -428,11 +437,11 @@ VOID WifiCommandScrub(WIFI_DEVICE *W) {
  * and never answered, that is STATUS_IO_TIMEOUT without a session fault, so an
  * opcode this firmware ignores cannot take the session down. A late reply is
  * harmless: replies are matched by command and sequence. */
-static NTSTATUS WifiCommandRun(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, USHORT Size, BOOLEAN Probe,
-                               BOOLEAN Capture) {
+static NTSTATUS WifiCommandRunOn(WIFI_DEVICE *W, UCHAR Interface, ULONG Id, const VOID *Payload, USHORT Size,
+                                 BOOLEAN Probe, BOOLEAN Capture) {
     USHORT sequence; NTSTATUS status; UINT64 deadline;
     W->CaptureArmed = FALSE; W->CaptureLength = 0;
-    status = WifiCommandStart(W, Id, Payload, Size, &sequence);
+    status = WifiCommandStartOn(W, Interface, Id, Payload, Size, &sequence);
     if (!NT_SUCCESS(status)) return status;
     /* Replies are drained only by WifiPoll below, under this same lock, so
      * arming after the doorbell cannot miss the reply. */
@@ -452,6 +461,10 @@ static NTSTATUS WifiCommandRun(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, US
     /* An ambiguous timeout poisons this session; no slot or credential buffer
      * may be reused until the platform owner has stopped DMA. */
     return CenFault(&W->Bus, STATUS_IO_TIMEOUT);
+}
+static NTSTATUS WifiCommandRun(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, USHORT Size, BOOLEAN Probe,
+                               BOOLEAN Capture) {
+    return WifiCommandRunOn(W, 0, Id, Payload, Size, Probe, Capture);
 }
 static NTSTATUS WifiCommandWait(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, USHORT Size, BOOLEAN Probe) {
     return WifiCommandRun(W, Id, Payload, Size, Probe, FALSE);
@@ -561,13 +574,21 @@ BOOLEAN WifiDataTxComplete(WIFI_DEVICE *W) {
     WifiDataLockRelease(W, irql);
     return doorbell;
 }
+/* Head and tail of ring 18 (210), 78 (194) or 79 (195). FALSE: one of them is
+ * outside the ring. Nothing the station does depends on these rings, so that is
+ * no fault: the ring is left alone for as long as it lasts. */
+static BOOLEAN WifiAwdlIndices(WIFI_DEVICE *W, USHORT Vector, USHORT *Head, USHORT *Tail) {
+    USHORT slots = Vector == 210 ? (USHORT)WifiRxSlots(W) : (USHORT)WIFI_AWDL_SLOTS;
+    *Head = CenRawIndex(&W->Bus, 0, Vector); *Tail = CenRawIndex(&W->Bus, 2, Vector);
+    return *Head < slots && *Tail < slots;
+}
 /* DataLock held. Nothing uses the second interface yet, so its rings are only
  * emptied: the buffers of ring 18 go back to TR12, which the station shares. */
 static NTSTATUS WifiAwdlDrain(WIFI_DEVICE *W) {
-    USHORT ring, slots = (USHORT)WifiRxSlots(W), post = CenIndex(&W->Bus, 3, 12);
-    USHORT head = CenIndex(&W->Bus, 0, 210), tail = CenIndex(&W->Bus, 2, 210);
+    USHORT ring, head, tail, slots = (USHORT)WifiRxSlots(W), post = CenIndex(&W->Bus, 3, 12);
     BOOLEAN posted = FALSE, taken = FALSE;
-    if (head >= slots || tail >= slots || post >= slots) return CenFault(&W->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
+    if (post >= slots) return CenFault(&W->Bus, STATUS_DEVICE_PROTOCOL_ERROR); /* the station's own ring */
+    if (!WifiAwdlIndices(W, 210, &head, &tail)) { ++W->AwdlBadIndex; head = tail; }
     while (tail != head) {
         const UCHAR *d = W->Bus.Window.Va + WIFI_CR210 + tail * 32;
         USHORT cookie = CenGet16(d + 4), next = (USHORT)((post + 1u) % slots);
@@ -583,8 +604,7 @@ static NTSTATUS WifiAwdlDrain(WIFI_DEVICE *W) {
     if (posted) CenPublish(&W->Bus, 3, 12, post);
     if (taken) WifiDataDoorbell(W, 1, TRUE);
     for (ring = 194; ring <= 195; ++ring) {
-        head = CenIndex(&W->Bus, 0, ring); tail = CenIndex(&W->Bus, 2, ring);
-        if (head >= WIFI_AWDL_SLOTS || tail >= WIFI_AWDL_SLOTS) return CenFault(&W->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
+        if (!WifiAwdlIndices(W, ring, &head, &tail)) { ++W->AwdlBadIndex; continue; }
         if (head == tail) continue;
         *(ring == 194 ? &W->AwdlTxDone : &W->AwdlEvents) += (head + WIFI_AWDL_SLOTS - tail) % WIFI_AWDL_SLOTS;
         CenPublish(&W->Bus, 2, ring, head);
@@ -742,6 +762,7 @@ NTSTATUS WifiPoll(WIFI_DEVICE *W) {
     return NT_SUCCESS(status) ? WifiDataDrain(W) : status;
 }
 
+#define CEN_CMD_AWDL_DEFAULTS 8u /* second interface only: its start values */
 #define CEN_CMD_SET_COUNTRY 9u
 #define CEN_CMD_GET_COUNTRY 10u
 #define CEN_CMD_GET_CHANNEL_LIST 19u
@@ -1461,6 +1482,20 @@ static const UCHAR *WifiFindTlv(const UCHAR *Payload, ULONG Size, USHORT Tag, UL
         pos += 4u + length;
     }
     return NULL;
+}
+/* Does this firmware have the second interface? Its start values name the number
+ * of peers it can have. A firmware without it refuses the question, leaves that
+ * number out or does not answer, and must not be shown the interface's rings.
+ * Only a fault of the session fails the start. */
+static NTSTATUS WifiAwdlAsk(WIFI_DEVICE *W) {
+    ULONG length = 0; const UCHAR *peers;
+    NTSTATUS s = WifiCommandRunOn(W, WIFI_IF_AWDL, CEN_CMD_AWDL_DEFAULTS, NULL, 0, TRUE, TRUE);
+    if (!CenHealthy(&W->Bus)) return W->Bus.LastError;
+    W->AwdlAnswer = NT_SUCCESS(s) ? WifiAwdlAnswered : s == STATUS_IO_TIMEOUT ? WifiAwdlSilent : WifiAwdlRefused;
+    if (!NT_SUCCESS(s)) return STATUS_SUCCESS;
+    peers = WifiFindTlv(W->Capture, W->CaptureLength, 0xfe09u, &length);
+    if (peers && length) W->AwdlPeers = peers[0];
+    return STATUS_SUCCESS;
 }
 /* Statistics bit 29, TLV 363 scope 1 (Linux query_tx_info/tx_power_rate_read):
  * ten 28- or 32-byte records {power qdBm, preamble, mcs, nss-1, bw, gi, flags}

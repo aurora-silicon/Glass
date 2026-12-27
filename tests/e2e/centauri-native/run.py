@@ -15,7 +15,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 # 131094 (0x20016) = roam scan off after a join, 720897 (0xb0001) = statistics.
 PARTS = 4  # REPLAY_PARTS of native-replay.cpp
 PART_ADDRESS = 0x4F000000  # ReplayPart of native-os.cpp
-KNOWN_COMMANDS = {0, 1, 2, 6, 7, 9, 10, 19, 20, 43, 49, 51, 52, 65551, 65537, 131072, 131073,
+KNOWN_COMMANDS = {0, 1, 2, 6, 7, 8, 9, 10, 19, 20, 43, 49, 51, 52, 65551, 65537, 131072, 131073,
                   131094, 196608, 458801, 720897}
 # FAILURE-MODES.md entries that no offline scenario can show; the reason for
 # each is given here. Every other entry must have at least one passing check.

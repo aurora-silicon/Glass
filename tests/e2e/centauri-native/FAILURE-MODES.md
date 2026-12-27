@@ -329,8 +329,9 @@ Off by default.
   sizes, places, doorbells and interrupts are the ones written down here.
 - N13. The poll that empties the station's rings leaves the new ones for later.
   Show: all three are empty a few milliseconds after an entry.
-- N14. An index of a new ring is out of range. Show: the session ends with a
-  fault, as for the station's rings, and nothing outside the ring is read.
+- N14. An index of a new ring is out of range, and that takes the station down, or
+  the driver reads outside the ring. Show: Wi-Fi goes on without a fault, nothing
+  is read, the record counts it, and the ring goes on when the index is good again.
 - N15. The request for more memory fails half way and the function cannot start
   at all. Show: a refused large request is followed by one for 16 MiB, a refused
   small one ends the start, and Bluetooth asks for what it always did.
@@ -338,3 +339,23 @@ Off by default.
   bring about, starts a new round of the message ring and is announced only half,
   as only the very first one may be. Show: the driver's own `CenMessage` sets the
   second index with every message but the first, also after 65536 of them.
+
+### The question before the rings
+
+Written before the code, 2026-12-28. A firmware without the second interface must
+not be shown its rings. So the driver asks for the interface's start values
+(command 8, on interface 1) first; the answer names how many peers it can have.
+
+- N17. The firmware has no second interface: it refuses the question, answers
+  with nothing, without the peer limit, with a limit of 0, or with an entry that
+  is longer than the answer. Show: none of the new rings is opened, the station
+  receives, and the record says which of these it was.
+- N18. The firmware does not answer the question. Show: the start goes on after
+  one and a half seconds without a fault, the station receives, the new rings
+  stay closed, and an answer that comes later changes nothing.
+- N19. The question goes to the station, or is asked twice, or after the rings.
+  Show: one command 8 per start, empty, with interface 1 in the message, before
+  the first of the new rings is opened; none without the setting or the memory.
+- N20. The interface sticks, and a command of the station goes to the second
+  interface. Show: every other command of a start, a join and the traffic after
+  it has interface 0.
