@@ -178,7 +178,7 @@ static void ScenarioAwdlOff(void) {
         ReplayCheck(id, open && StationReceives(0x35), "and the station receives");
         OsPump(11000);
         const OS_RECORD *r = OsLastRecord(AwdlName);
-        ReplayCheck(id, runs[i].On ? r && r->Length == 36 && !memcmp(r->Bytes, "CWA1", 4) && Get32(r->Bytes + 4) == 16 &&
+        ReplayCheck(id, runs[i].On ? r && r->Length == 4 * FW_AWDL_RECORD && !memcmp(r->Bytes, "CWA2", 4) && Get32(r->Bytes + 4) == 16 &&
                                          Get32(r->Bytes + 8) == 511 && !Get32(r->Bytes + 32)
                                    : !r,
                     runs[i].On ? "the record says 16 MiB, no rings, 511 buffers and not asked" : "there is no record of it");
@@ -243,7 +243,7 @@ static void ScenarioAwdlMemory(void) {
     Reconnect();
     OsPump(11000);
     const OS_RECORD *r = OsLastRecord(AwdlName);
-    ReplayCheck("N7", r && r->Length == 36 && Get32(r->Bytes + 4) == (32 | 1 << 8) && Get32(r->Bytes + 8) == 2047 &&
+    ReplayCheck("N7", r && r->Length == 4 * FW_AWDL_RECORD && Get32(r->Bytes + 4) == (32 | 1 << 8) && Get32(r->Bytes + 8) == 2047 &&
                           !Get32(r->Bytes + 28) && Get32(r->Bytes + 32) == (FW_AWDL_PEERS | 1 << 8),
                 "the record says 32 MiB, rings open, 2047 buffers and the peer limit");
     Teardown();
@@ -372,7 +372,7 @@ static void ScenarioAwdlQuestion(void) {
         up = up && FwCountCommand(8) == 1 && NoNewRings() && StationReceives(0x3f, FALSE) && !FwFaulted() && !FwRecoveryRequests();
         OsPump(11000);
         const OS_RECORD *r = OsLastRecord(AwdlName);
-        ReplayCheck(id, up && r && r->Length == 36 && Get32(r->Bytes + 4) == 32 && Get32(r->Bytes + 32) == answers[i].Record,
+        ReplayCheck(id, up && r && r->Length == 4 * FW_AWDL_RECORD && Get32(r->Bytes + 4) == 32 && Get32(r->Bytes + 32) == answers[i].Record,
                     answers[i].Text);
         Teardown();
     }

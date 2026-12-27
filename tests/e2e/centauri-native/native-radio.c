@@ -68,10 +68,15 @@ static ULONG ReplyPayloadCount;
  * 0xfe09, the number of peers, are the protocol's. */
 static const UCHAR AwdlDefaults[] = {0x05, 0xff, 3, 0, 1, 2, 3, 0x01, 0xfe, 2, 0, 0x09, 0xfe,
                                      0x09, 0xfe, 5, 0, FW_AWDL_PEERS, 0, 0, 0, 0, 0x04, 0xff, 1, 0, 6};
+/* What the driver did with the second interface, and what of it was wrong. */
+static FW_SECOND Second;
+static UCHAR SecondSlots[16]; /* the channels of its sequence */
 static BOOLEAN TxHold[2], TxSilent[2];
 static UCHAR TxStatus[2];
 static BOOLEAN ScanActive;
 static ULONG ScanStart;
+static ULONG ScanTime = 2;
+static BOOLEAN ScanSpoiled; /* it began while the second interface was running */
 VOID (*FwTickHook)(ULONGLONG Now);
 static BOOLEAN InHook;
 
@@ -145,7 +150,7 @@ VOID CenDelay(ULONG Ms) {
  * stage 2 is healthy; anything else records the first-fault registers and
  * faults the session through the production CenFaultAt. */
 BOOLEAN CenHealthy(CEN_DEVICE *C) {
-    if (C->Faulted || !C->Lease) return FALSE;
+    if (InterlockedCompareExchange(&C->StandbyQuiet, 0, 0) || C->Faulted || !C->Lease) return FALSE;
     if (Exec != 2) {
         if (!C->FaultCount) {
             C->FaultExec = Exec; C->FaultIpc = 0xBADC0DE2u; C->FaultRegsValid = TRUE;
@@ -167,6 +172,69 @@ USHORT CenIndex(CEN_DEVICE *C, ULONG A, USHORT R) {
     if (A > 3 || R >= 1024) return (USHORT)CenFaultAt(C, STATUS_INVALID_PARAMETER, 0xfe0002u);
     return Indices[A][R];
 }
+/* The size of an entry in the commands of the second interface; 0: no such entry. */
+static BOOLEAN SecondEntrySize(USHORT Tag, USHORT Size) {
+    switch (Tag) {
+    case 0xfe00: return Size == 43;
+    case 0xfe01: return Size == 20;
+    case 0xfe02: case 0xfe03: return Size > 0 && Size <= 400;
+    case 0xfe08: return Size == 3;
+    case 0xfe0a: return Size == 2;
+    case 0xff04: return Size == 71 || (Size >= 4 && Size < 39); /* a short one goes back as it came */
+    case 0xff05: return Size == 19;
+    case 0xff12: return Size == 38;
+    default: return FALSE;
+    }
+}
+static BOOLEAN SecondEntries(const UCHAR *P, ULONG Size) {
+    USHORT seen[8];
+    ULONG at = 0, n = 0, i;
+    while (at < Size) {
+        USHORT tag, length;
+        if (Size - at < 4) return FALSE;
+        tag = CenGet16(P + at); length = CenGet16(P + at + 2);
+        if (length > Size - at - 4 || !SecondEntrySize(tag, length) || n >= RTL_NUMBER_OF(seen)) return FALSE;
+        for (i = 0; i < n; ++i) if (seen[i] == tag) return FALSE;
+        seen[n++] = tag; at += 4u + length;
+    }
+    return n > 0;
+}
+/* A command of the second interface but its question (8). The order is: address,
+ * start, transmit ring, parameters, ring closed, stop. Answers 1 to anything else. */
+static LONG SecondCommand(ULONG Id, const UCHAR *P, ULONG Size) {
+    static const UCHAR head[5] = {2, 6, 0, 0, 0}, none[5];
+    BOOLEAN ok = FALSE;
+    switch (Id) {
+    case 1:
+        ok = Size == 6 && !Second.On && !(P[0] & 1) && (P[0] & 2);
+        if (ok) { RtlCopyMemory(Second.Address, P, 6); Second.Addressed = TRUE; }
+        break;
+    case 2:
+        ok = Second.Addressed && !Second.On && Size > 5 && RtlCompareMemory(P, head, 5) == 5 && SecondEntries(P + 5, Size - 5);
+        if (ok) { Second.On = TRUE; ++Second.Starts; RtlZeroMemory(SecondSlots, sizeof(SecondSlots)); }
+        break;
+    case 3:
+        ok = Second.On && !Second.Ring && Size == 5 && RtlCompareMemory(P, none, 5) == 5;
+        if (ok) { Second.On = FALSE; ++Second.Stops; }
+        break;
+    case 0xc:
+        ok = Second.On && Second.Ring && SecondEntries(P, Size);
+        if (ok && CenGet16(P) == 0xff12) for (ULONG i = 0; i < 16; ++i) SecondSlots[i] = P[4 + 6 + 2 * i];
+        break;
+    default: break;
+    }
+    if (ok) return 0;
+    ++Second.Wrong;
+    ReplayHex("second-wrong", P - 24, Size + 24);
+    return 1;
+}
+/* With the second interface running a join on 2.4 GHz works only on one of its channels. */
+static BOOLEAN SecondInTheWay(UCHAR Channel) {
+    ULONG i;
+    if (!Second.On || Channel > 14) return FALSE;
+    for (i = 0; i < 16; ++i) if (SecondSlots[i] == Channel) return FALSE;
+    return TRUE;
+}
 static VOID CaptureCommands(USHORT Head) {
     while (CommandSeen != Head) {
         USHORT slot = CommandSeen;
@@ -182,18 +250,29 @@ static VOID CaptureCommands(USHORT Head) {
             FW_COMMAND *c = &Commands[CommandCount++];
             ULONG id = CenGet32(p + 0x14), i, at;
             LONG status = 0;
+            BOOLEAN second = p[13] == 1 && id != 8;
             RtlZeroMemory(c, sizeof(*c));
             c->Id = id; c->Sequence = CenGet16(p + 0x12); c->Size = (USHORT)size; c->Time = Clock;
             c->ScanActive = ScanActive;
             RtlCopyMemory(c->Bytes, p, size);
-            if (id >= 131072 || (id != 0 && id != 1 && id != 2 && id != 6 && id != 7 && id != 9 &&
+            if (!second && (id >= 131072 || (id != 0 && id != 1 && id != 2 && id != 6 && id != 7 && id != 9 &&
                                  id != 10 && id != 19 && id != 43 && id != 49 && id != 51 && id != 52 &&
-                                 id != 65551 && id != 65537))
+                                 id != 65551 && id != 65537)))
                 ReplayHex("aci-command", p, size);
-            if (id == 0x33) status = 0x187;
+            if (id == 0x33 && !second) status = 0x187;
             for (i = 0; i < ReplyPolicyCount; ++i)
-                if (ReplyPolicy[i].Command == id) status = ReplyPolicy[i].Status;
-            if (id == 131072) {
+                if (ReplyPolicy[i].Command == (second ? id | FW_ON_SECOND : id)) status = ReplyPolicy[i].Status;
+            /* One that is refused has no effect, one that is not answered has. */
+            if (second && (status == 0 || status == FW_NONE)) {
+                LONG own = SecondCommand(id, p + 24, size - 24);
+                if (own && !status) status = own;
+            }
+            if (second) {
+                /* no events */
+            } else if (id == 131072 && SecondInTheWay(p[24 + 7])) {
+                ++Second.Joins;
+                FwQueueEvent(950, 0x80000000, 1);
+            } else if (id == 131072) {
                 const FW_CONNECT_SCRIPT *s = &Scripts[ScriptUsed < ScriptCount ? ScriptUsed : ScriptCount - 1];
                 ++ScriptUsed;
                 status = s->Reply;
@@ -210,6 +289,8 @@ static VOID CaptureCommands(USHORT Head) {
                 if (status == 0 && DisconnectEvent) FwQueueEvent(1, DisconnectEvent, 0);
             } else if (id == 65551) {
                 ScanActive = TRUE; ScanStart = (ULONG)Clock;
+                ScanSpoiled = Second.On;
+                if (ScanSpoiled) ++Second.Scans;
             }
             if (status != FW_NONE && ItemCount < RTL_NUMBER_OF(Items)) {
                 FW_ITEM *it = &Items[ItemCount++];
@@ -222,21 +303,23 @@ static VOID CaptureCommands(USHORT Head) {
                     RtlCopyMemory(it->Bytes, AwdlDefaults, sizeof(AwdlDefaults));
                 }
                 for (i = 0; i < ReplyPayloadCount; ++i)
-                    if (ReplyPayload[i].Command == id) {
+                    if (ReplyPayload[i].Command == id && !second) {
                         it->Length = ReplyPayload[i].Size;
                         RtlCopyMemory(it->Bytes, ReplyPayload[i].Bytes, it->Length);
                     }
             }
-            if (status == 0 && id == 65551) {
+            if (second) {
+                /* no events */
+            } else if (status == 0 && id == 65551) {
                 for (i = 0; i < ApCount; ++i) {
                     FW_ITEM *it = ItemCount < RTL_NUMBER_OF(Items) ? &Items[ItemCount++] : NULL;
                     if (!it) break;
                     RtlZeroMemory(it, FIELD_OFFSET(FW_ITEM, Bytes));
                     it->Due = Clock + 1; it->Order = ++ItemOrder; it->Kind = 3; it->Ring = 4; it->Id = i;
                 }
-                for (i = 0; i < 8; ++i) FwQueueEvent(2, 0x80000030, 0);
+                for (i = 0; i < (ScanSpoiled ? 6u : 8u); ++i) FwQueueEvent(ScanTime, 0x80000030, 0);
             } else if (status == 0 && id == 65537) {
-                FwQueueEvent(1, 0x80000005, 0);
+                FwQueueEvent(1, 0x80000005, ScanSpoiled); /* status 1: the worst that may come */
             }
         } else {
             ModelError("firmware model: command transcript bound");
@@ -253,6 +336,7 @@ VOID CenPublish(CEN_DEVICE *C, ULONG A, USHORT R, USHORT V) {
 }
 VOID CenDoorbell(CEN_DEVICE *C, ULONG R, ULONG V) {
     UNREFERENCED_PARAMETER(V);
+    if (InterlockedCompareExchange(&C->StandbyQuiet, 0, 0)) return;
     if (C->Faulted) { CenFaultAt(C, STATUS_DEVICE_CONFIGURATION_ERROR, 0xfe0003u); return; }
     ++Doorbells;
     if (R == 0x1004) ++ControlDoorbells;
@@ -260,6 +344,15 @@ VOID CenDoorbell(CEN_DEVICE *C, ULONG R, ULONG V) {
 NTSTATUS CenMessage(CEN_DEVICE *C, const VOID *M, USHORT L) {
     const UCHAR *m = M;
     if (!L || L > 512 || !m || !C->Running || !CenHealthy(C)) return STATUS_INVALID_DEVICE_STATE;
+    if (m[0] == 3) { /* closes a transfer ring; the driver has only one to close */
+        if (L == 4 && !m[1] && CenGet16(m + 2) == 31 && Second.Ring) Second.Ring = FALSE;
+        else ++Second.Wrong;
+        return STATUS_SUCCESS;
+    }
+    if (m[0] == 1 && CenGet16(m + 4) == 31) {
+        if (Second.On && !Second.Ring && !Indices[1][31] && !Indices[3][31]) Second.Ring = TRUE;
+        else ++Second.Wrong;
+    }
     if (RingOpenCount < RTL_NUMBER_OF(RingOpens)) {
         FW_RING_OPEN *o = &RingOpens[RingOpenCount++];
         o->Kind = m[0]; o->Id = CenGet16(m + 4); o->Length = L;
@@ -415,7 +508,7 @@ VOID FwStep(void) {
             switch (it->Kind) {
             case 1: done = WriteControl(2, it->Id, it->Sequence, it->Status, it->Length ? it->Bytes : NULL, it->Length, it->Interface); break;
             case 2:
-                done = WriteControl(3, it->Id, 0, it->Status, NULL, 0, it->Interface);
+                done = WriteControl(3, it->Id, 0, it->Status, it->Length ? it->Bytes : NULL, it->Length, it->Interface);
                 if (done && it->Id == 0x80000005 && !it->Interface) ScanActive = FALSE;
                 break;
             case 3: {
@@ -468,11 +561,21 @@ VOID FwQueueRx(ULONG DelayMs, const UCHAR *Frame, ULONG Length, ULONG Padding, B
     RtlCopyMemory(it->Bytes, Frame, Length);
 }
 VOID FwSetInterface(UCHAR Interface) { ItemInterface = Interface; }
+VOID FwSecondEvent(ULONG Id, UCHAR State) {
+    FW_ITEM *it;
+    if (ItemCount >= RTL_NUMBER_OF(Items)) { ModelError("firmware model: event queue bound"); return; }
+    it = &Items[ItemCount++];
+    RtlZeroMemory(it, FIELD_OFFSET(FW_ITEM, Bytes));
+    it->Due = Clock; it->Order = ++ItemOrder; it->Kind = 2; it->Ring = 3;
+    it->Id = Id; it->Interface = 1; it->Length = 8;
+    RtlZeroMemory(it->Bytes, 8); it->Bytes[4] = State;
+}
 VOID FwReset(void) {
     ItemInterface = 0;
     RtlZeroMemory(&Device, sizeof(Device));
     RtlZeroMemory(Window, WindowUsed);
     WindowUsed = WindowLength; RxSlots = 0; OtherOpen = FALSE;
+    RtlZeroMemory(&Second, sizeof(Second));
     RtlZeroMemory(Indices, sizeof(Indices));
     RtlZeroMemory(Producer, sizeof(Producer));
     Clock = 100;
@@ -488,7 +591,7 @@ VOID FwReset(void) {
     ReplyPolicyCount = 0; ReplyPayloadCount = 0;
     TxHold[0] = TxHold[1] = TxSilent[0] = TxSilent[1] = FALSE;
     TxStatus[0] = TxStatus[1] = 0;
-    ScanActive = FALSE; ScanStart = 0;
+    ScanActive = FALSE; ScanStart = 0; ScanTime = 2;
     FwTickHook = NULL;
 }
 static UCHAR ContextMemory[0x1000];
@@ -617,11 +720,18 @@ ULONG FwRxNoBuffer(void) { return RxNoBuffer; }
 ULONG FwRxDropped(void) { return Device.RxDropped; }
 ULONG FwPendingItems(void) { return ItemCount; }
 BOOLEAN FwScanActiveInFirmware(void) { return ScanActive; }
+VOID FwSetScanTime(ULONG Ms) { ScanTime = Ms; }
 ULONG FwScanStartTime(void) { return ScanStart; }
 const UCHAR *FwWindow(void) { return Window; }
 SIZE_T FwWindowSize(void) { return WindowUsed; }
 VOID FwSetWindow(ULONG Length) { WindowLength = Length; }
 VOID FwSetIndex(ULONG Array, USHORT Ring, USHORT Value) { Indices[Array][Ring] = Value; }
+const FW_SECOND *FwSecond(void) { return &Second; }
+VOID FwAwdlRecord(ULONG Record[FW_AWDL_RECORD]) { C_ASSERT(WIFI_AWDL_RECORD == FW_AWDL_RECORD); (void)WifiAwdlSnapshot(&Device, Record); }
+VOID FwSetCountry(const char *Alpha2) {
+    Device.CountryValid = Alpha2 != NULL;
+    if (Alpha2) { Device.Country[0] = (UCHAR)Alpha2[0]; Device.Country[1] = (UCHAR)Alpha2[1]; }
+}
 USHORT FwIndex(ULONG Array, USHORT Ring) { return Indices[Array][Ring]; }
 /* A completion on ring 18 that names a buffer the firmware does not have. */
 VOID FwForeignBuffer(USHORT Cookie) {

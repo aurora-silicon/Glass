@@ -281,8 +281,7 @@ entries are about the driver around it.
 Written before the code, 2026-12-27. The firmware has a second interface, AWDL.
 It shares the control rings, the event numbers and the receive buffers with the
 station; only a byte in the control message and three bits in the receive footer
-tell them apart. The driver does not start AWDL yet. These entries keep its
-messages away from the station from the beginning.
+tell them apart. These entries keep its messages away from the station.
 
 - N1. An event of the other interface is taken for one of the station: its link
   start for a finished connect, its link end for a disconnect. Show: during a
@@ -302,7 +301,7 @@ messages away from the station from the beginning.
 Written before the code, 2026-12-28. The second interface needs its own
 completion rings (18 receive, 78 transmit, 79 other events) and more receive
 buffers, which do not fit in the 16 MiB the driver has. With the setting the
-driver asks for 32 MiB and opens the rings; nothing starts the interface yet.
+driver asks for 32 MiB and opens the rings, but does not start the interface.
 Off by default.
 
 - N5. Without the setting anything changes for the firmware. Show: the same
@@ -359,3 +358,81 @@ not be shown its rings. So the driver asks for the interface's start values
 - N20. The interface sticks, and a command of the station goes to the second
   interface. Show: every other command of a start, a join and the traffic after
   it has interface 0.
+
+### Starting, refreshing and stopping it (`WifiAwdl` = 2)
+
+Written before the code, 2026-12-28. With the value 2 the driver starts the second
+interface on its own, as its own master: address, start, transmit ring 31, channel
+sequence, frame templates, then the same values again every 3150 ms. There is no
+network adapter for it and no peer yet; what this shows on hardware is that the
+firmware takes the commands and that another device sees the frames. The model
+refuses a command that comes in the wrong order or has a wrong entry, and counts it.
+
+- N21. The interface starts without being asked for. Show: with 0 and with 1 there
+  is no command but the question on interface 1, and ring 31 stays closed.
+- N22. A command has the wrong contents or comes in the wrong order: the firmware
+  refuses the start, or works with wrong values. Show: the firmware model refuses
+  nothing, and the start command, the channel sequence and both templates are byte
+  for byte the ones written down in the test.
+- N23. The interface gets the station's address, a group address or one that
+  another vendor owns; or a new one with each start, and everything that depends on
+  it breaks. Show: a random, locally administered address, not the station's, the
+  same after a stop and a start. Without random numbers it is not started.
+- N24. The refresh is late or missing and the firmware's values run out, or it
+  piles up after a pause. Show: one round of four commands every 3150 ms, 100 ms
+  late at most; none during a scan, a join or a handshake, and one, not several,
+  after it.
+- N25. The firmware refuses a command. Show: a refused address or start ends it
+  without ring 31 and without another try; a refused refresh is followed by the next
+  round at its time. The station works and the record counts it.
+- N26. The firmware does not answer a command of the second interface. The station
+  must not lose its session, nor wait 1.5 s again and again. Show: no fault; after a
+  start one stop is tried, also when it gets no answer itself; nothing more is sent to
+  interface 1, not after a sleep either; the station receives.
+- N27. The interface is stopped with its ring still open. Show: the ring is closed
+  first, then the stop command, and the next start opens it again.
+- N28. The computer sleeps, or the bus asks for quiet, while the interface runs:
+  its values run out without the driver, and it comes back as something its
+  neighbours no longer know. Show: it is stopped before the driver goes quiet,
+  nothing is sent until the resume, then it is started in full, with both kinds of
+  sleep.
+- N29. The channel sequence does not follow the station, which then loses airtime or
+  is never reached by a peer. Show: with the station on the lower channel of a
+  5 GHz pair, that channel except in slot 8, on 2.4 GHz only its channel, else 6 and
+  149; the change is sent at the next pass of the poll, once. A refused change
+  leaves the old sequence in the next refresh.
+- N30. The start values of the firmware are missing, short or longer than expected.
+  Show: the interface starts with the driver's own values for what is missing, and
+  nothing behind an entry is read.
+- N31. The country in the templates is not the station's. Show: it is, and it is
+  what the station uses at that moment.
+- N32. The firmware may not save power on the station's link while the second
+  interface runs: nobody has measured both together. Show: with `WifiAwdl` = 2 the
+  radio stays awake whatever `WifiPowerSave` says.
+- N33. The second interface makes the firmware halt, the driver restarts it, starts
+  the interface again and it halts again, until the bus gives up and Wi-Fi is gone.
+  Show: after a fault since the driver began to start the interface, the value in the
+  registry is 1, so the restart comes up without it; any other fault changes nothing.
+- N34. The record says something else than what happened, or is not written because
+  there is no link. Show: running, starts, rounds, refused commands and the last error
+  agree with the model; without a link the registry has it too, at once when the
+  interface is given up and every 10 s while it runs. A start says only that the
+  firmware took the commands; what it reports about the interface and the frames of
+  neighbours are counted, and not taken for the station's.
+- N35. The firmware halts at the stop command, on the way to sleep. Nobody looks at the
+  session any more, and after the resume Wi-Fi is dead without a restart. Show: with
+  both kinds of sleep the resume asks for the restart, and the value is 1.
+
+Written before the code, 2026-12-28, after measurements on Linux: while the interface
+runs a scan never completes and misses channels 1 and 11, and a join on 2.4 GHz outside
+the sequence is refused after a second. The model does the same.
+
+- N36. Windows scans while the interface runs: the scan ends after 8 s with an error,
+  networks are missing, and a completion with a status the driver does not expect takes
+  the session down. Show: the interface is stopped before the first scan command, with
+  and without a link; the scan completes; then the whole start, once. When the stop gets
+  no answer the scan runs all the same.
+- N37. A network on 2.4 GHz cannot be joined, because the interface runs on other
+  channels until there is a link. Show: before a join there it is stopped, and started
+  afterwards with the station's channel, or as before when the join fails. A join on
+  5 GHz leaves it running.

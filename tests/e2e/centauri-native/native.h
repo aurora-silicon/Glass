@@ -31,6 +31,14 @@ SIZE_T PoolUsed(void);
 /* ----------------------------------------------------- firmware model */
 #define FW_NONE (-1)
 #define FW_AWDL_PEERS 7u /* the peer limit in the answer to command 8 */
+#define FW_ON_SECOND 0x40000000u /* with FwSetReply: this command on the second interface */
+typedef struct _FW_SECOND {
+    BOOLEAN Addressed, On, Ring; /* now */
+    UCHAR Address[6];
+    ULONG Starts, Stops;
+    ULONG Wrong; /* commands and ring messages out of order or with wrong entries */
+    ULONG Scans, Joins; /* of the station, spoiled because the interface was running */
+} FW_SECOND;
 typedef struct _FW_EVENT {
     ULONG AtMs;          /* after the 131072 command is seen */
     ULONG Id;            /* 0x80000000 complete, 0x80000001 association, 0x80000003/4 disconnect */
@@ -120,6 +128,14 @@ const FW_RING_OPEN *FwRingOpen(ULONG Index);
 VOID FwSetWindow(ULONG Length); /* of the next boots */
 VOID FwSetIndex(ULONG Array, USHORT Ring, USHORT Value);
 USHORT FwIndex(ULONG Array, USHORT Ring);
+const FW_SECOND *FwSecond(void);
+#define FW_AWDL_RECORD 19
+VOID FwAwdlRecord(ULONG Record[FW_AWDL_RECORD]); /* AppleCentauriWifiAwdlV1 as it is now */
+/* An event of the second interface; State is the fifth byte behind the header. */
+VOID FwSecondEvent(ULONG Id, UCHAR State);
+VOID FwSetCountry(const char *Alpha2); /* the station's from now on; NULL: not known */
+/* The bus asks the driver for quiet, or ends it (native-wifi.c). */
+BOOLEAN FwStandby(BOOLEAN Enter);
 VOID FwForeignBuffer(USHORT Cookie);
 ULONG FwOtherEvents(USHORT Id, ULONG Count);
 ULONG FwRxPool(ULONG *First, ULONG *Last);
@@ -148,6 +164,7 @@ ULONG FwRxNoBuffer(void);
 ULONG FwRxDropped(void); /* by the driver's own count */
 ULONG FwPendingItems(void);
 BOOLEAN FwScanActiveInFirmware(void);
+VOID FwSetScanTime(ULONG Ms); /* of the scans in this boot; 2 without it */
 ULONG FwScanStartTime(void);
 const UCHAR *FwWindow(void);
 SIZE_T FwWindowSize(void);
@@ -267,8 +284,13 @@ typedef struct _OS_IO {
 const OS_IO *OsIoctlStart(ULONG Code, PVOID In, ULONG InLength, PVOID Out, ULONG OutLength);
 ULONG OsPendingIo(void);
 BOOLEAN OsManualQueuePowerManaged(void);
-/* One DWORD in the device's registry key, read by the next OsBoot; NULL: none. */
+/* DWORDs in the device's registry key, read by the next OsBoot. Set leaves this
+ * one only (NULL: none), Add keeps the others. The driver may change them. */
 VOID OsSetRegistryValue(const char *Name, ULONG Value);
+VOID OsAddRegistryValue(const char *Name, ULONG Value);
+LONG OsRegistryValue(const char *Name); /* -1: there is none */
+/* The system's random numbers: made from Seed; 0: there are none. */
+VOID OsSetRandom(ULONG Seed);
 ULONG OsWorkerRuns(void);
 
 #ifdef __cplusplus

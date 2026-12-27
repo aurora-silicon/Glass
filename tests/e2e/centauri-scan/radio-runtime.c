@@ -10,6 +10,12 @@ static VOID ReplaySystemTime(PLARGE_INTEGER Time) {
 #undef KeQuerySystemTime
 #define KeQuerySystemTime ReplaySystemTime
 #include "../../../drivers/AppleCentauriWifi/CentauriWifiRadio.c"
+/* For the address of the second interface, which this rig never starts. */
+NTSTATUS WINAPI BCryptGenRandom(BCRYPT_ALG_HANDLE Algorithm, PUCHAR Buffer, ULONG Length, ULONG Flags) {
+    UNREFERENCED_PARAMETER(Algorithm); UNREFERENCED_PARAMETER(Buffer);
+    UNREFERENCED_PARAMETER(Length); UNREFERENCED_PARAMETER(Flags);
+    return STATUS_UNSUCCESSFUL;
+}
 static WDFFUNC WdfTable[512];
 const WDFFUNC *WdfFunctions_01033 = WdfTable;
 PWDF_DRIVER_GLOBALS WdfDriverGlobals;
