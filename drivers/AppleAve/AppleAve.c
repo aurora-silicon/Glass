@@ -46,6 +46,7 @@
 #include "ApplePmgrCore.h"
 #include "AppleDartCore.h"
 #include "AppleAdtCore.h"
+#include "AppleAveAdt.h"
 #include "AppleAveIoctl.h"
 #include "AppleAveImage.h"
 
@@ -93,6 +94,8 @@ typedef struct _AVE_ENGINE_PROFILE {
     const char *AdtNodeName;
     uint64_t PmgrBase;
     uint32_t PmgrSize;
+    uint64_t Pmgr0Base;
+    uint64_t PmgrSubBase;
     uint32_t FabricParentCount;
     uint32_t FabricParents[AVE_MAX_FABRIC_PARENTS];
     uint32_t PmgrDomains[6];
@@ -125,6 +128,8 @@ static const AVE_ENGINE_PROFILE g_AveProfT8152 = {
     .AdtNodeName = "ave",
     .PmgrBase = 0x303A10000ULL,
     .PmgrSize = 0x4000u,
+    .Pmgr0Base = 0x300700000ULL,
+    .PmgrSubBase = 0x300708000ULL,
     .FabricParentCount = 0u,
     .FabricParents = { 0u, 0u, 0u, 0u },
     .PmgrDomains = { 0u, 0u, 0u, 0u, 0u, 0u },
@@ -544,6 +549,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AVE_DEV_EXT, AveGetDevExt)
 
 struct _AVE_DEVICE_STATE {
     const AVE_ENGINE_PROFILE *Prof;
+    AVE_ENGINE_PROFILE ActiveProf;
     FAST_MUTEX HwLock;
     FAST_MUTEX DartLock;
 
@@ -853,11 +859,58 @@ AveDetectSocFromAdt(VOID)
 
     uint32_t soc = AppleAdtDetectChipId(adt, APPLE_ADT_PROBE_BYTES);
     MmUnmapIoSpace((PVOID)adt, APPLE_ADT_PROBE_BYTES);
-    if (soc == 0x6034u)
-        soc = 0x6031u;
-    if (soc != 0x6030u && soc != 0x6031u && soc != 0x8142u && soc != 0x8152u)
-        return 0u;
-    return soc;
+    return AppleAveAdtSupportedSoc(soc);
+}
+
+static VOID
+AveApplyAdtProfileOverrides(_Inout_ AVE_ENGINE_PROFILE *Prof)
+{
+    const char *dartNodeName = "dart-ave";
+    if (Prof->AdtNodeName &&
+        Prof->AdtNodeName[0] == 'a' && Prof->AdtNodeName[1] == 'v' &&
+        Prof->AdtNodeName[2] == 'e') {
+        if (Prof->AdtNodeName[3] == '0' && Prof->AdtNodeName[4] == '\0')
+            dartNodeName = "dart-ave0";
+        else if (Prof->AdtNodeName[3] == '1' && Prof->AdtNodeName[4] == '\0')
+            dartNodeName = "dart-ave1";
+    }
+
+    uint32_t mapBytes = AppleAdtMapBytesForChip(Prof->SocId);
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = (LONGLONG)AveAuraEl2AdtPa();
+    const uint8_t *adt = (const uint8_t *)MmMapIoSpaceEx(pa, mapBytes, PAGE_READONLY);
+    if (!adt)
+        return;
+
+    APPLE_AVE_ADT_MMIO adtMmio;
+    if (AppleAveAdtQueryEngineMmio(adt, mapBytes, Prof->AdtNodeName, dartNodeName, &adtMmio)) {
+        APPLE_AVE_MMIO_BASES bases;
+        RtlZeroMemory(&bases, sizeof(bases));
+        bases.EngineIndex = Prof->EngineIndex;
+        bases.UsePmgr2Psd = Prof->UsePmgr2Psd ? 1u : 0u;
+        bases.FirstPmgrDomainOff = Prof->PmgrDomains[0];
+        bases.PmgrBase = Prof->PmgrBase;
+        bases.Pmgr0Base = Prof->Pmgr0Base;
+        bases.PmgrSubBase = Prof->PmgrSubBase;
+        bases.Dart0Base = Prof->Dart0Base;
+        bases.Dart1Base = Prof->Dart1Base;
+        bases.MboxBase = Prof->MboxBase;
+        bases.MboxSize = Prof->MboxSize;
+        bases.CoprocBase = Prof->CoprocBase;
+        bases.CoprocSize = Prof->CoprocSize;
+
+        if (AppleAveAdtApplyOverrides(&adtMmio, &bases) != 0u) {
+            Prof->PmgrBase = bases.PmgrBase;
+            Prof->Pmgr0Base = bases.Pmgr0Base;
+            Prof->PmgrSubBase = bases.PmgrSubBase;
+            Prof->Dart0Base = bases.Dart0Base;
+            Prof->Dart1Base = bases.Dart1Base;
+            Prof->MboxBase = bases.MboxBase;
+            Prof->CoprocBase = bases.CoprocBase;
+        }
+    }
+
+    MmUnmapIoSpace((PVOID)adt, mapBytes);
 }
 
 static BOOLEAN
@@ -4497,10 +4550,14 @@ AveInitHardware(_Inout_ AVE_DEVICE_STATE *Dev)
     pa.QuadPart = (LONGLONG)p->PmgrBase;
     Dev->Pmgr = (PUCHAR)MmMapIoSpaceEx(pa, p->PmgrSize, PAGE_READWRITE | PAGE_NOCACHE);
     if (p->UsePmgr2Psd) {
-        pa.QuadPart = (LONGLONG)0x300700000ULL;
-        Dev->Pmgr0 = (PUCHAR)MmMapIoSpaceEx(pa, 0x4000u, PAGE_READWRITE | PAGE_NOCACHE);
-        pa.QuadPart = (LONGLONG)0x300708000ULL;
-        Dev->PmgrSub = (PUCHAR)MmMapIoSpaceEx(pa, 0x4000u, PAGE_READWRITE | PAGE_NOCACHE);
+        if (p->Pmgr0Base != 0ULL) {
+            pa.QuadPart = (LONGLONG)p->Pmgr0Base;
+            Dev->Pmgr0 = (PUCHAR)MmMapIoSpaceEx(pa, 0x4000u, PAGE_READWRITE | PAGE_NOCACHE);
+        }
+        if (p->PmgrSubBase != 0ULL) {
+            pa.QuadPart = (LONGLONG)p->PmgrSubBase;
+            Dev->PmgrSub = (PUCHAR)MmMapIoSpaceEx(pa, 0x4000u, PAGE_READWRITE | PAGE_NOCACHE);
+        }
     }
     pa.QuadPart = (LONGLONG)p->Dart0Base;
     Dev->Dart0 = (PUCHAR)MmMapIoSpaceEx(pa, p->DartSize, PAGE_READWRITE | PAGE_NOCACHE);
@@ -4773,7 +4830,9 @@ AveEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         RtlZeroMemory(eng, sizeof(*eng));
-        eng->Prof = prof;
+        eng->ActiveProf = *prof;
+        AveApplyAdtProfileOverrides(&eng->ActiveProf);
+        eng->Prof = &eng->ActiveProf;
         ExInitializeFastMutex(&eng->HwLock);
         ExInitializeFastMutex(&eng->DartLock);
         g_AveMgr.Engines[g_AveMgr.EngineCount++] = eng;

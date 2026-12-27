@@ -37,6 +37,7 @@
 #include "ApplePmgrCore.h"
 #include "AppleDartCore.h"
 #include "AppleAdtCore.h"
+#include "AppleAvdAdt.h"
 #include "AppleAvdIoctl.h"
 #include "AppleAvdTunable.h"
 #include "avd_fw_v5_t2.h"
@@ -380,6 +381,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AVD_FILE_CTX, AvdGetFileCtx)
 typedef struct _AVD_DEVICE_STATE {
     WDFDEVICE WdfDevice;
     const AVD_SOC_PROFILE *Profile;
+    AVD_SOC_PROFILE ActiveProfile;
     FAST_MUTEX HwLock;
     FAST_MUTEX DartLock;
     EX_RUNDOWN_REF HwRundown;
@@ -473,6 +475,7 @@ static void
 AvdResetHwFields(_Inout_ AVD_DEVICE_STATE *Dev)
 {
     Dev->Profile = NULL;
+    RtlZeroMemory(&Dev->ActiveProfile, sizeof(Dev->ActiveProfile));
     Dev->HardwarePrepared = FALSE;
     Dev->Pmgr = NULL;
     Dev->Dart = NULL;
@@ -604,17 +607,61 @@ AvdSelectProfileFromAdt(_Inout_ AVD_DEVICE_STATE *Dev)
     uint32_t chipId = AppleAdtDetectChipId(adt, APPLE_ADT_PROBE_BYTES);
     MmUnmapIoSpace((PVOID)adt, APPLE_ADT_PROBE_BYTES);
 
-    if (chipId == 0x6030u)
-        return &g_AvdProfileT6030;
-    if (chipId == 0x6031u || chipId == 0x6034u)
-        return &g_AvdProfileT6031;
-    if (chipId == 0x8142u)
-        return &g_AvdProfileT8142;
-    if (chipId == 0x8152u) {
+    uint32_t supportedSoc = AppleAvdAdtSupportedSoc(chipId);
+    const AVD_SOC_PROFILE *tmpl = NULL;
+    if (supportedSoc == 0x6030u)
+        tmpl = &g_AvdProfileT6030;
+    else if (supportedSoc == 0x6031u)
+        tmpl = &g_AvdProfileT6031;
+    else if (supportedSoc == 0x8142u)
+        tmpl = &g_AvdProfileT8142;
+    else if (supportedSoc == 0x8152u) {
         Dev->TlbiHvcCall = AVD_J804_TLBI_CALL;
-        return &g_AvdProfileT8152Template;
+        tmpl = &g_AvdProfileT8152Template;
     }
-    return NULL;
+    if (!tmpl)
+        return NULL;
+
+    Dev->ActiveProfile = *tmpl;
+
+    uint32_t mapBytes = AppleAdtMapBytesForChip(chipId);
+    const uint8_t *fullAdt = (const uint8_t *)MmMapIoSpaceEx(pa, mapBytes, PAGE_READONLY);
+    if (fullAdt) {
+        APPLE_AVD_ADT_MMIO adtMmio;
+        if (AppleAvdAdtQueryMmio(fullAdt, mapBytes, &adtMmio)) {
+            APPLE_AVD_MMIO_BASES bases;
+            RtlZeroMemory(&bases, sizeof(bases));
+            bases.PmgrBase = Dev->ActiveProfile.PmgrBase;
+            bases.DartBase = Dev->ActiveProfile.DartBase;
+            bases.CodeBase = Dev->ActiveProfile.CodeBase;
+            bases.CodeSize = Dev->ActiveProfile.CodeSize;
+            bases.SramBase = Dev->ActiveProfile.SramBase;
+            bases.SramSize = Dev->ActiveProfile.SramSize;
+            bases.MboxBase = Dev->ActiveProfile.MboxBase;
+            bases.MboxSize = Dev->ActiveProfile.MboxSize;
+            bases.CtrlBase = Dev->ActiveProfile.CtrlBase;
+            bases.CtrlSize = Dev->ActiveProfile.CtrlSize;
+            bases.WrapCtrlBase = Dev->ActiveProfile.WrapCtrlBase;
+            bases.WrapCtrlSize = Dev->ActiveProfile.WrapCtrlSize;
+            bases.PioDmaBase = Dev->ActiveProfile.PioDmaBase;
+            bases.PioDmaSize = Dev->ActiveProfile.PioDmaSize;
+            bases.UsePmgr2Psd = Dev->ActiveProfile.UsePmgr2Psd ? 1u : 0u;
+
+            if (AppleAvdAdtApplyOverrides(&adtMmio, &bases) != 0u) {
+                Dev->ActiveProfile.PmgrBase = bases.PmgrBase;
+                Dev->ActiveProfile.DartBase = bases.DartBase;
+                Dev->ActiveProfile.CodeBase = bases.CodeBase;
+                Dev->ActiveProfile.SramBase = bases.SramBase;
+                Dev->ActiveProfile.MboxBase = bases.MboxBase;
+                Dev->ActiveProfile.CtrlBase = bases.CtrlBase;
+                Dev->ActiveProfile.WrapCtrlBase = bases.WrapCtrlBase;
+                Dev->ActiveProfile.PioDmaBase = bases.PioDmaBase;
+            }
+        }
+        MmUnmapIoSpace((PVOID)fullAdt, mapBytes);
+    }
+
+    return &Dev->ActiveProfile;
 }
 
 /* --------------------------------------------------------- PMGR control */
