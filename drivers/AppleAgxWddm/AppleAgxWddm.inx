@@ -38,7 +38,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderString%
-DriverVer   = 12/27/2026,0.1.990.13
+DriverVer   = 12/27/2026,0.1.990.14
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
