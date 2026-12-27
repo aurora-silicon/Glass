@@ -52,19 +52,41 @@
 #define G14V27_TPC_MAX_BYTES (G14V27_TPC_MAX_CHUNKS * CHUNK_4M)
 #define G14V27_TILEMAP_MAX_CHUNKS 4u  /* up to 8 MiB (4 x 2 MiB) per unit */
 #define G14V27_TILEMAP_MAX_BYTES (G14V27_TILEMAP_MAX_CHUNKS * CHUNK_2M)
-#define G14V27_RSCRATCH_BYTES UINT64_C(0x10000) /* 64 KiB per render unit */
+#define G14V27_RSCRATCH_BYTES UINT64_C(0x20000) /* 128 KiB per render unit (fits up to 8 clusters) */
 #define G14V27_COMPUTE_UNITS 8u
 #define G14V27_CPREEMPT_BYTES UINT64_C(0x10000) /* 64 KiB >= 0x7f80 + 0x20 */
 #define G14V27_ORDER_RING 64u
 
-/* Offsets inside each render unit's 64 KiB scratch buffer. */
-#define RSCRATCH_USER_BUF_OFF UINT64_C(0x0000)  /* 0x80 B (single-cluster) */
-#define RSCRATCH_HEAPMETA_OFF UINT64_C(0x1000)  /* 0x200 B */
-#define RSCRATCH_LAYERMETA_OFF UINT64_C(0x1200) /* 0x100 B */
-#define RSCRATCH_PREEMPT1_OFF UINT64_C(0x2000)  /* 0x540 B */
-#define RSCRATCH_PREEMPT2_OFF UINT64_C(0x3000)  /* 0x280 B */
-#define RSCRATCH_PREEMPT3_OFF UINT64_C(0x3800)  /* 0x20 B */
-#define RSCRATCH_AUX_FB_OFF UINT64_C(0x4000)    /* 0x8000 B (32 KiB) */
+/* Offsets inside each render unit's 128 KiB scratch buffer.
+ * Multi-cluster G13X/G14X (T6000/T6001/T6002/T6020/T6021/T6022) scales
+ * user_buffer to 0x10080 B and render preemption buffers by
+ * num_clusters_adj = num_clusters + 1 (up to 9 on 8-cluster Ultra):
+ * preempt1 = 9 * 0x540 (0x2f40 B), preempt2 = 9 * 0x280 (0x1680 B),
+ * preempt3 = 9 * 0x20 (0x120 B). */
+#define RSCRATCH_USER_BUF_OFF UINT64_C(0x00000)  /* >= 0x10080 B (multi-cluster) */
+#define RSCRATCH_HEAPMETA_OFF UINT64_C(0x11000)  /* 0x200 B */
+#define RSCRATCH_LAYERMETA_OFF UINT64_C(0x11200) /* 0x100 B */
+#define RSCRATCH_PREEMPT1_OFF UINT64_C(0x12000)  /* >= 9 * 0x540 (0x2f40 B) */
+#define RSCRATCH_PREEMPT2_OFF UINT64_C(0x15000)  /* >= 9 * 0x280 (0x1680 B) */
+#define RSCRATCH_PREEMPT3_OFF UINT64_C(0x17000)  /* >= 9 * 0x20  (0x120 B) */
+#define RSCRATCH_AUX_FB_OFF UINT64_C(0x18000)    /* 0x8000 B (32 KiB; ends at 0x20000) */
+
+_Static_assert(RSCRATCH_USER_BUF_OFF + UINT64_C(0x10080) <= RSCRATCH_HEAPMETA_OFF,
+               "multi-cluster user_buffer must not overlap heapmeta");
+_Static_assert(RSCRATCH_HEAPMETA_OFF + UINT64_C(0x200) <= RSCRATCH_LAYERMETA_OFF,
+               "heapmeta must not overlap layermeta");
+_Static_assert(RSCRATCH_LAYERMETA_OFF + UINT64_C(0x100) <= RSCRATCH_PREEMPT1_OFF,
+               "layermeta must not overlap preempt1");
+_Static_assert(RSCRATCH_PREEMPT1_OFF + 9u * UINT64_C(0x540) <= RSCRATCH_PREEMPT2_OFF,
+               "8-cluster preempt1 must not overlap preempt2");
+_Static_assert(RSCRATCH_PREEMPT2_OFF + 9u * UINT64_C(0x280) <= RSCRATCH_PREEMPT3_OFF,
+               "8-cluster preempt2 must not overlap preempt3");
+_Static_assert(RSCRATCH_PREEMPT3_OFF + 9u * UINT64_C(0x20) <= RSCRATCH_AUX_FB_OFF,
+               "8-cluster preempt3 must not overlap aux_fb");
+_Static_assert(RSCRATCH_AUX_FB_OFF + UINT64_C(0x8000) <= G14V27_RSCRATCH_BYTES,
+               "aux_fb must fit within G14V27_RSCRATCH_BYTES");
+_Static_assert(G14V27_RSCRATCH_BYTES <= UINT64_C(0x20000),
+               "G14V27_RSCRATCH_BYTES must fit inside VA_RSCRATCH stride");
 
 /* Client-VM VA placements strictly inside [G14V27_DRIVER_START, G14V27_DRIVER_END). */
 #define VA_PB_HEAP(i) (G14V27_DRIVER_START + (uint64_t)(i) * CHUNK_4M)
@@ -797,15 +819,10 @@ static int validate_render_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_ma
         }
         return AGXW_G17_JOB_ERR_TRANSLATE;
     }
-    {
-        const struct agxw_g14v27_boot_state *bs_tile =
-            (j != NULL && j->boot != NULL)
-                ? (const struct agxw_g14v27_boot_state *)j->boot->g14
-                : NULL;
-        uint32_t clusters = (bs_tile != NULL && bs_tile->num_clusters > 0u)
-                                ? bs_tile->num_clusters : 1u;
-        st = g14v27_compute_tiling(&cmd, clusters, &tile);
-    }
+    /* encode_g13_vertex forces single-cluster vertex tiling (tile_ctl |= 1u,
+     * StartVertex.unk_178 = 1u), so TPC sizing uses 1 cluster rather than
+     * multiplying by hardware bs->num_clusters (Linux queue/render.rs). */
+    st = g14v27_compute_tiling(&cmd, 1u, &tile);
     if (st != 0)
     {
         if (refusal != NULL)
@@ -2214,7 +2231,7 @@ int agxw_g14_v27_2_job_submit(struct agxw_g17_job *job, const void *command, siz
         if (!gs->has_cached_render)
             return AGXW_G17_JOB_ERR_STATE;
         cmd = gs->cached_render;
-        if (g14v27_compute_tiling(&cmd, bs->num_clusters > 0u ? bs->num_clusters : 1u, &tile) != 0)
+        if (g14v27_compute_tiling(&cmd, 1u, &tile) != 0)
             return AGXW_G17_JOB_ERR_TRANSLATE;
     }
 

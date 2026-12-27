@@ -874,7 +874,7 @@ static NTSTATUS AgxwMemoryCopyCompleteFallbackToBufferLocked(
             }
         }
 
-        KeFlushIoBuffers(backing->Mdl, TRUE, TRUE);
+        AgxwFlushShadowBackingForCpu(backing, TRUE);
         KeMemoryBarrier();
         RtlCopyMemory(
             (PUCHAR)Destination + copied,

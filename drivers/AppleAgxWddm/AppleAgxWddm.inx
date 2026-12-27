@@ -3487,7 +3487,11 @@ Provider    = %ProviderString%
 ; batch-clean L3 direct-WB leaves via EL1 DC CVAC on WB/explicit v6 submit
 ; read_ranges overflow for non-coherent GPUs while skipping in O(1) on hardware
 ; IO-coherent GPUs.
-DriverVer   = 12/26/2026,0.1.989.0
+; 0.1.990.0: expand g14_v27_2 per-render-unit scratch to 128 KiB for multi-cluster
+;            G13X/G14X (T6000/T6001/T6002/T6020/T6021/T6022) user_buffer/preempt
+;            buffers, match single-cluster vertex TPC sizing, and use explicit EL1
+;            PoC cache maintenance in AgxwDisplayCompatibilityCopyOutLocked.
+DriverVer   = 12/26/2026,0.1.990.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
