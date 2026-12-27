@@ -4531,7 +4531,7 @@ static BOOLEAN AgxwG17rWaitIdleLocked(AGXW_G17R_STATE *St, ULONG Slot, ULONG Ms)
          * here, as the poll would, rather than retire or publish anything
          * after dxgkrnl's ResetFromTimeout. */
         if (AgxwG17rTakeTimeoutLocked(St) || InterlockedCompareExchange(&St->Lost, 0, 0) != 0 ||
-            (St->SharedJob == NULL && vm->Job == NULL) ||
+            (St->SharedJob == NULL && vm->Job == NULL && St->PendingCount == 0u) ||
             AgxwG17rServiceActiveLocked(St, FALSE) < 0)
             return FALSE;
         if (!vm->Assigned ||
@@ -8639,7 +8639,7 @@ static NTSTATUS AgxwG17rHandOffToVmLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm,
 }
 
 static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t VmId,
-                                PAGXW_CONTEXT Context,
+                                ULONG ContextId,
                                 const struct ntasi_kmd_uapi_cmd_header *Header,
                                 const uint8_t *Payload, uint32_t Bytes,
                                 const struct agxw_g17_render_resource_plan *RenderResourcePlan,
@@ -8648,7 +8648,7 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
     AGXW_G17_POOL_COUNTERS pool;
     struct agxw_g17_job_vm jvm;
     struct agxw_g17_job *job;
-    ULONG where = AGXW_G17R_WHERE(VmId, Vm->Context, Context->ContextId);
+    ULONG where = AGXW_G17R_WHERE(VmId, Vm->Context, ContextId);
     LARGE_INTEGER frequency, start;
     uint64_t elapsedUs;
     NTSTATUS status;
@@ -8770,7 +8770,7 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
                            (elapsedUs & 0xffffffffu));
         /* 0.19.18.0 C7: a first command the check refused is evidence too. */
         AgxwG17rNoteRefusal(St, Vm, VmId, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REFUSAL_SITE_OPEN, Header,
-                            Payload, Bytes, Fence, Context->ContextId);
+                            Payload, Bytes, Fence, ContextId);
         AgxwG17rRecordPool(St, where, &pool);
         if (job->published || job->faulted || St->Boot->faulted)
         {
@@ -10104,9 +10104,12 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         return STATUS_INVALID_PARAMETER;
     }
 
-    /* Without the shader helper page it is queued, and the drain holds it. */
+    /* Without the shader helper page it is queued, and the drain holds it. That
+     * includes the first command after a cold restart: the drain opens the job
+     * with it, because a job whose first command never ran serves no other VM
+     * (agxw_g17_job_handoff_ready). Only the first open allocates the queue. */
     helperMissing = !AgxwG17rHelperPageReadyLocked(st, vm, VmId, SubmissionFenceId) &&
-                    st->SharedJob != NULL && st->HelperHoldMs != 0u;
+                    st->PendingQueue != NULL && st->HelperHoldMs != 0u;
     busyQueue = (st->SharedContext != 0u)
                     ? (st->InflightSlot != 0u || st->PendingCount != 0u || helperMissing)
                     : (vm->Inflight || vm->PendingCount != 0u);
@@ -10117,7 +10120,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         if (!busyQueue && st->SharedJob == NULL)
         {
             const AGXW_G17R_PARSED_CMD *c0 = &st->ParsedCmds[0];
-            status = AgxwG17rOpenJob(st, vm, VmId, Context, &c0->Header, c0->Payload,
+            status = AgxwG17rOpenJob(st, vm, VmId, Context->ContextId, &c0->Header, c0->Payload,
                                      c0->Header.size,
                                      c0->Compute ? NULL : &c0->RenderResourcePlan,
                                      SubmissionFenceId);
@@ -10131,7 +10134,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         if (vm->Job == NULL)
         {
             const AGXW_G17R_PARSED_CMD *c0 = &st->ParsedCmds[0];
-            status = AgxwG17rOpenJob(st, vm, VmId, Context, &c0->Header, c0->Payload,
+            status = AgxwG17rOpenJob(st, vm, VmId, Context->ContextId, &c0->Header, c0->Payload,
                                      c0->Header.size,
                                      c0->Compute ? NULL : &c0->RenderResourcePlan,
                                      SubmissionFenceId);
@@ -10471,6 +10474,8 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                 const AGXW_G17R_PARSED_CMD *pc = &st->ParsedCmds[i];
                 if (i == 0u && first && !pc->Compute)
                     continue;
+                if (checkJob == NULL)
+                    continue; /* queued before there is a job: the open and the publication check it */
                 if (pc->Compute)
                 {
                     int result = agxw_g17_job_check_compute_vm(checkJob, vm->Mapper, pc->Payload,
@@ -11836,9 +11841,11 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
         AGXW_PRIMARY_WRITE_SET *primaryWrites = p->PrimaryWrites;
         AGXW_PRIMARY_WRITE_SET *prepPrimary = p->PrepPrimaryWrites;
         const BOOLEAN pFinal = p->FinalInSubmit;
+        const BOOLEAN pCompute = p->Header.cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE;
         struct agxw_vm_g17_fence *f;
         struct agxw_g17_job *deferJob = NULL;
         BOOLEAN lost = FALSE;
+        BOOLEAN replayFirst = FALSE;
         NTSTATUS status;
         const AGXW_G17R_HELPER_HOLD hold = AgxwG17rHelperHoldLocked(St);
 
@@ -11872,7 +11879,24 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
         else
         {
             status = STATUS_SUCCESS;
-            if (St->SharedJobOwner != nextSlot || St->ActiveSlot != nextSlot)
+            if (St->SharedJob == NULL)
+            {
+                /* It was queued before there was a job, so it opens the job, as
+                 * the submit would have: generation 1 replays the command. What
+                 * can refuse it afterwards is asked first, its VM and the pages
+                 * it writes: a job left without generation 1 serves nobody. */
+                status = nextVm->JobBroken || nextVm->Stale || nextVm->Redirected
+                             ? STATUS_INVALID_DEVICE_STATE
+                             : AgxwPrimaryWritesValidateLocked(
+                                   St->Adapter, prepPrimary != NULL ? prepPrimary : primaryWrites, TRUE);
+                if (NT_SUCCESS(status))
+                    status = AgxwG17rOpenJob(St, nextVm, nextSlot, p->ContextId, &p->Header, p->Payload,
+                                             p->Bytes, pCompute ? NULL : &p->RenderResourcePlan,
+                                             p->Fence);
+                replayFirst = NT_SUCCESS(status) && !pCompute;
+                lost = InterlockedCompareExchange(&St->Lost, 0, 0) != 0;
+            }
+            else if (St->SharedJobOwner != nextSlot || St->ActiveSlot != nextSlot)
                 status = AgxwG17rHandOffToVmLocked(St, nextVm, nextSlot, AGXW_G17_DDI_SERVICE,
                                                    p->ContextId, &lost);
             if (NT_SUCCESS(status) && prepPrimary != NULL)
@@ -11883,11 +11907,10 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
              * render-unit scrubs for queued commands 1..N-1 in parallel. */
             if (NT_SUCCESS(status))
                 status = AgxwG17rPublish(
-                    St, nextVm, nextSlot, nextSlot, &p->Header, p->Payload, p->Bytes,
-                    p->Header.cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE ? &p->ComputeResourcePlan
-                                                                     : NULL,
-                    p->Header.cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE ? NULL
-                                                                     : &p->RenderResourcePlan,
+                    St, nextVm, nextSlot, nextSlot, &p->Header,
+                    replayFirst ? NULL : p->Payload, replayFirst ? 0u : p->Bytes,
+                    pCompute ? &p->ComputeResourcePlan : NULL,
+                    pCompute ? NULL : &p->RenderResourcePlan,
                     p->Fence, p->ContextId, p->ContextGen, p->UscExecBase, primaryWrites,
                     AgxwPrimaryWritesIsPublished(primaryWrites), pFinal, &lost);
         }
@@ -11961,8 +11984,12 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
             AgxwPrimaryWritesCancelLocked(St->Adapter, &primaryWrites);
         if (f != NULL)
             f->state = AGXW_VM_G17_FENCE_FAULTED;
-        AgxwG17rLose(St, St->SharedJob, (LONG)status);
-        AgxwG17rDropOutstanding(St);
+        /* An open that lost the adapter did both itself. */
+        if (InterlockedCompareExchange(&St->Lost, 0, 0) == 0)
+        {
+            AgxwG17rLose(St, St->SharedJob, (LONG)status);
+            AgxwG17rDropOutstanding(St);
+        }
         return lost ? AGXW_G17_JOB_ERR_FIRMWARE : AGXW_G17_JOB_ERR_STATE;
     }
     if (published || waited || St->HelperHoldSlot != 0u)

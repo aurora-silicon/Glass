@@ -40,15 +40,28 @@ command and breaks only that program's device, with the containment that already
   GPU off: a table change that uncovers a hole in the driver's own mappings, and an update that had
   to be dropped. While the head is held nothing of the process is with the firmware, so the first
   leaves it to the check before the next publication and the second breaks that program's device.
+- **H12. The first command after a cold restart runs without the page.** Hibernation is when the page
+  is most likely to be missing, and the GPU session that comes back has no job yet. The submit would
+  open one and run the command at once. Such a command is queued and held like any other, and the
+  drain opens the job with it once the page is back. The job is not opened earlier: one whose first
+  command never ran cannot go to another program, so a refusal would stop the GPU for everybody. For
+  the same reason the drain first asks what could still refuse the command after the open: its device
+  and the pages it draws into, which may have moved while it waited. If the page stays away, no job is
+  opened and the next program's command opens its own. A refused open breaks only its program. An open
+  that loses the GPU is counted once and its fence is reported as failed.
+- **H13. A program ends while its first command is held.** The wait for its queued work gave up at
+  once when there was no job, and a device that does not drain takes the GPU off. Queued work now
+  counts, with or without a job.
 
 ## The check
 
 `python3 run.py --out DIR` compiles the driver's own functions, copied unchanged, against a small
-queue, page-table and clock model, and runs a case for each of H1 to H11. It then plants an error in
+queue, page-table and clock model, and runs a case for each of H1 to H13. It then plants an error in
 the driver's code for each mode (H8 shares H1's) and requires that mode's own case to catch it.
 
-It proves the driver's decisions, not that the page comes back on real Windows. It does not compile
-`SubmitCommand` itself: that the direct publish asks first (H1) is by reading. On a real machine the
+It proves the driver's decisions, not that the page comes back on real Windows. Of `SubmitCommand` it
+compiles only the statement that decides to hold: that the direct publish and the open ask it first
+(H1, H12) is by reading. The open itself is a stand-in that succeeds, refuses or loses the GPU. On a real machine the
 driver key shows the rest: `AgxwG17HelperHolds` counts holds, `AgxwG17HelperHoldLongestMs` is the
 longest, `AgxwG17HelperHoldExpired` counts those that ended without the page.
 Holds, none expired and no new GPU recovery is the pass.
