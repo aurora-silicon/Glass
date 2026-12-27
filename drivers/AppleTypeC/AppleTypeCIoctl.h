@@ -304,14 +304,20 @@ typedef struct _APPLE_TYPEC_DP_STATE_RESPONSE {
     uint32_t HpdLevel;        /* 1 = HPD asserted, 0 = HPD low */
     uint32_t ConnGen;         /* changes whenever the DP connection came, went or was interrupted */
     uint32_t IsDp2Hdmi;       /* 1 = fixed built-in HDMI behind DP-to-HDMI PCON */
+    /* Extended v3 fields (optional; USB4/Thunderbolt DisplayPort tunneling) */
+    uint32_t IsTunneled;        /* 1 = DP sink is over USB4 tunnel (atc{p}-dpin{TunnelDpIn}) */
+    uint32_t TunnelDpIn;        /* Host DP IN instance index (0..3 -> dpin0..3, pclk = 1..4) */
+    uint32_t TunnelMaxRateMbps; /* Negotiated USB4 DP tunnel max link rate in Mbps */
+    uint32_t TunnelMaxLanes;    /* Negotiated USB4 DP tunnel max lanes (1, 2, 4) */
 } APPLE_TYPEC_DP_STATE_RESPONSE;
 
 #define APPLE_TYPEC_DP_STATE_RESPONSE_V1_SIZE 48u
+#define APPLE_TYPEC_DP_STATE_RESPONSE_V2_SIZE 64u
 
 typedef struct _APPLE_TYPEC_DP_RATE_REQUEST {
     uint32_t PortIndex;
-    uint32_t LinkRateMbps;    /* 0=stop, 1620, 2700, 5400, 8100 */
-    uint32_t BringXbarUp;     /* 1=also manage T8142 dpxbar link down/up */
+    uint32_t LinkRateMbps;    /* 0=stop, 1620, 2700, 5400, 8100, 10000, 20000 */
+    uint32_t BringXbarUp;     /* 1=also manage dpxbar link down/up */
 } APPLE_TYPEC_DP_RATE_REQUEST;
 
 typedef struct _APPLE_TYPEC_DP_DRIVE_REQUEST {
@@ -323,10 +329,20 @@ typedef struct _APPLE_TYPEC_DP_DRIVE_REQUEST {
 
 typedef struct _APPLE_TYPEC_DP_XBAR_REQUEST {
     uint32_t PortIndex;
-    uint32_t Up;              /* 1=link up, 0=link down */
+    uint32_t Up;              /* 0=link down, 1=route+link up, 2=route-only (no clocks) */
 } APPLE_TYPEC_DP_XBAR_REQUEST;
+
+typedef struct _APPLE_TYPEC_DP_TUNNEL_NOTIFY_REQUEST {
+    uint32_t PortIndex;
+    uint32_t Connected;       /* 1=USB4 DP tunnel active, 0=torn down */
+    uint32_t DpInIndex;       /* 0..3 -> atc{p}-dpin{DpInIndex} */
+    uint32_t MaxLinkRateMbps; /* 1620, 2700, 5400, 8100, 10000, 20000 */
+    uint32_t MaxLanes;        /* 1, 2, 4 */
+    uint32_t HpdLevel;        /* 1=HPD high, 0=HPD low */
+} APPLE_TYPEC_DP_TUNNEL_NOTIFY_REQUEST;
 
 #define IOCTL_APPLE_TYPEC_DP_GET_STATE     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x810, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_APPLE_TYPEC_DP_SET_RATE     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x811, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_APPLE_TYPEC_DP_SET_DRIVE     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x812, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_APPLE_TYPEC_DP_XBAR_LINK     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x813, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_TYPEC_DP_TUNNEL_NOTIFY CTL_CODE(FILE_DEVICE_UNKNOWN, 0x814, METHOD_BUFFERED, FILE_ANY_ACCESS)

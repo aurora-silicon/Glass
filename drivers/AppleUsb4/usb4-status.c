@@ -101,9 +101,11 @@ static void PrintStatus(HANDLE h)
 {
     APPLE_USB4_STATUS_RESPONSE resp;
     APPLE_USB4_NET_STATUS_RESPONSE netResp;
-    DWORD ret = 0, netRet = 0;
+    APPLE_USB4_DP_STATUS_RESPONSE dpResp;
+    DWORD ret = 0, netRet = 0, dpRet = 0;
     mem_zero(&resp, sizeof(resp));
     mem_zero(&netResp, sizeof(netResp));
+    mem_zero(&dpResp, sizeof(dpResp));
     if (!DeviceIoControl(h, IOCTL_APPLE_USB4_GET_STATUS, NULL, 0,
                          &resp, sizeof(resp), &ret, NULL)) {
         print_fmt("GET_STATUS failed: err=%lu\n", GetLastError());
@@ -111,6 +113,8 @@ static void PrintStatus(HANDLE h)
     }
     int haveNet = DeviceIoControl(h, IOCTL_APPLE_USB4_GET_NET_STATUS, NULL, 0,
                                   &netResp, sizeof(netResp), &netRet, NULL) ? 1 : 0;
+    int haveDp = DeviceIoControl(h, IOCTL_APPLE_USB4_GET_DP_STATUS, NULL, 0,
+                                 &dpResp, sizeof(dpResp), &dpRet, NULL) ? 1 : 0;
 
     print_fmt("AppleUsb4 v%u chip=0x%x board=0x%x guest_mask=0x%x proxy_usb4=0x%x handoff=%u(%u secs) polls=%u\n",
               resp.Version, resp.ChipId, resp.BoardId, resp.GuestPortMask,
@@ -150,6 +154,18 @@ static void PrintStatus(HANDLE h)
         print_fmt("    Tunn : usb3=%u pipe_usb4=%u pcie=%u pcie_link=%u ecam=(%08x/%08x) tx=%u rx=%u irqs=%u\n",
                   p->Usb3TunnelActive, p->PipeRoutedUsb4, p->PcieTunnelActive, p->PcieLinkUp,
                   p->PcieRootId, p->PcieDownstreamId, p->TxPackets, p->RxPackets, p->IrqCount);
+        if (haveDp && dpResp.Ports[i].Present) {
+            const APPLE_USB4_PORT_DP_STATUS *dp = &dpResp.Ports[i];
+            print_fmt("    DP   : active=%u dpin=%u(adp=%u/%u) peerOut=%u/%u depth=%u route=0x%llx max=%uMbpsx%u bw=%u(%u/%u*%uM reqs=%u)\n",
+                      dp->TunnelActive, dp->DpInIndex, (unsigned)dp->HostDpInPort, dp->HostDpInCount,
+                      (unsigned)dp->PeerDpOutPort, dp->PeerDpOutCount, (unsigned)dp->PeerDepth,
+                      (unsigned long long)dp->PeerRoute, dp->MaxLinkRateMbps, dp->MaxLanes,
+                      (unsigned)dp->BwAllocMode, dp->BwAllocatedUnits, dp->BwEstimatedUnits,
+                      dp->BwGranularityMbps, dp->BwRequestsHandled);
+            print_fmt("           caps=(h=0x%08x p=0x%08x c=0x%08x) dpin=(sts=0x%x ctrl=0x%x ack=0x%x) fail=%u err=0x%08x\n",
+                      dp->HostLocalCap, dp->PeerLocalCap, dp->CommonCap,
+                      dp->DpinStatus, dp->DpinCtrl, dp->DpinAck, dp->FailStage, dp->LastError);
+        }
         print_fmt("    IOMMU: req=%s active=%s on=%u levels=%u bypass_fb=%u mapped=%lluMiB faults=%u\n",
                   IommuModeName(p->IommuRequestedMode),
                   p->IommuActive ? IommuModeName(p->IommuActiveMode) : "IDLE",

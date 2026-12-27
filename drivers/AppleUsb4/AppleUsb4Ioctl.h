@@ -35,6 +35,10 @@
     CTL_CODE(FILE_DEVICE_APPLE_USB4, 0x808, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_APPLE_USB4_APCIEC_DIAG \
     CTL_CODE(FILE_DEVICE_APPLE_USB4, 0x809, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_USB4_DP_SET_ACTIVE \
+    CTL_CODE(FILE_DEVICE_APPLE_USB4, 0x80A, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_USB4_GET_DP_STATUS \
+    CTL_CODE(FILE_DEVICE_APPLE_USB4, 0x80B, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #define APPLE_USB4_TBIP_OFF             0u
 #define APPLE_USB4_TBIP_DISCOVERING     1u
@@ -283,6 +287,45 @@ typedef struct _APPLE_USB4_APCIEC_DIAG {
         uint16_t LinkSpeedGbps;
     } D2[3];
 } APPLE_USB4_APCIEC_DIAG, *PAPPLE_USB4_APCIEC_DIAG;
+
+typedef struct _APPLE_USB4_DP_ACTIVE_REQUEST {
+    uint32_t PortIndex;
+    uint32_t DpInIndex; /* 0..3 -> atc{p}-dpin{DpInIndex} */
+    uint32_t Active;    /* 1=activate (clear DPTX_INACTIVE), 0=deactivate (set DPTX_INACTIVE) */
+} APPLE_USB4_DP_ACTIVE_REQUEST, *PAPPLE_USB4_DP_ACTIVE_REQUEST;
+
+typedef struct _APPLE_USB4_PORT_DP_STATUS {
+    uint32_t Present;
+    uint32_t TunnelActive;
+    uint32_t DpInIndex;
+    uint8_t  HostDpInPort;
+    uint8_t  PeerDpOutPort;
+    uint8_t  PeerDepth;
+    uint8_t  BwAllocMode;
+    uint64_t PeerRoute;
+    uint32_t HostDpInCount;
+    uint32_t PeerDpOutCount;
+    uint32_t MaxLinkRateMbps;
+    uint32_t MaxLanes;
+    uint32_t HostLocalCap;
+    uint32_t PeerLocalCap;
+    uint32_t CommonCap;
+    uint32_t DpinStatus;
+    uint32_t DpinCtrl;
+    uint32_t DpinAck;
+    uint32_t BwGranularityMbps;
+    uint32_t BwEstimatedUnits;
+    uint32_t BwAllocatedUnits;
+    uint32_t BwRequestsHandled;
+    uint32_t FailStage;
+    uint32_t LastError;
+} APPLE_USB4_PORT_DP_STATUS, *PAPPLE_USB4_PORT_DP_STATUS;
+
+typedef struct _APPLE_USB4_DP_STATUS_RESPONSE {
+    uint32_t Version;
+    uint32_t Reserved;
+    APPLE_USB4_PORT_DP_STATUS Ports[APPLE_USB4_MAX_PORTS];
+} APPLE_USB4_DP_STATUS_RESPONSE, *PAPPLE_USB4_DP_STATUS_RESPONSE;
 
 #pragma pack(pop)
 

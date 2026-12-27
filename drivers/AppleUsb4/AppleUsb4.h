@@ -10,6 +10,7 @@
 #include "AppleUsb4RouterCore.h"
 #include "AppleUsb4TunnelCore.h"
 #include "AppleUsb4PcieCore.h"
+#include "AppleUsb4DpCore.h"
 
 #define APPLE_USB4_TAG '4BsU'
 
@@ -90,12 +91,15 @@ typedef struct _APPLE_USB4_PORT_STATE {
     volatile uint8_t *DartAcio;        ULONG DartAcioLen;
     volatile uint8_t *ApciecRc;        ULONG ApciecRcLen;
     volatile uint8_t *ApciecPort0;     ULONG ApciecPort0Len;
+    volatile LONG     ApciecIrqActive;
     volatile uint8_t *ApciecFabric;    ULONG ApciecFabricLen;
     volatile uint8_t *ApciecDebug;     ULONG ApciecDebugLen;  /* T6031 only */
     volatile uint8_t *ApciecLtssm;     ULONG ApciecLtssmLen;
     volatile uint8_t *ApciecIntr2Axi;  ULONG ApciecIntr2AxiLen; /* T6031 only */
     volatile uint8_t *DartApciec;      ULONG DartApciecLen;
     volatile uint8_t *ApciecEcam;      ULONG ApciecEcamLen;
+    volatile uint8_t *DpInRegs[NTASI_APPLE_DPIN_MAX_INSTANCES];
+    ULONG             DpInRegsLen[NTASI_APPLE_DPIN_MAX_INSTANCES];
 
     /* DART & NHI ring 0 + ring 1 DMA */
     APPLE_USB4_DART_TABLES Dart;
@@ -166,6 +170,8 @@ typedef struct _APPLE_USB4_PORT_STATE {
     uint8_t         HostUsb3Port;
     uint8_t         HostPciePort;
     uint8_t         HostNhiPort;
+    uint8_t         HostDpInCount;
+    uint8_t         HostDpInPorts[NTASI_APPLE_DPIN_MAX_INSTANCES];
     uint32_t        HostUuid[4];
     uint16_t        HostVseAppleCap;
     uint16_t        HostLaneCap;
@@ -187,6 +193,8 @@ typedef struct _APPLE_USB4_PORT_STATE {
     uint8_t         PeerUpLanePort;
     uint8_t         PeerUsb3UpPort;
     uint8_t         PeerPcieUpPort;
+    uint8_t         PeerDpOutCount;
+    uint8_t         PeerDpOutPorts[4];
     uint32_t        PeerUuid[4];
 
     uint32_t        Usb3TunnelActive;
@@ -213,9 +221,43 @@ typedef struct _APPLE_USB4_PORT_STATE {
         uint8_t  Usb3Up;
         uint8_t  PcieTunnelActive;
         uint8_t  Usb3TunnelActive;
+        uint8_t  DpOutCount;
+        uint8_t  DpOutPorts[2];
         uint8_t  LinkWidth;
         uint16_t LinkSpeedGbps;
     } D2[3];
+
+    /* USB4 DisplayPort Tunnel state (slot 0: Lane HopIDs 10/11/12) */
+    struct {
+        BOOLEAN  Active;
+        BOOLEAN  NotifiedTypeC;
+        BOOLEAN  BwAllocMode;
+        BOOLEAN  BwHeldAck;
+        uint32_t DpInIndex;
+        uint8_t  HostDpInPort;
+        uint16_t HostDpCap;
+        uint8_t  PeerDpOutPort;
+        uint16_t PeerDpCap;
+        uint8_t  PeerDepth;
+        uint64_t PeerRoute;
+        uint8_t  D1DownLane;
+        uint8_t  D2UpLane;
+        uint32_t MaxLinkRateMbps;
+        uint32_t MaxLanes;
+        uint32_t HostLocalCap;
+        uint32_t PeerLocalCap;
+        uint32_t CommonCap;
+        uint32_t BwGranularityMbps;
+        uint32_t BwEstimatedUnits;
+        uint32_t BwAllocatedUnits;
+        uint32_t BwRequestsHandled;
+        uint32_t FailStage;
+        uint32_t LastError;
+        uint32_t RetryCooldownTicks;
+        uint32_t HpdDropStreak;
+        struct ntasi_usb4_dp_hop_plan Plan;
+        uint32_t AllocatedNfcCredits[NTASI_USB4_DP_MAX_HOPS];
+    } DpTunnel;
 
     /* Thunderbolt PCIe IOMMU (dart-apciec) & eGPU Resizable BAR state */
     APPLE_USB4_DART_DOMAIN       DartApciecStrictDomain;
