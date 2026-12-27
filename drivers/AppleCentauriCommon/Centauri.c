@@ -179,11 +179,12 @@ NTSTATUS CenPrepareWindow(CEN_DEVICE *C, WDFDEVICE Device, PHYSICAL_ADDRESS Star
     PCI_COMMON_CONFIG pci;
     WDF_OBJECT_ATTRIBUTES attributes;
     ULONG count;
+    SIZE_T wanted = C->WindowWanted;
     NTSTATUS status;
     PAGED_CODE();
     if (Function != CEN_ALPHA && Function != CEN_BETA) return STATUS_INVALID_PARAMETER;
     if (C->Lease || C->Bar) return STATUS_DEVICE_BUSY;
-    RtlZeroMemory(C, sizeof(*C)); C->Device = Device; C->Function = Function;
+    RtlZeroMemory(C, sizeof(*C)); C->Device = Device; C->Function = Function; C->WindowWanted = wanted;
     RtlZeroMemory(&bus, sizeof(bus)); RtlZeroMemory(&pci, sizeof(pci));
     C->Step = 2;
     status = WdfFdoQueryForInterface(Device, &CenBusInterfaceGuid,
@@ -240,11 +241,15 @@ NTSTATUS CenPrepareWindow(CEN_DEVICE *C, WDFDEVICE Device, PHYSICAL_ADDRESS Star
         Function == CEN_BETA ? 0x100000 : 0x10000, 0x4000, &C->Context);
     if (!NT_SUCCESS(status)) goto fail;
     if (Function == CEN_BETA) C->Window = C->Context;
-    else { C->Step = 12; status = C->Platform.Allocate(C->Lease, 0x1000000, 0x4000, &C->Window); }
+    else {
+        C->Step = 12; status = STATUS_INSUFFICIENT_RESOURCES;
+        if (wanted > CEN_ALPHA_WINDOW) status = C->Platform.Allocate(C->Lease, wanted, 0x4000, &C->Window);
+        if (!NT_SUCCESS(status)) status = C->Platform.Allocate(C->Lease, CEN_ALPHA_WINDOW, 0x4000, &C->Window);
+    }
     if (!NT_SUCCESS(status)) goto fail;
     C->Step = 13;
     if (!CenDmaValid(&C->Context, 0x10000) || !CenDmaValid(&C->Window,
-        Function == CEN_ALPHA ? 0x1000000 : 0x100000)) {
+        Function == CEN_ALPHA ? CEN_ALPHA_WINDOW : 0x100000)) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR; goto fail;
     }
     C->Step = 14;

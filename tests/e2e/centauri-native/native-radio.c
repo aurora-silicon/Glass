@@ -2,7 +2,7 @@
 /* Production CentauriWifiRadio.c, compiled unmodified by inclusion (as in
  * tests/e2e/centauri-scan/radio-runtime.c) so that system time can be
  * redirected. Around it: a scripted model of the N1 firmware as seen through
- * the 16 MiB DMA window and the ring index arrays. The model only reads what
+ * the 16 or 32 MiB DMA window and the ring index arrays. The model only reads what
  * the host wrote into the window (commands, descriptors, posted buffers) and
  * writes what firmware would write (control replies/events, RX completions,
  * TX completions, consumer indices). Ring geometry constants below are the
@@ -28,12 +28,17 @@ static const USHORT FwControlSlots[5] = {0, 64, 192, 96, 192};
 #define FW_TR_RX 0x520000u      /* TR12 RX buffer posts, 16-byte descriptors */
 #define FW_TR_EAPOL 0x500000u   /* TR24, 32-byte descriptors, 128 slots */
 #define FW_TR_DATA 0x540000u    /* TR25, 32-byte descriptors, 256 slots */
-#define FW_RX_SLOTS 512u
+#define FW_CR_OTHER 0x260000u   /* CR210 (ring 18), the second interface's receive completions */
+#define FW_CR_EVENTS(Id) ((Id) == 78 ? 0x280000u : 0x2a0000u) /* CR194 and CR195 */
+#define FW_EVENT_SLOTS 1024u
 #define FW_TX_SLOTS 256u
 #define FW_EAPOL_SLOTS 128u
 
 static WIFI_DEVICE Device;
-static __declspec(align(4096)) UCHAR Window[0x1000000];
+static __declspec(align(4096)) UCHAR Window[0x2000000];
+static SIZE_T WindowLength = 0x1000000, WindowUsed = sizeof(Window);
+static USHORT RxSlots; /* as TR12 was opened */
+static BOOLEAN OtherOpen;
 static USHORT Indices[4][1024];
 static FW_COMMAND Commands[192];
 static ULONG CommandCount;
@@ -249,7 +254,11 @@ NTSTATUS CenMessage(CEN_DEVICE *C, const VOID *M, USHORT L) {
         FW_RING_OPEN *o = &RingOpens[RingOpenCount++];
         o->Kind = m[0]; o->Id = CenGet16(m + 4); o->Length = L;
         o->Offset = (ULONG)(FwGet64(m + 8) - FW_DEVICE_ADDRESS);
+        RtlZeroMemory(o->Bytes, sizeof(o->Bytes));
+        RtlCopyMemory(o->Bytes, m, L > sizeof(o->Bytes) ? sizeof(o->Bytes) : L);
     }
+    if (m[0] == 1 && CenGet16(m + 4) == 12) RxSlots = CenGet16(m + 0x18);
+    if (m[0] == 2 && CenGet16(m + 4) == 18) OtherOpen = TRUE;
     if (m[0] == 1 && CenGet16(m + 4) >= 24) ReplayHex("ring-open", m, L);
     return STATUS_SUCCESS;
 }
@@ -310,16 +319,17 @@ static ULONG BuildFrame(const FW_AP *Ap, UCHAR *F) {
     return n;
 }
 static BOOLEAN DeliverRx(const FW_ITEM *It) {
-    USHORT slot = Indices[1][12], head = Indices[0][207];
+    USHORT ring = It->Interface && OtherOpen ? 210 : 207;
+    USHORT slot = Indices[1][12], head = Indices[0][ring];
     UCHAR *d = Window + FW_TR_RX + slot * 16, *c;
     ULONG offset, total = It->Padding + It->Length;
     USHORT cookie;
-    if (slot >= FW_RX_SLOTS || head >= FW_RX_SLOTS) { ModelError("firmware model: RX indices out of range"); return TRUE; }
+    if (slot >= RxSlots || head >= RxSlots) { ModelError("firmware model: RX indices out of range"); return TRUE; }
     if (slot == Indices[3][12]) { ++RxNoBuffer; return TRUE; } /* no posted buffer: firmware drops */
     cookie = CenGet16(d + 12);
     offset = (ULONG)(FwGet64(d + 4) - FW_DEVICE_ADDRESS);
     if ((CenGet32(d) & 0xff) != 1 || (CenGet32(d) >> 8) < total || !cookie ||
-        offset > sizeof(Window) - 4096) {
+        offset > WindowLength - 4096) {
         ModelError("firmware model: malformed RX buffer post");
         return TRUE;
     }
@@ -329,15 +339,15 @@ static BOOLEAN DeliverRx(const FW_ITEM *It) {
      * +2 is the frame offset (Linux data_rx_frame). Bit 24 with no padding
      * leaves the frame's own bytes there. */
     if (It->Bit24 && It->Padding >= 4) CenPut16(Window + offset + 2, (USHORT)It->Padding);
-    c = Window + FW_CR_RX + head * 32;
+    c = Window + (ring == 210 ? FW_CR_OTHER : FW_CR_RX) + head * 32;
     RtlZeroMemory(c, 32);
     CenPut32(c, 12u << 16);
     CenPut16(c + 4, cookie);
     CenPut16(c + 6, (USHORT)total);
     CenPut32(c + 12, (It->Padding << 12) | ((ULONG)It->Interface << 8) | (It->Bit24 ? 1u << 24 : 0));
     if (It->Bad) CenPut32(c + 8, 1);
-    Indices[1][12] = (USHORT)((slot + 1u) % FW_RX_SLOTS);
-    Indices[0][207] = (USHORT)((head + 1u) % FW_RX_SLOTS);
+    Indices[1][12] = (USHORT)((slot + 1u) % RxSlots);
+    Indices[0][ring] = (USHORT)((head + 1u) % RxSlots);
     return TRUE;
 }
 static BOOLEAN DeliverTxCompletion(const FW_ITEM *It) {
@@ -451,7 +461,8 @@ VOID FwSetInterface(UCHAR Interface) { ItemInterface = Interface; }
 VOID FwReset(void) {
     ItemInterface = 0;
     RtlZeroMemory(&Device, sizeof(Device));
-    RtlZeroMemory(Window, sizeof(Window));
+    RtlZeroMemory(Window, WindowUsed);
+    WindowUsed = WindowLength; RxSlots = 0; OtherOpen = FALSE;
     RtlZeroMemory(Indices, sizeof(Indices));
     RtlZeroMemory(Producer, sizeof(Producer));
     Clock = 100;
@@ -494,7 +505,7 @@ VOID FwBind(PVOID DeviceHandle, PVOID Lock, PVOID Timer) {
     Device.Bus.IpcRegister = 12;
     Device.Bus.Window.Va = Window;
     Device.Bus.Window.DeviceAddress = FW_DEVICE_ADDRESS;
-    Device.Bus.Window.Length = sizeof(Window);
+    Device.Bus.Window.Length = WindowLength;
     Device.Bus.Window.Token = (PVOID)1;
     Device.Bus.Context.Token = (PVOID)2;
     /* Production checks Context.Va before taking the NetAdapterCx fast paths
@@ -580,11 +591,50 @@ BOOLEAN FwRecoveryCapture(void) { return RecoveryCapture; }
 ULONG FwQuiesceCalls(void) { return Quiesces; }
 ULONG FwModelErrors(void) { return ModelErrors; }
 ULONG FwRxNoBuffer(void) { return RxNoBuffer; }
+ULONG FwRxDropped(void) { return Device.RxDropped; }
 ULONG FwPendingItems(void) { return ItemCount; }
 BOOLEAN FwScanActiveInFirmware(void) { return ScanActive; }
 ULONG FwScanStartTime(void) { return ScanStart; }
 const UCHAR *FwWindow(void) { return Window; }
-SIZE_T FwWindowSize(void) { return sizeof(Window); }
+SIZE_T FwWindowSize(void) { return WindowUsed; }
+VOID FwSetWindow(ULONG Length) { WindowLength = Length; }
+VOID FwSetIndex(ULONG Array, USHORT Ring, USHORT Value) { Indices[Array][Ring] = Value; }
+USHORT FwIndex(ULONG Array, USHORT Ring) { return Indices[Array][Ring]; }
+/* A completion on ring 18 that names a buffer the firmware does not have. */
+VOID FwForeignBuffer(USHORT Cookie) {
+    UCHAR *c = Window + FW_CR_OTHER + Indices[0][210] * 32;
+    RtlZeroMemory(c, 32);
+    CenPut32(c, 12u << 16); CenPut16(c + 4, Cookie); CenPut16(c + 6, 64);
+    Indices[0][210] = (USHORT)((Indices[0][210] + 1u) % RxSlots);
+}
+/* Entries on ring 78 or 79, as many as fit now: a full ring stops the firmware. */
+ULONG FwOtherEvents(USHORT Id, ULONG Count) {
+    USHORT v = Id == 78 ? 194 : 195;
+    ULONG n;
+    for (n = 0; n < Count && (Indices[0][v] + 1u) % FW_EVENT_SLOTS != Indices[2][v]; ++n) {
+        UCHAR *c = Window + FW_CR_EVENTS(Id) + Indices[0][v] * 32;
+        RtlFillMemory(c, 32, 0xa5);
+        Indices[0][v] = (USHORT)((Indices[0][v] + 1u) % FW_EVENT_SLOTS);
+    }
+    return n;
+}
+/* The receive buffers the firmware has now: how many different ones, and where. */
+ULONG FwRxPool(ULONG *First, ULONG *Last) {
+    static UCHAR seen[sizeof(Window) / 4096];
+    ULONG n = 0;
+    USHORT i;
+    RtlZeroMemory(seen, sizeof(seen));
+    *First = MAXULONG; *Last = 0;
+    for (i = Indices[1][12]; i != Indices[3][12]; i = (USHORT)((i + 1u) % RxSlots)) {
+        const UCHAR *d = Window + FW_TR_RX + i * 16;
+        UINT64 a = FwGet64(d + 4) - FW_DEVICE_ADDRESS;
+        if ((a & 4095) || a > WindowLength - 4096 || CenGet32(d) != (1u | (4096u << 8)) || seen[a / 4096]) return 0;
+        seen[a / 4096] = 1; ++n;
+        if (a < *First) *First = (ULONG)a;
+        if (a > *Last) *Last = (ULONG)a;
+    }
+    return n;
+}
 const UCHAR *FwDeviceBytes(void) { return (const UCHAR *)&Device; }
 SIZE_T FwDeviceSize(void) { return sizeof(Device); }
 BOOLEAN FwFaulted(void) { return Device.Bus.Faulted; }

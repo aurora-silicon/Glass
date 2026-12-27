@@ -29,6 +29,16 @@ extern "C" {
 #define WIFI_TX_DATA     0xd00000u
 #define WIFI_EAPOL_DATA  0xd80000u
 #define WIFI_RX_DATA     0xe00000u
+/* With WIFI_TUNE.Awdl and a 32-MiB window (W->Large): the rings of the second
+ * interface, and the receive buffers in the second half of the window. The
+ * buffers are shared by both interfaces, so there are more of them. */
+#define WIFI_WINDOW_LARGE   0x2000000u
+#define WIFI_RX_SLOTS_LARGE 2048u
+#define WIFI_RX_DATA_LARGE  0x1000000u
+#define WIFI_AWDL_SLOTS     1024u /* rings 78 and 79 */
+#define WIFI_CR210          0x260000u
+#define WIFI_CR194          0x280000u
+#define WIFI_CR195          0x2a0000u
 /* The firmware's second interface shares the control rings, the event numbers
  * and the receive buffers with the station. Byte 13 of a control message and
  * bits 10:8 of a receive footer name the interface. */
@@ -77,8 +87,9 @@ typedef struct _WIFI_TUNE {
     ULONG PhyExtended;      /* WifiPhyExtended 1: advertise HE/EHT and 160 MHz to WiFiCx (falls back to HT/VHT if refused) */
     ULONG FirmwareHandshake; /* WifiFirmwareHandshake 0: 1 lets the firmware run SAE and the 4-way handshake (WPA3); needs the helper service, turns Enterprise off */
     ULONG PowerSave;        /* WifiPowerSave 0: 1 lets the firmware doze while the link is idle (CentauriWifiPowerSave.h) */
+    ULONG Awdl;             /* WifiAwdl 0: 1 prepares memory and rings for the firmware's second interface; nothing starts it yet */
 } WIFI_TUNE;
-#define WIFI_TUNE_RECORD 17u
+#define WIFI_TUNE_RECORD 18u
 #define WIFI_BUSY_FRAMES 25u /* per 500 ms: 50 frames/s, well above idle ARP/mDNS chatter */
 
 /* 802.1X controlled port (spec 4.3). Closed: nothing passes. EapolOnly:
@@ -309,6 +320,10 @@ typedef struct _WIFI_DEVICE {
     USHORT TxLength[WIFI_TX_SLOTS];
     BOOLEAN TxBusy[WIFI_TX_SLOTS];
     BOOLEAN Ready, Connected, ConnectDone, DisconnectDone, DataReady;
+    /* Set by WifiDataStart before DataReady. Large: the 32-MiB layout is in use;
+     * AwdlRings: 18, 78 and 79 are open. Counts under DataLock. */
+    BOOLEAN Large, AwdlRings;
+    ULONG AwdlRx, AwdlRxBad, AwdlTxDone, AwdlEvents;
     BOOLEAN ReplyValid, AdapterStarted, NormalTxOpened, UsedSession, WarmSuspended;
     volatile LONG Stopping, TxNotify, RxNotify, TxActive, RxActive;
     volatile LONG DisplayOff;
@@ -422,6 +437,12 @@ VOID WifiPowerSaveRun(WIFI_DEVICE *W);
 /* AppleCentauriWifiPowerSaveV1 snapshot (Bus.Lock held). */
 #define WIFI_POWER_SAVE_RECORD 9u
 ULONG WifiPowerSaveSnapshot(WIFI_DEVICE *W, ULONG *R);
+/* Receive ring and buffers of the layout in use. */
+static __inline ULONG WifiRxSlots(const WIFI_DEVICE *W) { return W->Large ? WIFI_RX_SLOTS_LARGE : WIFI_RX_SLOTS; }
+static __inline ULONG WifiRxData(const WIFI_DEVICE *W) { return W->Large ? WIFI_RX_DATA_LARGE : WIFI_RX_DATA; }
+/* AppleCentauriWifiAwdlV1 snapshot (Bus.Lock held). */
+#define WIFI_AWDL_RECORD 7u
+ULONG WifiAwdlSnapshot(WIFI_DEVICE *W, ULONG *R);
 BOOLEAN WifiDataTxComplete(WIFI_DEVICE *W);
 BOOLEAN WifiDataHasRx(WIFI_DEVICE *W);
 BOOLEAN WifiDataHasTxDone(WIFI_DEVICE *W);

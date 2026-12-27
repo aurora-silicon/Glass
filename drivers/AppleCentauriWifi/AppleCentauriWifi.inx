@@ -5,7 +5,7 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %Provider%
-DriverVer = 12/26/2026,0.2.7.0
+DriverVer = 12/28/2026,0.2.8.0
 CatalogFile = AppleCentauriWifi.cat
 PnpLockdown = 1
 
@@ -69,8 +69,9 @@ HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 ; WifiDataHoldMs, WifiDoorbellMinUs, WifiTxInflightMax, WifiLinkStatsMs,
 ; WifiEnterprise, WifiEnterpriseFwAkm, WifiPhyExtended, WifiFirmwareHandshake
 ; (WPA3; needs the CentauriWifiHelper service), WifiPowerSave (1 lets the
-; firmware doze on an idle link). None is set here, so an
-; update keeps whatever an administrator configured.
+; firmware doze on an idle link), WifiAwdl (1 prepares memory and rings for
+; the firmware's second interface). None is set here, so an update keeps
+; whatever an administrator configured.
 
 [DriverFiles]
 AppleCentauriWifi.sys

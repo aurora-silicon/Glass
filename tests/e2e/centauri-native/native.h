@@ -61,6 +61,7 @@ typedef struct _FW_RING_OPEN {
     USHORT Id;
     ULONG Offset;
     USHORT Length;
+    UCHAR Bytes[0x34 + 10];
 } FW_RING_OPEN;
 typedef struct _FW_AP {
     UCHAR Bssid[6];
@@ -112,11 +113,26 @@ ULONG FwTxCount(void);
 const FW_TX *FwTx(ULONG Index);
 ULONG FwRingOpenCount(void);
 const FW_RING_OPEN *FwRingOpen(ULONG Index);
+VOID FwSetWindow(ULONG Length); /* of the next boots */
+VOID FwSetIndex(ULONG Array, USHORT Ring, USHORT Value);
+USHORT FwIndex(ULONG Array, USHORT Ring);
+VOID FwForeignBuffer(USHORT Cookie);
+ULONG FwOtherEvents(USHORT Id, ULONG Count);
+ULONG FwRxPool(ULONG *First, ULONG *Last);
+/* CenPrepareWindow on a platform that refuses the first Refuse requests for
+ * shared memory of the function's own: what it asked for and what it got. */
+typedef struct _FW_PREPARE {
+    NTSTATUS Status;
+    ULONG Requests, Freed, Released;
+    SIZE_T Asked[4], Length;
+} FW_PREPARE;
+VOID FwPrepare(ULONG Function, SIZE_T Wanted, ULONG Refuse, FW_PREPARE *P);
 ULONG FwRecoveryRequests(void);
 BOOLEAN FwRecoveryCapture(void);
 ULONG FwQuiesceCalls(void);
 ULONG FwModelErrors(void);
 ULONG FwRxNoBuffer(void);
+ULONG FwRxDropped(void); /* by the driver's own count */
 ULONG FwPendingItems(void);
 BOOLEAN FwScanActiveInFirmware(void);
 ULONG FwScanStartTime(void);
@@ -207,6 +223,7 @@ ULONG OsRunRecordViolations(char *FirstName, ULONG Size);
 ULONG OsTxReturnCount(void);
 const OS_TX_RETURN *OsTxReturn(ULONG Index);
 ULONG OsRxCount(void);
+VOID OsForgetRx(void); /* the frames recorded so far */
 const OS_RX *OsRx(ULONG Index);
 VOID OsSetRxPosting(BOOLEAN Post);
 VOID OsStopQueues(void);
