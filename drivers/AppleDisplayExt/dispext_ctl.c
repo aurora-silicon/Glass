@@ -217,11 +217,12 @@ static int DoTypeC(void)
         APPLE_TYPEC_DP_STATE_RESPONSE resp;
         memset(&resp, 0, sizeof(resp));
         if (DeviceIoControl(h, IOCTL_APPLE_TYPEC_DP_GET_STATE, &req, sizeof(req), &resp, sizeof(resp), &br, NULL)) {
-            printf("  DP[%u]: DpConn=%u Flip=%u AuxOn=%u Pairs=0x%X MaxLanes=%u Rate=%uMbps Xbar=%u Up=%u Hpd=%u/%u Gen=%u Pclk=0x%08X AuxPwr=0x%08X AuxCtrl=0x%08X\n",
+            printf("  DP[%u]: DpConn=%u Flip=%u AuxOn=%u Pairs=0x%X MaxLanes=%u Rate=%uMbps Xbar=%u Up=%u Hpd=%u/%u Gen=%u Tun=%u(dpin%u max=%uMbpsx%u) Pclk=0x%08X\n",
                    resp.PortIndex, resp.DpConn, resp.Flipped, resp.AuxOn, resp.ActivePairs,
                    resp.MaxLanes, resp.LinkRateMbps, resp.XbarState, resp.XbarLinkUp,
                    resp.HpdValid, resp.HpdLevel, resp.ConnGen,
-                   resp.RegPclkStatus, resp.RegAuxPwr, resp.RegAuxCtrl);
+                   resp.IsTunneled, resp.TunnelDpIn, resp.TunnelMaxRateMbps, resp.TunnelMaxLanes,
+                   resp.RegPclkStatus);
         }
     }
     CloseHandle(h);

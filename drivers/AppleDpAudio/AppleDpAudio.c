@@ -629,6 +629,8 @@ static NTSTATUS DpAudioEvtPrepareHardware(WDFDEVICE Device,
     ULONG PortMask = 0x3u;
     ULONG PortOrder[DP_AUDIO_MAX_PORTS] = { 0u, 1u, 2u, 3u };
     ULONG PortGroups = 0u;
+    UINT64 PortPmgrPa[DP_AUDIO_MAX_PORTS] = { 0u, 0u, 0u, 0u };
+    BOOLEAN HasHandoffPmgr = FALSE;
     ULONG i;
 
     /* Pass 1: detect T8142+ ADMAC layout (64 KiB 'DPAU' handoff page or >=5 MMIO windows). */
@@ -659,6 +661,17 @@ static NTSTATUS DpAudioEvtPrepareHardware(WDFDEVICE Device,
                         if (p >= DP_AUDIO_MAX_PORTS || off > AURORA_DPAU_HANDOFF_SIZE ||
                             len > AURORA_DPAU_HANDOFF_SIZE - off)
                             continue;
+                        if (Secs[s].Type == AURORA_DPAU_SEC_PMGR_PA) {
+                            if (len >= sizeof(UINT64)) {
+                                UINT64 Pa = 0u;
+                                RtlCopyMemory(&Pa, (const UCHAR *)Map + off, sizeof(UINT64));
+                                if (Pa != 0u) {
+                                    PortPmgrPa[p] = Pa;
+                                    HasHandoffPmgr = TRUE;
+                                }
+                            }
+                            continue;
+                        }
                         n = len / sizeof(AURORA_DPAU_TUNABLE_ENTRY);
                         if (n > AURORA_DPAU_MAX_TUNABLES)
                             n = AURORA_DPAU_MAX_TUNABLES;
@@ -686,6 +699,7 @@ static NTSTATUS DpAudioEvtPrepareHardware(WDFDEVICE Device,
     if (HandoffDesc != MAXULONG || MemCount >= 5u) {
         ULONG MemIdx = 0u;
         ULONG IrqIdx = 0u;
+        ULONG SlotsPerPort = HasHandoffPmgr ? 4u : 5u;
 
         Dev->Backend = DP_AUDIO_BACKEND_ADMAC;
         for (i = 0; i < DP_AUDIO_MAX_PORTS; ++i) {
@@ -722,8 +736,8 @@ static NTSTATUS DpAudioEvtPrepareHardware(WDFDEVICE Device,
                 continue;
 
             {
-                ULONG Group = MemIdx / 5u;
-                ULONG Slot = MemIdx % 5u;
+                ULONG Group = MemIdx / SlotsPerPort;
+                ULONG Slot = MemIdx % SlotsPerPort;
                 MemIdx++;
                 if (Group < PortGroups) {
                     PDP_AUDIO_PORT Port = &Dev->Ports[PortOrder[Group]];
@@ -737,7 +751,25 @@ static NTSTATUS DpAudioEvtPrepareHardware(WDFDEVICE Device,
                     case 0: Port->AdmacVa = (volatile UINT32 *)Va; Port->AdmacLen = Desc->u.Memory.Length; break;
                     case 1: Port->DartVa  = (volatile UINT32 *)Va; Port->DartLen  = Desc->u.Memory.Length; break;
                     case 2: Port->CedVa   = (volatile UINT32 *)Va; Port->CedLen   = Desc->u.Memory.Length; break;
-                    case 3: Port->SswVa   = (volatile UINT32 *)Va; Port->SswLen   = Desc->u.Memory.Length; break;
+                    case 3:
+                        Port->SswVa = (volatile UINT32 *)Va;
+                        Port->SswLen = Desc->u.Memory.Length;
+                        if (HasHandoffPmgr) {
+                            UINT64 PmgrPa = PortPmgrPa[Port->PortIndex];
+                            if (PmgrPa != 0u) {
+                                PHYSICAL_ADDRESS PmgrPhys;
+                                PmgrPhys.QuadPart = (LONGLONG)PmgrPa;
+                                Port->PmgrVa = (volatile UINT32 *)MmMapIoSpaceEx(
+                                    PmgrPhys, sizeof(UINT32), PAGE_READWRITE | PAGE_NOCACHE);
+                                if (Port->PmgrVa == NULL) {
+                                    DpAudioRecordDiag(Device, 0x24u, STATUS_INSUFFICIENT_RESOURCES);
+                                    return STATUS_INSUFFICIENT_RESOURCES;
+                                }
+                                Port->PmgrLen = sizeof(UINT32);
+                            }
+                            Port->Present = TRUE;
+                        }
+                        break;
                     case 4: Port->PmgrVa  = (volatile UINT32 *)Va; Port->PmgrLen  = Desc->u.Memory.Length;
                             Port->Present = TRUE;
                             break;
