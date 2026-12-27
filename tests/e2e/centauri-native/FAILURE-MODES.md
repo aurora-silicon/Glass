@@ -296,3 +296,41 @@ messages away from the station from the beginning.
 - N4. The receive buffer of such a frame is lost, so reception stops when all
   are gone. Show: station frames still arrive after more of them than there are
   buffers.
+
+### The memory and rings of the second interface (`WifiAwdl` = 1)
+
+Written before the code, 2026-12-28. The second interface needs its own
+completion rings (18 receive, 78 transmit, 79 other events) and more receive
+buffers, which do not fit in the 16 MiB the driver has. With the setting the
+driver asks for 32 MiB and opens the rings; nothing starts the interface yet.
+Off by default.
+
+- N5. Without the setting anything changes for the firmware. Show: the same
+  rings at the same places with the same sizes, 511 receive buffers, and none of
+  the new rings.
+- N6. The setting is on and the 32 MiB are not to be had (memory in pieces after
+  a long run). Show: the driver starts with 16 MiB and the old rings, receives,
+  and says so in its record.
+- N7. Buffers or rings overlap each other or the firmware's own part, or end
+  behind the window. Show: 2047 different buffers, all in the second 16 MiB, and
+  no two open rings share memory.
+- N8. The larger receive ring wraps wrongly. Show: 5000 frames arrive, in order
+  and complete, and no buffer is lost.
+- N9. A frame that completes on ring 18 reaches Windows, or its buffer does not
+  come back. Show: none does, and the station still receives after more of them
+  than there are buffers, before the keys and on an open port.
+- N10. A malformed entry on ring 18 stops the ring, or its buffer is lost, or a
+  buffer nobody owns is handed out. Show: the ring goes on, a known buffer comes
+  back, an unknown one is not posted.
+- N11. Rings 78 and 79 fill up because nobody empties them, and the firmware
+  waits. Show: both take more entries than they have places.
+- N12. The new rings are opened as rings of the station. Show: interface 1 in
+  the message, the word that only the station's rings set stays 0, and the
+  sizes, places, doorbells and interrupts are the ones written down here.
+- N13. The poll that empties the station's rings leaves the new ones for later.
+  Show: all three are empty a few milliseconds after an entry.
+- N14. An index of a new ring is out of range. Show: the session ends with a
+  fault, as for the station's rings, and nothing outside the ring is read.
+- N15. The request for more memory fails half way and the function cannot start
+  at all. Show: a refused large request is followed by one for 16 MiB, a refused
+  small one ends the start, and Bluetooth asks for what it always did.

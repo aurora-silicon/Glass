@@ -79,6 +79,7 @@ typedef struct _CEN_PLATFORM_INTERFACE {
 /* New interface, deliberately distinct from AppleBcmCommon's v1 ABI. */
 extern const GUID GUID_CENTAURI_PLATFORM_INTERFACE;
 
+#define CEN_ALPHA_WINDOW 0x1000000u
 typedef struct _CEN_DEVICE {
     WDFDEVICE Device;
     WDFWAITLOCK Lock;
@@ -88,6 +89,9 @@ typedef struct _CEN_DEVICE {
     CEN_PLATFORM_INTERFACE Platform;
     PVOID Lease;
     CEN_DMA Context, Window;
+    /* Set by the radio before CenPrepare: Alpha asks for this much shared memory
+     * first and falls back to CEN_ALPHA_WINDOW. 0: CEN_ALPHA_WINDOW. */
+    SIZE_T WindowWanted;
     ULONG Index[4];
     USHORT TrCount, CrCount, MainHead, MainTag;
     ULONG MainTr, MainCr, Messages;

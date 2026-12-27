@@ -10,7 +10,13 @@ ULONG ReplayRegisterRead(volatile ULONG *Register);
 VOID ReplayUnmapIoSpace(PVOID Base, SIZE_T Length);
 #undef KeQueryInterruptTime
 #define KeQueryInterruptTime ReplayInterruptTime
-#define READ_REGISTER_ULONG ReplayRegisterRead
+static __declspec(align(4)) UCHAR PrepareBar[0x20];
+/* The registers of FwPrepare's function: firmware loaded (2), not started (0). */
+static ULONG PrepareRead(volatile ULONG *Register) {
+    SIZE_T offset = (SIZE_T)((PUCHAR)Register - PrepareBar);
+    return offset >= sizeof(PrepareBar) ? ReplayRegisterRead(Register) : offset == 8 || offset == 0x18 ? 2 : 0;
+}
+#define READ_REGISTER_ULONG PrepareRead
 #define MmUnmapIoSpace ReplayUnmapIoSpace
 #define CenGet16 CommonCenGet16
 #define CenGet32 CommonCenGet32
@@ -26,4 +32,72 @@ VOID ReplayUnmapIoSpace(PVOID Base, SIZE_T Length);
 #define CenPublish CommonCenPublish
 #define CenDoorbell CommonCenDoorbell
 #define CenMessage CommonCenMessage
+/* The platform and bus interfaces of FwPrepare below. */
+#include "Centauri.h"
+static NTSTATUS PrepareQuery(WDFDEVICE Device, const GUID *Type, PINTERFACE Interface, USHORT Size, USHORT Version, PVOID Data);
+static NTSTATUS PrepareLock(PWDF_OBJECT_ATTRIBUTES Attributes, WDFWAITLOCK *Lock);
+#define WdfFdoQueryForInterface PrepareQuery
+#define WdfWaitLockCreate PrepareLock
+#define MmMapIoSpaceEx(Start, Length, Protect) ((PVOID)PrepareBar)
 #include "Centauri.c"
+#undef WdfFdoQueryForInterface
+#undef WdfWaitLockCreate
+#include "native.h"
+static UINT64 PrepareMemory[2];
+static FW_PREPARE *Prepare;
+static ULONG PrepareRefuse, PrepareFunction;
+static VOID PrepareNothing(PVOID Context) { UNREFERENCED_PARAMETER(Context); }
+static ULONG PrepareConfig(PVOID Context, ULONG Type, PVOID Buffer, ULONG Offset, ULONG Length) {
+    PCI_COMMON_CONFIG *c = Buffer;
+    UNREFERENCED_PARAMETER(Context); UNREFERENCED_PARAMETER(Type); UNREFERENCED_PARAMETER(Offset);
+    c->VendorID = 0x106b; c->DeviceID = PrepareFunction == CEN_ALPHA ? 0x1902 : 0x1903;
+    return Length;
+}
+static NTSTATUS PrepareAcquire(PVOID Context, WDFDEVICE Device, ULONG Function, PVOID *Lease) {
+    UNREFERENCED_PARAMETER(Context); UNREFERENCED_PARAMETER(Device); UNREFERENCED_PARAMETER(Function);
+    *Lease = PrepareMemory; return STATUS_SUCCESS;
+}
+/* The first request is the context; the ones after it are the window's. */
+static NTSTATUS PrepareAllocate(PVOID Lease, SIZE_T Length, SIZE_T Alignment, CEN_DMA *Buffer) {
+    ULONG n = Prepare->Requests++;
+    UNREFERENCED_PARAMETER(Lease); UNREFERENCED_PARAMETER(Alignment);
+    if (n < RTL_NUMBER_OF(Prepare->Asked)) Prepare->Asked[n] = Length;
+    if (n && n <= PrepareRefuse) return STATUS_INSUFFICIENT_RESOURCES;
+    Buffer->Va = PrepareMemory; Buffer->DeviceAddress = 0x10000000; Buffer->Length = Length;
+    Buffer->Token = (PVOID)(ULONG_PTR)(n + 1);
+    return STATUS_SUCCESS;
+}
+static BOOLEAN PrepareQuiesce(PVOID Lease) { UNREFERENCED_PARAMETER(Lease); return TRUE; }
+static VOID PrepareFree(PVOID Lease, CEN_DMA *Buffer) { UNREFERENCED_PARAMETER(Lease); Buffer->Token = NULL; ++Prepare->Freed; }
+static VOID PrepareRelease(PVOID Lease) { UNREFERENCED_PARAMETER(Lease); ++Prepare->Released; }
+static NTSTATUS PrepareLock(PWDF_OBJECT_ATTRIBUTES Attributes, WDFWAITLOCK *Lock) {
+    UNREFERENCED_PARAMETER(Attributes); *Lock = NULL; return STATUS_SUCCESS;
+}
+static NTSTATUS PrepareQuery(WDFDEVICE Device, const GUID *Type, PINTERFACE Interface, USHORT Size, USHORT Version, PVOID Data) {
+    UNREFERENCED_PARAMETER(Device); UNREFERENCED_PARAMETER(Version); UNREFERENCED_PARAMETER(Data);
+    RtlZeroMemory(Interface, Size);
+    if (RtlEqualMemory(Type, &CenBusInterfaceGuid, sizeof(GUID))) {
+        BUS_INTERFACE_STANDARD *b = (BUS_INTERFACE_STANDARD *)Interface;
+        b->GetBusData = PrepareConfig; b->InterfaceDereference = PrepareNothing;
+        return STATUS_SUCCESS;
+    }
+    if (RtlEqualMemory(Type, &GUID_CENTAURI_PLATFORM_INTERFACE, sizeof(GUID))) {
+        CEN_PLATFORM_INTERFACE *i = (CEN_PLATFORM_INTERFACE *)Interface;
+        i->Header.Size = Size; i->Header.Version = CEN_PLATFORM_VERSION; i->Header.InterfaceDereference = PrepareNothing;
+        i->ChipId = 0x8142; i->BoardId = 815; i->FirmwareProfile = CEN_PROFILE_25G76;
+        i->Acquire = PrepareAcquire; i->Allocate = PrepareAllocate; i->Quiesce = PrepareQuiesce;
+        i->Free = PrepareFree; i->Release = PrepareRelease;
+        return STATUS_SUCCESS;
+    }
+    return STATUS_NOT_SUPPORTED;
+}
+VOID FwPrepare(ULONG Function, SIZE_T Wanted, ULONG Refuse, FW_PREPARE *P) {
+    static CEN_DEVICE device;
+    PHYSICAL_ADDRESS start;
+    start.QuadPart = 0xb80200000LL;
+    RtlZeroMemory(P, sizeof(*P)); RtlZeroMemory(&device, sizeof(device));
+    Prepare = P; PrepareRefuse = Refuse; PrepareFunction = Function;
+    device.WindowWanted = Wanted;
+    P->Status = CenPrepareWindow(&device, NULL, start, 0x4000, Function);
+    P->Length = device.Window.Length;
+}

@@ -1256,6 +1256,7 @@ extern "C" ULONG OsTxSubmit(const UCHAR *Frame, ULONG Length) {
 extern "C" ULONG OsTxReturnCount(void) { return TxReturnCount; }
 extern "C" const OS_TX_RETURN *OsTxReturn(ULONG I) { return I < TxReturnCount ? &TxReturns[I] : NULL; }
 extern "C" ULONG OsRxCount(void) { return RxCount; }
+extern "C" VOID OsForgetRx(void) { RxCount = 0; }
 extern "C" const OS_RX *OsRx(ULONG I) { return I < RxCount ? &RxLog[I] : NULL; }
 extern "C" VOID OsPump(ULONG Ms) {
     while (Ms--) {

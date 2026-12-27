@@ -55,7 +55,7 @@ if WiFiCx refuses them.
 
 Every change has a REG_DWORD under the device's `Device Parameters` key (the
 key holding `WifiAddress`), read at device start; the values in effect are
-written back as `AppleCentauriWifiTuneV1` = {CWU2, the 15 values below in
+written back as `AppleCentauriWifiTuneV1` = {CWU2, the 16 values below in
 order, mask of values taken from the registry}.
 
 | Value | Default | Meaning |
@@ -75,6 +75,7 @@ order, mask of values taken from the registry}.
 | `WifiPhyExtended` | 1 | advertise HE/EHT and 160 MHz to WiFiCx |
 | `WifiFirmwareHandshake` | 0 | 1: the firmware runs the handshake (WPA3, see below); turns `WifiEnterprise` off |
 | `WifiPowerSave` | 0 | 1: the firmware may doze while the link is idle (see below); 0 = the radio stays awake |
+| `WifiAwdl` | 0 | 1: memory and rings for the firmware's second interface (see below); nothing starts it yet |
 
 `AppleCentauriWifiPerfV1` (24 DWORDs, every 10 s while connected): CWP2; RX
 delivered, dropped, bad, bad skipped, footer-24 delivered, footer-24 dropped;
@@ -115,6 +116,28 @@ radio started.
 `tests/run-host-tests.sh` checks the rules and their limits, then compares random
 traffic, link changes and slow or failing commands with a second implementation,
 ms by ms. Section M of the rig's `FAILURE-MODES.md` covers the driver around it.
+
+## The firmware's second interface
+
+The firmware can run a second interface, AWDL, next to the station. The driver
+does not start it yet. What is there so far: the station ignores the second
+interface's events, management frames and data frames, and with `WifiAwdl` = 1
+the driver prepares what the interface needs. It asks the bus for 32 MiB of
+shared memory instead of 16, moves the receive buffers to the second half and has
+2047 of them instead of 511 (both interfaces share them), and opens three more
+completion rings: 18 (receive), 78 (transmit) and 79 (other events). Entries on
+them are taken and counted, and the buffers go back.
+
+**Off by default and not run on hardware yet.** Without the value the firmware
+sees the same memory, rings and buffers as before. If the bus cannot give 32 MiB,
+the driver starts as it does without the value. Each of the three rings adds
+100 ms to the start.
+
+`AppleCentauriWifiAwdlV1` (7 DWORDs, written at the start and with the records
+above when the value is 1): CWA1; window in MiB | rings open << 8; receive
+buffers; entries of ring 18; malformed ones of it; entries of ring 78; of ring 79.
+
+Section N of the rig's `FAILURE-MODES.md` covers all of this.
 
 ## WPA3: the firmware runs the handshake
 
