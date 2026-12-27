@@ -874,7 +874,7 @@ static NTSTATUS AgxwMemoryCopyCompleteFallbackToBufferLocked(
             }
         }
 
-        KeFlushIoBuffers(backing->Mdl, TRUE, TRUE);
+        AgxwFlushShadowBackingForCpu(backing, TRUE);
         KeMemoryBarrier();
         RtlCopyMemory(
             (PUCHAR)Destination + copied,
@@ -2387,6 +2387,9 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
         SIZE_T remaining = total;
         const SIZE_T max_chunk = (SIZE_T)AGXW_CDD_ALIAS_PAGE_CAPACITY * PAGE_SIZE;
 
+        /* G3.2a/G3.4d: pin allocation so DeviceLock can be released around
+         * large CPU memory copies without risking concurrent teardown. */
+        (VOID)InterlockedIncrement(&allocation->ReadMappingReferenceCount);
         while (remaining > 0u) {
             AGXW_CDD_ALIAS_MDL source_storage;
             AGXW_CDD_ALIAS_MDL destination_storage;
@@ -2399,6 +2402,7 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
             SIZE_T chunk = remaining > max_chunk ? max_chunk : remaining;
             SIZE_T chunk_start = remaining - chunk;
             uint64_t offset = (uint64_t)Args->Transfer.TransferOffset + chunk_start;
+            BOOLEAN unlock_copy;
 
             /* Keep each reverse chunk inside a single mapped local span so
              * partial-page starts never shrink available below chunk. */
@@ -2447,6 +2451,9 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
                 status = STATUS_INVALID_BUFFER_SIZE;
                 break;
             }
+            unlock_copy = (chunk >= PAGE_SIZE * 4u) ? TRUE : FALSE;
+            if (unlock_copy)
+                AgxwPagingUnlock(Adapter);
             KeMemoryBarrier();
             RtlMoveMemory(destination_bytes, source_bytes, chunk);
             if (allocation->Plan.cached != 0u)
@@ -2456,10 +2463,21 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
             KeMemoryBarrier();
             AgxwCddUnmapSpan(&destination_storage, &destination_span);
             AgxwCddUnmapSpan(&source_storage, &source_span);
+            if (unlock_copy) {
+                AgxwPagingLock(Adapter);
+                if (!AgxwPagingAdapterReady(Adapter)) {
+                    status = STATUS_DEVICE_NOT_READY;
+                    break;
+                }
+            }
             remaining -= chunk;
             moved += chunk;
         }
+        (VOID)InterlockedDecrement(&allocation->ReadMappingReferenceCount);
     } else {
+        /* G3.2a/G3.4d: pin allocation so DeviceLock can be released around
+         * large CPU memory copies so concurrent 3D/DWM submits aren't blocked. */
+        (VOID)InterlockedIncrement(&allocation->ReadMappingReferenceCount);
         while (moved < total) {
             AGXW_CDD_ALIAS_MDL source_storage;
             AGXW_CDD_ALIAS_MDL destination_storage;
@@ -2471,6 +2489,7 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
             SIZE_T destination_available = 0u;
             SIZE_T chunk = total - moved;
             uint64_t offset = (uint64_t)Args->Transfer.TransferOffset + moved;
+            BOOLEAN unlock_copy;
 
             RtlZeroMemory(&source_storage, sizeof(source_storage));
             RtlZeroMemory(&destination_storage, sizeof(destination_storage));
@@ -2505,6 +2524,9 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
                 status = STATUS_INVALID_BUFFER_SIZE;
                 break;
             }
+            unlock_copy = (chunk >= PAGE_SIZE * 4u) ? TRUE : FALSE;
+            if (unlock_copy)
+                AgxwPagingUnlock(Adapter);
             if (allocation->Plan.cached != 0u &&
                 Args->Transfer.Source.SegmentId != 0u) {
                 KeFlushIoBuffers(source_span.Mdl, FALSE, TRUE);
@@ -2524,8 +2546,16 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
             KeMemoryBarrier();
             AgxwCddUnmapSpan(&destination_storage, &destination_span);
             AgxwCddUnmapSpan(&source_storage, &source_span);
+            if (unlock_copy) {
+                AgxwPagingLock(Adapter);
+                if (!AgxwPagingAdapterReady(Adapter)) {
+                    status = STATUS_DEVICE_NOT_READY;
+                    break;
+                }
+            }
             moved += chunk;
         }
+        (VOID)InterlockedDecrement(&allocation->ReadMappingReferenceCount);
     }
     if (NT_SUCCESS(status) && gpu_auth_destination) {
         status = AgxwPagingTransferGpuAuthPagesLocked(
@@ -2604,33 +2634,48 @@ NTSTATUS AgxwMemoryPagingFillLocked(
         return STATUS_INVALID_ADDRESS;
     }
 
+    (VOID)InterlockedIncrement(&allocation->ReadMappingReferenceCount);
     while (filled < total) {
         AGXW_FILL_MDL storage;
         AGXW_CDD_MAPPED_SPAN span;
         SIZE_T requested = total - filled;
+        SIZE_T span_bytes;
+        BOOLEAN unlock_fill;
         RtlZeroMemory(&span, sizeof(span));
         status = AgxwMapFillWindowLocked(
             Adapter, allocation, destination_physical + filled,
             requested, &storage, &span);
         if (!NT_SUCCESS(status))
             break;
-        if (span.ByteCount == 0u) {
+        span_bytes = span.ByteCount;
+        if (span_bytes == 0u) {
             AgxwCddUnmapSpan(NULL, &span);
             status = STATUS_INVALID_BUFFER_SIZE;
             break;
         }
+        unlock_fill = (span_bytes >= PAGE_SIZE * 4u) ? TRUE : FALSE;
+        if (unlock_fill)
+            AgxwPagingUnlock(Adapter);
         if (allocation->Plan.cached != 0u)
             KeFlushIoBuffers(span.Mdl, TRUE, TRUE);
         KeMemoryBarrier();
-        AgxwFillPatternBytes(span.Bytes, span.ByteCount, Args->Fill.FillPattern, filled);
+        AgxwFillPatternBytes(span.Bytes, span_bytes, Args->Fill.FillPattern, filled);
         if (allocation->Plan.cached != 0u)
             KeFlushIoBuffers(span.Mdl, FALSE, TRUE);
         else
             KeFlushWriteBuffer();
         KeMemoryBarrier();
-        filled += span.ByteCount;
         AgxwCddUnmapSpan(NULL, &span);
+        if (unlock_fill) {
+            AgxwPagingLock(Adapter);
+            if (!AgxwPagingAdapterReady(Adapter)) {
+                status = STATUS_DEVICE_NOT_READY;
+                break;
+            }
+        }
+        filled += span_bytes;
     }
+    (VOID)InterlockedDecrement(&allocation->ReadMappingReferenceCount);
 
     if (NT_SUCCESS(status))
         (VOID)InterlockedAdd64(&Adapter->PagingTransferBytes, (LONG64)filled);
@@ -4052,6 +4097,7 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     PAGXW_DEVICE range_cache_dev = NULL;
     BOOLEAN vm_has_any_shadow_leaves = TRUE;
     BOOLEAN need_direct_wb_clean =
+        !AgxwSkipDirectFlush(Adapter) &&
         InterlockedCompareExchange(&Adapter->PagingGroupsDirectWb, 0, 0) != 0
             ? TRUE
             : FALSE;
@@ -5769,7 +5815,7 @@ static NTSTATUS AgxwMemoryPagingVirtualMapSideLocked(
             Adapter, Allocation, record->PageIndex);
         if (!NT_SUCCESS(status))
             return status;
-        KeFlushIoBuffers(record->Backing.Mdl, TRUE, TRUE);
+        AgxwFlushShadowBackingForCpu(&record->Backing, TRUE);
         KeMemoryBarrier();
         Mapping->Bytes =
             (PUCHAR)record->Backing.CpuAddress + PageOffset;
@@ -5812,7 +5858,7 @@ static NTSTATUS AgxwMemoryPagingVirtualUnmapSideLocked(
     if (Mapping->Write && Mapping->Shadow != NULL) {
         PAGXW_ALLOCATION_FALLBACK_RECORD record = Mapping->Shadow;
 
-        KeFlushIoBuffers(record->Backing.Mdl, FALSE, TRUE);
+        AgxwFlushShadowBackingForCpu(&record->Backing, FALSE);
         KeMemoryBarrier();
         status = AgxwMemoryCopyShadowBytesToSourcePageLocked(
             Adapter, Allocation, record->PageIndex);
@@ -6877,7 +6923,7 @@ static NTSTATUS AgxwCddCopyFallbackRowFromGpuVaLocked(
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         KeFlushIoBuffers(record->Alias.Mdl, TRUE, TRUE);
-        KeFlushIoBuffers(record->Backing.Mdl, TRUE, TRUE);
+        AgxwFlushShadowBackingForCpu(&record->Backing, TRUE);
         KeMemoryBarrier();
         result = agxw_dma_copy_from_gpu(
             CopySource,
@@ -7064,7 +7110,7 @@ static NTSTATUS AgxwCddCopyFallbackRowFromGpuVaLocked(
                 (PUCHAR)mapping + page_offset, chunk);
         }
         KeFlushIoBuffers(record->Alias.Mdl, FALSE, TRUE);
-        KeFlushIoBuffers(record->Backing.Mdl, FALSE, TRUE);
+        AgxwFlushShadowBackingForCpu(&record->Backing, FALSE);
         KeMemoryBarrier();
         AgxwMemorySourceAliasUnmapLocked(
             Adapter, &record->Alias, mapping, 0u);
@@ -7631,7 +7677,7 @@ static NTSTATUS AgxwCddCopyLinearFromGpuVaLocked(
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
             KeFlushIoBuffers(record->Alias.Mdl, TRUE, TRUE);
-            KeFlushIoBuffers(record->Backing.Mdl, TRUE, TRUE);
+            AgxwFlushShadowBackingForCpu(&record->Backing, TRUE);
             KeMemoryBarrier();
             /* Same content-based authority as the batch run above: alias
              * first (skipping the walk when it holds content), walk into the
@@ -7653,7 +7699,7 @@ static NTSTATUS AgxwCddCopyLinearFromGpuVaLocked(
                             Adapter, page_index,
                             AGXW_CDD_ALIAS_SITE_LINEAR_OVERLAY);
                         KeFlushIoBuffers(record->Alias.Mdl, FALSE, TRUE);
-                        KeFlushIoBuffers(record->Backing.Mdl, FALSE, TRUE);
+                        AgxwFlushShadowBackingForCpu(&record->Backing, FALSE);
                         KeMemoryBarrier();
                         AgxwMemorySourceAliasUnmapLocked(
                             Adapter, &record->Alias, mapping, 0u);
@@ -7707,7 +7753,7 @@ static NTSTATUS AgxwCddCopyLinearFromGpuVaLocked(
                 RtlCopyMemory(record->Backing.CpuAddress, mapping, chunk);
             }
             KeFlushIoBuffers(record->Alias.Mdl, FALSE, TRUE);
-            KeFlushIoBuffers(record->Backing.Mdl, FALSE, TRUE);
+            AgxwFlushShadowBackingForCpu(&record->Backing, FALSE);
             KeMemoryBarrier();
             AgxwMemorySourceAliasUnmapLocked(
                 Adapter, &record->Alias, mapping, 0u);
@@ -7761,7 +7807,7 @@ static NTSTATUS AgxwCddFillFallbackRowLocked(
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         KeFlushIoBuffers(record->Alias.Mdl, TRUE, TRUE);
-        KeFlushIoBuffers(record->Backing.Mdl, TRUE, TRUE);
+        AgxwFlushShadowBackingForCpu(&record->Backing, TRUE);
         KeMemoryBarrier();
         for (index = 0u; index < pixels; index++) {
             ((UINT32 *)((PUCHAR)destination_mapping + page_offset))[index]
@@ -7770,7 +7816,7 @@ static NTSTATUS AgxwCddFillFallbackRowLocked(
                 = (UINT32)Color;
         }
         KeFlushIoBuffers(record->Alias.Mdl, FALSE, TRUE);
-        KeFlushIoBuffers(record->Backing.Mdl, FALSE, TRUE);
+        AgxwFlushShadowBackingForCpu(&record->Backing, FALSE);
         KeMemoryBarrier();
         AgxwMemorySourceAliasUnmapLocked(
             adapter, &record->Alias, destination_mapping, 0u);

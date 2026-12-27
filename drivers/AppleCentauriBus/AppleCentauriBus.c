@@ -2,7 +2,9 @@
 /* Exclusive ACPI N1 bus owner. Firmware requirements: ../AppleCentauriCommon/BUS.md. */
 #include "../AppleCentauriCommon/CentauriPlatformWdf.h"
 #include "../AppleCentauriCommon/CentauriPcieCore.h"
-#include "../../common/adt/AppleAdtCore.h"
+#include "AppleCentauriBusAdt.h"
+#include "../../common/adt/AppleAdtWin.h"
+#include "../../include/AppleSocSleepGate.h"
 #include <bcrypt.h>
 #if defined(_M_ARM64) || defined(__aarch64__)
 #include <intrin.h>
@@ -10,6 +12,7 @@
 
 static const GUID BusGuid={0x496b8280,0x6f25,0x11d0,{0xbe,0xaf,0x08,0,0x2b,0xe2,9,0x2f}};
 static const GUID PlatformGuid={0xcf29579d,0x3b50,0x4662,{0xa4,0xb1,0xc2,0x76,0x0c,0xe8,0x22,0x61}};
+static const GUID kBusGuidConsoleDisplayState={0x6fe69556u,0x704au,0x47a0u,{0x8fu,0x24u,0xc2u,0x8du,0x93u,0x6fu,0xdau,0x47u}};
 static const UINT64 Bases[]={0x1cb0000000,0x488000000,0x488028000,0x48f010000,0x39a000300,0xb80000000};
 static const ULONG Sizes[]={0x200000,0x20000,0x4000,0x1000,4,0x600000};
 typedef struct _BUS_CONTEXT {
@@ -23,10 +26,21 @@ typedef struct _BUS_CONTEXT {
     BOOLEAN InitialDrain,ColdAdmitted,Closing,ResourcesHeld;
     volatile LONG ConfigReferences;
     ULONG StopCount,StopTrail[12][2]; /* AppleCentauriBusStopV1: step, status */
-    volatile LONG RecoveryRequested; /* one owner restart per start */
+    volatile LONG RecoveryRequested; /* one fault-recovery restart per start */
+    volatile LONG ResumeRequested; /* one standby/hibernate resume restart per start */
     BOOLEAN Suspended; /* D3 hibernate: the N1 is clamped, D0 must reload */
     BOOLEAN WarmSuspended; /* D3 warm S0ix: N1 kept alive; D0 verifies hardware liveness */
+    BOOLEAN StandbyClamped; /* Modern Standby SoC sleep: clamped + DART SID0 disabled before sleep */
     WDFWORKITEM ResumeWork;
+    WDFWAITLOCK StandbyLock;
+    WDFWORKITEM StandbyWork;
+    PCALLBACK_OBJECT SleepGateObject;
+    PVOID SleepGateRegistration;
+    APPLE_SOC_SLEEP_GATE *volatile SleepGate;
+    PVOID DisplayStateHandle;
+    volatile LONG DisplayOff;
+    BOOLEAN (*StandbyQuiet[2])(PVOID Context, BOOLEAN Enter);
+    PVOID StandbyContext[2];
 } BUS_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BUS_CONTEXT,BusContext)
 typedef struct _CHILD_CONTEXT {
@@ -216,42 +230,47 @@ static int Authenticate(void *Context,const void *Firmware,size_t Length) {
 }
 static ULONG BusDetectAdtChipId(void) {
 #if defined(_M_ARM64)
-    PHYSICAL_ADDRESS adtPhys;
-    uint64_t mmfr0=(uint64_t)_ReadStatusReg(ARM64_SYSREG(3,0,0,7,0));
-    uint64_t adtPa=AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-    const uint8_t *probe;ULONG chipId=0;
-    adtPhys.QuadPart=(LONGLONG)adtPa;
-    probe=(const uint8_t *)MmMapIoSpaceEx(adtPhys,APPLE_ADT_PROBE_BYTES,PAGE_READONLY);
-    if(!probe)return 0;
-    chipId=AppleAdtDetectChipId(probe,APPLE_ADT_PROBE_BYTES);
-    MmUnmapIoSpace((PVOID)probe,APPLE_ADT_PROBE_BYTES);
-    return chipId;
+    return AppleAdtWinDetectChipId();
 #else
     return 0;
 #endif
 }
+#if defined(_M_ARM64)
+static VOID BusReadLiveAdtN1Windows(APPLE_CENTAURI_ADT_WINDOWS *Out) {
+    ULONG chipId;
+    APPLE_ADT_WIN_MAP full;
+    if(!Out)return;
+    RtlZeroMemory(Out,sizeof(*Out));
+    chipId=BusDetectAdtChipId();
+    if(chipId==0u)return;
+    if(AppleAdtWinMapForChip(chipId,&full)) {
+        int found=AppleCentauriAdtDiscoverWindows(full.Bytes,full.Size,Out);
+        AppleAdtWinUnmap(&full);
+        if(found)return;
+    }
+    if(AppleCentauriIsN1CapableChipId(chipId)) {
+        Out->Valid=1u;
+        Out->ChipId=chipId;
+        Out->IsGen3Apcie=(chipId==0x8152u)?1u:0u;
+        Out->HasLiveWindows=0u;
+    }
+}
+#endif
 static VOID BusReadLiveAdtIdentity(BUS_CONTEXT *b,ULONG *AdtBoardIdOut) {
     if(AdtBoardIdOut)*AdtBoardIdOut=0;
     b->TargetType[0]='\0';
 #if defined(_M_ARM64) || defined(__aarch64__)
     {
-        PHYSICAL_ADDRESS adtPhys;
-        uint64_t mmfr0=(uint64_t)_ReadStatusReg(ARM64_SYSREG(3,0,0,7,0));
-        uint64_t adtPa=AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-        const uint8_t *probe;const uint8_t *full;uint32_t chipId,mapBytes,boardId=0;
-        adtPhys.QuadPart=(LONGLONG)adtPa;
-        probe=(const uint8_t *)MmMapIoSpaceEx(adtPhys,APPLE_ADT_PROBE_BYTES,PAGE_READONLY);
-        if(!probe)return;
-        chipId=AppleAdtDetectChipId(probe,APPLE_ADT_PROBE_BYTES);
-        (void)AppleAdtQueryTargetType(probe,APPLE_ADT_PROBE_BYTES,b->TargetType,sizeof(b->TargetType),1u);
-        MmUnmapIoSpace((PVOID)probe,APPLE_ADT_PROBE_BYTES);
-        if(chipId!=0u && AdtBoardIdOut) {
-            mapBytes=AppleAdtMapBytesForChip(chipId);
-            full=(const uint8_t *)MmMapIoSpaceEx(adtPhys,mapBytes,PAGE_READONLY);
-            if(full) {
-                if(AppleAdtDetectBoardId(full,mapBytes,&boardId))*AdtBoardIdOut=boardId;
-                MmUnmapIoSpace((PVOID)full,mapBytes);
-            }
+        APPLE_ADT_WIN_MAP probe;
+        APPLE_ADT_WIN_MAP full;
+        uint32_t chipId,boardId=0;
+        if(!AppleAdtWinMapProbe(&probe))return;
+        chipId=probe.ChipId;
+        (void)AppleAdtQueryTargetType(probe.Bytes,probe.Size,b->TargetType,sizeof(b->TargetType),1u);
+        AppleAdtWinUnmap(&probe);
+        if(chipId!=0u && AdtBoardIdOut && AppleAdtWinMapForChip(chipId,&full)) {
+            if(AppleAdtDetectBoardId(full.Bytes,full.Size,&boardId))*AdtBoardIdOut=boardId;
+            AppleAdtWinUnmap(&full);
         }
     }
 #else
@@ -548,7 +567,10 @@ static VOID BusRecover(PVOID Context,ULONG Function,ULONG Reason,BOOLEAN Capture
     rec[0]=0x31594243u;rec[1]++;rec[3]=Function;rec[4]=Reason;
     for(i=0;i<4;i++){LONGLONG t=(LONGLONG)rec[6+2*i]|((LONGLONG)rec[7+2*i]<<32);if(t && now.QuadPart-t<BUS_RECOVERY_WINDOW)recent++;}
     if(InterlockedExchange(&b->RecoveryRequested,1))outcome=3;
-    else if(recent>=BUS_RECOVERY_LIMIT)outcome=2;
+    else if(recent>=BUS_RECOVERY_LIMIT) {
+        outcome=2;
+        (void)InterlockedExchange(&b->RecoveryRequested,0);
+    }
     else outcome=1;
     if(outcome!=1)rec[2]++;
     else{for(i=3;i>0;i--){rec[6+2*i]=rec[4+2*i];rec[7+2*i]=rec[5+2*i];}rec[6]=now.LowPart;rec[7]=(ULONG)now.HighPart;}
@@ -558,28 +580,159 @@ static VOID BusRecover(PVOID Context,ULONG Function,ULONG Reason,BOOLEAN Capture
     if(CaptureCrash)BusRecordCrash(b,Function,Reason);
     WdfDeviceSetFailed(b->Device,WdfDeviceFailedAttemptRestart);
 }
+static VOID BusStandbyRegister(PVOID Context,ULONG Function,BOOLEAN (*Quiet)(PVOID,BOOLEAN),PVOID QuietContext) {
+    BUS_CONTEXT *b=Context;
+    if(!b || Function<1 || Function>2)return;
+    WdfWaitLockAcquire(b->StandbyLock,NULL);
+    b->StandbyQuiet[Function-1]=Quiet;
+    b->StandbyContext[Function-1]=Quiet?QuietContext:NULL;
+    WdfWaitLockRelease(b->StandbyLock);
+    if(Quiet && b->StandbyWork)WdfWorkItemEnqueue(b->StandbyWork);
+}
+static VOID BusGateCallback(PVOID Context,PVOID Argument1,PVOID Argument2) {
+    BUS_CONTEXT *b=Context;APPLE_SOC_SLEEP_GATE *g=Argument2;
+    if(!b || !g)return;
+    if(Argument1==APPLE_SOC_SLEEP_GATE_ANNOUNCE || Argument1==APPLE_SOC_SLEEP_GATE_QUERY) {
+        if(g->Version==APPLE_SOC_SLEEP_GATE_VERSION && g->Size>=APPLE_SOC_SLEEP_GATE_BASE_SIZE) {
+            InterlockedExchangePointer((PVOID volatile *)&b->SleepGate,g);
+            if(Argument1==APPLE_SOC_SLEEP_GATE_QUERY && b->StandbyWork)
+                WdfWorkItemEnqueue(b->StandbyWork);
+        }
+    } else if(Argument1==APPLE_SOC_SLEEP_GATE_LOOK) {
+        if(b->StandbyClamped && !g->EpochActive && b->StandbyWork)
+            WdfWorkItemEnqueue(b->StandbyWork);
+    }
+}
+static NTSTATUS BusDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context)
+{
+    BUS_CONTEXT *b=Context;LONG off;
+    if(!b || !SettingGuid || !Value || ValueLength<sizeof(ULONG))return STATUS_SUCCESS;
+    if(!RtlEqualMemory(SettingGuid,&kBusGuidConsoleDisplayState,sizeof(GUID)))return STATUS_SUCCESS;
+    off=(*(const ULONG *)Value==0u)?1:0;
+    InterlockedExchange(&b->DisplayOff,off);
+    if(b->StandbyWork)WdfWorkItemEnqueue(b->StandbyWork);
+    return STATUS_SUCCESS;
+}
+static VOID BusStandbyOpen(BUS_CONTEXT *b) {
+    if(!b->SleepGateRegistration) {
+        OBJECT_ATTRIBUTES oa;UNICODE_STRING name;APPLE_SOC_SLEEP_GATE *gate=NULL;
+        RtlInitUnicodeString(&name,APPLE_SOC_SLEEP_GATE_CALLBACK_NAME);
+        InitializeObjectAttributes(&oa,&name,OBJ_CASE_INSENSITIVE|OBJ_PERMANENT|OBJ_KERNEL_HANDLE,NULL,NULL);
+        if(NT_SUCCESS(ExCreateCallback(&b->SleepGateObject,&oa,TRUE,TRUE))) {
+            b->SleepGateRegistration=ExRegisterCallback(b->SleepGateObject,BusGateCallback,b);
+            if(!b->SleepGateRegistration) {
+                ObDereferenceObject(b->SleepGateObject);b->SleepGateObject=NULL;
+            } else {
+                ExNotifyCallback(b->SleepGateObject,APPLE_SOC_SLEEP_GATE_HELLO,&gate);
+                if(gate && gate->Version==APPLE_SOC_SLEEP_GATE_VERSION && gate->Size>=APPLE_SOC_SLEEP_GATE_BASE_SIZE)
+                    InterlockedExchangePointer((PVOID volatile *)&b->SleepGate,gate);
+            }
+        }
+    }
+    if(!b->DisplayStateHandle) {
+        if(!NT_SUCCESS(PoRegisterPowerSettingCallback(
+                WdfDeviceWdmGetDeviceObject(b->Device),
+                &kBusGuidConsoleDisplayState,BusDisplayStateCallback,b,&b->DisplayStateHandle)))
+            b->DisplayStateHandle=NULL;
+    }
+}
+static VOID BusStandbyClose(BUS_CONTEXT *b) {
+    if(b->DisplayStateHandle) {
+        PoUnregisterPowerSettingCallback(b->DisplayStateHandle);
+        b->DisplayStateHandle=NULL;
+    }
+    if(b->SleepGateRegistration) {
+        ExUnregisterCallback(b->SleepGateRegistration);
+        b->SleepGateRegistration=NULL;
+    }
+    if(b->SleepGateObject) {
+        ObDereferenceObject(b->SleepGateObject);
+        b->SleepGateObject=NULL;
+    }
+    InterlockedExchangePointer((PVOID volatile *)&b->SleepGate,NULL);
+}
+static VOID BusStandbyWork(WDFWORKITEM Item) {
+    BUS_CONTEXT *b=BusContext(WdfWorkItemGetParentObject(Item));
+    APPLE_SOC_SLEEP_GATE *g;
+    BOOLEAN displayOff,epochActive,missing=FALSE,q0Done=FALSE,q1Done=FALSE;
+    BOOLEAN (*q0)(PVOID,BOOLEAN),(*q1)(PVOID,BOOLEAN);
+    PVOID c0,c1;int rc;
+    WdfWaitLockAcquire(b->StandbyLock,NULL);
+    g=(APPLE_SOC_SLEEP_GATE *)InterlockedCompareExchangePointer((PVOID volatile *)&b->SleepGate,NULL,NULL);
+    displayOff=InterlockedCompareExchange(&b->DisplayOff,0,0)!=0;
+    epochActive=g!=NULL && g->EpochActive!=0 && g->GenerationValid!=0;
+    if(b->StandbyClamped) {
+        if(!b->Closing && (!displayOff || !epochActive)) {
+            if(!InterlockedExchange(&b->ResumeRequested,1) && b->ResumeWork) {
+                WdfWorkItemEnqueue(b->ResumeWork);BusMark(b,0x18,STATUS_SUCCESS);
+            }
+        }
+        WdfWaitLockRelease(b->StandbyLock);return;
+    }
+    if(!displayOff || !epochActive || b->Closing || b->Suspended || !b->ResourcesHeld ||
+       !b->Provider.OwnerHeld || b->Provider.Core.phase!=CEN_READY) {
+        WdfWaitLockRelease(b->StandbyLock);return;
+    }
+    q0=b->StandbyQuiet[0];c0=b->StandbyContext[0];
+    q1=b->StandbyQuiet[1];c1=b->StandbyContext[1];
+    WdfWaitLockAcquire(b->Lock,NULL);
+    if((b->Provider.Leases[0].Live && !q0) || (b->Provider.Leases[1].Live && !q1))missing=TRUE;
+    WdfWaitLockRelease(b->Lock);
+    if(missing){WdfWaitLockRelease(b->StandbyLock);return;}
+    if(q0) {
+        if(!q0(c0,TRUE)){WdfWaitLockRelease(b->StandbyLock);return;}
+        q0Done=TRUE;
+    }
+    if(q1) {
+        if(!q1(c1,TRUE)) {
+            if(q0Done)(void)q0(c0,FALSE);
+            WdfWaitLockRelease(b->StandbyLock);return;
+        }
+        q1Done=TRUE;
+    }
+    displayOff=InterlockedCompareExchange(&b->DisplayOff,0,0)!=0;
+    epochActive=g->EpochActive!=0 && g->GenerationValid!=0;
+    WdfWaitLockAcquire(b->Lock,NULL);
+    if(b->Closing || b->Suspended || !b->ResourcesHeld || !b->Provider.OwnerHeld ||
+       b->Provider.Core.phase!=CEN_READY || !displayOff || !epochActive ||
+       (b->Provider.Leases[0].Live && !q0Done) ||
+       (b->Provider.Leases[1].Live && !q1Done)) {
+        WdfWaitLockRelease(b->Lock);
+        if(q1Done)(void)q1(c1,FALSE);
+        if(q0Done)(void)q0(c0,FALSE);
+        WdfWaitLockRelease(b->StandbyLock);return;
+    }
+    rc=cen_core_standby_quiesce(&b->Provider.Core);
+    if(rc==CEN_OK) {
+        b->StandbyClamped=TRUE;
+        b->Provider.Closing=TRUE;
+        BusMark(b,0x17,STATUS_SUCCESS);
+        WdfWaitLockRelease(b->Lock);
+        if(InterlockedCompareExchange(&b->DisplayOff,0,0)==0 || !g->EpochActive) {
+            if(!InterlockedExchange(&b->ResumeRequested,1) && b->ResumeWork) {
+                WdfWorkItemEnqueue(b->ResumeWork);BusMark(b,0x18,STATUS_SUCCESS);
+            }
+        }
+    } else {
+        BusMark(b,0x19,STATUS_DEVICE_HARDWARE_ERROR);
+        WdfWaitLockRelease(b->Lock);
+        if(!InterlockedExchange(&b->ResumeRequested,1) && b->ResumeWork)
+            WdfWorkItemEnqueue(b->ResumeWork);
+    }
+    WdfWaitLockRelease(b->StandbyLock);
+}
 NTSTATUS BusQueryStop(WDFDEVICE Device){BusMark(BusContext(Device),0x01,STATUS_SUCCESS);return STATUS_SUCCESS;}
 NTSTATUS BusQueryRemove(WDFDEVICE Device){BusMark(BusContext(Device),0x02,STATUS_SUCCESS);return STATUS_SUCCESS;}
 VOID BusSurpriseRemoval(WDFDEVICE Device){BusMark(BusContext(Device),0x03,STATUS_SUCCESS);}
 NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
-    typedef struct {
-        ULONG ChipId;
-        ULONG DefaultBoardId;
-        unsigned IsT8152;
-        UINT64 Bases[6];
-        UINT64 PadRangeStart;
-        UINT64 PadRangeEnd;
-    } BUS_MMIO_PROFILE;
-    static const BUS_MMIO_PROFILE kProfiles[3]={
-        {0x8142u,0x24u,0u,{0x1cb0000000ULL,0x488000000ULL,0x488028000ULL,0x48f010000ULL,0x39a000300ULL,0xb80000000ULL},0ULL,0ULL},
-        {0x8152u,0x22u,1u,{0x1cb0000000ULL,0x388000000ULL,0x388028000ULL,0x38f010000ULL,0ULL,0xb80000000ULL},0x31a000000ULL,0x31a044000ULL},
-        {0x6050u,0x22u,0u,{0x1cb0000000ULL,0x410000000ULL,0x410028000ULL,0x417010000ULL,0ULL,0xb80000000ULL},0x29c000000ULL,0x29c044000ULL},
-    };
     BUS_CONTEXT *b=BusContext(Device);
-    ULONG i,j,p,count,memCount=0,phase,seen[3]={0,0,0},seenFallback=0,adtChip=0,chosenProfile=3u;
-    UINT64 matchedBases[3][6];
-    UINT64 fallbackBases[6]={0,0,0,0,0,0};
-    BOOLEAN fallbackValid=TRUE;
+    ULONG i,count,memCount=0,phase;
+    UINT64 crsBases[6]={0,0,0,0,0,0};
+    ULONG crsLens[6]={0,0,0,0,0,0};
     NTSTATUS status;
     struct cen_pcie_io io={b,ReadPcie,WritePcie,DelayUs,NowUs,Relink};
     struct cen_host host={b,Allocate,Free,ReadCore,WriteCore,Barrier,DelayMs,Quiet,PrepareRadio,Cycle,Authenticate};
@@ -587,15 +740,20 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     if(b->ResourcesHeld)return STATUS_INVALID_DEVICE_STATE;
     /* A completed stop (resources released) may be followed by a new start on
      * the same device object, e.g. a PnP stop/start; it starts clean. */
-    if(b->Closing){BusMark(b,0x30,STATUS_SUCCESS);b->Closing=FALSE;(void)InterlockedExchange(&b->RecoveryRequested,0);}
+    if(b->Closing){
+        BusMark(b,0x30,STATUS_SUCCESS);
+        b->Closing=FALSE;
+        b->InitialDrain=FALSE;
+        b->ColdAdmitted=FALSE;
+        b->Suspended=FALSE;
+        b->StandbyClamped=FALSE;
+        (void)InterlockedExchange(&b->RecoveryRequested,0);
+        (void)InterlockedExchange(&b->ResumeRequested,0);
+    }
     count=WdfCmResourceListGetCount(Translated);
     if(count<6 || count>24 || WdfCmResourceListGetCount(Raw)!=count)return STATUS_DEVICE_CONFIGURATION_ERROR;
-    for(p=0;p<3;p++)for(j=0;j<6;j++)matchedBases[p][j]=kProfiles[p].Bases[j];
     for(i=0;i<count;i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR raw=WdfCmResourceListGetDescriptor(Raw,i),r=WdfCmResourceListGetDescriptor(Translated,i);
-        UINT64 start;
-        ULONG len;
-        BOOLEAN matchedProfile=FALSE,matchedSize=FALSE;
         if(!raw || !r || raw->Type!=r->Type)return STATUS_DEVICE_CONFIGURATION_ERROR;
         /* ACPI private metadata is opaque, not another owned address range. */
         if(r->Type==CmResourceTypeDevicePrivate)continue;
@@ -604,71 +762,99 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
            raw->Flags!=CM_RESOURCE_MEMORY_READ_WRITE || r->Flags!=CM_RESOURCE_MEMORY_READ_WRITE ||
            raw->ShareDisposition!=CmResourceShareDeviceExclusive ||
            r->ShareDisposition!=CmResourceShareDeviceExclusive)return STATUS_DEVICE_CONFIGURATION_ERROR;
+        if(memCount>=6u)return STATUS_DEVICE_CONFIGURATION_ERROR;
+        crsBases[memCount]=(UINT64)r->u.Memory.Start.QuadPart;
+        crsLens[memCount]=r->u.Memory.Length;
         memCount++;
-        start=(UINT64)r->u.Memory.Start.QuadPart;
-        len=r->u.Memory.Length;
-        for(p=0;p<3;p++) {
+    }
+    if(memCount!=6u)return STATUS_DEVICE_CONFIGURATION_ERROR;
+#if defined(_M_ARM64)
+    {
+        APPLE_CENTAURI_ADT_WINDOWS adtWin;
+        uint32_t outChip=0u,outBoard=0u,outIsT8152=0u;
+        BusReadLiveAdtN1Windows(&adtWin);
+        if(!AppleCentauriValidateCrsWindows(crsBases,(const uint32_t *)crsLens,memCount,
+                                            adtWin.Valid?&adtWin:NULL,
+                                            b->WindowBases,&outChip,&outBoard,&outIsT8152))
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        b->ChipId=outChip;
+        b->Pcie.t8152=outIsT8152;
+        config.chip=outChip;
+        config.board=outBoard;
+    }
+#else
+    {
+        typedef struct {
+            ULONG ChipId;
+            ULONG DefaultBoardId;
+            unsigned IsT8152;
+            UINT64 Bases[6];
+            UINT64 PadRangeStart;
+            UINT64 PadRangeEnd;
+        } BUS_MMIO_PROFILE;
+        static const BUS_MMIO_PROFILE kProfiles[3]={
+            {0x8142u,0x24u,0u,{0x1cb0000000ULL,0x488000000ULL,0x488028000ULL,0x48f010000ULL,0x39a000300ULL,0xb80000000ULL},0ULL,0ULL},
+            {0x8152u,0x22u,1u,{0x1cb0000000ULL,0x388000000ULL,0x388028000ULL,0x38f010000ULL,0ULL,0xb80000000ULL},0x31a000000ULL,0x31a044000ULL},
+            {0x6050u,0x22u,0u,{0x1cb0000000ULL,0x410000000ULL,0x410028000ULL,0x417010000ULL,0ULL,0xb80000000ULL},0x29c000000ULL,0x29c044000ULL},
+        };
+        ULONG j,p,seenFallback=0u,adtChip=0u,chosenProfile=3u;
+        UINT64 slotBases[6]={0,0,0,0,0,0};
+        for(i=0;i<6;i++) {
+            BOOLEAN matchedSize=FALSE;
             for(j=0;j<6;j++) {
-                BOOLEAN hit=(j==4 && kProfiles[p].PadRangeEnd!=0ULL)
-                    ? (len==Sizes[4] && (start&3ULL)==0ULL &&
-                       start>=kProfiles[p].PadRangeStart && start<kProfiles[p].PadRangeEnd)
-                    : (start==kProfiles[p].Bases[j] && len==Sizes[j]);
-                if(hit) {
-                    if(seen[p]&(1u<<j))return STATUS_DEVICE_CONFIGURATION_ERROR;
-                    matchedBases[p][j]=start;
-                    seen[p]|=1u<<j;
-                    matchedProfile=TRUE;
+                if(crsLens[i]==Sizes[j]) {
+                    UINT64 alignMask=(j==4)?3ULL:0xfffULL;
+                    if((seenFallback&(1u<<j))!=0u || crsBases[i]<0x100000000ULL ||
+                       (crsBases[i]&alignMask)!=0ULL || crsBases[i]>UINT64_MAX-(UINT64)crsLens[i])
+                        return STATUS_DEVICE_CONFIGURATION_ERROR;
+                    seenFallback|=1u<<j;
+                    slotBases[j]=crsBases[i];
+                    matchedSize=TRUE;
                     break;
                 }
             }
+            if(!matchedSize)return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
-        /* Track unique-size/alignment match for ADT-gated SoC fallback. */
-        for(j=0;j<6;j++) {
-            if(len==Sizes[j]) {
-                UINT64 alignMask=(j==4)?3ULL:0xfffULL;
-                if((seenFallback&(1u<<j))!=0u || start<0x100000000ULL ||
-                   (start&alignMask)!=0ULL || start>UINT64_MAX-(UINT64)len) {
-                    fallbackValid=FALSE;
-                } else {
-                    seenFallback|=1u<<j;
-                    fallbackBases[j]=start;
-                }
-                matchedSize=TRUE;
-                break;
-            }
-        }
-        if(!matchedSize)fallbackValid=FALSE;
-        if(!matchedProfile && !fallbackValid)return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
-    if(memCount!=6)return STATUS_DEVICE_CONFIGURATION_ERROR;
-    for(p=0;p<3;p++)if(seen[p]==0x3fu){chosenProfile=p;break;}
-    adtChip=BusDetectAdtChipId();
-    if(chosenProfile<3u) {
-        for(j=0;j<6;j++)b->WindowBases[j]=matchedBases[chosenProfile][j];
-        b->Pcie.t8152=kProfiles[chosenProfile].IsT8152;
-        b->ChipId=kProfiles[chosenProfile].ChipId;
-        if(b->ChipId==0x6050u && adtChip==0x6051u)b->ChipId=0x6051u;
-        config.chip=b->ChipId;
-        config.board=kProfiles[chosenProfile].DefaultBoardId;
-    } else {
-        /* ADT-gated size/alignment fallback for future/variant N1 SoC layouts. */
-        if(!fallbackValid || seenFallback!=0x3fu)return STATUS_DEVICE_CONFIGURATION_ERROR;
-        if(adtChip!=0x8142u && adtChip!=0x8152u && adtChip!=0x6050u && adtChip!=0x6051u)
-            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        if(seenFallback!=0x3fu)return STATUS_DEVICE_CONFIGURATION_ERROR;
         for(i=0;i<6;i++) {
-            UINT64 endI=fallbackBases[i]+(UINT64)Sizes[i];
+            UINT64 endI=slotBases[i]+(UINT64)Sizes[i];
             for(j=i+1;j<6;j++) {
-                UINT64 endJ=fallbackBases[j]+(UINT64)Sizes[j];
-                if(fallbackBases[i]<endJ && fallbackBases[j]<endI)
+                UINT64 endJ=slotBases[j]+(UINT64)Sizes[j];
+                if(slotBases[i]<endJ && slotBases[j]<endI)
                     return STATUS_DEVICE_CONFIGURATION_ERROR;
             }
         }
-        for(j=0;j<6;j++)b->WindowBases[j]=fallbackBases[j];
-        b->Pcie.t8152=(adtChip==0x8152u)?1u:0u;
-        b->ChipId=adtChip;
-        config.chip=b->ChipId;
-        config.board=(adtChip==0x8142u)?0x24u:0x22u;
+        for(p=0;p<3;p++) {
+            BOOLEAN match=TRUE;
+            for(j=0;j<6;j++) {
+                BOOLEAN hit=(j==4 && kProfiles[p].PadRangeEnd!=0ULL)
+                    ? (slotBases[4]>=kProfiles[p].PadRangeStart && slotBases[4]<kProfiles[p].PadRangeEnd)
+                    : (slotBases[j]==kProfiles[p].Bases[j]);
+                if(!hit){match=FALSE;break;}
+            }
+            if(match){chosenProfile=p;break;}
+        }
+        adtChip=BusDetectAdtChipId();
+        if(chosenProfile<3u) {
+            for(j=0;j<6;j++)b->WindowBases[j]=slotBases[j];
+            b->Pcie.t8152=kProfiles[chosenProfile].IsT8152;
+            b->ChipId=kProfiles[chosenProfile].ChipId;
+            if(b->ChipId==0x6050u && adtChip==0x6051u)b->ChipId=0x6051u;
+            config.chip=b->ChipId;
+            config.board=kProfiles[chosenProfile].DefaultBoardId;
+        } else {
+            BOOLEAN n1Capable=(adtChip==0x8142u ||
+                               (adtChip>=0x8152u && adtChip<=0x8fffu) ||
+                               (adtChip>=0x6050u && adtChip<=0x6fffu));
+            if(!n1Capable)return STATUS_DEVICE_CONFIGURATION_ERROR;
+            for(j=0;j<6;j++)b->WindowBases[j]=slotBases[j];
+            b->Pcie.t8152=(adtChip==0x8152u)?1u:0u;
+            b->ChipId=adtChip;
+            config.chip=b->ChipId;
+            config.board=(adtChip==0x8142u)?0x24u:0x22u;
+        }
     }
+#endif
     status=LoadFirmware(b);if(!NT_SUCCESS(status)){Unmap(b);return status;}
     config.board=b->BoardId;
     config.fw_rev=FirmwareRevision(b->Firmware,b->FirmwareLength);
@@ -677,6 +863,17 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     b->ResourcesHeld=TRUE;
     /* Pin all transport resources before the first hardware mutation. */
     WdfObjectReference(Device);
+    /* After a SoC sleep (or prior clamp), PERST# is held low and PORT_APPCLK
+     * may be off: ask EL2 to relink before cen_pcie_init() touches ECAM. */
+    {
+        uint32_t pad=0;
+        if(ReadPcie(b,CEN_PAD,0,0,4,&pad)==0 && (pad&15u)==2u) {
+            uint32_t info[4]={0};
+            int r=Relink(b,info);
+            b->Pcie.relinked=r==0?3u:r>0?1u:2u;
+            for(i=0;i<4;i++)b->Pcie.relink_info[i]=info[i];
+        }
+    }
     if(cen_pcie_init(&b->Pcie,&io)){phase=1;status=STATUS_DEVICE_HARDWARE_ERROR;}
     else if(MapBar(b,0)){phase=2;status=STATUS_DEVICE_HARDWARE_ERROR;}
     else {
@@ -685,9 +882,10 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
         else {
             phase=4;status=CenPlatformProviderInitialize(&b->Provider,Device,b->Lock,&host,&config);
             b->Provider.Recover=BusRecover;b->Provider.RecoverContext=b;
+            b->Provider.Standby=BusStandbyRegister;b->Provider.StandbyContext=b;
             if(NT_SUCCESS(status)){phase=5;status=CenPlatformProviderBoot(&b->Provider,b->Firmware,b->FirmwareLength);}
             if(NT_SUCCESS(status)){phase=6;status=MakeChildren(b);}
-            if(NT_SUCCESS(status))phase=0;
+            if(NT_SUCCESS(status)){phase=0;BusStandbyOpen(b);}
         }
     }
     RecordStart(Device,b,phase,status);
@@ -695,6 +893,8 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
 }
 NTSTATUS BusRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
     BUS_CONTEXT *b=BusContext(Device);NTSTATUS status;UNREFERENCED_PARAMETER(Resources);b->Closing=TRUE;
+    BusStandbyClose(b);
+    if(b->StandbyWork)WdfWorkItemFlush(b->StandbyWork);
     BusMark(b,0x20,STATUS_SUCCESS);
     if(!b->ResourcesHeld){Unmap(b);BusMark(b,0x24,STATUS_SUCCESS);return STATUS_SUCCESS;}
     if(InterlockedCompareExchange(&b->ConfigReferences,0,0)){BusMark(b,0x21,STATUS_DEVICE_BUSY);return STATUS_DEVICE_BUSY;}
@@ -703,6 +903,12 @@ NTSTATUS BusRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
         BusMark(b,0x23,status);if(!NT_SUCCESS(status))return status;
     } else {
         status=CenPlatformProviderStop(&b->Provider);BusMark(b,0x22,status);if(!NT_SUCCESS(status))return status;
+    }
+    if(b->StandbyClamped) {
+        /* GPIO0 is always clocked: ensure PERST# remains asserted without touching PORT/ECAM. */
+        uint32_t pad=0;
+        if(ReadPcie(b,CEN_PAD,0,0,4,&pad)==0)
+            (void)WritePcie(b,CEN_PAD,0,0,4,(pad&~15u)|2u);
     }
     Unmap(b);WdfObjectDereference(Device);BusMark(b,0x24,STATUS_SUCCESS);return STATUS_SUCCESS;
 }
@@ -730,7 +936,7 @@ static VOID BusResumeRestart(WDFWORKITEM Item) {
 NTSTATUS BusD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
     BUS_CONTEXT *b=BusContext(Device);
     BOOLEAN needReload=FALSE;
-    if(b->Suspended) {
+    if(b->Suspended || b->StandbyClamped) {
         b->Suspended=FALSE;b->WarmSuspended=FALSE;needReload=TRUE;
     } else if(b->WarmSuspended) {
         b->WarmSuspended=FALSE;
@@ -745,7 +951,7 @@ NTSTATUS BusD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
     if(needReload) {
         /* No new leases and no consumer recovery calls on this load. */
         WdfWaitLockAcquire(b->Lock,NULL);b->Provider.Closing=TRUE;WdfWaitLockRelease(b->Lock);
-        if(!InterlockedExchange(&b->RecoveryRequested,1) && b->ResumeWork) {
+        if(!InterlockedExchange(&b->ResumeRequested,1) && b->ResumeWork) {
             WdfWorkItemEnqueue(b->ResumeWork);BusMark(b,0x11,(NTSTATUS)Previous);
         } else BusMark(b,0x14,(NTSTATUS)Previous);
         return STATUS_SUCCESS;
@@ -762,7 +968,7 @@ NTSTATUS BusD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
         if(WdfDeviceGetSystemPowerAction(Device)==PowerActionHibernate ||
            WdfDeviceGetSystemPowerAction(Device)==PowerActionShutdownOff) {
             WdfWaitLockAcquire(b->Lock,NULL);
-            status=Quiet(b,-1)?STATUS_DEVICE_HARDWARE_ERROR:STATUS_SUCCESS;
+            status=b->StandbyClamped?STATUS_SUCCESS:(Quiet(b,-1)?STATUS_DEVICE_HARDWARE_ERROR:STATUS_SUCCESS);
             WdfWaitLockRelease(b->Lock);
             /* S9: a failed clamp still reloads on D0; release retries the drain. */
             b->Suspended=TRUE;b->WarmSuspended=FALSE;BusMark(b,0x12,status);
@@ -786,7 +992,12 @@ NTSTATUS BusAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
         WDF_WORKITEM_CONFIG work;WDF_WORKITEM_CONFIG_INIT(&work,BusResumeRestart);
         WDF_OBJECT_ATTRIBUTES_INIT(&a);a.ParentObject=device;
         status=WdfWorkItemCreate(&work,&a,&b->ResumeWork);if(!NT_SUCCESS(status))return status;
+        WDF_WORKITEM_CONFIG_INIT(&work,BusStandbyWork);
+        WDF_OBJECT_ATTRIBUTES_INIT(&a);a.ParentObject=device;
+        status=WdfWorkItemCreate(&work,&a,&b->StandbyWork);if(!NT_SUCCESS(status))return status;
     }
+    WDF_OBJECT_ATTRIBUTES_INIT(&a);a.ParentObject=device;
+    status=WdfWaitLockCreate(&a,&b->StandbyLock);if(!NT_SUCCESS(status))return status;
     WDF_OBJECT_ATTRIBUTES_INIT(&a);a.ParentObject=device;return WdfWaitLockCreate(&a,&b->Lock);
 }
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver,PUNICODE_STRING Registry) {

@@ -88,7 +88,8 @@ static void oa_caps_16_vs_17(void)
     s16_fill = oa_query_segments(segs, &n16, 1u);
     int ok16 = NT_SUCCESS(s16_cnt) && NT_SUCCESS(s16_fill) && n16 == 1u &&
                segs[0].Flags.Aperture == 1u && segs[0].Flags.Use64KBPages == 1u &&
-               segs[0].Flags.NonLocalBudgetGroup == 1u && segs[0].Flags.DirectFlip == 1u;
+               segs[0].Flags.LocalBudgetGroup == 1u && segs[0].Flags.NonLocalBudgetGroup == 0u &&
+               segs[0].Flags.DirectFlip == 1u;
 
     /* 17-resource GPUP (G17LocalPoolReady == 1, 1 GiB pool): NbSegment == 2,
      * Segment 1 has DirectFlip == 1 (Pillar 3 unified direct scanout), Segment 2

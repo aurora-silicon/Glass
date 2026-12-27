@@ -263,6 +263,7 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
 
         status = AppleMcaAmpOutputEnableAll(Adapter, auth);
         if (!NT_SUCCESS(status)) {
+            (VOID)AppleMcaAmpOutputDisableAll(Adapter);
             AppleMcaSafetySetOutputActive(Adapter, FALSE);
             Adapter->Telemetry.RenderStatus = status;
             goto fail;
@@ -895,7 +896,12 @@ VOID AppleMcaRenderRefillLocked(PNTASI_MCA_ADAPTER Adapter)
         return;
     }
 
-    for (k = 0; k < periods; k++) {
+    for (k = 0; k < periods && ren->Ring.queued < NTASI_MCA_RENDER_MAX_INFLIGHT; k++) {
+        if (!NT_SUCCESS(AppleMcaDmaQueueRenderPeriod(Adapter, ren))) {
+            break;
+        }
+    }
+    while (ren->Ring.queued < NTASI_MCA_RENDER_MAX_INFLIGHT && !ren->Ring.faulted) {
         if (!NT_SUCCESS(AppleMcaDmaQueueRenderPeriod(Adapter, ren))) {
             break;
         }
@@ -929,7 +935,12 @@ VOID AppleMcaHeadphoneRefillLocked(PNTASI_MCA_ADAPTER Adapter)
         return;
     }
 
-    for (k = 0; k < periods; k++) {
+    for (k = 0; k < periods && ren->Ring.queued < NTASI_MCA_RENDER_MAX_INFLIGHT; k++) {
+        if (!NT_SUCCESS(AppleMcaDmaQueueRenderPeriod(Adapter, ren))) {
+            break;
+        }
+    }
+    while (ren->Ring.queued < NTASI_MCA_RENDER_MAX_INFLIGHT && !ren->Ring.faulted) {
         if (!NT_SUCCESS(AppleMcaDmaQueueRenderPeriod(Adapter, ren))) {
             break;
         }

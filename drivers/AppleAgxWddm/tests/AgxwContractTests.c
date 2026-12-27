@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "agxw_contract.h"
+#include "agxw_diagnostics.h"
 
 static int g_checks;
 
@@ -36,6 +37,20 @@ static void test_layout(void)
     check(offsetof(struct agxw_adapter_identity,
                    submit_private_max_version) == 44,
           "identity.submit_private_max_version at +44");
+    check(AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT == (UINT64_C(1) << 55),
+          "AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT pinned at bit 55");
+    check(AGXW_IDENTITY_FEAT_KMD_WB_OVERFLOW_CLEAN == (UINT64_C(1) << 56),
+          "AGXW_IDENTITY_FEAT_KMD_WB_OVERFLOW_CLEAN pinned at bit 56");
+    check(((AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT |
+            AGXW_IDENTITY_FEAT_KMD_WB_OVERFLOW_CLEAN) &
+           (AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC |
+            AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN |
+            AGXW_IDENTITY_FEAT_D3D11_TEST |
+            AGXW_IDENTITY_FEAT_D3D11_PRESENT |
+            AGXW_IDENTITY_FEAT_D3D11_ALL |
+            AGXW_IDENTITY_FEAT_D3D11_UMD |
+            AGXW_IDENTITY_FEAT_GATE_POLICY)) == 0u,
+          "new direct-WB identity feature bits disjoint from existing bits 57..63");
     check(sizeof(struct agxw_alloc_private) == 32, "alloc_private is 32 bytes");
     check(sizeof(struct agxw_context_private) == 24, "context_private is 24 bytes");
     check(sizeof(struct agxw_dma_header) == 16, "dma_header is 16 bytes");
@@ -1538,6 +1553,51 @@ static void test_submit_private(void)
     check(agxw_submit_private_derived_sync_mode(NULL) ==
               AGXW_SUBMIT_INPUT_SYNC_PUBLISH,
           "missing submit metadata retains conservative publication");
+
+    {
+        struct {
+            struct agxw_submit_private_v6 header;
+            struct agxw_submit_read_range read_ranges[1];
+        } v6;
+        const uint32_t v6_base =
+            AGXW_SUBMIT_READ_SET_COMPLETE |
+            AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE |
+            AGXW_SUBMIT_HOST_WRITES_RELEASED;
+        const uint32_t granular_cases[] = {
+            0u,
+            AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS,
+            AGXW_SUBMIT_SYNC_WC_SHADOWS,
+            AGXW_SUBMIT_SYNC_WB_SHADOWS,
+            AGXW_SUBMIT_SYNC_EXPLICIT_ONLY,
+            AGXW_SUBMIT_SYNC_WC_SHADOWS | AGXW_SUBMIT_SYNC_WB_SHADOWS,
+            AGXW_SUBMIT_SYNC_WC_SHADOWS | AGXW_SUBMIT_SYNC_EXPLICIT_ONLY,
+            AGXW_SUBMIT_V6_SYNC_FLAGS_MASK,
+        };
+
+        memset(&v6, 0, sizeof(v6));
+        v6.header.base.version = AGXW_SUBMIT_PRIVATE_VERSION_V6;
+        v6.header.base.struct_size = (uint32_t)sizeof(v6.header);
+        v6.header.read_range_count = 1u;
+        v6.header.primary_write_range_count = 0u;
+        v6.read_ranges[0].gpu_va = UINT64_C(0x1500000000);
+        v6.read_ranges[0].length = UINT64_C(0x10000);
+
+        for (size_t i = 0; i < sizeof(granular_cases) / sizeof(granular_cases[0]);
+             ++i) {
+            v6.header.base.flags = v6_base | granular_cases[i];
+            check(agxw_submit_private_validate(
+                      &v6.header.base, (uint32_t)sizeof(v6)) == 0,
+                  "version 6 accepts legacy and granular shadow-sync flags");
+            check(agxw_submit_private_host_writes_released(&v6.header.base),
+                  "version 6 preserves host_writes_released with granular sync flags");
+        }
+        v6.header.base.flags = v6_base | UINT32_C(0x00000200);
+        check(agxw_submit_private_validate(
+                  &v6.header.base, (uint32_t)sizeof(v6)) == -1,
+              "version 6 rejects unknown shadow-sync flag bit");
+        check(!agxw_submit_private_host_writes_released(&v6.header.base),
+              "version 6 refuses host_writes_released with unknown sync flag");
+    }
 }
 
 static void test_escape(void)

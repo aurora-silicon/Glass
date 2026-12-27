@@ -93,7 +93,7 @@
     {"name": "notify_power_state", "offset": 260, "size": 4, "type": "u32", "bitfield": "power_state", "doc": "v2. BATTERY_NOTIFY.PowerState as battc last armed it."},
     {"name": "notify_low_capacity_mwh", "offset": 264, "size": 4, "type": "u32", "doc": "v2. BATTERY_NOTIFY.LowCapacity as battc last armed it."},
     {"name": "notify_high_capacity_mwh", "offset": 268, "size": 4, "type": "u32", "doc": "v2. BATTERY_NOTIFY.HighCapacity as battc last armed it."},
-    {"name": "stale_limit_ms", "offset": 272, "size": 4, "type": "u32", "doc": "v2. NTASI_SMC_BATTERY_STALE_LIMIT_MS as this build was compiled with, so a decoder can apply the rule without knowing the constant."},
+    {"name": "stale_limit_ms", "offset": 272, "size": 4, "type": "u32", "doc": "v2. The staleness limit in use (ntasi_smc_battery_stale_limit_ms), so a decoder can apply the rule without knowing the constant."},
     {"name": "reserved1", "offset": 276, "size": 4, "type": "u32", "doc": "v2. Explicit tail padding."}
   ],
   "enums": {

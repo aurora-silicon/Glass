@@ -13,6 +13,7 @@
  */
 
 #include "agxw_contract.h"
+#include "agxw_diagnostics.h"
 
 /* Section 1 of agxw_agreement.h: the one package version, in every binary
  * that compiles this file (the kernel image, our D3D11 DLL, vulkan_asahi.dll).
@@ -599,7 +600,7 @@ static int agxw_submit_primary_validate(
         submit->in_sync_count != 0u || submit->out_sync_count != 0u ||
         submit->result_allocation != 0u ||
         (submit->flags & ~(AGXW_SUBMIT_HOST_WRITES_RELEASED |
-                           AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS)) !=
+                           AGXW_SUBMIT_V6_SYNC_FLAGS_MASK)) !=
             (AGXW_SUBMIT_READ_SET_COMPLETE |
              AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE) ||
         v6->read_range_count > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
@@ -876,7 +877,7 @@ int agxw_submit_private_host_writes_released(
         return 0;
     if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
         submit->struct_size == sizeof(struct agxw_submit_private_v6) &&
-        (submit->flags & ~AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS) == required_v6)
+        (submit->flags & ~AGXW_SUBMIT_V6_SYNC_FLAGS_MASK) == required_v6)
         return 1;
     return submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
            submit->struct_size == sizeof(struct agxw_submit_private_v5) &&
@@ -1111,9 +1112,6 @@ int agxw_escape_validate(const struct agxw_escape_header *escape,
         break;
     case AGXW_ESC_G13_PRESENT_FB:
         required = (uint32_t)sizeof(struct agxw_g13_present_fb);
-        break;
-    case AGXW_ESC_G13_PERF:
-        required = (uint32_t)sizeof(struct agxw_g13_perf_info);
         break;
     case AGXW_ESC_VIDEO_COMPLETE:
         required = (uint32_t)sizeof(struct agxw_video_complete);

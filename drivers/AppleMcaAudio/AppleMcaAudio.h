@@ -266,31 +266,30 @@
 #define NTASI_MCA_MIC_PERIOD_FRAMES 1024u
 #define NTASI_MCA_MIC_PERIODS       4u
 
-/* How often the capture rings are drained.  There is no interrupt: see
- * README.md, "No interrupt by design".  2 ms divides the 10 ms (480-frame)
- * render period evenly, eliminating the 8/12 ms notification beat. */
-#define NTASI_MCA_CAPTURE_TIMER_MS 2u
-#define NTASI_MCA_HEADPHONE_TIMER_MS 2u
+/* How often the capture rings are drained when polling (no hardware IRQ, or
+ * before hardware IRQ delivery is confirmed).  2 ms divides the 10 ms
+ * (480-frame) and 5 ms (240-frame) periods cleanly.  Once ADMAC hardware IRQ
+ * delivery is active, the timer backs off to a 10 ms watchdog / jack poll. */
+#define NTASI_MCA_CAPTURE_TIMER_MS          2u
+#define NTASI_MCA_CAPTURE_WATCHDOG_MS       10u
+#define NTASI_MCA_HEADPHONE_TIMER_MS        2u
 
 /* ---- render geometry --------------------------------------------------- */
 
 /*
- * The speaker render period, chosen to match the poll cadence rather than to
- * minimise latency.  512 frames is 10.7 ms at 48 kHz, so one period completes
- * per capture-timer tick and the refill never has to catch up by more than a
- * period.  Making it smaller would not reduce latency -- the 10 ms tick would
- * still dominate -- and would only mean the timer usually finds nothing to do.
- *
- * Eight periods is 85 ms of ring, which is the slack a polled path needs when
- * the tick is late.  An underrun is not a glitch here: the amplifiers keep
- * consuming whatever the ring holds, so the ring is pre-zeroed and a late
- * refill plays silence rather than the previous period again.
+ * The speaker render period (480 frames = 10 ms at 48 kHz) matches the
+ * snapshot ABI; headphones use 240 frames (5 ms at 48 kHz).  Limiting TX
+ * descriptors in flight to 2 bounds hardware queueing delay to 1 period
+ * (5 ms on headphones, 10 ms on speakers) while keeping a full period of
+ * refill headroom.
  */
-#define NTASI_MCA_RENDER_PERIOD_FRAMES    480u
-#define NTASI_MCA_RENDER_PERIODS          8u
-#define NTASI_MCA_HEADPHONE_PERIOD_FRAMES 240u /* 5 ms at 48 kHz */
-#define NTASI_MCA_HEADPHONE_PERIODS       8u
-#define NTASI_MCA_JACK_POLL_TICKS         25u  /* 25 * 2 ms = 50 ms */
+#define NTASI_MCA_RENDER_PERIOD_FRAMES      480u
+#define NTASI_MCA_RENDER_PERIODS            8u
+#define NTASI_MCA_RENDER_MAX_INFLIGHT       2u
+#define NTASI_MCA_HEADPHONE_PERIOD_FRAMES   240u /* 5 ms at 48 kHz */
+#define NTASI_MCA_HEADPHONE_PERIODS         8u
+#define NTASI_MCA_JACK_POLL_TICKS           25u  /* 25 * 2 ms = 50 ms */
+#define NTASI_MCA_JACK_POLL_WATCHDOG_TICKS  5u   /* 5 * 10 ms = 50 ms */
 
 /*
  * The snapshot holds exactly one DMA period, so a verifier never has to
@@ -553,6 +552,14 @@ typedef struct _NTASI_MCA_ADAPTER {
     WDFSPINLOCK         CaptureLock;
     WDFWAITLOCK         DmaResourceLock;
     WDFTIMER            CaptureTimer;
+    WDFINTERRUPT        AdmacInterrupt;
+    ULONG               AdmacIrqIndex;
+    BOOLEAN             AdmacIrqConnected;
+    volatile LONG       AdmacIrqEnabled;
+    volatile LONG       AdmacIrqCount;
+    LONG                LastTimerIrqCount;
+    ULONG64             LastTimerTotalPeriods;
+    BOOLEAN             CaptureTimerWatchdogMode;
     ULONG               LastHeadphonePacketDiag[6];
     ULONG               HeadphoneReportTicks;
     ULONG               LastHeadphoneFlags;
@@ -763,6 +770,7 @@ NTSTATUS AppleMcaDmaConfigureHardware(PNTASI_MCA_ADAPTER Adapter,
  * for anything but an odd (capture) ADMAC channel. */
 NTSTATUS AppleMcaDmaStartCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE Cap);
 VOID     AppleMcaDmaStopCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE Cap);
+VOID     AppleMcaDmaSetChannelIrq(PNTASI_MCA_ADAPTER Adapter, ULONG Channel, BOOLEAN Enable);
 
 /*
  * Drain the report ring and refill the descriptor ring.  Returns the number of

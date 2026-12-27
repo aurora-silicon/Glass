@@ -282,6 +282,169 @@ static VOID AppleAopSetStage(PNTASI_AOP_ADAPTER Adapter, ULONG Stage)
     AppleAopPublishTelemetry(Adapter, TRUE);
 }
 
+/* ---------------------------------------------------- optional ADMAC IRQ -- */
+
+static BOOLEAN AppleAopEvtInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
+{
+    WDFDEVICE device = WdfInterruptGetDevice(Interrupt);
+    PNTASI_AOP_ADAPTER adapter = AppleAopGetContext(device);
+    PVOID admac;
+    ULONG irqIndex;
+    ULONG rxState;
+    ULONG ch;
+    ULONG bit;
+    BOOLEAN handled = FALSE;
+
+    UNREFERENCED_PARAMETER(MessageID);
+
+    if (adapter == NULL ||
+        InterlockedCompareExchange(&adapter->AdmacIrqEnabled, 0, 0) == 0 ||
+        !adapter->HardwareReady)
+        return FALSE;
+
+    admac = adapter->Mapped[NTASI_AOP_RES_ADMAC];
+    if (admac == NULL)
+        return FALSE;
+
+    irqIndex = ntasi_aop_capture_irq_index();
+    rxState = AppleAopRead32(admac, ntasi_admac_reg_rx_intstate(irqIndex));
+    if (rxState == 0u)
+        return FALSE;
+
+    ch = ntasi_aop_capture_channel();
+    for (bit = 0u; bit < (NTASI_ADMAC_T6020_CHANNELS / 2u); bit++) {
+        if ((rxState & (1u << bit)) != 0u) {
+            ULONG c = ntasi_admac_rx_intstate_channel(bit);
+            ULONG st = AppleAopRead32(admac, ntasi_admac_reg_chan_intstatus(c, irqIndex));
+
+            AppleAopWrite32(admac, ntasi_admac_reg_chan_intstatus(c, irqIndex),
+                            (st != 0u) ? st : (NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR));
+            if (c != ch || !adapter->CaptureRunning)
+                AppleAopWrite32(admac, ntasi_admac_reg_chan_intmask(c, irqIndex), 0u);
+            handled = TRUE;
+        }
+    }
+
+    if (handled) {
+        InterlockedIncrement(&adapter->AdmacIrqCount);
+        WdfInterruptQueueDpcForIsr(Interrupt);
+    }
+    return handled;
+}
+
+static VOID AppleAopEvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject)
+{
+    PNTASI_AOP_ADAPTER adapter = AppleAopGetContext((WDFDEVICE)AssociatedObject);
+
+    UNREFERENCED_PARAMETER(Interrupt);
+
+    if (adapter != NULL)
+        AppleAopServiceCapture(adapter, FALSE);
+}
+
+static NTSTATUS AppleAopEvtInterruptEnable(WDFINTERRUPT Interrupt, WDFDEVICE AssociatedDevice)
+{
+    PNTASI_AOP_ADAPTER adapter = AppleAopGetContext(AssociatedDevice);
+    PVOID admac;
+    ULONG irqIndex;
+    ULONG ch;
+
+    UNREFERENCED_PARAMETER(Interrupt);
+
+    if (adapter == NULL || !adapter->HardwareReady)
+        return STATUS_SUCCESS;
+    admac = adapter->Mapped[NTASI_AOP_RES_ADMAC];
+    if (admac == NULL)
+        return STATUS_SUCCESS;
+
+    irqIndex = ntasi_aop_capture_irq_index();
+    ch = ntasi_aop_capture_channel();
+    AppleAopWrite32(admac, ntasi_admac_reg_chan_intmask(ch, irqIndex), 0u);
+    AppleAopWrite32(admac, ntasi_admac_reg_chan_intstatus(ch, irqIndex),
+                    NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
+    InterlockedExchange(&adapter->AdmacIrqEnabled, 1);
+    if (adapter->CaptureRunning) {
+        AppleAopWrite32(admac, ntasi_admac_reg_chan_intmask(ch, irqIndex),
+                        NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AppleAopEvtInterruptDisable(WDFINTERRUPT Interrupt, WDFDEVICE AssociatedDevice)
+{
+    PNTASI_AOP_ADAPTER adapter = AppleAopGetContext(AssociatedDevice);
+    PVOID admac;
+    ULONG irqIndex;
+    ULONG ch;
+
+    UNREFERENCED_PARAMETER(Interrupt);
+
+    if (adapter == NULL)
+        return STATUS_SUCCESS;
+    InterlockedExchange(&adapter->AdmacIrqEnabled, 0);
+    if (!adapter->HardwareReady)
+        return STATUS_SUCCESS;
+    admac = adapter->Mapped[NTASI_AOP_RES_ADMAC];
+    if (admac == NULL)
+        return STATUS_SUCCESS;
+
+    irqIndex = ntasi_aop_capture_irq_index();
+    ch = ntasi_aop_capture_channel();
+    AppleAopWrite32(admac, ntasi_admac_reg_chan_intmask(ch, irqIndex), 0u);
+    AppleAopWrite32(admac, ntasi_admac_reg_chan_intstatus(ch, irqIndex),
+                    NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
+    return STATUS_SUCCESS;
+}
+
+static VOID AppleAopConnectOptionalAdmacInterrupt(PNTASI_AOP_ADAPTER Adapter,
+                                                  WDFCMRESLIST ResourcesRaw,
+                                                  WDFCMRESLIST ResourcesTranslated)
+{
+    ULONG count;
+    ULONG i;
+
+    if (Adapter == NULL || Adapter->AdmacInterrupt != NULL ||
+        ResourcesRaw == NULL || ResourcesTranslated == NULL)
+        return;
+
+    count = WdfCmResourceListGetCount(ResourcesTranslated);
+    if (WdfCmResourceListGetCount(ResourcesRaw) < count)
+        count = WdfCmResourceListGetCount(ResourcesRaw);
+
+    for (i = 0u; i < count; i++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR descRaw = WdfCmResourceListGetDescriptor(ResourcesRaw, i);
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR descTrans =
+            WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+        WDF_INTERRUPT_CONFIG irqCfg;
+        WDF_OBJECT_ATTRIBUTES attrs;
+        NTSTATUS st;
+
+        if (descRaw == NULL || descTrans == NULL)
+            continue;
+        if (descRaw->Type != CmResourceTypeInterrupt ||
+            descTrans->Type != CmResourceTypeInterrupt)
+            continue;
+
+        WDF_INTERRUPT_CONFIG_INIT(&irqCfg, AppleAopEvtInterruptIsr, AppleAopEvtInterruptDpc);
+        irqCfg.EvtInterruptEnable = AppleAopEvtInterruptEnable;
+        irqCfg.EvtInterruptDisable = AppleAopEvtInterruptDisable;
+        irqCfg.InterruptRaw = descRaw;
+        irqCfg.InterruptTranslated = descTrans;
+        irqCfg.AutomaticSerialization = FALSE;
+
+        WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+        attrs.ParentObject = Adapter->Device;
+        st = WdfInterruptCreate(Adapter->Device, &irqCfg, &attrs, &Adapter->AdmacInterrupt);
+        if (NT_SUCCESS(st)) {
+            Adapter->AdmacIrqConnected = TRUE;
+        } else {
+            Adapter->AdmacInterrupt = NULL;
+            Adapter->AdmacIrqConnected = FALSE;
+        }
+        break;
+    }
+}
+
 /* ------------------------------------------------------------- PnP path -- */
 
 NTSTATUS AppleAopEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
@@ -290,8 +453,6 @@ NTSTATUS AppleAopEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
     PNTASI_AOP_ADAPTER adapter = AppleAopGetContext(Device);
     NTSTATUS dartStatus;
     NTSTATUS status;
-
-    UNREFERENCED_PARAMETER(ResourcesRaw);
 
     /*
      * FIRST STATEMENT, BEFORE A SINGLE WINDOW IS MAPPED. A boot that finds
@@ -321,7 +482,7 @@ NTSTATUS AppleAopEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
      * (0x510600000ULL) unlocked DART-AOP + ADMAC. */
     if (AppleAopT6030DetectResources(ResourcesTranslated)) {
         AppleAopSetStage(adapter, NTASI_AOP_STAGE_BRINGUP);
-        status = AppleAopT6030PrepareHardware(adapter, ResourcesTranslated);
+        status = AppleAopT6030PrepareHardware(adapter, ResourcesRaw, ResourcesTranslated);
         adapter->Telemetry.LastError = (LONG)status;
         adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_LAST_ERROR;
         if (NT_SUCCESS(status)) {
@@ -340,6 +501,7 @@ NTSTATUS AppleAopEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
         AppleAopPublishTelemetry(adapter, TRUE);
         return status;
     }
+    AppleAopConnectOptionalAdmacInterrupt(adapter, ResourcesRaw, ResourcesTranslated);
 
     adapter->Mailbox = (PUCHAR)adapter->Mapped[NTASI_AOP_RES_ASC] + NTASI_AOP_MBOX_OFFSET;
     AppleAopReadBootPolicy(adapter, Device);
@@ -436,6 +598,13 @@ NTSTATUS AppleAopEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTran
         adapter->HardwareReady = FALSE;
     }
 
+    InterlockedExchange(&adapter->AdmacIrqEnabled, 0);
+    adapter->AdmacIrqConnected = FALSE;
+    if (adapter->AdmacInterrupt != NULL) {
+        WdfObjectDelete(adapter->AdmacInterrupt);
+        adapter->AdmacInterrupt = NULL;
+    }
+
     AppleAopUnmapResources(adapter);
 
     /*
@@ -471,10 +640,11 @@ NTSTATUS AppleAopEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
 NTSTATUS AppleAopEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
     PNTASI_AOP_ADAPTER adapter = AppleAopGetContext(Device);
+    POWER_ACTION powerAction = WdfDeviceGetSystemPowerAction(Device);
     BOOLEAN hibernating =
         (TargetState == WdfPowerDeviceD3 &&
-         (WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate ||
-          WdfDeviceGetSystemPowerAction(Device) == PowerActionShutdownOff)) ? TRUE : FALSE;
+         (powerAction == PowerActionHibernate ||
+          powerAction == PowerActionShutdownOff)) ? TRUE : FALSE;
 
     if (adapter->IsT8152) {
         AppleAopT8152D0Exit(adapter, hibernating);
@@ -921,14 +1091,12 @@ NTSTATUS AppleAopEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     if (!NT_SUCCESS(status))
         return status;
 
-    /*
-     * The capture ring is advanced by this timer, not by an interrupt.  See
-     * AppleAopAudio.h: AIC 631 is a legal GSIV but nothing publishes it yet,
-     * and the whole driver is written so that first light does not wait on it.
-     */
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&timerConfig, AppleAopEvtCaptureTimer,
-                                   NTASI_AOP_CAPTURE_POLL_MS);
+    /* High-resolution one-shot timer: runs at 2 ms when polling, backs off to
+     * 10 ms watchdog once hardware ADMAC IRQ delivery is proven. */
+    WDF_TIMER_CONFIG_INIT(&timerConfig, AppleAopEvtCaptureTimer);
     timerConfig.AutomaticSerialization = FALSE;
+    timerConfig.UseHighResolutionTimer = WdfTrue;
+    timerConfig.TolerableDelay = 0;
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = device;
     attributes.ExecutionLevel = WdfExecutionLevelDispatch;

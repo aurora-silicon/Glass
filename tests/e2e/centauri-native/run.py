@@ -20,6 +20,8 @@ KNOWN_COMMANDS = {0, 1, 2, 6, 7, 9, 10, 19, 20, 43, 49, 51, 52, 65551, 65537, 13
 HARDWARE_ONLY = {
     "G4": "hypervisor fault at shutdown while associated is a property of the HV/firmware, not of driver state",
     "H1": "whether WiFiCx/NDIS accept the advertised table sizes is decided by the real WiFiCx, which is not in the rig",
+    "K18": "profile access, notifications and service lifetime belong to Windows' WLAN service and PnP manager",
+    "K19": "whether Windows accepts a driver-authorized port for WPA2-Personal is decided by the real Windows",
 }
 
 
@@ -29,7 +31,7 @@ def sha(p):
 
 def failure_mode_ids():
     text = (HERE / "FAILURE-MODES.md").read_text()
-    return re.findall(r"^- ([A-J]\d+)\.", text, re.M)
+    return re.findall(r"^- ([A-K]\d+)\.", text, re.M)
 
 
 def strip_comments(text):
@@ -37,16 +39,41 @@ def strip_comments(text):
     return re.sub(r"//[^\n]*", "", text)
 
 
+# The only files that may name a network secret: the control interface, the
+# hand-over, the join that puts it into the command, and the user-mode helper
+# with its profile parser. The WiFiCx owner, the datapath and the records are
+# not among them.
+SECRET_FILES = {"CentauriWifiIoctl.h", "CentauriWifiCredential.c", "CentauriWifiRadio.c", "CentauriWifiHelper.c",
+                "CentauriWifiProfile.c", "CentauriWifiProfile.h"}
+SECRET_FUNCTIONS = {"WifiKeyedAkm", "WifiConnect"}
+
+
+def enclosing_functions(text):
+    """Name of the function each line belongs to; the driver opens a function body on its signature line."""
+    current, names = "", []
+    for line in text.splitlines():
+        m = re.match(r"^(?:static\s+)?[A-Za-z_][\w\s\*]*?\b(\w+)\s*\([^;]*$", line)
+        if m:
+            current = m.group(1)
+        names.append(current)
+    return names
+
+
 def source_checks(driver):
     checks = []
     wifi = driver / "AppleCentauriWifi"
     hits = []
     for p in sorted(list(wifi.glob("*.c")) + list(wifi.glob("*.h")) + list(wifi.glob("*.cpp"))):
-        for n, line in enumerate(strip_comments(p.read_text(errors="replace")).splitlines(), 1):
-            for ident in re.findall(r"\b\w*(?:Passphrase|Pmk|StageKey)\w*\b", line):
-                hits.append(f"{p.name}:{n}:{ident}")
-    checks.append(("F1", not hits, "source: no identifier containing Passphrase, Pmk or StageKey in AppleCentauriWifi",
-                   hits[:40]))
+        text = strip_comments(p.read_text(errors="replace"))
+        functions = enclosing_functions(text)
+        for n, line in enumerate(text.splitlines(), 1):
+            for ident in re.findall(r"\b\w*(?:Passphrase|Password|Pmk|PMK|StageKey)\w*\b", line):
+                if p.name in SECRET_FILES and "StageKey" not in ident and (
+                        p.name != "CentauriWifiRadio.c" or functions[n - 1] in SECRET_FUNCTIONS):
+                    continue
+                hits.append(f"{p.name}:{n}:{functions[n - 1]}:{ident}")
+    checks.append(("F1", not hits, "source: a password or PMK is named only by the credential hand-over and the "
+                   "firmware-run join, nowhere in the WiFiCx owner, datapath or records", hits[:40]))
     radio = strip_comments((wifi / "CentauriWifiRadio.c").read_text(errors="replace"))
     # A command id reaches WifiCommand either as a literal or through a CEN_CMD_*
     # define. Both count, so naming a new opcode cannot slip past this check.
@@ -143,11 +170,13 @@ def main():
     ]
     rig = [HERE / n for n in ("start.S", "native-radio.c", "native-common.c", "native-os.cpp", "native-replay.cpp")]
     production = [driver / "AppleCentauriWifi" / n for n in
-                  ("AppleCentauriWifi.c", "CentauriWifiCx.cpp", "CentauriWifiWdi.cpp", "CentauriWifiScanTlv.cpp")] + [
+                  ("AppleCentauriWifi.c", "CentauriWifiCredential.c", "CentauriWifiProfile.c", "CentauriWifiCx.cpp",
+                   "CentauriWifiWdi.cpp", "CentauriWifiScanTlv.cpp")] + [
                   driver / "AppleWifiCommon/WifiCountry.c"]
     included = [driver / "AppleCentauriWifi/CentauriWifiRadio.c", driver / "AppleCentauriCommon/Centauri.c"]
     wifi = driver / "AppleCentauriWifi"
     bound = (set(rig + production + included + [pathlib.Path(__file__).resolve(), HERE / "native.h",
+                                                HERE / "native-keyed.inc", HERE / "native-profile.inc",
                                                 HERE / "FAILURE-MODES.md"])
              | set(wifi.glob("*.c")) | set(wifi.glob("*.h")) | set(wifi.glob("*.cpp"))
              | set((driver / "AppleCentauriCommon").glob("*.h"))

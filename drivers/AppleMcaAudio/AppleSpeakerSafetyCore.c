@@ -612,6 +612,13 @@ uint8_t ntasi_spksafe_gain_to_dvc(ntasi_fx_t gain_db, uint8_t base_dvc)
 
 #define NTASI_SPKSAFE_LEASE_100NS ((uint64_t)NTASI_SPKSAFE_LEASE_MS * 10000u)
 
+uint8_t ntasi_spksafe_default_base_dvc(void)
+{
+    return NTASI_SPKSAFE_OUTPUT_AUTHORISED
+               ? (uint8_t)NTASI_SPKSAFE_DVC_FLOOR
+               : (uint8_t)NTASI_SPKSAFE_DVC_LOCKED;
+}
+
 void ntasi_spksafe_supervisor_init(struct ntasi_spksafe_supervisor *sup,
                                    const struct ntasi_spksafe_globals *g,
                                    const struct ntasi_spksafe_speaker_cfg *cfg,

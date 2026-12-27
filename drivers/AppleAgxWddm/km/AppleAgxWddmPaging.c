@@ -2647,7 +2647,10 @@ static NTSTATUS AgxwUpdatePageTable(
      * leaves even though the allocation record and root PA are unchanged.
      * Mark every configured generation for this process; the next submit or
      * teardown reconciles the exact owned mappings before using them. */
-    AgxwBumpUatMutationGenerationLocked(Adapter);
+    if (AgxwUsesAgx3Backend(Adapter) && Update->hProcess != NULL)
+        AgxwG17RenderNoteVmUatMutationLocked(Adapter, Update->hProcess);
+    else
+        AgxwBumpUatMutationGenerationLocked(Adapter);
     if (Update->hProcess != NULL) {
         uint64_t mutation_va = 0u;
         uint64_t mutation_length = 0u;

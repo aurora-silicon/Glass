@@ -11,8 +11,9 @@ Connecting belongs to Windows. The connect request sent to the firmware is
 keyless (N1-NATIVE-DRIVER-SPEC.md section 3.2), so the firmware runs no
 handshake; the association is reported to Windows as unauthorized and
 Windows' own supplicant runs the WPA2 4-way handshake through an EAPOL-only
-port gate (ethertype 0x888e, EAPOL transmitted on TR24). No control, structure
-or field accepts network credentials. `WDI_SET_ADD_CIPHER_KEYS` is validated
+port gate (ethertype 0x888e, EAPOL transmitted on TR24). In this default mode no
+control accepts network credentials ([the other mode](#wpa3-the-firmware-runs-the-handshake)
+does). `WDI_SET_ADD_CIPHER_KEYS` is validated
 and then installed: a 16-byte CCMP key becomes `AciSetMasterKey` (0x30000) to
 the firmware, the pairwise key landing opens the port and sends
 `AciHostAuthorization` (0x10) (a group key alone never opens it), and re-keys
@@ -54,7 +55,7 @@ if WiFiCx refuses them.
 
 Every change has a REG_DWORD under the device's `Device Parameters` key (the
 key holding `WifiAddress`), read at device start; the values in effect are
-written back as `AppleCentauriWifiTuneV1` = {CWU1, the 13 values below in
+written back as `AppleCentauriWifiTuneV1` = {CWU2, the 14 values below in
 order, mask of values taken from the registry}.
 
 | Value | Default | Meaning |
@@ -72,6 +73,7 @@ order, mask of values taken from the registry}.
 | `WifiEnterprise` | 1 | advertise and join RSNA (802.1X)/CCMP |
 | `WifiEnterpriseFwAkm` | 3 | firmware AKM byte (connect +0x47) for 802.1X; not in any reference (PSK is 4, PSK-SHA256 6, SAE 8), try 4 or 5 if association is refused |
 | `WifiPhyExtended` | 1 | advertise HE/EHT and 160 MHz to WiFiCx |
+| `WifiFirmwareHandshake` | 0 | 1: the firmware runs the handshake (WPA3, see below); turns `WifiEnterprise` off |
 
 `AppleCentauriWifiPerfV1` (24 DWORDs, every 10 s while connected): CWP2; RX
 delivered, dropped, bad, bad skipped, footer-24 delivered, footer-24 dropped;
@@ -81,15 +83,69 @@ statuses, queries, failures (bit 31 = queries turned off); TX kbit/s, RX
 kbit/s, width MHz | primary channel << 16 | band << 24, RSSI; scans answered
 from the cache; WDI auth algorithm (7 = RSNA-PSK, 6 = RSNA).
 
-Not available through this driver: WPA3-SAE (WiFiCx supports only host SAE,
-where the driver relays Commit/Confirm authentication frames; the firmware
-protocol for host-built authentication frames is not known, and the Linux and
-macOS paths hand the password to the firmware, which Windows never gives a
-driver), and therefore 6 GHz; PMF-required networks (IGTK install opcode not
-known); GCMP/Suite-B; MLO; fast roaming (Windows
-roams by disconnect and connect); networks that offer only PSK-SHA256; networks
-with a TKIP group key. An IGTK that Windows hands over is accepted and ignored;
-networks that require PMF are refused.
+Not available through this driver: 6 GHz; GCMP/Suite-B; MLO; fast roaming
+(Windows roams by disconnect and connect); networks with a TKIP group key. By
+default also WPA3-SAE, networks that require PMF and networks that offer only
+PSK-SHA256: an IGTK that Windows hands over is accepted and ignored, and such
+networks are refused. They need the mode below.
+
+## WPA3: the firmware runs the handshake
+
+Off by default, and **not tried on hardware yet**. WiFiCx supports SAE only with
+the handshake in Windows, where the driver relays authentication frames; the
+firmware protocol for that is not known. The firmware can run SAE itself, as it
+does under Linux, but needs the network's password, which Windows never gives a
+driver. With `WifiFirmwareHandshake` = 1:
+
+1. The firmware keeps the EAPOL frames and runs SAE (WPA3), PSK-SHA256 or
+   WPA2-PSK, whichever is the strongest the network offers, and protects
+   management frames where the network can.
+2. When Windows connects, the driver asks the `CentauriWifiHelper` service for
+   the password of that one network. The service runs as LocalSystem, reads the
+   saved profile of that network only and answers through two controls that do
+   not exist in the default mode. The password is never logged or recorded, and
+   both sides wipe it when the join is over.
+3. Networks that Windows could not join as they are (WPA3 only, PMF required,
+   PSK-SHA256 only) are shown to it as WPA2-Personal, and a completed join is
+   reported with the port already authorized. Whether Windows accepts that on
+   real hardware is the open question.
+
+To try it, copy `CentauriWifiHelper.exe` to a folder that only administrators
+can write to, then as administrator:
+
+```
+sc.exe create CentauriWifiHelper binPath= "C:\Program Files\AuroraSilicon\CentauriWifiHelper.exe" start= auto depend= Wlansvc
+sc.exe start CentauriWifiHelper
+```
+
+set the value in the device's `Device Parameters` key and restart the device.
+Value 0 (or no value) and another restart bring the default back; the service
+then sleeps.
+
+Limits:
+
+- Windows' settings show a WPA3 network as WPA2. A wrong password looks like any
+  other failed connection.
+- WPA2-Enterprise does not work in this mode: Windows gets no EAPOL frames.
+- The service sees profiles for all users, not those that belong to one user.
+  Windows may save a new network's profile only after the first connection; the
+  service looks for it for 3 s. If the first connection fails, add the profile
+  first (`netsh wlan add profile`).
+- A profile that holds the 256-bit key instead of a password cannot be used for
+  SAE.
+- Once an access point has been heard that offers only SAE, a WPA2 one of the
+  same name is refused until the driver starts again. Otherwise a copy of the
+  network could collect a handshake to guess the password from. The driver
+  remembers the first 64 such names it hears, and apart from them the last 16
+  it joined. If invented names filled the 64 first, a WPA3-only network that was
+  not joined yet is protected only while it is among the last 64 access points
+  heard.
+
+`AppleCentauriWifiCredentialV1` (10 DWORDs, after each such join): CWK1;
+questions asked; taken by the service; answers accepted; answers refused;
+timeouts; status of the last question; Win32 error of the last answer; firmware
+key management of the last join (8 SAE, 6 PSK-SHA256, 4 PSK); ports opened.
+Counts and codes only.
 
 ## Restarting the driver
 

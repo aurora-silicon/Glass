@@ -69,7 +69,7 @@ struct cen_core {
     struct cen_host host;
     struct cen_config config;
     enum cen_phase phase;
-    int error, installed;
+    int error, installed, standby_clamped;
     uint32_t tlb_command;
     /* Initial v2 fault state, retained even when admission fails. Bitmap words
      * cover the hardware stream count; only SID0 is owned by this provider. */
@@ -97,6 +97,7 @@ int cen_core_allocate(struct cen_core *, unsigned function, size_t size, struct 
 int cen_core_quiesce(struct cen_core *, unsigned function);
 int cen_core_free(struct cen_core *, unsigned function, uint64_t token);
 int cen_core_release(struct cen_core *, unsigned function);
+int cen_core_standby_quiesce(struct cen_core *);
 int cen_core_shutdown(struct cen_core *);
 /* Owner stop after every consumer device was removed: drop leases whose
  * consumers could not release them (failed quiescence keeps DMA quarantined).

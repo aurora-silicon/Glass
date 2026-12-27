@@ -11,7 +11,7 @@
 #include "agxw_dma_copy.h"
 
 typedef struct { LONG left, top, right, bottom; } RECT;
-typedef enum { D3DDDIFMT_A8R8G8B8 = 21, D3DDDIFMT_X8R8G8B8 = 22 } D3DDDIFORMAT;
+typedef enum { D3DDDIFMT_A8R8G8B8 = 21, D3DDDIFMT_X8R8G8B8 = 22, D3DDDIFMT_A8B8G8R8 = 32 } D3DDDIFORMAT;
 typedef enum { MmNonCached = 0, MmCached = 1, MmWriteCombined = 2 } MEMORY_CACHING_TYPE;
 
 typedef struct _AGXW_ALLOCATION AGXW_ALLOCATION, *PAGXW_ALLOCATION;
@@ -29,6 +29,7 @@ typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
     AGXW_ALLOCATION_SOURCE_ALIAS Alias;
     struct ntasi_agx_bo_shadow_page Page; AGXW_SHADOW_LOOKUP_ENTRY Lookup; uint64_t LastCopyInSyncEpoch;
     volatile LONG DisplayReferenceCount; BOOLEAN TransactionReserve;
+    volatile LONG UatLeafRefCount;
 } AGXW_ALLOCATION_FALLBACK_RECORD, *PAGXW_ALLOCATION_FALLBACK_RECORD;
 typedef struct _AGXW_SUBMISSION_SHADOW_REFERENCE {
     PAGXW_ALLOCATION Allocation; SIZE_T PageIndex; uint64_t PhysicalAddress, Generation;
@@ -56,6 +57,7 @@ typedef struct _AGXW_DISPLAY_ALLOCATION_VIEW {
 struct agxw_aperture_resolve_diag;
 #define AGXW_ALLOCATION_MAGIC 0x414c5847u
 #define AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE 185u
+#define AGXW_PAGING_DETAIL_SHADOW_DISPLAY_ACTIVE 187u
 enum agxw_leaf_transaction_action { AGXW_LEAF_TRANSACTION_DIRECT = 1, AGXW_LEAF_TRANSACTION_REPLAY = 2,
                                     AGXW_LEAF_TRANSACTION_REPLACE = 3 };
 typedef struct _AGXW_LEAF_TRANSACTION_PAGE {

@@ -13,6 +13,8 @@
  */
 #include "agxw_g14_v27_2_boot.h"
 #include "agxw_g14_v27_2_abi.h"
+#include "agxw_boot_common.h"
+#include "agxw_rtkit_common.h"
 
 #include <string.h>
 
@@ -50,453 +52,99 @@ static const struct ntasi_agx_uat_prot g14v27_prot_table[7] = {
     /* 6: PROT_FW_MMIO_RO       */ {.os = 1u, .ap = 1u, .uxn = 0u, .pxn = 0u, .attridx = 1u, .sh = 0u, .ng = 0u},
 };
 
-/* ---- Unaligned LE helpers (strict-alignment safe) ---------------------------------- */
+/* ---- Unaligned LE & platform wrappers (shared agxw_boot_common.h) ------------------ */
 
-static uint32_t ld32(const uint8_t *p, size_t off)
-{
-    uint32_t v;
-    memcpy(&v, p + off, sizeof(v));
-    return v;
-}
+#define ld32 agxw_le_ld32
+#define ld64 agxw_le_ld64
+#define st8 agxw_le_st8
+#define st16 agxw_le_st16
+#define st32 agxw_le_st32
+#define st64 agxw_le_st64
+#define popcount32 agxw_popcount32
+#define barrier agxw_boot_barrier
+#define clean_poc agxw_boot_clean_poc
+#define hw_tlbi_all agxw_boot_tlbi_all
+#define hw_tlbi_asid agxw_boot_tlbi_asid
+#define reg32 agxw_boot_r32
+#define wreg32 agxw_boot_w32
+#define reg64 agxw_boot_r64
+#define wreg64 agxw_boot_w64
+#define now_ticks agxw_boot_ticks
+#define elapsed_us agxw_boot_elapsed_us
+#define sleep_step agxw_boot_sleep_us
+#define stall_step agxw_boot_stall_us
 
-static uint64_t ld64(const uint8_t *p, size_t off)
-{
-    uint64_t v;
-    memcpy(&v, p + off, sizeof(v));
-    return v;
-}
+/* ---- Single-ASC Mailbox & RTKit v12 Transport (shared agxw_rtkit_common) ----------- */
 
-static void st16(uint8_t *p, size_t off, uint16_t v)
-{
-    memcpy(p + off, &v, sizeof(v));
-}
+static const struct agxw_asc_mbox_cfg g14_asc_cfg = {
+    .a2i_ctrl = G14V27_MBOX_A2I_CONTROL,
+    .a2i_send0 = G14V27_MBOX_A2I_SEND0,
+    .a2i_send1 = G14V27_MBOX_A2I_SEND1,
+    .i2a_ctrl = G14V27_MBOX_I2A_CONTROL,
+    .i2a_recv0 = G14V27_MBOX_I2A_RECV0,
+    .i2a_recv1 = G14V27_MBOX_I2A_RECV1,
+    .full_mask = G14V27_MBOX_FULL,
+    .empty_mask = G14V27_MBOX_EMPTY,
+    .tx_step_us = 10u,
+    .tx_max_iters = 500000u,
+    .fixed_window = AGXW_G17_WINDOW_GFX,
+    .use_stall = 1u,
+    .check_high_nz = 0u,
+    .barrier_after_rx = 0u,
+    .barrier_before_tx = 1u,
+    .barrier_after_tx = 0u,
+    .count_rx_on_fill = 0u,
+    .drain_all_started = 0u,
+};
 
-static void st32(uint8_t *p, size_t off, uint32_t v)
-{
-    memcpy(p + off, &v, sizeof(v));
-}
+static const struct agxw_rtkit_policy g14_rtkit_policy = {
+    .min_ver = G14V27_RTKIT_MIN_VER,
+    .max_ver = G14V27_RTKIT_MAX_VER,
+    .tx_boot_us = WAIT_TX_BOOT_US,
+    .tx_run_us = WAIT_TX_RUN_US,
+    .epmap_autostart_mask = 0u,
+    .num_roles = 1u,
+    .buffers = AGXW_RTKIT_COPROC_ALLOC,
+    .last_app_ep = AGXW_RTKIT_EP_CONTROL,
+    .accept_coreanalytics = 0u,
+    .accept_tracekit = 1u,
+    .allow_warm_epmap = 0u,
+    .epmap_cont_bit0 = 1u,
+    .send_pwr_on_epmap = 0u,
+    .buf_page_shift = 14u,
+    .oslog_std_buf_req = 1u,
+    .oslog_iova_shifted = 0u,
+    .echo_oslog_log = 1u,
+    .echo_syslog_init = 1u,
+    .echo_debug_nonbuf = 1u,
+    .crashlog_once = 0u,
+    .crashlog_check_view = 0u,
+    .crashlog_mark_match = 1u,
+    .handle_initdata_ack = 0u,
+    .initdata_ack_exact = 0u,
+    .msg_events_mode = 0u,
+    .count_rx_in_handler = 1u,
+    .record_unexpected = 1u,
+    .fail_on_err = 0u,
+};
 
-static void st8(uint8_t *p, size_t off, uint8_t v)
-{
-    p[off] = v;
-}
-
-static void st64(uint8_t *p, size_t off, uint64_t v)
-{
-    memcpy(p + off, &v, sizeof(v));
-}
-
-static uint32_t popcount32(uint32_t v)
-{
-    uint32_t n = 0u;
-    for (; v != 0u; v &= v - 1u)
-        n++;
-    return n;
-}
-
-/* ---- Platform callback wrappers ---------------------------------------------------- */
-
-static void barrier(struct agxw_g17_boot *b)
-{
-    if (b->ops.barrier != NULL)
-        b->ops.barrier(b->ops.context);
-}
-
-static void clean_poc(struct agxw_g17_boot *b, const void *ptr, size_t len)
-{
-    if (b->ops.clean_poc != NULL && ptr != NULL && len != 0u)
-        b->ops.clean_poc(b->ops.context, ptr, len);
-}
-
-static void hw_tlbi_all(struct agxw_g17_boot *b)
-{
-    if (b->powered_off)
-    {
-        b->refused_after_off++;
-        return;
-    }
-    if (b->ops.tlbi_all != NULL)
-        b->ops.tlbi_all(b->ops.context);
-}
-
-static void hw_tlbi_asid(struct agxw_g17_boot *b, uint32_t asid)
-{
-    if (b->powered_off)
-    {
-        b->refused_after_off++;
-        return;
-    }
-    if (b->ops.tlbi_asid != NULL)
-        b->ops.tlbi_asid(b->ops.context, asid);
-    else if (b->ops.tlbi_all != NULL)
-        b->ops.tlbi_all(b->ops.context);
-}
-
-static uint32_t reg32(struct agxw_g17_boot *b, uint32_t win, uint32_t off)
-{
-    if (b->powered_off)
-    {
-        b->refused_after_off++;
-        return 0u;
-    }
-    return b->ops.read32(b->ops.context, win, off);
-}
-
-static void wreg32(struct agxw_g17_boot *b, uint32_t win, uint32_t off, uint32_t val)
-{
-    if (b->powered_off)
-    {
-        b->refused_after_off++;
-        return;
-    }
-    b->ops.write32(b->ops.context, win, off, val);
-}
-
-static uint64_t reg64(struct agxw_g17_boot *b, uint32_t win, uint32_t off)
-{
-    if (b->powered_off)
-    {
-        b->refused_after_off++;
-        return 0u;
-    }
-    return b->ops.read64(b->ops.context, win, off);
-}
-
-static void wreg64(struct agxw_g17_boot *b, uint32_t win, uint32_t off, uint64_t val)
-{
-    if (b->powered_off)
-    {
-        b->refused_after_off++;
-        return;
-    }
-    b->ops.write64(b->ops.context, win, off, val);
-}
-
-static uint64_t now_ticks(struct agxw_g17_boot *b)
-{
-    return (b->ops.counter != NULL) ? b->ops.counter(b->ops.context) : 0u;
-}
-
-static uint64_t elapsed_us(struct agxw_g17_boot *b, uint64_t start)
-{
-    uint64_t cur = now_ticks(b);
-    uint64_t tpu = b->ticks_per_us != 0u ? (uint64_t)b->ticks_per_us : 24u;
-    return cur > start ? (cur - start) / tpu : 0u;
-}
-
-static void sleep_step(struct agxw_g17_boot *b, uint32_t us)
-{
-    if (b->ops.sleep_us != NULL)
-        b->ops.sleep_us(b->ops.context, us);
-}
-
-static void stall_step(struct agxw_g17_boot *b, uint32_t us)
-{
-    if (b->ops.stall_us != NULL)
-        b->ops.stall_us(b->ops.context, us);
-    else if (b->ops.sleep_us != NULL)
-        b->ops.sleep_us(b->ops.context, us);
-}
-
-/* ---- Handoff Dekker Lock (ctx 1..63 TTBAT synchronization) ------------------------- */
-
-static int handoff_lock(struct agxw_g17_boot *b)
-{
-    uint8_t *h = b->config.regions[AGXW_G17_REGION_HANDOFF].cpu;
-    uint64_t t0;
-    uint32_t iter;
-
-    if (h == NULL)
-        return AGXW_G17_BOOT_ERR_STATE;
-
-    *(volatile uint8_t *)(h + G14V27_HANDOFF_LOCK_AP_OFF) = 1u;
-    *(volatile uint32_t *)(h + G14V27_HANDOFF_TURN_OFF) = 1u;
-    clean_poc(b, h + G14V27_HANDOFF_LOCK_AP_OFF, 16u);
-    barrier(b);
-
-    t0 = now_ticks(b);
-    for (iter = 0u; iter < 50000u; iter++)
-    {
-        uint8_t fw_lock = *(volatile uint8_t *)(h + G14V27_HANDOFF_LOCK_FW_OFF);
-        uint32_t turn = *(volatile uint32_t *)(h + G14V27_HANDOFF_TURN_OFF);
-        if (fw_lock == 0u || turn != 1u)
-            return 0;
-        if (elapsed_us(b, t0) >= WAIT_HANDOFF_US)
-            break;
-        stall_step(b, 1u);
-    }
-
-    *(volatile uint8_t *)(h + G14V27_HANDOFF_LOCK_AP_OFF) = 0u;
-    clean_poc(b, h + G14V27_HANDOFF_LOCK_AP_OFF, 16u);
-    barrier(b);
-    return AGXW_G17_BOOT_ERR_TIMEOUT;
-}
-
-static void handoff_unlock(struct agxw_g17_boot *b)
-{
-    uint8_t *h = b->config.regions[AGXW_G17_REGION_HANDOFF].cpu;
-    if (h == NULL)
-        return;
-    barrier(b);
-    h[G14V27_HANDOFF_LOCK_AP_OFF] = 0u;
-    clean_poc(b, h + G14V27_HANDOFF_LOCK_AP_OFF, 16u);
-    barrier(b);
-}
-
-/* ---- Single-ASC Mailbox & RTKit v12 Transport -------------------------------------- */
-
-static int rx_pop_hw(struct agxw_g17_boot *b, uint8_t *ep_out, uint64_t *payload_out)
-{
-    uint64_t low = 0u, high = 0u;
-    if (b->powered_off)
-        return 0;
-    if (b->ops.rx_pop != NULL)
-    {
-        if (!b->ops.rx_pop(b->ops.context, AGXW_G17_ROLE_GFX, &low, &high))
-            return 0;
-    }
-    else
-    {
-        uint32_t ctrl = reg32(b, AGXW_G17_WINDOW_GFX, G14V27_MBOX_I2A_CONTROL);
-        if ((ctrl & G14V27_MBOX_EMPTY) != 0u)
-            return 0;
-        low = reg64(b, AGXW_G17_WINDOW_GFX, G14V27_MBOX_I2A_RECV0);
-        high = reg64(b, AGXW_G17_WINDOW_GFX, G14V27_MBOX_I2A_RECV1);
-    }
-    *ep_out = (uint8_t)(high & 0xffu);
-    *payload_out = low;
-    return 1;
-}
-
-static int rx_push_ring(struct agxw_g17_role *r, uint8_t ep, uint64_t payload)
-{
-    if (r->rx.count >= AGXW_G17_RX_RING)
-        return -1;
-    {
-        uint32_t idx = (r->rx.head + r->rx.count) % AGXW_G17_RX_RING;
-        r->rx.endpoint[idx] = ep;
-        r->rx.payload[idx] = payload;
-        r->rx.count++;
-    }
-    return 0;
-}
-
-static int rx_fill(struct agxw_g17_boot *b)
-{
-    struct agxw_g17_role *r = &b->roles[AGXW_G17_ROLE_GFX];
-    uint8_t ep = 0u;
-    uint64_t payload = 0u;
-    uint32_t guard;
-
-    for (guard = 0u; guard < 128u && r->rx.count < AGXW_G17_RX_RING; guard++)
-    {
-        if (!rx_pop_hw(b, &ep, &payload))
-            break;
-        if (rx_push_ring(r, ep, payload) != 0)
-            return AGXW_G17_BOOT_ERR_TRANSPORT;
-    }
-    return 0;
-}
+static const struct agxw_rtkit_transport g14_rtkit_tr = {
+    .asc = &g14_asc_cfg,
+    .policy = &g14_rtkit_policy,
+    .rx_fill = NULL,
+    .tx_send = NULL,
+    .on_crash = NULL,
+    .on_fail = NULL,
+};
 
 static int tx_send(struct agxw_g17_boot *b, uint8_t ep, uint64_t payload, uint32_t budget_us)
 {
-    uint64_t t0 = now_ticks(b);
-    uint32_t iter;
-
-    if (b->powered_off)
-    {
-        b->refused_after_off++;
-        return AGXW_G17_BOOT_ERR_STATE;
-    }
-
-    for (iter = 0u; iter < 500000u; iter++)
-    {
-        uint32_t ctrl = reg32(b, AGXW_G17_WINDOW_GFX, G14V27_MBOX_A2I_CONTROL);
-        if ((ctrl & G14V27_MBOX_FULL) == 0u)
-        {
-            barrier(b);
-            wreg64(b, AGXW_G17_WINDOW_GFX, G14V27_MBOX_A2I_SEND0, payload);
-            wreg64(b, AGXW_G17_WINDOW_GFX, G14V27_MBOX_A2I_SEND1, (uint64_t)ep);
-            b->trace.role[AGXW_G17_ROLE_GFX].sent++;
-            return 0;
-        }
-        (void)rx_fill(b);
-        if (elapsed_us(b, t0) >= budget_us)
-            return AGXW_G17_BOOT_ERR_TIMEOUT;
-        stall_step(b, 10u);
-    }
-    return AGXW_G17_BOOT_ERR_TIMEOUT;
-}
-
-static int handle_rtkit_buffer_req(struct agxw_g17_boot *b, uint8_t ep, uint64_t msg,
-                                   struct agxw_g17_buffer_state *st)
-{
-    uint64_t n_pages = (msg >> 44) & 0xffu;
-    uint64_t dva = msg & ((UINT64_C(1) << 44) - 1u);
-    uint64_t reply = msg;
-
-    if (dva == 0u)
-    {
-        /* Coprocessor asks AP to allocate coherent DMA buffer (size in 16 KiB pages). */
-        uint64_t size = (n_pages != 0u ? n_pages : 1u) * PAGE_SIZE;
-        uint64_t pa = 0u;
-        if (b->ops.alloc_dma == NULL ||
-            b->ops.alloc_dma(b->ops.context, AGXW_G17_ROLE_GFX, ep, size, &pa) != 0 ||
-            pa == 0u)
-            return AGXW_G17_BOOT_ERR_DMA;
-        st->physical = pa;
-        st->size = size;
-        st->request = msg;
-        st->set = 1u;
-        reply = (msg & ~((UINT64_C(1) << 44) - 1u)) | (pa & ((UINT64_C(1) << 44) - 1u));
-        return tx_send(b, ep, reply, WAIT_TX_BOOT_US);
-    }
-    /* COPROC_PLACES_BUFFERS (dva != 0): firmware placed the buffer itself — echo back. */
-    st->physical = dva;
-    st->size = (n_pages != 0u ? n_pages : 1u) * PAGE_SIZE;
-    st->request = msg;
-    st->set = 1u;
-    return tx_send(b, ep, reply, WAIT_TX_BOOT_US);
-}
-
-static int process_rx_message(struct agxw_g17_boot *b, uint8_t ep, uint64_t msg)
-{
-    struct agxw_g17_role *r = &b->roles[AGXW_G17_ROLE_GFX];
-    struct agxw_g17_role_trace *rt = &b->trace.role[AGXW_G17_ROLE_GFX];
-    uint32_t mtype = (uint32_t)((msg >> 52) & 0xffu);
-
-    rt->received++;
-
-    if (ep == G14V27_EP_MGMT)
-    {
-        if (mtype == G14V27_MGMT_HELLO)
-        {
-            uint32_t min_v = (uint32_t)(msg & 0xffffu);
-            uint32_t max_v = (uint32_t)((msg >> 16) & 0xffffu);
-            uint32_t want = max_v < G14V27_RTKIT_MAX_VER ? max_v : G14V27_RTKIT_MAX_VER;
-            uint64_t reply;
-            if (max_v < G14V27_RTKIT_MIN_VER || min_v > G14V27_RTKIT_MAX_VER)
-                return AGXW_G17_BOOT_ERR_PROTOCOL;
-            rt->hello = msg;
-            rt->version = want;
-            r->hello_done = 1u;
-            reply = ((uint64_t)G14V27_MGMT_HELLO_REPLY << 52) | ((uint64_t)want << 16) | want;
-            return tx_send(b, G14V27_EP_MGMT, reply, WAIT_TX_BOOT_US);
-        }
-        if (mtype == G14V27_MGMT_EPMAP)
-        {
-            uint32_t base = (uint32_t)((msg >> 32) & 0x7u);
-            uint32_t bitmap = (uint32_t)(msg & 0xffffffffu);
-            int last = ((msg >> 51) & 1u) != 0u;
-            uint64_t reply;
-            r->endpoints[base] |= bitmap;
-            rt->endpoint_bitmap[base] |= bitmap;
-            rt->epmap_messages++;
-            reply = ((uint64_t)G14V27_MGMT_EPMAP_REPLY << 52) | ((uint64_t)base << 32) |
-                    (last ? (UINT64_C(1) << 51) : UINT64_C(1));
-            if (tx_send(b, G14V27_EP_MGMT, reply, WAIT_TX_BOOT_US) != 0)
-                return AGXW_G17_BOOT_ERR_TRANSPORT;
-            if (last)
-                r->epmap_done = 1u;
-            return 0;
-        }
-        if (mtype == G14V27_MGMT_SET_IOP_PWR_ACK)
-        {
-            r->iop_ack = 1u;
-            rt->iop_power = (uint32_t)(msg & 0xffffu);
-            return 0;
-        }
-        if (mtype == G14V27_MGMT_SET_AP_PWR_ACK)
-        {
-            r->ap_ack = 1u;
-            rt->ap_power = (uint32_t)(msg & 0xffffu);
-            return 0;
-        }
-        return 0;
-    }
-
-    if (ep == G14V27_EP_CRASHLOG)
-    {
-        if (mtype == G14V27_RTKIT_BUF_REQUEST)
-        {
-            r->crashlog_set = 1u;
-            rt->crashlog_request = msg;
-            rt->crashlog_matches_view = 1u;
-            /* COPROC_PLACES_BUFFERS: echo buffer request if dva != 0, else allocate */
-            return handle_rtkit_buffer_req(b, ep, msg, &r->ioreport);
-        }
-        r->crashed = 1u;
-        rt->crashed = 1u;
-        return AGXW_G17_BOOT_ERR_CRASHED;
-    }
-
-    if (ep == G14V27_EP_DEBUG || ep == 0x0au)
-    {
-        if (mtype == G14V27_RTKIT_BUF_REQUEST)
-            return handle_rtkit_buffer_req(b, ep, msg, &r->ioreport);
-        return tx_send(b, ep, msg, WAIT_TX_RUN_US);
-    }
-
-    if (ep == G14V27_EP_SYSLOG)
-    {
-        if (mtype == G14V27_RTKIT_BUF_REQUEST)
-            return handle_rtkit_buffer_req(b, ep, msg, &r->syslog);
-        rt->syslog_logs++;
-        return tx_send(b, ep, msg, WAIT_TX_RUN_US);
-    }
-
-    if (ep == G14V27_EP_IOREPORT)
-    {
-        if (mtype == G14V27_RTKIT_BUF_REQUEST)
-            return handle_rtkit_buffer_req(b, ep, msg, &r->ioreport);
-        return tx_send(b, ep, msg, WAIT_TX_RUN_US);
-    }
-
-    if (ep == G14V27_EP_OSLOG)
-    {
-        if (mtype == G14V27_RTKIT_BUF_REQUEST)
-            return handle_rtkit_buffer_req(b, ep, msg, &r->oslog);
-        rt->oslog_logs++;
-        return tx_send(b, ep, msg, WAIT_TX_RUN_US);
-    }
-
-    if (ep == G14V27_EP_FIRMWARE || ep == G14V27_EP_DOORBELL)
-    {
-        if (rt->app_count < AGXW_G17_TRACE_APP_MESSAGES)
-        {
-            rt->app[rt->app_count] = msg;
-            rt->app_endpoint[rt->app_count] = ep;
-            rt->app_count++;
-        }
-        return 0;
-    }
-
-    rt->unexpected++;
-    rt->last_unexpected = msg;
-    rt->last_unexpected_endpoint = ep;
-    return 0;
+    return agxw_rtkit_asc_tx_send(b, AGXW_G17_ROLE_GFX, &g14_asc_cfg, ep, payload, budget_us, NULL);
 }
 
 static int drain_mailbox(struct agxw_g17_boot *b)
 {
-    struct agxw_g17_role *r = &b->roles[AGXW_G17_ROLE_GFX];
-    int st;
-
-    st = rx_fill(b);
-    if (st != 0)
-        return st;
-    while (r->rx.count > 0u)
-    {
-        uint8_t ep = r->rx.endpoint[r->rx.head];
-        uint64_t payload = r->rx.payload[r->rx.head];
-        r->rx.head = (r->rx.head + 1u) % AGXW_G17_RX_RING;
-        r->rx.count--;
-        st = process_rx_message(b, ep, payload);
-        if (st != 0)
-            return st;
-        (void)rx_fill(b);
-    }
-    return 0;
+    return agxw_rtkit_service(b, &g14_rtkit_tr);
 }
 
 static int start_rtkit_ep(struct agxw_g17_boot *b, uint8_t ep)
@@ -625,61 +273,26 @@ static int clean_lower_root_tables(struct agxw_g17_boot *b)
 static int map_fw_pages(struct agxw_g17_boot *b, uint64_t va, const uint64_t *pa_list,
                         uint32_t pages, uint32_t prot_class, int lower_half)
 {
-    uint32_t done = 0u;
-    if (prot_class >= 7u || pages == 0u || pa_list == NULL || (va & PAGE_MASK) != 0u)
+    int st;
+    if (prot_class >= 7u)
         return AGXW_G17_BOOT_ERR_ARGUMENT;
-
-    while (done < pages)
-    {
-        uint32_t chunk = pages - done;
-        int32_t rc;
-        if (chunk > AGXW_G17_MAX_OBJECT_PAGES)
-            chunk = AGXW_G17_MAX_OBJECT_PAGES;
-        rc = agxw_kernel_uat_map_pages(&b->mapper, va + (uint64_t)done * PAGE_SIZE,
-                                       pa_list + done, chunk, &g14v27_prot_table[prot_class],
-                                       b->journal, AGXW_G17_MAX_OBJECT_PAGES);
-        if (rc != AGXW_KERNEL_UAT_OK)
-        {
-            b->trace.uat_status = rc;
-            return AGXW_G17_BOOT_ERR_UAT;
-        }
-        done += chunk;
-    }
-    if (!lower_half)
-        return agxw_g14_v27_2_boot_mirror_l2(b);
-    return clean_lower_root_tables(b);
+    st = agxw_boot_map_pages_list(b, va, pa_list, pages, &g14v27_prot_table[prot_class], 1);
+    if (st != 0)
+        return st;
+    return lower_half ? clean_lower_root_tables(b) : agxw_g14_v27_2_boot_mirror_l2(b);
 }
 
 static int map_fw_range(struct agxw_g17_boot *b, uint64_t va, uint64_t pa, uint32_t pages,
                         uint32_t prot_class, int lower_half)
 {
-    uint64_t pa_chunk[AGXW_G17_MAX_OBJECT_PAGES];
-    uint32_t done = 0u;
-    if (prot_class >= 7u || pages == 0u || (va & PAGE_MASK) != 0u || (pa & PAGE_MASK) != 0u)
+    int st;
+    if (prot_class >= 7u)
         return AGXW_G17_BOOT_ERR_ARGUMENT;
-
-    while (done < pages)
-    {
-        uint32_t chunk = pages - done;
-        uint32_t i;
-        int32_t rc;
-        if (chunk > AGXW_G17_MAX_OBJECT_PAGES)
-            chunk = AGXW_G17_MAX_OBJECT_PAGES;
-        for (i = 0u; i < chunk; i++)
-            pa_chunk[i] = pa + (uint64_t)(done + i) * PAGE_SIZE;
-        rc = agxw_kernel_uat_map_pages(&b->mapper, va + (uint64_t)done * PAGE_SIZE,
-                                       pa_chunk, chunk, &g14v27_prot_table[prot_class],
-                                       b->journal, AGXW_G17_MAX_OBJECT_PAGES);
-        if (rc != AGXW_KERNEL_UAT_OK)
-        {
-            b->trace.uat_status = rc;
-            return AGXW_G17_BOOT_ERR_UAT;
-        }
-        done += chunk;
-    }
-    if (!lower_half)
-        return agxw_g14_v27_2_boot_mirror_l2(b);
-    return clean_lower_root_tables(b);
+    st = agxw_boot_map_contiguous_pages(b, va, pa, pages, &g14v27_prot_table[prot_class],
+                                        AGXW_G17_MAX_OBJECT_PAGES, NULL);
+    if (st != 0)
+        return st;
+    return lower_half ? clean_lower_root_tables(b) : agxw_g14_v27_2_boot_mirror_l2(b);
 }
 
 static uint64_t reserve_arena_va(struct agxw_g14v27_boot_state *s, uint32_t arena, uint64_t span)
@@ -2293,64 +1906,22 @@ static int publish_idle_policy(struct agxw_g17_boot *b, struct agxw_g14v27_boot_
     return tx_send(b, G14V27_EP_DOORBELL, G14V27_DEVICE_CONTROL_KICK, WAIT_TX_BOOT_US);
 }
 
-/* ---- PMGR ps_pmp / ps_gfx Power Control -------------------------------------------- */
+/* ---- PMGR ps_pmp / ps_gfx Power Control (shared agxw_boot_common) ------------------ */
 
 static int pmgr_set_domain(struct agxw_g17_boot *b, uint32_t offset, uint32_t target,
                            int clear_auto, uint32_t *before_out, uint32_t *after_out)
 {
-    uint32_t v = reg32(b, AGXW_G17_WINDOW_GFX1, offset);
-    uint64_t t0 = now_ticks(b);
-    uint32_t iter;
-
-    if (before_out != NULL)
-        *before_out = v;
-    if (clear_auto)
-        v &= ~G14V27_PMGR_PS_AUTO_ENABLE;
-    v = (v & ~G14V27_PMGR_PS_TARGET_MASK) | (target & G14V27_PMGR_PS_TARGET_MASK);
-    wreg32(b, AGXW_G17_WINDOW_GFX1, offset, v);
-
-    for (iter = 0u; iter < 10000u; iter++)
-    {
-        uint32_t cur = reg32(b, AGXW_G17_WINDOW_GFX1, offset);
-        if (((cur >> G14V27_PMGR_PS_ACTUAL_SHIFT) & G14V27_PMGR_PS_ACTUAL_MASK) == target)
-        {
-            if (after_out != NULL)
-                *after_out = cur;
-            return 0;
-        }
-        if (elapsed_us(b, t0) >= WAIT_POWER_US)
-        {
-            if (after_out != NULL)
-                *after_out = cur;
-            return AGXW_G17_BOOT_ERR_POWER;
-        }
-        stall_step(b, 1u);
-    }
-    return AGXW_G17_BOOT_ERR_POWER;
+    return agxw_boot_pmgr_transition(b, AGXW_G17_WINDOW_GFX1, offset, target,
+                                     clear_auto ? G14V27_PMGR_PS_AUTO_ENABLE : 0u, 0u,
+                                     WAIT_POWER_US, 1u, 10000u, before_out, after_out);
 }
 
 /* ---- Boot Sequence (agxw_g14_v27_2_boot_run) --------------------------------------- */
 
 static int admit_clock(struct agxw_g17_boot *b, const struct agxw_g17_boot_config *config)
 {
-    uint64_t hz = config->counter_hz;
-    if (hz == 0u || hz % 1000000u != 0u || hz / 1000000u > AGXW_G17_COUNTER_MAX_TICKS_PER_US)
-    {
-        b->clock.check = AGXW_G17_CLOCK_UNSUPPORTED;
-        return AGXW_G17_BOOT_ERR_ARGUMENT;
-    }
-    b->ticks_per_us = (uint32_t)(hz / 1000000u);
-    b->clock.magic = AGXW_G17_CLOCK_MAGIC;
-    b->clock.version = AGXW_G17_CLOCK_VERSION;
-    b->clock.bytes = (uint32_t)sizeof(b->clock);
-    b->clock.check = AGXW_G17_CLOCK_OK;
-    b->clock.counter_hz = hz;
-    b->clock.measured_hz = hz;
-    b->clock.ticks_per_us = b->ticks_per_us;
-    b->clock.best_window = 0u;
-    b->clock.qpc_hz = config->qpc_hz;
-    memcpy(b->clock.windows, config->counter_windows, sizeof(b->clock.windows));
-    return 0;
+    (void)config;
+    return agxw_boot_admit_clock(b, AGXW_CLOCK_COUNTER_ONLY);
 }
 
 static int fail_boot(struct agxw_g17_boot *b, uint32_t stage, int status, uint64_t detail)
@@ -3188,83 +2759,50 @@ void agxw_g14_v27_2_pool_read_ts(const struct agxw_g17_boot *b, uint32_t slot, u
 
 /* ---- TTBAT Context Management ------------------------------------------------------ */
 
-static int valid_context_ttbs(uint32_t ctx, uint64_t ttb0, uint64_t ttb1, int allow_zero)
-{
-    if (ctx < CONTEXT_MIN || ctx > CONTEXT_MAX)
-        return 0;
-    if (allow_zero && ttb0 == 0u && ttb1 == 0u)
-        return 1;
-    if ((ttb0 & TTB_VALID) == 0u || (ttb1 & TTB_VALID) == 0u)
-        return 0;
-    if ((ttb0 >> 48) != ctx || (ttb1 >> 48) != ctx)
-        return 0;
-    return 1;
-}
-
-static int write_context_locked(struct agxw_g17_boot *b, uint32_t ctx, uint64_t ttb0,
-                                uint64_t ttb1, int require_empty, int use_lock)
-{
-    uint8_t *ttbs = b->config.regions[AGXW_G17_REGION_TTBS].cpu;
-    size_t off = (size_t)ctx * 16u;
-    int st;
-
-    if (ttbs == NULL)
-        return AGXW_G17_BOOT_ERR_STATE;
-    if (ttb0 == 0u && ttb1 == 0u && (b->job_contexts & (UINT64_C(1) << ctx)) != 0u)
-        return AGXW_G17_BOOT_ERR_BUSY;
-
-    if (use_lock)
-    {
-        st = handoff_lock(b);
-        if (st != 0)
-            return st;
-    }
-    if (require_empty && (ld64(ttbs, off) != 0u || ld64(ttbs, off + 8u) != 0u))
-    {
-        if (use_lock)
-            handoff_unlock(b);
-        return AGXW_G17_BOOT_ERR_BUSY;
-    }
-    st64(ttbs, off, ttb0);
-    st64(ttbs, off + 8u, ttb1);
-    clean_poc(b, ttbs + off, 16u);
-    barrier(b);
-    if (use_lock)
-        handoff_unlock(b);
-    hw_tlbi_asid(b, ctx);
-    return 0;
-}
+static const struct agxw_ttbat_policy g14_ttbat_policy = {
+    .min_ctx = CONTEXT_MIN,
+    .max_ctx = CONTEXT_MAX,
+    .use_handoff_lock = 1u,
+    .barrier_between_ttbs = 0u,
+    .clean_poc_ttbs = 1u,
+    .clean_before_barrier = 1u,
+    .validate_ttbs_strict = 1u,
+    .publish_or_valid = 0u,
+    .check_soc_held = 0u,
+    .null_is_state = 1u,
+    .redirect_needs_stop = 0u,
+    .redirect_tlbi_all = 0u,
+    .check_job_contexts = 1u,
+    .lock = {
+        .lock_ap_off = G14V27_HANDOFF_LOCK_AP_OFF,
+        .lock_fw_off = G14V27_HANDOFF_LOCK_FW_OFF,
+        .turn_off = G14V27_HANDOFF_TURN_OFF,
+        .wait_us = WAIT_HANDOFF_US,
+        .max_iters = 50000u,
+        .lock_width = 1u,
+        .clean_poc_len = 16u,
+        .mode = AGXW_HANDOFF_PETERSON,
+        .stall_on_spin = 1u,
+        .timeout_status = AGXW_G17_BOOT_ERR_TIMEOUT,
+    },
+};
 
 int agxw_g14_v27_2_boot_publish_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_t ttb0,
                                         uint64_t ttb1)
 {
-    if (b == NULL || !b->running || b->faulted)
-        return AGXW_G17_BOOT_ERR_STATE;
-    if (!valid_context_ttbs(ctx, ttb0, ttb1, 0))
-        return AGXW_G17_BOOT_ERR_ARGUMENT;
-    return write_context_locked(b, ctx, ttb0, ttb1, 1, 1);
+    return agxw_boot_publish_context_common(b, &g14_ttbat_policy, ctx, ttb0, ttb1);
 }
 
 int agxw_g14_v27_2_boot_replace_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_t ttb0,
                                         uint64_t ttb1)
 {
-    if (b == NULL || !b->running || b->faulted)
-        return AGXW_G17_BOOT_ERR_STATE;
-    if (!valid_context_ttbs(ctx, ttb0, ttb1, 1))
-        return AGXW_G17_BOOT_ERR_ARGUMENT;
-    return write_context_locked(b, ctx, ttb0, ttb1, 0, 1);
+    return agxw_boot_replace_context_common(b, &g14_ttbat_policy, ctx, ttb0, ttb1);
 }
 
 int agxw_g14_v27_2_boot_redirect_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_t ttb0,
                                          uint64_t ttb1)
 {
-    int live;
-    if (b == NULL || b->config.regions[AGXW_G17_REGION_TTBS].cpu == NULL)
-        return AGXW_G17_BOOT_ERR_STATE;
-    if (!valid_context_ttbs(ctx, ttb0, ttb1, 1))
-        return AGXW_G17_BOOT_ERR_ARGUMENT;
-    live = (b->running && !b->faulted && !b->powered_off);
-    return write_context_locked(b, ctx, ttb0, ttb1, 0, live);
+    return agxw_boot_redirect_context_common(b, &g14_ttbat_policy, ctx, ttb0, ttb1);
 }
 
 /* ---- 4-Phase Same-Boot Recovery Handshake (1 -> 2 -> 3 -> 0) ----------------------- */
@@ -3610,10 +3148,27 @@ int agxw_g14_v27_2_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off
     return 0;
 }
 
+static uint32_t g14_compute_effort_ceiling(uint32_t effort, uint32_t max_cap, uint32_t thermal_cap)
+{
+    uint32_t ceiling;
+    if (effort == 0u || effort >= AGXW_G17_EFFORT_MAX)
+        ceiling = max_cap;
+    else
+    {
+        uint32_t base_cap = G14V27_T8103_BASE_PSTATE * 100u;
+        uint32_t span = (max_cap > base_cap) ? (max_cap - base_cap) : 0u;
+        ceiling = base_cap + (uint32_t)(((uint64_t)effort * span) >> 16);
+    }
+    if (thermal_cap != 0u && ceiling > thermal_cap)
+        ceiling = thermal_cap;
+    return ceiling;
+}
+
 int agxw_g14_v27_2_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
 {
     struct agxw_g14v27_boot_state *s =
         (b != NULL) ? (struct agxw_g14v27_boot_state *)b->g14 : NULL;
+    uint32_t max_cap = G14V27_T8103_MAX_PSTATE * 100u;
     uint32_t ceiling;
 
     if (b == NULL || s == NULL || !b->running || b->faulted)
@@ -3622,20 +3177,17 @@ int agxw_g14_v27_2_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
         effort = AGXW_G17_EFFORT_MAX;
     b->current_effort = effort;
 
-    /* Map effort [0..0x10000] to Globals ceiling [100..600]; 0 restores full top ceiling
-     * so firmware utilization governor scales freely across P1..P6. */
-    if (effort == 0u || effort >= AGXW_G17_EFFORT_MAX)
-        ceiling = G14V27_T8103_MAX_PSTATE * 100u;
-    else
-    {
-        uint32_t span = (G14V27_T8103_MAX_PSTATE - G14V27_T8103_BASE_PSTATE) * 100u;
-        ceiling = G14V27_T8103_BASE_PSTATE * 100u + (uint32_t)(((uint64_t)effort * span) >> 16);
-    }
+    if (b->default_pstate_cap_a != 0u)
+        max_cap = b->default_pstate_cap_a;
+    /* Map effort [0..0x10000] to Globals ceiling [100..max_cap], clamped by thermal_pstate_cap. */
+    ceiling = g14_compute_effort_ceiling(effort, max_cap, s->thermal_pstate_cap);
 
     if (ceiling != s->pstate_ceiling)
     {
         int is_x = g14_is_x(s);
         uint8_t *g = s->globals.buf.cpu;
+        if (g == NULL)
+            return AGXW_G17_BOOT_ERR_STATE;
         size_t o0 = g14_glb_at(is_x, 0x0088u);
         size_t o1 = g14_glb_at(is_x, 0x008cu);
         size_t o2 = g14_glb_at(is_x, 0x0098u);
@@ -3647,6 +3199,43 @@ int agxw_g14_v27_2_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
         s->pstate_ceiling = ceiling;
     }
     return 0;
+}
+
+int agxw_g14_v27_2_boot_set_pstate_cap(struct agxw_g17_boot *b, uint32_t cap_x100,
+                                       uint32_t power_cap_mw)
+{
+    struct agxw_g14v27_boot_state *s =
+        (b != NULL) ? (struct agxw_g14v27_boot_state *)b->g14 : NULL;
+    struct agxw_pstate_cap_desc desc;
+    int is_x;
+    size_t opwr;
+
+    if (s == NULL)
+        return AGXW_G17_BOOT_ERR_STATE;
+    is_x = g14_is_x(s);
+    opwr = g14_glb_at(is_x, 0x0084u);
+    memset(&desc, 0, sizeof(desc));
+    desc.base = (uint8_t *)s->globals.buf.cpu;
+    desc.off_cap_a = (uint32_t)g14_glb_at(is_x, 0x0088u);
+    desc.off_cap_b = (uint32_t)g14_glb_at(is_x, 0x008cu);
+    desc.off_cap_c = (uint32_t)g14_glb_at(is_x, 0x0098u);
+    desc.off_max_power = (uint32_t)opwr;
+    desc.fallback_cap_a = G14V27_T8103_MAX_PSTATE * 100u;
+    desc.fallback_max_power_mw = G14V27_T8103_MAX_POWER_MW;
+    desc.clean_off = (uint32_t)(opwr & ~(size_t)63u);
+    desc.clean_len = 64u;
+    desc.mirror_pwr_base = (uint8_t *)s->power.buf.cpu;
+    desc.mirror_pwr_off = 0x012cu;
+    desc.mirror_pwr_clean_off = 0x0100u;
+    desc.mirror_pwr_clean_len = 64u;
+    desc.thermal_cap_io = &s->thermal_pstate_cap;
+    desc.active_cap_io = &s->pstate_ceiling;
+    desc.def_pwr_io = &s->default_max_power_mw;
+    desc.cur_pwr_io = &s->current_max_power_mw;
+    desc.effort_fn = g14_compute_effort_ceiling;
+    desc.has_power_cap = 1u;
+    desc.use_effort_clamping = 1u;
+    return agxw_boot_apply_pstate_cap(b, &desc, cap_x100, power_cap_mw);
 }
 
 int agxw_g14_v27_2_boot_read_perf(const struct agxw_g17_boot *b, struct agxw_g17_perf_snapshot *out)

@@ -594,6 +594,8 @@ struct agxw_g17_job_recovery {
     uint64_t pool_submitted; /* shader pool stages counted at the halt */
     uint64_t pool_completed[2]; /* finished ones, at the halt and after the reset */
     uint64_t targets_cleared;   /* target slots whose render a reset ended */
+    uint64_t draw_start;        /* oldest draw at the last halt or wait: its tiler start, 0 = none */
+    uint64_t pb_resets;         /* resets that also started the parameter buffer again */
 };
 
 struct agxw_g17_job {
@@ -775,7 +777,76 @@ struct agxw_g17_job {
     uint64_t early_tiling_slot_barrier;
     struct agxw_g17_job_recovery recovery;
     uint32_t graphics_rearm; /* a reset ended the last draws: the next one registers its queues again */
+    /* Bound once at agxw_g17_job_open*() (resolved via boot->config if zero-init). */
+    const struct agxw_job_backend_ops *backend_ops;
 };
+
+struct agxw_g17_job_vm;
+
+struct agxw_job_backend_ops {
+    const char *name;
+    int (*open)(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
+                const struct agxw_g17_job_ops *ops, const uint8_t *gfx,
+                const struct agxw_g17_job_vm *vm, const void *first, size_t bytes);
+    int (*open_ex)(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
+                   const struct agxw_g17_job_ops *ops, const uint8_t *gfx,
+                   const struct agxw_g17_job_vm *vm, const void *first, size_t bytes,
+                   const struct agxw_g17_render_resource_plan *render_plan);
+    int (*open_compute)(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
+                        const struct agxw_g17_job_ops *ops, const uint8_t *gfx,
+                        const struct agxw_g17_job_vm *vm, const void *first, size_t bytes);
+    int (*prepare_graphics)(struct agxw_g17_job *j, const void *command, size_t bytes);
+    int (*prepare_graphics_ex)(struct agxw_g17_job *j, const void *command, size_t bytes,
+                               const struct agxw_g17_render_resource_plan *render_plan);
+    int (*check_command)(struct agxw_g17_job *j, const void *command, size_t command_bytes,
+                         int compare,
+                         int (*vm_covers)(void *context, uint64_t va, uint64_t size, int write),
+                         void *vm_context, struct agxw_g17_job_refusal *refusal);
+    int (*check_compute_vm)(struct agxw_g17_job *j, struct agxw_kernel_uat_mapper *mapper,
+                            const void *payload, size_t bytes);
+    int (*check_render_vm)(struct agxw_g17_job *j, struct agxw_kernel_uat_mapper *mapper,
+                           const void *payload, size_t bytes);
+    int (*submit)(struct agxw_g17_job *j, const void *command, size_t command_bytes, uint64_t tag,
+                  const struct agxw_g17_job_expect *expect);
+    int (*submit_ex)(struct agxw_g17_job *j, const void *command, size_t command_bytes,
+                     const struct agxw_g17_render_resource_plan *render_plan, uint64_t tag,
+                     const struct agxw_g17_job_expect *expect);
+    int (*submit_compute)(struct agxw_g17_job *j, const void *payload, size_t bytes, uint64_t tag);
+    int (*submit_compute_ex)(struct agxw_g17_job *j, const void *payload, size_t bytes,
+                             const struct agxw_g17_compute_resource_plan *resource_plan,
+                             uint64_t tag);
+    int (*flush_doorbell)(struct agxw_g17_job *j);
+    int (*service)(struct agxw_g17_job *j, uint64_t *tag);
+    int (*recover)(struct agxw_g17_job *j);
+    void (*fail_stop)(struct agxw_g17_job *j, int status, uint64_t detail);
+    int (*retirement_proven)(struct agxw_g17_job *j);
+    int (*generation_retired_proven)(struct agxw_g17_job *j, uint32_t generation);
+    int (*compute_generation_retired_proven)(struct agxw_g17_job *j, uint32_t generation);
+    int (*can_pipeline)(const struct agxw_g17_job *j, const void *command, size_t bytes);
+    int (*can_pipeline_compute)(const struct agxw_g17_job *j);
+    int (*can_pipeline_compute_cmd)(const struct agxw_g17_job *j, const void *payload,
+                                    size_t bytes);
+    int (*needs_settle)(const struct agxw_g17_job *j);
+    int (*tail_needs_settle)(const struct agxw_g17_job *j);
+    int (*read_timestamps)(const struct agxw_g17_job *j, uint32_t generation, uint64_t *ta_start,
+                           uint64_t *ta_end, uint64_t *frag_start, uint64_t *frag_end);
+    int (*read_compute_timestamps)(const struct agxw_g17_job *j, uint32_t generation,
+                                   uint64_t *start_out, uint64_t *end_out);
+    int (*handoff_ready)(struct agxw_g17_job *j);
+    uint32_t (*collect_objects)(struct agxw_g17_job *j, const struct agxw_g17_job_object **out,
+                                uint32_t capacity);
+    int (*scrub)(struct agxw_g17_job *j);
+    int (*rebind_ex)(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm, uint32_t flags);
+    int (*handoff_fast)(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm);
+    int (*ta_split_ready_at)(const struct agxw_g17_job *j, uint32_t expected_outer_head);
+    void (*stall_progress)(struct agxw_g17_job *j, int snapshot_trace,
+                           struct agxw_g17_stall_progress *out);
+    uint32_t (*copy_fault_work_regs)(const struct agxw_g17_job *j, uint8_t *dst, size_t dst_cap,
+                                     uint32_t *out_cdm_len);
+};
+
+const struct agxw_job_backend_ops *agxw_job_backend_for_boot(const struct agxw_g17_boot *boot);
+const struct agxw_job_backend_ops *agxw_job_ops(const struct agxw_g17_job *job);
 
 enum agxw_g17_job_phase {
     AGXW_G17_JOB_PHASE_NONE = 0,

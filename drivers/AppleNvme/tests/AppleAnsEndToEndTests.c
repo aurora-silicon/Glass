@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "../AppleNvmeBlockCore.h"
 #include "../AppleNvmeControllerCore.h"
+#include "../AppleNvmeSleepCore.h"
 #include "../../AppleDart/AppleSartRuntimeCore.h"
 #include "../../AppleRtkit/AppleAscCore.h"
 #include "../../AppleRtkit/AppleRtkitRuntimeCore.h"
@@ -39,6 +40,7 @@ struct fixture {
 
     uint32_t ans_mmio[ANS_MMIO_WORDS];
     uint32_t sart_mmio[SART_MMIO_WORDS];
+    uint16_t sart_deaf; /* slots that take no write (R17) */
     uint32_t cpu_control;
     uint64_t pending_payload;
     struct ntasi_asc_message incoming[MESSAGE_CAPACITY];
@@ -71,6 +73,28 @@ struct fixture {
     unsigned int boots;
     unsigned int sleeps;
     int deferred_error;
+
+    /* The SoC sleep (AppleNvmeSleepCore.h). */
+    struct ntasi_ans_sleep sleep;
+    uint32_t shn_delay;        /* CSTS reads before SHN = 3 completes */
+    bool shn_stuck;            /* SHN = 3 never completes (P4) */
+    bool cfs_on_shn;           /* SHN = 3 raises CFS (P3) */
+    bool mailbox_stuck;        /* I2A never reads empty to the park (P8) */
+    bool firmware_sart_at_run; /* the run bit needs the firmware's SART entries (R3) */
+    uint32_t sart_before[SART_MMIO_WORDS]; /* as the sleep found it (R3, R6) */
+    bool receive_off;          /* the mailbox's receive enable went with the power (R16) */
+    bool warm;                 /* the firmware goes on with its old session at the run bit (R10) */
+    bool warm_mute;            /* it says HELLO and never reports on (R14) */
+    bool warm_chatty;          /* log messages arrive in the middle of the restart (R13, R15) */
+    unsigned int warm_maps;    /* right answers to the two parts of its endpoint map (R10, R11) */
+    unsigned int oslog_owed;   /* OSLog counters not echoed yet (R13) */
+    unsigned int handshakes_down; /* RTKit shutdown handshakes asked for (R12) */
+    uint64_t now;              /* the restart's clock, one microsecond per look */
+    bool message_at_shst;      /* a syslog message arrives as SHST completes (P8) */
+    bool cpu_stops_on_shn;     /* the firmware halts during the shutdown (P7) */
+    unsigned int run_sets;
+    unsigned int cc_writes;
+    unsigned int sleep_services;
 };
 
 static struct fixture g_fixture;
@@ -120,6 +144,23 @@ static void asc_cpu_write32(void *opaque, uint32_t offset, uint32_t value)
     struct fixture *fixture = opaque;
 
     check(offset == NTASI_ASC_CPU_CONTROL, "ASC CPU write offset");
+    if ((value & NTASI_ASC_CPU_CONTROL_START) != 0 &&
+        (fixture->cpu_control & NTASI_ASC_CPU_CONTROL_START) == 0) {
+        fixture->run_sets++;
+        if (fixture->firmware_sart_at_run)
+            check(memcmp(fixture->sart_mmio, fixture->sart_before,
+                         sizeof(fixture->sart_mmio)) == 0,
+                  "R3, R6: every SART entry is back before the run bit");
+        if (fixture->warm) {
+            check(!fixture->receive_off, "R16: the mailbox takes messages before the run bit");
+            fixture->ans_mmio[NTASI_ANS_REG_BOOT_STATUS / 4u] =
+                NTASI_ANS_BOOT_STATUS_OK;
+            enqueue(fixture, NTASI_RTKIT_EP_MGMT,
+                    typed(NTASI_RTKIT_MGMT_HELLO) | NTASI_RTKIT_MIN_VERSION |
+                        (uint64_t)NTASI_RTKIT_MAX_VERSION << 16);
+            fixture->boots++;
+        }
+    }
     fixture->cpu_control = value;
 }
 
@@ -153,8 +194,26 @@ static uint64_t asc_mailbox_read64(void *opaque, uint32_t offset)
     return message->endpoint;
 }
 
+/* The map of the session from before the sleep, in its two parts (Linux: 0x51d, then 0x3). */
+#define WARM_MAP_SYSTEM UINT32_C(0x51d)
+#define WARM_MAP_APPLICATION UINT32_C(0x3)
+#define OSLOG_COUNTER (UINT64_C(2) << 56)
+
 static void queue_boot_messages(struct fixture *fixture)
 {
+    if (fixture->warm) {
+        if (fixture->warm_chatty)
+            enqueue(fixture, NTASI_RTKIT_EP_SYSLOG, typed(5));
+        enqueue(fixture, NTASI_RTKIT_EP_MGMT,
+                typed(NTASI_RTKIT_MGMT_EPMAP) | WARM_MAP_SYSTEM);
+        if (fixture->warm_chatty)
+            enqueue(fixture, NTASI_RTKIT_EP_SYSLOG, typed(5));
+        enqueue(fixture, NTASI_RTKIT_EP_MGMT,
+                typed(NTASI_RTKIT_MGMT_EPMAP) | NTASI_RTKIT_EPMAP_DONE |
+                    UINT64_C(1) << NTASI_RTKIT_EPMAP_BASE_SHIFT |
+                    WARM_MAP_APPLICATION);
+        return;
+    }
     uint32_t endpoints = UINT32_C(1) << NTASI_RTKIT_EP_MGMT |
                          UINT32_C(1) << NTASI_RTKIT_EP_CRASHLOG |
                          UINT32_C(1) << NTASI_RTKIT_EP_SYSLOG |
@@ -181,6 +240,26 @@ static void queue_system_buffers(struct fixture *fixture)
             power(7, NTASI_RTKIT_POWER_ON));
 }
 
+/* R10, R11: only the right answer to both parts of the map lets the firmware report on. */
+static void warm_map_answer(struct fixture *fixture, uint64_t payload)
+{
+    uint64_t first = typed(NTASI_RTKIT_MGMT_EPMAP) | WARM_MAP_SYSTEM | UINT64_C(2) |
+                     UINT64_C(1);
+    uint64_t last = typed(NTASI_RTKIT_MGMT_EPMAP) | NTASI_RTKIT_EPMAP_DONE |
+                    UINT64_C(1) << NTASI_RTKIT_EPMAP_BASE_SHIFT | UINT64_C(1);
+
+    if (payload == (fixture->warm_maps % 2u == 0 ? first : last))
+        fixture->warm_maps++;
+    if (payload != last || fixture->warm_maps % 2u != 0 || fixture->warm_mute)
+        return;
+    if (fixture->warm_chatty) {
+        enqueue(fixture, NTASI_RTKIT_EP_OSLOG, OSLOG_COUNTER | 7u);
+        fixture->oslog_owed++;
+        enqueue(fixture, NTASI_RTKIT_EP_IOREPORT, typed(0x3f)); /* a type nobody knows */
+    }
+    enqueue(fixture, NTASI_RTKIT_EP_MGMT, power(7, NTASI_RTKIT_POWER_ON));
+}
+
 static void process_outgoing(struct fixture *fixture, uint8_t endpoint,
                              uint64_t payload)
 {
@@ -188,9 +267,16 @@ static void process_outgoing(struct fixture *fixture, uint8_t endpoint,
     enum ntasi_rtkit_power_state state =
         (enum ntasi_rtkit_power_state)(payload & UINT64_C(0xffff));
 
+    if (endpoint == NTASI_RTKIT_EP_OSLOG && payload == (OSLOG_COUNTER | 7u) &&
+        fixture->oslog_owed != 0)
+        fixture->oslog_owed--;
     if (endpoint != NTASI_RTKIT_EP_MGMT)
         return;
+    check(!(fixture->warm && type == 5),
+          "R10: a restarted firmware is asked to start no endpoint");
     if (type == 6 && state == NTASI_RTKIT_POWER_INIT) {
+        fixture->ans_mmio[NTASI_ANS_REG_BOOT_STATUS / 4u] =
+            NTASI_ANS_BOOT_STATUS_OK;
         enqueue(fixture, NTASI_RTKIT_EP_MGMT,
                 typed(NTASI_RTKIT_MGMT_HELLO) |
                     NTASI_RTKIT_MIN_VERSION |
@@ -198,13 +284,18 @@ static void process_outgoing(struct fixture *fixture, uint8_t endpoint,
         fixture->boots++;
     } else if (type == NTASI_RTKIT_MGMT_HELLO_ACK) {
         queue_boot_messages(fixture);
+    } else if (type == NTASI_RTKIT_MGMT_EPMAP && fixture->warm) {
+        warm_map_answer(fixture, payload);
     } else if (type == NTASI_RTKIT_MGMT_EPMAP) {
         queue_system_buffers(fixture);
+    } else if (type == 0x0b && fixture->oslog_owed != 0) {
+        /* R13: no AP power notice is taken with a counter outstanding. */
     } else if (type == 0x0b && state == NTASI_RTKIT_POWER_ON) {
         /* SET_AP_PWR_STATE ACK -- Linux waits for it, rtkit.c:838. */
         enqueue(fixture, NTASI_RTKIT_EP_MGMT,
                 power(0x0b, NTASI_RTKIT_POWER_ON));
     } else if (type == 0x0b && state == NTASI_RTKIT_POWER_QUIESCED) {
+        fixture->handshakes_down++;
         enqueue(fixture, NTASI_RTKIT_EP_MGMT,
                 power(0x0b, NTASI_RTKIT_POWER_QUIESCED));
     } else if (type == 6 && state == NTASI_RTKIT_POWER_SLEEP) {
@@ -264,7 +355,8 @@ static void sart_write32(void *opaque, uint32_t offset, uint32_t value)
 
     check((offset & 3u) == 0 && offset / 4u < SART_MMIO_WORDS,
           "SART write is aligned and in range");
-    fixture->sart_mmio[offset / 4u] = value;
+    if ((fixture->sart_deaf >> (offset / 4u % NTASI_SART_MAX_ENTRIES) & 1u) == 0)
+        fixture->sart_mmio[offset / 4u] = value;
 }
 
 static const struct ntasi_sart_runtime_ops g_sart_ops = {
@@ -436,6 +528,16 @@ static uint32_t ans_read32(void *opaque, uint32_t offset)
           "ANS read is aligned and in range");
     if (offset == NTASI_ANS_REG_NVMMU_TCB_STAT)
         return 0;
+    if (offset == NTASI_ANS_REG_CSTS && fixture->shn_delay != 0 &&
+        (fixture->ans_mmio[NTASI_ANS_REG_CSTS / 4u] & NTASI_ANS_CSTS_SHST_MASK) ==
+            NTASI_ANS_CSTS_SHST_BUSY << NTASI_ANS_CSTS_SHST_SHIFT &&
+        --fixture->shn_delay == 0) {
+        fixture->ans_mmio[NTASI_ANS_REG_CSTS / 4u] &= ~NTASI_ANS_CSTS_SHST_MASK;
+        fixture->ans_mmio[NTASI_ANS_REG_CSTS / 4u] |=
+            NTASI_ANS_CSTS_SHST_DONE << NTASI_ANS_CSTS_SHST_SHIFT;
+        if (fixture->message_at_shst)
+            enqueue(fixture, NTASI_RTKIT_EP_SYSLOG, typed(5));
+    }
     return fixture->ans_mmio[offset / 4u];
 }
 
@@ -453,11 +555,25 @@ static void ans_write32(void *opaque, uint32_t offset, uint32_t value)
             *csts |= NTASI_ANS_CSTS_RDY;
         else
             *csts &= ~NTASI_ANS_CSTS_RDY;
+        fixture->cc_writes++;
         if ((value & NTASI_ANS_CC_SHN_MASK) ==
             (NTASI_ANS_CC_SHN_NORMAL << NTASI_ANS_CC_SHN_SHIFT)) {
             *csts &= ~NTASI_ANS_CSTS_SHST_MASK;
             *csts |= NTASI_ANS_CSTS_SHST_DONE <<
                      NTASI_ANS_CSTS_SHST_SHIFT;
+        } else if ((value & NTASI_ANS_CC_SHN_MASK) == NTASI_ANS_CC_SHN_MASK) {
+            /* The sleep's shutdown: busy, then done unless held back. */
+            *csts &= ~NTASI_ANS_CSTS_SHST_MASK;
+            *csts |= NTASI_ANS_CSTS_SHST_BUSY << NTASI_ANS_CSTS_SHST_SHIFT;
+            if (fixture->cpu_stops_on_shn)
+                fixture->cpu_control &= ~NTASI_ASC_CPU_CONTROL_START;
+            if (fixture->cfs_on_shn)
+                *csts |= NTASI_ANS_CSTS_CFS;
+            else if (!fixture->shn_stuck && fixture->shn_delay == 0)
+                *csts = (*csts & ~NTASI_ANS_CSTS_SHST_MASK) |
+                        NTASI_ANS_CSTS_SHST_DONE << NTASI_ANS_CSTS_SHST_SHIFT;
+        } else if ((value & NTASI_ANS_CC_SHN_MASK) == 0) {
+            *csts &= ~NTASI_ANS_CSTS_SHST_MASK;
         }
     } else if (offset == NTASI_ANS_REG_NVMMU_TCB_INVAL) {
         fixture->tcb_invalidations++;
@@ -539,9 +655,11 @@ static void reset_protocol(struct fixture *fixture)
         NTASI_ANS_BOOT_STATUS_OK;
 }
 
-static void start_stack(struct fixture *fixture)
+static void queue_memory(struct fixture *fixture,
+                         struct ntasi_ans_queue_memory *admin,
+                         struct ntasi_ans_queue_memory *io)
 {
-    struct ntasi_ans_queue_memory admin = {
+    *admin = (struct ntasi_ans_queue_memory){
         .commands = fixture->admin_commands,
         .completions = fixture->admin_completions,
         .tcbs = fixture->admin_tcbs,
@@ -549,7 +667,7 @@ static void start_stack(struct fixture *fixture)
         .completions_dma = ADMIN_COMPLETION_DMA,
         .tcbs_dma = ADMIN_TCB_DMA,
     };
-    struct ntasi_ans_queue_memory io = {
+    *io = (struct ntasi_ans_queue_memory){
         .commands = fixture->io_commands,
         .completions = fixture->io_completions,
         .tcbs = fixture->io_tcbs,
@@ -557,7 +675,14 @@ static void start_stack(struct fixture *fixture)
         .completions_dma = IO_COMPLETION_DMA,
         .tcbs_dma = IO_TCB_DMA,
     };
+}
 
+static void start_stack(struct fixture *fixture)
+{
+    struct ntasi_ans_queue_memory admin;
+    struct ntasi_ans_queue_memory io;
+
+    queue_memory(fixture, &admin, &io);
     reset_protocol(fixture);
     check(ntasi_sart_runtime_init(&fixture->sart, fixture->sart_params,
                                   &g_sart_ops, fixture) == 0,
@@ -769,6 +894,674 @@ static void test_sartv3_matches_the_linux_register_contract(void)
     puts("apple-ans-e2e: SARTv3 register contract matches Linux sart.c");
 }
 
+/*
+ * The SoC sleep (AppleNvmeSleepCore.h): AppleNvme parks the controller for Aura's sleep and
+ * comes back from whatever Aura left. "Aura" below is its hv_s2r_ans.c: the last check reads
+ * the words check_aura_accepts() reads; the last stop idles the firmware and clears the run bit;
+ * the SoC sleep may then take ANS's power, which zeroes its registers and SART.
+ */
+static bool sleep_cpu_running(void *opaque)
+{
+    struct fixture *fixture = opaque;
+
+    return ntasi_asc_cpu_running(&fixture->asc);
+}
+
+static bool sleep_mailbox_empty(void *opaque)
+{
+    struct fixture *fixture = opaque;
+
+    return !fixture->mailbox_stuck &&
+           fixture->incoming_head == fixture->incoming_count;
+}
+
+static void sleep_service(void *opaque)
+{
+    struct fixture *fixture = opaque;
+    int status;
+
+    fixture->sleep_services++;
+    status = ntasi_rtkit_runtime_service(&fixture->rtkit, NULL);
+    if (status < 0)
+        fixture->deferred_error = status;
+}
+
+static void sleep_receive_enable(void *opaque)
+{
+    ((struct fixture *)opaque)->receive_off = false;
+}
+
+static const struct ntasi_ans_sleep_ops g_sleep_ops = {
+    .cpu_running = sleep_cpu_running,
+    .mailbox_empty = sleep_mailbox_empty,
+    .service = sleep_service,
+    .receive_enable = sleep_receive_enable,
+};
+
+#define SLEEP_POLLS 64u
+
+/* Aura's last check (hv_s2r_ans.c, aura a699667f), word for word: P5, P7, P8. */
+static void check_aura_accepts(struct fixture *fixture)
+{
+    uint32_t cc = fixture->ans_mmio[NTASI_ANS_REG_CC / 4u];
+    uint32_t csts = fixture->ans_mmio[NTASI_ANS_REG_CSTS / 4u];
+
+    check((cc & NTASI_ANS_CC_EN) != 0, "P5: CC.EN kept");
+    check((cc & NTASI_ANS_CC_SHN_MASK) == NTASI_ANS_CC_SHN_MASK,
+          "P5: CC.SHN = 3, both bits");
+    check((csts & NTASI_ANS_CSTS_CFS) == 0, "P3: no fatal status");
+    check((csts & NTASI_ANS_CSTS_SHST_MASK) ==
+              NTASI_ANS_CSTS_SHST_DONE << NTASI_ANS_CSTS_SHST_SHIFT,
+          "P5: CSTS.SHST complete");
+    check((fixture->cpu_control & NTASI_ASC_CPU_CONTROL_START) != 0,
+          "P7: the firmware still runs");
+    check(fixture->incoming_head == fixture->incoming_count,
+          "P8: nothing waits in the mailbox");
+}
+
+/* Aura's last stop and the SoC sleep. The firmware restarts from its session, not cold. */
+static void aura_sleeps(struct fixture *fixture, bool power_lost)
+{
+    memcpy(fixture->sart_before, fixture->sart_mmio, sizeof(fixture->sart_before));
+    fixture->warm = true;
+    fixture->cpu_control &= ~NTASI_ASC_CPU_CONTROL_START;
+    fixture->incoming_head = 0;
+    fixture->incoming_count = 0;
+    if (power_lost) {
+        memset(fixture->ans_mmio, 0, sizeof(fixture->ans_mmio));
+        memset(fixture->sart_mmio, 0, sizeof(fixture->sart_mmio));
+        fixture->receive_off = true;
+    }
+}
+
+static int park(struct fixture *fixture)
+{
+    return ntasi_ans_sleep_park(&fixture->sleep, &fixture->controller,
+                                &fixture->sart, &g_sleep_ops, fixture,
+                                SLEEP_POLLS);
+}
+
+static uint64_t restart_now(void *opaque)
+{
+    struct fixture *fixture = opaque;
+
+    return ++fixture->now;
+}
+
+#define RESTART_US 100000u
+
+/* The driver's way back, as AppleNvme runs each path. */
+static void come_back(struct fixture *fixture,
+                      enum ntasi_ans_sleep_path expected)
+{
+    struct ntasi_ans_queue_memory admin;
+    struct ntasi_ans_queue_memory io;
+    enum ntasi_ans_sleep_path path = NTASI_ANS_SLEEP_PATH_NONE;
+
+    check(ntasi_ans_sleep_return(&fixture->sleep, &fixture->sart,
+                                 &g_sleep_ops, fixture, &path) == 0,
+          "the return starts");
+    check(path == expected, "the return takes the expected path");
+    check(!fixture->sleep.parked, "the return ends the park");
+    if (path == NTASI_ANS_SLEEP_PATH_RTKIT)
+        check(ntasi_ans_sleep_restart(&fixture->sleep, &fixture->rtkit,
+                                      restart_now, fixture,
+                                      fixture->now + RESTART_US) == 0,
+              "R10: the firmware reports on after its warm restart, with no PMGR reset");
+    queue_memory(fixture, &admin, &io);
+    check(ntasi_ans_controller_start_variant(
+              &fixture->controller, &g_ans_ops, fixture->ans_hw, fixture,
+              fixture->ans_hw->max_queue_depth, 64, &admin, &io) == 0,
+          "the controller starts again");
+    check(fixture->deferred_error == 0, "no RTKit or SART error on the way back");
+}
+
+static void sleep_fixture(struct fixture *fixture, const uint8_t *written,
+                          size_t size)
+{
+    memset(fixture, 0, sizeof(*fixture));
+    fixture->name = "T8142 (ANS t8103 + ASC v4 + SARTv3)";
+    fixture->ans_hw = &ntasi_ans_hw_t8103;
+    fixture->asc_hw = &ntasi_asc_hw_v4;
+    fixture->sart_params = &ntasi_sart_params_v3;
+    seed_firmware_sart_entries(fixture);
+    start_stack(fixture);
+    check(ntasi_ans_block_write(&fixture->block, 3, 2, written, size) == 0,
+          "data written before the sleep");
+    /* P1: the caller flushes before it parks. */
+    check(ntasi_ans_block_flush(&fixture->block) == 0,
+          "flush before the park");
+}
+
+static void read_back(struct fixture *fixture, const uint8_t *written,
+                      size_t size, const char *what)
+{
+    uint8_t readback[2u * DISK_BLOCK_SIZE];
+
+    memset(readback, 0, sizeof(readback));
+    check(ntasi_ans_block_read(&fixture->block, 3, 2, readback, size) == 0, what);
+    check(memcmp(readback, written, size) == 0, what);
+}
+
+static void test_sleep_refused_before_aura_stop(const uint8_t *written,
+                                                size_t size)
+{
+    struct fixture *fixture = &g_fixture;
+    unsigned int boots, allocations, cc_writes, run_sets;
+
+    sleep_fixture(fixture, written, size);
+    /* P6: a firmware message arrives while the shutdown is still busy. */
+    enqueue(fixture, NTASI_RTKIT_EP_SYSLOG, typed(5));
+    fixture->shn_delay = 4;
+    check(park(fixture) == NTASI_ANS_SLEEP_OK, "the park succeeds");
+    check(fixture->sleep.parked && fixture->sleep.polls >= 4,
+          "P6: the park waited for SHST");
+    check(fixture->sleep_services >= fixture->sleep.polls,
+          "P6: RTKit answered on every poll");
+    check_aura_accepts(fixture);
+    check(fixture->sart.used_entries != 0 &&
+              fixture->sleep.sart.mask ==
+                  (fixture->sart.protected_entries | fixture->sart.used_entries),
+          "R6: the firmware's SART entries and the driver's are saved");
+    check(!fixture->controller.io_queues_created,
+          "P4: the I/O queues are gone with the shutdown");
+
+    /* P9: a second park writes nothing. */
+    cc_writes = fixture->cc_writes;
+    check(park(fixture) == NTASI_ANS_SLEEP_OK && fixture->cc_writes == cc_writes,
+          "P9: a second park writes nothing");
+
+    /* R2: Aura refused before its stop: the run bit is still set. */
+    boots = fixture->boots;
+    allocations = fixture->allocations;
+    run_sets = fixture->run_sets;
+    come_back(fixture, NTASI_ANS_SLEEP_PATH_CONTROLLER);
+    check(fixture->boots == boots && fixture->allocations == allocations &&
+              fixture->run_sets == run_sets && fixture->sleep.replay.written == 0,
+          "R2: RTKit and SART untouched; the controller start reset it");
+    read_back(fixture, written, size, "data reads back after a refused sleep");
+    stop_stack(fixture);
+}
+
+static void test_sleep_power_lost(const uint8_t *written, size_t size)
+{
+    struct fixture *fixture = &g_fixture;
+    struct ntasi_rtkit_shared_buffer syslog;
+    unsigned int cycle, run_sets;
+    uint16_t owned;
+
+    sleep_fixture(fixture, written, size);
+    run_sets = fixture->run_sets;
+    owned = fixture->sart.used_entries;
+    syslog = fixture->rtkit.syslog;
+    fixture->firmware_sart_at_run = true;
+    for (cycle = 0; cycle < 3; ++cycle) {
+        /* R13, R15: the last restart has log messages in every gap. */
+        fixture->warm_chatty = cycle == 2;
+        check(park(fixture) == NTASI_ANS_SLEEP_OK, "the park succeeds");
+        check_aura_accepts(fixture);
+        aura_sleeps(fixture, true);
+        come_back(fixture, NTASI_ANS_SLEEP_PATH_RTKIT);
+        check(fixture->sleep.replay.written ==
+                  INHERITED_SART_ENTRY_COUNT + SHARED_BUFFER_COUNT,
+              "R3, R6: every SART entry went back in, the driver's too");
+        check(fixture->run_sets == run_sets + cycle + 1u, "R3: the run bit set once per sleep");
+        check(fixture->warm_maps == 2u * (cycle + 1u),
+              "R10, R11: both parts of the map answered right");
+        check(fixture->sart.protected_entries == UINT16_C(0x00ff) &&
+                  fixture->sart.used_entries == owned,
+              "R6: no slot leaks or changes its owner across sleeps");
+        check(fixture->allocations == SHARED_BUFFER_COUNT && fixture->releases == 0 &&
+                  fixture->rtkit.syslog.device_address == syslog.device_address &&
+                  fixture->rtkit.syslog.cpu_address == syslog.cpu_address,
+              "R10: the firmware keeps its buffers");
+        check(fixture->oslog_owed == 0 && fixture->rtkit.ap_power_acked,
+              "R13: the log counter is echoed and the AP power notice taken");
+        check(fixture->rtkit.booted, "R12: a booted session stays booted");
+        read_back(fixture, written, size, "data reads back after a SoC sleep");
+    }
+    check(fixture->boots == 4, "one RTKit start per sleep");
+    stop_stack(fixture);
+}
+
+static void test_sleep_power_kept(const uint8_t *written, size_t size)
+{
+    struct fixture *fixture = &g_fixture;
+    uint16_t owned, extra;
+
+    sleep_fixture(fixture, written, size);
+    owned = fixture->sart.used_entries;
+    check(park(fixture) == NTASI_ANS_SLEEP_OK, "the park succeeds");
+    aura_sleeps(fixture, false);
+    come_back(fixture, NTASI_ANS_SLEEP_PATH_RTKIT);
+    check(fixture->sleep.replay.changed == 0 && fixture->sleep.replay.refused == 0 &&
+              memcmp(fixture->sart_mmio, fixture->sart_before,
+                     sizeof(fixture->sart_mmio)) == 0,
+          "R5: a SART that kept its power ends with the same entries");
+    check(fixture->sart.protected_entries == UINT16_C(0x00ff) &&
+              fixture->sart.used_entries == owned,
+          "R6: the driver's grants stand and stay its own");
+    read_back(fixture, written, size, "data reads back after a kept-power stop");
+
+    /* R7: a grant made after the park belongs to no buffer of the parked session. */
+    check(park(fixture) == NTASI_ANS_SLEEP_OK, "the park succeeds");
+    check(ntasi_sart_runtime_add(&fixture->sart, UINT64_C(0x7700000),
+                                 UINT64_C(0x4000), NULL) == 0,
+          "a late grant is armed");
+    extra = (uint16_t)(fixture->sart.used_entries & ~owned);
+    check(extra != 0, "the late grant has its own slot");
+    aura_sleeps(fixture, false);
+    come_back(fixture, NTASI_ANS_SLEEP_PATH_RTKIT);
+    check(fixture->sart.used_entries == owned, "R7: the late grant is revoked");
+    for (unsigned int entry = 0; entry < NTASI_SART_MAX_ENTRIES; ++entry)
+        if ((extra >> entry & 1u) != 0)
+            check(fixture->sart_mmio[NTASI_SART_CONFIG_OFFSET(entry) / 4u] == 0,
+                  "R7: its slot is closed in the hardware");
+    stop_stack(fixture);
+}
+
+/*
+ * J815: the UEFI driver booted the firmware and Windows adopted it, so there are eleven protected
+ * SART entries, no grant and no started endpoint of the driver's, and booted is false.
+ */
+static void adopt_stack(struct fixture *fixture)
+{
+    struct ntasi_ans_queue_memory admin;
+    struct ntasi_ans_queue_memory io;
+
+    memset(fixture, 0, sizeof(*fixture));
+    fixture->name = "T8142, adopted";
+    fixture->ans_hw = &ntasi_ans_hw_t8103;
+    fixture->asc_hw = &ntasi_asc_hw_v4;
+    fixture->sart_params = &ntasi_sart_params_v3;
+    seed_firmware_sart_entries(fixture);
+    queue_memory(fixture, &admin, &io);
+    reset_protocol(fixture);
+    fixture->cpu_control = NTASI_ASC_CPU_CONTROL_START;
+    check(ntasi_sart_runtime_init(&fixture->sart, fixture->sart_params, &g_sart_ops,
+                                  fixture) == 0 &&
+              ntasi_asc_init_variant(&fixture->asc, &g_asc_ops, fixture->asc_hw,
+                                     fixture, 32) == 0 &&
+              ntasi_rtkit_runtime_init(&fixture->rtkit, &fixture->asc, &g_rtkit_ops,
+                                       fixture, 64) == 0 &&
+              ntasi_ans_controller_start_variant(
+                  &fixture->controller, &g_ans_ops, fixture->ans_hw, fixture,
+                  fixture->ans_hw->max_queue_depth, 64, &admin, &io) == 0 &&
+              ntasi_ans_block_device_init(&fixture->block, block_execute, fixture,
+                                          fixture->block_dma, BLOCK_DMA,
+                                          sizeof(fixture->block_dma)) == 0 &&
+              ntasi_ans_block_identify(&fixture->block, 1) == 0,
+          "an adopted firmware serves the disk without an RTKit boot");
+}
+
+static void test_sleep_adopted(const uint8_t *written, size_t size)
+{
+    struct fixture *fixture = &g_fixture;
+    unsigned int cycle;
+
+    adopt_stack(fixture);
+    check(ntasi_ans_block_write(&fixture->block, 3, 2, written, size) == 0 &&
+              ntasi_ans_block_flush(&fixture->block) == 0,
+          "data written before the sleep");
+    fixture->firmware_sart_at_run = true;
+    fixture->warm_chatty = true;
+    for (cycle = 0; cycle < 3; ++cycle) {
+        check(park(fixture) == NTASI_ANS_SLEEP_OK, "the park succeeds");
+        check_aura_accepts(fixture);
+        aura_sleeps(fixture, true);
+        come_back(fixture, NTASI_ANS_SLEEP_PATH_RTKIT);
+        check(fixture->warm_maps == 2u * (cycle + 1u),
+              "R11: endpoint 0x20 answered though the driver never started it");
+        check(fixture->allocations == 0 && fixture->sart.used_entries == 0 &&
+                  fixture->sleep.replay.written == INHERITED_SART_ENTRY_COUNT,
+              "R10: an adopted session needs no buffer of the driver's");
+        check(fixture->oslog_owed == 0, "R13: the log counter is echoed");
+        check(!fixture->rtkit.booted && fixture->handshakes_down == 0,
+              "R12: an adopted session stays adopted: a full stop runs no handshake");
+        read_back(fixture, written, size, "data reads back after an adopted sleep");
+    }
+}
+
+static void test_sleep_no_return(const uint8_t *written, size_t size)
+{
+    struct fixture *fixture = &g_fixture;
+    enum ntasi_ans_sleep_path path = NTASI_ANS_SLEEP_PATH_NONE;
+    uint64_t begin;
+
+    sleep_fixture(fixture, written, size);
+    check(park(fixture) == NTASI_ANS_SLEEP_OK, "the park succeeds");
+    aura_sleeps(fixture, true);
+    fixture->warm_mute = true;
+    check(ntasi_ans_sleep_return(&fixture->sleep, &fixture->sart, &g_sleep_ops, fixture,
+                                 &path) == 0 && path == NTASI_ANS_SLEEP_PATH_RTKIT,
+          "the return starts");
+    fixture->rtkit.poll_limit = UINT32_MAX; /* so the clock ends the wait, not the count */
+    begin = fixture->now;
+    check(ntasi_ans_sleep_restart(&fixture->sleep, &fixture->rtkit, restart_now, fixture,
+                                  begin + RESTART_US) == NTASI_RTKIT_RUNTIME_ERR_TIMEOUT,
+          "R14: a firmware that never reports on is a timeout");
+    check(fixture->now - begin <= RESTART_US + 8u, "R14: the wait ends at the deadline");
+    check(fixture->sleep.restart_status == NTASI_RTKIT_RUNTIME_ERR_TIMEOUT &&
+              fixture->sleep.restart_step == NTASI_RTKIT_BOOT_STEP_WAIT_IOP_POWER &&
+              !fixture->rtkit.booted,
+          "R14: the status and the step are kept");
+    check(ntasi_ans_sleep_restart(NULL, &fixture->rtkit, restart_now, fixture, 1) ==
+                  NTASI_RTKIT_RUNTIME_ERR_ARGUMENT &&
+              ntasi_ans_sleep_restart(&fixture->sleep, NULL, restart_now, fixture, 1) ==
+                  NTASI_RTKIT_RUNTIME_ERR_ARGUMENT &&
+              ntasi_ans_sleep_restart(&fixture->sleep, &fixture->rtkit, NULL, NULL, 1) ==
+                  NTASI_RTKIT_RUNTIME_ERR_ARGUMENT,
+          "R14: no restart without a clock to end it");
+}
+
+static void sart_slot(struct fixture *fixture, unsigned int entry, uint32_t config,
+                      uint32_t paddr, uint32_t size)
+{
+    fixture->sart_mmio[NTASI_SART_CONFIG_OFFSET(entry) / 4u] = config;
+    fixture->sart_mmio[NTASI_SART_PADDR_OFFSET(entry) / 4u] = paddr;
+    fixture->sart_mmio[NTASI_SART_SIZE_OFFSET(entry) / 4u] = size;
+}
+
+static void test_sleep_sart_leftovers(const uint8_t *written, size_t size)
+{
+    struct fixture *fixture = &g_fixture;
+    const struct ntasi_sart_replay *replay = &fixture->sleep.replay;
+    const uint16_t all = UINT16_C(0x00ff) | (uint16_t)(((1u << SHARED_BUFFER_COUNT) - 1u) << 8);
+    uint16_t owned;
+
+    sleep_fixture(fixture, written, size);
+    owned = fixture->sart.used_entries;
+    check(park(fixture) == NTASI_ANS_SLEEP_OK, "the park succeeds");
+    aura_sleeps(fixture, true);
+    /* What a lost power may leave: another range, flags alone, a range alone. */
+    sart_slot(fixture, 5, 0xff, 0x7700, 0x4);
+    sart_slot(fixture, 2, 0x0f, 0, 0);
+    sart_slot(fixture, 7, 0, 0x7700, 0x4);
+    fixture->firmware_sart_at_run = true;
+    come_back(fixture, NTASI_ANS_SLEEP_PATH_RTKIT);
+    check(replay->changed == all && replay->armed == ((1u << 5) | (1u << 2)) &&
+              replay->refused == 0 && replay->slot == 0 &&
+              replay->found.config == 0,
+          "R4: the return says what the slots held");
+    check(fixture->sart.protected_entries == UINT16_C(0x00ff) &&
+              fixture->sart.used_entries == owned,
+          "R4: a leftover changes no owner");
+    read_back(fixture, written, size, "data reads back after a sleep with leftovers");
+
+    /* Bits above the flags are not the entry's: neither a change nor written back. */
+    check(park(fixture) == NTASI_ANS_SLEEP_OK, "the park succeeds");
+    aura_sleeps(fixture, false);
+    fixture->firmware_sart_at_run = false;
+    fixture->sart_mmio[NTASI_SART_CONFIG_OFFSET(3) / 4u] |= UINT32_C(0x100);
+    come_back(fixture, NTASI_ANS_SLEEP_PATH_RTKIT);
+    check(replay->changed == 0 && replay->refused == 0,
+          "R4: a status bit in the config word is no other entry");
+
+    /*
+     * After SoC power loss, SARTv3 resets idle slots to non-zero hardware
+     * defaults (e.g. cfg=0x000000c0, paddr=0, size=0). Replay must clear every
+     * non-protected slot outside saved->mask so a later ntasi_sart_runtime_init()
+     * (such as S4 hibernation dump-stack init) still finds free slots.
+     */
+    check(park(fixture) == NTASI_ANS_SLEEP_OK, "the park succeeds");
+    aura_sleeps(fixture, true);
+    for (unsigned int slot = 0; slot < NTASI_SART_MAX_ENTRIES; ++slot)
+        sart_slot(fixture, slot, 0x000000c0u, 0, 0);
+    come_back(fixture, NTASI_ANS_SLEEP_PATH_RTKIT);
+    check(fixture->sart_mmio[NTASI_SART_CONFIG_OFFSET(NTASI_SART_MAX_ENTRIES - 1u) / 4u] == 0 &&
+              fixture->sart.used_entries == owned,
+          "R4: idle slot reset defaults are cleared on replay");
+    {
+        struct ntasi_sart_runtime dump_sart;
+        unsigned int dump_entry = NTASI_SART_MAX_ENTRIES;
+
+        check(ntasi_sart_runtime_init(&dump_sart, fixture->sart.params,
+                                      &fixture->sart.ops, fixture->sart.opaque) ==
+                  NTASI_SART_RUNTIME_OK,
+              "S4 dump SART init succeeds after deep-sleep replay");
+        check(dump_sart.protected_entries == all,
+              "S4 dump SART sees only saved entries as protected");
+        check(ntasi_sart_runtime_add(&dump_sart, UINT64_C(0x900000000),
+                                     UINT64_C(0x100000), &dump_entry) ==
+                  NTASI_SART_RUNTIME_OK &&
+                  dump_entry < NTASI_SART_MAX_ENTRIES,
+              "S4 dump SART admits DumpRegion after deep-sleep replay");
+        ntasi_sart_runtime_clear_owned(&dump_sart);
+    }
+    stop_stack(fixture);
+}
+
+static void test_sleep_sart_refused(const uint8_t *written, size_t size)
+{
+    struct fixture *fixture = &g_fixture;
+    const struct ntasi_sart_replay *replay = &fixture->sleep.replay;
+
+    sleep_fixture(fixture, written, size);
+    check(park(fixture) == NTASI_ANS_SLEEP_OK, "the park succeeds");
+    aura_sleeps(fixture, true);
+    sart_slot(fixture, 3, 0xf0, 0x1234, 0x10);
+    fixture->sart_deaf = 1u << 3;
+    come_back(fixture, NTASI_ANS_SLEEP_PATH_RTKIT);
+    check(replay->refused == (1u << 3) && replay->slot == 3 &&
+              replay->found.config == 0xf0 && replay->found.paddr == 0x1234 &&
+              replay->found.size == 0x10,
+          "R17: the slot that did not take its entry is named with what it reads");
+    check(replay->written == INHERITED_SART_ENTRY_COUNT + SHARED_BUFFER_COUNT,
+          "R17: the other entries go in and the firmware is started");
+    read_back(fixture, written, size, "data reads back with a deaf slot");
+}
+
+static void test_sleep_refusals(const uint8_t *written, size_t size)
+{
+    struct fixture *fixture = &g_fixture;
+    struct ntasi_ans_controller idle;
+    struct ntasi_ans_sleep sleep;
+    enum ntasi_ans_sleep_path path = NTASI_ANS_SLEEP_PATH_NONE;
+    unsigned int cc_writes;
+    uint32_t cc;
+
+    /* P2 */
+    memset(&idle, 0, sizeof(idle));
+    memset(&sleep, 0, sizeof(sleep));
+    sleep_fixture(fixture, written, size);
+    cc_writes = fixture->cc_writes;
+    check(ntasi_ans_sleep_park(&sleep, &idle, &fixture->sart, &g_sleep_ops,
+                               fixture, SLEEP_POLLS) ==
+              NTASI_ANS_SLEEP_ERR_NOT_ENABLED &&
+              !sleep.parked && fixture->cc_writes == cc_writes,
+          "P2: a controller that never started is not parked");
+
+    /* P7: the firmware is not running: refused before any write. */
+    fixture->cpu_control &= ~NTASI_ASC_CPU_CONTROL_START;
+    check(park(fixture) == NTASI_ANS_SLEEP_ERR_NOT_RUNNING &&
+              !fixture->sleep.parked && fixture->cc_writes == cc_writes,
+          "P7: a stopped firmware is not parked");
+    fixture->cpu_control |= NTASI_ASC_CPU_CONTROL_START;
+
+    /* R1 */
+    check(ntasi_ans_sleep_return(&fixture->sleep, &fixture->sart, &g_sleep_ops,
+                                 fixture, &path) ==
+              NTASI_ANS_SLEEP_ERR_NOT_PARKED &&
+              path == NTASI_ANS_SLEEP_PATH_NONE,
+          "R1: no return without a park");
+
+    /* P8 */
+    fixture->mailbox_stuck = true;
+    check(park(fixture) == NTASI_ANS_SLEEP_ERR_BUSY && !fixture->sleep.parked,
+          "P8: a message left in the mailbox refuses the park");
+    fixture->mailbox_stuck = false;
+    /* A refused park ends in the full stop, which must still work (P4). */
+    stop_stack(fixture);
+
+    /* P4 */
+    sleep_fixture(fixture, written, size);
+    fixture->shn_stuck = true;
+    check(park(fixture) == NTASI_ANS_SLEEP_ERR_TIMEOUT && !fixture->sleep.parked,
+          "P4: a shutdown that never completes refuses the park");
+    check(fixture->sleep.polls == SLEEP_POLLS, "P4: the poll budget bounds the wait");
+    check(!fixture->controller.io_queues_created,
+          "P4: no admin command goes to the shut-down controller");
+    fixture->shn_stuck = false;
+    stop_stack(fixture);
+
+    /* P3 */
+    sleep_fixture(fixture, written, size);
+    fixture->cfs_on_shn = true;
+    check(park(fixture) == NTASI_ANS_SLEEP_ERR_FATAL && !fixture->sleep.parked,
+          "P3: a fatal status refuses the park");
+    fixture->cfs_on_shn = false;
+
+    /* P8: a message arriving as the shutdown completes is answered before the vote. */
+    sleep_fixture(fixture, written, size);
+    fixture->message_at_shst = true;
+    fixture->shn_delay = 2;
+    check(park(fixture) == NTASI_ANS_SLEEP_OK,
+          "P8: the park answers a late message and succeeds");
+    check_aura_accepts(fixture);
+    fixture->message_at_shst = false;
+    stop_stack(fixture);
+
+    /* P7: the firmware halts during the shutdown. */
+    sleep_fixture(fixture, written, size);
+    fixture->cpu_stops_on_shn = true;
+    check(park(fixture) == NTASI_ANS_SLEEP_ERR_NOT_RUNNING &&
+              !fixture->sleep.parked,
+          "P7: a firmware that stopped during the shutdown is not parked");
+    fixture->cpu_stops_on_shn = false;
+
+    /* P5: every other CC bit is kept. */
+    sleep_fixture(fixture, written, size);
+    cc = fixture->ans_mmio[NTASI_ANS_REG_CC / 4u];
+    check(park(fixture) == NTASI_ANS_SLEEP_OK, "the park succeeds");
+    check(fixture->ans_mmio[NTASI_ANS_REG_CC / 4u] ==
+              ((cc & ~NTASI_ANS_CC_SHN_MASK) | NTASI_ANS_CC_SHN_MASK),
+          "P5: only SHN changed in CC");
+
+    /* R8 */
+    ntasi_ans_sleep_forget(&fixture->sleep);
+    check(!fixture->sleep.parked &&
+              ntasi_ans_sleep_return(&fixture->sleep, &fixture->sart,
+                                     &g_sleep_ops, fixture, &path) ==
+                  NTASI_ANS_SLEEP_ERR_NOT_PARKED,
+          "R8: a forgotten park has no return");
+    stop_stack(fixture);
+}
+
+static void restart_controller(struct fixture *fixture)
+{
+    struct ntasi_ans_queue_memory admin;
+    struct ntasi_ans_queue_memory io;
+
+    queue_memory(fixture, &admin, &io);
+    check(ntasi_ans_controller_start_variant(
+              &fixture->controller, &g_ans_ops, fixture->ans_hw, fixture,
+              fixture->ans_hw->max_queue_depth, 64, &admin, &io) == 0,
+          "P10: the controller starts again in place");
+}
+
+/* StorPort's order for a runtime power-down: the power request, the adapter stop, the D0. */
+static void test_sleep_adapter_stop(const uint8_t *written, size_t size)
+{
+    struct fixture *fixture = &g_fixture;
+    unsigned int boots, cc_writes, cycle;
+
+    sleep_fixture(fixture, written, size);
+    boots = fixture->boots;
+    check(!ntasi_ans_sleep_take_stop(&fixture->sleep),
+          "R9: a stop without a runtime power-down is a real one");
+    for (cycle = 0; cycle < 3; ++cycle) {
+        check(park(fixture) == NTASI_ANS_SLEEP_OK, "the park succeeds");
+        ntasi_ans_sleep_expect_stop(&fixture->sleep, true);
+        cc_writes = fixture->cc_writes;
+        check(ntasi_ans_sleep_take_stop(&fixture->sleep) &&
+                  fixture->sleep.parked && fixture->cc_writes == cc_writes,
+              "R9: the stop of the power-down keeps the park and writes nothing");
+        check_aura_accepts(fixture);
+        come_back(fixture, NTASI_ANS_SLEEP_PATH_CONTROLLER);
+        check(fixture->boots == boots,
+              "R9: an idle period costs no firmware start");
+        read_back(fixture, written, size, "data reads back after an idle period");
+    }
+
+    /* The next stop is a real one: the caller drops the park and stops in full (R8). */
+    check(park(fixture) == NTASI_ANS_SLEEP_OK, "the park succeeds");
+    ntasi_ans_sleep_expect_stop(&fixture->sleep, true);
+    check(ntasi_ans_sleep_take_stop(&fixture->sleep) &&
+              !ntasi_ans_sleep_take_stop(&fixture->sleep),
+          "R9: one stop per power-down");
+
+    /* What ends the expectation when the stop never came. */
+    ntasi_ans_sleep_expect_stop(&fixture->sleep, true);
+    come_back(fixture, NTASI_ANS_SLEEP_PATH_CONTROLLER);
+    check(!ntasi_ans_sleep_take_stop(&fixture->sleep),
+          "R9: a return ends the expectation");
+    check(park(fixture) == NTASI_ANS_SLEEP_OK, "the park succeeds");
+    ntasi_ans_sleep_expect_stop(&fixture->sleep, true);
+    ntasi_ans_sleep_expect_stop(&fixture->sleep, false);
+    check(!ntasi_ans_sleep_take_stop(&fixture->sleep),
+          "R9: another power request ends the expectation");
+    ntasi_ans_sleep_expect_stop(&fixture->sleep, true);
+    ntasi_ans_sleep_forget(&fixture->sleep);
+    check(!ntasi_ans_sleep_take_stop(&fixture->sleep),
+          "R9: a dropped park ends the expectation");
+    stop_stack(fixture);
+}
+
+static void test_sleep_late_refusal(const uint8_t *written, size_t size)
+{
+    struct fixture *fixture = &g_fixture;
+    unsigned int boots;
+
+    /* Refused before the shutdown: nothing was written, the queues stand. */
+    sleep_fixture(fixture, written, size);
+    boots = fixture->boots;
+    fixture->cpu_control &= ~NTASI_ASC_CPU_CONTROL_START;
+    check(park(fixture) == NTASI_ANS_SLEEP_ERR_NOT_RUNNING &&
+              !ntasi_ans_sleep_needs_restart(&fixture->sleep, &fixture->controller),
+          "P10: an early refusal leaves the controller as it was");
+    fixture->cpu_control |= NTASI_ASC_CPU_CONTROL_START;
+    read_back(fixture, written, size, "data reads back after an early refusal");
+
+    /* Refused after it: no queues until the controller starts again. */
+    fixture->mailbox_stuck = true;
+    check(park(fixture) == NTASI_ANS_SLEEP_ERR_BUSY &&
+              ntasi_ans_sleep_needs_restart(&fixture->sleep, &fixture->controller),
+          "P10: a late refusal asks for a controller start");
+    fixture->mailbox_stuck = false;
+    restart_controller(fixture);
+    check(!ntasi_ans_sleep_needs_restart(&fixture->sleep, &fixture->controller) &&
+              fixture->boots == boots,
+          "P10: the restart needs no firmware start");
+    read_back(fixture, written, size, "data reads back after a late refusal");
+
+    /* A park that stands needs nothing. */
+    check(park(fixture) == NTASI_ANS_SLEEP_OK &&
+              !ntasi_ans_sleep_needs_restart(&fixture->sleep, &fixture->controller),
+          "P10: a park is not a refusal");
+    come_back(fixture, NTASI_ANS_SLEEP_PATH_CONTROLLER);
+    stop_stack(fixture);
+}
+
+static void test_soc_sleep(void)
+{
+    uint8_t written[2u * DISK_BLOCK_SIZE];
+    size_t index;
+
+    for (index = 0; index < sizeof(written); ++index)
+        written[index] = (uint8_t)(index * 7u ^ (index >> 8));
+    test_sleep_refused_before_aura_stop(written, sizeof(written));
+    test_sleep_power_lost(written, sizeof(written));
+    test_sleep_power_kept(written, sizeof(written));
+    test_sleep_adopted(written, sizeof(written));
+    test_sleep_no_return(written, sizeof(written));
+    test_sleep_sart_leftovers(written, sizeof(written));
+    test_sleep_sart_refused(written, sizeof(written));
+    test_sleep_refusals(written, sizeof(written));
+    test_sleep_adapter_stop(written, sizeof(written));
+    test_sleep_late_refusal(written, sizeof(written));
+    puts("apple-ans-e2e: SoC sleep park and return passed");
+}
+
 int main(void)
 {
     test_sartv3_matches_the_linux_register_contract();
@@ -778,6 +1571,7 @@ int main(void)
                      &ntasi_asc_hw_v4, &ntasi_sart_params_v2);
     exercise_profile("T6000+ + ASC v4 + SARTv3", &ntasi_ans_hw_t8103,
                      &ntasi_asc_hw_v4, &ntasi_sart_params_v3);
+    test_soc_sleep();
     puts("apple-ans-e2e: all supported ANS/SART generations passed");
     return 0;
 }

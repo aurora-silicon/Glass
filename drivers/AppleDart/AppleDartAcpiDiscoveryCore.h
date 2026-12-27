@@ -146,6 +146,7 @@ enum ntasi_dart_acpi_status {
     NTASI_DART_ACPI_ERR_DART_BASE_ALIGN = -140,
     NTASI_DART_ACPI_ERR_DART_BASE_TRUNCATED = -141,
     NTASI_DART_ACPI_ERR_DART_BASE_OVERFLOW = -142,
+    NTASI_DART_ACPI_ERR_DART_BASE_NOT_IN_ADT = -143,
 };
 
 /* Human-readable, log-ready reason for every status above. */
@@ -235,6 +236,18 @@ int ntasi_dart_acpi_plan_validate(const struct ntasi_dart_acpi_plan *plan,
                                   uint64_t expected_dart_base,
                                   uint64_t expected_dart_length,
                                   uint64_t expected_reservation_size);
+
+/*
+ * Validate a composed plan against both universal Apple Silicon invariants
+ * and the live ADT's discovered /arm-io/dart-* physical bases. Fails closed
+ * with NTASI_DART_ACPI_ERR_DART_BASE_NOT_IN_ADT when the live ADT list is
+ * empty or does not contain plan->dart_base.
+ */
+int ntasi_dart_acpi_plan_validate_adt(const struct ntasi_dart_acpi_plan *plan,
+                                      const uint64_t *adt_dart_bases,
+                                      size_t adt_dart_count,
+                                      uint64_t expected_dart_length,
+                                      uint64_t expected_reservation_size);
 
 /*
  * Cross-check the method-derived aperture against a _CRS memory descriptor,

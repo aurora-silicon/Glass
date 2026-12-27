@@ -213,7 +213,18 @@ static VOID AppleMcaSafetyApplyLocked(PNTASI_MCA_ADAPTER Adapter)
             continue;
         }
         if (NT_SUCCESS(AppleMcaSafetyWriteDvc(Adapter, i, want))) {
+            const struct ntasi_tas2764_amp_desc *amp =
+                &AppleMcaTas2764Amps(Adapter)[i];
+            PVOID bus = AppleMcaSafetyBusFor(Adapter, amp->bus_index);
+            UCHAR readback = 0;
+
             Adapter->SafetyProgrammedDvc[i] = want;
+            if (bus != NULL &&
+                NT_SUCCESS(AppleMcaI2cReadReg(bus, amp->i2c_addr,
+                                              NTASI_TAS2764_REG_DVC,
+                                              &readback))) {
+                Adapter->Telemetry.AmpDvcReadback[i] = readback;
+            }
         } else {
             /*
              * We could not make the amplifier quieter.  That is the one failure
@@ -410,7 +421,8 @@ NTSTATUS AppleMcaSafetyStart(PNTASI_MCA_ADAPTER Adapter)
      */
     ntasi_spksafe_supervisor_init(&Adapter->Safety, &ntasi_spksafe_j414s_globals,
                                   ntasi_spksafe_j414s_speakers,
-                                  NTASI_TAS2764_DVC_LOCKED, TRUE,
+                                  ntasi_spksafe_default_base_dvc(),
+                                  TRUE,
                                   AppleMcaSafetyNow());
     for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
         Adapter->SafetyProgrammedDvc[i] = 0xFF; /* unknown: force a write */

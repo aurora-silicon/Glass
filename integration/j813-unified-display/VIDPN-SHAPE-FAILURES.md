@@ -1,11 +1,19 @@
-# J813 unified VidPN target shape (option Y, sibling X'): failure list
+# J813 unified VidPN target shape
 
-Written 2026-11-17 12:47 EST, before the workflow code. Ruled by the
-coordinator: Y for the binary (explicit target, no driver monitor mode at
-60 Hz, DescribeAllocation as it is); X' as a ready sibling commit
-(NOTSPECIFIED sample target, the sample monitor mode, DescribeAllocation
-aligned to it). Workflow `vidpn-shape-run.py`; its OPTION constant selects
-the expectations of the commit it ships in.
+The replay exercises the unified AppleAgxWddm display library. Run
+`python3 -I vidpn-shape-run.py --out NEW_DIR` with the same WDK, SDK and
+LLVM installation used for the driver. Set `AURORA_ASAHI_WORKSPACE` to
+the workspace containing `build/deps`. The output includes the extracted
+driver code, input hashes, per-case traces, and a `result.json` verdict.
+This offline model cannot qualify a Mac or replace a Windows boot.
+
+Failure modes updated before the post-retirement replay repair. A stale
+standalone driver path, build flag, or removed source helper can prevent
+the real unified code from running. A stale board model can choose the
+wrong EDID dimensions, refresh, or raster. A stale host mode limit can
+reject legitimate scaled modes. Source checks, driver preprocessing,
+and a sanitized replay must all succeed on the current library. The
+negative controls must each fail their intended assertion.
 
 Evidence each item leans on (dxgkrnl cannot run on the host, so its rules are
 modelled one row per hardware observation, AppleDisplayDirectDmmTests.c:6-20):
@@ -18,7 +26,7 @@ BML commits only with a monitor mode equal to the target field for field
 (0.1.210/0.1.221); two equal monitor modes at 60 Hz: endless reconstruction
 (.268/.269, AppleDisplay.c RecommendMonitorModes comment).
 
-## Y (embedded build, the unified owner active)
+## Unified owner active
 
 VS1. Half a configuration: one site still fills or expects the NOTSPECIFIED
      sample while the target add publishes explicit (or the reverse): the
@@ -30,7 +38,7 @@ VS2. Reconstruction loop: the target set holds the explicit mode while the
      every pass. Case: 25 enumeration passes over every pivot, unpinned then
      pinned; after the first pass no source or target rebuild and no target
      pfnAddMode; a DMM-supplied legacy NOTSPECIFIED constraint is kept.
-     Mutant: the rebuild-side match expects the sample shape.
+     The mutant accepts only the legacy NOTSPECIFIED constraint.
 VS3. A driver monitor mode at 60 Hz: RecommendMonitorModes adds a mode equal
      to monitor.sys's EDID mode (two equal modes, the .268/.269 loop) or the
      sample mode (no pair for the explicit target). Case: the monitor set
@@ -47,12 +55,11 @@ VS4. The explicit target does not equal monitor.sys's EDID mode field for
 VS5. DescribeAllocation reports a different refresh from the target.
      Case: AppleDisplayLibraryGetVSyncFrequency = the target's VSyncFreq
      (3342125/55704).
-VS6. The standalone display-only build changes. Check: AppleDisplay.c
-     preprocessed with the standalone flags (APPLE_DISPLAY_DIRECT_SESSION=1,
-     no APPLE_DISPLAY_EMBEDDED_LIBRARY) is byte-identical before and after;
-     the harness built without the embedded macro gives the same trace
-     before and after, byte for byte (sample target accepted under the
-     display-only rule, sample monitor mode added).
+VS6. Accidentally restoring the retired display-only policy causes the
+     unified explicit-target checks to fail. Mutant: select the sample
+     shape whenever the direct owner is active. With `--base-ref`, also
+     replay the selected unified `AppleDisplay.c` bodies against the same
+     schedule, board and cores and compare all case traces.
 VS7. The J813 raster numbers drift (pclk, totals, reduced ratios). Case: the
      target carries active 2560x1664, total 2640x1688, 267370000 Hz, hsync
      3342125/33, vsync 3342125/55704, the boot 73 figures.
@@ -61,16 +68,7 @@ VS8. A rejected target is hidden. Case: under the opposite dxgkrnl rule the
      AgxDiagTargetAddStatus and the telemetry slot; the start is not
      involved (the add sites run in the DDIs, after StartDevice).
 
-## X' (embedded build, sibling commit)
-
-VX1. DescribeAllocation not aligned: GetVSyncFrequency reports the explicit
-     raster while the target is NOTSPECIFIED. Case: it reports the target's
-     VSyncFreq exactly.
-VX2. The sample monitor mode is not the target field for field. Case: the
-     monitor site adds one driver/preferred mode equal to the target; the
-     census counts it.
-VX3. Sites disagree (as VS1/VS2) under the accepting rule. Case: 25 passes,
-     no rebuild after the first.
-VX4. Under the evidence rule (full WDDM2 rejects NOTSPECIFIED) X' fails at
-     the target add; the case states it rather than hiding it.
-VX5. The standalone display-only build changes (as VS6).
+VS9. Dropping the scaled source modes can still leave an explicit target
+     and a stable VidPN. Check that the first unconstrained enumeration
+     publishes native first, plus at least one smaller resolution, with
+     the three accepted RGB formats. The mutant restricts the driver to native.

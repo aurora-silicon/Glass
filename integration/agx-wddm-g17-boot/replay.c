@@ -244,6 +244,11 @@ static struct
     int tlbi, adopt_done;
     int stop_order[4], nstop;
     int graph_frees, table_frees;
+    /* SoC sleep: held = the driver's hold is in force and nothing may reach the
+     * GPU but the two power words; warm = a sleep's commit stopped the firmware
+     * and took the domain down. recv = each mailbox's receive side. */
+    int held, warm;
+    uint32_t recv[2];
     uint8_t *pagetables, *ttbs, *handoff, *shared_l2;
     FILE *transcript;
 } m;
@@ -262,6 +267,14 @@ static void note(const char *e)
 {
     if (m.norder < 128)
         snprintf(m.order[m.norder++], 24, "%s", e);
+}
+/* The KMD's interrupt handler is told what it may read. */
+static void power_state(void *c, uint32_t state)
+{
+    char e[24];
+    (void)c;
+    snprintf(e, sizeof(e), "hook%u", state);
+    note(e);
 }
 static int powered(void)
 {
@@ -368,6 +381,41 @@ static void fw_receive(int r, uint8_t ep, uint64_t msg)
         fprintf(m.transcript, "ap  -> fw%d ep %02x %016llx\n", r, ep, (unsigned long long)msg);
     if (!f->started || f->stopped_run)
         violation("message to a stopped role %d", r);
+    if (m.warm)
+    {
+        /* Restarted firmware: the handshake and the power-on note, no more. */
+        if (ep == 0 && type == 8)
+        {
+            /* The map as fw_receive sends it below: part 1, then part 0 (last). */
+            if (msg != (f->epmap_done++ ? UINT64_C(0x008800000000059f) : UINT64_C(0x0080000100000003)))
+                violation("warm EPMAP_REPLY %llx", (unsigned long long)msg);
+            if (f->epmap_done == 2 && !m.k.iop_silent)
+                push(r, 0, UINT64_C(0x0070000000000020));
+            return;
+        }
+        if (ep == 0 && type == 0xb)
+        {
+            if ((msg & 0xffff) != 0x20 || f->epmap_done != 2)
+                violation("warm AP power %llx after %d map parts", (unsigned long long)msg, f->epmap_done);
+            f->ap_on = 1;
+            if (!m.k.ap_silent)
+                push(r, 0, UINT64_C(0x00b0000000000020));
+            return;
+        }
+        if (ep == 0x21 && msg == UINT64_C(0x0089000000000000))
+        {
+            snprintf(e, sizeof(e), "on%d", r);
+            note(e);
+            if (!m.fw[0].ap_on || !m.fw[1].ap_on)
+                violation("power-on note before both firmwares run");
+            return;
+        }
+        if (ep != 0 || type != 2)
+        {
+            violation("warm: role %d initialised again: ep %02x %016llx", r, ep, (unsigned long long)msg);
+            return;
+        }
+    }
     if (ep == 0)
     {
         if (type == 2)
@@ -570,7 +618,7 @@ static void fw_receive(int r, uint8_t ep, uint64_t msg)
 /* ---- Platform callbacks --------------------------------------------------------------- */
 
 /* Stopped-register list (items 48-50): legal only once both CPUs stopped. */
-static unsigned long mmio_writes, stopped_reads, live_reads;
+static unsigned long mmio_reads, mmio_writes, stopped_reads, live_reads;
 static int both_stopped(void)
 {
     return !(m.cpu[0] & 0x30) && !(m.cpu[1] & 0x30) && !m.k.cpu_busy_after_stop;
@@ -615,6 +663,9 @@ static unsigned long gpc_reads;
 static uint32_t mmio_read32(void *c, uint32_t w, uint32_t off)
 {
     (void)c;
+    mmio_reads++;
+    if (m.held && (w != AGXW_G17_WINDOW_SGX || (off != 0xe80000 && off != 0xe80110)))
+        violation("read %x while held", off);
     if (w == AGXW_G17_WINDOW_SGX && stopped_offset(off, 32))
         return (uint32_t)stopped_value(off, 32);
     /* Items 59-61: the GPC perf-state words, only while powered and running. */
@@ -667,7 +718,7 @@ static uint32_t mmio_read32(void *c, uint32_t w, uint32_t off)
         if (off == 0x8114)
         {
             int n = m.i2a[r].count < QCAP ? m.i2a[r].count : QCAP;
-            return (n == 0 ? (1u << 17) : 0) | (n == QCAP ? (1u << 16) : 0);
+            return (n == 0 ? (1u << 17) : 0) | (n == QCAP ? (1u << 16) : 0) | m.recv[r];
         }
     }
     violation("unexpected ASC read %x", off);
@@ -678,12 +729,16 @@ static void mmio_write32(void *c, uint32_t w, uint32_t off, uint32_t v)
 {
     (void)c;
     mmio_writes++;
+    if (m.held)
+        violation("write %x while held", off);
     if (w == AGXW_G17_WINDOW_SGX)
     {
         if (off == 0xe80000 || off == 0xe80110)
         {
             int i = off == 0xe80110;
             uint32_t actual = (m.pwr[i] >> 4) & 0xf;
+            if (m.warm)
+                note(i ? (v >> 28 & 1 ? "auto-gfx" : "raise-gfx") : (v >> 28 & 1 ? "auto-gpx" : "raise-gpx"));
             if ((v & 0xf) == 0xf && actual != 0xf && !m.k.power_stuck)
                 m.pwr_countdown[i] = 3;
             m.pwr[i] = (v & ~0xf0u) | (actual << 4);
@@ -711,6 +766,13 @@ static void mmio_write32(void *c, uint32_t w, uint32_t off, uint32_t v)
     {
         int r = w == AGXW_G17_WINDOW_GFX ? 0 : 1;
         char e[24];
+        if (off == 0x8114 && powered() && (v & ~0x30001u) == 0)
+        {
+            m.recv[r] = v & 1;
+            snprintf(e, sizeof(e), "recv%d", r);
+            note(e);
+            return;
+        }
         if (off != 0x44)
         {
             violation("unexpected ASC write %x", off);
@@ -726,6 +788,8 @@ static void mmio_write32(void *c, uint32_t w, uint32_t off, uint32_t v)
                 violation("GFX started before GFX1 booted");
             if (ld64(m.ttbs, 0) == 0 || ld64(m.handoff, 0) != UINT64_C(0x4b1d000000000002))
                 violation("CPU %d started before TTBAT/handoff", r);
+            if (!m.recv[r] || (m.warm && (m.gating & 6)))
+                violation("CPU %d started with its mailbox or the gating off", r);
             m.fw[r].started = 1;
             if (!(r == 1 && m.k.hello_silent))
                 push(r, 0, UINT64_C(0x0010000000000000) |
@@ -747,6 +811,9 @@ static uint64_t mmio_read64(void *c, uint32_t w, uint32_t off)
     int r = w == AGXW_G17_WINDOW_GFX ? 0 : 1;
     struct queue *q = &m.i2a[r];
     (void)c;
+    mmio_reads++;
+    if (m.held)
+        violation("read %x while held", off);
     if (w == AGXW_G17_WINDOW_SGX && stopped_offset(off, 64))
         return stopped_value(off, 64);
     if (w == AGXW_G17_WINDOW_SGX || q->count == 0 || (off != 0x8830 && off != 0x8838))
@@ -769,6 +836,8 @@ static void mmio_write64(void *c, uint32_t w, uint32_t off, uint64_t v)
     int r = w == AGXW_G17_WINDOW_GFX ? 0 : 1;
     (void)c;
     mmio_writes++;
+    if (m.held)
+        violation("write %x while held", off);
     if (w == AGXW_G17_WINDOW_SGX || (off != 0x8800 && off != 0x8808))
     {
         violation("bad 64-bit write %x", off);
@@ -937,10 +1006,12 @@ static struct agxw_g17_boot_config last_cfg;
 
 static int run_case(const struct knobs *k, int *status_out, FILE *transcript)
 {
-    struct agxw_g17_boot_ops ops = {NULL,     mmio_read32, mmio_write32, mmio_read64,
-                                    mmio_write64, sleep_us, stall_us,     counter,
-                                    barrier,  tlbi_all,    alloc_dma,    NULL,
-                                    NULL,     NULL};
+    struct agxw_g17_boot_ops ops = {.read32 = mmio_read32, .write32 = mmio_write32,
+                                    .read64 = mmio_read64, .write64 = mmio_write64,
+                                    .sleep_us = sleep_us,  .stall_us = stall_us,
+                                    .counter = counter,    .barrier = barrier,
+                                    .tlbi_all = tlbi_all,  .alloc_dma = alloc_dma,
+                                    .on_power_state = power_state};
     struct agxw_g17_boot_config cfg;
     struct agxw_kernel_uat_page lower;
     uint8_t *cpu;
@@ -953,6 +1024,7 @@ static int run_case(const struct knobs *k, int *status_out, FILE *transcript)
     m.pwr[1] = k->gfx_off ? 0x00000000 : 0x000000ff;
     m.boot_control = k->bad_boot_control ? 0x20000 : 0x30000;
     m.gating = 0x6;
+    m.recv[0] = m.recv[1] = 1;
     m.pagetables = add_region(PA_PAGETABLES, 0x44000, 1);
     m.shared_l2 = add_region(PA_SHARED_L2, PAGE, 1);
     m.handoff = add_region(PA_HANDOFF, PAGE, 1);
@@ -1039,6 +1111,7 @@ static void new_boot(void)
     m.pwr[0] = 0x000000ff;
     m.boot_control = 0x30000;
     m.gating = 0x6;
+    m.recv[0] = m.recv[1] = 1;
 }
 
 /* FAILURE-MODEL.md, "Cold restart after a power loss". */
@@ -1046,7 +1119,7 @@ static void cold_restart_cases(void)
 {
     static struct agxw_g17_boot before;
     struct knobs k = {0};
-    unsigned long w0;
+    unsigned long w0, r0;
     uint64_t word;
     uint32_t saved;
     int s;
@@ -1055,6 +1128,7 @@ static void cold_restart_cases(void)
     run_case(&k, &s, NULL);
     check(s == 0 && boot->running, "cold restart: the first start runs (status %d)", s);
     w0 = mmio_writes;
+    r0 = mmio_reads;
     before = *boot;
     check(agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_KEPT &&
               agxw_g17_boot_run_cold(boot, &last_ops, &last_cfg) == AGXW_G17_BOOT_ERR_STATE &&
@@ -1073,20 +1147,21 @@ static void cold_restart_cases(void)
               (unsigned)(o / 8));
         st64(m.ttbs, o, word);
     }
+    /* What an idle GPU's power word reads, and the words of a GPU without power:
+     * none of it is a loss, and none of it is read. */
     saved = m.pwr[1];
-    m.pwr[1] = 0;
-    check(agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_LOST_DOMAIN && m.violations == 0,
-          "R2, R3: GFX off: seen without a coprocessor read");
-    m.pwr[1] = saved;
-    for (int r = 0; r < 2; r++)
+    for (size_t i = 0; i < 3; i++)
     {
-        saved = m.cpu[r];
-        m.cpu[r] = 0;
-        check(agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_LOST_CPU, "R2: role %d never started", r);
-        m.cpu[r] = saved;
+        static const uint32_t idle[3] = {0x0f002300u, 0x0f002244u, 0u};
+        m.pwr[1] = idle[i];
+        check(agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_KEPT &&
+                  agxw_g17_boot_run_cold(boot, &last_ops, &last_cfg) == AGXW_G17_BOOT_ERR_STATE,
+              "R6: a GFX word of %08x is not a loss", idle[i]);
     }
-    check(agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_KEPT && mmio_writes == w0 && m.violations == 0,
-          "R3: the probe wrote nothing and every sign put back reads as kept");
+    m.pwr[1] = saved;
+    check(agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_KEPT && mmio_writes == w0 && mmio_reads == r0 &&
+              m.violations == 0,
+          "R3: the probe touched no register and every sign put back reads as kept");
 
     new_boot();
     memset((void *)(uintptr_t)last_cfg.lower_root.cpu_cookie, 0, PAGE); /* the KMD hands over a clean root */
@@ -1122,6 +1197,293 @@ static void cold_restart_cases(void)
               agxw_g17_boot_run_cold(boot, &last_ops, &last_cfg) == AGXW_G17_BOOT_ERR_STATE &&
               mmio_writes == w0,
           "R5: and is not tried again");
+}
+
+/* The hypervisor at a SoC sleep's commit, as aura makes it: both coprocessors
+ * idled and stopped, their mailboxes' receive side off, the GFX word lowered
+ * with its floor and automatic state kept; what the domain held is lost. */
+static void commit_sleep(void)
+{
+    for (int r = 0; r < 2; r++)
+    {
+        memset(&m.fw[r], 0, sizeof(m.fw[r]));
+        memset(&m.i2a[r], 0, sizeof(m.i2a[r]));
+        m.cpu[r] = 0;
+        m.recv[r] = 0;
+    }
+    m.pwr[1] = (m.pwr[1] & 0x0f0f0000u) | 0x300u;
+    m.boot_control = 0x30000;
+    m.gating = 0x6;
+    m.warm = 1;
+}
+static int order_is(const char *const *want, int n)
+{
+    int ok = m.norder == n;
+    for (int i = 0; ok && i < n; i++)
+        ok = !strcmp(m.order[i], want[i]);
+    if (!ok)
+        for (int i = 0; i < m.norder; i++)
+            printf("  order %s\n", m.order[i]);
+    return ok;
+}
+#define ORDER_IS(...)                                                                             \
+    order_is((const char *const[]){__VA_ARGS__},                                                  \
+             (int)(sizeof((const char *const[]){__VA_ARGS__}) / sizeof(char *)))
+static int last_hook(const char *e)
+{
+    return m.norder > 0 && !strcmp(m.order[m.norder - 1], e);
+}
+
+/* A fresh session with the GFX word as J815 reads it when idle, held. */
+#define IDLE_WORD 0x0f042300u
+static void held_session(void)
+{
+    struct knobs k = {0};
+    int s;
+
+    run_case(&k, &s, NULL);
+    m.pwr[1] = IDLE_WORD;
+    m.norder = 0;
+    s = s == 0 ? agxw_g17_boot_soc_hold(boot) : s;
+    m.held = 1;
+    check(s == 0, "a running session is held (status %d)", s);
+}
+static uint32_t release(uint32_t slept)
+{
+    m.held = 0;
+    m.norder = 0;
+    return agxw_g17_boot_soc_release(boot, slept);
+}
+
+/* FAILURE-MODEL.md, "SoC sleep hold". */
+static void soc_sleep_cases(void)
+{
+    static struct agxw_g17_boot before;
+    struct agxw_g17_gpu_off_result off;
+    struct agxw_g17_stopped_regs regs;
+    struct knobs k = {0};
+    unsigned long w0, r0;
+    uint64_t t0;
+    uint32_t counters[2][6], got;
+    int s, tlbi;
+
+    vclock.num = vclock.den = 1, vclock.read_ps = 0;
+
+    /* S2 */
+    for (int i = 0; i < 8; i++)
+    {
+        static const char *const what[8] = {"a floor set", "a report waiting", "a message waiting",
+                                            "another chip", "faulted", "never started",
+                                            "the stop under way", "held already"};
+        static const int want[8] = {AGXW_G17_BOOT_ERR_BUSY, AGXW_G17_BOOT_ERR_BUSY,
+                                    AGXW_G17_BOOT_ERR_BUSY, AGXW_G17_BOOT_ERR_STATE,
+                                    AGXW_G17_BOOT_ERR_STATE, AGXW_G17_BOOT_ERR_STATE,
+                                    AGXW_G17_BOOT_ERR_STATE, AGXW_G17_BOOT_ERR_STATE};
+        run_case(&k, &s, NULL);
+        m.norder = 0;
+        if (i == 0)
+            s = agxw_g17_boot_set_effort(boot, 1);
+        if (i == 1)
+            report(0, 0, 9);
+        if (i == 2)
+            boot->roles[1].rx.count = 1;
+        if (i == 3)
+            boot->config.g17p_regs = 1;
+        if (i == 4)
+            boot->faulted = 1;
+        if (i == 5)
+            memset(boot, 0, sizeof(*boot));
+        if (i == 6)
+            boot->retained_stop = 1;
+        if (i == 7)
+        {
+            agxw_g17_boot_soc_hold(boot);
+            m.norder = 0;
+        }
+        before = *boot;
+        w0 = mmio_writes, r0 = mmio_reads;
+        s = agxw_g17_boot_soc_hold(boot);
+        check(s == want[i] && mmio_writes == w0 && mmio_reads == r0 && m.norder == 0 &&
+                  !memcmp(&before, boot, sizeof(before)),
+              "S2: %s: not held (status %d), the session untouched", what[i], s);
+    }
+
+    /* S1, S3, S5, S14 */
+    run_case(&k, &s, NULL);
+    m.pwr[1] = IDLE_WORD;
+    m.norder = 0;
+    w0 = mmio_writes, r0 = mmio_reads;
+    m.held = 1;
+    s = agxw_g17_boot_soc_hold(boot);
+    check(s == 0 && mmio_writes == w0 && mmio_reads == r0 + 2 && m.violations == 0 && ORDER_IS("hook2"),
+          "S1 S14: the hold reads the two power words, writes nothing, and tells the handler");
+    r0 = mmio_reads;
+    tlbi = m.tlbi;
+    check(agxw_g17_boot_send_control(boot, 0, UINT64_C(0x0083000000000000)) == AGXW_G17_BOOT_ERR_STATE &&
+              boot->refused_held == 1,
+          "S3: a doorbell is refused and counted");
+    check(agxw_g17_boot_poll(boot) == 0 && boot->refused_held == 2, "S3: a poll takes nothing");
+    check(agxw_g17_boot_set_effort(boot, 1) == AGXW_G17_BOOT_ERR_STATE && boot->current_effort == 0,
+          "S3: no floor is set");
+    check(agxw_g17_boot_stop_retained(boot) == AGXW_G17_BOOT_ERR_STATE && boot->running &&
+              agxw_g17_boot_gpu_off(boot, &off) == AGXW_G17_BOOT_ERR_STATE && !boot->powered_off &&
+              boot->retained_stop == 0,
+          "S3: no stop, no GPU off");
+    agxw_g17_boot_read_live(boot, &regs);
+    check((regs.flags & AGXW_G17_STOPPED_NOT_RUNNING) != 0, "S3: no live register read");
+    agxw_g17_boot_invalidate(boot);
+    agxw_g17_boot_invalidate_asid(boot, 9);
+    check(m.tlbi == tlbi + 2, "S3: a TLB invalidation is still made");
+    check(mmio_writes == w0 && mmio_reads == r0 && m.violations == 0, "S3: nothing reached the GPU");
+    got = release(0);
+    check(got == AGXW_G17_SOC_KEPT && mmio_writes == w0 && mmio_reads == r0 && boot->running &&
+              ORDER_IS("hook1"),
+          "S5: no sleep: kept (%u), nothing read or written", got);
+    check(release(1) == AGXW_G17_SOC_KEPT && mmio_reads == r0 && m.norder == 0,
+          "S5: a session not held has nothing to release");
+    m.pwr[1] = 0xff;
+    check(agxw_g17_boot_poll(boot) == 0 && mmio_reads > r0 && m.violations == 0,
+          "S5: and the session goes on");
+
+    /* S4, S6, S7, S8, S13, S14, S15: sleeps in a row, the last two under one hold. */
+    held_session();
+    agxw_g17_counters(boot, counters[0]);
+    for (int i = 0; i < 4; i++)
+    {
+        uint32_t auto_on = i == 2 ? 1u << 28 : 0;
+        if (i != 0)
+        {
+            m.pwr[1] = IDLE_WORD | auto_on;
+            s = agxw_g17_boot_soc_hold(boot);
+            check(s == 0, "S13: held again (%d)", s);
+            m.held = 1;
+        }
+        commit_sleep();
+        if (i == 3)
+            commit_sleep();
+        if (i == 1)
+            m.boot_control = 0x30001;
+        /* What the KMD's ring may still hold from before: the last map part. */
+        boot->roles[0].rx.head = 5;
+        boot->roles[0].rx.payload[5] = UINT64_C(0x008800000000059f);
+        boot->roles[0].rx.endpoint[5] = 0;
+        boot->roles[0].rx.count = 1;
+        tlbi = m.tlbi;
+        got = release(1);
+        check(got == AGXW_G17_SOC_RESTARTED && boot->running && !boot->faulted && !boot->warm &&
+                  boot->trace.stage == AGXW_G17_STAGE_RUNNING && boot->trace.failed_stage == 0 &&
+                  boot->soc_restarts == (uint32_t)i + 1 && m.tlbi > tlbi,
+              "S6: sleep %d: restarted (%u, detail %llx)", i + 1, got, (unsigned long long)boot->trace.detail);
+        if (i == 1)
+            check(ORDER_IS("hook3", "raise-gfx", "raise-gfx", "gating", "hook1", "recv1", "start1", "recv0",
+                           "start0", "on0", "on1"),
+                  "S6: in Linux's order, boot control left as it is when set");
+        else
+            check(ORDER_IS("hook3", "raise-gfx", "bootctl", auto_on ? "auto-gfx" : "raise-gfx", "gating",
+                           "hook1", "recv1", "start1", "recv0", "start0", "on0", "on1"),
+                  "S4 S6 S14: in Linux's order");
+        check(m.violations == 0, "S7: the handshake and the power-on note only");
+        check(m.pwr[1] == (0x0f0400ffu | auto_on), "S13 S15: the GFX word is %08x", m.pwr[1]);
+        check(boot->trace.role[0].epmap_messages == 2u * (uint32_t)(i + 2),
+              "S8: the old message is not an answer");
+        agxw_g17_counters(boot, counters[1]);
+        check(!memcmp(counters[0], counters[1], sizeof(counters[0])), "S7: the control counters go on");
+        check(agxw_g17_boot_poll(boot) == 0 && agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_KEPT,
+              "S6: and the session goes on");
+    }
+
+    /* GPX went down with it. */
+    held_session();
+    commit_sleep();
+    m.pwr[0] = 0x300;
+    got = release(1);
+    check(got == AGXW_G17_SOC_RESTARTED && m.violations == 0 &&
+              ORDER_IS("hook3", "raise-gpx", "raise-gfx", "bootctl", "auto-gpx", "raise-gfx", "gating",
+                       "hook1", "recv1", "start1", "recv0", "start0", "on0", "on1"),
+          "S6: GPX before GFX when both are down (%u)", got);
+
+    /* S4: the raise never completes. */
+    held_session();
+    commit_sleep();
+    m.k.power_stuck = 1;
+    t0 = m.vps;
+    r0 = boot->refused_after_off;
+    got = release(1);
+    check(got == AGXW_G17_SOC_LOST && boot->powered_off && boot->faulted && !boot->running &&
+              boot->trace.failed_stage == AGXW_G17_STAGE_SOC_RAISE && last_hook("hook0") &&
+              m.vps - t0 < UINT64_C(60000000000) && m.violations == 0,
+          "S4 S14: a raise that fails closes the session within 60 ms (%u)", got);
+    w0 = mmio_writes, r0 = mmio_reads;
+    check(agxw_g17_boot_poll(boot) == AGXW_G17_BOOT_ERR_STATE && agxw_g17_boot_soc_hold(boot) != 0 &&
+              release(1) == AGXW_G17_SOC_KEPT && mmio_writes == w0 && mmio_reads == r0,
+          "S4: and nothing touches the GPU again");
+
+    /* S9 */
+    for (int r = 0; r < 2; r++)
+        for (uint32_t bit = 0x10; bit <= 0x20; bit <<= 1)
+        {
+            held_session();
+            commit_sleep();
+            m.cpu[r] = bit;
+            got = release(1);
+            check(got == AGXW_G17_SOC_LOST && boot->faulted && !boot->running && !(m.cpu[0] | m.cpu[1]) &&
+                      order_index("start0") < 0 && order_index("start1") < 0 && m.violations == 0,
+                  "S9: role %d with bit %x set is stopped, not started over (%u)", r, bit, got);
+        }
+
+    /* S8, S10: each part of the handshake missing. */
+    for (int i = 0; i < 3; i++)
+    {
+        held_session();
+        commit_sleep();
+        m.k.hello_silent = i == 0;
+        m.k.iop_silent = i == 1;
+        m.k.ap_silent = i == 2;
+        t0 = m.vps;
+        got = release(1);
+        check(got == AGXW_G17_SOC_LOST && boot->faulted && !boot->running && !boot->warm &&
+                  boot->trace.status == AGXW_G17_BOOT_ERR_TIMEOUT &&
+                  boot->trace.failed_stage == AGXW_G17_STAGE_SOC_RESTART_GFX1 && !(m.cpu[0] | m.cpu[1]) &&
+                  order_index("start0") < 0 && m.vps - t0 < UINT64_C(1500000000000) && m.violations == 0,
+              "S8 S10: part %d of the handshake never comes: closed within 1.5 s (%u)", i, got);
+        w0 = mmio_writes;
+        check(agxw_g17_boot_soc_hold(boot) == AGXW_G17_BOOT_ERR_STATE &&
+                  release(1) == AGXW_G17_SOC_KEPT && mmio_writes == w0 &&
+                  agxw_g17_boot_poll(boot) == AGXW_G17_BOOT_ERR_STATE,
+              "S10: and not tried again");
+    }
+
+    /* S11 */
+    for (uint32_t slept = 0; slept < 2; slept++)
+    {
+        held_session();
+        w0 = mmio_writes, r0 = mmio_reads;
+        agxw_g17_boot_fault(boot, AGXW_G17_BOOT_ERR_BUSY, 0x1234);
+        check(boot->faulted && mmio_writes == w0 && mmio_reads == r0, "S11: a fault while held touches nothing");
+        if (slept)
+            commit_sleep();
+        got = release(slept);
+        if (slept)
+            check(got == AGXW_G17_SOC_LOST && boot->powered_off && mmio_writes == w0 && mmio_reads == r0 &&
+                      ORDER_IS("hook0"),
+                  "S11: after a sleep the faulted session is left off (%u)", got);
+        else
+            check(got == AGXW_G17_SOC_LOST && !boot->powered_off && !(m.cpu[0] | m.cpu[1]) && m.nstop == 2 &&
+                      m.stop_order[0] == 0 && m.violations == 0,
+                  "S11: without one the owed stop is made at full power (%u)", got);
+        check(boot->trace.detail == 0x1234, "S11: the fault's own record stays");
+    }
+
+    /* S12 */
+    held_session();
+    new_boot();
+    memset((void *)(uintptr_t)last_cfg.lower_root.cpu_cookie, 0, PAGE);
+    w0 = mmio_writes, r0 = mmio_reads;
+    got = release(1);
+    check(got == AGXW_G17_SOC_COLD && mmio_writes == w0 && mmio_reads == r0 && ORDER_IS("hook0"),
+          "S12: a new boot's memory: handed to the cold start, nothing touched (%u)", got);
+    s = agxw_g17_boot_run_cold(boot, &last_ops, &last_cfg);
+    check(s == 0 && boot->running && !boot->soc_held && m.violations == 0, "S12: which runs (%d)", s);
 }
 
 static void expect_failure(const char *name, const struct knobs *k, uint32_t stage, int status,
@@ -1351,9 +1713,12 @@ static void timed_cases(void)
               (unsigned long long)r.iterations, (unsigned long long)r.detail);
         /* (E) the condition comes: counted, no expiry. */
         e = timed_run(t, 0);
-        check(e.status == 0 && e.timeouts == 0 && e.backstops == 0 &&
+        /* 1i: a G17 answers POWER_OFF once both CPUs stopped, its SGX list is
+         * not read (a gated SGX block raises an SError). */
+        check(e.status == (t->kind == TIMED_READBACK ? (int)AGXW_G17_STOPPED_POWER_OFF : 0) &&
+                  e.timeouts == 0 && e.backstops == 0 &&
                   (t->kind != TIMED_RETAINED || e.retained_stop == 2u),
-              "%s (E): the condition comes, status 0, no expiry recorded", t->name);
+              "%s (E): the condition comes, status %d, no expiry recorded", t->name, e.status);
     }
     {
         /* (E) happy path in time mode: waits counted per class, nothing expired. */
@@ -1387,6 +1752,12 @@ static void timed_cases(void)
     }
 }
 
+static int result(void)
+{
+    printf("RESULT %s %d\n", failures ? "FAIL" : "PASS", checks);
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     struct knobs ok = {0};
@@ -1394,9 +1765,15 @@ int main(int argc, char **argv)
     FILE *f;
     int s;
 
-    if (argc != 2)
+    if (argc != 2 && (argc != 3 || strcmp(argv[2], "power")))
         return 2;
     boot = calloc(1, sizeof(*boot));
+    if (argc == 3) /* only the sections about a power loss, for their mutants */
+    {
+        cold_restart_cases();
+        soc_sleep_cases();
+        return result();
+    }
 
     /* Stage B (E, count mode): the happy path with one tick per sleep or stall
      * call, as every receipt before stage B. run.py compares the transcript
@@ -1477,11 +1854,7 @@ int main(int argc, char **argv)
           "trace channel drained");
     check(m.graph_frees == 0 && m.table_frees == 0 && boot->graph.state == AGXW_G17_PUBLISHED,
           "running graph published (release prohibited), nothing freed");
-    check(agxw_g17_boot_run(boot, &(struct agxw_g17_boot_ops){&m, mmio_read32, mmio_write32,
-                                                                mmio_read64, mmio_write64,
-                                                                sleep_us, sleep_us, counter,
-                                                                barrier, tlbi_all, alloc_dma, NULL,
-                                                                NULL, NULL},
+    check(agxw_g17_boot_run(boot, &last_ops,
                             &(struct agxw_g17_boot_config){0}) == AGXW_G17_BOOT_ERR_STATE,
           "second start in the same boot is refused");
     snprintf(path, sizeof(path), "%s/trace.bin", argv[1]);
@@ -1681,8 +2054,8 @@ int main(int argc, char **argv)
     }
 
     cold_restart_cases();
+    soc_sleep_cases();
 
-    printf("RESULT %s %d\n", failures ? "FAIL" : "PASS", checks);
-    return failures ? 1 : 0;
+    return result();
 }
 #endif /* AGXW_G17_BOOT_MODEL_ONLY */

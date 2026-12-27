@@ -30,6 +30,15 @@
 #define APPLE_CPUFREQ_STATUS_CUR_SHIFT          5u
 #define APPLE_CPUFREQ_STATUS_CUR_MASK           UINT64_C(0x1F)
 
+#define APPLE_CPUFREQ_IPC_WEIGHT_BASE           1000u
+
+#define APPLE_CPUFREQ_THERMAL_DIE_MIN_DC        150   /* 15.0 C: filters 0 C / 9.2 C GPU-off placeholders */
+#define APPLE_CPUFREQ_THERMAL_DIE_MAX_DC        1500  /* 150.0 C: filters corrupt spikes */
+#define APPLE_CPUFREQ_THERMAL_SKIN_MIN_DC       100   /* 10.0 C */
+#define APPLE_CPUFREQ_THERMAL_SKIN_MAX_DC       1000  /* 100.0 C */
+#define APPLE_CPUFREQ_THERMAL_MAX_KEYS          32u
+#define APPLE_CPUFREQ_THERMAL_MISS_LIMIT        3u
+
 typedef enum _APPLE_CPUFREQ_THERMAL_LEVEL {
     AppleCpuFreqThermalNormal   = 0,
     AppleCpuFreqThermalWarm     = 1,
@@ -59,8 +68,11 @@ typedef struct _APPLE_CPUFREQ_DOMAIN_DESC {
     uint32_t MinState;
     uint32_t LowestNonlinearState;
     uint32_t MaxState;
+    uint32_t TurboMaxState;         /* 0 if none; thermal-gated turbo ceiling (e.g. T8103 P15) */
+    uint32_t UnmanagedMaxState;     /* 0 if none; safe ceiling while SMC thermal monitor is inactive */
     uint32_t SkipStateMask;         /* Bitmask of dominated OPP states to skip */
-    uint32_t StateTableLen;         /* Valid indices: 1..MaxState (< StateTableLen) */
+    uint32_t IpcWeightPermille;     /* Relative per-MHz IPC vs P-core (1000=P, 775=M, 525-550=E) */
+    uint32_t StateTableLen;         /* Valid indices: 1..max(MaxState,TurboMaxState) (< StateTableLen) */
     const uint32_t *StateMhz;
     uint32_t ThermalMaxState[4];    /* Indexed by APPLE_CPUFREQ_THERMAL_LEVEL */
 } APPLE_CPUFREQ_DOMAIN_DESC;
@@ -117,6 +129,38 @@ typedef struct _APPLE_CPUFREQ_THERMAL_STATE {
     uint32_t MaxState[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
 } APPLE_CPUFREQ_THERMAL_STATE;
 
+typedef struct _APPLE_CPUFREQ_PERF_CAPS {
+    uint32_t HighestPerformance;
+    uint32_t NominalPerformance;
+    uint32_t LowestNonlinearPerformance;
+    uint32_t LowestPerformance;
+} APPLE_CPUFREQ_PERF_CAPS;
+
+typedef bool (*APPLE_CPUFREQ_SMC_KEY_EXISTS_FN)(const char Key[4], void *Ctx);
+typedef bool (*APPLE_CPUFREQ_SMC_KEY_READ_FN)(
+    const char Key[4],
+    int32_t *OutDeciC,
+    void *Ctx);
+
+typedef struct _APPLE_CPUFREQ_THERMAL_SENSOR_SET {
+    uint32_t DieKeyCount;
+    char DieKeys[APPLE_CPUFREQ_THERMAL_MAX_KEYS][4];
+    uint32_t DieKeyMask;
+    uint32_t SkinKeyCount;
+    char SkinKeys[APPLE_CPUFREQ_THERMAL_MAX_KEYS][4];
+    uint32_t SkinKeyMask;
+    bool UsedFallbackDieKeys;
+    uint32_t ConsecutiveMisses;
+} APPLE_CPUFREQ_THERMAL_SENSOR_SET;
+
+typedef struct _APPLE_CPUFREQ_THERMAL_SAMPLE {
+    uint32_t DieValidCount;
+    uint32_t SkinValidCount;
+    int32_t MaxDieDeciC;
+    int32_t MaxSkinDeciC;
+    bool ShouldReconnect;
+} APPLE_CPUFREQ_THERMAL_SAMPLE;
+
 const APPLE_CPUFREQ_SOC_PROFILE *AppleCpuFreqProfileForChipId(uint32_t ChipId);
 
 /* Returns true if the live ADT advertises /chosen/aura,windows-cppc-v1 != 0,
@@ -133,6 +177,44 @@ bool AppleCpuFreqResolveProfileFromAdt(
     const uint8_t *AdtBuf,
     uint32_t AdtSize,
     APPLE_CPUFREQ_RESOLVED_PROFILE *Out);
+
+/* Promote thermal-gated turbo states (TurboMaxState > MaxState, e.g. T8103
+ * P13..P15 3096..3204 MHz) into active MaxState / ThermalMaxState[Normal].
+ * Refuses unless the profile has configured SMC die keys; preserves
+ * UnmanagedMaxState so callers clamp turbo until live SMC thermal monitoring
+ * is active. Returns true if any domain was unlocked. */
+bool AppleCpuFreqEnableTurboStates(APPLE_CPUFREQ_RESOLVED_PROFILE *Resolved);
+
+/* Safe P-state ceiling while SMC thermal monitoring is not yet active
+ * (UnmanagedMaxState if set and within [MinState, MaxState], else MaxState). */
+uint32_t AppleCpuFreqDomainUnmanagedCap(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    uint32_t Domain);
+
+uint32_t AppleCpuFreqDomainIpcWeightPermille(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    uint32_t Domain);
+
+/* IPC-weighted CPPC performance value for State in Domain (abstract units
+ * normalized to P-core = 1000 permille MHz). Returns 0 for invalid inputs. */
+uint32_t AppleCpuFreqStatePerf(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    uint32_t Domain,
+    uint32_t State);
+
+/* Populate Windows PEP_PPM_QUERY_PERF_CAPABILITIES on the unified IPC-weighted
+ * CPPC scale, guaranteeing 0 < Lowest <= LowestNonlinear <= Nominal <= Highest. */
+bool AppleCpuFreqQueryPerfCaps(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    uint32_t Domain,
+    APPLE_CPUFREQ_PERF_CAPS *OutCaps);
+
+/* Map a Windows requested CPPC performance target back to the nearest usable
+ * P-state index in [MinState, MaxState], skipping dominated states. */
+uint32_t AppleCpuFreqPerfToNearestState(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    uint32_t Domain,
+    uint32_t Perf);
 
 uint32_t AppleCpuFreqTransitionTimeoutUs(const APPLE_CPUFREQ_SOC_PROFILE *Profile);
 
@@ -187,6 +269,27 @@ bool AppleCpuFreqThermalUpdate(
     APPLE_CPUFREQ_THERMAL_STATE *State,
     int32_t DieDeciC,
     int32_t SkinDeciC);
+
+/* Validate a decoded temperature reading against physical die/skin bounds. */
+bool AppleCpuFreqThermalSampleValid(int32_t DeciC, bool IsSkin);
+
+/* Probe which profile SMC die & skin keys are present on the running firmware.
+ * Falls back to a curated universal live die-key set (excluding boot-latched
+ * peak-hold Tf*6 and burst-spiky TCMz/Tp3P) if zero profile die keys exist. */
+bool AppleCpuFreqThermalProbeKeys(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    APPLE_CPUFREQ_SMC_KEY_EXISTS_FN ExistsFn,
+    void *Ctx,
+    APPLE_CPUFREQ_THERMAL_SENSOR_SET *OutSet);
+
+/* Poll all active probed keys, skipping invalid/powered-off/out-of-range
+ * readouts cleanly without aborting the loop. Sets ShouldReconnect after
+ * APPLE_CPUFREQ_THERMAL_MISS_LIMIT consecutive total-miss polls. */
+bool AppleCpuFreqThermalPollSensors(
+    APPLE_CPUFREQ_THERMAL_SENSOR_SET *Set,
+    APPLE_CPUFREQ_SMC_KEY_READ_FN ReadFn,
+    void *Ctx,
+    APPLE_CPUFREQ_THERMAL_SAMPLE *OutSample);
 
 /*
  * One step of the Low Power Mode package power limiter. Caps[d] is domain d's

@@ -89,4 +89,32 @@ int ntasi_sart_runtime_read(struct ntasi_sart_runtime *runtime,
                             unsigned int entry, uint8_t *flags,
                             uint64_t *paddr, uint64_t *size);
 
+/*
+ * Entries a SoC sleep may lose, as their raw register words (AppleNvmeSleepCore.h R4-R7, R17).
+ * save reads the entries in `mask`. replay clears non-protected slots outside `mask` (revoking
+ * unsaved own grants and clearing post-power-loss hardware defaults in idle slots), then writes
+ * back every saved entry, address and size before the flags, whatever its slot reads: a slot
+ * that lost its power may hold anything. It reads each one back and says what it found. A saved
+ * grant stays the runtime's own. Call it only with the coprocessor halted.
+ */
+struct ntasi_sart_saved {
+    uint16_t mask;
+    struct ntasi_sart_entry_values entries[NTASI_SART_MAX_ENTRIES];
+};
+
+struct ntasi_sart_replay {
+    uint32_t written;
+    uint16_t changed; /* slots that read something else than the saved entry */
+    uint16_t armed;   /* those of them that read armed */
+    uint16_t refused; /* slots that do not read back as written */
+    uint16_t slot;    /* the first refused one, else the first changed one */
+    struct ntasi_sart_entry_values found; /* what that slot read */
+};
+
+int ntasi_sart_runtime_save(struct ntasi_sart_runtime *runtime, uint16_t mask,
+                            struct ntasi_sart_saved *saved);
+int ntasi_sart_runtime_replay(struct ntasi_sart_runtime *runtime,
+                              const struct ntasi_sart_saved *saved,
+                              struct ntasi_sart_replay *report);
+
 #endif

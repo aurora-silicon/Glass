@@ -201,39 +201,6 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
         header->status = 0;
         return STATUS_SUCCESS;
     }
-    case AGXW_ESC_G13_PERF:
-    {
-        struct agxw_g13_perf_info out;
-        RtlZeroMemory(&out, sizeof(out));
-        if (!AgxwUsesAgx3Backend(Adapter) && Adapter->InitdataPublished &&
-            Adapter->InitdataAllocationCount > NTASI_AGX_INITDATA_ALLOC_HWDATA_A) {
-            const PAGXW_INITDATA_ALLOCATION rec =
-                &Adapter->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_HWDATA_A];
-            if (rec->Backing.CpuAddress != NULL && rec->Backing.Size >= 0x1d4u) {
-                const uint8_t *base = (const uint8_t *)rec->Backing.CpuAddress;
-                uint32_t bits;
-                uint32_t freq_mhz = 0u;
-                KeMemoryBarrier();
-                out.valid = 1u;
-                out.hwdata_a_size = (uint32_t)rec->Backing.Size;
-                out.max_freq_mhz = Adapter->MeasuredParams.max_frequency_khz / 1000u;
-                RtlCopyMemory(out.head_words, base, sizeof(out.head_words));
-                RtlCopyMemory(&out.temp_c, base + 0x1c4u, sizeof(out.temp_c));
-                RtlCopyMemory(&out.avg_power_mw, base + 0x1c8u, sizeof(out.avg_power_mw));
-                RtlCopyMemory(&out.update_ts, base + 0x1ccu, sizeof(out.update_ts));
-                {
-                    static const uint32_t kT6000FreqMhz[7] = { 0u, 389u, 486u, 648u, 778u, 972u, 1296u };
-                    uint32_t act_ps = out.head_words[0x2cu / 4u];
-                    freq_mhz = act_ps < ARRAYSIZE(kT6000FreqMhz) ? kT6000FreqMhz[act_ps] : 389u;
-                }
-                (void)bits;
-                out.freq_mhz_int = freq_mhz;
-            }
-        }
-        RtlCopyMemory(payload, &out, sizeof(out));
-        AgxwEscapeSetStatus(header, 0);
-        return STATUS_SUCCESS;
-    }
     case AGXW_ESC_QUERY_ALLOCATION:
     {
         struct agxw_allocation_info query;

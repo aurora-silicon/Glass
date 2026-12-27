@@ -262,6 +262,41 @@ static void test_poll_interval_policy(void)
     CHECK(NTASI_SMC_BATTERY_POLL_IDLE_MS > 0);
 }
 
+/* With the display off: slow, but not where being late matters, and never
+ * slower than the staleness limit that goes with it. */
+static void test_dark_interval_policy(void)
+{
+    struct ntasi_smc_battery_report report;
+
+    memset(&report, 0, sizeof(report));
+    report.full_charged_capacity_mwh = 70000;
+    report.capacity_mwh = 50000;
+    report.power_state = NTASI_BATTERY_DISCHARGING;
+    CHECK(ntasi_smc_battery_dark_interval_ms(&report, true) ==
+          NTASI_SMC_BATTERY_POLL_DARK_MS);
+    report.power_state = NTASI_BATTERY_POWER_ON_LINE | NTASI_BATTERY_CHARGING;
+    CHECK(ntasi_smc_battery_dark_interval_ms(&report, true) ==
+          NTASI_SMC_BATTERY_POLL_DARK_MS);
+    report.capacity_mwh = 14000; /* exactly 20% */
+    CHECK(ntasi_smc_battery_dark_interval_ms(&report, true) ==
+          NTASI_SMC_BATTERY_POLL_IDLE_MS);
+    report.capacity_mwh = 50000;
+    CHECK(ntasi_smc_battery_dark_interval_ms(&report, false) ==
+          NTASI_SMC_BATTERY_POLL_IDLE_MS);
+    CHECK(ntasi_smc_battery_dark_interval_ms(NULL, true) ==
+          NTASI_SMC_BATTERY_POLL_IDLE_MS);
+
+    CHECK(ntasi_smc_battery_stale_limit_ms(0) ==
+          NTASI_SMC_BATTERY_STALE_LIMIT_MS);
+    CHECK(ntasi_smc_battery_stale_limit_ms(NTASI_SMC_BATTERY_POLL_LOW_MS) ==
+          NTASI_SMC_BATTERY_STALE_LIMIT_MS);
+    CHECK(ntasi_smc_battery_stale_limit_ms(NTASI_SMC_BATTERY_POLL_IDLE_MS) ==
+          NTASI_SMC_BATTERY_STALE_LIMIT_MS);
+    CHECK(ntasi_smc_battery_stale_limit_ms(NTASI_SMC_BATTERY_POLL_DARK_MS) ==
+          3u * NTASI_SMC_BATTERY_POLL_DARK_MS);
+    CHECK(ntasi_smc_battery_stale_limit_ms(UINT32_MAX) == UINT32_MAX);
+}
+
 /* -- notification policy --------------------------------------------------- */
 
 static void test_status_change_policy(void)
@@ -486,6 +521,7 @@ int main(void)
     test_no_charge_control_key_is_ever_polled();
     test_required_keys_are_exactly_the_unpublishable_ones();
     test_poll_interval_policy();
+    test_dark_interval_policy();
     test_status_change_policy();
     test_staleness_policy();
     test_poll_stats();

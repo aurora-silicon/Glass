@@ -2,11 +2,11 @@
 /*
  * dispext_ctl.c -- Diagnostic & root-device helper CLI for AppleDisplayExt & AppleTypeC.
  *
- * Usage:
+ * Usage: dispext_ctl.exe [-p <port>] <command>
  *   dispext_ctl.exe status              -- print AppleDisplayExt status & modes
  *   dispext_ctl.exe pattern [0..7]      -- render & swap SMPTE test pattern
- *   dispext_ctl.exe reconnect           -- trigger dcpext1 re-probe
- *   dispext_ctl.exe typec               -- print AppleTypeC port 1 DP state
+ *   dispext_ctl.exe reconnect           -- drop and re-detect the display
+ *   dispext_ctl.exe typec               -- print the AppleTypeC DP state of all ports
  *   dispext_ctl.exe install-root <hwid> <inf_path> -- create root device & install INF
  */
 
@@ -44,6 +44,9 @@ void * __cdecl memset(void *dst, int val, size_t len)
     return dst;
 }
 
+/* "-p <port>" binds the commands to one USB-C port, otherwise the active one */
+static char g_DispExtName[64] = APPLE_DISPEXT_WIN32_DEVICE_NAME;
+
 static const char *StateName(uint32_t s)
 {
     switch (s) {
@@ -59,10 +62,10 @@ static const char *StateName(uint32_t s)
 
 static int DoStatus(void)
 {
-    HANDLE h = CreateFileA(APPLE_DISPEXT_WIN32_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
+    HANDLE h = CreateFileA(g_DispExtName, GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) {
-        printf("ERR: CreateFile(%s) failed: %lu\n", APPLE_DISPEXT_WIN32_DEVICE_NAME, GetLastError());
+        printf("ERR: CreateFile(%s) failed: %lu\n", g_DispExtName, GetLastError());
         return 1;
     }
     APPLE_DISPEXT_STATUS st;
@@ -96,7 +99,7 @@ static int DoStatus(void)
 
 static int DoPattern(uint32_t variant)
 {
-    HANDLE h = CreateFileA(APPLE_DISPEXT_WIN32_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
+    HANDLE h = CreateFileA(g_DispExtName, GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) {
         printf("ERR: CreateFile failed: %lu\n", GetLastError());
@@ -116,7 +119,7 @@ static int DoPattern(uint32_t variant)
 
 static int DoReconnect(void)
 {
-    HANDLE h = CreateFileA(APPLE_DISPEXT_WIN32_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
+    HANDLE h = CreateFileA(g_DispExtName, GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) {
         printf("ERR: CreateFile failed: %lu\n", GetLastError());
@@ -131,7 +134,7 @@ static int DoReconnect(void)
 
 static int DoColors(void)
 {
-    HANDLE h = CreateFileA(APPLE_DISPEXT_WIN32_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
+    HANDLE h = CreateFileA(g_DispExtName, GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) {
         printf("ERR: CreateFile failed: %lu\n", GetLastError());
@@ -160,7 +163,7 @@ static int DoColors(void)
 
 static int DoSetColor(uint32_t colorIdx, uint32_t fmt, uint32_t cs, uint32_t eotf, uint32_t useSurf)
 {
-    HANDLE h = CreateFileA(APPLE_DISPEXT_WIN32_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
+    HANDLE h = CreateFileA(g_DispExtName, GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) {
         printf("ERR: CreateFile failed: %lu\n", GetLastError());
@@ -214,9 +217,10 @@ static int DoTypeC(void)
         APPLE_TYPEC_DP_STATE_RESPONSE resp;
         memset(&resp, 0, sizeof(resp));
         if (DeviceIoControl(h, IOCTL_APPLE_TYPEC_DP_GET_STATE, &req, sizeof(req), &resp, sizeof(resp), &br, NULL)) {
-            printf("  DP[%u]: DpConn=%u Flip=%u AuxOn=%u Pairs=0x%X MaxLanes=%u Rate=%uMbps Xbar=%u Up=%u Pclk=0x%08X AuxPwr=0x%08X AuxCtrl=0x%08X\n",
+            printf("  DP[%u]: DpConn=%u Flip=%u AuxOn=%u Pairs=0x%X MaxLanes=%u Rate=%uMbps Xbar=%u Up=%u Hpd=%u/%u Gen=%u Pclk=0x%08X AuxPwr=0x%08X AuxCtrl=0x%08X\n",
                    resp.PortIndex, resp.DpConn, resp.Flipped, resp.AuxOn, resp.ActivePairs,
                    resp.MaxLanes, resp.LinkRateMbps, resp.XbarState, resp.XbarLinkUp,
+                   resp.HpdValid, resp.HpdLevel, resp.ConnGen,
                    resp.RegPclkStatus, resp.RegAuxPwr, resp.RegAuxCtrl);
         }
     }
@@ -283,8 +287,83 @@ static int DoInstallRoot(const char *hwidA, const char *infA)
     return 0;
 }
 
+static void PrintDart(const char *name, const APPLE_DISPEXT_DART_DIAG *d)
+{
+    printf("%s pa=0x%X%08X sid=%u tcr=0x%X ttbr=0x%X params=%08X/%08X/%08X prot=0x%X lock=0x%X\n",
+           name, (uint32_t)(d->Pa >> 32), (uint32_t)d->Pa, d->Sid, d->Tcr, d->Ttbr,
+           d->Params1, d->Params3, d->Params4, d->Protect, d->ProtectLock);
+    printf("  error=0x%08X mask=0x%08X addr=0x%X%08X streams=0x%X errirq=0x%X tlb=0x%X\n",
+           d->Error, d->ErrorMask, d->ErrorAddrHi, d->ErrorAddrLo, d->ErrorStreams, d->ErrIrqStatus, d->TlbCmd);
+    printf("  root=0x%X%08X rootOs=%u L1=%u L2os=%u pages=%u osPages=%u runs=%u\n",
+           (uint32_t)(d->RootPa >> 32), (uint32_t)d->RootPa, d->RootOsOwned, d->L1Valid, d->L2OsOwned,
+           d->TotalPages, d->TotalOsOwnedPages, d->RunCount);
+    for (uint32_t i = 0; i < d->RunCount && i < APPLE_DISPEXT_DIAG_MAX_RUNS; i++) {
+        const APPLE_DISPEXT_DART_RUN *r = &d->Runs[i];
+        printf("    iova=0x%X%08X pa=0x%X%08X pages=%u os=%u flags=0x%08X%08X\n",
+               (uint32_t)(r->Iova >> 32), (uint32_t)r->Iova, (uint32_t)(r->Pa >> 32), (uint32_t)r->Pa,
+               r->Pages, r->OsOwnedPages, (uint32_t)(r->PteFlags >> 32), (uint32_t)r->PteFlags);
+    }
+}
+
+static int DoHwDiag(uint32_t port)
+{
+    static APPLE_DISPEXT_HW_DIAG d;
+    DWORD br = 0;
+    HANDLE h = CreateFileA(g_DispExtName, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        printf("ERR: CreateFile failed: %lu\n", GetLastError());
+        return 1;
+    }
+    memset(&d, 0, sizeof(d));
+    BOOL ok = DeviceIoControl(h, IOCTL_APPLE_DISPEXT_GET_HW_DIAG, &port, sizeof(port), &d, sizeof(d), &br, NULL);
+    DWORD err = GetLastError();
+    CloseHandle(h);
+    if (!ok) {
+        printf("ERR: IOCTL_GET_HW_DIAG(%u) failed: %lu\n", port, err);
+        return 1;
+    }
+    printf("PORT %u (active=%u) hwsrc=%u coproc=0x%X%08X ctl=0x%X status=0x%X a2i=0x%X i2a=0x%X\n",
+           d.PortIndex, d.ActivePort, d.HwSource, (uint32_t)(d.CoprocPa >> 32), (uint32_t)d.CoprocPa,
+           d.CpuControl, d.CpuStatus, d.A2iControl, d.I2aControl);
+    printf("  boot: attempts=%u first=%d last=%d step=%u mode=%u\n", d.Boot.Attempts, d.Boot.FirstResult,
+           d.Boot.LastResult, d.Boot.FirstBootStep, d.Boot.FirstBootMode);
+    printf("  before: ctl=0x%X status=0x%X a2i=0x%X i2a=0x%X darterr=0x%X\n", d.Boot.CpuControlBefore,
+           d.Boot.CpuStatusBefore, d.Boot.A2iBefore, d.Boot.I2aBefore, d.Boot.DartErrorBefore);
+    printf("  after:  status=0x%X a2i=0x%X i2a=0x%X darterr=0x%X addr=0x%X%08X\n", d.Boot.CpuStatusAfter,
+           d.Boot.A2iAfter, d.Boot.I2aAfter, d.Boot.DartErrorAfter,
+           d.Boot.DartErrorAddrHiAfter, d.Boot.DartErrorAddrLoAfter);
+    PrintDart("DCP-DART", &d.DcpDart);
+    PrintDart("DISP-DART", &d.DispDart);
+    return 0;
+}
+
+static int DoSelectPort(uint32_t port)
+{
+    DWORD br = 0;
+    HANDLE h = CreateFileA(g_DispExtName, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        printf("ERR: CreateFile failed: %lu\n", GetLastError());
+        return 1;
+    }
+    BOOL ok = DeviceIoControl(h, IOCTL_APPLE_DISPEXT_SELECT_PORT, &port, sizeof(port), NULL, 0, &br, NULL);
+    DWORD err = GetLastError();
+    CloseHandle(h);
+    if (ok) printf("OK: handles without a port now use port %u\n", port);
+    else    printf("ERR: IOCTL_SELECT_PORT(%u) failed: %lu\n", port, err);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc >= 3 && strcmp(argv[1], "-p") == 0) {
+        const size_t n = sizeof(APPLE_DISPEXT_WIN32_DEVICE_NAME) - 1;
+        g_DispExtName[n] = '\\';
+        g_DispExtName[n + 1] = argv[2][0];
+        argv += 2;
+        argc -= 2;
+    }
     if (argc < 2 || strcmp(argv[1], "status") == 0) {
         return DoStatus();
     }
@@ -294,6 +373,12 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "reconnect") == 0) {
         return DoReconnect();
+    }
+    if (strcmp(argv[1], "hwdiag") == 0) {
+        return DoHwDiag((argc >= 3) ? (uint32_t)atoi(argv[2]) : 0u);
+    }
+    if (strcmp(argv[1], "port") == 0 && argc >= 3) {
+        return DoSelectPort((uint32_t)atoi(argv[2]));
     }
     if (strcmp(argv[1], "colors") == 0) {
         return DoColors();
@@ -312,7 +397,7 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "install-root") == 0 && argc >= 4) {
         return DoInstallRoot(argv[2], argv[3]);
     }
-    printf("Usage: dispext_ctl.exe [status | pattern [0..7] | reconnect | typec | install-root <hwid> <inf>]\n");
+    printf("Usage: dispext_ctl.exe [status | pattern [0..7] | reconnect | hwdiag <port> | port <port> | typec | install-root <hwid> <inf>]\n");
     return 1;
 }
 

@@ -67,10 +67,16 @@ typedef struct _FW_AP {
     UCHAR Channel;
     UCHAR SsidLength;
     UCHAR Ssid[32];
-    BOOLEAN Rsn;         /* RSN IE with CCMP/PSK */
+    BOOLEAN Rsn;         /* RSN IE with CCMP and the Akms below */
     USHORT RsnCapabilities;
     BOOLEAN Probe;
+    UCHAR Akms;          /* FW_AP_*; 0 = PSK */
+    BOOLEAN RsnTail;     /* PMKID count 0 and a BIP group management cipher behind the capabilities */
+    BOOLEAN Vendor;      /* a vendor element behind the RSN element */
 } FW_AP;
+#define FW_AP_PSK 1u
+#define FW_AP_SAE 2u
+#define FW_AP_PSK256 4u
 
 /* Called at the end of every firmware step (from CenDelay inside the driver or
  * from the Windows pump): lets a scenario act "from another thread" while the
@@ -215,6 +221,18 @@ ULONG OsOpenKeys(void);
  * the association. */
 extern VOID (*OsIndicationHook)(USHORT Id, const UCHAR *Message, ULONG Length);
 NTSTATUS OsIoctl(ULONG Code, PVOID In, ULONG InLength, PVOID Out, ULONG OutLength, ULONG_PTR *Information);
+/* The same without waiting: the driver may keep the request. The buffers must
+ * live until it is completed. */
+typedef struct _OS_IO {
+    BOOLEAN Completed;
+    NTSTATUS Status;
+    ULONG_PTR Information;
+} OS_IO;
+const OS_IO *OsIoctlStart(ULONG Code, PVOID In, ULONG InLength, PVOID Out, ULONG OutLength);
+ULONG OsPendingIo(void);
+BOOLEAN OsManualQueuePowerManaged(void);
+/* One DWORD in the device's registry key, read by the next OsBoot; NULL: none. */
+VOID OsSetRegistryValue(const char *Name, ULONG Value);
 ULONG OsWorkerRuns(void);
 
 #ifdef __cplusplus

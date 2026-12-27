@@ -43,6 +43,7 @@
 #define APPLE_TRACKPAD_MTP_HAND_CLASS_ALT 12U
 #define APPLE_TRACKPAD_PALM_MAX_INITIAL_SLOTS 3U
 #define APPLE_TRACKPAD_MAX_HARDWARE_CONTACTS 16U
+#define APPLE_TRACKPAD_DWT_SPI_MAX_STEP_RAW 1500U
 #define APPLE_TRACKPAD_FALLBACK_WIDTH_HUNDREDTHS_MM 13000U
 #define APPLE_TRACKPAD_FALLBACK_HEIGHT_HUNDREDTHS_MM 8100U
 #define APPLE_TRACKPAD_FALLBACK_RAW_MIN_X (-5900)
@@ -376,6 +377,82 @@ AppleTrackpadIsDwtActive(const APPLE_TRACKPAD_PRECISION_STATE *State,
     return (NowMs - State->LastKeyActivityMs) < (uint64_t)State->PalmTypingDelayMs;
 }
 
+static int
+AppleTrackpadShouldReleaseDwtContact(
+    const APPLE_TRACKPAD_PRECISION_STATE *State,
+    int16_t RawX,
+    int16_t RawY,
+    int16_t OriginX,
+    int16_t OriginY,
+    uint16_t Pressure,
+    int DwtActive,
+    int RawButtonDown,
+    int AnyHardPalmOnSurface
+    )
+{
+    if (!DwtActive)
+        return 1;
+    if (!AnyHardPalmOnSurface &&
+        (RawButtonDown ||
+         (State->HostButtonOverride && State->HostButtonDown != 0U) ||
+         (State->HapticsEnabled &&
+          Pressure >= APPLE_TRACKPAD_PALM_DWT_RELEASE_PRESSURE_DEFAULT)))
+        return 1;
+    if (State->PalmDwtReleaseDistanceRaw > 0U) {
+        int64_t dx = (int64_t)RawX - (int64_t)OriginX;
+        int64_t dy = (int64_t)RawY - (int64_t)OriginY;
+        uint64_t distSq = (uint64_t)(dx * dx) + (uint64_t)(dy * dy);
+        uint64_t threshSq = (uint64_t)State->PalmDwtReleaseDistanceRaw *
+                            (uint64_t)State->PalmDwtReleaseDistanceRaw;
+
+        if (distSq >= threshSq)
+            return 1;
+    }
+    return 0;
+}
+
+static const APPLE_TRACKPAD_DWT_CONTACT *
+AppleTrackpadFindDwtPendingByPathId(
+    const APPLE_TRACKPAD_PRECISION_STATE *State,
+    uint8_t PathId
+    )
+{
+    size_t i;
+
+    for (i = 0U; i < APPLE_TRACKPAD_DWT_MAX_PENDING; i++) {
+        if (State->DwtPending[i].Active && State->DwtPending[i].HasPathId &&
+            State->DwtPending[i].PathId == PathId)
+            return &State->DwtPending[i];
+    }
+    return NULL;
+}
+
+static void
+AppleTrackpadAppendDwtPending(
+    APPLE_TRACKPAD_DWT_CONTACT NextPending[APPLE_TRACKPAD_DWT_MAX_PENDING],
+    size_t *NextPendingCount,
+    uint8_t HasPathId,
+    uint8_t PathId,
+    int16_t OriginX,
+    int16_t OriginY,
+    int16_t LastX,
+    int16_t LastY
+    )
+{
+    APPLE_TRACKPAD_DWT_CONTACT *entry;
+
+    if (*NextPendingCount >= APPLE_TRACKPAD_DWT_MAX_PENDING)
+        return;
+    entry = &NextPending[(*NextPendingCount)++];
+    entry->Active = 1U;
+    entry->HasPathId = HasPathId;
+    entry->PathId = PathId;
+    entry->OriginX = OriginX;
+    entry->OriginY = OriginY;
+    entry->LastX = LastX;
+    entry->LastY = LastY;
+}
+
 static uint32_t
 AppleTrackpadRead32(const uint8_t *Data)
 {
@@ -598,6 +675,8 @@ AppleTrackpadPrecisionReset(APPLE_TRACKPAD_PRECISION_STATE *State)
             APPLE_TRACKPAD_PALM_LARGE_TOOL_MAJOR_DEFAULT;
         State->PalmTouchMajor = APPLE_TRACKPAD_PALM_TOUCH_MAJOR_DEFAULT;
         State->PalmTypingDelayMs = APPLE_TRACKPAD_PALM_TYPING_DELAY_MS_DEFAULT;
+        State->PalmDwtReleaseDistanceRaw =
+            APPLE_TRACKPAD_PALM_DWT_RELEASE_DISTANCE_DEFAULT;
         State->PalmEdgeZonePercent =
             APPLE_TRACKPAD_PALM_EDGE_ZONE_PERCENT_DEFAULT;
         State->HapticsEnabled = 0U;
@@ -623,6 +702,7 @@ AppleTrackpadPrecisionResetContacts(APPLE_TRACKPAD_PRECISION_STATE *State)
     memset(State->PalmLatchedBitmap, 0, sizeof(State->PalmLatchedBitmap));
     memset(State->PalmClassedBitmap, 0, sizeof(State->PalmClassedBitmap));
     memset(State->ConfidentSeenBitmap, 0, sizeof(State->ConfidentSeenBitmap));
+    memset(State->DwtPending, 0, sizeof(State->DwtPending));
 }
 
 void
@@ -669,7 +749,19 @@ AppleTrackpadPrecisionConfigurePalm(
         memset(State->PalmClassedBitmap, 0, sizeof(State->PalmClassedBitmap));
         memset(State->ConfidentSeenBitmap, 0,
                sizeof(State->ConfidentSeenBitmap));
+        memset(State->DwtPending, 0, sizeof(State->DwtPending));
     }
+}
+
+void
+AppleTrackpadPrecisionConfigureDwtRelease(
+    APPLE_TRACKPAD_PRECISION_STATE *State,
+    uint16_t ReleaseDistanceRaw
+    )
+{
+    if (State == NULL)
+        return;
+    State->PalmDwtReleaseDistanceRaw = ReleaseDistanceRaw;
 }
 
 void
@@ -738,6 +830,7 @@ AppleTrackpadPrecisionResetPalmState(
     memset(State->PalmLatchedBitmap, 0, sizeof(State->PalmLatchedBitmap));
     memset(State->PalmClassedBitmap, 0, sizeof(State->PalmClassedBitmap));
     memset(State->ConfidentSeenBitmap, 0, sizeof(State->ConfidentSeenBitmap));
+    memset(State->DwtPending, 0, sizeof(State->DwtPending));
     State->TapCandidate = 0U;
     State->TapPreviousContactCount = 0U;
     State->TapReleasePending = 0U;
@@ -889,12 +982,20 @@ AppleTrackpadPrecisionTranslateLayout(
     )
 {
     APPLE_TRACKPAD_POINT points[APPLE_TRACKPAD_MAX_HARDWARE_CONTACTS];
+    APPLE_TRACKPAD_DWT_CONTACT nextDwtPending[APPLE_TRACKPAD_DWT_MAX_PENDING];
     uint8_t pointUsed[APPLE_TRACKPAD_MAX_HARDWARE_CONTACTS] = { 0 };
     uint8_t slotAssigned[APPLE_TRACKPAD_PRECISION_MAX_CONTACTS] = { 0 };
     uint8_t slotPreviousPalm[APPLE_TRACKPAD_PRECISION_MAX_CONTACTS] = { 0 };
     uint8_t nextPalm[APPLE_TRACKPAD_PALM_BITMAP_BYTES] = { 0 };
     uint8_t nextClassed[APPLE_TRACKPAD_PALM_BITMAP_BYTES] = { 0 };
     uint8_t nextConfident[APPLE_TRACKPAD_PALM_BITMAP_BYTES] = { 0 };
+    uint8_t fingerOnSurface[APPLE_TRACKPAD_MAX_HARDWARE_CONTACTS] = { 0 };
+    uint8_t fingerHardPalm[APPLE_TRACKPAD_MAX_HARDWARE_CONTACTS] = { 0 };
+    uint8_t fingerPathId[APPLE_TRACKPAD_MAX_HARDWARE_CONTACTS] = { 0 };
+    int16_t fingerX[APPLE_TRACKPAD_MAX_HARDWARE_CONTACTS] = { 0 };
+    int16_t fingerY[APPLE_TRACKPAD_MAX_HARDWARE_CONTACTS] = { 0 };
+    uint16_t fingerPressure[APPLE_TRACKPAD_MAX_HARDWARE_CONTACTS] = { 0 };
+    size_t nextDwtPendingCount = 0U;
     uint8_t pointCount = 0U;
     uint8_t confidentCount = 0U;
     uint8_t palmOnSurfaceCount = 0U;
@@ -905,11 +1006,16 @@ AppleTrackpadPrecisionTranslateLayout(
     uint8_t hardwareCount;
     int useTouchStates;
     int dwtActive;
+    int rawButtonDown;
+    int anyHardPalmOnSurface = 0;
+    int dwtReleasedThisFrame = 0;
     int slotBecamePalm = 0;
     int16_t singleConfidentX = 0;
     int16_t singleConfidentY = 0;
     size_t availableRecords;
     size_t index;
+
+    memset(nextDwtPending, 0, sizeof(nextDwtPending));
 
     if (State == NULL || AppleReport == NULL || PrecisionReport == NULL)
         return AppleTrackpadPrecisionInvalidArgument;
@@ -945,12 +1051,18 @@ AppleTrackpadPrecisionTranslateLayout(
     }
     useTouchStates = IsMtp && State->MtpTouchStatesDetected != 0U;
     dwtActive = AppleTrackpadIsDwtActive(State, NowMs);
+    rawButtonDown = (AppleReport[ButtonsOffset] & 1U) != 0U;
 
     for (index = 0U; index < APPLE_TRACKPAD_PRECISION_MAX_CONTACTS; index++) {
         if (State->Slots[index].Active)
             slotPreviousPalm[index] = State->Slots[index].IsPalm;
     }
 
+    /* Pass A: decode hardware contacts and latch genuine palms (large area,
+     * debounced Apple hand class, or edge-zone contacts during typing).
+     * Small-area center-pad contacts arriving during DWT are NOT permanently
+     * latched here; Pass B applies temporary non-latching DWT suppression so
+     * intentional aiming/pointer motion or DWT expiry promotes them cleanly. */
     for (index = 0U; index < hardwareCount; index++) {
         const uint8_t *finger = AppleReport + FirstFingerOffset +
             index * APPLE_TRACKPAD_FINGER_LENGTH;
@@ -974,7 +1086,7 @@ AppleTrackpadPrecisionTranslateLayout(
         int16_t rawPressure = AppleTrackpadReadSigned16(
             finger + APPLE_TRACKPAD_FINGER_PRESSURE_OFFSET);
         int onSurface;
-        int isPalm = 0;
+        int isHardPalm = 0;
 
         if (useTouchStates &&
             (touchState == APPLE_TRACKPAD_MTP_STATE_NONE ||
@@ -1007,18 +1119,15 @@ AppleTrackpadPrecisionTranslateLayout(
                     State->PalmLatchedBitmap, pathId);
                 int wasClassed = AppleTrackpadTestBit(
                     State->PalmClassedBitmap, pathId);
-                int wasConfident = AppleTrackpadTestBit(
-                    State->ConfidentSeenBitmap, pathId);
                 int classTriggered = classMatch && wasClassed;
-                int typingTriggered = onSurface && dwtActive &&
-                    (!wasConfident || inEdgeZone);
+                int edgeTypingTriggered = onSurface && dwtActive && inEdgeZone;
 
                 if (classMatch)
                     AppleTrackpadSetBit(nextClassed, pathId);
                 if (wasPalm || classTriggered || areaTriggered ||
-                    typingTriggered) {
+                    edgeTypingTriggered) {
                     AppleTrackpadSetBit(nextPalm, pathId);
-                    isPalm = 1;
+                    isHardPalm = 1;
                     if (!wasPalm) {
                         if (classTriggered)
                             State->PalmClassRejections++;
@@ -1027,15 +1136,13 @@ AppleTrackpadPrecisionTranslateLayout(
                         else
                             State->PalmTypingRejections++;
                     }
-                } else if (onSurface) {
-                    AppleTrackpadSetBit(nextConfident, pathId);
                 }
             } else if (onSurface) {
                 if (areaTriggered) {
-                    isPalm = 1;
+                    isHardPalm = 1;
                     State->PalmAreaRejections++;
                 } else if (dwtActive && inEdgeZone) {
-                    isPalm = 1;
+                    isHardPalm = 1;
                     State->PalmTypingRejections++;
                 }
             }
@@ -1044,10 +1151,83 @@ AppleTrackpadPrecisionTranslateLayout(
         if (!onSurface)
             continue;
 
-        points[pointCount].X = rawX;
-        points[pointCount].Y = rawY;
-        points[pointCount].Pressure = rawPressure > 0 ?
-            (uint16_t)rawPressure : 0U;
+        fingerOnSurface[index] = 1U;
+        fingerHardPalm[index] = isHardPalm ? 1U : 0U;
+        fingerPathId[index] = pathId;
+        fingerX[index] = rawX;
+        fingerY[index] = rawY;
+        fingerPressure[index] = rawPressure > 0 ? (uint16_t)rawPressure : 0U;
+        if (isHardPalm)
+            anyHardPalmOnSurface = 1;
+    }
+
+    /* Pass B: assemble active points; for MTP (path-ID mode), apply unified
+     * temporary non-latching DWT suppression to brand-new small center-pad
+     * contacts so they release immediately on intentional pointer motion,
+     * deliberate click, or DWT window expiry. */
+    for (index = 0U; index < hardwareCount; index++) {
+        uint8_t pathId;
+        int isPalm;
+
+        if (!fingerOnSurface[index])
+            continue;
+        pathId = fingerPathId[index];
+        isPalm = fingerHardPalm[index] != 0U;
+
+        if (useTouchStates && State->PalmRejectionEnabled && !isPalm) {
+            int wasConfident = AppleTrackpadTestBit(
+                State->ConfidentSeenBitmap, pathId);
+            const APPLE_TRACKPAD_DWT_CONTACT *pending =
+                AppleTrackpadFindDwtPendingByPathId(State, pathId);
+
+            if (!wasConfident) {
+                if (pending != NULL) {
+                    if (AppleTrackpadShouldReleaseDwtContact(
+                            State, fingerX[index], fingerY[index],
+                            pending->OriginX, pending->OriginY,
+                            fingerPressure[index], dwtActive, rawButtonDown,
+                            anyHardPalmOnSurface)) {
+                        dwtReleasedThisFrame = 1;
+                        AppleTrackpadSetBit(nextConfident, pathId);
+                    } else {
+                        if (State->SurfaceEnabled) {
+                            AppleTrackpadAppendDwtPending(
+                                nextDwtPending, &nextDwtPendingCount, 1U,
+                                pathId, pending->OriginX, pending->OriginY,
+                                fingerX[index], fingerY[index]);
+                        }
+                        continue;
+                    }
+                } else if (dwtActive) {
+                    if (AppleTrackpadShouldReleaseDwtContact(
+                            State, fingerX[index], fingerY[index],
+                            fingerX[index], fingerY[index],
+                            fingerPressure[index], dwtActive, rawButtonDown,
+                            anyHardPalmOnSurface)) {
+                        AppleTrackpadSetBit(nextConfident, pathId);
+                    } else {
+                        State->PalmTypingRejections++;
+                        if (State->SurfaceEnabled) {
+                            AppleTrackpadAppendDwtPending(
+                                nextDwtPending, &nextDwtPendingCount, 1U,
+                                pathId, fingerX[index], fingerY[index],
+                                fingerX[index], fingerY[index]);
+                        }
+                        continue;
+                    }
+                } else {
+                    AppleTrackpadSetBit(nextConfident, pathId);
+                }
+            } else {
+                AppleTrackpadSetBit(nextConfident, pathId);
+            }
+        } else if (useTouchStates && !isPalm) {
+            AppleTrackpadSetBit(nextConfident, pathId);
+        }
+
+        points[pointCount].X = fingerX[index];
+        points[pointCount].Y = fingerY[index];
+        points[pointCount].Pressure = fingerPressure[index];
         points[pointCount].PathId = pathId;
         points[pointCount].HasPathId = useTouchStates ? 1U : 0U;
         points[pointCount].IsPalm = isPalm ? 1U : 0U;
@@ -1063,12 +1243,14 @@ AppleTrackpadPrecisionTranslateLayout(
         memcpy(State->PalmClassedBitmap, nextClassed, sizeof(nextClassed));
         memcpy(State->ConfidentSeenBitmap, nextConfident,
                sizeof(nextConfident));
+        memcpy(State->DwtPending, nextDwtPending, sizeof(nextDwtPending));
     }
 
     if (!State->SurfaceEnabled) {
         pointCount = 0U;
         confidentCount = 0U;
         palmOnSurfaceCount = 0U;
+        memset(State->DwtPending, 0, sizeof(State->DwtPending));
     }
 
     if (useTouchStates) {
@@ -1079,18 +1261,96 @@ AppleTrackpadPrecisionTranslateLayout(
             State, points, pointCount, pointUsed, slotAssigned);
     }
 
-    /* In non-path-ID fallback mode, brand-new contacts arriving during DWT
-     * become palms before free-slot allocation. */
-    if (!useTouchStates && dwtActive && State->PalmRejectionEnabled) {
-        for (index = 0U; index < pointCount; index++) {
-            if (!pointUsed[index] && !points[index].IsPalm) {
-                points[index].IsPalm = 1U;
-                State->PalmTypingRejections++;
-                if (confidentCount > 0U)
-                    confidentCount--;
-                palmOnSurfaceCount++;
+    /* Unified non-latching DWT policy for SPI / non-path-ID mode: match
+     * unmatched small center-pad contacts against previous DwtPending entries
+     * and hold new center contacts temporarily instead of permanently latching
+     * them as palms. */
+    if (!useTouchStates && State->SurfaceEnabled) {
+        if (State->PalmRejectionEnabled) {
+            uint8_t prevPendingMatched[APPLE_TRACKPAD_DWT_MAX_PENDING] = { 0 };
+            uint8_t pointPendingHandled[APPLE_TRACKPAD_MAX_HARDWARE_CONTACTS] = { 0 };
+            const uint64_t maxStepSq =
+                (uint64_t)APPLE_TRACKPAD_DWT_SPI_MAX_STEP_RAW *
+                (uint64_t)APPLE_TRACKPAD_DWT_SPI_MAX_STEP_RAW;
+
+            for (;;) {
+                size_t bestP = APPLE_TRACKPAD_MAX_HARDWARE_CONTACTS;
+                size_t bestD = APPLE_TRACKPAD_DWT_MAX_PENDING;
+                uint64_t bestDistSq = UINT64_MAX;
+                size_t pi;
+                size_t di;
+
+                for (pi = 0U; pi < pointCount; pi++) {
+                    if (pointUsed[pi] || pointPendingHandled[pi] ||
+                        points[pi].IsPalm)
+                        continue;
+                    for (di = 0U; di < APPLE_TRACKPAD_DWT_MAX_PENDING; di++) {
+                        int64_t dx;
+                        int64_t dy;
+                        uint64_t distSq;
+
+                        if (!State->DwtPending[di].Active ||
+                            State->DwtPending[di].HasPathId ||
+                            prevPendingMatched[di])
+                            continue;
+                        dx = (int64_t)points[pi].X -
+                             (int64_t)State->DwtPending[di].LastX;
+                        dy = (int64_t)points[pi].Y -
+                             (int64_t)State->DwtPending[di].LastY;
+                        distSq = (uint64_t)(dx * dx) + (uint64_t)(dy * dy);
+                        if (distSq <= maxStepSq && distSq < bestDistSq) {
+                            bestDistSq = distSq;
+                            bestP = pi;
+                            bestD = di;
+                        }
+                    }
+                }
+                if (bestP >= APPLE_TRACKPAD_MAX_HARDWARE_CONTACTS)
+                    break;
+                prevPendingMatched[bestD] = 1U;
+                pointPendingHandled[bestP] = 1U;
+                if (AppleTrackpadShouldReleaseDwtContact(
+                        State, points[bestP].X, points[bestP].Y,
+                        State->DwtPending[bestD].OriginX,
+                        State->DwtPending[bestD].OriginY,
+                        points[bestP].Pressure, dwtActive, rawButtonDown,
+                        anyHardPalmOnSurface)) {
+                    dwtReleasedThisFrame = 1;
+                } else {
+                    AppleTrackpadAppendDwtPending(
+                        nextDwtPending, &nextDwtPendingCount, 0U, 0U,
+                        State->DwtPending[bestD].OriginX,
+                        State->DwtPending[bestD].OriginY,
+                        points[bestP].X, points[bestP].Y);
+                    pointUsed[bestP] = 1U;
+                    if (confidentCount > 0U)
+                        confidentCount--;
+                }
+            }
+
+            if (dwtActive) {
+                for (index = 0U; index < pointCount; index++) {
+                    if (pointUsed[index] || pointPendingHandled[index] ||
+                        points[index].IsPalm)
+                        continue;
+                    if (AppleTrackpadShouldReleaseDwtContact(
+                            State, points[index].X, points[index].Y,
+                            points[index].X, points[index].Y,
+                            points[index].Pressure, dwtActive, rawButtonDown,
+                            anyHardPalmOnSurface))
+                        continue;
+                    State->PalmTypingRejections++;
+                    AppleTrackpadAppendDwtPending(
+                        nextDwtPending, &nextDwtPendingCount, 0U, 0U,
+                        points[index].X, points[index].Y,
+                        points[index].X, points[index].Y);
+                    pointUsed[index] = 1U;
+                    if (confidentCount > 0U)
+                        confidentCount--;
+                }
             }
         }
+        memcpy(State->DwtPending, nextDwtPending, sizeof(nextDwtPending));
     }
 
     for (index = 0U; index < APPLE_TRACKPAD_PRECISION_MAX_CONTACTS; index++) {
@@ -1189,7 +1449,7 @@ AppleTrackpadPrecisionTranslateLayout(
         (State->HostButtonOverride ?
             State->HostButtonDown != 0U :
             (AppleReport[ButtonsOffset] & 1U) != 0U) ||
-        dwtActive || slotBecamePalm) {
+        dwtActive || slotBecamePalm || dwtReleasedThisFrame) {
         State->TapCandidate = 0U;
     } else if (confidentActiveCount == 1U) {
         if (State->TapPreviousContactCount == 0U) {
@@ -1293,6 +1553,25 @@ AppleTrackpadPrecisionTranslateLayout(
 }
 
 APPLE_TRACKPAD_PRECISION_STATUS
+AppleTrackpadPrecisionTranslateAtTime(
+    APPLE_TRACKPAD_PRECISION_STATE *State,
+    const uint8_t *AppleReport,
+    size_t AppleReportLength,
+    uint16_t ScanTime100us,
+    uint64_t NowMs,
+    uint8_t PrecisionReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH]
+    )
+{
+    return AppleTrackpadPrecisionTranslateLayout(
+        State, AppleReport, AppleReportLength, ScanTime100us, NowMs, 0,
+        PrecisionReport, APPLE_TRACKPAD_SPI_REPORT_ID,
+        APPLE_TRACKPAD_SPI_HEADER_LENGTH,
+        APPLE_TRACKPAD_SPI_FINGER_COUNT_OFFSET,
+        APPLE_TRACKPAD_SPI_BUTTONS_OFFSET,
+        APPLE_TRACKPAD_SPI_FIRST_FINGER_OFFSET);
+}
+
+APPLE_TRACKPAD_PRECISION_STATUS
 AppleTrackpadPrecisionTranslate(
     APPLE_TRACKPAD_PRECISION_STATE *State,
     const uint8_t *AppleReport,
@@ -1301,13 +1580,9 @@ AppleTrackpadPrecisionTranslate(
     uint8_t PrecisionReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH]
     )
 {
-    return AppleTrackpadPrecisionTranslateLayout(
-        State, AppleReport, AppleReportLength, ScanTime100us, 0ULL, 0,
-        PrecisionReport, APPLE_TRACKPAD_SPI_REPORT_ID,
-        APPLE_TRACKPAD_SPI_HEADER_LENGTH,
-        APPLE_TRACKPAD_SPI_FINGER_COUNT_OFFSET,
-        APPLE_TRACKPAD_SPI_BUTTONS_OFFSET,
-        APPLE_TRACKPAD_SPI_FIRST_FINGER_OFFSET);
+    return AppleTrackpadPrecisionTranslateAtTime(
+        State, AppleReport, AppleReportLength, ScanTime100us, 0ULL,
+        PrecisionReport);
 }
 
 APPLE_TRACKPAD_PRECISION_STATUS
@@ -1443,6 +1718,7 @@ AppleTrackpadPrecisionSetFeature(
                    sizeof(State->PalmClassedBitmap));
             memset(State->ConfidentSeenBitmap, 0,
                    sizeof(State->ConfidentSeenBitmap));
+            memset(State->DwtPending, 0, sizeof(State->DwtPending));
             State->PhysicalButtonHeld = 0U;
         }
         State->InputMode = inputMode;

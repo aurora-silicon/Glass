@@ -115,6 +115,25 @@ uint32_t ntasi_smc_battery_poll_interval_ms(
     return NTASI_SMC_BATTERY_POLL_IDLE_MS;
 }
 
+uint32_t ntasi_smc_battery_dark_interval_ms(
+    const struct ntasi_smc_battery_report *report, bool publishable)
+{
+    switch (ntasi_smc_battery_poll_interval_ms(report, publishable)) {
+    case NTASI_SMC_BATTERY_POLL_RETRY_MS:
+    case NTASI_SMC_BATTERY_POLL_LOW_MS:
+        return NTASI_SMC_BATTERY_POLL_IDLE_MS;
+    default:
+        return NTASI_SMC_BATTERY_POLL_DARK_MS;
+    }
+}
+
+uint32_t ntasi_smc_battery_stale_limit_ms(uint32_t interval_ms)
+{
+    if (interval_ms <= NTASI_SMC_BATTERY_POLL_IDLE_MS)
+        return NTASI_SMC_BATTERY_STALE_LIMIT_MS;
+    return interval_ms > UINT32_MAX / 3u ? UINT32_MAX : 3u * interval_ms;
+}
+
 static uint32_t abs_diff_u32(uint32_t a, uint32_t b)
 {
     return a > b ? a - b : b - a;

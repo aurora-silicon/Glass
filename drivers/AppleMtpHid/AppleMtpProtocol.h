@@ -47,6 +47,11 @@
 #define APPLE_MTP_COMMAND_SEND_FIRMWARE        0x95U
 #define APPLE_MTP_COMMAND_ENABLE_INTERFACE     0xb4U
 #define APPLE_MTP_COMMAND_ACK_GPIO             0xa1U
+#define APPLE_MTP_COMMAND_HOST_STATE           0xc1U
+
+/* HOST_STATE: whether the host sleeps (firmware sleep only, as in Linux). */
+#define APPLE_MTP_HOST_STATE_SLEEP             1U
+#define APPLE_MTP_HOST_STATE_AWAKE             2U
 
 typedef enum _APPLE_MTP_STATUS {
     AppleMtpSuccess = 0,
@@ -225,6 +230,15 @@ APPLE_MTP_STATUS
 AppleMtpBuildEnableInterfacePacket(
     uint8_t Sequence,
     uint8_t TargetInterface,
+    uint8_t *Output,
+    size_t OutputCapacity,
+    size_t *OutputLength
+    );
+
+APPLE_MTP_STATUS
+AppleMtpBuildHostStatePacket(
+    uint8_t Sequence,
+    uint8_t State,
     uint8_t *Output,
     size_t OutputCapacity,
     size_t *OutputLength

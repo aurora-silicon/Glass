@@ -5,7 +5,8 @@
  *   on both 25G76 (0xe4/0xe8) and common26/26B123 (0xe8/0xec),
  * - clamping, idempotency, and state guards,
  * - TVB-grow reply power_assert_tally increment on both 25G76 (0xe71) and
- *   common26/26B123 (0xe75).
+ *   common26/26B123 (0xe75),
+ * - the vertex progress limit, in the built graph of every profile.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -13,6 +14,10 @@
 #include <string.h>
 
 #include "agxw_agx3_boot.h"
+#include "agxw_g14_v27_2_boot.h"
+#include "agxw_g15_boot.h"
+#include "agxw_g16x_boot.h"
+#include "agxw_g18_boot.h"
 
 static void fail_check(const char *msg, int line)
 {
@@ -243,6 +248,67 @@ static void test_tvb_grow_tally_profile(uint32_t profile)
     free(priv);
     free(shared);
     free(region_c);
+}
+
+static int graph_allocate(void *ctx, uint32_t object, uint32_t page_count,
+                          struct agxw_g17_buffer *b)
+{
+    (void)ctx;
+    b->cpu = malloc((size_t)page_count * 0x4000u);
+    b->pages = (uint64_t *)malloc((size_t)page_count * sizeof(uint64_t));
+    CHECK(b->cpu != NULL && b->pages != NULL);
+    for (uint32_t i = 0; i < page_count; i++)
+        b->pages[i] = UINT64_C(0x10020000000) + (uint64_t)object * 0x200000u + i * 0x4000u;
+    b->cookie = object + 1u;
+    b->page_count = page_count;
+    return 0;
+}
+
+static int graph_release(void *ctx, struct agxw_g17_buffer *b)
+{
+    (void)ctx;
+    free(b->cpu);
+    free(b->pages);
+    memset(b, 0, sizeof(*b));
+    return 0;
+}
+
+static int graph_sync(void *ctx, const struct agxw_g17_buffer *b)
+{
+    (void)ctx;
+    (void)b;
+    return 0;
+}
+
+/* The limit is the middle word of 40 (fragment), 10 (vertex), 250 (compute).
+ * A wrong offset for one profile would hit a neighbour or an unrelated word. */
+static void test_ta_progress_profile(uint32_t profile, size_t offset)
+{
+    struct agxw_g17_boot *b = (struct agxw_g17_boot *)calloc(1u, sizeof(*b));
+    struct agxw_g17_ops ops = {b, graph_allocate, graph_release, graph_sync};
+    const struct agxw_g17_object_info *info =
+        agxw_g17_profile_object(profile, AGXW_G17_REGION_C);
+    uint8_t *before, *rc;
+
+    CHECK(b != NULL && info != NULL);
+    b->profile = profile;
+    CHECK(agxw_g17_graph_build(&b->graph, &ops, profile, 0u) == AGXW_G17_OK);
+    rc = (uint8_t *)b->graph.buffers[AGXW_G17_REGION_C].cpu;
+    before = (uint8_t *)malloc(info->bytes);
+    CHECK(before != NULL);
+    memcpy(before, rc, info->bytes);
+    CHECK(rd32_le(before, offset - 4u) == 40u);
+    CHECK(rd32_le(before, offset) == 10u);
+    CHECK(rd32_le(before, offset + 4u) == 250u);
+
+    agxw_g17_boot_set_ta_progress(b);
+    CHECK(rd32_le(rc, offset) == 100u);
+    wr32_le(before, offset, 100u);
+    CHECK(memcmp(before, rc, info->bytes) == 0);
+
+    free(before);
+    CHECK(agxw_g17_graph_release(&b->graph, NULL, 0u) == 0);
+    free(b);
 }
 
 /*
@@ -652,6 +718,9 @@ static void test_recovery(uint32_t profile)
     b->powered_off = 1;
     CHECK(!agxw_g17_boot_recoverable(b));
     b->powered_off = 0;
+    b->soc_held = 1;
+    CHECK(!agxw_g17_boot_recoverable(b));
+    b->soc_held = 0;
     b->faulted = 1;
     CHECK(!agxw_g17_boot_recoverable(b));
     CHECK(agxw_g17_boot_recover(b, recovery_halted, &h) == AGXW_G17_BOOT_ERR_STATE);
@@ -671,12 +740,205 @@ static void test_recovery_unsupported(uint32_t profile)
     recovery_free(b, &h);
 }
 
+/*
+ * Unified GPU P-state thermal capping failure modes (G6.2b):
+ *  FM-PSTATE-1: G15C/S/G/G16G applies pstate_cap & max_power_mw, set_effort
+ *               clamps to min(effort, thermal_cap) and never clobbers the cap,
+ *               and (0, 0) restores defaults cleanly.
+ *  FM-PSTATE-2: G14 v27.2 applies globals + power caps, set_effort preserves
+ *               the thermal ceiling, and (0, 0) restores defaults.
+ *  FM-PSTATE-3: G16X applies Region C (+0x88/+0x8c/+0x90/+0x9c) caps and
+ *               restores defaults on (0, 0).
+ *  FM-PSTATE-4: G18G applies Region C (+0x88/+0x8c/+0x90/+0x9c) caps and
+ *               restores defaults on (0, 0).
+ */
+static void test_unified_pstate_cap(void)
+{
+    struct harness h;
+
+    /* FM-PSTATE-1: G15C (T6031) */
+    {
+        struct agxw_g17_boot *b = (struct agxw_g17_boot *)calloc(1u, sizeof(*b));
+        struct agxw_g15_boot_state *s =
+            (struct agxw_g15_boot_state *)calloc(1u, sizeof(*s));
+        uint8_t *globals = (uint8_t *)calloc(1u, 0x2000u);
+        uint8_t *pp = (uint8_t *)calloc(1u, 0x4000u);
+        CHECK(b != NULL && s != NULL && globals != NULL && pp != NULL);
+        memset(&h, 0, sizeof(h));
+
+        b->running = 1u;
+        b->config.is_g15c = 1u;
+        b->config.chip_id = 0x6031u;
+        b->ops.context = &h;
+        b->ops.barrier = mock_barrier;
+        b->g15 = s;
+        s->chip = agxw_g15_chip_lookup(0x6031u);
+        CHECK(s->chip != NULL);
+        s->init[AGXW_G15_ID_GLOBALS].buf.cpu = globals;
+        s->init[AGXW_G15_ID_POWER_PERFORMANCE].buf.cpu = pp;
+        s->pstate_cap = 800u;
+        wr32_le(globals, 0x07cu, 116739u);
+        wr32_le(globals, 0x08cu, 800u);
+        wr32_le(globals, 0x090u, 800u);
+        wr32_le(globals, 0x09cu, 800u);
+        wr32_le(pp, 0x2220u, 800u);
+
+        CHECK(agxw_g17_boot_set_pstate_cap(b, 600u, 45000u) == AGXW_G17_BOOT_OK);
+        CHECK(rd32_le(globals, 0x08cu) == 600u && rd32_le(globals, 0x090u) == 600u &&
+              rd32_le(globals, 0x09cu) == 600u && rd32_le(pp, 0x2220u) == 600u);
+        CHECK(rd32_le(globals, 0x07cu) == 45000u);
+        CHECK(b->current_pstate_cap == 600u && b->current_max_power_mw == 45000u);
+
+        /* set_effort(MAX) MUST NOT clobber thermal pstate cap! */
+        CHECK(agxw_g17_boot_set_effort(b, AGXW_G17_EFFORT_MAX) == AGXW_G17_BOOT_OK);
+        CHECK(rd32_le(globals, 0x08cu) == 600u && rd32_le(pp, 0x2220u) == 600u);
+        /* Lower effort still scales below thermal cap. */
+        CHECK(agxw_g17_boot_set_effort(b, 0u) == AGXW_G17_BOOT_OK);
+        CHECK(rd32_le(globals, 0x08cu) == 100u && rd32_le(pp, 0x2220u) == 100u);
+        /* Raising effort clamps back at thermal cap. */
+        CHECK(agxw_g17_boot_set_effort(b, AGXW_G17_EFFORT_MAX) == AGXW_G17_BOOT_OK);
+        CHECK(rd32_le(globals, 0x08cu) == 600u);
+
+        /* Release thermal cap restores defaults. */
+        CHECK(agxw_g17_boot_set_pstate_cap(b, 0u, 0u) == AGXW_G17_BOOT_OK);
+        CHECK(rd32_le(globals, 0x08cu) == 800u && rd32_le(globals, 0x07cu) == 116739u);
+        CHECK(b->current_pstate_cap == 800u && b->current_max_power_mw == 116739u);
+
+        free(pp);
+        free(globals);
+        free(s);
+        free(b);
+    }
+
+    /* FM-PSTATE-2: G14 v27.2 (M1/M2) */
+    {
+        struct agxw_g17_boot *b = (struct agxw_g17_boot *)calloc(1u, sizeof(*b));
+        struct agxw_g14v27_boot_state *s =
+            (struct agxw_g14v27_boot_state *)calloc(1u, sizeof(*s));
+        uint8_t *globals = (uint8_t *)calloc(1u, 0x1000u);
+        uint8_t *power = (uint8_t *)calloc(1u, 0x1000u);
+        CHECK(b != NULL && s != NULL && globals != NULL && power != NULL);
+        memset(&h, 0, sizeof(h));
+
+        b->running = 1u;
+        b->config.is_g14_v27_2 = 1u;
+        b->ops.context = &h;
+        b->ops.barrier = mock_barrier;
+        b->g14 = s;
+        s->globals.buf.cpu = globals;
+        s->power.buf.cpu = power;
+        s->pstate_ceiling = 600u;
+        wr32_le(globals, 0x0084u, 15000u);
+        wr32_le(globals, 0x0088u, 600u);
+        wr32_le(globals, 0x008cu, 600u);
+        wr32_le(globals, 0x0098u, 600u);
+        wr32_le(power, 0x012cu, 15000u);
+
+        CHECK(agxw_g17_boot_set_pstate_cap(b, 400u, 8000u) == AGXW_G17_BOOT_OK);
+        CHECK(rd32_le(globals, 0x0088u) == 400u && rd32_le(globals, 0x008cu) == 400u &&
+              rd32_le(globals, 0x0098u) == 400u);
+        CHECK(rd32_le(globals, 0x0084u) == 8000u && rd32_le(power, 0x012cu) == 8000u);
+
+        CHECK(agxw_g17_boot_set_effort(b, AGXW_G17_EFFORT_MAX) == AGXW_G17_BOOT_OK);
+        CHECK(rd32_le(globals, 0x0088u) == 400u);
+
+        CHECK(agxw_g17_boot_set_pstate_cap(b, 0u, 0u) == AGXW_G17_BOOT_OK);
+        CHECK(rd32_le(globals, 0x0088u) == 600u && rd32_le(globals, 0x0084u) == 15000u &&
+              rd32_le(power, 0x012cu) == 15000u);
+
+        free(power);
+        free(globals);
+        free(s);
+        free(b);
+    }
+
+    /* FM-PSTATE-3: G16X (M4 Pro/Max) */
+    {
+        struct agxw_g17_boot *b = (struct agxw_g17_boot *)calloc(1u, sizeof(*b));
+        struct agxw_g16x_boot_state *st =
+            (struct agxw_g16x_boot_state *)calloc(1u, sizeof(*st));
+        uint8_t *rc_buf = (uint8_t *)calloc(1u, 0x2000u);
+        CHECK(b != NULL && st != NULL && rc_buf != NULL);
+        memset(&h, 0, sizeof(h));
+
+        b->running = 1u;
+        b->config.is_g16x = 1u;
+        b->ops.context = &h;
+        b->ops.barrier = mock_barrier;
+        b->g16x = st;
+        st->region_c.cpu = rc_buf;
+        st->max_power_mw = 45000u;
+        wr32_le(rc_buf, 0x88u, 45000u);
+        wr32_le(rc_buf, 0x8cu, 1000u);
+        wr32_le(rc_buf, 0x90u, 1000u);
+        wr32_le(rc_buf, 0x9cu, 1000u);
+
+        CHECK(agxw_g17_boot_set_pstate_cap(b, 800u, 30000u) == AGXW_G17_BOOT_OK);
+        CHECK(rd32_le(rc_buf, 0x88u) == 30000u && rd32_le(rc_buf, 0x8cu) == 800u &&
+              rd32_le(rc_buf, 0x90u) == 800u && rd32_le(rc_buf, 0x9cu) == 800u);
+
+        CHECK(agxw_g17_boot_set_pstate_cap(b, 0u, 0u) == AGXW_G17_BOOT_OK);
+        CHECK(rd32_le(rc_buf, 0x88u) == 45000u && rd32_le(rc_buf, 0x8cu) == 1000u &&
+              rd32_le(rc_buf, 0x9cu) == 1000u);
+
+        free(rc_buf);
+        free(st);
+        free(b);
+    }
+
+    /* FM-PSTATE-4: G18G (M6) */
+    {
+        struct agxw_g17_boot *b = (struct agxw_g17_boot *)calloc(1u, sizeof(*b));
+        struct agxw_g18_boot_state *s =
+            (struct agxw_g18_boot_state *)calloc(1u, sizeof(*s));
+        uint8_t *rc_buf = (uint8_t *)calloc(1u, 0x2000u);
+        CHECK(b != NULL && s != NULL && rc_buf != NULL);
+        memset(&h, 0, sizeof(h));
+
+        b->running = 1u;
+        b->config.is_g18g = 1u;
+        b->ops.context = &h;
+        b->ops.barrier = mock_barrier;
+        b->g18 = s;
+        s->objects[AGXW_G18_OBJ_REGION_C].cpu = rc_buf;
+        wr32_le(rc_buf, 0x88u, 0x8f16u);
+        wr32_le(rc_buf, 0x8cu, 1300u);
+        wr32_le(rc_buf, 0x90u, 1300u);
+        wr32_le(rc_buf, 0x9cu, 1300u);
+
+        CHECK(agxw_g17_boot_set_pstate_cap(b, 1000u, 22000u) == AGXW_G17_BOOT_OK);
+        CHECK(rd32_le(rc_buf, 0x88u) == 22000u && rd32_le(rc_buf, 0x8cu) == 1000u &&
+              rd32_le(rc_buf, 0x90u) == 1000u && rd32_le(rc_buf, 0x9cu) == 1000u);
+
+        CHECK(agxw_g17_boot_set_pstate_cap(b, 0u, 0u) == AGXW_G17_BOOT_OK);
+        CHECK(rd32_le(rc_buf, 0x88u) == 0x8f16u && rd32_le(rc_buf, 0x8cu) == 1300u &&
+              rd32_le(rc_buf, 0x9cu) == 1300u);
+
+        free(rc_buf);
+        free(s);
+        free(b);
+    }
+}
+
 int main(void)
 {
     test_effort_profile(AGXW_G17_PROFILE_25G76);
     test_effort_profile(AGXW_G17_PROFILE_26B123);
     test_tvb_grow_tally_profile(AGXW_G17_PROFILE_25G76);
     test_tvb_grow_tally_profile(AGXW_G17_PROFILE_26B123);
+    test_ta_progress_profile(AGXW_G17_PROFILE_25G76, 0x99cu);
+    test_ta_progress_profile(AGXW_G17_PROFILE_26B123, 0x9a0u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_J700_26B123, 0x9a0u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_J704_26B123, 0x9a0u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_J714_26B123, 0x9a4u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_J716C_26B123, 0x9a4u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_J775D_26B123, 0x9a4u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_26C62, 0x9a0u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_J700_26C62, 0x9a0u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_J704_26C62, 0x9a0u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_J714_26C62, 0x9a4u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_J716C_26C62, 0x9a4u);
+    test_ta_progress_profile(AGXW_G17_PROFILE_J775D_26C62, 0x9a4u);
     test_g15c_power_lost();
     test_recovery(AGXW_G17_PROFILE_26B123);
     test_recovery(AGXW_G17_PROFILE_26C62);
@@ -685,7 +947,8 @@ int main(void)
     test_recovery_log(AGXW_G17_PROFILE_26B123);
     test_recovery_log(AGXW_G17_PROFILE_26C62);
     test_recovery_unsupported(AGXW_G17_PROFILE_25G76);
+    test_unified_pstate_cap();
     puts("agxw-agx3-boot-regionc: PASS (25G76 + 26B123 effort order, power_assert_tally, G15C power_lost, "
-         "GPU recovery)");
+         "GPU recovery, unified pstate cap)");
     return 0;
 }

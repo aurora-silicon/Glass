@@ -120,6 +120,72 @@ static inline void agxw_direct_wb_marks_apply_staged_entry(
     }
 }
 
+/*
+ * Collect up to `out_cap` valid 16 KiB physical page bases from `ptes[]` whose
+ * indices are marked in `marks`, resuming at `*cursor` (0..2048). Skips
+ * revoked/invalid PTEs (`(pte & valid_mask) == 0`) and zero or out-of-range
+ * physical addresses (`pa == 0 || pa > max_pa`). Advances `*cursor` past the
+ * last examined entry (or to AGXW_DIRECT_WB_MARK_ENTRIES when done).
+ */
+static inline uint32_t agxw_direct_wb_collect_valid_pas(
+    const struct agxw_direct_wb_marks *marks,
+    const volatile uint64_t *ptes,
+    uint64_t valid_mask,
+    uint64_t pa_mask,
+    uint64_t max_pa,
+    uint32_t *cursor,
+    uint64_t *out_pas,
+    uint32_t out_cap)
+{
+    uint32_t written = 0u;
+    uint32_t pos;
+    uint32_t word_idx;
+
+    if (cursor == NULL)
+        return 0u;
+    if (marks == NULL || ptes == NULL || out_pas == NULL || out_cap == 0u ||
+        marks->count == 0u || *cursor >= AGXW_DIRECT_WB_MARK_ENTRIES) {
+        if (marks == NULL || marks->count == 0u)
+            *cursor = AGXW_DIRECT_WB_MARK_ENTRIES;
+        return 0u;
+    }
+
+    pos = *cursor;
+    for (word_idx = pos >> 6; word_idx < AGXW_DIRECT_WB_MARK_WORDS; word_idx++) {
+        uint32_t bit_start = (word_idx == (pos >> 6)) ? (pos & 63u) : 0u;
+        uint64_t mask = marks->words[word_idx] & (~UINT64_C(0) << bit_start);
+        uint32_t bit_idx;
+
+        if (mask == 0u)
+            continue;
+        for (bit_idx = bit_start; bit_idx < 64u && mask != 0u; bit_idx++) {
+            const uint64_t bit = UINT64_C(1) << bit_idx;
+            uint32_t entry_idx;
+            uint64_t pte;
+            uint64_t pa;
+
+            if ((mask & bit) == 0u)
+                continue;
+            mask &= ~bit;
+            entry_idx = (word_idx << 6) | bit_idx;
+            pte = ptes[entry_idx];
+            if ((pte & valid_mask) == 0u)
+                continue;
+            pa = pte & pa_mask;
+            if (pa == 0u || pa > max_pa)
+                continue;
+            out_pas[written++] = pa;
+            if (written >= out_cap) {
+                *cursor = entry_idx + 1u;
+                return written;
+            }
+        }
+    }
+
+    *cursor = AGXW_DIRECT_WB_MARK_ENTRIES;
+    return written;
+}
+
 struct agxw_direct_range_cache_slot {
     uint64_t StartVa;
     uint64_t EndVa;

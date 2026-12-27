@@ -5,6 +5,20 @@
 #define APPLE_SDHOST_FILTER_TAG 'fHdS'
 #define APPLE_SDHOST_FILTER_MAX_RESOURCES 64u
 
+/* GUID_D3COLD_SUPPORT_INTERFACE ({b38290e5-3cd0-4f9d-9937-f5fe2b44d47a}).
+ * sdport.sys queries this interface at start to decide whether to call
+ * PoFxStartDevicePowerManagement on removable slots. Failing the query for
+ * GL9755 lets SdPortRegisterPoFx run (initializing PendingRequestsList so
+ * card-present I/O never bugchecks 0xD1, Glass#273) while keeping sdport out
+ * of runtime D3 so RuntimeD3Requested never stays stale across S4->S0 resume
+ * (0x9F, Glass#189). */
+static const GUID AppleSdHostGuidD3ColdSupportInterface = {
+    0xb38290e5u,
+    0x3cd0u,
+    0x4f9du,
+    { 0x99u, 0x37u, 0xf5u, 0xfeu, 0x2bu, 0x44u, 0xd4u, 0x7au }
+};
+
 typedef struct _APPLE_SDHOST_FILTER_EXTENSION {
     PDEVICE_OBJECT LowerDevice;
     IO_REMOVE_LOCK RemoveLock;
@@ -105,6 +119,18 @@ AppleSdHostFilterDispatchPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         status = AppleSdHostFilterForwardStart(extension, Irp);
         if (rawGroup != NULL)
             *rawGroup = 0u;
+        Irp->IoStatus.Status = status;
+        IoReleaseRemoveLock(&extension->RemoveLock, Irp);
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return status;
+    }
+
+    if (stack->MinorFunction == IRP_MN_QUERY_INTERFACE &&
+        stack->Parameters.QueryInterface.InterfaceType != NULL &&
+        RtlEqualMemory(stack->Parameters.QueryInterface.InterfaceType,
+                       &AppleSdHostGuidD3ColdSupportInterface,
+                       sizeof(GUID))) {
+        status = STATUS_NOT_SUPPORTED;
         Irp->IoStatus.Status = status;
         IoReleaseRemoveLock(&extension->RemoveLock, Irp);
         IoCompleteRequest(Irp, IO_NO_INCREMENT);

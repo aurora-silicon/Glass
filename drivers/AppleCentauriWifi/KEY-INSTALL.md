@@ -6,6 +6,11 @@ Review changed three things: the key command's DMA slot is scrubbed, the
 privacy-probe result survives associations, and an unanswered probe no longer
 faults the session.
 
+This page describes the default mode, where Windows runs the handshake. With
+`WifiFirmwareHandshake` = 1 ([README](README.md#wpa3-the-firmware-runs-the-handshake))
+the firmware creates, installs and renews the keys itself and a key message from
+Windows is refused.
+
 Command numbers and message layouts follow the Centauri ACI protocol table
 (anchor-verified: `0x20000 -> AciConnect`, proven on J813 hardware).
 
@@ -85,9 +90,14 @@ Where to look when a join fails:
 - Delete-key remains a counted no-op: the delete command number is not
   recovered, and a stale key that stops matching is harmless while a key deleted
   by guessing an opcode is not.
-- No identifier contains `Passphrase`, `Pmk` or `StageKey` — verified by running
-  the rig's own source checks: **F1 and E9 both pass**, with E9 now resolving
-  `CEN_CMD_*` defines so a named opcode cannot slip past it.
+- In this mode no control takes a password or key: the rig's source checks F1
+  (the two credential controls are invalid device requests) and E9 (no command
+  outside the list, `CEN_CMD_*` defines resolved) both pass.
+- With `WifiFirmwareHandshake` = 1 the password or the 256-bit key exists in the
+  helper's answer (kernel buffer wiped when the control returns, the driver's
+  copy when the join is over), in the connect request on the stack (wiped after
+  the command is sent) and in the command's DMA slot (scrubbed like a key
+  command's; after a timeout, when the device has stopped).
 
 ## What was not done here
 

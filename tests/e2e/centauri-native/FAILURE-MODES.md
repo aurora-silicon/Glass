@@ -129,7 +129,8 @@ passes), Authorized (keys installed and port opened), Disconnecting.
 
 ## F. Removing the passphrase interfaces
 
-- F1. Any IOCTL, structure or slot that still accepts a passphrase or PMK.
+- F1. Any IOCTL that accepts a passphrase or PMK in the default mode (section K
+  has the other mode).
 - F2. An old caller of a removed IOCTL crashes the driver instead of getting
   a clean "invalid request".
 - F3. Status and scan IOCTLs stop working for diagnostics.
@@ -175,3 +176,70 @@ passes), Authorized (keys installed and port opened), Disconnecting.
   answered from the cache; an idle link scans normally.
 - J4. One malformed RX completion stops CR207 for good. It is skipped and a
   known buffer reposted, as Linux does (WifiRxBadSkip, default 1).
+
+## K. Firmware-run handshake (WifiFirmwareHandshake = 1) and the password hand-over
+
+Written before the code, 2026-12-26. With the value 1 the firmware runs SAE or
+the 4-way handshake itself, as it does on Linux: the driver gives it the
+network's password for that one join, and tells Windows that the port is
+already authorized. The password comes from a user-mode helper that Windows
+runs as LocalSystem. The value 0 (default) keeps everything above unchanged.
+C1, F1 and the "no credential input" part of H2 describe the value 0; the
+entries here are their counterparts for the value 1.
+
+- K1. The default changes. With the value 0 the rule command 0x33 is not
+  sent, a credential control is accepted, a password is asked for, or Windows
+  is shown an altered beacon. Show: 0xa15/0xa16 are invalid device requests,
+  no request is made, the beacon reaches Windows byte for byte.
+- K2. The mode is applied by halves. 0x33 is sent although the firmware has to
+  see EAPOL, or 802.1X is still advertised and joined although Windows can no
+  longer run that handshake.
+- K3. The request for one key management has the wrong bytes: authentication,
+  key management, cipher, key length, key, TLV order, RSN body. Show:
+  byte-exact requests for SAE, PSK and PSK-SHA256.
+- K4. The wrong key management is chosen: PSK where the network offers SAE,
+  SAE towards a network that cannot protect management frames, or one that
+  the saved key cannot serve (a 64-digit key has no password for SAE).
+- K5. The port opens before the firmware finished. The association event
+  arrives before the handshake; only connect-complete with status 0 may open
+  the port. Show: no authorize, no TR25 and no success from the event alone.
+- K6. Windows is told something else than what happened: PortAuthorized does
+  not match the port, or the RSN element in the association request is not one
+  that belongs to the network Windows was shown.
+- K7. A network is presented wrongly. A WPA3-only network stays unusable for
+  Windows, a WPA2 or WPA2/WPA3 network is altered although Windows can use it
+  as it is, elements behind the RSN element are damaged, or the driver itself
+  forgets what the network really offers.
+- K8. A weaker copy of a network is joined: a WPA2 access point with the name
+  of a WPA3-only network the driver has seen gets a handshake to attack
+  offline. Also after many other access points were heard before or since,
+  and when the copy uses the address of the real one.
+- K9. A wrong password. Must be a clean failure: no fault, no recovery, no
+  open port, and the next connect works.
+- K10. No helper, or one that never answers. The connect must fail within a
+  bounded time, without a join command, and without holding the device lock
+  meanwhile.
+- K11. An answer that does not belong to the open question: wrong or old
+  request id, sent twice, sent without a question, wrong size or version,
+  lengths out of range, no secret in it. Refused; the open question stays open.
+- K12. The password or key outlives its use: in the device context, the DMA
+  command slot, the stack, pool, a record, an indication or the caller's
+  buffer; after success, failure, abort and a refused answer alike.
+- K13. Windows aborts, turns the radio off or stops the device while the
+  driver waits for the helper. Ends at once, cancelled, no join command.
+- K14. The helper's waiting request outlives the device or keeps it awake. It
+  sits in a queue that is not power managed, a new one is refused once the
+  device stops, and removal completes the ones still waiting.
+- K15. A key message from Windows replaces a key the firmware negotiated.
+  Refused, no 0x30000.
+- K16. Firmware memory is captured for a crash report after a password went to
+  the firmware. The suppression flag is set before the command is written.
+- K17. The helper reads the wrong thing from a saved profile: another
+  network's profile, a hexadecimal name, escaped characters, a protected key,
+  a 64-digit key taken as a password, an enterprise or open profile, or
+  damaged XML. Show: the parser on each of them.
+- K18. The helper cannot get at the profile (first join of a new network, a
+  per-user profile, access rights) or keeps the device open while it is being
+  removed.
+- K19. Windows does not accept a port the driver authorized for a WPA2
+  network and disconnects, or waits for a handshake that never comes.

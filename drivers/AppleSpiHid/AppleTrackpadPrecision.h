@@ -26,6 +26,19 @@
 #define APPLE_TRACKPAD_PALM_TOUCH_MAJOR_DEFAULT 1000U
 #define APPLE_TRACKPAD_PALM_TYPING_DELAY_MS_DEFAULT 300U
 #define APPLE_TRACKPAD_PALM_EDGE_ZONE_PERCENT_DEFAULT 10U
+#define APPLE_TRACKPAD_PALM_DWT_RELEASE_DISTANCE_DEFAULT 150U
+#define APPLE_TRACKPAD_PALM_DWT_RELEASE_PRESSURE_DEFAULT 120U
+#define APPLE_TRACKPAD_DWT_MAX_PENDING 16U
+
+typedef struct _APPLE_TRACKPAD_DWT_CONTACT {
+    uint8_t Active;
+    uint8_t HasPathId;
+    uint8_t PathId;
+    int16_t OriginX;
+    int16_t OriginY;
+    int16_t LastX;
+    int16_t LastY;
+} APPLE_TRACKPAD_DWT_CONTACT;
 
 typedef struct _APPLE_TRACKPAD_PRECISION_SLOT {
     int Active;
@@ -65,10 +78,12 @@ typedef struct _APPLE_TRACKPAD_PRECISION_STATE {
     uint16_t PalmLargeToolMajor;
     uint16_t PalmTouchMajor;
     uint16_t PalmTypingDelayMs;
+    uint16_t PalmDwtReleaseDistanceRaw;
     uint8_t PalmEdgeZonePercent;
     uint8_t PalmLatchedBitmap[APPLE_TRACKPAD_PALM_BITMAP_BYTES];
     uint8_t PalmClassedBitmap[APPLE_TRACKPAD_PALM_BITMAP_BYTES];
     uint8_t ConfidentSeenBitmap[APPLE_TRACKPAD_PALM_BITMAP_BYTES];
+    APPLE_TRACKPAD_DWT_CONTACT DwtPending[APPLE_TRACKPAD_DWT_MAX_PENDING];
     uint64_t LastKeyActivityMs;
     uint32_t PalmClassRejections;
     uint32_t PalmAreaRejections;
@@ -152,6 +167,12 @@ AppleTrackpadPrecisionConfigurePalm(
     );
 
 void
+AppleTrackpadPrecisionConfigureDwtRelease(
+    APPLE_TRACKPAD_PRECISION_STATE *State,
+    uint16_t ReleaseDistanceRaw
+    );
+
+void
 AppleTrackpadPrecisionConfigureHaptics(
     APPLE_TRACKPAD_PRECISION_STATE *State,
     int Enabled,
@@ -199,6 +220,16 @@ AppleTrackpadPrecisionTranslate(
     const uint8_t *AppleReport,
     size_t AppleReportLength,
     uint16_t ScanTime100us,
+    uint8_t PrecisionReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH]
+    );
+
+APPLE_TRACKPAD_PRECISION_STATUS
+AppleTrackpadPrecisionTranslateAtTime(
+    APPLE_TRACKPAD_PRECISION_STATE *State,
+    const uint8_t *AppleReport,
+    size_t AppleReportLength,
+    uint16_t ScanTime100us,
+    uint64_t NowMs,
     uint8_t PrecisionReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH]
     );
 

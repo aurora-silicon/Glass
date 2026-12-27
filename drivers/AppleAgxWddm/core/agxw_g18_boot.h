@@ -126,6 +126,8 @@ void agxw_g18_boot_fault(struct agxw_g17_boot *b, int status, uint64_t detail);
 int agxw_g18_boot_stop_retained(struct agxw_g17_boot *b);
 int agxw_g18_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_result *out);
 int agxw_g18_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort);
+int agxw_g18_boot_set_pstate_cap(struct agxw_g17_boot *b, uint32_t cap_x100,
+                                 uint32_t power_cap_mw);
 int agxw_g18_boot_read_perf(const struct agxw_g17_boot *b, struct agxw_g17_perf_snapshot *out);
 void agxw_g18_boot_read_stopped(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out);
 void agxw_g18_boot_read_live(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out);

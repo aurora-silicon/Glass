@@ -927,7 +927,7 @@ NTSTATUS AppleMcaDmaConfigureHardware(PNTASI_MCA_ADAPTER Adapter,
     }
     AppleMcaWrite32(sw, adapter_offset, adapter_value);
 
-    if (ntasi_mca_capture_build_admac_plan(Cap->Desc, NTASI_ADMAC_T6020_AUDIO_IRQ_IDX,
+    if (ntasi_mca_capture_build_admac_plan(Cap->Desc, Adapter->AdmacIrqIndex,
                                            Cap->Carveout, plan, RTL_NUMBER_OF(plan),
                                            &count) != NTASI_MCA_CAPTURE_OK) {
         return STATUS_INVALID_PARAMETER;
@@ -936,9 +936,38 @@ NTSTATUS AppleMcaDmaConfigureHardware(PNTASI_MCA_ADAPTER Adapter,
         AppleMcaWrite32(admac, plan[i].offset, plan[i].value);
     }
 
-    /* Mask every cluster interrupt as well: no AIC line is connected. */
+    /* Mask every cluster interrupt as well: ADMAC delivers DMA completion. */
     AppleMcaWrite32(clusters, cl_off + NTASI_MCA_REG_INTMASK, 0xFFFFFFFFu);
     return STATUS_SUCCESS;
+}
+
+VOID AppleMcaDmaSetChannelIrq(PNTASI_MCA_ADAPTER Adapter, ULONG Channel, BOOLEAN Enable)
+{
+    PVOID admac;
+    ULONG irqIdx;
+
+    if (Adapter == NULL || Channel >= NTASI_ADMAC_T6020_CHANNELS) {
+        return;
+    }
+    admac = Adapter->Mapped[NTASI_MCA_RES_ADMAC];
+    if (admac == NULL) {
+        return;
+    }
+    irqIdx = Adapter->AdmacIrqIndex;
+    if (Enable) {
+        if (!Adapter->AdmacIrqConnected ||
+            InterlockedCompareExchange(&Adapter->AdmacIrqEnabled, 0, 0) == 0) {
+            return;
+        }
+        AppleMcaWrite32(admac, ntasi_admac_reg_chan_intstatus(Channel, irqIdx),
+                        NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
+        AppleMcaWrite32(admac, ntasi_admac_reg_chan_intmask(Channel, irqIdx),
+                        NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
+    } else {
+        AppleMcaWrite32(admac, ntasi_admac_reg_chan_intmask(Channel, irqIdx), 0u);
+        AppleMcaWrite32(admac, ntasi_admac_reg_chan_intstatus(Channel, irqIdx),
+                        NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
+    }
 }
 
 NTSTATUS AppleMcaDmaStartCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE Cap)
@@ -1026,6 +1055,8 @@ NTSTATUS AppleMcaDmaStartCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE 
     AppleMcaModify32(clusters, cl_off + enable.offset, enable.mask, enable.value);
 
     Cap->Running = TRUE;
+    KeMemoryBarrier();
+    AppleMcaDmaSetChannelIrq(Adapter, ch, TRUE);
     return STATUS_SUCCESS;
 }
 
@@ -1048,6 +1079,7 @@ VOID AppleMcaDmaStopCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE Cap)
                          disable.mask, disable.value);
     }
     if (admac != NULL) {
+        AppleMcaDmaSetChannelIrq(Adapter, ch, FALSE);
         AppleMcaWrite32(admac, ntasi_admac_reg_stop_for(ch),
                         ntasi_admac_start_stop_bit(ch));
         AppleMcaWrite32(admac, ntasi_admac_reg_chan_ctl(ch),
@@ -1345,9 +1377,9 @@ NTSTATUS AppleMcaDmaConfigureRender(PNTASI_MCA_ADAPTER Adapter,
         AppleMcaWrite32(admac, ntasi_admac_reg_bus_width(ch), bus_width);
         AppleMcaWrite32(admac, ntasi_admac_reg_chan_fifoctl(ch), fifoctl);
         AppleMcaWrite32(admac, ntasi_admac_reg_chan_sram_carveout(ch), Ren->Carveout);
-        AppleMcaWrite32(admac, ntasi_admac_reg_chan_intstatus(ch, NTASI_ADMAC_T6020_AUDIO_IRQ_IDX),
+        AppleMcaWrite32(admac, ntasi_admac_reg_chan_intstatus(ch, Adapter->AdmacIrqIndex),
                         NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
-        AppleMcaWrite32(admac, ntasi_admac_reg_chan_intmask(ch, NTASI_ADMAC_T6020_AUDIO_IRQ_IDX), 0);
+        AppleMcaWrite32(admac, ntasi_admac_reg_chan_intmask(ch, Adapter->AdmacIrqIndex), 0);
         return STATUS_SUCCESS;
     }
 
@@ -1383,7 +1415,7 @@ NTSTATUS AppleMcaDmaConfigureRender(PNTASI_MCA_ADAPTER Adapter,
     AppleMcaWrite32(sw, adapter_offset, adapter_value);
 
     if (ntasi_mca_render_build_admac_plan(Auth, Ren->Desc,
-                                          NTASI_ADMAC_T6020_AUDIO_IRQ_IDX,
+                                          Adapter->AdmacIrqIndex,
                                           Ren->Carveout, plan,
                                           RTL_NUMBER_OF(plan), &count) !=
         NTASI_MCA_RENDER_OK) {
@@ -1468,7 +1500,11 @@ NTSTATUS AppleMcaDmaStartRender(PNTASI_MCA_ADAPTER Adapter,
     AppleMcaWrite32(admac, ntasi_admac_reg_chan_ctl(ch), 0);
 
     ntasi_mca_ring_set_started(&Ren->Ring, true);
-    for (;;) {
+    /* Prime NTASI_MCA_RENDER_MAX_INFLIGHT (2) descriptors rather than filling
+     * all 4 HW slots: cuts DMA pipeline latency in half (5 ms queueing delay
+     * on headphones, 10 ms on speakers) while keeping a full period of refill
+     * headroom. */
+    while (primed < NTASI_MCA_RENDER_MAX_INFLIGHT) {
         ULONG ring_value = AppleMcaRead32(admac, ntasi_admac_reg_desc_ring(ch));
         uint64_t addr = 0;
         uint32_t words[4];
@@ -1553,6 +1589,8 @@ NTSTATUS AppleMcaDmaStartRender(PNTASI_MCA_ADAPTER Adapter,
     if (!is_headphone) {
         Adapter->Telemetry.RenderRunning = TRUE;
     }
+    KeMemoryBarrier();
+    AppleMcaDmaSetChannelIrq(Adapter, ch, TRUE);
     return STATUS_SUCCESS;
 }
 
@@ -1734,6 +1772,7 @@ VOID AppleMcaDmaStopRenderStream(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_RENDER R
         }
     }
     if (admac != NULL) {
+        AppleMcaDmaSetChannelIrq(Adapter, ch, FALSE);
         AppleMcaWrite32(admac, ntasi_admac_reg_stop_for(ch),
                         ntasi_admac_start_stop_bit(ch));
         AppleMcaWrite32(admac, ntasi_admac_reg_chan_ctl(ch),

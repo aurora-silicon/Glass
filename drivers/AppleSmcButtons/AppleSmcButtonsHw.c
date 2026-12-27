@@ -372,8 +372,30 @@ AppleSmcButtonsPublishTelemetry(
     RtlInitUnicodeString(&name, L"NotificationCount");
     (VOID)WdfRegistryAssignULong(key, &name, Context->NotificationCountSeen);
 
+    RtlInitUnicodeString(&name, L"SleepGate");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->Gate != NULL ? 1u : 0u);
+    RtlInitUnicodeString(&name, L"WakePresses");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->WakePresses);
+
     WdfRegistryClose(key);
     Context->TelemetryDirty = FALSE;
+}
+
+/* The button ended a SoC sleep: the display comes on now, and that press does nothing more. */
+static VOID
+AppleSmcButtonsCheckWake(
+    PAPPLE_SMC_BUTTONS_CONTEXT Context
+    )
+{
+    if ((AppleSocSleepGateWake(Context->Gate, &Context->WakeSeen) &
+         APPLE_SOC_SLEEP_WAKE_BUTTON) == 0)
+        return;
+    ntasi_smcbtn_wake_arm(&Context->Wake);
+    Context->PressActive = FALSE;
+    Context->LongFired = FALSE;
+    Context->WakePresses++;
+    Context->TelemetryDirty = TRUE;
+    PoSetSystemState(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED | ES_USER_PRESENT);
 }
 
 static VOID
@@ -383,7 +405,11 @@ AppleSmcButtonsPollOnce(
 {
     NTSTATUS status;
     BOOLEAN down = FALSE;
+    BOOLEAN lidRead = TRUE;
     UINT32 prevPresses = Context->PressCount;
+
+    Context->Settled = FALSE;
+    AppleSmcButtonsCheckWake(Context);
 
     if (!Context->Link.Open) {
         status = AppleSmcButtonsLinkOpen(&Context->Link);
@@ -413,6 +439,7 @@ AppleSmcButtonsPollOnce(
     Context->NotificationCountSeen = Context->Link.NotificationCount;
     Context->LastNotificationSeen = Context->Link.LastNotification;
 
+    down = ntasi_smcbtn_wake_filter(&Context->Wake, down != FALSE) ? TRUE : FALSE;
     AppleSmcButtonsProcessButton(Context, down);
     if (Context->PressCount != prevPresses)
         Context->TelemetryDirty = TRUE;
@@ -423,7 +450,9 @@ AppleSmcButtonsPollOnce(
         InterlockedCompareExchange(&Context->DisplayOff, 0, 0) != 0 ||
         (Context->LidPollTick % 8u) == 0u) {
         BOOLEAN closed = FALSE;
-        if (NT_SUCCESS(AppleSmcButtonsLinkReadLidClosed(&Context->Link, &closed))) {
+
+        lidRead = NT_SUCCESS(AppleSmcButtonsLinkReadLidClosed(&Context->Link, &closed));
+        if (lidRead) {
             Context->LidPollCount++;
             AppleSmcButtonsLidReport(Context, closed);
             if (!Context->LidStateKnown) {
@@ -460,6 +489,8 @@ AppleSmcButtonsPollOnce(
         }
     }
     Context->LidPollTick++;
+    Context->Settled = lidRead && !Context->PressActive && !Context->Wake.swallow &&
+                       !Context->ReleasePending && !Context->KeysAsserted;
 
     AppleSmcButtonsPublishTelemetry(Context);
 }
@@ -475,16 +506,19 @@ AppleSmcButtonsPollRoutine(
     LARGE_INTEGER interval;
 
     for (;;) {
-        ULONG periodMs =
-            (InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0)
-                ? APPLE_SMC_BUTTONS_POLL_DISPLAY_OFF_MS
-                : APPLE_SMC_BUTTONS_POLL_INTERVAL_MS;
+        BOOLEAN off = InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0;
+        /* PollWake is set by every look the sleep driver asks for, by the one
+         * after its epoch too, so an epoch that ends right here is not missed. */
+        BOOLEAN looks = off && context->Settled && AppleSocSleepGateLooks(context->Gate) != 0;
+        ULONG periodMs = off ? APPLE_SMC_BUTTONS_POLL_DISPLAY_OFF_MS
+                             : APPLE_SMC_BUTTONS_POLL_INTERVAL_MS;
         NTSTATUS wait;
 
         /* Negative == relative, in 100 ns units. */
         interval.QuadPart = -((LONGLONG)periodMs * 10000LL);
         wait = KeWaitForMultipleObjects(2, waitObjects, WaitAny, Executive,
-                                        KernelMode, FALSE, &interval, NULL);
+                                        KernelMode, FALSE,
+                                        looks ? NULL : &interval, NULL);
         if (wait == STATUS_WAIT_0)
             break; /* stop event signalled */
         AppleSmcButtonsPollOnce(context);
@@ -510,6 +544,7 @@ AppleSmcButtonsStartPolling(
         return STATUS_SUCCESS;
 
     KeClearEvent(&Context->PollStop);
+    Context->Settled = FALSE;
     Context->PressActive = FALSE;
     Context->LongFired = FALSE;
 

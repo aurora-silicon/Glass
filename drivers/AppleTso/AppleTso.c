@@ -110,6 +110,26 @@ static uint32_t         g_ManagePrismBarriers = 1u;
 static uint32_t         g_PrismBarriersOverride = APPLE_TSO_PRISM_BARRIERS_OVERRIDE_DEFAULT;
 static uint32_t         g_InitialAutoWatch = 1u;
 
+/*
+ * Disable-grace hysteresis eliminates global all-core KeIpiGenericCall storms
+ * when launchers, build systems, or games rapidly spawn and exit short-lived
+ * x86/x64 processes. Enable (0 -> 1) is ALWAYS immediate and synchronous so
+ * barrier-free Prism JIT code never executes without ACTLR_EL1[EN_TSO]=1.
+ */
+#define APPLE_TSO_DISABLE_GRACE_MS_DEFAULT 5000u
+#define APPLE_TSO_DISABLE_GRACE_MS_MAX     60000u
+
+static uint32_t         g_DisableGraceMs = APPLE_TSO_DISABLE_GRACE_MS_DEFAULT;
+static BOOLEAN          g_HwTsoEnabled = FALSE;
+static BOOLEAN          g_DisablePending = FALSE;
+static ULONGLONG        g_DisableDeadline100ns = 0;
+static KTIMER           g_DisableTimer;
+static KDPC             g_DisableDpc;
+static PIO_WORKITEM     g_DisableWorkItem = NULL;
+static EX_RUNDOWN_REF   g_WorkRundown;
+static volatile LONG    g_DisableWorkQueued = 0;
+static volatile LONG    g_SystemSuspending = 0;
+
 /* Atomically broadcast ACTLR_EL1[EN_TSO] across all active CPUs at IPI_LEVEL. */
 static ULONG_PTR
 AppleTsoIpiSetAll(_In_ ULONG_PTR Context)
@@ -128,14 +148,99 @@ AppleTsoIpiSetAll(_In_ ULONG_PTR Context)
     return 0;
 }
 
+static VOID
+AppleTsoDisableWorkRoutine(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_opt_ PVOID Context)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(Context);
+
+    ExAcquireFastMutex(&g_StateLock);
+    InterlockedExchange(&g_DisableWorkQueued, 0);
+    if (g_DisablePending && g_State.EffectiveTso == 0 && g_HwTsoEnabled) {
+        ULONGLONG now = KeQueryInterruptTime();
+        if (now >= g_DisableDeadline100ns) {
+            g_DisablePending = FALSE;
+            g_DisableDeadline100ns = 0;
+            KeIpiGenericCall(AppleTsoIpiSetAll, (ULONG_PTR)0);
+            g_HwTsoEnabled = FALSE;
+        } else {
+            LARGE_INTEGER dueTime;
+            dueTime.QuadPart = -(LONGLONG)(g_DisableDeadline100ns - now);
+            KeSetTimer(&g_DisableTimer, dueTime, &g_DisableDpc);
+        }
+    }
+    ExReleaseFastMutex(&g_StateLock);
+    ExReleaseRundownProtection(&g_WorkRundown);
+}
+
+static VOID
+AppleTsoDisableTimerDpc(
+    _In_ PKDPC Dpc,
+    _In_opt_ PVOID DeferredContext,
+    _In_opt_ PVOID SystemArgument1,
+    _In_opt_ PVOID SystemArgument2)
+{
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(DeferredContext);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+
+    if (!ExAcquireRundownProtection(&g_WorkRundown)) {
+        return;
+    }
+    if (g_DisableWorkItem != NULL &&
+        InterlockedCompareExchange(&g_DisableWorkQueued, 1, 0) == 0) {
+        IoQueueWorkItem(g_DisableWorkItem, AppleTsoDisableWorkRoutine,
+                        DelayedWorkQueue, NULL);
+    } else {
+        ExReleaseRundownProtection(&g_WorkRundown);
+    }
+}
+
+/* Caller holds g_StateLock. */
+static void
+AppleTsoApplyTransitionLocked(_In_ APPLE_TSO_TRANSITION Transition, _In_ BOOLEAN Immediate)
+{
+    if (Transition == APPLE_TSO_TRANSITION_ENABLE) {
+        if (g_DisablePending) {
+            g_DisablePending = FALSE;
+            g_DisableDeadline100ns = 0;
+            KeCancelTimer(&g_DisableTimer);
+        }
+        if (!g_HwTsoEnabled) {
+            KeIpiGenericCall(AppleTsoIpiSetAll, (ULONG_PTR)1);
+            g_HwTsoEnabled = TRUE;
+        }
+    } else if (Transition == APPLE_TSO_TRANSITION_DISABLE) {
+        if (!g_HwTsoEnabled) {
+            g_DisablePending = FALSE;
+            g_DisableDeadline100ns = 0;
+            return;
+        }
+        if (Immediate || g_DisableGraceMs == 0 || g_DisableWorkItem == NULL ||
+            InterlockedCompareExchange(&g_SystemSuspending, 0, 0) != 0) {
+            g_DisablePending = FALSE;
+            g_DisableDeadline100ns = 0;
+            KeCancelTimer(&g_DisableTimer);
+            KeIpiGenericCall(AppleTsoIpiSetAll, (ULONG_PTR)0);
+            g_HwTsoEnabled = FALSE;
+        } else {
+            ULONGLONG delay100ns = (ULONGLONG)g_DisableGraceMs * 10000ULL;
+            LARGE_INTEGER dueTime;
+            g_DisablePending = TRUE;
+            g_DisableDeadline100ns = KeQueryInterruptTime() + delay100ns;
+            dueTime.QuadPart = -(LONGLONG)delay100ns;
+            KeSetTimer(&g_DisableTimer, dueTime, &g_DisableDpc);
+        }
+    }
+}
+
 static void
 AppleTsoApplyTransition(_In_ APPLE_TSO_TRANSITION Transition)
 {
-    if (Transition == APPLE_TSO_TRANSITION_ENABLE) {
-        KeIpiGenericCall(AppleTsoIpiSetAll, (ULONG_PTR)1);
-    } else if (Transition == APPLE_TSO_TRANSITION_DISABLE) {
-        KeIpiGenericCall(AppleTsoIpiSetAll, (ULONG_PTR)0);
-    }
+    AppleTsoApplyTransitionLocked(Transition, FALSE);
 }
 
 static void
@@ -158,7 +263,7 @@ AppleTsoSnapshotState(_Out_ APPLE_TSO_STATE_OUT *Out)
     Out->ManualPin             = g_State.ManualPin;
     Out->HandleSessions        = g_State.HandleSessions;
     Out->AutoSessions          = g_State.AutoSessions;
-    Out->EffectiveTso          = g_State.EffectiveTso;
+    Out->EffectiveTso          = g_HwTsoEnabled ? 1u : 0u;
     Out->AutoWatchEnabled      = g_State.AutoWatchEnabled;
     Out->AutoWatcherRegistered = g_State.AutoWatcherRegistered;
     Out->TotalAcquires         = g_State.TotalAcquires;
@@ -288,6 +393,11 @@ AppleTsoReadServiceParams(_In_opt_ PCUNICODE_STRING RegistryPath)
             }
             if (AppleTsoReadRegDword(hKey, L"AutoWatchEnabled", &val)) {
                 g_InitialAutoWatch = val ? 1u : 0u;
+            }
+            if (AppleTsoReadRegDword(hKey, L"DisableGraceMs", &val)) {
+                g_DisableGraceMs = (val > APPLE_TSO_DISABLE_GRACE_MS_MAX)
+                    ? APPLE_TSO_DISABLE_GRACE_MS_MAX
+                    : val;
             }
             ZwClose(hKey);
         }
@@ -818,6 +928,11 @@ AppleTsoHandleSet(_In_ const APPLE_TSO_SET_IN *In, _Out_ APPLE_TSO_SET_OUT *Out)
     ExAcquireFastMutex(&g_StateLock);
     if (In->CpuMask == 0ULL) {
         (void)apple_tso_state_set_manual(&g_State, In->Enable ? 1u : 0u);
+        if (g_DisablePending) {
+            g_DisablePending = FALSE;
+            g_DisableDeadline100ns = 0;
+            KeCancelTimer(&g_DisableTimer);
+        }
     }
 
     for (ULONG i = 0; i < count; i++) {
@@ -861,6 +976,9 @@ AppleTsoHandleSet(_In_ const APPLE_TSO_SET_IN *In, _Out_ APPLE_TSO_SET_OUT *Out)
         }
 
         KeRevertToUserGroupAffinityThread(&prevAff);
+    }
+    if (In->CpuMask == 0ULL) {
+        g_HwTsoEnabled = (g_State.EffectiveTso != 0) ? TRUE : FALSE;
     }
     ExReleaseFastMutex(&g_StateLock);
 
@@ -1060,7 +1178,9 @@ AppleTsoDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
                     (g_State.AutoSessions == 0 && g_State.AutoTableOverflow == 0)) {
                     APPLE_TSO_TRANSITION tr = apple_tso_state_auto_clear_all(&g_State);
                     if (tr != APPLE_TSO_TRANSITION_NONE) {
-                        AppleTsoApplyTransition(tr);
+                        AppleTsoApplyTransitionLocked(tr, TRUE);
+                    } else if (g_DisablePending && g_State.EffectiveTso == 0 && g_HwTsoEnabled) {
+                        AppleTsoApplyTransitionLocked(APPLE_TSO_TRANSITION_DISABLE, TRUE);
                     }
                     g_BarrierFreeProcessesActive = FALSE;
                 }
@@ -1114,20 +1234,36 @@ AppleTsoPowerStateCallback(
 {
     UNREFERENCED_PARAMETER(CallbackContext);
 
-    if ((ULONG_PTR)Argument1 != PO_CB_SYSTEM_STATE_LOCK ||
-        (ULONG_PTR)Argument2 == 0) {
+    if ((ULONG_PTR)Argument1 != PO_CB_SYSTEM_STATE_LOCK) {
         return;
     }
+
+    if ((ULONG_PTR)Argument2 == 0) {
+        /* Entering sleep/hibernate: flush any pending grace disable so TSO
+         * does not stay asserted across idle sleep when no sessions remain. */
+        InterlockedExchange(&g_SystemSuspending, 1);
+        if (KeGetCurrentIrql() <= APC_LEVEL) {
+            ExAcquireFastMutex(&g_StateLock);
+            if (g_DisablePending && g_State.EffectiveTso == 0 && g_HwTsoEnabled) {
+                AppleTsoApplyTransitionLocked(APPLE_TSO_TRANSITION_DISABLE, TRUE);
+            }
+            ExReleaseFastMutex(&g_StateLock);
+        }
+        return;
+    }
+
+    InterlockedExchange(&g_SystemSuspending, 0);
 
     /* S0 resume (after S4 hibernate / cold CPU reset clears ACTLR_EL1[EN_TSO]):
      * re-broadcast EN_TSO=1 across all CPUs if any TSO pin/session is active. */
     if (KeGetCurrentIrql() <= APC_LEVEL) {
         ExAcquireFastMutex(&g_StateLock);
-        if (g_State.EffectiveTso) {
+        if (g_HwTsoEnabled || g_State.EffectiveTso) {
             KeIpiGenericCall(AppleTsoIpiSetAll, (ULONG_PTR)1);
+            g_HwTsoEnabled = TRUE;
         }
         ExReleaseFastMutex(&g_StateLock);
-    } else if (g_State.EffectiveTso) {
+    } else if (g_HwTsoEnabled || g_State.EffectiveTso) {
         KeIpiGenericCall(AppleTsoIpiSetAll, (ULONG_PTR)1);
     }
 }
@@ -1167,7 +1303,15 @@ AppleTsoUnload(_In_ PDRIVER_OBJECT DriverObject)
         g_State.AutoWatcherRegistered = 0;
     }
 
+    /* Block new work-item queues, wait for any in-flight disable work item,
+     * cancel the grace timer, and flush DPCs before touching state or freeing. */
+    ExWaitForRundownProtectionRelease(&g_WorkRundown);
+    KeCancelTimer(&g_DisableTimer);
+    KeFlushQueuedDpcs();
+
     ExAcquireFastMutex(&g_StateLock);
+    g_DisablePending = FALSE;
+    g_DisableDeadline100ns = 0;
     /* If barrier-free x86/x64 processes are still alive (e.g. during a live driver
      * upgrade or after tso-ctl auto off), keep hardware TSO enabled so running JIT
      * code remains memory-safe. */
@@ -1175,15 +1319,18 @@ AppleTsoUnload(_In_ PDRIVER_OBJECT DriverObject)
                         (g_State.AutoSessions > 0 || g_State.AutoTableOverflow > 0);
     (void)apple_tso_state_auto_clear_all(&g_State);
     g_BarrierFreeProcessesActive = FALSE;
-    if (!keepHwTso && g_State.EffectiveTso) {
+    if (!keepHwTso && (g_HwTsoEnabled || g_State.EffectiveTso)) {
         g_State.ManualPin = 0;
         g_State.HandleSessions = 0;
-        APPLE_TSO_TRANSITION tr = apple_tso_state_recompute(&g_State);
-        if (tr != APPLE_TSO_TRANSITION_NONE) {
-            AppleTsoApplyTransition(tr);
-        }
+        (void)apple_tso_state_recompute(&g_State);
+        AppleTsoApplyTransitionLocked(APPLE_TSO_TRANSITION_DISABLE, TRUE);
     }
     ExReleaseFastMutex(&g_StateLock);
+
+    if (g_DisableWorkItem != NULL) {
+        IoFreeWorkItem(g_DisableWorkItem);
+        g_DisableWorkItem = NULL;
+    }
 
     UNICODE_STRING symLink;
     RtlInitUnicodeString(&symLink, APPLE_TSO_SYMLINK_NAME);
@@ -1202,6 +1349,13 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 
     ExInitializeFastMutex(&g_StateLock);
     KeInitializeMutex(&g_ConfigMutex, 0);
+    KeInitializeTimer(&g_DisableTimer);
+    KeInitializeDpc(&g_DisableDpc, AppleTsoDisableTimerDpc, NULL);
+    ExInitializeRundownProtection(&g_WorkRundown);
+    g_DisablePending = FALSE;
+    g_DisableDeadline100ns = 0;
+    g_DisableWorkQueued = 0;
+    g_SystemSuspending = 0;
 
     AppleTsoReadServiceParams(RegistryPath);
     apple_tso_state_init(&g_State, g_InitialAutoWatch);
@@ -1209,7 +1363,8 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     ULONG cpuCount = 0;
     ULONG enabledCount = 0;
     g_HwTsoVerified = AppleTsoProbeHardware(&cpuCount, &enabledCount);
-    apple_tso_state_sync_hw(&g_State, (cpuCount > 0 && enabledCount == cpuCount) ? 1u : 0u);
+    g_HwTsoEnabled = (cpuCount > 0 && enabledCount == cpuCount) ? TRUE : FALSE;
+    apple_tso_state_sync_hw(&g_State, g_HwTsoEnabled ? 1u : 0u);
 
     UNICODE_STRING devName;
     UNICODE_STRING symLink;
@@ -1242,6 +1397,8 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
         g_DeviceObject = NULL;
         return status;
     }
+
+    g_DisableWorkItem = IoAllocateWorkItem(g_DeviceObject);
 
     DriverObject->MajorFunction[IRP_MJ_CREATE]         = AppleTsoCreate;
     DriverObject->MajorFunction[IRP_MJ_CLEANUP]        = AppleTsoCleanupClose;
@@ -1291,13 +1448,21 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     ExAcquireFastMutex(&g_StateLock);
     APPLE_TSO_TRANSITION initTr = apple_tso_state_recompute(&g_State);
     if (initTr != APPLE_TSO_TRANSITION_NONE) {
-        AppleTsoApplyTransition(initTr);
+        AppleTsoApplyTransitionLocked(initTr, TRUE);
     } else if (g_HwTsoVerified) {
         /* Normalize any partial per-CPU mismatch from before driver load. */
         if (g_State.EffectiveTso && enabledCount != cpuCount) {
+            g_DisablePending = FALSE;
+            g_DisableDeadline100ns = 0;
+            KeCancelTimer(&g_DisableTimer);
             KeIpiGenericCall(AppleTsoIpiSetAll, (ULONG_PTR)1);
-        } else if (!g_State.EffectiveTso && enabledCount != 0) {
+            g_HwTsoEnabled = TRUE;
+        } else if (!g_State.EffectiveTso && (enabledCount != 0 || g_HwTsoEnabled)) {
+            g_DisablePending = FALSE;
+            g_DisableDeadline100ns = 0;
+            KeCancelTimer(&g_DisableTimer);
             KeIpiGenericCall(AppleTsoIpiSetAll, (ULONG_PTR)0);
+            g_HwTsoEnabled = FALSE;
         }
     }
     ExReleaseFastMutex(&g_StateLock);

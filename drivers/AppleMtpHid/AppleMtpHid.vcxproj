@@ -31,6 +31,7 @@
   <ItemGroup>
     <ClCompile Include="AppleDockChannel.c" />
     <ClCompile Include="AppleMtpScmTransport.c" />
+    <ClCompile Include="AppleMtpSleepCore.c" />
     <ClCompile Include="AppleMtpStream.c" />
     <ClCompile Include="AppleMtpProtocol.c" />
     <ClCompile Include="AppleMtpBootstrap.c" />
@@ -41,6 +42,7 @@
     <ClCompile Include="AppleMtpHidDriver.c" />
     <ClInclude Include="AppleDockChannel.h" />
     <ClInclude Include="AppleMtpScmTransport.h" />
+    <ClInclude Include="AppleMtpSleepCore.h" />
     <ClInclude Include="AppleMtpStream.h" />
     <ClInclude Include="AppleMtpProtocol.h" />
     <ClInclude Include="AppleMtpBootstrap.h" />

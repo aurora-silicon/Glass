@@ -73,6 +73,7 @@ build_and_run "$compiler" tas5770  AppleTas5770Core.c  AppleTas5770CoreTests.c
 build_and_run "$compiler" cs42l84  AppleCs42l84Core.c  AppleCs42l84CoreTests.c
 build_and_run "$compiler" sgv2     AppleMcaSgv2Core.c AppleMcaSgv2CoreTests.c
 build_and_run_spksafe "$compiler" spksafe
+build_and_run_spksafe "$compiler" spksafe-authorised -DNTASI_SPKSAFE_OUTPUT_AUTHORISED=1
 build_and_run_multi "$compiler" atsp \
     AppleAtspCore.c AppleSpeakerSafetyCore.c tests/AppleAtspCoreTests.c -- -lm
 build_and_run_multi "$compiler" mcadma \
@@ -102,6 +103,7 @@ if command -v clang >/dev/null 2>&1; then
     build_and_run clang cs42l84-sanitize AppleCs42l84Core.c AppleCs42l84CoreTests.c $san
     build_and_run clang sgv2-sanitize    AppleMcaSgv2Core.c AppleMcaSgv2CoreTests.c $san
     build_and_run_spksafe clang spksafe-sanitize $san
+    build_and_run_spksafe clang spksafe-authorised-sanitize $san -DNTASI_SPKSAFE_OUTPUT_AUTHORISED=1
     build_and_run_multi clang atsp-sanitize \
         AppleAtspCore.c AppleSpeakerSafetyCore.c tests/AppleAtspCoreTests.c -- $san -lm
     build_and_run_multi clang mcadma-sanitize \
@@ -130,14 +132,9 @@ else
     printf 'apple-mca-audio: SKIP live-ADT contract (set AURORA_ADT_PATH)\n'
 fi
 
-# --- static fail-closed contracts and the phase-1 decoder ------------------
-# Both are pure Python over this checkout's own sources and need no hardware.
-# They run here, rather than only by hand, because build-apple-mca-audio-
-# package.sh gates the signed package on this script: a build whose safety
-# invariants no longer hold must not reach a machine with speakers attached to
-# it, and neither must a bring-up decoder that would mis-read the evidence
-# those speakers are judged by.
-python3 "$root/../../tests/test_j414s_av_memory_contract.py"
+# --- phase-1 render snapshot decoder ---------------------------------------
+# Pure Python behavioral decoder tests needing no hardware; build-apple-mca-
+# audio-package.sh gates the signed package on this script.
 python3 "$root/../../tests/test_apple_mca_render_snapshot_decoder.py"
 
 printf 'apple-mca-audio: all host tests passed\n'

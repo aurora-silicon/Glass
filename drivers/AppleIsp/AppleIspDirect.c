@@ -199,23 +199,20 @@ NTSTATUS AppleIspDirectLoadAdtAndSnapshot(_Inout_ PNTASI_ISP_DEVICE Device)
 {
     const NTASI_ISP_DIRECT_BACKEND *b = Device->Backend;
     APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
-    ULONG adtBytes = AppleAdtMapBytesForChip(b->ChipId);
-    PHYSICAL_ADDRESS adtPa;
+    APPLE_ADT_WIN_MAP adt;
 
     if (s->Adt.Valid && s->Adt.IspFound && s->PristineData != NULL)
         return STATUS_SUCCESS;
 
-    /* ARM64: map EL2 ADT cacheable (PAGE_READONLY) to avoid alignment faults */
-    adtPa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
-    PUCHAR adtMap = (PUCHAR)MmMapIoSpaceEx(adtPa, adtBytes, PAGE_READONLY);
-    if (adtMap == NULL) {
-        NTASI_ISP_ERR("%s: failed to map Aura EL2 ADT at 0x%I64x", b->Name, APPLE_ADT_AURA_EL2_PA);
+    /* ARM64: map EL2 ADT cacheable (PAGE_READONLY) with PARange-aware PA */
+    if (!AppleAdtWinMapForChip(b->ChipId, &adt)) {
+        NTASI_ISP_ERR("%s: failed to map Aura EL2 ADT", b->Name);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     RtlZeroMemory(&s->Adt, sizeof(s->Adt));
-    int ok = AppleAdtParseBuffer(adtMap, adtBytes, APPLE_ADT_AURA_EL2_PA, &s->Adt);
-    MmUnmapIoSpace(adtMap, adtBytes);
+    int ok = AppleAdtParseBuffer(adt.Bytes, adt.Size, adt.PhysAddr, &s->Adt);
+    AppleAdtWinUnmap(&adt);
 
     if (!ok || !s->Adt.Valid || !s->Adt.IspFound) {
         NTASI_ISP_ERR("%s: live ADT missing /arm-io/isp0 segment-ranges", b->Name);
@@ -1387,11 +1384,86 @@ NTSTATUS AppleIspDirectColdRestart(_Inout_ PNTASI_ISP_DEVICE Device)
     Device->CapturePin = savedPin;
     KeReleaseSpinLock(&Device->StateLock, irql);
 
-    Device->Direct.NeedColdRestart = FALSE;
     Device->Telemetry.Phase = (ULONG)NtasiIspPhaseResourcesMapped;
     Device->Telemetry.FailureStatus = STATUS_SUCCESS;
     Device->Telemetry.CommandTimeouts = 0u;
 
-    st = b->Bring(Device);
+    st = AppleIspDirectBring(Device);
     return st;
+}
+
+/* ------------------------------------------------------- idle power-off */
+
+/*
+ * The firmware and its domains used to stay up from device start to device
+ * stop.  Modern Standby never takes the device out of D0, so they were still up
+ * when the SoC was told to sleep, and an ISP domain left on resets the machine
+ * there.  Linux and macOS power the camera off 5 s after its last use.
+ */
+NTSTATUS AppleIspDirectBring(_Inout_ PNTASI_ISP_DEVICE Device)
+{
+    NTSTATUS st;
+
+    Device->Direct.NeedColdRestart = FALSE;
+    Device->Direct.IdleOff = FALSE;
+    st = Device->Backend->Bring(Device);
+    /* A failed bring-up as well: it can leave domains up. */
+    AppleIspDirectIdleUpdate(Device);
+    return st;
+}
+
+VOID AppleIspDirectIdleUpdate(_Inout_ PNTASI_ISP_DEVICE Device)
+{
+    APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
+
+    if (Device->Backend == NULL || Device->Backend->FwIdleMs == 0u)
+        return;
+    if (Device->Streaming || Device->CapturePin != NULL || s->IdleOff) {
+        s->IdleSince = 0ULL;
+        return;
+    }
+    s->IdleSince = KeQueryInterruptTime();
+    /* It may be waiting without a limit. */
+    AppleIspServiceSignal(Device);
+}
+
+BOOLEAN AppleIspDirectIdleTimeout(_In_ const NTASI_ISP_DEVICE *Device,
+                                  _Out_ PLARGE_INTEGER Timeout)
+{
+    ULONGLONG since = Device->Direct.IdleSince;
+    ULONGLONG limit, spent;
+
+    Timeout->QuadPart = 0;
+    if (Device->Backend == NULL || since == 0ULL)
+        return FALSE;
+    limit = (ULONGLONG)Device->Backend->FwIdleMs * 10000ULL;
+    spent = KeQueryInterruptTime() - since;
+    if (spent < limit)
+        Timeout->QuadPart = -(LONGLONG)(limit - spent);
+    return TRUE;
+}
+
+VOID AppleIspDirectIdlePowerOff(_Inout_ PNTASI_ISP_DEVICE Device)
+{
+    APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
+    LARGE_INTEGER left;
+
+    (VOID)KeWaitForSingleObject(&Device->RestartLock, Executive, KernelMode, FALSE, NULL);
+    if (!Device->RuntimeUp || Device->Streaming || Device->CapturePin != NULL) {
+        /* In use, or going down anyway.  The end of that use starts it again. */
+        s->IdleSince = 0ULL;
+    } else if (AppleIspDirectIdleTimeout(Device, &left) && left.QuadPart == 0) {
+        /* Telemetry.Phase stays: it says how far the last bring-up came. */
+        Device->Backend->Teardown(Device);
+        s->IdleSince = 0ULL;
+        s->NeedColdRestart = TRUE;
+        s->IdleOff = TRUE;
+        s->IdleOffCount++;
+        AppleIspDirectLogStr(s, "IDLE_OFF n=0x");
+        AppleIspDirectLogHex(s, s->IdleOffCount);
+        AppleIspDirectLogStr(s, "\n");
+        NTASI_ISP_INFO("%s idle for %lu ms: powered off (%lu)", Device->Backend->Name,
+                       Device->Backend->FwIdleMs, s->IdleOffCount);
+    }
+    (VOID)KeReleaseMutex(&Device->RestartLock, FALSE);
 }

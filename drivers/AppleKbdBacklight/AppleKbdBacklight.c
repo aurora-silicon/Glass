@@ -3,7 +3,7 @@
 
 #include "AppleKbdBacklight.h"
 
-#include "../ApplePmgr/ApplePmgrCore.h"
+#include "../../common/pmgr/ApplePmgrCore.h"
 
 #ifndef APPLE_KBL_ENABLE_DIAGNOSTICS
 #define APPLE_KBL_ENABLE_DIAGNOSTICS 1

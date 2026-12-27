@@ -19,7 +19,9 @@
 #include "AppleAopT8142Core.h"
 #include "AppleAopAfkCore.h"
 #include "AppleAopIoctl.h"
-#include "../AppleI2c/AppleI2cCore.h"
+#include "AppleAopSleepCore.h"
+#include "../../include/AppleSocSleepGate.h"
+#include "../../common/i2c/AppleI2cCore.h"
 #include "../AppleMcaAudio/AppleMcaIoctl.h"
 #include "../AppleMcaAudio/AppleMcaSgv2Core.h"
 
@@ -33,14 +35,25 @@ typedef struct _NTASI_AOP_ADAPTER NTASI_AOP_ADAPTER, *PNTASI_AOP_ADAPTER;
 #define NTASI_T8152_WATCHDOG_TIMER_MS    50u
 #define NTASI_T8152_JACK_POLL_DIVIDER    4u   /* 4 * 50 ms = 200 ms */
 
-/* Default DMA ring period geometries (all 48 kHz, 4 periods per ring). */
+/* Default DMA ring period geometries (all 48 kHz, 4 ring slots, 2 in-flight
+ * for low-latency streams -> 5 ms period / 5 ms hardware queueing delay).
+ * Sense keeps 1024-frame periods (4 in-flight) to feed AppleSpeakerSafetyCore
+ * 4096-frame thermal blocks without altering safety timing. */
 #define NTASI_T8152_RING_PERIODS         4u
-#define NTASI_T8152_HPAI_PERIOD_FRAMES   480u  /* 10 ms: 480 * 12 B = 5760 B */
-#define NTASI_T8152_SPKR_PERIOD_FRAMES   480u  /* 10 ms: 480 * 24 B = 11520 B */
+#define NTASI_T8152_LOW_LAT_INFLIGHT     2u
+#define NTASI_T8152_HPAI_PERIOD_FRAMES   240u  /* 5 ms: 240 * 12 B = 2880 B */
+#define NTASI_T8152_SPKR_PERIOD_FRAMES   240u  /* 5 ms: 240 * 24 B = 5760 B (J804) / 3840 B (J813) */
 #define NTASI_T8152_SENSE_PERIOD_FRAMES  1024u /* 21.3 ms: 1024 * 24 B = 24576 B */
-#define NTASI_T8152_COUT_PERIOD_FRAMES   480u  /* 10 ms: 480 * 8 B = 3840 B */
-#define NTASI_T8152_CIN_PERIOD_FRAMES    480u  /* 10 ms: 480 * 4 B = 1920 B */
+#define NTASI_T8152_COUT_PERIOD_FRAMES   240u  /* 5 ms: 240 * 8 B = 1920 B */
+#define NTASI_T8152_CIN_PERIOD_FRAMES    240u  /* 5 ms: 240 * 4 B = 960 B */
 #define NTASI_T8152_SENSE_BLOCK_FRAMES   4096u /* AppleSpeakerSafetyCore period */
+#define NTASI_T8152_MAX_PENDING_NOTIFIES 16u
+
+typedef struct _NTASI_T8152_PACKET_NOTIFY {
+    ACXSTREAM Stream;
+    ULONG     Packet;
+    ULONGLONG Qpc;
+} NTASI_T8152_PACKET_NOTIFY;
 
 /* Stream identifiers for ACX callbacks */
 typedef enum _NTASI_T8152_STREAM_KIND {
@@ -105,6 +118,8 @@ typedef struct _NTASI_T8152_BOARD_PROFILE {
     ULONG   SpkrSlots;
     ULONG   SenseFrameBytes;
     BOOLEAN SenseFeedsSupervisor; /* J804's 12-word sense matches the supervisor */
+    /* SoC sleep: Linux stops this AOP for s2idle (aop.rs sleep_in_s2idle, T8142 only). */
+    BOOLEAN SleepInS2idle;
 } NTASI_T8152_BOARD_PROFILE, *PNTASI_T8152_BOARD_PROFILE;
 
 /* Generic paged-ADMAC cyclic DMA channel state */
@@ -120,6 +135,7 @@ typedef struct _NTASI_T8152_DMA_CHANNEL {
     ULONGLONG RingDva;          /* DVA_SID0 */
     ULONG     PeriodBytes;
     ULONG     Periods;
+    ULONG     InFlight;         /* Primed hardware descriptors (<= Periods) */
     ULONG     NextSubmitIdx;
     ULONG     NextCompleteIdx;
     ULONGLONG PeriodsCompleted;
@@ -128,6 +144,7 @@ typedef struct _NTASI_T8152_DMA_CHANNEL {
 
 /* ACX stream hook (allocated in ACXSTREAM context, pointed to under DmaLock) */
 typedef struct _NTASI_T8152_ACX_STREAM_HOOK {
+    PNTASI_AOP_T8152_STATE State;
     ACXSTREAM Stream;
     PUCHAR    PacketBuffer;
     ULONG     PacketCount;
@@ -176,6 +193,7 @@ typedef struct _NTASI_T8152_AOP_SERVICE {
 } NTASI_T8152_AOP_SERVICE, *PNTASI_T8152_AOP_SERVICE;
 
 #define NTASI_T8152_AFK_SLOT_COUNT 17u /* endpoints 0x20..0x30 */
+#define NTASI_T8152_SLEEP_ANSWER_AP (1u << 31) /* SleepAnswers: an AP power answer came */
 
 typedef struct _NTASI_T8152_AFK_SLOT {
     struct ntasi_aop_afk_endpoint Ep;
@@ -321,7 +339,10 @@ typedef struct _NTASI_AOP_T8152_STATE {
     WDFWAITLOCK        CtrlLock;
     WDFTIMER           DmaTimer;
     WDFTIMER           WatchdogTimer;
+    BOOLEAN            DmaTimerRunning;
     BOOLEAN            WatchdogActive;
+    NTASI_T8152_PACKET_NOTIFY PendingNotifies[NTASI_T8152_MAX_PENDING_NOTIFIES];
+    ULONG              PendingNotifyCount;
 
     /* Power (protected by CtrlLock) */
     BOOLEAN            Suspended;       /* D0 exit .. D0 entry: no hardware access */
@@ -330,6 +351,36 @@ typedef struct _NTASI_AOP_T8152_STATE {
     ULONG              ColdRestarts;
     ULONG              WatchdogTicks;
     ULONGLONG          DmaTimerTicks;
+
+    /*
+     * SoC sleep, the AOP role (AppleAopSleepCore.h S1-S18). SleepLock is taken before CtrlLock,
+     * never by a timer; it covers the stop, the wake and a stream start (S12). The core state is
+     * read and changed under CtrlLock. The answer fields are set by the pump.
+     */
+    WDFWAITLOCK        SleepLock;
+    WDFWORKITEM        SleepWork;
+    struct ntasi_aop_sleep Sleep;
+    APPLE_SOC_SLEEP_MEMBER SleepMember;
+    PCALLBACK_OBJECT   SleepGateObject;
+    PVOID              SleepGateRegistration;
+    PVOID              SleepDisplayRegistration;
+    volatile LONG      SleepDisplayOn;     /* GUID_CONSOLE_DISPLAY_STATE != 0; 1 until told */
+    BOOLEAN            SleepEnabled;       /* S14: driver key SocSleep, T8142 profile */
+    BOOLEAN            SleepClosing;       /* release: no more kicks (under SleepLock) */
+    BOOLEAN            SleepAmpsBack;      /* S11: amps were up, nothing latched */
+    BOOLEAN            SleepSensorResync;  /* S10: fail the next sensor poll once (CtrlLock) */
+    BOOLEAN            SleepD0Pending;     /* S17: a wake in D3 left the amps/timers to D0 entry */
+    BOOLEAN            SleepD0Cold;        /* S17: that wake was cold: the jack codec too */
+    ULONG              SleepAnswers;       /* S13: bit (ep - 0x20) answered; ..._ANSWER_AP */
+    ULONG              ApPwrState;         /* the state the last 0xB answer named */
+    ULONG              SleepLastResult;    /* enum ntasi_aop_sleep_result of the last stop */
+    ULONG              SleepLastWake;      /* enum ntasi_aop_wake_result of the last wake */
+    ULONG              SleepColdWakes;
+    NTSTATUS           SleepAmpsStatus;    /* S11: the amps' last boot init after a wake */
+    NTSTATUS           SleepJackStatus;    /* S16: the codec's */
+    uint32_t           I2cCtlKept[2];      /* S18: the loader's control words, I2C1 and I2C3 */
+    ULONG              I2cCtlFound[2];     /* as found at the last power-up */
+    ULONG              I2cCtlRestores;
 
     /* ACX circuits, jacks & active stream hooks */
     ACXCIRCUIT         CircuitHpai;

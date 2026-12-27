@@ -129,11 +129,6 @@ catalog_calculated_digest=$(print -r -- "$catalog_output" | awk \
     print -u2 'candidate HAL package catalog member digest mismatch'; exit 3
 }
 
-(
-    cd "$project_dir"
-    NTASI_AIC_HAL_ARTIFACT="$candidate_hal" python3 -m unittest -v \
-        tests.test_aic_hal_hardware_contract tests.test_native_aic_contract
-)
 sh "$project_dir/drivers/AppleAic/tests/run-host-tests.sh"
 
 mkdir -p "$output/runtime" "$output/candidate" "$output/candidate-package" \

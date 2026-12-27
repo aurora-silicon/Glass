@@ -74,6 +74,7 @@
 
 /* CSTS fields (nvme.c:25-30). */
 #define NTASI_ANS_CSTS_RDY         (1u << 0)
+#define NTASI_ANS_CSTS_CFS         (1u << 1) /* controller fatal status */
 #define NTASI_ANS_CSTS_SHST_SHIFT  2u
 #define NTASI_ANS_CSTS_SHST_MASK   (0x3u << NTASI_ANS_CSTS_SHST_SHIFT) /* GENMASK(3,2) */
 #define NTASI_ANS_CSTS_SHST_NORMAL 0u
@@ -516,6 +517,13 @@ struct ntasi_ans_hw {
     /* Newer ASC wrapper v6/v8 parts admit I/O queues through secure queue
      * registers rather than the legacy ANS2 controls. */
     bool secure_io_queue_registers;
+    /* Leave the NVMMU TCB opcode byte zero, as macOS and aura/m1n1 do.  Linux
+     * copies the SQE opcode; that is only known good on the single-BAR
+     * generations. */
+    bool tcb_opcode_zero;
+    /* Commands to keep outstanding unless the caller asks for another depth;
+     * 0 means every slot the hardware has. */
+    uint32_t default_queue_depth;
     /* Split NVMe controller BAR (reg[9], M4/M5) vs single reg[3] window. */
     bool split_nvme_bar;
     /* T8152 `nvme-secure-reg-layout`: AQA/ASQ/ACQ and secure I/O queue regs
@@ -523,6 +531,35 @@ struct ntasi_ans_hw {
     uint32_t queue_reg_shift;
     uint32_t linear_sq_ctrl_offset;
 };
+
+/*
+ * Command tags on NVMMU hardware.  The NVMMU finds the buffers of a command by
+ * its tag alone, for both queues, so a tag may be in use only once (Linux:
+ * tagset.reserved_tags = APPLE_NVME_AQ_DEPTH).  How this can go wrong:
+ *  T1. Windows asks for the drive's health while a write runs and both carry
+ *      tag 0: finishing the admin command invalidates the write's entry under
+ *      its DMA.  The admin queue's tags are never given to asynchronous I/O.
+ *  T2. More commands than the completion queue has room for: one slot stays
+ *      free, as in Linux (max_queue_depth - 1 tags in all).
+ *  T3. Windows is promised more commands than there are tags and gets BUSY
+ *      over and over: the depth limit counts the tags that are really there.
+ *  T4. Hardware without an NVMMU (T8015) loses tags it could use.
+ *  T5. A restart after sleep or hibernation hands out other tags than the
+ *      first start: both take them from ntasi_ans_async_tags().
+ * The polled path (ntasi_ans_controller_execute) stays on tag 0: it runs only
+ * with asynchronous I/O drained, one command at a time on either queue.
+ */
+
+/* The tags asynchronous I/O may use, one bit each: `limit` of them, fewer when
+ * a queue of `slots` entries has no room for more. */
+uint64_t ntasi_ans_async_tags(const struct ntasi_ans_hw *hw, uint32_t slots,
+                              uint32_t limit);
+
+/* How many I/O commands may be outstanding: `requested` (0 = no request) or
+ * the contract's default, never above `cap` or the tags there are, at least
+ * 1. */
+uint32_t ntasi_ans_queue_depth_limit(const struct ntasi_ans_hw *hw,
+                                     uint32_t requested, uint32_t cap);
 
 /* Secure I/O queue registration window.  IOQA deliberately reuses the
  * legacy MAX_PEND_CMDS offset, but the two contracts are mutually exclusive. */

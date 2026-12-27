@@ -26,10 +26,25 @@
 #include "agxw_vm.h"
 #include "agxw_agx3_job.h"
 #include "agxw_agx3_refusal.h"
+#include "agxw_clock.h"
+#if defined(__has_include)
+#if __has_include("agxw_g15_boot.h")
+#include "agxw_g15_boot.h"
+#endif
+#if __has_include("agxw_agx3_pmc.h")
+#include "agxw_agx3_pmc.h"
+#define HARNESS_HAS_PMC 1
+#endif
+#endif
 #include "kmd_uapi.h"
 
 /* The WDK names the copied code uses beyond fence-shim.h. */
 typedef struct { int Unused; } WORK_QUEUE_ITEM;
+typedef struct { int Signaled; } KEVENT, *PKEVENT;
+typedef void *PIO_WORKITEM, *PFILE_OBJECT, *PDEVICE_OBJECT, *PKTHREAD;
+typedef struct { void *Unused[4]; } APPLE_SMC_CLIENT;
+typedef struct _AGXW_G17_UMA_SLAB AGXW_G17_UMA_SLAB;
+typedef struct _AGXW_G17_UMA_CHUNK AGXW_G17_UMA_CHUNK;
 typedef struct _AGXW_PRIMARY_WRITE_SET AGXW_PRIMARY_WRITE_SET;
 typedef struct _AGXW_G17_POOL_COUNTERS {
     ULONG Hits;
@@ -38,11 +53,55 @@ typedef struct _AGXW_G17_POOL_COUNTERS {
     LONG PrewarmStatus;
 } AGXW_G17_POOL_COUNTERS;
 typedef enum { KernelMode = 0 } KPROCESSOR_MODE;
+typedef enum { Executive = 0 } KWAIT_REASON;
+typedef enum { KeyValuePartialInformation = 2 } KEY_VALUE_INFORMATION_CLASS;
+typedef struct _KEY_VALUE_PARTIAL_INFORMATION {
+    ULONG TitleIndex;
+    ULONG Type;
+    ULONG DataLength;
+    UCHAR Data[1];
+} KEY_VALUE_PARTIAL_INFORMATION, *PKEY_VALUE_PARTIAL_INFORMATION;
+#define IO_NO_INCREMENT 0
+#define KEY_READ 0x20019u
 #define RTL_NUMBER_OF(a) (sizeof(a) / sizeof((a)[0]))
 #define POOL_FLAG_NON_PAGED 0x40ull
+#undef KeMemoryBarrier
 #define KeMemoryBarrier() ((void)0)
+static inline VOID KeClearEvent(PKEVENT Event) { if (Event != NULL) Event->Signaled = 0; }
+static inline LONG KeResetEvent(PKEVENT Event)
+{
+    LONG prev = Event != NULL ? Event->Signaled : 0;
+    if (Event != NULL) Event->Signaled = 0;
+    return prev;
+}
+static inline LONG KeSetEvent(PKEVENT Event, LONG Increment, BOOLEAN Wait)
+{
+    LONG prev = Event != NULL ? Event->Signaled : 0;
+    (void)Increment; (void)Wait;
+    if (Event != NULL) Event->Signaled = 1;
+    return prev;
+}
+static inline VOID KeStallExecutionProcessor(ULONG Microseconds) { (void)Microseconds; }
+static inline void agxw_g14_v27_2_job_set_barriers_ctx(struct agxw_g17_job *j, uint32_t f, uint32_t c, uint16_t v, uint16_t d)
+{ (void)j; (void)f; (void)c; (void)v; (void)d; }
+static inline void agxw_g14_v27_2_job_set_usc_base(struct agxw_g17_job *j, uint64_t b)
+{ (void)j; (void)b; }
+static inline void agxw_g15_job_set_barriers_ctx(struct agxw_g17_job *j, uint32_t f, uint64_t c, uint16_t v, uint16_t d)
+{ (void)j; (void)f; (void)c; (void)v; (void)d; }
+static inline void agxw_g15_job_set_cross_slot_barrier(struct agxw_g17_job *j) { (void)j; }
+static inline void agxw_g15_job_forget_vm(struct agxw_g17_job *j, uint64_t ttb0) { (void)j; (void)ttb0; }
+static inline void agxw_g15_job_set_barrier_mode(struct agxw_g17_job *j, uint32_t m) { (void)j; (void)m; }
+static inline void agxw_g15_job_set_cluster_ta_mode(struct agxw_g17_job *j, uint32_t m) { (void)j; (void)m; }
+static inline void agxw_g15_job_set_scrub_mode(struct agxw_g17_job *j, uint32_t m) { (void)j; (void)m; }
+static inline int agxw_g14_v27_2_boot_has_fault_snapshot(const struct agxw_g17_boot *b) { (void)b; return 0; }
+#ifndef HARNESS_HAS_PMC
+struct agxw_g17_pmc { uint32_t raised; };
+static inline int agxw_g17_pmc_restore(struct agxw_g17_pmc *pmc) { (void)pmc; return 0; }
+#endif
 #define VIDEO_TDR_FAILURE 0x116u
+#ifndef STATUS_TIMEOUT
 #define STATUS_TIMEOUT ((NTSTATUS)0x00000102L)
+#endif
 #ifndef STATUS_CONFLICTING_ADDRESSES
 #define STATUS_CONFLICTING_ADDRESSES ((NTSTATUS)0xC0000018L)
 #endif
@@ -61,6 +120,8 @@ typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } UNICODE_STRING, 
 struct agxw_g17_platform {
     struct agxw_g17_boot boot;
     volatile LONG dead;
+    struct agxw_g17_stopped_regs stopped;
+    struct agxw_g17_pmc pmc;
 };
 
 KIRQL model_irql;
@@ -270,6 +331,16 @@ static NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE Mode, BOOLEAN Alertable, 
     lm.time += Interval->QuadPart < 0 ? (ULONGLONG)-Interval->QuadPart : 1u;
     return STATUS_SUCCESS;
 }
+static NTSTATUS KeWaitForSingleObject(PVOID Obj, KWAIT_REASON Reason, KPROCESSOR_MODE Mode,
+                                      BOOLEAN Alertable, LARGE_INTEGER *Timeout)
+{
+    (void)Reason; (void)Mode; (void)Alertable;
+    if (Obj != NULL && ((PKEVENT)Obj)->Signaled)
+        return STATUS_SUCCESS;
+    if (Timeout != NULL)
+        lm.time += Timeout->QuadPart < 0 ? (ULONGLONG)-Timeout->QuadPart : 1u;
+    return STATUS_TIMEOUT;
+}
 static void RtlInitUnicodeString(UNICODE_STRING *U, PCWSTR S)
 {
     U->Buffer = (WCHAR *)S;
@@ -302,6 +373,9 @@ static NTSTATUS ZwSetValueKey(HANDLE Key, PUNICODE_STRING Name, ULONG Index, ULO
 }
 static NTSTATUS ZwFlushKey(HANDLE Key) { (void)Key; return STATUS_SUCCESS; }
 static NTSTATUS ZwClose(HANDLE Key) { (void)Key; return STATUS_SUCCESS; }
+static NTSTATUS ZwQueryValueKey(HANDLE Key, PUNICODE_STRING Name, KEY_VALUE_INFORMATION_CLASS Class,
+                                PVOID Info, ULONG Length, PULONG ResultLength)
+{ (void)Key; (void)Name; (void)Class; (void)Info; (void)Length; if (ResultLength) *ResultLength = 0u; return STATUS_NOT_FOUND; }
 VOID KeAcquireSpinLock(KSPIN_LOCK *Lock, KIRQL *OldIrql)
 {
     (void)Lock;
@@ -363,8 +437,51 @@ VOID AgxwPrimaryWritesPublishedLocked(AGXW_PRIMARY_WRITE_SET *Set) { (void)Set; 
 NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER Adapter, AGXW_PRIMARY_WRITE_SET **Set)
 { (void)Adapter; (void)Set; return STATUS_SUCCESS; }
 VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter, AGXW_PRIMARY_WRITE_SET **Set) { (void)Adapter; (void)Set; }
+VOID AgxwPrimaryWritesReleaseAfterDrainedRecoveryLocked(PAGXW_ADAPTER Adapter, AGXW_PRIMARY_WRITE_SET **Set)
+{ (void)Adapter; (void)Set; }
 VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER Adapter, AGXW_PRIMARY_WRITE_SET **Set)
 { (void)Adapter; (void)Set; }
+BOOLEAN AgxwPrimaryWritesHasStandardPrimary(const AGXW_PRIMARY_WRITE_SET *Set) { (void)Set; return FALSE; }
+BOOLEAN AgxwPrimaryWritesPublished(const AGXW_PRIMARY_WRITE_SET *Set) { (void)Set; return FALSE; }
+BOOLEAN AgxwPrimaryWritesIsPublished(const AGXW_PRIMARY_WRITE_SET *Set) { (void)Set; return FALSE; }
+BOOLEAN AgxwCompletionArmFastPoll(PAGXW_ADAPTER Adapter) { (void)Adapter; return TRUE; }
+LONG AgxwCompletionThreadWakeCount(PAGXW_ADAPTER Adapter) { (void)Adapter; return 0; }
+VOID AgxwDetachSourceAliasesOnResetLocked(PAGXW_ADAPTER Adapter, BOOLEAN DropAll, uint32_t FaultVmId)
+{ (void)Adapter; (void)DropAll; (void)FaultVmId; }
+VOID AgxwG17DiagGet(ULONG *IsrState, ULONG *IsrEnters, ULONG *IsrExits, ULONG *SyncState)
+{ if (IsrState) *IsrState = 0u; if (IsrEnters) *IsrEnters = 0u; if (IsrExits) *IsrExits = 0u; if (SyncState) *SyncState = 0u; }
+VOID AgxwG17SessionPmcCounters(PAGXW_ADAPTER Adapter, ULONG *Raised, LONG *Status)
+{ (void)Adapter; if (Raised) *Raised = 0u; if (Status) *Status = 0; }
+ULONG AgxwG17SessionPowerLostLocked(PAGXW_ADAPTER Adapter) { (void)Adapter; return 0u; }
+ULONG AgxwG17SessionSocReleaseLocked(PAGXW_ADAPTER Adapter) { (void)Adapter; return 0u; }
+HANDLE AgxwProcessOwnerPidLocked(PAGXW_ADAPTER Adapter, HANDLE Process)
+{
+    const PAGXW_PROCESS p = (PAGXW_PROCESS)Process;
+    (void)Adapter;
+    return p != NULL && p->Magic == AGXW_PROCESS_MAGIC ? p->OwnerProcessId : NULL;
+}
+static inline BOOLEAN AgxwSkipDirectFlush(PAGXW_ADAPTER Adapter) { (void)Adapter; return TRUE; }
+NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint32_t SyncFlags)
+{ (void)Adapter; (void)VmId; (void)SyncFlags; return STATUS_SUCCESS; }
+NTSTATUS AgxwSyncExplicitSubmitReadRangesForGpuLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
+                                                    const struct agxw_submit_private *Private,
+                                                    uint32_t PrivateBytes, struct ntasi_agx_uat_walk_cache *WalkCache)
+{ (void)Adapter; (void)VmId; (void)Private; (void)PrivateBytes; (void)WalkCache; return STATUS_SUCCESS; }
+NTSTATUS AgxwSyncLinkedCdmStreamForGpuLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t BaseVa, uint64_t EndVa,
+                                             PULONG LinksSyncedOut)
+{ (void)Adapter; (void)VmId; (void)BaseVa; (void)EndVa; if (LinksSyncedOut) *LinksSyncedOut = 0u; return STATUS_SUCCESS; }
+NTSTATUS AgxwSyncNonPrimaryShadowRangeCachedForGpuLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t GpuVa,
+                                                         uint64_t Length, struct ntasi_agx_uat_walk_cache *WalkCache)
+{ (void)Adapter; (void)VmId; (void)GpuVa; (void)Length; (void)WalkCache; return STATUS_SUCCESS; }
+NTSTATUS AgxwFlushShadowCopyInQueueLocked(PAGXW_ADAPTER Adapter) { (void)Adapter; return STATUS_SUCCESS; }
+VOID AgxwDiscardShadowCopyInQueueLocked(PAGXW_ADAPTER Adapter) { (void)Adapter; }
+NTSTATUS AgxwBeginAllocationShadowCopyEpochLocked(PAGXW_ADAPTER Adapter, uint64_t *EpochOut)
+{ (void)Adapter; if (EpochOut) *EpochOut = 0u; return STATUS_SUCCESS; }
+NTSTATUS AgxwEndAllocationShadowCopyEpochLocked(PAGXW_ADAPTER Adapter, uint64_t Epoch)
+{ (void)Adapter; (void)Epoch; return STATUS_SUCCESS; }
+BOOLEAN AgxwG17RenderHasLiveShadowSlabs(PAGXW_ADAPTER Adapter) { (void)Adapter; return FALSE; }
+const struct agxw_hardware_profile *AgxwHardwareProfile(PAGXW_ADAPTER Adapter)
+{ (void)Adapter; return agxw_profile_lookup(AGXW_PROFILE_J813); }
 VOID AgxwG17SessionPersistJob(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job, LONG Result)
 {
     (void)Adapter; (void)Result;
@@ -430,6 +547,18 @@ NTSTATUS AgxwCompletionNotifySchedulerEx(PAGXW_ADAPTER Adapter, const struct agx
 /* The job core (core/agxw_agx3_job.h, agxw_agx3_translate.h), scripted. */
 int agxw_g17_single_command_barriers(uint16_t vdm_barrier, uint16_t cdm_barrier)
 { return vdm_barrier == 0u && cdm_barrier == 0u ? 0 : -1; }
+int agxw_g17_command_barriers(uint16_t vdm_barrier, uint16_t cdm_barrier, uint32_t vdm_count, uint32_t cdm_count)
+{
+    int v_ok = (vdm_barrier == 0xffffu || (uint32_t)vdm_barrier <= vdm_count);
+    int c_ok = (cdm_barrier == 0xffffu || (uint32_t)cdm_barrier <= cdm_count);
+    return (v_ok && c_ok) ? 0 : -1;
+}
+int agxw_g17_compute_plan_resources(const uint8_t *payload, size_t bytes, uint64_t usc_capacity_bytes,
+                                    struct agxw_g17_compute_resource_plan *out)
+{ (void)payload; (void)bytes; (void)usc_capacity_bytes; if (out) { memset(out, 0, sizeof(*out)); out->valid = 1u; } return 0; }
+int agxw_g17_render_plan_resources(const uint8_t *payload, size_t bytes, uint64_t usc_capacity_bytes,
+                                   struct agxw_g17_render_resource_plan *out)
+{ (void)payload; (void)bytes; (void)usc_capacity_bytes; if (out) { memset(out, 0, sizeof(*out)); out->valid = 1u; } return 0; }
 int agxw_g17_job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot, const struct agxw_g17_job_ops *ops,
                       const uint8_t *gfx, const struct agxw_g17_job_vm *vm, const void *first, size_t bytes)
 {
@@ -438,12 +567,19 @@ int agxw_g17_job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot, cons
     if (lm.open_published) job->published = 1u;
     return lm.open_result;
 }
+int agxw_g17_job_open_ex(struct agxw_g17_job *job, struct agxw_g17_boot *boot, const struct agxw_g17_job_ops *ops,
+                         const uint8_t *gfx, const struct agxw_g17_job_vm *vm, const void *first, size_t bytes,
+                         const struct agxw_g17_render_resource_plan *render_plan)
+{ (void)render_plan; return agxw_g17_job_open(job, boot, ops, gfx, vm, first, bytes); }
 int agxw_g17_job_open_compute(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
                               const struct agxw_g17_job_ops *ops, const uint8_t *gfx,
                               const struct agxw_g17_job_vm *vm, const void *first, size_t bytes)
 { return agxw_g17_job_open(job, boot, ops, gfx, vm, first, bytes); }
 int agxw_g17_job_prepare_graphics(struct agxw_g17_job *job, const void *p, size_t b)
 { (void)p; (void)b; lhw_trap(); job->graphics_ready = 1u; return 0; }
+int agxw_g17_job_prepare_graphics_ex(struct agxw_g17_job *job, const void *p, size_t b,
+                                     const struct agxw_g17_render_resource_plan *render_plan)
+{ (void)render_plan; return agxw_g17_job_prepare_graphics(job, p, b); }
 int agxw_g17_job_submit(struct agxw_g17_job *job, const void *c, size_t b, uint64_t tag,
                         const struct agxw_g17_job_expect *expect)
 {
@@ -454,8 +590,18 @@ int agxw_g17_job_submit(struct agxw_g17_job *job, const void *c, size_t b, uint6
     if (lm.submit_result == 0) job->generation++;
     return lm.submit_result;
 }
+int agxw_g17_job_submit_ex(struct agxw_g17_job *job, const void *c, size_t b,
+                           const struct agxw_g17_render_resource_plan *render_plan, uint64_t tag,
+                           const struct agxw_g17_job_expect *expect)
+{ (void)render_plan; return agxw_g17_job_submit(job, c, b, tag, expect); }
 int agxw_g17_job_submit_compute(struct agxw_g17_job *job, const void *p, size_t b, uint64_t tag)
 { return agxw_g17_job_submit(job, p, b, tag, NULL); }
+int agxw_g17_job_submit_compute_ex(struct agxw_g17_job *job, const void *p, size_t b,
+                                   const struct agxw_g17_compute_resource_plan *resource_plan, uint64_t tag)
+{ (void)resource_plan; return agxw_g17_job_submit_compute(job, p, b, tag); }
+int agxw_g17_job_flush_doorbell(struct agxw_g17_job *job) { (void)job; return 0; }
+void agxw_g17_job_set_barriers(struct agxw_g17_job *job, uint16_t vdm_barrier, uint16_t cdm_barrier)
+{ (void)job; (void)vdm_barrier; (void)cdm_barrier; }
 int agxw_g17_job_handoff(struct agxw_g17_job *job, const struct agxw_g17_job_vm *vm)
 {
     lhw_trap();
@@ -467,12 +613,17 @@ int agxw_g17_job_handoff(struct agxw_g17_job *job, const struct agxw_g17_job_vm 
         job->handoffs++;
     return 0;
 }
+int agxw_g17_job_handoff_fast(struct agxw_g17_job *job, const struct agxw_g17_job_vm *vm)
+{ return agxw_g17_job_handoff(job, vm); }
 int agxw_g17_job_check_compute_vm(struct agxw_g17_job *job, struct agxw_kernel_uat_mapper *mapper,
                                   const void *p, size_t b)
 {
     (void)job; (void)mapper; (void)p; (void)b;
     return lm.compute_check_result;
 }
+int agxw_g17_job_check_render_vm(struct agxw_g17_job *job, struct agxw_kernel_uat_mapper *mapper,
+                                 const void *p, size_t b)
+{ (void)job; (void)mapper; (void)p; (void)b; return 0; }
 int agxw_g17_job_service(struct agxw_g17_job *job, uint64_t *tag)
 {
     (void)job;
@@ -484,6 +635,25 @@ int agxw_g17_job_service(struct agxw_g17_job *job, uint64_t *tag)
     return lm.service_result;
 }
 int agxw_g17_job_retirement_proven(struct agxw_g17_job *job) { (void)job; return !lm.retire_unproven; }
+int agxw_g17_job_generation_retired_proven(struct agxw_g17_job *job, uint32_t generation)
+{ (void)generation; return agxw_g17_job_retirement_proven(job); }
+int agxw_g17_job_compute_generation_retired_proven(struct agxw_g17_job *job, uint32_t generation)
+{ (void)generation; return agxw_g17_job_retirement_proven(job); }
+const struct agxw_g17_job_generation *agxw_g17_job_generation_record(const struct agxw_g17_job *job,
+                                                                     uint32_t generation)
+{ (void)job; (void)generation; return NULL; }
+int agxw_g17_job_can_pipeline(const struct agxw_g17_job *job, const void *command, size_t bytes)
+{ (void)job; (void)command; (void)bytes; return 0; }
+int agxw_g17_job_can_pipeline_compute_cmd(const struct agxw_g17_job *job, const void *payload, size_t bytes)
+{ (void)job; (void)payload; (void)bytes; return 0; }
+int agxw_g17_job_needs_settle(const struct agxw_g17_job *job) { (void)job; return 0; }
+int agxw_g17_job_tail_needs_settle(const struct agxw_g17_job *job) { (void)job; return 0; }
+int agxw_g17_job_read_timestamps(const struct agxw_g17_job *job, uint32_t generation, uint64_t *ta_start,
+                                 uint64_t *ta_end, uint64_t *frag_start, uint64_t *frag_end)
+{ (void)job; (void)generation; (void)ta_start; (void)ta_end; (void)frag_start; (void)frag_end; return 0; }
+int agxw_g17_job_read_compute_timestamps(const struct agxw_g17_job *job, uint32_t generation, uint64_t *start_out,
+                                         uint64_t *end_out)
+{ (void)job; (void)generation; (void)start_out; (void)end_out; return 0; }
 int agxw_g17_job_handoff_ready(struct agxw_g17_job *job) { (void)job; return lm.handoff_ready; }
 int agxw_g17_job_check_compute(struct agxw_g17_job *job, const void *p, size_t b) { (void)job; (void)p; (void)b; return 0; }
 void agxw_g17_job_stall_progress(struct agxw_g17_job *job, int snap, struct agxw_g17_stall_progress *out)
@@ -547,6 +717,50 @@ static NTSTATUS AgxwG17rRebindJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_
 static BOOLEAN AgxwG17rObjectsIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot, USHORT Ddi,
                                            uint32_t Flags)
 { return lm.intact_fail_on == 0u || ++lm.intact_calls != lm.intact_fail_on; }
+static BOOLEAN AgxwG17rObjectsSliceIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot, USHORT Ddi,
+                                                uint32_t Flags, uint32_t StartIndex, uint32_t Count)
+{ (void)StartIndex; (void)Count; return AgxwG17rObjectsIntactLocked(St, Vm, Slot, Ddi, Flags); }
+static uint32_t AgxwG17rCollectObjectsPrefixCheck(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job,
+                                                  struct agxw_g17_vm_object *Out, uint32_t Capacity,
+                                                  uint32_t PrevCount, BOOLEAN *PrefixUnchanged)
+{
+    (void)PrevCount;
+    if (PrefixUnchanged != NULL) *PrefixUnchanged = FALSE;
+    return AgxwG17rCollectObjects(Adapter, Job, Out, Capacity);
+}
+static VOID AgxwG17rCaptureDriverPdesLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm) { (void)St; (void)Vm; }
+static VOID AgxwG17rNotifyPmpBusy(AGXW_G17R_STATE *St, BOOLEAN Busy) { (void)St; (void)Busy; }
+static NTSTATUS AgxwG17rSocReleaseLocked(AGXW_G17R_STATE *St) { (void)St; return STATUS_SUCCESS; }
+static NTSTATUS AgxwG17rColdRestartLocked(AGXW_G17R_STATE *St) { (void)St; return STATUS_DEVICE_HARDWARE_ERROR; }
+static uint64_t AgxwG17rReadHwTimestampDelta(const struct agxw_g17_job *Job, uint32_t Gen, BOOLEAN Compute, uint64_t Prev)
+{ (void)Job; (void)Gen; (void)Compute; (void)Prev; return 0u; }
+static uint64_t AgxwG17rResolveTimestampVaPaLocked(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm, uint64_t Va, uint64_t Hint)
+{ (void)St; (void)Vm; (void)Va; (void)Hint; return 0u; }
+static VOID AgxwG17rSyncG14ObjectsLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t Count)
+{ (void)St; (void)Vm; (void)Count; }
+VOID AgxwG17RenderDrainRetiredUmaSlabsLocked(PAGXW_ADAPTER Adapter, BOOLEAN FlushTlbFirst)
+{ (void)Adapter; (void)FlushTlbFirst; }
+VOID AgxwG17RenderFlushJournalDeferred(PAGXW_ADAPTER Adapter) { (void)Adapter; }
+static VOID AgxwG17rCaptureFaultVdmLocked(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job, BOOLEAN Force)
+{ (void)Adapter; (void)Job; (void)Force; }
+static BOOLEAN AgxwG17rDriverPdesIntactLocked(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm)
+{ (void)St; (void)Vm; return FALSE; }
+static VOID AgxwG17rHangWatchLocked(AGXW_G17R_STATE *St) { (void)St; }
+#ifdef HARNESS_LACKS_AgxwG17rIdlePollLocked
+static BOOLEAN AgxwG17rIdlePollLocked(AGXW_G17R_STATE *St, ULONGLONG Now) { (void)St; (void)Now; return FALSE; }
+#endif
+static VOID AgxwG17rQueueSmcThermal(AGXW_G17R_STATE *St) { (void)St; }
+static BOOLEAN AgxwG17rRecoverG15FaultLocked(AGXW_G17R_STATE *St, ULONG Slot, AGXW_G17R_VM *Vm, UINT HeadFence,
+                                             LONG Result, BOOLEAN ContextOnly)
+{ (void)St; (void)Slot; (void)Vm; (void)HeadFence; (void)Result; (void)ContextOnly; return FALSE; }
+static int AgxwG17rRecoverIdleLocked(AGXW_G17R_STATE *St) { (void)St; return -1; }
+static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot) { (void)St; (void)Slot; return 0; }
+static BOOLEAN AgxwG17rTryRecoverTimeoutLocked(AGXW_G17R_STATE *St) { (void)St; return FALSE; }
+static ULONG AgxwG17rWalkLocked(AGXW_G17R_STATE *St, uint64_t Root, uint64_t Va, uint64_t Walk[3])
+{ (void)St; (void)Root; (void)Va; if (Walk) memset(Walk, 0, sizeof(uint64_t) * 3u); return 0u; }
+static VOID AgxwG17rWriteHangDiag(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, HANDLE Key)
+{ (void)St; (void)Adapter; (void)Key; }
+static VOID AgxwG17rWriteTimestampPa(uint64_t Pa, uint64_t Ns) { (void)Pa; (void)Ns; }
 
 /* M3's calls (FAILURE-MODES-boot2-fence.md W) in a tree before their rule:
  * no answer, so the cases FAIL. */
@@ -573,7 +787,15 @@ static unsigned lfails;
     } while (0)
 
 #define LSLOT_CTX(v) (5u + (v))
-#define LPROCESS(v) ((HANDLE)(uintptr_t)(0x1000u + (v)))
+static AGXW_PROCESS lprocs[16];
+static inline HANDLE lproc_handle(unsigned v)
+{
+    lprocs[v & 15u].Magic = AGXW_PROCESS_MAGIC;
+    lprocs[v & 15u].Adapter = &lm.adapter;
+    lprocs[v & 15u].OwnerProcessId = (HANDLE)(uintptr_t)(0x1000u + (v));
+    return (HANDLE)&lprocs[v & 15u];
+}
+#define LPROCESS(v) lproc_handle(v)
 
 /* A running session: both firmware roles started, GFX and GPX on, nothing
  * in flight, dxgkrnl told every fence up to 10. The lift on (boot 2). */
@@ -644,8 +866,12 @@ static void lvm(ULONG v, UINT running, UINT queued)
     ljobs[v].graphics_ready = 1u;
     lst.ContextsBusy |= UINT64_C(1) << vm->Context;
     if (running != 0u) {
+#ifndef HARNESS_LACKS_AgxwG17rVmPushInflight
+        AgxwG17rVmPushInflight(&lst, vm, v, v, running, 1u, FALSE, TRUE, (LONGLONG)lm.time, 0, NULL);
+#else
         vm->Inflight = TRUE;
         vm->InflightFence = running;
+#endif
         vm->Submits = 1u;
         (void)agxw_vm_g17_fence_push(&lst.Fences, running, v, AGXW_VM_G17_FENCE_PUBLISHED);
     }
@@ -685,8 +911,16 @@ static NTSTATUS lsubmit(ULONG v, UINT fence)
     cmd.h.cmd_type = NTASI_KMD_UAPI_CMD_RENDER;
     cmd.h.size = sizeof(cmd.payload);
     ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+#if defined(HARNESS_SUBMIT_WAKE_TA) && HARNESS_SUBMIT_WAKE_TA
+    {
+        BOOLEAN wake_ta = FALSE;
+        status = AgxwG17RenderSubmitLocked(&lm.adapter, &context, v, (const uint8_t *)&cmd, sizeof(cmd), NULL, 0u,
+                                           fence, &arm, &wake_ta);
+    }
+#else
     status = AgxwG17RenderSubmitLocked(&lm.adapter, &context, v, (const uint8_t *)&cmd, sizeof(cmd), NULL, 0u,
                                        fence, &arm);
+#endif
     ExReleasePushLockExclusive(&lm.adapter.DeviceLock);
     lost_observe();
     return status;

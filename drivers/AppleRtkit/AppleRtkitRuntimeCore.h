@@ -461,6 +461,16 @@ int ntasi_rtkit_runtime_warm_restart_bounded(struct ntasi_rtkit_runtime *runtime
                                              uint64_t (*now_us)(void *opaque),
                                              void *now_opaque,
                                              uint64_t deadline_us);
+/*
+ * The same for a firmware whose last endpoint map part has one right answer: that part is answered
+ * with its bitmap masked by `last_mask`, whatever this runtime started itself (Linux
+ * apple_rtkit_set_warm_epmap_mask()). A runtime that adopted a running session started nothing.
+ */
+int ntasi_rtkit_runtime_warm_restart_masked(struct ntasi_rtkit_runtime *runtime,
+                                            uint32_t last_mask,
+                                            uint64_t (*now_us)(void *opaque),
+                                            void *now_opaque,
+                                            uint64_t deadline_us);
 int ntasi_rtkit_runtime_quiesce(struct ntasi_rtkit_runtime *runtime);
 void ntasi_rtkit_runtime_release_buffers(struct ntasi_rtkit_runtime *runtime);
 

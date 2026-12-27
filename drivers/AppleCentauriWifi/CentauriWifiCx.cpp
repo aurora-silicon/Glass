@@ -28,7 +28,9 @@ extern "C" {
  * over the EAPOL gate and installs CCMP keys as for PSK. WEP, TKIP, WPA, SAE
  * (needs host-SAE frame exchange the firmware protocol does not expose), GCMP
  * and the PMF-only AKMs are not implemented and must not be advertised. The
- * RSNA pair is last so that the PSK-only list is a prefix of it. */
+ * RSNA pair is last so that the PSK-only list is a prefix of it. With
+ * WifiFirmwareHandshake the list is PSK only, and SAE and PSK-SHA256 networks
+ * are shown to Windows as that (WifiPresentPsk). */
 static const DOT11_AUTH_CIPHER_PAIR CxUnicastAlgorithms[] = {
     { DOT11_AUTH_ALGO_80211_OPEN, DOT11_CIPHER_ALGO_NONE },
     { DOT11_AUTH_ALGO_RSNA_PSK, DOT11_CIPHER_ALGO_CCMP },
@@ -174,7 +176,8 @@ static NTSTATUS CxSetStationCapabilities(WDFDEVICE Device, BOOLEAN Enterprise) {
      * WDI_SET_ADD_CIPHER_KEYS, so key tables and a privacy-exemption list for
      * EAPOL are advertised. Key install is AciSetMasterKey (0x30000): the
      * pairwise key that lands opens the port and authorizes the host. MFP stays
-     * off until the BIP path is proven. */
+     * off until the BIP path is proven. With WifiFirmwareHandshake the firmware
+     * does all of this and Windows gets an authorized port at once. */
     capabilities.ScanSSIDListSize = CEN_SCAN_SSID_MAX;
     capabilities.DesiredSSIDListSize = 1;
     capabilities.PrivacyExemptionListSize = 8;
@@ -598,11 +601,28 @@ static NTSTATUS CxConnectBegin(WIFI_DEVICE *W, const WDI_MESSAGE_HEADER *Header,
     return status;
 }
 
-/* A BSS the keyless join can use with this AKM (CEN_JOIN_AKM_*). */
+/* WIFI_TUNE.FirmwareHandshake: B would not be joined with SAE (it does not offer
+ * it, or lacks the frame protection SAE needs) although a BSS of the same name
+ * was SAE only at some time since the device started. Windows sees both as
+ * WPA2-Personal, so the driver has to keep a weaker copy of a WPA3 network
+ * from getting a handshake that can be attacked offline. */
+static BOOLEAN CxWeakerCopy(const WIFI_DEVICE *W, const CEN_WIFI_BSS *B) {
+    if ((B->Flags & CEN_BSS_AKM_SAE) && (B->RsnCapabilities & 0x80u)) return FALSE; /* joined with SAE */
+    return WifiSaeOnlyName(W, B->Ssid, B->SsidLength);
+}
+/* A BSS the join can use with this AKM (CEN_JOIN_AKM_*): the keyless one needs
+ * WPA2-Personal, the firmware also does SAE and PSK-SHA256. */
 static BOOLEAN CxBssUsable(const WIFI_DEVICE *W, const CEN_WIFI_BSS *B, UCHAR Akm) {
     if (B->Band > 1) return FALSE;
     if (Akm == CEN_JOIN_AKM_OPEN) return (B->Flags & CEN_BSS_OPEN) != 0;
-    return Akm == CEN_JOIN_AKM_8021X ? (W->Tune.Enterprise && (B->Flags & CEN_BSS_AKM_8021X)) : B->Wpa2Ccmp;
+    if (Akm == CEN_JOIN_AKM_8021X) return W->Tune.Enterprise && (B->Flags & CEN_BSS_AKM_8021X);
+    if (!W->Tune.FirmwareHandshake) return B->Wpa2Ccmp;
+    return (B->Wpa2Ccmp || (B->Flags & (CEN_BSS_AKM_SAE | CEN_BSS_AKM_PSK256))) && !CxWeakerCopy(W, B);
+}
+/* The AP requires management frame protection (RSN capability MFPR), which
+ * the keyless join cannot offer. */
+static BOOLEAN CxMfpBlocks(const WIFI_DEVICE *W, const CEN_WIFI_BSS *B) {
+    return !W->Tune.FirmwareHandshake && (B->RsnCapabilities & 0x40u);
 }
 /* Connect preference: signal, with a usable 5 GHz radio worth 20 dB because its
  * rate at -72 dBm still beats 2.4 GHz at any signal. Below that the bonus is
@@ -633,7 +653,7 @@ static VOID CxRankCandidates(const WIFI_DEVICE *W, CEN_WDI_CONNECT *R, UCHAR Akm
     for (i = 0; i < W->KnownCount && i < CEN_BSS_LIMIT; ++i) {
         const CEN_WIFI_BSS *b = &W->Known[i];
         BOOLEAN listed = FALSE;
-        if (!CxBssUsable(W, b, Akm) || (b->RsnCapabilities & 0x40u) || b->SsidLength != R->SsidLength ||
+        if (!CxBssUsable(W, b, Akm) || CxMfpBlocks(W, b) || b->SsidLength != R->SsidLength ||
             RtlCompareMemory(b->Ssid, R->Ssid, R->SsidLength) != R->SsidLength || CxBssScore(b) <= bestScore)
             continue;
         for (j = 0; j < R->BssCount; ++j)
@@ -701,9 +721,10 @@ static const CEN_WIFI_BSS *CxLookupBss(WIFI_DEVICE *W, const UCHAR Bssid[6], con
  * element is SYNTHESIZED: capability ESS | Privacy (0x0011) and listen
  * interval 1 (the value WDI_GET_AUTO_POWER_SAVE reports). The RSN element body
  * is exactly the TLV 48 body WifiConnect sent (W->JoinRsn), which is what the
- * supplicant must echo in message 2. An open join has neither the Privacy bit
- * nor an RSN element. Bus.Lock held. Returns the length, 0 if a protected join
- * recorded no RSN body. */
+ * supplicant must echo in message 2; for a firmware-run join it is the
+ * WPA2-Personal body that fits what Windows was shown. An open join has neither
+ * the Privacy bit nor an RSN element. Bus.Lock held. Returns the length, 0 if
+ * a protected join recorded no RSN body. */
 #define CX_ASSOC_REQUEST_MAX (4u + 2u + 32u + 2u + CEN_WIFI_RSN_MAX)
 static ULONG CxAssociationRequest(WIFI_DEVICE *W, const CEN_WIFI_JOIN *Join, UCHAR *Out) {
     ULONG n = 0;
@@ -743,6 +764,8 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
     NTSTATUS status = STATUS_NOT_SUPPORTED;
     ULONG i;
     UCHAR akm = CEN_JOIN_AKM_PSK;
+    BOOLEAN keyed;
+    NTSTATUS credential = STATUS_SUCCESS;
     RtlZeroMemory(&chosenBss, sizeof(chosenBss));
     WdfWaitLockAcquire(W->Bus.Lock, NULL);
     if (!cx->ConnectPending) {
@@ -755,6 +778,17 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
     if (!req.RsnaPsk && req.Rsna && W->Tune.Enterprise) akm = CEN_JOIN_AKM_8021X;
     /* Open only when Windows offered nothing else for this network. */
     else if (!req.RsnaPsk && !req.Rsna && req.Open) akm = CEN_JOIN_AKM_OPEN;
+    /* The firmware runs this join's handshake and needs the network's secret.
+     * The question to the helper is asked before anything else changes and
+     * without the lock, so polling, diagnostics and an existing link go on;
+     * ConnectPending keeps scans and a second connect out meanwhile. */
+    keyed = W->Tune.FirmwareHandshake && akm == CEN_JOIN_AKM_PSK;
+    if (keyed && req.RsnaPsk && req.Ccmp && req.SsidLength && !cx->ConnectAbort && !W->Stopping && cx->RadioOn &&
+        W->Ready && CenHealthy(&W->Bus)) {
+        WdfWaitLockRelease(W->Bus.Lock);
+        credential = WifiCredentialFetch(W, req.Ssid, req.SsidLength);
+        WdfWaitLockAcquire(W->Bus.Lock, NULL);
+    }
     completeMsg = cx->ConnectComplete;
     completeMem = cx->ConnectCompleteMemory;
     cx->ConnectComplete = NULL;
@@ -767,12 +801,15 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
     } else if (!req.SsidLength ||
                (akm != CEN_JOIN_AKM_OPEN && (!(req.RsnaPsk || akm == CEN_JOIN_AKM_8021X) || !req.Ccmp))) {
         status = STATUS_NOT_SUPPORTED;
+    } else if (!NT_SUCCESS(credential)) {
+        status = credential;
     } else {
         /* Keyless join: no key lookup. Windows' supplicant runs the handshake
          * after the association result below reports the port unauthorized.
          * Accept req.MfpEnabled for WPA2/WPA3 transition APs (MFPC=1, MFPR=0)
          * and associate with MFPC=0/pmf=0; reject only APs requiring MFP
-         * (RsnCapabilities bit 6 = MFPR). */
+         * (RsnCapabilities bit 6 = MFPR). None of this holds for a firmware-
+         * run join, which protects management frames itself. */
         if (W->Connected || W->UsedSession) {
             (void)WifiDisconnect(W);
             cx->Associated = FALSE;
@@ -786,7 +823,7 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
             const CEN_WIFI_BSS *bss = CxLookupBss(W, req.Bss[i].Bssid, req.Ssid, req.SsidLength,
                                                   &frameCopy, &frameLen, &probeResp, akm);
             if (!bss) continue;
-            if (bss->RsnCapabilities & 0x40u) {
+            if (CxMfpBlocks(W, bss)) {
                 status = STATUS_NOT_SUPPORTED;
                 continue;
             }
@@ -797,16 +834,19 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
             join.SsidLength = req.SsidLength;
             join.Akm = akm;
             RtlCopyMemory(join.Ssid, req.Ssid, req.SsidLength);
+            if (keyed) join.Credential = &W->Credential.Answer;
             status = WifiConnect(W, &join);
-            /* No handshake follows an open join, so its port opens here; the
-             * received frames stay held until Windows has the result below. */
-            if (NT_SUCCESS(status) && akm == CEN_JOIN_AKM_OPEN) {
+            /* No handshake follows an open join, and a firmware-run one is
+             * already complete, so the port opens here; the received frames
+             * stay held until Windows has the result below. */
+            if (NT_SUCCESS(status) && (keyed || akm == CEN_JOIN_AKM_OPEN)) {
                 status = WifiPortOpen(W);
                 if (!NT_SUCCESS(status)) (void)WifiDisconnect(W);
             }
             /* Only the last attempt's record survives (one registry value). */
             connectCount = WifiConnectSnapshot(W, connectRecord);
             if (NT_SUCCESS(status)) {
+                if (keyed && WifiSaeOnlyBss(&chosenBss)) WifiSaeOnlyJoined(W, &chosenBss);
                 cx->Associated = TRUE;
                 cx->AssociatedPort = portId;
                 cx->IndicatedTxKbps = cx->IndicatedRxKbps = cx->IndicatedBandwidth = 0;
@@ -822,6 +862,7 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
             if (W->Bus.Faulted || cx->ConnectAbort || W->Stopping) break;
         }
     }
+    if (keyed) WifiCredentialWipe(W);
     if (!NT_SUCCESS(status)) {
         if (cx->ConnectAbort || W->Stopping) status = STATUS_CANCELLED;
         ++cx->ConnectFailures;
@@ -845,6 +886,8 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
 
     if (connectCount)
         WifiRecordValues(W->Bus.Device, &connectName, connectRecord, connectCount);
+    if (keyed)
+        WifiCredentialRecord(W);
     if (NT_SUCCESS(status)) {
         CEN_WDI_ASSOCIATION assoc;
         CEN_WDI_LINK_STATE link;
@@ -855,8 +898,10 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
         assoc.Band = chosenBss.Band;
         assoc.Success = TRUE;
         /* Associated, unauthorized: Windows starts its 4-way handshake. The
-         * gate is already EapolOnly (set in the drain at association). */
-        assoc.PortAuthorized = akm == CEN_JOIN_AKM_OPEN;
+         * gate is already EapolOnly (set in the drain at association). Open and
+         * firmware-run joins are through: their port is open and Windows
+         * creates its own in the authorized state. */
+        assoc.PortAuthorized = keyed || akm == CEN_JOIN_AKM_OPEN;
         assoc.Pmf = FALSE;
         assoc.ProbeResponse = probeResp;
         assoc.AuthAlgorithm = CxAuthAlgorithm(akm);
@@ -1013,7 +1058,7 @@ static NTSTATUS CxAddCipherKeys(WIFI_DEVICE *W, const WDI_MESSAGE_HEADER *Header
         g->KeyCipher = k->Cipher; g->KeyType = k->Type; g->KeyIndex = k->Index; g->KeyLength = k->Length;
     }
     if (NT_SUCCESS(status)) {
-        if (!W->Cx.Associated || W->Port == CenPortClosed)
+        if (!W->Cx.Associated || W->Port == CenPortClosed || W->JoinKeyed) /* JoinKeyed: the firmware owns the keys */
             status = STATUS_INVALID_DEVICE_STATE;
         else if (Header->PortId != W->Cx.AssociatedPort)
             status = STATUS_INVALID_PARAMETER;
@@ -1374,6 +1419,7 @@ static VOID CxWorker(WDFWORKITEM Item) {
         (void)WifiCxGuard(W, 0x51);
         CxDisassocIndicate(W);
         (void)WifiCxGuard(W, 0x52);
+        if (InterlockedCompareExchange(&W->Bus.StandbyQuiet, 0, 0)) break;
         CxLinkStats(W);
         if (!CxConnectRun(W)) break;
     }
@@ -1393,8 +1439,11 @@ static VOID CxSendCommand(WDFDEVICE Device, WIFIREQUEST Request) {
     if (InterlockedCompareExchange(&W->Stopping, 0, 0)) InterlockedIncrement(&W->LateCommands);
     (void)WifiCxGuard(W, 0x40u | ((ULONG)id << 8));
     /* A join waiting in WifiConnect holds the worker; these end it now instead
-     * of after the 15 s deadline (the queued message is processed after it). */
-    if (id == WDI_ABORT_TASK || id == WDI_TASK_DISCONNECT || id == WDI_TASK_DOT11_RESET)
+     * of after the 15 s deadline (the queued message is processed after it).
+     * With a password question ahead of the join, a radio that goes off must
+     * end it too, or the join would still be sent afterwards. */
+    if (id == WDI_ABORT_TASK || id == WDI_TASK_DISCONNECT || id == WDI_TASK_DOT11_RESET ||
+        (id == WDI_TASK_SET_RADIO_STATE && W->Tune.FirmwareHandshake && cx->RadioOn))
         InterlockedExchange(&W->JoinCancel, 1);
     KeAcquireSpinLock(&cx->Lock, &irql);
     if (cx->Count < WIFI_CX_QUEUE && cx->Worker) {

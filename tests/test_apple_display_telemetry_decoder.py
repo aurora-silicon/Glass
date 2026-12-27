@@ -3,7 +3,7 @@
 """Prove the telemetry decoder still matches the driver's C struct.
 
 The decoder generates its layout by compiling offsetof()/sizeof() against
-`drivers/AppleDisplay/AppleDisplayStartTelemetry.h`, so it cannot drift from
+`common/display/AppleDisplayStartTelemetry.h`, so it cannot drift from
 the struct silently. What CAN still go wrong, and what this suite pins:
 
   * the header parse missing a field or an enum value (compared here against
@@ -30,7 +30,7 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-HEADER = REPO / "drivers/AppleDisplay/AppleDisplayStartTelemetry.h"
+HEADER = REPO / "common/display/AppleDisplayStartTelemetry.h"
 DECODER = REPO / "tools/decode-apple-display-start-telemetry.py"
 
 _spec = importlib.util.spec_from_file_location("aurora_display_telemetry", DECODER)

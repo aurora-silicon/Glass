@@ -46,7 +46,7 @@ static ULONG Exec = 2;
 static ULONG Recoveries, Quiesces, Frees, Releases, ModelErrors, RxNoBuffer, Doorbells, ControlDoorbells;
 static BOOLEAN RecoveryCapture;
 static USHORT Producer[5];
-static FW_AP Aps[4];
+static FW_AP Aps[48];
 static ULONG ApCount;
 static FW_CONNECT_SCRIPT Scripts[6];
 static ULONG ScriptCount, ScriptUsed;
@@ -287,10 +287,23 @@ static ULONG BuildFrame(const FW_AP *Ap, UCHAR *F) {
     F[n++] = 1; F[n++] = sizeof(rates); RtlCopyMemory(F + n, rates, sizeof(rates)); n += sizeof(rates);
     F[n++] = 3; F[n++] = 1; F[n++] = Ap->Channel;
     if (Ap->Rsn) {
-        static const UCHAR rsn[] = {1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2};
-        F[n++] = 48; F[n++] = sizeof(rsn) + 2;
-        RtlCopyMemory(F + n, rsn, sizeof(rsn)); n += sizeof(rsn);
+        static const UCHAR ciphers[] = {1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4};
+        static const UCHAR tail[] = {0, 0, 0, 0x0f, 0xac, 6};
+        static const UCHAR suites[3][2] = {{FW_AP_PSK, 2}, {FW_AP_SAE, 8}, {FW_AP_PSK256, 6}};
+        UCHAR akms = Ap->Akms ? Ap->Akms : FW_AP_PSK;
+        ULONG start = n, count;
+        F[n++] = 48; F[n++] = 0;
+        RtlCopyMemory(F + n, ciphers, sizeof(ciphers)); n += sizeof(ciphers);
+        count = n; F[n++] = 0; F[n++] = 0;
+        for (i = 0; i < 3; ++i)
+            if (akms & suites[i][0]) { F[n++] = 0; F[n++] = 0x0f; F[n++] = 0xac; F[n++] = suites[i][1]; ++F[count]; }
         F[n++] = (UCHAR)Ap->RsnCapabilities; F[n++] = (UCHAR)(Ap->RsnCapabilities >> 8);
+        if (Ap->RsnTail) { RtlCopyMemory(F + n, tail, sizeof(tail)); n += sizeof(tail); }
+        F[start + 1] = (UCHAR)(n - start - 2);
+    }
+    if (Ap->Vendor) {
+        static const UCHAR vendor[] = {221, 9, 0x02, 0x00, 0x01, 0x77, 0x31, 0x42, 0x53, 0x64, 0x75};
+        RtlCopyMemory(F + n, vendor, sizeof(vendor)); n += sizeof(vendor);
     }
     return n;
 }

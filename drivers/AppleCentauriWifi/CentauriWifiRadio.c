@@ -109,6 +109,55 @@ static NTSTATUS WifiDataStart(WIFI_DEVICE *W) {
     W->DataReady = TRUE; return STATUS_SUCCESS;
 }
 
+/* WIFI_TUNE.FirmwareHandshake: WiFiCx 1.0 has no way to say "the driver does
+ * WPA3", so a CCMP network that Windows could not join as WPA2-Personal, but the
+ * firmware can, is shown to Windows as WPA2-Personal. Rewrites the RSN element
+ * of a validated beacon in place; the new body is never longer than the old one
+ * and everything behind it moves up. Returns the new frame size. The driver's
+ * own CEN_WIFI_BSS keeps what the network really offers. */
+static ULONG WifiPresentPsk(UCHAR *Frame, ULONG Size) {
+    static const UCHAR body[20] = {1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0};
+    ULONG pos, old, size;
+    for (pos = 36; pos + 2 <= Size; pos += Frame[pos + 1] + 2u) {
+        old = Frame[pos + 1];
+        if (old > Size - pos - 2u) break;
+        if (Frame[pos] != 48 || old < 18u) continue;
+        size = old < sizeof(body) ? 18u : (ULONG)sizeof(body);
+        RtlCopyMemory(Frame + pos + 2, body, size);
+        RtlMoveMemory(Frame + pos + 2 + size, Frame + pos + 2 + old, Size - pos - 2u - old);
+        Frame[pos + 1] = (UCHAR)size;
+        Size -= old - size;
+    }
+    return Size;
+}
+
+static BOOLEAN WifiNameIn(const CEN_SCAN_SSID *Names, ULONG Count, const UCHAR *Ssid, UCHAR Length) {
+    ULONG i;
+    for (i = 0; i < Count; ++i)
+        if (Names[i].Length == Length && RtlCompareMemory(Names[i].Ssid, Ssid, Length) == Length) return TRUE;
+    return FALSE;
+}
+static VOID WifiNameSet(CEN_SCAN_SSID *Name, const CEN_WIFI_BSS *B) {
+    Name->Length = B->SsidLength; RtlCopyMemory(Name->Ssid, B->Ssid, B->SsidLength);
+}
+BOOLEAN WifiSaeOnlyBss(const CEN_WIFI_BSS *B) {
+    return !B->Wpa2Ccmp && (B->Flags & (CEN_BSS_AKM_SAE | CEN_BSS_AKM_PSK256)) == CEN_BSS_AKM_SAE;
+}
+BOOLEAN WifiSaeOnlyName(const WIFI_DEVICE *W, const UCHAR *Ssid, UCHAR Length) {
+    ULONG i;
+    if (WifiNameIn(W->SaeJoined, min(W->SaeJoinedCount, CEN_SAE_JOINED_LIMIT), Ssid, Length) ||
+        WifiNameIn(W->SaeOnly, W->SaeOnlyCount, Ssid, Length)) return TRUE;
+    /* With SaeOnly full, at least as long as the last beacons are remembered. */
+    for (i = 0; i < W->KnownCount; ++i)
+        if (WifiSaeOnlyBss(&W->Known[i]) && W->Known[i].SsidLength == Length &&
+            RtlCompareMemory(W->Known[i].Ssid, Ssid, Length) == Length) return TRUE;
+    return FALSE;
+}
+VOID WifiSaeOnlyJoined(WIFI_DEVICE *W, const CEN_WIFI_BSS *B) {
+    if (WifiNameIn(W->SaeJoined, min(W->SaeJoinedCount, CEN_SAE_JOINED_LIMIT), B->Ssid, B->SsidLength)) return;
+    WifiNameSet(&W->SaeJoined[W->SaeJoinedCount++ % CEN_SAE_JOINED_LIMIT], B);
+}
+
 /* Parse only bounded beacon IEs, never the vendor frame-length field that
  * includes a stripped FCS on the measured firmware. */
 static VOID WifiBeacon(WIFI_DEVICE *W, const UCHAR *Payload, ULONG Size) {
@@ -169,6 +218,10 @@ next:
     /* Open only when nothing in the frame asks for protection: a WEP network
      * has the Privacy bit and neither element. */
     if (!(CenGet16(frame + 34) & 0x10u) && !rsn && !wpa) bss.Flags |= CEN_BSS_OPEN;
+    /* Before the scan table, which may be full. */
+    if (W->Tune.FirmwareHandshake && named && WifiSaeOnlyBss(&bss) && W->SaeOnlyCount < CEN_SAE_ONLY_LIMIT &&
+        !WifiNameIn(W->SaeOnly, W->SaeOnlyCount, bss.Ssid, bss.SsidLength))
+        WifiNameSet(&W->SaeOnly[W->SaeOnlyCount++], &bss);
     for (i = 0; i < W->Scan.Count; ++i)
         if (RtlCompareMemory(W->Scan.Entries[i].Bssid, bss.Bssid, 6) == 6) break;
     /* A hidden network names itself only in the probe response. Its next
@@ -184,6 +237,10 @@ next:
     record->FrameLength = frameSize;
     record->ProbeResponse = (CenGet16(frame) & 0xff) == 0x50;
     RtlCopyMemory(record->Frame, frame, frameSize);
+    if (W->Tune.FirmwareHandshake &&
+        (bss.Wpa2Ccmp ? (bss.RsnCapabilities & 0x40u) != 0
+                      : (bss.Flags & (CEN_BSS_AKM_SAE | CEN_BSS_AKM_PSK256)) != 0))
+        record->FrameLength = WifiPresentPsk(record->Frame, frameSize);
     for (i = 0; i < W->KnownCount; ++i)
         if (RtlCompareMemory(W->Known[i].Bssid, bss.Bssid, 6) == 6) break;
     if (i == CEN_BSS_LIMIT) i = W->ScanState.Revision % CEN_BSS_LIMIT;
@@ -256,8 +313,10 @@ static NTSTATUS WifiControlDrain(WIFI_DEVICE *W) {
                         W->Join.AssocStatus[W->AssociationEvents - W->Join.AssocBase] = status;
                     W->AssociationStatus = status; ++W->AssociationEvents;
                     W->AssociationTime = CenNow();
-                    /* A nonzero status is interim; the join keeps waiting. */
-                    if (!status && W->JoinPending && W->Port == CenPortClosed) WifiPortAssociated(W);
+                    /* A nonzero status is interim; the join keeps waiting. So
+                     * does a firmware-run handshake, which only starts here and
+                     * ends with a status-0 connect-complete. */
+                    if (!status && W->JoinPending && !W->JoinKeyed && W->Port == CenPortClosed) WifiPortAssociated(W);
                     break;
                 case 0x80000003: case 0x80000004:
                     /* Linux disconnect_reason_decode(): the first payload byte of
@@ -330,6 +389,9 @@ static NTSTATUS WifiCommandStart(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, 
     CenPublish(&W->Bus, 3, 1, next); CenDoorbell(&W->Bus, 0x1004, 1);
     *Sequence = sequence;
     return STATUS_SUCCESS;
+}
+VOID WifiCommandScrub(WIFI_DEVICE *W) {
+    if (W->Bus.Window.Va) RtlSecureZeroMemory(W->Bus.Window.Va + ControlBuffers[1], ControlSlots[1] * 2048u);
 }
 /* Probe is set only for a read-only command that carries no payload the
  * session depends on (WifiPrivacyProbe): if the firmware fetched the command
@@ -711,7 +773,10 @@ NTSTATUS WifiRadioStart(WIFI_DEVICE *W) {
     W->StartStep = 30; s = WifiCommandRun(W, 0, NULL, 0, FALSE, TRUE);
     if (NT_SUCCESS(s)) WifiFirmwareVersion(W);
     if (NT_SUCCESS(s)) { W->StartStep = 31; s = WifiCommand(W, 1, W->Address, 6); }
-    if (NT_SUCCESS(s)) {
+    /* With WIFI_TUNE.FirmwareHandshake the rule stays: the firmware needs the
+     * EAPOL-Key frames itself. There is no known way to set it again later, so
+     * the choice is made here, once per device start. */
+    if (NT_SUCCESS(s) && !W->Tune.FirmwareHandshake) {
         /* Disable the firmware's built-in STA RXC L2 rule 0 (EtherType 0x888E
          * -> UMAC) before AciStartInterface starts netif 0, so incoming
          * EAPOL-Key frames reach host CR 207 for the Windows supplicant.
@@ -993,6 +1058,24 @@ NTSTATUS WifiScan(WIFI_DEVICE *W, WDFREQUEST Request) {
     return status;
 }
 C_ASSERT(CEN_WIFI_RSN_MAX >= 20); /* WifiConnect's 20-byte RSN body fits W->JoinRsn */
+/* Firmware-run join (R->Credential, WIFI_TUNE.FirmwareHandshake): the same
+ * request with the key management and secret filled in, as Linux
+ * centauri_wifi.c sends it. The firmware runs SAE or the 4-way handshake and
+ * installs and renews the keys itself, so the association event only marks the
+ * start of it and a status-0 connect-complete is the one success. */
+#define CEN_FW_AUTH_SAE 3u
+#define CEN_FW_AKM_PSK 4u
+#define CEN_FW_AKM_PSK256 6u
+#define CEN_FW_AKM_SAE 8u
+/* The strongest key management that the BSS offers and the secret can serve
+ * (Linux connect_akm order); SAE needs management frame protection. 0: none. */
+static UCHAR WifiKeyedAkm(const CEN_WIFI_BSS *Bss, const CEN_WIFI_CREDENTIAL *C) {
+    if ((Bss->Flags & CEN_BSS_AKM_SAE) && (Bss->RsnCapabilities & 0x80u) && C->PasswordLength &&
+        C->PasswordLength <= CEN_WIFI_PASSWORD_MAX)
+        return CEN_FW_AKM_SAE;
+    if (!C->HavePmk) return 0;
+    return (Bss->Flags & CEN_BSS_AKM_PSK256) ? CEN_FW_AKM_PSK256 : Bss->Wpa2Ccmp ? CEN_FW_AKM_PSK : 0;
+}
 /* Keyless join (spec 3.2). The request is the measured keyed layout with the
  * key fields left empty: u16 0x4a = 0, 0x4c..0x6b zero, and no TLV 313. The
  * firmware therefore runs no handshake; Windows' supplicant does, over the
@@ -1011,7 +1094,8 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
     static const ULONG durations[] = {260, 6000, 2000, 15000, 300};
     CEN_WIFI_BSS *bss = NULL;
     USHORT used = 130, slot; ULONG i; UINT64 deadline; NTSTATUS status;
-    BOOLEAN timedOut = FALSE, withdrawn = FALSE, open;
+    UCHAR password[2 + CEN_WIFI_PASSWORD_MAX], akm = 0;
+    BOOLEAN timedOut = FALSE, withdrawn = FALSE, open, built;
     if (!R || !R->SsidLength || R->SsidLength > 32) return STATUS_INVALID_PARAMETER;
     if (!W->Ready || !W->DataReady || W->Connected || W->UsedSession || WifiScanActive(W))
         return STATUS_INVALID_DEVICE_STATE;
@@ -1032,7 +1116,15 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
      * network that advertises no protection at all: a protected network can
      * never be joined, or its controlled port opened, without a key. */
     open = R->Akm == CEN_JOIN_AKM_OPEN;
-    if (open ? !(bss->Flags & CEN_BSS_OPEN)
+    if (R->Credential) {
+        /* Never without the mode: the firmware would not see the handshake. */
+        if (!W->Tune.FirmwareHandshake || R->Akm != CEN_JOIN_AKM_PSK) return STATUS_INVALID_PARAMETER;
+        akm = WifiKeyedAkm(bss, R->Credential);
+        W->Credential.FirmwareAkm = akm;
+        if (!akm) return STATUS_NOT_SUPPORTED;
+    } else if (W->Tune.FirmwareHandshake && !open) {
+        return STATUS_INVALID_PARAMETER; /* and Windows would not see it either */
+    } else if (open ? !(bss->Flags & CEN_BSS_OPEN)
              : R->Akm == CEN_JOIN_AKM_8021X ? (!W->Tune.Enterprise || !(bss->Flags & CEN_BSS_AKM_8021X))
                                             : (R->Akm != CEN_JOIN_AKM_PSK || !bss->Wpa2Ccmp))
         return STATUS_NOT_SUPPORTED;
@@ -1043,6 +1135,8 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
      * bisected on hardware. The firmware never sees EAPOL either way (RXC rule
      * 0 is off): Windows runs EAP and the 4-way handshake. */
     payload[0x47] = open ? 0u : R->Akm == CEN_JOIN_AKM_8021X ? (UCHAR)W->Tune.EnterpriseFwAkm : 4u;
+    if (akm) payload[0x47] = akm;
+    if (akm == CEN_FW_AKM_SAE) payload[0x46] = CEN_FW_AUTH_SAE;
     CenPut16(payload + 0x48, open ? 0 : 4);
     /* RSN element AKM suite (00-0f-ac:2 PSK or 00-0f-ac:1 802.1X). */
     rsn[17] = R->Akm == CEN_JOIN_AKM_8021X ? 1u : 2u;
@@ -1051,7 +1145,8 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
      * Pass length 32 with 32 zero placeholder bytes; RXC L2 rule 0 is disabled
      * so UMAC never receives EAPOL and Windows runs the 4-way handshake. An
      * open join has AKM 0, so there is no PBKDF2 to skip and no key field. */
-    CenPut16(payload + 0x4a, open ? 0 : 32);
+    CenPut16(payload + 0x4a, open || akm == CEN_FW_AKM_SAE ? 0 : 32);
+    if (akm && akm != CEN_FW_AKM_SAE) RtlCopyMemory(payload + 0x4c, R->Credential->Pmk, 32);
     for (i = 0; i < RTL_NUMBER_OF(durations); ++i) CenPut32(timeouts + i * 4, durations[i]);
     ssid[0] = 1; ssid[1] = 4; ssid[2] = R->SsidLength;
     RtlCopyMemory(ssid + 3, R->Ssid, R->SsidLength);
@@ -1061,7 +1156,13 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
      * (0x0000). Match those exact bytes in TLV 48 and W->JoinRsn so the RSNE
      * Windows echoes in EAPOL-Key M2 matches the Association Request byte for
      * byte. On 0x8142 and older silicon, keep the 18-byte RSNE. */
-    if (WifiJoinV2(W)) {
+    if (akm) {
+        /* This station's own element: the one key management it uses and its
+         * management frame protection, required when the AP requires it. */
+        rsn[17] = akm == CEN_FW_AKM_SAE ? 8u : akm == CEN_FW_AKM_PSK256 ? 6u : 2u;
+        rsn[18] = (UCHAR)(bss->RsnCapabilities & 0xc0u);
+        rsnLen = 20;
+    } else if (WifiJoinV2(W)) {
         rsn[18] = (UCHAR)(0x0cu | (bss->RsnCapabilities & 0x80u));
         rsn[19] = 0;
         rsn[20] = 0;
@@ -1074,15 +1175,27 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
     }
     RtlFillMemory(mld, sizeof(mld), 0xff); mld[0] = 1; mld[1] = 0; mld[2] = 1; mld[11] = 3;
     mld[12] = 0; mld[13] = 0;
-    if (!WifiTlv(payload, &used, 304, &zero, 1) ||
-        !WifiTlv(payload, &used, 0xf913, timeouts, sizeof(timeouts)) ||
-        !WifiTlv(payload, &used, 342, ssid, (USHORT)(3 + R->SsidLength)) ||
-        (!open && (!WifiTlv(payload, &used, 48, rsn, rsnLen) || !WifiTlv(payload, &used, 316, &pmf, 1))) ||
-        !WifiTlv(payload, &used, 376, mld, WifiJoinV2(W) ? 14u : 12u))
+    built = WifiTlv(payload, &used, 304, &zero, 1) &&
+        WifiTlv(payload, &used, 0xf913, timeouts, sizeof(timeouts)) &&
+        WifiTlv(payload, &used, 342, ssid, (USHORT)(3 + R->SsidLength)) &&
+        (open || WifiTlv(payload, &used, 48, rsn, rsnLen));
+    if (built && akm == CEN_FW_AKM_SAE) {
+        CenPut16(password, R->Credential->PasswordLength);
+        RtlCopyMemory(password + 2, R->Credential->Password, R->Credential->PasswordLength);
+        built = WifiTlv(payload, &used, 313, password, (USHORT)(2 + R->Credential->PasswordLength));
+        RtlSecureZeroMemory(password, sizeof(password));
+    }
+    built = built && (open || WifiTlv(payload, &used, 316, &pmf, 1)) &&
+        WifiTlv(payload, &used, 376, mld, WifiJoinV2(W) ? 14u : 12u);
+    if (!built) {
+        RtlSecureZeroMemory(payload, sizeof(payload));
         return STATUS_BUFFER_OVERFLOW;
+    }
     /* The association request indicated to Windows carries these exact bytes
-     * as its RSN element body (CentauriWifiCx.cpp). */
+     * as its RSN element body (CentauriWifiCx.cpp). A firmware-run join gets
+     * the WPA2-Personal body of the network Windows believes it joined. */
     if (open) rsnLen = 0;
+    if (akm) { rsn[17] = 2; rsnLen = 18; }
     RtlCopyMemory(W->JoinRsn, rsn, rsnLen); W->JoinRsnLength = rsnLen; W->JoinAkm = R->Akm;
     W->DisconnectReason = 0; W->DisconnectLocal = FALSE;
     W->LinkTxMode = 0; W->LinkTxPowerDbm = 0;
@@ -1099,8 +1212,11 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
      * arriving on CR207 before the Association control event) until WiFiCx
      * indicates the association result. */
     InterlockedExchange(&W->RxHold, 1);
+    W->JoinKeyed = akm != 0; /* after WifiPortClose above, which clears it */
+    if (akm) W->KeyEverInstalled = TRUE; /* before the secret is on the bus */
     W->JoinPending = TRUE; W->Join.CommandTime = CenNow();
     status = WifiCommand(W, 131072, payload, used);
+    RtlSecureZeroMemory(payload, sizeof(payload));
     if (W->ReplyValid && W->ReplyCommand == 131072) W->Join.ReplyStatus = W->ReplyStatus;
     deadline = CenNow() + 15000;
     while (NT_SUCCESS(status)) {
@@ -1108,7 +1224,7 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
          * connect-complete in the same pass is a failure (the drain already
          * closed the gate). */
         if ((W->ConnectDone && W->ConnectStatus) || W->DisconnectDone) { status = STATUS_NETWORK_UNREACHABLE; break; }
-        if (W->Port != CenPortClosed) break; /* associated: gate is EapolOnly */
+        if (W->Port != CenPortClosed) break; /* associated (or keyed): gate is EapolOnly */
         if (W->Stopping || InterlockedCompareExchange(&W->JoinCancel, 0, 0)) { status = STATUS_CANCELLED; break; }
         if (CenNow() >= deadline) { timedOut = TRUE; break; }
         status = WifiPoll(W); CenDelay(1);
@@ -1141,7 +1257,6 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
     W->SettleDropped = W->RxDropped; W->SettleExec = CenRaw(&W->Bus, W->Bus.ExecRegister);
     if (NT_SUCCESS(status)) { W->LinkUpTime = CenNow(); WifiLink(W, TRUE); }
     W->Join.Status = status;
-    RtlSecureZeroMemory(payload, sizeof(payload));
     return status;
 }
 VOID WifiPortClose(WIFI_DEVICE *W) {
@@ -1150,6 +1265,7 @@ VOID WifiPortClose(WIFI_DEVICE *W) {
     WifiDataLockAcquire(W, &irql);
     was = InterlockedExchange(&W->Port, CenPortClosed);
     InterlockedExchange(&W->RxHold, 0);
+    W->JoinKeyed = FALSE;
     RtlZeroMemory(W->JoinBssid, sizeof(W->JoinBssid));
     /* Discard any unread RX completions in CR207 and return their cookies to
      * TR12 so frames from a closed session cannot leak into a new association. */
@@ -1192,14 +1308,16 @@ VOID WifiPortClose(WIFI_DEVICE *W) {
  * key installed in firmware: AciSetMasterKey (op 5) programs hardware CCMP
  * tables and enables TR25 hardware encryption on the peer. Order is pairwise
  * key installed (WifiKeyInstall), TR25 opened and settled, then Open. A group
- * key alone never opens the controlled port. The one join without a key is the
- * explicit open-system one, which WifiConnect accepts only for a network that
- * advertises no protection. */
+ * key alone never opens the controlled port. A firmware-run join (JoinKeyed)
+ * gets here only after the firmware reported its own handshake complete, keys
+ * installed. The one join without a key is the explicit open-system one, which
+ * WifiConnect accepts only for a network that advertises no protection. */
 NTSTATUS WifiPortOpen(WIFI_DEVICE *W) {
     NTSTATUS status = STATUS_SUCCESS;
     KIRQL irql;
     if (W->Port != CenPortEapolOnly ||
-        (!W->Gate.PairwiseInstalled && W->JoinAkm != CEN_JOIN_AKM_OPEN)) return STATUS_INVALID_DEVICE_STATE;
+        (!W->Gate.PairwiseInstalled && !W->JoinKeyed && W->JoinAkm != CEN_JOIN_AKM_OPEN))
+        return STATUS_INVALID_DEVICE_STATE;
     if (!W->NormalTxOpened) {
         W->Tr25Tried = TRUE;
         status = W->Tr25Status = WifiDataRing(W, TRUE, 25, 25, WIFI_TR25, WIFI_TX_SLOTS, 76, 18, 3);
@@ -1208,6 +1326,10 @@ NTSTATUS WifiPortOpen(WIFI_DEVICE *W) {
         }
     }
     if (!NT_SUCCESS(status)) return status;
+    /* The settle time above polls the firmware: a link that ended meanwhile
+     * closed the port, and that must stay so. */
+    if (W->Port != CenPortEapolOnly) return STATUS_NETWORK_UNREACHABLE;
+    if (W->JoinKeyed) ++W->Credential.PortOpens;
     W->HostAuthorized = TRUE;
     W->Gate.HostAuthStatus = STATUS_SUCCESS;
     WifiDataLockAcquire(W, &irql);

@@ -349,6 +349,10 @@ int ntasi_aop_afk_endpoint_recv(struct ntasi_aop_afk_endpoint *ep, uint64_t msg,
             ep->state = NTASI_AOP_EP_RUNNING;
         return NTASI_AOP_OK;
 
+    case NTASI_AOP_AFK_OPC_SLEEP_ACK:
+        /* The sleep sequence waits on it in the pump (aop.rs sleep_answered). */
+        return NTASI_AOP_OK;
+
     case NTASI_AOP_AFK_OPC_RECV:
         if (ep->state != NTASI_AOP_EP_STARTED && ep->state != NTASI_AOP_EP_RUNNING &&
             ep->state != NTASI_AOP_EP_STOPPING)

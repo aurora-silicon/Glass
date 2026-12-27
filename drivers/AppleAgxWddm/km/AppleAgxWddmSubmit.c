@@ -1850,16 +1850,10 @@ BOOLEAN AgxwSubmitFenceDependencyAbort(PAGXW_ADAPTER Adapter)
  * direct-registry validation and shadow lookup/copy fallback.
  * The run is finished on every exit before the caller can publish or kick
  * firmware; a partially staged failure is therefore never silently dropped. */
-/* Initial pipeline, descriptor and command uploads can originate on
- * different CPUs. Drain all writers before the first CDM reads, including
- * the v6 direct path. Later kicks retain normal per-submit publication. */
-static ULONG_PTR AgxwDrainInitialComputeWrites(ULONG_PTR Context)
-{
-    UNREFERENCED_PARAMETER(Context);
-    __dsb(_ARM64_BARRIER_SY);
-    return 0u;
-}
-
+/* G3.4c: targeted PoC cache clean + DSB SY replaces the former all-core
+ * KeIpiGenericCall(AgxwDrainInitialComputeWrites) barrier on cold compute
+ * startup, avoiding cross-CPU IPI stalls across all cores while guaranteeing
+ * initial compute pipelines, descriptors and streams reach PoC before CDM. */
 static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
@@ -1867,6 +1861,7 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
     _In_ const struct agxw_submit_private *Private,
     _In_ const struct ntasi_agx_submit_plan *Plan,
     _In_ const AGXW_SUBMIT_BACKING *Backing,
+    _In_ BOOLEAN ForceDirectFlush,
     _Inout_ LONG *FailureStage,
     _Out_ uint64_t *FailureVa)
 {
@@ -1888,7 +1883,8 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (Adapter->Identity.gpu_generation == 13u &&
+    if (!ForceDirectFlush &&
+        Adapter->Identity.gpu_generation == 13u &&
         Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
         AgxwSkipDirectFlush(Adapter) &&
         InterlockedCompareExchange(&Adapter->AllocationNonPrimaryShadowPagesByVm[0], 0, 0) == 0 &&
@@ -2078,7 +2074,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     BOOLEAN fallback_gate_acquired = FALSE;
     BOOLEAN fallback_gate_fault = FALSE;
     BOOLEAN need_init_buffer = FALSE;
-    BOOLEAN tvb_grew = FALSE;
+    BOOLEAN tvb_needs_init = FALSE;
     BOOLEAN perf_measure = FALSE;
     BOOLEAN perf_lock_held = FALSE;
     struct agxw_perf_scope perf_scope = { 0 };
@@ -2562,10 +2558,10 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         diag_stage = 13;
         status = AgxwQueueEnsureTvbForRenderLocked(
             adapter, view.ContextId, view.QueueGeneration,
-            required_tvb_blocks, &tvb_grew);
+            required_tvb_blocks, &tvb_needs_init);
         if (!NT_SUCCESS(status))
             goto unlock;
-        if (tvb_grew)
+        if (tvb_needs_init)
             actual_init_mask |= UINT64_C(1) << first_render;
         for (index = 0u;
              index < preflight->plan.hardware_command_count; index++) {
@@ -2798,14 +2794,19 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     }
     (void)AgxwSubmitPerfTransition(
         adapter, &perf_scope, AGXW_SUBMIT_PERF_PHASE_FINAL_SYNC);
-    if (agxw_queue_drain_cold_compute(
+    {
+        BOOLEAN cold_compute_flush = agxw_queue_drain_cold_compute(
             adapter->Identity.gpu_generation,
-            transaction->reservation.new_pipe_mask)) {
-        (VOID)KeIpiGenericCall(AgxwDrainInitialComputeWrites, 0u);
+            transaction->reservation.new_pipe_mask) ? TRUE : FALSE;
+
+        status = AgxwSubmitSyncAllInputsForGpuLocked(
+            adapter, &source, &view, submit_private, &preflight->plan, backing,
+            cold_compute_flush, &diag_stage, &diag_plan_failure_va);
+        if (NT_SUCCESS(status) && cold_compute_flush) {
+            KeFlushWriteBuffer();
+            KeMemoryBarrier();
+        }
     }
-    status = AgxwSubmitSyncAllInputsForGpuLocked(
-        adapter, &source, &view, submit_private, &preflight->plan, backing,
-        &diag_stage, &diag_plan_failure_va);
     if (!NT_SUCCESS(status)) {
         if (fallback_gate_acquired)
             fallback_gate_fault = TRUE;
@@ -3046,6 +3047,9 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
                 if (NT_SUCCESS(publish_status)) {
                     queue_published = TRUE;
                     queue_armed = FALSE;
+                    if (actual_init_mask != 0u)
+                        AgxwQueueInitBufferSubmittedLocked(
+                            adapter, view.ContextId, view.QueueGeneration);
                     publish_status = AgxwCompletionOwnerPublishLocked(
                         adapter, owner_slot,
                         transaction->reservation.token);
