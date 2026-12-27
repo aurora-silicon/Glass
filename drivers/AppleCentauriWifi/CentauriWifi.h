@@ -29,6 +29,11 @@ extern "C" {
 #define WIFI_TX_DATA     0xd00000u
 #define WIFI_EAPOL_DATA  0xd80000u
 #define WIFI_RX_DATA     0xe00000u
+/* The firmware's second interface shares the control rings, the event numbers
+ * and the receive buffers with the station. Byte 13 of a control message and
+ * bits 10:8 of a receive footer name the interface. */
+#define WIFI_IF_AWDL     1u
+#define WIFI_RX_INTERFACE(Footer) (((Footer) >> 8) & 7u)
 
 /* Pending WiFiCx command messages (M1). WiFiCx serializes tasks, but property
  * requests may arrive while a task is outstanding. */

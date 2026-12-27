@@ -758,6 +758,7 @@ VOID WifiAdvanceRx(NETPACKETQUEUE Queue) {
                         }
                         if (next == consumed) break;
                     }
+                    if (WIFI_RX_INTERFACE(footer) == WIFI_IF_AWDL) goto repost; /* only the buffer is shared */
                     if (!w->RxCompletions++) w->FirstRxTime = CenNow();
                     w->LastRxTime = CenNow();
                     packet = w->Bus.Window.Va + WIFI_RX_DATA + (ULONG)(cookie - 1u) * 4096u;
@@ -799,6 +800,7 @@ VOID WifiAdvanceRx(NETPACKETQUEUE Queue) {
                             fi = NetRingIncrementIndex(fragments, fi);
                         }
                     } else InterlockedIncrement((volatile LONG *)&w->RxDropped);
+repost:
                     WifiDataPostRxSlot(w, post, cookie);
                     post = next; tail = (USHORT)((tail + 1u) % WIFI_RX_SLOTS); ++directProcessed;
                 }

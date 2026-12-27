@@ -73,6 +73,7 @@ typedef struct _FW_AP {
     UCHAR Akms;          /* FW_AP_*; 0 = PSK */
     BOOLEAN RsnTail;     /* PMKID count 0 and a BIP group management cipher behind the capabilities */
     BOOLEAN Vendor;      /* a vendor element behind the RSN element */
+    UCHAR Interface;     /* 0 station, 1 the second interface */
 } FW_AP;
 #define FW_AP_PSK 1u
 #define FW_AP_SAE 2u
@@ -94,6 +95,8 @@ VOID FwSetConnectScript(const FW_CONNECT_SCRIPT *Script);
 VOID FwSetReply(ULONG Command, LONG Status);
 VOID FwSetReplyPayload(ULONG Command, const UCHAR *Payload, ULONG Size);
 VOID FwQueueRxBad(ULONG DelayMs);
+/* The interface of the events and frames queued from now on: 0 is the station. */
+VOID FwSetInterface(UCHAR Interface);
 VOID FwSetDisconnect(LONG ReplyStatus, ULONG EventId);
 VOID FwQueueEvent(ULONG DelayMs, ULONG Id, USHORT Status);
 VOID FwQueueRx(ULONG DelayMs, const UCHAR *Frame, ULONG Length, ULONG Padding, BOOLEAN Bit24);

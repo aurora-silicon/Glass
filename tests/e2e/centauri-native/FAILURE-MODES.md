@@ -275,3 +275,24 @@ entries are about the driver around it.
   goes quiet, and awake again with the first exchange after the resume.
 - M10. The record or the answer to Windows says something else than what the
   firmware was told. Show: both agree with the commands, on and off.
+
+## N. The second interface of the firmware
+
+Written before the code, 2026-12-27. The firmware has a second interface, AWDL.
+It shares the control rings, the event numbers and the receive buffers with the
+station; only a byte in the control message and three bits in the receive footer
+tell them apart. The driver does not start AWDL yet. These entries keep its
+messages away from the station from the beginning.
+
+- N1. An event of the other interface is taken for one of the station: its link
+  start for a finished connect, its link end for a disconnect. Show: during a
+  join, during the handshake and on an open port nothing changes.
+- N2. A management frame of the other interface ends up in the scan results.
+  Show: the same frame is listed when it belongs to the station and not listed
+  when it belongs to the other interface.
+- N3. A data frame of the other interface is handed to Windows. Show: none is,
+  neither while the port is closed to data nor on an open port, and the
+  station's own frames next to it are.
+- N4. The receive buffer of such a frame is lost, so reception stops when all
+  are gone. Show: station frames still arrive after more of them than there are
+  buffers.
