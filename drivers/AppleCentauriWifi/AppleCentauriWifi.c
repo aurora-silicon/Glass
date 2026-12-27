@@ -255,9 +255,11 @@ ULONG WifiPowerSaveSnapshot(WIFI_DEVICE *W, ULONG *R) {
     WifiDataLockRelease(W, irql);
     return WIFI_POWER_SAVE_RECORD;
 }
-/* AppleCentauriWifiAwdlV1, ULONG[7], at the start and with the records above when
+/* AppleCentauriWifiAwdlV1, ULONG[9], at the start and with the records above when
  * WifiAwdl is 1: CWA1; window in MiB | rings open << 8; receive buffers; entries
- * of ring 18; malformed ones of it; entries of ring 78; of ring 79. */
+ * of ring 18; malformed ones of it; entries of ring 78; of ring 79; looks at one
+ * of them that found an index outside it; peers the firmware can have | its
+ * answer (0 not asked, 1 answered, 2 refused, 3 none) << 8. */
 ULONG WifiAwdlSnapshot(WIFI_DEVICE *W, ULONG *R) {
     KIRQL irql;
     R[0] = 0x31415743u;
@@ -265,6 +267,7 @@ ULONG WifiAwdlSnapshot(WIFI_DEVICE *W, ULONG *R) {
     R[2] = WifiRxSlots(W) - 1u;
     WifiDataLockAcquire(W, &irql);
     R[3] = W->AwdlRx; R[4] = W->AwdlRxBad; R[5] = W->AwdlTxDone; R[6] = W->AwdlEvents;
+    R[7] = W->AwdlBadIndex; R[8] = W->AwdlPeers | ((ULONG)W->AwdlAnswer << 8);
     WifiDataLockRelease(W, irql);
     return WIFI_AWDL_RECORD;
 }

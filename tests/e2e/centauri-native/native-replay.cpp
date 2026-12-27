@@ -611,9 +611,8 @@ static VOID AddEvent(FW_CONNECT_SCRIPT &S, ULONG At, ULONG Id, USHORT Status, co
     e.Rx = Rx;
     e.RxLength = Len;
 }
-/* Boot, scan and associate (status-0 association event only). */
-static BOOLEAN Associate(const char *Ids, ConnectRun *Out = NULL) {
-    if (!Boot()) return FALSE;
+/* After Boot: associate (status-0 association event only). */
+static BOOLEAN JoinKeyless(const char *Ids, ConnectRun *Out = NULL) {
     FW_CONNECT_SCRIPT s = Script(0);
     AddEvent(s, 5, 0x80000001, 0);
     FwSetConnectScript(&s);
@@ -625,6 +624,7 @@ static BOOLEAN Associate(const char *Ids, ConnectRun *Out = NULL) {
     if (Out) *Out = c;
     return ok;
 }
+static BOOLEAN Associate(const char *Ids, ConnectRun *Out = NULL) { return Boot() && JoinKeyless(Ids, Out); }
 static ULONG CountCommandsSince(ULONG Id, ULONG From) {
     ULONG n = 0;
     for (ULONG i = From; i < FwCommandCount(); ++i) n += FwCommand(i)->Id == Id;
@@ -633,12 +633,13 @@ static ULONG CountCommandsSince(ULONG Id, ULONG From) {
 /* E9: the confirmed ids plus the RXC/key/privacy ids (0x31 / 0x70031 privacy
  * probe, 0x33 RX classifier management, 0x30000 master key) and the Linux link
  * status (20), roam-scan-off (0x20016) and statistics (0xb0001) ids; the same set as
- * run.py KNOWN_COMMANDS. Covers every command since the last Boot. */
+ * run.py KNOWN_COMMANDS. 8 is known only on the second interface. Covers every
+ * command since the last Boot. */
 static BOOLEAN OnlyKnownCommands(void) {
     BOOLEAN known = TRUE;
     for (ULONG i = 0; i < FwCommandCount(); ++i) {
         ULONG id = FwCommand(i)->Id;
-        known = known && (id == 0 || id == 1 || id == 2 || id == 6 || id == 7 || id == 9 || id == 10 ||
+        known = known && (id == 0 || (id == 8 && FwCommand(i)->Bytes[13] == 1) || id == 1 || id == 2 || id == 6 || id == 7 || id == 9 || id == 10 ||
                           id == 19 || id == 20 || id == 43 || id == 49 || id == 51 || id == 52 ||
                           id == 65551 || id == 65537 || id == 131072 || id == 131073 || id == 131094 ||
                           id == 196608 || id == 458801 || id == 720897);

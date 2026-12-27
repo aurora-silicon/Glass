@@ -109,7 +109,7 @@ static void ScenarioInterfaceFrames(void) {
                 "on an open port: 1200 such frames later the station still receives");
     Teardown();
 }
-/* ------------------------------------------- its memory and rings (N5-N15) */
+/* ------------------------------------------- its memory and rings (N5-N20) */
 static const char AwdlName[] = "AppleCentauriWifiAwdlV1";
 /* Off: the value is absent, as after an installation. */
 static VOID AwdlBoot(ULONG On, ULONG Window) { SetTune(On ? "WifiAwdl" : NULL, On); FwSetWindow(Window); }
@@ -178,10 +178,11 @@ static void ScenarioAwdlOff(void) {
         ReplayCheck(id, open && StationReceives(0x35), "and the station receives");
         OsPump(11000);
         const OS_RECORD *r = OsLastRecord(AwdlName);
-        ReplayCheck(id, runs[i].On ? r && r->Length == 28 && !memcmp(r->Bytes, "CWA1", 4) && Get32(r->Bytes + 4) == 16 &&
-                                         Get32(r->Bytes + 8) == 511
+        ReplayCheck(id, runs[i].On ? r && r->Length == 36 && !memcmp(r->Bytes, "CWA1", 4) && Get32(r->Bytes + 4) == 16 &&
+                                         Get32(r->Bytes + 8) == 511 && !Get32(r->Bytes + 32)
                                    : !r,
-                    runs[i].On ? "the record says 16 MiB, no rings and 511 buffers" : "there is no record of it");
+                    runs[i].On ? "the record says 16 MiB, no rings, 511 buffers and not asked" : "there is no record of it");
+        ReplayCheck("N19", !FwCountCommand(8), "the firmware is not asked for the interface");
         Teardown();
     }
     AwdlDone();
@@ -242,8 +243,9 @@ static void ScenarioAwdlMemory(void) {
     Reconnect();
     OsPump(11000);
     const OS_RECORD *r = OsLastRecord(AwdlName);
-    ReplayCheck("N7", r && r->Length == 28 && Get32(r->Bytes + 4) == (32 | 1 << 8) && Get32(r->Bytes + 8) == 2047,
-                "the record says 32 MiB, rings open and 2047 buffers");
+    ReplayCheck("N7", r && r->Length == 36 && Get32(r->Bytes + 4) == (32 | 1 << 8) && Get32(r->Bytes + 8) == 2047 &&
+                          !Get32(r->Bytes + 28) && Get32(r->Bytes + 32) == (FW_AWDL_PEERS | 1 << 8),
+                "the record says 32 MiB, rings open, 2047 buffers and the peer limit");
     Teardown();
     AwdlDone();
 }
@@ -256,6 +258,12 @@ static BOOLEAN OtherFlood(BOOLEAN Data) {
         OsPump(12);
     }
     return OsRxCount() == from && FwRxNoBuffer() == noBuffer && FwRxPool(&first, &last) == 2047 && !FwFaulted();
+}
+static BOOLEAN ReceivesFrames(void) {
+    BOOLEAN all = TRUE;
+    OsForgetRx();
+    for (ULONG i = 0; i < 40; ++i) all = StationReceives(0x3e) && all;
+    return all;
 }
 static void ScenarioAwdlDrain(void) {
     Scenario("entries on the second interface's rings");
@@ -306,18 +314,80 @@ static void ScenarioAwdlDrain(void) {
                            Get32(r->Bytes + 24) == 3505,
                 "the record counts them");
     Teardown();
+    /* Its rings are no reason to end the station's session. */
     static const struct { USHORT Ring, Value; ULONG Array; } wild[] = {{210, 2048, 0}, {210, 0xffff, 2}, {194, 1024, 0},
                                                                        {194, 0xffff, 2}, {195, 0xffff, 0}, {195, 1024, 2}};
-    BOOLEAN faults = TRUE;
+    BOOLEAN alive = TRUE, still = TRUE, counted = TRUE, back = TRUE;
     for (ULONG i = 0; i < RTL_NUMBER_OF(wild); ++i) {
-        if (!Boot()) { Teardown(); break; }
-        BOOLEAN before = FwFaulted();
+        if (!PortOpened("N14")) { alive = FALSE; Teardown(); break; }
+        OsPump(300);
+        USHORT was = FwIndex(wild[i].Array, wild[i].Ring);
+        alive = ReceivesFrames() && alive;
         FwSetIndex(wild[i].Array, wild[i].Ring, wild[i].Value);
-        OsPump(150);
-        faults = faults && !before && FwFaulted();
+        alive = ReceivesFrames() && alive;
+        still = FwIndex(wild[i].Array, wild[i].Ring) == wild[i].Value && still;
+        alive = alive && !FwFaulted() && !FwRecoveryRequests();
+        OsPump(11000);
+        r = OsLastRecord(AwdlName);
+        counted = counted && r && Get32(r->Bytes + 28) && !Get32(r->Bytes + 12) && !Get32(r->Bytes + 20) && !Get32(r->Bytes + 24);
+        FwSetIndex(wild[i].Array, wild[i].Ring, was);
+        for (ULONG k = 0; k < 3; ++k) OtherFrame(1, f, n);
+        (VOID)FwOtherEvents(78, 3); (VOID)FwOtherEvents(79, 3);
+        OsPump(120);
+        back = back && FwIndex(2, 210) == FwIndex(0, 210) && FwIndex(2, 194) == FwIndex(0, 194) &&
+               FwIndex(2, 195) == FwIndex(0, 195) && FwIndex(0, 210) == 3 && FwIndex(0, 194) == 3 && !FwFaulted();
         Teardown();
     }
-    ReplayCheck("N14", faults, "an index outside one of the rings ends the session");
+    ReplayCheck("N14", alive, "an index outside one of the rings: no fault, and the station still receives");
+    ReplayCheck("N14", still, "it is left alone");
+    ReplayCheck("N14", counted, "the record counts it, and no entry");
+    ReplayCheck("N14", back, "a good index again: the ring is emptied");
+    AwdlDone();
+}
+/* What the firmware answers when it is asked for the second interface. */
+static struct { LONG Status; ULONG Size; UCHAR Bytes[16]; } AwdlAnswer;
+static VOID AwdlPolicy(void) {
+    FwSetReply(8, AwdlAnswer.Status);
+    if (AwdlAnswer.Status == 0 && AwdlAnswer.Size != MAXULONG) FwSetReplyPayload(8, AwdlAnswer.Bytes, AwdlAnswer.Size);
+}
+static BOOLEAN NoNewRings(void) { return !Opened(2, 18) && !Opened(2, 78) && !Opened(2, 79); }
+static void ScenarioAwdlQuestion(void) {
+    static const struct { LONG Status; ULONG Size; UCHAR Bytes[16]; ULONG Record; const char *Text; } answers[] = {
+        {5, 0, {0}, 2 << 8, "the question is refused"},
+        {0, 0, {0}, 1 << 8, "an empty answer"},
+        {0, 11, {0x05, 0xff, 3, 0, 1, 2, 3, 0x01, 0xfe, 0, 0}, 1 << 8, "an answer without the peer limit"},
+        {0, 7, {0x09, 0xfe, 3, 0, 0, 1, 1}, 1 << 8, "a peer limit of 0"},
+        {0, 9, {0x09, 0xfe, 0, 0, 0x05, 0xff, 1, 0, 9}, 1 << 8, "a peer limit without a value"},
+        {0, 5, {0x09, 0xfe, 2, 0, 7}, 1 << 8, "a peer limit longer than the answer"},
+        {0, 3, {0x09, 0xfe, 1}, 1 << 8, "half an entry"},
+        {FW_NONE, 0, {0}, 3 << 8, "no answer"}};
+    Scenario("asking for the second interface");
+    AwdlBoot(1, 0x2000000);
+    for (ULONG i = 0; i < RTL_NUMBER_OF(answers); ++i) {
+        const char *id = answers[i].Status == FW_NONE ? "N18" : "N17";
+        AwdlAnswer.Status = answers[i].Status; AwdlAnswer.Size = answers[i].Size;
+        memcpy(AwdlAnswer.Bytes, answers[i].Bytes, sizeof(AwdlAnswer.Bytes));
+        BOOLEAN up = Boot(FALSE, AwdlPolicy) && JoinKeyless(id);
+        if (up && answers[i].Status == FW_NONE) { FwAnswerLate(8); OsPump(200); }
+        up = up && FwCountCommand(8) == 1 && NoNewRings() && StationReceives(0x3f, FALSE) && !FwFaulted() && !FwRecoveryRequests();
+        OsPump(11000);
+        const OS_RECORD *r = OsLastRecord(AwdlName);
+        ReplayCheck(id, up && r && r->Length == 36 && Get32(r->Bytes + 4) == 32 && Get32(r->Bytes + 32) == answers[i].Record,
+                    answers[i].Text);
+        Teardown();
+    }
+    if (!Associate("N19")) { Teardown(); AwdlDone(); return; }
+    const FW_RING_OPEN *first = Opened(2, 18);
+    LONG at = FwFindCommand(8, 0);
+    ReplayCheck("N19", FwCountCommand(8) == 1 && at >= 0 && FwCommand((ULONG)at)->Bytes[13] == 1 && FwCommand((ULONG)at)->Size == 24 &&
+                           first && first->Commands > (ULONG)at && Opened(2, 78) && Opened(2, 79),
+                "one empty command 8 on interface 1, before the first of the rings");
+    ReplayCheck("N20", Keyed(), "the handshake completes");
+    OsPump(500);
+    BOOLEAN station = TRUE;
+    for (ULONG i = 0; i < FwCommandCount(); ++i) station = station && (FwCommand(i)->Id == 8 || !FwCommand(i)->Bytes[13]);
+    ReplayCheck("N20", station && FwCommandCount() > 10, "every other command has interface 0");
+    Teardown();
     AwdlDone();
 }
 static void ScenarioAwdlPrepare(void) {
@@ -356,5 +426,6 @@ static void InterfaceScenarios(void) {
     ScenarioAwdlOff();
     ScenarioAwdlMemory();
     ScenarioAwdlDrain();
+    ScenarioAwdlQuestion();
     ScenarioAwdlPrepare();
 }

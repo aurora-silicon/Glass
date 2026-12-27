@@ -30,6 +30,7 @@ SIZE_T PoolUsed(void);
 
 /* ----------------------------------------------------- firmware model */
 #define FW_NONE (-1)
+#define FW_AWDL_PEERS 7u /* the peer limit in the answer to command 8 */
 typedef struct _FW_EVENT {
     ULONG AtMs;          /* after the 131072 command is seen */
     ULONG Id;            /* 0x80000000 complete, 0x80000001 association, 0x80000003/4 disconnect */
@@ -62,6 +63,7 @@ typedef struct _FW_RING_OPEN {
     USHORT Id;
     ULONG Offset;
     USHORT Length;
+    ULONG Commands;      /* the firmware had this many commands by then */
     UCHAR Bytes[0x34 + 10];
 } FW_RING_OPEN;
 typedef struct _FW_AP {
@@ -96,6 +98,7 @@ VOID FwSetAps(const FW_AP *Aps, ULONG Count);
 VOID FwSetConnectScript(const FW_CONNECT_SCRIPT *Script);
 VOID FwSetReply(ULONG Command, LONG Status);
 VOID FwSetReplyPayload(ULONG Command, const UCHAR *Payload, ULONG Size);
+VOID FwAnswerLate(ULONG Command);
 VOID FwQueueRxBad(ULONG DelayMs);
 /* The interface of the events and frames queued from now on: 0 is the station. */
 VOID FwSetInterface(UCHAR Interface);

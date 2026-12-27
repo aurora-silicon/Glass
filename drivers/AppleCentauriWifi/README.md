@@ -124,18 +124,24 @@ does not start it yet. What is there so far: the station ignores the second
 interface's events, management frames and data frames, and with `WifiAwdl` = 1
 the driver prepares what the interface needs. It asks the bus for 32 MiB of
 shared memory instead of 16, moves the receive buffers to the second half and has
-2047 of them instead of 511 (both interfaces share them), and opens three more
-completion rings: 18 (receive), 78 (transmit) and 79 (other events). Entries on
-them are taken and counted, and the buffers go back.
+2047 of them instead of 511 (both interfaces share them). Then it asks the
+firmware for the interface's start values (command 8). If the answer names a
+number of peers, the driver opens three more completion rings: 18 (receive), 78
+(transmit) and 79 (other events). Entries on them are taken and counted, and the
+buffers go back. A bad index on one of these rings is counted and the ring left
+alone; it does not disturb Wi-Fi.
 
 **Off by default and not run on hardware yet.** Without the value the firmware
 sees the same memory, rings and buffers as before. If the bus cannot give 32 MiB,
 the driver starts as it does without the value. Each of the three rings adds
-100 ms to the start.
+100 ms to the start; a firmware that does not answer the question adds 1.5 s and
+gets no rings.
 
-`AppleCentauriWifiAwdlV1` (7 DWORDs, written at the start and with the records
+`AppleCentauriWifiAwdlV1` (9 DWORDs, written at the start and with the records
 above when the value is 1): CWA1; window in MiB | rings open << 8; receive
-buffers; entries of ring 18; malformed ones of it; entries of ring 78; of ring 79.
+buffers; entries of ring 18; malformed ones of it; entries of ring 78; of ring 79;
+looks at one of these rings that found an index outside it; peers the firmware can
+have | its answer (0 not asked, 1 answered, 2 refused, 3 none) << 8.
 
 Section N of the rig's `FAILURE-MODES.md` covers all of this.
 
