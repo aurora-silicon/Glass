@@ -17,6 +17,19 @@
 #include "../AppleRtkit/AppleAscCore.h"
 #include "../AppleRtkit/AppleRtkitRuntimeCore.h"
 
+#define APPLE_PMP_MAX_LOGICAL_CPUS 64u
+
+typedef struct _APPLE_PMP_CPU_PERF_INFO {
+    LARGE_INTEGER IdleTime;
+    LARGE_INTEGER KernelTime;
+    LARGE_INTEGER UserTime;
+    LARGE_INTEGER DpcTime;
+    LARGE_INTEGER InterruptTime;
+    ULONG         InterruptCount;
+} APPLE_PMP_CPU_PERF_INFO;
+
+C_ASSERT(sizeof(APPLE_PMP_CPU_PERF_INFO) == 48u);
+
 typedef struct _APPLE_PMP_MMIO {
     PVOID  Base;
     ULONG  Length;
@@ -41,6 +54,17 @@ typedef struct _APPLE_PMP_DEVICE_CONTEXT {
     APPLE_PMP_MMIO Sram;
     APPLE_PMP_MMIO Ptd;
     APPLE_PMP_MMIO DartMmio;
+    APPLE_PMP_MMIO PmcVoters;
+    APPLE_PMP_MMIO PmcRails;
+
+    /* T6050 PMC voter saved-state for PMP rail enable + reversible CLPC override */
+    BOOLEAN PmcPmpEnabled;
+    ULONG   PmcPmpEnableBitsSet[4];
+    BOOLEAN PmcRaised;
+    ULONG   PmcRaisedAgent;
+    ULONG   PmcFloorBitsChanged;
+    ULONG   PmcFloorBitsPrev;
+    ULONG   PmcEnableBitsSet[4];
 
     /* Core subsystems */
     const struct apple_pmp_soc_profile *Profile;
@@ -67,6 +91,14 @@ typedef struct _APPLE_PMP_DEVICE_CONTEXT {
     INT32   LastError;
     ULONG   TelemetryTickCount;
     ULONG   TempsWaitTicks;     /* Poll ticks until the next search step */
+
+    /* Periodic per-CPU utilization state for CPU memory floor governor */
+    APPLE_PMP_CPU_PERF_INFO CpuPerfPrev[APPLE_PMP_MAX_LOGICAL_CPUS];
+    APPLE_PMP_CPU_PERF_INFO CpuPerfCur[APPLE_PMP_MAX_LOGICAL_CPUS];
+    ULONG   CpuPerfCount;
+    BOOLEAN CpuPerfValid;
+    ULONG   CpuMaxBusyPct;
+    ULONG   CpuAggBusyPct;
 } APPLE_PMP_DEVICE_CONTEXT, *PAPPLE_PMP_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_PMP_DEVICE_CONTEXT, ApplePmpGetContext)

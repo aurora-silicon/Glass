@@ -8,9 +8,10 @@
 #define SOC_DEV_REC_SIZE       0x7Cu
 #define SOC_DEV_NAME_OFF       0x74u
 #define SOC_DEV_DVFS_OFF       0x2Cu
-#define MCACHE_STREAM_REC_SIZE 44u
-#define MCACHE_MODE_DYNAMIC    3u
-#define MCACHE_MAX_QUOTA_REQ   0x0FFFu
+#define MCACHE_STREAM_REC_SIZE     44u
+#define MCACHE_STREAM_REC_SIZE_V2  48u
+#define MCACHE_MODE_DYNAMIC        3u
+#define MCACHE_MAX_QUOTA_REQ       0x0FFFu
 
 /* 30 ms tick constants matching Linux pmp-floor-gov.h */
 #define FLOOR_RAISE_TICKS     2u  /* 60 ms consecutive demand */
@@ -263,7 +264,9 @@ void apple_pmp_report_init(struct apple_pmp_report *rep,
 
             if (dvfs_sel != 0u) {
                 bool is_cpu = name_eq8(nm, "EACC0") || name_eq8(nm, "EACC") ||
-                              name_eq8(nm, "PACC0") || name_eq8(nm, "PACC1");
+                              name_eq8(nm, "MACC0") || name_eq8(nm, "MACC1") ||
+                              name_eq8(nm, "PACC0") || name_eq8(nm, "PACC1") ||
+                              name_eq8(nm, "PACC");
                 if (is_cpu && rep->has_soc_dvfs &&
                     dvfs_ord < rep->soc_dvfs_count &&
                     rep->cpu_client_count < APPLE_PMP_MAX_CPU_CLIENTS) {
@@ -273,7 +276,9 @@ void apple_pmp_report_init(struct apple_pmp_report *rep,
                     c->name[8] = '\0';
                     c->soc_dev_index = i;
                     c->dvfs_entry = rep->soc_dvfs_base + dvfs_ord;
-                    if (name_eq8(nm, "PACC0"))
+                    if (rep->cpu_c21_domain == 0u)
+                        rep->cpu_c21_domain = load_le32(r + 0x1Cu);
+                    if (name_eq8(nm, "PACC0") || name_eq8(nm, "PACC"))
                         rep->pacc0_client_idx = (int32_t)rep->cpu_client_count;
                     rep->cpu_client_count++;
                 }
@@ -297,23 +302,54 @@ void apple_pmp_report_init(struct apple_pmp_report *rep,
         rep->mc_cmd_ack_count = load_le32(prop);
 
     prop = AuraPmpFindProp(handoff_blob, "mcache-stream", &prop_len);
-    if (prop != NULL && prop_len >= MCACHE_STREAM_REC_SIZE &&
-        (prop_len % MCACHE_STREAM_REC_SIZE) == 0u) {
-        uint32_t count = prop_len / MCACHE_STREAM_REC_SIZE;
-        uint32_t seen_mask = 0u;
-        uint32_t i;
-        for (i = 0; i < count; i++) {
-            const uint8_t *r = prop + i * MCACHE_STREAM_REC_SIZE;
-            uint32_t grp  = load_le32(r + 0x0Cu);
-            uint32_t mode = load_le32(r + 0x18u);
-            if (grp >= 32u)
-                continue;
-            /* Match PMP firmware first-occurrence deduplication per quota group. */
-            if ((seen_mask & (1u << grp)) != 0u)
-                continue;
-            seen_mask |= (1u << grp);
-            if (mode == MCACHE_MODE_DYNAMIC)
-                rep->mc_dynamic_group_mask |= (1u << grp);
+    if (prop != NULL && prop_len >= MCACHE_STREAM_REC_SIZE) {
+        /* Detect 44-byte (M1-M4: mode at +0x18) vs 48-byte (T6050: mode at +0x1C)
+         * mcache-stream records by validating every record's mode in {1, 2, 3}. */
+        uint32_t rec_size = 0u;
+        uint32_t mode_off = 0u;
+        static const uint32_t kStrides[2]  = { MCACHE_STREAM_REC_SIZE, MCACHE_STREAM_REC_SIZE_V2 };
+        static const uint32_t kModeOffs[2] = { 0x18u, 0x1Cu };
+        uint32_t k;
+        for (k = 0u; k < 2u; k++) {
+            if ((prop_len % kStrides[k]) == 0u) {
+                uint32_t cnt = prop_len / kStrides[k];
+                bool all_valid = (cnt > 0u);
+                uint32_t j;
+                for (j = 0u; j < cnt; j++) {
+                    uint32_t m = load_le32(prop + j * kStrides[k] + kModeOffs[k]);
+                    if (m < 1u || m > 3u) {
+                        all_valid = false;
+                        break;
+                    }
+                }
+                if (all_valid) {
+                    rec_size = kStrides[k];
+                    mode_off = kModeOffs[k];
+                    break;
+                }
+            }
+        }
+        if (rec_size == 0u && (prop_len % MCACHE_STREAM_REC_SIZE) == 0u) {
+            rec_size = MCACHE_STREAM_REC_SIZE;
+            mode_off = 0x18u;
+        }
+        if (rec_size != 0u) {
+            uint32_t count = prop_len / rec_size;
+            uint32_t seen_mask = 0u;
+            uint32_t i;
+            for (i = 0; i < count; i++) {
+                const uint8_t *r = prop + i * rec_size;
+                uint32_t grp  = load_le32(r + 0x0Cu);
+                uint32_t mode = load_le32(r + mode_off);
+                if (grp >= 32u)
+                    continue;
+                /* Match PMP firmware first-occurrence deduplication per quota group. */
+                if ((seen_mask & (1u << grp)) != 0u)
+                    continue;
+                seen_mask |= (1u << grp);
+                if (mode == MCACHE_MODE_DYNAMIC)
+                    rep->mc_dynamic_group_mask |= (1u << grp);
+            }
         }
     }
 
@@ -757,6 +793,27 @@ static void write_floor_word(struct apple_pmp_report *rep, uint64_t word)
     } else if (rep->pacc0_client_idx >= 0) {
         ptd_write64(rep, rep->cpu_clients[rep->pacc0_client_idx].dvfs_entry, word);
     }
+    if (rep->agx_has_dvfs && rep->agx_enabled &&
+        rep->agx_c21_domain == rep->afr_domain_id && rep->afr_max_state > 0u) {
+        bool want_agx = (word != APPLE_PMP_FLOOR_VALID) &&
+                        (rep->gpu_busy || rep->floor_override == APPLE_PMP_FLOOR_OVERRIDE_RAISE);
+        if (want_agx) {
+            uint8_t afr_lvl = rep->afr_max_state;
+            uint8_t soc_lvl = (rep->agx_c22_domain != 0u &&
+                               rep->agx_c22_domain == rep->cpu_c21_domain)
+                                  ? rep->floor_c21 : 0u;
+            uint64_t agx_word = encode_floor_word5(afr_lvl, soc_lvl, 0u, 0u, rep->floor_c25);
+            if (!rep->agx_dvfs_raised || rep->agx_dvfs_word != agx_word) {
+                ptd_write64(rep, rep->agx_dvfs_entry, agx_word);
+                rep->agx_dvfs_word = agx_word;
+                rep->agx_dvfs_raised = true;
+            }
+        } else if (rep->agx_dvfs_raised) {
+            ptd_write64(rep, rep->agx_dvfs_entry, APPLE_PMP_FLOOR_VALID);
+            rep->agx_dvfs_word = APPLE_PMP_FLOOR_VALID;
+            rep->agx_dvfs_raised = false;
+        }
+    }
     rep->floor_desired_word = word;
 }
 
@@ -818,6 +875,15 @@ void apple_pmp_report_set_gpu_busy(struct apple_pmp_report *rep, bool busy)
         rep->hold_ticks = FLOOR_HOLD_TICKS;
 }
 
+void apple_pmp_report_set_cpu_busy(struct apple_pmp_report *rep, bool busy)
+{
+    if (rep == NULL)
+        return;
+    rep->cpu_busy = busy;
+    if (busy)
+        rep->hold_ticks = FLOOR_HOLD_TICKS;
+}
+
 void apple_pmp_report_set_floor_override(struct apple_pmp_report *rep,
                                          uint32_t mode,
                                          uint8_t c21,
@@ -868,8 +934,10 @@ void apple_pmp_report_tick_30ms(struct apple_pmp_report *rep)
     /* Check confirmation deadline for a pending raise on floor_confirm chips (T6031/T6030/T8122). */
     if (rep->floor_confirm_pending) {
         uint64_t ds0 = rep->last_dvfs_state0;
+        uint32_t c21_shift = (rep->cpu_c21_domain >= 1u && rep->cpu_c21_domain <= 16u)
+                                 ? (rep->cpu_c21_domain - 1u) * 4u : 4u;
         uint8_t got25 = (uint8_t)(ds0 & 0xFu);
-        uint8_t got21 = (uint8_t)((ds0 >> 4) & 0xFu);
+        uint8_t got21 = (uint8_t)((ds0 >> c21_shift) & 0xFu);
         if (got25 >= rep->floor_c25 && got21 >= rep->floor_c21) {
             rep->floor_confirm_pending = false;
             rep->floor_confirm_count++;
@@ -895,7 +963,8 @@ void apple_pmp_report_tick_30ms(struct apple_pmp_report *rep)
     } else if (rep->floor_override == APPLE_PMP_FLOOR_OVERRIDE_DROP) {
         want_raise = false;
     } else {
-        if (rep->gpu_busy) {
+        bool any_busy = rep->gpu_busy || rep->cpu_busy;
+        if (any_busy) {
             rep->demand_streak++;
             rep->hold_ticks = FLOOR_HOLD_TICKS;
         } else {
@@ -905,7 +974,7 @@ void apple_pmp_report_tick_30ms(struct apple_pmp_report *rep)
         }
 
         if (rep->floor_raised) {
-            want_raise = (rep->gpu_busy || rep->hold_ticks > 0u);
+            want_raise = (any_busy || rep->hold_ticks > 0u);
         } else {
             want_raise = (rep->demand_streak >= FLOOR_RAISE_TICKS);
         }
@@ -927,6 +996,11 @@ void apple_pmp_report_tick_30ms(struct apple_pmp_report *rep)
             rep->floor_confirm_pending = false;
             rep->cooldown_ticks = FLOOR_COOLDOWN_TICKS;
         }
+    } else if (want_raise && rep->floor_raised && rep->agx_has_dvfs && rep->agx_enabled &&
+               rep->agx_c21_domain == rep->afr_domain_id && rep->afr_max_state > 0u) {
+        bool want_agx = rep->gpu_busy || rep->floor_override == APPLE_PMP_FLOOR_OVERRIDE_RAISE;
+        if (want_agx != rep->agx_dvfs_raised)
+            write_floor_word(rep, rep->floor_on_word);
     }
 }
 
@@ -936,6 +1010,7 @@ void apple_pmp_report_quiesce_floors(struct apple_pmp_report *rep)
         return;
 
     rep->gpu_busy = false;
+    rep->cpu_busy = false;
     rep->demand_streak = 0u;
     rep->hold_ticks = 0u;
     rep->floor_confirm_pending = false;

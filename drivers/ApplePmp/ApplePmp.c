@@ -14,6 +14,38 @@
 
 #define PMP_POOL_TAG 'pmPA'
 
+/* T6050 / T6051 PMC voter & rail windows (from live J714s /arm-io/disp0 reg[4]
+ * 0x286700000 + 0x114000, matching T8142 0x382700000 / 0x382806000 layout). */
+#define T6050_PMC_VOTERS_PA        UINT64_C(0x286700000)
+#define T6050_PMC_VOTERS_SIZE      0x14000u
+#define T6050_PMC_RAILS_PA         UINT64_C(0x286806000)
+#define T6050_PMC_RAILS_SIZE       0x3000u
+#define T6050_PMC_RAILS_STATE_OFF  0x0000u
+#define T6050_PMC_RAILS_ENABLE_OFF 0x2000u
+#define T6050_PMC_AGENTS           5u
+#define T6050_PMC_RAILS            4u
+#define T6050_PMC_AGENT_STRIDE     0x4000u
+#define T6050_PMC_AGENT_PMP        0u
+
+#define APPLE_PMP_SYS_PROC_PERF_INFO_CLASS 8u
+#define APPLE_PMP_CPU_SAMPLE_TICKS         4u   /* ~120 ms window (~8 OS clock ticks) */
+#define APPLE_PMP_CPU_BUSY_CORE_PCT        70u
+#define APPLE_PMP_CPU_BUSY_AGG_PCT         100u
+
+NTSYSAPI
+NTSTATUS
+NTAPI
+ZwQuerySystemInformation(
+    _In_ ULONG SystemInformationClass,
+    _Out_writes_bytes_opt_(SystemInformationLength) PVOID SystemInformation,
+    _In_ ULONG SystemInformationLength,
+    _Out_opt_ PULONG ReturnLength);
+
+static VOID PmcEnablePmpAgentLocked(PAPPLE_PMP_DEVICE_CONTEXT Ctx);
+static VOID PmcRestorePmpAgentLocked(PAPPLE_PMP_DEVICE_CONTEXT Ctx);
+static VOID PmcRestoreLocked(PAPPLE_PMP_DEVICE_CONTEXT Ctx);
+static VOID SampleCpuDemandLocked(PAPPLE_PMP_DEVICE_CONTEXT Ctx);
+
 #define PMP_LOG(_level, _fmt, ...) \
     KdPrintEx((DPFLTR_IHVDRIVER_ID, (_level), "ApplePmp: " _fmt, __VA_ARGS__))
 
@@ -57,6 +89,8 @@ ApplePmpDisplayStateCallback(
         WdfWaitLockAcquire(ctx->Lock, NULL);
         if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) == 0 &&
             ctx->Running && ctx->Ready && !ctx->Crashed && !ctx->Suspended) {
+            ctx->CpuPerfValid = FALSE;
+            PmcRestoreLocked(ctx);
             apple_pmp_report_quiesce_floors(&ctx->Report);
         }
         WdfWaitLockRelease(ctx->Lock);
@@ -550,6 +584,9 @@ static VOID PersistTelemetry(PAPPLE_PMP_DEVICE_CONTEXT Ctx)
     WriteRegDword(key, L"FloorClass21", Ctx->Report.floor_c21);
     WriteRegDword(key, L"FloorClass25", Ctx->Report.floor_c25);
     WriteRegDword(key, L"GpuBusy", Ctx->Report.gpu_busy ? 1u : 0u);
+    WriteRegDword(key, L"CpuBusy", Ctx->Report.cpu_busy ? 1u : 0u);
+    WriteRegDword(key, L"CpuMaxBusyPct", Ctx->CpuMaxBusyPct);
+    WriteRegDword(key, L"CpuAggBusyPct", Ctx->CpuAggBusyPct);
     WriteRegDword(key, L"DartLocked", Ctx->Dart.locked ? 1u : 0u);
     WriteRegDword(key, L"DartFourLevel", Ctx->Dart.four_level ? 1u : 0u);
     WriteRegDword(key, L"DartParams3", Ctx->Dart.hw_params3);
@@ -578,6 +615,25 @@ static VOID PersistTelemetry(PAPPLE_PMP_DEVICE_CONTEXT Ctx)
     WriteRegQword(key, L"PtdSocDevBwr3", Ctx->Report.last_soc_bwr[3]);
     WriteRegDword(key, L"TempSensors", Ctx->Temps.records);
     WriteRegDword(key, L"TempSearches", Ctx->Temps.passes);
+    if (Ctx->PmcVoters.Base != NULL && Ctx->PmcRails.Base != NULL) {
+        WriteRegDword(key, L"PmcMapped", 1u);
+        WriteRegDword(key, L"PmcPmpEnabled", Ctx->PmcPmpEnabled ? 1u : 0u);
+        WriteRegDword(key, L"PmcRaised", Ctx->PmcRaised ? 1u : 0u);
+        WriteRegDword(key, L"PmcFloor0", MmioRead32(&Ctx->PmcVoters, 0u * T6050_PMC_AGENT_STRIDE));
+        WriteRegDword(key, L"PmcFloor1", MmioRead32(&Ctx->PmcVoters, 1u * T6050_PMC_AGENT_STRIDE));
+        WriteRegDword(key, L"PmcFloor2", MmioRead32(&Ctx->PmcVoters, 2u * T6050_PMC_AGENT_STRIDE));
+        WriteRegDword(key, L"PmcFloor3", MmioRead32(&Ctx->PmcVoters, 3u * T6050_PMC_AGENT_STRIDE));
+        WriteRegDword(key, L"PmcFloor4", MmioRead32(&Ctx->PmcVoters, 4u * T6050_PMC_AGENT_STRIDE));
+        WriteRegDword(key, L"PmcState0", MmioRead32(&Ctx->PmcRails, T6050_PMC_RAILS_STATE_OFF + 0u * 4u));
+        WriteRegDword(key, L"PmcState1", MmioRead32(&Ctx->PmcRails, T6050_PMC_RAILS_STATE_OFF + 1u * 4u));
+        WriteRegDword(key, L"PmcState2", MmioRead32(&Ctx->PmcRails, T6050_PMC_RAILS_STATE_OFF + 2u * 4u));
+        WriteRegDword(key, L"PmcState3", MmioRead32(&Ctx->PmcRails, T6050_PMC_RAILS_STATE_OFF + 3u * 4u));
+        WriteRegDword(key, L"PmcState4", MmioRead32(&Ctx->PmcRails, T6050_PMC_RAILS_STATE_OFF + 4u * 4u));
+        WriteRegDword(key, L"PmcEnable0", MmioRead32(&Ctx->PmcRails, T6050_PMC_RAILS_ENABLE_OFF + 0u * 4u));
+        WriteRegDword(key, L"PmcEnable1", MmioRead32(&Ctx->PmcRails, T6050_PMC_RAILS_ENABLE_OFF + 1u * 4u));
+        WriteRegDword(key, L"PmcEnable2", MmioRead32(&Ctx->PmcRails, T6050_PMC_RAILS_ENABLE_OFF + 2u * 4u));
+        WriteRegDword(key, L"PmcEnable3", MmioRead32(&Ctx->PmcRails, T6050_PMC_RAILS_ENABLE_OFF + 3u * 4u));
+    }
     ZwClose(key);
 }
 
@@ -607,6 +663,241 @@ static VOID SearchTempsLocked(PAPPLE_PMP_DEVICE_CONTEXT Ctx)
         PMP_LOG(DPFLTR_WARNING_LEVEL, "no temperature records in SRAM (%u candidates)\n",
                 t->candidates);
     }
+}
+
+static VOID PmcEnablePmpAgentLocked(PAPPLE_PMP_DEVICE_CONTEXT Ctx)
+{
+    const uint32_t pmpBit = 1u << T6050_PMC_AGENT_PMP;
+    uint32_t r;
+
+    if (Ctx->PmcVoters.Base == NULL || Ctx->PmcRails.Base == NULL)
+        return;
+
+    /*
+     * On T6050/T6051, iBoot leaves PMC_RAIL_ENABLE[0..3] (DCS, SOC, DISP, DISP2)
+     * at 0 so PMC ignores PMP's live votes at 0x286700000 and clamps DRAM at
+     * state 0 (~44 GB/s). Enable agent 0 (PMP) once PMP is Ready so hardware
+     * honours PMP's dynamic DVFS votes.
+     */
+    for (r = 0u; r < T6050_PMC_RAILS; r++) {
+        uint32_t enOff = T6050_PMC_RAILS_ENABLE_OFF + r * 4u;
+        uint32_t en = MmioRead32(&Ctx->PmcRails, enOff);
+        if ((en & pmpBit) == 0u) {
+            MmioWrite32(&Ctx->PmcRails, enOff, en | pmpBit);
+            if ((MmioRead32(&Ctx->PmcRails, enOff) & pmpBit) != 0u)
+                Ctx->PmcPmpEnableBitsSet[r] |= pmpBit;
+        }
+    }
+    Ctx->PmcPmpEnabled = TRUE;
+}
+
+static VOID PmcRestorePmpAgentLocked(PAPPLE_PMP_DEVICE_CONTEXT Ctx)
+{
+    uint32_t r;
+
+    if (!Ctx->PmcPmpEnabled || Ctx->PmcRails.Base == NULL)
+        return;
+
+    for (r = 0u; r < T6050_PMC_RAILS; r++) {
+        if (Ctx->PmcPmpEnableBitsSet[r] != 0u) {
+            uint32_t enOff = T6050_PMC_RAILS_ENABLE_OFF + r * 4u;
+            uint32_t now = MmioRead32(&Ctx->PmcRails, enOff);
+            uint32_t val = now & ~Ctx->PmcPmpEnableBitsSet[r];
+            if (val != now)
+                MmioWrite32(&Ctx->PmcRails, enOff, val);
+            Ctx->PmcPmpEnableBitsSet[r] = 0u;
+        }
+    }
+    Ctx->PmcPmpEnabled = FALSE;
+}
+
+static VOID SampleCpuDemandLocked(PAPPLE_PMP_DEVICE_CONTEXT Ctx)
+{
+    ULONG retLen = 0u;
+    NTSTATUS st;
+    ULONG count;
+    ULONG i;
+
+    if (!Ctx->Ready || !Ctx->Report.floor_supported || Ctx->Report.floor_faulted)
+        return;
+
+    /* Sample every ~120 ms (~8 OS timer ticks) to avoid 15.6 ms tick quantization noise. */
+    if (Ctx->CpuPerfValid && (Ctx->TelemetryTickCount % APPLE_PMP_CPU_SAMPLE_TICKS) != 0u)
+        return;
+
+    st = ZwQuerySystemInformation(APPLE_PMP_SYS_PROC_PERF_INFO_CLASS,
+                                  Ctx->CpuPerfCur,
+                                  sizeof(Ctx->CpuPerfCur),
+                                  &retLen);
+    if (!NT_SUCCESS(st) || retLen < sizeof(APPLE_PMP_CPU_PERF_INFO)) {
+        Ctx->CpuPerfValid = FALSE;
+        apple_pmp_report_set_cpu_busy(&Ctx->Report, FALSE);
+        return;
+    }
+
+    count = retLen / sizeof(APPLE_PMP_CPU_PERF_INFO);
+    if (count > APPLE_PMP_MAX_LOGICAL_CPUS)
+        count = APPLE_PMP_MAX_LOGICAL_CPUS;
+
+    if (Ctx->CpuPerfValid && Ctx->CpuPerfCount == count) {
+        ULONGLONG maxPct = 0u;
+        ULONGLONG sumBusy = 0u;
+        ULONGLONG sumTotal = 0u;
+        ULONG validCpus = 0u;
+        ULONGLONG aggPct = 0u;
+        ULONGLONG avgTotal = 0u;
+
+        /* First pass: compute mean elapsed ticks across active CPUs. */
+        for (i = 0u; i < count; i++) {
+            LONGLONG dKern = Ctx->CpuPerfCur[i].KernelTime.QuadPart -
+                             Ctx->CpuPerfPrev[i].KernelTime.QuadPart;
+            LONGLONG dUser = Ctx->CpuPerfCur[i].UserTime.QuadPart -
+                             Ctx->CpuPerfPrev[i].UserTime.QuadPart;
+            LONGLONG dTotal = dKern + dUser;
+            if (dTotal > 0) {
+                sumTotal += (ULONGLONG)dTotal;
+                validCpus++;
+            }
+        }
+        if (validCpus > 0u)
+            avgTotal = sumTotal / (ULONGLONG)validCpus;
+
+        for (i = 0u; i < count; i++) {
+            LONGLONG dIdle = Ctx->CpuPerfCur[i].IdleTime.QuadPart -
+                             Ctx->CpuPerfPrev[i].IdleTime.QuadPart;
+            LONGLONG dKern = Ctx->CpuPerfCur[i].KernelTime.QuadPart -
+                             Ctx->CpuPerfPrev[i].KernelTime.QuadPart;
+            LONGLONG dUser = Ctx->CpuPerfCur[i].UserTime.QuadPart -
+                             Ctx->CpuPerfPrev[i].UserTime.QuadPart;
+            LONGLONG dTotal = dKern + dUser;
+
+            if (dIdle < 0)
+                dIdle = 0;
+            if (dTotal <= 0)
+                continue;
+            if (dIdle > dTotal)
+                dIdle = dTotal;
+
+            {
+                ULONGLONG busy = (ULONGLONG)(dTotal - dIdle);
+                ULONGLONG total = (ULONGLONG)dTotal;
+                sumBusy += busy;
+                /* Ignore single-tick wakes on parked cores when finding peak core load. */
+                if (avgTotal > 0u && total >= (avgTotal / 2u)) {
+                    ULONGLONG pct = (busy * 100ULL) / total;
+                    if (pct > maxPct)
+                        maxPct = pct;
+                }
+            }
+        }
+
+        if (avgTotal > 0u)
+            aggPct = (sumBusy * 100ULL) / avgTotal;
+
+        Ctx->CpuMaxBusyPct = (ULONG)(maxPct > 100ULL ? 100ULL : maxPct);
+        Ctx->CpuAggBusyPct = (ULONG)(aggPct > 6400ULL ? 6400ULL : aggPct);
+        apple_pmp_report_set_cpu_busy(
+            &Ctx->Report,
+            (Ctx->CpuMaxBusyPct >= APPLE_PMP_CPU_BUSY_CORE_PCT ||
+             Ctx->CpuAggBusyPct >= APPLE_PMP_CPU_BUSY_AGG_PCT));
+    }
+
+    RtlCopyMemory(Ctx->CpuPerfPrev, Ctx->CpuPerfCur,
+                  count * sizeof(APPLE_PMP_CPU_PERF_INFO));
+    Ctx->CpuPerfCount = count;
+    Ctx->CpuPerfValid = TRUE;
+}
+
+static VOID PmcRestoreLocked(PAPPLE_PMP_DEVICE_CONTEXT Ctx)
+{
+    uint32_t r;
+
+    if (!Ctx->PmcRaised || Ctx->PmcVoters.Base == NULL || Ctx->PmcRails.Base == NULL)
+        return;
+
+    if (Ctx->PmcFloorBitsChanged != 0u && Ctx->PmcRaisedAgent < T6050_PMC_AGENTS) {
+        uint32_t off = Ctx->PmcRaisedAgent * T6050_PMC_AGENT_STRIDE;
+        uint32_t now = MmioRead32(&Ctx->PmcVoters, off);
+        uint32_t val = (now & ~Ctx->PmcFloorBitsChanged) |
+                       (Ctx->PmcFloorBitsPrev & Ctx->PmcFloorBitsChanged);
+        if (val != now)
+            MmioWrite32(&Ctx->PmcVoters, off, val);
+    }
+    for (r = 0u; r < T6050_PMC_RAILS; r++) {
+        if (Ctx->PmcEnableBitsSet[r] != 0u) {
+            uint32_t off = T6050_PMC_RAILS_ENABLE_OFF + r * 4u;
+            uint32_t now = MmioRead32(&Ctx->PmcRails, off);
+            uint32_t val = now & ~Ctx->PmcEnableBitsSet[r];
+            if (val != now)
+                MmioWrite32(&Ctx->PmcRails, off, val);
+            Ctx->PmcEnableBitsSet[r] = 0u;
+        }
+    }
+    Ctx->PmcFloorBitsChanged = 0u;
+    Ctx->PmcFloorBitsPrev = 0u;
+    Ctx->PmcRaised = FALSE;
+}
+
+static int PmcRaiseLocked(PAPPLE_PMP_DEVICE_CONTEXT Ctx,
+                          uint32_t Agent,
+                          uint32_t RailMask,
+                          uint32_t FloorWord)
+{
+    uint32_t agentBit;
+    uint32_t mask = 0u;
+    uint32_t want = 0u;
+    uint32_t r;
+    uint32_t off;
+    uint32_t old;
+    uint32_t val;
+
+    if (Ctx->PmcVoters.Base == NULL || Ctx->PmcRails.Base == NULL)
+        return -19;
+    if (Agent >= T6050_PMC_AGENTS || (RailMask & 0xFu) == 0u)
+        return -22;
+
+    if (Ctx->PmcRaised)
+        PmcRestoreLocked(Ctx);
+
+    agentBit = 1u << Agent;
+    for (r = 0u; r < T6050_PMC_RAILS; r++) {
+        if ((RailMask & (1u << r)) == 0u)
+            continue;
+        mask |= (0xFu << (4u * r));
+        want |= (FloorWord & (0xFu << (4u * r)));
+    }
+
+    Ctx->PmcRaisedAgent = Agent;
+    Ctx->PmcRaised = TRUE;
+    for (r = 0u; r < T6050_PMC_RAILS; r++) {
+        uint32_t enOff;
+        uint32_t en;
+        if ((RailMask & (1u << r)) == 0u)
+            continue;
+        enOff = T6050_PMC_RAILS_ENABLE_OFF + r * 4u;
+        en = MmioRead32(&Ctx->PmcRails, enOff);
+        if ((en & agentBit) != 0u)
+            continue;
+        MmioWrite32(&Ctx->PmcRails, enOff, en | agentBit);
+        Ctx->PmcEnableBitsSet[r] = agentBit;
+        if ((MmioRead32(&Ctx->PmcRails, enOff) & agentBit) == 0u) {
+            PmcRestoreLocked(Ctx);
+            return -5;
+        }
+    }
+
+    off = Agent * T6050_PMC_AGENT_STRIDE;
+    old = MmioRead32(&Ctx->PmcVoters, off);
+    val = (old & ~mask) | want;
+    Ctx->PmcFloorBitsChanged = old ^ val;
+    Ctx->PmcFloorBitsPrev = old;
+    if (val != old)
+        MmioWrite32(&Ctx->PmcVoters, off, val);
+    if ((MmioRead32(&Ctx->PmcVoters, off) & mask) != want) {
+        PmcRestoreLocked(Ctx);
+        return -5;
+    }
+    return 0;
 }
 
 static VOID ServiceRtkitMessagesLocked(PAPPLE_PMP_DEVICE_CONTEXT Ctx, uint32_t MaxBurst)
@@ -861,6 +1152,14 @@ ApplePmpEvtPrepareHardware(
             goto Fail;
     }
 
+    if (ctx->Handoff->ChipId == 0x6050u || ctx->Handoff->ChipId == 0x6051u) {
+        if (!NT_SUCCESS(MapMmioWindow(T6050_PMC_VOTERS_PA, T6050_PMC_VOTERS_SIZE, &ctx->PmcVoters)) ||
+            !NT_SUCCESS(MapMmioWindow(T6050_PMC_RAILS_PA, T6050_PMC_RAILS_SIZE, &ctx->PmcRails))) {
+            UnmapMmioWindow(&ctx->PmcRails);
+            UnmapMmioWindow(&ctx->PmcVoters);
+        }
+    }
+
     if (ctx->DisplayStateHandle == NULL) {
         NTSTATUS pwrSt = PoRegisterPowerSettingCallback(
             WdfDeviceWdmGetDeviceObject(Device),
@@ -888,6 +1187,8 @@ Fail:
         PoUnregisterPowerSettingCallback(ctx->DisplayStateHandle);
         ctx->DisplayStateHandle = NULL;
     }
+    UnmapMmioWindow(&ctx->PmcRails);
+    UnmapMmioWindow(&ctx->PmcVoters);
     UnmapMmioWindow(&ctx->DartMmio);
     UnmapMmioWindow(&ctx->Ptd);
     UnmapMmioWindow(&ctx->Sram);
@@ -918,6 +1219,8 @@ ApplePmpEvtReleaseHardware(
     }
     WdfTimerStop(ctx->PollTimer, TRUE);
     WdfWorkItemFlush(ctx->PollWorkItem);
+    UnmapMmioWindow(&ctx->PmcRails);
+    UnmapMmioWindow(&ctx->PmcVoters);
     UnmapMmioWindow(&ctx->DartMmio);
     UnmapMmioWindow(&ctx->Ptd);
     UnmapMmioWindow(&ctx->Sram);
@@ -983,6 +1286,8 @@ ApplePmpEvtD0Entry(
         if ((ascCtl & NTASI_ASC_CPU_CONTROL_START) != 0u &&
             ctx->Running && !ctx->Crashed) {
             ServiceRtkitMessagesLocked(ctx, 32u);
+            if (ctx->Ready)
+                PmcEnablePmpAgentLocked(ctx);
             apple_pmp_report_sample_telemetry(&ctx->Report);
             PersistTelemetry(ctx);
             PMP_LOG(DPFLTR_INFO_LEVEL,
@@ -1212,6 +1517,7 @@ static VOID StartPmpLocked(PAPPLE_PMP_DEVICE_CONTEXT ctx)
         apple_pmp_report_claim_boot_devices(&ctx->Report);
         if (ctx->Report.mc_supported && !ctx->Report.mc_initialized)
             (void)apple_pmp_report_init_mcache(&ctx->Report);
+        PmcEnablePmpAgentLocked(ctx);
     }
 
     apple_pmp_report_sample_telemetry(&ctx->Report);
@@ -1237,7 +1543,10 @@ ApplePmpEvtD0Exit(
     WdfTimerStop(ctx->PollTimer, TRUE);
     WdfWorkItemFlush(ctx->PollWorkItem);
     WdfWaitLockAcquire(ctx->Lock, NULL);
+    ctx->CpuPerfValid = FALSE;
+    PmcRestoreLocked(ctx);
     if (TargetState == WdfPowerDeviceD3Final) {
+        PmcRestorePmpAgentLocked(ctx);
         if (ctx->Started) {
             if (ctx->Running && ctx->Ready && !ctx->Crashed) {
                 apple_pmp_report_shutdown(&ctx->Report, &ctx->Proto);
@@ -1309,13 +1618,17 @@ ApplePmpEvtPollWorkItem(
         if (ctx->Ready) {
             if (!ctx->Report.boot_devs_claimed)
                 apple_pmp_report_claim_boot_devices(&ctx->Report);
+            if (!ctx->PmcPmpEnabled)
+                PmcEnablePmpAgentLocked(ctx);
             if (ctx->NeedDisplayOnReclaim) {
                 ctx->NeedDisplayOnReclaim = FALSE;
                 apple_pmp_report_reclaim_after_sleep(&ctx->Report, &ctx->Proto);
+                PmcEnablePmpAgentLocked(ctx);
             }
             if (ctx->Report.mc_supported && !ctx->Report.mc_initialized &&
                 ctx->Report.mc_init_attempts < 10u)
                 (void)apple_pmp_report_init_mcache(&ctx->Report);
+            SampleCpuDemandLocked(ctx);
             apple_pmp_report_tick_30ms(&ctx->Report);
             SearchTempsLocked(ctx);
         }
@@ -1491,6 +1804,57 @@ ApplePmpEvtIoDeviceControl(
         apple_pmp_report_tick_30ms(&ctx->Report);
         PersistTelemetry(ctx);
         WdfWaitLockRelease(ctx->Lock);
+        status = STATUS_SUCCESS;
+        break;
+    }
+
+    case IOCTL_APPLE_PMP_PMC_CTL: {
+        PAPPLE_PMP_PMC_CTL_IN in = NULL;
+        PAPPLE_PMP_PMC_CTL_OUT out = NULL;
+        APPLE_PMP_PMC_CTL_IN req;
+        uint32_t i;
+        int rc = 0;
+
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+
+        /* Copy input before zeroing METHOD_BUFFERED shared system buffer! */
+        req = *in;
+
+        WdfWaitLockAcquire(ctx->Lock, NULL);
+        if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) != 0) {
+            WdfWaitLockRelease(ctx->Lock);
+            status = STATUS_DEVICE_POWERED_OFF;
+            break;
+        }
+        RtlZeroMemory(out, sizeof(*out));
+        if (ctx->PmcVoters.Base != NULL && ctx->PmcRails.Base != NULL) {
+            out->Mapped = 1u;
+            if (req.Op == APPLE_PMP_PMC_OP_RAISE) {
+                rc = PmcRaiseLocked(ctx, req.Agent, req.RailMask, req.FloorWord);
+            } else if (req.Op == APPLE_PMP_PMC_OP_RESTORE) {
+                PmcRestoreLocked(ctx);
+                rc = 0;
+            }
+            out->Raised = ctx->PmcRaised ? 1u : 0u;
+            out->Result = rc;
+            for (i = 0u; i < T6050_PMC_AGENTS; i++) {
+                out->Floor[i] = MmioRead32(&ctx->PmcVoters, i * T6050_PMC_AGENT_STRIDE);
+                out->State[i] = MmioRead32(&ctx->PmcRails, T6050_PMC_RAILS_STATE_OFF + i * 4u);
+            }
+            for (i = 0u; i < T6050_PMC_RAILS; i++) {
+                out->Enable[i] = MmioRead32(&ctx->PmcRails, T6050_PMC_RAILS_ENABLE_OFF + i * 4u);
+            }
+            PersistTelemetry(ctx);
+        } else {
+            out->Result = -19;
+        }
+        WdfWaitLockRelease(ctx->Lock);
+        bytes = sizeof(*out);
         status = STATUS_SUCCESS;
         break;
     }
