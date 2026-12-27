@@ -14,14 +14,12 @@
 #include <intrin.h>
 #include <stdint.h>
 
-#include "AppleAdtCore.h"
+#include "AppleAdtWin.h"
 #include "AppleCpuFreqCore.h"
 #include "AppleCpuFreqPepIoctl.h"
 #include "AppleSocSleepGateCore.h"
-#include "../AppleSmcGpio/AppleSmcGpioIoctl.h"
 #include "../ApplePmp/ApplePmpIoctl.h"
-
-#define IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION_RAW 0x480008u
+#include "../../common/smc/AppleSmcClient.h"
 
 /* Aura HV capability query & deep-retention / SoC deep-sleep HVC contract. */
 #define HV_FB_SHADOW_CTL_MAGIC      0x4155524146424354ULL /* "AURAFBCT" */
@@ -45,11 +43,6 @@
 #define HV_AURASLP_STATS            4ULL
 #define HV_DEEP_WFI_MAGIC           0x4155524144574649ULL /* "AURADWFI" */
 #define HV_DEEP_WFI_ENTER           1ULL
-
-static const GUID kAppleSmcInterfaceGuid = {
-    0x7f3ea6f2u, 0x96a4u, 0x4c0fu,
-    { 0xb6u, 0xa8u, 0x2au, 0x8au, 0x55u, 0xe0u, 0xbeu, 0x26u }
-};
 
 /* GUID_DEVINTERFACE_APPLE_PMP, defined here (no INITGUID unit). */
 static const GUID kApplePmpInterfaceGuid = {
@@ -413,43 +406,21 @@ EntryTraceDone(ULONG Phase, NTSTATUS Status)
     return Status;
 }
 
-static uint64_t
-ReadAuraAdtPa(VOID)
-{
-#if defined(_M_ARM64)
-    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
-    return AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-#else
-    return APPLE_ADT_AURA_EL2_PA;
-#endif
-}
-
 static const APPLE_CPUFREQ_SOC_PROFILE *
 DetectSocProfileFromAdt(VOID)
 {
-    PHYSICAL_ADDRESS pa;
-    const uint8_t *adt;
+    APPLE_ADT_WIN_MAP adt;
     uint32_t chipId;
-    uint32_t fullSize;
     bool resolved;
-    uint64_t adtPa = ReadAuraAdtPa();
 
-    pa.QuadPart = (LONGLONG)adtPa;
-    adt = (const uint8_t *)MmMapIoSpaceEx(pa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
-    if (adt == NULL)
-        return NULL;
-
-    chipId = AppleAdtDetectChipId(adt, APPLE_ADT_PROBE_BYTES);
-    MmUnmapIoSpace((PVOID)adt, APPLE_ADT_PROBE_BYTES);
+    chipId = AppleAdtWinDetectChipId();
     if (chipId == 0u)
         return NULL;
 
-    fullSize = AppleAdtMapBytesForChip(chipId);
-    adt = (const uint8_t *)MmMapIoSpaceEx(pa, fullSize, PAGE_READONLY);
-    if (adt != NULL) {
-        resolved = AppleCpuFreqResolveProfileFromAdt(chipId, adt, fullSize,
+    if (AppleAdtWinMapForChip(chipId, &adt)) {
+        resolved = AppleCpuFreqResolveProfileFromAdt(chipId, adt.Bytes, adt.Size,
                                                      &gResolvedProfile);
-        MmUnmapIoSpace((PVOID)adt, fullSize);
+        AppleAdtWinUnmap(&adt);
     } else {
         resolved = AppleCpuFreqResolveProfileFromAdt(chipId, NULL, 0u,
                                                      &gResolvedProfile);
@@ -500,24 +471,16 @@ LpmAdtCallback(const char *const *Path, const uint32_t *PathLen, uint32_t Depth,
 static VOID
 ReadLowPowerParamsFromAdt(ULONG *OutMhz, ULONG *OutTargetMw)
 {
-    PHYSICAL_ADDRESS pa;
-    const uint8_t *adt;
-    uint32_t bytes;
+    APPLE_ADT_WIN_MAP adt;
     LPM_ADT_QUERY q;
 
     RtlZeroMemory(&q, sizeof(q));
     *OutMhz = 0u;
     *OutTargetMw = 0u;
-    bytes = AppleAdtMapBytesForChip(gProfile->ChipId);
-    {
-        uint64_t adtPa = ReadAuraAdtPa();
-        pa.QuadPart = (LONGLONG)adtPa;
-    }
-    adt = (const uint8_t *)MmMapIoSpaceEx(pa, bytes, PAGE_READONLY);
-    if (adt == NULL)
+    if (!AppleAdtWinMapForChip(gProfile->ChipId, &adt))
         return;
-    (VOID)AppleAdtWalkProps(adt, bytes, LpmAdtCallback, &q);
-    MmUnmapIoSpace((PVOID)adt, bytes);
+    (VOID)AppleAdtWalkProps(adt.Bytes, adt.Size, LpmAdtCallback, &q);
+    AppleAdtWinUnmap(&adt);
     if (q.Mhz >= 300u && q.Mhz < 100000u)
         *OutMhz = (ULONG)q.Mhz;
     if (q.TargetMw >= 1000u && q.TargetMw <= 100000u)
@@ -1568,27 +1531,7 @@ SmcDiagCall(
     const APPLE_SMCGPIO_DIAG_IN *InBuf,
     APPLE_SMCGPIO_DIAG_OUT *OutBuf)
 {
-    KEVENT evt;
-    IO_STATUS_BLOCK iosb;
-    PIRP irp;
-    NTSTATUS status;
-
-    RtlZeroMemory(OutBuf, sizeof(*OutBuf));
-    KeInitializeEvent(&evt, NotificationEvent, FALSE);
-    irp = IoBuildDeviceIoControlRequest(
-        IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION_RAW,
-        DevObj, (PVOID)InBuf, sizeof(*InBuf), OutBuf, sizeof(*OutBuf),
-        FALSE, &evt, &iosb);
-    if (irp == NULL)
-        return STATUS_INSUFFICIENT_RESOURCES;
-
-    IoGetNextIrpStackLocation(irp)->FileObject = FileObj;
-    status = IoCallDriver(DevObj, irp);
-    if (status == STATUS_PENDING) {
-        (VOID)KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE, NULL);
-        status = iosb.Status;
-    }
-    return status;
+    return AppleSmcClientCallIrp(DevObj, FileObj, InBuf, OutBuf, 0u);
 }
 
 static BOOLEAN
@@ -2072,13 +2015,12 @@ ThermalMonitorThread(PVOID Context)
 {
     const APPLE_CPUFREQ_THERMAL_CFG *cfg = &gProfile->Thermal;
     APPLE_CPUFREQ_THERMAL_SENSOR_SET sensorSet;
-    HANDLE smcHandle = NULL;
-    PFILE_OBJECT smcFile = NULL;
-    PDEVICE_OBJECT smcDev = NULL;
+    APPLE_SMC_CLIENT smc;
     LARGE_INTEGER delay;
 
     UNREFERENCED_PARAMETER(Context);
     RtlZeroMemory(&sensorSet, sizeof(sensorSet));
+    AppleSmcClientInit(&smc);
     AppleCpuFreqThermalInit(&gThermal, gProfile);
     KeInitializeEvent(&gFastDie.Lock, SynchronizationEvent, TRUE);
     if (gFastDieEnabled && gResolvedProfile.FastDie.Present) {
@@ -2102,23 +2044,19 @@ ThermalMonitorThread(PVOID Context)
                                         KernelMode, FALSE, NULL);
             continue;
         }
-        if (smcHandle == NULL &&
-            OpenDeviceInterface(&kAppleSmcInterfaceGuid, &smcHandle, &smcFile, &smcDev)) {
+        if (!smc.Open &&
+            NT_SUCCESS(AppleSmcClientOpen(&smc, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, TRUE))) {
             APPLE_PEP_SMC_CTX smcCtx;
 
-            smcCtx.FileObj = smcFile;
-            smcCtx.DevObj = smcDev;
+            smcCtx.FileObj = smc.FileObject;
+            smcCtx.DevObj = smc.DeviceObject;
             gHaveValidDie = FALSE;
             if (AppleCpuFreqThermalProbeKeys(gProfile, SmcKeyExistsCb, &smcCtx, &sensorSet)) {
                 ThermalTraceProbe(&sensorSet);
                 InterlockedExchange(&gSmcConnected, 1);
             } else {
                 ThermalTraceProbe(&sensorSet);
-                ObDereferenceObject(smcFile);
-                ZwClose(smcHandle);
-                smcFile = NULL;
-                smcDev = NULL;
-                smcHandle = NULL;
+                AppleSmcClientClose(&smc);
                 InterlockedExchange(&gSmcConnected, 0);
                 ReclampUnmanagedThermalDomains();
             }
@@ -2127,14 +2065,14 @@ ThermalMonitorThread(PVOID Context)
         if (AppleCpuFreqFastDieWanted(&gThermal))
             FastDieConnect();
 
-        if (smcHandle != NULL && smcFile != NULL && smcDev != NULL) {
+        if (smc.Open && smc.FileObject != NULL && smc.DeviceObject != NULL) {
             APPLE_PEP_SMC_CTX smcCtx;
             APPLE_CPUFREQ_THERMAL_SAMPLE sample;
             BOOLEAN pollOk;
             ULONG i;
 
-            smcCtx.FileObj = smcFile;
-            smcCtx.DevObj = smcDev;
+            smcCtx.FileObj = smc.FileObject;
+            smcCtx.DevObj = smc.DeviceObject;
             pollOk = AppleCpuFreqThermalPollSensors(&sensorSet, SmcKeyReadCb,
                                                     &smcCtx, &sample) ? TRUE : FALSE;
 
@@ -2143,11 +2081,7 @@ ThermalMonitorThread(PVOID Context)
             }
 
             if (sample.ShouldReconnect) {
-                ObDereferenceObject(smcFile);
-                ZwClose(smcHandle);
-                smcFile = NULL;
-                smcDev = NULL;
-                smcHandle = NULL;
+                AppleSmcClientClose(&smc);
                 gHaveValidDie = FALSE;
                 InterlockedExchange(&gSmcConnected, 0);
                 /* Immediately re-clamp thermal-gated turbo (e.g. T8103 P13..P15 -> P12)
@@ -2188,8 +2122,8 @@ ThermalMonitorThread(PVOID Context)
                 if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) == 0) {
                     ULONG pkgMw = 0u;
                     BOOLEAN lpmOn = (InterlockedCompareExchange(&gLowPowerActive, 0, 0) != 0);
-                    if (SmcReadPowerMw(smcFile, smcDev, "PPSM", &pkgMw) ||
-                        SmcReadPowerMw(smcFile, smcDev, "PSTR", &pkgMw)) {
+                    if (SmcReadPowerMw(smc.FileObject, smc.DeviceObject, "PPSM", &pkgMw) ||
+                        SmcReadPowerMw(smc.FileObject, smc.DeviceObject, "PSTR", &pkgMw)) {
                         InterlockedExchange(&gLowPowerPkgMw, (LONG)pkgMw);
                     }
                     if (lpmOn && gLowPowerTargetMw > 0u && pkgMw > 0u) {
@@ -2613,26 +2547,15 @@ SocGateAdtCallback(const char *const *Path, const uint32_t *PathLen, uint32_t De
 static uint64_t
 SocGateAdtPresent(VOID)
 {
-    PHYSICAL_ADDRESS pa;
-    const uint8_t *adt;
-    uint32_t bytes;
+    APPLE_ADT_WIN_MAP adt;
     uint64_t present = 0;
-#if defined(_M_ARM64)
-    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
-    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-#else
-    uint64_t adtPa = APPLE_ADT_AURA_EL2_PA;
-#endif
 
     if (gProfile == NULL)
         return 0;
-    bytes = AppleAdtMapBytesForChip(gProfile->ChipId);
-    pa.QuadPart = (LONGLONG)adtPa;
-    adt = (const uint8_t *)MmMapIoSpaceEx(pa, bytes, PAGE_READONLY);
-    if (adt == NULL)
+    if (!AppleAdtWinMapForChip(gProfile->ChipId, &adt))
         return 0;
-    (VOID)AppleAdtWalkProps(adt, bytes, SocGateAdtCallback, &present);
-    MmUnmapIoSpace((PVOID)adt, bytes);
+    (VOID)AppleAdtWalkProps(adt.Bytes, adt.Size, SocGateAdtCallback, &present);
+    AppleAdtWinUnmap(&adt);
     return present;
 }
 

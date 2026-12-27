@@ -5,7 +5,7 @@ Class       = MEDIA
 ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
 CatalogFile = AppleDpAudio.cat
-DriverVer   = 12/18/2026,0.2.0.0
+DriverVer   = 12/27/2026,0.2.0.7
 PnpLockdown = 1
 
 [DestinationDirs]

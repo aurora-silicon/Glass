@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "agxw_contract.h"
+#include "agxw_diagnostics.h"
 
 static int g_checks;
 

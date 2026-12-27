@@ -86,6 +86,12 @@ static BOOLEAN AgxwAllocationSourcePagesMapped(const AGXW_ADAPTER *Adapter, cons
 static BOOLEAN AgxwMemorySourceAliasMatches(const AGXW_ALLOCATION_SOURCE_ALIAS *Alias,
                                             const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES])
 { (void)Alias; (void)SourcePa; return TRUE; }
+static BOOLEAN AgxwMemoryShadowLookupContainsRecordLocked(PAGXW_ADAPTER Adapter,
+                                                          PAGXW_ALLOCATION_FALLBACK_RECORD Record)
+{ (void)Adapter; return Record != NULL; }
+static BOOLEAN AgxwAllocationShadowSourceLiveLocked(PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
+                                                    const AGXW_ALLOCATION_FALLBACK_RECORD *Record)
+{ (void)Adapter; (void)Allocation; (void)Record; return TRUE; }
 /* The completion's writeback goes through the record's source alias: each
  * mapping of an alias is counted as a write into the source pages. */
 static uint8_t um_alias_bytes[4][16384];

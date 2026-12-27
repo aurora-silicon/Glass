@@ -4,12 +4,12 @@
  * pinctrl_ap GPIO, and PASEMI I2C transfers.
  *
  * The I2C command-word encoding is not reimplemented here: it comes from
- * ../AppleI2c/AppleI2cCore.c, which is already host-tested against m1n1's
+ * ../../common/i2c/AppleI2cCore.c, which is already host-tested against m1n1's
  * src/i2c.c.  This file is only the transport loop around it.
  */
 
 #include "AppleMcaAudio.h"
-#include "../AppleI2c/AppleI2cCore.h"
+#include "../../common/i2c/AppleI2cCore.h"
 
 ULONG AppleMcaRead32(PVOID Base, ULONG Offset)
 {

@@ -14,7 +14,6 @@ REPO = Path(__file__).resolve().parents[1]
 INTERNAL = REPO / "tools" / "internal" / "driver"
 
 DRIVERS = {
-    "agx-gpu": "AppleAgxGpu",
     "agx-wddm": "AppleAgxWddm",
     "ane": "AppleAne",
     "aop-audio": "AppleAopAudio",
@@ -26,35 +25,26 @@ DRIVERS = {
     "bcm-wifi": "AppleBcmWifi",
     "centauri-bluetooth": "AppleCentauriBluetooth",
     "centauri-bus": "AppleCentauriBus",
+    "centauri-hfp-audio": "AppleCentauriHfpAudio",
     "centauri-wifi": "AppleCentauriWifi",
     "centauri-wireless": "AppleCentauriCommon",
     "centauri-platform": "AppleCentauriCommon",
-    "clk": "AppleClk",
     "cpufreq-pep": "AppleCpuFreqPep",
-    "dapf": "AppleDapf",
     "dart": "AppleDart",
-    "display": "AppleDisplay",
     "display-ext": "AppleDisplayExt",
     "display-ext-idd": "AppleDisplayExtIdd",
-    "efuse": "AppleEfuse",
-    "gpio": "AppleGpio",
-    "i2c": "AppleI2c",
+    "dp-audio": "AppleDpAudio",
     "isp": "AppleIsp",
     "kbd-backlight": "AppleKbdBacklight",
-    "lid-angle": "AppleLidAngle",
     "mca-audio": "AppleMcaAudio",
     "mesa-bio": "AppleMesaBio",
     "mtp-hid": "AppleMtpHid",
     "nvme": "AppleNvme",
-    "pcie": "ApplePcie",
-    "platform-power": "AuroraPlatformPower",
-    "pmgr": "ApplePmgr",
     "pmp": "ApplePmp",
     "rtkit": "AppleRtkit",
     "sdhost": "AppleSdHost",
     "sep-attest": "AppleSepAttest",
     "serial": "AppleSerial",
-    "sio": "AppleSio",
     "smc": "AppleSmc",
     "smc-battery": "AppleSmcBattery",
     "smc-buttons": "AppleSmcButtons",
@@ -62,14 +52,12 @@ DRIVERS = {
     "smc-sensors": "AppleSmcSensors",
     "spi3-diag": "AppleSpi3Diag",
     "spi-hid": "AppleSpiHid",
-    "spmi": "AppleSpmi",
     "tso": "AppleTso",
     "typec": "AppleTypeC",
-    "uart": "AppleUart",
+    "uasp": "AuroraUasp",
     "usb4": "AppleUsb4",
-    "usb-dwc3": "AppleUsbDwc3",
+    "usb4-net": "AppleUsb4Net",
     "usb-bot": "AuroraUsbBot",
-    "wdt": "AppleWdt",
     "xhci-affinity": "AppleXhciAffinity",
     "aic-hal": "AicHal",
 }
@@ -89,7 +77,6 @@ PACKAGE = {
     "aop-audio": "build-apple-aop-audio-package.sh",
     "bcm-wireless": "build-apple-bcm-wireless-pair-package.sh",
     "dart": "build-apple-dart-package.sh",
-    "display": "build-apple-display-package.sh",
     "display-ext": "build-apple-display-ext-package.sh",
     "display-ext-idd": "build-apple-display-ext-idd-package.sh",
     "isp": "build-apple-isp-package.sh",
@@ -110,7 +97,6 @@ VERIFY = {
     "centauri-wireless": "verify-apple-centauri.py",
     "centauri-platform": "verify-apple-centauri.py",
     "dart": "verify-apple-dart-package.sh",
-    "display": "verify-apple-display-package.sh",
     "kbd-backlight": "verify-apple-kbd-backlight-package.sh",
     "mtp-hid": "verify-apple-mtp-hid-package.py",
     "nvme": "verify-apple-nvme-package.sh",
@@ -122,8 +108,13 @@ VERIFY = {
 TEST = {
     "bcm-wireless": "test-apple-bcm-wireless-core.sh",
     "dcp": "test-apple-dcp-cores.sh",
+    "display": "../../../common/display/tests/run-host-tests.sh",
     "centauri-wireless": "../../../tests/e2e/centauri-build.py",
     "centauri-platform": "../../../tests/e2e/centauri-platform.py",
+    "i2c": "../../../common/i2c/tests/run-host-tests.sh",
+    "pmgr": "../../../common/pmgr/tests/run-host-tests.sh",
+    "sio": "../../../common/sio/tests/run-host-tests.sh",
+    "wifi-common": "../../../drivers/AppleWifiCommon/tests/run-host.sh",
 }
 
 
@@ -160,17 +151,10 @@ def test(name: str, arguments: list[str]) -> int:
     if name == "all":
         return run(REPO / "tests" / "run-platform-host-tests.sh", arguments)
     if name == "aic-hal":
-        status = run(
+        return run(
             REPO / "drivers" / "AppleAic" / "tests" / "run-host-tests.sh",
             arguments,
         )
-        if status:
-            return status
-        return subprocess.run(
-            [sys.executable, "-m", "unittest", "tests.test_aic_hal_hardware_contract"],
-            cwd=REPO,
-            env=environment(),
-        ).returncode
     if name in TEST:
         return run(INTERNAL / TEST[name], arguments)
     if name not in DRIVERS:
@@ -195,18 +179,68 @@ def table() -> None:
         print(name + "\t" + "\t".join("yes" if value else "-" for value in flags))
 
 
+def _load_profile_module():
+    import importlib.util
+
+    module_path = INTERNAL / "sku_profiles.py"
+    if not module_path.is_file():
+        raise SystemExit(f"missing profile module: {module_path}")
+    spec = importlib.util.spec_from_file_location("aurora_sku_profiles", module_path)
+    if spec is None or spec.loader is None:
+        raise SystemExit(f"unable to load profile module: {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="tools/driver")
+    parser = argparse.ArgumentParser(
+        prog="tools/driver",
+        epilog=(
+            "Mac SKU profiles: run 'tools/driver profile list' or "
+            "'tools/driver profile build <sku> --jobs 8' (see docs/mac-sku-profiles.md)."
+        ),
+    )
     subparsers = parser.add_subparsers(dest="action", required=True)
     subparsers.add_parser("list", help="show supported operations")
     for action in ("build", "package", "verify", "test"):
         child = subparsers.add_parser(action)
         child.add_argument("driver")
         child.add_argument("arguments", nargs=argparse.REMAINDER)
+
+    sign_parser = subparsers.add_parser(
+        "sign",
+        help="batch embed-sign PEs, generate .cat catalogs, and verify driver packages",
+        add_help=False,
+    )
+    sign_parser.add_argument("arguments", nargs=argparse.REMAINDER)
+
+    # Register profile subcommands lazily when the profile module is present so
+    # standalone fixtures copying only tools/driver keep working.
+    profile_module = None
+    if (INTERNAL / "sku_profiles.py").is_file():
+        profile_module = _load_profile_module()
+        profile_module.register_subparser(subparsers)
+    else:
+        profile_stub = subparsers.add_parser(
+            "profile",
+            help="list, inspect, or cross-build declarative Mac SKU driver profiles",
+        )
+        profile_stub.add_argument("arguments", nargs=argparse.REMAINDER)
+
+    if len(sys.argv) >= 2 and sys.argv[1] == "sign":
+        return run(INTERNAL / "batch-sign-and-catalog.py", sys.argv[2:])
+
     args = parser.parse_args()
     if args.action == "list":
         table()
         return 0
+    if args.action == "profile":
+        if profile_module is None:
+            profile_module = _load_profile_module()
+        return profile_module.dispatch(REPO, DRIVERS, HOST_BUILD, environment(), args)
+    if args.action == "sign":
+        return run(INTERNAL / "batch-sign-and-catalog.py", args.arguments)
     if args.action == "build":
         return build(args.driver, args.arguments)
     if args.action == "test":

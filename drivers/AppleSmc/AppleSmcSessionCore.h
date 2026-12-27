@@ -116,7 +116,7 @@ struct ntasi_smc_session {
     bool outstanding[NTASI_SMC_NUM_IDS];
     uint64_t completion[NTASI_SMC_NUM_IDS];
     /* Ids whose command timed out: the SMC may still answer them.  A late answer or a boot
-     * clears the bit (AppleSmcGpioCore.h W2).  Only AppleSmcGpio's session keeps it. */
+     * clears the bit (AppleSmcGpioCore.h W2). */
     uint16_t timed_out_ids;
 
     uint32_t notification_count;

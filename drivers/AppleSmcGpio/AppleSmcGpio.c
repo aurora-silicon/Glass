@@ -5,9 +5,9 @@
 /* After AppleSmcGpio.h: acpiioct.h is written against ntddk.h's typedefs. */
 #include <acpiioct.h>
 
-#include "../AppleAgxGpu/cores/agx-dsd-core/agx_dsd.h"
+#include "../../common/acpi/agx_dsd.h"
 #include "../../include/AppleSocSleepGate.h"
-#include "../../common/adt/AppleAdtCore.h"
+#include "../../common/adt/AppleAdtWin.h"
 
 /* Room for the SMCG _DSD (a few dozen properties); a longer one fails closed. */
 #define APPLE_SMCGPIO_DSD_REPLY_BYTES 4096u
@@ -898,35 +898,17 @@ AppleSmcGpioReadBoardDsd(
 static VOID
 AppleSmcGpioReadLiveAdtDp2Hdmi(PAPPLE_SMCGPIO_CONTEXT Context)
 {
-    PHYSICAL_ADDRESS adtPhys;
-    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
-    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-    const uint8_t *probe;
-    const uint8_t *full;
-    uint32_t chipId;
-    uint32_t mapBytes;
+    APPLE_ADT_WIN_MAP full;
     APPLE_ADT_DP2HDMI_INFO *info;
 
     Context->Dp2HdmiValid = FALSE;
-    adtPhys.QuadPart = (LONGLONG)adtPa;
-    probe = (const uint8_t *)MmMapIoSpaceEx(adtPhys, APPLE_ADT_PROBE_BYTES,
-                                            PAGE_READONLY);
-    if (probe == NULL)
-        return;
-    chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
-    MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
-    if (chipId == 0u)
-        return;
-
-    mapBytes = AppleAdtMapBytesForChip(chipId);
-    full = (const uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
-    if (full == NULL)
+    if (!AppleAdtWinMapLive(&full))
         return;
 
     info = (APPLE_ADT_DP2HDMI_INFO *)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, sizeof(*info), APPLE_SMCGPIO_POOL_TAG);
     if (info != NULL) {
-        if (AppleAdtQueryDp2Hdmi(full, mapBytes, info) &&
+        if (AppleAdtQueryDp2Hdmi(full.Bytes, full.Size, info) &&
             info->Dp2HdmiPwrValid && info->HdmiPwrValid) {
             Context->Dp2HdmiValid   = TRUE;
             Context->Dp2HdmiPwrIs64 = (info->Dp2HdmiPwrIs64 != 0u);
@@ -946,7 +928,7 @@ AppleSmcGpioReadLiveAdtDp2Hdmi(PAPPLE_SMCGPIO_CONTEXT Context)
         }
         ExFreePoolWithTag(info, APPLE_SMCGPIO_POOL_TAG);
     }
-    MmUnmapIoSpace((PVOID)full, mapBytes);
+    AppleAdtWinUnmap(&full);
 }
 
 NTSTATUS

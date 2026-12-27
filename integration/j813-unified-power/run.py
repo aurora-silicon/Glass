@@ -47,9 +47,12 @@ import sys
 
 H = pathlib.Path(__file__).resolve().parent
 R = H.parents[1]
+sys.path.insert(0, str(H.parent))
+import j813_boot_replay
+
 CORE = R / "drivers/AppleAgxWddm/core"
 KM = R / "drivers/AppleAgxWddm/km"
-DISP = R / "drivers/AppleDisplay"
+DISP = R / "common/display"
 FILES = {"AppleAgxWddm.c": KM / "AppleAgxWddm.c", "AppleAgxWddm.h": KM / "AppleAgxWddm.h",
          "AppleAgxWddmUnifiedGpu.c": KM / "AppleAgxWddmUnifiedGpu.c",
          "AppleAgxWddmUnified.c": KM / "AppleAgxWddmUnified.c",
@@ -209,6 +212,10 @@ def mac(text, name):
     return m.group(0)
 
 
+def extract_boot_stop_retained(bt):
+    return j813_boot_replay.stop_retained(bt, fn, mac, cpu_constants=True)
+
+
 def extract(src):
     k, h, g, d = src["AppleAgxWddm.c"], src["AppleAgxWddm.h"], src["AppleAgxWddmUnifiedGpu.c"], \
         src["AppleDisplay.c"]
@@ -240,11 +247,7 @@ def extract(src):
                                                         "AgxwUnifiedIdentity",
                                                         "AgxwUnifiedPreflight")]
     bt = src["agxw_agx3_boot.c"]
-    parts += ["/* agxw_agx3_boot.c */"] + [mac(bt, n) for n in ("BACKSTOP", "STOP_WAIT_US",
-                                                               "STOP_STEP_US")]
-    parts += [mac(bt, n) for n in ("CPU_CONTROL", "CPU_RUN", "CPU_STOP_SECOND_CLEAR")]
-    parts += [fn(bt, n) for n in ("ticks", "wait_elapsed_us", "wait_expired", "wait_record", "wait_done",
-                                  "wait_timeout", "cpu_stop_all", "agxw_g17_boot_stop_retained")]
+    parts += extract_boot_stop_retained(bt)
     parts += ["/* AppleAgxWddmUnifiedGpu.c */", mac(g, "AGXW_G17_STATUS_NOT_ARMED"),
               mac(g, "AGXW_G17_STATUS_ARM_STUCK"), fn(g, "AgxwG17SessionStopRetained")]
     if "static volatile LONG AgxwUnifiedImagePinned;" in g:
@@ -325,6 +328,9 @@ def source_checks(src):
             "static PAPPLE_DISPLAY_DEVICE AppleDisplayDirectEmbeddedDevice;" in src["AppleDisplay.c"] and
             "AppleDisplayDirectEmbeddedDevice = NULL;" in fn(src["AppleDisplay.c"],
                                                           "AppleDisplayDirectEmbeddedRemoveComplete"),
+        "agxw_g17_boot_stop_retained dispatches J813 AGX3 through g_agx3_boot_ops to "
+        "agx3_boot_stop_retained -> stop_confirm(b, 0)":
+            bool(extract_boot_stop_retained(src["agxw_agx3_boot.c"])),
     }
     return out
 
@@ -339,7 +345,7 @@ def build_and_run(src, out):
            "-Wno-unused-label", "-fsanitize=address,undefined", "-g",
            "-DAPPLE_DISPLAY_DIRECT_SESSION=1", "-I" + str(CORE), "-I" + str(DISP), "-I" + str(out),
            "-I" + str(H),
-           "-I" + str(R / "drivers/AppleAgxGpu/cores/agx-uat-core"),
+           "-I" + str(R / "drivers/AppleAgxWddm/core"),
            "-o", str(out / "workflow"), str(H / "e2e.c"), str(CORE / "agxw_lifecycle.c"),
            str(CORE / "agxw_tdr_policy.c"), str(CORE / "agxw_unified_resources.c"),
            str(CORE / "agxw_unified_admission.c"), str(CORE / "agxw_unified_noprod.c")]
@@ -373,8 +379,9 @@ def main():
     out = a.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     src = {n: p.read_text() for n, p in FILES.items()}
-    inputs = list(FILES.values()) + [
-        CORE / "agxw_agx3_boot.h", CORE / "agxw_lifecycle.c", CORE / "agxw_lifecycle.h",
+    inputs = list(FILES.values()) + [j813_boot_replay.SOURCE,
+        CORE / "agxw_agx3_boot.h", CORE / "agxw_boot_common.h",
+        CORE / "agxw_lifecycle.c", CORE / "agxw_lifecycle.h",
         CORE / "agxw_tdr_policy.c", CORE / "agxw_tdr_policy.h", CORE / "agxw_kmd_wait.h",
         CORE / "agxw_unified_resources.c", CORE / "agxw_unified_resources.h",
         CORE / "agxw_unified_admission.c", CORE / "agxw_unified_admission.h",

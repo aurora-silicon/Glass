@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include "agxw_contract.h"
+#include "agxw_diagnostics.h"
 #include "agxw_vm.h"
 
 #if defined(__cplusplus)

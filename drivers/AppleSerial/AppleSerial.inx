@@ -14,7 +14,7 @@ Provider = %ProviderName%
 ; mark/unmark under PendingReadLock (with PendingReadRequest == Request guard
 ; in EvtIoReadCancel), alongside IOCTL_SERIAL_WAIT_ON_MASK and S0ix display-off
 ; poll gating.
-DriverVer = 12/25/2026,0.2.1.0
+DriverVer = 12/27/2026,0.2.1.2
 CatalogFile = AppleSerial.cat
 PnpLockdown = 1
 

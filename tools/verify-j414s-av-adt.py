@@ -12,9 +12,8 @@
 # project has been burned repeatedly by trusting transcriptions (see
 # the source-level contract "Verify struct offsets, not headers").
 #
-# This script re-derives the same facts from the horse's mouth.  It touches NO
-# hardware: it parses an already-captured binary with m1n1's ADT module, exactly
-# like drivers/AppleSdhc/verify-sdreader-adt.py does.
+# This script reads an existing capture with m1n1's ADT module. It does
+# not access the hardware.
 #
 # Usage:
 #   AURORA_ADT_PATH=path/to/adt.bin tools/verify-j414s-av-adt.py \

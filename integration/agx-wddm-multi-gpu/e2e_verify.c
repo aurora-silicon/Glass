@@ -6,7 +6,7 @@
  *
  * Links and executes the REAL C implementations from:
  *   - Glass/drivers/AppleAgxWddm/core/agxw_*.c
- *   - Glass/drivers/AppleAgxGpu/cores/agx-uat-core/agx_uat.c
+ *   - Glass/drivers/AppleAgxWddm/core/agx_uat.c
  *   - mesa/src/asahi/lib/{agx_chip.c,agx_d3dkmt_core.c,agx_va_runtime_hole.c}
  */
 #include <stdint.h>

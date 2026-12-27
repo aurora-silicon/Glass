@@ -55,17 +55,35 @@ grep -Fq 'ACPI\NTAS2002' "$inf"
 # before the internal NTFS system volume changes from Mu to Windows ownership.
 # SART2 remains demand-start in every mode.
 grep -Fq 'ACPI\NTAS2003' "$inf"
+grep -Fq 'ACPI\NTAS2004' "$inf"
 grep -Eiq '^[[:space:]]*ServiceBinary[[:space:]]*=[[:space:]]*%13%\\AppleNvme\.sys[[:space:]]*$' "$inf"
-for modern_service in AppleNvme_Sart2_Service AppleNvme_Sart3_Service; do
+expected_sart2=3
+expected_sart3=3
+expected_sart4=3
+if [[ $build_mode == internal-boot ]]; then
+    expected_sart2=3
+    expected_sart3=0
+    expected_sart4=0
+    if [[ -f $package/BUILD-MODE.txt ]]; then
+        bm_s2=$(awk -F= '$1 == "sart2_start_type" { print $2 }' "$package/BUILD-MODE.txt")
+        bm_s3=$(awk -F= '$1 == "sart3_start_type" { print $2 }' "$package/BUILD-MODE.txt")
+        bm_s4=$(awk -F= '$1 == "sart4_start_type" { print $2 }' "$package/BUILD-MODE.txt")
+        [[ -n $bm_s2 ]] && expected_sart2=$bm_s2
+        [[ -n $bm_s3 ]] && expected_sart3=$bm_s3
+        [[ -n $bm_s4 ]] && expected_sart4=$bm_s4
+    fi
+fi
+for modern_service in AppleNvme_Sart2_Service AppleNvme_Sart3_Service AppleNvme_Sart4_Service; do
     service_body=$(awk -v section="[$modern_service]" '
         $0 == section { active = 1; next }
         /^\[/ && active { exit }
         active { print }
     ' "$inf")
-    expected_start=3
-    if [[ $build_mode == internal-boot && $modern_service == AppleNvme_Sart3_Service ]]; then
-        expected_start=0
-    fi
+    case $modern_service in
+        AppleNvme_Sart2_Service) expected_start=$expected_sart2 ;;
+        AppleNvme_Sart3_Service) expected_start=$expected_sart3 ;;
+        AppleNvme_Sart4_Service) expected_start=$expected_sart4 ;;
+    esac
     print -r -- "$service_body" | grep -Eiq \
         "^[[:space:]]*StartType[[:space:]]*=[[:space:]]*${expected_start}[[:space:]]*$" || {
         print -u2 "$modern_service has the wrong StartType for mode=$build_mode (expected $expected_start)"
@@ -88,7 +106,8 @@ if [[ -f $package/BUILD-MODE.txt ]]; then
         internal-boot)
             grep -Fxq 'require_read_only=0' "$package/BUILD-MODE.txt" &&
             grep -Fxq 'internal_boot=1' "$package/BUILD-MODE.txt" &&
-            grep -Fxq 'sart3_start_type=0' "$package/BUILD-MODE.txt" || {
+            (grep -Eq '^sart[234]_start_type=0$' "$package/BUILD-MODE.txt" ||
+             grep -Fxq 'boot_sart=none' "$package/BUILD-MODE.txt") || {
                 print -u2 'internal-boot AppleNvme package has inconsistent build mode'
                 exit 3
             }

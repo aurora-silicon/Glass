@@ -15,8 +15,15 @@
 
 .PARAMETER VendorFwDir
     Directory containing firmware.tar and manifest.txt (for example S:\vendorfw).
-    If omitted, the script searches for vendorfw on the system EFI partition
-    (temporarily mounting it with mountvol /S and unmounting it on exit).
+    If omitted, the script mounts -EspVolumeGuid (when provided) or searches for
+    vendorfw on already-mounted drives, the system EFI partition (mountvol /S),
+    and any other GPT EFI System Partitions (dual-ESP aurora-installer layout),
+    unmounting any temporary drive letter on exit.
+
+.PARAMETER EspVolumeGuid
+    Optional explicit EFI System Partition volume GUID (for example
+    \\?\Volume{...}\ from target.cmd's %AURORA_ESP_VOLUME%) for deterministic
+    mounting in dual-ESP layouts. Mutually exclusive with -VendorFwDir.
 
 .PARAMETER Destination
     Target Windows firmware root. Defaults to:
@@ -29,6 +36,14 @@
     When set, writes the verified 32-byte SHA-256 of
     apple/centauri/<CentauriModel>-ftab.bin into the ACPI\AURA8130 device
     registry key (FirmwareSha256, REG_BINARY) required by AppleCentauriBus.sys.
+    Fails strictly if the FTAB or ACPI\AURA8130 device key is absent.
+
+.PARAMETER AutoProvisionCentauriHash
+    When set, checks whether both a staged apple\centauri\*-ftab.bin file and
+    HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\AURA8130 exist. If both exist,
+    provisions FirmwareSha256 using the exact same logic as
+    -ProvisionCentauriHash; otherwise logs an informational note and exits 0
+    without throwing (for Broadcom M1-M4 Macs without Centauri N1).
 
 .PARAMETER CentauriModel
     Apple model prefix for the N1 Centauri FTAB filename. When omitted, the
@@ -55,11 +70,16 @@ param(
     [string]$VendorFwDir,
 
     [Parameter(Mandatory = $false)]
+    [string]$EspVolumeGuid,
+
+    [Parameter(Mandatory = $false)]
     [string]$Destination = (Join-Path $env:SystemRoot 'System32\drivers\aurora-firmware'),
 
     [switch]$VerifyOnly,
 
     [switch]$ProvisionCentauriHash,
+
+    [switch]$AutoProvisionCentauriHash,
 
     [Parameter(Mandatory = $false)]
     [string]$CentauriModel = 'j813',
@@ -70,6 +90,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+$script:EspGptTypeGuid = '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
 $script:MaxManifestBytes = 4 * 1024 * 1024
 $script:MaxEntries = 4096
 $script:MaxFileBytes = 64 * 1024 * 1024
@@ -413,20 +434,186 @@ function Read-UstarArchive {
     return $members
 }
 
-function Resolve-VendorFwSource {
-    param([string]$ExplicitDir)
+function Test-VendorFwDirectory {
+    param([string]$Directory)
+    if ([string]::IsNullOrWhiteSpace($Directory)) { return $false }
+    return (Test-Path -LiteralPath (Join-Path $Directory 'firmware.tar') -PathType Leaf) -and
+           (Test-Path -LiteralPath (Join-Path $Directory 'manifest.txt') -PathType Leaf)
+}
 
-    if (-not [string]::IsNullOrWhiteSpace($ExplicitDir)) {
+function ConvertTo-NormalizedVolumeGuid {
+    param([string]$VolumeGuid)
+    $trimmed = $VolumeGuid.Trim()
+    if ($trimmed -notmatch '^\\\\\?\\Volume\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}\\?$') {
+        throw "Invalid -EspVolumeGuid '$VolumeGuid' (expected '\\?\Volume{GUID}\')."
+    }
+    if (-not $trimmed.EndsWith('\')) {
+        $trimmed = "$trimmed\"
+    }
+    return $trimmed
+}
+
+function Get-FreeDriveLetter {
+    $usedLetters = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
+        [void]$usedLetters.Add($drive.Name.Substring(0, 1))
+    }
+    foreach ($code in [int][char]'Z'..[int][char]'M') {
+        $cand = [string][char]$code
+        if (-not $usedLetters.Contains($cand)) {
+            return $cand
+        }
+    }
+    throw 'No free drive letter available to mount the EFI System Partition.'
+}
+
+function Get-MountedVolumeGuidMap {
+    $driveByGuid = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $unmountedGuids = [System.Collections.Generic.List[string]]::new()
+    $currentGuid = $null
+    $currentHasMount = $false
+    $lines = @(& mountvol.exe 2>$null)
+    foreach ($rawLine in $lines) {
+        $line = [string]$rawLine
+        if ($line -match '^\s*(\\\\\?\\Volume\{[0-9a-fA-F-]+\}\\)\s*$') {
+            if ($null -ne $currentGuid -and -not $currentHasMount) {
+                $unmountedGuids.Add($currentGuid)
+            }
+            $currentGuid = $Matches[1]
+            $currentHasMount = $false
+        } elseif ($null -ne $currentGuid) {
+            if ($line -match '^\s*([A-Za-z]):\\\s*$') {
+                $driveByGuid[$currentGuid] = $Matches[1].ToUpperInvariant()
+                $currentHasMount = $true
+            } elseif ($line -match '\*\*\* NO MOUNT POINTS \*\*\*') {
+                $currentHasMount = $false
+            }
+        }
+    }
+    if ($null -ne $currentGuid -and -not $currentHasMount) {
+        $unmountedGuids.Add($currentGuid)
+    }
+    return [pscustomobject]@{
+        DriveByGuid    = $driveByGuid
+        UnmountedGuids = $unmountedGuids
+    }
+}
+
+function Get-CandidateEspVolumeGuids {
+    param([string]$ExcludeVolumeGuid)
+
+    $candidates = [System.Collections.Generic.List[object]]::new()
+    $seenGuids = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    if (-not [string]::IsNullOrWhiteSpace($ExcludeVolumeGuid)) {
+        [void]$seenGuids.Add($ExcludeVolumeGuid)
+    }
+
+    $partitions = $null
+    try {
+        $partitions = @(Get-Partition -ErrorAction Stop | Where-Object { $_.GptType -ieq $script:EspGptTypeGuid })
+    } catch {
+        $partitions = $null
+    }
+    if ($null -eq $partitions -or $partitions.Count -eq 0) {
+        try {
+            $partitions = @(Get-CimInstance -Namespace 'root\Microsoft\Windows\Storage' -ClassName 'MSFT_Partition' -ErrorAction Stop |
+                Where-Object { $_.GptType -ieq $script:EspGptTypeGuid })
+        } catch {
+            $partitions = $null
+        }
+    }
+
+    if ($null -ne $partitions -and $partitions.Count -gt 0) {
+        foreach ($part in $partitions) {
+            $driveLetter = $null
+            if ($null -ne $part.DriveLetter) {
+                $dlStr = [string]$part.DriveLetter
+                if ($dlStr.Length -ge 1 -and $dlStr[0] -match '^[A-Za-z]$') {
+                    $driveLetter = $dlStr.Substring(0, 1).ToUpperInvariant()
+                }
+            }
+            $volGuid = $null
+            if ($null -ne $part.AccessPaths) {
+                foreach ($ap in @($part.AccessPaths)) {
+                    $apStr = [string]$ap
+                    if ($apStr -match '^\\\\\?\\Volume\{[0-9a-fA-F-]+\}\\?$') {
+                        $volGuid = ConvertTo-NormalizedVolumeGuid -VolumeGuid $apStr
+                        break
+                    }
+                }
+            }
+            if ($null -ne $volGuid) {
+                if (-not $seenGuids.Add($volGuid)) {
+                    continue
+                }
+            } elseif ($null -eq $driveLetter) {
+                continue
+            }
+            $candidates.Add([pscustomobject]@{
+                VolumeGuid  = $volGuid
+                DriveLetter = $driveLetter
+            })
+        }
+        return ,$candidates
+    }
+
+    # Last-resort fallback when Storage WMI/CIM is unavailable (e.g. minimal WinPE):
+    # probe unmounted volume GUIDs reported by mountvol.exe.
+    $mountMap = Get-MountedVolumeGuidMap
+    foreach ($guid in $mountMap.UnmountedGuids) {
+        if ($seenGuids.Add($guid)) {
+            $candidates.Add([pscustomobject]@{
+                VolumeGuid  = $guid
+                DriveLetter = $null
+            })
+        }
+    }
+    return ,$candidates
+}
+
+function Resolve-VendorFwSource {
+    param(
+        [string]$ExplicitDir,
+        [string]$ExplicitEspVolumeGuid
+    )
+
+    $hasDir = -not [string]::IsNullOrWhiteSpace($ExplicitDir)
+    $hasGuid = -not [string]::IsNullOrWhiteSpace($ExplicitEspVolumeGuid)
+    if ($hasDir -and $hasGuid) {
+        throw 'Cannot specify both -VendorFwDir and -EspVolumeGuid.'
+    }
+
+    if ($hasDir) {
         return [pscustomobject]@{
             Directory     = $ExplicitDir
             MountedLetter = $null
         }
     }
 
+    if ($hasGuid) {
+        $guid = ConvertTo-NormalizedVolumeGuid -VolumeGuid $ExplicitEspVolumeGuid
+        $mountMap = Get-MountedVolumeGuidMap
+        if ($mountMap.DriveByGuid.ContainsKey($guid)) {
+            $existingLetter = $mountMap.DriveByGuid[$guid]
+            return [pscustomobject]@{
+                Directory     = "${existingLetter}:\vendorfw"
+                MountedLetter = $null
+            }
+        }
+        $freeLetter = Get-FreeDriveLetter
+        $mountOutput = & mountvol.exe "${freeLetter}:" $guid 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to mount ESP volume '$guid' via mountvol ${freeLetter}: (run as Administrator): $mountOutput"
+        }
+        return [pscustomobject]@{
+            Directory     = "${freeLetter}:\vendorfw"
+            MountedLetter = $freeLetter
+        }
+    }
+
     foreach ($letter in @('S', 'Y', 'Z', 'E', 'F', 'V')) {
         $candidate = "${letter}:\vendorfw"
-        if ((Test-Path -LiteralPath (Join-Path $candidate 'firmware.tar') -PathType Leaf) -and
-            (Test-Path -LiteralPath (Join-Path $candidate 'manifest.txt') -PathType Leaf)) {
+        if (Test-VendorFwDirectory -Directory $candidate) {
             return [pscustomobject]@{
                 Directory     = $candidate
                 MountedLetter = $null
@@ -434,36 +621,146 @@ function Resolve-VendorFwSource {
         }
     }
 
-    $usedLetters = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
-        [void]$usedLetters.Add($drive.Name.Substring(0, 1))
+    $freeLetter = Get-FreeDriveLetter
+    $systemEspGuid = $null
+    $mountSOutput = & mountvol.exe "${freeLetter}:" /S 2>&1
+    if ($LASTEXITCODE -eq 0) {
+        $rawSysGuid = (& mountvol.exe "${freeLetter}:" /L 2>$null | Out-String).Trim()
+        if ($rawSysGuid -match '^\\\\\?\\Volume\{[0-9a-fA-F-]+\}\\?$') {
+            $systemEspGuid = ConvertTo-NormalizedVolumeGuid -VolumeGuid $rawSysGuid
+        }
+        if (Test-VendorFwDirectory -Directory "${freeLetter}:\vendorfw") {
+            return [pscustomobject]@{
+                Directory     = "${freeLetter}:\vendorfw"
+                MountedLetter = $freeLetter
+            }
+        }
+        Write-Output "System EFI partition (${freeLetter}:) does not contain vendorfw\firmware.tar; scanning other GPT EFI System Partitions..."
+        & mountvol.exe "${freeLetter}:" /D 2>$null | Out-Null
     }
 
-    $freeLetter = $null
-    foreach ($code in [int][char]'Z'..[int][char]'M') {
-        $cand = [string][char]$code
-        if (-not $usedLetters.Contains($cand)) {
-            $freeLetter = $cand
-            break
+    # Dual-ESP fallback (aurora-installer layout: Partition 0 holds vendorfw/,
+    # Partition 1 holds Windows Boot Manager mounted by mountvol /S).
+    $mountMap = Get-MountedVolumeGuidMap
+    $candidates = @(Get-CandidateEspVolumeGuids -ExcludeVolumeGuid $systemEspGuid)
+    foreach ($cand in $candidates) {
+        if ($null -ne $cand.DriveLetter) {
+            $dir = "$($cand.DriveLetter):\vendorfw"
+            if (Test-VendorFwDirectory -Directory $dir) {
+                return [pscustomobject]@{
+                    Directory     = $dir
+                    MountedLetter = $null
+                }
+            }
+            continue
+        }
+        if ($null -eq $cand.VolumeGuid) {
+            continue
+        }
+        if ($mountMap.DriveByGuid.ContainsKey($cand.VolumeGuid)) {
+            $dir = "$($mountMap.DriveByGuid[$cand.VolumeGuid]):\vendorfw"
+            if (Test-VendorFwDirectory -Directory $dir) {
+                return [pscustomobject]@{
+                    Directory     = $dir
+                    MountedLetter = $null
+                }
+            }
+            continue
+        }
+
+        $scanLetter = Get-FreeDriveLetter
+        $scanOut = & mountvol.exe "${scanLetter}:" $cand.VolumeGuid 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            continue
+        }
+        $keepMounted = $false
+        try {
+            if (Test-VendorFwDirectory -Directory "${scanLetter}:\vendorfw") {
+                $keepMounted = $true
+                Write-Output "Found vendorfw on alternate EFI System Partition $($cand.VolumeGuid) (mounted as ${scanLetter}:)"
+                return [pscustomobject]@{
+                    Directory     = "${scanLetter}:\vendorfw"
+                    MountedLetter = $scanLetter
+                }
+            }
+        } finally {
+            if (-not $keepMounted) {
+                & mountvol.exe "${scanLetter}:" /D 2>$null | Out-Null
+            }
         }
     }
-    if ($null -eq $freeLetter) {
-        throw 'No free drive letter available to mount the EFI System Partition.'
-    }
 
-    $mountOutput = & mountvol.exe "${freeLetter}:" /S 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to mount EFI System Partition via mountvol ${freeLetter}: /S (run as Administrator): $mountOutput"
-    }
+    throw "Unable to locate vendorfw\firmware.tar and vendorfw\manifest.txt on the system EFI partition (mountvol /S: $mountSOutput) or any other GPT EFI System Partition. Pass -VendorFwDir or -EspVolumeGuid explicitly."
+}
 
-    return [pscustomobject]@{
-        Directory     = "${freeLetter}:\vendorfw"
-        MountedLetter = $freeLetter
+function Invoke-ProvisionCentauriHash {
+    param(
+        [System.Collections.Generic.List[object]]$VerifiedFiles,
+        [hashtable]$VerifiedByName,
+        [string]$CentauriModel,
+        [bool]$ExplicitCentauriModel
+    )
+
+    $resolvedModel = $CentauriModel
+    if (-not $ExplicitCentauriModel) {
+        $biosKey = 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS'
+        $detectedModel = $null
+        if (Test-Path -LiteralPath $biosKey) {
+            try {
+                $boardProduct = (Get-ItemProperty -LiteralPath $biosKey -Name 'BaseBoardProduct' -ErrorAction Stop).BaseBoardProduct
+                if (-not [string]::IsNullOrWhiteSpace($boardProduct)) {
+                    $candidate = $boardProduct.Trim().ToLowerInvariant()
+                    if ($candidate.EndsWith('ap') -and $candidate.Length -gt 2) {
+                        $candidate = $candidate.Substring(0, $candidate.Length - 2)
+                    }
+                    if ($candidate -cmatch '^[jk][0-9]+[a-z]*$') {
+                        $detectedModel = $candidate
+                    }
+                }
+            } catch {
+                $detectedModel = $null
+            }
+        }
+        if ($null -ne $detectedModel -and $VerifiedByName.ContainsKey("apple/centauri/$detectedModel-ftab.bin")) {
+            $resolvedModel = $detectedModel
+        } elseif (-not $VerifiedByName.ContainsKey("apple/centauri/$resolvedModel-ftab.bin")) {
+            $avail = @($VerifiedFiles | Where-Object { $_.RelativePath -like 'apple/centauri/*-ftab.bin' })
+            if ($avail.Count -eq 1) {
+                $centauriKey = $avail[0].RelativePath
+            }
+        }
+    }
+    if (-not (Get-Variable -Name 'centauriKey' -Scope Local -ErrorAction SilentlyContinue)) {
+        $centauriKey = "apple/centauri/$resolvedModel-ftab.bin"
+    }
+    if ($centauriKey -cnotmatch '^apple/centauri/[jk][0-9]+[a-z]*-ftab\.bin$') {
+        throw "Invalid CentauriModel identifier: '$resolvedModel'"
+    }
+    if (-not $VerifiedByName.ContainsKey($centauriKey)) {
+        throw "Cannot provision Centauri hash: '$centauriKey' is absent from staged vendorfw."
+    }
+    $hashBytes = ConvertFrom-Hex64 -Hex $VerifiedByName[$centauriKey].Sha256
+    $enumBase = 'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\AURA8130'
+    if (-not (Test-Path -LiteralPath $enumBase)) {
+        throw "ACPI\AURA8130 device enum key not found; install AppleCentauriBus first."
+    }
+    $instances = @(Get-ChildItem -LiteralPath $enumBase)
+    if ($instances.Count -eq 0) {
+        throw 'No ACPI\AURA8130 device instances found in registry.'
+    }
+    foreach ($inst in $instances) {
+        $paramsKey = Join-Path $inst.PSPath 'Device Parameters'
+        if (-not (Test-Path -LiteralPath $paramsKey)) {
+            [void](New-Item -Path $paramsKey -Force)
+        }
+        Set-ItemProperty -LiteralPath $paramsKey -Name 'FirmwareSha256' -Value $hashBytes -Type Binary
+        Write-Output "Provisioned FirmwareSha256 ($($VerifiedByName[$centauriKey].Sha256)) on $paramsKey"
     }
 }
 
-$sourceInfo = Resolve-VendorFwSource -ExplicitDir $VendorFwDir
+$sourceInfo = $null
 try {
+    $sourceInfo = Resolve-VendorFwSource -ExplicitDir $VendorFwDir -ExplicitEspVolumeGuid $EspVolumeGuid
     $tarPath = Join-Path $sourceInfo.Directory 'firmware.tar'
     $manifestPath = Join-Path $sourceInfo.Directory 'manifest.txt'
     if (-not (Test-Path -LiteralPath $tarPath -PathType Leaf)) {
@@ -628,60 +925,30 @@ try {
         }
 
         if ($ProvisionCentauriHash) {
-            $resolvedModel = $CentauriModel
-            if (-not $PSBoundParameters.ContainsKey('CentauriModel')) {
-                $biosKey = 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS'
-                $detectedModel = $null
-                if (Test-Path -LiteralPath $biosKey) {
-                    try {
-                        $boardProduct = (Get-ItemProperty -LiteralPath $biosKey -Name 'BaseBoardProduct' -ErrorAction Stop).BaseBoardProduct
-                        if (-not [string]::IsNullOrWhiteSpace($boardProduct)) {
-                            $candidate = $boardProduct.Trim().ToLowerInvariant()
-                            if ($candidate.EndsWith('ap') -and $candidate.Length -gt 2) {
-                                $candidate = $candidate.Substring(0, $candidate.Length - 2)
-                            }
-                            if ($candidate -cmatch '^[jk][0-9]+[a-z]*$') {
-                                $detectedModel = $candidate
-                            }
-                        }
-                    } catch {
-                        $detectedModel = $null
-                    }
-                }
-                if ($null -ne $detectedModel -and $verifiedByName.ContainsKey("apple/centauri/$detectedModel-ftab.bin")) {
-                    $resolvedModel = $detectedModel
-                } elseif (-not $verifiedByName.ContainsKey("apple/centauri/$resolvedModel-ftab.bin")) {
-                    $avail = @($verifiedFiles | Where-Object { $_.RelativePath -like 'apple/centauri/*-ftab.bin' })
-                    if ($avail.Count -eq 1) {
-                        $centauriKey = $avail[0].RelativePath
-                    }
-                }
-            }
-            if (-not (Get-Variable -Name 'centauriKey' -Scope Local -ErrorAction SilentlyContinue)) {
-                $centauriKey = "apple/centauri/$resolvedModel-ftab.bin"
-            }
-            if ($centauriKey -cnotmatch '^apple/centauri/[jk][0-9]+[a-z]*-ftab\.bin$') {
-                throw "Invalid CentauriModel identifier: '$resolvedModel'"
-            }
-            if (-not $verifiedByName.ContainsKey($centauriKey)) {
-                throw "Cannot provision Centauri hash: '$centauriKey' is absent from staged vendorfw."
-            }
-            $hashBytes = ConvertFrom-Hex64 -Hex $verifiedByName[$centauriKey].Sha256
+            Invoke-ProvisionCentauriHash `
+                -VerifiedFiles $verifiedFiles `
+                -VerifiedByName $verifiedByName `
+                -CentauriModel $CentauriModel `
+                -ExplicitCentauriModel ($PSBoundParameters.ContainsKey('CentauriModel'))
+        } elseif ($AutoProvisionCentauriHash) {
             $enumBase = 'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\AURA8130'
-            if (-not (Test-Path -LiteralPath $enumBase)) {
-                throw "ACPI\AURA8130 device enum key not found; install AppleCentauriBus first."
-            }
-            $instances = @(Get-ChildItem -LiteralPath $enumBase)
-            if ($instances.Count -eq 0) {
-                throw 'No ACPI\AURA8130 device instances found in registry.'
-            }
-            foreach ($inst in $instances) {
-                $paramsKey = Join-Path $inst.PSPath 'Device Parameters'
-                if (-not (Test-Path -LiteralPath $paramsKey)) {
-                    [void](New-Item -Path $paramsKey -Force)
+            $centauriFtabs = @($verifiedFiles | Where-Object { $_.RelativePath -like 'apple/centauri/*-ftab.bin' })
+            $hasCentauriDevice = (Test-Path -LiteralPath $enumBase) -and (@(Get-ChildItem -LiteralPath $enumBase -ErrorAction SilentlyContinue).Count -gt 0)
+            if ($centauriFtabs.Count -gt 0 -and $hasCentauriDevice) {
+                Invoke-ProvisionCentauriHash `
+                    -VerifiedFiles $verifiedFiles `
+                    -VerifiedByName $verifiedByName `
+                    -CentauriModel $CentauriModel `
+                    -ExplicitCentauriModel ($PSBoundParameters.ContainsKey('CentauriModel'))
+            } else {
+                $reasons = [System.Collections.Generic.List[string]]::new()
+                if ($centauriFtabs.Count -eq 0) {
+                    $reasons.Add('no staged apple\centauri\*-ftab.bin')
                 }
-                Set-ItemProperty -LiteralPath $paramsKey -Name 'FirmwareSha256' -Value $hashBytes -Type Binary
-                Write-Output "Provisioned FirmwareSha256 ($($verifiedByName[$centauriKey].Sha256)) on $paramsKey"
+                if (-not $hasCentauriDevice) {
+                    $reasons.Add('HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\AURA8130 absent')
+                }
+                Write-Output "Skipping Centauri hash provisioning (-AutoProvisionCentauriHash): $($reasons -join '; ')"
             }
         }
     }
@@ -699,7 +966,7 @@ try {
         Write-Output "  Centauri $($c.RelativePath) SHA256=$($c.Sha256)"
     }
 } finally {
-    if ($null -ne $sourceInfo.MountedLetter) {
+    if ($null -ne $sourceInfo -and $null -ne $sourceInfo.MountedLetter) {
         & mountvol.exe "$($sourceInfo.MountedLetter):" /D 2>$null | Out-Null
     }
 }

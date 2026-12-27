@@ -24,7 +24,8 @@
 #include <string.h>
 
 #include "agxw_contract.h"
-#include "../../AppleDisplay/AppleDisplayDirectV3Diagnostics.h"
+#include "agxw_diagnostics.h"
+#include "../../../common/display/AppleDisplayDirectV3Diagnostics.h"
 
 #define PROBE_BYTES UINT64_C(0x10000)
 #define PROBE_GPU_VA UINT64_C(0x0000000100000000)

@@ -533,14 +533,58 @@ static void test_fail_closed_paths(void)
               NTASI_SMC_SESSION_ERR_PROTOCOL,
           "completion for an unissued id rejected");
 
-    /* Command timeout: no reply ever arrives. */
+    /* Command timeout: no reply ever arrives; late reply for that id is
+     * accepted once, while a duplicate or unissued id remains a protocol error. */
     init_session(&fake, &asc, &session, 8);
     prepare_successful_boot(&fake, SHMEM_ADDRESS);
     check(ntasi_smc_session_boot(&session) == NTASI_SMC_SESSION_OK,
           "timeout test boot");
+    check(!ntasi_smc_session_answer_owed(&session),
+          "no answer owed immediately after boot");
     check(ntasi_smc_session_write_u32(&session, 1, 1) ==
               NTASI_SMC_SESSION_ERR_TIMEOUT,
           "unanswered command times out");
+    check(ntasi_smc_session_answer_owed(&session),
+          "timed-out id recorded in timed_out_ids");
+    /* Stray unissued id (9) must still fail with ERR_PROTOCOL. */
+    enqueue(&fake, NTASI_SMC_ENDPOINT, ntasi_smc_build_result(0, 9, 0, 0));
+    check(ntasi_smc_session_service(&session) ==
+              NTASI_SMC_SESSION_ERR_PROTOCOL,
+          "unissued id still rejected while another id is timed out");
+    /* Late reply for the timed-out id (1) is tolerated once and clears bit. */
+    enqueue(&fake, NTASI_SMC_ENDPOINT, ntasi_smc_build_result(0, 1, 0, 0));
+    check(ntasi_smc_session_service(&session) == NTASI_SMC_SESSION_OK,
+          "late reply for timed-out id accepted");
+    check(!ntasi_smc_session_answer_owed(&session),
+          "late reply clears timed_out_ids");
+    /* A second reply for id 1 is no longer owed and must be rejected. */
+    enqueue(&fake, NTASI_SMC_ENDPOINT, ntasi_smc_build_result(0, 1, 0, 0));
+    check(ntasi_smc_session_service(&session) ==
+              NTASI_SMC_SESSION_ERR_PROTOCOL,
+          "duplicate late reply rejected");
+
+    /* OSLOG_LOG (type 2) on NTASI_RTKIT_EP_OSLOG must be echoed verbatim so
+     * firmware does not stall AP power transitions; other OSLOG chatter is
+     * tolerated silently without echo. */
+    {
+        uint64_t oslog_msg = (UINT64_C(2) << 56) | UINT64_C(0x123456);
+        uint64_t oslog_other = (UINT64_C(3) << 56) | UINT64_C(0x78);
+        unsigned int out_before = fake.outgoing_count;
+
+        enqueue(&fake, NTASI_RTKIT_EP_OSLOG, oslog_msg);
+        check(ntasi_smc_session_service(&session) == NTASI_SMC_SESSION_OK,
+              "OSLOG_LOG handled");
+        check(fake.outgoing_count == out_before + 1u &&
+                  fake.outgoing[out_before].endpoint == NTASI_RTKIT_EP_OSLOG &&
+                  fake.outgoing[out_before].payload == oslog_msg,
+              "OSLOG_LOG echoed verbatim on NTASI_RTKIT_EP_OSLOG");
+
+        enqueue(&fake, NTASI_RTKIT_EP_OSLOG, oslog_other);
+        check(ntasi_smc_session_service(&session) == NTASI_SMC_SESSION_OK,
+              "non-log OSLOG message tolerated");
+        check(fake.outgoing_count == out_before + 1u,
+              "non-log OSLOG message emits no echo");
+    }
 
     /* Argument validation. */
     init_session(&fake, &asc, &session, 8);
