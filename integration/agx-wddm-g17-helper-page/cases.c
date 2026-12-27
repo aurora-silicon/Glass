@@ -17,7 +17,9 @@ static struct {
     ULONGLONG now;
     UINT ran[64], last_told;
     unsigned nran, halts, loses, polls, waits, gpu_offs, objects_hole;
-    unsigned opens, open_refused, open_lost, replays, no_job, completed, cancelled, unproven;
+    unsigned opens, open_refused, open_lost, replays, no_job, completed, cancelled, quarantined, retired_sets, unproven;
+    unsigned refuse_nth; /* the nth publication from here on is refused, with nothing written */
+    unsigned unsettled; /* the last command's counters lag */
     UINT restore_at_ms;  /* 0 = never: the page comes back when the clock gets there */
     unsigned restore_process;
 } m;
@@ -39,25 +41,30 @@ static VOID AgxwDetachSourceAliasesOnResetLocked(PAGXW_ADAPTER A, BOOLEAN B, ULO
 static VOID AgxwG17rSyncOutstanding(AGXW_G17R_STATE *St) { (void)St; }
 static int agxw_g17_job_needs_settle(const struct agxw_g17_job *J) { (void)J; return 0; }
 static int agxw_g17_job_tail_needs_settle(const struct agxw_g17_job *J) { (void)J; return 0; }
-static int agxw_g17_job_retirement_proven(const struct agxw_g17_job *J) { return J != NULL && m.st.InflightSlot == 0u && m.unproven == 0u; }
-static int agxw_g17_job_can_pipeline(struct agxw_g17_job *J, const void *P, uint32_t B) { (void)J; (void)P; (void)B; return 1; }
-static int agxw_g17_job_can_pipeline_compute_cmd(struct agxw_g17_job *J, const void *P, uint32_t B) { (void)J; (void)P; (void)B; return 1; }
+/* The core's rules: a job with a graphics part proves nothing and goes to nobody until its first render ran,
+ * and nothing is pipelined behind a kind that never ran. With the other firmware (v27) the graphics part is
+ * there from the open, and an idle job goes to anybody once its counters settled. */
+static int agxw_g17_job_handoff_ready(struct agxw_g17_job *J)
+{ return J != NULL && !J->faulted && m.st.InflightSlot == 0u && m.unsettled == 0u && (!J->graphics_ready || J->succeeded || m.boot.v27 != 0); }
+static int agxw_g17_job_retirement_proven(struct agxw_g17_job *J) { return agxw_g17_job_handoff_ready(J) && m.unproven == 0u; }
+static int agxw_g17_job_can_pipeline(struct agxw_g17_job *J, const void *P, uint32_t B) { (void)P; (void)B; return J->generation != 0u; }
+static int agxw_g17_job_can_pipeline_compute_cmd(struct agxw_g17_job *J, const void *P, uint32_t B) { (void)P; (void)B; return J->compute_generation != 0u; }
 static int agxw_g17_job_flush_doorbell(struct agxw_g17_job *J) { J->defer_doorbell = 0u; return 0; }
 static BOOLEAN AgxwG17rVmHasStandardPrimaryInflight(const AGXW_G17R_VM *V) { (void)V; return FALSE; }
 static BOOLEAN AgxwG17rVmHasTimestampInflight(const AGXW_G17R_VM *V) { (void)V; return FALSE; }
 static BOOLEAN AgxwG17rComputeTouchesQueries(const void *P, uint32_t B) { (void)P; (void)B; return FALSE; }
 static BOOLEAN AgxwG17rSameRootPipelineAllowedLocked(AGXW_G17R_STATE *St, ULONG A, ULONG B)
 { return St->Vm[A].Root == St->Vm[B].Root; }
-static BOOLEAN AgxwPrimaryWritesHasStandardPrimary(const AGXW_PRIMARY_WRITE_SET *S) { (void)S; return FALSE; }
+static BOOLEAN AgxwPrimaryWritesHasStandardPrimary(const AGXW_PRIMARY_WRITE_SET *S) { return S != NULL && S->standard; }
 static BOOLEAN AgxwPrimaryWritesPublished(const AGXW_PRIMARY_WRITE_SET *S) { return S->published; }
 static BOOLEAN AgxwPrimaryWritesIsPublished(const AGXW_PRIMARY_WRITE_SET *S) { return S != NULL && S->published; }
 static NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER A, AGXW_PRIMARY_WRITE_SET *S, BOOLEAN C)
 { (void)A; (void)C; return S != NULL && S->moved ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS; }
-static VOID AgxwPrimaryWritesPublishedLocked(AGXW_PRIMARY_WRITE_SET *S) { S->published = TRUE; }
+static VOID AgxwPrimaryWritesPublishedLocked(AGXW_PRIMARY_WRITE_SET *S) { if (S != NULL) S->published = TRUE; }
 static VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER A, AGXW_PRIMARY_WRITE_SET **S) { (void)A; m.cancelled += *S != NULL; *S = NULL; }
 static NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER A, AGXW_PRIMARY_WRITE_SET **S)
 { (void)A; if (*S != NULL && !(*S)->published) return STATUS_INVALID_DEVICE_STATE; m.completed += *S != NULL; *S = NULL; return STATUS_SUCCESS; }
-static VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER A, AGXW_PRIMARY_WRITE_SET **S) { (void)A; *S = NULL; }
+static VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER A, AGXW_PRIMARY_WRITE_SET **S) { (void)A; m.quarantined += *S != NULL; *S = NULL; }
 
 static unsigned proc_of(const AGXW_G17R_VM *V) { return (unsigned)((AGXW_PROCESS *)V->Process - m.process); }
 static BOOLEAN page_mapped(unsigned p)
@@ -74,21 +81,36 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
                                 const struct agxw_g17_render_resource_plan *R, UINT Fence, ULONG Ctx, ULONG Gen,
                                 uint64_t Usc, AGXW_PRIMARY_WRITE_SET *W, BOOLEAN Skip, BOOLEAN Final, BOOLEAN *Lost)
 {
+    const BOOLEAN render = H->cmd_type == NTASI_KMD_UAPI_CMD_RENDER;
     AGXW_G17R_INFLIGHT_SLOT *s;
-    (void)H; (void)B; (void)C; (void)R; (void)Ctx; (void)Gen; (void)Usc;
+    (void)C; (void)R; (void)Ctx; (void)Gen; (void)Usc;
     *Lost = FALSE;
     if (Vm->Redirected || Vm->Stale || Vm->JobBroken)
         return STATUS_INVALID_PARAMETER;
     if (!Skip && !NT_SUCCESS(AgxwPrimaryWritesValidateLocked(St->Adapter, W, TRUE)))
         return STATUS_DEVICE_NOT_READY;
     m.no_job += St->SharedJob == NULL || Vm->Job != St->SharedJob;
+    if (B != 0u && *(const uint8_t *)P == MODEL_BAD)
+        return STATUS_INVALID_PARAMETER;
+    if (render && !Vm->Job->graphics_ready) {
+        assert(Vm->InflightCount == 0u);
+        Vm->Job->graphics_ready = 1u; /* built around this render, its new objects checked next */
+        if (m.objects_hole != 0u) {
+            Vm->JobBroken = TRUE;
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
+    if (m.refuse_nth != 0u && --m.refuse_nth == 0u)
+        return STATUS_INVALID_PARAMETER;
     m.replays += P == NULL;
-    m.job.first_ran = 1u;
+    if (render)
+        Vm->Job->succeeded = 0u;
+    AgxwPrimaryWritesPublishedLocked(W);
     if (!page_mapped(proc_of(Vm)))
         m.halts++;
     m.ran[m.nran++] = Fence;
     s = &Vm->InflightSlots[(Vm->InflightHead + Vm->InflightCount++) % AGXW_G17R_MAX_INFLIGHT];
-    *s = (AGXW_G17R_INFLIGHT_SLOT){Fence, OwnerSlot, Final, W};
+    *s = (AGXW_G17R_INFLIGHT_SLOT){Fence, OwnerSlot, Final, !render, W};
     Vm->Inflight = TRUE;
     Vm->InflightFence = Fence;
     St->InflightSlot = Slot;
@@ -101,13 +123,16 @@ static NTSTATUS AgxwG17rHandOffToVmLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm,
     *Lost = FALSE;
     if (St->SharedJob == NULL || Vm->Stale || Vm->JobBroken)
         return STATUS_INVALID_DEVICE_STATE;
-    if (!St->SharedJob->first_ran)
-        return STATUS_INVALID_PARAMETER; /* agxw_g17_job_handoff_ready */
+    if (!agxw_g17_job_handoff_ready(St->SharedJob))
+        return STATUS_INVALID_PARAMETER;
+    if (St->SharedJobOwner != 0u)
+        St->Vm[St->SharedJobOwner].Job = NULL;
     St->SharedJobOwner = St->ActiveSlot = Slot;
     Vm->Job = St->SharedJob;
     return STATUS_SUCCESS;
 }
 static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St);
+#ifndef MODEL_SUBMIT
 /* The first command of a session opens the job: it can be refused with nothing
  * published, and it can lose the adapter, which it then does by itself. */
 static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t VmId, ULONG ContextId,
@@ -126,11 +151,12 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
         Vm->JobBroken = TRUE;
         return STATUS_INVALID_PARAMETER;
     }
-    m.job.first_ran = 0u;
+    m.job = (struct agxw_g17_job){.graphics_ready = H->cmd_type == NTASI_KMD_UAPI_CMD_RENDER || m.boot.v27 != 0};
     St->SharedJob = Vm->Job = &m.job;
     St->SharedJobOwner = St->ActiveSlot = VmId;
     return STATUS_SUCCESS;
 }
+#endif
 /* What the teardown of a device waits with: one service step, then a pause. */
 static BOOLEAN AgxwG17rTakeTimeoutLocked(AGXW_G17R_STATE *St) { (void)St; return FALSE; }
 static VOID AgxwCompletionWakeFromG17Irq(PAGXW_ADAPTER A) { (void)A; }
@@ -138,8 +164,10 @@ static int AgxwG17rServiceActiveLocked(AGXW_G17R_STATE *St, BOOLEAN Defer);
 static VOID KeWaitForSingleObject(int *E, int R, int M, BOOLEAN A, LARGE_INTEGER *T)
 { (void)E; (void)R; (void)M; (void)A; m.now += (ULONGLONG)-T->QuadPart; }
 static BOOLEAN AgxwG17rDriverPdesIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *V) { (void)St; (void)V; return FALSE; }
+#ifndef MODEL_SUBMIT
 static BOOLEAN AgxwG17rObjectsIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *V, ULONG S, USHORT D, ULONG M)
 { (void)St; (void)V; (void)S; (void)D; (void)M; return m.objects_hole == 0u; }
+#endif
 static VOID AgxwG17rCaptureDriverPdesLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *V) { (void)St; (void)V; }
 static VOID AgxwG17rClearDriverPdeSnapLocked(AGXW_G17R_VM *V) { V->DriverPdeSnapValid = FALSE; }
 
@@ -177,6 +205,9 @@ static BOOLEAN AgxwDxgkPteConvert(const DXGK_PTE *S, struct agxw_dxgk_pte *D)
     return S->Address % 4096u == 0u;
 }
 
+#ifdef MODEL_SUBMIT
+#include "submit-stubs.h"
+#endif
 #include "gen-functions.c"
 
 static void retire(void);
@@ -210,7 +241,7 @@ static void begin(const char *name)
     m.st.Boot = &m.boot;
     m.st.SharedContext = 5u;
     m.st.SharedJob = &m.job;
-    m.job.first_ran = 1u;
+    m.job.graphics_ready = m.job.succeeded = m.job.generation = m.job.compute_generation = 1u;
     m.st.PendingQueue = m.queue;
     m.st.HelperHoldMs = AGXW_G17R_HELPER_HOLD_MS;
     for (unsigned p = 0; p < 4u; p++) {
@@ -254,6 +285,11 @@ static void retire(void)
         struct agxw_vm_g17_fence *f = agxw_vm_g17_fence_find(&m.st.Fences, s->Fence, s->OwnerSlot);
         if (s->FinalInSubmit && f != NULL)
             f->state = AGXW_VM_G17_FENCE_RETIRED;
+        m.retired_sets += s->PrimaryWrites != NULL;
+        if (s->Compute)
+            v->Job->compute_generation++;
+        else
+            v->Job->succeeded = 1u, v->Job->generation++;
     }
     v->InflightHead = (v->InflightHead + v->InflightCount) % AGXW_G17R_MAX_INFLIGHT;
     v->InflightCount = 0u;

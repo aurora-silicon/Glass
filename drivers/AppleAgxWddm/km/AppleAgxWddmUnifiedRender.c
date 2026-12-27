@@ -8557,6 +8557,25 @@ static NTSTATUS AgxwG17rHandOffToVmLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm,
     return STATUS_SUCCESS;
 }
 
+/* DeviceLock held, after a refused open or publication. The graphics part of
+ * the shared job is built around its first render, at the open or on a
+ * compute-first job later. Until that render ran the job serves no other VM
+ * (agxw_g17_job_handoff_ready) and cannot be closed: if it was refused, report
+ * the GPU lost (off until a restart) instead of refusing every program from
+ * here on. While it runs, the job is only not ready yet. The other firmware's
+ * jobs have their graphics part from the open and move without a render. */
+static VOID AgxwG17rFirstRenderRefusedLocked(AGXW_G17R_STATE *St, LONG Result)
+{
+    struct agxw_g17_job *job = St->SharedJob;
+
+    if (St->SharedContext == 0u || job == NULL || St->InflightSlot != 0u ||
+        InterlockedCompareExchange(&St->Lost, 0, 0) != 0 ||
+        AgxwG17rIsV27Recoverable(St->Boot) || !job->graphics_ready || job->succeeded)
+        return;
+    AgxwG17rLose(St, job, Result);
+    AgxwG17rDropOutstanding(St);
+}
+
 static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t VmId,
                                 ULONG ContextId,
                                 const struct ntasi_kmd_uapi_cmd_header *Header,
@@ -8737,7 +8756,10 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
      * list matches what it mapped before anything depends on it. */
     (VOID)InterlockedIncrement(&St->ObjectsCheckFull);
     if (!AgxwG17rObjectsIntactLocked(St, Vm, VmId, AGXW_G17_DDI_JOB_OPEN, 0u))
+    {
+        AgxwG17rFirstRenderRefusedLocked(St, STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
+    }
     Vm->ObjectsVerified = TRUE;
     Vm->VerifiedObjectCount = Vm->ObjectCount;
     if (St->SharedContext != 0u)
@@ -9768,7 +9790,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
     BOOLEAN haveRenderPlan = FALSE, renderPlanPending = FALSE;
     ULONG where;
     BOOLEAN first = FALSE, lost = FALSE;
-    BOOLEAN busyQueue = FALSE, helperMissing = FALSE;
+    BOOLEAN busyQueue = FALSE, helperMissing = FALSE, openFirst = FALSE;
     BOOLEAN publishedAny = FALSE, finalPublished = FALSE, queuedAny = FALSE;
     uint64_t uscExecBase = 0u;
     NTSTATUS status;
@@ -10036,35 +10058,10 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                     ? (st->InflightSlot != 0u || st->PendingCount != 0u || helperMissing)
                     : (vm->Inflight || vm->PendingCount != 0u);
 
-    /* Ensure the boot's job exists before validating commands against it. */
-    if (st->SharedContext != 0u)
-    {
-        if (!busyQueue && st->SharedJob == NULL)
-        {
-            const AGXW_G17R_PARSED_CMD *c0 = &st->ParsedCmds[0];
-            status = AgxwG17rOpenJob(st, vm, VmId, Context->ContextId, &c0->Header, c0->Payload,
-                                     c0->Header.size,
-                                     c0->Compute ? NULL : &c0->RenderResourcePlan,
-                                     SubmissionFenceId);
-            if (!NT_SUCCESS(status))
-                return status;
-            first = TRUE;
-        }
-    }
-    else
-    {
-        if (vm->Job == NULL)
-        {
-            const AGXW_G17R_PARSED_CMD *c0 = &st->ParsedCmds[0];
-            status = AgxwG17rOpenJob(st, vm, VmId, Context->ContextId, &c0->Header, c0->Payload,
-                                     c0->Header.size,
-                                     c0->Compute ? NULL : &c0->RenderResourcePlan,
-                                     SubmissionFenceId);
-            if (!NT_SUCCESS(status))
-                return status;
-            first = TRUE;
-        }
-    }
+    /* The first command opens the job, but only below, when nothing else of
+     * this submit can be refused any more. */
+    openFirst = (st->SharedContext != 0u) ? (!busyQueue && st->SharedJob == NULL)
+                                          : (vm->Job == NULL);
 
     /* If a submit arrives before an explicit D0 resume, lift PowerSuspended so
      * normal completion service and thermal polling resume immediately. */
@@ -10394,10 +10391,8 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
             for (uint32_t i = 0u; i < cmdCount; i++)
             {
                 const AGXW_G17R_PARSED_CMD *pc = &st->ParsedCmds[i];
-                if (i == 0u && first && !pc->Compute)
-                    continue;
                 if (checkJob == NULL)
-                    continue; /* queued before there is a job: the open and the publication check it */
+                    continue; /* there is no job yet: the open and the publication check it */
                 if (pc->Compute)
                 {
                     int result = agxw_g17_job_check_compute_vm(checkJob, vm->Mapper, pc->Payload,
@@ -10440,7 +10435,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
             }
         }
 
-        if (st->SharedContext != 0u && !busyQueue && !first &&
+        if (st->SharedContext != 0u && !busyQueue && !openFirst &&
             (st->SharedJobOwner != VmId || st->ActiveSlot != VmId))
         {
             status = AgxwG17rHandOffToVmLocked(st, vm, VmId, AGXW_G17_DDI_JOB_SUBMIT,
@@ -10504,6 +10499,26 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         }
         if (!NT_SUCCESS(status))
             return status;
+    }
+
+    /* Open the job last: one whose first command is refused serves no other VM. */
+    if (openFirst)
+    {
+        const AGXW_G17R_PARSED_CMD *c0 = &st->ParsedCmds[0];
+        status = AgxwPrimaryWritesValidateLocked(Adapter, primaryWrites, TRUE);
+        if (NT_SUCCESS(status))
+            status = AgxwG17rOpenJob(st, vm, VmId, Context->ContextId, &c0->Header, c0->Payload,
+                                     c0->Header.size, c0->Compute ? NULL : &c0->RenderResourcePlan,
+                                     SubmissionFenceId);
+        if (!NT_SUCCESS(status))
+        {
+            if (InterlockedCompareExchange(&st->Lost, 0, 0) != 0)
+                AgxwPrimaryWritesQuarantineLocked(Adapter, &primaryWrites);
+            else
+                AgxwPrimaryWritesCancelLocked(Adapter, &primaryWrites);
+            return status;
+        }
+        first = TRUE;
     }
 
     /* Publish as many leading commands as fit directly onto the live depth-16
@@ -10644,6 +10659,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                         deferJob = NULL;
                     }
                     AgxwPrimaryWritesCancelLocked(Adapter, &primaryWrites);
+                    AgxwG17rFirstRenderRefusedLocked(st, (LONG)status);
                     return status;
                 }
             }
@@ -10722,6 +10738,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                         AgxwG17rContainLocked(st, vm, VmId, AGXW_G17_DDI_SUBMIT,
                                               AGXW_G17R_CONTAIN_OBJECTS, (LONG)status,
                                               SubmissionFenceId, FALSE);
+                    AgxwG17rFirstRenderRefusedLocked(st, (LONG)status);
                 }
                 return status;
             }
@@ -11878,6 +11895,8 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
             deferJob->doorbell_pending = 0u;
             deferJob = NULL;
         }
+        if (!lost)
+            AgxwG17rFirstRenderRefusedLocked(St, (LONG)status);
         /* Containment: a hand-off or publication refused for one VM's queued
          * command (not lost). Nothing is in flight (InflightSlot == 0), so
          * its write set, found in the fence's final entry when it is not its

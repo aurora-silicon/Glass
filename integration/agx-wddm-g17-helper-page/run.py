@@ -22,6 +22,7 @@ KM = ROOT / 'drivers/AppleAgxWddm/km'
 CORE = ROOT / 'drivers/AppleAgxWddm/core'
 INCLUDES = [HERE, CORE, ROOT / 'drivers/AppleAgxGpu/cores/agx-uat-core',
             ROOT / 'drivers/AppleAgxGpu/cores/kmd-uapi-core']
+CORES = ('agxw_vm.c', 'agxw_profile.c', 'agxw_contract.c', 'agxw_paging.c', 'agx_uat.c')
 RENDER = 'AppleAgxWddmUnifiedRender.c'
 FUNCTIONS = [
     (RENDER, 'AgxwG17rSyncFastPollLocked'), (RENDER, 'AgxwG17rWalkLocked'), (RENDER, 'AgxwG17rHelperPageReadyLocked'),
@@ -31,6 +32,7 @@ FUNCTIONS = [
     (RENDER, 'AgxwG17rContainWritesLocked'),
     (RENDER, 'AgxwG17rAbandonFenceLocked'), (RENDER, 'AgxwG17rNoteRanLocked'), (RENDER, 'AgxwG17rFenceRanLocked'),
     (RENDER, 'AgxwG17rHelperHoldLocked'), (RENDER, 'AgxwG17rRefillPipelineLocked'),
+    (RENDER, 'AgxwG17rFirstRenderRefusedLocked'),
     (RENDER, 'AgxwG17rDrainPendingLocked'), (RENDER, 'AgxwG17rWaitIdleLocked'),
     (RENDER, 'AgxwG17RenderProcessInflightLocked'),
     (RENDER, 'AgxwG17RenderProcessHeldLocked'), (RENDER, 'AgxwG17RenderPageTableChangedLocked'),
@@ -111,8 +113,8 @@ def block(text, start, end):
     return text[i:text.index(end, i) + len(end)]
 
 
-def sources():
-    texts = {f: (KM / f).read_text() for f in {f for f, _ in FUNCTIONS}}
+def sources(functions=FUNCTIONS):
+    texts = {f: (KM / f).read_text() for f in {f for f, _ in functions}}
     r = texts[RENDER]
     types = '\n'.join([''.join(re.findall(r'^#define AGXW_G17R_HELPER_HOLD_\w+ .*\n', r, re.M)),
                        block(r, 'enum {\n    AGXW_G17R_CONTAIN_HANDOFF', '};') if 'enum {\n    AGXW_G17R_CONTAIN_HANDOFF' in r
@@ -121,7 +123,7 @@ def sources():
                                           (KM / 'AppleAgxWddmPagingInternal.h').read_text(), re.M)),
                        block(r, 'typedef enum _AGXW_G17R_HELPER_HOLD {', '} AGXW_G17R_HELPER_HOLD;'),
                        block(r, 'typedef struct _AGXW_G17R_PENDING_SUBMIT {', '} AGXW_G17R_PENDING_SUBMIT;')])
-    bodies = [function(texts[f], n) for f, n in FUNCTIONS]
+    bodies = [function(texts[f], n) for f, n in functions]
     bodies.append('static BOOLEAN submit_holds(AGXW_G17R_STATE *st, AGXW_G17R_VM *vm, uint32_t VmId, UINT SubmissionFenceId)\n'
                   '{\n    BOOLEAN helperMissing;\n    ' + block(r, *SUBMIT) + '\n    return helperMissing;\n}\n')
     # Alias kept for H1/H5 callers so the submit statement appears once in gen-functions.c.
@@ -132,15 +134,14 @@ def sources():
     return types, '\n'.join(protos) + '\n\n' + '\n'.join(bodies)
 
 
-def build_and_run(out, types, code):
+def build_and_run(out, types, code, here, cores):
     out.mkdir(parents=True, exist_ok=True)
     (out / 'gen-types.h').write_text(types + '\n')
     (out / 'gen-functions.c').write_text(code)
     cmd = ['clang', '-std=gnu11', '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined',
            '-Wall', '-Werror', '-Wno-unused-function', '-Wno-unused-variable', '-Wno-unused-but-set-variable',
-           '-Wno-pointer-bool-conversion', f'-I{out}', *(f'-I{i}' for i in INCLUDES), str(HERE / 'cases.c'),
-           *(str(CORE / f) for f in ('agxw_vm.c', 'agxw_profile.c', 'agxw_contract.c', 'agxw_paging.c',
-                                       'agx_uat.c')), '-o', str(out / 'cases')]
+           '-Wno-pointer-bool-conversion', f'-I{out}', f'-I{here}', *(f'-I{i}' for i in INCLUDES), str(here / 'cases.c'),
+           *(str(CORE / c) for c in cores), '-o', str(out / 'cases')]
     b = subprocess.run(cmd, capture_output=True, text=True)
     if b.returncode:
         return None, b.stderr
@@ -148,12 +149,12 @@ def build_and_run(out, types, code):
     return r.returncode, r.stdout + r.stderr
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def suite(here, functions, planted, types, code, cores=CORES):
+    """Run here/cases.c on the driver's code, then once for each planted error."""
+    ap = argparse.ArgumentParser(formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--out', type=Path, required=True)
     out = ap.parse_args().out.resolve()
-    types, code = sources()
-    rc, text = build_and_run(out / 'driver', types, code)
+    rc, text = build_and_run(out / 'driver', types, code, here, cores)
     print(text, end='')
     if rc != 0:  # a planted error proves nothing on cases that already fail
         return 1
@@ -162,24 +163,25 @@ def main():
         name, old, new = item
         if code.count(old) != 1:
             return name, f'the driver says this {code.count(old)} times, not once'
-        prc, ptext = build_and_run(out / re.sub(r'\W+', '-', name), types, code.replace(old, new))
+        prc, ptext = build_and_run(out / re.sub(r'\W+', '-', name), types, code.replace(old, new), here, cores)
         if prc is None:
             return name, 'does not build:\n' + ptext
         own = f'FAIL {name.split()[0]} ' in ptext
         return name, 'caught' if prc and own else 'NOT CAUGHT by its own case'
     with cf.ThreadPoolExecutor(4) as pool:
-        planted = dict(pool.map(plant, PLANTED))
-    for name, verdict in planted.items():
+        verdicts = dict(pool.map(plant, planted))
+    for name, verdict in verdicts.items():
         print(f'planted {name}: {verdict}')
-    ok = rc == 0 and all(v == 'caught' for v in planted.values())
+    ok = all(v == 'caught' for v in verdicts.values())
+    used = {*(KM / f for f, _ in functions), *(CORE / c for c in cores), HERE / 'model.h', HERE / 'cases.c', HERE / 'run.py',
+            *here.glob('*.[ch]'), here / 'run.py'}
     (out / 'result.json').write_text(json.dumps({
-        'verdict': 'PASS' if ok else 'FAIL', 'cases': text.strip().splitlines()[-1], 'planted': planted,
-        'sha256': {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
-                   for p in [*(KM / f for f in sorted({f for f, _ in FUNCTIONS})), HERE / 'model.h', HERE / 'cases.c',
-                             Path(__file__).resolve()]}}, indent=1) + '\n')
+        'verdict': 'PASS' if ok else 'FAIL', 'cases': text.strip().splitlines()[-1], 'planted': verdicts,
+        'sha256': {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(used)}},
+        indent=1) + '\n')
     print('PASS' if ok else 'FAIL')
     return 0 if ok else 1
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(suite(HERE, FUNCTIONS, PLANTED, *sources()))
