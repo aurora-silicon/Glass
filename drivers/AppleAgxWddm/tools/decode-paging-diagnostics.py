@@ -29,7 +29,7 @@ from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
 REPO = TOOLS.parents[2]
-HEADER = TOOLS.parent / "core" / "agxw_contract.h"
+HEADER = TOOLS.parent / "core" / "agxw_diagnostics.h"
 
 FORMATS = {
     "uint64_t": ("<Q", 8), "int64_t": ("<q", 8),

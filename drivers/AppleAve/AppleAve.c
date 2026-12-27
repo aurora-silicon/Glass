@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * AppleAve.sys - Apple M5 (T8142 / Hibiscus) Hardware Video Encoder Driver.
+ * AppleAve.sys - Apple Silicon (T6030 / T6031 / T8142 / T8152) Hardware Video Encoder Driver.
  *
- * Non-PnP WDM ARM64 kernel driver exposing \\.\AppleAve:
+ * KMDF 1.33 ACPI/ROOT PnP ARM64 kernel driver (ACPI\AURAAVE0, ROOT\AURAAVE0) exposing \\.\AppleAve:
  *   - Powers on the T8142 VENC PMGR domain tree (venc_sys -> venc_dma ->
  *     pipe4, pipe5, me0 -> me1)
  *   - Initializes dual T8110/T8142 AVE DARTs (ave_dart0 @ 0x281080000 and
@@ -40,11 +40,13 @@
 
 #include <ntifs.h>
 #include <wdmsec.h>
+#include <wdf.h>
 #include <intrin.h>
 
 #include "ApplePmgrCore.h"
 #include "AppleDartCore.h"
-#include "AppleAdtCore.h"
+#include "AppleAdtWin.h"
+#include "AppleAveAdt.h"
 #include "AppleAveIoctl.h"
 #include "AppleAveImage.h"
 
@@ -55,9 +57,6 @@
 /* Power the encoder off this long after its last frame, as Linux does (AVE_AUTOSUSPEND_MS). */
 #define AVE_IDLE_OFF_MS                2000
 #define AVE_IDLE_OFF_TICKS             (10000LL * AVE_IDLE_OFF_MS)
-#ifndef PO_CB_SYSTEM_STATE_LOCK
-#define PO_CB_SYSTEM_STATE_LOCK        3
-#endif
 
 typedef struct _AVE_COPROC_REGS {
     uint32_t Vcbar;
@@ -95,6 +94,8 @@ typedef struct _AVE_ENGINE_PROFILE {
     const char *AdtNodeName;
     uint64_t PmgrBase;
     uint32_t PmgrSize;
+    uint64_t Pmgr0Base;
+    uint64_t PmgrSubBase;
     uint32_t FabricParentCount;
     uint32_t FabricParents[AVE_MAX_FABRIC_PARENTS];
     uint32_t PmgrDomains[6];
@@ -127,6 +128,8 @@ static const AVE_ENGINE_PROFILE g_AveProfT8152 = {
     .AdtNodeName = "ave",
     .PmgrBase = 0x303A10000ULL,
     .PmgrSize = 0x4000u,
+    .Pmgr0Base = 0x300700000ULL,
+    .PmgrSubBase = 0x300708000ULL,
     .FabricParentCount = 0u,
     .FabricParents = { 0u, 0u, 0u, 0u },
     .PmgrDomains = { 0u, 0u, 0u, 0u, 0u, 0u },
@@ -528,15 +531,25 @@ typedef struct _AVE_HANDLE_CTX {
     FAST_MUTEX Lock;
     AVE_DEVICE_STATE *Eng;
     AVE_SESSION *Sess;
+    uint32_t EngineGen;
 } AVE_HANDLE_CTX;
+
+typedef struct _AVE_FILE_CTX {
+    AVE_HANDLE_CTX *Handle;
+} AVE_FILE_CTX;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AVE_FILE_CTX, AveGetFileCtx)
 
 typedef struct _AVE_DEV_EXT {
     BOOLEAN Pinned;
     uint32_t EngineIdx;
 } AVE_DEV_EXT;
 
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AVE_DEV_EXT, AveGetDevExt)
+
 struct _AVE_DEVICE_STATE {
     const AVE_ENGINE_PROFILE *Prof;
+    AVE_ENGINE_PROFILE ActiveProf;
     FAST_MUTEX HwLock;
     FAST_MUTEX DartLock;
 
@@ -641,15 +654,16 @@ typedef struct _AVE_ADT_SEG_INFO {
 } AVE_ADT_SEG_INFO;
 
 typedef struct _AVE_MANAGER {
+    KMUTEX MgrLock;
+    EX_RUNDOWN_REF HwRundown;
+    BOOLEAN RundownActive;
+    BOOLEAN HardwarePrepared;
+    uint32_t EngineGen;
     uint32_t SocId;
     uint32_t EngineCount;
     AVE_DEVICE_STATE *Engines[AVE_MAX_ENGINES];
-    PDEVICE_OBJECT DevAuto;
-    PDEVICE_OBJECT DevEngine[AVE_MAX_ENGINES];
-    BOOLEAN SymAutoCreated;
-    BOOLEAN SymEngineCreated[AVE_MAX_ENGINES];
-    PCALLBACK_OBJECT PowerCallbackObj;
-    PVOID PowerCallbackReg;
+    WDFDEVICE WdfDevAuto;
+    WDFDEVICE WdfDevEngine[AVE_MAX_ENGINES];
 } AVE_MANAGER;
 
 static AVE_MANAGER g_AveMgr;
@@ -824,32 +838,58 @@ AveInvokeGen3TlbiHvc(_In_ uint32_t Sid)
 #endif
 }
 
-static uint64_t
-AveAuraEl2AdtPa(VOID)
-{
-#if defined(_M_ARM64)
-    return AppleAdtAuraEl2PaFromMmfr0((uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0)));
-#else
-    return APPLE_ADT_AURA_EL2_PA_42BIT;
-#endif
-}
-
 static uint32_t
 AveDetectSocFromAdt(VOID)
 {
-    PHYSICAL_ADDRESS pa;
-    pa.QuadPart = (LONGLONG)AveAuraEl2AdtPa();
-    const uint8_t *adt = (const uint8_t *)MmMapIoSpaceEx(pa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
-    if (!adt)
-        return 0u;
+    return AppleAveAdtSupportedSoc(AppleAdtWinDetectChipId());
+}
 
-    uint32_t soc = AppleAdtDetectChipId(adt, APPLE_ADT_PROBE_BYTES);
-    MmUnmapIoSpace((PVOID)adt, APPLE_ADT_PROBE_BYTES);
-    if (soc == 0x6034u)
-        soc = 0x6031u;
-    if (soc != 0x6030u && soc != 0x6031u && soc != 0x8142u && soc != 0x8152u)
-        return 0u;
-    return soc;
+static VOID
+AveApplyAdtProfileOverrides(_Inout_ AVE_ENGINE_PROFILE *Prof)
+{
+    const char *dartNodeName = "dart-ave";
+    if (Prof->AdtNodeName &&
+        Prof->AdtNodeName[0] == 'a' && Prof->AdtNodeName[1] == 'v' &&
+        Prof->AdtNodeName[2] == 'e') {
+        if (Prof->AdtNodeName[3] == '0' && Prof->AdtNodeName[4] == '\0')
+            dartNodeName = "dart-ave0";
+        else if (Prof->AdtNodeName[3] == '1' && Prof->AdtNodeName[4] == '\0')
+            dartNodeName = "dart-ave1";
+    }
+
+    APPLE_ADT_WIN_MAP adt;
+    if (!AppleAdtWinMapForChip(Prof->SocId, &adt))
+        return;
+
+    APPLE_AVE_ADT_MMIO adtMmio;
+    if (AppleAveAdtQueryEngineMmio(adt.Bytes, adt.Size, Prof->AdtNodeName, dartNodeName, &adtMmio)) {
+        APPLE_AVE_MMIO_BASES bases;
+        RtlZeroMemory(&bases, sizeof(bases));
+        bases.EngineIndex = Prof->EngineIndex;
+        bases.UsePmgr2Psd = Prof->UsePmgr2Psd ? 1u : 0u;
+        bases.FirstPmgrDomainOff = Prof->PmgrDomains[0];
+        bases.PmgrBase = Prof->PmgrBase;
+        bases.Pmgr0Base = Prof->Pmgr0Base;
+        bases.PmgrSubBase = Prof->PmgrSubBase;
+        bases.Dart0Base = Prof->Dart0Base;
+        bases.Dart1Base = Prof->Dart1Base;
+        bases.MboxBase = Prof->MboxBase;
+        bases.MboxSize = Prof->MboxSize;
+        bases.CoprocBase = Prof->CoprocBase;
+        bases.CoprocSize = Prof->CoprocSize;
+
+        if (AppleAveAdtApplyOverrides(&adtMmio, &bases) != 0u) {
+            Prof->PmgrBase = bases.PmgrBase;
+            Prof->Pmgr0Base = bases.Pmgr0Base;
+            Prof->PmgrSubBase = bases.PmgrSubBase;
+            Prof->Dart0Base = bases.Dart0Base;
+            Prof->Dart1Base = bases.Dart1Base;
+            Prof->MboxBase = bases.MboxBase;
+            Prof->CoprocBase = bases.CoprocBase;
+        }
+    }
+
+    AppleAdtWinUnmap(&adt);
 }
 
 static BOOLEAN
@@ -858,16 +898,13 @@ AveLookupAdtSegments(_In_ uint32_t SocId,
                      _Out_ AVE_ADT_SEG_INFO *OutInfo)
 {
     RtlZeroMemory(OutInfo, sizeof(*OutInfo));
-    uint32_t mapBytes = AppleAdtMapBytesForChip(SocId);
-    PHYSICAL_ADDRESS pa;
-    pa.QuadPart = (LONGLONG)AveAuraEl2AdtPa();
-    const uint8_t *adt = (const uint8_t *)MmMapIoSpaceEx(pa, mapBytes, PAGE_READONLY);
-    if (!adt)
+    APPLE_ADT_WIN_MAP adt;
+    if (!AppleAdtWinMapForChip(SocId, &adt))
         return FALSE;
 
     APPLE_ADT_SEG textSeg, dataSeg;
-    int found = AppleAdtFindArmIoSegments(adt, mapBytes, NodeName, 1, &textSeg, &dataSeg);
-    MmUnmapIoSpace((PVOID)adt, mapBytes);
+    int found = AppleAdtFindArmIoSegments(adt.Bytes, adt.Size, NodeName, 1, &textSeg, &dataSeg);
+    AppleAdtWinUnmap(&adt);
     if (!found)
         return FALSE;
 
@@ -1574,7 +1611,7 @@ AveDartTeardown(_Inout_ AVE_DEVICE_STATE *Dev)
 /* --------------------------------------------------------- DMA Buffer Alloc */
 
 static void
-AveDmaFree(_Inout_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_DMA_BUF *Buf, _In_ BOOLEAN InProcessCtx)
+AveDmaFree(_Inout_opt_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_DMA_BUF *Buf, _In_ BOOLEAN InProcessCtx)
 {
     if (Buf->UserVa && Buf->Mdl && InProcessCtx) {
         MmUnmapLockedPages(Buf->UserVa, Buf->Mdl);
@@ -1589,10 +1626,12 @@ AveDmaFree(_Inout_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_DMA_BUF *Buf, _In_ BOOLEAN
         Buf->Mdl = NULL;
     }
     if (Buf->Iova != 0ULL) {
-        ExAcquireFastMutex(&Dev->DartLock);
-        AveDartUnmapLocked(Dev, Buf->Iova, Buf->AllocSize);
-        AveIovaFreeLocked(Dev, Buf->Iova, Buf->AllocSize);
-        ExReleaseFastMutex(&Dev->DartLock);
+        if (Dev) {
+            ExAcquireFastMutex(&Dev->DartLock);
+            AveDartUnmapLocked(Dev, Buf->Iova, Buf->AllocSize);
+            AveIovaFreeLocked(Dev, Buf->Iova, Buf->AllocSize);
+            ExReleaseFastMutex(&Dev->DartLock);
+        }
         Buf->Iova = 0ULL;
     }
     if (Buf->ContigRaw) {
@@ -2245,7 +2284,7 @@ AveRestorePristineData(_Inout_ AVE_DEVICE_STATE *Dev)
     pa.QuadPart = (LONGLONG)Dev->DataPhys;
     PVOID va = MmMapIoSpaceEx(pa, Dev->DataSize, PAGE_READWRITE | PAGE_WRITECOMBINE);
     if (!va)
-        va = MmMapIoSpace(pa, Dev->DataSize, MmNonCached);
+        va = MmMapIoSpaceEx(pa, Dev->DataSize, PAGE_READWRITE | PAGE_NOCACHE);
     if (!va)
         return STATUS_INSUFFICIENT_RESOURCES;
     RtlCopyMemory(va, Dev->DataPristine, Dev->DataSize);
@@ -2741,43 +2780,17 @@ AveIdleStart(_Inout_ AVE_DEVICE_STATE *Dev)
 static void
 AveIdleEnd(_Inout_ AVE_DEVICE_STATE *Dev)
 {
-    if (!Dev->IdleThread)
+    ExAcquireFastMutex(&Dev->HwLock);
+    PKTHREAD thread = Dev->IdleThread;
+    Dev->IdleThread = NULL;
+    ExReleaseFastMutex(&Dev->HwLock);
+
+    if (!thread)
         return;
     KeSetEvent(&Dev->IdleStop, IO_NO_INCREMENT, FALSE);
-    (void)KeWaitForSingleObject(Dev->IdleThread, Executive, KernelMode, FALSE, NULL);
+    (void)KeWaitForSingleObject(thread, Executive, KernelMode, FALSE, NULL);
     (void)KeCancelTimer(&Dev->IdleTimer);
-    ObDereferenceObject(Dev->IdleThread);
-    Dev->IdleThread = NULL;
-}
-
-static VOID
-AvePowerStateCallback(_In_opt_ PVOID CallbackContext,
-                      _In_opt_ PVOID Argument1,
-                      _In_opt_ PVOID Argument2)
-{
-    UNREFERENCED_PARAMETER(CallbackContext);
-    if ((ULONG_PTR)Argument1 != PO_CB_SYSTEM_STATE_LOCK)
-        return;
-
-    for (uint32_t i = 0; i < g_AveMgr.EngineCount; ++i) {
-        AVE_DEVICE_STATE *eng = g_AveMgr.Engines[i];
-        if (!eng)
-            continue;
-        ExAcquireFastMutex(&eng->HwLock);
-        if (Argument2 == NULL) {
-            eng->Suspended = TRUE;
-            AvePowerDownLocked(eng);
-        } else {
-            eng->Suspended = FALSE;
-        }
-        ExReleaseFastMutex(&eng->HwLock);
-    }
-
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-               "AppleAve: %s\n",
-               (Argument2 == NULL)
-                   ? "quiesced and powered off all engines for system suspend"
-                   : "system resumed to S0 (lazy re-init armed)");
+    ObDereferenceObject(thread);
 }
 
 static NTSTATUS
@@ -3466,7 +3479,7 @@ AveScanNals(_In_reads_bytes_(Len) const uint8_t *P, _In_ size_t Len, _In_ BOOLEA
 /* --------------------------------------------------------- Session Lifecycle */
 
 static void
-AveSessionFreeAllBufs(_Inout_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_SESSION *S, _In_ BOOLEAN InProcessCtx)
+AveSessionFreeAllBufs(_Inout_opt_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_SESSION *S, _In_ BOOLEAN InProcessCtx)
 {
     AveDmaFree(Dev, &S->InputBuf, InProcessCtx);
     AveDmaFree(Dev, &S->OutputBuf, InProcessCtx);
@@ -3995,9 +4008,9 @@ AveEncodeFrameLocked(_Inout_ AVE_DEVICE_STATE *Dev,
 /* --------------------------------------------------------- Engine Selection */
 
 static AVE_DEVICE_STATE *
-AveSelectEngineForDevObj(_In_ PDEVICE_OBJECT DeviceObject, _In_ BOOLEAN ForNewSession)
+AveSelectEngineForDevObj(_In_ WDFDEVICE Device, _In_ BOOLEAN ForNewSession)
 {
-    AVE_DEV_EXT *ext = (AVE_DEV_EXT *)DeviceObject->DeviceExtension;
+    AVE_DEV_EXT *ext = AveGetDevExt(Device);
     if (ext && ext->Pinned) {
         if (ext->EngineIdx < g_AveMgr.EngineCount)
             return g_AveMgr.Engines[ext->EngineIdx];
@@ -4034,315 +4047,372 @@ AveSelectEngineForDevObj(_In_ PDEVICE_OBJECT DeviceObject, _In_ BOOLEAN ForNewSe
     return best ? best : g_AveMgr.Engines[0];
 }
 
-/* --------------------------------------------------------- IRP Dispatch */
+/* --------------------------------------------------------- KMDF File & I/O Dispatch */
 
-static NTSTATUS
-AveCreate(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
+static void
+AveReleaseHandleSession(_Inout_ AVE_HANDLE_CTX *Ctx, _In_ BOOLEAN InProcessCtx)
 {
-    UNREFERENCED_PARAMETER(DeviceObject);
-    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+    BOOLEAN hasHw = ExAcquireRundownProtection(&g_AveMgr.HwRundown);
+
+    ExAcquireFastMutex(&Ctx->Lock);
+    AVE_DEVICE_STATE *eng = Ctx->Eng;
+    AVE_SESSION *s = Ctx->Sess;
+    uint32_t gen = Ctx->EngineGen;
+    Ctx->Sess = NULL;
+    Ctx->Eng = NULL;
+    Ctx->EngineGen = 0u;
+    ExReleaseFastMutex(&Ctx->Lock);
+
+    if (s) {
+        if (hasHw && eng && gen == g_AveMgr.EngineGen) {
+            ExAcquireFastMutex(&eng->HwLock);
+            AveCloseSessionLocked(eng, s, InProcessCtx);
+            ExReleaseFastMutex(&eng->HwLock);
+        } else {
+            if (hasHw) {
+                ExReleaseRundownProtection(&g_AveMgr.HwRundown);
+                hasHw = FALSE;
+            }
+            /* Wait until any concurrent ReleaseHardware has powered down HW & torn down DART. */
+            (void)KeWaitForSingleObject(&g_AveMgr.MgrLock, Executive, KernelMode, FALSE, NULL);
+            KeReleaseMutex(&g_AveMgr.MgrLock, FALSE);
+            AveSessionFreeAllBufs(NULL, s, InProcessCtx);
+            ExFreePoolWithTag(s, AVE_POOL_TAG);
+        }
+    }
+
+    if (hasHw)
+        ExReleaseRundownProtection(&g_AveMgr.HwRundown);
+}
+
+static VOID
+AveEvtDeviceFileCreate(_In_ WDFDEVICE Device,
+                       _In_ WDFREQUEST Request,
+                       _In_ WDFFILEOBJECT FileObject)
+{
+    UNREFERENCED_PARAMETER(Device);
+
     AVE_HANDLE_CTX *ctx = (AVE_HANDLE_CTX *)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, sizeof(AVE_HANDLE_CTX), AVE_POOL_TAG);
     if (!ctx) {
-        Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
-        Irp->IoStatus.Information = 0;
-        IoCompleteRequest(Irp, IO_NO_INCREMENT);
-        return STATUS_INSUFFICIENT_RESOURCES;
+        WdfRequestComplete(Request, STATUS_INSUFFICIENT_RESOURCES);
+        return;
     }
     RtlZeroMemory(ctx, sizeof(*ctx));
     ExInitializeFastMutex(&ctx->Lock);
-    irpSp->FileObject->FsContext = ctx;
-
-    Irp->IoStatus.Status = STATUS_SUCCESS;
-    Irp->IoStatus.Information = 0;
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return STATUS_SUCCESS;
+    AveGetFileCtx(FileObject)->Handle = ctx;
+    WdfRequestComplete(Request, STATUS_SUCCESS);
 }
 
-static NTSTATUS
-AveCleanup(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
+static VOID
+AveEvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
 {
-    UNREFERENCED_PARAMETER(DeviceObject);
-    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
-    AVE_HANDLE_CTX *ctx = (AVE_HANDLE_CTX *)irpSp->FileObject->FsContext;
-    if (ctx) {
-        ExAcquireFastMutex(&ctx->Lock);
-        AVE_DEVICE_STATE *eng = ctx->Eng;
-        AVE_SESSION *s = ctx->Sess;
-        ctx->Sess = NULL;
-        ctx->Eng = NULL;
-        ExReleaseFastMutex(&ctx->Lock);
-        if (s && eng) {
-            ExAcquireFastMutex(&eng->HwLock);
-            AveCloseSessionLocked(eng, s, TRUE);
-            ExReleaseFastMutex(&eng->HwLock);
-        }
-    }
-    Irp->IoStatus.Status = STATUS_SUCCESS;
-    Irp->IoStatus.Information = 0;
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return STATUS_SUCCESS;
+    AVE_FILE_CTX *fctx = AveGetFileCtx(FileObject);
+    AVE_HANDLE_CTX *ctx = fctx ? fctx->Handle : NULL;
+    if (ctx)
+        AveReleaseHandleSession(ctx, TRUE);
 }
 
-static NTSTATUS
-AveClose(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
+static VOID
+AveEvtFileClose(_In_ WDFFILEOBJECT FileObject)
 {
-    UNREFERENCED_PARAMETER(DeviceObject);
-    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
-    AVE_HANDLE_CTX *ctx = (AVE_HANDLE_CTX *)irpSp->FileObject->FsContext;
+    AVE_FILE_CTX *fctx = AveGetFileCtx(FileObject);
+    AVE_HANDLE_CTX *ctx = fctx ? fctx->Handle : NULL;
     if (ctx) {
-        if (ctx->Sess && ctx->Eng) {
-            ExAcquireFastMutex(&ctx->Eng->HwLock);
-            AveCloseSessionLocked(ctx->Eng, ctx->Sess, FALSE);
-            ExReleaseFastMutex(&ctx->Eng->HwLock);
-            ctx->Sess = NULL;
-            ctx->Eng = NULL;
-        }
+        fctx->Handle = NULL;
+        AveReleaseHandleSession(ctx, FALSE);
         ExFreePoolWithTag(ctx, AVE_POOL_TAG);
-        irpSp->FileObject->FsContext = NULL;
     }
-    Irp->IoStatus.Status = STATUS_SUCCESS;
-    Irp->IoStatus.Information = 0;
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-AveDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
+static VOID
+AveEvtIoInCallerContext(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request)
 {
-    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
-    ULONG code = irpSp->Parameters.DeviceIoControl.IoControlCode;
-    ULONG inLen = irpSp->Parameters.DeviceIoControl.InputBufferLength;
-    ULONG outLen = irpSp->Parameters.DeviceIoControl.OutputBufferLength;
-    PVOID buf = Irp->AssociatedIrp.SystemBuffer;
-    AVE_HANDLE_CTX *ctx = (AVE_HANDLE_CTX *)irpSp->FileObject->FsContext;
+    WDF_REQUEST_PARAMETERS params;
+    WDF_REQUEST_PARAMETERS_INIT(&params);
+    WdfRequestGetParameters(Request, &params);
+
+    if (params.Type != WdfRequestTypeDeviceControl) {
+        NTSTATUS enqSt = WdfDeviceEnqueueRequest(Device, Request);
+        if (!NT_SUCCESS(enqSt))
+            WdfRequestComplete(Request, enqSt);
+        return;
+    }
+
+    ULONG code = params.Parameters.DeviceIoControl.IoControlCode;
+    if (code != IOCTL_AVE_OPEN_SESSION && code != IOCTL_AVE_CLOSE_SESSION) {
+        NTSTATUS enqSt = WdfDeviceEnqueueRequest(Device, Request);
+        if (!NT_SUCCESS(enqSt))
+            WdfRequestComplete(Request, enqSt);
+        return;
+    }
+
+    WDFFILEOBJECT fo = WdfRequestGetFileObject(Request);
+    AVE_HANDLE_CTX *ctx = fo ? AveGetFileCtx(fo)->Handle : NULL;
+    if (!ctx) {
+        WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_NOT_READY, 0);
+        return;
+    }
+
+    if (code == IOCTL_AVE_CLOSE_SESSION) {
+        AveReleaseHandleSession(ctx, TRUE);
+        WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, 0);
+        return;
+    }
+
+    /* IOCTL_AVE_OPEN_SESSION: runs in caller process context to map Input/OutputUserVa. */
+    PVOID inBuf = NULL;
+    PVOID outBuf = NULL;
+    if (!NT_SUCCESS(WdfRequestRetrieveInputBuffer(Request, sizeof(AVE_OPEN_SESSION_IN), &inBuf, NULL)) ||
+        !NT_SUCCESS(WdfRequestRetrieveOutputBuffer(Request, sizeof(AVE_OPEN_SESSION_OUT), &outBuf, NULL))) {
+        WdfRequestCompleteWithInformation(Request, STATUS_BUFFER_TOO_SMALL, 0);
+        return;
+    }
+
+    if (!ExAcquireRundownProtection(&g_AveMgr.HwRundown)) {
+        WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_NOT_READY, 0);
+        return;
+    }
+
+    NTSTATUS status = STATUS_DEVICE_NOT_READY;
+    ULONG_PTR info = 0;
+
+    if (g_AveMgr.HardwarePrepared && g_AveMgr.EngineCount > 0u) {
+        ExAcquireFastMutex(&ctx->Lock);
+        if (ctx->Sess != NULL) {
+            status = STATUS_ALREADY_COMMITTED;
+        } else {
+            AVE_DEVICE_STATE *eng = AveSelectEngineForDevObj(Device, TRUE);
+            if (!eng) {
+                status = STATUS_DEVICE_NOT_READY;
+            } else {
+                AVE_OPEN_SESSION_IN req;
+                AVE_OPEN_SESSION_OUT resp;
+                RtlCopyMemory(&req, inBuf, sizeof(req));
+                ExAcquireFastMutex(&eng->HwLock);
+                status = AveOpenSessionLocked(eng, &req, &ctx->Sess, &resp);
+                AveTouchLocked(eng);
+                ExReleaseFastMutex(&eng->HwLock);
+                if (NT_SUCCESS(status)) {
+                    ctx->Eng = eng;
+                    ctx->EngineGen = g_AveMgr.EngineGen;
+                    RtlCopyMemory(outBuf, &resp, sizeof(resp));
+                    info = sizeof(resp);
+                }
+            }
+        }
+        ExReleaseFastMutex(&ctx->Lock);
+    }
+
+    ExReleaseRundownProtection(&g_AveMgr.HwRundown);
+    WdfRequestCompleteWithInformation(Request, status, info);
+}
+
+static VOID
+AveEvtIoDeviceControl(_In_ WDFQUEUE Queue,
+                      _In_ WDFREQUEST Request,
+                      _In_ size_t OutputBufferLength,
+                      _In_ size_t InputBufferLength,
+                      _In_ ULONG IoControlCode)
+{
+    UNREFERENCED_PARAMETER(OutputBufferLength);
+    UNREFERENCED_PARAMETER(InputBufferLength);
+
+    WDFDEVICE device = WdfIoQueueGetDevice(Queue);
+    WDFFILEOBJECT fo = WdfRequestGetFileObject(Request);
+    AVE_HANDLE_CTX *ctx = fo ? AveGetFileCtx(fo)->Handle : NULL;
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
     ULONG_PTR info = 0;
 
-    if (!ctx || g_AveMgr.EngineCount == 0u) {
-        status = STATUS_DEVICE_NOT_READY;
-        goto done;
+    if (!ctx) {
+        WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_NOT_READY, 0);
+        return;
     }
 
-    switch (code) {
-    case IOCTL_AVE_GET_CAPS:
-        if (outLen < sizeof(AVE_CAPS_OUT)) {
+    if (!ExAcquireRundownProtection(&g_AveMgr.HwRundown)) {
+        WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_NOT_READY, 0);
+        return;
+    }
+
+    if (!g_AveMgr.HardwarePrepared || g_AveMgr.EngineCount == 0u) {
+        ExReleaseRundownProtection(&g_AveMgr.HwRundown);
+        WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_NOT_READY, 0);
+        return;
+    }
+
+    switch (IoControlCode) {
+    case IOCTL_AVE_GET_CAPS: {
+        PVOID outBuf = NULL;
+        if (!NT_SUCCESS(WdfRequestRetrieveOutputBuffer(Request, sizeof(AVE_CAPS_OUT), &outBuf, NULL))) {
             status = STATUS_BUFFER_TOO_SMALL;
             break;
         }
-        {
-            AVE_DEVICE_STATE *eng = AveSelectEngineForDevObj(DeviceObject, FALSE);
-            if (!eng) {
-                status = STATUS_DEVICE_NOT_READY;
-                break;
-            }
-            ExAcquireFastMutex(&eng->HwLock);
-            AVE_CAPS_OUT *out = (AVE_CAPS_OUT *)buf;
-            RtlZeroMemory(out, sizeof(*out));
-            BOOLEAN avail = !eng->Suspended && (eng->Ready || eng->Verified) &&
-                            (eng->FwState != APPLE_AVE_FW_BROKEN);
-            out->AbiVersion = APPLE_AVE_ABI_VERSION;
-            out->Ready = avail ? 1u : 0u;
-            out->FwState = eng->FwState;
-            out->Capabilities = avail ? (APPLE_AVE_CAP_H264 | APPLE_AVE_CAP_HEVC) : 0u;
-            if (avail && (eng->FrameControl || eng->LayoutId == APPLE_AVE_LAYOUT_9003_78_0))
-                out->Capabilities |= APPLE_AVE_CAP_FORCE_KEY;
-            out->LayoutId = eng->LayoutId;
-            out->BootStage = eng->BootStage;
-            out->BootDeviceId = eng->BootDeviceId;
-            out->DeviceType = eng->DeviceType;
-            out->TextSize = eng->TextSize;
-            out->DataSize = eng->DataSize;
-            out->TextCrc32 = eng->TextCrc32;
-            out->DataCrc32 = eng->DataCrc32;
-            for (uint32_t i = 0; i < 4u; ++i)
-                out->Hello[i] = eng->Hello[i];
-            if (eng->Powered && eng->Coproc) {
-                out->CoprocCtrl = AveRead32(eng->Coproc, eng->Prof->Regs->Ctrl);
-                out->CoprocStatus = AveRead32(eng->Coproc, eng->Prof->Regs->Status);
-            }
-            out->BootArgAfter = eng->BootArgAfter;
-            if (eng->Powered && eng->Mbox)
-                out->MboxStatus = AveRead32(eng->Mbox, AVE_MBOX_STATUS);
-            out->DartVersion = eng->DartVersion;
-            out->DartVaWidth = eng->DartVaWidth;
-            out->DartPaWidth = eng->DartPaWidth;
-            out->DartPageSize = eng->DartPageSize;
-            out->IoSlots = eng->RingIo.Slots;
-            out->T2hSlots = eng->RingT2h.Slots;
-            out->LastError = eng->LastError;
-            uint32_t derr = 0;
-            uint64_t daddr = 0;
-            if (eng->Powered)
-                AveDartCaptureFault(eng, &derr, &daddr);
-            out->LastDartError = eng->LastDartError;
-            out->LastDartFaultAddr = eng->LastDartFaultAddr;
-            out->Vcbar = eng->Vcbar;
-            out->IpcFwBase = eng->IpcFwBase;
-            out->FramesEncoded = eng->FramesEncoded;
-            out->EncodeErrors = eng->EncodeErrors;
-            out->ColdBoots = eng->ColdBoots;
-            out->ActiveSessions = eng->ActiveSessions;
-            out->PowerOffs = eng->PowerOffs;
-            AveCaptureFwLogTail(eng, out->FwLogTail);
-            if (eng->LastReplyStatus != 0u) {
-                static const char kHex[] = "0123456789abcdef";
-                char tag[48];
-                size_t k = 0;
-                const char *p = " [REP op=";
-                while (*p) tag[k++] = *p++;
-                tag[k++] = kHex[(eng->LastReplyOp >> 4) & 0xfu];
-                tag[k++] = kHex[eng->LastReplyOp & 0xfu];
-                p = " st=0x";
-                while (*p) tag[k++] = *p++;
-                for (int sh = 28; sh >= 0; sh -= 4)
-                    tag[k++] = kHex[(eng->LastReplyStatus >> sh) & 0xfu];
-                tag[k++] = ']';
-                tag[k] = '\0';
-                size_t cur = 0;
-                while (cur < sizeof(out->FwLogTail) - 1u && out->FwLogTail[cur] != '\0')
-                    cur++;
-                for (size_t i = 0; i < k && cur + 1u < sizeof(out->FwLogTail); ++i)
-                    out->FwLogTail[cur++] = tag[i];
-                out->FwLogTail[cur] = '\0';
-            }
-            ExReleaseFastMutex(&eng->HwLock);
-            status = STATUS_SUCCESS;
-            info = sizeof(AVE_CAPS_OUT);
-        }
-        break;
-
-    case IOCTL_AVE_OPEN_SESSION:
-        if (inLen < sizeof(AVE_OPEN_SESSION_IN) || outLen < sizeof(AVE_OPEN_SESSION_OUT)) {
-            status = STATUS_BUFFER_TOO_SMALL;
+        AVE_DEVICE_STATE *eng = AveSelectEngineForDevObj(device, FALSE);
+        if (!eng) {
+            status = STATUS_DEVICE_NOT_READY;
             break;
         }
-        ExAcquireFastMutex(&ctx->Lock);
-        if (ctx->Sess != NULL) {
-            ExReleaseFastMutex(&ctx->Lock);
-            status = STATUS_ALREADY_COMMITTED;
-            break;
+        ExAcquireFastMutex(&eng->HwLock);
+        AVE_CAPS_OUT *out = (AVE_CAPS_OUT *)outBuf;
+        RtlZeroMemory(out, sizeof(*out));
+        BOOLEAN avail = !eng->Suspended && (eng->Ready || eng->Verified) &&
+                        (eng->FwState != APPLE_AVE_FW_BROKEN);
+        out->AbiVersion = APPLE_AVE_ABI_VERSION;
+        out->Ready = avail ? 1u : 0u;
+        out->FwState = eng->FwState;
+        out->Capabilities = avail ? (APPLE_AVE_CAP_H264 | APPLE_AVE_CAP_HEVC) : 0u;
+        if (avail && (eng->FrameControl || eng->LayoutId == APPLE_AVE_LAYOUT_9003_78_0))
+            out->Capabilities |= APPLE_AVE_CAP_FORCE_KEY;
+        out->LayoutId = eng->LayoutId;
+        out->BootStage = eng->BootStage;
+        out->BootDeviceId = eng->BootDeviceId;
+        out->DeviceType = eng->DeviceType;
+        out->TextSize = eng->TextSize;
+        out->DataSize = eng->DataSize;
+        out->TextCrc32 = eng->TextCrc32;
+        out->DataCrc32 = eng->DataCrc32;
+        for (uint32_t i = 0; i < 4u; ++i)
+            out->Hello[i] = eng->Hello[i];
+        if (eng->Powered && eng->Coproc) {
+            out->CoprocCtrl = AveRead32(eng->Coproc, eng->Prof->Regs->Ctrl);
+            out->CoprocStatus = AveRead32(eng->Coproc, eng->Prof->Regs->Status);
         }
-        {
-            AVE_DEVICE_STATE *eng = AveSelectEngineForDevObj(DeviceObject, TRUE);
-            if (!eng) {
-                ExReleaseFastMutex(&ctx->Lock);
-                status = STATUS_DEVICE_NOT_READY;
-                break;
-            }
-            AVE_OPEN_SESSION_IN req;
-            AVE_OPEN_SESSION_OUT resp;
-            RtlCopyMemory(&req, buf, sizeof(req));
-            ExAcquireFastMutex(&eng->HwLock);
-            status = AveOpenSessionLocked(eng, &req, &ctx->Sess, &resp);
-            AveTouchLocked(eng);
-            ExReleaseFastMutex(&eng->HwLock);
-            if (NT_SUCCESS(status)) {
-                ctx->Eng = eng;
-                RtlCopyMemory(buf, &resp, sizeof(resp));
-                info = sizeof(resp);
-            }
+        out->BootArgAfter = eng->BootArgAfter;
+        if (eng->Powered && eng->Mbox)
+            out->MboxStatus = AveRead32(eng->Mbox, AVE_MBOX_STATUS);
+        out->DartVersion = eng->DartVersion;
+        out->DartVaWidth = eng->DartVaWidth;
+        out->DartPaWidth = eng->DartPaWidth;
+        out->DartPageSize = eng->DartPageSize;
+        out->IoSlots = eng->RingIo.Slots;
+        out->T2hSlots = eng->RingT2h.Slots;
+        out->LastError = eng->LastError;
+        uint32_t derr = 0;
+        uint64_t daddr = 0;
+        if (eng->Powered)
+            AveDartCaptureFault(eng, &derr, &daddr);
+        out->LastDartError = eng->LastDartError;
+        out->LastDartFaultAddr = eng->LastDartFaultAddr;
+        out->Vcbar = eng->Vcbar;
+        out->IpcFwBase = eng->IpcFwBase;
+        out->FramesEncoded = eng->FramesEncoded;
+        out->EncodeErrors = eng->EncodeErrors;
+        out->ColdBoots = eng->ColdBoots;
+        out->ActiveSessions = eng->ActiveSessions;
+        out->PowerOffs = eng->PowerOffs;
+        AveCaptureFwLogTail(eng, out->FwLogTail);
+        if (eng->LastReplyStatus != 0u) {
+            static const char kHex[] = "0123456789abcdef";
+            char tag[48];
+            size_t k = 0;
+            const char *p = " [REP op=";
+            while (*p) tag[k++] = *p++;
+            tag[k++] = kHex[(eng->LastReplyOp >> 4) & 0xfu];
+            tag[k++] = kHex[eng->LastReplyOp & 0xfu];
+            p = " st=0x";
+            while (*p) tag[k++] = *p++;
+            for (int sh = 28; sh >= 0; sh -= 4)
+                tag[k++] = kHex[(eng->LastReplyStatus >> sh) & 0xfu];
+            tag[k++] = ']';
+            tag[k] = '\0';
+            size_t cur = 0;
+            while (cur < sizeof(out->FwLogTail) - 1u && out->FwLogTail[cur] != '\0')
+                cur++;
+            for (size_t i = 0; i < k && cur + 1u < sizeof(out->FwLogTail); ++i)
+                out->FwLogTail[cur++] = tag[i];
+            out->FwLogTail[cur] = '\0';
         }
-        ExReleaseFastMutex(&ctx->Lock);
+        ExReleaseFastMutex(&eng->HwLock);
+        status = STATUS_SUCCESS;
+        info = sizeof(AVE_CAPS_OUT);
         break;
+    }
 
-    case IOCTL_AVE_ENCODE_FRAME:
-        if (inLen < sizeof(AVE_ENCODE_FRAME_IN) || outLen < sizeof(AVE_ENCODE_FRAME_OUT)) {
+    case IOCTL_AVE_ENCODE_FRAME: {
+        PVOID inBuf = NULL;
+        PVOID outBuf = NULL;
+        if (!NT_SUCCESS(WdfRequestRetrieveInputBuffer(Request, sizeof(AVE_ENCODE_FRAME_IN), &inBuf, NULL)) ||
+            !NT_SUCCESS(WdfRequestRetrieveOutputBuffer(Request, sizeof(AVE_ENCODE_FRAME_OUT), &outBuf, NULL))) {
             status = STATUS_BUFFER_TOO_SMALL;
             break;
         }
         ExAcquireFastMutex(&ctx->Lock);
         if (!ctx->Sess || !ctx->Eng) {
-            ExReleaseFastMutex(&ctx->Lock);
             status = STATUS_INVALID_DEVICE_STATE;
-            break;
-        }
-        {
+        } else if (ctx->EngineGen != g_AveMgr.EngineGen) {
+            status = STATUS_DEVICE_NOT_READY;
+        } else {
             AVE_DEVICE_STATE *eng = ctx->Eng;
             AVE_ENCODE_FRAME_IN req;
             AVE_ENCODE_FRAME_OUT resp;
-            RtlCopyMemory(&req, buf, sizeof(req));
+            RtlCopyMemory(&req, inBuf, sizeof(req));
             ExAcquireFastMutex(&eng->HwLock);
             status = AveEncodeFrameLocked(eng, ctx->Sess, &req, &resp);
             AveTouchLocked(eng);
             ExReleaseFastMutex(&eng->HwLock);
             if (NT_SUCCESS(status)) {
-                RtlCopyMemory(buf, &resp, sizeof(resp));
+                RtlCopyMemory(outBuf, &resp, sizeof(resp));
                 info = sizeof(resp);
             }
         }
         ExReleaseFastMutex(&ctx->Lock);
         break;
+    }
 
-    case IOCTL_AVE_CLOSE_SESSION:
-        ExAcquireFastMutex(&ctx->Lock);
-        {
-            AVE_DEVICE_STATE *eng = ctx->Eng;
-            AVE_SESSION *s = ctx->Sess;
-            ctx->Sess = NULL;
-            ctx->Eng = NULL;
-            if (s && eng) {
-                ExAcquireFastMutex(&eng->HwLock);
-                AveCloseSessionLocked(eng, s, TRUE);
-                ExReleaseFastMutex(&eng->HwLock);
-            }
+    case IOCTL_AVE_RESET: {
+        AVE_DEVICE_STATE *eng = AveSelectEngineForDevObj(device, FALSE);
+        if (!eng) {
+            status = STATUS_DEVICE_NOT_READY;
+            break;
         }
-        ExReleaseFastMutex(&ctx->Lock);
-        status = STATUS_SUCCESS;
+        uint32_t devId = 0u, devType = 0u;
+        PVOID inBuf = NULL;
+        if (NT_SUCCESS(WdfRequestRetrieveInputBuffer(Request, sizeof(AVE_RESET_IN), &inBuf, NULL))) {
+            const AVE_RESET_IN *rin = (const AVE_RESET_IN *)inBuf;
+            devId = rin->BootDeviceId;
+            devType = rin->DeviceType;
+        }
+        ExAcquireFastMutex(&eng->HwLock);
+        if (eng->Suspended) {
+            status = STATUS_DEVICE_NOT_READY;
+        } else if (eng->ActiveSessions != 0u) {
+            status = STATUS_DEVICE_BUSY;
+        } else if (!AveIsMapped(eng)) {
+            status = STATUS_DEVICE_NOT_READY;
+        } else {
+            AveFwColdResetLocked(eng);
+            eng->ColdSuspended = FALSE;
+            eng->DataDirty = TRUE;
+            status = AveFwBootWithFallbackLocked(eng, devId, devType);
+            AveTouchLocked(eng);
+        }
+        ExReleaseFastMutex(&eng->HwLock);
         info = 0;
         break;
-
-    case IOCTL_AVE_RESET:
-        {
-            AVE_DEVICE_STATE *eng = AveSelectEngineForDevObj(DeviceObject, FALSE);
-            if (!eng) {
-                status = STATUS_DEVICE_NOT_READY;
-                break;
-            }
-            uint32_t devId = 0u, devType = 0u;
-            if (inLen >= sizeof(AVE_RESET_IN)) {
-                const AVE_RESET_IN *rin = (const AVE_RESET_IN *)buf;
-                devId = rin->BootDeviceId;
-                devType = rin->DeviceType;
-            }
-            ExAcquireFastMutex(&eng->HwLock);
-            if (eng->Suspended) {
-                status = STATUS_DEVICE_NOT_READY;
-            } else if (eng->ActiveSessions != 0u) {
-                status = STATUS_DEVICE_BUSY;
-            } else if (!AveIsMapped(eng)) {
-                status = STATUS_DEVICE_NOT_READY;
-            } else {
-                AveFwColdResetLocked(eng);
-                eng->ColdSuspended = FALSE;
-                eng->DataDirty = TRUE;
-                status = AveFwBootWithFallbackLocked(eng, devId, devType);
-                AveTouchLocked(eng);
-            }
-            ExReleaseFastMutex(&eng->HwLock);
-            info = 0;
-        }
-        break;
+    }
 
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;
         break;
     }
 
-done:
-    Irp->IoStatus.Status = status;
-    Irp->IoStatus.Information = info;
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return status;
+    ExReleaseRundownProtection(&g_AveMgr.HwRundown);
+    WdfRequestCompleteWithInformation(Request, status, info);
 }
 
-/* --------------------------------------------------------- DriverEntry / Unload */
+/* --------------------------------------------------------- KMDF PnP / Power Lifecycle */
 
 static void
 AveCleanupHardware(_Inout_ AVE_DEVICE_STATE *Dev)
 {
     const AVE_ENGINE_PROFILE *p = Dev->Prof;
+    ExAcquireFastMutex(&Dev->HwLock);
     AvePowerDownLocked(Dev);
+    for (uint32_t i = 0; i < AVE_MAX_SESSIONS; ++i)
+        Dev->Sessions[i] = NULL;
+    Dev->ActiveSessions = 0u;
+    ExReleaseFastMutex(&Dev->HwLock);
+
     AveDmaFree(Dev, &Dev->Heap, FALSE);
     AveDmaFree(Dev, &Dev->Log, FALSE);
     AveDmaFree(Dev, &Dev->BootCfg, FALSE);
@@ -4361,56 +4431,6 @@ AveCleanupHardware(_Inout_ AVE_DEVICE_STATE *Dev)
         if (Dev->Pmgr0) { MmUnmapIoSpace(Dev->Pmgr0, 0x4000u); Dev->Pmgr0 = NULL; }
         if (Dev->Pmgr) { MmUnmapIoSpace(Dev->Pmgr, p->PmgrSize); Dev->Pmgr = NULL; }
     }
-}
-
-static void
-AveUnload(_In_ PDRIVER_OBJECT DriverObject)
-{
-    UNREFERENCED_PARAMETER(DriverObject);
-    static const PCWSTR engSyms[AVE_MAX_ENGINES] = {
-        APPLE_AVE_DOS0_NAME, APPLE_AVE_DOS1_NAME
-    };
-
-    if (g_AveMgr.PowerCallbackReg) {
-        ExUnregisterCallback(g_AveMgr.PowerCallbackReg);
-        g_AveMgr.PowerCallbackReg = NULL;
-    }
-    if (g_AveMgr.PowerCallbackObj) {
-        ObDereferenceObject(g_AveMgr.PowerCallbackObj);
-        g_AveMgr.PowerCallbackObj = NULL;
-    }
-
-    if (g_AveMgr.SymAutoCreated) {
-        UNICODE_STRING symLink;
-        RtlInitUnicodeString(&symLink, APPLE_AVE_DOS_DEVICE_NAME);
-        (void)IoDeleteSymbolicLink(&symLink);
-        g_AveMgr.SymAutoCreated = FALSE;
-    }
-    for (uint32_t i = 0; i < AVE_MAX_ENGINES; ++i) {
-        if (g_AveMgr.SymEngineCreated[i]) {
-            UNICODE_STRING symLink;
-            RtlInitUnicodeString(&symLink, engSyms[i]);
-            (void)IoDeleteSymbolicLink(&symLink);
-            g_AveMgr.SymEngineCreated[i] = FALSE;
-        }
-        if (g_AveMgr.DevEngine[i]) {
-            IoDeleteDevice(g_AveMgr.DevEngine[i]);
-            g_AveMgr.DevEngine[i] = NULL;
-        }
-    }
-    if (g_AveMgr.DevAuto) {
-        IoDeleteDevice(g_AveMgr.DevAuto);
-        g_AveMgr.DevAuto = NULL;
-    }
-    for (uint32_t i = 0; i < g_AveMgr.EngineCount; ++i) {
-        if (g_AveMgr.Engines[i]) {
-            AveIdleEnd(g_AveMgr.Engines[i]);
-            AveCleanupHardware(g_AveMgr.Engines[i]);
-            ExFreePoolWithTag(g_AveMgr.Engines[i], AVE_POOL_TAG);
-            g_AveMgr.Engines[i] = NULL;
-        }
-    }
-    g_AveMgr.EngineCount = 0u;
 }
 
 static NTSTATUS
@@ -4472,7 +4492,7 @@ AveSnapshotPreloadedFw(_Inout_ AVE_DEVICE_STATE *Dev)
         return STATUS_INSUFFICIENT_RESOURCES;
 
     pa.QuadPart = (LONGLONG)Dev->DataPhys;
-    PVOID dva = MmMapIoSpace(pa, Dev->DataSize, MmCached);
+    PVOID dva = MmMapIoSpaceEx(pa, Dev->DataSize, PAGE_READONLY);
     if (!dva)
         return STATUS_INSUFFICIENT_RESOURCES;
     RtlCopyMemory(Dev->DataPristine, dva, Dev->DataSize);
@@ -4504,25 +4524,29 @@ AveInitHardware(_Inout_ AVE_DEVICE_STATE *Dev)
     }
 
     pa.QuadPart = (LONGLONG)p->PmgrBase;
-    Dev->Pmgr = (PUCHAR)MmMapIoSpace(pa, p->PmgrSize, MmNonCached);
+    Dev->Pmgr = (PUCHAR)MmMapIoSpaceEx(pa, p->PmgrSize, PAGE_READWRITE | PAGE_NOCACHE);
     if (p->UsePmgr2Psd) {
-        pa.QuadPart = (LONGLONG)0x300700000ULL;
-        Dev->Pmgr0 = (PUCHAR)MmMapIoSpace(pa, 0x4000u, MmNonCached);
-        pa.QuadPart = (LONGLONG)0x300708000ULL;
-        Dev->PmgrSub = (PUCHAR)MmMapIoSpace(pa, 0x4000u, MmNonCached);
+        if (p->Pmgr0Base != 0ULL) {
+            pa.QuadPart = (LONGLONG)p->Pmgr0Base;
+            Dev->Pmgr0 = (PUCHAR)MmMapIoSpaceEx(pa, 0x4000u, PAGE_READWRITE | PAGE_NOCACHE);
+        }
+        if (p->PmgrSubBase != 0ULL) {
+            pa.QuadPart = (LONGLONG)p->PmgrSubBase;
+            Dev->PmgrSub = (PUCHAR)MmMapIoSpaceEx(pa, 0x4000u, PAGE_READWRITE | PAGE_NOCACHE);
+        }
     }
     pa.QuadPart = (LONGLONG)p->Dart0Base;
-    Dev->Dart0 = (PUCHAR)MmMapIoSpace(pa, p->DartSize, MmNonCached);
+    Dev->Dart0 = (PUCHAR)MmMapIoSpaceEx(pa, p->DartSize, PAGE_READWRITE | PAGE_NOCACHE);
     if (p->Dart1Base != 0ULL) {
         pa.QuadPart = (LONGLONG)p->Dart1Base;
-        Dev->Dart1 = (PUCHAR)MmMapIoSpace(pa, p->DartSize, MmNonCached);
+        Dev->Dart1 = (PUCHAR)MmMapIoSpaceEx(pa, p->DartSize, PAGE_READWRITE | PAGE_NOCACHE);
     } else {
         Dev->Dart1 = NULL;
     }
     pa.QuadPart = (LONGLONG)p->MboxBase;
-    Dev->Mbox = (PUCHAR)MmMapIoSpace(pa, p->MboxSize, MmNonCached);
+    Dev->Mbox = (PUCHAR)MmMapIoSpaceEx(pa, p->MboxSize, PAGE_READWRITE | PAGE_NOCACHE);
     pa.QuadPart = (LONGLONG)p->CoprocBase;
-    Dev->Coproc = (PUCHAR)MmMapIoSpace(pa, p->CoprocSize, MmNonCached);
+    Dev->Coproc = (PUCHAR)MmMapIoSpaceEx(pa, p->CoprocSize, PAGE_READWRITE | PAGE_NOCACHE);
 
     if (!AveIsMapped(Dev)) {
         Dev->LastError = (uint32_t)STATUS_INSUFFICIENT_RESOURCES;
@@ -4551,7 +4575,7 @@ static VOID AveApplyLpacDeviceDacl(PDEVICE_OBJECT DevObj)
     /* Apply a protected DACL granting SY/BA full access and AU/AC/LPAC
      * (S-1-15-2-2, ALL RESTRICTED APPLICATION PACKAGES) RW access so Chromium
      * and Edge LPAC GPU sandboxes can open \\.\AppleAve directly without
-     * relying on the limited WDM SDDL subset in IoCreateDeviceSecure. */
+     * relying on the limited WDM SDDL subset in WdfDeviceInitAssignSDDLString. */
     SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
     SID_IDENTIFIER_AUTHORITY appPkgAuth = { { 0, 0, 0, 0, 0, 15 } };
     UCHAR sidSy[SECURITY_MAX_SID_SIZE];
@@ -4634,17 +4658,132 @@ static VOID AveApplyLpacDeviceDacl(PDEVICE_OBJECT DevObj)
     ExFreePoolWithTag(dacl, AVE_POOL_TAG);
 }
 
-NTSTATUS
-DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
+static void
+AveTeardownEnginesLocked(void)
 {
-    UNREFERENCED_PARAMETER(RegistryPath);
-    RtlZeroMemory(&g_AveMgr, sizeof(g_AveMgr));
+    for (uint32_t i = 0; i < AVE_MAX_ENGINES; ++i) {
+        if (g_AveMgr.WdfDevEngine[i]) {
+            WdfObjectDelete(g_AveMgr.WdfDevEngine[i]);
+            g_AveMgr.WdfDevEngine[i] = NULL;
+        }
+    }
+    for (uint32_t i = 0; i < g_AveMgr.EngineCount; ++i) {
+        if (g_AveMgr.Engines[i]) {
+            AveIdleEnd(g_AveMgr.Engines[i]);
+            AveCleanupHardware(g_AveMgr.Engines[i]);
+            ExFreePoolWithTag(g_AveMgr.Engines[i], AVE_POOL_TAG);
+            g_AveMgr.Engines[i] = NULL;
+        }
+    }
+    g_AveMgr.EngineCount = 0u;
+}
+
+static NTSTATUS
+AveCreateEngineControlDevice(_In_ WDFDEVICE ParentFdo, _In_ uint32_t EngineIdx)
+{
+    static const PCWSTR engDevs[AVE_MAX_ENGINES] = {
+        APPLE_AVE_DEV0_NAME, APPLE_AVE_DEV1_NAME
+    };
+    static const PCWSTR engSyms[AVE_MAX_ENGINES] = {
+        APPLE_AVE_DOS0_NAME, APPLE_AVE_DOS1_NAME
+    };
+    DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(A;;GRGW;;;AC)");
+
+    UNICODE_STRING edev, esym;
+    RtlInitUnicodeString(&edev, engDevs[EngineIdx]);
+    RtlInitUnicodeString(&esym, engSyms[EngineIdx]);
+
+    PWDFDEVICE_INIT ctlInit = WdfControlDeviceInitAllocate(WdfDeviceGetDriver(ParentFdo), &sddl);
+    if (!ctlInit)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    NTSTATUS st = WdfDeviceInitAssignName(ctlInit, &edev);
+    if (!NT_SUCCESS(st)) {
+        WdfDeviceInitFree(ctlInit);
+        return st;
+    }
+
+    WdfDeviceInitSetDeviceType(ctlInit, FILE_DEVICE_APPLE_AVE);
+    WdfDeviceInitSetCharacteristics(ctlInit, FILE_DEVICE_SECURE_OPEN, FALSE);
+    WdfDeviceInitSetIoType(ctlInit, WdfDeviceIoBuffered);
+
+    WDF_FILEOBJECT_CONFIG fileCfg;
+    WDF_FILEOBJECT_CONFIG_INIT(&fileCfg, AveEvtDeviceFileCreate, AveEvtFileClose, AveEvtFileCleanup);
+    fileCfg.FileObjectClass = WdfFileObjectWdfCanUseFsContext2;
+    fileCfg.AutoForwardCleanupClose = WdfFalse;
+
+    WDF_OBJECT_ATTRIBUTES fileAttrs;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&fileAttrs, AVE_FILE_CTX);
+    WdfDeviceInitSetFileObjectConfig(ctlInit, &fileCfg, &fileAttrs);
+    WdfDeviceInitSetIoInCallerContextCallback(ctlInit, AveEvtIoInCallerContext);
+
+    WDF_OBJECT_ATTRIBUTES devAttrs;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&devAttrs, AVE_DEV_EXT);
+
+    WDFDEVICE ctrlDev = NULL;
+    st = WdfDeviceCreate(&ctlInit, &devAttrs, &ctrlDev);
+    if (!NT_SUCCESS(st)) {
+        if (ctlInit)
+            WdfDeviceInitFree(ctlInit);
+        return st;
+    }
+
+    AVE_DEV_EXT *ext = AveGetDevExt(ctrlDev);
+    ext->Pinned = TRUE;
+    ext->EngineIdx = EngineIdx;
+    AveApplyLpacDeviceDacl(WdfDeviceWdmGetDeviceObject(ctrlDev));
+
+    st = WdfDeviceCreateSymbolicLink(ctrlDev, &esym);
+    if (!NT_SUCCESS(st)) {
+        WdfObjectDelete(ctrlDev);
+        return st;
+    }
+
+    WDF_IO_QUEUE_CONFIG qCfg;
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qCfg, WdfIoQueueDispatchParallel);
+    qCfg.PowerManaged = WdfFalse;
+    qCfg.EvtIoDeviceControl = AveEvtIoDeviceControl;
+
+    WDF_OBJECT_ATTRIBUTES qAttrs;
+    WDF_OBJECT_ATTRIBUTES_INIT(&qAttrs);
+    qAttrs.ExecutionLevel = WdfExecutionLevelPassive;
+
+    st = WdfIoQueueCreate(ctrlDev, &qCfg, &qAttrs, WDF_NO_HANDLE);
+    if (!NT_SUCCESS(st)) {
+        WdfObjectDelete(ctrlDev);
+        return st;
+    }
+
+    WdfControlFinishInitializing(ctrlDev);
+    g_AveMgr.WdfDevEngine[EngineIdx] = ctrlDev;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+AveEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
+                            _In_ WDFCMRESLIST ResourcesRaw,
+                            _In_ WDFCMRESLIST ResourcesTranslated)
+{
+    UNREFERENCED_PARAMETER(ResourcesRaw);
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
+
+    (void)KeWaitForSingleObject(&g_AveMgr.MgrLock, Executive, KernelMode, FALSE, NULL);
+
+    /* Re-apply LPAC DACL to FDO and PDO after PnP device configuration. */
+    AveApplyLpacDeviceDacl(WdfDeviceWdmGetDeviceObject(Device));
+    {
+        PDEVICE_OBJECT pdo = WdfDeviceWdmGetPhysicalDevice(Device);
+        if (pdo)
+            AveApplyLpacDeviceDacl(pdo);
+    }
 
     g_AveMgr.SocId = AveDetectSocFromAdt();
-    if (g_AveMgr.SocId == 0u)
+    if (g_AveMgr.SocId == 0u) {
+        KeReleaseMutex(&g_AveMgr.MgrLock, FALSE);
         return STATUS_NOT_SUPPORTED;
-    uint32_t numProfiles = (g_AveMgr.SocId == 0x6031u) ? 2u : 1u;
+    }
 
+    uint32_t numProfiles = (g_AveMgr.SocId == 0x6031u) ? 2u : 1u;
     for (uint32_t i = 0; i < numProfiles; ++i) {
         const AVE_ENGINE_PROFILE *prof = (g_AveMgr.SocId == 0x8152u)
             ? &g_AveProfT8152
@@ -4662,111 +4801,219 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
         AVE_DEVICE_STATE *eng = (AVE_DEVICE_STATE *)ExAllocatePool2(
             POOL_FLAG_NON_PAGED, sizeof(AVE_DEVICE_STATE), AVE_POOL_TAG);
         if (!eng) {
-            AveUnload(DriverObject);
+            AveTeardownEnginesLocked();
+            KeReleaseMutex(&g_AveMgr.MgrLock, FALSE);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         RtlZeroMemory(eng, sizeof(*eng));
-        eng->Prof = prof;
+        eng->ActiveProf = *prof;
+        AveApplyAdtProfileOverrides(&eng->ActiveProf);
+        eng->Prof = &eng->ActiveProf;
         ExInitializeFastMutex(&eng->HwLock);
         ExInitializeFastMutex(&eng->DartLock);
         g_AveMgr.Engines[g_AveMgr.EngineCount++] = eng;
     }
 
-    if (g_AveMgr.EngineCount == 0u)
+    if (g_AveMgr.EngineCount == 0u) {
+        KeReleaseMutex(&g_AveMgr.MgrLock, FALSE);
         return STATUS_DEVICE_DOES_NOT_EXIST;
-
-    UNICODE_STRING devName, symLink, sddl;
-    RtlInitUnicodeString(&devName, APPLE_AVE_DEVICE_NAME);
-    RtlInitUnicodeString(&symLink, APPLE_AVE_DOS_DEVICE_NAME);
-    /* Allow Authenticated Users and AppContainer (UWP/Store/sandboxed media apps) RW access. */
-    RtlInitUnicodeString(&sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(A;;GRGW;;;AC)");
-
-    NTSTATUS st = IoCreateDeviceSecure(
-        DriverObject, sizeof(AVE_DEV_EXT), &devName, FILE_DEVICE_APPLE_AVE,
-        FILE_DEVICE_SECURE_OPEN, FALSE, &sddl, NULL, &g_AveMgr.DevAuto);
-    if (!NT_SUCCESS(st)) {
-        AveUnload(DriverObject);
-        return st;
-    }
-    AveApplyLpacDeviceDacl(g_AveMgr.DevAuto);
-    {
-        AVE_DEV_EXT *ext = (AVE_DEV_EXT *)g_AveMgr.DevAuto->DeviceExtension;
-        ext->Pinned = FALSE;
-        ext->EngineIdx = 0u;
     }
 
-    st = IoCreateSymbolicLink(&symLink, &devName);
-    if (!NT_SUCCESS(st)) {
-        AveUnload(DriverObject);
-        return st;
-    }
-    g_AveMgr.SymAutoCreated = TRUE;
-
-    /* Create per-engine pinned symlinks \\.\AppleAve0 and \\.\AppleAve1 when multi-engine. */
+    /* Create per-engine pinned control devices \\.\AppleAve0 and \\.\AppleAve1 when multi-engine. */
     if (g_AveMgr.EngineCount > 1u) {
-        static const PCWSTR engDevs[AVE_MAX_ENGINES] = {
-            APPLE_AVE_DEV0_NAME, APPLE_AVE_DEV1_NAME
-        };
-        static const PCWSTR engSyms[AVE_MAX_ENGINES] = {
-            APPLE_AVE_DOS0_NAME, APPLE_AVE_DOS1_NAME
-        };
-        for (uint32_t i = 0; i < g_AveMgr.EngineCount; ++i) {
-            UNICODE_STRING edev, esym;
-            RtlInitUnicodeString(&edev, engDevs[i]);
-            RtlInitUnicodeString(&esym, engSyms[i]);
-            st = IoCreateDeviceSecure(
-                DriverObject, sizeof(AVE_DEV_EXT), &edev, FILE_DEVICE_APPLE_AVE,
-                FILE_DEVICE_SECURE_OPEN, FALSE, &sddl, NULL, &g_AveMgr.DevEngine[i]);
-            if (NT_SUCCESS(st)) {
-                AveApplyLpacDeviceDacl(g_AveMgr.DevEngine[i]);
-                AVE_DEV_EXT *ext = (AVE_DEV_EXT *)g_AveMgr.DevEngine[i]->DeviceExtension;
-                ext->Pinned = TRUE;
-                ext->EngineIdx = i;
-                if (NT_SUCCESS(IoCreateSymbolicLink(&esym, &edev)))
-                    g_AveMgr.SymEngineCreated[i] = TRUE;
-                g_AveMgr.DevEngine[i]->Flags &= ~DO_DEVICE_INITIALIZING;
-            }
-        }
+        for (uint32_t i = 0; i < g_AveMgr.EngineCount; ++i)
+            (void)AveCreateEngineControlDevice(Device, i);
     }
 
-    DriverObject->DriverUnload = AveUnload;
-    DriverObject->MajorFunction[IRP_MJ_CREATE] = AveCreate;
-    DriverObject->MajorFunction[IRP_MJ_CLEANUP] = AveCleanup;
-    DriverObject->MajorFunction[IRP_MJ_CLOSE] = AveClose;
-    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = AveDeviceControl;
-
-    /* Initialize hardware + boot AVE firmware on each discovered engine */
+    /* Initialize hardware + boot AVE firmware on each discovered engine. */
     for (uint32_t i = 0; i < g_AveMgr.EngineCount; ++i)
         (void)AveInitHardware(g_AveMgr.Engines[i]);
+
     for (uint32_t i = 0; i < g_AveMgr.EngineCount; ++i) {
-        st = AveIdleStart(g_AveMgr.Engines[i]);
+        NTSTATUS st = AveIdleStart(g_AveMgr.Engines[i]);
         if (!NT_SUCCESS(st)) {
-            AveUnload(DriverObject);
+            AveTeardownEnginesLocked();
+            KeReleaseMutex(&g_AveMgr.MgrLock, FALSE);
             return st;
         }
     }
 
-    /* Register \Callback\PowerState so AVE engines quiesce cleanly before S4/Fast Startup. */
-    {
-        UNICODE_STRING cbName;
-        OBJECT_ATTRIBUTES cbOa;
-        RtlInitUnicodeString(&cbName, L"\\Callback\\PowerState");
-        InitializeObjectAttributes(&cbOa, &cbName, OBJ_CASE_INSENSITIVE, NULL, NULL);
-        NTSTATUS cbSt = ExCreateCallback(&g_AveMgr.PowerCallbackObj, &cbOa, FALSE, TRUE);
-        if (NT_SUCCESS(cbSt) && g_AveMgr.PowerCallbackObj) {
-            g_AveMgr.PowerCallbackReg = ExRegisterCallback(
-                g_AveMgr.PowerCallbackObj, AvePowerStateCallback, NULL);
-            if (!g_AveMgr.PowerCallbackReg) {
-                ObDereferenceObject(g_AveMgr.PowerCallbackObj);
-                g_AveMgr.PowerCallbackObj = NULL;
-            }
-        } else {
-            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
-                       "AppleAve: \\Callback\\PowerState unavailable (st=0x%08x)\n",
-                       (unsigned)cbSt);
+    g_AveMgr.EngineGen++;
+    g_AveMgr.HardwarePrepared = TRUE;
+    ExReInitializeRundownProtection(&g_AveMgr.HwRundown);
+    g_AveMgr.RundownActive = TRUE;
+
+    KeReleaseMutex(&g_AveMgr.MgrLock, FALSE);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+AveEvtDeviceD0Entry(_In_ WDFDEVICE Device,
+                    _In_ WDF_POWER_DEVICE_STATE PreviousState)
+{
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(PreviousState);
+
+    if (ExAcquireRundownProtection(&g_AveMgr.HwRundown)) {
+        for (uint32_t i = 0; i < g_AveMgr.EngineCount; ++i) {
+            AVE_DEVICE_STATE *eng = g_AveMgr.Engines[i];
+            if (!eng)
+                continue;
+            ExAcquireFastMutex(&eng->HwLock);
+            eng->Suspended = FALSE;
+            ExReleaseFastMutex(&eng->HwLock);
         }
+        ExReleaseRundownProtection(&g_AveMgr.HwRundown);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+AveEvtDeviceD0Exit(_In_ WDFDEVICE Device,
+                   _In_ WDF_POWER_DEVICE_STATE TargetState)
+{
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(TargetState);
+
+    if (ExAcquireRundownProtection(&g_AveMgr.HwRundown)) {
+        for (uint32_t i = 0; i < g_AveMgr.EngineCount; ++i) {
+            AVE_DEVICE_STATE *eng = g_AveMgr.Engines[i];
+            if (!eng)
+                continue;
+            ExAcquireFastMutex(&eng->HwLock);
+            eng->Suspended = TRUE;
+            AvePowerDownLocked(eng);
+            ExReleaseFastMutex(&eng->HwLock);
+        }
+        ExReleaseRundownProtection(&g_AveMgr.HwRundown);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+AveEvtDeviceReleaseHardware(_In_ WDFDEVICE Device,
+                            _In_ WDFCMRESLIST ResourcesTranslated)
+{
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
+
+    g_AveMgr.HardwarePrepared = FALSE;
+    if (g_AveMgr.RundownActive) {
+        ExWaitForRundownProtectionRelease(&g_AveMgr.HwRundown);
+        g_AveMgr.RundownActive = FALSE;
     }
 
-    g_AveMgr.DevAuto->Flags &= ~DO_DEVICE_INITIALIZING;
+    (void)KeWaitForSingleObject(&g_AveMgr.MgrLock, Executive, KernelMode, FALSE, NULL);
+    AveTeardownEnginesLocked();
+    g_AveMgr.EngineGen++;
+    KeReleaseMutex(&g_AveMgr.MgrLock, FALSE);
     return STATUS_SUCCESS;
+}
+
+static VOID
+AveEvtDeviceCleanup(_In_ WDFOBJECT Object)
+{
+    if (g_AveMgr.WdfDevAuto == (WDFDEVICE)Object)
+        g_AveMgr.WdfDevAuto = NULL;
+}
+
+static NTSTATUS
+AveEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
+{
+    UNREFERENCED_PARAMETER(Driver);
+
+    if (g_AveMgr.WdfDevAuto != NULL)
+        return STATUS_DEVICE_ALREADY_ATTACHED;
+
+    DECLARE_CONST_UNICODE_STRING(devName, APPLE_AVE_DEVICE_NAME);
+    DECLARE_CONST_UNICODE_STRING(symLink, APPLE_AVE_DOS_DEVICE_NAME);
+    /* Allow Authenticated Users and AppContainer (UWP/Store/sandboxed media apps) RW access. */
+    DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(A;;GRGW;;;AC)");
+    static const GUID devClassGuid = {
+        0x4d36e97d, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 }
+    };
+
+    NTSTATUS st = WdfDeviceInitAssignName(DeviceInit, &devName);
+    if (!NT_SUCCESS(st))
+        return st;
+
+    WdfDeviceInitSetDeviceType(DeviceInit, FILE_DEVICE_APPLE_AVE);
+    WdfDeviceInitSetDeviceClass(DeviceInit, &devClassGuid);
+    WdfDeviceInitSetCharacteristics(DeviceInit, FILE_DEVICE_SECURE_OPEN, FALSE);
+    WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered);
+
+    st = WdfDeviceInitAssignSDDLString(DeviceInit, &sddl);
+    if (!NT_SUCCESS(st))
+        return st;
+
+    WDF_PNPPOWER_EVENT_CALLBACKS pnpCallbacks;
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpCallbacks);
+    pnpCallbacks.EvtDevicePrepareHardware = AveEvtDevicePrepareHardware;
+    pnpCallbacks.EvtDeviceReleaseHardware = AveEvtDeviceReleaseHardware;
+    pnpCallbacks.EvtDeviceD0Entry = AveEvtDeviceD0Entry;
+    pnpCallbacks.EvtDeviceD0Exit = AveEvtDeviceD0Exit;
+    WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCallbacks);
+
+    WDF_FILEOBJECT_CONFIG fileCfg;
+    WDF_FILEOBJECT_CONFIG_INIT(&fileCfg, AveEvtDeviceFileCreate, AveEvtFileClose, AveEvtFileCleanup);
+    fileCfg.FileObjectClass = WdfFileObjectWdfCanUseFsContext2;
+    fileCfg.AutoForwardCleanupClose = WdfFalse;
+
+    WDF_OBJECT_ATTRIBUTES fileAttrs;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&fileAttrs, AVE_FILE_CTX);
+    WdfDeviceInitSetFileObjectConfig(DeviceInit, &fileCfg, &fileAttrs);
+    WdfDeviceInitSetIoInCallerContextCallback(DeviceInit, AveEvtIoInCallerContext);
+
+    WDF_OBJECT_ATTRIBUTES devAttrs;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&devAttrs, AVE_DEV_EXT);
+    devAttrs.EvtCleanupCallback = AveEvtDeviceCleanup;
+
+    WDFDEVICE device = NULL;
+    st = WdfDeviceCreate(&DeviceInit, &devAttrs, &device);
+    if (!NT_SUCCESS(st))
+        return st;
+
+    AVE_DEV_EXT *ext = AveGetDevExt(device);
+    ext->Pinned = FALSE;
+    ext->EngineIdx = 0u;
+    g_AveMgr.WdfDevAuto = device;
+
+    AveApplyLpacDeviceDacl(WdfDeviceWdmGetDeviceObject(device));
+    {
+        PDEVICE_OBJECT pdo = WdfDeviceWdmGetPhysicalDevice(device);
+        if (pdo)
+            AveApplyLpacDeviceDacl(pdo);
+    }
+
+    st = WdfDeviceCreateSymbolicLink(device, &symLink);
+    if (!NT_SUCCESS(st))
+        return st;
+
+    WDF_IO_QUEUE_CONFIG qCfg;
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qCfg, WdfIoQueueDispatchParallel);
+    qCfg.PowerManaged = WdfTrue;
+    qCfg.EvtIoDeviceControl = AveEvtIoDeviceControl;
+
+    WDF_OBJECT_ATTRIBUTES qAttrs;
+    WDF_OBJECT_ATTRIBUTES_INIT(&qAttrs);
+    qAttrs.ExecutionLevel = WdfExecutionLevelPassive;
+
+    st = WdfIoQueueCreate(device, &qCfg, &qAttrs, WDF_NO_HANDLE);
+    return st;
+}
+
+NTSTATUS
+DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
+{
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
+
+    RtlZeroMemory(&g_AveMgr, sizeof(g_AveMgr));
+    KeInitializeMutex(&g_AveMgr.MgrLock, 0);
+    ExInitializeRundownProtection(&g_AveMgr.HwRundown);
+    ExWaitForRundownProtectionRelease(&g_AveMgr.HwRundown);
+
+    WDF_DRIVER_CONFIG config;
+    WDF_DRIVER_CONFIG_INIT(&config, AveEvtDeviceAdd);
+    return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES,
+                           &config, WDF_NO_HANDLE);
 }

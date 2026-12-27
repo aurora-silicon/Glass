@@ -14,7 +14,7 @@
  */
 
 #include "AppleUsb4.h"
-#include "../../common/adt/AppleAdtCore.h"
+#include "../../common/adt/AppleAdtWin.h"
 
 #define USB4_LOG(_lvl, _fmt, ...) \
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, (_lvl), "AppleUsb4: " _fmt, ##__VA_ARGS__)
@@ -295,31 +295,13 @@ FindUsb4HandoffHwDesc(
 static void
 ApplyLiveAdtOverlayUsb4(APPLE_USB4_SOC_PROFILE *Prof)
 {
-    PHYSICAL_ADDRESS adtPhys;
-    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
-    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-    const uint8_t *probe;
-    const uint8_t *full;
-    uint32_t chipId;
-    uint32_t mapBytes;
+    APPLE_ADT_WIN_MAP full;
     APPLE_ADT_USB_TOPOLOGY topo;
 
-    adtPhys.QuadPart = (LONGLONG)adtPa;
-    probe = (const uint8_t *)MmMapIoSpaceEx(adtPhys, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
-    if (probe == NULL) {
+    if (!AppleAdtWinMapLive(&full)) {
         return;
     }
-    chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
-    MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
-    if (chipId == 0u) {
-        return;
-    }
-    mapBytes = AppleAdtMapBytesForChip(chipId);
-    full = (const uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
-    if (full == NULL) {
-        return;
-    }
-    if (AppleAdtQueryUsbTopology(full, mapBytes, &topo)) {
+    if (AppleAdtQueryUsbTopology(full.Bytes, full.Size, &topo)) {
         if (topo.AopGpioValid && topo.AopGpioPa != 0ULL && topo.AopGpioSize != 0ULL) {
             Prof->FallbackAopGpioPa   = topo.AopGpioPa;
             Prof->FallbackAopGpioSize = (ULONG)topo.AopGpioSize;
@@ -330,7 +312,7 @@ ApplyLiveAdtOverlayUsb4(APPLE_USB4_SOC_PROFILE *Prof)
             }
         }
     }
-    MmUnmapIoSpace((PVOID)full, mapBytes);
+    AppleAdtWinUnmap(&full);
 }
 
 #define APPLE_GPIO_DATA             (1u << 0)

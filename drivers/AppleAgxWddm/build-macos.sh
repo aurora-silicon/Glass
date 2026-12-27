@@ -3,8 +3,7 @@
 #
 # Cross-build AppleAgxWddm.sys (WDDM render miniport, ARM64) from macOS.
 #
-# Same toolchain shape as drivers/AppleDisplay/build-macos.sh, because both are
-# WDM-class display miniports linking displib.lib rather than KMDF drivers:
+# WDM-class display miniport linking displib.lib rather than KMDF:
 #   clang-cl --target=aarch64-pc-windows-msvc  +  lld-link /driver
 #
 # What this proves and what it does not:
@@ -91,24 +90,20 @@ cflags=(
     /I "$sdk_include/shared"
     /I "$sdk_include/ucrt"
     /I "$driver_dir/core"
-    /I "$project_dir/drivers/AppleAgxGpu/cores/agx-uat-core"
-    /I "$project_dir/drivers/AppleAgxGpu/cores/agx-resource-core"
-    /I "$project_dir/drivers/AppleAgxGpu/cores/agx-carveout-core"
-    /I "$project_dir/drivers/AppleAgxGpu/cores/apple-pmgr-core"
-    /I "$project_dir/drivers/AppleAgxGpu/cores/agx-rtkit-transport-core"
-    /I "$project_dir/drivers/AppleAgxGpu/cores/agx-initdata-core"
-    /I "$project_dir/drivers/AppleAgxGpu/cores/agx-dsd-core"
-    /I "$project_dir/drivers/AppleAgxGpu/cores/agx-hwdata-iomap-core"
-    /I "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core"
-    /I "$project_dir/drivers/AppleAgxGpu/cores/agx-time-core"
-    /I "$project_dir/drivers/AppleAgxGpu/cores/agx-bo-backing-core"
-    /I "$project_dir/drivers/AppleAgxGpu/cores/agx-recovery-core"
-    /I "$project_dir/drivers/AppleAgxGpu/cores/kmd-uapi-core"
-    /I "$project_dir/drivers/AppleAgxGpu/src/portable"
+    /I "$driver_dir/legacy-cores/agx-resource-core"
+    /I "$driver_dir/legacy-cores/agx-carveout-core"
+    /I "$driver_dir/legacy-cores/apple-pmgr-core"
+    /I "$driver_dir/legacy-cores/agx-rtkit-transport-core"
+    /I "$driver_dir/legacy-cores/agx-initdata-core"
+    /I "$project_dir/common/acpi"
+    /I "$driver_dir/legacy-cores/agx-hwdata-iomap-core"
+    /I "$driver_dir/legacy-cores/agx-cmdstream-core"
+    /I "$driver_dir/legacy-cores/agx-recovery-core"
+    /I "$driver_dir/legacy-cores/portable"
     /I "$project_dir/drivers/AppleRtkit"
     /I "$project_dir/drivers/AppleDart"
-    /I "$project_dir/drivers/AppleDcp"
-    /I "$project_dir/drivers/AppleDisplay"
+    /I "$project_dir/common/dcp"
+    /I "$project_dir/common/display"
     /I "$driver_dir/km"
     /D_ARM64_ /DARM64 /D_WIN64 /D_KERNEL_MODE
     # HVCI. NOTE: this define is INERT on its own -- it only remaps the legacy
@@ -122,8 +117,8 @@ cflags=(
     # lint rejects regressions to executable or legacy APIs.
     /DPOOL_NX_OPTIN=1
     /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00
-    # Same suppression set drivers/AppleDisplay/build-macos.sh:41-47 uses.
-    # Every one of these fires inside WDK headers, not in our code.
+    # WDK header warning suppressions; every one fires inside WDK headers, not
+    # in our code.
     /clang:-Wno-unknown-pragmas
     /clang:-Wno-ignored-attributes /clang:-Wno-nonportable-include-path
     /clang:-Wno-ignored-pragma-intrinsic /clang:-Wno-pragma-pack
@@ -191,6 +186,9 @@ sources=(
     "$driver_dir/core/agxw_lifecycle.c"
     "$driver_dir/core/agxw_kernel_uat.c"
     "$driver_dir/core/agxw_agx3_graph.c"
+    "$driver_dir/core/agxw_boot_common.c"
+    "$driver_dir/core/agxw_rtkit_common.c"
+    "$driver_dir/core/agxw_job_common.c"
     "$driver_dir/core/agxw_agx3_boot.c"
     "$driver_dir/core/agxw_g15_boot.c"
     "$driver_dir/core/agxw_g14_v27_2_boot.c"
@@ -207,7 +205,6 @@ sources=(
     "$driver_dir/core/agxw_g14_v27_2_job.c"
     "$driver_dir/core/agxw_g18_job.c"
     "$driver_dir/core/agxw_g16x_job.c"
-    "$driver_dir/core/agxw_agx3_mc.c"
     "$driver_dir/core/agxw_agx3_translate.c"
     "$driver_dir/core/agxw_agx3_compute.c"
     "$driver_dir/core/agxw_agx3_refusal.c"
@@ -227,109 +224,99 @@ sources=(
     "$driver_dir/core/agxw_uat_backend.c"
     "$driver_dir/core/agxw_vm.c"
     "$driver_dir/core/agxw_profile.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-bo-backing-core/agx_bo_backing.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-recovery-core/agx_recovery.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-uat-core/agx_uat.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-resource-core/agx_resource.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-carveout-core/agx_carveout.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/apple-pmgr-core/apple_pmgr.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-rtkit-transport-core/agx_rtkit_transport.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-initdata-core/agx_initdata.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-dsd-core/agx_dsd.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-hwdata-iomap-core/agx_hwdata_iomap.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_heap.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_heap_set.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_queue.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_queue_backing.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_buffer_backing.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_buffer_growth.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_buffer_slot.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_queue_tpc.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_event_backing.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_owner.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_event_drain.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_event_completion.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_submit_plan.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_memory.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_bindings.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_materialize.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_ring.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_ring_publish.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_channel_publish.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_notifier_threshold.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_transport_commit.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_publication_coordinator.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_vm_heap.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c"
-    "$project_dir/drivers/AppleAgxGpu/cores/agx-time-core/agx_time.c"
-    "$project_dir/drivers/AppleAgxGpu/src/portable/agxkmd_t6020_params.c"
+    "$driver_dir/core/agx_bo_backing.c"
+    "$driver_dir/core/agx_uat.c"
+    "$driver_dir/core/agx_time.c"
+    "$driver_dir/legacy-cores/agx-recovery-core/agx_recovery.c"
+    "$driver_dir/legacy-cores/agx-resource-core/agx_resource.c"
+    "$driver_dir/legacy-cores/agx-carveout-core/agx_carveout.c"
+    "$driver_dir/legacy-cores/apple-pmgr-core/apple_pmgr.c"
+    "$driver_dir/legacy-cores/agx-rtkit-transport-core/agx_rtkit_transport.c"
+    "$driver_dir/legacy-cores/agx-initdata-core/agx_initdata.c"
+    "$project_dir/common/acpi/agx_dsd.c"
+    "$driver_dir/legacy-cores/agx-hwdata-iomap-core/agx_hwdata_iomap.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_cmdstream.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_heap.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_heap_set.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_queue.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_queue_backing.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_buffer_backing.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_buffer_growth.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_buffer_slot.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_queue_tpc.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_event_backing.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_submission_owner.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_event_drain.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_event_completion.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_submit_plan.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_submission_memory.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_submission_bindings.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_submission_materialize.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_submission_ring.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_submission_ring_publish.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_channel_publish.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_notifier_threshold.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_transport_commit.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_publication_coordinator.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_vm_heap.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_compute_work.c"
+    "$driver_dir/legacy-cores/agx-cmdstream-core/agx_render_work.c"
+    "$driver_dir/legacy-cores/portable/agxkmd_t6020_params.c"
     "$project_dir/drivers/AppleDart/AppleDartCore.c"
     "$project_dir/drivers/AppleDart/AppleDartHandoffCore.c"
     "$project_dir/drivers/AppleDart/AppleDartInheritedLookupCore.c"
     "$project_dir/drivers/AppleDart/AppleDartT8110HandoffMmioCore.c"
-    "$project_dir/drivers/AppleDcp/AppleDcpRtkitTransportCore.c"
-    "$project_dir/drivers/AppleDcp/AppleDcpAfkTransportCore.c"
-    "$project_dir/drivers/AppleDcp/AppleDcpIbootCore.c"
-    "$project_dir/drivers/AppleDcp/AppleDcpIbootPolicyCore.c"
-    "$project_dir/drivers/AppleDcp/AppleDcpIbootRuntimeCore.c"
-    "$project_dir/drivers/AppleDcp/AppleDcpServiceCore.c"
-    "$project_dir/drivers/AppleDcp/AppleDcpDcpepCore.c"
-    "$project_dir/drivers/AppleDcp/AppleDcpDcpepRuntimeCore.c"
-    "$project_dir/drivers/AppleDcp/AppleDcpIomfbCore.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayDartPlatform.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayDcpPlatform.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayDcpResourceCore.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayRtkitPlatform.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayBrightnessCore.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayCursorCore.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayIomfbModeCore.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayModeCore.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayEdidCore.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayPresentCore.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayScanoutMapCore.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayScanoutStateCore.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplaySwapCore.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayTransactionCore.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayIsrCore.c"
+    "$project_dir/common/dcp/AppleDcpRtkitTransportCore.c"
+    "$project_dir/common/dcp/AppleDcpAfkTransportCore.c"
+    "$project_dir/common/dcp/AppleDcpIbootCore.c"
+    "$project_dir/common/dcp/AppleDcpIbootPolicyCore.c"
+    "$project_dir/common/dcp/AppleDcpIbootRuntimeCore.c"
+    "$project_dir/common/dcp/AppleDcpServiceCore.c"
+    "$project_dir/common/dcp/AppleDcpDcpepCore.c"
+    "$project_dir/common/dcp/AppleDcpDcpepRuntimeCore.c"
+    "$project_dir/common/dcp/AppleDcpIomfbCore.c"
+    "$project_dir/common/display/AppleDisplayDartPlatform.c"
+    "$project_dir/common/display/AppleDisplayDcpPlatform.c"
+    "$project_dir/common/display/AppleDisplayDcpResourceCore.c"
+    "$project_dir/common/display/AppleDisplayRtkitPlatform.c"
+    "$project_dir/common/display/AppleDisplayBrightnessCore.c"
+    "$project_dir/common/display/AppleDisplayCursorCore.c"
+    "$project_dir/common/display/AppleDisplayIomfbModeCore.c"
+    "$project_dir/common/display/AppleDisplayModeCore.c"
+    "$project_dir/common/display/AppleDisplayEdidCore.c"
+    "$project_dir/common/display/AppleDisplayPresentCore.c"
+    "$project_dir/common/display/AppleDisplayScanoutMapCore.c"
+    "$project_dir/common/display/AppleDisplayScanoutStateCore.c"
+    "$project_dir/common/display/AppleDisplaySwapCore.c"
+    "$project_dir/common/display/AppleDisplayTransactionCore.c"
+    "$project_dir/common/display/AppleDisplayIsrCore.c"
     "$project_dir/drivers/AppleDart/AppleDartX1n1Core.c"
     "$project_dir/drivers/AppleDart/AppleDartX1n1Platform.c"
-    "$project_dir/drivers/AppleDcp/AppleDcpIomfbV27Core.c"
-    "$project_dir/drivers/AppleDcp/AppleDcpIomfbV26Core.c"
-    "$project_dir/drivers/AppleDcp/AppleDcpIomfbV26ClientCore.c"
-    "$project_dir/drivers/AppleDcp/AppleDcpSystemV26Core.c"
+    "$project_dir/common/dcp/AppleDcpIomfbV27Core.c"
+    "$project_dir/common/dcp/AppleDcpIomfbV26Core.c"
+    "$project_dir/common/dcp/AppleDcpIomfbV26ClientCore.c"
+    "$project_dir/common/dcp/AppleDcpSystemV26Core.c"
     "$project_dir/drivers/AppleRtkit/AppleAfkCore.c"
     "$project_dir/drivers/AppleRtkit/AppleAfkRuntimeCore.c"
     "$project_dir/drivers/AppleRtkit/AppleAscCore.c"
     "$project_dir/drivers/AppleRtkit/AppleRtkitCore.c"
     "$project_dir/drivers/AppleRtkit/AppleRtkitRuntimeCore.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayDirectCore.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayDirectPlatform.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayDirectSessionCore.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayDirectScanoutCore.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayDirectSessionPlatform.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayDirectDmmCore.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplay.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayAsync.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplayInterfaces.c"
+    "$project_dir/common/display/AppleDisplayDirectCore.c"
+    "$project_dir/common/display/AppleDisplayDirectPlatform.c"
+    "$project_dir/common/display/AppleDisplayDirectSessionCore.c"
+    "$project_dir/common/display/AppleDisplayDirectScanoutCore.c"
+    "$project_dir/common/display/AppleDisplayDirectSessionPlatform.c"
+    "$project_dir/common/display/AppleDisplayDirectDmmCore.c"
+    "$project_dir/common/display/AppleDisplay.c"
+    "$project_dir/common/display/AppleDisplayAsync.c"
+    "$project_dir/common/display/AppleDisplayInterfaces.c"
 )
 
 objs=()
 for src in $sources; do
     obj="$out/${src:t:r}.obj"
     print "  CC  ${src:t}"
-    extra_flags=()
-    if [[ $src == "$project_dir/drivers/AppleDisplay/AppleDisplay.c" ||
-          $src == "$project_dir/drivers/AppleDisplay/AppleDisplayAsync.c" ||
-          $src == "$project_dir/drivers/AppleDisplay/AppleDisplayInterfaces.c" ]]; then
-        # Standalone-only AddDevice/DriverEntry callbacks are deliberately
-        # unreachable in library mode; the full miniport owns those outer
-        # lifecycle boundaries.
-        extra_flags=(/DAPPLE_DISPLAY_EMBEDDED_LIBRARY=1
-                     /clang:-Wno-unused-function)
-    fi
-    "$CLANG_CL" $cflags $extra_flags /Fo"$obj" -- "$src"
+    "$CLANG_CL" $cflags /Fo"$obj" -- "$src"
     objs+=("$obj")
 done
 
@@ -538,8 +525,7 @@ fi
 # that loads it at runtime (DlpLoadDxgkrnl -> \Device\DxgKrnl, the DXGKrnl
 # service key). Proving those UTF-16 strings are present is how we know
 # DxgkInitialize actually linked rather than being dead-stripped.
-# macOS `strings` has no -el, so read the bytes directly, as
-# drivers/AppleDisplay/build-macos.sh:134 does.
+# macOS `strings` has no -el, so read the bytes directly.
 python3 - "$out/AppleAgxWddm.sys" <<'PY'
 import sys
 data = open(sys.argv[1], "rb").read()

@@ -18,6 +18,7 @@
 
 #include "AppleAneIoctl.h"
 #include "AppleAneHw.h"
+#include "../../common/smc/AppleSmcClient.h"
 
 #define ANE_MCDM_POOL_TAG          'MNAE'
 #define ANE_MCDM_NODE_COUNT        1u
@@ -635,57 +636,35 @@ AneDdiControlInterrupt2(_In_ CONST HANDLE hAdapter,
  * hotspot (SMC TVD0, else the hottest Tf*6 key) as AppleAgxWddm does when
  * its GPU keys are unpowered. Read through AppleSmcGpio's diagnostic IOCTL,
  * at most once a second, PASSIVE_LEVEL only; any failure reports 0 (N/A). */
-static const GUID kAneSmcGuid = {
-    0x7f3ea6f2u, 0x96a4u, 0x4c0fu,
-    { 0xb6u, 0xa8u, 0x2au, 0x8au, 0x55u, 0xe0u, 0xbeu, 0x26u }
-};
-typedef struct { ULONG Version, Function; UCHAR Key[4]; ULONG Size, FanIndex, TargetRpmBits; } ANE_SMC_IN;
-typedef struct { ULONG SessionUp, Crashed; ULONGLONG ShmemAddress; ULONG NotificationCount, LastResultCode;
-                 ULONGLONG ConnectedMask; ULONG Size; UCHAR Data[32]; ULONG KeySize; UCHAR KeyTypeCode[4];
-                 ULONG KeyFlags; } ANE_SMC_OUT;
 static volatile LONG gAneTempBusy;
 static volatile LONG gAneTempDeciC;
 static volatile LONG64 gAneTempStamp;
 
-static BOOLEAN AneFloatToDeciC(ULONG Bits, LONG *Out)
-{
-    LONG e = (LONG)((Bits >> 23) & 0xFFu) - 127;
-    ULONGLONG sig, deci;
-    if ((Bits >> 31) || e < 2 || e > 8)
-        return FALSE;
-    sig = (1ULL << 23) | (Bits & 0x7FFFFFu);
-    deci = (((sig * 10ULL) << (ULONG)e) + (1ULL << 22)) >> 23;
-    if (deci < 50ULL || deci > 1350ULL)
-        return FALSE;
-    *Out = (LONG)deci;
-    return TRUE;
-}
-
 static BOOLEAN AneSmcReadTemp(PDEVICE_OBJECT Dev, PFILE_OBJECT File, const char *Key, LONG *Out)
 {
-    ANE_SMC_IN in; ANE_SMC_OUT out; IO_STATUS_BLOCK iosb; KEVENT evt; PIRP irp; NTSTATUS st;
-    LARGE_INTEGER timeout;
-    RtlZeroMemory(&in, sizeof in); RtlZeroMemory(&out, sizeof out);
-    in.Version = 3u; in.Function = 2u; in.Size = 4u;
-    RtlCopyMemory(in.Key, Key, 4);
-    KeInitializeEvent(&evt, NotificationEvent, FALSE);
-    irp = IoBuildDeviceIoControlRequest(0x480008u, Dev, &in, sizeof in, &out, sizeof out, FALSE, &evt, &iosb);
-    if (irp == NULL)
-        return FALSE;
-    IoGetNextIrpStackLocation(irp)->FileObject = File;
-    st = IoCallDriver(Dev, irp);
-    if (st == STATUS_PENDING) {
-        timeout.QuadPart = -10LL * 1000 * 500; /* 500 ms; the IRP is ours, so wait it out after */
-        if (KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE, &timeout) == STATUS_TIMEOUT) {
-            IoCancelIrp(irp);
-            (VOID)KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE, NULL);
-        }
-        st = iosb.Status;
-    }
+    APPLE_SMCGPIO_DIAG_IN in;
+    APPLE_SMCGPIO_DIAG_OUT out;
+    NTSTATUS st;
+    uint32_t bits;
+    int32_t dc = 0;
+
+    RtlZeroMemory(&in, sizeof(in));
+    in.Version = APPLE_SMCGPIO_DIAG_VERSION;
+    in.Function = APPLE_SMCGPIO_DIAG_READ_KEY;
+    in.Size = 4u;
+    RtlCopyMemory(in.Key, Key, 4u);
+
+    /* 500 ms bounded cancelable IRP timeout (AppleSmcClientCallIrp cancels
+     * and waits for completion before returning so stack buffers stay valid). */
+    st = AppleSmcClientCallIrp(Dev, File, &in, &out, 500u);
     if (!NT_SUCCESS(st) || out.Size < 4u)
         return FALSE;
-    return AneFloatToDeciC((ULONG)out.Data[0] | ((ULONG)out.Data[1] << 8) |
-                           ((ULONG)out.Data[2] << 16) | ((ULONG)out.Data[3] << 24), Out);
+    bits = (uint32_t)out.Data[0] | ((uint32_t)out.Data[1] << 8) |
+           ((uint32_t)out.Data[2] << 16) | ((uint32_t)out.Data[3] << 24);
+    if (!AppleSmcFloatBitsToDeciC(bits, &dc) || dc > 1350)
+        return FALSE;
+    *Out = (LONG)dc;
+    return TRUE;
 }
 
 static ULONG AneDieTempDeciC(void)
@@ -700,23 +679,21 @@ static ULONG AneDieTempDeciC(void)
         InterlockedCompareExchange(&gAneTempBusy, 1, 0) != 0)
         return (ULONG)InterlockedCompareExchange(&gAneTempDeciC, 0, 0);
     {
-        PZZWSTR links = NULL; LONG best = 0; ULONG i;
-        if (NT_SUCCESS(IoGetDeviceInterfaces(&kAneSmcGuid, NULL, 0u, &links)) && links && links[0]) {
-            UNICODE_STRING path; PFILE_OBJECT file = NULL; PDEVICE_OBJECT dev = NULL;
-            RtlInitUnicodeString(&path, links);
-            if (NT_SUCCESS(IoGetDeviceObjectPointer(&path, FILE_READ_DATA, &file, &dev))) {
-                for (i = 0; i < RTL_NUMBER_OF(keys); i++) {
-                    LONG dc = 0;
-                    if (AneSmcReadTemp(dev, file, keys[i], &dc) && dc > best)
-                        best = dc;
-                    if (i == 0 && best > 0)
-                        break;
-                }
-                ObDereferenceObject(file);
+        APPLE_SMC_CLIENT cli;
+        LONG best = 0;
+        ULONG i;
+
+        AppleSmcClientInit(&cli);
+        if (NT_SUCCESS(AppleSmcClientOpen(&cli, FILE_READ_DATA | SYNCHRONIZE, TRUE))) {
+            for (i = 0; i < RTL_NUMBER_OF(keys); i++) {
+                LONG dc = 0;
+                if (AneSmcReadTemp(cli.DeviceObject, cli.FileObject, keys[i], &dc) && dc > best)
+                    best = dc;
+                if (i == 0 && best > 0)
+                    break;
             }
+            AppleSmcClientClose(&cli);
         }
-        if (links)
-            ExFreePool(links);
         InterlockedExchange(&gAneTempDeciC, best);
         InterlockedExchange64(&gAneTempStamp, now);
         InterlockedExchange(&gAneTempBusy, 0);

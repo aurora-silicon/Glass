@@ -10,7 +10,7 @@
  */
 
 #include "AppleIsp.h"
-#include "AppleAdtCore.h"
+#include "AppleAdtWin.h"
 
 /* ----------------------------------------------------- Setfile Search Paths */
 
@@ -420,19 +420,7 @@ static BOOLEAN T8152DartTlbiRange(_Inout_ APPLE_ISP_T8152_STATE *S,
 static uint32_t T8152IspDetectAdtChipId(VOID)
 {
 #if defined(_M_ARM64)
-    PHYSICAL_ADDRESS pa;
-    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
-    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-    PVOID probeMap;
-    uint32_t chipId = 0u;
-
-    pa.QuadPart = (LONGLONG)adtPa;
-    probeMap = MmMapIoSpaceEx(pa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
-    if (probeMap != NULL) {
-        chipId = AppleAdtDetectChipId((const uint8_t *)probeMap, APPLE_ADT_PROBE_BYTES);
-        MmUnmapIoSpace(probeMap, APPLE_ADT_PROBE_BYTES);
-    }
-    return chipId;
+    return AppleAdtWinDetectChipId();
 #else
     return 0u;
 #endif

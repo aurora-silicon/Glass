@@ -7,7 +7,7 @@ create-only; failures preserve all generated files and child logs.
 import argparse, hashlib, json, os, re, shlex, shutil, subprocess, sys
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
-D = ROOT / 'drivers/AppleDisplay'
+D = ROOT / 'common/display'
 HERE = Path(__file__).resolve().parent
 
 def digest(p):
@@ -57,7 +57,7 @@ def main():
     assert ownership[5]['retained_current'] and ownership[6]['retained_current']
     assert all(x['physical_qualified'] is False for x in ownership)
     # Preserve older client protocol and ABI compatibility checks with unique coverage.
-    for name,inputs in [('h17g-client',[ROOT/'drivers/AppleDcp/AppleDcpIomfbV26ClientCore.c',ROOT/'drivers/AppleDcp/tests/AppleDcpIomfbV26ClientCoreTests.c']),('interface-abi',[D/'tests/AppleDisplayGpuInterfaceTests.c'])]:
+    for name,inputs in [('h17g-client',[ROOT/'common/dcp/AppleDcpIomfbV26ClientCore.c',ROOT/'common/dcp/tests/AppleDcpIomfbV26ClientCoreTests.c']),('interface-abi',[D/'tests/AppleDisplayGpuInterfaceTests.c'])]:
         before.update({str(p):digest(p) for p in inputs})
         assert run([compiler,*flags,*inputs,'-o',out/name],out,name+'-compile').returncode==0
         assert run([out/name],out,name).returncode==0
@@ -102,7 +102,7 @@ def native_build(out):
     real=Path('/opt/homebrew/opt/llvm/bin/clang-cl')
     linker=Path('/opt/homebrew/bin/lld-link')
     readobj=Path('/opt/homebrew/opt/llvm/bin/llvm-readobj')
-    script=D/'build-macos.sh'
+    script=ROOT/'drivers/AppleAgxWddm/build-macos.sh'
     w=folder/'clang-recorder.py'
     w.write_text('''#!/usr/bin/env python3
 import os,subprocess,sys,json,hashlib,re
@@ -155,8 +155,8 @@ sys.exit(r.returncode)
     assert all(digest(p)==h for p,h in inputs.items()),'native input drift'
     save(folder/'inputs.json',inputs)
     binaries={p.name:digest(p) for p in (folder/'package').iterdir() if p.suffix in ['.sys','.inf','.pdb']}
-    assert '0.8.7.0' in (folder/'package/AppleDisplay.inf').read_text()
-    r=run([readobj,'--file-headers','--coff-imports',folder/'package/AppleDisplay.sys'],folder,'pe')
+    assert (folder/'package/AppleAgxWddm.inf').is_file()
+    r=run([readobj,'--file-headers','--coff-imports',folder/'package/AppleAgxWddm.sys'],folder,'pe')
     assert r.returncode==0 and 'IMAGE_FILE_MACHINE_ARM64' in r.stdout.decode()
     return {'result':'PASS','inputs':digest(folder/'inputs.json'),'input_count':len(inputs),'binaries':binaries}
 if __name__=='__main__':main()

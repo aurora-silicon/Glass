@@ -3,7 +3,9 @@
 """
 End-to-end verification suite for ADT-driven cross-device unification across
 AppleAdtCore.h, AppleAgxWddm (ACPI\\AURAAGX0), AppleTypeC (ACPI\\AURAUSBC),
-AppleUsb4 (ACPI\\AURAUSB4), and AppleDisplayExt.
+AppleUsb4 (ACPI\\AURAUSB4), AppleIsp (ACPI\\AURAISP0), AppleAne (ACPI\\AURAANE0),
+AppleAvd (ACPI\\AURAAVD0), AppleAve (ACPI\\AURAAVE0), and AppleDisplayExt
+(ACPI\\AURA8181).
 
 Verifies:
   1. Structural /chosen/chip-id & /arm-io/compatible detection (all 20 chips,
@@ -16,7 +18,9 @@ Verifies:
      MagSafe hpm5, dcpext mask, AOP GPIO ranges translation, ACIO gpio-lstx pins)
      plus AURA_USBC_SEC_HW_DESC (0x36, 88-byte packed wire ABI) round-trip.
   4. Real 608 KiB Apple Silicon ADT dump validation when present on disk.
-  5. Built ARM64 .sys and .inx contract checks (AURAAGX0, AURAUSBC, AURAUSB4).
+  5. Built ARM64 .sys and .inx contract checks (AURAAGX0, AURAUSBC, AURAUSB4,
+     AURAISP0, AURAANE0, AURAAVD0, AURAAVE0, AURA8181, plus legacy per-SoC
+     compat aliases).
 """
 
 import os
@@ -346,17 +350,18 @@ static void verify_real_j516c_adt(const char *path) {
     uint32_t chip = AppleAdtDetectChipId(buf, (uint32_t)sz);
     uint32_t board = 0;
     assert(chip == 0x6031u);
-    assert(AppleAdtDetectBoardId(buf, (uint32_t)sz, &board) == 1 && board == 0x46u);
+    /* Live iBoot dumps stamp /chosen/board-id = 0x46; static IPSW templates keep 0x0. */
+    assert(AppleAdtDetectBoardId(buf, (uint32_t)sz, &board) == 1 && (board == 0x46u || board == 0u));
 
     APPLE_ADT_GPU_IDENTITY gid;
     assert(AppleAdtQueryGpuIdentity(buf, (uint32_t)sz, &gid) == 1);
-    assert(gid.ChipId == 0x6031u && gid.BoardId == 0x46u && gid.SgxFound == 1u);
+    assert(gid.ChipId == 0x6031u && gid.BoardId == board && gid.SgxFound == 1u);
     assert(gid.HasGfxAsc == 1u && gid.HasGfx1Asc == 0u && gid.HasDisp0 == 1u && gid.HasDcp == 1u);
     assert(AppleAdtSelectAgxwProfileId(&gid) == AGXW_PROFILE_J516C);
 
     APPLE_ADT_USB_TOPOLOGY ut;
     assert(AppleAdtQueryUsbTopology(buf, (uint32_t)sz, &ut) == 1);
-    assert(ut.ChipId == 0x6031u && ut.BoardId == 0x46u);
+    assert(ut.ChipId == 0x6031u && ut.BoardId == board);
     assert(ut.SpmiBusCount == 2u);
     assert(ut.PortMask == 0x0Fu);
     assert(ut.HpmValidMask == 0x07u); /* hpm0, hpm1, hpm2; hpm5 MagSafe ignored */
@@ -392,9 +397,9 @@ def main() -> int:
             "-fsanitize=address,undefined",
             f"-I{GLASS_ROOT / 'common/adt'}",
             f"-I{GLASS_ROOT / 'drivers/AppleAgxWddm/core'}",
-            f"-I{GLASS_ROOT / 'drivers/AppleAgxGpu/cores/agx-uat-core'}",
+            f"-I{GLASS_ROOT / 'drivers/AppleAgxWddm/core'}",
             f"-I{GLASS_ROOT / 'drivers/AppleDart'}",
-            f"-I{GLASS_ROOT / 'drivers/AppleDisplay'}",
+            f"-I{GLASS_ROOT / 'common/display'}",
             f"-I{GLASS_ROOT / 'drivers/AppleTypeC'}",
             str(src),
             str(GLASS_ROOT / "drivers/AppleAgxWddm/core/agxw_contract.c"),
@@ -402,7 +407,7 @@ def main() -> int:
             str(GLASS_ROOT / "drivers/AppleAgxWddm/core/agxw_unified_resources.c"),
             str(GLASS_ROOT / "drivers/AppleDart/AppleDartCore.c"),
             str(GLASS_ROOT / "drivers/AppleDart/AppleDartT8110HandoffMmioCore.c"),
-            str(GLASS_ROOT / "drivers/AppleDisplay/AppleDisplayDirectCore.c"),
+            str(GLASS_ROOT / "common/display/AppleDisplayDirectCore.c"),
             "-o", str(exe),
         ]
         subprocess.run(cmd, check=True)
@@ -412,23 +417,49 @@ def main() -> int:
             args.append(real_adt_env)
         subprocess.run(args, check=True)
 
-    # Verify INF generic HID registrations
+    # Verify INF canonical HID registrations and legacy alias preservation
     checks = [
         (GLASS_ROOT / "drivers/AppleAgxWddm/AppleAgxWddm.inx", "ACPI\\AURAAGX0"),
         (GLASS_ROOT / "drivers/AppleTypeC/AppleTypeC.inx", "ACPI\\AURAUSBC"),
         (GLASS_ROOT / "drivers/AppleUsb4/AppleUsb4.inx", "ACPI\\AURAUSB4"),
+        (GLASS_ROOT / "drivers/AppleUsb4/AppleUsb4.inx", "ACPI\\AURA8159"),
+        (GLASS_ROOT / "drivers/AppleUsb4/AppleUsb4.inx", "ACPI\\AURA6039"),
+        (GLASS_ROOT / "drivers/AppleIsp/AppleIsp.inx", "ACPI\\AURAISP0"),
+        (GLASS_ROOT / "drivers/AppleIsp/AppleIsp.inx", "ACPI\\NTAS0090"),
+        (GLASS_ROOT / "drivers/AppleIsp/AppleIsp.inx", "ACPI\\AURA6037"),
+        (GLASS_ROOT / "drivers/AppleIsp/AppleIsp.inx", "ACPI\\AURA8190"),
+        (GLASS_ROOT / "drivers/AppleIsp/AppleIsp.inx", "ROOT\\AURORA_ISP"),
+        (GLASS_ROOT / "drivers/AppleAne/AppleAne.inx", "ACPI\\AURAANE0"),
+        (GLASS_ROOT / "drivers/AppleAne/AppleAne.inx", "ACPI\\AURA8145"),
+        (GLASS_ROOT / "drivers/AppleAne/AppleAne.inx", "ACPI\\AURA6035"),
+        (GLASS_ROOT / "drivers/AppleAne/AppleAne.inx", "ACPI\\AURA815A"),
+        (GLASS_ROOT / "drivers/AppleAne/AppleAne.inx", "ROOT\\APPLEANE"),
+        (GLASS_ROOT / "drivers/AppleAvd/AppleAvd.inx", "ACPI\\AURAAVD0"),
+        (GLASS_ROOT / "drivers/AppleAvd/AppleAvd.inx", "ROOT\\AURAAVD0"),
+        (GLASS_ROOT / "drivers/AppleAvd/AppleAvd.inx", "KmdfLibraryVersion = 1.33"),
+        (GLASS_ROOT / "drivers/AppleAve/AppleAve.inx", "ACPI\\AURAAVE0"),
+        (GLASS_ROOT / "drivers/AppleAve/AppleAve.inx", "ROOT\\AURAAVE0"),
+        (GLASS_ROOT / "drivers/AppleAve/AppleAve.inx", "KmdfLibraryVersion = 1.33"),
+        (GLASS_ROOT / "drivers/AppleDisplayExt/AppleDisplayExt.inx", "ACPI\\AURA8181"),
     ]
     for path, token in checks:
+        if not path.is_file():
+            print(f"MISSING INF FILE: {path}", file=sys.stderr)
+            return 1
         text = path.read_text()
         if token not in text:
             print(f"MISSING INF TOKEN {token} in {path}", file=sys.stderr)
             return 1
-    print("[INF] PASS: ACPI\\AURAAGX0, ACPI\\AURAUSBC, ACPI\\AURAUSB4 registered")
+    print("[INF] PASS: ACPI\\AURAAGX0, AURAUSBC, AURAUSB4, AURAISP0, AURAANE0, AURAAVD0, AURAAVE0, AURA8181 + legacy aliases registered")
 
     # Verify built ARM64 driver binaries if present
     bins = [
         GLASS_ROOT / "build/apple-agx-wddm/AppleAgxWddm.sys",
+        GLASS_ROOT / "build/apple-ane/AppleAne.sys",
+        GLASS_ROOT / "build/apple-avd/AppleAvd.sys",
+        GLASS_ROOT / "build/apple-ave/AppleAve.sys",
         GLASS_ROOT / "build/apple-display-ext/AppleDisplayExt.sys",
+        GLASS_ROOT / "build/apple-isp/AppleIsp.sys",
         GLASS_ROOT / "build/apple-typec/AppleTypeC.sys",
         GLASS_ROOT / "build/apple-usb4/AppleUsb4.sys",
     ]

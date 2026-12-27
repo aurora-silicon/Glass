@@ -93,7 +93,7 @@ if not version or not revision:
 parts = [int(p) for p in version.group(1).split('.')]
 while len(parts) < 4:
     parts.append(0)
-encoded = (parts[0] << 24) | (parts[1] << 16)
+encoded = (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]
 actual = int(revision.group(1), 16)
 if encoded != actual:
     raise SystemExit(

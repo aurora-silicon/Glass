@@ -19,7 +19,7 @@
 #include <ntddk.h>
 #include <stdint.h>
 
-#include "AppleAdtCore.h"
+#include "AppleAdtWin.h"
 #include "AppleAnePeer.h"
 
 struct _NTASI_ISP_DEVICE;

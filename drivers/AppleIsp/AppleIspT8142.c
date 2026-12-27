@@ -256,10 +256,19 @@ static const T8142_MMIO_WIN g_T8142FwMmio[] = {
 /* ----------------------------------------------------- Little-endian helpers */
 
 
+static BOOLEAN AppleIspT8142ProbeLiveAdt(VOID)
+{
+#if defined(_M_ARM64) || defined(__aarch64__)
+    return (AppleAdtWinDetectChipId() == 0x8142u) ? TRUE : FALSE;
+#else
+    return FALSE;
+#endif
+}
+
 static BOOLEAN AppleIspT8142Detect(_In_opt_ PCM_RESOURCE_LIST Translated)
 {
     if (Translated == NULL || Translated->Count == 0u)
-        return TRUE; /* ROOT\AURORA_ISP self-maps T8142 MMIO */
+        return AppleIspT8142ProbeLiveAdt(); /* Resource-less ACPI\AURAISP0 / ROOT\AURORA_ISP */
 
     PCM_PARTIAL_RESOURCE_LIST partial = &Translated->List[0].PartialResourceList;
     ULONG memCount = 0;
@@ -273,7 +282,7 @@ static BOOLEAN AppleIspT8142Detect(_In_opt_ PCM_RESOURCE_LIST Translated)
             memCount++;
         }
     }
-    return (memCount == 0u) ? TRUE : FALSE;
+    return (memCount == 0u) ? AppleIspT8142ProbeLiveAdt() : FALSE;
 }
 
 

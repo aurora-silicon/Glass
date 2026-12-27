@@ -6,7 +6,7 @@
 #include <wdf.h>
 #include <acx.h>
 
-#include "AppleAdtCore.h"
+#include "AppleAdtWin.h"
 #include "AppleAscCore.h"
 #include "AppleRtkitRuntimeCore.h"
 #include "AppleSioCore.h"

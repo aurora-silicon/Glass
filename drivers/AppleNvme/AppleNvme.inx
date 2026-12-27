@@ -10,7 +10,7 @@ Provider = %ProviderName%
 ; kernel debugger. The .sys bytes change, so the version must move -- dism
 ; keeps the old image when the DriverVer matches, and this project has already
 ; shipped two different AppleDart.sys files under one version.
-DriverVer = 12/26/2026,0.27.11.0
+DriverVer = 12/27/2026,0.27.12.5
 CatalogFile = AppleNvme.cat
 PnpLockdown = 1
 
@@ -83,42 +83,30 @@ LoadOrderGroup = "SCSI Miniport"
 ServiceBinary = %13%\AppleNvme.sys
 AddReg = AppleNvme_T8015_Parameters
 
-; StartType 3 (DEMAND), NOT 0 (BOOT_START).
+; StartType 3 (DEMAND) by default; sealed to 0 (BOOT_START) ONLY when the
+; package builder is explicitly invoked with NTASI_APPLE_NVME_INTERNAL_BOOT=1
+; and NTASI_APPLE_NVME_BOOT_SART=sart2 (or all) for M1 (T8103 / ACPI\NTAS2002)
+; internal-boot installations.
 ;
-; MEASURED 2026-07-31: this section declared StartType = 0. The offline deploy
-; lane patches the registry afterwards (Sart2 -> 0x4 disabled, Sart3 -> 0x3
-; demand) and VERIFIES it from a fresh hive reload, which is why every deploy
-; reported "CONFIRMED". But `dism /Add-Driver` and any later PnP install from
-; the driver store re-run this AddService section, which puts StartType back to
-; 0. So the registry patch survives exactly the boot after a deploy and then
-; silently reverts -- and the NEXT boot bugchecks INACCESSIBLE_BOOT_DEVICE
-; 0x7B, because the boot disk is the USB SSD and a failing boot-start SCSI
-; miniport takes the boot storage path down with it.
-;
-; The INF is the only durable place to fix this: a post-hoc registry edit
-; cannot outlive the INF that keeps re-asserting itself. DEMAND is also
-; correct on the merits -- these services exist to bind a PnP device, so if
-; ACPI\NTAS2002 is absent (J414s/T6020 is SART v3) the service simply never
-; starts instead of failing at boot.
+; MEASURED 2026-07-31: stamping StartType = 0 unconditionally caused an unused
+; SART2 service on SART3 machines (J414s/T6020) to revert registry edits on
+; `dism /Add-Driver` and bugcheck INACCESSIBLE_BOOT_DEVICE 0x7B. Sealing each
+; SART generation independently via $SART{2,3,4}_START_TYPE$ ensures unused
+; SART services remain DEMAND (3) while allowing per-SoC internal boot on M1
+; (SART2), M1 Pro..M5 (SART3), and M5 Pro/Max..M6 (SART4).
 [AppleNvme_Sart2_Service]
 DisplayName = %AppleNvme.ServiceDesc%
 ServiceType = 1
-StartType = 3
+StartType = $SART2_START_TYPE$
 ErrorControl = 1
 LoadOrderGroup = "SCSI Miniport"
 ServiceBinary = %13%\AppleNvme.sys
 AddReg = AppleNvme_Sart2_Parameters
 
-; J414s/T6020 hardware is SART v3 (live ADT sart-version = 3; Asahi t602x sart
-; is apple,t6000-sart = v3), so ACPI\NTAS2003 is the node that hosts its
-; internal boot disk.
-;
-; This value is deliberately sealed by the package builder. External-boot
-; and read-only validation packages substitute 3 (DEMAND), retaining the
-; measured 2026-07-31 behavior above. The explicit internal-boot package
-; substitutes 0 (BOOT_START), because winload must preload this Storport
-; miniport before it can mount the NTFS system volume behind ANS. Never infer
-; this from the device ID alone: it is an OS boot-source ownership decision.
+; J414s/T6020 and M1 Pro..M5 hardware use SART v3 (ACPI\NTAS2003). Sealed by
+; the package builder: 3 (DEMAND) for external-boot/read-only packages or
+; non-SART3 internal-boot packages; 0 (BOOT_START) when explicitly selected for
+; internal boot. Never infer this from the device ID alone.
 [AppleNvme_Sart3_Service]
 DisplayName = %AppleNvme.ServiceDesc%
 ServiceType = 1
@@ -128,12 +116,13 @@ LoadOrderGroup = "SCSI Miniport"
 ServiceBinary = %13%\AppleNvme.sys
 AddReg = AppleNvme_Sart3_Parameters
 
-; T8152/M6 (J804) uses SART v4 + ASCWrap-v8 + nvme-secure-reg-layout under
-; ACPI\NTAS2004. Stamped with the same boot-source ownership switch as SART3.
+; T6050/T6051 (M5 Pro/Max) and T8152 (M6) use SART v4 under ACPI\NTAS2004.
+; Sealed independently via $SART4_START_TYPE$ so SART3 packages keep SART4 at
+; DEMAND (3) and SART4 internal-boot packages stamp ONLY SART4 to BOOT_START (0).
 [AppleNvme_Sart4_Service]
 DisplayName = %AppleNvme.ServiceDesc%
 ServiceType = 1
-StartType = $SART3_START_TYPE$
+StartType = $SART4_START_TYPE$
 ErrorControl = 1
 LoadOrderGroup = "SCSI Miniport"
 ServiceBinary = %13%\AppleNvme.sys

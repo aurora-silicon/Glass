@@ -451,6 +451,36 @@ static void test_plan(void)
                                         TEST_RESERVATION_SIZE) ==
               NTASI_DART_ACPI_ERR_RESERVATION_OVERLAPS_DART,
           "wildcard rejects carveout tail overlapping DART aperture");
+
+    /* Live-ADT base membership validation: accepts any SoC DART PA in ADT,
+     * rejects bogus aligned >=4GiB PAs and empty ADT sets. */
+    {
+        static const uint64_t t6031_darts[2] = {
+            UINT64_C(0x694000000),
+            UINT64_C(0x695000000),
+        };
+        plan.dart_base = UINT64_C(0x694000000);
+        plan.dart_length = TEST_DART_LENGTH;
+        plan.reservation_base = TEST_RESERVATION_BASE;
+        plan.reservation_size = TEST_RESERVATION_SIZE;
+        check(ntasi_dart_acpi_plan_validate_adt(&plan, t6031_darts, 2u,
+                                                TEST_DART_LENGTH,
+                                                TEST_RESERVATION_SIZE) ==
+                  NTASI_DART_ACPI_OK,
+              "ADT validator accepts non-J414s DART PA present in ADT");
+        plan.dart_base = UINT64_C(0x700000000);
+        check(ntasi_dart_acpi_plan_validate_adt(&plan, t6031_darts, 2u,
+                                                TEST_DART_LENGTH,
+                                                TEST_RESERVATION_SIZE) ==
+                  NTASI_DART_ACPI_ERR_DART_BASE_NOT_IN_ADT,
+              "ADT validator rejects bogus aligned PA absent from ADT");
+        plan.dart_base = UINT64_C(0x694000000);
+        check(ntasi_dart_acpi_plan_validate_adt(&plan, NULL, 0u,
+                                                TEST_DART_LENGTH,
+                                                TEST_RESERVATION_SIZE) ==
+                  NTASI_DART_ACPI_ERR_DART_BASE_NOT_IN_ADT,
+              "ADT validator fails closed on empty ADT inventory");
+    }
 }
 
 static void test_crs_cross_check(void)
@@ -500,6 +530,7 @@ static void test_status_text(void)
         NTASI_DART_ACPI_ERR_DART_BASE_ALIGN,
         NTASI_DART_ACPI_ERR_DART_BASE_TRUNCATED,
         NTASI_DART_ACPI_ERR_DART_BASE_OVERFLOW,
+        NTASI_DART_ACPI_ERR_DART_BASE_NOT_IN_ADT,
         NTASI_DART_ACPI_ERR_DART_LENGTH,
         NTASI_DART_ACPI_ERR_RESERVATION_ZERO,
         NTASI_DART_ACPI_ERR_RESERVATION_SIZE,

@@ -13,6 +13,7 @@
  */
 
 #include "agxw_contract.h"
+#include "agxw_diagnostics.h"
 
 /* Section 1 of agxw_agreement.h: the one package version, in every binary
  * that compiles this file (the kernel image, our D3D11 DLL, vulkan_asahi.dll).
@@ -1111,9 +1112,6 @@ int agxw_escape_validate(const struct agxw_escape_header *escape,
         break;
     case AGXW_ESC_G13_PRESENT_FB:
         required = (uint32_t)sizeof(struct agxw_g13_present_fb);
-        break;
-    case AGXW_ESC_G13_PERF:
-        required = (uint32_t)sizeof(struct agxw_g13_perf_info);
         break;
     case AGXW_ESC_VIDEO_COMPLETE:
         required = (uint32_t)sizeof(struct agxw_video_complete);

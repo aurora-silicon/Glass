@@ -322,6 +322,29 @@ static void b2_m3_update_flush_cases(void)
     t = b2_leaf_x(x, s);
     model_add_allocation(y);
     s[3] = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+#if defined(HARNESS_AGX3_NEW_VALID_ASID_FLUSH) && HARNESS_AGX3_NEW_VALID_ASID_FLUSH
+    {
+        unsigned af = model.g17_asid_flushes;
+        u_ptes_aperture(20100);
+        s[4] = vidmm_update(0, 0x0u, 4u, 4u, U_LEAF_VA + 16384u, y, &proc, vidmm_table_page, 0);
+        CHECK(all_success(s, 5) && t != NULL && leaf_names(twin_get(t, 1), (uintptr_t)y, 0) &&
+                  model.g17_asid_flushes > af && model.g17_last_flushed_asid == 5u && A.PagingChangeFlushes == 0,
+              "an UPDATE making an invalid entry valid on a published process flushes negative TLB entries for its "
+              "ASID without counting a walked-change replace flush (asid flushes %u -> %u ctx %u, change flushes %ld)",
+              af, model.g17_asid_flushes, model.g17_last_flushed_asid, (long)A.PagingChangeFlushes);
+        two_processes();
+        model.g17_published_explicit = TRUE;
+        model.g17_published_process = &procA;
+        f = model.g17_flush_notes;
+        af = model.g17_asid_flushes;
+        u_ptes_aperture(20100);
+        s[4] = vidmm_update(0, 0x0u, 8u, 4u, U_LEAF_VA + 32768u, y, &proc, vidmm_table_page, 0);
+        CHECK(s[4] == STATUS_SUCCESS && leaf_names(twin_get(t, 2), (uintptr_t)y, 0) &&
+                  model.g17_flush_notes == f && model.g17_asid_flushes == af && A.PagingChangeFlushes == 0,
+              "an UPDATE making an invalid entry valid on an unpublished process needs no immediate invalidate "
+              "(flushes %u -> %u, asid %u -> %u)", f, model.g17_flush_notes, af, model.g17_asid_flushes);
+    }
+#else
     f = model.g17_flush_notes;
     u_ptes_aperture(20100);
     s[4] = vidmm_update(0, 0x0u, 4u, 4u, U_LEAF_VA + 16384u, y, &proc, vidmm_table_page, 0);
@@ -329,6 +352,7 @@ static void b2_m3_update_flush_cases(void)
               model.g17_flush_notes == f && A.PagingChangeFlushes == 0,
           "an UPDATE that only makes an invalid entry valid needs no invalidate (flushes %u -> %u)", f,
           model.g17_flush_notes);
+#endif
 
     begin("A", "b2_m3_drop_flushes");
     t = b2_leaf_x(x, s);
@@ -494,10 +518,18 @@ static void b2_m3_case_a(void)
     b2_walked(FALSE, 0u);
     s[3] = vidmm_unmap(&dev, x, 20000, 4);
     marks = process_marks(&d);
+#if defined(HARNESS_AGX3_REVOKE_PTE_NOTE) && HARNESS_AGX3_REVOKE_PTE_NOTE
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && model_pte_changes_of(&proc) == 1u &&
+              marks == 0 && !proc.WalkedChangeMarked && A.PagingWalkedChanges == 1 && A.PagingWalkedChangeKind[0] == 1,
+          "Item 50+: the revoke of a walked process's leaf notes PTE change without poisoning and is counted as a "
+          "walked change (pte notes %u, marks %ld, revokes %ld)", model_pte_changes_of(&proc), (long)marks,
+          (long)A.PagingWalkedChangeKind[0]);
+#else
     CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && marks == 1 && d == AGXW_RULE_A_DETAIL_REVOKED &&
               !proc.WalkedChangeMarked && A.PagingWalkedChanges == 1 && A.PagingWalkedChangeKind[0] == 1,
           "the revoke of a walked process's leaf keeps its own Rule A mark and is counted as a walked change "
           "(marks %ld detail %lu, revokes %ld)", (long)marks, (unsigned long)d, (long)A.PagingWalkedChangeKind[0]);
+#endif
 
     begin("A", "b2_m3_drop_walked_counts");
     t = b2_leaf_x(x, s);

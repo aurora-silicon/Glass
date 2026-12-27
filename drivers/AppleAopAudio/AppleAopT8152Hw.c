@@ -24,7 +24,7 @@
 
 #include "AppleAopAudio.h"
 #include "AppleAopT8152.h"
-#include "../../common/adt/AppleAdtCore.h"
+#include "../../common/adt/AppleAdtWin.h"
 
 #define T8152_LOG(lvl, fmt, ...) \
     DbgPrintEx(DPFLTR_IHVAUDIO_ID, (lvl), "AppleAopT8152: " fmt "\n", ##__VA_ARGS__)
@@ -540,7 +540,7 @@ static NTSTATUS T8152MboxSend(PNTASI_T8152_MBOX M, UCHAR Ep, ULONGLONG Msg0)
 }
 
 /* ======================================================================== */
-/*  PASEMI I2C1 & I2C3 Transport (using ../AppleI2c/AppleI2cCore.c)         */
+/*  PASEMI I2C1 & I2C3 Transport (using ../../common/i2c/AppleI2cCore.c)   */
 /* ======================================================================== */
 
 static VOID T8152I2cClear(PVOID Base)
@@ -2540,35 +2540,15 @@ static int T8152AdtIdentityCallback(const char *const *path,
 
 static VOID T8152ReadAdtIdentity(PNTASI_AOP_T8152_STATE State)
 {
-    PHYSICAL_ADDRESS pa;
-    PVOID probeMap;
-    uint32_t chipId;
-    uint32_t fullSize;
-    PVOID fullMap;
+    APPLE_ADT_WIN_MAP full;
     NTASI_T8152_ADT_IDENTITY_CTX ictx;
-#if defined(_M_ARM64)
-    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
-    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-#else
-    uint64_t adtPa = APPLE_ADT_AURA_EL2_PA;
-#endif
 
-    pa.QuadPart = (LONGLONG)adtPa;
-    probeMap = MmMapIoSpaceEx(pa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
-    if (probeMap != NULL) {
-        chipId = AppleAdtDetectChipId((const uint8_t *)probeMap, APPLE_ADT_PROBE_BYTES);
-        MmUnmapIoSpace(probeMap, APPLE_ADT_PROBE_BYTES);
-        if (chipId != 0u) {
-            fullSize = AppleAdtMapBytesForChip(chipId);
-            fullMap = MmMapIoSpaceEx(pa, fullSize, PAGE_READONLY);
-            if (fullMap != NULL) {
-                RtlZeroMemory(&ictx, sizeof(ictx));
-                ictx.State = State;
-                (VOID)AppleAdtWalkProps((const uint8_t *)fullMap, fullSize,
-                                        T8152AdtIdentityCallback, &ictx);
-                MmUnmapIoSpace(fullMap, fullSize);
-            }
-        }
+    if (AppleAdtWinMapLive(&full)) {
+        RtlZeroMemory(&ictx, sizeof(ictx));
+        ictx.State = State;
+        (VOID)AppleAdtWalkProps(full.Bytes, full.Size,
+                                T8152AdtIdentityCallback, &ictx);
+        AppleAdtWinUnmap(&full);
     }
 
     if (!State->AdtBoardValid && State->Prof.Board == NtasiAopBoardJ813) {
@@ -4440,23 +4420,7 @@ VOID AppleAopT8152StreamStop(PNTASI_AOP_T8152_STATE State,
 /* The board is named by the first window: the AOP ASC (J804 0x310600000, J813 0x390600000). */
 static uint32_t T8152DetectAdtChipId(VOID)
 {
-#if defined(_M_ARM64)
-    PHYSICAL_ADDRESS pa;
-    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
-    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-    PVOID probeMap;
-    uint32_t chipId = 0u;
-
-    pa.QuadPart = (LONGLONG)adtPa;
-    probeMap = MmMapIoSpaceEx(pa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
-    if (probeMap != NULL) {
-        chipId = AppleAdtDetectChipId((const uint8_t *)probeMap, APPLE_ADT_PROBE_BYTES);
-        MmUnmapIoSpace(probeMap, APPLE_ADT_PROBE_BYTES);
-    }
-    return chipId;
-#else
-    return 0u;
-#endif
+    return AppleAdtWinDetectChipId();
 }
 
 static ULONG T8152CountMemoryWindows(WDFCMRESLIST ResourcesTranslated, ULONGLONG *FirstOut)

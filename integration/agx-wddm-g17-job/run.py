@@ -203,8 +203,8 @@ def main():
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     core = ROOT / "drivers/AppleAgxWddm/core"
-    uat = ROOT / "drivers/AppleAgxGpu/cores/agx-uat-core"
-    kmd = ROOT / "drivers/AppleAgxGpu/cores/kmd-uapi-core"
+    uat = ROOT / "drivers/AppleAgxWddm/core"
+    kmd = ROOT / "drivers/AppleAgxWddm/core"
     boot_model = ROOT / "integration/agx-wddm-g17-boot/replay.c"
     c_sources = [core / f"agxw_g17_{n}.c" for n in ("job", "boot", "graph", "render", "sksm", "bundle", "translate",
                                                           "compute")]
