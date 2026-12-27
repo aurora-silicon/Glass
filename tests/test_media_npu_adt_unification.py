@@ -9,7 +9,7 @@ Compiles and runs a native C11 host harness directly against:
   - drivers/AppleAve/AppleAveAdt.h
 
 Covers:
-  1. Real J516c ADT (DeviceTree.j516cap.adt, both raw and padded to 608 KiB
+  1. Real J516c ADT (DeviceTree.j516cap.adt, both raw and padded to 768 KiB
      APPLE_ADT_MAP_BYTES_LARGE) for /arm-io/ane0, /arm-io/avd0, /arm-io/ave0,
      /arm-io/ave1, /arm-io/dart-*, and /arm-io/pmgr.
   2. Synthetic ADTs for T6030, T6031/T6034, T8142, and T8152 (including shifted
@@ -38,7 +38,7 @@ DEFAULT_J516C_ADT = Path(
     "/Volumes/Untitled/aurora-silicon/j516c/reference/"
     "adt-26B123-20261117/share/DeviceTree.j516cap.adt"
 )
-APPLE_ADT_MAP_BYTES_LARGE = 0x98000  # 608 KiB
+APPLE_ADT_MAP_BYTES_LARGE = 0xC0000  # 768 KiB
 
 
 def _align4(n: int) -> int:
@@ -527,7 +527,7 @@ int main(int argc, char **argv)
         assert(padded != NULL && padded_len == APPLE_ADT_MAP_BYTES_LARGE);
         check_j516c_buffer(padded, padded_len);
         free(padded);
-        puts("J516c real ADT (raw + 608 KiB): PASS");
+        puts("J516c real ADT (raw + 768 KiB): PASS");
     }
 
     check_synthetic_shifted(argv[2], argv[3], argv[4], argv[5], argv[6]);

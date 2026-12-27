@@ -30,10 +30,10 @@ AppleAdtAuraEl2PaFromMmfr0(uint64_t mmfr0)
     return ((mmfr0 & 0xFu) <= 1u) ? APPLE_ADT_AURA_EL2_PA_36BIT
                                   : APPLE_ADT_AURA_EL2_PA_42BIT;
 }
-#define APPLE_ADT_MAP_BYTES_M1       0x60000u /* 384 KiB (M1 / T8103) */
-#define APPLE_ADT_MAP_BYTES_DEFAULT  0x7C000u /* 496 KiB (compact SoCs) */
-#define APPLE_ADT_MAP_BYTES_LARGE    0x98000u /* 608 KiB (Max/Pro SoCs) */
-#define APPLE_ADT_MAP_BYTES_T6050    0xB8000u /* 736 KiB (T6050 / M5 Pro ADT) */
+#define APPLE_ADT_MAP_BYTES_M1       0x60000u  /* 384 KiB (M1 / T8103) */
+#define APPLE_ADT_MAP_BYTES_DEFAULT  0x7C000u  /* 496 KiB (compact base SoCs) */
+#define APPLE_ADT_MAP_BYTES_LARGE    0xC0000u  /* 768 KiB (Pro/Max SoCs, M4/M5; J616c is 0xA0000) */
+#define APPLE_ADT_MAP_BYTES_T6050    0x140000u /* 1280 KiB (M5 Pro/Max/Ultra, M6, dual-die Ultras) */
 #define APPLE_ADT_MAX_DAPF_RANGES    16u
 #define APPLE_ADT_MAX_DEPTH          16u
 
@@ -210,6 +210,10 @@ AppleAdtMapBytesForChip(uint32_t chipId)
     switch (chipId) {
     case 0x8103u:
         return APPLE_ADT_MAP_BYTES_M1;
+    case 0x6000u:
+    case 0x6001u:
+    case 0x6020u:
+    case 0x6021u:
     case 0x6030u:
     case 0x6031u:
     case 0x6034u:
@@ -217,10 +221,13 @@ AppleAdtMapBytesForChip(uint32_t chipId)
     case 0x6041u:
     case 0x8132u:
     case 0x8142u:
-    case 0x8152u:
         return APPLE_ADT_MAP_BYTES_LARGE;
+    case 0x6002u:
+    case 0x6022u:
+    case 0x6032u:
     case 0x6050u:
     case 0x6051u:
+    case 0x8152u:
         return APPLE_ADT_MAP_BYTES_T6050;
     default:
         return APPLE_ADT_MAP_BYTES_DEFAULT;
@@ -307,7 +314,7 @@ AppleAdtWalkProps(const uint8_t *buf, uint32_t size, APPLE_ADT_PROP_CALLBACK cb,
         return 0;
 
     for (;;) {
-        if (depth >= APPLE_ADT_MAX_DEPTH || pos + 8u > size)
+        if (depth >= APPLE_ADT_MAX_DEPTH || pos > size || size - pos < 8u)
             return 0;
 
         uint32_t nProps = AppleAdtRd32(buf + pos);
@@ -323,12 +330,12 @@ AppleAdtWalkProps(const uint8_t *buf, uint32_t size, APPLE_ADT_PROP_CALLBACK cb,
         uint32_t cursor = propsStart;
 
         for (uint32_t i = 0u; i < nProps; ++i) {
-            if (cursor + 36u > size)
+            if (size - cursor < 36u)
                 return 0;
             const char *pName = (const char *)(buf + cursor);
             uint32_t pSize = AppleAdtRd32(buf + cursor + 32u) & 0x7fffffffu;
             uint32_t pAligned = (pSize + 3u) & ~3u;
-            if (pSize > size || cursor + 36u + pAligned > size)
+            if (pAligned > size - (cursor + 36u))
                 return 0;
             if (AppleAdtStrEq(pName, 32u, "name")) {
                 nodeName = (const char *)(buf + cursor + 36u);

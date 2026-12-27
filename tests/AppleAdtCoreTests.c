@@ -2,6 +2,7 @@
 /* Host row: cc -std=c11 -Wall -Wextra -Werror tests/AppleAdtCoreTests.c */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "../common/adt/AppleAdtCore.h"
 
@@ -440,6 +441,421 @@ static void verify_sdxc_dart_discovery(void)
     puts("ADT SDXC DART discovery: 5/5 cases passed");
 }
 
+struct big_tree {
+    uint8_t *bytes;
+    uint32_t length;
+    uint32_t capacity;
+};
+
+static void big_init(struct big_tree *t, uint32_t capacity)
+{
+    t->bytes = (uint8_t *)calloc(1u, capacity);
+    assert(t->bytes != NULL);
+    t->length = 0u;
+    t->capacity = capacity;
+}
+
+static void big_free(struct big_tree *t)
+{
+    free(t->bytes);
+    t->bytes = NULL;
+    t->length = 0u;
+    t->capacity = 0u;
+}
+
+static void big_u32(struct big_tree *t, uint32_t value)
+{
+    assert(t->capacity - t->length >= 4u);
+    for (unsigned int i = 0u; i < 4u; ++i)
+        t->bytes[t->length++] = (uint8_t)(value >> (i * 8u));
+}
+
+static void big_node(struct big_tree *t, uint32_t properties, uint32_t children)
+{
+    big_u32(t, properties);
+    big_u32(t, children);
+}
+
+static void big_prop(struct big_tree *t, const char *name, const void *data, uint32_t size)
+{
+    uint32_t aligned = (size + 3u) & ~3u;
+    assert(t->capacity - t->length >= 36u + aligned);
+    memset(t->bytes + t->length, 0, 32u);
+    memcpy(t->bytes + t->length, name, strlen(name));
+    t->length += 32u;
+    big_u32(t, size);
+    if (size > 0u) {
+        if (data != NULL)
+            memcpy(t->bytes + t->length, data, size);
+        else
+            memset(t->bytes + t->length, 0xA5, size);
+    }
+    t->length += aligned;
+}
+
+static void big_prop_u32(struct big_tree *t, const char *name, uint32_t value)
+{
+    uint8_t raw[4] = {
+        (uint8_t)value, (uint8_t)(value >> 8u),
+        (uint8_t)(value >> 16u), (uint8_t)(value >> 24u),
+    };
+    big_prop(t, name, raw, sizeof(raw));
+}
+
+static void big_chosen(struct big_tree *t, uint32_t chip_id)
+{
+    big_node(t, 2u, 0u);
+    big_prop(t, "name", "chosen", sizeof("chosen"));
+    big_prop_u32(t, "chip-id", chip_id);
+}
+
+static void big_pad_node(struct big_tree *t, const char *node_name, uint32_t target_end)
+{
+    /* Node header (8) + "name" prop (36 + aligned name) + "blob" prop (36 + payload). */
+    uint32_t name_len = (uint32_t)strlen(node_name) + 1u;
+    uint32_t overhead = 8u + 36u + ((name_len + 3u) & ~3u) + 36u;
+    assert(target_end >= t->length + overhead);
+    uint32_t payload = target_end - t->length - overhead;
+    assert((payload & 3u) == 0u);
+    big_node(t, 2u, 0u);
+    big_prop(t, "name", node_name, name_len);
+    big_prop(t, "blob", NULL, payload);
+    assert(t->length == target_end);
+}
+
+static void verify_large_adt_sdxc_dart(void)
+{
+    APPLE_ADT_SDXC_DART_INFO info;
+    uint8_t ranges[24];
+    uint8_t dart_reg[16];
+
+    /*
+     * Case 1 (Glass#302): J616c / T6041 live ADT is 0x9c4c0 bytes
+     * (devtree_size = 0xA0000). Place dart-apcie1 past 0x98000 and pad the
+     * serialized tree to exact 0x9c4c0 bytes.
+     */
+    {
+        uint32_t map_bytes = AppleAdtMapBytesForChip(0x6041u);
+        uint32_t cap = map_bytes > 0xA0000u ? map_bytes : 0xA0000u;
+        struct big_tree t;
+        big_init(&t, cap);
+
+        put_u64_le(ranges + 0, 0x0ULL);
+        put_u64_le(ranges + 8, 0x400000000ULL);
+        put_u64_le(ranges + 16, 0x200000000ULL);
+        put_u64_le(dart_reg + 0, 0x11000000ULL);
+        put_u64_le(dart_reg + 8, 0x4000ULL);
+
+        big_node(&t, 1u, 2u);
+        big_prop(&t, "name", "device-tree", sizeof("device-tree"));
+        big_chosen(&t, 0x6041u);
+
+        big_node(&t, 3u, 4u);
+        big_prop(&t, "name", "arm-io", sizeof("arm-io"));
+        big_prop(&t, "compatible", "arm-io,t6041", sizeof("arm-io,t6041"));
+        big_prop(&t, "ranges", ranges, sizeof(ranges));
+
+        big_node(&t, 1u, 1u);
+        big_prop(&t, "name", "apcie0", sizeof("apcie0"));
+        big_node(&t, 1u, 1u);
+        big_prop(&t, "name", "pci-bridge1", sizeof("pci-bridge1"));
+        big_node(&t, 2u, 0u);
+        big_prop(&t, "name", "pcie-sdreader", sizeof("pcie-sdreader"));
+        big_prop_u32(&t, "iommu-parent", 0x99u);
+
+        /* Push dart-apcie1 past the old 0x98000 boundary. */
+        big_pad_node(&t, "pad-before-dart", 0x98100u);
+
+        big_node(&t, 4u, 1u);
+        big_prop(&t, "name", "dart-apcie1", sizeof("dart-apcie1"));
+        big_prop(&t, "compatible", "dart,t8110", sizeof("dart,t8110"));
+        big_prop(&t, "reg", dart_reg, sizeof(dart_reg));
+        big_prop_u32(&t, "AAPL,phandle", 0x98u);
+        big_node(&t, 2u, 0u);
+        big_prop(&t, "name", "mapper-apcie1", sizeof("mapper-apcie1"));
+        big_prop_u32(&t, "AAPL,phandle", 0x99u);
+
+        /* Finish serialized tree at exact 0x9c4c0 bytes (J616c measurement). */
+        big_pad_node(&t, "pad-tail", 0x9c4c0u);
+
+        /* Negative control: truncated 0x98000 window and 4-byte-short 0x9c4bc fail closed. */
+        assert(AppleAdtQuerySdxcDart(t.bytes, 0x98000u, &info) == 0);
+        assert(info.Found == 0u && info.DartPa == 0ULL);
+        assert(AppleAdtQuerySdxcDart(t.bytes, 0x9c4bcu, &info) == 0);
+        assert(info.Found == 0u && info.DartPa == 0ULL);
+
+        /* Exact serialized size and devtree_size (0xA0000) succeed. */
+        assert(AppleAdtQuerySdxcDart(t.bytes, 0x9c4c0u, &info) == 1);
+        assert(info.Found == 1u && info.IsT8110 == 1u && info.DartPa == 0x411000000ULL && info.DartSize == 0x4000ULL);
+        assert(AppleAdtQuerySdxcDart(t.bytes, 0xA0000u, &info) == 1);
+        assert(info.Found == 1u && info.IsT8110 == 1u && info.DartPa == 0x411000000ULL && info.DartSize == 0x4000ULL);
+
+        /* Chip-selected window for T6041 (0x6041) MUST succeed. */
+        assert(map_bytes >= 0xA0000u);
+        assert(AppleAdtQuerySdxcDart(t.bytes, map_bytes, &info) == 1);
+        assert(info.Found == 1u && info.IsT8110 == 1u && info.DartPa == 0x411000000ULL && info.DartSize == 0x4000ULL);
+
+        big_free(&t);
+    }
+
+    /*
+     * Case 2 (Glass#302 real J616c node ordering): dart-apcie1 sits early
+     * (before 0x98000), while trailing sibling nodes extend to 0x9c4c0.
+     * AppleAdtWalkProps() fails at the end of a 0x98000 mapping even though
+     * dart-apcie1 was already visited; AppleAdtMapBytesForChip(0x6041) must cover it.
+     */
+    {
+        uint32_t map_bytes = AppleAdtMapBytesForChip(0x6041u);
+        uint32_t cap = map_bytes > 0xA0000u ? map_bytes : 0xA0000u;
+        struct big_tree t;
+        big_init(&t, cap);
+
+        put_u64_le(ranges + 0, 0x0ULL);
+        put_u64_le(ranges + 8, 0x400000000ULL);
+        put_u64_le(ranges + 16, 0x200000000ULL);
+        put_u64_le(dart_reg + 0, 0x11000000ULL);
+        put_u64_le(dart_reg + 8, 0x4000ULL);
+
+        big_node(&t, 1u, 2u);
+        big_prop(&t, "name", "device-tree", sizeof("device-tree"));
+        big_chosen(&t, 0x6041u);
+
+        big_node(&t, 3u, 3u);
+        big_prop(&t, "name", "arm-io", sizeof("arm-io"));
+        big_prop(&t, "compatible", "arm-io,t6041", sizeof("arm-io,t6041"));
+        big_prop(&t, "ranges", ranges, sizeof(ranges));
+
+        big_node(&t, 1u, 1u);
+        big_prop(&t, "name", "apcie0", sizeof("apcie0"));
+        big_node(&t, 1u, 1u);
+        big_prop(&t, "name", "pci-bridge1", sizeof("pci-bridge1"));
+        big_node(&t, 2u, 0u);
+        big_prop(&t, "name", "pcie-sdreader", sizeof("pcie-sdreader"));
+        big_prop_u32(&t, "iommu-parent", 0x99u);
+
+        big_node(&t, 4u, 1u);
+        big_prop(&t, "name", "dart-apcie1", sizeof("dart-apcie1"));
+        big_prop(&t, "compatible", "dart,t8110", sizeof("dart,t8110"));
+        big_prop(&t, "reg", dart_reg, sizeof(dart_reg));
+        big_prop_u32(&t, "AAPL,phandle", 0x98u);
+        big_node(&t, 2u, 0u);
+        big_prop(&t, "name", "mapper-apcie1", sizeof("mapper-apcie1"));
+        big_prop_u32(&t, "AAPL,phandle", 0x99u);
+
+        /* Trailing nodes extend tree to exact 0x9c4c0 bytes. */
+        big_pad_node(&t, "pad-tail-nodes", 0x9c4c0u);
+
+        assert(AppleAdtQuerySdxcDart(t.bytes, 0x98000u, &info) == 0);
+        assert(info.Found == 0u);
+        assert(AppleAdtQuerySdxcDart(t.bytes, map_bytes, &info) == 1);
+        assert(info.Found == 1u && info.IsT8110 == 1u && info.DartPa == 0x411000000ULL && info.DartSize == 0x4000ULL);
+
+        big_free(&t);
+    }
+
+    /*
+     * Case 3 (T6050 / K114s & J716c): live ADT reaches 0xBC000..0xC0000 bytes,
+     * exceeding the old 0xB8000 APPLE_ADT_MAP_BYTES_T6050 window.
+     */
+    {
+        uint32_t map_bytes = AppleAdtMapBytesForChip(0x6050u);
+        uint32_t cap = map_bytes > 0xC0000u ? map_bytes : 0xC0000u;
+        struct big_tree t;
+        big_init(&t, cap);
+
+        put_u64_le(ranges + 0, 0x0ULL);
+        put_u64_le(ranges + 8, 0x400000000ULL);
+        put_u64_le(ranges + 16, 0x200000000ULL);
+        put_u64_le(dart_reg + 0, 0x15000000ULL);
+        put_u64_le(dart_reg + 8, 0x4000ULL);
+
+        big_node(&t, 1u, 2u);
+        big_prop(&t, "name", "device-tree", sizeof("device-tree"));
+        big_chosen(&t, 0x6050u);
+
+        big_node(&t, 3u, 4u);
+        big_prop(&t, "name", "arm-io", sizeof("arm-io"));
+        big_prop(&t, "compatible", "arm-io,t6050", sizeof("arm-io,t6050"));
+        big_prop(&t, "ranges", ranges, sizeof(ranges));
+
+        big_node(&t, 1u, 1u);
+        big_prop(&t, "name", "apcie0", sizeof("apcie0"));
+        big_node(&t, 1u, 1u);
+        big_prop(&t, "name", "pci-bridge1", sizeof("pci-bridge1"));
+        big_node(&t, 2u, 0u);
+        big_prop(&t, "name", "pcie-sdreader", sizeof("pcie-sdreader"));
+        big_prop_u32(&t, "iommu-parent", 0x77u);
+
+        big_pad_node(&t, "pad-before-dart", 0xB8100u);
+
+        big_node(&t, 4u, 1u);
+        big_prop(&t, "name", "dart-apcie1", sizeof("dart-apcie1"));
+        big_prop(&t, "compatible", "dart,t8110", sizeof("dart,t8110"));
+        big_prop(&t, "reg", dart_reg, sizeof(dart_reg));
+        big_prop_u32(&t, "AAPL,phandle", 0x76u);
+        big_node(&t, 2u, 0u);
+        big_prop(&t, "name", "mapper-apcie1", sizeof("mapper-apcie1"));
+        big_prop_u32(&t, "AAPL,phandle", 0x77u);
+
+        big_pad_node(&t, "pad-tail", 0xBC000u);
+
+        assert(AppleAdtQuerySdxcDart(t.bytes, 0xB8000u, &info) == 0);
+        assert(map_bytes >= 0xC0000u);
+        assert(AppleAdtQuerySdxcDart(t.bytes, map_bytes, &info) == 1);
+        assert(info.Found == 1u && info.IsT8110 == 1u && info.DartPa == 0x415000000ULL);
+
+        big_free(&t);
+    }
+
+    /*
+     * Case 4 (T8152 / J873 & J804): live ADT is 0xB8000 (J873) to ~0xC0000
+     * (J804), exceeding the old 0x98000 window for 0x8152.
+     */
+    {
+        uint32_t map_bytes = AppleAdtMapBytesForChip(0x8152u);
+        uint32_t cap = map_bytes > 0xC0000u ? map_bytes : 0xC0000u;
+        struct big_tree t;
+        big_init(&t, cap);
+
+        put_u64_le(ranges + 0, 0x0ULL);
+        put_u64_le(ranges + 8, 0x300000000ULL);
+        put_u64_le(ranges + 16, 0x200000000ULL);
+        put_u64_le(dart_reg + 0, 0x90000000ULL);
+        put_u64_le(dart_reg + 8, 0x8000ULL);
+
+        big_node(&t, 1u, 2u);
+        big_prop(&t, "name", "device-tree", sizeof("device-tree"));
+        big_chosen(&t, 0x8152u);
+
+        big_node(&t, 3u, 4u);
+        big_prop(&t, "name", "arm-io", sizeof("arm-io"));
+        big_prop(&t, "compatible", "arm-io,t8152", sizeof("arm-io,t8152"));
+        big_prop(&t, "ranges", ranges, sizeof(ranges));
+
+        big_node(&t, 1u, 1u);
+        big_prop(&t, "name", "apcie0", sizeof("apcie0"));
+        big_node(&t, 1u, 1u);
+        big_prop(&t, "name", "pci-bridge2", sizeof("pci-bridge2"));
+        big_node(&t, 2u, 0u);
+        big_prop(&t, "name", "pcie-sdreader", sizeof("pcie-sdreader"));
+        big_prop_u32(&t, "iommu-parent", 0xa2u);
+
+        big_pad_node(&t, "pad-before-dart", 0x98100u);
+
+        big_node(&t, 4u, 1u);
+        big_prop(&t, "name", "dart-apcie2", sizeof("dart-apcie2"));
+        big_prop(&t, "compatible", "dart,t8152", sizeof("dart,t8152"));
+        big_prop(&t, "reg", dart_reg, sizeof(dart_reg));
+        big_prop_u32(&t, "AAPL,phandle", 0xa1u);
+        big_node(&t, 2u, 0u);
+        big_prop(&t, "name", "mapper-apcie2", sizeof("mapper-apcie2"));
+        big_prop_u32(&t, "AAPL,phandle", 0xa2u);
+
+        big_pad_node(&t, "pad-tail", 0xB8000u);
+
+        assert(AppleAdtQuerySdxcDart(t.bytes, 0x98000u, &info) == 0);
+        assert(map_bytes >= 0xC0000u);
+        assert(AppleAdtQuerySdxcDart(t.bytes, map_bytes, &info) == 1);
+        assert(info.Found == 1u && info.IsT8110 == 0u && info.DartPa == 0x390000000ULL);
+
+        big_free(&t);
+    }
+
+    puts("ADT large-tree SDXC DART discovery (T6041/T6050/T8152): 4/4 cases passed");
+}
+
+static int noop_cb(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx)
+{
+    (void)path;
+    (void)pathLen;
+    (void)depth;
+    (void)propName;
+    (void)propVal;
+    (void)propSize;
+    (void)propRawSize;
+    (void)userCtx;
+    return 1;
+}
+
+static void verify_walk_bounds_and_negative_controls(void)
+{
+    uint8_t small[256];
+    memset(small, 0, sizeof(small));
+
+    /* NULL / undersized / NULL callback rejected cleanly. */
+    assert(AppleAdtWalkProps(NULL, 64u, noop_cb, NULL) == 0);
+    assert(AppleAdtWalkProps(small, 0u, noop_cb, NULL) == 0);
+    assert(AppleAdtWalkProps(small, 7u, noop_cb, NULL) == 0);
+    assert(AppleAdtWalkProps(small, 64u, NULL, NULL) == 0);
+
+    /* Excessive nProps (> 512) and nChildren (> 512) rejected cleanly. */
+    {
+        struct tree t = {0};
+        node(&t, 513u, 0u);
+        assert(AppleAdtWalkProps(t.bytes, sizeof(t.bytes), noop_cb, NULL) == 0);
+
+        memset(&t, 0, sizeof(t));
+        node(&t, 1u, 513u);
+        prop(&t, "name", "device-tree", sizeof("device-tree"));
+        assert(AppleAdtWalkProps(t.bytes, sizeof(t.bytes), noop_cb, NULL) == 0);
+    }
+
+    /* Non-device-tree root node rejected. */
+    {
+        struct tree t = {0};
+        node(&t, 1u, 0u);
+        prop(&t, "name", "not-root", sizeof("not-root"));
+        assert(AppleAdtWalkProps(t.bytes, t.length, noop_cb, NULL) == 0);
+    }
+
+    /* Excessive nesting depth (>= APPLE_ADT_MAX_DEPTH) rejected cleanly. */
+    {
+        struct tree t = {0};
+        for (uint32_t d = 0u; d <= APPLE_ADT_MAX_DEPTH; ++d) {
+            node(&t, 1u, d < APPLE_ADT_MAX_DEPTH ? 1u : 0u);
+            prop(&t, "name", d == 0u ? "device-tree" : "n",
+                 d == 0u ? (uint32_t)sizeof("device-tree") : 2u);
+        }
+        assert(AppleAdtWalkProps(t.bytes, t.length, noop_cb, NULL) == 0);
+    }
+
+    /*
+     * Crafted property length 0x7fffffff / 0xffffffff (pAligned = 0x80000000)
+     * with both small and near-UINT32_MAX buffer size bounds must fail closed
+     * without 32-bit addition wraparound or OOB reads.
+     */
+    {
+        struct tree t = {0};
+        node(&t, 1u, 0u);
+        memcpy(t.bytes + t.length, "name", 4u);
+        t.length += 32u;
+        u32(&t, 0x7fffffffu);
+        assert(AppleAdtWalkProps(t.bytes, t.length, noop_cb, NULL) == 0);
+        assert(AppleAdtWalkProps(t.bytes, 0x80000010u, noop_cb, NULL) == 0);
+
+        /* High bit 31 set (0xffffffff -> masked to 0x7fffffff, pAligned = 0x80000000). */
+        t.length -= 4u;
+        u32(&t, 0xffffffffu);
+        assert(AppleAdtWalkProps(t.bytes, t.length, noop_cb, NULL) == 0);
+        assert(AppleAdtWalkProps(t.bytes, 0x80000010u, noop_cb, NULL) == 0);
+    }
+
+    /* Unknown chips fall back to APPLE_ADT_MAP_BYTES_DEFAULT. */
+    assert(AppleAdtMapBytesForChip(0u) == APPLE_ADT_MAP_BYTES_DEFAULT);
+    assert(AppleAdtMapBytesForChip(0x1234u) == APPLE_ADT_MAP_BYTES_DEFAULT);
+    assert(AppleAdtMapBytesForChip(0xFFFFu) == APPLE_ADT_MAP_BYTES_DEFAULT);
+
+    puts("ADT walker bounds & negative controls: PASS");
+}
+
 int main(void)
 {
     static const char list[] = "other\0arm-io,t8112";
@@ -464,19 +880,49 @@ int main(void)
     assert(detect("other", "compatible", list, sizeof(list), 0, 0, 0) == 0);
     puts("ADT chip detection: 13/13 cases passed");
 
-    /* The whole tree has to fit in the window a driver maps, or the walk fails at its end. J815: 0x7c290. */
+    /* The whole tree has to fit in the window a driver maps, or the walk fails at its end. */
     assert(AppleAdtMapBytesForChip(0x8142u) >= 0x7c290u);
+    assert(AppleAdtMapBytesForChip(0x6041u) >= 0xA0000u); /* J616c live ADT: 0x9c4c0, devtree_size 0xA0000 */
+    assert(AppleAdtMapBytesForChip(0x6050u) >= 0xC0000u); /* K114s 0xBC000 / J716c 0xC0000 */
+    assert(AppleAdtMapBytesForChip(0x8152u) >= 0xC0000u); /* J873 0xB8000 / J804 ~0xC0000 */
     verify_magsafe_hpm5_discovery();
     verify_t8152_ane_mmio_discovery();
     verify_sdxc_dart_discovery();
+    verify_large_adt_sdxc_dart();
+    verify_walk_bounds_and_negative_controls();
+
+    static const uint32_t kAllKnownChips[] = {
+        0x8103u, 0x8112u, 0x8122u, 0x8132u, 0x8140u, 0x8142u, 0x8152u,
+        0x6000u, 0x6001u, 0x6002u, 0x6020u, 0x6021u, 0x6022u,
+        0x6030u, 0x6031u, 0x6032u, 0x6034u, 0x6040u, 0x6041u,
+        0x6050u, 0x6051u,
+    };
+    for (size_t i = 0u; i < sizeof(kAllKnownChips) / sizeof(kAllKnownChips[0]); ++i) {
+        uint32_t sz = AppleAdtMapBytesForChip(kAllKnownChips[i]);
+        assert(sz >= APPLE_ADT_PROBE_BYTES);
+        assert((sz & 0x3FFFu) == 0u); /* 16 KiB aligned */
+    }
     assert(AppleAdtMapBytesForChip(0x8103u) == APPLE_ADT_MAP_BYTES_M1);
+    assert(AppleAdtMapBytesForChip(0x8112u) == APPLE_ADT_MAP_BYTES_DEFAULT);
+    assert(AppleAdtMapBytesForChip(0x8122u) == APPLE_ADT_MAP_BYTES_DEFAULT);
+    assert(AppleAdtMapBytesForChip(0x8140u) == APPLE_ADT_MAP_BYTES_DEFAULT);
+    assert(AppleAdtMapBytesForChip(0x6000u) == APPLE_ADT_MAP_BYTES_LARGE);
+    assert(AppleAdtMapBytesForChip(0x6001u) == APPLE_ADT_MAP_BYTES_LARGE);
+    assert(AppleAdtMapBytesForChip(0x6020u) == APPLE_ADT_MAP_BYTES_LARGE);
+    assert(AppleAdtMapBytesForChip(0x6021u) == APPLE_ADT_MAP_BYTES_LARGE);
+    assert(AppleAdtMapBytesForChip(0x6030u) == APPLE_ADT_MAP_BYTES_LARGE);
+    assert(AppleAdtMapBytesForChip(0x6031u) == APPLE_ADT_MAP_BYTES_LARGE);
+    assert(AppleAdtMapBytesForChip(0x6034u) == APPLE_ADT_MAP_BYTES_LARGE);
     assert(AppleAdtMapBytesForChip(0x8132u) == APPLE_ADT_MAP_BYTES_LARGE);
     assert(AppleAdtMapBytesForChip(0x6040u) == APPLE_ADT_MAP_BYTES_LARGE);
     assert(AppleAdtMapBytesForChip(0x6041u) == APPLE_ADT_MAP_BYTES_LARGE);
     assert(AppleAdtMapBytesForChip(0x8142u) == APPLE_ADT_MAP_BYTES_LARGE);
     assert(AppleAdtMapBytesForChip(0x8142u) > 0x7C290u);
-    assert(AppleAdtMapBytesForChip(0x8152u) == APPLE_ADT_MAP_BYTES_LARGE);
+    assert(AppleAdtMapBytesForChip(0x6002u) == APPLE_ADT_MAP_BYTES_T6050);
+    assert(AppleAdtMapBytesForChip(0x6022u) == APPLE_ADT_MAP_BYTES_T6050);
+    assert(AppleAdtMapBytesForChip(0x6032u) == APPLE_ADT_MAP_BYTES_T6050);
+    assert(AppleAdtMapBytesForChip(0x8152u) == APPLE_ADT_MAP_BYTES_T6050);
     assert(AppleAdtMapBytesForChip(0x6050u) == APPLE_ADT_MAP_BYTES_T6050);
     assert(AppleAdtMapBytesForChip(0x6051u) == APPLE_ADT_MAP_BYTES_T6050);
-    puts("ADT map size selection: 9/9 cases passed");
+    puts("ADT map size selection: all 21 SoCs + unknown fallback passed");
 }
