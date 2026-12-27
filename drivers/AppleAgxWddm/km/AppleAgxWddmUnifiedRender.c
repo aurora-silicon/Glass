@@ -7714,7 +7714,7 @@ typedef enum _AGXW_G17R_HELPER_HOLD {
  * queue's head. */
 static AGXW_G17R_HELPER_HOLD AgxwG17rHelperHoldLocked(AGXW_G17R_STATE *St)
 {
-    const AGXW_G17R_PENDING_SUBMIT *p = &St->PendingQueue[St->PendingHead];
+    AGXW_G17R_PENDING_SUBMIT *p = &St->PendingQueue[St->PendingHead];
     AGXW_G17R_VM *vm =
         (p->Slot != 0u && p->Slot < AGXW_VM_CONTEXT_COUNT) ? &St->Vm[p->Slot] : NULL;
     const ULONGLONG now = KeQueryInterruptTime();
@@ -7750,13 +7750,23 @@ static AGXW_G17R_HELPER_HOLD AgxwG17rHelperHoldLocked(AGXW_G17R_STATE *St)
         return AGXW_G17R_HELPER_WAIT;
     AgxwG17rHelperHoldEndLocked(St);
     (VOID)InterlockedIncrement(&St->HelperHoldExpired);
-    /* Once part of a submit ran, its write set cannot be given back
-     * (AgxwG17rContainWritesLocked): refusing the rest would lose the GPU, so
-     * the rest runs after all (H7). */
-    if (AgxwG17rFenceRanLocked(vm, p->Fence) ||
-        (p->PrimaryWrites != NULL && AgxwPrimaryWritesPublished(p->PrimaryWrites)))
-        return AGXW_G17R_HELPER_RUN;
-    return AGXW_G17R_HELPER_REFUSE;
+    /* Part of the submit ran: refusing the rest has to finish its write set
+     * (AgxwG17rContainWritesLocked) and loses the GPU when it cannot. Refuse
+     * only where it can, else the rest runs after all (H7), as it does on the
+     * chips whose drain drops the queue of a broken VM, the set with it. */
+    if (AgxwG17rFenceRanLocked(vm, p->Fence))
+    {
+        AGXW_PRIMARY_WRITE_SET **set =
+            AgxwG17rWritesOfFenceLocked(St, vm, p->Slot, p->Fence, &p->PrimaryWrites);
+
+        return !AgxwG17rIsV27Recoverable(St->Boot) &&
+                       agxw_g17_job_retirement_proven(St->SharedJob) &&
+                       (*set == NULL || AgxwPrimaryWritesPublished(*set) ||
+                        NT_SUCCESS(AgxwPrimaryWritesValidateLocked(St->Adapter, *set, TRUE)))
+                   ? AGXW_G17R_HELPER_REFUSE : AGXW_G17R_HELPER_RUN;
+    }
+    return p->PrimaryWrites != NULL && AgxwPrimaryWritesPublished(p->PrimaryWrites)
+               ? AGXW_G17R_HELPER_RUN : AGXW_G17R_HELPER_REFUSE;
 }
 
 /*

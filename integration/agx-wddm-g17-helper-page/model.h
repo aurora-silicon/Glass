@@ -89,7 +89,7 @@ struct ntasi_kmd_uapi_cmd_header { uint32_t cmd_type, size, vdm_barrier, cdm_bar
 struct agxw_g17_job { uint32_t faulted, inflight_phase, defer_doorbell, doorbell_pending, outer_head, first_ran; };
 typedef struct _AGXW_PROCESS { ULONG Magic; HANDLE OwnerProcessId; struct _AGXW_PROCESS *Next; uint64_t RootPhysicalAddress; }
     AGXW_PROCESS, *PAGXW_PROCESS;
-struct model_boot { struct { uint32_t is_g14_v27_2, is_g16x, is_g18g; } config; int running, faulted; };
+struct model_boot { struct { uint32_t is_g14_v27_2, is_g16x, is_g18g; } config; int running, faulted, v27; };
 
 /* The driver's own definitions, cut from the source by run.py. */
 #include "gen-types.h"

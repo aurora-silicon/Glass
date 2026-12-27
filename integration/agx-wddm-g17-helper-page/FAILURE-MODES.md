@@ -33,9 +33,12 @@ command and breaks only that program's device, with the containment that already
   same condition as the hold.
 - **H6. The hold ends at once after a sleep.** The time asleep is not time the page had to come back.
   One look adds at most 10 ms to the clock.
-- **H7. The end of the hold takes the GPU off.** The containment refuses to drop a command whose
-  frame already ran in part (its primary write set would be lost) and then loses the adapter. Such a
-  command is published as before this change, never dropped into that path.
+- **H7. The end of the hold takes the GPU off.** When part of a frame already ran, refusing the rest
+  has to finish the pages the frame draws into, and a refusal that cannot do that loses the adapter.
+  So the rest is refused only when it can: everything of the frame that ran has provably retired and
+  its pages still check out. Then only that program's device breaks, as for any other command.
+  Otherwise the rest runs without the page, as before the hold existed. It also runs on the chips
+  whose drain drops a broken program's queue, because the frame's pages would be dropped with it.
 - **H8. Order.** Fences are reported in order, so no later command passes a held one. Every other
   program waits with it, which is why the bound is short.
 - **H9. A stale hold.** The queue is dropped (loss, recovery, a device going away) while its head is

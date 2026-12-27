@@ -74,7 +74,10 @@ PLANTED = [
      'st->HelperHoldMs != 0u;'),
     ('H6', 'step < AGXW_G17R_HELPER_HOLD_STEP_100NS\n                                  ? step : '
            'AGXW_G17R_HELPER_HOLD_STEP_100NS', 'step'),
-    ('H7', 'if (AgxwG17rFenceRanLocked(vm, p->Fence) ||\n        (p->PrimaryWrites', 'if (FALSE &&\n        (p->PrimaryWrites'),
+    ('H7 runs', 'return !AgxwG17rIsV27Recoverable(St->Boot) &&', 'return FALSE &&'),
+    ('H7 chip', 'return !AgxwG17rIsV27Recoverable(St->Boot) &&', 'return'),
+    ('H7 proven', 'agxw_g17_job_retirement_proven(St->SharedJob) &&\n', ''),
+    ('H7 target', 'NT_SUCCESS(AgxwPrimaryWritesValidateLocked(St->Adapter, *set, TRUE)))\n                   ?', 'TRUE)\n                   ?'),
     ('H9', 'AgxwG17rHelperHoldEndLocked(St);\n    (VOID)InterlockedExchange(&St->FastPollNeeded, 0);',
      '(VOID)InterlockedExchange(&St->FastPollNeeded, 0);'),
     ('H10', '    Vm->JobBroken = TRUE;\n    if (Vm->ContainedNoted)', '    if (Vm->ContainedNoted)'),
