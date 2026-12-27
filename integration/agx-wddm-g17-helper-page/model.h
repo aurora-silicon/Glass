@@ -50,6 +50,14 @@ typedef union { LONGLONG QuadPart; } LARGE_INTEGER, PHYSICAL_ADDRESS;
 #define InterlockedOr(p, v) (*(p) |= (v))
 #define KeMemoryBarrier() ((void)0)
 #define KeSetEvent(e, i, w) (++*(e))
+#define KeClearEvent(e) (*(e) = 0)
+#define KeEnterCriticalRegion() ((void)0)
+#define KeLeaveCriticalRegion() ((void)0)
+#define ExAcquirePushLockExclusive(l) ((void)(l))
+#define ExReleasePushLockExclusive(l) ((void)(l))
+#define PASSIVE_LEVEL 0
+#define KeGetCurrentIrql() PASSIVE_LEVEL
+#define Executive 0
 #define RtlZeroMemory(p, n) memset((void *)(p), 0, (n))
 #define AGXW_UNUSED(x) ((void)(x))
 static inline LONG model_exchange(volatile LONG *p, LONG v) { LONG o = *p; *p = v; return o; }
@@ -74,11 +82,11 @@ static inline LONG model_exchange(volatile LONG *p, LONG v) { LONG o = *p; *p = 
 #define AGXW_G17R_HALT_DROP 1u
 #define IO_NO_INCREMENT 0
 
-typedef struct { BOOLEAN published; } AGXW_PRIMARY_WRITE_SET;
+typedef struct { BOOLEAN published, moved; } AGXW_PRIMARY_WRITE_SET;
 struct agxw_g17_compute_resource_plan { int unused; };
 struct agxw_g17_render_resource_plan { int unused; };
 struct ntasi_kmd_uapi_cmd_header { uint32_t cmd_type, size, vdm_barrier, cdm_barrier; };
-struct agxw_g17_job { uint32_t faulted, inflight_phase, defer_doorbell, doorbell_pending, outer_head; };
+struct agxw_g17_job { uint32_t faulted, inflight_phase, defer_doorbell, doorbell_pending, outer_head, first_ran; };
 typedef struct _AGXW_PROCESS { ULONG Magic; HANDLE OwnerProcessId; struct _AGXW_PROCESS *Next; uint64_t RootPhysicalAddress; }
     AGXW_PROCESS, *PAGXW_PROCESS;
 struct model_boot { struct { uint32_t is_g14_v27_2, is_g16x, is_g18g; } config; int running, faulted; };
@@ -129,6 +137,7 @@ typedef struct {
 } AGXW_G17R_STATE;
 struct _AGXW_ADAPTER {
     AGXW_G17R_STATE *Render;
+    int DeviceLock;
     volatile LONG G17GpuOff, PagingWalkedWaits, PagingWalkedWaitOffs, PagingEvidencePending;
     PAGXW_PROCESS ProcessList;
 };
