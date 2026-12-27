@@ -55,8 +55,9 @@ static const char PortName[] = "AppleCentauriWifiPortV1";
 static const char ConnectName[] = "AppleCentauriWifiConnectV2";
 static ULONG Tid = 0x1000;
 
+static BOOLEAN WithInterrupts;
 static void Scenario(const char *Name) {
-    ReplayPrint("SCENARIO ");
+    ReplayPrint(WithInterrupts ? "SCENARIO interrupts: " : "SCENARIO ");
     ReplayPrint(Name);
     ReplayPrint("\n");
 }
@@ -2154,6 +2155,7 @@ static void ScenarioRecordShapes(void) {
     Teardown();
 }
 
+#include "native-interrupts.inc"
 #include "native-keyed.inc"
 #include "native-power-save.inc"
 #include "native-interface.inc"
@@ -2217,10 +2219,31 @@ static void PortScenarios(void) {
 }
 static void RunPart(ULONG Part) {
     switch (Part) {
-    case 1: ConnectScenarios(); break;
-    case 2: PortScenarios(); break;
-    case 3: PowerSaveScenarios(); ProfileScenarios(); break;
-    default: InterfaceScenarios(); SecondScenarios(); break;
+    case 1:
+        ConnectScenarios();
+        WithInterrupts = TRUE; OsSetInterrupts(TRUE);
+        ConnectScenarios();
+        WithInterrupts = FALSE; OsSetInterrupts(FALSE);
+        break;
+    case 2:
+        PortScenarios();
+        WithInterrupts = TRUE; OsSetInterrupts(TRUE);
+        PortScenarios();
+        WithInterrupts = FALSE; OsSetInterrupts(FALSE);
+        break;
+    case 3:
+        PowerSaveScenarios(); ProfileScenarios();
+        ScenarioNoInterrupt();
+        WithInterrupts = TRUE; OsSetInterrupts(TRUE);
+        PowerSaveScenarios(); InterruptScenarios();
+        WithInterrupts = FALSE; OsSetInterrupts(FALSE);
+        break;
+    default:
+        InterfaceScenarios(); SecondScenarios();
+        WithInterrupts = TRUE; OsSetInterrupts(TRUE);
+        InterfaceScenarios(); SecondScenarios();
+        WithInterrupts = FALSE; OsSetInterrupts(FALSE);
+        break;
     }
 }
 extern "C" void CenNativeReplayMain(void) {

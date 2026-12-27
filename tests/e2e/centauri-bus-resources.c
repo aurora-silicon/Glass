@@ -19,6 +19,7 @@ typedef struct {
     uint16_t Flags;
     union {
         struct { PHYSICAL_ADDRESS Start; ULONG Length; } Memory;
+        struct { ULONG Level, Vector; uint64_t Affinity; } Interrupt;
         uint32_t DevicePrivate[4];
     } u;
 } CM_PARTIAL_RESOURCE_DESCRIPTOR, *PCM_PARTIAL_RESOURCE_DESCRIPTOR;
@@ -32,6 +33,8 @@ typedef struct {
     void *RecoverContext;
     void (*Standby)(void *, ULONG, int (*)(void *, int), void *);
     void *StandbyContext;
+    int (*Interrupt)(void *, ULONG, void (*)(void *), void *);
+    void *InterruptContext;
 } STUB_PROVIDER;
 typedef struct {
     int ResourcesHeld;
@@ -59,12 +62,20 @@ typedef int BOOLEAN;
 #define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xc000009a)
 #define STATUS_DEVICE_HARDWARE_ERROR ((NTSTATUS)0xc0000483)
 #define STATUS_DEVICE_NOT_READY ((NTSTATUS)0xc00000a3)
+#define CmResourceTypeInterrupt 2
 #define CmResourceTypeMemory 3
 #define CmResourceTypeDevicePrivate 129
 #define CmResourceShareDeviceExclusive 1
+#define CmResourceShareShared 3
+#define CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE 0
+#define CM_RESOURCE_INTERRUPT_LATCHED 1
+#define CM_RESOURCE_INTERRUPT_MESSAGE 2
+#define CM_RESOURCE_INTERRUPT_WAKE_HINT 0x20
 #define CM_RESOURCE_MEMORY_READ_WRITE 0
 #define PAGE_READWRITE 4
 #define PAGE_NOCACHE 0x200
+/* drivers/AppleCentauriCommon/Centauri.h */
+#define CEN_ALPHA 1
 
 static unsigned firmware, maps, references, unmaps, count_reads, descriptor_reads;
 static ULONG fake_adt_chip_id;
@@ -144,6 +155,18 @@ static NTSTATUS CenPlatformProviderInitialize(STUB_PROVIDER *p, WDFDEVICE d, voi
 }
 static NTSTATUS CenPlatformProviderBoot(STUB_PROVIDER *p, void *f, ULONG n) { (void)p; (void)f; (void)n; abort(); }
 static NTSTATUS MakeChildren(BUS_CONTEXT *b) { (void)b; abort(); }
+static void BusStandbyRegister(void *c, ULONG f, int (*q)(void *, int), void *x) {
+    (void)c; (void)f; (void)q; (void)x; abort();
+}
+static void BusStandbyOpen(BUS_CONTEXT *b) { (void)b; abort(); }
+/* The object is made after the firmware is loaded, never at admission. */
+static NTSTATUS BusInterruptCreate(BUS_CONTEXT *b, PCM_PARTIAL_RESOURCE_DESCRIPTOR r,
+                                   PCM_PARTIAL_RESOURCE_DESCRIPTOR t) {
+    (void)b; (void)r; (void)t; abort();
+}
+static int BusInterruptRegister(void *c, ULONG f, void (*n)(void *), void *x) {
+    (void)c; (void)f; (void)n; (void)x; abort();
+}
 
 #include "bus-prepare-production.inc"
 
@@ -177,6 +200,19 @@ static void insert_private(RESOURCE_LIST *r, unsigned index, unsigned seed) {
     assert(r->count < 25 && index <= r->count);
     memmove(&r->d[index + 1], &r->d[index], (r->count - index) * sizeof(r->d[0]));
     private_descriptor(&r->d[index], seed); ++r->count;
+}
+/* The one line Mu may describe: edge, exclusive. Raw and translated name
+ * different vectors, which must not matter. */
+static void insert_interrupt(unsigned index) {
+    CM_PARTIAL_RESOURCE_DESCRIPTOR d;
+    assert(raw.count < 25 && index <= raw.count);
+    memset(&d, 0, sizeof(d));
+    d.Type = CmResourceTypeInterrupt; d.ShareDisposition = CmResourceShareDeviceExclusive;
+    d.Flags = CM_RESOURCE_INTERRUPT_LATCHED; d.u.Interrupt.Level = d.u.Interrupt.Vector = 950;
+    memmove(&raw.d[index + 1], &raw.d[index], (raw.count - index) * sizeof(raw.d[0]));
+    memmove(&translated.d[index + 1], &translated.d[index], (translated.count - index) * sizeof(raw.d[0]));
+    raw.d[index] = d; d.u.Interrupt.Level = 8; d.u.Interrupt.Vector = 0x81; d.u.Interrupt.Affinity = 0x3ff;
+    translated.d[index] = d; ++raw.count; ++translated.count;
 }
 static void run(const char *name, NTSTATUS expected, unsigned expected_firmware) {
     scenario = name; firmware = maps = references = unmaps = count_reads = descriptor_reads = 0;
@@ -273,6 +309,33 @@ int main(void) {
             fresh(); raw.d[range].Flags = translated.d[range].Flags = (uint16_t)(1u << bit);
             snprintf(name, sizeof(name), "range-%u-reject-protection-bit-%u", range, bit); reject(name);
         }
+    }
+    /* The optional Wi-Fi interrupt (BUS.md I1, I2). */
+    for (unsigned i = 0; i <= 6; ++i) {
+        fresh(); insert_interrupt(i);
+        snprintf(name, sizeof(name), "interrupt-at-%u", i); admit(name);
+    }
+    fresh(); insert_interrupt(6);
+    raw.d[6].Flags = translated.d[6].Flags = CM_RESOURCE_INTERRUPT_LATCHED | CM_RESOURCE_INTERRUPT_WAKE_HINT;
+    admit("interrupt-with-wake-hint");
+    fresh(); insert_interrupt(2); insert_private(&raw, 3, 0xa5); insert_private(&translated, 3, 0x5a);
+    admit("interrupt-with-private-metadata");
+    fresh(); insert_interrupt(6); insert_interrupt(7); reject("two-interrupts");
+    fresh(); insert_interrupt(6); raw.count = translated.count = 6;
+    raw.d[5] = raw.d[6]; translated.d[5] = translated.d[6]; reject("interrupt-instead-of-a-range");
+    for (unsigned mutation = 0; mutation < 8; ++mutation) {
+        fresh(); insert_interrupt(3);
+        switch (mutation) {
+        case 0: raw.d[3].Flags = translated.d[3].Flags = CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE; break;
+        case 1: raw.d[3].Flags = CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE; break;
+        case 2: translated.d[3].Flags = CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE; break;
+        case 3: raw.d[3].Flags = translated.d[3].Flags = CM_RESOURCE_INTERRUPT_LATCHED | CM_RESOURCE_INTERRUPT_MESSAGE; break;
+        case 4: raw.d[3].ShareDisposition = translated.d[3].ShareDisposition = CmResourceShareShared; break;
+        case 5: raw.d[3].ShareDisposition = CmResourceShareShared; break;
+        case 6: translated.d[3].ShareDisposition = CmResourceShareShared; break;
+        case 7: translated.d[3].Type = CmResourceTypeDevicePrivate; break;
+        }
+        snprintf(name, sizeof(name), "interrupt-reject-mutation-%u", mutation); reject(name);
     }
     /* Multi-SoC profiles (J804/T8152, T6050, T6051) + WindowBases[] + ADT-gated fallback. */
     {

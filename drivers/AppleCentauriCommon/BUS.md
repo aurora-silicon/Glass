@@ -132,6 +132,57 @@ firmware keeps failing does not reload the chip for ever.
 
 `tests/e2e/centauri-bus-recovery.py` runs the function that decides.
 
+## Wi-Fi interrupts (failure model written before the change)
+
+The N1 raises MSIs, but without an interrupt resource there is nobody to take
+them: the function's MSI address is a page of ordinary memory and the Wi-Fi
+driver finds its work by looking at the rings from timers, about 2,000 times a
+second, idle or not. With an interrupt in the bus device's resources the port
+turns every vector of the Wi-Fi function into that one interrupt line, the bus
+passes it on, and the timers only stay as a slow safety net.
+
+- I1. Firmware that describes no interrupt (every Mu so far). The device must
+  start and behave exactly as before: MSIs go to the memory page, the radio
+  polls.
+- I2. More than one interrupt, a level-triggered, shared or message-signalled
+  one. The port gives an edge and nothing in this driver can lower a level
+  line. Refuse the resources before any hardware access.
+- I3. The port does not take the routing (a register reads back differently).
+  Wi-Fi without interrupts is better than no Wi-Fi: record it, put the MSI
+  address back to the memory page and tell the radio there is no interrupt.
+- I4. Every port cycle clears the routing registers, and the firmware boot
+  cycles the port. The routing belongs to the function's prepare step, which
+  runs after the cycle, each time.
+- I5. The other function's vectors. Bluetooth keeps its memory page, so it
+  never raises the line. Routing by function, not by port.
+- I6. The interrupt arrives while the radio driver is going away: its callback
+  must not run after unregistering returns, and must not run before it has
+  registered. One spin lock around pointer and call.
+- I7. The line fires before the radio has started its rings, or after it was
+  quieted for standby. The callback must not touch the device then.
+- I8. Old bus with a new radio driver, or the other way round. A field
+  appended to the platform interface covers only the first: WDF refuses a
+  requester with a smaller buffer than the registered interface, so an older
+  Bluetooth or Wi-Fi driver would not start at all. The interrupt has an
+  interface of its own that nobody has to ask for, and the platform interface
+  stays as it is (`C_ASSERT` in `Centauri.h`).
+- I9. An interrupt is lost, or the line never works (a hypervisor that does
+  not pass it on). The safety poll must still find the work, and a radio that
+  keeps finding work without interrupts must go back to polling at the old
+  rate by itself.
+- I10. Work that arrives between "ring looked empty" and "interrupt wanted
+  again", or a request to poll that arrives while the poll is running, must
+  not wait for the next safety poll.
+- I11. An interrupt per packet under load. The callback compares ring indices
+  and wakes a queue only if NetAdapterCx asked for that; the long poll is
+  started only for what the packet queues cannot take themselves.
+- I12. A packet queue that stopped because a ring was full while completions
+  were already in: their interrupt found nobody waiting. Arming the queue has
+  to look again, and must not turn into a loop while the ring is still full or
+  Windows has no buffers to give.
+- I13. The bus is stopped and started on the same device object: the interrupt
+  object belongs to one start and must not be used after its release.
+
 ## Implementation and evidence
 
 `AppleCentauriBus.sys` supplies the concrete KMDF bus and host operations.
@@ -195,7 +246,10 @@ release verifies that a subsequent global drain reasserts reset without
 reading a down endpoint. The shipped `dfeede0` core must fail the observed
 J813 `0x804` case in the same model. `tests/e2e/centauri-port-trace.py`
 compares the cycle's PORT/PHY/GPIO writes with the pinned Linux
-`centauri_port.c`.
+`centauri_port.c`. The `irq` cases cover I1 and I3-I5: which writes the port
+sees, a port that does not take one of them, and routing again after a cycle.
+`tests/e2e/centauri-bus-resources.py` covers I2, and section L of
+`tests/e2e/centauri-native/FAILURE-MODES.md` the radio's side (I6-I12).
 Negative cases include an invalid 64-bit BAR mask and ignored bridge, BAR or
 MSI programming. The Control/DART model separately covers 26 scenarios.
 `tests/e2e/centauri-build.py` performs real-WDK compilation, link, receipt

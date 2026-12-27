@@ -22,7 +22,8 @@ STEPS = {1: "root identity", 2: "GPIO pad", 3: "root link capability", 4: "endpo
          56: "cycle: LTSSM L0", 57: "cycle: bridge restore", 58: "cycle: Control BAR assignment",
          59: "cycle complete"}
 ADVISORY = ("PME ack", "L2", "PORT+0x804 bit 2", "PORT+0x820", "LTSSM 0x14", "LINKSTS bit 12",
-            "PIPE idle", "PIPE lanes", "PORT_STATUS RUN clear", "PIPE idle after release")
+            "PIPE idle", "PIPE lanes", "PORT_STATUS RUN clear", "PIPE idle after release",
+            "Wi-Fi interrupt routing")
 CORE_PHASES = ("NEW", "DOMAIN", "BOOTING", "READY", "FAILED", "STOPPED")
 CORE_ERRORS = {0: "OK", -1: "ARGUMENT", -2: "STATE", -3: "IDENTITY", -4: "IO", -5: "TIMEOUT",
                -6: "MEMORY", -7: "FIRMWARE", -8: "PROTOCOL", -9: "QUARANTINED", -10: "CAPACITY"}
@@ -53,7 +54,8 @@ def decode(raw):
                   "initial_drain_done": bool(flags & 8), "link_recovery_attempted": bool(flags & 16),
                   "link_recovered": bool(flags & 32),
                   "el2_relink": ("not tried", "not offered", "failed", "relinked")[flags >> 6 & 3],
-                  "cold_admitted_without_cycle": bool(flags & 256)},
+                  "cold_admitted_without_cycle": bool(flags & 256),
+                  "wifi_interrupt": ("none", "described, not routed", "invalid", "routed")[flags >> 9 & 3]},
     }
 
 

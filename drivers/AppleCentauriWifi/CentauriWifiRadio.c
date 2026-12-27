@@ -556,6 +556,19 @@ BOOLEAN WifiDataHasTxDone(WIFI_DEVICE *W) {
     return (W->NormalTxOpened || W->EapolTxOutstanding) && !W->Bus.Faulted && W->Bus.Context.Va &&
         CenRawIndex(&W->Bus, 0, 192) != CenRawIndex(&W->Bus, 2, 192);
 }
+/* When the controlled port is Open with RxActive and RxHold clear,
+ * WifiAdvanceRx drains CR207 directly into NetRxQueue (single copy, no 64-slot
+ * FIFO bottleneck). Otherwise (pre-key EAPOL, RxHold, closed port, or stopped
+ * RX queue), WifiDataDrain takes it into W->Rx / gate counters. */
+BOOLEAN WifiDataPollOwnsRx(WIFI_DEVICE *W) { return W->Port != CenPortOpen || W->RxHold || !W->RxActive; }
+/* What WifiControlDrain would take: the done flag of the next slot. */
+BOOLEAN WifiControlPending(WIFI_DEVICE *W) {
+    USHORT ring;
+    if (W->Bus.Faulted || !W->Bus.Window.Va) return FALSE;
+    for (ring = 2; ring <= 4; ++ring)
+        if (*(volatile UCHAR *)(W->Bus.Window.Va + ControlTr(ring) + W->RxNext[ring] * 16 + 15) & 4) return TRUE;
+    return FALSE;
+}
 /* Must be called with W->DataLock held (DISPATCH_LEVEL-safe). */
 NTSTATUS WifiDataTxCompleteLocked(WIFI_DEVICE *W, BOOLEAN *Doorbell) {
     USHORT head, tail;
@@ -605,7 +618,10 @@ bad:
 next:
         tail = (USHORT)((tail + 1) % 2048); completed = TRUE;
     }
-    if (completed) { CenPublish(&W->Bus, 2, 192, tail); *Doorbell = TRUE; }
+    if (completed) {
+        CenPublish(&W->Bus, 2, 192, tail); *Doorbell = TRUE;
+        (void)InterlockedCompareExchange(&W->TxBlocked, WIFI_TX_ROOM, WIFI_TX_FULL);
+    }
     return STATUS_SUCCESS;
 }
 BOOLEAN WifiDataTxComplete(WIFI_DEVICE *W) {
@@ -674,11 +690,7 @@ static NTSTATUS WifiDataDrain(WIFI_DEVICE *W) {
         status = WifiAwdlDrain(W);
         if (!NT_SUCCESS(status)) goto out;
     }
-    /* When the controlled port is Open with RxActive and RxHold clear,
-     * WifiAdvanceRx drains CR207 directly into NetRxQueue (single copy, no
-     * 64-slot FIFO bottleneck). Otherwise (pre-key EAPOL, RxHold, closed port,
-     * or stopped RX queue), drain CR207 here into W->Rx / gate counters. */
-    if (W->Port != CenPortOpen || W->RxHold || !W->RxActive) {
+    if (WifiDataPollOwnsRx(W)) {
         head = CenIndex(&W->Bus, 0, 207); tail = CenIndex(&W->Bus, 2, 207); post = CenIndex(&W->Bus, 3, 12);
         if (head >= slots || tail >= slots || post >= slots) {
             status = CenFault(&W->Bus, STATUS_DEVICE_PROTOCOL_ERROR);

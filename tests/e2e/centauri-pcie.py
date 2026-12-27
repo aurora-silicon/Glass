@@ -19,7 +19,8 @@ CASES = ("success", "identity", "cap-loop", "gpio", "phy", "link", "io", "pendin
          "bar-high-mask", "window-readback", "msi-readback", "bar-readback",
          "hw-observed", "advisory-stuck", "ltssm", "pad-readback",
          "endpoint-lost", "buses-cleared", "held-reset", "owner-reset", "owner-error", "owner-live", "endpoint-dead",
-         "relink-ok", "relink-fail", "relink-unsupported")
+         "relink-ok", "relink-fail", "relink-unsupported",
+         "irq", "irq-no-address", "irq-no-map", "irq-no-enable", "irq-io")
 LEGACY_COMMIT = "dfeede0"
 LEGACY_EXPECT = {"success": lambda r: r["cycle"] == 0 and r["down"] == 0,
                  "hw-observed": lambda r: r["cycle"] != 0 and r["down"] == 1 and r["clamped"] == 1,
