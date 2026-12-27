@@ -4,6 +4,9 @@
  * their types reduced to the fields they read, a three-level page table in host
  * memory, a clock that moves only when the model moves it, and a GPU that
  * halts when a command is published without the shader helper page.
+ *
+ * With MODEL_SUBMIT, integration/agx-wddm-g17-first-command adds what the
+ * submit and the job open need: its submit.h fills the MODEL_* hooks.
  */
 #pragma once
 #include <assert.h>
@@ -59,6 +62,7 @@ typedef union { LONGLONG QuadPart; } LARGE_INTEGER, PHYSICAL_ADDRESS;
 #define Executive 0
 #define RtlZeroMemory(p, n) memset((void *)(p), 0, (n))
 #define AGXW_UNUSED(x) ((void)(x))
+#define MODEL_BAD 0xbdu /* a command whose payload starts with this is refused wherever it is checked */
 static inline LONG model_exchange(volatile LONG *p, LONG v) { LONG o = *p; *p = v; return o; }
 
 #define AGXW_G17R_PENDING_GLOBAL 256u
@@ -69,8 +73,18 @@ static inline LONG model_exchange(volatile LONG *p, LONG v) { LONG o = *p; *p = 
 #define AGXW_G17_JOB_MAX_INFLIGHT 16u
 #define AGXW_G17R_WHERE(vm, ctx, cid) ((ULONG)(((vm) & 0xffu) | (((ctx) & 0xffu) << 8) | (((cid) & 0xffffu) << 16)))
 #define AGXW_PROCESS_MAGIC 0x50525841u
+#ifndef MODEL_SUBMIT
 #define NTASI_KMD_UAPI_CMD_RENDER 1u
 #define NTASI_KMD_UAPI_CMD_COMPUTE 2u
+struct agxw_g17_compute_resource_plan { int unused; };
+struct agxw_g17_render_resource_plan { int unused; };
+struct ntasi_kmd_uapi_cmd_header { uint32_t cmd_type, size, vdm_barrier, cdm_barrier; };
+#define MODEL_JOB
+#define MODEL_PROCESS
+#define MODEL_VM
+#define MODEL_STATE
+#define MODEL_ADAPTER
+#endif
 #define AGXW_G17_JOB_ERR_STATE (-2)
 #define AGXW_G17_JOB_ERR_FIRMWARE (-3)
 #define AGXW_G17_JOB_ERR_MAPPING (-4)
@@ -81,12 +95,9 @@ static inline LONG model_exchange(volatile LONG *p, LONG v) { LONG o = *p; *p = 
 #define AGXW_G17R_HALT_DROP 1u
 #define IO_NO_INCREMENT 0
 
-typedef struct { BOOLEAN published, moved; } AGXW_PRIMARY_WRITE_SET;
-struct agxw_g17_compute_resource_plan { int unused; };
-struct agxw_g17_render_resource_plan { int unused; };
-struct ntasi_kmd_uapi_cmd_header { uint32_t cmd_type, size, vdm_barrier, cdm_barrier; };
-struct agxw_g17_job { uint32_t faulted, inflight_phase, defer_doorbell, doorbell_pending, outer_head, first_ran; };
-typedef struct _AGXW_PROCESS { ULONG Magic; HANDLE OwnerProcessId; struct _AGXW_PROCESS *Next; } AGXW_PROCESS, *PAGXW_PROCESS;
+typedef struct { BOOLEAN published, moved, standard; } AGXW_PRIMARY_WRITE_SET;
+struct agxw_g17_job { uint32_t faulted, inflight_phase, defer_doorbell, doorbell_pending, outer_head, graphics_ready, succeeded, generation, compute_generation; MODEL_JOB };
+typedef struct _AGXW_PROCESS { ULONG Magic; HANDLE OwnerProcessId; struct _AGXW_PROCESS *Next; MODEL_PROCESS } AGXW_PROCESS, *PAGXW_PROCESS;
 struct model_boot { struct { uint32_t is_g14_v27_2, is_g16x, is_g18g; } config; int running, faulted, v27; };
 
 /* The driver's own definitions, cut from the source by run.py. */
@@ -95,7 +106,7 @@ struct model_boot { struct { uint32_t is_g14_v27_2, is_g16x, is_g18g; } config; 
 typedef struct {
     UINT Fence;
     uint32_t OwnerSlot;
-    BOOLEAN FinalInSubmit;
+    BOOLEAN FinalInSubmit, Compute;
     AGXW_PRIMARY_WRITE_SET *PrimaryWrites;
 } AGXW_G17R_INFLIGHT_SLOT;
 typedef struct {
@@ -111,6 +122,7 @@ typedef struct {
     uint64_t Root;
     HANDLE Process;
     struct agxw_g17_job *Job;
+    MODEL_VM
 } AGXW_G17R_VM;
 typedef struct _AGXW_ADAPTER *PAGXW_ADAPTER;
 typedef struct {
@@ -132,12 +144,14 @@ typedef struct {
     volatile LONG ContainedCommands, ContainedLoses, ContainedLastPid, ContainedLastSite;
     volatile LONG StdPrimPipeBlocks, SameRootPipeHits, PipelineHits, ObjectsCheckSkipped, ObjectsCheckFull;
     AGXW_G17R_VM Vm[AGXW_G17R_SLOTS];
+    MODEL_STATE
 } AGXW_G17R_STATE;
 struct _AGXW_ADAPTER {
     AGXW_G17R_STATE *Render;
     int DeviceLock;
     volatile LONG G17GpuOff, PagingWalkedWaits, PagingWalkedWaitOffs, PagingEvidencePending;
     PAGXW_PROCESS ProcessList;
+    MODEL_ADAPTER
 };
 
 /* The WDDM update, reduced to what the test of "takes nothing" reads. */
