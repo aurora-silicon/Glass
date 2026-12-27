@@ -740,8 +740,8 @@ NTSTATUS WifiCountryApply(WIFI_DEVICE *W, const char Alpha2[2],
     return status;
 }
 
-static const UCHAR PowerSaveOff = 3; /* setPowerSaveMode: 0 enabled, 3 disabled */
-static const UCHAR PowerSaveOn = 0;
+#define CEN_CMD_POWER_SAVE 7u /* setPowerSaveMode, one byte: CEN_PS_MODE_* */
+static const UCHAR PowerSaveOn = CEN_PS_MODE_SAVE;
 static const UCHAR HostAwake[3] = {0, 0, 0}; /* hostWakeup host power state 0 */
 /* configureTxDataCtrlPacketProfile: command 52, TLV 340 (0x154) length 10. */
 static const UCHAR TxControlProfile[14] = {0x54, 1, 10, 0, 0, 8, 0, 0, 0xff, 0xff, 0xff, 0xff, 1, 1};
@@ -756,6 +756,25 @@ static VOID WifiFirmwareVersion(WIFI_DEVICE *W) {
         W->FirmwareVersion[n++] = (CHAR)c;
     }
     while (n && W->FirmwareVersion[n - 1] == ' ') W->FirmwareVersion[--n] = 0;
+}
+/* Probe mode: a firmware that does not answer cannot fault the session. One
+ * that does not, or that refuses three times in a row, is left alone until the
+ * next link. */
+VOID WifiPowerSaveRun(WIFI_DEVICE *W) {
+    while (W->PsFailed < WIFI_PS_FAILED_LIMIT && CenHealthy(&W->Bus)) {
+        uint32_t next; /* not needed: the poll asks again */
+        UCHAR mode; KIRQL irql;
+        WifiDataLockAcquire(W, &irql);
+        mode = CenPsAsk(&W->Ps, CenNow(), &next);
+        WifiDataLockRelease(W, irql);
+        if (mode == CEN_PS_MODE_NONE) break;
+        W->PowerStatus = WifiCommandWait(W, CEN_CMD_POWER_SAVE, &mode, 1, TRUE);
+        WifiDataLockAcquire(W, &irql);
+        CenPsDone(&W->Ps, CenNow(), NT_SUCCESS(W->PowerStatus));
+        WifiDataLockRelease(W, irql);
+        if (NT_SUCCESS(W->PowerStatus)) W->PsFailed = 0;
+        else W->PsFailed = W->PowerStatus == STATUS_IO_TIMEOUT ? WIFI_PS_FAILED_LIMIT : W->PsFailed + 1u;
+    }
 }
 NTSTATUS WifiRadioStart(WIFI_DEVICE *W) {
     UCHAR start[27] = {0, 0x0b, 0, 0, 0};
@@ -804,7 +823,7 @@ NTSTATUS WifiRadioStart(WIFI_DEVICE *W) {
      * only after them. Recorded, fatal only if the session faulted. */
     if (NT_SUCCESS(s)) {
         CenDelay(1000);
-        W->StartStep = 39; W->PowerOnStatus = WifiCommand(W, 7, &PowerSaveOn, 1);
+        W->StartStep = 39; W->PowerOnStatus = WifiCommand(W, CEN_CMD_POWER_SAVE, &PowerSaveOn, 1);
         if (W->Bus.Faulted) s = W->PowerOnStatus;
     }
     if (NT_SUCCESS(s)) { W->StartStep = 40; s = WifiDataStart(W); }
@@ -813,12 +832,17 @@ NTSTATUS WifiRadioStart(WIFI_DEVICE *W) {
      * here and again after the connect result, see WifiConnect). */
     /* Linux qualified setup ran `iw dev wlan0 set power_save off`
      * (setPowerSaveMode (7) mode 3) after the four data probes; cfg80211 had
-     * sent mode 0 at ifup by default, which is intentionally not reproduced.
+     * sent mode 0 at ifup by default. Here WIFI_TUNE.PowerSave decides.
      * Those runs also sent hostWakeup (6) and the TX defaults (43 lifetimes
      * 2000000 us per AC, 52 control profile) before connecting. Results are
      * recorded, fatal only if the session faulted. */
     if (NT_SUCCESS(s)) {
-        W->StartStep = 49; W->PowerStatus = WifiCommand(W, 7, &PowerSaveOff, 1);
+        KIRQL irql;
+        W->StartStep = 49; W->PsFailed = 0; W->PsStart = CenNow();
+        WifiDataLockAcquire(W, &irql);
+        CenPsInit(&W->Ps); (void)CenPsAllow(&W->Ps, W->PsStart, W->Tune.PowerSave != 0);
+        WifiDataLockRelease(W, irql);
+        WifiPowerSaveRun(W);
         if (W->Bus.Faulted) s = W->PowerStatus;
     }
     if (NT_SUCCESS(s)) {
@@ -1267,6 +1291,7 @@ VOID WifiPortClose(WIFI_DEVICE *W) {
     InterlockedExchange(&W->RxHold, 0);
     W->JoinKeyed = FALSE;
     RtlZeroMemory(W->JoinBssid, sizeof(W->JoinBssid));
+    (void)CenPsLink(&W->Ps, CenNow(), FALSE);
     /* Discard any unread RX completions in CR207 and return their cookies to
      * TR12 so frames from a closed session cannot leak into a new association. */
     if (W->DataReady && !W->Bus.Faulted && W->Bus.Window.Va && W->Bus.Context.Va) {
@@ -1334,9 +1359,10 @@ NTSTATUS WifiPortOpen(WIFI_DEVICE *W) {
     W->Gate.HostAuthStatus = STATUS_SUCCESS;
     WifiDataLockAcquire(W, &irql);
     InterlockedExchange(&W->Port, CenPortOpen);
+    (void)CenPsLink(&W->Ps, CenNow(), TRUE);
     WifiDataLockRelease(W, irql);
-    W->PortDirty = TRUE;
-    /* Re-apply regulatory country and power-save-off once the controlled port
+    W->PortDirty = TRUE; W->PsFailed = 0;
+    /* Re-apply regulatory country and the power-save mode once the controlled port
      * is open (post 4-way handshake), matching Linux wifi_regulatory without
      * disturbing EAPOL-Key exchange. Non-fatal unless the bus faulted. */
     if (CenHealthy(&W->Bus)) {
@@ -1345,8 +1371,7 @@ NTSTATUS WifiPortOpen(WIFI_DEVICE *W) {
             W->Join.CountryStatus = W->CountryStatus2 =
                 WifiCommand(W, CEN_CMD_SET_COUNTRY, W->Country, sizeof(W->Country));
         }
-        if (CenHealthy(&W->Bus))
-            W->PowerStatus = WifiCommand(W, 7, &PowerSaveOff, 1);
+        WifiPowerSaveRun(W);
     }
     /* Linux connect_worker sends 0x20016 after every successful join unless
      * roam_scan=1: without it the firmware runs its own roam/background scans

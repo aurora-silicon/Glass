@@ -55,7 +55,7 @@ if WiFiCx refuses them.
 
 Every change has a REG_DWORD under the device's `Device Parameters` key (the
 key holding `WifiAddress`), read at device start; the values in effect are
-written back as `AppleCentauriWifiTuneV1` = {CWU2, the 14 values below in
+written back as `AppleCentauriWifiTuneV1` = {CWU2, the 15 values below in
 order, mask of values taken from the registry}.
 
 | Value | Default | Meaning |
@@ -74,6 +74,7 @@ order, mask of values taken from the registry}.
 | `WifiEnterpriseFwAkm` | 3 | firmware AKM byte (connect +0x47) for 802.1X; not in any reference (PSK is 4, PSK-SHA256 6, SAE 8), try 4 or 5 if association is refused |
 | `WifiPhyExtended` | 1 | advertise HE/EHT and 160 MHz to WiFiCx |
 | `WifiFirmwareHandshake` | 0 | 1: the firmware runs the handshake (WPA3, see below); turns `WifiEnterprise` off |
+| `WifiPowerSave` | 0 | 1: the firmware may doze while the link is idle (see below); 0 = the radio stays awake |
 
 `AppleCentauriWifiPerfV1` (24 DWORDs, every 10 s while connected): CWP2; RX
 delivered, dropped, bad, bad skipped, footer-24 delivered, footer-24 dropped;
@@ -92,16 +93,28 @@ networks are refused. They need the mode below.
 ## Firmware power save
 
 Command 7 lets the firmware doze between beacons (0) or keeps the radio awake
-(3). The driver sends 3, because dozing delays replies and slows bulk
-transfers. `CentauriWifiPowerSave.c` chooses between the two: awake for 400 ms
+(3). By default the driver sends 3, because dozing delays replies and slows bulk
+transfers. With `WifiPowerSave` = 1 it changes between the two: awake for 400 ms
 after each exchange, and for 2 s after a burst, again and again while the
-traffic keeps up; dozing otherwise. It is portable C without locks, timers or
-commands of its own; the header says what a driver calls. The driver does not
-use it yet, so its effect on power and latency is not measured.
+traffic keeps up; dozing otherwise, also without a link. **Off by default**: its
+effect on power is not measured.
+
+`CentauriWifiPowerSave.c` makes the choice. It is portable C without locks, timers
+or commands of its own. The driver reports the frames of the open port to it, and
+the next pass of the poll wakes the radio or ends a hold. No command is sent
+during a scan, a join or a handshake. A command that the firmware refuses is tried
+three times on a link, one that it does not answer once; neither ends the session.
+Before a sleep that keeps the firmware running, a hold is ended.
+
+`AppleCentauriWifiPowerSaveV1` (9 DWORDs, written with the records above when the
+value is 1): CWE1; the mode the firmware has (0 dozing, 3 awake, 255 not known) |
+given up on this link << 8; status of the last command; commands; failures;
+exchanges and bursts that woke the radio; ms it was kept awake, of ms since the
+radio started.
 
 `tests/run-host-tests.sh` checks the rules and their limits, then compares random
 traffic, link changes and slow or failing commands with a second implementation,
-ms by ms.
+ms by ms. Section M of the rig's `FAILURE-MODES.md` covers the driver around it.
 
 ## WPA3: the firmware runs the handshake
 

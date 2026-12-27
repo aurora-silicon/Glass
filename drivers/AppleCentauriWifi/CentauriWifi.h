@@ -5,6 +5,7 @@
 #include <netadaptercx.h>
 #include <net/virtualaddress.h>
 #include "CentauriWifiIoctl.h"
+#include "CentauriWifiPowerSave.h"
 #include "CentauriWifiScan.h"
 #include "CentauriWifiWdi.h"
 /* The WiFiCx owner (CentauriWifiCx.c, not yet written) will need <wificx.h>
@@ -70,8 +71,9 @@ typedef struct _WIFI_TUNE {
     ULONG EnterpriseFwAkm;  /* WifiEnterpriseFwAkm 3: firmware AKM byte (connect +0x47) for 802.1X; unmeasured, see README */
     ULONG PhyExtended;      /* WifiPhyExtended 1: advertise HE/EHT and 160 MHz to WiFiCx (falls back to HT/VHT if refused) */
     ULONG FirmwareHandshake; /* WifiFirmwareHandshake 0: 1 lets the firmware run SAE and the 4-way handshake (WPA3); needs the helper service, turns Enterprise off */
+    ULONG PowerSave;        /* WifiPowerSave 0: 1 lets the firmware doze while the link is idle (CentauriWifiPowerSave.h) */
 } WIFI_TUNE;
-#define WIFI_TUNE_RECORD 16u
+#define WIFI_TUNE_RECORD 17u
 #define WIFI_BUSY_FRAMES 25u /* per 500 ms: 50 frames/s, well above idle ARP/mDNS chatter */
 
 /* 802.1X controlled port (spec 4.3). Closed: nothing passes. EapolOnly:
@@ -361,6 +363,11 @@ typedef struct _WIFI_DEVICE {
      * last 500 ms window that carried at least WIFI_BUSY_FRAMES data frames. */
     ULONG TrafficSeen;
     UINT64 TrafficWindow, BusyTime;
+    /* Firmware power save: Ps under DataLock, the others under Bus.Lock.
+     * PsFailed counts failed commands in a row on this link. */
+    CEN_POWER_SAVE Ps;
+    UINT64 PsStart;
+    ULONG PsFailed;
     WIFI_CX Cx;
 } WIFI_DEVICE;
 
@@ -403,6 +410,13 @@ VOID WifiLinkRefresh(WIFI_DEVICE *W);
 /* AppleCentauriWifiPerfV1 snapshot (Bus.Lock held). */
 #define WIFI_PERF_RECORD 24u
 ULONG WifiPerfSnapshot(WIFI_DEVICE *W, ULONG *R);
+/* Sends the power-save mode that the traffic calls for, if it is another one
+ * than the firmware has. Bus.Lock held, not during a join. */
+#define WIFI_PS_FAILED_LIMIT 3u
+VOID WifiPowerSaveRun(WIFI_DEVICE *W);
+/* AppleCentauriWifiPowerSaveV1 snapshot (Bus.Lock held). */
+#define WIFI_POWER_SAVE_RECORD 9u
+ULONG WifiPowerSaveSnapshot(WIFI_DEVICE *W, ULONG *R);
 BOOLEAN WifiDataTxComplete(WIFI_DEVICE *W);
 BOOLEAN WifiDataHasRx(WIFI_DEVICE *W);
 BOOLEAN WifiDataHasTxDone(WIFI_DEVICE *W);

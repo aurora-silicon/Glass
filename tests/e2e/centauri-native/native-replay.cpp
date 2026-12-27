@@ -2152,6 +2152,7 @@ static void ScenarioRecordShapes(void) {
 }
 
 #include "native-keyed.inc"
+#include "native-power-save.inc"
 #include "native-profile.inc"
 
 extern "C" void CenNativeReplayMain(void) {
@@ -2203,6 +2204,7 @@ extern "C" void CenNativeReplayMain(void) {
     ScenarioRecordShapes();
     ScenarioRecords();
     KeyedScenarios();
+    PowerSaveScenarios();
     ProfileScenarios();
     ReplayCheck("infra", !FwModelErrors() && !OsShimErrors() && !PoolBadFrees(),
                 "no firmware-model, Windows-model or pool accounting error in the whole run");

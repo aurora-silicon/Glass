@@ -1019,7 +1019,7 @@ static NTSTATUS CxGetStatistics(WIFI_DEVICE *W, UCHAR *Buffer, UINT OutLength, U
 static NTSTATUS CxGetAutoPowerSave(WIFI_DEVICE *W, UCHAR *Buffer, UINT OutLength, UINT *Written) {
     UCHAR *message = NULL;
     ULONG length = 0;
-    NTSTATUS status = WifiWdiEncodeAutoPowerSave(W->Cx.PeerVersion, &message, &length);
+    NTSTATUS status = WifiWdiEncodeAutoPowerSave(W->Cx.PeerVersion, W->Tune.PowerSave != 0, &message, &length);
     if (!NT_SUCCESS(status)) return status;
     if (length > OutLength) {
         *Written = length;
@@ -1190,7 +1190,8 @@ static void CxCommand(WIFI_DEVICE *W, WIFIREQUEST Request) {
     case WDI_SET_RECEIVE_COALESCING:
     case WDI_SET_CLEAR_RECEIVE_COALESCING:
         /* The firmware delivers all associated-BSS Ethernet frames (the EAPOL
-         * gate aside) while NDIS filters per binding; power save stays off. */
+         * gate aside) while NDIS filters per binding; WIFI_TUNE.PowerSave and
+         * the traffic decide about power save. */
         status = STATUS_SUCCESS;
         break;
     case WDI_SET_PRIVACY_EXEMPTION_LIST:
