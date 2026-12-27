@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #define CEN_FILE_ID 2
 #include "CentauriWifi.h"
+#include <bcrypt.h>
 
 /* These locations are inside the function-owned DMA window: 16 MiB, or 32 MiB
  * with W->Large. The interval [8 MiB,13 MiB) belongs exclusively to firmware
@@ -14,7 +15,8 @@ C_ASSERT(WIFI_RX_DATA + (WIFI_RX_SLOTS - 1u) * 4096u <= 0x1000000u);
 C_ASSERT(WIFI_CR207 + WIFI_RX_SLOTS * 32u <= 0x400000u);
 C_ASSERT(WIFI_TR24 + WIFI_EAPOL_SLOTS * 32u <= WIFI_TR12);
 C_ASSERT(WIFI_TR12 + WIFI_RX_SLOTS * 16u <= WIFI_TR25);
-C_ASSERT(WIFI_TR25 + WIFI_TX_SLOTS * 32u <= 0x600000u);
+C_ASSERT(WIFI_TR25 + WIFI_TX_SLOTS * 32u <= WIFI_TR31);
+C_ASSERT(WIFI_TR31 + WIFI_TR31_SLOTS * 32u <= 0x600000u);
 C_ASSERT(WIFI_CR207 + WIFI_RX_SLOTS_LARGE * 32u <= WIFI_CR210);
 C_ASSERT(WIFI_CR210 + WIFI_RX_SLOTS_LARGE * 32u <= WIFI_CR194);
 C_ASSERT(WIFI_CR194 + WIFI_AWDL_SLOTS * 32u <= WIFI_CR195);
@@ -69,6 +71,9 @@ static NTSTATUS WifiDataRing(WIFI_DEVICE *W, BOOLEAN Transfer, USHORT Id,
         CenPut16(m + 0x1a, Completion); CenPut16(m + 0x1c, Doorbell);
         CenPut16(m + 0x1e, Id == 12 ? 0x220 : 0);
         CenPut32(m + 0x20, 16); CenPut16(m + 0x24, Irq);
+        if (Id == 31) { /* clientdata: version 0, interface, priority, kind; any peer */
+            m[0x34 + 1] = WIFI_IF_AWDL; m[0x34 + 2] = 6; m[0x34 + 3] = 3; RtlFillMemory(m + 0x34 + 4, 6, 0xff);
+        }
     } else {
         CenPut16(m + 0x10, Slots); CenPut16(m + 0x12, Completion);
         CenPut16(m + 0x14, Doorbell); CenPut32(m + 0x18, awdl ? 0 : 1);
@@ -102,6 +107,7 @@ static NTSTATUS WifiDataStart(WIFI_DEVICE *W) {
      * room for the second interface, and the station starts as it always did. */
     W->Large = W->Tune.Awdl && W->Bus.Window.Length >= WIFI_WINDOW_LARGE;
     W->AwdlRings = FALSE; W->AwdlAnswer = WifiAwdlNotAsked; W->AwdlPeers = 0;
+    W->AwdlState = WifiAwdlOff; W->AwdlTr31Open = FALSE;
     slots = (USHORT)WifiRxSlots(W);
     W->StartStep = 41; s = WifiDataRing(W, FALSE, 76, 192, WIFI_CR192, 2048, 0xffff, 18, 3);
     if (NT_SUCCESS(s)) s = WifiRingSettle(W);
@@ -318,7 +324,14 @@ static NTSTATUS WifiControlDrain(WIFI_DEVICE *W) {
             command = CenGet32(p + 0x14) & ~(1u << 30); status = CenGet16(p + 0xe);
             /* Same numbers, another interface: not the station's link, scan or
              * join. Replies are matched by command and sequence instead. */
-            if (p[0xd] == WIFI_IF_AWDL && (ring == 4 || (command & 0x80000000u))) goto refill;
+            if (p[0xd] == WIFI_IF_AWDL && (ring == 4 || (command & 0x80000000u))) {
+                if (ring == 4) ++W->AwdlFrames;
+                else if (command == 0x8000001cu) { ++W->AwdlSyncs; if (length > 28) W->AwdlSync = p[28]; }
+                else if (command == 0x8000001du) ++W->AwdlElections;
+                else if (command == 0x8000002cu) ++W->AwdlPeerEvents;
+                else ++W->AwdlOtherEvents;
+                goto refill;
+            }
             if (ring != 4) {
                 ULONG e = W->EventNext++ % RTL_NUMBER_OF(W->Events);
                 W->Events[e].Command = command; W->Events[e].Status = status;
@@ -762,7 +775,13 @@ NTSTATUS WifiPoll(WIFI_DEVICE *W) {
     return NT_SUCCESS(status) ? WifiDataDrain(W) : status;
 }
 
-#define CEN_CMD_AWDL_DEFAULTS 8u /* second interface only: its start values */
+/* On the second interface 1, 2 and 3 set its address, start and stop it; 8 (its
+ * start values) and 12 (parameters of its running) exist only there. */
+#define CEN_CMD_AWDL_ADDRESS 1u
+#define CEN_CMD_AWDL_START 2u
+#define CEN_CMD_AWDL_STOP 3u
+#define CEN_CMD_AWDL_DEFAULTS 8u
+#define CEN_CMD_AWDL_SET 12u
 #define CEN_CMD_SET_COUNTRY 9u
 #define CEN_CMD_GET_COUNTRY 10u
 #define CEN_CMD_GET_CHANNEL_LIST 19u
@@ -1071,9 +1090,12 @@ static NTSTATUS WifiScanChunk(WIFI_DEVICE *W) {
 static NTSTATUS WifiScanStart(WIFI_DEVICE *W, ULONG BudgetMs) {
     if (!W->Ready || W->Stopping || (W->UsedSession && !W->Connected))
         return STATUS_INVALID_DEVICE_STATE;
+    if (!BudgetMs || BudgetMs > CEN_SCAN_BUDGET_MS) return STATUS_INVALID_PARAMETER;
+    /* While the second interface runs a scan does not complete, and misses
+     * channels 1 and 11. WifiAwdlRun starts it again when the scan has ended. */
+    WifiAwdlStop(W);
     if (!CenHealthy(&W->Bus))
         return NT_SUCCESS(W->Bus.LastError) ? STATUS_DEVICE_NOT_READY : W->Bus.LastError;
-    if (!BudgetMs || BudgetMs > CEN_SCAN_BUDGET_MS) return STATUS_INVALID_PARAMETER;
     if (!W->ScanChannelCount) WifiScanRefreshChannels(W);
     AppleWifiCountryVotesReset(&W->CountryVotes);
     RtlZeroMemory(&W->ScanState, sizeof(W->ScanState));
@@ -1309,6 +1331,9 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
     if (open) rsnLen = 0;
     if (akm) { rsn[17] = 2; rsnLen = 18; }
     RtlCopyMemory(W->JoinRsn, rsn, rsnLen); W->JoinRsnLength = rsnLen; W->JoinAkm = R->Akm;
+    /* While the second interface runs the firmware refuses a join on a 2.4 GHz
+     * channel outside its sequence. It starts again with the station's channel. */
+    if (!bss->Band) WifiAwdlStop(W);
     W->DisconnectReason = 0; W->DisconnectLocal = FALSE;
     W->LinkTxMode = 0; W->LinkTxPowerDbm = 0;
     /* Every connect starts with the gate Closed and both queues empty, so no
@@ -1488,14 +1513,100 @@ static const UCHAR *WifiFindTlv(const UCHAR *Payload, ULONG Size, USHORT Tag, UL
  * number out or does not answer, and must not be shown the interface's rings.
  * Only a fault of the session fails the start. */
 static NTSTATUS WifiAwdlAsk(WIFI_DEVICE *W) {
-    ULONG length = 0; const UCHAR *peers;
     NTSTATUS s = WifiCommandRunOn(W, WIFI_IF_AWDL, CEN_CMD_AWDL_DEFAULTS, NULL, 0, TRUE, TRUE);
     if (!CenHealthy(&W->Bus)) return W->Bus.LastError;
     W->AwdlAnswer = NT_SUCCESS(s) ? WifiAwdlAnswered : s == STATUS_IO_TIMEOUT ? WifiAwdlSilent : WifiAwdlRefused;
     if (!NT_SUCCESS(s)) return STATUS_SUCCESS;
-    peers = WifiFindTlv(W->Capture, W->CaptureLength, 0xfe09u, &length);
-    if (peers && length) W->AwdlPeers = peers[0];
+    CenAwdlDefaults(&W->Awdl, W->Capture, W->CaptureLength);
+    W->AwdlPeers = W->Awdl.Peers;
     return STATUS_SUCCESS;
+}
+/* Commands of the second interface. None of them may cost the station its
+ * session: a refusal is counted, and after silence (STATUS_IO_TIMEOUT) the
+ * interface is given up. With a fault nothing here matters any more. */
+static NTSTATUS WifiAwdlCommand(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, ULONG Size) {
+    NTSTATUS s = WifiCommandRunOn(W, WIFI_IF_AWDL, Id, Payload, (USHORT)Size, TRUE, FALSE);
+    if (!NT_SUCCESS(s)) W->AwdlStatus = s;
+    if (s == STATUS_DEVICE_PROTOCOL_ERROR) ++W->AwdlRefused;
+    return s;
+}
+static NTSTATUS WifiAwdlSet(WIFI_DEVICE *W, const CEN_AWDL *Awdl, unsigned What) {
+    UCHAR payload[CEN_AWDL_ROOM];
+    ULONG size = CenAwdlBuild(Awdl, What, payload);
+    return WifiAwdlCommand(W, CEN_CMD_AWDL_SET, payload, size);
+}
+/* State: WifiAwdlOff, or WifiAwdlGivenUp until the next start of the device. */
+static VOID WifiAwdlEnd(WIFI_DEVICE *W, UCHAR State) {
+    static const UCHAR close[4] = {3, 0, 31, 0}, stop[5] = {0};
+    W->AwdlState = State;
+    if (!CenHealthy(&W->Bus)) return;
+    if (W->AwdlTr31Open && !NT_SUCCESS(CenMessage(&W->Bus, close, sizeof(close)))) return;
+    W->AwdlTr31Open = FALSE;
+    if (WifiAwdlCommand(W, CEN_CMD_AWDL_STOP, stop, sizeof(stop)) == STATUS_IO_TIMEOUT) W->AwdlState = WifiAwdlGivenUp;
+}
+VOID WifiAwdlStop(WIFI_DEVICE *W) {
+    if (W->AwdlState == WifiAwdlRuns) WifiAwdlEnd(W, WifiAwdlOff);
+}
+/* A random local address, kept until the next start of the device. */
+static BOOLEAN WifiAwdlAddress(WIFI_DEVICE *W) {
+    UCHAR *a = W->Awdl.Address; NTSTATUS s;
+    if (a[0]) return TRUE;
+    s = BCryptGenRandom(NULL, a, sizeof(W->Awdl.Address), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    if (!NT_SUCCESS(s)) { W->AwdlStatus = s; a[0] = 0; return FALSE; }
+    a[0] = (UCHAR)((a[0] & ~1u) | 2u);
+    if (RtlEqualMemory(a, W->Address, 6)) a[5] ^= 1;
+    return TRUE;
+}
+/* The rest of a start goes on after a refusal: the refresh sends it all again. */
+static NTSTATUS WifiAwdlStart(WIFI_DEVICE *W) {
+    static const unsigned sets[] = {CenAwdlSequence, CenAwdlConstant, CenAwdlFrames};
+    UCHAR payload[CEN_AWDL_ROOM];
+    NTSTATUS s; ULONG i;
+    W->AwdlState = WifiAwdlGivenUp;
+    if (!WifiAwdlAddress(W)) return STATUS_SUCCESS;
+    W->AwdlTouched = TRUE;
+    s = WifiAwdlCommand(W, CEN_CMD_AWDL_ADDRESS, W->Awdl.Address, sizeof(W->Awdl.Address));
+    if (!NT_SUCCESS(s)) return STATUS_SUCCESS;
+    i = CenAwdlBuild(&W->Awdl, CenAwdlStart, payload);
+    s = WifiAwdlCommand(W, CEN_CMD_AWDL_START, payload, i);
+    if (!NT_SUCCESS(s)) return s; /* silence: it may run all the same */
+    s = WifiDataRing(W, TRUE, 31, 31, WIFI_TR31, WIFI_TR31_SLOTS, 78, 18, 4);
+    if (!NT_SUCCESS(s)) return s;
+    W->AwdlTr31Open = TRUE; W->AwdlState = WifiAwdlRuns; ++W->AwdlStarts;
+    s = WifiRingSettle(W);
+    for (i = 0; i < RTL_NUMBER_OF(sets) && CenHealthy(&W->Bus) && s != STATUS_IO_TIMEOUT; ++i)
+        s = WifiAwdlSet(W, &W->Awdl, sets[i]);
+    W->AwdlNext = CenNow() + CEN_AWDL_REFRESH_MS;
+    return s;
+}
+static NTSTATUS WifiAwdlRefresh(WIFI_DEVICE *W) {
+    static const unsigned sets[] = {CenAwdlElection, CenAwdlPeriods, CenAwdlFrames, CenAwdlConstant};
+    NTSTATUS s = STATUS_SUCCESS; ULONG i;
+    W->AwdlNext = CenNow() + CEN_AWDL_REFRESH_MS;
+    ++W->AwdlRounds;
+    for (i = 0; i < RTL_NUMBER_OF(sets) && CenHealthy(&W->Bus) && s != STATUS_IO_TIMEOUT; ++i)
+        s = WifiAwdlSet(W, &W->Awdl, sets[i]);
+    return s;
+}
+VOID WifiAwdlRun(WIFI_DEVICE *W) {
+    /* The access point's own channel switch is not seen here. */
+    UCHAR station = W->Connected ? W->Cx.Channel : 0;
+    NTSTATUS s = STATUS_SUCCESS;
+    if (W->Tune.Awdl != 2 || !W->AwdlRings || W->AwdlState == WifiAwdlGivenUp || !CenHealthy(&W->Bus)) return;
+    RtlCopyMemory(W->Awdl.Country, W->CountryValid ? (const VOID *)W->Country : (const VOID *)"US", 2);
+    if (W->AwdlState == WifiAwdlOff) {
+        W->AwdlStation = station; (void)CenAwdlFollow(&W->Awdl, station);
+        s = WifiAwdlStart(W);
+    } else if (station != W->AwdlStation) {
+        CEN_AWDL next = W->Awdl;
+        W->AwdlStation = station; /* a refused change is not tried again */
+        if (CenAwdlFollow(&next, station)) {
+            s = WifiAwdlSet(W, &next, CenAwdlSequence);
+            if (NT_SUCCESS(s)) W->Awdl = next;
+        }
+    }
+    if (s != STATUS_IO_TIMEOUT && W->AwdlState == WifiAwdlRuns && CenNow() >= W->AwdlNext) s = WifiAwdlRefresh(W);
+    if (s == STATUS_IO_TIMEOUT) WifiAwdlEnd(W, WifiAwdlGivenUp);
 }
 /* Statistics bit 29, TLV 363 scope 1 (Linux query_tx_info/tx_power_rate_read):
  * ten 28- or 32-byte records {power qdBm, preamble, mcs, nss-1, bw, gi, flags}

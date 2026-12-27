@@ -250,7 +250,19 @@ static SIZE_T NTAPI Compare(const VOID *A, const VOID *B, SIZE_T N) {
     }
     return i;
 }
+static ULONG RandomSeed = 1;
 extern "C" {
+VOID OsSetRandom(ULONG Seed) { RandomSeed = Seed; }
+LONG NTAPI BCryptGenRandom(PVOID Algorithm, UCHAR *Buffer, ULONG Length, ULONG Flags) {
+    if (Algorithm || !(Flags & 2) || Irql != PASSIVE_LEVEL) ShimError("BCryptGenRandom used wrongly");
+    if (!RandomSeed) return STATUS_UNSUCCESSFUL;
+    for (ULONG i = 0; i < Length; ++i) {
+        RandomSeed = RandomSeed * 1103515245u + 12345u;
+        if (!RandomSeed) RandomSeed = 1;
+        Buffer[i] = (UCHAR)(RandomSeed >> 16);
+    }
+    return STATUS_SUCCESS;
+}
 PVOID(NTAPI *__imp_ExAllocatePool2)(POOL_FLAGS, SIZE_T, ULONG) = Alloc;
 VOID(NTAPI *__imp_ExFreePoolWithTag)(PVOID, ULONG) = Free;
 KIRQL(NTAPI *__imp_KeAcquireSpinLockRaiseToDpc)(PKSPIN_LOCK) = KeRaise;
@@ -525,20 +537,50 @@ static VOID RegistryClose(PWDF_DRIVER_GLOBALS, WDFKEY Key) {
     o->Deleted = TRUE;
     --OpenKeys;
 }
-/* The one registry value a scenario can set; it survives OsBoot, because the
- * driver reads its tunables there. */
-static const char *RegistryName;
-static ULONG RegistryValue;
+/* The registry values a scenario sets; they survive OsBoot, because the driver
+ * reads its tunables there. */
+static struct { const char *Name; ULONG Value; } RegistryValues[4];
+static ULONG RegistryCount;
+extern "C" VOID OsAddRegistryValue(const char *Name, ULONG Value) {
+    if (RegistryCount >= RTL_NUMBER_OF(RegistryValues)) { ShimError("registry value bound"); return; }
+    RegistryValues[RegistryCount].Name = Name;
+    RegistryValues[RegistryCount++].Value = Value;
+}
 extern "C" VOID OsSetRegistryValue(const char *Name, ULONG Value) {
-    RegistryName = Name;
-    RegistryValue = Value;
+    RegistryCount = 0;
+    if (Name) OsAddRegistryValue(Name, Value);
+}
+static ULONG RegistryFind(const char *Name) {
+    ULONG i;
+    for (i = 0; i < RegistryCount && !Streq(Name, RegistryValues[i].Name); ++i) {}
+    return i;
+}
+extern "C" LONG OsRegistryValue(const char *Name) {
+    ULONG i = RegistryFind(Name);
+    return i < RegistryCount ? (LONG)RegistryValues[i].Value : -1;
+}
+static VOID RegistryNarrow(PCUNICODE_STRING Name, char (&Out)[64]) {
+    memset(Out, 0, sizeof(Out));
+    for (ULONG i = 0; Name && i < Name->Length / 2u && i < sizeof(Out) - 1; ++i) Out[i] = (char)Name->Buffer[i];
+}
+/* The driver changes only a value that is there. */
+static NTSTATUS AssignULong(PWDF_DRIVER_GLOBALS, WDFKEY Key, PCUNICODE_STRING Name, ULONG Value) {
+    char name[64];
+    if (!Obj(Key, KKey, "registry write on a non-key handle")) return STATUS_INVALID_HANDLE;
+    if (HeldBy[Thread]) ShimError("registry write under the bus lock");
+    RegistryNarrow(Name, name);
+    ULONG i = RegistryFind(name);
+    if (i == RegistryCount) { ShimError("the driver writes a registry value nobody set"); return STATUS_SUCCESS; }
+    RegistryValues[i].Value = Value;
+    return STATUS_SUCCESS;
 }
 static NTSTATUS QueryULong(PWDF_DRIVER_GLOBALS, WDFKEY Key, PCUNICODE_STRING Name, PULONG Value) {
-    char name[64] = {0};
+    char name[64];
     Obj(Key, KKey, "registry query on a non-key handle");
-    for (ULONG i = 0; Name && i < Name->Length / 2u && i < sizeof(name) - 1; ++i) name[i] = (char)Name->Buffer[i];
-    if (!RegistryName || !Streq(name, RegistryName)) return STATUS_OBJECT_NAME_NOT_FOUND;
-    *Value = RegistryValue;
+    RegistryNarrow(Name, name);
+    ULONG i = RegistryFind(name);
+    if (i == RegistryCount) return STATUS_OBJECT_NAME_NOT_FOUND;
+    *Value = RegistryValues[i].Value;
     return STATUS_SUCCESS;
 }
 static NTSTATUS RemoveValue(PWDF_DRIVER_GLOBALS, WDFKEY Key, PCUNICODE_STRING Name) {
@@ -906,6 +948,7 @@ extern "C" VOID OsBoot(void) {
     INSTALL(WdfTable, WdfMemoryGetBufferTableIndex, PFN_WDFMEMORYGETBUFFER, MemoryGetBuffer);
     INSTALL(WdfTable, WdfDeviceOpenRegistryKeyTableIndex, PFN_WDFDEVICEOPENREGISTRYKEY, OpenRegistryKey);
     INSTALL(WdfTable, WdfRegistryAssignValueTableIndex, PFN_WDFREGISTRYASSIGNVALUE, AssignValue);
+    INSTALL(WdfTable, WdfRegistryAssignULongTableIndex, PFN_WDFREGISTRYASSIGNULONG, AssignULong);
     INSTALL(WdfTable, WdfRegistryWdmGetHandleTableIndex, PFN_WDFREGISTRYWDMGETHANDLE, RegistryHandle);
     INSTALL(WdfTable, WdfRegistryCloseTableIndex, PFN_WDFREGISTRYCLOSE, RegistryClose);
     INSTALL(WdfTable, WdfRegistryQueryULongTableIndex, PFN_WDFREGISTRYQUERYULONG, QueryULong);

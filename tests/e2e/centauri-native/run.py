@@ -15,7 +15,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 # 131094 (0x20016) = roam scan off after a join, 720897 (0xb0001) = statistics.
 PARTS = 4  # REPLAY_PARTS of native-replay.cpp
 PART_ADDRESS = 0x4F000000  # ReplayPart of native-os.cpp
-KNOWN_COMMANDS = {0, 1, 2, 6, 7, 8, 9, 10, 19, 20, 43, 49, 51, 52, 65551, 65537, 131072, 131073,
+KNOWN_COMMANDS = {0, 1, 2, 3, 6, 7, 8, 9, 10, 12, 19, 20, 43, 49, 51, 52, 65551, 65537, 131072, 131073,
                   131094, 196608, 458801, 720897}
 # FAILURE-MODES.md entries that no offline scenario can show; the reason for
 # each is given here. Every other entry must have at least one passing check.
@@ -172,16 +172,16 @@ def main():
         ("ReplayNetTraps", table_count(inc / "km/netcx/kmdf/adapter/2.5/netfuncenum.h",
                                        r"NetFunctionTableNumEntries\s*=\s*(\d+)")),
     ]
-    rig = [HERE / n for n in ("start.S", "native-radio.c", "native-common.c", "native-os.cpp", "native-replay.cpp")]
+    rig = [HERE / n for n in ("start.S", "native-radio.c", "native-wifi.c", "native-common.c", "native-os.cpp", "native-replay.cpp")]
     production = [driver / "AppleCentauriWifi" / n for n in
-                  ("AppleCentauriWifi.c", "CentauriWifiCredential.c", "CentauriWifiPowerSave.c", "CentauriWifiProfile.c", "CentauriWifiCx.cpp",
+                  ("CentauriAwdl.c", "CentauriWifiCredential.c", "CentauriWifiPowerSave.c", "CentauriWifiProfile.c", "CentauriWifiCx.cpp",
                    "CentauriWifiWdi.cpp", "CentauriWifiScanTlv.cpp")] + [
                   driver / "AppleWifiCommon/WifiCountry.c"]
-    included = [driver / "AppleCentauriWifi/CentauriWifiRadio.c", driver / "AppleCentauriCommon/Centauri.c"]
+    included = [driver / "AppleCentauriWifi/AppleCentauriWifi.c", driver / "AppleCentauriWifi/CentauriWifiRadio.c", driver / "AppleCentauriCommon/Centauri.c"]
     wifi = driver / "AppleCentauriWifi"
     bound = (set(rig + production + included + [pathlib.Path(__file__).resolve(), HERE / "native.h",
                                                 HERE / "native-keyed.inc", HERE / "native-power-save.inc",
-                                                HERE / "native-interface.inc",
+                                                HERE / "native-interface.inc", HERE / "native-awdl.inc",
                                                 HERE / "native-profile.inc",
                                                 HERE / "FAILURE-MODES.md"])
              | set(wifi.glob("*.c")) | set(wifi.glob("*.h")) | set(wifi.glob("*.cpp"))
