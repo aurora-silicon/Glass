@@ -89,6 +89,20 @@ default also WPA3-SAE, networks that require PMF and networks that offer only
 PSK-SHA256: an IGTK that Windows hands over is accepted and ignored, and such
 networks are refused. They need the mode below.
 
+## Firmware power save
+
+Command 7 lets the firmware doze between beacons (0) or keeps the radio awake
+(3). The driver sends 3, because dozing delays replies and slows bulk
+transfers. `CentauriWifiPowerSave.c` chooses between the two: awake for 400 ms
+after each exchange, and for 2 s after a burst, again and again while the
+traffic keeps up; dozing otherwise. It is portable C without locks, timers or
+commands of its own; the header says what a driver calls. The driver does not
+use it yet, so its effect on power and latency is not measured.
+
+`tests/run-host-tests.sh` checks the rules and their limits, then compares random
+traffic, link changes and slow or failing commands with a second implementation,
+ms by ms.
+
 ## WPA3: the firmware runs the handshake
 
 Off by default, and **not tried on hardware yet**. WiFiCx supports SAE only with
