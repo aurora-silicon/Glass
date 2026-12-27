@@ -270,6 +270,8 @@ typedef struct _APPLE_USB4_PORT_STATE {
     uint32_t        TxPackets;
     uint32_t        RxPackets;
     volatile LONG   IrqCount;
+    uint32_t        PdfErrCount;
+    uint32_t        PdfErrLog[8][3];
     uint32_t        StartCount;
     uint32_t        DromLength;
     uint8_t         PendingXDomainTlw;

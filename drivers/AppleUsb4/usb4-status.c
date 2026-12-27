@@ -348,8 +348,67 @@ static int run_cli(int argc, char **argv)
                           (unsigned)(bdf & 0x7u), d.DiscoveredIds[i], d.DiscoveredClass[i], d.DiscoveredExtra[i]);
             }
         }
+    } else if ((str_eq(argv[1], "dp-diag") ||
+                str_eq(argv[1], "dp-cnt") || str_eq(argv[1], "peer-cfg") ||
+                str_eq(argv[1], "pcie-cnt") || str_eq(argv[1], "usb3-cnt")) && argc >= 3) {
+        APPLE_USB4_PORT_REQUEST req;
+        APPLE_USB4_DP_DIAG d;
+        mem_zero(&req, sizeof(req));
+        mem_zero(&d, sizeof(d));
+        req.PortIndex = (uint32_t)parse_u64(argv[2]);
+        if (str_eq(argv[1], "dp-cnt")) req.Flags = 2u;
+        else if (str_eq(argv[1], "peer-cfg")) req.Flags = 3u;
+        else if (str_eq(argv[1], "pcie-cnt")) req.Flags = 4u;
+        else if (str_eq(argv[1], "usb3-cnt")) req.Flags = 5u;
+        else req.Flags = 0u;
+        DWORD ret = 0;
+        if (!DeviceIoControl(h, IOCTL_APPLE_USB4_DP_DIAG, &req, sizeof(req), &d, sizeof(d), &ret, NULL)) {
+            print_fmt("DP_DIAG failed: err=%lu\n", GetLastError());
+            rc = 1;
+        } else {
+            print_fmt("DP_DIAG port=%u active=%u flags=%u rcfg=%d\n", d.PortIndex, d.TunnelActive, d.Flags, d.RouterCfgRc);
+            print_fmt("  RTR_CS5/6   : host=(%08x,%08x) peer=(%08x,%08x)\n",
+                      d.HostRouterCs5, d.HostRouterCs6, d.PeerRouterCs5, d.PeerRouterCs6);
+            print_fmt("  DPIN[00..1C]: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                      d.DpinRegs[0], d.DpinRegs[1], d.DpinRegs[2], d.DpinRegs[3],
+                      d.DpinRegs[4], d.DpinRegs[5], d.DpinRegs[6], d.DpinRegs[7]);
+            print_fmt("  DPIN[20..3C]: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                      d.DpinRegs[8], d.DpinRegs[9], d.DpinRegs[10], d.DpinRegs[11],
+                      d.DpinRegs[12], d.DpinRegs[13], d.DpinRegs[14], d.DpinRegs[15]);
+            print_fmt("  HOST_TMU    : cs0=%08x cs1=%08x cs2=%08x cs3=%08x (b2b=%08x_%08x)\n",
+                      d.HostTmuCs[0], d.HostTmuCs[1], d.HostTmuCs[2], d.HostTmuCs[3],
+                      d.HostTmuLocalTime[1], d.HostTmuLocalTime[0]);
+            print_fmt("  PEER_TMU    : cs0=%08x cs1=%08x cs2=%08x cs3=%08x (b2b=%08x_%08x) cs4..7=(%08x %08x %08x %08x)\n",
+                      d.PeerTmuCs[0], d.PeerTmuCs[1], d.PeerTmuCs[2], d.PeerTmuCs[3],
+                      d.PeerTmuLocalTime[1], d.PeerTmuLocalTime[0],
+                      d.PeerTmuOffset[0], d.PeerTmuOffset[1], d.PeerTmuOffset[2], d.PeerTmuOffset[3]);
+            print_fmt("  VID_HOP     : host=%08x:%08x peer=%08x:%08x enSt=%08x/%08x clrSt=%08x rdSt=%08x/%08x\n",
+                      d.HostVidHop[0], d.HostVidHop[1], d.PeerVidHop[0], d.PeerVidHop[1],
+                      d.CounterEnableStatus[0], d.CounterEnableStatus[1],
+                      d.CounterClearStatus,
+                      d.CounterReadStatus[0], d.CounterReadStatus[1]);
+            print_fmt("  PEER_PRE_CNT: (%08x,%08x,%08x)\n",
+                      d.PeerPreCnt[0], d.PeerPreCnt[1], d.PeerPreCnt[2]);
+            print_fmt("  PEER_VID_CNT: t0=(%08x,%08x,%08x) t1=(%08x,%08x,%08x) delta=(%u,%u,%u)\n",
+                      d.PeerVidCnt0[0], d.PeerVidCnt0[1], d.PeerVidCnt0[2],
+                      d.PeerVidCnt1[0], d.PeerVidCnt1[1], d.PeerVidCnt1[2],
+                      d.PeerVidCnt1[0] - d.PeerVidCnt0[0],
+                      d.PeerVidCnt1[1] - d.PeerVidCnt0[1],
+                      d.PeerVidCnt1[2] - d.PeerVidCnt0[2]);
+            print_fmt("  PDF_ERRS    : count=%u", d.PdfErrCount);
+            for (uint32_t e = 0u; e < 8u && e < d.PdfErrCount; e++) {
+                print_fmt(" [r=%x w2=%08x h=%08x]", d.PdfErrLog[e][0], d.PdfErrLog[e][1], d.PdfErrLog[e][2]);
+            }
+            print_fmt("\n");
+            print_fmt("  HOST_DP_CS  : %08x %08x %08x %08x %08x | %08x %08x %08x %08x %08x\n",
+                      d.HostDpCs[0], d.HostDpCs[1], d.HostDpCs[2], d.HostDpCs[3], d.HostDpCs[4],
+                      d.HostDpCs[5], d.HostDpCs[6], d.HostDpCs[7], d.HostDpCs[8], d.HostDpCs[9]);
+            print_fmt("  PEER_DP_CS  : %08x %08x %08x %08x %08x | %08x %08x %08x %08x %08x\n",
+                      d.PeerDpCs[0], d.PeerDpCs[1], d.PeerDpCs[2], d.PeerDpCs[3], d.PeerDpCs[4],
+                      d.PeerDpCs[5], d.PeerDpCs[6], d.PeerDpCs[7], d.PeerDpCs[8], d.PeerDpCs[9]);
+        }
     } else {
-        print_fmt("Usage: usb4-status [status | start <port> [cable_hex] | stop <port> | probe <port> | apciec <port> | apciec-bringup <port> | apciec-noee <port> | apciec-ltssm <port> | cfg-read <port> <route> <space> <adp> <off> | cfg-write <port> <route> <space> <adp> <off> <val>]\n");
+        print_fmt("Usage: usb4-status [status | start <port> [cable_hex] | stop <port> | probe <port> | dp-diag <port> | dp-cnt <port> | pcie-cnt <port> | usb3-cnt <port> | peer-cfg <port> | apciec <port> | apciec-bringup <port> | apciec-noee <port> | apciec-ltssm <port> | cfg-read <port> <route> <space> <adp> <off> | cfg-write <port> <route> <space> <adp> <off> <val>]\n");
     }
 
     CloseHandle(h);

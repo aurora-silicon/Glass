@@ -420,3 +420,21 @@ ntasi_usb4_dp_dpin_mmio_offset(uint32_t dpin_index)
     }
     return kOffsets[dpin_index];
 }
+
+uint32_t
+ntasi_usb4_tmu_pack_rtr_cs0(uint32_t orig_cs0)
+{
+    uint32_t v = orig_cs0 & ~NTASI_USB4_TMU_RTR_CS_0_TD;
+    if ((v & NTASI_USB4_TMU_RTR_CS_0_FREQ_WIND_MASK) == 0u) {
+        v |= (NTASI_USB4_TMU_FREQ_WINDOW_DEFAULT << NTASI_USB4_TMU_RTR_CS_0_FREQ_WIND_SHIFT) &
+             NTASI_USB4_TMU_RTR_CS_0_FREQ_WIND_MASK;
+    }
+    return v;
+}
+
+uint32_t
+ntasi_usb4_tmu_pack_rtr_cs3(uint32_t orig_cs3, uint16_t ts_packet_interval)
+{
+    return (orig_cs3 & ~NTASI_USB4_TMU_RTR_CS_3_TS_INT_MASK) |
+           ((uint32_t)ts_packet_interval << NTASI_USB4_TMU_RTR_CS_3_TS_INT_SHIFT);
+}

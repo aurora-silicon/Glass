@@ -184,6 +184,14 @@ test_caps_bw_and_dpin_mapping(void)
     assert(ntasi_usb4_dp_dpin_mmio_offset(2u) == 0x3A8000u);
     assert(ntasi_usb4_dp_dpin_mmio_offset(3u) == 0x3B0000u);
     assert(ntasi_usb4_dp_dpin_mmio_offset(4u) == 0u);
+
+    /* USB4 TMU HiFi Bi-Directional register packing */
+    assert(ntasi_usb4_tmu_pack_rtr_cs0(0x43200335u) == 0x43200335u);
+    assert(ntasi_usb4_tmu_pack_rtr_cs0(0x48000335u) == 0x43200335u);
+    assert(ntasi_usb4_tmu_pack_rtr_cs3(0x00000000u, NTASI_USB4_TMU_RATE_HIFI) == 0x00100000u);
+    assert(ntasi_usb4_tmu_pack_rtr_cs3(0x03E80042u, NTASI_USB4_TMU_RATE_HIFI) == 0x00100042u);
+    assert(ntasi_usb4_tmu_pack_rtr_cs3(0x00100000u, NTASI_USB4_TMU_RATE_OFF) == 0x00000000u);
+    assert(((0x00100000u | NTASI_USB4_TMU_ADP_CS_6_DTS) & ~NTASI_USB4_TMU_ADP_CS_6_DTS) == 0x00100000u);
 }
 
 int

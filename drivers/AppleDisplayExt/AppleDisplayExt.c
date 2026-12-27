@@ -5164,9 +5164,17 @@ static NTSTATUS DispExtConnectSink(
             Ctx->Status.LinkRateMbps = RReq.LinkRateMbps;
             Ctx->LinkRateEnum = DispExtMbpsToRateEnum(RReq.LinkRateMbps);
         } else {
+            APPLE_TYPEC_DP_XBAR_REQUEST XbarReq;
             Ctx->LinkRateMbps = 0u;
             Ctx->LinkRateEnum = 0u;
             Ctx->Status.LinkRateMbps = 0u;
+            /* Ensure DPXBAR is routed and atc{p}-dpin{k} is active before DPTX CONNECT,
+             * including warm reconnects where dcpext does not re-issue APCALL_ACTIVATE. */
+            RtlZeroMemory(&XbarReq, sizeof(XbarReq));
+            XbarReq.PortIndex = Ctx->PortIndex;
+            XbarReq.Up = 2u;
+            (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_XBAR_LINK, &XbarReq, sizeof(XbarReq), NULL, 0);
+            Ctx->LastUsb4ActSt = (uint32_t)DispExtCallUsb4DpActive(Ctx->PortIndex, Ctx->TunnelDpIn, TRUE);
         }
     }
     Ctx->LinkAsserted = TRUE;
@@ -6512,7 +6520,8 @@ static VOID DispExtEvtIoDeviceControl(
             if (Cfg->LayerEotf != 0u)       Ctx->LayerEotf = Cfg->LayerEotf;
             Ctx->UseSetSurface = Cfg->UseSetSurface;
 
-            if (Cfg->ColorIdx != 0xFFFFFFFFu && Cfg->ColorIdx < Ctx->ColorModeCount) {
+            if (Cfg->ColorIdx != 0xFFFFFFFFu && Cfg->ColorIdx < Ctx->ColorModeCount &&
+                Cfg->ColorIdx != Ctx->ActiveColorIdx) {
                 uint8_t Req[128];
                 size_t ReqLen = asi_dcp_ib_set_mode_pack(
                     Ctx->RawTimingModes[Ctx->ActiveTimingIdx],
@@ -6523,7 +6532,13 @@ static VOID DispExtEvtIoDeviceControl(
                     Ctx->Status.LastError = rc;
                     Status = STATUS_IO_DEVICE_ERROR;
                 } else {
+                    ULONG Polls;
                     Ctx->ActiveColorIdx = Cfg->ColorIdx;
+                    for (Polls = 0; Polls < 15u; Polls++) {
+                        DispExtPumpOnce(Ctx);
+                        DispExtDrainAllRx(Ctx);
+                        DispExtSleepMs(2u);
+                    }
                 }
             }
             if (NT_SUCCESS(Status)) {

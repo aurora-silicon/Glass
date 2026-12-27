@@ -2792,6 +2792,24 @@ static BOOLEAN NhiRxPop(PAPPLE_USB4_PORT_STATE Port, uint8_t *OutPdf, uint8_t *O
     return TRUE;
 }
 
+static void Usb4AckNotification(PAPPLE_USB4_PORT_STATE Port, const uint8_t *ErrWire, uint32_t ErrLen)
+{
+    if (ErrLen < 8u) {
+        return;
+    }
+    /* USB4 Spec 6.4.2.4: Notification Acknowledgement Packet (PDF = 4, 12 bytes) */
+    uint32_t w0 = (((uint32_t)ErrWire[0] << 24) | ((uint32_t)ErrWire[1] << 16) |
+                   ((uint32_t)ErrWire[2] << 8) | ErrWire[3]) & 0x3FFFFFu;
+    uint32_t w1 = ((uint32_t)ErrWire[4] << 24) | ((uint32_t)ErrWire[5] << 16) |
+                  ((uint32_t)ErrWire[6] << 8) | ErrWire[7];
+    uint8_t ack[12];
+    ack[0] = (uint8_t)(w0 >> 24); ack[1] = (uint8_t)(w0 >> 16); ack[2] = (uint8_t)(w0 >> 8); ack[3] = (uint8_t)w0;
+    ack[4] = (uint8_t)(w1 >> 24); ack[5] = (uint8_t)(w1 >> 16); ack[6] = (uint8_t)(w1 >> 8); ack[7] = (uint8_t)w1;
+    uint32_t crc = ntasi_usb4_crc32c(ack, 8u);
+    ack[8] = (uint8_t)(crc >> 24); ack[9] = (uint8_t)(crc >> 16); ack[10] = (uint8_t)(crc >> 8); ack[11] = (uint8_t)crc;
+    (void)NhiTxSubmit(Port, USB4_PDF_NOTIFY, ack, 12u);
+}
+
 static void Usb4AckPlugEvent(PAPPLE_USB4_PORT_STATE Port, const uint8_t *EvtWire, uint32_t EvtLen)
 {
     if (EvtLen < 12u) {
@@ -3282,6 +3300,19 @@ static void Usb4HandleXDomainReq(PAPPLE_USB4_PORT_STATE Port, const uint8_t *Wir
 
 static void Usb4HandleUnsolicitedRx(PAPPLE_USB4_PORT_STATE Port, uint8_t Pdf, const uint8_t *Wire, uint32_t Len)
 {
+    if (Pdf == USB4_PDF_ERROR) {
+        uint32_t slot = Port->PdfErrCount & 7u;
+        uint32_t w2 = (Len >= 12u) ? ReadBe32(Wire + 8u) : 0u;
+        Port->PdfErrLog[slot][0] = (Len >= 8u)  ? ReadBe32(Wire + 4u) : 0u;
+        Port->PdfErrLog[slot][1] = w2;
+        Port->PdfErrLog[slot][2] = ((Len >= 4u) ? (ReadBe32(Wire + 0u) & 0xFFFFu) : 0u) | (Len << 16);
+        Port->PdfErrCount++;
+        /* USB4 Spec 6.4.2.4: ACK asynchronous USB4 notifications (e.g. DP_BW = 0x20). */
+        if ((w2 & 0xFFu) >= 0x20u) {
+            Usb4AckNotification(Port, Wire, Len);
+        }
+        return;
+    }
     if (Pdf == USB4_PDF_EVENT) {
         Usb4AckPlugEvent(Port, Wire, Len);
     } else if (Pdf == USB4_PDF_XDOMAIN_REQ) {
@@ -3336,6 +3367,19 @@ static void Usb4HandleUnsolicitedRx(PAPPLE_USB4_PORT_STATE Port, uint8_t Pdf, co
  * USB4 Configuration Channel Transactions (using AppleUsb4RouterCore.c)
  * ------------------------------------------------------------------------- */
 
+static void Usb4DrainPendingRx(PAPPLE_USB4_PORT_STATE Port)
+{
+    uint8_t rxPdf = 0;
+    uint8_t rxWire[USB4_FRAME_STRIDE];
+    uint32_t rxLen = 0;
+    for (uint32_t n = 0; n < 32u; n++) {
+        if (!NhiRxPop(Port, &rxPdf, rxWire, &rxLen)) {
+            break;
+        }
+        Usb4HandleUnsolicitedRx(Port, rxPdf, rxWire, rxLen);
+    }
+}
+
 static NTSTATUS Usb4CfgReadEx(
     PAPPLE_USB4_PORT_STATE Port,
     uint64_t Route,
@@ -3350,6 +3394,7 @@ static NTSTATUS Usb4CfgReadEx(
     if (!Port->NhiActive || WordCount == 0 || WordCount > 16u) {
         return STATUS_INVALID_PARAMETER;
     }
+    Usb4DrainPendingRx(Port);
     struct ntasi_usb4_cfg_address addr;
     addr.offset = Offset;
     addr.length = WordCount;
@@ -3448,6 +3493,7 @@ static NTSTATUS Usb4CfgWrite(
     if (!Port->NhiActive || WordCount == 0 || WordCount > 16u) {
         return STATUS_INVALID_PARAMETER;
     }
+    Usb4DrainPendingRx(Port);
     struct ntasi_usb4_cfg_address addr;
     addr.offset = Offset;
     addr.length = WordCount;
@@ -3554,6 +3600,153 @@ static NTSTATUS Usb4FindPortCap(
     return STATUS_NOT_FOUND;
 }
 
+static NTSTATUS Usb4FindSwitchCap(PAPPLE_USB4_PORT_STATE Port, uint64_t Route,
+                                  uint8_t WantCapId, uint16_t *OutOffset)
+{
+    uint32_t cs1 = 0;
+    NTSTATUS st = Usb4CfgRead32(Port, Route, NTASI_USB4_CFG_SWITCH, 0, 1u, &cs1);
+    if (!NT_SUCCESS(st)) {
+        return st;
+    }
+    uint16_t cap = (uint16_t)(cs1 & 0xFFu);
+    for (int hop = 0; hop < 32 && cap != 0u; hop++) {
+        uint32_t hdr = 0;
+        st = Usb4CfgRead32(Port, Route, NTASI_USB4_CFG_SWITCH, 0, cap, &hdr);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+        uint8_t capId = (uint8_t)((hdr >> 8) & 0xFFu);
+        if (capId == WantCapId) {
+            *OutOffset = cap;
+            return STATUS_SUCCESS;
+        }
+        uint16_t next = (uint16_t)(hdr & 0xFFu);
+        if (next == cap || next == 0xFFu) {
+            break;
+        }
+        cap = next;
+    }
+    return STATUS_NOT_FOUND;
+}
+
+static void Usb4SetLaneTmuDts(PAPPLE_USB4_PORT_STATE Port, uint64_t Route, uint8_t LanePort, BOOLEAN Disable)
+{
+    uint16_t tmuCap = 0u;
+    if (LanePort == 0u || !NT_SUCCESS(Usb4FindPortCap(Port, Route, LanePort, NTASI_USB4_ADP_CAP_TMU, &tmuCap))) {
+        return;
+    }
+    if (Disable) {
+        uint32_t cs3 = 0u;
+        if (NT_SUCCESS(Usb4CfgRead32(Port, Route, NTASI_USB4_CFG_PORT, LanePort,
+                                     (uint16_t)(tmuCap + NTASI_USB4_TMU_ADP_CS_3), &cs3)) &&
+            (cs3 & NTASI_USB4_TMU_ADP_CS_3_UDM) != 0u) {
+            (void)Usb4CfgWrite32(Port, Route, NTASI_USB4_CFG_PORT, LanePort,
+                                 (uint16_t)(tmuCap + NTASI_USB4_TMU_ADP_CS_3),
+                                 cs3 & ~NTASI_USB4_TMU_ADP_CS_3_UDM);
+        }
+    }
+    uint32_t cs6 = 0u;
+    if (NT_SUCCESS(Usb4CfgRead32(Port, Route, NTASI_USB4_CFG_PORT, LanePort,
+                                 (uint16_t)(tmuCap + NTASI_USB4_TMU_ADP_CS_6), &cs6))) {
+        uint32_t nextCs6 = Disable
+            ? (cs6 | NTASI_USB4_TMU_ADP_CS_6_DTS)
+            : (cs6 & ~NTASI_USB4_TMU_ADP_CS_6_DTS);
+        if (nextCs6 != cs6) {
+            (void)Usb4CfgWrite32(Port, Route, NTASI_USB4_CFG_PORT, LanePort,
+                                 (uint16_t)(tmuCap + NTASI_USB4_TMU_ADP_CS_6), nextCs6);
+        }
+    }
+}
+
+static NTSTATUS Usb4SetRouterTmuRate(PAPPLE_USB4_PORT_STATE Port, uint64_t Route, uint16_t TsInterval)
+{
+    uint16_t tmuCap = 0u;
+    NTSTATUS st = Usb4FindSwitchCap(Port, Route, NTASI_USB4_SWITCH_CAP_TMU, &tmuCap);
+    if (!NT_SUCCESS(st)) {
+        return st;
+    }
+    if (TsInterval != NTASI_USB4_TMU_RATE_OFF) {
+        uint32_t cs0 = 0u, cs15 = 0u;
+        if (NT_SUCCESS(Usb4CfgRead32(Port, Route, NTASI_USB4_CFG_SWITCH, 0,
+                                     (uint16_t)(tmuCap + NTASI_USB4_TMU_RTR_CS_0), &cs0))) {
+            uint32_t nextCs0 = ntasi_usb4_tmu_pack_rtr_cs0(cs0);
+            if (nextCs0 != cs0) {
+                (void)Usb4CfgWrite32(Port, Route, NTASI_USB4_CFG_SWITCH, 0,
+                                     (uint16_t)(tmuCap + NTASI_USB4_TMU_RTR_CS_0), nextCs0);
+            }
+        }
+        if (NT_SUCCESS(Usb4CfgRead32(Port, Route, NTASI_USB4_CFG_SWITCH, 0,
+                                     (uint16_t)(tmuCap + NTASI_USB4_TMU_RTR_CS_15), &cs15)) &&
+            (cs15 & NTASI_USB4_TMU_RTR_CS_15_AVG_MASK) == 0u) {
+            (void)Usb4CfgWrite32(Port, Route, NTASI_USB4_CFG_SWITCH, 0,
+                                 (uint16_t)(tmuCap + NTASI_USB4_TMU_RTR_CS_15),
+                                 (cs15 & ~NTASI_USB4_TMU_RTR_CS_15_AVG_MASK) | NTASI_USB4_TMU_RTR_CS_15_DEFAULT_AVG);
+        }
+    }
+    uint32_t cs3 = 0u;
+    st = Usb4CfgRead32(Port, Route, NTASI_USB4_CFG_SWITCH, 0,
+                       (uint16_t)(tmuCap + NTASI_USB4_TMU_RTR_CS_3), &cs3);
+    if (NT_SUCCESS(st)) {
+        uint32_t nextCs3 = ntasi_usb4_tmu_pack_rtr_cs3(cs3, TsInterval);
+        if (nextCs3 != cs3) {
+            st = Usb4CfgWrite32(Port, Route, NTASI_USB4_CFG_SWITCH, 0,
+                                (uint16_t)(tmuCap + NTASI_USB4_TMU_RTR_CS_3), nextCs3);
+        }
+    }
+    return st;
+}
+
+static void Usb4EnableLinkTmuHiFiBi(
+    PAPPLE_USB4_PORT_STATE Port,
+    uint64_t ParentRoute,
+    uint8_t ParentDownLane,
+    uint64_t ChildRoute,
+    uint8_t ChildUpLane
+)
+{
+    /*
+     * On Gen 4 (80 Gbps) links such as Apple T6050 ACIO <-> Intel Barlow Ridge,
+     * the downstream lane's upstream TS responder can stay half-open after cold
+     * link-up if TMU is enabled directly. Quiescing TSPacketInterval=0 on both
+     * routers, pulsing TMU_ADP_CS_6.DTS (1 -> 0) on both lane adapters, and then
+     * arming Child before Parent cleanly resets the lane TMU FSMs and locks
+     * Grandmaster TimeOffset / FreqOffset / PropagationDelay immediately.
+     */
+    (void)Usb4SetRouterTmuRate(Port, ParentRoute, NTASI_USB4_TMU_RATE_OFF);
+    (void)Usb4SetRouterTmuRate(Port, ChildRoute, NTASI_USB4_TMU_RATE_OFF);
+    Usb4SetLaneTmuDts(Port, ParentRoute, ParentDownLane, TRUE);
+    Usb4SetLaneTmuDts(Port, ChildRoute, ChildUpLane, TRUE);
+    for (int w = 0; w < 6; w++) {
+        DelayUs(5000u);
+        RtkitDrainMailbox(Port);
+        Usb4DrainPendingRx(Port);
+    }
+    Usb4SetLaneTmuDts(Port, ParentRoute, ParentDownLane, FALSE);
+    Usb4SetLaneTmuDts(Port, ChildRoute, ChildUpLane, FALSE);
+    NTSTATUS sChild  = Usb4SetRouterTmuRate(Port, ChildRoute, NTASI_USB4_TMU_RATE_HIFI);
+    NTSTATUS sParent = Usb4SetRouterTmuRate(Port, ParentRoute, NTASI_USB4_TMU_RATE_HIFI);
+
+    uint32_t cOffLo = 0u, cOffHi = 0u, cDelay = 0u;
+    if (NT_SUCCESS(sParent) && NT_SUCCESS(sChild)) {
+        for (int w = 0; w < 6; w++) {
+            DelayUs(5000u);
+            RtkitDrainMailbox(Port);
+            Usb4DrainPendingRx(Port);
+        }
+        uint16_t cCap = 0u;
+        if (NT_SUCCESS(Usb4FindSwitchCap(Port, ChildRoute, NTASI_USB4_SWITCH_CAP_TMU, &cCap))) {
+            (void)Usb4CfgRead32(Port, ChildRoute, NTASI_USB4_CFG_SWITCH, 0, (uint16_t)(cCap + 4u), &cOffLo);
+            (void)Usb4CfgRead32(Port, ChildRoute, NTASI_USB4_CFG_SWITCH, 0, (uint16_t)(cCap + 5u), &cOffHi);
+            (void)Usb4CfgRead32(Port, ChildRoute, NTASI_USB4_CFG_SWITCH, 0, (uint16_t)(cCap + 10u), &cDelay);
+        }
+    }
+    USB4_LOG(DPFLTR_INFO_LEVEL,
+             "port%u: TMU HiFi-Bi 0x%llx(adp%u)->0x%llx(adp%u) st=0x%08x/0x%08x off=%08x_%08x delay=0x%08x\n",
+             Port->PortIndex, (unsigned long long)ParentRoute, ParentDownLane,
+             (unsigned long long)ChildRoute, ChildUpLane,
+             (uint32_t)sParent, (uint32_t)sChild, cOffHi, cOffLo, cDelay);
+}
+
 /* RouterCore callback glue */
 static int RouterCoreSwitchRead(void *Context, uint64_t Route, uint8_t Space,
                                 uint16_t Offset, uint8_t Length, uint32_t *Words)
@@ -3581,7 +3774,7 @@ static int RouterCorePoll32(void *Context, uint64_t Route, uint8_t AdapterPort,
 {
     PAPPLE_USB4_PORT_STATE port = (PAPPLE_USB4_PORT_STATE)Context;
     uint32_t cur = 0;
-    for (int i = 0; i < 100; i++) {
+    for (int i = 0; i < 400; i++) {
         if (NT_SUCCESS(Usb4CfgRead32(port, Route, Space, AdapterPort, Offset, &cur))) {
             if ((cur & Mask) == (Value & Mask)) {
                 return 0;
@@ -4287,6 +4480,7 @@ static void Usb4ProbeDepth2Routers(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_P
             rops.write32 = RouterCoreWrite32;
             rops.poll32 = RouterCorePoll32;
             (void)ntasi_usb4_router_configure(&rops, Port, d2Route, 1);
+            Usb4EnableLinkTmuHiFiBi(Port, d1Route, dl, d2Route, d2UpLane);
         }
 
         /* Scan Depth-2 router adapters for PCIE_UP, USB3_UP, and DP_OUT */
@@ -4753,6 +4947,13 @@ static void Usb4DpTunnelProbeAndService(PAPPLE_USB4_PORT_STATE Port)
     Port->DpTunnel.PeerRoute     = targetRoute;
     Port->DpTunnel.D1DownLane    = targetD1DownLane;
     Port->DpTunnel.D2UpLane      = targetD2UpLane;
+
+    /* 0. Ensure USB4 HiFi Bi-Directional TMU is active along the DP tunnel path
+     * (USB4 Spec 7.5 & 10.2: DP OUT discards video packets if Router TMU is off/unsynced). */
+    Usb4EnableLinkTmuHiFiBi(Port, 0u, Port->HostLanePort, d1Route, Port->PeerUpLanePort);
+    if (targetDepth == 2u) {
+        Usb4EnableLinkTmuHiFiBi(Port, d1Route, targetD1DownLane, targetRoute, targetD2UpLane);
+    }
 
     /* 1. Apple SSC offset (1500) on Peer DP OUT TMU capability word +6 */
     {
@@ -5261,7 +5462,14 @@ static void Usb4ProbeLinkAndTunnels(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_
             rops.read32 = RouterCoreRead32;
             rops.write32 = RouterCoreWrite32;
             rops.poll32 = RouterCorePoll32;
-            (void)ntasi_usb4_router_configure(&rops, Port, peerRoute, 1);
+            int rcfg = ntasi_usb4_router_configure(&rops, Port, peerRoute, 1);
+            uint32_t pCs5 = 0u, pCs6 = 0u;
+            (void)Usb4CfgRead32(Port, peerRoute, NTASI_USB4_CFG_SWITCH, 0, 5u, &pCs5);
+            (void)Usb4CfgRead32(Port, peerRoute, NTASI_USB4_CFG_SWITCH, 0, 6u, &pCs6);
+            USB4_LOG(DPFLTR_INFO_LEVEL,
+                     "port%u: peer router_configure rc=%d cs5=0x%08x cs6=0x%08x\n",
+                     Port->PortIndex, rcfg, pCs5, pCs6);
+            Usb4EnableLinkTmuHiFiBi(Port, 0u, Port->HostLanePort, peerRoute, Port->PeerUpLanePort);
         }
 
         /* Scan downstream router adapters for USB3 Upstream, PCIe Upstream, and DP OUT */
@@ -6323,6 +6531,9 @@ VOID AppleUsb4EvtIoDeviceControl(
                 } else if (IoControlCode == IOCTL_APPLE_USB4_CFG_READ) {
                     st = Usb4CfgRead32(&ctx->Ports[localReq.PortIndex], localReq.Route,
                                        localReq.Space, localReq.AdapterPort, localReq.Offset, &resp->Value);
+                } else if (localReq.Space == NTASI_USB4_CFG_HOPS) {
+                    /* Space 0 hop entries must be written atomically as 2-dword pairs. */
+                    st = STATUS_INVALID_PARAMETER;
                 } else {
                     st = Usb4CfgWrite32(&ctx->Ports[localReq.PortIndex], localReq.Route,
                                         localReq.Space, localReq.AdapterPort, localReq.Offset, localReq.Value);
@@ -6484,6 +6695,130 @@ VOID AppleUsb4EvtIoDeviceControl(
             WdfWaitLockRelease(ctx->Lock);
             info = sizeof(*resp);
             st = STATUS_SUCCESS;
+        }
+        break;
+    }
+
+    case IOCTL_APPLE_USB4_DP_DIAG: {
+        APPLE_USB4_PORT_REQUEST *req = NULL;
+        APPLE_USB4_DP_DIAG *resp = NULL;
+        st = WdfRequestRetrieveInputBuffer(Request, sizeof(*req), (PVOID *)&req, NULL);
+        if (NT_SUCCESS(st)) {
+            APPLE_USB4_PORT_REQUEST localReq = *req;
+            st = WdfRequestRetrieveOutputBuffer(Request, sizeof(*resp), (PVOID *)&resp, NULL);
+            if (NT_SUCCESS(st)) {
+                if (localReq.PortIndex >= APPLE_USB4_MAX_PORTS || !ctx->Ports[localReq.PortIndex].Present) {
+                    st = STATUS_INVALID_PARAMETER;
+                } else {
+                    RtlZeroMemory(resp, sizeof(*resp));
+                    resp->Version   = 1u;
+                    resp->PortIndex = localReq.PortIndex;
+                    resp->Flags     = localReq.Flags;
+                    WdfWaitLockAcquire(ctx->Lock, NULL);
+                    if (ctx->Stopping) {
+                        st = STATUS_DEVICE_NOT_READY;
+                    } else {
+                        PAPPLE_USB4_PORT_STATE port = &ctx->Ports[localReq.PortIndex];
+                        resp->TunnelActive = port->DpTunnel.Active ? 1u : 0u;
+                        uint32_t dIdx = port->DpTunnel.DpInIndex;
+                        if (port->Powered && port->CioResetDone &&
+                            dIdx < NTASI_APPLE_DPIN_MAX_INSTANCES && port->DpInRegs[dIdx] != NULL) {
+                            for (uint32_t i = 0u; i < 16u; i++) {
+                                resp->DpinRegs[i] = RegRead32(port->DpInRegs[dIdx], i * 4u);
+                            }
+                        }
+                        if (port->NhiActive && port->PeerPresent && !port->PeerIsXDomain) {
+                            uint64_t d1Route = (uint64_t)port->HostLanePort;
+                            uint16_t hTmu = 0u, pTmu = 0u;
+                            BOOLEAN haveHTmu = NT_SUCCESS(Usb4FindSwitchCap(port, 0u, NTASI_USB4_SWITCH_CAP_TMU, &hTmu));
+                            BOOLEAN havePTmu = NT_SUCCESS(Usb4FindSwitchCap(port, d1Route, NTASI_USB4_SWITCH_CAP_TMU, &pTmu));
+                            if (localReq.Flags == 3u) {
+                                struct ntasi_usb4_router_ops rops;
+                                rops.read32 = RouterCoreRead32;
+                                rops.write32 = RouterCoreWrite32;
+                                rops.poll32 = RouterCorePoll32;
+                                resp->RouterCfgRc = ntasi_usb4_router_configure(&rops, port, d1Route, 1);
+                            }
+                            (void)Usb4CfgRead32(port, 0u, NTASI_USB4_CFG_SWITCH, 0, 5u, &resp->HostRouterCs5);
+                            (void)Usb4CfgRead32(port, 0u, NTASI_USB4_CFG_SWITCH, 0, 6u, &resp->HostRouterCs6);
+                            (void)Usb4CfgRead32(port, d1Route, NTASI_USB4_CFG_SWITCH, 0, 5u, &resp->PeerRouterCs5);
+                            (void)Usb4CfgRead32(port, d1Route, NTASI_USB4_CFG_SWITCH, 0, 6u, &resp->PeerRouterCs6);
+                            if (haveHTmu) {
+                                (void)Usb4CfgRead(port, 0u, NTASI_USB4_CFG_SWITCH, 0, hTmu, 4u, resp->HostTmuCs);
+                            }
+                            if (havePTmu) {
+                                (void)Usb4CfgRead(port, d1Route, NTASI_USB4_CFG_SWITCH, 0, pTmu, 4u, resp->PeerTmuCs);
+                                (void)Usb4CfgRead(port, d1Route, NTASI_USB4_CFG_SWITCH, 0,
+                                                  (uint16_t)(pTmu + 4u), 4u, resp->PeerTmuOffset);
+                            }
+                            if (haveHTmu && havePTmu) {
+                                (void)Usb4CfgRead(port, 0u, NTASI_USB4_CFG_SWITCH, 0,
+                                                  (uint16_t)(hTmu + NTASI_USB4_TMU_RTR_CS_1), 2u, resp->HostTmuLocalTime);
+                                (void)Usb4CfgRead(port, d1Route, NTASI_USB4_CFG_SWITCH, 0,
+                                                  (uint16_t)(pTmu + NTASI_USB4_TMU_RTR_CS_1), 2u, resp->PeerTmuLocalTime);
+                            }
+                            if (port->DpTunnel.Active) {
+                                uint8_t hAdp = port->DpTunnel.HostDpInPort;
+                                uint8_t pLane = port->PeerUpLanePort;
+                                uint8_t pOut = port->DpTunnel.PeerDpOutPort;
+                                uint64_t pRoute = port->DpTunnel.PeerRoute;
+                                uint16_t hHopOff = (uint16_t)(NTASI_USB4_DP_ADP_VIDEO_HOP_ID * 2u);
+                                uint16_t pHopOff = (uint16_t)(port->DpTunnel.Plan.video_lane_hop * 2u);
+                                for (uint16_t k = 0u; k < 10u; k++) {
+                                    (void)Usb4CfgRead32(port, 0u, NTASI_USB4_CFG_PORT, hAdp,
+                                                        (uint16_t)(port->DpTunnel.HostDpCap + k), &resp->HostDpCs[k]);
+                                    (void)Usb4CfgRead32(port, pRoute, NTASI_USB4_CFG_PORT, pOut,
+                                                        (uint16_t)(port->DpTunnel.PeerDpCap + k), &resp->PeerDpCs[k]);
+                                }
+                                (void)Usb4CfgRead(port, 0u, NTASI_USB4_CFG_HOPS, hAdp, hHopOff, 2u, resp->HostVidHop);
+                                (void)Usb4CfgRead(port, d1Route, NTASI_USB4_CFG_HOPS, pLane, pHopOff, 2u, resp->PeerVidHop);
+                                /* NEVER overwrite live Valid=1 Space-0 on Apple Host Router (route=0) --
+                                 * ACIO RTKit hangs (STATUS_IO_TIMEOUT). Only toggle CounterEnable on
+                                 * Peer (d1Route) when explicitly requested:
+                                 *   Flags == 2: Peer Lane 1 DP Video Hop (10)
+                                 *   Flags == 4: Peer Lane 1 PCIe Hop (9)
+                                 *   Flags == 5: Peer Lane 1 USB3 Hop (8) */
+                                if (localReq.Flags == 2u || localReq.Flags == 4u || localReq.Flags == 5u) {
+                                    uint16_t targetHopOff = pHopOff;
+                                    if (localReq.Flags == 4u) targetHopOff = 9u * 2u;
+                                    else if (localReq.Flags == 5u) targetHopOff = 8u * 2u;
+                                    uint32_t targetHop[2] = { 0u, 0u };
+                                    NTSTATUS sTR = Usb4CfgRead(port, d1Route, NTASI_USB4_CFG_HOPS, pLane, targetHopOff, 2u, targetHop);
+                                    resp->PeerVidHop[0] = targetHop[0];
+                                    resp->PeerVidHop[1] = targetHop[1];
+                                    BOOLEAN pEnabled = FALSE;
+                                    (void)Usb4CfgRead(port, d1Route, NTASI_USB4_CFG_COUNTERS, pLane, 0u, 3u, resp->PeerPreCnt);
+                                    uint32_t zeros[3] = { 0u, 0u, 0u };
+                                    resp->CounterClearStatus = (uint32_t)Usb4CfgWrite(port, d1Route, NTASI_USB4_CFG_COUNTERS, pLane, 0u, 3u, zeros);
+                                    if (NT_SUCCESS(sTR)) {
+                                        uint32_t w[2] = { targetHop[0], (targetHop[1] & ~(0x7FFu << 12)) | (1u << 23) };
+                                        NTSTATUS se = Usb4CfgWrite(port, d1Route, NTASI_USB4_CFG_HOPS, pLane, targetHopOff, 2u, w);
+                                        resp->CounterEnableStatus[0] = (uint32_t)se;
+                                        pEnabled = NT_SUCCESS(se);
+                                    } else {
+                                        resp->CounterEnableStatus[0] = (uint32_t)sTR;
+                                    }
+                                    resp->CounterReadStatus[0] = (uint32_t)Usb4CfgRead(port, d1Route, NTASI_USB4_CFG_COUNTERS, pLane, 0u, 3u, resp->PeerVidCnt0);
+                                    for (int w = 0; w < 20; w++) {
+                                        DelayUs(5000u);
+                                        RtkitDrainMailbox(port);
+                                        Usb4DrainPendingRx(port);
+                                    }
+                                    resp->CounterReadStatus[1] = (uint32_t)Usb4CfgRead(port, d1Route, NTASI_USB4_CFG_COUNTERS, pLane, 0u, 3u, resp->PeerVidCnt1);
+                                    if (pEnabled) {
+                                        resp->CounterEnableStatus[1] = (uint32_t)Usb4CfgWrite(port, d1Route, NTASI_USB4_CFG_HOPS, pLane, targetHopOff, 2u, targetHop);
+                                    }
+                                }
+                            }
+                            resp->PdfErrCount = port->PdfErrCount;
+                            RtlCopyMemory(resp->PdfErrLog, port->PdfErrLog, sizeof(resp->PdfErrLog));
+                        }
+                        info = sizeof(*resp);
+                        st = STATUS_SUCCESS;
+                    }
+                    WdfWaitLockRelease(ctx->Lock);
+                }
+            }
         }
         break;
     }

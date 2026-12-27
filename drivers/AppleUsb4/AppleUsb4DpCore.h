@@ -128,6 +128,30 @@
 #define NTASI_APPLE_DPIN_REG_ACK                0x10u
 #define NTASI_APPLE_DPIN_ACK_INACTIVE           (1u << 0)
 
+/* USB4 Router & Lane Adapter TMU Capability Registers (USB4 Spec Section 7.5) */
+#define NTASI_USB4_TMU_RTR_CS_0                 0x00u
+#define NTASI_USB4_TMU_RTR_CS_0_FREQ_WIND_MASK  (0x7FFu << 16)
+#define NTASI_USB4_TMU_RTR_CS_0_FREQ_WIND_SHIFT 16u
+#define NTASI_USB4_TMU_RTR_CS_0_TD              (1u << 27)
+#define NTASI_USB4_TMU_RTR_CS_0_UCAP            (1u << 30)
+#define NTASI_USB4_TMU_RTR_CS_1                 0x01u
+#define NTASI_USB4_TMU_RTR_CS_2                 0x02u
+#define NTASI_USB4_TMU_RTR_CS_3                 0x03u
+#define NTASI_USB4_TMU_RTR_CS_3_TS_INT_MASK     (0xFFFFu << 16)
+#define NTASI_USB4_TMU_RTR_CS_3_TS_INT_SHIFT    16u
+#define NTASI_USB4_TMU_RTR_CS_15                0x0Fu
+#define NTASI_USB4_TMU_RTR_CS_15_AVG_MASK       0x00FFFFFFu
+#define NTASI_USB4_TMU_RTR_CS_15_DEFAULT_AVG    0x00208208u
+#define NTASI_USB4_TMU_FREQ_WINDOW_DEFAULT      800u
+#define NTASI_USB4_TMU_RATE_OFF                 0u
+#define NTASI_USB4_TMU_RATE_HIFI                16u
+#define NTASI_USB4_TMU_RATE_LOWRES              1000u
+
+#define NTASI_USB4_TMU_ADP_CS_3                 0x03u
+#define NTASI_USB4_TMU_ADP_CS_3_UDM             (1u << 29)
+#define NTASI_USB4_TMU_ADP_CS_6                 0x06u
+#define NTASI_USB4_TMU_ADP_CS_6_DTS             (1u << 1)
+
 #define NTASI_APPLE_DPIN_MAX_INSTANCES          4u
 #define NTASI_APPLE_DPIN_MMIO_SIZE              0x4000u
 
@@ -233,5 +257,9 @@ int ntasi_usb4_dp_dpin_index_from_port(
     uint32_t *out_index
 );
 uint32_t ntasi_usb4_dp_dpin_mmio_offset(uint32_t dpin_index);
+
+/* USB4 HiFi Bi-Directional TMU register packing helpers (USB4 Spec Section 7.5). */
+uint32_t ntasi_usb4_tmu_pack_rtr_cs0(uint32_t orig_cs0);
+uint32_t ntasi_usb4_tmu_pack_rtr_cs3(uint32_t orig_cs3, uint16_t ts_packet_interval);
 
 #endif /* NTASI_APPLE_USB4_DP_CORE_H */
