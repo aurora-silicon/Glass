@@ -82,7 +82,10 @@ Provider = %ProviderName%
 ;   unanswered keeps the SMC from going idle for a SoC sleep.
 ; 0.7.14.0: a charge limit no longer switches the forced discharge on, and the
 ;   last one set in Windows is put back after a restart.
-DriverVer = 12/27/2026,0.7.14.1
+; 0.7.14.2: support T6050 (M5 Pro, FVer=2) lowercase fan mode keys ("F<n>md")
+;   alongside legacy "F<n>Md", fixing autonomous thermal fan ramp-up and
+;   SET_FAN_TARGET / SET_FAN_AUTO on J714s.
+DriverVer = 12/28/2026,0.7.14.2
 CatalogFile = AppleSmcGpio.cat
 PnpLockdown = 1
 

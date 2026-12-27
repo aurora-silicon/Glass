@@ -1846,6 +1846,24 @@ AppleSmcGpioFanKey(
     return STATUS_SUCCESS;
 }
 
+/*
+ * Resolve a fan's mode key: M1-M4 expose "F<n>Md", while M5 Pro / T6050
+ * (FVer=2) exposes lowercase "F<n>md" (ui8, size 1). Probe "Md" first and
+ * fail closed unless the matched key has firmware width 1.
+ */
+static NTSTATUS
+AppleSmcGpioFanModeKey(
+    PAPPLE_SMCGPIO_CONTEXT Context,
+    ULONG FanIndex,
+    uint32_t *KeyOut
+    )
+{
+    NTSTATUS status = AppleSmcGpioFanKey(Context, FanIndex, "Md", 1u, KeyOut);
+    if (NT_SUCCESS(status))
+        return status;
+    return AppleSmcGpioFanKey(Context, FanIndex, "md", 1u, KeyOut);
+}
+
 /* Pure-integer IEEE-754 binary32 decoders/encoders (/kernel build has no FP). */
 static BOOLEAN
 AppleSmcGpioFloatToScaledInt(
@@ -2041,7 +2059,7 @@ AppleSmcGpioFanSetAutoLocked(
     UCHAR mode = APPLE_SMC_FAN_MODE_AUTO;
     NTSTATUS status;
 
-    status = AppleSmcGpioFanKey(Context, FanIndex, "Md", 1u, &mdKey);
+    status = AppleSmcGpioFanModeKey(Context, FanIndex, &mdKey);
     if (!NT_SUCCESS(status))
         return status;
     status = AppleSmcHwWriteSmall(&Context->Hw, mdKey, &mode, 1u);
@@ -2074,7 +2092,7 @@ AppleSmcGpioFanSetTargetBitsLocked(
     if (!ntasi_smc_fan_target_bits_valid(TargetRpmBits))
         return STATUS_INVALID_PARAMETER;
 
-    status = AppleSmcGpioFanKey(Context, FanIndex, "Md", 1u, &mdKey);
+    status = AppleSmcGpioFanModeKey(Context, FanIndex, &mdKey);
     if (!NT_SUCCESS(status))
         return status;
     status = AppleSmcGpioFanKey(Context, FanIndex, "Tg", 4u, &tgKey);
