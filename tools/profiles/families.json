@@ -21,8 +21,10 @@
     "storage": [
       "nvme"
     ],
+    "halext": [
+      "aic-hal"
+    ],
     "oobe": [
-      "aic-hal",
       "pmp",
       "cpufreq-pep",
       "tso",
@@ -40,7 +42,10 @@
       "mtp-hid",
       "typec",
       "usb4",
-      "usb4-net"
+      "usb4-net",
+      "sep-attest",
+      "bcm-bluetooth",
+      "centauri-hfp-audio"
     ],
     "post_setup": [
       "agx-wddm",
@@ -49,16 +54,20 @@
       "dp-audio",
       "mca-audio",
       "aop-audio",
-      "centauri-hfp-audio",
-      "bcm-bluetooth",
       "mesa-bio",
       "isp",
       "aop-sensors",
       "sdhost",
       "ane",
       "avd",
-      "ave",
-      "sep-attest"
+      "ave"
+    ]
+  },
+  "installer_package_groups": {
+    "centauri-wireless": [
+      "centauri-bus",
+      "centauri-wifi",
+      "centauri-bluetooth"
     ]
   },
   "form_factors": {

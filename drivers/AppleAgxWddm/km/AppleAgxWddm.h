@@ -4561,6 +4561,30 @@ typedef struct _AGXW_ADAPTER {
      * (DeviceLock, appended at tail; all earlier crash-forensics offsets frozen). */
     ULONG NonPrimaryCpuVisibleWbShadowCount;
     ULONG NonPrimaryCpuVisibleWcShadowCount;
+    /* v143: intrusive primary-only allocation list (DeviceLock), primary pool
+     * lease-failure latch, unconditional primary lifecycle counters, and
+     * Open/Close/Destroy DDI error latches (appended strictly at tail; all
+     * earlier crash-forensics offsets remain frozen). */
+    PAGXW_ALLOCATION PrimaryAllocationHead;
+    volatile LONG PrimaryPoolLeaseFailures;
+    volatile LONG PrimaryPoolLastFailureStatus;
+    volatile LONG PrimaryPoolLastFailurePages;
+    volatile LONG PrimaryCreateCount;
+    volatile LONG PrimaryDestroyCalls;
+    volatile LONG PrimaryDestroyFreed;
+    volatile LONG PrimaryDestroyDeferred;
+    volatile LONG PrimaryDestroyReaped;
+    volatile LONG OpenAllocationErrorCount;
+    volatile LONG OpenAllocationLastErrorStatus;
+    volatile LONG OpenAllocationLastErrorArgs;
+    volatile LONG CloseAllocationCalls;
+    volatile LONG CloseAllocationPrimaryCalls;
+    volatile LONG CloseAllocationErrorCount;
+    volatile LONG CloseAllocationLastErrorStatus;
+    volatile LONG CloseAllocationLastErrorArgs;
+    volatile LONG DestroyAllocationErrorCount;
+    volatile LONG DestroyAllocationLastErrorStatus;
+    volatile LONG DestroyAllocationLastErrorArgs;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* AgxwLoadTunables runs with a provisional G14 identity. Resolve auto
@@ -6778,7 +6802,8 @@ VOID AgxwDereferenceDisplayPhysicalPagesLocked(
 struct agxw_paging_diagnostics;
 VOID AgxwFillMemoryDiagnostics(
     _Inout_ PAGXW_ADAPTER Adapter,
-    _Inout_ struct agxw_paging_diagnostics *Diagnostics);
+    _Inout_ struct agxw_paging_diagnostics *Diagnostics,
+    _In_ SIZE_T OutputSize);
 /* v51 diagnostics: adoption counters plus the on-demand bounded read of the
  * latched scanout page vector.  PASSIVE only; takes DeviceLock briefly. */
 VOID AgxwFillAdoptionDiagnostics(

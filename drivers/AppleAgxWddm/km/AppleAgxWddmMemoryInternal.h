@@ -197,6 +197,11 @@ struct _AGXW_ALLOCATION {
     SIZE_T CpuAuthShadowMaxPage;
     struct _AGXW_ALLOCATION *CpuAuthShadowPrev;
     struct _AGXW_ALLOCATION *CpuAuthShadowNext;
+    /* v143: O(1) intrusive primary-only doubly-linked list (DeviceLock),
+     * linked iff Plan.primary != 0 so QueryAdapterInfo never walks
+     * AllocationList across thousands of non-primary allocations. */
+    struct _AGXW_ALLOCATION *PrimaryPrev;
+    struct _AGXW_ALLOCATION *PrimaryNext;
 };
 
 typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
@@ -355,6 +360,11 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
     PVOID Cpu[AGXW_G17_PRIMARY_PAGES_MAX];
     uint64_t Physical[AGXW_G17_PRIMARY_PAGES_MAX];
     ULONG Leased;
+    ULONG HighWaterPages;
+    ULONG ActiveLeaseCount;
+    ULONG LeaseSuccessCount;
+    ULONG LeaseReleaseCount;
+    ULONG NonContiguousLeaseCount;
     AGXW_STANDARD_SNAPSHOT Snapshots[2];
     uint64_t SnapshotSerial;
     /* Fix (b) visibility (AgxwSnapshotCopyV1), under DeviceLock. */
