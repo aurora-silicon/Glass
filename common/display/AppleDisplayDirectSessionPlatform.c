@@ -5094,9 +5094,10 @@ static BOOLEAN J813sExternalRam(PDIRECT_SESSION_CONTEXT C, uint64_t Pa)
     }
     return FALSE;
 }
-NTSTATUS AppleDisplayDirectScanoutMap(const uint64_t *Pages, uint32_t Count,
-    uint32_t Width, uint32_t Height, uint32_t Stride, uint32_t Format,
-    APPLE_DISPLAY_SCANOUT_HANDLE *Handle, uint64_t *Dva)
+/* ChromaOffset 0 is a desktop surface, anything else a video surface. */
+static NTSTATUS J813sScanoutMap(const uint64_t *Pages, uint32_t Count,
+    uint32_t Width, uint32_t Height, uint32_t Stride, uint32_t ChromaOffset,
+    uint32_t Format, APPLE_DISPLAY_SCANOUT_HANDLE *Handle, uint64_t *Dva)
 {
     PDIRECT_SESSION_RUN Run = J813sOwner;
     uint64_t *Copy, Token = 0;
@@ -5126,8 +5127,11 @@ NTSTATUS AppleDisplayDirectScanoutMap(const uint64_t *Pages, uint32_t Count,
         Core = asi_direct_external_acquire(&Run->External, Run->Session,
                                          &Run->Owner);
         if (Core == 0)
-            Core = asi_direct_external_map(&Run->External, Copy, Count, Width,
-                Height, Stride, Format, &Token, Dva);
+            Core = ChromaOffset != 0 ?
+                asi_direct_external_map_video(&Run->External, Copy, Count,
+                    Width, Height, Stride, ChromaOffset, Format, &Token, Dva) :
+                asi_direct_external_map(&Run->External, Copy, Count, Width,
+                    Height, Stride, Format, &Token, Dva);
         InterlockedExchange(&Run->ExternalOwned, Run->External.active ? 1 : 0);
         *Handle = (APPLE_DISPLAY_SCANOUT_HANDLE)(ULONG_PTR)Token;
         Status = J813sExternalStatus(Core);
@@ -5137,11 +5141,29 @@ Done:
     ExFreePoolWithTag(Copy, J813S_TAG);
     return Status;
 }
-NTSTATUS AppleDisplayDirectScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
-    uint32_t *SwapId)
+NTSTATUS AppleDisplayDirectScanoutMap(const uint64_t *Pages, uint32_t Count,
+    uint32_t Width, uint32_t Height, uint32_t Stride, uint32_t Format,
+    APPLE_DISPLAY_SCANOUT_HANDLE *Handle, uint64_t *Dva)
+{
+    return J813sScanoutMap(Pages, Count, Width, Height, Stride, 0u, Format,
+                           Handle, Dva);
+}
+NTSTATUS AppleDisplayDirectScanoutMapVideo(const uint64_t *Pages,
+    uint32_t Count, uint32_t Width, uint32_t Height, uint32_t Stride,
+    uint32_t ChromaOffset, uint32_t Format,
+    APPLE_DISPLAY_SCANOUT_HANDLE *Handle, uint64_t *Dva)
+{
+    if (ChromaOffset == 0)
+        return STATUS_INVALID_PARAMETER;
+    return J813sScanoutMap(Pages, Count, Width, Height, Stride, ChromaOffset,
+                           Format, Handle, Dva);
+}
+static NTSTATUS J813sScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
+    const struct asi_direct_external_video *Video, uint32_t *SwapId)
 {
     PDIRECT_SESSION_RUN Run = J813sOwner;
     NTSTATUS Status;
+    int Core;
     BOOLEAN WakeService = FALSE;
     BOOLEAN HaveEvent = FALSE;
     if (Run == NULL || SwapId == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
@@ -5176,8 +5198,13 @@ NTSTATUS AppleDisplayDirectScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
          * (zero extra DCP RPCs when DWM is actively flipping). */
         if (!Run->External.pending && !Run->External.cursor_pending)
             J813sCursorPrepareForSwapLocked(Run, TRUE);
-        Status = J813sExternalStatus(asi_direct_external_present(&Run->External,
-            (uint64_t)(ULONG_PTR)Handle, Run->Owner.saved_nits, SwapId));
+        Core = asi_direct_external_present_video(
+            &Run->External, (uint64_t)(ULONG_PTR)Handle, Video,
+            Run->Owner.saved_nits, SwapId);
+        /* The display cannot take this video. Waiting would not help. */
+        Status = Video != NULL && Core == ASI_DIRECT_SESSION_ERR_SCANOUT
+                     ? STATUS_NOT_SUPPORTED
+                     : J813sExternalStatus(Core);
         (VOID)InterlockedExchange(&Run->InRpcWait, 0);
         if (Run->Session != NULL &&
             Run->Session->frame_done_count != FrameDoneBefore) {
@@ -5211,6 +5238,38 @@ NTSTATUS AppleDisplayDirectScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
     if (HaveEvent)
         J813sDeliver(Run);
     return Status;
+}
+NTSTATUS AppleDisplayDirectScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
+    uint32_t *SwapId)
+{
+    return J813sScanoutPresent(Handle, NULL, SwapId);
+}
+NTSTATUS AppleDisplayDirectScanoutPresentVideo(
+    APPLE_DISPLAY_SCANOUT_HANDLE Handle,
+    const struct apple_display_video_layer *Video, uint32_t *SwapId)
+{
+    struct asi_direct_external_video Layer;
+    if (Handle == NULL || Video == NULL || Video->handle == NULL)
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(&Layer, sizeof(Layer));
+    Layer.token = (uint64_t)(ULONG_PTR)Video->handle;
+    Layer.src.x = Video->src.x;
+    Layer.src.y = Video->src.y;
+    Layer.src.width = Video->src.width;
+    Layer.src.height = Video->src.height;
+    Layer.dst.x = Video->dst.x;
+    Layer.dst.y = Video->dst.y;
+    Layer.dst.width = Video->dst.width;
+    Layer.dst.height = Video->dst.height;
+    return J813sScanoutPresent(Handle, &Layer, SwapId);
+}
+/* Constant once the session is up, so it needs no lock; the present checks
+ * again under it. */
+BOOLEAN AppleDisplayDirectScanoutVideoSupported(VOID)
+{
+    PDIRECT_SESSION_RUN Run = J813sOwner;
+    return Run != NULL && !Run->Stopped && Run->Session != NULL &&
+           asi_direct_session_video_supported(Run->Session) != 0;
 }
 NTSTATUS AppleDisplayDirectScanoutRetired(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
     uint32_t *Retired)

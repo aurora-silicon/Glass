@@ -6,6 +6,7 @@
 
 #include "AppleDisplayDirectCore.h"
 #include "AppleDisplayGpuInterface.h"
+#include "AppleDisplayModeCore.h"
 
 /*
  * J813 DCP session gates 5b ('D13B'), 5c ('D13C') and 5d ('D13D', screen
@@ -119,6 +120,28 @@ NTSTATUS AppleDisplayDirectScanoutMap(const uint64_t *Pages, uint32_t Count,
     APPLE_DISPLAY_SCANOUT_HANDLE *Handle, uint64_t *Dva);
 NTSTATUS AppleDisplayDirectScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
     uint32_t *SwapId);
+/* A video picture under the desktop. `dst` is in pixels of the desktop, `src`
+ * in pixels of the video (asi_disp_video_layer_rects makes both). */
+struct apple_display_video_layer {
+    APPLE_DISPLAY_SCANOUT_HANDLE handle;
+    struct asi_disp_rect src, dst;
+};
+/* Whether the panel's display processor and firmware take a video layer. Any
+ * IRQL. */
+BOOLEAN AppleDisplayDirectScanoutVideoSupported(VOID);
+/* Format is ASI_DIRECT_SCANOUT_NV12 and up; both planes have the same Stride
+ * and the chroma plane starts ChromaOffset bytes into the pages. Retired and
+ * unmapped like a desktop surface. */
+NTSTATUS AppleDisplayDirectScanoutMapVideo(const uint64_t *Pages,
+    uint32_t Count, uint32_t Width, uint32_t Height, uint32_t Stride,
+    uint32_t ChromaOffset, uint32_t Format,
+    APPLE_DISPLAY_SCANOUT_HANDLE *Handle, uint64_t *Dva);
+/* The desktop with a video under it, in one swap. The desktop must be BGRA8:
+ * its alpha decides where the video shows. A plain
+ * AppleDisplayDirectScanoutPresent takes the video away again. */
+NTSTATUS AppleDisplayDirectScanoutPresentVideo(
+    APPLE_DISPLAY_SCANOUT_HANDLE Handle,
+    const struct apple_display_video_layer *Video, uint32_t *SwapId);
 NTSTATUS AppleDisplayDirectScanoutRetired(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
     uint32_t *Retired);
 NTSTATUS AppleDisplayDirectScanoutUnmap(APPLE_DISPLAY_SCANOUT_HANDLE Handle);
