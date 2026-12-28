@@ -1799,11 +1799,13 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(
                 status = STATUS_INVALID_DEVICE_STATE;
                 goto fail;
             }
-            if (canonical->CacheType == MmCached)
-                AgxwCleanInvalDcachePoc(
-                    canonical->CpuAddress, NTASI_AGX_BO_UAT_PAGE_SIZE);
-            else
+            if (canonical->CacheType == MmCached) {
+                if (!AgxwSkipDirectFlush(Adapter))
+                    AgxwCleanInvalDcachePoc(
+                        canonical->CpuAddress, NTASI_AGX_BO_UAT_PAGE_SIZE);
+            } else {
                 KeFlushIoBuffers(canonical->Mdl, TRUE, TRUE);
+            }
             KeMemoryBarrier();
             RtlCopyMemory(
                 Adapter->AllocationShadowStaging,
@@ -2096,11 +2098,13 @@ static VOID AgxwMemoryCopyShadowBytesCommittedLocked(
                      0x41575836u, (ULONG_PTR)Adapter,
                      (ULONG_PTR)Record, 0x200u);
 
-    if (Record->Backing.CacheType == MmCached)
-        AgxwCleanInvalDcachePoc(
-            Record->Backing.CpuAddress, NTASI_AGX_BO_UAT_PAGE_SIZE);
-    else
+    if (Record->Backing.CacheType == MmCached) {
+        if (!AgxwSkipDirectFlush(Adapter))
+            AgxwCleanInvalDcachePoc(
+                Record->Backing.CpuAddress, NTASI_AGX_BO_UAT_PAGE_SIZE);
+    } else {
         KeFlushIoBuffers(Record->Backing.Mdl, TRUE, TRUE);
+    }
     if (Record->Alias.CacheType != MmCached) {
         KeFlushIoBuffers(Record->Alias.Mdl, TRUE, TRUE);
     }
@@ -2242,12 +2246,14 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
                 (PUCHAR)adapter->AllocationLeafTransactionStaging +
                     (SIZE_T)index * NTASI_AGX_BO_UAT_PAGE_SIZE,
                 NTASI_AGX_BO_UAT_PAGE_SIZE);
-            if (old_record->Backing.CacheType == MmCached)
-                AgxwCleanInvalDcachePoc(
-                    old_record->Backing.CpuAddress,
-                    NTASI_AGX_BO_UAT_PAGE_SIZE);
-            else
+            if (old_record->Backing.CacheType == MmCached) {
+                if (!AgxwSkipDirectFlush(adapter))
+                    AgxwCleanInvalDcachePoc(
+                        old_record->Backing.CpuAddress,
+                        NTASI_AGX_BO_UAT_PAGE_SIZE);
+            } else {
                 KeFlushIoBuffers(old_record->Backing.Mdl, FALSE, TRUE);
+            }
             KeMemoryBarrier();
             AgxwMemorySourceAliasAdoptCommitted(
                 old_record->Allocation,
@@ -2271,12 +2277,14 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
                     (PUCHAR)adapter->AllocationLeafTransactionStaging +
                         (SIZE_T)index * NTASI_AGX_BO_UAT_PAGE_SIZE,
                     NTASI_AGX_BO_UAT_PAGE_SIZE);
-                if (publish_record->Backing.CacheType == MmCached)
-                    AgxwCleanInvalDcachePoc(
-                        publish_record->Backing.CpuAddress,
-                        NTASI_AGX_BO_UAT_PAGE_SIZE);
-                else
+                if (publish_record->Backing.CacheType == MmCached) {
+                    if (!AgxwSkipDirectFlush(adapter))
+                        AgxwCleanInvalDcachePoc(
+                            publish_record->Backing.CpuAddress,
+                            NTASI_AGX_BO_UAT_PAGE_SIZE);
+                } else {
                     KeFlushIoBuffers(publish_record->Backing.Mdl, FALSE, TRUE);
+                }
                 KeMemoryBarrier();
             }
             if (publish_record->Allocation->Plan.sparse_shadow != 0u &&
@@ -2797,6 +2805,7 @@ NTSTATUS AgxwFlushShadowCopyInQueueLocked(PAGXW_ADAPTER Adapter)
             else
                 __dsb(_ARM64_BARRIER_SY);
             {
+                const BOOLEAN skip_clean = AgxwSkipDirectFlush(Adapter);
                 ULONG parallel_min = (cache != MmCached) ? 12u : 24u;
                 ULONG pages_per_thread = (cache != MmCached) ? 2u : 4u;
                 if (count >= parallel_min &&
@@ -2817,6 +2826,7 @@ NTSTATUS AgxwFlushShadowCopyInQueueLocked(PAGXW_ADAPTER Adapter)
 
                     w->SourceMapping = (const UCHAR *)source_mapping;
                     w->Items = items;
+                    w->SkipClean = skip_clean;
                     (VOID)InterlockedExchange(&w->Remaining, (LONG)active);
                     for (ULONG h = 0u; h < active; h++) {
                         ULONG len = base_chunk + ((h + 1u) < rem ? 1u : 0u);
@@ -2826,12 +2836,12 @@ NTSTATUS AgxwFlushShadowCopyInQueueLocked(PAGXW_ADAPTER Adapter)
                         (VOID)KeSetEvent(&w->WakeEvents[h], IO_NO_INCREMENT, FALSE);
                     }
                     AgxwShadowCopySlice((const UCHAR *)source_mapping, items,
-                                        0u, caller_end);
+                                        0u, caller_end, skip_clean);
                     (VOID)KeWaitForSingleObject(&w->DoneEvent, Executive,
                                                 KernelMode, FALSE, NULL);
                 } else {
                     AgxwShadowCopySlice((const UCHAR *)source_mapping, items,
-                                        0u, count);
+                                        0u, count, skip_clean);
                 }
             }
             __dsb(_ARM64_BARRIER_SY);
@@ -2840,7 +2850,7 @@ NTSTATUS AgxwFlushShadowCopyInQueueLocked(PAGXW_ADAPTER Adapter)
                 KeFlushIoBuffers(batch_mdl, FALSE, TRUE);
             KeMemoryBarrier();
             AgxwShadowCopySlice((const UCHAR *)source_mapping, items,
-                                0u, count);
+                                0u, count, AgxwSkipDirectFlush(Adapter));
             KeMemoryBarrier();
 #endif
             AgxwMemorySourceAliasUnmapLocked(
@@ -3008,6 +3018,7 @@ NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
             __dmb(_ARM64_BARRIER_ISH);
         else
             __dsb(_ARM64_BARRIER_SY);
+        const BOOLEAN skip_clean = AgxwSkipDirectFlush(Adapter);
         for (SIZE_T p = 0u; p < run; p++) {
             PAGXW_KERNEL_ALLOCATION b =
                 AgxwMemoryShadowBackingAt(Allocation, index + p);
@@ -3015,7 +3026,7 @@ NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
                 (PUCHAR)b->CpuAddress,
                 (const UCHAR *)batch.Mapping +
                     p * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE);
-            if (b->CacheType == MmCached)
+            if (!skip_clean && b->CacheType == MmCached)
                 AgxwShadowCleanPageNoDsb(b->CpuAddress);
         }
         __dsb(_ARM64_BARRIER_SY);
@@ -6078,10 +6089,12 @@ NTSTATUS AgxwCopyAllocationShadowReferenceRunForCpuLocked(
      * the GPU-owned cached shadow only after invalidation, copy into the
      * cache-class-correct VidMm alias, then clean it for all CPU consumers.
      * The only change is one map/flush/unmap per run instead of per page. */
-    if (batch.BackingAlias.CacheType == MmCached)
-        AgxwCleanInvalDcachePoc(batch.BackingMapping, byte_count);
-    else
+    if (batch.BackingAlias.CacheType == MmCached) {
+        if (!AgxwSkipDirectFlush(Adapter))
+            AgxwCleanInvalDcachePoc(batch.BackingMapping, byte_count);
+    } else {
         KeFlushIoBuffers(batch.BackingMdl, TRUE, TRUE);
+    }
     if (batch.Alias.CacheType != MmCached) {
         KeFlushIoBuffers(batch.Alias.Mdl, TRUE, TRUE);
     }
