@@ -190,6 +190,7 @@ int ntasi_smcgpio_plan_mask_write(uint64_t set_mask,
 int ntasi_smc_plan_charge_limit(uint32_t percent,
                                 bool chwa_present, uint8_t chwa_size,
                                 bool chls_present, uint8_t chls_size,
+                                uint16_t chls_now,
                                 struct ntasi_smc_charge_plan *out)
 {
     if (out == NULL)
@@ -242,10 +243,10 @@ int ntasi_smc_plan_charge_limit(uint32_t percent,
             return NTASI_SMC_CHARGE_ERR_WIDTH;
 
         /*
-         * CHLS carries the end-threshold percent in its low byte with the
-         * 0x100 CHLS_FORCE_DISCHARGE bit set (macsmc-power.c:617-624).  0 (or
+         * CHLS carries the end-threshold percent in its low byte.  0 (or
          * >= 100) is "no limit" -> write 0; 1..9 clamps up to the firmware
-         * minimum of 10; 10..99 pass through.
+         * minimum of 10; 10..99 pass through.  CL-1: the forced discharge
+         * stays as it was, as in macsmc-power.c.
          */
         if (percent == 0u || percent >= NTASI_SMC_CHARGE_NO_LIMIT_PERCENT) {
             value = 0u;
@@ -254,7 +255,7 @@ int ntasi_smc_plan_charge_limit(uint32_t percent,
             effective = percent;
             if (effective < NTASI_SMC_CHLS_MIN_END_THRESHOLD)
                 effective = NTASI_SMC_CHLS_MIN_END_THRESHOLD;
-            value = (uint16_t)(NTASI_SMC_CHLS_FORCE_DISCHARGE |
+            value = (uint16_t)((chls_now & NTASI_SMC_CHLS_FORCE_DISCHARGE) |
                                (effective & 0xFFu));
         }
         out->method = NTASI_SMC_CHARGE_METHOD_CHLS;
@@ -265,6 +266,27 @@ int ntasi_smc_plan_charge_limit(uint32_t percent,
     }
 
     return NTASI_SMC_CHARGE_ERR_UNSUPPORTED;
+}
+
+uint32_t ntasi_smc_charge_limit_read(uint32_t method, uint16_t value)
+{
+    uint32_t percent = value & 0xFFu;
+
+    if (method == NTASI_SMC_CHARGE_METHOD_CHWA)
+        return value != 0 ? NTASI_SMC_CHWA_FIXED_END_THRESHOLD
+                          : NTASI_SMC_CHARGE_NO_LIMIT_PERCENT;
+    if (method != NTASI_SMC_CHARGE_METHOD_CHLS ||
+        percent < NTASI_SMC_CHLS_MIN_END_THRESHOLD ||
+        percent >= NTASI_SMC_CHARGE_NO_LIMIT_PERCENT)
+        return NTASI_SMC_CHARGE_NO_LIMIT_PERCENT;
+    return percent;
+}
+
+bool ntasi_smc_charge_limit_owed(uint32_t stored, uint32_t in_force)
+{
+    return stored >= NTASI_SMC_CHLS_MIN_END_THRESHOLD &&
+           stored < NTASI_SMC_CHARGE_NO_LIMIT_PERCENT &&
+           in_force == NTASI_SMC_CHARGE_NO_LIMIT_PERCENT;
 }
 
 bool ntasi_smc_fan_target_bits_valid(uint32_t bits)

@@ -301,92 +301,142 @@ static void test_diag_preprocess_ownership(void)
  * fan write-small clamp doctrine.  Provenance for every constant and rule is
  * Linux macsmc-power.c (see AppleSmcGpioCore.h): CHWA is the modern one-byte
  * flag (fixed 80% cap, enabled when the requested end threshold <= 95), CHLS
- * the legacy two-byte u16 (0x100 force-discharge bit | clamp(percent,[10,99]),
- * or 0 for no limit).  A present key of an unexpected width is refused.
+ * the two-byte u16 (the 0x100 force-discharge bit it already had |
+ * clamp(percent,[10,99]), or 0 for no limit).  A present key of an unexpected
+ * width is refused.  CL-* are the failure modes in AppleSmcGpioCore.h.
  */
 static void test_charge_limit_mapping(void)
 {
     struct ntasi_smc_charge_plan plan;
 
     /* Neither key present -> fail closed (the SoC may expose neither). */
-    check(ntasi_smc_plan_charge_limit(80, false, 0, false, 0, &plan) ==
+    check(ntasi_smc_plan_charge_limit(80, false, 0, false, 0, 0, &plan) ==
               NTASI_SMC_CHARGE_ERR_UNSUPPORTED,
           "no charge-limit key -> unsupported");
     /* Argument guards. */
-    check(ntasi_smc_plan_charge_limit(101, true, 1, false, 0, &plan) ==
+    check(ntasi_smc_plan_charge_limit(101, true, 1, false, 0, 0, &plan) ==
               NTASI_SMC_CHARGE_ERR_ARGUMENT,
           "percent > 100 refused");
-    check(ntasi_smc_plan_charge_limit(80, true, 1, false, 0, NULL) ==
+    check(ntasi_smc_plan_charge_limit(80, true, 1, false, 0, 0, NULL) ==
               NTASI_SMC_CHARGE_ERR_ARGUMENT,
           "null plan refused");
 
     /* -- CHWA (modern flag): width doctrine + enable window --------------- */
-    check(ntasi_smc_plan_charge_limit(80, true, 2, false, 0, &plan) ==
+    check(ntasi_smc_plan_charge_limit(80, true, 2, false, 0, 0, &plan) ==
               NTASI_SMC_CHARGE_ERR_WIDTH,
           "CHWA of a surprise width refused, not written");
 
-    check(ntasi_smc_plan_charge_limit(80, true, 1, false, 0, &plan) ==
+    check(ntasi_smc_plan_charge_limit(80, true, 1, false, 0, 0, &plan) ==
               NTASI_SMC_CHARGE_OK,
           "CHWA 80% plan ok");
     check(plan.method == NTASI_SMC_CHARGE_METHOD_CHWA && plan.chwa_value == 1 &&
               plan.write_size == 1 && plan.applied_percent == 80,
           "CHWA 80 -> flag=1, effective 80%");
-    check(ntasi_smc_plan_charge_limit(1, true, 1, false, 0, &plan) ==
+    check(ntasi_smc_plan_charge_limit(1, true, 1, false, 0, 0, &plan) ==
               NTASI_SMC_CHARGE_OK && plan.chwa_value == 1,
           "CHWA 1 -> enable (bottom of window)");
-    check(ntasi_smc_plan_charge_limit(95, true, 1, false, 0, &plan) ==
+    check(ntasi_smc_plan_charge_limit(95, true, 1, false, 0, 0, &plan) ==
               NTASI_SMC_CHARGE_OK && plan.chwa_value == 1,
           "CHWA 95 (write threshold) -> enable");
 
     /* 0 and 96..100 are "no limit" -> disable, effective 100. */
-    check(ntasi_smc_plan_charge_limit(0, true, 1, false, 0, &plan) ==
+    check(ntasi_smc_plan_charge_limit(0, true, 1, false, 0, 0, &plan) ==
               NTASI_SMC_CHARGE_OK && plan.chwa_value == 0 &&
               plan.applied_percent == 100,
           "CHWA 0 -> disable, effective 100%");
-    check(ntasi_smc_plan_charge_limit(96, true, 1, false, 0, &plan) ==
+    check(ntasi_smc_plan_charge_limit(96, true, 1, false, 0, 0, &plan) ==
               NTASI_SMC_CHARGE_OK && plan.chwa_value == 0,
           "CHWA 96 (> write threshold) -> disable");
-    check(ntasi_smc_plan_charge_limit(100, true, 1, false, 0, &plan) ==
+    check(ntasi_smc_plan_charge_limit(100, true, 1, false, 0, 0, &plan) ==
               NTASI_SMC_CHARGE_OK && plan.chwa_value == 0 &&
               plan.applied_percent == 100,
           "CHWA 100 -> disable, effective 100%");
 
     /* CHWA is preferred over CHLS when both exist (macsmc detection order). */
-    check(ntasi_smc_plan_charge_limit(80, true, 1, true, 2, &plan) ==
+    check(ntasi_smc_plan_charge_limit(80, true, 1, true, 2, 0, &plan) ==
               NTASI_SMC_CHARGE_OK &&
               plan.method == NTASI_SMC_CHARGE_METHOD_CHWA,
           "CHWA preferred over CHLS");
 
     /* -- CHLS (legacy u16): width doctrine + encoding + clamp ------------- */
-    check(ntasi_smc_plan_charge_limit(80, false, 0, true, 1, &plan) ==
+    check(ntasi_smc_plan_charge_limit(80, false, 0, true, 1, 0, &plan) ==
               NTASI_SMC_CHARGE_ERR_WIDTH,
           "CHLS of a surprise width refused, not written");
 
-    check(ntasi_smc_plan_charge_limit(80, false, 0, true, 2, &plan) ==
+    check(ntasi_smc_plan_charge_limit(80, false, 0, true, 2, 0, &plan) ==
               NTASI_SMC_CHARGE_OK,
           "CHLS 80% plan ok");
     check(plan.method == NTASI_SMC_CHARGE_METHOD_CHLS &&
-              plan.chls_value == (0x100u | 80u) && plan.write_size == 2 &&
+              plan.chls_value == 80u && plan.write_size == 2 &&
               plan.applied_percent == 80,
-          "CHLS 80 -> 0x150 (force-discharge | 80), effective 80%");
-    check(ntasi_smc_plan_charge_limit(99, false, 0, true, 2, &plan) ==
-              NTASI_SMC_CHARGE_OK && plan.chls_value == (0x100u | 99u) &&
+          "CL-1: CHLS 80 -> 0x50, no forced discharge, effective 80%");
+    check(ntasi_smc_plan_charge_limit(99, false, 0, true, 2, 0, &plan) ==
+              NTASI_SMC_CHARGE_OK && plan.chls_value == 99u &&
               plan.applied_percent == 99,
-          "CHLS 99 -> 0x163");
+          "CHLS 99 -> 0x63");
     /* 1..9 clamps up to the firmware minimum of 10. */
-    check(ntasi_smc_plan_charge_limit(5, false, 0, true, 2, &plan) ==
-              NTASI_SMC_CHARGE_OK && plan.chls_value == (0x100u | 10u) &&
+    check(ntasi_smc_plan_charge_limit(5, false, 0, true, 2, 0, &plan) ==
+              NTASI_SMC_CHARGE_OK && plan.chls_value == 10u &&
               plan.applied_percent == 10,
           "CHLS 5 -> clamped up to 10");
     /* 0 and 100 mean no limit -> value 0, effective 100. */
-    check(ntasi_smc_plan_charge_limit(0, false, 0, true, 2, &plan) ==
+    check(ntasi_smc_plan_charge_limit(0, false, 0, true, 2, 0, &plan) ==
               NTASI_SMC_CHARGE_OK && plan.chls_value == 0 &&
               plan.applied_percent == 100,
           "CHLS 0 -> no limit");
-    check(ntasi_smc_plan_charge_limit(100, false, 0, true, 2, &plan) ==
+    check(ntasi_smc_plan_charge_limit(100, false, 0, true, 2, 0, &plan) ==
               NTASI_SMC_CHARGE_OK && plan.chls_value == 0 &&
               plan.applied_percent == 100,
           "CHLS 100 -> no limit");
+
+    /* CL-1: the discharge bit is carried over, nothing else is. */
+    check(ntasi_smc_plan_charge_limit(80, false, 0, true, 2, 0x0150u, &plan) ==
+              NTASI_SMC_CHARGE_OK && plan.chls_value == 0x0150u,
+          "CL-1: a chosen forced discharge survives a new limit");
+    check(ntasi_smc_plan_charge_limit(80, false, 0, true, 2, 0xfe5au, &plan) ==
+              NTASI_SMC_CHARGE_OK && plan.chls_value == 0x0050u,
+          "CL-1: other old bits do not");
+    check(ntasi_smc_plan_charge_limit(100, false, 0, true, 2, 0x0150u, &plan) ==
+              NTASI_SMC_CHARGE_OK && plan.chls_value == 0,
+          "CL-1: no limit ends the forced discharge");
+}
+
+static void test_charge_limit_restore(void)
+{
+    static const struct { uint32_t method; uint16_t value; uint32_t percent; }
+    reads[] = {
+        { NTASI_SMC_CHARGE_METHOD_CHWA, 0, 100 },
+        { NTASI_SMC_CHARGE_METHOD_CHWA, 1, 80 },
+        { NTASI_SMC_CHARGE_METHOD_CHLS, 0x0000, 100 },
+        { NTASI_SMC_CHARGE_METHOD_CHLS, 0x0100, 100 }, /* the bit alone */
+        { NTASI_SMC_CHARGE_METHOD_CHLS, 0x0009, 100 },
+        { NTASI_SMC_CHARGE_METHOD_CHLS, 0x000a, 10 },
+        { NTASI_SMC_CHARGE_METHOD_CHLS, 0x0050, 80 },
+        { NTASI_SMC_CHARGE_METHOD_CHLS, 0x0550, 80 }, /* another system's */
+        { NTASI_SMC_CHARGE_METHOD_CHLS, 0x0063, 99 },
+        { NTASI_SMC_CHARGE_METHOD_CHLS, 0x0064, 100 },
+        { NTASI_SMC_CHARGE_METHOD_CHLS, 0x00ff, 100 },
+        { NTASI_SMC_CHARGE_METHOD_NONE, 0x0050, 100 },
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(reads) / sizeof(reads[0]); i++)
+        check(ntasi_smc_charge_limit_read(reads[i].method, reads[i].value) ==
+                  reads[i].percent,
+              "the threshold a key value stands for");
+
+    check(ntasi_smc_charge_limit_owed(80, 100), "a lost limit is put back");
+    check(ntasi_smc_charge_limit_owed(10, 100) &&
+              ntasi_smc_charge_limit_owed(99, 100),
+          "from the lowest to the highest");
+    check(!ntasi_smc_charge_limit_owed(0, 100), "CL-3: never set");
+    check(!ntasi_smc_charge_limit_owed(100, 100), "CL-3: set to no limit");
+    check(!ntasi_smc_charge_limit_owed(80, 80), "CL-4: still in force");
+    check(!ntasi_smc_charge_limit_owed(80, 90), "CL-4: another system's stays");
+    check(!ntasi_smc_charge_limit_owed(9, 100) &&
+              !ntasi_smc_charge_limit_owed(101, 100) &&
+              !ntasi_smc_charge_limit_owed(0xffffffffu, 100),
+          "CL-5: a damaged value is ignored");
 }
 
 /* -- the SoC's sleep (AppleSmcGpioCore.h W1..W12) ------------------------ */
@@ -1220,6 +1270,7 @@ int main(void)
     test_mask_planning();
     test_diag_preprocess_ownership();
     test_charge_limit_mapping();
+    test_charge_limit_restore();
     test_wake_word_layout();
     test_wake_refusals();
     test_wake_plans();
