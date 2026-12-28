@@ -48,6 +48,12 @@ static void LinkAdd(CEN_BT_HCI *Hci, uint16_t Handle, const uint8_t *Address) {
     link->Used = 1; link->Handle = (uint16_t)(Handle & 0xfff);
     for (i = 0; i < 6; ++i) link->Address[i] = Address[i];
 }
+static void SetLinkType(CEN_BT_HCI *Hci, uint16_t Handle, uint8_t Type) {
+    uint8_t *type = &Hci->LinkType[Handle & 0xfff];
+    if (!*type && Type) Hci->LinksUp++;
+    else if (*type && !Type) Hci->LinksUp--;
+    *type = Type;
+}
 static void ScoDown(CEN_BT_HCI *Hci) {
     CEN_BT_SCO_LINK *s = &Hci->Sco;
     if (!s->Up) return;
@@ -61,6 +67,7 @@ void CenBtHciReset(CEN_BT_HCI *Hci)
     Hci->CreatePending = 0; Hci->SyncWire = Hci->SyncStandard = 0;
     for (i = 0; i < CEN_BT_LINKS; ++i) Hci->Links[i].Used = 0;
     for (i = 0; i < sizeof(Hci->LinkType); ++i) Hci->LinkType[i] = 0;
+    Hci->LinksUp = 0;
 }
 int CenBtCommandValid(const uint8_t *Packet, size_t Length)
 {
@@ -171,7 +178,7 @@ void CenBtNormalizeEvent(CEN_BT_HCI *Hci, uint8_t *P, size_t Length)
             P[11] = 1;
             if (!P[2]) { LinkAdd(Hci, handle, P + 5); Hci->ExtendedLinks++; }
         }
-        if (!P[2]) Hci->LinkType[handle] = P[11] == 1 ? 1 : 0;
+        if (!P[2]) SetLinkType(Hci, handle, P[11] == 1 ? 1 : 0);
         break;
     case 0x04: /* Connection Request: an incoming ACL or voice link */
         if (Length != 12 || !Hci->Hrb) break;
@@ -181,7 +188,7 @@ void CenBtNormalizeEvent(CEN_BT_HCI *Hci, uint8_t *P, size_t Length)
     case 0x05: /* Disconnection Complete */
         if (Length != 6 || P[2]) break;
         handle = (uint16_t)(Get16(P + 3) & 0xfff);
-        Hci->LinkType[handle] = 0;
+        SetLinkType(Hci, handle, 0);
         { CEN_BT_LINK *link = LinkByHandle(Hci, handle); if (link) link->Used = 0; }
         if (Hci->Sco.Up && Hci->Sco.Handle == handle) ScoDown(Hci);
         break;
@@ -211,10 +218,22 @@ void CenBtNormalizeEvent(CEN_BT_HCI *Hci, uint8_t *P, size_t Length)
         break;
     case 0x3e: /* LE connection complete, its two later forms */
         if (Length >= 6 && (P[2] == 0x01 || P[2] == 0x0a || P[2] == 0x29) && !P[3])
-            Hci->LinkType[Get16(P + 4) & 0xfff] = 2;
+            SetLinkType(Hci, Get16(P + 4), 2);
         break;
     default: break;
     }
+}
+int CenBtScanReport(const uint8_t *Packet, size_t Length)
+{
+    /* Legacy, directed and extended advertising reports. */
+    return Length >= 4 && Packet[0] == 0x3e && (Packet[2] == 0x02 || Packet[2] == 0x0b || Packet[2] == 0x0d);
+}
+uint32_t CenBtPollDelay(uint64_t IdleMs, int Linked, uint32_t Reports)
+{
+    if (IdleMs < CEN_BT_POLL_GRACE) return CEN_BT_POLL_ACTIVE;
+    if (Reports > 4) return CEN_BT_POLL_BURST;
+    if (Linked) return CEN_BT_POLL_LINKED;
+    return Reports ? CEN_BT_POLL_SCAN : CEN_BT_POLL_IDLE;
 }
 size_t CenBtEventLength(const uint8_t *Packet, size_t Wire)
 {

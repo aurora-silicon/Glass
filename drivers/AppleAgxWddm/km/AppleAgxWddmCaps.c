@@ -1987,15 +1987,30 @@ static const struct agxw_diag_global32_desc g_AgxwDiagGlobal32Table[] = {
 
 static VOID AgxwCopyDiagnosticsTables(
     _In_ PAGXW_ADAPTER Adapter,
-    _Inout_ struct agxw_paging_diagnostics *Diagnostics)
+    _Inout_ struct agxw_paging_diagnostics *Diagnostics,
+    _In_ SIZE_T OutputSize)
 {
     uint8_t *dstBase = (uint8_t *)Diagnostics;
     uint8_t *srcBase = (uint8_t *)Adapter;
 
     for (size_t i = 0u; i < ARRAYSIZE(g_AgxwDiagFieldTable); i++) {
         const struct agxw_diag_field_desc *d = &g_AgxwDiagFieldTable[i];
-        uint8_t *dst = dstBase + d->diag_off;
-        uint8_t *src = srcBase + d->adapter_off;
+        SIZE_T copyBytes = (d->kind == AGXW_DIAG_COPY_ATOMIC64 ||
+                            d->kind == AGXW_DIAG_COPY_PLAIN64)
+                               ? (SIZE_T)d->count * 8u
+                               : ((d->kind == AGXW_DIAG_COPY_ATOMIC32 ||
+                                   d->kind == AGXW_DIAG_COPY_PLAIN32)
+                                      ? (SIZE_T)d->count * 4u
+                                      : (SIZE_T)d->count);
+        uint8_t *dst;
+        uint8_t *src;
+
+        if ((SIZE_T)d->diag_off > OutputSize ||
+            copyBytes > OutputSize - (SIZE_T)d->diag_off) {
+            continue;
+        }
+        dst = dstBase + d->diag_off;
+        src = srcBase + d->adapter_off;
 
         switch (d->kind) {
         case AGXW_DIAG_COPY_ATOMIC32: {
@@ -2037,13 +2052,27 @@ static VOID AgxwCopyDiagnosticsTables(
     }
 
     for (size_t i = 0u; i < ARRAYSIZE(g_AgxwDiagGlobal64Table); i++) {
-        uint64_t val = (uint64_t)InterlockedCompareExchange64(
+        uint64_t val;
+
+        if ((SIZE_T)g_AgxwDiagGlobal64Table[i].diag_off > OutputSize ||
+            sizeof(uint64_t) >
+                OutputSize - (SIZE_T)g_AgxwDiagGlobal64Table[i].diag_off) {
+            continue;
+        }
+        val = (uint64_t)InterlockedCompareExchange64(
             g_AgxwDiagGlobal64Table[i].src, 0, 0);
         *(uint64_t *)(dstBase + g_AgxwDiagGlobal64Table[i].diag_off) = val;
     }
 
     for (size_t i = 0u; i < ARRAYSIZE(g_AgxwDiagGlobal32Table); i++) {
-        uint32_t val = (uint32_t)InterlockedCompareExchange(
+        uint32_t val;
+
+        if ((SIZE_T)g_AgxwDiagGlobal32Table[i].diag_off > OutputSize ||
+            sizeof(uint32_t) >
+                OutputSize - (SIZE_T)g_AgxwDiagGlobal32Table[i].diag_off) {
+            continue;
+        }
+        val = (uint32_t)InterlockedCompareExchange(
             g_AgxwDiagGlobal32Table[i].src, 0, 0);
         *(uint32_t *)(dstBase + g_AgxwDiagGlobal32Table[i].diag_off) = val;
     }
@@ -2052,8 +2081,11 @@ static VOID AgxwCopyDiagnosticsTables(
 static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
                                     const DXGKARG_QUERYADAPTERINFO *Query)
 {
-    if (Query->OutputDataSize ==
-        sizeof(struct agxw_paging_diagnostics)) {
+    uint32_t outputVersion = 0u;
+
+    if (agxw_diag_output_version_for_size(
+            Query->OutputDataSize, &outputVersion)) {
+        const SIZE_T outputSize = Query->OutputDataSize;
         struct agxw_paging_diagnostics *diagnosticsOutput =
             (struct agxw_paging_diagnostics *)Query->pOutputData;
 
@@ -2063,16 +2095,18 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         }
 
         /* Populate the caller's validated output buffer in place so
-         * QueryAdapterInfo never stages a 14 KiB struct on the ARM64 stack. */
+         * QueryAdapterInfo never stages a 14 KiB struct on the ARM64 stack.
+         * Prior v142 callers receive the exact 14496-byte v142 prefix without
+         * touching any byte past OutputDataSize. */
 #define diagnostics (*diagnosticsOutput)
 
-        RtlZeroMemory(diagnosticsOutput, sizeof(*diagnosticsOutput));
+        RtlZeroMemory(diagnosticsOutput, outputSize);
         diagnostics.magic = AGXW_PAGING_DIAGNOSTICS_MAGIC;
-        diagnostics.version = AGXW_PAGING_DIAGNOSTICS_VERSION;
-        diagnostics.struct_size = sizeof(diagnostics);
+        diagnostics.version = outputVersion;
+        diagnostics.struct_size = (uint32_t)outputSize;
         diagnostics.diagnostics_level = AgxwDiagnosticsLevel(Adapter);
 
-        AgxwCopyDiagnosticsTables(Adapter, diagnosticsOutput);
+        AgxwCopyDiagnosticsTables(Adapter, diagnosticsOutput, outputSize);
 
         /* Non-trivial computed, split-64, and seqlock-guarded fields. */
         diagnostics.allocation_shadow_lookup_generation_low =
@@ -2247,7 +2281,7 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
                     &Adapter->PreemptAdmissionRundown, 0, 0),
                 AgxwDiagRead32(&Adapter->PreemptTransactionBoundaryReady) !=
                     0u);
-        AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput);
+        AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput, outputSize);
 #if AGXW_ENABLE_SCANOUT_ADOPTION
         AgxwFillAdoptionDiagnostics(Adapter, diagnosticsOutput);
 #endif

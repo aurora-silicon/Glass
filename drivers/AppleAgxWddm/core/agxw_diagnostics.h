@@ -24,8 +24,16 @@ extern "C" {
  * identity remains unchanged.  This makes VidMm's deliberately normalized
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
-#define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 142u
+#define AGXW_PAGING_DIAGNOSTICS_MAGIC        0x44504741u /* 'AGPD' */
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 143u
+#define AGXW_PAGING_DIAGNOSTICS_V142_VERSION 142u
+#define AGXW_PAGING_DIAGNOSTICS_V142_SIZE    14496u
+
+enum agxw_primary_pool_snapshot_mode {
+    AGXW_PRIMARY_POOL_SNAPSHOT_UNRESERVED = 0u,
+    AGXW_PRIMARY_POOL_SNAPSHOT_POOL_BACKED = 1u,
+    AGXW_PRIMARY_POOL_SNAPSHOT_OWN_WC = 2u,
+};
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2955,6 +2963,84 @@ struct agxw_paging_diagnostics {
         AGXW_COMPUTE_DIAG_CODE_WORDS];
     uint32_t submit_compute_exec_failure_post_words[
         AGXW_COMPUTE_DIAG_CODE_WORDS];
+    /* Explicit 4-byte pad closing the v142 8-byte alignment boundary at 14496
+     * so v143 fields start strictly at AGXW_PAGING_DIAGNOSTICS_V142_SIZE and
+     * never spill into a v142 caller's 14496-byte output buffer. */
+    uint32_t reserved_v142_tail;
+
+    /* v143: production primary-pool, primary-allocation census, and
+     * allocation open/close/destroy error diagnostics for J516c and unified
+     * G13-G18 paths.  Legacy backing_pool_* fields remain untouched for
+     * legacy AGBP pools and prior tools.  All live census fields are sampled
+     * atomically under DeviceLock; error fields carry no kernel pointers (K1). */
+    uint32_t primary_pool_ready;
+    uint32_t primary_pool_page_size;
+    uint32_t primary_pool_total_pages;
+    uint32_t primary_pool_leased_pages;
+    uint32_t primary_pool_free_pages;
+    uint32_t primary_pool_high_water_pages;
+    uint32_t primary_pool_largest_free_run;
+    uint32_t primary_pool_snapshot_pages;
+    uint32_t primary_pool_snapshot_mode;
+    uint32_t primary_pool_active_leases;
+    uint32_t primary_pool_lease_successes;
+    uint32_t primary_pool_lease_releases;
+    uint32_t primary_pool_noncontiguous_leases;
+    uint32_t primary_pool_lease_failures;
+    int32_t primary_pool_last_failure_status;
+    uint32_t primary_pool_last_failure_pages;
+
+    /* Live Plan.primary allocation census across all G13-G18 paths (walked
+     * only over intrusive PrimaryAllocationHead on QueryAdapterInfo, never
+     * on hot paths).  primary_busy_count counts primaries pinned by display,
+     * GPU submission, read-mapping, primary-write, or quarantine references
+     * (intentionally distinct from OpenCount).  primary_active_busy_count,
+     * primary_idle_open_count, and primary_pending_destroy_* separate active
+     * display/GPU pins, open-only handles (e.g. shared-resource leaks), and
+     * deferred retirements still pinned vs quiescent/reapable. */
+    uint32_t primary_allocation_count;
+    uint32_t primary_allocation_pages;
+    uint32_t primary_direct_scanout_count;
+    uint32_t primary_resource_count;
+    uint32_t primary_open_count;
+    uint32_t primary_open_refs;
+    uint32_t primary_busy_count;
+    uint32_t primary_active_busy_count;
+    uint32_t primary_idle_open_count;
+    uint32_t primary_pending_destroy_count;
+    uint32_t primary_pending_destroy_busy_count;
+    uint32_t primary_pending_destroy_quiescent_count;
+    uint32_t primary_display_pinned_count;
+    uint32_t primary_submission_pinned_count;
+    uint32_t primary_read_pinned_count;
+    uint32_t primary_quarantined_count;
+
+    /* Unconditional primary lifecycle counts and Open/Close/Destroy DDI
+     * error latches (adapter-scoped, zero kernel pointers).
+     * Conservation invariant under DeviceLock:
+     *   primary_create_count == primary_allocation_count +
+     *                           primary_destroy_freed +
+     *                           primary_destroy_reaped.
+     * last_error_args encoding (0xffffffff when the DDI arg pointer was NULL):
+     *   open:    bits[15:0]=NumAllocations, bits[30:16]=Flags
+     *   close:   NumAllocations
+     *   destroy: bits[15:0]=NumAllocations, bits[30:16]=Flags, bit[31]=has_resource */
+    uint32_t primary_create_count;
+    uint32_t primary_destroy_calls;
+    uint32_t primary_destroy_freed;
+    uint32_t primary_destroy_deferred;
+    uint32_t primary_destroy_reaped;
+    uint32_t open_allocation_error_count;
+    int32_t open_allocation_last_error_status;
+    uint32_t open_allocation_last_error_args;
+    uint32_t close_allocation_calls;
+    uint32_t close_allocation_primary_calls;
+    uint32_t close_allocation_error_count;
+    int32_t close_allocation_last_error_status;
+    uint32_t close_allocation_last_error_args;
+    uint32_t destroy_allocation_error_count;
+    int32_t destroy_allocation_last_error_status;
+    uint32_t destroy_allocation_last_error_args;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -3033,7 +3119,20 @@ _Static_assert(offsetof(struct agxw_paging_diagnostics,
 _Static_assert(offsetof(struct agxw_paging_diagnostics,
                         submit_compute_exec_failure_post_words) == 14428,
                "paging_diagnostics.submit_compute_exec_failure_words");
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 14496,
+_Static_assert(offsetof(struct agxw_paging_diagnostics,
+                        primary_pool_ready) ==
+                   AGXW_PAGING_DIAGNOSTICS_V142_SIZE,
+               "paging_diagnostics.primary_pool_start");
+_Static_assert(offsetof(struct agxw_paging_diagnostics,
+                        primary_allocation_count) == 14560,
+               "paging_diagnostics.primary_allocation_start");
+_Static_assert(offsetof(struct agxw_paging_diagnostics,
+                        primary_create_count) == 14624,
+               "paging_diagnostics.primary_lifecycle_start");
+_Static_assert(offsetof(struct agxw_paging_diagnostics,
+                        destroy_allocation_last_error_args) == 14684,
+               "paging_diagnostics.v143_tail");
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 14688,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51
@@ -3062,6 +3161,102 @@ int agxw_perf_scope_transition(struct agxw_perf_scope *scope, uint64_t now,
                                struct agxw_perf_interval *out_interval);
 int agxw_perf_scope_finish(struct agxw_perf_scope *scope, uint64_t now,
                            struct agxw_perf_interval *out_interval);
+
+/* v143 wire-version selector: accepts the current full record and the prior
+ * v142 prefix size so older probes keep receiving a valid v142 payload
+ * without falling back to the 48-byte adapter identity. */
+static inline int agxw_diag_output_version_for_size(
+    size_t output_size, uint32_t *out_version)
+{
+    if (output_size == sizeof(struct agxw_paging_diagnostics)) {
+        if (out_version != NULL)
+            *out_version = AGXW_PAGING_DIAGNOSTICS_VERSION;
+        return 1;
+    }
+    if (output_size == (size_t)AGXW_PAGING_DIAGNOSTICS_V142_SIZE) {
+        if (out_version != NULL)
+            *out_version = AGXW_PAGING_DIAGNOSTICS_V142_VERSION;
+        return 1;
+    }
+    return 0;
+}
+
+static inline uint32_t agxw_diag_add_sat_u32(uint32_t a, uint32_t b)
+{
+    return b > UINT32_MAX - a ? UINT32_MAX : a + b;
+}
+
+static inline uint32_t agxw_diag_pack_open_error_args(
+    uint32_t num_allocations, uint32_t flags)
+{
+    return (num_allocations & UINT32_C(0xffff)) |
+           ((flags & UINT32_C(0x7fff)) << 16);
+}
+
+static inline uint32_t agxw_diag_pack_destroy_error_args(
+    uint32_t num_allocations, uint32_t flags, int has_resource)
+{
+    return (num_allocations & UINT32_C(0xffff)) |
+           ((flags & UINT32_C(0x7fff)) << 16) |
+           (has_resource != 0 ? UINT32_C(0x80000000) : 0u);
+}
+
+static inline void agxw_diag_primary_census_accumulate(
+    struct agxw_paging_diagnostics *diag,
+    uint32_t shadow_pages,
+    uint32_t open_count,
+    int direct_scanout,
+    int has_resource,
+    int destroy_pending,
+    int display_pinned,
+    int submission_pinned,
+    int read_pinned,
+    int quarantined)
+{
+    int busy;
+
+    if (diag == NULL)
+        return;
+    busy = (display_pinned != 0 || submission_pinned != 0 ||
+            read_pinned != 0 || quarantined != 0)
+               ? 1
+               : 0;
+    diag->primary_allocation_count =
+        agxw_diag_add_sat_u32(diag->primary_allocation_count, 1u);
+    diag->primary_allocation_pages =
+        agxw_diag_add_sat_u32(diag->primary_allocation_pages, shadow_pages);
+    if (direct_scanout != 0)
+        diag->primary_direct_scanout_count++;
+    if (has_resource != 0)
+        diag->primary_resource_count++;
+    if (open_count != 0u) {
+        diag->primary_open_count++;
+        diag->primary_open_refs =
+            agxw_diag_add_sat_u32(diag->primary_open_refs, open_count);
+    }
+    if (display_pinned != 0)
+        diag->primary_display_pinned_count++;
+    if (submission_pinned != 0)
+        diag->primary_submission_pinned_count++;
+    if (read_pinned != 0)
+        diag->primary_read_pinned_count++;
+    if (quarantined != 0)
+        diag->primary_quarantined_count++;
+    if (busy != 0)
+        diag->primary_busy_count++;
+    if (destroy_pending != 0) {
+        diag->primary_pending_destroy_count++;
+        if (busy != 0 || open_count != 0u)
+            diag->primary_pending_destroy_busy_count++;
+        else
+            diag->primary_pending_destroy_quiescent_count++;
+    } else {
+        if (busy != 0)
+            diag->primary_active_busy_count++;
+        else if (open_count != 0u)
+            diag->primary_idle_open_count++;
+    }
+}
 
 #if defined(__cplusplus)
 }

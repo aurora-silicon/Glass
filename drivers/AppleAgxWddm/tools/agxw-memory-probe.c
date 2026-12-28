@@ -120,16 +120,342 @@ reserve_exact(D3DKMT_HANDLE paging_queue,
 }
 
 static int
-identity_is_ours(const struct agxw_adapter_identity *identity)
+identity_is_ours(const struct agxw_adapter_identity *identity,
+                 int allow_extended_params)
 {
-    return identity != NULL &&
-           identity->magic == AGXW_ADAPTER_IDENTITY_MAGIC &&
+    int params_ok;
+
+    if (identity == NULL)
+        return 0;
+    params_ok = identity->params_blob_size == AGXW_PARAMS_GLOBAL_SIZE ||
+                (allow_extended_params &&
+                 identity->params_blob_size == AGXW_PARAMS_GLOBAL_G17_SIZE);
+    return identity->magic == AGXW_ADAPTER_IDENTITY_MAGIC &&
            identity->version == AGXW_ADAPTER_IDENTITY_VERSION &&
            identity->struct_size == sizeof(*identity) &&
            identity->contract_version == AGXW_CONTRACT_VERSION &&
-           identity->params_blob_size == AGXW_PARAMS_GLOBAL_SIZE &&
+           params_ok &&
            identity->submit_private_max_version >=
                AGXW_SUBMIT_PRIVATE_VERSION_V3;
+}
+
+static int
+query_paging_diagnostics(D3DKMT_HANDLE adapter,
+                         struct agxw_paging_diagnostics *diagnostics,
+                         UINT *out_query_size)
+{
+    static const UINT sizes[] = {
+        (UINT)sizeof(struct agxw_paging_diagnostics),
+        (UINT)AGXW_PAGING_DIAGNOSTICS_V142_SIZE
+    };
+    size_t index;
+
+    if (diagnostics == NULL)
+        return 0;
+    for (index = 0u; index < sizeof(sizes) / sizeof(sizes[0]); index++) {
+        D3DKMT_QUERYADAPTERINFO query = {0};
+        NTSTATUS status;
+
+        memset(diagnostics, 0, sizeof(*diagnostics));
+        query.hAdapter = adapter;
+        query.Type = KMTQAITYPE_UMDRIVERPRIVATE;
+        query.pPrivateDriverData = diagnostics;
+        query.PrivateDriverDataSize = sizes[index];
+        status = D3DKMTQueryAdapterInfo(&query);
+        if (status < 0) {
+            status_failed("paging_diagnostics", status);
+            return 0;
+        }
+        uint32_t expected_version;
+        if (diagnostics->magic == AGXW_PAGING_DIAGNOSTICS_MAGIC &&
+            agxw_diag_output_version_for_size(sizes[index], &expected_version) &&
+            diagnostics->version == expected_version &&
+            diagnostics->struct_size == sizes[index]) {
+            if (out_query_size != NULL)
+                *out_query_size = sizes[index];
+            return 1;
+        }
+        if (diagnostics->magic != AGXW_ADAPTER_IDENTITY_MAGIC)
+            break;
+    }
+    fprintf(stderr,
+            "FAIL stage=paging_diagnostics reason=unexpected_record "
+            "magic=0x%08" PRIx32 " version=%" PRIu32 " size=%" PRIu32 "\n",
+            diagnostics->magic, diagnostics->version,
+            diagnostics->struct_size);
+    return 0;
+}
+
+static void
+print_primary_diagnostics(const struct agxw_paging_diagnostics *d)
+{
+    const char *snap_mode =
+        d->primary_pool_snapshot_mode == AGXW_PRIMARY_POOL_SNAPSHOT_POOL_BACKED
+            ? "pool"
+            : (d->primary_pool_snapshot_mode == AGXW_PRIMARY_POOL_SNAPSHOT_OWN_WC
+                   ? "own-wc"
+                   : "none");
+
+    printf("PRIMARY_POOL ready=%" PRIu32
+           " page_size=%" PRIu32
+           " leased=%" PRIu32 "/%" PRIu32
+           " free=%" PRIu32
+           " high_water=%" PRIu32
+           " largest_free_run=%" PRIu32
+           " snapshot_pages=%" PRIu32
+           " snapshot_mode=%s"
+           " active_leases=%" PRIu32
+           " lease_ops=%" PRIu32 "/%" PRIu32
+           " noncontiguous=%" PRIu32
+           " failures=%" PRIu32 "/0x%08" PRIx32 "/%" PRIu32 "\n",
+           d->primary_pool_ready,
+           d->primary_pool_page_size,
+           d->primary_pool_leased_pages,
+           d->primary_pool_total_pages,
+           d->primary_pool_free_pages,
+           d->primary_pool_high_water_pages,
+           d->primary_pool_largest_free_run,
+           d->primary_pool_snapshot_pages,
+           snap_mode,
+           d->primary_pool_active_leases,
+           d->primary_pool_lease_successes,
+           d->primary_pool_lease_releases,
+           d->primary_pool_noncontiguous_leases,
+           d->primary_pool_lease_failures,
+           (uint32_t)d->primary_pool_last_failure_status,
+           d->primary_pool_last_failure_pages);
+    printf("PRIMARY_ALLOC count=%" PRIu32
+           " pages=%" PRIu32
+           " direct_scanout=%" PRIu32
+           " resource=%" PRIu32
+           " open=%" PRIu32
+           " open_refs=%" PRIu32
+           " busy=%" PRIu32
+           " active_busy=%" PRIu32
+           " idle_open=%" PRIu32
+           " pending_retire=%" PRIu32
+           " (busy=%" PRIu32 " quiescent=%" PRIu32 ")\n",
+           d->primary_allocation_count,
+           d->primary_allocation_pages,
+           d->primary_direct_scanout_count,
+           d->primary_resource_count,
+           d->primary_open_count,
+           d->primary_open_refs,
+           d->primary_busy_count,
+           d->primary_active_busy_count,
+           d->primary_idle_open_count,
+           d->primary_pending_destroy_count,
+           d->primary_pending_destroy_busy_count,
+           d->primary_pending_destroy_quiescent_count);
+    printf("PRIMARY_PINS display=%" PRIu32
+           " submission=%" PRIu32
+           " read_map=%" PRIu32
+           " quarantined=%" PRIu32 "\n",
+           d->primary_display_pinned_count,
+           d->primary_submission_pinned_count,
+           d->primary_read_pinned_count,
+           d->primary_quarantined_count);
+    printf("PRIMARY_LIFECYCLE created=%" PRIu32
+           " destroy_calls=%" PRIu32
+           " freed=%" PRIu32
+           " deferred=%" PRIu32
+           " reaped=%" PRIu32
+           " close_calls=%" PRIu32
+           " close_primary=%" PRIu32 "\n",
+           d->primary_create_count,
+           d->primary_destroy_calls,
+           d->primary_destroy_freed,
+           d->primary_destroy_deferred,
+           d->primary_destroy_reaped,
+           d->close_allocation_calls,
+           d->close_allocation_primary_calls);
+    printf("ALLOC_DDI_ERRORS open=%" PRIu32 "/0x%08" PRIx32 "/0x%08" PRIx32
+           " close=%" PRIu32 "/0x%08" PRIx32 "/0x%08" PRIx32
+           " destroy=%" PRIu32 "/0x%08" PRIx32 "/0x%08" PRIx32 "\n",
+           d->open_allocation_error_count,
+           (uint32_t)d->open_allocation_last_error_status,
+           d->open_allocation_last_error_args,
+           d->close_allocation_error_count,
+           (uint32_t)d->close_allocation_last_error_status,
+           d->close_allocation_last_error_args,
+           d->destroy_allocation_error_count,
+           (uint32_t)d->destroy_allocation_last_error_status,
+           d->destroy_allocation_last_error_args);
+}
+
+static void
+print_paging_header(const struct agxw_paging_diagnostics *d)
+{
+    /* Print the gate before anything it gates.  A v88+ record whose
+     * diagnostics_level is below 2 was captured with the expensive
+     * submit/render diagnostics switched off: every capture field in it
+     * reads AGXW_DIAG_NOT_CAPTURED (0xeeeeeeee) and none of them is a
+     * measurement.  A pre-v88 record has no field, so say so rather than
+     * printing a zero that would read as "off". */
+    if (d->version >= 88u) {
+        printf("PAGING_DIAG_LEVEL level=%" PRIu32 " capture=%s\n",
+               d->diagnostics_level,
+               d->diagnostics_level >= AGXW_DIAG_LEVEL_FULL ?
+                   "full" :
+                   (d->diagnostics_level ==
+                        AGXW_DIAG_LEVEL_COUNTERS ?
+                        "counters-only" : "off"));
+    } else {
+        printf("PAGING_DIAG_LEVEL level=unknown capture=assumed-full\n");
+    }
+    printf("PAGING_DIAG magic=0x%08" PRIx32
+           " version=%" PRIu32 " size=%" PRIu32
+           " failure=%" PRIu32 "/0x%08" PRIx32 "/%" PRId32
+           " poison=%" PRIu32 " aperture=%" PRIu32
+           " shadows=%" PRIu32 " uat=%" PRIu32
+           " fence=%" PRIu32 " legacy=%" PRIu32
+           " timer=%" PRIu32 " completion_poison=%" PRIu32
+           " accepted=%" PRIu32 " publishing=%" PRIu32
+           " allocations=%" PRIu32 " shadow_bound=%" PRIu32
+           " shadow_dirty=%" PRIu32 " shadow_failures=%" PRIu32
+           " shadow_in=%" PRIu64 " shadow_out=%" PRIu64
+           " hw_poll=%" PRIu32 "/%" PRIu32 "/%" PRIu32
+           "/%" PRIu32 "\n",
+           d->magic, d->version,
+           d->struct_size, d->failure_count,
+           (uint32_t)d->failure_status,
+           d->failure_operation, d->poisoned,
+           d->aperture_mapping_count,
+           d->page_table_shadow_count,
+           d->user_uat_live_count,
+           d->last_completed_fence,
+           d->legacy_notification_count,
+           d->scheduler_timer_armed,
+           d->completion_poisoned,
+           d->accepted_submission_count,
+           d->publication_in_flight,
+           d->allocation_count,
+           d->allocation_shadow_bound_pages,
+           d->allocation_shadow_dirty_pages,
+           d->allocation_shadow_sync_failures,
+           d->allocation_shadow_copy_in_bytes,
+           d->allocation_shadow_copy_out_bytes,
+           d->hardware_completion_poll_armed,
+           d->hardware_completion_poll_arm_count,
+           d->hardware_completion_poll_fire_count,
+           d->hardware_completion_poll_drain_count);
+}
+
+static void
+print_allocation_diagnostics(const struct agxw_paging_diagnostics *d)
+{
+    printf("PAGING_FALLBACK capacity=%" PRIu32 " in_use=%" PRIu32
+           " high_water=%" PRIu32 " exhaustions=%" PRIu32
+           " lookup=%" PRIu32 " generation=0x%08" PRIx32
+           "%08" PRIx32 "\n",
+           d->allocation_fallback_capacity,
+           d->allocation_fallback_in_use,
+           d->allocation_fallback_high_water,
+           d->allocation_fallback_exhaustions,
+           d->allocation_shadow_lookup_count,
+           d->allocation_shadow_lookup_generation_high,
+           d->allocation_shadow_lookup_generation_low);
+    if (d->version >= 52u) {
+        printf("BACKING_POOL leases=%" PRIu32 " leased_pages=%" PRIu32
+               " high_water=%" PRIu32 " failures=%" PRIu32
+               " cached=%" PRIu32 "/%" PRIu32 "/%" PRIu32
+               " noncached=%" PRIu32 "/%" PRIu32 "/%" PRIu32 "\n",
+               d->backing_pool_lease_count,
+               d->backing_pool_leased_pages,
+               d->backing_pool_high_water_pages,
+               d->backing_pool_lease_failures,
+               d->backing_pool_cached_used_pages,
+               d->backing_pool_cached_free_pages,
+               d->backing_pool_cached_largest_free_run,
+               d->backing_pool_noncached_used_pages,
+               d->backing_pool_noncached_free_pages,
+               d->backing_pool_noncached_largest_free_run);
+        printf("ALIAS_MAP_FAIL count=%" PRIu32 " mdl_bytes=%" PRIu32
+               " mdl_offset=%" PRIu32 "\n",
+               d->alias_map_null_map_failed,
+               d->alias_map_fail_byte_count,
+               d->alias_map_fail_byte_offset);
+        printf("CDD_FB_ROW_REFUSE bad_param=%" PRIu32 " bad_address=%" PRIu32 "\n",
+               d->cdd_fallback_row_bad_param,
+               d->cdd_fallback_row_bad_address);
+        printf("ALIAS_MAP_NULL no_mdl=%" PRIu32 " slot_busy=%" PRIu32 "\n",
+               d->alias_map_null_no_mdl,
+               d->alias_map_null_slot_busy);
+        printf("BACKING_POOL_ELASTIC pages=%" PRIu32
+               " failures=%" PRIu32 " cached_spills=%" PRIu32 "\n",
+               d->backing_pool_elastic_pages,
+               d->backing_pool_elastic_failures,
+               d->backing_pool_cached_spill_count);
+        printf("CREATE_ALLOCATION_FAILURE count=%" PRIu32
+               " stage=%" PRIu32 " status=0x%08" PRIx32
+               " requested=0x%08" PRIx32 "%08" PRIx32
+               " cache_class=%" PRIu32 "\n",
+               d->create_allocation_failure_count,
+               d->create_allocation_failure_stage,
+               (uint32_t)d->create_allocation_failure_status,
+               d->create_allocation_failure_requested_size_high,
+               d->create_allocation_failure_requested_size_low,
+               d->create_allocation_failure_cache_class);
+        printf("RECLAIM destroy_calls=%" PRIu32 " freed=%" PRIu32
+               " deferred=%" PRIu32 " pending=%" PRIu32 " reaped=%" PRIu32
+               "\n",
+               d->destroy_allocation_calls,
+               d->destroy_allocation_freed,
+               d->destroy_allocation_deferred_count,
+               d->destroy_allocation_pending_count,
+               d->destroy_allocation_reaped_count);
+        printf("FLIP_POISON poisoned=%" PRIu32 " reason=%" PRIu32
+               " (1=reset 2=stop 3=noslot 4=uncorrelated 5=incompat"
+               " 6=not_completed)\n",
+               d->display_flip_poisoned,
+               d->display_flip_poison_reason);
+        printf("CREATE_ALLOC_DDI_FLAGS value=0x%08" PRIx32
+               " resource=%" PRIu32 "\n",
+               d->create_allocation_last_ddi_flags,
+               d->create_allocation_last_ddi_flags & 1u);
+        printf("CDD_COPY_SOURCE byte_or=0x%02" PRIx32
+               " nonzero_chunks=%" PRIu32 " chunks=%" PRIu32 "\n",
+               d->cdd_copy_source_byte_or,
+               d->cdd_copy_source_nonzero_chunks,
+               d->cdd_copy_source_chunks);
+        printf("DESTROY_ALLOCATION busy=%" PRIu32 " deferred=%" PRIu32
+               " pending=%" PRIu32 " reaped=%" PRIu32 "\n",
+               d->destroy_allocation_busy_count,
+               d->destroy_allocation_deferred_count,
+               d->destroy_allocation_pending_count,
+               d->destroy_allocation_reaped_count);
+        if (d->version >= 143u) {
+            print_primary_diagnostics(d);
+        }
+    }
+}
+
+static int
+read_paging_diagnostics_from_class_key(
+    HKEY class_key, struct agxw_paging_diagnostics *diagnostics,
+    LONG *out_error, DWORD *out_type, DWORD *out_bytes)
+{
+    static const char value_name[] = "AgxwPagingDiagnostics";
+    DWORD type = 0;
+    DWORD bytes = (DWORD)sizeof(*diagnostics);
+    LONG error;
+
+    RtlZeroMemory(diagnostics, sizeof(*diagnostics));
+    error = RegQueryValueExA(
+        class_key, value_name, NULL, &type, (BYTE *)diagnostics, &bytes);
+    if (out_error != NULL)
+        *out_error = error;
+    if (out_type != NULL)
+        *out_type = type;
+    if (out_bytes != NULL)
+        *out_bytes = bytes;
+    return error == ERROR_SUCCESS && type == REG_BINARY &&
+           bytes >= 4u * sizeof(uint32_t) && bytes <= sizeof(*diagnostics) &&
+           diagnostics->magic == AGXW_PAGING_DIAGNOSTICS_MAGIC &&
+           diagnostics->version != 0u &&
+           diagnostics->version <= AGXW_PAGING_DIAGNOSTICS_VERSION &&
+           (diagnostics->version < 143u || bytes >= sizeof(*diagnostics)) &&
+           diagnostics->struct_size == bytes;
 }
 
 static int
@@ -138,9 +464,12 @@ load_paging_diagnostics_registry(
 {
     static const char enum_path[] =
         "SYSTEM\\CurrentControlSet\\Enum\\ACPI\\NTAS0024\\0";
-    static const char value_name[] = "AgxwPagingDiagnostics";
+    static const char display_class_root[] =
+        "SYSTEM\\CurrentControlSet\\Control\\Class\\"
+        "{4d36e968-e325-11ce-bfc1-08002be10318}";
     HKEY enum_key = NULL;
     HKEY class_key = NULL;
+    HKEY display_root = NULL;
     char driver_relative[256] = {0};
     char class_path[512] = {0};
     DWORD type = 0;
@@ -152,53 +481,39 @@ load_paging_diagnostics_registry(
         return 0;
     error = RegOpenKeyExA(
         HKEY_LOCAL_MACHINE, enum_path, 0, KEY_QUERY_VALUE, &enum_key);
-    if (error != ERROR_SUCCESS) {
-        fprintf(stderr, "FAIL stage=registry_enum_open error=%ld\n", error);
-        return 0;
-    }
-    error = RegQueryValueExA(
-        enum_key, "Driver", NULL, &type,
-        (BYTE *)driver_relative, &bytes);
-    RegCloseKey(enum_key);
-    if (error != ERROR_SUCCESS || type != REG_SZ || bytes < 2u ||
-        bytes > sizeof(driver_relative) ||
-        driver_relative[sizeof(driver_relative) - 1u] != '\0') {
-        fprintf(stderr,
-                "FAIL stage=registry_driver_path error=%ld type=%lu bytes=%lu\n",
-                error, type, bytes);
-        return 0;
-    }
-    path_length = snprintf(
-        class_path, sizeof(class_path),
-        "SYSTEM\\CurrentControlSet\\Control\\Class\\%s",
-        driver_relative);
-    if (path_length < 0 || (size_t)path_length >= sizeof(class_path)) {
-        fprintf(stderr, "FAIL stage=registry_class_path reason=overflow\n");
-        return 0;
-    }
-    error = RegOpenKeyExA(
-        HKEY_LOCAL_MACHINE, class_path, 0, KEY_QUERY_VALUE, &class_key);
-    if (error != ERROR_SUCCESS) {
-        fprintf(stderr, "FAIL stage=registry_class_open error=%ld\n", error);
-        return 0;
-    }
-    RtlZeroMemory(diagnostics, sizeof(*diagnostics));
-    bytes = (DWORD)sizeof(*diagnostics);
-    type = 0;
-    error = RegQueryValueExA(
-        class_key, value_name, NULL, &type, (BYTE *)diagnostics, &bytes);
-    RegCloseKey(class_key);
-    /* The registry record is an append-only diagnostic ABI.  A newer probe
-     * must remain able to decode the stable prefix left by an older installed
-     * KMD; the zeroed tail below labels fields added after that KMD as absent.
-     * Require the complete v1 header, self-consistent byte count, and never
-     * accept a future record that would have been truncated into this buffer. */
-    if (error != ERROR_SUCCESS || type != REG_BINARY ||
-        bytes < 4u * sizeof(uint32_t) || bytes > sizeof(*diagnostics) ||
-        diagnostics->magic != AGXW_PAGING_DIAGNOSTICS_MAGIC ||
-        diagnostics->version == 0u ||
-        diagnostics->version > AGXW_PAGING_DIAGNOSTICS_VERSION ||
-        diagnostics->struct_size != bytes) {
+    if (error == ERROR_SUCCESS) {
+        error = RegQueryValueExA(
+            enum_key, "Driver", NULL, &type,
+            (BYTE *)driver_relative, &bytes);
+        RegCloseKey(enum_key);
+        if (error != ERROR_SUCCESS || type != REG_SZ || bytes < 2u ||
+            bytes > sizeof(driver_relative) ||
+            driver_relative[sizeof(driver_relative) - 1u] != '\0') {
+            fprintf(stderr,
+                    "FAIL stage=registry_driver_path error=%ld type=%lu bytes=%lu\n",
+                    error, type, bytes);
+            return 0;
+        }
+        path_length = snprintf(
+            class_path, sizeof(class_path),
+            "SYSTEM\\CurrentControlSet\\Control\\Class\\%s",
+            driver_relative);
+        if (path_length < 0 || (size_t)path_length >= sizeof(class_path)) {
+            fprintf(stderr, "FAIL stage=registry_class_path reason=overflow\n");
+            return 0;
+        }
+        error = RegOpenKeyExA(
+            HKEY_LOCAL_MACHINE, class_path, 0, KEY_QUERY_VALUE, &class_key);
+        if (error != ERROR_SUCCESS) {
+            fprintf(stderr, "FAIL stage=registry_class_open error=%ld\n", error);
+            return 0;
+        }
+        if (read_paging_diagnostics_from_class_key(
+                class_key, diagnostics, &error, &type, &bytes)) {
+            RegCloseKey(class_key);
+            return 1;
+        }
+        RegCloseKey(class_key);
         fprintf(stderr,
                 "FAIL stage=registry_paging_diagnostics error=%ld "
                 "type=%lu bytes=%lu maximum=%zu magic=0x%08" PRIx32
@@ -208,7 +523,39 @@ load_paging_diagnostics_registry(
                 diagnostics->struct_size);
         return 0;
     }
-    return 1;
+
+    /* Unified G13-G18 targets enumerate under ACPI\AURA* rather than NTAS0024.
+     * Fall back to scanning the Display adapter class subkeys for a valid
+     * AgxwPagingDiagnostics record. */
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, display_class_root, 0,
+                      KEY_ENUMERATE_SUB_KEYS, &display_root) == ERROR_SUCCESS) {
+        DWORD sub_index = 0u;
+        char sub_name[64];
+        DWORD sub_len;
+
+        for (;;) {
+            sub_len = (DWORD)sizeof(sub_name);
+            if (RegEnumKeyExA(display_root, sub_index++, sub_name, &sub_len,
+                              NULL, NULL, NULL, NULL) != ERROR_SUCCESS) {
+                break;
+            }
+            if (RegOpenKeyExA(display_root, sub_name, 0, KEY_QUERY_VALUE,
+                              &class_key) != ERROR_SUCCESS) {
+                continue;
+            }
+            if (read_paging_diagnostics_from_class_key(
+                    class_key, diagnostics, NULL, NULL, NULL)) {
+                RegCloseKey(class_key);
+                RegCloseKey(display_root);
+                return 1;
+            }
+            RegCloseKey(class_key);
+        }
+        RegCloseKey(display_root);
+    }
+
+    fprintf(stderr, "FAIL stage=registry_enum_open error=%ld\n", error);
+    return 0;
 }
 
 int
@@ -239,8 +586,11 @@ main(int argc, char **argv)
     int display_config_only = 0;
     int scheduler_stats_only = 0;
     int paging_diagnostics_only = 0;
+    int primary_diagnostics_only = 0;
     int registry_paging_diagnostics_only = 0;
     int watch_fullscreen = 0;
+    int allow_extended_params = 0;
+    struct agxw_adapter_identity matched_identity = {0};
     int locked = 0;
     int result = 0;
     NTSTATUS status;
@@ -260,6 +610,8 @@ main(int argc, char **argv)
         scheduler_stats_only = 1;
     } else if (argc == 2 && strcmp(argv[1], "--paging-diagnostics") == 0) {
         paging_diagnostics_only = 1;
+    } else if (argc == 2 && strcmp(argv[1], "--primary-diagnostics") == 0) {
+        primary_diagnostics_only = 1;
     } else if (argc == 2 && strcmp(argv[1], "--watch-fullscreen") == 0) {
         watch_fullscreen = 1;
     } else if (argc == 2 &&
@@ -282,11 +634,19 @@ main(int argc, char **argv)
                 "usage: agxw-memory-probe "
                 "[--honeykrisp-vm|--get-params|--get-pool|--display-config|"
                 "--scheduler-stats|"
-                "--paging-diagnostics|--watch-fullscreen|"
+                "--paging-diagnostics|--primary-diagnostics|--watch-fullscreen|"
                 "--registry-paging-diagnostics|"
                 "--reserve-range BASE SIZE]\n");
         return 2;
     }
+
+    /* Read-only diagnostic modes do not allocate a 592-byte GET_PARAMS buffer
+     * and must work on J516c (chip 0x6031, gen 15, params_blob_size=616) and
+     * all unified G13-G18 targets. Paths with 592-byte buffers keep the strict
+     * AGXW_PARAMS_GLOBAL_SIZE check. */
+    allow_extended_params =
+        (paging_diagnostics_only || primary_diagnostics_only ||
+         watch_fullscreen || scheduler_stats_only);
 
     if (registry_paging_diagnostics_only)
         goto paging_diagnostics;
@@ -385,7 +745,7 @@ main(int argc, char **argv)
         query.PrivateDriverDataSize = sizeof(identity);
 
         status = D3DKMTQueryAdapterInfo(&query);
-        if (status >= 0 && identity_is_ours(&identity)) {
+        if (status >= 0 && identity_is_ours(&identity, allow_extended_params)) {
             if (adapter != 0) {
                 fprintf(stderr,
                         "FAIL stage=identity reason=multiple_agxw_adapters\n");
@@ -394,6 +754,7 @@ main(int argc, char **argv)
             }
             adapter = adapters[i].hAdapter;
             adapter_luid = adapters[i].AdapterLuid;
+            matched_identity = identity;
             printf("PASS stage=identity luid=%08" PRIx32 ":%08" PRIx32
                    " chip=0x%04" PRIx32 " generation=%" PRIu32
                    " variant=%c revision=0x%02" PRIx32 "\n",
@@ -415,6 +776,16 @@ main(int argc, char **argv)
             uint8_t payload[AGXW_PARAMS_GLOBAL_SIZE];
         } blob = {0};
         D3DKMT_ESCAPE escape = {0};
+
+        if (matched_identity.params_blob_size != AGXW_PARAMS_GLOBAL_SIZE) {
+            fprintf(stderr,
+                    "FAIL stage=get_params reason=params_size_mismatch "
+                    "expected=%" PRIu32 " observed=%" PRIu32 "\n",
+                    (uint32_t)AGXW_PARAMS_GLOBAL_SIZE,
+                    matched_identity.params_blob_size);
+            result = 3;
+            goto cleanup;
+        }
 
         blob.header.magic = AGXW_ESCAPE_MAGIC;
         blob.header.version = AGXW_ESCAPE_VERSION;
@@ -520,10 +891,11 @@ main(int argc, char **argv)
     }
 
 paging_diagnostics:
-    if (paging_diagnostics_only || registry_paging_diagnostics_only ||
-        watch_fullscreen) {
+    if (paging_diagnostics_only || primary_diagnostics_only ||
+        registry_paging_diagnostics_only || watch_fullscreen) {
         struct agxw_paging_diagnostics diagnostics = {0};
         D3DKMT_QUERYADAPTERINFO query = {0};
+        UINT diag_query_size = (UINT)sizeof(diagnostics);
         static const char *const compute_pointer_name[
             AGXW_COMPUTE_DIAG_POINTER_COUNT] = {
             "work", "micro", "notifier", "queue_info", "stats",
@@ -563,16 +935,30 @@ paging_diagnostics:
                 goto cleanup;
             }
         } else {
-            query.hAdapter = adapter;
-            query.Type = KMTQAITYPE_UMDRIVERPRIVATE;
-            query.pPrivateDriverData = &diagnostics;
-            query.PrivateDriverDataSize = sizeof(diagnostics);
-            status = D3DKMTQueryAdapterInfo(&query);
-            if (status < 0) {
-                status_failed("paging_diagnostics", status);
+            if (!query_paging_diagnostics(
+                    adapter, &diagnostics, &diag_query_size)) {
                 result = 3;
                 goto cleanup;
             }
+            query.hAdapter = adapter;
+            query.Type = KMTQAITYPE_UMDRIVERPRIVATE;
+            query.pPrivateDriverData = &diagnostics;
+            query.PrivateDriverDataSize = diag_query_size;
+        }
+        if (primary_diagnostics_only) {
+            if (diagnostics.version < 143u) {
+                fprintf(stderr,
+                        "FAIL stage=primary_diagnostics "
+                        "reason=kmd_version_too_old observed=%" PRIu32
+                        " required=143\n",
+                        diagnostics.version);
+                result = 3;
+                goto cleanup;
+            }
+            print_paging_header(&diagnostics);
+            print_allocation_diagnostics(&diagnostics);
+            printf("AGXW_PRIMARY_DIAGNOSTICS_PASS\n");
+            goto cleanup;
         }
         if (watch_fullscreen) {
             uint32_t last_render = UINT32_MAX;
@@ -630,59 +1016,7 @@ paging_diagnostics:
             printf("FULLSCREEN_WATCH_PASS\n");
             goto cleanup;
         }
-        /* Print the gate before anything it gates.  A v88+ record whose
-         * diagnostics_level is below 2 was captured with the expensive
-         * submit/render diagnostics switched off: every capture field in it
-         * reads AGXW_DIAG_NOT_CAPTURED (0xeeeeeeee) and none of them is a
-         * measurement.  A pre-v88 record has no field, so say so rather than
-         * printing a zero that would read as "off". */
-        if (diagnostics.version >= 88u) {
-            printf("PAGING_DIAG_LEVEL level=%" PRIu32 " capture=%s\n",
-                   diagnostics.diagnostics_level,
-                   diagnostics.diagnostics_level >= AGXW_DIAG_LEVEL_FULL ?
-                       "full" :
-                       (diagnostics.diagnostics_level ==
-                            AGXW_DIAG_LEVEL_COUNTERS ?
-                            "counters-only" : "off"));
-        } else {
-            printf("PAGING_DIAG_LEVEL level=unknown capture=assumed-full\n");
-        }
-        printf("PAGING_DIAG magic=0x%08" PRIx32
-               " version=%" PRIu32 " size=%" PRIu32
-               " failure=%" PRIu32 "/0x%08" PRIx32 "/%" PRId32
-               " poison=%" PRIu32 " aperture=%" PRIu32
-               " shadows=%" PRIu32 " uat=%" PRIu32
-               " fence=%" PRIu32 " legacy=%" PRIu32
-               " timer=%" PRIu32 " completion_poison=%" PRIu32
-               " accepted=%" PRIu32 " publishing=%" PRIu32
-               " allocations=%" PRIu32 " shadow_bound=%" PRIu32
-               " shadow_dirty=%" PRIu32 " shadow_failures=%" PRIu32
-               " shadow_in=%" PRIu64 " shadow_out=%" PRIu64
-               " hw_poll=%" PRIu32 "/%" PRIu32 "/%" PRIu32
-               "/%" PRIu32 "\n",
-               diagnostics.magic, diagnostics.version,
-               diagnostics.struct_size, diagnostics.failure_count,
-               (uint32_t)diagnostics.failure_status,
-               diagnostics.failure_operation, diagnostics.poisoned,
-               diagnostics.aperture_mapping_count,
-               diagnostics.page_table_shadow_count,
-               diagnostics.user_uat_live_count,
-               diagnostics.last_completed_fence,
-               diagnostics.legacy_notification_count,
-               diagnostics.scheduler_timer_armed,
-               diagnostics.completion_poisoned,
-               diagnostics.accepted_submission_count,
-               diagnostics.publication_in_flight,
-               diagnostics.allocation_count,
-               diagnostics.allocation_shadow_bound_pages,
-               diagnostics.allocation_shadow_dirty_pages,
-               diagnostics.allocation_shadow_sync_failures,
-               diagnostics.allocation_shadow_copy_in_bytes,
-               diagnostics.allocation_shadow_copy_out_bytes,
-               diagnostics.hardware_completion_poll_armed,
-               diagnostics.hardware_completion_poll_arm_count,
-               diagnostics.hardware_completion_poll_fire_count,
-               diagnostics.hardware_completion_poll_drain_count);
+        print_paging_header(&diagnostics);
         if (diagnostics.version >= 103u) {
             printf("SUBMIT_PERF qpc=%" PRIu64
                    " calls=%" PRIu64 " ticks=%" PRIu64 "\n",
@@ -1254,87 +1588,7 @@ paging_diagnostics:
                diagnostics.update_first_pte_read_only,
                diagnostics.update_first_pte_zero,
                diagnostics.update_first_pte_large_page);
-        printf("PAGING_FALLBACK capacity=%" PRIu32 " in_use=%" PRIu32
-               " high_water=%" PRIu32 " exhaustions=%" PRIu32
-               " lookup=%" PRIu32 " generation=0x%08" PRIx32
-               "%08" PRIx32 "\n",
-               diagnostics.allocation_fallback_capacity,
-               diagnostics.allocation_fallback_in_use,
-               diagnostics.allocation_fallback_high_water,
-               diagnostics.allocation_fallback_exhaustions,
-               diagnostics.allocation_shadow_lookup_count,
-               diagnostics.allocation_shadow_lookup_generation_high,
-               diagnostics.allocation_shadow_lookup_generation_low);
-        if (diagnostics.version >= 52u) {
-            printf("BACKING_POOL leases=%" PRIu32 " leased_pages=%" PRIu32
-                   " high_water=%" PRIu32 " failures=%" PRIu32
-                   " cached=%" PRIu32 "/%" PRIu32 "/%" PRIu32
-                   " noncached=%" PRIu32 "/%" PRIu32 "/%" PRIu32 "\n",
-                   diagnostics.backing_pool_lease_count,
-                   diagnostics.backing_pool_leased_pages,
-                   diagnostics.backing_pool_high_water_pages,
-                   diagnostics.backing_pool_lease_failures,
-                   diagnostics.backing_pool_cached_used_pages,
-                   diagnostics.backing_pool_cached_free_pages,
-                   diagnostics.backing_pool_cached_largest_free_run,
-                   diagnostics.backing_pool_noncached_used_pages,
-                   diagnostics.backing_pool_noncached_free_pages,
-                   diagnostics.backing_pool_noncached_largest_free_run);
-        printf("ALIAS_MAP_FAIL count=%" PRIu32 " mdl_bytes=%" PRIu32
-               " mdl_offset=%" PRIu32 "\n",
-               diagnostics.alias_map_null_map_failed,
-               diagnostics.alias_map_fail_byte_count,
-               diagnostics.alias_map_fail_byte_offset);
-        printf("CDD_FB_ROW_REFUSE bad_param=%" PRIu32 " bad_address=%" PRIu32 "\n",
-               diagnostics.cdd_fallback_row_bad_param,
-               diagnostics.cdd_fallback_row_bad_address);
-        printf("ALIAS_MAP_NULL no_mdl=%" PRIu32 " slot_busy=%" PRIu32 "\n",
-               diagnostics.alias_map_null_no_mdl,
-               diagnostics.alias_map_null_slot_busy);
-        printf("BACKING_POOL_ELASTIC pages=%" PRIu32
-               " failures=%" PRIu32 " cached_spills=%" PRIu32 "\n",
-               diagnostics.backing_pool_elastic_pages,
-               diagnostics.backing_pool_elastic_failures,
-               diagnostics.backing_pool_cached_spill_count);
-            printf("CREATE_ALLOCATION_FAILURE count=%" PRIu32
-                   " stage=%" PRIu32 " status=0x%08" PRIx32
-                   " requested=0x%08" PRIx32 "%08" PRIx32
-                   " cache_class=%" PRIu32 "\n",
-                   diagnostics.create_allocation_failure_count,
-                   diagnostics.create_allocation_failure_stage,
-                   (uint32_t)diagnostics.create_allocation_failure_status,
-                   diagnostics.create_allocation_failure_requested_size_high,
-                   diagnostics.create_allocation_failure_requested_size_low,
-                   diagnostics.create_allocation_failure_cache_class);
-            printf("RECLAIM destroy_calls=%" PRIu32 " freed=%" PRIu32
-                   " deferred=%" PRIu32 " pending=%" PRIu32 " reaped=%" PRIu32
-                   "\n",
-                   diagnostics.destroy_allocation_calls,
-                   diagnostics.destroy_allocation_freed,
-                   diagnostics.destroy_allocation_deferred_count,
-                   diagnostics.destroy_allocation_pending_count,
-                   diagnostics.destroy_allocation_reaped_count);
-            printf("FLIP_POISON poisoned=%" PRIu32 " reason=%" PRIu32
-                   " (1=reset 2=stop 3=noslot 4=uncorrelated 5=incompat"
-                   " 6=not_completed)\n",
-                   diagnostics.display_flip_poisoned,
-                   diagnostics.display_flip_poison_reason);
-            printf("CREATE_ALLOC_DDI_FLAGS value=0x%08" PRIx32
-                   " resource=%" PRIu32 "\n",
-                   diagnostics.create_allocation_last_ddi_flags,
-                   diagnostics.create_allocation_last_ddi_flags & 1u);
-            printf("CDD_COPY_SOURCE byte_or=0x%02" PRIx32
-                   " nonzero_chunks=%" PRIu32 " chunks=%" PRIu32 "\n",
-                   diagnostics.cdd_copy_source_byte_or,
-                   diagnostics.cdd_copy_source_nonzero_chunks,
-                   diagnostics.cdd_copy_source_chunks);
-            printf("DESTROY_ALLOCATION busy=%" PRIu32 " deferred=%" PRIu32
-                   " pending=%" PRIu32 " reaped=%" PRIu32 "\n",
-                   diagnostics.destroy_allocation_busy_count,
-                   diagnostics.destroy_allocation_deferred_count,
-                   diagnostics.destroy_allocation_pending_count,
-                   diagnostics.destroy_allocation_reaped_count);
-        }
+        print_allocation_diagnostics(&diagnostics);
         printf("DISPLAY_SCANOUT mode=%" PRIu32 " caps=%" PRIu32
                " completion_source=%" PRIu32 " retirement_model=%" PRIu32
                " maps=%" PRIu32 " presents=%" PRIu32 "/%" PRIu32

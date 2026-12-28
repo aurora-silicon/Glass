@@ -25,6 +25,7 @@ VALID_NVME_BOOT_TRIPLES = {
     ("AppleNvmeSart3", "NTAS2003", "sart3"),
     ("AppleNvmeSart4", "NTAS2004", "sart4"),
 }
+INSTALLER_STAGES = ("storage", "halext", "oobe", "post_setup")
 OUT_ARG_DRIVERS = {"centauri-wireless", "centauri-platform"}
 ARTIFACT_SUFFIXES = {".sys", ".dll", ".inf", ".exe", ".cat", ".cdf"}
 
@@ -71,13 +72,29 @@ def load_catalog(
     traits_map: dict[str, list[str]] = families_doc["traits"]
     soc_families: dict[str, dict[str, Any]] = families_doc["soc_families"]
     stages_doc = families_doc.get("installer_driver_stages")
-    if not isinstance(stages_doc, dict) or set(stages_doc.keys()) != {"storage", "oobe", "post_setup"}:
-        raise ValueError("families.json must define installer_driver_stages with keys storage, oobe, post_setup")
-    stage_storage = set(stages_doc["storage"])
-    stage_oobe = set(stages_doc["oobe"])
-    stage_post_setup = set(stages_doc["post_setup"])
-    if (stage_storage & stage_oobe) or (stage_storage & stage_post_setup) or (stage_oobe & stage_post_setup):
-        raise ValueError("families.json installer_driver_stages must be pairwise disjoint")
+    if not isinstance(stages_doc, dict) or set(stages_doc) != set(INSTALLER_STAGES):
+        raise ValueError(f"families.json must define installer_driver_stages for {INSTALLER_STAGES}")
+    stage_by_driver = {}
+    for stage in INSTALLER_STAGES:
+        ids = stages_doc[stage]
+        if not isinstance(ids, list):
+            raise ValueError(f"installer stage {stage} must be a list of driver IDs")
+        for driver in ids:
+            if not isinstance(driver, str) or driver not in drivers_map or driver in stage_by_driver:
+                raise ValueError(f"unknown or duplicate installer driver {driver!r} in {stage}")
+            stage_by_driver[driver] = stage
+    if stages_doc["storage"] != ["nvme"] or stages_doc["halext"] != ["aic-hal"]:
+        raise ValueError("WinPE requires nvme as storage and aic-hal as the HAL extension")
+
+    # A build target can produce several signed driver packages. The signer
+    # and the installer must expand the same components in the same order.
+    groups = families_doc["installer_package_groups"]
+    if not isinstance(groups, dict):
+        raise ValueError("installer_package_groups must be a mapping")
+    for driver, members in groups.items():
+        if (driver not in stage_by_driver or not isinstance(members, list) or len(members) < 2
+                or any(not isinstance(m, str) or m not in drivers_map or m in groups for m in members)):
+            raise ValueError(f"invalid installer package group {driver!r}")
 
     for fam_id, fam in soc_families.items():
         nvme_triple = (
@@ -173,16 +190,24 @@ def load_catalog(
             if alias != alias.lower():
                 raise ValueError(f"{sku}: alias must be lowercase: {alias!r}")
 
-        installer_storage_drivers = [d for d in drivers if d in stage_storage]
-        installer_oobe_drivers = [d for d in drivers if d in stage_oobe]
-        installer_post_setup_drivers = [d for d in drivers if d in stage_post_setup]
-        unclassified = [
-            d
-            for d in drivers
-            if d not in stage_storage and d not in stage_oobe and d not in stage_post_setup
-        ]
-        if unclassified:
-            raise ValueError(f"{sku}: unclassified installer driver(s): {unclassified}")
+        routing = {stage: [] for stage in INSTALLER_STAGES}
+        packages = {}
+        seen_packages: set[str] = set()
+        for driver in drivers:
+            if driver not in stage_by_driver:
+                raise ValueError(f"{sku}: unclassified installer driver {driver!r}")
+            routing[stage_by_driver[driver]].append(driver)
+            packages[driver] = [drivers_map[m] for m in groups.get(driver, [driver])]
+            for name in packages[driver]:
+                if name.casefold() in seen_packages:
+                    raise ValueError(f"{sku}: duplicate installer package {name!r}")
+                seen_packages.add(name.casefold())
+        if not routing["storage"] or not routing["halext"]:
+            raise ValueError(f"{sku}: missing required WinPE boot driver")
+        nvme = tuple(raw.get(key, family[key]) for key in
+                     ("nvme_storage_service", "nvme_storage_id", "nvme_boot_sart"))
+        if nvme not in VALID_NVME_BOOT_TRIPLES:
+            raise ValueError(f"{sku}: invalid resolved NVMe boot metadata {nvme!r}")
 
         profile = {
             "sku": sku,
@@ -197,16 +222,16 @@ def load_catalog(
             "mu_hint": mu_hint,
             "aura_make_flags": list(raw.get("aura_make_flags", family["aura_make_flags"])),
             "aura_hint": raw.get("aura_hint", family["aura_hint"]),
-            "nvme_storage_service": raw.get("nvme_storage_service", family["nvme_storage_service"]),
-            "nvme_storage_id": raw.get("nvme_storage_id", family["nvme_storage_id"]),
-            "nvme_boot_sart": raw.get("nvme_boot_sart", family["nvme_boot_sart"]),
+            "nvme_storage_service": nvme[0],
+            "nvme_storage_id": nvme[1],
+            "nvme_boot_sart": nvme[2],
             "aliases": aliases,
             "traits": active_traits,
             "driver_count": len(drivers),
             "drivers": drivers,
-            "installer_storage_drivers": installer_storage_drivers,
-            "installer_oobe_drivers": installer_oobe_drivers,
-            "installer_post_setup_drivers": installer_post_setup_drivers,
+            "installer_plan_version": 1,
+            "installer_packages": packages,
+            **{f"installer_{stage}_drivers": ids for stage, ids in routing.items()},
             "driver_dirs": {drv: drivers_map[drv] for drv in drivers},
         }
         resolved_list.append(profile)

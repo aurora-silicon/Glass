@@ -5424,7 +5424,11 @@ static AGXW_G17_UMA_CHUNK *AgxwG17rUmaAllocateChunkUnlocked(
         }
     }
     if (raw == NULL)
+    {
+        if (AllowSlowFallback)
+            (VOID)InterlockedIncrement(&St->UmaSlowAllocFallbacks);
         return NULL;
+    }
     if (usedFast)
     {
         (VOID)InterlockedIncrement(&St->UmaFastAllocHits);
@@ -5488,11 +5492,15 @@ static AGXW_G17_UMA_CHUNK *AgxwG17rUmaAllocateChunkUnlocked(
     }
 
     /* Pre-zero newly allocated slabs here (outside DeviceLock on the prewarm
-     * path) so leasing under DeviceLock skips redundant zeroing. Clean and
-     * invalidate the cached slab lines to PoC so dirty zero lines cannot later
-     * evict over GPU-written shadow data on non-coherent UAT walks. */
+     * path) so leasing under DeviceLock skips redundant zeroing. On
+     * non-coherent UAT walks, clean and invalidate cached slab lines to PoC so
+     * dirty zero lines cannot later evict over GPU-written shadow data;
+     * hardware IO-coherent GPUs (AgxwSkipDirectFlush) snoop CPU caches. */
     RtlZeroMemory(alignedCpu, usableBytes);
-    AgxwCleanInvalDcachePoc(alignedCpu, usableBytes);
+    if (!AgxwSkipDirectFlush(St->Adapter))
+        AgxwCleanInvalDcachePoc(alignedCpu, usableBytes);
+    else
+        KeMemoryBarrier();
 
     chunk->BackingMdl = backingMdl;
     chunk->RawBase = raw;
@@ -5564,6 +5572,7 @@ PVOID AgxwG17RenderPrewarmUmaChunksUnlocked(PAGXW_ADAPTER Adapter,
     LONG have;
     ULONG deficit;
     ULONG allocated = 0u;
+    ULONG oomRetries = 0u;
     AGXW_G17_UMA_CHUNK *head = NULL;
 
     if (Adapter == NULL || NeededSlabs == 0u || Adapter->Stopping ||
@@ -5589,11 +5598,60 @@ PVOID AgxwG17RenderPrewarmUmaChunksUnlocked(PAGXW_ADAPTER Adapter,
     (VOID)InterlockedIncrement(&st->UmaSyncPrewarmActive);
     while (allocated < deficit && !Adapter->Stopping)
     {
+        if (InterlockedCompareExchangePointer(
+                (PVOID volatile *)&st->UmaDeferredFreeHead, NULL, NULL) != NULL)
+        {
+            AGXW_G17_UMA_CHUNK *defList = NULL;
+            AGXW_G17_UMA_CHUNK *excessList = NULL;
+
+            KeEnterCriticalRegion();
+            ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+            defList = st->UmaDeferredFreeHead;
+            st->UmaDeferredFreeHead = NULL;
+            ExReleasePushLockExclusive(&Adapter->DeviceLock);
+            KeLeaveCriticalRegion();
+
+            while (defList != NULL)
+            {
+                AGXW_G17_UMA_CHUNK *nextDef =
+                    (AGXW_G17_UMA_CHUNK *)defList->PoolLink.Flink;
+                if (allocated < deficit)
+                {
+                    defList->PoolLink.Flink = (PLIST_ENTRY)head;
+                    defList->PoolLink.Blink = NULL;
+                    head = defList;
+                    allocated += defList->SlabCount;
+                }
+                else
+                {
+                    defList->PoolLink.Flink = (PLIST_ENTRY)excessList;
+                    defList->PoolLink.Blink = NULL;
+                    excessList = defList;
+                }
+                defList = nextDef;
+            }
+            if (excessList != NULL)
+                AgxwG17RenderFreePrewarmedUmaChunksUnlocked(excessList);
+            if (allocated >= deficit)
+                break;
+        }
+
         NTSTATUS allocStatus = STATUS_INSUFFICIENT_RESOURCES;
         AGXW_G17_UMA_CHUNK *chunk = AgxwG17rUmaAllocateChunkUnlocked(
             st, deficit - allocated, TRUE, TRUE, NULL, &allocStatus);
         if (chunk == NULL)
+        {
+            if (oomRetries < 4u && !Adapter->Stopping)
+            {
+                LARGE_INTEGER retryDelay;
+                oomRetries++;
+                retryDelay.QuadPart = -100000LL; /* 10 ms */
+                (VOID)KeDelayExecutionThread(KernelMode, FALSE, &retryDelay);
+                continue;
+            }
             break;
+        }
+        oomRetries = 0u;
         chunk->PoolLink.Flink = (PLIST_ENTRY)head;
         chunk->PoolLink.Blink = NULL;
         head = chunk;
@@ -6439,6 +6497,20 @@ NTSTATUS AgxwG17RenderLeaseShadowPageEx(
             chunk->OnPoolList = TRUE;
         }
     }
+    else if (st->UmaDeferredFreeHead != NULL)
+    {
+        chunk = st->UmaDeferredFreeHead;
+        st->UmaDeferredFreeHead = (AGXW_G17_UMA_CHUNK *)chunk->PoolLink.Flink;
+        chunk->PoolLink.Flink = NULL;
+        chunk->PoolLink.Blink = NULL;
+        chunk->OnPoolList = FALSE;
+        AgxwG17rUmaAccountChunkAddedLocked(st, chunk->SlabCount);
+        if (chunk->SlabCount > 1u)
+        {
+            InsertHeadList(&st->UmaPartialChunks, &chunk->PoolLink);
+            chunk->OnPoolList = TRUE;
+        }
+    }
     else
     {
         NTSTATUS allocStatus = STATUS_INSUFFICIENT_RESOURCES;
@@ -6483,7 +6555,10 @@ NTSTATUS AgxwG17RenderLeaseShadowPageEx(
     if (!slab->PreZeroed)
     {
         RtlZeroMemory(slab->AlignedCpu, AGXW_G17R_PAGE);
-        AgxwCleanInvalDcachePoc(slab->AlignedCpu, AGXW_G17R_PAGE);
+        if (!AgxwSkipDirectFlush(st->Adapter))
+            AgxwCleanInvalDcachePoc(slab->AlignedCpu, AGXW_G17R_PAGE);
+        else
+            KeMemoryBarrier();
     }
     slab->PreZeroed = FALSE;
     slab->CpuNext = NULL;
@@ -8976,7 +9051,8 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
     {
         agxw_g17_job_set_barriers(Vm->Job, Header->vdm_barrier, Header->cdm_barrier);
     }
-    AgxwG17rNoteWindowBaseLocked(St, Vm, Fence, where);
+    if (AgxwDiagnosticsCountersEnabled(St->Adapter))
+        AgxwG17rNoteWindowBaseLocked(St, Vm, Fence, where);
     result = compute ? agxw_g17_job_submit_compute_ex(Vm->Job, Payload, Bytes,
                                                       ComputeResourcePlan, Fence)
                      : agxw_g17_job_submit_ex(Vm->Job, Payload, Bytes, RenderResourcePlan,
@@ -12806,10 +12882,15 @@ static BOOLEAN AgxwG17rTryRecoverTimeoutLocked(AGXW_G17R_STATE *St)
     for (ULONG ms = 0u; ms < 6500u; ms++)
     {
         uint64_t tag = 0u;
+        ULONGLONG elapsed = KeQueryInterruptTime() - since;
         /* Firmware that halts a GPU without progress does so long before
-         * TdrDelay: what is not halted by now gets only the time to finish. */
+         * TdrDelay: what is not halted by now gets only the time to finish.
+         * Bound by real interrupt time too (KeDelayExecutionThread(1ms) rounds
+         * up to the system timer tick, ~15.6 ms). */
+        if (elapsed >= 6500ull * 10000ull)
+            break;
         if (!AgxwG17rIsV27Recoverable(St->Boot) &&
-            KeQueryInterruptTime() - since >= AGXW_G17R_TDR_FINISH_100NS)
+            elapsed >= AGXW_G17R_TDR_FINISH_100NS)
             break;
         int r = AgxwG17rV27JobService(vm->Job, &tag);
         if (r == AGXW_G17_JOB_SERVICE_RETIRED)
