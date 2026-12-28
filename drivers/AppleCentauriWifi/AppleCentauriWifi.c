@@ -281,7 +281,7 @@ ULONG WifiPowerSaveSnapshot(WIFI_DEVICE *W, ULONG *R) {
     WifiDataLockRelease(W, irql);
     return WIFI_POWER_SAVE_RECORD;
 }
-/* AppleCentauriWifiAwdlV1, ULONG[19], at the start and with the records above when
+/* AppleCentauriWifiAwdlV1, ULONG[29], at the start and with the records above when
  * WifiAwdl is not 0, with 2 also without a link: CWA2; window in MiB | rings open <<
  * 8; receive buffers; entries of ring 18; malformed ones of it; entries of ring 78;
  * of ring 79; looks at one of them that found an index outside it; peers the
@@ -289,7 +289,9 @@ ULONG WifiPowerSaveSnapshot(WIFI_DEVICE *W, ULONG *R) {
  * the interface (0 off, 1 runs, 2 given up) | its master channel << 8 | starts << 16;
  * rounds of the refresh; commands refused; status of the last one that failed;
  * events of the interface: synchronization, the state in the last of them, election,
- * peers, all others; management frames it received. */
+ * peers, all others; management frames it received; of these, sent by this Mac
+ * itself; by others; the first four that are not from others and the first four that
+ * are, as WifiAwdlFrame notes them. */
 ULONG WifiAwdlSnapshot(WIFI_DEVICE *W, ULONG *R) {
     KIRQL irql;
     R[0] = 0x32415743u;
@@ -304,6 +306,8 @@ ULONG WifiAwdlSnapshot(WIFI_DEVICE *W, ULONG *R) {
     R[10] = W->AwdlRounds; R[11] = W->AwdlRefused; R[12] = (ULONG)W->AwdlStatus;
     R[13] = W->AwdlSyncs; R[14] = W->AwdlSync; R[15] = W->AwdlElections;
     R[16] = W->AwdlPeerEvents; R[17] = W->AwdlOtherEvents; R[18] = W->AwdlFrames;
+    R[19] = W->AwdlOwn; R[20] = W->AwdlForeign;
+    RtlCopyMemory(&R[21], W->AwdlNotes, sizeof(W->AwdlNotes));
     return WIFI_AWDL_RECORD;
 }
 VOID WifiTimer(WDFTIMER Timer) {

@@ -308,6 +308,38 @@ static VOID WifiPortAssociated(WIFI_DEVICE *W) {
     InterlockedExchange(&W->RxHold, 1);
     InterlockedExchange(&W->Port, CenPortEapolOnly);
 }
+/* The action frame of this protocol At bytes into Payload, or NULL. */
+static const UCHAR *WifiAwdlAction(const UCHAR *Payload, ULONG Size, ULONG At) {
+    static const UCHAR marks[5] = {0x7f, 0x00, 0x17, 0xf2, 0x08};
+    static const UCHAR none[6] = {0};
+    const UCHAR *f;
+    if (At > Size || Size - At < WIFI_AWDL_ACTION) return NULL;
+    f = Payload + At;
+    if ((f[0] & 0xfcu) != 0xd0u || !RtlEqualMemory(f + 24, marks, sizeof(marks))) return NULL;
+    return (f[10] & 1u) || RtlEqualMemory(f + 10, none, 6) ? NULL : f;
+}
+/* A management frame of the second interface, only counted: this Mac's own come
+ * back too, and whoever reads them must drop those first. Payload starts with a
+ * header that names its length in bytes 2 and 3; 96 bytes when that leads nowhere.
+ * Noted without the address: size, kind << 16, and << 24: 1 readable, 2 from the
+ * interface's address, 4 from the station's, 8 not where the header says. The kind
+ * of an unreadable one is the first byte behind the header, 0xff without one. */
+static VOID WifiAwdlFrame(WIFI_DEVICE *W, const UCHAR *Payload, ULONG Size) {
+    ULONG at = Size >= 4 ? CenGet16(Payload + 2) : Size, flags = 0, kind, foreign = 0;
+    const UCHAR *f = WifiAwdlAction(Payload, Size, at);
+    kind = at < Size ? Payload[at] : 0xffu;
+    if (!f && (f = WifiAwdlAction(Payload, Size, WIFI_AWDL_HEADER)) != NULL) flags = 8;
+    ++W->AwdlFrames;
+    if (f) {
+        kind = f[30]; flags |= 1;
+        if (RtlEqualMemory(f + 10, W->Awdl.Address, 6)) flags |= 2;
+        if (RtlEqualMemory(f + 10, W->Address, 6)) flags |= 4;
+        if (flags & 6) ++W->AwdlOwn;
+        else { ++W->AwdlForeign; foreign = 1; }
+    }
+    if (W->AwdlNoted[foreign] < WIFI_AWDL_NOTES)
+        W->AwdlNotes[foreign][W->AwdlNoted[foreign]++] = Size | (kind << 16) | (flags << 24);
+}
 static NTSTATUS WifiControlDrain(WIFI_DEVICE *W) {
     USHORT ring, vector; BOOLEAN posted = FALSE;
     for (ring = 2; ring <= 4; ++ring) {
@@ -325,7 +357,7 @@ static NTSTATUS WifiControlDrain(WIFI_DEVICE *W) {
             /* Same numbers, another interface: not the station's link, scan or
              * join. Replies are matched by command and sequence instead. */
             if (p[0xd] == WIFI_IF_AWDL && (ring == 4 || (command & 0x80000000u))) {
-                if (ring == 4) ++W->AwdlFrames;
+                if (ring == 4) WifiAwdlFrame(W, p + 24, length - 24);
                 else if (command == 0x8000001cu) { ++W->AwdlSyncs; if (length > 28) W->AwdlSync = p[28]; }
                 else if (command == 0x8000001du) ++W->AwdlElections;
                 else if (command == 0x8000002cu) ++W->AwdlPeerEvents;

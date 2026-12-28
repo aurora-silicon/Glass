@@ -46,6 +46,9 @@ extern "C" {
  * and the receive buffers with the station. Byte 13 of a control message and
  * bits 10:8 of a receive footer name the interface. */
 #define WIFI_IF_AWDL     1u
+#define WIFI_AWDL_NOTES  4u  /* first frames of each sort in the record */
+#define WIFI_AWDL_HEADER 96u /* in front of a management frame, unless it says otherwise */
+#define WIFI_AWDL_ACTION 40u /* the shortest action frame of the protocol */
 #define WIFI_RX_INTERFACE(Footer) (((Footer) >> 8) & 7u)
 
 /* Pending WiFiCx command messages (M1). WiFiCx serializes tasks, but property
@@ -337,6 +340,9 @@ typedef struct _WIFI_DEVICE {
     ULONG AwdlStarts, AwdlRounds, AwdlRefused;
     /* What the firmware says about it, and frames of its neighbours. */
     ULONG AwdlSyncs, AwdlElections, AwdlPeerEvents, AwdlOtherEvents, AwdlFrames;
+    /* Of these frames: sent by this Mac (the firmware hands them up too), by others;
+     * the rest cannot be read. The first ones that are not foreign, that are. */
+    ULONG AwdlOwn, AwdlForeign, AwdlNoted[2], AwdlNotes[2][WIFI_AWDL_NOTES];
     UCHAR AwdlSync; /* the last state it named */
     NTSTATUS AwdlStatus; /* the last one that was not a success */
     UINT64 AwdlNext;     /* the next refresh is due */
@@ -459,7 +465,7 @@ ULONG WifiPowerSaveSnapshot(WIFI_DEVICE *W, ULONG *R);
 static __inline ULONG WifiRxSlots(const WIFI_DEVICE *W) { return W->Large ? WIFI_RX_SLOTS_LARGE : WIFI_RX_SLOTS; }
 static __inline ULONG WifiRxData(const WIFI_DEVICE *W) { return W->Large ? WIFI_RX_DATA_LARGE : WIFI_RX_DATA; }
 /* AppleCentauriWifiAwdlV1 snapshot (Bus.Lock held). */
-#define WIFI_AWDL_RECORD 19u
+#define WIFI_AWDL_RECORD (21u + 2u * WIFI_AWDL_NOTES)
 enum { WifiAwdlNotAsked, WifiAwdlAnswered, WifiAwdlRefused, WifiAwdlSilent };
 enum { WifiAwdlOff, WifiAwdlRuns, WifiAwdlGivenUp };
 ULONG WifiAwdlSnapshot(WIFI_DEVICE *W, ULONG *R);

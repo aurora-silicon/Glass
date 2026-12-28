@@ -164,7 +164,7 @@ it is portable C without locks or commands of its own.
 - **Known limit:** the sequence does not follow a channel switch by the access point
   until the next join.
 
-`AppleCentauriWifiAwdlV1` (19 DWORDs, written at the start and with the records
+`AppleCentauriWifiAwdlV1` (29 DWORDs, written at the start and with the records
 above when the value is not 0; with 2 also without a link, at the first start of the
 interface, every 10 s while it runs and when it is given up): CWA2; window in MiB |
 rings open << 8; receive buffers; entries of ring 18; malformed ones of it; entries
@@ -173,12 +173,21 @@ peers the firmware can have | its answer (0 not asked, 1 answered, 2 refused, 3 
 << 8; the interface (0 off, 1 runs, 2 given up) | its master channel << 8 | its
 starts << 16; rounds of the refresh; commands refused; status of the last command
 that failed; events of the interface: synchronization, the state in the last of
-them, election, peers, all others; management frames it received.
+them, election, peers, all others; management frames it received; how many of these
+this Mac sent itself; how many others sent (the rest could not be read); the first
+four frames that are not from others; the first four that are. Such a frame is noted
+as size | kind << 16 (0 synchronization, 3 master indication) | flags << 24: 1
+readable, 2 from the interface's own address, 4 from the station's, 8 not where its
+header says. The kind of an unreadable one is the first byte behind its header, 0xff
+if there is none. No address is recorded.
 
 Rounds without refusals only show that the firmware takes the commands. When the
 interface works, the synchronization events go up all the time, also without a peer,
-and the management frames when another device nearby uses AWDL. Whether this Mac's
-own frames go out only another device can tell.
+and the frames of others when another device nearby uses AWDL. The first run on the
+chip (2026-12-28) received about 11 management frames a second with no such device
+known, so the firmware probably hands up this Mac's own frames as well: that is why
+the two are counted apart, and why code that reads these frames has to drop its own
+address first. Whether this Mac's own frames go out only another device can tell.
 
 Section N of the rig's `FAILURE-MODES.md` covers all of this.
 
