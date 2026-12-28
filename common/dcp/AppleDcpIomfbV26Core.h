@@ -65,6 +65,7 @@ int asi_dcp_h17g_method_sizes(enum asi_dcp_h17g_method method,
  * Wire values match Linux drivers/gpu/drm/apple/iomfb_plane.h. */
 enum asi_dcp_h17g_colorspace {
     ASI_DCP_H17G_COLORSPACE_UNSPECIFIED = 0,
+    ASI_DCP_H17G_COLORSPACE_BT601 = 1,
     ASI_DCP_H17G_COLORSPACE_BT709 = 2,
     ASI_DCP_H17G_COLORSPACE_BT2020 = 9,
     ASI_DCP_H17G_COLORSPACE_P3_D65 = 12
@@ -74,25 +75,63 @@ enum asi_dcp_h17g_colorspace {
 enum asi_dcp_h17g_xfer_func {
     ASI_DCP_H17G_XFER_SRGB = 0,   /* DCP wire 13 (DCP_XFER_FUNC_SDR) */
     ASI_DCP_H17G_XFER_PQ = 1,     /* DCP wire 16 (DCP_XFER_FUNC_PQ / ST 2084) */
-    ASI_DCP_H17G_XFER_LINEAR = 2  /* DCP wire 8  (DCP_XFER_FUNC_LINEAR) */
+    ASI_DCP_H17G_XFER_LINEAR = 2, /* DCP wire 8  (DCP_XFER_FUNC_LINEAR) */
+    ASI_DCP_H17G_XFER_BT601 = 3,  /* DCP wire 1  (DCP_XFER_FUNC_BT601) */
+    ASI_DCP_H17G_XFER_BT1886 = 4  /* DCP wire 2  (BT.709 and BT.2020 video) */
 };
 
 struct asi_dcp_h17g_rect { uint32_t x, y, width, height; };
 
-/* Linear single-plane formats Linux presents on H17G (plane.c
- * drm_format_to_dcp), both four bytes per pixel. */
+/* Linear formats Linux presents on H17G (plane.c drm_format_to_dcp). The RGB
+ * formats are one plane of four bytes per pixel. The video formats are a luma
+ * plane and one interleaved chroma plane at half the width and height, both
+ * with the same stride, in one mapping; only firmware 27.x describes them. */
 enum asi_dcp_h17g_format {
     /* DRM XRGB8888 / ARGB8888 -> DCP 'ARGB' (BGRA in memory). */
     ASI_DCP_H17G_FORMAT_BGRA8 = 0,
     /* DRM XRGB2101010 / ARGB2101010 -> DCP 'r01l' (L10R): the J813 boot
      * scanout iBoot leaves, X2R10G10B10. */
-    ASI_DCP_H17G_FORMAT_L10R = 1
+    ASI_DCP_H17G_FORMAT_L10R = 1,
+    /* DRM NV12 -> DCP '420v' / '420f': 8-bit limited / full range. */
+    ASI_DCP_H17G_FORMAT_NV12 = 2,
+    ASI_DCP_H17G_FORMAT_NV12_FULL = 3,
+    /* DRM P010 -> DCP 'x420' / 'xf20': 10-bit limited / full range. */
+    ASI_DCP_H17G_FORMAT_P010 = 4,
+    ASI_DCP_H17G_FORMAT_P010_FULL = 5,
+    ASI_DCP_H17G_FORMAT_COUNT
 };
 
-/* Linear single-plane surface, BGRA8 unless `format` says L10R. */
+static inline bool asi_dcp_h17g_format_is_video(enum asi_dcp_h17g_format format)
+{
+    return format >= ASI_DCP_H17G_FORMAT_NV12 &&
+           format <= ASI_DCP_H17G_FORMAT_P010_FULL;
+}
+
+/* Bytes per pixel of the first plane. */
+static inline uint32_t asi_dcp_h17g_format_bytes(enum asi_dcp_h17g_format format)
+{
+    switch (format) {
+    case ASI_DCP_H17G_FORMAT_NV12:
+    case ASI_DCP_H17G_FORMAT_NV12_FULL:
+        return 1u;
+    case ASI_DCP_H17G_FORMAT_P010:
+    case ASI_DCP_H17G_FORMAT_P010_FULL:
+        return 2u;
+    default:
+        return 4u;
+    }
+}
+
+/* DCP takes no layer that shows fewer pixels than this on the screen, and
+ * scales a layer up to four times or down to half its size. */
+#define ASI_DCP_H17G_LAYER_MIN_PIXELS 32u
+#define ASI_DCP_H17G_MAX_UPSCALE 4u
+#define ASI_DCP_H17G_MAX_DOWNSCALE 2u
+
+/* Linear surface, BGRA8 unless `format` says otherwise. */
 struct asi_dcp_h17g_surface {
     uint32_t width, height;
-    /* Bytes per row; a multiple of 64 and at least width * 4. */
+    /* Bytes per row; a multiple of 64 and at least width * pixel bytes. */
     uint32_t stride;
     /* Size of the already-mapped allocation, including stride padding. */
     uint64_t mapped_size;
@@ -105,6 +144,8 @@ struct asi_dcp_h17g_surface {
     /* Zero (premultiplied) for primary scanout; 1 for straight-alpha cursor
      * surfaces on firmware 27.2 (v27_h17g_surface_write emits is_premultiplied=0). */
     uint8_t straight_alpha;
+    /* Video formats only: where the chroma plane starts, in bytes from iova. */
+    uint32_t chroma_offset;
 };
 
 struct asi_dcp_h17g_plane {

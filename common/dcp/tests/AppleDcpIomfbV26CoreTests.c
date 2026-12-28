@@ -486,7 +486,12 @@ static void test_invalid(void)
     REJECT(f->iova = UINT64_C(1) << 42);
     REJECT(f->iova = (UINT64_C(1) << 42) - 0x1000);    /* wraps the window */
     REJECT(f->colorspace = (enum asi_dcp_h17g_colorspace)11);
-    REJECT(f->format = (enum asi_dcp_h17g_format)2);
+    /* These releases have no description for the video formats. */
+    REJECT(f->format = ASI_DCP_H17G_FORMAT_NV12);
+    REJECT(f->format = ASI_DCP_H17G_FORMAT_NV12_FULL);
+    REJECT(f->format = ASI_DCP_H17G_FORMAT_P010);
+    REJECT(f->format = ASI_DCP_H17G_FORMAT_P010_FULL);
+    REJECT(f->format = ASI_DCP_H17G_FORMAT_COUNT);
     REJECT(s.planes[J813_PRIMARY_SLOT].src.width = 2561);
     REJECT(s.planes[J813_PRIMARY_SLOT].src.x = 1);     /* src past right */
     REJECT(s.planes[J813_PRIMARY_SLOT].dst.width = 0);
