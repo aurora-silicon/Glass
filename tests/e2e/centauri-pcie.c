@@ -58,6 +58,52 @@ static int relink(void *p,uint32_t info[4]) {
     m->lost=0;m->down=0;m->reset++;model_endpoint_reset(m);m->pad=(m->pad&~15u)|3;
     m->cfg[3][0x18/4]=0x00010100;m->cfg[0][0x10/4]=0x80000004;info[2]=0;info[3]=1;return 0;
 }
+/* BUS.md L1-L7: power saving on a link that carries the running firmware. */
+static uint32_t reg(struct model *m,unsigned f,uint32_t off){return *model_reg(m,f,off);}
+static void check_awake(struct model *m) {
+    unsigned f;
+    for(f=0;f<4;f++)CHECK(!(model_linkctl(m,f)&0x103));
+    CHECK(!((reg(m,0,0x148+8)|reg(m,3,0x180+8))&15));
+}
+static void power(struct model *m,struct cen_pcie *p) {
+    const char *c=m->fault;unsigned f,before;int result;
+    uint32_t want=CEN_LINK_L1|CEN_LINK_L1_1|CEN_LINK_L1_2|CEN_LINK_CLOCK,substates=15,link;
+    CHECK(!p->link_power && !m->power_writes);check_awake(m);
+    result=cen_pcie_link_power(p,1);
+    if(named(c,"power-no-l1") || named(c,"power-latency")) {
+        /* One function that cannot take part keeps the whole link awake. */
+        CHECK(result==1 && !p->link_power && !m->power_writes);return;
+    }
+    if(named(c,"power-loop")){CHECK(result<0 && !p->link_power);check_awake(m);return;}
+    if(named(c,"power-readback") || named(c,"power-io")) {
+        /* Switched off again, and the link still works. */
+        CHECK(result<0 && !p->link_power && !p->failed);check_awake(m);
+        CHECK(cen_pcie_quiet(p,1)!=0 && !p->failed && !(model_linkctl(m,1)&3));return;
+    }
+    if(named(c,"power-no-substates")){want=CEN_LINK_L1|CEN_LINK_CLOCK;substates=0;}
+    if(named(c,"power-no-ltr") || named(c,"power-scale")){want&=~CEN_LINK_L1_2;substates=10;}
+    if(named(c,"power-no-clock"))want&=~CEN_LINK_CLOCK;
+    CHECK(result==0 && p->link_power==want);
+    /* 6 us + the root port's 32 us + the endpoint's 50 us = 86 * 1024 ns. */
+    link=substates==15?86u<<16|2u<<29:0;
+    CHECK(reg(m,0,0x148+8)==(link|substates));
+    CHECK(reg(m,3,0x180+8)==(link|substates|(substates==15?32u<<8:0)));
+    CHECK(reg(m,0,0x148+0xc)==(substates==15?0x29u:0) && reg(m,3,0x180+0xc)==(substates==15?0x29u:0));
+    link=want&CEN_LINK_CLOCK?0x102:2;
+    CHECK((model_linkctl(m,3)&0x103)==2 && model_linkctl(m,0)==link && model_linkctl(m,1)==link);
+    CHECK(model_linkctl(m,2)==(named(c,"power-absent")?0:link));
+    if(substates)for(f=0;f<4;f++)CHECK(!!(reg(m,f,model_exp(m,f)+0x28)&0x400)==
+        !((f==0 && named(c,"power-no-ltr")) || (f==2 && named(c,"power-absent"))));
+    if(named(c,"power-stuck"))return;
+    /* On twice is the same as once; off is off; and on again. */
+    CHECK(cen_pcie_link_power(p,1)==0 && p->link_power==want);
+    CHECK(cen_pcie_link_power(p,0)==0 && !p->link_power);check_awake(m);
+    before=m->power_writes;CHECK(cen_pcie_link_power(p,0)==0 && m->power_writes==before);
+    CHECK(cen_pcie_link_power(p,1)==0 && p->link_power==want);
+    /* Stopping one radio leaves the other one and the power saving alone. */
+    CHECK(cen_pcie_quiet(p,1)!=0 && !p->failed && !m->flr && model_linkctl(m,1)==link && model_linkctl(m,2)==
+          (named(c,"power-absent")?0:link) && p->link_power==want);
+}
 #endif
 int main(int argc,char **argv) {
     struct model *m=calloc(1,sizeof(*m));struct cen_pcie p;
@@ -149,7 +195,7 @@ int main(int argc,char **argv) {
         CHECK(p.advisory==0x3ffu && m->now-start>=1800000 && m->now-start<=1950000);
     } else CHECK(p.advisory==0);
     if(named(c,"bar-readback"))m->cfg[1][0x10/4]=0x88000004;
-    for(i=0;i<3;i++) {
+    for(i=0;i<(named(c,"power-absent")?2u:3u);i++) {
         result=cen_pcie_prepare(&p,i,MEMORY(i));
         if(i==1 && named(c,"irq-io")) {
             /* The register bus itself failed: the function stays silent. */
@@ -159,6 +205,16 @@ int main(int argc,char **argv) {
             CHECK(result!=0 && !(m->cfg[i][1]&4));goto done;
         }
         CHECK(result==0);
+    }
+    if(model_power(m)) {
+        CHECK(cen_pcie_link_power(NULL,1)<0);power(m,&p);
+        before=m->reset;result=cen_pcie_cycle(&p);
+        /* The clamp put both ends to rest first (model_power_awake); a root
+         * port that does not let go is recorded and reset all the same. */
+        CHECK(result==0 && m->reset==before+1 && !m->down);
+        CHECK(p.advisory==(named(c,"power-stuck")?CEN_ADV_LINK_POWER:0u));
+        CHECK(!p.link_power);if(!named(c,"power-stuck"))check_awake(m);
+        CHECK(cen_pcie_quiet(&p,-1)==0 && m->down && cen_pcie_link_power(&p,1)<0);goto done;
     }
     check_route(m,&p,named(c,"irq"));
     if(named(c,"irq")) {
