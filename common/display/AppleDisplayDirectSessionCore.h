@@ -104,13 +104,25 @@ struct asi_direct_scanout {
     uint32_t width, height, stride;
     uint32_t format; /* ASI_DIRECT_SCANOUT_*; zero is iBoot's L10R scanout */
     uint8_t colorspace; /* 0=P3-D65 default, 2=BT709, 9=BT2020, 12=P3-D65 */
-    uint8_t xfer_func;  /* 0=sRGB, 1=PQ (ST2084), 2=Linear */
+    uint8_t xfer_func;  /* enum asi_dcp_h17g_xfer_func */
     uint32_t edr_headroom_x1000; /* 0 or 1000 = 1.0x SDR; up to 16000 = 16.0x XDR */
+    uint32_t chroma_offset; /* video formats: chroma plane, from iova */
 };
 
 #define ASI_DIRECT_SCANOUT_L10R 0u  /* iBoot's X2R10G10B10 scanout */
 #define ASI_DIRECT_SCANOUT_BGRA8 1u /* Windows' framebuffer (XRGB8888) */
+/* Video pictures, only for the layer under the desktop. */
+#define ASI_DIRECT_SCANOUT_NV12 2u
+#define ASI_DIRECT_SCANOUT_NV12_FULL 3u /* full range */
+#define ASI_DIRECT_SCANOUT_P010 4u
+#define ASI_DIRECT_SCANOUT_P010_FULL 5u
 #define ASI_DIRECT_SCANOUT_MAP_MAX UINT64_C(0x4000000) /* 64 MiB */
+
+/* A video picture under the desktop. `dst` is in pixels of the desktop. */
+struct asi_direct_video_layer {
+    const struct asi_direct_scanout *fb;
+    struct asi_dcp_h17g_rect src, dst;
+};
 
 struct asi_direct_swap_result {
     uint32_t swap_id;
@@ -636,6 +648,22 @@ int asi_direct_session_present_scanout(struct asi_direct_session *session,
                                      const struct asi_direct_scanout *scanout,
                                      uint32_t nits,
                                      struct asi_direct_swap_result *result);
+/* The same with a video picture under the desktop, or none when `video` is
+ * NULL. A video needs a desktop with alpha (BGRA8) that DCP shows unscaled.
+ * Fails with ERR_SCANOUT before the first mailbox word when DCP cannot take
+ * the two layers. */
+int asi_direct_session_present_layers(struct asi_direct_session *session,
+                                    const struct asi_direct_scanout *fb,
+                                    const struct asi_direct_video_layer *video,
+                                    uint32_t nits,
+                                    struct asi_direct_swap_result *result);
+/* Whether this session can show a video layer: the firmware's record can
+ * describe one and the pointer leaves both slots free. */
+int asi_direct_session_video_supported(const struct asi_direct_session *session);
+/* Bytes of the mapping a video surface needs, or 0 when this session cannot
+ * show it. The iova and length are not looked at. */
+uint64_t asi_direct_session_video_bytes(const struct asi_direct_session *session,
+                                      const struct asi_direct_scanout *fb);
 
 /* Map a physically contiguous, 16-KiB aligned buffer page for page into the
  * scanout stream (sid 0) at a free arena DVA. The buffer is not ours: it
