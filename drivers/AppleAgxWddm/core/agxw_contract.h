@@ -123,6 +123,9 @@ extern "C" {
  * cleaning (including overflow sweeps and hardware IO-coherency) and sandboxed
  * AppContainer/UWP/WinUI3 processes (which cannot open HKLM service or
  * display-class keys) read KMD policy over QueryAdapterInfo. */
+/* A swap chain's NV12 and P010 buffers may be direct-scanout primaries: the
+ * display can show them itself (core/agxw_video_plane.h). */
+#define AGXW_IDENTITY_FEAT_VIDEO_PLANE          (UINT64_C(1) << 54)
 #define AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT   (UINT64_C(1) << 55)
 #define AGXW_IDENTITY_FEAT_KMD_WB_OVERFLOW_CLEAN (UINT64_C(1) << 56)
 #define AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC (UINT64_C(1) << 57)

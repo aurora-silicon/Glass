@@ -203,6 +203,9 @@ struct _AGXW_ALLOCATION {
      * AllocationList across thousands of non-primary allocations. */
     struct _AGXW_ALLOCATION *PrimaryPrev;
     struct _AGXW_ALLOCATION *PrimaryNext;
+    /* A direct-scanout 4:2:0 picture (core/agxw_video_plane.h). Fixed at
+     * creation, before the pages are leased. */
+    BOOLEAN VideoPicture;
 };
 
 typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
@@ -257,6 +260,7 @@ typedef struct _AGXW_ALLOCATION_FALLBACK_BLOCK {
     MEMORY_CACHING_TYPE PoolCacheType;
     BOOLEAN PoolLeaseActive;
     BOOLEAN G17PrimaryLease;
+    BOOLEAN G17PrimaryVideo; /* the lease counts for the video share */
     ULONG *G17PrimaryIndices;
     AGXW_ALLOCATION_FALLBACK_RECORD Records[ANYSIZE_ARRAY];
 } AGXW_ALLOCATION_FALLBACK_BLOCK,
@@ -307,7 +311,11 @@ struct agxw_aperture_resolve_diag {
 #define AGXW_G17_PRIMARY_PAGES_J514S 24576u /* 384 MiB: fits DWM + dual-display + fullscreen 3024x1964 games */
 #define AGXW_G17_PRIMARY_PAGES_G18 16384u /* 256 MiB: fits DWM + fullscreen 3024x1964 games on G18 */
 #define AGXW_G17_PRIMARY_PAGES_J516C 24576u /* 384 MiB: fits DWM + fullscreen 3456x2234 games */
-#define AGXW_G17_PRIMARY_PAGES_MAX AGXW_G17_PRIMARY_PAGES_J516C
+/* What a video on its own display layer may use, on top of the desktop's
+ * pages (FAILURE-MODES-video-plane.md P12). 64 MiB: five 4K NV12 buffers. */
+#define AGXW_G17_PRIMARY_PAGES_VIDEO 4096u
+#define AGXW_G17_PRIMARY_PAGES_MAX \
+    (AGXW_G17_PRIMARY_PAGES_J516C + AGXW_G17_PRIMARY_PAGES_VIDEO)
 #define AGXW_G17_PRIMARY_CHUNK_PAGES 256u
 #define AGXW_G17_PRIMARY_CHUNKS_MAX (AGXW_G17_PRIMARY_PAGES_MAX / AGXW_G17_PRIMARY_CHUNK_PAGES)
 #define AGXW_G17_PRIMARY_CHUNK_BYTES ((AGXW_G17_PRIMARY_CHUNK_PAGES + 1u) * NTASI_AGX_BO_UAT_PAGE_SIZE)
@@ -376,6 +384,12 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
     ULONG LeaseSuccessCount;
     ULONG LeaseReleaseCount;
     ULONG NonContiguousLeaseCount;
+    /* The part of TotalPages that only video pictures may use, and no more
+     * than it. Zero with the switch off. */
+    ULONG VideoShare;
+    ULONG VideoLeased;
+    ULONG VideoPeak;
+    ULONG VideoRefused;
     AGXW_STANDARD_SNAPSHOT Snapshots[2];
     uint64_t SnapshotSerial;
     /* Fix (b) visibility (AgxwSnapshotCopyV1), under DeviceLock. */
