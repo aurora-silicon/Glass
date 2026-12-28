@@ -19,7 +19,7 @@
 /* -- The machine ---------------------------------------------------------- */
 static uint64_t t = TPS;                 /* one second after power on */
 static uint32_t voter[4], enable[3];
-static bool powered = true, stuck = false, stuckWord = false;
+static bool started, powered = true, stuck = false, stuckWord = false;
 static unsigned reads, writes;
 static KSPIN_LOCK *held;
 static struct { bool set, unlimited; uint64_t due; EXT_CALLBACK_FN fn; } timer;
@@ -85,7 +85,7 @@ ULONG READ_REGISTER_ULONG(volatile ULONG *r)
     /* the first reads, in Start, come before anybody could hold the lock */
     static KSPIN_LOCK start;
     KSPIN_LOCK *was = held;
-    if (!held && !hello) held = &start;
+    if (!held && !started) held = &start;
     uint32_t v = *reg32((uintptr_t)r, false);
     held = was;
     reads++;
@@ -160,7 +160,11 @@ NTSTATUS ZwFlushKey(HANDLE k)
 static ULONG clusterOf(ULONG c) { return c < 6 ? 0 : c < 10 ? 1 : MAXULONG; }
 static ULONG levelPct(ULONG c) { return stateNow[c]; }
 static BOOLEAN lowPowerNow(void) { return lowPower; }
-static const MEMORY_FLOOR_CPUS cpus = { 2, 32, clusterOf, levelPct, lowPowerNow };
+static int aneTold = -1;
+static unsigned aneCalls;
+static void aneWorks(BOOLEAN w) { EXPECT(!held, "told under the lock"); aneTold = w; aneCalls++; }
+static const MEMORY_FLOOR_CPUS cpus = { 2, 32, clusterOf, levelPct, lowPowerNow, aneWorks };
+static void begin(const APPLE_MEMORY_FLOOR_DESC *d) { MemoryFloorStart(d, &cpus, (HANDLE)1); started = true; }
 static bool idleNow[32], seesIdle = true;
 
 static void setIdle(ULONG c, bool idle)
@@ -216,7 +220,7 @@ static APPLE_MEMORY_FLOOR_INTERFACE *boot(uint32_t mode, bool once, uint32_t res
     APPLE_MEMORY_FLOOR_INTERFACE *i;
     reg[once ? 1 : 0].value = mode; reg[once ? 1 : 0].present = true;
     reg[2].value = rest; reg[2].present = true;
-    MemoryFloorStart(&AppleMemoryFloorT8142, &cpus, (HANDLE)1);
+    begin(&AppleMemoryFloorT8142);
     EXPECT(writes == 0, "writes before anybody asked");
     i = say_hello();
     if (gpu) {
@@ -233,14 +237,30 @@ static APPLE_MEMORY_FLOOR_INTERFACE *boot(uint32_t mode, bool once, uint32_t res
 static void settle(void) { run(700); low = 0x77; high = 0; wakes = 0; }
 
 /* -- Scenarios ------------------------------------------------------------ */
-static void off(void)            /* nothing at all happens */
+/* The floor is nobody's, but the reports arrive: the power budgets need them in every mode. */
+static void reports_only(const APPLE_MEMORY_FLOOR_DESC *desc)
 {
+    APPLE_MEMORY_FLOOR_INTERFACE *i;
+    BOOLEAN takes = 9, works = 9;
+    uint64_t idle;
     reg[0].present = true;
-    MemoryFloorStart(&AppleMemoryFloorT8142, &cpus, (HANDLE)1);
+    begin(desc);
     MemoryFloorArm(); MemoryFloorRising(1); MemoryFloorDisplay(TRUE); MemoryFloorSuspend(TRUE); MemoryFloorSuspend(FALSE);
-    busy[1] = 1; run(500);
-    EXPECT(reads == 0 && writes == 0 && !say_hello(), "off, but not quiet");
+    i = say_hello();
+    EXPECT(i && i->Version == 1 && i->Size == sizeof(*i), "no interface");
+    EXPECT(!i->Attach(AppleMemoryFloorGpu) && !i->Attach(AppleMemoryFloorAne), "takes a floor that it does not hold");
+    MemoryFloorSetGpuPowerCap(3750); MemoryFloorGpu(&takes, &works); EXPECT(!takes && !works, "GPU: %d %d", takes, works);
+    EXPECT(i->GpuPowerCapMw() == 3750, "cap"); i->Report(AppleMemoryFloorGpu, true);
+    MemoryFloorGpu(&takes, &works); EXPECT(takes && works, "GPU: %d %d", takes, works);
+    i->Report(AppleMemoryFloorGpu, false); MemoryFloorGpu(&takes, &works); EXPECT(takes && !works, "GPU: %d %d", takes, works);
+    i->Report(AppleMemoryFloorAne, true); i->Report(AppleMemoryFloorAne, true); EXPECT(aneTold == 1 && aneCalls == 1, "ANE: %d", aneTold);
+    i->Report(AppleMemoryFloorAne, false); EXPECT(aneTold == 0 && aneCalls == 2, "ANE: %d", aneTold);
+    run(8); idle = MemoryFloorIdleTicks(6, t); busy[1] = 0.5; run(500);
+    idle = MemoryFloorIdleTicks(6, t) - idle; EXPECT(idle > 240 * TPMS && idle < 260 * TPMS, "idle %.1f of 500 ms", (double)idle / TPMS);
+    EXPECT(reads == 0 && writes == 0 && !timer.set, "off, but not quiet");
 }
+static void off(void) { reports_only(&AppleMemoryFloorT8142); }
+static void other_soc(void) { reports_only(NULL); }
 static void voters(void)         /* MF-2: what the PMP asks counts, and no floor of ours */
 {
     voter[0] = 0x200; voter[1] = 0x47; enable[0] = enable[1] = 2; enable[2] = 4;    /* 4: not ours to clear */
@@ -285,7 +305,7 @@ static void cpu(void)            /* bursts and background work */
 static void old_gpu(void)        /* MF-3: a GPU driver that never attaches */
 {
     reg[0].value = 2; reg[0].present = true;
-    MemoryFloorStart(&AppleMemoryFloorT8142, &cpus, (HANDLE)1);
+    begin(&AppleMemoryFloorT8142);
     voter[1] = 0x47; run(200); MemoryFloorArm(); run(3000); busy[1] = 1; stateNow[1] = 100; MemoryFloorRising(1); run(500); busy[1] = 0; run(500);
     EXPECT(voter[1] == 0x47 && !st().Following, "moved another driver's floor to %#x", voter[1]);
 }
@@ -321,7 +341,7 @@ static void hibernate(void)      /* MF-1, MF-8 */
 static void stuck_word(void)     /* MF-9: the bits stick, the floor does not */
 {
     stuckWord = true; reg[0].value = 2; reg[0].present = true;
-    MemoryFloorStart(&AppleMemoryFloorT8142, &cpus, (HANDLE)1);
+    begin(&AppleMemoryFloorT8142);
     EXPECT(say_hello(), "no interface"); say_hello()->Attach(AppleMemoryFloorGpu); MemoryFloorArm();
     say_hello()->Report(AppleMemoryFloorGpu, true); run(1000);
     EXPECT(st().GaveUp == 2 && writes < 20, "gave up %u, %u writes", st().GaveUp, writes);
@@ -329,7 +349,7 @@ static void stuck_word(void)     /* MF-9: the bits stick, the floor does not */
 static void stuck_regs(void)     /* MF-9 */
 {
     reg[0].value = 2; reg[0].present = true; stuck = true;
-    MemoryFloorStart(&AppleMemoryFloorT8142, &cpus, (HANDLE)1);
+    begin(&AppleMemoryFloorT8142);
     say_hello()->Attach(AppleMemoryFloorGpu); MemoryFloorArm(); run(1000);
     EXPECT(st().GaveUp == 2 && writes < 20, "%u writes", writes);
 }
@@ -348,7 +368,7 @@ static void ane(void)
 {
     APPLE_MEMORY_FLOOR_INTERFACE *i = boot(2, false, 0, true);
     EXPECT(i->Attach(AppleMemoryFloorAne), "ANE refused"); settle();
-    i->Report(AppleMemoryFloorAne, true); EXPECT(rails() == 0x37, "ANE: %#x", rails());
+    i->Report(AppleMemoryFloorAne, true); EXPECT(rails() == 0x37 && aneTold == 1, "ANE: %#x", rails());
     i->Report(AppleMemoryFloorGpu, true); EXPECT(rails() == 0x47, "with the GPU: %#x", rails());
     i->Report(AppleMemoryFloorGpu, false); i->Report(AppleMemoryFloorAne, false); run(60); EXPECT(rails() == 0, "after: %#x", rails());
 }
@@ -356,7 +376,7 @@ static void ane(void)
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*fn)(void); } all[] = {
-        { "off", off }, { "voters", voters }, { "desktop", desktop }, { "longjob", longjob }, { "cpu", cpu },
+        { "off", off }, { "other_soc", other_soc }, { "voters", voters }, { "desktop", desktop }, { "longjob", longjob }, { "cpu", cpu },
         { "old_gpu", old_gpu }, { "foreign", foreign }, { "soc_sleep", soc_sleep }, { "hibernate", hibernate },
         { "stuck_word", stuck_word }, { "stuck_regs", stuck_regs }, { "once", once }, { "once_unsaved", once_unsaved }, { "ane", ane } };
     (void)votersMap; (void)railsMap;

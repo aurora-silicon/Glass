@@ -39,6 +39,32 @@ static void MemoryFloor(HANDLE h)
     }
 }
 
+static void PowerBudget(HANDLE h, ULONG domains)
+{
+    static const char *const kKeys[] = { "not known yet", "there", "missing" };
+    APPLE_CPUFREQ_POWER_BUDGET_STATUS b = {};
+    DWORD br = 0;
+
+    /* An older driver does not know the request. */
+    if (!DeviceIoControl(h, IOCTL_APPLE_CPUFREQ_POWER_BUDGET_STATUS, NULL, 0, &b, sizeof(b), &br, NULL) ||
+        br < sizeof(b))
+        return;
+    printf("  Low Power: %s target=%lu mW key=%.4s smc=%ld energy=%ld used=%ld mW counters=%lu looks=%lu readings=%lu "
+           "down=%lu up=%lu\n",
+           b.LowPower ? "on" : "off", b.TargetMw, b.PackageKey[0] ? (const char *)b.PackageKey : "none", (long)b.SmcMw,
+           (long)b.EnergyMw, (long)b.PowerMw, b.Counters, b.Looks, b.Updates, b.StepsDown, b.StepsUp);
+    printf("    limits:");
+    for (ULONG i = 0; i < domains && i < 8; i++)
+        printf(" domain%lu=P%lu(%lu MHz, busy %lu%%)", i, b.CapState[i], b.CapMhz[i], b.BusyPct[i]);
+    printf(" gpu=%lu mW (follows=%lu works=%lu)\n", b.GpuCapMw, b.GpuTakesCap, b.GpuWorks);
+    printf("    SMC notice: %s sent=%lu last=0x%08lx\n", b.NoticeOn ? "low power" : "automatic", b.Notices,
+           (unsigned long)b.NoticeStatus);
+    printf("    charger: keys %s online=%lu battery=%lu%% limiting=%lu target=%lu mW machine=%ld mW\n",
+           b.AdapterKeys < 3 ? kKeys[b.AdapterKeys] : "?", b.AdapterOnline, b.BatteryPct, b.AdapterActive,
+           b.AdapterTargetMw, (long)b.SystemMw);
+    printf("    Neural Engine floor: %lu MHz active=%lu reports=%lu\n", b.AneFloorMhz, b.AneFloorActive, b.AneReports);
+}
+
 int main(void) {
     HANDLE h = CreateFileA("\\\\.\\AuroraCpuFreq", GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
@@ -80,6 +106,7 @@ int main(void) {
                st.FastDieSamples, st.FastDiePublications, st.FastDieLosses, st.FastDieFailures);
     }
     MemoryFloor(h);
+    PowerBudget(h, st.Domains);
     CloseHandle(h);
     return 0;
 }

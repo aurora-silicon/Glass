@@ -11,7 +11,7 @@ KMDF_INTEGRITY_CHECK=1
 KMDF_SIGN=optional
 KMDF_SIGN_NAME="Aurora AppleCpuFreqPep Driver"
 KMDF_EXTRA_REQUIRED=("$wdk_lib/wdmsec.lib")
-KMDF_EXTRA_INCLUDES=("$project_dir/common/adt" "$project_dir/include")
+KMDF_EXTRA_INCLUDES=("$project_dir/common/adt" "$project_dir/common/smc" "$project_dir/include")
 KMDF_EXTRA_LIBS=("$wdk_lib/wdmsec.lib")
 KMDF_REQUIRE_IMPORTS=("Symbol: PoFxRegisterPlugin")
 
@@ -20,4 +20,6 @@ aurora_kmdf_build_driver AppleCpuFreqPep - \
     "$driver/AppleCpuFreqPep.c" \
     "$driver/AppleSocSleepGateCore.c" \
     "$driver/AppleMemoryFloorCore.c" \
-    "$driver/AppleMemoryFloor.c"
+    "$driver/AppleMemoryFloor.c" \
+    "$driver/ApplePowerBudgetCore.c" \
+    "$driver/ApplePowerBudget.c"

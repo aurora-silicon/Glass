@@ -9,6 +9,9 @@
  *  MemFloorOnce  the same for one boot only. It is deleted, and the deletion written to the disk,
  *                before anything new is done to the registers, so a boot that hangs is not repeated.
  *  MemFloorRest  the lowest floor word while the display is on (MF-5).
+ *
+ * The drivers' reports and the CPUs' idle times also serve the power budgets (ApplePowerBudget.c), so
+ * both work in every mode and on every SoC.
  */
 #include "AppleMemoryFloor.h"
 #include "AppleMemoryFloorInterface.h"
@@ -18,7 +21,7 @@
 #define MEMORY_FLOOR_WATCH_MS 64u       /* while nothing asks; never wakes a CPU for it */
 #define MEMORY_FLOOR_CPU_WINDOW_MS 3u   /* a shorter look at busy times says nothing */
 
-/* Written by its own CPU only, at any IRQL. */
+/* Written by its own CPU only, at any IRQL. Counted in every mode, the power budgets use it too. */
 typedef struct DECLSPEC_CACHEALIGN _MEMORY_FLOOR_CPU {
     volatile LONG64 IdleTicks;
     volatile LONG64 IdleSince;
@@ -34,6 +37,8 @@ static ULONG64 gTicksPerMs = 0;
 static PEX_TIMER gTimer = NULL;
 static PCALLBACK_OBJECT gCallback = NULL;
 static ULONG gRestFloor = 0;
+static volatile LONG gGpuPowerCapMw = 0;
+static volatile LONG gGpuAskedForCap = 0;
 
 /* Everything below is under the lock. */
 static KSPIN_LOCK gLock;
@@ -176,6 +181,38 @@ VoteLocked(ULONG Word)
         gErrorsInRow = 0;
 }
 
+ULONG64
+MemoryFloorIdleTicks(ULONG Cpu, ULONG64 Ticks)
+{
+    LONG64 idle;
+    LONG64 since;
+
+    if (Cpu >= MEMORY_FLOOR_MAX_CPUS)
+        return 0;
+    idle = ReadNoFence64(&gCpu[Cpu].IdleTicks);
+    since = ReadNoFence64(&gCpu[Cpu].IdleSince);
+    if (since != 0 && (LONG64)Ticks > since)
+        idle += (LONG64)Ticks - since;
+    return (ULONG64)idle;
+}
+
+VOID
+MemoryFloorGpu(PBOOLEAN TakesCap, PBOOLEAN Works)
+{
+    KIRQL irql;
+
+    KeAcquireSpinLock(&gLock, &irql);
+    *Works = gUnit[AppleMemoryFloorGpu].Working;
+    KeReleaseSpinLock(&gLock, irql);
+    *TakesCap = ReadNoFence(&gGpuAskedForCap) != 0;
+}
+
+VOID
+MemoryFloorSetGpuPowerCap(ULONG Mw)
+{
+    InterlockedExchange(&gGpuPowerCapMw, (LONG)Mw);
+}
+
 static VOID
 SampleCpusLocked(ULONG64 Ticks)
 {
@@ -187,12 +224,9 @@ SampleCpusLocked(ULONG64 Ticks)
         return;
     for (i = 0; i < gCpus.Cpus; i++) {
         const ULONG cluster = gCpus.ClusterOfCpu(i);
-        LONG64 idle = ReadNoFence64(&gCpu[i].IdleTicks);
-        const LONG64 since = ReadNoFence64(&gCpu[i].IdleSince);
+        const LONG64 idle = (LONG64)MemoryFloorIdleTicks(i, Ticks);
         LONG64 delta;
 
-        if (since != 0 && (LONG64)Ticks > since)
-            idle += (LONG64)Ticks - since;
         delta = idle - gCpuIdleBase[i];
         gCpuIdleBase[i] = idle;
         if (gCpuSampled == 0 || cluster >= APPLE_MEMORY_FLOOR_CLUSTERS)
@@ -305,7 +339,7 @@ InterfaceAttach(APPLE_MEMORY_FLOOR_UNIT Unit)
     gUnit[Unit].Working = FALSE;
     gFresh = TRUE;
     EvaluateLocked(0);
-    holds = gGaveUp == 0;
+    holds = gVoters != NULL && gMode == APPLE_MEMORY_FLOOR_MODE_FOLLOW && gGaveUp == 0;
     KeReleaseSpinLock(&gLock, irql);
     return holds;
 }
@@ -313,6 +347,7 @@ InterfaceAttach(APPLE_MEMORY_FLOOR_UNIT Unit)
 static void
 InterfaceReport(APPLE_MEMORY_FLOOR_UNIT Unit, bool Working)
 {
+    BOOLEAN changed = FALSE;
     KIRQL irql;
 
     if ((ULONG)Unit >= (ULONG)AppleMemoryFloorUnits)
@@ -321,6 +356,7 @@ InterfaceReport(APPLE_MEMORY_FLOOR_UNIT Unit, bool Working)
     if ((gUnit[Unit].Working != FALSE) != Working) {
         const ULONG64 ticks = Now();
 
+        changed = TRUE;
         if (Working)
             gUnit[Unit].Since = ticks;
         else
@@ -333,10 +369,21 @@ InterfaceReport(APPLE_MEMORY_FLOOR_UNIT Unit, bool Working)
             EvaluateLocked(0);
     }
     KeReleaseSpinLock(&gLock, irql);
+    if (changed && Unit == AppleMemoryFloorAne && gCpus.AneWorks != NULL)
+        gCpus.AneWorks(Working ? TRUE : FALSE);
+}
+
+static uint32_t
+InterfaceGpuPowerCapMw(void)
+{
+    if (ReadNoFence(&gGpuAskedForCap) == 0)
+        InterlockedExchange(&gGpuAskedForCap, 1);
+    return (uint32_t)ReadNoFence(&gGpuPowerCapMw);
 }
 
 static APPLE_MEMORY_FLOOR_INTERFACE gInterface = {
-    APPLE_MEMORY_FLOOR_VERSION, sizeof(APPLE_MEMORY_FLOOR_INTERFACE), InterfaceAttach, InterfaceReport
+    APPLE_MEMORY_FLOOR_VERSION, sizeof(APPLE_MEMORY_FLOOR_INTERFACE), InterfaceAttach, InterfaceReport,
+    InterfaceGpuPowerCapMw
 };
 
 static VOID
@@ -386,10 +433,15 @@ MemoryFloorStart(const struct _APPLE_MEMORY_FLOOR_DESC *Desc, const MEMORY_FLOOR
     PHYSICAL_ADDRESS rails;
     ULONG rest = 0;
     ULONG rail;
+    BOOLEAN published;
 
     KeInitializeSpinLock(&gLock);
     gStatus.Version = APPLE_CPUFREQ_MEMORY_FLOOR_STATUS_VERSION;
     gKey = Key;
+    gCpus = *Cpus;
+    if (gCpus.Cpus > MEMORY_FLOOR_MAX_CPUS)
+        gCpus.Cpus = MEMORY_FLOOR_MAX_CPUS;
+    published = Publish();      /* in every mode: the power budgets need the reports */
     if (Desc == NULL)
         return;
     if (ReadSetting(L"MemFloorOnce", &gMode))
@@ -403,9 +455,6 @@ MemoryFloorStart(const struct _APPLE_MEMORY_FLOOR_DESC *Desc, const MEMORY_FLOOR
     (VOID)ReadSetting(L"MemFloorRest", &rest);
 
     gDesc = Desc;
-    gCpus = *Cpus;
-    if (gCpus.Cpus > MEMORY_FLOOR_MAX_CPUS)
-        gCpus.Cpus = MEMORY_FLOOR_MAX_CPUS;
     gTicksPerMs = TicksPerSecond() / 1000u;
     gRestFloor = AppleMemoryFloorClamp(Desc, rest);
     AppleMemoryFloorInit(&gState, Desc, gRestFloor);
@@ -421,7 +470,7 @@ MemoryFloorStart(const struct _APPLE_MEMORY_FLOOR_DESC *Desc, const MEMORY_FLOOR
     }
     for (rail = 0; rail < APPLE_MEMORY_FLOOR_RAILS; rail++)
         gStatus.EnableAtBoot[rail] = ReadEnable(rail);
-    if (gMode == APPLE_MEMORY_FLOOR_MODE_FOLLOW && !Publish())
+    if (gMode == APPLE_MEMORY_FLOOR_MODE_FOLLOW && !published)
         gMode = APPLE_MEMORY_FLOOR_MODE_VOTERS;
 }
 
@@ -453,14 +502,14 @@ MemoryFloorArm(VOID)
 VOID
 MemoryFloorIdleEnter(ULONG Cpu)
 {
-    if (gVoters != NULL && Cpu < MEMORY_FLOOR_MAX_CPUS)
+    if (Cpu < MEMORY_FLOOR_MAX_CPUS)
         WriteNoFence64(&gCpu[Cpu].IdleSince, (LONG64)Now());
 }
 
 VOID
 MemoryFloorIdleExit(ULONG Cpu)
 {
-    if (gVoters != NULL && Cpu < MEMORY_FLOOR_MAX_CPUS) {
+    if (Cpu < MEMORY_FLOOR_MAX_CPUS) {
         const LONG64 since = ReadNoFence64(&gCpu[Cpu].IdleSince);
 
         WriteNoFence64(&gCpu[Cpu].IdleSince, 0);

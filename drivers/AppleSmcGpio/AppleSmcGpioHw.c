@@ -467,6 +467,22 @@ AppleSmcHwWriteSmall(
 }
 
 NTSTATUS
+AppleSmcHwWritePowerMode(
+    _Inout_ PAPPLE_SMC_HW Hw,
+    _In_ UCHAR Count,
+    _In_ BOOLEAN LowPower
+    )
+{
+    NTSTATUS status = HwRequireUp(Hw);
+
+    if (!NT_SUCCESS(status))
+        return status;
+    return AppleSmcHwStatusFromSession(
+        ntasi_smc_session_write_power_mode(&Hw->Session, Count,
+                                           LowPower != FALSE));
+}
+
+NTSTATUS
 AppleSmcHwRead(
     _Inout_ PAPPLE_SMC_HW Hw,
     _In_ uint32_t Key,

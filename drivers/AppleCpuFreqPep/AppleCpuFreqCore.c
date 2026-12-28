@@ -201,12 +201,26 @@ static const char kUniversalFallbackDieKeys[11][4] = {
 
 /* ---- Declarative SoC Profiles -------------------------------------------- */
 
+/* One window per CPU and one per cluster, the E cluster's first. */
+static const APPLE_CPUFREQ_ENERGY_DESC kEnergyT8142 = {
+    .PjPerTick = 25u,
+    .Pa = {
+        UINT64_C(0x210059000), UINT64_C(0x210159000), UINT64_C(0x210259000),
+        UINT64_C(0x210359000), UINT64_C(0x210459000), UINT64_C(0x210559000),
+        UINT64_C(0x210e48000),
+        UINT64_C(0x211059000), UINT64_C(0x211159000), UINT64_C(0x211259000),
+        UINT64_C(0x211359000), UINT64_C(0x211e48000),
+    },
+};
+
 static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8142 = {
     .ChipId = 0x8142u,
     .Name = "Apple M5 (T8142)",
     .DomainCount = 2u,
     .MaxCpus = 10u,
     .MemoryFloor = &AppleMemoryFloorT8142,
+    .Energy = &kEnergyT8142,
+    .AneFloor = { .Mhz = 4176u, .Domain = 1u },
     .TransitionTimeoutUs = APPLE_CPUFREQ_PSTATE_TIMEOUT_T8142_US,
     .HasStatusCurPs = false,
     .StepUpOnly = true,
@@ -3064,68 +3078,25 @@ AppleCpuFreqThermalPollSensors(
     return (OutSample->DieValidCount > 0u || OutSample->SkinValidCount > 0u);
 }
 
-static bool
-LpmStateSkipped(const APPLE_CPUFREQ_DOMAIN_DESC *Desc, uint32_t State)
-{
-    return State < 32u && (Desc->SkipStateMask & (1u << State)) != 0u;
-}
-
-bool
-AppleCpuFreqLpmBudgetStep(
+uint32_t
+AppleCpuFreqStateAtLeast(
     const APPLE_CPUFREQ_SOC_PROFILE *Profile,
-    const uint32_t *Caps,
-    const uint32_t *LpmMaxState,
-    uint32_t PkgMw,
-    uint32_t TargetMw,
-    uint32_t *OutDomain,
-    uint32_t *OutCap)
+    uint32_t Domain,
+    uint32_t Mhz)
 {
-    uint32_t count;
-    uint32_t i;
+    const APPLE_CPUFREQ_DOMAIN_DESC *d;
+    uint32_t s;
 
-    if (Profile == NULL || Caps == NULL || LpmMaxState == NULL ||
-        OutDomain == NULL || OutCap == NULL || TargetMw == 0u || PkgMw == 0u)
-        return false;
-    count = Profile->DomainCount;
-    if (count == 0u || count > APPLE_CPUFREQ_CORE_MAX_DOMAINS)
-        return false;
-
-    if (PkgMw > TargetMw) {
-        for (i = count; i-- > 0u;) {
-            const APPLE_CPUFREQ_DOMAIN_DESC *d = &Profile->Domains[i];
-            uint32_t next;
-
-            if (Caps[i] <= d->MinState)
-                continue;
-            next = (Caps[i] > d->MaxState) ? d->MaxState : Caps[i] - 1u;
-            while (next > d->MinState && LpmStateSkipped(d, next))
-                next--;
-            *OutDomain = i;
-            *OutCap = next;
-            return true;
-        }
-        return false;
+    if (Profile == NULL || Domain >= Profile->DomainCount || Domain >= APPLE_CPUFREQ_CORE_MAX_DOMAINS)
+        return 0u;
+    d = &Profile->Domains[Domain];
+    for (s = d->MinState; s < d->MaxState; s++) {
+        if (s < 32u && (d->SkipStateMask & (1u << s)) != 0u)
+            continue;
+        if (AppleCpuFreqStateMhz(Profile, Domain, s) >= Mhz)
+            return s;
     }
-
-    if (PkgMw < (uint32_t)(((uint64_t)TargetMw * 90u) / 100u)) {
-        for (i = 0; i < count; i++) {
-            const APPLE_CPUFREQ_DOMAIN_DESC *d = &Profile->Domains[i];
-            uint32_t ceiling = LpmMaxState[i];
-            uint32_t next;
-
-            if (ceiling > d->MaxState)
-                ceiling = d->MaxState;
-            if (Caps[i] >= ceiling)
-                continue;
-            next = (Caps[i] < d->MinState) ? d->MinState : Caps[i] + 1u;
-            while (next < ceiling && LpmStateSkipped(d, next))
-                next++;
-            *OutDomain = i;
-            *OutCap = next;
-            return true;
-        }
-    }
-    return false;
+    return d->MaxState;
 }
 
 bool
