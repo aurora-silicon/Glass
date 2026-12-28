@@ -197,6 +197,11 @@ struct _AGXW_ALLOCATION {
     SIZE_T CpuAuthShadowMaxPage;
     struct _AGXW_ALLOCATION *CpuAuthShadowPrev;
     struct _AGXW_ALLOCATION *CpuAuthShadowNext;
+    /* v143: O(1) intrusive primary-only doubly-linked list (DeviceLock),
+     * linked iff Plan.primary != 0 so QueryAdapterInfo never walks
+     * AllocationList across thousands of non-primary allocations. */
+    struct _AGXW_ALLOCATION *PrimaryPrev;
+    struct _AGXW_ALLOCATION *PrimaryNext;
 };
 
 typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
@@ -355,6 +360,11 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
     PVOID Cpu[AGXW_G17_PRIMARY_PAGES_MAX];
     uint64_t Physical[AGXW_G17_PRIMARY_PAGES_MAX];
     ULONG Leased;
+    ULONG HighWaterPages;
+    ULONG ActiveLeaseCount;
+    ULONG LeaseSuccessCount;
+    ULONG LeaseReleaseCount;
+    ULONG NonContiguousLeaseCount;
     AGXW_STANDARD_SNAPSHOT Snapshots[2];
     uint64_t SnapshotSerial;
     /* Fix (b) visibility (AgxwSnapshotCopyV1), under DeviceLock. */
@@ -803,7 +813,8 @@ static __forceinline VOID AgxwShadowCopySlice(
     const UCHAR *SourceMapping,
     const AGXW_SHADOW_COPY_IN_ITEM *Items,
     ULONG Start,
-    ULONG End)
+    ULONG End,
+    BOOLEAN SkipClean)
 {
     ULONG i;
 
@@ -814,16 +825,17 @@ static __forceinline VOID AgxwShadowCopySlice(
             SourceMapping + (SIZE_T)i * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE;
         AgxwShadowCopy16K((PUCHAR)backing->CpuAddress, src_page);
 #if defined(_M_ARM64) && defined(_KERNEL_MODE)
-        if (backing->CacheType == MmCached)
+        if (!SkipClean && backing->CacheType == MmCached)
             AgxwShadowCleanPageNoDsb(backing->CpuAddress);
 #else
-        if (backing->CacheType == MmCached)
+        if (!SkipClean && backing->CacheType == MmCached)
             KeFlushIoBuffers(backing->Mdl, FALSE, TRUE);
 #endif
     }
 }
 
 static __forceinline VOID AgxwFlushShadowBackingForCpu(
+    _In_opt_ PAGXW_ADAPTER Adapter,
     _In_ const AGXW_KERNEL_ALLOCATION *Backing,
     _In_ BOOLEAN ReadOperation)
 {
@@ -831,7 +843,8 @@ static __forceinline VOID AgxwFlushShadowBackingForCpu(
         return;
     if (Backing->CacheType == MmCached && Backing->CpuAddress != NULL &&
         Backing->Size != 0u) {
-        AgxwCleanInvalDcachePoc(Backing->CpuAddress, Backing->Size);
+        if (Adapter == NULL || !AgxwSkipDirectFlush(Adapter))
+            AgxwCleanInvalDcachePoc(Backing->CpuAddress, Backing->Size);
     } else if (Backing->Mdl != NULL) {
         KeFlushIoBuffers(Backing->Mdl, ReadOperation, TRUE);
     }

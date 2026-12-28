@@ -23,7 +23,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 CORE = ROOT / "drivers/AppleAgxWddm/core"
-KMD = ROOT / "drivers/AppleAgxGpu/cores/kmd-uapi-core"
+KMD = ROOT / "drivers/AppleAgxWddm/core"
 REVISION = "e50ba38b24140fc0751b811ea093c8f843bcec76"
 DEFAULT_LINUX = "/path/to/worktree/linux"
 M5 = "drivers/gpu/drm/asahi/m5"

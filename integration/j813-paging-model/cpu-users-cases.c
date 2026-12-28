@@ -158,6 +158,8 @@ static void u_old_binding(void)
     plan.PageIndex = 0u;
     plan.WasBound = TRUE;
     plan.OldRecord = &records[0];
+    records[0].Allocation = &N;
+    records[0].PageIndex = 0u;
     records[0].Alias.Mdl = (PMDL)&records[0];
     um_shadow_owner = &N;
     um_shadow_page = 0u;
@@ -169,6 +171,10 @@ static void u_old_binding(void)
     dead = AgxwLeafTransactionValidateOldBindingLocked(&UA, &plan);
     other = plan;
     other.Allocation = &S;                     /* another process's allocation, its work in flight too */
+    other.OldRecord = &records[1];
+    records[1].Allocation = &S;
+    records[1].PageIndex = 0u;
+    records[1].Alias.Mdl = (PMDL)&records[1];
     S.SubmissionReferenceCount = 1;
     S.ShadowPageCount = 1u;
     um_shadow_owner = &S;

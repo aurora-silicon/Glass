@@ -21,7 +21,7 @@
 #include "AppleAopIoctl.h"
 #include "AppleAopSleepCore.h"
 #include "../../include/AppleSocSleepGate.h"
-#include "../AppleI2c/AppleI2cCore.h"
+#include "../../common/i2c/AppleI2cCore.h"
 #include "../AppleMcaAudio/AppleMcaIoctl.h"
 #include "../AppleMcaAudio/AppleMcaSgv2Core.h"
 

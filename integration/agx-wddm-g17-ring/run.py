@@ -36,8 +36,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 CORE = ROOT / "drivers/AppleAgxWddm/core"
-UAT = ROOT / "drivers/AppleAgxGpu/cores/agx-uat-core"
-KMD = ROOT / "drivers/AppleAgxGpu/cores/kmd-uapi-core"
+UAT = ROOT / "drivers/AppleAgxWddm/core"
+KMD = ROOT / "drivers/AppleAgxWddm/core"
 DECODER = ROOT / "integration/agx-wddm-g17-render-start/decode-ddi-journal.py"
 KM_E2E = ROOT / "integration/agx-wddm-g17-compute-km/e2e.c"
 JOB_REPLAY = ROOT / "integration/agx-wddm-g17-job/replay.c"

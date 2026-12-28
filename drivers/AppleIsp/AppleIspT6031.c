@@ -198,21 +198,7 @@ static BOOLEAN AppleIspT6034Detect(_In_opt_ PCM_RESOURCE_LIST Translated)
     if (!AppleIspT6031Detect(Translated))
         return FALSE;
 #if defined(_M_ARM64) || defined(__aarch64__)
-    {
-        PHYSICAL_ADDRESS adtPa;
-        uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
-        uint64_t pa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-        const uint8_t *probe;
-        uint32_t chipId = 0u;
-
-        adtPa.QuadPart = (LONGLONG)pa;
-        probe = (const uint8_t *)MmMapIoSpaceEx(adtPa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
-        if (probe != NULL) {
-            chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
-            MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
-        }
-        return (chipId == 0x6034u) ? TRUE : FALSE;
-    }
+    return (AppleAdtWinDetectChipId() == 0x6034u) ? TRUE : FALSE;
 #else
     return FALSE;
 #endif

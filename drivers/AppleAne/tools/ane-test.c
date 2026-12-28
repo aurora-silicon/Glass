@@ -270,7 +270,7 @@ static int install_root_compute_accelerator(void)
 
     /* DICD_GENERATE_ID = 1 */
     if (!pCreateInfo(hDevInfo, L"ComputeAccelerator", &kClassComputeAccelerator,
-                     L"Apple Neural Engine (H17)", NULL, 1u, &devData)) {
+                     L"Apple Neural Engine", NULL, 1u, &devData)) {
         out_str("ERR: SetupDiCreateDeviceInfoW failed err="); out_u64(GetLastError()); out_str("\r\n");
         pDestroy(hDevInfo);
         return 4;

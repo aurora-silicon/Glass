@@ -27,7 +27,7 @@ build_and_run "$compiler" smc-gpio-core AppleSmcGpioCoreTests.c \
 # offline decoder can only be generated from a header that stands alone.
 build_and_run "$compiler" smc-gpio-telemetry AppleSmcGpioTelemetryTests.c
 build_and_run "$compiler" smc-gpio-session AppleSmcGpioSessionTests.c \
-    "$root/AppleSmcGpioSession.c" "$root/../AppleSmc/AppleSmcCore.c" \
+    "$root/../AppleSmc/AppleSmcSessionCore.c" "$root/../AppleSmc/AppleSmcCore.c" \
     "$root/../AppleRtkit/AppleAscCore.c" "$root/../AppleRtkit/AppleRtkitCore.c"
 
 if command -v clang >/dev/null 2>&1; then
@@ -36,7 +36,7 @@ if command -v clang >/dev/null 2>&1; then
     build_and_run clang smc-gpio-telemetry-sanitize \
         AppleSmcGpioTelemetryTests.c -fsanitize=address,undefined
     build_and_run clang smc-gpio-session-sanitize AppleSmcGpioSessionTests.c \
-        "$root/AppleSmcGpioSession.c" "$root/../AppleSmc/AppleSmcCore.c" \
+        "$root/../AppleSmc/AppleSmcSessionCore.c" "$root/../AppleSmc/AppleSmcCore.c" \
         "$root/../AppleRtkit/AppleAscCore.c" "$root/../AppleRtkit/AppleRtkitCore.c" \
         -fsanitize=address,undefined
 fi

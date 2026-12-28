@@ -10,6 +10,7 @@
  */
 #include "agxw_g16x_job.h"
 #include "agxw_g16x_boot.h"
+#include "agxw_job_common.h"
 
 #include <string.h>
 
@@ -213,42 +214,14 @@ struct agxw_g16x_job_state {
     struct g16x_reg_write partial_scratch[24];
 };
 
-/* ---------------- Strict-Alignment Safe Helpers ---------------- */
+/* ---------------- Shared Cluster A & F Helpers ---------------- */
 
-static void put16_le(uint8_t *p, size_t off, uint16_t v)
-{
-    p[off + 0] = (uint8_t)(v & 0xffu);
-    p[off + 1] = (uint8_t)((v >> 8) & 0xffu);
-}
-
-static void put32_le(uint8_t *p, size_t off, uint32_t v)
-{
-    p[off + 0] = (uint8_t)(v & 0xffu);
-    p[off + 1] = (uint8_t)((v >> 8) & 0xffu);
-    p[off + 2] = (uint8_t)((v >> 16) & 0xffu);
-    p[off + 3] = (uint8_t)((v >> 24) & 0xffu);
-}
-
-static void put64_le(uint8_t *p, size_t off, uint64_t v)
-{
-    put32_le(p, off, (uint32_t)(v & UINT32_MAX));
-    put32_le(p, off + 4u, (uint32_t)(v >> 32));
-}
-
-static uint32_t ld32_a(const uint8_t *p, size_t off)
-{
-    return *(const volatile uint32_t *)(p + off);
-}
-
-static uint64_t ld64_a(const uint8_t *p, size_t off)
-{
-    return *(const volatile uint64_t *)(p + off);
-}
-
-static void st32_a(uint8_t *p, size_t off, uint32_t v)
-{
-    *(volatile uint32_t *)(p + off) = v;
-}
+#define put16_le(p, o, v) agxw_le_st16((p), (o), (v))
+#define put32_le(p, o, v) agxw_le_st32((p), (o), (v))
+#define put64_le(p, o, v) agxw_le_st64((p), (o), (v))
+#define ld32_a(p, o)      agxw_vol_ld32((p), (o))
+#define ld64_a(p, o)      agxw_vol_ld64((p), (o))
+#define st32_a(p, o, v)   agxw_vol_st32((p), (o), (v))
 
 static struct agxw_g16x_job_state *g16x_js(struct agxw_g17_job *job)
 {
@@ -266,27 +239,18 @@ static const struct agxw_g16x_job_state *g16x_js_const(const struct agxw_g17_job
 
 static void barrier(struct agxw_g17_job *job)
 {
-    if (job->boot->ops.barrier)
-        job->boot->ops.barrier(job->boot->ops.context);
+    agxw_boot_barrier(job->boot);
 }
 
 static void clean_poc(struct agxw_g17_job *job, const void *ptr, size_t len)
 {
-    if (job->boot->ops.clean_poc && ptr != NULL && len != 0u)
-        job->boot->ops.clean_poc(job->boot->ops.context, ptr, len);
+    agxw_boot_clean_poc(job->boot, ptr, len);
 }
 
 static int alloc_mem(struct agxw_g17_job *job, uint32_t purpose, uint64_t bytes,
                      struct agxw_g17_job_memory *out)
 {
-    uint64_t aligned = (bytes + PAGE_BYTES - 1u) & ~(PAGE_BYTES - 1u);
-    int rc = job->ops.allocate(job->ops.context, purpose, aligned, out);
-    if (rc != 0 || out->cpu == NULL || out->bytes < aligned)
-        return AGXW_G17_JOB_ERR_ALLOCATION;
-    if ((job->ops.flags & AGXW_G17_JOB_ZEROED) == 0u)
-        memset(out->cpu, 0, (size_t)aligned);
-    job->trace.allocations++;
-    return 0;
+    return agxw_job_alloc_mem(job, purpose, bytes, 0, out);
 }
 
 static struct ntasi_agx_uat_prot prot_fw_rw(void)
@@ -302,21 +266,7 @@ static struct ntasi_agx_uat_prot prot_user_rw(void)
 static int map_range(struct agxw_g17_job *job, struct agxw_kernel_uat_mapper *mapper, uint64_t va,
                      uint64_t phys, uint64_t bytes, const struct ntasi_agx_uat_prot *prot)
 {
-    uint64_t pages = (bytes + PAGE_BYTES - 1u) / PAGE_BYTES;
-    uint64_t done = 0u;
-    uint64_t chunk_phys[64];
-    while (done < pages) {
-        uint32_t n = (pages - done > 64u) ? 64u : (uint32_t)(pages - done);
-        if (n > AGXW_G17_JOB_JOURNAL)
-            n = AGXW_G17_JOB_JOURNAL;
-        for (uint32_t i = 0u; i < n; i++)
-            chunk_phys[i] = phys + (done + (uint64_t)i) * PAGE_BYTES;
-        if (agxw_kernel_uat_map_pages(mapper, va + done * PAGE_BYTES, chunk_phys, n, prot,
-                                      job->journal, AGXW_G17_JOB_JOURNAL) != 0)
-            return AGXW_G17_JOB_ERR_MAPPING;
-        done += n;
-    }
-    return 0;
+    return agxw_job_map_range(job, mapper, va, phys, bytes, prot);
 }
 
 static int map_user_obj(struct agxw_g17_job *job, struct agxw_g16x_job_state *js, uint64_t va,
@@ -1716,15 +1666,7 @@ int agxw_g16x_job_read_timestamps(const struct agxw_g17_job *job, uint32_t gener
     const struct agxw_g16x_job_state *js = g16x_js_const(job);
     if (js == NULL)
         return AGXW_G17_JOB_ERR_STATE;
-    if (ta_start)
-        *ta_start = js->gfx_timestamps[0];
-    if (ta_end)
-        *ta_end = js->gfx_timestamps[1];
-    if (frag_start)
-        *frag_start = js->gfx_timestamps[2];
-    if (frag_end)
-        *frag_end = js->gfx_timestamps[3];
-    return 0;
+    return agxw_job_read_ts_direct4(js->gfx_timestamps, ta_start, ta_end, frag_start, frag_end);
 }
 
 int agxw_g16x_job_read_compute_timestamps(const struct agxw_g17_job *job, uint32_t generation,
@@ -1734,11 +1676,7 @@ int agxw_g16x_job_read_compute_timestamps(const struct agxw_g17_job *job, uint32
     const struct agxw_g16x_job_state *js = g16x_js_const(job);
     if (js == NULL)
         return AGXW_G17_JOB_ERR_STATE;
-    if (start_out)
-        *start_out = js->cmp_timestamps[0];
-    if (end_out)
-        *end_out = js->cmp_timestamps[1];
-    return 0;
+    return agxw_job_read_ts_direct2(js->cmp_timestamps, start_out, end_out);
 }
 
 int agxw_g16x_job_handoff_ready(struct agxw_g17_job *job)
@@ -1750,12 +1688,9 @@ uint32_t agxw_g16x_job_collect_objects(struct agxw_g17_job *job,
                                        const struct agxw_g17_job_object **out, uint32_t capacity)
 {
     struct agxw_g16x_job_state *js = g16x_js(job);
-    if (js == NULL || out == NULL)
+    if (js == NULL)
         return 0u;
-    uint32_t n = js->user_obj_count < capacity ? js->user_obj_count : capacity;
-    for (uint32_t i = 0u; i < n; i++)
-        out[i] = &js->user_objs[i];
-    return n;
+    return agxw_job_collect_object_array(js->user_objs, js->user_obj_count, out, capacity);
 }
 
 int agxw_g16x_job_scrub(struct agxw_g17_job *job)

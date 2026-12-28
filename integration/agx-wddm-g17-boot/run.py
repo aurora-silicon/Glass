@@ -34,8 +34,8 @@ SLEEP_MUTANTS = [
      "S3: a doorbell"),
     ("held-stop-allowed", "b->retained_stop == 0u) || b->soc_held ||", "b->retained_stop == 0u) ||",
      "S3: no stop"),
-    ("held-tlb-swallowed", "static int tlb_off(struct agxw_g17_boot *b)\n{\n",
-     "static int tlb_off(struct agxw_g17_boot *b)\n{\n    if (b->soc_held)\n        return 1;\n",
+    ("held-tlb-swallowed", "static inline int agxw_boot_tlb_off(struct agxw_g17_boot *b)\n{\n",
+     "static inline int agxw_boot_tlb_off(struct agxw_g17_boot *b)\n{\n    if (b->soc_held)\n        return 1;\n",
      "S3: a TLB invalidation"),
     ("restart-without-a-sleep", "    if (slept == 0u)\n", "    if (0)\n", "S5: no sleep"),
     ("raise-not-waited-for", "PS_ACTUAL(v = sgx_read(b, offset)) != PS_ACTIVE; i++)",
@@ -48,7 +48,7 @@ SLEEP_MUTANTS = [
      "", "S4 S6 S14"),
     ("boot-control-forgotten", "    if (v == 0x30000u)\n        sgx_write(b, BOOT_CONTROL, v | 1u);\n    else if",
      "    if (v == 0x30000u)\n        (void)v;\n    else if", "S4 S6 S14"),
-    ("cold-epmap-reply", "        if (b->warm)\n        {", "        if (0)\n        {", "S7"),
+    ("cold-epmap-reply", "if (p->allow_warm_epmap && b->warm) {", "if (0) {", "S7"),
     ("ring-from-before", "        r->rx.head = r->rx.count = 0;\n", "", "S8: the old message"),
     ("flags-from-before", "        r->hello_done = r->epmap_done = r->iop_ack = r->ap_ack = r->crashed = 0;\n", "",
      "S8 S10"),
@@ -68,6 +68,12 @@ SLEEP_MUTANTS = [
      "            return status;\n    return 0;", "        (void)status;\n    return 0;", "S4 S6 S14"),
 ]
 POWER_MUTANTS = {"idle-domain-is-a-loss", "upper-root-not-seen"} | {m[0] for m in SLEEP_MUTANTS}
+SHARED_MUTANTS = {
+    "old-equality-check": "agxw_boot_common.c",
+    "held-access-let-through": "agxw_boot_common.h",
+    "held-tlb-swallowed": "agxw_boot_common.h",
+    "cold-epmap-reply": "agxw_rtkit_common.c",
+}
 TIMESTAMP_OFFSET = 216  # offsetof(struct agxw_g17_boot_trace, timestamp), uint64
 
 
@@ -89,11 +95,15 @@ def main():
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     core = ROOT / "drivers/AppleAgxWddm/core"
-    uat = ROOT / "drivers/AppleAgxGpu/cores/agx-uat-core"
+    uat = ROOT / "drivers/AppleAgxWddm/core"
     sources = [HERE / "replay.c", HERE / "run.py", HERE / "FAILURE-MODEL.md",
                HERE / "decode-g17-counter-check-v1.py", HERE / "decode-g17-waits-v1.py",
                HERE / "decode-trace-v2.c", HERE / "decode-trace-v3.c",
                core / "agxw_kmd_wait.h",
+               core / "agxw_boot_common.c", core / "agxw_boot_common.h",
+               core / "agxw_rtkit_common.c", core / "agxw_rtkit_common.h",
+               core / "agxw_g14_v27_2_boot.c", core / "agxw_g15_boot.c",
+               core / "agxw_g16x_boot.c", core / "agxw_g18_boot.c",
                core / "agxw_agx3_boot.c", core / "agxw_agx3_boot.h", core / "agxw_agx3_graph.c",
                core / "agxw_agx3_graph.h", core / "agxw_agx3_generated.h", core / "agxw_kernel_uat.c",
                core / "agxw_kernel_uat.h", uat / "agx_uat.c", uat / "agx_uat.h"]
@@ -116,6 +126,7 @@ def main():
         build = [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-g",
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
                  "-fno-omit-frame-pointer", "-I", core, "-I", uat, HERE / "replay.c",
+                 core / "agxw_boot_common.c", core / "agxw_rtkit_common.c",
                  core / "agxw_agx3_boot.c", core / "agxw_g14_v27_2_boot.c", core / "agxw_g15_boot.c",
                  core / "agxw_g16x_boot.c", core / "agxw_g18_boot.c",
                  core / "agxw_agx3_graph.c", core / "agxw_kernel_uat.c",
@@ -199,11 +210,10 @@ def main():
         assert w["initdata"]["last_end"] == "condition", w
         report["records"] = dec
         # Mutants (COUNTER-RATE-FAILURES.md): each must fail the replay.
-        boot_c = (core / "agxw_agx3_boot.c").read_text()
         mutants = []
         for name, old, new, witness in [
-            ("old-equality-check", "    if (hz == 0u || hz % 1000000u != 0u",
-             "    if (hz != UINT64_C(24000000) || hz % 1000000u != 0u",
+            ("old-equality-check", "if (hz == 0u || (hz % 1000000u) != 0u",
+             "if (hz != UINT64_C(24000000) || (hz % 1000000u) != 0u",
              "1 GHz (boot 160): admitted and RUNNING"),
             ("deadline-24mhz-constant", "now - start >= (uint64_t)deadline_us * b->ticks_per_us",
              "now - start >= (uint64_t)deadline_us * 24u", "expires at"),
@@ -213,11 +223,20 @@ def main():
              "    return memory_lost(b);\n", "R6: a GFX word"),
             ("upper-root-not-seen", "ld64(g[AGXW_G17_REGION_TTBS].cpu, 8) != (b->trace.upper_root | TTB_VALID)",
              "0", "R2: a new TTBAT root 1"), *SLEEP_MUTANTS]:
-            assert boot_c.count(old) == 1, name
+            target = core / SHARED_MUTANTS.get(name, "agxw_agx3_boot.c")
+            source = target.read_text()
+            assert source.count(old) == 1, name
             d = out / ("mutant-" + name)
             d.mkdir()
-            (d / "agxw_agx3_boot.c").write_text(boot_c.replace(old, new, 1))
-            mb = [str(x) if x != core / "agxw_agx3_boot.c" else str(d / "agxw_agx3_boot.c") for x in build]
+            mutated = d / target.name
+            mutated.write_text(source.replace(old, new, 1))
+            mb = build.copy()
+            if target.suffix == ".h":
+                # Load the mutated inline helpers before quoted includes find
+                # the original header beside each production translation unit.
+                mb[1:1] = ["-include", mutated]
+            else:
+                mb[mb.index(target)] = mutated
             mb[mb.index("-o") + 1] = str(d / "replay")
             assert run(mb, "mutant-" + name + "-build.log") == 0, "mutant build " + name
             # A power-loss mutant needs only those sections (seconds, not the whole replay).

@@ -34,6 +34,7 @@
 #define OSLOG_TYPE_SHIFT 56u
 #define OSLOG_TYPE_MASK (UINT64_C(0xff) << OSLOG_TYPE_SHIFT)
 #define OSLOG_BUFFER_REQUEST 1u
+#define OSLOG_LOG 2u
 #define OSLOG_SIZE_SHIFT 36u
 #define OSLOG_SIZE_MASK (UINT64_C(0xfffff) << OSLOG_SIZE_SHIFT)
 #define OSLOG_IOVA_MASK ((UINT64_C(1) << 36) - 1u)
@@ -56,13 +57,27 @@ static int send_message(struct ntasi_smc_session *session,
                : NTASI_SMC_SESSION_ERR_TRANSPORT;
 }
 
+static int receive_once(struct ntasi_smc_session *session,
+                        struct ntasi_asc_message *message)
+{
+    int status = ntasi_asc_receive(session->asc, message);
+
+    /* On ASCWrap-v8 (post-office), pause on empty receive polls via
+     * ops.service() so poll budgets remain bounded in wall time independent
+     * of host CPU speed. */
+    if (status == NTASI_ASC_NO_MESSAGE && session->asc->hw->postoffice &&
+        session->asc->ops.service != NULL)
+        session->asc->ops.service(session->asc->opaque);
+    return status;
+}
+
 static int receive_bounded(struct ntasi_smc_session *session,
                            struct ntasi_asc_message *message)
 {
     uint32_t attempt;
 
     for (attempt = 0; attempt < session->poll_limit; ++attempt) {
-        int status = ntasi_asc_receive(session->asc, message);
+        int status = receive_once(session, message);
 
         if (status == NTASI_ASC_OK)
             return NTASI_SMC_SESSION_OK;
@@ -161,9 +176,16 @@ static int handle_smc_message(struct ntasi_smc_session *session, uint64_t payloa
     }
 
     id = ntasi_smc_result_id(payload);
-    if (!session->outstanding[id])
+    if (!session->outstanding[id]) {
+        /* W2: the answer to a command that timed out; the SMC owes it no longer. */
+        if (session->timed_out_ids & (1u << id)) {
+            session->timed_out_ids &= (uint16_t)~(1u << id);
+            return NTASI_SMC_SESSION_OK;
+        }
         return NTASI_SMC_SESSION_ERR_PROTOCOL;
+    }
     session->outstanding[id] = false;
+    session->timed_out_ids &= (uint16_t)~(1u << id);
     session->completion[id] = payload;
     return NTASI_SMC_SESSION_OK;
 }
@@ -179,7 +201,7 @@ int ntasi_smc_session_service(struct ntasi_smc_session *session)
     if (session->crashed)
         return NTASI_SMC_SESSION_ERR_CRASHED;
 
-    status = ntasi_asc_receive(session->asc, &message);
+    status = receive_once(session, &message);
     if (status == NTASI_ASC_NO_MESSAGE)
         return NTASI_SMC_SESSION_NO_MESSAGE;
     if (status != NTASI_ASC_OK)
@@ -227,10 +249,18 @@ int ntasi_smc_session_service(struct ntasi_smc_session *session)
     case NTASI_RTKIT_EP_DEBUG:
         return NTASI_SMC_SESSION_OK;
     case NTASI_RTKIT_EP_OSLOG:
-        if (((message.payload & OSLOG_TYPE_MASK) >> OSLOG_TYPE_SHIFT) ==
-            OSLOG_BUFFER_REQUEST)
+        type = (uint8_t)((message.payload & OSLOG_TYPE_MASK) >> OSLOG_TYPE_SHIFT);
+        if (type == OSLOG_BUFFER_REQUEST)
             return handle_buffer_request(session, &message);
-        /* OSLog chatter after the buffer grant carries no contract we
+        /*
+         * The count of the firmware's log writes. It holds the next one until
+         * this is echoed, and with one outstanding takes no AP power notice:
+         * the SoC could not sleep (Linux's apple_rtkit_oslog_rx).
+         */
+        if (type == OSLOG_LOG)
+            return send_message(session, (uint8_t)message.endpoint,
+                                message.payload);
+        /* Other OSLog chatter after the buffer grant carries no contract we
          * depend on; tolerate it (m1n1 ignores non-GETBUF oslog traffic). */
         return NTASI_SMC_SESSION_OK;
     case TRACEKIT_ENDPOINT:
@@ -291,6 +321,23 @@ static int wait_for_iop_power(struct ntasi_smc_session *session,
     return NTASI_SMC_SESSION_ERR_TIMEOUT;
 }
 
+static int wait_for_ap_power(struct ntasi_smc_session *session,
+                             uint32_t target)
+{
+    uint32_t attempt;
+
+    for (attempt = 0; attempt < session->poll_limit; ++attempt) {
+        int status;
+
+        if (session->ap_power == target)
+            return NTASI_SMC_SESSION_OK;
+        status = ntasi_smc_session_service(session);
+        if (status < 0)
+            return status;
+    }
+    return NTASI_SMC_SESSION_ERR_TIMEOUT;
+}
+
 int ntasi_smc_session_boot(struct ntasi_smc_session *session)
 {
     struct ntasi_asc_message message;
@@ -315,6 +362,7 @@ int ntasi_smc_session_boot(struct ntasi_smc_session *session)
     session->shmem_address = 0;
     session->msgid = 0;
     memset(session->outstanding, 0, sizeof(session->outstanding));
+    session->timed_out_ids = 0;
 
     /* Idempotent for the already-running SMC: a read-modify-write that only
      * sets the START bit (AppleAscCore preserves the other bits). */
@@ -411,6 +459,14 @@ int ntasi_smc_session_boot(struct ntasi_smc_session *session)
     if (status != 0)
         return status;
 
+    /* Match Linux apple_rtkit_boot_common's completed AP-power transition on
+     * T8152 ASCWrap-v8 (post-office), preserving legacy v4 ordering. */
+    if (session->asc->hw->postoffice) {
+        status = wait_for_ap_power(session, RTKIT_POWER_ON);
+        if (status != 0)
+            return status;
+    }
+
     /* rtkit_start_ep(smc, 0x20) (smc.c:146-149). */
     status = start_endpoint(session, NTASI_SMC_ENDPOINT);
     if (status != 0)
@@ -479,12 +535,16 @@ static int smc_command(struct ntasi_smc_session *session, uint64_t message,
             break;
         status = ntasi_smc_session_service(session);
         if (status < 0) {
+            /* Sent, so it may still be answered (W2). */
+            if (session->outstanding[id])
+                session->timed_out_ids |= (uint16_t)(1u << id);
             session->outstanding[id] = false;
             return status;
         }
     }
     if (session->outstanding[id]) {
         session->outstanding[id] = false;
+        session->timed_out_ids |= (uint16_t)(1u << id);
         return NTASI_SMC_SESSION_ERR_TIMEOUT;
     }
 

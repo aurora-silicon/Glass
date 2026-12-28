@@ -94,6 +94,23 @@ static inline LONG InterlockedOr(volatile LONG *p, LONG v) { LONG o = *p; *p = o
 static inline LONG InterlockedExchangeAdd(volatile LONG *p, LONG v) { LONG o = *p; *p = o + v; return o; }
 static inline LONG64 InterlockedExchangeAdd64(volatile LONG64 *p, LONG64 v) { LONG64 o = *p; *p = o + v; return o; }
 static inline LONG64 InterlockedExchange64(volatile LONG64 *p, LONG64 v) { LONG64 o = *p; *p = v; return o; }
+static inline LONG64 InterlockedCompareExchange64(volatile LONG64 *p, LONG64 v, LONG64 c)
+{ LONG64 o = *p; if (o == c) *p = v; return o; }
+static inline PVOID InterlockedCompareExchangePointer(PVOID volatile *p, PVOID v, PVOID c)
+{ PVOID o = *p; if (o == c) *p = v; return o; }
+static inline PVOID InterlockedExchangePointer(PVOID volatile *p, PVOID v)
+{ PVOID o = *p; *p = v; return o; }
+typedef struct { LONG Signaled; } KEVENT, *PKEVENT;
+#define IO_NO_INCREMENT 0
+static inline VOID KeClearEvent(PKEVENT Event) { if (Event != NULL) Event->Signaled = 0; }
+static inline LONG KeSetEvent(PKEVENT Event, LONG Increment, BOOLEAN Wait)
+{
+    LONG prev = Event != NULL ? Event->Signaled : 0;
+    (void)Increment; (void)Wait;
+    if (Event != NULL) Event->Signaled = 1;
+    return prev;
+}
+#define STATUS_GRAPHICS_PRESENT_OCCLUDED ((NTSTATUS)0xC01E0006L)
 #define RTL_NUMBER_OF(a) (sizeof(a) / sizeof((a)[0]))
 #define KeMemoryBarrier() ((void)0)
 #define RtlZeroMemory(d, n) memset((d), 0, (n))
@@ -248,6 +265,17 @@ typedef struct {
     UINT SegmentId;
     PHYSICAL_ADDRESS SegmentAddress;
 } DXGK_BUILDPAGINGBUFFER_DISCARDCONTENT;
+typedef struct {
+    HANDLE hAllocation;
+    D3DGPU_PHYSICAL_ADDRESS PhysicalAddress;
+    union {
+        struct {
+            UINT Resident : 1;
+            UINT Reserved : 31;
+        };
+        UINT Value;
+    };
+} DXGK_BUILDPAGINGBUFFER_NOTIFYRESIDENCY;
 /* d3dkmddi.h 4880-5075, in the header's order; the union carries the members the
  * paging code reads (the header's has more). */
 typedef struct _DXGKARG_BUILDPAGINGBUFFER {
@@ -268,6 +296,7 @@ typedef struct _DXGKARG_BUILDPAGINGBUFFER {
         DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL TransferVirtual;
         DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL FillVirtual;
         DXGK_BUILDPAGINGBUFFER_COPYPAGETABLEENTRIES CopyPageTableEntries;
+        DXGK_BUILDPAGINGBUFFER_NOTIFYRESIDENCY NotifyResidency;
         struct { UINT Reserved[64]; } Reserved;
     };
     HANDLE hSystemContext;
@@ -278,6 +307,7 @@ typedef struct { HANDLE hContext; D3DGPU_PHYSICAL_ADDRESS Address; UINT NumEntri
 
 /* The portable cores the real code calls (linked, not modelled). */
 #include "agxw_contract.h"
+#include "agxw_diagnostics.h"
 #include "agxw_paging.h"
 #include "agxw_context.h"
 #include "agxw_vm.h"
@@ -289,11 +319,20 @@ typedef struct { HANDLE hContext; D3DGPU_PHYSICAL_ADDRESS Address; UINT NumEntri
 #include "agxw_agx3_boot.h"
 #include "agxw_direct_binding.h"
 #include "agx_bo_backing.h"
+#if defined(__has_include)
+#if __has_include("agxw_direct_wb_marks.h")
+#include "agxw_direct_wb_marks.h"
+#endif
+#endif
 
 /* Constants and the two ledger types, copied by run.py from km/AppleAgxWddm.h. */
 #include "gen-types.h"
 
 typedef struct _AGXW_ADAPTER AGXW_ADAPTER, *PAGXW_ADAPTER;
+typedef struct _AGXW_ALLOCATION AGXW_ALLOCATION, *PAGXW_ALLOCATION;
+#ifndef __forceinline
+#define __forceinline inline
+#endif
 /* The display's surfaces and scan-out interface (km/AppleAgxWddm.h,
  * drivers/AppleDisplay/AppleDisplayGpuInterface.h), the members the removal
  * pass reads, by their names: the third program, display-removal. */
@@ -301,9 +340,23 @@ typedef void *APPLE_DISPLAY_SCANOUT_HANDLE;
 typedef struct { PVOID Context; } INTERFACE;
 typedef struct _APPLE_DISPLAY_GPU_KERNEL_INTERFACE_V3 {
     INTERFACE InterfaceHeader;
+    NTSTATUS (*PresentScanout)(PVOID Context, APPLE_DISPLAY_SCANOUT_HANDLE Handle, uint32_t *OutSwapId);
     NTSTATUS (*UnmapScanout)(PVOID Context, APPLE_DISPLAY_SCANOUT_HANDLE Handle);
     NTSTATUS (*QuerySurfaceRetired)(PVOID Context, APPLE_DISPLAY_SCANOUT_HANDLE Handle, uint32_t *OutRetired);
 } APPLE_DISPLAY_GPU_KERNEL_INTERFACE_V3;
+#define AGXW_DISPLAY_SCANOUT_DIRECT_V3 1
+#define APPLE_DISPLAY_COMPLETION_IBOOT_SYNC 1u
+#define AGXW_DISPLAY_FLIP_SLOT_COUNT 8u
+#define AGXW_DISPLAY_FLIP_READY 1
+typedef struct _AGXW_DISPLAY_SCANOUT_CAPS_SHIM {
+    uint32_t completion_source;
+} AGXW_DISPLAY_SCANOUT_CAPS_SHIM;
+typedef struct _AGXW_DISPLAY_FLIP_SLOT_SHIM {
+    volatile LONG Busy;
+    volatile LONG Ready;
+    ULONG64 Generation;
+    struct { HANDLE Allocation; } View;
+} AGXW_DISPLAY_FLIP_SLOT, *PAGXW_DISPLAY_FLIP_SLOT;
 typedef struct _AGXW_DISPLAY_PHYSICAL_REFERENCE {
     uint64_t PhysicalAddress; PVOID Allocation; uint64_t Generation; SIZE_T AperturePage; PVOID Record;
     uint8_t Fallback, Retained;
@@ -354,6 +407,8 @@ struct _AGXW_ADAPTER {
     BOOLEAN Started, Stopping, HardwarePrepared, FirmwareBooted, G17PrimaryWriteContract;
     struct agxw_start_policy StartPolicy;
     struct agxw_hardware_state HardwareState;
+    struct agxw_adapter_identity Identity;
+    volatile LONG TdrDmaQuiesced;
     void *Uat;
     struct agxw_uat_backend UserUat;
     struct agxw_vm_table VmTable;
@@ -407,6 +462,15 @@ struct _AGXW_ADAPTER {
     volatile LONG64 LocalSegmentRangeRejects;
     /* the real UPDATE_PAGE_TABLE path (ruling 8) */
     uint64_t PagingStaging[AGXW_PAGING_MAX_STAGED_ENTRIES];
+#ifdef AGXW_DIRECT_WB_MARK_WORDS
+    uint64_t PagingStagingDirectWbMarks[AGXW_DIRECT_WB_MARK_WORDS];
+#endif
+    uint64_t UatMutationGeneration;
+    ULONG AllocationShadowLookupCount;
+    volatile LONG PagingSinglePageFallbacks;
+    LONG PagingSinglePageFallbackFirstDetail;
+    LONG PagingSinglePageFallbackFirstCount;
+    LONG64 PagingSinglePageFallbackFirstVa;
     struct agxw_dxgk_pte PagingLeafSourceGroups[AGXW_PAGING_MAX_STAGED_ENTRIES * NTASI_AGX_BO_SHADOW_MAX_SUBPAGES];
     struct agxw_context_table ContextTable;
     struct _AGXW_DEVICE *UserDevices[AGXW_VM_CONTEXT_COUNT];
@@ -444,6 +508,7 @@ struct _AGXW_ADAPTER {
     /* Option A: G17 firmware-reserved contiguous local GPU pool ready flag. */
     volatile LONG BackingPoolReady;
     volatile LONG G17LocalPoolReady;
+    SIZE_T UmaDedicatedVramSize;
     volatile LONG PagingTransferCount, PagingTransferLastStatus, AllocationShadowSyncFailures;
     volatile LONG64 PagingTransferBytes, LocalSegmentTransferMapCount, LocalSegmentTransferBusyRejects,
         LocalSegmentTransferInBytes, LocalSegmentTransferOutBytes;
@@ -492,9 +557,20 @@ struct _AGXW_ADAPTER {
     volatile LONG DisplayRevokeActive;
     /* the display's removal (the display-removal program) */
     AGXW_DISPLAY_SCANOUT_SURFACE DisplayScanoutSurfaces[AGXW_DISPLAY_SCANOUT_SURFACE_COUNT];
+    struct { ULONG Unused[16]; } DisplaySurfaceColorCache[AGXW_DISPLAY_SCANOUT_SURFACE_COUNT];
     AGXW_DISPLAY_PENDING_PRESENT DisplayPendingPresent;
     PAGXW_DISPLAY_SCANOUT_SURFACE DisplayCurrentScanoutSurface;
     APPLE_DISPLAY_GPU_KERNEL_INTERFACE_V3 DisplayScanoutInterface;
+    AGXW_DISPLAY_SCANOUT_CAPS_SHIM DisplayScanoutCaps;
+    volatile LONG DisplayScanoutMode, DisplayPresentSubmitting;
+    KEVENT DisplayApertureRemovalEvent;
+    PVOID volatile DisplayRevokeAllocation;
+    HANDLE DisplayResyncAllocation;
+    volatile LONG64 DisplayResyncAddress;
+    HANDLE DisplayBltFlipPendingAllocation;
+    volatile LONG64 DisplayBltFlipPendingAddress;
+    volatile LONG64 DisplayFlipCompletedGeneration;
+    AGXW_DISPLAY_FLIP_SLOT DisplayFlipSlots[AGXW_DISPLAY_FLIP_SLOT_COUNT];
     volatile LONG DisplayApertureRemovalRequested, DisplayApertureRemovalState, DisplayPathLost,
         DisplayRemovalFailureStatus;
     volatile LONG64 DisplayRemovalFailureSurface;
@@ -561,6 +637,54 @@ VOID AgxwG17RenderNoteSetRootLocked(PAGXW_ADAPTER Adapter, ULONG Detail, LONG St
                                     ULONG64 Value);
 VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter);
 VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter);
+VOID AgxwG17RenderFlushTlbForRootLocked(PAGXW_ADAPTER Adapter, HANDLE Process, uint64_t RootPhysical);
+VOID AgxwG17RenderNotePteChangeLocked(PAGXW_ADAPTER Adapter, HANDLE Process);
+VOID AgxwG17RenderNoteVmUatMutationLocked(PAGXW_ADAPTER Adapter, HANDLE Process);
+BOOLEAN AgxwG17RenderHasLongComputeLocked(PAGXW_ADAPTER Adapter);
+VOID AgxwG17RenderPrepareIdleWaitLocked(PAGXW_ADAPTER Adapter);
+VOID AgxwG17RenderWaitIdleEvent(PAGXW_ADAPTER Adapter, LONGLONG Timeout100ns);
+PVOID AgxwG17RenderPrewarmUmaChunksUnlocked(PAGXW_ADAPTER Adapter, ULONG NeededSlabs);
+VOID AgxwG17RenderCommitPrewarmedUmaChunksLocked(PAGXW_ADAPTER Adapter, PVOID ChunkList);
+VOID AgxwG17RenderFreePrewarmedUmaChunksUnlocked(PVOID ChunkList);
+VOID AgxwG17RenderSetUmaPrewarmAllowLocked(PAGXW_ADAPTER Adapter, BOOLEAN Allow);
+BOOLEAN AgxwG17RenderHasUmaPrewarmRequestLocked(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwG17RenderTakeUmaPrewarmRequestLocked(PAGXW_ADAPTER Adapter, ULONG *NeededSlabsOut);
+VOID AgxwDisplayWaitApertureRemoval(PAGXW_ADAPTER Adapter, LONGLONG Timeout100ns);
+VOID AgxwDisplayRevokeAllocationLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
+VOID AgxwDisplayEndAllocationRevoke(PAGXW_ADAPTER Adapter);
+VOID AgxwDetachAllocationSourceAliasesByHandleLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle, BOOLEAN FlushDirty);
+VOID AgxwShadowUatLeafRefIncLocked(PAGXW_ADAPTER Adapter, HANDLE OwnerProcess, uint64_t Pte);
+VOID AgxwShadowUatLeafRefDecDeferredLocked(PAGXW_ADAPTER Adapter, HANDLE OwnerProcess, uint64_t Pte, PVOID *DeferredHead);
+VOID AgxwShadowUatLeafTransferOwnerLocked(PAGXW_ADAPTER Adapter, HANDLE OldOwner, HANDLE NewOwner,
+                                          const AGXW_PAGE_TABLE_SHADOW *Shadow);
+VOID AgxwShadowReleaseDeferredListLocked(PAGXW_ADAPTER Adapter, PVOID DeferredHead, BOOLEAN AllowCopyBack,
+                                         BOOLEAN RequireZeroLeafRef);
+ULONG AgxwCollectShadowBackingFramesForAperturePfnsLocked(PAGXW_ADAPTER Adapter, const uint64_t *SortedPfns,
+                                                          ULONG PfnCount, uint64_t *OutFrames, ULONG OutCapacity,
+                                                          BOOLEAN *AnyWriteInflightOut, BOOLEAN *OverflowOut);
+ULONG AgxwRetireShadowsForUnmappedApertureLocked(PAGXW_ADAPTER Adapter, const uint64_t *SortedPfns, ULONG PfnCount,
+                                                 uint64_t *RevokeFramesOut, ULONG RevokeFramesCapacity,
+                                                 PVOID *DeferredHead, ULONG *CursorBucket,
+                                                 BOOLEAN *RevokeOverflowOut);
+NTSTATUS AgxwMemoryPagingMergeFillLocked(PAGXW_ADAPTER Adapter, HANDLE Handle, uint64_t Offset, uint64_t Size,
+                                         BOOLEAN ToSource, BOOLEAN *Found);
+VOID AgxwUatInvalidateGlobalMappings(VOID);
+static inline VOID AgxwBumpUatMutationGenerationLocked(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter != NULL) {
+        uint64_t next = Adapter->UatMutationGeneration + 1u;
+        Adapter->UatMutationGeneration = next != 0u ? next : 1u;
+    }
+}
+static inline BOOLEAN AgxwNeedsUatTableClean(const AGXW_ADAPTER *Adapter)
+{
+    (void)Adapter;
+    return FALSE;
+}
+static inline VOID AgxwCleanDcachePoc(const VOID *Ptr, SIZE_T Len)
+{
+    (void)Ptr; (void)Len;
+}
 NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 *Last);
 VOID AgxwG17RenderNoteDroppedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Where, LONG Status,
                                     ULONGLONG Detail, LONG AdapterCount);

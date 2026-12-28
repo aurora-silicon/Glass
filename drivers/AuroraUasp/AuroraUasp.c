@@ -2468,7 +2468,7 @@ DriverEntry(
     HW_INITIALIZATION_DATA init;
     ULONG status;
 
-    UASP_LOG("DriverEntry: AuroraUasp 0.1.6.0\n");
+    UASP_LOG("DriverEntry: AuroraUasp 0.1.6.2\n");
     if (RegistryPath != NULL && RegistryPath->Buffer != NULL &&
         RegistryPath->Length < sizeof(gAuroraServiceKeyPath)) {
         RtlCopyMemory(gAuroraServiceKeyPath, RegistryPath->Buffer,

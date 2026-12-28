@@ -2,8 +2,6 @@
 
 #include "AppleSmcBatteryLink.h"
 
-#include <gpio.h>
-
 #define APPLE_SMC_BATTERY_LINK_TAG 'LbSA'
 
 #ifndef APPLE_SMC_BATTERY_ENABLE_DIAGNOSTICS
@@ -31,14 +29,7 @@ AppleSmcBatteryLinkClose(
     PAPPLE_SMC_BATTERY_LINK Link
     )
 {
-    if (Link->FileObject != NULL) {
-        ObDereferenceObject(Link->FileObject);
-        Link->FileObject = NULL;
-    }
-    if (Link->FileHandle != NULL) {
-        (VOID)ZwClose(Link->FileHandle);
-        Link->FileHandle = NULL;
-    }
+    AppleSmcClientClose(&Link->Client);
     Link->Open = FALSE;
     Link->SessionUp = 0;
 }
@@ -48,11 +39,6 @@ AppleSmcBatteryLinkOpen(
     PAPPLE_SMC_BATTERY_LINK Link
     )
 {
-    PWSTR symbolicLinkList = NULL;
-    PWSTR entry;
-    UNICODE_STRING name;
-    OBJECT_ATTRIBUTES attributes;
-    IO_STATUS_BLOCK iosb;
     NTSTATUS status;
 
     PAGED_CODE();
@@ -61,66 +47,13 @@ AppleSmcBatteryLinkOpen(
         return STATUS_SUCCESS;
 
     /*
-     * There is exactly one SMC ASC block on this SoC, so the interface list
-     * has at most one live entry.  Take the first present one rather than
-     * matching on a name: the devnode's instance path is not ours to predict,
-     * and a second entry would mean a firmware publishing two SMC devices,
-     * which AppleSmcHw.h already forbids.
+     * OBJ_KERNEL_HANDLE + FILE_READ_DATA only: the battery driver never needs
+     * write access, and FILE_SYNCHRONOUS_IO_NONALERT guarantees every call
+     * completes before returning on this PASSIVE_LEVEL polling thread.
      */
-    status = IoGetDeviceInterfaces(&GUID_DEVINTERFACE_APPLE_SMC, NULL, 0,
-                                   &symbolicLinkList);
+    status = AppleSmcClientOpen(&Link->Client, FILE_READ_DATA | SYNCHRONIZE,
+                                TRUE);
     if (!NT_SUCCESS(status)) {
-        Link->LastOpenStatus = status;
-        return status;
-    }
-    if (symbolicLinkList == NULL || symbolicLinkList[0] == UNICODE_NULL) {
-        if (symbolicLinkList != NULL)
-            ExFreePool(symbolicLinkList);
-        /* The transport owner has not started. Normal early in boot, and the
-         * single most common reason Windows shows no battery. */
-        Link->LastOpenStatus = STATUS_DEVICE_DOES_NOT_EXIST;
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-    }
-
-    entry = symbolicLinkList;
-    RtlInitUnicodeString(&name, entry);
-
-    /*
-     * OBJ_KERNEL_HANDLE so the handle is not reachable from any user process
-     * and does not depend on the process this happens to run in.  FILE_READ_
-     * DATA only: the interface has no write function and this driver must not
-     * be able to acquire one by accident.
-     */
-    InitializeObjectAttributes(&attributes, &name,
-                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
-                               NULL, NULL);
-    RtlZeroMemory(&iosb, sizeof(iosb));
-    /*
-     * FILE_SYNCHRONOUS_IO_NONALERT: every call below then completes before
-     * ZwDeviceIoControlFile returns, so no wait object is needed and no
-     * output buffer is ever read while the target still owns it.  This module
-     * is PASSIVE_LEVEL-only on a dedicated thread, so blocking is exactly
-     * what we want.
-     */
-    status = ZwCreateFile(&Link->FileHandle,
-                          FILE_READ_DATA | SYNCHRONIZE,
-                          &attributes, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
-                          FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
-    ExFreePool(symbolicLinkList);
-    if (!NT_SUCCESS(status)) {
-        Link->FileHandle = NULL;
-        Link->LastOpenStatus = status;
-        return status;
-    }
-
-    status = ObReferenceObjectByHandle(Link->FileHandle, FILE_READ_DATA,
-                                       *IoFileObjectType, KernelMode,
-                                       (PVOID *)&Link->FileObject, NULL);
-    if (!NT_SUCCESS(status)) {
-        (VOID)ZwClose(Link->FileHandle);
-        Link->FileHandle = NULL;
-        Link->FileObject = NULL;
         Link->LastOpenStatus = status;
         return status;
     }
@@ -145,7 +78,6 @@ AppleSmcBatteryLinkCall(
     PAPPLE_SMCGPIO_DIAG_OUT Out
     )
 {
-    IO_STATUS_BLOCK iosb;
     NTSTATUS status;
 
     PAGED_CODE();
@@ -153,21 +85,7 @@ AppleSmcBatteryLinkCall(
     if (!Link->Open)
         return STATUS_DEVICE_NOT_READY;
 
-    In->Version = APPLE_SMCGPIO_DIAG_VERSION;
-    RtlZeroMemory(Out, sizeof(*Out));
-    RtlZeroMemory(&iosb, sizeof(iosb));
-
-    status = ZwDeviceIoControlFile(Link->FileHandle, NULL, NULL, NULL, &iosb,
-                                   IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION,
-                                   In, sizeof(*In), Out, sizeof(*Out));
-    /*
-     * The handle is FILE_SYNCHRONOUS_IO_NONALERT, so the I/O manager waits for
-     * us and STATUS_PENDING cannot come back.  If it ever does, the buffer is
-     * still owned by the target and must not be read: fail rather than decode
-     * whatever happens to be in it.
-     */
-    if (status == STATUS_PENDING)
-        status = STATUS_INVALID_DEVICE_STATE;
+    status = AppleSmcClientCallHandle(&Link->Client, In, Out);
 
     if (NT_SUCCESS(status)) {
         Link->SessionUp = Out->SessionUp;

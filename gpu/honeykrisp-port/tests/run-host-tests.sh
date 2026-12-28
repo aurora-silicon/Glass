@@ -19,7 +19,7 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 port=$(dirname "$here")
 project_dir=$(dirname "$(dirname "$port")")
 wddm_core=${AGXW_CONTRACT_CORE:-$project_dir/drivers/AppleAgxWddm/core}
-uat_core=$project_dir/drivers/AppleAgxGpu/cores/agx-uat-core
+uat_core=$wddm_core
 
 if [ -z "${MESA_SOURCE:-}" ]; then
     echo "MESA_SOURCE must name the applied Honeykrisp Mesa worktree" >&2

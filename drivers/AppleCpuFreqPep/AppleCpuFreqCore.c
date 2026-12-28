@@ -3,6 +3,7 @@
 
 #include "AppleCpuFreqCore.h"
 #include "AppleAdtCore.h"
+#include "../../common/smc/AppleSmcDiagProtocol.h"
 
 /* ---- SoC OPP & SMC Sensor Tables ----------------------------------------- */
 
@@ -2869,27 +2870,7 @@ AppleCpuFreqLpmBudgetStep(
 bool
 AppleCpuFreqSmcFloatBitsToDeciC(uint32_t Bits, int32_t *OutDeciC)
 {
-    uint32_t sign = (Bits >> 31) & 1u;
-    int32_t expRaw = (int32_t)((Bits >> 23) & 0xFFu);
-    uint32_t frac = Bits & 0x7FFFFFu;
-    int32_t exp;
-    uint64_t sig;
-    uint64_t deci;
-
-    if (OutDeciC == NULL || sign != 0u || expRaw == 0 || expRaw == 0xFF)
-        return false;
-
-    exp = expRaw - 127;
-    if (exp < 2 || exp > 8) /* < 4.0 C or >= 512.0 C */
-        return false;
-
-    sig = (UINT64_C(1) << 23) | (uint64_t)frac;
-    deci = (((sig * UINT64_C(10)) << (unsigned int)exp) + (UINT64_C(1) << 22)) >> 23;
-    if (deci < 50u || deci > 1500u)
-        return false;
-
-    *OutDeciC = (int32_t)deci;
-    return true;
+    return AppleSmcFloatBitsToDeciC(Bits, OutDeciC);
 }
 
 uint64_t

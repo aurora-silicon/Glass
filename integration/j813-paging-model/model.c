@@ -76,6 +76,8 @@ static struct {
     HANDLE g17_published_process;
     uint32_t g17_published_ctx;
     BOOLEAN g17_published_explicit;
+    HANDLE pte_change_proc[16];
+    unsigned pte_changes;
     /* SetRootPageTable: what hContext resolves to, what the G17 backend was handed */
     uint32_t set_root_vm_id;
     PAGXW_DEVICE set_root_device;
@@ -445,6 +447,93 @@ PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID BaseAddress)
 }
 VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter) { (void)Adapter; }
 VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter) { (void)Adapter; model.g17_flush_notes++; if (model.gpu_off) model.after_off++; }
+VOID AgxwG17RenderFlushTlbForRootLocked(PAGXW_ADAPTER Adapter, HANDLE Process, uint64_t RootPhysical)
+{ (void)Process; (void)RootPhysical; AgxwG17RenderNoteFlushTlb(Adapter); }
+VOID AgxwG17RenderNotePteChangeLocked(PAGXW_ADAPTER Adapter, HANDLE Process)
+{
+    (void)Adapter;
+    if (model.pte_changes < 16u)
+        model.pte_change_proc[model.pte_changes] = Process;
+    model.pte_changes++;
+}
+static unsigned model_pte_changes_of(HANDLE Process)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < model.pte_changes && i < 16u; i++)
+        if (model.pte_change_proc[i] == Process) n++;
+    return n;
+}
+VOID AgxwG17RenderNoteVmUatMutationLocked(PAGXW_ADAPTER Adapter, HANDLE Process) { (void)Adapter; (void)Process; }
+BOOLEAN AgxwG17RenderHasLongComputeLocked(PAGXW_ADAPTER Adapter) { (void)Adapter; return FALSE; }
+VOID AgxwG17RenderPrepareIdleWaitLocked(PAGXW_ADAPTER Adapter) { (void)Adapter; }
+VOID AgxwG17RenderWaitIdleEvent(PAGXW_ADAPTER Adapter, LONGLONG Timeout100ns)
+{
+    LARGE_INTEGER interval;
+    (void)Adapter;
+    interval.QuadPart = Timeout100ns < 0 ? Timeout100ns : -Timeout100ns;
+    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+}
+PVOID AgxwG17RenderPrewarmUmaChunksUnlocked(PAGXW_ADAPTER Adapter, ULONG NeededSlabs)
+{ (void)Adapter; (void)NeededSlabs; return NULL; }
+VOID AgxwG17RenderCommitPrewarmedUmaChunksLocked(PAGXW_ADAPTER Adapter, PVOID ChunkList)
+{ (void)Adapter; (void)ChunkList; }
+VOID AgxwG17RenderFreePrewarmedUmaChunksUnlocked(PVOID ChunkList) { (void)ChunkList; }
+VOID AgxwG17RenderSetUmaPrewarmAllowLocked(PAGXW_ADAPTER Adapter, BOOLEAN Allow) { (void)Adapter; (void)Allow; }
+BOOLEAN AgxwG17RenderHasUmaPrewarmRequestLocked(PAGXW_ADAPTER Adapter) { (void)Adapter; return FALSE; }
+BOOLEAN AgxwG17RenderTakeUmaPrewarmRequestLocked(PAGXW_ADAPTER Adapter, ULONG *NeededSlabsOut)
+{ (void)Adapter; if (NeededSlabsOut != NULL) *NeededSlabsOut = 0u; return FALSE; }
+VOID AgxwDisplayWaitApertureRemoval(PAGXW_ADAPTER Adapter, LONGLONG Timeout100ns)
+{
+    LARGE_INTEGER interval;
+    (void)Adapter;
+    interval.QuadPart = Timeout100ns < 0 ? Timeout100ns : -Timeout100ns;
+    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+}
+VOID AgxwDisplayRevokeAllocationLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle)
+{ (void)Adapter; (void)AllocationHandle; }
+VOID AgxwDisplayEndAllocationRevoke(PAGXW_ADAPTER Adapter) { (void)Adapter; }
+VOID AgxwDetachAllocationSourceAliasesByHandleLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle, BOOLEAN FlushDirty)
+{ (void)Adapter; (void)AllocationHandle; (void)FlushDirty; }
+static NTSTATUS AgxwFindAllocationShadowPhysicalLocked(PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
+                                                       AGXW_ALLOCATION **AllocationOut, SIZE_T *PageIndexOut)
+{ (void)Adapter; (void)PhysicalAddress; if (AllocationOut) *AllocationOut = NULL; if (PageIndexOut) *PageIndexOut = 0u; return STATUS_NOT_FOUND; }
+VOID AgxwShadowUatLeafRefIncLocked(PAGXW_ADAPTER Adapter, HANDLE OwnerProcess, uint64_t Pte)
+{ (void)Adapter; (void)OwnerProcess; (void)Pte; }
+VOID AgxwShadowUatLeafRefDecDeferredLocked(PAGXW_ADAPTER Adapter, HANDLE OwnerProcess, uint64_t Pte, PVOID *DeferredHead)
+{ (void)Adapter; (void)OwnerProcess; (void)Pte; (void)DeferredHead; }
+VOID AgxwShadowUatLeafTransferOwnerLocked(PAGXW_ADAPTER Adapter, HANDLE OldOwner, HANDLE NewOwner,
+                                          const AGXW_PAGE_TABLE_SHADOW *Shadow)
+{ (void)Adapter; (void)OldOwner; (void)NewOwner; (void)Shadow; }
+VOID AgxwShadowReleaseDeferredListLocked(PAGXW_ADAPTER Adapter, PVOID DeferredHead, BOOLEAN AllowCopyBack,
+                                         BOOLEAN RequireZeroLeafRef)
+{ (void)Adapter; (void)DeferredHead; (void)AllowCopyBack; (void)RequireZeroLeafRef; }
+ULONG AgxwCollectShadowBackingFramesForAperturePfnsLocked(PAGXW_ADAPTER Adapter, const uint64_t *SortedPfns,
+                                                          ULONG PfnCount, uint64_t *OutFrames, ULONG OutCapacity,
+                                                          BOOLEAN *AnyWriteInflightOut, BOOLEAN *OverflowOut)
+{
+    (void)Adapter; (void)SortedPfns; (void)PfnCount; (void)OutFrames; (void)OutCapacity;
+    if (AnyWriteInflightOut != NULL) *AnyWriteInflightOut = FALSE;
+    if (OverflowOut != NULL) *OverflowOut = FALSE;
+    return 0u;
+}
+ULONG AgxwRetireShadowsForUnmappedApertureLocked(PAGXW_ADAPTER Adapter, const uint64_t *SortedPfns, ULONG PfnCount,
+                                                 uint64_t *RevokeFramesOut, ULONG RevokeFramesCapacity,
+                                                 PVOID *DeferredHead, ULONG *CursorBucket,
+                                                 BOOLEAN *RevokeOverflowOut)
+{
+    (void)Adapter; (void)SortedPfns; (void)PfnCount; (void)RevokeFramesOut; (void)RevokeFramesCapacity;
+    (void)DeferredHead; (void)CursorBucket;
+    if (RevokeOverflowOut != NULL) *RevokeOverflowOut = FALSE;
+    return 0u;
+}
+NTSTATUS AgxwMemoryPagingMergeFillLocked(PAGXW_ADAPTER Adapter, HANDLE Handle, uint64_t Offset, uint64_t Size,
+                                         BOOLEAN ToSource, BOOLEAN *Found)
+{
+    (void)Adapter; (void)Handle; (void)Offset; (void)Size; (void)ToSource;
+    if (Found != NULL) *Found = FALSE;
+    return STATUS_SUCCESS;
+}
+VOID AgxwUatInvalidateGlobalMappings(VOID) {}
 BOOLEAN AgxwG17RenderProcessPublishedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, uint32_t *Context)
 {
     (void)Adapter;

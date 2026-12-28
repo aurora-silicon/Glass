@@ -26,7 +26,6 @@ devnode="${2:-}"
 case "$kind" in
   runtime) value="AppleDisplayRuntimeTelemetryV1"; decoder="decode-apple-display-runtime-telemetry.py" ;;
   start)   value="AppleDisplayStartTelemetryV1";   decoder="decode-apple-display-start-telemetry.py" ;;
-  agx)     value="AppleAgxStartTelemetryV1";       decoder="decode-apple-agx-start-telemetry.py" ;;
   srccensus) value="AppleDisplaySourceModeCensusV1"; decoder="decode-apple-display-mode-set-census.py" ;;
   tgtcensus) value="AppleDisplayTargetModeCensusV1"; decoder="decode-apple-display-mode-set-census.py" ;;
   *) echo "unknown record kind: $kind" >&2; exit 2 ;;

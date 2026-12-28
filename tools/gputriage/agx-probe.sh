@@ -18,7 +18,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 PROBE="$REPO/build/apple-agx-wddm-tools/agxw-memory-probe.exe"
-CONTRACT="$REPO/drivers/AppleAgxWddm/core/agxw_contract.h"
+CONTRACT="$REPO/drivers/AppleAgxWddm/core/agxw_diagnostics.h"
 
 build=1
 if [ "${1:-}" = "--no-build" ]; then build=0; shift; fi

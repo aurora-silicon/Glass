@@ -317,6 +317,9 @@ static const APPLE_BCM_BT_VARIANT AppleBcmBtVariantTable[] = {
         /* HasCore2Window2 */ 1u,
         /* ClearSubsysCtrlBit19 */ 0u,
         /* CalibrationMode */ (uint8_t)AppleBcmBtCalB1B3,
+        /* BrokenLeCoded */ 1u,
+        /* BrokenMwsTransportConfig */ 1u,
+        /* BrokenLeExtAdvPhy */ 0u,
         /* ManifestPciId */ "14e4:5f69",
     },
     {
@@ -332,6 +335,9 @@ static const APPLE_BCM_BT_VARIANT AppleBcmBtVariantTable[] = {
         /* HasCore2Window2 */ 1u,
         /* ClearSubsysCtrlBit19 */ 1u,
         /* CalibrationMode */ (uint8_t)AppleBcmBtCalC2,
+        /* BrokenLeCoded */ 1u,
+        /* BrokenMwsTransportConfig */ 1u,
+        /* BrokenLeExtAdvPhy */ 1u,
         /* ManifestPciId */ "14e4:5f71",
     },
     {
@@ -347,6 +353,9 @@ static const APPLE_BCM_BT_VARIANT AppleBcmBtVariantTable[] = {
         /* HasCore2Window2 */ 1u,
         /* ClearSubsysCtrlBit19 */ 0u,
         /* CalibrationMode */ (uint8_t)AppleBcmBtCalAlwaysBf,
+        /* BrokenLeCoded */ 1u,
+        /* BrokenMwsTransportConfig */ 1u,
+        /* BrokenLeExtAdvPhy */ 1u,
         /* ManifestPciId */ "14e4:5f72",
     },
 };
@@ -364,6 +373,35 @@ AppleBcmBtGetVariant(uint16_t PciDeviceId)
             return &AppleBcmBtVariantTable[index];
     }
     return NULL;
+}
+
+int
+AppleBcmBtVariantGetBypassDefaults(const APPLE_BCM_BT_VARIANT *Variant,
+                                   uint64_t *DartBaseOut, uint32_t *SidOut,
+                                   uint32_t *PteFormatOut)
+{
+    if (Variant == NULL || DartBaseOut == NULL || SidOut == NULL ||
+        PteFormatOut == NULL)
+        return 0;
+
+    switch (Variant->ChipId) {
+    case 0x4378u:
+        /* T8103 (M1): dart-apcie0 at 0x681008000 (T8020 36-bit PTEs).
+         * Aura maps PCI 01:00.0 (Wi-Fi) to SID 0 and 01:00.1 (BT) to SID 1. */
+        *DartBaseOut = UINT64_C(0x0000000681008000);
+        *SidOut = 1u;
+        *PteFormatOut = 0u; /* APPLE_BCM_DART_BYPASS_PTE_T8020 */
+        return 1;
+    case 0x4387u:
+        /* T6000/T6001 (M1 Pro/Max): dart-apcie0 at 0x581008000 (T6000 42-bit PTEs),
+         * shared SID 1. */
+        *DartBaseOut = UINT64_C(0x0000000581008000);
+        *SidOut = 1u;
+        *PteFormatOut = 1u; /* APPLE_BCM_DART_BYPASS_PTE_T6000 */
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 uint16_t

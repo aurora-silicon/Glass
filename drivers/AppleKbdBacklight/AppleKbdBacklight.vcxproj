@@ -22,7 +22,7 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup><OutDir>$(IntDir)</OutDir><TargetName>AppleKbdBacklight</TargetName></PropertyGroup>
   <ItemDefinitionGroup>
-    <ClCompile><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError><AdditionalIncludeDirectories>..\ApplePmgr;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile>
+    <ClCompile><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError><AdditionalIncludeDirectories>..\..\common\pmgr;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile>
     <Link><AdditionalDependencies>vhfkm.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
     <DriverSign><FileDigestAlgorithm>sha256</FileDigestAlgorithm></DriverSign>
   </ItemDefinitionGroup>
@@ -31,7 +31,7 @@
   <ItemGroup>
     <ClCompile Include="AppleKbdBacklightCore.c" />
     <ClCompile Include="AppleKbdBacklightLampArray.c" />
-    <ClCompile Include="..\ApplePmgr\ApplePmgrCore.c" />
+    <ClCompile Include="..\..\common\pmgr\ApplePmgrCore.c" />
     <ClCompile Include="AppleKbdBacklight.c" />
     <ClInclude Include="AppleKbdBacklightCore.h" />
     <ClInclude Include="AppleKbdBacklightIoctl.h" />

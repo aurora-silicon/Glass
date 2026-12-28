@@ -29,7 +29,7 @@ wdk=${WDK_ROOT:-$asahi_root/build/deps/wdk-arm64-26100.6584/package/c}
 sdk=${SDK_ROOT:-$asahi_root/build/deps/windows-sdk-cpp-26100.6584/package/c}
 certs=$wdk/tools/certificates
 signer=${OSSLSIGNCODE:-$(command -v osslsigncode || true)}
-expected_driver_ver=${NTASI_SMC_BATTERY_DRIVER_VER:-08/01/2026,0.4.0.0}
+expected_driver_ver=${NTASI_SMC_BATTERY_DRIVER_VER:-12/27/2026,0.5.4.5}
 
 [[ $stage == $project_dir/build/apple-smc-battery-stage ]] || {
     print -u2 "refusing an unexpected SMC battery stage directory: $stage"; exit 2

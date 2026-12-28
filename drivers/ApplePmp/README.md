@@ -6,6 +6,7 @@ Universal Apple M-series Power Management Processor (PMP) KMDF 1.33 driver (`1.0
 
 - **ACPI binding:** `ACPI\AURAPMP0` (`\_SB.PMP0`, published by Mu `AuraPmpPublisher` from live ADT with a CRC32-authenticated `'PMPH'` reserved-memory handoff blob).
 - **Device interface:** `GUID_DEVINTERFACE_APPLE_PMP` (`ApplePmpIoctl.h`), consumed asynchronously by `AppleAgxWddm` for AGX handshake (`AGX_HANDSHAKE`) and GPU busy floor hints (`SET_GPU_BUSY`).
+- **Die temperatures:** `IOCTL_APPLE_PMP_QUERY_TEMPS` returns every sensor of the ADT's `temp-sensor` table (per CPU core, GPU and die) from the firmware's records in SRAM, read only. `tools/pmp-temps.cpp` prints them once, or `pmp-temps INTERVAL_MS SECONDS` as CSV. `TempSensors` under `Telemetry` is the number found (0: none yet), `TempSearches` the passes without a result.
 - **Telemetry:** Writes live runtime counters (`ChipId`, `Running`, `Ready`, `Crashed`, `RpcCount`, `FloorAdmitted`, `FloorConfirmCount`, `DispDvfsWord`) under `HKLM\SYSTEM\CurrentControlSet\Services\ApplePmp\Telemetry`.
 
 ## Status & Supported Hardware

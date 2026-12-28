@@ -24,7 +24,7 @@ H = pathlib.Path(__file__).resolve().parent
 D = R / 'drivers/AppleAgxWddm'
 K, C = D / 'km', D / 'core'
 P = R / 'integration/j813-primary-ownership'
-UAT = R / 'drivers/AppleAgxGpu/cores/agx-uat-core'
+UAT = R / 'drivers/AppleAgxWddm/core'
 CC = '/opt/homebrew/opt/llvm/bin/clang'
 sys.path.insert(0, str(P))
 from run import function  # noqa: E402  (the standard workflow's own extractor)

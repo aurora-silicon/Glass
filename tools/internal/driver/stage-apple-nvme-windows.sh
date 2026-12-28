@@ -106,8 +106,9 @@ if [[ $build_mode == internal-boot ]]; then
         print -u2 'internal-boot package is missing its ownership marker'
         exit 3
     }
-    grep -Fxq 'sart3_start_type=0' "$package/BUILD-MODE.txt" || {
-        print -u2 'internal-boot package does not seal SART3 BOOT_START'
+    grep -Eq '^sart[234]_start_type=0$' "$package/BUILD-MODE.txt" ||
+        grep -Fxq 'boot_sart=none' "$package/BUILD-MODE.txt" || {
+        print -u2 'internal-boot package does not declare a valid SART boot_start configuration'
         exit 3
     }
 fi
