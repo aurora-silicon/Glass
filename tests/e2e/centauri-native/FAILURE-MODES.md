@@ -447,3 +447,22 @@ known nearby the interface received about 11 management frames a second.
   names a wrong length, a frame cut short, another kind of frame and a sender that is no
   address are survived; the record has length, kind and sender (ours or not) of the first
   four that are not foreign and of the first four that are, and no address.
+
+## O. More receive buffers (`WifiRxLarge` = 1)
+
+The Linux driver gives the firmware 2047 receive
+buffers, this one 511. The layout with 2047 exists for the second interface (N7); this
+setting uses it for the station alone. Off by default.
+
+- O1. The buffers lie in the firmware's part or over a ring, or the bus has only 16 MiB
+  and the driver uses the larger layout all the same. Show: 2047 buffers in the second
+  16 MiB with the setting; the old 511 without it, and with it if 16 MiB is all there is.
+- O2. The setting wakes something of the second interface. Show: none of its rings, not
+  the question for its start values, no record of it.
+- O3. Buffers are lost or frames change places when many wait at once. Show: 700 frames
+  that arrive while Windows takes none all come through in order with 2047 buffers; with
+  511 the firmware runs out, what it could keep comes through in order, and afterwards
+  every buffer is back.
+- O4. Nobody can tell whether 511 are too few on a real network. Show: the record has the
+  number of buffers, the size of the memory, the most that waited at once, and how often
+  half and all of them did.
