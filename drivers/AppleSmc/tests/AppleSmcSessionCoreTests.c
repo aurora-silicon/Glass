@@ -443,6 +443,46 @@ static void test_boot_and_commands(void)
                   NTASI_SMC_SESSION_ERR_ARGUMENT,
               "write_small refuses size > 4");
     }
+
+    /* -- the power mode record, ids 11/12/13 ------------------------------ */
+    {
+        const uint32_t mode_key = ntasi_smc_key_encode("zETM");
+        uint8_t expected[121];
+        size_t before = fake.outgoing_count;
+
+        memset(expected, 0, sizeof(expected));
+        expected[0] = 0x1d;
+        expected[1] = 1;
+        expected[2] = 7;
+        expected[78] = 0x80;
+        expected[79] = 0x3f;
+        expected[120] = 0xee; /* not ours */
+        memset(&fake.sram[0x4000], 0xee, sizeof(expected));
+        enqueue(&fake, NTASI_SMC_ENDPOINT, ntasi_smc_build_result(0, 11, 0, 0));
+        check(ntasi_smc_session_write_power_mode(&session, 7, true) ==
+                  NTASI_SMC_SESSION_OK,
+              "power mode: Low Power accepted");
+        check(fake.outgoing[before].payload ==
+                  ntasi_smc_msg_set_id(
+                      ntasi_smc_build_write_key(mode_key, 120), 11),
+              "power mode: one write of 120 bytes to zETM");
+        check(memcmp(&fake.sram[0x4000], expected, sizeof(expected)) == 0,
+              "power mode: Low Power is 1.0 at byte 76, nothing else set");
+
+        expected[2] = 8;
+        expected[78] = expected[79] = 0;
+        enqueue(&fake, NTASI_SMC_ENDPOINT, ntasi_smc_build_result(0, 12, 0, 0));
+        check(ntasi_smc_session_write_power_mode(&session, 8, false) ==
+                      NTASI_SMC_SESSION_OK &&
+                  memcmp(&fake.sram[0x4000], expected, sizeof(expected)) == 0,
+              "power mode: Automatic has both floats at zero");
+
+        enqueue(&fake, NTASI_SMC_ENDPOINT,
+                ntasi_smc_build_result(0x84, 13, 0, 0));
+        check(ntasi_smc_session_write_power_mode(&session, 9, true) ==
+                  NTASI_SMC_SESSION_ERR_COMMAND,
+              "power mode: a refusal is reported");
+    }
 }
 
 static void test_fail_closed_paths(void)
@@ -460,7 +500,9 @@ static void test_fail_closed_paths(void)
     check(!session.booted && !session.shmem_valid,
           "rejected shmem leaves session unbooted");
     check(ntasi_smc_session_write_u32(&session, 1, 1) ==
-              NTASI_SMC_SESSION_ERR_NOT_BOOTED,
+                  NTASI_SMC_SESSION_ERR_NOT_BOOTED &&
+              ntasi_smc_session_write_power_mode(&session, 1, true) ==
+                  NTASI_SMC_SESSION_ERR_NOT_BOOTED,
           "write refused without boot");
 
     /* Zero-address buffer request: the IOP must provide SRAM buffers

@@ -101,6 +101,20 @@ typedef struct _APPLE_CPUFREQ_THERMAL_CFG {
     const char (*SkinSmcKeys)[4];
 } APPLE_CPUFREQ_THERMAL_CFG;
 
+/* The CPUs' energy counters: two 64-bit ones at the start of each window, counting up. */
+#define APPLE_CPUFREQ_ENERGY_WINDOWS 12u
+typedef struct _APPLE_CPUFREQ_ENERGY_DESC {
+    uint32_t PjPerTick;
+    uint64_t Pa[APPLE_CPUFREQ_ENERGY_WINDOWS];  /* 0: no more */
+} APPLE_CPUFREQ_ENERGY_DESC;
+
+/* While the ANE works the CPUs that feed it keep at least this clock. */
+typedef struct _APPLE_CPUFREQ_ANE_FLOOR {
+    uint32_t Mhz;                   /* 0: none */
+    uint32_t Domain;
+} APPLE_CPUFREQ_ANE_FLOOR;
+#define APPLE_CPUFREQ_ANE_HOLD_MS 32u   /* and this long after its last work */
+
 typedef struct _APPLE_CPUFREQ_SOC_PROFILE {
     uint32_t ChipId;
     const char *Name;
@@ -114,6 +128,8 @@ typedef struct _APPLE_CPUFREQ_SOC_PROFILE {
     APPLE_CPUFREQ_DOMAIN_DESC Domains[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
     APPLE_CPUFREQ_THERMAL_CFG Thermal;
     const struct _APPLE_MEMORY_FLOOR_DESC *MemoryFloor; /* AppleMemoryFloorCore.h; NULL: unknown here */
+    const APPLE_CPUFREQ_ENERGY_DESC *Energy;            /* NULL: unknown here */
+    APPLE_CPUFREQ_ANE_FLOOR AneFloor;
 } APPLE_CPUFREQ_SOC_PROFILE;
 
 /*
@@ -417,23 +433,11 @@ uint32_t AppleCpuFreqFastDieState(
     uint32_t Domain,
     uint32_t Effort);
 
-/*
- * One step of the Low Power Mode package power limiter. Caps[d] is domain d's
- * current power-budget cap and LpmMaxState[d] its Energy Saver ceiling.
- * Above TargetMw the last (fastest) domain gives up one usable state; an
- * earlier domain steps down only once every later one is at MinState. Below
- * 90% of TargetMw the first domain recovers first, each up to its ceiling.
- * Dominated states in SkipStateMask are stepped over. Returns false when no
- * cap should move.
- */
-bool AppleCpuFreqLpmBudgetStep(
+/* The lowest usable state of Domain with at least Mhz; MaxState when none reaches it. */
+uint32_t AppleCpuFreqStateAtLeast(
     const APPLE_CPUFREQ_SOC_PROFILE *Profile,
-    const uint32_t *Caps,
-    const uint32_t *LpmMaxState,
-    uint32_t PkgMw,
-    uint32_t TargetMw,
-    uint32_t *OutDomain,
-    uint32_t *OutCap);
+    uint32_t Domain,
+    uint32_t Mhz);
 
 /* Pure-integer IEEE-754 binary32 -> deci-Celsius conversion (no kernel FPU). */
 bool AppleCpuFreqSmcFloatBitsToDeciC(uint32_t Bits, int32_t *OutDeciC);

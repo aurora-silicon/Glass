@@ -7,7 +7,7 @@
 #include <string.h>
 
 typedef void VOID, *PVOID, *HANDLE;
-typedef uint8_t UCHAR, *PUCHAR, BOOLEAN, KIRQL;
+typedef uint8_t UCHAR, *PUCHAR, BOOLEAN, *PBOOLEAN, KIRQL;
 typedef int32_t LONG, NTSTATUS;
 typedef uint32_t ULONG, *PULONG;
 typedef int64_t LONG64, LONGLONG;
@@ -51,6 +51,8 @@ typedef void (*CALLBACK_FN)(PVOID, PVOID, PVOID);
 #define RtlInitUnicodeString(u, s) ((u)->Buffer = (PCWSTR)(s))
 #define InitializeObjectAttributes(o, n, a, r, s) ((void)(o), (void)(n))
 #define ExInitializeSetTimerParameters(p) ((p)->NoWakeTolerance = 0)
+#define ReadNoFence(p) (*(p))
+#define InterlockedExchange(p, v) __atomic_exchange_n((p), (v), __ATOMIC_SEQ_CST)
 #define ReadNoFence64(p) (*(p))
 #define WriteNoFence64(p, v) (*(p) = (v))
 
