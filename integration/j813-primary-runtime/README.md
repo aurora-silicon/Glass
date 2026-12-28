@@ -8,19 +8,25 @@ The supported reopen shape is one 2D BGRA/BGRX UNORM or SRGB image, one sample a
 
 `STANDARD-FAILURE-MODEL.md` and new standard-primary lifecycle cases preceded the admission change. The unchanged ce611b1 source failed the valid standard-primary reopen. The corrected workflow passes 121 checks while retaining the GPU-only CPU-map refusal and ordinary non-primary control; it also rejects the previous classifier and four targeted omissions. CPU-visible storage is authoritative KMD metadata, not a D3D staging-texture request. Mesa f98855c already preserves that distinction and requires no source change. Standard-primary KMD copy-in/out, snapshot ownership, OS locking and actual GPU/CPU coherence are separate integration boundaries, not results of this modeled reopen workflow.
 
+## Open reference lifetime
+
+The current replay imports through `tritonOpenResourceNow`, rotates the runtime handle and runs the real destroy and deallocation helpers. The consumer must close the original open once after releasing the texture. The creator must still be able to close its allocation separately. Failure paths must leave the creator intact. A mutation that omits the consumer close must fail. The reserved `AGXW_ALLOC_LINEAR_TIGHT` bit must be rejected before import.
+
+The replay models a single thread and immediate completion. It does not exercise concurrent release, delayed opens, GPU fence waits, write watch or physical scanout. Use the Windows resource test for both release orders.
+
 ## Evidence and reproduction
 
 `FAILURE-MODEL.md` predates the production changes. `run.py` compiles actual Triton allocate/open/destroy functions, actual Mesa borrowed-import/map/free bodies and the real allocation pool/contract. Windows runtime callbacks, COM, Vulkan layout queries, GPUVA adoption and OS effects are modeled. The actual backend implementation is source-bound, not executed by the host replay.
 
-Run with the pinned Mesa checkout and a new output directory:
+Use a Glass checkout with the historical commits for the two predecessor controls. Point the replay at the matching Windows Mesa checkout and a fresh output directory.
 
 ```sh
 python3 integration/j813-primary-runtime/run.py \
-  --mesa /path/to/worktree/j813-g17-windows \
+  --mesa /path/to/mesa \
   --out /absolute/new/e2e-directory
 ```
 
-The selected `build/primary-runtime/e2e-dev-03/result.json` contains 76 successful lifecycle checks, a compiled predecessor failure and four targeted omission failures (linear role, row pitch, map refusal and failed-import release). The initial extractor compile failure and earlier evidence are preserved. Native UMD receipts come from `build-umd.py --out /absolute/new/build-directory`; the Mesa recipe, environment, source/tool hashes, compiler dependencies and generated-input hashes are recorded in its component receipt. The local SDK and host runtime are not hermetic attestations.
+Each run records source hashes, build arguments and results for all variants in `result.json`. The historical `build/primary-runtime/e2e-dev-03/result.json` contains 76 successful lifecycle checks, a compiled predecessor failure and four targeted omission failures (linear role, row pitch, map refusal and failed-import release). The initial extractor compile failure and earlier evidence are preserved. Native UMD receipts come from `build-umd.py --out /absolute/new/build-directory`; the Mesa recipe, environment, source/tool hashes, compiler dependencies and generated-input hashes are recorded in its component receipt. The local SDK and host runtime are not hermetic attestations.
 
 ## Integration and physical qualification
 

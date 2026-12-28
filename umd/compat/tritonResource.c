@@ -2265,7 +2265,7 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
         ID3D11Resource_Release(r->pResource);
         r->pResource = NULL;
     }
-    if (r != NULL && r->OwnsKmResource) {
+    if (r != NULL && (r->OwnsKmResource || r->DeallocateByRuntimeResource)) {
         HANDLE owner = r->hAllocationRTResource.handle != NULL
                            ? r->hAllocationRTResource.handle
                            : r->hRTResource.handle;
@@ -2273,6 +2273,7 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
             pD, owner,
             r->DeallocateByRuntimeResource ? 0u : r->hKMAllocation);
         r->OwnsKmResource = FALSE;
+        r->DeallocateByRuntimeResource = FALSE;
         r->hKMResource = 0;
         r->hKMAllocation = 0;
         r->hAllocationRTResource.handle = NULL;
@@ -2303,7 +2304,8 @@ tritonOpenResourceNow(D3D10DDI_HDEVICE hDevice,
 
     if (pD == NULL || r == NULL || pArgs == NULL || pD->pDev1 == NULL ||
         pArgs->NumAllocations != 1u || pArgs->pOpenAllocationInfo2 == NULL ||
-        pArgs->hKMResource.handle == 0u) {
+        pArgs->hKMResource.handle == 0u || hRTResource.handle == NULL ||
+        pD->KTCallbacks.pfnDeallocateCb == NULL) {
         tritonSetError(pD, E_INVALIDARG);
         return;
     }
@@ -2329,7 +2331,7 @@ tritonOpenResourceNow(D3D10DDI_HDEVICE hDevice,
         (private_data->flags & (AGXW_ALLOC_PRIMARY |
                                AGXW_ALLOC_DIRECT_SCANOUT)) != 0u;
     if (linear_primary &&
-        (hRTResource.handle == NULL || !tritonBridgeRuntimeDeviceRequested() ||
+        (!tritonBridgeRuntimeDeviceRequested() ||
          !tritonLinearPrimaryOpenShape(private_data, width, height, format,
                                        &primary_row, &primary_used))) {
         tritonFdLog("open-linear-primary refused: flags=0x%x align=%u size=%llu "
@@ -2475,6 +2477,11 @@ tritonOpenResourceNow(D3D10DDI_HDEVICE hDevice,
     r->IsPresentable = (r->BindFlags & D3D10_DDI_BIND_PRESENT) != 0u;
     r->IsShared = TRUE;
     r->OwnsKmResource = FALSE;
+    /* OpenResource borrows the allocation but acquires a runtime reference
+     * on this device. Close that reference by resource after releasing the
+     * imported texture. The handle must follow DXGI identity rotations. */
+    r->hAllocationRTResource = hRTResource;
+    r->DeallocateByRuntimeResource = TRUE;
     r->hKMResource = pArgs->hKMResource.handle;
     r->hKMAllocation = open_info->hAllocation;
     tritonResourceHoldDevice(pD, r);

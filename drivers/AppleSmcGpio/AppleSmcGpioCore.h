@@ -220,10 +220,11 @@ int ntasi_smcgpio_plan_mask_write_allowed(uint64_t set_mask,
  *    (macsmc-power.c:585).
  *
  *  - CHLS (older firmware): a two-byte u16 whose low byte is the end-threshold
- *    percent and whose 0x100 bit is CHLS_FORCE_DISCHARGE.  macsmc-power.c
- *    writes kval = 0x100 | clamp(percent, [10,99]) for a limit, or 0 for no
- *    limit (macsmc-power.c:617-624), and reads back (vu16 & 0xff), treating
- *    < 10 or >= 100 as 100 / no-limit (macsmc-power.c:577-581).
+ *    percent and whose 0x100 bit is CHLS_FORCE_DISCHARGE: drain the battery
+ *    down to the limit even on the charger.  macsmc-power.c writes
+ *    (current & 0x100) | clamp(percent, [10,99]) for a limit, or 0 for no
+ *    limit, and reads back (vu16 & 0xff), treating < 10 or >= 100 as 100 /
+ *    no-limit.  A limit alone only stops the charging.
  *
  * The app-facing contract is a single percent in [0,100] (0 or 100 == no
  * limit / charge to full).  This core maps that percent onto whichever
@@ -234,6 +235,28 @@ int ntasi_smcgpio_plan_mask_write_allowed(uint64_t set_mask,
  * whose width is not the one its mechanism has always had is refused
  * (ERR_WIDTH), the same fail-closed doctrine the fan path states -- a key whose
  * size changed is a key whose meaning we no longer know.
+ *
+ * The SMC can lose the limit over a restart, so every system sets its
+ * own again.  The driver keeps the last limit set through it in
+ * Parameters\ChargeLimitPercent and puts it back once per session start.
+ *
+ * Ways this goes wrong:
+ *   CL-1  a new limit switches the forced discharge on, and the battery is
+ *         drained on the charger: the bit is only ever carried over, and
+ *         "no limit" clears it;
+ *   CL-2  the current CHLS value cannot be read: nothing is written, because
+ *         the bit to carry over is unknown;
+ *   CL-3  nobody ever set a limit in Windows, or the last choice was "no
+ *         limit": a start must not write anything;
+ *   CL-4  the firmware still has a limit at the start (set by another system,
+ *         or kept over a warm restart): it stays as it is;
+ *   CL-5  the stored value is damaged (0, above 99, below the minimum): it is
+ *         ignored, never clamped into a limit nobody chose;
+ *   CL-6  the SMC does not answer at the start: a few more tries with later
+ *         calls, then none until the next start;
+ *   CL-7  the user sets a limit before the old one is back: the new one wins;
+ *   CL-8  the limit is in force but could not be stored: the call succeeds,
+ *         and the status is left in the driver key.
  */
 
 /* macsmc-power.c:60-64. */
@@ -270,7 +293,7 @@ struct ntasi_smc_charge_plan {
      * same byte order AppleSmcHwWriteSmall serialises.
      */
     uint8_t chwa_value;  /* CHWA: 0 or 1 */
-    uint16_t chls_value; /* CHLS: 0, or 0x100 | percent */
+    uint16_t chls_value; /* CHLS: 0, or percent with the old 0x100 bit */
     uint8_t write_size;  /* 1 for CHWA, 2 for CHLS */
     /* The effective end threshold the SMC will enforce, echoed to the app. */
     uint32_t applied_percent;
@@ -282,12 +305,20 @@ struct ntasi_smc_charge_plan {
  * sizes come from the driver's live GET_KEY_INFO probe.  Fails closed:
  * ERR_UNSUPPORTED if neither key exists, ERR_WIDTH if the present key's width
  * is not the one its mechanism requires, ERR_ARGUMENT for out == NULL or a
- * percent > 100.
+ * percent > 100.  chls_now is the value CHLS holds now (CL-1); it does not
+ * matter for CHWA.
  */
 int ntasi_smc_plan_charge_limit(uint32_t percent,
                                 bool chwa_present, uint8_t chwa_size,
                                 bool chls_present, uint8_t chls_size,
+                                uint16_t chls_now,
                                 struct ntasi_smc_charge_plan *out);
+
+/* The end threshold a key's value stands for: 10..99, or 100 for no limit. */
+uint32_t ntasi_smc_charge_limit_read(uint32_t method, uint16_t value);
+
+/* CL-3..CL-5: whether a session start puts the stored limit back. */
+bool ntasi_smc_charge_limit_owed(uint32_t stored, uint32_t in_force);
 
 /* -- autonomous kernel thermal fan curve (pure integer, host-testable) ---- *
  *

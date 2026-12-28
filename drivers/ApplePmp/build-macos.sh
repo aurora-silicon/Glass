@@ -10,6 +10,7 @@ aurora_kmdf_build_driver ApplePmp "$driver/ApplePmp.inx" \
     "$driver/ApplePmpDart.c" \
     "$driver/ApplePmpProtocol.c" \
     "$driver/ApplePmpReport.c" \
+    "$driver/ApplePmpTemps.c" \
     "$driver/ApplePmp.c" \
     "$driver/../AppleRtkit/AppleAscCore.c" \
     "$driver/../AppleRtkit/AppleRtkitCore.c" \

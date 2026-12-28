@@ -200,7 +200,7 @@ typedef struct _TELEMETRY_SNAPSHOT {
     UINT8 Fan1Mode;  /* F1Md */
 
     BOOL  ChargeLimOk;
-    UINT8 ChargeLim80; /* CHWA: 1=80%, 0=100% */
+    UINT32 ChargeLimPercent; /* 100 = no limit */
 
     BOOL  CpuOk;
     APPLE_CPUFREQ_PEP_STATUS Cpu;
@@ -422,6 +422,23 @@ SmcSetFanTarget(UINT32 FanIndex, float Rpm)
     return DeviceIoControl(
         gSmcHandle, IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION_RAW,
         &inBuf, sizeof(inBuf), &outBuf, sizeof(outBuf), &ret, NULL);
+}
+
+/* The limit in force, 100 for none.  The firmware has one of two keys: CHWA
+ * (a flag, 80 % or none) or CHLS (the percent in its low byte). */
+static BOOL
+SmcReadChargeLimit(UINT32 *OutPercent)
+{
+    UCHAR raw[2] = { 0u, 0u };
+
+    if (SmcReadKeyRaw("CHWA", 1u, raw, NULL)) {
+        *OutPercent = raw[0] != 0u ? 80u : 100u;
+        return TRUE;
+    }
+    if (!SmcReadKeyRaw("CHLS", 2u, raw, NULL))
+        return FALSE;
+    *OutPercent = (raw[0] >= 10u && raw[0] < 100u) ? raw[0] : 100u;
+    return TRUE;
 }
 
 static BOOL
@@ -733,7 +750,7 @@ PollTelemetry(void)
     SYSTEM_POWER_STATUS sps;
     DWORD ret = 0;
     UINT32 kVal = 0, kMax = 255u;
-    UINT8 fnum = 0, fmode = 0, f1mode = 0, chwa = 0;
+    UINT8 fnum = 0, fmode = 0, f1mode = 0;
 
     gSnap.KblOk = KblGet(&kVal, &kMax);
     if (gSnap.KblOk) {
@@ -782,10 +799,7 @@ PollTelemetry(void)
                     gSnap.Fan1Mode = f1mode;
             }
         }
-        if (SmcReadU8("CHWA", &chwa)) {
-            gSnap.ChargeLimOk = TRUE;
-            gSnap.ChargeLim80 = (chwa != 0u) ? 1u : 0u;
-        }
+        gSnap.ChargeLimOk = SmcReadChargeLimit(&gSnap.ChargeLimPercent);
     }
 
     if (gCpuHandle == INVALID_HANDLE_VALUE) {
@@ -1025,11 +1039,12 @@ PaintWindow(HWND hwnd, HDC hdc)
             DrawTextW(hdc, buf, -1, &r1, DT_LEFT | DT_SINGLELINE);
 
             if (gSnap.ChargeLimOk) {
-                swprintf(buf, 160, L"Battery Charge Limit: %ls",
-                         gSnap.ChargeLim80 ? L"80% (Longevity)" : L"100% (Full Charge)");
-                SetTextColor(hdc, gSnap.ChargeLim80 ? CLR_OK : CLR_TEXT);
+                swprintf(buf, 160, L"Battery Charge Limit: %u%% (%ls)",
+                         gSnap.ChargeLimPercent,
+                         gSnap.ChargeLimPercent < 100u ? L"Longevity" : L"Full Charge");
+                SetTextColor(hdc, gSnap.ChargeLimPercent < 100u ? CLR_OK : CLR_TEXT);
             } else {
-                wcscpy(buf, L"Battery Charge Limit (CHWA): Active");
+                wcscpy(buf, L"Battery Charge Limit: not available");
                 SetTextColor(hdc, CLR_MUTED);
             }
             DrawTextW(hdc, buf, -1, &r2, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
