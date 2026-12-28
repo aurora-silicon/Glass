@@ -123,7 +123,16 @@ int asi_dcp_v27_completion_parse(unsigned int tag, const void *data, size_t size
 /* Pack a unified session's asi_dcp_h17g_swap (BGRA8 or L10R, P3_D65 or
  * native colorspace, full brightness ceiling/activation/unity block) into the
  * 0xff4-byte firmware 27.0/27.2 or 0x1144-byte firmware 27.3 wire record. */
+struct asi_dcp_h17g_plane;
+struct asi_dcp_h17g_surface;
 struct asi_dcp_h17g_swap;
+/* Bytes a surface occupies from its iova on, or 0 when its description is not
+ * one DCP can be given. The iova and mapped_size are not looked at. */
+uint64_t asi_dcp_v27_h17g_surface_extent(const struct asi_dcp_h17g_surface *s);
+/* Whether DCP can be given this layer: surface description, address range,
+ * source rectangle and scale. The packers refuse the same planes, but only
+ * after the caller has already started the swap. */
+bool asi_dcp_v27_h17g_plane_valid(const struct asi_dcp_h17g_plane *plane);
 int asi_dcp_v27_swap_pack_h17g(void *out, size_t size,
                                const struct asi_dcp_h17g_swap *swap);
 int asi_dcp_v27_3_swap_pack_h17g(void *out, size_t size,
