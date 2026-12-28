@@ -4569,6 +4569,10 @@ typedef struct _AGXW_ADAPTER {
      * (DeviceLock, appended at tail; all earlier crash-forensics offsets frozen). */
     ULONG NonPrimaryCpuVisibleWbShadowCount;
     ULONG NonPrimaryCpuVisibleWcShadowCount;
+    /* High-resolution QPC-derived 100 ns timestamp when the current head
+     * paging completion first entered the quiet window, bounding deferral
+     * under sustained cross-process paging (appended strictly at tail). */
+    volatile LONG64 PagingHeadSinceTick;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* AgxwLoadTunables runs with a provisional G14 identity. Resolve auto

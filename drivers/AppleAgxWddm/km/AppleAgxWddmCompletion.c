@@ -25,6 +25,33 @@
 /* 250us: off the caller's stack without gating 120Hz/uncapped frames. */
 #define AGXW_SCHEDULER_COMPLETION_DELAY_100NS (AGXW_100NS_PER_MS / 4ll)
 #define AGXW_PAGING_QUIET_WINDOW_100NS (AGXW_100NS_PER_MS / 4ll)
+/* 4ms: hard upper bound on quiet-window deferral for a queued head paging
+ * fence so sustained cross-process paging storms cannot starve completion. */
+#define AGXW_PAGING_QUIET_MAX_DEFER_100NS (4ll * AGXW_100NS_PER_MS)
+
+/* High-resolution monotonic 100 ns clock derived from KeQueryPerformanceCounter
+ * (41.67 ns resolution on Apple Silicon 24 MHz CNTVCT_EL0).  Coarse
+ * KeQueryInterruptTime() advances only on 1 ms / 15.625 ms OS clock ticks,
+ * which allowed a clock tick right after BuildPagingBuffer to satisfy the
+ * 250 us quiet window immediately on a concurrent render IRQ (racing dxgmms2
+ * monitored-fence attachment and stranding paging waits with zero TDR) while
+ * stalling up to 15.6 ms between ticks. */
+static LONG64 AgxwCompletionQueryNow100ns(VOID)
+{
+    LARGE_INTEGER freq = {0};
+    LARGE_INTEGER qpc = KeQueryPerformanceCounter(&freq);
+    LONG64 now_100ns;
+
+    if (freq.QuadPart > 0 && qpc.QuadPart > 0) {
+        LONGLONG sec = qpc.QuadPart / freq.QuadPart;
+        LONGLONG rem = qpc.QuadPart % freq.QuadPart;
+
+        now_100ns = sec * 10000000ll + (rem * 10000000ll) / freq.QuadPart;
+    } else {
+        now_100ns = (LONG64)KeQueryInterruptTime();
+    }
+    return (now_100ns > 0) ? now_100ns : 1ll;
+}
 /* 100us: high-resolution retry when DxgkCbQueueDpc returns FALSE in the
  * callback-tail window. */
 #define AGXW_SCHEDULER_DPC_RETRY_DELAY_100NS (1000ll)
@@ -2339,11 +2366,20 @@ VOID AgxwCompletionNotePagingActivity(PAGXW_ADAPTER Adapter)
     if (Adapter == NULL || Adapter->Stopping || Adapter->PnpRetainedStop ||
         !Adapter->Started)
         return;
-    (void)InterlockedExchange64(
-        &Adapter->PagingLastActivityTick, (LONG64)KeQueryInterruptTime());
-    if (InterlockedCompareExchange(
-            &Adapter->SchedulerCompletionTimerArmed, 0, 0) == 0)
-        return;
+    {
+        LONG64 now_100ns = AgxwCompletionQueryNow100ns();
+        LONG64 head_since;
+
+        (void)InterlockedExchange64(&Adapter->PagingLastActivityTick, now_100ns);
+        if (InterlockedCompareExchange(
+                &Adapter->SchedulerCompletionTimerArmed, 0, 0) == 0)
+            return;
+        head_since =
+            InterlockedCompareExchange64(&Adapter->PagingHeadSinceTick, 0, 0);
+        if (head_since > 0 && now_100ns >= head_since &&
+            (now_100ns - head_since) >= AGXW_PAGING_QUIET_MAX_DEFER_100NS)
+            return;
+    }
     ex_timer = Adapter->SchedulerCompletionExTimer;
     if (ex_timer != NULL) {
         EXT_SET_PARAMETERS timer_params;
@@ -4263,8 +4299,13 @@ BOOLEAN AgxwCompletionEnqueuePagingFence(
     if (Adapter == NULL || Adapter->Stopping || Adapter->PnpRetainedStop ||
         !Adapter->Started)
         return FALSE;
-    (void)InterlockedExchange64(
-        &Adapter->PagingLastActivityTick, (LONG64)KeQueryInterruptTime());
+    {
+        LONG64 now_100ns = AgxwCompletionQueryNow100ns();
+
+        (void)InterlockedExchange64(&Adapter->PagingLastActivityTick, now_100ns);
+        (void)InterlockedCompareExchange64(
+            &Adapter->PagingHeadSinceTick, now_100ns, 0);
+    }
     packed = AgxwLegacyNotificationPack(
         SubmissionFenceId, Fault, TRUE);
     if (!AgxwLegacyNotificationEnqueue(
@@ -4447,10 +4488,15 @@ static BOOLEAN AgxwCompletionRetryLegacyNotificationInternal(
          * paging drainage). */
         if (agxw_scheduler_notification_is_paging(packed) &&
             InterlockedCompareExchange(&Adapter->MailboxQuiescing, 0, 0) == 0) {
+            LONG64 now_tick = AgxwCompletionQueryNow100ns();
             LONG64 last_tick =
                 InterlockedCompareExchange64(&Adapter->PagingLastActivityTick, 0, 0);
-            LONG64 now_tick = (LONG64)KeQueryInterruptTime();
-            if (last_tick > 0 && now_tick >= last_tick &&
+            LONG64 head_since = InterlockedCompareExchange64(
+                &Adapter->PagingHeadSinceTick, now_tick, 0);
+            BOOLEAN max_defer_reached =
+                (head_since > 0 && now_tick >= head_since &&
+                 (now_tick - head_since) >= AGXW_PAGING_QUIET_MAX_DEFER_100NS);
+            if (!max_defer_reached && last_tick > 0 && now_tick >= last_tick &&
                 (now_tick - last_tick) < AGXW_PAGING_QUIET_WINDOW_100NS) {
                 LONGLONG rem =
                     AGXW_PAGING_QUIET_WINDOW_100NS - (now_tick - last_tick);
@@ -4482,6 +4528,7 @@ static BOOLEAN AgxwCompletionRetryLegacyNotificationInternal(
          * packet's DMA_COMPLETED (or fault terminal) was accepted by
          * dxgkrnl -- or subsumed by a newer LastCompletedFence. */
         if (agxw_scheduler_notification_is_paging(packed)) {
+            (void)InterlockedExchange64(&Adapter->PagingHeadSinceTick, 0);
             (void)InterlockedIncrement(
                 &Adapter->VaDiagPagingCompletedCount);
             (void)InterlockedExchange(&Adapter->VaDiagDirty, 1);
