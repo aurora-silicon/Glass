@@ -119,8 +119,8 @@ def generate(o, disp, hdr):
 def build(o, out_name, cc, inc_dir, sources, defines=()):
     cmd = [str(cc), '-std=c17', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-parameter',
            '-fsanitize=address,undefined', '-g', *defines, '-I' + str(inc_dir),
-           '-I' + str(R / 'drivers/AppleAgxWddm/core'), '-I' + str(R / 'drivers/AppleDisplay'),
-           '-I' + str(R / 'drivers/AppleAgxGpu/cores/agx-uat-core'),
+           '-I' + str(R / 'drivers/AppleAgxWddm/core'), '-I' + str(R / 'common/display'),
+           '-I' + str(R / 'drivers/AppleAgxWddm/core'),
            '-o', str(o / out_name), *map(str, sources)]
     p = subprocess.run(cmd, capture_output=True, text=True)
     (o / (out_name + '.build.log')).write_text(p.stdout + p.stderr)
@@ -136,7 +136,7 @@ def main():
     o = args.out.resolve()
     o.mkdir(parents=True, exist_ok=False)
     (o / 'cases').mkdir()
-    c, k, d = R / 'drivers/AppleAgxWddm/core', R / 'drivers/AppleAgxWddm/km', R / 'drivers/AppleDisplay'
+    c, k, d = R / 'drivers/AppleAgxWddm/core', R / 'drivers/AppleAgxWddm/km', R / 'common/display'
     inputs = [H / 'cadence-e2e.c', H / 'cadence-run.py', H / 'FULL-NO-PRODUCER-FAILURES.md',
               k / 'AppleAgxWddmDisplay.c', k / 'AppleAgxWddm.h', c / 'agxw_unified_cadence.c', c / 'agxw_unified_admission.h',
               c / 'agxw_profile.h', c / 'agxw_startmode.h', c / 'agxw_contract.h', d / 'AppleDisplayGpuInterface.h',

@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-HEADER = REPO / "drivers/AppleDisplay/AppleDisplayModeSetCensus.h"
+HEADER = REPO / "common/display/AppleDisplayModeSetCensus.h"
 HEADER_TEXT = HEADER.read_text()
 
 KINDS = {

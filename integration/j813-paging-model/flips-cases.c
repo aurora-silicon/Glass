@@ -258,13 +258,26 @@ static void complete_slot(unsigned k)
  * drain): the completed generation, the cookie for an enabled plane, the
  * slot released, then the MPO state published (AgxwDisplayPublishLatchedMpoState,
  * the real one: an MPO3 PresentId is notified at once or pended). */
+static void publish_latched_mpo(PAGXW_ADAPTER adapter, const AGXW_DISPLAY_MPO_STATE *state,
+                                ULONG64 gen, ULONG flags)
+{
+#if defined(HARNESS_MPO_LATCH_ARGS) && HARNESS_MPO_LATCH_ARGS == 4
+    (VOID)AgxwDisplayPublishLatchedMpoState(adapter, state, gen, flags);
+#else
+    (void)gen; (void)flags;
+    AgxwDisplayPublishLatchedMpoState(adapter, state);
+#endif
+}
+
 static void complete_slot_mpo(unsigned k)
 {
     PAGXW_DISPLAY_FLIP_SLOT slot = &A->DisplayFlipSlots[k];
     AGXW_DISPLAY_MPO_STATE state = A->DisplayMpoFlipStates[k];
     HANDLE allocation = slot->View.Allocation;
+    ULONG64 gen = slot->Generation;
+    ULONG flags = A->DisplayFlipSlotSetAddressFlags[k];
 
-    A->DisplayFlipCompletedGeneration = (LONG64)slot->Generation;
+    A->DisplayFlipCompletedGeneration = (LONG64)gen;
     if (state.Kind == AGXW_DISPLAY_MPO_NONE || state.Enabled) {
         A->DisplayFlipDisplayedAddress = slot->PrimaryAddress.QuadPart;
         A->DisplayFlipDisplayedAddressValid = 1;
@@ -272,7 +285,7 @@ static void complete_slot_mpo(unsigned k)
     AgxwDisplayReleaseFlipSlot(slot);
     if (allocation != NULL) AgxwDereferenceDisplayAllocation(A, allocation);
     M.irql = PASSIVE_LEVEL;
-    AgxwDisplayPublishLatchedMpoState(A, &state);
+    publish_latched_mpo(A, &state, gen, flags);
 }
 static unsigned mpo2_sequence(uint64_t *out, unsigned max)
 {
@@ -1086,7 +1099,7 @@ static void case_off_mpo3_latch(void)
     fake_owed(0, AGXW_FLIP_DROP_ENTRY_MPO3, 0, 0x70u);  /* older than the flip below */
     A->DisplayFlipCompletedGeneration = 1;
     M.irql = PASSIVE_LEVEL;
-    AgxwDisplayPublishLatchedMpoState(A, &st);
+    publish_latched_mpo(A, &st, 1u, 0u);
     FCHECK(reports(REPORT_MPO2, 0x71) == 1u && reports(REPORT_MPO2, 0x70) == 0u &&
            A->DisplayMpo3CompletionPending == 0 && A->DisplayMpo3PendingGeneration == 0,
            "an MPO3 completion is notified at once, as at a254ea6f; it does not wait behind an entry of the drop "
@@ -1396,6 +1409,11 @@ int main(void)
     case_r4_pending_bypasses_owed_drop();
 #else
     frule = "FLIPS-OFF";
+#if !HARNESS_SWITCH_HEADER && HARNESS_FLIP_DROP_HELPERS == 0
+    /* Preserve active ordinary-flip + MPO3 queuing coverage when the removed
+     * AGXW_FLIP_DROPS_ENABLED=1 variant is not built. */
+    case_ordinary();
+#endif
     case_off_null_allocation();
     case_off_display_stopped();
     case_off_publication_closed();

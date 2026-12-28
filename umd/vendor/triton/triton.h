@@ -318,10 +318,8 @@ typedef struct TRITON_RESOURCE {
     /* TRUE when the resource is shared (creator) or opened (consumer). */
     BOOL                   IsShared;
 
-    /* The creator owns the runtime resource passed to pfnAllocateCb and must
-     * pair it with pfnDeallocateCb. An opened consumer still records its local
-     * hAllocation for pfnPresentCb, but dxgkrnl owns that open and the UMD must
-     * not deallocate it. */
+    /* Only the creator owns the allocation. An opened consumer must still
+     * close its own runtime resource via DeallocateByRuntimeResource. */
     BOOL                   OwnsKmResource;
     /* TRUE when this resource holds a reference on pDev1 so the DXVK device
      * (and its DxvkMemoryAllocator) cannot be destroyed while this resource's
@@ -358,9 +356,9 @@ typedef struct TRITON_RESOURCE {
     BOOL                   IsLinearScanout;
     SIZE_T                 ScanoutRowPitch;
 
-    /* TRUE when hAllocationRTResource is the authoritative lifetime owner.
-     * Honeykrisp's imported texture is a borrowed view, so release that view
-     * first and then deallocate the outer runtime resource exactly once. */
+    /* Release the borrowed texture first, then pass hAllocationRTResource
+     * to pfnDeallocateCb exactly once. For an OpenResource consumer this
+     * closes only its view, never the creator's allocation handle. */
     BOOL                   DeallocateByRuntimeResource;
     /* First-draw log only: CreateResource had pPrimaryDesc. A property of the
      * runtime's handle, so RotateResourceIdentities does not move it. */

@@ -430,11 +430,25 @@ typedef struct _APPLE_BCM_BT_VARIANT {
     uint8_t HasCore2Window2;      /* 1 when offset 0x78 is programmed */
     uint8_t ClearSubsysCtrlBit19; /* 1 for BCM4387 subsystem-control erratum */
     uint8_t CalibrationMode;      /* APPLE_BCM_BT_CALIBRATION_MODE */
+    uint8_t BrokenLeCoded;        /* 1 to strip false LE Coded PHY claim */
+    uint8_t BrokenMwsTransportConfig; /* 1 to strip broken MWS claim */
+    uint8_t BrokenLeExtAdvPhy;    /* 1 to mask reserved ext-adv PHY bits */
     const char *ManifestPciId;    /* expected pci.bluetooth manifest string */
 } APPLE_BCM_BT_VARIANT;
 
 /* Returns NULL for any device id this driver has no verified constants for. */
 const APPLE_BCM_BT_VARIANT *AppleBcmBtGetVariant(uint16_t PciDeviceId);
+
+/*
+ * Returns default DartBypass DART target parameters for variants that run with
+ * DartBypass=1 on T8103 (BCM4378, SID 1 on T8020 dart-apcie0 so BT fn1 never
+ * collides with Wi-Fi fn0 on SID 0) and T6000 (BCM4387, SID 1 with 42-bit
+ * T6000 PTEs). Returns 0 for BCM4388 (uses AppleDart.sys) or NULL.
+ */
+int AppleBcmBtVariantGetBypassDefaults(const APPLE_BCM_BT_VARIANT *Variant,
+                                       uint64_t *DartBaseOut,
+                                       uint32_t *SidOut,
+                                       uint32_t *PteFormatOut);
 
 /* Per-variant BAR0/BAR2 coverage check using Variant->OtpOffset and
  * Variant->Bar2Offset. Returns 1 when both apertures are large enough. */

@@ -160,9 +160,9 @@ static void test_version_two_only_appended(void)
     assert(wcscmp(APPLE_SMC_BATTERY_TELEMETRY_VALUE,
                   L"AppleSmcBatteryStartTelemetryV1") == 0);
 
-    /* DriverVer 0.5.4.0, packed. Version 1 records carry no such field, so a
+    /* DriverVer 0.5.4.5, packed. Version 1 records carry no such field, so a
      * zero here (or an absent one) means "older than 0.4.0.0". */
-    assert(APPLE_SMC_BATTERY_TELEMETRY_DRIVER_VERSION == 0x00050400u);
+    assert(APPLE_SMC_BATTERY_TELEMETRY_DRIVER_VERSION == 0x00050405u);
     assert(((APPLE_SMC_BATTERY_TELEMETRY_DRIVER_VERSION >> 24) & 0xFFu) == 0u);
     assert(((APPLE_SMC_BATTERY_TELEMETRY_DRIVER_VERSION >> 16) & 0xFFu) == 5u);
     assert(((APPLE_SMC_BATTERY_TELEMETRY_DRIVER_VERSION >> 8) & 0xFFu) == 4u);

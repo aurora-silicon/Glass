@@ -6,7 +6,7 @@
  * Apple AFK/EPIC coprocessor framing codec, host-testable seam.
  *
  * Ported from the MIT-licensed m1n1 driver (repos/m1n1/src/afk.c, afk.h) and
- * pinned against drivers/AppleDcp/README.md (SS2.2-2.4, SS5.1, SS5.4). AFK
+ * pinned against common/dcp/README.md (SS2.2-2.4, SS5.1, SS5.4). AFK
  * ("Apple Framework Kit"?) is the framed ringbuffer transport DCP display and
  * other coprocessors speak on top of the RTKit mailbox (application
  * endpoints 0x20..0x2f; see src/apple-rtkit-core for the generic mailbox

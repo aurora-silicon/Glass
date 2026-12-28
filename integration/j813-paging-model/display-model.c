@@ -67,3 +67,32 @@ VOID AgxwDereferenceDisplayPhysicalPagesLocked(PAGXW_ADAPTER Adapter, PAGXW_DISP
 }
 VOID AgxwDereferenceDisplayAllocation(PAGXW_ADAPTER Adapter, HANDLE Allocation)
 { (void)Adapter; (void)Allocation; dm.alloc_derefs++; }
+static BOOLEAN AgxwDisplayPendingSurfaceInFlight(PAGXW_ADAPTER Adapter,
+                                                 const AGXW_DISPLAY_SCANOUT_SURFACE *Surface)
+{
+    return Adapter != NULL && Surface != NULL &&
+           InterlockedCompareExchange(&Adapter->DisplayPendingPresent.InUse, 0, 0) != 0 &&
+           Adapter->DisplayPendingPresent.Surface == Surface;
+}
+static LONG AgxwDisplayPendingCount(PAGXW_ADAPTER Adapter)
+{
+    return Adapter != NULL &&
+           InterlockedCompareExchange(&Adapter->DisplayPendingPresent.InUse, 0, 0) != 0 ? 1 : 0;
+}
+static BOOLEAN AgxwDisplayPendingPush(PAGXW_ADAPTER Adapter, uint32_t SwapId,
+                                      PAGXW_DISPLAY_SCANOUT_SURFACE Surface, PHYSICAL_ADDRESS PrimaryAddress,
+                                      ULONG64 Generation, ULONG SetAddressFlags, uint64_t ScanoutBasePa,
+                                      const void *MpoState)
+{
+    (void)Adapter; (void)SwapId; (void)Surface; (void)PrimaryAddress;
+    (void)Generation; (void)SetAddressFlags; (void)ScanoutBasePa; (void)MpoState;
+    return FALSE;
+}
+static VOID AgxwDisplayReleaseFlipSlot(PAGXW_DISPLAY_FLIP_SLOT Slot)
+{
+    if (Slot == NULL) return;
+    Slot->View.Allocation = NULL;
+    Slot->Generation = 0u;
+    (VOID)InterlockedExchange(&Slot->Ready, 0);
+    (VOID)InterlockedExchange(&Slot->Busy, 0);
+}

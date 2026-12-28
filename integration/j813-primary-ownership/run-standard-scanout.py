@@ -17,8 +17,10 @@ from run import function
 
 H = Path(__file__).resolve().parent
 R = H.parents[1]
+sys.path.insert(0, str(H.parent))
+import j813_boot_replay
 D = R / 'drivers/AppleAgxWddm'
-A = R / 'drivers/AppleDisplay'
+A = R / 'common/display'
 FUNCS = ['AgxwMemoryFallbackRecordsProvision', 'AgxwMemoryFallbackRecordsDestroy',
          'AgxwMemoryCopySourceIntoShadowLocked', 'AgxwMemoryCopyShadowBytesToSourcePageLocked',
          'AgxwStandardNativeReadyLocked', 'AgxwStandardNativeCopyLocked', 'AgxwPrimaryWriteAllocationValid',
@@ -31,6 +33,11 @@ FUNCS = ['AgxwMemoryFallbackRecordsProvision', 'AgxwMemoryFallbackRecordsDestroy
 
 def sha(p):
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+
+def check_boot_fault_dispatch(fault):
+    body = j813_boot_replay.check_dispatch(fault, function, "fault")
+    assert "cpu_stop_all(b);" in body, "AGX3 must stop both CPUs"
 
 
 def main():
@@ -69,7 +76,8 @@ def main():
              R / 'integration/j813-unified-display/FULL-NO-PRODUCER-FAILURES.md',
              R / 'integration/j813-unified-display/SNAPSHOT-FLIP-FAILURES.md',
              R / 'integration/j813-unified-display/decode-snapshot-copy-v1.py',
-             D / 'core/agxw_unified_snapshot_copy.h', D / 'km/AppleAgxWddmDisplay.c'] + [Path(s) for s in display_cores]
+             D / 'core/agxw_unified_snapshot_copy.h', D / 'core/agxw_agx3_boot.c', j813_boot_replay.SOURCE,
+             D / 'km/AppleAgxWddmDisplay.c'] + [Path(s) for s in display_cores]
     pins = {str(f): sha(f) for f in files}
     cc = '/usr/bin/clang'
     san = ['-fsanitize=address,undefined']
@@ -77,7 +85,7 @@ def main():
     origin = ['-DAGXW_ORIGIN_ACCOUNT=1'] if 'FromSetAddress' in function(t, 'AgxwStandardSnapshotAccount') else []
     kmd = [cc, '-c', '-std=c11', '-g', '-O1', *origin, '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
            '-Wno-unused-parameter', '-Wno-multichar', *san, '-I' + str(H), '-I' + str(o), '-I' + str(D / 'core'),
-           '-I' + str(R / 'drivers/AppleAgxGpu/cores/agx-uat-core')]
+           '-I' + str(R / 'drivers/AppleAgxWddm/core')]
     dcp = [cc, '-c', '-std=c11', '-g', '-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Werror', *san,
            '-I' + str(A), '-I' + str(H)]
     objs, cmds = [], []
@@ -139,7 +147,7 @@ def main():
             if f.name != 'AppleAgxWddmUnifiedRender.c':
                 assert not re.search(r'->(?:Lost|TimeoutPending)\b', f.read_text()), f.name
         fault = (D / 'core/agxw_agx3_boot.c').read_text()
-        assert 'cpu_stop_all(b);' in function(fault, 'agxw_g17_boot_fault'), 'boot_fault stops both CPUs'
+        check_boot_fault_dispatch(fault)
         j['copy_record'] = d
         # Reviewer part 37 item 1: the origin record through its pinned decoder, once M writes it.
         if origin:

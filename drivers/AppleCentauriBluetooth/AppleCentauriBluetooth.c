@@ -12,8 +12,8 @@ typedef struct _BT_RING {
 } BT_RING;
 typedef struct _BT_DEVICE {
     CEN_DEVICE Bus;
-    WDFTIMER Timer;     /* 2 ms heartbeat, coalesced by the system clock */
-    WDFTIMER FastTimer; /* 1 ms high-resolution poll while there is traffic */
+    WDFTIMER Timer;     /* slow look at the rings, coalesced by the system clock */
+    WDFTIMER FastTimer; /* high-resolution looks: traffic, or a link to answer soon */
     WDFWORKITEM ServiceWork;
     CEN_BT_DIAGNOSTIC Diagnostic;
     WDFQUEUE Reads[2];
@@ -29,14 +29,15 @@ typedef struct _BT_DEVICE {
     BOOLEAN Ready, ChildAdded, Negotiated, Initialized, WarmSuspended;
     BOOLEAN Resetting; /* a later Reset: completions of earlier stack commands are stale */
     BOOLEAN RecoveryRequested;
-    UINT64 LastActivity;
+    UINT64 LastActivity; /* last packet for the stack or from it, but no scan report */
+    ULONG LookReports;   /* scan reports this look at the rings found */
+    volatile LONG NextLook; /* ms, CenBtPollDelay() of the last look */
     volatile LONG Stopping;
     volatile LONG ReadService; /* callers wanting BthMini reads completed */
     volatile LONG DisplayOff;
     PVOID DisplayStateHandle;
 } BT_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BT_DEVICE, BtGet)
-#define BT_ACTIVE_MS 100u /* fast polling continues this long after traffic */
 #define BT_DISPLAY_OFF_POLL_MS 50u
 
 DRIVER_INITIALIZE DriverEntry;
@@ -235,7 +236,9 @@ static NTSTATUS BtReceive(BT_DEVICE *B) {
                 else if (r->Id == BT_SCO_RX_RING) B->Diagnostic.ScoMalformed++;
                 else B->Diagnostic.UnsupportedFrames++;
             }
-            B->LastActivity = CenNow();
+            if (i == 3 && CenBtScanReport(packet, length)) {
+                B->LookReports++; B->Diagnostic.ScanReportEvents++;
+            } else if (length) B->LastActivity = CenNow(); /* not for the firmware's log on ring 12 */
             r->Head = (USHORT)((r->Head + 1) % r->Slots);
             BtFill(B, r, r->Post); r->Post = (USHORT)((r->Post + 1) % r->Slots);
             BtPost(B, r, r->Post);
@@ -346,6 +349,11 @@ static NTSTATUS BtResetController(BT_DEVICE *B) {
     return status;
 }
 
+/* Packets carry link keys. Most looks at the rings copy none, and wiping 4 KiB
+ * for nothing took longer than the look itself. A packet is never empty. */
+static VOID BtWipeScratch(BT_DEVICE *B) {
+    if (B->Scratch.Length) RtlSecureZeroMemory(&B->Scratch, sizeof(B->Scratch));
+}
 /* Complete BthMini reads after releasing Bus.Lock: completion can
  * synchronously reenter the upper Bluetooth stack and submit more requests. */
 static VOID BtServiceReads(BT_DEVICE *B, ULONG Type) {
@@ -358,7 +366,7 @@ static VOID BtServiceReads(BT_DEVICE *B, ULONG Type) {
         if (InterlockedCompareExchange(&B->Stopping, 0, 0) || !B->Ready ||
             !CenFifoPeek(&B->Rx[Type], &B->Scratch) ||
             !NT_SUCCESS(WdfIoQueueRetrieveNextRequest(B->Reads[Type], &request))) {
-            RtlSecureZeroMemory(&B->Scratch, sizeof(B->Scratch));
+            BtWipeScratch(B);
             WdfWaitLockRelease(B->Bus.Lock);
             return;
         }
@@ -372,7 +380,7 @@ static VOID BtServiceReads(BT_DEVICE *B, ULONG Type) {
             CenFifoPop(&B->Rx[Type]);
             if (!Type) B->Diagnostic.EventsDelivered++;
         }
-        RtlSecureZeroMemory(&B->Scratch, sizeof(B->Scratch));
+        BtWipeScratch(B);
         WdfWaitLockRelease(B->Bus.Lock);
         WdfRequestCompleteWithInformation(request, status, required);
     }
@@ -408,18 +416,27 @@ static VOID BtPumpSco(BT_DEVICE *B) {
 static BOOLEAN BtSlowPoll(BT_DEVICE *B) {
     return InterlockedCompareExchange(&B->DisplayOff, 0, 0) != 0 && !B->Hci.Sco.Up;
 }
-static ULONG BtPollMs(BT_DEVICE *B) { return BtSlowPoll(B) ? BT_DISPLAY_OFF_POLL_MS : 2u; }
+/* The first look after the radio starts or wakes. */
+static ULONG BtFirstLookMs(BT_DEVICE *B) { return BtSlowPoll(B) ? BT_DISPLAY_OFF_POLL_MS : 2u; }
+/* The slow timer's next look. While FastTimer does the looking this one only
+ * makes sure that it goes on. */
+static ULONG BtPollMs(BT_DEVICE *B) {
+    ULONG next = (ULONG)InterlockedCompareExchange(&B->NextLook, 0, 0);
+    if (BtSlowPoll(B)) return BT_DISPLAY_OFF_POLL_MS;
+    return next <= CEN_BT_POLL_FINE ? CEN_BT_POLL_IDLE : next;
+}
 static BOOLEAN BtPump(BT_DEVICE *b) {
-    ULONG i;
-    BOOLEAN ready, active, recover = FALSE;
+    ULONG i, next;
+    BOOLEAN ready, recover = FALSE;
     if (InterlockedCompareExchange(&b->Stopping, 0, 0) ||
         InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0)) return FALSE;
     WdfWaitLockAcquire(b->Bus.Lock, NULL);
+    b->LookReports = 0; b->Diagnostic.Looks++;
     if (b->Ready && NT_SUCCESS(BtReceive(b))) {
         for (i = 0; i < 3; ++i) {
             while (CenFifoPeek(&b->Tx[i], &b->Scratch)) {
                 NTSTATUS s = BtSend(b, i, b->Scratch.Bytes, b->Scratch.Length);
-                if (s == STATUS_DEVICE_BUSY) break;
+                if (s == STATUS_DEVICE_BUSY) { b->LastActivity = CenNow(); break; } /* again soon */
                 if (!NT_SUCCESS(s)) { CenFault(&b->Bus, s); break; }
                 CenFifoPop(&b->Tx[i]);
             }
@@ -435,7 +452,8 @@ static BOOLEAN BtPump(BT_DEVICE *b) {
         if (b->Initialized && !b->RecoveryRequested) recover = b->RecoveryRequested = TRUE;
     }
     ready = b->Ready;
-    active = ready && CenNow() - b->LastActivity < BT_ACTIVE_MS;
+    next = CenBtPollDelay(CenNow() - b->LastActivity, b->Hci.LinksUp != 0 || b->Hci.Sco.Up, b->LookReports);
+    InterlockedExchange(&b->NextLook, (LONG)next);
     WdfWaitLockRelease(b->Bus.Lock);
     if (recover) CenRequestRecovery(&b->Bus, CEN_RECOVERY_FAULT, FALSE);
     if (!ready) {
@@ -443,9 +461,9 @@ static BOOLEAN BtPump(BT_DEVICE *b) {
         return FALSE;
     }
     BtServiceAllReads(b);
-    if (active && !InterlockedCompareExchange(&b->Stopping, 0, 0) &&
+    if (next <= CEN_BT_POLL_FINE && !InterlockedCompareExchange(&b->Stopping, 0, 0) &&
         !InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0) && !BtSlowPoll(b))
-        WdfTimerStart(b->FastTimer, WDF_REL_TIMEOUT_IN_MS(1));
+        WdfTimerStart(b->FastTimer, WDF_REL_TIMEOUT_IN_MS(next));
     return TRUE;
 }
 VOID BtWorkItem(WDFWORKITEM WorkItem) {
@@ -516,7 +534,7 @@ static BOOLEAN BtStandbyQuiet(PVOID Context, BOOLEAN Enter) {
     }
     InterlockedExchange(&b->Bus.StandbyQuiet, 0);
     if (!InterlockedCompareExchange(&b->Stopping, 0, 0) && b->Ready && !b->Bus.Faulted)
-        WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(BtPollMs(b)));
+        WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(BtFirstLookMs(b)));
     return TRUE;
 }
 /* Stopping is set first, so a callback still running restarts nothing once it
@@ -734,7 +752,7 @@ NTSTATUS BtEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
         if (alive) {
             if (b->IoQueue) WdfIoQueueStart(b->IoQueue);
             InterlockedExchange(&b->Stopping, 0);
-            WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(BtPollMs(b)));
+            WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(BtFirstLookMs(b)));
             return STATUS_SUCCESS;
         }
         CenRequestRecovery(&b->Bus, CEN_RECOVERY_RESUME, FALSE);
@@ -761,7 +779,7 @@ NTSTATUS BtEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
     BtRecord(Device, &recordName, record, RTL_NUMBER_OF(record));
     if (NT_SUCCESS(status)) {
         InterlockedExchange(&b->Stopping, 0);
-        WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(BtPollMs(b)));
+        WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(BtFirstLookMs(b)));
     }
     /* Only now, good or bad: quieting a radio that is still starting breaks
      * its start. The bus does not clamp the N1 under a lease that has no
@@ -828,6 +846,8 @@ VOID BtDiagnosticIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t Out, size_t In
                 out->RecoveryRequested = b->RecoveryRequested;
                 out->ScoUp = b->Hci.Sco.Up; out->ScoLinks = b->Hci.ScoLinks;
                 out->ScoRxOverwritten = b->ScoRx.Overwritten;
+                out->LinksUp = b->Hci.LinksUp;
+                out->NextLookMs = (ULONG)InterlockedCompareExchange(&b->NextLook, 0, 0);
                 WdfWaitLockRelease(b->Bus.Lock);
             }
         }

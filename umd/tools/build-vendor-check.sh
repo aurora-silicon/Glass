@@ -85,7 +85,7 @@ done
 "$nm" --defined-only "$out"/*.o 2>/dev/null | awk 'NF==3{print $3}' | sort -u > "$out/all-def"
 "$nm" --undefined-only "$out"/*.o 2>/dev/null | awk 'NF==2{print $2}' | sort -u > "$out/all-und"
 comm -23 "$out/all-und" "$out/all-def" | grep -vE \
-    '^(D3DKMTShareObjects$|_assert$|_tls_index$|fflush$|fprintf$|setvbuf$|strncmp$|strstr$|strtoul$|wcscat$|wcschr$|wcscpy$|wcslen$|wcsrchr$|__|_?imp_|IID_ID3D11Device[123]$|IID_ID3D11DeviceContext[123]$|IID_ID3D11Texture2D$|memcpy$|memset$|strcat$|strcmp$|strlen$|strrchr$|vsnprintf$|snprintf$|_exit$|getenv$|signal$|AcquireSRWLockExclusive$|ReleaseSRWLockExclusive$|AcquireSRWLockShared$|ReleaseSRWLockShared$)' \
+    '^(D3DKMTShareObjects$|_assert$|_tls_index$|fflush$|fprintf$|free$|malloc$|setvbuf$|strncmp$|strstr$|strtoul$|wcscat$|wcschr$|wcscpy$|wcslen$|wcsrchr$|wcstoul$|__|_?imp_|IID_ID3D11Device[123]$|IID_ID3D11DeviceContext[123]$|IID_ID3D11Texture2D$|memcpy$|memset$|strcat$|strcmp$|strlen$|strrchr$|vsnprintf$|snprintf$|_exit$|getenv$|signal$|AcquireSRWLockExclusive$|ReleaseSRWLockExclusive$|AcquireSRWLockShared$|ReleaseSRWLockShared$)' \
     > "$out/project-und" || true
 if [ -s "$out/project-und" ]; then
     echo "Aurora Triton seam still has unresolved project symbols:" >&2

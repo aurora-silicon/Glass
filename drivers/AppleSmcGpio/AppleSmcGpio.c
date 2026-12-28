@@ -5,9 +5,9 @@
 /* After AppleSmcGpio.h: acpiioct.h is written against ntddk.h's typedefs. */
 #include <acpiioct.h>
 
-#include "../AppleAgxGpu/cores/agx-dsd-core/agx_dsd.h"
+#include "../../common/acpi/agx_dsd.h"
 #include "../../include/AppleSocSleepGate.h"
-#include "../../common/adt/AppleAdtCore.h"
+#include "../../common/adt/AppleAdtWin.h"
 
 /* Room for the SMCG _DSD (a few dozen properties); a longer one fails closed. */
 #define APPLE_SMCGPIO_DSD_REPLY_BYTES 4096u
@@ -898,35 +898,17 @@ AppleSmcGpioReadBoardDsd(
 static VOID
 AppleSmcGpioReadLiveAdtDp2Hdmi(PAPPLE_SMCGPIO_CONTEXT Context)
 {
-    PHYSICAL_ADDRESS adtPhys;
-    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
-    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-    const uint8_t *probe;
-    const uint8_t *full;
-    uint32_t chipId;
-    uint32_t mapBytes;
+    APPLE_ADT_WIN_MAP full;
     APPLE_ADT_DP2HDMI_INFO *info;
 
     Context->Dp2HdmiValid = FALSE;
-    adtPhys.QuadPart = (LONGLONG)adtPa;
-    probe = (const uint8_t *)MmMapIoSpaceEx(adtPhys, APPLE_ADT_PROBE_BYTES,
-                                            PAGE_READONLY);
-    if (probe == NULL)
-        return;
-    chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
-    MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
-    if (chipId == 0u)
-        return;
-
-    mapBytes = AppleAdtMapBytesForChip(chipId);
-    full = (const uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
-    if (full == NULL)
+    if (!AppleAdtWinMapLive(&full))
         return;
 
     info = (APPLE_ADT_DP2HDMI_INFO *)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, sizeof(*info), APPLE_SMCGPIO_POOL_TAG);
     if (info != NULL) {
-        if (AppleAdtQueryDp2Hdmi(full, mapBytes, info) &&
+        if (AppleAdtQueryDp2Hdmi(full.Bytes, full.Size, info) &&
             info->Dp2HdmiPwrValid && info->HdmiPwrValid) {
             Context->Dp2HdmiValid   = TRUE;
             Context->Dp2HdmiPwrIs64 = (info->Dp2HdmiPwrIs64 != 0u);
@@ -946,7 +928,7 @@ AppleSmcGpioReadLiveAdtDp2Hdmi(PAPPLE_SMCGPIO_CONTEXT Context)
         }
         ExFreePoolWithTag(info, APPLE_SMCGPIO_POOL_TAG);
     }
-    MmUnmapIoSpace((PVOID)full, mapBytes);
+    AppleAdtWinUnmap(&full);
 }
 
 NTSTATUS
@@ -1050,6 +1032,9 @@ AppleSmcGpioPublishPinDiag(
         L"AppleSmcGpioPinDiagMtpResetMaskStatus",
         L"AppleSmcGpioPinDiagKeyFormat",
         L"AppleSmcGpioPinDiagKeyFormatStatus",
+        L"AppleSmcGpioChargeLimitStored",
+        L"AppleSmcGpioChargeLimitPutBack",
+        L"AppleSmcGpioChargeLimitStatus",
     };
     ULONG values[RTL_NUMBER_OF(names)];
     WDFKEY key;
@@ -1072,6 +1057,9 @@ AppleSmcGpioPublishPinDiag(
     values[9] = (ULONG)Context->MtpResetMaskStatus;
     values[10] = Context->KeyFormat;
     values[11] = (ULONG)Context->KeyFormatStatus;
+    values[12] = Context->ChargeLimitStored;
+    values[13] = Context->ChargeLimitPutBack;
+    values[14] = (ULONG)Context->ChargeLimitStatus;
     status = WdfDeviceOpenRegistryKey(Context->Device, PLUGPLAY_REGKEY_DRIVER,
                                       KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES,
                                       &key);
@@ -1084,6 +1072,166 @@ AppleSmcGpioPublishPinDiag(
         (void)WdfRegistryAssignULong(key, &name, values[index]);
     }
     WdfRegistryClose(key);
+}
+
+/*
+ * Set the charge limit (Percent 0..100, 0 or 100 == none), or with Restore
+ * put Percent back only if the firmware has no limit now.  *Applied is the
+ * limit in force afterwards, 100 for none.  Caller holds AppleSmcGpioHwLock,
+ * session is up.
+ *
+ * Which keys exist and how wide they are is asked every time.  A missing key
+ * surfaces from GET_KEY_INFO as STATUS_UNSUCCESSFUL (the SMC returns a
+ * nonzero result code -> session ERR_COMMAND, the sole mapping to that
+ * status); any OTHER failure is a live transport error and is surfaced rather
+ * than misread as "key absent".  Neither key: STATUS_NOT_SUPPORTED.  The
+ * percent -> value mapping and its provenance are in AppleSmcGpioCore.h.
+ */
+static NTSTATUS
+AppleSmcGpioChargeLimitLocked(
+    PAPPLE_SMCGPIO_CONTEXT Context,
+    UINT32 Percent,
+    BOOLEAN Restore,
+    UINT32 *Applied
+    )
+{
+    const uint32_t keys[2] = { ntasi_smc_key_encode("CHWA"),
+                               ntasi_smc_key_encode("CHLS") };
+    const UCHAR widths[2] = { NTASI_SMC_CHWA_KEY_SIZE,
+                              NTASI_SMC_CHLS_KEY_SIZE };
+    BOOLEAN present[2] = { FALSE, FALSE };
+    UCHAR sizes[2] = { 0, 0 };
+    UCHAR bytes[2] = { 0, 0 };
+    struct ntasi_smc_charge_plan plan;
+    USHORT now;
+    ULONG index;
+    int planResult;
+    NTSTATUS status;
+
+    *Applied = NTASI_SMC_CHARGE_NO_LIMIT_PERCENT;
+    for (index = 0; index < 2u; index++) {
+        struct ntasi_smc_key_info info;
+
+        status = AppleSmcHwGetKeyInfo(&Context->Hw, keys[index], &info);
+        if (NT_SUCCESS(status)) {
+            present[index] = TRUE;
+            sizes[index] = info.size;
+        } else if (status != STATUS_UNSUCCESSFUL) {
+            return status;
+        }
+    }
+    if (!present[0] && !present[1])
+        return STATUS_NOT_SUPPORTED;
+    index = present[0] ? 0u : 1u;
+    if (sizes[index] != widths[index])
+        return STATUS_OBJECT_TYPE_MISMATCH;
+
+    /* CL-2 */
+    status = AppleSmcHwRead(&Context->Hw, keys[index], widths[index], bytes);
+    if (!NT_SUCCESS(status))
+        return status;
+    now = (USHORT)(bytes[0] | ((ULONG)bytes[1] << 8));
+
+    planResult = ntasi_smc_plan_charge_limit(
+        Percent, present[0] != FALSE, sizes[0], present[1] != FALSE, sizes[1],
+        now, &plan);
+    if (planResult != NTASI_SMC_CHARGE_OK)
+        return STATUS_INVALID_PARAMETER;
+    if (Restore) {
+        UINT32 inForce = ntasi_smc_charge_limit_read(plan.method, now);
+
+        if (!ntasi_smc_charge_limit_owed(Percent, inForce)) {
+            *Applied = inForce;
+            return STATUS_SUCCESS;
+        }
+    }
+
+    /* One WRITE_KEY at the key's own width: no loop and no retry beyond the
+     * session's own bounded transport. */
+    if (plan.method == NTASI_SMC_CHARGE_METHOD_CHWA) {
+        bytes[0] = plan.chwa_value;
+    } else {
+        bytes[0] = (UCHAR)(plan.chls_value & 0xFFu);
+        bytes[1] = (UCHAR)((plan.chls_value >> 8) & 0xFFu);
+    }
+    status = AppleSmcHwWriteSmall(&Context->Hw, keys[index], bytes,
+                                  plan.write_size);
+    if (!NT_SUCCESS(status))
+        return status;
+    *Applied = plan.applied_percent;
+    return STATUS_SUCCESS;
+}
+
+/* CL-7, CL-8: keep the limit just set for the next session start. */
+static VOID
+AppleSmcGpioChargeLimitStore(
+    PAPPLE_SMCGPIO_CONTEXT Context,
+    UINT32 Percent
+    )
+{
+    DECLARE_CONST_UNICODE_STRING(valueName, L"ChargeLimitPercent");
+    WDFKEY key;
+    NTSTATUS status;
+
+    PAGED_CODE();
+
+    Context->ChargeLimitTries = 0;
+    status = WdfDriverOpenParametersRegistryKey(
+        WdfGetDriver(), KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (NT_SUCCESS(status)) {
+        status = WdfRegistryAssignULong(key, &valueName, Percent);
+        WdfRegistryClose(key);
+    }
+    if (NT_SUCCESS(status))
+        Context->ChargeLimitStored = Percent;
+    Context->ChargeLimitStatus = status;
+}
+
+/*
+ * CL-3..CL-6: put the stored limit back, once per session start.  Every start
+ * allows a few tries; the first that gets an answer ends them.  Caller holds
+ * AppleSmcGpioHwLock, session is up.
+ */
+static VOID
+AppleSmcGpioChargeLimitRestoreLocked(
+    PAPPLE_SMCGPIO_CONTEXT Context
+    )
+{
+    DECLARE_CONST_UNICODE_STRING(valueName, L"ChargeLimitPercent");
+    WDFKEY key;
+    ULONG stored = 0;
+    UINT32 applied;
+    NTSTATUS status;
+
+    PAGED_CODE();
+
+    if (Context->ChargeLimitTries == 0)
+        return;
+    Context->ChargeLimitTries--;
+
+    status = WdfDriverOpenParametersRegistryKey(
+        WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (NT_SUCCESS(status)) {
+        if (!NT_SUCCESS(WdfRegistryQueryULong(key, &valueName, &stored)))
+            stored = 0;
+        WdfRegistryClose(key);
+    }
+    Context->ChargeLimitStored = stored;
+    Context->ChargeLimitPutBack = 0;
+    /* CL-3, CL-5: nothing to put back, whatever the firmware has. */
+    if (!ntasi_smc_charge_limit_owed(stored,
+                                     NTASI_SMC_CHARGE_NO_LIMIT_PERCENT)) {
+        Context->ChargeLimitTries = 0;
+        Context->ChargeLimitStatus = STATUS_SUCCESS;
+        return;
+    }
+    status = AppleSmcGpioChargeLimitLocked(Context, stored, TRUE, &applied);
+    Context->ChargeLimitStatus = status;
+    if (NT_SUCCESS(status)) {
+        Context->ChargeLimitTries = 0;
+        Context->ChargeLimitPutBack = applied;
+    }
+    AppleSmcGpioPublishPinDiag(Context);
 }
 
 /*
@@ -1175,6 +1323,7 @@ AppleSmcGpioStartController(
      */
     AppleSmcGpioLock();
     context->ControllerStopped = FALSE;
+    context->ChargeLimitTries = 3u; /* CL-6 */
     if (PreviousPowerState != WdfPowerDeviceD0) {
         /* Force a fresh RTKit hello/shmem handshake after D3/S4 cold resume
          * even if a prior state transition left SessionUp set. */
@@ -1199,6 +1348,7 @@ AppleSmcGpioStartController(
                     context->Hw.Session.shmem_address);
         AppleSmcGpioStageReached(context, APPLE_SMC_GPIO_STAGE_SESSION_UP);
         AppleSmcGpioReleaseResetPinsAtStart(context);
+        AppleSmcGpioChargeLimitRestoreLocked(context);
     }
     context->StartTelemetry.terminal_status = (int32_t)STATUS_SUCCESS;
     AppleSmcGpioPublishTelemetry(context, TRUE);
@@ -1336,8 +1486,10 @@ AppleSmcGpioEnsureSession(
 {
     NTSTATUS status;
 
-    if (AppleSmcHwIsUp(&Context->Hw))
+    if (AppleSmcHwIsUp(&Context->Hw)) {
+        AppleSmcGpioChargeLimitRestoreLocked(Context);
         return STATUS_SUCCESS;
+    }
     /* One bounded retry per call: the boot itself is fully bounded by the
      * AppleSmcHw poll budgets and runs at PASSIVE_LEVEL. */
     status = AppleSmcGpioBootSession(Context);
@@ -2570,15 +2722,7 @@ AppleSmcGpioDiagIo(
     }
 
     case APPLE_SMCGPIO_DIAG_SET_CHARGE_LIMIT: {
-        struct ntasi_smc_key_info info;
-        struct ntasi_smc_charge_plan plan;
-        uint32_t chwaKey = ntasi_smc_key_encode("CHWA");
-        uint32_t chlsKey = ntasi_smc_key_encode("CHLS");
-        BOOLEAN chwaPresent = FALSE;
-        BOOLEAN chlsPresent = FALSE;
-        UCHAR chwaSize = 0;
-        UCHAR chlsSize = 0;
-        int planResult;
+        UINT32 applied;
 
         /*
          * Battery charge limit is a version-3 function.  The requested percent
@@ -2596,69 +2740,16 @@ AppleSmcGpioDiagIo(
         if (!NT_SUCCESS(status))
             return AppleSmcGpioDiagResult(Context, status, TRUE);
 
-        /*
-         * Enumerate the charge-limit keys the firmware actually exposes and
-         * learn each one's declared width -- the same fail-closed discipline
-         * the fan path uses.  This SoC may expose neither key, in which case
-         * the write is refused with STATUS_NOT_SUPPORTED rather than assumed.
-         * A missing key surfaces from GET_KEY_INFO as STATUS_UNSUCCESSFUL (the
-         * SMC returns a nonzero result code -> session ERR_COMMAND, the sole
-         * mapping to that status); any OTHER failure is a live transport error
-         * and is surfaced immediately rather than misread as "key absent".
-         * CHWA is the modern one-byte flag; CHLS the legacy two-byte u16
-         * (percent->value mapping + provenance in AppleSmcGpioCore.h).
-         */
-        status = AppleSmcHwGetKeyInfo(&Context->Hw, chwaKey, &info);
-        if (NT_SUCCESS(status)) {
-            chwaPresent = TRUE;
-            chwaSize = info.size;
-        } else if (status != STATUS_UNSUCCESSFUL) {
-            return AppleSmcGpioDiagResult(Context, status, FALSE);
-        }
-        status = AppleSmcHwGetKeyInfo(&Context->Hw, chlsKey, &info);
-        if (NT_SUCCESS(status)) {
-            chlsPresent = TRUE;
-            chlsSize = info.size;
-        } else if (status != STATUS_UNSUCCESSFUL) {
-            return AppleSmcGpioDiagResult(Context, status, FALSE);
-        }
-
-        planResult = ntasi_smc_plan_charge_limit(
-            in.Size, chwaPresent != FALSE, chwaSize, chlsPresent != FALSE,
-            chlsSize, &plan);
-        if (planResult == NTASI_SMC_CHARGE_ERR_UNSUPPORTED)
-            return AppleSmcGpioDiagResult(Context, STATUS_NOT_SUPPORTED,
-                                          FALSE);
-        if (planResult == NTASI_SMC_CHARGE_ERR_WIDTH)
-            return AppleSmcGpioDiagResult(Context, STATUS_OBJECT_TYPE_MISMATCH,
-                                          FALSE);
-        if (planResult != NTASI_SMC_CHARGE_OK)
-            return AppleSmcGpioDiagResult(Context, STATUS_INVALID_PARAMETER,
-                                          FALSE);
-
-        /*
-         * A single bounded write of the value the host-tested core computed.
-         * This is battery-affecting, so it happens only on this explicit
-         * command and is one WRITE_KEY at the key's own firmware width -- no
-         * loop, no retry beyond the session's own bounded transport.
-         */
-        if (plan.method == NTASI_SMC_CHARGE_METHOD_CHWA) {
-            status = AppleSmcHwWriteSmall(&Context->Hw, chwaKey,
-                                          &plan.chwa_value, plan.write_size);
-        } else {
-            UCHAR chls[2];
-
-            chls[0] = (UCHAR)(plan.chls_value & 0xFFu);
-            chls[1] = (UCHAR)((plan.chls_value >> 8) & 0xFFu);
-            status = AppleSmcHwWriteSmall(&Context->Hw, chlsKey, chls,
-                                          plan.write_size);
-        }
+        status = AppleSmcGpioChargeLimitLocked(Context, in.Size, FALSE,
+                                               &applied);
         if (!NT_SUCCESS(status))
             return AppleSmcGpioDiagResult(Context, status, FALSE);
+        AppleSmcGpioChargeLimitStore(Context, applied);
+        AppleSmcGpioPublishPinDiag(Context);
 
         /* Echo the applied (effective) end threshold back to the caller. */
         out.Size = 4u;
-        RtlCopyMemory(out.Data, &plan.applied_percent, sizeof(uint32_t));
+        RtlCopyMemory(out.Data, &applied, sizeof(applied));
         break;
     }
 

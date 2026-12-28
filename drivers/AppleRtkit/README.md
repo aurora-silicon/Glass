@@ -54,7 +54,7 @@ exactly the way `AppleSpi3Diag` references `AppleSpiHid`'s shared modules.
   Ported verbatim from
   `~/Developer/WindowsASi/src/apple-afk-core/apple_afk.{c,h}`, itself a port
   of the MIT-licensed Aura (inherited Asahi m1n1) driver (`repos/aura/src/afk.c`, `afk.h`), pinned
-  against `drivers/AppleDcp/README.md` SS2.2-2.4, SS5.1, SS5.4 in the
+  against `common/dcp/README.md` SS2.2-2.4, SS5.1, SS5.4 in the
   WindowsASi tree. This is the transport DCP display and other coprocessor
   endpoints speak once the RTKit handshake above has brought the mailbox up.
   Two layers, both pure field packing with no MMIO/UEFI/WDK dependency and no

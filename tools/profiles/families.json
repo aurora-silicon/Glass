@@ -1,0 +1,746 @@
+{
+  "schema_version": 1,
+  "base": [
+    "aic-hal",
+    "nvme",
+    "agx-wddm",
+    "pmp",
+    "cpufreq-pep",
+    "tso",
+    "smc-gpio",
+    "smc-sensors",
+    "smc-buttons",
+    "sep-attest",
+    "serial",
+    "display-ext",
+    "display-ext-idd",
+    "dp-audio",
+    "uasp"
+  ],
+  "installer_driver_stages": {
+    "storage": [
+      "nvme"
+    ],
+    "halext": [
+      "aic-hal"
+    ],
+    "oobe": [
+      "pmp",
+      "cpufreq-pep",
+      "tso",
+      "smc-gpio",
+      "smc-sensors",
+      "smc-buttons",
+      "smc-battery",
+      "kbd-backlight",
+      "serial",
+      "uasp",
+      "dart",
+      "bcm-wifi",
+      "centauri-wireless",
+      "spi3-diag",
+      "mtp-hid",
+      "typec",
+      "usb4",
+      "usb4-net",
+      "sep-attest",
+      "bcm-bluetooth",
+      "centauri-hfp-audio"
+    ],
+    "post_setup": [
+      "agx-wddm",
+      "display-ext",
+      "display-ext-idd",
+      "dp-audio",
+      "mca-audio",
+      "aop-audio",
+      "mesa-bio",
+      "isp",
+      "aop-sensors",
+      "sdhost",
+      "ane",
+      "avd",
+      "ave"
+    ]
+  },
+  "installer_package_groups": {
+    "centauri-wireless": [
+      "centauri-bus",
+      "centauri-wifi",
+      "centauri-bluetooth"
+    ]
+  },
+  "form_factors": {
+    "laptop": [
+      "smc-battery",
+      "kbd-backlight",
+      "mesa-bio"
+    ],
+    "imac": [],
+    "desktop": []
+  },
+  "traits": {
+    "wireless-bcm": [
+      "dart",
+      "bcm-wifi",
+      "bcm-bluetooth"
+    ],
+    "wireless-centauri": [
+      "centauri-wireless",
+      "centauri-hfp-audio"
+    ],
+    "wireless-none": [],
+    "input-spi3": [
+      "spi3-diag"
+    ],
+    "input-mtp": [
+      "mtp-hid"
+    ],
+    "audio-mca": [
+      "mca-audio"
+    ],
+    "audio-mca-aop": [
+      "mca-audio",
+      "aop-audio"
+    ],
+    "audio-aop": [
+      "aop-audio"
+    ],
+    "camera-sensors": [
+      "isp",
+      "aop-sensors"
+    ],
+    "usb4": [
+      "typec",
+      "usb4",
+      "usb4-net"
+    ],
+    "sdxc": [
+      "sdhost"
+    ],
+    "media-accel": [
+      "ane",
+      "avd",
+      "ave"
+    ]
+  },
+  "soc_families": {
+    "t8103": {
+      "soc": "T8103",
+      "marketing_chip": "M1",
+      "generation": "M1",
+      "nvme_storage_service": "AppleNvmeSart2",
+      "nvme_storage_id": "NTAS2002",
+      "nvme_boot_sart": "sart2",
+      "traits": [
+        "wireless-bcm",
+        "audio-mca"
+      ],
+      "laptop_traits": [
+        "input-spi3"
+      ],
+      "imac_traits": [],
+      "aura_make_flags": [
+        "USE_CLANG=1",
+        "RELEASE=1",
+        "CHAINLOADING=1",
+        "ESP_STAGE2=1",
+        "WINDOWS=1",
+        "WINDOWS_TOUCHID=1",
+        "BUILDSTD=1"
+      ],
+      "aura_hint": "make USE_CLANG=1 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 WINDOWS=1 WINDOWS_TOUCHID=1 BUILDSTD=1 (unified Aura EL2; T8103 AIC1 + SW-vEL2)"
+    },
+    "t6000": {
+      "soc": "T6000",
+      "marketing_chip": "M1 Pro",
+      "generation": "M1",
+      "nvme_storage_service": "AppleNvmeSart3",
+      "nvme_storage_id": "NTAS2003",
+      "nvme_boot_sart": "sart3",
+      "traits": [
+        "wireless-bcm",
+        "audio-mca"
+      ],
+      "laptop_traits": [
+        "input-spi3"
+      ],
+      "imac_traits": [],
+      "aura_make_flags": [
+        "USE_CLANG=1",
+        "RELEASE=1",
+        "CHAINLOADING=1",
+        "ESP_STAGE2=1",
+        "WINDOWS=1",
+        "WINDOWS_TOUCHID=1",
+        "BUILDSTD=1"
+      ],
+      "aura_hint": "make USE_CLANG=1 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 WINDOWS=1 WINDOWS_TOUCHID=1 BUILDSTD=1 (unified Aura EL2; T6000 AIC2 + SW-vEL2)"
+    },
+    "t6001": {
+      "soc": "T6001",
+      "marketing_chip": "M1 Max",
+      "generation": "M1",
+      "nvme_storage_service": "AppleNvmeSart3",
+      "nvme_storage_id": "NTAS2003",
+      "nvme_boot_sart": "sart3",
+      "traits": [
+        "wireless-bcm",
+        "audio-mca"
+      ],
+      "laptop_traits": [
+        "input-spi3"
+      ],
+      "imac_traits": [],
+      "aura_make_flags": [
+        "USE_CLANG=1",
+        "RELEASE=1",
+        "CHAINLOADING=1",
+        "ESP_STAGE2=1",
+        "WINDOWS=1",
+        "WINDOWS_TOUCHID=1",
+        "BUILDSTD=1"
+      ],
+      "aura_hint": "make USE_CLANG=1 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 WINDOWS=1 WINDOWS_TOUCHID=1 BUILDSTD=1 (unified Aura EL2; T6001 AIC2 + SW-vEL2)"
+    },
+    "t6002": {
+      "soc": "T6002",
+      "marketing_chip": "M1 Ultra",
+      "generation": "M1",
+      "nvme_storage_service": "AppleNvmeSart3",
+      "nvme_storage_id": "NTAS2003",
+      "nvme_boot_sart": "sart3",
+      "traits": [
+        "wireless-bcm",
+        "audio-mca"
+      ],
+      "laptop_traits": [],
+      "imac_traits": [],
+      "aura_make_flags": [
+        "USE_CLANG=1",
+        "RELEASE=1",
+        "CHAINLOADING=1",
+        "ESP_STAGE2=1",
+        "WINDOWS=1",
+        "BUILDSTD=1"
+      ],
+      "aura_hint": "make USE_CLANG=1 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 WINDOWS=1 BUILDSTD=1 (unified Aura EL2; T6002 dual-die AIC2 + SW-vEL2)"
+    },
+    "t8112": {
+      "soc": "T8112",
+      "marketing_chip": "M2",
+      "generation": "M2",
+      "nvme_storage_service": "AppleNvmeSart3",
+      "nvme_storage_id": "NTAS2003",
+      "nvme_boot_sart": "sart3",
+      "traits": [
+        "wireless-bcm",
+        "audio-mca-aop",
+        "usb4",
+        "media-accel"
+      ],
+      "laptop_traits": [
+        "input-mtp",
+        "camera-sensors"
+      ],
+      "imac_traits": [
+        "camera-sensors"
+      ],
+      "desktop_exclude_traits": [
+        "audio-mca-aop"
+      ],
+      "desktop_traits": [
+        "audio-mca"
+      ],
+      "aura_make_flags": [
+        "USE_CLANG=1",
+        "RELEASE=1",
+        "CHAINLOADING=1",
+        "ESP_STAGE2=1",
+        "WINDOWS=1",
+        "WINDOWS_TOUCHID=1",
+        "BUILDSTD=1"
+      ],
+      "aura_hint": "make USE_CLANG=1 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 WINDOWS=1 WINDOWS_TOUCHID=1 BUILDSTD=1 (unified Aura EL2; T8112 FEAT_NV2)"
+    },
+    "t6020": {
+      "soc": "T6020",
+      "marketing_chip": "M2 Pro",
+      "generation": "M2",
+      "nvme_storage_service": "AppleNvmeSart3",
+      "nvme_storage_id": "NTAS2003",
+      "nvme_boot_sart": "sart3",
+      "traits": [
+        "wireless-bcm",
+        "audio-mca-aop",
+        "usb4",
+        "media-accel"
+      ],
+      "laptop_traits": [
+        "input-mtp",
+        "camera-sensors"
+      ],
+      "imac_traits": [],
+      "desktop_exclude_traits": [
+        "audio-mca-aop"
+      ],
+      "desktop_traits": [
+        "audio-mca"
+      ],
+      "aura_make_flags": [
+        "USE_CLANG=1",
+        "RELEASE=1",
+        "CHAINLOADING=1",
+        "ESP_STAGE2=1",
+        "WINDOWS=1",
+        "WINDOWS_TOUCHID=1",
+        "BUILDSTD=1"
+      ],
+      "aura_hint": "make USE_CLANG=1 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 WINDOWS=1 WINDOWS_TOUCHID=1 BUILDSTD=1 (unified Aura EL2; T6020 AIC2 + FEAT_NV2)"
+    },
+    "t6021": {
+      "soc": "T6021",
+      "marketing_chip": "M2 Max",
+      "generation": "M2",
+      "nvme_storage_service": "AppleNvmeSart3",
+      "nvme_storage_id": "NTAS2003",
+      "nvme_boot_sart": "sart3",
+      "traits": [
+        "wireless-bcm",
+        "audio-mca-aop",
+        "usb4",
+        "media-accel"
+      ],
+      "laptop_traits": [
+        "input-mtp",
+        "camera-sensors"
+      ],
+      "imac_traits": [],
+      "desktop_exclude_traits": [
+        "audio-mca-aop"
+      ],
+      "desktop_traits": [
+        "audio-mca"
+      ],
+      "aura_make_flags": [
+        "USE_CLANG=1",
+        "RELEASE=1",
+        "CHAINLOADING=1",
+        "ESP_STAGE2=1",
+        "WINDOWS=1",
+        "WINDOWS_TOUCHID=1",
+        "BUILDSTD=1"
+      ],
+      "aura_hint": "make USE_CLANG=1 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 WINDOWS=1 WINDOWS_TOUCHID=1 BUILDSTD=1 (unified Aura EL2; T6021 AIC2 + FEAT_NV2)"
+    },
+    "t6022": {
+      "soc": "T6022",
+      "marketing_chip": "M2 Ultra",
+      "generation": "M2",
+      "nvme_storage_service": "AppleNvmeSart3",
+      "nvme_storage_id": "NTAS2003",
+      "nvme_boot_sart": "sart3",
+      "traits": [
+        "wireless-bcm",
+        "audio-mca",
+        "usb4",
+        "media-accel"
+      ],
+      "laptop_traits": [],
+      "imac_traits": [],
+      "aura_make_flags": [
+        "USE_CLANG=1",
+        "RELEASE=1",
+        "CHAINLOADING=1",
+        "ESP_STAGE2=1",
+        "WINDOWS=1",
+        "BUILDSTD=1"
+      ],
+      "aura_hint": "make USE_CLANG=1 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 WINDOWS=1 BUILDSTD=1 (unified Aura EL2; T6022 dual-die AIC2 + FEAT_NV2)"
+    },
+    "t8122": {
+      "soc": "T8122",
+      "marketing_chip": "M3",
+      "generation": "M3",
+      "nvme_storage_service": "AppleNvmeSart3",
+      "nvme_storage_id": "NTAS2003",
+      "nvme_boot_sart": "sart3",
+      "traits": [
+        "wireless-bcm",
+        "audio-mca-aop",
+        "usb4",
+        "media-accel"
+      ],
+      "laptop_traits": [
+        "input-mtp",
+        "camera-sensors"
+      ],
+      "imac_traits": [
+        "camera-sensors"
+      ],
+      "desktop_exclude_traits": [
+        "audio-mca-aop"
+      ],
+      "desktop_traits": [
+        "audio-mca"
+      ],
+      "aura_make_flags": [
+        "USE_CLANG=1",
+        "RELEASE=1",
+        "CHAINLOADING=1",
+        "ESP_STAGE2=1",
+        "WINDOWS=1",
+        "WINDOWS_TOUCHID=1",
+        "BUILDSTD=1"
+      ],
+      "aura_hint": "make USE_CLANG=1 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 WINDOWS=1 WINDOWS_TOUCHID=1 BUILDSTD=1 (unified Aura EL2; T8122 AIC3 + FEAT_NV2)"
+    },
+    "t6030": {
+      "soc": "T6030",
+      "marketing_chip": "M3 Pro",
+      "generation": "M3",
+      "nvme_storage_service": "AppleNvmeSart3",
+      "nvme_storage_id": "NTAS2003",
+      "nvme_boot_sart": "sart3",
+      "traits": [
+        "wireless-bcm",
+        "audio-mca-aop",
+        "usb4",
+        "media-accel"
+      ],
+      "laptop_traits": [
+        "input-mtp",
+        "camera-sensors"
+      ],
+      "imac_traits": [],
+      "aura_make_flags": [
+        "USE_CLANG=1",
+        "RELEASE=1",
+        "CHAINLOADING=1",
+        "ESP_STAGE2=1",
+        "WINDOWS=1",
+        "WINDOWS_TOUCHID=1",
+        "BUILDSTD=1"
+      ],
+      "aura_hint": "make USE_CLANG=1 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 WINDOWS=1 WINDOWS_TOUCHID=1 BUILDSTD=1 (unified Aura EL2; T6030 AIC3 + FEAT_NV2)"
+    },
+    "t6031": {
+      "soc": "T6031",
+      "marketing_chip": "M3 Max",
+      "generation": "M3",
+      "nvme_storage_service": "AppleNvmeSart3",
+      "nvme_storage_id": "NTAS2003",
+      "nvme_boot_sart": "sart3",
+      "traits": [
+        "wireless-bcm",
+        "audio-mca-aop",
+        "usb4",
+        "media-accel"
+      ],
+      "laptop_traits": [
+        "input-mtp",
+        "camera-sensors"
+      ],
+      "imac_traits": [],
+      "aura_make_flags": [
+        "USE_CLANG=1",
+        "RELEASE=1",
+        "CHAINLOADING=1",
+        "ESP_STAGE2=1",
+        "WINDOWS=1",
+        "WINDOWS_TOUCHID=1",
+        "BUILDSTD=1"
+      ],
+      "aura_hint": "make USE_CLANG=1 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 WINDOWS=1 WINDOWS_TOUCHID=1 BUILDSTD=1 (unified Aura EL2; T6031 AIC3 + FEAT_NV2)"
+    },
+    "t6034": {
+      "soc": "T6034",
+      "marketing_chip": "M3 Max (14-core)",
+      "generation": "M3",
+      "nvme_storage_service": "AppleNvmeSart3",
+      "nvme_storage_id": "NTAS2003",
+      "nvme_boot_sart": "sart3",
+      "traits": [
+        "wireless-bcm",
+        "audio-mca-aop",
+        "usb4",
+        "media-accel"
+      ],
+      "laptop_traits": [
+        "input-mtp",
+        "camera-sensors"
+      ],
+      "imac_traits": [],
+      "aura_make_flags": [
+        "USE_CLANG=1",
+        "RELEASE=1",
+        "CHAINLOADING=1",
+        "ESP_STAGE2=1",
+        "WINDOWS=1",
+        "WINDOWS_TOUCHID=1",
+        "BUILDSTD=1"
+      ],
+      "aura_hint": "make USE_CLANG=1 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 WINDOWS=1 WINDOWS_TOUCHID=1 BUILDSTD=1 (unified Aura EL2; T6034 AIC3 + FEAT_NV2)"
+    },
+    "t6032": {
+      "soc": "T6032",
+      "marketing_chip": "M3 Ultra",
+      "generation": "M3",
+      "nvme_storage_service": "AppleNvmeSart3",
+      "nvme_storage_id": "NTAS2003",
+      "nvme_boot_sart": "sart3",
+      "traits": [
+        "wireless-bcm",
+        "audio-mca",
+        "usb4",
+        "media-accel"
+      ],
+      "laptop_traits": [],
+      "imac_traits": [],
+      "aura_make_flags": [
+        "USE_CLANG=1",
+        "RELEASE=1",
+        "CHAINLOADING=1",
+        "ESP_STAGE2=1",
+        "WINDOWS=1",
+        "BUILDSTD=1"
+      ],
+      "aura_hint": "make USE_CLANG=1 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 WINDOWS=1 BUILDSTD=1 (unified Aura EL2; T6032 dual-die AIC3 + FEAT_NV2)"
+    },
+    "t8132": {
+      "soc": "T8132",
+      "marketing_chip": "M4",
+      "generation": "M4",
+      "nvme_storage_service": "AppleNvmeSart3",
+      "nvme_storage_id": "NTAS2003",
+      "nvme_boot_sart": "sart3",
+      "traits": [
+        "wireless-bcm",
+        "audio-aop",
+        "usb4",
+        "media-accel"
+      ],
+      "laptop_traits": [
+        "input-mtp",
+        "camera-sensors"
+      ],
+      "imac_traits": [
+        "camera-sensors"
+      ],
+      "aura_make_flags": [
+        "USE_CLANG=1",
+        "RELEASE=1",
+        "CHAINLOADING=1",
+        "ESP_STAGE2=1",
+        "WINDOWS=1",
+        "WINDOWS_TOUCHID=1",
+        "BUILDSTD=1"
+      ],
+      "aura_hint": "make USE_CLANG=1 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 WINDOWS=1 WINDOWS_TOUCHID=1 BUILDSTD=1 (unified Aura EL2; T8132 42-bit vGIC + AIC3 + FEAT_NV2)"
+    },
+    "t6040": {
+      "soc": "T6040",
+      "marketing_chip": "M4 Pro",
+      "generation": "M4",
+      "nvme_storage_service": "AppleNvmeSart3",
+      "nvme_storage_id": "NTAS2003",
+      "nvme_boot_sart": "sart3",
+      "traits": [
+        "wireless-bcm",
+        "audio-aop",
+        "usb4",
+        "media-accel"
+      ],
+      "laptop_traits": [
+        "input-mtp",
+        "camera-sensors"
+      ],
+      "imac_traits": [],
+      "aura_make_flags": [
+        "USE_CLANG=1",
+        "RELEASE=1",
+        "CHAINLOADING=1",
+        "ESP_STAGE2=1",
+        "WINDOWS=1",
+        "WINDOWS_TOUCHID=1",
+        "BUILDSTD=1"
+      ],
+      "aura_hint": "make USE_CLANG=1 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 WINDOWS=1 WINDOWS_TOUCHID=1 BUILDSTD=1 (unified Aura EL2; T6040 42-bit vGIC + AIC3 + FEAT_NV2)"
+    },
+    "t6041": {
+      "soc": "T6041",
+      "marketing_chip": "M4 Max",
+      "generation": "M4",
+      "nvme_storage_service": "AppleNvmeSart3",
+      "nvme_storage_id": "NTAS2003",
+      "nvme_boot_sart": "sart3",
+      "traits": [
+        "wireless-bcm",
+        "audio-aop",
+        "usb4",
+        "media-accel"
+      ],
+      "laptop_traits": [
+        "input-mtp",
+        "camera-sensors"
+      ],
+      "imac_traits": [],
+      "aura_make_flags": [
+        "USE_CLANG=1",
+        "RELEASE=1",
+        "CHAINLOADING=1",
+        "ESP_STAGE2=1",
+        "WINDOWS=1",
+        "WINDOWS_TOUCHID=1",
+        "BUILDSTD=1"
+      ],
+      "aura_hint": "make USE_CLANG=1 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 WINDOWS=1 WINDOWS_TOUCHID=1 BUILDSTD=1 (unified Aura EL2; T6041 42-bit vGIC + AIC3 + FEAT_NV2)"
+    },
+    "t8140": {
+      "soc": "T8140",
+      "marketing_chip": "A18 Pro",
+      "generation": "A18",
+      "nvme_storage_service": "AppleNvmeSart3",
+      "nvme_storage_id": "NTAS2003",
+      "nvme_boot_sart": "sart3",
+      "traits": [
+        "wireless-none",
+        "audio-aop",
+        "media-accel"
+      ],
+      "laptop_traits": [
+        "input-mtp",
+        "camera-sensors"
+      ],
+      "imac_traits": [],
+      "aura_make_flags": [
+        "USE_CLANG=1",
+        "RELEASE=1",
+        "CHAINLOADING=1",
+        "ESP_STAGE2=1",
+        "WINDOWS=1",
+        "WINDOWS_TOUCHID=1",
+        "BUILDSTD=1"
+      ],
+      "aura_hint": "make USE_CLANG=1 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 WINDOWS=1 WINDOWS_TOUCHID=1 BUILDSTD=1 (unified Aura EL2; T8140 AIC3 + SPTM)"
+    },
+    "t8142": {
+      "soc": "T8142",
+      "marketing_chip": "M5",
+      "generation": "M5",
+      "nvme_storage_service": "AppleNvmeSart3",
+      "nvme_storage_id": "NTAS2003",
+      "nvme_boot_sart": "sart3",
+      "traits": [
+        "wireless-centauri",
+        "audio-aop",
+        "usb4",
+        "media-accel"
+      ],
+      "laptop_traits": [
+        "input-mtp",
+        "camera-sensors"
+      ],
+      "imac_traits": [],
+      "aura_make_flags": [
+        "USE_CLANG=1",
+        "RELEASE=1",
+        "CHAINLOADING=1",
+        "ESP_STAGE2=1",
+        "WINDOWS=1",
+        "WINDOWS_AUDIO=1",
+        "WINDOWS_TOUCHID=1",
+        "BUILDSTD=1"
+      ],
+      "aura_hint": "make USE_CLANG=1 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 WINDOWS=1 WINDOWS_AUDIO=1 WINDOWS_TOUCHID=1 BUILDSTD=1 (unified Aura EL2; T8142 AIC3 + FEAT_NV2)"
+    },
+    "t6050": {
+      "soc": "T6050",
+      "marketing_chip": "M5 Pro",
+      "generation": "M5",
+      "nvme_storage_service": "AppleNvmeSart4",
+      "nvme_storage_id": "NTAS2004",
+      "nvme_boot_sart": "sart4",
+      "traits": [
+        "wireless-centauri",
+        "audio-aop",
+        "usb4",
+        "media-accel"
+      ],
+      "laptop_traits": [
+        "input-mtp",
+        "camera-sensors"
+      ],
+      "imac_traits": [],
+      "aura_make_flags": [
+        "USE_CLANG=1",
+        "RELEASE=1",
+        "CHAINLOADING=1",
+        "ESP_STAGE2=1",
+        "WINDOWS=1",
+        "WINDOWS_TOUCHID=1",
+        "BUILDSTD=1"
+      ],
+      "aura_hint": "make USE_CLANG=1 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 WINDOWS=1 WINDOWS_TOUCHID=1 BUILDSTD=1 (unified Aura EL2; T6050 AIC3 + TB5 + FEAT_NV2)"
+    },
+    "t6051": {
+      "soc": "T6051",
+      "marketing_chip": "M5 Max",
+      "generation": "M5",
+      "nvme_storage_service": "AppleNvmeSart4",
+      "nvme_storage_id": "NTAS2004",
+      "nvme_boot_sart": "sart4",
+      "traits": [
+        "wireless-centauri",
+        "audio-aop",
+        "usb4",
+        "media-accel"
+      ],
+      "laptop_traits": [
+        "input-mtp",
+        "camera-sensors"
+      ],
+      "imac_traits": [],
+      "aura_make_flags": [
+        "USE_CLANG=1",
+        "RELEASE=1",
+        "CHAINLOADING=1",
+        "ESP_STAGE2=1",
+        "WINDOWS=1",
+        "WINDOWS_TOUCHID=1",
+        "BUILDSTD=1"
+      ],
+      "aura_hint": "make USE_CLANG=1 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 WINDOWS=1 WINDOWS_TOUCHID=1 BUILDSTD=1 (unified Aura EL2; T6051 AIC3 + TB5 + FEAT_NV2)"
+    },
+    "t8152": {
+      "soc": "T8152",
+      "marketing_chip": "M6",
+      "generation": "M6",
+      "nvme_storage_service": "AppleNvmeSart4",
+      "nvme_storage_id": "NTAS2004",
+      "nvme_boot_sart": "sart4",
+      "traits": [
+        "wireless-centauri",
+        "audio-aop",
+        "usb4",
+        "media-accel"
+      ],
+      "laptop_traits": [
+        "input-mtp",
+        "camera-sensors"
+      ],
+      "imac_traits": [],
+      "aura_make_flags": [
+        "USE_CLANG=1",
+        "RELEASE=1",
+        "CHAINLOADING=1",
+        "ESP_STAGE2=1",
+        "WINDOWS=1",
+        "WINDOWS_TOUCHID=1",
+        "FILE_LIMIT=0x200000",
+        "BUILDSTD=1"
+      ],
+      "aura_hint": "make USE_CLANG=1 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 WINDOWS=1 WINDOWS_TOUCHID=1 FILE_LIMIT=0x200000 BUILDSTD=1 (unified Aura EL2; T8152 AIC3 + FEAT_NV2)"
+    }
+  }
+}
