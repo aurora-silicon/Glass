@@ -59,6 +59,21 @@ static double RefPqOetf(double y)
     return pow((c1 + c2 * ym1) / (1.0 + c3 * ym1), m2);
 }
 
+static double RefPqEotf(double v)
+{
+    const double m1 = 2610.0 / 16384.0;
+    const double m2 = 2523.0 / 4096.0 * 128.0;
+    const double c1 = 3424.0 / 4096.0;
+    const double c2 = 2413.0 / 4096.0 * 32.0;
+    const double c3 = 2392.0 / 4096.0 * 32.0;
+    if (v <= 0.0) return 0.0;
+    if (v >= 1.0) return 1.0;
+    double vp = pow(v, 1.0 / m2);
+    double num = (vp > c1) ? (vp - c1) : 0.0;
+    double den = c2 - c3 * vp;
+    return pow(num / den, 1.0 / m1);
+}
+
 static void TestColorModeSelection(void)
 {
     APPLE_DISPEXT_COLOR_INFO info;
@@ -74,15 +89,19 @@ static void TestColorModeSelection(void)
     info.Modes[3]  = (APPLE_DISPEXT_COLOR_MODE){1, 1, 1, 1, 48, 0};
     info.Modes[4]  = (APPLE_DISPEXT_COLOR_MODE){1, 1, 1, 1, 32, 0};
     info.Modes[8]  = (APPLE_DISPEXT_COLOR_MODE){1, 3, 2, 1, 40, 0};
+    info.Modes[9]  = (APPLE_DISPEXT_COLOR_MODE){1, 3, 1, 1, 40, 0};
+    info.Modes[11] = (APPLE_DISPEXT_COLOR_MODE){1, 1, 1, 1, 40, 0};
     info.Modes[12] = (APPLE_DISPEXT_COLOR_MODE){1, 1, 2, 1, 40, 0};
     info.Modes[14] = (APPLE_DISPEXT_COLOR_MODE){1, 3, 2, 4, 48, 0};
 
     IddExtSelectColorModes(&info, &caps);
     CHECK(caps.HasColorInfo == 1u, "live 4K144 has color info");
     CHECK(caps.SdrColorIdx == 4u, "live 4K144 selects SDR idx 4");
+    CHECK(caps.Sdr10Supported == 1u, "live 4K144 supports 10bpc SDR");
+    CHECK(caps.Sdr10ColorIdx == 11u, "live 4K144 prefers BT.709 col=1 10bpc SDR idx 11 over idx 9");
     CHECK(caps.HdrSupported == 1u, "live 4K144 supports HDR10");
     CHECK(caps.HdrColorIdx == 8u, "live 4K144 prefers 10bpc bpp=40 col=3 idx 8 over 12bpc idx 1");
-    CHECK(caps.HdrLayerColorspace == 3u, "live 4K144 layer colorspace = 3");
+    CHECK(caps.HdrLayerColorspace == 2u, "live 4K144 layer colorspace = 2 (ASI_DCP_CLR_BT2020)");
     CHECK(caps.HdrBpp == 40u, "live 4K144 HDR bpp = 40");
 
     /* Vector 2: legacy DCP FW where BT.2020 is col=2 */
@@ -92,6 +111,7 @@ static void TestColorModeSelection(void)
     info.Modes[0] = (APPLE_DISPEXT_COLOR_MODE){1, 1, 1, 1, 32, 0};
     info.Modes[1] = (APPLE_DISPEXT_COLOR_MODE){1, 2, 2, 1, 40, 0};
     IddExtSelectColorModes(&info, &caps);
+    CHECK(caps.Sdr10Supported == 0u, "legacy col=2 without 40bpp SDR has Sdr10Supported=0");
     CHECK(caps.HdrSupported == 1u, "legacy col=2 supports HDR");
     CHECK(caps.HdrColorIdx == 1u, "legacy col=2 selects idx 1");
     CHECK(caps.HdrLayerColorspace == 2u, "legacy col=2 layer cs = 2");
@@ -103,6 +123,7 @@ static void TestColorModeSelection(void)
     info.Modes[0] = (APPLE_DISPEXT_COLOR_MODE){1, 1, 1, 1, 32, 0};
     info.Modes[1] = (APPLE_DISPEXT_COLOR_MODE){1, 1, 1, 3, 32, 0};
     IddExtSelectColorModes(&info, &caps);
+    CHECK(caps.Sdr10Supported == 0u, "SDR-only monitor has Sdr10Supported=0");
     CHECK(caps.HdrSupported == 0u, "SDR-only monitor has HdrSupported=0");
     CHECK(caps.SdrColorIdx == 0u, "SDR-only selects idx 0");
 }
@@ -157,6 +178,72 @@ static void TestPqAndConversions(void)
         double ref10 = RefPqOetf(testY[i]) * 1023.0;
         uint32_t got10 = IddExtLookupPq10(&luts, (float)testY[i]);
         CHECK(fabs((double)got10 - ref10) <= 1.5, "PQ LUT within 1.5 LSB of ST 2084");
+
+        /* Verify double-PQ compensation: PQ_EOTF(Pq2Lut[y]/1023) recovers PQ_OETF(y) */
+        uint32_t gotPq2 = IddExtLookupPq2(&luts, (float)testY[i]);
+        double wirePq = RefPqEotf((double)gotPq2 / 1023.0);
+        CHECK(fabs(wirePq - RefPqOetf(testY[i])) <= 0.005,
+              "Pq2Lut roundtrips through dcpext PQ_EOTF to exact ST 2084 wire PQ");
+    }
+
+    /* Verify DCP iBoot HDR10 double-PQ FP16, R10A2, BGRA, and 10-bit SDR conversions */
+    {
+        uint16_t src[4 * 4];
+        uint32_t dst[4];
+        float vals[4][3] = {
+            { 0.0f, 0.0f, 0.0f },
+            { 1.0f, 1.0f, 1.0f },     /* 80 nits -> ~945/1023 PQ2 */
+            { 12.5f, 12.5f, 12.5f },  /* 1000 nits -> ~992/1023 PQ2 */
+            { 125.0f, 125.0f, 125.0f }/* 10000 nits -> 1023/1023 PQ2 */
+        };
+        for (i = 0u; i < 4u; i++) {
+            src[i * 4 + 0] = FloatToFp16(vals[i][0]);
+            src[i * 4 + 1] = FloatToFp16(vals[i][1]);
+            src[i * 4 + 2] = FloatToFp16(vals[i][2]);
+            src[i * 4 + 3] = FloatToFp16(1.0f);
+        }
+        IddExtConvertFp16ScRgbToW30RDcpHdr(&luts, (const uint8_t *)src, sizeof(src),
+                                           (uint8_t *)dst, sizeof(dst), 4u, 1u);
+        CHECK(dst[0] == 0xC0000000u, "DCP HDR black -> W30R 0");
+        {
+            uint32_t r80 = (dst[1] >> 20) & 0x3FFu;
+            uint32_t r1k = (dst[2] >> 20) & 0x3FFu;
+            CHECK(r80 >= 943u && r80 <= 947u, "DCP HDR 80-nit white -> ~945/1023 PQ2");
+            CHECK(r1k >= 990u && r1k <= 994u, "DCP HDR 1000-nit white -> ~992/1023 PQ2");
+        }
+        CHECK(dst[3] == 0xFFFFFFFFu, "DCP HDR 10000-nit white -> 1023/1023/1023 PQ2");
+
+        /* R10A2 PQ (769 = 1000 nits) -> W30R PQ2 (~992) */
+        uint32_t r10Src = (3u << 30) | (769u << 20) | (497u << 10) | 0u; /* R=0, G=497, B=769 */
+        uint32_t r10Dst = 0u;
+        IddExtConvertR10G10B10A2PqToW30RDcpHdr(&luts, (const uint8_t *)&r10Src, 4u,
+                                               (uint8_t *)&r10Dst, 4u, 1u, 1u);
+        CHECK(((r10Dst >> 20) & 0x3FFu) == 0u &&
+              ((r10Dst >> 10) & 0x3FFu) >= 943u && ((r10Dst >> 10) & 0x3FFu) <= 947u &&
+              (r10Dst & 0x3FFu) >= 990u && (r10Dst & 0x3FFu) <= 994u,
+              "R10A2 PQ -> DCP HDR W30R double-PQ accurate");
+
+        /* BGRA white (80 nits) -> W30R PQ2 (~945) */
+        uint32_t bgraW = 0xFFFFFFFFu;
+        uint32_t bgraDst = 0u;
+        IddExtConvertBgraToW30RDcpHdr(&luts, (const uint8_t *)&bgraW, 4u,
+                                      (uint8_t *)&bgraDst, 4u, 1u, 1u);
+        CHECK(((bgraDst >> 20) & 0x3FFu) >= 943u && ((bgraDst >> 20) & 0x3FFu) <= 947u,
+              "BGRA white -> DCP HDR 80-nit PQ2");
+
+        /* FP16 SDR -> 10-bit sRGB W30R */
+        uint16_t sdrSrc[2 * 4] = {
+            FloatToFp16(0.0f), FloatToFp16(0.0f), FloatToFp16(0.0f), FloatToFp16(1.0f),
+            FloatToFp16(0.5f), FloatToFp16(1.0f), FloatToFp16(0.25f), FloatToFp16(1.0f),
+        };
+        uint32_t sdrDst[2];
+        IddExtConvertFp16ScRgbToW30RSdr(&luts, (const uint8_t *)sdrSrc, sizeof(sdrSrc),
+                                        (uint8_t *)sdrDst, sizeof(sdrDst), 2u, 1u);
+        CHECK(sdrDst[0] == 0xC0000000u, "FP16 10-bit SDR black -> 0xC0000000");
+        CHECK(((sdrDst[1] >> 20) & 0x3FFu) >= 750u && ((sdrDst[1] >> 20) & 0x3FFu) <= 758u &&
+              ((sdrDst[1] >> 10) & 0x3FFu) == 1023u &&
+              (sdrDst[1] & 0x3FFu) >= 546u && (sdrDst[1] & 0x3FFu) <= 554u,
+              "FP16 10-bit SDR sRGB curve accurate");
     }
 
     /* Verify scRGB FP16 -> BT.2020 ST 2084 PQ W30R pixel conversion:

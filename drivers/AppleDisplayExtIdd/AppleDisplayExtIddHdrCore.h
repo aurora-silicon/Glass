@@ -37,6 +37,7 @@ typedef int32_t  idd_i32x4_t __attribute__((ext_vector_type(4)));
 #define IDD_DCP_ENC_RGB         1u
 #define IDD_DCP_ENC_YCBCR_444   3u
 #define IDD_DCP_LAYER_CS_SDR    2u
+#define IDD_DCP_LAYER_CS_BT2020 2u
 
 #define IDD_EDID_SDR_SIZE       128u
 #define IDD_EDID_HDR_SIZE       256u
@@ -53,6 +54,8 @@ typedef int32_t  idd_i32x4_t __attribute__((ext_vector_type(4)));
 typedef struct _IDD_EXT_COLOR_CAPS {
     uint32_t HasColorInfo;
     uint32_t SdrColorIdx;
+    uint32_t Sdr10Supported;
+    uint32_t Sdr10ColorIdx;
     uint32_t HdrSupported;
     uint32_t HdrColorIdx;
     uint32_t HdrLayerColorspace;
@@ -62,8 +65,12 @@ typedef struct _IDD_EXT_COLOR_CAPS {
 typedef struct _IDD_EXT_HDR_LUTS {
     uint32_t Initialized;
     float    Fp16ToFloat[65536];
-    uint16_t PqLut[IDD_LUT_SIZE];   /* linear [0, 1] (1.0 = 10000 nits) -> ST 2084 PQ [0..1023] */
-    uint8_t  SrgbLut[IDD_LUT_SIZE]; /* linear [0, 1] (1.0 = 80 nits)    -> sRGB [0..255] */
+    uint16_t PqLut[IDD_LUT_SIZE];    /* linear [0, 1] (1.0 = 10000 nits) -> ST 2084 PQ [0..1023] */
+    uint16_t Pq2Lut[IDD_LUT_SIZE];   /* linear [0, 1] -> PQ(PQ(y)) [0..1023] for dcpext iBoot SET_SURFACE(Eotf=2) */
+    uint16_t Srgb10Lut[IDD_LUT_SIZE];/* linear [0, 1] (1.0 = SDR white)  -> 10-bit sRGB [0..1023] */
+    uint16_t Pq10ToPq2[1024];        /* 10-bit ST 2084 PQ [0..1023]      -> PQ(pq) [0..1023] */
+    uint16_t Srgb8ToPq2[256];        /* 8-bit sRGB [0..255] (80 nits)    -> PQ(PQ(y)) [0..1023] */
+    uint8_t  SrgbLut[IDD_LUT_SIZE];  /* linear [0, 1] (1.0 = 80 nits)    -> 8-bit sRGB [0..255] */
 } IDD_EXT_HDR_LUTS;
 
 static __inline uint32_t IddExtFloatToBits(float f)
@@ -261,18 +268,57 @@ static __inline void IddExtInitHdrLuts(IDD_EXT_HDR_LUTS *Luts)
         uint32_t bits = IDD_LUT_MIN_EXP_BITS + (i << IDD_LUT_SHIFT);
         double y = (i == 0u) ? 0.0 : (double)IddExtBitsToFloat(bits);
         double pq = IddExtSt2084PqOetfD(y);
+        /*
+         * On Apple DCP external iBoot (disp0-service) firmware, SET_SURFACE
+         * with layer.eotf = EOTF_GAMMA_HDR (2) decodes the layer through
+         * ST 2084 PQ_EOTF without re-applying PQ_OETF on output. Pre-encoding
+         * PQ(PQ(y)) cancels the input decode so the DisplayPort wire carries
+         * exact ST 2084 PQ(y) across 0.005..10000 nits.
+         */
+        double pq2 = IddExtSt2084PqOetfD(pq);
         double sr = IddExtSrgbOetfD(y);
-        int pq10 = (int)(pq * 1023.0 + 0.5);
-        int sr8  = (int)(sr * 255.0 + 0.5);
+        int pq10  = (int)(pq  * 1023.0 + 0.5);
+        int pq210 = (int)(pq2 * 1023.0 + 0.5);
+        int sr10  = (int)(sr  * 1023.0 + 0.5);
+        int sr8   = (int)(sr  * 255.0  + 0.5);
         if (pq10 < 0) pq10 = 0;
         if (pq10 > 1023) pq10 = 1023;
+        if (pq210 < 0) pq210 = 0;
+        if (pq210 > 1023) pq210 = 1023;
+        if (sr10 < 0) sr10 = 0;
+        if (sr10 > 1023) sr10 = 1023;
         if (sr8 < 0) sr8 = 0;
         if (sr8 > 255) sr8 = 255;
         Luts->PqLut[i] = (uint16_t)pq10;
+        Luts->Pq2Lut[i] = (uint16_t)pq210;
+        Luts->Srgb10Lut[i] = (uint16_t)sr10;
         Luts->SrgbLut[i] = (uint8_t)sr8;
+    }
+    for (i = 0u; i < 1024u; i++) {
+        double p = (double)i / 1023.0;
+        int pq2 = (int)(IddExtSt2084PqOetfD(p) * 1023.0 + 0.5);
+        if (pq2 < 0) pq2 = 0;
+        if (pq2 > 1023) pq2 = 1023;
+        Luts->Pq10ToPq2[i] = (uint16_t)pq2;
+    }
+    for (i = 0u; i < 256u; i++) {
+        double s = (double)i / 255.0;
+        double lin = (s <= 0.04045) ? (s / 12.92) : IddExtPowD((s + 0.055) / 1.055, 2.4);
+        double pq1 = IddExtSt2084PqOetfD(lin * (80.0 / 10000.0));
+        int pq2 = (int)(IddExtSt2084PqOetfD(pq1) * 1023.0 + 0.5);
+        if (pq2 < 0) pq2 = 0;
+        if (pq2 > 1023) pq2 = 1023;
+        Luts->Srgb8ToPq2[i] = (uint16_t)pq2;
     }
     Luts->PqLut[0] = 0u;
     Luts->PqLut[IDD_LUT_SIZE - 1u] = 1023u;
+    Luts->Pq2Lut[0] = 0u;
+    Luts->Pq2Lut[IDD_LUT_SIZE - 1u] = 1023u;
+    Luts->Srgb10Lut[0] = 0u;
+    Luts->Srgb10Lut[IDD_LUT_SIZE - 1u] = 1023u;
+    Luts->Pq10ToPq2[0] = 0u;
+    Luts->Pq10ToPq2[1023] = 1023u;
+    Luts->Srgb8ToPq2[0] = 0u;
     Luts->SrgbLut[0] = 0u;
     Luts->SrgbLut[IDD_LUT_SIZE - 1u] = 255u;
     Luts->Initialized = 1u;
@@ -298,6 +344,44 @@ static __inline uint32_t IddExtLookupPq10(const IDD_EXT_HDR_LUTS *Luts, float y)
     return (uint32_t)Luts->PqLut[(bits - IDD_LUT_MIN_EXP_BITS + (1u << (IDD_LUT_SHIFT - 1u))) >> IDD_LUT_SHIFT];
 }
 
+static __inline uint32_t IddExtLookupPq2(const IDD_EXT_HDR_LUTS *Luts, float y)
+{
+    uint32_t bits;
+    if (y <= 0.0f) {
+        return 0u;
+    }
+    if (y >= 1.0f) {
+        return 1023u;
+    }
+    bits = IddExtFloatToBits(y);
+    if (bits <= IDD_LUT_MIN_EXP_BITS) {
+        return 0u;
+    }
+    if (bits >= IDD_LUT_MAX_EXP_BITS) {
+        return 1023u;
+    }
+    return (uint32_t)Luts->Pq2Lut[(bits - IDD_LUT_MIN_EXP_BITS + (1u << (IDD_LUT_SHIFT - 1u))) >> IDD_LUT_SHIFT];
+}
+
+static __inline uint32_t IddExtLookupSrgb10(const IDD_EXT_HDR_LUTS *Luts, float y)
+{
+    uint32_t bits;
+    if (y <= 0.0f) {
+        return 0u;
+    }
+    if (y >= 1.0f) {
+        return 1023u;
+    }
+    bits = IddExtFloatToBits(y);
+    if (bits <= IDD_LUT_MIN_EXP_BITS) {
+        return 0u;
+    }
+    if (bits >= IDD_LUT_MAX_EXP_BITS) {
+        return 1023u;
+    }
+    return (uint32_t)Luts->Srgb10Lut[(bits - IDD_LUT_MIN_EXP_BITS + (1u << (IDD_LUT_SHIFT - 1u))) >> IDD_LUT_SHIFT];
+}
+
 static __inline uint32_t IddExtLookupSrgb8(const IDD_EXT_HDR_LUTS *Luts, float y)
 {
     uint32_t bits;
@@ -318,9 +402,12 @@ static __inline uint32_t IddExtLookupSrgb8(const IDD_EXT_HDR_LUTS *Luts, float y
 }
 
 /*
- * Inspect dcpext GET_COLOR_INFO modes and pick the best SDR 8bpc RGB mode and
- * best HDR10 PQ 10/12bpc RGB mode (preferring 10bpc bpp=40 BT.2020 col=3 or
- * col=2 for maximum 4K 144Hz DP bandwidth headroom).
+ * Inspect dcpext GET_COLOR_INFO modes and pick the best SDR 8bpc RGB mode,
+ * optional SDR 10bpc RGB mode (bpp=40), and best HDR10 PQ 10/12bpc RGB mode
+ * (preferring 10bpc bpp=40 BT.2020 col=3 or col=2 for maximum 4K 144Hz DP
+ * bandwidth headroom). Layer colorspace for BT.2020 HDR10 is always 2
+ * (ASI_DCP_CLR_BT2020) because dcp_layer_t.colorspace uses enum
+ * asi_dcp_colorimetry (2=BT.2020, 3=DCI-P3).
  */
 static __inline void IddExtSelectColorModes(
     const APPLE_DISPEXT_COLOR_INFO *Info,
@@ -328,7 +415,8 @@ static __inline void IddExtSelectColorModes(
 {
     uint32_t i, count;
     uint32_t bestSdrScore = 0u, bestSdrIdx = 0u;
-    uint32_t bestHdrScore = 0u, bestHdrIdx = 0u, bestHdrCs = 3u, bestHdrBpp = 0u;
+    uint32_t bestSdr10Score = 0u, bestSdr10Idx = 0u;
+    uint32_t bestHdrScore = 0u, bestHdrIdx = 0u, bestHdrBpp = 0u;
 
     memset(Out, 0, sizeof(*Out));
     if (Info == NULL || Info->ColorModeCount == 0u) {
@@ -348,7 +436,7 @@ static __inline void IddExtSelectColorModes(
             continue;
         }
 
-        /* SDR selection */
+        /* SDR 8bpc selection */
         {
             uint32_t s = 0u;
             if (m->Encoding == IDD_DCP_ENC_RGB && m->Eotf == IDD_DCP_EOTF_SDR) {
@@ -365,8 +453,19 @@ static __inline void IddExtSelectColorModes(
             }
         }
 
+        /* SDR 10bpc selection (RGB, EOTF=1, bpp=40, preferring BT.709 col=1) */
+        if (m->Encoding == IDD_DCP_ENC_RGB &&
+            m->Eotf == IDD_DCP_EOTF_SDR &&
+            m->Bpp == 40u) {
+            uint32_t s10 = (m->Colorimetry == 1u) ? 200u : 100u;
+            if (s10 > bestSdr10Score) {
+                bestSdr10Score = s10;
+                bestSdr10Idx = i;
+            }
+        }
+
         /* HDR10 PQ selection: require RGB, EOTF=2 (ST 2084 PQ), >= 10bpc (bpp >= 40).
-         * On macOS 26/27 DCP FW, BT.2020 colorimetry is col=3 (older m1n1 FW uses col=2). */
+         * On macOS 26/27 DCP FW, BT.2020 color mode uses col=3 (older m1n1 FW uses col=2). */
         if (m->Encoding == IDD_DCP_ENC_RGB &&
             m->Eotf == IDD_DCP_EOTF_HDR_PQ &&
             m->Bpp >= 40u) {
@@ -381,17 +480,20 @@ static __inline void IddExtSelectColorModes(
             if (h > bestHdrScore) {
                 bestHdrScore = h;
                 bestHdrIdx = i;
-                bestHdrCs = (m->Colorimetry == 3u || m->Colorimetry == 2u) ? m->Colorimetry : 3u;
                 bestHdrBpp = m->Bpp;
             }
         }
     }
 
     Out->SdrColorIdx = bestSdrIdx;
+    if (bestSdr10Score > 0u) {
+        Out->Sdr10Supported = 1u;
+        Out->Sdr10ColorIdx = bestSdr10Idx;
+    }
     if (bestHdrScore > 0u) {
         Out->HdrSupported = 1u;
         Out->HdrColorIdx = bestHdrIdx;
-        Out->HdrLayerColorspace = bestHdrCs;
+        Out->HdrLayerColorspace = IDD_DCP_LAYER_CS_BT2020;
         Out->HdrBpp = bestHdrBpp;
     }
 }
@@ -695,6 +797,184 @@ static __inline void IddExtConvertFp16ScRgbToBgraSdr(
             uint32_t b8 = IddExtLookupSrgb8(Luts, fp16[sRow[2]]);
             dRow[x] = 0xFF000000u | (r8 << 16) | (g8 << 8) | b8;
             sRow += 4;
+        }
+    }
+}
+
+/*
+ * Convert Windows DWM scRGB FP16 (linear BT.709, 1.0 = 80 nits, 125.0 = 10000 nits)
+ * to DCP iBoot HDR10 W30R (BT.2020 double-PQ PQ(PQ(Y))) so dcpext's input
+ * PQ_EOTF yields exact ST 2084 PQ(Y) on the DisplayPort wire.
+ */
+static __inline void IddExtConvertFp16ScRgbToW30RDcpHdr(
+    const IDD_EXT_HDR_LUTS *Luts,
+    const uint8_t *Src, uint32_t SrcPitch,
+    uint8_t *Dst, uint32_t DstPitch,
+    uint32_t Width, uint32_t Height)
+{
+    static const float m00 = 0.0050192312f, m01 = 0.0026342640f, m02 = 0.0003465048f;
+    static const float m10 = 0.0005527784f, m11 = 0.0073563232f, m12 = 0.0000908984f;
+    static const float m20 = 0.0001311312f, m21 = 0.0007041064f, m22 = 0.0071647624f;
+    const float *fp16 = Luts->Fp16ToFloat;
+#if IDD_HDR_HAVE_ARM64_SIMD
+    const uint16_t *pq2Lut = Luts->Pq2Lut;
+#endif
+    uint32_t y, x;
+
+    for (y = 0u; y < Height; y++) {
+        const uint16_t *sRow = (const uint16_t *)(Src + (size_t)y * SrcPitch);
+        uint32_t *dRow = (uint32_t *)(Dst + (size_t)y * DstPitch);
+        x = 0u;
+#if IDD_HDR_HAVE_ARM64_SIMD
+        for (; x + 4u <= Width; x += 4u) {
+            idd_f32x4_t r709 = IddExtArm64DecodeFp16x4(sRow[0], sRow[4], sRow[8],  sRow[12]);
+            idd_f32x4_t g709 = IddExtArm64DecodeFp16x4(sRow[1], sRow[5], sRow[9],  sRow[13]);
+            idd_f32x4_t b709 = IddExtArm64DecodeFp16x4(sRow[2], sRow[6], sRow[10], sRow[14]);
+            idd_f32x4_t r2020 = r709 * m00 + g709 * m01 + b709 * m02;
+            idd_f32x4_t g2020 = r709 * m10 + g709 * m11 + b709 * m12;
+            idd_f32x4_t b2020 = r709 * m20 + g709 * m21 + b709 * m22;
+            idd_u32x4_t ri = IddExtArm64LinearToLutIdx4(r2020);
+            idd_u32x4_t gi = IddExtArm64LinearToLutIdx4(g2020);
+            idd_u32x4_t bi = IddExtArm64LinearToLutIdx4(b2020);
+            dRow[x + 0u] = 0xC0000000u | ((uint32_t)pq2Lut[ri[0]] << 20) | ((uint32_t)pq2Lut[gi[0]] << 10) | (uint32_t)pq2Lut[bi[0]];
+            dRow[x + 1u] = 0xC0000000u | ((uint32_t)pq2Lut[ri[1]] << 20) | ((uint32_t)pq2Lut[gi[1]] << 10) | (uint32_t)pq2Lut[bi[1]];
+            dRow[x + 2u] = 0xC0000000u | ((uint32_t)pq2Lut[ri[2]] << 20) | ((uint32_t)pq2Lut[gi[2]] << 10) | (uint32_t)pq2Lut[bi[2]];
+            dRow[x + 3u] = 0xC0000000u | ((uint32_t)pq2Lut[ri[3]] << 20) | ((uint32_t)pq2Lut[gi[3]] << 10) | (uint32_t)pq2Lut[bi[3]];
+            sRow += 16;
+        }
+#endif
+        for (; x < Width; x++) {
+            float r709 = fp16[sRow[0]];
+            float g709 = fp16[sRow[1]];
+            float b709 = fp16[sRow[2]];
+            float r2020 = m00 * r709 + m01 * g709 + m02 * b709;
+            float g2020 = m10 * r709 + m11 * g709 + m12 * b709;
+            float b2020 = m20 * r709 + m21 * g709 + m22 * b709;
+            uint32_t r10 = IddExtLookupPq2(Luts, r2020);
+            uint32_t g10 = IddExtLookupPq2(Luts, g2020);
+            uint32_t b10 = IddExtLookupPq2(Luts, b2020);
+            dRow[x] = 0xC0000000u | (r10 << 20) | (g10 << 10) | b10;
+            sRow += 4;
+        }
+    }
+}
+
+/*
+ * Convert ST 2084 PQ R10G10B10A2_UNORM to DCP iBoot HDR10 W30R (double-PQ).
+ */
+static __inline void IddExtConvertR10G10B10A2PqToW30RDcpHdr(
+    const IDD_EXT_HDR_LUTS *Luts,
+    const uint8_t *Src, uint32_t SrcPitch,
+    uint8_t *Dst, uint32_t DstPitch,
+    uint32_t Width, uint32_t Height)
+{
+    const uint16_t *lut = Luts->Pq10ToPq2;
+    uint32_t y, x;
+
+    for (y = 0u; y < Height; y++) {
+        const uint32_t *sRow = (const uint32_t *)(Src + (size_t)y * SrcPitch);
+        uint32_t *dRow = (uint32_t *)(Dst + (size_t)y * DstPitch);
+        for (x = 0u; x < Width; x++) {
+            uint32_t p = sRow[x];
+            uint32_t r10 = lut[p & 0x3FFu];
+            uint32_t g10 = lut[(p >> 10) & 0x3FFu];
+            uint32_t b10 = lut[(p >> 20) & 0x3FFu];
+            dRow[x] = 0xC0000000u | (r10 << 20) | (g10 << 10) | b10;
+        }
+    }
+}
+
+/*
+ * Convert 8-bit sRGB BGRA to DCP iBoot HDR10 W30R (80-nit double-PQ fallback).
+ */
+static __inline void IddExtConvertBgraToW30RDcpHdr(
+    const IDD_EXT_HDR_LUTS *Luts,
+    const uint8_t *Src, uint32_t SrcPitch,
+    uint8_t *Dst, uint32_t DstPitch,
+    uint32_t Width, uint32_t Height)
+{
+    const uint16_t *lut = Luts->Srgb8ToPq2;
+    uint32_t y, x;
+
+    for (y = 0u; y < Height; y++) {
+        const uint32_t *sRow = (const uint32_t *)(Src + (size_t)y * SrcPitch);
+        uint32_t *dRow = (uint32_t *)(Dst + (size_t)y * DstPitch);
+        for (x = 0u; x < Width; x++) {
+            uint32_t p = sRow[x];
+            uint32_t b10 = lut[p & 0xFFu];
+            uint32_t g10 = lut[(p >> 8) & 0xFFu];
+            uint32_t r10 = lut[(p >> 16) & 0xFFu];
+            dRow[x] = 0xC0000000u | (r10 << 20) | (g10 << 10) | b10;
+        }
+    }
+}
+
+/*
+ * Convert scRGB FP16 (linear BT.709, 1.0 = SDR white) to 10-bit sRGB W30R
+ * for 10-bit SDR / Auto Color Management (WCG) output.
+ */
+static __inline void IddExtConvertFp16ScRgbToW30RSdr(
+    const IDD_EXT_HDR_LUTS *Luts,
+    const uint8_t *Src, uint32_t SrcPitch,
+    uint8_t *Dst, uint32_t DstPitch,
+    uint32_t Width, uint32_t Height)
+{
+    const float *fp16 = Luts->Fp16ToFloat;
+#if IDD_HDR_HAVE_ARM64_SIMD
+    const uint16_t *srgb10Lut = Luts->Srgb10Lut;
+#endif
+    uint32_t y, x;
+
+    for (y = 0u; y < Height; y++) {
+        const uint16_t *sRow = (const uint16_t *)(Src + (size_t)y * SrcPitch);
+        uint32_t *dRow = (uint32_t *)(Dst + (size_t)y * DstPitch);
+        x = 0u;
+#if IDD_HDR_HAVE_ARM64_SIMD
+        for (; x + 4u <= Width; x += 4u) {
+            idd_f32x4_t r709 = IddExtArm64DecodeFp16x4(sRow[0], sRow[4], sRow[8],  sRow[12]);
+            idd_f32x4_t g709 = IddExtArm64DecodeFp16x4(sRow[1], sRow[5], sRow[9],  sRow[13]);
+            idd_f32x4_t b709 = IddExtArm64DecodeFp16x4(sRow[2], sRow[6], sRow[10], sRow[14]);
+            idd_u32x4_t ri = IddExtArm64LinearToLutIdx4(r709);
+            idd_u32x4_t gi = IddExtArm64LinearToLutIdx4(g709);
+            idd_u32x4_t bi = IddExtArm64LinearToLutIdx4(b709);
+            dRow[x + 0u] = 0xC0000000u | ((uint32_t)srgb10Lut[ri[0]] << 20) | ((uint32_t)srgb10Lut[gi[0]] << 10) | (uint32_t)srgb10Lut[bi[0]];
+            dRow[x + 1u] = 0xC0000000u | ((uint32_t)srgb10Lut[ri[1]] << 20) | ((uint32_t)srgb10Lut[gi[1]] << 10) | (uint32_t)srgb10Lut[bi[1]];
+            dRow[x + 2u] = 0xC0000000u | ((uint32_t)srgb10Lut[ri[2]] << 20) | ((uint32_t)srgb10Lut[gi[2]] << 10) | (uint32_t)srgb10Lut[bi[2]];
+            dRow[x + 3u] = 0xC0000000u | ((uint32_t)srgb10Lut[ri[3]] << 20) | ((uint32_t)srgb10Lut[gi[3]] << 10) | (uint32_t)srgb10Lut[bi[3]];
+            sRow += 16;
+        }
+#endif
+        for (; x < Width; x++) {
+            uint32_t r10 = IddExtLookupSrgb10(Luts, fp16[sRow[0]]);
+            uint32_t g10 = IddExtLookupSrgb10(Luts, fp16[sRow[1]]);
+            uint32_t b10 = IddExtLookupSrgb10(Luts, fp16[sRow[2]]);
+            dRow[x] = 0xC0000000u | (r10 << 20) | (g10 << 10) | b10;
+            sRow += 4;
+        }
+    }
+}
+
+/*
+ * Convert 8-bit RGBA (R=[7:0], G=[15:8], B=[23:16]) to 10-bit sRGB W30R.
+ */
+static __inline void IddExtConvertRgbaToW30R(
+    const uint8_t *Src, uint32_t SrcPitch,
+    uint8_t *Dst, uint32_t DstPitch,
+    uint32_t Width, uint32_t Height)
+{
+    uint32_t y, x;
+    for (y = 0u; y < Height; y++) {
+        const uint32_t *sRow = (const uint32_t *)(Src + (size_t)y * SrcPitch);
+        uint32_t *dRow = (uint32_t *)(Dst + (size_t)y * DstPitch);
+        for (x = 0u; x < Width; x++) {
+            uint32_t p = sRow[x];
+            uint32_t r = p & 0xFFu;
+            uint32_t g = (p >> 8) & 0xFFu;
+            uint32_t b = (p >> 16) & 0xFFu;
+            uint32_t r10 = (r << 2) | (r >> 6);
+            uint32_t g10 = (g << 2) | (g >> 6);
+            uint32_t b10 = (b << 2) | (b >> 6);
+            dRow[x] = 0xC0000000u | (r10 << 20) | (g10 << 10) | b10;
         }
     }
 }
