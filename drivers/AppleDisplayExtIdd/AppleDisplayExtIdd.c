@@ -148,6 +148,19 @@ typedef struct _IDD_ADAPTER_CTX {
     IDD_PORT_CTX  Ports[IDD_PORT_COUNT];   /* used in the adapter object's context only */
 } IDD_ADAPTER_CTX, *PIDD_ADAPTER_CTX;
 
+#define IDD_CONV_WORKERS 3u
+
+typedef struct _IDD_CONV_JOB {
+    UINT32        Kind;
+    const UINT8  *Src;
+    UINT32        SrcPitch;
+    UINT8        *Dst;
+    UINT32        DstPitch;
+    UINT32        Width;
+    UINT32        StartY;
+    UINT32        RowCount;
+} IDD_CONV_JOB;
+
 typedef struct _IDD_MONITOR_CTX {
     PIDD_PORT_CTX        PortCtx;
     IDDCX_SWAPCHAIN      SwapChain;
@@ -165,6 +178,12 @@ typedef struct _IDD_MONITOR_CTX {
     UINT32               ConvBufBytes;
     UINT8               *ScaleBuf;
     UINT32               ScaleBufBytes;
+    HANDLE               ConvWorkers[IDD_CONV_WORKERS];
+    HANDLE               ConvStartEvents[IDD_CONV_WORKERS];
+    HANDLE               ConvDoneEvents[IDD_CONV_WORKERS];
+    IDD_CONV_JOB         ConvJobs[IDD_CONV_WORKERS];
+    volatile LONG        ConvStop;
+    BOOL                 ConvPoolReady;
     LUID                 RenderLuid;
     BOOL                 UsingHardwareGpu;
     BOOL                 HasDefaultHdrMeta;
@@ -1048,13 +1067,213 @@ static VOID ScaleBgraAspectFit(
     }
 }
 
+enum {
+    IDD_CONV_NONE          = 0u,
+    IDD_CONV_FP16_TO_W30R  = 1u,
+    IDD_CONV_R10A2_TO_W30R = 2u,
+    IDD_CONV_BGRA_TO_W30R  = 3u,
+    IDD_CONV_FP16_TO_BGRA  = 4u,
+    IDD_CONV_RGBA_TO_BGRA  = 5u,
+};
+
+static VOID ExecuteConvStrip(_In_ const IDD_CONV_JOB *Job)
+{
+    const UINT8 *s;
+    UINT8 *d;
+
+    if (Job == NULL || Job->RowCount == 0u || Job->Width == 0u) {
+        return;
+    }
+    s = Job->Src + (size_t)Job->StartY * Job->SrcPitch;
+    d = Job->Dst + (size_t)Job->StartY * Job->DstPitch;
+    switch (Job->Kind) {
+    case IDD_CONV_FP16_TO_W30R:
+        IddExtConvertFp16ScRgbToW30RPq(
+            &g_HdrLuts, s, Job->SrcPitch, d, Job->DstPitch, Job->Width, Job->RowCount);
+        break;
+    case IDD_CONV_R10A2_TO_W30R:
+        IddExtConvertR10G10B10A2ToW30R(
+            s, Job->SrcPitch, d, Job->DstPitch, Job->Width, Job->RowCount);
+        break;
+    case IDD_CONV_BGRA_TO_W30R:
+        IddExtConvertBgraToW30R(
+            s, Job->SrcPitch, d, Job->DstPitch, Job->Width, Job->RowCount);
+        break;
+    case IDD_CONV_FP16_TO_BGRA:
+        IddExtConvertFp16ScRgbToBgraSdr(
+            &g_HdrLuts, s, Job->SrcPitch, d, Job->DstPitch, Job->Width, Job->RowCount);
+        break;
+    case IDD_CONV_RGBA_TO_BGRA:
+        IddExtConvertRgbaToBgra(
+            s, Job->SrcPitch, d, Job->DstPitch, Job->Width, Job->RowCount);
+        break;
+    default:
+        break;
+    }
+}
+
+typedef struct _IDD_CONV_WORKER_ARG {
+    PIDD_MONITOR_CTX MCtx;
+    UINT32           Slot;
+} IDD_CONV_WORKER_ARG;
+
+static IDD_CONV_WORKER_ARG g_ConvWorkerArgs[IDD_PORT_COUNT][IDD_CONV_WORKERS];
+
+static DWORD WINAPI ConvWorkerThreadProc(LPVOID Param)
+{
+    const IDD_CONV_WORKER_ARG *Arg = (const IDD_CONV_WORKER_ARG *)Param;
+    PIDD_MONITOR_CTX MCtx = Arg->MCtx;
+    UINT32 Slot = Arg->Slot;
+
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    for (;;) {
+        if (WaitForSingleObject(MCtx->ConvStartEvents[Slot], INFINITE) != WAIT_OBJECT_0) {
+            break;
+        }
+        if (InterlockedCompareExchange(&MCtx->ConvStop, 0, 0) != 0) {
+            break;
+        }
+        ExecuteConvStrip(&MCtx->ConvJobs[Slot]);
+        SetEvent(MCtx->ConvDoneEvents[Slot]);
+    }
+    return 0;
+}
+
+static VOID StopConvPool(_Inout_ PIDD_MONITOR_CTX MCtx)
+{
+    UINT32 i;
+
+    InterlockedExchange(&MCtx->ConvStop, 1);
+    for (i = 0u; i < IDD_CONV_WORKERS; i++) {
+        if (MCtx->ConvStartEvents[i] != NULL) {
+            SetEvent(MCtx->ConvStartEvents[i]);
+        }
+    }
+    for (i = 0u; i < IDD_CONV_WORKERS; i++) {
+        if (MCtx->ConvWorkers[i] != NULL) {
+            WaitForSingleObject(MCtx->ConvWorkers[i], 2000);
+            CloseHandle(MCtx->ConvWorkers[i]);
+            MCtx->ConvWorkers[i] = NULL;
+        }
+        if (MCtx->ConvStartEvents[i] != NULL) {
+            CloseHandle(MCtx->ConvStartEvents[i]);
+            MCtx->ConvStartEvents[i] = NULL;
+        }
+        if (MCtx->ConvDoneEvents[i] != NULL) {
+            CloseHandle(MCtx->ConvDoneEvents[i]);
+            MCtx->ConvDoneEvents[i] = NULL;
+        }
+    }
+    MCtx->ConvPoolReady = FALSE;
+    InterlockedExchange(&MCtx->ConvStop, 0);
+}
+
+static BOOL EnsureConvPool(_Inout_ PIDD_MONITOR_CTX MCtx)
+{
+    UINT32 i;
+    UINT32 Port;
+
+    if (MCtx->ConvPoolReady) {
+        return TRUE;
+    }
+    Port = (MCtx->PortCtx != NULL && MCtx->PortCtx->Port < IDD_PORT_COUNT)
+        ? MCtx->PortCtx->Port : 0u;
+    InterlockedExchange(&MCtx->ConvStop, 0);
+    for (i = 0u; i < IDD_CONV_WORKERS; i++) {
+        MCtx->ConvStartEvents[i] = CreateEventW(NULL, FALSE, FALSE, NULL);
+        MCtx->ConvDoneEvents[i]  = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (MCtx->ConvStartEvents[i] == NULL || MCtx->ConvDoneEvents[i] == NULL) {
+            StopConvPool(MCtx);
+            return FALSE;
+        }
+        g_ConvWorkerArgs[Port][i].MCtx = MCtx;
+        g_ConvWorkerArgs[Port][i].Slot = i;
+        MCtx->ConvWorkers[i] = CreateThread(
+            NULL, 0, ConvWorkerThreadProc, &g_ConvWorkerArgs[Port][i], 0, NULL);
+        if (MCtx->ConvWorkers[i] == NULL) {
+            StopConvPool(MCtx);
+            return FALSE;
+        }
+    }
+    MCtx->ConvPoolReady = TRUE;
+    return TRUE;
+}
+
+static VOID RunConversionBand(
+    _Inout_ PIDD_MONITOR_CTX MCtx,
+    UINT32 Kind,
+    _In_ const UINT8 *Src, UINT32 SrcPitch,
+    _Out_ UINT8 *Dst, UINT32 DstPitch,
+    UINT32 Width, UINT32 StartY, UINT32 RowCount)
+{
+    IDD_CONV_JOB LocalJob;
+    UINT32 TotalStrips = IDD_CONV_WORKERS + 1u;
+    UINT32 Chunk, CurY, Rem, i;
+
+    if (RowCount < 256u || !EnsureConvPool(MCtx)) {
+        LocalJob.Kind = Kind;
+        LocalJob.Src = Src;
+        LocalJob.SrcPitch = SrcPitch;
+        LocalJob.Dst = Dst;
+        LocalJob.DstPitch = DstPitch;
+        LocalJob.Width = Width;
+        LocalJob.StartY = StartY;
+        LocalJob.RowCount = RowCount;
+        ExecuteConvStrip(&LocalJob);
+        return;
+    }
+
+    Chunk = RowCount / TotalStrips;
+    CurY = StartY;
+    Rem = RowCount;
+
+    LocalJob.Kind = Kind;
+    LocalJob.Src = Src;
+    LocalJob.SrcPitch = SrcPitch;
+    LocalJob.Dst = Dst;
+    LocalJob.DstPitch = DstPitch;
+    LocalJob.Width = Width;
+    LocalJob.StartY = CurY;
+    LocalJob.RowCount = Chunk;
+    CurY += Chunk;
+    Rem -= Chunk;
+
+    for (i = 0u; i < IDD_CONV_WORKERS; i++) {
+        UINT32 Rows = (i + 1u == IDD_CONV_WORKERS) ? Rem : Chunk;
+        MCtx->ConvJobs[i].Kind = Kind;
+        MCtx->ConvJobs[i].Src = Src;
+        MCtx->ConvJobs[i].SrcPitch = SrcPitch;
+        MCtx->ConvJobs[i].Dst = Dst;
+        MCtx->ConvJobs[i].DstPitch = DstPitch;
+        MCtx->ConvJobs[i].Width = Width;
+        MCtx->ConvJobs[i].StartY = CurY;
+        MCtx->ConvJobs[i].RowCount = Rows;
+        CurY += Rows;
+        Rem -= Rows;
+        SetEvent(MCtx->ConvStartEvents[i]);
+    }
+
+    ExecuteConvStrip(&LocalJob);
+    WaitForMultipleObjects(IDD_CONV_WORKERS, MCtx->ConvDoneEvents, TRUE, INFINITE);
+}
+
+static BOOL IsBgra8CompatibleFormat(DXGI_FORMAT Fmt)
+{
+    return (Fmt == DXGI_FORMAT_B8G8R8A8_UNORM ||
+            Fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+            Fmt == DXGI_FORMAT_B8G8R8X8_UNORM ||
+            Fmt == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
+}
+
 static VOID PresentCpuFrame(
     _Inout_ PIDD_MONITOR_CTX MCtx,
     _In_ const UINT8 *SrcData,
     UINT32 SrcWidth,
     UINT32 SrcHeight,
     UINT32 SrcPitch,
-    DXGI_FORMAT SrcFormat)
+    DXGI_FORMAT SrcFormat,
+    UINT32 DirtyStartY,
+    UINT32 DirtyRowCount)
 {
     if (MCtx->DispExtHandle == INVALID_HANDLE_VALUE) {
         MCtx->DispExtHandle = OpenPort(MCtx->PortCtx->Port);
@@ -1074,61 +1293,66 @@ static VOID PresentCpuFrame(
         const UINT8 *FrameData = SrcData;
         UINT32 FramePitch = SrcPitch;
         BOOL ReadyToPresent = TRUE;
+        UINT32 ConvKind = IDD_CONV_NONE;
         APPLE_DISPEXT_PRESENT_REQ Req;
         DWORD br = 0;
 
+        if (HdrActive) {
+            if (SrcFormat == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                EnsureHdrLutsInitialized();
+                ConvKind = IDD_CONV_FP16_TO_W30R;
+            } else if (SrcFormat == DXGI_FORMAT_R10G10B10A2_UNORM) {
+                ConvKind = IDD_CONV_R10A2_TO_W30R;
+            } else if (IsBgra8CompatibleFormat(SrcFormat)) {
+                ConvKind = IDD_CONV_BGRA_TO_W30R;
+            } else {
+                ReadyToPresent = FALSE;
+            }
+        } else if (!IsBgra8CompatibleFormat(SrcFormat)) {
+            if (SrcFormat == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                EnsureHdrLutsInitialized();
+                ConvKind = IDD_CONV_FP16_TO_BGRA;
+            } else if (SrcFormat == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                       SrcFormat == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
+                ConvKind = IDD_CONV_RGBA_TO_BGRA;
+            } else {
+                ReadyToPresent = FALSE;
+            }
+        }
+
         /* Convert pixel format whenever the swapchain format does not
          * match the active dcpext scanout format (BGRA8 for SDR,
-         * W30R / X2R10G10B10 for HDR10). */
-        if (HdrActive || SrcFormat != DXGI_FORMAT_B8G8R8A8_UNORM) {
+         * W30R / X2R10G10B10 for HDR10). Update only dirty scanlines
+         * in persistent ConvBuf when the backing buffer is already warm. */
+        if (ReadyToPresent && ConvKind != IDD_CONV_NONE) {
             UINT32 ConvPitch = SrcWidth * 4u;
             UINT32 ConvNeeded = ConvPitch * SrcHeight;
+            UINT32 ConvStartY = DirtyStartY;
+            UINT32 ConvRows = DirtyRowCount;
             if (MCtx->ConvBuf == NULL || MCtx->ConvBufBytes < ConvNeeded) {
                 if (MCtx->ConvBuf != NULL) {
                     HeapFree(GetProcessHeap(), 0, MCtx->ConvBuf);
                 }
                 MCtx->ConvBuf = (UINT8 *)HeapAlloc(GetProcessHeap(), 0, ConvNeeded);
                 MCtx->ConvBufBytes = (MCtx->ConvBuf != NULL) ? ConvNeeded : 0u;
+                ConvStartY = 0u;
+                ConvRows = SrcHeight;
             }
             if (MCtx->ConvBuf == NULL) {
                 ReadyToPresent = FALSE;
-            } else if (HdrActive) {
-                if (SrcFormat == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-                    EnsureHdrLutsInitialized();
-                    IddExtConvertFp16ScRgbToW30RPq(
-                        &g_HdrLuts,
-                        SrcData, SrcPitch,
-                        MCtx->ConvBuf, ConvPitch,
-                        SrcWidth, SrcHeight);
-                } else if (SrcFormat == DXGI_FORMAT_R10G10B10A2_UNORM) {
-                    IddExtConvertR10G10B10A2ToW30R(
-                        SrcData, SrcPitch,
-                        MCtx->ConvBuf, ConvPitch,
-                        SrcWidth, SrcHeight);
-                } else if (SrcFormat == DXGI_FORMAT_B8G8R8A8_UNORM) {
-                    IddExtConvertBgraToW30R(
-                        SrcData, SrcPitch,
-                        MCtx->ConvBuf, ConvPitch,
-                        SrcWidth, SrcHeight);
-                } else {
-                    ReadyToPresent = FALSE;
+            } else {
+                if (ConvStartY >= SrcHeight || ConvRows == 0u ||
+                    ConvStartY + ConvRows > SrcHeight) {
+                    ConvStartY = 0u;
+                    ConvRows = SrcHeight;
                 }
+                RunConversionBand(
+                    MCtx, ConvKind,
+                    SrcData, SrcPitch,
+                    MCtx->ConvBuf, ConvPitch,
+                    SrcWidth, ConvStartY, ConvRows);
                 FrameData = MCtx->ConvBuf;
                 FramePitch = ConvPitch;
-            } else {
-                /* SDR wire mode with non-BGRA8 DWM surface (e.g. FP16 WCG) */
-                if (SrcFormat == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-                    EnsureHdrLutsInitialized();
-                    IddExtConvertFp16ScRgbToBgraSdr(
-                        &g_HdrLuts,
-                        SrcData, SrcPitch,
-                        MCtx->ConvBuf, ConvPitch,
-                        SrcWidth, SrcHeight);
-                    FrameData = MCtx->ConvBuf;
-                    FramePitch = ConvPitch;
-                } else {
-                    ReadyToPresent = FALSE;
-                }
             }
         }
 
@@ -1184,6 +1408,10 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
     IDDCX_SWAPCHAIN SwapChain = MCtx->SwapChain;
     BOOL Lost = FALSE;
     BOOL PresentedFirstFrame = FALSE;
+    BOOL PrevHdrActive = FALSE;
+    UINT32 PrevSrcW = 0u;
+    UINT32 PrevSrcH = 0u;
+    DXGI_FORMAT PrevSrcFmt = DXGI_FORMAT_UNKNOWN;
     UINT32 ConsecMapFail = 0u;
 
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
@@ -1207,6 +1435,8 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
             BOOL SkipEmptyFrame = FALSE;
             UINT DirtyRectCount = 0u;
             UINT MoveRegionCount = 0u;
+            RECT DirtyRects[64];
+            UINT DirtyRectsLoaded = 0u;
             HRESULT hr;
 
             memset(&SysBuf, 0, sizeof(SysBuf));
@@ -1257,19 +1487,21 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
             if (PresentedFirstFrame && MoveRegionCount == 0u) {
                 if (DirtyRectCount == 0u) {
                     SkipEmptyFrame = TRUE;
-                } else if (DirtyRectCount == 1u) {
-                    RECT SingleRect;
+                } else if (DirtyRectCount <= ARRAYSIZE(DirtyRects)) {
                     IDARG_IN_GETDIRTYRECTS DrIn;
                     IDARG_OUT_GETDIRTYRECTS DrOut;
-                    memset(&SingleRect, 0, sizeof(SingleRect));
-                    DrIn.DirtyRectInCount = 1u;
-                    DrIn.pDirtyRects = &SingleRect;
+                    DrIn.DirtyRectInCount = DirtyRectCount;
+                    DrIn.pDirtyRects = DirtyRects;
                     memset(&DrOut, 0, sizeof(DrOut));
                     if (SUCCEEDED(IddCxSwapChainGetDirtyRects(MCtx->SwapChain, &DrIn, &DrOut)) &&
-                        DrOut.DirtyRectOutCount == 1u &&
-                        SingleRect.left == 0 && SingleRect.top == 0 &&
-                        SingleRect.right == 0 && SingleRect.bottom == 0) {
-                        SkipEmptyFrame = TRUE;
+                        DrOut.DirtyRectOutCount > 0u &&
+                        DrOut.DirtyRectOutCount <= ARRAYSIZE(DirtyRects)) {
+                        DirtyRectsLoaded = DrOut.DirtyRectOutCount;
+                        if (DirtyRectsLoaded == 1u &&
+                            DirtyRects[0].left == 0 && DirtyRects[0].top == 0 &&
+                            DirtyRects[0].right == 0 && DirtyRects[0].bottom == 0) {
+                            SkipEmptyFrame = TRUE;
+                        }
                     }
                 }
             }
@@ -1280,6 +1512,21 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
             }
 
             if (HasSysBuf) {
+                BOOL CurHdr = (InterlockedCompareExchange(&MCtx->PortCtx->ActiveHdrMode, 0, 0) != 0);
+                UINT32 StartY = 0u, RowCount = SysBuf.Height;
+                if (PresentedFirstFrame && CurHdr == PrevHdrActive &&
+                    SysBuf.Width == PrevSrcW && SysBuf.Height == PrevSrcH &&
+                    SysBuf.Format == PrevSrcFmt && DirtyRectsLoaded > 0u) {
+                    UINT32 MinY = 0u, MaxY = 0u;
+                    if (!IddExtComputeDirtyBand(
+                            (const int32_t *)DirtyRects, DirtyRectsLoaded,
+                            SysBuf.Width, SysBuf.Height, &MinY, &MaxY)) {
+                        IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
+                        continue;
+                    }
+                    StartY = MinY;
+                    RowCount = MaxY - MinY;
+                }
                 ConsecMapFail = 0u;
                 IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
                 PresentCpuFrame(
@@ -1288,8 +1535,14 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
                     SysBuf.Width,
                     SysBuf.Height,
                     SysBuf.Pitch,
-                    SysBuf.Format);
+                    SysBuf.Format,
+                    StartY,
+                    RowCount);
                 PresentedFirstFrame = TRUE;
+                PrevHdrActive = CurHdr;
+                PrevSrcW = SysBuf.Width;
+                PrevSrcH = SysBuf.Height;
+                PrevSrcFmt = SysBuf.Format;
                 continue;
             }
 
@@ -1297,7 +1550,16 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
                 ID3D11Texture2D *SrcTex = NULL;
                 if (SUCCEEDED(IDXGIResource_QueryInterface(AcquiredSurface, &IID_ID3D11Texture2D, (void **)&SrcTex))) {
                     D3D11_TEXTURE2D_DESC Desc;
+                    BOOL CurHdr = (InterlockedCompareExchange(&MCtx->PortCtx->ActiveHdrMode, 0, 0) != 0);
+                    BOOL NeedFullFrame;
+                    UINT32 CopyStartY = 0u;
+                    UINT32 CopyRows = 0u;
                     ID3D11Texture2D_GetDesc(SrcTex, &Desc);
+                    NeedFullFrame = (!PresentedFirstFrame ||
+                                     CurHdr != PrevHdrActive ||
+                                     Desc.Width != PrevSrcW ||
+                                     Desc.Height != PrevSrcH ||
+                                     Desc.Format != PrevSrcFmt);
 
                     if (MCtx->StagingTex == NULL ||
                         MCtx->StagingW != Desc.Width ||
@@ -1319,19 +1581,51 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
                             MCtx->StagingH = Desc.Height;
                             MCtx->StagingFmt = Desc.Format;
                         }
+                        NeedFullFrame = TRUE;
                     }
 
-                    /* Complete CopyResource -> Map(D3D11_MAP_READ) BEFORE releasing
+                    CopyStartY = 0u;
+                    CopyRows = Desc.Height;
+                    if (!NeedFullFrame && DirtyRectsLoaded > 0u) {
+                        UINT32 MinY = 0u, MaxY = 0u;
+                        if (!IddExtComputeDirtyBand(
+                                (const int32_t *)DirtyRects, DirtyRectsLoaded,
+                                Desc.Width, Desc.Height, &MinY, &MaxY)) {
+                            ID3D11Texture2D_Release(SrcTex);
+                            IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
+                            continue;
+                        }
+                        CopyStartY = MinY;
+                        CopyRows = MaxY - MinY;
+                    }
+
+                    /* Complete GPU->staging copy + Map(D3D11_MAP_READ) BEFORE releasing
                      * SrcTex and signaling IddCxSwapChainFinishedProcessingFrame so
                      * DWM cannot overwrite SrcTex mid-copy during rapid animations. */
                     {
                         D3D11_MAPPED_SUBRESOURCE Mapped;
                         BOOL MappedOk = FALSE;
                         if (MCtx->StagingTex != NULL) {
-                            ID3D11DeviceContext_CopyResource(
-                                MCtx->D3dCtx,
-                                (ID3D11Resource *)MCtx->StagingTex,
-                                (ID3D11Resource *)SrcTex);
+                            if (CopyStartY == 0u && CopyRows == Desc.Height) {
+                                ID3D11DeviceContext_CopyResource(
+                                    MCtx->D3dCtx,
+                                    (ID3D11Resource *)MCtx->StagingTex,
+                                    (ID3D11Resource *)SrcTex);
+                            } else {
+                                D3D11_BOX SrcBox;
+                                SrcBox.left = 0u;
+                                SrcBox.top = CopyStartY;
+                                SrcBox.front = 0u;
+                                SrcBox.right = Desc.Width;
+                                SrcBox.bottom = CopyStartY + CopyRows;
+                                SrcBox.back = 1u;
+                                ID3D11DeviceContext_CopySubresourceRegion(
+                                    MCtx->D3dCtx,
+                                    (ID3D11Resource *)MCtx->StagingTex,
+                                    0u, 0u, CopyStartY, 0u,
+                                    (ID3D11Resource *)SrcTex,
+                                    0u, &SrcBox);
+                            }
                             MappedOk = SUCCEEDED(ID3D11DeviceContext_Map(
                                 MCtx->D3dCtx,
                                 (ID3D11Resource *)MCtx->StagingTex,
@@ -1360,8 +1654,14 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
                                 Desc.Width,
                                 Desc.Height,
                                 Mapped.RowPitch,
-                                Desc.Format);
+                                Desc.Format,
+                                CopyStartY,
+                                CopyRows);
                             PresentedFirstFrame = TRUE;
+                            PrevHdrActive = CurHdr;
+                            PrevSrcW = Desc.Width;
+                            PrevSrcH = Desc.Height;
+                            PrevSrcFmt = Desc.Format;
                             ID3D11DeviceContext_Unmap(MCtx->D3dCtx, (ID3D11Resource *)MCtx->StagingTex, 0);
                         }
                     }
@@ -1538,19 +1838,18 @@ static NTSTATUS IddEvtAdapterInitFinished(
         LUID PrefLuid;
         BOOL HavePref = FALSE;
         /*
-         * Prefer WARP for IddCx swapchain acquisition so WUDFHost.exe never
-         * opens a second hardware AGX VM alongside dwm.exe (which triggers
-         * dwmcore.dll fail-fast crashes and cross-process GPU handoff stutter
-         * on the primary 120 Hz panel). Keep AcquireSystemMemoryBuffer=FALSE
-         * in IddCxSwapChainReleaseAndAcquireBuffer2 to avoid ARM64 DWM
-         * crash loops, and skip empty dirty-rect frames at THREAD_PRIORITY_NORMAL.
+         * Prefer the real hardware render GPU (AppleAgxWddm) so DWM composites
+         * external 4K 144Hz monitors with full hardware acceleration, rounded
+         * corners, and Mica/Acrylic without falling back to CPU WARP.
+         * Automatic WARP fallback remains armed via g_ForceWarpFallback if
+         * hardware swapchain acquisition ever fails.
          */
-        if (FindWarpAdapterLuid(&PrefLuid)) {
-            IddTraceHex("AdapterInitFinished: prefer WARP LUID.Low=", PrefLuid.LowPart);
-            HavePref = TRUE;
-        } else if (InterlockedCompareExchange(&g_ForceWarpFallback, 0, 0) == 0 &&
-                   FindHardwareAdapterLuid(&PrefLuid)) {
+        if (InterlockedCompareExchange(&g_ForceWarpFallback, 0, 0) == 0 &&
+            FindHardwareAdapterLuid(&PrefLuid)) {
             IddTraceHex("AdapterInitFinished: prefer HW LUID.Low=", PrefLuid.LowPart);
+            HavePref = TRUE;
+        } else if (FindWarpAdapterLuid(&PrefLuid)) {
+            IddTraceHex("AdapterInitFinished: prefer WARP LUID.Low=", PrefLuid.LowPart);
             HavePref = TRUE;
         }
         if (HavePref) {
@@ -2184,6 +2483,7 @@ static VOID StopSwapChainLocked(_Inout_ PIDD_MONITOR_CTX MCtx)
         CloseHandle(MCtx->ThreadHandle);
         MCtx->ThreadHandle = NULL;
     }
+    StopConvPool(MCtx);
     if (MCtx->StopEvent != NULL) {
         CloseHandle(MCtx->StopEvent);
         MCtx->StopEvent = NULL;
@@ -2367,6 +2667,7 @@ static NTSTATUS StartIddAdapter(_Inout_ PIDD_ADAPTER_CTX DevCtx)
     memset(&Caps, 0, sizeof(Caps));
     Caps.Size = IDD_STRUCTURE_SIZE(IDDCX_ADAPTER_CAPS);
     Caps.MaxMonitorsSupported = IDD_PORT_COUNT;
+    Caps.Flags = IDDCX_ADAPTER_FLAGS_PREFER_PRECISE_PRESENT_REGIONS;
     if (IDD_IS_FUNCTION_AVAILABLE(IddCxSwapChainReleaseAndAcquireBuffer2)) {
         Caps.Flags |= IDDCX_ADAPTER_FLAGS_CAN_PROCESS_FP16;
     }

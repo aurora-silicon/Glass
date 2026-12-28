@@ -15,6 +15,18 @@
 #include <stddef.h>
 #include <string.h>
 
+/* Use Clang native AArch64 SIMD vectors + __fp16 hardware FCVT/FCVTL without
+ * pulling in <arm_neon.h>, which collides with WDK's km/crt/arm64_neon.h
+ * typedefs when compiling UMDF drivers with clang-cl. */
+#if defined(__clang__) && (defined(__aarch64__) || defined(_M_ARM64))
+#define IDD_HDR_HAVE_ARM64_SIMD 1
+typedef float    idd_f32x4_t __attribute__((ext_vector_type(4)));
+typedef uint32_t idd_u32x4_t __attribute__((ext_vector_type(4)));
+typedef int32_t  idd_i32x4_t __attribute__((ext_vector_type(4)));
+#else
+#define IDD_HDR_HAVE_ARM64_SIMD 0
+#endif
+
 #include "../AppleDisplayExt/AppleDisplayExtIoctl.h"
 
 /* DCP iBoot surface formats / EOTF (matching AppleDcpIbootCore.h) */
@@ -451,7 +463,20 @@ static __inline void IddExtConvertR10G10B10A2ToW30R(
     for (y = 0u; y < Height; y++) {
         const uint32_t *sRow = (const uint32_t *)(Src + (size_t)y * SrcPitch);
         uint32_t *dRow = (uint32_t *)(Dst + (size_t)y * DstPitch);
-        for (x = 0u; x < Width; x++) {
+        x = 0u;
+#if IDD_HDR_HAVE_ARM64_SIMD
+        for (; x + 4u <= Width; x += 4u) {
+            idd_u32x4_t p;
+            idd_u32x4_t out;
+            memcpy(&p, sRow + x, sizeof(p));
+            out = (idd_u32x4_t){0xC0000000u, 0xC0000000u, 0xC0000000u, 0xC0000000u} |
+                  ((p & 0x000003FFu) << 20) |
+                  (p & 0x000FFC00u) |
+                  ((p >> 20) & 0x000003FFu);
+            memcpy(dRow + x, &out, sizeof(out));
+        }
+#endif
+        for (; x < Width; x++) {
             uint32_t p = sRow[x];
             dRow[x] = 0xC0000000u |
                       ((p & 0x000003FFu) << 20) |
@@ -473,7 +498,23 @@ static __inline void IddExtConvertBgraToW30R(
     for (y = 0u; y < Height; y++) {
         const uint32_t *sRow = (const uint32_t *)(Src + (size_t)y * SrcPitch);
         uint32_t *dRow = (uint32_t *)(Dst + (size_t)y * DstPitch);
-        for (x = 0u; x < Width; x++) {
+        x = 0u;
+#if IDD_HDR_HAVE_ARM64_SIMD
+        for (; x + 4u <= Width; x += 4u) {
+            idd_u32x4_t p, b, g, r, b10, g10, r10, out;
+            memcpy(&p, sRow + x, sizeof(p));
+            b = p & 0xFFu;
+            g = (p >> 8) & 0xFFu;
+            r = (p >> 16) & 0xFFu;
+            b10 = (b << 2) | (b >> 6);
+            g10 = (g << 2) | (g >> 6);
+            r10 = (r << 2) | (r >> 6);
+            out = (idd_u32x4_t){0xC0000000u, 0xC0000000u, 0xC0000000u, 0xC0000000u} |
+                  (r10 << 20) | (g10 << 10) | b10;
+            memcpy(dRow + x, &out, sizeof(out));
+        }
+#endif
+        for (; x < Width; x++) {
             uint32_t p = sRow[x];
             uint32_t b = (p & 0xFFu);
             uint32_t g = ((p >> 8) & 0xFFu);
@@ -487,11 +528,77 @@ static __inline void IddExtConvertBgraToW30R(
 }
 
 /*
+ * Convert 8-bit RGBA (R=[7:0], G=[15:8], B=[23:16]) to 8-bit BGRA (opaque alpha).
+ */
+static __inline void IddExtConvertRgbaToBgra(
+    const uint8_t *Src, uint32_t SrcPitch,
+    uint8_t *Dst, uint32_t DstPitch,
+    uint32_t Width, uint32_t Height)
+{
+    uint32_t y, x;
+    for (y = 0u; y < Height; y++) {
+        const uint32_t *sRow = (const uint32_t *)(Src + (size_t)y * SrcPitch);
+        uint32_t *dRow = (uint32_t *)(Dst + (size_t)y * DstPitch);
+        for (x = 0u; x < Width; x++) {
+            uint32_t p = sRow[x];
+            dRow[x] = 0xFF000000u |
+                      ((p & 0x000000FFu) << 16) |
+                      (p & 0x0000FF00u) |
+                      ((p >> 16) & 0x000000FFu);
+        }
+    }
+}
+
+#if IDD_HDR_HAVE_ARM64_SIMD
+/* Branchless 4-lane hardware ARMv8 FCVT FP16 -> FP32 matching IddExtDecodeFp16. */
+static __inline idd_f32x4_t IddExtArm64DecodeFp16x4(
+    uint16_t h0, uint16_t h1, uint16_t h2, uint16_t h3)
+{
+    __fp16 a0, a1, a2, a3;
+    idd_f32x4_t v;
+    const idd_f32x4_t vZero = { 0.0f, 0.0f, 0.0f, 0.0f };
+    const idd_f32x4_t vMax  = { 65504.0f, 65504.0f, 65504.0f, 65504.0f };
+    const idd_f32x4_t vMin  = { -65504.0f, -65504.0f, -65504.0f, -65504.0f };
+    memcpy(&a0, &h0, sizeof(a0));
+    memcpy(&a1, &h1, sizeof(a1));
+    memcpy(&a2, &h2, sizeof(a2));
+    memcpy(&a3, &h3, sizeof(a3));
+    v = (idd_f32x4_t){ (float)a0, (float)a1, (float)a2, (float)a3 };
+    v = (v == v) ? v : vZero;
+    v = (v > vMax) ? vMax : v;
+    v = (v < vMin) ? vMin : v;
+    return v;
+}
+
+static __inline idd_u32x4_t IddExtArm64LinearToLutIdx4(idd_f32x4_t y)
+{
+    const idd_f32x4_t vZero  = { 0.0f, 0.0f, 0.0f, 0.0f };
+    const idd_f32x4_t vOne   = { 1.0f, 1.0f, 1.0f, 1.0f };
+    const idd_u32x4_t vMin   = { IDD_LUT_MIN_EXP_BITS, IDD_LUT_MIN_EXP_BITS, IDD_LUT_MIN_EXP_BITS, IDD_LUT_MIN_EXP_BITS };
+    const idd_u32x4_t vRound = { 1u << (IDD_LUT_SHIFT - 1u), 1u << (IDD_LUT_SHIFT - 1u), 1u << (IDD_LUT_SHIFT - 1u), 1u << (IDD_LUT_SHIFT - 1u) };
+    const idd_u32x4_t vMaxI  = { IDD_LUT_SIZE - 1u, IDD_LUT_SIZE - 1u, IDD_LUT_SIZE - 1u, IDD_LUT_SIZE - 1u };
+    const idd_u32x4_t vZeroU = { 0u, 0u, 0u, 0u };
+    idd_f32x4_t cl;
+    idd_u32x4_t bits, diff, idx;
+
+    /* Branchless clamp: NaN/<=0 -> 0.0f, >=1.0f -> 1.0f */
+    cl = (y > vZero) ? y : vZero;
+    cl = (cl < vOne) ? cl : vOne;
+    memcpy(&bits, &cl, sizeof(bits));
+    diff = (bits > vMin) ? (bits - vMin) : vZeroU;
+    idx  = (bits > vMin) ? ((diff + vRound) >> IDD_LUT_SHIFT) : vZeroU;
+    idx  = (idx < vMaxI) ? idx : vMaxI;
+    return idx;
+}
+#endif
+
+/*
  * Convert Windows DWM scRGB FP16 (DXGI_FORMAT_R16G16B16A16_FLOAT, linear BT.709
  * where 1.0 = 80 nits, 125.0 = 10000 nits) to BT.2020 ST 2084 PQ W30R (X2R10G10B10).
  *
  * Pre-multiplies ITU-R BT.709->BT.2020 primary matrix by 80/10000 (= 0.008) so
- * each pixel requires only 3x3 FMAs + 3 L1-cached LUT lookups.
+ * each pixel requires only 3x3 FMAs + 3 L1-cached LUT lookups. Uses ARM64 SIMD
+ * vectors + hardware FP16->FP32 conversion on AArch64.
  */
 static __inline void IddExtConvertFp16ScRgbToW30RPq(
     const IDD_EXT_HDR_LUTS *Luts,
@@ -504,12 +611,34 @@ static __inline void IddExtConvertFp16ScRgbToW30RPq(
     static const float m10 = 0.0005527784f, m11 = 0.0073563232f, m12 = 0.0000908984f;
     static const float m20 = 0.0001311312f, m21 = 0.0007041064f, m22 = 0.0071647624f;
     const float *fp16 = Luts->Fp16ToFloat;
+#if IDD_HDR_HAVE_ARM64_SIMD
+    const uint16_t *pqLut = Luts->PqLut;
+#endif
     uint32_t y, x;
 
     for (y = 0u; y < Height; y++) {
         const uint16_t *sRow = (const uint16_t *)(Src + (size_t)y * SrcPitch);
         uint32_t *dRow = (uint32_t *)(Dst + (size_t)y * DstPitch);
-        for (x = 0u; x < Width; x++) {
+        x = 0u;
+#if IDD_HDR_HAVE_ARM64_SIMD
+        for (; x + 4u <= Width; x += 4u) {
+            idd_f32x4_t r709 = IddExtArm64DecodeFp16x4(sRow[0], sRow[4], sRow[8],  sRow[12]);
+            idd_f32x4_t g709 = IddExtArm64DecodeFp16x4(sRow[1], sRow[5], sRow[9],  sRow[13]);
+            idd_f32x4_t b709 = IddExtArm64DecodeFp16x4(sRow[2], sRow[6], sRow[10], sRow[14]);
+            idd_f32x4_t r2020 = r709 * m00 + g709 * m01 + b709 * m02;
+            idd_f32x4_t g2020 = r709 * m10 + g709 * m11 + b709 * m12;
+            idd_f32x4_t b2020 = r709 * m20 + g709 * m21 + b709 * m22;
+            idd_u32x4_t ri = IddExtArm64LinearToLutIdx4(r2020);
+            idd_u32x4_t gi = IddExtArm64LinearToLutIdx4(g2020);
+            idd_u32x4_t bi = IddExtArm64LinearToLutIdx4(b2020);
+            dRow[x + 0u] = 0xC0000000u | ((uint32_t)pqLut[ri[0]] << 20) | ((uint32_t)pqLut[gi[0]] << 10) | (uint32_t)pqLut[bi[0]];
+            dRow[x + 1u] = 0xC0000000u | ((uint32_t)pqLut[ri[1]] << 20) | ((uint32_t)pqLut[gi[1]] << 10) | (uint32_t)pqLut[bi[1]];
+            dRow[x + 2u] = 0xC0000000u | ((uint32_t)pqLut[ri[2]] << 20) | ((uint32_t)pqLut[gi[2]] << 10) | (uint32_t)pqLut[bi[2]];
+            dRow[x + 3u] = 0xC0000000u | ((uint32_t)pqLut[ri[3]] << 20) | ((uint32_t)pqLut[gi[3]] << 10) | (uint32_t)pqLut[bi[3]];
+            sRow += 16;
+        }
+#endif
+        for (; x < Width; x++) {
             float r709 = fp16[sRow[0]];
             float g709 = fp16[sRow[1]];
             float b709 = fp16[sRow[2]];
@@ -536,12 +665,31 @@ static __inline void IddExtConvertFp16ScRgbToBgraSdr(
     uint32_t Width, uint32_t Height)
 {
     const float *fp16 = Luts->Fp16ToFloat;
+#if IDD_HDR_HAVE_ARM64_SIMD
+    const uint8_t *srgbLut = Luts->SrgbLut;
+#endif
     uint32_t y, x;
 
     for (y = 0u; y < Height; y++) {
         const uint16_t *sRow = (const uint16_t *)(Src + (size_t)y * SrcPitch);
         uint32_t *dRow = (uint32_t *)(Dst + (size_t)y * DstPitch);
-        for (x = 0u; x < Width; x++) {
+        x = 0u;
+#if IDD_HDR_HAVE_ARM64_SIMD
+        for (; x + 4u <= Width; x += 4u) {
+            idd_f32x4_t r709 = IddExtArm64DecodeFp16x4(sRow[0], sRow[4], sRow[8],  sRow[12]);
+            idd_f32x4_t g709 = IddExtArm64DecodeFp16x4(sRow[1], sRow[5], sRow[9],  sRow[13]);
+            idd_f32x4_t b709 = IddExtArm64DecodeFp16x4(sRow[2], sRow[6], sRow[10], sRow[14]);
+            idd_u32x4_t ri = IddExtArm64LinearToLutIdx4(r709);
+            idd_u32x4_t gi = IddExtArm64LinearToLutIdx4(g709);
+            idd_u32x4_t bi = IddExtArm64LinearToLutIdx4(b709);
+            dRow[x + 0u] = 0xFF000000u | ((uint32_t)srgbLut[ri[0]] << 16) | ((uint32_t)srgbLut[gi[0]] << 8) | (uint32_t)srgbLut[bi[0]];
+            dRow[x + 1u] = 0xFF000000u | ((uint32_t)srgbLut[ri[1]] << 16) | ((uint32_t)srgbLut[gi[1]] << 8) | (uint32_t)srgbLut[bi[1]];
+            dRow[x + 2u] = 0xFF000000u | ((uint32_t)srgbLut[ri[2]] << 16) | ((uint32_t)srgbLut[gi[2]] << 8) | (uint32_t)srgbLut[bi[2]];
+            dRow[x + 3u] = 0xFF000000u | ((uint32_t)srgbLut[ri[3]] << 16) | ((uint32_t)srgbLut[gi[3]] << 8) | (uint32_t)srgbLut[bi[3]];
+            sRow += 16;
+        }
+#endif
+        for (; x < Width; x++) {
             uint32_t r8 = IddExtLookupSrgb8(Luts, fp16[sRow[0]]);
             uint32_t g8 = IddExtLookupSrgb8(Luts, fp16[sRow[1]]);
             uint32_t b8 = IddExtLookupSrgb8(Luts, fp16[sRow[2]]);
@@ -549,6 +697,59 @@ static __inline void IddExtConvertFp16ScRgbToBgraSdr(
             sRow += 4;
         }
     }
+}
+
+/*
+ * Compute the union vertical scanline band [OutMinY, OutMaxY) for a list of
+ * dirty rectangles (given as {left, top, right, bottom} int32 quads) clamped
+ * to [0, FrameHeight]. Returns 1 if any non-empty dirty area exists, 0 if the
+ * frame has no pixel updates and may be skipped.
+ */
+static __inline int IddExtComputeDirtyBand(
+    const int32_t *RectsLtrb,
+    uint32_t RectCount,
+    uint32_t FrameWidth,
+    uint32_t FrameHeight,
+    uint32_t *OutMinY,
+    uint32_t *OutMaxY)
+{
+    uint32_t minY = FrameHeight;
+    uint32_t maxY = 0u;
+    uint32_t i;
+
+    if (OutMinY == NULL || OutMaxY == NULL || FrameWidth == 0u || FrameHeight == 0u) {
+        return 0;
+    }
+    if (RectsLtrb == NULL || RectCount == 0u) {
+        *OutMinY = 0u;
+        *OutMaxY = 0u;
+        return 0;
+    }
+    for (i = 0u; i < RectCount; i++) {
+        int32_t l = RectsLtrb[i * 4u + 0u];
+        int32_t t = RectsLtrb[i * 4u + 1u];
+        int32_t r = RectsLtrb[i * 4u + 2u];
+        int32_t b = RectsLtrb[i * 4u + 3u];
+        uint32_t ut, ub;
+        if (r <= l || b <= t) {
+            continue;
+        }
+        if (r <= 0 || b <= 0 || l >= (int32_t)FrameWidth || t >= (int32_t)FrameHeight) {
+            continue;
+        }
+        ut = (t < 0) ? 0u : (uint32_t)t;
+        ub = (b > (int32_t)FrameHeight) ? FrameHeight : (uint32_t)b;
+        if (ut < minY) minY = ut;
+        if (ub > maxY) maxY = ub;
+    }
+    if (minY >= maxY) {
+        *OutMinY = 0u;
+        *OutMaxY = 0u;
+        return 0;
+    }
+    *OutMinY = minY;
+    *OutMaxY = maxY;
+    return 1;
 }
 
 /*

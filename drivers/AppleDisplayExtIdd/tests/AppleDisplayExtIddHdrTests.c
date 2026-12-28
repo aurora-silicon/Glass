@@ -236,6 +236,27 @@ static void TestPqAndConversions(void)
         CHECK(dst[2] == 0xFFFF00FFu, "FP16 clamped R=255 G=0 B=255");
     }
 
+    /* Verify RGBA8 -> BGRA8 swap */
+    {
+        uint32_t srcPx = 0x11223344u; /* R=0x44, G=0x33, B=0x22, A=0x11 */
+        uint32_t dstPx = 0u;
+        IddExtConvertRgbaToBgra((const uint8_t *)&srcPx, 4u, (uint8_t *)&dstPx, 4u, 1u, 1u);
+        CHECK(dstPx == 0xFF443322u, "RGBA8 -> BGRA8 swaps R and B with opaque alpha");
+    }
+
+    /* Verify dirty-rect scanline band computation */
+    {
+        int32_t emptyRect[4] = { 0, 0, 0, 0 };
+        int32_t rects[8] = { 100, 200, 400, 350, 50, 120, 3900, 2200 };
+        uint32_t minY = 999u, maxY = 999u;
+        CHECK(IddExtComputeDirtyBand(emptyRect, 1u, 3840u, 2160u, &minY, &maxY) == 0 &&
+              minY == 0u && maxY == 0u,
+              "zero-area dirty rect reports empty band");
+        CHECK(IddExtComputeDirtyBand(rects, 2u, 3840u, 2160u, &minY, &maxY) == 1 &&
+              minY == 120u && maxY == 2160u,
+              "multi dirty rects merge and clamp to frame height");
+    }
+
     /* Verify 10-bit W30R aspect-fit scaler */
     {
         uint32_t src[2 * 2] = {
