@@ -129,10 +129,12 @@ VOID FwSetWindow(ULONG Length); /* of the next boots */
 VOID FwSetIndex(ULONG Array, USHORT Ring, USHORT Value);
 USHORT FwIndex(ULONG Array, USHORT Ring);
 const FW_SECOND *FwSecond(void);
-#define FW_AWDL_RECORD 19
+#define FW_AWDL_RECORD 29
 VOID FwAwdlRecord(ULONG Record[FW_AWDL_RECORD]); /* AppleCentauriWifiAwdlV1 as it is now */
 /* An event of the second interface; State is the fifth byte behind the header. */
 VOID FwSecondEvent(ULONG Id, UCHAR State);
+/* A management frame it received, with the header in front of it. */
+VOID FwSecondFrame(const UCHAR *Payload, ULONG Size);
 VOID FwSetCountry(const char *Alpha2); /* the station's from now on; NULL: not known */
 /* The bus asks the driver for quiet, or ends it (native-wifi.c). */
 BOOLEAN FwStandby(BOOLEAN Enter);

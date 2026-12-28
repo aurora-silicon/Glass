@@ -436,3 +436,14 @@ the sequence is refused after a second. The model does the same.
   channels until there is a link. Show: before a join there it is stopped, and started
   afterwards with the station's channel, or as before when the join fails. A join on
   5 GHz leaves it running.
+
+Written before the code, 2026-12-28, after the first run on the chip: with nobody
+known nearby the interface received about 11 management frames a second.
+
+- N38. The firmware hands up the frames this Mac sent itself, and they are taken for a
+  neighbour's: the record shows neighbours that do not exist, and code that reads them
+  later follows itself. Show: a frame from the interface's own address or the station's
+  counts as ours, any other as foreign, one that cannot be read as neither; a header that
+  names a wrong length, a frame cut short, another kind of frame and a sender that is no
+  address are survived; the record has length, kind and sender (ours or not) of the first
+  four that are not foreign and of the first four that are, and no address.

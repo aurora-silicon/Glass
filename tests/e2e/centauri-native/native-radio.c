@@ -83,7 +83,7 @@ static BOOLEAN InHook;
 typedef struct _FW_ITEM {
     ULONGLONG Due;
     ULONG Order;
-    UCHAR Kind;          /* 1 reply, 2 event, 3 beacon, 4 rx, 5 tx completion */
+    UCHAR Kind;          /* 1 reply, 2 event, 3 beacon, 4 rx, 5 tx completion, 6 frame of the second interface */
     USHORT Ring, Sequence, Status, Cookie;
     ULONG Id, Padding, Length;
     UCHAR Interface;
@@ -522,6 +522,7 @@ VOID FwStep(void) {
             }
             case 4: done = DeliverRx(it); break;
             case 5: done = DeliverTxCompletion(it); break;
+            case 6: done = WriteControl(4, 0, 0, 0, it->Bytes, it->Length, 1); break;
             default: break;
             }
             if (!done) break; /* ring not posted yet: retry on a later step */
@@ -569,6 +570,14 @@ VOID FwSecondEvent(ULONG Id, UCHAR State) {
     it->Due = Clock; it->Order = ++ItemOrder; it->Kind = 2; it->Ring = 3;
     it->Id = Id; it->Interface = 1; it->Length = 8;
     RtlZeroMemory(it->Bytes, 8); it->Bytes[4] = State;
+}
+VOID FwSecondFrame(const UCHAR *Payload, ULONG Size) {
+    FW_ITEM *it;
+    if (ItemCount >= RTL_NUMBER_OF(Items) || Size > 2024) { ModelError("firmware model: frame bound"); return; }
+    it = &Items[ItemCount++];
+    RtlZeroMemory(it, FIELD_OFFSET(FW_ITEM, Bytes));
+    it->Due = Clock; it->Order = ++ItemOrder; it->Kind = 6; it->Ring = 4; it->Length = Size;
+    if (Size) RtlCopyMemory(it->Bytes, Payload, Size);
 }
 VOID FwReset(void) {
     ItemInterface = 0;

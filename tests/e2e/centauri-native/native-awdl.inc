@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* Starting, refreshing and stopping the second interface (WifiAwdl = 2):
- * FAILURE-MODES.md N21 to N35. Included by native-replay.cpp after
+ * FAILURE-MODES.md N21 to N38. Included by native-replay.cpp after
  * native-interface.inc, whose helpers it uses. What the firmware must get is
  * written down here byte by byte; the start values it reports are made up. */
 
@@ -625,6 +625,81 @@ static void ScenarioSecondReports(void) {
     SecondDone();
     AwdlDone();
 }
+/* An action frame with the marks of this protocol At bytes behind a header that
+ * says it is Named bytes long; Size bytes in all. */
+static VOID SecondFrame(const UCHAR *Sender, UCHAR Kind, ULONG Size = 300, ULONG Named = 0x60, ULONG At = 0x60, UCHAR Type = 0xd0, UCHAR Mark = 0x17) {
+    static UCHAR b[2048];
+    memset(b, 0, sizeof(b));
+    b[2] = (UCHAR)Named; b[3] = (UCHAR)(Named >> 8);
+    UCHAR *f = b + At;
+    f[0] = Type;
+    memset(f + 4, 0xff, 6);
+    memcpy(f + 10, Sender, 6);
+    f[24] = 0x7f; f[26] = Mark; f[27] = 0xf2; f[28] = 8; f[29] = 0x10; f[30] = Kind;
+    FwSecondFrame(b, Size);
+}
+/* As in the record: length, kind, 1 readable | 2 ours | 4 the station's address | 8 not where the header says. */
+static ULONG Note(ULONG Size, UCHAR Kind, UCHAR Flags) { return Size | (ULONG)Kind << 16 | (ULONG)Flags << 24; }
+static void ScenarioSecondFrames(void) {
+    Scenario("frames of the second interface: ours and others");
+    static const UCHAR one[6] = {0x02, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5}, station[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55} /* FwBind */, none[6] = {}, group[6] = {0x03, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5};
+    AwdlBoot(2, 0x2000000);
+    BOOLEAN up = SecondBoot(DEFAULTS_FULL) && SecondJoin("N38") && Keyed();
+    OsPump(100);
+    ULONG r[FW_AWDL_RECORD];
+    FwAwdlRecord(r);
+    BOOLEAN clean = TRUE;
+    for (ULONG i = 18; i < FW_AWDL_RECORD; ++i) if (r[i]) clean = FALSE;
+    ReplayCheck("N38", up && FwSecond()->On && clean, "nothing before the first frame");
+    UCHAR own[6], near[6];
+    memcpy(own, FwSecond()->Address, 6);
+    memcpy(near, own, 6); near[5] ^= 1; /* one bit away from ours */
+    SecondFrame(own, 0);
+    SecondFrame(own, 3, 280);
+    SecondFrame(station, 0, 260);
+    SecondFrame(own, 0, 300, 0x20); /* the header is longer than it says */
+    SecondFrame(own, 3, 290);
+    OsPump(20);
+    FwAwdlRecord(r);
+    ReplayCheck("N38", r[18] == 5 && r[19] == 5 && !r[20], "our own frames are ours, from either address");
+    ReplayCheck("N38", r[21] == Note(300, 0, 3) && r[22] == Note(280, 3, 3) && r[23] == Note(260, 0, 5) && r[24] == Note(300, 0, 11) && !r[25],
+                "the first four of them, no more");
+    SecondFrame(near, 0, 310);
+    SecondFrame(one, 3, 320, 0x18, 0x18);
+    SecondFrame(one, 0, 0x60 + 40);                    /* the shortest one */
+    SecondFrame(OtherBssid, 5, 2024, 2024 - 40, 2024 - 40); /* the last bytes of the buffer */
+    SecondFrame(one, 0);
+    OsPump(20);
+    FwAwdlRecord(r);
+    ReplayCheck("N38", r[18] == 10 && r[19] == 5 && r[20] == 5, "every other sender is foreign");
+    ReplayCheck("N38", r[25] == Note(310, 0, 1) && r[26] == Note(320, 3, 1) && r[27] == Note(0x60 + 40, 0, 1) && r[28] == Note(2024, 5, 1) &&
+                           r[21] == Note(300, 0, 3) && r[24] == Note(300, 0, 11),
+                "the first four of those");
+    SecondFrame(one, 0, 0x60 + 39);                     /* one byte short */
+    SecondFrame(one, 0, 2024, 2024 - 39, 2024 - 39);
+    SecondFrame(one, 0, 300, 0x60, 0x60, 0x80);         /* a beacon */
+    SecondFrame(one, 0, 300, 0x60, 0x60, 0xd0, 0x18);   /* another vendor */
+    SecondFrame(none, 0);
+    SecondFrame(group, 0);
+    SecondFrame(one, 0, 300, 0xffff, 0x20);             /* a header longer than all there is */
+    for (ULONG size = 0; size < 5; ++size) SecondFrame(one, 0, size);
+    OsPump(20);
+    FwAwdlRecord(r);
+    ReplayCheck("N38", r[18] == 22 && r[19] == 5 && r[20] == 5 && Quietly() && StationReceives(0x4d), "what cannot be read is neither, and does no harm");
+    SecondDone();
+    /* Unreadable ones only: they are in the record too. */
+    AwdlBoot(2, 0x2000000);
+    up = SecondBoot(DEFAULTS_FULL) && SecondJoin("N38") && Keyed();
+    OsPump(100);
+    SecondFrame(one, 0, 300, 0x60, 0x60, 0x80);
+    SecondFrame(one, 0, 0x60);
+    OsPump(20);
+    FwAwdlRecord(r);
+    ReplayCheck("N38", up && r[18] == 2 && !r[19] && !r[20] && r[21] == Note(300, 0x80, 0) && r[22] == Note(0x60, 0xff, 0) && !r[23] && !r[25],
+                "an unreadable one is noted with the first byte behind the header");
+    SecondDone();
+    AwdlDone();
+}
 static void ScenarioSecondChannels(void) {
     Scenario("the channel sequence follows the station");
     AwdlBoot(2, 0x2000000);
@@ -791,6 +866,7 @@ static void SecondScenarios(void) {
     ScenarioSecondSleep();
     ScenarioSecondScans();
     ScenarioSecondReports();
+    ScenarioSecondFrames();
     ScenarioSecondChannels();
     ScenarioSecondDefaults();
     ScenarioSecondPowerSave();
