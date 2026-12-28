@@ -90,10 +90,35 @@ static int DoStatus(void)
            (uint32_t)(st.FbIova[1] >> 32), (uint32_t)st.FbIova[1]);
     printf("  TimingModes=%u ColorModes=%u\n", st.TimingModeCount, st.ColorModeCount);
     for (uint32_t i = 0; i < st.TimingModeCount && i < APPLE_DISPEXT_MAX_MODES; i++) {
-        printf("    [%2u] valid=%u %ux%u @ %u.%02u Hz\n",
+        printf("    [%2u] valid=%u %ux%u @ %u.%02u Hz res=%08X %08X\n",
                i, st.Modes[i].Valid, st.Modes[i].Width, st.Modes[i].Height,
-               st.Modes[i].FpsInt, (st.Modes[i].FpsFrac * 100u) / 65536u);
+               st.Modes[i].FpsInt, (st.Modes[i].FpsFrac * 100u) / 65536u,
+               st.Modes[i].Reserved[0], st.Modes[i].Reserved[1]);
     }
+    return 0;
+}
+
+static int DoSetMode(uint32_t w, uint32_t h, uint32_t fps)
+{
+    HANDLE dev = CreateFileA(g_DispExtName, GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (dev == INVALID_HANDLE_VALUE) {
+        printf("ERR: CreateFile failed: %lu\n", GetLastError());
+        return 1;
+    }
+    APPLE_DISPEXT_SET_MODE_REQ req;
+    req.Width = w;
+    req.Height = h;
+    req.FpsInt = fps;
+    DWORD br = 0;
+    BOOL ok = DeviceIoControl(dev, IOCTL_APPLE_DISPEXT_SET_MODE, &req, sizeof(req), NULL, 0, &br, NULL);
+    DWORD err = GetLastError();
+    CloseHandle(dev);
+    if (!ok) {
+        printf("ERR: IOCTL_SET_MODE(%ux%u@%u) failed: %lu\n", w, h, fps, err);
+        return 1;
+    }
+    printf("OK: setmode %ux%u@%u\n", w, h, fps);
     return 0;
 }
 
@@ -366,6 +391,9 @@ int main(int argc, char **argv)
     }
     if (argc < 2 || strcmp(argv[1], "status") == 0) {
         return DoStatus();
+    }
+    if (strcmp(argv[1], "setmode") == 0 && argc >= 5) {
+        return DoSetMode((uint32_t)atoi(argv[2]), (uint32_t)atoi(argv[3]), (uint32_t)atoi(argv[4]));
     }
     if (strcmp(argv[1], "pattern") == 0) {
         uint32_t v = (argc >= 3) ? (uint32_t)atoi(argv[2]) : 0u;

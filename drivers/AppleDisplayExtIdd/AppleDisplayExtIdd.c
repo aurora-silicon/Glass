@@ -123,7 +123,7 @@ typedef struct _IDD_ADAPTER_CTX {
     HANDLE        PresenceStopEvent;
     HANDLE        PresenceThread;
     volatile LONG AdapterInitInFlight;
-    volatile LONG RestartRequested;
+    volatile LONG AdapterInitSucceeded;
     IDD_PORT_CTX  Ports[IDD_PORT_COUNT];   /* used in the adapter object's context only */
 } IDD_ADAPTER_CTX, *PIDD_ADAPTER_CTX;
 
@@ -481,6 +481,21 @@ static VOID WriteEdidDtd(_Out_writes_(18) BYTE *Dtd, UINT32 W, UINT32 H, UINT32 
     Dtd[17] = 0x1Eu; /* Non-interlaced, digital separate sync, +H +V */
 }
 
+static BOOL HasRealHwModes(_In_reads_(Count) const APPLE_DISPEXT_TIMING_MODE *Modes, UINT32 Count)
+{
+    UINT32 i;
+    for (i = 0; i < Count && i < APPLE_DISPEXT_MAX_MODES; i++) {
+        UINT32 W = Modes[i].Width;
+        UINT32 H = Modes[i].Height;
+        if (!Modes[i].Valid || W < 640u || H < 480u) continue;
+        if ((UINT64)(((W * 4u) + 63u) & ~63u) * (UINT64)H > (36u * 1024u * 1024u)) continue;
+        if ((Modes[i].Reserved[0] & 0x40u) == 0u) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static VOID BuildDynamicEdid(_In_ const IDD_PORT_CTX *ACtx, _Out_writes_(128) BYTE *Edid)
 {
     UINT32 PrefW = (ACtx->ActiveWidth >= 640u) ? ACtx->ActiveWidth : 1920u;
@@ -488,6 +503,7 @@ static VOID BuildDynamicEdid(_In_ const IDD_PORT_CTX *ACtx, _Out_writes_(128) BY
     UINT32 PrefFps = (ACtx->ActiveFps >= 24u) ? ACtx->ActiveFps : 60u;
     UINT32 MinHz = PrefFps, MaxHz = PrefFps;
     UINT32 MaxW = PrefW, MaxH = PrefH;
+    BOOL FilterSynthetic = HasRealHwModes(ACtx->HwModes, ACtx->HwModeCount);
     UINT32 i;
     UINT16 WidthMm = 527u, HeightMm = 296u; /* 24" 16:9 default */
     BYTE Sum = 0;
@@ -497,6 +513,7 @@ static VOID BuildDynamicEdid(_In_ const IDD_PORT_CTX *ACtx, _Out_writes_(128) BY
         UINT32 H = ACtx->HwModes[i].Height;
         UINT32 Hz = (UINT32)ACtx->HwModes[i].FpsInt + ((ACtx->HwModes[i].FpsFrac >= 32768u) ? 1u : 0u);
         if (!ACtx->HwModes[i].Valid || W < 640u || H < 480u) continue;
+        if (FilterSynthetic && (ACtx->HwModes[i].Reserved[0] & 0x40u) != 0u) continue;
         if (Hz >= 24u && Hz < MinHz) MinHz = Hz;
         if (Hz <= 240u && Hz > MaxHz) MaxHz = Hz;
         if ((UINT64)W * (UINT64)H > (UINT64)MaxW * (UINT64)MaxH) {
@@ -553,7 +570,7 @@ static VOID BuildDynamicEdid(_In_ const IDD_PORT_CTX *ACtx, _Out_writes_(128) BY
         UINT32 CloneHz = (ACtx->CloneFpsDen != 0u)
             ? RoundDivU32(ACtx->CloneFpsNum, ACtx->CloneFpsDen)
             : 60u;
-        if (CloneHz < 24u || CloneHz > 240u) CloneHz = 60u;
+        if (CloneHz < 24u || CloneHz > 60u) CloneHz = 60u;
         WriteEdidDtd(&Edid[108], CloneW, CloneH, CloneHz, WidthMm, HeightMm);
     }
 
@@ -1230,15 +1247,24 @@ static NTSTATUS IddEvtAdapterInitFinished(
     _In_ IDDCX_ADAPTER AdapterObject,
     _In_ const IDARG_IN_ADAPTER_INIT_FINISHED *pInArgs)
 {
-    PIDD_ADAPTER_CTX ACtx;
+    PIDD_ADAPTER_CTX ACtx = IddGetAdapterCtx(AdapterObject);
+    PIDD_ADAPTER_CTX DevCtx = (ACtx != NULL && ACtx->WdfDevice != NULL)
+        ? IddGetAdapterCtx(ACtx->WdfDevice)
+        : NULL;
     UINT32 i;
 
     if (!NT_SUCCESS(pInArgs->AdapterInitStatus)) {
+        if (DevCtx != NULL) {
+            DevCtx->Adapter = NULL;
+            InterlockedExchange(&DevCtx->AdapterInitInFlight, 0);
+        }
         return pInArgs->AdapterInitStatus;
     }
 
-    ACtx = IddGetAdapterCtx(AdapterObject);
     ACtx->Adapter = AdapterObject;
+    if (DevCtx != NULL) {
+        InterlockedExchange(&DevCtx->AdapterInitSucceeded, 1);
+    }
     for (i = 0; i < IDD_PORT_COUNT; i++) {
         ACtx->Ports[i].Port = i;
         ACtx->Ports[i].Adapter = AdapterObject;
@@ -1347,27 +1373,34 @@ static NTSTATUS IddEvtParseMonitorDescription(
     List[Total].Den = 1u;
     Total++;
 
-    /* Add every deduplicated real hardware resolution & refresh rate from dcpext */
-    for (i = 0; i < M->HwModeCount && i < APPLE_DISPEXT_MAX_MODES && Total < APPLE_DISPEXT_MAX_MODES + 1u; i++) {
-        UINT32 W = M->HwModes[i].Width;
-        UINT32 H = M->HwModes[i].Height;
-        UINT32 Num = 60u, Den = 1u;
-        BOOL Dup = FALSE;
-        if (!M->HwModes[i].Valid || W < 640u || H < 480u) continue;
-        if ((UINT64)(((W * 4u) + 63u) & ~63u) * (UINT64)H > (36u * 1024u * 1024u)) continue;
-        HwModeToRational(M->HwModes[i].FpsInt, M->HwModes[i].FpsFrac, &Num, &Den);
-        for (j = 0; j < Total; j++) {
-            if (List[j].W == W && List[j].H == H && List[j].Num == Num && List[j].Den == Den) {
-                Dup = TRUE;
-                break;
+    /* Add every deduplicated real hardware resolution & refresh rate from dcpext.
+     * Skip DCP virtual/converter-synthetic entries (Reserved[0] bit 0x40) whenever
+     * real EDID modes exist, so Windows does not advertise unsupported virtual modes
+     * like 2560x1600 on a 1080p sink. */
+    {
+        BOOL HasRealModes = HasRealHwModes(M->HwModes, M->HwModeCount);
+        for (i = 0; i < M->HwModeCount && i < APPLE_DISPEXT_MAX_MODES && Total < APPLE_DISPEXT_MAX_MODES + 1u; i++) {
+            UINT32 W = M->HwModes[i].Width;
+            UINT32 H = M->HwModes[i].Height;
+            UINT32 Num = 60u, Den = 1u;
+            BOOL Dup = FALSE;
+            if (!M->HwModes[i].Valid || W < 640u || H < 480u) continue;
+            if ((UINT64)(((W * 4u) + 63u) & ~63u) * (UINT64)H > (36u * 1024u * 1024u)) continue;
+            if (HasRealModes && (M->HwModes[i].Reserved[0] & 0x40u) != 0u) continue;
+            HwModeToRational(M->HwModes[i].FpsInt, M->HwModes[i].FpsFrac, &Num, &Den);
+            for (j = 0; j < Total; j++) {
+                if (List[j].W == W && List[j].H == H && List[j].Num == Num && List[j].Den == Den) {
+                    Dup = TRUE;
+                    break;
+                }
             }
-        }
-        if (!Dup) {
-            List[Total].W = W;
-            List[Total].H = H;
-            List[Total].Num = Num;
-            List[Total].Den = Den;
-            Total++;
+            if (!Dup) {
+                List[Total].W = W;
+                List[Total].H = H;
+                List[Total].Num = Num;
+                List[Total].Den = Den;
+                Total++;
+            }
         }
     }
 
@@ -1455,27 +1488,33 @@ static NTSTATUS IddEvtMonitorQueryTargetModes(
     List[Total].Den = 1u;
     Total++;
 
-    /* Add every real hardware resolution & refresh rate reported by dcpext */
-    for (i = 0; i < ACtx->HwModeCount && i < APPLE_DISPEXT_MAX_MODES && Total < APPLE_DISPEXT_MAX_MODES + 1u; i++) {
-        UINT32 W = ACtx->HwModes[i].Width;
-        UINT32 H = ACtx->HwModes[i].Height;
-        UINT32 Num = 60u, Den = 1u;
-        BOOL Dup = FALSE;
-        if (!ACtx->HwModes[i].Valid || W < 640u || H < 480u) continue;
-        if ((UINT64)(((W * 4u) + 63u) & ~63u) * (UINT64)H > (36u * 1024u * 1024u)) continue;
-        HwModeToRational(ACtx->HwModes[i].FpsInt, ACtx->HwModes[i].FpsFrac, &Num, &Den);
-        for (j = 0; j < Total; j++) {
-            if (List[j].W == W && List[j].H == H && List[j].Num == Num && List[j].Den == Den) {
-                Dup = TRUE;
-                break;
+    /* Add every real hardware resolution & refresh rate reported by dcpext,
+     * skipping DCP virtual/converter-synthetic entries (Reserved[0] bit 0x40)
+     * whenever real EDID modes exist. */
+    {
+        BOOL HasRealModes = HasRealHwModes(ACtx->HwModes, ACtx->HwModeCount);
+        for (i = 0; i < ACtx->HwModeCount && i < APPLE_DISPEXT_MAX_MODES && Total < APPLE_DISPEXT_MAX_MODES + 1u; i++) {
+            UINT32 W = ACtx->HwModes[i].Width;
+            UINT32 H = ACtx->HwModes[i].Height;
+            UINT32 Num = 60u, Den = 1u;
+            BOOL Dup = FALSE;
+            if (!ACtx->HwModes[i].Valid || W < 640u || H < 480u) continue;
+            if ((UINT64)(((W * 4u) + 63u) & ~63u) * (UINT64)H > (36u * 1024u * 1024u)) continue;
+            if (HasRealModes && (ACtx->HwModes[i].Reserved[0] & 0x40u) != 0u) continue;
+            HwModeToRational(ACtx->HwModes[i].FpsInt, ACtx->HwModes[i].FpsFrac, &Num, &Den);
+            for (j = 0; j < Total; j++) {
+                if (List[j].W == W && List[j].H == H && List[j].Num == Num && List[j].Den == Den) {
+                    Dup = TRUE;
+                    break;
+                }
             }
-        }
-        if (!Dup) {
-            List[Total].W = W;
-            List[Total].H = H;
-            List[Total].Num = Num;
-            List[Total].Den = Den;
-            Total++;
+            if (!Dup) {
+                List[Total].W = W;
+                List[Total].H = H;
+                List[Total].Num = Num;
+                List[Total].Den = Den;
+                Total++;
+            }
         }
     }
 
@@ -1654,6 +1693,7 @@ static NTSTATUS IddEvtMonitorUnassignSwapChain(_In_ IDDCX_MONITOR MonitorObject)
 {
     PIDD_MONITOR_CTX MCtx = IddGetMonitorCtx(MonitorObject);
     StopSwapChainLocked(MCtx);
+    InterlockedExchange(&g_ConsecAccessLost, 0);
     SendBlankFrame(MCtx->PortCtx->Port);
     return STATUS_SUCCESS;
 }
@@ -1734,25 +1774,13 @@ static NTSTATUS StartIddAdapter(_Inout_ PIDD_ADAPTER_CTX DevCtx)
     IddTraceHex("StartIddAdapter: IddCxAdapterInitAsync=", (UINT32)Status);
     if (NT_SUCCESS(Status)) {
         /* The adapter object's context is populated in EvtIddCxAdapterInitFinished. */
+        PIDD_ADAPTER_CTX AdapterObjCtx = IddGetAdapterCtx(InitOut.AdapterObject);
+        if (AdapterObjCtx != NULL) {
+            AdapterObjCtx->WdfDevice = DevCtx->WdfDevice;
+        }
         DevCtx->Adapter = InitOut.AdapterObject;
     }
     return Status;
-}
-
-static BOOL AllAdapterMonitorsDeparted(_In_ IDDCX_ADAPTER AdapterObject)
-{
-    PIDD_ADAPTER_CTX AdapterObjCtx = IddGetAdapterCtx(AdapterObject);
-    UINT32 i;
-
-    if (AdapterObjCtx == NULL) {
-        return TRUE;
-    }
-    for (i = 0u; i < IDD_PORT_COUNT; i++) {
-        if (AdapterObjCtx->Ports[i].Monitor != NULL) {
-            return FALSE;
-        }
-    }
-    return TRUE;
 }
 
 /*
@@ -1762,15 +1790,18 @@ static BOOL AllAdapterMonitorsDeparted(_In_ IDDCX_ADAPTER AdapterObject)
  * hardware render GPU in Session 0, causing D3D12CreateDevice(NULL) to return
  * DXGI_ERROR_DRIVER_INTERNAL_ERROR (0x887A0020).
  *
- * After the last external monitor disconnects and departs for ~5 s, request a
- * clean UMDF restart so the now-idle IndirectKmd adapter is torn down.
+ * Once initialized, keep the IddCx adapter alive across monitor unplug/replug
+ * cycles (HotplugThreadProc handles IddCxMonitorDeparture/Arrival per port).
+ * Calling WdfDeviceSetFailed(WdfDeviceFailedAttemptRestart) on a ROOT\
+ * IndirectKmd display devnode tears the stack down into persistent Code 43
+ * (CM_PROB_FAILED_POST_START), leaving subsequent replugs stuck on the
+ * AppleDisplayExt test pattern.
  */
 static DWORD WINAPI PresenceMonitorThreadProc(LPVOID Param)
 {
     PIDD_ADAPTER_CTX DevCtx = (PIDD_ADAPTER_CTX)Param;
     HANDLE hDev[IDD_PORT_COUNT];
     DWORD Wait = 0u;
-    UINT32 IdlePolls = 0u;
     UINT32 i;
 
     for (i = 0u; i < IDD_PORT_COUNT; i++) {
@@ -1781,35 +1812,23 @@ static DWORD WINAPI PresenceMonitorThreadProc(LPVOID Param)
         BOOL AnyOnline = FALSE;
         Wait = 250u;
 
+        if (InterlockedCompareExchange(&DevCtx->AdapterInitSucceeded, 0, 0) != 0) {
+            break;
+        }
+
         for (i = 0u; i < IDD_PORT_COUNT; i++) {
             if (IsExternalDisplayStreamingHandle(i, &hDev[i])) {
                 AnyOnline = TRUE;
             }
         }
 
-        if (AnyOnline) {
-            IdlePolls = 0u;
-            if (DevCtx->Adapter == NULL &&
-                InterlockedCompareExchange(&DevCtx->AdapterInitInFlight, 1, 0) == 0) {
-                if (!NT_SUCCESS(StartIddAdapter(DevCtx))) {
-                    InterlockedExchange(&DevCtx->AdapterInitInFlight, 0);
-                    Wait = 1000u;
-                }
+        if (AnyOnline &&
+            DevCtx->Adapter == NULL &&
+            InterlockedCompareExchange(&DevCtx->AdapterInitInFlight, 1, 0) == 0) {
+            if (!NT_SUCCESS(StartIddAdapter(DevCtx))) {
+                InterlockedExchange(&DevCtx->AdapterInitInFlight, 0);
+                Wait = 1000u;
             }
-        } else if (DevCtx->Adapter != NULL) {
-            if (AllAdapterMonitorsDeparted(DevCtx->Adapter)) {
-                IdlePolls++;
-                if (IdlePolls >= 20u &&
-                    InterlockedCompareExchange(&DevCtx->RestartRequested, 1, 0) == 0) {
-                    IddTrace("PresenceMonitor: all external displays departed; restarting idle IDD");
-                    WdfDeviceSetFailed(DevCtx->WdfDevice, WdfDeviceFailedAttemptRestart);
-                    break;
-                }
-            } else {
-                IdlePolls = 0u;
-            }
-        } else {
-            IdlePolls = 0u;
         }
     }
 
@@ -1900,8 +1919,9 @@ static NTSTATUS IddEvtDeviceD0Entry(
         if (AdapterObjCtx != NULL) {
             StartHotplugThreads(AdapterObjCtx);
         }
+    } else {
+        StartPresenceMonitorThread(ACtx);
     }
-    StartPresenceMonitorThread(ACtx);
     return STATUS_SUCCESS;
 }
 

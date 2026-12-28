@@ -4535,42 +4535,99 @@ static NTSTATUS DispExtConnectSink(
         const uint8_t *Body = Resp + ASI_DCP_IB_RXHDR_SIZE;
         size_t BodyLen = RespLen - ASI_DCP_IB_RXHDR_SIZE;
         uint32_t Count = 0;
+        uint64_t LinkCapBps = 0ULL;
         (void)asi_dcp_ib_timing_modes_count_parse(Body, BodyLen, &Count);
         if (Count > APPLE_DISPEXT_MAX_MODES) Count = APPLE_DISPEXT_MAX_MODES;
         Ctx->TimingModeCount = Count;
         Ctx->Status.TimingModeCount = Count;
 
+        if (Ctx->LinkRateMbps > 0u && Ctx->ActiveLanes > 0u) {
+            LinkCapBps = ((uint64_t)Ctx->LinkRateMbps * 1000000ULL * (uint64_t)Ctx->ActiveLanes * 8ULL) / 10ULL;
+        }
+
+        /* First pass: parse and preserve every 24-byte timing record (including raw trailing bytes). */
         for (i = 0; i < Count; i++) {
             uint32_t Valid = 0, W = 0, H = 0, Fps = 0;
             if (asi_dcp_timing_mode_at_parse(Body, BodyLen, i, &Valid, &W, &H, &Fps) == ASI_DCP_OK) {
                 uint32_t FpsInt = Fps >> 16;
-                uint32_t Score = 0;
                 Ctx->Status.Modes[i].Valid = Valid;
                 Ctx->Status.Modes[i].Width = W;
                 Ctx->Status.Modes[i].Height = H;
                 Ctx->Status.Modes[i].FpsFrac = (uint16_t)(Fps & 0xFFFFu);
                 Ctx->Status.Modes[i].FpsInt = (uint16_t)FpsInt;
-                /* Preserve exact 24-byte record including firmware-owned padding */
+                /* Preserve exact 24-byte record including firmware-owned trailing bytes */
                 RtlCopyMemory(Ctx->RawTimingModes[i], Body + 4u + (size_t)i * ASI_DCP_TIMING_MODE_SIZE, ASI_DCP_TIMING_MODE_SIZE);
+                RtlCopyMemory(Ctx->Status.Modes[i].Reserved, Ctx->RawTimingModes[i] + 16u, sizeof(Ctx->Status.Modes[i].Reserved));
+            }
+        }
 
-                uint32_t CandStride = ((W * 4u) + 63u) & ~63u;
-                if (Valid && W > 0u && H > 0u && ((uint64_t)CandStride * (uint64_t)H) <= DISPEXT_FB_SIZE) {
-                    if (W == 1920u && H == 1080u && FpsInt == 60u) {
-                        Score = 10000000u;
-                    } else if (W == 1920u && H == 1080u) {
-                        Score = 5000000u + FpsInt;
-                    } else {
-                        Score = W * H + FpsInt;
-                    }
-                    /* Modes of the sink's EDID before those an adapter made up. */
-                    if ((Ctx->RawTimingModes[i][DISPEXT_TIMING_FLAGS] & DISPEXT_TIMING_SYNTHETIC) == 0u) {
-                        Score += 100000000u;
-                    }
-                    if (Score > BestScore) {
-                        BestScore = Score;
-                        BestIdx = i;
-                    }
+        /* Second pass: score candidate modes, avoiding converter-synthetic modes and
+         * virtual-mode shadowing (on DP Alt Mode, DCP prepends IsVirtual=True 60.00 Hz
+         * CVT modes with pad[0] bit 0x40 set such as 1920x1080 173.1 MHz ahead of real
+         * 148.5 MHz CEA-861 modes, and iBoot SET_MODE matches linearly by W/H/Fps
+         * ignoring pad[0]). */
+        for (i = 0; i < Count; i++) {
+            uint32_t Valid = Ctx->Status.Modes[i].Valid;
+            uint32_t W = Ctx->Status.Modes[i].Width;
+            uint32_t H = Ctx->Status.Modes[i].Height;
+            uint32_t FpsInt = Ctx->Status.Modes[i].FpsInt;
+            uint32_t FpsFrac = Ctx->Status.Modes[i].FpsFrac;
+            uint32_t FpsRound = FpsInt + ((FpsFrac >= 32768u) ? 1u : 0u);
+            uint32_t CandStride = ((W * 4u) + 63u) & ~63u;
+            uint32_t Score = 0;
+            BOOLEAN Synthetic =
+                ((Ctx->RawTimingModes[i][DISPEXT_TIMING_FLAGS] & DISPEXT_TIMING_SYNTHETIC) != 0u);
+            BOOLEAN Shadowed = FALSE;
+            BOOLEAN FitsLink = TRUE;
+            uint32_t j;
+
+            if (!Valid || W == 0u || H == 0u || ((uint64_t)CandStride * (uint64_t)H) > DISPEXT_FB_SIZE) {
+                continue;
+            }
+            for (j = 0; j < i; j++) {
+                if (!Ctx->Status.Modes[j].Valid) continue;
+                if (Ctx->Status.Modes[j].Width == W &&
+                    Ctx->Status.Modes[j].Height == H &&
+                    Ctx->Status.Modes[j].FpsInt == FpsInt &&
+                    Ctx->Status.Modes[j].FpsFrac == FpsFrac) {
+                    Shadowed = TRUE;
+                    break;
                 }
+            }
+            if (LinkCapBps != 0ULL) {
+                uint64_t ReqBps = (uint64_t)W * (uint64_t)H * (uint64_t)(FpsRound ? FpsRound : 60u) * 27ULL;
+                if (ReqBps > LinkCapBps) {
+                    FitsLink = FALSE;
+                }
+            }
+
+            if (W == 1920u && H == 1080u && FpsRound == 60u) {
+                Score = 20000000u + ((FpsInt == 60u && FpsFrac == 0u) ? 1000u : 0u);
+            } else if (W == 1920u && H == 1080u && FpsRound >= 50u && FpsRound <= 60u) {
+                Score = 15000000u + FpsRound;
+            } else if (W == 1920u && H == 1080u) {
+                Score = 10000000u + ((FpsRound <= 60u) ? FpsRound : 0u);
+            } else {
+                /* Keep DCI 4096x2160 below standard 16:9 modes, and prefer <= 60 Hz at connect time. */
+                uint32_t AreaScore = (W == 4096u && H == 2160u) ? 3000000u : (W * H);
+                Score = AreaScore + ((FpsRound >= 30u && FpsRound <= 60u) ? (2000000u + FpsRound) : FpsRound);
+            }
+            if (!Synthetic) {
+                Score += 400000000u;
+            }
+            if (FitsLink) {
+                Score += 200000000u;
+            }
+            if (!Shadowed) {
+                /* Tiebreaker within the same resolution class (e.g. unique CEA-861
+                 * 59.94 Hz beats a 60.00 Hz mode shadowed by an earlier IsVirtual=True
+                 * CVT entry at [0..13], without letting higher-res modes jump ahead
+                 * of 1920x1080). */
+                Score += 5000u;
+            }
+            if (Score > BestScore) {
+                BestScore = Score;
+                BestIdx = i;
             }
         }
     }
@@ -4601,23 +4658,31 @@ static NTSTATUS DispExtConnectSink(
                 RtlCopyMemory(Ctx->RawColorModes[i], Body + 4u + (size_t)i * ASI_DCP_COLOR_MODE_SIZE, ASI_DCP_COLOR_MODE_SIZE);
                 if (Valid) {
                     /*
-                     * Prefer 8-bit SDR RGB (Enc=1, BT601_709, Bpp=32) for native
-                     * DisplayPort sinks (matching aura display_choose_color_mode),
-                     * falling back to SDR YCbCr 4:4:4 (Enc=3, Bpp=32).
+                     * Strictly prefer SDR BT.601/709 matching DispExtSwapBuffer's
+                     * BGRA/SDR layer so HDR/wide-gamut never outscores SDR BT.709.
                      */
-                    if (Enc == ASI_DCP_ENC_RGB) {
-                        if (Col == ASI_DCP_CLR_BT601_709 && Eotf == ASI_DCP_EOTF_GAMMA_SDR && Bpp == 32u) {
-                            CScore = 120u;
-                        } else if (Bpp == 32u) {
-                            CScore = 90u;
-                        } else if (Bpp == 24u) {
-                            CScore = 60u;
+                    if (Eotf == ASI_DCP_EOTF_GAMMA_SDR && Col == ASI_DCP_CLR_BT601_709) {
+                        if (Enc == ASI_DCP_ENC_RGB) {
+                            CScore = (Bpp == 32u) ? 200u : ((Bpp == 24u) ? 190u : 150u);
+                        } else if (Enc == ASI_DCP_ENC_YCBCR_444) {
+                            CScore = (Bpp == 32u) ? 180u : ((Bpp == 24u) ? 170u : 140u);
+                        } else if (Enc == ASI_DCP_ENC_YCBCR_422) {
+                            CScore = (Bpp == 32u) ? 160u : ((Bpp == 24u) ? 155u : 130u);
+                        } else if (Enc == ASI_DCP_ENC_YCBCR_420) {
+                            CScore = (Bpp == 32u) ? 120u : 110u;
                         } else {
-                            CScore = 20u;
+                            CScore = 100u;
                         }
-                    } else if (Enc == ASI_DCP_ENC_YCBCR_444 && Col == ASI_DCP_CLR_BT601_709 &&
-                               Eotf == ASI_DCP_EOTF_GAMMA_SDR && Bpp == 32u) {
-                        CScore = 100u;
+                    } else if (Eotf == ASI_DCP_EOTF_GAMMA_SDR) {
+                        if (Enc == ASI_DCP_ENC_RGB) {
+                            CScore = (Bpp == 32u) ? 90u : ((Bpp == 24u) ? 85u : 70u);
+                        } else if (Enc == ASI_DCP_ENC_YCBCR_444) {
+                            CScore = 80u;
+                        } else {
+                            CScore = 60u;
+                        }
+                    } else {
+                        CScore = (Enc == ASI_DCP_ENC_RGB) ? 30u : 10u;
                     }
                     if (CScore > BestColorScore) {
                         BestColorScore = CScore;
@@ -5604,24 +5669,51 @@ static VOID DispExtEvtIoDeviceControl(
         if (!DispExtStreaming(Ctx, FilePort)) {
             Status = STATUS_DEVICE_NOT_READY;
         } else {
-            uint32_t i, BestIdx = 0xFFFFFFFFu, BestDiff = 0xFFFFFFFFu;
+            uint32_t i, j, BestIdx = 0xFFFFFFFFu, BestDiff = 0xFFFFFFFFu;
+            uint32_t BestRawDiff = 0xFFFFFFFFu;
             BOOLEAN BestSynthetic = TRUE;
+            BOOLEAN BestShadowed = TRUE;
             for (i = 0; i < Ctx->TimingModeCount && i < APPLE_DISPEXT_MAX_MODES; i++) {
                 uint32_t mw = Ctx->Status.Modes[i].Width;
                 uint32_t mh = Ctx->Status.Modes[i].Height;
-                uint32_t mf = Ctx->Status.Modes[i].FpsInt +
-                              ((Ctx->Status.Modes[i].FpsFrac >= 32768u) ? 1u : 0u);
+                uint32_t rawFps = Ctx->Status.Modes[i].FpsInt;
+                uint32_t mf = rawFps + ((Ctx->Status.Modes[i].FpsFrac >= 32768u) ? 1u : 0u);
                 uint32_t stride = ((mw * 4u) + 63u) & ~63u;
                 BOOLEAN Synthetic =
                     ((Ctx->RawTimingModes[i][DISPEXT_TIMING_FLAGS] & DISPEXT_TIMING_SYNTHETIC) != 0u);
+                BOOLEAN Shadowed = FALSE;
                 if (!Ctx->Status.Modes[i].Valid) continue;
                 if (mw != ModeReq->Width || mh != ModeReq->Height) continue;
                 if ((uint64_t)stride * (uint64_t)mh > DISPEXT_FB_SIZE) continue;
+                for (j = 0; j < i; j++) {
+                    if (!Ctx->Status.Modes[j].Valid) continue;
+                    if (Ctx->Status.Modes[j].Width == mw &&
+                        Ctx->Status.Modes[j].Height == mh &&
+                        Ctx->Status.Modes[j].FpsInt == Ctx->Status.Modes[i].FpsInt &&
+                        Ctx->Status.Modes[j].FpsFrac == Ctx->Status.Modes[i].FpsFrac) {
+                        Shadowed = TRUE;
+                        break;
+                    }
+                }
                 uint32_t diff = (mf >= ModeReq->FpsInt) ? (mf - ModeReq->FpsInt) : (ModeReq->FpsInt - mf);
-                if (BestIdx == 0xFFFFFFFFu || (!Synthetic && BestSynthetic) ||
-                    (Synthetic == BestSynthetic && diff < BestDiff)) {
+                uint32_t rawDiff = (rawFps >= ModeReq->FpsInt) ? (rawFps - ModeReq->FpsInt) : (ModeReq->FpsInt - rawFps);
+                BOOLEAN Better = FALSE;
+                if (BestIdx == 0xFFFFFFFFu) {
+                    Better = TRUE;
+                } else if (Synthetic != BestSynthetic) {
+                    Better = !Synthetic;
+                } else if (diff != BestDiff) {
+                    Better = (diff < BestDiff);
+                } else if (Shadowed != BestShadowed) {
+                    Better = !Shadowed;
+                } else if (rawDiff < BestRawDiff) {
+                    Better = TRUE;
+                }
+                if (Better) {
                     BestSynthetic = Synthetic;
+                    BestShadowed = Shadowed;
                     BestDiff = diff;
+                    BestRawDiff = rawDiff;
                     BestIdx = i;
                 }
             }
