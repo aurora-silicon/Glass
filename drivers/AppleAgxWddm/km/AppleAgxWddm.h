@@ -4616,6 +4616,7 @@ typedef struct _AGXW_SHADOW_COPY_WORKERS {
     ULONG SliceEnd[AGXW_SHADOW_COPY_HELPER_THREADS];
     const UCHAR *SourceMapping;
     PAGXW_SHADOW_COPY_IN_ITEM Items;
+    BOOLEAN SkipClean;
     struct {
         struct _AGXW_SHADOW_COPY_WORKERS *Workers;
         ULONG Index;

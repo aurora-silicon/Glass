@@ -70,7 +70,10 @@ static const GUID kAppleSmcInterfaceGuid = APPLE_SMC_INTERFACE_GUID_INIT;
  */
 #define APPLE_SMCGPIO_DIAG_GET_KEY_BY_INDEX 6u
 /*
- * Added at version 3: battery charge limiting (percent 0..100 in Size).
+ * Added at version 3: battery charge limiting (percent 0..100 in Size).  The
+ * SMC can lose the limit over a restart, so the driver keeps the last one set
+ * here (Parameters\ChargeLimitPercent) and puts it back at a start that finds
+ * no limit.
  */
 #define APPLE_SMCGPIO_DIAG_SET_CHARGE_LIMIT 7u
 /*

@@ -13,6 +13,7 @@
 #include "ApplePmpDart.h"
 #include "ApplePmpProtocol.h"
 #include "ApplePmpReport.h"
+#include "ApplePmpTemps.h"
 #include "../AppleRtkit/AppleAscCore.h"
 #include "../AppleRtkit/AppleRtkitRuntimeCore.h"
 
@@ -49,6 +50,7 @@ typedef struct _APPLE_PMP_DEVICE_CONTEXT {
     struct apple_pmp_protocol           Proto;
     struct apple_pmp_report             Report;
     struct apple_pmp_bootargs_result    BootargsRes;
+    struct apple_pmp_temps              Temps;
 
     /* Runtime state */
     PVOID         DisplayStateHandle;
@@ -64,6 +66,7 @@ typedef struct _APPLE_PMP_DEVICE_CONTEXT {
     INT32   RtkitBootStatus;
     INT32   LastError;
     ULONG   TelemetryTickCount;
+    ULONG   TempsWaitTicks;     /* Poll ticks until the next search step */
 } APPLE_PMP_DEVICE_CONTEXT, *PAPPLE_PMP_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_PMP_DEVICE_CONTEXT, ApplePmpGetContext)
