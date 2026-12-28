@@ -17,6 +17,36 @@ static struct asi_direct_external_surface *find(struct asi_direct_external *b,
                 return &b->surfaces[i];
     return NULL;
 }
+static int is_video(const struct asi_direct_external_surface *f)
+{
+    return f->fb.format >= ASI_DIRECT_SCANOUT_NV12;
+}
+static uint32_t live_bit(const struct asi_direct_external *b,
+                         const struct asi_direct_external_surface *f)
+{
+    return UINT32_C(1) <<
+           ((f->fb.iova - b->session->board->arena_base) / WINDOW);
+}
+/* The firmware never shows `f` again until the next present. Only external
+ * allocations get this exact-retirement exemption; the inherited DOD slots
+ * remain permanently protected. */
+static void retire(struct asi_direct_external *b,
+                   struct asi_direct_external_surface *f)
+{
+    f->retired = 1;
+    b->session->live_slots &= ~live_bit(b, f);
+}
+/* The pending swap will not be shown: what it would have added goes back. */
+static void retire_target(struct asi_direct_external *b)
+{
+    struct asi_direct_external_surface *f = find(b, b->target);
+
+    if (f != NULL && b->target != b->current)
+        retire(b, f);
+    f = find(b, b->video_target.token);
+    if (f != NULL && b->video_target.token != b->video_current.token)
+        retire(b, f);
+}
 static int healthy(const struct asi_direct_external *b)
 {
     const struct asi_direct_session *s = b->session;
@@ -145,14 +175,13 @@ static void completion(void *opaque, uint32_t id, int completed)
         return;
     }
     old = find(b, b->previous);
-    if (old != NULL && b->previous != b->target) {
-        old->retired = 1;
-        /* Only external allocations get this exact-retirement exemption.
-         * The inherited DOD slots remain permanently protected. */
-        b->session->live_slots &= ~(UINT32_C(1) <<
-            ((old->fb.iova - b->session->board->arena_base) / WINDOW));
-    }
+    if (old != NULL && b->previous != b->target)
+        retire(b, old);
+    old = find(b, b->video_previous.token);
+    if (old != NULL && b->video_previous.token != b->video_target.token)
+        retire(b, old);
     b->current = b->target;
+    b->video_current = b->video_target;
     b->generation++;
     event(b, APPLE_DISPLAY_PRESENT_COMPLETED);
 }
@@ -188,34 +217,17 @@ int asi_direct_external_acquire(struct asi_direct_external *b,
     s->scanout_event = completion;
     return 0;
 }
-int asi_direct_external_map(struct asi_direct_external *b, const uint64_t *pages,
-    uint32_t count, uint32_t width, uint32_t height, uint32_t stride,
-    uint32_t format, uint64_t *token, uint64_t *dva)
+/* Map checked geometry: one free DART window per surface. */
+static int map_surface(struct asi_direct_external *b, const uint64_t *pages,
+    uint32_t count, const struct asi_direct_scanout *fb, uint64_t *token,
+    uint64_t *dva)
 {
     struct asi_direct_external_surface *f = NULL;
     struct ntasi_dart_handoff_runtime *dart;
     struct asi_direct_stream_context *sc;
-    uint64_t bytes, base = 0, pte;
+    uint64_t base = 0, pte;
     uint32_t i, done = 0;
     int status = NTASI_DART_HANDOFF_ERR_CAPACITY;
-    if (b == NULL || token == NULL || dva == NULL || pages == NULL)
-        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
-    *token = *dva = 0;
-    bytes = (uint64_t)stride * height;
-    if (!b->active || b->closed || b->closing || !healthy(b))
-        return ASI_DIRECT_SESSION_ERR_STATE;
-    uint32_t max_stride = (width <= 16384u) ? ((width * 4u + 127u) & ~127u) : 0u;
-    if ((format != APPLE_DISPLAY_FMT_BGRA8888 &&
-         format != APPLE_DISPLAY_FMT_X2R10G10B10) ||
-        width < 32u || height < 32u ||
-        width > b->inherited.width || height > b->inherited.height ||
-        (uint64_t)b->inherited.width > (uint64_t)width * 4u ||
-        (uint64_t)b->inherited.height > (uint64_t)height * 4u ||
-        stride < width * 4u || (stride & 63u) != 0u ||
-        stride > max_stride ||
-        bytes == 0 || count == 0 || count > NTASI_DART_HANDOFF_TABLE_ENTRIES ||
-        (bytes + PAGE - 1u) / PAGE != count || b->next_token == UINT64_MAX)
-        { release_if_empty(b); return ASI_DIRECT_SESSION_ERR_ARGUMENT; }
     {
         const bool is_t8020 =
             b->session->board != NULL && b->session->board->dart_t8020 != 0u;
@@ -253,18 +265,9 @@ int asi_direct_external_map(struct asi_direct_external *b, const uint64_t *pages
     }
     memset(f, 0, sizeof(*f));
     f->token = b->next_token++;
-    f->fb = b->inherited;
-    f->fb.width = width;
-    f->fb.height = height;
-    f->fb.stride = stride;
+    f->fb = *fb;
     f->fb.iova = base;
     f->fb.length = (uint64_t)count * PAGE;
-    f->fb.format = format == APPLE_DISPLAY_FMT_X2R10G10B10
-                       ? ASI_DIRECT_SCANOUT_L10R
-                       : ASI_DIRECT_SCANOUT_BGRA8;
-    f->fb.colorspace = 0u;
-    f->fb.xfer_func = 0u;
-    f->fb.edr_headroom_x1000 = 0u;
     f->retired = 1; /* never submitted */
     {
         uint32_t max_chunk = b->session->board->require_range_inv ? 64u : count;
@@ -295,6 +298,63 @@ int asi_direct_external_map(struct asi_direct_external *b, const uint64_t *pages
     *token = f->token;
     *dva = base;
     return status == 0 ? 0 : ASI_DIRECT_SESSION_ERR_BUSY;
+}
+int asi_direct_external_map(struct asi_direct_external *b, const uint64_t *pages,
+    uint32_t count, uint32_t width, uint32_t height, uint32_t stride,
+    uint32_t format, uint64_t *token, uint64_t *dva)
+{
+    struct asi_direct_scanout fb;
+    uint64_t bytes;
+    if (b == NULL || token == NULL || dva == NULL || pages == NULL)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    *token = *dva = 0;
+    bytes = (uint64_t)stride * height;
+    if (!b->active || b->closed || b->closing || !healthy(b))
+        return ASI_DIRECT_SESSION_ERR_STATE;
+    uint32_t max_stride = (width <= 16384u) ? ((width * 4u + 127u) & ~127u) : 0u;
+    if ((format != APPLE_DISPLAY_FMT_BGRA8888 &&
+         format != APPLE_DISPLAY_FMT_X2R10G10B10) ||
+        width < 32u || height < 32u ||
+        width > b->inherited.width || height > b->inherited.height ||
+        (uint64_t)b->inherited.width > (uint64_t)width * 4u ||
+        (uint64_t)b->inherited.height > (uint64_t)height * 4u ||
+        stride < width * 4u || (stride & 63u) != 0u ||
+        stride > max_stride ||
+        bytes == 0 || count == 0 || count > NTASI_DART_HANDOFF_TABLE_ENTRIES ||
+        (bytes + PAGE - 1u) / PAGE != count || b->next_token == UINT64_MAX)
+        { release_if_empty(b); return ASI_DIRECT_SESSION_ERR_ARGUMENT; }
+    memset(&fb, 0, sizeof(fb));
+    fb.width = width;
+    fb.height = height;
+    fb.stride = stride;
+    fb.format = format == APPLE_DISPLAY_FMT_X2R10G10B10
+                    ? ASI_DIRECT_SCANOUT_L10R
+                    : ASI_DIRECT_SCANOUT_BGRA8;
+    return map_surface(b, pages, count, &fb, token, dva);
+}
+int asi_direct_external_map_video(struct asi_direct_external *b,
+    const uint64_t *pages, uint32_t count, uint32_t width, uint32_t height,
+    uint32_t stride, uint32_t chroma_offset, uint32_t format, uint64_t *token,
+    uint64_t *dva)
+{
+    struct asi_direct_scanout fb;
+    uint64_t bytes;
+    if (b == NULL || token == NULL || dva == NULL || pages == NULL)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    *token = *dva = 0;
+    if (!b->active || b->closed || b->closing || !healthy(b))
+        return ASI_DIRECT_SESSION_ERR_STATE;
+    memset(&fb, 0, sizeof(fb));
+    fb.width = width;
+    fb.height = height;
+    fb.stride = stride;
+    fb.chroma_offset = chroma_offset;
+    fb.format = format;
+    bytes = asi_direct_session_video_bytes(b->session, &fb);
+    if (bytes == 0 || count == 0 || count > NTASI_DART_HANDOFF_TABLE_ENTRIES ||
+        (bytes + PAGE - 1u) / PAGE != count || b->next_token == UINT64_MAX)
+        { release_if_empty(b); return ASI_DIRECT_SESSION_ERR_ARGUMENT; }
+    return map_surface(b, pages, count, &fb, token, dva);
 }
 static int settle_cursor(struct asi_direct_external *b)
 {
@@ -361,7 +421,7 @@ int asi_direct_external_reconfigure(struct asi_direct_external *b,
     if (!b->active || b->closed || b->closing || !healthy(b))
         return ASI_DIRECT_SESSION_ERR_STATE;
     f = find(b, token);
-    if (f == NULL || !f->ready)
+    if (f == NULL || !f->ready || is_video(f))
         return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     if (!f->retired)
         return ASI_DIRECT_SESSION_ERR_BUSY;
@@ -379,10 +439,33 @@ int asi_direct_external_reconfigure(struct asi_direct_external *b,
     f->fb.stride = stride;
     return 0;
 }
+/* One swap with the desktop `fb` and `video`, both looked up already. */
+static int present_layers(struct asi_direct_external *b,
+    const struct asi_direct_scanout *fb,
+    const struct asi_direct_external_video *video, uint32_t nits,
+    struct asi_direct_swap_result *r)
+{
+    const struct asi_direct_external_surface *f = find(b, video->token);
+    struct asi_direct_video_layer layer;
+
+    if (f == NULL)
+        return asi_direct_session_present_scanout(b->session, fb, nits, r);
+    layer.fb = &f->fb;
+    layer.src = video->src;
+    layer.dst = video->dst;
+    return asi_direct_session_present_layers(b->session, fb, &layer, nits, r);
+}
 int asi_direct_external_present(struct asi_direct_external *b, uint64_t token,
     uint32_t nits, uint32_t *swap_id)
 {
-    struct asi_direct_external_surface *f;
+    return asi_direct_external_present_video(b, token, NULL, nits, swap_id);
+}
+int asi_direct_external_present_video(struct asi_direct_external *b,
+    uint64_t token, const struct asi_direct_external_video *video,
+    uint32_t nits, uint32_t *swap_id)
+{
+    static const struct asi_direct_external_video no_video;
+    struct asi_direct_external_surface *f, *v = NULL;
     struct asi_direct_swap_result r;
     int status;
     if (b == NULL || swap_id == NULL)
@@ -394,42 +477,42 @@ int asi_direct_external_present(struct asi_direct_external *b, uint64_t token,
         return ASI_DIRECT_SESSION_ERR_BUSY;
     if (b->pending || b->event_ready)
         return ASI_DIRECT_SESSION_ERR_BUSY;
+    f = find(b, token);
+    if (token != 0 && (f == NULL || !f->ready || is_video(f)))
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    if (video != NULL) {
+        v = find(b, video->token);
+        if (f == NULL || v == NULL || !v->ready || !is_video(v))
+            return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    }
     if (b->cursor_pending) {
         status = settle_cursor(b);
         if (status != ASI_DIRECT_SESSION_OK)
             return status;
     }
-    f = find(b, token);
-    if (token != 0 && (f == NULL || !f->ready))
-        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     b->pending = 1;
     b->pending_id = 0;
     b->previous = b->current;
     b->target = token;
+    b->video_previous = b->video_current;
+    b->video_target = video != NULL ? *video : no_video;
     b->published_id = swap_id;
     if (f != NULL) f->retired = 0;
-    status = asi_direct_session_present_scanout(b->session,
-        f != NULL ? &f->fb : &b->inherited, nits, &r);
+    if (v != NULL) v->retired = 0;
+    status = present_layers(b, f != NULL ? &f->fb : &b->inherited,
+                            &b->video_target, nits, &r);
     b->published_id = NULL;
     if (!b->pending) /* exact reentrant D590 wins */
         return 0;
     if (b->pending_id == 0) {
         b->pending = 0; /* no A408 was issued */
-        if (f != NULL && token != b->current) {
-            f->retired = 1;
-            b->session->live_slots &= ~(UINT32_C(1) <<
-                ((f->fb.iova - b->session->board->arena_base) / WINDOW));
-        }
+        retire_target(b);
         if (!healthy(b)) b->closed = 1;
         return status;
     }
     if (status != 0) {
         if (r.submit_ret != 0) { /* syntactically valid rejection */
-            if (f != NULL && token != b->current) {
-                f->retired = 1;
-                b->session->live_slots &= ~(UINT32_C(1) <<
-                    ((f->fb.iova - b->session->board->arena_base) / WINDOW));
-            }
+            retire_target(b);
             event(b, APPLE_DISPLAY_PRESENT_ABANDONED);
         } else {
             b->closed = 1; /* exact late D590 can still retire old */
@@ -447,7 +530,10 @@ int asi_direct_external_retired(struct asi_direct_external *b, uint64_t token,
     f = find(b, token);
     if (f == NULL) return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     *retired = f->retired && token != b->current &&
-        (!b->pending || (token != b->previous && token != b->target));
+        token != b->video_current.token &&
+        (!b->pending || (token != b->previous && token != b->target &&
+                         token != b->video_previous.token &&
+                         token != b->video_target.token));
     return 0;
 }
 int asi_direct_external_unmap(struct asi_direct_external *b, uint64_t token)
@@ -526,12 +612,18 @@ static const struct asi_direct_scanout *active_surface(
         return &f->fb;
     return o->surface_attached ? &o->surface : &b->inherited;
 }
+/* Show what is on the screen again, the video with it. */
+static int present_current(struct asi_direct_external *b,
+    const struct asi_direct_owner *o, uint32_t nits,
+    struct asi_direct_swap_result *r)
+{
+    return present_layers(b, active_surface(b, o), &b->video_current, nits, r);
+}
 
 int asi_direct_external_set_brightness(struct asi_direct_external *b,
     struct asi_direct_owner *o, uint32_t nits)
 {
     struct asi_direct_swap_result result;
-    const struct asi_direct_scanout *fb;
     int status;
 
     if (b == NULL || o == NULL)
@@ -555,11 +647,10 @@ int asi_direct_external_set_brightness(struct asi_direct_external *b,
         o->last_brightness_status = status;
         return status;
     }
-    fb = active_surface(b, o);
     b->internal_op = 1;
     b->internal_id = 0;
     b->internal_done = 0;
-    status = asi_direct_session_present_scanout(b->session, fb, nits, &result);
+    status = present_current(b, o, nits, &result);
     if (status == ASI_DIRECT_SESSION_OK && !b->internal_done) {
         (void)asi_direct_session_wait_swap(b->session, &result,
                                          ASI_DIRECT_SWAP_COMPLETE_US);
@@ -669,7 +760,6 @@ int asi_direct_external_panel_power(struct asi_direct_external *b,
         o->panel_on = 0;
         o->blanks++;
     } else {
-        const struct asi_direct_scanout *fb = active_surface(b, o);
         uint32_t level = o->saved_nits;
         if (level == 0)
             level = ASI_DIRECT_RESTORE_DEFAULT_NITS;
@@ -694,7 +784,7 @@ int asi_direct_external_panel_power(struct asi_direct_external *b,
         b->internal_op = 1;
         b->internal_id = 0;
         b->internal_done = 0;
-        status = asi_direct_session_present_scanout(s, fb, level, &g->sleep.restore);
+        status = present_current(b, o, level, &g->sleep.restore);
         if (status == ASI_DIRECT_SESSION_OK && !b->internal_done) {
             (void)asi_direct_session_wait_swap(s, &g->sleep.restore,
                                              ASI_DIRECT_SWAP_COMPLETE_US);
@@ -726,19 +816,12 @@ int asi_direct_external_panel_power(struct asi_direct_external *b,
  * restart with the new firmware, so the floor follows the client. */
 int asi_direct_external_cold_restarted(struct asi_direct_external *b)
 {
-    struct asi_direct_external_surface *f;
-
     if (b == NULL)
         return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     if (!b->active || b->session == NULL || !b->session->started)
         return ASI_DIRECT_SESSION_ERR_STATE;
     if (b->pending) {
-        f = find(b, b->target);
-        if (f != NULL && b->target != b->current) {
-            f->retired = 1;
-            b->session->live_slots &= ~(UINT32_C(1) <<
-                ((f->fb.iova - b->session->board->arena_base) / WINDOW));
-        }
+        retire_target(b);
         event(b, APPLE_DISPLAY_PRESENT_ABANDONED);
     }
     b->pending = 0;
@@ -758,7 +841,8 @@ int asi_direct_external_cold_restarted(struct asi_direct_external *b)
 int asi_direct_external_release_dark(struct asi_direct_external *b,
     const struct asi_direct_owner *o)
 {
-    struct asi_direct_external_surface *f;
+    static const struct asi_direct_external_video no_video;
+    struct asi_direct_external_surface *f, *v;
 
     if (b == NULL || o == NULL)
         return ASI_DIRECT_SESSION_ERR_ARGUMENT;
@@ -773,10 +857,14 @@ int asi_direct_external_release_dark(struct asi_direct_external *b,
         return ASI_DIRECT_SESSION_ERR_STATE;
     /* R4: only a swap that replaced the surface, or a cold restart, says the
      * pipe is done with this slot. A blank alone does not. */
-    if ((b->session->live_slots & (UINT32_C(1) <<
-            ((f->fb.iova - b->session->board->arena_base) / WINDOW))) != 0)
+    v = find(b, b->video_current.token);
+    if ((b->session->live_slots &
+         (live_bit(b, f) | (v != NULL ? live_bit(b, v) : 0u))) != 0)
         return ASI_DIRECT_SESSION_ERR_BUSY;
     f->retired = 1;
+    if (v != NULL)
+        v->retired = 1;
+    b->video_current = no_video;
     if (b->previous == b->current)
         b->previous = 0;
     if (b->target == b->current)
@@ -790,7 +878,6 @@ int asi_direct_external_cursor_present(struct asi_direct_external *b,
     const struct asi_direct_owner *o, uint32_t *submit_ret_out)
 {
     struct asi_direct_swap_result r;
-    const struct asi_direct_scanout *fb;
     uint32_t level;
     int status;
 
@@ -802,13 +889,12 @@ int asi_direct_external_cursor_present(struct asi_direct_external *b,
         return ASI_DIRECT_SESSION_ERR_STATE;
     if (b->pending || b->cursor_pending || b->event_ready || b->internal_op)
         return ASI_DIRECT_SESSION_ERR_BUSY;
-    fb = active_surface(b, o);
     level = o->saved_nits != 0u ? o->saved_nits : ASI_DIRECT_RESTORE_DEFAULT_NITS;
     if (level > b->session->board->panel_max_nits)
         level = b->session->board->panel_max_nits;
     b->cursor_pending = 1;
     b->cursor_id = 0;
-    status = asi_direct_session_present_scanout(b->session, fb, level, &r);
+    status = present_current(b, o, level, &r);
     if (submit_ret_out != NULL)
         *submit_ret_out = r.submit_ret;
     if (!b->cursor_pending) /* reentrant D590 already completed it */

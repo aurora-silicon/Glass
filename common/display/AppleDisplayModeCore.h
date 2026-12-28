@@ -301,6 +301,22 @@ int asi_disp_compute_scaled_dst_rect(uint32_t src_w, uint32_t src_h,
                                      enum asi_disp_scaling scaling,
                                      struct asi_disp_rect *dst);
 
+struct asi_disp_signed_rect {
+    int32_t left, top, right, bottom;
+};
+
+/* What is left of a 4:2:0 video picture of video_w x video_h on a desktop of
+ * mode_w x mode_h: `src` of the picture is shown at `dst`, and only the part
+ * inside `clip` and the desktop. Fails when the cut does not fall on whole
+ * chroma samples or DCP cannot take the rest as a layer. */
+int asi_disp_video_layer_rects(uint32_t video_w, uint32_t video_h,
+                               uint32_t mode_w, uint32_t mode_h,
+                               const struct asi_disp_signed_rect *src,
+                               const struct asi_disp_signed_rect *dst,
+                               const struct asi_disp_signed_rect *clip,
+                               struct asi_disp_rect *out_src,
+                               struct asi_disp_rect *out_dst);
+
 /* Map a clipped hardware cursor rectangle from logical source coordinates
  * [0, src_w) x [0, src_h) into physical panel coordinates inside primary_dst,
  * clamping to DCP's 4x hardware upscale bound. */

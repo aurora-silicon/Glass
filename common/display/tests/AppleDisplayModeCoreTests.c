@@ -401,6 +401,94 @@ static void test_scaled_modes_and_rects(void)
     }
 }
 
+static int layer(const struct asi_disp_signed_rect *src,
+                 const struct asi_disp_signed_rect *dst,
+                 const struct asi_disp_signed_rect *clip,
+                 struct asi_disp_rect *s, struct asi_disp_rect *d)
+{
+    return asi_disp_video_layer_rects(1920u, 1080u, 2880u, 1864u, src, dst,
+                                      clip, s, d);
+}
+
+static int same(const struct asi_disp_rect *r, uint32_t x, uint32_t y,
+                uint32_t w, uint32_t h)
+{
+    return r->x == x && r->y == y && r->width == w && r->height == h;
+}
+
+/* DIRECT-SESSION-FAILURE-MODEL.md, V10 and V15. */
+static void test_video_layer_rects(void)
+{
+    const struct asi_disp_signed_rect whole = {0, 0, 1920, 1080};
+    const struct asi_disp_signed_rect screen = {0, 0, 2880, 1864};
+    struct asi_disp_signed_rect src = whole, dst, clip = screen;
+    struct asi_disp_rect s, d;
+
+    dst = (struct asi_disp_signed_rect){0, 122, 2880, 1742};
+    check(layer(&whole, &dst, &screen, &s, &d) == ASI_DISP_OK &&
+              same(&s, 0, 0, 1920, 1080) && same(&d, 0, 122, 2880, 1620),
+          "full-width video keeps both rectangles");
+    /* 2:3 scaling: 120 screen rows are exactly 80 video rows. */
+    clip.top = 242;
+    check(layer(&whole, &dst, &clip, &s, &d) == ASI_DISP_OK &&
+              same(&s, 0, 80, 1920, 1000) && same(&d, 0, 242, 2880, 1500),
+          "a cut on whole chroma samples moves the source with it");
+    clip = screen;
+    clip.right = 2877; /* 3 screen columns, 2 video columns */
+    check(layer(&whole, &dst, &clip, &s, &d) == ASI_DISP_OK &&
+              same(&s, 0, 0, 1918, 1080) && same(&d, 0, 122, 2877, 1620),
+          "a cut on the right");
+    clip.right = 2879;
+    check(layer(&whole, &dst, &clip, &s, &d) == ASI_DISP_ERR_RANGE,
+          "a cut inside a source pixel is refused");
+    clip = screen;
+    clip.left = 1; /* 1:1, one source column: half a chroma sample */
+    dst = (struct asi_disp_signed_rect){0, 0, 1920, 1080};
+    check(layer(&whole, &dst, &clip, &s, &d) == ASI_DISP_ERR_RANGE,
+          "a cut inside a chroma sample is refused");
+    /* A window partly outside the screen is cut the same way. */
+    dst = (struct asi_disp_signed_rect){-100, -40, 1820, 1040};
+    check(layer(&whole, &dst, &screen, &s, &d) == ASI_DISP_OK &&
+              same(&s, 100, 40, 1820, 1040) && same(&d, 0, 0, 1820, 1040),
+          "the screen edge cuts the picture");
+    dst = (struct asi_disp_signed_rect){2880, 0, 4800, 1080};
+    check(layer(&whole, &dst, &screen, &s, &d) == ASI_DISP_ERR_RANGE,
+          "nothing left on the screen");
+    dst = (struct asi_disp_signed_rect){0, 0, 1920, 1080};
+    clip = (struct asi_disp_signed_rect){0, 0, 30, 1080};
+    check(layer(&whole, &dst, &clip, &s, &d) == ASI_DISP_ERR_RANGE,
+          "fewer than 32 columns are refused");
+    clip = (struct asi_disp_signed_rect){0, 0, 1920, 30};
+    check(layer(&whole, &dst, &clip, &s, &d) == ASI_DISP_ERR_RANGE,
+          "fewer than 32 rows are refused");
+    clip = (struct asi_disp_signed_rect){10, 10, 10, 1080};
+    check(layer(&whole, &dst, &clip, &s, &d) == ASI_DISP_ERR_RANGE,
+          "an empty clip is refused");
+    src = (struct asi_disp_signed_rect){0, 0, 480, 270};
+    dst = (struct asi_disp_signed_rect){0, 0, 1922, 1080};
+    check(layer(&src, &dst, &screen, &s, &d) == ASI_DISP_ERR_RANGE,
+          "more than 4x up is refused");
+    dst = (struct asi_disp_signed_rect){0, 0, 958, 1080};
+    check(layer(&whole, &dst, &screen, &s, &d) == ASI_DISP_ERR_RANGE,
+          "more than 2x down is refused");
+    dst = (struct asi_disp_signed_rect){0, 0, 1920, 1080};
+    src = (struct asi_disp_signed_rect){0, 0, 1922, 1080};
+    check(layer(&src, &dst, &screen, &s, &d) == ASI_DISP_ERR_RANGE,
+          "a source outside the picture is refused");
+    src = (struct asi_disp_signed_rect){-2, 0, 1918, 1080};
+    check(layer(&src, &dst, &screen, &s, &d) == ASI_DISP_ERR_RANGE,
+          "a negative source is refused");
+    src = (struct asi_disp_signed_rect){1, 0, 1919, 1080};
+    check(layer(&src, &dst, &screen, &s, &d) == ASI_DISP_ERR_RANGE,
+          "an odd source is refused");
+    src = (struct asi_disp_signed_rect){1920, 0, 0, 1080};
+    check(layer(&src, &dst, &screen, &s, &d) == ASI_DISP_ERR_RANGE,
+          "a reversed source is refused");
+    dst = (struct asi_disp_signed_rect){INT32_MIN, 0, INT32_MAX, 1080};
+    check(layer(&whole, &dst, &screen, &s, &d) == ASI_DISP_ERR_RANGE,
+          "extreme rectangles do not overflow");
+}
+
 int main(void)
 {
     test_pinned_geometry();
@@ -410,6 +498,7 @@ int main(void)
     test_fps_16_16();
     test_fb_validate();
     test_scaled_modes_and_rects();
+    test_video_layer_rects();
     printf("apple-display-mode: OK\n");
     return 0;
 }
