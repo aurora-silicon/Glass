@@ -1131,6 +1131,14 @@ tritonRunDirectScanoutProbe(PTRITON_DEVICE pD,
     return pass ? S_OK : E_FAIL;
 }
 
+static BOOL
+tritonIsIndirectPrimary(const D3D11DDIARG_CREATERESOURCE *args)
+{
+    return args != NULL && args->pPrimaryDesc != NULL &&
+           ((args->pPrimaryDesc->Flags & DXGI_DDI_PRIMARY_INDIRECT) != 0u ||
+            args->pPrimaryDesc->VidPnSourceId == D3DDDI_ID_UNINITIALIZED);
+}
+
 static HRESULT
 tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
                              const D3D11DDIARG_CREATERESOURCE *args,
@@ -1171,6 +1179,8 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
     HRESULT import_hr = E_FAIL;
     HRESULT hr;
 
+    BOOL indirect_primary = tritonIsIndirectPrimary(args);
+
     /* SHAPE GATE.  This path can only represent a single-sample, single-mip,
      * single-slice, GPU-only 2D texture, because that is what a KMD-aliased
      * scanout-capable allocation is.  Anything else is a resource this path
@@ -1188,14 +1198,14 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
         args->pMipInfoList == NULL ||
         (args->pInitialDataUP != NULL &&
          (pD->pCtx1 == NULL || args->pInitialDataUP[0].pSysMem == NULL ||
-          (args->pPrimaryDesc != NULL &&
+          (args->pPrimaryDesc != NULL && !indirect_primary &&
            (args->BindFlags & D3D10_DDI_BIND_PRESENT) != 0u))) ||
         args->MipLevels != 1u || args->ArraySize != 1u ||
         args->SampleDesc.Count != 1u || args->SampleDesc.Quality != 0u ||
         usage != D3D11_USAGE_DEFAULT || cpu != 0u ||
         !tritonDxgiToD3dFormat(
             args->Format,
-            args->pPrimaryDesc != NULL &&
+            args->pPrimaryDesc != NULL && !indirect_primary &&
                 (args->BindFlags & D3D10_DDI_BIND_PRESENT) != 0u,
             &d3d_format)) {
         TR_LOG("external: shape declined dim=%u mips=%u slices=%u "
@@ -1214,7 +1224,13 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
         return E_NOTIMPL;
     }
 
-    primary = args->pPrimaryDesc != NULL &&
+    /* An indirect-display (IddCx) swapchain buffer carries pPrimaryDesc with
+     * DXGI_DDI_PRIMARY_INDIRECT (and/or VidPnSourceId == UNINITIALIZED).  It is
+     * never scanned out by this adapter's internal DCP VidPN source, so it must
+     * be allocated as an ordinary cross-process shareable GPU texture (without
+     * AGXW_ALLOC_PRIMARY or D3DDDI_ALLOCATIONINFO2.Flags.Primary, which dxgkrnl
+     * rejects with E_FAIL on indirect surfaces). */
+    primary = args->pPrimaryDesc != NULL && !indirect_primary &&
         (args->BindFlags & D3D10_DDI_BIND_PRESENT) != 0u;
     presentable = primary;
 
@@ -2014,7 +2030,8 @@ tritonCreateResourceNow(D3D10DDI_HDEVICE hDevice,
         return;
     }
     memset(r, 0, sizeof(*r));
-    r->CreatedAsPrimary = pArgs->pPrimaryDesc != NULL;
+    r->CreatedAsPrimary = pArgs->pPrimaryDesc != NULL &&
+                          !tritonIsIndirectPrimary(pArgs);
     r->hRTResource = hRTResource;
     r->Format = pArgs->Format;
     r->MipLevels = pArgs->MipLevels;
@@ -2044,13 +2061,19 @@ tritonCreateResourceNow(D3D10DDI_HDEVICE hDevice,
             pD, pArgs, hRTResource, r, usage, cpu, bind, misc);
         if (pArgs->pPrimaryDesc != NULL)
             tritonFdLog("primary create: %ux%u fmt=%u bind=0x%x misc=0x%x "
+                        "pflags=0x%x vidpn=%u indirect=%u "
                         "hr=0x%08lx allocation=%u direct=%u",
                         (unsigned)r->Width, (unsigned)r->Height,
                         (unsigned)pArgs->Format, (unsigned)pArgs->BindFlags,
-                        (unsigned)pArgs->MiscFlags, (unsigned long)hr,
+                        (unsigned)pArgs->MiscFlags,
+                        (unsigned)pArgs->pPrimaryDesc->Flags,
+                        (unsigned)pArgs->pPrimaryDesc->VidPnSourceId,
+                        tritonIsIndirectPrimary(pArgs) ? 1u : 0u,
+                        (unsigned long)hr,
                         (unsigned)r->hKMAllocation,
                         r->IsLinearScanout ? 1u : 0u);
-        if (FAILED(hr) && hr != E_NOTIMPL && pArgs->pPrimaryDesc == NULL &&
+        if (FAILED(hr) && hr != E_NOTIMPL &&
+            (pArgs->pPrimaryDesc == NULL || tritonIsIndirectPrimary(pArgs)) &&
             tritonIsWidenedSharedFormat(pArgs->Format)) {
             /* A newly admitted shared format that the native path could not
              * build must not turn into a device error: keep the previous
@@ -2068,7 +2091,8 @@ tritonCreateResourceNow(D3D10DDI_HDEVICE hDevice,
              * Only a resource that actually reaches the panel needs the alias. */
             TR_LOG("CreateResource: aliased path declined; ordinary create");
             memset(r, 0, sizeof(*r));
-            r->CreatedAsPrimary = pArgs->pPrimaryDesc != NULL;
+            r->CreatedAsPrimary = pArgs->pPrimaryDesc != NULL &&
+                                  !tritonIsIndirectPrimary(pArgs);
             r->hRTResource = hRTResource;
             r->Format = pArgs->Format;
             r->MipLevels = pArgs->MipLevels;
