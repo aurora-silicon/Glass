@@ -55,7 +55,7 @@ if WiFiCx refuses them.
 
 Every change has a REG_DWORD under the device's `Device Parameters` key (the
 key holding `WifiAddress`), read at device start; the values in effect are
-written back as `AppleCentauriWifiTuneV1` = {CWU2, the 16 values below in
+written back as `AppleCentauriWifiTuneV1` = {CWU2, the 17 values below in
 order, mask of values taken from the registry}.
 
 | Value | Default | Meaning |
@@ -76,6 +76,7 @@ order, mask of values taken from the registry}.
 | `WifiFirmwareHandshake` | 0 | 1: the firmware runs the handshake (WPA3, see below); turns `WifiEnterprise` off |
 | `WifiPowerSave` | 0 | 1: the firmware may doze while the link is idle (see below); 0 = the radio stays awake |
 | `WifiAwdl` | 0 | 1: memory and rings for the firmware's second interface (see below); 2: also starts it, and turns `WifiPowerSave` off |
+| `WifiRxLarge` | 0 | 1: 2047 receive buffers instead of 511, in 32 MiB of shared memory (see below) |
 
 `AppleCentauriWifiPerfV1` (24 DWORDs, every 10 s while connected): CWP2; RX
 delivered, dropped, bad, bad skipped, footer-24 delivered, footer-24 dropped;
@@ -116,6 +117,21 @@ radio started.
 `tests/run-host-tests.sh` checks the rules and their limits, then compares random
 traffic, link changes and slow or failing commands with a second implementation,
 ms by ms. Section M of the rig's `FAILURE-MODES.md` covers the driver around it.
+
+## Receive buffers
+
+The firmware puts each received frame in a buffer the driver gave it. With none left it
+drops what it hears. By default there are 511 of them, all that fits in the 16 MiB of
+shared memory next to the firmware's own part: room for about 6 ms at 1 Gbit/s. With
+`WifiRxLarge` = 1 the driver asks the bus for 32 MiB and gives the firmware 2047 (the
+Linux driver does the same). If the bus cannot give 32 MiB, the driver starts with 511.
+
+`AppleCentauriWifiRxFillV1` (6 DWORDs, every 10 s while connected) tells whether that
+matters: CWB1; buffers; window in MiB; the most that waited for the driver at once;
+looks with half or more of them waiting; looks with all of them waiting. The counts are
+since the start of the radio.
+
+**Off by default and not run on hardware yet.**
 
 ## The firmware's second interface
 

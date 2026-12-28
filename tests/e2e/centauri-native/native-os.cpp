@@ -803,7 +803,7 @@ static OsQueue Queues[2];
 static ULONG TxToken;
 static OS_TX_RETURN TxReturns[128];
 static ULONG TxReturnCount;
-static OS_RX RxLog[96];
+static OS_RX RxLog[768];
 static ULONG RxCount;
 static BOOLEAN RxPosting = TRUE;
 static NET_RING *PacketRing(OsQueue *Q) { return (NET_RING *)Q->PacketRing; }

@@ -30,9 +30,9 @@ extern "C" {
 #define WIFI_TX_DATA     0xd00000u
 #define WIFI_EAPOL_DATA  0xd80000u
 #define WIFI_RX_DATA     0xe00000u
-/* With WIFI_TUNE.Awdl and a 32-MiB window (W->Large): the rings of the second
- * interface, and the receive buffers in the second half of the window. The
- * buffers are shared by both interfaces, so there are more of them. */
+/* With WIFI_TUNE.RxLarge or Awdl and a 32-MiB window (W->Large): 2047 receive
+ * buffers instead of 511, in the second half of the window. With Awdl also the
+ * rings of the second interface, which shares the buffers. */
 #define WIFI_WINDOW_LARGE   0x2000000u
 #define WIFI_RX_SLOTS_LARGE 2048u
 #define WIFI_RX_DATA_LARGE  0x1000000u
@@ -94,8 +94,10 @@ typedef struct _WIFI_TUNE {
     ULONG FirmwareHandshake; /* WifiFirmwareHandshake 0: 1 lets the firmware run SAE and the 4-way handshake (WPA3); needs the helper service, turns Enterprise off */
     ULONG PowerSave;        /* WifiPowerSave 0: 1 lets the firmware doze while the link is idle (CentauriWifiPowerSave.h) */
     ULONG Awdl;             /* WifiAwdl 0: 1 prepares memory and rings for the firmware's second interface, 2 also starts it and turns PowerSave off */
+    ULONG RxLarge;          /* WifiRxLarge 0: 1 gives the firmware 2047 receive buffers instead of 511 (Linux), in 32 MiB of shared memory */
 } WIFI_TUNE;
-#define WIFI_TUNE_RECORD 18u
+#define WIFI_TUNE_RECORD 19u
+#define WIFI_RX_FILL_RECORD 6u
 #define WIFI_BUSY_FRAMES 25u /* per 500 ms: 50 frames/s, well above idle ARP/mDNS chatter */
 
 /* 802.1X controlled port (spec 4.3). Closed: nothing passes. EapolOnly:
@@ -323,6 +325,7 @@ typedef struct _WIFI_DEVICE {
     USHORT ReplySequence, ReplyStatus, ConnectStatus;
     ULONG ReplyCommand, ChannelsSeen, ScansDone;
     ULONG TxSubmitted, TxCompleted, TxFailed, RxDelivered, RxDropped;
+    ULONG RxFillMost, RxFillHalf, RxFillFull; /* DataLock; see WifiRxFill */
     USHORT TxLength[WIFI_TX_SLOTS];
     BOOLEAN TxBusy[WIFI_TX_SLOTS];
     BOOLEAN Ready, Connected, ConnectDone, DisconnectDone, DataReady;
@@ -465,6 +468,16 @@ ULONG WifiPowerSaveSnapshot(WIFI_DEVICE *W, ULONG *R);
 /* Receive ring and buffers of the layout in use. */
 static __inline ULONG WifiRxSlots(const WIFI_DEVICE *W) { return W->Large ? WIFI_RX_SLOTS_LARGE : WIFI_RX_SLOTS; }
 static __inline ULONG WifiRxData(const WIFI_DEVICE *W) { return W->Large ? WIFI_RX_DATA_LARGE : WIFI_RX_DATA; }
+/* How many receive buffers wait for the driver when it looks (DataLock held).
+ * With every one waiting the firmware has none left and drops what it hears. */
+static __inline VOID WifiRxFill(WIFI_DEVICE *W, ULONG Head, ULONG Tail) {
+    ULONG slots = WifiRxSlots(W), fill = (Head + slots - Tail) % slots;
+    if (fill > W->RxFillMost) W->RxFillMost = fill;
+    if (fill >= slots / 2u) ++W->RxFillHalf;
+    if (fill == slots - 1u) ++W->RxFillFull;
+}
+/* AppleCentauriWifiRxFillV1 snapshot (Bus.Lock held). */
+ULONG WifiRxFillSnapshot(WIFI_DEVICE *W, ULONG *R);
 /* AppleCentauriWifiAwdlV1 snapshot (Bus.Lock held). */
 #define WIFI_AWDL_RECORD (21u + 2u * WIFI_AWDL_NOTES)
 enum { WifiAwdlNotAsked, WifiAwdlAnswered, WifiAwdlRefused, WifiAwdlSilent };
