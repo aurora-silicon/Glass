@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * AppleCentauriHfpAudio ACX layer: a render circuit and a capture circuit,
- * each with one host pin, one bridge pin and one format, 8 kHz mono 16-bit.
+ * each with one host pin, one bridge pin and one format, 16 kHz mono 16-bit.
  *
  * ACX only lets a driver add circuits while the device prepares its hardware,
  * so the two circuits are always there.  What follows the headset is the jack
