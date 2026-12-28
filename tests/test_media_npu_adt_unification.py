@@ -468,7 +468,7 @@ static void check_synthetic_shifted(const char *t6030_path, const char *t8142_pa
     {
         const uint32_t unsupported[] = {
             0x0000u, 0x6000u, 0x6001u, 0x6002u, 0x6020u, 0x6021u, 0x6022u,
-            0x6032u, 0x6040u, 0x6041u, 0x6050u, 0x6051u,
+            0x6032u, 0x6040u, 0x6041u,
             0x8103u, 0x8112u, 0x8122u, 0x8132u, 0x8140u, 0x9999u,
         };
         for (size_t i = 0; i < sizeof(unsupported) / sizeof(unsupported[0]); ++i) {
@@ -505,6 +505,15 @@ static void check_synthetic_shifted(const char *t6030_path, const char *t8142_pa
         /* T8142 itself still gets its exact H17 identity */
         assert(strcmp(AppleAneAdtArchNameAscii(0x8142u), "Apple M5 ANE (T8142 H17)") == 0);
         assert(strcmp(AppleAneAdtBiosNameAscii(0x8142u), "Apple H17 RTKit") == 0);
+
+        /* T6050 (M5 Pro / J714s) is supported for ANE, AVD, and AVE; T6051 maps to T6050 ANE */
+        assert(AppleAneAdtSelectSupportedSoc(0x6050u, 0x220u) == 0x6050u);
+        assert(AppleAneAdtSelectSupportedSoc(0x6051u, 0x220u) == 0x6050u);
+        assert(AppleAvdAdtSupportedSoc(0x6050u) == 0x6050u);
+        assert(AppleAveAdtSupportedSoc(0x6050u) == 0x6050u);
+        assert(strcmp(AppleAneAdtArchNameAscii(0x6050u), "Apple M5 Pro ANE (T6050 H17)") == 0);
+        assert(strcmp(AppleAneAdtArchNameAscii(0x6051u), "Apple M5 Max ANE (T6051 H17)") == 0);
+        assert(strcmp(AppleAneAdtBiosNameAscii(0x6050u), "Apple H17 RTKit") == 0);
     }
 }
 
@@ -945,8 +954,8 @@ class MediaNpuAdtUnificationTests(unittest.TestCase):
         self.assertIn('L"Apple Neural Engine"', ver_block)
         self.assertIn('L"Apple ANE RTKit"', ver_block)
 
-        # INF version bumped monotonically to 0.2.17.4 with generic naming
-        self.assertRegex(ane_inx, r"(?m)^DriverVer\s*=\s*\d{2}/\d{2}/\d{4},0\.2\.17\.4\s*$")
+        # INF version bumped monotonically to 0.2.17.5 with generic naming
+        self.assertRegex(ane_inx, r"(?m)^DriverVer\s*=\s*\d{2}/\d{2}/\d{4},0\.2\.17\.5\s*$")
         self.assertIn('ACPI\\AURAANE0', ane_inx)
         self.assertNotIn("T8142", ane_inx)
         self.assertNotIn("Apple M5", ane_inx)
@@ -966,8 +975,8 @@ class MediaNpuAdtUnificationTests(unittest.TestCase):
             or ("AppleAdtWinMapForChip" in avd_c and "AppleAdtMapBytesForChip" in adt_win_h)
         )
 
-        # Preserve KMDF 1.33, LPAC DACLs, NX runtime opt-in, and monotonic DriverVer 0.2.1.6
-        self.assertRegex(avd_inx, r"(?m)^DriverVer\s*=\s*\d{2}/\d{2}/\d{4},0\.2\.1\.6\s*$")
+        # Preserve KMDF 1.33, LPAC DACLs, NX runtime opt-in, and monotonic DriverVer 0.2.1.7
+        self.assertRegex(avd_inx, r"(?m)^DriverVer\s*=\s*\d{2}/\d{2}/\d{4},0\.2\.1\.7\s*$")
         self.assertIn("KmdfLibraryVersion = 1.33", avd_inx)
         self.assertIn("AvdApplyLpacDeviceDacl", avd_c)
         self.assertIn("ExInitializeDriverRuntime(DrvRtPoolNxOptIn)", avd_c)
@@ -988,8 +997,8 @@ class MediaNpuAdtUnificationTests(unittest.TestCase):
         self.assertIn("p->Pmgr0Base", init_hw)
         self.assertIn("p->PmgrSubBase", init_hw)
 
-        # Preserve KMDF 1.33, LPAC DACLs, NX runtime opt-in, and monotonic DriverVer 0.2.1.6
-        self.assertRegex(ave_inx, r"(?m)^DriverVer\s*=\s*\d{2}/\d{2}/\d{4},0\.2\.1\.6\s*$")
+        # Preserve KMDF 1.33, LPAC DACLs, NX runtime opt-in, and monotonic DriverVer 0.2.1.7
+        self.assertRegex(ave_inx, r"(?m)^DriverVer\s*=\s*\d{2}/\d{2}/\d{4},0\.2\.1\.7\s*$")
         self.assertIn("KmdfLibraryVersion = 1.33", ave_inx)
         self.assertIn("AveApplyLpacDeviceDacl", ave_c)
         self.assertIn("ExInitializeDriverRuntime(DrvRtPoolNxOptIn)", ave_c)

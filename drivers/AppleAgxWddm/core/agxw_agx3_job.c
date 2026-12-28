@@ -2882,7 +2882,7 @@ static int publish_record_range(struct agxw_g17_job *j, uint32_t outer_index, ui
         put32(shared, at + 16u, 2u);
         put16(shared, at + 20u, inner_head);
         put8(shared, at + 22u, queue_ids[s]);
-        put8(shared, at + 23u, (m5_graph(j) && inner_head != 1u) ? 0u : 1u);
+        put8(shared, at + 23u, (uint8_t)((m5_graph(j) && inner_head != 1u) ? 0u : 1u));
     }
     barrier(j);
     put32(p, OUTER_STATE + 2u * OUTER_SPACING, (outer_index + count) % OUTER_RECORDS);
@@ -7088,7 +7088,9 @@ static int build_cold(struct agxw_g17_job *j, const void *payload, size_t bytes)
     }
     encode_usc_owner(j, j->graph.cpu);
     encode_uma_descriptor(j, umad);
-    j->published = j->trace.published = j->trace.retained = 1;
+    j->trace.retained = 1u;
+    j->trace.published = 1u;
+    j->published = 1u;
     write_slots(j, NULL, umad);
     if (m5_graph(j))
     {
