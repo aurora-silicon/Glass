@@ -200,8 +200,8 @@ static inline uint32_t agxw_direct_range_cache_set(uint64_t start_va)
 }
 
 static inline int agxw_direct_range_cache_lookup(
-    const struct agxw_direct_range_cache_slot cache[AGXW_DIRECT_RANGE_CACHE_SETS]
-                                                   [AGXW_DIRECT_RANGE_CACHE_WAYS],
+    struct agxw_direct_range_cache_slot cache[AGXW_DIRECT_RANGE_CACHE_SETS]
+                                             [AGXW_DIRECT_RANGE_CACHE_WAYS],
     uint32_t epoch,
     uint64_t start_va,
     uint64_t end_va,

@@ -20,10 +20,11 @@ All baseline J714s drivers are built from canonical `drivers/` using
 `AURORA_ASAHI_WORKSPACE` (or `WDK_ROOT` and `SDK_ROOT`), then run:
 
 ```sh
+# Full 31-driver J714s SKU profile (recommended):
+python3 tools/driver profile build j714s --jobs 8
+
+# Or minimal baseline subset:
 OUT_DIR=/path/to/output targets/j714s/windows/build.sh all
-# Or build a single canonical target:
-#   aic-hal, nvme, serial, smc-gpio, smc-battery, smc-buttons,
-#   kbd-backlight, mtp-hid, cpufreq-pep, centauri-wireless, centauri-platform
 ```
 
 You can also invoke `python3 tools/driver build <target>` and
