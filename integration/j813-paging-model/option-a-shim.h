@@ -37,8 +37,20 @@ static void oa_note_memory_barrier(void);
 #define AGXW_PHYSICAL_ADDRESS_LIMIT (UINT64_C(1) << 48)
 #define AGXW_ALLOCATION_ALIAS_MAPPING_TAG 0x66574741u /* 'fWGA' */
 #define AGXW_CDD_ALIAS_PAGE_CAPACITY 16u
+#ifndef AGXW_WDDM_LARGE_PAGE_SIZE
+#define AGXW_WDDM_LARGE_PAGE_SIZE UINT64_C(65536)
+#endif
 #define AGXW_PAGING_DETAIL_SIDE_BASE 130
 #define AGXW_PAGING_DETAIL_SIDE_SYSTEM 8
+#ifndef __forceinline
+#define __forceinline inline
+#endif
+#ifndef RTL_NUMBER_OF
+#define RTL_NUMBER_OF(a) (sizeof(a) / sizeof((a)[0]))
+#endif
+#ifndef FIELD_OFFSET
+#define FIELD_OFFSET(t, f) ((LONG)offsetof(t, f))
+#endif
 
 #define RtlMoveMemory(d, s, n) memmove((d), (s), (n))
 #define RtlFillMemory(d, n, f) memset((d), (f), (n))

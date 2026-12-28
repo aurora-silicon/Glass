@@ -1,21 +1,19 @@
 /** @file
   J414s AOP (Always-On Processor) lid angle sensor ACPI device.
 
-  AppleLidAngle drives the machine's hinge-angle sensor, which is NOT on the
-  MTP/DockChannel HID transport that carries the built-in keyboard and trackpad
-  (\_SB.MTP0, NTAS0050) and NOT on SPI HID.  It is an EPIC service published by
-  the AOP coprocessor, discovered at run time by the name "las".
+  This historical ACPI example describes the hinge-angle sensor exposed by
+  the AOP coprocessor as the "las" EPIC service. The standalone lid-angle
+  driver has been retired. Keep this example separate from the active AOP
+  device described below.
 
-  AppleLidAngle consumes THREE memory windows, in this exact order.  Keep the
-  ordering in lockstep with AppleLidAngleEvtPrepareHardware and the
-  NTASI_LAS_RES_* indices in drivers/AppleLidAngle/AppleLidAngle.h:
+  The three memory windows are listed in the original resource order.
 
     0: aop ASC (coprocessor control), 0x2a6400000 + 0x6c000
     1: aop SRAM / mmio window,        0x2a6c00000 + 0x250000
     2: aop_dart (T8110),              0x2a6808000 + 0x4000
 
   The first three windows of AOPA.asl, byte for byte.  There is deliberately no
-  fourth: aop_admac carries audio and this driver has no ring.
+  fourth window because the sensor does not use the audio DMA ring.
 
   > ### THIS DEVICE AND \_SB.AOPA ARE MUTUALLY EXCLUSIVE
   > NTAS0081 (AppleAopAudio, the internal microphone array) and NTAS0082
@@ -26,9 +24,8 @@
   > constraint AppleSmc (NTAS0032) and AppleSmcGpio (NTAS0052) already have,
   > and the same reason: one mailbox, one owner.
   >
-  > The real fix is an AOP bus driver that owns the coprocessor and enumerates
-  > one PDO per EPIC service -- which is exactly what Linux's aop.rs is, and
-  > what drivers/AppleLidAngle/README.md argues for.
+  > A shared AOP bus driver can own the coprocessor and enumerate one
+  > PDO per EPIC service, as in the Linux AOP driver.
 
   THE MAILBOX IS NOT A FOURTH WINDOW.  /arm-io/aop-mbox is at 0x2a6408000,
   which is window 0 + 0x8000 and already inside it; the driver derives the

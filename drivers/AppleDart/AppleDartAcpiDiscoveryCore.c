@@ -77,6 +77,9 @@ ntasi_dart_acpi_status_text(int status)
                "DRTH high-half method repaired it";
     case NTASI_DART_ACPI_ERR_DART_BASE_OVERFLOW:
         return "DRTB + DRTL overflows 64 bits";
+    case NTASI_DART_ACPI_ERR_DART_BASE_NOT_IN_ADT:
+        return "DRTB does not match any /arm-io/dart-* physical aperture "
+               "discovered in the running SoC's live ADT";
     case NTASI_DART_ACPI_ERR_DART_LENGTH:
         return "DRTL is not the T8110 aperture length 0x4000";
     case NTASI_DART_ACPI_ERR_RESERVATION_ZERO:
@@ -281,6 +284,29 @@ ntasi_dart_acpi_plan_validate(const struct ntasi_dart_acpi_plan *plan,
         return NTASI_DART_ACPI_ERR_RESERVATION_OVERLAPS_DART;
 
     return NTASI_DART_ACPI_OK;
+}
+
+int
+ntasi_dart_acpi_plan_validate_adt(const struct ntasi_dart_acpi_plan *plan,
+                                  const uint64_t *adt_dart_bases,
+                                  size_t adt_dart_count,
+                                  uint64_t expected_dart_length,
+                                  uint64_t expected_reservation_size)
+{
+    int base_status = ntasi_dart_acpi_plan_validate(
+        plan, UINT64_C(0), expected_dart_length, expected_reservation_size);
+    size_t i;
+
+    if (base_status != NTASI_DART_ACPI_OK)
+        return base_status;
+    if (adt_dart_bases == NULL || adt_dart_count == 0u)
+        return NTASI_DART_ACPI_ERR_DART_BASE_NOT_IN_ADT;
+
+    for (i = 0; i < adt_dart_count; i++) {
+        if (adt_dart_bases[i] == plan->dart_base)
+            return NTASI_DART_ACPI_OK;
+    }
+    return NTASI_DART_ACPI_ERR_DART_BASE_NOT_IN_ADT;
 }
 
 int

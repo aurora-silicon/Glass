@@ -256,6 +256,190 @@ static void verify_t8152_ane_mmio_discovery(void)
     puts("ADT T8152 ANE MMIO discovery: 2/2 cases passed");
 }
 
+static void verify_sdxc_dart_discovery(void)
+{
+    APPLE_ADT_SDXC_DART_INFO info;
+    uint8_t ranges[24];
+    uint8_t dart_reg[16];
+
+    /* Case 1: J414s/J516c layout: /arm-io/apcie0/pci-bridge1/pcie-sdreader ->
+     * iommu-parent=0x72 -> /arm-io/dart-apcie1/mapper-apcie1, identity range
+     * 0x580000000 -> 0x580000000 (size 0x80000000), dart,t8110 at 0x595000000. */
+    struct tree t1 = {0};
+    put_u64_le(ranges + 0, 0x580000000ULL);
+    put_u64_le(ranges + 8, 0x580000000ULL);
+    put_u64_le(ranges + 16, 0x80000000ULL);
+    put_u64_le(dart_reg + 0, 0x595000000ULL);
+    put_u64_le(dart_reg + 8, 0x4000ULL);
+
+    node(&t1, 1, 2);
+    prop(&t1, "name", "device-tree", sizeof("device-tree"));
+    chosen_node(&t1, 0x6031u);
+    node(&t1, 2, 3);
+    prop(&t1, "name", "arm-io", sizeof("arm-io"));
+    prop(&t1, "ranges", ranges, sizeof(ranges));
+
+    /* Distractor dart-apcie0 (Wi-Fi/BT) must not be selected. */
+    uint8_t dart0_reg[16];
+    put_u64_le(dart0_reg + 0, 0x594000000ULL);
+    put_u64_le(dart0_reg + 8, 0x4000ULL);
+    node(&t1, 4, 1);
+    prop(&t1, "name", "dart-apcie0", sizeof("dart-apcie0"));
+    prop(&t1, "compatible", "dart,t8110", sizeof("dart,t8110"));
+    prop(&t1, "reg", dart0_reg, sizeof(dart0_reg));
+    prop_u32(&t1, "AAPL,phandle", 0x6bu);
+    node(&t1, 2, 0);
+    prop(&t1, "name", "mapper-apcie0", sizeof("mapper-apcie0"));
+    prop_u32(&t1, "AAPL,phandle", 0x6cu);
+
+    /* Real dart-apcie1 (SDXC). */
+    node(&t1, 4, 1);
+    prop(&t1, "name", "dart-apcie1", sizeof("dart-apcie1"));
+    prop(&t1, "compatible", "dart,t8110", sizeof("dart,t8110"));
+    prop(&t1, "reg", dart_reg, sizeof(dart_reg));
+    prop_u32(&t1, "AAPL,phandle", 0x71u);
+    node(&t1, 2, 0);
+    prop(&t1, "name", "mapper-apcie1", sizeof("mapper-apcie1"));
+    prop_u32(&t1, "AAPL,phandle", 0x72u);
+
+    /* apcie0/pci-bridge1/pcie-sdreader referencing mapper 0x72. */
+    node(&t1, 1, 1);
+    prop(&t1, "name", "apcie0", sizeof("apcie0"));
+    node(&t1, 1, 1);
+    prop(&t1, "name", "pci-bridge1", sizeof("pci-bridge1"));
+    node(&t1, 2, 0);
+    prop(&t1, "name", "pcie-sdreader", sizeof("pcie-sdreader"));
+    prop_u32(&t1, "iommu-parent", 0x72u);
+
+    assert(AppleAdtQuerySdxcDart(t1.bytes, t1.length, &info) == 1);
+    assert(info.Found == 1u);
+    assert(info.IsT8110 == 1u);
+    assert(info.DartPa == 0x595000000ULL);
+    assert(info.DartSize == 0x4000ULL);
+
+    /* Case 2: J616c/T6041 layout: shifted /arm-io/ranges (0x0 -> 0x400000000),
+     * dart-apcie1 reg[0] = 0x11000000 -> PA 0x411000000 (must never map 0x595000000). */
+    struct tree t2 = {0};
+    put_u64_le(ranges + 0, 0x0ULL);
+    put_u64_le(ranges + 8, 0x400000000ULL);
+    put_u64_le(ranges + 16, 0x200000000ULL);
+    put_u64_le(dart_reg + 0, 0x11000000ULL);
+    put_u64_le(dart_reg + 8, 0x4000ULL);
+
+    node(&t2, 1, 2);
+    prop(&t2, "name", "device-tree", sizeof("device-tree"));
+    chosen_node(&t2, 0x6041u);
+    node(&t2, 2, 2);
+    prop(&t2, "name", "arm-io", sizeof("arm-io"));
+    prop(&t2, "ranges", ranges, sizeof(ranges));
+
+    node(&t2, 1, 1);
+    prop(&t2, "name", "apcie0", sizeof("apcie0"));
+    node(&t2, 1, 1);
+    prop(&t2, "name", "pci-bridge1", sizeof("pci-bridge1"));
+    node(&t2, 2, 0);
+    prop(&t2, "name", "pcie-sdreader", sizeof("pcie-sdreader"));
+    prop_u32(&t2, "iommu-parent", 0x99u);
+
+    node(&t2, 4, 1);
+    prop(&t2, "name", "dart-apcie1", sizeof("dart-apcie1"));
+    prop(&t2, "compatible", "dart,t8110", sizeof("dart,t8110"));
+    prop(&t2, "reg", dart_reg, sizeof(dart_reg));
+    prop_u32(&t2, "AAPL,phandle", 0x98u);
+    node(&t2, 2, 0);
+    prop(&t2, "name", "mapper-apcie1", sizeof("mapper-apcie1"));
+    prop_u32(&t2, "AAPL,phandle", 0x99u);
+
+    assert(AppleAdtQuerySdxcDart(t2.bytes, t2.length, &info) == 1);
+    assert(info.Found == 1u);
+    assert(info.IsT8110 == 1u);
+    assert(info.DartPa == 0x411000000ULL);
+    assert(info.DartSize == 0x4000ULL);
+
+    /* Case 3: J804/M6 Gen3 DART (dart,t8152): Found=1 but IsT8110=0 so the
+     * T8110 bypass code never writes incompatible registers. */
+    struct tree t3 = {0};
+    put_u64_le(ranges + 0, 0x0ULL);
+    put_u64_le(ranges + 8, 0x300000000ULL);
+    put_u64_le(ranges + 16, 0x200000000ULL);
+    put_u64_le(dart_reg + 0, 0x90000000ULL);
+    put_u64_le(dart_reg + 8, 0x8000ULL);
+
+    node(&t3, 1, 2);
+    prop(&t3, "name", "device-tree", sizeof("device-tree"));
+    chosen_node(&t3, 0x8152u);
+    node(&t3, 2, 2);
+    prop(&t3, "name", "arm-io", sizeof("arm-io"));
+    prop(&t3, "ranges", ranges, sizeof(ranges));
+
+    node(&t3, 1, 1);
+    prop(&t3, "name", "apcie0", sizeof("apcie0"));
+    node(&t3, 1, 1);
+    prop(&t3, "name", "pci-bridge2", sizeof("pci-bridge2"));
+    node(&t3, 2, 0);
+    prop(&t3, "name", "pcie-sdreader", sizeof("pcie-sdreader"));
+    prop_u32(&t3, "iommu-parent", 0xa2u);
+
+    node(&t3, 4, 1);
+    prop(&t3, "name", "dart-apcie2", sizeof("dart-apcie2"));
+    prop(&t3, "compatible", "dart,t8152", sizeof("dart,t8152"));
+    prop(&t3, "reg", dart_reg, sizeof(dart_reg));
+    prop_u32(&t3, "AAPL,phandle", 0xa1u);
+    node(&t3, 2, 0);
+    prop(&t3, "name", "mapper-apcie2", sizeof("mapper-apcie2"));
+    prop_u32(&t3, "AAPL,phandle", 0xa2u);
+
+    assert(AppleAdtQuerySdxcDart(t3.bytes, t3.length, &info) == 1);
+    assert(info.Found == 1u);
+    assert(info.IsT8110 == 0u);
+    assert(info.DartPa == 0x390000000ULL);
+
+    /* Case 4: Board without pcie-sdreader (only Wi-Fi dart-apcie0) fails closed. */
+    struct tree t4 = {0};
+    node(&t4, 1, 2);
+    prop(&t4, "name", "device-tree", sizeof("device-tree"));
+    chosen_node(&t4, 0x6041u);
+    node(&t4, 2, 1);
+    prop(&t4, "name", "arm-io", sizeof("arm-io"));
+    prop(&t4, "ranges", ranges, sizeof(ranges));
+    node(&t4, 4, 0);
+    prop(&t4, "name", "dart-apcie0", sizeof("dart-apcie0"));
+    prop(&t4, "compatible", "dart,t8110", sizeof("dart,t8110"));
+    prop(&t4, "reg", dart_reg, sizeof(dart_reg));
+    prop_u32(&t4, "AAPL,phandle", 0x10u);
+
+    assert(AppleAdtQuerySdxcDart(t4.bytes, t4.length, &info) == 0);
+    assert(info.Found == 0u && info.DartPa == 0ULL);
+
+    /* Case 5: Direct phandle to dart-apcie node + unaligned reg rejected. */
+    struct tree t5 = {0};
+    put_u64_le(dart_reg + 0, 0x11001000ULL); /* not 16 KiB aligned */
+    put_u64_le(dart_reg + 8, 0x4000ULL);
+    node(&t5, 1, 2);
+    prop(&t5, "name", "device-tree", sizeof("device-tree"));
+    chosen_node(&t5, 0x6041u);
+    node(&t5, 2, 2);
+    prop(&t5, "name", "arm-io", sizeof("arm-io"));
+    prop(&t5, "ranges", ranges, sizeof(ranges));
+    node(&t5, 1, 1);
+    prop(&t5, "name", "apcie0", sizeof("apcie0"));
+    node(&t5, 1, 1);
+    prop(&t5, "name", "pci-bridge1", sizeof("pci-bridge1"));
+    node(&t5, 2, 0);
+    prop(&t5, "name", "sdxc", sizeof("sdxc"));
+    prop_u32(&t5, "iommu-parent", 0x55u);
+    node(&t5, 4, 0);
+    prop(&t5, "name", "dart-apcie1", sizeof("dart-apcie1"));
+    prop(&t5, "compatible", "dart,t8110", sizeof("dart,t8110"));
+    prop(&t5, "reg", dart_reg, sizeof(dart_reg));
+    prop_u32(&t5, "AAPL,phandle", 0x55u);
+
+    assert(AppleAdtQuerySdxcDart(t5.bytes, t5.length, &info) == 0);
+    assert(info.Found == 0u && info.DartPa == 0ULL);
+
+    puts("ADT SDXC DART discovery: 5/5 cases passed");
+}
+
 int main(void)
 {
     static const char list[] = "other\0arm-io,t8112";
@@ -284,6 +468,7 @@ int main(void)
     assert(AppleAdtMapBytesForChip(0x8142u) >= 0x7c290u);
     verify_magsafe_hpm5_discovery();
     verify_t8152_ane_mmio_discovery();
+    verify_sdxc_dart_discovery();
     assert(AppleAdtMapBytesForChip(0x8103u) == APPLE_ADT_MAP_BYTES_M1);
     assert(AppleAdtMapBytesForChip(0x8132u) == APPLE_ADT_MAP_BYTES_LARGE);
     assert(AppleAdtMapBytesForChip(0x6040u) == APPLE_ADT_MAP_BYTES_LARGE);

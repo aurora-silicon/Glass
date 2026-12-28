@@ -3,7 +3,7 @@
 """Decode AppleDisplayDirectSessionV1 (REG_BINARY in the ACPI\\AURA8180 device
 key, written by the J813 DCP session gates 5b/5c) into JSON with a verdict.
 
-Layout: drivers/AppleDisplay/AppleDisplayDirectSessionCore.c
+Layout: common/display/AppleDisplayDirectSessionCore.c
 asi_direct_gate_record(). Input is the raw bytes or a hex string (as reg query
 prints it). With --expect FILE (JSON written by the replay test), every key
 in FILE must match the decoded value; exit status 1 otherwise."""

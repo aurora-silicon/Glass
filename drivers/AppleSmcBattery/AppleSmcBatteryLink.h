@@ -6,7 +6,7 @@
 #include <wdf.h>
 
 #include "../AppleSmc/AppleSmcIoctl.h"
-#include "../AppleSmcGpio/AppleSmcGpioIoctl.h"
+#include "../../common/smc/AppleSmcClient.h"
 
 /*
  * The battery driver's transport to the SMC.
@@ -32,8 +32,7 @@
  */
 
 typedef struct _APPLE_SMC_BATTERY_LINK {
-    HANDLE FileHandle;   /* kernel handle to the SMC device interface */
-    PFILE_OBJECT FileObject;
+    APPLE_SMC_CLIENT Client; /* kernel handle/object to the SMC device interface */
     BOOLEAN Open;
     /* Diagnostics, mirrored from the last GET_STATUS. */
     UINT32 SessionUp;

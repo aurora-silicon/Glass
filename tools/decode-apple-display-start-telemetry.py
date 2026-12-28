@@ -16,7 +16,7 @@ THREE THINGS THIS DECODER REFUSES TO ASSUME.
 
 1.  THE LAYOUT.  Offsets are never written down here.  The script parses
     `struct apple_display_start_telemetry_v1` out of
-    drivers/AppleDisplay/AppleDisplayStartTelemetry.h, emits a throwaway C
+    common/display/AppleDisplayStartTelemetry.h, emits a throwaway C
     program of offsetof()/sizeof() calls, compiles it against that same
     header, and decodes with the result.  A hand-written table drifts the
     moment a field is added; a generated one cannot exist without agreeing
@@ -68,7 +68,7 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-HEADER = REPO / "drivers/AppleDisplay/AppleDisplayStartTelemetry.h"
+HEADER = REPO / "common/display/AppleDisplayStartTelemetry.h"
 STRUCT = "apple_display_start_telemetry_v1"
 
 _HEADER_TEXT = HEADER.read_text()
@@ -145,7 +145,7 @@ def _parse_flags() -> tuple[tuple[int, str], ...]:
 FIELDS = tuple(_parse_struct_fields())
 STAGES = _parse_stages()
 
-_RTKIT_HEADER = REPO / "drivers/AppleDisplay/AppleDisplayRtkitPlatform.h"
+_RTKIT_HEADER = REPO / "common/display/AppleDisplayRtkitPlatform.h"
 DCP_STAGES = {
     int(v): n
     for n, v in re.findall(

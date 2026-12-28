@@ -72,6 +72,11 @@ typedef struct _AGXW_G17R_VM {
     void *Job;
     void *Mapper;
     uint32_t ObjectCount;
+    uint64_t LastTlbFlushSeq;
+    uint64_t DirectRangeUatGen;
+    ULONG AliasInflightCount;
+    BOOLEAN ObjectsVerified;
+    uint32_t VerifiedObjectCount;
 } AGXW_G17R_VM;
 
 typedef struct _AGXW_G17R_STATE {
@@ -82,6 +87,7 @@ typedef struct _AGXW_G17R_STATE {
     uint32_t SharedContext;
     ULONG ActiveSlot, SharedJobOwner;
     uint64_t ActiveRoot;
+    uint64_t PteChangeSeqGen;
     AGXW_G17R_VM Vm[AGXW_VM_CONTEXT_COUNT];
     volatile LONG Lost;
     volatile LONG JournalDirty, JournalUrgent;
@@ -127,6 +133,11 @@ static VOID AgxwG17rRecord(AGXW_G17R_STATE *St, USHORT Ddi, USHORT Reason, LONG 
     if (Reason != AGXW_G17_REASON_OK)
         (VOID)InterlockedExchange(&St->JournalUrgent, 1);
 }
+
+static VOID AgxwG17rFreeVmMapperLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm)
+{ (void)St; if (Vm != NULL) Vm->Mapper = NULL; }
+static VOID AgxwG17rClearDriverPdeSnapLocked(AGXW_G17R_VM *Vm) { (void)Vm; }
+static BOOLEAN AgxwG17rPowerLostLocked(AGXW_G17R_STATE *St) { (void)St; return FALSE; }
 
 static int sr_usable(const struct agxw_g17_boot *b) { return b != NULL && b->running && !b->faulted; }
 static int sr_tagged(uint32_t ctx, uint64_t ttb0, uint64_t ttb1)

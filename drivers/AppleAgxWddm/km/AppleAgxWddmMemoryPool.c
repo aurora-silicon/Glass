@@ -1866,7 +1866,9 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
         AgxwG17StartPrimaryPoolHelpers(pool);
 #endif
     KeMemoryBarrier();
+    AgxwMemoryLock(Adapter);
     Adapter->G17PrimaryPool = pool;
+    AgxwMemoryUnlock(Adapter);
     AgxwStandardSnapshotSlotRecordWrite(Adapter, record, FALSE);
     /* Successful pools remain session-owned until reboot. Returning a surface
      * lease below reuses pages, never frees physical memory behind firmware. */
@@ -1880,6 +1882,18 @@ Fail:
     return status;
 }
 
+static VOID AgxwRecordPrimaryPoolLeaseFailure(
+    PAGXW_ADAPTER Adapter, NTSTATUS Status, ULONG Pages)
+{
+    if (Adapter == NULL)
+        return;
+    (VOID)InterlockedIncrement(&Adapter->PrimaryPoolLeaseFailures);
+    (VOID)InterlockedExchange(
+        &Adapter->PrimaryPoolLastFailureStatus, (LONG)Status);
+    (VOID)InterlockedExchange(
+        &Adapter->PrimaryPoolLastFailurePages, (LONG)Pages);
+}
+
 static NTSTATUS AgxwG17PrimaryPoolLease(PAGXW_ADAPTER Adapter, ULONG Pages,
     uint64_t *Physical, PVOID *Cpu, ULONG *First, ULONG **IndicesOut)
 {
@@ -1888,15 +1902,22 @@ static NTSTATUS AgxwG17PrimaryPoolLease(PAGXW_ADAPTER Adapter, ULONG Pages,
     if (Adapter == NULL || !Adapter->G17PrimaryWriteContract ||
         Physical == NULL || Cpu == NULL || First == NULL || IndicesOut == NULL ||
         Pages == 0 || Pages > AGXW_G17_PRIMARY_PAGES_MAX ||
-        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        AgxwRecordPrimaryPoolLeaseFailure(
+            Adapter, STATUS_INVALID_PARAMETER, Pages);
         return STATUS_INVALID_PARAMETER;
+    }
     *IndicesOut = NULL;
     AgxwMemoryLock(Adapter);
     pool = Adapter->G17PrimaryPool;
     if (pool == NULL || Adapter->Stopping) {
+        AgxwRecordPrimaryPoolLeaseFailure(
+            Adapter, STATUS_DEVICE_NOT_READY, Pages);
         AgxwMemoryUnlock(Adapter); return STATUS_DEVICE_NOT_READY;
     }
     if (Pages > pool->TotalPages || pool->Leased > pool->TotalPages - Pages) {
+        AgxwRecordPrimaryPoolLeaseFailure(
+            Adapter, STATUS_INSUFFICIENT_RESOURCES, Pages);
         AgxwMemoryUnlock(Adapter); return STATUS_INSUFFICIENT_RESOURCES;
     }
     first = RtlFindClearBitsAndSet(&pool->Used, Pages, 0);
@@ -1906,6 +1927,10 @@ static NTSTATUS AgxwG17PrimaryPoolLease(PAGXW_ADAPTER Adapter, ULONG Pages,
             Cpu[i] = pool->Cpu[first + i];
         }
         pool->Leased += Pages;
+        if (pool->Leased > pool->HighWaterPages)
+            pool->HighWaterPages = pool->Leased;
+        pool->ActiveLeaseCount++;
+        pool->LeaseSuccessCount++;
         *First = first;
         AgxwMemoryUnlock(Adapter);
     } else {
@@ -1916,6 +1941,8 @@ static NTSTATUS AgxwG17PrimaryPoolLease(PAGXW_ADAPTER Adapter, ULONG Pages,
         ULONG *indices = (ULONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
             (SIZE_T)Pages * sizeof(*indices), AGXW_ALLOCATION_SHADOW_POOL_TAG);
         if (indices == NULL) {
+            AgxwRecordPrimaryPoolLeaseFailure(
+                Adapter, STATUS_INSUFFICIENT_RESOURCES, Pages);
             AgxwMemoryUnlock(Adapter); return STATUS_INSUFFICIENT_RESOURCES;
         }
         ULONG gathered = 0;
@@ -1925,6 +1952,8 @@ static NTSTATUS AgxwG17PrimaryPoolLease(PAGXW_ADAPTER Adapter, ULONG Pages,
             if (idx == MAXULONG) {
                 for (ULONG j = 0; j < gathered; j++)
                     RtlClearBits(&pool->Used, indices[j], 1u);
+                AgxwRecordPrimaryPoolLeaseFailure(
+                    Adapter, STATUS_INSUFFICIENT_RESOURCES, Pages);
                 AgxwMemoryUnlock(Adapter);
                 ExFreePoolWithTag(indices, AGXW_ALLOCATION_SHADOW_POOL_TAG);
                 return STATUS_INSUFFICIENT_RESOURCES;
@@ -1936,6 +1965,11 @@ static NTSTATUS AgxwG17PrimaryPoolLease(PAGXW_ADAPTER Adapter, ULONG Pages,
             hint = (idx + 1u < pool->TotalPages) ? (idx + 1u) : 0u;
         }
         pool->Leased += Pages;
+        if (pool->Leased > pool->HighWaterPages)
+            pool->HighWaterPages = pool->Leased;
+        pool->ActiveLeaseCount++;
+        pool->LeaseSuccessCount++;
+        pool->NonContiguousLeaseCount++;
         *First = MAXULONG;
         *IndicesOut = indices;
         AgxwMemoryUnlock(Adapter);
@@ -1970,6 +2004,9 @@ static VOID AgxwG17PrimaryPoolRelease(PAGXW_ADAPTER Adapter, ULONG First,
             RtlClearBits(&pool->Used, idx, 1u);
         }
         pool->Leased -= Pages;
+        if (pool->ActiveLeaseCount != 0u)
+            pool->ActiveLeaseCount--;
+        pool->LeaseReleaseCount++;
         AgxwMemoryUnlock(Adapter);
         ExFreePoolWithTag(Indices, AGXW_ALLOCATION_SHADOW_POOL_TAG);
         return;
@@ -1981,6 +2018,9 @@ static VOID AgxwG17PrimaryPoolRelease(PAGXW_ADAPTER Adapter, ULONG First,
     }
     RtlClearBits(&pool->Used, First, Pages);
     pool->Leased -= Pages;
+    if (pool->ActiveLeaseCount != 0u)
+        pool->ActiveLeaseCount--;
+    pool->LeaseReleaseCount++;
     AgxwMemoryUnlock(Adapter);
 }
 
@@ -2018,12 +2058,16 @@ NTSTATUS AgxwStandardSnapshotsReserve(PAGXW_ADAPTER Adapter, ULONG Pages)
         ULONG second = first == MAXULONG ? MAXULONG : RtlFindClearBitsAndSet(&pool->Used, Pages, 0);
         if (second == MAXULONG) {
             if (first != MAXULONG) RtlClearBits(&pool->Used, first, Pages);
+            AgxwRecordPrimaryPoolLeaseFailure(
+                Adapter, STATUS_INSUFFICIENT_RESOURCES, 2u * Pages);
             status = STATUS_INSUFFICIENT_RESOURCES;
         } else {
             pool->Snapshots[0].First = first;
             pool->Snapshots[1].First = second;
             pool->Snapshots[0].Pages = pool->Snapshots[1].Pages = Pages;
             pool->Leased += 2 * Pages;
+            if (pool->Leased > pool->HighWaterPages)
+                pool->HighWaterPages = pool->Leased;
         }
     }
     if (NT_SUCCESS(status) && !pool->SlotRecorded && pool->Snapshots[0].Pages != 0) {
@@ -2575,7 +2619,8 @@ static VOID AgxwShadowCopyWorkerProc(_In_ PVOID Context)
             break;
         if (w->SliceStart[idx] < w->SliceEnd[idx]) {
             AgxwShadowCopySlice(w->SourceMapping, w->Items,
-                                w->SliceStart[idx], w->SliceEnd[idx]);
+                                w->SliceStart[idx], w->SliceEnd[idx],
+                                w->SkipClean);
             __dsb(_ARM64_BARRIER_SY);
         }
         if (InterlockedDecrement(&w->Remaining) == 0)
@@ -3803,10 +3848,14 @@ NTSTATUS AgxwMemoryCopySourceIntoShadowLocked(
         (PUCHAR)Backing->CpuAddress, (const UCHAR *)source_mapping);
     AgxwMemorySourceAliasUnmapLocked(
         Adapter, Alias, source_mapping, 0u);
-    if (Backing->CacheType == MmCached)
-        AgxwCleanDcachePoc(Backing->CpuAddress, NTASI_AGX_BO_UAT_PAGE_SIZE);
-    else
+    if (Backing->CacheType == MmCached) {
+        if (!AgxwSkipDirectFlush(Adapter))
+            AgxwCleanDcachePoc(Backing->CpuAddress, NTASI_AGX_BO_UAT_PAGE_SIZE);
+        else
+            __dsb(_ARM64_BARRIER_SY);
+    } else {
         __dsb(_ARM64_BARRIER_SY);
+    }
 #else
     if (Alias->CacheType == MmCached)
         KeFlushIoBuffers(Alias->Mdl, FALSE, TRUE);
@@ -4038,11 +4087,13 @@ NTSTATUS AgxwMemoryCopyShadowBytesToSourcePageLocked(
         Adapter, alias, 0u);
     if (source_mapping == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
-    if (backing->CacheType == MmCached)
-        AgxwCleanInvalDcachePoc(
-            backing->CpuAddress, NTASI_AGX_BO_UAT_PAGE_SIZE);
-    else
+    if (backing->CacheType == MmCached) {
+        if (!AgxwSkipDirectFlush(Adapter))
+            AgxwCleanInvalDcachePoc(
+                backing->CpuAddress, NTASI_AGX_BO_UAT_PAGE_SIZE);
+    } else {
         KeFlushIoBuffers(backing->Mdl, TRUE, TRUE);
+    }
     if (alias->CacheType != MmCached) {
         KeFlushIoBuffers(alias->Mdl, TRUE, TRUE);
     }
@@ -4097,10 +4148,12 @@ NTSTATUS AgxwMemoryCopyShadowRunToSourceLocked(
         if (run >= 2u) {
             SIZE_T bytes = run * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE;
 
-            if (batch.BackingAlias.CacheType == MmCached)
-                AgxwCleanInvalDcachePoc(batch.BackingMapping, bytes);
-            else
+            if (batch.BackingAlias.CacheType == MmCached) {
+                if (!AgxwSkipDirectFlush(Adapter))
+                    AgxwCleanInvalDcachePoc(batch.BackingMapping, bytes);
+            } else {
                 KeFlushIoBuffers(batch.BackingMdl, TRUE, TRUE);
+            }
             if (batch.Alias.CacheType != MmCached)
                 KeFlushIoBuffers(batch.Alias.Mdl, TRUE, TRUE);
             KeMemoryBarrier();
@@ -4329,463 +4382,3 @@ NTSTATUS AgxwValidateOneAllocationShadowPageLocked(
     *Direct = FALSE;
     return STATUS_SUCCESS;
 }
-
-#if 0 /* Superseded by sparse-record identity classification. */
-static BOOLEAN AgxwMemoryShadowPageMatches(
-    const struct ntasi_agx_bo_shadow_page *Page,
-    const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES])
-{
-    SIZE_T subpage;
-
-    if (Page == NULL || SourcePa == NULL || Page->bound == 0u ||
-        Page->source_count != NTASI_AGX_BO_SHADOW_MAX_SUBPAGES) {
-        return FALSE;
-    }
-    for (subpage = 0u;
-         subpage < NTASI_AGX_BO_SHADOW_MAX_SUBPAGES; subpage++) {
-        if (Page->source_pa[subpage] != SourcePa[subpage]) {
-            return FALSE;
-        }
-    }
-    return TRUE;
-}
-
-static NTSTATUS AgxwMemoryRetireShadowBindingLocked(
-    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
-    SIZE_T PageIndex)
-{
-    struct ntasi_agx_bo_shadow_page *page =
-        &Allocation->ShadowPages[PageIndex];
-    PAGXW_ALLOCATION_SOURCE_ALIAS alias =
-        &Allocation->SourceAliases[PageIndex];
-    PAGXW_KERNEL_ALLOCATION backing =
-        AgxwMemoryShadowBackingAt(Allocation, PageIndex);
-    uint64_t physical =
-        backing != NULL && backing->PhysicalPages != NULL
-            ? backing->PhysicalPages[0]
-            : 0u;
-    NTSTATUS status;
-
-    if (page->gpu_dirty != 0u) {
-        (VOID)InterlockedExchange(
-            &Adapter->PagingFailureDetail,
-            AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE);
-        return STATUS_DEVICE_BUSY;
-    }
-    if (InterlockedCompareExchange(
-            &record->DisplayReferenceCount, 0, 0) != 0) {
-        (VOID)InterlockedExchange(
-            &Adapter->PagingFailureDetail,
-            AGXW_PAGING_DETAIL_SHADOW_DISPLAY_ACTIVE);
-        return STATUS_DEVICE_BUSY;
-    }
-    if (page->bound == 0u) {
-        AgxwMemorySourceAliasRelease(alias);
-        AgxwMemoryShadowBackingRelease(backing);
-        return STATUS_SUCCESS;
-    }
-    if (page->gpu_dirty != 0u) {
-        status = AgxwMemoryCopyShadowToSourcePageLocked(
-            Adapter, Allocation, PageIndex);
-        if (!NT_SUCCESS(status)) {
-            (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 174);
-            return status;
-        }
-    }
-    if (ntasi_agx_bo_shadow_unbind(page) != NTASI_AGX_BO_BACKING_OK) {
-        (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 175);
-        return STATUS_INVALID_DEVICE_STATE;
-    }
-    AgxwMemorySourceAliasRelease(alias);
-    if (!NT_SUCCESS(AgxwMemoryShadowLookupRemoveLocked(
-            Adapter, Allocation, PageIndex, physical))) {
-        return STATUS_INVALID_DEVICE_STATE;
-    }
-    AgxwMemoryShadowBackingRelease(backing);
-    (VOID)InterlockedDecrement(&Adapter->AllocationShadowBoundPages);
-    if (!AgxwAllocationOwnsCanonicalBacking(Allocation)) {
-        uint32_t sb = Allocation->ShadowBucketVmId < AGXW_VM_CONTEXT_COUNT
-            ? Allocation->ShadowBucketVmId : 0u;
-        (VOID)InterlockedDecrement(&Adapter->AllocationNonPrimaryShadowBoundPages);
-        (VOID)InterlockedDecrement(&Adapter->AllocationNonPrimaryShadowPagesByVm[sb]);
-    }
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS AgxwPrepareOneAllocationShadowPageLocked(
-    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
-    SIZE_T PageIndex,
-    const struct agxw_dxgk_pte Source[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES],
-    uint64_t DriverProtection, uint64_t *EncodedPte)
-{
-    struct ntasi_agx_bo_shadow_page *page;
-    struct ntasi_agx_bo_shadow_page next_page;
-    struct agxw_dxgk_pte synthetic[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES];
-    uint64_t source_pa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES];
-    AGXW_KERNEL_ALLOCATION prepared_backing;
-    AGXW_ALLOCATION_SOURCE_ALIAS prepared_alias;
-    PAGXW_ALLOCATION_SOURCE_ALIAS active_alias;
-    PAGXW_KERNEL_ALLOCATION active_backing;
-    BOOLEAN valid;
-    BOOLEAN direct;
-    BOOLEAN alias_matches;
-    BOOLEAN was_bound;
-    BOOLEAN backing_prepared = FALSE;
-    PAGXW_SHADOW_LOOKUP_ENTRY prepared_lookup = NULL;
-    uint64_t encoded;
-    SIZE_T subpage;
-    NTSTATUS status;
-
-    if (EncodedPte == NULL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    *EncodedPte = 0u;
-    status = AgxwValidateOneAllocationShadowPageLocked(
-        Adapter, Allocation, PageIndex, Source, DriverProtection,
-        &valid, &direct, &encoded);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-    /* Invalid leaves and directly representable valid leaves need no shadow.
-     * Retire a prior fallback binding only after the new leaf was completely
-     * validated.  Dirty output is copied to its old canonical source first. */
-    if (!valid || direct) {
-        if (Allocation->ShadowPages != NULL ||
-            Allocation->SourceAliases != NULL) {
-            if (Allocation->ShadowPages == NULL ||
-                Allocation->SourceAliases == NULL) {
-                return STATUS_INVALID_DEVICE_STATE;
-            }
-            status = AgxwMemoryRetireShadowBindingLocked(
-                Adapter, Allocation, PageIndex);
-            if (!NT_SUCCESS(status)) {
-                return status;
-            }
-        }
-        if (valid) {
-            (VOID)InterlockedIncrement(&Adapter->ZcLeaf4KValidCount);
-        }
-        *EncodedPte = encoded;
-        return STATUS_SUCCESS;
-    }
-
-    if (Allocation->ShadowPages == NULL ||
-        Allocation->SourceAliases == NULL ||
-        Allocation->ShadowBackings == NULL) {
-        return STATUS_INVALID_DEVICE_STATE;
-    }
-    page = &Allocation->ShadowPages[PageIndex];
-    active_alias = &Allocation->SourceAliases[PageIndex];
-    active_backing = &Allocation->ShadowBackings[PageIndex];
-
-    for (subpage = 0u; subpage < NTASI_AGX_BO_SHADOW_MAX_SUBPAGES;
-         subpage++) {
-        source_pa[subpage] = Source[subpage].page_address;
-    }
-    was_bound = page->bound != 0u;
-    alias_matches = was_bound &&
-        AgxwMemoryShadowPageMatches(page, source_pa) &&
-        AgxwMemorySourceAliasMatches(active_alias, source_pa);
-    if (alias_matches) {
-        if (active_backing->PhysicalPages == NULL) {
-            return STATUS_INVALID_DEVICE_STATE;
-        }
-        for (subpage = 0u;
-             subpage < NTASI_AGX_BO_SHADOW_MAX_SUBPAGES; subpage++) {
-            synthetic[subpage] = Source[subpage];
-            synthetic[subpage].page_address =
-                active_backing->PhysicalPages[0] +
-                (uint64_t)subpage * PAGE_SIZE;
-            synthetic[subpage].segment = 0u;
-        }
-        if (agxw_pte_group_coalesce(
-                synthetic, NTASI_AGX_BO_SHADOW_MAX_SUBPAGES,
-                DriverProtection, &encoded) != 0) {
-            (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 177);
-            return STATUS_INVALID_PARAMETER;
-        }
-        /* A replay of the same valid UPDATE is an idempotent metadata hit.
-         * Submit-time range synchronization refreshes CPU-owned contents.
-         * Read-only SRV promotion to cpu_authoritative applies only to the
-         * AGX3 (G15C+) backend; on G13/G14 16K shadow pages, render targets
-         * are also mapped read-only as SRVs and must retain GPU CopyOut. */
-        {
-            const BOOLEAN want_cpu_auth =
-                ((DriverProtection & AGXW_VAPROT_USC) != 0u ||
-                 (AgxwUsesAgx3Backend(Adapter) && Source[0].read_only != 0u));
-
-            if (want_cpu_auth &&
-                page->cpu_authoritative == 0u &&
-                ntasi_agx_bo_shadow_mark_cpu_authoritative(page) !=
-                    NTASI_AGX_BO_BACKING_OK) {
-                (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 181);
-                return STATUS_INVALID_DEVICE_STATE;
-            }
-            if (!want_cpu_auth) {
-                page->cpu_authoritative = 0u;
-            }
-        }
-        *EncodedPte = encoded;
-        return STATUS_SUCCESS;
-    }
-    if (page->gpu_dirty != 0u) {
-        (VOID)InterlockedExchange(
-            &Adapter->PagingFailureDetail,
-            AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE);
-        return STATUS_DEVICE_BUSY;
-    }
-
-    RtlZeroMemory(&prepared_backing, sizeof(prepared_backing));
-    if (active_backing->CpuAddress == NULL) {
-        status = AgxwMemoryShadowBackingAllocate(
-            (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE,
-            Allocation->Plan.shadow_cached != 0u, &prepared_backing);
-        if (!NT_SUCCESS(status)) {
-            (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 184);
-            return status;
-        }
-        backing_prepared = TRUE;
-    }
-    for (subpage = 0u; subpage < NTASI_AGX_BO_SHADOW_MAX_SUBPAGES;
-         subpage++) {
-        PAGXW_KERNEL_ALLOCATION encode_backing =
-            backing_prepared ? &prepared_backing : active_backing;
-
-        synthetic[subpage] = Source[subpage];
-        synthetic[subpage].page_address =
-            encode_backing->PhysicalPages[0] +
-            (uint64_t)subpage * PAGE_SIZE;
-        synthetic[subpage].segment = 0u;
-    }
-    if (agxw_pte_group_coalesce(
-            synthetic, NTASI_AGX_BO_SHADOW_MAX_SUBPAGES,
-            DriverProtection, &encoded) != 0) {
-        AgxwMemoryShadowBackingRelease(&prepared_backing);
-        (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 177);
-        return STATUS_INVALID_PARAMETER;
-    }
-    if (backing_prepared) {
-        status = AgxwMemoryShadowLookupPublishLocked(
-            Adapter, Allocation, PageIndex,
-            prepared_backing.PhysicalPages[0], &prepared_lookup);
-        if (!NT_SUCCESS(status)) {
-            AgxwMemoryShadowBackingRelease(&prepared_backing);
-            (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 186);
-            return status;
-        }
-    }
-
-    RtlZeroMemory(&prepared_alias, sizeof(prepared_alias));
-    status = AgxwMemorySourceAliasCreate(
-        Allocation, source_pa, &prepared_alias);
-    if (!NT_SUCCESS(status)) {
-        if (prepared_lookup != NULL) {
-            (VOID)AgxwMemoryShadowLookupRemoveLocked(
-                Adapter, Allocation, PageIndex,
-                prepared_backing.PhysicalPages[0]);
-        }
-        AgxwMemoryShadowBackingRelease(&prepared_backing);
-        (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 182);
-        return status;
-    }
-    status = AgxwMemoryGatherSourcePageLocked(
-        Adapter, &prepared_alias, source_pa);
-    if (!NT_SUCCESS(status)) {
-        AgxwMemorySourceAliasRelease(&prepared_alias);
-        if (prepared_lookup != NULL) {
-            (VOID)AgxwMemoryShadowLookupRemoveLocked(
-                Adapter, Allocation, PageIndex,
-                prepared_backing.PhysicalPages[0]);
-        }
-        AgxwMemoryShadowBackingRelease(&prepared_backing);
-        (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 176);
-        return status;
-    }
-
-    /* A dirty old identity stays authoritative until the replacement alias
-     * and all replacement bytes are ready.  A failed copy-out leaves the old
-     * binding intact; a later failure can at worst leave it clean, never lose
-     * GPU output or publish a half-prepared replacement. */
-    if (page->gpu_dirty != 0u) {
-        status = AgxwMemoryCopyShadowToSourcePageLocked(
-            Adapter, Allocation, PageIndex);
-        if (!NT_SUCCESS(status)) {
-            AgxwMemorySourceAliasRelease(&prepared_alias);
-            if (prepared_lookup != NULL) {
-                (VOID)AgxwMemoryShadowLookupRemoveLocked(
-                    Adapter, Allocation, PageIndex,
-                    prepared_backing.PhysicalPages[0]);
-            }
-            AgxwMemoryShadowBackingRelease(&prepared_backing);
-            (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 174);
-            return status;
-        }
-    }
-    next_page = *page;
-    next_page.cpu_authoritative = 0u;
-    if (ntasi_agx_bo_shadow_bind(
-            &next_page, source_pa, NTASI_AGX_BO_SHADOW_MAX_SUBPAGES,
-            PAGE_SHIFT, 48u) != NTASI_AGX_BO_BACKING_OK) {
-        AgxwMemorySourceAliasRelease(&prepared_alias);
-        if (prepared_lookup != NULL) {
-            (VOID)AgxwMemoryShadowLookupRemoveLocked(
-                Adapter, Allocation, PageIndex,
-                prepared_backing.PhysicalPages[0]);
-        }
-        AgxwMemoryShadowBackingRelease(&prepared_backing);
-        (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 175);
-        return STATUS_DATATYPE_MISALIGNMENT;
-    }
-    if (((DriverProtection & AGXW_VAPROT_USC) != 0u ||
-         (AgxwUsesAgx3Backend(Adapter) && Source[0].read_only != 0u)) &&
-        next_page.cpu_authoritative == 0u &&
-        ntasi_agx_bo_shadow_mark_cpu_authoritative(&next_page) !=
-            NTASI_AGX_BO_BACKING_OK) {
-        AgxwMemorySourceAliasRelease(&prepared_alias);
-        if (prepared_lookup != NULL) {
-            (VOID)AgxwMemoryShadowLookupRemoveLocked(
-                Adapter, Allocation, PageIndex,
-                prepared_backing.PhysicalPages[0]);
-        }
-        AgxwMemoryShadowBackingRelease(&prepared_backing);
-        (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 181);
-        return STATUS_INVALID_DEVICE_STATE;
-    }
-
-    /* No fallible work remains.  Publish bytes, alias, and identity while the
-     * DeviceLock excludes submit/completion walkers. */
-    if (backing_prepared) {
-        *active_backing = prepared_backing;
-        RtlZeroMemory(&prepared_backing, sizeof(prepared_backing));
-    }
-    AgxwMemoryPublishStagedShadowPageLocked(
-        Adapter, Allocation, PageIndex);
-    AgxwMemorySourceAliasRelease(active_alias);
-    *active_alias = prepared_alias;
-    RtlZeroMemory(&prepared_alias, sizeof(prepared_alias));
-    *page = next_page;
-    if (!was_bound) {
-        (VOID)InterlockedIncrement(&Adapter->AllocationShadowBoundPages);
-        if (!AgxwAllocationOwnsCanonicalBacking(Allocation)) {
-            if (!Allocation->ShadowBucketLatched) {
-                Allocation->ShadowBucketVmId =
-                    (Allocation->Plan.shareable == 0u && Allocation->OwnerVmId > 0u &&
-                     Allocation->OwnerVmId < AGXW_VM_CONTEXT_COUNT)
-                        ? Allocation->OwnerVmId
-                        : 0u;
-                Allocation->ShadowBucketLatched = TRUE;
-            }
-            (VOID)InterlockedIncrement(&Adapter->AllocationNonPrimaryShadowBoundPages);
-            (VOID)InterlockedIncrement(
-                &Adapter->AllocationNonPrimaryShadowPagesByVm[Allocation->ShadowBucketVmId]);
-        }
-    }
-    *EncodedPte = encoded;
-    return STATUS_SUCCESS;
-}
-
-_Use_decl_annotations_
-NTSTATUS AgxwValidateAllocationLeafShadowLocked(
-    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle,
-    uint64_t AllocationOffset, const struct agxw_dxgk_pte *Source,
-    uint64_t DriverProtection, uint64_t *EncodedPte)
-{
-    AGXW_ALLOCATION *allocation = AgxwAllocationFromDriverHandle(
-        AllocationHandle, Adapter);
-    BOOLEAN valid;
-    BOOLEAN direct;
-    SIZE_T page_index;
-
-    if (allocation == NULL || Source == NULL || EncodedPte == NULL ||
-        (AllocationOffset & (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) != 0u ||
-        AllocationOffset > allocation->Plan.allocation_size ||
-        NTASI_AGX_BO_UAT_PAGE_SIZE >
-            allocation->Plan.allocation_size - AllocationOffset) {
-        if (Adapter != NULL) {
-            (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 171);
-        }
-        return STATUS_INVALID_PARAMETER;
-    }
-    page_index = (SIZE_T)(AllocationOffset /
-                              NTASI_AGX_BO_UAT_PAGE_SIZE);
-    return AgxwValidateOneAllocationShadowPageLocked(
-        Adapter, allocation, page_index, Source, DriverProtection,
-        &valid, &direct, EncodedPte);
-}
-
-_Use_decl_annotations_
-NTSTATUS AgxwPrepareAllocationLeafShadowLocked(
-    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle,
-    uint64_t AllocationOffset, const struct agxw_dxgk_pte *Source,
-    uint64_t DriverProtection, uint64_t *EncodedPte)
-{
-    AGXW_ALLOCATION *allocation = AgxwAllocationFromDriverHandle(
-        AllocationHandle, Adapter);
-    SIZE_T page_index;
-
-    if (allocation == NULL || Source == NULL || EncodedPte == NULL ||
-        (AllocationOffset & (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) != 0u ||
-        AllocationOffset > allocation->Plan.allocation_size ||
-        NTASI_AGX_BO_UAT_PAGE_SIZE >
-            allocation->Plan.allocation_size - AllocationOffset) {
-        if (Adapter != NULL) {
-            (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 171);
-        }
-        return STATUS_INVALID_PARAMETER;
-    }
-    page_index = (SIZE_T)(AllocationOffset /
-                              NTASI_AGX_BO_UAT_PAGE_SIZE);
-    return AgxwPrepareOneAllocationShadowPageLocked(
-        Adapter, allocation, page_index, Source, DriverProtection,
-        EncodedPte);
-}
-
-_Use_decl_annotations_
-NTSTATUS AgxwPrepareAllocationLeafShadow64KLocked(
-    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle,
-    uint64_t AllocationOffset, const struct agxw_dxgk_pte *Source,
-    uint64_t DriverProtection, uint64_t *EncodedPtes)
-{
-    AGXW_ALLOCATION *allocation = AgxwAllocationFromDriverHandle(
-        AllocationHandle, Adapter);
-    SIZE_T first_page;
-    SIZE_T native_page;
-
-    if (allocation == NULL || Source == NULL || EncodedPtes == NULL ||
-        (AllocationOffset & (AGXW_WDDM_LARGE_PAGE_SIZE - 1u)) != 0u ||
-        AllocationOffset > allocation->Plan.allocation_size ||
-        AGXW_WDDM_LARGE_PAGE_SIZE >
-            allocation->Plan.allocation_size - AllocationOffset) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    first_page = (SIZE_T)(AllocationOffset /
-                              NTASI_AGX_BO_UAT_PAGE_SIZE);
-    for (native_page = 0u;
-         native_page < AGXW_UAT_PAGES_PER_WDDM_LARGE_PAGE;
-         native_page++) {
-        struct agxw_dxgk_pte group[
-            NTASI_AGX_BO_SHADOW_MAX_SUBPAGES];
-        SIZE_T subpage;
-        NTSTATUS status;
-
-        for (subpage = 0u;
-             subpage < NTASI_AGX_BO_SHADOW_MAX_SUBPAGES;
-             subpage++) {
-            group[subpage] = *Source;
-            if (Source->valid != 0u) {
-                group[subpage].page_address =
-                    Source->page_address +
-                    native_page * NTASI_AGX_BO_UAT_PAGE_SIZE +
-                    subpage * PAGE_SIZE;
-            }
-        }
-        status = AgxwPrepareOneAllocationShadowPageLocked(
-            Adapter, allocation, first_page + native_page, group,
-            DriverProtection, &EncodedPtes[native_page]);
-        if (!NT_SUCCESS(status)) {
-            return status;
-        }
-    }
-    return STATUS_SUCCESS;
-}
-#endif

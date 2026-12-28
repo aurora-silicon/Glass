@@ -28,8 +28,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-SP_REL = "drivers/AppleDisplay/AppleDisplayDirectSessionPlatform.c"
-CORE_REL = "drivers/AppleDisplay/AppleDisplayDirectSessionCore.h"
+SP_REL = "common/display/AppleDisplayDirectSessionPlatform.c"
+CORE_REL = "common/display/AppleDisplayDirectSessionCore.h"
 CC = Path("/opt/homebrew/opt/llvm/bin/clang")
 
 # The callers whose record-write call is extracted: (wrapper, the function that holds it, the call's name,

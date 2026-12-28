@@ -1799,11 +1799,13 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(
                 status = STATUS_INVALID_DEVICE_STATE;
                 goto fail;
             }
-            if (canonical->CacheType == MmCached)
-                AgxwCleanInvalDcachePoc(
-                    canonical->CpuAddress, NTASI_AGX_BO_UAT_PAGE_SIZE);
-            else
+            if (canonical->CacheType == MmCached) {
+                if (!AgxwSkipDirectFlush(Adapter))
+                    AgxwCleanInvalDcachePoc(
+                        canonical->CpuAddress, NTASI_AGX_BO_UAT_PAGE_SIZE);
+            } else {
                 KeFlushIoBuffers(canonical->Mdl, TRUE, TRUE);
+            }
             KeMemoryBarrier();
             RtlCopyMemory(
                 Adapter->AllocationShadowStaging,
@@ -2096,11 +2098,13 @@ static VOID AgxwMemoryCopyShadowBytesCommittedLocked(
                      0x41575836u, (ULONG_PTR)Adapter,
                      (ULONG_PTR)Record, 0x200u);
 
-    if (Record->Backing.CacheType == MmCached)
-        AgxwCleanInvalDcachePoc(
-            Record->Backing.CpuAddress, NTASI_AGX_BO_UAT_PAGE_SIZE);
-    else
+    if (Record->Backing.CacheType == MmCached) {
+        if (!AgxwSkipDirectFlush(Adapter))
+            AgxwCleanInvalDcachePoc(
+                Record->Backing.CpuAddress, NTASI_AGX_BO_UAT_PAGE_SIZE);
+    } else {
         KeFlushIoBuffers(Record->Backing.Mdl, TRUE, TRUE);
+    }
     if (Record->Alias.CacheType != MmCached) {
         KeFlushIoBuffers(Record->Alias.Mdl, TRUE, TRUE);
     }
@@ -2242,12 +2246,14 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
                 (PUCHAR)adapter->AllocationLeafTransactionStaging +
                     (SIZE_T)index * NTASI_AGX_BO_UAT_PAGE_SIZE,
                 NTASI_AGX_BO_UAT_PAGE_SIZE);
-            if (old_record->Backing.CacheType == MmCached)
-                AgxwCleanInvalDcachePoc(
-                    old_record->Backing.CpuAddress,
-                    NTASI_AGX_BO_UAT_PAGE_SIZE);
-            else
+            if (old_record->Backing.CacheType == MmCached) {
+                if (!AgxwSkipDirectFlush(adapter))
+                    AgxwCleanInvalDcachePoc(
+                        old_record->Backing.CpuAddress,
+                        NTASI_AGX_BO_UAT_PAGE_SIZE);
+            } else {
                 KeFlushIoBuffers(old_record->Backing.Mdl, FALSE, TRUE);
+            }
             KeMemoryBarrier();
             AgxwMemorySourceAliasAdoptCommitted(
                 old_record->Allocation,
@@ -2271,12 +2277,14 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
                     (PUCHAR)adapter->AllocationLeafTransactionStaging +
                         (SIZE_T)index * NTASI_AGX_BO_UAT_PAGE_SIZE,
                     NTASI_AGX_BO_UAT_PAGE_SIZE);
-                if (publish_record->Backing.CacheType == MmCached)
-                    AgxwCleanInvalDcachePoc(
-                        publish_record->Backing.CpuAddress,
-                        NTASI_AGX_BO_UAT_PAGE_SIZE);
-                else
+                if (publish_record->Backing.CacheType == MmCached) {
+                    if (!AgxwSkipDirectFlush(adapter))
+                        AgxwCleanInvalDcachePoc(
+                            publish_record->Backing.CpuAddress,
+                            NTASI_AGX_BO_UAT_PAGE_SIZE);
+                } else {
                     KeFlushIoBuffers(publish_record->Backing.Mdl, FALSE, TRUE);
+                }
                 KeMemoryBarrier();
             }
             if (publish_record->Allocation->Plan.sparse_shadow != 0u &&
@@ -2797,6 +2805,7 @@ NTSTATUS AgxwFlushShadowCopyInQueueLocked(PAGXW_ADAPTER Adapter)
             else
                 __dsb(_ARM64_BARRIER_SY);
             {
+                const BOOLEAN skip_clean = AgxwSkipDirectFlush(Adapter);
                 ULONG parallel_min = (cache != MmCached) ? 12u : 24u;
                 ULONG pages_per_thread = (cache != MmCached) ? 2u : 4u;
                 if (count >= parallel_min &&
@@ -2817,6 +2826,7 @@ NTSTATUS AgxwFlushShadowCopyInQueueLocked(PAGXW_ADAPTER Adapter)
 
                     w->SourceMapping = (const UCHAR *)source_mapping;
                     w->Items = items;
+                    w->SkipClean = skip_clean;
                     (VOID)InterlockedExchange(&w->Remaining, (LONG)active);
                     for (ULONG h = 0u; h < active; h++) {
                         ULONG len = base_chunk + ((h + 1u) < rem ? 1u : 0u);
@@ -2826,12 +2836,12 @@ NTSTATUS AgxwFlushShadowCopyInQueueLocked(PAGXW_ADAPTER Adapter)
                         (VOID)KeSetEvent(&w->WakeEvents[h], IO_NO_INCREMENT, FALSE);
                     }
                     AgxwShadowCopySlice((const UCHAR *)source_mapping, items,
-                                        0u, caller_end);
+                                        0u, caller_end, skip_clean);
                     (VOID)KeWaitForSingleObject(&w->DoneEvent, Executive,
                                                 KernelMode, FALSE, NULL);
                 } else {
                     AgxwShadowCopySlice((const UCHAR *)source_mapping, items,
-                                        0u, count);
+                                        0u, count, skip_clean);
                 }
             }
             __dsb(_ARM64_BARRIER_SY);
@@ -2840,7 +2850,7 @@ NTSTATUS AgxwFlushShadowCopyInQueueLocked(PAGXW_ADAPTER Adapter)
                 KeFlushIoBuffers(batch_mdl, FALSE, TRUE);
             KeMemoryBarrier();
             AgxwShadowCopySlice((const UCHAR *)source_mapping, items,
-                                0u, count);
+                                0u, count, AgxwSkipDirectFlush(Adapter));
             KeMemoryBarrier();
 #endif
             AgxwMemorySourceAliasUnmapLocked(
@@ -3008,6 +3018,7 @@ NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
             __dmb(_ARM64_BARRIER_ISH);
         else
             __dsb(_ARM64_BARRIER_SY);
+        const BOOLEAN skip_clean = AgxwSkipDirectFlush(Adapter);
         for (SIZE_T p = 0u; p < run; p++) {
             PAGXW_KERNEL_ALLOCATION b =
                 AgxwMemoryShadowBackingAt(Allocation, index + p);
@@ -3015,7 +3026,7 @@ NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
                 (PUCHAR)b->CpuAddress,
                 (const UCHAR *)batch.Mapping +
                     p * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE);
-            if (b->CacheType == MmCached)
+            if (!skip_clean && b->CacheType == MmCached)
                 AgxwShadowCleanPageNoDsb(b->CpuAddress);
         }
         __dsb(_ARM64_BARRIER_SY);
@@ -6078,10 +6089,12 @@ NTSTATUS AgxwCopyAllocationShadowReferenceRunForCpuLocked(
      * the GPU-owned cached shadow only after invalidation, copy into the
      * cache-class-correct VidMm alias, then clean it for all CPU consumers.
      * The only change is one map/flush/unmap per run instead of per page. */
-    if (batch.BackingAlias.CacheType == MmCached)
-        AgxwCleanInvalDcachePoc(batch.BackingMapping, byte_count);
-    else
+    if (batch.BackingAlias.CacheType == MmCached) {
+        if (!AgxwSkipDirectFlush(Adapter))
+            AgxwCleanInvalDcachePoc(batch.BackingMapping, byte_count);
+    } else {
         KeFlushIoBuffers(batch.BackingMdl, TRUE, TRUE);
+    }
     if (batch.Alias.CacheType != MmCached) {
         KeFlushIoBuffers(batch.Alias.Mdl, TRUE, TRUE);
     }
@@ -7276,6 +7289,19 @@ NTSTATUS AgxwOpenAllocation(
     }
     reason = NT_SUCCESS(status) ? AGXW_DIAG_PERSIST_SUCCESS
                                 : AGXW_DIAG_PERSIST_FAILURE;
+    if (!NT_SUCCESS(status) && adapter != NULL) {
+        uint32_t error_args = pOpenAllocation != NULL
+                                  ? agxw_diag_pack_open_error_args(
+                                        pOpenAllocation->NumAllocations,
+                                        pOpenAllocation->Flags.Value)
+                                  : UINT32_MAX;
+
+        (VOID)InterlockedIncrement(&adapter->OpenAllocationErrorCount);
+        (VOID)InterlockedExchange(
+            &adapter->OpenAllocationLastErrorStatus, (LONG)status);
+        (VOID)InterlockedExchange(
+            &adapter->OpenAllocationLastErrorArgs, (LONG)error_args);
+    }
     if (adapter != NULL && adapter->PhysicalDeviceObject != NULL) {
         (VOID)InterlockedIncrement(
             &adapter->DisplayAllocationTrace.OpenCalls);
@@ -7415,6 +7441,9 @@ static NTSTATUS AgxwCloseAllocationSingle(
         AgxwMemoryUnlock(adapter);
         return STATUS_INVALID_PARAMETER;
     }
+    if (open->Allocation->Plan.primary != 0u) {
+        (VOID)InterlockedIncrement(&adapter->CloseAllocationPrimaryCalls);
+    }
     open->Allocation->OpenCount--;
     device->OpenAllocationCount--;
     open->Magic = 0u;
@@ -7427,7 +7456,7 @@ static NTSTATUS AgxwCloseAllocationSingle(
     return STATUS_SUCCESS;
 }
 
-NTSTATUS AgxwCloseAllocation(
+static NTSTATUS AgxwCloseAllocationImpl(
     HANDLE hDevice, const DXGKARG_CLOSEALLOCATION *pCloseAllocation)
 {
     DXGKARG_CLOSEALLOCATION one;
@@ -7451,6 +7480,33 @@ NTSTATUS AgxwCloseAllocation(
             return status;
     }
     return STATUS_SUCCESS;
+}
+
+NTSTATUS AgxwCloseAllocation(
+    HANDLE hDevice, const DXGKARG_CLOSEALLOCATION *pCloseAllocation)
+{
+    PAGXW_DEVICE device = (PAGXW_DEVICE)hDevice;
+    PAGXW_ADAPTER adapter = NULL;
+    NTSTATUS status;
+
+    if (device != NULL && device->Magic == AGXW_DEVICE_MAGIC &&
+        device->Adapter != NULL) {
+        adapter = device->Adapter;
+        (VOID)InterlockedIncrement(&adapter->CloseAllocationCalls);
+    }
+    status = AgxwCloseAllocationImpl(hDevice, pCloseAllocation);
+    if (!NT_SUCCESS(status) && adapter != NULL) {
+        uint32_t error_args = pCloseAllocation != NULL
+                                  ? pCloseAllocation->NumAllocations
+                                  : UINT32_MAX;
+
+        (VOID)InterlockedIncrement(&adapter->CloseAllocationErrorCount);
+        (VOID)InterlockedExchange(
+            &adapter->CloseAllocationLastErrorStatus, (LONG)status);
+        (VOID)InterlockedExchange(
+            &adapter->CloseAllocationLastErrorArgs, (LONG)error_args);
+    }
+    return status;
 }
 
 /* ---------------------------------------------------------------------------
@@ -7928,6 +7984,14 @@ static NTSTATUS AgxwCreateAllocationImpl(
     allocation->Next = adapter->AllocationList;
     adapter->AllocationList = allocation;
     adapter->AllocationCount++;
+    if (allocation->Plan.primary != 0u) {
+        allocation->PrimaryPrev = NULL;
+        allocation->PrimaryNext = adapter->PrimaryAllocationHead;
+        if (adapter->PrimaryAllocationHead != NULL)
+            adapter->PrimaryAllocationHead->PrimaryPrev = allocation;
+        adapter->PrimaryAllocationHead = allocation;
+        (VOID)InterlockedIncrement(&adapter->PrimaryCreateCount);
+    }
     (VOID)InterlockedExchangeAdd(
         &adapter->AllocationFallbackCapacity, (LONG)shadow_pages);
 #if AGXW_ENABLE_SCANOUT_ADOPTION
@@ -8632,6 +8696,16 @@ static NTSTATUS AgxwRetireAllocationBackingLocked(
         adapter, (uintptr_t)allocation, allocation->CreateGeneration);
     *link = allocation->Next;
     adapter->AllocationCount--;
+    if (allocation->Plan.primary != 0u) {
+        if (allocation->PrimaryPrev != NULL)
+            allocation->PrimaryPrev->PrimaryNext = allocation->PrimaryNext;
+        else if (adapter->PrimaryAllocationHead == allocation)
+            adapter->PrimaryAllocationHead = allocation->PrimaryNext;
+        if (allocation->PrimaryNext != NULL)
+            allocation->PrimaryNext->PrimaryPrev = allocation->PrimaryPrev;
+        allocation->PrimaryPrev = NULL;
+        allocation->PrimaryNext = NULL;
+    }
     (VOID)InterlockedExchangeAdd(
         &adapter->AllocationFallbackCapacity,
         -(LONG)allocation->ShadowPageCount);
@@ -8672,6 +8746,7 @@ VOID AgxwReapPendingDestroyAllocations(PAGXW_ADAPTER Adapter)
     for (;;) {
         AGXW_ALLOCATION *victim = NULL;
         AGXW_ALLOCATION *candidate;
+        BOOLEAN victim_primary = FALSE;
 
         AgxwMemoryLock(Adapter);
         for (candidate = Adapter->AllocationList; candidate != NULL;
@@ -8681,17 +8756,22 @@ VOID AgxwReapPendingDestroyAllocations(PAGXW_ADAPTER Adapter)
                 continue;
             if (!AgxwAllocationQuiescentLocked(candidate))
                 continue;
+            victim_primary = candidate->Plan.primary != 0u ? TRUE : FALSE;
             if (NT_SUCCESS(AgxwRetireAllocationBackingLocked(
                     Adapter, candidate))) {
                 victim = candidate;
                 break;
             }
+            victim_primary = FALSE;
         }
         if (victim != NULL) {
             (VOID)InterlockedDecrement(
                 &Adapter->DestroyAllocationPendingCount);
             (VOID)InterlockedIncrement(
                 &Adapter->DestroyAllocationReapedCount);
+            if (victim_primary) {
+                (VOID)InterlockedIncrement(&Adapter->PrimaryDestroyReaped);
+            }
         }
         AgxwMemoryUnlock(Adapter);
 
@@ -8713,6 +8793,7 @@ static NTSTATUS AgxwDestroyAllocationSingle(
     NTSTATUS retire_status;
     BOOLEAN retired = FALSE;
     BOOLEAN request_display_reap = FALSE;
+    BOOLEAN is_primary = FALSE;
 
     if (adapter == NULL || pDestroyAllocation == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -8731,6 +8812,7 @@ static NTSTATUS AgxwDestroyAllocationSingle(
         if (!AgxwAllocationValid(allocation, adapter)) {
             return STATUS_INVALID_PARAMETER;
         }
+        is_primary = allocation->Plan.primary != 0u ? TRUE : FALSE;
     }
 
     resource = (AGXW_RESOURCE *)pDestroyAllocation->hResource;
@@ -8751,6 +8833,9 @@ static NTSTATUS AgxwDestroyAllocationSingle(
     }
 
     (VOID)InterlockedIncrement(&adapter->DestroyAllocationCalls);
+    if (is_primary) {
+        (VOID)InterlockedIncrement(&adapter->PrimaryDestroyCalls);
+    }
     /* Opportunistic: a destroy is the most likely moment for an earlier
      * deferral to have become reapable. */
     AgxwReapPendingDestroyAllocations(adapter);
@@ -8799,6 +8884,10 @@ static NTSTATUS AgxwDestroyAllocationSingle(
                     &adapter->DestroyAllocationDeferredCount);
                 (VOID)InterlockedIncrement(
                     &adapter->DestroyAllocationPendingCount);
+                if (is_primary) {
+                    (VOID)InterlockedIncrement(
+                        &adapter->PrimaryDestroyDeferred);
+                }
             }
             AgxwDetachDestroyedAllocationSourceAliasesLocked(
                 adapter, allocation);
@@ -8823,6 +8912,9 @@ static NTSTATUS AgxwDestroyAllocationSingle(
         retire_status = AgxwRetireAllocationBackingLocked(adapter, allocation);
         if (NT_SUCCESS(retire_status)) {
             retired = TRUE;
+            if (is_primary) {
+                (VOID)InterlockedIncrement(&adapter->PrimaryDestroyFreed);
+            }
         } else {
             /* The record registry is inconsistent -- do not free, but do not
              * refuse either: leave it pending so the reaper can retry rather
@@ -8833,6 +8925,10 @@ static NTSTATUS AgxwDestroyAllocationSingle(
                     &adapter->DestroyAllocationBusyCount);
                 (VOID)InterlockedIncrement(
                     &adapter->DestroyAllocationPendingCount);
+                if (is_primary) {
+                    (VOID)InterlockedIncrement(
+                        &adapter->PrimaryDestroyDeferred);
+                }
             }
             AgxwDetachDestroyedAllocationSourceAliasesLocked(
                 adapter, allocation);
@@ -8865,7 +8961,7 @@ static NTSTATUS AgxwDestroyAllocationSingle(
     return STATUS_SUCCESS;
 }
 
-NTSTATUS AgxwDestroyAllocation(
+static NTSTATUS AgxwDestroyAllocationImpl(
     HANDLE hAdapter,
     const DXGKARG_DESTROYALLOCATION *pDestroyAllocation)
 {
@@ -8914,22 +9010,51 @@ NTSTATUS AgxwDestroyAllocation(
     return STATUS_SUCCESS;
 }
 
+NTSTATUS AgxwDestroyAllocation(
+    HANDLE hAdapter,
+    const DXGKARG_DESTROYALLOCATION *pDestroyAllocation)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    NTSTATUS status = AgxwDestroyAllocationImpl(hAdapter, pDestroyAllocation);
+
+    if (!NT_SUCCESS(status) && adapter != NULL) {
+        uint32_t error_args = pDestroyAllocation != NULL
+                                  ? agxw_diag_pack_destroy_error_args(
+                                        pDestroyAllocation->NumAllocations,
+                                        pDestroyAllocation->Flags.Value,
+                                        pDestroyAllocation->hResource != NULL
+                                            ? 1
+                                            : 0)
+                                  : UINT32_MAX;
+
+        (VOID)InterlockedIncrement(&adapter->DestroyAllocationErrorCount);
+        (VOID)InterlockedExchange(
+            &adapter->DestroyAllocationLastErrorStatus, (LONG)status);
+        (VOID)InterlockedExchange(
+            &adapter->DestroyAllocationLastErrorArgs, (LONG)error_args);
+    }
+    return status;
+}
+
 /* -------------------------------------------------------------------------
- * v52 backing-pool and CreateAllocation diagnostics.
+ * v52 backing-pool, CreateAllocation, and v143 primary-pool/lifecycle
+ * diagnostics.
  *
- * Lease/release and the failure latch both mutate under DeviceLock. Walk the
- * bitmap under that same lock so each used/free/largest-run triple is exact and
- * the multi-field CreateAllocation record cannot be torn across failures.
+ * Lease/release, PrimaryAllocationHead, and the failure latch all mutate
+ * under DeviceLock. Sample them under that same lock so every used/free/run
+ * triple, primary-pool accounting, and primary census snapshot is consistent.
  * ------------------------------------------------------------------------- */
 
 _Use_decl_annotations_
 VOID AgxwFillMemoryDiagnostics(
-    PAGXW_ADAPTER Adapter, struct agxw_paging_diagnostics *Diagnostics)
+    PAGXW_ADAPTER Adapter, struct agxw_paging_diagnostics *Diagnostics,
+    SIZE_T OutputSize)
 {
     struct agxw_backing_pool_zone_stats cached = {0};
     struct agxw_backing_pool_zone_stats noncached = {0};
 
     if (Adapter == NULL || Diagnostics == NULL ||
+        OutputSize < AGXW_PAGING_DIAGNOSTICS_V142_SIZE ||
         KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
 
@@ -9068,6 +9193,172 @@ VOID AgxwFillMemoryDiagnostics(
     Diagnostics->create_allocation_sparse_write_combined_count =
         (uint64_t)InterlockedCompareExchange64(
             &Adapter->CreateAllocationSparseWriteCombinedCount, 0, 0);
+    if (OutputSize >= sizeof(struct agxw_paging_diagnostics)) {
+        AGXW_G17_PRIMARY_POOL *primary_pool =
+            (AGXW_G17_PRIMARY_POOL *)Adapter->G17PrimaryPool;
+
+        if (primary_pool != NULL) {
+            struct agxw_backing_pool_zone_stats primary_stats = {0};
+
+            Diagnostics->primary_pool_ready = 1u;
+            Diagnostics->primary_pool_page_size =
+                (uint32_t)NTASI_AGX_BO_UAT_PAGE_SIZE;
+            Diagnostics->primary_pool_total_pages = primary_pool->TotalPages;
+            Diagnostics->primary_pool_leased_pages = primary_pool->Leased;
+            Diagnostics->primary_pool_free_pages =
+                primary_pool->TotalPages >= primary_pool->Leased
+                    ? primary_pool->TotalPages - primary_pool->Leased
+                    : 0u;
+            Diagnostics->primary_pool_high_water_pages =
+                primary_pool->HighWaterPages;
+            if (primary_pool->TotalPages != 0u &&
+                primary_pool->TotalPages <= AGXW_G17_PRIMARY_PAGES_MAX &&
+                agxw_backing_pool_zone_stats(
+                    (const uint32_t *)primary_pool->Bits,
+                    primary_pool->TotalPages, 0u, primary_pool->TotalPages,
+                    &primary_stats) == AGXW_BACKING_POOL_OK) {
+                Diagnostics->primary_pool_largest_free_run =
+                    primary_stats.largest_free_run;
+            }
+            if (primary_pool->Snapshots[0].Pages != 0u) {
+                if (primary_pool->Snapshots[0].OwnChunks) {
+                    Diagnostics->primary_pool_snapshot_mode =
+                        AGXW_PRIMARY_POOL_SNAPSHOT_OWN_WC;
+                    Diagnostics->primary_pool_snapshot_pages = 0u;
+                } else {
+                    Diagnostics->primary_pool_snapshot_mode =
+                        AGXW_PRIMARY_POOL_SNAPSHOT_POOL_BACKED;
+                    Diagnostics->primary_pool_snapshot_pages =
+                        primary_pool->Snapshots[0].Pages +
+                        primary_pool->Snapshots[1].Pages;
+                }
+            } else {
+                Diagnostics->primary_pool_snapshot_mode =
+                    AGXW_PRIMARY_POOL_SNAPSHOT_UNRESERVED;
+                Diagnostics->primary_pool_snapshot_pages = 0u;
+            }
+            Diagnostics->primary_pool_active_leases =
+                primary_pool->ActiveLeaseCount;
+            Diagnostics->primary_pool_lease_successes =
+                primary_pool->LeaseSuccessCount;
+            Diagnostics->primary_pool_lease_releases =
+                primary_pool->LeaseReleaseCount;
+            Diagnostics->primary_pool_noncontiguous_leases =
+                primary_pool->NonContiguousLeaseCount;
+        }
+        Diagnostics->primary_pool_lease_failures =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PrimaryPoolLeaseFailures, 0, 0);
+        Diagnostics->primary_pool_last_failure_status =
+            InterlockedCompareExchange(
+                &Adapter->PrimaryPoolLastFailureStatus, 0, 0);
+        Diagnostics->primary_pool_last_failure_pages =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PrimaryPoolLastFailurePages, 0, 0);
+
+        {
+            ULONG walked = 0u;
+            for (AGXW_ALLOCATION *primary = Adapter->PrimaryAllocationHead;
+                 primary != NULL && walked < AGXW_MAX_ALLOCATIONS;
+                 primary = primary->PrimaryNext, walked++) {
+                uint32_t shadow_pages =
+                    primary->ShadowPageCount > UINT32_MAX
+                        ? UINT32_MAX
+                        : (uint32_t)primary->ShadowPageCount;
+                int display_pinned =
+                    (InterlockedCompareExchange(
+                         &primary->DisplayReferenceCount, 0, 0) != 0 ||
+                     InterlockedCompareExchange(
+                         &primary->DisplayScanoutActiveCount, 0, 0) != 0)
+                        ? 1
+                        : 0;
+                int submission_pinned =
+                    (InterlockedCompareExchange(
+                         &primary->SubmissionReferenceCount, 0, 0) != 0 ||
+                     InterlockedCompareExchange(
+                         &primary->PrimaryWriteReferenceCount, 0, 0) != 0 ||
+                     primary->StandardGpuActive)
+                        ? 1
+                        : 0;
+                int read_pinned =
+                    InterlockedCompareExchange(
+                        &primary->ReadMappingReferenceCount, 0, 0) != 0
+                        ? 1
+                        : 0;
+                int quarantined =
+                    InterlockedCompareExchange(
+                        &primary->QuarantinedWriteRefs, 0, 0) != 0
+                        ? 1
+                        : 0;
+                int destroy_pending =
+                    InterlockedCompareExchange(
+                        &primary->DestroyPending, 0, 0) != 0
+                        ? 1
+                        : 0;
+
+                agxw_diag_primary_census_accumulate(
+                    Diagnostics,
+                    shadow_pages,
+                    (uint32_t)primary->OpenCount,
+                    primary->DirectScanout ? 1 : 0,
+                    primary->Resource != NULL ? 1 : 0,
+                    destroy_pending,
+                    display_pinned,
+                    submission_pinned,
+                    read_pinned,
+                    quarantined);
+            }
+        }
+
+        Diagnostics->primary_create_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PrimaryCreateCount, 0, 0);
+        Diagnostics->primary_destroy_calls =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PrimaryDestroyCalls, 0, 0);
+        Diagnostics->primary_destroy_freed =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PrimaryDestroyFreed, 0, 0);
+        Diagnostics->primary_destroy_deferred =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PrimaryDestroyDeferred, 0, 0);
+        Diagnostics->primary_destroy_reaped =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PrimaryDestroyReaped, 0, 0);
+        Diagnostics->open_allocation_error_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->OpenAllocationErrorCount, 0, 0);
+        Diagnostics->open_allocation_last_error_status =
+            InterlockedCompareExchange(
+                &Adapter->OpenAllocationLastErrorStatus, 0, 0);
+        Diagnostics->open_allocation_last_error_args =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->OpenAllocationLastErrorArgs, 0, 0);
+        Diagnostics->close_allocation_calls =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->CloseAllocationCalls, 0, 0);
+        Diagnostics->close_allocation_primary_calls =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->CloseAllocationPrimaryCalls, 0, 0);
+        Diagnostics->close_allocation_error_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->CloseAllocationErrorCount, 0, 0);
+        Diagnostics->close_allocation_last_error_status =
+            InterlockedCompareExchange(
+                &Adapter->CloseAllocationLastErrorStatus, 0, 0);
+        Diagnostics->close_allocation_last_error_args =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->CloseAllocationLastErrorArgs, 0, 0);
+        Diagnostics->destroy_allocation_error_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DestroyAllocationErrorCount, 0, 0);
+        Diagnostics->destroy_allocation_last_error_status =
+            InterlockedCompareExchange(
+                &Adapter->DestroyAllocationLastErrorStatus, 0, 0);
+        Diagnostics->destroy_allocation_last_error_args =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DestroyAllocationLastErrorArgs, 0, 0);
+    }
     AgxwMemoryUnlock(Adapter);
 }
 

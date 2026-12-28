@@ -11,20 +11,13 @@
 #include <gpio.h>
 #define RESHUB_USE_HELPER_ROUTINES
 #include <reshub.h>
-#include "../AppleSmcGpio/AppleSmcGpioIoctl.h"
+#include "../../common/smc/AppleSmcClient.h"
 
 /* Byte-identical to GUID_DEVINTERFACE_APPLE_KBD_BACKLIGHT in
  * AppleKbdBacklightIoctl.h; kept local so no uuid.lib / INITGUID is required. */
 static const GUID kAppleMtpKblInterfaceGuid = {
     0x60950781U, 0x5aa4U, 0x40c0U,
     { 0xa3U, 0xfeU, 0xe0U, 0x2dU, 0xeeU, 0xe1U, 0x0dU, 0x6eU }
-};
-
-/* Byte-identical to GUID_DEVINTERFACE_APPLE_SMC in ../AppleSmc/AppleSmcIoctl.h
- * (published by AppleSmcGpio, the SMC owner). */
-static const GUID kAppleMtpSmcInterfaceGuid = {
-    0x7f3ea6f2U, 0x96a4U, 0x4c0fU,
-    { 0xb6U, 0xa8U, 0x2aU, 0x8aU, 0x55U, 0xe0U, 0xbeU, 0x26U }
 };
 
 /* Byte-identical to GUID_DEVINTERFACE_APPLE_MTP_HID in AppleMtpHidIoctl.h. */
@@ -742,52 +735,10 @@ AppleMtpSmcSetMtpReset(
     UCHAR Level
     )
 {
-    PWSTR links = NULL;
-    UNICODE_STRING name;
-    OBJECT_ATTRIBUTES attributes;
-    IO_STATUS_BLOCK iosb;
-    HANDLE handle = NULL;
-    APPLE_SMCGPIO_DIAG_IN in;
-    APPLE_SMCGPIO_DIAG_OUT out;
-    NTSTATUS status;
+    uint8_t key[4] = { Level != 0U ? 1U : 0U, 0u, 0u, 0u };
 
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return STATUS_INVALID_DEVICE_STATE;
-    status = IoGetDeviceInterfaces(&kAppleMtpSmcInterfaceGuid, NULL, 0,
-                                   &links);
-    if (!NT_SUCCESS(status))
-        return status;
-    if (links == NULL || links[0] == UNICODE_NULL) {
-        if (links != NULL)
-            ExFreePool(links);
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-    }
-    RtlInitUnicodeString(&name, links);
-    InitializeObjectAttributes(&attributes, &name,
-                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
-                               NULL, NULL);
-    RtlZeroMemory(&iosb, sizeof(iosb));
-    status = ZwCreateFile(&handle, FILE_READ_DATA | SYNCHRONIZE, &attributes,
-                          &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
-                          FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
-    ExFreePool(links);
-    if (!NT_SUCCESS(status))
-        return status;
-
-    RtlZeroMemory(&in, sizeof(in));
-    RtlZeroMemory(&out, sizeof(out));
-    in.Version = APPLE_SMCGPIO_DIAG_VERSION;
-    in.Function = APPLE_SMCGPIO_DIAG_SET_MTP_RESET;
-    in.Key[0] = Level != 0U ? 1U : 0U;
-    RtlZeroMemory(&iosb, sizeof(iosb));
-    status = ZwDeviceIoControlFile(handle, NULL, NULL, NULL, &iosb,
-                                   IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION,
-                                   &in, sizeof(in), &out, sizeof(out));
-    if (status == STATUS_PENDING)
-        status = STATUS_INVALID_DEVICE_STATE;
-    (VOID)ZwClose(handle);
-    return status;
+    return AppleSmcClientOneShot(APPLE_SMCGPIO_DIAG_SET_MTP_RESET,
+                                 key, 0u, NULL);
 }
 
 static BOOLEAN

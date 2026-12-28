@@ -267,6 +267,45 @@ must_not_match(
 if sdhost_c.count("&wordBuffer[index], 1u)") != 2:
     fail("AppleSdHost PIO does not access the fixed FIFO one dword at a time")
 print("AppleSdHost: PIO keeps every dword access on the fixed data port")
+
+# Glass#272: DART MMIO must be resolved from live ADT (or explicit legacy mode 3)
+# into Slot->DartPhysicalBase; never blindly map hardcoded J414s 0x595000000.
+must_match(
+    sdhost_c,
+    r"AppleAdtQuerySdxcDart",
+    "AppleSdHost does not resolve SDXC DART from live ADT (Glass#272)",
+)
+must_not_match(
+    sdhost_c,
+    r"physical\.QuadPart\s*=\s*\(LONGLONG\)\s*APPLE_SDHOST_DART_PHYSICAL_BASE",
+    "AppleSdHost still maps hardcoded J414s DART base directly (Glass#272)",
+)
+must_match(
+    sdhost_c,
+    r"Slot->DartPhysicalBase == 0ULL",
+    "AppleSdHost does not fail closed when no SDXC DART base is resolved (Glass#272)",
+)
+print("AppleSdHost: DART address resolves via live ADT and fails closed (Glass#272)")
+
+# Glass#273 + #189: DisableRuntimePower must be 0 (not 1, which crashes sdport.sys
+# with 0xD1 when a card is inserted), and AppleSdHostFilter must reject
+# GUID_D3COLD_SUPPORT_INTERFACE to keep sdport out of runtime D3 on S4->S0.
+must_not_match(
+    sdhost_inx,
+    r'"DisableRuntimePower",0x00010001,1',
+    "AppleSdHost.inx sets DisableRuntimePower=1, causing sdport.sys 0xD1 crash (Glass#273)",
+)
+must_match(
+    sdhost_inx,
+    r'"DisableRuntimePower",0x00010001,0',
+    "AppleSdHost.inx does not reset stale DisableRuntimePower=1 to 0 (Glass#273)",
+)
+must_match(
+    filter_c,
+    r"0xb38290e5u?.*IRP_MN_QUERY_INTERFACE.*AppleSdHostGuidD3ColdSupportInterface.*STATUS_NOT_SUPPORTED.*IoReleaseRemoveLock",
+    "AppleSdHostFilter does not reject GUID_D3COLD_SUPPORT_INTERFACE cleanly (Glass#273/#189)",
+)
+print("AppleSdHost: DisableRuntimePower=0 + D3Cold filter guard verified (Glass#273/#189)")
 PY
 
 # The access-width contract against the built ARM64 image, when one exists.

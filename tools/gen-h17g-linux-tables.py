@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Generate drivers/AppleDcp/tests/H17GLinuxTables.h from the Linux DCP driver.
+"""Generate common/dcp/tests/H17GLinuxTables.h from the Linux DCP driver.
 
 Reads drivers/gpu/drm/apple/iomfb_h17p.c at a pinned commit with `git show`
 (never checks out or edits the Linux tree) and extracts, independently of the

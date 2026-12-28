@@ -4,7 +4,7 @@
 read-only by AppleDisplay: arm 'D13L' or capture-on-crash), or a raw crashlog
 region read from the hypervisor.
 
-Record layout: drivers/AppleDisplay/AppleDisplayDirectSessionCore.h,
+Record layout: common/display/AppleDisplayDirectSessionCore.h,
 asi_direct_crashlog_record(). Version 1 (0.8.3.0, 0.8.4.0) has a 0x80-byte
 header; version 2 (failure model items 80-86) a 0x100-byte header that adds
 the layout, the re-read result and the display DARTs' error registers, and
