@@ -6255,9 +6255,11 @@ static VOID DispExtEvtIoDeviceControl(
                         (uint64_t)H * (uint64_t)Stride > (uint64_t)Ctx->Fb[Back].Size) {
                         Status = STATUS_DEVICE_NOT_READY;
                     } else {
+                        uint32_t BlankPx = (Ctx->LayerFmt == ASI_DCP_FMT_W30R)
+                            ? 0xC0000000u : 0xFF000000u;
                         for (y = 0; y < H; y++) {
                             uint32_t *Row = (uint32_t *)(Ctx->Fb[Back].CpuVa + (size_t)y * Stride);
-                            for (x = 0; x < W; x++) Row[x] = 0xFF000000u;
+                            for (x = 0; x < W; x++) Row[x] = BlankPx;
                         }
                         DispExtDrainWriteCombine();
                         Status = DispExtSwapBuffer(Ctx, Back);
@@ -6429,9 +6431,11 @@ static VOID DispExtEvtIoDeviceControl(
                     if (Ctx->Fb[Back].CpuVa != NULL &&
                         (uint64_t)Ctx->Status.ActiveHeight * (uint64_t)Ctx->Status.ActiveStride <= Ctx->Fb[Back].Size) {
                         uint32_t y, x;
+                        uint32_t BlankPx = (Ctx->LayerFmt == ASI_DCP_FMT_W30R)
+                            ? 0xC0000000u : 0xFF000000u;
                         for (y = 0; y < Ctx->Status.ActiveHeight; y++) {
                             uint32_t *Row = (uint32_t *)(Ctx->Fb[Back].CpuVa + (size_t)y * Ctx->Status.ActiveStride);
-                            for (x = 0; x < Ctx->Status.ActiveWidth; x++) Row[x] = 0xFF000000u;
+                            for (x = 0; x < Ctx->Status.ActiveWidth; x++) Row[x] = BlankPx;
                         }
                         DispExtDrainWriteCombine();
                         Status = DispExtSwapBuffer(Ctx, Back);
@@ -6512,6 +6516,13 @@ static VOID DispExtEvtIoDeviceControl(
         if (!DispExtStreaming(Ctx, FilePort)) {
             Status = STATUS_DEVICE_NOT_READY;
         } else {
+            uint32_t OldLayerFmt = Ctx->LayerFmt;
+            uint32_t OldLayerColorspace = Ctx->LayerColorspace;
+            uint32_t OldLayerEotf = Ctx->LayerEotf;
+            uint32_t OldUseSetSurface = Ctx->UseSetSurface;
+            uint32_t OldColorIdx = Ctx->ActiveColorIdx;
+            BOOLEAN ColorModeChanged = FALSE;
+
             if (Cfg->LayerFmt != 0u)        Ctx->LayerFmt = Cfg->LayerFmt;
             if (Cfg->LayerColorspace != 0xFFFFFFFFu) {
                 if (!Ctx->LayerFmt) Ctx->LayerFmt = ASI_DCP_FMT_BGRA;
@@ -6534,7 +6545,8 @@ static VOID DispExtEvtIoDeviceControl(
                 } else {
                     ULONG Polls;
                     Ctx->ActiveColorIdx = Cfg->ColorIdx;
-                    for (Polls = 0; Polls < 15u; Polls++) {
+                    ColorModeChanged = TRUE;
+                    for (Polls = 0; Polls < 25u; Polls++) {
                         DispExtPumpOnce(Ctx);
                         DispExtDrainAllRx(Ctx);
                         DispExtSleepMs(2u);
@@ -6543,6 +6555,32 @@ static VOID DispExtEvtIoDeviceControl(
             }
             if (NT_SUCCESS(Status)) {
                 Status = DispExtSwapBuffer(Ctx, Ctx->FrontFb);
+            }
+            if (!NT_SUCCESS(Status)) {
+                /* Roll back atomically so a failed color/format switch never
+                 * strands the scanout pipe with an invalid surface tuple. */
+                Ctx->LayerFmt = OldLayerFmt;
+                Ctx->LayerColorspace = OldLayerColorspace;
+                Ctx->LayerEotf = OldLayerEotf;
+                Ctx->UseSetSurface = OldUseSetSurface;
+                if (ColorModeChanged && OldColorIdx < Ctx->ColorModeCount) {
+                    uint8_t Req[128];
+                    size_t ReqLen = asi_dcp_ib_set_mode_pack(
+                        Ctx->RawTimingModes[Ctx->ActiveTimingIdx],
+                        Ctx->RawColorModes[OldColorIdx],
+                        Req);
+                    if (DispExtIbootCmd(Ctx, ASI_DCP_IB_OP_SET_MODE, Req, ReqLen, NULL, 0u, NULL, TRUE) ==
+                        ASI_DCP_IBOOT_RUNTIME_OK) {
+                        ULONG Polls;
+                        Ctx->ActiveColorIdx = OldColorIdx;
+                        for (Polls = 0; Polls < 15u; Polls++) {
+                            DispExtPumpOnce(Ctx);
+                            DispExtDrainAllRx(Ctx);
+                            DispExtSleepMs(2u);
+                        }
+                        (VOID)DispExtSwapBuffer(Ctx, Ctx->FrontFb);
+                    }
+                }
             }
         }
         KeReleaseMutex(&Ctx->Lock, FALSE);
