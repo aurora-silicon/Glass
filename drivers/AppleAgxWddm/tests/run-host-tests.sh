@@ -124,8 +124,8 @@ LEGACY_PARITY_NOT_RUN="legacy J414s backing-pool parity: not run, not part of th
 # What a complete run is. A run that does less is a failure, not a pass. The
 # legacy J414s backing-pool parity suite is one more plain suite, counted only
 # when --m1n1-git asks for it (below, after the arguments).
-EXPECTED_PLAIN=37
-EXPECTED_SANITIZE=36
+EXPECTED_PLAIN=38
+EXPECTED_SANITIZE=37
 EXPECTED_SAFETY=2
 
 script_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -780,6 +780,10 @@ build_and_run agxw-scanout \
     "$root/core/agxw_scanout.c" \
     "$root/tests/AgxwScanoutTests.c"
 
+build_and_run agxw-video-plane \
+    "$root/core/agxw_video_plane.c" \
+    "$root/tests/AgxwVideoPlaneTests.c"
+
 build_and_run agxw-startmode \
     "$root/core/agxw_startmode.c" \
     "$root/tests/AgxwStartModeTests.c"
@@ -1090,6 +1094,10 @@ if command -v clang >/dev/null 2>&1; then
     sanitize_and_run agxw-scanout \
         -I "$root/core" \
         "$root/core/agxw_scanout.c" "$root/tests/AgxwScanoutTests.c"
+
+    sanitize_and_run agxw-video-plane \
+        -I "$root/core" \
+        "$root/core/agxw_video_plane.c" "$root/tests/AgxwVideoPlaneTests.c"
 
     sanitize_and_run agxw-startmode \
         -I "$root/core" \
