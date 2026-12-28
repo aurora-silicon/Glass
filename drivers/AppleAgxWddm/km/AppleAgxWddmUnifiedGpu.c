@@ -135,7 +135,7 @@ struct agxw_g17_platform
     PUCHAR gfx_data_view;
     /* T8142 PMC voter interface (integration/agx-wddm-g17-pmc), job probe only. */
     PUCHAR pmc_windows[2];
-    APPLE_MEMORY_FLOOR_INTERFACE *memory_floor; /* holds the floor for us, once Attach said so */
+    APPLE_MEMORY_FLOOR_INTERFACE *memory_floor; /* AppleCpuFreqPep: gets our reports and has the power cap */
     BOOLEAN memory_floor_asked; /* only the first look needs PASSIVE_LEVEL, and only it is made there */
     ULONG pmc_floor;    /* 0 capture only (default), 1 CLPC-style DCS/fabric floor for the jobs */
     ULONG trace_flags;  /* firmware trace classes for an armed job (default recovery 0x200) */
@@ -2722,7 +2722,8 @@ static BOOLEAN AgxwG17SessionLowerRoot(struct agxw_g17_platform *P)
 }
 
 /* TRUE: AppleCpuFreqPep holds the DCS/fabric floor and follows our reports, so nothing here may touch
- * the voters. FALSE: nobody does, and the floor is ours as before. */
+ * the voters. FALSE: nobody does, and the floor is ours as before. The reports and the power cap work
+ * either way. */
 static BOOLEAN AgxwG17SessionAttachFloor(struct agxw_g17_platform *P)
 {
     APPLE_MEMORY_FLOOR_INTERFACE *floor = P->memory_floor;
@@ -2743,7 +2744,7 @@ static BOOLEAN AgxwG17SessionAttachFloor(struct agxw_g17_platform *P)
         ExNotifyCallback(callback, APPLE_MEMORY_FLOOR_HELLO, &floor);
         ObDereferenceObject(callback);
         if (floor == NULL || floor->Version != APPLE_MEMORY_FLOOR_VERSION ||
-            floor->Size < sizeof(*floor))
+            floor->Size < FIELD_OFFSET(APPLE_MEMORY_FLOOR_INTERFACE, GpuPowerCapMw))
             return FALSE;
         P->memory_floor = floor;
     }
@@ -3532,6 +3533,18 @@ VOID AgxwG17SessionReportWork(PAGXW_ADAPTER Adapter, BOOLEAN Working)
 
     if (p != NULL && p->memory_floor != NULL)
         p->memory_floor->Report(AppleMemoryFloorGpu, Working != FALSE);
+}
+
+/* DeviceLock held, before work and while the GPU runs. Asking is a promise to follow, so only where the
+ * firmware has a power target. */
+VOID AgxwG17SessionFollowPowerCap(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+    const APPLE_MEMORY_FLOOR_INTERFACE *pep = p != NULL ? p->memory_floor : NULL;
+
+    if (pep != NULL && pep->Size >= RTL_SIZEOF_THROUGH_FIELD(APPLE_MEMORY_FLOOR_INTERFACE, GpuPowerCapMw) &&
+        agxw_g17_boot_takes_power_target(&p->boot))
+        (VOID)agxw_g17_boot_set_power_target(&p->boot, pep->GpuPowerCapMw());
 }
 
 const uint8_t *AgxwG17SessionGfxData(PAGXW_ADAPTER Adapter)

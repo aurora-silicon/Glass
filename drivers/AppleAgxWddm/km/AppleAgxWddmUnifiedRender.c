@@ -9200,6 +9200,7 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
             }
         }
     }
+    AgxwG17SessionFollowPowerCap(St->Adapter);
     prepStart = KeQueryPerformanceCounter(&prepFreq);
     if (St->Boot != NULL && St->Boot->config.is_g14_v27_2 != 0u)
     {
@@ -12607,6 +12608,7 @@ static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St, BOOLEAN DeferCrossVmDrain
         ULONG pCap = (ULONG)InterlockedCompareExchange(&St->ThermalPstateCap, 0, 0);
         ULONG pwrCap = (ULONG)InterlockedCompareExchange(&St->ThermalPowerCapMw, 0, 0);
         (VOID)agxw_g17_boot_set_pstate_cap(St->Boot, pCap, pwrCap);
+        AgxwG17SessionFollowPowerCap(St->Adapter);
         if (pCap != 0u || pwrCap != 0u ||
             InterlockedCompareExchange(&St->ThermalLevel, 0, 0) >= 1)
         {

@@ -3253,3 +3253,82 @@ int agxw_agx3_boot_stop_for_reset(struct agxw_g17_boot *b)
         return 0;
     return stop_confirm(b, 1);
 }
+
+/* The host's words of the firmware's power controller, in the PRIVATE object, by layout_class. No
+ * entry for the M5 Pro/Max graph: nobody has tried them there. */
+struct power_target_layout
+{
+    uint32_t enable, target_mw, reason;
+};
+static const struct power_target_layout power_target_layouts[3] = {
+    {0xe8a8u, 0xe8acu, 0xe8c4u}, /* 25G76 */
+    {0xeba8u, 0xebacu, 0xebc4u}, /* common26 */
+    {0u, 0u, 0u},
+};
+#define POWER_TARGET_REASON_LOW_POWER 0x31200003u
+#define POWER_TARGET_REASON_RESTORE 0x3000001du
+
+static const struct power_target_layout *power_target_layout(const struct agxw_g17_boot *b)
+{
+    const struct power_target_layout *l;
+
+    if (b == NULL || !b->running || b->faulted || b->powered_off || b->soc_held ||
+        agxw_boot_ops(b) != &g_agx3_boot_ops || b->graph.buffers[AGXW_G17_PRIVATE_CLUSTER].cpu == NULL)
+        return NULL;
+    l = &power_target_layouts[layout_class(b)];
+    return l->enable != 0u ? l : NULL;
+}
+
+int agxw_g17_boot_takes_power_target(const struct agxw_g17_boot *b)
+{
+    const struct power_target_layout *l = power_target_layout(b);
+
+    return l != NULL &&
+           (b->power_target_engaged ||
+            ld32((const uint8_t *)b->graph.buffers[AGXW_G17_PRIVATE_CLUSTER].cpu, l->target_mw) != 0u);
+}
+
+/* One word for the running firmware: out of the caches before the next one follows. */
+static void power_target_store(struct agxw_g17_boot *b, uint32_t off, uint32_t value)
+{
+    uint8_t *p = private_cpu(b);
+
+    st32(p, off, value);
+    clean_poc_if(b, p + off, 4u);
+    barrier(b);
+}
+
+int agxw_g17_boot_set_power_target(struct agxw_g17_boot *b, uint32_t cap_mw)
+{
+    const struct power_target_layout *l = power_target_layout(b);
+    uint32_t live, wanted;
+    int ours;
+
+    if (l == NULL)
+        return AGXW_G17_BOOT_ERR_STATE;
+    live = ld32(private_cpu(b), l->target_mw);
+    if (!b->power_target_engaged)
+    {
+        if (cap_mw == 0u || live == 0u || cap_mw >= live)
+            return AGXW_G17_BOOT_OK;
+        b->power_target_engaged = 1u;
+        b->power_target_own_mw = live;
+        b->power_target_last_mw = live;
+    }
+    else if (live != b->power_target_last_mw)
+    {
+        /* The firmware's memory was set up again, after a sleep or a recovery. */
+        b->power_target_last_mw = 0u;
+    }
+    ours = cap_mw != 0u && cap_mw < b->power_target_own_mw;
+    wanted = ours ? cap_mw : b->power_target_own_mw;
+    if (!ours)
+        b->power_target_engaged = 0u;
+    if (wanted == b->power_target_last_mw)
+        return AGXW_G17_BOOT_OK;
+    power_target_store(b, l->reason, ours ? POWER_TARGET_REASON_LOW_POWER : POWER_TARGET_REASON_RESTORE);
+    power_target_store(b, l->target_mw, wanted);
+    power_target_store(b, l->enable, 1u);
+    b->power_target_last_mw = wanted;
+    return AGXW_G17_BOOT_OK;
+}
