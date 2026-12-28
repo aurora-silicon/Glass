@@ -781,6 +781,10 @@ build_and_run agxw-scanout \
     "$root/core/agxw_scanout.c" \
     "$root/tests/AgxwScanoutTests.c"
 
+build_and_run agxw-video-plane \
+    "$root/core/agxw_video_plane.c" \
+    "$root/tests/AgxwVideoPlaneTests.c"
+
 build_and_run agxw-startmode \
     "$root/core/agxw_startmode.c" \
     "$root/tests/AgxwStartModeTests.c"
@@ -1109,6 +1113,10 @@ if command -v clang >/dev/null 2>&1; then
     sanitize_and_run agxw-scanout \
         -I "$root/core" \
         "$root/core/agxw_scanout.c" "$root/tests/AgxwScanoutTests.c"
+
+    sanitize_and_run agxw-video-plane \
+        -I "$root/core" \
+        "$root/core/agxw_video_plane.c" "$root/tests/AgxwVideoPlaneTests.c"
 
     sanitize_and_run agxw-startmode \
         -I "$root/core" \
