@@ -157,7 +157,7 @@ static const NDIS_OID gSupportedOids[] = {
  * AppleUsb4.sys Direct-Call Binding
  * ------------------------------------------------------------------------- */
 
-static BOOLEAN BindUsb4Interface(PUSB4NET_ADAPTER Adp)
+static BOOLEAN BindUsb4Interface(PUSB4NET_ADAPTER Adp, BOOLEAN BeforeNdisRegister)
 {
     if (Adp->Bound) {
         return TRUE;
@@ -177,11 +177,16 @@ static BOOLEAN BindUsb4Interface(PUSB4NET_ADAPTER Adp)
         return FALSE;
     }
 
+    /* Before NDIS caches our MAC in MiniportInitializeEx, adopt AppleUsb4's
+     * SoC-derived hardware MAC; after NDIS has already registered our MAC,
+     * push CurrentMac to AppleUsb4 so TBIP_LOGIN_RESPONSE matches NDIS. */
     APPLE_USB4_NET_INTERFACE iface;
     RtlZeroMemory(&iface, sizeof(iface));
+    PVOID inBuf = BeforeNdisRegister ? NULL : (PVOID)Adp->CurrentMac;
+    ULONG inLen = BeforeNdisRegister ? 0u : 6u;
     st = ZwDeviceIoControlFile(h, NULL, NULL, NULL, &iosb,
                                IOCTL_APPLE_USB4_NET_GET_IFACE,
-                               NULL, 0, &iface, sizeof(iface));
+                               inBuf, inLen, &iface, sizeof(iface));
     if (!NT_SUCCESS(st) ||
         iface.Version != APPLE_USB4_NET_IFACE_VERSION ||
         iface.Size != sizeof(iface) ||
@@ -194,13 +199,15 @@ static BOOLEAN BindUsb4Interface(PUSB4NET_ADAPTER Adp)
     Adp->Iface = iface;
     Adp->Bound = TRUE;
 
-    uint8_t mac[6] = { 0 };
-    BOOLEAN conn = FALSE;
-    uint32_t gbps = 0;
-    if (Adp->Iface.QueryLink(Adp->Iface.Context, &conn, &gbps, mac) &&
-        (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) != 0) {
-        RtlCopyMemory(Adp->PermanentMac, mac, 6u);
-        RtlCopyMemory(Adp->CurrentMac, mac, 6u);
+    if (BeforeNdisRegister) {
+        uint8_t mac[6] = { 0 };
+        BOOLEAN conn = FALSE;
+        uint32_t gbps = 0;
+        if (Adp->Iface.QueryLink(Adp->Iface.Context, &conn, &gbps, mac) &&
+            (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) != 0) {
+            RtlCopyMemory(Adp->PermanentMac, mac, 6u);
+            RtlCopyMemory(Adp->CurrentMac, mac, 6u);
+        }
     }
 
     USB4NET_LOG(DPFLTR_INFO_LEVEL, "bound to \\Device\\AppleUsb4 (mac=%02x:%02x:%02x:%02x:%02x:%02x)\n",
@@ -627,7 +634,7 @@ static VOID Usb4NetWorkerThread(PVOID Context)
         BOOLEAN dispOff = InterlockedCompareExchange(&adp->DisplayOff, 0, 0) != 0;
 
         if (!adp->Bound) {
-            if (!BindUsb4Interface(adp)) {
+            if (!BindUsb4Interface(adp, FALSE)) {
                 NTSTATUS ws = KeWaitForMultipleObjects(
                     2, waitObjects, WaitAny, Executive, KernelMode, FALSE,
                     dispOff ? NULL : &slowDelay, NULL);
@@ -730,7 +737,7 @@ static NDIS_STATUS MiniportInitializeEx(
     KeInitializeEvent(&adp->WakeEvent, SynchronizationEvent, FALSE);
 
     /* Opportunistic bind before reporting MAC to NDIS */
-    (void)BindUsb4Interface(adp);
+    (void)BindUsb4Interface(adp, TRUE);
 
     if (!NT_SUCCESS(AllocRxPool(adp))) {
         UnbindUsb4Interface(adp);

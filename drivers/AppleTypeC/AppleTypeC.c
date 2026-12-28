@@ -3148,16 +3148,25 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
         /*
          * Synchronize Aura's USB2 DWC3 proxy and eUSB2 PHY with Port 0 attach,
          * unplug, charge-only, UFP data-role swap, and USB4/TBT transitions.
+         *
+         * On a USB4/Thunderbolt peer-to-peer link (e.g. a host Mac tethered to
+         * Port 0 for concurrent USB serial and ThunderboltIP networking), USB2
+         * D+/D- and the high-speed CIO lanes are independent physical paths:
+         * Ace3 reports SNK/UFP + USB2=1 + USB4=1 simultaneously, and
+         * AtcPhyConfigureMode() leaves USB2PHY/DWC3/PIPEHANDLER untouched for
+         * ProxyUsb4Only ports. Keep Aura's USB2 CDC serial proxy active
+         * whenever !isDfp && usb2Conn, and only pause it for USB4/TBT links
+         * where this port is DFP (docks/eGPUs) or has no USB2 UFP path.
          */
         uint8_t proxyState = 0u; /* 0=UNPLUGGED, 1=USB2_UFP, 2=USB4, 3=PLUGGED_OTHER */
         if (plugPresent) {
             BOOLEAN usb4OrTbt = ((dataStatus & (ACE3_DS_USB4_CONN | ACE3_DS_TBT_CONN)) != 0u);
             BOOLEAN isDfp     = ((status & ACE3_STATUS_DATA_ROLE_DFP) != 0u);
             BOOLEAN usb2Conn  = ((dataStatus & ACE3_DS_USB2_CONN) != 0u);
-            if (usb4OrTbt) {
-                proxyState = 2u;
-            } else if (!isDfp && usb2Conn) {
+            if (!isDfp && usb2Conn) {
                 proxyState = 1u;
+            } else if (usb4OrTbt) {
+                proxyState = 2u;
             } else {
                 proxyState = 3u;
             }
