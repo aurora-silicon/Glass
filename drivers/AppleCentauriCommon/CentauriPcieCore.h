@@ -29,6 +29,13 @@ struct cen_pcie_io {
 #define CEN_ADV_PIPE_LANES   (1u << 7)
 #define CEN_ADV_RUN_CLEAR    (1u << 8)
 #define CEN_ADV_PIPE_RELEASE (1u << 9)
+/* The link's power saving did not read back as off before the reset. */
+#define CEN_ADV_LINK_POWER   (1u << 11)
+/* cen_pcie.link_power: what the link may do while it is idle. */
+#define CEN_LINK_L1          1u
+#define CEN_LINK_L1_1        2u
+#define CEN_LINK_L1_2        4u
+#define CEN_LINK_CLOCK       8u /* the endpoint may stop the reference clock */
 struct cen_pcie {
     struct cen_pcie_io io;
     uint32_t bridge[6], bars[3][2], pad;
@@ -54,12 +61,23 @@ struct cen_pcie {
     /* Nonzero on T8152 (J804): selects T8152 port+0x130 tunable (0x208) and
      * T8152 Apple root port ID range. Zero preserves J813 (T8142) verbatim. */
     unsigned t8152;
+    /* Link power saving (BUS.md L1-L7). link_power: CEN_LINK_ bits in force, 0
+     * off. link_caps: link capabilities, then L1 substate capabilities, each
+     * endpoint then root. link_ltr: functions that report their latency
+     * tolerance (bit 3 the root port). link_exp and link_l1ss (endpoint, root)
+     * locate the registers. */
+    uint32_t link_power,link_ltr,link_caps[4];
+    uint16_t link_exp[4],link_l1ss[2];
 };
 /* Function 3 means the root bridge. Caller exclusively owns the controller. */
 int cen_pcie_init(struct cen_pcie *, const struct cen_pcie_io *);
 int cen_pcie_cycle(struct cen_pcie *);
 int cen_pcie_prepare(struct cen_pcie *, unsigned function, uint64_t msi_address);
 int cen_pcie_quiet(struct cen_pcie *, int function);
+/* Power saving on an idle link, on or off: 0 done, 1 this link does not offer
+ * it (left off), <0 failed (switched off again). Off at every start and before
+ * every reset; the owner switches it on once the firmware runs. */
+int cen_pcie_link_power(struct cen_pcie *, int on);
 /* 0 when the endpoint is in the cold handoff state (see CentauriPcieCore.c). */
 int cen_pcie_cold(struct cen_pcie *);
 #endif

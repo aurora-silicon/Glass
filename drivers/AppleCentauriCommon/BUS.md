@@ -94,6 +94,43 @@ back exactly as it was written to the image.
   requests the restart on D0; release then retries the drain and keeps the
   pages pinned if it fails again (the existing rule above).
 
+## Link power saving (failure model written before the change)
+
+An idle PCIe link can rest in L1 and its substates L1.1 and L1.2, where the
+reference clock stops as well. Without it both ends stay awake all the time.
+The bus driver owns the root port, so nothing else in Windows can turn it on:
+`pci.sys` and the power plan's link setting never see this link.
+
+- L1. The endpoint enters L1 before its firmware can handle it, or a radio is
+  in the middle of its start. Power saving goes on only after Control has
+  booted, all functions are prepared and no radio holds a lease yet; every
+  start begins with it off.
+- L2. One end uses a state the other does not have, or timings too short for
+  it. Only what both capability registers offer is used. The common mode
+  restore time and the power-on time are the larger of both sides, and the
+  L1.2 threshold covers the whole way there and back, as Linux computes it. A
+  power-on time in the reserved scale, or no latency reporting from function 0
+  to the root port, rules L1.2 out.
+- L3. Wrong order. Substates are changed only with L1 off; L1 goes on at the
+  root port first and off at the endpoint first.
+- L4. The port cycle or the clamp starts while the link sleeps, or the root
+  port keeps substates on after PERST has cleared them at the endpoint: the
+  link would wait for a clock request that never comes. The clamp switches
+  power saving off at both ends before it touches anything else. If that does
+  not read back, the clamp goes on (PERST is what certifies the drain) and
+  records it in `cen_pcie.advisory`.
+- L5. A register does not take the value. Everything is switched off again and
+  the radios run as without power saving. It never fails a start.
+- L6. A radio's function reset clears its share. The link idles only while
+  every function allows it, so the drain of one radio sets that function's
+  share again.
+- L7. The firmware does not tolerate it. It is off unless the administrator
+  sets `AppleCentauriBusLinkPower` to 1 on the device key; 0 and a restart of
+  the device bring the old behaviour back. `AppleCentauriBusLinkPowerV1` keeps
+  what was found and set.
+
+Linux reference: `drivers/pci/pcie/aspm.c` with the `powersupersave` policy.
+
 ## Implementation and evidence
 
 `AppleCentauriBus.sys` supplies the concrete KMDF bus and host operations.
@@ -134,7 +171,8 @@ magic `CBS1`: phase, status, PCIe step, last wait value, advisory mask, GPIO
 pad, lanes, core phase, core error, flags, handoff pad) to the device key.
 
 `tests/e2e/centauri-pcie.py` retains an ASan/UBSan executable, source snapshot
-and JSONL writes for its scenarios. The model routes endpoint configuration
+and JSONL writes for its scenarios. The `power` cases check the rules of L1-L7 at every write of a link power
+register, on a root port and an endpoint with different timings. The model routes endpoint configuration
 through the root secondary bus, as on J813 hardware. A failure after PERST
 release verifies that a subsequent global drain reasserts reset without
 reading a down endpoint. The shipped `dfeede0` core must fail the observed
