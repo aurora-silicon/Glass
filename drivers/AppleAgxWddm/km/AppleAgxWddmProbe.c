@@ -490,6 +490,11 @@ VOID AgxwLoadTunables(PAGXW_ADAPTER Adapter)
     (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
                                  L"AgxwMpoAllowFlip", &value);
     (VOID)InterlockedExchange(&Adapter->TunableMpoAllowFlip, (LONG)value);
+    /* A second plane for videos (FAILURE-MODES-video-plane.md). */
+    value = 0;
+    (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                                 L"AgxwVideoPlane", &value);
+    Adapter->VideoPlane.Enabled = value == 1u;
     /* v91 alias-map failure locus: -1 = "never", because page 0 is a legal
      * failing index and adapter memory zero-initializes. */
     (VOID)InterlockedExchange(&Adapter->CddAliasMapFailPage, -1);

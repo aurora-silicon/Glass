@@ -86,6 +86,7 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "agxw_clock.h"
 #include "agxw_unified_snapshot_copy.h"
 #include "agxw_scanout.h"
+#include "agxw_video_plane.h"
 #include "agxw_cdd_copy.h"
 #include "agxw_context.h"
 #include "agxw_context0.h"
@@ -825,6 +826,24 @@ enum agxw_display_mpo_kind {
     AGXW_DISPLAY_MPO3 = 2,
 };
 
+struct _AGXW_DISPLAY_SCANOUT_SURFACE;
+
+/* What a flip does to the video under the desktop (core/agxw_video_plane.h).
+ * All zero: nothing. The allocation reference of View belongs to the flip
+ * slot's copy and to no other (FAILURE-MODES-video-plane.md P15, P16). */
+typedef struct _AGXW_DISPLAY_VIDEO_FLIP {
+    ULONG64 PresentId;
+    AGXW_DISPLAY_ALLOCATION_VIEW View; /* Allocation set only with SHOW */
+    struct asi_disp_rect Src;
+    struct asi_disp_rect Dst;
+    ULONG Op;                          /* enum agxw_video_op */
+    USHORT ScanFormat;
+    UCHAR Colorspace;
+    UCHAR Transfer;
+    /* In a pending entry: the video this swap shows. */
+    struct _AGXW_DISPLAY_SCANOUT_SURFACE *Surface;
+} AGXW_DISPLAY_VIDEO_FLIP, *PAGXW_DISPLAY_VIDEO_FLIP;
+
 /* Kept outside AGXW_DISPLAY_FLIP_SLOT so adding the WDDM MPO retirement
  * contract does not move the long-standing crash-snapshot fields that follow
  * the embedded flip-slot array.  Ready is the publication barrier for the
@@ -835,10 +854,15 @@ typedef struct _AGXW_DISPLAY_MPO_STATE {
     BOOLEAN Enabled;
     UCHAR ColorSpaceTag; /* 0=sRGB/P3, 1=PQ/BT2020, 2=Linear/BT709, 3=sRGB/BT2020 */
     UCHAR FlipImmediate;
-    UCHAR Reserved;
+    UCHAR DesktopKept; /* AGXW_DISPLAY_MPO3: only the video changes */
     ULONG64 PresentId;
-    DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES BaseAttributes;
+    union {
+        DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES BaseAttributes; /* AGXW_DISPLAY_MPO_BASE */
+        AGXW_DISPLAY_VIDEO_FLIP Video;                     /* AGXW_DISPLAY_MPO3 */
+    };
 } AGXW_DISPLAY_MPO_STATE, *PAGXW_DISPLAY_MPO_STATE;
+/* The adapter's crash-snapshot offsets behind arrays of these stay. */
+_Static_assert(sizeof(AGXW_DISPLAY_MPO_STATE) == 104u, "MPO state size drift");
 
 typedef struct _AGXW_DISPLAY_COMPLETION_SLOT {
     volatile LONG Busy;
@@ -872,6 +896,32 @@ typedef struct _AGXW_DISPLAY_SCANOUT_SURFACE {
     SIZE_T PhysicalReferenceCount;
     ULONG64 LastUseGeneration;
 } AGXW_DISPLAY_SCANOUT_SURFACE, *PAGXW_DISPLAY_SCANOUT_SURFACE;
+
+/* The video on its own display layer. */
+typedef struct _AGXW_VIDEO_PLANE {
+    BOOLEAN Enabled;                       /* driver key AgxwVideoPlane, at start */
+    /* What the last swap showed; only the flip worker writes it. */
+    PAGXW_DISPLAY_SCANOUT_SURFACE Surface; /* NULL: no video */
+    struct asi_disp_rect Src;
+    struct asi_disp_rect Dst;
+    volatile LONG64 PendingPresentId;      /* like DisplayMpo3PendingPresentId */
+    /* AgxwVideoPlaneV1; the counters are interlocked. */
+    struct agxw_video_record_v1 Record;
+    volatile LONG RecordDirty;
+    volatile LONG RecordQueued;
+    volatile LONG RecordStopping;
+    LONG64 RecordWrittenAt;                /* interrupt time, 100 ns */
+    WORK_QUEUE_ITEM RecordWork;
+    /* How a cached video is mapped; one buffer can come in both ranges. */
+    USHORT ScanFormat[AGXW_DISPLAY_SCANOUT_SURFACE_COUNT];
+} AGXW_VIDEO_PLANE, *PAGXW_VIDEO_PLANE;
+
+#define AGXW_VIDEO_COUNT(adapter, field)                                      \
+    do {                                                                      \
+        (VOID)InterlockedIncrement(                                           \
+            (volatile LONG *)&(adapter)->VideoPlane.Record.field);            \
+        (VOID)InterlockedExchange(&(adapter)->VideoPlane.RecordDirty, 1);     \
+    } while (0)
 
 typedef struct _AGXW_DISPLAY_SURFACE_COLOR_CACHE {
     APPLE_DISPLAY_SCANOUT_HANDLE Handle;
@@ -1153,6 +1203,7 @@ _Static_assert(sizeof(AGXW_FLIP_DROP_ENTRY) == 32u,
 #define AGXW_FLIP_REJECT_PAGING_PLAN     8u  /* GetAllocationPagingPlan failed */
 #define AGXW_FLIP_REJECT_NOT_SHAREABLE   9u  /* plan.shareable == 0 */
 #define AGXW_FLIP_REJECT_NOT_LIFTED      10u /* J813 unified owner without AgxwFirstDrawLift */
+#define AGXW_FLIP_REJECT_PLANES          11u /* plane list present: not a list this driver offered */
 
 /* Submit-latency stamp ring. Power of two so the index is a mask, and large
  * enough that a fence cannot wrap within one submit's flight time at any rate
@@ -4584,6 +4635,7 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG DestroyAllocationErrorCount;
     volatile LONG DestroyAllocationLastErrorStatus;
     volatile LONG DestroyAllocationLastErrorArgs;
+    AGXW_VIDEO_PLANE VideoPlane;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* AgxwLoadTunables runs with a provisional G14 identity. Resolve auto
@@ -6725,6 +6777,17 @@ ULONG AgxwDisplayAllocationStride(
 BOOLEAN AgxwDisplayAllocationIsPrimary(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE AllocationHandle);
+/* A video picture in display memory (core/agxw_video_plane.h). */
+BOOLEAN AgxwDisplayAllocationIsVideo(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE AllocationHandle);
+/* The switch is on, there is memory for it, and the display takes a video. */
+BOOLEAN AgxwVideoPlaneOffered(_In_ PAGXW_ADAPTER Adapter);
+/* Pages of display memory for videos, 0 without. Record: NULL, or where the
+ * share_ fields go. */
+ULONG AgxwG17PrimaryPoolVideoShare(
+    _In_ PAGXW_ADAPTER Adapter,
+    _Inout_opt_ struct agxw_video_record_v1 *Record);
 BOOLEAN AgxwDisplayAllocationGpuWritePendingLocked(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE AllocationHandle);
