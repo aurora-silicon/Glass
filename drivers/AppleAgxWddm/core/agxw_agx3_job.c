@@ -6494,7 +6494,7 @@ _Static_assert(USER_OBJECTS >=
                "complete job-owned mapping census");
 _Static_assert(AGXW_KERNEL_UAT_MAX_MAPPINGS >= USER_OBJECTS + 16u,
                "device VM mapper must hold all job objects plus headroom");
-_Static_assert(AGXW_G17_JOB_JOURNAL == (1u << 8) && AGXW_G17_JOB_RETIRED_TARGETS >= 2u * 8u,
+_Static_assert(AGXW_G17_JOB_JOURNAL == (1u << 11) && AGXW_G17_JOB_RETIRED_TARGETS >= 2u * 11u,
                "bounded doubling from one page through the mapping limit");
 /* Every driver object the job placed in its VM (user_object), in build order. */
 static uint32_t user_objects(struct agxw_g17_job *j, struct agxw_g17_job_object *out[USER_OBJECTS])

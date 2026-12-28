@@ -2669,6 +2669,43 @@ static void test_m5_graph_pipelining_gate(void)
     free(b);
 }
 
+static void test_m5_multicluster_4k_dual_target_slices(void)
+{
+    static const struct {
+        uint32_t w;
+        uint32_t h;
+        uint8_t uw;
+        uint8_t uh;
+        uint32_t clusters;
+    } cases[] = {
+        { 3024u, 1964u, 32u, 32u, 2u },
+        { 3840u, 2160u, 32u, 32u, 2u },
+        { 3840u, 2160u, 32u, 16u, 2u },
+        { 3840u, 2160u, 16u, 16u, 2u },
+        { 6864u, 2160u, 32u, 32u, 2u },
+        { 6864u, 2160u, 32u, 16u, 2u },
+        { 7680u, 4320u, 32u, 32u, 2u },
+    };
+    const uint64_t cap = (uint64_t)TEST_PAGE * (uint64_t)AGXW_G17_JOB_JOURNAL;
+    const uint64_t pb_bytes = (uint64_t)AGXW_G17_JOB_PB_BLOCKS_MAX * UINT64_C(0x80000);
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        struct agxw_g17_target_layout l;
+        struct agxw_g17_m5_target_slices s;
+        uint64_t aligned;
+        check(agxw_g17_render_target_layout(cases[i].w, cases[i].h, 1u,
+                                            cases[i].uw, cases[i].uh, cases[i].clusters, &l) == 0,
+              "multi-cluster M5 target layout succeeds");
+        check(agxw_g17_m5_target_slices_new(l.tilemap_bytes, l.tpc_bytes, 1u,
+                                            cases[i].clusters, 64u, pb_bytes, &s) == 0,
+              "multi-cluster M5 target slices succeed");
+        aligned = (s.bytes + TEST_PAGE - 1u) & ~(uint64_t)(TEST_PAGE - 1u);
+        check(l.target_bytes <= cap && l.tpc_bytes <= cap && aligned <= cap,
+              "multi-cluster 4K/FP16/dual-display slices fit AGXW_G17_JOB_JOURNAL");
+    }
+}
+
 int main(void)
 {
     test_memory_plan();
@@ -2692,6 +2729,7 @@ int main(void)
     test_layered_render_and_zls();
     test_m5_graph_fragment_parity();
     test_m5_graph_pipelining_gate();
+    test_m5_multicluster_4k_dual_target_slices();
     if (g_failures != 0)
     {
         fprintf(stderr, "agxw-g17-pipeline: FAILED (%d/%d checks failed)\n", g_failures, g_checks);

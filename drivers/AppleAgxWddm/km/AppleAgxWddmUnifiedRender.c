@@ -69,7 +69,7 @@
 #define AGXW_G17R_SLOTS (AGXW_VM_CONTEXT_COUNT + AGXW_G17R_RETAINED)
 /* Driver objects per job (agxw_agx3_job.h user objects) and the largest one. */
 #define AGXW_G17R_OBJECTS AGXW_G17_JOB_MAX_USER_OBJECTS
-#define AGXW_G17R_OBJECT_PAGES 256u
+#define AGXW_G17R_OBJECT_PAGES AGXW_G17_JOB_JOURNAL
 /* DestroyDevice waits this long, servicing, for a VM's work to go idle (fix 3). */
 /* AgxwG17rVmDestroy's wait runs with DeviceLock held, so it is only the
  * short tail of DestroyDevice's unlocked pre-drain (AGXW_DESTROY_PREDRAIN_MS,

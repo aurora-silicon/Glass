@@ -43,10 +43,11 @@ extern "C" {
 
 #define AGXW_G17_JOB_CONTEXT 5u
 #define AGXW_G17_JOB_MAX_RUNS 64u
-#define AGXW_G17_JOB_JOURNAL 256u
+#define AGXW_G17_JOB_JOURNAL 2048u
 #define AGXW_G17_JOB_COMPUTE_USC_BLOCKS 16u
-/* Each cached target/TPC can grow geometrically up to 4 MiB; prior backing
- * remains owned and participates in scrub/rebind. */
+/* Each cached target/TPC can grow geometrically up to 32 MiB (2048 x 16 KiB
+ * pages) so multi-cluster M5 Pro/Max 64-segment tilemap slices fit 4K FP16 and
+ * dual-display render targets; prior backing remains owned for scrub/rebind. */
 #define AGXW_G17_JOB_RETIRED_TARGETS 40u
 /* 64-slot LRU target-geometry cache (slot 0 = target/tpc/deflake; slots 1..63
  * lazily allocated on geometry-switch misses to eliminate WC memset +
