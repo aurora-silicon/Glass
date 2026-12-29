@@ -42,6 +42,9 @@ static void MemoryFloor(HANDLE h)
 static void PowerBudget(HANDLE h, ULONG domains)
 {
     static const char *const kKeys[] = { "not known yet", "there", "missing" };
+    static const char *const kModes[] = {
+        "battery saver", "best power efficiency or energy saver", "balanced", "better performance", "best performance",
+    };
     APPLE_CPUFREQ_POWER_BUDGET_STATUS b = {};
     DWORD br = 0;
 
@@ -53,6 +56,12 @@ static void PowerBudget(HANDLE h, ULONG domains)
            "down=%lu up=%lu\n",
            b.LowPower ? "on" : "off", b.TargetMw, b.PackageKey[0] ? (const char *)b.PackageKey : "none", (long)b.SmcMw,
            (long)b.EnergyMw, (long)b.PowerMw, b.Counters, b.Looks, b.Updates, b.StepsDown, b.StepsUp);
+    printf("    switches on:%s%s%s%s%s; power mode: %s\n", b.Switches ? "" : " none",
+           b.Switches & APPLE_LOW_POWER_SWITCH_BATTERY_SAVER ? " battery-saver" : "",
+           b.Switches & APPLE_LOW_POWER_SWITCH_ENERGY_SAVER ? " energy-saver" : "",
+           b.Switches & APPLE_LOW_POWER_SWITCH_PLAN ? " power-plan" : "",
+           b.Switches & APPLE_LOW_POWER_SWITCH_MODE ? " power-mode" : "",
+           b.PowerMode < 5 ? kModes[b.PowerMode] : "not reported");
     printf("    limits:");
     for (ULONG i = 0; i < domains && i < 8; i++)
         printf(" domain%lu=P%lu(%lu MHz, busy %lu%%)", i, b.CapState[i], b.CapMhz[i], b.BusyPct[i]);

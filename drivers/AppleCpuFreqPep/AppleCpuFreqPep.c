@@ -17,6 +17,7 @@
 #include "AppleAdtWin.h"
 #include "AppleCpuFreqCore.h"
 #include "AppleCpuFreqPepIoctl.h"
+#include "AppleLowPowerSwitch.h"
 #include "AppleMemoryFloor.h"
 #include "ApplePowerBudget.h"
 #include "AppleSocSleepGateCore.h"
@@ -207,17 +208,15 @@ static HANDLE gEntryTrace = NULL;
 static HANDLE gLpmKey = NULL;   /* service key, kept open for the LowPower* values (gEntryTrace closes at DriverEntry's end) */
 
 /*
- * Low Power Mode = Windows Energy Saver or Power Mode ("Best power efficiency").
+ * Low Power Mode = Windows Energy Saver or Power Mode ("Best power efficiency"), see AppleLowPowerSwitch.h.
  * The static ceiling comes from ADT /arm-io/pmgr/clpc cpu-low-power-frequency-max
  * (applied to the fastest cluster only), and when pkg-lpm-power-target is present
  * (e.g. 5000 mW on T8142), the thermal thread holds the SoC at it (ApplePowerBudget.c).
  */
 static volatile LONG gLowPowerActive = 0;
-static volatile LONG gLowPowerSource[3] = { 0, 0, 0 };  /* [0] legacy, [1] energy saver, [2] power scheme */
 static volatile LONG gLowPowerToggles = 0;
 static ULONG gLowPowerCeilingMhz = 0;
 static ULONG gLowPowerTargetMw = 0;
-static PVOID gPowerSettingHandle[3] = { NULL, NULL, NULL };
 
 /* The ANE's floor (APPLE_CPUFREQ_ANE_FLOOR). The timer ends it, a little after the last work. */
 static KSPIN_LOCK gAneLock;
@@ -240,20 +239,6 @@ static PVOID gDisplayStateHandle = NULL;
 /* wdm.h GUID_CONSOLE_DISPLAY_STATE {6FE69556-704A-47A0-8F24-C28D936FDA47}: 0 off, 1 on, 2 dimmed. */
 static const GUID kConsoleDisplayState = {
     0x6fe69556u, 0x704au, 0x47a0u, { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
-};
-/* wdm.h GUID_POWER_SAVING_STATUS / GUID_ENERGY_SAVER_STATUS, defined here (no INITGUID unit). */
-static const GUID kPowerSavingStatus = {
-    0xe00958c0u, 0xc213u, 0x4aceu, { 0xacu, 0x77u, 0xfeu, 0xccu, 0xedu, 0x2eu, 0xeeu, 0xa5u }
-};
-static const GUID kEnergySaverStatus = {
-    0x550e8400u, 0xe29bu, 0x41d4u, { 0xa7u, 0x16u, 0x44u, 0x66u, 0x55u, 0x44u, 0x00u, 0x00u }
-};
-/* wdm.h GUID_POWERSCHEME_PERSONALITY & GUID_MAX_POWER_SAVINGS */
-static const GUID kPowerSchemePersonality = {
-    0x245d8541u, 0x3943u, 0x4422u, { 0xb0u, 0x25u, 0x13u, 0xa7u, 0x84u, 0xf6u, 0x79u, 0xb7u }
-};
-static const GUID kMaxPowerSavings = {
-    0xa1841308u, 0x3541u, 0x4fabu, { 0xbcu, 0x81u, 0xf7u, 0x15u, 0x56u, 0xf2u, 0x0bu, 0x4au }
 };
 
 static ULONGLONG
@@ -2287,6 +2272,7 @@ PepControlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
                 budget->AneFloorActive = gProfile->AneFloor.Mhz != 0u &&
                                          gDomains[gProfile->AneFloor.Domain].FloorState != 0;
                 budget->AneReports = (ULONG)InterlockedCompareExchange(&gAneReports, 0, 0);
+                LowPowerSwitchStatus(&budget->Switches, &budget->PowerMode);
                 info = sizeof(APPLE_CPUFREQ_POWER_BUDGET_STATUS);
             }
         } else if (s->Parameters.DeviceIoControl.IoControlCode !=
@@ -2419,40 +2405,28 @@ LowPowerTrace(BOOLEAN Force)
     (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
 }
 
-/* PASSIVE_LEVEL; called once at registration with the current value, then on every change. */
-static NTSTATUS
-EnergySaverCallback(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context)
+/* A switch in Windows changed the answer (AppleLowPowerSwitch.c). PASSIVE_LEVEL, one call at a time. */
+static VOID
+LowPowerChanged(BOOLEAN On)
 {
-    ULONG src = (ULONG)(ULONG_PTR)Context;
-    ULONG on = 0u;
-    LONG active;
     ULONG i;
 
-    UNREFERENCED_PARAMETER(SettingGuid);
-    if (src > 2u)
-        return STATUS_SUCCESS;
-    if (src == 2u) {
-        if (Value != NULL && ValueLength >= sizeof(GUID))
-            on = (RtlCompareMemory(Value, &kMaxPowerSavings, sizeof(GUID)) == sizeof(GUID)) ? 1u : 0u;
-    } else if (Value != NULL && ValueLength >= sizeof(ULONG)) {
-        on = (*(const ULONG *)Value != 0u) ? 1u : 0u;   /* ENERGY_SAVER_STANDARD/HIGH_SAVINGS or legacy 1 */
-    }
-    InterlockedExchange(&gLowPowerSource[src], (LONG)on);
-    active = (InterlockedCompareExchange(&gLowPowerSource[0], 0, 0) |
-              InterlockedCompareExchange(&gLowPowerSource[1], 0, 0) |
-              InterlockedCompareExchange(&gLowPowerSource[2], 0, 0)) ? 1 : 0;
-    if (InterlockedCompareExchange(&gLowPowerActive, 0, 0) == active) {
-        LowPowerTrace(FALSE);
-        return STATUS_SUCCESS;
-    }
-    InterlockedExchange(&gLowPowerActive, active);
+    InterlockedExchange(&gLowPowerActive, On ? 1 : 0);
     InterlockedIncrement(&gLowPowerToggles);
     for (i = 0; i < gProfile->DomainCount; i++)
         ReapplyDomainCap(i);
     /* The budgets change over with the thread. */
     (VOID)KeSetEvent(&gThermalWakeEvent, IO_NO_INCREMENT, FALSE);
     LowPowerTrace(FALSE);
-    return STATUS_SUCCESS;
+}
+
+/* PASSIVE_LEVEL, when all boot drivers have started. */
+static VOID
+BootDriversStarted(PDRIVER_OBJECT DriverObject, PVOID Context, ULONG Count)
+{
+    UNREFERENCED_PARAMETER(DriverObject);
+    UNREFERENCED_PARAMETER(Count);
+    LowPowerSwitchBooted((PDEVICE_OBJECT)Context);
 }
 
 /*
@@ -2915,15 +2889,8 @@ RegisterEnergySaver(PDEVICE_OBJECT DevObj)
         RtlInitUnicodeString(&name, L"LowPowerCeilingMhz");   /* from the ADT; 0 = none */
         (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
     }
-    (VOID)PoRegisterPowerSettingCallback(DevObj, &kPowerSavingStatus,
-                                         EnergySaverCallback, (PVOID)(ULONG_PTR)0u,
-                                         &gPowerSettingHandle[0]);
-    (VOID)PoRegisterPowerSettingCallback(DevObj, &kEnergySaverStatus,
-                                         EnergySaverCallback, (PVOID)(ULONG_PTR)1u,
-                                         &gPowerSettingHandle[1]);
-    (VOID)PoRegisterPowerSettingCallback(DevObj, &kPowerSchemePersonality,
-                                         EnergySaverCallback, (PVOID)(ULONG_PTR)2u,
-                                         &gPowerSettingHandle[2]);
+    LowPowerSwitchStart(DevObj, LowPowerChanged);
+    IoRegisterBootDriverReinitialization(gDriverObject, BootDriversStarted, DevObj);
     LowPowerTrace(TRUE);
 }
 
