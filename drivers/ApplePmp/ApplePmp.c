@@ -576,7 +576,37 @@ static VOID PersistTelemetry(PAPPLE_PMP_DEVICE_CONTEXT Ctx)
     WriteRegQword(key, L"PtdSocDevBwr1", Ctx->Report.last_soc_bwr[1]);
     WriteRegQword(key, L"PtdSocDevBwr2", Ctx->Report.last_soc_bwr[2]);
     WriteRegQword(key, L"PtdSocDevBwr3", Ctx->Report.last_soc_bwr[3]);
+    WriteRegDword(key, L"TempSensors", Ctx->Temps.records);
+    WriteRegDword(key, L"TempSearches", Ctx->Temps.passes);
     ZwClose(key);
+}
+
+/* The firmware writes its temperature records some time after its start: one pass over the SRAM
+ * takes about a second in small steps, and one that finds nothing is repeated a second later. */
+#define PMP_TEMPS_STEP_BYTES  0x4000u
+#define PMP_TEMPS_RETRY_TICKS 33u
+#define PMP_TEMPS_MAX_PASSES  60u
+
+static VOID SearchTempsLocked(PAPPLE_PMP_DEVICE_CONTEXT Ctx)
+{
+    struct apple_pmp_temps *t = &Ctx->Temps;
+
+    if (t->count == 0u || t->array != 0u || t->passes >= PMP_TEMPS_MAX_PASSES)
+        return;
+    if (Ctx->TempsWaitTicks != 0u) {
+        Ctx->TempsWaitTicks--;
+        return;
+    }
+    if (!apple_pmp_temps_search(t, PMP_TEMPS_STEP_BYTES))
+        return;
+    Ctx->TempsWaitTicks = PMP_TEMPS_RETRY_TICKS;
+    if (t->array != 0u) {
+        PMP_LOG(DPFLTR_INFO_LEVEL, "%u of %u temperature records at SRAM 0x%x\n",
+                t->records, t->count, t->array);
+    } else if (t->passes == PMP_TEMPS_MAX_PASSES) {
+        PMP_LOG(DPFLTR_WARNING_LEVEL, "no temperature records in SRAM (%u candidates)\n",
+                t->candidates);
+    }
 }
 
 static VOID ServiceRtkitMessagesLocked(PAPPLE_PMP_DEVICE_CONTEXT Ctx, uint32_t MaxBurst)
@@ -931,6 +961,9 @@ ApplePmpEvtD0Entry(
         .crashed = RtkitCrashedCb,
         .poll_idle = RtkitPollIdleCb,
     };
+    struct apple_pmp_temps_ops tempsOps = { ctx, SramRead32Cb };
+    const uint8_t *prop;
+    uint32_t propBytes = 0u;
     uint32_t ascCtl;
     int rc;
 
@@ -981,6 +1014,9 @@ ApplePmpEvtD0Entry(
 
     /* Always parse PTD report metadata first (read-only until PMP is ready). */
     apple_pmp_report_init(&ctx->Report, &ptdOps, ctx->Profile, ctx->Handoff, ctx->HandoffCopy);
+    prop = AuraPmpFindProp(ctx->HandoffCopy, "temp-sensor", &propBytes);
+    apple_pmp_temps_init(&ctx->Temps, &tempsOps, ctx->Sram.Length, prop, propBytes);
+    ctx->TempsWaitTicks = 0u;
 
     /* Fail-closed guard: never touch SRAM/DART/RTKit if ASC is already running or retired. */
     ascCtl = MmioRead32(&ctx->Asc, NTASI_ASC_CPU_CONTROL);
@@ -1281,6 +1317,7 @@ ApplePmpEvtPollWorkItem(
                 ctx->Report.mc_init_attempts < 10u)
                 (void)apple_pmp_report_init_mcache(&ctx->Report);
             apple_pmp_report_tick_30ms(&ctx->Report);
+            SearchTempsLocked(ctx);
         }
     }
     ctx->TelemetryTickCount++;
@@ -1326,6 +1363,48 @@ ApplePmpEvtIoDeviceControl(
         ServiceRtkitMessagesLocked(ctx, 32u);
         FillStatusOutLocked(ctx, out);
         PersistTelemetry(ctx);
+        WdfWaitLockRelease(ctx->Lock);
+        bytes = sizeof(*out);
+        status = STATUS_SUCCESS;
+        break;
+    }
+
+    case IOCTL_APPLE_PMP_QUERY_TEMPS: {
+        PAPPLE_PMP_TEMPS_OUT out = NULL;
+        struct apple_pmp_temps_sample sample;
+        LONGLONG noWait = 0;
+        uint32_t i;
+
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+        if (WdfWaitLockAcquire(ctx->Lock, &noWait) != STATUS_SUCCESS) {
+            status = STATUS_DEVICE_BUSY;
+            break;
+        }
+        /* Set before a power-down takes the lock: no register access from here on. */
+        if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) != 0) {
+            WdfWaitLockRelease(ctx->Lock);
+            status = STATUS_DEVICE_POWERED_OFF;
+            break;
+        }
+        RtlZeroMemory(out, sizeof(*out));
+        out->Version = APPLE_PMP_TEMPS_VERSION;
+        out->Hottest = APPLE_PMP_TEMPS_OUT_MAX;
+        if (ctx->Running && ctx->Ready && !ctx->Crashed && !ctx->Suspended) {
+            const BOOLEAN any = apple_pmp_temps_read(&ctx->Temps, &sample) ? TRUE : FALSE;
+
+            out->Count = ctx->Temps.records;
+            for (i = 0; i < out->Count; i++) {
+                RtlCopyMemory(out->Sensor[i].Name, ctx->Temps.name[i], sizeof(out->Sensor[i].Name));
+                out->Sensor[i].Valid = (sample.valid_mask >> i) & 1u;
+                out->Sensor[i].MilliC = sample.milli_c[i];
+            }
+            if (any) {
+                out->Hottest = sample.hottest;
+                out->HottestMilliC = sample.milli_c[sample.hottest];
+            }
+        }
         WdfWaitLockRelease(ctx->Lock);
         bytes = sizeof(*out);
         status = STATUS_SUCCESS;

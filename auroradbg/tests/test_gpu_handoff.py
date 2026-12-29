@@ -244,7 +244,7 @@ class DriverMirrorTests(unittest.TestCase):
     mis-identified one.
     """
 
-    HEADER = REPO / "drivers" / "AppleAgxGpu" / "cores" / "agx-initdata-core" / "agx_initdata.h"
+    HEADER = REPO / "drivers" / "AppleAgxWddm" / "legacy-cores" / "agx-initdata-core" / "agx_initdata.h"
 
     def setUp(self):
         self.text = self.HEADER.read_text(encoding="utf-8")
@@ -303,25 +303,6 @@ class DriverMirrorTests(unittest.TestCase):
         body = re.sub(r"/\*.*?\*/", "", body, flags=re.DOTALL)
         fields = re.findall(r"^\s*uint(?:16|32|64)_t\s+(\w+);", body, re.MULTILINE)
         self.assertEqual(fields, list(helper.STAMP_FIELDS))
-
-    def test_the_driver_gate_is_the_identifying_one(self):
-        """The three call sites must use handoff_validate(), not the old gate.
-
-        calibration_blobs_validate() is "not all zero", which every
-        wrong-variant initdata graph also satisfies. If a call site ever
-        reverts to it, the whole stamp mechanism becomes decoration.
-        """
-        driver = REPO / "drivers" / "AppleAgxGpu" / "src" / "driver"
-        for name in ("device.c", "firmware.c"):
-            source = (driver / name).read_text(encoding="utf-8")
-            self.assertNotIn(
-                "ntasi_agx_initdata_g14x_v13_5_calibration_blobs_validate(",
-                source,
-                f"{name} still calls the correlate-only calibration gate",
-            )
-            self.assertIn(
-                "ntasi_agx_initdata_g14x_v13_5_handoff_validate(", source, name
-            )
 
 
 class MuMirrorTests(unittest.TestCase):

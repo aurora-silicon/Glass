@@ -160,7 +160,7 @@ objdump=${LLVM_OBJDUMP:-/opt/homebrew/opt/llvm/bin/llvm-objdump}
 strip=${LLVM_STRIP:-$toolchains/llvm-mingw/bin/llvm-strip}
 strings=${LLVM_STRINGS:-/usr/bin/strings}
 winpthread=$toolchains/llvm-mingw/$triple/lib/libwinpthread.a
-kmd=$project_dir/drivers/AppleAgxGpu
+legacy_cores=$project_dir/drivers/AppleAgxWddm/legacy-cores
 
 actual_pin=$(git -C "$mesa_source" rev-parse HEAD)
 source_mode=patch-stack
@@ -728,7 +728,7 @@ export PKG_CONFIG_LIBDIR=$spirv_prefix/lib/pkgconfig:$dxheaders_prefix/lib/pkgco
 # with --wrap-mode=nodownload Meson verifies the wrap hash and never downloads.
 export MESON_PACKAGE_CACHE_DIR=${MESON_PACKAGE_CACHE_DIR:-$toolchains/meson-packagecache}
 
-args="-mno-ms-bitfields -DAGX_GPU_DIAG=$gpu_diag -DHK_WIN32_COMPLETION_TRACKING=$completion_tracking -iquote $port/overlay -include $port/overlay/ntagx_drm_compat.h -I$kmd/cores/kmd-uapi-core -I$kmd/cores/kmd-syncobj-core"
+args="-mno-ms-bitfields -DAGX_GPU_DIAG=$gpu_diag -DHK_WIN32_COMPLETION_TRACKING=$completion_tracking -iquote $port/overlay -include $port/overlay/ntagx_drm_compat.h -I$wddm_core"
 # src/asahi/vulkan sources include the miniport contract too, and they are not
 # covered by src/asahi/lib's include_directories(), so the D3DKMT build needs
 # the contract core on the global include path as well.
@@ -787,7 +787,7 @@ if [[ -d $build_dir ]]; then
     fi
 fi
 sed -e "s|[$]TOOLCHAINS|$toolchains|g" \
-    -e "s|[$]NTAGX_KMD_UAPI_CORE|$kmd/cores/kmd-uapi-core|g" \
+    -e "s|[$]NTAGX_KMD_UAPI_CORE|$wddm_core|g" \
     -e "s|[$]NTAGX_WDDM_CONTRACT_CORE|$wddm_core|g" \
     -e "s|^pkg_config_libdir = \\['\\([^']*\\)'\\]\$|pkg_config_libdir = ['\\1', '$dxheaders_prefix/lib/pkgconfig']|" \
     "$cross_file" > "$resolved_cross_file"
@@ -1097,7 +1097,7 @@ python3 -I "$port/verify-dll-name-strings.py" "$out/bin/vulkan_asahi.dll" \
     if [[ -n $pinned_generated ]]; then
         print "Generated libagx/libpoly: pinned set $pinned_generated (SHA256SUMS $pinned_generated_sha256); mesa_clc, vtn_bindgen2 and asahi_clc not run (PINNED-GENERATED-PROOF.txt)"
     fi
-    print "KMD UAPI source: drivers/AppleAgxGpu/cores/kmd-uapi-core"
+    print "KMD UAPI source: drivers/AppleAgxWddm/core/kmd_uapi.h"
     if [[ $winsys == d3dkmt ]]; then
         print "WDDM contract source: drivers/AppleAgxWddm/core"
     fi

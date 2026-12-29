@@ -22,7 +22,7 @@
 
 #include "AppleAopAudio.h"
 #include "AppleAopT6030.h"
-#include "../../common/adt/AppleAdtCore.h"
+#include "../../common/adt/AppleAdtWin.h"
 
 #define T6030_LOG(lvl, fmt, ...) \
     DbgPrintEx(DPFLTR_IHVAUDIO_ID, (lvl), "AppleAopT6030: " fmt "\n", ##__VA_ARGS__)
@@ -719,10 +719,10 @@ static int T6030AdtPropCallback(const char *const *Path,
 
 static VOID T6030LoadAdtData(PNTASI_AOP_T6030_STATE State)
 {
-    PHYSICAL_ADDRESS pa;
-    PVOID va;
+    APPLE_ADT_WIN_MAP probe;
+    APPLE_ADT_WIN_MAP full;
     uint32_t chipId = 0u;
-    SIZE_T mapBytes;
+    uint32_t mapBytes;
 
     /* Reasonable J514s defaults in case any scalar property is omitted */
     State->PdmBytesPerSample = 3u;
@@ -736,21 +736,17 @@ static VOID T6030LoadAdtData(PNTASI_AOP_T6030_STATE State)
     State->PdmMicTurnOnMs = 20u;
     State->PdmMicSettleMs = 50u;
 
-    pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
-    /* Aura EL2 maps ADT as Normal WB in Stage-2; PAGE_READONLY avoids RWX mappings. */
-    va = MmMapIoSpaceEx(pa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
-    if (va == NULL)
+    if (!AppleAdtWinMapProbe(&probe))
         return;
-    chipId = AppleAdtDetectChipId((const uint8_t *)va, APPLE_ADT_PROBE_BYTES);
-    MmUnmapIoSpace(va, APPLE_ADT_PROBE_BYTES);
+    chipId = probe.ChipId;
+    AppleAdtWinUnmap(&probe);
 
     mapBytes = (chipId != 0u) ? AppleAdtMapBytesForChip(chipId) : APPLE_ADT_MAP_BYTES_LARGE;
-    va = MmMapIoSpaceEx(pa, mapBytes, PAGE_READONLY);
-    if (va == NULL)
+    if (!AppleAdtWinMapBytes(mapBytes, &full))
         return;
 
-    (VOID)AppleAdtWalkProps((const uint8_t *)va, (uint32_t)mapBytes, T6030AdtPropCallback, State);
-    MmUnmapIoSpace(va, mapBytes);
+    (VOID)AppleAdtWalkProps(full.Bytes, full.Size, T6030AdtPropCallback, State);
+    AppleAdtWinUnmap(&full);
 
     State->Status.FwSegCount = State->FwSegCount;
     State->Status.DapfWinCount = State->DapfWinCount;

@@ -45,7 +45,7 @@
 
 #include "ApplePmgrCore.h"
 #include "AppleDartCore.h"
-#include "AppleAdtCore.h"
+#include "AppleAdtWin.h"
 #include "AppleAveAdt.h"
 #include "AppleAveIoctl.h"
 #include "AppleAveImage.h"
@@ -838,28 +838,10 @@ AveInvokeGen3TlbiHvc(_In_ uint32_t Sid)
 #endif
 }
 
-static uint64_t
-AveAuraEl2AdtPa(VOID)
-{
-#if defined(_M_ARM64)
-    return AppleAdtAuraEl2PaFromMmfr0((uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0)));
-#else
-    return APPLE_ADT_AURA_EL2_PA_42BIT;
-#endif
-}
-
 static uint32_t
 AveDetectSocFromAdt(VOID)
 {
-    PHYSICAL_ADDRESS pa;
-    pa.QuadPart = (LONGLONG)AveAuraEl2AdtPa();
-    const uint8_t *adt = (const uint8_t *)MmMapIoSpaceEx(pa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
-    if (!adt)
-        return 0u;
-
-    uint32_t soc = AppleAdtDetectChipId(adt, APPLE_ADT_PROBE_BYTES);
-    MmUnmapIoSpace((PVOID)adt, APPLE_ADT_PROBE_BYTES);
-    return AppleAveAdtSupportedSoc(soc);
+    return AppleAveAdtSupportedSoc(AppleAdtWinDetectChipId());
 }
 
 static VOID
@@ -875,15 +857,12 @@ AveApplyAdtProfileOverrides(_Inout_ AVE_ENGINE_PROFILE *Prof)
             dartNodeName = "dart-ave1";
     }
 
-    uint32_t mapBytes = AppleAdtMapBytesForChip(Prof->SocId);
-    PHYSICAL_ADDRESS pa;
-    pa.QuadPart = (LONGLONG)AveAuraEl2AdtPa();
-    const uint8_t *adt = (const uint8_t *)MmMapIoSpaceEx(pa, mapBytes, PAGE_READONLY);
-    if (!adt)
+    APPLE_ADT_WIN_MAP adt;
+    if (!AppleAdtWinMapForChip(Prof->SocId, &adt))
         return;
 
     APPLE_AVE_ADT_MMIO adtMmio;
-    if (AppleAveAdtQueryEngineMmio(adt, mapBytes, Prof->AdtNodeName, dartNodeName, &adtMmio)) {
+    if (AppleAveAdtQueryEngineMmio(adt.Bytes, adt.Size, Prof->AdtNodeName, dartNodeName, &adtMmio)) {
         APPLE_AVE_MMIO_BASES bases;
         RtlZeroMemory(&bases, sizeof(bases));
         bases.EngineIndex = Prof->EngineIndex;
@@ -910,7 +889,7 @@ AveApplyAdtProfileOverrides(_Inout_ AVE_ENGINE_PROFILE *Prof)
         }
     }
 
-    MmUnmapIoSpace((PVOID)adt, mapBytes);
+    AppleAdtWinUnmap(&adt);
 }
 
 static BOOLEAN
@@ -919,16 +898,13 @@ AveLookupAdtSegments(_In_ uint32_t SocId,
                      _Out_ AVE_ADT_SEG_INFO *OutInfo)
 {
     RtlZeroMemory(OutInfo, sizeof(*OutInfo));
-    uint32_t mapBytes = AppleAdtMapBytesForChip(SocId);
-    PHYSICAL_ADDRESS pa;
-    pa.QuadPart = (LONGLONG)AveAuraEl2AdtPa();
-    const uint8_t *adt = (const uint8_t *)MmMapIoSpaceEx(pa, mapBytes, PAGE_READONLY);
-    if (!adt)
+    APPLE_ADT_WIN_MAP adt;
+    if (!AppleAdtWinMapForChip(SocId, &adt))
         return FALSE;
 
     APPLE_ADT_SEG textSeg, dataSeg;
-    int found = AppleAdtFindArmIoSegments(adt, mapBytes, NodeName, 1, &textSeg, &dataSeg);
-    MmUnmapIoSpace((PVOID)adt, mapBytes);
+    int found = AppleAdtFindArmIoSegments(adt.Bytes, adt.Size, NodeName, 1, &textSeg, &dataSeg);
+    AppleAdtWinUnmap(&adt);
     if (!found)
         return FALSE;
 

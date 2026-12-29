@@ -21,6 +21,7 @@ void mainCRTStartup(void)
     FIELD(ScanReplies);FIELD(LastScanOpcode);FIELD(LastScanStatus);FIELD(EventsQueued);FIELD(EventsDelivered);
     FIELD(ExtendedReports);FIELD(PhyFixedReports);FIELD(ScanResponseFixedReports);FIELD(TruncatedReportEvents);FIELD(FifoBackpressure);FIELD(Resets); FIELD(MalformedFrames); FIELD(UnsupportedFrames); FIELD(VoiceRouteFailed); FIELD(ExtendedLinks); FIELD(ExtendedSyncs); FIELD(BufferClamps); FIELD(AcceptListScans); FIELD(AcceptListConnects); FIELD(RecoveryRequested); FIELD(SecureConnections);
     FIELD(ScoUp); FIELD(ScoLinks); FIELD(ScoTxPackets); FIELD(ScoRxPackets); FIELD(ScoRxStale); FIELD(ScoRxOverwritten); FIELD(ScoTxRefused); FIELD(ScoMalformed);
+    FIELD(Looks); FIELD(NextLookMs); FIELD(ScanReportEvents); FIELD(LinksUp);
 #undef FIELD
     text("AURORA_BT_DIAGNOSTIC_DONE\r\n");ExitProcess(0);
 }

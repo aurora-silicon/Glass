@@ -12,7 +12,7 @@
 #include "agxw_agx3_boot.h"
 #include "agxw_unified_noprod.h"
 #include "agxw_unified_admission.h"
-#include "../../../common/adt/AppleAdtCore.h"
+#include "../../../common/adt/AppleAdtWin.h"
 
 /* Pin AppleAdtSelectAgxwProfileId() return codes to enum agxw_profile_id. */
 _Static_assert(AGXW_PROFILE_J813 == 1u && AGXW_PROFILE_J516C == 2u &&
@@ -125,13 +125,8 @@ static int AgxwUnifiedRamOverlap(void *Context, uint64_t Base, uint64_t Bytes)
  * ACPI\AURAAGX0 devnodes. Explicitly refuses T6032 and unrecognized SoCs. */
 static BOOLEAN AgxwResolveProfileFromLiveAdt(uint32_t *ProfileIdOut)
 {
-    PHYSICAL_ADDRESS adtPhys;
-    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
-    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-    const uint8_t *probe;
-    const uint8_t *full;
+    APPLE_ADT_WIN_MAP adt;
     uint32_t chipId;
-    uint32_t mapBytes;
     APPLE_ADT_GPU_IDENTITY id;
     uint32_t resolved = 0u;
 
@@ -139,23 +134,16 @@ static BOOLEAN AgxwResolveProfileFromLiveAdt(uint32_t *ProfileIdOut)
         return FALSE;
     *ProfileIdOut = AGXW_PROFILE_G14;
 
-    adtPhys.QuadPart = (LONGLONG)adtPa;
-    probe = (const uint8_t *)MmMapIoSpaceEx(adtPhys, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
-    if (probe == NULL)
-        return FALSE;
-    chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
-    MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
+    chipId = AppleAdtWinDetectChipId();
     if (chipId == 0u || chipId == 0x6032u)
         return FALSE;
 
-    mapBytes = AppleAdtMapBytesForChip(chipId);
-    full = (const uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
-    if (full == NULL)
+    if (!AppleAdtWinMapForChip(chipId, &adt))
         return FALSE;
-    if (AppleAdtQueryGpuIdentity(full, mapBytes, &id)) {
+    if (AppleAdtQueryGpuIdentity(adt.Bytes, adt.Size, &id)) {
         resolved = AppleAdtSelectAgxwProfileId(&id);
     }
-    MmUnmapIoSpace((PVOID)full, mapBytes);
+    AppleAdtWinUnmap(&adt);
 
     if (resolved == 0u)
         return FALSE;

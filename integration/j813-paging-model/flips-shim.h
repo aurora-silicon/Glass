@@ -44,10 +44,29 @@ typedef struct _KDPC { void *routine; void *context; } KDPC, *PKDPC, *PRKDPC;
 typedef VOID KDEFERRED_ROUTINE(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2);
 typedef KDEFERRED_ROUTINE *PKDEFERRED_ROUTINE;
 typedef enum { NotificationTimer = 0, SynchronizationTimer = 1 } TIMER_TYPE;
+typedef enum { NotificationEvent = 0, SynchronizationEvent = 1 } EVENT_TYPE;
+typedef enum { LowImportance = 0, MediumImportance = 1, HighImportance = 2 } KDPC_IMPORTANCE;
+typedef LONG KPRIORITY;
+#define LOW_REALTIME_PRIORITY 16
+#define IO_NO_INCREMENT 0
+#define IO_VIDEO_INCREMENT 1
+#define ARM64_CNTFRQ_EL0 ARM64_SYSREG(3, 3, 14, 0, 0)
 typedef struct _IO_WORKITEM *PIO_WORKITEM;
+typedef struct _KTHREAD *PKTHREAD;
 typedef struct _DEVICE_OBJECT DEVICE_OBJECT, *PDEVICE_OBJECT;
 typedef struct _DRIVER_OBJECT DRIVER_OBJECT, *PDRIVER_OBJECT;
 typedef struct _EX_TIMER *PEX_TIMER;
+void KeInitializeSpinLock(PKSPIN_LOCK lock);
+void KeAcquireSpinLock(PKSPIN_LOCK lock, PKIRQL old_irql);
+void KeReleaseSpinLock(PKSPIN_LOCK lock, KIRQL old_irql);
+void KeInitializeEvent(PKEVENT event, EVENT_TYPE type, BOOLEAN state);
+void KeClearEvent(PKEVENT event);
+LONG KeSetEvent(PKEVENT event, KPRIORITY increment, BOOLEAN wait);
+void KeSetImportanceDpc(PRKDPC dpc, KDPC_IMPORTANCE importance);
+BOOLEAN KeInsertQueueDpc(PRKDPC dpc, PVOID arg1, PVOID arg2);
+void KeStallExecutionProcessor(ULONG microseconds);
+PKTHREAD KeGetCurrentThread(void);
+KPRIORITY KeSetPriorityThread(PKTHREAD thread, KPRIORITY priority);
 typedef struct _MDL { void *cpu; } MDL, *PMDL;
 typedef ULONG_PTR PFN_NUMBER, *PPFN_NUMBER;
 typedef enum { MmNonCached = 0, MmCached = 1, MmWriteCombined = 2 } MEMORY_CACHING_TYPE;
@@ -105,8 +124,12 @@ typedef struct { UINT Width, Height, Pitch; int ColorFormat; PHYSICAL_ADDRESS Ph
 typedef enum { D3DDDIFMT_UNKNOWN = 0, D3DDDIFMT_A8R8G8B8 = 21, D3DDDIFMT_X8R8G8B8 = 22 } D3DDDIFORMAT;
 typedef enum { D3DDDI_ROTATION_IDENTITY = 1, D3DDDI_ROTATION_90 = 2, D3DDDI_ROTATION_180 = 3,
     D3DDDI_ROTATION_270 = 4 } D3DDDI_ROTATION;
-typedef enum { D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 = 0, D3DDDI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 = 1 }
-    D3DDDI_COLOR_SPACE_TYPE;
+typedef enum {
+    D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 = 0,
+    D3DDDI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 = 1,
+    D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020 = 10,
+    D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 = 12
+} D3DDDI_COLOR_SPACE_TYPE;
 typedef enum { DXGK_MULTIPLANE_OVERLAY_VIDEO_FRAME_FORMAT_PROGRESSIVE = 0 } DXGK_MULTIPLANE_OVERLAY_VIDEO_FRAME_FORMAT;
 typedef enum { DXGK_MULTIPLANE_OVERLAY_STEREO_FORMAT_MONO = 0 } DXGK_MULTIPLANE_OVERLAY_STEREO_FORMAT;
 typedef enum { DXGK_MULTIPLANE_OVERLAY_STEREO_FLIP_NONE = 0 } DXGK_MULTIPLANE_OVERLAY_STEREO_FLIP_MODE;

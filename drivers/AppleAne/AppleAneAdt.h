@@ -52,13 +52,8 @@ typedef struct _APPLE_ANE_ADT_MMIO {
 } APPLE_ANE_ADT_MMIO;
 
 typedef struct _APPLE_ANE_ADT_WALK_CTX {
-    uint32_t ChosenChipId;
-    uint32_t CompatChipId;
+    APPLE_ADT_ARMIO_ROOT Root;
     uint32_t AneType;
-    uint32_t PmgrIsPmgr2;
-
-    uint32_t RangeCount;
-    APPLE_ADT_ARMIO_RANGE Ranges[APPLE_ADT_MAX_ARMIO_RANGES];
 
     uint32_t AneRegCount;
     uint64_t AneRegBus[APPLE_ANE_ADT_MAX_ANE_REGS];
@@ -68,29 +63,8 @@ typedef struct _APPLE_ANE_ADT_WALK_CTX {
     uint64_t DartRegBus[APPLE_ANE_ADT_MAX_DART_REGS];
     uint64_t DartRegSize[APPLE_ANE_ADT_MAX_DART_REGS];
 
-    uint32_t PmgrRegCount;
-    uint64_t PmgrRegBus[APPLE_ANE_ADT_MAX_PMGR_REGS];
-    uint64_t PmgrRegSize[APPLE_ANE_ADT_MAX_PMGR_REGS];
+    APPLE_ADT_PMGR_BANKS Pmgr;
 } APPLE_ANE_ADT_WALK_CTX;
-
-static __inline int
-AppleAneAdtCompatHasPrefix(const uint8_t *value, uint32_t size, const char *prefix)
-{
-    uint32_t start = 0u;
-    if (!value || size == 0u || !prefix || prefix[0] == '\0')
-        return 0;
-    for (uint32_t end = 0u; ; ++end) {
-        if (end == size || value[end] == 0u) {
-            if (end > start &&
-                AppleAdtHasPrefix((const char *)value + start, end - start, prefix))
-                return 1;
-            if (end == size)
-                break;
-            start = end + 1u;
-        }
-    }
-    return 0;
-}
 
 /*
  * Fail-closed SoC profile classifier matching Glass#288:
@@ -165,20 +139,8 @@ AppleAneAdtWalkCallback(
     (void)propRawSize;
 
     if (depth == 1u) {
-        if (AppleAdtStrEq(path[1], pathLen[1], "chosen")) {
-            if (AppleAdtStrEq(propName, 32u, "chip-id") && propSize >= 4u) {
-                uint32_t c = AppleAdtRd32(propVal);
-                if (c >= 0x6000u && c <= 0xFFFFu)
-                    w->ChosenChipId = c;
-            }
-        } else if (AppleAdtStrEq(path[1], pathLen[1], "arm-io")) {
-            if (AppleAdtStrEq(propName, 32u, "compatible")) {
-                w->CompatChipId = AppleAdtChipIdFromCompatible(propVal, propSize);
-            } else if (AppleAdtStrEq(propName, 32u, "ranges") && propSize >= 24u) {
-                w->RangeCount = AppleAdtParseArmIoRanges(
-                    propVal, propSize, w->Ranges, APPLE_ADT_MAX_ARMIO_RANGES);
-            }
-        }
+        (void)AppleAdtHandleArmIoRootProp(&w->Root, path, pathLen, depth,
+                                          propName, propVal, propSize);
         return 1;
     }
 
@@ -188,44 +150,21 @@ AppleAneAdtWalkCallback(
     if (AppleAdtStrEq(path[2], pathLen[2], "ane") ||
         AppleAdtStrEq(path[2], pathLen[2], "ane0")) {
         if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u && w->AneRegCount == 0u) {
-            uint32_t n = propSize / 16u;
-            if (n > APPLE_ANE_ADT_MAX_ANE_REGS)
-                n = APPLE_ANE_ADT_MAX_ANE_REGS;
-            for (uint32_t i = 0u; i < n; ++i) {
-                w->AneRegBus[i] = AppleAdtRd64(propVal + (size_t)i * 16u);
-                w->AneRegSize[i] = AppleAdtRd64(propVal + (size_t)i * 16u + 8u);
-            }
-            w->AneRegCount = n;
+            w->AneRegCount = AppleAdtParseRegPairs(
+                propVal, propSize, w->AneRegBus, w->AneRegSize,
+                APPLE_ANE_ADT_MAX_ANE_REGS);
         } else if (AppleAdtStrEq(propName, 32u, "ane-type") && propSize >= 4u) {
             w->AneType = AppleAdtRd32(propVal);
         }
     } else if (AppleAdtStrEq(path[2], pathLen[2], "dart-ane") ||
                AppleAdtStrEq(path[2], pathLen[2], "dart-ane0")) {
         if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u && w->DartRegCount == 0u) {
-            uint32_t n = propSize / 16u;
-            if (n > APPLE_ANE_ADT_MAX_DART_REGS)
-                n = APPLE_ANE_ADT_MAX_DART_REGS;
-            for (uint32_t i = 0u; i < n; ++i) {
-                w->DartRegBus[i] = AppleAdtRd64(propVal + (size_t)i * 16u);
-                w->DartRegSize[i] = AppleAdtRd64(propVal + (size_t)i * 16u + 8u);
-            }
-            w->DartRegCount = n;
+            w->DartRegCount = AppleAdtParseRegPairs(
+                propVal, propSize, w->DartRegBus, w->DartRegSize,
+                APPLE_ANE_ADT_MAX_DART_REGS);
         }
     } else if (AppleAdtStrEq(path[2], pathLen[2], "pmgr")) {
-        if (AppleAdtStrEq(propName, 32u, "compatible")) {
-            if (AppleAneAdtCompatHasPrefix(propVal, propSize, "pmgr2,"))
-                w->PmgrIsPmgr2 = 1u;
-        } else if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u &&
-                   w->PmgrRegCount == 0u) {
-            uint32_t n = propSize / 16u;
-            if (n > APPLE_ANE_ADT_MAX_PMGR_REGS)
-                n = APPLE_ANE_ADT_MAX_PMGR_REGS;
-            for (uint32_t i = 0u; i < n; ++i) {
-                w->PmgrRegBus[i] = AppleAdtRd64(propVal + (size_t)i * 16u);
-                w->PmgrRegSize[i] = AppleAdtRd64(propVal + (size_t)i * 16u + 8u);
-            }
-            w->PmgrRegCount = n;
-        }
+        AppleAdtHandlePmgrProp(&w->Pmgr, propName, propVal, propSize);
     }
 
     return 1;
@@ -254,9 +193,9 @@ AppleAneAdtQueryMmio(const uint8_t *buf, uint32_t size, APPLE_ANE_ADT_MMIO *out)
     if (!AppleAdtWalkProps(buf, size, AppleAneAdtWalkCallback, &w))
         return 0;
 
-    out->ChipId = (w.ChosenChipId != 0u) ? w.ChosenChipId : w.CompatChipId;
+    out->ChipId = AppleAdtRootChipId(&w.Root);
     out->AneType = w.AneType;
-    out->PmgrIsPmgr2 = w.PmgrIsPmgr2;
+    out->PmgrIsPmgr2 = w.Pmgr.IsPmgr2;
 
     /* 1. Translate /arm-io/dart-ane* reg[] into DART apertures (64 KiB aligned)
      *    plus optional DAPF MMIO window (16 KiB aligned sub-page, e.g. +0x4000). */
@@ -264,7 +203,7 @@ AppleAneAdtQueryMmio(const uint8_t *buf, uint32_t size, APPLE_ANE_ADT_MMIO *out)
         uint64_t sz = w.DartRegSize[i];
         if (sz < 0x4000ULL)
             continue;
-        uint64_t pa = AppleAdtTranslateArmIoAddr(w.Ranges, w.RangeCount, w.DartRegBus[i], sz);
+        uint64_t pa = AppleAdtTranslateArmIoAddr(w.Root.Ranges, w.Root.RangeCount, w.DartRegBus[i], sz);
         if (pa == 0ULL)
             continue;
         if ((pa & 0xFFFFULL) == 0ULL) {
@@ -296,7 +235,7 @@ AppleAneAdtQueryMmio(const uint8_t *buf, uint32_t size, APPLE_ANE_ADT_MMIO *out)
             uint64_t sz = w.AneRegSize[i];
             if (sz < 0x1000000ULL || sz > 0x4000000ULL)
                 continue;
-            uint64_t pa = AppleAdtTranslateArmIoAddr(w.Ranges, w.RangeCount, w.AneRegBus[i], sz);
+            uint64_t pa = AppleAdtTranslateArmIoAddr(w.Root.Ranges, w.Root.RangeCount, w.AneRegBus[i], sz);
             if (pa == 0ULL || (pa & 0xFFFFULL) != 0ULL)
                 continue;
             if (firstPa == 0ULL) {
@@ -324,24 +263,16 @@ AppleAneAdtQueryMmio(const uint8_t *buf, uint32_t size, APPLE_ANE_ADT_MMIO *out)
     /* 3. Translate /arm-io/pmgr reg[] for PMGR1 SoCs (T6030, T6031/T6034, T8142).
      *    When /arm-io/ane* itself references a PMGR block (e.g. J516c ane0 reg[3]
      *    == pmgr reg[2] == 0x292280000), prefer that exact match over pmgr reg[0]. */
-    if (!w.PmgrIsPmgr2) {
-        for (uint32_t i = 0u; i < w.PmgrRegCount; ++i) {
-            uint64_t sz = w.PmgrRegSize[i];
-            if (sz < 0x1000ULL)
-                continue;
-            uint64_t pa = AppleAdtTranslateArmIoAddr(w.Ranges, w.RangeCount, w.PmgrRegBus[i], sz);
-            if (pa != 0ULL && (pa & 0x3FFFULL) == 0ULL) {
-                pmgrPas[pmgrCount] = pa;
-                pmgrSizes[pmgrCount] = sz;
-                pmgrCount++;
-            }
-        }
+    if (!w.Pmgr.IsPmgr2) {
+        pmgrCount = AppleAdtTranslatePmgrBanks(
+            &w.Pmgr, w.Root.Ranges, w.Root.RangeCount,
+            pmgrPas, pmgrSizes, APPLE_ANE_ADT_MAX_PMGR_REGS);
 
         for (uint32_t i = 0u; i < w.AneRegCount && out->PmgrPa == 0ULL; ++i) {
             uint64_t sz = w.AneRegSize[i];
             if (sz < 0x4000ULL || sz > 0x100000ULL)
                 continue;
-            uint64_t pa = AppleAdtTranslateArmIoAddr(w.Ranges, w.RangeCount, w.AneRegBus[i], sz);
+            uint64_t pa = AppleAdtTranslateArmIoAddr(w.Root.Ranges, w.Root.RangeCount, w.AneRegBus[i], sz);
             if (pa == 0ULL || (pa & 0x3FFFULL) != 0ULL)
                 continue;
             for (uint32_t k = 0u; k < pmgrCount; ++k) {

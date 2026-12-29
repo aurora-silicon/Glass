@@ -3,6 +3,7 @@
 #include "../AppleCentauriCommon/CentauriPlatformWdf.h"
 #include "../AppleCentauriCommon/CentauriPcieCore.h"
 #include "AppleCentauriBusAdt.h"
+#include "../../common/adt/AppleAdtWin.h"
 #include "../../include/AppleSocSleepGate.h"
 #include <bcrypt.h>
 #if defined(_M_ARM64) || defined(__aarch64__)
@@ -229,16 +230,7 @@ static int Authenticate(void *Context,const void *Firmware,size_t Length) {
 }
 static ULONG BusDetectAdtChipId(void) {
 #if defined(_M_ARM64)
-    PHYSICAL_ADDRESS adtPhys;
-    uint64_t mmfr0=(uint64_t)_ReadStatusReg(ARM64_SYSREG(3,0,0,7,0));
-    uint64_t adtPa=AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-    const uint8_t *probe;ULONG chipId=0;
-    adtPhys.QuadPart=(LONGLONG)adtPa;
-    probe=(const uint8_t *)MmMapIoSpaceEx(adtPhys,APPLE_ADT_PROBE_BYTES,PAGE_READONLY);
-    if(!probe)return 0;
-    chipId=AppleAdtDetectChipId(probe,APPLE_ADT_PROBE_BYTES);
-    MmUnmapIoSpace((PVOID)probe,APPLE_ADT_PROBE_BYTES);
-    return chipId;
+    return AppleAdtWinDetectChipId();
 #else
     return 0;
 #endif
@@ -246,22 +238,14 @@ static ULONG BusDetectAdtChipId(void) {
 #if defined(_M_ARM64)
 static VOID BusReadLiveAdtN1Windows(APPLE_CENTAURI_ADT_WINDOWS *Out) {
     ULONG chipId;
-    PHYSICAL_ADDRESS adtPhys;
-    uint64_t mmfr0,adtPa;
-    const uint8_t *full;
-    uint32_t mapBytes;
+    APPLE_ADT_WIN_MAP full;
     if(!Out)return;
     RtlZeroMemory(Out,sizeof(*Out));
     chipId=BusDetectAdtChipId();
     if(chipId==0u)return;
-    mmfr0=(uint64_t)_ReadStatusReg(ARM64_SYSREG(3,0,0,7,0));
-    adtPa=AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-    adtPhys.QuadPart=(LONGLONG)adtPa;
-    mapBytes=AppleAdtMapBytesForChip(chipId);
-    full=(const uint8_t *)MmMapIoSpaceEx(adtPhys,mapBytes,PAGE_READONLY);
-    if(full) {
-        int found=AppleCentauriAdtDiscoverWindows(full,mapBytes,Out);
-        MmUnmapIoSpace((PVOID)full,mapBytes);
+    if(AppleAdtWinMapForChip(chipId,&full)) {
+        int found=AppleCentauriAdtDiscoverWindows(full.Bytes,full.Size,Out);
+        AppleAdtWinUnmap(&full);
         if(found)return;
     }
     if(AppleCentauriIsN1CapableChipId(chipId)) {
@@ -277,23 +261,16 @@ static VOID BusReadLiveAdtIdentity(BUS_CONTEXT *b,ULONG *AdtBoardIdOut) {
     b->TargetType[0]='\0';
 #if defined(_M_ARM64) || defined(__aarch64__)
     {
-        PHYSICAL_ADDRESS adtPhys;
-        uint64_t mmfr0=(uint64_t)_ReadStatusReg(ARM64_SYSREG(3,0,0,7,0));
-        uint64_t adtPa=AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-        const uint8_t *probe;const uint8_t *full;uint32_t chipId,mapBytes,boardId=0;
-        adtPhys.QuadPart=(LONGLONG)adtPa;
-        probe=(const uint8_t *)MmMapIoSpaceEx(adtPhys,APPLE_ADT_PROBE_BYTES,PAGE_READONLY);
-        if(!probe)return;
-        chipId=AppleAdtDetectChipId(probe,APPLE_ADT_PROBE_BYTES);
-        (void)AppleAdtQueryTargetType(probe,APPLE_ADT_PROBE_BYTES,b->TargetType,sizeof(b->TargetType),1u);
-        MmUnmapIoSpace((PVOID)probe,APPLE_ADT_PROBE_BYTES);
-        if(chipId!=0u && AdtBoardIdOut) {
-            mapBytes=AppleAdtMapBytesForChip(chipId);
-            full=(const uint8_t *)MmMapIoSpaceEx(adtPhys,mapBytes,PAGE_READONLY);
-            if(full) {
-                if(AppleAdtDetectBoardId(full,mapBytes,&boardId))*AdtBoardIdOut=boardId;
-                MmUnmapIoSpace((PVOID)full,mapBytes);
-            }
+        APPLE_ADT_WIN_MAP probe;
+        APPLE_ADT_WIN_MAP full;
+        uint32_t chipId,boardId=0;
+        if(!AppleAdtWinMapProbe(&probe))return;
+        chipId=probe.ChipId;
+        (void)AppleAdtQueryTargetType(probe.Bytes,probe.Size,b->TargetType,sizeof(b->TargetType),1u);
+        AppleAdtWinUnmap(&probe);
+        if(chipId!=0u && AdtBoardIdOut && AppleAdtWinMapForChip(chipId,&full)) {
+            if(AppleAdtDetectBoardId(full.Bytes,full.Size,&boardId))*AdtBoardIdOut=boardId;
+            AppleAdtWinUnmap(&full);
         }
     }
 #else

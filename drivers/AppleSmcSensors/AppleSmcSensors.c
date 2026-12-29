@@ -26,8 +26,7 @@
 #include <oprghdlr.h>
 #include <acpiioct.h>
 
-#include "../AppleSmc/AppleSmcIoctl.h"
-#include "../AppleSmcGpio/AppleSmcGpioIoctl.h"
+#include "../../common/smc/AppleSmcClient.h"
 #include "AppleSmcSensorsIoctl.h"
 #include "AppleSmcSensorsHid.h"
 
@@ -89,8 +88,7 @@ typedef struct _SMCS_CONTEXT {
     WDFSPINLOCK  StateLock;
 
     /* SMC link handle (owned exclusively by poll thread) */
-    HANDLE       SmcHandle;
-    BOOLEAN      SmcOpen;
+    APPLE_SMC_CLIENT SmcClient;
 
     /* Poll thread */
     KEVENT       StopEvent;
@@ -204,51 +202,21 @@ SmcsMilliCToTenthsKelvin(int32_t MilliC)
 static VOID
 SmcsLinkClose(PSMCS_CONTEXT Ctx)
 {
-    if (Ctx->SmcHandle != NULL) {
-        (VOID)ZwClose(Ctx->SmcHandle);
-        Ctx->SmcHandle = NULL;
-    }
-    Ctx->SmcOpen = FALSE;
+    AppleSmcClientClose(&Ctx->SmcClient);
 }
 
 static NTSTATUS
 SmcsLinkOpen(PSMCS_CONTEXT Ctx)
 {
-    PWSTR symList = NULL;
-    UNICODE_STRING name;
-    OBJECT_ATTRIBUTES oa;
-    IO_STATUS_BLOCK iosb;
     NTSTATUS status;
 
-    if (Ctx->SmcOpen)
+    if (Ctx->SmcClient.Open)
         return STATUS_SUCCESS;
 
-    status = IoGetDeviceInterfaces(&GUID_DEVINTERFACE_APPLE_SMC, NULL, 0, &symList);
+    status = AppleSmcClientOpen(&Ctx->SmcClient, FILE_READ_DATA | SYNCHRONIZE, FALSE);
     if (!NT_SUCCESS(status))
         return status;
 
-    if (symList == NULL || symList[0] == UNICODE_NULL) {
-        if (symList != NULL)
-            ExFreePool(symList);
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-    }
-
-    RtlInitUnicodeString(&name, symList);
-    InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    RtlZeroMemory(&iosb, sizeof(iosb));
-
-    status = ZwCreateFile(&Ctx->SmcHandle,
-                          FILE_READ_DATA | SYNCHRONIZE,
-                          &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
-                          FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
-    ExFreePool(symList);
-    if (!NT_SUCCESS(status)) {
-        Ctx->SmcHandle = NULL;
-        return status;
-    }
-
-    Ctx->SmcOpen = TRUE;
     SMCS_LOG(DPFLTR_INFO_LEVEL, "opened GUID_DEVINTERFACE_APPLE_SMC\n");
     return STATUS_SUCCESS;
 }
@@ -258,26 +226,18 @@ SmcsReadKey(PSMCS_CONTEXT Ctx, const char Key[4], UCHAR *OutBuf, UCHAR MaxLen, U
 {
     APPLE_SMCGPIO_DIAG_IN in;
     APPLE_SMCGPIO_DIAG_OUT out;
-    IO_STATUS_BLOCK iosb;
     NTSTATUS status;
 
-    if (!Ctx->SmcOpen)
+    if (!Ctx->SmcClient.Open)
         return STATUS_DEVICE_NOT_READY;
 
     RtlZeroMemory(&in, sizeof(in));
-    RtlZeroMemory(&out, sizeof(out));
-    RtlZeroMemory(&iosb, sizeof(iosb));
-
     in.Version  = APPLE_SMCGPIO_DIAG_VERSION;
     in.Function = APPLE_SMCGPIO_DIAG_READ_KEY;
     in.Size     = MaxLen;
     RtlCopyMemory(in.Key, Key, 4);
 
-    status = ZwDeviceIoControlFile(Ctx->SmcHandle, NULL, NULL, NULL, &iosb,
-                                   IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION,
-                                   &in, sizeof(in), &out, sizeof(out));
-    if (status == STATUS_PENDING)
-        status = STATUS_INVALID_DEVICE_STATE;
+    status = AppleSmcClientCallHandle(&Ctx->SmcClient, &in, &out);
     if (!NT_SUCCESS(status))
         return status;
 
@@ -796,11 +756,11 @@ SmcsPollOnce(PSMCS_CONTEXT Ctx)
     uint32_t i;
     NTSTATUS st;
 
-    if (!Ctx->SmcOpen) {
+    if (!Ctx->SmcClient.Open) {
         st = SmcsLinkOpen(Ctx);
         WdfSpinLockAcquire(Ctx->StateLock);
         Ctx->Snap.LastSmcStatus = (int32_t)st;
-        Ctx->Snap.SmcLinkUp     = Ctx->SmcOpen ? 1u : 0u;
+        Ctx->Snap.SmcLinkUp     = Ctx->SmcClient.Open ? 1u : 0u;
         WdfSpinLockRelease(Ctx->StateLock);
         if (!NT_SUCCESS(st))
             return;

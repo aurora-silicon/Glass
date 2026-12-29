@@ -4,20 +4,28 @@
 OS, GPU/DCP startup/retirement effects modeled; production sequencing/lifecycle/ASC
 stop code compiled. No firmware or Windows claim. Create-only artifact directory.
 """
-import argparse,hashlib,json,pathlib,re,subprocess
+import argparse,hashlib,json,pathlib,re,subprocess,sys
 R=pathlib.Path(__file__).resolve().parents[2];H=pathlib.Path(__file__).resolve().parent
+
+sys.path.insert(0, str(H.parent))
+import j813_boot_replay
 
 def pin(p):
  b=p.read_bytes();return {'sha256':hashlib.sha256(b).hexdigest(),'bytes':len(b)}
 def fn(t,n):
- m=re.search(r'(?m)^(?:static )?[^\n]*\b'+n+r'\(',t);assert m,n
- return t[m.start():t.index('\n}\n',m.start())+3]
+ for m in re.finditer(r'(?m)^(?![ \t])(?:static )?[A-Za-z_][^\n;#(]*\b'+n+r'\(',t):
+  brace,semi=t.find('{',m.end()),t.find(';',m.end())
+  if brace!=-1 and (semi==-1 or brace<semi):return t[m.start():t.index('\n}\n',m.start())+3]
+ raise AssertionError(n)
 def mac(t,n):
  m=re.search(r'(?m)^#define '+n+r'\b.*$',t);assert m,n
  return m.group(0)
+def boot_stop_retained_inc(bt):
+ return '\n'.join(j813_boot_replay.stop_retained(bt, fn, mac, cpu_constants=False)) + '\n'
+
 def main():
  a=argparse.ArgumentParser();a.add_argument('--out',type=pathlib.Path,required=True);x=a.parse_args();o=x.out.resolve();o.mkdir(parents=True,exist_ok=False);(o/'cases').mkdir()
- c=R/'drivers/AppleAgxWddm/core';k=R/'drivers/AppleAgxWddm/km';inputs=[k/'AppleAgxWddmUnifiedRender.c',k/'AppleAgxWddm.h',c/'agxw_kmd_wait.h',H/'transaction-e2e.c',H/'transaction-run.py',H/'START-STOP-FAILURES.md',k/'AppleAgxWddm.c',k/'AppleAgxWddmUnifiedGpu.c',c/'agxw_agx3_boot.c',c/'agxw_lifecycle.c',c/'agxw_lifecycle.h',c/'agxw_agx3_boot.h']
+ c=R/'drivers/AppleAgxWddm/core';k=R/'drivers/AppleAgxWddm/km';inputs=[j813_boot_replay.SOURCE,k/'AppleAgxWddmUnifiedRender.c',k/'AppleAgxWddm.h',c/'agxw_kmd_wait.h',H/'transaction-e2e.c',H/'transaction-run.py',H/'START-STOP-FAILURES.md',k/'AppleAgxWddm.c',k/'AppleAgxWddmUnifiedGpu.c',c/'agxw_agx3_boot.c',c/'agxw_boot_common.h',c/'agxw_lifecycle.c',c/'agxw_lifecycle.h',c/'agxw_agx3_boot.h']
  before={str(p):pin(p) for p in inputs}
  # Source fact: in AgxwStartDevice the unified preflight runs, and returns on
  # refusal, before any once-per-boot marker claim. (Boot 157's same-boot
@@ -44,9 +52,9 @@ def main():
  kc='\n'.join(q.read_text() for q in sorted(k.glob('*.c')))
  assert len(re.findall(r'\bAgxwTryFullGpuRestart\(',mt))==2 and len(re.findall(r'\bAgxwRestartAscCpuRetained\(',kc))==2,'ASC restart reachable only through AgxwRestartFromTimeout'
  rt=fn((k/'AppleAgxWddmUnifiedRender.c').read_text(),'AgxwG17RenderTimeout');assert not re.search(r'\bAgxw\w*(?:Asc|Firmware|Restart)\w*\(',rt),'the G17 timeout handler touches no ASC or firmware'
- bt=(c/'agxw_agx3_boot.c').read_text();(o/'transaction-boot.inc').write_text('\n'.join([mac(bt,n) for n in ['BACKSTOP','STOP_WAIT_US','STOP_STEP_US']]+[fn(bt,n) for n in ['ticks','wait_elapsed_us','wait_expired','wait_record','wait_done','wait_timeout','cpu_stop_all','agxw_g17_boot_stop_retained']]))
+ bt=(c/'agxw_agx3_boot.c').read_text();(o/'transaction-boot.inc').write_text(boot_stop_retained_inc(bt))
  cc=pathlib.Path('/opt/homebrew/opt/llvm/bin/clang').resolve();before[str(cc)]=pin(cc)
- cmd=[str(cc),'-std=c17','-Wall','-Wextra','-Werror','-Wno-unused-function','-fsanitize=address,undefined','-g','-I'+str(c),'-I'+str(o),'-I'+str(R/'drivers/AppleAgxGpu/cores/agx-uat-core'),'-MMD','-MF',str(o/'dependencies.d'),'-o',str(o/'workflow'),str(H/'transaction-e2e.c'),str(c/'agxw_lifecycle.c')]
+ cmd=[str(cc),'-std=c17','-Wall','-Wextra','-Werror','-Wno-unused-function','-fsanitize=address,undefined','-g','-I'+str(c),'-I'+str(o),'-I'+str(R/'drivers/AppleAgxWddm/core'),'-MMD','-MF',str(o/'dependencies.d'),'-o',str(o/'workflow'),str(H/'transaction-e2e.c'),str(c/'agxw_lifecycle.c')]
  for name,argv in [('build',cmd),('workflow',[str(o/'workflow'),str(o/'cases')])]:
   p=subprocess.run(argv,capture_output=True,text=True);(o/(name+'.log')).write_text(p.stdout+p.stderr);assert p.returncode==0,(name,p.stderr[-2000:])
  result=json.loads((o/'workflow.log').read_text());assert result['result']=='PASS'

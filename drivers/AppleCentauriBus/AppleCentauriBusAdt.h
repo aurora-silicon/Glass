@@ -72,11 +72,8 @@ AppleCentauriValidateSixWindowGeometry(const uint64_t bases[6])
 }
 
 typedef struct _APPLE_CENTAURI_ADT_PASS0 {
-    uint32_t ChipId;
-    uint32_t CompatChipId;
+    APPLE_ADT_ARMIO_ROOT Root;
     uint32_t IsGen3Apcie;
-    APPLE_ADT_ARMIO_RANGE Ranges[APPLE_ADT_MAX_ARMIO_RANGES];
-    uint32_t RangeCount;
 
     const uint8_t *ApcieReg;
     uint32_t ApcieRegSize;
@@ -108,19 +105,8 @@ AppleCentauriAdtPass0Callback(
     (void)propRawSize;
 
     if (depth == 1u) {
-        if (AppleAdtStrEq(path[1], pathLen[1], "chosen") &&
-            AppleAdtStrEq(propName, 32u, "chip-id") && propSize >= 4u) {
-            uint32_t id = AppleAdtRd32(propVal);
-            if (id >= 0x6000u && id <= 0xffffu)
-                ctx->ChipId = id;
-        } else if (AppleAdtStrEq(path[1], pathLen[1], "arm-io")) {
-            if (AppleAdtStrEq(propName, 32u, "ranges")) {
-                ctx->RangeCount = AppleAdtParseArmIoRanges(
-                    propVal, propSize, ctx->Ranges, APPLE_ADT_MAX_ARMIO_RANGES);
-            } else if (AppleAdtStrEq(propName, 32u, "compatible")) {
-                ctx->CompatChipId = AppleAdtChipIdFromCompatible(propVal, propSize);
-            }
-        }
+        (void)AppleAdtHandleArmIoRootProp(&ctx->Root, path, pathLen, depth,
+                                          propName, propVal, propSize);
         return 1;
     }
 
@@ -275,7 +261,7 @@ AppleCentauriAdtDiscoverWindows(const uint8_t *buf, uint32_t size,
         z[i] = 0u;
 
     (void)AppleAdtWalkProps(buf, size, AppleCentauriAdtPass0Callback, &p0);
-    chipId = p0.ChipId != 0u ? p0.ChipId : p0.CompatChipId;
+    chipId = AppleAdtRootChipId(&p0.Root);
     if (!AppleCentauriIsN1CapableChipId(chipId))
         return 0;
 
@@ -310,15 +296,15 @@ AppleCentauriAdtDiscoverWindows(const uint8_t *buf, uint32_t size,
 
     padBus = p1.GpioBus + (uint64_t)p0.PerstPin * 4ULL;
 
-    bases[0] = AppleAdtTranslateArmIoAddr(p0.Ranges, p0.RangeCount, ecamBus,
+    bases[0] = AppleAdtTranslateArmIoAddr(p0.Root.Ranges, p0.Root.RangeCount, ecamBus,
                                          UINT64_C(0x200000));
-    bases[1] = AppleAdtTranslateArmIoAddr(p0.Ranges, p0.RangeCount, p0.DartBus,
+    bases[1] = AppleAdtTranslateArmIoAddr(p0.Root.Ranges, p0.Root.RangeCount, p0.DartBus,
                                          UINT64_C(0x20000));
-    bases[2] = AppleAdtTranslateArmIoAddr(p0.Ranges, p0.RangeCount, portBus,
+    bases[2] = AppleAdtTranslateArmIoAddr(p0.Root.Ranges, p0.Root.RangeCount, portBus,
                                          UINT64_C(0x4000));
-    bases[3] = AppleAdtTranslateArmIoAddr(p0.Ranges, p0.RangeCount, phyBus,
+    bases[3] = AppleAdtTranslateArmIoAddr(p0.Root.Ranges, p0.Root.RangeCount, phyBus,
                                          UINT64_C(0x1000));
-    bases[4] = AppleAdtTranslateArmIoAddr(p0.Ranges, p0.RangeCount, padBus, 4ULL);
+    bases[4] = AppleAdtTranslateArmIoAddr(p0.Root.Ranges, p0.Root.RangeCount, padBus, 4ULL);
     bases[5] = p0.BarPa;
 
     if (!AppleCentauriValidateSixWindowGeometry(bases))

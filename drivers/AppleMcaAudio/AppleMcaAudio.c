@@ -18,8 +18,8 @@
  * does not include it itself. */
 #include <acpiioct.h>
 
-#include "../AppleAgxGpu/cores/agx-dsd-core/agx_dsd.h"
-#include "../../common/adt/AppleAdtCore.h"
+#include "../../common/acpi/agx_dsd.h"
+#include "../../common/adt/AppleAdtWin.h"
 
 /* {6c1f37e0-2c9a-4b3e-9d1a-51a4e0c6a501} -- AppleMcaAudio telemetry interface */
 DEFINE_GUID(GUID_DEVINTERFACE_APPLE_MCA_AUDIO, 0x6c1f37e0, 0x2c9a, 0x4b3e, 0x9d, 0x1a,
@@ -625,40 +625,23 @@ static int AppleMcaAdtIdentityCallback(const char *const *path,
 
 static VOID AppleMcaReadAdtIdentity(PNTASI_MCA_ADAPTER Adapter)
 {
-    PHYSICAL_ADDRESS pa;
-    PVOID probeMap;
+    APPLE_ADT_WIN_MAP full;
     uint32_t chipId;
-    uint32_t fullSize;
-    PVOID fullMap;
     NTASI_MCA_ADT_IDENTITY_CTX ictx;
-#if defined(_M_ARM64)
-    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
-    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-#else
-    uint64_t adtPa = APPLE_ADT_AURA_EL2_PA;
-#endif
 
-    pa.QuadPart = (LONGLONG)adtPa;
-    probeMap = MmMapIoSpaceEx(pa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
-    if (probeMap == NULL)
-        return;
-
-    chipId = AppleAdtDetectChipId((const uint8_t *)probeMap, APPLE_ADT_PROBE_BYTES);
-    MmUnmapIoSpace(probeMap, APPLE_ADT_PROBE_BYTES);
+    chipId = AppleAdtWinDetectChipId();
     if (chipId == 0u)
         return;
 
     Adapter->AdtChipId = chipId;
-    fullSize = AppleAdtMapBytesForChip(chipId);
-    fullMap = MmMapIoSpaceEx(pa, fullSize, PAGE_READONLY);
-    if (fullMap == NULL)
+    if (!AppleAdtWinMapForChip(chipId, &full))
         return;
 
     RtlZeroMemory(&ictx, sizeof(ictx));
     ictx.Adapter = Adapter;
-    (VOID)AppleAdtWalkProps((const uint8_t *)fullMap, fullSize,
+    (VOID)AppleAdtWalkProps(full.Bytes, full.Size,
                             AppleMcaAdtIdentityCallback, &ictx);
-    MmUnmapIoSpace(fullMap, fullSize);
+    AppleAdtWinUnmap(&full);
 }
 
 /*
