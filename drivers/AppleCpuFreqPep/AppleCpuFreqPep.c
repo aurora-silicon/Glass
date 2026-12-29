@@ -465,7 +465,7 @@ LpmAdtCallback(const char *const *Path, const uint32_t *PathLen, uint32_t Depth,
             q->Mhz = AppleAdtRd32(PropVal);
             q->FoundMhz = TRUE;
         } else if (AppleAdtStrEq(PropName, 32u, "pkg-lpm-power-target")) {
-            q->TargetMw = AppleAdtRd32(PropVal);
+            q->TargetMw = ApplePowerBudgetTargetMw(AppleAdtRd32(PropVal));
             q->FoundTarget = TRUE;
         }
         if (q->FoundMhz && q->FoundTarget)
@@ -490,8 +490,7 @@ ReadLowPowerParamsFromAdt(ULONG *OutMhz, ULONG *OutTargetMw)
     AppleAdtWinUnmap(&adt);
     if (q.Mhz >= 300u && q.Mhz < 100000u)
         *OutMhz = (ULONG)q.Mhz;
-    if (q.TargetMw >= 1000u && q.TargetMw <= 100000u)
-        *OutTargetMw = (ULONG)q.TargetMw;
+    *OutTargetMw = (ULONG)q.TargetMw;
 }
 
 static ULONGLONG

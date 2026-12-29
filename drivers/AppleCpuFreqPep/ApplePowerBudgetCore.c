@@ -395,6 +395,15 @@ ApplePowerBudgetGpuCap(const APPLE_POWER_BUDGET_STATE *State)
 
 /* -- Readings ------------------------------------------------------------- */
 
+/* PB-9 */
+uint32_t
+ApplePowerBudgetTargetMw(uint32_t Raw)
+{
+    const uint32_t mw = (uint32_t)(((uint64_t)Raw * 1000u) >> 24);
+
+    return mw >= 1000u && mw <= 100000u ? mw : 0u;
+}
+
 bool
 ApplePowerBudgetFloatToMw(uint32_t Bits, int32_t *Mw)
 {
