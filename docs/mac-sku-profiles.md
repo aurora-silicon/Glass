@@ -63,7 +63,7 @@ Profiles live in two JSON files with zero driver-list duplication:
    - **`traits`**: reusable hardware capability groups (`wireless-bcm`,
      `wireless-centauri`, `wireless-none`, `input-spi3`, `input-mtp`,
      `audio-mca`, `audio-mca-aop`, `audio-aop`, `camera-sensors`, `usb4`,
-     `sdxc`, `media-accel`, `display-split-legacy`).
+     `sdxc`, `media-accel`).
    - **`soc_families`**: SoC-level defaults (`t8103` through `t8152`, including
      `t8140` A18 Pro) and paired Aura EL2 build hints.
 2. [`tools/profiles/skus.json`](../tools/profiles/skus.json) maps each Mac
@@ -71,6 +71,22 @@ Profiles live in two JSON files with zero driver-list duplication:
    `j804`, `j813`, `j873g`, etc.) to its `family`, `form_factor`, `status`,
    optional `traits` / `exclude_traits` / `exclude_drivers` overrides, aliases,
    and paired `mu_target`.
+
+### Windows installer plan
+
+Run `tools/driver profile show --json -- j813` to inspect a resolved plan.
+Version 1 uses `installer_plan_version` and four ordered lists of driver IDs.
+The installer stages `installer_storage_drivers` and `installer_halext_drivers`
+separately for WinPE, installs `installer_oobe_drivers` during setup and defers
+`installer_post_setup_drivers` until after setup. The storage binding comes
+from `nvme_storage_service`, `nvme_storage_id` and `nvme_boot_sart`.
+
+Edit `installer_driver_stages` in `families.json` to change placement. Each
+selected driver must occur in exactly one stage. The signer and installer
+both expand each ID through `installer_packages`. A normal ID yields one
+package directory. The `installer_package_groups` entry for
+`centauri-wireless` yields the bus, Wi-Fi and Bluetooth packages in order.
+The separate HFP driver has its own stage assignment.
 
 ### Notable Per-SKU Hardware Splits
 

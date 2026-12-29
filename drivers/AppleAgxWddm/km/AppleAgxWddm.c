@@ -723,10 +723,11 @@ static SIZE_T AgxwComputeDynamicApertureSize(PDEVICE_OBJECT PhysicalDeviceObject
  * Windows Settings -> System -> About (AboutSettingsHandlers.dll) skips any
  * DXGI adapter with DedicatedVideoMemory == 0, and games/engines check
  * DedicatedVideoMemory for texture-budget / VRAM-minimum gates. Default scales
- * proportionally to unified OS RAM aligned to 64 MiB: 50% on >= 16 GiB Macs
- * (25% on < 16 GiB to preserve OS headroom), clamped [512 MiB, 32 GiB] and
- * capped at ApertureSegmentSize; override via driver-key DWORD
- * AgxwUmaDedicatedVramMb (0 disables). */
+ * proportionally to unified OS RAM aligned to 64 MiB: 50% on >= 24 GiB Macs
+ * and 25% capped at 4 GiB on < 24 GiB Macs (accounting for ~1.8x 4K->16K UMA
+ * shadow-slab amplification so AAA titles do not exhaust physical RAM and
+ * crash DWM), clamped [512 MiB, 32 GiB] and capped at ApertureSegmentSize;
+ * override via driver-key DWORD AgxwUmaDedicatedVramMb (0 disables). */
 static SIZE_T AgxwComputeUmaDedicatedVramSize(
     PDEVICE_OBJECT PhysicalDeviceObject,
     SIZE_T ApertureSegmentSize)
@@ -735,7 +736,7 @@ static SIZE_T AgxwComputeUmaDedicatedVramSize(
     const UINT64 kDefaultBytes = UINT64_C(512) * 1024u * 1024u;
     const UINT64 kMinOverrideBytes = UINT64_C(64) * 1024u * 1024u;
     const UINT64 kMinAutoBytes = UINT64_C(512) * 1024u * 1024u;
-    const UINT64 kSixteenGiB = UINT64_C(16) * 1024u * 1024u * 1024u;
+    const UINT64 kTwentyFourGiB = UINT64_C(24) * 1024u * 1024u * 1024u;
     const UINT64 kMaxBytes = UINT64_C(32) * 1024u * 1024u * 1024u;
     ULONG overrideMb = 0u;
     UINT64 target = kDefaultBytes;
@@ -771,13 +772,20 @@ static SIZE_T AgxwComputeUmaDedicatedVramSize(
             }
             ExFreePool(ranges);
             if (totalBytes >= kMinAutoBytes * 4u) {
-                /* On >= 16 GiB Apple Silicon Macs (16/18/24/36/48/64/128 GB),
-                 * expose 50% of unified RAM (capped at 32 GiB and ApertureSegmentSize)
-                 * so modern AAA games and Vulkan/DX12 memory budgets see realistic
-                 * VRAM (8..32 GiB) without hitting legacy 4 GiB texture-budget walls. */
-                UINT64 fraction = (totalBytes >= kSixteenGiB)
-                                      ? (totalBytes / 2u)
-                                      : (totalBytes / 4u);
+                /* On >= 24 GiB Macs expose 50% of unified RAM; on <= 18 GiB
+                 * Macs expose 25% capped at 4 GiB (matching 0.1.978.2) because
+                 * 4K->16K UMA shadow slabs amplify locked GPU RAM up to ~2x
+                 * under memory pressure, so advertising > 4 GiB DedicatedVRAM
+                 * on 16-18 GiB Macs causes AAA games to exhaust OS/CPU RAM. */
+                UINT64 fraction;
+                if (totalBytes >= kTwentyFourGiB) {
+                    fraction = totalBytes / 2u;
+                } else {
+                    const UINT64 kSmallMacCap = UINT64_C(4096) * 1024u * 1024u;
+                    fraction = totalBytes / 4u;
+                    if (fraction > kSmallMacCap)
+                        fraction = kSmallMacCap;
+                }
                 target = fraction & ~(kAlign - 1u);
                 if (target < kMinAutoBytes)
                     target = kMinAutoBytes;

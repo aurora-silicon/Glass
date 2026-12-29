@@ -85,7 +85,12 @@ LARGE_INTEGER KeQueryPerformanceCounter(PLARGE_INTEGER frequency)
     return v;
 }
 ULONG64 KeQueryInterruptTime(void) { return (ULONG64)M.qpc; }
-ULONG64 _ReadStatusReg(int reg) { (void)reg; return (ULONG64)(M.qpc * 24); }
+ULONG64 _ReadStatusReg(int reg)
+{
+    if (reg == ARM64_CNTFRQ_EL0)
+        return UINT64_C(24000000);
+    return (ULONG64)(M.qpc * 24);
+}
 NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE mode, BOOLEAN alertable, PLARGE_INTEGER interval)
 {
     (void)mode; (void)alertable;
@@ -111,6 +116,19 @@ BOOLEAN KeCancelTimer(PKTIMER timer) { (void)timer; return FALSE; }
 void KeInitializeDpc(PRKDPC dpc, PKDEFERRED_ROUTINE routine, PVOID context)
 { dpc->routine = (void *)routine; dpc->context = context; }
 void KeFlushQueuedDpcs(void) {}
+void KeInitializeSpinLock(PKSPIN_LOCK lock) { if (lock) *lock = 0u; }
+void KeAcquireSpinLock(PKSPIN_LOCK lock, PKIRQL old_irql) { (void)lock; if (old_irql) *old_irql = (KIRQL)M.irql; }
+void KeReleaseSpinLock(PKSPIN_LOCK lock, KIRQL old_irql) { (void)lock; (void)old_irql; }
+void KeInitializeEvent(PKEVENT event, EVENT_TYPE type, BOOLEAN state)
+{ (void)type; if (event) event->cookie = (void *)(uintptr_t)state; }
+void KeClearEvent(PKEVENT event) { if (event) event->cookie = NULL; }
+LONG KeSetEvent(PKEVENT event, KPRIORITY increment, BOOLEAN wait)
+{ (void)increment; (void)wait; LONG o = event && event->cookie ? 1 : 0; if (event) event->cookie = (void *)(uintptr_t)1u; return o; }
+void KeSetImportanceDpc(PRKDPC dpc, KDPC_IMPORTANCE importance) { (void)dpc; (void)importance; }
+BOOLEAN KeInsertQueueDpc(PRKDPC dpc, PVOID arg1, PVOID arg2) { (void)dpc; (void)arg1; (void)arg2; return TRUE; }
+void KeStallExecutionProcessor(ULONG microseconds) { M.qpc += (LONG64)microseconds * 10; }
+PKTHREAD KeGetCurrentThread(void) { return (PKTHREAD)(uintptr_t)1u; }
+KPRIORITY KeSetPriorityThread(PKTHREAD thread, KPRIORITY priority) { (void)thread; return priority; }
 void ExInitializeRundownProtection(PEX_RUNDOWN_REF r) { (void)r; }
 BOOLEAN ExAcquireRundownProtection(PEX_RUNDOWN_REF r) { (void)r; return TRUE; }
 void ExReleaseRundownProtection(PEX_RUNDOWN_REF r) { (void)r; }
@@ -193,6 +211,26 @@ VOID AgxwDereferenceDisplayAllocation(PAGXW_ADAPTER Adapter, HANDLE AllocationHa
 }
 VOID AgxwDisplaySetAllocationScanoutActive(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle, BOOLEAN Active)
 { (void)Adapter; (void)AllocationHandle; (void)Active; }
+BOOLEAN AgxwDisplayAllocationIsPrimary(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle)
+{
+    FLIPS_ALLOC *a = fa_of(AllocationHandle);
+    (void)Adapter;
+    return a != NULL && a->live;
+}
+VOID AgxwDisplayQuiesceSnapshotTelemetry(PAGXW_ADAPTER Adapter, BOOLEAN FreeState)
+{
+    if (Adapter != NULL && FreeState && Adapter->DisplaySnapshotTelemetry != NULL) {
+        free(Adapter->DisplaySnapshotTelemetry);
+        Adapter->DisplaySnapshotTelemetry = NULL;
+    }
+}
+VOID AgxwDisplayStopThread(PAGXW_ADAPTER Adapter, BOOLEAN FreeState)
+{
+    if (Adapter != NULL && FreeState && Adapter->DisplayFlipThread != NULL) {
+        free(Adapter->DisplayFlipThread);
+        Adapter->DisplayFlipThread = NULL;
+    }
+}
 /* The real one (Memory.c:15001-15071) ends an APERTURE reference's hold on its ledger entry and zeroes every
  * retained reference; a snapshot slot's reference holds no aperture entry. */
 VOID AgxwDereferenceDisplayPhysicalPagesLocked(PAGXW_ADAPTER Adapter, PAGXW_DISPLAY_PHYSICAL_REFERENCE References,
@@ -235,7 +273,14 @@ static NTSTATUS DcpRetired(PVOID c, APPLE_DISPLAY_SCANOUT_HANDLE h, uint32_t *r)
  * worker and the park DPC are only named (work items, the DPC). */
 static VOID AgxwDisplayFlipWorker(PVOID Context) { (void)Context; }
 static VOID AgxwDisplayResyncWorker(PVOID Context) { (void)Context; }
+static VOID AgxwDisplaySnapshotTelemetryWorker(PVOID Context) { (void)Context; }
 static VOID AgxwDisplayParkDpc(PKDPC Dpc, PVOID Context, PVOID A1, PVOID A2) { (void)Dpc; (void)Context; (void)A1; (void)A2; }
+static volatile LONG64 g_AgxwVsyncNextDueQpc;
+static KSPIN_LOCK g_AgxwVsyncScheduleLock;
+static VOID AgxwDisplayVsyncArmFromNow(PAGXW_ADAPTER Adapter, LONG Period100ns) { (void)Adapter; (void)Period100ns; }
+static BOOLEAN AgxwDisplayLive(const AGXW_ADAPTER *Adapter) { return Adapter != NULL && Adapter->Started && !Adapter->Stopping; }
+VOID AppleDisplayLibraryGetActiveSourceMode(const APPLE_DISPLAY_DEVICE *Device, uint32_t *WidthOut, uint32_t *HeightOut)
+{ (void)Device; if (WidthOut) *WidthOut = 0u; if (HeightOut) *HeightOut = 0u; }
 BOOLEAN AgxwCompletionQueueServiceDpc(PAGXW_ADAPTER Adapter) { (void)Adapter; M.service_requests++; return TRUE; }
 BOOLEAN AgxwCompletionQueueDpc(PAGXW_ADAPTER Adapter) { (void)Adapter; M.completion_dpcs++; return TRUE; }
 VOID AgxwWriteSetAddressTrace(PAGXW_ADAPTER Adapter, enum agxw_diagnostics_persistence_reason Reason)

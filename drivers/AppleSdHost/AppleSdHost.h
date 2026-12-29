@@ -21,7 +21,7 @@
 /* Bump on every change that alters behaviour or the telemetry layout, and
  * change AppleSdHost.inx's DriverVer in the same commit.  This repo has twice
  * paid for a changed package under an unchanged stamp. */
-#define APPLE_SDHOST_DRIVER_REVISION 0x00330C00u /* 0.51.12.0 */
+#define APPLE_SDHOST_DRIVER_REVISION 0x00330C01u /* 0.51.12.1 */
 
 /* Explicit legacy J414s/T8110 dart-apcie1 physical base, used ONLY when
  * NtasiSdHostDartMode == 3 (explicit legacy fallback for J414s boots without

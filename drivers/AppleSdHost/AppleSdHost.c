@@ -80,7 +80,7 @@
  */
 
 #include "AppleSdHost.h"
-#include "AppleAdtCore.h"
+#include "AppleAdtWin.h"
 
 #include <initguid.h>
 #include <wdmguid.h>
@@ -745,46 +745,19 @@ static VOID AppleSdHostProgramHighSpeedPll(PAPPLE_SDHOST_SLOT Slot,
 
 static VOID AppleSdHostDiscoverDartFromAdt(PAPPLE_SDHOST_SLOT Slot)
 {
-    PHYSICAL_ADDRESS adtPhys;
-    uint64_t adtPa;
-    const uint8_t *probe;
-    const uint8_t *fullAdt;
-    uint32_t chipId;
-    uint32_t mapBytes;
+    APPLE_ADT_WIN_MAP fullAdt;
     APPLE_ADT_SDXC_DART_INFO info;
 
     Slot->DartPhysicalBase = 0ULL;
     Slot->DartDiscoverySource = APPLE_SDHOST_DART_SOURCE_NONE;
     Slot->DartIsT8110 = FALSE;
 
-#if defined(_M_ARM64)
-    adtPa = AppleAdtAuraEl2PaFromMmfr0(
-        (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0)));
-#else
-    adtPa = APPLE_ADT_AURA_EL2_PA_42BIT;
-#endif
-    adtPhys.QuadPart = (LONGLONG)adtPa;
-
-    probe = (const uint8_t *)MmMapIoSpaceEx(
-        adtPhys, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
-    if (probe == NULL) {
-        return;
-    }
-    chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
-    MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
-    if (chipId == 0u) {
-        return;
-    }
-
-    mapBytes = AppleAdtMapBytesForChip(chipId);
-    fullAdt = (const uint8_t *)MmMapIoSpaceEx(
-        adtPhys, mapBytes, PAGE_READONLY);
-    if (fullAdt == NULL) {
+    if (!AppleAdtWinMapLive(&fullAdt)) {
         return;
     }
 
     RtlZeroMemory(&info, sizeof(info));
-    if (AppleAdtQuerySdxcDart(fullAdt, mapBytes, &info) &&
+    if (AppleAdtQuerySdxcDart(fullAdt.Bytes, fullAdt.Size, &info) &&
         info.Found != 0u &&
         info.IsT8110 != 0u &&
         info.DartPa != 0ULL) {
@@ -793,7 +766,7 @@ static VOID AppleSdHostDiscoverDartFromAdt(PAPPLE_SDHOST_SLOT Slot)
         Slot->DartDiscoverySource = APPLE_SDHOST_DART_SOURCE_LIVE_ADT;
     }
 
-    MmUnmapIoSpace((PVOID)fullAdt, mapBytes);
+    AppleAdtWinUnmap(&fullAdt);
 }
 
 static VOID AppleSdHostProbeDart(PAPPLE_SDHOST_SLOT Slot)

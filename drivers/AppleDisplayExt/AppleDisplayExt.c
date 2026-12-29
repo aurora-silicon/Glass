@@ -17,22 +17,22 @@
 #include <string.h>
 #include <ntstrsafe.h>
 
-#include "AppleAdtCore.h"
+#include "AppleAdtWin.h"
 #include "AppleDisplayExtIoctl.h"
 #include "../AppleTypeC/AppleTypeCIoctl.h"
-#include "../AppleDisplay/AppleDisplayDartPlatform.h"
+#include "../../common/display/AppleDisplayDartPlatform.h"
 #include "../AppleRtkit/AppleAscCore.h"
 #include "../AppleRtkit/AppleRtkitCore.h"
 #include "../AppleRtkit/AppleRtkitRuntimeCore.h"
 #include "../AppleRtkit/AppleAfkCore.h"
 #include "../AppleRtkit/AppleAfkRuntimeCore.h"
-#include "../AppleDcp/AppleDcpRtkitTransportCore.h"
-#include "../AppleDcp/AppleDcpAfkTransportCore.h"
-#include "../AppleDcp/AppleDcpServiceCore.h"
-#include "../AppleDcp/AppleDcpIbootCore.h"
-#include "../AppleDcp/AppleDcpIbootRuntimeCore.h"
-#include "../AppleDcp/AppleDcpDptxCore.h"
-#include "../AppleDcp/AppleDcpAvAudioCore.h"
+#include "../../common/dcp/AppleDcpRtkitTransportCore.h"
+#include "../../common/dcp/AppleDcpAfkTransportCore.h"
+#include "../../common/dcp/AppleDcpServiceCore.h"
+#include "../../common/dcp/AppleDcpIbootCore.h"
+#include "../../common/dcp/AppleDcpIbootRuntimeCore.h"
+#include "../../common/dcp/AppleDcpDptxCore.h"
+#include "../../common/dcp/AppleDcpAvAudioCore.h"
 #include "../../common/dcp/AppleDcpExtBridge.h"
 #include "../../include/AppleSocSleepGate.h"
 #include "AppleDisplayExtSleepCore.h"
@@ -3458,11 +3458,8 @@ static VOID DispExtPublishHwTelemetry(_In_ PDISPEXT_CONTEXT Ctx)
 
 static VOID DispExtEnsureAdtScanned(_Inout_ PDISPEXT_DEVICE Dev)
 {
-    PHYSICAL_ADDRESS AdtPa;
-    const uint8_t *AdtProbe;
-    const uint8_t *AdtFull;
+    APPLE_ADT_WIN_MAP AdtFull;
     DISPEXT_ADT_SCAN *Scan;
-    uint32_t FullSize;
     uint32_t s;
 
     if (Dev->AdtScanned) {
@@ -3470,31 +3467,16 @@ static VOID DispExtEnsureAdtScanned(_Inout_ PDISPEXT_DEVICE Dev)
     }
     Dev->AdtScanned = TRUE;
 
-    /* Live Aura EL2 ADT (36-bit M1/M2 or 42-bit M1 Pro/Max - M6) */
-#if defined(_M_ARM64)
-    {
-        uint64_t Mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
-        AdtPa.QuadPart = (LONGLONG)AppleAdtAuraEl2PaFromMmfr0(Mmfr0);
-    }
-#else
-    AdtPa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
-#endif
-    AdtProbe = (const uint8_t *)MmMapIoSpaceEx(AdtPa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
-    if (AdtProbe != NULL) {
-        Dev->ChipId = AppleAdtDetectChipId(AdtProbe, APPLE_ADT_PROBE_BYTES);
-        MmUnmapIoSpace((PVOID)AdtProbe, APPLE_ADT_PROBE_BYTES);
-    }
+    Dev->ChipId = AppleAdtWinDetectChipId();
     if (Dev->ChipId == 0u) {
         return;
     }
 
-    FullSize = AppleAdtMapBytesForChip(Dev->ChipId);
-    AdtFull = (const uint8_t *)MmMapIoSpaceEx(AdtPa, FullSize, PAGE_READONLY);
-    if (AdtFull == NULL) {
+    if (!AppleAdtWinMapForChip(Dev->ChipId, &AdtFull)) {
         return;
     }
     Scan = (DISPEXT_ADT_SCAN *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*Scan), DISPEXT_TAG);
-    if (Scan != NULL && AppleAdtWalkProps(AdtFull, FullSize, DispExtAdtScanCallback, Scan)) {
+    if (Scan != NULL && AppleAdtWalkProps(AdtFull.Bytes, AdtFull.Size, DispExtAdtScanCallback, Scan)) {
         for (s = 0u; s < DISPEXT_ADT_MAX_SLOTS; s++) {
             const DISPEXT_ADT_SLOT *Src = &Scan->Slots[s];
             DISPEXT_RESOLVED_SLOT *Dst = &Dev->AdtSlots[s];
@@ -3522,7 +3504,7 @@ static VOID DispExtEnsureAdtScanned(_Inout_ PDISPEXT_DEVICE Dev)
             Dst->DispDartSid     = Src->DispDartSid;
             if (Src->PowerGateId != 0u) {
                 Dst->PmgrPsCount = AppleAdtResolvePmgrPsChain(
-                    AdtFull, FullSize, Src->PowerGateId, Dst->PmgrPsPas, APPLE_ADT_PMGR_MAX_CHAIN);
+                    AdtFull.Bytes, AdtFull.Size, Src->PowerGateId, Dst->PmgrPsPas, APPLE_ADT_PMGR_MAX_CHAIN);
             }
             Dev->AdtValidSlotCount++;
         }
@@ -3530,7 +3512,7 @@ static VOID DispExtEnsureAdtScanned(_Inout_ PDISPEXT_DEVICE Dev)
     if (Scan != NULL) {
         ExFreePoolWithTag(Scan, DISPEXT_TAG);
     }
-    MmUnmapIoSpace((PVOID)AdtFull, FullSize);
+    AppleAdtWinUnmap(&AdtFull);
 }
 
 /* The dcpext slot a USB-C port is routed to, as AppleTypeC and Mu program the crossbar. */

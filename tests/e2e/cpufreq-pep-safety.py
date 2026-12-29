@@ -597,6 +597,7 @@ def main() -> int:
     # every registered CPU (otherwise one CPU's WFI counts as platform idle), must not write the
     # OS-owned DependencyArrayCount, and must report measured residency, not a scaled count.
     pep_src = (REPO / "drivers" / "AppleCpuFreqPep" / "AppleCpuFreqPep.c").read_text()
+    adt_win_src = (REPO / "common" / "adt" / "AppleAdtWin.h").read_text()
     platform_rules = {
         "dependency per registered CPU": "DependencyArray[used].TargetProcessor = gCpus[i].KernelHandle" in pep_src,
         "DependencyArrayCount is read only": "DependencyArrayCount =" not in pep_src,
@@ -604,8 +605,9 @@ def main() -> int:
         "every idle exit ends the interval": pep_src.count("PlatformIdleLeave();") >= 2,
         "interval starts only for platform state 0": "InterlockedExchange64(&gPlatformIdleStart, (LONG64)ReadGenericTimerCount())" in pep_src,
         "FM-PEP-1: ReadLowPowerParamsFromAdt uses AppleAdtAuraEl2PaFromMmfr0": (
-            "AppleAdtAuraEl2PaFromMmfr0" in pep_src
-            and (pep_src.count("AppleAdtAuraEl2PaFromMmfr0") >= 2 or pep_src.count("ReadAuraAdtPa()") >= 2)
+            "AppleAdtWin.h" in pep_src
+            and "AppleAdtAuraEl2PaFromMmfr0" in adt_win_src
+            and pep_src.count("AppleAdtWinMapForChip(") >= 3
             and "pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;" not in pep_src
         ),
         "FM-PEP-2: Thermal/LPM thread pauses on DisplayOff || LowPowerEpoch": "AppleCpuFreqSleepShouldPausePoll(" in pep_src,

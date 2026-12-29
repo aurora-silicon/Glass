@@ -23,7 +23,7 @@ readobj=${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
 # A stale DriverVer makes dism silently keep an older package on an offline
 # image, so the exact stamp is part of the contract, not a nicety.  AppleDart
 # shipped 0.4.0.0 twice with different .sys bytes and dism kept the old image.
-expected_driver_ver=${NTASI_SMC_BATTERY_DRIVER_VER:-08/01/2026,0.4.0.0}
+expected_driver_ver=${NTASI_SMC_BATTERY_DRIVER_VER:-12/27/2026,0.5.4.5}
 
 for required in "$manifest" \
     "$stage/package/AppleSmcBattery.inf" "$stage/package/AppleSmcBattery.sys" \

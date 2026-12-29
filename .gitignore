@@ -61,4 +61,3 @@ screen-*.jpg
 
 # Local scratch output
 /aop-mic-safe-profile.patch
-/drivers/AppleAgxGpu/cores/agx-cmdstream-core/test_agx_notifier_threshold

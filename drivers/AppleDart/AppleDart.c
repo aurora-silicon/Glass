@@ -49,6 +49,7 @@
 
 #include "AppleDart.h"
 #include "AppleDartAdtDiscovery.h"
+#include "../../common/adt/AppleAdtWin.h"
 
 #include <acpiioct.h>
 #if defined(_M_ARM64) || defined(__aarch64__)
@@ -683,31 +684,13 @@ AppleDartDiscoverAdtDartBases(
     RtlZeroMemory(Inventory, sizeof(*Inventory));
 #if defined(_M_ARM64) || defined(__aarch64__)
     {
-        PHYSICAL_ADDRESS adtPhys;
-        uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
-        uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-        const uint8_t *probe;
-        const uint8_t *full;
-        uint32_t chipId;
-        uint32_t mapBytes;
+        APPLE_ADT_WIN_MAP adt;
         int found;
 
-        adtPhys.QuadPart = (LONGLONG)adtPa;
-        probe = (const uint8_t *)MmMapIoSpaceEx(
-            adtPhys, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
-        if (probe == NULL)
+        if (!AppleAdtWinMapLive(&adt))
             return FALSE;
-        chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
-        MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
-        if (chipId == 0u)
-            return FALSE;
-
-        mapBytes = AppleAdtMapBytesForChip(chipId);
-        full = (const uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
-        if (full == NULL)
-            return FALSE;
-        found = AppleDartAdtDiscoverAll(full, mapBytes, Inventory);
-        MmUnmapIoSpace((PVOID)full, mapBytes);
+        found = AppleDartAdtDiscoverAll(adt.Bytes, adt.Size, Inventory);
+        AppleAdtWinUnmap(&adt);
         return found != 0 ? TRUE : FALSE;
     }
 #else

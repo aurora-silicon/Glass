@@ -70,11 +70,7 @@ typedef struct _APPLE_AVE_ADT_WALK_CTX {
     const char *DartNodeName;
     const char *DartFallbackName;
 
-    uint32_t ChosenChipId;
-    uint32_t CompatChipId;
-
-    uint32_t RangeCount;
-    APPLE_ADT_ARMIO_RANGE Ranges[APPLE_ADT_MAX_ARMIO_RANGES];
+    APPLE_ADT_ARMIO_ROOT Root;
 
     uint32_t AveMatchedExact;
     uint32_t HasCoproc;
@@ -95,35 +91,12 @@ typedef struct _APPLE_AVE_ADT_WALK_CTX {
     uint64_t Dart1Bus;
     uint64_t Dart1Size;
 
-    uint32_t PmgrIsPmgr2;
-    uint32_t PmgrIsPmgr1;
-    uint32_t PmgrRegCount;
-    uint64_t PmgrRegBus[APPLE_AVE_ADT_MAX_PMGR_REGS];
-    uint64_t PmgrRegSize[APPLE_AVE_ADT_MAX_PMGR_REGS];
+    APPLE_ADT_PMGR_BANKS Pmgr;
 
     uint32_t HasPmgrChild;
     uint64_t PmgrChildBus;
     uint64_t PmgrChildSize;
 } APPLE_AVE_ADT_WALK_CTX;
-
-static __inline int
-AppleAveAdtCompatHasPrefix(const uint8_t *value, uint32_t size, const char *prefix)
-{
-    uint32_t start = 0u;
-    if (!value || size == 0u || !prefix || prefix[0] == '\0')
-        return 0;
-    for (uint32_t end = 0u; ; ++end) {
-        if (end == size || value[end] == 0u) {
-            if (end > start &&
-                AppleAdtHasPrefix((const char *)value + start, end - start, prefix))
-                return 1;
-            if (end == size)
-                break;
-            start = end + 1u;
-        }
-    }
-    return 0;
-}
 
 /*
  * Fail-closed SoC classifier for AVE firmware ABI support.
@@ -158,20 +131,8 @@ AppleAveAdtWalkCallback(
     (void)propRawSize;
 
     if (depth == 1u) {
-        if (AppleAdtStrEq(path[1], pathLen[1], "chosen")) {
-            if (AppleAdtStrEq(propName, 32u, "chip-id") && propSize >= 4u) {
-                uint32_t c = AppleAdtRd32(propVal);
-                if (c >= 0x6000u && c <= 0xFFFFu)
-                    w->ChosenChipId = c;
-            }
-        } else if (AppleAdtStrEq(path[1], pathLen[1], "arm-io")) {
-            if (AppleAdtStrEq(propName, 32u, "compatible")) {
-                w->CompatChipId = AppleAdtChipIdFromCompatible(propVal, propSize);
-            } else if (AppleAdtStrEq(propName, 32u, "ranges") && propSize >= 24u) {
-                w->RangeCount = AppleAdtParseArmIoRanges(
-                    propVal, propSize, w->Ranges, APPLE_ADT_MAX_ARMIO_RANGES);
-            }
-        }
+        (void)AppleAdtHandleArmIoRootProp(&w->Root, path, pathLen, depth,
+                                          propName, propVal, propSize);
         return 1;
     }
 
@@ -226,22 +187,7 @@ AppleAveAdtWalkCallback(
             }
         }
     } else if (AppleAdtStrEq(path[2], pathLen[2], "pmgr")) {
-        if (AppleAdtStrEq(propName, 32u, "compatible")) {
-            if (AppleAveAdtCompatHasPrefix(propVal, propSize, "pmgr2,"))
-                w->PmgrIsPmgr2 = 1u;
-            if (AppleAveAdtCompatHasPrefix(propVal, propSize, "pmgr1,"))
-                w->PmgrIsPmgr1 = 1u;
-        } else if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u &&
-                   w->PmgrRegCount == 0u) {
-            uint32_t n = propSize / 16u;
-            if (n > APPLE_AVE_ADT_MAX_PMGR_REGS)
-                n = APPLE_AVE_ADT_MAX_PMGR_REGS;
-            for (uint32_t i = 0u; i < n; ++i) {
-                w->PmgrRegBus[i] = AppleAdtRd64(propVal + (size_t)i * 16u);
-                w->PmgrRegSize[i] = AppleAdtRd64(propVal + (size_t)i * 16u + 8u);
-            }
-            w->PmgrRegCount = n;
-        }
+        AppleAdtHandlePmgrProp(&w->Pmgr, propName, propVal, propSize);
     } else if (AppleAdtStrEq(path[2], pathLen[2], "pmgr-child")) {
         if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u && !w->HasPmgrChild) {
             w->PmgrChildBus = AppleAdtRd64(propVal + 0u);
@@ -289,12 +235,12 @@ AppleAveAdtQueryEngineMmio(
     if (!AppleAdtWalkProps(buf, size, AppleAveAdtWalkCallback, &w))
         return 0;
 
-    out->ChipId = (w.ChosenChipId != 0u) ? w.ChosenChipId : w.CompatChipId;
-    out->PmgrIsPmgr2 = w.PmgrIsPmgr2;
-    out->PmgrIsPmgr1 = w.PmgrIsPmgr1;
+    out->ChipId = AppleAdtRootChipId(&w.Root);
+    out->PmgrIsPmgr2 = w.Pmgr.IsPmgr2;
+    out->PmgrIsPmgr1 = w.Pmgr.IsPmgr1;
 
     if (w.HasCoproc && w.CoprocSize >= 0x400000ULL && w.CoprocSize <= 0x1000000ULL) {
-        uint64_t pa = AppleAdtTranslateArmIoAddr(w.Ranges, w.RangeCount, w.CoprocBus, w.CoprocSize);
+        uint64_t pa = AppleAdtTranslateArmIoAddr(w.Root.Ranges, w.Root.RangeCount, w.CoprocBus, w.CoprocSize);
         if (pa != 0ULL && (pa & 0x3FFFULL) == 0ULL) {
             out->CoprocPa = pa;
             out->CoprocSize = w.CoprocSize;
@@ -303,7 +249,7 @@ AppleAveAdtQueryEngineMmio(
     }
 
     if (w.HasMbox && w.MboxSize >= 0x4000ULL && w.MboxSize <= 0x10000ULL) {
-        uint64_t pa = AppleAdtTranslateArmIoAddr(w.Ranges, w.RangeCount, w.MboxBus, w.MboxSize);
+        uint64_t pa = AppleAdtTranslateArmIoAddr(w.Root.Ranges, w.Root.RangeCount, w.MboxBus, w.MboxSize);
         if (pa != 0ULL && (pa & 0x3FFFULL) == 0ULL) {
             out->MboxPa = pa;
             out->MboxSize = w.MboxSize;
@@ -312,7 +258,7 @@ AppleAveAdtQueryEngineMmio(
     }
 
     if (w.HasAvePmgr) {
-        uint64_t pa = AppleAdtTranslateArmIoAddr(w.Ranges, w.RangeCount, w.AvePmgrBus, w.AvePmgrSize);
+        uint64_t pa = AppleAdtTranslateArmIoAddr(w.Root.Ranges, w.Root.RangeCount, w.AvePmgrBus, w.AvePmgrSize);
         if (pa != 0ULL) {
             out->AvePmgrRegPa = pa;
             out->AvePmgrRegSize = w.AvePmgrSize;
@@ -321,7 +267,7 @@ AppleAveAdtQueryEngineMmio(
     }
 
     if (w.HasDart0 && w.Dart0Size >= 0x4000ULL) {
-        uint64_t pa = AppleAdtTranslateArmIoAddr(w.Ranges, w.RangeCount, w.Dart0Bus, w.Dart0Size);
+        uint64_t pa = AppleAdtTranslateArmIoAddr(w.Root.Ranges, w.Root.RangeCount, w.Dart0Bus, w.Dart0Size);
         if (pa != 0ULL && (pa & 0x3FFFULL) == 0ULL) {
             out->Dart0Pa = pa;
             out->Dart0Size = w.Dart0Size;
@@ -330,7 +276,7 @@ AppleAveAdtQueryEngineMmio(
     }
 
     if (w.HasDart1 && w.Dart1Size >= 0x4000ULL) {
-        uint64_t pa = AppleAdtTranslateArmIoAddr(w.Ranges, w.RangeCount, w.Dart1Bus, w.Dart1Size);
+        uint64_t pa = AppleAdtTranslateArmIoAddr(w.Root.Ranges, w.Root.RangeCount, w.Dart1Bus, w.Dart1Size);
         if (pa != 0ULL && (pa & 0x3FFFULL) == 0ULL) {
             out->Dart1Pa = pa;
             out->Dart1Size = w.Dart1Size;
@@ -338,22 +284,14 @@ AppleAveAdtQueryEngineMmio(
         }
     }
 
-    for (uint32_t i = 0u; i < w.PmgrRegCount; ++i) {
-        uint64_t sz = w.PmgrRegSize[i];
-        if (sz < 0x1000ULL)
-            continue;
-        uint64_t pa = AppleAdtTranslateArmIoAddr(w.Ranges, w.RangeCount, w.PmgrRegBus[i], sz);
-        if (pa != 0ULL && (pa & 0x3FFFULL) == 0ULL) {
-            out->PmgrRegPa[out->PmgrRegCount] = pa;
-            out->PmgrRegSize[out->PmgrRegCount] = sz;
-            out->PmgrRegCount++;
-        }
-    }
+    out->PmgrRegCount = AppleAdtTranslatePmgrBanks(
+        &w.Pmgr, w.Root.Ranges, w.Root.RangeCount,
+        out->PmgrRegPa, out->PmgrRegSize, APPLE_AVE_ADT_MAX_PMGR_REGS);
     if (out->PmgrRegCount > 0u)
         out->ValidMask |= APPLE_AVE_ADT_RES_PMGR;
 
     if (w.HasPmgrChild && w.PmgrChildSize >= 0x4000ULL) {
-        uint64_t pa = AppleAdtTranslateArmIoAddr(w.Ranges, w.RangeCount,
+        uint64_t pa = AppleAdtTranslateArmIoAddr(w.Root.Ranges, w.Root.RangeCount,
                                                 w.PmgrChildBus, w.PmgrChildSize);
         if (pa != 0ULL && (pa & 0x3FFFULL) == 0ULL) {
             out->PmgrChildPa = pa;

@@ -733,7 +733,51 @@ struct agxw_g17_boot {
     uint32_t profile;
     struct agxw_g17_recovery recovery;
     struct agxw_g17_recovery_log recovery_log;
+    /* Bound once at agxw_g17_boot_run() (resolved via config if zero-init). */
+    const struct agxw_boot_backend_ops *backend_ops;
 };
+
+struct agxw_g15_recover_diag;
+struct agxw_g17_gpu_off_result;
+struct agxw_g17_stopped_regs;
+struct agxw_g17_perf_snapshot;
+
+struct agxw_boot_backend_ops {
+    const char *name;
+    uint32_t default_pstate_cap_fallback;
+    uint8_t is_v27_recoverable;
+    uint8_t is_m5_regionc_dvfs;
+    uint8_t supports_soc_sleep;
+    uint8_t pad;
+    int (*run)(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,
+               const struct agxw_g17_boot_config *config);
+    uint32_t (*power_lost)(struct agxw_g17_boot *b);
+    int (*poll)(struct agxw_g17_boot *b);
+    int (*reports_pending)(struct agxw_g17_boot *b);
+    int (*reports_need_wake)(struct agxw_g17_boot *b);
+    int (*send_control)(struct agxw_g17_boot *b, uint32_t role, uint64_t payload);
+    int (*publish_context)(struct agxw_g17_boot *b, uint32_t ctx, uint64_t ttb0, uint64_t ttb1);
+    int (*replace_context)(struct agxw_g17_boot *b, uint32_t ctx, uint64_t ttb0, uint64_t ttb1);
+    int (*redirect_context)(struct agxw_g17_boot *b, uint32_t ctx, uint64_t ttb0, uint64_t ttb1);
+    void (*fault)(struct agxw_g17_boot *b, int status, uint64_t detail);
+    int (*stop_retained)(struct agxw_g17_boot *b);
+    int (*gpu_off)(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_result *out);
+    int (*set_effort)(struct agxw_g17_boot *b, uint32_t effort);
+    int (*set_pstate_cap)(struct agxw_g17_boot *b, uint32_t cap_x100, uint32_t power_cap_mw);
+    int (*read_perf)(const struct agxw_g17_boot *b, struct agxw_g17_perf_snapshot *out);
+    void (*read_stopped)(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out);
+    void (*read_live)(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out);
+    /* Optional recovery / diagnostics hooks (used by UnifiedRender). */
+    struct agxw_g15_recover_diag *(*recover_diag)(struct agxw_g17_boot *b);
+    uint32_t (*phase)(const struct agxw_g17_boot *b);
+    int (*halted)(struct agxw_g17_boot *b);
+    int (*recover)(struct agxw_g17_boot *b);
+    void (*copy_xray)(const struct agxw_g17_boot *b, uint8_t *dst, size_t dst_cap);
+};
+
+const struct agxw_boot_backend_ops *agxw_boot_backend_for_config(
+    const struct agxw_g17_boot_config *config);
+const struct agxw_boot_backend_ops *agxw_boot_ops(const struct agxw_g17_boot *boot);
 
 /* GPU registers read after a failure, once both CPUs are stopped (items
  * 48-50; the list is Linux read-m5-stopped-ksm.py's, verified on M5). */

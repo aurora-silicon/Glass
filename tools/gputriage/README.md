@@ -9,7 +9,20 @@ Read-only. Nothing here reboots, restarts a devnode, or touches DCP state.
 | `pull-telemetry.sh` | Pulls an AppleDisplay REG_BINARY record off the live devnode and decodes it locally. |
 | `agx-probe.sh` | Rebuilds + deploys the AGX diagnostics probe and reads the paging/CDD record. |
 | `fb-capture.sh` | Captures the real DCP scanout buffer via Aura hv and says whether it has any pixels. |
+| `d3d11selftest/repeat-flip.ps1` | Runs 12 native-resolution D3D11 flip chains in separate processes and records each result. |
 | `edge-structured-probe.ps1` | Starts one isolated Edge instance on the interactive desktop and records CDP, WebGL, WebGPU and GPU-process evidence as JSON. |
+
+## D3D11 swap-chain lifetime
+
+Put `repeat-flip.ps1` and the ARM64 `fspresent.exe` built by
+`d3d11-selftest.sh` in the same folder. From the interactive Windows desktop run
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\repeat-flip.ps1
+
+Each launch uses a borderless window at the primary display's native resolution.
+The log records the probe hash, adapter, swap-chain results and present counts.
+Check for 60 presents on every launch. A successful blt fallback after a failed
+flip still fails this test, even when the probe exits with code zero.
 
 ## Edge WebGL and WebGPU probe
 

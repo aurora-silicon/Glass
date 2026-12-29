@@ -22,11 +22,15 @@ DEFINE_GUID(GUID_DEVINTERFACE_APPLE_PMP,
     CTL_CODE(APPLE_PMP_DEVICE_TYPE, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_APPLE_PMP_SET_FLOOR_OVERRIDE \
     CTL_CODE(APPLE_PMP_DEVICE_TYPE, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
+/* The PMP's own die temperatures. Nothing is written. STATUS_DEVICE_BUSY: ask again. */
+#define IOCTL_APPLE_PMP_QUERY_TEMPS \
+    CTL_CODE(APPLE_PMP_DEVICE_TYPE, 0x805, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #else
 #define IOCTL_APPLE_PMP_QUERY_STATUS       0x8A502000u
 #define IOCTL_APPLE_PMP_AGX_HANDSHAKE      0x8A502004u
 #define IOCTL_APPLE_PMP_SET_GPU_BUSY       0x8A502008u
 #define IOCTL_APPLE_PMP_SET_FLOOR_OVERRIDE 0x8A50200Cu
+#define IOCTL_APPLE_PMP_QUERY_TEMPS        0x8A502014u
 #endif
 
 #define APPLE_PMP_FLOOR_OVERRIDE_AUTO  0u
@@ -72,6 +76,23 @@ typedef struct _APPLE_PMP_STATUS_OUT {
     uint64_t FloorDesiredWord;
     uint64_t FastDieCe[3];
 } APPLE_PMP_STATUS_OUT, *PAPPLE_PMP_STATUS_OUT;
+
+#define APPLE_PMP_TEMPS_VERSION   1u
+#define APPLE_PMP_TEMPS_OUT_MAX   32u
+
+typedef struct _APPLE_PMP_TEMP {
+    char     Name[8];   /* The ADT's name of the sensor, 0-terminated: Tp: P-core, Te: E-core, Ta: die */
+    int32_t  MilliC;
+    uint32_t Valid;     /* 0: the firmware does not use this sensor, MilliC says nothing */
+} APPLE_PMP_TEMP, *PAPPLE_PMP_TEMP;
+
+typedef struct _APPLE_PMP_TEMPS_OUT {
+    uint32_t       Version;         /* APPLE_PMP_TEMPS_VERSION */
+    uint32_t       Count;           /* Entries in Sensor. 0: no sensors here, or not found yet */
+    uint32_t       Hottest;         /* Index of the hottest valid sensor, >= Count: none is valid */
+    int32_t        HottestMilliC;
+    APPLE_PMP_TEMP Sensor[APPLE_PMP_TEMPS_OUT_MAX];
+} APPLE_PMP_TEMPS_OUT, *PAPPLE_PMP_TEMPS_OUT;
 
 typedef struct _APPLE_PMP_AGX_HANDSHAKE_IN {
     uint32_t Enable;

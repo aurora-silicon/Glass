@@ -23,6 +23,7 @@
  */
 #include "agxw_g15_job.h"
 #include "agxw_g15_boot.h"
+#include "agxw_job_common.h"
 #include "agxw_profile.h"
 
 #include <string.h>
@@ -699,36 +700,18 @@ struct agxw_g15_job_state {
     uint8_t scratch_old_desc[CP_DESCRIPTOR_SIZE];
 };
 
-/* ---- Little-endian & volatile shared-memory helpers -------------------------------- */
+/* ---- Little-endian & volatile shared-memory helpers (agxw_boot_common.h) --- */
 
-static inline void put8(uint8_t *b, size_t o, uint8_t v) { b[o] = v; }
-static inline void put16(uint8_t *b, size_t o, uint16_t v)
-{
-    b[o + 0] = (uint8_t)(v & 0xffu);
-    b[o + 1] = (uint8_t)(v >> 8);
-}
-static inline void put32(uint8_t *b, size_t o, uint32_t v)
-{
-    b[o + 0] = (uint8_t)(v & 0xffu);
-    b[o + 1] = (uint8_t)((v >> 8) & 0xffu);
-    b[o + 2] = (uint8_t)((v >> 16) & 0xffu);
-    b[o + 3] = (uint8_t)((v >> 24) & 0xffu);
-}
-static inline void put64(uint8_t *b, size_t o, uint64_t v)
-{
-    put32(b, o, (uint32_t)(v & 0xffffffffu));
-    put32(b, o + 4u, (uint32_t)(v >> 32));
-}
-static inline uint32_t get32_v(const uint8_t *b, size_t o)
-{
-    const volatile uint32_t *p = (const volatile uint32_t *)(const void *)(b + o);
-    return *p;
-}
-static inline void put32_v(uint8_t *b, size_t o, uint32_t v)
-{
-    volatile uint32_t *p = (volatile uint32_t *)(void *)(b + o);
-    *p = v;
-}
+#define put8(b, o, v)    agxw_le_st8((b), (o), (v))
+#define put16(b, o, v)   agxw_le_st16((b), (o), (v))
+#define put32(b, o, v)   agxw_le_st32((b), (o), (v))
+#define put64(b, o, v)   agxw_le_st64((b), (o), (v))
+#define get32_v(b, o)    agxw_vol_ld32((b), (o))
+#define put32_v(b, o, v) agxw_vol_st32((b), (o), (v))
+#define put64_v(b, o, v) agxw_vol_st64((b), (o), (v))
+#define align64(n, a)    agxw_align_up64((n), (a))
+#define bytes_all_zero(p, n) agxw_bytes_all_zero((p), (n))
+
 static inline uint64_t get64_unaligned_v(const uint8_t *b, size_t o)
 {
     /* Stable hi/lo/hi read of an unaligned firmware-owned u64 (e.g. +0x54). */
@@ -742,14 +725,8 @@ static inline uint64_t get64_unaligned_v(const uint8_t *b, size_t o)
     }
     return ((uint64_t)get32_v(b, o + 4u) << 32) | (uint64_t)get32_v(b, o);
 }
-static inline void put64_v(uint8_t *b, size_t o, uint64_t v)
-{
-    volatile uint64_t *p = (volatile uint64_t *)(void *)(b + o);
-    *p = v;
-}
 
 static inline uint64_t div_round_up64(uint64_t n, uint64_t d) { return (n + d - 1u) / d; }
-static inline uint64_t align64(uint64_t n, uint64_t a) { return (n + a - 1u) & ~(a - 1u); }
 static inline uint64_t compact_va(uint64_t gva) { return gva - G15_COMPACT_BASE; }
 static inline uint32_t stamp_of(uint32_t ordinal) { return ordinal * 0x100u; }
 
@@ -780,13 +757,13 @@ static uint32_t u32_log2(uint32_t v)
 
 static uint64_t now_counter(const struct agxw_g17_boot *b)
 {
-    return (b != NULL && b->ops.counter != NULL) ? b->ops.counter(b->ops.context) : 0u;
+    return (b != NULL) ? agxw_boot_ticks(b) : 0u;
 }
 
 static void mem_barrier(struct agxw_g17_boot *b)
 {
-    if (b != NULL && b->ops.barrier != NULL)
-        b->ops.barrier(b->ops.context);
+    if (b != NULL)
+        agxw_boot_barrier(b);
 }
 
 static int deadline_expired(const struct agxw_g17_boot *b, uint64_t since, uint64_t budget_us,
@@ -933,18 +910,13 @@ static void job_fault(struct agxw_g17_job *j, enum agxw_g17_job_stage stage, int
 static int alloc_mem(struct agxw_g17_job *j, uint32_t purpose, uint64_t bytes,
                      struct agxw_g17_job_memory *out)
 {
-    memset(out, 0, sizeof(*out));
-    if (j->ops.allocate == NULL || bytes == 0u || (bytes & (PAGE_SIZE - 1u)) != 0u)
+    if (bytes == 0u || (bytes & (PAGE_SIZE - 1u)) != 0u)
+    {
+        if (out != NULL)
+            memset(out, 0, sizeof(*out));
         return AGXW_G17_JOB_ERR_ALLOCATION;
-    if (j->ops.allocate(j->ops.context, purpose, bytes, out) != 0)
-        return AGXW_G17_JOB_ERR_ALLOCATION;
-    if (out->cpu == NULL || out->bytes != bytes || (out->physical & (PAGE_SIZE - 1u)) != 0u)
-        return AGXW_G17_JOB_ERR_ALLOCATION;
-    if ((j->ops.flags & AGXW_G17_JOB_ZEROED) == 0u)
-        memset(out->cpu, 0, (size_t)bytes);
-    j->trace.allocations++;
-    j->trace.allocated_bytes += bytes;
-    return 0;
+    }
+    return agxw_job_alloc_mem(j, purpose, bytes, 0, out);
 }
 
 static int alloc_kobj(struct agxw_g17_job *j, uint64_t bytes, uint32_t prot_class, int need_lower,
@@ -980,49 +952,7 @@ static int map_user_obj_into(struct agxw_g17_job *j, struct agxw_kernel_uat_mapp
                              const struct agxw_g17_job_object *o, int allow_aliased)
 {
     static const struct ntasi_agx_uat_params geometry = {42u, 42u};
-    uint32_t pages = (uint32_t)(o->bytes / PAGE_SIZE);
-    if (pages == 0u || pages > AGXW_G17_JOB_JOURNAL)
-        return AGXW_G17_JOB_ERR_MAPPING;
-
-    for (uint32_t p = 0; p < pages; p++)
-        j->pages[p] = o->memory.physical + (uint64_t)p * PAGE_SIZE;
-
-    if (allow_aliased)
-    {
-        int all_match = 1;
-        for (uint32_t p = 0; p < pages; p++)
-        {
-            uint64_t va = o->va + (uint64_t)p * PAGE_SIZE;
-            uint64_t pa = 0u, pte = 0u, expected_pte = 0u;
-            if (ntasi_agx_uat_pte_encode(&geometry, j->pages[p], &g15_user_prot, &expected_pte) != 0)
-                return AGXW_G17_JOB_ERR_MAPPING;
-            if (agxw_kernel_uat_translate(mapper, va, &pa, &pte) != AGXW_KERNEL_UAT_OK ||
-                pa != j->pages[p] || pte != expected_pte)
-            {
-                all_match = 0;
-                break;
-            }
-        }
-        if (all_match)
-        {
-            if (agxw_kernel_uat_adopt_mapping(mapper, o->va, pages) != 0)
-                return AGXW_G17_JOB_ERR_MAPPING;
-            return 0;
-        }
-    }
-
-    int st = agxw_kernel_uat_map_pages(mapper, o->va, j->pages, pages, &g15_user_prot, j->journal,
-                                       pages);
-    if (st == AGXW_KERNEL_UAT_ERR_CONFLICT && allow_aliased)
-    {
-        st = agxw_kernel_uat_adopt_mapping(mapper, o->va, pages);
-        if (st == 0)
-            st = agxw_kernel_uat_reconcile_pages(mapper, o->va, j->pages, pages, &g15_user_prot,
-                                                 j->journal, pages);
-    }
-    if (st != 0)
-        return AGXW_G17_JOB_ERR_MAPPING;
-    return 0;
+    return agxw_job_map_user_object(j, mapper, o, &geometry, &g15_user_prot, allow_aliased);
 }
 
 static int alloc_user_obj(struct agxw_g17_job *j, struct agxw_g15_job_state *gs, uint32_t purpose,
@@ -1119,37 +1049,12 @@ static void slice_kobj(const struct g15_kobj *slab, uint64_t off, uint64_t bytes
     out->lower_va = (slab->lower_va != 0u) ? (slab->lower_va + off) : 0u;
 }
 
-/* ---- VM coverage validation -------------------------------------------------------- */
-
-static int mapper_covers(struct agxw_kernel_uat_mapper *mapper, uint64_t va, uint64_t size,
-                         int write)
-{
-    if (mapper == NULL || size == 0u || va < G15_VM_START || va >= G15_VM_END ||
-        size > G15_VM_END - va)
-        return 0;
-    uint64_t cur = va & ~(PAGE_SIZE - 1u);
-    uint64_t end = align64(va + size, PAGE_SIZE);
-    if (end < cur || end > G15_VM_END + PAGE_SIZE)
-        return 0;
-    while (cur < end)
-    {
-        uint64_t pa = 0u, pte = 0u;
-        if (agxw_kernel_uat_translate(mapper, cur, &pa, &pte) != AGXW_KERNEL_UAT_OK ||
-            ((pte >> 6) & 3u) != 2u || ((pte >> 55) & 1u) == 0u || ((pte >> 11) & 1u) == 0u)
-            return 0;
-        if (write && ((pte >> 54) & 1u) == 0u && ((pte >> 53) & 1u) == 0u)
-            return 0;
-        cur += PAGE_SIZE;
-    }
-    return 1;
-}
+/* ---- VM coverage validation (Cluster F via agxw_job_common) ---------------- */
 
 static int check_range(struct agxw_g17_job *j, struct agxw_kernel_uat_mapper *mapper, uint64_t va,
                        uint64_t size, int write)
 {
-    if (j != NULL && j->vm_covers != NULL)
-        return j->vm_covers(j->vm_covers_context, va, size, write) != 0;
-    return mapper_covers(mapper, va, size, write);
+    return agxw_job_check_range(j, mapper, G15_VM_START, G15_VM_END, va, size, write);
 }
 
 static const struct agxw_g15_chip_spec *g15_boot_chip(const struct agxw_g17_boot *boot)
@@ -3016,14 +2921,6 @@ static int register_sched_ctx(struct agxw_g17_job *j, struct agxw_g15_job_state 
 
 /* ---- Command validation ------------------------------------------------------------ */
 
-static int bytes_all_zero(const uint8_t *p, size_t n)
-{
-    for (size_t i = 0; i < n; i++)
-        if (p[i] != 0u)
-            return 0;
-    return 1;
-}
-
 static int parse_render_ray_stage(const uint8_t *payload, size_t bytes, size_t off,
                                   struct g15_stage_rt *out)
 {
@@ -3066,9 +2963,8 @@ static int validate_render_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_ma
     struct g15_stage_rt rt[2];
     struct g15_stage_prefixes stage;
     struct g15_geometry geo;
-    size_t base_bytes, max_bytes;
+    size_t max_bytes;
     int has_stage;
-    int st;
 
     rt[0] = g15_stage_rt_none();
     rt[1] = g15_stage_rt_none();
@@ -3093,28 +2989,8 @@ static int validate_render_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_ma
         return AGXW_G17_JOB_ERR_TRANSLATE;
     }
     max_bytes = has_stage ? G15_UAPI_RENDER_STAGED_SIZE : AGXW_G17_UAPI_RENDER_SIZE;
-    if (bytes > max_bytes && !bytes_all_zero(raw + max_bytes, bytes - max_bytes))
-    {
-        if (refusal != NULL)
-        {
-            refusal->status = AGXW_G17_JOB_ERR_TRANSLATE;
-            refusal->translate_status = AGXW_G17_TRANSLATE_PAYLOAD_TAIL;
-            refusal->detail.step = AGXW_G17_TRANSLATE_STEP_PARSE;
-        }
+    if (agxw_job_parse_render_base(payload, bytes, max_bytes, &cmd, refusal) != 0)
         return AGXW_G17_JOB_ERR_TRANSLATE;
-    }
-    base_bytes = bytes > AGXW_G17_UAPI_RENDER_RAY_QUERY ? AGXW_G17_UAPI_RENDER_RAY_QUERY : bytes;
-    st = agxw_g17_parse_render_command(raw, base_bytes, &cmd);
-    if (st != 0)
-    {
-        if (refusal != NULL)
-        {
-            refusal->status = AGXW_G17_JOB_ERR_TRANSLATE;
-            refusal->translate_status = st;
-            refusal->detail.step = AGXW_G17_TRANSLATE_STEP_PARSE;
-        }
-        return AGXW_G17_JOB_ERR_TRANSLATE;
-    }
     if (parse_render_ray_stage(raw, bytes, AGXW_G17_UAPI_RENDER_RAY_QUERY, &rt[0]) != 0 ||
         parse_render_ray_stage(raw, bytes, AGXW_G17_UAPI_RENDER_RAY_QUERY + 56u, &rt[1]) != 0)
     {
@@ -3215,11 +3091,7 @@ static int validate_render_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_ma
         return AGXW_G17_JOB_ERR_TRANSLATE;
     }
     {
-        const struct {
-            uint64_t va;
-            uint64_t size;
-            int write;
-        } checks[11] = {
+        const struct agxw_job_va_check checks[11] = {
             { cmd.scissor_base != 0u ? (cmd.scissor_base & ~UINT64_C(3)) : 0u, 4u, 0 },
             { cmd.depth_bias_base != 0u ? (cmd.depth_bias_base & ~UINT64_C(3)) : 0u, 4u, 0 },
             { cmd.occlusion_query_base != 0u ? (cmd.occlusion_query_base & ~UINT64_C(15)) : 0u,
@@ -3239,23 +3111,9 @@ static int validate_render_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_ma
             { rt[1].ift.enabled ? (rt[1].ift.default_program & UINT64_C(0x0000ffffffffffff)) : 0u,
               4u, 0 },
         };
-        for (size_t ci = 0u; ci < 11u; ci++)
-        {
-            if (checks[ci].va != 0u &&
-                !check_range(j, mapper, checks[ci].va, checks[ci].size, checks[ci].write))
-            {
-                if (refusal != NULL)
-                {
-                    refusal->status = AGXW_G17_JOB_ERR_TRANSLATE;
-                    refusal->translate_status = AGXW_G17_TRANSLATE_ADDRESS_RANGE;
-                    refusal->detail.step = AGXW_G17_TRANSLATE_STEP_COMMAND;
-                    refusal->detail.range_refused = 1u;
-                    refusal->detail.range_address = checks[ci].va;
-                    refusal->detail.range_size = checks[ci].size;
-                }
-                return AGXW_G17_JOB_ERR_TRANSLATE;
-            }
-        }
+        if (agxw_job_check_ranges(j, mapper, G15_VM_START, G15_VM_END, checks, 11u,
+                                  AGXW_G17_TRANSLATE_STEP_COMMAND, refusal) != 0)
+            return AGXW_G17_JOB_ERR_TRANSLATE;
     }
 
     if (out != NULL)
@@ -3280,42 +3138,12 @@ static int validate_compute_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_m
     struct agxw_g17_compute_command cmd;
     struct g15_stage_rt rt = g15_stage_rt_none();
     uint8_t tail[48];
-    size_t base_bytes;
-    int st;
 
-    if (refusal != NULL)
-        memset(refusal, 0, sizeof(*refusal));
-    if (payload == NULL && bytes != 0u)
+    if (agxw_job_parse_compute_base(
+            j, payload, bytes,
+            G15_COMPUTE_AS_BUILD | G15_COMPUTE_NO_QUERY_ACCESS | AGXW_G17_COMPUTE_ADMITTED_FLAGS,
+            &cmd, refusal) != 0)
         return AGXW_G17_JOB_ERR_TRANSLATE;
-    if (bytes > AGXW_G17_UAPI_COMPUTE_SIZE &&
-        !bytes_all_zero(raw + AGXW_G17_UAPI_COMPUTE_SIZE, bytes - AGXW_G17_UAPI_COMPUTE_SIZE))
-    {
-        if (refusal != NULL)
-            agxw_g17_job_compute_evidence(j, payload, bytes, AGXW_G17_JOB_COMPUTE_STEP_PARSE,
-                                          AGXW_G17_JOB_ERR_TRANSLATE,
-                                          AGXW_G17_TRANSLATE_PAYLOAD_TAIL, refusal);
-        return AGXW_G17_JOB_ERR_TRANSLATE;
-    }
-
-    base_bytes = bytes > AGXW_G17_UAPI_COMPUTE_UNSUPPORTED ? AGXW_G17_UAPI_COMPUTE_UNSUPPORTED
-                                                           : bytes;
-    st = agxw_g17_parse_compute_command(raw, base_bytes, &cmd);
-    if (st != 0)
-    {
-        if (refusal != NULL)
-            agxw_g17_job_compute_evidence(j, payload, bytes, AGXW_G17_JOB_COMPUTE_STEP_PARSE,
-                                          AGXW_G17_JOB_ERR_TRANSLATE, st, refusal);
-        return AGXW_G17_JOB_ERR_TRANSLATE;
-    }
-    if ((cmd.flags & ~(G15_COMPUTE_AS_BUILD | G15_COMPUTE_NO_QUERY_ACCESS |
-                       AGXW_G17_COMPUTE_ADMITTED_FLAGS)) != 0u)
-    {
-        if (refusal != NULL)
-            agxw_g17_job_compute_evidence(j, payload, bytes, AGXW_G17_JOB_COMPUTE_STEP_TRANSLATE,
-                                          AGXW_G17_JOB_ERR_TRANSLATE,
-                                          AGXW_G17_TRANSLATE_FLAGS_UNKNOWN_BITS, refusal);
-        return AGXW_G17_JOB_ERR_TRANSLATE;
-    }
     memset(tail, 0, sizeof(tail));
     if (raw != NULL && bytes > AGXW_G17_UAPI_COMPUTE_UNSUPPORTED)
     {
@@ -3345,34 +3173,10 @@ static int validate_compute_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_m
                                           AGXW_G17_TRANSLATE_PAYLOAD_TAIL, refusal);
         return AGXW_G17_JOB_ERR_TRANSLATE;
     }
-    /* G15C orders all render/compute submissions in strict submission order via
-     * firmware barriers, so any valid prior_vdm / prior_cdm ordinal is satisfied. */
-    if ((cmd.control_stream_base & 3u) != 0u || (cmd.control_stream_end & 3u) != 0u ||
-        cmd.control_stream_end <= cmd.control_stream_base ||
-        cmd.control_stream_end - cmd.control_stream_base < 4u ||
-        cmd.control_stream_end - cmd.control_stream_base > (UINT64_C(1) << 31))
-    {
-        if (refusal != NULL)
-            agxw_g17_job_compute_evidence(j, payload, bytes, AGXW_G17_JOB_COMPUTE_STEP_TRANSLATE,
-                                          AGXW_G17_JOB_ERR_TRANSLATE,
-                                          AGXW_G17_TRANSLATE_ADDRESS_RANGE, refusal);
-        return AGXW_G17_JOB_ERR_TRANSLATE;
-    }
     /* G15C 26B123 executes full arbitrary-length CDM compute streams (no 48-byte ADD3 cap). */
-    if (!check_range(j, mapper, cmd.control_stream_base,
-                     cmd.control_stream_end - cmd.control_stream_base, 0))
-    {
-        if (refusal != NULL)
-        {
-            agxw_g17_job_compute_evidence(j, payload, bytes, AGXW_G17_JOB_COMPUTE_STEP_TRANSLATE,
-                                          AGXW_G17_JOB_ERR_TRANSLATE,
-                                          AGXW_G17_TRANSLATE_ADDRESS_RANGE, refusal);
-            refusal->detail.range_refused = 1u;
-            refusal->detail.range_address = cmd.control_stream_base;
-            refusal->detail.range_size = cmd.control_stream_end - cmd.control_stream_base;
-        }
+    if (agxw_job_check_compute_stream_and_samplers(j, mapper, G15_VM_START, G15_VM_END,
+                                                   payload, bytes, &cmd, 0, refusal) != 0)
         return AGXW_G17_JOB_ERR_TRANSLATE;
-    }
     if (rt.ift.enabled)
     {
         uint64_t def_code = rt.ift.default_program & UINT64_C(0x0000ffffffffffff);
@@ -5669,33 +5473,22 @@ int agxw_g15_job_read_timestamps(const struct agxw_g17_job *job, uint32_t genera
         (job != NULL) ? (const struct agxw_g15_job_state *)job->g15 : NULL;
     if (job == NULL || gs == NULL || generation == 0u)
         return 0;
-    uint32_t ri = generation & 63u;
-    if (gs->r_ts_cache[ri].gen == generation)
-    {
-        if (ta_start != NULL)
-            *ta_start = gs->r_ts_cache[ri].ts[0];
-        if (ta_end != NULL)
-            *ta_end = gs->r_ts_cache[ri].ts[1];
-        if (frag_start != NULL)
-            *frag_start = gs->r_ts_cache[ri].ts[2];
-        if (frag_end != NULL)
-            *frag_end = gs->r_ts_cache[ri].ts[3];
+    if (agxw_job_read_ts_ring4(gs->r_ts_cache, sizeof(gs->r_ts_cache[0]), 63u,
+                               (size_t)((const uint8_t *)&gs->r_ts_cache[0].gen -
+                                        (const uint8_t *)&gs->r_ts_cache[0]),
+                               (size_t)((const uint8_t *)&gs->r_ts_cache[0].ts -
+                                        (const uint8_t *)&gs->r_ts_cache[0]),
+                               generation, ta_start, ta_end, frag_start, frag_end) != 0)
         return 1;
-    }
     for (uint32_t k = 0u; k < G15_UNITS; k++)
     {
         const struct g15_render_unit *ru = &gs->render[k];
         if (ru->last_gen == generation && ru->its.mem.cpu != NULL)
         {
             const uint8_t *its = (const uint8_t *)ru->its.mem.cpu;
-            if (ta_start != NULL)
-                *ta_start = get64_unaligned_v(its, 0x00u);
-            if (ta_end != NULL)
-                *ta_end = get64_unaligned_v(its, 0x08u);
-            if (frag_start != NULL)
-                *frag_start = get64_unaligned_v(its, 0x20u);
-            if (frag_end != NULL)
-                *frag_end = get64_unaligned_v(its, 0x28u);
+            uint64_t ts[4] = {get64_unaligned_v(its, 0x00u), get64_unaligned_v(its, 0x08u),
+                              get64_unaligned_v(its, 0x20u), get64_unaligned_v(its, 0x28u)};
+            (void)agxw_job_read_ts_direct4(ts, ta_start, ta_end, frag_start, frag_end);
             return 1;
         }
     }
@@ -5709,25 +5502,21 @@ int agxw_g15_job_read_compute_timestamps(const struct agxw_g17_job *job, uint32_
         (job != NULL) ? (const struct agxw_g15_job_state *)job->g15 : NULL;
     if (job == NULL || gs == NULL || generation == 0u)
         return 0;
-    uint32_t ci = generation & 63u;
-    if (gs->cp_ts_cache[ci].gen == generation)
-    {
-        if (start_out != NULL)
-            *start_out = gs->cp_ts_cache[ci].ts[0];
-        if (end_out != NULL)
-            *end_out = gs->cp_ts_cache[ci].ts[1];
+    if (agxw_job_read_ts_ring2(gs->cp_ts_cache, sizeof(gs->cp_ts_cache[0]), 63u,
+                               (size_t)((const uint8_t *)&gs->cp_ts_cache[0].gen -
+                                        (const uint8_t *)&gs->cp_ts_cache[0]),
+                               (size_t)((const uint8_t *)&gs->cp_ts_cache[0].ts -
+                                        (const uint8_t *)&gs->cp_ts_cache[0]),
+                               generation, start_out, end_out) != 0)
         return 1;
-    }
     for (uint32_t k = 0u; k < G15_CP_UNITS; k++)
     {
         const struct g15_compute_unit *cu = &gs->compute[k];
         if (cu->last_gen == generation && cu->its.mem.cpu != NULL)
         {
             const uint8_t *its = (const uint8_t *)cu->its.mem.cpu;
-            if (start_out != NULL)
-                *start_out = get64_unaligned_v(its, 0u);
-            if (end_out != NULL)
-                *end_out = get64_unaligned_v(its, 8u);
+            uint64_t ts[2] = {get64_unaligned_v(its, 0u), get64_unaligned_v(its, 8u)};
+            (void)agxw_job_read_ts_direct2(ts, start_out, end_out);
             return 1;
         }
     }
@@ -5744,12 +5533,10 @@ uint32_t agxw_g15_job_collect_objects(struct agxw_g17_job *job,
 {
     struct agxw_g15_job_state *gs =
         (job != NULL) ? (struct agxw_g15_job_state *)job->g15 : NULL;
-    if (job == NULL || gs == NULL || out == NULL || gs->all_object_count == 0u ||
-        gs->all_object_count > capacity)
+    if (job == NULL || gs == NULL)
         return 0u;
-    for (uint32_t i = 0; i < gs->all_object_count; i++)
-        out[i] = gs->all_objects[i];
-    return gs->all_object_count;
+    return agxw_job_collect_object_ptrs((const struct agxw_g17_job_object *const *)gs->all_objects,
+                                        gs->all_object_count, out, capacity, 1);
 }
 
 uint32_t agxw_g15_job_copy_fault_work_regs(const struct agxw_g17_job *job, uint8_t *dst,
@@ -5848,17 +5635,7 @@ int agxw_g15_job_rebind_ex(struct agxw_g17_job *job, const struct agxw_g17_job_v
          * 4 MiB memsets when DWM runs render-only passes between game submits. */
     }
     g15_reset_barrier_tracking(gs);
-    job->vm = vm->mapper;
-    job->vm_ttb[0] = vm->ttb0;
-    job->vm_ttb[1] = vm->ttb1;
-    job->trace.ttbat[0] = vm->ttb0;
-    job->trace.ttbat[1] = vm->ttb1;
-    job->handoffs++;
-    job->needs_command = 1u;
-    job->scrubbed = 0u;
-    job->handoff_detail = 0u;
-    mem_barrier(job->boot);
-    agxw_g17_boot_invalidate_asid(job->boot, job->context);
+    agxw_job_rebind_commit_vm(job, vm, 0, 1, 1, 1);
     return 0;
 }
 
@@ -5881,15 +5658,7 @@ int agxw_g15_job_handoff_fast(struct agxw_g17_job *job, const struct agxw_g17_jo
          * 4 MiB memsets when DWM runs render-only passes between game submits. */
     }
     g15_reset_barrier_tracking(gs);
-    job->vm = vm->mapper;
-    job->vm_ttb[0] = vm->ttb0;
-    job->vm_ttb[1] = vm->ttb1;
-    job->trace.ttbat[0] = vm->ttb0;
-    job->trace.ttbat[1] = vm->ttb1;
-    job->handoffs++;
-    job->needs_command = 1u;
-    job->scrubbed = 0u;
-    job->handoff_detail = 0u;
+    agxw_job_rebind_commit_vm(job, vm, 0, 1, 1, 0);
     return 0;
 }
 

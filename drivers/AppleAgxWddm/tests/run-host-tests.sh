@@ -542,20 +542,20 @@ fi
 # AppleAgxGpu portable producers. Build their J414s values in this driver's
 # gate too, so integration cannot silently fall back to a zero-cluster record.
 build_and_run agxw-properties \
-    -I "$root/../AppleAgxGpu/cores/kmd-uapi-core" \
-    -I "$root/../AppleAgxGpu/cores/agx-time-core" \
-    -I "$root/../AppleAgxGpu/src/portable" \
-    "$root/../AppleAgxGpu/cores/agx-time-core/agx_time.c" \
-    "$root/../AppleAgxGpu/src/portable/agxkmd_t6020_params.c" \
+    -I "$root/core" \
+    -I "$root/core" \
+    -I "$root/legacy-cores/portable" \
+    "$root/core/agx_time.c" \
+    "$root/legacy-cores/portable/agxkmd_t6020_params.c" \
     "$root/tests/AgxwPropertiesTests.c"
 
 # The WDDM calibration DDI must correlate the exact nanosecond command-time
 # domain used by AGX with a bracketing CPU QPC sample.  Keep the arithmetic and
 # all fail-closed boundaries portable and exhaustively host-tested.
 build_and_run agxw-clock \
-    -I "$root/../AppleAgxGpu/cores/agx-time-core" \
+    -I "$root/core" \
     "$root/core/agxw_clock.c" \
-    "$root/../AppleAgxGpu/cores/agx-time-core/agx_time.c" \
+    "$root/core/agx_time.c" \
     "$root/tests/AgxwClockTests.c"
 
 # The CRTC_VSYNC one-shot schedule: the callback's decision and the overlap of
@@ -571,17 +571,17 @@ build_and_run agxw-history \
 # translates for that core rather than reimplementing it, and building against
 # the real header is what proves the seam.
 build_and_run agxw-paging \
-    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+    -I "$root/core" \
     "$root/core/agxw_paging.c" \
-    "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+    "$root/core/agx_uat.c" \
     "$root/tests/AgxwPagingTests.c"
 
 build_and_run agxw-dma-copy \
-    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+    -I "$root/core" \
     "$root/core/agxw_contract.c" \
     "$root/core/agxw_dma_copy.c" \
     "$root/core/agxw_profile.c" \
-    "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+    "$root/core/agx_uat.c" \
     "$root/tests/AgxwDmaCopyTests.c"
 
 build_and_run agxw-cdd-copy \
@@ -604,37 +604,37 @@ build_and_run agxw-direct-binding \
     "$root/tests/AgxwDirectBindingTests.c"
 
 build_and_run agxw-submit-resolution \
-    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+    -I "$root/core" \
     "$root/core/agxw_submit_resolution.c" \
     "$root/tests/AgxwSubmitResolutionTests.c"
 
 build_and_run agxw-bo-backing \
-    -I "$root/../AppleAgxGpu/cores/agx-bo-backing-core" \
-    "$root/../AppleAgxGpu/cores/agx-bo-backing-core/agx_bo_backing.c" \
-    "$root/../AppleAgxGpu/cores/agx-bo-backing-core/test_agx_bo_backing.c"
+    -I "$root/core" \
+    "$root/core/agx_bo_backing.c" \
+    "$root/tests/test_agx_bo_backing.c"
 
 # TDR recovery is the exact Asahi fw_status halt/resume state machine. Keep its
 # exhaustive ordered-write and bounded-poll gate in the unified KMD suite even
 # though the WDK adapter itself is strict-cross-built below.
 build_and_run agxw-recovery \
-    -I "$root/../AppleAgxGpu/cores/agx-recovery-core" \
-    "$root/../AppleAgxGpu/cores/agx-recovery-core/agx_recovery.c" \
-    "$root/../AppleAgxGpu/cores/agx-recovery-core/test_agx_recovery.c"
+    -I "$root/legacy-cores/agx-recovery-core" \
+    "$root/legacy-cores/agx-recovery-core/agx_recovery.c" \
+    "$root/legacy-cores/agx-recovery-core/test_agx_recovery.c"
 
 build_and_run agxw-resources \
-    -I "$root/../AppleAgxGpu/cores/agx-resource-core" \
-    -I "$root/../AppleDisplay" \
+    -I "$root/legacy-cores/agx-resource-core" \
+    -I "$root/../../common/display" \
     "$root/core/agxw_resources.c" \
-    "$root/../AppleAgxGpu/cores/agx-resource-core/agx_resource.c" \
-    "$root/../AppleDisplay/AppleDisplayDcpResourceCore.c" \
+    "$root/legacy-cores/agx-resource-core/agx_resource.c" \
+    "$root/../../common/display/AppleDisplayDcpResourceCore.c" \
     "$root/tests/AgxwResourcesTests.c"
 
 build_and_run agxw-j813-resources \
-    -I "$root/../AppleDisplay" \
+    -I "$root/../../common/display" \
     -I "$root/../AppleDart" \
-    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+    -I "$root/core" \
     "$root/core/agxw_unified_resources.c" \
-    "$root/../AppleDisplay/AppleDisplayDirectCore.c" \
+    "$root/../../common/display/AppleDisplayDirectCore.c" \
     "$root/../AppleDart/AppleDartCore.c" \
     "$root/../AppleDart/AppleDartT8110HandoffMmioCore.c" \
     "$root/tests/AgxwUnifiedResourcesTests.c"
@@ -652,23 +652,23 @@ build_and_run agxw-firmware \
     "$root/tests/AgxwFirmwareTests.c"
 
 build_and_run agxw-context0 \
-    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+    -I "$root/core" \
     "$root/core/agxw_context0.c" \
-    "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+    "$root/core/agx_uat.c" \
     "$root/tests/AgxwContext0Tests.c"
 
 build_and_run agxw-kernel-uat \
-    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+    -I "$root/core" \
     "$root/core/agxw_kernel_uat.c" \
-    "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+    "$root/core/agx_uat.c" \
     "$root/tests/AgxwKernelUatTests.c"
 
 build_and_run agxw-kernel-policy \
-    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
-    -I "$root/../AppleAgxGpu/cores/agx-initdata-core" \
-    -I "$root/../AppleAgxGpu/cores/agx-hwdata-iomap-core" \
-    -I "$root/../AppleAgxGpu/cores/agx-rtkit-transport-core" \
-    -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+    -I "$root/core" \
+    -I "$root/legacy-cores/agx-initdata-core" \
+    -I "$root/legacy-cores/agx-hwdata-iomap-core" \
+    -I "$root/legacy-cores/agx-rtkit-transport-core" \
+    -I "$root/legacy-cores/agx-cmdstream-core" \
     "$root/core/agxw_kernel_policy.c" \
     "$root/tests/AgxwKernelPolicyTests.c"
 
@@ -677,103 +677,103 @@ build_and_run agxw-kernel-policy \
 build_and_run agxw-vm \
     "$root/core/agxw_contract.c" \
     "$root/core/agxw_vm.c" \
-    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+    -I "$root/core" \
     "$root/core/agxw_profile.c" \
     "$root/tests/AgxwVmTests.c"
 
 # Context identity owns a real retain on agxw_vm and delegates persistent
 # queue materialization to the same proven ledger used by AppleAgxGpu.
 build_and_run agxw-context \
-    -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+    -I "$root/legacy-cores/agx-cmdstream-core" \
     "$root/core/agxw_contract.c" \
     "$root/core/agxw_vm.c" \
-    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+    -I "$root/core" \
     "$root/core/agxw_profile.c" \
     "$root/core/agxw_context.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_queue.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_cmdstream.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_queue.c" \
     "$root/tests/AgxwContextTests.c"
 
 build_and_run agxw-queue \
-    -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+    -I "$root/legacy-cores/agx-cmdstream-core" \
     "$root/core/agxw_queue.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_heap.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_heap_set.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_queue.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_queue_backing.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_buffer_backing.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_event_backing.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_heap.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_heap_set.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_cmdstream.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_queue.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_queue_backing.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_buffer_backing.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_event_backing.c" \
     "$root/tests/AgxwQueueTests.c"
 
 build_and_run agxw-submit \
-    -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+    -I "$root/legacy-cores/agx-cmdstream-core" \
     "$root/core/agxw_contract.c" \
     "$root/core/agxw_submit.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_queue.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_event_backing.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submit_plan.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_memory.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_bindings.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_materialize.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_ring.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_cmdstream.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_queue.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_event_backing.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_submit_plan.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_submission_memory.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_submission_bindings.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_submission_materialize.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_submission_ring.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_compute_work.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_render_work.c" \
     "$root/tests/AgxwSubmitTests.c"
 
 # WDDM may remove an index-zero cross-pipe barrier only after exact paired
 # Event-stamp, queue-record, slot-generation and scheduler-terminal proof.
 # This suite also materializes preserved/elided plans and pins ring order.
 build_and_run agxw-g13-command \
-    -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_memory.c" \
+    -I "$root/legacy-cores/agx-cmdstream-core" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_compute_work.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_render_work.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_submission_memory.c" \
     "$root/tests/AgxwG13CommandTests.c"
 
 build_and_run agxw-barrier-elision \
-    -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+    -I "$root/legacy-cores/agx-cmdstream-core" \
     "$root/core/agxw_barrier_elision.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_owner.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_memory.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_bindings.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_materialize.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_event_backing.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_cmdstream.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_submission_owner.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_submission_memory.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_submission_bindings.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_submission_materialize.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_compute_work.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_render_work.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_event_backing.c" \
     "$root/tests/AgxwBarrierElisionTests.c"
 
 # The WDDM-only fragment-attachment A/B is implemented at the shared
 # materializer seam. Exercise both the normal serializer and the opt-in
 # suppression mode against one parsed attachment-bearing render plan.
 build_and_run agxw-attachment-suppression \
-    -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_materialize.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_bindings.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_memory.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submit_plan.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_event_backing.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/test_agx_submission_materialize.c"
+    -I "$root/legacy-cores/agx-cmdstream-core" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_submission_materialize.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_submission_bindings.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_submission_memory.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_submit_plan.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_compute_work.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_render_work.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_cmdstream.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_event_backing.c" \
+    "$root/legacy-cores/agx-cmdstream-core/test_agx_submission_materialize.c"
 
 build_and_run agxw-completion \
-    -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+    -I "$root/legacy-cores/agx-cmdstream-core" \
     "$root/core/agxw_completion.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_queue.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_owner.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_event_drain.c" \
-    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_event_completion.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_cmdstream.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_queue.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_submission_owner.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_event_drain.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_event_completion.c" \
     "$root/tests/AgxwCompletionTests.c"
 
 build_and_run agxw-uat-backend \
-    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+    -I "$root/core" \
     "$root/core/agxw_uat_backend.c" \
-    "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+    "$root/core/agx_uat.c" \
     "$root/tests/AgxwUatBackendTests.c"
 
 build_and_run agxw-scanout \
@@ -789,8 +789,11 @@ build_and_run agxw-tdr-policy \
     "$root/tests/AgxwTdrPolicyTests.c"
 
 build_and_run agxw-g17-pipeline \
-    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
-    -I "$root/../AppleAgxGpu/cores/kmd-uapi-core" \
+    -I "$root/core" \
+    -I "$root/core" \
+    "$root/core/agxw_boot_common.c" \
+    "$root/core/agxw_rtkit_common.c" \
+    "$root/core/agxw_job_common.c" \
     "$root/core/agxw_agx3_job.c" \
     "$root/core/agxw_g15_job.c" \
     "$root/core/agxw_g15_boot.c" \
@@ -809,11 +812,13 @@ build_and_run agxw-g17-pipeline \
     "$root/core/agxw_agx3_translate.c" \
     "$root/core/agxw_agx3_compute.c" \
     "$root/core/agxw_kernel_uat.c" \
-    "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+    "$root/core/agx_uat.c" \
     "$root/tests/AgxwAgx3PipelineTests.c"
 
 build_and_run agxw-agx3-boot-regionc \
-    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+    -I "$root/core" \
+    "$root/core/agxw_boot_common.c" \
+    "$root/core/agxw_rtkit_common.c" \
     "$root/core/agxw_agx3_boot.c" \
     "$root/core/agxw_agx3_graph.c" \
     "$root/core/agxw_g15_boot.c" \
@@ -821,7 +826,7 @@ build_and_run agxw-agx3-boot-regionc \
     "$root/core/agxw_g18_boot.c" \
     "$root/core/agxw_g14_v27_2_boot.c" \
     "$root/core/agxw_kernel_uat.c" \
-    "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+    "$root/core/agx_uat.c" \
     "$root/tests/AgxwAgx3BootRegionCTests.c"
 
 # Kernel-API safety gate. Self-tests first: a guard nobody has seen fail is not
@@ -852,18 +857,18 @@ if command -v clang >/dev/null 2>&1; then
         "$root/tests/AgxwBackingPoolTests.c"
 
     sanitize_and_run agxw-properties \
-        -I "$root/../AppleAgxGpu/cores/kmd-uapi-core" \
-        -I "$root/../AppleAgxGpu/cores/agx-time-core" \
-        -I "$root/../AppleAgxGpu/src/portable" \
-        "$root/../AppleAgxGpu/cores/agx-time-core/agx_time.c" \
-        "$root/../AppleAgxGpu/src/portable/agxkmd_t6020_params.c" \
+        -I "$root/core" \
+        -I "$root/core" \
+        -I "$root/legacy-cores/portable" \
+        "$root/core/agx_time.c" \
+        "$root/legacy-cores/portable/agxkmd_t6020_params.c" \
         "$root/tests/AgxwPropertiesTests.c"
 
     sanitize_and_run agxw-clock \
         -I "$root/core" \
-        -I "$root/../AppleAgxGpu/cores/agx-time-core" \
+        -I "$root/core" \
         "$root/core/agxw_clock.c" \
-        "$root/../AppleAgxGpu/cores/agx-time-core/agx_time.c" \
+        "$root/core/agx_time.c" \
         "$root/tests/AgxwClockTests.c"
 
     sanitize_and_run agxw-vsync-schedule \
@@ -876,17 +881,17 @@ if command -v clang >/dev/null 2>&1; then
         "$root/tests/AgxwHistoryTests.c"
 
     sanitize_and_run agxw-paging \
-        -I "$root/core" -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+        -I "$root/core" -I "$root/core" \
         "$root/core/agxw_paging.c" \
-        "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+        "$root/core/agx_uat.c" \
         "$root/tests/AgxwPagingTests.c"
 
     sanitize_and_run agxw-dma-copy \
-        -I "$root/core" -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+        -I "$root/core" -I "$root/core" \
         "$root/core/agxw_contract.c" \
         "$root/core/agxw_dma_copy.c" \
         "$root/core/agxw_profile.c" \
-        "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+        "$root/core/agx_uat.c" \
         "$root/tests/AgxwDmaCopyTests.c"
 
     sanitize_and_run agxw-cdd-copy \
@@ -914,31 +919,31 @@ if command -v clang >/dev/null 2>&1; then
 
     sanitize_and_run agxw-submit-resolution \
         -I "$root/core" \
-        -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+        -I "$root/core" \
         "$root/core/agxw_submit_resolution.c" \
         "$root/tests/AgxwSubmitResolutionTests.c"
 
     sanitize_and_run agxw-bo-backing \
-        -I "$root/../AppleAgxGpu/cores/agx-bo-backing-core" \
-        "$root/../AppleAgxGpu/cores/agx-bo-backing-core/agx_bo_backing.c" \
-        "$root/../AppleAgxGpu/cores/agx-bo-backing-core/test_agx_bo_backing.c"
+        -I "$root/core" \
+        "$root/core/agx_bo_backing.c" \
+        "$root/tests/test_agx_bo_backing.c"
 
     sanitize_and_run agxw-resources \
         -I "$root/core" \
-        -I "$root/../AppleAgxGpu/cores/agx-resource-core" \
-        -I "$root/../AppleDisplay" \
+        -I "$root/legacy-cores/agx-resource-core" \
+        -I "$root/../../common/display" \
         "$root/core/agxw_resources.c" \
-        "$root/../AppleAgxGpu/cores/agx-resource-core/agx_resource.c" \
-        "$root/../AppleDisplay/AppleDisplayDcpResourceCore.c" \
+        "$root/legacy-cores/agx-resource-core/agx_resource.c" \
+        "$root/../../common/display/AppleDisplayDcpResourceCore.c" \
         "$root/tests/AgxwResourcesTests.c"
 
     sanitize_and_run agxw-j813-resources \
         -I "$root/core" \
-        -I "$root/../AppleDisplay" \
+        -I "$root/../../common/display" \
         -I "$root/../AppleDart" \
-        -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+        -I "$root/core" \
         "$root/core/agxw_unified_resources.c" \
-        "$root/../AppleDisplay/AppleDisplayDirectCore.c" \
+        "$root/../../common/display/AppleDisplayDirectCore.c" \
         "$root/../AppleDart/AppleDartCore.c" \
         "$root/../AppleDart/AppleDartT8110HandoffMmioCore.c" \
         "$root/tests/AgxwUnifiedResourcesTests.c"
@@ -959,24 +964,24 @@ if command -v clang >/dev/null 2>&1; then
         "$root/tests/AgxwFirmwareTests.c"
 
     sanitize_and_run agxw-context0 \
-        -I "$root/core" -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+        -I "$root/core" -I "$root/core" \
         "$root/core/agxw_context0.c" \
-        "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+        "$root/core/agx_uat.c" \
         "$root/tests/AgxwContext0Tests.c"
 
     sanitize_and_run agxw-kernel-uat \
-        -I "$root/core" -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+        -I "$root/core" -I "$root/core" \
         "$root/core/agxw_kernel_uat.c" \
-        "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+        "$root/core/agx_uat.c" \
         "$root/tests/AgxwKernelUatTests.c"
 
     sanitize_and_run agxw-kernel-policy \
         -I "$root/core" \
-        -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
-        -I "$root/../AppleAgxGpu/cores/agx-initdata-core" \
-        -I "$root/../AppleAgxGpu/cores/agx-hwdata-iomap-core" \
-        -I "$root/../AppleAgxGpu/cores/agx-rtkit-transport-core" \
-        -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+        -I "$root/core" \
+        -I "$root/legacy-cores/agx-initdata-core" \
+        -I "$root/legacy-cores/agx-hwdata-iomap-core" \
+        -I "$root/legacy-cores/agx-rtkit-transport-core" \
+        -I "$root/legacy-cores/agx-cmdstream-core" \
         "$root/core/agxw_kernel_policy.c" \
         "$root/tests/AgxwKernelPolicyTests.c"
 
@@ -984,102 +989,102 @@ if command -v clang >/dev/null 2>&1; then
         -I "$root/core" \
         "$root/core/agxw_contract.c" \
         "$root/core/agxw_vm.c" \
-        -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+        -I "$root/core" \
         "$root/core/agxw_profile.c" \
         "$root/tests/AgxwVmTests.c"
 
     sanitize_and_run agxw-context \
         -I "$root/core" \
-        -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+        -I "$root/legacy-cores/agx-cmdstream-core" \
         "$root/core/agxw_contract.c" \
         "$root/core/agxw_vm.c" \
-        -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+        -I "$root/core" \
         "$root/core/agxw_profile.c" \
         "$root/core/agxw_context.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_queue.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_cmdstream.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_queue.c" \
         "$root/tests/AgxwContextTests.c"
 
     sanitize_and_run agxw-queue \
         -I "$root/core" \
-        -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+        -I "$root/legacy-cores/agx-cmdstream-core" \
         "$root/core/agxw_queue.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_heap.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_heap_set.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_queue.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_queue_backing.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_buffer_backing.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_event_backing.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_heap.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_heap_set.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_cmdstream.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_queue.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_queue_backing.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_buffer_backing.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_event_backing.c" \
         "$root/tests/AgxwQueueTests.c"
 
     sanitize_and_run agxw-submit \
         -I "$root/core" \
-        -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+        -I "$root/legacy-cores/agx-cmdstream-core" \
         "$root/core/agxw_contract.c" \
         "$root/core/agxw_submit.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_queue.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_event_backing.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submit_plan.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_memory.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_bindings.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_materialize.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_ring.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_cmdstream.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_queue.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_event_backing.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_submit_plan.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_submission_memory.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_submission_bindings.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_submission_materialize.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_submission_ring.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_compute_work.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_render_work.c" \
         "$root/tests/AgxwSubmitTests.c"
 
     sanitize_and_run agxw-g13-command \
         -I "$root/core" \
-        -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_memory.c" \
+        -I "$root/legacy-cores/agx-cmdstream-core" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_compute_work.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_render_work.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_submission_memory.c" \
         "$root/tests/AgxwG13CommandTests.c"
 
     sanitize_and_run agxw-barrier-elision \
         -I "$root/core" \
-        -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+        -I "$root/legacy-cores/agx-cmdstream-core" \
         "$root/core/agxw_barrier_elision.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_owner.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_memory.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_bindings.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_materialize.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_event_backing.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_cmdstream.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_submission_owner.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_submission_memory.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_submission_bindings.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_submission_materialize.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_compute_work.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_render_work.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_event_backing.c" \
         "$root/tests/AgxwBarrierElisionTests.c"
 
     sanitize_and_run agxw-attachment-suppression \
         -I "$root/core" \
-        -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_materialize.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_bindings.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_memory.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submit_plan.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_event_backing.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/test_agx_submission_materialize.c"
+        -I "$root/legacy-cores/agx-cmdstream-core" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_submission_materialize.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_submission_bindings.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_submission_memory.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_submit_plan.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_compute_work.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_render_work.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_cmdstream.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_event_backing.c" \
+        "$root/legacy-cores/agx-cmdstream-core/test_agx_submission_materialize.c"
 
     sanitize_and_run agxw-completion \
         -I "$root/core" \
-        -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+        -I "$root/legacy-cores/agx-cmdstream-core" \
         "$root/core/agxw_completion.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_queue.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_owner.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_event_drain.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_event_completion.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_cmdstream.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_queue.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_submission_owner.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_event_drain.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_event_completion.c" \
         "$root/tests/AgxwCompletionTests.c"
 
     sanitize_and_run agxw-uat-backend \
-        -I "$root/core" -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+        -I "$root/core" -I "$root/core" \
         "$root/core/agxw_uat_backend.c" \
-        "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+        "$root/core/agx_uat.c" \
         "$root/tests/AgxwUatBackendTests.c"
 
     sanitize_and_run agxw-scanout \
@@ -1097,8 +1102,11 @@ if command -v clang >/dev/null 2>&1; then
 
     sanitize_and_run agxw-g17-pipeline \
         -I "$root/core" \
-        -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
-        -I "$root/../AppleAgxGpu/cores/kmd-uapi-core" \
+        -I "$root/core" \
+        -I "$root/core" \
+        "$root/core/agxw_boot_common.c" \
+        "$root/core/agxw_rtkit_common.c" \
+        "$root/core/agxw_job_common.c" \
         "$root/core/agxw_agx3_job.c" \
         "$root/core/agxw_g15_job.c" \
         "$root/core/agxw_g15_boot.c" \
@@ -1117,12 +1125,14 @@ if command -v clang >/dev/null 2>&1; then
         "$root/core/agxw_agx3_translate.c" \
         "$root/core/agxw_agx3_compute.c" \
         "$root/core/agxw_kernel_uat.c" \
-        "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+        "$root/core/agx_uat.c" \
         "$root/tests/AgxwAgx3PipelineTests.c"
 
     sanitize_and_run agxw-agx3-boot-regionc \
         -I "$root/core" \
-        -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+        -I "$root/core" \
+        "$root/core/agxw_boot_common.c" \
+        "$root/core/agxw_rtkit_common.c" \
         "$root/core/agxw_agx3_boot.c" \
         "$root/core/agxw_agx3_graph.c" \
         "$root/core/agxw_g15_boot.c" \
@@ -1130,7 +1140,7 @@ if command -v clang >/dev/null 2>&1; then
         "$root/core/agxw_g18_boot.c" \
         "$root/core/agxw_g14_v27_2_boot.c" \
         "$root/core/agxw_kernel_uat.c" \
-        "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+        "$root/core/agx_uat.c" \
         "$root/tests/AgxwAgx3BootRegionCTests.c"
 else
     echo "FAIL: clang is not on PATH; the $EXPECTED_SANITIZE ASan/UBSan runs cannot run" >&2

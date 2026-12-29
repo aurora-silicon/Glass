@@ -225,13 +225,13 @@ def main():
     o = a.out.resolve()
     o.mkdir(parents=True, exist_ok=False)
     rels = ['drivers/AppleAgxWddm/km/AppleAgxWddmDisplay.c', 'drivers/AppleAgxWddm/km/AppleAgxWddm.h',
-            'drivers/AppleDisplay/AppleDisplayGpuInterface.h', 'drivers/AppleDisplay/AppleDisplay.h',
-            'drivers/AppleDisplay/AppleDisplayPresentCore.h',
+            'common/display/AppleDisplayGpuInterface.h', 'common/display/AppleDisplay.h',
+            'common/display/AppleDisplayPresentCore.h',
             'integration/j813-unified-display/SNAPSHOT-FLIP-FAILURES.md']
     inputs = [build_kmd.R / r for r in rels] + [H / n for n in ('run-present-recopy.py', 'build_kmd.py', 'slicer.py',
                                                                 'shim.h', 'model-kmd.c', 'dcp-model.c', 'dcp-model.h',
                                                                 'present-e2e.c')]
-    inputs += build_kmd.display_cores() + [build_kmd.R / 'drivers/AppleDisplay/tests/AppleDisplayDirectSessionCoreTests.c']
+    inputs += build_kmd.display_cores() + [build_kmd.R / 'common/display/tests/AppleDisplayDirectSessionCoreTests.c']
     inputs += [ORIGIN_DECODER]
     before = {str(p): pin(p) for p in inputs}
     head = subprocess.run(['git', '-C', str(build_kmd.R), 'rev-parse', 'HEAD'], capture_output=True, text=True,

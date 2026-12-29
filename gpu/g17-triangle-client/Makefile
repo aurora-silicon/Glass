@@ -18,8 +18,8 @@
 
 REPO        ?= $(abspath $(CURDIR)/../..)
 WDDM_CORE   := $(REPO)/drivers/AppleAgxWddm/core
-KMD_UAPI    := $(REPO)/drivers/AppleAgxGpu/cores/kmd-uapi-core
-UAT_CORE    := $(REPO)/drivers/AppleAgxGpu/cores/agx-uat-core
+KMD_UAPI    := $(WDDM_CORE)
+UAT_CORE    := $(WDDM_CORE)
 HK_PATCH    := $(REPO)/gpu/honeykrisp-port/patches/0014-winsys-d3dkmt.patch
 BUILD       ?= build
 

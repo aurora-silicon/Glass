@@ -21,7 +21,7 @@ Failure modes guarded (written before implementation):
   FM11: Missing or wrong per-family NVMe boot storage metadata
         (nvme_storage_service, nvme_storage_id, nvme_boot_sart) (P2-1).
   FM12: Missing, overlapping, or incomplete installer driver stage routing
-        (installer_storage_drivers, installer_oobe_drivers,
+        (installer_storage_drivers, installer_halext_drivers, installer_oobe_drivers,
         installer_post_setup_drivers) across resolved SKU profiles (P2-1).
 """
 
@@ -361,6 +361,20 @@ class MacSkuProfilesContractTests(unittest.TestCase):
             self.assertIn("centauri-wireless", n1_steps)
             self.assertIn("--out", n1_steps["centauri-wireless"]["command"])
 
+            # Internal-boot NVMe steps must automatically set internal-boot & per-SoC SART env vars.
+            for sku, expected_sart in (("j516c", "sart3"), ("j313", "sart2"), ("j804", "sart4")):
+                dry_nvme = run_cli(
+                    "profile", "build", sku, "--only", "nvme", "--dry-run",
+                    "--out", str(out_dir), "--json",
+                    env=clean_env,
+                )
+                self.assertEqual(dry_nvme.returncode, 0, dry_nvme.stderr)
+                nvme_steps = json.loads(dry_nvme.stdout)["steps"]
+                self.assertEqual(len(nvme_steps), 1)
+                nvme_env = nvme_steps[0]["env_overrides"]
+                self.assertEqual(nvme_env.get("NTASI_APPLE_NVME_INTERNAL_BOOT"), "1", sku)
+                self.assertEqual(nvme_env.get("NTASI_APPLE_NVME_BOOT_SART"), expected_sart, sku)
+
             # Real build without workspace/WDK fails fast cleanly before spawning.
             no_ws = run_cli("profile", "build", "j516c", "--out", str(out_dir), env=clean_env)
             self.assertNotEqual(no_ws.returncode, 0)
@@ -379,7 +393,7 @@ class MacSkuProfilesContractTests(unittest.TestCase):
         families_data = json.loads(FAMILIES_PATH.read_text(encoding="utf-8"))
         stages = families_data.get("installer_driver_stages")
         self.assertIsInstance(stages, dict, "families.json must define installer_driver_stages")
-        self.assertEqual(set(stages.keys()), {"storage", "oobe", "post_setup"})
+        self.assertEqual(set(stages.keys()), {"storage", "halext", "oobe", "post_setup"})
         self.assertEqual(stages["storage"], ["nvme"])
 
         expected_sart = {
@@ -451,29 +465,30 @@ class MacSkuProfilesContractTests(unittest.TestCase):
             self.assertEqual(entry.get("nvme_boot_sart"), exp_sart, sku)
             self.assertIn("WINDOWS=1", entry.get("aura_make_flags", []), sku)
 
-            storage = entry.get("installer_storage_drivers")
-            oobe = entry.get("installer_oobe_drivers")
-            post = entry.get("installer_post_setup_drivers")
-            self.assertEqual(storage, ["nvme"], sku)
-            self.assertIsInstance(oobe, list, sku)
-            self.assertIsInstance(post, list, sku)
-
-            s_set, o_set, p_set = set(storage), set(oobe), set(post)
-            self.assertFalse(s_set & o_set, f"{sku}: overlap storage/oobe")
-            self.assertFalse(s_set & p_set, f"{sku}: overlap storage/post_setup")
-            self.assertFalse(o_set & p_set, f"{sku}: overlap oobe/post_setup")
-            self.assertEqual(
-                s_set | o_set | p_set,
-                set(entry["drivers"]),
-                f"{sku}: installer routing lists do not partition drivers exactly",
-            )
+            self.assertEqual(entry["installer_plan_version"], 1, sku)
+            self.assertEqual(entry["installer_storage_drivers"], ["nvme"], sku)
+            self.assertEqual(entry["installer_halext_drivers"], ["aic-hal"], sku)
+            routed = [driver for stage in stages for driver in entry[f"installer_{stage}_drivers"]]
+            self.assertCountEqual(routed, entry["drivers"], sku)
+            packages = entry["installer_packages"]
+            self.assertCountEqual(packages, entry["drivers"], sku)
+            self.assertEqual(packages["nvme"], ["AppleNvme"], sku)
+            self.assertEqual(packages["aic-hal"], ["AicHal"], sku)
+            o_set = set(entry["installer_oobe_drivers"])
+            p_set = set(entry["installer_post_setup_drivers"])
+            self.assertIn("sep-attest", o_set, sku)
             self.assertIn("agx-wddm", p_set, f"{sku}: agx-wddm should be post_setup")
             self.assertIn("smc-gpio", o_set, f"{sku}: smc-gpio should be oobe")
             if "bcm-wifi" in entry["drivers"]:
                 self.assertIn("bcm-wifi", o_set, sku)
+                self.assertIn("bcm-bluetooth", o_set, sku)
                 self.assertIn("dart", o_set, sku)
             if "centauri-wireless" in entry["drivers"]:
                 self.assertIn("centauri-wireless", o_set, sku)
+                self.assertEqual(packages["centauri-wireless"],
+                                 ["AppleCentauriBus", "AppleCentauriWifi", "AppleCentauriBluetooth"], sku)
+            if "centauri-hfp-audio" in entry["drivers"]:
+                self.assertIn("centauri-hfp-audio", o_set, sku)
             if "mtp-hid" in entry["drivers"]:
                 self.assertIn("mtp-hid", o_set, sku)
             if "spi3-diag" in entry["drivers"]:
