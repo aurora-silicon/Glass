@@ -157,8 +157,9 @@ bool ntasi_dext_port_has_dp_sink(uint32_t present, uint32_t dp_conn,
 /*
  * Debounce a low Type-C HPD level while streaming: AppleTypeC refreshes its
  * snapshot every 250 ms (PollTicks), so only distinct PollTicks count toward
- * the 3-tick threshold (~0.5-0.75 s). Present != 1 or DpConn == 0 tears down
- * immediately.
+ * the 3-tick threshold (~0.5-0.75 s). Present == 0 or DpConn == 0 tears down
+ * immediately (Present == 2 is a proxy-shared port whose ATCPHY supports DP
+ * Alt Mode while leaving USB2/PIPE untouched for Aura).
  */
 struct ntasi_dext_unplug {
     bool     has_tick;
