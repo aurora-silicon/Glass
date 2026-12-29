@@ -231,6 +231,31 @@ fi
     exit 2
 }
 
+# Route by Mu manifest schema. Current Mu (Tools/seal.py) emits only
+# aurora.mu-firmware.v1, which has no profile-era verifier; the inline resolver
+# below performs the complete v1 check itself. Legacy v2/v3 manifests keep
+# the external verifier path. Anything else fails closed here.
+MU_MANIFEST_SCHEMA="$(python3 - "$MU_ARTIFACT_DIR/manifest.json" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        schema = json.load(handle).get("schema")
+except Exception:
+    schema = ""
+print(schema if isinstance(schema, str) else "")
+PY
+)"
+case "$MU_MANIFEST_SCHEMA" in
+    aurora.mu-firmware.v1|ntasi.j414s.mu-profile.v2|ntasi.mu-profile.v3)
+        ;;
+    *)
+        printf 'Unsupported Mu manifest schema: %s\n' "${MU_MANIFEST_SCHEMA:-<missing>}" >&2
+        exit 1
+        ;;
+esac
+
 if [[ -n "$M1N1_ARTIFACT_DIR" ]]; then
     # Resolve the launch image and its expected digest from the immutable
     # unified-build manifest.  Validate every member, not only the Mach-O, so
@@ -282,6 +307,13 @@ fi
 # nested gitlinks, builder digest, logs/reports, all 94 images, FV/FFS and ACPI
 # evidence, plus profile policy. The small parser below only resolves the FD
 # after that independent verification succeeds.
+#
+# aurora.mu-firmware.v1 has no profile-era contract or verifier. For v1 the
+# inline resolver below is the complete check: schema, device/configuration,
+# manifest pin, source commit vs artifact directory, firmware name/size/SHA-256
+# and GPU ACPI HID define. It does not claim the old FV/FFS, ACPI, build-report
+# or gitlink evidence because v1 manifests do not carry it.
+if [[ "$MU_MANIFEST_SCHEMA" != "aurora.mu-firmware.v1" ]]; then
 [[ -f "$MU_PROFILE_VERIFIER" ]] || {
     printf 'Missing unified Mu profile verifier: %s\n' "$MU_PROFILE_VERIFIER" >&2
     exit 1
@@ -323,6 +355,7 @@ else
     exit 1
 fi
 rm -f -- "$MU_VERIFY_LOG"
+fi
 
 # The Python below used to be an inline heredoc INSIDE the process
 # substitution -- `read ... < <(python3 - ... <<'PY' ... PY)`. That parses
@@ -336,6 +369,7 @@ cat >"$MU_RESOLVE_PY" <<'PY'
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 
 artifact_dir = Path(sys.argv[1]).resolve()
@@ -345,6 +379,59 @@ if actual_manifest_sha != sys.argv[2]:
     raise SystemExit("unified Mu manifest hash mismatch")
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 schema = manifest.get("schema")
+if schema == "aurora.mu-firmware.v1":
+    # Current Mu seal format (Tools/seal.py). No profile record, profile ABI or
+    # branch field exists. Check every field the launcher depends on; all
+    # failures are fatal (fail closed). Old FV/FFS/ACPI/gitlink evidence is not
+    # part of v1 and is not claimed here.
+    if manifest.get("device") != "j414s":
+        raise SystemExit("Mu v1 manifest device is not a j414s build")
+    if manifest.get("configuration") != "j414s":
+        raise SystemExit("Mu v1 manifest configuration is not a j414s build")
+    source = manifest.get("source")
+    if not isinstance(source, dict):
+        raise SystemExit("Mu v1 manifest has no source record")
+    commit = source.get("commit")
+    if not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}", commit) is None:
+        raise SystemExit("Mu v1 manifest has no full lowercase hex source commit")
+    if artifact_dir.name != "artifacts" or artifact_dir.parent.name != commit:
+        raise SystemExit("Mu v1 artifact directory does not match its commit")
+    if source.get("clean") is False:
+        print("warning: Mu v1 manifest was sealed from a dirty tree", file=sys.stderr)
+    record = manifest.get("firmware")
+    if not isinstance(record, dict):
+        raise SystemExit("Mu v1 manifest has no firmware record")
+    if record.get("name") != "MACBOOKPROEARLY2023_EFI.fd":
+        raise SystemExit("Mu v1 manifest has an unexpected firmware name")
+    firmware = artifact_dir / record["name"]
+    expected = record.get("sha256")
+    size = record.get("size")
+    if not isinstance(expected, str) or re.fullmatch(r"[0-9a-f]{64}", expected) is None:
+        raise SystemExit("Mu v1 manifest has no valid firmware SHA-256")
+    if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+        raise SystemExit("Mu v1 manifest has no valid firmware size")
+    if not firmware.is_file():
+        raise SystemExit("Mu v1 manifest omits its firmware")
+    if firmware.stat().st_size != size:
+        raise SystemExit("Mu v1 firmware size mismatch")
+    actual = hashlib.sha256(firmware.read_bytes()).hexdigest()
+    if actual != expected:
+        raise SystemExit("Mu v1 firmware hash mismatch")
+    defines = manifest.get("defines")
+    if not isinstance(defines, dict):
+        raise SystemExit("Mu v1 manifest has no defines record")
+    hid_define = defines.get("BLD_*_NTASI_GPU_ACPI_HID")
+    if hid_define in (None, ""):
+        raise SystemExit("Mu v1 manifest is missing the GPU ACPI HID define")
+    gpu_hid = {"23": "NTAS0023", "24": "NTAS0024"}.get(hid_define)
+    if gpu_hid is None:
+        raise SystemExit("Mu v1 manifest has an unsupported GPU ACPI HID define")
+    # profile_abi carries the schema so the WinPE pairing gate below can
+    # explicitly refuse sealed v2/v3 WinPE profiles paired with a v1 manifest.
+    profile = "v1:" + manifest["configuration"]
+    profile_abi = schema
+    print(f"{firmware}\t{actual}\t{profile}\t{profile_abi}\t{commit}\t{gpu_hid}")
+    raise SystemExit(0)
 if not (
     schema == "ntasi.j414s.mu-profile.v2"
     or (schema == "ntasi.mu-profile.v3" and manifest.get("target") == "j414s")
@@ -680,6 +767,14 @@ if [[ -n "$WINPE_PROFILE_DIR" || -n "$WINPE_MANIFEST_EXPECTED_SHA256" ]]; then
     [[ -n "$WINPE_PROFILE_DIR" ]] || {
         printf 'Missing required --winpe-profile\n' >&2
         exit 2
+    }
+    # Sealed WinPE profiles pin the legacy v2/v3 Mu profile ABI; a v1 manifest
+    # has no profile_abi and cannot satisfy that pairing. Direct --winpe-image
+    # boots below remain hash-pinned and do not use profile pairing.
+    [[ "$MU_MANIFEST_SCHEMA" != "aurora.mu-firmware.v1" ]] || {
+        printf 'Sealed WinPE profiles require a v2/v3 Mu manifest; %s is aurora.mu-firmware.v1\n' \
+            "$MU_ARTIFACT_DIR" >&2
+        exit 1
     }
     [[ "$WINPE_MANIFEST_EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
         printf 'Missing or invalid --winpe-manifest-sha256\n' >&2

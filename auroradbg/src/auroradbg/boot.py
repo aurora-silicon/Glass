@@ -17,6 +17,7 @@ from .config import Config
 from .errors import BusyError
 from .hv_client import HVClient
 from .m1n1 import M1N1Manager
+from .mu import MuBuilder, profile_spec
 from .processes import external_proxy_owners
 from .target import TargetSpec
 
@@ -177,13 +178,15 @@ class BootManager:
         self._changed = threading.Condition(self._lock)
 
     def list_profiles(self) -> dict:
-        root = self.target.mu_output
+        builder = MuBuilder(self.config)
         profiles = {}
-        if root.exists():
-            for profile in root.iterdir():
-                candidates = sorted(profile.glob("*/artifacts"), key=lambda p: p.stat().st_mtime, reverse=True)
-                if candidates:
-                    profiles[profile.name] = str(candidates[0])
+        for profile in builder.profiles():
+            try:
+                artifact = builder.artifact(profile)
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if artifact.get("ready") and artifact.get("path"):
+                profiles[profile] = artifact["path"]
         return profiles
 
     def _artifact_paths(
@@ -220,16 +223,16 @@ class BootManager:
                 raise FileNotFoundError("no built m1n1 artifact; run `abg boot prepare`")
             m1n1_artifacts = Path(path)
         if mu_artifacts is None:
-            candidates = sorted(
-                (self.target.mu_output / profile).glob("*/artifacts"),
-                key=lambda path: path.stat().st_mtime,
-                reverse=True,
-            )
-            if not candidates:
+            # Resolve through the v1 builder, never by globbing legacy profile
+            # directories. Only a manifest that passed schema/device/features/
+            # firmware validation is launchable.
+            resolved = MuBuilder(self.config).artifact(profile)
+            path = resolved.get("path") if isinstance(resolved, dict) else None
+            if not resolved.get("ready") or not path:
                 raise FileNotFoundError(
-                    f"no built Mu artifact for {profile!r}; run `abg boot prepare`"
+                    f"no valid Mu v1 artifact for {profile!r}; run `abg boot prepare`"
                 )
-            mu_artifacts = candidates[0]
+            mu_artifacts = Path(path)
         return Path(m1n1_artifacts), Path(mu_artifacts)
 
     def _pin_left_usb3_artifact(
@@ -500,23 +503,14 @@ class BootManager:
         # on_chainload_transport_failure recovery. Chainload the selected
         # artifact again so what boots is what was validated.
         env["AURORADBG_REUSE_RESIDENT_M1N1"] = "0"
-        # These Mu profiles publish DRT0 and the BCM4388 functions. Their
-        # required post-hv.init PCIe + SID-1 setup lives in the compact ABG
-        # preload; a non-wireless profile must leave those rails untouched.
-        wireless_profiles = {
-            "wireless",
-            "gpu-wireless",
-            "ans-gpu-wireless",
-            "ans-gpu-wireless-no-xhc2",
-            "ans-wireless",
-            "ans-live",
-            "ans-noacpi-gpu-wireless",
-            "ans-gpu-wireless-media",
-            "internal-storage",
-            "internal-storage-gpu-noacpi",
-        }
+        # A profile's wireless decision comes from the v1 preset table, not
+        # from hardcoded legacy names. These presets publish DRT0 and the
+        # BCM4388 functions; their required post-hv.init PCIe + SID-1 setup
+        # lives in the compact ABG preload and a non-wireless preset must
+        # leave those rails untouched.
+        spec = profile_spec(profile) if profile is not None else None
         env["AURORADBG_WIRELESS"] = (
-            "1" if profile in wireless_profiles else "0"
+            "1" if spec is not None and spec.wireless else "0"
         )
         # AGX preboot initdata handoff: OFF unless this boot RPC asks for it.
         #
@@ -539,15 +533,12 @@ class BootManager:
         # here observes the daemon's launch environment, not the environment
         # of the `abg boot ...` invocation. Keep the boot decision explicit
         # across CLI -> RPC -> service -> launcher instead.
-        # The *-gpu-noacpi profiles build the GPU support but withhold
-        # NTAS0023, so the six properties would be read by nobody.
-        if gpu_initdata and profile in {
-            "gpu-noacpi",
-            "internal-storage-gpu-noacpi",
-        }:
+        # The *-gpu-noacpi profiles build the GPU support but withhold the
+        # GPU ACPI publication, so the six properties would be read by nobody.
+        if gpu_initdata and spec is not None and not spec.gpu_acpi:
             raise ValueError(
                 "AURORADBG_GPU_INITDATA=1 needs a Mu profile that publishes "
-                f"NTAS0023; {profile!r} withholds it"
+                f"GPU ACPI; {profile!r} withholds it"
             )
         env["AURORADBG_GPU_INITDATA"] = "1" if gpu_initdata else "0"
         # The ASC mailbox is a hot path.  MMIO tracing is intentionally off for
@@ -559,7 +550,7 @@ class BootManager:
         # age 6. Exact matches remain exact; this only permits explicitly
         # labelled public-name corroboration when the ages differ.
         env["WINDOWS_KERNEL_SYMBOL_MODE"] = "public-corroboration"
-        xhc2_hidden = bool(profile and profile.endswith("-no-xhc2"))
+        xhc2_hidden = spec is not None and not spec.xhc2
         if usb3_right is None:
             usb3_right = not xhc2_hidden
         elif xhc2_hidden:
@@ -668,12 +659,25 @@ class BootManager:
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             firmware_record = manifest["firmware"]
-            relative = Path(firmware_record["path"])
-            if relative.is_absolute() or ".." in relative.parts:
-                raise ValueError("firmware path is not output-root relative")
-            output_root = manifest_path.parent.parent.resolve()
-            firmware = (output_root / relative).resolve()
-            firmware.relative_to(output_root)
+            if manifest.get("schema") == "aurora.mu-firmware.v1":
+                firmware_name = firmware_record["name"]
+                if (
+                    not isinstance(firmware_name, str)
+                    or not firmware_name
+                    or Path(firmware_name).name != firmware_name
+                    or firmware_name in (".", "..")
+                ):
+                    raise ValueError("firmware name is not a bare artifact member")
+                firmware = Path(mu_artifacts) / firmware_name
+                if not firmware.is_file():
+                    raise ValueError(f"firmware is missing: {firmware}")
+            else:
+                relative = Path(firmware_record["path"])
+                if relative.is_absolute() or ".." in relative.parts:
+                    raise ValueError("firmware path is not output-root relative")
+                output_root = manifest_path.parent.parent.resolve()
+                firmware = (output_root / relative).resolve()
+                firmware.relative_to(output_root)
             digest = hashlib.sha256(firmware.read_bytes()).hexdigest()
             recorded = firmware_record["sha256"]
         except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
@@ -778,6 +782,27 @@ class BootManager:
         manifest_path = Path(mu_artifacts) / "manifest.json"
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if manifest.get("schema") == "aurora.mu-firmware.v1":
+                defines = manifest["defines"]
+                if not isinstance(defines, dict):
+                    raise ValueError("defines is not a map")
+                actual = defines[
+                    "BLD_*_NTASI_USB4_ROUTED_PIPE_SWITCH_PORT_MASK"
+                ]
+                actual = int(actual, 0) if isinstance(actual, str) else int(actual)
+                if actual != 0:
+                    return [
+                        "Mu v1 manifest records a non-zero routed USB4 mask "
+                        f"{actual:#x} in {manifest_path}; Platform/Features.py "
+                        "always derives "
+                        "BLD_*_NTASI_USB4_ROUTED_PIPE_SWITCH_PORT_MASK=0x0"
+                    ]
+                return [
+                    "AURORADBG_USB4_LEFT_COMMIT=1 needs Mu's routed USB4 mask "
+                    f"to claim port bit {expected:#x}, but the sealed v1 "
+                    f"artifact records 0x0 in {manifest_path}. Mu v1 derives "
+                    "the routed USB4 mask as 0x0 and has no feature to enable it"
+                ]
             actual = manifest["build"]["pcds"][
                 "PcdAppleUsb4RoutedPipeSwitchPortMask"
             ]
@@ -819,6 +844,53 @@ class BootManager:
         manifest_path = Path(mu_artifacts) / "manifest.json"
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if manifest.get("schema") == "aurora.mu-firmware.v1":
+                defines = manifest["defines"]
+                if not isinstance(defines, dict):
+                    raise ValueError("defines is not a map")
+                raw_actual = defines[
+                    "BLD_*_NTASI_USB3_PIPE_SWITCH_PORT_MASK"
+                ]
+                actual = int(raw_actual, 0) if isinstance(raw_actual, str) else int(raw_actual)
+                features = manifest["features_on"]
+                if not isinstance(features, list) or not all(
+                    isinstance(name, str) for name in features
+                ):
+                    raise ValueError("features_on is not a list of names")
+                xhc2_on = "xhc2" in features
+                if "BLD_*_NTASI_ENABLE_XHC2" not in defines:
+                    return [
+                        "Mu v1 manifest lacks BLD_*_NTASI_ENABLE_XHC2; "
+                        "cannot verify its USB3 mask against the sealed features"
+                    ]
+                xhc2_define = defines["BLD_*_NTASI_ENABLE_XHC2"]
+                xhc2_value = (
+                    int(xhc2_define, 0)
+                    if isinstance(xhc2_define, str)
+                    else int(xhc2_define)
+                )
+                if bool(xhc2_value) != xhc2_on:
+                    return [
+                        "Mu v1 manifest XHC2 feature/define mismatch: "
+                        f"features_on declares xhc2={xhc2_on}, "
+                        f"BLD_*_NTASI_ENABLE_XHC2={xhc2_define!r}"
+                    ]
+                expected_feature_mask = 0x4 if xhc2_on else 0x2
+                if actual != expected_feature_mask:
+                    return [
+                        "Mu v1 USB3 mask disagrees with its sealed features: "
+                        f"{'xhc2' if xhc2_on else 'no-xhc2'} requires "
+                        f"{expected_feature_mask:#x}, manifest records {actual:#x} "
+                        f"in {manifest_path}"
+                    ]
+                if actual != expected:
+                    return [
+                        "USB3 handoff/Mu v1 artifact mismatch: m1n1 will arm "
+                        f"port mask {expected:#x}, but {manifest_path} seals "
+                        "BLD_*_NTASI_USB3_PIPE_SWITCH_PORT_MASK="
+                        f"{actual:#x}"
+                    ]
+                return []
             actual = manifest["build"]["pcds"][
                 "PcdAppleUsb3PipeSwitchPortMask"
             ]
@@ -838,10 +910,11 @@ class BootManager:
                 policy = int(policy)
         except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
             return [
-                "USB3 handoff requires a sealed Mu artifact recording "
+                "USB3 handoff requires a sealed Mu artifact recording v1 "
+                "features_on/defines (or legacy "
                 "profile.baseline_capabilities.usb3_deferred_pipe_switch_port_mask "
                 "and usb_dwc3_reset_dart_handoff, plus "
-                "build.pcds.PcdAppleUsb3PipeSwitchPortMask "
+                "build.pcds.PcdAppleUsb3PipeSwitchPortMask) "
                 f"in {manifest_path}: {exc}"
             ]
         if reset_contract != "m1n1_reset_clamped_mu_dart_bypass_release_v1":

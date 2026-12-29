@@ -20,8 +20,8 @@ class TargetSpecTests(unittest.TestCase):
                     "name": "machine-a",
                     "description": "Synthetic target",
                     "boot_runner": "targets/machine-a/launch.sh",
-                    "mu_profile_manifest": "Tools/mu_profile_manifest.py",
-                    "mu_build_script": "Tools/build-windows-native.sh",
+                    "mu_build_script": "Tools/mu-build",
+                    "mu_firmware_name": "MACHINE-A_EFI.fd",
                     "m1n1_build_script": "tools/build-windows-unified.py",
                     "mu_output": "build/machine-a",
                     "m1n1_output": "build/m1n1-machine-a",
@@ -65,6 +65,10 @@ class TargetSpecTests(unittest.TestCase):
         self.assertEqual(target.usb4_lane_adapters, (5, 6))
         self.assertEqual(target.usb4_ports, (4, 7))
         self.assertEqual(target.m1n1_build_script.name, "build-windows-unified.py")
+        self.assertEqual(target.mu_build_script.name, "mu-build")
+        self.assertEqual(target.mu_firmware_name, "MACHINE-A_EFI.fd")
+        self.assertFalse(hasattr(target, "mu_profile_manifest"))
+        self.assertFalse(hasattr(target, "mu_firmware"))
 
 
 if __name__ == "__main__":
