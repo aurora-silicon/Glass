@@ -2,7 +2,7 @@
 /*
  * ApplePowerBudget.c, as built for Windows, against a model of the machine: the SMC with its keys, the
  * CPUs' energy counters, idle times, the GPU and a charger. One process per scenario. The rules PB-1 to
- * PB-8 are in ApplePowerBudgetCore.h; the policy itself has its own tests next to the driver.
+ * PB-9 are in ApplePowerBudgetCore.h; the policy itself has its own tests next to the driver.
  */
 #include <math.h>
 #include <stdio.h>
@@ -262,6 +262,15 @@ static void race(void)           /* the display goes off in the middle of a roun
     boot(5000); mode(true); run(1000); t += 200;
     paused = true; EXPECT(PowerBudgetRun((PFILE_OBJECT)&smcFile, (PDEVICE_OBJECT)&smcFile, TRUE) > 0, "spins");
 }
+static void device_tree(void)    /* PB-9: the target as the device tree has it */
+{
+    const ULONG target = ApplePowerBudgetTargetMw(5u << 24);
+    EXPECT(target == 5000 && ApplePowerBudgetTargetMw((4u << 24) | (1u << 23)) == 4500, "5 W read as %u mW", target);
+    EXPECT(!ApplePowerBudgetTargetMw(0) && !ApplePowerBudgetTargetMw(5000) && !ApplePowerBudgetTargetMw(255u << 24),
+           "a target out of nothing, of 0.3 mW, or of 255 W");
+    boot(target); mode(true); cpuLoad[0] = cpuLoad[1] = 1; run(60000);
+    EXPECT(mean(20000) <= 5.1 && st().StepsDown > 0, "%.2f W at a target of 5 W", mean(1000));
+}
 static void no_target(void)      /* a machine without pkg-lpm-power-target */
 {
     boot(0); mode(true); cpuLoad[0] = cpuLoad[1] = 1; gpuTakes = gpuWorks = true; run(10000);
@@ -299,6 +308,7 @@ int main(int argc, char **argv)
         { "quiet", quiet }, { "cpu_load", cpu_load }, { "below_5w", below_5w }, { "gpu_load", gpu_load }, { "old_gpu", old_gpu },
         { "one_reading", one_reading }, { "no_key", no_key }, { "second_key", second_key }, { "late_key", late_key },
         { "late_smc", late_smc }, { "refused", refused }, { "standby", standby }, { "race", race }, { "no_target", no_target },
+        { "device_tree", device_tree },
         { "charger", charger }, { "no_charger_keys", no_charger_keys }, { "both", both } };
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
         if (argc < 2) puts(all[i].name);

@@ -27,6 +27,8 @@
  *        row its caps go.
  *  PB-8  A driver without a power target is asked to save. Without a GPU that takes a cap every step
  *        goes to the CPU clusters.
+ *  PB-9  The target is read in the wrong unit and thrown away as nonsense: the limiter stays off and
+ *        nobody notices. The device tree has watts with 24 fraction bits, not milliwatts.
  */
 
 #include "AppleCpuFreqCore.h"
@@ -115,6 +117,9 @@ bool ApplePowerBudgetAdapterStep(APPLE_POWER_BUDGET_STATE *State, int32_t System
 /* In force now: the lower of both budgets. */
 uint32_t ApplePowerBudgetCpuCap(const APPLE_POWER_BUDGET_STATE *State, uint32_t Domain);
 uint32_t ApplePowerBudgetGpuCap(const APPLE_POWER_BUDGET_STATE *State);     /* mW, 0: none */
+
+/* PB-9: pkg-lpm-power-target of the device tree to milliwatts. 0: none, or none between 1 and 100 W. */
+uint32_t ApplePowerBudgetTargetMw(uint32_t Raw);
 
 /* An IEEE-754 float in watts to milliwatts, without the FPU. Not for negative, infinite or NaN. */
 bool ApplePowerBudgetFloatToMw(uint32_t Bits, int32_t *Mw);

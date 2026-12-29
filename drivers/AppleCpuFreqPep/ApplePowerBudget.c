@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * The power budgets in the kernel: what ApplePowerBudgetCore.c decides on, and where its answers go.
- * The policy and the rules PB-1 to PB-8 are in ApplePowerBudgetCore.h.
+ * The policy and the rules PB-1 to PB-9 are in ApplePowerBudgetCore.h.
  */
 #include "ApplePowerBudget.h"
 #include "AppleMemoryFloor.h"
