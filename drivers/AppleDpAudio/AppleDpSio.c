@@ -630,37 +630,14 @@ static VOID DpSioUpdateTimerState(PDP_AUDIO_DEVICE Dev)
 
 static BOOLEAN DpSioReadLiveAdt(APPLE_ADT_SIO_DPAUDIO_INFO *Out)
 {
-    PHYSICAL_ADDRESS AdtPa;
-    const uint8_t *Probe;
-    uint32_t ChipId = 0u;
-    uint32_t FullSize;
-    const uint8_t *Full;
+    APPLE_ADT_WIN_MAP Full;
     int Ok = 0;
 
-#if defined(_M_ARM64)
-    {
-        uint64_t Mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
-        AdtPa.QuadPart = (LONGLONG)AppleAdtAuraEl2PaFromMmfr0(Mmfr0);
-    }
-#else
-    AdtPa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
-#endif
-
-    Probe = (const uint8_t *)MmMapIoSpaceEx(AdtPa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
-    if (Probe != NULL) {
-        ChipId = AppleAdtDetectChipId(Probe, APPLE_ADT_PROBE_BYTES);
-        MmUnmapIoSpace((PVOID)Probe, APPLE_ADT_PROBE_BYTES);
-    }
-    if (ChipId == 0u)
+    if (!AppleAdtWinMapLive(&Full))
         return FALSE;
 
-    FullSize = AppleAdtMapBytesForChip(ChipId);
-    Full = (const uint8_t *)MmMapIoSpaceEx(AdtPa, FullSize, PAGE_READONLY);
-    if (Full == NULL)
-        return FALSE;
-
-    Ok = AppleAdtQuerySioDpAudio(Full, FullSize, Out);
-    MmUnmapIoSpace((PVOID)Full, FullSize);
+    Ok = AppleAdtQuerySioDpAudio(Full.Bytes, Full.Size, Out);
+    AppleAdtWinUnmap(&Full);
     return (Ok != 0) ? TRUE : FALSE;
 }
 

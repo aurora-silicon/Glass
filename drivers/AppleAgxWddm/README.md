@@ -63,3 +63,24 @@ tools/driver verify agx-wddm
 
 The UMD/ICD payload must remain a catalogued package member. HVCI compatibility
 is not established.
+
+## Primary surface diagnostics
+
+Build the ARM64 probe with `drivers/AppleAgxWddm/tools/build-memory-probe-macos.sh`.
+On Windows, run `agxw-memory-probe.exe --primary-diagnostics` before creating a
+flip swap chain, while the surface is held, and again after the process exits.
+Save each result with the driver revision and the board ID.
+
+- `PRIMARY_POOL` reports the pool used for display surfaces. Check the page
+  size, leased pages, largest free run, snapshot reservations and failed
+  lease count. On a machine with `ready=0`, also inspect `BACKING_POOL`.
+- `PRIMARY_ALLOC` counts live allocations and open references separately.
+  `PRIMARY_PINS` identifies display, submission and read references.
+  `pending_retire` counts allocations awaiting destruction.
+- `PRIMARY_LIFECYCLE` and `ALLOC_DDI_ERRORS` record cumulative activity.
+  Compare idle samples across repeated process exits. The compositor can
+  keep its own buffers open, so an idle pool can still have leases.
+
+The short report requires diagnostics v143. Older v142 probes can still
+request the original 14,496-byte record. Use `--paging-diagnostics` with the
+new probe to read either version. A v142 report omits primary counters.

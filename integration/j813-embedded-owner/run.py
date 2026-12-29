@@ -13,8 +13,8 @@ def function(s,name):
 def main():
  p=argparse.ArgumentParser();p.add_argument('--out',type=pathlib.Path,required=True);p.add_argument('--expect-baseline-failure',action='store_true');a=p.parse_args()
  out=a.out.resolve();out.mkdir(parents=True,exist_ok=False)
- source=R/'drivers/AppleDisplay/AppleDisplay.c';s=source.read_text()
- core=R/'drivers/AppleDisplay/AppleDisplayDirectCore.c';c=core.read_text()
+ source=R/'common/display/AppleDisplay.c';s=source.read_text()
+ core=R/'common/display/AppleDisplayDirectCore.c';c=core.read_text()
  start=c.index('static const struct asi_direct_range j813_windows');ranges=c[start:c.index('\n};',start)+3]
  start=s.index('static PAPPLE_DISPLAY_DEVICE AppleDisplayDirectEmbeddedDevice;');end=s.index('\n#else',start)
  block=s[start:end]

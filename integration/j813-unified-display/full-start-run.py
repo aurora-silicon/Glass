@@ -38,7 +38,7 @@ def main():
     (o / 'cases').mkdir()
     c = R / 'drivers/AppleAgxWddm/core'
     k = R / 'drivers/AppleAgxWddm/km'
-    d = R / 'drivers/AppleDisplay'
+    d = R / 'common/display'
     inputs = [H / 'full-start-e2e.c', H / 'full-start-run.py', H / 'decode-admission-v2.py', H / 'FULL-NO-PRODUCER-FAILURES.md',
               k / 'AppleAgxWddm.c', k / 'AppleAgxWddm.h', k / 'AppleAgxWddmUnifiedGpu.c', k / 'AppleAgxWddmUnified.c',
               k / 'AppleAgxWddmUnifiedRender.c', k / 'AppleAgxWddmDisplay.c', k / 'AppleAgxWddmSubmit.c',
@@ -122,7 +122,7 @@ def main():
     before[str(cc)] = pin(cc)
     cmd = [str(cc), '-std=c17', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
            '-Wno-unused-but-set-global', '-Wno-unused-variable', '-fsanitize=address,undefined',
-           '-g', '-I' + str(c), '-I' + str(o), '-I' + str(R / 'drivers/AppleAgxGpu/cores/agx-uat-core'),
+           '-g', '-I' + str(c), '-I' + str(o), '-I' + str(R / 'drivers/AppleAgxWddm/core'),
            '-I' + str(d), '-o', str(o / 'workflow'), str(H / 'full-start-e2e.c'), str(c / 'agxw_lifecycle.c'),
            *[str(p) for p in cores]]
     for name, argv in [('build', cmd), ('workflow', [str(o / 'workflow'), str(o / 'cases')])]:

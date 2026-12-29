@@ -36,7 +36,7 @@
 
 #include "ApplePmgrCore.h"
 #include "AppleDartCore.h"
-#include "AppleAdtCore.h"
+#include "AppleAdtWin.h"
 #include "AppleAvdAdt.h"
 #include "AppleAvdIoctl.h"
 #include "AppleAvdTunable.h"
@@ -588,25 +588,7 @@ AvdInvokeGen3TlbiHvc(_In_ const AVD_DEVICE_STATE *Dev, _In_ uint32_t Sid)
 static const AVD_SOC_PROFILE *
 AvdSelectProfileFromAdt(_Inout_ AVD_DEVICE_STATE *Dev)
 {
-    /*
-     * Aura EL2 maps the live unfiltered ADT at AppleAdtAuraEl2PaFromMmfr0()
-     * with Stage-2 Normal WB across T6030/T6031/T8142/T8152. Map with
-     * PAGE_READONLY (cached) so unaligned reads never fault.
-     */
-    PHYSICAL_ADDRESS pa;
-#if defined(_M_ARM64)
-    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0((uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0)));
-#else
-    uint64_t adtPa = APPLE_ADT_AURA_EL2_PA_42BIT;
-#endif
-    pa.QuadPart = (LONGLONG)adtPa;
-    const uint8_t *adt = (const uint8_t *)MmMapIoSpaceEx(pa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
-    if (!adt)
-        return NULL;
-
-    uint32_t chipId = AppleAdtDetectChipId(adt, APPLE_ADT_PROBE_BYTES);
-    MmUnmapIoSpace((PVOID)adt, APPLE_ADT_PROBE_BYTES);
-
+    uint32_t chipId = AppleAdtWinDetectChipId();
     uint32_t supportedSoc = AppleAvdAdtSupportedSoc(chipId);
     const AVD_SOC_PROFILE *tmpl = NULL;
     if (supportedSoc == 0x6030u)
@@ -624,11 +606,10 @@ AvdSelectProfileFromAdt(_Inout_ AVD_DEVICE_STATE *Dev)
 
     Dev->ActiveProfile = *tmpl;
 
-    uint32_t mapBytes = AppleAdtMapBytesForChip(chipId);
-    const uint8_t *fullAdt = (const uint8_t *)MmMapIoSpaceEx(pa, mapBytes, PAGE_READONLY);
-    if (fullAdt) {
+    APPLE_ADT_WIN_MAP fullAdt;
+    if (AppleAdtWinMapForChip(chipId, &fullAdt)) {
         APPLE_AVD_ADT_MMIO adtMmio;
-        if (AppleAvdAdtQueryMmio(fullAdt, mapBytes, &adtMmio)) {
+        if (AppleAvdAdtQueryMmio(fullAdt.Bytes, fullAdt.Size, &adtMmio)) {
             APPLE_AVD_MMIO_BASES bases;
             RtlZeroMemory(&bases, sizeof(bases));
             bases.PmgrBase = Dev->ActiveProfile.PmgrBase;
@@ -658,7 +639,7 @@ AvdSelectProfileFromAdt(_Inout_ AVD_DEVICE_STATE *Dev)
                 Dev->ActiveProfile.PioDmaBase = bases.PioDmaBase;
             }
         }
-        MmUnmapIoSpace((PVOID)fullAdt, mapBytes);
+        AppleAdtWinUnmap(&fullAdt);
     }
 
     return &Dev->ActiveProfile;

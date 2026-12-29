@@ -41,8 +41,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 CORE = ROOT / "drivers/AppleAgxWddm/core"
-UAT = ROOT / "drivers/AppleAgxGpu/cores/agx-uat-core"
-KMD = ROOT / "drivers/AppleAgxGpu/cores/kmd-uapi-core"
+UAT = ROOT / "drivers/AppleAgxWddm/core"
+KMD = ROOT / "drivers/AppleAgxWddm/core"
 MAGIC = (0x46373147).to_bytes(4, "little")
 SIZE = 0x110 + 4096
 SOURCES = [HERE / "replay-refusal.c"] + \

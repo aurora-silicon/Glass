@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleBcmBluetooth.h"
 #include "AppleBcmBtHfpAcx.h"
-#include "../../common/adt/AppleAdtCore.h"
+#include "../../common/adt/AppleAdtWin.h"
 
 #if defined(_M_ARM64) || defined(__aarch64__)
 #include <intrin.h>
@@ -46,32 +46,14 @@ AppleBcmBtReadLiveAdtBoardType(CHAR *BoardTypeOut, SIZE_T BoardTypeOutSize)
     BoardTypeOut[0] = '\0';
 #if defined(_M_ARM64) || defined(__aarch64__)
     {
-        PHYSICAL_ADDRESS adtPhys;
-        uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
-        uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-        const uint8_t *probe;
-        const uint8_t *full;
-        uint32_t chipId;
-        uint32_t mapBytes;
+        APPLE_ADT_WIN_MAP adt;
         APPLE_ADT_WIRELESS_IDENTITY id;
         int found;
 
-        adtPhys.QuadPart = (LONGLONG)adtPa;
-        probe = (const uint8_t *)MmMapIoSpaceEx(adtPhys, APPLE_ADT_PROBE_BYTES,
-                                                PAGE_READONLY);
-        if (probe == NULL)
+        if (!AppleAdtWinMapLive(&adt))
             return FALSE;
-        chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
-        MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
-        if (chipId == 0u)
-            return FALSE;
-
-        mapBytes = AppleAdtMapBytesForChip(chipId);
-        full = (const uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
-        if (full == NULL)
-            return FALSE;
-        found = AppleAdtQueryWirelessIdentity(full, mapBytes, &id);
-        MmUnmapIoSpace((PVOID)full, mapBytes);
+        found = AppleAdtQueryWirelessIdentity(adt.Bytes, adt.Size, &id);
+        AppleAdtWinUnmap(&adt);
         if (!found || !id.BoardValid)
             return FALSE;
 
@@ -161,13 +143,7 @@ static BOOLEAN
 AppleBcmBtReadLiveAdtApcie0Dart(uint64_t *DartBaseOut, uint32_t *PteFormatOut,
                                 BOOLEAN *HavePteFormatOut)
 {
-    PHYSICAL_ADDRESS adtPhys;
-    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
-    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-    const uint8_t *probe;
-    const uint8_t *full;
-    uint32_t chipId;
-    uint32_t mapBytes;
+    APPLE_ADT_WIN_MAP adt;
     APPLE_BCM_BT_ADT_DART_QUERY query;
     uint64_t pa;
 
@@ -176,23 +152,11 @@ AppleBcmBtReadLiveAdtApcie0Dart(uint64_t *DartBaseOut, uint32_t *PteFormatOut,
     if (HavePteFormatOut != NULL)
         *HavePteFormatOut = FALSE;
 
-    adtPhys.QuadPart = (LONGLONG)adtPa;
-    probe = (const uint8_t *)MmMapIoSpaceEx(adtPhys, APPLE_ADT_PROBE_BYTES,
-                                            PAGE_READONLY);
-    if (probe == NULL)
-        return FALSE;
-    chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
-    MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
-    if (chipId == 0u)
-        return FALSE;
-
-    mapBytes = AppleAdtMapBytesForChip(chipId);
-    full = (const uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
-    if (full == NULL)
+    if (!AppleAdtWinMapLive(&adt))
         return FALSE;
     RtlZeroMemory(&query, sizeof(query));
-    (void)AppleAdtWalkProps(full, mapBytes, AppleBcmBtAdtDartCallback, &query);
-    MmUnmapIoSpace((PVOID)full, mapBytes);
+    (void)AppleAdtWalkProps(adt.Bytes, adt.Size, AppleBcmBtAdtDartCallback, &query);
+    AppleAdtWinUnmap(&adt);
 
     if (!query.HaveReg)
         return FALSE;

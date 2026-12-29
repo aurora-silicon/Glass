@@ -34,7 +34,7 @@ _spec.loader.exec_module(rb)
 MESA_REPO = Path('/path/to/aurora-silicon/mesa')
 PIN = Path('/path/to/aurora-silicon/hk-build/libagx-pin-694afb7')
 PIN_SUMS_SHA = 'd904ab21a32efede0b7ddd65571a86e16f74af16577dc273585845e4362b342f'
-AS_DIRS = ['gpu/honeykrisp-port', 'drivers/AppleAgxGpu/cores', 'drivers/AppleAgxWddm/core']
+AS_DIRS = ['gpu/honeykrisp-port', 'drivers/AppleAgxWddm/legacy-cores', 'drivers/AppleAgxWddm/core']
 REF_M0 = (rb.PRESERVE / 'j813-primary-runtime-mesa/j813-g17-windows/build/primary-runtime/component-v1')
 REF_M0_ROOT = '/path/to/worktree/AuroraSilicon'
 BOOT153_ICD = ('6a039e7fd089f1e9455af1ed92208490c746c430d6b0c879814158d1d881a1de', 54115328)

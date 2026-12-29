@@ -156,6 +156,11 @@ class KmdfInfBindingTests(unittest.TestCase):
             build = script.read_text(encoding="utf-8")
             major = re.search(r"KMDF_VERSION_MAJOR=(\d+)", build)
             minor = re.search(r"KMDF_VERSION_MINOR=(\d+)", build)
+            if not (major and minor) and "kmdf-build-common.sh" in build:
+                if not re.search(r"KMDF_MODEL=wdm\b", build):
+                    common = (REPO / "tools" / "internal" / "driver" / "kmdf-build-common.sh").read_text(encoding="utf-8")
+                    major = re.search(r"KMDF_VERSION_MAJOR=(\d+)", common)
+                    minor = re.search(r"KMDF_VERSION_MINOR=(\d+)", common)
             if not (major and minor):
                 continue
             compiled = f"{major.group(1)}.{minor.group(1)}"

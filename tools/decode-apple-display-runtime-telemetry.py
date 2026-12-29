@@ -44,7 +44,7 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-HEADER = REPO / "drivers/AppleDisplay/AppleDisplayRuntimeTelemetry.h"
+HEADER = REPO / "common/display/AppleDisplayRuntimeTelemetry.h"
 STRUCT = "apple_display_runtime_telemetry_v1"
 VALUE_NAME = "AppleDisplayRuntimeTelemetryV1"
 
