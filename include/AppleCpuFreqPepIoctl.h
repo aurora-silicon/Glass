@@ -92,12 +92,19 @@ typedef struct _APPLE_CPUFREQ_MEMORY_FLOOR_STATUS {
 /* The power budgets (ApplePowerBudgetCore.h): Low Power Mode and a charger that is too weak. */
 #define IOCTL_APPLE_CPUFREQ_POWER_BUDGET_STATUS \
     CTL_CODE(APPLE_CPUFREQ_DEVICE_TYPE, 0x802u, METHOD_BUFFERED, FILE_READ_ACCESS)
-#define APPLE_CPUFREQ_POWER_BUDGET_STATUS_VERSION 1u
+#define APPLE_CPUFREQ_POWER_BUDGET_STATUS_VERSION 2u
 
 /* AdapterKeys */
 #define APPLE_POWER_BUDGET_KEYS_UNKNOWN 0u   /* the SMC was not asked yet, or did not answer */
 #define APPLE_POWER_BUDGET_KEYS_THERE   1u
 #define APPLE_POWER_BUDGET_KEYS_MISSING 2u
+
+/* Switches: what asks for Low Power Mode now. */
+#define APPLE_LOW_POWER_SWITCH_BATTERY_SAVER 1  /* the energy saver as Windows before 11 24H2 reports it */
+#define APPLE_LOW_POWER_SWITCH_ENERGY_SAVER  2
+#define APPLE_LOW_POWER_SWITCH_PLAN          4  /* a power plan of the power saver kind */
+#define APPLE_LOW_POWER_SWITCH_MODE          8  /* the effective power mode */
+#define APPLE_LOW_POWER_MODE_UNKNOWN 0xffffffffu
 
 typedef struct _APPLE_CPUFREQ_POWER_BUDGET_STATUS {
     ULONG Version;
@@ -130,4 +137,6 @@ typedef struct _APPLE_CPUFREQ_POWER_BUDGET_STATUS {
     ULONG AneFloorMhz;           /* the CPU clock floor while the ANE works, 0: none on this SoC */
     ULONG AneFloorActive;
     ULONG AneReports;
+    ULONG Switches;              /* APPLE_LOW_POWER_SWITCH_* */
+    ULONG PowerMode;             /* PO_EFFECTIVE_POWER_MODE, or APPLE_LOW_POWER_MODE_UNKNOWN */
 } APPLE_CPUFREQ_POWER_BUDGET_STATUS;
