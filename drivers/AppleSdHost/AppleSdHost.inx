@@ -17,7 +17,7 @@ Signature = "$WINDOWS NT$"
 Class = SDHost
 ClassGuid = {a0a588a4-c46f-4b37-b7ea-c82fe89870c6}
 Provider = %ProviderName%
-DriverVer = 12/27/2026,0.51.5.3
+DriverVer = 12/29/2026,0.51.12.1
 CatalogFile = AppleSdHost.cat
 PnpLockdown = 1
 
@@ -51,6 +51,7 @@ AppleSdHostFilter.sys
 [AppleSdHost_Install.NT.HW]
 AddReg = AppleSdHost_DeviceParameters
 AddReg = AppleSdHost_Filter
+DelReg = AppleSdHost_Filter_DelReg
 AddReg = AppleSdHost_Breadcrumb_HW
 
 [AppleSdHost_DeviceParameters]
@@ -64,6 +65,13 @@ HKR,"Interrupt Management\MessageSignaledInterruptProperties","MessageNumberLimi
 
 [AppleSdHost_Filter]
 HKR,,"UpperFilters",0x00010000,"AppleSdHostFilter"
+
+[AppleSdHost_Filter_DelReg]
+; Never attach a LowerFilter below sdport.sys: inbox sdport+0xdcc4..0xdd3c
+; allocates its GUID_BUS_INTERFACE_STANDARD IRP with PhysicalDeviceObject's
+; StackSize (1) and dispatches it to LowerDeviceObject, so a lower filter
+; receives CurrentLocation==1. Strip any stale LowerFilters on upgrade.
+HKR,,"LowerFilters"
 
 [AppleSdHost_Install.NT.Services]
 AddService = AppleSdHost, 2, AppleSdHost_Service
@@ -82,12 +90,16 @@ AddReg = AppleSdHost_ServiceParameters
 ; Zero disables the only completion path, so the driver clamps this to 1..50 ms.
 HKR,"Parameters","NtasiSdHostPollIntervalMs",0x00010001,1
 ; Keep inbox sdport.sys PoFx registration enabled (DisableRuntimePower = 0) so
-; SdPortRegisterPoFx initializes PendingRequestsList and prevents the 0xD1 crash
-; at sdport+0x3570 when a card is present (Glass#273), while resetting any stale
-; value left by 0.51.3.0/0.51.4.0 upgrades. AppleSdHostFilter.sys instead denies
-; GUID_D3COLD_SUPPORT_INTERFACE per-device so sdport skips runtime D3 and never
-; stalls S4->S0 resume with bugcheck 0x9F (Glass#189).
+; SdPortRegisterPoFx initializes PendingRequestsList and ComponentActive=1
+; (preventing the 0xD1 crash at sdport+0x3570 when a card is present, Glass#273).
+; Leave ForceF0State = 0 and pass GUID_D3COLD_SUPPORT_INTERFACE unmodified to
+; pci.sys so sdport sees real DeviceWakeDepthNotWakeable, never tries to arm
+; wake on pci.sys (avoiding Event 40 STATUS_NOT_SUPPORTED), and keeps GL9755 in
+; D0 for native hotplug MSI. AppleSdHostFilter.sys clears the kernel's pending
+; POP_FX_DEVICE S4 fast-resume bit on S4->S0 via a synthetic D3->D0 barrier
+; before S0 reaches ntoskrnl!PopSystemIrpCompletion (Glass#189).
 HKLM,"SYSTEM\CurrentControlSet\Services\Sdhost\Parameters","DisableRuntimePower",0x00010001,0
+HKLM,"SYSTEM\CurrentControlSet\Services\Sdhost\Parameters","ForceF0State",0x00010001,0
 ;
 ; SDPORT validates every client-issued command against tables stored under the
 ; active host miniport's service key. Keep these byte-for-byte equivalent to
