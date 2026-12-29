@@ -2156,7 +2156,10 @@ static void ScenarioRecordShapes(void) {
 #include "native-interface.inc"
 #include "native-profile.inc"
 
-extern "C" void CenNativeReplayMain(void) {
+/* The run in parts that do not depend on each other, so that run.py can give each
+ * its own machine. */
+#define REPLAY_PARTS 4u
+static void ConnectScenarios(void) {
     Scenario("boot");
     ReplayCheck("infra", Boot(TRUE), "boot: adapter, queues, radio start and a WiFiCx scan through the real driver");
     ReplayCheck("infra", RingOpens(24) == 1 && RingOpens(12) == 1, "radio start opens TR24 and TR12 once");
@@ -2189,6 +2192,8 @@ extern "C" void CenNativeReplayMain(void) {
     ScenarioFault();
     ScenarioKeysNotAssociated();
     ScenarioKeys();
+}
+static void PortScenarios(void) {
     ScenarioDeleteDefaultExemption();
     ScenarioKeyRefused();
     ScenarioPostKeyEapolAndM4Flush();
@@ -2205,9 +2210,19 @@ extern "C" void CenNativeReplayMain(void) {
     ScenarioRecordShapes();
     ScenarioRecords();
     KeyedScenarios();
-    PowerSaveScenarios();
-    InterfaceScenarios();
-    ProfileScenarios();
+}
+static void RunPart(ULONG Part) {
+    switch (Part) {
+    case 1: ConnectScenarios(); break;
+    case 2: PortScenarios(); break;
+    case 3: PowerSaveScenarios(); ProfileScenarios(); break;
+    default: InterfaceScenarios(); break;
+    }
+}
+extern "C" void CenNativeReplayMain(void) {
+    ULONG part = ReplayPart();
+    if (part > REPLAY_PARTS) ReplayCheck("infra", FALSE, "the run has no such part");
+    for (ULONG p = 1; p <= REPLAY_PARTS; ++p) if (!part || part == p) RunPart(p);
     ReplayCheck("infra", !FwModelErrors() && !OsShimErrors() && !PoolBadFrees(),
                 "no firmware-model, Windows-model or pool accounting error in the whole run");
     ReplayExit();

@@ -10,6 +10,7 @@ extern "C" {
 /* ------------------------------------------------------------ reporting */
 VOID ReplayPrint(const char *Text);
 VOID ReplayPrintHex32(ULONG Value);
+ULONG ReplayPart(void); /* the part run.py wants from this machine, 0 = all */
 VOID ReplayHex(const char *Name, const UCHAR *Data, ULONG Size);
 /* Id is the FAILURE-MODES.md entry list ("B1,C1") or "infra". */
 VOID ReplayCheck(const char *Id, BOOLEAN Condition, const char *Name);

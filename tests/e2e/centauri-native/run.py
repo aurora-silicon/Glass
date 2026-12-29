@@ -4,7 +4,7 @@
 adapter/datapath and radio code under QEMU, driven by fake WiFiCx requests and
 NetAdapterCx rings on one side and a scripted N1 firmware model on the other."""
 
-import argparse, hashlib, json, os, pathlib, re, shutil, struct, subprocess
+import argparse, concurrent.futures, hashlib, json, os, pathlib, re, shutil, struct, subprocess, threading
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 HERE = pathlib.Path(__file__).resolve().parent
@@ -13,6 +13,8 @@ HERE = pathlib.Path(__file__).resolve().parent
 # Linux reference (centauri_wifi.c / t6050/centauri_wifi.c): 9 = setCountryCode,
 # 10 = getCountryCode, 19 = getChannelList, 20 = link status,
 # 131094 (0x20016) = roam scan off after a join, 720897 (0xb0001) = statistics.
+PARTS = 4  # REPLAY_PARTS of native-replay.cpp
+PART_ADDRESS = 0x4F000000  # ReplayPart of native-os.cpp
 KNOWN_COMMANDS = {0, 1, 2, 6, 7, 9, 10, 19, 20, 43, 49, 51, 52, 65551, 65537, 131072, 131073,
                   131094, 196608, 458801, 720897}
 # FAILURE-MODES.md entries that no offline scenario can show; the reason for
@@ -123,6 +125,8 @@ def main():
     ap.add_argument("--driver-root", type=pathlib.Path, default=ROOT / "drivers",
                     help="tree containing AppleCentauriWifi/ and AppleCentauriCommon/ (default: this worktree)")
     ap.add_argument("--timeout", type=int, default=900, help="QEMU wall-clock limit in seconds")
+    ap.add_argument("--part", type=int, action="append", choices=range(1, PARTS + 1),
+                    help="run only this part (may be repeated); the result is then never a pass")
     a = ap.parse_args()
     out = a.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -206,10 +210,13 @@ def main():
         "tool_hashes": {str(pathlib.Path(p).resolve()): sha(pathlib.Path(p).resolve()) for p in (cc, ld, qemu)},
     }
 
+    workers = min(PARTS, max(2, (os.cpu_count() or 2) - 2))
+    lock = threading.Lock()
+
     def run(cmd, timeout=180, check=True):
-        report["commands"].append([str(x) for x in cmd])
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout, cwd=out)
-        with (out / "build.log").open("ab") as f:
+        with lock, (out / "build.log").open("ab") as f:
+            report["commands"].append([str(x) for x in cmd])
             f.write(p.stdout)
         if check and p.returncode:
             raise RuntimeError("command failed; see build.log: " + " ".join(str(x) for x in cmd[:1] + cmd[-1:]))
@@ -231,7 +238,8 @@ def main():
     try:
         traps = out / "traps.S"
         generate_traps(traps, tables, [])
-        objects = [compile_one(s) for s in rig + production]
+        with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+            objects = list(pool.map(compile_one, rig + production))
         trap_obj = compile_one(traps)
         pe = out / "replay.exe"
         link = [ld, "/subsystem:native", "/machine:arm64", "/entry:CenNativeReplayEntry", "/nodefaultlib",
@@ -268,9 +276,14 @@ def main():
                "-monitor", "none", "-serial", "stdio", "-semihosting-config", "enable=on,target=native",
                "-device", f"loader,file={raw},addr={base},force-raw=on", "-device", f"loader,addr={entry},cpu-num=0"]
         report["commands"].append([str(x) for x in cmd])
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=a.timeout)
-        (out / "console.log").write_bytes(p.stdout)
-        lines = p.stdout.decode(errors="replace").splitlines()
+        parts = sorted(set(a.part)) if a.part else list(range(1, PARTS + 1))
+        with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+            runs = list(pool.map(lambda part: subprocess.run(
+                cmd + ["-device", f"loader,addr={PART_ADDRESS},data={part},data-len=4"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=a.timeout), parts))
+        (out / "console.log").write_bytes(b"".join(p.stdout for p in runs))
+        lines = b"".join(p.stdout for p in runs).decode(errors="replace").splitlines()
+        unfinished = [part for part, p in zip(parts, runs) if p.returncode or b"RESULT PASS" not in p.stdout.splitlines()]
         artifacts = []
         for i, line in enumerate(lines):
             if line.startswith("WIRE "):
@@ -302,15 +315,17 @@ def main():
                     m["passed" if verdict == "PASS" else "failed"] += 1
         uncovered = [m for m in failure_mode_ids() if m not in HARDWARE_ONLY and not by_mode.get(m, {}).get("passed")]
         report.update(
-            result="passed" if p.returncode == 0 and "RESULT PASS" in lines and len(verdicts) >= 150
+            result="passed" if not a.part and not unfinished and len(verdicts) >= 150
             and not failures and not uncovered else "failed",
+            parts=parts,
+            unfinished_parts=unfinished,
             checks=len(verdicts),
             failures=failures,
             checks_by_failure_mode=dict(sorted(by_mode.items())),
             scenarios=scenarios,
             hardware_only=HARDWARE_ONLY,
             uncovered_failure_modes=uncovered,
-            returncode=p.returncode,
+            returncodes=[p.returncode for p in runs],
             artifacts=artifacts,
             pe_sha256=sha(pe),
             image_sha256=sha(raw),
