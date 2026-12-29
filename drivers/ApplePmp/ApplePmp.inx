@@ -5,7 +5,7 @@ Signature = "$WINDOWS NT$"
 Class = System
 ClassGuid = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider = %ProviderName%
-DriverVer = 12/30/2026,1.0.16.0
+DriverVer = 01/01/2027,1.0.17.0
 CatalogFile = ApplePmp.cat
 PnpLockdown = 1
 
@@ -26,9 +26,21 @@ ApplePmp.sys = 1,,
 
 [ApplePmp_Install.NT]
 CopyFiles = DriverCopyFiles
+AddReg = ApplePmp_PowerModes
 
 [DriverCopyFiles]
 ApplePmp.sys
+
+; Settings shows "Power mode" (best power efficiency, balanced, best performance)
+; only when a power mode has a value of its own for some power setting. Windows
+; for Arm ships none. The setting used here is the processor's energy performance
+; preference: AppleCpuFreqPep reports it as not supported, so these values bring
+; up the list and steer nothing. A value that is already there stays.
+[ApplePmp_PowerModes]
+HKLM,%KEY_POWER_MODES%\%BEST_EFFICIENCY%,ACSettingIndex,%REG_DWORD_NOCLOBBER%,60
+HKLM,%KEY_POWER_MODES%\%BEST_EFFICIENCY%,DCSettingIndex,%REG_DWORD_NOCLOBBER%,60
+HKLM,%KEY_POWER_MODES%\%BEST_PERFORMANCE%,ACSettingIndex,%REG_DWORD_NOCLOBBER%,30
+HKLM,%KEY_POWER_MODES%\%BEST_PERFORMANCE%,DCSettingIndex,%REG_DWORD_NOCLOBBER%,30
 
 [ApplePmp_Install.NT.Services]
 AddService = ApplePmp, %SPSVCINST_ASSOCSERVICE%, ApplePmp_Service
@@ -49,6 +61,10 @@ KmdfLibraryVersion = 1.33
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
+REG_DWORD_NOCLOBBER = 0x00010003
+KEY_POWER_MODES = "SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c1-47b60b740d00\36687f9e-e3a5-4dbf-b1dc-15eb381c6863\DefaultPowerSchemeValues"
+BEST_EFFICIENCY = "961cc777-2547-4f9d-8174-7d86181b8a7a"
+BEST_PERFORMANCE = "ded574b5-45a0-4f42-8737-46345c09c238"
 ProviderName = "Aurora Silicon"
 ManufacturerName = "Aurora Silicon"
 DiskName = "Aurora Silicon Universal Apple PMP driver"
