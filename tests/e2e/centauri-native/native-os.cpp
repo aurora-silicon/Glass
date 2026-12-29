@@ -101,6 +101,8 @@ extern "C" VOID ReplayHex(const char *Name, const UCHAR *Data, ULONG Size) {
     Line[n] = 0;
     ReplayPrint(Line);
 }
+/* run.py (PART_ADDRESS) writes it behind the stack before the machine starts. */
+extern "C" ULONG ReplayPart(void) { return *(volatile ULONG *)0x4f000000ULL; }
 extern "C" VOID ReplayExit(void) {
     ULONGLONG value[2] = {0x20026, Failures ? 1ULL : 0ULL};
     ReplayPrint(Failures ? "RESULT FAIL\n" : "RESULT PASS\n");
