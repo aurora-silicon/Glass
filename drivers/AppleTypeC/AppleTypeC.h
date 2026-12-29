@@ -43,6 +43,9 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
 
     uint32_t        ActivePhyMode;
     BOOLEAN         ActiveFlipped;
+    BOOLEAN         ActiveUsb2Host;
+    BOOLEAN         PlugWasPresent;
+    ULONGLONG       PlugAttachQpc;
     uint32_t        PipeState;
     uint32_t        LastAceStatus;
     uint32_t        LastAceDataStatus;
