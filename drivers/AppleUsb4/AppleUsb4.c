@@ -4258,7 +4258,8 @@ VOID AppleUsb4EvtIoDeviceControl(
                 if (ctx->Stopping) {
                     st = STATUS_DEVICE_NOT_READY; /* README U5 */
                 } else {
-                    ctx->Ports[req->PortIndex].ManualOverride = TRUE;
+                    ctx->Ports[req->PortIndex].ManualOverride =
+                        (req->CableInfoOverride != 0u) ? TRUE : FALSE;
                     st = AcioStartPort(ctx, &ctx->Ports[req->PortIndex], cable);
                     if (NT_SUCCESS(st) && ctx->PollTimer != NULL &&
                         InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0) {
@@ -4294,7 +4295,9 @@ VOID AppleUsb4EvtIoDeviceControl(
     }
 
     case IOCTL_APPLE_USB4_QUIESCE: {
-        /* Synchronous pre-PHY-poweroff teardown requested by AppleTypeC.sys (does not set ManualOverride) */
+        /* Synchronous pre-PHY-poweroff teardown requested by AppleTypeC.sys.
+         * Clear ManualOverride so subsequent hotplug / peer-reboot re-attach
+         * resumes automatic USB4 bring-up. */
         APPLE_USB4_PORT_REQUEST *req = NULL;
         st = WdfRequestRetrieveInputBuffer(Request, sizeof(*req), (PVOID *)&req, NULL);
         if (NT_SUCCESS(st)) {
@@ -4302,6 +4305,7 @@ VOID AppleUsb4EvtIoDeviceControl(
                 st = STATUS_INVALID_PARAMETER;
             } else {
                 WdfWaitLockAcquire(ctx->Lock, NULL);
+                ctx->Ports[req->PortIndex].ManualOverride = FALSE;
                 /* Bump QuiesceGen under Lock so any concurrent PollAllPorts
                  * holding a pre-quiesce QueryTypecStatus snapshot cannot
                  * restart ACIO onto a powered-off ATCPHY. */
