@@ -1856,8 +1856,10 @@ static NTSTATUS IddEvtMonitorUnassignSwapChain(_In_ IDDCX_MONITOR MonitorObject)
     PIDD_MONITOR_CTX MCtx = IddGetMonitorCtx(MonitorObject);
     StopSwapChainLocked(MCtx);
     InterlockedExchange(&g_ConsecAccessLost, 0);
-    /* Only blank a still-attached monitor; departing monitors are already tearing down. */
-    if (MCtx->PortCtx != NULL && MCtx->PortCtx->Monitor != NULL) {
+    /* Only blank if this exact monitor is still attached; departing monitors
+     * (including a stale monitor after rapid unplug/replug) must not blank
+     * a newly arrived monitor. */
+    if (MCtx->PortCtx != NULL && MCtx->PortCtx->Monitor == MonitorObject) {
         SendBlankFrame(MCtx->PortCtx->Port);
     }
     return STATUS_SUCCESS;

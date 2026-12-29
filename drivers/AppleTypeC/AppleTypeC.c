@@ -3679,7 +3679,9 @@ static void FastCheckPortLocked(
     if (!NT_SUCCESS(Ace3ReadReg(Ctx, Port, ACE3_REG_STATUS, (uint8_t *)&status, 4))) {
         return;
     }
-    (void)Ace3ReadReg(Ctx, Port, ACE3_REG_DATA_STATUS, (uint8_t *)&dataStatus, 4);
+    if (!NT_SUCCESS(Ace3ReadReg(Ctx, Port, ACE3_REG_DATA_STATUS, (uint8_t *)&dataStatus, 4))) {
+        return;
+    }
     if (Port->ProxyUsb4Only) {
         /* Keep Port 0 proxy USB2/USB4 tick timers strictly on 250 ms full ticks,
          * while still reacting immediately to DP Alt Mode / HPD transitions. */
@@ -4441,6 +4443,16 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
             ctx->DisplayStateHandle = NULL;
     }
 
+    if (ctx->DpCallbackObj == NULL) {
+        UNICODE_STRING dpCbName;
+        OBJECT_ATTRIBUTES dpCbOa;
+        RtlInitUnicodeString(&dpCbName, APPLE_TYPEC_DP_CALLBACK_NAME);
+        InitializeObjectAttributes(&dpCbOa, &dpCbName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        if (!NT_SUCCESS(ExCreateCallback(&ctx->DpCallbackObj, &dpCbOa, TRUE, TRUE))) {
+            ctx->DpCallbackObj = NULL;
+        }
+    }
+
     return STATUS_SUCCESS;
 }
 
@@ -4643,10 +4655,10 @@ NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Pre
         PollMagSafeLocked(ctx, TRUE);
     }
 
+    ctx->FastPollTicks = 0u;
     WdfWaitLockRelease(ctx->Lock);
 
     if (ctx->PollTimer != NULL && InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0) {
-        ctx->FastPollTicks = 0u;
         WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(25));
     }
     return STATUS_SUCCESS;
@@ -4776,15 +4788,6 @@ NTSTATUS AppleTypeCEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
 
     /* SPMI bus interrupts are connected dynamically in PrepareHardware for every
      * CmResourceTypeInterrupt (up to APPLE_TYPEC_MAX_SPMI_BUSES), independent of HWID. */
-    {
-        UNICODE_STRING dpCbName;
-        OBJECT_ATTRIBUTES dpCbOa;
-        RtlInitUnicodeString(&dpCbName, APPLE_TYPEC_DP_CALLBACK_NAME);
-        InitializeObjectAttributes(&dpCbOa, &dpCbName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
-        if (!NT_SUCCESS(ExCreateCallback(&ctx->DpCallbackObj, &dpCbOa, TRUE, TRUE))) {
-            ctx->DpCallbackObj = NULL;
-        }
-    }
     ctx->InterruptObjCount = 0;
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueCfg, WdfIoQueueDispatchParallel);
