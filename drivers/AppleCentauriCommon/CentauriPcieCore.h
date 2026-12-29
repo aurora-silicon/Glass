@@ -63,8 +63,8 @@ struct cen_pcie {
     unsigned t8152;
     /* Link power saving (BUS.md L1-L7). link_power: CEN_LINK_ bits in force, 0
      * off. link_caps: link capabilities, then L1 substate capabilities, each
-     * endpoint then root. link_ltr: functions that report their latency
-     * tolerance (bit 3 the root port). link_exp and link_l1ss (endpoint, root)
+     * endpoint then root. link_ltr: latency reporting switched on, bit 0 in
+     * function 0 for the whole endpoint, bit 3 in the root port. link_exp and link_l1ss (endpoint, root)
      * locate the registers. */
     uint32_t link_power,link_ltr,link_caps[4];
     uint16_t link_exp[4],link_l1ss[2];

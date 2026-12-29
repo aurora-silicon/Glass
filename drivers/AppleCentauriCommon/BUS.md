@@ -119,8 +119,12 @@ The bus driver owns the root port, so nothing else in Windows can turn it on:
   power saving off at both ends before it touches anything else. If that does
   not read back, the clamp goes on (PERST is what certifies the drain) and
   records it in `cen_pcie.advisory`.
-- L5. A register does not take the value. Everything is switched off again and
-  the radios run as without power saving. It never fails a start.
+- L5. A register does not take the value. Everything is switched off again,
+  latency reporting included, and the radios run as without power saving. It
+  never fails a start. The switch for latency reporting exists in function 0
+  only and stands for the whole chip; the radios' functions offer it as well,
+  but theirs is reserved and reads 0 (seen on the MacBook Air 15" M5). The
+  driver must not ask for it there, or it never switches power saving on.
 - L6. A radio's function reset clears its share. The link idles only while
   every function allows it, so the drain of one radio sets that function's
   share again.

@@ -34,6 +34,7 @@ static void check_awake(struct model *m) {
     unsigned f;
     for(f=0;f<4;f++)CHECK(!(model_linkctl(m,f)&0x103));
     CHECK(!((reg(m,0,0x148+8)|reg(m,3,0x180+8))&15));
+    CHECK(!((reg(m,0,model_exp(m,0)+0x28)|reg(m,3,model_exp(m,3)+0x28))&0x400));
 }
 static void power(struct model *m,struct cen_pcie *p) {
     const char *c=m->fault;unsigned f,before;int result;
@@ -63,7 +64,7 @@ static void power(struct model *m,struct cen_pcie *p) {
     CHECK((model_linkctl(m,3)&0x103)==2 && model_linkctl(m,0)==link && model_linkctl(m,1)==link);
     CHECK(model_linkctl(m,2)==(named(c,"power-absent")?0:link));
     if(substates)for(f=0;f<4;f++)CHECK(!!(reg(m,f,model_exp(m,f)+0x28)&0x400)==
-        !((f==0 && named(c,"power-no-ltr")) || (f==2 && named(c,"power-absent"))));
+        (f==3 || (f==0 && !named(c,"power-no-ltr"))));
     if(named(c,"power-stuck"))return;
     /* On twice is the same as once; off is off; and on again. */
     CHECK(cen_pcie_link_power(p,1)==0 && p->link_power==want);

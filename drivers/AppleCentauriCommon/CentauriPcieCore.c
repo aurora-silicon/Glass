@@ -169,6 +169,10 @@ static int link_power_off(struct cen_pcie *p) {
     for(f=0;f<4;f++)if(p->link_exp[f])bad|=field(p,f,p->link_exp[f]+0x10u,2,f==3?3:0x103,0);
     if(p->link_l1ss[0])bad|=field(p,0,p->link_l1ss[0]+8u,4,0xf,0);
     if(p->link_l1ss[1])bad|=field(p,3,p->link_l1ss[1]+8u,4,0xf,0);
+    /* The endpoint stops reporting before the port stops listening. */
+    if(p->link_ltr&1)bad|=field(p,0,p->link_exp[0]+0x28u,2,0x400,0);
+    if(p->link_ltr&8)bad|=field(p,3,p->link_exp[3]+0x28u,2,0x400,0);
+    if(!bad)p->link_ltr=0;
     p->link_power=bad?p->link_power|CEN_LINK_L1:0;return bad?-1:0;
 }
 /* One endpoint function's share of link_power. */
@@ -194,7 +198,8 @@ static int link_power_on(struct cen_pcie *p) {
         if(rd(p,CEN_ECAM,f,exp+4u,4,&v))return -1;
         us=(v>>9)&7;if(f<3 && us!=7 && (1u<<us)<accept)accept=1u<<us;
         if(rd(p,CEN_ECAM,f,exp+0x24u,4,&v))return -1;
-        if(v&0x800)ltr|=1u<<f;
+        /* Function 0 switches it for the chip; the bit is reserved in the others. */
+        if((v&0x800) && (!f || f==3))ltr|=1u<<f;
         p->link_exp[f]=exp;
     }
     if(latency>accept)return 1;
@@ -222,8 +227,8 @@ static int link_power_on(struct cen_pcie *p) {
         }
         /* Root first: an endpoint may report only to a port that listens. */
         if(ltr&8) {
-            if(field(p,3,p->link_exp[3]+0x28u,2,0x400,0x400))return -1;
             p->link_ltr=ltr;
+            if(field(p,3,p->link_exp[3]+0x28u,2,0x400,0x400))return -1;
         }
         v&=15;
         if(v && (field(p,3,p->link_l1ss[1]+8u,4,0xf,v) || field(p,0,p->link_l1ss[0]+8u,4,0xf,v)))return -1;

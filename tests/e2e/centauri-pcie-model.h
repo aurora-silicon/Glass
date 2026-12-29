@@ -146,7 +146,9 @@ static void model_power_write(struct model *m,unsigned f,uint32_t off,uint32_t v
         if(f==3)CHECK((v&2) || !(ends&2));else CHECK(!(v&2) || (root&2));
     } else if(off==model_exp(m,f)+0x28) {
         m->power_writes++;
+        /* Reports go only to a port that listens. */
         if(f<3)CHECK(!(v&0x400) || (*model_reg(m,3,m->exp[3]+0x28)&0x400));
+        else CHECK((v&0x400) || !(*model_reg(m,0,m->exp[0]+0x28)&0x400));
     } else if((f==0 || f==3) && off==l1ss+8) {
         uint32_t old=*model_reg(m,f,off),peer=*model_reg(m,f?0:3,model_l1ss(f?0:3)+8);
         m->power_writes++;
@@ -177,6 +179,9 @@ static int model_write(struct model *m,unsigned s,unsigned f,uint32_t off,unsign
         CHECK(f<4 && off<4096);CHECK(f==3 || model_routed(m));
         reg=&m->cfg[f][off/4];
         if(model_power(m)) {
+            /* Latency reporting is switched on in function 0 for the whole chip;
+             * the bit is reserved in the others (PCIe 7.5.3.16) and reads 0. */
+            if((f==1 || f==2) && off==m->exp[f]+0x28)v&=~0x400u;
             model_power_write(m,f,off,v);
             if(f==3 && off==m->exp[3]+0x10 && model_has(m,"power-stuck") && (*reg&2))return 0;
             if(f==0 && off==0x150 && model_has(m,"power-readback"))return 0;
