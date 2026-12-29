@@ -3,16 +3,8 @@
 # Cross-build and stage AppleDisplayExtIdd.dll (UMDF 2.33 / IddCx 1.8) for ARM64 Windows.
 set -euo pipefail
 
-driver=${0:A:h}
-project_dir=${driver:h:h}
-asahi_root=${AURORA_ASAHI_WORKSPACE:?set AURORA_ASAHI_WORKSPACE}
-wdk=${WDK_ROOT:-$asahi_root/build/deps/wdk-arm64-26100.6584/package/c}
-sdk=${SDK_ROOT:-$asahi_root/build/deps/windows-sdk-cpp-26100.6584/package/c}
-compiler=${CLANG_CL:-/opt/homebrew/opt/llvm/bin/clang-cl}
-linker=${LINKER:-$(command -v lld-link || echo /opt/homebrew/opt/lld/bin/lld-link)}
-out=${OUT_DIR:-$project_dir/build/apple-display-ext-idd}
-wdk_include=$wdk/Include/10.0.26100.0
-sdk_include=$sdk/Include/10.0.26100.0
+source "${0:A:h:h:h}/tools/internal/driver/kmdf-build-common.sh"
+aurora_kmdf_init "${0:A:h}" apple-display-ext-idd
 umdf_include=$wdk/Include/wdf/umdf/2.33
 iddcx_include=$wdk_include/um/iddcx/1.8
 umdf_lib=$wdk/Lib/wdf/umdf/ARM64/2.33
@@ -25,8 +17,7 @@ else
     sdk_lib=$sdk/um/arm64
 fi
 
-mkdir -p "$out" "$out/wdk-clang-include"
-shim=$out/wdk-clang-include
+mkdir -p "$out" "$shim"
 cp "$umdf_include/wdf.h" "$shim/wdf.h"
 sed 's/\&##/\&/g' "$umdf_include/WudfWdm.h" > "$shim/WudfWdm.h"
 python3 - "$iddcx_include/IddCx.h" "$shim/IddCx.h" <<'PY'
@@ -52,51 +43,18 @@ PY
     /I "$driver" /I "$project_dir/drivers/AppleDisplayExt" \
     "/Fo$out/AppleDisplayExtIdd.obj" -- "$driver/AppleDisplayExtIdd.c"
 
-dlltool=${LLVM_DLLTOOL:-/opt/homebrew/opt/llvm/bin/llvm-dlltool}
-cat > "$out/idd_kernel32.def" <<'DEF'
-LIBRARY kernel32.dll
-EXPORTS
-AcquireSRWLockExclusive
-AcquireSRWLockShared
-CancelSynchronousIo
-CloseHandle
-CreateEventW
-CreateFileA
-CreateThread
-DeviceIoControl
-FreeLibrary
-GetCurrentThread
-GetLastError
-GetProcAddress
-GetProcessHeap
-HeapAlloc
-HeapFree
-LoadLibraryA
-ReleaseSRWLockExclusive
-ReleaseSRWLockShared
-ResetEvent
-SetEvent
-SetThreadPriority
-WaitForMultipleObjects
-WaitForSingleObject
-DEF
-cat > "$out/idd_d3d11.def" <<'DEF'
-LIBRARY d3d11.dll
-EXPORTS
-D3D11CreateDevice
-DEF
-cat > "$out/idd_dxgi.def" <<'DEF'
-LIBRARY dxgi.dll
-EXPORTS
-CreateDXGIFactory1
-DEF
-cat > "$out/idd_ntdll.def" <<'DEF'
-LIBRARY ntdll.dll
-EXPORTS
-DbgPrintEx
-DEF
-for mod in kernel32 d3d11 dxgi ntdll; do
-    "$dlltool" -m arm64 -d "$out/idd_${mod}.def" -l "$out/idd_${mod}.lib"
+typeset -a implibs=()
+for spec in \
+    "kernel32:AcquireSRWLockExclusive,AcquireSRWLockShared,CancelSynchronousIo,CloseHandle,CreateEventW,CreateFileA,CreateThread,DeviceIoControl,FreeLibrary,GetCurrentThread,GetLastError,GetProcAddress,GetProcessHeap,HeapAlloc,HeapFree,LoadLibraryA,ReleaseSRWLockExclusive,ReleaseSRWLockShared,ResetEvent,SetEvent,SetThreadPriority,WaitForMultipleObjects,WaitForSingleObject" \
+    "d3d11:D3D11CreateDevice" \
+    "dxgi:CreateDXGIFactory1" \
+    "ntdll:DbgPrintEx"
+do
+    dll=${spec%%:*}
+    syms_csv=${spec#*:}
+    { print "LIBRARY ${dll}.dll"; print "EXPORTS"; print -l ${(s:,:)syms_csv}; } > "$out/idd_${dll}.def"
+    "$dlltool" -m arm64 -d "$out/idd_${dll}.def" -l "$out/idd_${dll}.lib"
+    implibs+=("$out/idd_${dll}.lib")
 done
 
 "$linker" /nologo /machine:ARM64 /dll /subsystem:windows,6.0 /entry:DllMain /nodefaultlib /debug \
@@ -105,5 +63,5 @@ done
     /libpath:"$sdk_lib" /libpath:"$wdk/Lib/10.0.26100.0/um/ARM64" \
     "/out:$out/AppleDisplayExtIdd.dll" "$out/AppleDisplayExtIdd.obj" \
     "$umdf_lib/WdfDriverStubUm.lib" "$iddcx_lib/iddcxstub.lib" "$sdk_lib/Uuid.Lib" \
-    "$out/idd_kernel32.lib" "$out/idd_ntdll.lib" "$out/idd_d3d11.lib" "$out/idd_dxgi.lib"
-cp "$driver/AppleDisplayExtIdd.inx" "$out/AppleDisplayExtIdd.inf"
+    "${implibs[@]}"
+aurora_kmdf_stamp_inf "$driver/AppleDisplayExtIdd.inx" "$out/AppleDisplayExtIdd.inf"

@@ -28,7 +28,7 @@
 #include <intrin.h>
 
 #include "AppleDartCore.h"
-#include "AppleAdtCore.h"
+#include "AppleAdtWin.h"
 #include "AppleAneAdt.h"
 #include "AppleAneIoctl.h"
 #include "AppleAneHw.h"
@@ -3462,39 +3462,29 @@ AneExecuteLocked(_Inout_ ANE_DEVICE_STATE *Dev,
 static NTSTATUS
 AneDiscoverAdt(_Inout_ ANE_DEVICE_STATE *Dev)
 {
-    uint64_t adtPa;
-    PHYSICAL_ADDRESS pa;
-#if defined(_M_ARM64)
-    adtPa = AppleAdtAuraEl2PaFromMmfr0((uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0)));
-#else
-    adtPa = APPLE_ADT_AURA_EL2_PA_42BIT;
-#endif
-    pa.QuadPart = (LONGLONG)adtPa;
+    APPLE_ADT_WIN_MAP probe;
+    APPLE_ADT_WIN_MAP full;
 
     /* Probe prefix first to classify chipId before choosing full ADT map size. */
-    PVOID probe = MmMapIoSpaceEx(pa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
-    if (!probe) {
+    if (!AppleAdtWinMapProbe(&probe)) {
         Dev->FailStep = 9u;
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    uint32_t detectedChip = AppleAdtDetectChipId((const uint8_t *)probe, APPLE_ADT_PROBE_BYTES);
-    MmUnmapIoSpace(probe, APPLE_ADT_PROBE_BYTES);
+    uint32_t detectedChip = probe.ChipId;
+    AppleAdtWinUnmap(&probe);
 
     uint32_t hintChip = detectedChip ? detectedChip : (Dev->Profile ? Dev->Profile->SocId : 0u);
-    uint32_t mapBytes = AppleAdtMapBytesForChip(hintChip);
-    PVOID va = MmMapIoSpaceEx(pa, mapBytes, PAGE_READONLY);
-    if (!va) {
+    if (!AppleAdtWinMapForChip(hintChip, &full)) {
         Dev->FailStep = 9u;
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     if (detectedChip == 0u)
-        detectedChip = AppleAdtDetectChipId((const uint8_t *)va, mapBytes);
-    int ok = AppleAdtParseBuffer((const uint8_t *)va, mapBytes,
-                                 adtPa, &Dev->Adt);
+        detectedChip = AppleAdtDetectChipId(full.Bytes, full.Size);
+    int ok = AppleAdtParseBuffer(full.Bytes, full.Size, full.PhysAddr, &Dev->Adt);
     APPLE_ANE_ADT_MMIO adtMmio;
     RtlZeroMemory(&adtMmio, sizeof(adtMmio));
-    (void)AppleAneAdtQueryMmio((const uint8_t *)va, mapBytes, &adtMmio);
-    MmUnmapIoSpace(va, mapBytes);
+    (void)AppleAneAdtQueryMmio(full.Bytes, full.Size, &adtMmio);
+    AppleAdtWinUnmap(&full);
 
     Dev->DetectedSocId = detectedChip ? detectedChip : adtMmio.ChipId;
 

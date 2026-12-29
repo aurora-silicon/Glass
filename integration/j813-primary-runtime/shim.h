@@ -28,6 +28,21 @@ typedef struct {uint32_t a;uint16_t b,c;uint8_t d[8];} GUID;typedef const GUID *
 #define SUCCEEDED(x) ((HRESULT)(x)>=0)
 #define HRESULT_FROM_WIN32(x) E_FAIL
 #define DXGI_FORMAT_UNKNOWN 0
+#define DXGI_FORMAT_A8_UNORM 65
+#define DXGI_FORMAT_BC1_TYPELESS 70
+#define DXGI_FORMAT_BC5_SNORM 84
+#define DXGI_FORMAT_BC6H_TYPELESS 94
+#define DXGI_FORMAT_BC7_UNORM_SRGB 99
+#define DXGI_FORMAT_R16G16B16A16_FLOAT 10
+#define DXGI_FORMAT_R10G10B10A2_UNORM 24
+#define D3DDDIFMT_A8 28
+#define D3DDDIFMT_A2B10G10R10 31
+#define D3DDDIFMT_A2R10G10B10 35
+#define D3DDDIFMT_A16B16G16R16F 113
+typedef int32_t LONG;
+typedef uintptr_t ULONG_PTR;
+static LONG InterlockedIncrement(volatile LONG *n) { return ++*n; }
+static void tritonFdLog(const char *fmt, ...) { (void)fmt; }
 #define DXGI_FORMAT_B8G8R8A8_UNORM 87
 #define DXGI_FORMAT_B8G8R8A8_UNORM_SRGB 91
 #define DXGI_FORMAT_B8G8R8X8_UNORM 88
@@ -59,11 +74,15 @@ typedef struct {UINT hAllocation;void *pPrivateDriverData;UINT PrivateDriverData
 typedef struct {UINT NumAllocations;D3DDDI_OPENALLOCATIONINFO2 *pOpenAllocationInfo2;HRESOURCE hKMResource;} D3D10DDIARG_OPENRESOURCE;
 typedef struct {UINT hAllocation;void *pPrivateDriverData;UINT PrivateDriverDataSize;struct{UINT Primary;}Flags;UINT VidPnSourceId;} D3DDDI_ALLOCATIONINFO2;
 typedef struct {void *pPrivateDriverData;UINT PrivateDriverDataSize;HANDLE hResource;UINT NumAllocations;D3DDDI_ALLOCATIONINFO2 *pAllocationInfo2;UINT hKMResource;} D3DDDICB_ALLOCATE;
-typedef struct {HANDLE hResource;} D3DDDICB_DEALLOCATE;
+typedef struct {
+    HANDLE hResource;
+    UINT NumAllocations;
+    const D3DKMT_HANDLE *HandleList;
+} D3DDDICB_DEALLOCATE;
 struct agx_bo;typedef struct {struct agx_bo *bo;unsigned refs;} ID3D11Texture2D;typedef ID3D11Texture2D ID3D11Resource;
 typedef struct {unsigned refs;} ID3D11Device1;
-typedef struct {ID3D11Device1 *pDev1;D3D10DDI_HRTRESOURCE hRTDevice;struct{HRESULT(*pfnAllocateCb)(HANDLE,D3DDDICB_ALLOCATE*);HRESULT(*pfnDeallocateCb)(HANDLE,D3DDDICB_DEALLOCATE*);}KTCallbacks;HRESULT error;} TRITON_DEVICE,*PTRITON_DEVICE;
-typedef struct {ID3D11Resource *pResource;ID3D11Texture2D *pPresentStaging;SIZE_T PresentAllocationSize,ScanoutRowPitch;BOOL IsLinearScanout,UsesCpuPresentCopy,DeallocateByRuntimeResource,IsShared,OwnsKmResource,IsPresentable,HoldsDeviceRef;UINT hKMResource,hKMAllocation,Width,Height,Depth,MipLevels,ArraySize,BindFlags;DXGI_FORMAT Format;DXGI_SAMPLE_DESC SampleDesc;D3D11_USAGE Usage;D3D10DDI_HRTRESOURCE hRTResource,hAllocationRTResource;} TRITON_RESOURCE,*PTRITON_RESOURCE;
+typedef struct {ID3D11Device1 *pDev1;D3D10DDI_HRTRESOURCE hRTDevice;struct{HRESULT(*pfnAllocateCb)(HANDLE,D3DDDICB_ALLOCATE*);HRESULT(*pfnDeallocateCb)(HANDLE,D3DDDICB_DEALLOCATE*);}KTCallbacks;HRESULT error;void *pCtx1;BOOL presentLockInit;} TRITON_DEVICE,*PTRITON_DEVICE;
+typedef struct {ID3D11Resource *pResource;ID3D11Texture2D *pPresentStaging;SIZE_T PresentAllocationSize,ScanoutRowPitch;BOOL CreatedAsPrimary,IsLinearScanout,UsesCpuPresentCopy,DeallocateByRuntimeResource,IsShared,OwnsKmResource,IsPresentable,HoldsDeviceRef;UINT hKMResource,hKMAllocation,Width,Height,Depth,MipLevels,ArraySize,BindFlags;DXGI_FORMAT Format;DXGI_SAMPLE_DESC SampleDesc;D3D11_USAGE Usage;D3D10DDI_HRTRESOURCE hRTResource,hAllocationRTResource;} TRITON_RESOURCE,*PTRITON_RESOURCE;
 static unsigned checks;
 static void check(bool q,const char *s){if(!q){fprintf(stderr,"FAIL %s\n",s);abort();}checks++;printf("PASS %s\n",s);}
 static void ID3D11Resource_Release(ID3D11Resource*);
@@ -76,3 +95,5 @@ static BOOL tritonBridgeRuntimeDeviceRequested(void);
 static void tritonDeallocateRuntimeResource(PTRITON_DEVICE d,HANDLE h,UINT a);
 static DWORD GetLastError(void){return 1;}
 static BOOL CloseHandle(HANDLE h){(void)h;return TRUE;}
+
+static HRESULT tritonDeviceFlushAndWait(PTRITON_DEVICE d) { (void)d; abort(); }

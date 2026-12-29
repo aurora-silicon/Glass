@@ -36,19 +36,16 @@ jobs:
       - name: Check kernel safety across driver sources
         run: python3 tests/check-kernel-safety.py
 
-      - name: Run AIC HAL source contracts
-        run: python3 -m unittest tests.test_aic_hal_hardware_contract
-
       - name: Check for accidental binary blobs or personal paths
         run: |
           ! git ls-files | grep -E '\.(dylib|so|dll|exe|sys|cat|pfx|p12|cer|crt|key|pem|fw|trx|spv|pdb|cache)$'
           ! git grep -n -E '(/Users/[a-zA-Z0-9._-]+|/Volumes/Untitled|\.codex/worktrees)' -- ':!.github/workflows/host-tests.yml'
 
-      # Every drivers/Apple*/tests/run-host-tests.sh, discovered by
-      # tests/run-platform-host-tests.sh; none excluded, plus AuroraUasp.
+      # Every active host test suite (including AppleAic, AuroraUasp,
+      # AppleWifiCommon, and AppleTso), discovered by
+      # tests/run-platform-host-tests.sh.
       - name: Run all host test suites (${{ matrix.compiler }})
         env:
           CC: ${{ matrix.compiler }}
         run: |
           tools/driver test all
-          drivers/AuroraUasp/tests/run-host-tests.sh

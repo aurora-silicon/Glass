@@ -302,20 +302,28 @@ static int gpu_off_journalled(UINT operation, ULONG step, ULONG64 last)
            model.journal_detail == last;
 }
 
+#if defined(HARNESS_PAGING_OWNER_WAIT_FN) && HARNESS_PAGING_OWNER_WAIT_FN
+#define OWNER_WAIT_BOUND() AgxwPagingOwnerWait100nsLocked(&A)
+#else
+#define OWNER_WAIT_BOUND() UINT64_C(110000000)
+#endif
+
 static void c_map_owner_busy(void)
 {
     HANDLE x = (HANDLE)0x1101;
     NTSTATUS s;
+    ULONGLONG bound;
 
     begin("C", "c3_map_owner_busy");
     model_add_allocation(x);
     model_set_busy(x, TRUE);           /* our bookkeeping: GPU/CPU/display work holds it */
+    bound = OWNER_WAIT_BOUND();
     s = vidmm_map(&dev, x, 0, 4, 0, NULL);
     CHECK(legal_answer(s), "a map of an allocation our bookkeeping calls busy is not refused (0x%08x, detail %ld)",
           s, (long)A.PagingFailureDetail);
-    /* Ruling 2: the owner never clears. The bound is the firmware's own job
-     * timeout, 11 s (compute install 1 s + dispatch 10 s). */
-    CHECK(model.time >= 110000000ull && model.time <= 111000000ull && model.delay_with_lock == 0u &&
+    /* Ruling 2: the owner never clears. The bound is AgxwPagingOwnerWait100nsLocked
+     * (31 s on AGX3 render, 11 s on legacy). */
+    CHECK(model.time >= bound && model.time <= bound + 1000000ull && model.delay_with_lock == 0u &&
           A.PagingPoisoned == 1 && win_pfn[0] != 0 && model.gpu_off_calls == 1u && model.poisoned_at_off == 1 &&
           A.G17GpuOff == 1 && model.after_off == 0u,
           "it waits outside the lock for the bound (%llu ms), then no new GPU work, the GPU off confirmed, the "
@@ -425,6 +433,7 @@ static void c_unmap_owner_busy(void)
         NTSTATUS sm;
         PAGXW_PAGE_TABLE_SHADOW t = bind_twin(4, 16384, 0x700000u, &sm);
         uint64_t leaf = ((uint64_t)backing_pfn((uintptr_t)x, 0) << PAGE_SHIFT) | 0x3u;
+        ULONGLONG bound = OWNER_WAIT_BOUND();
 
         s1 = vidmm_map(&dev, x, 64, 16, 0, NULL);
         memcpy(t->HardwareCpuAddress, &leaf, sizeof(leaf));
@@ -432,7 +441,7 @@ static void c_unmap_owner_busy(void)
         s2 = vidmm_unmap(&dev, x, 64, 16);
         memcpy(&leaf, t->HardwareCpuAddress, sizeof(leaf));
         CHECK(sm == 0 && s1 == 0 && s2 == STATUS_SUCCESS && leaf == 0u && A.PagingPoisoned == 1 &&
-              model.time >= 110000000ull && model.time <= 111000000ull && model.delay_with_lock == 0u &&
+              model.time >= bound && model.time <= bound + 1000000ull && model.delay_with_lock == 0u &&
               win_pfn[64] == 0 && model.gpu_off_calls == 1u && A.G17GpuOff == 1 && model.after_off == 0u,
               "an owner that never clears: after the bound (%llu ms) no new GPU work, the GPU off confirmed, and "
               "the unmap completes through its normal path, its leaves revoked, nothing reaching the GPU layer "
@@ -1675,9 +1684,16 @@ static void a_revoke(void)
     CHECK(model.g17_flush_notes >= 1u && A.PagingRevokedLeaves == 3,
           "the GPU's translation cache is flushed before the unmap returns, and the three revoked leaves "
           "are counted (flushes %u, revoked %ld)", model.g17_flush_notes, (long)A.PagingRevokedLeaves);
+#if defined(HARNESS_AGX3_REVOKE_PTE_NOTE) && HARNESS_AGX3_REVOKE_PTE_NOTE
+    CHECK(model_pte_changes_of(&procA) == 1u && model_pte_changes_of(&proc) == 1u && ma == 0 && mb == 0,
+          "Item 50+: on AGX3 both processes whose leaves were revoked get PTE-change notifications without "
+          "dropped-update poisoning (A pte %u marks %ld, B pte %u marks %ld)",
+          model_pte_changes_of(&procA), (long)ma, model_pte_changes_of(&proc), (long)mb);
+#else
     CHECK(ma == 1 && da == AGXW_RULE_A_DETAIL_REVOKED && mb == 1 && db == AGXW_RULE_A_DETAIL_REVOKED,
           "both processes whose leaves were revoked are marked (A %ld detail %lu, B %ld detail %lu)",
           (long)ma, (unsigned long)da, (long)mb, (unsigned long)db);
+#endif
 
     begin("A", "a9_revoke_only_when_unmap_completes");
     A.ProcessList = &proc;
@@ -1707,9 +1723,13 @@ static void a_revoke(void)
     sx = vidmm_map(&dev, x, 20000, 4, 0, NULL);
     twin_set(t1, 0, fx);
     su = vidmm_unmap(&dev, x, 20000, 4);
-    CHECK(sm == 0 && sx == 0 && su == 0 && twin_get(t1, 0) == 0u && model.tlbi == AGXW_VM_MAX_USER_CONTEXTS,
-          "on G13/G14 a revoke invalidates every user ASID before the unmap returns (0x%08x, leaf 0x%llx, %u)",
-          su, (unsigned long long)twin_get(t1, 0), model.tlbi);
+    db = 0u;
+    mb = process_marks(&db);
+    CHECK(sm == 0 && sx == 0 && su == 0 && twin_get(t1, 0) == 0u && model.tlbi == AGXW_VM_MAX_USER_CONTEXTS &&
+          mb == 1 && db == AGXW_RULE_A_DETAIL_REVOKED,
+          "on G13/G14 a revoke invalidates every user ASID before the unmap returns and marks the process "
+          "(0x%08x, leaf 0x%llx, tlbi %u, marks %ld detail %lu)",
+          su, (unsigned long long)twin_get(t1, 0), model.tlbi, (long)mb, (unsigned long)db);
 }
 
 /* ---- ruling 8: the real UPDATE_PAGE_TABLE path, through BuildPagingBuffer -- */
@@ -1834,11 +1854,20 @@ static void u_update_path(void)
           (unsigned long long)leaf, (unsigned long long)page_get(vidmm_table_page, 0));
     sn = vidmm_unmap(&dev, x, 20000, 4);                  /* no invalidating UPDATE first */
     m = process_marks(&d);
+#if defined(HARNESS_AGX3_REVOKE_PTE_NOTE) && HARNESS_AGX3_REVOKE_PTE_NOTE
+    CHECK(sn == 0 && t != NULL && twin_get(t, 0) == 0u && A.PagingRevokedLeaves == 1 && model.g17_flush_notes >= 1u &&
+          model_pte_changes_of(&proc) == 1u && m == 0,
+          "the unmap revokes the leaf the commit wrote, flushes, and notes PTE change on B without poisoning "
+          "(0x%08x, leaf 0x%llx, revoked %ld, pte notes %u, marks %ld)", sn,
+          t ? (unsigned long long)twin_get(t, 0) : 0ull, (long)A.PagingRevokedLeaves,
+          model_pte_changes_of(&proc), (long)m);
+#else
     CHECK(sn == 0 && t != NULL && twin_get(t, 0) == 0u && A.PagingRevokedLeaves == 1 && model.g17_flush_notes >= 1u &&
           m == 1 && d == AGXW_RULE_A_DETAIL_REVOKED,
           "the unmap revokes the leaf the commit wrote, flushes, and marks B (0x%08x, leaf 0x%llx, revoked %ld, "
           "marks %ld detail %lu)", sn, t ? (unsigned long long)twin_get(t, 0) : 0ull, (long)A.PagingRevokedLeaves,
           (long)m, (unsigned long)d);
+#endif
     u_ptes_aperture(20000);
     sa = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, x, &proc, vidmm_table_page, 0);
     leaf = t ? twin_get(t, 0) : 0u;
@@ -2172,11 +2201,21 @@ static void a_rebuild(void)
           "neighbour's leaf and the new one are (VidMm's restored copy named X: %d; entries 0x%llx 0x%llx 0x%llx)",
           leaf_names(pre0, (uintptr_t)x, 0), nt ? (unsigned long long)twin_get(nt, 0) : 0ull,
           nt ? (unsigned long long)twin_get(nt, 1) : 0ull, nt ? (unsigned long long)twin_get(nt, 2) : 0ull);
+#if defined(HARNESS_AGX3_REVOKE_PTE_NOTE) && HARNESS_AGX3_REVOKE_PTE_NOTE
+    CHECK(A.PagingRebuildInvalidatedEntries == 1 && model_pte_changes_of(&proc) == 2u && m == 1 &&
+          d == AGXW_RULE_A_DETAIL_REBUILD && page_get(vidmm_table_page2, 0) == 0u &&
+          page_get(vidmm_table_page2, 1) == pre1,
+          "the entry is counted, B received the revoke+rebuild PTE-change notes and the rebuild mark, and VidMm's "
+          "copy now says what the twin says (counted %ld, pte notes %u, marks %ld detail %lu, copy 0x%llx)",
+          (long)A.PagingRebuildInvalidatedEntries, model_pte_changes_of(&proc), (long)m, (unsigned long)d,
+          (unsigned long long)page_get(vidmm_table_page2, 0));
+#else
     CHECK(A.PagingRebuildInvalidatedEntries == 1 && m == 2 && page_get(vidmm_table_page2, 0) == 0u &&
           page_get(vidmm_table_page2, 1) == pre1,
           "the entry is counted, B is marked again (the revoke, then the rebuild), and VidMm's copy now says what "
           "the twin says (counted %ld, marks %ld, copy 0x%llx)", (long)A.PagingRebuildInvalidatedEntries, (long)m,
           (unsigned long long)page_get(vidmm_table_page2, 0));
+#endif
 
     begin("A", "a13b_rebuild_under_revocation");
     A.ProcessList = &proc;
@@ -2759,8 +2798,13 @@ static void c_copy_review(void)
           (unsigned long long)model.mutation_length);
 
     /* C56: X mapped at D's entry 0 by an UPDATE (a direct binding there),
-     * then S's entry 1 (Y) copied onto it. */
+     * then S's entry 1 (Y) copied onto it. On AGX3, per-page DirectBinding
+     * updates are skipped because G17 walks hardware UAT twins directly, so
+     * exercise DirectBinding on the non-AGX3 (G14) backend where it lives. */
     begin("C", "c13e_copy_direct_binding");
+#if defined(HARNESS_AGX3_SKIP_DIRECT_BINDING) && HARNESS_AGX3_SKIP_DIRECT_BINDING
+    model.g14 = TRUE;
+#endif
     ok = c_tables(x, y, t);
     td = twin_of(U_P5_PA, &proc);
     u_ptes_aperture(20000);

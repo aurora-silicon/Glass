@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "agxw_contract.h"
+#include "agxw_diagnostics.h"
 
 static int g_checks;
 
@@ -56,10 +57,39 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 14496,
-          "paging diagnostics v142 is 14496 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 142,
-          "paging diagnostics version 142");
+    check(sizeof(struct agxw_paging_diagnostics) == 14688,
+          "paging diagnostics v143 is 14688 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 143,
+          "paging diagnostics version 143");
+    check(AGXW_PAGING_DIAGNOSTICS_V142_VERSION == 142 &&
+              AGXW_PAGING_DIAGNOSTICS_V142_SIZE == 14496,
+          "paging diagnostics preserves v142 wire compatibility constants");
+    /* v143 appends only; the v142 prefix keeps every offset intact. */
+    check(offsetof(struct agxw_paging_diagnostics,
+                   reserved_v142_tail) == 14492 &&
+              offsetof(struct agxw_paging_diagnostics,
+                       primary_pool_ready) == AGXW_PAGING_DIAGNOSTICS_V142_SIZE &&
+              offsetof(struct agxw_paging_diagnostics,
+                       primary_allocation_count) == 14560 &&
+              offsetof(struct agxw_paging_diagnostics,
+                       primary_create_count) == 14624 &&
+              offsetof(struct agxw_paging_diagnostics,
+                       destroy_allocation_last_error_args) == 14684,
+          "primary-pool and allocation lifecycle diagnostics append v143 without moving v142");
+    {
+        uint32_t out_ver = 0u;
+        check(agxw_diag_output_version_for_size(
+                  sizeof(struct agxw_paging_diagnostics), &out_ver) == 1 &&
+                  out_ver == 143u,
+              "v143 output size selects version 143");
+        check(agxw_diag_output_version_for_size(
+                  AGXW_PAGING_DIAGNOSTICS_V142_SIZE, &out_ver) == 1 &&
+                  out_ver == 142u,
+              "v142 output size selects version 142 compat prefix");
+        check(agxw_diag_output_version_for_size(
+                  sizeof(struct agxw_adapter_identity), &out_ver) == 0,
+              "48-byte identity size is not a paging diagnostics record");
+    }
     /* v140 appends only; the v139 present block keeps every offset. */
     check(offsetof(struct agxw_paging_diagnostics,
                    submit_to_completion_ticks) == 13736,

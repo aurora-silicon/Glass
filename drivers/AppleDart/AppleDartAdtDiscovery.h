@@ -34,28 +34,12 @@ typedef struct _APPLE_DART_ADT_INVENTORY {
 
 typedef struct _APPLE_DART_ADT_WALK_CTX {
     APPLE_DART_ADT_INVENTORY *Inv;
-    APPLE_ADT_ARMIO_RANGE Ranges[APPLE_ADT_MAX_ARMIO_RANGES];
-    uint32_t RangeCount;
-    uint32_t CompatChipId;
+    APPLE_ADT_ARMIO_ROOT Root;
     const char *CurrentNodePtr;
     uint32_t CurrentFirstIdx;
     uint32_t CurrentIsT8110;
     uint32_t CurrentIsApcie;
 } APPLE_DART_ADT_WALK_CTX;
-
-static __inline int
-AppleDartAdtNodeHasPrefix(const char *name, uint32_t nameLen, const char *prefix)
-{
-    uint32_t i = 0u;
-    if (!name || !prefix)
-        return 0;
-    while (prefix[i] != '\0') {
-        if (i >= nameLen || name[i] != prefix[i])
-            return 0;
-        ++i;
-    }
-    return 1;
-}
 
 static __inline void
 AppleDartAdtRecordInstance(APPLE_DART_ADT_INVENTORY *inv, uint64_t physBase,
@@ -101,30 +85,19 @@ AppleDartAdtWalkCallback(
     (void)propRawSize;
 
     if (depth == 1u) {
-        if (AppleAdtStrEq(path[1], pathLen[1], "chosen") &&
-            AppleAdtStrEq(propName, 32u, "chip-id") && propSize >= 4u) {
-            uint32_t id = AppleAdtRd32(propVal);
-            if (id >= 0x6000u && id <= 0xffffu)
-                ctx->Inv->ChipId = id;
-        } else if (AppleAdtStrEq(path[1], pathLen[1], "arm-io")) {
-            if (AppleAdtStrEq(propName, 32u, "ranges")) {
-                ctx->RangeCount = AppleAdtParseArmIoRanges(
-                    propVal, propSize, ctx->Ranges, APPLE_ADT_MAX_ARMIO_RANGES);
-            } else if (AppleAdtStrEq(propName, 32u, "compatible")) {
-                ctx->CompatChipId = AppleAdtChipIdFromCompatible(propVal, propSize);
-            }
-        }
+        (void)AppleAdtHandleArmIoRootProp(&ctx->Root, path, pathLen, depth,
+                                          propName, propVal, propSize);
         return 1;
     }
 
     if (depth == 2u && AppleAdtStrEq(path[1], pathLen[1], "arm-io") &&
-        AppleDartAdtNodeHasPrefix(path[2], pathLen[2], "dart-")) {
+        AppleAdtHasPrefix(path[2], pathLen[2], "dart-")) {
         if (ctx->CurrentNodePtr != path[2]) {
             ctx->CurrentNodePtr = path[2];
             ctx->CurrentFirstIdx = ctx->Inv->Count;
             ctx->CurrentIsT8110 = 0u;
             ctx->CurrentIsApcie =
-                AppleDartAdtNodeHasPrefix(path[2], pathLen[2], "dart-apcie")
+                AppleAdtHasPrefix(path[2], pathLen[2], "dart-apcie")
                     ? 1u
                     : 0u;
         }
@@ -146,7 +119,7 @@ AppleDartAdtWalkCallback(
                 if (regSize < UINT64_C(0x4000))
                     continue;
                 physAddr = AppleAdtTranslateArmIoAddr(
-                    ctx->Ranges, ctx->RangeCount, busAddr, regSize);
+                    ctx->Root.Ranges, ctx->Root.RangeCount, busAddr, regSize);
                 AppleDartAdtRecordInstance(ctx->Inv, physAddr, regSize,
                                            ctx->CurrentIsT8110,
                                            ctx->CurrentIsApcie);
@@ -179,8 +152,7 @@ AppleDartAdtDiscoverAll(const uint8_t *buf, uint32_t size,
     ctx.Inv = out;
 
     (void)AppleAdtWalkProps(buf, size, AppleDartAdtWalkCallback, &ctx);
-    if (out->ChipId == 0u)
-        out->ChipId = ctx.CompatChipId;
+    out->ChipId = AppleAdtRootChipId(&ctx.Root);
 
     return out->Count > 0u ? 1 : 0;
 }

@@ -6,6 +6,8 @@
  * and states the hardware-table result it expects.
  */
 
+#include "agxw_diagnostics.h"
+
 #define VA_MASK UINT64_C(0x3ffffffffff)
 #define ENTRY_VALID(v) (((v) & NTASI_AGX_UAT_PTE_VALID) != 0u)
 

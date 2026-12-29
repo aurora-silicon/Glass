@@ -397,9 +397,9 @@ def main() -> int:
             "-fsanitize=address,undefined",
             f"-I{GLASS_ROOT / 'common/adt'}",
             f"-I{GLASS_ROOT / 'drivers/AppleAgxWddm/core'}",
-            f"-I{GLASS_ROOT / 'drivers/AppleAgxGpu/cores/agx-uat-core'}",
+            f"-I{GLASS_ROOT / 'drivers/AppleAgxWddm/core'}",
             f"-I{GLASS_ROOT / 'drivers/AppleDart'}",
-            f"-I{GLASS_ROOT / 'drivers/AppleDisplay'}",
+            f"-I{GLASS_ROOT / 'common/display'}",
             f"-I{GLASS_ROOT / 'drivers/AppleTypeC'}",
             str(src),
             str(GLASS_ROOT / "drivers/AppleAgxWddm/core/agxw_contract.c"),
@@ -407,7 +407,7 @@ def main() -> int:
             str(GLASS_ROOT / "drivers/AppleAgxWddm/core/agxw_unified_resources.c"),
             str(GLASS_ROOT / "drivers/AppleDart/AppleDartCore.c"),
             str(GLASS_ROOT / "drivers/AppleDart/AppleDartT8110HandoffMmioCore.c"),
-            str(GLASS_ROOT / "drivers/AppleDisplay/AppleDisplayDirectCore.c"),
+            str(GLASS_ROOT / "common/display/AppleDisplayDirectCore.c"),
             "-o", str(exe),
         ]
         subprocess.run(cmd, check=True)

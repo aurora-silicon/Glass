@@ -40,8 +40,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 CORE = ROOT / "drivers/AppleAgxWddm/core"
-KMD = ROOT / "drivers/AppleAgxGpu/cores/kmd-uapi-core"
-UAT = ROOT / "drivers/AppleAgxGpu/cores/agx-uat-core"
+KMD = ROOT / "drivers/AppleAgxWddm/core"
+UAT = ROOT / "drivers/AppleAgxWddm/core"
 PROFILE_C = CORE / "agxw_profile.c"
 CONTRACT_C = CORE / "agxw_contract.c"
 PAGING_C = CORE / "agxw_paging.c"
@@ -176,8 +176,8 @@ def use_tree(tree):
     old_core = CORE
     TREE = tree
     CORE = tree / "drivers/AppleAgxWddm/core"
-    KMD = tree / "drivers/AppleAgxGpu/cores/kmd-uapi-core"
-    UAT = tree / "drivers/AppleAgxGpu/cores/agx-uat-core"
+    KMD = tree / "drivers/AppleAgxWddm/core"
+    UAT = tree / "drivers/AppleAgxWddm/core"
     PROFILE_C, CONTRACT_C, PAGING_C = CORE / "agxw_profile.c", CORE / "agxw_contract.c", CORE / "agxw_paging.c"
     PARAMS_C, JOB_C, DMA_C = CORE / "agxw_agx3_params.c", CORE / "agxw_agx3_job.c", CORE / "agxw_dma_copy.c"
     C_SOURCES = [PROFILE_C, CONTRACT_C, PAGING_C, PARAMS_C, DMA_C, UAT / "agx_uat.c"]

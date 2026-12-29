@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-/* J813 unified VidPN target shape (option Y; sibling X'): VIDPN-SHAPE-FAILURES.md.
- * Actual bodies (vidpn-shape.inc, extracted by vidpn-shape-run.py from drivers/AppleDisplay/AppleDisplay.c):
+/* J813 unified VidPN target shape: VIDPN-SHAPE-FAILURES.md.
+ * Actual bodies (vidpn-shape.inc, extracted by vidpn-shape-run.py from common/display/AppleDisplay.c):
  * the explicit signal fill, the J813 DMM block (its predicate, the sample fill and the
  * AppleDisplayFillDmmSignalInfo macro), the signal compare, the source and target add and rebuild checks with
  * their census helpers, the cofunc enumeration (inner), the pinned-mode check, RecommendMonitorModes (inner) with
@@ -8,18 +8,13 @@
  * AppleDisplayModeCore.c, AppleDisplayEdidCore.c, AppleDisplayDirectDmmCore.c.
  * Modeled: dxgkrnl/DMM (mode sets, VidPN, topology, the target-add rule per driver kind as observed on hardware,
  * monitor.sys's mode from the EDID DTD), the registry diag writes, the fast mutex, the J813 owner (active).
- * Built with APPLE_DISPLAY_EMBEDDED_LIBRARY (the unified build) or without it (the standalone display-only build).
- * Usage: workflow CASES_DIR EDID_BIN all|standalone|embedded|opposite */
+ * Usage: workflow CASES_DIR EDID_BIN all|embedded|opposite */
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
-
-#if !defined(SHAPE_OPTION_Y) && !defined(SHAPE_OPTION_XPRIME)
-#error "the runner selects SHAPE_OPTION_Y or SHAPE_OPTION_XPRIME"
-#endif
 
 #define _In_
 #define _In_z_
@@ -31,6 +26,7 @@ typedef int32_t NTSTATUS; typedef int32_t LONG; typedef uint32_t ULONG; typedef 
 typedef uint64_t ULONGLONG; typedef uint8_t BOOLEAN; typedef void VOID; typedef void *PVOID; typedef PVOID HANDLE;
 typedef size_t SIZE_T; typedef const wchar_t *PCWSTR; typedef uint32_t D3DDDI_VIDEO_PRESENT_SOURCE_ID;
 typedef uint32_t D3DDDI_VIDEO_PRESENT_TARGET_ID; typedef int KIRQL;
+#include "AppleDisplayDirectCore.h"
 #include "AppleDisplayModeCore.h"
 #include "AppleDisplayEdidCore.h"
 #include "AppleDisplayPresentCore.h"
@@ -78,9 +74,11 @@ typedef enum { D3DKMDT_CB_UNINITIALIZED = 0, D3DKMDT_CB_INTENSITY = 1, D3DKMDT_C
     D3DKMDT_COLOR_BASIS;
 typedef enum { D3DKMDT_RMT_UNINITIALIZED = 0, D3DKMDT_RMT_GRAPHICS = 1 } D3DKMDT_VIDPN_SOURCE_MODE_TYPE;
 typedef enum { D3DKMDT_PVAM_UNINITIALIZED = 0, D3DKMDT_PVAM_DIRECT = 1 } D3DKMDT_PIXEL_VALUE_ACCESS_MODE;
-typedef enum { D3DDDIFMT_A8R8G8B8 = 21, D3DDDIFMT_X8R8G8B8 = 22 } D3DDDIFORMAT;
+typedef enum { D3DDDIFMT_A8R8G8B8 = 21, D3DDDIFMT_X8R8G8B8 = 22,
+               D3DDDIFMT_A8B8G8R8 = 32, D3DDDIFMT_A2R10G10B10 = 35 } D3DDDIFORMAT;
 typedef enum { D3DKMDT_VPPS_UNINITIALIZED = 0, D3DKMDT_VPPS_IDENTITY = 1, D3DKMDT_VPPS_CENTERED = 2,
-               D3DKMDT_VPPS_STRETCHED = 3, D3DKMDT_VPPS_UNPINNED = 254, D3DKMDT_VPPS_NOTSPECIFIED = 255 }
+               D3DKMDT_VPPS_STRETCHED = 3, D3DKMDT_VPPS_ASPECTRATIOCENTEREDMAX = 4,
+               D3DKMDT_VPPS_UNPINNED = 254, D3DKMDT_VPPS_NOTSPECIFIED = 255 }
     D3DKMDT_VIDPN_PRESENT_PATH_SCALING;
 typedef enum { D3DKMDT_VPPR_UNINITIALIZED = 0, D3DKMDT_VPPR_IDENTITY = 1, D3DKMDT_VPPR_ROTATE90 = 2,
                D3DKMDT_VPPR_ROTATE180 = 3, D3DKMDT_VPPR_ROTATE270 = 4, D3DKMDT_VPPR_UNPINNED = 254,
@@ -215,6 +213,7 @@ static int g_fail;
 static int g_checks;
 static FILE *g_trace;
 static BOOLEAN g_owner_active = TRUE;
+static BOOLEAN g_AppleDisplayHdrEdidValid;
 static KIRQL KeGetCurrentIrql(void) { return PASSIVE_LEVEL; }
 static void ExAcquireFastMutex(FAST_MUTEX *m) { if (m->held) { fprintf(stderr, "FAIL mutex: recursive\n"); g_fail++; } m->held = 1; m->acquisitions++; }
 static void ExReleaseFastMutex(FAST_MUTEX *m) { if (!m->held) { fprintf(stderr, "FAIL mutex: not held\n"); g_fail++; } m->held = 0; }
@@ -255,7 +254,7 @@ enum rule { RULE_FULL_WDDM2, RULE_DISPLAY_ONLY };
 static enum rule g_rule;
 static const char *rule_name(enum rule r) { return r == RULE_FULL_WDDM2 ? "full-wddm2" : "display-only"; }
 enum kind { K_SOURCE, K_TARGET, K_MONITOR };
-#define MAXM 8
+#define MAXM (3 * ASI_DISP_MAX_SCALED_MODES) /* up to three formats per resolution */
 struct mset {
     enum kind kind;
     int n;
@@ -577,8 +576,9 @@ static void device_init(APPLE_DISPLAY_DEVICE *d)
      * ActiveRefreshHz = RefreshHz, ActiveFixed120Enabled = RefreshHz == 120; the J813 timing is 60 Hz only). */
     memset(d, 0, sizeof(*d));
     d->DxgkInterface.DxgkCbQueryVidPnInterface = query_vidpn_interface;
-    d->FrameBuffer.width = ASI_DISP_J813_WIDTH; d->FrameBuffer.height = ASI_DISP_J813_HEIGHT;
-    d->FrameBuffer.stride = ASI_DISP_J813_STRIDE;
+    d->FrameBuffer.width = asi_dcp_board_j813.panel_width;
+    d->FrameBuffer.height = asi_dcp_board_j813.panel_height;
+    d->FrameBuffer.stride = asi_dcp_board_j813.panel_stride;
     if (asi_disp_timing_j813_fixed(g_sel_hz, &d->NativeTiming) != ASI_DISP_OK) model_error("j813 timing");
     d->ActiveVsyncPeriod100ns = g_sel_period;
     d->ActiveRefreshMilliHz = g_sel_mhz;
@@ -596,8 +596,8 @@ static NTSTATUS enum_pass(struct vidpn *v, D3DKMDT_ENUMCOFUNCMODALITY_PIVOT_TYPE
     NTSTATUS s = AppleDisplayEnumVidPnCofuncModalityInner((HANDLE)g_dev, &a, step, dg);
     if (g_trace)
         fprintf(g_trace, "pass %d pivot=%d status=0x%08x step=%u src_rebuilds=%u tgt_rebuilds=%u path_updates=%u "
-                         "target_adds=%d tgt_modes=%d\n", pass, (int)pivot, (uint32_t)s, *step, dg->SourceRebuilds,
-                dg->TargetRebuilds, dg->PathUpdates, g_calls.target_adds - adds, v->tgt->n);
+                         "target_adds=%d src_modes=%d tgt_modes=%d\n", pass, (int)pivot, (uint32_t)s, *step, dg->SourceRebuilds,
+                dg->TargetRebuilds, dg->PathUpdates, g_calls.target_adds - adds, v->src->n, v->tgt->n);
     if (!balanced(v)) { fprintf(stderr, "FAIL pass %d: unbalanced acquire/release or a leaked mode/set\n", pass); g_fail++; }
     return s;
 }
@@ -618,17 +618,41 @@ struct outcome {
     ULONG target_add_status; int target_add_status_set;
 };
 
-static void run_schedule(const char *name, enum rule rule, int embedded, struct outcome *o, const char *cases)
+/* Under the accepting host DMM, each native or scaled resolution should retain
+ * every published RGB format. The first mode remains native for boot. */
+static int source_modes_complete(const struct mset *set)
+{
+    const struct asi_dcp_board_config *b = &asi_dcp_board_j813;
+    struct asi_disp_mode_size sizes[ASI_DISP_MAX_SCALED_MODES];
+    uint32_t count = asi_disp_scaled_modes_for_panel(b->panel_width, b->panel_height, sizes,
+                                                     ASI_DISP_MAX_SCALED_MODES);
+    if (count < 2 || set->n != 3u * count)
+        return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        unsigned formats = 0;
+        for (unsigned j = 0; j < 3; ++j) {
+            const D3DKMDT_VIDPN_SOURCE_MODE *mode = set->modes[3 * i + j];
+            const D3DKMDT_GRAPHICS_RENDERING_FORMAT *f = &mode->Format.Graphics;
+            if (f->PrimSurfSize.cx != sizes[i].width || f->PrimSurfSize.cy != sizes[i].height)
+                return 0;
+            if (f->PixelFormat == D3DDDIFMT_A8R8G8B8) formats |= 1;
+            if (f->PixelFormat == D3DDDIFMT_X8R8G8B8) formats |= 2;
+            if (f->PixelFormat == D3DDDIFMT_A8B8G8R8) formats |= 4;
+        }
+        if (formats != 7)
+            return 0;
+    }
+    return sizes[0].width == b->panel_width && sizes[0].height == b->panel_height &&
+           (sizes[1].width < b->panel_width || sizes[1].height < b->panel_height);
+}
+
+static void run_schedule(const char *name, enum rule rule, struct outcome *o, const char *cases)
 {
     char path[512];
     snprintf(path, sizeof(path), "%s/%s.trace", cases, name);
-#if defined(SHAPE_OPTION_Y)
-    const char *option = "Y";
-#else
-    const char *option = "XPRIME";
-#endif
     g_trace = fopen(path, "w");
-    fprintf(g_trace, "scenario %s rule=%s embedded=%d option=%s\n", name, rule_name(rule), embedded, option);
+    if (!g_trace) { perror(path); exit(2); }
+    fprintf(g_trace, "scenario %s rule=%s\n", name, rule_name(rule));
     memset(o, 0, sizeof(*o));
     memset(&g_calls, 0, sizeof(g_calls));
     g_next_id = 100; g_rule = rule; diag_reset();
@@ -675,6 +699,8 @@ static void run_schedule(const char *name, enum rule rule, int embedded, struct 
     o->fallback_slot = dev.RuntimeTelemetry.target_fallback_add_status;
     if (v.tgt->n == 1) { o->target = ((D3DKMDT_VIDPN_TARGET_MODE *)v.tgt->modes[0])->VideoSignalInfo; o->target_present = 1; }
     if (o->target_present) trace_signal("target", &o->target);
+    if (rule == RULE_FULL_WDDM2)
+        check(o->first_ok && source_modes_complete(v.src), "J813: native and scaled RGB sources are published");
     if (o->first_ok) {
         /* Four DMM rounds over every pivot with the sets as assigned, unpinned. */
         const D3DKMDT_ENUMCOFUNCMODALITY_PIVOT_TYPE pivots[5] = {D3DKMDT_EPT_VIDPNSOURCE, D3DKMDT_EPT_VIDPNTARGET,
@@ -715,7 +741,8 @@ static void run_schedule(const char *name, enum rule rule, int embedded, struct 
             }
         }
         BOOLEAN m = FALSE, both = FALSE;
-        NTSTATUS ps = AppleDisplayPinnedModesMatch(&dev, &g_vidpn_if, &v, &m, &both);
+        NTSTATUS ps = AppleDisplayPinnedModesMatch(&dev, &g_vidpn_if, &v,
+                                                   v.path.ContentTransformation.Scaling, &m, &both);
         if (!balanced(&v)) { fprintf(stderr, "FAIL pinned check: unbalanced\n"); g_fail++; }
         o->pinned_matches = NT_SUCCESS(ps) && m; o->both_pinned = both;
         diag_has("AgxDiagDesiredTgtPinned", &o->desired_tgt_shape);
@@ -728,25 +755,26 @@ static void run_schedule(const char *name, enum rule rule, int embedded, struct 
             o->monitor_equal_to_target += model_signal_equal(mode_signal(K_MONITOR, mon->modes[i]), &o->target);
         o->edid_equal_to_target = model_signal_equal(&edid_mode.VideoSignalInfo, &o->target);
     }
-    if (embedded) {
-        AppleDisplayLibraryGetVSyncFrequency((PVOID)&dev, &o->da_num, &o->da_den);
-        if (g_trace) fprintf(g_trace, "describe-allocation vsync=%u/%u\n", o->da_num, o->da_den);
-        /* What the unified flip start reads after everything above ran (Adapter->Display is this struct). */
-        o->mhz_after = dev.ActiveRefreshMilliHz; o->period_after = dev.ActiveVsyncPeriod100ns;
-        o->hz_after = dev.ActiveRefreshHz;
-        if (g_trace) fprintf(g_trace, "flip-start-inputs refresh_millihz=%u period_100ns=%u refresh_hz=%u\n",
-                             o->mhz_after, o->period_after, o->hz_after);
-    }
+    AppleDisplayLibraryGetVSyncFrequency((PVOID)&dev, &o->da_num, &o->da_den);
+    if (g_trace) fprintf(g_trace, "describe-allocation vsync=%u/%u\n", o->da_num, o->da_den);
+    /* What the unified flip start reads after everything above ran (Adapter->Display is this struct). */
+    o->mhz_after = dev.ActiveRefreshMilliHz; o->period_after = dev.ActiveVsyncPeriod100ns;
+    o->hz_after = dev.ActiveRefreshHz;
+    if (g_trace) fprintf(g_trace, "flip-start-inputs refresh_millihz=%u period_100ns=%u refresh_hz=%u\n",
+                         o->mhz_after, o->period_after, o->hz_after);
     mset_free(mon); mset_free(v.src); mset_free(v.tgt);
     fprintf(g_trace, "end\n");
 }
 
-static void write_json(const char *cases, const char *name, const struct outcome *o, enum rule rule, int embedded)
+static void write_json(const char *cases, const char *name, const struct outcome *o, enum rule rule)
 {
     char path[512];
     snprintf(path, sizeof(path), "%s/%s.json", cases, name);
+    if (fclose(g_trace) != 0) { perror("trace"); exit(2); }
+    g_trace = NULL;
     FILE *f = fopen(path, "w");
-    fprintf(f, "{\"scenario\": \"%s\", \"rule\": \"%s\", \"embedded\": %d, \"first_status\": %u, \"first_step\": %u, "
+    if (!f) { perror(path); exit(2); }
+    fprintf(f, "{\"scenario\": \"%s\", \"rule\": \"%s\", \"first_status\": %u, \"first_step\": %u, "
                "\"target\": {\"total\": [%d, %d], \"active\": [%d, %d], \"vsync\": [%u, %u], \"hsync\": [%u, %u], "
                "\"pixel_rate\": %llu}, \"later_rebuilds\": %d, \"later_target_adds\": %d, \"legacy_rebuild\": %d, "
                "\"pinned_rebuilds\": %d, \"pinned_matches\": %d, \"desired_tgt_shape\": %u, \"monitor_creates\": %d, "
@@ -755,7 +783,7 @@ static void write_json(const char *cases, const char *name, const struct outcome
                "\"edid_equal_to_target\": %d, \"describe_allocation\": [%u, %u], \"target_add_status\": %u, "
                "\"native_slot\": %d, \"fallback_slot\": %d, \"flip_start_refresh_millihz\": %u, "
                "\"flip_start_period_100ns\": %u}\n",
-            name, rule_name(rule), embedded, (uint32_t)o->first_status, o->first_step, o->target.TotalSize.cx,
+            name, rule_name(rule), (uint32_t)o->first_status, o->first_step, o->target.TotalSize.cx,
             o->target.TotalSize.cy, o->target.ActiveSize.cx, o->target.ActiveSize.cy, o->target.VSyncFreq.Numerator,
             o->target.VSyncFreq.Denominator, o->target.HSyncFreq.Numerator, o->target.HSyncFreq.Denominator,
             (unsigned long long)o->target.PixelRate, o->later_rebuilds, o->later_adds, o->legacy_rebuild,
@@ -764,16 +792,9 @@ static void write_json(const char *cases, const char *name, const struct outcome
             o->mon_status_set ? "\"written\"" : "null", o->mon_match, o->monitor_equal_to_target,
             o->edid_equal_to_target, o->da_num, o->da_den, o->target_add_status, o->native_slot, o->fallback_slot,
             o->mhz_after, o->period_after);
-    fclose(f);
+    if (fclose(f) != 0) { perror(path); exit(2); }
 }
 
-static int is_sample(const D3DKMDT_VIDEO_SIGNAL_INFO *s)
-{
-    return s->TotalSize.cx == (LONG)ASI_DISP_J813_WIDTH && s->TotalSize.cy == (LONG)ASI_DISP_J813_HEIGHT &&
-           s->ActiveSize.cx == (LONG)ASI_DISP_J813_WIDTH && s->ActiveSize.cy == (LONG)ASI_DISP_J813_HEIGHT &&
-           !signal_frequency_specified(s) && s->VSyncFreq.Numerator == D3DKMDT_FREQUENCY_NOTSPECIFIED &&
-           s->PixelRate == (SIZE_T)D3DKMDT_FREQUENCY_NOTSPECIFIED && s->ScanLineOrdering == D3DDDI_VSSLO_PROGRESSIVE;
-}
 static int is_j813_raster(const D3DKMDT_VIDEO_SIGNAL_INFO *s)
 {
     return s->VideoStandard == D3DKMDT_VSS_OTHER && s->TotalSize.cx == 2640 && s->TotalSize.cy == 1688 &&
@@ -783,11 +804,11 @@ static int is_j813_raster(const D3DKMDT_VIDEO_SIGNAL_INFO *s)
            s->ScanLineOrdering == D3DDDI_VSSLO_PROGRESSIVE;
 }
 
-/* Common to every accepting schedule: the passes after the first rebuild nothing (VS2 / VX3). */
+/* Common to every accepting schedule: the passes after the first rebuild nothing (VS2). */
 static void check_converges(const struct outcome *o, const char *tag)
 {
     char w[160];
-    snprintf(w, sizeof(w), "%s: pass 1 publishes one source and one target mode", tag); check(o->first_ok, w);
+    snprintf(w, sizeof(w), "%s: pass 1 publishes one source set and one target mode", tag); check(o->first_ok, w);
     snprintf(w, sizeof(w), "%s: 20 unpinned passes over every pivot rebuild nothing and add no target mode", tag);
     check(o->first_ok && o->later_rebuilds == 0 && o->later_adds == 0 && o->later_fail == 0, w);
     snprintf(w, sizeof(w), "%s: a DMM-supplied legacy NOTSPECIFIED constraint is kept", tag);
@@ -804,7 +825,7 @@ static void check_converges(const struct outcome *o, const char *tag)
 
 int main(int argc, char **argv)
 {
-    if (argc != 4) { fprintf(stderr, "usage: workflow CASES_DIR EDID_BIN all|standalone|embedded|opposite\n"); return 2; }
+    if (argc != 4) { fprintf(stderr, "usage: workflow CASES_DIR EDID_BIN all|embedded|opposite\n"); return 2; }
     const char *cases = argv[1], *which = argv[3];
     FILE *ef = fopen(argv[2], "rb");
     if (!ef || fread(g_edid_received, 1, sizeof(g_edid_received), ef) != sizeof(g_edid_received)) {
@@ -813,153 +834,90 @@ int main(int argc, char **argv)
     fclose(ef);
     int all = !strcmp(which, "all");
     j813_timing_selection();
-#if defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)
-    const int embedded = 1;
-#else
-    const int embedded = 0;
-#endif
     int ran = 0;
 
     /* VS4: the EDID the driver builds for the J813 (start: asi_disp_edid_build(POST 2560x1664, 302x196 mm)) is
      * the EDID Windows received on boot 74, byte for byte. */
+    const struct asi_dcp_board_config *board = &asi_dcp_board_j813;
     uint8_t built[ASI_DISP_EDID_SIZE];
-    check(asi_disp_edid_build(ASI_DISP_J813_WIDTH, ASI_DISP_J813_HEIGHT, ASI_DISP_J414S_WIDTH_MM,
-                              ASI_DISP_J414S_HEIGHT_MM, built) == ASI_DISP_OK &&
+    g_AppleDisplayHdrEdidValid = board->panel_peak_nits > board->panel_max_nits;
+    check(!g_AppleDisplayHdrEdidValid && board->preferred_refresh_hz == 60u &&
+          board->panel_width == ASI_DISP_J813_WIDTH && board->panel_height == ASI_DISP_J813_HEIGHT &&
+          board->panel_stride == ASI_DISP_J813_STRIDE, "J813 board has the expected SDR panel and 60 Hz timing");
+    check(asi_disp_edid_build(board->panel_width, board->panel_height, board->panel_width_mm,
+                              board->panel_height_mm, built) == ASI_DISP_OK &&
           memcmp(built, g_edid_received, sizeof(built)) == 0,
           "edid: the driver's J813 EDID equals boot 74's received EDID byte for byte");
 
-    if (!embedded && (all || !strcmp(which, "standalone"))) {
-        /* VS6 / VX5: the standalone display-only driver, the owner active, under the display-only rule. The
-         * runner compares this trace byte for byte between the base commit and this one. */
+    if (all || !strcmp(which, "embedded")) {
         struct outcome o;
-        run_schedule("standalone", RULE_DISPLAY_ONLY, 0, &o, cases);
-        check(o.target_present && is_sample(&o.target), "standalone: the target is the KMDOD sample (NOTSPECIFIED)");
-        check(o.first_ok && o.target_add_status_set && o.target_add_status == 0u,
-              "standalone: the sample target is accepted under the display-only rule");
-        check(o.native_slot == (int32_t)STATUS_NOT_SUPPORTED && o.fallback_slot == 0,
-              "standalone: telemetry puts the sample in the fallback slot, native not attempted");
-        check(o.monitor_adds == 1 && o.mon_skipped_set && o.mon_skipped == 0u && o.mon_status_set && o.mon_status == 0u,
-              "standalone: the sample monitor mode is added (skipped 0, status 0)");
-        check(!o.edid_equal_to_target, "standalone: the EDID mode is not the sample (its DTD is explicit)");
-        check_converges(&o, "standalone");
-        {
-            /* The model against hardware: AppleDisplay 0.7.1.0 (display-only, the sample shape) on the J813, boots
-             * 84, 85 and 86 (gpu-g17-render-01 regprobe, ACPI\AURA8180\0 Device Parameters; the runner checks the
-             * receipts still say so). */
-            static const struct { const char *name; ULONG value; } boot84_86[] = {
-                {"AgxDiagTargetAddStatus", 0u}, {"AgxDiagMonitorAddStatus", 0u}, {"AgxDiagMonitorAddSkipped", 0u},
-                {"AgxDiagMonitorModeCount", 2u}, {"AgxDiagMonitorMatchCount", 1u},
-                {"AgxDiagMonPrefAcquireStatus", 0u}, {"AgxDiagMonPrefVideoStandard", 255u},
-                {"AgxDiagMonPrefTotalCx", 2560u}, {"AgxDiagMonPrefTotalCy", 1664u},
-                {"AgxDiagMonPrefActiveCx", 2560u}, {"AgxDiagMonPrefActiveCy", 1664u},
-                {"AgxDiagMonPrefVSyncNum", 0xFFFFFFFEu}, {"AgxDiagMonPrefVSyncDen", 0xFFFFFFFEu},
-                {"AgxDiagMonPrefHSyncNum", 0xFFFFFFFEu}, {"AgxDiagMonPrefHSyncDen", 0xFFFFFFFEu},
-                {"AgxDiagMonPrefPixelRate", 0xFFFFFFFEu}, {"AgxDiagMonPrefScanLine", 1u},
-            };
-            int same = 1;
-            for (size_t i = 0; i < sizeof(boot84_86) / sizeof(boot84_86[0]); i++) {
-                ULONG v = 0;
-                if (!diag_has(boot84_86[i].name, &v) || v != boot84_86[i].value) {
-                    fprintf(stderr, "  %s model=0x%08x boot84-86=0x%08x\n", boot84_86[i].name, v, boot84_86[i].value);
-                    same = 0;
-                }
-            }
-            check(same, "standalone: the model's diag values equal boots 84-86's (0.7.1.0 on the J813), 17 values");
-        }
-        write_json(cases, "standalone", &o, RULE_DISPLAY_ONLY, 0);
-        ran++;
-    }
-    if (embedded && (all || !strcmp(which, "embedded"))) {
-        struct outcome o;
-#if defined(SHAPE_OPTION_Y)
-        /* Y: full WDDM2, the evidence rule (explicit accepted, NOTSPECIFIED rejected). */
-        run_schedule("embedded", RULE_FULL_WDDM2, 1, &o, cases);
+        /* unified: full WDDM2, the evidence rule (explicit accepted, NOTSPECIFIED rejected). */
+        run_schedule("embedded", RULE_FULL_WDDM2, &o, cases);
         check(o.target_present && is_j813_raster(&o.target),
-              "Y: the published target is explicit, the J813 raster (2640x1688, 267370000, 3342125/33, 3342125/55704)");
+              "unified: the published target is explicit, the J813 raster (2640x1688, 267370000, 3342125/33, 3342125/55704)");
         check(o.first_ok && o.target_add_status_set && o.target_add_status == 0u,
-              "Y: the target add is accepted under the full-WDDM2 rule (AgxDiagTargetAddStatus 0)");
+              "unified: the target add is accepted under the full-WDDM2 rule (AgxDiagTargetAddStatus 0)");
         check(o.native_slot == 0 && o.fallback_slot == (int32_t)STATUS_NOT_SUPPORTED,
-              "Y: telemetry records the explicit add in the native slot, fallback not attempted");
+              "unified: telemetry records the explicit add in the native slot, fallback not attempted");
         check(o.monitor_creates == 0 && o.monitor_adds == 0 && o.monitor_modes_after == 1,
-              "Y: RecommendMonitorModes adds no driver monitor mode at 60 Hz (no create, no add)");
+              "unified: RecommendMonitorModes adds no driver monitor mode at 60 Hz (no create, no add)");
         check(o.mon_skipped_set && o.mon_skipped == 1u && !o.mon_status_set,
-              "Y: AgxDiagMonitorAddSkipped = 1 and AgxDiagMonitorAddStatus not written");
+              "unified: AgxDiagMonitorAddSkipped = 1 and AgxDiagMonitorAddStatus not written");
         check(o.edid_equal_to_target,
-              "Y: the explicit target equals monitor.sys's EDID mode field for field (boot 74's EDID)");
-        check(o.mon_count_set && o.mon_count == 1u, "Y: the census sees one monitor mode");
+              "unified: the explicit target equals monitor.sys's EDID mode field for field (boot 74's EDID)");
+        check(o.mon_count_set && o.mon_count == 1u, "unified: the census sees one monitor mode");
         check(o.da_num == o.target.VSyncFreq.Numerator && o.da_den == o.target.VSyncFreq.Denominator &&
               o.da_num == 3342125u && o.da_den == 55704u,
-              "Y: DescribeAllocation reports the target's VSyncFreq (3342125/55704)");
+              "unified: DescribeAllocation reports the target's VSyncFreq (3342125/55704)");
         {
-            /* The flip start's cadence inputs under Y: from the timing selection, not from the raster the target
-             * now publishes, and unchanged by everything Y runs. Margin against the real check. */
+            /* The flip timer keeps the selected nominal cadence even though the published
+             * raster frequency differs slightly. */
             const uint64_t exact = UINT64_C(10000000000);
             uint64_t sc = (uint64_t)o.period_after * o.mhz_after;
             uint64_t delta = sc > exact ? sc - exact : exact - sc;
-            uint64_t raster_mhz = ((uint64_t)o.target.VSyncFreq.Numerator * 1000u +
-                                   o.target.VSyncFreq.Denominator / 2u) / o.target.VSyncFreq.Denominator;
+            uint64_t raster_mhz = o.target.VSyncFreq.Denominator
+                ? ((uint64_t)o.target.VSyncFreq.Numerator * 1000u + o.target.VSyncFreq.Denominator / 2u) /
+                  o.target.VSyncFreq.Denominator : 0;
             uint64_t sc_mixed = (uint64_t)o.period_after * raster_mhz;
             uint64_t delta_mixed = sc_mixed > exact ? sc_mixed - exact : exact - sc_mixed;
             char x[400];
             check(g_sel_accepted > 0 && g_sel_disagree == 0 && g_sel_hz == 60u && g_sel_period == 166667u &&
                   g_sel_mhz == 60000u,
-                  "Y: every J813 timing selection gives RefreshHz 60, period 166667, 60000 mHz");
+                  "unified: every J813 timing selection gives RefreshHz 60, period 166667, 60000 mHz");
             check(o.mhz_after == g_sel_mhz && o.period_after == g_sel_period && o.hz_after == g_sel_hz,
-                  "Y: ActiveRefreshMilliHz and ActiveVsyncPeriod100ns are unchanged after the whole Y schedule");
+                  "unified: ActiveRefreshMilliHz and ActiveVsyncPeriod100ns are unchanged after the whole schedule");
             check(agxw_unified_cadence_matches(o.period_after, o.mhz_after) && delta == 20000u && o.mhz_after == 60000u,
-                  "Y: the real cadence check passes the flip start's inputs: |166667 x 60000 - 10^10| = 20000, "
+                  "unified: the real cadence check passes the flip start's inputs: |166667 x 60000 - 10^10| = 20000, "
                   "allowed 60000 (one third of a step)");
             check(raster_mhz == 59998u && !agxw_unified_cadence_matches(o.period_after, (uint32_t)raster_mhz) &&
                       delta_mixed == 313334u,
-                  "Y: counterfactual: had the raster's 59998 mHz reached the check beside 166667, it would refuse "
+                  "unified: counterfactual: had the raster's 59998 mHz reached the check beside 166667, it would refuse "
                   "(313334 > 59998)");
             snprintf(x, sizeof(x), "flip-start-margin delta=%llu allowed=%u mixed_raster_mhz=%llu mixed_delta=%llu "
                      "selections=%u\n", (unsigned long long)delta, o.mhz_after, (unsigned long long)raster_mhz,
                      (unsigned long long)delta_mixed, g_sel_accepted);
             if (g_trace) fputs(x, g_trace);
         }
-#else
-        /* X': under the hypothesis it exists for (the hardware rejected the explicit target): NOTSPECIFIED
-         * accepted. */
-        run_schedule("embedded", RULE_DISPLAY_ONLY, 1, &o, cases);
-        check(o.target_present && is_sample(&o.target), "X': the published target is the KMDOD sample (NOTSPECIFIED)");
-        check(o.first_ok && o.target_add_status_set && o.target_add_status == 0u,
-              "X': the sample target is accepted under the explicit-rejected hypothesis");
-        check(o.monitor_adds == 1 && o.mon_skipped_set && o.mon_skipped == 0u && o.mon_status_set && o.mon_status == 0u,
-              "X': RecommendMonitorModes adds the sample monitor mode (skipped 0, status 0)");
-        check(o.monitor_modes_after == 2 && !o.edid_equal_to_target,
-              "X': the set holds the EDID mode and the sample; only the sample pairs");
-        check(o.da_num == o.target.VSyncFreq.Numerator && o.da_den == o.target.VSyncFreq.Denominator,
-              "X': DescribeAllocation reports the target's VSyncFreq exactly (aligned)");
-#endif
         check_converges(&o, "embedded");
-        write_json(cases, "embedded", &o, g_rule, 1);
+        write_json(cases, "embedded", &o, g_rule);
         ran++;
     }
-    if (embedded && (all || !strcmp(which, "opposite"))) {
-        /* VS8 / VX4: the other dxgkrnl rule. The add sites run in the DDIs, after StartDevice returned: a
+    if (all || !strcmp(which, "opposite")) {
+        /* VS8: the other dxgkrnl rule. The add sites run in the DDIs, after StartDevice returned: a
          * rejection fails the enumeration at TARGET_ADD_MODE with the raw status recorded, and that is all. */
         struct outcome o;
-#if defined(SHAPE_OPTION_Y)
-        run_schedule("opposite", RULE_DISPLAY_ONLY, 1, &o, cases);
-#else
-        run_schedule("opposite", RULE_FULL_WDDM2, 1, &o, cases);
-#endif
+        run_schedule("opposite", RULE_DISPLAY_ONLY, &o, cases);
         check(o.first_status == STATUS_GRAPHICS_INVALID_FREQUENCY && o.first_step == APPLE_DISPLAY_ENUM_STEP_TARGET_ADD_MODE,
               "opposite rule: the enumeration fails at TARGET_ADD_MODE with STATUS_GRAPHICS_INVALID_FREQUENCY");
         check(o.target_add_status_set && o.target_add_status == (ULONG)STATUS_GRAPHICS_INVALID_FREQUENCY,
               "opposite rule: AgxDiagTargetAddStatus holds the raw 0xC01E030A");
-#if defined(SHAPE_OPTION_Y)
         check(o.native_slot == (int32_t)STATUS_GRAPHICS_INVALID_FREQUENCY, "opposite rule: the native slot holds it");
-#else
-        check(o.fallback_slot == (int32_t)STATUS_GRAPHICS_INVALID_FREQUENCY, "opposite rule: the fallback slot holds it");
-#endif
         check(!o.target_present, "opposite rule: no target mode remains for DMM to pin");
-        write_json(cases, "opposite", &o, g_rule, 1);
+        write_json(cases, "opposite", &o, g_rule);
         ran++;
     }
     if (!ran) { fprintf(stderr, "FAIL no scenario selected\n"); g_fail++; }
-    printf("{\"result\": \"%s\", \"checks\": %d, \"failures\": %d, \"scenarios\": %d, \"embedded\": %d}\n",
-           g_fail ? "FAIL" : "PASS", g_checks, g_fail, ran, embedded);
+    printf("{\"result\": \"%s\", \"checks\": %d, \"failures\": %d, \"scenarios\": %d}\n",
+           g_fail ? "FAIL" : "PASS", g_checks, g_fail, ran);
     return g_fail ? 1 : 0;
 }

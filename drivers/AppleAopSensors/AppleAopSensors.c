@@ -32,7 +32,7 @@
 #include <vhf.h>
 #include <stdint.h>
 
-#include "AppleAdtCore.h"
+#include "AppleAdtWin.h"
 #include "AppleAopSensorsIoctl.h"
 #include "AppleAopSensorsHid.h"
 #include "../AppleAopAudio/AppleAopIoctl.h"
@@ -744,28 +744,21 @@ static int AopAdtPropCallback(
 
 static void AopLoadAdtCalibration(PAOP_DEVICE_CONTEXT Dev)
 {
-    PHYSICAL_ADDRESS pa;
-    PVOID va;
+    APPLE_ADT_WIN_MAP probe;
+    APPLE_ADT_WIN_MAP full;
     uint32_t chipId = 0u;
-    SIZE_T mapBytes;
 
-    pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
-    /* Aura EL2 maps ADT_EL2_42_BIT as Normal WB in Stage-2 (hv_map_hw);
-     * MmCached is required so unaligned ADT string/calibration copies never
-     * trigger ARM64 Device-memory alignment faults (0x80000002). */
-    va = MmMapIoSpace(pa, APPLE_ADT_PROBE_BYTES, MmCached);
-    if (!va)
+    /* Safe HVCI-compliant PAGE_READONLY (Normal WB) mapping with PARange-aware EL2 PA. */
+    if (!AppleAdtWinMapProbe(&probe))
         return;
-    chipId = AppleAdtDetectChipId((const uint8_t *)va, APPLE_ADT_PROBE_BYTES);
-    MmUnmapIoSpace(va, APPLE_ADT_PROBE_BYTES);
+    chipId = probe.ChipId;
+    AppleAdtWinUnmap(&probe);
 
-    mapBytes = (chipId != 0u) ? AppleAdtMapBytesForChip(chipId) : APPLE_ADT_MAP_BYTES_DEFAULT;
-    va = MmMapIoSpace(pa, mapBytes, MmCached);
-    if (!va)
+    if (!AppleAdtWinMapForChip(chipId, &full))
         return;
 
-    (void)AppleAdtWalkProps((const uint8_t *)va, (uint32_t)mapBytes, AopAdtPropCallback, Dev);
-    MmUnmapIoSpace(va, mapBytes);
+    (void)AppleAdtWalkProps(full.Bytes, full.Size, AopAdtPropCallback, Dev);
+    AppleAdtWinUnmap(&full);
 
     if (Dev->AccelCal[0].Valid && Dev->AccelCal[1].Valid && Dev->AccelCal[2].Valid)
         Dev->Live.AdtCalLoaded |= 1u;

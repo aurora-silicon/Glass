@@ -72,6 +72,13 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
      * read.  "gP%02x" (apple,smc-gpio) unless the board says otherwise. */
     UINT32 KeyFormat;
     NTSTATUS KeyFormatStatus;
+    /* The battery charge limit kept in Parameters\ChargeLimitPercent: tries
+     * left to put it back in this session, the stored value, the limit in
+     * force after that, and the last status. */
+    UINT32 ChargeLimitTries;
+    UINT32 ChargeLimitStored;
+    UINT32 ChargeLimitPutBack;
+    NTSTATUS ChargeLimitStatus;
 
     /* Allow-listed DP-to-HDMI PCON / HDMI +5 V SMC keys from live ADT
      * /arm-io/dp2hdmi-gpio0 (APPLE_SMCGPIO_DIAG_SET_DP2HDMI_POWER). */

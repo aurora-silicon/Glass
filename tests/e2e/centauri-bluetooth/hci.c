@@ -218,8 +218,30 @@ static void sco_queue(void) {
     q.Read = CEN_BT_SCO_SLOTS; CHECK("queue-corrupt", !CenBtScoPush(&q, p, 3, 1) && !CenBtScoPeek(&q, &r));
     CenBtScoPop(&q); CHECK("queue-corrupt", q.Read == CEN_BT_SCO_SLOTS);
 }
+static void looks(void) {
+    uint8_t e[31] = {0x3e, 29, 0x0d, 1}, c[21] = {0x3e, 19, 0x01, 0, 0x40}, d[6] = {0x05, 4, 0, 0x40, 0, 0x13}; unsigned i;
+    CHECK("scan-report", CenBtScanReport(e, 31)); e[2] = 0x02; CHECK("scan-report", CenBtScanReport(e, 31)); e[2] = 0x0b; CHECK("scan-report", CenBtScanReport(e, 31));
+    CHECK("scan-report-short", !CenBtScanReport(e, 3) && !CenBtScanReport(e, 0));
+    for (i = 0; i < 256; ++i) if (i != 0x02 && i != 0x0b && i != 0x0d) { e[2] = (uint8_t)i; CHECK("scan-report-other", !CenBtScanReport(e, 31)); }
+    e[0] = 0x0e; e[2] = 0x0d; CHECK("scan-report-other", !CenBtScanReport(e, 31));
+    /* Traffic first, whatever else there is; then the reports, then the links. */
+    CHECK("delay-active", CenBtPollDelay(0, 0, 0) == 1 && CenBtPollDelay(99, 1, 16) == 1);
+    CHECK("delay-idle", CenBtPollDelay(100, 0, 0) == 50 && CenBtPollDelay(~0ull, 0, 0) == 50);
+    CHECK("delay-scan", CenBtPollDelay(100, 0, 1) == 20 && CenBtPollDelay(100, 0, 4) == 20);
+    CHECK("delay-burst", CenBtPollDelay(100, 0, 5) == 5 && CenBtPollDelay(100, 1, 16) == 5);
+    CHECK("delay-linked", CenBtPollDelay(100, 1, 0) == 8 && CenBtPollDelay(100, 1, 4) == 8);
+    /* A link counts once, however often it is reported or closed. */
+    fresh(1); CHECK("links-up", !hci.LinksUp);
+    CenBtNormalizeEvent(&hci, c, 21); CenBtNormalizeEvent(&hci, c, 21); CHECK("links-up", hci.LinksUp == 1);
+    c[4] = 0x41; CenBtNormalizeEvent(&hci, c, 21); CHECK("links-up", hci.LinksUp == 2);
+    c[3] = 0x3e; c[4] = 0x42; CenBtNormalizeEvent(&hci, c, 21); CHECK("links-up-failed", hci.LinksUp == 2);
+    d[2] = 0x0c; CenBtNormalizeEvent(&hci, d, 6); CHECK("links-up-kept", hci.LinksUp == 2); d[2] = 0;
+    CenBtNormalizeEvent(&hci, d, 6); CenBtNormalizeEvent(&hci, d, 6); CHECK("links-up", hci.LinksUp == 1);
+    CenBtHciReset(&hci); CHECK("links-up-reset", !hci.LinksUp);
+    d[3] = 0x41; CenBtNormalizeEvent(&hci, d, 6); CHECK("links-up-reset", !hci.LinksUp);
+}
 int main(void) {
-    commands(); create(); links(); voice(); scans(); replies(); frames(); reports();
+    looks(); commands(); create(); links(); voice(); scans(); replies(); frames(); reports();
     sco_links(); sco_frames(); sco_queue();
     printf("%s checks=%u failures=%u\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures != 0;

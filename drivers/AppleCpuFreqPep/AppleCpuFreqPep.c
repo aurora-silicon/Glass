@@ -14,13 +14,11 @@
 #include <intrin.h>
 #include <stdint.h>
 
-#include "AppleAdtCore.h"
+#include "AppleAdtWin.h"
 #include "AppleCpuFreqCore.h"
 #include "AppleCpuFreqPepIoctl.h"
 #include "AppleSocSleepGateCore.h"
-#include "../AppleSmcGpio/AppleSmcGpioIoctl.h"
-
-#define IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION_RAW 0x480008u
+#include "../../common/smc/AppleSmcClient.h"
 
 /* Aura HV capability query & deep-retention / SoC deep-sleep HVC contract. */
 #define HV_FB_SHADOW_CTL_MAGIC      0x4155524146424354ULL /* "AURAFBCT" */
@@ -44,11 +42,6 @@
 #define HV_AURASLP_STATS            4ULL
 #define HV_DEEP_WFI_MAGIC           0x4155524144574649ULL /* "AURADWFI" */
 #define HV_DEEP_WFI_ENTER           1ULL
-
-static const GUID kAppleSmcInterfaceGuid = {
-    0x7f3ea6f2u, 0x96a4u, 0x4c0fu,
-    { 0xb6u, 0xa8u, 0x2au, 0x8au, 0x55u, 0xe0u, 0xbeu, 0x26u }
-};
 
 #define APPLE_PEP_DPM_LOW_POWER_EPOCH 0x18u
 typedef struct _APPLE_PEP_LOW_POWER_EPOCH {
@@ -354,43 +347,21 @@ EntryTraceDone(ULONG Phase, NTSTATUS Status)
     return Status;
 }
 
-static uint64_t
-ReadAuraAdtPa(VOID)
-{
-#if defined(_M_ARM64)
-    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
-    return AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-#else
-    return APPLE_ADT_AURA_EL2_PA;
-#endif
-}
-
 static const APPLE_CPUFREQ_SOC_PROFILE *
 DetectSocProfileFromAdt(VOID)
 {
-    PHYSICAL_ADDRESS pa;
-    const uint8_t *adt;
+    APPLE_ADT_WIN_MAP adt;
     uint32_t chipId;
-    uint32_t fullSize;
     bool resolved;
-    uint64_t adtPa = ReadAuraAdtPa();
 
-    pa.QuadPart = (LONGLONG)adtPa;
-    adt = (const uint8_t *)MmMapIoSpaceEx(pa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
-    if (adt == NULL)
-        return NULL;
-
-    chipId = AppleAdtDetectChipId(adt, APPLE_ADT_PROBE_BYTES);
-    MmUnmapIoSpace((PVOID)adt, APPLE_ADT_PROBE_BYTES);
+    chipId = AppleAdtWinDetectChipId();
     if (chipId == 0u)
         return NULL;
 
-    fullSize = AppleAdtMapBytesForChip(chipId);
-    adt = (const uint8_t *)MmMapIoSpaceEx(pa, fullSize, PAGE_READONLY);
-    if (adt != NULL) {
-        resolved = AppleCpuFreqResolveProfileFromAdt(chipId, adt, fullSize,
+    if (AppleAdtWinMapForChip(chipId, &adt)) {
+        resolved = AppleCpuFreqResolveProfileFromAdt(chipId, adt.Bytes, adt.Size,
                                                      &gResolvedProfile);
-        MmUnmapIoSpace((PVOID)adt, fullSize);
+        AppleAdtWinUnmap(&adt);
     } else {
         resolved = AppleCpuFreqResolveProfileFromAdt(chipId, NULL, 0u,
                                                      &gResolvedProfile);
@@ -441,24 +412,16 @@ LpmAdtCallback(const char *const *Path, const uint32_t *PathLen, uint32_t Depth,
 static VOID
 ReadLowPowerParamsFromAdt(ULONG *OutMhz, ULONG *OutTargetMw)
 {
-    PHYSICAL_ADDRESS pa;
-    const uint8_t *adt;
-    uint32_t bytes;
+    APPLE_ADT_WIN_MAP adt;
     LPM_ADT_QUERY q;
 
     RtlZeroMemory(&q, sizeof(q));
     *OutMhz = 0u;
     *OutTargetMw = 0u;
-    bytes = AppleAdtMapBytesForChip(gProfile->ChipId);
-    {
-        uint64_t adtPa = ReadAuraAdtPa();
-        pa.QuadPart = (LONGLONG)adtPa;
-    }
-    adt = (const uint8_t *)MmMapIoSpaceEx(pa, bytes, PAGE_READONLY);
-    if (adt == NULL)
+    if (!AppleAdtWinMapForChip(gProfile->ChipId, &adt))
         return;
-    (VOID)AppleAdtWalkProps(adt, bytes, LpmAdtCallback, &q);
-    MmUnmapIoSpace((PVOID)adt, bytes);
+    (VOID)AppleAdtWalkProps(adt.Bytes, adt.Size, LpmAdtCallback, &q);
+    AppleAdtWinUnmap(&adt);
     if (q.Mhz >= 300u && q.Mhz < 100000u)
         *OutMhz = (ULONG)q.Mhz;
     if (q.TargetMw >= 1000u && q.TargetMw <= 100000u)
@@ -915,8 +878,16 @@ UpdateStandbyEpoch(BOOLEAN UpdateDisplay, BOOLEAN NewDisplayOff,
 
     KeAcquireSpinLock(&gSleepLock, &oldIrql);
     wasClamped = AppleCpuFreqSleepShouldClampMinOpp(&gSleep) ? TRUE : FALSE;
-    dispOff = UpdateDisplay ? NewDisplayOff : gSleep.DisplayOff;
-    lpe = UpdateLpe ? NewLowPowerEpoch : gSleep.LowPowerEpoch;
+    if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0) {
+        /* While entering Sx or before PO_CB_SYSTEM_STATE_LOCK(1) finishes S4
+         * resume, never arm AuraSleep/Standby or start a SocGate epoch with
+         * stale pre-hibernate state; only allow disarming an active epoch. */
+        dispOff = FALSE;
+        lpe = FALSE;
+    } else {
+        dispOff = UpdateDisplay ? NewDisplayOff : gSleep.DisplayOff;
+        lpe = UpdateLpe ? NewLowPowerEpoch : gSleep.LowPowerEpoch;
+    }
     act = AppleCpuFreqSleepUpdateEpoch(&gSleep, dispOff ? true : false,
                                        lpe ? true : false);
     if (act == APPLE_CPUFREQ_SLEEP_ACT_SOC_PREPARE) {
@@ -971,13 +942,15 @@ UpdateStandbyEpoch(BOOLEAN UpdateDisplay, BOOLEAN NewDisplayOff,
     InterlockedExchange(&gStandbyDisplayOff, dispOff ? 1 : 0);
     InterlockedExchange(&gLowPowerEpoch, lpe ? 1 : 0);
 
-    if (clampNow) {
-        ClampAllDomainsMinOpp();
-    } else {
-        if (wasClamped)
-            RestoreAllDomainsOpp();
-        if (wakeThread)
-            (VOID)KeSetEvent(&gThermalWakeEvent, IO_NO_INCREMENT, FALSE);
+    if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) == 0) {
+        if (clampNow) {
+            ClampAllDomainsMinOpp();
+        } else {
+            if (wasClamped)
+                RestoreAllDomainsOpp();
+            if (wakeThread)
+                (VOID)KeSetEvent(&gThermalWakeEvent, IO_NO_INCREMENT, FALSE);
+        }
     }
     return act != APPLE_CPUFREQ_SLEEP_ACT_NONE;
 }
@@ -1037,6 +1010,8 @@ PepDeviceNotify(ULONG Notification, PVOID Data)
     if (Notification == APPLE_PEP_DPM_LOW_POWER_EPOCH) {
         const APPLE_PEP_LOW_POWER_EPOCH *p =
             (const APPLE_PEP_LOW_POWER_EPOCH *)Data;
+        if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0)
+            return TRUE;
         (VOID)UpdateStandbyEpoch(FALSE, FALSE, TRUE, p->LowPowerEpoch ? TRUE : FALSE);
         return TRUE;
     }
@@ -1509,27 +1484,7 @@ SmcDiagCall(
     const APPLE_SMCGPIO_DIAG_IN *InBuf,
     APPLE_SMCGPIO_DIAG_OUT *OutBuf)
 {
-    KEVENT evt;
-    IO_STATUS_BLOCK iosb;
-    PIRP irp;
-    NTSTATUS status;
-
-    RtlZeroMemory(OutBuf, sizeof(*OutBuf));
-    KeInitializeEvent(&evt, NotificationEvent, FALSE);
-    irp = IoBuildDeviceIoControlRequest(
-        IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION_RAW,
-        DevObj, (PVOID)InBuf, sizeof(*InBuf), OutBuf, sizeof(*OutBuf),
-        FALSE, &evt, &iosb);
-    if (irp == NULL)
-        return STATUS_INSUFFICIENT_RESOURCES;
-
-    IoGetNextIrpStackLocation(irp)->FileObject = FileObj;
-    status = IoCallDriver(DevObj, irp);
-    if (status == STATUS_PENDING) {
-        (VOID)KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE, NULL);
-        status = iosb.Status;
-    }
-    return status;
+    return AppleSmcClientCallIrp(DevObj, FileObj, InBuf, OutBuf, 0u);
 }
 
 static BOOLEAN
@@ -1729,14 +1684,13 @@ ThermalMonitorThread(PVOID Context)
 {
     const APPLE_CPUFREQ_THERMAL_CFG *cfg = &gProfile->Thermal;
     APPLE_CPUFREQ_THERMAL_SENSOR_SET sensorSet;
-    HANDLE smcHandle = NULL;
-    PFILE_OBJECT smcFile = NULL;
-    PDEVICE_OBJECT smcDev = NULL;
+    APPLE_SMC_CLIENT smc;
     BOOLEAN haveValidDie = FALSE;
     LARGE_INTEGER delay;
 
     UNREFERENCED_PARAMETER(Context);
     RtlZeroMemory(&sensorSet, sizeof(sensorSet));
+    AppleSmcClientInit(&smc);
     AppleCpuFreqThermalInit(&gThermal, gProfile);
 
     /* Wait 10 s after boot before probing SMC (AppleSmcGpio loads in PnP). */
@@ -1754,63 +1708,34 @@ ThermalMonitorThread(PVOID Context)
                                         KernelMode, FALSE, NULL);
             continue;
         }
-        if (smcHandle == NULL) {
-            PZZWSTR links = NULL;
-            if (NT_SUCCESS(IoGetDeviceInterfaces(
-                    &kAppleSmcInterfaceGuid, NULL, 0u, &links)) &&
-                links != NULL && links[0] != L'\0') {
-                UNICODE_STRING path;
-                OBJECT_ATTRIBUTES oa;
-                IO_STATUS_BLOCK iosb;
-                RtlInitUnicodeString(&path, links);
-                InitializeObjectAttributes(
-                    &oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
-                    NULL, NULL);
-                if (NT_SUCCESS(ZwCreateFile(
-                        &smcHandle, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
-                        &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
-                        FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0u))) {
-                    if (NT_SUCCESS(ObReferenceObjectByHandle(
-                            smcHandle, 0, *IoFileObjectType, KernelMode,
-                            (PVOID *)&smcFile, NULL))) {
-                        APPLE_PEP_SMC_CTX smcCtx;
-                        smcDev = IoGetRelatedDeviceObject(smcFile);
-                        smcCtx.FileObj = smcFile;
-                        smcCtx.DevObj = smcDev;
-                        haveValidDie = FALSE;
-                        if (AppleCpuFreqThermalProbeKeys(gProfile, SmcKeyExistsCb,
-                                                         &smcCtx, &sensorSet)) {
-                            ThermalTraceProbe(&sensorSet);
-                            InterlockedExchange(&gSmcConnected, 1);
-                        } else {
-                            ThermalTraceProbe(&sensorSet);
-                            ObDereferenceObject(smcFile);
-                            ZwClose(smcHandle);
-                            smcFile = NULL;
-                            smcDev = NULL;
-                            smcHandle = NULL;
-                            InterlockedExchange(&gSmcConnected, 0);
-                            ReclampUnmanagedThermalDomains();
-                        }
-                    } else {
-                        ZwClose(smcHandle);
-                        smcHandle = NULL;
-                    }
+        if (!smc.Open) {
+            if (NT_SUCCESS(AppleSmcClientOpen(
+                    &smc, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, TRUE))) {
+                APPLE_PEP_SMC_CTX smcCtx;
+                smcCtx.FileObj = smc.FileObject;
+                smcCtx.DevObj = smc.DeviceObject;
+                haveValidDie = FALSE;
+                if (AppleCpuFreqThermalProbeKeys(gProfile, SmcKeyExistsCb,
+                                                 &smcCtx, &sensorSet)) {
+                    ThermalTraceProbe(&sensorSet);
+                    InterlockedExchange(&gSmcConnected, 1);
+                } else {
+                    ThermalTraceProbe(&sensorSet);
+                    AppleSmcClientClose(&smc);
+                    InterlockedExchange(&gSmcConnected, 0);
+                    ReclampUnmanagedThermalDomains();
                 }
             }
-            if (links != NULL)
-                ExFreePool(links);
         }
 
-        if (smcHandle != NULL && smcFile != NULL && smcDev != NULL) {
+        if (smc.Open && smc.FileObject != NULL && smc.DeviceObject != NULL) {
             APPLE_PEP_SMC_CTX smcCtx;
             APPLE_CPUFREQ_THERMAL_SAMPLE sample;
             BOOLEAN pollOk;
             ULONG i;
 
-            smcCtx.FileObj = smcFile;
-            smcCtx.DevObj = smcDev;
+            smcCtx.FileObj = smc.FileObject;
+            smcCtx.DevObj = smc.DeviceObject;
             pollOk = AppleCpuFreqThermalPollSensors(&sensorSet, SmcKeyReadCb,
                                                     &smcCtx, &sample) ? TRUE : FALSE;
 
@@ -1819,11 +1744,7 @@ ThermalMonitorThread(PVOID Context)
             }
 
             if (sample.ShouldReconnect) {
-                ObDereferenceObject(smcFile);
-                ZwClose(smcHandle);
-                smcFile = NULL;
-                smcDev = NULL;
-                smcHandle = NULL;
+                AppleSmcClientClose(&smc);
                 haveValidDie = FALSE;
                 InterlockedExchange(&gSmcConnected, 0);
                 /* Immediately re-clamp thermal-gated turbo (e.g. T8103 P13..P15 -> P12)
@@ -1877,8 +1798,8 @@ ThermalMonitorThread(PVOID Context)
                 if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) == 0) {
                     ULONG pkgMw = 0u;
                     BOOLEAN lpmOn = (InterlockedCompareExchange(&gLowPowerActive, 0, 0) != 0);
-                    if (SmcReadPowerMw(smcFile, smcDev, "PPSM", &pkgMw) ||
-                        SmcReadPowerMw(smcFile, smcDev, "PSTR", &pkgMw)) {
+                    if (SmcReadPowerMw(smc.FileObject, smc.DeviceObject, "PPSM", &pkgMw) ||
+                        SmcReadPowerMw(smc.FileObject, smc.DeviceObject, "PSTR", &pkgMw)) {
                         InterlockedExchange(&gLowPowerPkgMw, (LONG)pkgMw);
                     }
                     if (lpmOn && gLowPowerTargetMw > 0u && pkgMw > 0u) {
@@ -2289,26 +2210,15 @@ SocGateAdtCallback(const char *const *Path, const uint32_t *PathLen, uint32_t De
 static uint64_t
 SocGateAdtPresent(VOID)
 {
-    PHYSICAL_ADDRESS pa;
-    const uint8_t *adt;
-    uint32_t bytes;
+    APPLE_ADT_WIN_MAP adt;
     uint64_t present = 0;
-#if defined(_M_ARM64)
-    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
-    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-#else
-    uint64_t adtPa = APPLE_ADT_AURA_EL2_PA;
-#endif
 
     if (gProfile == NULL)
         return 0;
-    bytes = AppleAdtMapBytesForChip(gProfile->ChipId);
-    pa.QuadPart = (LONGLONG)adtPa;
-    adt = (const uint8_t *)MmMapIoSpaceEx(pa, bytes, PAGE_READONLY);
-    if (adt == NULL)
+    if (!AppleAdtWinMapForChip(gProfile->ChipId, &adt))
         return 0;
-    (VOID)AppleAdtWalkProps(adt, bytes, SocGateAdtCallback, &present);
-    MmUnmapIoSpace((PVOID)adt, bytes);
+    (VOID)AppleAdtWalkProps(adt.Bytes, adt.Size, SocGateAdtCallback, &present);
+    AppleAdtWinUnmap(&adt);
     return present;
 }
 
@@ -2502,6 +2412,8 @@ ConsoleDisplayCallback(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOI
     UNREFERENCED_PARAMETER(SettingGuid);
     UNREFERENCED_PARAMETER(Context);
     if (Value == NULL || ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0)
         return STATUS_SUCCESS;
     off = (*(const ULONG *)Value == 0u) ? TRUE : FALSE;   /* dimmed (2) counts as on */
     changed = UpdateStandbyEpoch(TRUE, off, FALSE, FALSE);

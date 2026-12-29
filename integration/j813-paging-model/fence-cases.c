@@ -636,7 +636,7 @@ static NTSTATUS fexit_submit(enum fexit Exit, UINT Fence)
 
     fpacket(&s, Fence);
     if (Exit == E_ARGUMENTS)
-        s.NodeOrdinal = 1u;   /* AgxwSubmitArgumentsValidate: not node 0 */
+        s.NodeOrdinal = AGXW_NODE_COUNT;   /* AgxwSubmitArgumentsValidate: out-of-range node */
     return fsend(&s, Exit == E_LIFT_OFF ? FM_REFUSE : FM_ACCEPT);
 }
 static void fexit_case(const char *Name, enum fexit Exit, USHORT Reason)

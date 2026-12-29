@@ -33,8 +33,8 @@ MIN_CHECKS = 130
 # a copy of the core; the replay must fail on every one.
 MUTANTS = [
     ("f1a_reservation_unaligned", "agxw_profile.c",
-     "first = (profile->private_start + leaf_coverage - 1u) & ~(leaf_coverage - 1u);",
-     "first = profile->private_start;"),
+     "first = (range_start + leaf_coverage - 1u) & ~(leaf_coverage - 1u);",
+     "first = range_start;"),
     ("f1b_span_ignores_start_index", "agxw_paging.c",
      "back = (uint64_t)start_index * logical_page_size;", "back = 0u;"),
     ("f1b_span_drops_last_entry", "agxw_paging.c",
@@ -56,7 +56,7 @@ MUTANTS = [
     ("f3_clear_job_slot", "agxw_vm.c",
      "action |= (job_owned || !idle) ? AGXW_VM_G17_DESTROY_REDIRECT",
      "action |= (!idle) ? AGXW_VM_G17_DESTROY_REDIRECT"),
-    ("f3_no_unlocked_redirect", "agxw_agx3_boot.c",
+    ("f3_no_unlocked_redirect", "agxw_boot_common.c",
      "!(b->faulted || b->trace.retained))", "1)"),
     ("f4_detail_unchecked", "agxw_profile.c",
      "blob_size < offsetof(struct agxw_context_private, usc_exec_base) + sizeof(uint64_t))",
@@ -117,13 +117,17 @@ def main():
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     core = ROOT / "drivers/AppleAgxWddm/core"
-    uat = ROOT / "drivers/AppleAgxGpu/cores/agx-uat-core"
-    cores = [core / n for n in ("agxw_agx3_boot.c", "agxw_agx3_graph.c", "agxw_kernel_uat.c",
+    uat = ROOT / "drivers/AppleAgxWddm/core"
+    cores = [core / n for n in ("agxw_boot_common.c", "agxw_rtkit_common.c",
+                                "agxw_g14_v27_2_boot.c", "agxw_g15_boot.c",
+                                "agxw_g16x_boot.c", "agxw_g18_boot.c",
+                                "agxw_agx3_boot.c", "agxw_agx3_graph.c", "agxw_kernel_uat.c",
                                 "agxw_paging.c", "agxw_profile.c", "agxw_contract.c",
                                 "agxw_vm.c", "agxw_memory.c")] + [uat / "agx_uat.c"]
     sources = [HERE / n for n in ("replay.c", "run.py", "decode-ddi-journal.py",
                                   "FAILURE-MODEL.md")] + cores + [
-        core / n for n in ("agxw_agx3_boot.h", "agxw_paging.h", "agxw_profile.h", "agxw_vm.h",
+        core / n for n in ("agxw_boot_common.h", "agxw_rtkit_common.h",
+                           "agxw_agx3_boot.h", "agxw_paging.h", "agxw_profile.h", "agxw_vm.h",
                            "agxw_memory.h")] + [
         ROOT / "drivers/AppleAgxWddm/km" / n for n in ("AppleAgxWddmUnifiedRender.c",
                                                          "AppleAgxWddmUnifiedGpu.c",

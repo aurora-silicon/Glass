@@ -945,8 +945,8 @@ class MediaNpuAdtUnificationTests(unittest.TestCase):
         self.assertIn('L"Apple Neural Engine"', ver_block)
         self.assertIn('L"Apple ANE RTKit"', ver_block)
 
-        # INF version bumped monotonically to 0.2.17.0 with generic naming
-        self.assertRegex(ane_inx, r"(?m)^DriverVer\s*=\s*\d{2}/\d{2}/\d{4},0\.2\.17\.0\s*$")
+        # INF version bumped monotonically to 0.2.17.4 with generic naming
+        self.assertRegex(ane_inx, r"(?m)^DriverVer\s*=\s*\d{2}/\d{2}/\d{4},0\.2\.17\.4\s*$")
         self.assertIn('ACPI\\AURAANE0', ane_inx)
         self.assertNotIn("T8142", ane_inx)
         self.assertNotIn("Apple M5", ane_inx)
@@ -955,15 +955,19 @@ class MediaNpuAdtUnificationTests(unittest.TestCase):
     def test_apple_avd_live_adt_overrides_and_inf_contract(self) -> None:
         avd_c = (REPO / "drivers/AppleAvd/AppleAvd.c").read_text(encoding="utf-8")
         avd_inx = (REPO / "drivers/AppleAvd/AppleAvd.inx").read_text(encoding="utf-8")
+        adt_win_h = (REPO / "common/adt/AppleAdtWin.h").read_text(encoding="utf-8")
 
         self.assertIn('#include "AppleAvdAdt.h"', avd_c)
         self.assertIn("AppleAvdAdtSupportedSoc", avd_c)
         self.assertIn("AppleAvdAdtQueryMmio", avd_c)
         self.assertIn("AppleAvdAdtApplyOverrides", avd_c)
-        self.assertIn("AppleAdtMapBytesForChip", avd_c)
+        self.assertTrue(
+            "AppleAdtMapBytesForChip" in avd_c
+            or ("AppleAdtWinMapForChip" in avd_c and "AppleAdtMapBytesForChip" in adt_win_h)
+        )
 
-        # Preserve KMDF 1.33, LPAC DACLs, NX runtime opt-in, and monotonic DriverVer 0.2.1.0
-        self.assertRegex(avd_inx, r"(?m)^DriverVer\s*=\s*\d{2}/\d{2}/\d{4},0\.2\.1\.0\s*$")
+        # Preserve KMDF 1.33, LPAC DACLs, NX runtime opt-in, and monotonic DriverVer 0.2.1.6
+        self.assertRegex(avd_inx, r"(?m)^DriverVer\s*=\s*\d{2}/\d{2}/\d{4},0\.2\.1\.6\s*$")
         self.assertIn("KmdfLibraryVersion = 1.33", avd_inx)
         self.assertIn("AvdApplyLpacDeviceDacl", avd_c)
         self.assertIn("ExInitializeDriverRuntime(DrvRtPoolNxOptIn)", avd_c)
@@ -984,8 +988,8 @@ class MediaNpuAdtUnificationTests(unittest.TestCase):
         self.assertIn("p->Pmgr0Base", init_hw)
         self.assertIn("p->PmgrSubBase", init_hw)
 
-        # Preserve KMDF 1.33, LPAC DACLs, NX runtime opt-in, and monotonic DriverVer 0.2.1.0
-        self.assertRegex(ave_inx, r"(?m)^DriverVer\s*=\s*\d{2}/\d{2}/\d{4},0\.2\.1\.0\s*$")
+        # Preserve KMDF 1.33, LPAC DACLs, NX runtime opt-in, and monotonic DriverVer 0.2.1.6
+        self.assertRegex(ave_inx, r"(?m)^DriverVer\s*=\s*\d{2}/\d{2}/\d{4},0\.2\.1\.6\s*$")
         self.assertIn("KmdfLibraryVersion = 1.33", ave_inx)
         self.assertIn("AveApplyLpacDeviceDacl", ave_c)
         self.assertIn("ExInitializeDriverRuntime(DrvRtPoolNxOptIn)", ave_c)

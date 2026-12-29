@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: MIT
 """End-to-end verification of `tools/driver profile build` against the real ARM64 WDK/SDK.
 
-Runs dry-run planning for `j516c` and `j813`, then executes a real parallel ARM64
+Runs dry-run planning for `j516c`, then executes a real parallel ARM64
 cross-compilation via `tools/driver profile build` (defaulting to the four newly
 wired drivers on `j813`: centauri-hfp-audio, dp-audio, usb4-net, uasp), inspects
-every produced ARM64 PE image with `llvm-readobj`, and writes a repeatable
-evidence receipt at `<out>/e2e-result.json`.
+every produced ARM64 PE image with `llvm-readobj`, checks Fast IPI writes in
+hardware HAL builds, and writes a repeatable receipt at `<out>/e2e-result.json`.
 """
 
 from __future__ import annotations
@@ -16,12 +16,44 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 
 
 REPO = Path(__file__).resolve().parents[2]
 DRIVER_CLI = REPO / "tools" / "driver"
+HAL_DLL = "HalExtAppleInterruptController.dll"
+
+
+def fast_ipi_writes(path: Path) -> dict[str, int]:
+    # A HAL built for the emulator doorbell can still link and export the
+    # expected entry points but hang Windows on the first hardware rendezvous.
+    # Check the three MSRs in HalExtAppleInterruptController.c, ignoring Rt.
+    registers = {0xD51DF000: "IPI_RR_LOCAL", 0xD51DF020: "IPI_RR_GLOBAL", 0xD51DF120: "IPI_SR"}
+    counts = dict.fromkeys(registers.values(), 0)
+    image = path.read_bytes()
+    pe = struct.unpack_from("<I", image, 60)[0]
+    if image[pe:pe + 4] != b"PE\0\0":
+        raise ValueError(f"invalid PE signature in {path}")
+    sections = struct.unpack_from("<H", image, pe + 6)[0]
+    optional_size = struct.unpack_from("<H", image, pe + 20)[0]
+    table = pe + 24 + optional_size
+    for index in range(sections):
+        section = table + 40 * index
+        flags = struct.unpack_from("<I", image, section + 36)[0]
+        if not flags & 0x20000000:  # IMAGE_SCN_MEM_EXECUTE
+            continue
+        size, _, raw_size, offset = struct.unpack_from("<IIII", image, section + 8)
+        if offset + raw_size > len(image):
+            raise ValueError(f"truncated executable section in {path}")
+        # Exclude file alignment padding and any partial instruction.
+        code = image[offset:offset + (min(size, raw_size) & ~3)]
+        for (word,) in struct.iter_unpack("<I", code):
+            register = registers.get(word & ~0x1F)
+            if register:
+                counts[register] += 1
+    return counts
 
 
 def sha256_file(path: Path) -> str:
@@ -123,8 +155,20 @@ def main() -> int:
                 )
                 if "IMAGE_FILE_MACHINE_ARM64" not in hdr.stdout:
                     raise RuntimeError(f"{artifact} is not an ARM64 PE image")
+                if step["driver"] == "aic-hal" and rel == HAL_DLL:
+                    # Mirror the explicit doorbell override and tracing fallback
+                    # in build-aic2-halext-macos.sh.
+                    doorbell = env.get("NTASI_ENABLE_QEMU_IPI_DOORBELL") or env.get("NTASI_ENABLE_QEMU_MMIO_TRACING")
+                    counts = fast_ipi_writes(artifact)
+                    build_case["qemu_ipi_doorbell"] = doorbell == "1"
+                    build_case["fast_ipi_msr_counts"] = counts
+                    if doorbell != "1" and not all(counts.values()):
+                        raise RuntimeError(f"{artifact} missing Fast IPI writes: {counts}")
                 verified_binaries.append({"driver": step["driver"], "file": rel, "sha256": actual})
 
+    if args.only.lower() == "all" or "aic-hal" in map(str.strip, args.only.split(",")):
+        if "fast_ipi_msr_counts" not in build_case:
+            raise RuntimeError(f"missing {HAL_DLL} in aic-hal build results")
     if not verified_binaries:
         raise RuntimeError("no ARM64 .sys/.dll binaries were produced or verified")
 
@@ -149,6 +193,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (OSError, ValueError, RuntimeError) as err:
+    except (OSError, ValueError, RuntimeError, struct.error) as err:
         print(f"FAIL: {err}", file=sys.stderr)
         raise SystemExit(1)

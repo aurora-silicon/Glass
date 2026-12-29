@@ -41,7 +41,7 @@ def main():
         (wdk / "km/wdm.h").read_text().replace("&##_variable", "&_variable")
     )
     driver = ROOT / "drivers/AppleAgxWddm"
-    uat = ROOT / "drivers/AppleAgxGpu/cores/agx-uat-core"
+    uat = ROOT / "drivers/AppleAgxWddm/core"
     cflags = [
         cc,
         "--target=aarch64-pc-windows-msvc",
@@ -76,11 +76,12 @@ def main():
         driver / "km",
     ]:
         cflags += ["/I" + str(p)]
-    for p in (ROOT / "drivers/AppleAgxGpu/cores").iterdir():
+    for p in (ROOT / "drivers/AppleAgxWddm/legacy-cores").iterdir():
         if p.is_dir():
             cflags += ["/I" + str(p)]
-    for p in ["AppleAgxGpu/src/portable", "AppleDart", "AppleDcp", "AppleDisplay", "AppleRtkit"]:
-        cflags += ["/I" + str(ROOT / "drivers" / p)]
+    cflags += ["/I" + str(ROOT / "common/acpi")]
+    for p in ["drivers/AppleDart", "common/dcp", "common/display", "drivers/AppleRtkit"]:
+        cflags += ["/I" + str(ROOT / p)]
     cflags += [
         "/clang:-Wno-everything"
     ]  # WDK warning policy is verified by the separate /W4 /WX driver build.

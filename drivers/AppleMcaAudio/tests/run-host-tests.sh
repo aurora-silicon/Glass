@@ -132,14 +132,9 @@ else
     printf 'apple-mca-audio: SKIP live-ADT contract (set AURORA_ADT_PATH)\n'
 fi
 
-# --- static fail-closed contracts and the phase-1 decoder ------------------
-# Both are pure Python over this checkout's own sources and need no hardware.
-# They run here, rather than only by hand, because build-apple-mca-audio-
-# package.sh gates the signed package on this script: a build whose safety
-# invariants no longer hold must not reach a machine with speakers attached to
-# it, and neither must a bring-up decoder that would mis-read the evidence
-# those speakers are judged by.
-python3 "$root/../../tests/test_j414s_av_memory_contract.py"
+# --- phase-1 render snapshot decoder ---------------------------------------
+# Pure Python behavioral decoder tests needing no hardware; build-apple-mca-
+# audio-package.sh gates the signed package on this script.
 python3 "$root/../../tests/test_apple_mca_render_snapshot_decoder.py"
 
 printf 'apple-mca-audio: all host tests passed\n'

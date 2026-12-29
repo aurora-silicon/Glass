@@ -116,6 +116,20 @@ AppleAdtStrEq(const char *a, size_t maxA, const char *b)
     return (i == maxA) || (a[i] == '\0');
 }
 
+static __inline int
+AppleAdtHasPrefix(const char *s, uint32_t maxLen, const char *prefix)
+{
+    uint32_t i = 0u;
+    if (!s || !prefix)
+        return 0;
+    while (prefix[i] != '\0') {
+        if (i >= maxLen || s[i] != prefix[i])
+            return 0;
+        ++i;
+    }
+    return 1;
+}
+
 /*
  * Check whether an ADT string-list property (NUL-delimited tokens, optionally
  * without a trailing NUL on the final token) contains an exact token equal to
@@ -131,6 +145,30 @@ AppleAdtCompatListContains(const uint8_t *value, uint32_t size, const char *need
         if (end == size || value[end] == 0u) {
             if (end > start &&
                 AppleAdtStrEq((const char *)value + start, end - start, needle))
+                return 1;
+            if (end == size)
+                break;
+            start = end + 1u;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Check whether an ADT string-list property (NUL-delimited tokens, optionally
+ * without a trailing NUL on the final token) contains any token starting with
+ * prefix.
+ */
+static __inline int
+AppleAdtCompatListHasPrefix(const uint8_t *value, uint32_t size, const char *prefix)
+{
+    uint32_t start = 0u;
+    if (!value || size == 0u || !prefix || prefix[0] == '\0')
+        return 0;
+    for (uint32_t end = 0u; ; ++end) {
+        if (end == size || value[end] == 0u) {
+            if (end > start &&
+                AppleAdtHasPrefix((const char *)value + start, end - start, prefix))
                 return 1;
             if (end == size)
                 break;
@@ -753,6 +791,148 @@ AppleAdtTranslateArmIoAddr(
     return busAddr;
 }
 
+/*
+ * Shared depth-1 (/chosen + /arm-io) metadata accumulator reused across
+ * single-pass ADT walkers.
+ */
+typedef struct _APPLE_ADT_ARMIO_ROOT {
+    uint32_t ChosenChipId;
+    uint32_t CompatChipId;
+    uint32_t BoardId;
+    uint32_t BoardIdValid;
+    uint32_t DieCount;
+    uint32_t RangeCount;
+    APPLE_ADT_ARMIO_RANGE Ranges[APPLE_ADT_MAX_ARMIO_RANGES];
+} APPLE_ADT_ARMIO_ROOT;
+
+static __inline int
+AppleAdtHandleArmIoRootProp(
+    APPLE_ADT_ARMIO_ROOT *root,
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize)
+{
+    if (!root || depth != 1u)
+        return 0;
+    if (AppleAdtStrEq(path[1], pathLen[1], "chosen")) {
+        if (AppleAdtStrEq(propName, 32u, "chip-id") && propSize >= 4u) {
+            uint32_t c = AppleAdtRd32(propVal);
+            if (c >= 0x6000u && c <= 0xFFFFu)
+                root->ChosenChipId = c;
+        } else if (AppleAdtStrEq(propName, 32u, "board-id") && propSize >= 4u) {
+            root->BoardId = AppleAdtRd32(propVal);
+            root->BoardIdValid = 1u;
+        }
+        return 1;
+    }
+    if (AppleAdtStrEq(path[1], pathLen[1], "arm-io")) {
+        if (AppleAdtStrEq(propName, 32u, "compatible")) {
+            root->CompatChipId = AppleAdtChipIdFromCompatible(propVal, propSize);
+        } else if (AppleAdtStrEq(propName, 32u, "ranges") && propSize >= 24u) {
+            root->RangeCount = AppleAdtParseArmIoRanges(
+                propVal, propSize, root->Ranges, APPLE_ADT_MAX_ARMIO_RANGES);
+        } else if (AppleAdtStrEq(propName, 32u, "die-count") && propSize >= 4u) {
+            root->DieCount = AppleAdtRd32(propVal);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static __inline uint32_t
+AppleAdtRootChipId(const APPLE_ADT_ARMIO_ROOT *root)
+{
+    if (!root)
+        return 0u;
+    return (root->ChosenChipId != 0u) ? root->ChosenChipId : root->CompatChipId;
+}
+
+/*
+ * Parse a sequence of (u64 bus, u64 size) reg tuples into parallel arrays.
+ */
+static __inline uint32_t
+AppleAdtParseRegPairs(
+    const uint8_t *val,
+    uint32_t size,
+    uint64_t *outBus,
+    uint64_t *outSize,
+    uint32_t maxPairs)
+{
+    uint32_t n;
+    if (!val || !outBus || !outSize || maxPairs == 0u || size < 16u)
+        return 0u;
+    n = size / 16u;
+    if (n > maxPairs)
+        n = maxPairs;
+    for (uint32_t i = 0u; i < n; ++i) {
+        outBus[i] = AppleAdtRd64(val + (size_t)i * 16u);
+        outSize[i] = AppleAdtRd64(val + (size_t)i * 16u + 8u);
+    }
+    return n;
+}
+
+#define APPLE_ADT_PMGR_MAX_REG_BANKS 16u
+
+typedef struct _APPLE_ADT_PMGR_BANKS {
+    uint32_t IsPmgr1;
+    uint32_t IsPmgr2;
+    uint32_t RegCount;
+    uint64_t RegBus[APPLE_ADT_PMGR_MAX_REG_BANKS];
+    uint64_t RegSize[APPLE_ADT_PMGR_MAX_REG_BANKS];
+} APPLE_ADT_PMGR_BANKS;
+
+static __inline void
+AppleAdtHandlePmgrProp(
+    APPLE_ADT_PMGR_BANKS *pmgr,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize)
+{
+    if (!pmgr || !propName)
+        return;
+    if (AppleAdtStrEq(propName, 32u, "compatible")) {
+        if (AppleAdtCompatListHasPrefix(propVal, propSize, "pmgr2,"))
+            pmgr->IsPmgr2 = 1u;
+        if (AppleAdtCompatListHasPrefix(propVal, propSize, "pmgr1,"))
+            pmgr->IsPmgr1 = 1u;
+    } else if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u &&
+               pmgr->RegCount == 0u) {
+        pmgr->RegCount = AppleAdtParseRegPairs(
+            propVal, propSize, pmgr->RegBus, pmgr->RegSize,
+            APPLE_ADT_PMGR_MAX_REG_BANKS);
+    }
+}
+
+static __inline uint32_t
+AppleAdtTranslatePmgrBanks(
+    const APPLE_ADT_PMGR_BANKS *pmgr,
+    const APPLE_ADT_ARMIO_RANGE *ranges,
+    uint32_t rangeCount,
+    uint64_t *outPa,
+    uint64_t *outSize,
+    uint32_t maxBanks)
+{
+    uint32_t count = 0u;
+    if (!pmgr || !outPa || !outSize || maxBanks == 0u)
+        return 0u;
+    for (uint32_t i = 0u; i < pmgr->RegCount && count < maxBanks; ++i) {
+        uint64_t sz = pmgr->RegSize[i];
+        uint64_t pa;
+        if (sz < 0x1000ULL)
+            continue;
+        pa = AppleAdtTranslateArmIoAddr(ranges, rangeCount, pmgr->RegBus[i], sz);
+        if (pa != 0ULL && (pa & 0x3FFFULL) == 0ULL) {
+            outPa[count] = pa;
+            outSize[count] = sz;
+            count++;
+        }
+    }
+    return count;
+}
+
 typedef struct _APPLE_ADT_BOARD_ID_QUERY {
     uint32_t BoardId;
     uint32_t Valid;
@@ -1000,6 +1180,11 @@ typedef struct _APPLE_ADT_GPU_IDENTITY {
     uint32_t T6050Variant; /* 'S', 'C', 'D', or 0 */
 } APPLE_ADT_GPU_IDENTITY;
 
+typedef struct _APPLE_ADT_GPU_WALK_CTX {
+    APPLE_ADT_GPU_IDENTITY *Out;
+    APPLE_ADT_ARMIO_ROOT Root;
+} APPLE_ADT_GPU_WALK_CTX;
+
 static __inline int
 AppleAdtGpuIdentityCallback(
     const char *const *path,
@@ -1011,26 +1196,13 @@ AppleAdtGpuIdentityCallback(
     uint32_t propRawSize,
     void *userCtx)
 {
-    APPLE_ADT_GPU_IDENTITY *id = (APPLE_ADT_GPU_IDENTITY *)userCtx;
+    APPLE_ADT_GPU_WALK_CTX *w = (APPLE_ADT_GPU_WALK_CTX *)userCtx;
+    APPLE_ADT_GPU_IDENTITY *id = w->Out;
     (void)propRawSize;
 
     if (depth == 1u) {
-        if (AppleAdtStrEq(path[1], pathLen[1], "chosen")) {
-            if (AppleAdtStrEq(propName, 32u, "chip-id") && propSize >= 4u) {
-                uint32_t c = AppleAdtRd32(propVal);
-                if (c >= 0x6000u && c <= 0xFFFFu)
-                    id->ChipId = c;
-            } else if (AppleAdtStrEq(propName, 32u, "board-id") && propSize >= 4u) {
-                id->BoardId = AppleAdtRd32(propVal);
-                id->BoardIdValid = 1u;
-            }
-        } else if (AppleAdtStrEq(path[1], pathLen[1], "arm-io")) {
-            if (AppleAdtStrEq(propName, 32u, "compatible")) {
-                id->CompatChipId = AppleAdtChipIdFromCompatible(propVal, propSize);
-            } else if (AppleAdtStrEq(propName, 32u, "die-count") && propSize >= 4u) {
-                id->DieCount = AppleAdtRd32(propVal);
-            }
-        }
+        (void)AppleAdtHandleArmIoRootProp(&w->Root, path, pathLen, depth,
+                                          propName, propVal, propSize);
         return 1;
     }
 
@@ -1067,18 +1239,24 @@ AppleAdtGpuIdentityCallback(
 static __inline int
 AppleAdtQueryGpuIdentity(const uint8_t *buf, uint32_t size, APPLE_ADT_GPU_IDENTITY *out)
 {
+    APPLE_ADT_GPU_WALK_CTX w;
     uint8_t *p;
     if (!buf || size < 64u || !out)
         return 0;
     p = (uint8_t *)out;
     for (size_t i = 0; i < sizeof(*out); ++i)
         p[i] = 0;
+    p = (uint8_t *)&w;
+    for (size_t i = 0; i < sizeof(w); ++i)
+        p[i] = 0;
+    w.Out = out;
 
-    (void)AppleAdtWalkProps(buf, size, AppleAdtGpuIdentityCallback, out);
-    if (out->ChipId == 0u)
-        out->ChipId = out->CompatChipId;
-    if (out->DieCount == 0u)
-        out->DieCount = 1u;
+    (void)AppleAdtWalkProps(buf, size, AppleAdtGpuIdentityCallback, &w);
+    out->ChipId = AppleAdtRootChipId(&w.Root);
+    out->CompatChipId = w.Root.CompatChipId;
+    out->BoardId = w.Root.BoardId;
+    out->BoardIdValid = w.Root.BoardIdValid;
+    out->DieCount = (w.Root.DieCount != 0u) ? w.Root.DieCount : 1u;
     return out->ChipId != 0u;
 }
 
@@ -1154,6 +1332,11 @@ typedef struct _APPLE_ADT_USB_TOPOLOGY {
     APPLE_ADT_ARMIO_RANGE Ranges[APPLE_ADT_MAX_ARMIO_RANGES];
 } APPLE_ADT_USB_TOPOLOGY;
 
+typedef struct _APPLE_ADT_USB_WALK_CTX {
+    APPLE_ADT_USB_TOPOLOGY *Out;
+    APPLE_ADT_ARMIO_ROOT Root;
+} APPLE_ADT_USB_WALK_CTX;
+
 static __inline int
 AppleAdtUsbTopologyCallback(
     const char *const *path,
@@ -1165,28 +1348,14 @@ AppleAdtUsbTopologyCallback(
     uint32_t propRawSize,
     void *userCtx)
 {
-    APPLE_ADT_USB_TOPOLOGY *t = (APPLE_ADT_USB_TOPOLOGY *)userCtx;
+    APPLE_ADT_USB_WALK_CTX *w = (APPLE_ADT_USB_WALK_CTX *)userCtx;
+    APPLE_ADT_USB_TOPOLOGY *t = w->Out;
     uint32_t idx = 0u;
     (void)propRawSize;
 
     if (depth == 1u) {
-        if (AppleAdtStrEq(path[1], pathLen[1], "chosen")) {
-            if (AppleAdtStrEq(propName, 32u, "chip-id") && propSize >= 4u) {
-                uint32_t c = AppleAdtRd32(propVal);
-                if (c >= 0x6000u && c <= 0xFFFFu)
-                    t->ChipId = c;
-            } else if (AppleAdtStrEq(propName, 32u, "board-id") && propSize >= 4u) {
-                t->BoardId = AppleAdtRd32(propVal);
-                t->BoardIdValid = 1u;
-            }
-        } else if (AppleAdtStrEq(path[1], pathLen[1], "arm-io")) {
-            if (AppleAdtStrEq(propName, 32u, "compatible")) {
-                t->CompatChipId = AppleAdtChipIdFromCompatible(propVal, propSize);
-            } else if (AppleAdtStrEq(propName, 32u, "ranges") && propSize >= 24u) {
-                t->RangeCount = AppleAdtParseArmIoRanges(
-                    propVal, propSize, t->Ranges, APPLE_ADT_MAX_ARMIO_RANGES);
-            }
-        }
+        (void)AppleAdtHandleArmIoRootProp(&w->Root, path, pathLen, depth,
+                                          propName, propVal, propSize);
         return 1;
     }
 
@@ -1268,21 +1437,31 @@ AppleAdtUsbTopologyCallback(
 static __inline int
 AppleAdtQueryUsbTopology(const uint8_t *buf, uint32_t size, APPLE_ADT_USB_TOPOLOGY *out)
 {
+    APPLE_ADT_USB_WALK_CTX w;
     uint8_t *p;
     if (!buf || size < 64u || !out)
         return 0;
     p = (uint8_t *)out;
     for (size_t i = 0; i < sizeof(*out); ++i)
         p[i] = 0;
+    p = (uint8_t *)&w;
+    for (size_t i = 0; i < sizeof(w); ++i)
+        p[i] = 0;
+    w.Out = out;
     for (uint32_t i = 0u; i < APPLE_ADT_USB_MAX_PORTS; ++i)
         out->HpmUsid[i] = 0xFFu;
     out->MagSafeHpmUsid = 0xFFu;
 
-    (void)AppleAdtWalkProps(buf, size, AppleAdtUsbTopologyCallback, out);
+    (void)AppleAdtWalkProps(buf, size, AppleAdtUsbTopologyCallback, &w);
+    out->ChipId = AppleAdtRootChipId(&w.Root);
+    out->CompatChipId = w.Root.CompatChipId;
+    out->BoardId = w.Root.BoardId;
+    out->BoardIdValid = w.Root.BoardIdValid;
+    out->RangeCount = w.Root.RangeCount;
+    for (uint32_t i = 0u; i < w.Root.RangeCount; ++i)
+        out->Ranges[i] = w.Root.Ranges[i];
     if (out->MagSafeHpmUsid != 0xFFu && out->MagSafePortType == 0x11u)
         out->MagSafeValid = 1u;
-    if (out->ChipId == 0u)
-        out->ChipId = out->CompatChipId;
     if (out->SpmiBusMask & 2u)
         out->SpmiBusCount = 2u;
     else if (out->SpmiBusMask & 1u)
@@ -1304,8 +1483,7 @@ AppleAdtQueryUsbTopology(const uint8_t *buf, uint32_t size, APPLE_ADT_USB_TOPOLO
 #define APPLE_ADT_DP2HDMI_MAX_GATES   4u
 
 typedef struct _APPLE_ADT_PMGR_QUERY {
-    uint32_t RangeCount;
-    APPLE_ADT_ARMIO_RANGE Ranges[APPLE_ADT_MAX_ARMIO_RANGES];
+    APPLE_ADT_ARMIO_ROOT Root;
     const uint8_t *PmgrReg;
     uint32_t PmgrRegSize;
     const uint8_t *PmgrPsRegs;
@@ -1328,11 +1506,9 @@ AppleAdtPmgrQueryCallback(
     APPLE_ADT_PMGR_QUERY *q = (APPLE_ADT_PMGR_QUERY *)userCtx;
     (void)propRawSize;
 
-    if (depth == 1u && AppleAdtStrEq(path[1], pathLen[1], "arm-io")) {
-        if (AppleAdtStrEq(propName, 32u, "ranges") && propSize >= 24u) {
-            q->RangeCount = AppleAdtParseArmIoRanges(
-                propVal, propSize, q->Ranges, APPLE_ADT_MAX_ARMIO_RANGES);
-        }
+    if (depth == 1u) {
+        (void)AppleAdtHandleArmIoRootProp(&q->Root, path, pathLen, depth,
+                                          propName, propVal, propSize);
         return 1;
     }
     if (depth == 2u &&
@@ -1396,7 +1572,7 @@ AppleAdtResolvePmgrPsChain(
         if (regIdx < regCount) {
             uint64_t bus = AppleAdtRd64(q.PmgrReg + regIdx * 16u);
             uint64_t rsz = AppleAdtRd64(q.PmgrReg + regIdx * 16u + 8u);
-            uint64_t pa  = AppleAdtTranslateArmIoAddr(q.Ranges, q.RangeCount, bus, rsz);
+            uint64_t pa  = AppleAdtTranslateArmIoAddr(q.Root.Ranges, q.Root.RangeCount, bus, rsz);
             psBases[i] = pa + (uint64_t)off;
         } else {
             psBases[i] = 0ULL;
@@ -1486,8 +1662,7 @@ typedef struct _APPLE_ADT_DP2HDMI_INFO {
 
 typedef struct _APPLE_ADT_DP2HDMI_WALK_CTX {
     APPLE_ADT_DP2HDMI_INFO *Out;
-    uint32_t RangeCount;
-    APPLE_ADT_ARMIO_RANGE Ranges[APPLE_ADT_MAX_ARMIO_RANGES];
+    APPLE_ADT_ARMIO_ROOT Root;
 
     /* Per-atc-phy candidate slots */
     uint32_t AtcPortType[APPLE_ADT_USB_MAX_PORTS];
@@ -1555,10 +1730,10 @@ AppleAdtDp2HdmiCallback(
     uint32_t idx = 0u;
     (void)propRawSize;
 
-    if (depth == 1u && AppleAdtStrEq(path[1], pathLen[1], "arm-io")) {
-        if (w->Pass == 0u && AppleAdtStrEq(propName, 32u, "ranges") && propSize >= 24u) {
-            w->RangeCount = AppleAdtParseArmIoRanges(
-                propVal, propSize, w->Ranges, APPLE_ADT_MAX_ARMIO_RANGES);
+    if (depth == 1u) {
+        if (w->Pass == 0u) {
+            (void)AppleAdtHandleArmIoRootProp(&w->Root, path, pathLen, depth,
+                                              propName, propVal, propSize);
         }
         return 1;
     }
@@ -1676,7 +1851,7 @@ AppleAdtDp2HdmiCallback(
             if (AppleAdtRd32(propVal) == o->HpdGpioPhandle) {
                 w->CurGpioMatched = 1u;
                 if (w->CurGpioSz != 0ULL) {
-                    o->HpdGpioPa   = AppleAdtTranslateArmIoAddr(w->Ranges, w->RangeCount, w->CurGpioBus, w->CurGpioSz);
+                    o->HpdGpioPa   = AppleAdtTranslateArmIoAddr(w->Root.Ranges, w->Root.RangeCount, w->CurGpioBus, w->CurGpioSz);
                     o->HpdGpioSize = w->CurGpioSz;
                     o->HpdValid    = 1u;
                     return 0;
@@ -1686,7 +1861,7 @@ AppleAdtDp2HdmiCallback(
             w->CurGpioBus = AppleAdtRd64(propVal + 0u);
             w->CurGpioSz  = AppleAdtRd64(propVal + 8u);
             if (w->CurGpioMatched && w->CurGpioSz != 0ULL) {
-                o->HpdGpioPa   = AppleAdtTranslateArmIoAddr(w->Ranges, w->RangeCount, w->CurGpioBus, w->CurGpioSz);
+                o->HpdGpioPa   = AppleAdtTranslateArmIoAddr(w->Root.Ranges, w->Root.RangeCount, w->CurGpioBus, w->CurGpioSz);
                 o->HpdGpioSize = w->CurGpioSz;
                 o->HpdValid    = 1u;
                 return 0;
@@ -1733,10 +1908,10 @@ AppleAdtQueryDp2Hdmi(const uint8_t *buf, uint32_t size, APPLE_ADT_DP2HDMI_INFO *
         }
         {
             uint64_t corePa = AppleAdtTranslateArmIoAddr(
-                w.Ranges, w.RangeCount, w.AtcCoreBus[idx], w.AtcCoreSpan[idx]);
+                w.Root.Ranges, w.Root.RangeCount, w.AtcCoreBus[idx], w.AtcCoreSpan[idx]);
             uint64_t axiSz  = 0x8000ULL;
             uint64_t axiPa  = AppleAdtTranslateArmIoAddr(
-                w.Ranges, w.RangeCount, w.AtcAxi2afBus[idx], axiSz);
+                w.Root.Ranges, w.Root.RangeCount, w.AtcAxi2afBus[idx], axiSz);
             if (corePa == 0ULL || axiPa == 0ULL) {
                 if (!out->AtcUnsupportedLayout) {
                     out->AtcUnsupportedLayout    = 1u;
@@ -1754,7 +1929,7 @@ AppleAdtQueryDp2Hdmi(const uint8_t *buf, uint32_t size, APPLE_ADT_DP2HDMI_INFO *
             out->AtcAxi2afPa        = axiPa;
             if (w.AtcDpXbarBus[idx] != 0ULL && w.AtcDpXbarSz[idx] != 0ULL) {
                 out->AtcDpXbarSize = w.AtcDpXbarSz[idx];
-                out->AtcDpXbarPa   = AppleAdtTranslateArmIoAddr(w.Ranges, w.RangeCount, w.AtcDpXbarBus[idx], w.AtcDpXbarSz[idx]);
+                out->AtcDpXbarPa   = AppleAdtTranslateArmIoAddr(w.Root.Ranges, w.Root.RangeCount, w.AtcDpXbarBus[idx], w.AtcDpXbarSz[idx]);
             }
             out->AtcClockGateCount = w.AtcGateCount[idx];
             for (uint32_t g = 0u; g < w.AtcGateCount[idx]; ++g) {
@@ -2031,8 +2206,7 @@ AppleAdtAppendUniquePa(uint64_t *dst, uint32_t *count, uint32_t cap, uint64_t pa
 
 typedef struct _APPLE_ADT_SIO_WALK_CTX {
     APPLE_ADT_SIO_DPAUDIO_INFO *Out;
-    uint32_t RangeCount;
-    APPLE_ADT_ARMIO_RANGE Ranges[APPLE_ADT_MAX_ARMIO_RANGES];
+    APPLE_ADT_ARMIO_ROOT Root;
     uint64_t SioAscBus;
     uint64_t SioDartBus;
 
@@ -2057,16 +2231,8 @@ AppleAdtSioDpAudioCallback(
     (void)propRawSize;
 
     if (depth == 1u) {
-        if (AppleAdtStrEq(path[1], pathLen[1], "chosen") &&
-            AppleAdtStrEq(propName, 32u, "chip-id") && propSize >= 4u) {
-            uint32_t c = AppleAdtRd32(propVal);
-            if (c >= 0x6000u && c <= 0xFFFFu)
-                o->ChipId = c;
-        } else if (AppleAdtStrEq(path[1], pathLen[1], "arm-io") &&
-                   AppleAdtStrEq(propName, 32u, "ranges") && propSize >= 24u) {
-            w->RangeCount = AppleAdtParseArmIoRanges(
-                propVal, propSize, w->Ranges, APPLE_ADT_MAX_ARMIO_RANGES);
-        }
+        (void)AppleAdtHandleArmIoRootProp(&w->Root, path, pathLen, depth,
+                                          propName, propVal, propSize);
         return 1;
     }
     if (depth < 2u || !AppleAdtStrEq(path[1], pathLen[1], "arm-io"))
@@ -2174,11 +2340,12 @@ AppleAdtQuerySioDpAudio(const uint8_t *buf, uint32_t size, APPLE_ADT_SIO_DPAUDIO
     w.Out = out;
 
     (void)AppleAdtWalkProps(buf, size, AppleAdtSioDpAudioCallback, &w);
+    out->ChipId = w.Root.ChosenChipId;
     if (out->SioAscSize == 0ULL || out->SioDartSize == 0ULL || out->DmashimLen == 0u)
         return 0;
 
-    out->SioAscPa  = AppleAdtTranslateArmIoAddr(w.Ranges, w.RangeCount, w.SioAscBus, out->SioAscSize);
-    out->SioDartPa = AppleAdtTranslateArmIoAddr(w.Ranges, w.RangeCount, w.SioDartBus, out->SioDartSize);
+    out->SioAscPa  = AppleAdtTranslateArmIoAddr(w.Root.Ranges, w.Root.RangeCount, w.SioAscBus, out->SioAscSize);
+    out->SioDartPa = AppleAdtTranslateArmIoAddr(w.Root.Ranges, w.Root.RangeCount, w.SioDartBus, out->SioDartSize);
     if (out->SioAscPa == 0ULL || out->SioDartPa == 0ULL)
         return 0;
 
@@ -2253,8 +2420,7 @@ typedef struct _APPLE_ADT_ANE_MMIO_RESOURCES {
 } APPLE_ADT_ANE_MMIO_RESOURCES;
 
 typedef struct _APPLE_ADT_ANE_MMIO_QUERY {
-    APPLE_ADT_ARMIO_RANGE Ranges[APPLE_ADT_MAX_ARMIO_RANGES];
-    uint32_t RangeCount;
+    APPLE_ADT_ARMIO_ROOT Root;
 
     uint64_t EngineBus;
     uint64_t EngineSize;
@@ -2268,10 +2434,7 @@ typedef struct _APPLE_ADT_ANE_MMIO_QUERY {
     uint32_t MboxUsingAlias;
     uint32_t MboxPropError;
 
-    uint64_t PmgrBus;
-    uint64_t PmgrSize;
-    uint32_t HasPmgr;
-    uint32_t PmgrIsPmgr2;
+    APPLE_ADT_PMGR_BANKS Pmgr;
 
     uint64_t PmgrChildBus;
     uint64_t PmgrChildSize;
@@ -2313,10 +2476,9 @@ AppleAdtAneMmioCallback(
     APPLE_ADT_ANE_MMIO_QUERY *q = (APPLE_ADT_ANE_MMIO_QUERY *)userCtx;
     (void)propRawSize;
 
-    if (depth == 1u && AppleAdtStrEq(path[1], pathLen[1], "arm-io") &&
-        AppleAdtStrEq(propName, 32u, "ranges") && propSize >= 24u) {
-        q->RangeCount = AppleAdtParseArmIoRanges(propVal, propSize,
-                                                q->Ranges, APPLE_ADT_MAX_ARMIO_RANGES);
+    if (depth == 1u) {
+        (void)AppleAdtHandleArmIoRootProp(&q->Root, path, pathLen, depth,
+                                          propName, propVal, propSize);
         return 1;
     }
 
@@ -2347,16 +2509,7 @@ AppleAdtAneMmioCallback(
                 q->MboxPropError = 1u;
         }
     } else if (AppleAdtStrEq(path[2], pathLen[2], "pmgr")) {
-        if (AppleAdtStrEq(propName, 32u, "compatible")) {
-            if (AppleAdtCompatListContains(propVal, propSize, "pmgr2,arch") ||
-                AppleAdtCompatListContains(propVal, propSize, "pmgr2,t8152")) {
-                q->PmgrIsPmgr2 = 1u;
-            }
-        } else if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u) {
-            q->PmgrBus = AppleAdtRd64(propVal + 0u);
-            q->PmgrSize = AppleAdtRd64(propVal + 8u);
-            q->HasPmgr = (q->PmgrSize != 0ULL) ? 1u : 0u;
-        }
+        AppleAdtHandlePmgrProp(&q->Pmgr, propName, propVal, propSize);
     } else if (AppleAdtStrEq(path[2], pathLen[2], "pmgr-child")) {
         if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u) {
             q->PmgrChildBus = AppleAdtRd64(propVal + 0u);
@@ -2394,7 +2547,7 @@ AppleAdtQueryAneMmioResources(
         return 0;
 
     if (q.HasEngine) {
-        out->EnginePa = AppleAdtTranslateArmIoAddr(q.Ranges, q.RangeCount,
+        out->EnginePa = AppleAdtTranslateArmIoAddr(q.Root.Ranges, q.Root.RangeCount,
                                                   q.EngineBus, q.EngineSize);
         out->EngineSize = q.EngineSize;
         if (out->EnginePa != 0ULL)
@@ -2402,7 +2555,7 @@ AppleAdtQueryAneMmioResources(
     }
 
     if (q.HasMboxBank && !q.MboxPropError && q.MboxNum < 256u) {
-        uint64_t bankPa = AppleAdtTranslateArmIoAddr(q.Ranges, q.RangeCount,
+        uint64_t bankPa = AppleAdtTranslateArmIoAddr(q.Root.Ranges, q.Root.RangeCount,
                                                     q.MboxBankBus, q.MboxBankSize);
         uint64_t off = (2ULL * (uint64_t)q.MboxNum + (q.MboxUsingPostOffice ? 0ULL : 1ULL)) * 0x80ULL;
         if (!q.MboxUsingAlias)
@@ -2414,15 +2567,15 @@ AppleAdtQueryAneMmioResources(
         }
     }
 
-    if (q.HasPmgr && q.PmgrIsPmgr2) {
-        out->PsdPa = AppleAdtTranslateArmIoAddr(q.Ranges, q.RangeCount,
-                                               q.PmgrBus, q.PmgrSize);
+    if (q.Pmgr.RegCount > 0u && q.Pmgr.RegSize[0] != 0ULL && q.Pmgr.IsPmgr2) {
+        out->PsdPa = AppleAdtTranslateArmIoAddr(q.Root.Ranges, q.Root.RangeCount,
+                                               q.Pmgr.RegBus[0], q.Pmgr.RegSize[0]);
         if (out->PsdPa != 0ULL)
             out->ValidMask |= APPLE_ADT_ANE_RES_PSD;
     }
 
     if (q.HasPmgrChild) {
-        out->Pmgr0Pa = AppleAdtTranslateArmIoAddr(q.Ranges, q.RangeCount,
+        out->Pmgr0Pa = AppleAdtTranslateArmIoAddr(q.Root.Ranges, q.Root.RangeCount,
                                                  q.PmgrChildBus, q.PmgrChildSize);
         if (out->Pmgr0Pa != 0ULL) {
             out->ValidMask |= APPLE_ADT_ANE_RES_PMGR0;
@@ -2430,7 +2583,7 @@ AppleAdtQueryAneMmioResources(
                 out->PmgrSubPa = out->Pmgr0Pa + 0xC000ULL;
                 out->ValidMask |= APPLE_ADT_ANE_RES_PMGR_SUB;
             } else if (q.HasPmgrChildSub) {
-                out->PmgrSubPa = AppleAdtTranslateArmIoAddr(q.Ranges, q.RangeCount,
+                out->PmgrSubPa = AppleAdtTranslateArmIoAddr(q.Root.Ranges, q.Root.RangeCount,
                                                            q.PmgrChildSubBus, q.PmgrChildSubSize);
                 if (out->PmgrSubPa != 0ULL)
                     out->ValidMask |= APPLE_ADT_ANE_RES_PMGR_SUB;
@@ -2462,8 +2615,7 @@ typedef struct _APPLE_ADT_SDXC_DART_INFO {
 
 typedef struct _APPLE_ADT_SDXC_DART_WALK_CTX {
     uint32_t Pass;
-    uint32_t RangeCount;
-    APPLE_ADT_ARMIO_RANGE Ranges[APPLE_ADT_MAX_ARMIO_RANGES];
+    APPLE_ADT_ARMIO_ROOT Root;
 
     /* Pass 0: track current PCIe endpoint under /arm-io/apcie* */
     const char *CurEpPtr;
@@ -2483,20 +2635,6 @@ typedef struct _APPLE_ADT_SDXC_DART_WALK_CTX {
     uint64_t MatchedBus;
     uint64_t MatchedSize;
 } APPLE_ADT_SDXC_DART_WALK_CTX;
-
-static __inline int
-AppleAdtHasPrefix(const char *s, uint32_t maxLen, const char *prefix)
-{
-    uint32_t i = 0u;
-    if (!s || !prefix)
-        return 0;
-    while (prefix[i] != '\0') {
-        if (i >= maxLen || s[i] != prefix[i])
-            return 0;
-        ++i;
-    }
-    return 1;
-}
 
 static __inline void
 AppleAdtSdxcCommitEndpoint(APPLE_ADT_SDXC_DART_WALK_CTX *w)
@@ -2538,10 +2676,10 @@ AppleAdtSdxcDartCallback(
     APPLE_ADT_SDXC_DART_WALK_CTX *w = (APPLE_ADT_SDXC_DART_WALK_CTX *)userCtx;
     (void)propRawSize;
 
-    if (depth == 1u && AppleAdtStrEq(path[1], pathLen[1], "arm-io")) {
-        if (w->Pass == 0u && AppleAdtStrEq(propName, 32u, "ranges") && propSize >= 24u) {
-            w->RangeCount = AppleAdtParseArmIoRanges(
-                propVal, propSize, w->Ranges, APPLE_ADT_MAX_ARMIO_RANGES);
+    if (depth == 1u) {
+        if (w->Pass == 0u) {
+            (void)AppleAdtHandleArmIoRootProp(&w->Root, path, pathLen, depth,
+                                              propName, propVal, propSize);
         }
         return 1;
     }
@@ -2640,7 +2778,7 @@ AppleAdtQuerySdxcDart(
     if (!w.Matched || w.MatchedSize < 0x4000ULL)
         return 0;
 
-    pa = AppleAdtTranslateArmIoAddr(w.Ranges, w.RangeCount, w.MatchedBus, w.MatchedSize);
+    pa = AppleAdtTranslateArmIoAddr(w.Root.Ranges, w.Root.RangeCount, w.MatchedBus, w.MatchedSize);
     if (pa == 0ULL || (pa & 0x3FFFULL) != 0ULL)
         return 0;
 

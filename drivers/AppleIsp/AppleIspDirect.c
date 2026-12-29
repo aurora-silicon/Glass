@@ -199,23 +199,20 @@ NTSTATUS AppleIspDirectLoadAdtAndSnapshot(_Inout_ PNTASI_ISP_DEVICE Device)
 {
     const NTASI_ISP_DIRECT_BACKEND *b = Device->Backend;
     APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
-    ULONG adtBytes = AppleAdtMapBytesForChip(b->ChipId);
-    PHYSICAL_ADDRESS adtPa;
+    APPLE_ADT_WIN_MAP adt;
 
     if (s->Adt.Valid && s->Adt.IspFound && s->PristineData != NULL)
         return STATUS_SUCCESS;
 
-    /* ARM64: map EL2 ADT cacheable (PAGE_READONLY) to avoid alignment faults */
-    adtPa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
-    PUCHAR adtMap = (PUCHAR)MmMapIoSpaceEx(adtPa, adtBytes, PAGE_READONLY);
-    if (adtMap == NULL) {
-        NTASI_ISP_ERR("%s: failed to map Aura EL2 ADT at 0x%I64x", b->Name, APPLE_ADT_AURA_EL2_PA);
+    /* ARM64: map EL2 ADT cacheable (PAGE_READONLY) with PARange-aware PA */
+    if (!AppleAdtWinMapForChip(b->ChipId, &adt)) {
+        NTASI_ISP_ERR("%s: failed to map Aura EL2 ADT", b->Name);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     RtlZeroMemory(&s->Adt, sizeof(s->Adt));
-    int ok = AppleAdtParseBuffer(adtMap, adtBytes, APPLE_ADT_AURA_EL2_PA, &s->Adt);
-    MmUnmapIoSpace(adtMap, adtBytes);
+    int ok = AppleAdtParseBuffer(adt.Bytes, adt.Size, adt.PhysAddr, &s->Adt);
+    AppleAdtWinUnmap(&adt);
 
     if (!ok || !s->Adt.Valid || !s->Adt.IspFound) {
         NTASI_ISP_ERR("%s: live ADT missing /arm-io/isp0 segment-ranges", b->Name);

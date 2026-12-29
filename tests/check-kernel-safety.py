@@ -44,8 +44,8 @@ REPO = Path(__file__).resolve().parents[1]
 # Drivers held to these rules. Additive by design: another workstream adding
 # its own directory here should not have to touch anything else.
 GUARDED_DRIVERS = (
-    "drivers/AppleDisplay",
-    "drivers/AppleDcp",
+    "common/display",
+    "common/dcp",
     "drivers/AppleMesaBio",
     "drivers/AppleSepAttest",
     "drivers/AppleAvd",
@@ -55,7 +55,7 @@ GUARDED_DRIVERS = (
 # Drivers additionally required to make the runtime NX opt-in call. Only
 # drivers with their own DriverEntry belong here.
 REQUIRE_POOL_NX_RUNTIME = {
-    "drivers/AppleDisplay": "AppleDisplay.c",
+    "drivers/AppleAgxWddm": "km/AppleAgxWddm.c",
     "drivers/AppleMesaBio": "AppleMesaBio.c",
     "drivers/AppleSepAttest": "AppleSepAttest.c",
     "drivers/AppleAvd": "AppleAvd.c",
@@ -164,6 +164,18 @@ def scan_text(text: str) -> list[str]:
     return problems
 
 
+def scan_pool_nx_runtime(driver: str, entry: str) -> list[str]:
+    text = strip_comments_and_strings((REPO / driver / entry).read_text())
+    if "ExInitializeDriverRuntime" not in text:
+        return [
+            f"{driver}/{entry}: DriverEntry does not call "
+            "ExInitializeDriverRuntime(DrvRtPoolNxOptIn); POOL_NX_OPTIN is "
+            "inert without it, and it is the only thing covering "
+            "allocations inside WDK header inlines"
+        ]
+    return []
+
+
 def scan_driver(driver: str) -> list[str]:
     failures = []
     for path in source_files(driver):
@@ -172,14 +184,20 @@ def scan_driver(driver: str) -> list[str]:
             failures.append(f"{path.relative_to(REPO)}: {problem}")
     entry = REQUIRE_POOL_NX_RUNTIME.get(driver)
     if entry is not None:
-        text = strip_comments_and_strings((REPO / driver / entry).read_text())
-        if "ExInitializeDriverRuntime" not in text:
-            failures.append(
-                f"{driver}/{entry}: DriverEntry does not call "
-                "ExInitializeDriverRuntime(DrvRtPoolNxOptIn); POOL_NX_OPTIN is "
-                "inert without it, and it is the only thing covering "
-                "allocations inside WDK header inlines"
-            )
+        failures.extend(scan_pool_nx_runtime(driver, entry))
+    return failures
+
+
+def scan_all() -> list[str]:
+    failures = []
+    checked_nx: set[str] = set()
+    for driver in GUARDED_DRIVERS:
+        failures.extend(scan_driver(driver))
+        if driver in REQUIRE_POOL_NX_RUNTIME:
+            checked_nx.add(driver)
+    for driver, entry in REQUIRE_POOL_NX_RUNTIME.items():
+        if driver not in checked_nx:
+            failures.extend(scan_pool_nx_runtime(driver, entry))
     return failures
 
 
@@ -230,16 +248,12 @@ class KernelSafety(unittest.TestCase):
         self.assertIn("keep", strip_comments_and_strings("keep /* drop */ keep"))
 
     def test_guarded_drivers_are_clean(self) -> None:
-        failures = []
-        for driver in GUARDED_DRIVERS:
-            failures.extend(scan_driver(driver))
+        failures = scan_all()
         self.assertEqual(failures, [], "\n".join(failures))
 
 
 def main() -> int:
-    failures = []
-    for driver in GUARDED_DRIVERS:
-        failures.extend(scan_driver(driver))
+    failures = scan_all()
     for failure in failures:
         print(f"kernel-safety: {failure}", file=sys.stderr)
     if failures:
