@@ -167,6 +167,8 @@ static SRWLOCK g_ModeCacheLock = SRWLOCK_INIT;
 static IDD_MODE_CACHE g_ModeCache[IDD_PORT_COUNT];
 static SRWLOCK g_AdapterStateLock = SRWLOCK_INIT;
 static volatile WDFDEVICE g_IddWdfDevice = NULL;
+static BOOL   g_WarpLuidCached = FALSE;
+static LUID   g_WarpLuid = { 0, 0 };
 
 static HANDLE OpenPort(UINT32 Port)
 {
@@ -175,6 +177,106 @@ static HANDLE OpenPort(UINT32 Port)
     Name[sizeof(Name) - 2u] = (char)('0' + Port);
     return CreateFileA(Name, GENERIC_READ | GENERIC_WRITE,
                        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+}
+
+static HANDLE OpenDispExtOverlapped(VOID)
+{
+    return CreateFileA(
+        APPLE_DISPEXT_WIN32_DEVICE_NAME,
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+}
+
+/*
+ * Wait for a state-change notification from AppleDisplayExt.sys via
+ * IOCTL_APPLE_DISPEXT_WAIT_EVENT, or until StopEvent is signaled or
+ * FallbackMs elapses. Returns FALSE iff StopEvent was signaled.
+ * Falls back cleanly to WaitForSingleObject when talking to an older
+ * AppleDisplayExt.sys that does not implement WAIT_EVENT.
+ */
+static BOOL WaitDispExtEvent(
+    _Inout_ HANDLE *phEvt,
+    _In_opt_ HANDLE IoEvent,
+    _In_ HANDLE StopEvent,
+    _Inout_ UINT32 *pLastSeq,
+    _In_ DWORD FallbackMs,
+    _Inout_ BOOL *pSupported)
+{
+    APPLE_DISPEXT_WAIT_EVENT_REQ Req;
+    APPLE_DISPEXT_WAIT_EVENT_RESP Resp;
+    OVERLAPPED Ov;
+    DWORD Bytes = 0u;
+    HANDLE Handles[2];
+    DWORD W;
+
+    if (WaitForSingleObject(StopEvent, 0u) == WAIT_OBJECT_0) {
+        return FALSE;
+    }
+    if (!*pSupported || IoEvent == NULL) {
+        return WaitForSingleObject(StopEvent, FallbackMs) == WAIT_TIMEOUT;
+    }
+    if (*phEvt == INVALID_HANDLE_VALUE) {
+        *phEvt = OpenDispExtOverlapped();
+        if (*phEvt == INVALID_HANDLE_VALUE) {
+            return WaitForSingleObject(StopEvent, FallbackMs) == WAIT_TIMEOUT;
+        }
+    }
+
+    memset(&Req, 0, sizeof(Req));
+    memset(&Resp, 0, sizeof(Resp));
+    memset(&Ov, 0, sizeof(Ov));
+    Req.LastSeq = *pLastSeq;
+    ResetEvent(IoEvent);
+    Ov.hEvent = IoEvent;
+
+    if (DeviceIoControl(*phEvt, IOCTL_APPLE_DISPEXT_WAIT_EVENT,
+                        &Req, sizeof(Req), &Resp, sizeof(Resp), &Bytes, &Ov)) {
+        if (Bytes >= sizeof(Resp)) {
+            *pLastSeq = Resp.EventSeq;
+        }
+        return WaitForSingleObject(StopEvent, 0u) != WAIT_OBJECT_0;
+    }
+
+    {
+        DWORD Err = GetLastError();
+        if (Err != ERROR_IO_PENDING) {
+            if (Err == ERROR_INVALID_FUNCTION || Err == ERROR_NOT_SUPPORTED) {
+                *pSupported = FALSE;
+            }
+            CloseHandle(*phEvt);
+            *phEvt = INVALID_HANDLE_VALUE;
+            return WaitForSingleObject(StopEvent, FallbackMs) == WAIT_TIMEOUT;
+        }
+    }
+
+    Handles[0] = StopEvent;
+    Handles[1] = IoEvent;
+    W = WaitForMultipleObjects(2u, Handles, FALSE, FallbackMs);
+    if (W == WAIT_OBJECT_0 + 1u) {
+        if (GetOverlappedResult(*phEvt, &Ov, &Bytes, FALSE)) {
+            if (Bytes >= sizeof(Resp)) {
+                *pLastSeq = Resp.EventSeq;
+            }
+        } else {
+            DWORD Err = GetLastError();
+            if (Err == ERROR_INVALID_FUNCTION || Err == ERROR_NOT_SUPPORTED) {
+                *pSupported = FALSE;
+            }
+            CloseHandle(*phEvt);
+            *phEvt = INVALID_HANDLE_VALUE;
+        }
+        return WaitForSingleObject(StopEvent, 0u) != WAIT_OBJECT_0;
+    }
+
+    (VOID)CancelIoEx(*phEvt, &Ov);
+    if (GetOverlappedResult(*phEvt, &Ov, &Bytes, TRUE) && Bytes >= sizeof(Resp)) {
+        *pLastSeq = Resp.EventSeq;
+    }
+    if (W == WAIT_OBJECT_0) {
+        return FALSE;
+    }
+    return WaitForSingleObject(StopEvent, 0u) != WAIT_OBJECT_0;
 }
 
 typedef LONG (WINAPI *PFN_GetDisplayConfigBufferSizes)(UINT32, UINT32 *, UINT32 *);
@@ -797,6 +899,14 @@ static BOOL FindWarpAdapterLuid(_Out_ LUID *OutLuid)
     UINT i;
     BOOL Found = FALSE;
 
+    AcquireSRWLockShared(&g_ModeCacheLock);
+    if (g_WarpLuidCached) {
+        *OutLuid = g_WarpLuid;
+        ReleaseSRWLockShared(&g_ModeCacheLock);
+        return TRUE;
+    }
+    ReleaseSRWLockShared(&g_ModeCacheLock);
+
     OutLuid->LowPart = 0;
     OutLuid->HighPart = 0;
 
@@ -821,6 +931,12 @@ static BOOL FindWarpAdapterLuid(_Out_ LUID *OutLuid)
     }
 
     IDXGIFactory2_Release(Factory);
+    if (Found) {
+        AcquireSRWLockExclusive(&g_ModeCacheLock);
+        g_WarpLuid = *OutLuid;
+        g_WarpLuidCached = TRUE;
+        ReleaseSRWLockExclusive(&g_ModeCacheLock);
+    }
     return Found;
 }
 
@@ -1206,19 +1322,44 @@ static DWORD WINAPI HotplugThreadProc(LPVOID Param)
 {
     PIDD_PORT_CTX PCtx = (PIDD_PORT_CTX)Param;
     HANDLE hDev = INVALID_HANDLE_VALUE;
-    DWORD Wait = 0;
-    while (WaitForSingleObject(PCtx->HotplugStopEvent, Wait) == WAIT_TIMEOUT) {
-        BOOL Online = IsExternalDisplayStreamingHandle(PCtx->Port, &hDev);
-        Wait = 50;
-        if (Online && PCtx->Monitor == NULL) {
-            if (!NT_SUCCESS(CreateAndArriveMonitor(PCtx))) {
-                Wait = 1000;
+    HANDLE hEvt = INVALID_HANDLE_VALUE;
+    HANDLE IoEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    UINT32 LastSeq = 0u;
+    BOOL EvtSupported = TRUE;
+    DWORD FallbackMs = 0u;
+
+    for (;;) {
+        if (FallbackMs != 0u) {
+            if (!WaitDispExtEvent(&hEvt, IoEvent, PCtx->HotplugStopEvent,
+                                  &LastSeq, FallbackMs, &EvtSupported)) {
+                break;
             }
-        } else if (!Online && PCtx->Monitor != NULL) {
-            IDDCX_MONITOR OldMon = PCtx->Monitor;
-            PCtx->Monitor = NULL;
-            (VOID)IddCxMonitorDeparture(OldMon);
+        } else if (WaitForSingleObject(PCtx->HotplugStopEvent, 0u) == WAIT_OBJECT_0) {
+            break;
         }
+
+        {
+            BOOL Online = IsExternalDisplayStreamingHandle(PCtx->Port, &hDev);
+            FallbackMs = EvtSupported ? 1000u : 50u;
+            if (Online && PCtx->Monitor == NULL) {
+                if (!NT_SUCCESS(CreateAndArriveMonitor(PCtx))) {
+                    if (WaitForSingleObject(PCtx->HotplugStopEvent, 1000u) != WAIT_TIMEOUT) {
+                        break;
+                    }
+                    FallbackMs = 0u;
+                }
+            } else if (!Online && PCtx->Monitor != NULL) {
+                IDDCX_MONITOR OldMon = PCtx->Monitor;
+                PCtx->Monitor = NULL;
+                (VOID)IddCxMonitorDeparture(OldMon);
+            }
+        }
+    }
+    if (hEvt != INVALID_HANDLE_VALUE) {
+        CloseHandle(hEvt);
+    }
+    if (IoEvent != NULL) {
+        CloseHandle(IoEvent);
     }
     if (hDev != INVALID_HANDLE_VALUE) {
         CloseHandle(hDev);
@@ -1715,7 +1856,10 @@ static NTSTATUS IddEvtMonitorUnassignSwapChain(_In_ IDDCX_MONITOR MonitorObject)
     PIDD_MONITOR_CTX MCtx = IddGetMonitorCtx(MonitorObject);
     StopSwapChainLocked(MCtx);
     InterlockedExchange(&g_ConsecAccessLost, 0);
-    SendBlankFrame(MCtx->PortCtx->Port);
+    /* Only blank a still-attached monitor; departing monitors are already tearing down. */
+    if (MCtx->PortCtx != NULL && MCtx->PortCtx->Monitor != NULL) {
+        SendBlankFrame(MCtx->PortCtx->Port);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1843,18 +1987,32 @@ static DWORD WINAPI PresenceMonitorThreadProc(LPVOID Param)
 {
     PIDD_ADAPTER_CTX DevCtx = (PIDD_ADAPTER_CTX)Param;
     HANDLE hDev[IDD_PORT_COUNT];
-    DWORD Wait = 0u;
+    HANDLE hEvt = INVALID_HANDLE_VALUE;
+    HANDLE IoEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    UINT32 LastSeq = 0u;
+    BOOL EvtSupported = TRUE;
+    DWORD FallbackMs = 0u;
     UINT32 i;
 
     for (i = 0u; i < IDD_PORT_COUNT; i++) {
         hDev[i] = INVALID_HANDLE_VALUE;
     }
 
-    while (WaitForSingleObject(DevCtx->PresenceStopEvent, Wait) == WAIT_TIMEOUT) {
+    for (;;) {
         BOOL AnyOnline = FALSE;
         BOOL NeedStart = FALSE;
         BOOL InitDone = FALSE;
-        Wait = 250u;
+
+        if (FallbackMs != 0u) {
+            if (!WaitDispExtEvent(&hEvt, IoEvent, DevCtx->PresenceStopEvent,
+                                  &LastSeq, FallbackMs, &EvtSupported)) {
+                break;
+            }
+        } else if (WaitForSingleObject(DevCtx->PresenceStopEvent, 0u) == WAIT_OBJECT_0) {
+            break;
+        }
+
+        FallbackMs = EvtSupported ? 2000u : 250u;
 
         AcquireSRWLockExclusive(&g_AdapterStateLock);
         InitDone = (DevCtx->AdapterInitSucceeded != 0);
@@ -1888,10 +2046,19 @@ static DWORD WINAPI PresenceMonitorThreadProc(LPVOID Param)
                 DevCtx->AdapterInitInFlight = 0;
             }
             ReleaseSRWLockExclusive(&g_AdapterStateLock);
-            Wait = 1000u;
+            if (WaitForSingleObject(DevCtx->PresenceStopEvent, 1000u) != WAIT_TIMEOUT) {
+                break;
+            }
+            FallbackMs = 0u;
         }
     }
 
+    if (hEvt != INVALID_HANDLE_VALUE) {
+        CloseHandle(hEvt);
+    }
+    if (IoEvent != NULL) {
+        CloseHandle(IoEvent);
+    }
     for (i = 0u; i < IDD_PORT_COUNT; i++) {
         if (hDev[i] != INVALID_HANDLE_VALUE) {
             CloseHandle(hDev[i]);
