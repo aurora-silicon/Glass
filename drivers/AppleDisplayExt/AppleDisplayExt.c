@@ -108,7 +108,7 @@
 #define DISPEXT_ENGINE_COUNT        DISPEXT_ADT_MAX_SLOTS
 #define DISPEXT_PORT_COUNT          APPLE_DISPEXT_MAX_PORTS
 #define DISPEXT_AV_PROBE_TRIES      6u
-#define DISPEXT_HPD_LOW_MS          500ULL   /* longer than an HPD attention pulse */
+#define DISPEXT_HPD_LOW_MS          150ULL   /* > 100 ms max DP HPD attention pulse */
 #define DISPEXT_NO_HPD_TRY_MS       3000ULL
 #define DISPEXT_NO_HPD_TRIES        3u
 
@@ -251,6 +251,10 @@ typedef struct _DISPEXT_CONTEXT {
     uint32_t ColorModeCount;
     uint32_t ActiveTimingIdx;
     uint32_t ActiveColorIdx;
+    uint32_t LastCommittedPort;
+    uint32_t LastCommittedWidth;
+    uint32_t LastCommittedHeight;
+    uint32_t LastCommittedFps;
     uint32_t LayerFmt;
     uint32_t LayerColorspace;
     uint32_t LayerEotf;
@@ -404,6 +408,19 @@ typedef struct _DISPEXT_DEVICE {
     PCALLBACK_OBJECT AvCallbackObj;
     PVOID            AvCallbackReg;
 
+    /* AppleTypeC DP hotplug push callback (wakes matching engine immediately) */
+    PCALLBACK_OBJECT TypecCallbackObj;
+    PVOID            TypecCallbackReg;
+
+    /* Inverted-call notification queue for AppleDisplayExtIdd */
+    WDFQUEUE         EventQueue;
+    KSPIN_LOCK       EventLock;
+    uint32_t         EventSeq;
+    volatile LONG    Unloading;
+
+    /* Refcounted 0.5 ms timer resolution active only during transitions */
+    volatile LONG    HiResRefCount;
+
     volatile LONG    PreferredPort;  /* SELECT_PORT, -1 = automatic */
     volatile LONG    ActiveSlot;     /* engine used by handles without a port */
 
@@ -438,6 +455,93 @@ static VOID DispExtSleepMs(_In_ ULONG Milliseconds)
     LARGE_INTEGER Interval;
     Interval.QuadPart = -((LONGLONG)Milliseconds * 10000LL);
     KeDelayExecutionThread(KernelMode, FALSE, &Interval);
+}
+
+static VOID DispExtTimerResAcquire(_Inout_ PDISPEXT_DEVICE Dev)
+{
+    if (Dev != NULL && InterlockedIncrement(&Dev->HiResRefCount) == 1) {
+        (VOID)ExSetTimerResolution(5000u, TRUE);
+    }
+}
+
+static VOID DispExtTimerResRelease(_Inout_ PDISPEXT_DEVICE Dev)
+{
+    LONG Cur;
+
+    if (Dev == NULL) {
+        return;
+    }
+    for (;;) {
+        Cur = InterlockedCompareExchange(&Dev->HiResRefCount, 0, 0);
+        if (Cur <= 0) {
+            return;
+        }
+        if (InterlockedCompareExchange(&Dev->HiResRefCount, Cur - 1, Cur) == Cur) {
+            if (Cur == 1) {
+                (VOID)ExSetTimerResolution(0u, FALSE);
+            }
+            return;
+        }
+    }
+}
+
+static uint32_t DispExtComputeOnlineMask(_In_ const DISPEXT_DEVICE *Dev)
+{
+    uint32_t Mask = 0u;
+    uint32_t i;
+    for (i = 0u; i < DISPEXT_ENGINE_COUNT; i++) {
+        const DISPEXT_CONTEXT *E = &Dev->Engine[i];
+        if (E->PortMask != 0u &&
+            E->PortIndex < DISPEXT_PORT_COUNT &&
+            ReadAcquire((volatile LONG *)&E->Stopping) == 0 &&
+            ReadULongAcquire((volatile ULONG *)&E->Status.State) == APPLE_DISPEXT_STATE_STREAMING &&
+            ReadULongAcquire((volatile ULONG *)&E->Status.Hpd) != 0u) {
+            Mask |= (1u << E->PortIndex);
+        }
+    }
+    return Mask;
+}
+
+static VOID DispExtNotifyEvent(_Inout_ PDISPEXT_DEVICE Dev)
+{
+    KIRQL OldIrql;
+    uint32_t Seq;
+    uint32_t Mask;
+
+    if (Dev == NULL || Dev->EventQueue == NULL) {
+        return;
+    }
+
+    KeAcquireSpinLock(&Dev->EventLock, &OldIrql);
+    Seq = ++Dev->EventSeq;
+    Mask = DispExtComputeOnlineMask(Dev);
+    KeReleaseSpinLock(&Dev->EventLock, OldIrql);
+
+    for (;;) {
+        WDFREQUEST Req = NULL;
+        NTSTATUS St;
+
+        KeAcquireSpinLock(&Dev->EventLock, &OldIrql);
+        St = WdfIoQueueRetrieveNextRequest(Dev->EventQueue, &Req);
+        Mask = DispExtComputeOnlineMask(Dev);
+        Seq = Dev->EventSeq;
+        KeReleaseSpinLock(&Dev->EventLock, OldIrql);
+
+        if (!NT_SUCCESS(St) || Req == NULL) {
+            break;
+        }
+        {
+            APPLE_DISPEXT_WAIT_EVENT_RESP *Out = NULL;
+            size_t Bytes = 0;
+            NTSTATUS BufSt = WdfRequestRetrieveOutputBuffer(Req, sizeof(*Out), (PVOID *)&Out, NULL);
+            if (NT_SUCCESS(BufSt) && Out != NULL) {
+                Out->EventSeq = Seq;
+                Out->OnlineMask = Mask;
+                Bytes = sizeof(*Out);
+            }
+            WdfRequestCompleteWithInformation(Req, BufSt, Bytes);
+        }
+    }
 }
 
 static ULONGLONG DispExtNowMs(VOID)
@@ -1081,7 +1185,7 @@ static void DispExtAscMboxWritePair(void *Opaque, uint32_t Offset, uint64_t Lo, 
 static void DispExtAscService(void *Opaque)
 {
     UNREFERENCED_PARAMETER(Opaque);
-    KeStallExecutionProcessor(10u);
+    KeStallExecutionProcessor(1u);
 }
 
 static int DispExtRtkitAllocPages(
@@ -2252,15 +2356,20 @@ static NTSTATUS DispExtAvSendMessage(_Inout_ PDISPEXT_CONTEXT Ctx, _In_ size_t S
     return St;
 }
 
-static int DispExtPumpOnce(void *Opaque)
+static int DispExtPumpOnceEx(_Inout_ PDISPEXT_CONTEXT Ctx, _Out_opt_ BOOLEAN *OutGotMsg)
 {
-    PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)Opaque;
     struct ntasi_asc_message Msg;
     int rc;
 
+    if (OutGotMsg != NULL) {
+        *OutGotMsg = FALSE;
+    }
     RtlZeroMemory(&Msg, sizeof(Msg));
     rc = asi_dcp_rtkit_transport_service(&Ctx->Rtkit, &Msg);
     if (rc == NTASI_RTKIT_RUNTIME_APP_MESSAGE) {
+        if (OutGotMsg != NULL) {
+            *OutGotMsg = TRUE;
+        }
         if (Msg.endpoint == DISPEXT_EP_SYSTEM) {
             (void)asi_dcp_afk_transport_handle(&Ctx->AfkSystem, Msg.payload);
             DispExtDrainSystemRx(Ctx);
@@ -2299,7 +2408,63 @@ static int DispExtPumpOnce(void *Opaque)
         /* Silently drop 0x2d / other app messages */
         return 0;
     }
+    if (rc == NTASI_RTKIT_RUNTIME_OK && OutGotMsg != NULL) {
+        *OutGotMsg = TRUE;
+    }
     return (rc >= 0) ? 0 : rc;
+}
+
+static int DispExtPumpOnce(void *Opaque)
+{
+    return DispExtPumpOnceEx((PDISPEXT_CONTEXT)Opaque, NULL);
+}
+
+static BOOLEAN DispExtPumpDrainAll(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    BOOLEAN Any = FALSE;
+    ULONG Iter;
+
+    for (Iter = 0u; Iter < 64u; Iter++) {
+        BOOLEAN Got = FALSE;
+        (VOID)DispExtPumpOnceEx(Ctx, &Got);
+        if (!Got) {
+            break;
+        }
+        Any = TRUE;
+    }
+    DispExtDrainAllRx(Ctx);
+    return Any;
+}
+
+/*
+ * Drain mailbox bursts immediately and wait until either QuietMs elapses with
+ * no further firmware traffic or MaxMs wall-clock time elapses. Bounding by
+ * wall-clock time prevents 15.625 ms idle tick inflation while letting active
+ * message bursts complete at full bus speed.
+ */
+static VOID DispExtPumpWaitQuiet(
+    _Inout_ PDISPEXT_CONTEXT Ctx,
+    _In_ ULONGLONG MaxMs,
+    _In_ ULONGLONG QuietMs)
+{
+    ULONGLONG StartMs = DispExtNowMs();
+    ULONGLONG LastActivityMs = StartMs;
+
+    for (;;) {
+        ULONGLONG NowMs;
+        if (InterlockedCompareExchange(&Ctx->Stopping, 0, 0) != 0) {
+            break;
+        }
+        if (DispExtPumpDrainAll(Ctx)) {
+            LastActivityMs = DispExtNowMs();
+            continue;
+        }
+        NowMs = DispExtNowMs();
+        if (NowMs - StartMs >= MaxMs || NowMs - LastActivityMs >= QuietMs) {
+            break;
+        }
+        DispExtSleepMs(1u);
+    }
 }
 
 static int DispExtIbootCmd(
@@ -4247,17 +4412,23 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
         }
 
         /* Wait for core AFK endpoints (and AV Audio if started) to reach STARTED */
-        for (Polls = 0; Polls < 3000u; Polls++) {
-            DispExtPumpOnce(Ctx);
-            DispExtDrainAllRx(Ctx);
-            if (Ctx->AfkSystem.afk.state == NTASI_AFK_STATE_STARTED &&
-                Ctx->AfkIboot.afk.state == NTASI_AFK_STATE_STARTED &&
-                Ctx->AfkDptxCtrl.afk.state == NTASI_AFK_STATE_STARTED &&
-                Ctx->AfkDptx.afk.state == NTASI_AFK_STATE_STARTED &&
-                (!Ctx->AvAudioEpStarted || Ctx->AfkAvAudio.afk.state == NTASI_AFK_STATE_STARTED || Polls >= 500u)) {
-                break;
+        {
+            ULONGLONG AfkStartMs = DispExtNowMs();
+            while (DispExtNowMs() - AfkStartMs < 3000ULL) {
+                BOOLEAN Got = DispExtPumpDrainAll(Ctx);
+                if (Ctx->AfkSystem.afk.state == NTASI_AFK_STATE_STARTED &&
+                    Ctx->AfkIboot.afk.state == NTASI_AFK_STATE_STARTED &&
+                    Ctx->AfkDptxCtrl.afk.state == NTASI_AFK_STATE_STARTED &&
+                    Ctx->AfkDptx.afk.state == NTASI_AFK_STATE_STARTED &&
+                    (!Ctx->AvAudioEpStarted ||
+                     Ctx->AfkAvAudio.afk.state == NTASI_AFK_STATE_STARTED ||
+                     DispExtNowMs() - AfkStartMs >= 300ULL)) {
+                    break;
+                }
+                if (!Got) {
+                    DispExtSleepMs(1u);
+                }
             }
-            DispExtSleepMs(1u);
         }
         if (Ctx->AfkSystem.afk.state != NTASI_AFK_STATE_STARTED ||
             Ctx->AfkIboot.afk.state != NTASI_AFK_STATE_STARTED ||
@@ -4271,21 +4442,31 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
             Ctx->Status.LastError = -152;
             return STATUS_IO_TIMEOUT;
         }
-        /* The auxiliary endpoints get up to 500 ms more; none of them is required. */
-        for (Polls = 0; Polls < 500u; Polls++) {
-            uint32_t a;
-
-            DispExtPumpOnce(Ctx);
-            DispExtDrainAllRx(Ctx);
-            for (a = 0u; a < Ctx->AuxAfkCount; a++) {
-                if (Ctx->AuxAfk[a].Afk.afk.state != NTASI_AFK_STATE_STARTED) {
+        /* The auxiliary endpoints get a brief bounded window; none of them is required. */
+        if (Ctx->AuxAfkCount > 0u) {
+            ULONGLONG AuxStartMs = DispExtNowMs();
+            ULONGLONG AuxLastActivityMs = AuxStartMs;
+            while (DispExtNowMs() - AuxStartMs < 60ULL) {
+                uint32_t a;
+                BOOLEAN Got = DispExtPumpDrainAll(Ctx);
+                if (Got) {
+                    AuxLastActivityMs = DispExtNowMs();
+                }
+                for (a = 0u; a < Ctx->AuxAfkCount; a++) {
+                    if (Ctx->AuxAfk[a].Afk.afk.state != NTASI_AFK_STATE_STARTED) {
+                        break;
+                    }
+                }
+                if (a == Ctx->AuxAfkCount) {
                     break;
                 }
+                if (!Got) {
+                    if (DispExtNowMs() - AuxLastActivityMs >= 15ULL) {
+                        break;
+                    }
+                    DispExtSleepMs(1u);
+                }
             }
-            if (a == Ctx->AuxAfkCount) {
-                break;
-            }
-            DispExtSleepMs(1u);
         }
 
         /* Allocate OOL TX/RX buffers for EP 0x2a (DPTX) and EP 0x23 (iBoot AFKV2) */
@@ -4334,11 +4515,13 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
 
         /* Step 5: Discover dcpdptx-port-epic:0 (0x2a) and disp0/dispext-service (0x23) */
         Ctx->Status.LastStep = STEP_DISCOVER_SERVICES;
-        for (Polls = 0; Polls < 2000u && !Ctx->DptxAnnounced; Polls++) {
-            DispExtPumpOnce(Ctx);
-            DispExtDrainAllRx(Ctx);
-            if (!Ctx->DptxAnnounced) {
-                DispExtSleepMs(1u);
+        {
+            ULONGLONG DiscStartMs = DispExtNowMs();
+            while (!Ctx->DptxAnnounced && DispExtNowMs() - DiscStartMs < 2000ULL) {
+                BOOLEAN Got = DispExtPumpDrainAll(Ctx);
+                if (!Ctx->DptxAnnounced && !Got) {
+                    DispExtSleepMs(1u);
+                }
             }
         }
         Ctx->Status.ActiveStride =
@@ -4352,12 +4535,8 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
             Ctx->Status.LastError = -201;
             return STATUS_IO_TIMEOUT;
         }
-        /* Settle so the opens of all services complete */
-        for (Polls = 0; Polls < 300u; Polls++) {
-            DispExtPumpOnce(Ctx);
-            DispExtDrainAllRx(Ctx);
-            DispExtSleepMs(1u);
-        }
+        /* Settle until service-open replies finish arriving (quiescence-bounded). */
+        DispExtPumpWaitQuiet(Ctx, 120ULL, 20ULL);
         /* A fresh iBoot session is powered: switch it off, or the pipe scans out
          * a null surface until the first SET_SURFACE (as iomfb_iboot.c does). */
         if (Ctx->IbootAnnounced) {
@@ -4365,11 +4544,7 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
             size_t ReqLen = asi_dcp_ib_set_power_pack(false, Req);
 
             (VOID)DispExtIbootCmd(Ctx, ASI_DCP_IB_OP_SET_POWER, Req, ReqLen, NULL, 0u, NULL, TRUE);
-            for (Polls = 0; Polls < 50u; Polls++) {
-                DispExtPumpOnce(Ctx);
-                DispExtDrainAllRx(Ctx);
-                DispExtSleepMs(1u);
-            }
+            DispExtPumpWaitQuiet(Ctx, 25ULL, 5ULL);
         }
         Ctx->Status.State = APPLE_DISPEXT_STATE_DPTX_READY;
     }
@@ -4389,7 +4564,6 @@ static NTSTATUS DispExtConnectSink(
 {
     NTSTATUS Status;
     int rc;
-    ULONG Polls;
     uint8_t Req[128];
     uint8_t Resp[4096];
     size_t ReqLen, RespLen;
@@ -4437,24 +4611,19 @@ static NTSTATUS DispExtConnectSink(
     Ctx->Status.LastStep = STEP_DPTX_REQUEST_DISP;
     (VOID)DispExtDptxSvcCall(Ctx, 0u, 6u, NULL, 0u, 16u, 0u, 16u);
 
-    /* Step 8: DPTX set_hpd(true) + brief pump for initial DP link training callbacks (Step 10 keeps pumping) */
+    /* Step 8: DPTX set_hpd(true) + drain initial DP link training callbacks (Step 10 keeps pumping) */
     Ctx->Status.LastStep = STEP_DPTX_SET_HPD;
     asi_dcpdptx_hotplug_cmd_pack(true, HpdCmd);
     (VOID)DispExtDptxSvcCall(Ctx, 8u, 8u, HpdCmd, sizeof(HpdCmd), 12u, sizeof(HpdCmd), 12u);
-    for (Polls = 0; Polls < 12u; Polls++) {
-        DispExtPumpOnce(Ctx);
-        DispExtDrainAllRx(Ctx);
-        DispExtSleepMs(1u);
-    }
+    DispExtPumpWaitQuiet(Ctx, 30ULL, 10ULL);
 
     /* Step 9: Discover 0x23 iBoot (AFKV2 or legacy v1). The display stays off until
      * a surface is set (step 13). */
     Ctx->Status.LastStep = STEP_IBOOT_WAIT_HPD;
     if (!Ctx->IbootAnnounced) {
-        for (Polls = 0; Polls < 500u && !Ctx->IbootAnnounced; Polls++) {
-            DispExtPumpOnce(Ctx);
-            DispExtDrainAllRx(Ctx);
-            if (!Ctx->IbootAnnounced) {
+        ULONGLONG IbStartMs = DispExtNowMs();
+        while (!Ctx->IbootAnnounced && DispExtNowMs() - IbStartMs < 500ULL) {
+            if (!DispExtPumpDrainAll(Ctx) && !Ctx->IbootAnnounced) {
                 DispExtSleepMs(1u);
             }
         }
@@ -4467,31 +4636,39 @@ static NTSTATUS DispExtConnectSink(
         }
     }
 
-    /* Step 10: Wait for HPD + modes (pumping EP 0x2a callbacks while DP link trains!) */
-    for (Polls = 0; Polls < 200u; Polls++) {
-        ULONG Sub;
-        if (InterlockedCompareExchange(&Ctx->Stopping, 0, 0) != 0) {
-            return STATUS_CANCELLED;
-        }
-        for (Sub = 0; Sub < 4u; Sub++) {
-            DispExtPumpOnce(Ctx);
-            DispExtDrainAllRx(Ctx);
-            DispExtSleepMs(1u);
-        }
+    /* Step 10: Wait for HPD + modes (pumping EP 0x2a callbacks while DP link trains!).
+     * Space GET_HPD queries ~15 ms apart while continuously draining EP 0x2a so we
+     * do not spam EP 0x23 during link training, and allow up to 8 s for slow
+     * USB-C DP-to-HDMI PCON hubs (fast monitors still exit on the first poll). */
+    {
+        ULONGLONG HpdStartMs = DispExtNowMs();
+        while (DispExtNowMs() - HpdStartMs < 8000ULL) {
+            ULONGLONG PumpEndMs;
+            if (InterlockedCompareExchange(&Ctx->Stopping, 0, 0) != 0) {
+                return STATUS_CANCELLED;
+            }
+            PumpEndMs = DispExtNowMs() + 15ULL;
+            do {
+                if (!DispExtPumpDrainAll(Ctx)) {
+                    DispExtSleepMs(1u);
+                }
+            } while (DispExtNowMs() < PumpEndMs &&
+                     InterlockedCompareExchange(&Ctx->Stopping, 0, 0) == 0);
 
-        ReqLen = asi_dcp_ib_get_hpd_pack(Req);
-        RespLen = 0;
-        rc = DispExtIbootCmd(
-            Ctx, ASI_DCP_IB_OP_GET_HPD, Req, ReqLen, Resp, sizeof(Resp), &RespLen, FALSE);
-        if (rc == ASI_DCP_IBOOT_RUNTIME_OK && RespLen >= ASI_DCP_IB_RXHDR_SIZE + ASI_DCP_GET_HPD_RESP_SIZE) {
-            if (asi_dcp_ib_get_hpd_parse(
-                    Resp + ASI_DCP_IB_RXHDR_SIZE, RespLen - ASI_DCP_IB_RXHDR_SIZE,
-                    &Hpd, &TimingCnt, &ColorCnt) == ASI_DCP_OK) {
-                Ctx->Status.Hpd = Hpd ? 1u : 0u;
-                Ctx->Status.TimingModeCount = TimingCnt;
-                Ctx->Status.ColorModeCount = ColorCnt;
-                if (Hpd && TimingCnt > 0u && ColorCnt > 0u) {
-                    break;
+            ReqLen = asi_dcp_ib_get_hpd_pack(Req);
+            RespLen = 0;
+            rc = DispExtIbootCmd(
+                Ctx, ASI_DCP_IB_OP_GET_HPD, Req, ReqLen, Resp, sizeof(Resp), &RespLen, FALSE);
+            if (rc == ASI_DCP_IBOOT_RUNTIME_OK && RespLen >= ASI_DCP_IB_RXHDR_SIZE + ASI_DCP_GET_HPD_RESP_SIZE) {
+                if (asi_dcp_ib_get_hpd_parse(
+                        Resp + ASI_DCP_IB_RXHDR_SIZE, RespLen - ASI_DCP_IB_RXHDR_SIZE,
+                        &Hpd, &TimingCnt, &ColorCnt) == ASI_DCP_OK) {
+                    Ctx->Status.Hpd = Hpd ? 1u : 0u;
+                    Ctx->Status.TimingModeCount = TimingCnt;
+                    Ctx->Status.ColorModeCount = ColorCnt;
+                    if (Hpd && TimingCnt > 0u && ColorCnt > 0u) {
+                        break;
+                    }
                 }
             }
         }
@@ -4517,10 +4694,14 @@ static NTSTATUS DispExtConnectSink(
         const uint8_t *Body = Resp + ASI_DCP_IB_RXHDR_SIZE;
         size_t BodyLen = RespLen - ASI_DCP_IB_RXHDR_SIZE;
         uint32_t Count = 0;
+        uint64_t LinkCapBps = 0ULL;
         (void)asi_dcp_ib_timing_modes_count_parse(Body, BodyLen, &Count);
         if (Count > APPLE_DISPEXT_MAX_MODES) Count = APPLE_DISPEXT_MAX_MODES;
         Ctx->TimingModeCount = Count;
         Ctx->Status.TimingModeCount = Count;
+        if (Ctx->LinkRateMbps > 0u && Ctx->ActiveLanes > 0u) {
+            LinkCapBps = ((uint64_t)Ctx->LinkRateMbps * 1000000ULL * (uint64_t)Ctx->ActiveLanes * 8ULL) / 10ULL;
+        }
 
         for (i = 0; i < Count; i++) {
             uint32_t Valid = 0, W = 0, H = 0, Fps = 0;
@@ -4537,16 +4718,43 @@ static NTSTATUS DispExtConnectSink(
 
                 uint32_t CandStride = ((W * 4u) + 63u) & ~63u;
                 if (Valid && W > 0u && H > 0u && ((uint64_t)CandStride * (uint64_t)H) <= DISPEXT_FB_SIZE) {
-                    if (W == 1920u && H == 1080u && FpsInt == 60u) {
-                        Score = 10000000u;
-                    } else if (W == 1920u && H == 1080u) {
-                        Score = 5000000u + FpsInt;
-                    } else {
-                        Score = W * H + FpsInt;
+                    uint32_t FpsRounded = FpsInt + (((Fps & 0xFFFFu) >= 32768u) ? 1u : 0u);
+                    BOOLEAN Synthetic = ((Ctx->RawTimingModes[i][DISPEXT_TIMING_FLAGS] & DISPEXT_TIMING_SYNTHETIC) != 0u);
+                    BOOLEAN FitsLink = TRUE;
+                    uint32_t AreaScore;
+
+                    if (LinkCapBps != 0ULL) {
+                        uint64_t ReqBps = (uint64_t)W * (uint64_t)H *
+                                          (uint64_t)(FpsRounded ? FpsRounded : 60u) * 27ULL;
+                        if (ReqBps > LinkCapBps) {
+                            FitsLink = FALSE;
+                        }
                     }
-                    /* Modes of the sink's EDID before those an adapter made up. */
-                    if ((Ctx->RawTimingModes[i][DISPEXT_TIMING_FLAGS] & DISPEXT_TIMING_SYNTHETIC) == 0u) {
-                        Score += 100000000u;
+
+                    /* Prefer the sink's native highest-resolution EDID mode that fits the
+                     * trained link (keeping DCI 4096x2160 below standard 16:9 modes and
+                     * matching the last Windows-committed mode on warm replug) so
+                     * IddEvtAdapterCommitModes hits a zero-cost no-op instead of forcing
+                     * a second DCP SET_MODE and monitor re-sync blackout. */
+                    AreaScore = (W == 4096u && H == 2160u) ? 3000000u : (W * H);
+                    Score = AreaScore + ((FpsRounded >= 30u && FpsRounded <= 60u)
+                                             ? (2000000u + FpsRounded * 10u)
+                                             : FpsRounded);
+                    if (!Synthetic) {
+                        Score += 400000000u;
+                    }
+                    if (FitsLink) {
+                        Score += 200000000u;
+                    }
+                    if (!Synthetic && FitsLink &&
+                        Ctx->LastCommittedWidth == W && Ctx->LastCommittedHeight == H &&
+                        Ctx->LastCommittedPort == Ctx->PortIndex) {
+                        uint32_t Diff = (FpsRounded >= Ctx->LastCommittedFps)
+                                            ? (FpsRounded - Ctx->LastCommittedFps)
+                                            : (Ctx->LastCommittedFps - FpsRounded);
+                        if (Diff <= 1u) {
+                            Score += 100000000u;
+                        }
                     }
                     if (Score > BestScore) {
                         BestScore = Score;
@@ -4643,11 +4851,7 @@ static NTSTATUS DispExtConnectSink(
             Ctx->Fb[0].CpuVa, Ctx->Status.ActiveWidth, Ctx->Status.ActiveHeight, Ctx->Status.ActiveStride, 0u);
     }
     (VOID)DispExtSwapBuffer(Ctx, 0u);
-    for (Polls = 0; Polls < 50u; Polls++) {
-        DispExtPumpOnce(Ctx);
-        DispExtDrainAllRx(Ctx);
-        DispExtSleepMs(1u);
-    }
+    DispExtPumpWaitQuiet(Ctx, 40ULL, 12ULL);
     Ctx->Status.LastStep = STEP_IBOOT_SET_POWER;
     ReqLen = asi_dcp_ib_set_power_pack(true, Req);
     rc = DispExtIbootCmd(Ctx, ASI_DCP_IB_OP_SET_POWER, Req, ReqLen, NULL, 0u, NULL, TRUE);
@@ -4656,11 +4860,7 @@ static NTSTATUS DispExtConnectSink(
     } else {
         Ctx->Status.FbIova[1] = ((uint64_t)(uint32_t)rc << 32) | (uint64_t)Ctx->IbootReplyRetcode;
     }
-    for (Polls = 0; Polls < 150u; Polls++) {
-        DispExtPumpOnce(Ctx);
-        DispExtDrainAllRx(Ctx);
-        DispExtSleepMs(1u);
-    }
+    DispExtPumpWaitQuiet(Ctx, 100ULL, 18ULL);
 
     /* Step 14: SET_MODE */
     Ctx->Status.LastStep = STEP_IBOOT_SET_MODE;
@@ -4675,11 +4875,7 @@ static NTSTATUS DispExtConnectSink(
     }
 
     /* Pump the callbacks triggered by SET_MODE so link/xbar settles before the swap */
-    for (Polls = 0; Polls < 10u; Polls++) {
-        DispExtPumpOnce(Ctx);
-        DispExtDrainAllRx(Ctx);
-        DispExtSleepMs(2u);
-    }
+    DispExtPumpWaitQuiet(Ctx, 30ULL, 8ULL);
 
     /* Step 15: Swap again now that the mode is set */
     Ctx->Status.LastStep = STEP_INITIAL_SWAP;
@@ -4691,11 +4887,16 @@ static NTSTATUS DispExtConnectSink(
     Ctx->Status.LastStep = STEP_STREAMING;
     Ctx->Status.State = APPLE_DISPEXT_STATE_STREAMING;
     Ctx->Status.LastError = 0;
-    /* The audio service outlives a display disconnect: read the new sink's formats. */
+    /* Wake AppleDisplayExtIdd immediately on transition to STREAMING. */
+    DispExtNotifyEvent(Ctx->Parent);
+    /* Defer audio element probe briefly so it does not hold Ctx->Lock during
+     * Windows' initial CommitModes + first-frame present, and defer registry
+     * telemetry writes off Ctx->Lock as well. */
     Ctx->AvAudioNeedsProbe = Ctx->AvAudioAnnounced;
     Ctx->AvAudioProbeTries = 0u;
-    Ctx->AvAudioNextProbeMs = 0ULL;
-    DispExtPublishHwTelemetry(Ctx);
+    Ctx->AvAudioNextProbeMs = DispExtNowMs() + 250ULL;
+    Ctx->AvAudioTelemetryDirty = TRUE;
+    Ctx->AvAudioNextTelemetryMs = 0ULL;
     return STATUS_SUCCESS;
 }
 
@@ -4705,7 +4906,6 @@ static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx)
     uint8_t HpdCmd[ASI_DCPDPTX_HOTPLUG_CMD_SIZE];
     uint8_t PwrReq[ASI_DCP_IB_SET_POWER_MSG_SIZE];
     APPLE_TYPEC_DP_RATE_REQUEST RateReq;
-    uint32_t Polls;
 
     if (Ctx->Status.State < APPLE_DISPEXT_STATE_DPTX_READY ||
         Ctx->Status.State == APPLE_DISPEXT_STATE_ERROR) {
@@ -4721,21 +4921,20 @@ static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx)
         (VOID)DispExtIbootCmd(Ctx, ASI_DCP_IB_OP_SET_POWER, PwrReq, PwrLen, NULL, 0u, NULL, TRUE);
     }
 
-    /* Release the display (built-in HDMI only), drop HPD and tell the firmware that the sink detached */
-    if (Ctx->IsDp2Hdmi) {
-        (VOID)DispExtDptxSvcCall(Ctx, Ctx->DptxWireV2 ? 8u : 0u, 7u, NULL, 0u, 16u, 0u, 16u);
-    }
+    /* Drop HPD first (matching Aura/Linux: releasing before dropping HPD ends
+     * the link with the sink still reported attached), then unconditionally
+     * release the display so shared dcpext engines (such as T6030 Port 0 <->
+     * Port 2 on dcpext0 and Port 1 <-> Port 3 on dcpext1) deactivate and unbind
+     * the previous DFP before another port connects, then detach the target. */
     asi_dcpdptx_hotplug_cmd_pack(false, HpdCmd);
     (VOID)DispExtDptxSvcCall(Ctx, 8u, 8u, HpdCmd, sizeof(HpdCmd), 12u, sizeof(HpdCmd), 12u);
+
+    (VOID)DispExtDptxSvcCall(Ctx, Ctx->DptxWireV2 ? 8u : 0u, 7u, NULL, 0u, 16u, 0u, 16u);
 
     asi_dcpdptx_connection_cmd_pack(DispExtConnectArg(Ctx), asi_dcpdptx_target(0u, (uint8_t)Ctx->PortIndex, 0u, false), ConnCmd);
     (VOID)DispExtDptxSvcCall(Ctx, 0u, 11u, ConnCmd, sizeof(ConnCmd), 24u, sizeof(ConnCmd), 24u);
 
-    for (Polls = 0; Polls < 10u; Polls++) {
-        DispExtPumpOnce(Ctx);
-        DispExtDrainAllRx(Ctx);
-        DispExtSleepMs(2u);
-    }
+    DispExtPumpWaitQuiet(Ctx, 60ULL, 15ULL);
 
     /* Release DPXBAR + DP link in AppleTypeC so replug starts clean */
     RtlZeroMemory(&RateReq, sizeof(RateReq));
@@ -4766,6 +4965,7 @@ static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx)
     Ctx->TimingModeCount = 0u;
     Ctx->ColorModeCount = 0u;
     Ctx->Status.State = APPLE_DISPEXT_STATE_DPTX_READY;
+    DispExtNotifyEvent(Ctx->Parent);
 }
 
 static VOID DispExtRetryLater(_Inout_ PDISPEXT_CONTEXT Ctx)
@@ -4866,7 +5066,17 @@ static VOID DispExtHotplugLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
         }
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
                    "AppleDisplayExt: port %u: display disconnected\n", Ctx->PortIndex);
+        /* Publish departure to AppleDisplayExtIdd immediately so Windows begins
+         * IddCxMonitorDeparture + desktop reflow in parallel with DCP teardown. */
+        if (Ctx->Status.State == APPLE_DISPEXT_STATE_STREAMING) {
+            Ctx->Status.State = APPLE_DISPEXT_STATE_DPTX_READY;
+            Ctx->Status.Hpd = 0u;
+            Ctx->Status.DpConnected = 0u;
+            DispExtNotifyEvent(Ctx->Parent);
+        }
+        DispExtTimerResAcquire(Ctx->Parent);
         DispExtTeardownLink(Ctx);
+        DispExtTimerResRelease(Ctx->Parent);
         Ctx->ConnectRetries = 0u;
         Ctx->NextConnectMs = DispExtNowMs() + 100ULL;
         if (Sink.DpConn == 0u || Sink.ConnGen != Ctx->LinkConnGen) {
@@ -4905,8 +5115,10 @@ static VOID DispExtHotplugLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
     }
 
     Ctx->LinkConnGen = Sink.ConnGen;
+    DispExtTimerResAcquire(Ctx->Parent);
     Status = DispExtConnectSink(Ctx, &Sink);
     if (NT_SUCCESS(Status)) {
+        DispExtTimerResRelease(Ctx->Parent);
         Ctx->ConnectRetries = 0u;
         Ctx->NextConnectMs = 0ULL;
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
@@ -4920,6 +5132,7 @@ static VOID DispExtHotplugLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
                    "AppleDisplayExt: port %u: connect failed at step %u: %d\n",
                    Ctx->PortIndex, LastStep, LastError);
         DispExtTeardownLink(Ctx);
+        DispExtTimerResRelease(Ctx->Parent);
         Ctx->Status.LastError = LastError;
         Ctx->Status.LastStep = LastStep;
         DispExtRetryLater(Ctx);
@@ -4937,6 +5150,32 @@ static const GUID kDispExtSystemClassGuid = {
     0x4d36e97du, 0xe325u, 0x11ceu,
     { 0xbfu, 0xc1u, 0x08u, 0x00u, 0x2bu, 0xe1u, 0x03u, 0x18u }
 };
+
+static VOID DispExtTypecDpCallback(
+    _In_opt_ PVOID CallbackContext,
+    _In_opt_ PVOID Argument1,
+    _In_opt_ PVOID Argument2)
+{
+    PDISPEXT_DEVICE Dev = (PDISPEXT_DEVICE)CallbackContext;
+    uint32_t ChangedMask = (uint32_t)(ULONG_PTR)Argument1;
+    uint32_t i;
+
+    UNREFERENCED_PARAMETER(Argument2);
+
+    if (Dev == NULL || InterlockedCompareExchange(&Dev->DisplayOff, 0, 0) != 0) {
+        return;
+    }
+    for (i = 0u; i < DISPEXT_ENGINE_COUNT; i++) {
+        PDISPEXT_CONTEXT Ctx = &Dev->Engine[i];
+        if (Ctx->PortMask == 0u ||
+            InterlockedCompareExchange(&Ctx->Stopping, 0, 0) != 0) {
+            continue;
+        }
+        if (ChangedMask == 0u || (Ctx->PortMask & ChangedMask) != 0u) {
+            KeSetEvent(&Ctx->WakeEvent, IO_NO_INCREMENT, FALSE);
+        }
+    }
+}
 
 static NTSTATUS DispExtDisplayStateCallback(
     _In_ LPCGUID SettingGuid,
@@ -5204,7 +5443,15 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
         if (WaitSt == STATUS_WAIT_1) {
             KeClearEvent(&Ctx->ReconnectEvent);
             if (Ctx->LinkAsserted) {
+                if (Ctx->Status.State == APPLE_DISPEXT_STATE_STREAMING) {
+                    Ctx->Status.State = APPLE_DISPEXT_STATE_DPTX_READY;
+                    Ctx->Status.Hpd = 0u;
+                    Ctx->Status.DpConnected = 0u;
+                    DispExtNotifyEvent(Ctx->Parent);
+                }
+                DispExtTimerResAcquire(Ctx->Parent);
                 DispExtTeardownLink(Ctx);
+                DispExtTimerResRelease(Ctx->Parent);
             }
             Ctx->ConnectRetries = 0u;
             Ctx->NextConnectMs = DispExtNowMs() + 100ULL;
@@ -5227,7 +5474,11 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
                 }
             }
             if (BootNow) {
-                NTSTATUS BootSt = DispExtBootEngine(Ctx);
+                NTSTATUS BootSt;
+
+                DispExtTimerResAcquire(Ctx->Parent);
+                BootSt = DispExtBootEngine(Ctx);
+                DispExtTimerResRelease(Ctx->Parent);
 
                 if (NT_SUCCESS(BootSt)) {
                     Ctx->ConnectRetries = 0u;
@@ -5242,13 +5493,16 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
                            NT_SUCCESS(BootSt) ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
                            "AppleDisplayExt: port %u: dcpext%u boot 0x%08x step %u error %d\n",
                            Ctx->PortIndex, Ctx->SlotIndex, BootSt, Ctx->Status.LastStep, Ctx->Status.LastError);
-                if (Ctx->CoprocPa != 0u) {
+                if (NT_SUCCESS(BootSt)) {
+                    /* Connect the sink immediately instead of waiting another 50 ms hotplug tick. */
+                    HotplugTick = 0u;
+                    DispExtHotplugLocked(Ctx);
+                } else if (Ctx->CoprocPa != 0u) {
                     DispExtPublishHwTelemetry(Ctx);
                 }
             }
         } else {
-            DispExtPumpOnce(Ctx);
-            DispExtDrainAllRx(Ctx);
+            DispExtPumpDrainAll(Ctx);
             DispExtDrainAvAudioRx(Ctx);
 
             /* Hotplug poll: 50 ms (5 x 10 ms) */
@@ -5390,6 +5644,7 @@ static VOID DispExtEvtIoDeviceControl(
     size_t BytesReturned = 0;
 
     if (IoControlCode != IOCTL_APPLE_DISPEXT_GET_STATUS &&
+        IoControlCode != IOCTL_APPLE_DISPEXT_WAIT_EVENT &&
         InterlockedCompareExchange(&Ctx->Stopping, 0, 0) != 0) {
         WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_POWERED_OFF, 0);
         return;
@@ -5459,6 +5714,10 @@ static VOID DispExtEvtIoDeviceControl(
         if (!NT_SUCCESS(Status)) break;
 
         if ((ReqHdr->Flags & APPLE_DISPEXT_PRESENT_FLAG_BLANK) != 0u) {
+            if (!DispExtStreaming(Ctx, FilePort)) {
+                Status = STATUS_DEVICE_NOT_READY;
+                break;
+            }
             {
             LARGE_INTEGER LockTmo;
             LockTmo.QuadPart = -(5000LL * 10000LL);
@@ -5498,6 +5757,10 @@ static VOID DispExtEvtIoDeviceControl(
             break;
         }
 
+        if (!DispExtStreaming(Ctx, FilePort)) {
+            Status = STATUS_DEVICE_NOT_READY;
+            break;
+        }
         Status = WdfRequestRetrieveOutputBuffer(Request, 4u, (PVOID *)&PixelBuf, &PixelLen);
         if (!NT_SUCCESS(Status)) break;
 
@@ -5609,18 +5872,25 @@ static VOID DispExtEvtIoDeviceControl(
             }
             if (BestIdx == 0xFFFFFFFFu) {
                 Status = STATUS_NOT_SUPPORTED;
-            } else if (BestIdx != Ctx->ActiveTimingIdx) {
+            } else if (BestIdx == Ctx->ActiveTimingIdx) {
+                Ctx->LastCommittedPort   = Ctx->PortIndex;
+                Ctx->LastCommittedWidth  = Ctx->Status.ActiveWidth;
+                Ctx->LastCommittedHeight = Ctx->Status.ActiveHeight;
+                Ctx->LastCommittedFps    = Ctx->Status.ActiveFps;
+            } else {
                 uint8_t Req[128];
                 size_t ReqLen = asi_dcp_ib_set_mode_pack(
                     Ctx->RawTimingModes[BestIdx],
                     Ctx->RawColorModes[Ctx->ActiveColorIdx],
                     Req);
-                int rc = DispExtIbootCmd(Ctx, ASI_DCP_IB_OP_SET_MODE, Req, ReqLen, NULL, 0u, NULL, TRUE);
+                int rc;
+                DispExtTimerResAcquire(Ctx->Parent);
+                rc = DispExtIbootCmd(Ctx, ASI_DCP_IB_OP_SET_MODE, Req, ReqLen, NULL, 0u, NULL, TRUE);
                 if (rc != ASI_DCP_IBOOT_RUNTIME_OK) {
+                    DispExtTimerResRelease(Ctx->Parent);
                     Ctx->Status.LastError = rc;
                     Status = STATUS_IO_DEVICE_ERROR;
                 } else {
-                    ULONG Polls;
                     APPLE_TYPEC_DP_STATE_REQUEST SReq;
                     APPLE_TYPEC_DP_STATE_RESPONSE SResp;
                     uint32_t Back = (Ctx->FrontFb + 1u) % DISPEXT_FB_COUNT;
@@ -5630,12 +5900,13 @@ static VOID DispExtEvtIoDeviceControl(
                     Ctx->Status.ActiveFps    = Ctx->Status.Modes[BestIdx].FpsInt +
                                                ((Ctx->Status.Modes[BestIdx].FpsFrac >= 32768u) ? 1u : 0u);
                     Ctx->Status.ActiveStride = ((Ctx->Status.ActiveWidth * 4u) + 63u) & ~63u;
+                    Ctx->LastCommittedPort   = Ctx->PortIndex;
+                    Ctx->LastCommittedWidth  = Ctx->Status.ActiveWidth;
+                    Ctx->LastCommittedHeight = Ctx->Status.ActiveHeight;
+                    Ctx->LastCommittedFps    = Ctx->Status.ActiveFps;
                     /* Pump EP 0x2a callbacks triggered by SET_MODE so link/xbar settles before swap */
-                    for (Polls = 0; Polls < 15u; Polls++) {
-                        DispExtPumpOnce(Ctx);
-                        DispExtDrainAllRx(Ctx);
-                        DispExtSleepMs(2u);
-                    }
+                    DispExtPumpWaitQuiet(Ctx, 40ULL, 10ULL);
+                    DispExtTimerResRelease(Ctx->Parent);
                     RtlZeroMemory(&SReq, sizeof(SReq));
                     RtlZeroMemory(&SResp, sizeof(SResp));
                     SReq.PortIndex = Ctx->PortIndex;
@@ -5808,6 +6079,55 @@ static VOID DispExtEvtIoDeviceControl(
             }
         }
         KeReleaseMutex(&Ctx->Lock, FALSE);
+        break;
+    }
+
+    case IOCTL_APPLE_DISPEXT_WAIT_EVENT: {
+        APPLE_DISPEXT_WAIT_EVENT_REQ *InReq = NULL;
+        APPLE_DISPEXT_WAIT_EVENT_RESP *OutResp = NULL;
+        uint32_t LastSeq;
+        uint32_t CurSeq;
+        uint32_t CurMask;
+        KIRQL OldIrql;
+
+        if (InputBufferLength < sizeof(*InReq) || OutputBufferLength < sizeof(*OutResp)) {
+            Status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        Status = WdfRequestRetrieveInputBuffer(Request, sizeof(*InReq), (PVOID *)&InReq, NULL);
+        if (!NT_SUCCESS(Status)) break;
+        LastSeq = InReq->LastSeq;
+
+        Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*OutResp), (PVOID *)&OutResp, NULL);
+        if (!NT_SUCCESS(Status)) break;
+
+        if (Dev->EventQueue == NULL) {
+            Status = STATUS_INVALID_DEVICE_STATE;
+            break;
+        }
+
+        KeAcquireSpinLock(&Dev->EventLock, &OldIrql);
+        if (InterlockedCompareExchange(&Dev->Unloading, 0, 0) != 0) {
+            KeReleaseSpinLock(&Dev->EventLock, OldIrql);
+            Status = STATUS_DEVICE_REMOVED;
+            break;
+        }
+        CurSeq = Dev->EventSeq;
+        CurMask = DispExtComputeOnlineMask(Dev);
+        if (LastSeq == CurSeq) {
+            Status = WdfRequestForwardToIoQueue(Request, Dev->EventQueue);
+            KeReleaseSpinLock(&Dev->EventLock, OldIrql);
+            if (NT_SUCCESS(Status)) {
+                return;
+            }
+            break;
+        }
+        KeReleaseSpinLock(&Dev->EventLock, OldIrql);
+
+        OutResp->EventSeq = CurSeq;
+        OutResp->OnlineMask = CurMask;
+        BytesReturned = sizeof(*OutResp);
+        Status = STATUS_SUCCESS;
         break;
     }
 
@@ -6044,6 +6364,7 @@ static NTSTATUS DispExtEvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEV
             DispExtStopWorker(&Dev->Engine[i]);
         }
     }
+    DispExtNotifyEvent(Dev);
     /* A shutdown with Fast Startup comes back from a hibernation image too. */
     Dev->ParkedForHibernate = (WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate ||
                                WdfDeviceGetSystemPowerAction(Device) == PowerActionShutdownOff);
@@ -6131,6 +6452,7 @@ static NTSTATUS DispExtEvtDevicePrepareHardware(
 
     UNREFERENCED_PARAMETER(ResourcesRaw);
 
+    InterlockedExchange(&Dev->Unloading, 0);
     Dev->PnpMemCount = 0u;
     ResCount = (ResourcesTranslated != NULL) ? WdfCmResourceListGetCount(ResourcesTranslated) : 0u;
     for (i = 0; i < ResCount && Dev->PnpMemCount < ARRAYSIZE(Dev->PnpMemPa); i++) {
@@ -6180,15 +6502,36 @@ static NTSTATUS DispExtEvtDeviceReleaseHardware(
         PoUnregisterPowerSettingCallback(Dev->DisplayStateHandle);
         Dev->DisplayStateHandle = NULL;
     }
+    if (Dev->TypecCallbackReg != NULL) {
+        ExUnregisterCallback(Dev->TypecCallbackReg);
+        Dev->TypecCallbackReg = NULL;
+    }
     if (Dev->AvCallbackReg != NULL) {
         ExUnregisterCallback(Dev->AvCallbackReg);
         Dev->AvCallbackReg = NULL;
     }
+    {
+        KIRQL OldIrql;
+        KeAcquireSpinLock(&Dev->EventLock, &OldIrql);
+        InterlockedExchange(&Dev->Unloading, 1);
+        KeReleaseSpinLock(&Dev->EventLock, OldIrql);
+    }
+    DispExtNotifyEvent(Dev);
     for (i = 0; i < DISPEXT_ENGINE_COUNT; i++) {
         DispExtStopEngine(&Dev->Engine[i]);
     }
+    if (Dev->EventQueue != NULL) {
+        WdfIoQueuePurgeSynchronously(Dev->EventQueue);
+    }
+    if (InterlockedExchange(&Dev->HiResRefCount, 0) > 0) {
+        (VOID)ExSetTimerResolution(0u, FALSE);
+    }
     DispExtSleepClose(Dev);
     Dev->ParkedForSleep = FALSE;
+    if (Dev->TypecCallbackObj != NULL) {
+        ObDereferenceObject(Dev->TypecCallbackObj);
+        Dev->TypecCallbackObj = NULL;
+    }
     if (Dev->AvCallbackObj != NULL) {
         ObDereferenceObject(Dev->AvCallbackObj);
         Dev->AvCallbackObj = NULL;
@@ -6253,8 +6596,20 @@ static NTSTATUS DispExtEvtDeviceAdd(
     RtlZeroMemory(Dev, sizeof(*Dev));
     Dev->Device = Device;
     Dev->PreferredPort = -1;
+    KeInitializeSpinLock(&Dev->EventLock);
+    Dev->EventSeq = 1u;
     for (i = 0; i < DISPEXT_ENGINE_COUNT; i++) {
         DispExtInitEngine(Dev, i);
+    }
+
+    {
+        WDF_IO_QUEUE_CONFIG EventQueueConfig;
+        WDF_IO_QUEUE_CONFIG_INIT(&EventQueueConfig, WdfIoQueueDispatchManual);
+        EventQueueConfig.PowerManaged = WdfFalse;
+        Status = WdfIoQueueCreate(Device, &EventQueueConfig, WDF_NO_OBJECT_ATTRIBUTES, &Dev->EventQueue);
+        if (!NT_SUCCESS(Status)) {
+            return Status;
+        }
     }
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&QueueConfig, WdfIoQueueDispatchParallel);
@@ -6268,6 +6623,11 @@ static NTSTATUS DispExtEvtDeviceAdd(
         InitializeObjectAttributes(&Oa, &CbName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
         if (NT_SUCCESS(ExCreateCallback(&Dev->AvCallbackObj, &Oa, TRUE, TRUE))) {
             Dev->AvCallbackReg = ExRegisterCallback(Dev->AvCallbackObj, DispExtAvAudioCallback, Dev);
+        }
+        RtlInitUnicodeString(&CbName, APPLE_TYPEC_DP_CALLBACK_NAME);
+        InitializeObjectAttributes(&Oa, &CbName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        if (NT_SUCCESS(ExCreateCallback(&Dev->TypecCallbackObj, &Oa, TRUE, TRUE))) {
+            Dev->TypecCallbackReg = ExRegisterCallback(Dev->TypecCallbackObj, DispExtTypecDpCallback, Dev);
         }
     }
     return Status;

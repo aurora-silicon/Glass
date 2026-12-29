@@ -97,7 +97,8 @@ AppleTypeCDisplayStateCallback(
         if (ctx->PollTimer != NULL)
             WdfTimerStop(ctx->PollTimer, FALSE);
     } else if (prev != 0 && !ctx->Stopping && ctx->PollTimer != NULL) {
-        WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(250));
+        InterlockedExchange(&ctx->ForceFullPoll, 1);
+        WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(25));
     }
     return STATUS_SUCCESS;
 }
@@ -2797,7 +2798,7 @@ static void PollFixedHdmiPortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPE
             NTSTATUS cfgSt = AtcPhyConfigureMode(Ctx, Port, desiredMode, flipped);
             WdfWaitLockRelease(Ctx->DpLock);
             if (!NT_SUCCESS(cfgSt)) {
-                Port->ModeRetryCooldown = 20u;
+                Port->ModeRetryCooldown = 8u; /* ~2s backoff (8 x 250ms full ticks) */
                 Port->LastFailedDesiredMode = desiredMode;
             } else {
                 Port->ModeRetryCooldown = 0u;
@@ -3164,7 +3165,7 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
             NTSTATUS cfgSt = AtcPhyConfigureMode(Ctx, Port, desiredMode, flipped);
             WdfWaitLockRelease(Ctx->DpLock);
             if (!NT_SUCCESS(cfgSt)) {
-                Port->ModeRetryCooldown = 20u; /* ~2s backoff so failed PHY transitions cannot starve IOCTLs */
+                Port->ModeRetryCooldown = 8u; /* ~2s backoff (8 x 250ms full ticks) so failed PHY transitions cannot starve IOCTLs */
                 Port->LastFailedDesiredMode = desiredMode;
             } else {
                 Port->ModeRetryCooldown = 0u;
@@ -3304,19 +3305,137 @@ static void PollMagSafeLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, BOOLEAN ForceDeta
     Ctx->MagSafeStatus  = snap;
 }
 
+typedef struct _APPLE_TYPEC_DP_NOTIFY_SNAP {
+    uint32_t DpConn;
+    uint32_t DpConnGen;
+    BOOLEAN  DpHpdLevel;
+    BOOLEAN  DpAuxOn;
+} APPLE_TYPEC_DP_NOTIFY_SNAP;
+
+static void SnapshotDpStatesLocked(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    APPLE_TYPEC_DP_NOTIFY_SNAP Snap[APPLE_TYPEC_MAX_PORTS])
+{
+    for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
+        Snap[i].DpConn     = Ctx->Ports[i].Snapshot.DpConn;
+        Snap[i].DpConnGen  = Ctx->Ports[i].DpConnGen;
+        Snap[i].DpHpdLevel = Ctx->Ports[i].DpHpdLevel;
+        Snap[i].DpAuxOn    = Ctx->Ports[i].DpAuxOn;
+    }
+}
+
+static uint32_t DiffDpStatesLocked(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    const APPLE_TYPEC_DP_NOTIFY_SNAP Before[APPLE_TYPEC_MAX_PORTS])
+{
+    uint32_t mask = 0u;
+    for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
+        if (Ctx->Ports[i].Snapshot.DpConn != Before[i].DpConn ||
+            Ctx->Ports[i].DpConnGen != Before[i].DpConnGen ||
+            Ctx->Ports[i].DpHpdLevel != Before[i].DpHpdLevel ||
+            Ctx->Ports[i].DpAuxOn != Before[i].DpAuxOn) {
+            mask |= (1u << i);
+        }
+    }
+    return mask;
+}
+
+/*
+ * Fast-path probe on intermediate 25 ms / 50 ms ticks:
+ * - Fixed built-in HDMI (every 25 ms): single MMIO GPIO read; triggers full
+ *   PollFixedHdmiPortLocked immediately on any HPD edge (no USB/xHCI involved).
+ * - USB-C ports (every 50 ms): read only Ace3 STATUS + DATA_STATUS (2 SPMI
+ *   reads), and ONLY accelerate events that cannot disrupt active xHCI
+ *   enumeration:
+ *     1. Cable unplug (plug 1 -> 0)
+ *     2. DP disconnect or HPD edge while DP is already active / AUX is on
+ *   Fresh USB-C plug-ins (OFF -> USB2/USB3/DP/USB4) stay on the 250 ms full
+ *   poll so multi-function USB-C hubs finish USB-PD negotiation before PHY
+ *   configuration instead of hitting transient reconfigs mid-enumeration.
+ */
+static void FastCheckPortLocked(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    PAPPLE_TYPEC_PORT_STATE Port,
+    BOOLEAN CheckUsbC)
+{
+    if (!Port->Present || Port->ModeRetryCooldown > 0u) {
+        return;
+    }
+    if (Port->FixedHdmi) {
+        if (!Port->HdmiPowerRequested || !Port->HdmiInitialSettleDone) {
+            return;
+        }
+        uint32_t cfg = 0u;
+        int hpd = SampleFixedHdmiHpd(Port, &cfg);
+        BOOLEAN hpdHigh = (hpd > 0) ? TRUE : FALSE;
+        if (hpd >= 0 && hpdHigh != Port->DpHpdLevel) {
+            PollFixedHdmiPortLocked(Ctx, Port, FALSE);
+        }
+        return;
+    }
+    if (!CheckUsbC) {
+        return;
+    }
+    if (Ctx->Profile != NULL && Ctx->Profile->IsT6050ComboPhy) {
+        return;
+    }
+    uint32_t status = 0u, dataStatus = 0u;
+    if (!NT_SUCCESS(Ace3ReadReg(Ctx, Port, ACE3_REG_STATUS, (uint8_t *)&status, 4))) {
+        return;
+    }
+    (void)Ace3ReadReg(Ctx, Port, ACE3_REG_DATA_STATUS, (uint8_t *)&dataStatus, 4);
+    if (Port->ProxyUsb4Only) {
+        /* Keep Port 0 proxy USB2/USB4 tick timers strictly on 250 ms full ticks,
+         * while still reacting immediately to DP Alt Mode / HPD transitions. */
+        if (((dataStatus ^ Port->LastAceDataStatus) & (ACE3_DS_DP_CONN | ACE3_DS_HPD_LEVEL)) != 0u) {
+            PollOnePortLocked(Ctx, Port, FALSE);
+        }
+        return;
+    }
+    BOOLEAN plugNow = ((status & ACE3_STATUS_PLUG_PRESENT) != 0u);
+    BOOLEAN dpNow   = ((dataStatus & ACE3_DS_DP_CONN) != 0u);
+    BOOLEAN hpdNow  = ((dataStatus & ACE3_DS_HPD_LEVEL) != 0u);
+    BOOLEAN fastUnplug = (!plugNow && Port->Snapshot.PlugPresent != 0u);
+    BOOLEAN fastDpEdge = (Port->DpAuxOn || Port->Snapshot.DpConn != 0u) &&
+                         (!dpNow || (hpdNow != Port->DpHpdLevel));
+    if (fastUnplug || fastDpEdge) {
+        PollOnePortLocked(Ctx, Port, FALSE);
+    }
+}
+
 VOID AppleTypeCEvtPollWorkItem(WDFWORKITEM WorkItem) {
     WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
     PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(device);
+    APPLE_TYPEC_DP_NOTIFY_SNAP before[APPLE_TYPEC_MAX_PORTS];
+    uint32_t changedDpMask = 0u;
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
     if (!ctx->Stopping) {
-        ctx->PollTicks++;
-        for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
-            PollOnePortLocked(ctx, &ctx->Ports[i], FALSE);
+        SnapshotDpStatesLocked(ctx, before);
+        uint32_t fastTick = ++ctx->FastPollTicks;
+        BOOLEAN forcedFull = (InterlockedExchange(&ctx->ForceFullPoll, 0) != 0);
+        BOOLEAN fullTick = forcedFull || (fastTick == 1u) || ((fastTick % 10u) == 0u);
+        BOOLEAN usbFastTick = (!fullTick) && ((fastTick % 2u) == 0u);
+
+        if (fullTick) {
+            ctx->PollTicks++;
+            for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
+                PollOnePortLocked(ctx, &ctx->Ports[i], FALSE);
+            }
+            PollMagSafeLocked(ctx, FALSE);
+        } else {
+            for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
+                FastCheckPortLocked(ctx, &ctx->Ports[i], usbFastTick);
+            }
         }
-        PollMagSafeLocked(ctx, FALSE);
+        changedDpMask = DiffDpStatesLocked(ctx, before);
     }
     WdfWaitLockRelease(ctx->Lock);
+
+    /* Notify AppleDisplayExt outside ctx->Lock to avoid lock inversion. */
+    if (changedDpMask != 0u && ctx->DpCallbackObj != NULL) {
+        ExNotifyCallback(ctx->DpCallbackObj, (PVOID)(ULONG_PTR)changedDpMask, NULL);
+    }
 }
 
 VOID AppleTypeCEvtPollTimer(WDFTIMER Timer) {
@@ -4021,6 +4140,10 @@ NTSTATUS AppleTypeCEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resou
     if (ctx->PollWorkItem != NULL) {
         WdfWorkItemFlush(ctx->PollWorkItem);
     }
+    if (ctx->DpCallbackObj != NULL) {
+        ObDereferenceObject(ctx->DpCallbackObj);
+        ctx->DpCallbackObj = NULL;
+    }
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
     PowerOffFixedHdmiRailsLocked(ctx);
@@ -4224,7 +4347,8 @@ NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Pre
     WdfWaitLockRelease(ctx->Lock);
 
     if (ctx->PollTimer != NULL && InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0) {
-        WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(100));
+        ctx->FastPollTicks = 0u;
+        WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(25));
     }
     return STATUS_SUCCESS;
 }
@@ -4278,6 +4402,7 @@ VOID AppleTypeCEvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObjec
     UNREFERENCED_PARAMETER(AssociatedObject);
 
     if (!ctx->Stopping && ctx->PollWorkItem != NULL) {
+        InterlockedExchange(&ctx->ForceFullPoll, 1);
         WdfWorkItemEnqueue(ctx->PollWorkItem);
     }
 }
@@ -4370,12 +4495,22 @@ NTSTATUS AppleTypeCEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
         return status;
     }
 
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&timerCfg, AppleTypeCEvtPollTimer, 250);
+    WDF_TIMER_CONFIG_INIT_PERIODIC(&timerCfg, AppleTypeCEvtPollTimer, 25);
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device;
     status = WdfTimerCreate(&timerCfg, &attrs, &ctx->PollTimer);
     if (!NT_SUCCESS(status)) {
         return status;
+    }
+
+    {
+        UNICODE_STRING dpCbName;
+        OBJECT_ATTRIBUTES dpCbOa;
+        RtlInitUnicodeString(&dpCbName, APPLE_TYPEC_DP_CALLBACK_NAME);
+        InitializeObjectAttributes(&dpCbOa, &dpCbName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        if (!NT_SUCCESS(ExCreateCallback(&ctx->DpCallbackObj, &dpCbOa, TRUE, TRUE))) {
+            ctx->DpCallbackObj = NULL;
+        }
     }
 
     ctx->InterruptObjCount = 0;

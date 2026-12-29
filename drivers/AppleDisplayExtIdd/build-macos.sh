@@ -45,7 +45,7 @@ PY
 
 typeset -a implibs=()
 for spec in \
-    "kernel32:AcquireSRWLockExclusive,AcquireSRWLockShared,CancelSynchronousIo,CloseHandle,CreateEventW,CreateFileA,CreateThread,DeviceIoControl,FreeLibrary,GetCurrentThread,GetLastError,GetProcAddress,GetProcessHeap,HeapAlloc,HeapFree,LoadLibraryA,ReleaseSRWLockExclusive,ReleaseSRWLockShared,ResetEvent,SetEvent,SetThreadPriority,WaitForMultipleObjects,WaitForSingleObject" \
+    "kernel32:AcquireSRWLockExclusive,AcquireSRWLockShared,CancelIoEx,CancelSynchronousIo,CloseHandle,CreateEventW,CreateFileA,CreateThread,DeviceIoControl,FreeLibrary,GetCurrentThread,GetLastError,GetOverlappedResult,GetProcAddress,GetProcessHeap,GetTickCount64,HeapAlloc,HeapFree,LoadLibraryA,ReleaseSRWLockExclusive,ReleaseSRWLockShared,ResetEvent,SetEvent,SetThreadPriority,WaitForMultipleObjects,WaitForSingleObject" \
     "d3d11:D3D11CreateDevice" \
     "dxgi:CreateDXGIFactory1" \
     "ntdll:DbgPrintEx"
