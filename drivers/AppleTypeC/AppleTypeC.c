@@ -2960,14 +2960,17 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
     (void)Ace3ReadReg(Ctx, Port, ACE3_REG_POWER_STATUS, (uint8_t *)&pwrStatus, 2);
     (void)Ace3ReadReg(Ctx, Port, ACE3_REG_ACTIVE_PDO, (uint8_t *)&activePdo, 4);
 
+    BOOLEAN peerIsUsbHost = FALSE;
     if ((status & ACE3_STATUS_PLUG_PRESENT) != 0 &&
         NT_SUCCESS(Ace3ReadReg(Ctx, Port, ACE3_REG_RX_ID_SOP, rxId, sizeof(rxId)))) {
-        /* Byte 0 = count, bytes 1..4 = ID Header VDO (VID in [15:0]), bytes 9..12 = Product VDO (PID in [31:16]) */
+        /* Byte 0 = count, bytes 1..4 = ID Header VDO (bit 31 = USB Host Capable,
+         * VID in [15:0]), bytes 9..12 = Product VDO (PID in [31:16]). */
         uint32_t idHdr = 0, prodVdo = 0;
         RtlCopyMemory(&idHdr, rxId + 1, 4);
         RtlCopyMemory(&prodVdo, rxId + 9, 4);
         vid = idHdr & 0xFFFFu;
         pid = (prodVdo >> 16) & 0xFFFFu;
+        peerIsUsbHost = ((idHdr & 0x80000000u) != 0u);
     }
 
     BOOLEAN plugPresent = (status & ACE3_STATUS_PLUG_PRESENT) != 0;
@@ -3003,10 +3006,14 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
             BOOLEAN isDfp     = ((status & ACE3_STATUS_DATA_ROLE_DFP) != 0u);
             BOOLEAN isSrc     = ((status & ACE3_STATUS_PORT_ROLE_SRC) != 0u);
             BOOLEAN usb2Conn  = ((dataStatus & ACE3_DS_USB2_CONN) != 0u);
+            /* Swap DFP -> UFP on non-USB4 links, or on USB4/TBT links only when the
+             * partner advertises USB Host Capable (ID Header VDO bit 31, e.g. a peer
+             * Mac/PC) so non-host USB4 docks, eGPUs, and displays are never touched. */
+            BOOLEAN allowUfpSwap = (!usb4OrTbt || peerIsUsbHost);
             if (!isDfp || !usb2Conn) {
                 Port->ProxyUfpSwapAttempts = 0u;
                 Port->ProxyUfpSwapCooldown = 0u;
-            } else if (!usb4OrTbt) {
+            } else if (allowUfpSwap) {
                 if (Port->ProxyPlugSettleTicks < 2u) {
                     Port->ProxyPlugSettleTicks++;
                 } else if (Port->ProxyUfpSwapCooldown > 0u) {
@@ -3056,11 +3063,27 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
                      * an awake peer Mac) after at least two SWUF attempts without a fresh
                      * SWSk transition on this tick, issue one bounded HPM cold reset
                      * ("Gaid") for this physical attach. Bus-powered peripherals (SRC/DFP)
-                     * never enter this path.
+                     * and non-host USB4/TBT devices (peerIsUsbHost == FALSE) never enter
+                     * this path. If USB4/CIO is currently active, quiesce AppleUsb4 and
+                     * power off ATCPHY before resetting HPM0.
                      */
                     if (!swappedToSinkThisTick && Port->ProxyUfpSwapAttempts >= 2u &&
-                        plugPresent && isDfp && !isSrc && usb2Conn && !usb4OrTbt &&
+                        plugPresent && isDfp && !isSrc && usb2Conn &&
+                        (!usb4OrTbt || peerIsUsbHost) &&
                         !Port->ProxyGaidAttempted && Ctx->AuraUsbProxyCtlSupported) {
+                        if (Port->ActivePhyMode == APPLE_TYPEC_MODE_USB4) {
+                            Port->ActivePhyMode = APPLE_TYPEC_MODE_OFF;
+                            Port->Snapshot.ActivePhyMode = APPLE_TYPEC_MODE_OFF;
+                            WdfWaitLockRelease(Ctx->Lock);
+                            NotifyUsb4Quiesce(Port->PortIndex);
+                            WdfWaitLockAcquire(Ctx->Lock, NULL);
+                            if (Ctx->Stopping) {
+                                return;
+                            }
+                            WdfWaitLockAcquire(Ctx->DpLock, NULL);
+                            (void)AtcPhyConfigureMode(Ctx, Port, APPLE_TYPEC_MODE_OFF, flipped);
+                            WdfWaitLockRelease(Ctx->DpLock);
+                        }
                         NTSTATUS gaidSt = Ace3WriteReg(Ctx, Port, ACE3_REG_CMD1, (const uint8_t *)"Gaid", 4);
                         TYPEC_LOG(DPFLTR_INFO_LEVEL,
                                   "port%u (proxy-usb4): SWUF rejected in SNK/DFP; issued bounded HPM cold reset (Gaid) st=0x%08x\n",
@@ -3166,8 +3189,11 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
             TYPEC_LOG(DPFLTR_INFO_LEVEL,
                       "port%u: state transition STATUS=0x%08x DS=0x%08x -> mode %u->%u flip=%u\n",
                       Port->PortIndex, status, dataStatus, Port->ActivePhyMode, desiredMode, flipped ? 1 : 0);
-            if (Port->ActivePhyMode == APPLE_TYPEC_MODE_USB4) {
-                /* Tell AppleUsb4 to stop ACIO BEFORE we touch ATCPHY power/clocks (unlock around IPC). */
+            if (Port->ActivePhyMode == APPLE_TYPEC_MODE_USB4 ||
+                desiredMode == APPLE_TYPEC_MODE_USB4) {
+                /* Tell AppleUsb4 to stop ACIO BEFORE AtcPhyConfigureMode power-cycles
+                 * ATCPHY (covers both leaving USB4 and a live AppleTypeC reload where
+                 * ActivePhyMode starts at OFF while AppleUsb4 is already running). */
                 Port->ActivePhyMode = APPLE_TYPEC_MODE_OFF;
                 Port->Snapshot.ActivePhyMode = APPLE_TYPEC_MODE_OFF;
                 WdfWaitLockRelease(Ctx->Lock);
