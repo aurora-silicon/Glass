@@ -1477,20 +1477,19 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
 
 /* -- Passive-level SMC thermal protection thread --------------------------- */
 
+static PDRIVER_OBJECT gPepDriverObject;
+static APPLE_SMC_CLIENT gThermalSmc; /* ThermalMonitorThread's */
+
 static NTSTATUS
 SmcDiagCall(
-    PFILE_OBJECT FileObj,
-    PDEVICE_OBJECT DevObj,
     const APPLE_SMCGPIO_DIAG_IN *InBuf,
     APPLE_SMCGPIO_DIAG_OUT *OutBuf)
 {
-    return AppleSmcClientCallIrp(DevObj, FileObj, InBuf, OutBuf, 0u);
+    return AppleSmcClientCall(&gThermalSmc, InBuf, OutBuf, 0u);
 }
 
 static BOOLEAN
 SmcReadTempDeciC(
-    PFILE_OBJECT FileObj,
-    PDEVICE_OBJECT DevObj,
     const char Key[4],
     int32_t *OutDeciC)
 {
@@ -1505,7 +1504,7 @@ SmcReadTempDeciC(
     RtlCopyMemory(inBuf.Key, Key, 4u);
     inBuf.Size = 4u;
 
-    status = SmcDiagCall(FileObj, DevObj, &inBuf, &outBuf);
+    status = SmcDiagCall(&inBuf, &outBuf);
     if (!NT_SUCCESS(status) || outBuf.Size < 4u)
         return FALSE;
 
@@ -1519,14 +1518,12 @@ SmcReadTempDeciC(
 /* Read an IEEE-754 float Watt SMC key (e.g. PSTR/PPSM) as integer milliwatts. */
 static BOOLEAN
 SmcReadPowerMw(
-    PFILE_OBJECT FileObj,
-    PDEVICE_OBJECT DevObj,
     const char Key[4],
     ULONG *OutMw)
 {
     int32_t deciWatts = 0;
 
-    if (!SmcReadTempDeciC(FileObj, DevObj, Key, &deciWatts))
+    if (!SmcReadTempDeciC(Key, &deciWatts))
         return FALSE;
     if (deciWatts < 0)
         deciWatts = 0;
@@ -1534,33 +1531,26 @@ SmcReadPowerMw(
     return TRUE;
 }
 
-typedef struct _APPLE_PEP_SMC_CTX {
-    PFILE_OBJECT FileObj;
-    PDEVICE_OBJECT DevObj;
-} APPLE_PEP_SMC_CTX;
-
 /* Probe whether an SMC temperature key exists as a 4-byte IEEE-754 float on
  * the running firmware (without discarding powered-off GPU sensors that read
  * 0 C at idle). Falls back to READ_KEY if GET_KEY_INFO is unsupported. */
 static bool
 SmcKeyExistsCb(const char Key[4], void *Ctx)
 {
-    const APPLE_PEP_SMC_CTX *smc = (const APPLE_PEP_SMC_CTX *)Ctx;
     APPLE_SMCGPIO_DIAG_IN inBuf;
     APPLE_SMCGPIO_DIAG_OUT outBuf;
     NTSTATUS status;
 
-    if (smc == NULL || smc->FileObj == NULL || smc->DevObj == NULL ||
-        InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0) {
+    UNREFERENCED_PARAMETER(Ctx);
+    if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0)
         return false;
-    }
 
     RtlZeroMemory(&inBuf, sizeof(inBuf));
     inBuf.Version = APPLE_SMCGPIO_DIAG_VERSION;
     inBuf.Function = APPLE_SMCGPIO_DIAG_GET_KEY_INFO;
     RtlCopyMemory(inBuf.Key, Key, 4u);
 
-    status = SmcDiagCall(smc->FileObj, smc->DevObj, &inBuf, &outBuf);
+    status = SmcDiagCall(&inBuf, &outBuf);
     if (NT_SUCCESS(status)) {
         /* Note: AppleSmcGpio populates outBuf.SessionUp before calling
          * EnsureSession(), so on the first call that brings SMC up it can be 0
@@ -1582,7 +1572,7 @@ SmcKeyExistsCb(const char Key[4], void *Ctx)
         inBuf.Function = APPLE_SMCGPIO_DIAG_READ_KEY;
         RtlCopyMemory(inBuf.Key, Key, 4u);
         inBuf.Size = 4u;
-        status = SmcDiagCall(smc->FileObj, smc->DevObj, &inBuf, &outBuf);
+        status = SmcDiagCall(&inBuf, &outBuf);
         if (!NT_SUCCESS(status) || outBuf.Size < 4u)
             return false;
         bits = (uint32_t)outBuf.Data[0] |
@@ -1599,13 +1589,10 @@ SmcKeyExistsCb(const char Key[4], void *Ctx)
 static bool
 SmcKeyReadCb(const char Key[4], int32_t *OutDeciC, void *Ctx)
 {
-    const APPLE_PEP_SMC_CTX *smc = (const APPLE_PEP_SMC_CTX *)Ctx;
-
-    if (smc == NULL || smc->FileObj == NULL || smc->DevObj == NULL ||
-        InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0) {
+    UNREFERENCED_PARAMETER(Ctx);
+    if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0)
         return false;
-    }
-    return SmcReadTempDeciC(smc->FileObj, smc->DevObj, Key, OutDeciC) ? true : false;
+    return SmcReadTempDeciC(Key, OutDeciC) ? true : false;
 }
 
 static VOID
@@ -1684,13 +1671,12 @@ ThermalMonitorThread(PVOID Context)
 {
     const APPLE_CPUFREQ_THERMAL_CFG *cfg = &gProfile->Thermal;
     APPLE_CPUFREQ_THERMAL_SENSOR_SET sensorSet;
-    APPLE_SMC_CLIENT smc;
     BOOLEAN haveValidDie = FALSE;
     LARGE_INTEGER delay;
 
     UNREFERENCED_PARAMETER(Context);
     RtlZeroMemory(&sensorSet, sizeof(sensorSet));
-    AppleSmcClientInit(&smc);
+    AppleSmcClientInit(&gThermalSmc);
     AppleCpuFreqThermalInit(&gThermal, gProfile);
 
     /* Wait 10 s after boot before probing SMC (AppleSmcGpio loads in PnP). */
@@ -1708,43 +1694,42 @@ ThermalMonitorThread(PVOID Context)
                                         KernelMode, FALSE, NULL);
             continue;
         }
-        if (!smc.Open) {
-            if (NT_SUCCESS(AppleSmcClientOpen(
-                    &smc, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, TRUE))) {
-                APPLE_PEP_SMC_CTX smcCtx;
-                smcCtx.FileObj = smc.FileObject;
-                smcCtx.DevObj = smc.DeviceObject;
+        if (!AppleSmcClientIsOpen(&gThermalSmc)) {
+            if (InterlockedExchange(&gSmcConnected, 0) != 0) {
+                /* Windows took AppleSmcGpio away (an update): no telemetry until the next one. */
+                haveValidDie = FALSE;
+                ReclampUnmanagedThermalDomains();
+            }
+            if (NT_SUCCESS(AppleSmcClientOpen(&gThermalSmc, gPepDriverObject,
+                                              GENERIC_READ | GENERIC_WRITE))) {
                 haveValidDie = FALSE;
                 if (AppleCpuFreqThermalProbeKeys(gProfile, SmcKeyExistsCb,
-                                                 &smcCtx, &sensorSet)) {
+                                                 NULL, &sensorSet)) {
                     ThermalTraceProbe(&sensorSet);
                     InterlockedExchange(&gSmcConnected, 1);
                 } else {
                     ThermalTraceProbe(&sensorSet);
-                    AppleSmcClientClose(&smc);
+                    AppleSmcClientDrop(&gThermalSmc);
                     InterlockedExchange(&gSmcConnected, 0);
                     ReclampUnmanagedThermalDomains();
                 }
             }
         }
 
-        if (smc.Open && smc.FileObject != NULL && smc.DeviceObject != NULL) {
-            APPLE_PEP_SMC_CTX smcCtx;
+        if (AppleSmcClientIsOpen(&gThermalSmc)) {
             APPLE_CPUFREQ_THERMAL_SAMPLE sample;
             BOOLEAN pollOk;
             ULONG i;
 
-            smcCtx.FileObj = smc.FileObject;
-            smcCtx.DevObj = smc.DeviceObject;
             pollOk = AppleCpuFreqThermalPollSensors(&sensorSet, SmcKeyReadCb,
-                                                    &smcCtx, &sample) ? TRUE : FALSE;
+                                                    NULL, &sample) ? TRUE : FALSE;
 
             if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0) {
                 continue;
             }
 
             if (sample.ShouldReconnect) {
-                AppleSmcClientClose(&smc);
+                AppleSmcClientDrop(&gThermalSmc);
                 haveValidDie = FALSE;
                 InterlockedExchange(&gSmcConnected, 0);
                 /* Immediately re-clamp thermal-gated turbo (e.g. T8103 P13..P15 -> P12)
@@ -1798,8 +1783,8 @@ ThermalMonitorThread(PVOID Context)
                 if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) == 0) {
                     ULONG pkgMw = 0u;
                     BOOLEAN lpmOn = (InterlockedCompareExchange(&gLowPowerActive, 0, 0) != 0);
-                    if (SmcReadPowerMw(smc.FileObject, smc.DeviceObject, "PPSM", &pkgMw) ||
-                        SmcReadPowerMw(smc.FileObject, smc.DeviceObject, "PSTR", &pkgMw)) {
+                    if (SmcReadPowerMw("PPSM", &pkgMw) ||
+                        SmcReadPowerMw("PSTR", &pkgMw)) {
                         InterlockedExchange(&gLowPowerPkgMw, (LONG)pkgMw);
                     }
                     if (lpmOn && gLowPowerTargetMw > 0u && pkgMw > 0u) {
@@ -2598,6 +2583,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     NTSTATUS status;
     ULONG i;
 
+    gPepDriverObject = DriverObject;
     ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     KeInitializeEvent(&gThermalWakeEvent, SynchronizationEvent, FALSE);
     KeInitializeSpinLock(&gSleepLock);

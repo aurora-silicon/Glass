@@ -121,7 +121,7 @@ AppleSmcBatteryRefreshTelemetry(
         flags |= APPLE_SMC_BATTERY_TELEMETRY_FLAG_CLASS_REGISTERED;
     if (Context->PollRunning)
         flags |= APPLE_SMC_BATTERY_TELEMETRY_FLAG_POLL_RUNNING;
-    if (Context->Link.Open)
+    if (AppleSmcBatteryLinkIsOpen(&Context->Link))
         flags |= APPLE_SMC_BATTERY_TELEMETRY_FLAG_LINK_OPEN;
     if (Context->Link.SessionUp != 0)
         flags |= APPLE_SMC_BATTERY_TELEMETRY_FLAG_SESSION_UP;
@@ -1044,9 +1044,9 @@ AppleSmcBatteryPollThread(
          * AppleSmcGpio may not have started yet when this driver does, and
          * its devnode can be restarted underneath us.
          */
-        if (!context->Link.Open ||
+        if (!AppleSmcBatteryLinkIsOpen(&context->Link) ||
             context->Link.ConsecutiveFailures >= 3) {
-            AppleSmcBatteryLinkClose(&context->Link);
+            AppleSmcBatteryLinkDrop(&context->Link);
             status = AppleSmcBatteryLinkOpen(&context->Link);
             if (NT_SUCCESS(status)) {
                 context->B0rmOrderAttempts = 0;
@@ -1059,7 +1059,7 @@ AppleSmcBatteryPollThread(
             }
         }
 
-        if (context->Link.Open)
+        if (AppleSmcBatteryLinkIsOpen(&context->Link))
             AppleSmcBatteryPollOnce(context);
         else
             AppleSmcBatteryPollMissed(context);

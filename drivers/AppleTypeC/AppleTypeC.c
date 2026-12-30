@@ -2638,7 +2638,8 @@ static NTSTATUS TypecCallSmcDp2HdmiPower(UCHAR Action, BOOLEAN *OutHdmi5vWasOn) 
     if (OutHdmi5vWasOn != NULL) {
         *OutHdmi5vWasOn = FALSE;
     }
-    status = AppleSmcClientOneShot(APPLE_SMCGPIO_DIAG_SET_DP2HDMI_POWER,
+    status = AppleSmcClientOneShot(WdfDriverWdmGetDriverObject(WdfGetDriver()),
+                                   APPLE_SMCGPIO_DIAG_SET_DP2HDMI_POWER,
                                    key, 0u, &out);
     if (NT_SUCCESS(status) && OutHdmi5vWasOn != NULL && out.Size >= 4u) {
         uint32_t wasOn = 0u;

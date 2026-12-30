@@ -21,6 +21,28 @@ AppleSmcButtonsLinkInit(
     )
 {
     RtlZeroMemory(Link, sizeof(*Link));
+    AppleSmcClientInit(&Link->Client);
+}
+
+BOOLEAN
+AppleSmcButtonsLinkIsOpen(
+    const APPLE_SMC_BUTTONS_LINK *Link
+    )
+{
+    return AppleSmcClientIsOpen(&Link->Client);
+}
+
+VOID
+AppleSmcButtonsLinkDrop(
+    PAPPLE_SMC_BUTTONS_LINK Link
+    )
+{
+    AppleSmcClientDrop(&Link->Client);
+    Link->SessionUp = 0;
+    /* A re-open may land on a different owner; re-learn the key widths. */
+    Link->PowerKeyWidth = 0;
+    Link->LidKeyWidth = 0;
+    Link->LidKeyMissing = FALSE;
 }
 
 VOID
@@ -28,13 +50,8 @@ AppleSmcButtonsLinkClose(
     PAPPLE_SMC_BUTTONS_LINK Link
     )
 {
+    AppleSmcButtonsLinkDrop(Link);
     AppleSmcClientClose(&Link->Client);
-    Link->Open = FALSE;
-    Link->SessionUp = 0;
-    /* A re-open may land on a different owner; re-learn the key widths. */
-    Link->PowerKeyWidth = 0;
-    Link->LidKeyWidth = 0;
-    Link->LidKeyMissing = FALSE;
 }
 
 NTSTATUS
@@ -46,17 +63,18 @@ AppleSmcButtonsLinkOpen(
 
     PAGED_CODE();
 
-    if (Link->Open)
+    if (AppleSmcButtonsLinkIsOpen(Link))
         return STATUS_SUCCESS;
 
-    status = AppleSmcClientOpen(&Link->Client, FILE_READ_DATA | SYNCHRONIZE,
-                                TRUE);
+    AppleSmcButtonsLinkDrop(Link); /* Windows may have closed it, not we */
+    status = AppleSmcClientOpen(&Link->Client,
+                                WdfDriverWdmGetDriverObject(WdfGetDriver()),
+                                FILE_READ_DATA);
     if (!NT_SUCCESS(status)) {
         Link->LastOpenStatus = status;
         return status;
     }
 
-    Link->Open = TRUE;
     Link->ConsecutiveFailures = 0;
     Link->LastOpenStatus = STATUS_SUCCESS;
     if (Link->OpenCount != MAXULONG)
@@ -81,10 +99,7 @@ AppleSmcButtonsLinkCall(
 
     PAGED_CODE();
 
-    if (!Link->Open)
-        return STATUS_DEVICE_NOT_READY;
-
-    status = AppleSmcClientCallHandle(&Link->Client, In, Out);
+    status = AppleSmcClientCall(&Link->Client, In, Out, 0u);
 
     if (NT_SUCCESS(status)) {
         Link->SessionUp = Out->SessionUp;
@@ -158,7 +173,7 @@ AppleSmcButtonsLinkReadPowerHeld(
     PAGED_CODE();
 
     *DownOut = FALSE;
-    if (!Link->Open)
+    if (!AppleSmcButtonsLinkIsOpen(Link))
         return STATUS_DEVICE_NOT_READY;
 
     status = AppleSmcButtonsLinkLearnPowerWidth(Link);
@@ -214,7 +229,8 @@ AppleSmcButtonsLinkLearnLidWidth(
 
     status = AppleSmcButtonsLinkCall(Link, &in, &out);
     if (!NT_SUCCESS(status)) {
-        Link->LidKeyMissing = TRUE;
+        /* STATUS_UNSUCCESSFUL is the SMC's own no. Any other error says nothing about the key. */
+        Link->LidKeyMissing = status == STATUS_UNSUCCESSFUL;
         return status;
     }
     if (out.KeySize == 0 || out.KeySize > APPLE_SMCGPIO_DIAG_MAX_READ) {
@@ -241,7 +257,7 @@ AppleSmcButtonsLinkReadLidClosed(
     PAGED_CODE();
 
     *ClosedOut = FALSE;
-    if (!Link->Open)
+    if (!AppleSmcButtonsLinkIsOpen(Link))
         return STATUS_DEVICE_NOT_READY;
 
     status = AppleSmcButtonsLinkLearnLidWidth(Link);

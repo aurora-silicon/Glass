@@ -43,8 +43,7 @@
  */
 
 typedef struct _APPLE_SMC_BUTTONS_LINK {
-    APPLE_SMC_CLIENT Client;
-    BOOLEAN Open;
+    APPLE_SMC_CLIENT Client; /* Windows may close it (AppleSmcClient.h) */
 
     /* Mirrored from the last GET_STATUS. */
     UINT32 SessionUp;
@@ -84,6 +83,19 @@ AppleSmcButtonsLinkOpen(
     _Inout_ PAPPLE_SMC_BUTTONS_LINK Link
     );
 
+BOOLEAN
+AppleSmcButtonsLinkIsOpen(
+    _In_ const APPLE_SMC_BUTTONS_LINK *Link
+    );
+
+/* After a failure: the next open starts afresh and learns the key widths again. */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AppleSmcButtonsLinkDrop(
+    _Inout_ PAPPLE_SMC_BUTTONS_LINK Link
+    );
+
+/* The polling thread has ended. */
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 AppleSmcButtonsLinkClose(

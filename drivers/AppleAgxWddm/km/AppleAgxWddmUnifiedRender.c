@@ -601,7 +601,7 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG SmcPollPending;
     volatile LONG SmcPollStopping;
     PIO_WORKITEM SmcPollWorkItem;
-    APPLE_SMC_CLIENT SmcClient;  /* cached AppleSmcGpio handle (worker-owned) */
+    APPLE_SMC_CLIENT SmcClient;  /* worker-owned; lets go when Windows updates AppleSmcGpio */
     /* Universal ApplePmp (GUID_DEVINTERFACE_APPLE_PMP) async client state */
     PIO_WORKITEM PmpWorkItem;
     volatile LONG PmpWorkPending;
@@ -1947,7 +1947,7 @@ static BOOLEAN AgxwG17rSmcFloatToScaled(ULONG Bits, ULONG Scale, ULONG MaxOut, U
     return TRUE;
 }
 
-static BOOLEAN AgxwG17rReadSmcFloatBits(PFILE_OBJECT FileObj, PDEVICE_OBJECT DevObj,
+static BOOLEAN AgxwG17rReadSmcFloatBits(PAPPLE_SMC_CLIENT Smc,
                                         const char Key[4], ULONG *OutBits,
                                         BOOLEAN *OutIoctlFailed)
 {
@@ -1966,7 +1966,7 @@ static BOOLEAN AgxwG17rReadSmcFloatBits(PFILE_OBJECT FileObj, PDEVICE_OBJECT Dev
     inBuf.Key[3] = (UCHAR)Key[3];
     inBuf.Size = 4u;
 
-    status = AppleSmcClientCallIrp(DevObj, FileObj, &inBuf, &outBuf, 0u);
+    status = AppleSmcClientCall(Smc, &inBuf, &outBuf, 0u);
     if (!NT_SUCCESS(status))
     {
         if (OutIoctlFailed != NULL && status != STATUS_UNSUCCESSFUL)
@@ -1980,28 +1980,19 @@ static BOOLEAN AgxwG17rReadSmcFloatBits(PFILE_OBJECT FileObj, PDEVICE_OBJECT Dev
     return TRUE;
 }
 
-static BOOLEAN AgxwG17rReadSmcKeyTemp(PFILE_OBJECT FileObj, PDEVICE_OBJECT DevObj,
+static BOOLEAN AgxwG17rReadSmcKeyTemp(PAPPLE_SMC_CLIENT Smc,
                                      const char Key[4], LONG *OutDeciC,
                                      BOOLEAN *OutIoctlFailed)
 {
     ULONG bits = 0u;
     int32_t dc = 0;
 
-    if (!AgxwG17rReadSmcFloatBits(FileObj, DevObj, Key, &bits, OutIoctlFailed))
+    if (!AgxwG17rReadSmcFloatBits(Smc, Key, &bits, OutIoctlFailed))
         return FALSE;
     if (!AppleSmcFloatBitsToDeciC((uint32_t)bits, &dc) || dc > 1350)
         return FALSE;
     *OutDeciC = (LONG)dc;
     return TRUE;
-}
-
-/* PASSIVE_LEVEL only; called exclusively by the serialized SMC worker or
- * AgxwG17RenderStopThermal after SmcPollPending has drained to 0. */
-static VOID AgxwG17rCloseSmcHandle(AGXW_G17R_STATE *St)
-{
-    if (St == NULL)
-        return;
-    AppleSmcClientClose(&St->SmcClient);
 }
 
 /* PASSIVE_LEVEL, DelayedWorkQueue worker only (serialized by SmcPollPending).
@@ -2021,14 +2012,8 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
     now = KeQueryInterruptTime();
     (VOID)InterlockedExchange64(&St->LastSmcPoll, (LONG64)now);
 
-    if (!St->SmcClient.Open)
-    {
-        (VOID)AppleSmcClientOpen(&St->SmcClient,
-                                 GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
-                                 TRUE);
-    }
-
-    if (St->SmcClient.FileObject != NULL && St->SmcClient.DeviceObject != NULL)
+    if (NT_SUCCESS(AppleSmcClientOpen(&St->SmcClient, AgxwDriverObject,
+                                      GENERIC_READ | GENERIC_WRITE)))
     {
         static const char *const kGpuKeys[] = { "Tg04", "Tg0C", "Tg16", "Tg21", "Tg33" };
         /* Live die/fabric sensors (deliberately exclude boot-latched peak-hold
@@ -2042,7 +2027,7 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
         {
             LONG dc = 0;
             BOOLEAN fail = FALSE;
-            if (AgxwG17rReadSmcKeyTemp(St->SmcClient.FileObject, St->SmcClient.DeviceObject, kGpuKeys[i], &dc, &fail))
+            if (AgxwG17rReadSmcKeyTemp(&St->SmcClient, kGpuKeys[i], &dc, &fail))
             {
                 if (!gotGpu || dc > gpuDc)
                     gpuDc = dc;
@@ -2055,7 +2040,7 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
         {
             LONG dc = 0;
             BOOLEAN fail = FALSE;
-            if (AgxwG17rReadSmcKeyTemp(St->SmcClient.FileObject, St->SmcClient.DeviceObject, kDieKeys[i], &dc, &fail))
+            if (AgxwG17rReadSmcKeyTemp(&St->SmcClient, kDieKeys[i], &dc, &fail))
             {
                 if (!gotDie || dc > dieDc)
                     dieDc = dc;
@@ -2073,32 +2058,32 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
             gotGpu = TRUE;
         }
         /* Read live fan RPMs (F0Ac/F1Ac) and max rated RPM (F0Mx/F1Mx) + PSTR power. */
-        if (AgxwG17rReadSmcFloatBits(St->SmcClient.FileObject, St->SmcClient.DeviceObject, "F0Ac", &bits, NULL) &&
+        if (AgxwG17rReadSmcFloatBits(&St->SmcClient, "F0Ac", &bits, NULL) &&
             AgxwG17rSmcFloatToScaled(bits, 1u, 20000u, &val) && val > maxFan)
             maxFan = val;
-        if (AgxwG17rReadSmcFloatBits(St->SmcClient.FileObject, St->SmcClient.DeviceObject, "F1Ac", &bits, NULL) &&
+        if (AgxwG17rReadSmcFloatBits(&St->SmcClient, "F1Ac", &bits, NULL) &&
             AgxwG17rSmcFloatToScaled(bits, 1u, 20000u, &val) && val > maxFan)
             maxFan = val;
         (VOID)InterlockedExchange(&St->SmcFanRpm, (LONG)maxFan);
         if (InterlockedCompareExchange(&St->SmcMaxFanRpm, 0, 0) == 0)
         {
-            if (AgxwG17rReadSmcFloatBits(St->SmcClient.FileObject, St->SmcClient.DeviceObject, "F0Mx", &bits, NULL) &&
+            if (AgxwG17rReadSmcFloatBits(&St->SmcClient, "F0Mx", &bits, NULL) &&
                 AgxwG17rSmcFloatToScaled(bits, 1u, 20000u, &val) && val > maxFanCap)
                 maxFanCap = val;
-            if (AgxwG17rReadSmcFloatBits(St->SmcClient.FileObject, St->SmcClient.DeviceObject, "F1Mx", &bits, NULL) &&
+            if (AgxwG17rReadSmcFloatBits(&St->SmcClient, "F1Mx", &bits, NULL) &&
                 AgxwG17rSmcFloatToScaled(bits, 1u, 20000u, &val) && val > maxFanCap)
                 maxFanCap = val;
             if (maxFanCap != 0u)
                 (VOID)InterlockedExchange(&St->SmcMaxFanRpm, (LONG)maxFanCap);
         }
-        if (AgxwG17rReadSmcFloatBits(St->SmcClient.FileObject, St->SmcClient.DeviceObject, "PSTR", &bits, NULL) &&
+        if (AgxwG17rReadSmcFloatBits(&St->SmcClient, "PSTR", &bits, NULL) &&
             AgxwG17rSmcFloatToScaled(bits, 10u, 5000u, &val))
             (VOID)InterlockedExchange(&St->SmcPowerDeciW, (LONG)val);
 
         gpuIoctlFail = anyIoctlFail;
         dieIoctlFail = FALSE;
         if (gpuIoctlFail || dieIoctlFail || (!gotGpu && !gotDie))
-            AgxwG17rCloseSmcHandle(St);
+            AppleSmcClientDrop(&St->SmcClient);
     }
 
     if (gotGpu)
@@ -2444,7 +2429,7 @@ static VOID AgxwG17rSmcPollWorker(PDEVICE_OBJECT IoObject, PVOID Context)
             AgxwG17rQueuePmpWorker(st);
     }
     if (InterlockedCompareExchange(&st->SmcPollStopping, 0, 0) != 0)
-        AgxwG17rCloseSmcHandle(st);
+        AppleSmcClientClose(&st->SmcClient);
     (VOID)InterlockedExchange(&st->SmcPollPending, 0);
 }
 
@@ -2573,7 +2558,7 @@ BOOLEAN AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter)
         (VOID)AgxwG17rPmpSyncPassive(st, TRUE);
     smcDone = AgxwG17rDrained(&st->SmcPollPending, deadline);
     if (smcDone)
-        AgxwG17rCloseSmcHandle(st);
+        AppleSmcClientClose(&st->SmcClient);
     return pmpDone && smcDone;
 }
 
@@ -4655,6 +4640,7 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     KeInitializeEvent(&st->UmaPrewarmExitedEvent, NotificationEvent, FALSE);
     ExInitializePushLock(&st->ReadPhysCacheLock);
     AppleDeviceHandleInit(&st->Pmp);
+    AppleSmcClientInit(&st->SmcClient);
     st->ThermalCoolTimer = ExAllocateTimer(
         AgxwG17rThermalCoolTimerCb, st, EX_TIMER_HIGH_RESOLUTION);
     KeMemoryBarrier();

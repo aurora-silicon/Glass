@@ -285,9 +285,13 @@ AneMcdmWorkerThread(_In_ PVOID StartContext)
 
 /* --------------------------------------------------------- Lifecycle DDIs */
 
+static PDRIVER_OBJECT gAneDriverObject;
+static APPLE_SMC_CLIENT gAneSmc; /* used under gAneTempBusy */
+
 static VOID
 AneDdiUnload(VOID)
 {
+    AppleSmcClientClose(&gAneSmc);
     AneDiagNote(NULL, 99u, STATUS_SUCCESS);
 }
 
@@ -640,7 +644,7 @@ static volatile LONG gAneTempBusy;
 static volatile LONG gAneTempDeciC;
 static volatile LONG64 gAneTempStamp;
 
-static BOOLEAN AneSmcReadTemp(PDEVICE_OBJECT Dev, PFILE_OBJECT File, const char *Key, LONG *Out)
+static BOOLEAN AneSmcReadTemp(const char *Key, LONG *Out)
 {
     APPLE_SMCGPIO_DIAG_IN in;
     APPLE_SMCGPIO_DIAG_OUT out;
@@ -654,9 +658,7 @@ static BOOLEAN AneSmcReadTemp(PDEVICE_OBJECT Dev, PFILE_OBJECT File, const char 
     in.Size = 4u;
     RtlCopyMemory(in.Key, Key, 4u);
 
-    /* 500 ms bounded cancelable IRP timeout (AppleSmcClientCallIrp cancels
-     * and waits for completion before returning so stack buffers stay valid). */
-    st = AppleSmcClientCallIrp(Dev, File, &in, &out, 500u);
+    st = AppleSmcClientCall(&gAneSmc, &in, &out, 500u);
     if (!NT_SUCCESS(st) || out.Size < 4u)
         return FALSE;
     bits = (uint32_t)out.Data[0] | ((uint32_t)out.Data[1] << 8) |
@@ -679,20 +681,18 @@ static ULONG AneDieTempDeciC(void)
         InterlockedCompareExchange(&gAneTempBusy, 1, 0) != 0)
         return (ULONG)InterlockedCompareExchange(&gAneTempDeciC, 0, 0);
     {
-        APPLE_SMC_CLIENT cli;
         LONG best = 0;
         ULONG i;
 
-        AppleSmcClientInit(&cli);
-        if (NT_SUCCESS(AppleSmcClientOpen(&cli, FILE_READ_DATA | SYNCHRONIZE, TRUE))) {
+        if (NT_SUCCESS(AppleSmcClientOpen(&gAneSmc, gAneDriverObject, FILE_READ_DATA))) {
             for (i = 0; i < RTL_NUMBER_OF(keys); i++) {
                 LONG dc = 0;
-                if (AneSmcReadTemp(cli.DeviceObject, cli.FileObject, keys[i], &dc) && dc > best)
+                if (AneSmcReadTemp(keys[i], &dc) && dc > best)
                     best = dc;
                 if (i == 0 && best > 0)
                     break;
             }
-            AppleSmcClientClose(&cli);
+            AppleSmcClientDrop(&gAneSmc); /* nobody may look again for hours */
         }
         InterlockedExchange(&gAneTempDeciC, best);
         InterlockedExchange64(&gAneTempStamp, now);
@@ -1572,6 +1572,8 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
         return STATUS_INVALID_PARAMETER;
 
     ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
+    gAneDriverObject = DriverObject;
+    AppleSmcClientInit(&gAneSmc);
 
     if (RegistryPath->Length > 0 && RegistryPath->Length < sizeof(g_ServiceRegBuf)) {
         RtlCopyMemory(g_ServiceRegBuf, RegistryPath->Buffer, RegistryPath->Length);
