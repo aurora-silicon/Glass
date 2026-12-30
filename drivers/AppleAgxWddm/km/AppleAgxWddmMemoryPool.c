@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleAgxWddmMemoryInternal.h"
+#include "AppleAgxWddmHandover.h"
 
 ULONG AgxwMemoryShadowLookupBucket(
     const AGXW_ADAPTER *Adapter, uint64_t PhysicalAddress)
@@ -1178,18 +1179,22 @@ static VOID AgxwStandardSnapshotSlotRecordWrite(PAGXW_ADAPTER Adapter,
  * to 16 KiB, 256 pages used), so every page PA passes the DART hand-off's
  * J813S_PAGE check. Nothing else maps them. On a refusal the chunks already
  * taken are freed with MmWriteCombined (never published) and the status is
- * returned: pool init then keeps mode 0. */
+ * returned: pool init then keeps mode 0. Given: the last driver's chunks
+ * (U20), taken instead of new ones and never freed here. */
 static NTSTATUS AgxwG17OwnSlotChunksAllocate(AGXW_G17_PRIMARY_POOL *pool,
-    PHYSICAL_ADDRESS low, PHYSICAL_ADDRESS high, PHYSICAL_ADDRESS boundary)
+    PVOID const *Given, PHYSICAL_ADDRESS low, PHYSICAL_ADDRESS high,
+    PHYSICAL_ADDRESS boundary)
 {
     NTSTATUS status = STATUS_SUCCESS;
     for (ULONG slot = 0; slot < 2 && NT_SUCCESS(status); slot++) {
         AGXW_STANDARD_SNAPSHOT *s = &pool->Snapshots[slot];
         for (ULONG chunk = 0; chunk < AGXW_G17_OWN_CHUNKS_PER_SLOT; chunk++) {
             uint64_t own_raw, own_aligned;
-            s->OwnRaw[chunk] = MmAllocateContiguousMemorySpecifyCacheNode(
-                AGXW_G17_PRIMARY_CHUNK_BYTES, low, high, boundary,
-                MmWriteCombined, MM_ANY_NODE_OK);
+            s->OwnRaw[chunk] = Given != NULL
+                ? Given[slot * AGXW_G17_OWN_CHUNKS_PER_SLOT + chunk]
+                : MmAllocateContiguousMemorySpecifyCacheNode(
+                      AGXW_G17_PRIMARY_CHUNK_BYTES, low, high, boundary,
+                      MmWriteCombined, MM_ANY_NODE_OK);
             if (s->OwnRaw[chunk] == NULL) {
                 status = STATUS_INSUFFICIENT_RESOURCES; break;
             }
@@ -1210,7 +1215,7 @@ static NTSTATUS AgxwG17OwnSlotChunksAllocate(AGXW_G17_PRIMARY_POOL *pool,
     for (ULONG slot = 0; slot < 2; slot++) {
         AGXW_STANDARD_SNAPSHOT *s = &pool->Snapshots[slot];
         for (ULONG chunk = 0; chunk < AGXW_G17_OWN_CHUNKS_PER_SLOT; chunk++) {
-            if (s->OwnRaw[chunk] != NULL)
+            if (s->OwnRaw[chunk] != NULL && Given == NULL)
                 MmFreeContiguousMemorySpecifyCache(s->OwnRaw[chunk],
                     AGXW_G17_PRIMARY_CHUNK_BYTES, MmWriteCombined);
             s->OwnRaw[chunk] = NULL;
@@ -1785,9 +1790,54 @@ VOID AgxwG17StopPrimaryPoolHelpers(PAGXW_ADAPTER Adapter)
 #endif
 }
 
+/* U20: 128 MiB that would stay behind on every update, and 64 MiB more with the
+ * snapshot slots in their own chunks. Not while a surface is still leased: only
+ * the slots' own pages may be in use, for they are never given back and die
+ * with this driver. The display has unmapped them in its stop. */
+VOID AgxwG17PrimaryPoolHandoverRelease(PAGXW_ADAPTER Adapter, PAGXW_G17_HANDOVER Out)
+{
+    AGXW_G17_PRIMARY_POOL *pool;
+    PVOID *raw;
+    ULONG slots;
+
+    Out->PrimaryChunks = 0u;
+    Out->SlotChunks = 0u;
+    Out->PrimaryRaw = NULL;
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    raw = (PVOID *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                   (AGXW_G17_PRIMARY_CHUNKS_MAX +
+                                    2u * AGXW_G17_OWN_CHUNKS_PER_SLOT) * sizeof(PVOID), 'pPGA');
+    if (raw == NULL)
+        return;
+    AgxwMemoryLock(Adapter);
+    pool = (AGXW_G17_PRIMARY_POOL *)Adapter->G17PrimaryPool;
+    if (pool != NULL) {
+        slots = pool->Snapshots[0].OwnChunks ? 0u : 2u * pool->Snapshots[0].Pages;
+        if (pool->Leased == slots && pool->ActiveLeaseCount == 0u) {
+            RtlCopyMemory(raw, pool->Raw, pool->TotalChunks * sizeof(PVOID));
+            Out->PrimaryChunks = pool->TotalChunks;
+            if (pool->SlotOwnReady) {
+                for (ULONG slot = 0; slot < 2; slot++)
+                    RtlCopyMemory(raw + pool->TotalChunks + slot * AGXW_G17_OWN_CHUNKS_PER_SLOT,
+                                  pool->Snapshots[slot].OwnRaw,
+                                  sizeof(pool->Snapshots[slot].OwnRaw));
+                Out->SlotChunks = 2u * AGXW_G17_OWN_CHUNKS_PER_SLOT;
+            }
+            Out->PrimaryRaw = raw;
+            Adapter->G17PrimaryPool = NULL;
+        }
+    }
+    AgxwMemoryUnlock(Adapter);
+    if (Out->PrimaryRaw == NULL)
+        ExFreePoolWithTag(raw, 'pPGA');
+}
+
 NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
 {
     AGXW_G17_PRIMARY_POOL *pool;
+    PVOID *given = NULL; /* U20: the last driver's chunks; never freed here */
+    PVOID *givenSlots = NULL;
     PHYSICAL_ADDRESS low, high, boundary;
     NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
     struct agxw_unified_snapshot_slot_v1 *record;
@@ -1814,14 +1864,22 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
                                  ? AGXW_G17_PRIMARY_PAGES_G18
                                  : AGXW_G17_PRIMARY_PAGES_J813)));
     pool->TotalChunks = pool->TotalPages / AGXW_G17_PRIMARY_CHUNK_PAGES;
+    if (Adapter->Handover != NULL &&
+        Adapter->Handover->Gpu.PrimaryChunks == pool->TotalChunks) {
+        given = Adapter->Handover->Gpu.PrimaryRaw;
+        if (Adapter->Handover->Gpu.SlotChunks == 2u * AGXW_G17_OWN_CHUNKS_PER_SLOT)
+            givenSlots = given + pool->TotalChunks;
+    }
     low.QuadPart = 0;
     high.QuadPart = (LONGLONG)(paLimit - 1u);
     boundary.QuadPart = 0;
     for (ULONG chunk = 0; chunk < pool->TotalChunks; chunk++) {
         uint64_t raw, aligned;
-        pool->Raw[chunk] = MmAllocateContiguousMemorySpecifyCacheNode(
-            AGXW_G17_PRIMARY_CHUNK_BYTES, low, high, boundary,
-            MmNonCached, MM_ANY_NODE_OK);
+        pool->Raw[chunk] = given != NULL
+            ? given[chunk]
+            : MmAllocateContiguousMemorySpecifyCacheNode(
+                  AGXW_G17_PRIMARY_CHUNK_BYTES, low, high, boundary,
+                  MmNonCached, MM_ANY_NODE_OK);
         if (pool->Raw[chunk] == NULL) goto Fail;
         raw = (uint64_t)MmGetPhysicalAddress(pool->Raw[chunk]).QuadPart;
         if (raw == 0 || raw > paLimit - AGXW_G17_PRIMARY_CHUNK_BYTES) {
@@ -1850,7 +1908,8 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
     if (AgxwG17PoolParameter(Adapter, L"AgxwSnapshotSlotCache", &requested))
         record->requested = requested;
     if (record->requested == AGXW_UNIFIED_SNAPSHOT_SLOT_OWN_WC) {
-        NTSTATUS own = AgxwG17OwnSlotChunksAllocate(pool, low, high, boundary);
+        NTSTATUS own = AgxwG17OwnSlotChunksAllocate(pool, givenSlots, low, high,
+                                                    boundary);
         record->status = (int32_t)own;
         if (NT_SUCCESS(own)) {
             pool->SlotOwnReady = TRUE;
@@ -1875,7 +1934,7 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
     return STATUS_SUCCESS;
 Fail:
     for (ULONG chunk = 0; chunk < pool->TotalChunks; chunk++)
-        if (pool->Raw[chunk] != NULL)
+        if (pool->Raw[chunk] != NULL && given == NULL)
             MmFreeContiguousMemorySpecifyCache(pool->Raw[chunk],
                 AGXW_G17_PRIMARY_CHUNK_BYTES, MmNonCached);
     ExFreePoolWithTag(pool, 'pPGA');

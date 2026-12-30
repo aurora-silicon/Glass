@@ -465,6 +465,10 @@ static LONG AgxwG17IrqArmedNow(PAGXW_ADAPTER Adapter)
 
     if (armed != AGXW_G17_IRQ_HELD)
         return armed;
+    /* Held for the next driver: no sleep can come, and the firmware talks on.
+     * Its messages go into the rings, which are handed over (U12). */
+    if (InterlockedCompareExchange(&Adapter->G17HandoverHold, 0, 0) != 0)
+        return 1;
     gate = Adapter->G17Soc.Member.Gate;
     return gate != NULL &&
                    gate->Generation(gate) ==
@@ -2586,6 +2590,36 @@ static VOID AgxwG17SessionOps(struct agxw_g17_platform *P, struct agxw_g17_boot_
     }
 }
 
+/* The kernel mapper's and the job memory's callbacks. */
+static VOID AgxwG17SessionMemoryOps(struct agxw_g17_platform *P)
+{
+    P->config.uat_ops = (struct agxw_kernel_uat_ops){
+        P, AgxwG17UatAllocate, AgxwG17UatFree, AgxwG17UatRead,
+        AgxwG17UatWrite, AgxwG17TlbiAll, AgxwG17UatResolve};
+    P->config.graph_ops = (struct agxw_g17_ops){P, AgxwG17GraphAllocate, AgxwG17GraphRelease,
+                                                AgxwG17GraphSync};
+}
+
+/* Where the interrupt routine finds the two mailboxes. */
+static VOID AgxwG17SessionIrqWindows(PAGXW_ADAPTER Adapter, const struct agxw_g17_platform *P)
+{
+    Adapter->G17IrqWindows[AGXW_G17_ROLE_GFX] =
+        P->config.is_g18g != 0u ? P->windows[AGXW_G18_WINDOW_MBOX_GFX]
+                                : P->windows[AGXW_G17_WINDOW_GFX];
+    Adapter->G17IrqWindows[AGXW_G17_ROLE_GFX1] =
+        AgxwIsSingleAscUnifiedOwner(Adapter)
+            ? NULL
+            : (P->config.is_g18g != 0u ? P->windows[AGXW_G18_WINDOW_MBOX_GFX1]
+                                       : P->windows[AGXW_G17_WINDOW_GFX1]);
+}
+
+static uint64_t AgxwG17ProfilePaLimit(PAGXW_ADAPTER Adapter)
+{
+    const uint32_t oas = AgxwHardwareProfile(Adapter)->uat.oas;
+
+    return (UINT64_C(1) << (oas != 0u ? oas : 42u)) - 1u;
+}
+
 static BOOLEAN AgxwG17SessionLowerRoot(struct agxw_g17_platform *P)
 {
     P->config.lower_root.cpu_cookie = (uint64_t)(ULONG_PTR)AgxwG17AllocateHeld(
@@ -2619,9 +2653,7 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         return STATUS_INVALID_DEVICE_STATE;
     if (!agxw_profile_is_unified(AgxwHardwareProfile(Adapter)))
         return STATUS_NOT_SUPPORTED;
-    g_AgxwG17PaLimit = (AgxwHardwareProfile(Adapter)->uat.oas != 0u)
-                           ? ((UINT64_C(1) << AgxwHardwareProfile(Adapter)->uat.oas) - 1u)
-                           : ((UINT64_C(1) << 42) - 1u);
+    g_AgxwG17PaLimit = AgxwG17ProfilePaLimit(Adapter);
     p = (struct agxw_g17_platform *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p),
                                                     AGXW_G17_TAG);
     if (p == NULL)
@@ -2674,14 +2706,7 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         Adapter->G17IrqRings = rings;
-        Adapter->G17IrqWindows[AGXW_G17_ROLE_GFX] =
-            p->config.is_g18g != 0u ? p->windows[AGXW_G18_WINDOW_MBOX_GFX]
-                                    : p->windows[AGXW_G17_WINDOW_GFX];
-        Adapter->G17IrqWindows[AGXW_G17_ROLE_GFX1] =
-            AgxwIsSingleAscUnifiedOwner(Adapter)
-                ? NULL
-                : (p->config.is_g18g != 0u ? p->windows[AGXW_G18_WINDOW_MBOX_GFX1]
-                                           : p->windows[AGXW_G17_WINDOW_GFX1]);
+        AgxwG17SessionIrqWindows(Adapter, p);
         (VOID)InterlockedExchange(&Adapter->G17IrqInBoot, AGXW_G17_IRQ_HANDSHAKE);
         __dsb(_ARM64_BARRIER_SY);
     }
@@ -2690,11 +2715,7 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         AgxwG17Persist(Adapter, p, STATUS_INSUFFICIENT_RESOURCES);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    p->config.uat_ops = (struct agxw_kernel_uat_ops){
-        p, AgxwG17UatAllocate, AgxwG17UatFree, AgxwG17UatRead,
-        AgxwG17UatWrite, AgxwG17TlbiAll, AgxwG17UatResolve};
-    p->config.graph_ops = (struct agxw_g17_ops){p, AgxwG17GraphAllocate, AgxwG17GraphRelease,
-                                                AgxwG17GraphSync};
+    AgxwG17SessionMemoryOps(p);
     /* Recovery class by default (Linux m5_fw_trace=512); the boot core
      * refuses anything outside 0x203. Native utilization policy. */
     p->config.trace_flags = AGXW_G17_TRACE_RECOVERY;
@@ -2865,11 +2886,7 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         AgxwG17Persist(Adapter, p, STATUS_INSUFFICIENT_RESOURCES);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    p->config.uat_ops = (struct agxw_kernel_uat_ops){
-        p, AgxwG17UatAllocate, AgxwG17UatFree, AgxwG17UatRead,
-        AgxwG17UatWrite, AgxwG17TlbiAll, AgxwG17UatResolve};
-    p->config.graph_ops = (struct agxw_g17_ops){p, AgxwG17GraphAllocate, AgxwG17GraphRelease,
-                                                AgxwG17GraphSync};
+    AgxwG17SessionMemoryOps(p);
     /* Recovery classifier only (Linux m5_fw_trace=512): emitted on a fault,
      * so it needs no idle drainer. */
     p->config.trace_flags = p->job_armed ? p->trace_flags : 0u;
@@ -3070,10 +3087,19 @@ struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER Adapter)
     return p != NULL ? &p->boot : NULL;
 }
 
+static NTSTATUS AgxwG17SessionStopRetainedNow(PAGXW_ADAPTER Adapter,
+                                              struct agxw_g17_platform *P)
+{
+    if (P == NULL || agxw_g17_boot_stop_retained(&P->boot) != 0)
+        return STATUS_DEVICE_BUSY;
+    if (P->pmc.raised)
+        (VOID)agxw_g17_pmc_restore(&P->pmc);
+    AgxwG17IrqSilence(Adapter);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter)
 {
-    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
-    int r;
     if (!AgxwIsUnifiedOwner(Adapter) || !Adapter->Stopping ||
         Adapter->J813UnifiedStopStage != 3u || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_DEVICE_STATE;
@@ -3082,14 +3108,7 @@ NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter)
      * the same is opened here. Its memory gone: nothing to confirm a stop of. */
     if (AgxwG17SessionSocReleaseLocked(Adapter) == AGXW_G17_SOC_COLD)
         return STATUS_DEVICE_BUSY;
-    r = agxw_g17_boot_stop_retained(AgxwG17SessionBoot(Adapter));
-    if (r == 0)
-    {
-        if (p != NULL && p->pmc.raised)
-            (VOID)agxw_g17_pmc_restore(&p->pmc);
-        AgxwG17IrqSilence(Adapter);
-    }
-    return r == 0 ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
+    return AgxwG17SessionStopRetainedNow(Adapter, AgxwG17SessionPlatform(Adapter));
 }
 
 /* DeviceLock held, PASSIVE: steps 2-4 of the GPU off (the coordinator's
@@ -3316,6 +3335,157 @@ ULONG AgxwG17SessionSocReleaseLocked(PAGXW_ADAPTER Adapter)
                                : result == AGXW_G17_SOC_RESTARTED ? &soc->Restarts
                                                                   : &soc->Losses);
     return result;
+}
+
+/* ---- A driver update without a restart (FAILURE-MODES-live-update.md) ------------------ */
+
+VOID AgxwG17SessionHandoverSizes(uint32_t *Platform, uint32_t *Rings)
+{
+    *Platform = (uint32_t)sizeof(struct agxw_g17_platform);
+    *Rings = (uint32_t)(sizeof(AGXW_G17_IRQ_RING) * AGXW_G17_ROLES);
+}
+
+/* DeviceLock held: whether this session can be left to another driver at all (U5). */
+BOOLEAN AgxwG17SessionHandoverReadyLocked(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+
+    return p != NULL && AgxwIsUnifiedOwner(Adapter) && !AgxwIsSingleAscUnifiedOwner(Adapter) &&
+           Adapter->J813InterruptCount != 0u && Adapter->G17IrqRings != NULL &&
+           InterlockedCompareExchange(&Adapter->G17GpuOff, 0, 0) == 0 &&
+           p->resources.count == AGXW_UNIFIED_GPU_RESOURCES &&
+           agxw_g17_boot_handover_ready(&p->boot) != 0;
+}
+
+/* DeviceLock held, PASSIVE: the session closed for this driver, the firmware
+ * running on. STATUS_DEVICE_BUSY: ask again. No vote for a SoC sleep: with the
+ * member gone none can come. The interrupt routine goes on reading, for the
+ * lines are level-high and the firmware reports by itself (U12). */
+NTSTATUS AgxwG17SessionHandoverHoldLocked(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+    int result;
+
+    if (!AgxwG17SessionHandoverReadyLocked(Adapter) || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (!AgxwG17IrqRingsEmpty(Adapter))
+        return STATUS_DEVICE_BUSY;
+    if (p->pmc.raised)
+        (VOID)agxw_g17_pmc_restore(&p->pmc);
+    (VOID)InterlockedExchange(&Adapter->G17HandoverHold, 1);
+    /* Wakes nobody any more, and only what the runtime would keep is stored:
+     * nobody empties the rings until the next driver runs. */
+    (VOID)InterlockedExchange(&Adapter->G17IrqInBoot, AGXW_G17_IRQ_WAIT_CONSUMER);
+    result = agxw_g17_boot_soc_hold(&p->boot);
+    if (result == AGXW_G17_BOOT_OK)
+        return STATUS_SUCCESS;
+    (VOID)InterlockedExchange(&Adapter->G17IrqInBoot, 0);
+    (VOID)InterlockedExchange(&Adapter->G17HandoverHold, 0);
+    return result == AGXW_G17_BOOT_ERR_BUSY ? STATUS_DEVICE_BUSY : STATUS_INVALID_DEVICE_STATE;
+}
+
+/* PASSIVE: no hand-over after all. Opened again and stopped as without one, so
+ * that no firmware runs and no line is up when nobody listens. */
+VOID AgxwG17SessionHandoverEnd(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+
+    if (p == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        InterlockedCompareExchange(&Adapter->G17HandoverHold, 0, 0) == 0)
+        return;
+    if (agxw_g17_boot_soc_release(&p->boot, 0u) == AGXW_G17_SOC_KEPT)
+        (VOID)AgxwG17SessionStopRetainedNow(Adapter, p);
+    (VOID)InterlockedExchange(&Adapter->G17IrqInBoot, 0);
+    (VOID)InterlockedExchange(&Adapter->G17HandoverHold, 0);
+}
+
+/* PASSIVE, the last thing this driver does with the session: nothing in it
+ * names this image or this adapter any more. The old adapter keeps its view of
+ * the rings and windows for an interrupt that is still connected. */
+NTSTATUS AgxwG17SessionHandoverRelease(PAGXW_ADAPTER Adapter, PAGXW_G17_HANDOVER Out)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+
+    if (p == NULL || Out == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        InterlockedCompareExchange(&Adapter->G17HandoverHold, 0, 0) == 0 ||
+        InterlockedCompareExchange(&p->prewarm.busy, 0, 0) != 0 || p->bundle_data != NULL ||
+        agxw_g17_boot_handover_detach(&p->boot) != AGXW_G17_BOOT_OK)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (p->prewarm.work != NULL)
+        IoFreeWorkItem(p->prewarm.work);
+    RtlZeroMemory(&p->prewarm, sizeof(p->prewarm));
+    /* The pool that knew these is gone; the next prewarm finds them again. */
+    for (ULONG i = 0; i < p->held.count; i++)
+        if (p->held.block[i].state == AGXW_G17_HELD_POOL)
+            p->held.block[i].state = AGXW_G17_HELD_FREE;
+    agxw_g17_pmc_init(&p->pmc, NULL);
+    RtlZeroMemory(&p->config.uat_ops, sizeof(p->config.uat_ops));
+    RtlZeroMemory(&p->config.graph_ops, sizeof(p->config.graph_ops));
+    p->job = NULL;
+    p->render = NULL;
+    p->adapter = NULL;
+    Out->Platform = p;
+    Out->Rings = Adapter->G17IrqRings;
+    Out->InterruptCount = Adapter->J813InterruptCount;
+    KeMemoryBarrier();
+    Adapter->G17Session = NULL;
+    return STATUS_SUCCESS;
+}
+
+/* AddDevice of the next driver, before its interrupts are connected: the
+ * routine reads both mailboxes from its first call on. */
+VOID AgxwG17HandoverArm(PAGXW_ADAPTER Adapter, const AGXW_G17_HANDOVER *In)
+{
+    const struct agxw_g17_platform *p = (const struct agxw_g17_platform *)In->Platform;
+
+    Adapter->J813InterruptCount = In->InterruptCount;
+    Adapter->G17IrqRings = In->Rings;
+    AgxwG17SessionIrqWindows(Adapter, p);
+    (VOID)InterlockedExchange(&Adapter->G17HandoverHold, 1);
+    (VOID)InterlockedExchange(&Adapter->G17IrqInBoot, AGXW_G17_IRQ_WAIT_CONSUMER);
+    __dsb(_ARM64_BARRIER_SY);
+    (VOID)InterlockedExchange(&Adapter->G17IrqArmed, 1);
+}
+
+/* In place of AgxwG17BootSession: the firmware runs, and nothing is started.
+ * What was read from the driver key for the last boot of it stays (U18). */
+NTSTATUS AgxwG17SessionAdopt(PAGXW_ADAPTER Adapter, const AGXW_G17_HANDOVER *In)
+{
+    struct agxw_g17_platform *p;
+    struct agxw_g17_boot_ops bound;
+
+    if (Adapter == NULL || In == NULL || In->Platform == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL || Adapter->G17Session != NULL)
+        return STATUS_INVALID_DEVICE_STATE;
+    p = (struct agxw_g17_platform *)In->Platform;
+    /* U16: the machine must describe the hardware the session was built on. */
+    if (p->adapter != NULL || !AgxwIsUnifiedOwner(Adapter) ||
+        AgxwIsSingleAscUnifiedOwner(Adapter) || !Adapter->J813UnifiedResourcesReady ||
+        Adapter->J813InterruptCount != In->InterruptCount || Adapter->G17IrqRings != In->Rings ||
+        p->resources.count != AGXW_UNIFIED_GPU_RESOURCES)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    for (ULONG i = 0; i < AGXW_UNIFIED_GPU_RESOURCES; i++)
+        if (p->resources.base[i] != Adapter->J813UnifiedResources.gpu[i].start ||
+            p->resources.size[i] != Adapter->J813UnifiedResources.gpu[i].length)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+    g_AgxwG17PaLimit = AgxwG17ProfilePaLimit(Adapter);
+    KeInitializeSpinLock(&p->held.lock);
+    p->adapter = Adapter;
+    AgxwG17SessionMemoryOps(p);
+    AgxwG17SessionOps(p, &bound);
+    if (agxw_g17_boot_handover_adopt(&p->boot, &bound, &p->config.uat_ops,
+                                     &p->config.graph_ops) != AGXW_G17_BOOT_OK)
+    {
+        p->adapter = NULL;
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    /* The boot loader's pages say whether the power was cut in between. */
+    if (agxw_g17_boot_soc_release(&p->boot, 0u) != AGXW_G17_SOC_KEPT)
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    AgxwG17SessionRaiseFloor(p);
+    AgxwG17Persist(Adapter, p, AGXW_G17_STATUS_RUNNING);
+    Adapter->G17Session = p;
+    return STATUS_SUCCESS;
 }
 
 VOID AgxwG17SessionPmcCounters(PAGXW_ADAPTER Adapter, ULONG *Raised, LONG *Status)

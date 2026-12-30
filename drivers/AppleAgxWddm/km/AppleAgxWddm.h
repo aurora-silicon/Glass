@@ -4587,7 +4587,32 @@ typedef struct _AGXW_ADAPTER {
     /* Set once, by the last step of a Remove that keeps this context: dxgkrnl's
      * device handle is gone, no call may use it again. */
     volatile LONG DxgkBoundaryClosed;
+    /* A driver update without a restart (FAILURE-MODES-live-update.md).
+     * G17HandoverHold: the firmware runs, but no driver uses it; the interrupt
+     * routine reads the mailboxes into the rings and wakes nobody.
+     * Handover: the record this driver was given in AddDevice, until its start
+     * ends (AppleAgxWddmHandover.h). */
+    volatile LONG G17HandoverHold;
+    struct _AGXW_HANDOVER_RECORD *Handover;
+    LONG HandoverStatus; /* not a success: Handover must not be started from */
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
+
+/* What the GPU half leaves for the next driver. Everything it points to is
+ * pool or contiguous memory that no driver frees. */
+typedef struct _AGXW_G17_HANDOVER {
+    PVOID Platform; /* struct agxw_g17_platform, its session held */
+    PVOID Rings;    /* both mailbox rings, with what is in them */
+    ULONG InterruptCount;
+    ULONG TtbatPublished;  /* the shared context's table was written */
+    PVOID Job;             /* struct agxw_g17_job; NULL: none was opened yet */
+    uint64_t EmptyRoot;    /* what that context names now */
+    PVOID EmptyRootCpu;
+    PVOID Tables;          /* the client page tables, AGXW_G17R_TABLE */
+    ULONG TableCount;
+    ULONG PrimaryChunks;   /* 0: the pool stays with the last driver */
+    ULONG SlotChunks;      /* 0: no snapshot slot had chunks of its own */
+    PVOID *PrimaryRaw;     /* the pool's, then the slots'; the taker frees this list */
+} AGXW_G17_HANDOVER, *PAGXW_G17_HANDOVER;
 
 /* AgxwLoadTunables runs with a provisional G14 identity. Resolve auto
  * here, after handoff, so cold start and retained restart agree. */
@@ -4677,6 +4702,9 @@ FORCEINLINE VOID AgxwKmdWaitDone(PAGXW_ADAPTER Adapter, const struct agxw_kmd_wa
 typedef struct _AGXW_PRIMARY_WRITE_SET AGXW_PRIMARY_WRITE_SET;
 NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter);
 VOID AgxwG17StopPrimaryPoolHelpers(PAGXW_ADAPTER Adapter);
+/* PASSIVE, behind AgxwG17StopPrimaryPoolHelpers: the chunks of a pool nobody
+ * leases from leave this driver. Otherwise Out names none. */
+VOID AgxwG17PrimaryPoolHandoverRelease(PAGXW_ADAPTER Adapter, PAGXW_G17_HANDOVER Out);
 NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     const struct agxw_submit_private *Private, uint32_t Bytes,
     AGXW_PRIMARY_WRITE_SET **Set);
@@ -5664,6 +5692,18 @@ NTSTATUS AgxwG17SessionColdRestartLocked(PAGXW_ADAPTER Adapter);
  * that is not held is AGXW_G17_SOC_KEPT, at no cost. */
 NTSTATUS AgxwG17SessionSocHoldLocked(PAGXW_ADAPTER Adapter);
 ULONG AgxwG17SessionSocReleaseLocked(PAGXW_ADAPTER Adapter);
+/* A driver update without a restart. The sizes are of private structures, for
+ * the record. ReadyLocked and HoldLocked: DeviceLock held, PASSIVE; hold says
+ * STATUS_DEVICE_BUSY to be asked again. End: back out of a hold, into the usual
+ * retained stop. Release: the session is Out's. Arm: before the interrupts are
+ * connected. Adopt: in place of AgxwG17BootSession. */
+VOID AgxwG17SessionHandoverSizes(uint32_t *Platform, uint32_t *Rings);
+BOOLEAN AgxwG17SessionHandoverReadyLocked(PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwG17SessionHandoverHoldLocked(PAGXW_ADAPTER Adapter);
+VOID AgxwG17SessionHandoverEnd(PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwG17SessionHandoverRelease(PAGXW_ADAPTER Adapter, PAGXW_G17_HANDOVER Out);
+VOID AgxwG17HandoverArm(PAGXW_ADAPTER Adapter, const AGXW_G17_HANDOVER *In);
+NTSTATUS AgxwG17SessionAdopt(PAGXW_ADAPTER Adapter, const AGXW_G17_HANDOVER *In);
 const uint8_t *AgxwG17SessionGfxData(PAGXW_ADAPTER Adapter);
 PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter);
 PAGXW_ADAPTER AgxwG17SessionPlatformAdapter(void *PlatformContext);
@@ -5875,6 +5915,18 @@ NTSTATUS AgxwG17RenderResume(_Inout_ PAGXW_ADAPTER Adapter);
  * AppleAgxWddmUnifiedSocSleep.c and its stop. STATUS_DEVICE_BUSY: ask again. */
 NTSTATUS AgxwG17RenderSocHold(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwG17RenderSocRelease(_Inout_ PAGXW_ADAPTER Adapter);
+/* A driver update without a restart: the render half's share, PASSIVE, no lock
+ * held. Hold waits for a quiet GPU; Release comes after every callback of this
+ * driver is gone; Adopt comes after AgxwG17RenderInitialize. */
+VOID AgxwG17RenderHandoverSizes(uint32_t *Job, uint32_t *Tables);
+/* The memory of this driver's render state, which nothing handed over may name. */
+PVOID AgxwG17RenderHandoverState(_In_ PAGXW_ADAPTER Adapter, _Out_ SIZE_T *Bytes);
+BOOLEAN AgxwG17RenderHandoverReady(_In_ PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwG17RenderHandoverHold(_Inout_ PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwG17RenderHandoverRelease(_Inout_ PAGXW_ADAPTER Adapter,
+                                      _Inout_ PAGXW_G17_HANDOVER Out);
+NTSTATUS AgxwG17RenderHandoverAdopt(_Inout_ PAGXW_ADAPTER Adapter,
+                                    _In_ const AGXW_G17_HANDOVER *In);
 /* AppleAgxWddmUnifiedSocSleep.c. Start: the end of a successful start, behind
  * the driver key's GpuSocSleep. Stop: idempotent, joins the thread and opens
  * the session. Both PASSIVE, no lock held. Kick: <= DISPATCH, look again. */
