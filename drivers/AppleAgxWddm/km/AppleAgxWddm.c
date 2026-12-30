@@ -2749,6 +2749,8 @@ static NTSTATUS AgxwRollbackPrePhysicalStop(
                 &Adapter->Lifecycle, (int32_t)FailureStatus);
             ExReleasePushLockExclusive(&Adapter->DeviceLock);
             KeLeaveCriticalRegion();
+            /* A flip or completion that came while Stopping was set woke nobody. */
+            AgxwQueueDisplayFlipWorker(Adapter);
             return FailureStatus;
         }
         Adapter->Stopping = TRUE;
@@ -3043,6 +3045,7 @@ static NTSTATUS AgxwStopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
     NTSTATUS status = STATUS_DEVICE_BUSY;
     int lifecycleResult;
     struct agxw_kmd_wait wait;
+    ULONGLONG reportStart = 0;
     if (!AgxwIsUnifiedOwner(Adapter) || Adapter->G17Session == NULL ||
         KeGetCurrentIrql() != PASSIVE_LEVEL ||
         (ReleasePost && (DisplayInfo == NULL || TargetId != APPLE_DISPLAY_VIDPN_TARGET_ID)))
@@ -3067,10 +3070,16 @@ static NTSTATUS AgxwStopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
             KeEnterCriticalRegion();
             ExAcquirePushLockExclusive(&Adapter->DeviceLock);
             ready = AgxwG17RenderCpuAccessReadyLocked(Adapter);
-            /* U24: the thread that reports finished work ends in stage 2. */
-            if (ready && AgxwG17RenderFencesOutstanding(Adapter) &&
-                KeQueryInterruptTime() - wait.start_100ns < AGXW_STOP_REPORT_100NS)
-                ready = FALSE;
+            /* U24: the thread that reports finished work ends in stage 2. Its
+             * second starts when the work is done and is not part of the 10 s. */
+            if (ready && AgxwG17RenderFencesOutstanding(Adapter)) {
+                ULONGLONG now = KeQueryInterruptTime();
+                if (reportStart == 0) {
+                    reportStart = now;
+                    wait.deadline_100ns += AGXW_STOP_REPORT_100NS;
+                }
+                ready = now - reportStart >= AGXW_STOP_REPORT_100NS;
+            }
             if (ready) {
                 lifecycleResult = agxw_lifecycle_begin_stop(&Adapter->Lifecycle);
                 ready = lifecycleResult == AGXW_LIFECYCLE_OK;
