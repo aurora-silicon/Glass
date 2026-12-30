@@ -176,8 +176,9 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
     /* AppleDisplay's v3 direct-session contract maps a single primary swap
      * surface alongside the dedicated hardware cursor plane across M1-M6, so
      * advertise one hardware overlay/MPO plane truthfully until a multi-layer
-     * v4 scanout ABI exists. The switch adds one for a video. */
-    caps->MaxOverlays = Adapter->VideoPlane.Enabled ? 2 : 1;
+     * v4 scanout ABI exists. The switch adds one plane for a video;
+     * MaxOverlays counts the overlays of the older interface, not planes. */
+    caps->MaxOverlays = 1;
     caps->MaxOverlayPlanes = Adapter->VideoPlane.Enabled ? 2 : 1;
     caps->SupportNonVGA = TRUE; /* there is no VGA on this platform, ever */
     caps->SupportSmoothRotation = FALSE;
