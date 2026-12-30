@@ -267,7 +267,9 @@ def parse_d3d11(path: Path, state: dict[str, str]) -> dict[str, str]:
     require("VERIFIED Out[i] == 3i" in text and
             "VERIFIED all 8 sampled texels exact" in text,
             "d3d11: compute or raster readback oracle absent")
-    require(re.search(r"(?mi)^adapter \d+: .*Apple M2", text) is not None,
+    # J414s can use the shared NTAS0024 description or a specific G14S ID.
+    require(re.search(r"(?mi)^adapter \d+: (?:Apple M2\b|Apple Silicon AGX GPU(?: G14S)? +vendor=)",
+                      text) is not None,
             "d3d11: Apple AGX hardware adapter absent")
     modules = module_paths(text)
     for name in ("dxgi.dll", "d3d11.dll"):

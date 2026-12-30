@@ -400,6 +400,7 @@ int main(int argc, char **argv)
         select = g_system_hardware
             ? ((ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
                (ad.VendorId == 0x10005 ||
+                wcsstr(ad.Description, L"Apple Silicon AGX GPU") == ad.Description ||
                 wcsstr(ad.Description, L"Apple M2") != NULL))
             : (i == 0);
         if (select && adapter == NULL) {

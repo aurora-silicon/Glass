@@ -4636,6 +4636,9 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG DestroyAllocationLastErrorStatus;
     volatile LONG DestroyAllocationLastErrorArgs;
     AGXW_VIDEO_PLANE VideoPlane;
+    /* Set once, by the last step of a Remove that keeps this context: dxgkrnl's
+     * device handle is gone, no call may use it again. */
+    volatile LONG DxgkBoundaryClosed;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* AgxwLoadTunables runs with a provisional G14 identity. Resolve auto
@@ -7788,6 +7791,7 @@ NTSTATUS AgxwSynchronizeDxgkInterrupt(
     _In_opt_ PVOID Context,
     _In_ ULONG MessageNumber,
     _Out_ PBOOLEAN ReturnValue);
+VOID AgxwCloseDxgkBoundary(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionQueueDpc(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionQueueServiceDpc(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionRetryDpc(_Inout_ PAGXW_ADAPTER Adapter);

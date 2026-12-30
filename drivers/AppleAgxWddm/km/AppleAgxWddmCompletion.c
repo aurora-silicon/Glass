@@ -766,6 +766,10 @@ NTSTATUS AgxwSynchronizeDxgkInterrupt(
     if (!ExTryToAcquireFastMutex(
             &Adapter->DxgkInterruptSynchronizeMutex))
         return STATUS_DEVICE_BUSY;
+    if (InterlockedCompareExchange(&Adapter->DxgkBoundaryClosed, 0, 0) != 0) {
+        ExReleaseFastMutex(&Adapter->DxgkInterruptSynchronizeMutex);
+        return STATUS_DEVICE_REMOVED;
+    }
     if (InterlockedCompareExchange(
             &Adapter->DxgkInterruptSynchronizeOwner, 1, 0) != 0) {
         ExReleaseFastMutex(&Adapter->DxgkInterruptSynchronizeMutex);
@@ -789,6 +793,19 @@ NTSTATUS AgxwSynchronizeDxgkInterrupt(
         &Adapter->DxgkInterruptSynchronizeOwner, 0);
     ExReleaseFastMutex(&Adapter->DxgkInterruptSynchronizeMutex);
     return status;
+}
+
+_Use_decl_annotations_
+VOID AgxwCloseDxgkBoundary(PAGXW_ADAPTER Adapter)
+{
+    /* Whoever is inside dxgkrnl now holds this mutex; whoever comes later
+     * finds the boundary closed. */
+    ExAcquireFastMutex(&Adapter->DxgkInterruptSynchronizeMutex);
+    (void)InterlockedExchange(&Adapter->DxgkBoundaryClosed, 1);
+    ExReleaseFastMutex(&Adapter->DxgkInterruptSynchronizeMutex);
+    /* DxgkCbQueueDpc is called without the mutex, at up to DIRQL: a caller
+     * that saw the boundary open has left once every DPC has run. */
+    KeFlushQueuedDpcs();
 }
 
 _Use_decl_annotations_
@@ -1059,7 +1076,8 @@ static BOOLEAN AgxwCompletionQueueDpcInternal(
         Adapter->DxgkInterfaceSize < RTL_SIZEOF_THROUGH_FIELD(
             DXGKRNL_INTERFACE, DxgkCbNotifyDpc) ||
         Adapter->DxgkInterface.DxgkCbNotifyDpc == NULL ||
-        Adapter->DxgkInterface.DeviceHandle == NULL)
+        Adapter->DxgkInterface.DeviceHandle == NULL ||
+        InterlockedCompareExchange(&Adapter->DxgkBoundaryClosed, 0, 0) != 0)
         return FALSE;
 
     /* Publish the request before looking at the active owner.  A producer
