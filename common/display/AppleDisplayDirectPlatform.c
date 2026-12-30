@@ -509,6 +509,35 @@ NTSTATUS AppleDisplayDirectPlatformProbeCollect(
                                            : STATUS_DEVICE_CONFIGURATION_ERROR;
 }
 
+#if APPLE_DISPLAY_DIRECT_SESSION
+static const APPLE_DISPLAY_DIRECT_HANDOVER *J813ProbeHandover;
+
+VOID AppleDisplayDirectPlatformAccept(
+    _In_ const APPLE_DISPLAY_DIRECT_HANDOVER *In)
+{
+    J813ProbeHandover = In;
+}
+
+/* The hand-over names the exact board; its windows must be the ones this
+ * start's resources matched. */
+static NTSTATUS J813AdoptHandover(_In_ PDEVICE_OBJECT PhysicalDeviceObject,
+                                  _In_ const struct asi_dcp_board_config *Family,
+                                  _In_ const APPLE_DISPLAY_DIRECT_HANDOVER *In)
+{
+    const struct asi_dcp_board_config *Board = asi_dcp_board_lookup(In->BoardId);
+    NTSTATUS Status = STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    if (Board != NULL &&
+        RtlCompareMemory(Board->windows, Family->windows,
+                         sizeof(Board->windows)) == sizeof(Board->windows))
+        Status = AppleDisplayDirectOwnerAdopt(PhysicalDeviceObject, Board, In);
+    DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
+               "AppleDisplay: board=%u session taken over status=%x\n",
+               (ULONG)In->BoardId, Status);
+    return NT_SUCCESS(Status) ? STATUS_SUCCESS : STATUS_PNP_REBOOT_REQUIRED;
+}
+#endif
+
 static NTSTATUS J813ProbeStartKnownInventory(
     _In_ PDEVICE_OBJECT PhysicalDeviceObject,
     _In_ const struct asi_dcp_board_config *Board, _Out_ PBOOLEAN Handled)
@@ -544,6 +573,17 @@ static NTSTATUS J813ProbeStartKnownInventory(
             Board = Exact;
         }
     }
+#if APPLE_DISPLAY_DIRECT_SESSION
+    if (J813ProbeHandover != NULL) {
+        const APPLE_DISPLAY_DIRECT_HANDOVER *In = J813ProbeHandover;
+
+        J813ProbeHandover = NULL; /* once */
+        Status = J813AdoptHandover(PhysicalDeviceObject, Board, In);
+        if (NT_SUCCESS(Status))
+            *Handled = FALSE;
+        return Status;
+    }
+#endif
 
     Result = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*Result),
                              J813_POOL_TAG);

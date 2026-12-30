@@ -20,6 +20,7 @@
 #include "../AppleDisplayDirectSessionCore.h"
 #include "../AppleDisplayDirectScanoutCore.h"
 #include "../../../drivers/AppleDart/AppleDartT8110HandoffMmioCore.h"
+#include "../../../tests/image_pointers.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -4822,6 +4823,364 @@ static void run_cold_restart(const char *dir)
     write_transcript(dir, "j813-session-cold-restart", &session);
 }
 
+/* ---- A driver update without a restart (drivers/AppleAgxWddm/
+ * FAILURE-MODES-live-update.md): the session goes from driver to driver while
+ * the firmware runs on and Windows' framebuffer stays on the panel. ---- */
+
+static unsigned next_calls[4], next_wall_calls;
+
+static uint64_t next_now_us(void *o)
+{
+    ++*(unsigned *)o;
+    return op_now_us(NULL);
+}
+
+static void next_mb_write64(void *o, uint32_t off, uint64_t v)
+{
+    ++*(unsigned *)o;
+    op_mb_write64(NULL, off, v);
+}
+
+static uint64_t next_wall_ms(void *o)
+{
+    (void)o;
+    next_wall_calls++;
+    return op_wall_ms(NULL);
+}
+
+static struct asi_direct_session_ops next_ops(void)
+{
+    struct asi_direct_session_ops n = ops;
+
+    n.now_us = next_now_us;
+    n.mailbox_write64 = next_mb_write64;
+    n.wall_clock_ms = next_wall_ms;
+    return n;
+}
+
+/* Refused, and the session exactly as it was. */
+static void check_kept(void)
+{
+    static struct asi_direct_session before;
+
+    before = session;
+    CHECK(asi_direct_session_detach(&session) == ASI_DIRECT_SESSION_ERR_STATE);
+    CHECK(memcmp(&before, &session, sizeof(before)) == 0);
+}
+
+static void run_handover(const char *dir, int flips)
+{
+    static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 16000};
+    static struct asi_direct_gate gate[3];
+    static struct asi_direct_owner owner[3];
+    static struct asi_direct_session before;
+    static uint64_t foreign_root[ASI_DIRECT_ROOT_ENTRIES];
+    const uint64_t back = flips ? BACK_PA : 0;
+    const uint64_t length = flips ? (uint64_t)FB_STRIDE * FB_H : 0;
+    struct asi_dcp_board_config other;
+    struct asi_direct_owner_state state, bad;
+    struct asi_direct_session_ops bound;
+    uint64_t *roots[ASI_DIRECT_STREAM_COUNT];
+    struct asi_direct_rect copy;
+    const uint64_t fresh = BACK_PA + UINT64_C(0x4000000);
+    unsigned live, tables, ranges, words;
+    uint32_t index, reported;
+    uint64_t iova, pa;
+
+    start_for_5d(&sc);
+    serve(100000);
+    memset(gate, 0, sizeof(gate));
+    memset(owner, 0, sizeof(owner));
+    memset(next_calls, 0, sizeof(next_calls));
+    gate[0].arm = gate[1].arm = gate[2].arm =
+        flips ? ASI_DIRECT_GATE_ARM_I : ASI_DIRECT_GATE_ARM_H;
+    CHECK(asi_direct_owner_init(&owner[0], &session, &gate[0], &boot_scanout) == 0);
+    /* U14: iBoot's picture on the panel is nothing the next driver can use. */
+    CHECK(asi_direct_owner_save(&owner[0], &session, &state) ==
+          ASI_DIRECT_SESSION_ERR_STATE);
+    CHECK(asi_direct_owner_attach_surfaces(&owner[0], &session, &gate[0],
+                                         SHADOW_PA, back, length, FB_W, FB_H,
+                                         FB_STRIDE) == 0);
+    sim_roots(roots);
+
+    for (unsigned n = 0; n < 2u; n++) {
+        struct asi_direct_owner *old = &owner[n], *next = &owner[n + 1u];
+
+        if (flips) {
+            CHECK(old->flip.enabled);
+            flip_frame(old, 10, 10, 100, 100, &index, &copy);
+            flip_frame(old, 20, 20, 50, 50, &index, &copy);
+            flip_frame(old, 0, 0, 10, 10, &index, &copy);
+            /* U14: a frame on its way, or the back buffer on the panel. */
+            CHECK(asi_direct_owner_save(old, &session, &state) ==
+                  ASI_DIRECT_SESSION_ERR_STATE);
+            serve(50000);
+            CHECK(asi_direct_owner_save(old, &session, &state) ==
+                  ASI_DIRECT_SESSION_ERR_STATE);
+            CHECK(asi_direct_owner_flip_disable(old, &session) == 0);
+            CHECK(sim.shown == 0);
+        }
+        /* U14: the panel off: Windows' picture is not there either. */
+        CHECK(asi_direct_owner_panel_power(old, &session, &gate[n], 0) == 0);
+        CHECK(asi_direct_owner_save(old, &session, &state) ==
+              ASI_DIRECT_SESSION_ERR_STATE);
+        CHECK(asi_direct_owner_panel_power(old, &session, &gate[n], 1) == 0);
+        serve(100000);
+        reported = 60u + n;
+        CHECK(asi_direct_owner_set_brightness(old, &session, &gate[n], reported) == 0);
+        /* U12: the report of that level is still on its way. */
+        CHECK(async_head != async_tail && session.client.reported_nits != reported);
+
+        /* U5 */
+        CHECK(asi_direct_session_handover_ready(&session));
+        session.crashed = 1;
+        check_kept();
+        session.crashed = 0;
+        session.dcpep.call_pending = 1;
+        check_kept();
+        session.dcpep.call_pending = 0;
+        session.s2r_state = ASI_DIRECT_S2R_DOMAINS_OFF;
+        check_kept();
+        session.s2r_state = ASI_DIRECT_S2R_RUNNING;
+        session.scanout_opaque = &gate[n];
+        check_kept();
+        session.scanout_opaque = NULL;
+        session.dart_stopped = 1;
+        check_kept();
+        session.dart_stopped = 0;
+        session.streams[ASI_DIRECT_STREAM_SCANOUT].range_pending = 1;
+        check_kept();
+        session.streams[ASI_DIRECT_STREAM_SCANOUT].range_pending = 0;
+
+        CHECK(asi_direct_owner_save(old, &session, &state) == 0);
+        CHECK(state.panel_on && state.saved_nits == reported &&
+              state.kept[0].physical == SHADOW_PA && state.kept[1].physical == back);
+        words = sim.word_count;
+        bound = next_ops();
+        CHECK(asi_direct_session_adopt(&session, &bound, &next_calls[n],
+                                     &asi_dcp_board_j813, roots) ==
+              ASI_DIRECT_SESSION_ERR_STATE); /* it still has a driver */
+        CHECK(asi_direct_session_detach(&session) == 0);
+        /* U11: nothing of the last driver, its owner or this executable. */
+        CHECK(image_pointer(&session, sizeof(session), NULL, 0) == SIZE_MAX);
+        CHECK(image_pointer(&state, sizeof(state), NULL, 0) == SIZE_MAX);
+        for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) /* its mappings */
+            CHECK(session.config.roots[i] == NULL && session.dart[i].roots[0] == NULL);
+        memset(old, 0xa5, sizeof(*old));
+        memset(&gate[n], 0xa5, sizeof(gate[n]));
+
+        /* U16 and a driver that lacks something: refused, nothing bound. */
+        before = session;
+        other = asi_dcp_board_j813;
+        other.arena_base += UINT64_C(0x2000000);
+        CHECK(asi_direct_session_adopt(&session, &bound, &next_calls[n], &other,
+                                     roots) == ASI_DIRECT_SESSION_ERR_ARENA);
+        roots[ASI_DIRECT_STREAM_SCANOUT] = foreign_root;
+        CHECK(asi_direct_session_adopt(&session, &bound, &next_calls[n],
+                                     &asi_dcp_board_j813, roots) ==
+              ASI_DIRECT_SESSION_ERR_DART);
+        sim_roots(roots);
+        bound.prop_alloc = NULL;
+        CHECK(asi_direct_session_adopt(&session, &bound, &next_calls[n],
+                                     &asi_dcp_board_j813, roots) ==
+              ASI_DIRECT_SESSION_ERR_ARGUMENT);
+        CHECK(memcmp(&before, &session, sizeof(before)) == 0);
+        bound = next_ops();
+        CHECK(asi_direct_session_adopt(&session, &bound, &next_calls[n],
+                                     &asi_dcp_board_j813, roots) == 0);
+        CHECK(asi_direct_session_adopt(&session, &bound, &next_calls[n],
+                                     &asi_dcp_board_j813, roots) ==
+              ASI_DIRECT_SESSION_ERR_STATE); /* once */
+        for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++)
+            CHECK(session.dart[i].params == &ntasi_dart_params_t8110);
+        /* A surface that is not mapped where the record says. */
+        bad = state;
+        bad.kept[0].physical += PAGE;
+        CHECK(asi_direct_owner_adopt(next, &session, &gate[n + 1u], &bad) ==
+              ASI_DIRECT_SESSION_ERR_SCANOUT);
+        CHECK(asi_direct_owner_adopt(next, &session, &gate[n + 1u], &state) == 0);
+        CHECK(next->panel_on && next->saved_nits == reported);
+        CHECK(sim.word_count == words && sim.shown == 0); /* nothing was sent */
+
+        /* U12: what the firmware said in between is heard. */
+        CHECK(session.client.reported_nits != reported);
+        serve(100000);
+        CHECK(session.client.reported_nits == reported && next_calls[n] != 0);
+        /* A question of the firmware is answered by the driver that is there. */
+        next_wall_calls = 0;
+        async_enqueue("D209", (const uint8_t[1]){0}, 0, 8);
+        serve(100000);
+        CHECK(async_head == async_tail && next_wall_calls == 1);
+        /* The same memory, the same mapping: no table, no invalidate. */
+        live = live_allocations();
+        tables = sim.tables_allocated;
+        ranges = sim.range_calls;
+        CHECK(asi_direct_owner_attach_surfaces(next, &session, &gate[n + 1u],
+                                             SHADOW_PA, back, length, FB_W, FB_H,
+                                             FB_STRIDE) == 0);
+        CHECK(next->surface.iova == state.kept[0].iova && sim.shown == 0 &&
+              sim.last_present_nits == reported);
+        CHECK(sim.tables_allocated == tables && sim.range_calls == ranges &&
+              sim.sid0_inval_scanning == 0 && live_allocations() == live);
+        if (flips) {
+            CHECK(next->flip.enabled &&
+                  next->flip.buffer[1].iova == state.kept[1].iova);
+            flip_frame(next, 1, 1, 2, 2, &index, &copy);
+            CHECK(index == 1);
+        }
+        CHECK(next->kept[0].length == 0 && next->kept[1].length == 0);
+        CHECK(asi_direct_owner_set_brightness(next, &session, &gate[n + 1u], 90) == 0);
+        serve(100000);
+        CHECK(session.client.reported_nits == 90);
+        if (sim.violations != 0)
+            fprintf(stderr, "handover: %s\n", sim.first_violation);
+        CHECK(sim.violations == 0 && session.cpu_writes_refused == 0);
+    }
+
+    /* Memory no earlier driver had gets a mapping of its own. Last: it changes
+     * the display's tables while the panel is lit (item 69). */
+    CHECK(asi_direct_session_map_scanout(&session, fresh, PAGE, &iova) ==
+          ASI_DIRECT_SESSION_OK);
+    CHECK(translate(ASI_DIRECT_STREAM_SCANOUT, iova, &pa) == 0 && pa == fresh);
+    write_transcript(dir, flips ? "j813-session-handover-flips"
+                                : "j813-session-handover", &session);
+
+    /* A hibernation after the updates: the firmware starts again under the
+     * last driver, with roots in new pages (C1-C12). */
+    live = live_allocations();
+    sim_cold_boot(1);
+    sim_roots(roots);
+    CHECK(asi_direct_session_dart_resume_state(&session, roots) ==
+          ASI_DIRECT_DART_RESUME_COLD);
+    (void)asi_direct_session_restart_cold(&session, roots);
+    check_full_start_again("handover");
+    CHECK(asi_direct_owner_cold_restarted(&owner[2], &session, NULL) == 1);
+    CHECK(asi_direct_owner_panel_power(&owner[2], &session, &gate[2], 1) == 0);
+    CHECK(sim.last_present_nits == 90);
+    serve(100000);
+    CHECK(live_allocations() == live);
+    check_iboot_untouched();
+    if (sim.violations != 0)
+        fprintf(stderr, "handover: %s\n", sim.first_violation);
+    CHECK(sim.violations == 0 && session.cpu_writes_refused == 0);
+}
+
+/* U5, U14: the desktop shows its own frames when the update begins. The stop
+ * takes them off the panel and out of the DART; then the session can go. Four
+ * drivers one after another: nothing of a frame path stays for the next. */
+static void run_handover_from_frames(void)
+{
+    static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 16000};
+    static struct asi_direct_gate gate[4];
+    static struct asi_direct_owner owner[4];
+    static struct asi_direct_external b[4];
+    struct asi_direct_owner_state state;
+    struct asi_direct_session_ops bound;
+    struct apple_display_present_completion e;
+    uint64_t *roots[ASI_DIRECT_STREAM_COUNT];
+    uint64_t token[2], dva;
+    uint32_t id, retired;
+    unsigned live = 0, tables = 0;
+    unsigned windows = 0;
+
+    start_for_5d(&sc);
+    serve(100000);
+    memset(gate, 0, sizeof(gate));
+    memset(next_calls, 0, sizeof(next_calls));
+    memset(ext_expected, 0, sizeof(ext_expected));
+    for (unsigned n = 0; n < 4u; n++)
+        gate[n].arm = ASI_DIRECT_GATE_ARM_H;
+    CHECK(asi_direct_owner_init(&owner[0], &session, &gate[0], &boot_scanout) == 0);
+    CHECK(asi_direct_owner_attach_surface(&owner[0], &session, &gate[0], SHADOW_PA,
+                                        FB_W, FB_H, FB_STRIDE) == 0);
+    for (unsigned k = 0; k < 2u; k++) {
+        ext_expected[k].bytes = page_alloc((size_t)EXT_PAGES * PAGE);
+        ext_expected[k].seed = 0xc6000000u + k;
+        for (uint32_t n = 0; n < EXT_PAGES; n++) {
+            uint64_t pa = UINT64_C(0x10c00000000) + (uint64_t)k * 0x10000000u +
+                (uint64_t)(EXT_PAGES - n) * PAGE * 2u;
+            uint32_t *words = (uint32_t *)(void *)(ext_expected[k].bytes +
+                                                  (size_t)n * PAGE);
+            ext_expected[k].pages[n] = pa;
+            map_page(pa, (uint8_t *)(void *)words);
+            for (uint32_t w = 0; w < PAGE / 4u; w++)
+                words[w] = ext_word(ext_expected[k].seed, n, w);
+        }
+    }
+    sim_roots(roots);
+
+    for (unsigned n = 0; n < 4u; n++) {
+        asi_direct_external_init(&b[n]);
+        CHECK(asi_direct_external_acquire(&b[n], &session, &owner[n]) == 0);
+        for (unsigned k = 0; k < 2u; k++) {
+            CHECK(asi_direct_external_map(&b[n], ext_expected[k].pages, EXT_PAGES,
+                      FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888,
+                      &token[k], &dva) == 0);
+            ext_expected[k].dva = dva;
+        }
+        for (unsigned k = 0; k < 2u; k++) {
+            CHECK(external_submit(&b[n], token[k], owner[n].saved_nits, &id) == 0);
+            check_kept(); /* a frame on its way */
+            serve(20000);
+            CHECK(asi_direct_external_event(&b[n], &e) && e.swap_id == id &&
+                  b[n].current == token[k]);
+        }
+        /* A frame on the panel: nothing is given away yet. */
+        check_kept();
+        CHECK(asi_direct_external_stop_ready(&b[n], &owner[n]) ==
+              ASI_DIRECT_SESSION_ERR_BUSY);
+
+        CHECK(asi_direct_external_quiesce(&b[n], &session, &owner[n]) ==
+              ASI_DIRECT_SESSION_ERR_BUSY);
+        serve(20000);
+        CHECK(asi_direct_external_event(&b[n], &e) && b[n].current == 0);
+        CHECK(asi_direct_external_quiesce(&b[n], &session, &owner[n]) == 0);
+        check_kept(); /* its frames are still mapped */
+        for (unsigned k = 0; k < 2u; k++) {
+            CHECK(asi_direct_external_retired(&b[n], token[k], &retired) == 0 && retired);
+            CHECK(asi_direct_external_unmap(&b[n], token[k]) == 0);
+        }
+        CHECK(asi_direct_external_stop_ready(&b[n], &owner[n]) == 0);
+
+        /* As much memory and as many tables as after the first driver. */
+        if (n == 0u) {
+            live = live_allocations();
+            tables = sim.tables_allocated;
+            windows = session.dart[ASI_DIRECT_STREAM_SCANOUT].window_count;
+        }
+        CHECK(live_allocations() == live && sim.tables_allocated == tables &&
+              session.dart[ASI_DIRECT_STREAM_SCANOUT].window_count == windows);
+        CHECK(sim.violations == 0 && session.whole_sid0 == 0);
+        if (n == 3u)
+            break;
+
+        CHECK(asi_direct_session_handover_ready(&session));
+        CHECK(asi_direct_owner_save(&owner[n], &session, &state) == 0);
+        CHECK(state.kept[0].physical == SHADOW_PA && state.panel_on);
+        CHECK(asi_direct_session_detach(&session) == 0);
+        CHECK(image_pointer(&session, sizeof(session), NULL, 0) == SIZE_MAX);
+        memset(&owner[n], 0xa5, sizeof(owner[n]));
+        memset(&gate[n], 0xa5, sizeof(gate[n]));
+        memset(&b[n], 0xa5, sizeof(b[n]));
+        bound = next_ops();
+        CHECK(asi_direct_session_adopt(&session, &bound, &next_calls[n],
+                                     &asi_dcp_board_j813, roots) == 0);
+        CHECK(asi_direct_owner_adopt(&owner[n + 1u], &session, &gate[n + 1u],
+                                   &state) == 0);
+        CHECK(asi_direct_owner_attach_surface(&owner[n + 1u], &session,
+                                            &gate[n + 1u], SHADOW_PA, FB_W, FB_H,
+                                            FB_STRIDE) == 0);
+        serve(100000);
+    }
+    check_iboot_untouched();
+    for (unsigned k = 0; k < 2u; k++) {
+        for (uint32_t n = 0; n < EXT_PAGES; n++)
+            unmap_page(ext_expected[k].pages[n]);
+        free(ext_expected[k].bytes);
+    }
+    memset(ext_expected, 0, sizeof(ext_expected));
+}
+
 /* P2: the domains' own words decide, and what the image remembers of an S2R
  * only names who lowered them. */
 static void run_resume_power(void)
@@ -6079,6 +6438,9 @@ int main(int argc, char **argv)
         run_external_scanout(dir, fault);
     run_external_brightness_and_sleep();
     run_resume_power();
+    run_handover(dir, 0);
+    run_handover(dir, 1);
+    run_handover_from_frames();
     run_cold_restart(dir);
     run_cold_restart_refused();
     run_cold_restart_fails();
