@@ -878,8 +878,16 @@ UpdateStandbyEpoch(BOOLEAN UpdateDisplay, BOOLEAN NewDisplayOff,
 
     KeAcquireSpinLock(&gSleepLock, &oldIrql);
     wasClamped = AppleCpuFreqSleepShouldClampMinOpp(&gSleep) ? TRUE : FALSE;
-    dispOff = UpdateDisplay ? NewDisplayOff : gSleep.DisplayOff;
-    lpe = UpdateLpe ? NewLowPowerEpoch : gSleep.LowPowerEpoch;
+    if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0) {
+        /* While entering Sx or before PO_CB_SYSTEM_STATE_LOCK(1) finishes S4
+         * resume, never arm AuraSleep/Standby or start a SocGate epoch with
+         * stale pre-hibernate state; only allow disarming an active epoch. */
+        dispOff = FALSE;
+        lpe = FALSE;
+    } else {
+        dispOff = UpdateDisplay ? NewDisplayOff : gSleep.DisplayOff;
+        lpe = UpdateLpe ? NewLowPowerEpoch : gSleep.LowPowerEpoch;
+    }
     act = AppleCpuFreqSleepUpdateEpoch(&gSleep, dispOff ? true : false,
                                        lpe ? true : false);
     if (act == APPLE_CPUFREQ_SLEEP_ACT_SOC_PREPARE) {
@@ -934,13 +942,15 @@ UpdateStandbyEpoch(BOOLEAN UpdateDisplay, BOOLEAN NewDisplayOff,
     InterlockedExchange(&gStandbyDisplayOff, dispOff ? 1 : 0);
     InterlockedExchange(&gLowPowerEpoch, lpe ? 1 : 0);
 
-    if (clampNow) {
-        ClampAllDomainsMinOpp();
-    } else {
-        if (wasClamped)
-            RestoreAllDomainsOpp();
-        if (wakeThread)
-            (VOID)KeSetEvent(&gThermalWakeEvent, IO_NO_INCREMENT, FALSE);
+    if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) == 0) {
+        if (clampNow) {
+            ClampAllDomainsMinOpp();
+        } else {
+            if (wasClamped)
+                RestoreAllDomainsOpp();
+            if (wakeThread)
+                (VOID)KeSetEvent(&gThermalWakeEvent, IO_NO_INCREMENT, FALSE);
+        }
     }
     return act != APPLE_CPUFREQ_SLEEP_ACT_NONE;
 }
@@ -1000,6 +1010,8 @@ PepDeviceNotify(ULONG Notification, PVOID Data)
     if (Notification == APPLE_PEP_DPM_LOW_POWER_EPOCH) {
         const APPLE_PEP_LOW_POWER_EPOCH *p =
             (const APPLE_PEP_LOW_POWER_EPOCH *)Data;
+        if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0)
+            return TRUE;
         (VOID)UpdateStandbyEpoch(FALSE, FALSE, TRUE, p->LowPowerEpoch ? TRUE : FALSE);
         return TRUE;
     }
@@ -2400,6 +2412,8 @@ ConsoleDisplayCallback(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOI
     UNREFERENCED_PARAMETER(SettingGuid);
     UNREFERENCED_PARAMETER(Context);
     if (Value == NULL || ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0)
         return STATUS_SUCCESS;
     off = (*(const ULONG *)Value == 0u) ? TRUE : FALSE;   /* dimmed (2) counts as on */
     changed = UpdateStandbyEpoch(TRUE, off, FALSE, FALSE);

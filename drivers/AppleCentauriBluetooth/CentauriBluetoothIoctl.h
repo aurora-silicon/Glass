@@ -22,6 +22,9 @@ typedef struct _CEN_BT_DIAGNOSTIC {
      * TxRefused packets a reader offered that were not for the current link. */
     ULONG ScoUp, ScoLinks, ScoTxPackets, ScoRxPackets;
     ULONG ScoRxStale, ScoRxOverwritten, ScoTxRefused, ScoMalformed;
+    /* Appended: looks at the rings and the wait before the next one, events
+     * that were scan reports, connections. */
+    ULONG Looks, NextLookMs, ScanReportEvents, LinksUp;
 } CEN_BT_DIAGNOSTIC;
 
 /* Voice data for an audio driver serving the HFP HCI bypass. Kernel callers

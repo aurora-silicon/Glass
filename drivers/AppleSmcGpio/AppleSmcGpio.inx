@@ -80,7 +80,9 @@ Provider = %ProviderName%
 ;   SMC buffer (AURASTBY op 7, winsleep=5), so the thermal poll keeps its cadence otherwise.
 ; 0.7.12.0: the firmware's OSLog write count is echoed, as in Linux; one left
 ;   unanswered keeps the SMC from going idle for a SoC sleep.
-DriverVer = 12/27/2026,0.7.13.6
+; 0.7.14.0: a charge limit no longer switches the forced discharge on, and the
+;   last one set in Windows is put back after a restart.
+DriverVer = 12/27/2026,0.7.14.0
 CatalogFile = AppleSmcGpio.cat
 PnpLockdown = 1
 

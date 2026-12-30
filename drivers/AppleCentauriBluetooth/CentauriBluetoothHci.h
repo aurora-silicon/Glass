@@ -42,6 +42,7 @@ typedef struct _CEN_BT_HCI {
     uint16_t SyncWire, SyncStandard; /* same for a synchronous setup */
     CEN_BT_LINK Links[CEN_BT_LINKS]; /* ACL links of an extended type */
     uint8_t LinkType[4096]; /* by handle: 0 none, 1 BR/EDR, 2 LE */
+    uint32_t LinksUp;       /* handles with a type */
     CEN_BT_SCO_LINK Sco;
     uint32_t ExtendedLinks, ExtendedSyncs, BufferClamps;
     uint32_t AcceptListScans, AcceptListConnects;
@@ -58,6 +59,25 @@ size_t CenBtPrepareCommand(CEN_BT_HCI *Hci, uint8_t *Packet, size_t Length, size
 /* Rewrite an event in place for the stack and track links. */
 void CenBtNormalizeEvent(CEN_BT_HCI *Hci, uint8_t *Packet, size_t Length);
 CEN_BT_REPORT_COUNTS CenBtNormalizeScanReports(uint8_t *Data, size_t Length);
+/* Nonzero for an LE advertising report. While the stack scans, these arrive
+ * without end and say nothing about traffic to come. */
+int CenBtScanReport(const uint8_t *Packet, size_t Length);
+/* The radio raises no interrupt for its rings (Linux polls them as well): how
+ * long to wait before looking again, in ms.
+ * IdleMs  since the last packet for the stack or from it other than a scan report
+ * Linked  a connection exists
+ * Reports scan reports found by this look
+ * Without a connection the first event may wait, as on Linux, but scan reports
+ * must not fill the event ring (16 buffers): the more there were, the sooner
+ * the next look. Waits up to CEN_BT_POLL_FINE need the high-resolution timer. */
+#define CEN_BT_POLL_GRACE  100u
+#define CEN_BT_POLL_ACTIVE   1u
+#define CEN_BT_POLL_BURST    5u
+#define CEN_BT_POLL_LINKED   8u
+#define CEN_BT_POLL_FINE     8u
+#define CEN_BT_POLL_SCAN    20u
+#define CEN_BT_POLL_IDLE    50u
+uint32_t CenBtPollDelay(uint64_t IdleMs, int Linked, uint32_t Reports);
 /* HCI length of a received ring payload of Wire bytes; 0 if malformed. */
 size_t CenBtEventLength(const uint8_t *Packet, size_t Wire);
 size_t CenBtAclLength(const uint8_t *Packet, size_t Wire);

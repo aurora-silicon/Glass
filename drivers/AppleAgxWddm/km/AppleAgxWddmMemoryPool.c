@@ -2619,7 +2619,8 @@ static VOID AgxwShadowCopyWorkerProc(_In_ PVOID Context)
             break;
         if (w->SliceStart[idx] < w->SliceEnd[idx]) {
             AgxwShadowCopySlice(w->SourceMapping, w->Items,
-                                w->SliceStart[idx], w->SliceEnd[idx]);
+                                w->SliceStart[idx], w->SliceEnd[idx],
+                                w->SkipClean);
             __dsb(_ARM64_BARRIER_SY);
         }
         if (InterlockedDecrement(&w->Remaining) == 0)
@@ -3847,10 +3848,14 @@ NTSTATUS AgxwMemoryCopySourceIntoShadowLocked(
         (PUCHAR)Backing->CpuAddress, (const UCHAR *)source_mapping);
     AgxwMemorySourceAliasUnmapLocked(
         Adapter, Alias, source_mapping, 0u);
-    if (Backing->CacheType == MmCached)
-        AgxwCleanDcachePoc(Backing->CpuAddress, NTASI_AGX_BO_UAT_PAGE_SIZE);
-    else
+    if (Backing->CacheType == MmCached) {
+        if (!AgxwSkipDirectFlush(Adapter))
+            AgxwCleanDcachePoc(Backing->CpuAddress, NTASI_AGX_BO_UAT_PAGE_SIZE);
+        else
+            __dsb(_ARM64_BARRIER_SY);
+    } else {
         __dsb(_ARM64_BARRIER_SY);
+    }
 #else
     if (Alias->CacheType == MmCached)
         KeFlushIoBuffers(Alias->Mdl, FALSE, TRUE);
@@ -4082,11 +4087,13 @@ NTSTATUS AgxwMemoryCopyShadowBytesToSourcePageLocked(
         Adapter, alias, 0u);
     if (source_mapping == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
-    if (backing->CacheType == MmCached)
-        AgxwCleanInvalDcachePoc(
-            backing->CpuAddress, NTASI_AGX_BO_UAT_PAGE_SIZE);
-    else
+    if (backing->CacheType == MmCached) {
+        if (!AgxwSkipDirectFlush(Adapter))
+            AgxwCleanInvalDcachePoc(
+                backing->CpuAddress, NTASI_AGX_BO_UAT_PAGE_SIZE);
+    } else {
         KeFlushIoBuffers(backing->Mdl, TRUE, TRUE);
+    }
     if (alias->CacheType != MmCached) {
         KeFlushIoBuffers(alias->Mdl, TRUE, TRUE);
     }
@@ -4141,10 +4148,12 @@ NTSTATUS AgxwMemoryCopyShadowRunToSourceLocked(
         if (run >= 2u) {
             SIZE_T bytes = run * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE;
 
-            if (batch.BackingAlias.CacheType == MmCached)
-                AgxwCleanInvalDcachePoc(batch.BackingMapping, bytes);
-            else
+            if (batch.BackingAlias.CacheType == MmCached) {
+                if (!AgxwSkipDirectFlush(Adapter))
+                    AgxwCleanInvalDcachePoc(batch.BackingMapping, bytes);
+            } else {
                 KeFlushIoBuffers(batch.BackingMdl, TRUE, TRUE);
+            }
             if (batch.Alias.CacheType != MmCached)
                 KeFlushIoBuffers(batch.Alias.Mdl, TRUE, TRUE);
             KeMemoryBarrier();
