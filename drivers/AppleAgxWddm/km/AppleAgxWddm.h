@@ -5757,6 +5757,7 @@ BOOLEAN AgxwG17SessionPrewarmQuiesce(PAGXW_ADAPTER Adapter);
  * J813NoProducerRefused[kind]) and returns STATUS_NOT_SUPPORTED. */
 /* Stage E (FP23): delete Parameters\DcpSessionArm and \DcpProbeArm. */
 VOID AgxwUnifiedDeleteDcpArms(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwUnifiedStartAllowed(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwUnifiedNoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
                                   const struct agxw_submit_private *Private, uint32_t PrivateBytes,
                                   UINT SubmissionFenceId);

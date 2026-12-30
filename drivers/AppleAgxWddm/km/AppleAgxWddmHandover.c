@@ -194,6 +194,11 @@ BOOLEAN AgxwHandoverQuery(PAGXW_ADAPTER Adapter)
         HANDOVER_LEAVE(Adapter, HANDOVER_STEP_STATE, STATUS_NOT_SUPPORTED, 0);
         return FALSE;
     }
+    if (!AgxwUnifiedStartAllowed(Adapter)) /* U22 */
+    {
+        HANDOVER_LEAVE(Adapter, HANDOVER_STEP_STATE, STATUS_ACCESS_DENIED, 4);
+        return FALSE;
+    }
     /* U5: a context that shows nothing is kept by its stop, not handed over. */
     if (!AgxwIsUnifiedOwner(Adapter) || !Adapter->Started || Adapter->Stopping ||
         !Adapter->DisplayStarted || Adapter->J813UnifiedKept || !Adapter->J813UnifiedShown)
@@ -503,7 +508,9 @@ NTSTATUS AgxwHandoverStarted(PAGXW_ADAPTER Adapter, NTSTATUS Status)
     if (!NT_SUCCESS(Status))
     {
         /* Handover stays set: the interrupt routine reads on, and the remove
-         * keeps this context and what it was given (AgxwUnifiedKeepContext). */
+         * keeps this context and what it was given (AgxwUnifiedKeepContext).
+         * What it reads is for nobody any more (U17). */
+        AgxwG17IrqSilence(Adapter);
         HANDOVER_ARRIVE(Adapter, HANDOVER_STEP_START, Status, 0);
         return STATUS_PNP_REBOOT_REQUIRED;
     }
