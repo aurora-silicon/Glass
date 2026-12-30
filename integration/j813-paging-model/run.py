@@ -403,7 +403,9 @@ LOST_OPTIONAL_FUNCTIONS = ['AgxwG17rHaltLocked', 'AgxwG17rNoteWalkedLocked', 'Ag
                            # The draw that waits for the shader helper page.
                            'AgxwG17rHelperPageReadyLocked', 'AgxwG17rHelperHoldEndLocked',
                            'AgxwG17rHelperHoldLocked', 'AgxwG17RenderProcessHeldLocked',
-                           'AgxwG17rFirstRenderRefusedLocked']
+                           'AgxwG17rFirstRenderRefusedLocked',
+                           # The memory speed floor's report after the last work.
+                           'AgxwG17rReportWorkEndLocked']
 LOST_TYPES = ['AGXW_G17R_PENDING_SUBMIT', 'AGXW_G17R_PARSED_CMD', 'AGXW_G17R_INFLIGHT_SLOT',
               'AGXW_G17R_VM', 'AGXW_G17R_TABLE', 'AGXW_LEAF_EDIT', 'AGXW_G17R_STATE',
               'AGXW_G17R_RECOVERY_RECORD', 'AGXW_G17R_HALT_CH1', 'AGXW_G17R_HALT_SNAPSHOT']
