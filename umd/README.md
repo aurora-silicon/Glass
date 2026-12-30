@@ -1,8 +1,11 @@
-# Aurora D3D11 UMD
+# Optional Triton D3D11 backend
 
-Aurora's ARM64 user-mode display driver bridges the Windows D3D11 DDI to a
-renamed DXVK backend running on Honeykrisp. It is paired with AppleAgxWddm;
-neither component is useful as a standalone display stack.
+Glass defaults to the [native Mesa D3D11 driver](../integration/agx-native-d3d11/).
+This directory builds the optional `AuroraD3D11Triton.dll` path through DXVK and
+Borealis. To reproduce that path, use `AGX_WDDM_D3D11_BACKEND=triton` for
+the package, signing and verification steps. The diagnostic `AuroraD3D11.dll`
+built here has the same filename as the native driver. Keep their output
+directories separate.
 
 ## Status
 
@@ -20,13 +23,13 @@ The current build:
 Offscreen compute and raster are live on AppleAgxWddm. Present-bound resources
 first attempt a zero-copy runtime-owned D3DKMT allocation: Triton asks dxgkrnl
 to allocate it, DXVK imports the process-local handle through Aurora's private
-interop extension as a Vulkan linear image, and Honeykrisp borrows it without
+interop extension as a Vulkan linear image, and Borealis borrows it without
 taking destroy ownership. Direct scanout is admitted only when Vulkan reports
 offset zero and a row pitch equal to `width * 4`; Triton then waits for a real
 GPU fence before handing that allocation to `pfnPresentCb`.
 Some runtime allocations are scoped to the outer D3D device and cannot be
 rebound by DXVK's nested device. That case uses a functional fallback: render
-on Honeykrisp, read back through a staging texture, Lock2 the runtime-owned
+on Borealis, read back through a staging texture, Lock2 the runtime-owned
 writeback allocation, copy exact rows, then submit that allocation through
 `pfnPresentCb`. Shared/opened resources still require a real external-memory
 alias and fail closed for unsupported shapes.
@@ -38,13 +41,13 @@ system d3d11.dll
   -> AuroraD3D11Triton.dll      D3D11 DDI / DXGI callbacks
   -> dxvk_d3d11.dll             D3D11 implementation
   -> dxvk_dxgi.dll              Vulkan adapter/device selection
-  -> Honeykrisp                 Vulkan on AGX
+  -> Borealis                 Vulkan on AGX
   -> D3DKMT / dxgkrnl
   -> AppleAgxWddm               WDDM allocation and submission owner
 ```
 
 Triton supplies the reusable DDI-to-D3D11 bridge. DXVK supplies the D3D11 and
-DXGI implementation. Honeykrisp supplies the AGX Vulkan backend. Aurora owns
+DXGI implementation. Borealis supplies the AGX Vulkan backend. Aurora owns
 the Windows resource, present, registration, packaging, and security seams.
 
 The older Mesa `d3d10umd` investigation established that Windows ARM64 still
@@ -69,7 +72,7 @@ There must be one allocation model for one GPU:
 
 - the D3D runtime allocates through D3DKMT/dxgkrnl;
 - AppleAgxWddm owns the WDDM allocation;
-- Honeykrisp imports/exports shared allocations through Win32 external-memory
+- Borealis imports/exports shared allocations through Win32 external-memory
   handles and attempts to borrow the runtime's process-local present storage;
 - the UMD retains a measured, tightly packed linear alias when available and
   gates its present on GPU completion; otherwise it copies GPU-complete pixels
@@ -85,7 +88,7 @@ The present bridge deliberately does not call `D3DKMTShareObjects`: a swapchain
 backbuffer allocation is not necessarily created with `NtSecuritySharing`, so
 sharing the bare allocation can fail even within one process. Instead, the
 private DXVK interop method carries the validated process-local D3DKMT
-allocation handle into Honeykrisp using a tagged KMT import. Honeykrisp creates
+allocation handle into Borealis using a tagged KMT import. Borealis creates
 only the Vulkan/GPU-VA wrapper and never destroys the borrowed allocation.
 If dxgkrnl refuses that cross-device binding, DXVK fails closed instead of
 dereferencing a null image allocation, and Triton selects the staging-copy

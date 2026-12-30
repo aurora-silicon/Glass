@@ -5035,7 +5035,7 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
                 NTSTATUS suspendStatus =
                     AgxwG17RenderSuspend(adapter, shouldPowerOffGpu);
                 if (!NT_SUCCESS(suspendStatus)) {
-                    (VOID)AgxwG17RenderStopThermal(adapter);
+                    AgxwG17RenderStopThermal(adapter);
                     if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {
                         KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)adapter,
                                      (ULONG_PTR)DevicePowerState,
@@ -5045,8 +5045,12 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
                 }
             } else {
                 if (AgxwUsesAgx3Backend(adapter)) {
-                    (VOID)AgxwG17RenderSuspend(adapter, FALSE);
-                    (VOID)AgxwG17RenderStopThermal(adapter);
+                    /* A hard shutdown has no D0 return. Stop the unified
+                     * firmware and drain the mailbox IRQs before the power
+                     * domains go away, as on fast startup. Keep the final
+                     * fail-stop below even if the bounded drain times out. */
+                    (VOID)AgxwG17RenderSuspend(adapter, TRUE);
+                    AgxwG17RenderStopThermal(adapter);
                 }
                 if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {
                     KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)adapter,

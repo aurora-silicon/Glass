@@ -408,12 +408,10 @@ class InfParserAndRoleTests(unittest.TestCase):
                 "AppleAgxWddm.cat",
                 [
                     "AppleAgxWddm.sys",
-                    "AuroraD3D11Triton.dll",
+                    "AuroraD3D11.dll",
                     "AuroraD3D12.dll",
                     "AuroraD3D12_arm64.dll",
                     "AuroraD3D12_ec.dll",
-                    "dxvk_d3d11.dll",
-                    "dxvk_dxgi.dll",
                     "vulkan_asahi.dll",
                     "asahi_d3dkmt_icd.json",
                 ],

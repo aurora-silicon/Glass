@@ -379,15 +379,21 @@ static __forceinline BOOLEAN AgxwIsG18gAdapter(const AGXW_ADAPTER *Adapter)
 
 /* ---- 0.45.0.0 Pillar 1: G17 hardware GPU completion IRQ & SPSC rings -------------- */
 
-#define AGXW_G17_IRQ_RING_SLOTS 256u
+/* The first consumer can be delayed by display takeover. Keep room for a
+ * startup burst of more than 390 messages without extending DIRQL work. */
+#define AGXW_G17_IRQ_RING_SLOTS 512u
 #define AGXW_G17_IRQ_RING_MASK (AGXW_G17_IRQ_RING_SLOTS - 1u)
 #define AGXW_G17_IRQ_DRAIN_LIMIT 64u
 /* G17IrqArmed while the session is held for a SoC sleep. */
 #define AGXW_G17_IRQ_HELD 3
+/* Both nonzero phases inhibit DPCs. Only the handshake needs every app
+ * endpoint reply (including initdata acknowledgements on EP 0x20). */
+#define AGXW_G17_IRQ_HANDSHAKE 1
+#define AGXW_G17_IRQ_WAIT_CONSUMER 2
 /* Secondary GFX1 mailbox emits high-rate periodic perf/telemetry notifications
  * on app endpoints (>= 0x20) that never carry GPU completion stamps. Coalesce
- * GFX1-only DPC wakes until the ring reaches this depth (leaving 224 slots of
- * headroom) while always waking immediately for GFX (role 0) completions or
+ * GFX1-only DPC wakes until the ring reaches this depth while always waking immediately for
+ * GFX (role 0) completions or
  * any RTKit system/crash endpoint (< 0x20). */
 #define AGXW_G17_GFX1_WAKE_WATERMARK 32u
 #define AGXW_G17_I2A_CONTROL 0x8114u
@@ -476,7 +482,7 @@ static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LO
     ULONG count = 0u;
     BOOLEAN claimed = FALSE;
     BOOLEAN wake = FALSE;
-    BOOLEAN in_boot;
+    LONG boot_phase;
 
     if (Adapter == NULL || Role >= AGXW_G17_ROLES)
         return FALSE;
@@ -485,7 +491,7 @@ static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LO
     if (base == NULL || rings == NULL)
         return FALSE;
     ring = &rings[Role];
-    in_boot = InterlockedCompareExchange(&Adapter->G17IrqInBoot, 0, 0) != 0;
+    boot_phase = InterlockedCompareExchange(&Adapter->G17IrqInBoot, 0, 0);
     /* Non-blocking per-role exclusion: never spin at DIRQL (deadlock-free
      * even if two line interrupts preempt each other on the same CPU). */
     if (InterlockedCompareExchange(&ring->ProducerBusy, 1, 0) != 0)
@@ -523,7 +529,8 @@ static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LO
              * without pushing to G17IrqRings[1], issuing dsb sy, or triggering
              * watermark DPC wakes. On G18G, keep up to 32 buffered GFX1 reports
              * so stats-ring telemetry updates remain fresh without waking DPC. */
-            if (!in_boot && Role == AGXW_G17_ROLE_GFX1 && ep >= 0x20u)
+            if (boot_phase != AGXW_G17_IRQ_HANDSHAKE &&
+                Role == AGXW_G17_ROLE_GFX1 && ep >= 0x20u)
             {
                 if (!is_g18g || AgxwG17IrqRingDepth(ring) >= 32u)
                     continue;
@@ -533,7 +540,7 @@ static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LO
              * well as completions. Always wake the completion DPC immediately,
              * and coalesce duplicate ring-service wakes once the ring already has
              * pending wakes so periodic statistics never overflow G17IrqRings[0]. */
-            if (!in_boot && AgxwIsSingleAscUnifiedOwner(Adapter) &&
+            if (boot_phase != AGXW_G17_IRQ_HANDSHAKE && AgxwIsSingleAscUnifiedOwner(Adapter) &&
                 Role == AGXW_G17_ROLE_GFX && ep == 0x20u &&
                 low == UINT64_C(0x0042000000000000))
             {
@@ -560,7 +567,7 @@ static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LO
                     /* Stamp G17LastIrqQpc BEFORE advancing ring->Tail so any
                      * consumer that pops this entry sees the stamp and clears
                      * it if drained within an already-running service pass. */
-                    if (!in_boot && Role == AGXW_G17_ROLE_GFX)
+                    if (boot_phase == 0 && Role == AGXW_G17_ROLE_GFX)
                         (VOID)InterlockedCompareExchange64(
                             &Adapter->G17LastIrqQpc, AgxwQpcAnyIrql(), 0);
                     __dsb(_ARM64_BARRIER_SY);
@@ -1101,7 +1108,7 @@ static VOID AgxwG17IrqRestart(PAGXW_ADAPTER Adapter)
     if (Adapter->G17IrqRings != NULL)
         RtlZeroMemory(Adapter->G17IrqRings, sizeof(AGXW_G17_IRQ_RING) * AGXW_G17_ROLES);
     if (Adapter->J813InterruptCount != 0u)
-        (VOID)InterlockedExchange(&Adapter->G17IrqInBoot, 1);
+        (VOID)InterlockedExchange(&Adapter->G17IrqInBoot, AGXW_G17_IRQ_HANDSHAKE);
     __dsb(_ARM64_BARRIER_SY);
 }
 
@@ -2675,7 +2682,7 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
                 ? NULL
                 : (p->config.is_g18g != 0u ? p->windows[AGXW_G18_WINDOW_MBOX_GFX1]
                                            : p->windows[AGXW_G17_WINDOW_GFX1]);
-        (VOID)InterlockedExchange(&Adapter->G17IrqInBoot, 1);
+        (VOID)InterlockedExchange(&Adapter->G17IrqInBoot, AGXW_G17_IRQ_HANDSHAKE);
         __dsb(_ARM64_BARRIER_SY);
     }
     if (!AgxwG17SessionLowerRoot(p))
@@ -2756,6 +2763,12 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     g_AgxwG17Live = p;
     result = agxw_g17_boot_run(&p->boot, &bound, &p->config);
     g_AgxwG17Live = NULL;
+    /* No more synchronous boot replies. Apply the existing runtime telemetry
+     * policy before registry flushes, pool setup and display takeover, but
+     * keep DPC delivery gated until AgxwG17BackendStart has a consumer. */
+    if (result == AGXW_G17_BOOT_OK)
+        (VOID)InterlockedCompareExchange(&Adapter->G17IrqInBoot, AGXW_G17_IRQ_WAIT_CONSUMER,
+                                         AGXW_G17_IRQ_HANDSHAKE);
     (VOID)ExSetTimerResolution(0u, FALSE);
     status = result == AGXW_G17_BOOT_OK ? AGXW_G17_STATUS_RUNNING : AGXW_G17_STATUS_FAILED;
     AgxwG17Persist(Adapter, p, status);
@@ -3197,7 +3210,7 @@ NTSTATUS AgxwG17SessionColdRestartLocked(PAGXW_ADAPTER Adapter)
     if (Adapter->G17IrqRings != NULL)
         RtlZeroMemory(Adapter->G17IrqRings, sizeof(AGXW_G17_IRQ_RING) * AGXW_G17_ROLES);
     if (Adapter->J813InterruptCount != 0u)
-        (VOID)InterlockedExchange(&Adapter->G17IrqInBoot, 1);
+        (VOID)InterlockedExchange(&Adapter->G17IrqInBoot, AGXW_G17_IRQ_HANDSHAKE);
     __dsb(_ARM64_BARRIER_SY);
     /* The floor votes went with the power: forget them, do not restore them. */
     agxw_g17_pmc_init(&p->pmc, NULL);
