@@ -417,13 +417,16 @@ static void in_the_middle_of_an_open(void)
 
 /* H2, H7, H8: callers, one owner and the PnP manager at the same time */
 static atomic_bool stop;
+static atomic_long calls_done, removals;
 
 static void *caller(void *p)
 {
     long done = 0;
     while (!atomic_load(&stop))
-        if (call(p) == 1)
+        if (call(p) == 1) {
             done++;
+            atomic_fetch_add(&calls_done, 1);
+        }
     return (void *)done;
 }
 static void *pnp(void *p)
@@ -446,6 +449,7 @@ static void *pnp(void *p)
             take_away(dev);
         }
         removed++;
+        atomic_fetch_add(&removals, 1);
         pthread_mutex_lock(&big);
         dev->present = true;
         pthread_mutex_unlock(&big);
@@ -467,7 +471,8 @@ static void all_at_once(void)
     pthread_create(&threads[0], NULL, caller, h);
     pthread_create(&threads[1], NULL, caller, h);
     pthread_create(&threads[2], NULL, pnp, &a);
-    for (i = 0; i < 20000; i++) {
+    /* On a busy machine the others may not have had their turn by then. */
+    for (i = 0; i < 20000 || atomic_load(&removals) < 100 || atomic_load(&calls_done) < 100; i++) {
         (void)open_it(h);
         if (i % 5 == 0)
             AppleDeviceHandleDrop(h);
