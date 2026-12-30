@@ -894,6 +894,11 @@ int asi_direct_external_stop_ready(struct asi_direct_external *b,
     o->surface_physical = b->restore_physical;
     return 0;
 }
+int asi_direct_external_quiesce_waits(const struct asi_direct_external *b)
+{
+    return b != NULL && b->closing && !b->closed && healthy(b) &&
+           (b->pending || b->cursor_pending || b->event_ready);
+}
 int asi_direct_external_can_stop(const struct asi_direct_external *b,
     const struct asi_direct_session *s, const struct asi_direct_owner *o)
 {
