@@ -4335,7 +4335,7 @@ typedef struct _AGXW_ADAPTER {
      * 0x5be30; all earlier crash-decoder offsets unchanged). */
     ULONG J813InterruptCount;
     volatile LONG G17IrqArmed;          /* 0=off/unmapped, 1=active, 2=silence-discard, 3=held for a SoC sleep */
-    volatile LONG G17IrqInBoot;         /* 1 during AgxwG17BootSession, 0 in runtime */
+    volatile LONG G17IrqInBoot;         /* 1 handshake, 2 waiting for consumer, 0 runtime */
     volatile LONG G17IrqOverflow;
     volatile LONG G17IrqMessages[2];    /* [0]=GFX (AIC 1126), [1]=GFX1 (AIC 1130) */
     volatile LONG G17IrqWakeDpc;
