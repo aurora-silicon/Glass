@@ -36,6 +36,7 @@
 #include "../../common/dcp/AppleDcpExtBridge.h"
 #include "../../include/AppleSocSleepGate.h"
 #include "AppleDisplayExtSleepCore.h"
+#include "AppleDisplayExtHandoverCore.h"
 
 #define DISPEXT_TAG 'txED'
 
@@ -534,6 +535,7 @@ static uint32_t DispExtMbpsToRateEnum(uint32_t Mbps)
 #define DISPEXT_ALLOC_KIND_CONTIG       0ULL
 #define DISPEXT_ALLOC_KIND_SINGLE_MDL   1ULL
 #define DISPEXT_ALLOC_KIND_CHUNKED_MDL  2ULL
+#define DISPEXT_ALLOC_KIND_ADOPTED      3ULL    /* pages of an earlier driver: mapped here, not ours to free */
 #define DISPEXT_SMALL_CONTIG_LIMIT      (256u * 1024u)
 
 typedef struct _DISPEXT_ALLOC_BACKING {
@@ -561,7 +563,7 @@ static VOID DispExtFreeBacking(_In_opt_ DISPEXT_ALLOC_BACKING *Backing)
             MmFreePagesFromMdl(Backing->Mdl);
             ExFreePool(Backing->Mdl);
         }
-    } else if (Backing->Kind == DISPEXT_ALLOC_KIND_CHUNKED_MDL) {
+    } else {
         if (Backing->MappedVa != NULL && Backing->Mdl != NULL) {
             MmUnmapLockedPages(Backing->MappedVa, Backing->Mdl);
         }
@@ -585,6 +587,36 @@ static VOID DispExtFreeBacking(_In_opt_ DISPEXT_ALLOC_BACKING *Backing)
         }
     }
     ExFreePoolWithTag(Backing, DISPEXT_TAG);
+}
+
+/* Map 16 KiB pages as one piece, through an MDL of the backing. */
+static BOOLEAN DispExtStitchPages(
+    _Inout_ DISPEXT_ALLOC_BACKING *Backing,
+    _In_reads_(Pages) const uint64_t *PhysPages,
+    _In_ size_t Pages)
+{
+    const ULONG PagesPerDart = (ULONG)(DISPEXT_DART_PAGE_SIZE / PAGE_SIZE);
+    PPFN_NUMBER Pfns;
+    size_t i;
+
+    Backing->Mdl = IoAllocateMdl(NULL, (ULONG)(Pages * DISPEXT_DART_PAGE_SIZE), FALSE, FALSE, NULL);
+    if (Backing->Mdl == NULL) {
+        return FALSE;
+    }
+    Backing->Mdl->MdlFlags |= MDL_PAGES_LOCKED;
+    Pfns = MmGetMdlPfnArray(Backing->Mdl);
+    for (i = 0; i < Pages; i++) {
+        PFN_NUMBER BasePfn = (PFN_NUMBER)(PhysPages[i] >> PAGE_SHIFT);
+        ULONG Sub;
+
+        for (Sub = 0; Sub < PagesPerDart; Sub++) {
+            *Pfns++ = BasePfn + Sub;
+        }
+    }
+    Backing->MappedVa = MmMapLockedPagesSpecifyCache(
+        Backing->Mdl, KernelMode, Backing->CacheType, NULL, FALSE,
+        NormalPagePriority | MdlMappingNoExecute);
+    return Backing->MappedVa != NULL;
 }
 
 static int DispExtAllocContigPages(
@@ -733,10 +765,7 @@ static int DispExtAllocContigPages(
 
     /* Phase 2: Per-16 KiB contiguous chunk fallback stitched into one virtual MDL. */
     if (PAGE_SIZE <= DISPEXT_DART_PAGE_SIZE && (DISPEXT_DART_PAGE_SIZE % PAGE_SIZE) == 0u) {
-        const ULONG PagesPerDart = (ULONG)(DISPEXT_DART_PAGE_SIZE / PAGE_SIZE);
         DISPEXT_ALLOC_BACKING *Backing;
-        PPFN_NUMBER Pfns;
-        size_t PfnIdx = 0;
 
         Backing = (DISPEXT_ALLOC_BACKING *)ExAllocatePool2(
             POOL_FLAG_NON_PAGED, sizeof(*Backing), DISPEXT_TAG);
@@ -801,26 +830,7 @@ static int DispExtAllocContigPages(
             PhysArr[i] = AlignedPa;
         }
 
-        Backing->Mdl = IoAllocateMdl(NULL, (ULONG)Rounded, FALSE, FALSE, NULL);
-        if (Backing->Mdl == NULL) {
-            DispExtFreeBacking(Backing);
-            ExFreePoolWithTag(PhysArr, DISPEXT_TAG);
-            return -1;
-        }
-        Backing->Mdl->MdlFlags |= MDL_PAGES_LOCKED;
-        Pfns = MmGetMdlPfnArray(Backing->Mdl);
-        for (i = 0; i < Pages; i++) {
-            PFN_NUMBER BasePfn = (PFN_NUMBER)(PhysArr[i] >> PAGE_SHIFT);
-            ULONG Sub;
-            for (Sub = 0; Sub < PagesPerDart; Sub++) {
-                Pfns[PfnIdx++] = BasePfn + Sub;
-            }
-        }
-
-        Backing->MappedVa = MmMapLockedPagesSpecifyCache(
-            Backing->Mdl, KernelMode, CacheType, NULL, FALSE,
-            NormalPagePriority | MdlMappingNoExecute);
-        if (Backing->MappedVa == NULL) {
+        if (!DispExtStitchPages(Backing, PhysArr, Pages)) {
             DispExtFreeBacking(Backing);
             ExFreePoolWithTag(PhysArr, DISPEXT_TAG);
             return -1;
@@ -863,6 +873,88 @@ static VOID DispExtFreeContigPages(
     if (RawVa != NULL) {
         MmFreeContiguousMemory(RawVa);
     }
+}
+
+/*
+ * Let go of pages without freeing them: the firmware goes on using them and the next driver maps
+ * them again. A contiguous allocation keeps its mapping too, which Windows only takes back with
+ * the memory.
+ */
+static VOID DispExtForgetContigPages(_In_opt_ uint64_t *PhysPages, _In_ size_t PageCount)
+{
+    if (PhysPages == NULL) {
+        return;
+    }
+    if (PageCount > 0 && PhysPages[PageCount] == 0ULL &&
+        PhysPages[PageCount + 1u] != DISPEXT_ALLOC_KIND_CONTIG) {
+        DISPEXT_ALLOC_BACKING *Backing =
+            (DISPEXT_ALLOC_BACKING *)(uintptr_t)PhysPages[PageCount + 1u];
+
+        if (Backing->Mdl != NULL) {
+            if (Backing->MappedVa != NULL) {
+                MmUnmapLockedPages(Backing->MappedVa, Backing->Mdl);
+            }
+            if (Backing->Kind == DISPEXT_ALLOC_KIND_SINGLE_MDL) {
+                ExFreePool(Backing->Mdl);   /* MmAllocatePagesForMdlEx: the list, not its pages */
+            } else {
+                IoFreeMdl(Backing->Mdl);
+            }
+        }
+        if (Backing->Chunks != NULL) {
+            ExFreePoolWithTag(Backing->Chunks, DISPEXT_TAG);
+        }
+        if (Backing->ChunkSizes != NULL) {
+            ExFreePoolWithTag(Backing->ChunkSizes, DISPEXT_TAG);
+        }
+        ExFreePoolWithTag(Backing, DISPEXT_TAG);
+    }
+    ExFreePoolWithTag(PhysPages, DISPEXT_TAG);
+}
+
+/* The pages an earlier driver mapped at Iova, as DispExtAllocContigPages would return them */
+static int DispExtMapAdoptedPages(
+    _In_ const struct ntasi_dart_handoff_runtime *Dart,
+    _In_ uint64_t Iova,
+    _In_ uint64_t Length,
+    _In_ MEMORY_CACHING_TYPE CacheType,
+    _Out_ uint8_t **OutCpuVa,
+    _Out_ uint64_t **OutPhysPages)
+{
+    DISPEXT_ALLOC_BACKING *Backing;
+    uint64_t *PhysArr;
+    size_t Pages;
+    size_t i;
+
+    if (Length == 0u || Length > DISPEXT_FB_SIZE || (Length & (DISPEXT_DART_PAGE_SIZE - 1u)) != 0u) {
+        return -1;
+    }
+    Pages = (size_t)(Length / DISPEXT_DART_PAGE_SIZE);
+    Backing = (DISPEXT_ALLOC_BACKING *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(*Backing), DISPEXT_TAG);
+    PhysArr = (uint64_t *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, (Pages + 2u) * sizeof(uint64_t), DISPEXT_TAG);
+    if (Backing != NULL && PhysArr != NULL) {
+        Backing->Kind = DISPEXT_ALLOC_KIND_ADOPTED;
+        Backing->CacheType = CacheType;
+        for (i = 0; i < Pages; i++) {
+            if (ntasi_dart_handoff_lookup(Dart, Iova + (uint64_t)i * DISPEXT_DART_PAGE_SIZE,
+                                          &PhysArr[i]) != NTASI_DART_HANDOFF_OK) {
+                break;
+            }
+        }
+        if (i == Pages && DispExtStitchPages(Backing, PhysArr, Pages)) {
+            PhysArr[Pages] = 0ULL;
+            PhysArr[Pages + 1u] = (uint64_t)(uintptr_t)Backing;
+            *OutCpuVa = (uint8_t *)Backing->MappedVa;
+            *OutPhysPages = PhysArr;
+            return 0;
+        }
+    }
+    DispExtFreeBacking(Backing);
+    if (PhysArr != NULL) {
+        ExFreePoolWithTag(PhysArr, DISPEXT_TAG);
+    }
+    return -1;
 }
 
 /*
@@ -934,6 +1026,22 @@ static VOID DispExtReleaseBufPages(_Inout_ DISPEXT_DMA_BUF *Buf)
         ExFreePool(Buf->Mdl);
     } else if (Buf->CpuVa != NULL || Buf->PhysPages != NULL) {
         DispExtFreeContigPages(Buf->CpuVa, Buf->PhysPages, Buf->PageCount);
+    }
+    RtlZeroMemory(Buf, sizeof(*Buf));
+}
+
+static VOID DispExtForgetBufPages(_Inout_ DISPEXT_DMA_BUF *Buf)
+{
+    if (Buf->Mdl != NULL) {
+        if (Buf->CpuVa != NULL) {
+            MmUnmapLockedPages(Buf->CpuVa, Buf->Mdl);
+        }
+        if (Buf->PhysPages != NULL) {
+            ExFreePoolWithTag(Buf->PhysPages, DISPEXT_TAG);
+        }
+        ExFreePool(Buf->Mdl);   /* the list, not its pages */
+    } else {
+        DispExtForgetContigPages(Buf->PhysPages, Buf->PageCount);
     }
     RtlZeroMemory(Buf, sizeof(*Buf));
 }
@@ -3909,6 +4017,176 @@ static VOID DispExtEnsurePmgrOn(_In_ const DISPEXT_CONTEXT *Ctx)
     }
 }
 
+/* A driver update hands the session of a running firmware over in this key (AppleDisplayExtHandoverCore.h).
+ * It is volatile: gone after a restart, and kept over a hibernation (E1). */
+static WDFKEY DispExtHandoverKey(VOID)
+{
+    DECLARE_CONST_UNICODE_STRING(
+        Path, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\AppleDisplayExt\\Handover");
+    WDFKEY Key = NULL;
+
+    if (!NT_SUCCESS(WdfRegistryCreateKey(NULL, &Path, KEY_READ | KEY_WRITE, REG_OPTION_VOLATILE,
+                                         NULL, WDF_NO_OBJECT_ATTRIBUTES, &Key))) {
+        return NULL;
+    }
+    return Key;
+}
+
+/* The values of one slot */
+typedef struct _DISPEXT_HANDOVER_NAMES {
+    UNICODE_STRING Used;     /* a driver booted the firmware that runs there (E2, E3) */
+    UNICODE_STRING Record;   /* the session it left */
+    UNICODE_STRING Result;   /* what the last start found (enum dispext_handover_result) */
+} DISPEXT_HANDOVER_NAMES;
+
+static VOID DispExtHandoverNames(_In_ uint32_t Slot, _Out_ DISPEXT_HANDOVER_NAMES *Names)
+{
+    static const UNICODE_STRING Table[DISPEXT_ENGINE_COUNT][3] = {
+        { RTL_CONSTANT_STRING(L"Slot0Used"), RTL_CONSTANT_STRING(L"Slot0Record"), RTL_CONSTANT_STRING(L"Slot0Result") },
+        { RTL_CONSTANT_STRING(L"Slot1Used"), RTL_CONSTANT_STRING(L"Slot1Record"), RTL_CONSTANT_STRING(L"Slot1Result") },
+        { RTL_CONSTANT_STRING(L"Slot2Used"), RTL_CONSTANT_STRING(L"Slot2Record"), RTL_CONSTANT_STRING(L"Slot2Result") },
+        { RTL_CONSTANT_STRING(L"Slot3Used"), RTL_CONSTANT_STRING(L"Slot3Record"), RTL_CONSTANT_STRING(L"Slot3Result") },
+    };
+
+    Names->Used = Table[Slot][0];
+    Names->Record = Table[Slot][1];
+    Names->Result = Table[Slot][2];
+}
+
+static VOID DispExtMarkUsed(_In_ const DISPEXT_CONTEXT *Ctx, _In_ BOOLEAN Used)
+{
+    DISPEXT_HANDOVER_NAMES Names;
+    WDFKEY Key = DispExtHandoverKey();
+
+    if (Key != NULL) {
+        DispExtHandoverNames(Ctx->SlotIndex, &Names);
+        if (Used) {
+            (VOID)WdfRegistryAssignULong(Key, &Names.Used, 1u);
+        } else {
+            (VOID)WdfRegistryRemoveValue(Key, &Names.Used);
+        }
+        WdfRegistryClose(Key);
+    }
+}
+
+/* Map the registers DispExtResolveHardware found: the coprocessor and its two DARTs. */
+static NTSTATUS DispExtMapRegisters(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    PHYSICAL_ADDRESS Pa;
+
+    Pa.QuadPart = (LONGLONG)Ctx->CoprocPa;
+    Ctx->CoprocBase = (PUCHAR)MmMapIoSpaceEx(Pa, Ctx->CoprocSize, PAGE_READWRITE | PAGE_NOCACHE);
+
+    Pa.QuadPart = (LONGLONG)Ctx->DcpDartPa;
+    Ctx->DcpDartBase = (PUCHAR)MmMapIoSpaceEx(Pa, Ctx->DcpDartSize, PAGE_READWRITE | PAGE_NOCACHE);
+
+    Pa.QuadPart = (LONGLONG)Ctx->DispDartPa;
+    Ctx->DispDartBase = (PUCHAR)MmMapIoSpaceEx(Pa, Ctx->DispDartSize, PAGE_READWRITE | PAGE_NOCACHE);
+
+    if (!Ctx->CoprocBase || !Ctx->DcpDartBase || !Ctx->DispDartBase) {
+        if (Ctx->CoprocBase != NULL) {
+            MmUnmapIoSpace(Ctx->CoprocBase, Ctx->CoprocSize);
+            Ctx->CoprocBase = NULL;
+        }
+        if (Ctx->DcpDartBase != NULL) {
+            MmUnmapIoSpace(Ctx->DcpDartBase, Ctx->DcpDartSize);
+            Ctx->DcpDartBase = NULL;
+        }
+        if (Ctx->DispDartBase != NULL) {
+            MmUnmapIoSpace(Ctx->DispDartBase, Ctx->DispDartSize);
+            Ctx->DispDartBase = NULL;
+        }
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS DispExtAttachDart(
+    _Out_ PAPPLE_DISPLAY_DART_PLATFORM Dart, _In_ BOOLEAN IsT6000,
+    _In_ PUCHAR Base, _In_ SIZE_T Size, _In_ uint32_t Sid)
+{
+    return IsT6000 ? AppleDisplayDartPlatformAttachT6000Mmio(Dart, Base, Size, Sid)
+                   : AppleDisplayDartPlatformAttach(Dart, Base, Size, Sid);
+}
+
+/* The mailbox and RTKit of this slot, before a boot or a takeover. No register access. */
+static int DispExtInitRtkit(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    struct ntasi_asc_ops AscOps;
+    struct asi_dcp_rtkit_transport_ops RtkitOps;
+    int rc;
+
+    RtlZeroMemory(&AscOps, sizeof(AscOps));
+    AscOps.cpu_read32 = DispExtAscCpuRead32;
+    AscOps.cpu_write32 = DispExtAscCpuWrite32;
+    AscOps.mailbox_read32 = DispExtAscMboxRead32;
+    AscOps.mailbox_read64 = DispExtAscMboxRead64;
+    AscOps.mailbox_write64 = DispExtAscMboxWrite64;
+    AscOps.mailbox_write_pair = DispExtAscMboxWritePair;
+    AscOps.service = DispExtAscService;
+
+    rc = ntasi_asc_init_variant(&Ctx->Asc, &AscOps, &ntasi_asc_hw_v4, Ctx, 200000u);
+    if (rc != 0) {
+        return rc;
+    }
+
+    RtlZeroMemory(&RtkitOps, sizeof(RtkitOps));
+    RtkitOps.allocate_pages = DispExtRtkitAllocPages;
+    RtkitOps.release_pages = DispExtRtkitReleasePages;
+    RtkitOps.crashed = DispExtRtkitCrashed;
+
+    rc = asi_dcp_rtkit_transport_init(&Ctx->Rtkit, &Ctx->DcpDart.Runtime, &Ctx->Asc, &RtkitOps, Ctx, 200000u);
+    if (rc == 0) {
+        Ctx->Rtkit.rtkit.compat_flags = NTASI_RTKIT_COMPAT_LINUX_DCP_T8142;
+    }
+    return rc;
+}
+
+static VOID DispExtPublishEndpoints(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    Ctx->Status.RtkitEndpointsMask =
+        ((uint64_t)Ctx->Rtkit.rtkit.advertised_endpoints[1] << 32) |
+        (uint64_t)Ctx->Rtkit.rtkit.advertised_endpoints[0];
+}
+
+static struct asi_dcp_afk_transport_ops DispExtAfkOps(VOID)
+{
+    struct asi_dcp_afk_transport_ops AfkOps;
+
+    RtlZeroMemory(&AfkOps, sizeof(AfkOps));
+    AfkOps.allocate_pages = DispExtAfkAllocPages;
+    AfkOps.release_pages = DispExtAfkReleasePages;
+    AfkOps.send = DispExtAfkSend;
+    AfkOps.read_barrier = DispExtMemoryBarrier;
+    AfkOps.write_barrier = DispExtMemoryBarrier;
+    return AfkOps;
+}
+
+static int DispExtInitIboot(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    struct asi_dcp_iboot_runtime_ops IbootOps;
+
+    RtlZeroMemory(&IbootOps, sizeof(IbootOps));
+    IbootOps.allocate_pages = DispExtIbootAllocPages;
+    IbootOps.release_pages = DispExtIbootReleasePages;
+    IbootOps.pump = DispExtPumpOnce;
+    IbootOps.read_barrier = DispExtMemoryBarrier;
+    IbootOps.write_barrier = DispExtMemoryBarrier;
+    return asi_dcp_iboot_runtime_init(&Ctx->Iboot, &Ctx->AfkIboot, &Ctx->DcpDart.Runtime, &IbootOps, Ctx, 200000u);
+}
+
+static BOOLEAN DispExtAllocAvMessages(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    Ctx->AvMsgTx = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, DISPEXT_AV_MSG_SIZE, DISPEXT_TAG);
+    Ctx->AvMsgRx = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, DISPEXT_AV_MSG_SIZE, DISPEXT_TAG);
+    if (Ctx->AvMsgTx == NULL || Ctx->AvMsgRx == NULL) {
+        return FALSE;
+    }
+    Ctx->AvRxMsg.buf = Ctx->AvMsgRx;
+    Ctx->AvRxMsg.cap = DISPEXT_AV_MSG_SIZE;
+    return TRUE;
+}
+
 /* Steps 1-5: boot the firmware of this slot and open its endpoints. Runs once. */
 static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
 {
@@ -3921,8 +4199,6 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
 
     /* Step 1: Resolve MMIO via PnP/ADT and map registers */
     if (Ctx->CoprocBase == NULL) {
-        PHYSICAL_ADDRESS Pa;
-
         Ctx->Status.LastStep = STEP_MAP_MMIO;
         Status = DispExtResolveHardware(Ctx);
         if (!NT_SUCCESS(Status)) {
@@ -3930,31 +4206,10 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
             return Status;
         }
         DispExtEnsurePmgrOn(Ctx);
-
-        Pa.QuadPart = (LONGLONG)Ctx->CoprocPa;
-        Ctx->CoprocBase = (PUCHAR)MmMapIoSpaceEx(Pa, Ctx->CoprocSize, PAGE_READWRITE | PAGE_NOCACHE);
-
-        Pa.QuadPart = (LONGLONG)Ctx->DcpDartPa;
-        Ctx->DcpDartBase = (PUCHAR)MmMapIoSpaceEx(Pa, Ctx->DcpDartSize, PAGE_READWRITE | PAGE_NOCACHE);
-
-        Pa.QuadPart = (LONGLONG)Ctx->DispDartPa;
-        Ctx->DispDartBase = (PUCHAR)MmMapIoSpaceEx(Pa, Ctx->DispDartSize, PAGE_READWRITE | PAGE_NOCACHE);
-
-        if (!Ctx->CoprocBase || !Ctx->DcpDartBase || !Ctx->DispDartBase) {
-            if (Ctx->CoprocBase != NULL) {
-                MmUnmapIoSpace(Ctx->CoprocBase, Ctx->CoprocSize);
-                Ctx->CoprocBase = NULL;
-            }
-            if (Ctx->DcpDartBase != NULL) {
-                MmUnmapIoSpace(Ctx->DcpDartBase, Ctx->DcpDartSize);
-                Ctx->DcpDartBase = NULL;
-            }
-            if (Ctx->DispDartBase != NULL) {
-                MmUnmapIoSpace(Ctx->DispDartBase, Ctx->DispDartSize);
-                Ctx->DispDartBase = NULL;
-            }
-            Ctx->Status.LastError = (int32_t)STATUS_INSUFFICIENT_RESOURCES;
-            return STATUS_INSUFFICIENT_RESOURCES;
+        Status = DispExtMapRegisters(Ctx);
+        if (!NT_SUCCESS(Status)) {
+            Ctx->Status.LastError = (int32_t)Status;
+            return Status;
         }
     }
 
@@ -3967,18 +4222,14 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
         Ctx->Status.LastStep = STEP_ATTACH_DARTS;
 
         if (!Ctx->DcpDart.Attached) {
-            Status = Ctx->DcpDartIsT6000
-                ? AppleDisplayDartPlatformAttachT6000Mmio(&Ctx->DcpDart, Ctx->DcpDartBase, Ctx->DcpDartSize, Ctx->DcpDartSid)
-                : AppleDisplayDartPlatformAttach(&Ctx->DcpDart, Ctx->DcpDartBase, Ctx->DcpDartSize, Ctx->DcpDartSid);
+            Status = DispExtAttachDart(&Ctx->DcpDart, Ctx->DcpDartIsT6000, Ctx->DcpDartBase, Ctx->DcpDartSize, Ctx->DcpDartSid);
             if (!NT_SUCCESS(Status)) {
                 Ctx->Status.LastError = (int32_t)Status;
                 return Status;
             }
         }
         if (!Ctx->DispDart.Attached) {
-            Status = Ctx->DispDartIsT6000
-                ? AppleDisplayDartPlatformAttachT6000Mmio(&Ctx->DispDart, Ctx->DispDartBase, Ctx->DispDartSize, Ctx->DispDartSid)
-                : AppleDisplayDartPlatformAttach(&Ctx->DispDart, Ctx->DispDartBase, Ctx->DispDartSize, Ctx->DispDartSid);
+            Status = DispExtAttachDart(&Ctx->DispDart, Ctx->DispDartIsT6000, Ctx->DispDartBase, Ctx->DispDartSize, Ctx->DispDartSid);
             if (!NT_SUCCESS(Status)) {
                 Ctx->Status.LastError = (int32_t)Status;
                 return Status;
@@ -4064,33 +4315,10 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
 
     /* Step 3: Wake RTKit (NTASI_RTKIT_BOOT_MODE_WAKE) */
     if (Ctx->Status.State < APPLE_DISPEXT_STATE_RTKIT_UP) {
-        struct ntasi_asc_ops AscOps;
-        struct asi_dcp_rtkit_transport_ops RtkitOps;
-        struct asi_dcp_afk_transport_ops AfkOps;
-        struct asi_dcp_iboot_runtime_ops IbootOps;
+        const struct asi_dcp_afk_transport_ops AfkOps = DispExtAfkOps();
 
         Ctx->Status.LastStep = STEP_RTKIT_BOOT;
-        RtlZeroMemory(&AscOps, sizeof(AscOps));
-        AscOps.cpu_read32 = DispExtAscCpuRead32;
-        AscOps.cpu_write32 = DispExtAscCpuWrite32;
-        AscOps.mailbox_read32 = DispExtAscMboxRead32;
-        AscOps.mailbox_read64 = DispExtAscMboxRead64;
-        AscOps.mailbox_write64 = DispExtAscMboxWrite64;
-        AscOps.mailbox_write_pair = DispExtAscMboxWritePair;
-        AscOps.service = DispExtAscService;
-
-        rc = ntasi_asc_init_variant(&Ctx->Asc, &AscOps, &ntasi_asc_hw_v4, Ctx, 200000u);
-        if (rc != 0) {
-            Ctx->Status.LastError = rc;
-            return STATUS_UNSUCCESSFUL;
-        }
-
-        RtlZeroMemory(&RtkitOps, sizeof(RtkitOps));
-        RtkitOps.allocate_pages = DispExtRtkitAllocPages;
-        RtkitOps.release_pages = DispExtRtkitReleasePages;
-        RtkitOps.crashed = DispExtRtkitCrashed;
-
-        rc = asi_dcp_rtkit_transport_init(&Ctx->Rtkit, &Ctx->DcpDart.Runtime, &Ctx->Asc, &RtkitOps, Ctx, 200000u);
+        rc = DispExtInitRtkit(Ctx);
         if (rc != 0) {
             Ctx->Status.LastError = rc;
             return STATUS_UNSUCCESSFUL;
@@ -4099,7 +4327,6 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
             ((DispExtAscCpuRead32(Ctx, NTASI_ASC_CPU_CONTROL) & NTASI_ASC_CPU_CONTROL_START) != 0u)
                 ? NTASI_RTKIT_BOOT_MODE_WAKE
                 : NTASI_RTKIT_BOOT_MODE_COLD;
-        Ctx->Rtkit.rtkit.compat_flags = NTASI_RTKIT_COMPAT_LINUX_DCP_T8142;
 
         {
             /* Keep the very first attempt per port: a failed wake changes the
@@ -4115,6 +4342,7 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
                 Rec->I2aBefore        = DispExtAscMboxRead32(Ctx, 0x114u);
                 Rec->DartErrorBefore  = DispExtDiagRead32(Ctx->DcpDartBase, Ctx->DcpDartSize, 0x100u);
             }
+            DispExtMarkUsed(Ctx, TRUE);
             Ctx->BootTried = TRUE;
             rc = asi_dcp_rtkit_transport_boot(&Ctx->Rtkit);
             if (First) {
@@ -4140,20 +4368,11 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
             Ctx->Status.LastError = rc;
             return STATUS_UNSUCCESSFUL;
         }
-        Ctx->Status.RtkitEndpointsMask =
-            ((uint64_t)Ctx->Rtkit.rtkit.advertised_endpoints[1] << 32) |
-            (uint64_t)Ctx->Rtkit.rtkit.advertised_endpoints[0];
+        DispExtPublishEndpoints(Ctx);
         Ctx->Status.State = APPLE_DISPEXT_STATE_RTKIT_UP;
 
         /* Step 4: Start AFK on EP 0x20 (System), 0x23 (iBoot), 0x24 (DPTX Ctrl), 0x2a (DPTX) */
         Ctx->Status.LastStep = STEP_START_AFK;
-        RtlZeroMemory(&AfkOps, sizeof(AfkOps));
-        AfkOps.allocate_pages = DispExtAfkAllocPages;
-        AfkOps.release_pages = DispExtAfkReleasePages;
-        AfkOps.send = DispExtAfkSend;
-        AfkOps.read_barrier = DispExtMemoryBarrier;
-        AfkOps.write_barrier = DispExtMemoryBarrier;
-
         (void)asi_dcp_afk_transport_init(&Ctx->AfkSystem, &Ctx->DcpDart.Runtime, DISPEXT_EP_SYSTEM, &AfkOps, Ctx);
         (void)asi_dcp_afk_transport_init(&Ctx->AfkIboot, &Ctx->DcpDart.Runtime, DISPEXT_EP_IBOOT, &AfkOps, Ctx);
         (void)asi_dcp_afk_transport_init(&Ctx->AfkDptxCtrl, &Ctx->DcpDart.Runtime, DISPEXT_EP_DPTX_CTRL, &AfkOps, Ctx);
@@ -4173,17 +4392,11 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
         } else {
             Ctx->AvAudioEp = 0u;
         }
-        if (Ctx->AvAudioEp != 0u) {
-            Ctx->AvMsgTx = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, DISPEXT_AV_MSG_SIZE, DISPEXT_TAG);
-            Ctx->AvMsgRx = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, DISPEXT_AV_MSG_SIZE, DISPEXT_TAG);
-            if (Ctx->AvMsgTx == NULL || Ctx->AvMsgRx == NULL) {
-                DispExtFreeAvMessages(Ctx);
-                Ctx->AvAudioEp = 0u;
-            }
+        if (Ctx->AvAudioEp != 0u && !DispExtAllocAvMessages(Ctx)) {
+            DispExtFreeAvMessages(Ctx);
+            Ctx->AvAudioEp = 0u;
         }
         if (Ctx->AvAudioEp != 0u) {
-            Ctx->AvRxMsg.buf = Ctx->AvMsgRx;
-            Ctx->AvRxMsg.cap = DISPEXT_AV_MSG_SIZE;
             /* The service on EP 0x29 takes its calls in the message itself. */
             Ctx->AvAudioInline = (Ctx->AvAudioEp == DISPEXT_EP_AV_LEGACY);
             if (asi_dcp_afk_transport_init(&Ctx->AfkAvAudio, &Ctx->DcpDart.Runtime, Ctx->AvAudioEp,
@@ -4319,14 +4532,7 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
         }
 
         /* Init iBoot runtime */
-        RtlZeroMemory(&IbootOps, sizeof(IbootOps));
-        IbootOps.allocate_pages = DispExtIbootAllocPages;
-        IbootOps.release_pages = DispExtIbootReleasePages;
-        IbootOps.pump = DispExtPumpOnce;
-        IbootOps.read_barrier = DispExtMemoryBarrier;
-        IbootOps.write_barrier = DispExtMemoryBarrier;
-
-        rc = asi_dcp_iboot_runtime_init(&Ctx->Iboot, &Ctx->AfkIboot, &Ctx->DcpDart.Runtime, &IbootOps, Ctx, 200000u);
+        rc = DispExtInitIboot(Ctx);
         if (rc != 0) {
             Ctx->Status.LastError = rc;
             return STATUS_UNSUCCESSFUL;
@@ -5159,6 +5365,21 @@ static VOID DispExtSleepPublishSlot(_In_ const DISPEXT_CONTEXT *Ctx)
     WdfRegistryClose(Key);
 }
 
+/* The firmware ended its audio service and waits for the driver to close it. */
+static VOID DispExtAvAudioTerminateLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    uint32_t Announced = Ctx->AvAudioAnnounceCount;
+
+    Ctx->AvAudioTerminating = FALSE;
+    DispExtAvAudioShutdownLocked(Ctx);
+    /* Its replacement may have come while it was closed. */
+    if (Ctx->AvAudioAnnounceCount == Announced) {
+        Ctx->AvAudioAnnounced = FALSE;
+        Ctx->AvAudioNeedsProbe = FALSE;
+    }
+    Ctx->AvAudioTelemetryDirty = TRUE;
+}
+
 static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
 {
     PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)StartContext;
@@ -5257,16 +5478,7 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
                 DispExtHotplugLocked(Ctx);
             }
             if (Ctx->AvAudioTerminating) {
-                uint32_t Announced = Ctx->AvAudioAnnounceCount;
-
-                Ctx->AvAudioTerminating = FALSE;
-                DispExtAvAudioShutdownLocked(Ctx);
-                /* Its replacement may have come while it was closed. */
-                if (Ctx->AvAudioAnnounceCount == Announced) {
-                    Ctx->AvAudioAnnounced = FALSE;
-                    Ctx->AvAudioNeedsProbe = FALSE;
-                }
-                Ctx->AvAudioTelemetryDirty = TRUE;
+                DispExtAvAudioTerminateLocked(Ctx);
             }
             if (Ctx->AvAudioNeedsProbe && Ctx->Status.State == APPLE_DISPEXT_STATE_STREAMING &&
                 DispExtNowMs() >= Ctx->AvAudioNextProbeMs) {
@@ -5844,16 +6056,21 @@ static NTSTATUS DispExtStartWorker(_Inout_ PDISPEXT_CONTEXT Ctx)
     return STATUS_SUCCESS;
 }
 
-/* Only ends the thread: the firmware session and its buffers stay. */
-static VOID DispExtStopWorker(_Inout_ PDISPEXT_CONTEXT Ctx)
+static VOID DispExtEndWorkerThread(_Inout_ PDISPEXT_CONTEXT Ctx)
 {
-    InterlockedExchange(&Ctx->Stopping, 1);
     KeSetEvent(&Ctx->StopEvent, IO_NO_INCREMENT, FALSE);
     if (Ctx->WorkerThread != NULL) {
         KeWaitForSingleObject(Ctx->WorkerThread, Executive, KernelMode, FALSE, NULL);
         ObDereferenceObject(Ctx->WorkerThread);
         Ctx->WorkerThread = NULL;
     }
+}
+
+/* Only ends the thread: the firmware session and its buffers stay. */
+static VOID DispExtStopWorker(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    InterlockedExchange(&Ctx->Stopping, 1);
+    DispExtEndWorkerThread(Ctx);
     /* A request or an audio call may still be at the firmware; later ones are refused. */
     KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
     KeReleaseMutex(&Ctx->Lock, FALSE);
@@ -5861,16 +6078,9 @@ static VOID DispExtStopWorker(_Inout_ PDISPEXT_CONTEXT Ctx)
 
 static VOID DispExtUnmapHardware(_Inout_ PDISPEXT_CONTEXT Ctx)
 {
-    /* Do not sleep dcpext RTKit on unload (keeps live session intact), but unmap all CPU MMIO windows
-     * including the 16 KiB DART RootVa mappings from AppleDisplayDartPlatformAttach*. */
-    if (Ctx->DcpDart.RootVa != NULL) {
-        MmUnmapIoSpace(Ctx->DcpDart.RootVa, NTASI_DART_PAGE_SIZE);
-    }
-    RtlZeroMemory(&Ctx->DcpDart, sizeof(Ctx->DcpDart));
-    if (Ctx->DispDart.RootVa != NULL) {
-        MmUnmapIoSpace(Ctx->DispDart.RootVa, NTASI_DART_PAGE_SIZE);
-    }
-    RtlZeroMemory(&Ctx->DispDart, sizeof(Ctx->DispDart));
+    /* Only what this driver mapped: the firmware's session stays as it is. */
+    AppleDisplayDartPlatformForget(&Ctx->DcpDart);
+    AppleDisplayDartPlatformForget(&Ctx->DispDart);
     if (Ctx->CoprocBase != NULL) {
         MmUnmapIoSpace(Ctx->CoprocBase, Ctx->CoprocSize);
         Ctx->CoprocBase = NULL;
@@ -5886,14 +6096,6 @@ static VOID DispExtUnmapHardware(_Inout_ PDISPEXT_CONTEXT Ctx)
         Ctx->DispDartBase = NULL;
         Ctx->DispDartSize = 0;
     }
-}
-
-static VOID DispExtStopEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
-{
-    DispExtStopWorker(Ctx);
-    DispExtFreeAvMessages(Ctx);
-    DispExtUnmapHardware(Ctx);
-    Ctx->Status.State = APPLE_DISPEXT_STATE_INIT;
 }
 
 /* Does the stream of this DART still use the page table we attached to? */
@@ -5928,22 +6130,45 @@ static BOOLEAN DispExtIsColdLocked(_In_ const DISPEXT_CONTEXT *Ctx)
            !DispExtDartMatchesHardware(&Ctx->DispDart);
 }
 
-static VOID DispExtFreeAfkPages(_Inout_ struct asi_dcp_afk_transport *T)
+/* The buffers of this driver by their place in a record */
+static DISPEXT_DMA_BUF *DispExtSessionBuffer(_Inout_ PDISPEXT_CONTEXT Ctx, _In_ uint32_t Index)
+{
+    switch (Index) {
+    case DISPEXT_HANDOVER_DMA_IBOOT_TX: return &Ctx->IbootTxBuf;
+    case DISPEXT_HANDOVER_DMA_IBOOT_RX: return &Ctx->IbootRxBuf;
+    case DISPEXT_HANDOVER_DMA_DPTX_TX:  return &Ctx->DptxTxBuf;
+    case DISPEXT_HANDOVER_DMA_DPTX_RX:  return &Ctx->DptxRxBuf;
+    case DISPEXT_HANDOVER_DMA_AUDIO_TX: return &Ctx->AvAudioTxBuf;
+    case DISPEXT_HANDOVER_DMA_AUDIO_RX: return &Ctx->AvAudioRxBuf;
+    default:                            return &Ctx->Fb[Index - DISPEXT_HANDOVER_DMA_FB];
+    }
+}
+
+static VOID DispExtDropPages(
+    _In_opt_ uint8_t *CpuVa, _In_opt_ void *Cookie, _In_ size_t PageCount, _In_ BOOLEAN Free)
+{
+    if (Free) {
+        DispExtFreeContigPages(CpuVa, (uint64_t *)Cookie, PageCount);
+    } else {
+        DispExtForgetContigPages((uint64_t *)Cookie, PageCount);
+    }
+}
+
+static VOID DispExtDropAfk(_Inout_ struct asi_dcp_afk_transport *T, _In_ BOOLEAN Free)
 {
     if (T->allocation_active && T->allocation.cpu_address != NULL) {
-        DispExtFreeContigPages(
-            T->allocation.cpu_address, (uint64_t *)T->allocation.cookie, T->allocation.page_count);
+        DispExtDropPages(T->allocation.cpu_address, T->allocation.cookie, T->allocation.page_count, Free);
     }
     RtlZeroMemory(T, sizeof(*T));
 }
 
 /*
- * Forget the session of a firmware that lost power. Nothing uses its buffers any
- * more, so they are freed, without touching the page tables of the new boot; the
- * framebuffer pages are kept and mapped again. The slot and its ports stay, and
- * the new firmware gets its one boot.
+ * Forget the session of this slot; the slot and its ports stay. Either the firmware lost power:
+ * nothing uses its buffers any more, so they are freed, without touching the page tables of the
+ * new boot. The framebuffer pages are kept and mapped again, and the new firmware gets its one
+ * boot. Or this driver leaves: the firmware goes on using all of it, and nothing is freed.
  */
-static VOID DispExtResetColdLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
+static VOID DispExtDropSessionLocked(_Inout_ PDISPEXT_CONTEXT Ctx, _In_ BOOLEAN PowerLost)
 {
     struct asi_dcp_iboot_page_allocation *IbootPages[] = {
         Ctx->Iboot.tx.allocation_active ? &Ctx->Iboot.tx.allocation : NULL,
@@ -5953,39 +6178,53 @@ static VOID DispExtResetColdLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
 
     for (i = 0; i < ARRAYSIZE(IbootPages); i++) {
         if (IbootPages[i] != NULL && IbootPages[i]->cpu_address != NULL) {
-            DispExtIbootReleasePages(NULL, IbootPages[i]);
+            DispExtDropPages(IbootPages[i]->cpu_address, IbootPages[i]->cookie,
+                             IbootPages[i]->page_count, PowerLost);
         }
     }
     RtlZeroMemory(&Ctx->Iboot, sizeof(Ctx->Iboot));
     for (i = 0; i < ARRAYSIZE(Ctx->AuxAfk); i++) {
-        DispExtFreeAfkPages(&Ctx->AuxAfk[i].Afk);
+        DispExtDropAfk(&Ctx->AuxAfk[i].Afk, PowerLost);
     }
     RtlZeroMemory(&Ctx->AuxAfk, sizeof(Ctx->AuxAfk));
     Ctx->AuxAfkCount = 0u;
-    DispExtFreeAfkPages(&Ctx->AfkSystem);
-    DispExtFreeAfkPages(&Ctx->AfkIboot);
-    DispExtFreeAfkPages(&Ctx->AfkDptxCtrl);
-    DispExtFreeAfkPages(&Ctx->AfkDptx);
-    DispExtFreeAfkPages(&Ctx->AfkAvAudio);
+    DispExtDropAfk(&Ctx->AfkSystem, PowerLost);
+    DispExtDropAfk(&Ctx->AfkIboot, PowerLost);
+    DispExtDropAfk(&Ctx->AfkDptxCtrl, PowerLost);
+    DispExtDropAfk(&Ctx->AfkDptx, PowerLost);
+    DispExtDropAfk(&Ctx->AfkAvAudio, PowerLost);
     for (i = 0; i < ASI_DCP_RTKIT_BUFFER_COUNT; i++) {
-        if (Ctx->Rtkit.buffers[i].allocation_active &&
-            Ctx->Rtkit.buffers[i].allocation.cpu_address != NULL) {
-            DispExtRtkitReleasePages(NULL, 0u, &Ctx->Rtkit.buffers[i].allocation);
+        const struct asi_dcp_rtkit_page_allocation *Pages = &Ctx->Rtkit.buffers[i].allocation;
+
+        if (Ctx->Rtkit.buffers[i].allocation_active && Pages->cpu_address != NULL) {
+            DispExtDropPages(Pages->cpu_address, Pages->cookie, Pages->page_count, PowerLost);
         }
     }
     if (Ctx->Rtkit.application.allocation_active &&
         Ctx->Rtkit.application.allocation.cpu_address != NULL) {
-        DispExtRtkitReleasePages(NULL, 0u, &Ctx->Rtkit.application.allocation);
+        DispExtDropPages(Ctx->Rtkit.application.allocation.cpu_address,
+                         Ctx->Rtkit.application.allocation.cookie,
+                         Ctx->Rtkit.application.allocation.page_count, PowerLost);
     }
     RtlZeroMemory(&Ctx->Rtkit, sizeof(Ctx->Rtkit));
     RtlZeroMemory(&Ctx->Asc, sizeof(Ctx->Asc));
-    DispExtReleaseBufPages(&Ctx->IbootTxBuf);
-    DispExtReleaseBufPages(&Ctx->IbootRxBuf);
-    DispExtReleaseBufPages(&Ctx->DptxTxBuf);
-    DispExtReleaseBufPages(&Ctx->DptxRxBuf);
-    DispExtReleaseBufPages(&Ctx->AvAudioTxBuf);
-    DispExtReleaseBufPages(&Ctx->AvAudioRxBuf);
+    for (i = 0; i < DISPEXT_HANDOVER_DMAS; i++) {
+        DISPEXT_DMA_BUF *Buf = DispExtSessionBuffer(Ctx, i);
+
+        if (PowerLost && i >= DISPEXT_HANDOVER_DMA_FB) {
+            Buf->Mapped = FALSE;
+            Buf->Iova = 0u;
+            Buf->MappedLength = 0u;
+        } else if (PowerLost || !Buf->Mapped) {
+            DispExtReleaseBufPages(Buf);
+        } else {
+            DispExtForgetBufPages(Buf);
+        }
+    }
     DispExtUnmapHardware(Ctx);
+    if (PowerLost) {
+        DispExtMarkUsed(Ctx, FALSE);   /* the firmware is as it was found (E2) */
+    }
 
     /* Services: receive counters up to the reply of the last DPTX call */
     RtlZeroMemory(&Ctx->SysRxCount,
@@ -5996,12 +6235,7 @@ static VOID DispExtResetColdLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
     Ctx->ColorModeCount = 0u;
     Ctx->ActiveTimingIdx = 0u;
     Ctx->ActiveColorIdx = 0u;
-    for (i = 0; i < DISPEXT_FB_COUNT; i++) {
-        Ctx->Fb[i].Mapped = FALSE;
-        Ctx->Fb[i].Iova = 0u;
-        Ctx->Fb[i].MappedLength = 0u;
-        Ctx->FbSupersededUs[i] = 0ULL;
-    }
+    RtlZeroMemory(Ctx->FbSupersededUs, sizeof(Ctx->FbSupersededUs));
     Ctx->FrontFb = 0u;
     Ctx->HardwareUsed = FALSE;
 
@@ -6030,12 +6264,536 @@ static VOID DispExtResetColdLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
     Ctx->Status.State = APPLE_DISPEXT_STATE_INIT;
 }
 
+/* -------------------------------------------------------------------------
+ * Driver update: the session of the running firmware goes from driver to
+ * driver (E1-E17 in AppleDisplayExtHandoverCore.h)
+ * ------------------------------------------------------------------------- */
+
+C_ASSERT(DISPEXT_MAX_AUX_AFK == DISPEXT_HANDOVER_AUX_MAX);
+C_ASSERT(DISPEXT_FB_COUNT == DISPEXT_HANDOVER_FB_MAX);
+C_ASSERT(sizeof(((PDISPEXT_CONTEXT)0)->AvAudioWireName) <=
+         sizeof(((struct dispext_handover_services *)0)->audio_wire_name));
+
+static VOID DispExtDescribeSlot(_In_ const DISPEXT_CONTEXT *Ctx, _Out_ struct dispext_handover_slot *Slot)
+{
+    RtlZeroMemory(Slot, sizeof(*Slot));
+    Slot->slot = Ctx->SlotIndex;
+    Slot->dart_types = (Ctx->DcpDartIsT6000 ? 1u : 0u) | (Ctx->DispDartIsT6000 ? 2u : 0u);
+    Slot->sid[DISPEXT_HANDOVER_DCP] = Ctx->DcpDartSid;
+    Slot->sid[DISPEXT_HANDOVER_DISP] = Ctx->DispDartSid;
+    Slot->coproc_pa = Ctx->CoprocPa;
+    Slot->dart_pa[DISPEXT_HANDOVER_DCP] = Ctx->DcpDartPa;
+    Slot->dart_pa[DISPEXT_HANDOVER_DISP] = Ctx->DispDartPa;
+}
+
+/* No message of the audio service is half received or waits to be sent (E12). */
+static BOOLEAN DispExtAvAudioIdle(_In_ const DISPEXT_CONTEXT *Ctx)
+{
+    return Ctx->AvRxMsg.received == 0u && Ctx->AvOpenQueued == 0u && Ctx->AvReplyLen == 0u &&
+           !Ctx->AvAudioTerminating;
+}
+
+/* The session as the record sees it. AfkOps outlives Session. */
+static VOID DispExtDescribeSession(
+    _Inout_ PDISPEXT_CONTEXT Ctx,
+    _In_ const struct asi_dcp_afk_transport_ops *AfkOps,
+    _Out_ struct dispext_handover_session *Session)
+{
+    struct dispext_handover_services *Sv = &Session->services;
+    uint32_t i;
+
+    RtlZeroMemory(Session, sizeof(*Session));
+    Session->dart[DISPEXT_HANDOVER_DCP] = &Ctx->DcpDart.Runtime;
+    Session->dart[DISPEXT_HANDOVER_DISP] = &Ctx->DispDart.Runtime;
+    Session->rtkit = &Ctx->Rtkit;
+    Session->afk[DISPEXT_HANDOVER_AFK_SYSTEM] = &Ctx->AfkSystem;
+    Session->afk[DISPEXT_HANDOVER_AFK_IBOOT] = &Ctx->AfkIboot;
+    Session->afk[DISPEXT_HANDOVER_AFK_DPTX_CTRL] = &Ctx->AfkDptxCtrl;
+    Session->afk[DISPEXT_HANDOVER_AFK_DPTX] = &Ctx->AfkDptx;
+    Session->afk[DISPEXT_HANDOVER_AFK_AUDIO] = &Ctx->AfkAvAudio;
+    for (i = 0; i < DISPEXT_HANDOVER_AUX_MAX; i++) {
+        Session->afk[DISPEXT_HANDOVER_AFK_AUX + i] = &Ctx->AuxAfk[i].Afk;
+        Sv->aux_seq[i] = Ctx->AuxAfk[i].Seq;
+    }
+    for (i = 0; i < DISPEXT_HANDOVER_DMAS; i++) {
+        const DISPEXT_DMA_BUF *Buf = DispExtSessionBuffer(Ctx, i);
+
+        Session->dma[i].expected = (i >= DISPEXT_HANDOVER_DMA_FB) ? DISPEXT_FB_SIZE
+                                   : (i >= DISPEXT_HANDOVER_DMA_AUDIO_TX) ? DISPEXT_AV_BUF_SIZE
+                                                                          : DISPEXT_OOL_BUF_SIZE;
+        if (Buf->Mapped) {
+            Session->dma[i].range.iova = Buf->Iova;
+            Session->dma[i].range.length = Buf->MappedLength;
+        }
+    }
+    Session->afk_ops = AfkOps;
+    Session->afk_opaque = Ctx;
+
+    Sv->port_index = Ctx->PortIndex;
+    Sv->aux_count = Ctx->AuxAfkCount;
+    Sv->system_seq = Ctx->SysSeq;
+    Sv->ctrl_seq = Ctx->CtrlSeq;
+    Sv->iboot_channel = Ctx->IbootChannel;
+    Sv->iboot_seq = Ctx->IbootSeq;
+    Sv->iboot_announced = Ctx->IbootAnnounced ? 1u : 0u;
+    Sv->iboot_wire_v2 = Ctx->IbootWireV2 ? 1u : 0u;
+    Sv->iboot_cmd_id = Ctx->IbootCmdId;
+    Sv->dptx_channel = Ctx->DptxChannel;
+    Sv->dptx_seq = Ctx->DptxSeq;
+    Sv->dptx_ep = Ctx->DptxEp;
+    Sv->dptx_announced = Ctx->DptxAnnounced ? 1u : 0u;
+    Sv->dptx_wire_v2 = Ctx->DptxWireV2 ? 1u : 0u;
+    Sv->dptx_cmd_id = Ctx->DptxCmdId;
+    Sv->audio_channel = Ctx->AvAudioChannel;
+    Sv->audio_tag = Ctx->AvAudioTagCounter;
+    Sv->audio_announces = Ctx->AvAudioAnnounceCount;
+    Sv->audio_seq = Ctx->AvAudioSeq;
+    Sv->audio_ep = Ctx->AvAudioEp;
+    Sv->audio_ep_started = Ctx->AvAudioEpStarted ? 1u : 0u;
+    Sv->audio_announced = Ctx->AvAudioAnnounced ? 1u : 0u;
+    Sv->audio_wire_v2 = Ctx->AvAudioWireV2 ? 1u : 0u;
+    Sv->audio_inline = Ctx->AvAudioInline ? 1u : 0u;
+    Sv->audio_use_cookie = Ctx->AvAudioUseCookie ? 1u : 0u;
+    Sv->audio_broken = (Ctx->AvAudioTxBroken || !DispExtAvAudioIdle(Ctx)) ? 1u : 0u;
+    Sv->audio_cmd_id = Ctx->AvAudioCmdId;
+    RtlCopyMemory(Sv->audio_wire_name, Ctx->AvAudioWireName, sizeof(Ctx->AvAudioWireName));
+}
+
+/* The other way round, for a session that was loaded */
+static VOID DispExtAdoptSession(
+    _Inout_ PDISPEXT_CONTEXT Ctx, _In_ const struct dispext_handover_session *Session)
+{
+    const struct dispext_handover_services *Sv = &Session->services;
+    uint32_t i;
+
+    for (i = 0; i < DISPEXT_HANDOVER_AUX_MAX; i++) {
+        Ctx->AuxAfk[i].Endpoint = Ctx->AuxAfk[i].Afk.afk.endpoint;
+        Ctx->AuxAfk[i].Seq = Sv->aux_seq[i];
+    }
+    for (i = 0; i < DISPEXT_HANDOVER_DMAS; i++) {
+        const struct dispext_handover_dma *From = &Session->dma[i];
+        DISPEXT_DMA_BUF *Buf = DispExtSessionBuffer(Ctx, i);
+
+        if (From->range.length != 0u) {
+            Buf->CpuVa = From->mapping.cpu_address;
+            Buf->PhysPages = (uint64_t *)From->mapping.cookie;
+            Buf->PageCount = From->mapping.page_count;
+            Buf->Size = From->mapping.size;
+            Buf->Iova = From->range.iova;
+            Buf->MappedLength = From->range.length;
+            Buf->Mapped = TRUE;
+        }
+    }
+
+    if (Sv->port_index < DISPEXT_PORT_COUNT && (Ctx->PortMask & (1u << Sv->port_index)) != 0u) {
+        Ctx->PortIndex = Sv->port_index;
+        Ctx->Status.PortIndex = Sv->port_index;
+    }
+    Ctx->AuxAfkCount = Sv->aux_count;
+    Ctx->SysSeq = Sv->system_seq;
+    Ctx->CtrlSeq = Sv->ctrl_seq;
+    Ctx->IbootChannel = Sv->iboot_channel;
+    Ctx->IbootSeq = Sv->iboot_seq;
+    Ctx->IbootAnnounced = Sv->iboot_announced != 0u;
+    Ctx->IbootWireV2 = Sv->iboot_wire_v2 != 0u;
+    Ctx->IbootCmdId = Sv->iboot_cmd_id;
+    Ctx->DptxChannel = Sv->dptx_channel;
+    Ctx->DptxSeq = Sv->dptx_seq;
+    Ctx->DptxEp = Sv->dptx_ep;
+    Ctx->DptxAnnounced = Sv->dptx_announced != 0u;
+    Ctx->DptxWireV2 = Sv->dptx_wire_v2 != 0u;
+    Ctx->DptxCmdId = Sv->dptx_cmd_id;
+    Ctx->AvAudioChannel = Sv->audio_channel;
+    Ctx->AvAudioTagCounter = Sv->audio_tag;
+    Ctx->AvAudioAnnounceCount = Sv->audio_announces;
+    Ctx->AvAudioSeq = Sv->audio_seq;
+    Ctx->AvAudioEp = Sv->audio_ep;
+    Ctx->AvAudioEpStarted = Sv->audio_ep_started != 0u;
+    Ctx->AvAudioAnnounced = Sv->audio_announced != 0u;
+    Ctx->AvAudioWireV2 = Sv->audio_wire_v2 != 0u;
+    Ctx->AvAudioInline = Sv->audio_inline != 0u;
+    Ctx->AvAudioUseCookie = Sv->audio_use_cookie != 0u;
+    Ctx->AvAudioTxBroken = Sv->audio_broken != 0u;
+    Ctx->AvAudioCmdId = Sv->audio_cmd_id;
+    RtlCopyMemory(Ctx->AvAudioWireName, Sv->audio_wire_name, sizeof(Ctx->AvAudioWireName));
+}
+
+/* Is the firmware this driver booted in a state to be handed over (E14, E15)? */
+static BOOLEAN DispExtCanHandOverLocked(_In_ const DISPEXT_CONTEXT *Ctx)
+{
+    return !Ctx->BootFailed && Ctx->Status.State >= APPLE_DISPEXT_STATE_DPTX_READY &&
+           Ctx->Status.State != APPLE_DISPEXT_STATE_ERROR && !Ctx->Rtkit.rtkit.crashed &&
+           Ctx->DcpDart.Runtime.faulted == 0u && Ctx->DispDart.Runtime.faulted == 0u &&
+           /* The first message format keeps calls and buffers of its own (AppleDcpIbootRuntimeCore). */
+           !(Ctx->IbootAnnounced && !Ctx->IbootWireV2) && !Ctx->Iboot.service_ready;
+}
+
+/* The record of the session as it is now. NULL: the next driver could not take it. */
+static struct dispext_handover_record *DispExtMakeRecordLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    const struct asi_dcp_afk_transport_ops AfkOps = DispExtAfkOps();
+    struct dispext_handover_session Session;
+    struct dispext_handover_record *Record;
+    struct dispext_handover_slot Slot;
+
+    if (!DispExtCanHandOverLocked(Ctx)) {
+        return NULL;
+    }
+    Record = (struct dispext_handover_record *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(*Record), DISPEXT_TAG);
+    if (Record != NULL) {
+        DispExtDescribeSlot(Ctx, &Slot);
+        DispExtDescribeSession(Ctx, &AfkOps, &Session);
+        if (!dispext_handover_save(Record, &Slot, &Session)) {
+            ExFreePoolWithTag(Record, DISPEXT_TAG);
+            Record = NULL;
+        }
+    }
+    return Record;
+}
+
+/* The last thing this driver does with the firmware. The worker has ended. */
+static BOOLEAN DispExtSaveSessionLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    struct dispext_handover_record *Record;
+    DISPEXT_HANDOVER_NAMES Names;
+    BOOLEAN Saved = FALSE;
+    uint32_t Polls;
+    WDFKEY Key;
+
+    if (!DispExtCanHandOverLocked(Ctx)) {
+        return FALSE;
+    }
+    if (Ctx->LinkAsserted || Ctx->Status.State != APPLE_DISPEXT_STATE_DPTX_READY) {
+        DispExtTeardownLink(Ctx);   /* E13 */
+    }
+    /* What is under way comes to its end; the rest waits in the rings (E9). */
+    for (Polls = 0; Polls < 100u; Polls++) {
+        DispExtPumpOnce(Ctx);
+        DispExtDrainAllRx(Ctx);
+        DispExtDrainAvAudioRx(Ctx);
+        if (Ctx->AvAudioTerminating) {
+            DispExtAvAudioTerminateLocked(Ctx);
+        }
+        if (DispExtAvAudioIdle(Ctx)) {
+            break;
+        }
+        DispExtSleepMs(1u);
+    }
+    Record = DispExtMakeRecordLocked(Ctx);
+    if (Record == NULL) {
+        return FALSE;
+    }
+    Key = DispExtHandoverKey();
+    if (Key != NULL) {
+        DispExtHandoverNames(Ctx->SlotIndex, &Names);
+        Saved = NT_SUCCESS(WdfRegistryAssignValue(
+            Key, &Names.Record, REG_BINARY, (ULONG)sizeof(*Record), Record));
+        if (!Saved) {
+            (VOID)WdfRegistryRemoveValue(Key, &Names.Record);
+        }
+        WdfRegistryClose(Key);
+    }
+    ExFreePoolWithTag(Record, DISPEXT_TAG);
+    return Saved;
+}
+
+/*
+ * This driver leaves the slot. The worker ends first, but requests to the
+ * firmware still work until the session is saved: taking the link down needs
+ * their answers. From then on every request is refused (E10).
+ */
+static VOID DispExtLeaveEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    BOOLEAN NotifyUnplug;
+
+    DispExtEndWorkerThread(Ctx);
+    KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+    if (InterlockedCompareExchange(&Ctx->Stopping, 0, 0) == 0) {
+        if (Ctx->BootTried && !DispExtSaveSessionLocked(Ctx)) {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "AppleDisplayExt: dcpext%u cannot be handed over, the next driver needs a restart\n",
+                       Ctx->SlotIndex);
+        }
+        InterlockedExchange(&Ctx->Stopping, 1);
+    }
+    NotifyUnplug = Ctx->AvAudioNeedsNotifyUnplug;
+    Ctx->AvAudioNeedsNotifyUnplug = FALSE;
+    KeReleaseMutex(&Ctx->Lock, FALSE);
+    if (NotifyUnplug) {
+        DispExtAvAudioSendNotification(Ctx, FALSE, NULL);
+    }
+}
+
+static VOID DispExtStopEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    DispExtLeaveEngine(Ctx);   /* after a failed start; otherwise D0Exit did it */
+    KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+    if (!Ctx->BootTried) {
+        /* The firmware never saw our tables: take them out again. */
+        (VOID)AppleDisplayDartPlatformRelease(&Ctx->DcpDart);
+        (VOID)AppleDisplayDartPlatformRelease(&Ctx->DispDart);
+    }
+    DispExtDropSessionLocked(Ctx, FALSE);
+    KeReleaseMutex(&Ctx->Lock, FALSE);
+}
+
+static int DispExtHandoverAdoptTable(void *Opaque, uint32_t Dart, size_t Window)
+{
+    PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)Opaque;
+
+    return NT_SUCCESS(AppleDisplayDartPlatformAdoptTable(
+               Dart == DISPEXT_HANDOVER_DISP ? &Ctx->DispDart : &Ctx->DcpDart, Window)) ? 0 : -1;
+}
+
+static int DispExtHandoverMap(
+    void *Opaque, uint32_t Dart, const struct dispext_handover_range *Range,
+    bool WriteCombined, struct dispext_handover_mapping *Mapping)
+{
+    PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)Opaque;
+    uint64_t *PhysPages = NULL;
+
+    if (DispExtMapAdoptedPages(
+            Dart == DISPEXT_HANDOVER_DISP ? &Ctx->DispDart.Runtime : &Ctx->DcpDart.Runtime,
+            Range->iova, Range->length, WriteCombined ? MmWriteCombined : MmNonCached,
+            &Mapping->cpu_address, &PhysPages) != 0) {
+        return -1;
+    }
+    Mapping->size = (size_t)Range->length;
+    Mapping->physical_pages = PhysPages;
+    Mapping->page_count = (size_t)(Range->length / DISPEXT_DART_PAGE_SIZE);
+    Mapping->cookie = PhysPages;
+    return 0;
+}
+
+static void DispExtHandoverUnmap(void *Opaque, struct dispext_handover_mapping *Mapping)
+{
+    UNREFERENCED_PARAMETER(Opaque);
+    DispExtForgetContigPages((uint64_t *)Mapping->cookie, Mapping->page_count);
+}
+
+/* Is the slot powered? Only reads: a slot without power runs no firmware, and stays off. */
+static NTSTATUS DispExtReadPower(_In_ const DISPEXT_CONTEXT *Ctx, _Out_ BOOLEAN *On)
+{
+    const DISPEXT_RESOLVED_SLOT *Adt = &Ctx->Parent->AdtSlots[Ctx->SlotIndex];
+    uint32_t i;
+
+    *On = TRUE;
+    for (i = 0u; Adt->Valid && i < Adt->PmgrPsCount && i < APPLE_ADT_PMGR_MAX_CHAIN; i++) {
+        PHYSICAL_ADDRESS Pa;
+        PUCHAR Page;
+        ULONG Val;
+
+        if (Adt->PmgrPsPas[i] == 0ULL) {
+            continue;
+        }
+        Pa.QuadPart = (LONGLONG)(Adt->PmgrPsPas[i] & ~0xFFFULL);
+        Page = (PUCHAR)MmMapIoSpaceEx(Pa, 0x1000u, PAGE_READONLY | PAGE_NOCACHE);
+        if (Page == NULL) {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        Val = READ_REGISTER_ULONG((volatile ULONG *)(Page + (Adt->PmgrPsPas[i] & 0xFFFULL)));
+        MmUnmapIoSpace(Page, 0x1000u);
+        /* Asked to be on, and not off: the hardware may gate the clock of an idle slot. */
+        if ((Val & 0xFu) != 0xFu || (Val & 0xF0u) == 0u) {
+            *On = FALSE;
+            return STATUS_SUCCESS;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+/* Steps 1 and 2: compare the record with the hardware. Writes nothing. */
+static enum dispext_handover_result DispExtPlanTakeover(
+    _Inout_ PDISPEXT_CONTEXT Ctx,
+    _In_opt_ const struct dispext_handover_record *Record,
+    _In_ ULONG Length,
+    _Inout_ struct dispext_handover_session *Session)
+{
+    enum dispext_handover_result Found = DISPEXT_HANDOVER_NO_RECORD;
+    enum dispext_handover_result Result;
+    struct dispext_handover_slot Slot;
+    BOOLEAN Started = FALSE;
+    BOOLEAN On;
+
+    if (!NT_SUCCESS(DispExtResolveHardware(Ctx)) || !NT_SUCCESS(DispExtReadPower(Ctx, &On))) {
+        return DISPEXT_HANDOVER_FAILED;
+    }
+    if (On) {
+        if (!NT_SUCCESS(DispExtMapRegisters(Ctx))) {
+            return DISPEXT_HANDOVER_FAILED;
+        }
+        Started = (READ_REGISTER_ULONG((volatile ULONG *)(Ctx->CoprocBase + NTASI_ASC_CPU_CONTROL)) &
+                   NTASI_ASC_CPU_CONTROL_START) != 0u;
+    }
+    if (Record != NULL) {
+        DispExtDescribeSlot(Ctx, &Slot);
+        Found = dispext_handover_check(Record, Length, &Slot);
+    }
+    if (Started) {
+        /* A DART that refuses has no runtime, and the plan sees that. */
+        if (NT_SUCCESS(DispExtAttachDart(&Ctx->DcpDart, Ctx->DcpDartIsT6000,
+                                         Ctx->DcpDartBase, Ctx->DcpDartSize, Ctx->DcpDartSid)) &&
+            Ctx->DcpDartIsT6000 && Found == DISPEXT_HANDOVER_TAKE) {
+            (VOID)AppleDisplayDartPlatformInitHandoff(
+                &Ctx->DcpDart, Record->dart[DISPEXT_HANDOVER_DCP].iova_base, APPLE_DISPLAY_DART_IOVA_LENGTH);
+        }
+        if (NT_SUCCESS(DispExtAttachDart(&Ctx->DispDart, Ctx->DispDartIsT6000,
+                                         Ctx->DispDartBase, Ctx->DispDartSize, Ctx->DispDartSid)) &&
+            Ctx->DispDartIsT6000 && Found == DISPEXT_HANDOVER_TAKE) {
+            (VOID)AppleDisplayDartPlatformInitHandoff(
+                &Ctx->DispDart, Record->dart[DISPEXT_HANDOVER_DISP].iova_base, APPLE_DISPLAY_DART_IOVA_LENGTH);
+        }
+    }
+    Result = dispext_handover_plan(Found == DISPEXT_HANDOVER_TAKE ? Record : NULL, Session, Started);
+    return (Result == DISPEXT_HANDOVER_NO_RECORD) ? Found : Result;
+}
+
+/* Step 3: this driver goes on with the session. */
+static BOOLEAN DispExtLoadSession(
+    _Inout_ PDISPEXT_CONTEXT Ctx,
+    _In_ const struct dispext_handover_record *Record,
+    _Inout_ struct dispext_handover_session *Session)
+{
+    const struct dispext_handover_ops Ops = {
+        Ctx, DispExtHandoverAdoptTable, DispExtHandoverMap, DispExtHandoverUnmap
+    };
+
+    if (DispExtInitRtkit(Ctx) != 0 || !dispext_handover_load(Record, Session, &Ops)) {
+        return FALSE;
+    }
+    DispExtAdoptSession(Ctx, Session);
+    return DispExtInitIboot(Ctx) == 0 && (!Ctx->AvAudioEpStarted || DispExtAllocAvMessages(Ctx));
+}
+
+/*
+ * The start of this driver, before the workers. A slot no driver used since the
+ * machine started is not touched (E2). Otherwise its firmware is either taken
+ * over from the driver before, or fresh and gets its boot when a display comes.
+ * If neither works, Windows is told that the update needs a restart.
+ */
+static NTSTATUS DispExtTakeOverEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    const struct asi_dcp_afk_transport_ops AfkOps = DispExtAfkOps();
+    enum dispext_handover_result Result = DISPEXT_HANDOVER_FAILED;
+    struct dispext_handover_record *Record;
+    struct dispext_handover_session Session;
+    DISPEXT_HANDOVER_NAMES Names;
+    WDFKEY Key = DispExtHandoverKey();
+    BOOLEAN Have = FALSE;
+    NTSTATUS Status;
+    ULONG Used = 0u;
+    ULONG Length = 0u;
+    ULONG Type = 0u;
+
+    if (Key == NULL) {
+        return STATUS_SUCCESS;   /* as if there were no such scheme */
+    }
+    DispExtHandoverNames(Ctx->SlotIndex, &Names);
+    if (!NT_SUCCESS(WdfRegistryQueryULong(Key, &Names.Used, &Used))) {
+        Used = 0u;
+    }
+    Record = (struct dispext_handover_record *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(*Record), DISPEXT_TAG);
+    if (Record != NULL) {
+        Status = WdfRegistryQueryValue(Key, &Names.Record, (ULONG)sizeof(*Record), Record, &Length, &Type);
+        Have = NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW;
+        if (!NT_SUCCESS(Status) || Type != REG_BINARY) {
+            Length = 0u;   /* E5 */
+        }
+    }
+    if (Used == 0u && !Have) {
+        if (Record != NULL) {
+            ExFreePoolWithTag(Record, DISPEXT_TAG);
+        }
+        WdfRegistryClose(Key);
+        return STATUS_SUCCESS;
+    }
+
+    KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+    DispExtDescribeSession(Ctx, &AfkOps, &Session);
+    if (Record != NULL) {
+        Result = DispExtPlanTakeover(Ctx, Have ? Record : NULL, Length, &Session);
+    }
+    /* A record is used once: it goes before the session does (E4). */
+    if (Have && (Result == DISPEXT_HANDOVER_TAKE || Result == DISPEXT_HANDOVER_BOOT) &&
+        !NT_SUCCESS(WdfRegistryRemoveValue(Key, &Names.Record)) && Result == DISPEXT_HANDOVER_TAKE) {
+        Result = DISPEXT_HANDOVER_KEPT;
+    }
+    if (Result == DISPEXT_HANDOVER_TAKE && !DispExtLoadSession(Ctx, Record, &Session)) {
+        Result = DISPEXT_HANDOVER_FAILED;
+        /* Nothing was written to the firmware's memory: the next start may try again (E16). */
+        (VOID)WdfRegistryAssignValue(Key, &Names.Record, REG_BINARY, (ULONG)sizeof(*Record), Record);
+    }
+    if (Result == DISPEXT_HANDOVER_TAKE) {
+        Ctx->BootTried = TRUE;
+        Ctx->HardwareUsed = TRUE;
+        InterlockedExchange(&Ctx->Stopping, 0);
+        DispExtPublishEndpoints(Ctx);
+        Ctx->Status.LastStep = STEP_DISCOVER_SERVICES;
+        Ctx->Status.State = APPLE_DISPEXT_STATE_DPTX_READY;
+    } else {
+        DispExtDropSessionLocked(Ctx, FALSE);
+        if (Result == DISPEXT_HANDOVER_BOOT) {
+            (VOID)WdfRegistryRemoveValue(Key, &Names.Used);
+        }
+    }
+    KeReleaseMutex(&Ctx->Lock, FALSE);
+
+    (VOID)WdfRegistryAssignULong(Key, &Names.Result, (ULONG)Result);
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID,
+               Result <= DISPEXT_HANDOVER_TAKE ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
+               "AppleDisplayExt: dcpext%u handover: result %u\n", Ctx->SlotIndex, (ULONG)Result);
+    if (Record != NULL) {
+        ExFreePoolWithTag(Record, DISPEXT_TAG);
+    }
+    WdfRegistryClose(Key);
+    return Result <= DISPEXT_HANDOVER_TAKE ? STATUS_SUCCESS : STATUS_PNP_REBOOT_REQUIRED;
+}
+
+/*
+ * May Windows take the running device away, to install a new package for
+ * example? Yes, unless the next driver could not go on with a slot: a record is
+ * made for each and thrown away. Then this driver stays at work, and the
+ * installer asks for a restart. Restart, shutdown and sleep do not ask.
+ */
+static NTSTATUS DispExtEvtDeviceQueryGoAway(_In_ WDFDEVICE Device)
+{
+    PDISPEXT_DEVICE Dev = DispExtGetDevice(Device);
+    NTSTATUS Status = STATUS_SUCCESS;
+    ULONG i;
+
+    for (i = 0; i < DISPEXT_ENGINE_COUNT; i++) {
+        PDISPEXT_CONTEXT Ctx = &Dev->Engine[i];
+
+        KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);   /* waits for a boot under way */
+        if (Ctx->BootTried) {
+            struct dispext_handover_record *Record = DispExtMakeRecordLocked(Ctx);
+
+            if (Record == NULL) {
+                Status = STATUS_DEVICE_BUSY;
+            } else {
+                ExFreePoolWithTag(Record, DISPEXT_TAG);
+            }
+        }
+        KeReleaseMutex(&Ctx->Lock, FALSE);
+    }
+    return Status;
+}
+
 static NTSTATUS DispExtEvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
 {
     PDISPEXT_DEVICE Dev = DispExtGetDevice(Device);
     ULONG i;
 
-    /* D3Final is followed by ReleaseHardware, which stops the engines itself. */
+    if (TargetState == WdfPowerDeviceD3Final) {
+        for (i = 0; i < DISPEXT_ENGINE_COUNT; i++) {
+            if (Dev->Engine[i].PortMask != 0u) {
+                DispExtLeaveEngine(&Dev->Engine[i]);
+            }
+        }
+        return STATUS_SUCCESS;
+    }
     if (TargetState != WdfPowerDeviceD3) {
         return STATUS_SUCCESS;
     }
@@ -6069,7 +6827,7 @@ static NTSTATUS DispExtEvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DE
         }
         KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
         if (DispExtIsColdLocked(Ctx)) {
-            DispExtResetColdLocked(Ctx);
+            DispExtDropSessionLocked(Ctx, TRUE);
         }
         KeReleaseMutex(&Ctx->Lock, FALSE);
         Status = DispExtStartWorker(Ctx);
@@ -6149,6 +6907,16 @@ static NTSTATUS DispExtEvtDevicePrepareHardware(
             WdfDeviceWdmGetDeviceObject(Device), &kDispExtGuidConsoleDisplayState,
             DispExtDisplayStateCallback, Dev, &Dev->DisplayStateHandle))) {
         Dev->DisplayStateHandle = NULL;
+    }
+
+    for (i = 0; i < DISPEXT_ENGINE_COUNT; i++) {
+        if (Dev->Engine[i].PortMask != 0u) {
+            NTSTATUS Status = DispExtTakeOverEngine(&Dev->Engine[i]);
+
+            if (!NT_SUCCESS(Status)) {
+                return Status;   /* ReleaseHardware leaves the slots already taken over as they were */
+            }
+        }
     }
 
     DispExtSleepOpen(Dev);
@@ -6232,6 +7000,8 @@ static NTSTATUS DispExtEvtDeviceAdd(
     PnpCallbacks.EvtDeviceReleaseHardware = DispExtEvtDeviceReleaseHardware;
     PnpCallbacks.EvtDeviceD0Entry = DispExtEvtDeviceD0Entry;
     PnpCallbacks.EvtDeviceD0Exit = DispExtEvtDeviceD0Exit;
+    PnpCallbacks.EvtDeviceQueryStop = DispExtEvtDeviceQueryGoAway;
+    PnpCallbacks.EvtDeviceQueryRemove = DispExtEvtDeviceQueryGoAway;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &PnpCallbacks);
 
     WDF_FILEOBJECT_CONFIG_INIT(&FileConfig, DispExtEvtFileCreate, WDF_NO_EVENT_CALLBACK, WDF_NO_EVENT_CALLBACK);

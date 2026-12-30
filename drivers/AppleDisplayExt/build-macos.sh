@@ -20,6 +20,7 @@ KMDF_DEFER_FINISH=1
 aurora_kmdf_build_driver AppleDisplayExt "$driver/AppleDisplayExt.inx" \
     "$driver/AppleDisplayExt.c" \
     "$driver/AppleDisplayExtSleepCore.c" \
+    "$driver/AppleDisplayExtHandoverCore.c" \
     "$project_dir/common/display/AppleDisplayDartPlatform.c" \
     "$project_dir/drivers/AppleDart/AppleDartCore.c" \
     "$project_dir/drivers/AppleDart/AppleDartHandoffCore.c" \
