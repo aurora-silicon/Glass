@@ -223,6 +223,8 @@ AppleSmcGpioRefreshTelemetry(
     }
     if (Context->Hw.Session.booted)
         flags |= APPLE_SMC_GPIO_TELEMETRY_FLAG_SESSION_BOOTED;
+    if (Context->Hw.Session.booted && Context->Hw.Session.adopted)
+        flags |= APPLE_SMC_GPIO_TELEMETRY_FLAG_SESSION_ADOPTED;
     if (Context->Hw.Session.crashed)
         flags |= APPLE_SMC_GPIO_TELEMETRY_FLAG_SESSION_CRASHED;
     if (Context->Hw.Session.shmem_valid)
@@ -1344,7 +1346,8 @@ AppleSmcGpioStartController(
                     "until a retry succeeds\n",
                     (ULONG)status);
     } else {
-        SMCGPIO_LOG(DPFLTR_INFO_LEVEL, "SMC session up, shmem %llx\n",
+        SMCGPIO_LOG(DPFLTR_INFO_LEVEL, "SMC session %s, shmem %llx\n",
+                    context->Hw.Session.adopted ? "taken over" : "up",
                     context->Hw.Session.shmem_address);
         AppleSmcGpioStageReached(context, APPLE_SMC_GPIO_STAGE_SESSION_UP);
         AppleSmcGpioReleaseResetPinsAtStart(context);

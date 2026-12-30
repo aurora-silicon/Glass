@@ -159,6 +159,11 @@ static int handle_smc_message(struct ntasi_smc_session *session, uint64_t payloa
     uint8_t id;
 
     if (!session->shmem_valid) {
+        /* A3, A11: an answer or a notification for the driver before. */
+        if (session->adopted &&
+            (!session->address_due || (payload & 3u) != 0u ||
+             !sram_window_contains(session, payload, NTASI_SMC_SHMEM_SIZE)))
+            return NTASI_SMC_SESSION_OK;
         /* First endpoint-0x20 message after SMC_INITIALIZE is the shared
          * memory address (smc.c:46-47; macsmc.c:346-348). Validate it
          * against the SRAM aperture before believing it. */
@@ -182,18 +187,91 @@ static int handle_smc_message(struct ntasi_smc_session *session, uint64_t payloa
             session->timed_out_ids &= (uint16_t)~(1u << id);
             return NTASI_SMC_SESSION_OK;
         }
+        if (session->adopted_ids & (1u << id)) { /* A4 */
+            session->adopted_ids &= (uint16_t)~(1u << id);
+            return NTASI_SMC_SESSION_OK;
+        }
         return NTASI_SMC_SESSION_ERR_PROTOCOL;
     }
     session->outstanding[id] = false;
     session->timed_out_ids &= (uint16_t)~(1u << id);
+    session->adopted_ids &= (uint16_t)~(1u << id);
     session->completion[id] = payload;
     return NTASI_SMC_SESSION_OK;
+}
+
+static int handle_message(struct ntasi_smc_session *session,
+                          const struct ntasi_asc_message *message)
+{
+    uint8_t type;
+
+    if (!ntasi_rtkit_ep_valid(message->endpoint))
+        return NTASI_SMC_SESSION_ERR_PROTOCOL;
+
+    if (message->endpoint == NTASI_SMC_ENDPOINT)
+        return handle_smc_message(session, message->payload);
+    if (message->endpoint >= NTASI_SMC_SYSTEM_ENDPOINT_LIMIT) {
+        /* SMC exposes exactly one application endpoint; anything else is a
+         * protocol violation, not something to ignore. */
+        return NTASI_SMC_SESSION_ERR_PROTOCOL;
+    }
+
+    type = ntasi_rtkit_mgmt_type(message->payload);
+    switch (message->endpoint) {
+    case NTASI_RTKIT_EP_MGMT:
+        if (type == MGMT_IOP_POWER_STATE_ACK) {
+            session->iop_power =
+                (uint32_t)(message->payload & MGMT_POWER_STATE_MASK);
+            return NTASI_SMC_SESSION_OK;
+        }
+        if (type == MGMT_AP_POWER_STATE) {
+            session->ap_power =
+                (uint32_t)(message->payload & MGMT_POWER_STATE_MASK);
+            return NTASI_SMC_SESSION_OK;
+        }
+        return NTASI_SMC_SESSION_ERR_PROTOCOL;
+    case NTASI_RTKIT_EP_CRASHLOG:
+    case NTASI_RTKIT_EP_SYSLOG:
+    case NTASI_RTKIT_EP_IOREPORT:
+        if (type == BUFFER_REQUEST)
+            return handle_buffer_request(session, message);
+        if (message->endpoint == NTASI_RTKIT_EP_SYSLOG && type == SYSLOG_INIT)
+            return NTASI_SMC_SESSION_OK;
+        if (message->endpoint == NTASI_RTKIT_EP_SYSLOG && type == SYSLOG_LOG)
+            return send_message(session, (uint8_t)message->endpoint,
+                               message->payload);
+        if (message->endpoint == NTASI_RTKIT_EP_IOREPORT &&
+            (type == IOREPORT_ACK_A || type == IOREPORT_ACK_B))
+            return send_message(session, (uint8_t)message->endpoint,
+                               message->payload);
+        return NTASI_SMC_SESSION_ERR_PROTOCOL;
+    case NTASI_RTKIT_EP_DEBUG:
+        return NTASI_SMC_SESSION_OK;
+    case NTASI_RTKIT_EP_OSLOG:
+        type = (uint8_t)((message->payload & OSLOG_TYPE_MASK) >> OSLOG_TYPE_SHIFT);
+        if (type == OSLOG_BUFFER_REQUEST)
+            return handle_buffer_request(session, message);
+        /*
+         * The count of the firmware's log writes. It holds the next one until
+         * this is echoed, and with one outstanding takes no AP power notice:
+         * the SoC could not sleep (Linux's apple_rtkit_oslog_rx).
+         */
+        if (type == OSLOG_LOG)
+            return send_message(session, (uint8_t)message->endpoint,
+                                message->payload);
+        /* Other OSLog chatter after the buffer grant carries no contract we
+         * depend on; tolerate it (m1n1 ignores non-GETBUF oslog traffic). */
+        return NTASI_SMC_SESSION_OK;
+    case TRACEKIT_ENDPOINT:
+        return NTASI_SMC_SESSION_OK;
+    default:
+        return NTASI_SMC_SESSION_ERR_PROTOCOL;
+    }
 }
 
 int ntasi_smc_session_service(struct ntasi_smc_session *session)
 {
     struct ntasi_asc_message message;
-    uint8_t type;
     int status;
 
     if (session == NULL || session->asc == NULL)
@@ -206,68 +284,7 @@ int ntasi_smc_session_service(struct ntasi_smc_session *session)
         return NTASI_SMC_SESSION_NO_MESSAGE;
     if (status != NTASI_ASC_OK)
         return NTASI_SMC_SESSION_ERR_TRANSPORT;
-    if (!ntasi_rtkit_ep_valid(message.endpoint))
-        return NTASI_SMC_SESSION_ERR_PROTOCOL;
-
-    if (message.endpoint == NTASI_SMC_ENDPOINT)
-        return handle_smc_message(session, message.payload);
-    if (message.endpoint >= NTASI_SMC_SYSTEM_ENDPOINT_LIMIT) {
-        /* SMC exposes exactly one application endpoint; anything else is a
-         * protocol violation, not something to ignore. */
-        return NTASI_SMC_SESSION_ERR_PROTOCOL;
-    }
-
-    type = ntasi_rtkit_mgmt_type(message.payload);
-    switch (message.endpoint) {
-    case NTASI_RTKIT_EP_MGMT:
-        if (type == MGMT_IOP_POWER_STATE_ACK) {
-            session->iop_power =
-                (uint32_t)(message.payload & MGMT_POWER_STATE_MASK);
-            return NTASI_SMC_SESSION_OK;
-        }
-        if (type == MGMT_AP_POWER_STATE) {
-            session->ap_power =
-                (uint32_t)(message.payload & MGMT_POWER_STATE_MASK);
-            return NTASI_SMC_SESSION_OK;
-        }
-        return NTASI_SMC_SESSION_ERR_PROTOCOL;
-    case NTASI_RTKIT_EP_CRASHLOG:
-    case NTASI_RTKIT_EP_SYSLOG:
-    case NTASI_RTKIT_EP_IOREPORT:
-        if (type == BUFFER_REQUEST)
-            return handle_buffer_request(session, &message);
-        if (message.endpoint == NTASI_RTKIT_EP_SYSLOG && type == SYSLOG_INIT)
-            return NTASI_SMC_SESSION_OK;
-        if (message.endpoint == NTASI_RTKIT_EP_SYSLOG && type == SYSLOG_LOG)
-            return send_message(session, (uint8_t)message.endpoint,
-                               message.payload);
-        if (message.endpoint == NTASI_RTKIT_EP_IOREPORT &&
-            (type == IOREPORT_ACK_A || type == IOREPORT_ACK_B))
-            return send_message(session, (uint8_t)message.endpoint,
-                               message.payload);
-        return NTASI_SMC_SESSION_ERR_PROTOCOL;
-    case NTASI_RTKIT_EP_DEBUG:
-        return NTASI_SMC_SESSION_OK;
-    case NTASI_RTKIT_EP_OSLOG:
-        type = (uint8_t)((message.payload & OSLOG_TYPE_MASK) >> OSLOG_TYPE_SHIFT);
-        if (type == OSLOG_BUFFER_REQUEST)
-            return handle_buffer_request(session, &message);
-        /*
-         * The count of the firmware's log writes. It holds the next one until
-         * this is echoed, and with one outstanding takes no AP power notice:
-         * the SoC could not sleep (Linux's apple_rtkit_oslog_rx).
-         */
-        if (type == OSLOG_LOG)
-            return send_message(session, (uint8_t)message.endpoint,
-                                message.payload);
-        /* Other OSLog chatter after the buffer grant carries no contract we
-         * depend on; tolerate it (m1n1 ignores non-GETBUF oslog traffic). */
-        return NTASI_SMC_SESSION_OK;
-    case TRACEKIT_ENDPOINT:
-        return NTASI_SMC_SESSION_OK;
-    default:
-        return NTASI_SMC_SESSION_ERR_PROTOCOL;
-    }
+    return handle_message(session, &message);
 }
 
 int ntasi_smc_session_init(struct ntasi_smc_session *session,
@@ -338,6 +355,61 @@ static int wait_for_ap_power(struct ntasi_smc_session *session,
     return NTASI_SMC_SESSION_ERR_TIMEOUT;
 }
 
+/* HELLO. An SMC that ran before may have older messages in front of it (A3). */
+static int wait_for_hello(struct ntasi_smc_session *session,
+                          struct ntasi_asc_message *message)
+{
+    uint32_t attempt;
+
+    for (attempt = 0; attempt < session->poll_limit; ++attempt) { /* A6, A9 */
+        int status = receive_once(session, message);
+
+        if (status == NTASI_ASC_NO_MESSAGE)
+            continue;
+        if (status != NTASI_ASC_OK)
+            return NTASI_SMC_SESSION_ERR_TRANSPORT;
+        if (message->endpoint == NTASI_RTKIT_EP_MGMT) {
+            if (ntasi_rtkit_mgmt_type(message->payload) == NTASI_RTKIT_MGMT_HELLO)
+                return NTASI_SMC_SESSION_OK;
+            if (session->adopted)
+                continue;
+        }
+        if (!session->adopted)
+            return NTASI_SMC_SESSION_ERR_PROTOCOL; /* A7 */
+        status = handle_message(session, message);
+        if (status < 0)
+            return status;
+    }
+    return NTASI_SMC_SESSION_ERR_TIMEOUT;
+}
+
+/* smc_init() tail (smc.c:151-160): send INITIALIZE with the first id from the free-running
+ * counter, then service until the shared-memory address arrives. */
+static int initialize_smc(struct ntasi_smc_session *session)
+{
+    uint32_t attempt;
+    int status;
+
+    session->address_due = true;
+    status = send_message(
+        session, NTASI_SMC_ENDPOINT,
+        ntasi_smc_build_initialize(ntasi_smc_next_id(&session->msgid)));
+    if (status != 0)
+        return status;
+    for (attempt = 0; attempt < session->poll_limit; ++attempt) {
+        if (session->shmem_valid)
+            break;
+        status = ntasi_smc_session_service(session);
+        if (status < 0)
+            return status;
+    }
+    if (!session->shmem_valid)
+        return NTASI_SMC_SESSION_ERR_TIMEOUT;
+
+    session->booted = true;
+    return NTASI_SMC_SESSION_OK;
+}
+
 int ntasi_smc_session_boot(struct ntasi_smc_session *session)
 {
     struct ntasi_asc_message message;
@@ -357,12 +429,15 @@ int ntasi_smc_session_boot(struct ntasi_smc_session *session)
     session->ap_power = 0;
     session->system_endpoints = 0;
     session->smc_endpoint_present = false;
-    session->crashlog_granted = false;
     session->shmem_valid = false;
     session->shmem_address = 0;
     session->msgid = 0;
     memset(session->outstanding, 0, sizeof(session->outstanding));
     session->timed_out_ids = 0;
+    session->adopted_ids = 0;
+    session->address_due = false;
+    session->adopted = ntasi_asc_cpu_running(session->asc); /* A7 */
+    session->crashlog_granted = session->adopted;           /* A5: the next one is a crash */
 
     /* Idempotent for the already-running SMC: a read-modify-write that only
      * sets the START bit (AppleAscCore preserves the other bits). */
@@ -374,12 +449,19 @@ int ntasi_smc_session_boot(struct ntasi_smc_session *session)
                           with_type(MGMT_IOP_POWER_STATE) | RTKIT_POWER_INIT);
     if (status != 0)
         return status;
-    status = receive_bounded(session, &message);
+    status = wait_for_hello(session, &message);
+    if (status == NTASI_SMC_SESSION_ERR_TIMEOUT && session->adopted) {
+        /* A1: its endpoints and powers are up already. */
+        session->iop_power = RTKIT_POWER_ON;
+        session->ap_power = RTKIT_POWER_ON;
+        session->smc_endpoint_present = true;
+        session->adopted_ids = UINT16_MAX;
+        return initialize_smc(session);
+    }
     if (status != 0)
         return status;
-    if (message.endpoint != NTASI_RTKIT_EP_MGMT ||
-        ntasi_rtkit_mgmt_type(message.payload) != NTASI_RTKIT_MGMT_HELLO)
-        return NTASI_SMC_SESSION_ERR_PROTOCOL;
+    session->adopted = false; /* A2 */
+    session->crashlog_granted = false;
     ntasi_rtkit_hello_parse(message.payload, &min_version, &max_version);
     if (!ntasi_rtkit_hello_negotiate(min_version, max_version,
                                      &wanted_version))
@@ -472,30 +554,7 @@ int ntasi_smc_session_boot(struct ntasi_smc_session *session)
     if (status != 0)
         return status;
 
-    /* smc_init() tail (smc.c:151-160): send INITIALIZE with the first id
-     * from the free-running counter, then service until the shared-memory
-     * address arrives. */
-    status = send_message(
-        session, NTASI_SMC_ENDPOINT,
-        ntasi_smc_build_initialize(ntasi_smc_next_id(&session->msgid)));
-    if (status != 0)
-        return status;
-    {
-        uint32_t attempt;
-
-        for (attempt = 0; attempt < session->poll_limit; ++attempt) {
-            if (session->shmem_valid)
-                break;
-            status = ntasi_smc_session_service(session);
-            if (status < 0)
-                return status;
-        }
-        if (!session->shmem_valid)
-            return NTASI_SMC_SESSION_ERR_TIMEOUT;
-    }
-
-    session->booted = true;
-    return NTASI_SMC_SESSION_OK;
+    return initialize_smc(session);
 }
 
 /*

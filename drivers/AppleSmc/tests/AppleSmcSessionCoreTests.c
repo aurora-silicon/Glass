@@ -215,7 +215,8 @@ static void init_session(struct fake_smc *fake,
           "session init");
 }
 
-static void test_boot_and_commands(void)
+/* @running: the everyday start, with the CPU started long before this driver. */
+static void test_boot_and_commands(bool running)
 {
     struct fake_smc fake;
     struct ntasi_asc_transport asc;
@@ -226,10 +227,13 @@ static void test_boot_and_commands(void)
     uint64_t expected;
 
     init_session(&fake, &asc, &session, 32);
+    if (running)
+        fake.cpu_control = NTASI_ASC_CPU_CONTROL_START;
     prepare_successful_boot(&fake, SHMEM_ADDRESS);
 
     check(ntasi_smc_session_boot(&session) == NTASI_SMC_SESSION_OK,
           "session boot succeeds");
+    check(!session.adopted, "a HELLO is a new session");
     check(session.booted && session.shmem_valid, "boot captures shmem");
     check(session.shmem_address == SHMEM_ADDRESS, "shmem address recorded");
     check(session.smc_endpoint_present, "endpoint 0x20 seen in EPMAP");
@@ -599,7 +603,8 @@ static void test_fail_closed_paths(void)
 
 int main(void)
 {
-    test_boot_and_commands();
+    test_boot_and_commands(false);
+    test_boot_and_commands(true);
     test_fail_closed_paths();
     printf("AppleSmcSessionCore: boot/SRAM/command contract passed\n");
     return 0;
