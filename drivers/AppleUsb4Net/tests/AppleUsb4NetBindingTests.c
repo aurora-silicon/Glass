@@ -2,7 +2,7 @@
 /*
  * AppleUsb4NetBinding.h, unchanged, against the simulated PnP manager of common/pnp and
  * an AppleUsb4 whose calls notice when the device behind them has gone. The names N1 to
- * N9 are the header's; N7, N8 and N10 are the driver's.
+ * N6, N9 to N11 are the header's; N7 and N8 are the driver's.
  */
 #include "../../../common/pnp/tests/SimulatedPnp.h"
 
@@ -15,6 +15,7 @@
 #define CTL_CODE(d, f, m, a) (((uint32_t)(d) << 16) | ((a) << 14) | ((f) << 2) | (m))
 #define STATUS_REVISION_MISMATCH ((NTSTATUS)0xC0000059u)
 #define STATUS_DEVICE_NOT_READY ((NTSTATUS)0xC00000A3u)
+typedef uint64_t ULONGLONG;
 #define KeMemoryBarrier() atomic_thread_fence(memory_order_seq_cst)
 
 typedef struct {
@@ -250,11 +251,45 @@ static void all_at_once(void)
     free(n);
 }
 
+/* N10, N11: a look every second; the numbers are seconds */
+#define SECOND 10000000ull
+static BOOLEAN look(USB4NET_LINK_WATCH *w, BOOLEAN was_up, BOOLEAN bound, BOOLEAN up, unsigned at)
+{
+    return Usb4NetLinkWatch(w, was_up, bound, up, at * SECOND);
+}
+static void a_lost_link(void)
+{
+    USB4NET_LINK_WATCH w = { FALSE, FALSE, 0 };
+    unsigned t;
+
+    /* nothing was up, or only the cable went: sleep with the display */
+    CHECK(!look(&w, FALSE, FALSE, FALSE, 1) && !look(&w, FALSE, TRUE, FALSE, 2));
+    CHECK(!look(&w, TRUE, TRUE, TRUE, 3) && !look(&w, TRUE, TRUE, FALSE, 4));
+
+    /* AppleUsb4 goes, is back after 50 s and has its link 50 s later */
+    CHECK(look(&w, TRUE, FALSE, FALSE, 100));
+    for (t = 101; t < 150; t++)
+        CHECK(look(&w, FALSE, FALSE, FALSE, t));
+    for (; t < 200; t++)
+        CHECK(look(&w, FALSE, TRUE, FALSE, t));
+    CHECK(!look(&w, FALSE, TRUE, TRUE, t) && !look(&w, TRUE, TRUE, TRUE, t + 1));
+
+    /* the same again, but the link does not come: 60 s from its return, then sleep */
+    CHECK(look(&w, TRUE, FALSE, FALSE, 300) && look(&w, FALSE, TRUE, FALSE, 310));
+    CHECK(look(&w, FALSE, TRUE, FALSE, 369) && !look(&w, FALSE, TRUE, FALSE, 370));
+    CHECK(!look(&w, FALSE, TRUE, FALSE, 371) && !look(&w, FALSE, FALSE, FALSE, 372));
+
+    /* AppleUsb4 does not come back */
+    CHECK(look(&w, TRUE, FALSE, FALSE, 400) && look(&w, FALSE, FALSE, FALSE, 459));
+    CHECK(!look(&w, FALSE, FALSE, FALSE, 460) && !look(&w, FALSE, FALSE, FALSE, 461));
+}
+
 int main(void)
 {
     alarm(60);
     one_after_the_other();
     a_question_while_binding();
+    a_lost_link();
     all_at_once();
     printf("usb4net binding: %d checks passed\n", checks);
     return 0;

@@ -31,6 +31,10 @@
  *       handed out (pointers to its functions), and still does when the device has gone.
  *       The owner's leave routine ends that before the handle goes.
  *
+ * It is made for a device there is only one of. If several offer the interface, the owner
+ * must not go from one to another: a question to the first, heard through its old
+ * registration while the second is being opened, would leave Leaving set for good.
+ *
  * Open, Drop and Close belong to one owner that does one at a time, at PASSIVE_LEVEL
  * and never inside Acquire. Calls to the device go between Acquire and Release. The lock
  * is a kernel mutex: its owner gets no normal kernel APC, so nothing suspends it there.

@@ -42,7 +42,7 @@ typedef struct _USB4NET_ADAPTER {
 
     /* Binding to \Device\AppleUsb4 */
     USB4NET_BINDING          Usb4;
-    BOOLEAN                  MacAsked; /* N8 */
+    BOOLEAN                  MacFixed; /* N8 */
 
     /* Adapter operational state */
     volatile LONG            Paused;
@@ -165,7 +165,7 @@ static BOOLEAN BindUsb4Interface(PUSB4NET_ADAPTER Adp)
     if (!NT_SUCCESS(Usb4NetBindingOpen(&Adp->Usb4, gDriverObject)))
         return FALSE;
 
-    if (!Adp->MacAsked && (usb4 = Usb4NetBindingEnter(&Adp->Usb4)) != NULL) {
+    if (!Adp->MacFixed && (usb4 = Usb4NetBindingEnter(&Adp->Usb4)) != NULL) {
         uint8_t mac[6] = { 0 };
         BOOLEAN conn = FALSE;
         uint32_t gbps = 0;
@@ -175,7 +175,7 @@ static BOOLEAN BindUsb4Interface(PUSB4NET_ADAPTER Adp)
             RtlCopyMemory(Adp->PermanentMac, mac, 6u);
             RtlCopyMemory(Adp->CurrentMac, mac, 6u);
         }
-        Adp->MacAsked = TRUE;
+        Adp->MacFixed = TRUE;
     }
 
     USB4NET_LOG(DPFLTR_INFO_LEVEL, "bound to \\Device\\AppleUsb4 (mac=%02x:%02x:%02x:%02x:%02x:%02x)\n",
@@ -587,7 +587,8 @@ static VOID Usb4NetWorkerThread(PVOID Context)
     PVOID waitObjects[2] = { &adp->StopEvent, &adp->WakeEvent };
 
     uint32_t linkCheckDiv = 0;
-    BOOLEAN linkLost = FALSE; /* it was up when AppleUsb4 went (N10) */
+    USB4NET_LINK_WATCH watch = { FALSE, FALSE, 0 };
+    BOOLEAN sleepLong = FALSE; /* the display is off and no lost link is awaited (N10) */
 
     while (InterlockedCompareExchange(&adp->Halting, 0, 0) == 0) {
         BOOLEAN dispOff = InterlockedCompareExchange(&adp->DisplayOff, 0, 0) != 0;
@@ -602,10 +603,9 @@ static VOID Usb4NetWorkerThread(PVOID Context)
             if (usb4 != NULL) {
                 usb4->QueryLink(usb4->Context, &conn, &gbps, mac);
                 Usb4NetBindingLeave(&adp->Usb4);
-                linkLost = FALSE;
-            } else if (adp->LinkConnected) {
-                linkLost = TRUE;
             }
+            sleepLong = !Usb4NetLinkWatch(&watch, adp->LinkConnected, usb4 != NULL, conn,
+                                          KeQueryInterruptTime()) && dispOff;
             if (conn != adp->LinkConnected || (conn && gbps != adp->LinkSpeedGbps)) {
                 adp->LinkConnected = conn;
                 adp->LinkSpeedGbps = gbps;
@@ -615,7 +615,7 @@ static VOID Usb4NetWorkerThread(PVOID Context)
                 if (!BindUsb4Interface(adp)) {
                     NTSTATUS ws = KeWaitForMultipleObjects(
                         2, waitObjects, WaitAny, Executive, KernelMode, FALSE,
-                        (dispOff && !linkLost) ? NULL : &slowDelay, NULL);
+                        sleepLong ? NULL : &slowDelay, NULL);
                     if (ws == STATUS_WAIT_0)
                         break;
                 }
@@ -628,11 +628,12 @@ static VOID Usb4NetWorkerThread(PVOID Context)
         if (!adp->LinkConnected || InterlockedCompareExchange(&adp->Paused, 0, 0) != 0) {
             /* Disconnected or paused: never spin at 5,000 Hz (200 us).
              * Sleep indefinitely while display is off (woken on DisplayOn/Restart/Halt)
-             * or poll at 250 ms when display is on. */
+             * or poll at 250 ms when display is on, or for a link that AppleUsb4 took
+             * along (N10). */
             linkCheckDiv = 0;
             NTSTATUS ws = KeWaitForMultipleObjects(
                 2, waitObjects, WaitAny, Executive, KernelMode, FALSE,
-                dispOff ? NULL : &slowDelay, NULL);
+                sleepLong ? NULL : &slowDelay, NULL);
             if (ws == STATUS_WAIT_0)
                 break;
             continue;
@@ -797,6 +798,8 @@ static NDIS_STATUS MiniportInitializeEx(
         ExFreePoolWithTag(adp, USB4NET_TAG);
         return status;
     }
+
+    adp->MacFixed = TRUE; /* N8: Windows knows it now */
 
     {
         PDEVICE_OBJECT fdo = NULL;

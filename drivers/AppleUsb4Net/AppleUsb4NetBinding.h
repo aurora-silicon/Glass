@@ -23,10 +23,13 @@
  *   N7  Windows keeps the link up while AppleUsb4 is away: packets vanish and nobody
  *       looks for another way. The worker takes the link down, and up again later;
  *   N8  the address changes with a new AppleUsb4. Windows has read it once, when the
- *       adapter started, so only the first answer counts;
+ *       adapter started, so only an answer from before that counts;
  *   N9  the adapter goes in the middle of a question;
- *   N10 the display is off, so nothing wakes the worker, and Windows drops the removal:
- *       a link that was up stays down until somebody looks at the screen.
+ *   N10 the display is off, so nothing wakes the worker, and AppleUsb4 comes back: a link
+ *       that was up stays down until somebody looks at the screen. The new AppleUsb4
+ *       needs a while for its link, so the first look at it is too early to give up;
+ *   N11 the cable went at the same time, or AppleUsb4 does not come back, and the worker
+ *       looks for the link all night.
  *
  * Open and Close belong to one owner that does one at a time, at PASSIVE_LEVEL.
  */
@@ -40,6 +43,35 @@ typedef struct _USB4NET_BINDING {
     EX_RUNDOWN_REF           Calls; /* run down unless Bound */
     APPLE_USB4_NET_INTERFACE Iface; /* Calls */
 } USB4NET_BINDING, *PUSB4NET_BINDING;
+
+/* A link that was up when AppleUsb4 went, in units of 100 ns. */
+#define USB4NET_LINK_LOOK 600000000ull /* 60 s: longer than a new link takes */
+
+typedef struct _USB4NET_LINK_WATCH {
+    BOOLEAN   Lost;
+    BOOLEAN   Back; /* AppleUsb4 is there again */
+    ULONGLONG Until;
+} USB4NET_LINK_WATCH, *PUSB4NET_LINK_WATCH;
+
+/* The worker, at each look: whether to look again although the display is off. */
+static __inline BOOLEAN
+Usb4NetLinkWatch(_Inout_ PUSB4NET_LINK_WATCH Watch, _In_ BOOLEAN WasUp, _In_ BOOLEAN Bound,
+                 _In_ BOOLEAN Up, _In_ ULONGLONG Now)
+{
+    if (Up) {
+        Watch->Lost = FALSE;
+    } else if (WasUp && !Bound) {
+        Watch->Lost = TRUE;
+        Watch->Back = FALSE;
+        Watch->Until = Now + USB4NET_LINK_LOOK;
+    } else if (Watch->Lost && Bound && !Watch->Back) {
+        Watch->Back = TRUE;
+        Watch->Until = Now + USB4NET_LINK_LOOK; /* N10 */
+    } else if (Watch->Lost && Now >= Watch->Until) {
+        Watch->Lost = FALSE; /* N11 */
+    }
+    return Watch->Lost;
+}
 
 static APPLE_DEVICE_HANDLE_LEAVE Usb4NetBindingLetGo;
 
