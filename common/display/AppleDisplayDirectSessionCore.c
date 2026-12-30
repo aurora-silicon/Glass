@@ -1173,13 +1173,10 @@ static int advertised(const struct ntasi_rtkit_runtime *rt, uint8_t endpoint)
     return (int)((rt->advertised_endpoints[endpoint / 32u] >> (endpoint % 32u)) & 1u);
 }
 
-int asi_direct_session_init(struct asi_direct_session *session,
-                          const struct asi_direct_session_ops *ops, void *opaque,
-                          const struct asi_direct_session_config *config)
+static int session_ops_valid(const struct asi_direct_session_ops *ops,
+                             const struct asi_dcp_board_config *board)
 {
-    const struct asi_dcp_board_config *board;
-
-    if (session == NULL || ops == NULL || config == NULL ||
+    if (ops == NULL ||
         ops->cpu_read32 == NULL || ops->mailbox_read32 == NULL ||
         ops->mailbox_read64 == NULL || ops->mailbox_write64 == NULL ||
         ops->dma_read_barrier == NULL || ops->dma_write_barrier == NULL ||
@@ -1189,15 +1186,40 @@ int asi_direct_session_init(struct asi_direct_session *session,
         ops->pump == NULL || ops->now_us == NULL ||
         ops->dart_errors == NULL ||
         ops->wall_clock_ms == NULL || ops->prop_alloc == NULL ||
-        ops->prop_free == NULL || config->poll_limit == 0 ||
+        ops->prop_free == NULL)
+        return 0;
+    if (board->require_range_inv && ops->invalidate_range == NULL)
+        return 0;
+    return !board->asc_v8_postoffice ||
+           (ops->mailbox_read_pair != NULL && ops->mailbox_write_pair != NULL);
+}
+
+static const struct ntasi_dart_params *
+board_dart_params(const struct asi_dcp_board_config *board)
+{
+    return board->dart_t8020 ? &ntasi_dart_params_t8020
+                             : (board->dart_gen3 ? &ntasi_dart_params_gen3
+                                                 : &ntasi_dart_params_t8110);
+}
+
+static const struct ntasi_asc_hw *
+board_asc_hw(const struct asi_dcp_board_config *board)
+{
+    return board->asc_v8_postoffice ? &ntasi_asc_hw_v8 : &ntasi_asc_hw_v4;
+}
+
+int asi_direct_session_init(struct asi_direct_session *session,
+                          const struct asi_direct_session_ops *ops, void *opaque,
+                          const struct asi_direct_session_config *config)
+{
+    const struct asi_dcp_board_config *board;
+
+    if (session == NULL || config == NULL || config->poll_limit == 0 ||
         config->clock_hz == 0 ||
         (config->last_step != 0 && config->last_step != ASI_DIRECT_STEP_POWER))
         return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     board = config->board != NULL ? config->board : &asi_dcp_board_j813;
-    if (board->require_range_inv && ops->invalidate_range == NULL)
-        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
-    if (board->asc_v8_postoffice &&
-        (ops->mailbox_read_pair == NULL || ops->mailbox_write_pair == NULL))
+    if (!session_ops_valid(ops, board))
         return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
         if (config->roots[i] == NULL)
@@ -1221,6 +1243,104 @@ int asi_direct_session_init(struct asi_direct_session *session,
         session->streams[i].sid = board_stream_sid(board, i);
         session->streams[i].stream = i;
     }
+    return ASI_DIRECT_SESSION_OK;
+}
+
+/* ---- A driver update without a restart ---- */
+
+int asi_direct_session_handover_ready(const struct asi_direct_session *s)
+{
+    if (s == NULL || !s->started || !s->serviceable || s->crashed ||
+        s->stopped_early || s->step != ASI_DIRECT_STEP_RUNNING ||
+        s->s2r_state != ASI_DIRECT_S2R_RUNNING || s->dart_stopped != 0 ||
+        s->dark_slots != 0 || s->owed.active || s->open_swap_id != 0 ||
+        s->burst_batch_now != 0 || s->scanout_opaque != NULL ||
+        !s->dcpep.initialized || s->dcpep.call_pending != 0 ||
+        s->dcpep.in_callback != 0 || s->dcpep.channel_dirty ||
+        !s->rtkit.rtkit.booted || s->rtkit.rtkit.crashed ||
+        s->client.prop_open)
+        return 0;
+    for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
+        if (!s->dart[i].initialized || s->dart[i].faulted ||
+            s->streams[i].range_pending)
+            return 0;
+    }
+    return 1;
+}
+
+int asi_direct_session_detach(struct asi_direct_session *s)
+{
+    if (!asi_direct_session_handover_ready(s))
+        return ASI_DIRECT_SESSION_ERR_STATE;
+    memset(&s->ops, 0, sizeof(s->ops));
+    s->opaque = NULL;
+    s->board = NULL;
+    s->config.board = NULL;
+    s->scanout_prepare = NULL;
+    s->scanout_event = NULL;
+    s->window = NULL;
+    s->cursor_slot_valid = 0;
+    memset(&s->cursor_plane, 0, sizeof(s->cursor_plane));
+    for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
+        s->config.roots[i] = NULL;
+        s->dart[i].roots[0] = NULL;
+        memset(&s->dart[i].ops, 0, sizeof(s->dart[i].ops));
+        s->dart[i].params = NULL;
+    }
+    memset(&s->asc.ops, 0, sizeof(s->asc.ops));
+    s->asc.hw = NULL;
+    (void)asi_dcp_rtkit_transport_rebind(&s->rtkit, NULL, NULL);
+    (void)asi_dcp_afk_transport_rebind(&s->afk, NULL, NULL);
+    memset(&s->dcpep.ops, 0, sizeof(s->dcpep.ops));
+    memset(&s->client.ops, 0, sizeof(s->client.ops));
+    return ASI_DIRECT_SESSION_OK;
+}
+
+int asi_direct_session_adopt(struct asi_direct_session *s,
+                           const struct asi_direct_session_ops *ops, void *opaque,
+                           const struct asi_dcp_board_config *board,
+                           uint64_t *const roots[ASI_DIRECT_STREAM_COUNT])
+{
+    if (s == NULL || board == NULL || roots == NULL ||
+        !session_ops_valid(ops, board))
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    /* Only a session its last driver let go of. */
+    if (!asi_direct_session_handover_ready(s) || s->board != NULL ||
+        s->ops.now_us != NULL || s->asc.hw != NULL)
+        return ASI_DIRECT_SESSION_ERR_STATE;
+    for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
+        const struct ntasi_dart_handoff_runtime *d = &s->dart[i];
+
+        /* The same arena on the same stream, and every table of ours still
+         * where the session put it. */
+        if (roots[i] == NULL || s->streams[i].session != s ||
+            s->streams[i].stream != i ||
+            s->streams[i].sid != board_stream_sid(board, i) ||
+            d->iova_base != board->arena_base ||
+            (uint64_t)d->page_count * NTASI_DART_PAGE_SIZE != board->arena_length)
+            return ASI_DIRECT_SESSION_ERR_ARENA;
+        for (uint32_t w = 0; w < d->window_count; w++) {
+            if (d->tables[w].owned &&
+                roots[i][d->tables[w].root_index] != d->tables[w].root_entry)
+                return ASI_DIRECT_SESSION_ERR_DART;
+        }
+    }
+    s->ops = *ops;
+    s->opaque = opaque;
+    s->board = board;
+    s->config.board = board;
+    for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
+        s->config.roots[i] = roots[i];
+        s->dart[i].roots[0] = roots[i];
+        s->dart[i].ops = dart_ops;
+        s->dart[i].params = board_dart_params(board);
+    }
+    s->asc.ops = asc_ops;
+    s->asc.hw = board_asc_hw(board);
+    (void)asi_dcp_rtkit_transport_rebind(&s->rtkit, &rtkit_ops, s);
+    (void)asi_dcp_afk_transport_rebind(&s->afk, &afk_ops, s);
+    s->dcpep.ops = dcpep_ops;
+    s->client.ops = client_ops;
     return ASI_DIRECT_SESSION_OK;
 }
 
@@ -1280,15 +1400,10 @@ int asi_direct_session_start(struct asi_direct_session *session)
     for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
         uint64_t *const roots[NTASI_DART_HANDOFF_ROOT_COUNT] = {
             s->config.roots[i]};
-        const struct ntasi_dart_params *dart_params =
-            s->board->dart_t8020
-                ? &ntasi_dart_params_t8020
-                : (s->board->dart_gen3 ? &ntasi_dart_params_gen3
-                                       : &ntasi_dart_params_t8110);
 
         status = ntasi_dart_handoff_init_with_params(
             &s->dart[i], roots, s->board->arena_base, s->board->arena_length,
-            &dart_ops, &s->streams[i], dart_params);
+            &dart_ops, &s->streams[i], board_dart_params(s->board));
         if (status != NTASI_DART_HANDOFF_OK) {
             fail(s, ASI_DIRECT_SESSION_ERR_DART, status);
             return s->status;
@@ -1310,9 +1425,7 @@ static int start_firmware(struct asi_direct_session *s)
      * system endpoints started in ascending order. */
     enter(s, ASI_DIRECT_STEP_RTKIT);
     status = ntasi_asc_init_variant(
-        &s->asc, &asc_ops,
-        s->board->asc_v8_postoffice ? &ntasi_asc_hw_v8 : &ntasi_asc_hw_v4, s,
-        s->config.poll_limit);
+        &s->asc, &asc_ops, board_asc_hw(s->board), s, s->config.poll_limit);
     if (status == NTASI_ASC_OK)
         status = asi_dcp_rtkit_transport_init(
             &s->rtkit, &s->dart[ASI_DIRECT_STREAM_DCP], &s->asc, &rtkit_ops, s,
@@ -2964,6 +3077,112 @@ int asi_direct_owner_init(struct asi_direct_owner *o, struct asi_direct_session 
     return ASI_DIRECT_SESSION_OK;
 }
 
+/* Every page of `k` is mapped for the display, each to the page it names. */
+static int kept_is_mapped(const struct asi_direct_session *s,
+                          const struct asi_direct_kept_surface *k)
+{
+    const struct ntasi_dart_handoff_runtime *d =
+        &s->dart[ASI_DIRECT_STREAM_SCANOUT];
+    const uint64_t mask = ASI_DIRECT_SESSION_PAGE_SIZE - 1u;
+    const uint64_t span = (uint64_t)d->page_count * ASI_DIRECT_SESSION_PAGE_SIZE;
+    uint64_t at;
+
+    if (k->physical == 0 || k->length == 0 || k->iova < d->iova_base ||
+        ((k->iova | k->physical | k->length) & mask) != 0 ||
+        k->length > ASI_DIRECT_SCANOUT_MAP_MAX || k->length > span ||
+        k->iova - d->iova_base > span - k->length)
+        return 0;
+    for (at = 0; at < k->length; at += ASI_DIRECT_SESSION_PAGE_SIZE) {
+        const uint64_t page = (k->iova - d->iova_base + at) /
+                              ASI_DIRECT_SESSION_PAGE_SIZE;
+        const struct ntasi_dart_handoff_table *t =
+            &d->tables[page / NTASI_DART_HANDOFF_TABLE_ENTRIES];
+        uint64_t pte;
+
+        if (((d->used[page / 8u] >> (page % 8u)) & 1u) == 0 || !t->owned ||
+            t->cpu_address == NULL ||
+            ntasi_dart_pte_encode(board_dart_params(s->board), k->physical + at,
+                                  0, &pte) != NTASI_DART_OK ||
+            t->cpu_address[page % NTASI_DART_HANDOFF_TABLE_ENTRIES] != pte)
+            return 0;
+    }
+    return 1;
+}
+
+int asi_direct_owner_save(const struct asi_direct_owner *o,
+                        const struct asi_direct_session *s,
+                        struct asi_direct_owner_state *state)
+{
+    const struct asi_direct_flip *f;
+
+    if (o == NULL || s == NULL || state == NULL)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    f = &o->flip;
+    /* The stop left Windows' framebuffer on the panel, and nothing moves. */
+    if (!asi_direct_session_handover_ready(s) || s->board == NULL ||
+        !o->surface_attached || !o->panel_on || f->enabled || f->in_flight ||
+        f->front != 0)
+        return ASI_DIRECT_SESSION_ERR_STATE;
+    memset(state, 0, sizeof(*state));
+    state->scanout = o->scanout;
+    state->saved_nits = o->saved_nits;
+    state->panel_on = o->panel_on;
+    state->kept[0].iova = o->surface.iova;
+    state->kept[0].physical = o->surface_physical;
+    state->kept[0].length = o->surface.length;
+    if (!kept_is_mapped(s, &state->kept[0]))
+        return ASI_DIRECT_SESSION_ERR_SCANOUT;
+    if (f->physical[1] != 0) {
+        state->kept[1].iova = f->buffer[1].iova;
+        state->kept[1].physical = f->physical[1];
+        state->kept[1].length = f->buffer[1].length;
+        if (state->kept[1].iova == state->kept[0].iova ||
+            !kept_is_mapped(s, &state->kept[1]))
+            return ASI_DIRECT_SESSION_ERR_SCANOUT;
+    } else {
+        /* A back buffer this driver adopted and never attached. */
+        state->kept[1] = o->kept[1];
+    }
+    return ASI_DIRECT_SESSION_OK;
+}
+
+int asi_direct_owner_adopt(struct asi_direct_owner *o,
+                         struct asi_direct_session *s, struct asi_direct_gate *g,
+                         const struct asi_direct_owner_state *state)
+{
+    int status;
+
+    if (o == NULL || s == NULL || g == NULL || state == NULL)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    if (s->board == NULL || !state->panel_on ||
+        !kept_is_mapped(s, &state->kept[0]) ||
+        (state->kept[1].length != 0 && !kept_is_mapped(s, &state->kept[1])))
+        return ASI_DIRECT_SESSION_ERR_SCANOUT;
+    status = asi_direct_owner_init(o, s, g, &state->scanout);
+    if (status != ASI_DIRECT_SESSION_OK)
+        return status;
+    if (state->saved_nits != 0 && state->saved_nits <= s->board->panel_max_nits)
+        o->saved_nits = state->saved_nits;
+    memcpy(o->kept, state->kept, sizeof(o->kept));
+    return ASI_DIRECT_SESSION_OK;
+}
+
+/* The kept mapping of exactly this memory, else a new one. */
+static int map_surface(struct asi_direct_owner *o, struct asi_direct_session *s,
+                       uint64_t physical, uint64_t length, uint64_t *iova)
+{
+    for (uint32_t i = 0; i < ASI_DIRECT_KEPT_SURFACES; i++) {
+        struct asi_direct_kept_surface *k = &o->kept[i];
+
+        if (k->length != 0 && k->length == length && k->physical == physical) {
+            *iova = k->iova;
+            memset(k, 0, sizeof(*k));
+            return ASI_DIRECT_SESSION_OK;
+        }
+    }
+    return asi_direct_session_map_scanout(s, physical, length, iova);
+}
+
 static int flip_wait(struct asi_direct_owner *o, struct asi_direct_session *s);
 static struct asi_direct_rect rect_full(const struct asi_direct_scanout *b);
 static void note_failure(struct asi_direct_owner *o, struct asi_direct_session *s,
@@ -3540,7 +3759,7 @@ int asi_direct_owner_attach_surfaces(struct asi_direct_owner *o,
         o->attach_status = ASI_DIRECT_SESSION_ERR_SCANOUT;
         return o->attach_status;
     }
-    status = asi_direct_session_map_scanout(s, physical, length, &surface.iova);
+    status = map_surface(o, s, physical, length, &surface.iova);
     if (status != ASI_DIRECT_SESSION_OK) {
         o->attach_status = status;
         return status;
@@ -3560,8 +3779,8 @@ int asi_direct_owner_attach_surfaces(struct asi_direct_owner *o,
         if (back_length != length && back_length != (uint64_t)stride * height) {
             f->enable_status = ASI_DIRECT_SESSION_ERR_SCANOUT;
         } else {
-            f->enable_status = asi_direct_session_map_scanout(
-                s, back_physical, length, &f->buffer[1].iova);
+            f->enable_status = map_surface(o, s, back_physical, length,
+                                           &f->buffer[1].iova);
         }
         if (f->enable_status == ASI_DIRECT_SESSION_OK)
             f->physical[1] = back_physical;

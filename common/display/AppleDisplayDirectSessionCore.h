@@ -535,6 +535,23 @@ int asi_direct_session_init(struct asi_direct_session *session,
                           const struct asi_direct_session_ops *ops, void *opaque,
                           const struct asi_direct_session_config *config);
 
+/*
+ * A driver update without a restart. The firmware runs on with this session:
+ * its memory, page tables, message counters and mode stay exactly as they are,
+ * and only the callbacks belong to a driver. `ready` answers whether the
+ * session can change hands now: started, not crashed, the display domains
+ * powered, no call outstanding, nobody else's surface on the panel. `detach`
+ * drops every pointer into the leaving driver; `adopt` binds the next one's and
+ * refuses a board description that places the arena or the streams elsewhere,
+ * or page table roots other than the session's own. Neither sends a message.
+ */
+int asi_direct_session_handover_ready(const struct asi_direct_session *session);
+int asi_direct_session_detach(struct asi_direct_session *session);
+int asi_direct_session_adopt(struct asi_direct_session *session,
+                           const struct asi_direct_session_ops *ops, void *opaque,
+                           const struct asi_dcp_board_config *board,
+                           uint64_t *const roots[ASI_DIRECT_STREAM_COUNT]);
+
 /* The whole adoption and IOMFB start. On failure session->step and
  * session->status say where; nothing given to the firmware is released. */
 int asi_direct_session_start(struct asi_direct_session *session);
@@ -854,6 +871,22 @@ struct asi_direct_flip {
     uint32_t waits_over_nominal_frame;
 };
 
+/* A surface an earlier driver of this boot mapped and nobody unmapped. */
+struct asi_direct_kept_surface {
+    uint64_t iova, physical, length;
+};
+#define ASI_DIRECT_KEPT_SURFACES 2u
+
+/* What the next driver's owner needs besides the session: the panel as it is
+ * and the two surfaces that stay mapped for the display. */
+struct asi_direct_owner_state {
+    struct asi_direct_scanout scanout; /* iBoot's */
+    /* [0] Windows' framebuffer, on the panel; [1] its back buffer. */
+    struct asi_direct_kept_surface kept[ASI_DIRECT_KEPT_SURFACES];
+    uint32_t saved_nits;
+    uint32_t panel_on;
+};
+
 struct asi_direct_owner {
     /* Range build, item 6 (B1-B9): the burst switch and its progress. */
     uint8_t burst_enabled;      /* DcpBurstEnable consumed at arm time */
@@ -904,6 +937,8 @@ struct asi_direct_owner {
     uint32_t gap_prior_service_us, gap_prior_record_us;
     uint32_t gap_sched_late_us, gap_lock_wait_us;
     uint32_t collect_sequence;
+    /* Adopted from the last driver, each until an attach takes it. */
+    struct asi_direct_kept_surface kept[ASI_DIRECT_KEPT_SURFACES];
 };
 
 #define ASI_DIRECT_FAILURE_NONE 0u
@@ -924,6 +959,20 @@ int asi_direct_owner_init(struct asi_direct_owner *owner,
                         struct asi_direct_session *session,
                         struct asi_direct_gate *gate,
                         const struct asi_direct_scanout *scanout);
+
+/* A driver update without a restart. `save` fills `state` from an owner that
+ * stopped with Windows' framebuffer on the panel, before the session is
+ * detached; `adopt` starts the next driver's owner with it, after the session
+ * was adopted. Every surface mapping is a whole window of a small table, so an
+ * attach of the same memory takes the kept mapping instead of a second one.
+ * Neither sends a message. */
+int asi_direct_owner_save(const struct asi_direct_owner *owner,
+                        const struct asi_direct_session *session,
+                        struct asi_direct_owner_state *state);
+int asi_direct_owner_adopt(struct asi_direct_owner *owner,
+                         struct asi_direct_session *session,
+                         struct asi_direct_gate *gate,
+                         const struct asi_direct_owner_state *state);
 
 /* Windows' monitor power for the internal panel: on = D0, off = D3. A
  * request for the current state sends nothing (item 30); the state changes
