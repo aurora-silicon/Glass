@@ -6920,6 +6920,50 @@ int agxw_g17_job_handoff_ready(struct agxw_g17_job *j)
     return agxw_job_ops(j)->handoff_ready(j);
 }
 
+int agxw_g17_job_handover_detach(struct agxw_g17_job *j)
+{
+    struct agxw_g17_job_ops kept;
+
+    if (j == NULL || j->boot == NULL || j->g15 != NULL || j->g14 != NULL || j->g18 != NULL ||
+        j->g16x != NULL || j->doorbell_pending || !agxw_g17_job_handoff_ready(j) ||
+        ttbat_names_vm(j))
+        return AGXW_G17_JOB_ERR_STATE;
+    clear_prepared_command(j);
+    memset(&kept, 0, sizeof(kept));
+    kept.pb_block_count = j->ops.pb_block_count;
+    kept.doorbell_low = j->ops.doorbell_low;
+    j->ops = kept;
+    memset(&j->user_mapper.ops, 0, sizeof(j->user_mapper.ops));
+    memset(j->scratch_objects, 0, sizeof(j->scratch_objects));
+    j->boot = NULL;
+    j->gfx_data = NULL;
+    j->vm = NULL;
+    j->vm_covers = NULL;
+    j->vm_covers_context = NULL;
+    j->backend_ops = NULL;
+    return AGXW_G17_JOB_OK;
+}
+
+int agxw_g17_job_handover_adopt(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
+                                const struct agxw_g17_job_ops *ops, const uint8_t *gfx_data_view)
+{
+    struct agxw_g17_job_ops bound;
+
+    if (j == NULL || boot == NULL || ops == NULL || ops->allocate == NULL || gfx_data_view == NULL)
+        return AGXW_G17_JOB_ERR_ARGUMENT;
+    if (!j->published || !j->external_vm || j->faulted || j->boot != NULL ||
+        j->backend_ops != NULL || j->ops.allocate != NULL || j->vm != NULL)
+        return AGXW_G17_JOB_ERR_STATE;
+    bound = *ops;
+    bound.pb_block_count = j->ops.pb_block_count;
+    bound.doorbell_low = j->ops.doorbell_low;
+    j->ops = bound;
+    j->boot = boot;
+    j->gfx_data = gfx_data_view;
+    j->backend_ops = agxw_job_backend_for_boot(boot);
+    return AGXW_G17_JOB_OK;
+}
+
 uint32_t agxw_g17_job_collect_objects(struct agxw_g17_job *j,
                                       const struct agxw_g17_job_object **out, uint32_t capacity)
 {

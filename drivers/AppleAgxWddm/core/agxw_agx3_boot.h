@@ -737,6 +737,19 @@ struct agxw_g17_boot {
     const struct agxw_boot_backend_ops *backend_ops;
 };
 
+/*
+ * A driver update without a restart (FAILURE-MODES-live-update.md): the session
+ * stays where it is, held (agxw_g17_boot_soc_hold), and only its connection to
+ * a driver image changes. `detach` drops every callback, `adopt` binds those of
+ * the next driver; agxw_g17_boot_soc_release(boot, 0) then goes on. Both touch
+ * no register. `ready` says whether a session can be handed over at all.
+ */
+int agxw_g17_boot_handover_ready(const struct agxw_g17_boot *boot);
+int agxw_g17_boot_handover_detach(struct agxw_g17_boot *boot);
+int agxw_g17_boot_handover_adopt(struct agxw_g17_boot *boot, const struct agxw_g17_boot_ops *ops,
+                                 const struct agxw_kernel_uat_ops *uat_ops,
+                                 const struct agxw_g17_ops *graph_ops);
+
 struct agxw_g15_recover_diag;
 struct agxw_g17_gpu_off_result;
 struct agxw_g17_stopped_regs;

@@ -13,6 +13,7 @@
 #include "agxw_agx3_translate.h"
 #include "agxw_agx3_uapi.h"
 #include "agxw_kernel_uat.h"
+#include "../../../tests/image_pointers.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2333,6 +2334,164 @@ static void test_recover_compute_install(void)
     recover_end(&c);
 }
 
+/* ---- A driver update without a restart (FAILURE-MODES-live-update.md) ---- */
+
+/* The updated driver: its own callbacks, address space and context. */
+struct next_driver
+{
+    struct test_env *e;
+    struct agxw_kernel_uat_mapper vm;
+    uint32_t allocations;
+    uint32_t reads;
+};
+
+static int next_allocate(void *ctx, uint32_t purpose, uint64_t bytes, struct agxw_g17_job_memory *out)
+{
+    struct next_driver *d = (struct next_driver *)ctx;
+    d->allocations++;
+    return job_allocate(d->e, purpose, bytes, out);
+}
+
+static int next_read_physical(void *ctx, uint64_t pa, void *out, uint32_t bytes)
+{
+    struct next_driver *d = (struct next_driver *)ctx;
+    d->reads++;
+    return test_read_physical(d->e, pa, out, bytes);
+}
+
+/* A client of the updated driver: the same buffers at the same addresses, in
+ * page tables of its own, published for the job's context. */
+static int next_client(struct next_driver *d, struct agxw_g17_job_vm *vm)
+{
+    static const uint64_t buffers[] = {UINT64_C(0x1000100000), UINT64_C(0x1000104000),
+                                       UINT64_C(0x1000180000), UINT64_C(0x10002d8000),
+                                       UINT64_C(0x10000170000), RECOVER_CDM_VA};
+    static const struct ntasi_agx_uat_params geom = {42, 42};
+    static const struct ntasi_agx_uat_prot rw = {1, 2, 1, 0, 2, 0, 1};
+    struct agxw_kernel_uat_ops uops = {d->e, uat_alloc_page, uat_free_page,
+                                       uat_read64, uat_write64, uat_barrier, NULL};
+    struct ntasi_agx_uat_path_snapshot journal[1];
+    struct agxw_kernel_uat_page root, empty;
+
+    if (uat_alloc_page(d->e, 0u, &root) != 0 || uat_alloc_page(d->e, 0u, &empty) != 0)
+        return -1;
+    agxw_kernel_uat_init(&d->vm, &uops);
+    if (agxw_kernel_uat_configure_geometry(&d->vm, &root, &empty, UINT64_C(0x4000),
+                                           (UINT64_C(1) << 42) - UINT64_C(0x8000), &geom) != 0)
+        return -1;
+    for (size_t i = 0; i < sizeof(buffers) / sizeof(buffers[0]); i++)
+    {
+        uint64_t pa = 0u, pte = 0u;
+        if (agxw_kernel_uat_translate(&d->e->user_vm, buffers[i], &pa, &pte) != 0 ||
+            agxw_kernel_uat_map_pages(&d->vm, buffers[i], &pa, 1u, &rw, journal, 1u) != 0)
+            return -1;
+    }
+    vm->mapper = &d->vm;
+    vm->context = TEST_CTX;
+    vm->ttb0 = root.physical_address | 1u | ((uint64_t)TEST_CTX << 48);
+    vm->ttb1 = empty.physical_address | 1u | ((uint64_t)TEST_CTX << 48);
+    wr64(d->e->ttbs, (size_t)TEST_CTX * 16u, vm->ttb0);
+    wr64(d->e->ttbs, (size_t)TEST_CTX * 16u + 8u, vm->ttb1);
+    return 0;
+}
+
+static int refused_untouched(struct agxw_g17_job *job, struct agxw_g17_job *copy)
+{
+    memcpy(copy, job, sizeof(*copy));
+    return agxw_g17_job_handover_detach(job) == AGXW_G17_JOB_ERR_STATE &&
+           memcmp(copy, job, sizeof(*copy)) == 0;
+}
+
+/* U9-U11, U18, U19, U21: a job with draws and dispatches behind it goes from
+ * driver to driver, twice, and its generations go on. */
+static void test_handover_between_drivers(void)
+{
+    struct agxw_g17_job *copy = (struct agxw_g17_job *)malloc(sizeof(*copy));
+    struct next_driver *d[2] = {(struct next_driver *)calloc(1u, sizeof(struct next_driver)),
+                                (struct next_driver *)calloc(1u, sizeof(struct next_driver))};
+    struct agxw_g17_job_ops ops;
+    struct agxw_g17_job_vm vm;
+    struct recover_case c;
+    struct test_env *e;
+    uint64_t empty = 0u;
+
+    check(copy != NULL && d[0] != NULL && d[1] != NULL && recover_begin(&c, 1) == 0,
+          "handover: a job with both queues in use");
+    e = c.e;
+    if (copy == NULL || d[0] == NULL || d[1] == NULL || e == NULL ||
+        env_alloc(e, TEST_PAGE, &empty) == NULL)
+        return;
+    empty |= 1u | ((uint64_t)TEST_CTX << 48);
+    d[0]->e = d[1]->e = e;
+    check(refused_untouched(&e->job, copy), "handover U19: a client's root is published: refused");
+    for (uint32_t n = 0u; n < 2u; n++)
+    {
+        const uint64_t root = rd64(e->ttbs, (size_t)TEST_CTX * 16u);
+        const uint32_t pb = e->job.ops.pb_block_count, low = e->job.ops.doorbell_low;
+
+        check(recover_submit_draw(&c) == 0, "handover: a draw is in flight");
+        wr64(e->ttbs, (size_t)TEST_CTX * 16u, empty);
+        check(refused_untouched(&e->job, copy), "handover U9: work in flight: refused");
+        wr64(e->ttbs, (size_t)TEST_CTX * 16u, root);
+        fw_complete_gen(e, c.draw, 1, 3000u, 3100u, 3200u, 3300u);
+        check(agxw_g17_job_service(&e->job, &c.tag) == AGXW_G17_JOB_SERVICE_RETIRED,
+              "handover: the draw retired");
+        wr64(e->ttbs, (size_t)TEST_CTX * 16u, empty);
+        e->job.doorbell_pending = 1u;
+        check(refused_untouched(&e->job, copy), "handover U9: a doorbell owed: refused");
+        e->job.doorbell_pending = 0u;
+
+        memset(&ops, 0, sizeof(ops));
+        ops.context = d[n];
+        ops.allocate = next_allocate;
+        ops.read_physical = next_read_physical;
+        ops.pb_block_count = AGXW_G17_JOB_PB_BLOCKS_MAX;
+        ops.doorbell_low = 0x9u;
+        check(agxw_g17_job_handover_adopt(&e->job, &e->boot, &ops, e->gfx_data) ==
+                  AGXW_G17_JOB_ERR_STATE,
+              "handover U13: a job that still has a driver is not taken");
+        check(agxw_g17_job_handover_detach(&e->job) == 0, "handover: the last driver lets go");
+        check(image_pointer(&e->job, sizeof(e->job), e, sizeof(*e)) == SIZE_MAX &&
+                  image_pointer(&e->job, sizeof(e->job), &c, sizeof(c)) == SIZE_MAX &&
+                  image_pointer(&e->job, sizeof(e->job), d[!n], sizeof(*d[!n])) == SIZE_MAX,
+              "handover U11: no pointer into the last driver, its context or a command");
+
+        ops.allocate = NULL;
+        check(agxw_g17_job_handover_adopt(&e->job, &e->boot, &ops, e->gfx_data) ==
+                  AGXW_G17_JOB_ERR_ARGUMENT,
+              "handover: a driver that cannot allocate is refused");
+        ops.allocate = next_allocate;
+        check(agxw_g17_job_handover_adopt(&e->job, &e->boot, &ops, e->gfx_data) == 0,
+              "handover: the updated driver takes the job");
+        check(e->job.ops.pb_block_count == pb && e->job.ops.doorbell_low == low,
+              "handover U18: the job keeps what shaped it");
+        check(agxw_g17_job_submit(&e->job, c.render, sizeof(c.render), 0x9999u, NULL) != 0 &&
+                  !e->job.faulted,
+              "handover: without a client nothing is submitted, and nothing breaks");
+        check(agxw_g17_job_handoff_ready(&e->job) == 1 && next_client(d[n], &vm) == 0 &&
+                  agxw_g17_job_handoff(&e->job, &vm) == 0,
+              "handover: the first client of the updated driver gets the job");
+        /* The last driver's clients and memory are gone. */
+        memset(&e->user_vm, 0, sizeof(e->user_vm));
+        if (n != 0u)
+            memset(d[0], 0, sizeof(*d[0]));
+        check(recover_usable(&c, 1) && d[n]->reads != 0u,
+              "handover: the next draw and dispatch run and retire");
+        build_render_cmd(c.render, (uint16_t)(1024u + 512u * n), 1024u, 1u, 1u,
+                         UINT64_C(0x1000100000));
+        check(recover_usable(&c, 1) && d[n]->allocations != 0u,
+              "handover: a larger target gets its memory from the updated driver");
+        check(submissions_counted(e, c.draw, c.dispatch) && !e->job.faulted,
+              "handover: both allocators count on");
+        /* Where the next round finds the clients' buffers. */
+        e->user_vm = d[n]->vm;
+    }
+    recover_end(&c);
+    free(d[0]);
+    free(d[1]);
+    free(copy);
+}
+
 int main(void)
 {
     test_memory_plan();
@@ -2354,6 +2513,7 @@ int main(void)
     test_recover_again();
     test_recover_compute_install();
     test_layered_render_and_zls();
+    test_handover_between_drivers();
     if (g_failures != 0)
     {
         fprintf(stderr, "agxw-g17-pipeline: FAILED (%d/%d checks failed)\n", g_failures, g_checks);

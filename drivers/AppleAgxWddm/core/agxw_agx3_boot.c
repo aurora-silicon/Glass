@@ -2881,6 +2881,61 @@ uint32_t agxw_g17_boot_soc_release(struct agxw_g17_boot *b, uint32_t slept)
     return AGXW_G17_SOC_RESTARTED;
 }
 
+/* ---- Driver update without a restart (FAILURE-MODES-live-update.md) --------------------- */
+
+int agxw_g17_boot_handover_ready(const struct agxw_g17_boot *b)
+{
+    const struct agxw_boot_backend_ops *be;
+
+    if (b == NULL || !b->running || b->faulted || b->powered_off || b->suspended_off || b->warm ||
+        b->retained_stop != 0u || !b->mapper.configured ||
+        b->mapper.transaction_active || b->mapper.recovery_required ||
+        b->g15 != NULL || b->g14 != NULL || b->g18 != NULL || b->g16x != NULL ||
+        b->config.g17p_regs != 0u || b->config.m5_graph != 0u)
+        return 0;
+    be = agxw_boot_backend_for_config(&b->config);
+    return be != NULL && be->supports_soc_sleep;
+}
+
+int agxw_g17_boot_handover_detach(struct agxw_g17_boot *b)
+{
+    if (!agxw_g17_boot_handover_ready(b) || !b->soc_held)
+        return AGXW_G17_BOOT_ERR_STATE;
+    memset(&b->ops, 0, sizeof(b->ops));
+    memset(&b->config.uat_ops, 0, sizeof(b->config.uat_ops));
+    memset(&b->config.graph_ops, 0, sizeof(b->config.graph_ops));
+    memset(&b->mapper.ops, 0, sizeof(b->mapper.ops));
+    memset(&b->graph.ops, 0, sizeof(b->graph.ops));
+    b->backend_ops = NULL;
+    return AGXW_G17_BOOT_OK;
+}
+
+int agxw_g17_boot_handover_adopt(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,
+                                 const struct agxw_kernel_uat_ops *uat_ops,
+                                 const struct agxw_g17_ops *graph_ops)
+{
+    if (ops == NULL || uat_ops == NULL || graph_ops == NULL || ops->read32 == NULL ||
+        ops->write32 == NULL || ops->read64 == NULL || ops->write64 == NULL ||
+        ops->sleep_us == NULL || ops->stall_us == NULL || ops->counter == NULL ||
+        ops->barrier == NULL || ops->tlbi_all == NULL || ops->alloc_dma == NULL ||
+        uat_ops->allocate_page == NULL || uat_ops->read64 == NULL || uat_ops->write64 == NULL ||
+        uat_ops->sync_tlbi == NULL || uat_ops->resolve_page == NULL ||
+        graph_ops->allocate == NULL || graph_ops->sync == NULL)
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    /* Only a session its last driver let go of. */
+    if (!agxw_g17_boot_handover_ready(b) || !b->soc_held || b->backend_ops != NULL ||
+        b->ops.read32 != NULL || b->mapper.ops.read64 != NULL)
+        return AGXW_G17_BOOT_ERR_STATE;
+    b->ops = *ops;
+    b->config.uat_ops = *uat_ops;
+    b->config.graph_ops = *graph_ops;
+    b->mapper.ops = *uat_ops;
+    b->graph.ops = *graph_ops;
+    b->graph.mapper = &b->mapper;
+    b->backend_ops = agxw_boot_backend_for_config(&b->config);
+    return AGXW_G17_BOOT_OK;
+}
+
 /* ---- Stopped-register read (items 48-50) ------------------------------------------------ */
 
 static void read_list(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out);

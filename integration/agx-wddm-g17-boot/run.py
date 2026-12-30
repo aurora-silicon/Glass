@@ -67,7 +67,29 @@ SLEEP_MUTANTS = [
     ("power-on-note-dropped", "        if ((status = send(b, role, EP_CONTROL, POWER_TRANSITION_END)) != 0)\n"
      "            return status;\n    return 0;", "        (void)status;\n    return 0;", "S4 S6 S14"),
 ]
-POWER_MUTANTS = {"idle-domain-is-a-loss", "upper-root-not-seen"} | {m[0] for m in SLEEP_MUTANTS}
+# Mutants of the hand-over to an updated driver (H1-H7).
+HANDOVER_MUTANTS = [
+    ("handover-callbacks-left", "    memset(&b->ops, 0, sizeof(b->ops));\n    memset(&b->config.uat_ops",
+     "    memset(&b->config.uat_ops", "H2: 0: nothing of it"),
+    ("handover-table-callbacks-left", "    memset(&b->mapper.ops, 0, sizeof(b->mapper.ops));\n", "",
+     "H2: 0: nothing of it"),
+    ("handover-config-left", "    memset(&b->config.graph_ops, 0, sizeof(b->config.graph_ops));\n", "",
+     "H2: 0: nothing of it"),
+    ("handover-backend-left", "    b->backend_ops = NULL;\n", "", "H2: 0: nothing of it"),
+    ("handover-of-a-live-session", "if (!agxw_g17_boot_handover_ready(b) || !b->soc_held)\n",
+     "if (!agxw_g17_boot_handover_ready(b))\n", "H1: not held"),
+    ("handover-of-a-faulted-session", "!b->running || b->faulted || b->powered_off || b->suspended_off || b->warm ||",
+     "!b->running || b->powered_off || b->suspended_off || b->warm ||", "H1: faulted"),
+    ("handover-in-a-table-change", "        b->mapper.transaction_active || b->mapper.recovery_required ||\n"
+     "        b->g15 != NULL", "        b->mapper.recovery_required ||\n        b->g15 != NULL",
+     "H1: a map being changed"),
+    ("handover-taken-from-its-driver", "!b->soc_held || b->backend_ops != NULL ||\n"
+     "        b->ops.read32 != NULL || b->mapper.ops.read64 != NULL)", "!b->soc_held)", "H4: 0: not adopted"),
+    ("handover-callback-unchecked", "ops->tlbi_all == NULL || ops->alloc_dma == NULL ||\n        uat_ops",
+     "ops->tlbi_all == NULL ||\n        uat_ops", "H4: 0: a driver without callback 1"),
+]
+POWER_MUTANTS = {"idle-domain-is-a-loss", "upper-root-not-seen"} | \
+    {m[0] for m in SLEEP_MUTANTS + HANDOVER_MUTANTS}
 SHARED_MUTANTS = {
     "old-equality-check": "agxw_boot_common.c",
     "held-access-let-through": "agxw_boot_common.h",
@@ -97,6 +119,7 @@ def main():
     core = ROOT / "drivers/AppleAgxWddm/core"
     uat = ROOT / "drivers/AppleAgxWddm/core"
     sources = [HERE / "replay.c", HERE / "run.py", HERE / "FAILURE-MODEL.md",
+               ROOT / "tests/image_pointers.h",
                HERE / "decode-g17-counter-check-v1.py", HERE / "decode-g17-waits-v1.py",
                HERE / "decode-trace-v2.c", HERE / "decode-trace-v3.c",
                core / "agxw_kmd_wait.h",
@@ -222,7 +245,7 @@ def main():
              "        return AGXW_G17_POWER_LOST_ROOT;\n"
              "    return memory_lost(b);\n", "R6: a GFX word"),
             ("upper-root-not-seen", "ld64(g[AGXW_G17_REGION_TTBS].cpu, 8) != (b->trace.upper_root | TTB_VALID)",
-             "0", "R2: a new TTBAT root 1"), *SLEEP_MUTANTS]:
+             "0", "R2: a new TTBAT root 1"), *SLEEP_MUTANTS, *HANDOVER_MUTANTS]:
             target = core / SHARED_MUTANTS.get(name, "agxw_agx3_boot.c")
             source = target.read_text()
             assert source.count(old) == 1, name
