@@ -51,6 +51,11 @@ build_and_run "$compiler" sart AppleSartCore.c AppleSartCoreTests.c
     -o "$out/dart-wireless-handoff"
 "$out/dart-wireless-handoff"
 "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+    "$root/AppleDartCore.c" "$root/AppleDartHandoffCore.c" \
+    "$root/tests/AppleDartHandoffAdoptTests.c" \
+    -o "$out/dart-handoff-adopt"
+"$out/dart-handoff-adopt"
+"$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
     "$root/AppleDartAcpiDiscoveryCore.c" \
     "$root/tests/AppleDartAcpiDiscoveryCoreTests.c" \
     -o "$out/dart-acpi-discovery"
@@ -115,6 +120,12 @@ if command -v clang >/dev/null 2>&1; then
         "$root/tests/AppleDartWirelessHandoffCoreTests.c" \
         -o "$out/dart-wireless-handoff-sanitize"
     "$out/dart-wireless-handoff-sanitize"
+    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        -fsanitize=address,undefined \
+        "$root/AppleDartCore.c" "$root/AppleDartHandoffCore.c" \
+        "$root/tests/AppleDartHandoffAdoptTests.c" \
+        -o "$out/dart-handoff-adopt-sanitize"
+    "$out/dart-handoff-adopt-sanitize"
     clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
         -fsanitize=address,undefined \
         "$root/AppleDartAcpiDiscoveryCore.c" \
