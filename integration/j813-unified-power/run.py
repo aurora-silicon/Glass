@@ -267,6 +267,29 @@ MUTANTS = {
         "if (AppleDisplayDirectOwnerActive()) {\n        /* J813 gate 6: the internal panel's",
         "if (0) {\n        /* J813 gate 6: the internal panel's",
         ["monitor_off_on_control_no_external"]),
+    # Update: a worker that did not end is not asked about.
+    "update_worker_ignored": (
+        "AppleAgxWddm.c", "        if (!AgxwG17RenderStopThermal(Adapter))\n            AgxwHandoverAbandon(Adapter);",
+        "        (VOID)AgxwG17RenderStopThermal(Adapter);", ["handover_worker_stuck"]),
+    # Update: the firmware is stopped although the next driver needs it.
+    "update_stops_firmware": (
+        "AppleAgxWddm.c", "        if (!AgxwHandoverHold(Adapter) &&\n", "        (VOID)AgxwHandoverHold(Adapter);\n        if (1 &&\n",
+        ["handover_twice"]),
+    # Update: a stop that failed leaves the plan standing.
+    "update_plan_after_failed_stop": (
+        "AppleAgxWddm.c", "Failed:\n    AgxwHandoverAbandon(Adapter);\n", "Failed:\n", ["handover_flip_busy"]),
+    # Update: the once-per-boot marker refuses the driver that starts nothing.
+    "update_marker_refuses": (
+        "AppleAgxWddm.c", "AgxwClaimStartDeviceMarker() && adapter->Handover == NULL",
+        "AgxwClaimStartDeviceMarker()", ["handover_twice"]),
+    # Update: the next driver starts the firmware a second time.
+    "update_boots_again": (
+        "AppleAgxWddm.c", "status = adapter->Handover != NULL ? AgxwG17SessionAdopt(adapter, &adapter->Handover->Gpu)",
+        "status = 0 ? AgxwG17SessionAdopt(adapter, &adapter->Handover->Gpu)", ["handover_twice"]),
+    # Update: a driver that was given the hardware and was refused is torn down.
+    "update_refused_start_torn_down": (
+        "AppleAgxWddm.c", "Adapter->J813UnifiedKept || Adapter->Handover != NULL ||", "Adapter->J813UnifiedKept ||",
+        ["handover_start_refused"]),
 }
 
 
@@ -375,6 +398,7 @@ def extract(src):
     parts += [fn(src["AppleAgxWddmUnified.c"], n) for n in ("AgxwUnifiedReadParameter",
                                                            "AgxwUnifiedRamOverlap",
                                                            "AgxwUnifiedIdentity",
+                                                           "AgxwUnifiedReadArms",
                                                            "AgxwUnifiedPreflight")]
 
     parts += extract_boot_ops(src["agxw_agx3_boot.c"])
@@ -389,6 +413,7 @@ def extract(src):
               fn(g, "AgxwG17SynchronizedDrainHwOnly"),
               fn(g, "AgxwG17DrainHaltedMailboxes"),
               fn(g, "AgxwG17OnPowerState"),
+              fn(g, "AgxwG17SessionStopRetainedNow"),
               fn(g, "AgxwG17SessionStopRetained"),
               fn(g, "AgxwG17SessionRetainsMailboxOnReset"),
               fn(g, "AgxwG17SessionSuspendLocked")]
