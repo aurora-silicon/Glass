@@ -37,7 +37,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderString%
-DriverVer   = 12/30/2026,0.1.990.16
+DriverVer   = 12/30/2026,0.1.990.28
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -50,12 +50,10 @@ AppleAgxWddm_UMD    = 13
 
 [SourceDisksFiles]
 AppleAgxWddm.sys          = 1,,
-AuroraD3D11Triton.dll     = 1,,
+AuroraD3D11.dll           = 1,,
 AuroraD3D12.dll           = 1,,
 AuroraD3D12_arm64.dll     = 1,,
 AuroraD3D12_ec.dll        = 1,,
-dxvk_d3d11.dll            = 1,,
-dxvk_dxgi.dll             = 1,,
 vulkan_asahi.dll          = 1,,
 asahi_d3dkmt_icd.json     = 1,,
 
@@ -122,8 +120,8 @@ AddReg = AppleAgxWddm_Security_AddReg
 [AppleAgxWddm_Unified_Settings]
 HKR,, AgxwStartMode, %REG_DWORD%, 2
 HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 0xFFFFFFFF
-HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
-HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11,AuroraD3D11,AuroraD3D12
+HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11.dll","%13%\AuroraD3D11.dll","%13%\AuroraD3D12.dll"
 HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
 HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
 HKR,, AgxwUnifiedArm, %REG_DWORD_NOCLOBBER%, 0x4a313355
@@ -176,12 +174,10 @@ HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers","DisableAutoAcpiPostDeiv
 AppleAgxWddm.sys
 
 [AppleAgxWddm_UMD]
-AuroraD3D11Triton.dll,,,0
+AuroraD3D11.dll,,,0
 AuroraD3D12.dll,,,0
 AuroraD3D12_arm64.dll,,,0
 AuroraD3D12_ec.dll,,,0
-dxvk_d3d11.dll,,,0
-dxvk_dxgi.dll,,,0
 vulkan_asahi.dll,,,0
 asahi_d3dkmt_icd.json,,,0
 
@@ -205,8 +201,8 @@ HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;AC)"
 AddReg = AppleAgxWddm_SoftwareDeviceSettings
 
 [AppleAgxWddm_SoftwareDeviceSettings]
-HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
-HKR,, UserModeDriverName,    %REG_MULTI_SZ%, %13%\AuroraD3D11Triton.dll,%13%\AuroraD3D11Triton.dll,%13%\AuroraD3D11Triton.dll,%13%\AuroraD3D12.dll
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AuroraD3D11,AuroraD3D11,AuroraD3D11,AuroraD3D12
+HKR,, UserModeDriverName,    %REG_MULTI_SZ%, %13%\AuroraD3D11.dll,%13%\AuroraD3D11.dll,%13%\AuroraD3D11.dll,%13%\AuroraD3D12.dll
 HKR,, VulkanDriverName,      %REG_SZ%,       %13%\asahi_d3dkmt_icd.json
 HKR, Parameters, EnableDcpTakeover, %REG_DWORD%, 1
 HKR, Parameters, EnableBrightnessV1, %REG_DWORD%, 1

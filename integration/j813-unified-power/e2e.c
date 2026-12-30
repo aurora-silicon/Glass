@@ -5,15 +5,21 @@
  * Actual bodies: AddDevice, the unified backend start and the unified arm's
  * consumption, the lifecycle start-failure record, Stop (unified and the G14
  * entry: submission drain, AgxwStopGpuDevice), the retained-stop finalize,
- * Remove, SetPowerState with the DMA fail-stop quiesce, AppleDisplay's
- * SetPowerState (J813 session build), its embedded remove and the J813
- * inventory claim (file-static), the J813 owner's active/panel-power entries,
- * and the unified preflight (AgxwUnifiedPreflight with its identity,
- * parameter read and RAM-overlap helpers, the resource core, the display
- * range validator, the admission core and the no-producer gate's version).
- * Modelled here: dxgkrnl (GetDeviceInformation hands the 16-entry J813 list),
- * the registry, the G17 firmware and DCP session, and every G14 entry. A G14 ASC, RTKit, PMGR or DCP-RTKit entry increments
- * `hw_touches` and names itself in the trace.
+ * Remove, SetPowerState with G17 render suspend / GPU-off (agx3_boot_gpu_off,
+ * stop_confirm, AgxwG17OnPowerState IRQ silence+FIFO drain+disarm, PMGR_GFX /
+ * PMGR_GPX power_off_domain) and the DMA fail-stop quiesce, AppleDisplay's
+ * SetPowerState (AppleDisplayAsync.c, direct-session build), its embedded
+ * remove and J813 inventory claim (file-static), the J813 owner's active /
+ * panel-power / panel-on / suspend entries, and the unified preflight
+ * (AgxwUnifiedPreflight + compiled AppleDisplayDirectCore.c + agxw_profile.c +
+ * agxw_unified_resources.c + admission/noprod/lifecycle/tdr cores).
+ *
+ * Modelled here: dxgkrnl (GetDeviceInformation hands the 16-entry J813 memory
+ * list + 2 G17 mailbox interrupts), the registry, the G17 ASC + PMGR_GFX /
+ * PMGR_GPX hardware registers, hardware I2A FIFO drain, DCP session, and every
+ * G14 entry. Every G14 ASC/RTKit/PMGR/DCP-RTKit entry AND any GFX/GFX1 MMIO
+ * touch after PMGR_GFX is powered off increments `hw_touches` and names itself
+ * in the trace.
  */
 #include <assert.h>
 #include <stdarg.h>
@@ -25,6 +31,8 @@
 #include <wchar.h>
 
 #include "agxw_contract.h"
+#include "agxw_diagnostics.h"
+#include "agxw_profile.h"
 #include "agxw_unified_admission.h"
 #include "agxw_unified_resources.h"
 #include "agxw_agx3_boot.h"
@@ -38,17 +46,18 @@ typedef int32_t LONG;
 typedef int64_t LONG64, LONGLONG;
 typedef uint64_t ULONGLONG, ULONG_PTR, ULONG64;
 typedef uint32_t ULONG, UINT, *PULONG;
-typedef uint8_t BOOLEAN, UCHAR, *PBOOLEAN;
+typedef uint8_t BOOLEAN, UCHAR, *PBOOLEAN, *PUCHAR;
 typedef void VOID, *PVOID;
 typedef size_t SIZE_T;
 typedef const wchar_t *PCWSTR;
 typedef ULONG D3DDDI_VIDEO_PRESENT_TARGET_ID;
-typedef int EX_PUSH_LOCK, KSPIN_LOCK, FAST_MUTEX;
+typedef int EX_PUSH_LOCK, KSPIN_LOCK, FAST_MUTEX, KEVENT, KTIMER, KDPC;
 typedef struct { int64_t QuadPart; } LARGE_INTEGER, PHYSICAL_ADDRESS;
 typedef struct _LIST_ENTRY { struct _LIST_ENTRY *Flink, *Blink; } LIST_ENTRY;
 typedef struct { void (*Routine)(PVOID); PVOID Parameter; } WORK_QUEUE_ITEM;
 typedef struct { int unused; } DEVICE_OBJECT, *PDEVICE_OBJECT;
 typedef uint16_t USHORT;
+#define CmResourceTypeInterrupt 2
 #define CmResourceTypeMemory 3
 /* The WDK's packed layout (20-byte descriptors after a 20-byte header): the
  * preflight's resource walk reads the list's bytes (RESOURCE-WALK-FAILURES.md). */
@@ -62,7 +71,7 @@ typedef struct {
 typedef struct {
     USHORT Version, Revision;
     ULONG Count;
-    CM_PARTIAL_RESOURCE_DESCRIPTOR PartialDescriptors[AGXW_UNIFIED_RESOURCES];
+    CM_PARTIAL_RESOURCE_DESCRIPTOR PartialDescriptors[AGXW_UNIFIED_RESOURCES + 3u];
 } CM_PARTIAL_RESOURCE_LIST, *PCM_PARTIAL_RESOURCE_LIST;
 typedef struct { int InterfaceType; ULONG BusNumber; CM_PARTIAL_RESOURCE_LIST PartialResourceList; }
     CM_FULL_RESOURCE_DESCRIPTOR;
@@ -92,6 +101,7 @@ typedef enum { PowerActionNone, PowerActionReserved, PowerActionSleep, PowerActi
 #define __forceinline inline
 #define _Use_decl_annotations_
 #define _In_
+#define _In_opt_
 #define _Inout_
 #define _Out_
 #define UNREFERENCED_PARAMETER(x) ((void)(x))
@@ -105,6 +115,7 @@ typedef enum { PowerActionNone, PowerActionReserved, PowerActionSleep, PowerActi
 #define STATUS_REVISION_MISMATCH ((NTSTATUS)0xC0000059)
 #define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xC000009A)
 #define STATUS_DEVICE_NOT_READY ((NTSTATUS)0xC00000A3)
+#define STATUS_IO_TIMEOUT ((NTSTATUS)0xC00000B5)
 #define STATUS_NOT_SUPPORTED ((NTSTATUS)0xC00000BB)
 #define STATUS_DEVICE_CONFIGURATION_ERROR ((NTSTATUS)0xC0000182)
 #define STATUS_DRIVER_INTERNAL_ERROR ((NTSTATUS)0xC0000183)
@@ -114,6 +125,7 @@ typedef enum { PowerActionNone, PowerActionReserved, PowerActionSleep, PowerActi
 #define STATUS_GRAPHICS_INVALID_FREQUENCY ((NTSTATUS)0xC01E031EL)
 #define PASSIVE_LEVEL 0
 #define KernelMode 0
+#define IO_NO_INCREMENT 0
 #define POOL_FLAG_NON_PAGED 0x40
 #define VIDEO_TDR_FAILURE 0x116
 #define DISPLAY_ADAPTER_HW_ID 0xFFFFFFFFu
@@ -121,13 +133,16 @@ typedef enum { PowerActionNone, PowerActionReserved, PowerActionSleep, PowerActi
 #define DPFLTR_INFO_LEVEL 3
 #define DPFLTR_ERROR_LEVEL 0
 #define FIELD_OFFSET(T, F) offsetof(T, F)
+#define RTL_NUMBER_OF(x) (sizeof(x) / sizeof((x)[0]))
 #define RTL_SIZEOF_THROUGH_FIELD(T, F) (offsetof(T, F) + sizeof(((T *)0)->F))
 #define RtlZeroMemory(p, n) memset((p), 0, (n))
 #define RtlCopyMemory(p, q, n) memcpy((p), (q), (n))
 #define InitializeListHead(l) ((l)->Flink = (l)->Blink = (l))
 #define IsListEmpty(l) ((l)->Flink == (l))
+#define _ARM64_BARRIER_SY 0
+#define __dsb(x) ((void)(x))
 
-static char events[16384];
+static char events[32768];
 static unsigned used, checks, failures, case_checks, case_failures;
 static int irql, lock_depth, hw_touches, bugchecks, stall_us;
 static unsigned allocs, frees;
@@ -157,6 +172,11 @@ static void check(int v, const char *s)
     }
 }
 static int has(const char *e) { return strstr(events, e) != NULL; }
+static int ordered(const char *a, const char *b)
+{
+    const char *pa = strstr(events, a), *pb = strstr(events, b);
+    return pa != NULL && pb != NULL && pa < pb;
+}
 static void clear_trace(void) { events[0] = 0, used = 0; }
 
 static LONG InterlockedExchange(volatile LONG *p, LONG v) { LONG o = *p; *p = v; return o; }
@@ -166,6 +186,9 @@ static LONG InterlockedOr(volatile LONG *p, LONG v) { LONG o = *p; *p |= v; retu
 static LONG InterlockedCompareExchange(volatile LONG *p, LONG v, LONG c)
 { LONG o = *p; if (o == c) *p = v; return o; }
 static LONG64 InterlockedExchange64(volatile LONG64 *p, LONG64 v) { LONG64 o = *p; *p = v; return o; }
+static PVOID InterlockedExchangePointer(PVOID volatile *p, PVOID v) { PVOID o = *p; *p = v; return o; }
+static PVOID InterlockedCompareExchangePointer(PVOID volatile *p, PVOID v, PVOID c)
+{ PVOID o = *p; if (o == c) *p = v; return o; }
 static int KeGetCurrentIrql(void) { return irql; }
 static void KeMemoryBarrier(void) {}
 static void KeEnterCriticalRegion(void) {}
@@ -181,6 +204,10 @@ static void ExInitializePushLock(EX_PUSH_LOCK *l) { *l = 0; }
 static void KeInitializeSpinLock(KSPIN_LOCK *l) { *l = 0; }
 static void ExInitializeFastMutex(FAST_MUTEX *m) { *m = 0; }
 static void ExInitializeWorkItem(WORK_QUEUE_ITEM *w, void (*r)(PVOID), PVOID p) { w->Routine = r; w->Parameter = p; }
+static LONG KeSetEvent(KEVENT *e, LONG inc, BOOLEAN wait) { (void)e, (void)inc, (void)wait; return 0; }
+static BOOLEAN KeSetTimer(KTIMER *t, LARGE_INTEGER due, KDPC *d) { (void)t, (void)due, (void)d; return FALSE; }
+static LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *f)
+{ LARGE_INTEGER r = { 0x12345678ll }; if (f) f->QuadPart = 24000000ll; return r; }
 static ULONG DbgPrintEx(ULONG c, ULONG l, const char *f, ...) { (void)c, (void)l, (void)f; return 0; }
 static void KeBugCheckEx(ULONG code, ULONG_PTR a, ULONG_PTR b, ULONG_PTR c, ULONG_PTR d)
 {
@@ -196,12 +223,17 @@ static void KeBugCheckEx(ULONG code, ULONG_PTR a, ULONG_PTR b, ULONG_PTR c, ULON
 #define APPLE_DISPLAY_CHILD_COUNT 1
 #define APPLE_DISPLAY_RUNTIME_SAMPLED_BRIGHTNESS 0x10u
 #define APPLE_DISPLAY_POOL_TAG 9
+#define APPLE_DISPLAY_DCP_CLIENT_IBOOT 0u
+#define APPLE_DISPLAY_DCP_CLIENT_IOMFB 1u
 #define ASI_DISP_OK 0
+#define ASI_DIRECT_SESSION_OK 0
+#define ASI_DIRECT_S2R_DOMAINS_OFF 2
 struct apple_display_runtime_telemetry_v1 { int32_t last_brightness_status; uint32_t sampled; };
 typedef struct APPLE_DISPLAY_DEVICE {
     BOOLEAN Started, ScanoutQuiescing, DcpTakeoverActive, BrightnessInterfaceEnabled;
     BOOLEAN BrightnessUpdatePending, ActiveFixed120Enabled, EmbeddedResourceInventoryReady;
     BOOLEAN PostDisplayOwned, InheritedFallbackActive;
+    BOOLEAN BlankedForTopologyRelease, Committed, D589CompletionProven;
     FAST_MUTEX DcpRuntimeLock;
     LIST_ENTRY ScanoutList;
     DEVICE_POWER_STATE AdapterPowerState;
@@ -240,6 +272,15 @@ static void AppleDisplayRuntimeTelemetrySnapshotLocked(PAPPLE_DISPLAY_DEVICE d, 
 static void AppleDisplayPublishRuntimeTelemetry(PAPPLE_DISPLAY_DEVICE d, struct apple_display_runtime_telemetry_v1 *s, BOOLEAN f) { (void)d, (void)s, (void)f; }
 static void AppleDisplayWriteDiagValue(PAPPLE_DISPLAY_DEVICE d, const wchar_t *n, ULONG v, BOOLEAN f) { (void)d, (void)n, (void)v, (void)f; }
 static void AppleDisplayDrainPresentCallbacks(PAPPLE_DISPLAY_DEVICE d) { (void)d; event("drain-present-callbacks"); }
+static void AppleDisplayDirectSetPostOfficeMailbox(uint64_t phys, uint32_t len) { (void)phys, (void)len; }
+static void AppleDisplayDirectSetFirmwareProtoOverride(uint32_t ov) { (void)ov; }
+static NTSTATUS AppleDisplayDirectIrqPreparePhys(uint64_t phys, SIZE_T len, BOOLEAN po,
+                                                 PVOID sync, PVOID ctx)
+{ (void)phys, (void)len, (void)po, (void)sync, (void)ctx; return STATUS_SUCCESS; }
+static void AppleDisplayDirectIrqAttachDpc(PVOID cb, PVOID ctx) { (void)cb, (void)ctx; }
+static void AppleDisplayDirectIrqEnterRuntime(void) {}
+static void AppleDisplayDirectOwnerDeliverPending(void) {}
+static void AppleDisplayBrightnessRampShutdown(void) {}
 /* AppleDisplayRemoveDeviceCommon's internals. On a device whose start never
  * ran (no DCP platform) none of them touches hardware; with the platform
  * present or the device started, the release and final hand-off are touches. */
@@ -257,45 +298,68 @@ static void AppleDisplayUnmapFrameBuffer(PAPPLE_DISPLAY_DEVICE d) { (void)d; }
 static BOOLEAN AppleDisplayReleaseAsyncOwner(PAPPLE_DISPLAY_DEVICE d) { (void)d; return TRUE; }
 
 /* The J813 owner (AppleDisplayDirectSessionPlatform.c): its run record and
- * session are modelled; AppleDisplayDirectOwnerActive/SetPanelPower are actual.
- * The external scanout is the one the flip start maps (ScanoutMap acquires
- * it; asi_direct_external_acquire sets active). */
+ * session are modelled; Active/SetPanelPower/PanelOn/Suspend are actual. */
 struct asi_direct_owner { int panel_on; };
-struct asi_direct_session { int unused; };
+struct asi_direct_session { int s2r_state; };
 struct asi_direct_gate { int unused; };
-struct asi_direct_external { int active; };
+struct asi_direct_external { int active, pending, cursor_pending; };
+typedef struct _DIRECT_SESSION_CONTEXT {
+    int S2rEnabled;
+    int S2rSavedIrqArmed;
+} DIRECT_SESSION_CONTEXT, *PDIRECT_SESSION_CONTEXT;
 typedef struct _DIRECT_SESSION_RUN {
+    DIRECT_SESSION_CONTEXT C;
     struct asi_direct_gate *Gate;
     struct asi_direct_session *Session;
-    BOOLEAN Stopped, Quiescing;
+    BOOLEAN Stopped, Quiescing, Suspended;
     struct asi_direct_owner Owner;
     struct asi_direct_external External;
-    volatile LONG Dirty;
+    struct { int PendingValid; } Cursor;
+    volatile LONG Dirty, PendingSwap;
+    KEVENT ServiceWakeEvent;
 } J813S_RUN, *PDIRECT_SESSION_RUN;
+static struct { volatile LONG Armed; } J813sIrq;
 static J813S_RUN owner_run;
 static struct asi_direct_session owner_session;
 static struct asi_direct_gate owner_gate;
 static PDIRECT_SESSION_RUN J813sOwner;
-static int swaps;
+static int swaps, ext_swaps;
 static void J813sLock(PDIRECT_SESSION_RUN r) { (void)r; lock_depth++; }
 static void J813sUnlock(PDIRECT_SESSION_RUN r) { (void)r; lock_depth--; }
+static void J813sCursorOnPanelPowerLocked(PDIRECT_SESSION_RUN r, BOOLEAN on) { (void)r, (void)on; }
+static void J813sCursorOnSwapCompleteLocked(PDIRECT_SESSION_RUN r) { (void)r; }
+static void J813sWriteS2rTelemetry(struct asi_direct_session *s, PDIRECT_SESSION_CONTEXT c) { (void)s, (void)c; }
+static int asi_direct_external_settle_cursor(struct asi_direct_external *e) { e->cursor_pending = 0; return 0; }
+static int asi_direct_external_panel_power(struct asi_direct_external *e, struct asi_direct_owner *o,
+                                           struct asi_direct_gate *g, int on)
+{
+    (void)e, (void)g;
+    ext_swaps++;
+    event(on ? "DCP-EXT-SWAP:restore" : "DCP-EXT-SWAP:blank");
+    o->panel_on = on;
+    return ASI_DIRECT_SESSION_OK;
+}
 static int asi_direct_owner_panel_power(struct asi_direct_owner *o, struct asi_direct_session *s,
                                       struct asi_direct_gate *g, int on)
-{   /* SessionCore: D3 -> asi_direct_session_blank (a DCP swap), D0 ->
-     * asi_direct_session_present_scanout (a DCP swap). */
+{
     (void)s, (void)g;
     swaps++;
     event(on ? "DCP-SWAP:restore" : "DCP-SWAP:blank");
     o->panel_on = on;
-    return 0;
+    return ASI_DIRECT_SESSION_OK;
+}
+static NTSTATUS AppleDisplayDirectOwnerResume(void)
+{
+    if (J813sOwner != NULL) {
+        J813sOwner->Suspended = FALSE;
+        event("DCP-OWNER:resume");
+    }
+    return STATUS_SUCCESS;
 }
 static NTSTATUS AppleDisplayDirectOwnerTryStop(void)
 { if (J813sOwner != NULL) event("owner-trystop"); return STATUS_SUCCESS; }
 
 /* ---- the adapter ------------------------------------------------------------------- */
-struct agxw_hardware_profile { int id; struct { uint32_t l0_bit; } uat; };
-#define AGXW_PROFILE_J813 3
-static const struct agxw_hardware_profile j813_profile = { AGXW_PROFILE_J813, { 42 } };
 struct ntasi_asc_message { uint64_t words[2]; };
 struct live_table { uint32_t live_count; };
 #define AGXW_POOL_TAG 1
@@ -316,9 +380,12 @@ struct live_table { uint32_t live_count; };
 #define NTASI_AGX_QUEUE_FAULT_RESET 4
 #define AGXW_J414S_CHIP_ID 0x6020u
 #define AGXW_J414S_GPU_GENERATION 14u
+#define AGXW_UNIFIED_FIRST_DRAW_LIFT 0x4631334Au
+typedef PVOID PEX_TIMER;
 typedef struct _AGXW_ADAPTER {
     PDEVICE_OBJECT PhysicalDeviceObject;
-    SIZE_T ApertureSegmentSize;
+    SIZE_T ApertureSegmentSize, UmaDedicatedVramSize;
+    uint64_t UserBltAuthSecret;
     volatile LONG TunableDiagnosticsLevel;
     LIST_ENTRY BackingPoolElasticList;
     struct ntasi_asc_message *MailboxRing, *ApplicationRing;
@@ -334,11 +401,25 @@ typedef struct _AGXW_ADAPTER {
     struct agxw_adapter_identity Identity;
     APPLE_DISPLAY_DEVICE Display;
     struct agxw_unified_inventory J813UnifiedResources;
+    struct agxw_j804_extra_resources J804ExtraResources;
+    struct agxw_unified_resource J813LocalPool;
+    uint32_t UnifiedProfileId, J813HasLocalPool;
+    BOOLEAN IsJ516cUnified, IsJ313Unified, IsJ804Unified;
+    ULONG J813InterruptCount, J813InterruptLevel[2], J813InterruptVector[2];
+    ULONG J813SyncMessageNumber, J813SyncProbeIrqlMask;
+    volatile LONG J813IsrIrqlMask, J813SyncProbed;
+    volatile LONG G17IrqArmed, G17IrqInBoot, G17GpuOff;
     BOOLEAN DisplayInitialized, DisplayStarted, J813UnifiedResourcesReady, J813NoGpuProducer;
     BOOLEAN J813UnifiedArmConsumed, J813UnifiedShown, J813UnifiedKept;
+    BOOLEAN J813FirstDrawLift, RuntimePmEnabled;
+    BOOLEAN TopoBlankInit;
+    volatile LONG TopoBlankStopping, TopoBlankExpectedSeq, TopoBlankSeq;
+    KTIMER TopoBlankTimer;
+    KDPC TopoBlankDpc;
     volatile LONG DisplayVsyncEnabled, DisplayVsyncLegacyEnabled, DisplayVsyncMpoEnabled,
         DisplayVsyncMpo2Enabled;
     PVOID DisplayVsyncTimer;
+    PEX_TIMER SchedulerCompletionExTimer, HardwareCompletionPollExTimer;
     volatile LONG DisplayScanoutCallbackRegistered, DisplayVsyncRundownCompleted;
     int DisplayVsyncRundown; /* EX_RUNDOWN_REF */
     struct {
@@ -348,7 +429,7 @@ typedef struct _AGXW_ADAPTER {
     BOOLEAN Started, Stopping, HardwarePrepared, FirmwareBooted, G17PrimaryWriteContract;
     BOOLEAN PnpRetainedStop, PowerDomainsAcquired, AscCpuStarted, RtkitInitialized,
         InitdataPublished;
-    PVOID G17Session, G17PrimaryPool;
+    PVOID G17Session, G17PrimaryPool, G17Render;
     int StartMode, StartPolicy;
     const struct agxw_hardware_profile *HardwareProfile;
     struct { ULONG reported_va_bits; } Probe;
@@ -378,17 +459,111 @@ typedef struct { ULONG Magic; PAGXW_ADAPTER Adapter; } AGXW_CONTEXT, *PAGXW_CONT
 typedef struct { int unused; } DXGKARG_COMMITVIDPN, DXGKARG_PRESENT, DXGKARG_SETVIDPNSOURCEADDRESS,
     DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY, DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3;
 
+/* ---- G17 session + render + hardware register model ------------------------------ */
+typedef struct _AGXW_G17_SYNC_RX_CTX {
+    PAGXW_ADAPTER Adapter;
+    uint32_t Role;
+    uint64_t Low;
+    uint64_t High;
+} AGXW_G17_SYNC_RX_CTX;
+
+struct agxw_g17_platform {
+    PAGXW_ADAPTER adapter;
+    struct agxw_g17_boot boot;
+    struct { int raised; } pmc;
+};
+
+typedef struct _AGXW_G17R_STATE {
+    volatile LONG Lost;
+    volatile LONG Outstanding;
+    volatile LONG PowerSuspended;
+    uint32_t InflightSlot;
+    uint32_t PendingCount;
+    struct agxw_g17_boot *Boot;
+} AGXW_G17R_STATE;
+
+static struct agxw_g17_platform g17_plat;
+static AGXW_G17R_STATE g17_render;
+static int pmgr_gfx_off, pmgr_gpx_off, pmgr_gpx_pinned_on, pmgr_gfx_refuse_off;
+static uint32_t pmgr_gfx_reg, pmgr_gpx_reg;
+static int pmgr_writes, irq_syncs, irq_hw_drains[2], irq_cold_disarms, thermal_stops, display_off_calls;
+static int pmc_restores, render_poll_pauses, render_resumes;
+
+static struct agxw_g17_platform *AgxwG17SessionPlatform(PAGXW_ADAPTER a)
+{ return a != NULL ? (struct agxw_g17_platform *)a->G17Session : NULL; }
+static struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER a)
+{ struct agxw_g17_platform *p = AgxwG17SessionPlatform(a); return p != NULL ? &p->boot : NULL; }
+static AGXW_G17R_STATE *AgxwG17rState(PAGXW_ADAPTER a)
+{ return a != NULL ? (AGXW_G17R_STATE *)a->G17Render : NULL; }
+static BOOLEAN AgxwIsSingleAscUnifiedOwner(const AGXW_ADAPTER *a)
+{ (void)a; return FALSE; /* J813 is dual-ASC (GFX + GFX1) */ }
+static int agxw_g17_pmc_restore(void *pmc) { (void)pmc; pmc_restores++; event("PMC:restore"); return 0; }
+static ULONG AgxwG17SessionSocReleaseLocked(PAGXW_ADAPTER a) { (void)a; return 0u; }
+static ULONG AgxwG17rSocReleaseLocked(AGXW_G17R_STATE *st) { (void)st; return 0u; }
+static void AgxwG17rCancelThermalTimer(AGXW_G17R_STATE *st) { (void)st; event("G17:cancel-thermal-timer"); }
+static void AgxwG17RenderService(PAGXW_ADAPTER a) { (void)a; }
+int agxw_g17_boot_set_effort(struct agxw_g17_boot *b, uint32_t eff)
+{
+    if (pmgr_gfx_off) touch("g17-effort-after-pmgr-off");
+    b->current_effort = eff;
+    event("G17:effort-0");
+    return 0;
+}
+static void AgxwG17rPollLocked(AGXW_G17R_STATE *st) { (void)st; }
+static void AgxwG17rNotifyPmpBusy(AGXW_G17R_STATE *st, BOOLEAN busy) { (void)st, (void)busy; }
+static void AgxwCompletionPausePollForSuspend(PAGXW_ADAPTER a)
+{ (void)a; render_poll_pauses++; event("G17:pause-poll"); }
+static NTSTATUS AgxwG17RenderResume(PAGXW_ADAPTER a)
+{ (void)a; render_resumes++; event("G17:render-resume"); return STATUS_SUCCESS; }
+static void AgxwG17RenderStopThermal(PAGXW_ADAPTER a)
+{ (void)a; thermal_stops++; event("G17:stop-thermal"); }
+static void AgxwG17RenderSetDisplayOff(PAGXW_ADAPTER a, BOOLEAN off)
+{ (void)a; display_off_calls++; event(off ? "G17:display-off" : "G17:display-on"); }
+static void AgxwG17IrqRestart(PAGXW_ADAPTER a)
+{ (void)InterlockedExchange(&a->G17IrqArmed, 0); event("IRQ:restart"); }
+static void AgxwG17DisarmIrqCold(PAGXW_ADAPTER a)
+{ (void)InterlockedExchange(&a->G17IrqArmed, 0); irq_cold_disarms++; event("IRQ:cold-disarm"); }
+static void AgxwG17SyncAllMessages(PAGXW_ADAPTER a)
+{
+    irq_syncs++;
+    if (a->G17IrqArmed == 2) event("IRQ:silence-2");
+    else if (a->G17IrqArmed == 0) event("IRQ:disarm-0");
+    else event("IRQ:sync");
+}
+static BOOLEAN AgxwG17SynchronizedDrainHwOnly(PVOID Context)
+{
+    AGXW_G17_SYNC_RX_CTX *ctx = (AGXW_G17_SYNC_RX_CTX *)Context;
+    if (pmgr_gfx_off) {
+        touch("g17-i2a-drain-after-pmgr-off");
+        return FALSE;
+    }
+    if (ctx->Role < 2u) {
+        irq_hw_drains[ctx->Role]++;
+        event(ctx->Role == 0u ? "IRQ:hw-drain-role0" : "IRQ:hw-drain-role1");
+    }
+    return TRUE;
+}
+static NTSTATUS AgxwSynchronizeDxgkInterrupt(PAGXW_ADAPTER a, BOOLEAN (*cb)(PVOID), PVOID ctx,
+                                             ULONG msg, PBOOLEAN ret)
+{
+    (void)a, (void)msg;
+    *ret = cb(ctx);
+    return STATUS_SUCCESS;
+}
+static void AgxwG17IrqSilence(PAGXW_ADAPTER a)
+{
+    if (a != NULL && a->J813InterruptCount != 0u) {
+        (void)InterlockedCompareExchange(&a->G17IrqArmed, 2, 1);
+        AgxwG17SyncAllMessages(a);
+    }
+}
+
 /* What can call back into dxgkrnl after a kept exit, modelled as armed
  * producers: the 2 ms completion poll (armed by the start), the scheduler
  * completion timer, the synthesized vsync ExTimer (ControlInterrupt), the
  * display's child-connect timer (QueryChildStatus). */
 static int poll_armed, sched_armed, vsync_armed, child_armed, dpc_flushes;
 static int vsync_timer_object;
-typedef PVOID PEX_TIMER;
-/* The present-completion callback the flip start registers: the DCP owner
- * thread's D590 delivery reaches DxgkCbQueueDpc while it is registered. A
- * vsync worker past its gate calls DxgkCbNotifyInterrupt when it runs; the
- * rundown wait lets it finish first. */
 static int present_cb_registered, d590_dxgkcb, vsync_worker_past_gate, notify_after_remove;
 static NTSTATUS register_present_completion(PVOID ctx, PVOID cb, PVOID cbctx)
 {
@@ -565,11 +740,14 @@ static NTSTATUS AgxwG17ConsumeStartArm(PAGXW_ADAPTER a, PCWSTR name, ULONG expec
 /* ---- modelled environment of the extracted bodies -------------------------------- */
 static int fail_stage, start_marker_claimed, owner_external_on_flip;
 static int cpu_writes, display_stops;
-static struct agxw_g17_boot boot;
 static uint32_t control[2], cpu_status[2];
 static int effect(int n, const char *s) { event(s); return fail_stage == n ? STATUS_DEVICE_BUSY : STATUS_SUCCESS; }
 static NTSTATUS AgxwSelectHardwareProfile(PAGXW_ADAPTER a)
-{ NTSTATUS s = effect(1, "profile"); if (NT_SUCCESS(s)) a->HardwareProfile = &j813_profile; return s; }
+{
+    NTSTATUS s = effect(1, "profile");
+    if (NT_SUCCESS(s)) a->HardwareProfile = agxw_profile_lookup(AGXW_PROFILE_J813);
+    return s;
+}
 static const struct agxw_hardware_profile *AgxwHardwareProfile(PAGXW_ADAPTER a) { return a->HardwareProfile; }
 static int agxw_start_policy_for_mode(int m, int *p) { *p = m; return 0; }
 static NTSTATUS AgxwG17ConsumeRenderArm(PAGXW_ADAPTER a) { (void)a; return STATUS_SUCCESS; }
@@ -582,16 +760,98 @@ static BOOLEAN AgxwClaimStartDeviceMarker(void)
     return FALSE;
 }
 static void AgxwLoadTunables(PAGXW_ADAPTER a) { (void)a; }
+static void AgxwUnifiedRecordFirstDrawState(PAGXW_ADAPTER a) { (void)a; }
+static BOOLEAN AgxwHasDcpInterrupt(const AGXW_ADAPTER *a) { (void)a; return FALSE; }
+static NTSTATUS AgxwUnifiedDcpSyncExec(PVOID ctx, BOOLEAN (*cb)(PVOID), PVOID cbctx)
+{ (void)ctx, (void)cb, (void)cbctx; return STATUS_SUCCESS; }
+static uint32_t AgxwG17GetDetectedDcpProtoOverride(PAGXW_ADAPTER a) { (void)a; return 0u; }
+static NTSTATUS AgxwG17InitializeLocalPool(PAGXW_ADAPTER a) { (void)a; return STATUS_SUCCESS; }
+static void AgxwCompletionStartThread(PAGXW_ADAPTER a) { (void)a; }
+static void AgxwCompletionStopThread(PAGXW_ADAPTER a, BOOLEAN f) { (void)a, (void)f; }
+static void AgxwDisplayStopThread(PAGXW_ADAPTER a, BOOLEAN f) { (void)a, (void)f; }
+static void AgxwG17StopPrimaryPoolHelpers(PAGXW_ADAPTER a) { (void)a; }
+static void AgxwCloseDxgkBoundary(PAGXW_ADAPTER a) { (void)a; event("CLOSE:dxgk-boundary"); }
+static void AgxwTopoBlankInit(PAGXW_ADAPTER a) { (void)a; }
+static void AgxwTopoBlankCancel(PAGXW_ADAPTER a, BOOLEAN perm) { (void)a, (void)perm; }
+static void AgxwDisplayCancelPark(PAGXW_ADAPTER a) { (void)a; }
+static void AgxwG17SocSleepStop(PAGXW_ADAPTER a) { (void)a; }
+static void AgxwG17SocSleepStart(PAGXW_ADAPTER a) { (void)a; }
+static void AgxwDisplayQuiesceSnapshotTelemetry(PAGXW_ADAPTER a, BOOLEAN f) { (void)a, (void)f; }
+static void AgxwVideoNodesInitialize(PAGXW_ADAPTER a) { (void)a; }
+static void AgxwVideoNodesStart(PAGXW_ADAPTER a) { (void)a; }
+static void AgxwVideoNodesStop(PAGXW_ADAPTER a) { (void)a; }
+static void AgxwPublishHardwareInformation(PAGXW_ADAPTER a) { (void)a; }
+static void AgxwWakeAllocationShadowWaiters(PAGXW_ADAPTER a) { (void)a; }
+static BOOLEAN AgxwResolveProfileFromLiveAdt(uint32_t *out) { (void)out; return FALSE; }
+static BOOLEAN AgxwG17IrqRingHasPending(PAGXW_ADAPTER a) { (void)a; return FALSE; }
+static BOOLEAN AgxwCompletionWakeFromG17Irq(PAGXW_ADAPTER a) { (void)a; return FALSE; }
+static SIZE_T AgxwComputeDynamicApertureSize(PDEVICE_OBJECT p) { (void)p; return 1024ull * 1024 * 1024; }
+static SIZE_T AgxwComputeUmaDedicatedVramSize(PDEVICE_OBJECT p, SIZE_T ap) { (void)p, (void)ap; return 0; }
 static void agxw_probe_init(void *p, int m) { (void)p, (void)m; }
 static NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER a)
 { NTSTATUS s = effect(3, "pool"); if (NT_SUCCESS(s)) a->G17PrimaryPool = a; return s; }
+
+/* Forward declaration of extracted AgxwG17OnPowerState (called by agx3_boot_gpu_off). */
+static void AgxwG17OnPowerState(void *Context, uint32_t PoweredOn);
+
+/* Modelled G17 MMIO windows:
+ *  - SGX window: PMGR_GPX (0xe80000) and PMGR_GFX (0xe80110) power-state regs
+ *  - GFX / GFX1 wrapper windows: CPU_CONTROL (0x44) and CPU_STATUS (0x48)
+ * Any GFX / GFX1 wrapper read or write AFTER PMGR_GFX is powered off is a
+ * physical SError hazard and increments hw_touches immediately! */
 static uint32_t rd(void *c, uint32_t w, uint32_t off)
-{ (void)c; unsigned r = w == AGXW_G17_WINDOW_GFX1 ? 1 : 0; return off == 0x44 ? control[r] : cpu_status[r]; }
+{
+    (void)c;
+    if (w == AGXW_G17_WINDOW_SGX) {
+        if (off == 0xe80110u) return pmgr_gfx_reg;
+        if (off == 0xe80000u) return pmgr_gpx_reg;
+        return 0u;
+    }
+    if (pmgr_gfx_off) {
+        touch("g17-wrapper-read-after-pmgr-off");
+        return 0u;
+    }
+    unsigned r = w == AGXW_G17_WINDOW_GFX1 ? 1 : 0;
+    return off == 0x44 ? control[r] : cpu_status[r];
+}
 static void wr(void *c, uint32_t w, uint32_t off, uint32_t v)
-{ (void)c, (void)off; unsigned r = w == AGXW_G17_WINDOW_GFX1 ? 1 : 0; control[r] = v; cpu_status[r] = 0x22; cpu_writes++; event("STOP:g17-asc-write"); }
+{
+    (void)c;
+    if (w == AGXW_G17_WINDOW_SGX) {
+        pmgr_writes++;
+        if (off == 0xe80110u) {
+            if ((v & 0xfu) == 0u && !pmgr_gfx_refuse_off) {
+                pmgr_gfx_reg = (v & ~0xffu); /* TARGET=0, ACTUAL=0 (PS_PWRGATE) */
+                pmgr_gfx_off = 1;
+                event("PMGR:gfx-off");
+            } else {
+                event("PMGR:gfx-write");
+            }
+            return;
+        }
+        if (off == 0xe80000u) {
+            if ((v & 0xfu) == 0u && !pmgr_gpx_pinned_on) {
+                pmgr_gpx_reg = (v & ~0xffu); /* TARGET=0, ACTUAL=0 (PS_PWRGATE) */
+                pmgr_gpx_off = 1;
+                event("PMGR:gpx-off");
+            } else {
+                event("PMGR:gpx-pinned-active");
+            }
+            return;
+        }
+        return;
+    }
+    if (pmgr_gfx_off) {
+        touch("g17-wrapper-write-after-pmgr-off");
+        return;
+    }
+    unsigned r = w == AGXW_G17_WINDOW_GFX1 ? 1 : 0;
+    control[r] = v;
+    cpu_status[r] = 0x22;
+    cpu_writes++;
+    event("STOP:g17-asc-write");
+}
 static uint64_t vticks;
-/* COUNTER-RATE-FAILURES.md: the counter's rate in ticks per microsecond, 1000 (the J813's
- * 1 GHz) unless J813_MODEL_TICKS_PER_US says otherwise (the runner also runs 24). */
 static uint32_t model_tpu(void){static uint32_t v;if(!v){const char*e=getenv("J813_MODEL_TICKS_PER_US");v=e?(uint32_t)strtoul(e,NULL,10):1000u;if(!v)v=1000u;}return v;}
 static void sl(void *c, uint32_t us) { (void)c; vticks += (uint64_t)us * model_tpu(); }
 static uint64_t ctr(void *c) { (void)c; return vticks; }
@@ -600,21 +860,47 @@ static NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER a, DXGKRNL_INTERFACE *d)
     NTSTATUS s;
     (void)d;
     s = effect(4, "gpu-boot");
-    /* The session (and its firmware-visible memory) is kept on a failed boot. */
-    a->G17Session = &boot;
-    boot.attempted = 1;
-    boot.running = NT_SUCCESS(s);
-    boot.ticks_per_us = model_tpu();
-    boot.ops.read32 = rd, boot.ops.write32 = wr, boot.ops.sleep_us = sl, boot.ops.counter = ctr;
+    memset(&g17_plat, 0, sizeof(g17_plat));
+    g17_plat.adapter = a;
+    a->G17Session = &g17_plat;
+    g17_plat.boot.attempted = 1;
+    g17_plat.boot.running = NT_SUCCESS(s);
+    g17_plat.boot.ticks_per_us = model_tpu();
+    g17_plat.boot.ops.context = &g17_plat;
+    g17_plat.boot.ops.read32 = rd;
+    g17_plat.boot.ops.write32 = wr;
+    g17_plat.boot.ops.sleep_us = sl;
+    g17_plat.boot.ops.stall_us = sl;
+    g17_plat.boot.ops.counter = ctr;
+    g17_plat.boot.ops.on_power_state = AgxwG17OnPowerState;
+    /* Cold-boot PMGR_GPX=ACTIVE, PMGR_GFX=PWRGATE (exact T8142 M5 boot state). */
+    g17_plat.boot.trace.power_before[0] = 0x1f0023ffu; /* PS_ACTUAL == PS_ACTIVE */
+    g17_plat.boot.trace.power_before[1] = 0x0f002300u; /* PS_ACTUAL == PS_PWRGATE */
+    pmgr_gpx_reg = 0x1f0023ffu;
+    pmgr_gfx_reg = 0x1f0023ffu;
+    pmgr_gfx_off = 0;
+    pmgr_gpx_off = 0;
     for (unsigned r = 0; r < 2; r++) {
-        boot.roles[r].cpu_started = 1;
-        boot.roles[r].window = r ? AGXW_G17_WINDOW_GFX1 : AGXW_G17_WINDOW_GFX;
+        g17_plat.boot.roles[r].cpu_started = 1;
+        g17_plat.boot.roles[r].window = r ? AGXW_G17_WINDOW_GFX1 : AGXW_G17_WINDOW_GFX;
         control[r] = 0x30;
+        cpu_status[r] = 0x11;
     }
+    if (NT_SUCCESS(s) && a->J813InterruptCount != 0u)
+        a->G17IrqArmed = 1;
     return s;
 }
 static void AgxwG17PublishParams(PAGXW_ADAPTER a) { (void)a; event("params"); }
-static NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER a) { (void)a; return effect(5, "queues"); }
+static NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER a)
+{
+    NTSTATUS s = effect(5, "queues");
+    if (NT_SUCCESS(s)) {
+        memset(&g17_render, 0, sizeof(g17_render));
+        g17_render.Boot = &g17_plat.boot;
+        a->G17Render = &g17_render;
+    }
+    return s;
+}
 static void AgxwMailboxOpen(PAGXW_ADAPTER a) { a->MailboxWorkQueued &= ~AGXW_MAILBOX_WORK_CLOSED; a->MailboxQuiescing = 0; event("mailbox-open"); }
 static void AgxwMailboxClose(PAGXW_ADAPTER a) { a->MailboxWorkQueued |= AGXW_MAILBOX_WORK_CLOSED; event("mailbox-close"); }
 static NTSTATUS AppleDisplayLibraryStartDevice(APPLE_DISPLAY_DEVICE *d, DXGK_START_INFO *s,
@@ -624,8 +910,6 @@ static NTSTATUS AppleDisplayLibraryStartDevice(APPLE_DISPLAY_DEVICE *d, DXGK_STA
     (void)s, (void)i;
     r = effect(6, "dcp-start");
     if (NT_SUCCESS(r)) {
-        /* Gate 6 owner started (J813sOwner); StartDevice then latches Started
-         * on the POST-only rung with DcpTakeoverActive clear. */
         memset(&owner_run, 0, sizeof(owner_run));
         owner_run.Session = &owner_session, owner_run.Gate = &owner_gate;
         owner_run.Owner.panel_on = 1;
@@ -642,8 +926,6 @@ static NTSTATUS AgxwStartDisplayFlip(PAGXW_ADAPTER a)
 {
     NTSTATUS s;
     s = effect(8, "flip-start");
-    /* The flip start maps the primary through the scanout interface:
-     * AppleDisplayDirectScanoutMap -> asi_direct_external_acquire, active = 1. */
     if (NT_SUCCESS(s) && owner_external_on_flip)
         owner_run.External.active = 1;
     if (NT_SUCCESS(s)) {
@@ -653,7 +935,7 @@ static NTSTATUS AgxwStartDisplayFlip(PAGXW_ADAPTER a)
     return s;
 }
 static BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER a)
-{   /* AgxwCompletionArmHardwarePollInternal's gate (AppleAgxWddmCompletion.c) */
+{
     if (a->Stopping || a->PnpRetainedStop || !a->Started || a->MailboxQuiescing ||
         (a->MailboxWorkQueued & AGXW_MAILBOX_WORK_CLOSED))
         return FALSE;
@@ -673,7 +955,7 @@ static void KeDelayExecutionThread(int mode, int alert, LARGE_INTEGER *d) { (voi
 static void AgxwG17PersistKmdWaits(PAGXW_ADAPTER a) { (void)a; }
 static struct agxw_kmd_wait_record *AgxwKmdWaitRecord(PAGXW_ADAPTER a) { return &a->KmdWaits; }
 static NTSTATUS AgxwQuiesceDisplayFlip(PAGXW_ADAPTER a)
-{   /* on success it unregisters the present completion (Display.c:960-970) */
+{
     NTSTATUS s = effect(10, "STOP:flip-quiesce");
     if (NT_SUCCESS(s) && InterlockedExchange(&a->DisplayScanoutCallbackRegistered, 0) != 0)
         present_cb_registered = 0;
@@ -681,7 +963,6 @@ static NTSTATUS AgxwQuiesceDisplayFlip(PAGXW_ADAPTER a)
 }
 static BOOLEAN AgxwG17SessionPrewarmQuiesce(PAGXW_ADAPTER a) { (void)a; event("prewarm-quiesce"); return TRUE; }
 static BOOLEAN AgxwCompletionCloseDeferredForPnpSleep(PAGXW_ADAPTER a) { (void)a; event("STOP:workers-drain"); return TRUE; }
-static struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER a) { return a->G17Session; }
 static NTSTATUS AppleDisplayLibraryStopDevice(APPLE_DISPLAY_DEVICE *d) { display_stops++; event("STOP:display-stop"); d->Started = 0; return STATUS_SUCCESS; }
 static NTSTATUS AppleDisplayLibraryStopDeviceAndReleasePostDisplayOwnership(APPLE_DISPLAY_DEVICE *d, ULONG t, PDXGK_DISPLAY_INFORMATION p)
 { (void)t; NTSTATUS s = AppleDisplayLibraryStopDevice(d); p->Width = 2560, p->Height = 1664, p->Pitch = 10240, p->PhysicAddress.QuadPart = 0x100000; return s; }
@@ -697,8 +978,7 @@ static NTSTATUS AgxwHardwareStatusToNtStatus(int r, const void *s) { (void)s; re
 /* Remove's tail and AddDevice's services. */
 static NTSTATUS AgxwValidateAllocationRemoveReadyLocked(PAGXW_ADAPTER a) { (void)a; return STATUS_SUCCESS; }
 static BOOLEAN AgxwCompletionCancelDeferred(PAGXW_ADAPTER a)
-{   /* cancel both completion timers, KeFlushQueuedDpcs, wait the poll work
-     * item and the scheduler DPC (software only) */
+{
     (void)a;
     poll_armed = sched_armed = 0;
     dpc_flushes++;
@@ -710,7 +990,7 @@ static BOOLEAN ExCancelTimer(PVOID t, PVOID p)
 static void AppleDisplayLibraryQuiesceChildConnect(PAPPLE_DISPLAY_DEVICE d)
 { (void)d; child_armed = 0; event("CANCEL:child-connect"); }
 static NTSTATUS AppleDisplayLibraryCommitVidPn(PAPPLE_DISPLAY_DEVICE d, const DXGKARG_COMMITVIDPN *a)
-{ (void)d, (void)a; event("commit"); return STATUS_SUCCESS; }
+{ (void)d, (void)a; d->Committed = TRUE; event("commit"); return STATUS_SUCCESS; }
 static NTSTATUS AgxwPresent(HANDLE h, DXGKARG_PRESENT *p) { (void)h, (void)p; event("present"); return STATUS_SUCCESS; }
 static NTSTATUS AgxwSetVidPnSourceAddress(const HANDLE h, const DXGKARG_SETVIDPNSOURCEADDRESS *a)
 { (void)h, (void)a; event("flip"); return STATUS_SUCCESS; }
@@ -718,7 +998,7 @@ static NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay(
     const HANDLE h, const DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY *a)
 { (void)h, (void)a; event("flip-mpo"); return STATUS_SUCCESS; }
 static NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3(
-    const HANDLE h, DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *a)
+    const HANDLE h, const DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *a)
 { (void)h, (void)a; event("flip-mpo3"); return STATUS_SUCCESS; }
 static void AgxwFinalizeDisplayFlip(PAGXW_ADAPTER a) { (void)a; event("REMOVE:flip-finalize"); }
 static void AgxwDestroyAllocationFallbackPool(PAGXW_ADAPTER a) { (void)a; event("REMOVE:fallback-pool"); }
@@ -753,6 +1033,8 @@ static void AgxwInitializeHardwareBackend(PAGXW_ADAPTER a) { (void)a; }
 static void AgxwQueueCompletionFailAllLocked(PAGXW_ADAPTER a, int f) { (void)a, (void)f; event("queue-fail-all"); }
 static uint32_t AgxwSubmitPreemptAdmissionReferenceCount(PAGXW_ADAPTER a) { (void)a; return 0; }
 static void ntasi_rtkit_runtime_quiesce(void *r) { (void)r; touch("g14-rtkit-quiesce"); }
+static BOOLEAN AgxwAscMailboxA2iEmpty(PAGXW_ADAPTER a) { (void)a; touch("g14-a2i-empty"); return TRUE; }
+static BOOLEAN AgxwPmgrGfxIsClockedActive(PAGXW_ADAPTER a) { (void)a; touch("g14-pmgr-clocked"); return FALSE; }
 static void ntasi_asc_cpu_stop(int *t) { (void)t; touch("g14-asc-stop"); }
 static BOOLEAN ntasi_asc_cpu_running(int *t) { (void)t; touch("g14-asc-status"); return FALSE; }
 static void ntasi_agx_rtkit_transport_mark_firmware_quiesced(void *t) { (void)t; touch("g14-rtkit-mark"); }
@@ -772,8 +1054,7 @@ NTSTATUS AppleDisplayLibrarySetPowerState(const PVOID c, ULONG uid, DEVICE_POWER
 { return AppleDisplaySetPowerState(c, uid, s, a); }
 
 static NTSTATUS AgxwG17ConsumeStartArm(PAGXW_ADAPTER a, PCWSTR name, ULONG expected)
-{   /* NOT_ARMED unless the value is the expected one; delete, flush and
-     * re-query: SUCCESS, else ARM_STUCK. */
+{
     (void)name;
     if (a == NULL) return STATUS_INVALID_PARAMETER;
     arm_reads++;
@@ -787,8 +1068,7 @@ static NTSTATUS AgxwG17ConsumeStartArm(PAGXW_ADAPTER a, PCWSTR name, ULONG expec
 
 /* ---- the preflight: actual (AgxwUnifiedPreflight) ----------------------------
  * dxgkrnl's GetDeviceInformation hands the unified device's 16 translated
- * memory resources in the contract order: the G17 SGX and two wrappers, the
- * six G17 memory ranges (cacheable), the seven DCP windows by role. */
+ * memory resources in contract order + 2 G17 mailbox interrupts (GSIV 998/999). */
 static CM_RESOURCE_LIST j813_resources;
 static void build_resources(void)
 {
@@ -808,12 +1088,19 @@ static void build_resources(void)
     PCM_PARTIAL_RESOURCE_LIST l = &j813_resources.List[0].PartialResourceList;
     memset(&j813_resources, 0, sizeof(j813_resources));
     j813_resources.Count = 1;
-    l->Count = AGXW_UNIFIED_RESOURCES;
+    l->Count = AGXW_UNIFIED_RESOURCES + 2u;
     for (unsigned i = 0; i < AGXW_UNIFIED_RESOURCES; i++) {
         l->PartialDescriptors[i].Type = CmResourceTypeMemory;
         l->PartialDescriptors[i].Flags = i >= 3 && i < 9 ? AGXW_UNIFIED_MEMORY_CACHEABLE : 0;
         l->PartialDescriptors[i].u.Memory.Start.QuadPart = (int64_t)base[i];
         l->PartialDescriptors[i].u.Memory.Length = (ULONG)size[i];
+    }
+    /* GSIV 998 (AIC 1126 GFX) and GSIV 999 (AIC 1130 GFX1). */
+    for (unsigned k = 0; k < 2u; k++) {
+        CM_PARTIAL_RESOURCE_DESCRIPTOR *pd = &l->PartialDescriptors[AGXW_UNIFIED_RESOURCES + k];
+        pd->Type = CmResourceTypeInterrupt;
+        pd->u.Interrupt.Level = 5u + k;
+        pd->u.Interrupt.Vector = 998u + k;
     }
 }
 static NTSTATUS get_device_information(PVOID handle, DXGK_DEVICE_INFO *info)
@@ -857,10 +1144,6 @@ static PAGXW_ADAPTER add_device(void)
     check(NT_SUCCESS(s) && ctx != NULL, "AddDevice succeeds");
     return (PAGXW_ADAPTER)ctx;
 }
-/* AgxwUnifiedRemoveV1: written once, in the VOLATILE key
- * HKLM\SYSTEM\CurrentControlSet\Control\AppleAgxWddmUnifiedRemove, 'J13R' v1,
- * 32 bytes, claim released, the two times (information); after the display
- * remove released the claim and before the context is freed. */
 static int remove_record_ok(void)
 {
     struct { ULONG magic, version, bytes, claim; ULONGLONG st, it; } r;
@@ -884,18 +1167,24 @@ static void reset_world(void)
     v1_writes = get_info_calls = 0, v1_blocked = 0, v1_status = 0;
     build_resources();
     arm_stuck = arm_reads = arm_deletes = dcp_arm_deletes = 0;
-    cpu_writes = display_stops = swaps = hw_touches = bugchecks = 0;
+    cpu_writes = display_stops = swaps = ext_swaps = hw_touches = bugchecks = 0;
     stall_us = 0, wake_promote = -1;
-    memset(&boot, 0, sizeof(boot));
+    pmgr_gfx_off = pmgr_gpx_off = pmgr_gpx_pinned_on = pmgr_gfx_refuse_off = 0;
+    pmgr_gfx_reg = pmgr_gpx_reg = 0;
+    pmgr_writes = irq_syncs = irq_hw_drains[0] = irq_hw_drains[1] = irq_cold_disarms = 0;
+    thermal_stops = display_off_calls = pmc_restores = render_poll_pauses = render_resumes = 0;
+    memset(&g17_plat, 0, sizeof(g17_plat));
+    memset(&g17_render, 0, sizeof(g17_render));
     memset(&freed_adapter, 0, sizeof(freed_adapter));
+    memset(&J813sIrq, 0, sizeof(J813sIrq));
     vticks = 0, clock100 = 1000000u;
     J813sOwner = NULL;
     memset(&remove_record, 0, sizeof(remove_record));
-    AgxwUnifiedImagePinned = 0, driver_object_refs = pdo_refs = other_refs = 0; /* a new boot */
+    AgxwUnifiedImagePinned = 0, driver_object_refs = pdo_refs = other_refs = 0;
+    AgxwRunningPdo = NULL;
     poll_armed = sched_armed = vsync_armed = child_armed = dpc_flushes = 0;
     present_cb_registered = d590_dxgkcb = vsync_worker_past_gate = notify_after_remove = 0;
     remove_key_creates = remove_key_volatile = 0;
-    /* a fresh boot: the display core's file-statics start free */
     AppleDisplayDirectEmbeddedDevice = NULL;
     AppleDisplayDirectEmbeddedClaimed = 0;
 }
@@ -906,8 +1195,8 @@ static void save(const char *dir, const char *name, const char *extra)
     FILE *f = fopen(p, "w");
     assert(f);
     fprintf(f, "{\"case\":\"%s\",\"checks\":%u,\"failures\":%u,\"hw_touches\":%d,\"bugchecks\":%d,"
-               "\"swaps\":%d%s%s,\"trace\":\"%s\"}\n",
-            name, case_checks, case_failures, hw_touches, bugchecks, swaps,
+               "\"swaps\":%d,\"ext_swaps\":%d%s%s,\"trace\":\"%s\"}\n",
+            name, case_checks, case_failures, hw_touches, bugchecks, swaps, ext_swaps,
             extra ? "," : "", extra ? extra : "", events);
     fclose(f);
 }
@@ -919,6 +1208,8 @@ static PAGXW_ADAPTER started_owner(void)
     check(start_device(a) == STATUS_SUCCESS, "armed unified start succeeds");
     check(a->Started && a->DisplayStarted && J813sOwner != NULL && a->Lifecycle.epoch == 1u,
           "owner live, display started, lifecycle epoch 1");
+    check(a->J813InterruptCount == 2u && a->G17IrqArmed == 1 && g17_plat.boot.running,
+          "G17 firmware running and both mailbox IRQs armed");
     check(!a->PowerDomainsAcquired && !a->GpuPower.active && !a->AscCpuStarted &&
               !a->RtkitInitialized && !a->InitdataPublished,
           "the five G14 fields stay FALSE after the unified start");
@@ -933,25 +1224,61 @@ static void shutdown_d3(const char *dir)
     for (unsigned i = 0; i < 3; i++) {
         PAGXW_ADAPTER a;
         NTSTATUS child, adapter;
-        char name[64], extra[512];
+        char name[64], extra[768];
+        int is_hard = (actions[i] == PowerActionShutdown ||
+                       actions[i] == PowerActionShutdownReset);
 
         reset_world();
         a = started_owner();
-        swaps = 0;
+        /* Model T8142 M5 hardware-pinned always-on PMGR_GPX on ShutdownReset (FM-P3). */
+        if (actions[i] == PowerActionShutdownReset)
+            pmgr_gpx_pinned_on = 1;
+        swaps = ext_swaps = 0;
         clear_trace();
         /* dxgkrnl at shutdown: the monitor (child) to D3, then the adapter. */
         child = AgxwSetPowerState(a, APPLE_DISPLAY_CHILD_UID, PowerDeviceD3, actions[i]);
         adapter = AgxwSetPowerState(a, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3, actions[i]);
         check(child == STATUS_SUCCESS && adapter == STATUS_SUCCESS, "both D3 requests succeed");
         check(bugchecks == 0, "no VIDEO_TDR_FAILURE bugcheck");
-        check(hw_touches == 0, "no G14 ASC, RTKit, PMGR or DCP-RTKit entry");
-        check(swaps == 0 && owner_run.External.active,
-              "child D3 issues no swap: the owner holds the external scanout and answers BUSY");
-        check(cpu_writes == 0 && boot.running, "the G17 firmware is not stopped by the D3");
-        check(a->PagingPoisoned == 1 && a->CompletionPoisoned == 1 && a->MailboxPoisoned == 1 &&
-                  (a->MailboxWorkQueued & AGXW_MAILBOX_WORK_CLOSED) && !a->FirmwareBooted &&
-                  a->TdrDmaQuiesced == 1 && a->TdrDeferredAbandon == 0,
-              "left poisoned: paging, completion, mailbox closed, firmware marked down, DMA quiesced");
+        check(hw_touches == 0,
+              "no G14 hardware entry and zero GFX/GFX1 MMIO accesses after PMGR_GFX power-off");
+        check(ext_swaps == 1 && swaps == 0 && owner_run.External.active &&
+                  !owner_run.Owner.panel_on && owner_run.Suspended,
+              "child D3 blanks via external direct owner and adapter D3 suspends direct owner");
+        /* FM-P1 & FM-P2: ALL three shutdown actions stop both G17 ASCs, silence/drain
+         * both hardware I2A FIFOs and disarm G17IrqArmed BEFORE cutting PMGR_GFX power! */
+        check(cpu_writes >= 2 && !g17_plat.boot.running && g17_plat.boot.powered_off &&
+                  g17_plat.boot.suspended_off && g17_render.PowerSuspended == 1,
+              "G17 firmware halted, powered_off and suspended_off recorded");
+        check(a->G17IrqArmed == 0 && irq_hw_drains[0] == 1 && irq_hw_drains[1] == 1,
+              "both hardware I2A FIFOs drained and G17IrqArmed disarmed before PMGR_GFX off");
+        check(pmgr_gfx_off == 1 && (pmgr_gpx_pinned_on ? pmgr_gpx_off == 0 : pmgr_gpx_off == 1),
+              "PMGR_GFX powered off (and pinned T8142 PMGR_GPX tolerated on ShutdownReset)");
+        check(ordered("STOP:g17-asc-write", "IRQ:silence-2") &&
+                  ordered("IRQ:silence-2", "IRQ:hw-drain-role0") &&
+                  ordered("IRQ:hw-drain-role0", "IRQ:hw-drain-role1") &&
+                  ordered("IRQ:hw-drain-role1", "IRQ:disarm-0") &&
+                  ordered("IRQ:disarm-0", "PMGR:gfx-off"),
+              "strict SError-safe order: ASC halt -> IRQ silence -> HW FIFO drain -> disarm -> PMGR_GFX off");
+        if (is_hard) {
+            /* FM-P1 / FM-P5: hard shutdown also stops thermal and runs fail-stop poison. */
+            check(thermal_stops == 1 &&
+                      a->PagingPoisoned == 1 && a->CompletionPoisoned == 1 && a->MailboxPoisoned == 1 &&
+                      (a->MailboxWorkQueued & AGXW_MAILBOX_WORK_CLOSED) && !a->FirmwareBooted &&
+                      a->TdrDmaQuiesced == 1 && a->TdrDeferredAbandon == 0,
+                  "hard shutdown stops thermal and poisons paging/completion/mailbox");
+        } else {
+            /* FM-P5: Fast Startup (ShutdownOff) powers GPU off cleanly WITHOUT poisoning
+             * so D0 resume can cold-restart the GPU. */
+            check(thermal_stops == 0 &&
+                      a->PagingPoisoned == 0 && a->CompletionPoisoned == 0 && a->MailboxPoisoned == 0 &&
+                      a->FirmwareBooted && a->TdrDmaQuiesced == 0,
+                  "Fast Startup powers off GPU without poisoning the adapter");
+        }
+        /* Cold re-invocation of on_power_state(0) after powered_off must NOT touch HW I2A MMIO (FM-P2). */
+        AgxwG17OnPowerState(&g17_plat, AGXW_G17_POWER_HOOK_OFF);
+        check(irq_cold_disarms == 1 && irq_hw_drains[0] == 1 && irq_hw_drains[1] == 1 && hw_touches == 0,
+              "cold on_power_state(0) after powered_off skips HW FIFO MMIO");
         check(a->Display.AdapterPowerState == PowerDeviceD3 && a->Started && a->DisplayStarted,
               "display adapter D3 recorded; nothing unpublished");
         check(lock_depth == 0, "no lock held on return");
@@ -959,14 +1286,67 @@ static void shutdown_d3(const char *dir)
         snprintf(extra, sizeof(extra),
                  "\"action\":%d,\"child_status\":%d,\"adapter_status\":%d,\"left\":{\"PagingPoisoned\":%d,"
                  "\"CompletionPoisoned\":%d,\"MailboxPoisoned\":%d,\"MailboxClosed\":%d,\"FirmwareBooted\":%d,"
-                 "\"recovery_required\":%u,\"TdrDmaQuiesced\":%d,\"LifecycleRestartStage\":%d,"
-                 "\"g17_firmware_running\":%d,\"owner_external_active\":%d}",
+                 "\"TdrDmaQuiesced\":%d,\"G17IrqArmed\":%d,\"pmgr_gfx_off\":%d,\"pmgr_gpx_off\":%d,"
+                 "\"pmgr_gpx_pinned_on\":%d,\"g17_firmware_running\":%d,\"g17_powered_off\":%d,"
+                 "\"irq_drains\":[%d,%d],\"owner_suspended\":%d}",
                  (int)actions[i], (int)child, (int)adapter, a->PagingPoisoned, a->CompletionPoisoned,
                  a->MailboxPoisoned, (a->MailboxWorkQueued & AGXW_MAILBOX_WORK_CLOSED) != 0,
-                 a->FirmwareBooted, a->FirmwareState.recovery_required, a->TdrDmaQuiesced,
-                 a->LifecycleRestartStage, boot.running, owner_run.External.active);
+                 a->FirmwareBooted, a->TdrDmaQuiesced, a->G17IrqArmed, pmgr_gfx_off, pmgr_gpx_off,
+                 pmgr_gpx_pinned_on, g17_plat.boot.running, g17_plat.boot.powered_off,
+                 irq_hw_drains[0], irq_hw_drains[1], owner_run.Suspended);
         save(dir, name, extra);
     }
+}
+
+/* FM-P5: Hibernate / Sleep power off G17 GPU cleanly without poisoning; warm runtime D3
+ * (PowerActionNone) suspends render without halting ASC, disarming IRQs, or cutting PMGR_GFX. */
+static void sleep_and_warm_d3(const char *dir)
+{
+    PAGXW_ADAPTER a;
+    NTSTATUS s;
+
+    /* Hibernate */
+    reset_world();
+    a = started_owner();
+    pmgr_gpx_pinned_on = 1;
+    clear_trace();
+    s = AgxwSetPowerState(a, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3, PowerActionHibernate);
+    check(s == STATUS_SUCCESS && bugchecks == 0 && hw_touches == 0,
+          "Hibernate D3 succeeds with no bugcheck and no unexpected hardware touch");
+    check(!g17_plat.boot.running && g17_plat.boot.powered_off && g17_plat.boot.suspended_off &&
+              a->G17IrqArmed == 0 && pmgr_gfx_off == 1 && irq_hw_drains[0] == 1 && irq_hw_drains[1] == 1,
+          "Hibernate halts ASC, drains/disarms IRQs, and powers off PMGR_GFX");
+    check(a->PagingPoisoned == 0 && a->CompletionPoisoned == 0 && a->MailboxPoisoned == 0,
+          "Hibernate leaves adapter unpoisoned for D0 cold restart");
+    save(dir, "sleep_d3_hibernate", NULL);
+
+    /* Warm runtime D3 (PowerActionNone) */
+    reset_world();
+    a = started_owner();
+    clear_trace();
+    s = AgxwSetPowerState(a, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3, PowerActionNone);
+    check(s == STATUS_SUCCESS && bugchecks == 0 && hw_touches == 0,
+          "warm runtime D3 succeeds with no bugcheck and no unexpected hardware touch");
+    check(g17_render.PowerSuspended == 1 && render_poll_pauses == 1 &&
+              g17_plat.boot.running && !g17_plat.boot.powered_off &&
+              cpu_writes == 0 && pmgr_gfx_off == 0 && a->G17IrqArmed == 1,
+          "warm runtime D3 suspends render without halting ASC, disarming IRQs, or cutting PMGR_GFX");
+    check(a->PagingPoisoned == 0 && a->CompletionPoisoned == 0 && a->MailboxPoisoned == 0,
+          "warm runtime D3 leaves adapter unpoisoned");
+    save(dir, "warm_d3_none", NULL);
+
+    /* Fast Startup GPU-off failure fallback (PMGR_GFX refuses PS_PWRGATE) */
+    reset_world();
+    a = started_owner();
+    pmgr_gfx_refuse_off = 1;
+    clear_trace();
+    s = AgxwSetPowerState(a, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3, PowerActionShutdownOff);
+    check(s == STATUS_DEVICE_HARDWARE_ERROR && bugchecks == 0 && hw_touches == 0,
+          "ShutdownOff GPU-off failure returns error without bugcheck or G14 hardware touch");
+    check(thermal_stops == 1 && a->PagingPoisoned == 1 && a->CompletionPoisoned == 1 &&
+              a->MailboxPoisoned == 1 && a->TdrDmaQuiesced == 1 && a->G17IrqArmed == 0,
+          "ShutdownOff GPU-off failure disarms IRQs and falls back to thermal stop + fail-stop poison");
+    save(dir, "shutdown_off_gpu_off_fails", NULL);
 }
 
 /* The same with a transient owner still busy (the 2 ms poll worker). */
@@ -981,9 +1361,30 @@ static void shutdown_d3_owner_busy(const char *dir)
     s = AgxwSetPowerState(a, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3, PowerActionShutdown);
     check(s == STATUS_SUCCESS && bugchecks == 0 && hw_touches == 0,
           "a busy poll worker: success, no bugcheck, no hardware");
-    check(a->TdrDeferredAbandon == 1 && a->TdrDmaQuiesced == 1,
-          "the quiesce returns TRUE with the abandon deferred");
+    check(a->TdrDeferredAbandon == 1 && a->TdrDmaQuiesced == 1 &&
+              g17_plat.boot.powered_off && a->G17IrqArmed == 0,
+          "G17 powers off cleanly and quiesce returns TRUE with abandon deferred");
     save(dir, "shutdown_d3_owner_busy", NULL);
+}
+
+/* FM-P4: hard shutdown when render work stays stuck (2 s drain timeout in AgxwG17RenderSuspend). */
+static void shutdown_d3_render_busy(const char *dir)
+{
+    PAGXW_ADAPTER a;
+    NTSTATUS s;
+    reset_world();
+    a = started_owner();
+    g17_render.Outstanding = 1;
+    clear_trace();
+    s = AgxwSetPowerState(a, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3, PowerActionShutdownReset);
+    check(s == STATUS_SUCCESS && bugchecks == 0 && hw_touches == 0,
+          "busy-render hard shutdown still succeeds cleanly with no bugcheck or G14 touch");
+    check(g17_render.PowerSuspended == 1 && !g17_plat.boot.powered_off && pmgr_gfx_off == 0,
+          "busy-render timeout marks PowerSuspended without cutting power mid-DMA");
+    check(thermal_stops == 1 && a->PagingPoisoned == 1 && a->CompletionPoisoned == 1 &&
+              a->MailboxPoisoned == 1 && a->TdrDmaQuiesced == 1,
+          "hard shutdown still runs thermal stop and fail-stop poison after bounded drain timeout");
+    save(dir, "shutdown_d3_render_busy", NULL);
 }
 
 /* Monitor off, then wake, on the started owner (no adapter D3). */
@@ -993,27 +1394,32 @@ static void monitor_off_on(const char *dir)
     NTSTATUS off, on;
     reset_world();
     a = started_owner();
-    swaps = 0;
+    swaps = ext_swaps = 0;
     clear_trace();
     off = AgxwSetPowerState(a, APPLE_DISPLAY_CHILD_UID, PowerDeviceD3, PowerActionNone);
     on = AgxwSetPowerState(a, APPLE_DISPLAY_CHILD_UID, PowerDeviceD0, PowerActionNone);
     check(off == STATUS_SUCCESS && on == STATUS_SUCCESS, "monitor off and on succeed");
-    check(swaps == 0, "no swap either way: the panel keeps its last frame (external scanout held)");
-    check(hw_touches == 0 && bugchecks == 0 && a->PagingPoisoned == 0, "no GPU quiesce, no hardware");
-    check(wake_promote == 0,
-          "wake: deferred presents are not promoted (DcpPlatform.Rtkit.PanelPowered is FALSE on J813)");
+    check(ext_swaps == 2 && swaps == 0 && has("DCP-EXT-SWAP:blank") && has("DCP-EXT-SWAP:restore"),
+          "active external scanout routes panel power through asi_direct_external_panel_power");
+    check(display_off_calls == 2 && has("G17:display-off") && has("G17:display-on"),
+          "child D3/D0 notifies G17 render display-off state");
+    check(hw_touches == 0 && bugchecks == 0 && a->PagingPoisoned == 0 && cpu_writes == 0,
+          "no GPU quiesce, no ASC write, no G14 hardware touch");
+    check(wake_promote == 1 && owner_run.Owner.panel_on,
+          "wake promotes deferred presents once AppleDisplayDirectOwnerPanelOn is TRUE");
     save(dir, "monitor_off_on", NULL);
     /* Control: without the external scanout held, the same requests blank and
-     * restore through the owner (the BUSY guard is what stops them above). */
+     * restore through asi_direct_owner_panel_power. */
     reset_world();
     owner_external_on_flip = 0;
     a = started_owner();
-    swaps = 0;
+    swaps = ext_swaps = 0;
     clear_trace();
     (void)AgxwSetPowerState(a, APPLE_DISPLAY_CHILD_UID, PowerDeviceD3, PowerActionNone);
     (void)AgxwSetPowerState(a, APPLE_DISPLAY_CHILD_UID, PowerDeviceD0, PowerActionNone);
-    check(swaps == 2 && has("DCP-SWAP:blank") && has("DCP-SWAP:restore") && hw_touches == 0,
-          "control: without the external scanout the owner blanks and restores");
+    check(swaps == 2 && ext_swaps == 0 && has("DCP-SWAP:blank") && has("DCP-SWAP:restore") &&
+              hw_touches == 0,
+          "control: without external scanout the direct owner blanks and restores");
     save(dir, "monitor_off_on_control_no_external", NULL);
 }
 
@@ -1022,9 +1428,6 @@ static int unified_stop_ran(void)
 { return has("STOP:flip-quiesce") || has("STOP:queue-proof") || cpu_writes != 0 || display_stops != 0; }
 static int any_stop_ran(void) { return has("STOP:") || cpu_writes != 0 || display_stops != 0; }
 
-/* The armed-boot flow (boot 157): the boot-time start (unarmed, or armed with
- * a blocker refused) is refused at the preflight; Remove; the arm is written;
- * the device restart runs AddDevice (a fresh context); the armed start. */
 static void armed_boot_flow(const char *dir, const char *name, int first_armed, int first_admitted)
 {
     PAGXW_ADAPTER a, b;
@@ -1032,7 +1435,7 @@ static void armed_boot_flow(const char *dir, const char *name, int first_armed, 
     char extra[512];
     reset_world();
     if (!first_armed) reg_unified_arm = 0, reg_dcp_session_arm = 0;
-    if (!first_admitted) reg_dcp_session_arm = 0; /* armed, the admission refuses (DCP arm) */
+    if (!first_admitted) reg_dcp_session_arm = 0;
     a = add_device();
     s1 = start_device(a);
     check(s1 == STATUS_NOT_SUPPORTED && get_info_calls == 1 && v1_writes == 1 && v1_blocked == 7u &&
@@ -1045,7 +1448,7 @@ static void armed_boot_flow(const char *dir, const char *name, int first_armed, 
           "the refusal consumed no arm, set no StartMode and no NoGpuProducer");
     check(!start_marker_claimed, "the refusal did not claim the once-per-boot marker");
     clear_trace();
-    r = AgxwRemoveDevice(a); /* the real Remove on a never-started adapter */
+    r = AgxwRemoveDevice(a);
     check(r == STATUS_SUCCESS, "Remove after the refusal succeeds (as today)");
     check(has("STOP:fence-dependency-abort") && freed_adapter.pnp_stop_attempts == 0 &&
               freed_adapter.epoch == 0u,
@@ -1059,7 +1462,6 @@ static void armed_boot_flow(const char *dir, const char *name, int first_armed, 
     check(remove_record_ok(),
           "the runner's proof: AgxwUnifiedRemoveV1 written once, after the claim release, "
           "before the free, stamped with this boot's start");
-    /* The runner now writes the arm, then restarts the device. */
     reg_unified_arm = J813_UNIFIED_ARM_VALUE, reg_dcp_session_arm = J813_DCP_SESSION_ARM_VALUE;
     clear_trace();
     b = add_device();
@@ -1081,8 +1483,6 @@ static void armed_boot_flow(const char *dir, const char *name, int first_armed, 
     save(dir, name, extra);
 }
 
-/* Same context restarted without Remove (the other branch of the flow): the
- * top of the preflight refuses; fail-safe, no arm consumed. */
 static void same_context_restart(const char *dir)
 {
     PAGXW_ADAPTER a;
@@ -1106,7 +1506,6 @@ static void same_context_restart(const char *dir)
     save(dir, "same_context_restart_refused", extra);
 }
 
-/* A unified start that consumed its arm and failed, then Remove. */
 static void failed_start_remove(const char *dir)
 {
     static const struct { int stage; const char *name; } st[] = {
@@ -1145,9 +1544,6 @@ static void failed_start_remove(const char *dir)
     }
 }
 
-/* Before the arm: StartMode is FULL (and, after the profile, the owner
- * predicate holds) but the arm is not consumed. Remove behaves as today:
- * drains, releases the claim, frees; no hardware. */
 static void before_arm_remove(const char *dir)
 {
     static const char *names[] = { "profile_failure", "arm_gone_at_consumption" };
@@ -1163,7 +1559,7 @@ static void before_arm_remove(const char *dir)
         if (i == 0) fail_stage = 1;
         s = preflight(a);
         check(s == STATUS_SUCCESS, "admitted");
-        if (i == 1) reg_unified_arm = 0; /* read by the preflight, gone at consumption */
+        if (i == 1) reg_unified_arm = 0;
         di.Size = sizeof(di), di.DeviceHandle = a;
         s = AgxwG17BackendStart(a, &si, &di, &ns, &nc, TRUE);
         check(!NT_SUCCESS(s) && a->StartMode == AGXW_START_MODE_FULL && !a->J813UnifiedArmConsumed,
@@ -1181,10 +1577,6 @@ static void before_arm_remove(const char *dir)
     }
 }
 
-/* Rulings 6 and 7: after a commit, a unified stop that fails at stage 1 (a
- * stuck swap: the flip quiesce answers BUSY) keeps the context: Stop runs the
- * software-only cancel and returns SUCCESS, Remove keeps it without a second
- * stop attempt; both references, taken at the arm's consumption, still held. */
 static int callbacks_left(PAGXW_ADAPTER a);
 static void arm_callbacks(PAGXW_ADAPTER a);
 static void stop_stage1_busy_keeps_pin(const char *dir)
@@ -1199,7 +1591,7 @@ static void stop_stage1_busy_keeps_pin(const char *dir)
     check(driver_object_refs == 1 && pdo_refs == 1, "pinned at the arm's consumption");
     c = AgxwCommitVidPn(a, &args);
     arm_callbacks(a);
-    fail_stage = 10; /* AgxwQuiesceDisplayFlip: STATUS_DEVICE_BUSY */
+    fail_stage = 10;
     clear_trace();
     st = AgxwStopDevice(a);
     r = AgxwRemoveDevice(a);
@@ -1214,7 +1606,6 @@ static void stop_stage1_busy_keeps_pin(const char *dir)
     save(dir, "stop_stage1_busy_keeps_pin", extra);
 }
 
-/* Remove after a start that committed: the unified stop runs as before. */
 static void remove_after_success(const char *dir)
 {
     PAGXW_ADAPTER a;
@@ -1225,7 +1616,7 @@ static void remove_after_success(const char *dir)
     check(AgxwCommitVidPn(a, &args) == STATUS_SUCCESS, "one commit");
     clear_trace();
     r = AgxwRemoveDevice(a);
-    check(r == STATUS_SUCCESS, "Remove after success: STATUS_SUCCESS after the unified stop (no failing status)");
+    check(r == STATUS_SUCCESS, "Remove after success: STATUS_SUCCESS after the unified stop");
     check(unified_stop_ran() && cpu_writes > 0 && display_stops == 1 && a->PnpRetainedStop,
           "the unified stop ran first, as before (submissions, flip quiesce, firmware stop, display stop)");
     check(hw_touches == 0 && !freed_adapter.freed, "no G14 entry; nothing freed");
@@ -1235,24 +1626,17 @@ static void remove_after_success(const char *dir)
 
 /* ---- M1 rulings 4, 5, 11: the A5 sequence ------------------------------------------ */
 static void arm_callbacks(PAGXW_ADAPTER a)
-{   /* dxgkrnl before the first commit: QueryChildStatus arms the child-connect
-     * timer, ControlInterrupt enables vsync, a scheduler notification arms the
-     * scheduler completion timer; the start armed the 2 ms poll. */
+{
     child_armed = 1;
     a->DisplayVsyncEnabled = 1, a->DisplayVsyncTimer = &vsync_timer_object, vsync_armed = 1;
     sched_armed = 1;
 }
 static int callbacks_left(PAGXW_ADAPTER a)
-{   /* a late producer tries to re-arm the poll; anything still armed would
-     * call DxgkCbNotifyInterrupt/QueueDpc/IndicateChildStatus later */
+{
     (void)AgxwCompletionArmPoll(a);
     return poll_armed + sched_armed + vsync_armed + child_armed;
 }
 
-/* dxgkrnl fails the adapter after our successful StartDevice, before any
- * commit or present (FAILURE-MODEL A5): [StopDeviceAndReleasePostDisplay-
- * Ownership,] StopDevice, RemoveDevice, Unload. Then a re-AddDevice in the
- * same boot. */
 static void a5_sequence(const char *dir, const char *name, int release_post_first)
 {
     PAGXW_ADAPTER a, b;
@@ -1280,7 +1664,8 @@ static void a5_sequence(const char *dir, const char *name, int release_post_firs
     }
     st = AgxwStopDevice(a);
     check(st == STATUS_SUCCESS, "Stop returns STATUS_SUCCESS");
-    check(cpu_writes == 0 && display_stops == 0 && hw_touches == 0 && !any_stop_ran() && boot.running,
+    check(cpu_writes == 0 && display_stops == 0 && hw_touches == 0 && !any_stop_ran() &&
+              g17_plat.boot.running,
           "zero G17 ASC writes, zero DCP calls, no stop stage, the G17 firmware untouched");
     left = callbacks_left(a);
     check(left == 0 && dpc_flushes > 0 && a->J813UnifiedKept,
@@ -1292,6 +1677,7 @@ static void a5_sequence(const char *dir, const char *name, int release_post_firs
     check(r == STATUS_SUCCESS && !freed_adapter.freed && frees == frees_before && !has("REMOVE:") &&
               !has("FREE:"),
           "Remove returns STATUS_SUCCESS: no unmap, no free; Unload does nothing");
+    check(has("CLOSE:dxgk-boundary"), "Remove closes the dxgkrnl boundary");
     check(callbacks_left(a) == 0 && hw_touches == 0 && cpu_writes == 0,
           "after Stop returned: no producer left to call a DxgkCb, no hardware access");
     check(driver_object_refs == 1 && pdo_refs == 1 && other_refs == 0, "both references held, taken once");
@@ -1308,7 +1694,6 @@ static void a5_sequence(const char *dir, const char *name, int release_post_firs
     save(dir, name, extra);
 }
 
-/* The same after one commit, one present or one flip: the unified stop runs. */
 static void a5_after_shown(const char *dir, const char *name, int how)
 {
     PAGXW_ADAPTER a;
@@ -1334,8 +1719,6 @@ static void a5_after_shown(const char *dir, const char *name, int how)
 }
 
 /* ---- reviewer's cases on commit B --------------------------------------------------- */
-/* (a) a kept exit after Shown with a present pending: its D590 is delivered
- * after Stop and again after Remove; zero DxgkCb calls. */
 static void kept_present_pending_d590(const char *dir)
 {
     PAGXW_ADAPTER a;
@@ -1345,7 +1728,7 @@ static void kept_present_pending_d590(const char *dir)
     a = started_owner();
     check(present_cb_registered && a->DisplayScanoutCallbackRegistered, "the flip start registered the completion");
     (void)AgxwCommitVidPn(a, &args);
-    fail_stage = 10; /* a stuck swap: the unified stop fails at stage 1, a kept exit */
+    fail_stage = 10;
     clear_trace();
     st = AgxwStopDevice(a);
     deliver_d590();
@@ -1358,8 +1741,6 @@ static void kept_present_pending_d590(const char *dir)
     save(dir, "kept_present_pending_d590", NULL);
 }
 
-/* (b) a vsync worker past its gate across the exit: no NotifyInterrupt after
- * Remove returns. */
 static void kept_vsync_worker_in_flight(const char *dir)
 {
     PAGXW_ADAPTER a;
@@ -1380,7 +1761,6 @@ static void kept_vsync_worker_in_flight(const char *dir)
     save(dir, "kept_vsync_worker_in_flight", NULL);
 }
 
-/* (c) SetPowerState D3 and D0 on a kept context touch nothing. */
 static void kept_set_power_state(const char *dir)
 {
     PAGXW_ADAPTER a;
@@ -1397,8 +1777,10 @@ static void kept_set_power_state(const char *dir)
     s[3] = AgxwSetPowerState(a, APPLE_DISPLAY_CHILD_UID, PowerDeviceD0, PowerActionNone);
     check(s[0] == STATUS_SUCCESS && s[1] == STATUS_SUCCESS && s[2] == STATUS_SUCCESS && s[3] == STATUS_SUCCESS,
           "D3 and D0 return STATUS_SUCCESS");
-    check(used == 0 && bugchecks == 0 && hw_touches == 0 && a->PagingPoisoned == 0 && swaps == 0,
-          "nothing is touched: no quiesce, no display call, no bugcheck");
+    check(used == 0 && bugchecks == 0 && hw_touches == 0 && a->PagingPoisoned == 0 &&
+              swaps == 0 && ext_swaps == 0 && cpu_writes == 0 && pmgr_writes == 0 &&
+              irq_hw_drains[0] == 0 && irq_hw_drains[1] == 0,
+          "nothing is touched: no G17 suspend/GPU-off, no quiesce, no display call, no bugcheck");
     save(dir, "kept_set_power_state", NULL);
 }
 
@@ -1406,7 +1788,9 @@ int main(int argc, char **argv)
 {
     assert(argc == 2);
     shutdown_d3(argv[1]);
+    sleep_and_warm_d3(argv[1]);
     shutdown_d3_owner_busy(argv[1]);
+    shutdown_d3_render_busy(argv[1]);
     monitor_off_on(argv[1]);
     armed_boot_flow(argv[1], "boot157_unarmed_then_armed", 0, 1);
     armed_boot_flow(argv[1], "boundary_armed_admission_refused", 1, 0);

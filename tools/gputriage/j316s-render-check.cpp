@@ -269,6 +269,61 @@ static int d2dBorders(ID3D11Device *d, ID3D11DeviceContext *c) {
     return 0;
 }
 
+static int verifyAuroraD3D11Umd() {
+    wchar_t backend[32] = {};
+    SetLastError(ERROR_SUCCESS);
+    DWORD len = GetEnvironmentVariableW(L"AGX_WDDM_D3D11_BACKEND", backend, 32);
+    DWORD err = GetLastError();
+    bool expectTriton = false;
+    if (len == 0 && err == ERROR_ENVVAR_NOT_FOUND) {
+        expectTriton = false;
+    } else if (len > 0 && len < 32 && _wcsicmp(backend, L"native") == 0) {
+        expectTriton = false;
+    } else if (len > 0 && len < 32 && _wcsicmp(backend, L"triton") == 0) {
+        expectTriton = true;
+    } else {
+        printf("FAIL AGX_WDDM_D3D11_BACKEND must be native or triton\n");
+        return 2;
+    }
+
+    const wchar_t *want = expectTriton ? L"AuroraD3D11Triton.dll" : L"AuroraD3D11.dll";
+    HMODULE umd = GetModuleHandleW(want);
+    if (!umd) {
+        if (!expectTriton && GetModuleHandleW(L"AuroraD3D11Triton.dll")) {
+            printf("FAIL expected native AuroraD3D11.dll; AuroraD3D11Triton.dll loaded "
+                   "(set AGX_WDDM_D3D11_BACKEND=triton for Triton)\n");
+        } else if (expectTriton && GetModuleHandleW(L"AuroraD3D11.dll")) {
+            printf("FAIL expected AuroraD3D11Triton.dll; native AuroraD3D11.dll loaded\n");
+        } else {
+            printf("Aurora hardware driver required (%ls)\n", want);
+        }
+        return 2;
+    }
+
+    if (!expectTriton) {
+        static const wchar_t *const forbidden[] = {
+            L"AuroraD3D11Triton.dll", L"dxvk_d3d11.dll", L"dxvk_dxgi.dll",
+            L"vulkan-1.dll", L"vulkan_asahi.dll"
+        };
+        for (const wchar_t *mod : forbidden) {
+            if (GetModuleHandleW(mod)) {
+                printf("FAIL unexpected translation-layer module loaded with native AuroraD3D11.dll: %ls\n",
+                       mod);
+                return 2;
+            }
+        }
+    } else if (GetModuleHandleW(L"AuroraD3D11.dll")) {
+        printf("FAIL unexpected native AuroraD3D11.dll loaded alongside AuroraD3D11Triton.dll\n");
+        return 2;
+    }
+
+    wchar_t path[MAX_PATH] = {};
+    DWORD n = GetModuleFileNameW(umd, path, MAX_PATH);
+    printf("UMD backend=%s module=%ls\n", expectTriton ? "triton" : "native",
+           (n > 0 && n < MAX_PATH) ? path : want);
+    return 0;
+}
+
 int main(int argc,char **argv) {
     setvbuf(stdout,nullptr,_IONBF,0);
     ComPtr<ID3D11Device> device;
@@ -277,10 +332,8 @@ int main(int argc,char **argv) {
     CHECK(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&ctx));
     CHECK(ctx.As(&c));
     // ACPI adapters need not expose PCI IDs to DXGI.
-    if (!GetModuleHandleW(L"AuroraD3D11Triton.dll")) {
-        printf("Aurora hardware driver required\n");
+    if (verifyAuroraD3D11Umd() != 0)
         return 2;
-    }
     if (argc==3) {
         HANDLE h=(HANDLE)(uintptr_t)strtoull(argv[1],nullptr,10);
         if (!h) return 2;
