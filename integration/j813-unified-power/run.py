@@ -239,9 +239,14 @@ MUTANTS = {
         "        (VOID)AgxwG17RenderStopThermal(Adapter);", ["handover_worker_stuck"]),
     # Update: the stop does not wait until finished work is reported, or waits for ever.
     "update_report_not_awaited": (
-        "AppleAgxWddm.c", "if (ready && AgxwG17RenderFencesOutstanding(Adapter) &&", "if (0 &&", ["handover_report_owed"]),
+        "AppleAgxWddm.c", "if (ready && AgxwG17RenderFencesOutstanding(Adapter)) {", "if (0) {", ["handover_report_owed"]),
     "update_report_without_limit": (
-        "AppleAgxWddm.c", "KeQueryInterruptTime() - wait.start_100ns < AGXW_STOP_REPORT_100NS", "1", ["handover_report_never"]),
+        "AppleAgxWddm.c", "ready = now - reportStart >= AGXW_STOP_REPORT_100NS;", "ready = FALSE;", ["handover_report_never"]),
+    # Update: long work uses up the time for its report, or the report the time for the work.
+    "update_report_counted_from_the_start": (
+        "AppleAgxWddm.c", "ready = now - reportStart >=", "ready = now - wait.start_100ns >=", ["handover_report_after_long_work"]),
+    "update_report_within_the_work_limit": (
+        "AppleAgxWddm.c", "                    wait.deadline_100ns += AGXW_STOP_REPORT_100NS;\n", "", ["handover_report_never_at_the_limit"]),
     # Update: the firmware is stopped although the next driver needs it.
     "update_stops_firmware": (
         "AppleAgxWddm.c", "        if (!AgxwHandoverHold(Adapter) &&\n", "        (VOID)AgxwHandoverHold(Adapter);\n        if (1 &&\n",

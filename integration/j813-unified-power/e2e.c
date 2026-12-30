@@ -991,8 +991,9 @@ static BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER a)
 static void AgxwG17SessionStartPrewarm(PAGXW_ADAPTER a) { (void)a; event("prewarm"); }
 /* Stop: the unified transaction's and the G14 entry's internals. */
 static BOOLEAN AgxwSubmitFenceDependencyAbort(PAGXW_ADAPTER a) { (void)a; event("STOP:fence-dependency-abort"); return TRUE; }
-static BOOLEAN AgxwG17RenderCpuAccessReadyLocked(PAGXW_ADAPTER a) { (void)a; event("STOP:queue-proof"); return TRUE; }
-static uint64_t clock100, report_owed_until, report_lost;
+static uint64_t clock100, work_until, report_owed_until, report_lost;
+static BOOLEAN AgxwG17RenderCpuAccessReadyLocked(PAGXW_ADAPTER a)
+{ (void)a; if (clock100 < work_until) return FALSE; event("STOP:queue-proof"); return TRUE; }
 static BOOLEAN AgxwG17RenderFencesOutstanding(PAGXW_ADAPTER a) { (void)a; return clock100 < report_owed_until; }
 static ULONGLONG KeQueryInterruptTime(void) { return clock100; }
 #define MODEL_BOOT_INSTANT 0x01DC5A0000000000ull /* SystemTime at InterruptTime 0 */
@@ -1225,7 +1226,7 @@ static void reset_world(void)
     memset(&g17_render, 0, sizeof(g17_render));
     memset(&freed_adapter, 0, sizeof(freed_adapter));
     memset(&J813sIrq, 0, sizeof(J813sIrq));
-    vticks = 0, clock100 = 1000000u, report_owed_until = 0, report_lost = 0;
+    vticks = 0, clock100 = 1000000u, work_until = 0, report_owed_until = 0, report_lost = 0;
     J813sOwner = NULL;
     memset(&remove_record, 0, sizeof(remove_record));
     AgxwUnifiedImagePinned = 0, driver_object_refs = pdo_refs = other_refs = 0;
@@ -1908,28 +1909,36 @@ static void handover_not_possible(const char *dir)
     }
 }
 
-/* U24: a finished frame is not reported yet when the stop comes; soon, or never. */
+/* U24: a finished frame is not reported yet when the stop comes; soon, or never. Times in ms:
+ * the GPU's work ends, its report is out, the stop goes on. */
 static void handover_report_owed(const char *dir)
 {
-    int never;
-    for (never = 0; never < 2; never++) {
+    static const struct { const char *name; unsigned work, report, stop; } at[] = {
+        { "handover_report_owed", 0, 40, 40 },
+        { "handover_report_never", 0, UINT32_MAX, 1000 },
+        { "handover_report_after_long_work", 2000, 2040, 2040 },
+        { "handover_report_never_at_the_limit", 9900, UINT32_MAX, 10900 } };
+    unsigned i;
+    for (i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
+        int never = at[i].report == UINT32_MAX;
         PAGXW_ADAPTER a;
         uint64_t start, took;
         reset_world();
         a = started_owner();
         start = clock100;
-        report_owed_until = never ? UINT64_MAX : start + 400000u; /* 40 ms */
+        work_until = start + at[i].work * 10000u;
+        report_owed_until = never ? UINT64_MAX : start + at[i].report * 10000u;
         hold_refused = never; /* U9: the hold has its own limit */
         check(leave(a) == STATUS_SUCCESS, "the driver stops");
-        took = clock100 - start;
+        took = (clock100 - start) / 10000u;
+        check(took >= at[i].stop && took < at[i].stop + 20u, "it waits as long as it has to");
         if (!never)
-            check(!report_lost && took >= 400000u && took < 600000u && plan == PLAN_HELD && record_saved == 1,
-                  "the report is waited for, not longer, and the next driver gets its record");
+            check(!report_lost && plan == PLAN_HELD && record_saved == 1,
+                  "nothing goes unreported, and the next driver gets its record");
         else
-            check(report_lost && took >= 10000000u && took < 12000000u && plan == PLAN_NONE &&
-                      record_saved == 0 && cpu_writes > 0 && display_stops == 1,
-                  "after 1 s the stop goes on as without an update");
-        save(dir, never ? "handover_report_never" : "handover_report_owed", NULL);
+            check(report_lost && plan == PLAN_NONE && record_saved == 0 && cpu_writes > 0 && display_stops == 1,
+                  "then the stop goes on as without an update");
+        save(dir, at[i].name, NULL);
     }
 }
 
