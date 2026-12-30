@@ -10,15 +10,35 @@ stage=${1:-$project_dir/build/apple-agx-wddm-stage}
 manifest=$stage/SHA256SUMS.txt
 inf=$stage/package/AppleAgxWddm.inf
 signer=${OSSLSIGNCODE:-$(command -v osslsigncode || true)}
-readobj=${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
+readobj=${LLVM_READOBJ:-$(command -v llvm-readobj || echo /opt/homebrew/opt/llvm/bin/llvm-readobj)}
 catalog_verifier=$project_dir/integration/hardware/m2-pro/usb-bot/verify-inf-catalog.py
 signer_cert=${WDK_ROOT:-$asahi_root/build/deps/wdk-arm64-26100.6584/package/c}/tools/certificates/OEM_Test_Cert_2017.cer
+d3d11_backend=${AGX_WDDM_D3D11_BACKEND-native}
+
+case $d3d11_backend in
+    native)
+        d3d11_members=(AuroraD3D11.dll)
+        forbidden_d3d11_members=(AuroraD3D11Triton.dll dxvk_d3d11.dll dxvk_dxgi.dll)
+        ;;
+    triton)
+        d3d11_members=(AuroraD3D11Triton.dll dxvk_d3d11.dll dxvk_dxgi.dll)
+        forbidden_d3d11_members=(AuroraD3D11.dll)
+        ;;
+    *)
+        print -u2 'AGX_WDDM_D3D11_BACKEND must be native or triton'
+        exit 2
+        ;;
+esac
+
+d3d11_inputs=()
+for member in "${d3d11_members[@]}"; do
+    d3d11_inputs+=("$stage/package/$member")
+done
 
 for required in "$manifest" \
     "$stage/package/AppleAgxWddm.inf" "$stage/package/AppleAgxWddm.sys" \
     "$stage/package/AppleAgxWddm.cat" \
-    "$stage/package/AuroraD3D11Triton.dll" \
-    "$stage/package/dxvk_d3d11.dll" "$stage/package/dxvk_dxgi.dll" \
+    "${d3d11_inputs[@]}" \
     "$stage/package/vulkan_asahi.dll" \
     "$stage/package/asahi_d3dkmt_icd.json" \
     "$catalog_verifier" "$signer_cert"; do
@@ -26,57 +46,70 @@ for required in "$manifest" \
 done
 [[ -n $signer && -x $signer ]] || { print -u2 'missing osslsigncode'; exit 2; }
 [[ -x $readobj ]] || { print -u2 "missing llvm-readobj: $readobj"; exit 2; }
-d3d12_umd_present=0
-if grep -Eiq '^[[:space:]]*HKR.*,.*UserModeDriverName.*d3d12agx_umd\.dll' "$inf"; then
-    d3d12_umd_present=1
+
+for forbidden in "${forbidden_d3d11_members[@]}"; do
+    if [[ -e $stage/package/$forbidden ]]; then
+        print -u2 "refusing mixed/wrong-backend AppleAgxWddm package ($d3d11_backend): unexpected $forbidden"
+        exit 3
+    fi
+done
+
+d3d12_triad=(AuroraD3D12.dll AuroraD3D12_arm64.dll AuroraD3D12_ec.dll)
+d3d12_triad_present=0
+d3d12_legacy_present=0
+d3d12_pes=()
+d3d12_triad_disk=0
+for member in "${d3d12_triad[@]}"; do
+    [[ -f $stage/package/$member ]] && d3d12_triad_disk=$((d3d12_triad_disk + 1))
+done
+if (( d3d12_triad_disk > 0 )) || grep -Eiq '^[[:space:]]*HKR.*,.*UserModeDriverName.*AuroraD3D12\.dll' "$inf"; then
+    d3d12_triad_present=1
+    for member in "${d3d12_triad[@]}"; do
+        [[ -f $stage/package/$member ]] || {
+            print -u2 "INF or package enables AuroraD3D12 triad but omits $member"
+            exit 2
+        }
+    done
+    d3d12_pes=("${d3d12_triad[@]}")
+fi
+if [[ -f $stage/package/d3d12agx_umd.dll ]] || grep -Eiq '^[[:space:]]*HKR.*,.*UserModeDriverName.*d3d12agx_umd\.dll' "$inf"; then
+    if (( d3d12_triad_present )); then
+        print -u2 'refusing package mixing AuroraD3D12 triad with legacy d3d12agx_umd.dll'
+        exit 3
+    fi
+    d3d12_legacy_present=1
     [[ -f $stage/package/d3d12agx_umd.dll ]] || {
         print -u2 'INF registers d3d12agx_umd.dll but the package omits it'; exit 2
     }
+    d3d12_pes=(d3d12agx_umd.dll)
 fi
 if find "$stage" -type f -iname '*.pfx' -print -quit | grep -q .; then
     print -u2 'refusing an AppleAgxWddm stage containing a private-key PFX'; exit 3
 fi
 
 (cd "$stage" && shasum -a 256 -c SHA256SUMS.txt >/dev/null)
-for member in package/AppleAgxWddm.inf package/AppleAgxWddm.sys \
-    package/AppleAgxWddm.cat package/AuroraD3D11Triton.dll \
-    package/dxvk_d3d11.dll package/dxvk_dxgi.dll \
-    package/vulkan_asahi.dll package/asahi_d3dkmt_icd.json; do
+pinned_members=(
+    package/AppleAgxWddm.inf package/AppleAgxWddm.sys package/AppleAgxWddm.cat
+    package/vulkan_asahi.dll package/asahi_d3dkmt_icd.json
+)
+for member in "${d3d11_members[@]}" "${d3d12_pes[@]}"; do
+    pinned_members+=("package/$member")
+done
+for member in "${pinned_members[@]}"; do
     grep -Eq "^[[:xdigit:]]{64}  ./$member$" "$manifest" || {
         print -u2 "SHA256SUMS.txt does not pin $member"; exit 3
     }
 done
-if (( d3d12_umd_present )); then
-    grep -Eq '^[[:xdigit:]]{64}  ./package/d3d12agx_umd\.dll$' "$manifest" || {
-        print -u2 'SHA256SUMS.txt does not pin package/d3d12agx_umd.dll'; exit 3
-    }
-fi
+for forbidden in "${forbidden_d3d11_members[@]}"; do
+    if grep -Eq "^[[:xdigit:]]{64}  ./package/$forbidden$" "$manifest"; then
+        print -u2 "SHA256SUMS.txt pins wrong-backend member package/$forbidden for $d3d11_backend"
+        exit 3
+    fi
+done
 
-# Completeness: every [SourceDisksFiles] member must exist in the package.
-# pnputil stages those files before anything else, so one missing file
-# refuses the ENTIRE package -- measured on J414s 2026-08-06 ("The system
-# cannot find the file specified"), which silently cost the caps-probe run.
-python3 - "$inf" "$stage/package" <<'PYEOF'
-import re, sys
-from pathlib import Path
-inf, package = Path(sys.argv[1]), Path(sys.argv[2])
-text = inf.read_text(encoding="utf-8", errors="replace")
-m = re.search(r"^\[SourceDisksFiles\]\s*$(.*?)(?=^\[)", text,
-              re.MULTILINE | re.DOTALL)
-if not m:
-    sys.exit("AppleAgxWddm.inf has no [SourceDisksFiles] section")
-missing = []
-for line in m.group(1).splitlines():
-    line = line.split(";", 1)[0].strip()
-    if not line or "=" not in line:
-        continue
-    name = line.split("=", 1)[0].strip()
-    if not (package / name).is_file():
-        missing.append(name)
-if missing:
-    sys.exit("package is missing [SourceDisksFiles] members "
-             f"{missing}; pnputil would refuse the whole package")
-PYEOF
+python3 "$project_dir/drivers/AppleAgxWddm/render_inf.py" "$d3d11_backend" \
+    --check "$stage/package" || exit 3
+
 grep -Eiq '^[[:space:]]*CatalogFile[[:space:]]*=[[:space:]]*AppleAgxWddm\.cat[[:space:]]*$' "$inf" || {
     print -u2 "$inf does not name AppleAgxWddm.cat"; exit 3
 }
@@ -115,33 +148,77 @@ headers=$($readobj --file-headers --coff-imports "$stage/package/AppleAgxWddm.sy
 [[ $headers == *IMAGE_FILE_MACHINE_ARM64* ]] || {
     print -u2 'AppleAgxWddm is not an ARM64 PE'; exit 3
 }
-user_pes=(AuroraD3D11Triton.dll dxvk_d3d11.dll dxvk_dxgi.dll vulkan_asahi.dll)
-(( d3d12_umd_present )) && user_pes+=(d3d12agx_umd.dll)
-for user_pe in $user_pes; do
+arm64_user_pes=("${d3d11_members[@]}" vulkan_asahi.dll)
+(( d3d12_legacy_present )) && arm64_user_pes+=(d3d12agx_umd.dll)
+for user_pe in "${arm64_user_pes[@]}"; do
     user_headers=$($readobj --file-headers "$stage/package/$user_pe")
-    [[ $user_headers == *IMAGE_FILE_MACHINE_ARM64* ]] || {
-        print -u2 "$user_pe is not an ARM64 PE"; exit 3
+    [[ $user_headers == *'Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)'* &&
+       $user_headers == *IMAGE_FILE_DLL* ]] || {
+        print -u2 "$user_pe is not an ARM64 PE DLL"; exit 3
     }
 done
-triton_exports=$($readobj --coff-exports "$stage/package/AuroraD3D11Triton.dll")
-[[ $triton_exports == *OpenAdapter10_2* ]] || {
-    print -u2 'AuroraD3D11Triton.dll does not export OpenAdapter10_2'; exit 3
-}
-if (( d3d12_umd_present )); then
-    d3d12_exports=$($readobj --coff-exports "$stage/package/d3d12agx_umd.dll" | \
+
+# render_inf.py also checks native architecture, symbols and imports.
+if [[ $d3d11_backend == triton ]]; then
+    triton_exports=$($readobj --coff-exports "$stage/package/AuroraD3D11Triton.dll" | \
         awk '/^[[:space:]]*Name:/ { print $2 }')
+    for symbol in OpenAdapter10_2 AuroraGpuBridgeAcquireCurrentThread; do
+        print -r -- "$triton_exports" | grep -Fxq "$symbol" || {
+            print -u2 "AuroraD3D11Triton.dll does not export $symbol"; exit 3
+        }
+    done
+    if print -r -- "$triton_exports" | grep -Eq '^(AuroraD3D11IsLinearShared|D3DKMT)'; then
+        print -u2 'AuroraD3D11Triton.dll exports native D3D11 or diagnostic D3DKMT symbols'
+        exit 3
+    fi
+    triton_imports=$($readobj --coff-imports "$stage/package/AuroraD3D11Triton.dll")
+    if print -r -- "$triton_imports" | grep -Eiq \
+        '^[[:space:]]*Name:[[:space:]]*(d3d11|dxgi|d3d10)\.dll$'; then
+        print -u2 'AuroraD3D11Triton.dll statically imports a system D3D/DXGI runtime'
+        exit 3
+    fi
+    dxvk_imports=$($readobj --coff-imports "$stage/package/dxvk_d3d11.dll")
+    print -r -- "$dxvk_imports" | grep -Eiq '^[[:space:]]*Name:[[:space:]]*dxvk_dxgi\.dll$' || {
+        print -u2 'dxvk_d3d11.dll does not import the renamed dxvk_dxgi.dll'; exit 3
+    }
+    if print -r -- "$dxvk_imports" | grep -Eiq '^[[:space:]]*Name:[[:space:]]*dxgi\.dll$'; then
+        print -u2 'dxvk_d3d11.dll still imports the system dxgi.dll'; exit 3
+    fi
+fi
+
+if (( d3d12_triad_present )); then
+    d3d12_fwd_headers=$($readobj --file-headers "$stage/package/AuroraD3D12.dll")
+    [[ ($d3d12_fwd_headers == *'Machine: IMAGE_FILE_MACHINE_ARM64X (0xA64E)'* ||
+        $d3d12_fwd_headers == *'Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)'*) &&
+       $d3d12_fwd_headers == *IMAGE_FILE_DLL* ]] || {
+        print -u2 'AuroraD3D12.dll is not an ARM64X/ARM64 PE DLL'; exit 3
+    }
+    d3d12_arm64_headers=$($readobj --file-headers "$stage/package/AuroraD3D12_arm64.dll")
+    [[ $d3d12_arm64_headers == *'Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)'* &&
+       $d3d12_arm64_headers == *IMAGE_FILE_DLL* ]] || {
+        print -u2 'AuroraD3D12_arm64.dll is not an ARM64 PE DLL'; exit 3
+    }
+    d3d12_ec_headers=$($readobj --file-headers "$stage/package/AuroraD3D12_ec.dll")
+    [[ $d3d12_ec_headers == *'Machine: IMAGE_FILE_MACHINE_ARM64EC (0xA641)'* &&
+       $d3d12_ec_headers == *IMAGE_FILE_DLL* ]] || {
+        print -u2 'AuroraD3D12_ec.dll is not an ARM64EC PE DLL'; exit 3
+    }
+    for d3d12_member in "${d3d12_triad[@]}"; do
+        d3d12_exports=$($readobj --coff-exports "$stage/package/$d3d12_member" | \
+            awk '/^[[:space:]]*Name:/ { print $2 }' | LC_ALL=C sort -u)
+        [[ $d3d12_exports == OpenAdapter12 ]] || {
+            print -u2 "$d3d12_member exports must be exactly OpenAdapter12; got ${(qq)d3d12_exports}"
+            exit 3
+        }
+    done
+elif (( d3d12_legacy_present )); then
+    d3d12_exports=$($readobj --coff-exports "$stage/package/d3d12agx_umd.dll" | \
+        awk '/^[[:space:]]*Name:/ { print $2 }' | LC_ALL=C sort -u)
     [[ $d3d12_exports == OpenAdapter12 ]] || {
         print -u2 "d3d12agx_umd.dll exports must be exactly OpenAdapter12; got ${(qq)d3d12_exports}"
         exit 3
     }
 fi
-dxvk_imports=$($readobj --coff-imports "$stage/package/dxvk_d3d11.dll")
-[[ $dxvk_imports == *DXVK_DXGI.DLL* ]] || {
-    print -u2 'dxvk_d3d11.dll does not import the renamed dxvk_dxgi.dll'; exit 3
-}
-[[ $dxvk_imports != *$'Name: DXGI.DLL'* ]] || {
-    print -u2 'dxvk_d3d11.dll still imports the system dxgi.dll'; exit 3
-}
 icd_exports=$($readobj --coff-exports "$stage/package/vulkan_asahi.dll")
 for symbol in vk_icdGetInstanceProcAddr vk_icdGetPhysicalDeviceProcAddr \
     vk_icdNegotiateLoaderICDInterfaceVersion; do
@@ -191,10 +268,8 @@ python3 "$catalog_verifier" --catalog "$stage/package/AppleAgxWddm.cat" \
 # it too (as a PE member, i.e. by authenticode digest), or driver-store
 # validation rejects the package. Verify it exactly the way the .sys is
 # verified.
-catalog_pes=(AppleAgxWddm.sys AuroraD3D11Triton.dll dxvk_d3d11.dll \
-    dxvk_dxgi.dll vulkan_asahi.dll)
-(( d3d12_umd_present )) && catalog_pes+=(d3d12agx_umd.dll)
-for pe_member in $catalog_pes; do
+catalog_pes=(AppleAgxWddm.sys "${d3d11_members[@]}" vulkan_asahi.dll "${d3d12_pes[@]}")
+for pe_member in "${catalog_pes[@]}"; do
     set +e
     verify_output=$($signer verify -catalog "$stage/package/AppleAgxWddm.cat" \
         -in "$stage/package/$pe_member" 2>&1)
@@ -218,7 +293,5 @@ done
 
 print 'AppleAgxWddm signed package verification: PASS'
 digest_members=(AppleAgxWddm.inf AppleAgxWddm.sys AppleAgxWddm.cat \
-    AuroraD3D11Triton.dll dxvk_d3d11.dll dxvk_dxgi.dll vulkan_asahi.dll \
-    asahi_d3dkmt_icd.json)
-(( d3d12_umd_present )) && digest_members+=(d3d12agx_umd.dll)
-(cd "$stage/package" && shasum -a 256 $digest_members)
+    "${d3d11_members[@]}" vulkan_asahi.dll asahi_d3dkmt_icd.json "${d3d12_pes[@]}")
+(cd "$stage/package" && shasum -a 256 "${digest_members[@]}")
