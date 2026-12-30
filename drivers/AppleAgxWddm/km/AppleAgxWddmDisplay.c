@@ -777,7 +777,9 @@ static VOID AgxwDisplayFlipWakeDpc(
 
 static VOID AgxwDisplayKickFlipWorker(_Inout_ PAGXW_ADAPTER Adapter)
 {
-    if (Adapter == NULL)
+    /* U25: a stopping adapter runs no flip worker, and its service DPC would
+     * only be one more request the stop has to wait for. */
+    if (Adapter == NULL || Adapter->Stopping)
         return;
     if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
         if (AgxwDisplayLive(Adapter)) {

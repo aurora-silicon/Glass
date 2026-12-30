@@ -992,7 +992,8 @@ static void AgxwG17SessionStartPrewarm(PAGXW_ADAPTER a) { (void)a; event("prewar
 /* Stop: the unified transaction's and the G14 entry's internals. */
 static BOOLEAN AgxwSubmitFenceDependencyAbort(PAGXW_ADAPTER a) { (void)a; event("STOP:fence-dependency-abort"); return TRUE; }
 static BOOLEAN AgxwG17RenderCpuAccessReadyLocked(PAGXW_ADAPTER a) { (void)a; event("STOP:queue-proof"); return TRUE; }
-static uint64_t clock100;
+static uint64_t clock100, report_owed_until, report_lost;
+static BOOLEAN AgxwG17RenderFencesOutstanding(PAGXW_ADAPTER a) { (void)a; return clock100 < report_owed_until; }
 static ULONGLONG KeQueryInterruptTime(void) { return clock100; }
 #define MODEL_BOOT_INSTANT 0x01DC5A0000000000ull /* SystemTime at InterruptTime 0 */
 static void KeQuerySystemTime(LARGE_INTEGER *t) { t->QuadPart = (int64_t)(MODEL_BOOT_INSTANT + clock100); }
@@ -1007,7 +1008,8 @@ static NTSTATUS AgxwQuiesceDisplayFlip(PAGXW_ADAPTER a)
     return s;
 }
 static BOOLEAN AgxwG17SessionPrewarmQuiesce(PAGXW_ADAPTER a) { (void)a; event("prewarm-quiesce"); return TRUE; }
-static BOOLEAN AgxwCompletionCloseDeferredForPnpSleep(PAGXW_ADAPTER a) { (void)a; event("STOP:workers-drain"); return TRUE; }
+static BOOLEAN AgxwCompletionCloseDeferredForPnpSleep(PAGXW_ADAPTER a)
+{ report_lost = AgxwG17RenderFencesOutstanding(a); event("STOP:workers-drain"); return TRUE; }
 static NTSTATUS AppleDisplayLibraryStopDevice(APPLE_DISPLAY_DEVICE *d) { display_stops++; event("STOP:display-stop"); d->Started = 0; return STATUS_SUCCESS; }
 static NTSTATUS AppleDisplayLibraryStopDeviceAndReleasePostDisplayOwnership(APPLE_DISPLAY_DEVICE *d, ULONG t, PDXGK_DISPLAY_INFORMATION p)
 { (void)t; NTSTATUS s = AppleDisplayLibraryStopDevice(d); p->Width = 2560, p->Height = 1664, p->Pitch = 10240, p->PhysicAddress.QuadPart = 0x100000; return s; }
@@ -1223,7 +1225,7 @@ static void reset_world(void)
     memset(&g17_render, 0, sizeof(g17_render));
     memset(&freed_adapter, 0, sizeof(freed_adapter));
     memset(&J813sIrq, 0, sizeof(J813sIrq));
-    vticks = 0, clock100 = 1000000u;
+    vticks = 0, clock100 = 1000000u, report_owed_until = 0, report_lost = 0;
     J813sOwner = NULL;
     memset(&remove_record, 0, sizeof(remove_record));
     AgxwUnifiedImagePinned = 0, driver_object_refs = pdo_refs = other_refs = 0;
@@ -1906,6 +1908,31 @@ static void handover_not_possible(const char *dir)
     }
 }
 
+/* U24: a finished frame is not reported yet when the stop comes; soon, or never. */
+static void handover_report_owed(const char *dir)
+{
+    int never;
+    for (never = 0; never < 2; never++) {
+        PAGXW_ADAPTER a;
+        uint64_t start, took;
+        reset_world();
+        a = started_owner();
+        start = clock100;
+        report_owed_until = never ? UINT64_MAX : start + 400000u; /* 40 ms */
+        hold_refused = never; /* U9: the hold has its own limit */
+        check(leave(a) == STATUS_SUCCESS, "the driver stops");
+        took = clock100 - start;
+        if (!never)
+            check(!report_lost && took >= 400000u && took < 600000u && plan == PLAN_HELD && record_saved == 1,
+                  "the report is waited for, not longer, and the next driver gets its record");
+        else
+            check(report_lost && took >= 10000000u && took < 12000000u && plan == PLAN_NONE &&
+                      record_saved == 0 && cpu_writes > 0 && display_stops == 1,
+                  "after 1 s the stop goes on as without an update");
+        save(dir, never ? "handover_report_never" : "handover_report_owed", NULL);
+    }
+}
+
 static void handover_start_fails(const char *dir)
 {
     static const struct { const char *name; int stage; } at[] = {
@@ -1953,6 +1980,7 @@ int main(int argc, char **argv)
     kept_set_power_state(argv[1]);
     handover_twice(argv[1]);
     handover_not_possible(argv[1]);
+    handover_report_owed(argv[1]);
     handover_start_fails(argv[1]);
     printf("{\"result\":\"%s\",\"checks\":%u,\"failures\":%u}\n", failures ? "FAIL" : "PASS", checks,
            failures);

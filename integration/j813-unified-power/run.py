@@ -237,6 +237,11 @@ MUTANTS = {
     "update_worker_ignored": (
         "AppleAgxWddm.c", "        if (!AgxwG17RenderStopThermal(Adapter))\n            AgxwHandoverAbandon(Adapter);",
         "        (VOID)AgxwG17RenderStopThermal(Adapter);", ["handover_worker_stuck"]),
+    # Update: the stop does not wait until finished work is reported, or waits for ever.
+    "update_report_not_awaited": (
+        "AppleAgxWddm.c", "if (ready && AgxwG17RenderFencesOutstanding(Adapter) &&", "if (0 &&", ["handover_report_owed"]),
+    "update_report_without_limit": (
+        "AppleAgxWddm.c", "KeQueryInterruptTime() - wait.start_100ns < AGXW_STOP_REPORT_100NS", "1", ["handover_report_never"]),
     # Update: the firmware is stopped although the next driver needs it.
     "update_stops_firmware": (
         "AppleAgxWddm.c", "        if (!AgxwHandoverHold(Adapter) &&\n", "        (VOID)AgxwHandoverHold(Adapter);\n        if (1 &&\n",
@@ -393,6 +398,7 @@ def extract(src):
                   fn(k, "AgxwUnifiedWriteRemoveRecord")]
     else:  # the tree before M1
         parts += ["static VOID AgxwUnifiedWriteRemoveRecord(PAGXW_ADAPTER a) { (void)a; }"]
+    parts += [mac(k, "AGXW_STOP_REPORT_100NS")]
     if "#define AGXW_UNIFIED_KEPT_RELEASE_POST_STATUS" in k:
         parts += [mac(k, "AGXW_UNIFIED_KEPT_RELEASE_POST_STATUS")]
     else:  # trees before commit B

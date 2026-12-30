@@ -48,6 +48,8 @@ Cases:
   driver starts from the record, and the same again. `handover_worker_stuck`,
   `handover_hold_refused`, `handover_flip_busy`: no record, the firmware is
   stopped as without an update, and the next driver asks for a restart.
+  `handover_report_owed`, `handover_report_never`: finished work that is not
+  reported to Windows yet is waited for, 1 s at most.
   `handover_start_refused` and `handover_*_fail(s)`: the next driver cannot
   start; it keeps what the interrupt routines still use. The record itself, the
   sessions and the job have their own tests in `common/display` and

@@ -3033,6 +3033,8 @@ static NTSTATUS AgxwStopGpuDevice(PAGXW_ADAPTER adapter)
     return STATUS_SUCCESS;
 }
 
+#define AGXW_STOP_REPORT_100NS 10000000ull /* 1 s */
+
 /* Unified J813 owns a one-boot retained firmware epoch. This transaction has
  * no G14 sleep/finalize path and never frees firmware-visible memory. */
 static NTSTATUS AgxwStopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
@@ -3065,6 +3067,10 @@ static NTSTATUS AgxwStopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
             KeEnterCriticalRegion();
             ExAcquirePushLockExclusive(&Adapter->DeviceLock);
             ready = AgxwG17RenderCpuAccessReadyLocked(Adapter);
+            /* U24: the thread that reports finished work ends in stage 2. */
+            if (ready && AgxwG17RenderFencesOutstanding(Adapter) &&
+                KeQueryInterruptTime() - wait.start_100ns < AGXW_STOP_REPORT_100NS)
+                ready = FALSE;
             if (ready) {
                 lifecycleResult = agxw_lifecycle_begin_stop(&Adapter->Lifecycle);
                 ready = lifecycleResult == AGXW_LIFECYCLE_OK;
