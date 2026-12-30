@@ -93,6 +93,31 @@ VOID AgxwUnifiedDeleteDcpArms(PAGXW_ADAPTER Adapter)
     ZwClose(parameters);
 }
 
+static VOID AgxwUnifiedReadArms(PAGXW_ADAPTER Adapter, struct agxw_unified_arms *Arms)
+{
+    ULONG value = 0;
+
+    RtlZeroMemory(Arms, sizeof(*Arms));
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwUnifiedArm", &value))
+        Arms->unified_arm = value;
+    value = 0;
+    if (AgxwUnifiedReadParameter(Adapter->PhysicalDeviceObject, L"DcpSessionArm", &value))
+        Arms->dcp_session_arm = value;
+}
+
+/* U22: whether the next start would be let through, read as its preflight does. */
+BOOLEAN AgxwUnifiedStartAllowed(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_unified_arms arms;
+    struct agxw_unified_admission admission;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+    AgxwUnifiedReadArms(Adapter, &arms);
+    RtlZeroMemory(&admission, sizeof(admission));
+    return agxw_unified_admit(&arms, &admission) == AGXW_UNIFIED_MODE_FULL_NO_PRODUCER;
+}
+
 /* RW9: the core walks the list's bytes; this is the layout it reads. */
 _Static_assert(sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR) == AGXW_UNIFIED_CM_DESCRIPTOR_BYTES &&
                offsetof(CM_RESOURCE_LIST, List[0].PartialResourceList.PartialDescriptors) ==
@@ -452,12 +477,7 @@ Done:
     RtlZeroMemory(&arms, sizeof(arms));
     RtlZeroMemory(&admission, sizeof(admission));
     if (NT_SUCCESS(status)) {
-        ULONG armValue = 0;
-        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwUnifiedArm", &armValue))
-            arms.unified_arm = armValue;
-        armValue = 0;
-        if (AgxwUnifiedReadParameter(Adapter->PhysicalDeviceObject, L"DcpSessionArm", &armValue))
-            arms.dcp_session_arm = armValue;
+        AgxwUnifiedReadArms(Adapter, &arms);
         admitted = agxw_unified_admit(&arms, &admission) == AGXW_UNIFIED_MODE_FULL_NO_PRODUCER;
         agxw_unified_admission_v2_fill(&admission, status, count, &arms, &recordV2);
     } else {

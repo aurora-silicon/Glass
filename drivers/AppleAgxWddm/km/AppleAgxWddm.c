@@ -3109,7 +3109,8 @@ static NTSTATUS AgxwStopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
     }
     if (Adapter->J813UnifiedStopStage == 2u) {
         AgxwG17SocSleepStop(Adapter);
-        (VOID)AgxwG17RenderStopThermal(Adapter);
+        if (!AgxwG17RenderStopThermal(Adapter))
+            AgxwHandoverAbandon(Adapter); /* U23: a worker may still use the session */
         if (!AgxwG17SessionPrewarmQuiesce(Adapter) ||
             !AgxwCompletionCloseDeferredForPnpSleep(Adapter)) {
             status = STATUS_DEVICE_BUSY; goto Failed;
