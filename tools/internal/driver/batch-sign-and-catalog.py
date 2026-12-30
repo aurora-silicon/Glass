@@ -777,6 +777,16 @@ def _discover_dirs_for_sku(
             if hit is not None:
                 break
         if hit is not None:
+            # A stale shared build directory must not silently switch a SKU
+            # back to DXVK, or pair a fresh kernel with an incomplete UMD.
+            if drv == "agx-wddm":
+                check = subprocess.run(
+                    [sys.executable, str(REPO_ROOT / "drivers/AppleAgxWddm/render_inf.py"),
+                     os.environ.get("AGX_WDDM_D3D11_BACKEND", "native"), "--check", str(hit)],
+                    capture_output=True, text=True,
+                )
+                if check.returncode:
+                    raise BatchSignError(f"{sku} AGX package {hit}: {check.stderr.strip()}")
             resolved.append((hit, canonical))
         else:
             missing.append(f"{drv} (expected {canonical})")

@@ -23,6 +23,7 @@ aurora_kmdf_build_driver AppleMcaAudio "$driver/AppleMcaAudio.inx" \
     "$driver/AppleMcaDmaCore.c" \
     "$driver/AppleMcaCaptureCore.c" \
     "$driver/AppleMcaRenderCore.c" \
+    "$driver/AppleMcaSpeakerDspCore.c" \
     "$driver/AppleMcaSgv2Core.c" \
     "$driver/AppleMcaHw.c" \
     "$driver/AppleMcaSpeakerSafety.c" \

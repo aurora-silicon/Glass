@@ -1182,6 +1182,7 @@ typedef struct _APPLE_ADT_GPU_IDENTITY {
 
 typedef struct _APPLE_ADT_GPU_WALK_CTX {
     APPLE_ADT_GPU_IDENTITY *Out;
+    uint32_t PerfStateTables;
     APPLE_ADT_ARMIO_ROOT Root;
 } APPLE_ADT_GPU_WALK_CTX;
 
@@ -1211,6 +1212,8 @@ AppleAdtGpuIdentityCallback(
             id->SgxFound = 1u;
             if (AppleAdtStrEq(propName, 32u, "gpu-num-clusters") && propSize >= 4u) {
                 id->GpuClusters = AppleAdtRd32(propVal);
+            } else if (AppleAdtStrEq(propName, 32u, "perf-state-table-count") && propSize == 4u) {
+                w->PerfStateTables = AppleAdtRd32(propVal);
             } else if (AppleAdtStrEq(propName, 32u, "compatible")) {
                 if (AppleAdtCompatListContains(propVal, propSize, "gpu,t6050d") ||
                     AppleAdtCompatListContains(propVal, propSize, "gpu,g17d")) {
@@ -1257,6 +1260,12 @@ AppleAdtQueryGpuIdentity(const uint8_t *buf, uint32_t size, APPLE_ADT_GPU_IDENTI
     out->BoardId = w.Root.BoardId;
     out->BoardIdValid = w.Root.BoardIdValid;
     out->DieCount = (w.Root.DieCount != 0u) ? w.Root.DieCount : 1u;
+    /* T6050 SGX has one performance table per cluster (Aura kboot_gpu.c).
+     * Use its table count only when the tree omits explicit topology.
+     * Resolve after the walk so property ordering cannot override it. */
+    if (out->ChipId == 0x6050u && !out->GpuClusters && !out->T6050Variant &&
+        (w.PerfStateTables == 2u || w.PerfStateTables == 4u || w.PerfStateTables == 8u))
+        out->GpuClusters = w.PerfStateTables;
     return out->ChipId != 0u;
 }
 

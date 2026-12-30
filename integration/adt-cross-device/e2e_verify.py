@@ -83,7 +83,7 @@ static int no_ram_overlap(void *ctx, uint64_t base, uint64_t bytes) {
 }
 
 static void build_gpu_adt(struct adt_buf *b, uint32_t chip_id, uint32_t board_id,
-                          uint32_t die_count, uint32_t clusters,
+                          uint32_t die_count, uint32_t clusters, uint32_t tables,
                           const char *arm_compat, const char *sgx_compat,
                           int has_gfx1) {
     memset(b, 0, sizeof(*b));
@@ -105,11 +105,13 @@ static void build_gpu_adt(struct adt_buf *b, uint32_t chip_id, uint32_t board_id
     put_u32_prop(b, "die-count", die_count);
 
     /* /arm-io/sgx */
-    uint32_t sgx_props = 1u + (clusters ? 1u : 0u) + (sgx_compat ? 1u : 0u);
+    uint32_t sgx_props = 1u + (clusters ? 1u : 0u) + (tables ? 1u : 0u) + (sgx_compat ? 1u : 0u);
     begin_node(b, sgx_props, 0);
     put_prop(b, "name", "sgx", sizeof("sgx"));
     if (clusters)
         put_u32_prop(b, "gpu-num-clusters", clusters);
+    if (tables)
+        put_u32_prop(b, "perf-state-table-count", tables);
     if (sgx_compat)
         put_prop(b, "compatible", sgx_compat, (uint32_t)strlen(sgx_compat) + 1u);
 
@@ -167,7 +169,7 @@ static void verify_all_21_socs_and_t6032_refusal(void) {
         struct adt_buf adt;
         APPLE_ADT_GPU_IDENTITY id;
         build_gpu_adt(&adt, kCases[i].chip, kCases[i].board, kCases[i].dies,
-                      kCases[i].clusters, kCases[i].arm_compat, kCases[i].sgx_compat,
+                      kCases[i].clusters, 0u, kCases[i].arm_compat, kCases[i].sgx_compat,
                       kCases[i].has_gfx1);
         assert(AppleAdtDetectChipId(adt.bytes, adt.len) == kCases[i].chip);
         uint32_t bid = 0;
@@ -181,11 +183,26 @@ static void verify_all_21_socs_and_t6032_refusal(void) {
 
         /* Also verify fallback from /arm-io/compatible when /chosen/chip-id is absent. */
         build_gpu_adt(&adt, 0u, kCases[i].board, kCases[i].dies,
-                      kCases[i].clusters, kCases[i].arm_compat, kCases[i].sgx_compat,
+                      kCases[i].clusters, 0u, kCases[i].arm_compat, kCases[i].sgx_compat,
                       kCases[i].has_gfx1);
         assert(AppleAdtDetectChipId(adt.bytes, adt.len) == kCases[i].chip);
         assert(AppleAdtQueryGpuIdentity(adt.bytes, adt.len, &id) == 1);
         assert(AppleAdtSelectAgxwProfileId(&id) == kCases[i].expected_profile);
+
+        /* Real T6050 trees can expose only a generic SGX compatible and
+         * one performance table per cluster, with no gpu-num-clusters. */
+        if (kCases[i].chip == 0x6050u) {
+            build_gpu_adt(&adt, kCases[i].chip, kCases[i].board, kCases[i].dies,
+                          0u, kCases[i].clusters, kCases[i].arm_compat, "gpu,t6050", 1);
+            assert(AppleAdtQueryGpuIdentity(adt.bytes, adt.len, &id) == 1);
+            assert(AppleAdtSelectAgxwProfileId(&id) == pid);
+
+            /* Explicit cluster topology takes precedence over a stale table count. */
+            build_gpu_adt(&adt, kCases[i].chip, kCases[i].board, kCases[i].dies,
+                          kCases[i].clusters, 8u, kCases[i].arm_compat, "gpu,t6050", 1);
+            assert(AppleAdtQueryGpuIdentity(adt.bytes, adt.len, &id) == 1);
+            assert(AppleAdtSelectAgxwProfileId(&id) == pid);
+        }
 
         /* Verify generic 16-entry _CRS matches agxw_multi_unified_resources(). */
         struct agxw_unified_resource mem[AGXW_UNIFIED_RESOURCES];
@@ -217,7 +234,7 @@ static void verify_all_21_socs_and_t6032_refusal(void) {
     /* T6032 (M3 Ultra) must be explicitly refused! */
     struct adt_buf adt_t6032;
     APPLE_ADT_GPU_IDENTITY id_t6032;
-    build_gpu_adt(&adt_t6032, 0x6032u, 0x99u, 2u, 8u, "arm-io,t6032", NULL, 0);
+    build_gpu_adt(&adt_t6032, 0x6032u, 0x99u, 2u, 8u, 0u, "arm-io,t6032", NULL, 0);
     assert(AppleAdtDetectChipId(adt_t6032.bytes, adt_t6032.len) == 0x6032u);
     assert(AppleAdtQueryGpuIdentity(adt_t6032.bytes, adt_t6032.len, &id_t6032) == 1);
     assert(AppleAdtSelectAgxwProfileId(&id_t6032) == 0u);

@@ -7,6 +7,7 @@ resources + profiles + params) and Mesa (agx_chip.c, agx_d3dkmt_core.c),
 audits clean-room/license hygiene, and verifies all 21 ACPI HWIDs (with
 T6032 M3 Ultra excluded) in the built ARM64 AppleAgxWddm.inf.
 """
+import configparser
 import os
 import subprocess
 import tempfile
@@ -79,29 +80,29 @@ INCLUDES = [
     MESA_ROOT / "src",
 ]
 
-EXPECTED_INF_HWIDS = [
-    "ACPI\\AURA8101",  # J313 M1 G13G
-    "ACPI\\AURA8112",  # T8112 M2 G14G
-    "ACPI\\AURA6000",  # T6000 M1 Pro G13S
-    "ACPI\\AURA6001",  # T6001 M1 Max G13C
-    "ACPI\\AURA6002",  # T6002 M1 Ultra G13D
-    "ACPI\\AURA6020",  # T6020 M2 Pro G14S
-    "ACPI\\AURA6021",  # T6021 M2 Max G14C
-    "ACPI\\AURA6022",  # T6022 M2 Ultra G14D
-    "ACPI\\AURA8122",  # T8122 M3 G15G
-    "ACPI\\AURA6030",  # T6030 M3 Pro G15S
-    "ACPI\\AURA6031",  # J516c M3 Max G15C
-    "ACPI\\AURA8132",  # T8132 M4 G16G
-    "ACPI\\AURA6040",  # T6040 M4 Pro G16S
-    "ACPI\\AURA6041",  # T6041 M4 Max G16C
-    "ACPI\\AURA8140",  # T8140 A18 Pro G17P
-    "ACPI\\AURA8171",  # J813 M5 Air G17G
-    "ACPI\\AURA8174",  # J704 M5 MBP G17G
-    "ACPI\\AURA6050",  # T6050 M5 Pro G17S
-    "ACPI\\AURA6051",  # T6050 M5 Max G17C
-    "ACPI\\AURA6052",  # T6050 M5 Ultra G17D
-    "ACPI\\AURA8151",  # J804 M6 G18G
-]
+EXPECTED_INF_GPUS = {
+    "ACPI\\AURA8101": "G13G",  # J313 M1
+    "ACPI\\AURA8112": "G14G",  # T8112 M2
+    "ACPI\\AURA6000": "G13S",  # T6000 M1 Pro
+    "ACPI\\AURA6001": "G13C",  # T6001 M1 Max
+    "ACPI\\AURA6002": "G13D",  # T6002 M1 Ultra
+    "ACPI\\AURA6020": "G14S",  # T6020 M2 Pro
+    "ACPI\\AURA6021": "G14C",  # T6021 M2 Max
+    "ACPI\\AURA6022": "G14D",  # T6022 M2 Ultra
+    "ACPI\\AURA8122": "G15G",  # T8122 M3
+    "ACPI\\AURA6030": "G15S",  # T6030 M3 Pro
+    "ACPI\\AURA6031": "G15C",  # J516c M3 Max
+    "ACPI\\AURA8132": "G16G",  # T8132 M4
+    "ACPI\\AURA6040": "G16S",  # T6040 M4 Pro
+    "ACPI\\AURA6041": "G16C",  # T6041 M4 Max
+    "ACPI\\AURA8140": "G17P",  # T8140 A18 Pro
+    "ACPI\\AURA8171": "G17G",  # J813 M5 Air
+    "ACPI\\AURA8174": "G17G",  # J704 M5 MBP
+    "ACPI\\AURA6050": "G17S",  # T6050 M5 Pro
+    "ACPI\\AURA6051": "G17C",  # T6050 M5 Max
+    "ACPI\\AURA6052": "G17D",  # T6050 M5 Ultra
+    "ACPI\\AURA8151": "G18G",  # J804 M6
+}
 
 
 def check_license_and_clean_room():
@@ -143,12 +144,44 @@ def check_built_inf_and_sys():
     if not inf_path.is_file() or inf_path.stat().st_size == 0:
         raise SystemExit(f"MISSING ARTIFACT: {inf_path}")
     inf_text = inf_path.read_text(errors="ignore")
-    for hwid in EXPECTED_INF_HWIDS:
-        if hwid not in inf_text:
-            raise SystemExit(f"MISSING HWID in built INF: {hwid}")
+    # Mu publishes AURAAGX0 as _HID and the GPU-specific ID as _CID.
+    # A tied feature score would let the generic hardware ID win again.
+    inf = configparser.ConfigParser(interpolation=None, strict=False, allow_no_value=True)
+    inf.read_string(inf_text)
+    models = {}
+    for token, entry in inf["Standard.NTarm64.10.0...26100"].items():
+        section, hwid = (part.strip() for part in entry.split(","))
+        name = inf["Strings"][token.strip("%")].strip('"')
+        score = int(inf[section + ".NT"]["FeatureScore"], 16)
+        if hwid.startswith(r"ACPI\NTAS6") and section != "AppleAgxWddm_Legacy":
+            raise SystemExit(f"{hwid} must retain the legacy install path")
+        models[hwid] = (name, score)
+    generic = "Apple Silicon AGX GPU"
+    fallback, fallback_score = models[r"ACPI\AURAAGX0"]
+    if fallback != generic:
+        raise SystemExit(f"Wrong fallback name: {fallback}")
+    for hwid, gpu in EXPECTED_INF_GPUS.items():
+        name, score = models[hwid]
+        if name != f"{generic} {gpu}" or score >= fallback_score:
+            raise SystemExit(f"{hwid}: expected {gpu} ahead of fallback, got {name} ({score:02X})")
+    # The legacy NTAS0024 publisher must never pick the unified start path.
+    legacy_name, legacy_score = models[r"ACPI\NTAS0024"]
+    if legacy_name != generic:
+        raise SystemExit(f"Wrong legacy fallback: {legacy_name}")
+    for chip in ("6000", "6001", "6002", "6020", "6021", "6022"):
+        name, score = models["ACPI\\NTAS" + chip]
+        if name != models["ACPI\\AURA" + chip][0] or score >= legacy_score:
+            raise SystemExit(f"Wrong legacy name or rank for T{chip}")
+    for suffix in ("", ".Services", ".HW", ".SoftwareSettings"):
+        legacy = dict(inf["AppleAgxWddm_Device.NT" + suffix])
+        specific = dict(inf["AppleAgxWddm_Legacy.NT" + suffix])
+        if not suffix:
+            del legacy["featurescore"], specific["featurescore"]
+        if specific != legacy:
+            raise SystemExit(f"Legacy install settings diverged in {suffix}")
     if "AURA6032" in inf_text:
         raise SystemExit("SCOPE VIOLATION: T6032 (AURA6032) must not be listed in INF")
-    print(f"[inf/sys] PASS: verified {len(EXPECTED_INF_HWIDS)}/21 ACPI HWIDs (AURA6032 absent) & {sys_path.stat().st_size} B ARM64 .sys")
+    print(f"[inf/sys] PASS: verified {len(EXPECTED_INF_GPUS)}/21 unified + 6 legacy ACPI model names and ranks (AURA6032 absent) & {sys_path.stat().st_size} B ARM64 .sys")
 
 
 def run_c_e2e():

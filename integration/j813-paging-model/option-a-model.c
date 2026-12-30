@@ -173,8 +173,8 @@ static NTSTATUS AgxwMemoryCopyShadowBytesToSourcePageLocked(PAGXW_ADAPTER Adapte
 static NTSTATUS AgxwMemoryCopySourceIntoShadowLocked(PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION_SOURCE_ALIAS *Alias,
     const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES], const AGXW_KERNEL_ALLOCATION *Backing)
 { (void)Adapter; (void)Alias; (void)SourcePa; (void)Backing; return STATUS_SUCCESS; }
-static VOID AgxwFlushShadowBackingForCpu(const AGXW_KERNEL_ALLOCATION *Backing, BOOLEAN Invalidate)
-{ (void)Backing; (void)Invalidate; }
+static VOID AgxwFlushShadowBackingForCpu(PAGXW_ADAPTER Adapter, const AGXW_KERNEL_ALLOCATION *Backing, BOOLEAN Invalidate)
+{ (void)Adapter; (void)Backing; (void)Invalidate; }
 static BOOLEAN AgxwAllocationSourcePagesMapped(const AGXW_ADAPTER *Adapter, const AGXW_ALLOCATION *Allocation,
     const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES])
 { (void)Adapter; (void)Allocation; (void)SourcePa; return TRUE; }
