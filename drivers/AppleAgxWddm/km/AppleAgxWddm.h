@@ -4584,6 +4584,9 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG DestroyAllocationErrorCount;
     volatile LONG DestroyAllocationLastErrorStatus;
     volatile LONG DestroyAllocationLastErrorArgs;
+    /* Set once, by the last step of a Remove that keeps this context: dxgkrnl's
+     * device handle is gone, no call may use it again. */
+    volatile LONG DxgkBoundaryClosed;
     /* High-resolution QPC-derived 100 ns timestamp when the current head
      * paging completion first entered the quiet window, bounding deferral
      * under sustained cross-process paging (appended strictly at tail). */
@@ -7729,6 +7732,7 @@ NTSTATUS AgxwSynchronizeDxgkInterrupt(
     _In_opt_ PVOID Context,
     _In_ ULONG MessageNumber,
     _Out_ PBOOLEAN ReturnValue);
+VOID AgxwCloseDxgkBoundary(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionQueueDpc(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionQueueServiceDpc(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionRetryDpc(_Inout_ PAGXW_ADAPTER Adapter);

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef AGXW_PROFILE_H
 #define AGXW_PROFILE_H
+#include <stddef.h>
 #include "agx_uat.h"
 
 /* Requested software geometry, not proof of connected hardware identity.
@@ -80,7 +81,14 @@ uint32_t agxw_profile_chip_id(const struct agxw_hardware_profile *profile);
 uint32_t agxw_profile_gpu_generation(const struct agxw_hardware_profile *profile);
 uint32_t agxw_profile_chip_variant(const struct agxw_hardware_profile *profile);
 uint32_t agxw_profile_t6050_variant_byte(const struct agxw_hardware_profile *profile);
-const char *agxw_profile_name(const struct agxw_hardware_profile *profile);
+/* KMTQAITYPE_GPUVERSION reserves 32 WCHARs including the terminator. */
+#define AGXW_ADAPTER_NAME_CCH 32u
+#define AGXW_ARCH_NAME_CCH 5u
+struct agxw_adapter_identity;
+int agxw_gpu_architecture(const struct agxw_adapter_identity *identity,
+                          wchar_t name[AGXW_ARCH_NAME_CCH]);
+void agxw_adapter_name(const struct agxw_adapter_identity *identity,
+                       wchar_t name[AGXW_ADAPTER_NAME_CCH]);
 int agxw_profile_in_driver_range(const struct agxw_hardware_profile *profile,
                                  uint64_t address, uint64_t size);
 int agxw_profile_user_range(const struct agxw_hardware_profile *profile,
