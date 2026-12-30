@@ -4266,7 +4266,8 @@ C_ASSERT(APPLE_DISPLAY_DIRECT_CARRY_MESSAGES < J813S_IRQ_RING_SIZE);
 
 /* U5: asked while the desktop still draws. Its frames on the panel and the vote
  * for a SoC sleep are no reasons against it: the stop ends both, and
- * AppleDisplayDirectOwnerRelease looks again. Only what no stop mends counts. */
+ * AppleDisplayDirectOwnerRelease looks again. Only what no stop mends counts,
+ * and all of that: a release that fails comes after the stop. */
 BOOLEAN AppleDisplayDirectOwnerHandoverReady(VOID)
 {
     PDIRECT_SESSION_RUN Run = J813sOwner;
@@ -4277,10 +4278,14 @@ BOOLEAN AppleDisplayDirectOwnerHandoverReady(VOID)
     J813sLock(Run);
     Ready = !Run->Stopped && !Run->Quiescing && !Run->Disowned &&
             !Run->Suspended && Run->SessionUsed && Run->Session != NULL &&
-            Run->Probe != NULL && !Run->Session->crashed &&
-            Run->Session->serviceable &&
+            Run->Probe != NULL &&
+            asi_direct_external_can_stop(&Run->External, Run->Session,
+                                         &Run->Owner) &&
             InterlockedCompareExchange(&Run->CrashPending, 0, 0) == 0 &&
-            !Run->C.S2rDartLost && J813sIrq.Carry == NULL;
+            !Run->C.S2rDartLost && !Run->C.S2rDartSnapPending &&
+            J813sIrq.Carry == NULL &&
+            (J813sIrq.Mailbox == NULL ||
+             InterlockedCompareExchange(&J813sIrq.Armed, 0, 0) == 1);
     J813sUnlock(Run);
     return Ready;
 }

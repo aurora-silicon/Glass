@@ -538,13 +538,16 @@ int asi_direct_session_init(struct asi_direct_session *session,
 /*
  * A driver update without a restart. The firmware runs on with this session:
  * its memory, page tables, message counters and mode stay exactly as they are,
- * and only the callbacks belong to a driver. `ready` answers whether the
- * session can change hands now: started, not crashed, the display domains
- * powered, no call outstanding, nobody else's surface on the panel. `detach`
+ * and only the callbacks belong to a driver. `sound` answers whether anything
+ * is wrong that no stop mends: not started, crashed, the display domains off, an
+ * answer owed, page tables that may be stale. `ready` answers whether the
+ * session can change hands now: sound, no call outstanding, nobody else's
+ * surface on the panel. `detach`
  * drops every pointer into the leaving driver; `adopt` binds the next one's and
  * refuses a board description that places the arena or the streams elsewhere,
  * or page table roots other than the session's own. Neither sends a message.
  */
+int asi_direct_session_sound(const struct asi_direct_session *session);
 int asi_direct_session_handover_ready(const struct asi_direct_session *session);
 int asi_direct_session_detach(struct asi_direct_session *session);
 int asi_direct_session_adopt(struct asi_direct_session *session,

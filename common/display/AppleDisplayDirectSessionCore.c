@@ -1248,21 +1248,30 @@ int asi_direct_session_init(struct asi_direct_session *session,
 
 /* ---- A driver update without a restart ---- */
 
-int asi_direct_session_handover_ready(const struct asi_direct_session *s)
+int asi_direct_session_sound(const struct asi_direct_session *s)
 {
     if (s == NULL || !s->started || !s->serviceable || s->crashed ||
         s->stopped_early || s->step != ASI_DIRECT_STEP_RUNNING ||
         s->s2r_state != ASI_DIRECT_S2R_RUNNING || s->dart_stopped != 0 ||
-        s->dark_slots != 0 || s->owed.active || s->open_swap_id != 0 ||
+        s->dark_slots != 0 || !s->dcpep.initialized || s->dcpep.channel_dirty ||
+        !s->rtkit.rtkit.booted || s->rtkit.rtkit.crashed)
+        return 0;
+    for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
+        if (!s->dart[i].initialized || s->dart[i].faulted)
+            return 0;
+    }
+    return 1;
+}
+
+int asi_direct_session_handover_ready(const struct asi_direct_session *s)
+{
+    if (!asi_direct_session_sound(s) || s->owed.active || s->open_swap_id != 0 ||
         s->burst_batch_now != 0 || s->scanout_opaque != NULL ||
-        !s->dcpep.initialized || s->dcpep.call_pending != 0 ||
-        s->dcpep.in_callback != 0 || s->dcpep.channel_dirty ||
-        !s->rtkit.rtkit.booted || s->rtkit.rtkit.crashed ||
+        s->dcpep.call_pending != 0 || s->dcpep.in_callback != 0 ||
         s->client.prop_open)
         return 0;
     for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
-        if (!s->dart[i].initialized || s->dart[i].faulted ||
-            s->streams[i].range_pending)
+        if (s->streams[i].range_pending)
             return 0;
     }
     return 1;
