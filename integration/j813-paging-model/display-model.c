@@ -8,6 +8,8 @@
  * AgxwDereferenceDisplayPhysicalPagesLocked. Every DART removal and every
  * release is logged in order. Part 3, step 5.
  */
+#include "agxw_video_plane.h"
+
 KIRQL model_irql = PASSIVE_LEVEL;
 int model_lock_depth;
 
@@ -87,12 +89,4 @@ static BOOLEAN AgxwDisplayPendingPush(PAGXW_ADAPTER Adapter, uint32_t SwapId,
     (void)Adapter; (void)SwapId; (void)Surface; (void)PrimaryAddress;
     (void)Generation; (void)SetAddressFlags; (void)ScanoutBasePa; (void)MpoState;
     return FALSE;
-}
-static VOID AgxwDisplayReleaseFlipSlot(PAGXW_DISPLAY_FLIP_SLOT Slot)
-{
-    if (Slot == NULL) return;
-    Slot->View.Allocation = NULL;
-    Slot->Generation = 0u;
-    (VOID)InterlockedExchange(&Slot->Ready, 0);
-    (VOID)InterlockedExchange(&Slot->Busy, 0);
 }

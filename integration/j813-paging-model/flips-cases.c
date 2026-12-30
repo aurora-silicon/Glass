@@ -250,7 +250,7 @@ static void complete_slot(unsigned k)
     A->DisplayFlipDisplayedAddress = slot->PrimaryAddress.QuadPart;
     A->DisplayFlipDisplayedAddressValid = 1;
     A->DisplayFlipCompletedGeneration = (LONG64)slot->Generation;
-    AgxwDisplayReleaseFlipSlot(slot);
+    AgxwDisplayReleaseFlipSlot(A, slot);
     if (allocation != NULL) AgxwDereferenceDisplayAllocation(A, allocation);
 }
 
@@ -282,7 +282,7 @@ static void complete_slot_mpo(unsigned k)
         A->DisplayFlipDisplayedAddress = slot->PrimaryAddress.QuadPart;
         A->DisplayFlipDisplayedAddressValid = 1;
     }
-    AgxwDisplayReleaseFlipSlot(slot);
+    AgxwDisplayReleaseFlipSlot(A, slot);
     if (allocation != NULL) AgxwDereferenceDisplayAllocation(A, allocation);
     M.irql = PASSIVE_LEVEL;
     publish_latched_mpo(A, &state, gen, flags);
@@ -877,7 +877,7 @@ static void case_older_present_pending(void)
     HANDLE allocation = last->View.Allocation;
     A->DisplayPendingPresent.InUse = 1;
     A->DisplayPendingPresent.Generation = last->Generation;
-    AgxwDisplayReleaseFlipSlot(last);
+    AgxwDisplayReleaseFlipSlot(A, last);
     AgxwDereferenceDisplayAllocation(A, allocation);
     vblanks(3);
     unsigned early = reports(REPORT_LEGACY, faddr(8));
