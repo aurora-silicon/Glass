@@ -4880,15 +4880,25 @@ VOID AppleDisplayDirectOwnerFlipCommit(_In_ BOOLEAN Drawn)
     J813sUnlock(Run);
 }
 
+/* Windows asks for a stop once, and the restore is a swap: its completion comes
+ * a frame or more after it was sent (J815: none yet after 44 ms). A limit for
+ * a display that never answers, far above any frame. */
+#define J813S_QUIESCE_WAIT_US UINT64_C(1000000)
+#define J813S_QUIESCE_STEP_100NS 10000LL /* 1 ms */
+
 /* PASSIVE_LEVEL, no display lock held. Existing holders cannot create new
  * work after Quiescing; service, callbacks, Retired and Unmap remain alive.
- * A retry is a poll of one retained restore transaction, not a new present. */
+ * A retry is a poll of one retained restore transaction, not a new present.
+ * The service thread takes the completion, so the lock is free in between. */
 NTSTATUS AppleDisplayDirectOwnerQuiesce(VOID)
 {
     PDIRECT_SESSION_RUN Run = J813sOwner;
+    LARGE_INTEGER Step;
+    uint64_t Start;
     int Core;
     ULONG Attempt;
     int Status;
+    int Waits;
     
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_DEVICE_STATE;
@@ -4912,7 +4922,9 @@ NTSTATUS AppleDisplayDirectOwnerQuiesce(VOID)
     }
     J813sUnlock(Run);
     
-    for (Attempt = 0; Attempt < 2; Attempt++) {
+    Step.QuadPart = -J813S_QUIESCE_STEP_100NS;
+    Start = J813sNowUs(NULL);
+    for (Attempt = 0;; Attempt++) {
         J813sLock(Run);
         Run->Quiescing = TRUE;
         if (Run->Cursor.Ready) {
@@ -4928,14 +4940,22 @@ NTSTATUS AppleDisplayDirectOwnerQuiesce(VOID)
             ? (Run->External.restore_complete ? 0 : ASI_DIRECT_SESSION_ERR_BUSY)
             : asi_direct_external_quiesce(&Run->External, Run->Session,
                                        &Run->Owner);
-        InterlockedExchange(&Run->Dirty, 1);
+        Waits = !Run->Stopped &&
+                asi_direct_external_quiesce_waits(&Run->External);
         J813sUnlock(Run);
         /* Callback delivery is outside the owner mutex. Its consumption can
          * release an otherwise empty external lease; check once afterward. */
         J813sDeliver(Run);
-        if (Core == 0) return STATUS_SUCCESS;
+        if (Core == 0) break;
+        if (Attempt == 0) continue;
+        if (!Waits || J813sNowUs(NULL) - Start >= J813S_QUIESCE_WAIT_US)
+            break;
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &Step);
     }
-    return STATUS_DEVICE_BUSY;
+    /* Only now: the service thread writes a wanted record to the registry
+     * before it reads the next message, and the completion would wait for it. */
+    InterlockedExchange(&Run->Dirty, 1);
+    return Core == 0 ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
 }
 
 NTSTATUS AppleDisplayDirectOwnerTryStop(VOID)
