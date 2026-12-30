@@ -87,4 +87,9 @@ int asi_direct_external_quiesce(struct asi_direct_external *b,
     struct asi_direct_session *s, struct asi_direct_owner *o);
 int asi_direct_external_stop_ready(struct asi_direct_external *b,
     struct asi_direct_owner *o);
+/* Asked while frames are still shown, changes nothing: 1 unless something is
+ * already there that makes quiesce, stop_ready or asi_direct_owner_save refuse
+ * whatever happens until then. A frame on its way is no such thing. */
+int asi_direct_external_can_stop(const struct asi_direct_external *b,
+    const struct asi_direct_session *s, const struct asi_direct_owner *o);
 #endif

@@ -5065,6 +5065,55 @@ static void run_handover(const char *dir, int flips)
     CHECK(sim.violations == 0 && session.cpu_writes_refused == 0);
 }
 
+/* U5: one lasting fault at a time, each of which the release would refuse after
+ * the stop: the question asked before the stop has to see it. And what only
+ * lasts a moment, which it must not mistake for one. */
+static void check_can_stop(struct asi_direct_external *b, struct asi_direct_owner *o)
+{
+    static struct asi_direct_session kept;
+    static struct asi_direct_owner kept_owner;
+    static struct asi_direct_external kept_b;
+
+    kept = session;
+    kept_owner = *o;
+    kept_b = *b;
+#define CAN(change, expected)                                            \
+    do {                                                                 \
+        change;                                                          \
+        CHECK(asi_direct_external_can_stop(b, &session, o) == expected); \
+        session = kept;                                                  \
+        *o = kept_owner;                                                 \
+        *b = kept_b;                                                     \
+    } while (0)
+    CAN((void)0, 1);
+    CAN(session.started = 0, 0);
+    CAN(session.serviceable = 0, 0);
+    CAN(session.crashed = 1, 0);
+    CAN(session.stopped_early = 1, 0);
+    CAN(session.step = ASI_DIRECT_STEP_RUNNING - 1, 0);
+    CAN(session.s2r_state = ASI_DIRECT_S2R_FAULTED, 0);
+    CAN(session.s2r_state = ASI_DIRECT_S2R_REFUSED_OFF, 0);
+    CAN(session.dart_stopped = ASI_DIRECT_STOP_TIMEOUT, 0);
+    CAN(session.dark_slots = 2, 0);
+    CAN(session.dcpep.initialized = 0, 0);
+    CAN(session.dcpep.channel_dirty = 1, 0);
+    CAN(session.rtkit.rtkit.booted = 0, 0);
+    CAN(session.rtkit.rtkit.crashed = 1, 0);
+    CAN(session.dart[ASI_DIRECT_STREAM_PIODMA].faulted = 1, 0);
+    CAN(session.dart[ASI_DIRECT_STREAM_SCANOUT].initialized = 0, 0);
+    CAN(o->panel_on = 0, 0);
+    CAN(o->surface_attached = 0, 0);
+    CAN(b->closed = 1, 0);
+    CAN(b->closing = 1, 0);
+    CAN(session.dcpep.call_pending = 1, 1);
+    CAN(session.streams[ASI_DIRECT_STREAM_SCANOUT].range_pending = 1, 1);
+    /* Only the acquire of a frame path nobody uses yet minds these. */
+    CAN(o->attach.completed = 0, b->active);
+    CAN(o->flip.degraded = 1, b->active);
+    CAN(o->first_failure_kind = ASI_DIRECT_FAILURE_ATTACH, b->active);
+#undef CAN
+}
+
 /* U5, U14: the desktop shows its own frames when the update begins. The stop
  * takes them off the panel and out of the DART; then the session can go. Four
  * drivers one after another: nothing of a frame path stays for the next. */
@@ -5111,6 +5160,7 @@ static void run_handover_from_frames(void)
 
     for (unsigned n = 0; n < 4u; n++) {
         asi_direct_external_init(&b[n]);
+        check_can_stop(&b[n], &owner[n]);
         CHECK(asi_direct_external_acquire(&b[n], &session, &owner[n]) == 0);
         for (unsigned k = 0; k < 2u; k++) {
             CHECK(asi_direct_external_map(&b[n], ext_expected[k].pages, EXT_PAGES,
@@ -5121,6 +5171,7 @@ static void run_handover_from_frames(void)
         for (unsigned k = 0; k < 2u; k++) {
             CHECK(external_submit(&b[n], token[k], owner[n].saved_nits, &id) == 0);
             check_kept(); /* a frame on its way */
+            check_can_stop(&b[n], &owner[n]);
             serve(20000);
             CHECK(asi_direct_external_event(&b[n], &e) && e.swap_id == id &&
                   b[n].current == token[k]);
@@ -5129,6 +5180,12 @@ static void run_handover_from_frames(void)
         check_kept();
         CHECK(asi_direct_external_stop_ready(&b[n], &owner[n]) ==
               ASI_DIRECT_SESSION_ERR_BUSY);
+        /* U5: the screen went dark: not now, and again once it is lit. */
+        CHECK(asi_direct_external_panel_power(&b[n], &owner[n], &gate[n], 0) == 0);
+        CHECK(!asi_direct_external_can_stop(&b[n], &session, &owner[n]));
+        CHECK(asi_direct_external_panel_power(&b[n], &owner[n], &gate[n], 1) == 0);
+        serve(20000);
+        check_can_stop(&b[n], &owner[n]);
 
         CHECK(asi_direct_external_quiesce(&b[n], &session, &owner[n]) ==
               ASI_DIRECT_SESSION_ERR_BUSY);

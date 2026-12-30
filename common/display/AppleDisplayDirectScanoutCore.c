@@ -894,3 +894,13 @@ int asi_direct_external_stop_ready(struct asi_direct_external *b,
     o->surface_physical = b->restore_physical;
     return 0;
 }
+int asi_direct_external_can_stop(const struct asi_direct_external *b,
+    const struct asi_direct_session *s, const struct asi_direct_owner *o)
+{
+    if (b == NULL || o == NULL || !asi_direct_session_sound(s) ||
+        b->closed || b->closing || !o->panel_on || !o->surface_attached)
+        return 0;
+    /* Not in use: the quiesce acquires it first. */
+    return b->active || (o->attach.completed && !o->flip.degraded &&
+                         o->first_failure_kind == 0);
+}
