@@ -63,6 +63,8 @@
 #define AGXW_G17R_HANDOFF_JOURNAL 16
 #define AGXW_G17R_PAYLOAD_MAX 1024u
 #define AGXW_G17R_TABLES 4096u
+/* U9: how long a stop waits for the GPU's quiet state before a hand-over. */
+#define AGXW_G17R_HANDOVER_WAIT_100NS 20000000ull
 /* Slots 1..63 are live device VMs (indexed by VmId); 64..127 hold the jobs of
  * destroyed devices, still serviced by the poll until reboot (fix 2). */
 #define AGXW_G17R_RETAINED 64u
@@ -5734,6 +5736,39 @@ PVOID AgxwG17RenderPrewarmUmaChunksUnlocked(PAGXW_ADAPTER Adapter,
     return (PVOID)head;
 }
 
+/* DeviceLock held: takes empty chunks off the pool until KeepCap slabs are left;
+ * the caller frees the list without the lock. */
+static AGXW_G17_UMA_CHUNK *AgxwG17rUmaTakeEmptyLocked(AGXW_G17R_STATE *St, ULONG KeepCap,
+                                                      ULONG *Slabs)
+{
+    AGXW_G17_UMA_CHUNK *trimHead = NULL;
+    ULONG trimSlabs = 0u;
+
+    while (St->UmaFreeCount > KeepCap && !IsListEmpty(&St->UmaEmptyChunks))
+    {
+        PLIST_ENTRY entry = RemoveTailList(&St->UmaEmptyChunks);
+        AGXW_G17_UMA_CHUNK *chunk = CONTAINING_RECORD(entry, AGXW_G17_UMA_CHUNK, PoolLink);
+
+        chunk->OnPoolList = FALSE;
+        if (St->UmaFreeCount >= chunk->SlabCount)
+            St->UmaFreeCount -= chunk->SlabCount;
+        else
+            St->UmaFreeCount = 0u;
+        chunk->PoolLink.Flink = (PLIST_ENTRY)trimHead;
+        chunk->PoolLink.Blink = NULL;
+        trimHead = chunk;
+        trimSlabs += chunk->SlabCount;
+    }
+    if (trimSlabs != 0u)
+    {
+        (VOID)InterlockedExchangeAdd(&St->UmaAvailSlabs, -(LONG)trimSlabs);
+        (VOID)InterlockedExchangeAdd(&St->UmaSlabsLive, -(LONG)trimSlabs);
+        (VOID)InterlockedExchangeAdd(&St->UmaSlabsFreed, (LONG)trimSlabs);
+    }
+    *Slabs = trimSlabs;
+    return trimHead;
+}
+
 VOID AgxwG17RenderFreePrewarmedUmaChunksUnlocked(PVOID ChunkList)
 {
     AGXW_G17_UMA_CHUNK *chunk = (AGXW_G17_UMA_CHUNK *)ChunkList;
@@ -6013,26 +6048,9 @@ static VOID AgxwG17rUmaPrewarmThreadProc(_In_ PVOID Context)
                         LONG inUse = AgxwG17rUmaInUseSlabs(st);
                         ULONG keepCap = (inUse < 512L) ? 256u : AGXW_G17R_UMA_POOL_IDLE_MAX;
 
-                        while (st->UmaFreeCount > keepCap && !IsListEmpty(&st->UmaEmptyChunks))
-                        {
-                            PLIST_ENTRY entry = RemoveTailList(&st->UmaEmptyChunks);
-                            AGXW_G17_UMA_CHUNK *chunk =
-                                CONTAINING_RECORD(entry, AGXW_G17_UMA_CHUNK, PoolLink);
-                            chunk->OnPoolList = FALSE;
-                            if (st->UmaFreeCount >= chunk->SlabCount)
-                                st->UmaFreeCount -= chunk->SlabCount;
-                            else
-                                st->UmaFreeCount = 0u;
-                            chunk->PoolLink.Flink = (PLIST_ENTRY)trimHead;
-                            chunk->PoolLink.Blink = NULL;
-                            trimHead = chunk;
-                            trimSlabs += chunk->SlabCount;
-                        }
+                        trimHead = AgxwG17rUmaTakeEmptyLocked(st, keepCap, &trimSlabs);
                         if (trimSlabs != 0u)
                         {
-                            (VOID)InterlockedExchangeAdd(&st->UmaAvailSlabs, -(LONG)trimSlabs);
-                            (VOID)InterlockedExchangeAdd(&st->UmaSlabsLive, -(LONG)trimSlabs);
-                            (VOID)InterlockedExchangeAdd(&st->UmaSlabsFreed, (LONG)trimSlabs);
                             (VOID)InterlockedExchangeAdd(&st->UmaBgTrimSlabs, (LONG)trimSlabs);
                             (VOID)InterlockedExchange(&st->JournalDirty, 1);
                         }
@@ -8977,6 +8995,9 @@ static NTSTATUS AgxwG17rSocReleaseLocked(AGXW_G17R_STATE *St)
 
     if (!AgxwG17rSocHeld(St))
         return STATUS_SUCCESS;
+    /* U10: held for the next driver, this one uses it no more. */
+    if (InterlockedCompareExchange(&St->Adapter->G17HandoverHold, 0, 0) != 0)
+        return STATUS_DEVICE_BUSY;
     start = KeQueryInterruptTime();
     result = AgxwG17SessionSocReleaseLocked(St->Adapter);
     if (result == AGXW_G17_SOC_COLD)
@@ -13442,4 +13463,232 @@ VOID AgxwG17RenderOnEngineFState(PAGXW_ADAPTER Adapter, UINT FState)
         if (InterlockedCompareExchange(&st->Outstanding, 0, 0) == 0)
             (VOID)InterlockedExchange64(&st->LastBoostWorkTime, 0);
     }
+}
+
+/* ---- A driver update without a restart (FAILURE-MODES-live-update.md) ------------------ */
+
+VOID AgxwG17RenderHandoverSizes(uint32_t *Job, uint32_t *Tables)
+{
+    *Job = (uint32_t)sizeof(struct agxw_g17_job);
+    *Tables = (uint32_t)(AGXW_G17R_TABLES * sizeof(AGXW_G17R_TABLE));
+}
+
+_Use_decl_annotations_
+PVOID AgxwG17RenderHandoverState(PAGXW_ADAPTER Adapter, SIZE_T *Bytes)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    *Bytes = st != NULL ? sizeof(*st) : 0u;
+    return st;
+}
+
+/* DeviceLock held (U5): a session another driver can go on with. */
+static BOOLEAN AgxwG17rHandoverReadyLocked(AGXW_G17R_STATE *St)
+{
+    return St->Boot != NULL && St->SharedContext != 0u && St->Tables != NULL &&
+           InterlockedCompareExchange(&St->PowerSuspended, 0, 0) == 0 &&
+           InterlockedCompareExchange(&St->Lost, 0, 0) == 0 &&
+           AgxwG17SessionHandoverReadyLocked(St->Adapter);
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwG17RenderHandoverReady(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    BOOLEAN ready;
+
+    if (st == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    ready = AgxwG17rHandoverReadyLocked(st);
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    return ready;
+}
+
+/* DeviceLock held, one try. No client's root stays published (U19): the shared
+ * context names the empty root, which goes along. */
+static NTSTATUS AgxwG17rHandoverHoldLocked(AGXW_G17R_STATE *St)
+{
+    int result;
+
+    if (!AgxwG17rHandoverReadyLocked(St))
+        return STATUS_INVALID_DEVICE_STATE;
+    if (AgxwG17rSocBusyLocked(St))
+        return STATUS_DEVICE_BUSY;
+    if (St->Boot->current_effort != 0u)
+    {
+        (VOID)agxw_g17_boot_set_effort(St->Boot, 0u);
+        return STATUS_DEVICE_BUSY; /* the firmware is given its time to see it */
+    }
+    if (!AgxwG17rIdlePollLocked(St, KeQueryInterruptTime()))
+        return STATUS_INVALID_DEVICE_STATE;
+    if (St->SharedJob != NULL && !agxw_g17_job_handoff_ready(St->SharedJob))
+        return STATUS_DEVICE_BUSY;
+    result = AgxwG17rRetractActiveLocked(St, AGXW_G17_DDI_SERVICE, 0);
+    if (result != 0)
+        return result == AGXW_G17_BOOT_ERR_BUSY ? STATUS_DEVICE_BUSY
+                                                : STATUS_INVALID_DEVICE_STATE;
+    return AgxwG17SessionHandoverHoldLocked(St->Adapter);
+}
+
+/* PASSIVE, no lock held, in a stop whose completion thread is closed (U9): up
+ * to 2 s for the quiet state a SoC sleep waits for too. Failure leaves the
+ * session as it was, for the usual stop. */
+_Use_decl_annotations_
+NTSTATUS AgxwG17RenderHandoverHold(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    const ULONGLONG deadline = KeQueryInterruptTime() + AGXW_G17R_HANDOVER_WAIT_100NS;
+    LARGE_INTEGER step;
+    NTSTATUS status;
+
+    if (st == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+    step.QuadPart = -50000ll; /* 5 ms */
+    for (;;)
+    {
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+        status = AgxwG17rHandoverHoldLocked(st);
+        ExReleasePushLockExclusive(&Adapter->DeviceLock);
+        KeLeaveCriticalRegion();
+        if (status != STATUS_DEVICE_BUSY || KeQueryInterruptTime() >= deadline)
+            return status;
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &step);
+    }
+}
+
+/* PASSIVE, no lock held, behind every callback of this driver: the shared job,
+ * the empty root and the client page tables leave. Nothing here frees memory
+ * the firmware may know. */
+_Use_decl_annotations_
+NTSTATUS AgxwG17RenderHandoverRelease(PAGXW_ADAPTER Adapter, PAGXW_G17_HANDOVER Out)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    AGXW_G17_UMA_CHUNK *empty = NULL, *deferred = NULL;
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONGLONG deadline;
+    ULONG slabs = 0u;
+
+    if (st == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+    /* A flush reads the job without the lock. What waits is written now; then
+     * this function owns the flush and never gives it back. */
+    AgxwG17RenderFlushJournal(Adapter);
+    deadline = KeQueryInterruptTime() + AGXW_G17R_HANDOVER_WAIT_100NS;
+    while (InterlockedCompareExchange(&st->FlushOwner, 1, 0) != 0)
+        if (!AgxwG17rDrained(&st->FlushOwner, deadline))
+            return STATUS_DEVICE_BUSY;
+
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    if (!AgxwG17rHandoverReadyLocked(st) || !AgxwG17rSocHeld(st) || st->ActiveSlot != 0u ||
+        st->InflightSlot != 0u || st->PendingCount != 0u ||
+        InterlockedCompareExchange(&st->Outstanding, 0, 0) != 0 ||
+        InterlockedCompareExchange(&st->TaWatchActive, 0, 0) != 0 ||
+        (st->SharedJob != NULL &&
+         (st->EmptyRootCpu == NULL ||
+          agxw_g17_job_handover_detach(st->SharedJob) != AGXW_G17_JOB_OK)))
+        status = STATUS_INVALID_DEVICE_STATE;
+    else
+    {
+        Out->Job = st->SharedJob;
+        Out->EmptyRoot = st->EmptyRoot;
+        Out->EmptyRootCpu = st->EmptyRootCpu;
+        Out->TtbatPublished = st->TtbatPublished ? 1u : 0u;
+        Out->Tables = st->Tables;
+        Out->TableCount = st->TableCount;
+        for (ULONG v = 0u; v < AGXW_G17R_SLOTS; v++)
+            st->Vm[v].Job = NULL;
+        st->TaWatchJob = NULL;
+        st->PersistJob = NULL;
+        st->TibJob = NULL;
+        st->SharedJob = NULL;
+        st->Tables = NULL;
+        st->TableCount = 0u;
+        st->TableFreeCount = 0u;
+        st->EmptyRootCpu = NULL;
+        st->Boot = NULL;
+        empty = AgxwG17rUmaTakeEmptyLocked(st, 0u, &slabs);
+        deferred = st->UmaDeferredFreeHead;
+        st->UmaDeferredFreeHead = NULL;
+    }
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    AgxwG17RenderFreePrewarmedUmaChunksUnlocked(empty);
+    AgxwG17RenderFreePrewarmedUmaChunksUnlocked(deferred);
+    return status;
+}
+
+/* PASSIVE, no lock held, after AgxwG17RenderInitialize of the next driver: the
+ * job goes on parked, as between two clients, and the first submit hands it to
+ * its VM. Every table is free again; the first one used flushes (U19). */
+_Use_decl_annotations_
+NTSTATUS AgxwG17RenderHandoverAdopt(PAGXW_ADAPTER Adapter, const AGXW_G17_HANDOVER *In)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    AGXW_G17R_TABLE *fresh = NULL;
+    struct agxw_g17_job *job = (struct agxw_g17_job *)In->Job;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (st == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL || In->Tables == NULL ||
+        In->TableCount > AGXW_G17R_TABLES || (job != NULL && In->EmptyRootCpu == NULL))
+        return STATUS_INVALID_DEVICE_STATE;
+    if (job != NULL)
+    {
+        st->PendingQueue = (AGXW_G17R_PENDING_SUBMIT *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, AGXW_G17R_PENDING_GLOBAL * sizeof(AGXW_G17R_PENDING_SUBMIT),
+            AGXW_G17R_TAG);
+        st->SharedObjects = (struct agxw_g17_vm_object *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, AGXW_G17R_OBJECTS * sizeof(struct agxw_g17_vm_object),
+            AGXW_G17R_TAG);
+        st->SharedCheckPages = (uint64_t *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, AGXW_G17R_OBJECT_PAGES * sizeof(uint64_t), AGXW_G17R_TAG);
+        st->SharedCheckJournal = (struct ntasi_agx_uat_path_snapshot *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED,
+            AGXW_G17R_OBJECT_PAGES * sizeof(struct ntasi_agx_uat_path_snapshot), AGXW_G17R_TAG);
+        if (st->PendingQueue == NULL || st->SharedObjects == NULL ||
+            st->SharedCheckPages == NULL || st->SharedCheckJournal == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    if (st->SharedJob != NULL || st->TableCount != 0u || st->EmptyRootCpu != NULL ||
+        (job != NULL && agxw_g17_job_handover_adopt(job, st->Boot, &st->JobOps, st->GfxData) !=
+                            AGXW_G17_JOB_OK))
+        status = STATUS_INVALID_DEVICE_STATE;
+    else
+    {
+        fresh = st->Tables;
+        st->Tables = (AGXW_G17R_TABLE *)In->Tables;
+        st->TableCount = In->TableCount;
+        st->TableFreeCount = In->TableCount;
+        st->TableFreeTlbiNeeded = TRUE;
+        for (ULONG i = 0u; i < st->TableCount; i++)
+        {
+            st->Tables[i].OwnerProcess = NULL;
+            st->Tables[i].Free = TRUE;
+            st->Tables[i].Reachable = FALSE;
+            AgxwG17rTableHashInsertLocked(st, i, st->Tables[i].Physical);
+        }
+        st->EmptyRoot = In->EmptyRoot;
+        st->EmptyRootCpu = (PUCHAR)In->EmptyRootCpu;
+        st->TtbatPublished = In->TtbatPublished != 0u;
+        if (job != NULL)
+        {
+            st->PublishedJobSeen = TRUE;
+            st->SharedJob = job;
+            st->SharedObjectCount =
+                AgxwG17rCollectObjects(Adapter, job, st->SharedObjects, AGXW_G17R_OBJECTS);
+            AgxwG17rParkSharedJobLocked(st, 0u);
+        }
+    }
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    if (fresh != NULL)
+        ExFreePoolWithTag(fresh, AGXW_G17R_TAG);
+    return status;
 }
