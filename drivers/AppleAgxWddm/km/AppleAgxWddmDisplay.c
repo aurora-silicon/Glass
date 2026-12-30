@@ -7117,13 +7117,15 @@ NTSTATUS AgxwGetMultiPlaneOverlayCaps(
     AGXW_VIDEO_COUNT(adapter, caps_queries);
     if (AgxwVideoPlaneOffered(adapter)) {
         /* One YUV plane under the desktop. DCP scales it: at most four times
-         * larger or half the size. */
+         * larger or half the size. Both factors are the size on the screen
+         * divided by the size of the video, so the lower limit is a fraction;
+         * with a value above 1 Windows turns down an unscaled video too. */
         Caps->MaxPlanes = 2;
         Caps->MaxYUVPlanes = 1;
         Caps->OverlayCaps.StretchYUV = 1;
         Caps->OverlayCaps.BilinearFilter = 1;
         Caps->MaxStretchFactor = 4.0f;
-        Caps->MaxShrinkFactor = 2.0f;
+        Caps->MaxShrinkFactor = 0.5f;
     }
     adapter->VideoPlane.Record.caps_planes = Caps->MaxPlanes;
     return STATUS_SUCCESS;
