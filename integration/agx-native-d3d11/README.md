@@ -86,6 +86,8 @@ Build the probes from the Glass root with LLVM MinGW.
 ```sh
 aarch64-w64-mingw32-clang++ -std=c++17 -O2 -Wall -Wextra -Werror -static \
   integration/agx-native-d3d11/readback.cpp -o readback.exe -ld3d11 -Wl,--no-insert-timestamp
+aarch64-w64-mingw32-clang++ -std=c++17 -O2 -Wall -Wextra -Werror -static \
+  integration/agx-native-d3d11/paging.cpp -o paging.exe -ld3d11 -Wl,--no-insert-timestamp
 make -C gpu/vkprobe TOOLCHAIN="$(dirname "$(command -v aarch64-w64-mingw32-clang)")" \
   d3d11probe-arm64.exe vkprobe-arm64.exe
 ```
@@ -95,6 +97,7 @@ application-local graphics DLLs. Retain the logs and check each exit code.
 
 ```powershell
 .\readback.exe > readback.txt 2>&1
+.\paging.exe > paging.txt 2>&1
 .\d3d11probe-arm64.exe --system-hardware > d3d11.txt 2>&1
 .\vkprobe-arm64.exe > vulkan.txt 2>&1
 ```
@@ -105,6 +108,15 @@ application-local graphics DLLs. Retain the logs and check each exit code.
 * Expect feature level 11.0 or higher and `driver_command_lists=0`.
   The probe checks all 33,153 pixels at each step. Red must survive recording
   a blue clear until command-list execution. Blue must then read back.
+* Require two simultaneous hardware clients in `paging.txt`, 192 copies per
+  client, 54,777,792 verified bytes each and a positive overlap. Each client
+  releases the source textures before mapping the staging copies. This checks
+  allocation reuse and row pitch. It does not measure the paging deadline.
+* With a matching Mesa build that implements driver command lists, also run
+  `./readback.exe --native-lists > native-lists.txt 2>&1`. Require
+  `driver_command_lists=1` with the same pixel checks. This requests
+  `AURORA_D3D11_NATIVE_COMMAND_LISTS=1` in the probe process only. Repeat
+  the plain probe in a fresh process to confirm the default remains zero.
 * Verify all 64 compute outputs and eight raster samples. Check Vulkan
   enumeration separately and run the D3D12 gates if packaged.
 * Repeat desktop movement and swap-chain presents. Record refresh rate,

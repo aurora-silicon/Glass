@@ -4486,9 +4486,10 @@ typedef struct _AGXW_ADAPTER {
     /* Current PKTHREAD running AgxwCompletionHardwarePollExecutePass (NULL
      * when idle); lets waits detect self-execution on the completion worker. */
     volatile PVOID HardwareCompletionPollOwnerThread;
-    /* Interrupt-time timestamp (100 ns units) of the newest BuildPagingBuffer
-     * operation so CompletionThread does not fire DMA_COMPLETED ahead of
-     * dxgmms2's trailing CPU-only ops or monitored-fence attachment. */
+    /* High-resolution QPC-derived timestamp (100 ns units) of the newest
+     * BuildPagingBuffer / paging-submit activity so CompletionThread does not
+     * fire DMA_COMPLETED ahead of dxgmms2's trailing CPU-only ops or
+     * monitored-fence attachment. */
     volatile LONG64 PagingLastActivityTick;
     /* Overflow entries beyond the frozen 64-slot PagingCtxReg[] so high
      * device-count sessions never drop companion contexts to UNKNOWN. */
@@ -4595,6 +4596,12 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG G17HandoverHold;
     struct _AGXW_HANDOVER_RECORD *Handover;
     LONG HandoverStatus; /* not a success: Handover must not be started from */
+    /* High-resolution QPC-derived 100 ns timestamp when the current unheld
+     * head paging completion first became eligible for quiet-window deferral,
+     * bounding deferral under sustained cross-process paging (0 when empty,
+     * non-paging at head, or held behind an older G17 render; appended
+     * strictly at tail). */
+    volatile LONG64 PagingHeadSinceTick;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* What the GPU half leaves for the next driver. Everything it points to is
@@ -5108,6 +5115,9 @@ _Static_assert((FIELD_OFFSET(AGXW_ADAPTER, ShadowCopyWbPages) & 7u) == 0u,
                "AGXW_ADAPTER shadow copy breakdown 64-bit interlocked alignment");
 _Static_assert((FIELD_OFFSET(AGXW_ADAPTER, DeviceCreateLastFailTime) & 7u) == 0u,
                "AGXW_ADAPTER G15H 64-bit interlocked alignment");
+_Static_assert((FIELD_OFFSET(AGXW_ADAPTER, PagingLastActivityTick) & 7u) == 0u &&
+                   (FIELD_OFFSET(AGXW_ADAPTER, PagingHeadSinceTick) & 7u) == 0u,
+               "AGXW_ADAPTER paging quiet-window 64-bit interlocked alignment");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bc18u &&
                    (FIELD_OFFSET(AGXW_ADAPTER, RefusedFences) & 7u) == 0u,

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Run in the interactive Windows session with no application-local DLLs.
-// Exercise private RT allocation and runtime-emulated deferred command lists.
+// Exercise private RT allocation and both command-list implementations.
 #include <windows.h>
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <cstdio>
+#include <cstring>
 
 using Microsoft::WRL::ComPtr;
 
@@ -13,8 +14,18 @@ using Microsoft::WRL::ComPtr;
     if (FAILED(result)) { std::printf("FAIL %s hr=%08lx\n", #call, result); return 1; } \
 } while (0)
 
-int main()
+int main(int argc, char **argv)
 {
+    const bool native = argc == 2 && std::strcmp(argv[1], "--native-lists") == 0;
+    if (argc != 1 && !native) {
+        std::puts("Usage: readback.exe [--native-lists]");
+        return 2;
+    }
+    // Set the opt-in before D3D11 queries the adapter. Never persist it on the desktop.
+    if (native && !SetEnvironmentVariableW(L"AURORA_D3D11_NATIVE_COMMAND_LISTS", L"1")) {
+        std::puts("FAIL could not request native command lists");
+        return 1;
+    }
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> immediate, deferred;
@@ -26,8 +37,8 @@ int main()
     CHECK(device->CheckFeatureSupport(D3D11_FEATURE_THREADING, &threading, sizeof(threading)));
     std::printf("feature_level=%04x concurrent_creates=%d driver_command_lists=%d\n",
                 unsigned(level), threading.DriverConcurrentCreates, threading.DriverCommandLists);
-    if (level < D3D_FEATURE_LEVEL_11_0 || threading.DriverCommandLists) {
-        std::puts("FAIL expected D3D11 with runtime command lists");
+    if (level < D3D_FEATURE_LEVEL_11_0 || !!threading.DriverCommandLists != native) {
+        std::printf("FAIL expected D3D11 with %s command lists\n", native ? "driver" : "runtime");
         return 1;
     }
 
