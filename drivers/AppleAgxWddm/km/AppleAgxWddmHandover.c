@@ -16,7 +16,7 @@ typedef enum _HANDOVER_STEP {
     HANDOVER_STEP_QUERY = 1,   /* Detail: enum agxw_handover_update */
     HANDOVER_STEP_STATE,       /* the GPU, the screen or the driver is not ready */
     HANDOVER_STEP_HOLD,
-    HANDOVER_STEP_STOP,        /* a later part of the stop failed */
+    HANDOVER_STEP_STOP,        /* another part of the stop failed; Detail: its stage << 8 | plan */
     HANDOVER_STEP_DISPLAY,
     HANDOVER_STEP_RENDER,
     HANDOVER_STEP_SESSION,
@@ -253,7 +253,8 @@ VOID AgxwHandoverAbandon(PAGXW_ADAPTER Adapter)
 
     if (plan == HANDOVER_PLAN_NONE)
         return;
-    HANDOVER_LEAVE(Adapter, HANDOVER_STEP_STOP, STATUS_CANCELLED, (ULONG)plan);
+    HANDOVER_LEAVE(Adapter, HANDOVER_STEP_STOP, STATUS_CANCELLED,
+                   Adapter->J813UnifiedStopStage << 8 | (ULONG)plan);
     AppleDisplayDirectIrqKeep(FALSE);
     AgxwG17SessionHandoverEnd(Adapter);
 }
