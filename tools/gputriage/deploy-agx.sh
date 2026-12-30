@@ -16,7 +16,8 @@
 #   rank silently wins -- you then measure the OLD driver and conclude the fix
 #   did nothing. (memory: verify-driver-installs-by-measuring-running-code)
 #
-# Usage: deploy-agx.sh <stage-dir>       e.g. build/apple-agx-wddm-stage-308
+# Usage: [AGX_WDDM_D3D11_BACKEND=native|triton] deploy-agx.sh <stage-dir>
+#        e.g. deploy-agx.sh build/apple-agx-wddm-stage-308
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,18 +28,50 @@ stage="${1:-}"
 [ -n "$stage" ] || { echo "usage: deploy-agx.sh <stage-dir>" >&2; exit 2; }
 [ -d "$stage/package" ] || { echo "no package/ under $stage" >&2; exit 2; }
 
-inf=$(ls "$stage/package"/*.inf 2>/dev/null | head -1)
-[ -n "$inf" ] || { echo "no .inf in $stage/package" >&2; exit 2; }
+backend="${AGX_WDDM_D3D11_BACKEND-native}"
+inf="$stage/package/AppleAgxWddm.inf"
+# This legacy utility rewrites the NTAS0024 class key. Share package checks
+# with the signer and refuse mismatched files before contacting Windows.
+python3 "$REPO/drivers/AppleAgxWddm/render_inf.py" "$backend" --check "$stage/package"
+if [ "$backend" = native ]; then
+  sync_bundle=(AuroraD3D11.dll)
+else
+  sync_bundle=(AuroraD3D11Triton.dll dxvk_d3d11.dll dxvk_dxgi.dll)
+fi
+sync_bundle+=(vulkan_asahi.dll asahi_d3dkmt_icd.json)
+if [ -f "$stage/package/AuroraD3D12.dll" ]; then
+  sync_bundle+=(AuroraD3D12.dll AuroraD3D12_arm64.dll AuroraD3D12_ec.dll)
+fi
+ps_join() {
+  local out="" item
+  for item in "$@"; do
+    out="${out:+$out, }'$item'"
+  done
+  printf '%s' "$out"
+}
+ps_sync_bundle=$(ps_join "${sync_bundle[@]}")
+
 ver=$(grep -i '^DriverVer' "$inf" | head -1 | sed 's/.*,//' | tr -d ' \r')
 echo "package : $stage"
 echo "version : $ver"
+echo "backend : $backend"
 
 # 1. Refuse to deploy onto a live GPU node.
 state=$("$HERE/guest-ps.sh" '
+  if (Get-PnpDevice -PresentOnly -ErrorAction Stop | Where-Object {
+    $_.InstanceId -like "ACPI\AURAAGX0\*" -or
+    ($_.Service -eq "AppleAgxWddm" -and $_.InstanceId -ne "ACPI\NTAS0024\0")
+  }) {
+    "UNIFIED"
+    return
+  }
   $d = Get-PnpDevice -InstanceId "ACPI\NTAS0024\0" -ErrorAction SilentlyContinue
   if ($d) { $d.Problem } else { "ABSENT" }' | tr -d '\r' | head -1)
 echo "gpu node: $state"
 case "$state" in
+  UNIFIED)
+    echo "This NTAS0024 lab helper cannot rewrite the unified AGX adapter. Install the signed INF with PnP." >&2
+    exit 3 ;;
   CM_PROB_NONE)
     # The refusal exists because pnputil /install triggers an automatic devnode
     # restart that races the driver's own start. Measured on this target that
@@ -54,6 +87,8 @@ case "$state" in
       echo "  (or set AURORA_ALLOW_LIVE_DEPLOY=1 if this node will not hot-restart)" >&2
       exit 3
     fi ;;
+  ABSENT|CM_PROB_PHANTOM) ;;
+  *) echo "Refusing unrecognized GPU state: $state" >&2; exit 3 ;;
 esac
 
 # A no-GPU ACPI profile leaves the prior NTAS0024 devnode as a phantom. Merely
@@ -177,93 +212,20 @@ if ($null -ne $after) {
 # Microsoft Basic Render, every GPU measurement taken afterwards is of WARP, not
 # of this driver. That cost a boot on 2026-08-15: the repoint timed out, printed
 # nothing, `|| true` swallowed it, and the deploy still said "Deployed."
-if ! "$HERE/repoint-registrations.sh"; then
+if ! AGX_WDDM_D3D11_BACKEND="$backend" "$HERE/repoint-registrations.sh"; then
     echo >&2
     echo "DEPLOY FAILED: registrations were NOT repointed." >&2
     echo "  The package is installed but the driver cannot load. Fix with:" >&2
-    echo "    tools/gputriage/repoint-registrations.sh" >&2
+    echo "    AGX_WDDM_D3D11_BACKEND=$backend tools/gputriage/repoint-registrations.sh" >&2
     echo "  Do NOT boot to test until it reports every registration ok." >&2
     exit 6
 fi
 
 # Prove it, rather than trusting the apply pass we just ran.
-if ! "$HERE/repoint-registrations.sh" --check; then
+if ! AGX_WDDM_D3D11_BACKEND="$backend" "$HERE/repoint-registrations.sh" --check; then
     echo "DEPLOY FAILED: registrations still stale after repoint." >&2
     exit 7
 fi
-
-# Every deploy starts a NEW measurement epoch, so wipe the guest-side logs that
-# accumulate ACROSS boots. Without this they silently mix builds: DXVK truncates
-# <proc>_d3d11.log per PROCESS start, not per boot, and honeykrisp-va.log /
-# kif-probe.log only ever append. On 2026-08-15 that produced a dwm log holding
-# both a crash-looping 0.1.336 run and a healthy 0.1.337 run, and its 4 stale
-# "Failed to allocate image storage" errors were read as current -- while the
-# per-boot counters (BO SUMMARY) showed zero failures. Stale logs are worse than
-# no logs: they answer confidently and wrongly.
-echo "--- clearing guest logs (new measurement epoch) ---"
-"$HERE/guest-ps.sh" "
-\$ErrorActionPreference = 'Stop'
-\$paths = @(\"C:\dxvklogs\*.log*\",
-           \"C:\aurora\logs\gpu-log-epoch.txt*\",
-           \"C:\aurora\logs\triton.log*\",
-           \"C:\aurora\logs\triton-abort.log*\",
-           \"C:\aurora\logs\agx_d3dkmt_fail.log*\",
-           \"C:\aurora\logs\agx-pack-assert.log*\",
-           \"C:\aurora\logs\autoprobe.txt*\",
-           \"C:\ProgramData\AuroraSilicon\honeykrisp-va.log*\",
-           \"C:\ProgramData\AuroraSilicon\honeykrisp-gpuva-guard.log*\",
-           \"C:\ProgramData\AuroraSilicon\kif-probe.log*\")
-\$n = 0
-foreach (\$p in \$paths) {
-  Get-Item \$p -EA SilentlyContinue | ForEach-Object {
-    Remove-Item \$_.FullName -Force
-    \$n++
-  }
-}
-# FLUSH, or the delete is a no-op across the reset. We end sessions with an
-# m1n1-level reset, never a clean shutdown, so NTFS never writes the metadata
-# back and the "deleted" logs reappear with their pre-clear contents. Measured
-# 2026-08-15: files cleared at 14:26 were still present after a 14:42 boot with
-# CreationTime 14:26 -- the exact same lazy-write trap as the registry knobs.
-Write-VolumeCache -DriveLetter C
-\$left = @(foreach (\$p in \$paths) { Get-Item \$p -EA SilentlyContinue })
-if (\$left.Count -ne 0) {
-  throw ('GPU log clear verification failed: ' + ((\$left.FullName) -join ', '))
-}
-\$epochDir = 'C:\aurora\logs'
-New-Item -ItemType Directory -Force -Path \$epochDir | Out-Null
-\$epoch = [guid]::NewGuid().ToString('D')
-@('kind=deploy', 'driver=$ver', ('utc=' + [DateTime]::UtcNow.ToString('o')), ('epoch=' + \$epoch)) |
-  Set-Content -LiteralPath (Join-Path \$epochDir 'gpu-log-epoch.txt') -Encoding Ascii
-Write-VolumeCache -DriveLetter C
-\"cleared \$n log file(s); verified empty; epoch=\$epoch (volume flushed)\""
-
-# Every install lands the UMD in a NEW DriverStore package directory, but the
-# copies of those same DLLs sitting in System32 are what the loader actually
-# finds first (measured: a 151,040-byte AuroraD3D11Triton.dll in System32
-# shadowing the 155,528-byte package build, with dxvk/vulkan_asahi absent
-# entirely -- honeykrisp then reported "no runtime bridge published for this
-# thread (ABI/version mismatch)" and D3D11CreateDevice returned E_FAIL).
-# repoint-registrations.sh cannot catch this: it validates registry pointers,
-# not duplicate binaries on the DLL search path. Resync them here so a deploy
-# can never leave a stale user-mode stack behind.
-echo "--- syncing System32 user-mode copies to the installed package ---"
-"$HERE/guest-ps.sh" '
-$d = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\AppleAgxWddm" -Name ImagePath -EA SilentlyContinue).ImagePath
-if (-not $d) { "WARNING: no AppleAgxWddm ImagePath; skipped"; exit 0 }
-$d = Split-Path (($d -replace "\\SystemRoot","C:\Windows") -replace "^\\\?\?\\","") -Parent
-foreach ($n in @("AuroraD3D11Triton.dll","dxvk_d3d11.dll","dxvk_dxgi.dll","vulkan_asahi.dll")) {
-  $src = Join-Path $d $n
-  if (-not (Test-Path $src)) { continue }
-  $dst = Join-Path "C:\Windows\System32" $n
-  $have = if (Test-Path $dst) { (Get-FileHash $dst).Hash } else { "none" }
-  if ((Get-FileHash $src).Hash -ne $have) {
-    Copy-Item $src $dst -Force -EA SilentlyContinue
-    "  {0,-24} resynced" -f $n
-  }
-}
-Write-VolumeCache -DriveLetter C -EA SilentlyContinue
-"system32 user-mode stack matches package"' || echo "WARNING: System32 UMD resync failed (stale user-mode stack may load)" >&2
 
 # A devnode keeps the binding it was configured with. Installing a package does
 # NOT re-bind an already-configured device, so after install+purge the GPU
@@ -300,14 +262,13 @@ if ((\$dv -ne '$ver') -or \$gone) {
 # mapped. Stage and hash the complete bundle before replacing any member, then
 # verify the final set byte-for-byte so a partial update can never be booted.
 echo
-echo "--- synchronizing legacy System32 render bundle ---"
+echo "--- synchronizing legacy System32 render bundle (backend=$backend) ---"
 "$HERE/guest-ps.sh" "
 \$ErrorActionPreference = 'Stop'
 \$source = '$remote'
 \$destination = Join-Path \$env:SystemRoot 'System32'
 \$members = @(
-  'AuroraD3D11Triton.dll', 'dxvk_d3d11.dll', 'dxvk_dxgi.dll',
-  'vulkan_asahi.dll', 'asahi_d3dkmt_icd.json'
+  $ps_sync_bundle
 )
 foreach (\$name in \$members) {
   \$from = Join-Path \$source \$name
@@ -326,6 +287,7 @@ foreach (\$name in \$members) {
   \$to = Join-Path \$destination \$name
   Move-Item -LiteralPath \$temp -Destination \$to -Force
 }
+Write-VolumeCache -DriveLetter C
 foreach (\$name in \$members) {
   \$from = Join-Path \$source \$name
   \$to = Join-Path \$destination \$name
@@ -381,7 +343,7 @@ if (\$left.Count -ne 0) {
 \$epochDir = 'C:\aurora\logs'
 New-Item -ItemType Directory -Force -Path \$epochDir | Out-Null
 \$epoch = [guid]::NewGuid().ToString('D')
-@('kind=deploy', 'driver=$ver',
+@('kind=deploy', 'driver=$ver', 'backend=$backend',
   ('utc=' + [DateTime]::UtcNow.ToString('o')), ('epoch=' + \$epoch)) |
   Set-Content -LiteralPath (Join-Path \$epochDir 'gpu-log-epoch.txt') -Encoding Ascii
 Write-VolumeCache -DriveLetter C
@@ -390,7 +352,7 @@ if (\$marker -notcontains 'driver=$ver') {
   throw 'GPU log epoch marker verification failed'
 }
 Write-Output ('  cleared ' + \$cleared +
-              ' log file(s); verified empty; epoch=' + \$epoch)
+              ' log file(s); verified empty; backend=$backend; epoch=' + \$epoch)
 "
 
 # The devnode must come up ENABLED on the next boot, whoever disabled it.

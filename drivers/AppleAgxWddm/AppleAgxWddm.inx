@@ -9,12 +9,11 @@
 ; production AGX owner; AppleAgxGpu contributes shared source cores but never
 ; binds concurrently.
 ;
-; BINDS TWO PURPOSES:
+;   ACPI\AURAAGX0 with a SoC-specific _CID, or that ID directly, is
+;                     the unified adapter. Live ADT still selects the profile
+;                     when the hardware ID is generic.
 ;
-;   ACPI\NTAS0024  -- the real adapter. A DIFFERENT hardware ID from
-;                     legacy AppleAgxGpu's ACPI\NTAS0023. Production firmware
-;                     publishes NTAS0024 only, so there is one allocator, one
-;                     GPU-VA namespace and one ASC owner.
+;   ACPI\NTAS0024  -- legacy WDDM adapter with optional NTAS6xxx _CID.
 ;
 ;   Root\AppleAgxWddm -- the capability probe (CAPS-PROBE.md). Root-enumerated
 ;                     devices are never created by enumeration; one exists only
@@ -23,7 +22,7 @@
 ;                     also why the probe needs no SSDT change and no GPU: the
 ;                     question it answers is entirely a dxgkrnl question.
 ;
-; Both map to the same install section. What the driver actually does is
+; The legacy adapter and probe share an install section. Driver behavior is
 ; governed by AgxwStartMode. As of 0.1.172 the package ships it =2 (FULL start:
 ; the driver becomes the active WDDM display adapter). It ships =0 (fail closed)
 ; only for a probe-only package; 1 (publish, no render) is never shipped. AddReg
@@ -38,7 +37,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderString%
-DriverVer   = 12/27/2026,0.1.990.13
+DriverVer   = 12/30/2026,0.1.990.28
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -51,12 +50,10 @@ AppleAgxWddm_UMD    = 13
 
 [SourceDisksFiles]
 AppleAgxWddm.sys          = 1,,
-AuroraD3D11Triton.dll     = 1,,
+AuroraD3D11.dll           = 1,,
 AuroraD3D12.dll           = 1,,
 AuroraD3D12_arm64.dll     = 1,,
 AuroraD3D12_ec.dll        = 1,,
-dxvk_d3d11.dll            = 1,,
-dxvk_dxgi.dll             = 1,,
 vulkan_asahi.dll          = 1,,
 asahi_d3dkmt_icd.json     = 1,,
 
@@ -64,6 +61,12 @@ asahi_d3dkmt_icd.json     = 1,,
 %StdMfg% = Standard,NT$ARCH$.10.0...26100
 
 [Standard.NT$ARCH$.10.0...26100]
+%AppleAgxWddm.NTAS6000Desc%    = AppleAgxWddm_Legacy, ACPI\NTAS6000
+%AppleAgxWddm.NTAS6001Desc%    = AppleAgxWddm_Legacy, ACPI\NTAS6001
+%AppleAgxWddm.NTAS6002Desc%    = AppleAgxWddm_Legacy, ACPI\NTAS6002
+%AppleAgxWddm.NTAS6020Desc%    = AppleAgxWddm_Legacy, ACPI\NTAS6020
+%AppleAgxWddm.NTAS6021Desc%    = AppleAgxWddm_Legacy, ACPI\NTAS6021
+%AppleAgxWddm.NTAS6022Desc%    = AppleAgxWddm_Legacy, ACPI\NTAS6022
 %AppleAgxWddm.DeviceDesc%      = AppleAgxWddm_Device, ACPI\NTAS0024
 %AppleAgxWddm.T6030DeviceDesc% = AppleAgxWddm_Unified_Device, ACPI\AURA6030
 %AppleAgxWddm.T6031DeviceDesc% = AppleAgxWddm_Unified_Device, ACPI\AURA6031
@@ -86,11 +89,14 @@ asahi_d3dkmt_icd.json     = 1,,
 %AppleAgxWddm.T6050SDeviceDesc%= AppleAgxWddm_Unified_Device, ACPI\AURA6050
 %AppleAgxWddm.T6050CDeviceDesc%= AppleAgxWddm_Unified_Device, ACPI\AURA6051
 %AppleAgxWddm.T6050DDeviceDesc%= AppleAgxWddm_Unified_Device, ACPI\AURA6052
-%AppleAgxWddm.GenericDeviceDesc%= AppleAgxWddm_Unified_Device, ACPI\AURAAGX0
+%AppleAgxWddm.GenericDeviceDesc%= AppleAgxWddm_Fallback, ACPI\AURAAGX0
 %AppleAgxWddm.ProbeDeviceDesc% = AppleAgxWddm_Device, Root\AppleAgxWddm
 
+; A feature score precedes the identifier score in Windows driver rank.
+; Prefer the specific _CID over the generic _HID, including on upgrades
+; from older packages that matched the generic hardware ID at D6.
 [AppleAgxWddm_Unified_Device.NT]
-FeatureScore = D6
+FeatureScore = D5
 CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
 AddReg       = AppleAgxWddm_Unified_Settings, AppleAgxWddm_VulkanIcd, AppleAgxWddm_RtcUtc
 
@@ -100,11 +106,22 @@ AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
 [AppleAgxWddm_Unified_Device.NT.HW]
 AddReg = AppleAgxWddm_Security_AddReg
 
+[AppleAgxWddm_Fallback.NT]
+FeatureScore = D6
+CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
+AddReg       = AppleAgxWddm_Unified_Settings, AppleAgxWddm_VulkanIcd, AppleAgxWddm_RtcUtc
+
+[AppleAgxWddm_Fallback.NT.Services]
+AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
+
+[AppleAgxWddm_Fallback.NT.HW]
+AddReg = AppleAgxWddm_Security_AddReg
+
 [AppleAgxWddm_Unified_Settings]
 HKR,, AgxwStartMode, %REG_DWORD%, 2
 HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 0xFFFFFFFF
-HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
-HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11,AuroraD3D11,AuroraD3D12
+HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11.dll","%13%\AuroraD3D11.dll","%13%\AuroraD3D12.dll"
 HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
 HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
 HKR,, AgxwUnifiedArm, %REG_DWORD_NOCLOBBER%, 0x4a313355
@@ -119,6 +136,23 @@ HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple Silicon AGX GPU"
 HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple Silicon AGX GPU"
 HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
 HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
+
+; The NTAS6xxx compatible IDs prefer the legacy path over NTAS0024.
+; Keep all four sections in sync with AppleAgxWddm_Device except rank.
+[AppleAgxWddm_Legacy.NT]
+FeatureScore = D5
+CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
+AddReg       = AppleAgxWddm_SoftwareDeviceSettings, AppleAgxWddm_VulkanIcd, AppleAgxWddm_RtcUtc, AppleAgxWddm_Tunables
+DelReg       = AppleAgxWddm_LegacyHybridSettings, AppleAgxWddm_ObsoletePostPolicy
+
+[AppleAgxWddm_Legacy.NT.Services]
+AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
+
+[AppleAgxWddm_Legacy.NT.HW]
+AddReg = AppleAgxWddm_Security_AddReg
+
+[AppleAgxWddm_Legacy.NT.SoftwareSettings]
+AddReg = AppleAgxWddm_SoftwareDeviceSettings
 
 [AppleAgxWddm_Device.NT]
 FeatureScore = D6
@@ -140,12 +174,10 @@ HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers","DisableAutoAcpiPostDeiv
 AppleAgxWddm.sys
 
 [AppleAgxWddm_UMD]
-AuroraD3D11Triton.dll,,,0
+AuroraD3D11.dll,,,0
 AuroraD3D12.dll,,,0
 AuroraD3D12_arm64.dll,,,0
 AuroraD3D12_ec.dll,,,0
-dxvk_d3d11.dll,,,0
-dxvk_dxgi.dll,,,0
 vulkan_asahi.dll,,,0
 asahi_d3dkmt_icd.json,,,0
 
@@ -169,8 +201,8 @@ HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;AC)"
 AddReg = AppleAgxWddm_SoftwareDeviceSettings
 
 [AppleAgxWddm_SoftwareDeviceSettings]
-HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
-HKR,, UserModeDriverName,    %REG_MULTI_SZ%, %13%\AuroraD3D11Triton.dll,%13%\AuroraD3D11Triton.dll,%13%\AuroraD3D11Triton.dll,%13%\AuroraD3D12.dll
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AuroraD3D11,AuroraD3D11,AuroraD3D11,AuroraD3D12
+HKR,, UserModeDriverName,    %REG_MULTI_SZ%, %13%\AuroraD3D11.dll,%13%\AuroraD3D11.dll,%13%\AuroraD3D11.dll,%13%\AuroraD3D12.dll
 HKR,, VulkanDriverName,      %REG_SZ%,       %13%\asahi_d3dkmt_icd.json
 HKR, Parameters, EnableDcpTakeover, %REG_DWORD%, 1
 HKR, Parameters, EnableBrightnessV1, %REG_DWORD%, 1
@@ -190,29 +222,35 @@ HKLM,"SYSTEM\CurrentControlSet\Control\TimeZoneInformation","RealTimeIsUniversal
 ProviderString                = "Aurora Silicon"
 StdMfg                        = "Aurora Silicon"
 DiskName                      = "Aurora Silicon AGX WDDM Installation Disk"
-AppleAgxWddm.DeviceDesc       = "Apple M1 Pro G13S / M2 Pro G14S"
-AppleAgxWddm.T6030DeviceDesc  = "Apple M3 Pro G15S"
-AppleAgxWddm.T6031DeviceDesc  = "Apple M3 Max G15C"
-AppleAgxWddm.T8103DeviceDesc  = "Apple M1 G13G"
-AppleAgxWddm.T8142DeviceDesc  = "Apple M5 G17G"
-AppleAgxWddm.T8152DeviceDesc  = "Apple M6 G18G"
-AppleAgxWddm.T8112DeviceDesc  = "Apple M2 G14G"
-AppleAgxWddm.T6000DeviceDesc  = "Apple M1 Pro G13S"
-AppleAgxWddm.T6001DeviceDesc  = "Apple M1 Max G13C"
-AppleAgxWddm.T6002DeviceDesc  = "Apple M1 Ultra G13D"
-AppleAgxWddm.T6020DeviceDesc  = "Apple M2 Pro G14S"
-AppleAgxWddm.T6021DeviceDesc  = "Apple M2 Max G14C"
-AppleAgxWddm.T6022DeviceDesc  = "Apple M2 Ultra G14D"
-AppleAgxWddm.T8122DeviceDesc  = "Apple M3 G15G"
-AppleAgxWddm.T8132DeviceDesc  = "Apple M4 G16G"
-AppleAgxWddm.T6040DeviceDesc  = "Apple M4 Pro G16S"
-AppleAgxWddm.T6041DeviceDesc  = "Apple M4 Max G16C"
-AppleAgxWddm.T8140DeviceDesc  = "Apple A18 Pro G17P"
-AppleAgxWddm.J704DeviceDesc   = "Apple M5 G17G"
-AppleAgxWddm.T6050SDeviceDesc = "Apple M5 Pro G17S"
-AppleAgxWddm.T6050CDeviceDesc = "Apple M5 Max G17C"
-AppleAgxWddm.T6050DDeviceDesc = "Apple M5 Ultra G17D"
-AppleAgxWddm.GenericDeviceDesc= "Apple Silicon AGX GPU (ADT)"
+AppleAgxWddm.NTAS6000Desc    = "Apple Silicon AGX GPU G13S"
+AppleAgxWddm.NTAS6001Desc    = "Apple Silicon AGX GPU G13C"
+AppleAgxWddm.NTAS6002Desc    = "Apple Silicon AGX GPU G13D"
+AppleAgxWddm.NTAS6020Desc    = "Apple Silicon AGX GPU G14S"
+AppleAgxWddm.NTAS6021Desc    = "Apple Silicon AGX GPU G14C"
+AppleAgxWddm.NTAS6022Desc    = "Apple Silicon AGX GPU G14D"
+AppleAgxWddm.DeviceDesc       = "Apple Silicon AGX GPU"
+AppleAgxWddm.T6030DeviceDesc  = "Apple Silicon AGX GPU G15S"
+AppleAgxWddm.T6031DeviceDesc  = "Apple Silicon AGX GPU G15C"
+AppleAgxWddm.T8103DeviceDesc  = "Apple Silicon AGX GPU G13G"
+AppleAgxWddm.T8142DeviceDesc  = "Apple Silicon AGX GPU G17G"
+AppleAgxWddm.T8152DeviceDesc  = "Apple Silicon AGX GPU G18G"
+AppleAgxWddm.T8112DeviceDesc  = "Apple Silicon AGX GPU G14G"
+AppleAgxWddm.T6000DeviceDesc  = "Apple Silicon AGX GPU G13S"
+AppleAgxWddm.T6001DeviceDesc  = "Apple Silicon AGX GPU G13C"
+AppleAgxWddm.T6002DeviceDesc  = "Apple Silicon AGX GPU G13D"
+AppleAgxWddm.T6020DeviceDesc  = "Apple Silicon AGX GPU G14S"
+AppleAgxWddm.T6021DeviceDesc  = "Apple Silicon AGX GPU G14C"
+AppleAgxWddm.T6022DeviceDesc  = "Apple Silicon AGX GPU G14D"
+AppleAgxWddm.T8122DeviceDesc  = "Apple Silicon AGX GPU G15G"
+AppleAgxWddm.T8132DeviceDesc  = "Apple Silicon AGX GPU G16G"
+AppleAgxWddm.T6040DeviceDesc  = "Apple Silicon AGX GPU G16S"
+AppleAgxWddm.T6041DeviceDesc  = "Apple Silicon AGX GPU G16C"
+AppleAgxWddm.T8140DeviceDesc  = "Apple Silicon AGX GPU G17P"
+AppleAgxWddm.J704DeviceDesc   = "Apple Silicon AGX GPU G17G"
+AppleAgxWddm.T6050SDeviceDesc = "Apple Silicon AGX GPU G17S"
+AppleAgxWddm.T6050CDeviceDesc = "Apple Silicon AGX GPU G17C"
+AppleAgxWddm.T6050DDeviceDesc = "Apple Silicon AGX GPU G17D"
+AppleAgxWddm.GenericDeviceDesc= "Apple Silicon AGX GPU"
 AppleAgxWddm.ProbeDeviceDesc  = "Apple AGX WDDM capability probe (no hardware)"
 AppleAgxWddm.SVCDESC          = "Apple AGX/DCP Full WDDM Miniport"
 

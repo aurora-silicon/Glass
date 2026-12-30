@@ -180,6 +180,7 @@ typedef struct aurora_uasp_completion_result {
     uint8_t scsi_status;
     uint32_t final_transfer_length;
     uint32_t sense_copy_length;
+    bool device_gone;
     bool needs_data_pipe_reset;
     bool needs_status_pipe_reset;
     bool needs_cmd_pipe_reset;

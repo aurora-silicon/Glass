@@ -414,9 +414,7 @@ class AppleAgxWddmPackageTriadContractTests(unittest.TestCase):
 
         base_files = [
             "AppleAgxWddm.sys",
-            "AuroraD3D11Triton.dll",
-            "dxvk_d3d11.dll",
-            "dxvk_dxgi.dll",
+            "AuroraD3D11.dll",
             "vulkan_asahi.dll",
             "asahi_d3dkmt_icd.json",
         ]

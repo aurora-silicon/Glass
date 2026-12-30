@@ -15,14 +15,12 @@ startnet=$project_dir/integration/hardware/m2-pro/agx-wddm/catalog-startnet.cmd
 winpeshl=$project_dir/integration/hardware/m2-pro/agx-wddm/catalog-winpeshl.ini
 qemu_lock=${QEMU_CATALOG_LOCK:-/tmp/ntasi-qemu-catalog.lock}
 timeout_seconds=${QEMU_TIMEOUT_SECONDS:-240}
+d3d11_backend=${AGX_WDDM_D3D11_BACKEND-native}
+
+python3 "$project_dir/drivers/AppleAgxWddm/render_inf.py" "$d3d11_backend" \
+    --check "$stage/package" --require-cdf || exit 2
 
 for required in "$qemu" "$firmware" "$stage_image" "$startnet" "$winpeshl" \
-    "$stage/package/AppleAgxWddm.inf" "$stage/package/AppleAgxWddm.sys" \
-    "$stage/package/AppleAgxWddm.cdf" \
-    "$stage/package/AuroraD3D11Triton.dll" \
-    "$stage/package/dxvk_d3d11.dll" "$stage/package/dxvk_dxgi.dll" \
-    "$stage/package/vulkan_asahi.dll" \
-    "$stage/package/asahi_d3dkmt_icd.json" \
     "$stage/signing/signtool.exe" \
     "$stage/signing/OEM_Test_Cert_2017.pfx" \
     "$stage/signing/OEM_Intermediate_Cert_2017.cer" \
@@ -51,10 +49,10 @@ cleanup() {
         kill -TERM "$qemu_pid" >/dev/null 2>&1 || true
         wait "$qemu_pid" >/dev/null 2>&1 || true
     fi
+    scrub_signing
     if [[ -n $device ]]; then
         hdiutil detach "$device" -force >/dev/null 2>&1 || true
     fi
-    scrub_signing
     [[ -d $work ]] && rm -rf "$work"
 }
 trap cleanup EXIT HUP INT TERM
@@ -111,7 +109,7 @@ mount_point=$(print -r -- "$attach_output" | awk -F '\t' \
 [[ -d $mount_point ]] || { print -u2 'stage image did not mount'; exit 3; }
 catalog_result=$(tr -d '\r\n[:space:]' < "$mount_point/results/catalog-winpe.result")
 [[ $catalog_result == 0 ]] || {
-    print -u2 'WinPE catalog generation failed'
+    print -u2 "WinPE catalog generation failed (exit $catalog_result)"
     [[ -f "$mount_point/results/make-catalog.log" ]] && \
         tail -80 "$mount_point/results/make-catalog.log" >&2
     exit 3
@@ -129,5 +127,5 @@ sync
 hdiutil detach "$device" -force >/dev/null
 device=
 
-"$script_dir/verify-apple-agx-wddm-package.sh" "$stage"
+AGX_WDDM_D3D11_BACKEND="$d3d11_backend" "$script_dir/verify-apple-agx-wddm-package.sh" "$stage"
 print "Signed AppleAgxWddm catalog: $stage/package/AppleAgxWddm.cat"

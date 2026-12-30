@@ -12,22 +12,37 @@ project_dir=${AURORA_REPO_ROOT:-${script_dir:h:h:h}}
 driver_dir=$project_dir/drivers/AppleAgxWddm
 input_dir=$project_dir/integration/hardware/m2-pro/agx-wddm
 driver_build=${AGX_WDDM_BUILD_DIR:-$project_dir/build/apple-agx-wddm}
-# The INF CopyFiles an atomic render bundle: Triton, its renamed DXVK pair,
-# and the D3DKMT Honeykrisp ICD. Missing any member either makes SetupAPI reject
-# the package or leaves a UMD that loads but cannot render.
+# Never pick up the same-named diagnostic shim in build/aurora-umd.
 umd_build=${AURORA_UMD_BUILD_DIR:-$project_dir/build/aurora-umd}
+backend=${AGX_WDDM_D3D11_BACKEND-native}
+case $backend in
+    native)
+        d3d11_build=${AURORA_D3D11_BUILD_DIR:-$project_dir/build/aurora-d3d11}
+        d3d11_members=(AuroraD3D11.dll)
+        ;;
+    triton)
+        d3d11_build=$umd_build
+        d3d11_members=(AuroraD3D11Triton.dll dxvk_d3d11.dll dxvk_dxgi.dll)
+        ;;
+    *) print -u2 'AGX_WDDM_D3D11_BACKEND must be native or triton'; exit 2 ;;
+esac
 d3d12_build=${AURORA_D3D12_BUILD_DIR:-}
 require_d3d12=${AGX_WDDM_REQUIRE_D3D12:-0}
 honeykrisp_build=${HONEYKRISP_D3DKMT_BUILD_DIR:-$project_dir/build/honeykrisp-d3dkmt-windows/arm64}
 pinned_render_dir=${AGX_WDDM_PINNED_SIGNED_RENDER_DIR:-}
-pinned_triton_sha=${AGX_WDDM_PINNED_TRITON_SHA256:-}
 pinned_d3d12_sha=${AGX_WDDM_PINNED_D3D12_SHA256:-}
 pinned_d3d12_arm64_sha=${AGX_WDDM_PINNED_D3D12_ARM64_SHA256:-}
 pinned_d3d12_ec_sha=${AGX_WDDM_PINNED_D3D12_EC_SHA256:-}
-pinned_d3d11_sha=${AGX_WDDM_PINNED_DXVK_D3D11_SHA256:-}
-pinned_dxgi_sha=${AGX_WDDM_PINNED_DXVK_DXGI_SHA256:-}
-pinned_vulkan_sha=${AGX_WDDM_PINNED_VULKAN_SHA256:-}
-pinned_icd_sha=${AGX_WDDM_PINNED_ICD_SHA256:-}
+typeset -A render_sha
+render_sha=(
+    AuroraD3D11.dll "${AGX_WDDM_PINNED_NATIVE_D3D11_SHA256:-}"
+    AuroraD3D11Triton.dll "${AGX_WDDM_PINNED_TRITON_SHA256:-}"
+    dxvk_d3d11.dll "${AGX_WDDM_PINNED_DXVK_D3D11_SHA256:-}"
+    dxvk_dxgi.dll "${AGX_WDDM_PINNED_DXVK_DXGI_SHA256:-}"
+    vulkan_asahi.dll "${AGX_WDDM_PINNED_VULKAN_SHA256:-}"
+    asahi_d3dkmt_icd.json "${AGX_WDDM_PINNED_ICD_SHA256:-}"
+)
+render_members=("${d3d11_members[@]}" vulkan_asahi.dll asahi_d3dkmt_icd.json)
 gpu_diag=${AGX_GPU_DIAG:-0}
 stage=${STAGE_DIR:-$project_dir/build/apple-agx-wddm-stage}
 stage_image=${STAGE_IMAGE:-$project_dir/build/apple-agx-wddm-stage.dmg}
@@ -92,15 +107,31 @@ elif (( require_d3d12 )); then
     print -u2 'AGX_WDDM_REQUIRE_D3D12=1 set, but AuroraD3D12 triad not found (set AURORA_D3D12_BUILD_DIR)'
     exit 2
 fi
+# A signed render bundle is a self-contained input. Validating manifests
+# from another local build would say nothing about its diagnostic settings.
+manifests=()
+if [[ -n $pinned_render_dir ]]; then
+    icd_source=$pinned_render_dir/asahi_d3dkmt_icd.json
+    vulkan_input=$pinned_render_dir/vulkan_asahi.dll
+else
+    icd_source=$honeykrisp_build/icd/asahi_icd.json
+    vulkan_input=$honeykrisp_build/bin/vulkan_asahi.dll
+    manifests+=("$honeykrisp_build/BUILD-MANIFEST.txt")
+    if [[ $backend == triton ]]; then
+        manifests+=("$umd_build/TRITON-BUILD-MANIFEST.txt")
+    else
+        manifests+=("$d3d11_build/BUILD-MANIFEST.txt")
+    fi
+fi
+d3d11_inputs=()
+for member in "${d3d11_members[@]}"; do
+    d3d11_inputs+=("${pinned_render_dir:-$d3d11_build}/$member")
+done
 for required in "$driver_dir/build-macos.sh" "$driver_dir/AppleAgxWddm.cdf" \
     "$driver_dir/asahi_d3dkmt_icd.json" \
     "$input_dir/make-apple-agx-wddm-catalog.cmd" \
-    "$umd_build/AuroraD3D11Triton.dll" \
-    "$umd_build/dxvk_d3d11.dll" "$umd_build/dxvk_dxgi.dll" \
-    "$umd_build/TRITON-BUILD-MANIFEST.txt" \
-    "$honeykrisp_build/bin/vulkan_asahi.dll" \
-    "$honeykrisp_build/icd/asahi_icd.json" \
-    "$honeykrisp_build/BUILD-MANIFEST.txt" \
+    "${d3d11_inputs[@]}" "${manifests[@]}" \
+    "$vulkan_input" "$icd_source" \
     "$sdk/bin/10.0.26100.0/arm64/makecat.exe" "$signtool" \
     "$certs/OEM_Test_Cert_2017.pfx" \
     "$certs/OEM_Intermediate_Cert_2017.cer" \
@@ -108,39 +139,18 @@ for required in "$driver_dir/build-macos.sh" "$driver_dir/AppleAgxWddm.cdf" \
     [[ -f $required ]] || { print -u2 "missing package input: $required"; exit 2; }
 done
 if [[ -n $pinned_render_dir ]]; then
-    [[ -n $pinned_triton_sha && -n $pinned_d3d11_sha &&
-       -n $pinned_dxgi_sha && -n $pinned_vulkan_sha &&
-       -n $pinned_icd_sha ]] || {
-        print -u2 'a pinned render stack requires every expected SHA-256 value'
-        exit 2
-    }
-    for pinned_member in AuroraD3D11Triton.dll dxvk_d3d11.dll \
-                         dxvk_dxgi.dll vulkan_asahi.dll \
-                         asahi_d3dkmt_icd.json; do
-        [[ -f $pinned_render_dir/$pinned_member ]] || {
-            print -u2 "missing pinned render member: $pinned_render_dir/$pinned_member"
+    for member in "${render_members[@]}"; do
+        [[ -f $pinned_render_dir/$member && -n ${render_sha[$member]} ]] || {
+            print -u2 "missing pinned render member or SHA-256 for $member"
+            exit 2
+        }
+        actual=$(shasum -a 256 "$pinned_render_dir/$member" | awk '{print $1}')
+        [[ ${actual:l} == ${render_sha[$member]:l} ]] || {
+            print -u2 "pinned render SHA-256 mismatch for $member ($actual)"
             exit 2
         }
     done
-    actual_triton_sha=$(shasum -a 256 "$pinned_render_dir/AuroraD3D11Triton.dll" | awk '{print $1}')
-    actual_d3d11_sha=$(shasum -a 256 "$pinned_render_dir/dxvk_d3d11.dll" | awk '{print $1}')
-    actual_dxgi_sha=$(shasum -a 256 "$pinned_render_dir/dxvk_dxgi.dll" | awk '{print $1}')
-    actual_vulkan_sha=$(shasum -a 256 "$pinned_render_dir/vulkan_asahi.dll" | awk '{print $1}')
-    actual_icd_sha=$(shasum -a 256 "$pinned_render_dir/asahi_d3dkmt_icd.json" | awk '{print $1}')
-    [[ ${actual_triton_sha:l} == ${pinned_triton_sha:l} &&
-       ${actual_d3d11_sha:l} == ${pinned_d3d11_sha:l} &&
-       ${actual_dxgi_sha:l} == ${pinned_dxgi_sha:l} &&
-       ${actual_vulkan_sha:l} == ${pinned_vulkan_sha:l} &&
-       ${actual_icd_sha:l} == ${pinned_icd_sha:l} ]] || {
-        print -u2 'pinned render bytes do not match their required SHA-256 values'
-        print -u2 "  triton: $actual_triton_sha"
-        print -u2 "  d3d11: $actual_d3d11_sha"
-        print -u2 "  dxgi : $actual_dxgi_sha"
-        print -u2 "  vulkan: $actual_vulkan_sha"
-        print -u2 "  icd: $actual_icd_sha"
-        exit 2
-    }
-    if (( d3d12_from_pinned )) && [[ -n $pinned_d3d12_sha || -n $pinned_d3d12_arm64_sha || -n $pinned_d3d12_ec_sha ]]; then
+    if (( d3d12_from_pinned )); then
         [[ -n $pinned_d3d12_sha && -n $pinned_d3d12_arm64_sha && -n $pinned_d3d12_ec_sha ]] || {
             print -u2 'pinning D3D12 requires all three SHA-256 values (D3D12, D3D12_ARM64, D3D12_EC)'
             exit 2
@@ -155,25 +165,31 @@ if [[ -n $pinned_render_dir ]]; then
             exit 2
         }
     fi
+    cmp -s "$icd_source" "$driver_dir/asahi_d3dkmt_icd.json" || {
+        print -u2 'pinned ICD does not match the Glass D3DKMT manifest'
+        exit 2
+    }
+elif ! grep -Fq 'Winsys backend: d3dkmt' "$honeykrisp_build/BUILD-MANIFEST.txt"; then
+    print -u2 'Borealis package input is not the D3DKMT winsys build'
+    exit 2
 fi
-grep -Fq 'Winsys backend: d3dkmt' "$honeykrisp_build/BUILD-MANIFEST.txt" || {
-    print -u2 'Honeykrisp package input is not the D3DKMT winsys build'; exit 2
-}
-for manifest in "$umd_build/TRITON-BUILD-MANIFEST.txt" \
-                "$honeykrisp_build/BUILD-MANIFEST.txt"; do
+if [[ $backend == native ]]; then
+    python3 "$driver_dir/render_inf.py" native --native-pe "$d3d11_inputs[1]"
+fi
+for manifest in "${manifests[@]}"; do
     grep -Fxq "GPU diagnostics: $gpu_diag" "$manifest" || {
         print -u2 "$manifest does not match requested AGX_GPU_DIAG=$gpu_diag"
-        print -u2 'rebuild both UMD and Honeykrisp with the same explicit diagnostic level'
+        print -u2 'rebuild both UMD and Borealis with the same explicit diagnostic level'
         exit 2
     }
 done
-grep -Fxq 'MSAA attachment sample counts: 1,2,4' \
-    "$honeykrisp_build/BUILD-MANIFEST.txt" || {
-    print -u2 'Honeykrisp package input does not satisfy Triton MSAA contract'
+if [[ -z $pinned_render_dir && $backend == triton ]] && ! grep -Fxq 'MSAA attachment sample counts: 1,2,4' \
+        "$honeykrisp_build/BUILD-MANIFEST.txt"; then
+    print -u2 'Borealis package input does not satisfy Triton MSAA contract'
     exit 2
-}
+fi
 python3 - "$driver_dir/asahi_d3dkmt_icd.json" \
-    "$honeykrisp_build/icd/asahi_icd.json" <<'PYEOF'
+    "$icd_source" <<'PYEOF'
 import json, pathlib, sys
 flat = json.loads(pathlib.Path(sys.argv[1]).read_text())
 source = json.loads(pathlib.Path(sys.argv[2]).read_text())
@@ -185,7 +201,7 @@ if icd.get("library_path") != ".\\vulkan_asahi.dll":
 if icd.get("library_arch") != "64":
     raise SystemExit("flat ICD manifest must declare library_arch 64")
 if icd.get("api_version") != source.get("ICD", {}).get("api_version"):
-    raise SystemExit("flat ICD API version differs from Honeykrisp build manifest")
+    raise SystemExit("flat ICD API version differs from Borealis build manifest")
 PYEOF
 [[ -n $signer && -x $signer ]] || {
     print -u2 'missing osslsigncode; set OSSLSIGNCODE to its executable'; exit 2
@@ -213,18 +229,15 @@ if [[ -n $pinned_render_dir ]]; then
     # A KMD-only hardware iteration must not silently pick up whatever render
     # binaries happen to be in the component build directories. These files
     # are already signed and digest-pinned, so preserve every byte.
-    cp -f "$pinned_render_dir/AuroraD3D11Triton.dll" \
-        "$pinned_render_dir/dxvk_d3d11.dll" \
-        "$pinned_render_dir/dxvk_dxgi.dll" \
-        "$pinned_render_dir/vulkan_asahi.dll" \
-        "$pinned_render_dir/asahi_d3dkmt_icd.json" "$driver_build/"
+    for member in "${render_members[@]}"; do
+        cp -f "$pinned_render_dir/$member" "$driver_build/"
+    done
 else
-    for render_member in AuroraD3D11Triton.dll dxvk_d3d11.dll \
-                         dxvk_dxgi.dll; do
+    for render_member in "${d3d11_members[@]}"; do
         "$signer" sign -pkcs12 "$certs/OEM_Test_Cert_2017.pfx" -pass '' \
             -ac "$certs/OEM_Intermediate_Cert_2017.cer" -h sha256 \
             -n 'Aurora Silicon D3D11 render userspace' \
-            -in "$umd_build/$render_member" -out "$sign_dir/$render_member" >/dev/null
+            -in "$d3d11_build/$render_member" -out "$sign_dir/$render_member" >/dev/null
         mv "$sign_dir/$render_member" "$driver_build/$render_member"
     done
     "$signer" sign -pkcs12 "$certs/OEM_Test_Cert_2017.pfx" -pass '' \
@@ -254,8 +267,7 @@ if [[ -n $d3d12_source_dir ]]; then
 fi
 package_members=(
     AppleAgxWddm.sys AppleAgxWddm.inf
-    AuroraD3D11Triton.dll dxvk_d3d11.dll dxvk_dxgi.dll
-    vulkan_asahi.dll asahi_d3dkmt_icd.json
+    "${render_members[@]}"
 )
 if [[ -n $d3d12_source_dir ]]; then
     package_members+=($d3d12_triad)
@@ -342,6 +354,7 @@ if missing:
              f"{missing}; pnputil/MakeCat would refuse the whole package")
 print(f"package completeness: all {len(catalog_entries)} INF/CDF members present (d3d12={include_d3d12})")
 PYEOF
+python3 "$driver_dir/render_inf.py" "$backend" --check "$stage/package" --require-cdf
 cp -f "$stage/package/AppleAgxWddm.inf" "$driver_build/AppleAgxWddm.inf"
 (cd "$driver_build" && shasum -a 256 $package_members > SHA256SUMS.txt)
 cp -f "$input_dir/make-apple-agx-wddm-catalog.cmd" "$stage/"
