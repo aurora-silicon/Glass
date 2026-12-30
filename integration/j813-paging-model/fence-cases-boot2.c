@@ -43,6 +43,7 @@ typedef struct { int Unused; } WORK_QUEUE_ITEM;
 typedef struct { int Signaled; } KEVENT, *PKEVENT;
 typedef void *PIO_WORKITEM, *PFILE_OBJECT, *PDEVICE_OBJECT, *PKTHREAD;
 typedef struct { void *Unused[4]; } APPLE_SMC_CLIENT;
+typedef struct { int Unused; } APPLE_DEVICE_HANDLE;
 typedef struct _AGXW_G17_UMA_SLAB AGXW_G17_UMA_SLAB;
 typedef struct _AGXW_G17_UMA_CHUNK AGXW_G17_UMA_CHUNK;
 typedef struct _AGXW_PRIMARY_WRITE_SET AGXW_PRIMARY_WRITE_SET;

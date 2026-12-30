@@ -515,8 +515,8 @@ static void AgxwCompletionPausePollForSuspend(PAGXW_ADAPTER a)
 { (void)a; render_poll_pauses++; event("G17:pause-poll"); }
 static NTSTATUS AgxwG17RenderResume(PAGXW_ADAPTER a)
 { (void)a; render_resumes++; event("G17:render-resume"); return STATUS_SUCCESS; }
-static void AgxwG17RenderStopThermal(PAGXW_ADAPTER a)
-{ (void)a; thermal_stops++; event("G17:stop-thermal"); }
+static BOOLEAN AgxwG17RenderStopThermal(PAGXW_ADAPTER a)
+{ (void)a; thermal_stops++; event("G17:stop-thermal"); return TRUE; }
 static void AgxwG17RenderSetDisplayOff(PAGXW_ADAPTER a, BOOLEAN off)
 { (void)a; display_off_calls++; event(off ? "G17:display-off" : "G17:display-on"); }
 static void AgxwG17IrqRestart(PAGXW_ADAPTER a)
