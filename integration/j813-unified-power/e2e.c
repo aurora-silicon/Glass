@@ -39,6 +39,7 @@
 #include "agxw_kmd_wait.h"
 #include "agxw_lifecycle.h"
 #include "agxw_tdr_policy.h"
+#include "../../include/AppleMemoryFloorInterface.h"
 
 /* ---- Windows types and services ------------------------------------------------- */
 typedef int32_t NTSTATUS;
@@ -472,6 +473,7 @@ struct agxw_g17_platform {
     PAGXW_ADAPTER adapter;
     struct agxw_g17_boot boot;
     struct { int raised; } pmc;
+    const APPLE_MEMORY_FLOOR_INTERFACE *memory_floor;
 };
 
 typedef struct _AGXW_G17R_STATE {
@@ -489,6 +491,17 @@ static int pmgr_gfx_off, pmgr_gpx_off, pmgr_gpx_pinned_on, pmgr_gfx_refuse_off;
 static uint32_t pmgr_gfx_reg, pmgr_gpx_reg;
 static int pmgr_writes, irq_syncs, irq_hw_drains[2], irq_cold_disarms, thermal_stops, display_off_calls;
 static int pmc_restores, render_poll_pauses, render_resumes;
+
+/* AppleCpuFreqPep's side of the memory speed floor: the GPU's last report. */
+static int floor_gpu_works;
+static void floor_report(APPLE_MEMORY_FLOOR_UNIT unit, bool working)
+{
+    check(unit == AppleMemoryFloorGpu, "the graphics driver reports for the GPU only");
+    floor_gpu_works = working;
+    event(working ? "FLOOR:gpu-works" : "FLOOR:gpu-done");
+}
+static const APPLE_MEMORY_FLOOR_INTERFACE floor_interface = {
+    .Version = APPLE_MEMORY_FLOOR_VERSION, .Size = sizeof(floor_interface), .Report = floor_report };
 
 static struct agxw_g17_platform *AgxwG17SessionPlatform(PAGXW_ADAPTER a)
 { return a != NULL ? (struct agxw_g17_platform *)a->G17Session : NULL; }
@@ -906,6 +919,8 @@ static NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER a, DXGKRNL_INTERFACE *d)
     memset(&g17_plat, 0, sizeof(g17_plat));
     g17_plat.adapter = a;
     a->G17Session = &g17_plat;
+    g17_plat.memory_floor = &floor_interface;
+    floor_gpu_works = 1; /* the last work's end was not reported yet */
     g17_plat.boot.attempted = 1;
     g17_plat.boot.running = NT_SUCCESS(s);
     g17_plat.boot.ticks_per_us = model_tpu();
@@ -1221,6 +1236,7 @@ static void reset_world(void)
     pmgr_writes = irq_syncs = irq_hw_drains[0] = irq_hw_drains[1] = irq_cold_disarms = 0;
     thermal_stops = display_off_calls = pmc_restores = render_poll_pauses = render_resumes = 0;
     memset(&g17_plat, 0, sizeof(g17_plat));
+    floor_gpu_works = 0;
     memset(&g17_render, 0, sizeof(g17_render));
     memset(&freed_adapter, 0, sizeof(freed_adapter));
     memset(&J813sIrq, 0, sizeof(J813sIrq));
@@ -1427,6 +1443,7 @@ static void shutdown_d3(const char *dir)
             check(cpu_writes >= 2 && !g17_plat.boot.running && g17_plat.boot.powered_off &&
                       g17_plat.boot.suspended_off && g17_render.PowerSuspended == 1,
                   "G17 firmware halted, powered_off and suspended_off recorded");
+            check(!floor_gpu_works, "the memory speed floor no longer waits for the GPU");
             check(a->G17IrqArmed == 0 && irq_hw_drains[0] == 1 && irq_hw_drains[1] == 1,
                   "both hardware I2A FIFOs drained and G17IrqArmed disarmed before PMGR_GFX off");
             check(pmgr_gfx_off == 1 && (pmgr_gpx_pinned_on ? pmgr_gpx_off == 0 : pmgr_gpx_off == 1),
