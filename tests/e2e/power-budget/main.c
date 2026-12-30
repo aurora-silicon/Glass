@@ -35,8 +35,9 @@ static struct key { char name[5]; const char *type; ULONG size; int state; ULONG
 static unsigned calls, asked[6], noticeCalls;
 static int notice = -1;                     /* last mode told */
 static NTSTATUS noticeAnswer = STATUS_SUCCESS;
-static int smcFile;                         /* its address is the open file */
+static APPLE_SMC_CLIENT smcClient = { 1u };
 static bool smcThere = true;
+static bool smcMidDrop = false;
 
 static struct key *key(const char *n)
 {
@@ -73,13 +74,24 @@ ULONG READ_REGISTER_ULONG(volatile ULONG *r)
     return a == 4 ? (ULONG)(energyTicks >> 32) : 0;
 }
 
-NTSTATUS AppleSmcClientCallIrp(PDEVICE_OBJECT d, PFILE_OBJECT f, const APPLE_SMCGPIO_DIAG_IN *in,
-                               APPLE_SMCGPIO_DIAG_OUT *out, ULONG timeout)
+ULONG AppleSmcClientEpoch(const APPLE_SMC_CLIENT *c)
+{
+    return (c != NULL && c == &smcClient && smcThere) ? c->Epoch : 0u;
+}
+
+NTSTATUS AppleSmcClientCall(PAPPLE_SMC_CLIENT c, const APPLE_SMCGPIO_DIAG_IN *in,
+                            APPLE_SMCGPIO_DIAG_OUT *out, ULONG timeout)
 {
     struct key *k;
-    (void)timeout;
+    EXPECT(timeout == APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS, "timeout %u", timeout);
     EXPECT(powered && !paused, "talks to the SMC in standby");
-    EXPECT(smcThere && f == (PFILE_OBJECT)&smcFile && d == (PDEVICE_OBJECT)&smcFile, "talks to a closed SMC");
+    EXPECT(c == &smcClient, "talks to unknown SMC client");
+    if (smcMidDrop) {
+        smcMidDrop = false;
+        smcThere = false;
+        return STATUS_DEVICE_NOT_READY;
+    }
+    EXPECT(smcThere, "talks to a closed SMC");
     EXPECT(in->Version == APPLE_SMCGPIO_DIAG_VERSION, "version %u", in->Version);
     calls++;
     memset(out, 0, sizeof(*out));
@@ -136,7 +148,7 @@ static void run(double ms)
         if (t >= due) {
             ULONG wait;
             if (paused) { PowerBudgetPause(); due = 1e18; continue; }
-            wait = PowerBudgetRun(smcThere ? (PFILE_OBJECT)&smcFile : NULL, smcThere ? (PDEVICE_OBJECT)&smcFile : NULL, lowPower);
+            wait = PowerBudgetRun(&smcClient, lowPower);
             EXPECT(wait > 0, "asks to spin");
             rounds++;
             due = t + (wait > 1000 ? 1000 : wait);          /* the sensors' round, once a second */
@@ -317,7 +329,7 @@ static void standby(void)        /* PB-4 */
 static void race(void)           /* the display goes off in the middle of a round */
 {
     boot(5000); mode(true); run(1000); t += 200;
-    paused = true; EXPECT(PowerBudgetRun((PFILE_OBJECT)&smcFile, (PDEVICE_OBJECT)&smcFile, TRUE) > 0, "spins");
+    paused = true; EXPECT(PowerBudgetRun(&smcClient, TRUE) > 0, "spins");
 }
 static void device_tree(void)    /* PB-9: the target as the device tree has it */
 {
@@ -357,6 +369,18 @@ static void uncalibrated_soc(void) /* PjPerTick == 0: zero MMIO maps, SMC PPSM d
     mode(true); cpuLoad[0] = cpuLoad[1] = 1; run(40000);
     EXPECT(counterReads == 0 && mean(10000) <= 5.1 && st().StepsDown > 0, "SMC fallback failed: %.2f W", mean(1000));
 }
+static void smc_live_update(void) /* AppleSmcGpio drops during live update and returns with a new epoch */
+{
+    boot(5000); run(2000);
+    EXPECT(st().AdapterKeys == APPLE_POWER_BUDGET_KEYS_THERE, "initial probe");
+    smcMidDrop = true; mode(true); run(100);
+    EXPECT(notice == -1 && !smcThere, "mid-round drop must not latch mode notice");
+    run(2000);
+    smcClient.Epoch++; smcThere = true;
+    run(2000);
+    EXPECT(notice == 1 && noticeCalls == 1 && st().AdapterKeys == APPLE_POWER_BUDGET_KEYS_THERE,
+           "notice=%d calls=%u adapter=%u after SMC live update", notice, noticeCalls, st().AdapterKeys);
+}
 static void both(void)           /* PB-6 */
 {
     key("BUIC")->value = 10; key("CHIS")->value = 1; key("ACPW")->value = 20000; gpuTakes = gpuWorks = true;
@@ -373,6 +397,7 @@ int main(int argc, char **argv)
         { "one_reading", one_reading }, { "no_key", no_key }, { "second_key", second_key }, { "late_key", late_key },
         { "late_smc", late_smc }, { "refused", refused }, { "standby", standby }, { "race", race }, { "no_target", no_target },
         { "device_tree", device_tree }, { "uncalibrated_soc", uncalibrated_soc },
+        { "smc_live_update", smc_live_update },
         { "charger", charger }, { "no_charger_keys", no_charger_keys }, { "both", both } };
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
         if (argc < 2) puts(all[i].name);

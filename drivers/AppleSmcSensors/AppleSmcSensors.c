@@ -181,6 +181,13 @@ SmcsStopping(PSMCS_CONTEXT Ctx)
 }
 
 static VOID
+SmcsLinkDrop(PSMCS_CONTEXT Ctx)
+{
+    AppleSmcClientDrop(&Ctx->SmcClient);
+    SmcsKeyCacheInvalidate(&Ctx->KeyCache);
+}
+
+static VOID
 SmcsLinkClose(PSMCS_CONTEXT Ctx)
 {
     AppleSmcClientClose(&Ctx->SmcClient);
@@ -194,17 +201,12 @@ SmcsQueryStatus(PSMCS_CONTEXT Ctx, uint32_t *OutSessionUp)
     APPLE_SMCGPIO_DIAG_OUT out;
     NTSTATUS status;
 
-    if (!Ctx->SmcClient.Open)
-        return STATUS_DEVICE_NOT_READY;
-
     RtlZeroMemory(&in, sizeof(in));
     in.Version  = APPLE_SMCGPIO_DIAG_VERSION;
     in.Function = APPLE_SMCGPIO_DIAG_GET_STATUS;
 
-    status = AppleSmcClientCallIrp(Ctx->SmcClient.DeviceObject,
-                                   Ctx->SmcClient.FileObject,
-                                   &in, &out,
-                                   APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
+    status = AppleSmcClientCall(&Ctx->SmcClient, &in, &out,
+                                APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
     if (!NT_SUCCESS(status)) {
         (VOID)SmcsKeyCacheRecordTransportError(&Ctx->KeyCache);
         return status;
@@ -223,10 +225,12 @@ SmcsLinkOpen(PSMCS_CONTEXT Ctx)
     NTSTATUS status;
     uint32_t sessionUp = 0;
 
-    if (Ctx->SmcClient.Open)
+    if (AppleSmcClientIsOpen(&Ctx->SmcClient))
         return STATUS_SUCCESS;
 
-    status = AppleSmcClientOpen(&Ctx->SmcClient, FILE_READ_DATA | SYNCHRONIZE, TRUE);
+    status = AppleSmcClientOpen(&Ctx->SmcClient,
+                                WdfDriverWdmGetDriverObject(WdfGetDriver()),
+                                FILE_READ_DATA);
     if (!NT_SUCCESS(status))
         return status;
 
@@ -243,19 +247,14 @@ SmcsReadKey(PSMCS_CONTEXT Ctx, const char Key[4], UCHAR *OutBuf, UCHAR MaxLen, U
     APPLE_SMCGPIO_DIAG_OUT out;
     NTSTATUS status;
 
-    if (!Ctx->SmcClient.Open)
-        return STATUS_DEVICE_NOT_READY;
-
     RtlZeroMemory(&in, sizeof(in));
     in.Version  = APPLE_SMCGPIO_DIAG_VERSION;
     in.Function = APPLE_SMCGPIO_DIAG_READ_KEY;
     in.Size     = MaxLen;
     RtlCopyMemory(in.Key, Key, 4);
 
-    status = AppleSmcClientCallIrp(Ctx->SmcClient.DeviceObject,
-                                   Ctx->SmcClient.FileObject,
-                                   &in, &out,
-                                   APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
+    status = AppleSmcClientCall(&Ctx->SmcClient, &in, &out,
+                                APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
     if (!NT_SUCCESS(status)) {
         if (!SmcsStatusIsKeyNotFound((int32_t)status))
             (VOID)SmcsKeyCacheRecordTransportError(&Ctx->KeyCache);
@@ -792,19 +791,19 @@ SmcsPollOnce(PSMCS_CONTEXT Ctx)
     if (SmcsStopping(Ctx))
         return;
 
-    if (Ctx->SmcClient.Open &&
+    if (AppleSmcClientIsOpen(&Ctx->SmcClient) &&
         Ctx->KeyCache.ConsecutiveTransportErrors >= SMCS_TRANSPORT_REOPEN_THRESHOLD) {
         SMCS_LOG(DPFLTR_WARNING_LEVEL,
                  "reopening SMC link after %u consecutive transport errors\n",
                  Ctx->KeyCache.ConsecutiveTransportErrors);
-        SmcsLinkClose(Ctx);
+        SmcsLinkDrop(Ctx);
     }
 
-    if (!Ctx->SmcClient.Open) {
+    if (!AppleSmcClientIsOpen(&Ctx->SmcClient)) {
         st = SmcsLinkOpen(Ctx);
         WdfSpinLockAcquire(Ctx->StateLock);
         Ctx->Snap.LastSmcStatus = (int32_t)st;
-        Ctx->Snap.SmcLinkUp     = Ctx->SmcClient.Open ? 1u : 0u;
+        Ctx->Snap.SmcLinkUp     = AppleSmcClientIsOpen(&Ctx->SmcClient) ? 1u : 0u;
         WdfSpinLockRelease(Ctx->StateLock);
         if (!NT_SUCCESS(st))
             return;
@@ -1249,8 +1248,11 @@ SmcsStartPolling(PSMCS_CONTEXT Ctx)
 
     status = PsCreateSystemThread(&Ctx->PollThreadHandle, THREAD_ALL_ACCESS, &oa,
                                   NULL, NULL, SmcsPollThreadProc, Ctx);
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        /* D0 entry opened it, and the thread would have closed it. */
+        SmcsLinkClose(Ctx);
         return status;
+    }
 
     status = ObReferenceObjectByHandle(Ctx->PollThreadHandle, SYNCHRONIZE,
                                        *PsThreadType, KernelMode,
@@ -1406,6 +1408,7 @@ SmcsEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 
     ctx = SmcsGetContext(device);
     RtlZeroMemory(ctx, sizeof(*ctx));
+    AppleSmcClientInit(&ctx->SmcClient);
     ctx->Device = device;
     KeInitializeEvent(&ctx->StopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&ctx->DisplayWakeEvent, SynchronizationEvent, FALSE);

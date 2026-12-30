@@ -188,20 +188,25 @@ static NTSTATUS ResetN1Owner(void) {
     APPLE_SMC_CLIENT client;IO_STATUS_BLOCK iosb={0};KEVENT done;PIRP irp;
     NTSTATUS status;
     AppleSmcClientInit(&client);
-    status=AppleSmcClientOpen(&client,FILE_READ_DATA|SYNCHRONIZE,TRUE);
+    status=AppleSmcClientOpen(&client,WdfDriverWdmGetDriverObject(WdfGetDriver()),FILE_READ_DATA);
     if(!NT_SUCCESS(status))return status;
+    if(!AppleDeviceHandleAcquire(&client.Device)) {
+        AppleSmcClientClose(&client);
+        return STATUS_DEVICE_NOT_READY;
+    }
     KeInitializeEvent(&done,NotificationEvent,FALSE);
     irp=IoBuildDeviceIoControlRequest(IOCTL_INTERNAL_APPLE_SMC_N1_RESET,
-        client.DeviceObject,NULL,0,NULL,0,TRUE,&done,&iosb);
+        client.Device.DeviceObject,NULL,0,NULL,0,TRUE,&done,&iosb);
     if(!irp)status=STATUS_INSUFFICIENT_RESOURCES;
     else {
-        IoGetNextIrpStackLocation(irp)->FileObject=client.FileObject;
-        status=IoCallDriver(client.DeviceObject,irp);
+        IoGetNextIrpStackLocation(irp)->FileObject=client.Device.FileObject;
+        status=IoCallDriver(client.Device.DeviceObject,irp);
         if(status==STATUS_PENDING) {
             KeWaitForSingleObject(&done,Executive,KernelMode,FALSE,NULL);
             status=iosb.Status;
         }
     }
+    AppleDeviceHandleRelease(&client.Device);
     AppleSmcClientClose(&client);
     return status;
 }

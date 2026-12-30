@@ -128,7 +128,7 @@ AppleSmcBatteryRefreshTelemetry(
         flags |= APPLE_SMC_BATTERY_TELEMETRY_FLAG_CLASS_REGISTERED;
     if (Context->PollRunning)
         flags |= APPLE_SMC_BATTERY_TELEMETRY_FLAG_POLL_RUNNING;
-    if (Context->Link.Open)
+    if (AppleSmcBatteryLinkIsOpen(&Context->Link))
         flags |= APPLE_SMC_BATTERY_TELEMETRY_FLAG_LINK_OPEN;
     if (Context->Link.SessionUp != 0)
         flags |= APPLE_SMC_BATTERY_TELEMETRY_FLAG_SESSION_UP;
@@ -1133,7 +1133,7 @@ AppleSmcBatteryFastProbePowerStateChanged(
     if (AppleSmcBatteryStopping(Context))
         return FALSE;
 
-    if (!Context->Link.Open)
+    if (!AppleSmcBatteryLinkIsOpen(&Context->Link))
         return TRUE;
 
     ntasi_smc_battery_sample_init(&sample);
@@ -1223,10 +1223,10 @@ AppleSmcBatteryPollThread(
          * AppleSmcGpio may not have started yet when this driver does, and
          * its devnode can be restarted underneath us.
          */
-        if (!context->Link.Open ||
+        if (!AppleSmcBatteryLinkIsOpen(&context->Link) ||
             context->Link.ConsecutiveFailures >=
                 NTASI_SMC_BATTERY_LINK_REOPEN_FAILURES) {
-            AppleSmcBatteryLinkClose(&context->Link);
+            AppleSmcBatteryLinkDrop(&context->Link);
             status = AppleSmcBatteryLinkOpen(&context->Link);
             if (NT_SUCCESS(status)) {
                 context->B0rmOrderAttempts = 0;
@@ -1244,7 +1244,7 @@ AppleSmcBatteryPollThread(
         if (AppleSmcBatteryStopping(context))
             break;
 
-        if (context->Link.Open)
+        if (AppleSmcBatteryLinkIsOpen(&context->Link))
             AppleSmcBatteryPollOnce(context);
         else
             AppleSmcBatteryPollMissed(context);
@@ -1278,7 +1278,7 @@ AppleSmcBatteryPollThread(
         context->PollIntervalMs = intervalMs;
         ExReleaseFastMutex(&context->Lock);
 
-        if (!dark && publishable && context->Link.Open &&
+        if (!dark && publishable && AppleSmcBatteryLinkIsOpen(&context->Link) &&
             intervalMs > NTASI_SMC_BATTERY_FAST_PROBE_MS) {
             ULONG64 deadlineMs =
                 AppleSmcBatteryMonotonicMs() + (ULONG64)intervalMs;

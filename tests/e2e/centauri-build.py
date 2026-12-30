@@ -26,6 +26,7 @@ def main():
              REPO / "tools/internal/driver/verify-windows-arm64-pe.py",
              REPO / "common/adt/AppleAdtCore.h",
              REPO / "common/adt/AppleAdtWin.h",
+             REPO / "common/pnp/AppleDeviceHandle.h",
              REPO / "common/smc/AppleSmcClient.h",
              REPO / "common/smc/AppleSmcDiagProtocol.h",
              REPO / "drivers/AppleSmcGpio/AppleSmcGpioIoctl.h",

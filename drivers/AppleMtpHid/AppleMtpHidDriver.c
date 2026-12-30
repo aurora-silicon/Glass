@@ -749,7 +749,8 @@ AppleMtpSmcSetMtpReset(
 {
     uint8_t key[4] = { Level != 0U ? 1U : 0U, 0u, 0u, 0u };
 
-    return AppleSmcClientOneShot(APPLE_SMCGPIO_DIAG_SET_MTP_RESET,
+    return AppleSmcClientOneShot(WdfDriverWdmGetDriverObject(WdfGetDriver()),
+                                 APPLE_SMCGPIO_DIAG_SET_MTP_RESET,
                                  key, 0u, NULL);
 }
 

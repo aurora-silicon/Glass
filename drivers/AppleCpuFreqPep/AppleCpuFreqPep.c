@@ -1642,10 +1642,11 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
 
 /* -- Passive-level SMC thermal protection thread --------------------------- */
 
+static PDRIVER_OBJECT gPepDriverObject;
+static APPLE_SMC_CLIENT gThermalSmc; /* ThermalMonitorThread's */
+
 /* One pass of the thermal thread over the SMC. */
 typedef struct _APPLE_PEP_SMC_CTX {
-    PFILE_OBJECT FileObj;
-    PDEVICE_OBJECT DevObj;
     BOOLEAN NoAnswer; /* a request ran out of time: ask nothing more in this pass */
 } APPLE_PEP_SMC_CTX;
 
@@ -1662,8 +1663,8 @@ SmcDiagCall(
 
     if (Smc->NoAnswer)
         return STATUS_CANCELLED;
-    status = AppleSmcClientCallIrp(Smc->DevObj, Smc->FileObj, InBuf, OutBuf,
-                                   APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
+    status = AppleSmcClientCall(&gThermalSmc, InBuf, OutBuf,
+                                APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
     if (status == STATUS_CANCELLED)
         Smc->NoAnswer = TRUE;
     return status;
@@ -1710,7 +1711,7 @@ SmcKeyExistsCb(const char Key[4], void *Ctx)
     APPLE_SMCGPIO_DIAG_OUT outBuf;
     NTSTATUS status;
 
-    if (smc == NULL || smc->FileObj == NULL || smc->DevObj == NULL ||
+    if (smc == NULL ||
         InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0) {
         return false;
     }
@@ -1761,7 +1762,7 @@ SmcKeyReadCb(const char Key[4], int32_t *OutDeciC, void *Ctx)
 {
     APPLE_PEP_SMC_CTX *smc = (APPLE_PEP_SMC_CTX *)Ctx;
 
-    if (smc == NULL || smc->FileObj == NULL || smc->DevObj == NULL ||
+    if (smc == NULL ||
         InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0) {
         return false;
     }
@@ -2127,14 +2128,13 @@ ThermalMonitorThread(PVOID Context)
 {
     const APPLE_CPUFREQ_THERMAL_CFG *cfg = &gProfile->Thermal;
     APPLE_CPUFREQ_THERMAL_SENSOR_SET sensorSet;
-    APPLE_SMC_CLIENT smc;
     BOOLEAN memoryFloorArmed = FALSE;
     ULONGLONG sensorsDue = 0u;      /* interrupt time */
     LARGE_INTEGER delay;
 
     UNREFERENCED_PARAMETER(Context);
     RtlZeroMemory(&sensorSet, sizeof(sensorSet));
-    AppleSmcClientInit(&smc);
+    AppleSmcClientInit(&gThermalSmc);
     AppleCpuFreqThermalInit(&gThermal, gProfile);
     KeInitializeEvent(&gFastDie.Lock, SynchronizationEvent, TRUE);
     if (gFastDieEnabled && gResolvedProfile.FastDie.Present) {
@@ -2163,37 +2163,40 @@ ThermalMonitorThread(PVOID Context)
         if (!memoryFloorArmed)
             memoryFloorArmed = MemoryFloorArm();
         if (KeQueryInterruptTime() >= sensorsDue) {
-            if (!smc.Open &&
-                NT_SUCCESS(AppleSmcClientOpen(&smc, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, TRUE))) {
-                APPLE_PEP_SMC_CTX smcCtx;
-
-                smcCtx.FileObj = smc.FileObject;
-                smcCtx.DevObj = smc.DeviceObject;
-                smcCtx.NoAnswer = FALSE;
-                gHaveValidDie = FALSE;
-                /* A probe that was cut short may miss sensors: probe again. */
-                if (AppleCpuFreqThermalProbeKeys(gProfile, SmcKeyExistsCb, &smcCtx, &sensorSet) &&
-                    !smcCtx.NoAnswer) {
-                    ThermalTraceProbe(&sensorSet);
-                    InterlockedExchange(&gSmcConnected, 1);
-                } else {
-                    ThermalTraceProbe(&sensorSet);
-                    AppleSmcClientClose(&smc);
-                    InterlockedExchange(&gSmcConnected, 0);
+            if (!AppleSmcClientIsOpen(&gThermalSmc)) {
+                if (InterlockedExchange(&gSmcConnected, 0) != 0) {
+                    /* Windows took AppleSmcGpio away (an update): no telemetry until the next one. */
+                    gHaveValidDie = FALSE;
                     ReclampUnmanagedThermalDomains();
+                }
+                if (NT_SUCCESS(AppleSmcClientOpen(&gThermalSmc, gPepDriverObject,
+                                                  GENERIC_READ | GENERIC_WRITE))) {
+                    APPLE_PEP_SMC_CTX smcCtx;
+
+                    smcCtx.NoAnswer = FALSE;
+                    gHaveValidDie = FALSE;
+                    /* A probe that was cut short may miss sensors: probe again. */
+                    if (AppleCpuFreqThermalProbeKeys(gProfile, SmcKeyExistsCb, &smcCtx, &sensorSet) &&
+                        !smcCtx.NoAnswer) {
+                        ThermalTraceProbe(&sensorSet);
+                        InterlockedExchange(&gSmcConnected, 1);
+                    } else {
+                        ThermalTraceProbe(&sensorSet);
+                        AppleSmcClientDrop(&gThermalSmc);
+                        InterlockedExchange(&gSmcConnected, 0);
+                        ReclampUnmanagedThermalDomains();
+                    }
                 }
             }
 
             if (AppleCpuFreqFastDieWanted(&gThermal))
                 FastDieConnect();
 
-            if (smc.Open && smc.FileObject != NULL && smc.DeviceObject != NULL) {
+            if (AppleSmcClientIsOpen(&gThermalSmc)) {
                 APPLE_PEP_SMC_CTX smcCtx;
                 APPLE_CPUFREQ_THERMAL_SAMPLE sample;
                 BOOLEAN pollOk;
 
-                smcCtx.FileObj = smc.FileObject;
-                smcCtx.DevObj = smc.DeviceObject;
                 smcCtx.NoAnswer = FALSE;
                 pollOk = AppleCpuFreqThermalPollSensors(&sensorSet, SmcKeyReadCb,
                                                         &smcCtx, &sample) ? TRUE : FALSE;
@@ -2203,7 +2206,7 @@ ThermalMonitorThread(PVOID Context)
                 }
 
                 if (sample.ShouldReconnect) {
-                    AppleSmcClientClose(&smc);
+                    AppleSmcClientDrop(&gThermalSmc);
                     gHaveValidDie = FALSE;
                     InterlockedExchange(&gSmcConnected, 0);
                     /* Immediately re-clamp thermal-gated turbo (e.g. T8103 P13..P15 -> P12)
@@ -2258,7 +2261,7 @@ ThermalMonitorThread(PVOID Context)
         FastDieSample(FALSE);
 
         {
-            const ULONG budgetMs = PowerBudgetRun(smc.FileObject, smc.DeviceObject,
+            const ULONG budgetMs = PowerBudgetRun(&gThermalSmc,
                                                   InterlockedCompareExchange(&gLowPowerActive, 0, 0) != 0);
             const ULONGLONG now = KeQueryInterruptTime();
             const ULONG sensorsMs = sensorsDue > now ? (ULONG)((sensorsDue - now + 9999u) / 10000u) : 0u;
@@ -3020,6 +3023,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     NTSTATUS status;
     ULONG i;
 
+    gPepDriverObject = DriverObject;
     ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     KeInitializeEvent(&gThermalWakeEvent, SynchronizationEvent, FALSE);
     gDriverObject = DriverObject;

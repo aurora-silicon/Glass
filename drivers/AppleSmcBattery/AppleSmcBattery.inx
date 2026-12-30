@@ -75,7 +75,9 @@ Provider = %ProviderName%
 ;          MagSafe/USB-C plug and unplug reach Windows within ~0.5 s instead
 ;          of waiting up to 30 s, while keeping Modern Standby dark cadence
 ;          and registry write throttling unchanged.
-DriverVer = 01/01/2027,0.5.5.1
+; 0.5.6.0: AppleSmcGpio can be replaced while Windows runs; the battery lets go
+;          of it and finds the next one.
+DriverVer = 01/01/2027,0.5.6.0
 CatalogFile = AppleSmcBattery.cat
 PnpLockdown = 1
 

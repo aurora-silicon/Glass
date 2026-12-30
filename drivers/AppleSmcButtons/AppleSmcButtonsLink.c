@@ -21,15 +21,23 @@ AppleSmcButtonsLinkInit(
     )
 {
     RtlZeroMemory(Link, sizeof(*Link));
+    AppleSmcClientInit(&Link->Client);
+}
+
+BOOLEAN
+AppleSmcButtonsLinkIsOpen(
+    const APPLE_SMC_BUTTONS_LINK *Link
+    )
+{
+    return AppleSmcClientIsOpen(&Link->Client);
 }
 
 VOID
-AppleSmcButtonsLinkClose(
+AppleSmcButtonsLinkDrop(
     PAPPLE_SMC_BUTTONS_LINK Link
     )
 {
-    AppleSmcClientClose(&Link->Client);
-    Link->Open = FALSE;
+    AppleSmcClientDrop(&Link->Client);
     Link->SessionUp = 0;
     /* A re-open may land on a different owner; re-learn the key widths. */
     Link->PowerKeyWidth = 0;
@@ -38,6 +46,15 @@ AppleSmcButtonsLinkClose(
     Link->LidKeyState = NTASI_SMCBTN_KEY_UNKNOWN;
     Link->PowerKeyMissing = FALSE;
     Link->LidKeyMissing = FALSE;
+}
+
+VOID
+AppleSmcButtonsLinkClose(
+    PAPPLE_SMC_BUTTONS_LINK Link
+    )
+{
+    AppleSmcButtonsLinkDrop(Link);
+    AppleSmcClientClose(&Link->Client);
 }
 
 NTSTATUS
@@ -49,17 +66,18 @@ AppleSmcButtonsLinkOpen(
 
     PAGED_CODE();
 
-    if (Link->Open)
+    if (AppleSmcButtonsLinkIsOpen(Link))
         return STATUS_SUCCESS;
 
-    status = AppleSmcClientOpen(&Link->Client, FILE_READ_DATA | SYNCHRONIZE,
-                                TRUE);
+    AppleSmcButtonsLinkDrop(Link); /* Windows may have closed it, not we */
+    status = AppleSmcClientOpen(&Link->Client,
+                                WdfDriverWdmGetDriverObject(WdfGetDriver()),
+                                FILE_READ_DATA);
     if (!NT_SUCCESS(status)) {
         Link->LastOpenStatus = status;
         return status;
     }
 
-    Link->Open = TRUE;
     Link->ConsecutiveFailures = 0;
     Link->LastOpenStatus = STATUS_SUCCESS;
     if (Link->OpenCount != MAXULONG)
@@ -84,12 +102,8 @@ AppleSmcButtonsLinkCall(
 
     PAGED_CODE();
 
-    if (!Link->Open)
-        return STATUS_DEVICE_NOT_READY;
-
-    status = AppleSmcClientCallIrp(Link->Client.DeviceObject,
-                                   Link->Client.FileObject, In, Out,
-                                   APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
+    status = AppleSmcClientCall(&Link->Client, In, Out,
+                                APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
 
     if (NT_SUCCESS(status)) {
         Link->SessionUp = Out->SessionUp;
@@ -201,7 +215,7 @@ AppleSmcButtonsLinkReadPowerHeld(
     PAGED_CODE();
 
     *DownOut = FALSE;
-    if (!Link->Open)
+    if (!AppleSmcButtonsLinkIsOpen(Link))
         return STATUS_DEVICE_NOT_READY;
 
     status = AppleSmcButtonsLinkLearnPowerWidth(Link);
@@ -297,7 +311,7 @@ AppleSmcButtonsLinkReadLidClosed(
     PAGED_CODE();
 
     *ClosedOut = FALSE;
-    if (!Link->Open)
+    if (!AppleSmcButtonsLinkIsOpen(Link))
         return STATUS_DEVICE_NOT_READY;
 
     status = AppleSmcButtonsLinkLearnLidWidth(Link);

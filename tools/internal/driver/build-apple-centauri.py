@@ -96,6 +96,7 @@ def build(out: Path) -> None:
                     REPO / "drivers/AppleWifiCommon/WifiCountryWin.h",
                     REPO / "common/adt/AppleAdtCore.h",
                     REPO / "common/adt/AppleAdtWin.h",
+                    REPO / "common/pnp/AppleDeviceHandle.h",
                     REPO / "common/smc/AppleSmcClient.h",
                     REPO / "common/smc/AppleSmcDiagProtocol.h",
                     REPO / "drivers/AppleSmcGpio/AppleSmcGpioIoctl.h",
