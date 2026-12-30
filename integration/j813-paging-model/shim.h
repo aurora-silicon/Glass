@@ -356,7 +356,14 @@ typedef struct _AGXW_DISPLAY_FLIP_SLOT_SHIM {
     volatile LONG Ready;
     ULONG64 Generation;
     struct { HANDLE Allocation; } View;
+    PHYSICAL_ADDRESS PrimaryAddress;
 } AGXW_DISPLAY_FLIP_SLOT, *PAGXW_DISPLAY_FLIP_SLOT;
+/* the flip's sidecar: the video under the desktop */
+#define AGXW_DISPLAY_MPO3 2u
+typedef struct _AGXW_DISPLAY_MPO_STATE_SHIM {
+    ULONG Kind;
+    struct { struct { HANDLE Allocation; } View; } Video;
+} AGXW_DISPLAY_MPO_STATE, *PAGXW_DISPLAY_MPO_STATE;
 typedef struct _AGXW_DISPLAY_PHYSICAL_REFERENCE {
     uint64_t PhysicalAddress; PVOID Allocation; uint64_t Generation; SIZE_T AperturePage; PVOID Record;
     uint8_t Fallback, Retained;
@@ -367,6 +374,7 @@ typedef struct _AGXW_DISPLAY_PHYSICAL_REFERENCE {
 typedef struct _AGXW_DISPLAY_SCANOUT_SURFACE {
     BOOLEAN InUse, CleanupOnly;
     HANDLE Allocation;
+    uint32_t Format;
     APPLE_DISPLAY_SCANOUT_HANDLE Handle;
     PAGXW_DISPLAY_PHYSICAL_REFERENCE PhysicalReferences;
     SIZE_T PhysicalReferenceCount;
@@ -571,6 +579,8 @@ struct _AGXW_ADAPTER {
     volatile LONG64 DisplayBltFlipPendingAddress;
     volatile LONG64 DisplayFlipCompletedGeneration;
     AGXW_DISPLAY_FLIP_SLOT DisplayFlipSlots[AGXW_DISPLAY_FLIP_SLOT_COUNT];
+    AGXW_DISPLAY_MPO_STATE DisplayMpoFlipStates[AGXW_DISPLAY_FLIP_SLOT_COUNT];
+    struct { PAGXW_DISPLAY_SCANOUT_SURFACE Surface; } VideoPlane;
     volatile LONG DisplayApertureRemovalRequested, DisplayApertureRemovalState, DisplayPathLost,
         DisplayRemovalFailureStatus;
     volatile LONG64 DisplayRemovalFailureSurface;

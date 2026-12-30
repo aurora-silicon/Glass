@@ -278,6 +278,12 @@ static VOID AgxwDisplayParkDpc(PKDPC Dpc, PVOID Context, PVOID A1, PVOID A2) { (
 static volatile LONG64 g_AgxwVsyncNextDueQpc;
 static KSPIN_LOCK g_AgxwVsyncScheduleLock;
 static VOID AgxwDisplayVsyncArmFromNow(PAGXW_ADAPTER Adapter, LONG Period100ns) { (void)Adapter; (void)Period100ns; }
+/* These cases show the desktop alone: no video layer is offered. */
+BOOLEAN AppleDisplayDirectScanoutVideoSupported(VOID) { return FALSE; }
+ULONG AgxwG17PrimaryPoolVideoShare(PAGXW_ADAPTER Adapter, struct agxw_video_record_v1 *Record)
+{ (void)Adapter; (void)Record; return 0u; }
+BOOLEAN AgxwDisplayAllocationIsVideo(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle)
+{ (void)Adapter; (void)AllocationHandle; return FALSE; }
 static BOOLEAN AgxwDisplayLive(const AGXW_ADAPTER *Adapter) { return Adapter != NULL && Adapter->Started && !Adapter->Stopping; }
 VOID AppleDisplayLibraryGetActiveSourceMode(const APPLE_DISPLAY_DEVICE *Device, uint32_t *WidthOut, uint32_t *HeightOut)
 { (void)Device; if (WidthOut) *WidthOut = 0u; if (HeightOut) *HeightOut = 0u; }
