@@ -4,6 +4,8 @@
  * failure list: ../FAILURE-MODES-live-update.md).
  */
 
+#include "../../../common/handover/AppleHandoverKey.h" /* before ntddk.h */
+
 #include "AppleAgxWddmHandover.h"
 
 #if APPLE_DISPLAY_DIRECT_SESSION
@@ -307,42 +309,23 @@ static BOOLEAN HandoverNamesUs(PAGXW_ADAPTER Adapter, const VOID *Render, SIZE_T
     return FALSE;
 }
 
-/* U13: a volatile key only the system can read; it is gone after a restart. */
+/* U13: a kernel address is in there, so only the system may read or write the key. */
 static NTSTATUS HandoverWriteTicket(const AGXW_HANDOVER_TICKET *Ticket)
 {
-    /* Self-relative "D:P(A;;KA;;;SY)": a kernel address is in there. */
-    static const ULONG descriptor[12] = {
-        0x90040001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000014u, 0x001c0002u,
-        0x00000001u, 0x00140000u, 0x000f003fu, 0x00000101u, 0x05000000u, 0x00000012u};
     HANDLE service = HandoverOpenService(KEY_CREATE_SUB_KEY);
-    OBJECT_ATTRIBUTES attributes;
-    UNICODE_STRING name;
-    HANDLE key = NULL;
     NTSTATUS status;
+    HANDLE key;
 
     if (service == NULL)
         return STATUS_OBJECT_PATH_NOT_FOUND;
-    RtlInitUnicodeString(&name, HANDOVER_KEY_NAME);
-    /* An existing key keeps its own access list. */
-    InitializeObjectAttributes(&attributes, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
-                               service, NULL);
-    if (NT_SUCCESS(ZwOpenKey(&key, DELETE, &attributes)))
-    {
-        (VOID)ZwDeleteKey(key);
-        ZwClose(key);
-        key = NULL;
-    }
-    InitializeObjectAttributes(&attributes, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
-                               service, (PSECURITY_DESCRIPTOR)(ULONG_PTR)descriptor);
-    status = ZwCreateKey(&key, KEY_SET_VALUE, &attributes, 0, NULL, REG_OPTION_VOLATILE, NULL);
-    if (NT_SUCCESS(status))
-    {
-        RtlInitUnicodeString(&name, HANDOVER_VALUE_NAME);
-        status = ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)(ULONG_PTR)Ticket,
-                               sizeof(*Ticket));
-        ZwClose(key);
-    }
+    key = AppleHandoverKeyCreate(service, HANDOVER_KEY_NAME);
     ZwClose(service);
+    if (key == NULL)
+        return STATUS_ACCESS_DENIED;
+    status = AppleHandoverKeyWrite(key, HANDOVER_VALUE_NAME, REG_BINARY, Ticket, sizeof(*Ticket));
+    if (!NT_SUCCESS(status))
+        (VOID)ZwDeleteKey(key);
+    ZwClose(key);
     return status;
 }
 
@@ -415,42 +398,27 @@ VOID AgxwHandoverSave(PAGXW_ADAPTER Adapter)
 
 /* ---- The driver that arrives ---------------------------------------------------------- */
 
-/* The ticket, taken out of the registry before anything follows it (U13). */
+/* The ticket, taken out of the registry before anything follows it (U13).
+ * STATUS_OBJECT_NAME_NOT_FOUND: there is none. */
 static NTSTATUS HandoverTakeTicket(AGXW_HANDOVER_TICKET *Ticket)
 {
-    UCHAR buffer[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) +
-                 sizeof(AGXW_HANDOVER_TICKET)];
-    const KEY_VALUE_PARTIAL_INFORMATION *info = (const KEY_VALUE_PARTIAL_INFORMATION *)buffer;
     HANDLE service = HandoverOpenService(KEY_READ);
-    OBJECT_ATTRIBUTES attributes;
-    UNICODE_STRING name;
-    HANDLE key = NULL;
     NTSTATUS status, gone;
-    ULONG length = 0;
+    BOOLEAN ours;
+    HANDLE key;
 
     if (service == NULL)
         return STATUS_OBJECT_NAME_NOT_FOUND;
-    RtlInitUnicodeString(&name, HANDOVER_KEY_NAME);
-    InitializeObjectAttributes(&attributes, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
-                               service, NULL);
-    status = ZwOpenKey(&key, KEY_QUERY_VALUE | DELETE, &attributes);
-    if (NT_SUCCESS(status))
-    {
-        RtlInitUnicodeString(&name, HANDOVER_VALUE_NAME);
-        status = ZwQueryValueKey(key, &name, KeyValuePartialInformation, buffer, sizeof(buffer),
-                                 &length);
-        gone = ZwDeleteKey(key);
-        ZwClose(key);
-        if (NT_SUCCESS(status) &&
-            (info->Type != REG_BINARY || info->DataLength != sizeof(*Ticket)))
-            status = STATUS_INVALID_PARAMETER;
-        if (NT_SUCCESS(status))
-            status = gone;
-        if (NT_SUCCESS(status))
-            RtlCopyMemory(Ticket, info->Data, sizeof(*Ticket));
-    }
+    key = AppleHandoverKeyOpen(service, HANDOVER_KEY_NAME, &ours);
     ZwClose(service);
-    return status;
+    if (key == NULL)
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    status = AppleHandoverKeyRead(key, HANDOVER_VALUE_NAME, REG_BINARY, Ticket, sizeof(*Ticket));
+    gone = ZwDeleteKey(key);
+    ZwClose(key);
+    if (!ours)
+        return STATUS_ACCESS_DENIED;
+    return NT_SUCCESS(status) ? gone : status;
 }
 
 VOID AgxwHandoverClaim(PAGXW_ADAPTER Adapter)
