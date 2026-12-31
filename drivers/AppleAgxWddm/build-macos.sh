@@ -537,7 +537,7 @@ PY
 # INF: resolve the architecture stamp and prove nothing is left unresolved.
 # An INF that still contains $TOKEN$ installs as a literal and fails in ways
 # that look like a driver bug rather than a packaging one.
-sed -e 's/\$ARCH\$/arm64/g' "$driver_dir/AppleAgxWddm.inx" > "$out/AppleAgxWddm.inf"
+python3 "$driver_dir/render_inf.py" "${AGX_WDDM_D3D11_BACKEND-native}" > "$out/AppleAgxWddm.inf"
 if grep -qE '\$[A-Za-z][A-Za-z0-9_]*\$' "$out/AppleAgxWddm.inf"; then
     print -u2 "AppleAgxWddm.inf contains unresolved stamp variables"
     grep -nE '\$[A-Za-z][A-Za-z0-9_]*\$' "$out/AppleAgxWddm.inf" >&2

@@ -1,6 +1,8 @@
 # gputriage — routine tools for "the screen went black again"
 
-Read-only. Nothing here reboots, restarts a devnode, or touches DCP state.
+The table below covers diagnostics. The deployment and hot-swap scripts change
+the guest. Use them only on the legacy NTAS0024 lab configuration. See the
+[native D3D11 guide](../../integration/agx-native-d3d11/) for unified adapters.
 
 | script | what it does |
 |---|---|
@@ -104,6 +106,7 @@ no shell in the path at all. Use it for anything non-trivial.
 - `AURORA_GUEST_TIMEOUT` — per-command timeout, seconds (default 120)
 - `AURORA_TRIAGE_OUT` — where pulled records land (default `build/gputriage`)
 - `AURORA_ASAHI_WORKSPACE` — needed to cross-build the probe
+- `AGX_WDDM_D3D11_BACKEND` — D3D11 UMD backend (`native` default for `AuroraD3D11.dll`, or `triton` for `AuroraD3D11Triton.dll`)
 
 ## Deploying a driver so it binds on the next boot
 
@@ -123,18 +126,7 @@ Then cold boot — never `/restart-device`.
 
 ## Building the package
 
-    QEMU=/opt/homebrew/bin/qemu-system-aarch64 \
-    AURORA_ASAHI_WORKSPACE=~/Developer/Asahi/windows-on-apple-silicon \
-      zsh tools/internal/driver/build-apple-agx-wddm-package.sh
-
-`QEMU` needs the override because the script defaults to a path under the Asahi
-workspace that does not exist; the catalog is signed inside a throwaway WinPE VM.
-
-The package also gates on the Honeykrisp D3DKMT ICD carrying the current patch
-set. If it complains about a missing patch number, rebuild the ICD — and build
-it from a detached worktree at the required Mesa pin, because the working
-`mesa/` checkout sits on an active branch with uncommitted work:
-
-    git -C mesa worktree add --detach /tmp/mesa-pin <pin>
-    MESA_SOURCE=/tmp/mesa-pin TOOLCHAINS=~/Toolchains \
-      zsh gpu/honeykrisp-port/build-windows.sh arm64 d3dkmt
+Follow the [shared AGX build and verification steps](../../integration/agx-native-d3d11/).
+Run `bash tools/gputriage/verify-artifacts.sh build/apple-agx-wddm-stage`
+before deployment. This checks the selected backend, package membership and
+content markers. Keep the signed catalog verification from the package build.

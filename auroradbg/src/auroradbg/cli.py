@@ -524,9 +524,10 @@ def _render_error(exc) -> str:
 
 
 def _plain_command_output(args, result) -> str | None:
+    if args.json_out or args.compact:
+        return None
     if (
-        not args.json_out
-        and args.command == "hv"
+        args.command == "hv"
         and getattr(args, "hv_command", None) in ("state", "stack")
         and isinstance(result, dict)
         and isinstance(result.get("value"), dict)
@@ -534,16 +535,14 @@ def _plain_command_output(args, result) -> str | None:
     ):
         return _render_hv_state(result["value"])
     if (
-        not args.json_out
-        and args.command == "windows"
+        args.command == "windows"
         and args.windows_command in ("run", "ps")
         and isinstance(result, dict)
         and isinstance(result.get("output"), str)
     ):
         return result["output"].replace("\r\n", "\n").replace("\r", "\n")
     if (
-        not args.json_out
-        and args.command == "windows"
+        args.command == "windows"
         and args.windows_command in (
             "recovery-run", "recovery-ps", "recovery-ping", "recovery-info",
         )

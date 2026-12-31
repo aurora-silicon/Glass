@@ -122,7 +122,8 @@ bool IsAppleAgxAdapter(const wchar_t *description) {
   // bring-up probe; select the same project-owned adapter name emitted by
   // AppleAgxWddm and verify the loaded module chain below.
   return description != nullptr &&
-         std::wcsstr(description, L"Apple M2") != nullptr;
+         (std::wcsstr(description, L"Apple Silicon AGX GPU") == description ||
+          std::wcsstr(description, L"Apple M2") != nullptr);
 }
 
 } // namespace
