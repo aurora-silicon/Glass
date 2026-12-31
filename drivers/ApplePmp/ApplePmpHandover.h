@@ -13,20 +13,24 @@
  *      drivers. The record is void and the PMP is booted. The ASC's start bit decides, never the
  *      record.
  * V2.  The PMP runs and no driver of this boot started it: the firmware did. It is left alone, as
- *      before.
+ *      before, whatever a record says: a driver that did not start it cannot have left one.
  * V3.  The PMP runs, a driver of this boot started it and there is no record: it crashed, never got
  *      ready, or the record could not be written. Nobody can take it over, so the start asks for a
  *      restart instead of coming up without a PMP and calling that a success.
- * V4.  A record of another session, or one used twice. The registry key is volatile, the record is
- *      deleted before it is used, one that cannot be deleted is not used, and V1 covers a
- *      hibernation. The firmware's hand-off has to be the same one.
+ * V4.  A record of another session, one used twice, or one that somebody else wrote. The registry key
+ *      is volatile, made for one record and deleted before the record is used, and only SYSTEM may
+ *      open it. A record is not used when its key cannot be deleted or is open to others, and none is
+ *      written into a key that is already there. V1 covers a hibernation. The firmware's hand-off has
+ *      to be the same one.
  * V5.  A record another version wrote in another layout, a cut-off or a damaged one: magic, layout
  *      version, size and CRC. As V3.
  * V6.  Memory that is not what the PMP uses. The record has no memory address, only the addresses the
  *      PMP knows. The DART's registers name the root table, and from there its tables say where
  *      every buffer is; one that is not there in one piece ends the takeover (apple_pmp_dart_resume).
- * V7.  Numbers that point outside their tables, or a window the DART cannot reach. All are checked
- *      before any is used.
+ * V7.  Numbers that point outside their tables, a window the DART cannot reach, a buffer behind the
+ *      window's end (the cursor may stand one guard page behind it, a buffer may not), or an address
+ *      with less memory behind it than the PMP was promised there. All are checked before any is
+ *      used.
  * V8.  An address is given out again: the DART allocator goes on at the record's cursor and with its
  *      list of buffers the PMP gave back. Two buffers at one address would be the same thing: the
  *      free one would be cleared and given out while the PMP uses the other.
@@ -126,7 +130,7 @@ enum apple_pmp_handover_result {
     APPLE_PMP_HANDOVER_FOREIGN,    /* V2: leave it alone */
     APPLE_PMP_HANDOVER_NO_RECORD,  /* V3: only a restart helps */
     APPLE_PMP_HANDOVER_BAD_RECORD, /* V4, V5, V7: only a restart helps */
-    APPLE_PMP_HANDOVER_KEPT,       /* V4: the record could not be deleted */
+    APPLE_PMP_HANDOVER_KEPT,       /* V4: the record's key could not be deleted */
     APPLE_PMP_HANDOVER_MOVED,      /* V6: the DART says otherwise */
     APPLE_PMP_HANDOVER_SILENT,     /* V15 */
 };

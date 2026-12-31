@@ -10,6 +10,8 @@
  * floor governor.
  */
 
+#include <ntifs.h> /* before ntddk.h: access lists */
+
 #include "ApplePmp.h"
 
 #define PMP_POOL_TAG 'pmPA'
@@ -424,18 +426,27 @@ static VOID WriteRegAnsiAsSz(HANDLE Key, PCWSTR Name, const char *Ansi)
 
 static VOID StartPmpLocked(PAPPLE_PMP_DEVICE_CONTEXT ctx);
 
-static VOID PersistTelemetry(PAPPLE_PMP_DEVICE_CONTEXT Ctx)
+static HANDLE TelemetryKey(VOID)
 {
     UNICODE_STRING keyPath;
     OBJECT_ATTRIBUTES oa;
     HANDLE key = NULL;
     ULONG disp = 0;
-    uint32_t dartErr = 0;
-    uint64_t dartAddr = 0;
 
     RtlInitUnicodeString(&keyPath, PMP_SERVICE_KEY L"\\Telemetry");
     InitializeObjectAttributes(&oa, &keyPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     if (!NT_SUCCESS(ZwCreateKey(&key, KEY_SET_VALUE, &oa, 0, NULL, REG_OPTION_VOLATILE, &disp)))
+        return NULL;
+    return key;
+}
+
+static VOID PersistTelemetry(PAPPLE_PMP_DEVICE_CONTEXT Ctx)
+{
+    HANDLE key = TelemetryKey();
+    uint32_t dartErr = 0;
+    uint64_t dartAddr = 0;
+
+    if (key == NULL)
         return;
 
     (void)apple_pmp_dart_read_fault(&Ctx->Dart, &dartErr, &dartAddr);
@@ -768,16 +779,61 @@ static int InitSession(PAPPLE_PMP_DEVICE_CONTEXT ctx)
     return 0;
 }
 
-/* V4: volatile, so it is gone after a restart and stays over a hibernation. */
-static WDFKEY HandoverKey(VOID)
+/* V4: only SYSTEM may open it. Volatile, so it is gone after a restart and stays over a hibernation.
+ * NULL when there is one already: every start deletes it, so that one is not ours. */
+static HANDLE NewHandoverKey(VOID)
 {
-    DECLARE_CONST_UNICODE_STRING(path, PMP_SERVICE_KEY L"\\Handover");
-    WDFKEY key = NULL;
+    PSID system = SeExports->SeLocalSystemSid;
+    ULONG aclSpace[32]; /* one entry */
+    PACL acl = (PACL)aclSpace;
+    SECURITY_DESCRIPTOR sd;
+    UNICODE_STRING path;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key = NULL;
+    ULONG disposition = 0u;
 
-    if (!NT_SUCCESS(WdfRegistryCreateKey(NULL, &path, KEY_READ | KEY_WRITE, REG_OPTION_VOLATILE,
-                                         NULL, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+    if (!NT_SUCCESS(RtlCreateAcl(acl, sizeof(aclSpace), ACL_REVISION)) ||
+        !NT_SUCCESS(RtlAddAccessAllowedAce(acl, ACL_REVISION, KEY_ALL_ACCESS, system)) ||
+        !NT_SUCCESS(RtlCreateSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION)) ||
+        !NT_SUCCESS(RtlSetOwnerSecurityDescriptor(&sd, system, FALSE)) ||
+        !NT_SUCCESS(RtlSetDaclSecurityDescriptor(&sd, TRUE, acl, FALSE)))
         return NULL;
+    sd.Control |= SE_DACL_PROTECTED;
+
+    RtlInitUnicodeString(&path, PMP_SERVICE_KEY L"\\Handover");
+    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, &sd);
+    if (!NT_SUCCESS(ZwCreateKey(&key, KEY_SET_VALUE | DELETE, &oa, 0, NULL, REG_OPTION_VOLATILE,
+                                &disposition)))
+        return NULL;
+    if (disposition != REG_CREATED_NEW_KEY) {
+        ZwClose(key);
+        return NULL;
+    }
     return key;
+}
+
+/* V4: the key is as NewHandoverKey makes it. */
+static BOOLEAN OnlySystemMayOpen(HANDLE Key)
+{
+    PSID system = SeExports->SeLocalSystemSid;
+    ULONG64 space[32]; /* a longer descriptor is not ours */
+    PSECURITY_DESCRIPTOR sd = (PSECURITY_DESCRIPTOR)space;
+    PACCESS_ALLOWED_ACE ace = NULL;
+    PSID owner = NULL;
+    PACL acl = NULL;
+    BOOLEAN present = FALSE;
+    BOOLEAN defaulted = FALSE;
+    ULONG length = 0u;
+
+    return NT_SUCCESS(ZwQuerySecurityObject(Key,
+                                            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                            sd, sizeof(space), &length)) &&
+           NT_SUCCESS(RtlGetOwnerSecurityDescriptor(sd, &owner, &defaulted)) && owner != NULL &&
+           RtlEqualSid(owner, system) &&
+           NT_SUCCESS(RtlGetDaclSecurityDescriptor(sd, &present, &acl, &defaulted)) && present &&
+           acl != NULL && acl->AceCount == 1u && NT_SUCCESS(RtlGetAce(acl, 0u, (PVOID *)&ace)) &&
+           ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE &&
+           RtlEqualSid((PSID)&ace->SidStart, system);
 }
 
 /* V2, V3: the telemetry of this boot says whether one of our drivers started the PMP. Drivers that
@@ -803,7 +859,7 @@ static BOOLEAN SaveSessionLocked(PAPPLE_PMP_DEVICE_CONTEXT ctx)
     DECLARE_CONST_UNICODE_STRING(recordName, L"Record");
     struct apple_pmp_session session = { &ctx->Dart, &ctx->Rtkit, &ctx->Proto, &ctx->Report };
     struct apple_pmp_handover_record *r;
-    WDFKEY key = HandoverKey();
+    HANDLE key = NewHandoverKey();
     BOOLEAN saved = FALSE;
 
     r = (struct apple_pmp_handover_record *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r),
@@ -811,58 +867,66 @@ static BOOLEAN SaveSessionLocked(PAPPLE_PMP_DEVICE_CONTEXT ctx)
     if (key != NULL && r != NULL) {
         apple_pmp_report_quiesce_floors(&ctx->Report); /* V11 */
         apple_pmp_handover_save(r, &session, ctx->Handoff->Crc32);
-        saved = NT_SUCCESS(WdfRegistryAssignValue(key, &recordName, REG_BINARY,
-                                                  (ULONG)sizeof(*r), r));
-        if (!saved)
-            (VOID)WdfRegistryRemoveValue(key, &recordName); /* V4 */
+        saved = NT_SUCCESS(ZwSetValueKey(key, (PUNICODE_STRING)&recordName, 0, REG_BINARY, r,
+                                         (ULONG)sizeof(*r)));
     }
     if (r != NULL)
         ExFreePoolWithTag(r, PMP_POOL_TAG);
-    if (key != NULL)
-        WdfRegistryClose(key);
+    if (key != NULL) {
+        if (!saved)
+            (VOID)ZwDeleteKey(key);
+        ZwClose(key);
+    }
     return saved;
 }
 
 /* What the start finds, and the session of the last driver when it left one. */
 static enum apple_pmp_handover_result TakeSession(PAPPLE_PMP_DEVICE_CONTEXT ctx)
 {
+    DECLARE_CONST_UNICODE_STRING(path, PMP_SERVICE_KEY L"\\Handover");
     DECLARE_CONST_UNICODE_STRING(recordName, L"Record");
-    DECLARE_CONST_UNICODE_STRING(resultName, L"Result");
     struct apple_pmp_session session = { &ctx->Dart, &ctx->Rtkit, &ctx->Proto, &ctx->Report };
     const struct apple_pmp_dart_ops dartOps = DartOps(ctx);
     const bool running = (MmioRead32(&ctx->Asc, NTASI_ASC_CPU_CONTROL) &
                           NTASI_ASC_CPU_CONTROL_START) != 0u;
     enum apple_pmp_handover_result result;
     struct apple_pmp_handover_record *r;
-    WDFKEY key = HandoverKey();
+    WDFKEY key = NULL;
+    HANDLE telemetry;
     BOOLEAN have = FALSE;
     ULONG length = 0u;
     ULONG type = 0u;
 
     r = (struct apple_pmp_handover_record *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r),
                                                             PMP_POOL_TAG);
+    if (!NT_SUCCESS(WdfRegistryOpenKey(NULL, &path, KEY_READ | DELETE, WDF_NO_OBJECT_ATTRIBUTES,
+                                       &key)))
+        key = NULL;
     if (key != NULL && r != NULL) {
         NTSTATUS status = WdfRegistryQueryValue(key, &recordName, (ULONG)sizeof(*r), r,
                                                 &length, &type);
 
         have = NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW;
-        if (type != REG_BINARY)
-            length = 0u; /* V5 */
+        if (type != REG_BINARY || !OnlySystemMayOpen(WdfRegistryWdmGetHandle(key)))
+            length = 0u; /* V5, V4 */
     }
     result = apple_pmp_handover_plan(running, StartedThisBoot(), have ? r : NULL, length,
                                      ctx->Handoff->Crc32);
 
     /* V4: before it is used. */
-    if (have && !NT_SUCCESS(WdfRegistryRemoveValue(key, &recordName)) &&
-        result == APPLE_PMP_HANDOVER_TAKE)
-        result = APPLE_PMP_HANDOVER_KEPT;
+    if (key != NULL && !NT_SUCCESS(WdfRegistryRemoveKey(key))) {
+        WdfRegistryClose(key);
+        if (result == APPLE_PMP_HANDOVER_TAKE)
+            result = APPLE_PMP_HANDOVER_KEPT;
+    }
     if (result == APPLE_PMP_HANDOVER_TAKE)
         result = apple_pmp_handover_load(r, &session, &dartOps, DartType(ctx),
                                          ctx->Handoff->DartSid);
 
-    if (key != NULL) {
-        (VOID)WdfRegistryAssignULong(key, &resultName, (ULONG)result);
-        WdfRegistryClose(key);
+    telemetry = TelemetryKey();
+    if (telemetry != NULL) {
+        WriteRegDword(telemetry, L"HandoverResult", (ULONG)result);
+        ZwClose(telemetry);
     }
     if (r != NULL)
         ExFreePoolWithTag(r, PMP_POOL_TAG);

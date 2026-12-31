@@ -72,8 +72,10 @@ apple_pmp_handover_plan(bool running, bool ours, const struct apple_pmp_handover
 {
     if (!running)
         return APPLE_PMP_HANDOVER_BOOT; /* V1 */
+    if (!ours)
+        return APPLE_PMP_HANDOVER_FOREIGN; /* V2 */
     if (record == NULL)
-        return ours ? APPLE_PMP_HANDOVER_NO_RECORD : APPLE_PMP_HANDOVER_FOREIGN; /* V3, V2 */
+        return APPLE_PMP_HANDOVER_NO_RECORD; /* V3 */
     if (length != sizeof(*record) || record->magic != APPLE_PMP_HANDOVER_MAGIC ||
         record->version != APPLE_PMP_HANDOVER_VERSION || record->size != sizeof(*record) ||
         record->crc != record_crc(record) ||       /* V5 */
@@ -115,6 +117,8 @@ static bool load_rtkit(const struct apple_pmp_handover_rtkit *r, struct ntasi_rt
 
 static bool load_protocol(const struct apple_pmp_handover_protocol *r, struct apple_pmp_protocol *p)
 {
+    size_t room = 0;
+
     p->iova_table_sent = r->iova_table_sent != 0u;
     p->pio_mapped = r->pio_mapped != 0u;
     p->has_value_buf = r->has_value_buf != 0u;
@@ -127,9 +131,11 @@ static bool load_protocol(const struct apple_pmp_handover_protocol *r, struct ap
     memcpy(p->ioregs, r->ioregs, sizeof(p->ioregs));
     p->v1_ready = r->v1_ready != 0u;
     p->v1_shmem_dva = r->v1_shmem_dva;
-    if (r->v1_shmem_dva != 0u)
-        p->v1_shmem_va = apple_pmp_dart_lookup(p->dart, r->v1_shmem_dva, NULL);
-    return r->v1_shmem_dva == 0u || p->v1_shmem_va != NULL;
+    if (r->v1_shmem_dva == 0u)
+        return true; /* not asked for yet */
+    p->v1_shmem_va = apple_pmp_dart_lookup(p->dart, r->v1_shmem_dva, &room);
+    return p->v1_shmem_va != NULL && room >= APPLE_PMP_V1_SHMEM_SIZE && /* V7 */
+           (r->v1_shmem_dva & (APPLE_PMP_DART_PAGE_SIZE - 1u)) == 0u;
 }
 
 enum apple_pmp_handover_result
