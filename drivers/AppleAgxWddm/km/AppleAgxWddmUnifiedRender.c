@@ -4160,6 +4160,8 @@ static BOOLEAN AgxwG17rHelperPageReadyLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *
     Vm->WindowBaseSeen = FALSE;
     if (Vm->WindowBaseUsed)
         return FALSE;
+    if (Vm->Process == NULL) /* no process: nothing shares its page */
+        return TRUE;
     for (ULONG v = 1u; v < AGXW_G17R_SLOTS; v++)
     {
         const AGXW_G17R_VM *other = &St->Vm[v];
@@ -10012,9 +10014,12 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         return STATUS_INVALID_PARAMETER;
     }
 
-    /* Without the shader helper page it is queued, and the drain holds it. */
+    /* Without the shader helper page it is queued, and the drain holds it. Only
+     * where the drain does hold (AgxwG17rHelperHoldLocked): a command queued on
+     * an idle GPU without a hold waits for the watchdog. */
     helperMissing = !AgxwG17rHelperPageReadyLocked(st, vm, VmId, SubmissionFenceId) &&
-                    st->SharedJob != NULL && st->HelperHoldMs != 0u;
+                    st->SharedJob != NULL && st->HelperHoldMs != 0u &&
+                    AgxwG17rContainableLocked(st, st->SharedJob);
     busyQueue = (st->SharedContext != 0u)
                     ? (st->InflightSlot != 0u || st->PendingCount != 0u || helperMissing)
                     : (vm->Inflight || vm->PendingCount != 0u);

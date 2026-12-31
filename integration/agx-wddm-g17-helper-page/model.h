@@ -15,6 +15,7 @@
 #include "agxw_vm.h"
 #include "agxw_contract.h"
 #include "agxw_agx3_boot.h"
+#include "agxw_paging.h"
 #include "agx_uat.h"
 
 #undef TRUE
@@ -78,7 +79,8 @@ struct agxw_g17_compute_resource_plan { int unused; };
 struct agxw_g17_render_resource_plan { int unused; };
 struct ntasi_kmd_uapi_cmd_header { uint32_t cmd_type, size, vdm_barrier, cdm_barrier; };
 struct agxw_g17_job { uint32_t faulted, inflight_phase, defer_doorbell, doorbell_pending, outer_head; };
-typedef struct _AGXW_PROCESS { ULONG Magic; HANDLE OwnerProcessId; struct _AGXW_PROCESS *Next; } AGXW_PROCESS, *PAGXW_PROCESS;
+typedef struct _AGXW_PROCESS { ULONG Magic; HANDLE OwnerProcessId; struct _AGXW_PROCESS *Next; uint64_t RootPhysicalAddress; }
+    AGXW_PROCESS, *PAGXW_PROCESS;
 struct model_boot { struct { uint32_t is_g14_v27_2, is_g16x, is_g18g; } config; int running, faulted; };
 
 /* The driver's own definitions, cut from the source by run.py. */
@@ -132,16 +134,22 @@ struct _AGXW_ADAPTER {
 };
 
 /* The WDDM update, reduced to what the test of "takes nothing" reads. */
-typedef struct { UINT Valid; } MODEL_PTE;
+typedef struct { UINT Valid, Segment; uint64_t Address; } DXGK_PTE;
 typedef struct { UINT Value; } MODEL_UPDATE_FLAGS;
 typedef struct {
     UINT PageTableLevel, UpdateMode, StartIndex, NumPageTableEntries;
     HANDLE hProcess;
     struct { PVOID CpuVirtual; } PageTableAddress;
-    MODEL_PTE *pPageTableEntries;
+    DXGK_PTE *pPageTableEntries;
     MODEL_UPDATE_FLAGS Flags;
 } DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE;
 #define DXGK_PAGETABLEUPDATE_CPU_VIRTUAL 0u
 #define DXGK_OPERATION_UPDATE_PAGE_TABLE 9u
-typedef struct { uint64_t CanonicalPhysicalAddress; HANDLE OwnerProcess; volatile LONG64 *HardwareCpuAddress; BOOLEAN Live; }
-    AGXW_PAGE_TABLE_SHADOW, *PAGXW_PAGE_TABLE_SHADOW;
+typedef struct {
+    uint64_t CanonicalPhysicalAddress;
+    HANDLE OwnerProcess, RootOwner;
+    volatile LONG64 *HardwareCpuAddress;
+    PHYSICAL_ADDRESS HardwarePhysicalAddress;
+    UCHAR TableLevel, TableUnit;
+    BOOLEAN LevelRecorded, Live;
+} AGXW_PAGE_TABLE_SHADOW, *PAGXW_PAGE_TABLE_SHADOW;
