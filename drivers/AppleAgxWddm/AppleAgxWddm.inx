@@ -127,7 +127,7 @@ HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
 HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
 ; AGXW_HANDOVER_VERSION and the image of this package: what the running driver
 ; asks before it leaves the hardware to it (FAILURE-MODES-live-update.md U1-U3).
-HKR,, AgxwHandoverVersion, %REG_DWORD%, 1
+HKR,, AgxwHandoverVersion, %REG_DWORD%, 2
 HKR,, AgxwHandoverImage, %REG_SZ%, "%13%\AppleAgxWddm.sys"
 HKR,, AgxwUnifiedArm, %REG_DWORD_NOCLOBBER%, 0x4a313355
 HKR,, AgxwUnifiedPersist, %REG_DWORD_NOCLOBBER%, 1

@@ -55,7 +55,7 @@ which layout it speaks (`AgxwHandoverVersion`) before the old driver lets go.
 
 | # | Failure | Handling |
 |---|---|---|
-| U13 | A damaged, foreign or cut record; a record used twice; one from before a restart. | Magic, version, size, checksum, the size of every structure. The key is volatile and is deleted before the record is used. |
+| U13 | A damaged, foreign or cut record; a record used twice; one from before a restart. | Magic, version, size, checksum, the size of every structure. The key is volatile and is deleted before the record is used. The record names a kernel address, so it counts only in a key that the system made and nobody else may open (`common/handover/AppleHandoverKey.h`, K1-K6). |
 | U15 | No record: the old driver failed or does not know this. | As before: `STATUS_PNP_REBOOT_REQUIRED`. The firmware is never started a second time. |
 | U16 | The hardware is not where the record says: the power was cut in between (hibernation with no driver), another board table. | GPU: the boot loader's pages tell (as after a wake), and the register windows and interrupts must be the same; if not, no adoption, restart. Screen: the page table roots of the three DART streams must be the ones the session uses. |
 | U17 | The GPU was taken over, the screen was not (or the other way round). | One record for both, checked completely before anything is changed; each half compares the hardware with what it was given before it touches it. A failure ends the start with a restart request: the picture stands still until then, the context is kept, and its interrupt routine goes on reading so that no line stays up, but throws away what it reads and wakes nobody. |
