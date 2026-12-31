@@ -119,8 +119,8 @@ static NTSTATUS WifiDisplayStateCallback(
          * DataTimer only flushes a deferred doorbell, and Timer is already at
          * WIFI_IRQ_POLL_MS (or switches when a busy pass ends). */
         if (!InterlockedCompareExchange(&w->IrqLive, 0, 0)) {
-            InterlockedExchange(&w->DataTimerFast, 0);
             if (w->DataTimer) WdfTimerStop(w->DataTimer, FALSE);
+            InterlockedExchange(&w->DataTimerFast, 0);
             if (w->Timer && w->Ready)
                 WdfTimerStart(w->Timer, WDF_REL_TIMEOUT_IN_MS(WIFI_DISPLAY_OFF_POLL_MS));
         }
@@ -144,8 +144,8 @@ static BOOLEAN WifiStandbyQuiet(PVOID Context, BOOLEAN Enter) {
         InterlockedExchange(&w->Bus.StandbyQuiet, 1);
         InterlockedExchange(&w->JoinCancel, 1);
         WifiInterruptStop(w);
-        InterlockedExchange(&w->DataTimerFast, 0);
         if (w->DataTimer) WdfTimerStop(w->DataTimer, TRUE);
+        InterlockedExchange(&w->DataTimerFast, 0);
         if (w->Timer) WdfTimerStop(w->Timer, TRUE);
         if (w->Cx.Worker) WdfWorkItemFlush(w->Cx.Worker);
         if (w->Bus.Lock) {
@@ -334,7 +334,11 @@ static VOID WifiInterruptCheck(WIFI_DEVICE *W, BOOLEAN Kicked) {
                                                          !InterlockedCompareExchange(&W->RxStarved, 0, 0)))))) {
         ++W->IrqLate;
         if (count == W->IrqSeen && ++W->IrqMissed >= WIFI_IRQ_MISSED_LIMIT) {
-            InterlockedExchange(&W->IrqOff, 1); InterlockedExchange(&W->IrqLive, 0);
+            /* Unregister and drain any in-flight WifiInterrupt DPC (Bus.Lock ->
+             * NotifyLock at PASSIVE_LEVEL) before marking the line off so a late
+             * DPC cannot write IrqLive back to 1 alongside IrqOff=1. */
+            WifiInterruptStop(W);
+            InterlockedExchange(&W->IrqOff, 1);
             if (W->DataTimer && !InterlockedCompareExchange(&W->DisplayOff, 0, 0))
                 WdfTimerStart(W->DataTimer, WDF_REL_TIMEOUT_IN_US(W->Tune.DataIdleUs));
         }
@@ -440,7 +444,10 @@ VOID WifiDataTimer(WDFTIMER Timer) {
     UINT64 now, last;
     if (InterlockedCompareExchange(&w->Stopping, 0, 0) || w->Bus.Faulted ||
         InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0) != 0 ||
-        (!live && InterlockedCompareExchange(&w->DisplayOff, 0, 0) != 0)) return;
+        (!live && InterlockedCompareExchange(&w->DisplayOff, 0, 0) != 0)) {
+        InterlockedExchange(&w->DataTimerFast, 0);
+        return;
+    }
     ++w->DataPasses;
     if (live) InterlockedExchange(&w->DataTimerFast, 0);
     /* Deferred (coalesced) data doorbells are rung here at the latest. */
@@ -457,16 +464,24 @@ VOID WifiDataTimer(WDFTIMER Timer) {
         if (w->DoorbellPending[0] || w->DoorbellPending[1]) WifiDataTimerStart(w);
         return;
     }
+    if (InterlockedCompareExchange(&w->IrqLive, 0, 0) != 0) {
+        InterlockedExchange(&w->DataTimerFast, 0);
+        if (w->DoorbellPending[0] || w->DoorbellPending[1] || WifiDataService(w))
+            WifiDataTimerStart(w);
+        return;
+    }
     last = (UINT64)InterlockedCompareExchange64(&w->LastDataActivity, 0, 0);
     active = moved || (last && now >= last && now - last < w->Tune.DataHoldMs);
-    InterlockedExchange(&w->DataTimerFast, active ? 1 : 0);
     if (!InterlockedCompareExchange(&w->Stopping, 0, 0) && !w->Bus.Faulted &&
         InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0) == 0 &&
         InterlockedCompareExchange(&w->DisplayOff, 0, 0) == 0) {
+        InterlockedExchange(&w->DataTimerFast, active ? 1 : 0);
         if (active)
             WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_US(w->Tune.DataPollUs));
         else
             WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_US(w->Tune.DataIdleUs));
+    } else {
+        InterlockedExchange(&w->DataTimerFast, 0);
     }
 }
 

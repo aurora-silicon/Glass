@@ -269,6 +269,130 @@ static void ScenarioInterruptDoorbell(void) {
     ReplayCheck("L10", ok, "a doorbell held back is rung within a millisecond, display on or off");
     Teardown();
 }
+static ULONG FallbackDrainRuns;
+static VOID LateIrqDuringStop(VOID (*Notify)(PVOID Context), PVOID Context) {
+    ++FallbackDrainRuns;
+    OsInterrupt(Notify, Context);
+}
+static void ScenarioInterruptFallbackRace(void) {
+    Scenario("late interrupt races with fallback");
+    if (!PortOpened("L11")) { Teardown(); return; }
+    OsPump(150);
+    FwMuteInterrupts(TRUE);
+    FallbackDrainRuns = 0;
+    FwSetInterruptUnregisterHook(LateIrqDuringStop);
+    UCHAR f[256];
+    for (UCHAR k = 0; k < 3; ++k) {
+        ULONG n = Ipv4(f, TRUE, (UCHAR)(0xb0 + k));
+        FwQueueRx(1, f, n, 0, FALSE);
+        OsPump(102);
+        if (k < 2) OsPump(230);
+    }
+    FwSetInterruptUnregisterHook(NULL);
+    FW_IRQ a = Irq();
+    ReplayCheck("L11", !FwInterruptRegistered() && FallbackDrainRuns == 1,
+                "fallback unregisters and drains any in-flight interrupt callback");
+    ReplayCheck("L11", a.Off && !a.Live,
+                "a drained late interrupt cannot leave IrqLive set alongside IrqOff");
+    FwMuteInterrupts(FALSE);
+    FwFireInterruptNow();
+    OsPump(1000);
+    FW_IRQ b = Irq();
+    ReplayCheck("L11", !b.Live && b.Off && b.Polls - a.Polls >= 990 && b.DataPasses - a.DataPasses >= 900 &&
+                RxPrompt(5) && TxPrompt(5),
+                "after the race the radio polls normally and traffic flows");
+    Teardown();
+}
+static VOID DisplayOffDuringDataTimer(BOOLEAN Receive) {
+    if (!Receive || RaceRuns++) return;
+    FwSetDisplayOff(1);
+}
+static VOID IrqLiveDuringDataTimer(BOOLEAN Receive) {
+    if (!Receive || RaceRuns++) return;
+    FwMuteInterrupts(FALSE);
+    FwFireInterruptNow();
+}
+static void ScenarioDataTimerFastRace(void) {
+    Scenario("DataTimerFast cannot stick at 1 when WifiDataTimer skips re-arm");
+    SetTune("WifiDoorbellMinUs", 2000);
+    BOOLEAN open = PortOpened("L12");
+    SetTune(NULL, 0);
+    if (!open) { Teardown(); return; }
+    /* Put the driver back into pre-first-interrupt polling (IrqTaken=1, IrqLive=0). */
+    FwMuteInterrupts(TRUE);
+    FwInterruptStart();
+    UCHAR f[256];
+    ULONG n = Ipv4(f, FALSE, 0xc1);
+    OsTxSubmit(f, n);
+    OsPump(5);
+    ReplayCheck("L12", Irq().Taken && !Irq().Live && !Irq().Off,
+                "precondition: polling with DataTimer before the first interrupt");
+    RaceRuns = 0;
+    OsNotifyHook = DisplayOffDuringDataTimer;
+    n = Ipv4(f, TRUE, 0xc2);
+    FwQueueRx(0, f, n, 0, FALSE);
+    OsPump(2);
+    OsNotifyHook = NULL;
+    ReplayCheck("L12", RaceRuns == 1, "DisplayOff arrived inside WifiDataTimer before the re-arm guard");
+    /* First interrupt arrives while DisplayOff=1, then DisplayOn takes the IrqLive branch. */
+    FwMuteInterrupts(FALSE);
+    n = Ipv4(f, TRUE, 0xc3);
+    FwQueueRx(0, f, n, 0, FALSE);
+    OsPump(2);
+    FwSetDisplayOff(0);
+    OsPump(2);
+    ReplayCheck("L12", Irq().Live && !Irq().Off, "interrupt became live before display-on");
+    BOOLEAN ok = TRUE;
+    FwSetTxSilent(25, TRUE);
+    for (UCHAR k = 0; k < 4; ++k) {
+        n = Ipv4(f, FALSE, (UCHAR)(0xc4 + k));
+        OsPump(11);
+        OsTxSubmit(f, n);
+        OsPump(1);
+        ULONG before = FwDataDoorbells();
+        OsTxSubmit(f, n);
+        OsPump(1);
+        ok = ok && FwDataDoorbells() == before + 1;
+    }
+    ReplayCheck("L12", ok, "coalesced doorbells still ring after DisplayOff raced with WifiDataTimer");
+    Teardown();
+
+    /* Second case: IrqLive flips 0 -> 1 inside WifiDataTimer while DisplayOff=0. */
+    SetTune("WifiDoorbellMinUs", 2000);
+    open = PortOpened("L12");
+    SetTune(NULL, 0);
+    if (!open) { Teardown(); return; }
+    FwMuteInterrupts(TRUE);
+    FwInterruptStart();
+    n = Ipv4(f, FALSE, 0xd1);
+    OsTxSubmit(f, n);
+    OsPump(5);
+    RaceRuns = 0;
+    OsNotifyHook = IrqLiveDuringDataTimer;
+    n = Ipv4(f, TRUE, 0xd2);
+    FwQueueRx(0, f, n, 0, FALSE);
+    OsPump(2);
+    OsNotifyHook = NULL;
+    ReplayCheck("L12", RaceRuns == 1 && Irq().Live && !Irq().Off,
+                "IrqLive became 1 inside WifiDataTimer");
+    FW_IRQ a = Irq();
+    OsPump(200);
+    FW_IRQ b = Irq();
+    ok = b.DataPasses - a.DataPasses <= 4;
+    FwSetTxSilent(25, TRUE);
+    for (UCHAR k = 0; k < 4; ++k) {
+        n = Ipv4(f, FALSE, (UCHAR)(0xd4 + k));
+        OsPump(11);
+        OsTxSubmit(f, n);
+        OsPump(1);
+        ULONG before = FwDataDoorbells();
+        OsTxSubmit(f, n);
+        OsPump(1);
+        ok = ok && FwDataDoorbells() == before + 1;
+    }
+    ReplayCheck("L12", ok, "DataTimer stops polling and coalesced doorbells still ring after IrqLive raced with WifiDataTimer");
+    Teardown();
+}
 static void InterruptScenarios(void) {
     ScenarioInterruptRates();
     ScenarioInterruptTxFull();
@@ -277,4 +401,6 @@ static void InterruptScenarios(void) {
     ScenarioInterruptLost();
     ScenarioInterruptKick();
     ScenarioInterruptDoorbell();
+    ScenarioInterruptFallbackRace();
+    ScenarioDataTimerFastRace();
 }
