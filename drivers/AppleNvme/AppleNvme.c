@@ -4134,7 +4134,8 @@ StopHardware(
  * left running, SART left open. Then the ANS role votes; Aura checks the controller, idles the
  * firmware and sleeps the SoC. D0 comes back on the path the run bit names (R2/R3). Every other
  * stop (shutdown, hibernation, adapter stop) keeps the full StopHardware, and drops a park first
- * (R8). Off unless Parameters\SocSleep = 1 and the PEP's gate is bound.
+ * (R8). Off where Aura does not sleep the SoC (gate failure mode 30; Parameters\SocSleep decides
+ * when it is there) and until the PEP's gate is bound.
  */
 static bool
 SleepCpuRunning(void *Opaque)
@@ -7535,16 +7536,22 @@ AppleNvmeHwAdapterControl(
     }
 }
 
-/* Parameters\SocSleep under the service key; 0 when absent or unreadable. PASSIVE_LEVEL. */
+/* What ReadSocSleep() starts from: no such value was read. A value of this counts as none. */
+#define APPLE_NVME_SOC_SLEEP_ABSENT 0xffffffffu
+
+/*
+ * Parameters\SocSleep under the service key: 0 is off, anything else on; absent or unreadable, as
+ * Aura says (gate failure mode 30). PASSIVE_LEVEL.
+ */
 static ULONG
 ReadSocSleep(VOID)
 {
     RTL_QUERY_REGISTRY_TABLE table[3];
-    ULONG value = 0;
-    ULONG fallback = 0;
+    ULONG value = APPLE_NVME_SOC_SLEEP_ABSENT;
+    ULONG fallback = APPLE_NVME_SOC_SLEEP_ABSENT;
 
     if (AppleNvmeServiceKeyLength == 0)
-        return 0;
+        return (ULONG)AppleSocSleepShouldEnable(FALSE, 0u, AppleSocSleepQueryAuraCaps());
     RtlZeroMemory(table, sizeof(table));
     table[0].Flags = RTL_QUERY_REGISTRY_SUBKEY;
     table[0].Name = L"Parameters";
@@ -7558,8 +7565,9 @@ ReadSocSleep(VOID)
     if (!NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE,
                                            AppleNvmeServiceKeyPath, table,
                                            NULL, NULL)))
-        return 0;
-    return value;
+        value = APPLE_NVME_SOC_SLEEP_ABSENT;
+    return (ULONG)AppleSocSleepShouldEnable(value != APPLE_NVME_SOC_SLEEP_ABSENT, value,
+                                            AppleSocSleepQueryAuraCaps());
 }
 
 _Use_decl_annotations_
@@ -7575,7 +7583,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      * image (service/registry/signature problem), which is a completely
      * different investigation from the driver failing to bind.
      */
-    ANS_LOG("DriverEntry: build-policy=%s DriverVer=0.27.14.1\n",
+    ANS_LOG("DriverEntry: build-policy=%s DriverVer=0.27.14.2\n",
             APPLE_NVME_BUILD_POLICY);
     /*
      * Keep the service key path for the telemetry publisher's fallback. One
@@ -7597,7 +7605,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     AppleNvmeSocSleep = (DriverObject != NULL && KeGetCurrentIrql() == PASSIVE_LEVEL) ?
                         ReadSocSleep() : 0;
     if (AppleNvmeSocSleep != 0)
-        ANS_LOG("DriverEntry: Parameters\\SocSleep=%lu\n", AppleNvmeSocSleep);
+        ANS_LOG("DriverEntry: SoC sleep on\n");
     RtlZeroMemory(&initialization, sizeof(initialization));
     initialization.HwInitializationDataSize = sizeof(initialization);
     initialization.AdapterInterfaceType = InterfaceTypeUndefined;

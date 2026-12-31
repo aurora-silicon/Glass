@@ -31,9 +31,9 @@
  *  7. An Aura without the SoC sleep (no op 6 answer, bit 63 clear). The PEP never sends op 4.
  *  8. Aura refuses op 4 (no standby epoch, cannot commit). The PEP counts it as not sent and tries
  *     again on the next vote or epoch.
- *  9. No PEP, or no Aura. No gate is published, so drivers have nobody to vote to, and no HVC is
- *     made by a driver at all: Revoke and Generation are the PEP's functions, published only when
- *     Aura answered.
+ *  9. No PEP, or no Aura. No gate is published, so drivers have nobody to vote to, and a vote
+ *     makes no HVC: Revoke and Generation are the PEP's functions, published only when Aura
+ *     answered. A driver's only own HVC is the question in 30, once as it starts.
  * 10. A driver cannot tell whether its device lost power. It keeps the Generation word from its
  *     down vote; AppleSocSleepGateUp compares it with the one after the revoke and says "cold"
  *     when they differ or either is not valid.
@@ -87,6 +87,12 @@
  *     is known, and the driver goes by what its hardware says.
  * 29. LOOK callbacks may run on two CPUs at once, at DISPATCH_LEVEL: they only set events and
  *     flags.
+ * 30. Whether a driver takes its role at all (AppleSocSleepShouldEnable). Its registry switch decides
+ *     when it is there: 0 is off, anything else is on. Without one the driver follows Aura, which
+ *     says for this boot whether it is set up to sleep the SoC in Modern Standby. So a Mac whose
+ *     Aura sleeps the SoC needs no setting, and on every other one the driver runs as before.
+ * 31. An Aura from before that bit, or something else that answers the HVC. Bit 5 of the
+ *     capabilities is new, and "not supported" (all ones) is no capability word: off.
  *
  * The protocol, all at PASSIVE_LEVEL except the vote helpers:
  *  - The PEP creates \Callback\AppleSocSleepGate, registers on it, and notifies
@@ -229,7 +235,7 @@ AppleSocSleepQueryAuraCaps(void)
 #if defined(_M_ARM64) && defined(__clang__)
     register uint64_t x0 __asm__("x0") = APPLE_SOC_SLEEP_AURAFBCT_MAGIC;
     register uint64_t x1 __asm__("x1") = APPLE_SOC_SLEEP_AURAFBCT_QUERY_CAPS;
-    __asm__ __volatile__("hvc #0" : "+r"(x0) : "r"(x1) : "memory");
+    __asm__ __volatile__("hvc #0" : "+r"(x0), "+r"(x1) : : "x2", "x3", "memory");
     return x0;
 #else
     return 0ull;

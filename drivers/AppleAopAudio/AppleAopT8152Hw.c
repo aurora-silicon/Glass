@@ -3866,20 +3866,20 @@ static NTSTATUS T8152SleepDisplayCallback(LPCGUID SettingGuid, PVOID Value, ULON
     return STATUS_SUCCESS;
 }
 
-/* S14: Services\...\Enum driver key value SocSleep (DWORD, absent = 0 = off). */
+/* S14: driver key value SocSleep (DWORD; 0: off; absent: as Aura says, gate failure mode 30). */
 static BOOLEAN T8152ReadSocSleepRegistry(WDFDEVICE Device)
 {
     DECLARE_CONST_UNICODE_STRING(name, L"SocSleep");
     WDFKEY key = NULL;
     ULONG value = 0u;
+    BOOLEAN present = FALSE;
 
-    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DRIVER, KEY_READ,
-                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
-        return FALSE;
-    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &value)))
-        value = 0u;
-    WdfRegistryClose(key);
-    return (value != 0u) ? TRUE : FALSE;
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DRIVER, KEY_READ,
+                                            WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        present = NT_SUCCESS(WdfRegistryQueryULong(key, &name, &value)) ? TRUE : FALSE;
+        WdfRegistryClose(key);
+    }
+    return AppleSocSleepShouldEnable(present, value, AppleSocSleepQueryAuraCaps()) ? TRUE : FALSE;
 }
 
 /*

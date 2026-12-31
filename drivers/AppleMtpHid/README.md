@@ -73,12 +73,12 @@ to restore the default behavior.
   HOST_STATE, and the way back), in the order Linux uses on T8142.
 - `tests/`: protocol, parser, HID, PTP, and source-contract tests.
 
-On DockChannel machines, a driver-key DWORD `SocSleep=1` lets the driver tell
-the MTP that the host sleeps, for the SoC sleep gate
+On DockChannel machines whose Aura is set up to sleep the SoC in Modern Standby,
+the driver tells the MTP that the host sleeps, for the SoC sleep gate
 (`include/AppleSocSleepGate.h`). This happens only when the display is off, every
 other role is down, and there was no input for 5 seconds. A key or a touch, or
-30 seconds without a SoC sleep, brings the MTP back. The value is off by default
-and has not been tried on hardware yet. Counters are published as
+30 seconds without a SoC sleep, brings the MTP back. The driver-key DWORD
+`SocSleep` overrides Aura: 0 turns it off, 1 on. Counters are published as
 `AppleMtpSleepV1` on the device key.
 
 ## Build and test
