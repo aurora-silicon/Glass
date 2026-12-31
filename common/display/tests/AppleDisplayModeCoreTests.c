@@ -503,6 +503,29 @@ static void test_video_layer_rects(void)
     dst = (struct asi_disp_signed_rect){INT32_MIN, 0, INT32_MAX, 1080};
     check(layer(&whole, &dst, &screen, &s, &d) == ASI_DISP_ERR_RANGE,
           "extreme rectangles do not overflow");
+    /* The widest cut of the widest source, on sizes nobody has. */
+    src = (struct asi_disp_signed_rect){0, 0, INT32_MAX, 1080};
+    dst = (struct asi_disp_signed_rect){INT32_MIN, 0, INT32_MAX, 1080};
+    clip = (struct asi_disp_signed_rect){INT32_MAX - 64, 0, INT32_MAX, 1080};
+    check(asi_disp_video_layer_rects(UINT32_MAX, 1080u, UINT32_MAX, 1864u, &src,
+                                     &dst, &clip, &s, &d) == ASI_DISP_ERR_RANGE,
+          "a picture and a mode over the limit are refused before any product");
+    src = dst = clip = (struct asi_disp_signed_rect){0, 0, 16384, 1080};
+    check(asi_disp_video_layer_rects(16384u, 1080u, 16384u, 1864u, &src, &dst,
+                                     &clip, &s, &d) == ASI_DISP_OK,
+          "the limit itself is taken");
+    check(asi_disp_video_layer_rects(16386u, 1080u, 16384u, 1864u, &src, &dst,
+                                     &clip, &s, &d) == ASI_DISP_ERR_RANGE &&
+              asi_disp_video_layer_rects(16384u, 1080u, 16385u, 1864u, &src,
+                                         &dst, &clip, &s, &d) ==
+                  ASI_DISP_ERR_RANGE &&
+              asi_disp_video_layer_rects(1920u, 16386u, 1920u, 1864u, &src,
+                                         &dst, &clip, &s, &d) ==
+                  ASI_DISP_ERR_RANGE &&
+              asi_disp_video_layer_rects(1920u, 1080u, 1920u, 16385u, &src,
+                                         &dst, &clip, &s, &d) ==
+                  ASI_DISP_ERR_RANGE,
+          "each size over the limit is refused");
 }
 
 int main(void)

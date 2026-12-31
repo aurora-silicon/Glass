@@ -67,7 +67,9 @@ reports. `km/` holds the buffers and the locking.
 
 - **P6** Geometry the firmware cannot take. Guard: `asi_disp_video_layer_rects`
   decides in the check and again when the flip is queued, the library a third
-  time. Sign: `library_refused` in the record is not 0.
+  time. Windows hands over any 32-bit rectangle, so all of the arithmetic is
+  64-bit and pictures and modes over 16384 pixels are refused. Sign:
+  `library_refused` in the record is not 0.
 - **P7** Windows was told yes and the flip then fails. A failure from
   `SetVidPnSourceAddressWithMultiPlaneOverlay3` is a bugcheck. Guard: once the
   list is well-formed, trouble with the video never fails the call. The frame
@@ -119,13 +121,17 @@ reports. `km/` holds the buffers and the locking.
   a display fault, and the picture is gone until a restart. Guard: retirement,
   eviction and aperture removal ask the same question for the video as for the
   desktop (shown, in flight, or about to be shown), and the library refuses to
-  unmap a surface it shows.
+  unmap a surface it shows. Taking a shown video away keeps the desktop, but only
+  one that is still mapped: a desktop without a handle is not shown again.
 - **P14** All six maps are in use. Guard: a retired surface is evicted and the
   map tried again; if there is none, the frame is dropped.
 - **P15** A flip slot is released on another path than the worker's (stop,
   power-on, a revoked allocation, a coalesced flip) and the reference on the
   video stays: the allocation can never be destroyed. Guard: one function
-  takes the video out of a slot, and every release goes through it.
+  takes the video out of a slot, and every release goes through it. A flip put
+  back in the queue has decided its video already; if it still held the
+  reference, the merge with an older flip would overwrite it. So the reference
+  ends with the decision: a flip that says "keep" names no picture.
 - **P16** The same reference is given back twice, by the slot and by the
   pending swap: the allocation is freed too early. Guard: the reference
   belongs to the slot only. The worker moves it out before the state is copied
