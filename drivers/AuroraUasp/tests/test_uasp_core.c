@@ -265,17 +265,53 @@ test_completion_evaluation(void)
     assert(out.needs_data_pipe_reset);
     assert(!out.needs_port_reset);
 
-    /* 3. Surprise removal */
+    /*
+     * 3. Surprise removal takes priority over simultaneous STALL on another
+     * pipe and must never request pipe or port resets.
+     */
     in.status_outcome = AURORA_URB_DEVICE_GONE;
+    in.data_outcome = AURORA_URB_STALL;
+    in.cmd_outcome = AURORA_URB_STALL;
     aurora_uasp_evaluate_completion(&in, &out);
     assert(out.srb_status == AURORA_SRB_STATUS_NO_DEVICE);
+    assert(out.device_gone);
+    assert(!out.needs_cmd_pipe_reset);
+    assert(!out.needs_status_pipe_reset);
+    assert(!out.needs_data_pipe_reset);
+    assert(!out.needs_port_reset);
+
+    /* Surprise removal reported on Data pipe while Status stalled. */
+    in.cmd_outcome = AURORA_URB_OK;
+    in.status_outcome = AURORA_URB_STALL;
+    in.data_outcome = AURORA_URB_DEVICE_GONE;
+    aurora_uasp_evaluate_completion(&in, &out);
+    assert(out.srb_status == AURORA_SRB_STATUS_NO_DEVICE);
+    assert(out.device_gone);
+    assert(!out.needs_cmd_pipe_reset);
+    assert(!out.needs_status_pipe_reset);
+    assert(!out.needs_data_pipe_reset);
+    assert(!out.needs_port_reset);
+
+    /* Surprise removal reported on Command pipe. */
+    in.cmd_outcome = AURORA_URB_DEVICE_GONE;
+    in.status_outcome = AURORA_URB_CANCELLED;
+    in.data_outcome = AURORA_URB_CANCELLED;
+    aurora_uasp_evaluate_completion(&in, &out);
+    assert(out.srb_status == AURORA_SRB_STATUS_NO_DEVICE);
+    assert(out.device_gone);
+    assert(!out.needs_cmd_pipe_reset);
+    assert(!out.needs_status_pipe_reset);
+    assert(!out.needs_data_pipe_reset);
+    assert(!out.needs_port_reset);
 
     /* 4. TASK SET FULL => SRB_STATUS_BUSY */
+    in.cmd_outcome = AURORA_URB_OK;
     in.status_outcome = AURORA_URB_OK;
     in.data_outcome = AURORA_URB_CANCELLED;
     in.status_iu.scsi_status = AURORA_SCSI_STAT_QUEUE_FULL;
     aurora_uasp_evaluate_completion(&in, &out);
     assert(out.srb_status == AURORA_SRB_STATUS_BUSY);
+    assert(!out.device_gone);
     assert(out.scsi_status == AURORA_SCSI_STAT_QUEUE_FULL);
 }
 

@@ -607,6 +607,9 @@ def main():
     ap.add_argument('--d3d12-dir', type=Path, default=None,
                     help='optional folder containing AuroraD3D12.dll, AuroraD3D12_arm64.dll, and AuroraD3D12_ec.dll')
     a = ap.parse_args()
+    if os.environ.get('AGX_WDDM_D3D11_BACKEND') != 'triton':
+        raise Stop('one-tree reproduces the pinned Triton stack only. Set AGX_WDDM_D3D11_BACKEND=triton '
+                   'explicitly or use tools/driver package agx-wddm for native D3D11.')
     if not (sys.flags.isolated and sys.flags.dont_write_bytecode):
         raise Stop('run under python3.11 -I -B (the signing check needs it)')
     out = a.out.resolve()
@@ -823,7 +826,8 @@ def main():
     stamps = {n: pe_timestamp((pkg / n).read_bytes()) for n in
               ('AppleAgxWddm.sys', 'AuroraD3D11Triton.dll', 'vulkan_asahi.dll')}
 
-    inx = (src / 'drivers/AppleAgxWddm/AppleAgxWddm.inx').read_text()
+    inx = subprocess.check_output([sys.executable, '-I', '-B',
+                                   str(src / 'drivers/AppleAgxWddm/render_inf.py'), 'triton'], text=True)
     inf = render_agx_inf(inx, driverver, include_d3d12=include_d3d12)
     cdf_template = (src / 'drivers/AppleAgxWddm/AppleAgxWddm.cdf').read_text()
     cdf = render_agx_cdf(cdf_template, inf)

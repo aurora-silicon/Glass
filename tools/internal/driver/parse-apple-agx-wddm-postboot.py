@@ -6,9 +6,26 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path, PureWindowsPath
+
+VALID_D3D11_BACKENDS = ("native", "triton")
+BACKEND_UMD_DLL = {
+    "native": "AuroraD3D11.dll",
+    "triton": "AuroraD3D11Triton.dll",
+}
+NATIVE_FORBIDDEN_MODULES = (
+    "aurorad3d11triton.dll",
+    "dxvk_d3d11.dll",
+    "dxvk_dxgi.dll",
+    "vulkan-1.dll",
+    "vulkan_asahi.dll",
+)
+TRITON_FORBIDDEN_MODULES = (
+    "aurorad3d11.dll",
+)
 
 
 class ValidationError(RuntimeError):
@@ -41,9 +58,17 @@ def parse_markers(text: str, prefix: str) -> dict[str, str]:
     return values
 
 
-def parse_state(path: Path, expected_version: str) -> dict[str, str]:
+def parse_state(path: Path, expected_version: str,
+                backend: str = "native") -> dict[str, str]:
+    require(backend in VALID_D3D11_BACKENDS,
+            f"state: invalid d3d11 backend {backend!r}")
+    expected_umd = BACKEND_UMD_DLL[backend]
     text = read_text(path)
     values = parse_markers(text, "STATE_")
+    if "STATE_D3D11_BACKEND" in values:
+        require(values["STATE_D3D11_BACKEND"].lower() == backend,
+                f"state: STATE_D3D11_BACKEND expected {backend!r}, "
+                f"got {values['STATE_D3D11_BACKEND']!r}")
     expected = {
         "STATE_DEVICE_COUNT": "1",
         "STATE_DEVICE_STATUS": "OK",
@@ -52,9 +77,7 @@ def parse_state(path: Path, expected_version: str) -> dict[str, str]:
         "STATE_DEVICE_SERVICE": "AppleAgxWddm",
         "STATE_SERVICE_STATUS": "Running",
         "STATE_SYSTEM_DRIVER_STATUS": "Running",
-        "STATE_UMD_COUNT": "3",
-        "STATE_UMD_UNIQUE_COUNT": "1",
-        "STATE_UMD_BASENAME": "AuroraD3D11Triton.dll",
+        "STATE_UMD_BASENAME": expected_umd,
         "STATE_INSTALLED_DISPLAY_DRIVERS_OK": "1",
         "STATE_UMD_FILES_OK": "1",
         "STATE_VULKAN_MANIFEST_OK": "1",
@@ -63,15 +86,51 @@ def parse_state(path: Path, expected_version: str) -> dict[str, str]:
     for key, value in expected.items():
         require(values.get(key, "").lower() == value.lower(),
                 f"state: {key} expected {value!r}, got {values.get(key)!r}")
+    if "STATE_UMD_FORBIDDEN_FILES_ABSENT" in values:
+        require(values["STATE_UMD_FORBIDDEN_FILES_ABSENT"] == "1",
+                "state: forbidden cross-backend UMD files present in DriverStore")
+    if "STATE_UMD_SLOTS_OK" in values:
+        require(values["STATE_UMD_SLOTS_OK"] == "1",
+                "state: UserModeDriverName slot layout mismatch")
 
     umd_path = values.get("STATE_UMD_PATH", "")
     vk_path = values.get("STATE_VULKAN_PATH", "")
-    require(PureWindowsPath(umd_path).name.lower() == "aurorad3d11triton.dll",
-            "state: registered UMD path has the wrong leaf")
+    require(bool(umd_path), "state: STATE_UMD_PATH is empty")
+    require(PureWindowsPath(umd_path).name.lower() == expected_umd.lower(),
+            f"state: registered UMD path has the wrong leaf "
+            f"(expected {expected_umd!r}, got {umd_path!r})")
     require(PureWindowsPath(vk_path).name.lower() == "asahi_d3dkmt_icd.json",
             "state: registered Vulkan manifest path has the wrong leaf")
     require(PureWindowsPath(umd_path).parent == PureWindowsPath(vk_path).parent,
             "state: UMD and Vulkan manifest are not in one DriverStore package")
+
+    umd_count = values.get("STATE_UMD_COUNT", "")
+    umd_unique = values.get("STATE_UMD_UNIQUE_COUNT", "")
+    d3d12_path = values.get("STATE_D3D12_PATH", "")
+    slots_verified = values.get("STATE_UMD_SLOTS_OK") == "1"
+    if umd_count == "3":
+        valid_unique = ("1", "2") if slots_verified else ("1",)
+        require(umd_unique in valid_unique,
+                f"state: STATE_UMD_UNIQUE_COUNT expected {valid_unique}, got {umd_unique!r}")
+        require(not d3d12_path,
+                f"state: unexpected STATE_D3D12_PATH {d3d12_path!r} with STATE_UMD_COUNT=3")
+        if "STATE_D3D12_FILES_OK" in values:
+            require(values["STATE_D3D12_FILES_OK"] == "1",
+                    "state: orphaned D3D12 UMD files present in DriverStore")
+    elif umd_count == "4":
+        valid_unique = ("2", "3") if slots_verified else ("2",)
+        require(umd_unique in valid_unique,
+                f"state: STATE_UMD_UNIQUE_COUNT expected {valid_unique}, got {umd_unique!r}")
+        require(bool(d3d12_path),
+                "state: STATE_UMD_COUNT=4 requires STATE_D3D12_PATH")
+        require(PureWindowsPath(d3d12_path).name.lower() in ("aurorad3d12.dll", "d3d12agx_umd.dll"),
+                f"state: registered D3D12 UMD path has the wrong leaf ({d3d12_path!r})")
+        require(PureWindowsPath(d3d12_path).parent == PureWindowsPath(umd_path).parent,
+                "state: D3D12 UMD is not in the same DriverStore package")
+        require(values.get("STATE_D3D12_FILES_OK") == "1",
+                "state: D3D12 UMD files incomplete in DriverStore")
+    else:
+        require(False, f"state: STATE_UMD_COUNT expected '3' or '4', got {umd_count!r}")
     return values
 
 
@@ -247,14 +306,24 @@ def parse_paging(path: Path, require_zero_anchor: bool) -> dict[str, int]:
     }
 
 
-def module_paths(text: str) -> dict[str, str]:
-    result: dict[str, str] = {}
+def module_entries(text: str) -> dict[str, list[str]]:
+    result: dict[str, list[str]] = {}
     for match in re.finditer(r"(?mi)^\s*module\s+(\S+)\s+(.+?)\s*$", text):
-        result[match.group(1).lower()] = match.group(2)
+        result.setdefault(match.group(1).lower(), []).append(match.group(2).strip())
     return result
 
 
-def parse_d3d11(path: Path, state: dict[str, str]) -> dict[str, str]:
+def loaded_paths(entries: dict[str, list[str]], name: str) -> list[str]:
+    return [
+        value for value in entries.get(name.lower(), [])
+        if value and value.upper() != "NOT LOADED"
+    ]
+
+
+def parse_d3d11(path: Path, state: dict[str, str],
+                backend: str = "native") -> dict[str, str]:
+    require(backend in VALID_D3D11_BACKENDS,
+            f"d3d11: invalid d3d11 backend {backend!r}")
     text = read_text(path)
     process_succeeded(text, "d3d11")
     require(re.findall(r"(?m)^AGXW_POSTBOOT_D3D_SIBLING_RUNTIME=(\d+)$", text)
@@ -263,28 +332,44 @@ def parse_d3d11(path: Path, state: dict[str, str]) -> dict[str, str]:
             "d3d11: system UMD pass marker absent")
     require("SYSTEM D3D11 runtime + registered Aurora UMD on AGX" in text,
             "d3d11: probe did not run in --system-hardware mode")
+    require("IDXGIVkInteropDevice: PRESENT" not in text,
+            "d3d11: DXVK interop interface present in system-hardware run")
     require(not re.search(r"(?m)^FAIL ", text), "d3d11: probe printed FAIL")
     require("VERIFIED Out[i] == 3i" in text and
             "VERIFIED all 8 sampled texels exact" in text,
             "d3d11: compute or raster readback oracle absent")
-    require(re.search(r"(?mi)^adapter \d+: .*Apple M2", text) is not None,
+    # J414s can use the shared NTAS0024 description or a specific G14S ID.
+    require(re.search(r"(?mi)^adapter \d+: (?:Apple M2\b|Apple Silicon AGX GPU(?: G14S)? +vendor=)",
+                      text) is not None,
             "d3d11: Apple AGX hardware adapter absent")
-    modules = module_paths(text)
+    entries = module_entries(text)
     for name in ("dxgi.dll", "d3d11.dll"):
-        value = modules.get(name, "")
-        require(value.lower().endswith("\\windows\\system32\\" + name),
+        paths = loaded_paths(entries, name)
+        require(len(paths) == 1 and
+                paths[0].lower().endswith("\\windows\\system32\\" + name),
                 f"d3d11: {name} did not resolve from System32")
     expected_dir = PureWindowsPath(state["STATE_UMD_PATH"]).parent
-    expected = {
-        "aurorad3d11triton.dll": state["STATE_UMD_PATH"],
-        "dxvk_d3d11.dll": str(expected_dir / "dxvk_d3d11.dll"),
-        "dxvk_dxgi.dll": str(expected_dir / "dxvk_dxgi.dll"),
-        "vulkan_asahi.dll": str(expected_dir / "vulkan_asahi.dll"),
-    }
+    if backend == "native":
+        expected = {
+            "aurorad3d11.dll": state["STATE_UMD_PATH"],
+        }
+        forbidden = NATIVE_FORBIDDEN_MODULES
+    else:
+        expected = {
+            "aurorad3d11triton.dll": state["STATE_UMD_PATH"],
+            "dxvk_d3d11.dll": str(expected_dir / "dxvk_d3d11.dll"),
+            "dxvk_dxgi.dll": str(expected_dir / "dxvk_dxgi.dll"),
+            "vulkan_asahi.dll": str(expected_dir / "vulkan_asahi.dll"),
+        }
+        forbidden = TRITON_FORBIDDEN_MODULES
     for name, wanted in expected.items():
-        got = modules.get(name, "")
-        require(got.lower() == wanted.lower(),
-                f"d3d11: loaded {name} path {got!r}, expected {wanted!r}")
+        paths = loaded_paths(entries, name)
+        require(len(paths) == 1 and paths[0].lower() == wanted.lower(),
+                f"d3d11: loaded {name} paths {paths!r}, expected {wanted!r}")
+    for name in (*forbidden, "d3d10warp.dll"):
+        paths = loaded_paths(entries, name)
+        require(not paths,
+                f"d3d11: {backend} backend unexpectedly loaded {name} ({paths!r})")
     return expected
 
 
@@ -316,24 +401,45 @@ def main() -> int:
     parser.add_argument("--d3d11", type=Path, required=True)
     parser.add_argument("--vulkan", type=Path, required=True)
     parser.add_argument("--expected-version", default="0.1.325.0")
+    parser.add_argument(
+        "--d3d11-backend",
+        default=None,
+        help="Expected D3D11 UMD backend: native (default) or triton "
+             "(defaults to AGX_WDDM_D3D11_BACKEND when set, else native)",
+    )
     args = parser.parse_args()
+
+    backend = (
+        args.d3d11_backend
+        if args.d3d11_backend is not None
+        else os.environ.get("AGX_WDDM_D3D11_BACKEND", "native")
+    )
+    if backend not in VALID_D3D11_BACKENDS:
+        parser.error(
+            f"AGX_WDDM_D3D11_BACKEND / --d3d11-backend must be one of "
+            f"{', '.join(VALID_D3D11_BACKENDS)} (got {backend!r})"
+        )
 
     summary: dict[str, object] = {
         "schema": "aurora.apple-agx-wddm.postboot.v1",
         "expected_version": args.expected_version,
+        "d3d11_backend": backend,
         "passed": False,
     }
     try:
-        state = parse_state(args.state, args.expected_version)
-        summary["state"] = {
+        state = parse_state(args.state, args.expected_version, backend)
+        state_summary: dict[str, str] = {
             "driver_version": state["STATE_DEVICE_VERSION"],
             "umd_path": state["STATE_UMD_PATH"],
             "vulkan_path": state["STATE_VULKAN_PATH"],
         }
+        if state.get("STATE_D3D12_PATH"):
+            state_summary["d3d12_path"] = state["STATE_D3D12_PATH"]
+        summary["state"] = state_summary
         summary["qdc"] = parse_qdc(args.qdc)
         pre = parse_paging(args.paging, require_zero_anchor=True)
         summary["paging"] = pre
-        summary["d3d11"] = parse_d3d11(args.d3d11, state)
+        summary["d3d11"] = parse_d3d11(args.d3d11, state, backend)
         summary["vulkan"] = parse_vulkan(args.vulkan)
         post = parse_paging(args.post_paging, require_zero_anchor=False)
         require(post["canonicalized"] >= pre["canonicalized"],

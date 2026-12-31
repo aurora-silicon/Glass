@@ -8,6 +8,7 @@ aurora_kmdf_init "${0:A:h}" apple-pmp
 aurora_kmdf_build_driver ApplePmp "$driver/ApplePmp.inx" \
     "$driver/ApplePmpBootargs.c" \
     "$driver/ApplePmpDart.c" \
+    "$driver/ApplePmpHandover.c" \
     "$driver/ApplePmpProtocol.c" \
     "$driver/ApplePmpReport.c" \
     "$driver/ApplePmpTemps.c" \
