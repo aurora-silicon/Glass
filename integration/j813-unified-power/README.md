@@ -10,17 +10,18 @@ outside M1 passes; the M1 cases' failures are listed).
 
 Cases:
 
-- `shutdown_d3_*` (`PowerActionShutdown`, `PowerActionShutdownReset`,
-  `PowerActionShutdownOff`): monitor D3 then adapter D3 on a started unified
-  owner (with T8142 hardware-pinned always-on `PMGR_GPX` modelled on
-  `ShutdownReset`). Verifies actual `AgxwSetPowerState` -> `AgxwG17RenderSuspend`
-  -> `AgxwG17SessionSuspendGpuOffLocked` -> `agxw_g17_boot_gpu_off`
-  (`agx3_boot_gpu_off`) -> `stop_confirm` -> `AgxwG17OnPowerState(0)` ->
-  `power_off_domain(PMGR_GFX/GPX)`: strict SError-safe ordering (ASC halt ->
-  IRQ silence -> HW I2A FIFO drain on both roles -> `G17IrqArmed = 0` ->
-  `PMGR_GFX` off), zero post-power-off GFX/GFX1 MMIO touches, zero G14 touches,
-  cold re-invocation safety, and hard-shutdown poisoning vs Fast Startup
-  unpoisoned resume state.
+- `shutdown_d3_*` sends monitor D3 followed by adapter D3 through
+  `AgxwSetPowerState`, `AgxwG17RenderSuspend` and `AgxwG17SessionSuspendLocked`.
+  For a T8142 restart (J813 and J704 profiles), both firmware CPUs must
+  confirm halt. The mailbox must remain powered with the interrupt handler
+  in discard mode until platform reset. A final receive on a disarmed
+  level interrupt can otherwise stall restart. The T6050 restart case
+  still requires a full power cut. Profile selection in this workflow
+  exercises the power decision on the shared J813 harness.
+- Ordinary shutdown and Fast Startup must halt the ASCs, silence and drain
+  both hardware FIFOs, disarm interrupts and then gate GFX. The workflow
+  checks that a second power-off notification avoids mailbox MMIO and that
+  only terminal shutdown poisons the queues.
 - `sleep_d3_hibernate`, `warm_d3_none`, `shutdown_off_gpu_off_fails`: Hibernate
   powers GPU off without poisoning; warm runtime D3 (`PowerActionNone`)
   suspends render without halting ASC, disarming IRQs, or cutting `PMGR_GFX`;

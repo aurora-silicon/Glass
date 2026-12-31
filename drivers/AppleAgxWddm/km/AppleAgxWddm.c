@@ -5026,14 +5026,10 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
         BOOLEAN isHardShutdown =
             (ActionType == PowerActionShutdown ||
              ActionType == PowerActionShutdownReset);
-        BOOLEAN shouldPowerOffGpu =
-            (ActionType == PowerActionHibernate ||
-             ActionType == PowerActionShutdownOff ||
-             ActionType == PowerActionSleep);
         if (DevicePowerState != PowerDeviceD0) {
             if (AgxwUsesAgx3Backend(adapter) && !isHardShutdown) {
                 NTSTATUS suspendStatus =
-                    AgxwG17RenderSuspend(adapter, shouldPowerOffGpu);
+                    AgxwG17RenderSuspend(adapter, ActionType);
                 if (!NT_SUCCESS(suspendStatus)) {
                     AgxwG17RenderStopThermal(adapter);
                     if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {
@@ -5045,11 +5041,9 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
                 }
             } else {
                 if (AgxwUsesAgx3Backend(adapter)) {
-                    /* A hard shutdown has no D0 return. Stop the unified
-                     * firmware and drain the mailbox IRQs before the power
-                     * domains go away, as on fast startup. Keep the final
-                     * fail-stop below even if the bounded drain times out. */
-                    (VOID)AgxwG17RenderSuspend(adapter, TRUE);
+                    /* The final DMA fail-stop below still runs if the
+                     * bounded render drain times out. */
+                    (VOID)AgxwG17RenderSuspend(adapter, ActionType);
                     AgxwG17RenderStopThermal(adapter);
                 }
                 if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {

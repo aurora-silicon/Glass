@@ -3149,16 +3149,17 @@ NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 
     return STATUS_SUCCESS;
 }
 
-/* DeviceLock held, PASSIVE: cleanly halt GPU ASC, drain hardware I2A FIFO and
- * disarm G17IrqArmed while PMGR_GFX is still powered, then power off GFX/AFR/GPX
- * for S4/Fast Startup suspend. Unlike AgxwG17SessionGpuOffLocked, leaves p->dead
- * and Adapter->G17GpuOff clear and marks p->boot.suspended_off = 1 so D0 resume
- * runs AgxwG17SessionColdRestartLocked cleanly. */
-NTSTATUS AgxwG17SessionSuspendGpuOffLocked(PAGXW_ADAPTER Adapter)
+/* DeviceLock held, PASSIVE. Warm runtime D3 leaves firmware running.
+ * A full power cut records suspended_off for the D0 cold restart. */
+NTSTATUS AgxwG17SessionSuspendLocked(PAGXW_ADAPTER Adapter, POWER_ACTION ActionType)
 {
     struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
     struct agxw_g17_gpu_off_result r;
 
+    if (ActionType != PowerActionShutdown && ActionType != PowerActionShutdownReset &&
+        ActionType != PowerActionHibernate && ActionType != PowerActionShutdownOff &&
+        ActionType != PowerActionSleep)
+        return STATUS_SUCCESS;
     if (InterlockedCompareExchange(&Adapter->G17GpuOff, 0, 0) != 0)
         return STATUS_SUCCESS;
     if (p == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
@@ -3167,6 +3168,21 @@ NTSTATUS AgxwG17SessionSuspendGpuOffLocked(PAGXW_ADAPTER Adapter)
     {
         if (!p->boot.faulted)
             p->boot.suspended_off = 1u;
+        return STATUS_SUCCESS;
+    }
+    /* On T8142 the mailbox level can remain asserted while GPX is
+     * pinned on and GFX is being gated. A Windows restart can then stall
+     * before SYSTEM_RESET with no ISR left to clear the line. After idle
+     * and confirmed halt of both ASCs, retain the powered mailbox in
+     * discard mode until reset, just as for a retained device stop.
+     * A failed halt still takes the normal GPU-off path below. */
+    if (ActionType == PowerActionShutdownReset &&
+        agxw_profile_chip_id(Adapter->HardwareProfile) == 0x8142u &&
+        agxw_g17_boot_stop_retained(&p->boot) == 0)
+    {
+        if (p->pmc.raised)
+            (VOID)agxw_g17_pmc_restore(&p->pmc);
+        AgxwG17IrqSilence(Adapter);
         return STATUS_SUCCESS;
     }
     if (agxw_g17_boot_gpu_off(&p->boot, &r) != 0)

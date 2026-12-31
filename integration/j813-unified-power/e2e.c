@@ -1218,26 +1218,38 @@ static PAGXW_ADAPTER started_owner(void)
 
 static void shutdown_d3(const char *dir)
 {
-    static const POWER_ACTION actions[] = { PowerActionShutdown, PowerActionShutdownReset,
-                                            PowerActionShutdownOff };
-    static const char *names[] = { "shutdown", "shutdown_reset", "shutdown_off" };
-    for (unsigned i = 0; i < 3; i++) {
+    static const struct {
+        POWER_ACTION action;
+        const char *name;
+        uint32_t profile;
+        int retain;
+    } cases[] = {
+        { PowerActionShutdown, "shutdown", AGXW_PROFILE_J813, 0 },
+        { PowerActionShutdownReset, "shutdown_reset", AGXW_PROFILE_J813, 1 },
+        { PowerActionShutdownOff, "shutdown_off", AGXW_PROFILE_J813, 0 },
+        { PowerActionShutdownReset, "reset_j704", AGXW_PROFILE_J704, 1 },
+        { PowerActionShutdownReset, "reset_t6050", AGXW_PROFILE_T6050_C, 0 },
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         PAGXW_ADAPTER a;
         NTSTATUS child, adapter;
         char name[64], extra[768];
-        int is_hard = (actions[i] == PowerActionShutdown ||
-                       actions[i] == PowerActionShutdownReset);
+        int is_hard = (cases[i].action == PowerActionShutdown ||
+                       cases[i].action == PowerActionShutdownReset);
 
         reset_world();
         a = started_owner();
-        /* Model T8142 M5 hardware-pinned always-on PMGR_GPX on ShutdownReset (FM-P3). */
-        if (actions[i] == PowerActionShutdownReset)
+        /* Exercise policy selection on the live owner after the shared start. */
+        a->UnifiedProfileId = cases[i].profile;
+        a->HardwareProfile = agxw_profile_lookup(a->UnifiedProfileId);
+        check(AgxwIsUnifiedOwner(a), "shutdown profile owns the unified adapter");
+        if (cases[i].retain)
             pmgr_gpx_pinned_on = 1;
         swaps = ext_swaps = 0;
         clear_trace();
         /* dxgkrnl at shutdown: the monitor (child) to D3, then the adapter. */
-        child = AgxwSetPowerState(a, APPLE_DISPLAY_CHILD_UID, PowerDeviceD3, actions[i]);
-        adapter = AgxwSetPowerState(a, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3, actions[i]);
+        child = AgxwSetPowerState(a, APPLE_DISPLAY_CHILD_UID, PowerDeviceD3, cases[i].action);
+        adapter = AgxwSetPowerState(a, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3, cases[i].action);
         check(child == STATUS_SUCCESS && adapter == STATUS_SUCCESS, "both D3 requests succeed");
         check(bugchecks == 0, "no VIDEO_TDR_FAILURE bugcheck");
         check(hw_touches == 0,
@@ -1245,21 +1257,33 @@ static void shutdown_d3(const char *dir)
         check(ext_swaps == 1 && swaps == 0 && owner_run.External.active &&
                   !owner_run.Owner.panel_on && owner_run.Suspended,
               "child D3 blanks via external direct owner and adapter D3 suspends direct owner");
-        /* FM-P1 & FM-P2: ALL three shutdown actions stop both G17 ASCs, silence/drain
-         * both hardware I2A FIFOs and disarm G17IrqArmed BEFORE cutting PMGR_GFX power! */
-        check(cpu_writes >= 2 && !g17_plat.boot.running && g17_plat.boot.powered_off &&
-                  g17_plat.boot.suspended_off && g17_render.PowerSuspended == 1,
-              "G17 firmware halted, powered_off and suspended_off recorded");
-        check(a->G17IrqArmed == 0 && irq_hw_drains[0] == 1 && irq_hw_drains[1] == 1,
-              "both hardware I2A FIFOs drained and G17IrqArmed disarmed before PMGR_GFX off");
-        check(pmgr_gfx_off == 1 && (pmgr_gpx_pinned_on ? pmgr_gpx_off == 0 : pmgr_gpx_off == 1),
-              "PMGR_GFX powered off (and pinned T8142 PMGR_GPX tolerated on ShutdownReset)");
-        check(ordered("STOP:g17-asc-write", "IRQ:silence-2") &&
-                  ordered("IRQ:silence-2", "IRQ:hw-drain-role0") &&
-                  ordered("IRQ:hw-drain-role0", "IRQ:hw-drain-role1") &&
-                  ordered("IRQ:hw-drain-role1", "IRQ:disarm-0") &&
-                  ordered("IRQ:disarm-0", "PMGR:gfx-off"),
-              "strict SError-safe order: ASC halt -> IRQ silence -> HW FIFO drain -> disarm -> PMGR_GFX off");
+        if (cases[i].retain) {
+            /* A final receive after disarm left GSIV 998 asserted on J813.
+             * A pending level must still have a powered discard consumer. */
+            check(cpu_writes >= 2 && g17_plat.boot.retained_stop == 2 &&
+                      !g17_plat.boot.running && g17_render.PowerSuspended == 1,
+                  "reset waits for both firmware CPUs to halt");
+            check(!g17_plat.boot.powered_off && !g17_plat.boot.suspended_off &&
+                      !pmgr_writes && !pmgr_gfx_off && !pmgr_gpx_off,
+                  "reset leaves mailbox MMIO live until platform reset");
+            check(a->G17IrqArmed == 2 && ordered("STOP:g17-asc-write", "IRQ:silence-2") &&
+                      !irq_hw_drains[0] && !irq_hw_drains[1],
+                  "late receive still has a discard consumer after halt");
+        } else {
+            check(cpu_writes >= 2 && !g17_plat.boot.running && g17_plat.boot.powered_off &&
+                      g17_plat.boot.suspended_off && g17_render.PowerSuspended == 1,
+                  "G17 firmware halted, powered_off and suspended_off recorded");
+            check(a->G17IrqArmed == 0 && irq_hw_drains[0] == 1 && irq_hw_drains[1] == 1,
+                  "both hardware I2A FIFOs drained and G17IrqArmed disarmed before PMGR_GFX off");
+            check(pmgr_gfx_off == 1 && (pmgr_gpx_pinned_on ? pmgr_gpx_off == 0 : pmgr_gpx_off == 1),
+                  "PMGR_GFX and PMGR_GPX powered off");
+            check(ordered("STOP:g17-asc-write", "IRQ:silence-2") &&
+                      ordered("IRQ:silence-2", "IRQ:hw-drain-role0") &&
+                      ordered("IRQ:hw-drain-role0", "IRQ:hw-drain-role1") &&
+                      ordered("IRQ:hw-drain-role1", "IRQ:disarm-0") &&
+                      ordered("IRQ:disarm-0", "PMGR:gfx-off"),
+                  "strict SError-safe order: ASC halt -> IRQ silence -> HW FIFO drain -> disarm -> PMGR_GFX off");
+        }
         if (is_hard) {
             /* FM-P1 / FM-P5: hard shutdown also stops thermal and runs fail-stop poison. */
             check(thermal_stops == 1 &&
@@ -1275,21 +1299,23 @@ static void shutdown_d3(const char *dir)
                       a->FirmwareBooted && a->TdrDmaQuiesced == 0,
                   "Fast Startup powers off GPU without poisoning the adapter");
         }
-        /* Cold re-invocation of on_power_state(0) after powered_off must NOT touch HW I2A MMIO (FM-P2). */
-        AgxwG17OnPowerState(&g17_plat, AGXW_G17_POWER_HOOK_OFF);
-        check(irq_cold_disarms == 1 && irq_hw_drains[0] == 1 && irq_hw_drains[1] == 1 && hw_touches == 0,
-              "cold on_power_state(0) after powered_off skips HW FIFO MMIO");
+        if (!cases[i].retain) {
+            /* Cold re-invocation of on_power_state(0) after powered_off must NOT touch HW I2A MMIO (FM-P2). */
+            AgxwG17OnPowerState(&g17_plat, AGXW_G17_POWER_HOOK_OFF);
+            check(irq_cold_disarms == 1 && irq_hw_drains[0] == 1 && irq_hw_drains[1] == 1 && hw_touches == 0,
+                  "cold on_power_state(0) after powered_off skips HW FIFO MMIO");
+        }
         check(a->Display.AdapterPowerState == PowerDeviceD3 && a->Started && a->DisplayStarted,
               "display adapter D3 recorded; nothing unpublished");
         check(lock_depth == 0, "no lock held on return");
-        snprintf(name, sizeof(name), "shutdown_d3_%s", names[i]);
+        snprintf(name, sizeof(name), "shutdown_d3_%s", cases[i].name);
         snprintf(extra, sizeof(extra),
                  "\"action\":%d,\"child_status\":%d,\"adapter_status\":%d,\"left\":{\"PagingPoisoned\":%d,"
                  "\"CompletionPoisoned\":%d,\"MailboxPoisoned\":%d,\"MailboxClosed\":%d,\"FirmwareBooted\":%d,"
                  "\"TdrDmaQuiesced\":%d,\"G17IrqArmed\":%d,\"pmgr_gfx_off\":%d,\"pmgr_gpx_off\":%d,"
                  "\"pmgr_gpx_pinned_on\":%d,\"g17_firmware_running\":%d,\"g17_powered_off\":%d,"
                  "\"irq_drains\":[%d,%d],\"owner_suspended\":%d}",
-                 (int)actions[i], (int)child, (int)adapter, a->PagingPoisoned, a->CompletionPoisoned,
+                 (int)cases[i].action, (int)child, (int)adapter, a->PagingPoisoned, a->CompletionPoisoned,
                  a->MailboxPoisoned, (a->MailboxWorkQueued & AGXW_MAILBOX_WORK_CLOSED) != 0,
                  a->FirmwareBooted, a->TdrDmaQuiesced, a->G17IrqArmed, pmgr_gfx_off, pmgr_gpx_off,
                  pmgr_gpx_pinned_on, g17_plat.boot.running, g17_plat.boot.powered_off,

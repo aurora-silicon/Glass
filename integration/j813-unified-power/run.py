@@ -22,7 +22,7 @@ AgxwStopDeviceAndReleasePostDisplayOwnership, AgxwUnload, AgxwCommitVidPn,
 AgxwPresentDdi, AgxwSetVidPnSourceAddressDdi;
 AppleAgxWddm.h AgxwIsUnifiedOwner, AgxwUsesAgx3Backend, AgxwNoteFirmwareDownAt,
 the KMD wait helpers; AppleAgxWddmUnifiedGpu.c AgxwG17OnPowerState,
-AgxwG17SessionStopRetained, AgxwG17SessionSuspendGpuOffLocked,
+AgxwG17SessionStopRetained, AgxwG17SessionSuspendLocked,
 AgxwG17ConsumeUnifiedArm and the arm/IRQ statuses; AppleAgxWddmUnifiedRender.c
 AgxwG17RenderSuspend; agxw_agx3_boot.c's retained stop and GPU-off (stop_confirm,
 on_power_state, PMGR_GFX/PMGR_GPX power_off_domain); AppleDisplay.c +
@@ -83,7 +83,8 @@ FAILED_START = ["failed_start_remove_" + s for s in ("arm_stuck", "marker", "poo
                                                      "queues", "dcp_start", "source_count",
                                                      "flip_start")]
 HARD_SHUTDOWN = ["shutdown_d3_shutdown", "shutdown_d3_shutdown_reset"]
-POWER_OFF_CASES = HARD_SHUTDOWN + ["shutdown_d3_shutdown_off", "sleep_d3_hibernate"]
+POWER_OFF_CASES = ["shutdown_d3_shutdown", "shutdown_d3_reset_t6050",
+                   "shutdown_d3_shutdown_off", "sleep_d3_hibernate"]
 SHUTDOWN = HARD_SHUTDOWN + ["shutdown_d3_shutdown_off"]
 M1_CASES = set(FAILED_START)
 GUARD = "(Adapter->J813UnifiedArmConsumed && !Adapter->J813UnifiedShown)"
@@ -185,15 +186,25 @@ MUTANTS = {
         "AppleAgxWddm.c", "        AgxwUnifiedWriteRemoveRecord(adapter);\n", "        (VOID)0;\n",
         ["boot157_unarmed_then_armed", "boundary_armed_admission_refused",
          "before_arm_remove_profile_failure", "before_arm_remove_arm_gone_at_consumption"]),
-    # M2: hard shutdown skips GPU power-off (passes FALSE to AgxwG17RenderSuspend),
+    # M2: hard shutdown takes the warm D3 path,
     # leaving G17 ASCs running, G17IrqArmed armed, and PMGR_GFX powered on.
     "m2_hard_shutdown_skips_gpu_off": (
         "AppleAgxWddm.c",
-        "                    (VOID)AgxwG17RenderSuspend(adapter, TRUE);\n"
+        "                    (VOID)AgxwG17RenderSuspend(adapter, ActionType);\n"
         "                    AgxwG17RenderStopThermal(adapter);",
-        "                    (VOID)AgxwG17RenderSuspend(adapter, FALSE);\n"
+        "                    (VOID)AgxwG17RenderSuspend(adapter, PowerActionNone);\n"
         "                    AgxwG17RenderStopThermal(adapter);",
         HARD_SHUTDOWN),
+    "m2_reset_disarms_live_mailbox": (
+        "AppleAgxWddmUnifiedGpu.c",
+        "        agxw_profile_chip_id(Adapter->HardwareProfile) == 0x8142u &&",
+        "        FALSE &&",
+        ["shutdown_d3_shutdown_reset", "shutdown_d3_reset_j704"]),
+    "m2_reset_retains_other_soc": (
+        "AppleAgxWddmUnifiedGpu.c",
+        "        agxw_profile_chip_id(Adapter->HardwareProfile) == 0x8142u &&",
+        "        TRUE &&",
+        ["shutdown_d3_reset_t6050"]),
     # M2: agx3_boot_gpu_off skips on_power_state(0) before cutting PMGR_GFX,
     # leaving hardware I2A FIFOs undrained and G17IrqArmed armed across power-off.
     "m2_on_power_state_skipped": (
@@ -350,7 +361,7 @@ def extract(src):
               mac(g, "AGXW_G17_IRQ_HELD"),
               fn(g, "AgxwG17OnPowerState"),
               fn(g, "AgxwG17SessionStopRetained"),
-              fn(g, "AgxwG17SessionSuspendGpuOffLocked")]
+              fn(g, "AgxwG17SessionSuspendLocked")]
     if "static volatile LONG AgxwUnifiedImagePinned;" in g:
         parts += ["static volatile LONG AgxwUnifiedImagePinned;",
                   fn(g, "AgxwUnifiedPinImageUntilReboot")]
@@ -574,7 +585,7 @@ def main():
                    "translated resource list + 2 G17 interrupts built from agxw_agx3_boot.h "
                    "and AppleDisplayDirectCore.h constants.",
                    "G17 hard shutdown / Fast Startup / Hibernate run actual AgxwSetPowerState, "
-                   "AgxwG17RenderSuspend, AgxwG17SessionSuspendGpuOffLocked, agxw_g17_boot_gpu_off "
+                   "AgxwG17RenderSuspend, AgxwG17SessionSuspendLocked, agxw_g17_boot_gpu_off "
                    "(agx3_boot_gpu_off -> stop_confirm -> AgxwG17OnPowerState -> power_off_domain).",
                    "The owner's swaps (asi_direct_external_panel_power / asi_direct_owner_panel_power) "
                    "are recorded at the session boundary, not run on DCP silicon.",
