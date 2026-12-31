@@ -173,11 +173,10 @@ NTSTATUS AgxwProfileLevelDesc(PAGXW_ADAPTER Adapter, UINT Level,
     return STATUS_SUCCESS;
 }
 
-#define AGXW_GPU_VERSION_NAME_LENGTH 32u
 struct agxw_gpu_version_wire
 {
-    WCHAR BiosVersion[AGXW_GPU_VERSION_NAME_LENGTH];
-    WCHAR GpuArchitecture[AGXW_GPU_VERSION_NAME_LENGTH];
+    WCHAR BiosVersion[AGXW_ADAPTER_NAME_CCH];
+    WCHAR GpuArchitecture[AGXW_ADAPTER_NAME_CCH];
 };
 
 _Static_assert(sizeof(struct agxw_gpu_version_wire) == 128u,
@@ -188,8 +187,6 @@ NTSTATUS AgxwQueryGpuVersion(PAGXW_ADAPTER Adapter,
 {
     struct agxw_gpu_version_wire *version;
     static const WCHAR bios[] = L"Aura/Mu";
-    const char *archName;
-    ULONG i;
 
     if (Query->OutputDataSize < sizeof(*version))
     {
@@ -198,9 +195,8 @@ NTSTATUS AgxwQueryGpuVersion(PAGXW_ADAPTER Adapter,
     version = (struct agxw_gpu_version_wire *)Query->pOutputData;
     RtlZeroMemory(version, Query->OutputDataSize);
     RtlCopyMemory(version->BiosVersion, bios, sizeof(bios));
-    archName = agxw_profile_name(AgxwHardwareProfile(Adapter));
-    for (i = 0u; i + 1u < AGXW_GPU_VERSION_NAME_LENGTH && archName[i] != '\0'; i++)
-        version->GpuArchitecture[i] = (WCHAR)(unsigned char)archName[i];
-    version->GpuArchitecture[i] = L'\0';
+    /* Windows 11 ARM64 returns only the first 16 characters to KMT clients.
+     * Report the architecture code here and keep branding in the adapter name. */
+    agxw_gpu_architecture(&Adapter->Identity, version->GpuArchitecture);
     return STATUS_SUCCESS;
 }

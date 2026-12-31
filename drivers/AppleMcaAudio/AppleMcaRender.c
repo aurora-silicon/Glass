@@ -190,7 +190,17 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
     ren->MixBufferFrames = NTASI_MCA_RENDER_PERIOD_FRAMES;
     ren->StereoBuffer = ren->MixBuffer + (SIZE_T)NTASI_MCA_RENDER_PERIOD_FRAMES *
                                              desc->channels;
-    ntasi_mca_xover_reset(&ren->Xover);
+    {
+        /* Only select a board-calibrated profile when ADT identity is valid;
+         * T6030/T6031 ship in both 14" and 16" chassis, so an unvalidated SoC
+         * must fail safe to the generic 2-way LR4 crossover. */
+        const char *board = Adapter->BoardValid ? Adapter->Board : NULL;
+
+        ntasi_mca_dsp_init(&ren->SpeakerDsp, ntasi_mca_dsp_profile_for_board(board));
+        (VOID)ntasi_mca_dsp_configure_slots(&ren->SpeakerDsp,
+                                            AppleMcaTas2764Amps(Adapter),
+                                            AppleMcaTas2764AmpCount(Adapter));
+    }
 
     status = AppleMcaDmaConfigureRender(Adapter, ren, auth);
     if (!NT_SUCCESS(status)) {
@@ -823,8 +833,8 @@ VOID AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
         return;
     }
 
-    if (ntasi_mca_render_map_stereo_to_amps_xover(
-            &Ren->Xover, stereo, NTASI_MCA_RENDER_PERIOD_FRAMES, Ren->MixBuffer,
+    if (ntasi_mca_dsp_process_6amp(
+            &Ren->SpeakerDsp, stereo, NTASI_MCA_RENDER_PERIOD_FRAMES, Ren->MixBuffer,
             (size_t)Ren->MixBufferFrames * Ren->Desc->channels) !=
         NTASI_MCA_RENDER_OK) {
         RtlZeroMemory((PUCHAR)Ren->BufferVa + Offset, period_bytes);

@@ -158,6 +158,7 @@ typedef struct _NTASI_AOP_ADAPTER {
     BOOLEAN   IsT6000;
     BOOLEAN   IsT8152;
     PNTASI_AOP_T8152_STATE T8152;
+    PNTASI_AOP_T8152_STATE T8152Memory; /* the same, until the device object goes */
     EX_RUNDOWN_REF T8152Rundown;
     BOOLEAN   T8152RundownActive;
     BOOLEAN   IsT6030;

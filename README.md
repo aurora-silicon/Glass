@@ -224,7 +224,8 @@ with `pnputil /add-driver <driver>.inf /install`.
 | [`drivers/`](drivers/) | 67 Windows ARM64 kernel drivers, `AicHal`, and portable C11 hardware cores (`64` in `tools/driver`, `39` macOS cross-buildable, `47` host-testable) |
 | [`common/`](common/) | Shared cross-driver portable libraries (including `common/adt/` Device Tree walker) |
 | [`include/`](include/) | Shared IOCTL and cross-driver ABI headers |
-| [`umd/`](umd/) | Borealis D3D11 UMD (`AuroraD3D11Triton`) and UMD build scripts |
+| [`drivers/AppleAgxWddm/`](drivers/AppleAgxWddm/) | Shared AGX display miniport and [native ARM64 D3D11 build and verification](integration/agx-native-d3d11/) |
+| [`umd/`](umd/) | Optional Triton/DXVK D3D11 backend and diagnostic UMD |
 | [`gpu/`](gpu/) | Borealis GPU build overlays (`honeykrisp`, `dxvk`, `vkd3d`, `vulkan-loader`) and test probes |
 | [`apps/`](apps/) | Companion Windows apps (`AuroraControl`, `AuroraFanControl`, `AuroraFurMarkVK`) |
 | [`auroradbg/`](auroradbg/) | `abg` build, boot, recovery, and guest-control CLI/service |
