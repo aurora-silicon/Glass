@@ -193,7 +193,7 @@ static HRESULT make_structured(ID3D11Device *dev, UINT count, UINT bind,
 /* Alternate modes load Microsoft's System32 runtime by base name.  The WARP
  * control validates the oracle itself.  The system-hardware mode is the real
  * WDDM/UMD acceptance path: DXGI selects AppleAgxWddm, the runtime loads the
- * registered AuroraD3D11Triton.dll, and the same numerical workload must pass.
+ * registered Aurora UMD, and the same numerical workload must pass.
  * Put the exe in a directory without sibling d3d11.dll/dxgi.dll for either.
  * Workload options are parsed independently so the hardware ladder can run a
  * fresh-device compute-only or graphics-only probe before the combined path. */
@@ -400,6 +400,7 @@ int main(int argc, char **argv)
         select = g_system_hardware
             ? ((ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
                (ad.VendorId == 0x10005 ||
+                wcsstr(ad.Description, L"Apple Silicon AGX GPU") == ad.Description ||
                 wcsstr(ad.Description, L"Apple M2") != NULL))
             : (i == 0);
         if (select && adapter == NULL) {
@@ -442,6 +443,8 @@ int main(int argc, char **argv)
                                     &dev, &got, &ctx);
     }
     if (FAILED(hr)) {
+        report_module("AuroraD3D11.dll");
+        report_module("d3d10warp.dll");
         report_module("AuroraD3D11Triton.dll");
         report_module("dxvk_d3d11.dll");
         report_module("dxvk_dxgi.dll");
@@ -453,6 +456,8 @@ int main(int argc, char **argv)
            (unsigned)(got >> 8) & 0xf);
     report_module("vulkan-1.dll");
     report_module("vulkan_asahi.dll");
+    report_module("AuroraD3D11.dll");
+    report_module("d3d10warp.dll");
     report_module("AuroraD3D11Triton.dll");
     report_module("dxvk_d3d11.dll");
     report_module("dxvk_dxgi.dll");

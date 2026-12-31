@@ -8,6 +8,7 @@ project_dir=${script_dir:h:h:h}
 program=${0:t}
 parser=$script_dir/parse-apple-agx-wddm-postboot.py
 expected_version=0.1.325.0
+d3d11_backend=${AGX_WDDM_D3D11_BACKEND-native}
 timeout_seconds=60
 out_dir=
 memory_probe=
@@ -18,12 +19,14 @@ vulkan_probe=
 usage() {
     print -u2 "usage: $program --memory-probe TARGET.exe --qdc-probe TARGET.exe"
     print -u2 "          --d3d11-probe TARGET.exe --vulkan-probe TARGET.exe"
-    print -u2 "          [--expected-version 0.1.325.0] [--timeout-seconds 60]"
-    print -u2 "          [--out-dir HOST_DIRECTORY]"
+    print -u2 "          [--expected-version 0.1.325.0] [--d3d11-backend native|triton]"
+    print -u2 "          [--timeout-seconds 60] [--out-dir HOST_DIRECTORY]"
     print -u2 ""
     print -u2 "All executable paths are existing absolute paths on Windows."
     print -u2 "The Vulkan executable must be vkcompute; the D3D11 executable must"
-    print -u2 "support --system-hardware. Nothing is pushed, installed, restarted,"
+    print -u2 "support --system-hardware. Defaults to native AuroraD3D11.dll;"
+    print -u2 "set AGX_WDDM_D3D11_BACKEND=triton or --d3d11-backend triton for"
+    print -u2 "the legacy Triton/DXVK stack. Nothing is pushed, installed, restarted,"
     print -u2 "enabled, disabled, or written to the target by this harness."
 }
 
@@ -59,6 +62,11 @@ while (( $# > 0 )); do
             expected_version=$2
             shift 2
             ;;
+        --d3d11-backend)
+            (( $# >= 2 )) || die "--d3d11-backend needs a value"
+            d3d11_backend=$2
+            shift 2
+            ;;
         --timeout-seconds)
             (( $# >= 2 )) || die "--timeout-seconds needs a value"
             timeout_seconds=$2
@@ -86,6 +94,10 @@ done
 [[ -n $vulkan_probe ]] || die "--vulkan-probe is required"
 [[ -f $parser ]] || die "missing parser: $parser"
 [[ $expected_version == <->.<->.<->.<-> ]] || die "invalid expected version"
+case $d3d11_backend in
+    native|triton) ;;
+    *) die "AGX_WDDM_D3D11_BACKEND / --d3d11-backend must be native or triton (got: $d3d11_backend)" ;;
+esac
 [[ $timeout_seconds == <-> ]] || die "timeout must be an integer"
 (( timeout_seconds >= 5 && timeout_seconds <= 180 )) ||
     die "timeout must be between 5 and 180 seconds"
@@ -111,11 +123,13 @@ fi
 mkdir -p -- "$out_dir"
 out_dir=${out_dir:A}
 
-print "AppleAgxWddm .235 read-only post-boot validation"
+print "AppleAgxWddm .235 read-only post-boot validation (d3d11_backend=$d3d11_backend)"
 print "evidence=$out_dir"
 abg windows ping | tee "$out_dir/ping.txt"
 
-state_ps=$(cat <<'POWERSHELL'
+state_ps=$(
+    print -r -- "\$d3d11Backend = '$d3d11_backend'"
+    cat <<'POWERSHELL'
 $ErrorActionPreference = 'Stop'
 $instance = 'ACPI\NTAS0024\0'
 $devices = @(Get-PnpDevice -PresentOnly | Where-Object InstanceId -eq $instance)
@@ -132,18 +146,73 @@ $systemDriver = Get-CimInstance Win32_SystemDriver -Filter "Name='AppleAgxWddm'"
 $umd = @($class.UserModeDriverName)
 $umdUnique = @($umd | Sort-Object -Unique)
 $installed = @($class.InstalledDisplayDrivers)
-$umdPath = if ($umd.Count -gt 0) { [string]$umd[0] } else { '' }
+if ($d3d11Backend -eq 'native') {
+    $expectedInstalled = 'AuroraD3D11'
+    $requiredUmdFiles = @(
+        'AuroraD3D11.dll', 'vulkan_asahi.dll', 'asahi_d3dkmt_icd.json'
+    )
+    $forbiddenUmdFiles = @(
+        'AuroraD3D11Triton.dll', 'dxvk_d3d11.dll', 'dxvk_dxgi.dll'
+    )
+} else {
+    $expectedInstalled = 'AuroraD3D11Triton'
+    $requiredUmdFiles = @(
+        'AuroraD3D11Triton.dll', 'dxvk_d3d11.dll', 'dxvk_dxgi.dll',
+        'vulkan_asahi.dll', 'asahi_d3dkmt_icd.json'
+    )
+    $forbiddenUmdFiles = @(
+        'AuroraD3D11.dll'
+    )
+}
+$umdPath = if ($umd.Count -ge 3) { [string]$umd[2] } elseif ($umd.Count -gt 0) { [string]$umd[0] } else { '' }
 $driverStore = if ($umdPath) { Split-Path -Parent $umdPath } else { '' }
-$requiredUmdFiles = @(
-    'AuroraD3D11Triton.dll', 'dxvk_d3d11.dll', 'dxvk_dxgi.dll',
-    'vulkan_asahi.dll', 'asahi_d3dkmt_icd.json'
-)
-$umdFilesOk = $driverStore -and
+$d3d12Path = if ($umd.Count -ge 4) { [string]$umd[3] } else { '' }
+$d3d12Triad = @('AuroraD3D12.dll', 'AuroraD3D12_arm64.dll', 'AuroraD3D12_ec.dll')
+$d3d12Leaf = if ($d3d12Path) { Split-Path -Leaf $d3d12Path } else { '' }
+$d3d12TriadRegistered = ($umd.Count -eq 4) -and ($d3d12Leaf -ieq 'AuroraD3D12.dll')
+$d3d12LegacyRegistered = ($umd.Count -eq 4) -and ($d3d12Leaf -ieq 'd3d12agx_umd.dll')
+$d3d12FilesOk = $false
+if ($driverStore) {
+    if ($d3d12TriadRegistered) {
+        $d3d12FilesOk = ((Split-Path -Parent $d3d12Path) -ieq $driverStore) -and
+            (@($d3d12Triad | Where-Object {
+                -not (Test-Path -LiteralPath (Join-Path $driverStore $_) -PathType Leaf)
+            }).Count -eq 0)
+    } elseif ($d3d12LegacyRegistered) {
+        $d3d12FilesOk = ((Split-Path -Parent $d3d12Path) -ieq $driverStore) -and
+            (Test-Path -LiteralPath (Join-Path $driverStore 'd3d12agx_umd.dll') -PathType Leaf)
+    } elseif ($umd.Count -eq 3) {
+        $d3d12FilesOk = (@(($d3d12Triad + @('d3d12agx_umd.dll')) | Where-Object {
+            Test-Path -LiteralPath (Join-Path $driverStore $_) -PathType Leaf
+        }).Count -eq 0)
+    }
+}
+$unifiedSentinel = ($umd.Count -gt 0) -and ([string]$umd[0] -ieq 'AgxwNoUmd.dll')
+$umdSlotsOk = $false
+if ($umd.Count -eq 3 -or $umd.Count -eq 4) {
+    $slot0Ok = $unifiedSentinel -or ([string]$umd[0] -ieq $umdPath)
+    $slot12Ok = ([string]$umd[1] -ieq $umdPath) -and ([string]$umd[2] -ieq $umdPath)
+    $slot3Ok = ($umd.Count -eq 3) -or $d3d12TriadRegistered -or $d3d12LegacyRegistered
+    $umdSlotsOk = $slot0Ok -and $slot12Ok -and $slot3Ok
+}
+$forbiddenAbsent = $driverStore -and
+    (@($forbiddenUmdFiles | Where-Object {
+        Test-Path -LiteralPath (Join-Path $driverStore $_) -PathType Leaf
+    }).Count -eq 0)
+$umdFilesOk = $driverStore -and $forbiddenAbsent -and
     (@($requiredUmdFiles | Where-Object {
         -not (Test-Path -LiteralPath (Join-Path $driverStore $_) -PathType Leaf)
     }).Count -eq 0)
-$installedOk = $installed.Count -eq 3 -and
-    @($installed | Where-Object { $_ -cne 'AuroraD3D11Triton' }).Count -eq 0
+$installedOk = $false
+if ($installed.Count -eq $umd.Count -and ($installed.Count -eq 3 -or $installed.Count -eq 4)) {
+    $inst0Ok = ($unifiedSentinel -and ($installed[0] -ceq 'AgxwNoUmd')) -or
+        ((-not $unifiedSentinel) -and ($installed[0] -ceq $expectedInstalled))
+    $inst12Ok = ($installed[1] -ceq $expectedInstalled) -and ($installed[2] -ceq $expectedInstalled)
+    $inst3Ok = ($installed.Count -eq 3) -or
+        ($d3d12TriadRegistered -and ($installed[3] -ceq 'AuroraD3D12')) -or
+        ($d3d12LegacyRegistered -and ($installed[3] -ceq 'd3d12agx_umd'))
+    $installedOk = $inst0Ok -and $inst12Ok -and $inst3Ok
+}
 $vkPath = [string]$class.VulkanDriverName
 $vkManifestOk = $false
 if ($vkPath -and (Test-Path -LiteralPath $vkPath -PathType Leaf)) {
@@ -161,6 +230,7 @@ if ($null -ne $vkMachineKey) {
         }
     }
 }
+Write-Output ("STATE_D3D11_BACKEND={0}" -f $d3d11Backend)
 Write-Output ("STATE_DEVICE_STATUS={0}" -f $device.Status)
 Write-Output ("STATE_DEVICE_PROBLEM={0}" -f $problem)
 Write-Output ("STATE_DEVICE_VERSION={0}" -f $version)
@@ -171,8 +241,12 @@ Write-Output ("STATE_UMD_COUNT={0}" -f $umd.Count)
 Write-Output ("STATE_UMD_UNIQUE_COUNT={0}" -f $umdUnique.Count)
 Write-Output ("STATE_UMD_BASENAME={0}" -f $(if ($umdPath) { Split-Path -Leaf $umdPath } else { '' }))
 Write-Output ("STATE_UMD_PATH={0}" -f $umdPath)
+Write-Output ("STATE_UMD_SLOTS_OK={0}" -f [int][bool]$umdSlotsOk)
 Write-Output ("STATE_INSTALLED_DISPLAY_DRIVERS_OK={0}" -f [int][bool]$installedOk)
 Write-Output ("STATE_UMD_FILES_OK={0}" -f [int][bool]$umdFilesOk)
+Write-Output ("STATE_UMD_FORBIDDEN_FILES_ABSENT={0}" -f [int][bool]$forbiddenAbsent)
+Write-Output ("STATE_D3D12_PATH={0}" -f $d3d12Path)
+Write-Output ("STATE_D3D12_FILES_OK={0}" -f [int][bool]$d3d12FilesOk)
 Write-Output ("STATE_VULKAN_PATH={0}" -f $vkPath)
 Write-Output ("STATE_VULKAN_MANIFEST_OK={0}" -f [int][bool]$vkManifestOk)
 Write-Output ("STATE_VULKAN_MACHINE_REGISTRATION_OK={0}" -f [int][bool]$vkMachineOk)
@@ -271,7 +345,8 @@ python3 "$parser" \
     --post-paging "$out_dir/paging-after.txt" \
     --d3d11 "$out_dir/d3d11-system.txt" \
     --vulkan "$out_dir/vulkan-system.txt" \
-    --expected-version "$expected_version" >"$summary"
+    --expected-version "$expected_version" \
+    --d3d11-backend "$d3d11_backend" >"$summary"
 parse_status=$?
 set -e
 cat "$summary"

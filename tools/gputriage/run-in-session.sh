@@ -24,13 +24,23 @@ shift || true
 args="$*"
 base="$(basename "$exe")"
 stem="${base%.exe}"
+env_prefix=""
+if [ "${AGX_WDDM_D3D11_BACKEND+x}" = x ]; then
+  case "$AGX_WDDM_D3D11_BACKEND" in
+    native|triton)
+      env_prefix="set AGX_WDDM_D3D11_BACKEND=$AGX_WDDM_D3D11_BACKEND&& " ;;
+    *)
+      echo "run-in-session: AGX_WDDM_D3D11_BACKEND must be native or triton (got '$AGX_WDDM_D3D11_BACKEND')" >&2
+      exit 2 ;;
+  esac
+fi
 
 scp -q -o ConnectTimeout=15 "$exe" "$GUEST:C:/aurora/tools/$base"
 
 "$HERE/guest-ps.sh" "
   \$out = 'C:\\aurora\\logs\\${stem}.txt'
   Remove-Item \$out -EA SilentlyContinue
-  \$cmd = '/c C:\\aurora\\tools\\$base $args > ' + \$out + ' 2>&1'
+  \$cmd = '/c ${env_prefix}C:\\aurora\\tools\\$base $args > ' + \$out + ' 2>&1'
   \$a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument \$cmd
   \$p = New-ScheduledTaskPrincipal -UserId '$USER_NAME' -LogonType Interactive -RunLevel Highest
   \$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds $((WAIT + 5)))

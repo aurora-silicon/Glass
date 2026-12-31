@@ -163,6 +163,8 @@ void apple_pmp_report_init(struct apple_pmp_report *rep,
 bool apple_pmp_report_is_ready(struct apple_pmp_report *rep);
 void apple_pmp_report_mark_crashed(struct apple_pmp_report *rep);
 void apple_pmp_report_sample_telemetry(struct apple_pmp_report *rep);
+/* The displays' floor words that pre_seed writes and reclaim_after_sleep repeats. No register access. */
+void apple_pmp_report_display_words(struct apple_pmp_report *rep);
 /* The fast die-temperature effort, one byte per CPU cluster, and when the PMP published it (24 MHz
  * ticks, 0: never, or not known this time). The PMP publishes when the effort changes, so a steady
  * one keeps its stamp. False when the PMP does not run or has no effort: both then say nothing. */
