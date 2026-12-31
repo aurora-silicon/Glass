@@ -10,7 +10,7 @@
  * floor governor.
  */
 
-#include <ntifs.h> /* before ntddk.h: access lists */
+#include "../../common/handover/AppleHandoverKey.h" /* before ntddk.h */
 
 #include "ApplePmp.h"
 
@@ -20,6 +20,7 @@
     KdPrintEx((DPFLTR_IHVDRIVER_ID, (_level), "ApplePmp: " _fmt, __VA_ARGS__))
 
 #define PMP_SERVICE_KEY L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\ApplePmp"
+#define PMP_HANDOVER_KEY PMP_SERVICE_KEY L"\\Handover"
 
 /* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
 static const GUID kGuidConsoleDisplayState = {
@@ -779,63 +780,6 @@ static int InitSession(PAPPLE_PMP_DEVICE_CONTEXT ctx)
     return 0;
 }
 
-/* V4: only SYSTEM may open it. Volatile, so it is gone after a restart and stays over a hibernation.
- * NULL when there is one already: every start deletes it, so that one is not ours. */
-static HANDLE NewHandoverKey(VOID)
-{
-    PSID system = SeExports->SeLocalSystemSid;
-    ULONG aclSpace[32]; /* one entry */
-    PACL acl = (PACL)aclSpace;
-    SECURITY_DESCRIPTOR sd;
-    UNICODE_STRING path;
-    OBJECT_ATTRIBUTES oa;
-    HANDLE key = NULL;
-    ULONG disposition = 0u;
-
-    if (!NT_SUCCESS(RtlCreateAcl(acl, sizeof(aclSpace), ACL_REVISION)) ||
-        !NT_SUCCESS(RtlAddAccessAllowedAce(acl, ACL_REVISION, KEY_ALL_ACCESS, system)) ||
-        !NT_SUCCESS(RtlCreateSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION)) ||
-        !NT_SUCCESS(RtlSetOwnerSecurityDescriptor(&sd, system, FALSE)) ||
-        !NT_SUCCESS(RtlSetDaclSecurityDescriptor(&sd, TRUE, acl, FALSE)))
-        return NULL;
-    sd.Control |= SE_DACL_PROTECTED;
-
-    RtlInitUnicodeString(&path, PMP_SERVICE_KEY L"\\Handover");
-    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, &sd);
-    if (!NT_SUCCESS(ZwCreateKey(&key, KEY_SET_VALUE | DELETE, &oa, 0, NULL, REG_OPTION_VOLATILE,
-                                &disposition)))
-        return NULL;
-    if (disposition != REG_CREATED_NEW_KEY) {
-        ZwClose(key);
-        return NULL;
-    }
-    return key;
-}
-
-/* V4: the key is as NewHandoverKey makes it. */
-static BOOLEAN OnlySystemMayOpen(HANDLE Key)
-{
-    PSID system = SeExports->SeLocalSystemSid;
-    ULONG64 space[32]; /* a longer descriptor is not ours */
-    PSECURITY_DESCRIPTOR sd = (PSECURITY_DESCRIPTOR)space;
-    PACCESS_ALLOWED_ACE ace = NULL;
-    PSID owner = NULL;
-    PACL acl = NULL;
-    BOOLEAN present = FALSE;
-    BOOLEAN defaulted = FALSE;
-    ULONG length = 0u;
-
-    return NT_SUCCESS(ZwQuerySecurityObject(Key,
-                                            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                                            sd, sizeof(space), &length)) &&
-           NT_SUCCESS(RtlGetOwnerSecurityDescriptor(sd, &owner, &defaulted)) && owner != NULL &&
-           RtlEqualSid(owner, system) &&
-           NT_SUCCESS(RtlGetDaclSecurityDescriptor(sd, &present, &acl, &defaulted)) && present &&
-           acl != NULL && acl->AceCount == 1u && NT_SUCCESS(RtlGetAce(acl, 0u, (PVOID *)&ace)) &&
-           ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE &&
-           RtlEqualSid((PSID)&ace->SidStart, system);
-}
-
 /* V2, V3: the telemetry of this boot says whether one of our drivers started the PMP. Drivers that
  * leave no record write it too. */
 static bool StartedThisBoot(VOID)
@@ -856,10 +800,9 @@ static bool StartedThisBoot(VOID)
 /* V10: the last thing this driver does with the PMP. FALSE when the next driver gets no record. */
 static BOOLEAN SaveSessionLocked(PAPPLE_PMP_DEVICE_CONTEXT ctx)
 {
-    DECLARE_CONST_UNICODE_STRING(recordName, L"Record");
     struct apple_pmp_session session = { &ctx->Dart, &ctx->Rtkit, &ctx->Proto, &ctx->Report };
     struct apple_pmp_handover_record *r;
-    HANDLE key = NewHandoverKey();
+    HANDLE key = AppleHandoverKeyCreate(NULL, PMP_HANDOVER_KEY); /* V4 */
     BOOLEAN saved = FALSE;
 
     r = (struct apple_pmp_handover_record *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r),
@@ -867,8 +810,7 @@ static BOOLEAN SaveSessionLocked(PAPPLE_PMP_DEVICE_CONTEXT ctx)
     if (key != NULL && r != NULL) {
         apple_pmp_report_quiesce_floors(&ctx->Report); /* V11 */
         apple_pmp_handover_save(r, &session, ctx->Handoff->Crc32);
-        saved = NT_SUCCESS(ZwSetValueKey(key, (PUNICODE_STRING)&recordName, 0, REG_BINARY, r,
-                                         (ULONG)sizeof(*r)));
+        saved = NT_SUCCESS(AppleHandoverKeyWrite(key, L"Record", REG_BINARY, r, (ULONG)sizeof(*r)));
     }
     if (r != NULL)
         ExFreePoolWithTag(r, PMP_POOL_TAG);
@@ -883,41 +825,36 @@ static BOOLEAN SaveSessionLocked(PAPPLE_PMP_DEVICE_CONTEXT ctx)
 /* What the start finds, and the session of the last driver when it left one. */
 static enum apple_pmp_handover_result TakeSession(PAPPLE_PMP_DEVICE_CONTEXT ctx)
 {
-    DECLARE_CONST_UNICODE_STRING(path, PMP_SERVICE_KEY L"\\Handover");
-    DECLARE_CONST_UNICODE_STRING(recordName, L"Record");
     struct apple_pmp_session session = { &ctx->Dart, &ctx->Rtkit, &ctx->Proto, &ctx->Report };
     const struct apple_pmp_dart_ops dartOps = DartOps(ctx);
     const bool running = (MmioRead32(&ctx->Asc, NTASI_ASC_CPU_CONTROL) &
                           NTASI_ASC_CPU_CONTROL_START) != 0u;
     enum apple_pmp_handover_result result;
     struct apple_pmp_handover_record *r;
-    WDFKEY key = NULL;
     HANDLE telemetry;
+    HANDLE key;
     BOOLEAN have = FALSE;
+    BOOLEAN ours;
     ULONG length = 0u;
-    ULONG type = 0u;
 
     r = (struct apple_pmp_handover_record *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r),
                                                             PMP_POOL_TAG);
-    if (!NT_SUCCESS(WdfRegistryOpenKey(NULL, &path, KEY_READ | DELETE, WDF_NO_OBJECT_ATTRIBUTES,
-                                       &key)))
-        key = NULL;
+    key = AppleHandoverKeyOpen(NULL, PMP_HANDOVER_KEY, &ours);
     if (key != NULL && r != NULL) {
-        NTSTATUS status = WdfRegistryQueryValue(key, &recordName, (ULONG)sizeof(*r), r,
-                                                &length, &type);
+        NTSTATUS status = AppleHandoverKeyRead(key, L"Record", REG_BINARY, r, (ULONG)sizeof(*r));
 
-        have = NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW;
-        if (type != REG_BINARY || !OnlySystemMayOpen(WdfRegistryWdmGetHandle(key)))
-            length = 0u; /* V5, V4 */
+        have = status != STATUS_OBJECT_NAME_NOT_FOUND;
+        if (NT_SUCCESS(status) && ours) /* V5, V4 */
+            length = (ULONG)sizeof(*r);
     }
     result = apple_pmp_handover_plan(running, StartedThisBoot(), have ? r : NULL, length,
                                      ctx->Handoff->Crc32);
 
     /* V4: before it is used. */
-    if (key != NULL && !NT_SUCCESS(WdfRegistryRemoveKey(key))) {
-        WdfRegistryClose(key);
-        if (result == APPLE_PMP_HANDOVER_TAKE)
+    if (key != NULL) {
+        if (!NT_SUCCESS(ZwDeleteKey(key)) && result == APPLE_PMP_HANDOVER_TAKE)
             result = APPLE_PMP_HANDOVER_KEPT;
+        ZwClose(key);
     }
     if (result == APPLE_PMP_HANDOVER_TAKE)
         result = apple_pmp_handover_load(r, &session, &dartOps, DartType(ctx),
