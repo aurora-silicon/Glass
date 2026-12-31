@@ -146,7 +146,7 @@ static void in_the_middle_of_an_open(void)
     finish();
 }
 
-/* H11: once for each handle, before it goes, whatever makes it go */
+/* H12: once for each handle, before it goes, whatever makes it go */
 static int left;
 static bool left_too_late;
 static void leave(void *ctx)
@@ -197,6 +197,94 @@ static void something_handed_out(void)
     CHECK(open_it(&h) == 0);
     AppleDeviceHandleClose(&h);
     CHECK(left == 5 && !left_too_late && a.refs == 0);
+    finish();
+}
+
+/* H11: switching from device A to device B while regA is still retiring */
+static struct device *target_b;
+static void tell_qr_a(void) { tell(target, 0xcb3a4006u); }
+static void tell_rc_a(void) { tell(target, 0xcb3a4008u); }
+static void tell_qr_b(void) { tell(target_b, 0xcb3a4006u); }
+
+static void switching_devices(void)
+{
+    struct device a = { .present = true }, b = { .present = true };
+    APPLE_DEVICE_HANDLE h;
+    int before;
+
+    target = &a;
+    target_b = &b;
+
+    /* F4-A: QUERY_REMOVE(A) right before unregistering regA must not close B or wedge Leaving */
+    machine = &a;
+    AppleDeviceHandleInit(&h);
+    CHECK(open_it(&h) == 0);
+    AppleDeviceHandleDrop(&h);
+    machine = &b;
+    before_unregister = tell_qr_a;
+    CHECK(open_it(&h) == 0 && call(&h) == 1 && b.refs == 2 && registered == 1);
+    tell(&a, 0xcb3a4008u);
+    CHECK(open_it(&h) == 0 && call(&h) == 1);
+    AppleDeviceHandleClose(&h);
+    CHECK(a.refs == 0 && b.refs == 0);
+    finish();
+
+    /* F4-B: QUERY_REMOVE(A) after ZwCreateFile(B) before publishing B must not wedge Leaving */
+    machine = &a;
+    AppleDeviceHandleInit(&h);
+    CHECK(open_it(&h) == 0);
+    AppleDeviceHandleDrop(&h);
+    machine = &b;
+    after_create = tell_qr_a;
+    CHECK(open_it(&h) == 0 && call(&h) == 1 && b.refs == 2 && registered == 1);
+    tell(&a, 0xcb3a4008u);
+    CHECK(open_it(&h) == 0 && call(&h) == 1);
+    AppleDeviceHandleClose(&h);
+    CHECK(a.refs == 0 && b.refs == 0);
+    finish();
+
+    /* F4-C1: REMOVE_COMPLETE(A) right before unregister must not close healthy B */
+    machine = &a;
+    AppleDeviceHandleInit(&h);
+    CHECK(open_it(&h) == 0);
+    AppleDeviceHandleDrop(&h);
+    machine = &b;
+    before_unregister = tell_rc_a;
+    CHECK(open_it(&h) == 0 && call(&h) == 1 && b.refs == 2 && registered == 1);
+    AppleDeviceHandleClose(&h);
+    CHECK(a.refs == 0 && b.refs == 0);
+    finish();
+
+    /* F4-C2: REMOVE_COMPLETE(A) right before unregister must not clear B's Leaving (H3) */
+    machine = &a;
+    AppleDeviceHandleInit(&h);
+    CHECK(open_it(&h) == 0);
+    AppleDeviceHandleDrop(&h);
+    machine = &b;
+    after_register = tell_qr_b;
+    before_unregister = tell_rc_a;
+    CHECK(open_it(&h) == STATUS_DELETE_PENDING && b.refs == 0 && call(&h) == 0 && registered == 1);
+    before = creates;
+    CHECK(open_it(&h) == STATUS_DELETE_PENDING && creates == before);
+    keep(&b);
+    CHECK(open_it(&h) == 0 && call(&h) == 1);
+    AppleDeviceHandleClose(&h);
+    CHECK(a.refs == 0 && b.refs == 0);
+    finish();
+
+    /* F4-D: registration failure on B after abandoning A must unregister stale regA */
+    machine = &a;
+    AppleDeviceHandleInit(&h);
+    CHECK(open_it(&h) == 0);
+    AppleDeviceHandleDrop(&h);
+    machine = &b;
+    register_fails = true;
+    CHECK(open_it(&h) == STATUS_INSUFFICIENT_RESOURCES && b.refs == 0 && registered == 0);
+    register_fails = false;
+    tell(&a, 0xcb3a4006u);
+    CHECK(open_it(&h) == 0 && call(&h) == 1 && b.refs == 2 && registered == 1);
+    AppleDeviceHandleClose(&h);
+    CHECK(a.refs == 0 && b.refs == 0);
     finish();
 }
 
@@ -306,6 +394,7 @@ int main(void)
     one_after_the_other();
     in_the_middle_of_an_open();
     something_handed_out();
+    switching_devices();
     all_at_once();
     the_owner_goes();
     printf("device handle: %d checks passed\n", checks);

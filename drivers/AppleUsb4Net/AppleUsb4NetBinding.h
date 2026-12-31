@@ -10,7 +10,7 @@
  * What can go wrong (written before the code; repo AGENTS.md):
  *
  *   N1  the device is still open when Windows asks: every update of AppleUsb4 needs a
- *       restart. AppleDeviceHandle.h lets go of it (its H1 to H11);
+ *       restart. AppleDeviceHandle.h lets go of it (its H1 to H12);
  *   N2  a call is inside AppleUsb4 when the question has been answered, or starts after
  *       it: it runs into code and registers that have gone;
  *   N3  the wait for the calls does not end: a caller waits for the lock, or for a packet
