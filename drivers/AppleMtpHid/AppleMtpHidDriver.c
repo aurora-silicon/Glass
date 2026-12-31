@@ -4586,6 +4586,39 @@ AppleMtpSaveWarmHandoff(
     PAPPLE_MTP_DEVICE_CONTEXT Context
     );
 
+/*
+ * Complete every in-flight VHF async operation with STATUS_DEVICE_NOT_READY.
+ * Must run after Active is cleared and before WdfTimerStop(OperationTimer, TRUE),
+ * WdfWorkItemFlush(EndpointWorkItem), or VhfDelete(..., TRUE): EndpointWorkItem
+ * can call VhfDelete(..., TRUE) while an async operation is pending, so stopping
+ * the timeout timer or flushing the work item first can deadlock teardown.
+ */
+static VOID
+AppleMtpCancelPendingVhfOperations(
+    PAPPLE_MTP_DEVICE_CONTEXT Context
+    )
+{
+    VHFOPERATIONHANDLE cancelled[APPLE_MTP_HID_ENDPOINT_COUNT] = { NULL };
+    KIRQL oldIrql;
+    ULONG index;
+
+    KeAcquireSpinLock(&Context->TransportLock, &oldIrql);
+    for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
+        cancelled[index] = Context->Endpoints[index].PendingHandle;
+        Context->Endpoints[index].PendingHandle = NULL;
+        Context->Endpoints[index].PendingPacket = NULL;
+        Context->Endpoints[index].PendingDeadline100ns = 0U;
+    }
+    KeReleaseSpinLock(&Context->TransportLock, oldIrql);
+
+    for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
+        if (cancelled[index] != NULL) {
+            (void)VhfAsyncOperationComplete(
+                cancelled[index], STATUS_DEVICE_NOT_READY);
+        }
+    }
+}
+
 NTSTATUS
 AppleMtpEvtReleaseHardware(
     WDFDEVICE Device,
@@ -4596,6 +4629,8 @@ AppleMtpEvtReleaseHardware(
     ULONG index;
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
+    InterlockedExchange(&context->Active, 0);
+    AppleMtpCancelPendingVhfOperations(context);
     AppleMtpSleepClose(context);
     if (context->DisplayStateHandle != NULL) {
         PoUnregisterPowerSettingCallback(context->DisplayStateHandle);
@@ -5046,13 +5081,13 @@ AppleMtpEvtD0Exit(
     )
 {
     PAPPLE_MTP_DEVICE_CONTEXT context = AppleMtpGetDeviceContext(Device);
-    VHFOPERATIONHANDLE cancelled[APPLE_MTP_HID_ENDPOINT_COUNT] = { NULL };
     uint32_t mask;
     KIRQL oldIrql;
     ULONG index;
     POWER_ACTION action = WdfDeviceGetSystemPowerAction(Device);
 
     InterlockedExchange(&context->Active, 0);
+    AppleMtpCancelPendingVhfOperations(context);
     AppleMtpSleepDrain(context);
     /* A Fast Startup shutdown hibernates the kernel under the shutdown
      * action, and the coprocessor loses power just the same. */
@@ -5085,10 +5120,6 @@ AppleMtpEvtD0Exit(
     context->KblRepeatDir = 0;
     context->KblRepeatStart100ns = 0ULL;
     for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
-        cancelled[index] = context->Endpoints[index].PendingHandle;
-        context->Endpoints[index].PendingHandle = NULL;
-        context->Endpoints[index].PendingPacket = NULL;
-        context->Endpoints[index].PendingDeadline100ns = 0U;
         context->Endpoints[index].PrecisionDimensionsPending = FALSE;
         if (context->Endpoints[index].Kind == AppleMtpHidKeyboard) {
             AppleKeyboardFnReset(
@@ -5113,12 +5144,6 @@ AppleMtpEvtD0Exit(
         }
     }
     KeReleaseSpinLock(&context->TransportLock, oldIrql);
-    for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
-        if (cancelled[index] != NULL) {
-            (void)VhfAsyncOperationComplete(
-                cancelled[index], STATUS_DEVICE_NOT_READY);
-        }
-    }
     return STATUS_SUCCESS;
 }
 
