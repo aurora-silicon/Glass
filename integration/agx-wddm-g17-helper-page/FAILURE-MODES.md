@@ -17,13 +17,19 @@ command and breaks only that program's device, with the containment that already
 - **H2. A program that never had the page is held.** A client that does not use the window must run
   as before. Only a process one of whose commands ran with the page mapped can be held.
 - **H3. A second device of the same process is not recognised.** The device that lost the page may
-  be a new one that never drew. The question is asked for the process, not for the device.
+  be a new one that never drew. The question is asked for the process, not for the device. Two devices
+  without a process are not siblings.
 - **H4. The page cannot come back because of the hold.** The page-table update that restores it
   waits for the process's queued work, which waits for the page. An update that takes no valid entry
   away must pass while the head is held and nothing of the process runs. One that takes an entry
-  away keeps waiting.
+  away keeps waiting. "Takes" is more than "writes an invalid entry": a valid entry that names
+  another table, a valid entry the update will refuse and write invalid, and a new entry whose table
+  is in use at another level (the update empties it there first) take something away too.
 - **H5. The hold never ends.** Nothing polls while no work is in flight (the watchdog is 250 ms), or
   the clock restarts on each look. The hold asks for the fast poll, and its clock is per command.
+  The same stall without a hold: submit queues the command for the page, but the drain would not
+  hold it (the failure could not be confined to one program), so nobody polls. Submit asks for the
+  same condition as the hold.
 - **H6. The hold ends at once after a sleep.** The time asleep is not time the page had to come back.
   One look adds at most 10 ms to the clock.
 - **H7. The end of the hold takes the GPU off.** The containment refuses to drop a command whose
@@ -47,8 +53,9 @@ command and breaks only that program's device, with the containment that already
 queue, page-table and clock model, and runs a case for each of H1 to H11. It then plants an error in
 the driver's code for each mode (H8 shares H1's) and requires that mode's own case to catch it.
 
-It proves the driver's decisions, not that the page comes back on real Windows. It does not compile
-`SubmitCommand` itself: that the direct publish asks first (H1) is by reading. On a real machine the
-driver key shows the rest: `AgxwG17HelperHolds` counts holds, `AgxwG17HelperHoldLongestMs` is the
-longest, `AgxwG17HelperHoldExpired` counts those that ended without the page.
+It proves the driver's decisions, not that the page comes back on real Windows. Of the submit path it
+compiles only the condition that queues a command for the page: that the direct publish obeys it (H1)
+is by reading. On a real machine the driver key shows the rest: `AgxwG17HelperHolds` counts holds,
+`AgxwG17HelperHoldLongestMs` is the longest, `AgxwG17HelperHoldExpired` counts those that ended without
+the page.
 Holds, none expired and no new GPU recovery is the pass.

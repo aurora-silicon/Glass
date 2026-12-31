@@ -5098,9 +5098,44 @@ static BOOLEAN AgxwUpdatePageTableCanSkipWalkedWaitLocked(
     return TRUE;
 }
 
+/* May a valid Entry go over Current, a twin's entry, without taking anything
+ * from the process? Over an empty one: yes, unless its table is recorded at
+ * another level, which the update empties and takes from where it is
+ * (AgxwPrepareTableEntries). Over a valid one: only if it names the same
+ * twin again and is admitted; another table, or one the update refuses and
+ * writes invalid, takes the old one away. DeviceLock held. */
+static BOOLEAN AgxwTableEntryKeepsLocked(
+    PAGXW_ADAPTER Adapter,
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
+    const DXGK_PTE *Entry, uint64_t Current)
+{
+    const BOOLEAN valid = (Current & NTASI_AGX_UAT_PTE_VALID) != 0u ? TRUE : FALSE;
+    struct agxw_dxgk_pte pte;
+    PAGXW_PAGE_TABLE_SHADOW child = NULL;
+    ULONG reason;
+
+    if (!AgxwDxgkPteConvert(Entry, &pte))
+        return FALSE;
+    if (pte.segment != 0u) /* an aperture page: taken as it is or refused */
+        return !valid;
+    if (!AgxwFindPageTableShadowByCanonicalPhysicalLocked(
+            Adapter, pte.page_address, Update->hProcess, &child))
+        return FALSE;
+    if (child == NULL)
+        return !valid;
+    reason = AgxwTableChildAdmitLocked(
+        Adapter, Update->hProcess, Update->PageTableLevel, child, FALSE);
+    if (!valid)
+        return reason != AGXW_TABLE_REFUSE_LEVEL;
+    return reason == AGXW_TABLE_ADMIT &&
+           child->HardwarePhysicalAddress.QuadPart > 0 &&
+           AgxwUatEntryFrame(Current) ==
+               AgxwUatEntryFrame((uint64_t)child->HardwarePhysicalAddress.QuadPart);
+}
+
 /* An update of a table above the leaves (a leaf update into invalid entries
  * never waits, AgxwUpdatePageTableCanSkipWalkedWaitLocked) that leaves every
- * valid entry of the live twin valid. Anything it cannot tell is FALSE.
+ * valid entry of the live twin as it is. Anything it cannot tell is FALSE.
  * DeviceLock held. */
 BOOLEAN AgxwUpdatePageTableTakesNothingLocked(
     PAGXW_ADAPTER Adapter,
@@ -5139,15 +5174,19 @@ BOOLEAN AgxwUpdatePageTableTakesNothingLocked(
         return FALSE;
     hw = (const volatile LONG64 *)shadow->HardwareCpuAddress;
     for (index = 0u; index < entries; index++) {
-        const BOOLEAN written = index >= Update->StartIndex &&
-                                index - Update->StartIndex < Update->NumPageTableEntries;
+        const uint64_t current = (uint64_t)hw[index];
+        const BOOLEAN valid = (current & NTASI_AGX_UAT_PTE_VALID) != 0u ? TRUE : FALSE;
+        const DXGK_PTE *entry;
 
-        if (((uint64_t)hw[index] & NTASI_AGX_UAT_PTE_VALID) == 0u)
+        if (index < Update->StartIndex ||
+            index - Update->StartIndex >= Update->NumPageTableEntries) {
+            /* An initial update clears what it does not write. */
+            if (valid && (flags & 0x2u) != 0u)
+                return FALSE;
             continue;
-        /* An initial update clears what it does not write. */
-        if (written
-                ? !Update->pPageTableEntries[repeat ? 0u : index - Update->StartIndex].Valid
-                : (flags & 0x2u) != 0u)
+        }
+        entry = &Update->pPageTableEntries[repeat ? 0u : index - Update->StartIndex];
+        if (entry->Valid ? !AgxwTableEntryKeepsLocked(Adapter, Update, entry, current) : valid)
             return FALSE;
     }
     return TRUE;

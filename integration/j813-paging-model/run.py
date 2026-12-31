@@ -127,7 +127,7 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       'AgxwKeepTablePagesOn', 'AgxwKeptTableLossNoteLocked',
                       'AgxwTableFramesNamedLocked', 'AgxwTableMayMoveLocked',
                       'AgxwTablePagesSwapLocked', 'AgxwKeepTablePageLocked',
-                      'AgxwUpdatePageTableTakesNothingLocked']
+                      'AgxwTableEntryKeepsLocked', 'AgxwUpdatePageTableTakesNothingLocked']
 # The real code taken from km/AppleAgxWddmProcess.c: SetRootPageTable and the process mark.
 PROCESS_FUNCTIONS = [
     'AgxwProcessLock', 'AgxwProcessUnlock', 'AgxwProcessFindLocked', 'AgxwProcessAdapterReady',

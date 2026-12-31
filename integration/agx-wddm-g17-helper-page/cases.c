@@ -12,8 +12,8 @@ static struct {
     AGXW_PROCESS process[4];
     /* One three-level table per process, in 16 KiB pages. */
     _Alignas(16384) uint64_t root[4][2048];
-    uint64_t mid[4][2048], leaf[4][2048];
-    AGXW_PAGE_TABLE_SHADOW shadow[4];
+    uint64_t mid[4][2048], leaf[4][2048], spare[2048];
+    AGXW_PAGE_TABLE_SHADOW shadow[9]; /* mid[0..3], leaf[0..3], spare */
     ULONGLONG now;
     UINT ran[64], last_told;
     unsigned nran, halts, loses, polls, waits, gpu_offs, objects_hole;
@@ -121,21 +121,36 @@ static VOID KeDelayExecutionThread(int M, int A, LARGE_INTEGER *T) { (void)M; (v
 static VOID AgxwG17RenderWaitIdleEvent(PAGXW_ADAPTER A, LONGLONG T);
 static UINT AgxwUpdateFlagsValue(const MODEL_UPDATE_FLAGS *F) { return F->Value; }
 static PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID V) { return (PHYSICAL_ADDRESS){(LONGLONG)(uintptr_t)V}; }
-static uint32_t agxw_page_table_entry_count(uint32_t L) { (void)L; return 2048u; }
 static BOOLEAN AgxwPageTableShadowLiveValid(PAGXW_PAGE_TABLE_SHADOW S) { return S->Live; }
 static BOOLEAN AgxwFindPageTableShadowByCanonicalPhysicalLocked(PAGXW_ADAPTER A, uint64_t P, HANDLE H, PAGXW_PAGE_TABLE_SHADOW *Out)
 {
     (void)A; (void)H;
     *Out = NULL;
-    for (unsigned i = 0; i < 4u; i++)
+    for (unsigned i = 0; i < 9u; i++)
         if (m.shadow[i].CanonicalPhysicalAddress == P)
             *Out = &m.shadow[i];
     return TRUE;
 }
 
+static BOOLEAN AgxwDxgkPteConvert(const DXGK_PTE *S, struct agxw_dxgk_pte *D)
+{
+    *D = (struct agxw_dxgk_pte){.page_address = S->Address, .valid = (uint8_t)S->Valid, .segment = (uint8_t)S->Segment};
+    return S->Address % 4096u == 0u;
+}
+
 #include "gen-functions.c"
 
 /* ---- driving it ------------------------------------------------------------ */
+#define MID(p) (0x1000000ull + 0x1000ull * (p))
+#define LEAF(p) (0x2000000ull + 0x1000ull * (p))
+#define SPARE 0x3000000ull
+static AGXW_PAGE_TABLE_SHADOW twin(uint64_t canonical, unsigned p, uint64_t *table, UCHAR level)
+{
+    return (AGXW_PAGE_TABLE_SHADOW){.CanonicalPhysicalAddress = canonical, .OwnerProcess = &m.process[p],
+        .HardwareCpuAddress = (volatile LONG64 *)table, .HardwarePhysicalAddress = {(LONGLONG)(uintptr_t)table},
+        .TableLevel = level, .LevelRecorded = TRUE, .Live = TRUE};
+}
+static uint64_t names(const uint64_t *table) { return (uint64_t)(uintptr_t)table | 1u; }
 static void begin(const char *name)
 {
     current = name;
@@ -150,11 +165,15 @@ static void begin(const char *name)
     m.st.PendingQueue = m.queue;
     m.st.HelperHoldMs = AGXW_G17R_HELPER_HOLD_MS;
     for (unsigned p = 0; p < 4u; p++) {
-        m.process[p] = (AGXW_PROCESS){AGXW_PROCESS_MAGIC, (HANDLE)(uintptr_t)(100u + p)};
-        m.root[p][16] = (uint64_t)(uintptr_t)m.mid[p] | 1u;
-        m.shadow[p] = (AGXW_PAGE_TABLE_SHADOW){0x1000u + p, &m.process[p], (volatile LONG64 *)m.mid[p], TRUE};
+        m.process[p] = (AGXW_PROCESS){AGXW_PROCESS_MAGIC, (HANDLE)(uintptr_t)(100u + p),
+                                      p < 3u ? &m.process[p + 1u] : NULL, (uint64_t)(uintptr_t)m.root[p]};
+        m.root[p][16] = names(m.mid[p]);
+        m.shadow[p] = twin(MID(p), p, m.mid[p], 1u);
+        m.shadow[4u + p] = twin(LEAF(p), p, m.leaf[p], 0u);
         give_page(p);
     }
+    m.adapter.ProcessList = &m.process[0];
+    m.shadow[8] = twin(SPARE, 0u, m.spare, 0u);
 }
 static void vm(ULONG slot, unsigned p)
 {
@@ -240,6 +259,16 @@ static void h1(void)
     retire(); poll(1u); give_page(0u); poll(1u);
     CHECK(m.nran == 3u && m.halts == 0u);
 }
+/* What submit asks before it publishes directly, for one more command of slot. */
+static BOOLEAN submit_queues(ULONG slot, UINT fence)
+{ return model_helper_missing(&m.st, &m.st.Vm[slot], slot, fence); }
+static void h1_submit(void)
+{
+    begin("H1 submit"); vm(1u, 0u); warm(1u, 1u);
+    CHECK(!submit_queues(1u, 2u));
+    take_page(0u);
+    CHECK(submit_queues(1u, 2u));
+}
 static void h2(void)
 {
     begin("H2 never used"); vm(1u, 0u); take_page(0u);
@@ -257,17 +286,27 @@ static void h3(void)
     give_page(0u); poll(1u); retire();
     queue(3u, 3u, TRUE, NULL); poll(1u);          /* another program, which never had it */
     CHECK(m.nran == 3u && m.st.HelperHolds == 1);
+
+    begin("H3 no process"); vm(1u, 0u); vm(2u, 1u); take_page(1u);
+    m.st.Vm[1].Process = m.st.Vm[2].Process = NULL; m.st.Vm[1].WindowBaseUsed = TRUE;
+    CHECK(!submit_queues(2u, 1u));                /* two without a process are not siblings */
 }
-static NTSTATUS update(unsigned p, UINT level, UINT flags, UINT start, UINT count, MODEL_PTE *e)
+static NTSTATUS update(unsigned p, UINT level, UINT flags, UINT start, UINT count, DXGK_PTE *e)
 {
     DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE u = {level, DXGK_PAGETABLEUPDATE_CPU_VIRTUAL, start, count, &m.process[p],
-                                               {(PVOID)(uintptr_t)(0x1000u + p)}, e, {flags}};
+                                               {(PVOID)(uintptr_t)MID(p)}, e, {flags}};
     BOOLEAN held = TRUE;
     return AgxwPagingWalkedIdleWaitLocked(&m.adapter, &m.process[p], FALSE, DXGK_OPERATION_UPDATE_PAGE_TABLE, &u, &held);
 }
+static BOOLEAN takes_nothing(UINT index, DXGK_PTE *e)
+{
+    DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE u = {1u, DXGK_PAGETABLEUPDATE_CPU_VIRTUAL, index, 1u, &m.process[0],
+                                               {(PVOID)(uintptr_t)MID(0)}, e, {0u}};
+    return AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &u);
+}
 static void h4(void)
 {
-    MODEL_PTE on = {1u}, off = {0u}, two[2] = {{1u}, {0u}};
+    DXGK_PTE on = {1u, 0u, LEAF(0)}, off = {0u}, two[2] = {{1u, 0u, LEAF(0)}, {0u}};
 
     begin("H4 update that gives"); vm(1u, 0u); warm(1u, 1u); take_page(0u); queue(1u, 2u, TRUE, NULL); poll(1u);
     CHECK(update(0u, 1u, 0u, 0u, 1u, &on) == STATUS_SUCCESS && m.waits == 0u);
@@ -281,9 +320,33 @@ static void h4(void)
     CHECK(update(0u, 1u, 0u, 7u, 1u, &off) == STATUS_SUCCESS && m.waits >= 90u); /* until the hold ended */
     CHECK(m.gpu_offs == 0u && m.st.HelperHoldExpired == 1 && m.nran == 1u);
 
+    /* Entry 7 names the spare table; each update leaves it valid in VidMm's eyes. */
+    begin("H4 valid over valid"); vm(1u, 0u); m.mid[0][7] = names(m.spare); warm(1u, 1u); take_page(0u);
+    queue(1u, 2u, TRUE, NULL); poll(1u);
+    DXGK_PTE same = {1u, 0u, SPARE}, unknown = {1u, 0u, 0x4000000u}, aperture = {1u, 1u, 0x5000u}, bad = {1u, 0u, 1u};
+    CHECK(update(0u, 1u, 0u, 7u, 1u, &same) == STATUS_SUCCESS && m.waits == 0u);
+    m.shadow[8].OwnerProcess = &m.process[1];     /* refused: written invalid */
+    CHECK(!takes_nothing(7u, &same));
+    m.shadow[8].OwnerProcess = &m.process[0]; m.shadow[8].RootOwner = &m.process[0];
+    CHECK(!takes_nothing(7u, &same));
+    m.shadow[8].RootOwner = NULL; m.shadow[8].TableLevel = 1u;
+    CHECK(!takes_nothing(7u, &same));
+    m.shadow[8].TableLevel = 0u;
+    CHECK(takes_nothing(7u, &same) && !takes_nothing(7u, &unknown) && !takes_nothing(7u, &aperture) &&
+          !takes_nothing(7u, &bad));
+    CHECK(update(0u, 1u, 0u, 7u, 1u, &on) == STATUS_SUCCESS && m.waits >= 90u); /* another table */
+
+    begin("H4 valid over empty"); vm(1u, 0u); warm(1u, 1u); take_page(0u); queue(1u, 2u, TRUE, NULL); poll(1u);
+    CHECK(takes_nothing(7u, &same) && takes_nothing(7u, &unknown) && takes_nothing(7u, &aperture) &&
+          !takes_nothing(7u, &bad));
+    m.shadow[8].OwnerProcess = &m.process[1];     /* refused: stays empty */
+    CHECK(takes_nothing(7u, &same));
+    m.shadow[8].OwnerProcess = &m.process[0]; m.shadow[8].TableLevel = 1u;
+    CHECK(update(0u, 1u, 0u, 7u, 1u, &same) == STATUS_SUCCESS && m.waits >= 90u); /* in use at another level */
+
     begin("H4 other shapes"); vm(1u, 0u); m.mid[0][7] = 0x8000u | 1u; warm(1u, 1u); take_page(0u);
     queue(1u, 2u, TRUE, NULL); poll(1u);
-    DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE u = {1u, 0u, 0u, 1u, &m.process[0], {(PVOID)(uintptr_t)0x1000u}, &on, {0u}};
+    DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE u = {1u, 0u, 0u, 1u, &m.process[0], {(PVOID)(uintptr_t)MID(0)}, &on, {0u}};
     CHECK(AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &u));
     u.Flags.Value = 2u; CHECK(!AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &u)); /* clears entry 7 */
     u.Flags.Value = 4u; CHECK(!AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &u)); /* eviction */
@@ -308,6 +371,12 @@ static void h5(void)
     CHECK(n == AGXW_G17R_HELPER_HOLD_MS && m.nran == 1u && m.halts == 0u && m.loses == 0u);
     CHECK(m.st.HelperHoldExpired == 1 && m.st.Vm[1].JobBroken && TOLD(1u, 2u));
     CHECK(m.st.ContainedLastSite == (LONG)((AGXW_G17R_CONTAIN_HELPER_PAGE << 8) | 1u) && m.st.FastPollNeeded == 0);
+
+    /* Where the drain does not hold, submit does not queue for the page. */
+    begin("H5 not containable"); vm(1u, 0u); warm(1u, 1u); take_page(0u); m.st.LegacyGlobalLose = TRUE;
+    CHECK(!submit_queues(1u, 2u));
+    queue(1u, 2u, TRUE, NULL);
+    CHECK(AgxwG17rHelperHoldLocked(&m.st) == AGXW_G17R_HELPER_RUN);
 }
 static void h6(void)
 {
@@ -392,7 +461,7 @@ static void h11(void)
 
 int main(void)
 {
-    h1(); h2(); h3(); h4(); h5(); h6(); h7(); h8(); h9(); h10(); h11();
+    h1(); h1_submit(); h2(); h3(); h4(); h5(); h6(); h7(); h8(); h9(); h10(); h11();
     printf("%u checks, %u failed\n", checks, failed);
     return failed != 0u;
 }

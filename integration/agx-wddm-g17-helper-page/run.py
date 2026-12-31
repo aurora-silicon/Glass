@@ -33,7 +33,11 @@ FUNCTIONS = [
     (RENDER, 'AgxwG17rHelperHoldLocked'), (RENDER, 'AgxwG17rRefillPipelineLocked'),
     (RENDER, 'AgxwG17rDrainPendingLocked'), (RENDER, 'AgxwG17RenderProcessInflightLocked'),
     (RENDER, 'AgxwG17RenderProcessHeldLocked'), (RENDER, 'AgxwG17RenderPageTableChangedLocked'),
-    (RENDER, 'AgxwG17RenderNoteDroppedLocked'), ('AppleAgxWddmPaging.c', 'AgxwUpdatePageTableTakesNothingLocked'),
+    (RENDER, 'AgxwG17RenderNoteDroppedLocked'),
+    ('AppleAgxWddmPagingTwins.c', 'AgxwUatEntryFrame'), ('AppleAgxWddmPagingTwins.c', 'AgxwTwinLevelLocked'),
+    ('AppleAgxWddmPagingTwins.c', 'AgxwTwinIsRootLocked'), ('AppleAgxWddmPagingTwins.c', 'AgxwTableChildAdmitLocked'),
+    ('AppleAgxWddmPaging.c', 'AgxwTableEntryKeepsLocked'),
+    ('AppleAgxWddmPaging.c', 'AgxwUpdatePageTableTakesNothingLocked'),
     ('AppleAgxWddmPagingTwins.c', 'AgxwPagingWalkedBusyLocked'),
     ('AppleAgxWddmPagingTwins.c', 'AgxwPagingWalkedIdleWaitLocked')]
 # One planted error per mode: (mode, what the driver says, what it says instead).
@@ -41,13 +45,26 @@ PLANTED = [
     ('H1 drain', 'if (hold == AGXW_G17R_HELPER_WAIT)\n            break;', ''),
     ('H1 refill', 'if (St->HelperHoldMs != 0u && !AgxwG17rHelperPageReadyLocked(St, ownerVm, pSlot, p->Fence))\n'
                   '            break;', ''),
+    ('H1 submit', 'helperMissing = !AgxwG17rHelperPageReadyLocked(st, vm, VmId, SubmissionFenceId) &&',
+     'helperMissing = FALSE &&'),
     ('H2', 'other->WindowBaseUsed)\n            return FALSE;\n    }\n    return TRUE;',
      'other->WindowBaseUsed)\n            return FALSE;\n    }\n    return FALSE;'),
     ('H3', 'other->Process == Vm->Process &&\n            other->WindowBaseUsed)', 'FALSE)'),
     ('H4 gives', 'Update != NULL && AgxwG17RenderProcessHeldLocked(Adapter, Process)', 'FALSE'),
-    ('H4 takes', '? !Update->pPageTableEntries[repeat ? 0u : index - Update->StartIndex].Valid', '? FALSE'),
+    ('H3 no process', 'if (Vm->Process == NULL)', 'if (FALSE)'),
+    ('H4 takes', 'entry, current) : valid)', 'entry, current) : FALSE)'),
+    ('H4 clears', 'if (valid && (flags & 0x2u) != 0u)', 'if (FALSE)'),
+    ('H4 another table', 'AgxwUatEntryFrame(Current) ==\n               AgxwUatEntryFrame((uint64_t)child->'
+                         'HardwarePhysicalAddress.QuadPart);', 'TRUE;'),
+    ('H4 refused', 'return reason == AGXW_TABLE_ADMIT &&', 'return'),
+    ('H4 unknown', 'if (child == NULL)\n        return !valid;', 'if (child == NULL)\n        return TRUE;'),
+    ('H4 aperture', 'if (pte.segment != 0u) /* an aperture page: taken as it is or refused */\n        return !valid;',
+     'if (pte.segment != 0u)\n        return TRUE;'),
+    ('H4 level', 'return reason != AGXW_TABLE_REFUSE_LEVEL;', 'return TRUE;'),
     ('H5 poll', 'if (St->HelperHoldSlot != 0u && St->PendingCount != 0u)\n        need = 2;', ''),
     ('H5 clock', 'if (St->HelperHoldSlot != p->Slot || St->HelperHoldFence != p->Fence)', 'if (TRUE)'),
+    ('H5 not containable', 'st->HelperHoldMs != 0u &&\n                    AgxwG17rContainableLocked(st, st->SharedJob);',
+     'st->HelperHoldMs != 0u;'),
     ('H6', 'step < AGXW_G17R_HELPER_HOLD_STEP_100NS\n                                  ? step : '
            'AGXW_G17R_HELPER_HOLD_STEP_100NS', 'step'),
     ('H7', 'if (AgxwG17rFenceRanLocked(vm, p->Fence) ||\n        (p->PrimaryWrites', 'if (FALSE &&\n        (p->PrimaryWrites'),
@@ -79,10 +96,16 @@ def sources():
     types = '\n'.join([''.join(re.findall(r'^#define AGXW_G17R_HELPER_HOLD_\w+ .*\n', r, re.M)),
                        block(r, 'enum {\n    AGXW_G17R_CONTAIN_HANDOFF', '};') if 'enum {\n    AGXW_G17R_CONTAIN_HANDOFF' in r
                        else re.search(r'^(?:typedef )?enum[^{;]*\{\s*AGXW_G17R_CONTAIN_HANDOFF.*?\}[^;]*;', r, re.M | re.S).group(0),
+                       ''.join(re.findall(r'^#define AGXW_TABLE_(?:ADMIT|REFUSE_\w+) .*\n',
+                                          (KM / 'AppleAgxWddmPagingInternal.h').read_text(), re.M)),
                        block(r, 'typedef enum _AGXW_G17R_HELPER_HOLD {', '} AGXW_G17R_HELPER_HOLD;'),
                        block(r, 'typedef struct _AGXW_G17R_PENDING_SUBMIT {', '} AGXW_G17R_PENDING_SUBMIT;')])
     bodies = [function(texts[f], n) for f, n in FUNCTIONS]
     protos = [re.sub(r'\s*\{.*', ';', b, count=1, flags=re.S) for b in bodies]
+    # The one condition of SubmitCommand that queues for the page (H1, H5), with the names it has there.
+    bodies.append('static BOOLEAN model_helper_missing(AGXW_G17R_STATE *st, AGXW_G17R_VM *vm, ULONG VmId,\n'
+                  '                                    UINT SubmissionFenceId)\n{\n    BOOLEAN helperMissing;\n\n    '
+                  + block(r, 'helperMissing = !AgxwG17rHelperPageReadyLocked(', ';') + '\n    return helperMissing;\n}\n')
     return types, '\n'.join(protos) + '\n\n' + '\n'.join(bodies)
 
 
@@ -93,7 +116,8 @@ def build_and_run(out, types, code):
     cmd = ['clang', '-std=gnu11', '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined',
            '-Wall', '-Werror', '-Wno-unused-function', '-Wno-unused-variable', '-Wno-unused-but-set-variable',
            '-Wno-pointer-bool-conversion', f'-I{out}', *(f'-I{i}' for i in INCLUDES), str(HERE / 'cases.c'),
-           str(CORE / 'agxw_vm.c'), str(CORE / 'agxw_profile.c'), str(CORE / 'agxw_contract.c'), '-o', str(out / 'cases')]
+           *(str(CORE / f) for f in ('agxw_vm.c', 'agxw_profile.c', 'agxw_contract.c', 'agxw_paging.c',
+                                       'agx_uat.c')), '-o', str(out / 'cases')]
     b = subprocess.run(cmd, capture_output=True, text=True)
     if b.returncode:
         return None, b.stderr
