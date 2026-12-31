@@ -412,7 +412,7 @@ typedef struct _DISPEXT_DEVICE {
     BOOLEAN          ParkedForSleep;      /* D0Exit stopped the workers, D0Entry restarts them */
     BOOLEAN          ParkedForHibernate;
 
-    /* SoC sleep (D11: DcpExtSocSleep=1 in the service's Parameters key, default off) */
+    /* SoC sleep (D11: DcpExtSocSleep in the service's Parameters key, else as Aura says) */
     BOOLEAN          SleepEnabled;
     PCALLBACK_OBJECT SleepGateObject;
     PVOID            SleepGateRegistration;
@@ -4994,22 +4994,21 @@ static VOID DispExtSleepGateCallback(
     }
 }
 
-/* D11: Services\AppleDisplayExt\Parameters DcpExtSocSleep (DWORD, absent = 0 = off). */
+/* D11: Services\AppleDisplayExt\Parameters DcpExtSocSleep (DWORD; 0: off; absent: as Aura says,
+ * gate failure mode 30). */
 static BOOLEAN DispExtSleepKnob(VOID)
 {
     DECLARE_CONST_UNICODE_STRING(Name, L"DcpExtSocSleep");
     WDFKEY Key = NULL;
     ULONG Value = 0u;
+    BOOLEAN Present = FALSE;
 
-    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
             WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &Key))) {
-        return FALSE;
+        Present = NT_SUCCESS(WdfRegistryQueryULong(Key, &Name, &Value)) ? TRUE : FALSE;
+        WdfRegistryClose(Key);
     }
-    if (!NT_SUCCESS(WdfRegistryQueryULong(Key, &Name, &Value))) {
-        Value = 0u;
-    }
-    WdfRegistryClose(Key);
-    return Value != 0u;
+    return AppleSocSleepWanted(Present, Value, AppleAuraCaps()) ? TRUE : FALSE;
 }
 
 /* D11: with the knob on, join the gate. Whatever fails leaves the roles without a vote and the

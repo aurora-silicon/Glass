@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * The GPU's role in the SoC sleep gate (include/AppleSocSleepGate.h) on T8142,
- * behind the driver key's GpuSocSleep (DWORD, default 0: nothing here runs).
+ * unless the driver key's GpuSocSleep (DWORD) is 0; without that value only where Aura sleeps the
+ * SoC (gate failure mode 30). Otherwise nothing here runs.
  *
  * During a standby epoch one thread holds the render session
  * (AgxwG17RenderSocHold), which votes the role down; whatever uses the session
@@ -124,12 +125,14 @@ _Use_decl_annotations_
 VOID AgxwG17SocSleepStart(PAGXW_ADAPTER Adapter)
 {
     AGXW_G17_SOC_SLEEP *soc;
-    ULONG enabled = 0u;
+    ULONG value = 0u;
+    BOOLEAN present;
 
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL || Adapter->G17Soc.Started ||
-        !AgxwUsesAgx3Backend(Adapter) ||
-        !AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"GpuSocSleep", &enabled) ||
-        enabled == 0u)
+        !AgxwUsesAgx3Backend(Adapter))
+        return;
+    present = AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"GpuSocSleep", &value);
+    if (!AppleSocSleepWanted(present, value, AppleAuraCaps()))
         return;
     soc = &Adapter->G17Soc;
     AppleSocSleepMemberInit(&soc->Member, APPLE_SOC_ROLE_GPU);

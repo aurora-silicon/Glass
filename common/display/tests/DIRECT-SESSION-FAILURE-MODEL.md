@@ -314,7 +314,8 @@ S11. The owner stops (driver stop or unload) with the vote in place: the
     stop leaves the member (AppleSocSleepMemberLeave) and unregisters the
     gate callback before the run can go away.
 S12. The vote turned on by the S2R knob alone. It has its own knob,
-    `DcpSocSleep` (DWORD, AppleAgxWddm Parameters, absent = 0), and needs
+    `DcpSocSleep` (DWORD, AppleAgxWddm Parameters; absent: on where Aura
+    sleeps the SoC, gate failure mode 30), and needs
     `DcpS2rEnable` as well: without the S2R power-down nothing is ever
     stopped.
 S13. An external display owns the panel path: its panel power does not

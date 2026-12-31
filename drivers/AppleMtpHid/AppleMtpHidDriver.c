@@ -1538,7 +1538,7 @@ AppleMtpSleepDisplayCallback(
     return STATUS_SUCCESS;
 }
 
-/* M17: driver key value SocSleep (DWORD; absent: 0, off). */
+/* M17: driver key value SocSleep (DWORD; 0: off; absent: as Aura says, gate failure mode 30). */
 static BOOLEAN
 AppleMtpReadSocSleep(
     WDFDEVICE Device
@@ -1547,15 +1547,16 @@ AppleMtpReadSocSleep(
     DECLARE_CONST_UNICODE_STRING(valueName, L"SocSleep");
     WDFKEY key = NULL;
     ULONG value = 0U;
+    BOOLEAN present = FALSE;
 
-    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(
             Device, PLUGPLAY_REGKEY_DRIVER, KEY_READ,
-            WDF_NO_OBJECT_ATTRIBUTES, &key)))
-        return FALSE;
-    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &valueName, &value)))
-        value = 0U;
-    WdfRegistryClose(key);
-    return value != 0U;
+            WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        present = NT_SUCCESS(WdfRegistryQueryULong(key, &valueName, &value)) ?
+                      TRUE : FALSE;
+        WdfRegistryClose(key);
+    }
+    return AppleSocSleepWanted(present, value, AppleAuraCaps()) ? TRUE : FALSE;
 }
 
 /* Kept for the device's life once made; a second start finds them. */

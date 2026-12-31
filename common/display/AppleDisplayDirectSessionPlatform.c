@@ -76,7 +76,7 @@ typedef struct _DIRECT_SESSION_CONTEXT {
     ULONG S2rDartChecks;
     ULONG S2rDartVerdict;    /* (dart << 16) | (verdict << 8) | sid; dart 1 dcp, 2 disp0 */
     ULONG S2rDartStray;      /* S4 streams: dcp DART 23/24 | disp0 DART 0/16 */
-    /* Failure model S8-S12: the DCP role's SoC sleep vote (DcpSocSleep=1). */
+    /* Failure model S8-S12: the DCP role's SoC sleep vote (DcpSocSleep). */
     BOOLEAN S2rVoteEnabled;
     APPLE_SOC_SLEEP_MEMBER S2rMember;
     PCALLBACK_OBJECT S2rGateObject;
@@ -1283,11 +1283,6 @@ static BOOLEAN J813sReadParamFlagDefault(PCWSTR ValueName, BOOLEAN DefaultVal)
     return DefaultVal;
 }
 
-static BOOLEAN J813sReadParamFlag(PCWSTR ValueName)
-{
-    return J813sReadParamFlagDefault(ValueName, FALSE);
-}
-
 static BOOLEAN J813sReadS2rEnableFlag(VOID)
 {
     /* Default ON for supported boards with verified S2R layouts (T8142/T6030/T6031);
@@ -1599,7 +1594,8 @@ static VOID J813sS2rGateCallback(PVOID Context, PVOID Argument1, PVOID Argument2
     AppleSocSleepMemberQuery(&C->S2rMember, (APPLE_SOC_SLEEP_GATE *)Argument2);
 }
 
-/* S12: only with the S2R power-down on and DcpSocSleep=1. Whatever fails
+/* S12: only with the S2R power-down on and DcpSocSleep on (absent: as Aura
+ * says, gate failure mode 30). Whatever fails
  * leaves the role without a vote and the display as it was. PASSIVE_LEVEL. */
 static VOID J813sS2rGateOpen(PDIRECT_SESSION_CONTEXT C)
 {
@@ -1608,7 +1604,9 @@ static VOID J813sS2rGateOpen(PDIRECT_SESSION_CONTEXT C)
     UNICODE_STRING Name;
 
     if (!C->S2rEnabled || C->S2rVoteEnabled ||
-        !J813sReadParamFlag(L"DcpSocSleep"))
+        !J813sReadParamFlagDefault(
+            L"DcpSocSleep",
+            AppleAuraCapsSleepSoc(AppleAuraCaps()) ? TRUE : FALSE))
         return;
     AppleSocSleepMemberInit(&C->S2rMember, APPLE_SOC_ROLE_DCP);
     RtlInitUnicodeString(&Name, APPLE_SOC_SLEEP_GATE_CALLBACK_NAME);

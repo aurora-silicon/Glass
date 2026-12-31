@@ -549,9 +549,38 @@ test_look(void)
     CHECK(AppleSocSleepGateWake(&old, &seen) == 0 && AppleSocSleepGateWake(NULL, &seen) == 0);
 }
 
+/* 30, 31 */
+static void
+test_wanted(void)
+{
+    const uint64_t valid = 1ull << 63;
+    const uint64_t sleeps = valid | (1ull << 5);
+
+    /* Without a switch: as Aura says. */
+    CHECK(AppleSocSleepWanted(0, 0, sleeps));
+    CHECK(AppleSocSleepWanted(0, 1, sleeps));
+    CHECK(!AppleSocSleepWanted(0, 0, valid));
+    CHECK(!AppleSocSleepWanted(0, 1, valid));
+    /* The switch wins, both ways. */
+    CHECK(!AppleSocSleepWanted(1, 0, sleeps));
+    CHECK(AppleSocSleepWanted(1, 1, valid));
+    CHECK(AppleSocSleepWanted(1, 2, 0));
+
+    /* No Aura, one from before the bit (it had others, bit 4 too), "not supported". */
+    CHECK(!AppleAuraCapsSleepSoc(0));
+    CHECK(!AppleAuraCapsSleepSoc(1ull << 5));
+    CHECK(!AppleAuraCapsSleepSoc(valid | 0x1full));
+    CHECK(!AppleAuraCapsSleepSoc(~0ull));
+    /* Later bits do not matter. */
+    CHECK(AppleAuraCapsSleepSoc(sleeps | 0xffffull));
+    /* This is no Mac: the question has no answer here. */
+    CHECK(AppleAuraCaps() == 0);
+}
+
 int
 main(void)
 {
+    test_wanted();
     test_look();
     test_others_down();
     test_decide_table();

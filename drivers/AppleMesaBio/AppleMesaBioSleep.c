@@ -5,7 +5,8 @@
  * in AppleMesaBioSleepCore.c, whose failure modes (B1..) are cited here; the
  * sensor and the mailbox are in AppleMesaBioJ804.c.
  *
- * Off unless the driver key has SocSleep=1. The PEP, AppleSmcGpio,
+ * On where Aura sleeps the SoC, unless the driver key's SocSleep says otherwise
+ * (gate failure mode 30). The PEP, AppleSmcGpio,
  * AppleAopAudio, AppleMtpHid and this driver are built for one version of the
  * gate and go out together.
  */
@@ -217,21 +218,21 @@ AppleMesaBioSleepDisplayCallback(LPCGUID SettingGuid, PVOID Value, ULONG ValueLe
     return STATUS_SUCCESS;
 }
 
-/* Driver key value SocSleep (DWORD; absent: 0, off). */
+/* Driver key value SocSleep (DWORD; 0: off; absent: as Aura says, gate failure mode 30). */
 static BOOLEAN
 AppleMesaBioReadSocSleep(WDFDEVICE Device)
 {
     DECLARE_CONST_UNICODE_STRING(valueName, L"SocSleep");
-    WDFKEY key   = NULL;
-    ULONG  value = 0U;
+    WDFKEY  key     = NULL;
+    ULONG   value   = 0U;
+    BOOLEAN present = FALSE;
 
-    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DRIVER, KEY_READ,
-                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
-        return FALSE;
-    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &valueName, &value)))
-        value = 0U;
-    WdfRegistryClose(key);
-    return value != 0U;
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DRIVER, KEY_READ,
+                                            WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        present = NT_SUCCESS(WdfRegistryQueryULong(key, &valueName, &value)) ? TRUE : FALSE;
+        WdfRegistryClose(key);
+    }
+    return AppleSocSleepWanted(present, value, AppleAuraCaps()) ? TRUE : FALSE;
 }
 
 /* Kept for the device's life once made; a second start finds them. */
