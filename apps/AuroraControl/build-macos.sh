@@ -16,7 +16,9 @@ mkdir -p "$out"
 "$cc" -O2 -Wall -Wextra -Werror -municode -mwindows \
     -I"$project_dir/include" \
     "$app_dir/AuroraControl.c" \
+    "$app_dir/KbdAutoLightCore.c" \
     -lcomctl32 -lsetupapi -lhid -ldwmapi -lshell32 -lgdi32 -luser32 \
+    -lole32 -luuid -ladvapi32 \
     -o "$out/AuroraControl.exe"
 
 headers=$("$readobj" --file-headers "$out/AuroraControl.exe")
