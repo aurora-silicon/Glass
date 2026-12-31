@@ -586,13 +586,9 @@ static NTSTATUS AgxwSynchronizeDxgkInterrupt(PAGXW_ADAPTER a, BOOLEAN (*cb)(PVOI
     in_sync = 0;
     return STATUS_SUCCESS;
 }
-static void AgxwG17IrqSilence(PAGXW_ADAPTER a)
-{
-    if (a != NULL && a->J813InterruptCount != 0u) {
-        (void)InterlockedCompareExchange(&a->G17IrqArmed, 2, 1);
-        AgxwG17SyncAllMessages(a);
-    }
-}
+static void AppleDisplayDirectIrqSilence(void) { event("DCP:silence"); }
+static LONG AgxwG17IrqArmedNow(PAGXW_ADAPTER a)
+{ (void)a; touch("unexpected-SoC-hold"); return 0; }
 
 /* What can call back into dxgkrnl after a kept exit, modelled as armed
  * producers: the 2 ms completion poll (armed by the start), the scheduler
@@ -1308,12 +1304,13 @@ static void restart_halt_readback(const char *dir)
         if (cases[i].confirmed) {
             check(g17_plat.boot.retained_stop == 2 && a->G17IrqArmed == 2 &&
                       irq_hw_drains[0] == 1 && irq_hw_drains[1] == 1,
-                  "only a proven halt moves the powered receiver to discard mode");
+                  "only a proven halt permits the synchronous hardware drain");
             check(elapsed == cases[i].delay_us, "the retry stops waiting at the late idle response");
         } else {
-            check(g17_plat.boot.retained_stop == 1 && a->G17IrqArmed == 1 && !sync_attempts &&
+            check(g17_plat.boot.retained_stop == 1 && a->G17IrqArmed == 2 && !sync_attempts &&
+                      ordered("IRQ:silence-2", "mailbox-close") &&
                       elapsed == 2u * STOP_WAIT_US,
-                  "an unconfirmed halt stays armed after two bounded attempts");
+                  "a failed halt keeps the ISR discarding without a synchronous read");
         }
         check(thermal_stops == 1 && a->PagingPoisoned && a->CompletionPoisoned &&
                   a->MailboxPoisoned && a->TdrDmaQuiesced,
@@ -1562,7 +1559,32 @@ static void shutdown_d3_render_busy(const char *dir)
     check(thermal_stops == 1 && a->PagingPoisoned == 1 && a->CompletionPoisoned == 1 &&
               a->MailboxPoisoned == 1 && a->TdrDmaQuiesced == 1,
           "hard shutdown still runs thermal stop and fail-stop poison after bounded drain timeout");
+    check(g17_plat.boot.running && !cpu_writes && !pmgr_writes &&
+              !sync_attempts && !g17_plat.boot.retained_stop,
+          "a busy renderer never grants permission to stop firmware or drain hardware");
+    check(a->G17IrqArmed == 2 && render_poll_pauses &&
+              ordered("IRQ:silence-2", "mailbox-close") &&
+              ordered("G17:pause-poll", "mailbox-close"),
+          "late interrupts and timer ticks must not wake the poisoned renderer");
     save(dir, "shutdown_d3_render_busy", NULL);
+}
+
+/* A prior fault can leave the renderer lost and the window unavailable. */
+static void restart_lost_off(const char *dir)
+{
+    reset_world();
+    PAGXW_ADAPTER a = started_owner();
+    g17_render.Lost = 1;
+    a->G17IrqArmed = 0;
+    a->G17GpuOff = pmgr_gfx_off = 1;
+    clear_trace();
+    check(AgxwSetPowerState(a, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3,
+                            PowerActionShutdownReset) == STATUS_SUCCESS,
+          "restart after a prior forced GPU power cut");
+    check(!a->G17IrqArmed && !cpu_writes && !pmgr_writes && !hw_touches &&
+              !sync_attempts && !bugchecks && a->TdrDmaQuiesced,
+          "lost GPU stays disarmed and inaccessible");
+    save(dir, "restart_lost_off", NULL);
 }
 
 /* Monitor off, then wake, on the started owner (no adapter D3). */
@@ -1971,6 +1993,7 @@ int main(int argc, char **argv)
     sleep_and_warm_d3(argv[1]);
     shutdown_d3_owner_busy(argv[1]);
     shutdown_d3_render_busy(argv[1]);
+    restart_lost_off(argv[1]);
     monitor_off_on(argv[1]);
     armed_boot_flow(argv[1], "boot157_unarmed_then_armed", 0, 1);
     armed_boot_flow(argv[1], "boundary_armed_admission_refused", 1, 0);

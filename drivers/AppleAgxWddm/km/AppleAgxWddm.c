@@ -5045,6 +5045,17 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
                      * bounded render drain times out. */
                     (VOID)AgxwG17RenderSuspend(adapter, ActionType);
                     AgxwG17RenderStopThermal(adapter);
+                    /* A busy queue or an unconfirmed halt can leave the
+                     * T8142 receiver live. Completion is about to close
+                     * permanently. Keep acknowledging late interrupts
+                     * without feeding it new work. This grants no right
+                     * to stop a busy ASC, read its FIFO here or gate GFX. */
+                    if (ActionType == PowerActionShutdownReset &&
+                        agxw_profile_chip_id(adapter->HardwareProfile) == 0x8142u &&
+                        InterlockedCompareExchange(&adapter->G17IrqArmed, 0, 0) == 1) {
+                        AgxwG17IrqSilence(adapter);
+                        AgxwCompletionPausePollForSuspend(adapter);
+                    }
                 }
                 if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {
                     KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)adapter,

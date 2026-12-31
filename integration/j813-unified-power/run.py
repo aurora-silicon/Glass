@@ -21,7 +21,8 @@ AgxwTdrTransientOwnerMask, AgxwQuiesceGpuDmaFailStop, AgxwSetPowerState,
 AgxwStopDeviceAndReleasePostDisplayOwnership, AgxwUnload, AgxwCommitVidPn,
 AgxwPresentDdi, AgxwSetVidPnSourceAddressDdi;
 AppleAgxWddm.h AgxwIsUnifiedOwner, AgxwUsesAgx3Backend, AgxwNoteFirmwareDownAt,
-the KMD wait helpers; AppleAgxWddmUnifiedGpu.c AgxwG17OnPowerState,
+the KMD wait helpers; AppleAgxWddmUnifiedGpu.c AgxwG17OnPowerState, AgxwG17IrqSilence,
+AgxwG17DrainHaltedMailboxes and AgxwG17SynchronizedDrainHwOnly,
 AgxwG17SessionStopRetained, AgxwG17SessionSuspendLocked,
 AgxwG17ConsumeUnifiedArm and the arm/IRQ statuses; AppleAgxWddmUnifiedRender.c
 AgxwG17RenderSuspend; agxw_agx3_boot.c's retained stop and GPU-off (stop_confirm,
@@ -205,6 +206,11 @@ MUTANTS = {
         "            AgxwG17DrainHaltedMailboxes(Adapter, 3u);",
         "            (VOID)0;",
         ["restart_pending_rx", "restart_busy_rx"]),
+    "m2_reset_leaves_work_armed": (
+        "AppleAgxWddm.c",
+        "                        agxw_profile_chip_id(adapter->HardwareProfile) == 0x8142u &&",
+        "                        FALSE &&",
+        ["restart_still_running", "shutdown_d3_render_busy"]),
     "m2_reset_skips_second_proof": (
         "AppleAgxWddmUnifiedGpu.c",
         "agxw_agx3_boot_stop_for_reset(&p->boot)",
@@ -371,6 +377,7 @@ def extract(src):
               mac(g, "AGXW_G17_IRQ_HELD"),
               mac(g, "AGXW_G17_I2A_CONTROL"), mac(g, "AGXW_G17_I2A_EMPTY"),
               mac(g, "AGXW_G17_I2A_RECV0"), mac(g, "AGXW_G17_I2A_RECV1"),
+              fn(g, "AgxwG17IrqSilence"),
               fn(g, "AgxwG17SynchronizedDrainHwOnly"),
               fn(g, "AgxwG17DrainHaltedMailboxes"),
               fn(g, "AgxwG17OnPowerState"),

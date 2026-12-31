@@ -21,7 +21,11 @@ Cases:
 - The restart readback cases delay GFX1 beyond the first deadline, inject
   a prior fault that already issued STOP, and hold GFX1 running past both
   deadlines. They verify one STOP sequence per CPU, the bounded readback,
-  powered discard only after confirmed halt, and final DMA quiescence.
+  synchronous reads only after confirmed halt, and final DMA quiescence.
+  If halt remains unconfirmed or the render queue stays busy, the terminal
+  T8142 restart still stops polling and keeps a live receiver in discard
+  mode. It leaves power and firmware memory alone. A previously disarmed
+  receiver on a lost GPU stays disarmed.
 - The restart receive cases leave messages in both hardware FIFOs with no
   further interrupts. They run the driver's synchronized drain against
   modeled registers, including two busy responses and a closed callback
