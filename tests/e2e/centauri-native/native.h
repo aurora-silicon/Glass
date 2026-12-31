@@ -185,6 +185,8 @@ VOID FwSetInterrupts(BOOLEAN On);
 VOID FwMuteInterrupts(BOOLEAN Mute);
 VOID FwInterruptStart(void);
 BOOLEAN FwInterruptRegistered(void);
+VOID FwSetInterruptUnregisterHook(VOID (*Hook)(VOID (*Notify)(PVOID Context), PVOID Context));
+VOID FwFireInterruptNow(void);
 VOID FwSetDisplayOff(LONG Off);
 VOID FwSetDataTimer(PVOID Timer);
 typedef struct _FW_IRQ { BOOLEAN Taken, Live, Off; ULONG Count, Polls, DataPasses, Late, Missed; } FW_IRQ;

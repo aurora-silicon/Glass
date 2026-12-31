@@ -498,3 +498,11 @@ sleep until they are notified, as NetAdapterCx does, and timers have due times.
   registered any more once the device has stopped.
 - L10. A doorbell held back for coalescing is never rung. Show: rung within a
   millisecond, also with the display off.
+- L11. A late interrupt races with giving the interrupt up and writes `IrqLive`
+  back to 1 after `IrqOff` is set, stranding the adapter. Show: fallback
+  unregisters and drains the callback before clearing `IrqLive` and setting
+  `IrqOff`, leaving polling active.
+- L12. `WifiDataTimer` skips re-arming (e.g. concurrent display-off or `IrqLive`
+  becoming 1 mid-pass) while leaving `DataTimerFast` stuck at 1, blocking later
+  coalesced doorbells and queue wakes. Show: `DataTimerFast` is cleared whenever
+  the timer is not re-armed, and coalesced doorbells still ring afterwards.

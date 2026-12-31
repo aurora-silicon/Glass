@@ -119,10 +119,24 @@ static VOID FwRecovery(PVOID Lease, ULONG Reason, BOOLEAN Capture) {
     UNREFERENCED_PARAMETER(Lease); UNREFERENCED_PARAMETER(Reason);
     ++Recoveries; RecoveryCapture = Capture;
 }
+static VOID (*IrqUnregisterHook)(VOID (*Notify)(PVOID Context), PVOID Context);
+VOID FwSetInterruptUnregisterHook(VOID (*Hook)(VOID (*Notify)(PVOID Context), PVOID Context)) {
+    IrqUnregisterHook = Hook;
+}
 static BOOLEAN FwRegisterInterrupt(PVOID Lease, VOID (*Notify)(PVOID Context), PVOID Context) {
     UNREFERENCED_PARAMETER(Lease);
+    if (!Notify && IrqNotify && IrqUnregisterHook) {
+        VOID (*oldNotify)(PVOID) = IrqNotify;
+        PVOID oldContext = IrqContext;
+        VOID (*hook)(VOID (*)(PVOID), PVOID) = IrqUnregisterHook;
+        IrqUnregisterHook = NULL;
+        hook(oldNotify, oldContext);
+    }
     IrqNotify = Notify; IrqContext = Context;
     return TRUE;
+}
+VOID FwFireInterruptNow(void) {
+    if (IrqNotify) OsInterrupt(IrqNotify, IrqContext);
 }
 VOID FwSetInterrupts(BOOLEAN On) { IrqOn = On; }
 VOID FwMuteInterrupts(BOOLEAN Mute) { IrqMuted = Mute; }
@@ -611,7 +625,7 @@ VOID FwReset(void) {
     RtlZeroMemory(Producer, sizeof(Producer));
     Clock = 100;
     CommandCount = CommandSeen = TxCount = RingOpenCount = ItemCount = ItemOrder = 0;
-    IrqMuted = IrqRaise = FALSE; IrqNotify = NULL; IrqContext = NULL; DataDoorbells = 0;
+    IrqMuted = IrqRaise = FALSE; IrqNotify = NULL; IrqContext = NULL; IrqUnregisterHook = NULL; DataDoorbells = 0;
     Recoveries = Quiesces = Frees = Releases = ModelErrors = RxNoBuffer = Doorbells = ControlDoorbells = 0;
     RecoveryCapture = FALSE;
     Exec = 2;
