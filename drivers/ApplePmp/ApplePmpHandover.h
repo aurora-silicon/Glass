@@ -19,9 +19,9 @@
  *      restart instead of coming up without a PMP and calling that a success.
  * V4.  A record of another session, one used twice, or one that somebody else wrote. The registry key
  *      is volatile, made for one record and deleted before the record is used, and only SYSTEM may
- *      open it. A record is not used when its key cannot be deleted or is open to others, and none is
- *      written into a key that is already there. V1 covers a hibernation. The firmware's hand-off has
- *      to be the same one.
+ *      open it (common/handover/AppleHandoverKey.h). A record is not used when its key cannot be
+ *      deleted or is open to others. V1 covers a hibernation. The firmware's hand-off has to be the
+ *      same one.
  * V5.  A record another version wrote in another layout, a cut-off or a damaged one: magic, layout
  *      version, size and CRC. As V3.
  * V6.  Memory that is not what the PMP uses. The record has no memory address, only the addresses the
