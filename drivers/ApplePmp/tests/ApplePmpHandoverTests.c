@@ -734,6 +734,9 @@ static void test_plan(void)
     CHECK(apple_pmp_handover_plan(false, false, NULL, 0, crc) == APPLE_PMP_HANDOVER_BOOT);
     CHECK(apple_pmp_handover_plan(false, true, NULL, 0, crc) == APPLE_PMP_HANDOVER_BOOT);
     CHECK(apple_pmp_handover_plan(true, false, NULL, 0, crc) == APPLE_PMP_HANDOVER_FOREIGN);
+    CHECK(apple_pmp_handover_plan(true, false, &record, sizeof(record), crc) ==
+          APPLE_PMP_HANDOVER_FOREIGN); /* V2 */
+    CHECK(apple_pmp_handover_plan(true, false, &record, 0u, crc) == APPLE_PMP_HANDOVER_FOREIGN);
     CHECK(apple_pmp_handover_plan(true, true, NULL, 0, crc) == APPLE_PMP_HANDOVER_NO_RECORD);
     CHECK(apple_pmp_handover_plan(true, true, &record, sizeof(record), crc) == APPLE_PMP_HANDOVER_TAKE);
     CHECK(apple_pmp_handover_plan(true, true, &record, sizeof(record), crc + 1u) ==
@@ -936,6 +939,64 @@ static void test_full_window(void)
     finish(&changed, &old_driver, &new_driver);
 }
 
+/* V7: the cursor may stand one page behind the window's end, a buffer may not reach there. */
+static void test_behind_window(const struct config *cfg)
+{
+    const uint32_t size = 32u * PAGE; /* more than the PMP gave back: it is the last one */
+    struct apple_pmp_handover_record other;
+    struct pmp_side p;
+    uint64_t dva;
+    uint32_t i;
+    void *va;
+
+    machine_init(&changed, cfg);
+    boot(&changed, &old_driver, &p);
+    CHECK(apple_pmp_dart_alloc_buffer(&old_driver.dart, size, &va, &dva) == APPLE_PMP_DART_OK);
+    leave(&changed, &old_driver, &record);
+    CHECK(record.dart.dva_cursor == dva + size + PAGE);
+    for (i = 0; record.dart.allocs[i].dva != dva; i++)
+        CHECK(i + 1u < APPLE_PMP_DART_MAX_ALLOCS);
+
+    other = record;
+    other.dart.dva_limit = dva + size;
+    CHECK(take(&changed, &new_driver, &other) == APPLE_PMP_HANDOVER_TAKE);
+    other.dart.dva_limit = dva + size - PAGE; /* the last page is behind the end */
+    other.dart.dva_cursor = dva + size;
+    CHECK(take(&changed, &new_driver, &other) == APPLE_PMP_HANDOVER_MOVED);
+    other.dart.allocs[i].alloc_size = other.dart.allocs[i].req_size = PAGE;
+    other.dart.dva_limit = dva + PAGE;
+    other.dart.dva_cursor = dva + 2u * PAGE;
+    CHECK(take(&changed, &new_driver, &other) == APPLE_PMP_HANDOVER_TAKE);
+    other.dart.dva_limit = dva; /* all of it is */
+    other.dart.dva_cursor = dva + PAGE;
+    CHECK(take(&changed, &new_driver, &other) == APPLE_PMP_HANDOVER_MOVED);
+    finish(&changed, &old_driver, &new_driver);
+}
+
+/* V7: the first PMP generation was promised one block of shared memory: all of it has to be there. */
+static void test_shared_memory(const struct config *cfg)
+{
+    struct pmp_side p;
+    uint64_t dva;
+    void *va;
+
+    machine_init(&changed, cfg);
+    boot(&changed, &old_driver, &p);
+    CHECK(apple_pmp_dart_alloc_buffer(&old_driver.dart, APPLE_PMP_V1_SHMEM_SIZE + PAGE, &va, &dva) ==
+          APPLE_PMP_DART_OK);
+    leave(&changed, &old_driver, &record);
+    record.proto.v1_shmem_dva = dva + PAGE; /* just enough */
+    CHECK(take(&changed, &new_driver, &record) == APPLE_PMP_HANDOVER_TAKE);
+    CHECK(new_driver.proto.v1_shmem_va == (uint8_t *)va + PAGE);
+    record.proto.v1_shmem_dva = dva + 8u; /* enough, but not a page */
+    CHECK(take(&changed, &new_driver, &record) == APPLE_PMP_HANDOVER_MOVED);
+    record.proto.v1_shmem_dva = dva + 2u * PAGE;
+    CHECK(take(&changed, &new_driver, &record) == APPLE_PMP_HANDOVER_MOVED);
+    record.proto.v1_shmem_dva = dva + APPLE_PMP_V1_SHMEM_SIZE; /* the last page */
+    CHECK(take(&changed, &new_driver, &record) == APPLE_PMP_HANDOVER_MOVED);
+    finish(&changed, &old_driver, &new_driver);
+}
+
 int main(void)
 {
     size_t i;
@@ -946,6 +1007,10 @@ int main(void)
         test_goes_on(&configs[i], true);
         test_no_memory_address(&configs[i]);
         test_wrong(&configs[i]);
+        if (configs[i].dart_type != AURA_PMP_DART_NONE)
+            test_behind_window(&configs[i]);
+        if (configs[i].chip == 0x8103u)
+            test_shared_memory(&configs[i]);
     }
     g_case = "floor fault";
     test_fault_stays();

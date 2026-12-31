@@ -12,6 +12,7 @@
 
 #define APPLE_PMP_APP_ENDPOINT         0x20u
 #define APPLE_PMP_MAX_IOREG_ENTRIES    2048u
+#define APPLE_PMP_V1_SHMEM_SIZE        0x10000u
 #define APPLE_PMP_MALLOC_SIZE_MAX      0x00FFFFFFu
 #define APPLE_PMP_MALLOC_LIVE_MAX      64u
 #define APPLE_PMP_MALLOC_TOTAL_MAX     (4u * UINT64_C(0x00FFFFFF))
@@ -91,7 +92,7 @@ struct apple_pmp_protocol {
 
     /* PMPv1 (T8103) state */
     bool     v1_ready;
-    void    *v1_shmem_va;
+    void    *v1_shmem_va; /* APPLE_PMP_V1_SHMEM_SIZE */
     uint64_t v1_shmem_dva;
 
     /* EP 0x20 serialized device-power command state */

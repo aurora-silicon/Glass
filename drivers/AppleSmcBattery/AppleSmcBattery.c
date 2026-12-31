@@ -750,6 +750,26 @@ AppleSmcBatteryReportIsLive(
     Context->StartTelemetry.flags |= APPLE_SMC_BATTERY_TELEMETRY_FLAG_STALE;
     if (Context->Trace.StaleRefusalCount != MAXULONG)
         Context->Trace.StaleRefusalCount++;
+
+    /*
+     * A refusal is not only an answer, battc acts on it: the battery is gone
+     * until the driver notifies.  A deep sleep makes this the normal case, no
+     * pass runs while the SoC sleeps and Windows can ask before the first one
+     * after it.
+     *
+     * Ways this goes wrong:
+     *   - the next pass finds the same charge and power state, sees no change
+     *     and says nothing: no battery in Windows until the level moves, which
+     *     a full battery on a charger may not do for hours;
+     *   - it notifies but keeps the tag: battc goes on with what it cached
+     *     for the battery it was told is gone;
+     *   - the pass never comes, or not before the next interval: it is asked
+     *     for here.  It is overdue already, so this adds no pass to a sleep;
+     *   - the pass fails: the report is not publishable then, and the change
+     *     back to publishable notifies as after a start.
+     */
+    Context->StaleRefused = TRUE;
+    KeSetEvent(&Context->PollWake, IO_NO_INCREMENT, FALSE);
     return FALSE;
 }
 
@@ -775,6 +795,7 @@ AppleSmcBatteryCommit(
     struct ntasi_smc_battery_report previous;
     BOOLEAN wasPublishable;
     BOOLEAN publishable;
+    BOOLEAN returned;
     BOOLEAN notify;
     ULONG64 now;
     NTSTATUS status;
@@ -808,7 +829,12 @@ AppleSmcBatteryCommit(
         Context->Trace.PreviousPowerState = previous.power_state;
         Context->Trace.LastPowerStateChange = now;
     }
-    if (publishable && !wasPublishable) {
+    /* Absent before this pass: the last report did not pass the gate, or battc
+     * asked for it when it was too old and heard "no battery". */
+    returned = (BOOLEAN)(publishable &&
+                         (!wasPublishable || Context->StaleRefused));
+    Context->StaleRefused = FALSE;
+    if (returned) {
         /*
          * A battery that was absent is now present.  battc caches
          * BatteryInformation per tag, so the tag must change or the class
@@ -820,7 +846,7 @@ AppleSmcBatteryCommit(
             Context->Tag++;
         Context->PublishCount++;
     }
-    notify = (BOOLEAN)(publishable != wasPublishable);
+    notify = (BOOLEAN)(returned || publishable != wasPublishable);
     if (!notify && publishable) {
         notify = ntasi_smc_battery_status_changed(
                      &previous, Report,
