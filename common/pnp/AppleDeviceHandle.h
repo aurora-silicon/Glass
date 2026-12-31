@@ -26,7 +26,12 @@
  *   H9  the registration that would hear the end of a removal goes in the middle of
  *       it: the new one is there before the old one goes;
  *   H10 the registration fails: a handle without one would refuse every removal, so
- *       the open fails and the owner tries again.
+ *       the open fails and the owner tries again;
+ *   H11 the next open reaches another device while the previous registration is still
+ *       being retired: a late callback from the old device closes the new handle or
+ *       leaves Leaving latched (or clears the new device's Leaving). Each registration
+ *       uses its own slot, and switching devices deactivates the old slot before
+ *       publishing the new handle.
  *
  * Open, Drop and Close belong to one owner that does one at a time, at PASSIVE_LEVEL
  * and never inside Acquire. Calls to the device go between Acquire and Release. The lock
@@ -37,14 +42,24 @@
 #include <ntddk.h>
 #endif
 
+struct _APPLE_DEVICE_HANDLE;
+
+typedef struct _APPLE_DEVICE_HANDLE_NOTICE {
+    struct _APPLE_DEVICE_HANDLE *Owner; /* set once in Init */
+    PVOID Entry;                        /* owner only */
+    PDEVICE_OBJECT DeviceObject;        /* owner only: identity, never dereferenced */
+    BOOLEAN Active;                     /* Lock: callback acts only while TRUE (H11) */
+} APPLE_DEVICE_HANDLE_NOTICE, *PAPPLE_DEVICE_HANDLE_NOTICE;
+
 typedef struct _APPLE_DEVICE_HANDLE {
     KMUTEX Lock;
-    HANDLE Handle;               /* Lock */
-    PFILE_OBJECT FileObject;     /* Lock */
-    PDEVICE_OBJECT DeviceObject; /* Lock */
-    BOOLEAN Ready;               /* Lock: registered, so callers may use the handle (H6) */
-    BOOLEAN Leaving;             /* Lock: asked to go, and no end of it yet (H3) */
-    PVOID Notice;                /* the owner's registration */
+    HANDLE Handle;                       /* Lock */
+    PFILE_OBJECT FileObject;             /* Lock */
+    PDEVICE_OBJECT DeviceObject;         /* Lock */
+    BOOLEAN Ready;                       /* Lock: registered, so callers may use the handle (H6) */
+    BOOLEAN Leaving;                     /* Lock: asked to go, and no end of it yet (H3) */
+    ULONG Current;                       /* owner only: active index into Slots (0 or 1) */
+    APPLE_DEVICE_HANDLE_NOTICE Slots[2]; /* two slots so old unregisters after new (H9, H11) */
 } APPLE_DEVICE_HANDLE, *PAPPLE_DEVICE_HANDLE;
 
 static __inline VOID
@@ -52,6 +67,8 @@ AppleDeviceHandleInit(_Out_ PAPPLE_DEVICE_HANDLE Device)
 {
     RtlZeroMemory(Device, sizeof(*Device));
     KeInitializeMutex(&Device->Lock, 0u);
+    Device->Slots[0].Owner = Device;
+    Device->Slots[1].Owner = Device;
 }
 
 /* A look without the lock: it may be stale, so only Acquire decides. */
@@ -116,18 +133,27 @@ AppleDeviceHandleNotice(_In_ PVOID NotificationStructure, _Inout_opt_ PVOID Cont
 {
     const TARGET_DEVICE_REMOVAL_NOTIFICATION *notice =
         (const TARGET_DEVICE_REMOVAL_NOTIFICATION *)NotificationStructure;
-    PAPPLE_DEVICE_HANDLE device = (PAPPLE_DEVICE_HANDLE)Context;
-    const BOOLEAN asked = AppleDeviceHandleIsEvent(&notice->Event, 0xcb3a4006u);
-    const BOOLEAN kept = AppleDeviceHandleIsEvent(&notice->Event, 0xcb3a4007u);
-    const BOOLEAN gone = AppleDeviceHandleIsEvent(&notice->Event, 0xcb3a4008u);
+    PAPPLE_DEVICE_HANDLE_NOTICE slot = (PAPPLE_DEVICE_HANDLE_NOTICE)Context;
+    PAPPLE_DEVICE_HANDLE device;
+    BOOLEAN asked;
+    BOOLEAN kept;
+    BOOLEAN gone;
 
-    if (device == NULL || (!asked && !kept && !gone))
+    if (notice == NULL || slot == NULL || slot->Owner == NULL)
+        return STATUS_SUCCESS;
+    asked = AppleDeviceHandleIsEvent(&notice->Event, 0xcb3a4006u);
+    kept = AppleDeviceHandleIsEvent(&notice->Event, 0xcb3a4007u);
+    gone = AppleDeviceHandleIsEvent(&notice->Event, 0xcb3a4008u);
+    if (!asked && !kept && !gone)
         return STATUS_SUCCESS;
 
+    device = slot->Owner;
     AppleDeviceHandleLock(device); /* H2 */
-    if (!kept)
-        AppleDeviceHandleLetGoLocked(device); /* H1, H5 */
-    device->Leaving = asked;                  /* H3, H4 */
+    if (slot->Active) {
+        if (!kept)
+            AppleDeviceHandleLetGoLocked(device); /* H1, H5 */
+        device->Leaving = asked;                  /* H3, H4 */
+    }
     AppleDeviceHandleRelease(device);
     return STATUS_SUCCESS;
 }
@@ -146,9 +172,14 @@ AppleDeviceHandleOpen(
     IO_STATUS_BLOCK iosb;
     HANDLE handle = NULL;
     PFILE_OBJECT file = NULL;
+    PDEVICE_OBJECT target = NULL;
     PVOID notice = NULL;
+    PAPPLE_DEVICE_HANDLE_NOTICE oldSlot;
+    PAPPLE_DEVICE_HANDLE_NOTICE newSlot;
+    PVOID unregisterEntry = NULL;
     BOOLEAN open;
     BOOLEAN leaving;
+    BOOLEAN sameDevice;
     NTSTATUS status;
 
     if (DriverObject == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
@@ -186,26 +217,63 @@ AppleDeviceHandleOpen(
         return status;
     }
 
+    target = IoGetRelatedDeviceObject(file);
+    oldSlot = &Device->Slots[Device->Current];
+    newSlot = &Device->Slots[Device->Current ^ 1u];
+
     ObReferenceObject(file);
     AppleDeviceHandleLock(Device); /* H6: from here on a callback can let go of it */
+    sameDevice = (oldSlot->Entry != NULL && oldSlot->Active && oldSlot->DeviceObject == target)
+                     ? TRUE
+                     : FALSE;
+    if (sameDevice && Device->Leaving) {
+        AppleDeviceHandleRelease(Device);
+        ObDereferenceObject(file);
+        ObDereferenceObject(file);
+        (VOID)ZwClose(handle);
+        return STATUS_DELETE_PENDING; /* H3 */
+    }
+    if (!sameDevice && oldSlot->Entry != NULL) {
+        /* H11: switching to another device abandons the old registration before
+         * publishing the new handle so stale callbacks cannot touch it or Leaving. */
+        oldSlot->Active = FALSE;
+        Device->Leaving = FALSE;
+        unregisterEntry = oldSlot->Entry;
+    }
     Device->Handle = handle;
     Device->FileObject = file;
-    Device->DeviceObject = IoGetRelatedDeviceObject(file);
+    Device->DeviceObject = target;
+    newSlot->DeviceObject = target;
+    newSlot->Active = TRUE;
     AppleDeviceHandleRelease(Device);
 
     status = IoRegisterPlugPlayNotification(EventCategoryTargetDeviceChange, 0u, file,
-                                            DriverObject, AppleDeviceHandleNotice, Device,
+                                            DriverObject, AppleDeviceHandleNotice, newSlot,
                                             &notice); /* H7 */
     ObDereferenceObject(file);
     if (NT_SUCCESS(status)) {
-        if (Device->Notice != NULL)
-            (VOID)IoUnregisterPlugPlayNotificationEx(Device->Notice); /* H7, H9 */
-        Device->Notice = notice;
+        newSlot->Entry = notice;
+        if (sameDevice) {
+            AppleDeviceHandleLock(Device);
+            oldSlot->Active = FALSE;
+            AppleDeviceHandleRelease(Device);
+            unregisterEntry = oldSlot->Entry;
+        }
+        Device->Current ^= 1u;
+    }
+    if (unregisterEntry != NULL) {
+        (VOID)IoUnregisterPlugPlayNotificationEx(unregisterEntry); /* H7, H9 */
+        oldSlot->Entry = NULL;
+        oldSlot->DeviceObject = NULL;
     }
 
     AppleDeviceHandleLock(Device);
-    if (NT_SUCCESS(status) && (Device->Handle == NULL || Device->Leaving))
+    if (!NT_SUCCESS(status)) {
+        newSlot->Active = FALSE;
+        newSlot->DeviceObject = NULL;
+    } else if (Device->Handle == NULL || Device->Leaving) {
         status = STATUS_DELETE_PENDING; /* H6 */
+    }
     if (NT_SUCCESS(status))
         Device->Ready = TRUE;
     else
@@ -227,12 +295,20 @@ AppleDeviceHandleDrop(_Inout_ PAPPLE_DEVICE_HANDLE Device)
 static __inline VOID
 AppleDeviceHandleClose(_Inout_ PAPPLE_DEVICE_HANDLE Device)
 {
+    PAPPLE_DEVICE_HANDLE_NOTICE slot = &Device->Slots[Device->Current];
+
     AppleDeviceHandleDrop(Device);
-    if (Device->Notice != NULL) {
-        (VOID)IoUnregisterPlugPlayNotificationEx(Device->Notice); /* H7 */
-        Device->Notice = NULL;
+    if (slot->Entry != NULL) {
+        AppleDeviceHandleLock(Device);
+        slot->Active = FALSE;
+        AppleDeviceHandleRelease(Device);
+        (VOID)IoUnregisterPlugPlayNotificationEx(slot->Entry); /* H7 */
+        slot->Entry = NULL;
+        slot->DeviceObject = NULL;
     }
+    AppleDeviceHandleLock(Device);
     Device->Leaving = FALSE;
+    AppleDeviceHandleRelease(Device);
 }
 
 #endif /* AURORA_COMMON_DEVICE_HANDLE_H */

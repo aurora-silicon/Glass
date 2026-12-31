@@ -21,6 +21,7 @@
 
 #define PMP_SERVICE_KEY L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\ApplePmp"
 #define PMP_HANDOVER_KEY PMP_SERVICE_KEY L"\\Handover"
+#define PMP_STARTED_KEY  PMP_SERVICE_KEY L"\\Started"
 
 /* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
 static const GUID kGuidConsoleDisplayState = {
@@ -746,6 +747,8 @@ static int InitSession(PAPPLE_PMP_DEVICE_CONTEXT ctx)
     ctx->RetiredAtProbe = FALSE;
     ctx->Suspended = FALSE;
     ctx->NeedDisplayOnReclaim = FALSE;
+    ctx->HandoverSaved = FALSE;
+    ctx->PowerDown = FALSE;
     ctx->RtkitBootStatus = 0;
     ctx->LastError = 0;
     apple_pmp_dart_unmap(&ctx->Dart);
@@ -780,9 +783,53 @@ static int InitSession(PAPPLE_PMP_DEVICE_CONTEXT ctx)
     return 0;
 }
 
-/* V2, V3: the telemetry of this boot says whether one of our drivers started the PMP. Drivers that
- * leave no record write it too. */
+/* V2, V3: private volatile SYSTEM-only marker saying one of our drivers started
+ * the PMP in this boot. Kept independent of the consumed Handover record and of
+ * the public Telemetry key so edits to Telemetry cannot strand a real handover. */
+static VOID MarkStartedThisBoot(VOID)
+{
+    const ULONG one = 1u;
+    HANDLE key = AppleHandoverKeyCreate(NULL, PMP_STARTED_KEY);
+
+    if (key != NULL) {
+        if (!NT_SUCCESS(AppleHandoverKeyWrite(key, L"Started", REG_DWORD, &one, sizeof(one))))
+            (VOID)ZwDeleteKey(key);
+        ZwClose(key);
+    }
+}
+
+static VOID ClearStartedThisBoot(VOID)
+{
+    BOOLEAN ours = FALSE;
+    HANDLE key = AppleHandoverKeyOpen(NULL, PMP_STARTED_KEY, &ours);
+
+    if (key != NULL) {
+        (VOID)ZwDeleteKey(key);
+        ZwClose(key);
+    }
+}
+
 static bool StartedThisBoot(VOID)
+{
+    BOOLEAN ours = FALSE;
+    ULONG started = 0u;
+    HANDLE key = AppleHandoverKeyOpen(NULL, PMP_STARTED_KEY, &ours);
+    bool ok = false;
+
+    if (key != NULL) {
+        if (ours &&
+            NT_SUCCESS(AppleHandoverKeyRead(key, L"Started", REG_DWORD, &started, sizeof(started))) &&
+            started == 1u)
+            ok = true;
+        ZwClose(key);
+    }
+    return ok;
+}
+
+/* V3: a driver from before the marker leaves none, but its telemetry of this boot says that it
+ * started the PMP. Without this look the first update from such a driver would call the PMP
+ * foreign and come up without it, instead of telling Windows that a restart is needed. */
+static bool OlderDriverStarted(VOID)
 {
     DECLARE_CONST_UNICODE_STRING(path, PMP_SERVICE_KEY L"\\Telemetry");
     DECLARE_CONST_UNICODE_STRING(name, L"RtkitBootStep");
@@ -797,18 +844,23 @@ static bool StartedThisBoot(VOID)
     return step != NTASI_RTKIT_BOOT_STEP_IDLE;
 }
 
-/* V10: the last thing this driver does with the PMP. FALSE when the next driver gets no record. */
+/* V10: serialize the live session strictly from memory (zero MMIO access so it is
+ * also safe in ReleaseHardware after D3 or pre-D0Entry rollback). Callers leaving D0
+ * quiesce floors beforehand. FALSE when the next driver gets no record. */
 static BOOLEAN SaveSessionLocked(PAPPLE_PMP_DEVICE_CONTEXT ctx)
 {
     struct apple_pmp_session session = { &ctx->Dart, &ctx->Rtkit, &ctx->Proto, &ctx->Report };
     struct apple_pmp_handover_record *r;
-    HANDLE key = AppleHandoverKeyCreate(NULL, PMP_HANDOVER_KEY); /* V4 */
+    HANDLE key;
     BOOLEAN saved = FALSE;
 
+    if (ctx->Handoff == NULL)
+        return FALSE;
+
+    key = AppleHandoverKeyCreate(NULL, PMP_HANDOVER_KEY); /* V4 */
     r = (struct apple_pmp_handover_record *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r),
                                                             PMP_POOL_TAG);
     if (key != NULL && r != NULL) {
-        apple_pmp_report_quiesce_floors(&ctx->Report); /* V11 */
         apple_pmp_handover_save(r, &session, ctx->Handoff->Crc32);
         saved = NT_SUCCESS(AppleHandoverKeyWrite(key, L"Record", REG_BINARY, r, (ULONG)sizeof(*r)));
     }
@@ -847,8 +899,11 @@ static enum apple_pmp_handover_result TakeSession(PAPPLE_PMP_DEVICE_CONTEXT ctx)
         if (NT_SUCCESS(status) && ours) /* V5, V4 */
             length = (ULONG)sizeof(*r);
     }
-    result = apple_pmp_handover_plan(running, StartedThisBoot(), have ? r : NULL, length,
-                                     ctx->Handoff->Crc32);
+    if (!running)
+        ClearStartedThisBoot();
+
+    result = apple_pmp_handover_plan(running, StartedThisBoot() || OlderDriverStarted(),
+                                     have ? r : NULL, length, ctx->Handoff->Crc32);
 
     /* V4: before it is used. */
     if (key != NULL) {
@@ -1130,6 +1185,21 @@ ApplePmpEvtReleaseHardware(
     }
     WdfTimerStop(ctx->PollTimer, TRUE);
     WdfWorkItemFlush(ctx->PollWorkItem);
+    WdfWaitLockAcquire(ctx->Lock, NULL);
+    /*
+     * Release directly from D3 (Modern Standby live update) or pre-D0Entry start
+     * rollback after TakeSession already consumed Handover: publish the record once
+     * after callbacks have drained, without touching device MMIO.
+     */
+    if (ctx->Started && ctx->Running && ctx->Ready && !ctx->Crashed &&
+        !ctx->HandoverSaved && !ctx->PowerDown &&
+        WdfDeviceGetSystemPowerAction(Device) == PowerActionNone) {
+        ctx->HandoverSaved = SaveSessionLocked(ctx);
+    }
+    ctx->Running = FALSE;
+    ctx->Ready = FALSE;
+    ctx->Suspended = FALSE;
+    WdfWaitLockRelease(ctx->Lock);
     apple_pmp_dart_unmap(&ctx->Dart);
     UnmapMmioWindow(&ctx->DartMmio);
     UnmapMmioWindow(&ctx->Ptd);
@@ -1168,6 +1238,8 @@ ApplePmpEvtD0Entry(
      */
     if (ctx->Suspended) {
         ctx->Suspended = FALSE;
+        ctx->HandoverSaved = FALSE;
+        ctx->PowerDown = FALSE;
         ascCtl = MmioRead32(&ctx->Asc, NTASI_ASC_CPU_CONTROL);
         if ((ascCtl & NTASI_ASC_CPU_CONTROL_START) != 0u &&
             ctx->Running && !ctx->Crashed) {
@@ -1186,6 +1258,7 @@ ApplePmpEvtD0Entry(
             PMP_LOG(DPFLTR_INFO_LEVEL,
                     "D0Entry cold resume from D3 (S4): ASC reset (ctl=0x%x), re-booting PMP\n",
                     ascCtl);
+            ClearStartedThisBoot();
             (VOID)InitSession(ctx);
         }
     }
@@ -1266,6 +1339,7 @@ static VOID StartPmpLocked(PAPPLE_PMP_DEVICE_CONTEXT ctx)
 
     /* Point of no return: release ASC CPU and complete RTKit bring-up. */
     ctx->Started = TRUE;
+    MarkStartedThisBoot();
     if (ctx->Profile->self_ack_start) {
         /* Try COLD first (self-ACKing 27.2+ FW); fallback to WAKE if HELLO didn't arrive. */
         ctx->Rtkit.boot_mode = NTASI_RTKIT_BOOT_MODE_COLD;
@@ -1376,12 +1450,23 @@ ApplePmpEvtD0Exit(
     WdfWaitLockAcquire(ctx->Lock, NULL);
     if (TargetState == WdfPowerDeviceD3Final) {
         if (ctx->Started) {
+            POWER_ACTION action = WdfDeviceGetSystemPowerAction(Device);
+
+            if (action != PowerActionNone)
+                ctx->PowerDown = TRUE;
             /* The next driver goes on with the PMP. Not when the machine goes down (V11 needs
              * no GPU vote then), and never after a crash or before it was ready (V3). */
-            if (ctx->Running && ctx->Ready && !ctx->Crashed &&
-                (WdfDeviceGetSystemPowerAction(Device) != PowerActionNone ||
-                 !SaveSessionLocked(ctx)))
-                apple_pmp_report_shutdown(&ctx->Report, &ctx->Proto);
+            if (ctx->Running && ctx->Ready && !ctx->Crashed) {
+                if (action == PowerActionNone) {
+                    apple_pmp_report_quiesce_floors(&ctx->Report); /* V11 */
+                    if (SaveSessionLocked(ctx))
+                        ctx->HandoverSaved = TRUE;
+                    else
+                        apple_pmp_report_shutdown(&ctx->Report, &ctx->Proto);
+                } else {
+                    apple_pmp_report_shutdown(&ctx->Report, &ctx->Proto);
+                }
+            }
             /* Never service this transport again: the next PrepareHardware starts a session. */
             ctx->Running = FALSE;
             ctx->Ready = FALSE;
@@ -1391,9 +1476,12 @@ ApplePmpEvtD0Exit(
         /* WdfPowerDeviceD3 (Modern Standby / S4): quiesce floor votes without
          * permanently retiring PMP so D0Entry can resume warm or cold-reboot. */
         if (ctx->Started && ctx->Running && !ctx->Crashed) {
+            POWER_ACTION action = WdfDeviceGetSystemPowerAction(Device);
+
+            if (action == PowerActionHibernate || action == PowerActionShutdownOff)
+                ctx->PowerDown = TRUE;
             if (ctx->Ready) {
-                if (WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate ||
-                    WdfDeviceGetSystemPowerAction(Device) == PowerActionShutdownOff) {
+                if (ctx->PowerDown) {
                     apple_pmp_report_shutdown(&ctx->Report, &ctx->Proto);
                 } else {
                     apple_pmp_report_quiesce_floors(&ctx->Report);

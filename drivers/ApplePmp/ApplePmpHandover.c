@@ -138,6 +138,16 @@ static bool load_protocol(const struct apple_pmp_handover_protocol *r, struct ap
            (r->v1_shmem_dva & (APPLE_PMP_DART_PAGE_SIZE - 1u)) == 0u;
 }
 
+static void cleanup_failed_load(struct apple_pmp_session *s)
+{
+    uint32_t i;
+
+    for (i = 0; i < APPLE_PMP_HANDOVER_BUFFERS; i++)
+        shared_buffer(s->rtkit, i)->cpu_address = NULL;
+    s->proto->v1_shmem_va = NULL;
+    apple_pmp_dart_unmap(s->dart);
+}
+
 enum apple_pmp_handover_result
 apple_pmp_handover_load(const struct apple_pmp_handover_record *r, struct apple_pmp_session *s,
                         const struct apple_pmp_dart_ops *dart_ops, uint32_t dart_type,
@@ -149,8 +159,10 @@ apple_pmp_handover_load(const struct apple_pmp_handover_record *r, struct apple_
                   APPLE_PMP_DART_OK
             : r->dart.dart_type != AURA_PMP_DART_NONE)
         return APPLE_PMP_HANDOVER_MOVED;
-    if (!load_rtkit(&r->rtkit, s->rtkit, s->dart) || !load_protocol(&r->proto, s->proto))
+    if (!load_rtkit(&r->rtkit, s->rtkit, s->dart) || !load_protocol(&r->proto, s->proto)) {
+        cleanup_failed_load(s);
         return APPLE_PMP_HANDOVER_MOVED;
+    }
 
     apple_pmp_report_display_words(s->report);
     s->report->boot_devs_claimed = true;
@@ -159,7 +171,9 @@ apple_pmp_handover_load(const struct apple_pmp_handover_record *r, struct apple_
     s->report->floor_admitted = r->report.floor_admitted != 0u; /* V13 */
     s->report->floor_faulted = r->report.floor_faulted != 0u;
 
-    if (s->proto->profile->pmp_v1 ? !s->proto->v1_ready : !apple_pmp_report_is_ready(s->report))
+    if (s->proto->profile->pmp_v1 ? !s->proto->v1_ready : !apple_pmp_report_is_ready(s->report)) {
+        cleanup_failed_load(s);
         return APPLE_PMP_HANDOVER_SILENT; /* V15 */
+    }
     return APPLE_PMP_HANDOVER_TAKE;
 }
