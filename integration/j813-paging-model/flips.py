@@ -51,7 +51,7 @@ HELPER_FUNCTIONS = [
     # The video layer: what the MPO3 flip, its owed completion and the vsync worker call.
     'AgxwVideoPlaneOffered', 'AgxwVideoRecordWorker', 'AgxwVideoRecordTick', 'AgxwVideoPlaneReset',
     'AgxwDisplayNotifyMpo3PresentIds', 'AgxwDisplayOweMpo3Completion', 'AgxwDisplayOwedMpo3Superseded',
-    'AgxwDisplayMergeFlip', 'AgxwDisplayDescribeFlip', 'AgxwDisplayDropVideoFrame', 'AgxwVideoSignedRect',
+    'AgxwDisplayApplyVideo', 'AgxwDisplayMergeFlip', 'AgxwDisplayDescribeFlip', 'AgxwDisplayDropVideoFrame', 'AgxwVideoSignedRect',
     'AgxwVideoRects', 'AgxwVideoTakeFrame', 'AgxwDisplayQueueMpoStateOnly', 'AgxwSetDesktopPlane3',
 ]
 NEW_PREFIX = 'AgxwDisplayFlipDrop'

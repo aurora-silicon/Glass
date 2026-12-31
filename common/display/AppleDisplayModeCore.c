@@ -670,6 +670,9 @@ int asi_disp_scale_cursor_rect(uint32_t src_w, uint32_t src_h,
 #define LAYER_MIN_PIXELS 32
 #define LAYER_MAX_UPSCALE 4
 #define LAYER_MAX_DOWNSCALE 2
+/* As wide as the scan-out library takes a surface. It also keeps the products
+ * below in 64 bits for any 32-bit rectangle. */
+#define LAYER_MAX_PIXELS 16384u
 
 /* One axis of asi_disp_video_layer_rects(). */
 static bool video_layer_axis(int64_t size, int64_t mode, int64_t src0,
@@ -723,6 +726,9 @@ int asi_disp_video_layer_rects(uint32_t video_w, uint32_t video_h,
     if (src == NULL || dst == NULL || clip == NULL || out_src == NULL ||
         out_dst == NULL)
         return ASI_DISP_ERR_ARGUMENT;
+    if (video_w > LAYER_MAX_PIXELS || video_h > LAYER_MAX_PIXELS ||
+        mode_w > LAYER_MAX_PIXELS || mode_h > LAYER_MAX_PIXELS)
+        return ASI_DISP_ERR_RANGE;
     if (!video_layer_axis(video_w, mode_w, src->left, src->right, dst->left,
                           dst->right, clip->left, clip->right, &s.x, &s.width,
                           &d.x, &d.width) ||

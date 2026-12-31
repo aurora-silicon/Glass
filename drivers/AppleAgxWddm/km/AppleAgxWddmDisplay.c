@@ -4827,6 +4827,8 @@ static VOID AgxwDisplayServiceApertureRemoval(_Inout_ PAGXW_ADAPTER Adapter)
                         ? Adapter->DisplayCurrentScanoutSurface
                         : NULL;
 
+                if (desktop != NULL && desktop->Handle == NULL)
+                    desktop = NULL; /* unmapped already (P13) */
                 (VOID)InterlockedExchange(&Adapter->DisplayPresentSubmitting, 1);
                 handoff_status = Adapter->DisplayScanoutInterface.PresentScanout(
                     Adapter->DisplayScanoutInterface.InterfaceHeader.Context,
@@ -5116,6 +5118,7 @@ static VOID AgxwDisplayApplyVideo(
     PAGXW_DISPLAY_MPO_STATE state = AgxwDisplayMpoStateForSlot(Adapter, Slot);
     PAGXW_DISPLAY_SCANOUT_SURFACE surface = NULL;
     NTSTATUS status = STATUS_DEVICE_REMOVED;
+    HANDLE picture;
 
     if (!Adapter->VideoPlane.Enabled || state == NULL)
         return;
@@ -5148,6 +5151,12 @@ static VOID AgxwDisplayApplyVideo(
         }
     }
     state->Video.Op = AGXW_VIDEO_KEEP;
+    /* KEEP names no picture (P15). Mapping took the reference over, or the
+     * surface was there already and has its own. */
+    picture = state->Video.View.Allocation;
+    state->Video.View.Allocation = NULL;
+    if (picture != NULL)
+        AgxwDereferenceDisplayAllocation(Adapter, picture);
 }
 
 /* The desktop the last swap showed. */
@@ -6889,9 +6898,9 @@ static BOOLEAN AgxwVideoRects(
      * screen coordinates. "Everything" is the same picture either way. */
     if (Attributes->ClipRect.left == 0 && Attributes->ClipRect.top == 0 &&
         Attributes->ClipRect.right ==
-            Attributes->DstRect.right - Attributes->DstRect.left &&
+            (LONG64)Attributes->DstRect.right - Attributes->DstRect.left &&
         Attributes->ClipRect.bottom ==
-            Attributes->DstRect.bottom - Attributes->DstRect.top)
+            (LONG64)Attributes->DstRect.bottom - Attributes->DstRect.top)
         clip = dst;
     AgxwDisplayGetActiveMode(Adapter, &mode_w, &mode_h);
     return asi_disp_video_layer_rects(View->Width, View->Height, mode_w, mode_h,

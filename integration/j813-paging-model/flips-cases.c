@@ -1371,6 +1371,87 @@ static void case_r4_pending_bypasses_owed_drop(void)
            (unsigned long long)seq[0], (unsigned long long)seq[1], n);
 }
 
+/* A queued plane-list flip that changes only the video, in slot n. */
+static PAGXW_DISPLAY_FLIP_SLOT video_slot(unsigned n, HANDLE picture, ULONG64 present_id)
+{
+    PAGXW_DISPLAY_FLIP_SLOT slot = &A->DisplayFlipSlots[n];
+    PAGXW_DISPLAY_MPO_STATE state = AgxwDisplayMpoStateForSlot(A, slot);
+
+    slot->Busy = 1;
+    slot->Ready = 1;
+    slot->Generation = n + 1u;
+    memset(state, 0, sizeof(*state));
+    state->Kind = AGXW_DISPLAY_MPO3;
+    state->Enabled = TRUE;
+    state->DesktopKept = 1u;
+    state->Video.Op = AGXW_VIDEO_SHOW;
+    state->Video.PresentId = present_id;
+    (void)AgxwReferenceDisplayAllocation(A, picture, &state->Video.View);
+    return slot;
+}
+
+/* Video plane P15: whatever happens to a flip, each picture's reference is
+ * given back once, or belongs to the surface that was made from it. */
+static void case_video_reference(void)
+{
+    static const char *const how[] = {"the map fails", "a new surface takes it", "the surface was there"};
+    PAGXW_DISPLAY_FLIP_SLOT older, newer;
+    PAGXW_DISPLAY_MPO_STATE state;
+
+    for (int map = VIDEO_MAP_FAILS; map <= VIDEO_MAP_CACHED; map++) {
+        const LONG kept = map == VIDEO_MAP_NEW ? 1 : 0;
+
+        fbegin("video_reference_ends_with_the_decision");
+        A->VideoPlane.Enabled = TRUE;
+        model_video_map = map;
+        newer = video_slot(1, falloc(5), 0u);
+        state = AgxwDisplayMpoStateForSlot(A, newer);
+        AgxwDisplayApplyVideo(A, newer, 0u, 2u);
+        FCHECK(state->Video.Op == AGXW_VIDEO_KEEP && state->Video.View.Allocation == NULL && FA[5].refs == kept,
+               "%s: a decided flip names no picture (op %lu, refs %ld)", how[map], (unsigned long)state->Video.Op,
+               (long)FA[5].refs);
+        AgxwDisplayApplyVideo(A, newer, 0u, 2u);     /* put back, taken again */
+        older = video_slot(0, falloc(6), 0u);        /* and the merge after a wake */
+        AgxwDisplayMergeFlip(A, older, newer);
+        AgxwDisplayReleaseFlipSlot(A, older);
+        FCHECK(FA[6].refs == 1 && state->Video.View.Allocation == (HANDLE)&FA[6],
+               "%s: the merge moves the older picture (refs %ld)", how[map], (long)FA[6].refs);
+        AgxwDisplayReleaseFlipSlot(A, newer);
+        FCHECK(FA[5].refs == kept && FA[6].refs == 0, "%s: nothing is left behind (refs %ld and %ld)", how[map],
+               (long)FA[5].refs, (long)FA[6].refs);
+    }
+
+    fbegin("video_reference_hidden_or_off");
+    A->VideoPlane.Enabled = TRUE;
+    newer = video_slot(1, falloc(5), 0u);
+    AgxwDisplayMpoStateForSlot(A, newer)->Enabled = FALSE;
+    AgxwDisplayApplyVideo(A, newer, 0u, 2u);
+    FCHECK(FA[5].refs == 0 && A->VideoPlane.Surface == NULL, "the planes are off: the picture goes back (refs %ld)",
+           (long)FA[5].refs);
+}
+
+/* Video plane P6: Windows hands over any 32-bit rectangle (UBSan is on). */
+static void case_video_rects_extreme(void)
+{
+    DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES3 attributes;
+    AGXW_DISPLAY_ALLOCATION_VIEW view;
+    struct asi_disp_rect src, dst;
+
+    fbegin("video_rects_extreme");
+    memset(&attributes, 0, sizeof(attributes));
+    memset(&view, 0, sizeof(view));
+    view.Width = 1920u;
+    view.Height = 1080u;
+    attributes.SrcRect = (RECT){0, 0, 1920, 1080};
+    attributes.DstRect = (RECT){INT32_MIN, INT32_MIN, INT32_MAX, INT32_MAX};
+    attributes.ClipRect = (RECT){0, 0, -1, -1};      /* what a 32-bit difference would give */
+    FCHECK(!AgxwVideoRects(A, &view, &attributes, &src, &dst), "the widest destination is refused, not wrapped");
+    attributes.DstRect = (RECT){0, 0, 1920, 1080};
+    attributes.ClipRect = attributes.DstRect;
+    FCHECK(AgxwVideoRects(A, &view, &attributes, &src, &dst) && dst.width == 1920u && dst.height == 1080u,
+           "an ordinary one is taken (%u x %u)", dst.width, dst.height);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1426,6 +1507,8 @@ int main(void)
     case_off_worker_queue();
     case_off_no_lock();
     case_d1_stop_retires();
+    case_video_reference();
+    case_video_rects_extreme();
 #endif
     printf("FLIPS END failures=%u\n", ffails);
     return 0;
