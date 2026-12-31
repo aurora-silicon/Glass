@@ -8,6 +8,7 @@
 #include <initguid.h>
 
 #include "ApplePmpHandoff.h"
+#include "ApplePmpHandover.h"
 #include "ApplePmpIoctl.h"
 #include "ApplePmpBootargs.h"
 #include "ApplePmpDart.h"
@@ -63,6 +64,8 @@ typedef struct _APPLE_PMP_DEVICE_CONTEXT {
     BOOLEAN RetiredAtProbe;
     BOOLEAN Suspended;
     BOOLEAN NeedDisplayOnReclaim;
+    BOOLEAN HandoverSaved;
+    BOOLEAN PowerDown;
     INT32   RtkitBootStatus;
     INT32   LastError;
     ULONG   TelemetryTickCount;
