@@ -556,11 +556,20 @@ static enum apple_pmp_handover_result take(struct machine *m, struct driver *d,
 {
     const struct apple_pmp_dart_ops ops = dart_ops(m);
     struct apple_pmp_session s;
+    enum apple_pmp_handover_result res;
+    size_t mapped_before;
 
     apple_pmp_dart_unmap(&d->dart);
+    mapped_before = m->mapped;
     driver_init(d, m);
     s = session(d);
-    return apple_pmp_handover_load(r, &s, &ops, m->cfg->dart_type, SID);
+    res = apple_pmp_handover_load(r, &s, &ops, m->cfg->dart_type, SID);
+    if (res != APPLE_PMP_HANDOVER_TAKE) {
+        CHECK(m->mapped == mapped_before && d->dart.table_count == 0u);
+        apple_pmp_dart_unmap(&d->dart); /* caller cleanup stays idempotent */
+        CHECK(m->mapped == mapped_before);
+    }
+    return res;
 }
 
 /* The PMP's session goes on: everything that depends on what was before. */
