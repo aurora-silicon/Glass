@@ -131,6 +131,15 @@ static NTSTATUS AuroraUaspSubmitStatusIrp(
  * Helper utilities
  * ========================================================================= */
 
+static BOOLEAN
+AuroraUaspIsDeviceGoneStatus(_In_ NTSTATUS NtStatus)
+{
+    return (NtStatus == STATUS_NO_SUCH_DEVICE ||
+            NtStatus == STATUS_DEVICE_NOT_CONNECTED ||
+            NtStatus == STATUS_DEVICE_DOES_NOT_EXIST ||
+            NtStatus == STATUS_DEVICE_REMOVED);
+}
+
 static aurora_uasp_urb_outcome
 AuroraUaspClassifyUrbStatus(
     _In_ NTSTATUS NtStatus,
@@ -142,10 +151,7 @@ AuroraUaspClassifyUrbStatus(
     if (NtStatus == STATUS_CANCELLED || UsbdStatus == USBD_STATUS_CANCELED)
         return AURORA_URB_CANCELLED;
 
-    if (NtStatus == STATUS_NO_SUCH_DEVICE ||
-        NtStatus == STATUS_DEVICE_NOT_CONNECTED ||
-        NtStatus == STATUS_DEVICE_DOES_NOT_EXIST ||
-        NtStatus == STATUS_DEVICE_REMOVED ||
+    if (AuroraUaspIsDeviceGoneStatus(NtStatus) ||
         UsbdStatus == USBD_STATUS_DEVICE_GONE)
         return AURORA_URB_DEVICE_GONE;
 
@@ -720,6 +726,7 @@ AuroraUaspFinalizeSlot(
     ULONG srbFlags;
     KIRQL oldIrql;
     LONG recoverFlags = 0;
+    BOOLEAN deviceGone = FALSE;
 
     srb = Slot->Srb;
     Slot->Srb = NULL;
@@ -784,6 +791,8 @@ AuroraUaspFinalizeSlot(
             }
         }
 
+        if (res.device_gone)
+            deviceGone = TRUE;
         if (res.needs_cmd_pipe_reset)
             recoverFlags |= AURORA_RECOVER_CMD_PIPE;
         if (res.needs_status_pipe_reset)
@@ -801,8 +810,24 @@ AuroraUaspFinalizeSlot(
     (VOID)aurora_uasp_tag_pool_free(&Adapter->TagPool, Slot->SlotIndex);
     KeReleaseSpinLock(&Adapter->PoolLock, oldIrql);
 
-    if (recoverFlags != 0 &&
-        InterlockedCompareExchange(&Adapter->Removing, 0, 0) == 0) {
+    if (deviceGone) {
+        /*
+         * Latch disconnect once and cancel sibling slots while this slot still
+         * holds ActiveIoCount > 0 (preventing HwFreeAdapterResources from
+         * freeing Adapter->Slots concurrently). Avoids spurious port resets
+         * while PnP is delivering StorSurpriseRemoval.
+         */
+        if (InterlockedExchange(&Adapter->DeviceGone, 1) == 0) {
+            KeAcquireSpinLock(&Adapter->ResetLock, &oldIrql);
+            InterlockedExchange(&Adapter->RecoveryMask, 0);
+            KeReleaseSpinLock(&Adapter->ResetLock, oldIrql);
+            KeAcquireSpinLock(&Adapter->IoGateLock, &oldIrql);
+            KeReleaseSpinLock(&Adapter->IoGateLock, oldIrql);
+            AuroraUaspCancelAllSlots(Adapter);
+        }
+    } else if (recoverFlags != 0 &&
+               InterlockedCompareExchange(&Adapter->Removing, 0, 0) == 0 &&
+               InterlockedCompareExchange(&Adapter->DeviceGone, 0, 0) == 0) {
         AuroraUaspScheduleRecovery(Adapter, recoverFlags);
     }
 
@@ -1242,6 +1267,7 @@ AuroraUaspStartScsiCommand(
      */
     KeAcquireSpinLock(&Adapter->IoGateLock, &oldIrql);
     if (InterlockedCompareExchange(&Adapter->Removing, 0, 0) != 0 ||
+        InterlockedCompareExchange(&Adapter->DeviceGone, 0, 0) != 0 ||
         InterlockedCompareExchange(&Adapter->Stopping, 0, 0) != 0 ||
         InterlockedCompareExchange(&Adapter->DeviceFailed, 0, 0) != 0) {
         KeReleaseSpinLock(&Adapter->IoGateLock, oldIrql);
@@ -1385,6 +1411,7 @@ AuroraUaspStartScsiCommand(
     slot->AbortRequested =
         (InterlockedCompareExchange(&Adapter->Recovering, 0, 0) != 0 ||
          InterlockedCompareExchange(&Adapter->Removing, 0, 0) != 0 ||
+         InterlockedCompareExchange(&Adapter->DeviceGone, 0, 0) != 0 ||
          InterlockedCompareExchange(&Adapter->Stopping, 0, 0) != 0 ||
          InterlockedCompareExchange(&Adapter->DeviceFailed, 0, 0) != 0);
     slot->HasData = hasData;
@@ -1628,7 +1655,8 @@ AuroraUaspScheduleRecovery(
     BOOLEAN shouldQueue = FALSE;
 
     KeAcquireSpinLock(&Adapter->ResetLock, &oldIrql);
-    if (InterlockedCompareExchange(&Adapter->Removing, 0, 0) == 0) {
+    if (InterlockedCompareExchange(&Adapter->Removing, 0, 0) == 0 &&
+        InterlockedCompareExchange(&Adapter->DeviceGone, 0, 0) == 0) {
         if (Flags != 0)
             InterlockedOr(&Adapter->RecoveryMask, Flags);
         if (Adapter->RecoveryWorkItem != NULL &&
@@ -1669,7 +1697,8 @@ AuroraUaspRecoveryWorker(
 
         KeAcquireSpinLock(&adapter->ResetLock, &oldIrql);
         removingNow =
-            (InterlockedCompareExchange(&adapter->Removing, 0, 0) != 0);
+            (InterlockedCompareExchange(&adapter->Removing, 0, 0) != 0 ||
+             InterlockedCompareExchange(&adapter->DeviceGone, 0, 0) != 0);
         flags = InterlockedExchange(&adapter->RecoveryMask, 0);
         resetSrb = adapter->PendingResetSrb;
         adapter->PendingResetSrb = NULL;
@@ -1704,7 +1733,8 @@ AuroraUaspRecoveryWorker(
         AuroraUaspCancelAllSlots(adapter);
         drained = AuroraUaspWaitForDrain(adapter, 3000u);
 
-        if (InterlockedCompareExchange(&adapter->Removing, 0, 0) != 0) {
+        if (InterlockedCompareExchange(&adapter->Removing, 0, 0) != 0 ||
+            InterlockedCompareExchange(&adapter->DeviceGone, 0, 0) != 0) {
             KeAcquireSpinLock(&adapter->IoGateLock, &oldIrql);
             InterlockedExchange(&adapter->Recovering, 0);
             KeReleaseSpinLock(&adapter->IoGateLock, oldIrql);
@@ -1813,6 +1843,8 @@ AuroraUaspRecoveryWorker(
                  */
                 UASP_LOG("Port reset recovery failed (0x%08X); marking adapter failed\n",
                          status);
+                if (AuroraUaspIsDeviceGoneStatus(status))
+                    InterlockedExchange(&adapter->DeviceGone, 1);
                 if (adapter->StreamsOpen)
                     AuroraUaspCloseAllStreams(adapter, FALSE);
                 adapter->StreamCount = 0;
@@ -1832,7 +1864,8 @@ AuroraUaspRecoveryWorker(
 
         if (resetSrb != NULL) {
             UCHAR srbStatus;
-            if (InterlockedCompareExchange(&adapter->Removing, 0, 0) != 0)
+            if (InterlockedCompareExchange(&adapter->Removing, 0, 0) != 0 ||
+                InterlockedCompareExchange(&adapter->DeviceGone, 0, 0) != 0)
                 srbStatus = SRB_STATUS_NO_DEVICE;
             else if (recoveryOk)
                 srbStatus = SRB_STATUS_SUCCESS;
@@ -1876,10 +1909,15 @@ AuroraUaspHandlePnp(
             (pnpData->SrbPnPFlags & SRB_PNP_FLAGS_ADAPTER_REQUEST) == 0) {
             PSTOR_DEVICE_CAPABILITIES_EX caps =
                 (PSTOR_DEVICE_CAPABILITIES_EX)buf;
-            /* Preserve StorPort-populated fields; mark LUN safe for surprise removal. */
+            /*
+             * Preserve StorPort-populated fields; mark LUN safe for surprise
+             * removal and match Windows's "Quick removal" default for external
+             * USB storage (OS write caching off unless the user opts into
+             * "Better performance" in Device Manager).
+             */
             caps->Removable = 0;
             caps->SurpriseRemovalOK = 1;
-            caps->DefaultWriteCacheEnabled = 1;
+            caps->DefaultWriteCacheEnabled = 0;
         }
         break;
     }
@@ -1956,6 +1994,7 @@ AuroraUaspHandleResetSrb(
      */
     KeAcquireSpinLock(&Adapter->ResetLock, &oldIrql);
     if (InterlockedCompareExchange(&Adapter->Removing, 0, 0) != 0 ||
+        InterlockedCompareExchange(&Adapter->DeviceGone, 0, 0) != 0 ||
         Adapter->RecoveryWorkItem == NULL) {
         failStatus = SRB_STATUS_NO_DEVICE;
     } else if (Adapter->PendingResetSrb != NULL) {
@@ -2217,7 +2256,12 @@ AuroraUaspFindAdapter(
     ConfigInfo->AlignmentMask = FILE_BYTE_ALIGNMENT;
     ConfigInfo->ScatterGather = TRUE;
     ConfigInfo->Master = TRUE;
-    ConfigInfo->CachesData = TRUE;
+    /*
+     * Pure UAS transport: the HBA itself holds no write cache, while disk.sys
+     * still issues SCSI SYNCHRONIZE CACHE via SRB_FUNCTION_EXECUTE_SCSI for
+     * targets that report WCE=1.
+     */
+    ConfigInfo->CachesData = FALSE;
     ConfigInfo->ResetTargetSupported = TRUE;
     ConfigInfo->WmiDataProvider = FALSE;
     ConfigInfo->MaxNumberOfIO = adapter->CmdSlotCount;
@@ -2302,6 +2346,23 @@ AuroraUaspStartIo(
 
     case SRB_FUNCTION_FLUSH:
     case SRB_FUNCTION_SHUTDOWN:
+        /*
+         * CachesData is FALSE (no HBA-side write cache; disk.sys flushes
+         * device caches via SCSI SYNCHRONIZE CACHE in SRB_FUNCTION_EXECUTE_SCSI).
+         * If StorPort still dispatches FLUSH/SHUTDOWN, reflect disconnect/error
+         * state instead of returning a blind success.
+         */
+        if (InterlockedCompareExchange(&adapter->Removing, 0, 0) != 0 ||
+            InterlockedCompareExchange(&adapter->DeviceGone, 0, 0) != 0 ||
+            InterlockedCompareExchange(&adapter->Stopping, 0, 0) != 0 ||
+            InterlockedCompareExchange(&adapter->DeviceFailed, 0, 0) != 0) {
+            SrbSetSrbStatus(srb, SRB_STATUS_NO_DEVICE);
+        } else {
+            SrbSetSrbStatus(srb, SRB_STATUS_SUCCESS);
+        }
+        StorPortNotification(RequestComplete, adapter, srb);
+        return TRUE;
+
     case SRB_FUNCTION_CLAIM_DEVICE:
     case SRB_FUNCTION_RELEASE_DEVICE:
     case SRB_FUNCTION_FLUSH_QUEUE:
@@ -2330,7 +2391,8 @@ AuroraUaspResetBus(
 
     UASP_LOG("HwResetBus called\n");
     AuroraUaspCancelAllSlots(adapter);
-    if (InterlockedCompareExchange(&adapter->Removing, 0, 0) == 0)
+    if (InterlockedCompareExchange(&adapter->Removing, 0, 0) == 0 &&
+        InterlockedCompareExchange(&adapter->DeviceGone, 0, 0) == 0)
         AuroraUaspScheduleRecovery(adapter, AURORA_RECOVER_PORT_RESET);
     return TRUE;
 }
@@ -2468,7 +2530,7 @@ DriverEntry(
     HW_INITIALIZATION_DATA init;
     ULONG status;
 
-    UASP_LOG("DriverEntry: AuroraUasp 0.1.6.2\n");
+    UASP_LOG("DriverEntry: AuroraUasp 0.1.6.3\n");
     if (RegistryPath != NULL && RegistryPath->Buffer != NULL &&
         RegistryPath->Length < sizeof(gAuroraServiceKeyPath)) {
         RtlCopyMemory(gAuroraServiceKeyPath, RegistryPath->Buffer,

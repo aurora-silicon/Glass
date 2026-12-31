@@ -14,6 +14,7 @@ aurora_kmdf_build_driver AppleAopAudio "$driver/AppleAopAudio.inx" \
     "$driver/AppleAopAudioCore.c" \
     "$driver/AppleAopAfkCore.c" \
     "$driver/AppleAopSleepCore.c" \
+    "$driver/AppleAopHandoverCore.c" \
     "$driver/AppleAopBootCore.c" \
     "$driver/AppleAopCaptureCore.c" \
     "$driver/AppleAopT8152Core.c" \

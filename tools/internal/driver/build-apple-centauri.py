@@ -139,6 +139,7 @@ def build(out: Path) -> None:
                 sdkinc / "shared", sdkinc / "ucrt"]
     flags = ["--target=aarch64-pc-windows-msvc", "/nologo", "/c", "/W4", "/WX", "/showIncludes",
              "/kernel", "/GS", "/guard:cf", "/Zl", "/std:c17", "/Brepro",
+             "/clang:-mstrict-align",  # byte reads of device memory stay byte reads
              "/D_ARM64_", "/DARM64", "/D_WIN64", "/D_KERNEL_MODE", "/DDBG=1",
              "/DKMDF_VERSION_MAJOR=1", "/DKMDF_VERSION_MINOR=33",
              "/DNET_VERSION_MAJOR=2", "/DNET_VERSION_MINOR=5",

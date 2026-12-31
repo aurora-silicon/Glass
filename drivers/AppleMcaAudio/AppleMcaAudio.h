@@ -38,6 +38,7 @@
 #include "AppleMcaDmaCore.h"
 #include "AppleMcaIoctl.h"
 #include "AppleMcaRenderCore.h"
+#include "AppleMcaSpeakerDspCore.h"
 #include "AppleMcaSgv2Core.h"
 #include "AppleAtspCore.h"
 #include "AppleNcoCore.h"
@@ -454,8 +455,9 @@ typedef struct _NTASI_MCA_RENDER {
      * how far ahead of the hardware the refill is allowed to get. */
     ULONG64 PeriodsQueued;
 
-    /* 2-way LR4 crossover state (80 Hz woofer subsonic HPF + 2 kHz split). */
-    struct ntasi_mca_xover_state Xover;
+    /* Board-calibrated fixed-point 6-speaker DSP (Bankstown + voicing/EQ +
+     * crossover + multiband bass dynamics + peak limiters; generic LR4 fallback). */
+    struct ntasi_mca_dsp_state SpeakerDsp;
 } NTASI_MCA_RENDER, *PNTASI_MCA_RENDER;
 
 #define NTASI_MCA_MAX_PENDING_NOTIFIES 16u

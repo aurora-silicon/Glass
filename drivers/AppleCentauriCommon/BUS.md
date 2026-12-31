@@ -94,6 +94,26 @@ back exactly as it was written to the image.
   requests the restart on D0; release then retries the drain and keeps the
   pages pinned if it fails again (the existing rule above).
 
+## Restart budget (failure model written before the change)
+
+The bus restarts itself at most three times per hour, so that a radio whose
+firmware keeps failing does not reload the chip for ever.
+
+- B1. Somebody switches a radio off and on, or updates its driver, and that is
+  counted like a crash. Seen on J815: the fourth time within an hour left Wi-Fi
+  with problem 10. The same for a radio that asks after a wake-up (S5).
+- B2. Not counting those must not open a way around the limit. Every restart
+  that nobody asked for comes with FAULT, START or TEST, and a reason the bus
+  does not know counts too. A restart that is not counted must not push the
+  time of a counted one out of the record.
+- B3. After three faults the limit refuses the radio, and off and on is all the
+  user can do. That has to work.
+- B4. Two requests in one start, in any order, give one restart.
+- B5. A record of another size or type, or one from before this change, must
+  not refuse a restart by itself.
+
+`tests/e2e/centauri-bus-recovery.py` runs the function that decides.
+
 ## Implementation and evidence
 
 `AppleCentauriBus.sys` supplies the concrete KMDF bus and host operations.
@@ -150,7 +170,7 @@ the Wi-Fi control utility, and their mandatory PE validation receipts.
 The bus runs on J815 (T8142, Windows 11 ARM64 26100) and brings up both radios.
 Mu must publish the exclusive ownership handoff before this driver can bind.
 When a radio asks for it, the bus restarts itself and reloads the chip, once
-per start and at most three times per hour. A radio asks when it is started a
+per start, and after a fault at most three times per hour. A radio asks when it is started a
 second time in one firmware load (a driver restart or update, or disabling and
 enabling the device). On J815 restarting the Wi-Fi device reloaded the chip and
 Wi-Fi was back online 11.5 s later, with Bluetooth reloaded alongside it.
