@@ -5167,14 +5167,17 @@ BOOLEAN AgxwUpdatePageTableTakesNothingLocked(
         !AgxwFindPageTableShadowByCanonicalPhysicalLocked(
             Adapter, (uint64_t)canonical.QuadPart, Update->hProcess, &shadow))
         return FALSE;
-    if (shadow == NULL) /* a new table: nothing refers to it yet */
-        return (flags & 0x2u) != 0u ? TRUE : FALSE;
-    if (!AgxwPageTableShadowLiveValid(shadow) || shadow->HardwareCpuAddress == NULL ||
-        shadow->OwnerProcess != Update->hProcess)
+    if (shadow == NULL && (flags & 0x2u) == 0u)
         return FALSE;
-    hw = (const volatile LONG64 *)shadow->HardwareCpuAddress;
+    if (shadow != NULL &&
+        (!AgxwPageTableShadowLiveValid(shadow) || shadow->HardwareCpuAddress == NULL ||
+         shadow->OwnerProcess != Update->hProcess))
+        return FALSE;
+    /* NULL: a new table, every entry is empty. Its children may still be in
+     * use elsewhere. */
+    hw = shadow != NULL ? (const volatile LONG64 *)shadow->HardwareCpuAddress : NULL;
     for (index = 0u; index < entries; index++) {
-        const uint64_t current = (uint64_t)hw[index];
+        const uint64_t current = hw != NULL ? (uint64_t)hw[index] : 0u;
         const BOOLEAN valid = (current & NTASI_AGX_UAT_PTE_VALID) != 0u ? TRUE : FALSE;
         const DXGK_PTE *entry;
 

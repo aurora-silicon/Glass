@@ -344,6 +344,18 @@ static void h4(void)
     m.shadow[8].OwnerProcess = &m.process[0]; m.shadow[8].TableLevel = 1u;
     CHECK(update(0u, 1u, 0u, 7u, 1u, &same) == STATUS_SUCCESS && m.waits >= 90u); /* in use at another level */
 
+    begin("H4 new table"); vm(1u, 0u); warm(1u, 1u); take_page(0u); queue(1u, 2u, TRUE, NULL); poll(1u);
+    DXGK_PTE news[3] = {{0u}, {1u, 0u, 0x4000000u}, {1u, 0u, SPARE}};
+    DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE n = {1u, 0u, 5u, 3u, &m.process[0], {(PVOID)(uintptr_t)0x4400000u}, news, {2u}};
+    CHECK(AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &n));
+    m.shadow[8].TableLevel = 1u;
+    CHECK(!AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &n));                     /* takes the spare one along */
+    n.NumPageTableEntries = 2u; CHECK(AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &n));
+    n.pPageTableEntries = &news[2]; n.Flags.Value = 3u;                                /* one entry, repeated */
+    CHECK(!AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &n));
+    m.shadow[8].TableLevel = 0u; CHECK(AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &n));
+    n.Flags.Value = 1u; CHECK(!AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &n)); /* unknown, not new */
+
     begin("H4 other shapes"); vm(1u, 0u); m.mid[0][7] = 0x8000u | 1u; warm(1u, 1u); take_page(0u);
     queue(1u, 2u, TRUE, NULL); poll(1u);
     DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE u = {1u, 0u, 0u, 1u, &m.process[0], {(PVOID)(uintptr_t)MID(0)}, &on, {0u}};
