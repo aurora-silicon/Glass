@@ -741,6 +741,8 @@ static NTSTATUS AgxwG17ConsumeStartArm(PAGXW_ADAPTER a, PCWSTR name, ULONG expec
 static int fail_stage, start_marker_claimed, owner_external_on_flip;
 static int cpu_writes, display_stops;
 static uint32_t control[2], cpu_status[2];
+/* Delay only GFX1's RUNNING -> IDLE readback, never the STOP writes. */
+static uint32_t gfx1_halt_delay_us;
 static int effect(int n, const char *s) { event(s); return fail_stage == n ? STATUS_DEVICE_BUSY : STATUS_SUCCESS; }
 static NTSTATUS AgxwSelectHardwareProfile(PAGXW_ADAPTER a)
 {
@@ -847,13 +849,22 @@ static void wr(void *c, uint32_t w, uint32_t off, uint32_t v)
     }
     unsigned r = w == AGXW_G17_WINDOW_GFX1 ? 1 : 0;
     control[r] = v;
-    cpu_status[r] = 0x22;
+    cpu_status[r] = r == 1 && gfx1_halt_delay_us ? 0x11 : 0x22;
     cpu_writes++;
     event("STOP:g17-asc-write");
 }
 static uint64_t vticks;
 static uint32_t model_tpu(void){static uint32_t v;if(!v){const char*e=getenv("J813_MODEL_TICKS_PER_US");v=e?(uint32_t)strtoul(e,NULL,10):1000u;if(!v)v=1000u;}return v;}
-static void sl(void *c, uint32_t us) { (void)c; vticks += (uint64_t)us * model_tpu(); }
+static void sl(void *c, uint32_t us)
+{
+    (void)c;
+    vticks += (uint64_t)us * model_tpu();
+    if (gfx1_halt_delay_us && g17_plat.boot.retained_stop == 1u) {
+        gfx1_halt_delay_us = gfx1_halt_delay_us > us ? gfx1_halt_delay_us - us : 0;
+        if (gfx1_halt_delay_us == 0)
+            cpu_status[1] = 0x20;
+    }
+}
 static uint64_t ctr(void *c) { (void)c; return vticks; }
 static NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER a, DXGKRNL_INTERFACE *d)
 {
@@ -1177,6 +1188,7 @@ static void reset_world(void)
     memset(&g17_render, 0, sizeof(g17_render));
     memset(&freed_adapter, 0, sizeof(freed_adapter));
     memset(&J813sIrq, 0, sizeof(J813sIrq));
+    gfx1_halt_delay_us = 0;
     vticks = 0, clock100 = 1000000u;
     J813sOwner = NULL;
     memset(&remove_record, 0, sizeof(remove_record));
@@ -1214,6 +1226,63 @@ static PAGXW_ADAPTER started_owner(void)
               !a->RtkitInitialized && !a->InitdataPublished,
           "the five G14 fields stay FALSE after the unified start");
     return a;
+}
+
+/* Exercise the full restart path when the first retained halt cannot
+ * prove idle. The normal GPU-off fallback also gets a readback attempt. */
+static void restart_halt_readback(const char *dir)
+{
+    static const struct {
+        const char *name;
+        uint32_t delay_us;
+        int faulted;
+        int confirmed;
+    } cases[] = {
+        { "restart_late_idle", STOP_WAIT_US + STOP_STEP_US, 0, 1 },
+        { "restart_already_faulted", 0, 1, 1 },
+        { "restart_still_running", 3u * STOP_WAIT_US, 0, 0 },
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        reset_world();
+        PAGXW_ADAPTER a = started_owner();
+        pmgr_gpx_pinned_on = 1;
+        clear_trace();
+        NTSTATUS child = AgxwSetPowerState(a, APPLE_DISPLAY_CHILD_UID, PowerDeviceD3,
+                                           PowerActionShutdownReset);
+        gfx1_halt_delay_us = cases[i].delay_us;
+        if (cases[i].faulted) {
+            /* The fault path already issued STOP before adapter D3. */
+            g17_plat.boot.faulted = 1;
+            cpu_stop_all(&g17_plat.boot);
+        }
+        uint64_t start = vticks;
+        NTSTATUS adapter = AgxwSetPowerState(a, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3,
+                                             PowerActionShutdownReset);
+        uint64_t elapsed = (vticks - start) / model_tpu();
+        check(child == STATUS_SUCCESS && adapter == STATUS_SUCCESS && !bugchecks &&
+                  !hw_touches && !lock_depth, "shutdown completes without illegal hardware access");
+        check(cpu_writes == 4 && !g17_plat.boot.running && g17_render.PowerSuspended,
+              "each firmware CPU receives exactly one STOP sequence");
+        check(!pmgr_writes && !g17_plat.boot.powered_off && !g17_plat.boot.suspended_off,
+              "restart keeps the mailbox powered across the second proof");
+        if (cases[i].confirmed) {
+            check(g17_plat.boot.retained_stop == 2 && a->G17IrqArmed == 2 &&
+                      !irq_hw_drains[0] && !irq_hw_drains[1],
+                  "only a proven halt moves the powered receiver to discard mode");
+            check(elapsed == cases[i].delay_us, "the retry stops waiting at the late idle response");
+        } else {
+            check(g17_plat.boot.retained_stop == 1 && a->G17IrqArmed == 1 &&
+                      elapsed == 2u * STOP_WAIT_US,
+                  "an unconfirmed halt stays armed after two bounded attempts");
+        }
+        check(thermal_stops == 1 && a->PagingPoisoned && a->CompletionPoisoned &&
+                  a->MailboxPoisoned && a->TdrDmaQuiesced,
+              "restart retains the final DMA and thermal safeguards");
+        char detail[192];
+        snprintf(detail, sizeof(detail), "\"elapsed_us\":%llu,\"halt\":%u,\"armed\":%d,\"power_writes\":%d",
+                 (unsigned long long)elapsed, g17_plat.boot.retained_stop, (int)a->G17IrqArmed, pmgr_writes);
+        save(dir, cases[i].name, detail);
+    }
 }
 
 static void shutdown_d3(const char *dir)
@@ -1814,6 +1883,7 @@ int main(int argc, char **argv)
 {
     assert(argc == 2);
     shutdown_d3(argv[1]);
+    restart_halt_readback(argv[1]);
     sleep_and_warm_d3(argv[1]);
     shutdown_d3_owner_busy(argv[1]);
     shutdown_d3_render_busy(argv[1]);

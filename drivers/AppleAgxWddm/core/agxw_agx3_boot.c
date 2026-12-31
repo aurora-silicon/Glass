@@ -3232,3 +3232,17 @@ const struct agxw_boot_backend_ops *agxw_boot_ops(const struct agxw_g17_boot *b)
         return b->backend_ops;
     return agxw_boot_backend_for_config(&b->config);
 }
+
+int agxw_agx3_boot_stop_for_reset(struct agxw_g17_boot *b)
+{
+    if (b == NULL || b->powered_off || agxw_boot_ops(b) != &g_agx3_boot_ops)
+        return AGXW_G17_BOOT_ERR_STATE;
+
+    /* Keep the two existing bounded attempts. A fault may already have
+     * issued STOP, or the second CPU may report idle after the first
+     * deadline. Reuse GPU-off's readback without its disarm/power cut.
+     * Neither attempt grants permission to release firmware memory. */
+    if (agx3_boot_stop_retained(b) == 0)
+        return 0;
+    return stop_confirm(b, 1);
+}

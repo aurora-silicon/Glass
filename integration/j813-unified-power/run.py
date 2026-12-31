@@ -197,13 +197,18 @@ MUTANTS = {
         HARD_SHUTDOWN),
     "m2_reset_disarms_live_mailbox": (
         "AppleAgxWddmUnifiedGpu.c",
-        "        agxw_profile_chip_id(Adapter->HardwareProfile) == 0x8142u &&",
-        "        FALSE &&",
+        "        agxw_profile_chip_id(Adapter->HardwareProfile) == 0x8142u)",
+        "        FALSE)",
         ["shutdown_d3_shutdown_reset", "shutdown_d3_reset_j704"]),
+    "m2_reset_skips_second_proof": (
+        "AppleAgxWddmUnifiedGpu.c",
+        "agxw_agx3_boot_stop_for_reset(&p->boot)",
+        "agxw_g17_boot_stop_retained(&p->boot)",
+        ["restart_late_idle", "restart_already_faulted"]),
     "m2_reset_retains_other_soc": (
         "AppleAgxWddmUnifiedGpu.c",
-        "        agxw_profile_chip_id(Adapter->HardwareProfile) == 0x8142u &&",
-        "        TRUE &&",
+        "        agxw_profile_chip_id(Adapter->HardwareProfile) == 0x8142u)",
+        "        TRUE)",
         ["shutdown_d3_reset_t6050"]),
     # M2: agx3_boot_gpu_off skips on_power_state(0) before cutting PMGR_GFX,
     # leaving hardware I2A FIFOs undrained and G17IrqArmed armed across power-off.
@@ -307,7 +312,7 @@ static const struct agxw_boot_backend_ops g_g15_boot_ops, g_g14_v27_2_boot_ops,
 """)
     parts.extend(fn(bt, name) for name in (
         "agxw_boot_backend_for_config", "agxw_boot_ops",
-        "agxw_g17_boot_stop_retained", "agxw_g17_boot_gpu_off",
+        "agxw_g17_boot_stop_retained", "agxw_agx3_boot_stop_for_reset", "agxw_g17_boot_gpu_off",
     ))
     return parts
 

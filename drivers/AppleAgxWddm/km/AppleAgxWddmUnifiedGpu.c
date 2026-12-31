@@ -3175,11 +3175,12 @@ NTSTATUS AgxwG17SessionSuspendLocked(PAGXW_ADAPTER Adapter, POWER_ACTION ActionT
      * before SYSTEM_RESET with no ISR left to clear the line. After idle
      * and confirmed halt of both ASCs, retain the powered mailbox in
      * discard mode until reset, just as for a retained device stop.
-     * A failed halt still takes the normal GPU-off path below. */
+     * A late halt must leave the same discard consumer as an early one. */
     if (ActionType == PowerActionShutdownReset &&
-        agxw_profile_chip_id(Adapter->HardwareProfile) == 0x8142u &&
-        agxw_g17_boot_stop_retained(&p->boot) == 0)
+        agxw_profile_chip_id(Adapter->HardwareProfile) == 0x8142u)
     {
+        if (agxw_agx3_boot_stop_for_reset(&p->boot) != 0)
+            return STATUS_DEVICE_HARDWARE_ERROR;
         if (p->pmc.raised)
             (VOID)agxw_g17_pmc_restore(&p->pmc);
         AgxwG17IrqSilence(Adapter);

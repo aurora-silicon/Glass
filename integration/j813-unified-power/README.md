@@ -18,6 +18,10 @@ Cases:
   level interrupt can otherwise stall restart. The T6050 restart case
   still requires a full power cut. Profile selection in this workflow
   exercises the power decision on the shared J813 harness.
+- The restart readback cases delay GFX1 beyond the first deadline, inject
+  a prior fault that already issued STOP, and hold GFX1 running past both
+  deadlines. They verify one STOP sequence per CPU, the bounded readback,
+  powered discard only after confirmed halt, and final DMA quiescence.
 - Ordinary shutdown and Fast Startup must halt the ASCs, silence and drain
   both hardware FIFOs, disarm interrupts and then gate GFX. The workflow
   checks that a second power-off notification avoids mailbox MMIO and that
