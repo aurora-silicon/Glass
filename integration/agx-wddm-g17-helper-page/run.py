@@ -61,6 +61,8 @@ PLANTED = [
     ('H4 aperture', 'if (pte.segment != 0u) /* an aperture page: taken as it is or refused */\n        return !valid;',
      'if (pte.segment != 0u)\n        return TRUE;'),
     ('H4 level', 'return reason != AGXW_TABLE_REFUSE_LEVEL;', 'return TRUE;'),
+    ('H4 new table', 'hw != NULL ? (uint64_t)hw[index] : 0u', 'hw != NULL ? (uint64_t)hw[index] : (uint64_t)1'),
+    ('H4 new table not scanned', 'if (shadow == NULL && (flags & 0x2u) == 0u)', 'if (shadow == NULL)\n        return (flags & 0x2u) != 0u ? TRUE : FALSE;\n    if (FALSE)'),
     ('H5 poll', 'if (St->HelperHoldSlot != 0u && St->PendingCount != 0u)\n        need = 2;', ''),
     ('H5 clock', 'if (St->HelperHoldSlot != p->Slot || St->HelperHoldFence != p->Fence)', 'if (TRUE)'),
     ('H5 not containable', 'st->HelperHoldMs != 0u &&\n                    AgxwG17rContainableLocked(st, st->SharedJob);',

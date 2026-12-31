@@ -24,7 +24,8 @@ command and breaks only that program's device, with the containment that already
   away must pass while the head is held and nothing of the process runs. One that takes an entry
   away keeps waiting. "Takes" is more than "writes an invalid entry": a valid entry that names
   another table, a valid entry the update will refuse and write invalid, and a new entry whose table
-  is in use at another level (the update empties it there first) take something away too.
+  is in use at another level (the update empties it there first) take something away too. The last
+  one also holds for a table that is itself new.
 - **H5. The hold never ends.** Nothing polls while no work is in flight (the watchdog is 250 ms), or
   the clock restarts on each look. The hold asks for the fast poll, and its clock is per command.
   The same stall without a hold: submit queues the command for the page, but the drain would not
