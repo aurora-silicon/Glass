@@ -693,6 +693,8 @@ static bool resume_alloc(struct apple_pmp_dart *dart, const struct apple_pmp_dar
     const uint64_t dva = saved->allocs[i].dva;
     const uint64_t size = saved->allocs[i].alloc_size;
     const uint32_t state = saved->allocs[i].state;
+    /* ApplePmpHandover.h V7 */
+    const uint64_t end = dart->dva_cursor < dart->dva_limit ? dart->dva_cursor : dart->dva_limit;
     uint64_t off;
     uint32_t k;
 
@@ -701,7 +703,7 @@ static bool resume_alloc(struct apple_pmp_dart *dart, const struct apple_pmp_dar
     if (state > APPLE_PMP_DART_SAVED_REUSABLE || size == 0u ||
         ((dva | size) & (APPLE_PMP_DART_PAGE_SIZE - 1u)) != 0u ||
         saved->allocs[i].req_size == 0u || saved->allocs[i].req_size > size ||
-        dva < dart->dva_base || dva > dart->dva_cursor || size > dart->dva_cursor - dva)
+        dva < dart->dva_base || dva >= end || size > end - dva)
         return false;
     for (k = 0; k < i; k++) { /* ApplePmpHandover.h V8 */
         const struct apple_pmp_dart_alloc *b = &dart->allocs[k];
