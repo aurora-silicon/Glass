@@ -409,6 +409,7 @@ typedef struct _AGXW_ADAPTER {
     ULONG J813SyncMessageNumber, J813SyncProbeIrqlMask;
     volatile LONG J813IsrIrqlMask, J813SyncProbed;
     volatile LONG G17IrqArmed, G17IrqInBoot, G17GpuOff;
+    PUCHAR G17IrqWindows[2];
     BOOLEAN DisplayInitialized, DisplayStarted, J813UnifiedResourcesReady, J813NoGpuProducer;
     BOOLEAN J813UnifiedArmConsumed, J813UnifiedShown, J813UnifiedKept;
     BOOLEAN J813FirstDrawLift, RuntimePmEnabled;
@@ -530,24 +531,59 @@ static void AgxwG17SyncAllMessages(PAGXW_ADAPTER a)
     else if (a->G17IrqArmed == 0) event("IRQ:disarm-0");
     else event("IRQ:sync");
 }
-static BOOLEAN AgxwG17SynchronizedDrainHwOnly(PVOID Context)
+/* Last deliveries can still be in the two hardware FIFOs when the power
+ * callback returns to dxgkrnl. Model the register side of the real drain,
+ * including that the high word consumes the message. */
+static uint64_t irq_window[2][0x8840u / 8u];
+static unsigned final_rx[2], rx_low[2], sync_busy, sync_closed, sync_attempts;
+static int in_sync;
+static unsigned rx_role(const volatile void *p, unsigned offset)
 {
-    AGXW_G17_SYNC_RX_CTX *ctx = (AGXW_G17_SYNC_RX_CTX *)Context;
-    if (pmgr_gfx_off) {
-        touch("g17-i2a-drain-after-pmgr-off");
-        return FALSE;
-    }
-    if (ctx->Role < 2u) {
-        irq_hw_drains[ctx->Role]++;
-        event(ctx->Role == 0u ? "IRQ:hw-drain-role0" : "IRQ:hw-drain-role1");
-    }
-    return TRUE;
+    for (unsigned r = 0; r < 2; ++r)
+        if (p == (const UCHAR *)irq_window[r] + offset) return r;
+    touch("wrong-i2a-register");
+    return 0;
 }
+static ULONG READ_REGISTER_ULONG(volatile ULONG *p)
+{
+    unsigned r = rx_role(p, 0x8114u);
+    if (pmgr_gfx_off || !in_sync || g17_plat.boot.retained_stop != 2u)
+        touch("illegal-i2a-status-read");
+    return final_rx[r] ? 0u : (1u << 17);
+}
+static ULONG64 READ_REGISTER_ULONG64(volatile ULONG64 *p)
+{
+    int high = p == &irq_window[0][0x8838 / 8] || p == &irq_window[1][0x8838 / 8];
+    unsigned r = rx_role(p, high ? 0x8838u : 0x8830u);
+    if (pmgr_gfx_off || !in_sync || !final_rx[r] || rx_low[r] != (unsigned)high)
+        touch("illegal-i2a-pop");
+    if (high && final_rx[r]) final_rx[r]--;
+    rx_low[r] = !high;
+    return high ? 0x20 : 0x0042000000000000ULL;
+}
+static BOOLEAN AgxwIsG18gAdapter(PAGXW_ADAPTER a) { (void)a; return FALSE; }
+static void AgxwG17RawRead128(PUCHAR base, uint64_t *low, uint64_t *high)
+{ (void)base; (void)low; (void)high; touch("unexpected-g18-read"); }
+static BOOLEAN AgxwG17SynchronizedDrainHwOnly(PVOID Context);
 static NTSTATUS AgxwSynchronizeDxgkInterrupt(PAGXW_ADAPTER a, BOOLEAN (*cb)(PVOID), PVOID ctx,
                                              ULONG msg, PBOOLEAN ret)
 {
-    (void)a, (void)msg;
+    if (cb == AgxwG17SynchronizedDrainHwOnly) {
+        AGXW_G17_SYNC_RX_CTX *rx = ctx;
+        sync_attempts++;
+        if (sync_closed) return STATUS_INVALID_DEVICE_STATE;
+        if (sync_busy) { sync_busy--; return STATUS_DEVICE_BUSY; }
+        if (rx->Adapter != a || rx->Role >= 2 || msg != a->J813SyncMessageNumber ||
+            a->G17IrqArmed != 2) {
+            touch("invalid-drain-context");
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        irq_hw_drains[rx->Role]++;
+        event(rx->Role == 0u ? "IRQ:hw-drain-role0" : "IRQ:hw-drain-role1");
+    }
+    in_sync = 1;
     *ret = cb(ctx);
+    in_sync = 0;
     return STATUS_SUCCESS;
 }
 static void AgxwG17IrqSilence(PAGXW_ADAPTER a)
@@ -897,8 +933,10 @@ static NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER a, DXGKRNL_INTERFACE *d)
         control[r] = 0x30;
         cpu_status[r] = 0x11;
     }
-    if (NT_SUCCESS(s) && a->J813InterruptCount != 0u)
+    if (NT_SUCCESS(s) && a->J813InterruptCount != 0u) {
         a->G17IrqArmed = 1;
+        for (unsigned r = 0; r < 2; ++r) a->G17IrqWindows[r] = (PUCHAR)irq_window[r];
+    }
     return s;
 }
 static void AgxwG17PublishParams(PAGXW_ADAPTER a) { (void)a; event("params"); }
@@ -1182,6 +1220,8 @@ static void reset_world(void)
     stall_us = 0, wake_promote = -1;
     pmgr_gfx_off = pmgr_gpx_off = pmgr_gpx_pinned_on = pmgr_gfx_refuse_off = 0;
     pmgr_gfx_reg = pmgr_gpx_reg = 0;
+    final_rx[0] = final_rx[1] = rx_low[0] = rx_low[1] = 0;
+    sync_busy = sync_closed = sync_attempts = in_sync = 0;
     pmgr_writes = irq_syncs = irq_hw_drains[0] = irq_hw_drains[1] = irq_cold_disarms = 0;
     thermal_stops = display_off_calls = pmc_restores = render_poll_pauses = render_resumes = 0;
     memset(&g17_plat, 0, sizeof(g17_plat));
@@ -1267,11 +1307,11 @@ static void restart_halt_readback(const char *dir)
               "restart keeps the mailbox powered across the second proof");
         if (cases[i].confirmed) {
             check(g17_plat.boot.retained_stop == 2 && a->G17IrqArmed == 2 &&
-                      !irq_hw_drains[0] && !irq_hw_drains[1],
+                      irq_hw_drains[0] == 1 && irq_hw_drains[1] == 1,
                   "only a proven halt moves the powered receiver to discard mode");
             check(elapsed == cases[i].delay_us, "the retry stops waiting at the late idle response");
         } else {
-            check(g17_plat.boot.retained_stop == 1 && a->G17IrqArmed == 1 &&
+            check(g17_plat.boot.retained_stop == 1 && a->G17IrqArmed == 1 && !sync_attempts &&
                       elapsed == 2u * STOP_WAIT_US,
                   "an unconfirmed halt stays armed after two bounded attempts");
         }
@@ -1282,6 +1322,49 @@ static void restart_halt_readback(const char *dir)
         snprintf(detail, sizeof(detail), "\"elapsed_us\":%llu,\"halt\":%u,\"armed\":%d,\"power_writes\":%d",
                  (unsigned long long)elapsed, g17_plat.boot.retained_stop, (int)a->G17IrqArmed, pmgr_writes);
         save(dir, cases[i].name, detail);
+    }
+}
+
+/* A final level can be asserted before Windows disconnects its ISR.
+ * A software consumer alone cannot clear it if no other ISR runs. */
+static void restart_pending_receive(const char *dir)
+{
+    static const char *names[] = {"restart_pending_rx", "restart_busy_rx", "restart_closed_rx"};
+    for (unsigned i = 0; i < 3; ++i) {
+        reset_world();
+        PAGXW_ADAPTER a = started_owner();
+        pmgr_gpx_pinned_on = 1;
+        clear_trace();
+        check(AgxwSetPowerState(a, APPLE_DISPLAY_CHILD_UID, PowerDeviceD3,
+                                PowerActionShutdownReset) == STATUS_SUCCESS, "blank child");
+        a->J813SyncMessageNumber = 1u;
+        final_rx[0] = 3;
+        final_rx[1] = 2;
+        sync_busy = i == 1 ? 2u : 0u;
+        sync_closed = i == 2;
+        check(AgxwSetPowerState(a, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3,
+                                PowerActionShutdownReset) == STATUS_SUCCESS,
+              "terminal restart reaches final DMA quiescence");
+        check(!pmgr_writes && !hw_touches && !bugchecks && !lock_depth &&
+                  g17_plat.boot.retained_stop == 2 && a->G17IrqArmed == 2 &&
+                  a->TdrDmaQuiesced && a->MailboxPoisoned,
+              "keep a powered late receiver without touching unavailable registers");
+        if (sync_closed) {
+            check(!irq_hw_drains[0] && !irq_hw_drains[1] && sync_attempts <= 2 &&
+                      final_rx[0] == 3 && final_rx[1] == 2,
+                  "closed callback boundary never authorizes a direct register read");
+        } else {
+            check(!final_rx[0] && !final_rx[1] && !rx_low[0] && !rx_low[1] &&
+                      ordered("IRQ:silence-2", "IRQ:hw-drain-role0") &&
+                      ordered("IRQ:hw-drain-role1", "mailbox-close"),
+                  "no final receive left to assert either line after the ISR goes away");
+            check(!sync_busy && sync_attempts == (i == 1 ? 4u : 2u),
+                  "a busy callback is retried without repeating a completed drain");
+        }
+        char detail[160];
+        snprintf(detail, sizeof(detail), "\"pending\":[%u,%u],\"attempts\":%u,\"armed\":%d",
+                 final_rx[0], final_rx[1], sync_attempts, (int)a->G17IrqArmed);
+        save(dir, names[i], detail);
     }
 }
 
@@ -1336,7 +1419,7 @@ static void shutdown_d3(const char *dir)
                       !pmgr_writes && !pmgr_gfx_off && !pmgr_gpx_off,
                   "reset leaves mailbox MMIO live until platform reset");
             check(a->G17IrqArmed == 2 && ordered("STOP:g17-asc-write", "IRQ:silence-2") &&
-                      !irq_hw_drains[0] && !irq_hw_drains[1],
+                      irq_hw_drains[0] == 1 && irq_hw_drains[1] == 1,
                   "late receive still has a discard consumer after halt");
         } else {
             check(cpu_writes >= 2 && !g17_plat.boot.running && g17_plat.boot.powered_off &&
@@ -1884,6 +1967,7 @@ int main(int argc, char **argv)
     assert(argc == 2);
     shutdown_d3(argv[1]);
     restart_halt_readback(argv[1]);
+    restart_pending_receive(argv[1]);
     sleep_and_warm_d3(argv[1]);
     shutdown_d3_owner_busy(argv[1]);
     shutdown_d3_render_busy(argv[1]);

@@ -22,6 +22,10 @@ Cases:
   a prior fault that already issued STOP, and hold GFX1 running past both
   deadlines. They verify one STOP sequence per CPU, the bounded readback,
   powered discard only after confirmed halt, and final DMA quiescence.
+- The restart receive cases leave messages in both hardware FIFOs with no
+  further interrupts. They run the driver's synchronized drain against
+  modeled registers, including two busy responses and a closed callback
+  boundary. A closed boundary must never lead to unsynchronized reads.
 - Ordinary shutdown and Fast Startup must halt the ASCs, silence and drain
   both hardware FIFOs, disarm interrupts and then gate GFX. The workflow
   checks that a second power-off notification avoids mailbox MMIO and that

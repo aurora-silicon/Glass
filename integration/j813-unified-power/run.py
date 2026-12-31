@@ -200,6 +200,11 @@ MUTANTS = {
         "        agxw_profile_chip_id(Adapter->HardwareProfile) == 0x8142u)",
         "        FALSE)",
         ["shutdown_d3_shutdown_reset", "shutdown_d3_reset_j704"]),
+    "m2_reset_skips_fifo_drain": (
+        "AppleAgxWddmUnifiedGpu.c",
+        "            AgxwG17DrainHaltedMailboxes(Adapter, 3u);",
+        "            (VOID)0;",
+        ["restart_pending_rx", "restart_busy_rx"]),
     "m2_reset_skips_second_proof": (
         "AppleAgxWddmUnifiedGpu.c",
         "agxw_agx3_boot_stop_for_reset(&p->boot)",
@@ -364,6 +369,10 @@ def extract(src):
               mac(g, "AGXW_G17_STATUS_NOT_ARMED"),
               mac(g, "AGXW_G17_STATUS_ARM_STUCK"),
               mac(g, "AGXW_G17_IRQ_HELD"),
+              mac(g, "AGXW_G17_I2A_CONTROL"), mac(g, "AGXW_G17_I2A_EMPTY"),
+              mac(g, "AGXW_G17_I2A_RECV0"), mac(g, "AGXW_G17_I2A_RECV1"),
+              fn(g, "AgxwG17SynchronizedDrainHwOnly"),
+              fn(g, "AgxwG17DrainHaltedMailboxes"),
               fn(g, "AgxwG17OnPowerState"),
               fn(g, "AgxwG17SessionStopRetained"),
               fn(g, "AgxwG17SessionSuspendLocked")]

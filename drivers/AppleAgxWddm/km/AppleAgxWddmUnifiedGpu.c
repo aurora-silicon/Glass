@@ -1097,6 +1097,41 @@ static BOOLEAN AgxwG17SynchronizedDrainHwOnly(PVOID Context)
     return drained != 0u;
 }
 
+/* The ASCs have halted with GFX still powered. Only the synchronized
+ * callback may consume the receive registers. If dxgkrnl has closed the
+ * boundary, leave the registers alone. */
+static VOID AgxwG17DrainHaltedMailboxes(PAGXW_ADAPTER Adapter, ULONG Attempts)
+{
+    ULONG role;
+    ULONG roleCount = AgxwIsSingleAscUnifiedOwner(Adapter) ? 1u : AGXW_G17_ROLES;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        InterlockedCompareExchange(&Adapter->G17IrqArmed, 0, 0) != 2)
+        return;
+
+    for (role = 0u; role < roleCount; role++)
+    {
+        AGXW_G17_SYNC_RX_CTX ctx;
+        ULONG attempt;
+
+        RtlZeroMemory(&ctx, sizeof(ctx));
+        ctx.Adapter = Adapter;
+        ctx.Role = role;
+        for (attempt = 0u; attempt < Attempts; attempt++)
+        {
+            BOOLEAN got = FALSE;
+            LARGE_INTEGER delay;
+            NTSTATUS status = AgxwSynchronizeDxgkInterrupt(
+                Adapter, AgxwG17SynchronizedDrainHwOnly, &ctx,
+                Adapter->J813SyncMessageNumber, &got);
+            if (status != STATUS_DEVICE_BUSY || attempt + 1u == Attempts)
+                break;
+            delay.QuadPart = -10000ll; /* 1 ms */
+            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        }
+    }
+}
+
 /* No interrupt routine in the mailbox windows, and no word of the session so
  * far left in the rings; the boot core's polls read the mailboxes themselves
  * until the caller clears G17IrqInBoot again. */
@@ -1159,27 +1194,9 @@ static void AgxwG17OnPowerState(void *Context, uint32_t PoweredOn)
         LONG prev = InterlockedExchange(&adapter->G17IrqArmed, 2);
         if (prev != 0)
         {
-            ULONG role;
-            ULONG roleCount = AgxwIsSingleAscUnifiedOwner(adapter) ? 1u : AGXW_G17_ROLES;
-            ULONG syncMsg = adapter->J813SyncMessageNumber;
-
             __dsb(_ARM64_BARRIER_SY);
             AgxwG17SyncAllMessages(adapter);
-            if (KeGetCurrentIrql() == PASSIVE_LEVEL)
-            {
-                for (role = 0u; role < roleCount; role++)
-                {
-                    AGXW_G17_SYNC_RX_CTX syncCtx;
-                    BOOLEAN got = FALSE;
-
-                    RtlZeroMemory(&syncCtx, sizeof(syncCtx));
-                    syncCtx.Adapter = adapter;
-                    syncCtx.Role = role;
-                    (VOID)AgxwSynchronizeDxgkInterrupt(
-                        adapter, AgxwG17SynchronizedDrainHwOnly, &syncCtx,
-                        syncMsg, &got);
-                }
-            }
+            AgxwG17DrainHaltedMailboxes(adapter, 1u);
         }
         /* Disarm before PMGR_GFX power-off and fence all DIRQL ISRs so no
          * CPU can touch GFX/GFX1 MMIO while or after power is cut. */
@@ -3184,6 +3201,11 @@ NTSTATUS AgxwG17SessionSuspendLocked(PAGXW_ADAPTER Adapter, POWER_ACTION ActionT
         if (p->pmc.raised)
             (VOID)agxw_g17_pmc_restore(&p->pmc);
         AgxwG17IrqSilence(Adapter);
+        /* Windows may stop dispatching the level interrupt as soon as D3
+         * returns. Empty both FIFOs now, keeping discard armed for late RX.
+         * Allow two short retries if another caller owns synchronization. */
+        if (Adapter->J813InterruptCount >= 2u)
+            AgxwG17DrainHaltedMailboxes(Adapter, 3u);
         return STATUS_SUCCESS;
     }
     if (agxw_g17_boot_gpu_off(&p->boot, &r) != 0)
