@@ -61,6 +61,7 @@ discovers the audio service and microphone configuration succeeds.
 - `AppleAopCaptureCore.c`: stream and ADMAC planning.
 - `AppleAopSleepCore.c`: the AOP's side of a SoC sleep (endpoint SLEEP, AP
   idle, and the way back), after Linux `aop.rs`.
+- `AppleAopHandoverCore.c`: a new driver version goes on with the running AOP.
 - `AppleAopIoctl.h`: read-only telemetry contract.
 
 Start telemetry is signature-bearing V3 with a sampled bitmap. Unsampled zero
@@ -72,6 +73,19 @@ AOP's endpoints to sleep for the SoC sleep gate. This happens only when the
 display is off, no stream or clock is running, and the amps are idle. The
 value is off by default. State and counters are published as
 `AppleAopSleepV1` on the device key.
+
+### Updating the driver while Windows runs
+
+The AOP starts once per hardware reset. On the T8142 profile the driver pauses
+it when Windows takes the device away and leaves a record of the session in the
+volatile key `Handover` of its service, which only the system can open. The next
+driver reads the record, deletes the key, wakes the AOP and goes on, so an update
+needs no restart. If that is not possible (the running driver is older than this,
+or the AOP does not answer), the device reports that it needs a restart.
+`HandoverPause`, `HandoverResult` and `HandoverWakeFailures` in
+`Parameters\Telemetry` say what happened. On the other profiles the running driver
+refuses to go and the installer asks for a restart. A latched speaker fault goes
+along on every profile.
 
 ## Build and test
 

@@ -20,6 +20,7 @@
 #include "AppleAopAfkCore.h"
 #include "AppleAopIoctl.h"
 #include "AppleAopSleepCore.h"
+#include "AppleAopHandoverCore.h"
 #include "../../include/AppleSocSleepGate.h"
 #include "../../common/i2c/AppleI2cCore.h"
 #include "../AppleMcaAudio/AppleMcaIoctl.h"
@@ -33,6 +34,7 @@ typedef struct _NTASI_AOP_ADAPTER NTASI_AOP_ADAPTER, *PNTASI_AOP_ADAPTER;
 /* Timer cadences */
 #define NTASI_T8152_DMA_TIMER_MS         2u
 #define NTASI_T8152_WATCHDOG_TIMER_MS    50u
+#define NTASI_T8152_BROKER_CLOSE_MS      2000u /* H12: the sensor driver asks every 50 ms */
 #define NTASI_T8152_JACK_POLL_DIVIDER    4u   /* 4 * 50 ms = 200 ms */
 
 /* Default DMA ring period geometries (all 48 kHz, 4 ring slots, 2 in-flight
@@ -404,6 +406,10 @@ BOOLEAN  AppleAopT8152DetectResources(WDFCMRESLIST ResourcesTranslated);
 NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
                                       WDFCMRESLIST ResourcesTranslated);
 VOID     AppleAopT8152ReleaseHardware(PNTASI_AOP_ADAPTER Adapter);
+/* Free the state: with the device object, when no circuit or stream is left. */
+VOID     AppleAopT8152Free(PNTASI_AOP_ADAPTER Adapter);
+/* Whether a new driver could go on after this one (AppleAopHandoverCore.h). */
+BOOLEAN  AppleAopT8152MayGo(PNTASI_AOP_T8152_STATE State);
 VOID     AppleAopT8152D0Entry(PNTASI_AOP_ADAPTER Adapter,
                               WDF_POWER_DEVICE_STATE PreviousState);
 VOID     AppleAopT8152D0Exit(PNTASI_AOP_ADAPTER Adapter, BOOLEAN Hibernating);

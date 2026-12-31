@@ -516,11 +516,14 @@ static VOID BusMark(BUS_CONTEXT *b,ULONG Step,NTSTATUS Status) {
 }
 /* Recovery requested by a radio consumer (RequestRecovery): restart this
  * device, which removes the radios, quiets the whole N1 (clamp/PERST) and
- * reloads the firmware on the next prepare. At most once per start and three
- * times per hour. AppleCentauriBusRecoveryV1 = {CBY1, requests, refused, last
- * function, last reason, last outcome (1 restart requested, 2 refused by the
- * hourly limit, 3 already requested this start), then the last four request
- * times (100 ns, low|high pairs)}. When the consumer allows it, the firmware
+ * reloads the firmware on the next prepare. At most once per start; restarts
+ * after a fault also at most three times per hour. Somebody switching a radio
+ * off and on (REUSE) and a wake-up (RESUME) are no faults and spend nothing of
+ * that (BUS.md B1-B5). AppleCentauriBusRecoveryV1 = {CBY1, requests, refused,
+ * last function, last reason, last outcome (1 restart requested, 2 refused by
+ * the hourly limit, 3 already requested this start), then the times of the last
+ * four restarts after a fault (100 ns, low|high pairs)}. When the consumer
+ * allows it, the firmware
  * crash region is recorded first: AppleCentauriBusCrashV1 = {CBC1, function,
  * reason, region length, captured length, then up to 16 KiB of the region};
  * the region bytes only with the administrator opt-in described below. */
@@ -558,6 +561,7 @@ static VOID BusRecordCrash(BUS_CONTEXT *b,ULONG Function,ULONG Reason) {
 static VOID BusRecover(PVOID Context,ULONG Function,ULONG Reason,BOOLEAN CaptureCrash) {
     DECLARE_CONST_UNICODE_STRING(name,L"AppleCentauriBusRecoveryV1");
     BUS_CONTEXT *b=Context;WDFKEY key=NULL;ULONG rec[14]={0},length=0,type=0,recent=0,outcome,i;LARGE_INTEGER now;
+    BOOLEAN fault=Reason!=CEN_RECOVERY_REUSE && Reason!=CEN_RECOVERY_RESUME;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return;
     KeQuerySystemTimePrecise(&now);
     if(NT_SUCCESS(WdfDeviceOpenRegistryKey(b->Device,PLUGPLAY_REGKEY_DEVICE,KEY_READ|KEY_WRITE,WDF_NO_OBJECT_ATTRIBUTES,&key))) {
@@ -567,13 +571,13 @@ static VOID BusRecover(PVOID Context,ULONG Function,ULONG Reason,BOOLEAN Capture
     rec[0]=0x31594243u;rec[1]++;rec[3]=Function;rec[4]=Reason;
     for(i=0;i<4;i++){LONGLONG t=(LONGLONG)rec[6+2*i]|((LONGLONG)rec[7+2*i]<<32);if(t && now.QuadPart-t<BUS_RECOVERY_WINDOW)recent++;}
     if(InterlockedExchange(&b->RecoveryRequested,1))outcome=3;
-    else if(recent>=BUS_RECOVERY_LIMIT) {
+    else if(fault && recent>=BUS_RECOVERY_LIMIT) {
         outcome=2;
         (void)InterlockedExchange(&b->RecoveryRequested,0);
     }
     else outcome=1;
     if(outcome!=1)rec[2]++;
-    else{for(i=3;i>0;i--){rec[6+2*i]=rec[4+2*i];rec[7+2*i]=rec[5+2*i];}rec[6]=now.LowPart;rec[7]=(ULONG)now.HighPart;}
+    else if(fault){for(i=3;i>0;i--){rec[6+2*i]=rec[4+2*i];rec[7+2*i]=rec[5+2*i];}rec[6]=now.LowPart;rec[7]=(ULONG)now.HighPart;}
     rec[5]=outcome;
     if(key){(void)WdfRegistryAssignValue(key,&name,REG_BINARY,sizeof(rec),rec);(void)ZwFlushKey(WdfRegistryWdmGetHandle(key));WdfRegistryClose(key);}
     if(outcome!=1)return;

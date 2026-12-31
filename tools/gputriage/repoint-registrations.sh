@@ -26,14 +26,46 @@
 # Everything is flushed because these sessions end with an m1n1-level reset and
 # Windows never writes the registry hive on a hard reset.
 #
-# Usage: repoint-registrations.sh          # repoint + report
-#        repoint-registrations.sh --check  # report only, non-zero if stale
+# Usage: [AGX_WDDM_D3D11_BACKEND=native|triton] repoint-registrations.sh          # repoint + report
+#        [AGX_WDDM_D3D11_BACKEND=native|triton] repoint-registrations.sh --check  # report only, non-zero if stale
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODE="${1:-apply}"
+case "$MODE" in
+  apply|--check) ;;
+  *)
+    echo "usage: repoint-registrations.sh [--check]" >&2
+    exit 2 ;;
+esac
+
+backend="${AGX_WDDM_D3D11_BACKEND-native}"
+case "$backend" in
+  native)
+    UMD_DLL="AuroraD3D11.dll"
+    UMD_STEM="AuroraD3D11"
+    OTHER_UMD_DLL="AuroraD3D11Triton.dll"
+    ;;
+  triton)
+    UMD_DLL="AuroraD3D11Triton.dll"
+    UMD_STEM="AuroraD3D11Triton"
+    OTHER_UMD_DLL="AuroraD3D11.dll"
+    ;;
+  *)
+    echo "repoint-registrations: AGX_WDDM_D3D11_BACKEND must be native or triton (got '$backend')" >&2
+    exit 2 ;;
+esac
 
 read -r -d '' PS <<'PSEOF' || true
 $apply = "__APPLY__" -eq "apply"
+# This recovery tool is for the legacy NTAS0024 registry layout only.
+$ErrorActionPreference = "Stop"
+if (Get-PnpDevice -PresentOnly | Where-Object {
+    $_.InstanceId -like "ACPI\AURAAGX0\*" -or
+    ($_.Service -eq "AppleAgxWddm" -and $_.InstanceId -ne "ACPI\NTAS0024\0")
+}) {
+  Write-Output "ERROR: use the signed INF for a unified AGX device"
+  exit 1
+}
 $pkgdir = Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository" -Directory -Filter "appleagxwddm.inf_*" -ErrorAction SilentlyContinue |
            Sort-Object LastWriteTime -Descending |
            Where-Object { Test-Path (Join-Path $_.FullName "AppleAgxWddm.sys") } |
@@ -42,7 +74,30 @@ if (-not $pkgdir) { Write-Output "ERROR: no installed AppleAgxWddm.sys"; exit 1 
 $sys = Get-Item (Join-Path $pkgdir.FullName "AppleAgxWddm.sys")
 $dir = $pkgdir.FullName
 Write-Output ("package dir : " + $dir)
+Write-Output ("d3d11 mode  : __BACKEND__ (__UMD_DLL__)")
 $stale = 0
+
+# Fail closed if the installed package does not match the requested backend.
+$umd = Join-Path $dir "__UMD_DLL__"
+$otherUmd = Join-Path $dir "__OTHER_UMD_DLL__"
+if (-not (Test-Path -LiteralPath $umd -PathType Leaf)) {
+  $hint = if ("__BACKEND__" -eq "native" -and (Test-Path -LiteralPath $otherUmd -PathType Leaf)) {
+    " (found __OTHER_UMD_DLL__; set AGX_WDDM_D3D11_BACKEND=triton for Triton packages)"
+  } else { "" }
+  Write-Output ("ERROR: installed package lacks __UMD_DLL__ for backend __BACKEND__" + $hint)
+  exit 1
+}
+if (Test-Path -LiteralPath $otherUmd -PathType Leaf) {
+  Write-Output "ERROR: installed package mixes __UMD_DLL__ and __OTHER_UMD_DLL__"
+  exit 1
+}
+
+foreach ($name in "dxvk_d3d11.dll","dxvk_dxgi.dll") {
+  if ((Test-Path -LiteralPath (Join-Path $dir $name) -PathType Leaf) -ne ("__BACKEND__" -eq "triton")) {
+    Write-Output "ERROR: $name disagrees with __BACKEND__"
+    exit 1
+  }
+}
 
 # 1. service ImagePath
 $want = "\SystemRoot\System32\DriverStore\FileRepository\" + $pkgdir.Name + "\AppleAgxWddm.sys"
@@ -62,7 +117,9 @@ if (Test-Path $icd) {
   $v = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SOFTWARE\Khronos\Vulkan\Drivers", $true)
   if ($v) {
     $names = @($v.GetValueNames())
-    $bad = @($names | Where-Object { $_ -ne $icd })
+    $bad = @($names | Where-Object {
+      $_ -ne $icd -and [IO.Path]::GetFileName($_) -eq "asahi_d3dkmt_icd.json"
+    })
     if ($bad.Count -gt 0 -or $names -notcontains $icd) {
       $stale++
       Write-Output ("VulkanICD   : STALE (" + $bad.Count + " wrong/dead entries)")
@@ -76,28 +133,58 @@ if (Test-Path $icd) {
   }
 }
 
-# 3. UserModeDriverName on the GPU devnode's class key
-$umd = Join-Path $dir "AuroraD3D11Triton.dll"
+# 3. UserModeDriverName and InstalledDisplayDrivers on the GPU devnode's class key
+$d3d12 = Join-Path $dir "AuroraD3D12.dll"
+$hasD3d12 = Test-Path -LiteralPath $d3d12 -PathType Leaf
 $drv = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\NTAS0024\0" -ErrorAction SilentlyContinue).Driver
-if ($drv -and (Test-Path $umd)) {
+if ($drv) {
   $ck  = "SYSTEM\CurrentControlSet\Control\Class\" + $drv
-  $now = @((Get-ItemProperty -LiteralPath ("HKLM:\" + $ck) -ErrorAction SilentlyContinue).UserModeDriverName)
-  if (($now | Select-Object -First 1) -ne $umd) {
+  $props = Get-ItemProperty -LiteralPath ("HKLM:\" + $ck) -ErrorAction SilentlyContinue
+  $wantUmd = if ($hasD3d12) { [string[]]@($umd,$umd,$umd,$d3d12) } else { [string[]]@($umd,$umd,$umd) }
+  $now = if ($null -ne $props -and $props.PSObject.Properties.Name -contains "UserModeDriverName" -and $null -ne $props.UserModeDriverName) {
+    @($props.UserModeDriverName)
+  } else { @() }
+  $umdOk = ($now.Count -eq $wantUmd.Count)
+  if ($umdOk) {
+    for ($i = 0; $i -lt $wantUmd.Count; $i++) {
+      if ([string]$now[$i] -ine $wantUmd[$i]) { $umdOk = $false; break }
+    }
+  }
+  if (-not $umdOk) {
     $stale++
-    Write-Output ("UMD name    : STALE -> " + ($now | Select-Object -First 1))
+    Write-Output ("UMD name    : STALE -> " + ($now -join ", "))
     if ($apply) {
       $c = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($ck, $true)
-      if ($c) { $c.SetValue("UserModeDriverName", [string[]]@($umd,$umd,$umd), [Microsoft.Win32.RegistryValueKind]::MultiString); $c.Flush(); $c.Close(); Write-Output "UMD name    : repointed" }
+      if ($c) { $c.SetValue("UserModeDriverName", $wantUmd, [Microsoft.Win32.RegistryValueKind]::MultiString); $c.Flush(); $c.Close(); Write-Output "UMD name    : repointed" }
     }
   } else { Write-Output "UMD name    : ok" }
+
+  $wantInst = if ($hasD3d12) { [string[]]@("__UMD_STEM__","__UMD_STEM__","__UMD_STEM__","AuroraD3D12") } else { [string[]]@("__UMD_STEM__","__UMD_STEM__","__UMD_STEM__") }
+  $nowInst = if ($null -ne $props -and $props.PSObject.Properties.Name -contains "InstalledDisplayDrivers" -and $null -ne $props.InstalledDisplayDrivers) {
+    @($props.InstalledDisplayDrivers)
+  } else { @() }
+  $instOk = ($nowInst.Count -eq $wantInst.Count)
+  if ($instOk) {
+    for ($i = 0; $i -lt $wantInst.Count; $i++) {
+      if ([string]$nowInst[$i] -ine $wantInst[$i]) { $instOk = $false; break }
+    }
+  }
+  if (-not $instOk) {
+    $stale++
+    Write-Output ("InstDrivers : STALE -> " + ($nowInst -join ", "))
+    if ($apply) {
+      $cInst = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($ck, $true)
+      if ($cInst) { $cInst.SetValue("InstalledDisplayDrivers", $wantInst, [Microsoft.Win32.RegistryValueKind]::MultiString); $cInst.Flush(); $cInst.Close(); Write-Output "InstDrivers : repointed" }
+    }
+  } else { Write-Output "InstDrivers : ok" }
 }
 
 # 4. VulkanDriverName on the devnode's class key -- the PnP-registry ICD path.
 #    The Vulkan loader reads this SEPARATELY from HKLM\SOFTWARE\Khronos and adds
 #    it FIRST; if it is stale the loader then DISCARDS the correct Khronos entry
 #    as a duplicate, fails to open the dead file, and vkCreateInstance returns
-#    VK_ERROR_INCOMPATIBLE_DRIVER with zero drivers -- so DXVK cannot make a DXGI
-#    factory and D3D11CreateDevice fails, i.e. nothing renders at all.
+#    VK_ERROR_INCOMPATIBLE_DRIVER with zero drivers (breaking Vulkan apps and
+#    the explicit Triton/DXVK path).
 if ($drv -and (Test-Path $icd)) {
   $ck2 = "SYSTEM\CurrentControlSet\Control\Class\" + $drv
   $cur2 = (Get-ItemProperty -LiteralPath ("HKLM:\" + $ck2) -ErrorAction SilentlyContinue).VulkanDriverName
@@ -116,6 +203,10 @@ if (-not $apply -and $stale -gt 0) { exit 1 }
 PSEOF
 
 if [ "$MODE" = "--check" ]; then PS="${PS//__APPLY__/check}"; else PS="${PS//__APPLY__/apply}"; fi
+PS="${PS//__BACKEND__/$backend}"
+PS="${PS//__UMD_DLL__/$UMD_DLL}"
+PS="${PS//__UMD_STEM__/$UMD_STEM}"
+PS="${PS//__OTHER_UMD_DLL__/$OTHER_UMD_DLL}"
 # `set -e` must not abort on a non-zero rc here: --check deliberately exits 1
 # when registrations are stale, and the report we want to show is on stdout.
 rc=0

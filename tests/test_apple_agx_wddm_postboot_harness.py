@@ -29,8 +29,8 @@ STATE_SERVICE_STATUS=Running
 STATE_SYSTEM_DRIVER_STATUS=Running
 STATE_UMD_COUNT=3
 STATE_UMD_UNIQUE_COUNT=1
-STATE_UMD_BASENAME=AuroraD3D11Triton.dll
-STATE_UMD_PATH={DRIVER_STORE}AuroraD3D11Triton.dll
+STATE_UMD_BASENAME=AuroraD3D11.dll
+STATE_UMD_PATH={DRIVER_STORE}AuroraD3D11.dll
 STATE_INSTALLED_DISPLAY_DRIVERS_OK=1
 STATE_UMD_FILES_OK=1
 STATE_VULKAN_PATH={DRIVER_STORE}asahi_d3dkmt_icd.json
@@ -70,10 +70,10 @@ AGXW_POSTBOOT_D3D_SIBLING_RUNTIME=0
   module d3d11.dll            C:\Windows\System32\d3d11.dll
 adapter 0: Apple M2 Pro GPU and Display  vendor=0x10005 device=0x0001 vram=0 MiB flags=0x0
 device created, feature level 11.0
-  module vulkan_asahi.dll     {DRIVER_STORE}vulkan_asahi.dll
-  module AuroraD3D11Triton.dll {DRIVER_STORE}AuroraD3D11Triton.dll
-  module dxvk_d3d11.dll       {DRIVER_STORE}dxvk_d3d11.dll
-  module dxvk_dxgi.dll        {DRIVER_STORE}dxvk_dxgi.dll
+  module vulkan_asahi.dll     NOT LOADED
+  module AuroraD3D11.dll {DRIVER_STORE}AuroraD3D11.dll
+  module dxvk_d3d11.dll       NOT LOADED
+  module dxvk_dxgi.dll        NOT LOADED
   VERIFIED Out[i] == 3i for all 64 elements
   VERIFIED all 8 sampled texels exact
 J414S_D3D11_SYSTEM_UMD_PASS
@@ -150,7 +150,7 @@ class PostbootHarnessTests(unittest.TestCase):
                 "CREATE_ALLOCATION_FAILURE count=0 stage=0 status=0x00000000",
                 "CREATE_ALLOCATION_FAILURE count=1 stage=6 status=0xc000009a")},
             "umd_not_loaded": {"d3d11.txt": D3D11.replace(
-                f"{DRIVER_STORE}dxvk_d3d11.dll", "NOT LOADED")},
+                f"{DRIVER_STORE}AuroraD3D11.dll", "NOT LOADED")},
             "software_vulkan": {"vulkan.txt": VULKAN.replace(
                 "Apple M2 Pro (G14S B1)", "llvmpipe")},
         }
