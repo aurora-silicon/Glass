@@ -1711,7 +1711,6 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
                     RowCount = MaxY - MinY;
                 }
                 ConsecMapFail = 0u;
-                IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
                 PresentCpuFrame(
                     MCtx,
                     (const UINT8 *)SysBuf.pBuffer,
@@ -1721,6 +1720,7 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
                     SysBuf.Format,
                     StartY,
                     RowCount);
+                IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
                 PresentedFirstFrame = TRUE;
                 PrevOutMode = CurOutMode;
                 PrevSrcW = SysBuf.Width;

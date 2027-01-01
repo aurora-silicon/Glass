@@ -331,7 +331,7 @@ AppleIspAdtQueryMmio(const uint8_t *buf, uint32_t size, APPLE_ISP_ADT_MMIO *out)
                                            pmgrPas, pmgrSizes, 4u);
     for (uint32_t i = 0u; i < w.IspRegCount && out->PmgrPa == 0ULL; ++i) {
         uint64_t sz = w.IspRegSize[i];
-        if (sz < 0x1000ULL || sz > 0x100000ULL)
+        if (sz < 0x100ULL || sz > 0x100000ULL)
             continue;
         uint64_t pa = AppleAdtTranslateArmIoAddr(w.Root.Ranges, w.Root.RangeCount, w.IspRegBus[i], sz);
         if (pa == 0ULL || (pa & 0x3FFFULL) != 0ULL)
@@ -339,7 +339,7 @@ AppleIspAdtQueryMmio(const uint8_t *buf, uint32_t size, APPLE_ISP_ADT_MMIO *out)
         for (uint32_t k = 0u; k < pmgrCount; ++k) {
             if (pmgrPas[k] == pa) {
                 out->PmgrPa = pa;
-                out->PmgrSize = sz;
+                out->PmgrSize = pmgrSizes[k];
                 out->ValidMask |= APPLE_ISP_ADT_RES_PMGR;
                 break;
             }

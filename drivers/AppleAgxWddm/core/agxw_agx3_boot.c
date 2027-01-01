@@ -2622,8 +2622,8 @@ static int agx3_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_re
         out->domain = PMGR_GFX;
         return AGXW_G17_BOOT_ERR_STATE;
     }
-    /* Disarm DIRQL mailbox ISR before cutting PMGR_GFX power (SError safety). */
     agxw_g17_boot_m5_gating_release(b);
+    /* Disarm DIRQL mailbox ISR before cutting PMGR_GFX power (SError safety). */
     if (b->ops.on_power_state != NULL)
         b->ops.on_power_state(b->ops.context, 0u);
     /* 3. GFX, then GPX, each confirmed OFF; GPX untouched if GFX is not. */

@@ -1097,6 +1097,30 @@ static void test_thermal_cadence(void)
     }
 }
 
+static void test_cooldown_hold(void)
+{
+    struct ntasi_smc_cooldown c = {0u, 0u};
+
+    check(ntasi_smc_cooldown_ms_left(&c, 0u) == 0u, "cool-down: none at the start");
+    check(ntasi_smc_cooldown_request(&c, 1000u) && c.requests == 1u, "cool-down: a new request");
+    check(ntasi_smc_cooldown_ms_left(&c, 1000u) == NTASI_SMC_COOLDOWN_HOLD_MS,
+          "cool-down: holds from its time");
+    check(ntasi_smc_cooldown_ms_left(&c, 1000u + NTASI_SMC_COOLDOWN_HOLD_MS - 1u) == 1u,
+          "cool-down: the last millisecond");
+    check(ntasi_smc_cooldown_ms_left(&c, 1000u + NTASI_SMC_COOLDOWN_HOLD_MS) == 0u,
+          "cool-down: over");
+    /* asked again while it holds: from the last one, not a new one */
+    check(!ntasi_smc_cooldown_request(&c, 21000u) && c.requests == 2u, "cool-down: asked again");
+    check(ntasi_smc_cooldown_ms_left(&c, 31000u) == NTASI_SMC_COOLDOWN_HOLD_MS - 10000u,
+          "cool-down: counts from the last request");
+    /* after it ended, or after a long sleep, the next is a new one */
+    check(ntasi_smc_cooldown_ms_left(&c, UINT64_C(86400000)) == 0u, "cool-down: a day later");
+    check(ntasi_smc_cooldown_request(&c, UINT64_C(86400000)), "cool-down: new after the end");
+    c.requests = UINT32_MAX;
+    (void)ntasi_smc_cooldown_request(&c, UINT64_C(86400000));
+    check(c.requests == UINT32_MAX, "cool-down: the count stops at its end");
+}
+
 /*
  * Portable _CRS MMIO window classification (ASCWrap-v4 2-window vs ASCWrap-v8
  * 3-window).
@@ -1363,6 +1387,7 @@ int main(void)
     test_sync_failures();
     test_sync_release();
     test_thermal_cadence();
+    test_cooldown_hold();
     test_mmio_window_classification();
     test_thermal_pressure_decode();
     printf("AppleSmcGpioCore: pin/key policy contract passed\n");

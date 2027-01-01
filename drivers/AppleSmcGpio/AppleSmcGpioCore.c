@@ -709,6 +709,21 @@ struct ntasi_smc_thermal_cadence ntasi_smc_thermal_cadence(const struct ntasi_sm
     return c;
 }
 
+bool ntasi_smc_cooldown_request(struct ntasi_smc_cooldown *c, uint64_t now_ms)
+{
+    bool fresh = ntasi_smc_cooldown_ms_left(c, now_ms) == 0u;
+
+    c->until_ms = now_ms + NTASI_SMC_COOLDOWN_HOLD_MS;
+    if (c->requests != UINT32_MAX)
+        c->requests++;
+    return fresh;
+}
+
+uint32_t ntasi_smc_cooldown_ms_left(const struct ntasi_smc_cooldown *c, uint64_t now_ms)
+{
+    return now_ms < c->until_ms ? (uint32_t)(c->until_ms - now_ms) : 0u;
+}
+
 int ntasi_smc_classify_mmio_windows(
     const struct ntasi_smc_mmio_window *windows,
     size_t window_count,

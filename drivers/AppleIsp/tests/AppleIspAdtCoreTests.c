@@ -142,12 +142,16 @@ typedef struct {
     uint64_t range_size;
     const char *pmgr_compat;
     uint64_t pmgr_bus;
+    uint64_t pmgr_bus1;
+    uint64_t pmgr_size1;
+    int has_pmgr_bank1;
     int omit_isp;
     const char *isp_node;
     const char *isp_compat;
     uint64_t isp_coproc_bus;
     uint64_t isp_coproc_size;
     uint64_t isp_pmgr_bus;
+    uint64_t isp_pmgr_size;
     int has_isp_pmgr;
     const char *dart_node;
     const char *dart_compat;
@@ -174,17 +178,22 @@ static void build_isp_adt(AdtBuf *b, const IspSynthSpec *s)
 
     /* pmgr */
     {
-        uint8_t reg[16];
-        pack_reg_pair(reg, s->pmgr_bus, 0x18000ULL);
+        uint8_t reg[32];
+        pack_reg_pair(reg + 0u, s->pmgr_bus, 0x18000ULL);
+        if (s->has_pmgr_bank1) {
+            pack_reg_pair(reg + 16u, s->pmgr_bus1,
+                          s->pmgr_size1 ? s->pmgr_size1 : 0x18000ULL);
+        }
         adt_begin_node(b, "pmgr", 2u, 0u);
         adt_put_str_prop(b, "compatible", s->pmgr_compat);
-        adt_put_prop(b, "reg", reg, sizeof(reg));
+        adt_put_prop(b, "reg", reg, s->has_pmgr_bank1 ? 32u : 16u);
     }
 
     if (!s->omit_isp) {
         uint8_t reg[32];
         pack_reg_pair(reg + 0u, s->isp_coproc_bus, s->isp_coproc_size);
-        pack_reg_pair(reg + 16u, s->isp_pmgr_bus, 0x18000ULL);
+        pack_reg_pair(reg + 16u, s->isp_pmgr_bus,
+                      s->isp_pmgr_size ? s->isp_pmgr_size : 0x18000ULL);
         adt_begin_node(b, s->isp_node, 2u, 0u);
         adt_put_str_prop(b, "compatible", s->isp_compat);
         adt_put_prop(b, "reg", reg, s->has_isp_pmgr ? 32u : 16u);
@@ -415,6 +424,63 @@ static void test_isp_f6_f8_f9_verified_backends_and_j813_parity(void)
               mmio.DartPa[0] == 0x4b28c0000ULL &&
               mmio.DapfPa == 0x4b28d0000ULL,
               "ISP-F8: shifted /arm-io/ranges translates all ISP MMIOs");
+        adt_free(&adt);
+    }
+
+    /* T6050 (M5 Pro / J714s): multi-bank PMGR (decoy pmgr[0]=0x280600000,
+     * ISP pmgr[1]=0x280900000 matched via sub-page isp0 reg[1] size 0x3f4)
+     * plus dart-isp0 reg[0..2] + reg[5] DAPF. */
+    {
+        AdtBuf adt;
+        IspSynthSpec spec = {
+            .chip_id = 0x6050u,
+            .arm_io_compat = "arm-io,t6050",
+            .range_bus = 0ULL, .range_parent = 0x200000000ULL, .range_size = 0x400000000ULL,
+            .pmgr_compat = "pmgr1,t6050",
+            .pmgr_bus = 0x080600000ULL,
+            .pmgr_bus1 = 0x080900000ULL,
+            .pmgr_size1 = 0x18000ULL,
+            .has_pmgr_bank1 = 1,
+            .isp_node = "isp0", .isp_compat = "isp,isp-generic-ex",
+            .isp_coproc_bus = 0x380000000ULL, .isp_coproc_size = 0x4000000ULL,
+            .isp_pmgr_bus = 0x080900000ULL, .isp_pmgr_size = 0x3f4ULL,
+            .has_isp_pmgr = 1,
+            .dart_node = "dart-isp0", .dart_compat = "dart,t8110",
+            .dart_bus = { 0x3828c0000ULL, 0x3828e0000ULL, 0x382900000ULL,
+                          0x3828f4000ULL, 0x382914000ULL, 0x3828d0000ULL },
+            .dart_size = { 0xc000ULL, 0xc000ULL, 0xc000ULL,
+                           0x4000ULL, 0x4000ULL, 0x4000ULL },
+            .dart_reg_count = 6u,
+        };
+        build_isp_adt(&adt, &spec);
+        APPLE_ISP_ADT_MMIO mmio;
+        CHECK(AppleIspAdtQueryMmio(adt.buf, adt.len, &mmio) == 1, "T6050 ADT query ok");
+        CHECK(mmio.IspCoprocPa == 0x580000000ULL, "T6050 CoprocPa");
+        CHECK(mmio.PmgrPa == 0x280900000ULL && mmio.PmgrSize == 0x18000ULL,
+              "T6050 sub-page isp0 reg[1] (0x3f4) selects pmgr[1] instead of decoy pmgr[0]");
+        CHECK(mmio.DartPa[0] == 0x5828c0000ULL &&
+              mmio.DartPa[1] == 0x5828e0000ULL &&
+              mmio.DartPa[2] == 0x582900000ULL, "T6050 Dart[0..2]");
+        CHECK(mmio.DapfPa == 0x5828d0000ULL &&
+              (mmio.ValidMask & APPLE_ISP_ADT_RES_DAPF) != 0u, "T6050 DapfPa");
+
+        APPLE_ISP_ADT_DECISION dec;
+        AppleIspAdtResolveBackend(1, &mmio, NULL, NULL, 0u, &dec);
+        CHECK(dec.Backend == APPLE_ISP_BACKEND_DIRECT_T6050 &&
+              dec.FailReason == APPLE_ISP_ADT_FAIL_NONE,
+              "T6050 resource-less routes to DIRECT_T6050");
+
+        uint64_t b0[1] = { 0x580000000ULL }, l0[1] = { 0x4000000ULL };
+        AppleIspAdtResolveBackend(1, &mmio, b0, l0, 1u, &dec);
+        CHECK(dec.Backend == APPLE_ISP_BACKEND_DIRECT_T6050 &&
+              dec.FailReason == APPLE_ISP_ADT_FAIL_NONE,
+              "T6050 matching _CRS[0] routes to DIRECT_T6050");
+
+        uint64_t bad_b[1] = { 0x4a0000000ULL };
+        AppleIspAdtResolveBackend(1, &mmio, bad_b, l0, 1u, &dec);
+        CHECK(dec.Backend == APPLE_ISP_BACKEND_NONE &&
+              dec.FailReason == APPLE_ISP_ADT_FAIL_CRS_MISMATCH,
+              "T6050 conflicting _CRS[0] fails closed");
         adt_free(&adt);
     }
 

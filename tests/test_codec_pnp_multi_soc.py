@@ -424,8 +424,9 @@ int main(void) {
         ioctl_h = (REPO / "drivers" / "AppleJpeg" / "AppleJpegIoctl.h").read_text(encoding="utf-8")
         for sym in ("APPLE_JPEG_ABI", "IOCTL_JPEG_INFO", "IOCTL_JPEG_DECODE", "IOCTL_JPEG_ENCODE"):
             self.assertIn(sym, ioctl_h)
-        # Ensure we did not collide with PR #397's drivers/AppleJpeg/tests/ or wic/ paths.
-        self.assertFalse((REPO / "drivers" / "AppleJpeg" / "tests" / "run-host-tests.sh").exists())
+        # PR #397 WIC plug-in & host test paths are present alongside AppleJpeg KMDF driver.
+        self.assertTrue((REPO / "drivers" / "AppleJpeg" / "tests" / "run-host-tests.sh").exists())
+        self.assertTrue((REPO / "drivers" / "AppleJpeg" / "wic" / "AuroraJpegWic.cpp").exists())
 
 
 if __name__ == "__main__":

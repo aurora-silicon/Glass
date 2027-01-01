@@ -3563,7 +3563,8 @@ AneLookupProfileBySoc(_In_ uint32_t SocId)
     case 0x6030u: return &g_ProfileT6030;
     case 0x6031u: return &g_ProfileT6031;
     case 0x6034u: return &g_ProfileT6034;
-    case 0x6050u: return &g_ProfileT6050;
+    case 0x6050u:
+    case 0x6051u: return &g_ProfileT6050;
     case 0x8142u: return &g_ProfileT8142;
     case 0x8152u: return &g_ProfileT8152;
     default:      return NULL;

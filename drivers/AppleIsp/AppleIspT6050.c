@@ -165,7 +165,7 @@ static const ULONG g_T6050RemapSids[] = { 1u, 6u, 7u, 10u, 11u };
 #define T6050_DAPF_CTRL0_ISP       0x31u
 #define T6050_DAPF_CTRL2_DEFAULT   0x0cc3u
 
-/* All 11 J714s fw_mmio windows (16 KiB aligned, cacheable 1:1, matching ADT dapf-instance-0) */
+/* All 15 J714s fw_mmio windows (16 KiB aligned, cacheable 1:1, matching ADT dapf-instance-0) */
 typedef struct _T6050_MMIO_WIN {
     ULONGLONG Base;
     ULONGLONG Size;

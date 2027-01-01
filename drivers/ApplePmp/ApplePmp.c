@@ -2100,6 +2100,10 @@ ApplePmpEvtIoDeviceControl(
 
         /* Copy input before zeroing METHOD_BUFFERED shared system buffer! */
         req = *in;
+        if (req.Op > APPLE_PMP_PMC_OP_RESTORE) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
 
         WdfWaitLockAcquire(ctx->Lock, NULL);
         if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) != 0) {

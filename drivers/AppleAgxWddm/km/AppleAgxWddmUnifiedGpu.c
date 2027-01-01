@@ -290,6 +290,7 @@ static PUCHAR AgxwG17Reg(struct agxw_g17_platform *P, uint32_t Window, uint32_t 
 }
 
 static struct agxw_g17_platform *volatile g_AgxwG17Live;
+static volatile LONG g_AgxwG17LiveMmioTrace = 0;
 static ULONG g_AgxwG17LiveStage = 0xffffffffu;
 static ULONG g_AgxwG17LiveMmioCount = 0u;
 static ULONG g_AgxwG17LiveLastMmio = 0xffffffffu;
@@ -303,7 +304,8 @@ static VOID AgxwG17LiveTraceMmio(struct agxw_g17_platform *P, uint32_t Window,
     HANDLE key = NULL;
     UNICODE_STRING name;
 
-    if (P == NULL || P != g_AgxwG17Live || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    if (!g_AgxwG17LiveMmioTrace || P == NULL || P != g_AgxwG17Live ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
     tag = ((Window & 0xfu) << 28) | ((IsWrite ? 1u : 0u) << 27) | (Offset & 0x07ffffffu);
     st = P->boot.trace.stage;
@@ -3165,6 +3167,12 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
      * so releasing the global override avoids pinning Windows to 2000 Hz ticks. */
     (VOID)ExSetTimerResolution(5000u, TRUE);
     AgxwG17PersistLive(p, 3u);
+    {
+        ULONG mmioTrace = 0u;
+        (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                                     L"AgxwBootLiveMmioTrace", &mmioTrace);
+        g_AgxwG17LiveMmioTrace = mmioTrace != 0u ? 1 : 0;
+    }
     g_AgxwG17LiveStage = 0xffffffffu;
     g_AgxwG17LiveMmioCount = 0u;
     g_AgxwG17LiveLastMmio = 0xffffffffu;
@@ -3172,6 +3180,7 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     g_AgxwG17Live = p;
     result = agxw_g17_boot_run(&p->boot, &bound, &p->config);
     g_AgxwG17Live = NULL;
+    g_AgxwG17LiveMmioTrace = 0;
     /* No more synchronous boot replies. Apply the existing runtime telemetry
      * policy before registry flushes, pool setup and display takeover, but
      * keep DPC delivery gated until AgxwG17BackendStart has a consumer. */

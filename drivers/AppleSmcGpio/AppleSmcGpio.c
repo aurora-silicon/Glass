@@ -1010,13 +1010,13 @@ AppleSmcGpioWritePinLevel(
          * SMC pKW8('pcIO', 0x10000, hi) encodes bit 0 = 1 as asserted and
          * bit 0 = 0 as released. */
         uint64_t val = ((uint64_t)Context->MtpAfeResetHi << 32) |
-                       (uint64_t)(Context->MtpAfeResetLo | (Level ? 0u : 1u));
+                       (uint64_t)((Context->MtpAfeResetLo & ~1u) | (Level ? 0u : 1u));
         return AppleSmcHwWriteU64(&Context->Hw, Context->MtpAfeResetKey, val);
     }
     if (Context->MtpStmPinValid && Pin == Context->MtpStmPin &&
         Context->MtpStmResetValid && Context->MtpStmResetIs64) {
         uint64_t val = ((uint64_t)Context->MtpStmResetHi << 32) |
-                       (uint64_t)(Context->MtpStmResetLo | (Level ? 0u : 1u));
+                       (uint64_t)((Context->MtpStmResetLo & ~1u) | (Level ? 0u : 1u));
         return AppleSmcHwWriteU64(&Context->Hw, Context->MtpStmResetKey, val);
     }
     if (ntasi_smcgpio_key_for_pin_format((uint32_t)Pin, Context->KeyFormat,
@@ -2208,6 +2208,26 @@ AppleSmcGpioFansReleaseAllLocked(
     AppleSmcGpioMaybeRelockFtstLocked(Context);
 }
 
+/*
+ * Take a request to cool down the SMC wrote in its log since the last look, and say how long the
+ * last one still holds.  The log is read with the answers to our own commands, so the request is
+ * seen at the next key read: at most a second away while the CPU driver polls.
+ */
+static UINT32
+AppleSmcGpioCooldownMsLeftLocked(
+    PAPPLE_SMCGPIO_CONTEXT Context
+    )
+{
+    ULONGLONG nowMs = KeQueryInterruptTime() / 10000ULL;
+
+    if (ntasi_smc_session_take_cooldown_request(&Context->Hw.Session) &&
+        ntasi_smc_cooldown_request(&Context->Cooldown, nowMs))
+        SMCGPIO_LOG(DPFLTR_WARNING_LEVEL,
+                    "the SMC asks for a cool-down (request %u): CPU and GPU slow down\n",
+                    Context->Cooldown.requests);
+    return ntasi_smc_cooldown_ms_left(&Context->Cooldown, nowMs);
+}
+
 static VOID
 AppleSmcGpioPublishThermalRegistryLocked(
     PAPPLE_SMCGPIO_CONTEXT Context,
@@ -2256,6 +2276,7 @@ AppleSmcGpioPublishThermalRegistryLocked(
     WRITE_REG_DWORD(L"FanFtstUnlocked", Context->FtstUnlocked ? 1u : 0u);
     WRITE_REG_DWORD(L"OverheatThresholdDeciC", NTASI_SMC_FAN_SHUTDOWN_DECIC);
     WRITE_REG_DWORD(L"OverheatTrips", Context->ThermalOverheatTrips);
+    WRITE_REG_DWORD(L"CooldownRequests", Context->Cooldown.requests);
 #undef WRITE_REG_DWORD
     WdfRegistryClose(key);
 }
@@ -2307,6 +2328,7 @@ AppleSmcGpioThermalPollOnce(
     LONG peakDeciC = 0;
     BOOLEAN gotTemp = FALSE;
     BOOLEAN stateChanged = FALSE;
+    UINT32 coolRequests;
     UCHAR fanCount = 0;
     UCHAR pressureBytes[4];
     ULONGLONG now;
@@ -2490,6 +2512,12 @@ AppleSmcGpioThermalPollOnce(
             (AppleSmcGpioGateSeen != NULL && AppleSmcGpioGateSeen->EpochActive != 0u);
         BOOLEAN displayOff =
             (InterlockedCompareExchange(&Context->DisplayOff, 0, 0) != 0);
+
+        coolRequests = Context->Cooldown.requests;
+        if (AppleSmcGpioCooldownMsLeftLocked(Context) != 0u)
+            *HotOut = TRUE; /* whatever our own sensors say */
+        if (Context->Cooldown.requests != coolRequests)
+            stateChanged = TRUE;
 
         /*
          * Avoid dirtying the registry hive (and waking NVMe/ANS via lazy flush)
@@ -3072,6 +3100,17 @@ AppleSmcGpioDiagIo(
                     (ULONG)status);
         if (!NT_SUCCESS(status))
             return AppleSmcGpioDiagResult(Context, status, FALSE);
+        break;
+    }
+
+    case APPLE_SMCGPIO_DIAG_GET_COOLDOWN: {
+        /* Says what is known; never starts a session or sends a command. */
+        uint32_t msLeft = AppleSmcGpioCooldownMsLeftLocked(Context);
+
+        out.Size = APPLE_SMC_COOLDOWN_REPLY_SIZE;
+        RtlCopyMemory(out.Data + 0u, &msLeft, sizeof(uint32_t));
+        RtlCopyMemory(out.Data + 4u, &Context->Cooldown.requests, sizeof(uint32_t));
+        status = STATUS_SUCCESS;
         break;
     }
 

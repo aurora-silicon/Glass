@@ -338,7 +338,8 @@ def extract_boot_ops(bt):
     assert "return stop_confirm(b, 0);" in stop
     gpu_off = j813_boot_replay.check_dispatch(bt, fn, "gpu_off")
     macros = [
-        "BACKSTOP", "STOP_WAIT_US", "STOP_STEP_US", "hw_read32", "hw_write32",
+        "BACKSTOP", "STOP_WAIT_US", "STOP_STEP_US", "hw_off", "hw_read32", "hw_write32",
+        "M5_GRAPH", "GATING_CONTROL", "GATING_HOLD",
         "CPU_CONTROL", "CPU_RUN", "CPU_STOP_SECOND_CLEAR",
         "PMGR_GPX", "PMGR_GFX", "PS_TARGET", "PS_ACTUAL", "PS_ACTIVE", "PS_PWRGATE",
         "PS_WAS_PWRGATED", "PS_WAS_CLKGATED", "PS_AUTO_ENABLE", "PS_WAIT_US", "PS_STEP_US",
@@ -347,6 +348,7 @@ def extract_boot_ops(bt):
     parts.extend(mac(bt, key) for key in macros)
     parts.extend(fn(bt, name) for name in (
         "sgx_read", "sgx_write",
+        "m5_gating_release", "agxw_g17_boot_m5_gating_release",
         "ticks", "wait_elapsed_us", "wait_expired", "wait_record", "wait_done",
         "wait_timeout", "cpu_stop_all", "stop_confirm", "power_off_domain",
     ))
