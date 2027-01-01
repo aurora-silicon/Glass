@@ -522,9 +522,15 @@ static NTSTATUS AppleDisplayMapFrameBuffer(PAPPLE_DISPLAY_DEVICE Device)
               asi_disp_fb_is_j313_native(Info->Width, Info->Height,
                                          Info->Pitch) ||
               (AppleDisplayDirectOwnerBoard() != NULL &&
-               Info->Width == AppleDisplayDirectOwnerBoard()->panel_width &&
-               Info->Height == AppleDisplayDirectOwnerBoard()->panel_height &&
-               Info->Pitch == AppleDisplayDirectOwnerBoard()->panel_stride)))
+               ((AppleDisplayDirectOwnerBoard()->panel_width != 0u &&
+                 Info->Width == AppleDisplayDirectOwnerBoard()->panel_width &&
+                 Info->Height == AppleDisplayDirectOwnerBoard()->panel_height &&
+                 Info->Pitch == AppleDisplayDirectOwnerBoard()->panel_stride) ||
+                (AppleDisplayDirectOwnerBoard()->board_id ==
+                     ASI_DCP_BOARD_DYNAMIC &&
+                 AppleDisplayDirectOwnerBoard()->panel_width == 0u &&
+                 Info->Width <= UINT32_MAX / 4u &&
+                 Info->Pitch == Info->Width * 4u)))))
 #endif
     ) {
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
@@ -2492,7 +2498,8 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         const struct asi_dcp_board_config *OwnerBoardPre =
             AppleDisplayDirectOwnerBoard();
         if (OwnerBoardPre != NULL &&
-            OwnerBoardPre->preferred_refresh_hz >= 120u) {
+            (OwnerBoardPre->preferred_refresh_hz >= 120u ||
+             AppleDisplayDirectOwnerRefreshHz() >= 120u)) {
             DirectProMotionOwner = TRUE;
         }
 #endif
@@ -2597,64 +2604,16 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
             int TimingRc;
 #if APPLE_DISPLAY_DIRECT_SESSION
             /* Select native raster timing from the active board's geometry
-             * (or framebuffer geometry if no OwnerBoard is registered), so all
-             * 13"/14"/15"/16" siblings receive their exact native timing. */
-            if (OwnerBoard != NULL) {
-                if (OwnerBoard->panel_width == 3456u &&
-                    OwnerBoard->panel_height == 2234u) {
-                    TimingRc = asi_disp_timing_j516c_fixed(
-                        RefreshHz, &Device->NativeTiming);
-                } else if (OwnerBoard->panel_width == 3024u &&
-                           OwnerBoard->panel_height == 1964u) {
-                    TimingRc = asi_disp_timing_j414s_fixed(
-                        RefreshHz, &Device->NativeTiming);
-                } else if (OwnerBoard->panel_width == 2880u &&
-                           OwnerBoard->panel_height == 1864u) {
-                    TimingRc = asi_disp_timing_j815_fixed(
-                        RefreshHz, &Device->NativeTiming);
-                } else if (OwnerBoard->panel_width == 2560u &&
-                           OwnerBoard->panel_height == 1600u) {
-                    TimingRc = asi_disp_timing_j313_fixed(
-                        RefreshHz, &Device->NativeTiming);
-                } else if (OwnerBoard->panel_width == 2560u &&
-                           OwnerBoard->panel_height == 1664u) {
-                    TimingRc = asi_disp_timing_j813_fixed(
-                        RefreshHz, &Device->NativeTiming);
-                } else {
-                    TimingRc = asi_disp_timing_mu_rb(
-                        OwnerBoard->panel_width, OwnerBoard->panel_height,
-                        RefreshHz, &Device->NativeTiming);
-                }
-            } else if (AppleDisplayDirectOwnerActive() &&
-                       asi_disp_fb_is_j516c_native(
-                           Device->PostDisplayInfo.Width,
-                           Device->PostDisplayInfo.Height,
-                           Device->PostDisplayInfo.Pitch)) {
-                TimingRc = asi_disp_timing_j516c_fixed(
-                    RefreshHz, &Device->NativeTiming);
-            } else if (AppleDisplayDirectOwnerActive() &&
-                       asi_disp_fb_is_j414s_native(
-                           Device->PostDisplayInfo.Width,
-                           Device->PostDisplayInfo.Height,
-                           Device->PostDisplayInfo.Pitch)) {
-                TimingRc = asi_disp_timing_j414s_fixed(
-                    RefreshHz, &Device->NativeTiming);
-            } else if (AppleDisplayDirectOwnerActive() &&
-                       asi_disp_fb_is_j313_native(
-                           Device->PostDisplayInfo.Width,
-                           Device->PostDisplayInfo.Height,
-                           Device->PostDisplayInfo.Pitch)) {
-                TimingRc = asi_disp_timing_j313_fixed(
-                    RefreshHz, &Device->NativeTiming);
-            } else if (AppleDisplayDirectOwnerActive() &&
-                       asi_disp_fb_is_j815_native(
-                           Device->PostDisplayInfo.Width,
-                           Device->PostDisplayInfo.Height,
-                           Device->PostDisplayInfo.Pitch)) {
-                TimingRc = asi_disp_timing_j815_fixed(
-                    RefreshHz, &Device->NativeTiming);
-            } else if (AppleDisplayDirectOwnerActive()) {
-                TimingRc = asi_disp_timing_j813_fixed(
+             * (or active framebuffer geometry when OwnerBoard is NULL or
+             * dynamically synthesized without hardcoded panel dimensions),
+             * falling back to asi_disp_timing_mu_rb() rather than J813. */
+            if (OwnerBoard != NULL || AppleDisplayDirectOwnerActive()) {
+                TimingRc = asi_disp_select_direct_timing(
+                    OwnerBoard != NULL ? OwnerBoard->panel_width : 0u,
+                    OwnerBoard != NULL ? OwnerBoard->panel_height : 0u,
+                    Device->PostDisplayInfo.Width,
+                    Device->PostDisplayInfo.Height,
+                    Device->PostDisplayInfo.Pitch,
                     RefreshHz, &Device->NativeTiming);
             } else {
                 TimingRc = Panel16
@@ -6315,7 +6274,7 @@ NTSTATUS AppleDisplayLibrarySetDirectResourceInventory(
     if (Device == NULL || Device->Started || Device->EmbeddedResourceInventoryReady ||
         KeGetCurrentIrql() != PASSIVE_LEVEL || AppleDisplayDirectEmbeddedDevice != NULL ||
         AppleDisplayDirectOwnerActive()) return STATUS_INVALID_DEVICE_STATE;
-    Board = asi_dcp_board_detect_from_windows(Memory, Count);
+    Board = AppleDisplayDirectPlatformResolveBoard(Memory, Count);
     if (Board == NULL ||
         asi_direct_resources_validate_ex(Board, Memory, Count, 0, Normalized) !=
             ASI_DIRECT_OK)

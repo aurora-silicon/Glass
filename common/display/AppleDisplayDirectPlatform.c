@@ -262,7 +262,64 @@ static NTSTATUS J813WriteRecord(_In_ PDEVICE_OBJECT PhysicalDeviceObject,
     return Status;
 }
 
-/* Collect a known board's DCP inventory; NULL if it is anything else. */
+/* Module-owned synthesized board descriptor for dynamic multi-SoC Macs whose
+ * _CRS windows are not in the 7 verified static board entries. */
+static struct asi_dcp_board_config J813DynamicBoard;
+static BOOLEAN J813DynamicBoardValid;
+
+const struct asi_dcp_board_config *AppleDisplayDirectPlatformResolveBoard(
+    _In_reads_(Count) const struct asi_direct_range *Memory,
+    _In_ SIZE_T Count)
+{
+    const struct asi_dcp_board_config *Board;
+
+    if (Memory == NULL || Count != ASI_DIRECT_RESOURCE_COUNT) {
+        return NULL;
+    }
+
+    /* 1. Verified static boards return exact byte-for-byte identical configs. */
+    Board = asi_dcp_board_detect_from_windows(Memory, Count);
+    if (Board != NULL) {
+        return Board;
+    }
+
+    /* 2. Reuse already-synthesized dynamic board when the same validated _CRS
+     * windows are queried again (Preflight -> StartDevice). */
+    if (J813DynamicBoardValid &&
+        RtlCompareMemory(J813DynamicBoard.windows, Memory,
+                         sizeof(J813DynamicBoard.windows)) ==
+            sizeof(J813DynamicBoard.windows)) {
+        return &J813DynamicBoard;
+    }
+
+    /* 3. Dynamic multi-SoC synthesis from _CRS windows + live Aura EL2 ADT. */
+#if defined(_M_ARM64) || defined(__aarch64__)
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        APPLE_ADT_WIN_MAP Map;
+        struct asi_dcp_dynamic_hints Hints;
+        struct asi_dcp_board_config Synthesized;
+
+        if (AppleAdtWinMapLive(&Map)) {
+            BOOLEAN Parsed = asi_dcp_dynamic_hints_from_adt(
+                                 Map.Bytes, Map.Size, &Hints)
+                                 ? TRUE
+                                 : FALSE;
+            AppleAdtWinUnmap(&Map);
+            if (Parsed &&
+                asi_dcp_board_synthesize_from_windows(
+                    Memory, Count, &Hints, &Synthesized)) {
+                J813DynamicBoard = Synthesized;
+                J813DynamicBoardValid = TRUE;
+                return &J813DynamicBoard;
+            }
+        }
+    }
+#endif
+    return NULL;
+}
+
+/* Collect a known or dynamically resolved board's DCP inventory; NULL if it is
+ * anything else. */
 static const struct asi_dcp_board_config *J813MatchResources(
     _In_opt_ PCM_RESOURCE_LIST Translated)
 {
@@ -299,7 +356,10 @@ static const struct asi_dcp_board_config *J813MatchResources(
             }
         }
     }
-    Board = asi_dcp_board_detect_from_windows(Memory, MemoryCount);
+    if (InterruptCount != 0 || MemoryCount != ASI_DIRECT_RESOURCE_COUNT) {
+        return NULL;
+    }
+    Board = AppleDisplayDirectPlatformResolveBoard(Memory, MemoryCount);
     if (Board == NULL) {
         return NULL;
     }
@@ -398,7 +458,7 @@ static const struct asi_dcp_board_config *DirectFirmwareLookupBoard(
     ULONG OutLen = 0u;
     const WCHAR *ProductWide;
 
-    if (Detected == NULL)
+    if (Detected == NULL || Detected->board_id == ASI_DCP_BOARD_DYNAMIC)
         return NULL;
 
     AdtExact = DirectAdtLookupBoard(Detected);
@@ -455,9 +515,11 @@ static VOID J813ProbeCollect(_Inout_ const struct asi_dcp_board_config **BoardIn
     Probe.Asc = J813MapWindow(
         Board->windows[ASI_DIRECT_DISP_3].start + Board->asc_offset,
         J813_PAGE);
-    Probe.Mailbox = J813MapWindow(
-        Board->windows[ASI_DIRECT_DISP_3].start + Board->mailbox_offset,
-        J813_PAGE);
+    if (Board->asc_v8_postoffice == 0u) {
+        Probe.Mailbox = J813MapWindow(
+            Board->windows[ASI_DIRECT_DISP_3].start + Board->mailbox_offset,
+            J813_PAGE);
+    }
     Probe.Disp0Dart = J813MapWindow(
         Board->windows[ASI_DIRECT_DISP0_DART].start,
         (SIZE_T)Board->windows[ASI_DIRECT_DISP0_DART].length);
@@ -465,8 +527,8 @@ static VOID J813ProbeCollect(_Inout_ const struct asi_dcp_board_config **BoardIn
         Board->windows[ASI_DIRECT_DCP_DART].start,
         (SIZE_T)Board->windows[ASI_DIRECT_DCP_DART].length);
     if (Probe.Ram == NULL || Probe.Asc == NULL ||
-        Probe.Mailbox == NULL || Probe.Disp0Dart == NULL ||
-        Probe.DcpDart == NULL) {
+        (Board->asc_v8_postoffice == 0u && Probe.Mailbox == NULL) ||
+        Probe.Disp0Dart == NULL || Probe.DcpDart == NULL) {
         Result->armed = true;
         Result->status = ASI_DIRECT_ERR_MAP;
     } else {
@@ -524,12 +586,11 @@ static NTSTATUS J813AdoptHandover(_In_ PDEVICE_OBJECT PhysicalDeviceObject,
                                   _In_ const struct asi_dcp_board_config *Family,
                                   _In_ const APPLE_DISPLAY_DIRECT_HANDOVER *In)
 {
-    const struct asi_dcp_board_config *Board = asi_dcp_board_lookup(In->BoardId);
+    const struct asi_dcp_board_config *Board =
+        asi_dcp_board_resolve_handover(In->BoardId, Family);
     NTSTATUS Status = STATUS_DEVICE_CONFIGURATION_ERROR;
 
-    if (Board != NULL &&
-        RtlCompareMemory(Board->windows, Family->windows,
-                         sizeof(Board->windows)) == sizeof(Board->windows))
+    if (Board != NULL)
         Status = AppleDisplayDirectOwnerAdopt(PhysicalDeviceObject, Board, In);
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
                "AppleDisplay: board=%u session taken over status=%x\n",
@@ -679,9 +740,10 @@ NTSTATUS AppleDisplayDirectPlatformProbeInventoryStart(
     const struct asi_dcp_board_config *Board;
     if (Handled == NULL) return STATUS_INVALID_PARAMETER;
     *Handled = TRUE; /* malformed unified input must never fall through */
-    Board = asi_dcp_board_detect_from_windows(Memory, Count);
-    if (PhysicalDeviceObject == NULL || Board == NULL ||
-        KeGetCurrentIrql() != PASSIVE_LEVEL ||
+    if (PhysicalDeviceObject == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    Board = AppleDisplayDirectPlatformResolveBoard(Memory, Count);
+    if (Board == NULL ||
         asi_direct_resources_validate_ex(Board, Memory, Count, 0, Normalized) !=
             ASI_DIRECT_OK)
         return STATUS_DEVICE_CONFIGURATION_ERROR;

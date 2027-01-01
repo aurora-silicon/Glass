@@ -693,8 +693,18 @@ static void test_j414s_swap_payload(void)
           "J414s non-fixed rate cannot enable timestamps");
     check(asi_dcpep_j414s_uses_timestamps(3456, 2234, 120),
           "16-inch ProMotion 120 Hz timestamp policy");
-    check(!asi_dcpep_j414s_uses_timestamps(2560, 1664, 120),
-          "non-ProMotion Air geometry leaves timestamps clear");
+    check(!asi_dcpep_j414s_uses_timestamps(2560, 1664, 60),
+          "Air 60 Hz leaves timestamps clear");
+    check(asi_dcpep_j414s_uses_timestamps(4480, 2520, 120),
+          "iMac 4.5K 120 Hz enables swap timestamps dynamically");
+    check(!asi_dcpep_j414s_uses_timestamps(4480, 2520, 60),
+          "iMac 4.5K 60 Hz leaves timestamps clear");
+    check(asi_dcpep_j414s_uses_timestamps(3840, 2160, 120),
+          "4K 120 Hz enables swap timestamps dynamically");
+    check(!asi_dcpep_j414s_uses_timestamps(0, 1964, 120),
+          "zero width cannot enable timestamps");
+    check(!asi_dcpep_j414s_uses_timestamps(3024, 0, 120),
+          "zero height cannot enable timestamps");
 
     check(asi_dcpep_swap_submit_v13_5_pack(&config, payload) == ASI_DCPEP_OK,
           "V13_5 A408 pack");

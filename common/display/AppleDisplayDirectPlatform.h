@@ -29,6 +29,13 @@
  * up, returns *Handled = FALSE so StartDevice continues on the POST-only
  * path and AppleDisplay owns the panel for the rest of the boot.
  */
+/* Resolve a verified static board descriptor or dynamically synthesize one from
+ * validated _CRS display windows plus live Aura EL2 ADT (PASSIVE_LEVEL).
+ * Returns NULL (fail closed) on invalid windows, missing/corrupt ADT, or T6032. */
+const struct asi_dcp_board_config *AppleDisplayDirectPlatformResolveBoard(
+    _In_reads_(Count) const struct asi_direct_range *Memory,
+    _In_ SIZE_T Count);
+
 NTSTATUS AppleDisplayDirectPlatformProbeStart(
     _In_ PDEVICE_OBJECT PhysicalDeviceObject,
     _In_opt_ PCM_RESOURCE_LIST TranslatedResources,

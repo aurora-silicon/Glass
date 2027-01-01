@@ -452,10 +452,17 @@ NTSTATUS AppleDisplayDirectIrqPrepareEx(
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || Board == NULL)
         return STATUS_INVALID_DEVICE_STATE;
     if (Board->asc_v8_postoffice != 0u) {
-        if (J813sPostOfficeMboxPhys == 0u || J813sPostOfficeMboxLen == 0u)
+        if (J813sPostOfficeMboxPhys != 0u && J813sPostOfficeMboxLen != 0u) {
+            MailboxPhys = J813sPostOfficeMboxPhys;
+            MailboxLen = J813sPostOfficeMboxLen;
+        } else if (Board->board_id == ASI_DCP_BOARD_DYNAMIC &&
+                   Board->postoffice_mbox_pa != 0u &&
+                   Board->postoffice_mbox_length != 0u) {
+            MailboxPhys = Board->postoffice_mbox_pa;
+            MailboxLen = Board->postoffice_mbox_length;
+        } else {
             return STATUS_DEVICE_CONFIGURATION_ERROR;
-        MailboxPhys = J813sPostOfficeMboxPhys;
-        MailboxLen = J813sPostOfficeMboxLen;
+        }
     } else {
         MailboxPhys = Board->windows[ASI_DIRECT_DISP_3].start + Board->mailbox_offset;
         MailboxLen = J813S_PAGE;
@@ -968,11 +975,13 @@ static void J813sReleaseTable(void *Opaque, uint64_t *CpuAddress,
 static int J813sInvalidateStream(void *Opaque, uint32_t Stream, uint32_t Sid)
 {
     PDIRECT_SESSION_CONTEXT C = Opaque;
-    const struct asi_dcp_board_config *Board =
-        C->Board != NULL ? C->Board : &asi_dcp_board_j813;
+    const struct asi_dcp_board_config *Board = C != NULL ? C->Board : NULL;
     const struct ntasi_dart_t8110_handoff_mmio_io *Io;
     uint32_t Reads = 0;
     int Status;
+
+    if (Board == NULL)
+        return -1;
 
     if (Board->dart_gen3 != 0u) {
         if (Stream >= ASI_DIRECT_STREAM_COUNT)
@@ -1033,8 +1042,10 @@ static int J813sInvalidateStream(void *Opaque, uint32_t Stream, uint32_t Sid)
 static int J813sInvalidate(void *Opaque, uint32_t Sid)
 {
     PDIRECT_SESSION_CONTEXT C = Opaque;
-    const struct asi_dcp_board_config *Board =
-        C->Board != NULL ? C->Board : &asi_dcp_board_j813;
+    const struct asi_dcp_board_config *Board = C != NULL ? C->Board : NULL;
+
+    if (Board == NULL)
+        return -1;
 
     if (Sid == Board->sid_dcp)
         return J813sInvalidateStream(Opaque, ASI_DIRECT_STREAM_DCP, Sid);
@@ -1052,11 +1063,14 @@ static int J813sInvalidateRange(void *Opaque, uint32_t Sid, uint64_t First,
                                 uint64_t Last)
 {
     PDIRECT_SESSION_CONTEXT C = Opaque;
-    const struct asi_dcp_board_config *Board =
-        C->Board != NULL ? C->Board : &asi_dcp_board_j813;
-    struct asi_direct_gate_stream *G = &C->Gate->streams[ASI_DIRECT_STREAM_SCANOUT];
+    const struct asi_dcp_board_config *Board = C != NULL ? C->Board : NULL;
+    struct asi_direct_gate_stream *G;
     uint32_t Params3 = 0, Reads = 0;
     int Status;
+
+    if (Board == NULL)
+        return -1;
+    G = &C->Gate->streams[ASI_DIRECT_STREAM_SCANOUT];
 
     if (Sid != Board->sid_scanout || !Board->require_range_inv ||
         J813sDartRead32(&C->Disp0Dart, ASI_DIRECT_DART_PARAMS3, &Params3) != 0 ||
@@ -1086,9 +1100,11 @@ static int J813sInvalidateRange(void *Opaque, uint32_t Sid, uint64_t First,
 static int J813sDartErrors(void *Opaque, struct asi_direct_dart_snapshot *Snap)
 {
     PDIRECT_SESSION_CONTEXT C = Opaque;
-    const struct asi_dcp_board_config *Board =
-        C->Board != NULL ? C->Board : &asi_dcp_board_j813;
+    const struct asi_dcp_board_config *Board = C != NULL ? C->Board : NULL;
     uint32_t Disp0Params3 = 0, DcpParams3 = 0;
+
+    if (Board == NULL || Snap == NULL)
+        return -1;
 
     if (Board->dart_t8020) {
         uint32_t Disp0Err = 0, DcpErr = 0;
@@ -2106,11 +2122,15 @@ static VOID J813sUnmapAll(PDIRECT_SESSION_CONTEXT C)
 static int J813sAttachStreams(PDIRECT_SESSION_CONTEXT C,
                               const uint64_t ProbeRoot[ASI_DIRECT_STREAM_COUNT])
 {
-    const struct asi_dcp_board_config *Board =
-        C->Board != NULL ? C->Board : &asi_dcp_board_j813;
-    const uint32_t Sid[ASI_DIRECT_STREAM_COUNT] = {
-        Board->sid_dcp, Board->sid_piodma, Board->sid_scanout};
+    const struct asi_dcp_board_config *Board = C != NULL ? C->Board : NULL;
+    uint32_t Sid[ASI_DIRECT_STREAM_COUNT];
     unsigned i;
+
+    if (Board == NULL)
+        return ASI_DIRECT_GATE_ERR_ATTACH;
+    Sid[0] = Board->sid_dcp;
+    Sid[1] = Board->sid_piodma;
+    Sid[2] = Board->sid_scanout;
 
     C->HighestPhysical = UINT64_MAX >> 1;
     for (i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
@@ -2120,11 +2140,12 @@ static int J813sAttachStreams(PDIRECT_SESSION_CONTEXT C,
             i == ASI_DIRECT_STREAM_DCP ? &C->DcpDartIo : &C->Disp0DartIo;
 
         RtlZeroMemory(&Snap, sizeof(Snap));
-        G->attach_status = Board->dart_t8020
-                               ? ntasi_dart_t8020_handoff_attach(
-                                     &Snap, Io, Sid[i])
-                               : ntasi_dart_t8110_handoff_attach(
-                                     &Snap, Io, Sid[i]);
+        G->attach_status =
+            Board->dart_t6000
+                ? ntasi_dart_t6000_handoff_attach(&Snap, Io, Sid[i])
+                : (Board->dart_t8020
+                       ? ntasi_dart_t8020_handoff_attach(&Snap, Io, Sid[i])
+                       : ntasi_dart_t8110_handoff_attach(&Snap, Io, Sid[i]));
         G->tcr = Snap.tcr;
         G->ttbr = Snap.ttbr;
         G->pa_width = Snap.pa_width;
@@ -2137,9 +2158,9 @@ static int J813sAttachStreams(PDIRECT_SESSION_CONTEXT C,
         if (J813sInOsRam(C, Snap.root_physical, J813S_PAGE))
             return ASI_DIRECT_GATE_ERR_OS_RAM;
         /* Memory must be reachable through every stream it may enter. */
-        if (Snap.pa_width < 63u &&
-            (UINT64_C(1) << Snap.pa_width) - 1u < C->HighestPhysical)
-            C->HighestPhysical = (UINT64_C(1) << Snap.pa_width) - 1u;
+        if (G->pa_width < 63u &&
+            (UINT64_C(1) << G->pa_width) - 1u < C->HighestPhysical)
+            C->HighestPhysical = (UINT64_C(1) << G->pa_width) - 1u;
         C->Roots[i] = J813sMap(Snap.root_physical, J813S_PAGE, TRUE);
         if (C->Roots[i] == NULL)
             return ASI_DIRECT_GATE_ERR_MAP;
@@ -2453,9 +2474,8 @@ static NTSTATUS J813sCaptureCrashlog(PDEVICE_OBJECT Pdo,
     NTSTATUS Status;
     int Located;
 
-    if (Board == NULL)
-        Board = &asi_dcp_board_j813;
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL || Pdo == NULL || Probe == NULL)
+    if (Board == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL || Pdo == NULL ||
+        Probe == NULL)
         return STATUS_INVALID_DEVICE_STATE;
     Data = ExAllocatePool2(POOL_FLAG_NON_PAGED, ASI_DIRECT_CRASHLOG_MAX,
                            J813S_TAG);
@@ -2542,7 +2562,7 @@ NTSTATUS AppleDisplayDirectCrashlogDumpEx(
     _In_ const struct asi_direct_probe_result *Probe)
 {
     if (Board == NULL)
-        Board = &asi_dcp_board_j813;
+        return STATUS_INVALID_PARAMETER;
     return J813sCaptureCrashlog(PhysicalDeviceObject, Board, Probe,
                                 Board->crashlog_iova, Board->crashlog_size,
                                 ASI_DIRECT_CRASHLOG_SOURCE_DUMP, 0, NULL);
@@ -3304,6 +3324,12 @@ static int J813sMapHardware(PDIRECT_SESSION_CONTEXT C, BOOLEAN S2r)
             C->MailboxLength = J813sPostOfficeMboxLen;
             C->Mailbox = J813sMap(J813sPostOfficeMboxPhys, C->MailboxLength,
                                   TRUE);
+        } else if (Board->board_id == ASI_DCP_BOARD_DYNAMIC &&
+                   Board->postoffice_mbox_pa != 0u &&
+                   Board->postoffice_mbox_length != 0u) {
+            C->MailboxLength = Board->postoffice_mbox_length;
+            C->Mailbox = J813sMap(Board->postoffice_mbox_pa, C->MailboxLength,
+                                  TRUE);
         } else {
             C->MailboxLength = 0u;
             C->Mailbox = NULL;
@@ -3399,7 +3425,7 @@ static PDIRECT_SESSION_RUN J813sOpen(PDEVICE_OBJECT Pdo,
     int Platform;
 
     if (Board == NULL)
-        Board = &asi_dcp_board_j813;
+        return NULL;
     Run = J813sNewRun(Pdo, Board, Arm, Probe);
     if (Run == NULL)
         return NULL;
@@ -5185,7 +5211,9 @@ NTSTATUS AppleDisplayDirectOwnerResume(VOID)
     if (Run == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_SUCCESS;
     C = &Run->C;
-    Board = C->Board != NULL ? C->Board : &asi_dcp_board_j813;
+    Board = C->Board;
+    if (Board == NULL)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     Sid[ASI_DIRECT_STREAM_DCP] = Board->sid_dcp;
     Sid[ASI_DIRECT_STREAM_PIODMA] = Board->sid_piodma;
     Sid[ASI_DIRECT_STREAM_SCANOUT] = Board->sid_scanout;
@@ -5224,9 +5252,13 @@ NTSTATUS AppleDisplayDirectOwnerResume(VOID)
         int Attach;
 
         RtlZeroMemory(&Snap[i], sizeof(Snap[i]));
-        Attach = Board->dart_t8020
-                     ? ntasi_dart_t8020_handoff_attach(&Snap[i], Io, Sid[i])
-                     : ntasi_dart_t8110_handoff_attach(&Snap[i], Io, Sid[i]);
+        Attach = Board->dart_t6000
+                     ? ntasi_dart_t6000_handoff_attach(&Snap[i], Io, Sid[i])
+                     : (Board->dart_t8020
+                            ? ntasi_dart_t8020_handoff_attach(&Snap[i], Io,
+                                                              Sid[i])
+                            : ntasi_dart_t8110_handoff_attach(&Snap[i], Io,
+                                                              Sid[i]));
         if (Attach != NTASI_DART_T8110_HANDOFF_MMIO_OK || Snap[i].valid == 0) {
             Status = Attach;
             State = J813S_RESUME_ATTACH;
@@ -5430,10 +5462,12 @@ NTSTATUS AppleDisplayDirectScanoutCaps(struct apple_display_scanout_caps_v3 *Cap
     Caps->completion_max_irql = PASSIVE_LEVEL;
     Caps->max_outstanding_presents = 1;
     /* No periodic or timestamp/refresh claim from D590/D594. */
-    Caps->dva_window_base =
-        Run->C.Board != NULL ? Run->C.Board->arena_base : ASI_J813_ARENA_BASE;
-    Caps->dva_window_size = Run->C.Board != NULL ? Run->C.Board->arena_length
-                                                 : ASI_J813_ARENA_LENGTH;
+    if (Run->C.Board == NULL) {
+        J813sUnlock(Run);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    Caps->dva_window_base = Run->C.Board->arena_base;
+    Caps->dva_window_size = Run->C.Board->arena_length;
     J813sUnlock(Run);
     return STATUS_SUCCESS;
 }

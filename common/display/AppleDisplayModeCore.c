@@ -3,6 +3,8 @@
 
 #include "AppleDisplayModeCore.h"
 
+#include <string.h>
+
 /* EDID DTD field widths (EDID 1.4, detailed timing descriptor). */
 #define DTD_MAX_ACTIVE 0xFFFu /* 12 bits */
 #define DTD_MAX_BLANK  0xFFFu /* 12 bits */
@@ -187,6 +189,7 @@ int asi_disp_timing_mu_rb(uint32_t width, uint32_t height, uint32_t refresh_hz,
     if (pclk_10khz == 0 || pclk_10khz > TIMING_MAX_PCLK_10KHZ)
         return ASI_DISP_ERR_RANGE;
 
+    memset(out, 0, sizeof(*out));
     out->pclk_10khz = (uint32_t)pclk_10khz;
     out->hactive = (uint16_t)width;
     out->hblank = MU_RB_HBLANK;
@@ -282,6 +285,45 @@ bool asi_disp_fb_is_j313_native(uint32_t width, uint32_t height,
 {
     return width == ASI_DISP_J313_WIDTH && height == ASI_DISP_J313_HEIGHT &&
            stride == ASI_DISP_J313_STRIDE;
+}
+
+int asi_disp_select_direct_timing(uint32_t board_width, uint32_t board_height,
+                                  uint32_t post_width, uint32_t post_height,
+                                  uint32_t post_pitch, uint32_t refresh_hz,
+                                  struct asi_disp_timing *out)
+{
+    if (out == NULL)
+        return ASI_DISP_ERR_ARGUMENT;
+    if (board_width != 0u && board_height != 0u) {
+        if (board_width == ASI_DISP_J516C_WIDTH &&
+            board_height == ASI_DISP_J516C_HEIGHT)
+            return asi_disp_timing_j516c_fixed(refresh_hz, out);
+        if (board_width == ASI_DISP_J414S_WIDTH &&
+            board_height == ASI_DISP_J414S_HEIGHT)
+            return asi_disp_timing_j414s_fixed(refresh_hz, out);
+        if (board_width == ASI_DISP_J815_WIDTH &&
+            board_height == ASI_DISP_J815_HEIGHT)
+            return asi_disp_timing_j815_fixed(refresh_hz, out);
+        if (board_width == ASI_DISP_J313_WIDTH &&
+            board_height == ASI_DISP_J313_HEIGHT)
+            return asi_disp_timing_j313_fixed(refresh_hz, out);
+        if (board_width == ASI_DISP_J813_WIDTH &&
+            board_height == ASI_DISP_J813_HEIGHT)
+            return asi_disp_timing_j813_fixed(refresh_hz, out);
+        return asi_disp_timing_mu_rb(board_width, board_height, refresh_hz,
+                                     out);
+    }
+    if (asi_disp_fb_is_j516c_native(post_width, post_height, post_pitch))
+        return asi_disp_timing_j516c_fixed(refresh_hz, out);
+    if (asi_disp_fb_is_j414s_native(post_width, post_height, post_pitch))
+        return asi_disp_timing_j414s_fixed(refresh_hz, out);
+    if (asi_disp_fb_is_j313_native(post_width, post_height, post_pitch))
+        return asi_disp_timing_j313_fixed(refresh_hz, out);
+    if (asi_disp_fb_is_j815_native(post_width, post_height, post_pitch))
+        return asi_disp_timing_j815_fixed(refresh_hz, out);
+    if (asi_disp_fb_is_j813_native(post_width, post_height, post_pitch))
+        return asi_disp_timing_j813_fixed(refresh_hz, out);
+    return asi_disp_timing_mu_rb(post_width, post_height, refresh_hz, out);
 }
 
 int asi_disp_j414s_select_fixed_refresh(bool takeover_active,

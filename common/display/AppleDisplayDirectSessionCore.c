@@ -1197,9 +1197,12 @@ static int session_ops_valid(const struct asi_direct_session_ops *ops,
 static const struct ntasi_dart_params *
 board_dart_params(const struct asi_dcp_board_config *board)
 {
-    return board->dart_t8020 ? &ntasi_dart_params_t8020
-                             : (board->dart_gen3 ? &ntasi_dart_params_gen3
-                                                 : &ntasi_dart_params_t8110);
+    return board->dart_t6000
+               ? &ntasi_dart_params_t6000
+               : (board->dart_t8020
+                      ? &ntasi_dart_params_t8020
+                      : (board->dart_gen3 ? &ntasi_dart_params_gen3
+                                          : &ntasi_dart_params_t8110));
 }
 
 static const struct ntasi_asc_hw *
@@ -1590,13 +1593,16 @@ static int start_firmware(struct asi_direct_session *s)
         return s->status;
     }
 
-    /* Firmware 27.2 multi-mode ProMotion panel (e.g. J516c 3456x2234 @ 120 Hz):
+    /* Firmware 27.2 multi-mode ProMotion panel (e.g. J516c 3456x2234 @ 120 Hz,
+     * or a dynamic multi-SoC board whose TimingElements advertise 120 Hz):
      * switch to 120 Hz when TimingElements advertised multiple modes and a
-     * valid 120 Hz entry. Strictly skipped on single-mode panels (J813) and
+     * valid 120 Hz entry. Strictly skipped on fixed-60 Hz boards (J813) and
      * fail-safe (keeps 60 Hz inherited mode if the mode switch is rejected). */
     s->active_refresh_hz = 60u;
     if (session_proto_is_v27(s) &&
-        s->board->preferred_refresh_hz == 120u &&
+        (s->board->preferred_refresh_hz == 120u ||
+         (s->board->board_id == ASI_DCP_BOARD_DYNAMIC &&
+          s->board->preferred_refresh_hz == 0u)) &&
         s->client.timings_parsed &&
         s->client.timings.modes_seen > 1u &&
         s->client.timings.hz120.valid) {
@@ -2870,7 +2876,7 @@ int asi_direct_gate_check_probe_ex(const struct asi_dcp_board_config *board,
     uint32_t seen = 0;
 
     if (board == NULL)
-        board = &asi_dcp_board_j813;
+        return ASI_DIRECT_GATE_ERR_PROBE;
     if (probe == NULL || root_physical == NULL || !probe->armed ||
         probe->status != ASI_DIRECT_OK || !probe->registers_read ||
         (probe->asc_cpu_control & ASI_J813_ASC_CPU_CONTROL_RUN) == 0 ||
@@ -4569,9 +4575,7 @@ int asi_direct_crashlog_locate_ex(const struct asi_dcp_board_config *board,
     const struct asi_direct_probe_stream *dcp = NULL;
     uint32_t index = 0;
 
-    if (board == NULL)
-        board = &asi_dcp_board_j813;
-    if (probe == NULL || where == NULL)
+    if (board == NULL || probe == NULL || where == NULL)
         return ASI_DIRECT_ERR_ARGUMENT;
     memset(where, 0, sizeof(*where));
     where->iova = iova;

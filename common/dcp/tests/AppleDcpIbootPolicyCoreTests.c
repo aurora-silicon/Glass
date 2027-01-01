@@ -55,6 +55,58 @@ int main(void)
               NULL) == ASI_DCP_IBOOT_POLICY_ERR_ARGUMENT,
           "selected firmware rate is required");
 
-    printf("apple-dcp-iboot-policy: J414s 120 Hz selection passed\n");
+    /* Dynamic target FPS derivation from advertised TimingModes across MBP,
+     * iMac 4.5K (4480x2520), Studio/4K, and fixed-60 Hz Air panels. */
+    {
+        uint8_t multi[ASI_DCP_MODES_RESP_HDR_SIZE +
+                      6u * ASI_DCP_TIMING_MODE_SIZE];
+        memset(multi, 0, sizeof(multi));
+        multi[0] = 6u;
+        (void)asi_dcp_timing_mode_pack(
+            1, 3024u, 1964u, 60u << 16,
+            multi + ASI_DCP_MODES_RESP_HDR_SIZE + 0u * ASI_DCP_TIMING_MODE_SIZE);
+        (void)asi_dcp_timing_mode_pack(
+            1, 3024u, 1964u, (120u << 16) + 0x1fu,
+            multi + ASI_DCP_MODES_RESP_HDR_SIZE + 1u * ASI_DCP_TIMING_MODE_SIZE);
+        (void)asi_dcp_timing_mode_pack(
+            1, 4480u, 2520u, 60u << 16,
+            multi + ASI_DCP_MODES_RESP_HDR_SIZE + 2u * ASI_DCP_TIMING_MODE_SIZE);
+        (void)asi_dcp_timing_mode_pack(
+            1, 3840u, 2160u, 60u << 16,
+            multi + ASI_DCP_MODES_RESP_HDR_SIZE + 3u * ASI_DCP_TIMING_MODE_SIZE);
+        (void)asi_dcp_timing_mode_pack(
+            1, 3840u, 2160u, 120u << 16,
+            multi + ASI_DCP_MODES_RESP_HDR_SIZE + 4u * ASI_DCP_TIMING_MODE_SIZE);
+        (void)asi_dcp_timing_mode_pack(
+            1, 2560u, 1664u, 60u << 16,
+            multi + ASI_DCP_MODES_RESP_HDR_SIZE + 5u * ASI_DCP_TIMING_MODE_SIZE);
+
+        check(asi_dcp_target_fps_from_modes(multi, sizeof(multi), 3024u, 1964u,
+                                            true) == (120u << 16),
+              "14-inch MBP selects advertised 120 Hz ProMotion");
+        check(asi_dcp_target_fps_from_modes(multi, sizeof(multi), 3024u, 1964u,
+                                            false) == (60u << 16),
+              "14-inch MBP honors 60 Hz when high refresh disabled");
+        check(asi_dcp_target_fps_from_modes(multi, sizeof(multi), 4480u, 2520u,
+                                            true) == (60u << 16),
+              "iMac 4.5K 60 Hz-only derives 60 Hz dynamically");
+        check(asi_dcp_target_fps_from_modes(multi, sizeof(multi), 3840u, 2160u,
+                                            true) == (120u << 16),
+              "4K 120 Hz panel derives 120 Hz dynamically without literal match");
+        check(asi_dcp_target_fps_from_modes(multi, sizeof(multi), 3840u, 2160u,
+                                            false) == (60u << 16),
+              "4K panel stays at 60 Hz when high refresh disabled");
+        check(asi_dcp_target_fps_from_modes(multi, sizeof(multi), 2560u, 1664u,
+                                            true) == (60u << 16),
+              "60 Hz Air panel derives 60 Hz dynamically");
+        check(asi_dcp_target_fps_from_modes(NULL, 0u, 3024u, 1964u, true) ==
+                  (60u << 16),
+              "NULL payload fails safe to 60 Hz");
+        check(asi_dcp_target_fps_from_modes(multi, sizeof(multi), 0u, 1964u,
+                                            true) == (60u << 16),
+              "zero width fails safe to 60 Hz");
+    }
+
+    printf("apple-dcp-iboot-policy: J414s 120 Hz and dynamic selection passed\n");
     return 0;
 }

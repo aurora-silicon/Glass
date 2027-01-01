@@ -496,12 +496,16 @@ int asi_dcpep_swap_start_v13_5_response_parse(
     return ASI_DCPEP_OK;
 }
 
+bool asi_dcpep_uses_timestamps(uint32_t width, uint32_t height,
+                               uint32_t refresh_hz)
+{
+    return width != 0u && height != 0u && refresh_hz == 120u;
+}
+
 bool asi_dcpep_j414s_uses_timestamps(uint32_t width, uint32_t height,
                                        uint32_t refresh_hz)
 {
-    return refresh_hz == 120u &&
-           ((width == 3024u && height == 1964u) ||
-            (width == 3456u && height == 2234u));
+    return asi_dcpep_uses_timestamps(width, height, refresh_hz);
 }
 
 int asi_dcpep_swap_rec_set_timestamps(
