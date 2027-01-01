@@ -136,6 +136,9 @@ python3 "$port/build-provenance.py" prepare "$provenance_args[@]"
     patch_list=()
     if [[ $variant == umd && -d $port/patches ]]; then
         patch_list=($port/patches/*.patch(N))
+        if [[ ${ASI_J416S_PANEL:-0} == 0 ]]; then
+            patch_list=(${patch_list:#*/0024-rgb10-scanout-primaries.patch})
+        fi
     fi
     for p in "$patch_list[@]"; do
         print "applying ${p:t}"
@@ -265,9 +268,9 @@ fi
     print "DXVK commit: $dxvk_pin"
     print -r -- "DXVK version: $(rg -o "version : '[^']+'" "$scratch/meson.build" | head -1)"
     print "Architecture: $target ($triple)"
-    if [[ $variant == umd && -d $port/patches ]] && [[ -n $(print -l $port/patches/*.patch(N)) ]]; then
+    if (( ${#patch_list} )); then
         print "Patches:"
-        for p in $port/patches/*.patch(N); do print "  ${p:t}"; done
+        for p in "$patch_list[@]"; do print "  ${p:t}"; done
     else
         print "Patches: none"
     fi

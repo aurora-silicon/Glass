@@ -1344,6 +1344,22 @@ tritonDxgiGetMultiplaneOverlayGroupCaps(
     return S_OK;
 }
 
+static BOOL tritonMpoColorSupported(DXGI_FORMAT format,
+                                    D3DDDI_COLOR_SPACE_TYPE color)
+{
+#if ASI_J416S_PANEL
+    if (format == DXGI_FORMAT_R10G10B10A2_UNORM)
+        return !tritonFdSharedBgraOnly() &&
+               (color == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ||
+                (ASI_J416S_PANEL == 2 &&
+                 color == D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020));
+#endif
+    return (format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+            format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+            format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) &&
+           color == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+}
+
 static HRESULT APIENTRY
 tritonDxgiCheckMultiplaneOverlayColorSpaceSupport(
     DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYCOLORSPACESUPPORT *args)
@@ -1354,11 +1370,7 @@ tritonDxgiCheckMultiplaneOverlayColorSpaceSupport(
     TR_LOG("DXGI DDI: DxgiCheckMultiplaneOverlayColorSpaceSupport");
     if (args == NULL || args->VidPnSourceId != 0u)
         return E_INVALIDARG;
-    args->Supported =
-        (args->Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
-         args->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
-         args->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) &&
-        args->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    args->Supported = tritonMpoColorSupported(args->Format, args->ColorSpace);
     TR_LOG("MPO colorspace: source=%u format=%u colorspace=%u supported=%u",
            (unsigned)args->VidPnSourceId, (unsigned)args->Format,
            (unsigned)args->ColorSpace, args->Supported ? 1u : 0u);
@@ -1542,8 +1554,9 @@ tritonDxgiPresentMultiplaneOverlay1(
         plane->PlaneAttributes.Blend != DXGI_DDI_MULTIPLANE_OVERLAY_BLEND_OPAQUE ||
         plane->PlaneAttributes.VideoFrameFormat !=
             DXGI_DDI_MULIIPLANE_OVERLAY_VIDEO_FRAME_FORMAT_PROGRESSIVE ||
-        plane->PlaneAttributes.ColorSpace !=
-            D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ||
+        (resource->Format == DXGI_FORMAT_R10G10B10A2_UNORM
+             ? !tritonMpoColorSupported(resource->Format, plane->PlaneAttributes.ColorSpace)
+             : plane->PlaneAttributes.ColorSpace != D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) ||
         plane->PlaneAttributes.StereoFormat !=
             DXGI_DDI_MULTIPLANE_OVERLAY_STEREO_FORMAT_MONO ||
         !tritonMpoRectMatchesResource(
