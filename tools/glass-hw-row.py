@@ -621,18 +621,19 @@ def recompute_verdict(report: dict[str, Any]) -> dict[str, Any]:
 
     net_status = str(net.get("status", "N/A")).upper()
     wifi_irq = net.get("wifi_interrupt")
+    wifi_irq_flags = (wifi_irq.get("flags") or []) if isinstance(wifi_irq, dict) else []
+    if isinstance(wifi_irq_flags, str):
+        wifi_irq_flags = [wifi_irq_flags]
     wifi_irq_warn = isinstance(wifi_irq, dict) and (
         str(wifi_irq.get("status") or "").upper() == "WARN"
-        or bool(wifi_irq.get("flags"))
+        or bool(wifi_irq_flags)
     )
     if net_status == "FAIL":
         failures.append(f"Networking: {net.get('summary') or 'failed'}")
     elif net_status == "WARN" or wifi_irq_warn:
         irq_detail = ""
-        if wifi_irq_warn and isinstance(wifi_irq, dict):
-            irq_flags = wifi_irq.get("flags") or []
-            if irq_flags:
-                irq_detail = " (" + ", ".join(str(f) for f in irq_flags) + ")"
+        if wifi_irq_warn and wifi_irq_flags:
+            irq_detail = " (" + ", ".join(str(f) for f in wifi_irq_flags) + ")"
         warnings.append(f"Networking: {net.get('summary') or 'warning'}{irq_detail}")
 
     audio_status = str(audio.get("status") or "N/A").upper()
@@ -664,15 +665,16 @@ def recompute_verdict(report: dict[str, Any]) -> dict[str, Any]:
             for svc in (grp.get("services") or []):
                 if not isinstance(svc, dict):
                     continue
-                if str(svc.get("name") or "").lower() == "applecpufreqpep":
+                svc_name_raw = str(svc.get("name") or "")
+                if re.fullmatch(r"applecpufreq.*pep", svc_name_raw, re.IGNORECASE):
                     st_val = str(svc.get("state") or "")
                     et_val = svc.get("entry_trace_status")
                     if st_val != "Running" and _is_int(et_val) and et_val != 0:
                         plat_failed = True
-                        pep_fail_reason = f"AppleCpuFreqPep stopped with entry_trace_status={et_val}"
+                        pep_fail_reason = f"{svc_name_raw} stopped with entry_trace_status={et_val}"
                     elif str(svc.get("health") or "").upper() == "FAIL":
                         plat_failed = True
-                        pep_fail_reason = "AppleCpuFreqPep reported FAIL"
+                        pep_fail_reason = f"{svc_name_raw} reported FAIL"
                     elif str(svc.get("health") or "").upper() == "WARN":
                         plat_warned = True
         if plat_failed:
@@ -1111,6 +1113,31 @@ def compute_diff(
     if b_net.get("wifi_status") == "Up" and c_net.get("wifi_present") and c_net.get("wifi_status") != "Up":
         regressions.append(f"Wi-Fi link regressed: {b_net.get('wifi_status')} -> {c_net.get('wifi_status')}")
 
+    b_irq = b_net.get("wifi_interrupt") if isinstance(b_net.get("wifi_interrupt"), dict) else None
+    c_irq = c_net.get("wifi_interrupt") if isinstance(c_net.get("wifi_interrupt"), dict) else None
+    if b_irq is not None or c_irq is not None:
+        b_irq_st = str((b_irq or {}).get("status") or "N/A").upper()
+        c_irq_st = str((c_irq or {}).get("status") or "N/A").upper()
+        b_irq_live = (b_irq or {}).get("irq_live")
+        c_irq_live = (c_irq or {}).get("irq_live")
+        b_irq_off = (b_irq or {}).get("irq_off")
+        c_irq_off = (c_irq or {}).get("irq_off")
+        c_irq_flags = (c_irq or {}).get("flags") or []
+        if isinstance(c_irq_flags, str):
+            c_irq_flags = [c_irq_flags]
+        irq_regressed = (
+            (b_irq_st == "PASS" and c_irq_st in ("WARN", "FAIL"))
+            or (b_irq_off == 0 and c_irq_off == 1)
+            or (b_irq_live == 1 and c_irq_live == 0)
+        )
+        if irq_regressed:
+            flag_suffix = f" ({', '.join(str(f) for f in c_irq_flags)})" if c_irq_flags else ""
+            regressions.append(
+                f"Wi-Fi GSIV interrupt degraded: {b_irq_st} -> {c_irq_st}{flag_suffix}"
+            )
+        elif b_irq_st in ("WARN", "FAIL") and c_irq_st == "PASS":
+            improvements.append(f"Wi-Fi GSIV interrupt restored: {b_irq_st} -> {c_irq_st}")
+
     b_gpu = baseline["subsystems"]["display_gpu"]
     c_gpu = candidate["subsystems"]["display_gpu"]
     if str(c_gpu.get("status") or "").upper() == "FAIL":
@@ -1198,16 +1225,24 @@ def render_diff_markdown(diff_obj: dict[str, Any]) -> str:
     pnp = diff_obj["pnp_delta"]
     subs = diff_obj["subsystem_deltas"]
 
-    lines = [
+    header_parts = [
+        f"**Tested (Diff):** {diff_obj['verdict']}",
+        diff_obj["system"],
         (
-            f"**Tested (Diff):** {diff_obj['verdict']} | {diff_obj['system']} | "
             f"RAM: {mem['baseline_visible_gib']:.2f} -> {mem['candidate_visible_gib']:.2f} GiB "
-            f"({mem['visible_gib_delta']:+.2f} GiB) | "
-            f"PnP err: {pnp['baseline_unwaived']} -> {pnp['candidate_unwaived']} | "
-            f"SpeakerGuard: {subs['speaker_guard']['before']} -> {subs['speaker_guard']['after']} | "
-            f"Disk: {subs['disk']['before']} -> {subs['disk']['after']}"
+            f"({mem['visible_gib_delta']:+.2f} GiB)"
         ),
+        f"PnP err: {pnp['baseline_unwaived']} -> {pnp['candidate_unwaived']}",
+        f"SpeakerGuard: {subs['speaker_guard']['before']} -> {subs['speaker_guard']['after']}",
+        f"Disk: {subs['disk']['before']} -> {subs['disk']['after']}",
     ]
+    w_irq = subs.get("wifi_interrupt") or {}
+    if isinstance(w_irq.get("before"), dict) or isinstance(w_irq.get("after"), dict):
+        b_ist = str((w_irq.get("before") or {}).get("status") or "N/A").upper()
+        c_ist = str((w_irq.get("after") or {}).get("status") or "N/A").upper()
+        header_parts.append(f"Wi-Fi IRQ: {b_ist} -> {c_ist}")
+
+    lines = [" | ".join(header_parts)]
 
     if diff_obj["improvements"]:
         lines.append("")

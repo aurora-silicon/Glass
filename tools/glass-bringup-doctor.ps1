@@ -180,7 +180,10 @@ function Get-RegValueSafe {
     try {
         if (-not (Test-Path -LiteralPath $Path)) { return $Default }
         $item = Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop
-        $val = Get-SafeProp -Obj $item -Name $Name -Default $Default
+        $prop = $item.PSObject.Properties[$Name]
+        if ($null -eq $prop) { return $Default }
+        $val = $prop.Value
+        if ($val -is [byte[]]) { return ,$val }
         return $val
     } catch {
         return $Default
@@ -560,7 +563,7 @@ function Get-SystemIdentity {
     # Dynamically derive SoC identifier from SMBIOS Type 4 PartNumber, ACPI DSDT
     # OemRevision / SSDT table IDs, processor name, or live PnP strings.
     $socId = $null
-    if (-not [string]::IsNullOrWhiteSpace($cpuPartNum) -and $cpuPartNum -match '\b([Tt][0-9A-Fa-f]{4})\b') {
+    if (-not [string]::IsNullOrWhiteSpace($cpuPartNum) -and $cpuPartNum -match '\b([Tt][0-9][0-9A-Fa-f]{3})\b') {
         $socId = $Matches[1].ToUpperInvariant()
     }
     if ($null -eq $socId -and $null -ne $acpiInfo.dsdt_soc_id) {
@@ -1375,7 +1378,7 @@ function Get-CentauriWifiInterruptHealth {
     $irqFlags = New-Object System.Collections.Generic.List[string]
     $irqStatus = if ($busRecordPresent -or $wifiRecordPresent) { 'PASS' } else { 'N/A' }
 
-    if ($busRecordPresent -and (-not [bool]$busIrqAssigned)) {
+    if ($busRecordPresent -and ((-not [bool]$busIrqAssigned) -or (-not [bool]$pcieIrqOn))) {
         [void]$irqFlags.Add('wifi_polling_fallback')
         $irqStatus = 'WARN'
     }
@@ -1776,8 +1779,8 @@ function Get-PlatformSubsystemsCheck {
             svc_names = @('AppleTypeC', 'AppleUsb4', 'AppleUsb4Net', 'AppleXhciAffinity', 'AuroraUasp', 'AuroraUsbBot')
         }
         smc_power    = @{
-            pnp_regex = '^(?i)(AppleSmc|AppleSmcGpio|AppleSmcSensors|AppleSmcButtons|AppleSmcBattery|AppleCpuFreqPep|ApplePmp|AppleTso|AppleSepAttest|AppleSerial|AppleAopSensors|AppleDart|AppleTpmCrb|AicHal)$'
-            svc_names = @('AppleCpuFreqPep', 'ApplePmp', 'AppleTso', 'AppleSmc', 'AppleSmcGpio', 'AppleSmcSensors', 'AppleSmcButtons', 'AppleSmcBattery', 'AppleSepAttest', 'AppleAopSensors', 'AicHal')
+            pnp_regex = '^(?i)(AppleSmc|AppleSmcGpio|AppleSmcSensors|AppleSmcButtons|AppleSmcBattery|AppleCpuFreq.*Pep|ApplePmp|AppleTso|AppleSepAttest|AppleSerial|AppleAopSensors|AppleDart|AppleTpmCrb|AicHal)$'
+            svc_names = @('ApplePmp', 'AppleTso', 'AppleSmc', 'AppleSmcGpio', 'AppleSmcSensors', 'AppleSmcButtons', 'AppleSmcBattery', 'AppleSepAttest', 'AppleAopSensors', 'AicHal')
         }
         media_codecs = @{
             pnp_regex = '^(?i)(AppleJpeg|AppleProRes|AppleScaler|AppleAne|AppleAvd|AppleAve|AppleIsp)$'
@@ -1818,60 +1821,159 @@ function Get-PlatformSubsystemsCheck {
             }
         }
 
+        if ($groupKey -eq 'smc_power') {
+            # Dynamically discover all AppleCpuFreq*Pep boot-start services from
+            # Win32_SystemDriver and HKLM:\SYSTEM\CurrentControlSet\Services.
+            $pepSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($k in $SysDriverMap.Keys) {
+                if ([string]$k -match '^(?i)AppleCpuFreq.*Pep$') {
+                    [void]$pepSet.Add([string]$k)
+                }
+            }
+            try {
+                $svcRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services'
+                if (Test-Path -LiteralPath $svcRoot) {
+                    $pepRegKeys = @(Get-ChildItem -LiteralPath $svcRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^(?i)AppleCpuFreq.*Pep$' })
+                    foreach ($pk in $pepRegKeys) {
+                        [void]$pepSet.Add([string]$pk.PSChildName)
+                    }
+                }
+            } catch {
+                # Best effort only
+            }
+
+            $pepCandidates = New-Object System.Collections.Generic.List[object]
+            foreach ($pepName in @($pepSet | Sort-Object)) {
+                if ($seenServices.Contains($pepName)) { continue }
+                $sd = if ($SysDriverMap.ContainsKey($pepName)) { $SysDriverMap[$pepName] } else { $null }
+                $state = ConvertTo-AsciiSafe -Text ([string](Get-SafeProp -Obj $sd -Name 'State' -Default ''))
+                $startMode = ConvertTo-AsciiSafe -Text ([string](Get-SafeProp -Obj $sd -Name 'StartMode' -Default ''))
+
+                if ([string]::IsNullOrWhiteSpace($state)) {
+                    $state = 'Unknown'
+                    $scCmd = Get-Command -Name 'sc.exe' -ErrorAction SilentlyContinue
+                    if ($null -ne $scCmd) {
+                        try {
+                            $prevEap = $ErrorActionPreference
+                            $ErrorActionPreference = 'Continue'
+                            try {
+                                $scOut = @(& $scCmd.Source query $pepName 2>&1 | ForEach-Object { [string]$_ })
+                            } finally {
+                                $ErrorActionPreference = $prevEap
+                            }
+                            $scJoined = ($scOut -join ' ')
+                            if ($scJoined -match '(?i)STATE\s*:\s*\d+\s+RUNNING\b') {
+                                $state = 'Running'
+                            } elseif ($scJoined -match '(?i)STATE\s*:\s*\d+\s+STOPPED\b') {
+                                $state = 'Stopped'
+                            }
+                        } catch {
+                            $state = 'Unknown'
+                        }
+                    }
+                }
+
+                $pepKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$pepName"
+                $regStart = Get-ServiceStartType -ServiceName $pepName -SysDriverMap $SysDriverMap
+                if ([string]::IsNullOrWhiteSpace($startMode) -or $startMode -eq 'Unknown') {
+                    if ($null -ne $regStart) {
+                        switch ([int]$regStart) {
+                            0 { $startMode = 'Boot' }
+                            1 { $startMode = 'System' }
+                            2 { $startMode = 'Auto' }
+                            3 { $startMode = 'Manual' }
+                            4 { $startMode = 'Disabled' }
+                            default { $startMode = 'Unknown' }
+                        }
+                    } else {
+                        $startMode = 'Unknown'
+                    }
+                }
+
+                $entryStatus = Get-RegValueSafe -Path $pepKey -Name 'EntryStatus' -Default $null
+                if ($null -eq $entryStatus) {
+                    $entryStatus = Get-RegValueSafe -Path $pepKey -Name 'EntryTraceStatus' -Default $null
+                }
+                $entryPhase = Get-RegValueSafe -Path $pepKey -Name 'EntryPhase' -Default $null
+                $adtOppMask = Get-RegValueSafe -Path $pepKey -Name 'AdtOppDomainMask' -Default $null
+
+                $entryStatusInt = $null
+                if ($null -ne $entryStatus) {
+                    try { $entryStatusInt = [int]$entryStatus } catch { $entryStatusInt = $null }
+                }
+                $adtOppMaskInt = $null
+                if ($null -ne $adtOppMask) {
+                    try { $adtOppMaskInt = [int]$adtOppMask } catch { $adtOppMaskInt = $null }
+                }
+
+                [void]$pepCandidates.Add([ordered]@{
+                    name           = $pepName
+                    state          = $state
+                    start_mode     = $startMode
+                    reg_start      = $regStart
+                    entry_phase    = $entryPhase
+                    entry_status   = $entryStatusInt
+                    adt_opp_mask   = $adtOppMaskInt
+                })
+            }
+
+            # If at least one non-disabled PEP service exists, skip historical disabled keys
+            $hasEnabledPep = (@($pepCandidates.ToArray() | Where-Object { $_.reg_start -ne 4 }).Count -gt 0)
+            foreach ($pc in @($pepCandidates.ToArray())) {
+                if ($hasEnabledPep -and $pc.reg_start -eq 4) { continue }
+                [void]$seenServices.Add([string]$pc.name)
+                $svcFlags = New-Object System.Collections.Generic.List[string]
+                $svcHealth = 'PASS'
+                if ($pc.state -ne 'Running') {
+                    if ($null -ne $pc.entry_status -and $pc.entry_status -ne 0) {
+                        $svcHealth = 'FAIL'
+                        [void]$svcFlags.Add('cpufreq_pep_entry_failed')
+                        $groupFailed = $true
+                    } else {
+                        $svcHealth = 'WARN'
+                        [void]$svcFlags.Add('cpufreq_pep_not_running')
+                        $groupWarned = $true
+                    }
+                } else {
+                    if ($pc.start_mode -ne 'Boot') {
+                        $svcHealth = 'WARN'
+                        [void]$svcFlags.Add('cpufreq_pep_not_boot_start')
+                        $groupWarned = $true
+                    }
+                    if ($null -ne $pc.entry_status -and $pc.entry_status -ne 0) {
+                        $svcHealth = 'WARN'
+                        [void]$svcFlags.Add('cpufreq_pep_nonzero_entry_status')
+                        $groupWarned = $true
+                    }
+                    if ($null -ne $pc.adt_opp_mask -and $pc.adt_opp_mask -eq 0) {
+                        $svcHealth = 'WARN'
+                        [void]$svcFlags.Add('cpufreq_pep_empty_adt_opp_mask')
+                        $groupWarned = $true
+                    }
+                }
+                [void]$svcList.Add([ordered]@{
+                    name                = $pc.name
+                    state               = $pc.state
+                    start_mode          = $pc.start_mode
+                    entry_phase         = $pc.entry_phase
+                    entry_trace_status  = $pc.entry_status
+                    adt_opp_domain_mask = $pc.adt_opp_mask
+                    health              = $svcHealth
+                    flags               = $svcFlags.ToArray()
+                })
+            }
+        }
+
         foreach ($svcName in $spec.svc_names) {
             if ($SysDriverMap.ContainsKey($svcName) -and (-not $seenServices.Contains($svcName))) {
                 $sd = $SysDriverMap[$svcName]
                 $state = ConvertTo-AsciiSafe -Text ([string](Get-SafeProp -Obj $sd -Name 'State' -Default 'Unknown'))
                 $startMode = ConvertTo-AsciiSafe -Text ([string](Get-SafeProp -Obj $sd -Name 'StartMode' -Default 'Unknown'))
-                $svcEntry = [ordered]@{
+                [void]$svcList.Add([ordered]@{
                     name       = [string](Get-SafeProp -Obj $sd -Name 'Name' -Default $svcName)
                     state      = $state
                     start_mode = $startMode
-                }
-                if ($svcName -eq 'AppleCpuFreqPep') {
-                    $pepKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\AppleCpuFreqPep'
-                    $entryStatus = Get-RegValueSafe -Path $pepKey -Name 'EntryStatus' -Default $null
-                    if ($null -eq $entryStatus) {
-                        $entryStatus = Get-RegValueSafe -Path $pepKey -Name 'EntryTraceStatus' -Default $null
-                    }
-                    $entryPhase = Get-RegValueSafe -Path $pepKey -Name 'EntryPhase' -Default $null
-                    $adtOppMask = Get-RegValueSafe -Path $pepKey -Name 'AdtOppDomainMask' -Default $null
-                    $svcFlags = New-Object System.Collections.Generic.List[string]
-                    $svcHealth = 'PASS'
-                    if ($state -ne 'Running') {
-                        if ($null -ne $entryStatus -and [int]$entryStatus -ne 0) {
-                            $svcHealth = 'FAIL'
-                            [void]$svcFlags.Add('cpufreq_pep_entry_failed')
-                            $groupFailed = $true
-                        } else {
-                            $svcHealth = 'WARN'
-                            [void]$svcFlags.Add('cpufreq_pep_not_running')
-                            $groupWarned = $true
-                        }
-                    } else {
-                        if ($startMode -ne 'Boot') {
-                            $svcHealth = 'WARN'
-                            [void]$svcFlags.Add('cpufreq_pep_not_boot_start')
-                            $groupWarned = $true
-                        }
-                        if ($null -ne $entryStatus -and [int]$entryStatus -ne 0) {
-                            $svcHealth = 'WARN'
-                            [void]$svcFlags.Add('cpufreq_pep_nonzero_entry_status')
-                            $groupWarned = $true
-                        }
-                        if ($null -ne $adtOppMask -and [int]$adtOppMask -eq 0) {
-                            $svcHealth = 'WARN'
-                            [void]$svcFlags.Add('cpufreq_pep_empty_adt_opp_mask')
-                            $groupWarned = $true
-                        }
-                    }
-                    $svcEntry['entry_phase'] = $entryPhase
-                    $svcEntry['entry_trace_status'] = $entryStatus
-                    $svcEntry['adt_opp_domain_mask'] = $adtOppMask
-                    $svcEntry['health'] = $svcHealth
-                    $svcEntry['flags'] = $svcFlags.ToArray()
-                }
-                [void]$svcList.Add($svcEntry)
+                })
             }
         }
 

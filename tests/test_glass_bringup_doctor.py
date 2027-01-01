@@ -737,6 +737,10 @@ class TestPowerShellDoctorStaticSafety(unittest.TestCase):
             "wifi_interrupt",
             "wifi_polling_fallback",
             "wifi_irq_watchdog_tripped",
+            "if ($val -is [byte[]]) { return ,$val }",
+            "(-not [bool]$busIrqAssigned) -or (-not [bool]$pcieIrqOn)",
+            "AppleCpuFreq.*Pep",
+            "([Tt][0-9][0-9A-Fa-f]{3})",
         ):
             self.assertIn(required, text, f"missing required feature '{required}' in {PS1_PATH}")
 
@@ -1369,8 +1373,9 @@ class TestHwRowE2E(unittest.TestCase):
             self.assertNotEqual(res_brick_diff.returncode, 0)
             self.assertIn("FAIL", res_brick_diff.stdout)
 
-            # 3. Forged PASS with stopped AppleCpuFreqPep + non-zero entry_trace_status MUST FAIL!
+            # 3. Forged PASS with stopped dynamically-named AppleCpuFreq*Pep + non-zero status MUST FAIL!
             pep_fail = copy.deepcopy(v2_healthy)
+            pep_fail["subsystems"]["platform_subsystems"]["smc_power"]["services"][0]["name"] = "AppleCpuFreqBoardPep"
             pep_fail["subsystems"]["platform_subsystems"]["smc_power"]["services"][0]["state"] = "Stopped"
             pep_fail["subsystems"]["platform_subsystems"]["smc_power"]["services"][0]["entry_trace_status"] = -1073741637
             pep_fail["subsystems"]["platform_subsystems"]["smc_power"]["status"] = "PASS"
@@ -1380,16 +1385,16 @@ class TestHwRowE2E(unittest.TestCase):
             p_pep.write_text(json.dumps(pep_fail), encoding="utf-8")
 
             res_pep = run_hw_row(str(p_pep), "--strict")
-            self.assertNotEqual(res_pep.returncode, 0, "stopped AppleCpuFreqPep w/ non-zero status must FAIL")
+            self.assertNotEqual(res_pep.returncode, 0, "stopped AppleCpuFreq*Pep w/ non-zero status must FAIL")
             self.assertIn("**Tested:** FAIL |", res_pep.stdout)
 
             # 4. Wi-Fi polling fallback (irq_live=0 while Up) emits WARN (not hard FAIL)
-            #    and passes --reject-leaks cleanly, surfacing warning in sanitized JSON.
+            #    and passes --reject-leaks cleanly, including PS 5.1 scalar string flags.
             wifi_poll = copy.deepcopy(v2_healthy)
             wifi_poll["subsystems"]["networking"]["status"] = "WARN"
             wifi_poll["subsystems"]["networking"]["wifi_interrupt"]["irq_live"] = 0
             wifi_poll["subsystems"]["networking"]["wifi_interrupt"]["status"] = "WARN"
-            wifi_poll["subsystems"]["networking"]["wifi_interrupt"]["flags"] = ["wifi_polling_fallback"]
+            wifi_poll["subsystems"]["networking"]["wifi_interrupt"]["flags"] = "wifi_polling_fallback"
             p_poll = tdir / "v2-wifi-poll.json"
             p_poll.write_text(json.dumps(wifi_poll), encoding="utf-8")
 
@@ -1398,9 +1403,30 @@ class TestHwRowE2E(unittest.TestCase):
             parsed_poll = json.loads(res_poll.stdout)["reports"][0]
             self.assertEqual(parsed_poll["verdict"]["status"], "PASS")
             self.assertTrue(
-                any("wifi" in w.lower() or "network" in w.lower() for w in parsed_poll["verdict"]["warnings"]),
-                f"expected networking/wifi warning in {parsed_poll['verdict']}",
+                any("wifi_polling_fallback" in w for w in parsed_poll["verdict"]["warnings"]),
+                f"expected intact wifi_polling_fallback warning in {parsed_poll['verdict']}",
             )
+
+            # 5. Diff baseline (GSIV IRQ PASS) vs candidate (polling fallback WARN) MUST flag regression -> FAIL!
+            res_irq_diff = run_hw_row("--baseline", str(p_ok), "--candidate", str(p_poll), "--strict")
+            self.assertNotEqual(res_irq_diff.returncode, 0, "Wi-Fi GSIV IRQ degradation must FAIL --strict diff")
+            self.assertIn("FAIL", res_irq_diff.stdout)
+            self.assertIn("Wi-Fi IRQ", res_irq_diff.stdout)
+
+            res_irq_diff_j = run_hw_row("--baseline", str(p_ok), "--candidate", str(p_poll), "--format", "json")
+            self.assertEqual(res_irq_diff_j.returncode, 0)
+            irq_diff_obj = json.loads(res_irq_diff_j.stdout)
+            self.assertEqual(irq_diff_obj["verdict"], "FAIL")
+            self.assertTrue(
+                any("wifi" in r.lower() or "gsiv" in r.lower() for r in irq_diff_obj["regressions"]),
+                f"expected Wi-Fi GSIV regression in {irq_diff_obj['regressions']}",
+            )
+
+            # Reverse diff (polling WARN -> GSIV PASS) must PASS and report improvement
+            res_irq_imp = run_hw_row("--baseline", str(p_poll), "--candidate", str(p_ok), "--strict")
+            self.assertEqual(res_irq_imp.returncode, 0, f"stderr={res_irq_imp.stderr}")
+            self.assertIn("PASS", res_irq_imp.stdout)
+            self.assertIn("restored", res_irq_imp.stdout.lower())
 
 
 if __name__ == "__main__":
