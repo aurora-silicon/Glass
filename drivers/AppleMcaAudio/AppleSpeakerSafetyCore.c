@@ -264,6 +264,43 @@ const struct ntasi_spksafe_speaker_cfg
     },
 };
 
+/*
+ * 16" MacBook Pro (== speakersafetyd conf/apple/j316.conf, which j416.conf is a
+ * symlink to, at the MIT-licensed revision named in LICENSES.md).  Same order,
+ * channels and scales as above; only the drivers differ.
+ */
+#define NTASI_SPKSAFE_J316_WOOFER(label, chan) {                    \
+        .name = (label), .group = 1u,                               \
+        .tr_coil_mdeg_per_w = 23000, .tr_magnet_mdeg_per_w = 40000, \
+        .tau_coil_ms = 5600, .tau_magnet_ms = 197250,               \
+        .t_limit_mdeg = 140000, .t_headroom_mdeg = 10000,           \
+        .z_nominal_mohm = 3600,                                     \
+        .is_scale_milli = 3750, .vs_scale_milli = 14000,            \
+        .is_chan = (chan), .vs_chan = (chan) + 1u,                  \
+    }
+#define NTASI_SPKSAFE_J316_TWEETER(label, chan) {                   \
+        .name = (label), .group = 0u,                               \
+        .tr_coil_mdeg_per_w = 45000, .tr_magnet_mdeg_per_w = 50000, \
+        .tau_coil_ms = 1300, .tau_magnet_ms = 73260,                \
+        .t_limit_mdeg = 140000, .t_headroom_mdeg = 10000,           \
+        .z_nominal_mohm = 3600,                                     \
+        .is_scale_milli = 3750, .vs_scale_milli = 14000,            \
+        .is_chan = (chan), .vs_chan = (chan) + 1u,                  \
+    }
+
+const struct ntasi_spksafe_speaker_cfg
+    ntasi_spksafe_j316_speakers[NTASI_SPKSAFE_SPEAKER_COUNT] = {
+    [NTASI_SPKSAFE_LEFT_WOOFER_1]  = NTASI_SPKSAFE_J316_WOOFER("Left Woofer 1", 0u),
+    [NTASI_SPKSAFE_RIGHT_WOOFER_1] = NTASI_SPKSAFE_J316_WOOFER("Right Woofer 1", 2u),
+    [NTASI_SPKSAFE_LEFT_TWEETER]   = NTASI_SPKSAFE_J316_TWEETER("Left Tweeter", 4u),
+    [NTASI_SPKSAFE_RIGHT_TWEETER]  = NTASI_SPKSAFE_J316_TWEETER("Right Tweeter", 6u),
+    [NTASI_SPKSAFE_LEFT_WOOFER_2]  = NTASI_SPKSAFE_J316_WOOFER("Left Woofer 2", 8u),
+    [NTASI_SPKSAFE_RIGHT_WOOFER_2] = NTASI_SPKSAFE_J316_WOOFER("Right Woofer 2", 10u),
+};
+
+#undef NTASI_SPKSAFE_J316_WOOFER
+#undef NTASI_SPKSAFE_J316_TWEETER
+
 /* ======================================================================== */
 /*  Model                                                                   */
 /* ======================================================================== */

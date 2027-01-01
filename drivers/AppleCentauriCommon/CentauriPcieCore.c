@@ -91,6 +91,7 @@ static void snapshot(struct cen_pcie *p,uint16_t exp,uint32_t endpoint) {
     n++;if(!rd(p,CEN_PAD,0,0,4,&v))p->snap[n]=v;
     p->snap[15]=endpoint;p->snapped=1;
 }
+static int cycle(struct cen_pcie *p,int (*reset_held)(void *));
 int cen_pcie_init(struct cen_pcie *p,const struct cen_pcie_io *io) {
     uint32_t id,link;uint16_t exp;
     if(!p || !io || !io->read || !io->write || !io->delay_us || p->ready)return -1;
@@ -101,8 +102,12 @@ int cen_pcie_init(struct cen_pcie *p,const struct cen_pcie_io *io) {
     p->step=3;if(cap(p,3,0x10,&exp) || !exp || rd(p,CEN_ECAM,3,exp+0x12,2,&link))return -1;
     /* Linux uses one lane when the width is not valid (link down). */
     p->last=link;link=(link>>4)&63;p->lanes=link && link<=16?(1u<<link)-1:1;
-    p->step=4;if(rd(p,CEN_ECAM,0,0,4,&id))return -1;p->last=id;
-    if(identify(p,0)) {
+    /* A confirmed PERST clamp already tells us the endpoint cannot answer. */
+    int held=(p->pad&15u)==2u;
+    p->step=4;id=UINT32_MAX;
+    if(!held && rd(p,CEN_ECAM,0,0,4,&id))return -1;
+    p->last=id;
+    if(held || identify(p,0)) {
         /* Aura hands off with the link up, but on J813 the endpoint has
          * stopped answering by the time Windows starts this driver (N1-09),
          * and an earlier quarantine leaves it held in reset. Record the
@@ -112,8 +117,8 @@ int cen_pcie_init(struct cen_pcie *p,const struct cen_pcie_io *io) {
          * ready set so the release path's global drain reasserts PERST. */
         snapshot(p,exp,id);
         /* Prefer EL2: on N1-09 the in-driver PERST cycle could not retrain
-         * the link, while Aura's handoff sequence (with the SMC N1 reset that
-         * this driver has no access to) brings it up from cold. */
+         * the link, while Aura's handoff sequence brings it up from cold.
+         * On a clamped NV2 restart the bus has already checked EL2. */
         int alive=0;
         if(p->io.relink) {
             int r=p->io.relink(p->io.context,p->relink_info);
@@ -122,7 +127,7 @@ int cen_pcie_init(struct cen_pcie *p,const struct cen_pcie_io *io) {
         }
         if(!alive) {
             p->recovery=1;p->ready=1;p->link_up=0;
-            if(cen_pcie_cycle(p))return -1;
+            if(cycle(p,held?p->reset_held:NULL))return -1;
             p->recovery=2;p->ready=0;p->step=4;
         }
     }
@@ -175,7 +180,7 @@ verify:
     DO(soft(p,waitbits(p,CEN_PORT,0,0x208,4,0x1000,0,200000),CEN_ADV_LINK_DOWN));
     return 0;
 }
-int cen_pcie_cycle(struct cen_pcie *p) {
+static int cycle(struct cen_pcie *p,int (*reset_held)(void *)) {
     static const uint32_t reset[][2]={{0x88,0x110},{0x100,UINT32_MAX},{0x148,UINT32_MAX},
         {0x210,UINT32_MAX},{0x80,0},{0x84,0},{0x104,0xfffffff0},{0x124,0x100},
         {0x16c,0},{0x13c,0},{0x800,0x00100100},{0x808,0x001001ff},{0x82c,0x00010000}};
@@ -183,6 +188,7 @@ int cen_pcie_cycle(struct cen_pcie *p) {
     unsigned i;uint32_t v;
     if(!p || !p->ready || p->failed)return -1;
     DO(clamp(p));
+    if(reset_held)DO(reset_held(p->io.context));
     p->step=50;DO(rd(p,CEN_PHY,0,0,4,&v)); /* Linux posts this PHY read. */
     DO(soft(p,waitbits(p,CEN_PORT,0,0xa8,4,3,0,10000),CEN_ADV_PIPE_IDLE));
     DO(change(p,CEN_PORT,0,0x82c,0,1u<<24));
@@ -226,8 +232,13 @@ int cen_pcie_cycle(struct cen_pcie *p) {
     p->step=58;DO(assign(p,0));
     /* Linux returns the Control function to D0 after restoring it. */
     if(p->pm[0]){DO(wr(p,CEN_ECAM,0,p->pm[0]+4,2,0));p->io.delay_us(p->io.context,10000);}
-    p->msi_multi=1; /* every later cen_pcie_prepare enables 32 vectors, as Linux IPC start */
+    /* A board reset returns to ROM. Only the later firmware cycle
+     * transitions from the single boot vector to 32 IPC vectors. */
+    p->msi_multi=reset_held?0u:1u;
     p->step=59;return 0;
+}
+int cen_pcie_cycle(struct cen_pcie *p) {
+    return cycle(p,NULL);
 }
 /* Cold certificate without a port cycle: link up, the Control function
  * identifies, and every present function has bus mastering clear. With ROM
@@ -261,17 +272,21 @@ int cen_pcie_prepare(struct cen_pcie *p,unsigned f,uint64_t address) {
     if(p->pm[f]){DO(wr(p,CEN_ECAM,f,p->pm[f]+4,2,0));p->io.delay_us(p->io.context,10000);}
     DO(rd(p,CEN_ECAM,f,4,2,&command));DO(checked_write(p,f,4,2,command|6,7));return 0;
 }
+/* Function -1 drains the whole chip through PERST. A single radio only loses bus
+ * mastering and MSI, and its pending transactions run out. This driver does not
+ * take that as proof that its DMA has ended, so the result is always -1 and the
+ * caller keeps the memory until the chip drain. The radio gets no function
+ * reset: its firmware is still running, and on J815 the function did not
+ * identify 100 ms after one. */
 int cen_pcie_quiet(struct cen_pcie *p,int function) {
-    unsigned f;uint32_t capabilities,control,flags;uint16_t exp;
+    unsigned f;uint32_t control,flags;uint16_t exp;
     if(!p || !p->ready)return -1;
     if(function<0)return clamp(p);
     f=(unsigned)function;if(f<1 || f>2 || p->failed || p->clamped || identify(p,f))return -1;
-    exp=p->pcie[f];if(!exp || rd(p,CEN_ECAM,f,exp+4,4,&capabilities) || !(capabilities&(1u<<28)))return -1;
+    exp=p->pcie[f];if(!exp)return -1;
     DO(rd(p,CEN_ECAM,f,4,2,&control));DO(wr(p,CEN_ECAM,f,4,2,control&~4u));
     if(p->msi[f]){DO(rd(p,CEN_ECAM,f,p->msi[f]+2,2,&flags));DO(wr(p,CEN_ECAM,f,p->msi[f]+2,2,flags&~1u));}
     DO(waitbits(p,CEN_ECAM,f,exp+10,2,0x20,0,1000000));
-    DO(rd(p,CEN_ECAM,f,exp+8,2,&control));DO(wr(p,CEN_ECAM,f,exp+8,2,control|0x8000));
-    p->io.delay_us(p->io.context,100000);DO(identify(p,f));
-    DO(waitbits(p,CEN_ECAM,f,4,2,4,0,100000));return 0;
+    return -1;
 }
 #undef DO

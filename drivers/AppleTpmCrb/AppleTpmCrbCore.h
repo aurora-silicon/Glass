@@ -290,7 +290,7 @@ size_t ntasi_tpm_acpi_build_tpm2(uint64_t locality_base, uint8_t *out,
  * every other device.
  *
  * Descriptor bytes: 8a 2b 00 | 00 (memory) | 0c (general flags) |
- * 01 (type flags: read/write, non-cacheable, memory, not static) |
+ * 01 (type flags: read/write, non-cacheable, memory, static type) |
  * granularity 0 (8) | minimum (8) | maximum (8) | translation 0 (8) |
  * length (8) | end tag 79 00.
  */

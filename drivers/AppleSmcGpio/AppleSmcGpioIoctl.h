@@ -11,3 +11,8 @@
  */
 
 #include "../../common/smc/AppleSmcDiagProtocol.h"
+
+/* Internal device control, kernel clients only. No pin, key, value or
+ * timing parameters. Not part of the public SMC diagnostic protocol. */
+#define IOCTL_INTERNAL_APPLE_SMC_N1_RESET \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x941, METHOD_BUFFERED, FILE_ANY_ACCESS)

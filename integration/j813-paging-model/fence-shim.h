@@ -73,6 +73,7 @@ typedef uint64_t D3DGPU_VIRTUAL_ADDRESS;
 #define STATUS_INVALID_ADDRESS ((NTSTATUS)0xC0000141L)
 #define STATUS_REVISION_MISMATCH ((NTSTATUS)0xC0000059L)
 #define STATUS_RETRY ((NTSTATUS)0xC000022DL)
+#define STATUS_WORKING_SET_QUOTA ((NTSTATUS)0xC00000A1L)
 #define STATUS_IO_TIMEOUT ((NTSTATUS)0xC00000B5L)
 #define STATUS_NOT_FOUND ((NTSTATUS)0xC0000225L)
 #define STATUS_TIMEOUT ((NTSTATUS)0x00000102L)
@@ -343,6 +344,7 @@ struct _AGXW_ADAPTER {
     volatile LONG ResubmissionCompletedCount, ResubmissionLastFence, PreemptTransactionInvariantFailures;
     /* DxgkDdiSubmitCommand's census. */
     volatile LONG SubmitStopping, SubmitInFlight;
+    LONG PriorEventRetirementEvent;
     volatile LONG LegacySubmitDiagEntryCount, LegacySubmitDiagFlags, LegacySubmitDiagNode, LegacySubmitDiagEngine,
         LegacySubmitDiagSegment, LegacySubmitDiagDmaSize, LegacySubmitDiagStart, LegacySubmitDiagEnd,
         LegacySubmitDiagPrivateSize, LegacySubmitDiagPrivateStart, LegacySubmitDiagPrivateEnd,

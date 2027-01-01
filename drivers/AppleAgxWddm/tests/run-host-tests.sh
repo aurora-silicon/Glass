@@ -698,6 +698,7 @@ build_and_run agxw-queue \
     -I "$root/legacy-cores/agx-cmdstream-core" \
     "$root/core/agxw_queue.c" \
     "$root/legacy-cores/agx-cmdstream-core/agx_heap.c" \
+    "$root/legacy-cores/agx-cmdstream-core/agx_vm_heap.c" \
     "$root/legacy-cores/agx-cmdstream-core/agx_heap_set.c" \
     "$root/legacy-cores/agx-cmdstream-core/agx_cmdstream.c" \
     "$root/legacy-cores/agx-cmdstream-core/agx_queue.c" \
@@ -1010,6 +1011,7 @@ if command -v clang >/dev/null 2>&1; then
         -I "$root/legacy-cores/agx-cmdstream-core" \
         "$root/core/agxw_queue.c" \
         "$root/legacy-cores/agx-cmdstream-core/agx_heap.c" \
+        "$root/legacy-cores/agx-cmdstream-core/agx_vm_heap.c" \
         "$root/legacy-cores/agx-cmdstream-core/agx_heap_set.c" \
         "$root/legacy-cores/agx-cmdstream-core/agx_cmdstream.c" \
         "$root/legacy-cores/agx-cmdstream-core/agx_queue.c" \

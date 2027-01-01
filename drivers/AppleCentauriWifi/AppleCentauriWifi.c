@@ -92,6 +92,7 @@ static NTSTATUS WifiDisplayStateCallback(
     return STATUS_SUCCESS;
 }
 
+static VOID WifiWakeQueue(WIFI_DEVICE *W, BOOLEAN Receive);
 static BOOLEAN WifiStandbyQuiet(PVOID Context, BOOLEAN Enter) {
     WIFI_DEVICE *w = (WIFI_DEVICE *)Context;
     KIRQL irql;
@@ -109,6 +110,9 @@ static BOOLEAN WifiStandbyQuiet(PVOID Context, BOOLEAN Enter) {
             WifiDataLockRelease(w, irql);
             WdfWaitLockRelease(w->Bus.Lock);
         }
+        /* Timers and DataDrain are now stopped; wake TX if backpressured so
+         * frames still sitting in the OS ring drain instead of stalling NDIS. */
+        WifiWakeQueue(w, FALSE);
         return TRUE;
     }
     InterlockedExchange(&w->Bus.StandbyQuiet, 0);
@@ -174,14 +178,11 @@ static VOID WifiWakeQueue(WIFI_DEVICE *W, BOOLEAN Receive) {
     volatile LONG *enabled = Receive ? &W->RxNotify : &W->TxNotify;
     KeAcquireSpinLock(&W->QueueLock, &irql);
     queue = Receive ? W->RxQueue : W->TxQueue;
-    if (queue && InterlockedCompareExchange(enabled, 0, 1) == 1) WdfObjectReference(queue);
-    else queue = NULL;
-    KeReleaseSpinLock(&W->QueueLock, irql);
-    if (queue) {
+    if (queue && InterlockedCompareExchange(enabled, 0, 1) == 1) {
         if (Receive) NetRxQueueNotifyMoreReceivedPacketsAvailable(queue);
         else NetTxQueueNotifyMoreCompletedPacketsAvailable(queue);
-        WdfObjectDereference(queue);
     }
+    KeReleaseSpinLock(&W->QueueLock, irql);
 }
 static ULONG WifiAge(UINT64 Base, UINT64 Then) { return Then && Base >= Then ? (ULONG)(Base - Then) : MAXULONG; }
 static ULONG WifiPair(CEN_DEVICE *C, ULONG A1, USHORT R1, ULONG A2, USHORT R2) {
@@ -356,7 +357,7 @@ VOID WifiQueueStart(NETPACKETQUEUE Queue) {
     q->Cancelled = FALSE;
     KeAcquireSpinLock(&w->QueueLock, &irql);
     if (q->Receive) { w->RxQueue = Queue; InterlockedExchange(&w->RxActive, 1); }
-    else { w->TxQueue = Queue; InterlockedExchange(&w->TxActive, 1); }
+    else { w->TxQueue = Queue; InterlockedExchange(&w->TxActive, 1); InterlockedExchange(&w->TxBackpressured, 0); }
     InterlockedExchange(&w->DatapathDown, 0);
     KeReleaseSpinLock(&w->QueueLock, irql);
 }
@@ -364,16 +365,22 @@ VOID WifiQueueStop(NETPACKETQUEUE Queue) {
     WIFI_QUEUE *q = WifiQueueGet(Queue); WIFI_DEVICE *w = q->Device; KIRQL irql;
     KeAcquireSpinLock(&w->QueueLock, &irql);
     if (q->Receive) { w->RxQueue = NULL; InterlockedExchange(&w->RxActive, 0); InterlockedExchange(&w->RxNotify, 0); }
-    else { w->TxQueue = NULL; InterlockedExchange(&w->TxActive, 0); InterlockedExchange(&w->TxNotify, 0); }
+    else { w->TxQueue = NULL; InterlockedExchange(&w->TxActive, 0); InterlockedExchange(&w->TxNotify, 0); InterlockedExchange(&w->TxBackpressured, 0); }
     if (!w->RxQueue && !w->TxQueue) InterlockedExchange(&w->DatapathDown, 1);
     KeReleaseSpinLock(&w->QueueLock, irql);
     WifiStopMark(w, q->Receive ? 0x31 : 0x32); /* EvtPacketQueueStop runs at PASSIVE_LEVEL. */
 }
 VOID WifiNotify(NETPACKETQUEUE Queue, BOOLEAN Enabled) {
     WIFI_QUEUE *q = WifiQueueGet(Queue);
-    InterlockedExchange(q->Receive ? &q->Device->RxNotify : &q->Device->TxNotify, Enabled);
-    /* The passive poll is the interrupt source for this untested version.
-     * Its next tick rechecks after arming and notifies at most once. */
+    WIFI_DEVICE *w = q->Device;
+    InterlockedExchange(q->Receive ? &w->RxNotify : &w->TxNotify, Enabled);
+    /* If StandbyQuiet entered after WifiAdvanceTx hit backpressure and before
+     * NetAdapterCx armed notifications here, the poll timers are already
+     * stopped: wake the TX queue once so StandbyQuiet can drain the ring. */
+    if (!q->Receive && Enabled &&
+        InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0) &&
+        InterlockedCompareExchange(&w->TxBackpressured, 0, 0))
+        WifiWakeQueue(w, FALSE);
 }
 VOID WifiCancel(NETPACKETQUEUE Queue) {
     WIFI_QUEUE *q = WifiQueueGet(Queue);
@@ -382,6 +389,7 @@ VOID WifiCancel(NETPACKETQUEUE Queue) {
     NET_RING *fragments = NetRingCollectionGetFragmentRing(rings);
     ULONG i;
     q->Cancelled = TRUE;
+    if (!q->Receive) InterlockedExchange(&q->Device->TxBackpressured, 0);
     for (i = packets->BeginIndex; i != packets->EndIndex; i = NetRingIncrementIndex(packets, i))
         NetRingGetPacketAtIndex(packets, i)->Ignore = 1;
     packets->BeginIndex = packets->NextIndex = packets->EndIndex;
@@ -569,9 +577,18 @@ VOID WifiAdvanceTx(NETPACKETQUEUE Queue) {
             packets->BeginIndex = packets->NextIndex = index;
             fragments->BeginIndex = fragments->NextIndex = fragmentEnd;
             if (directPosted) WifiKickDataTimer(w);
-            return;
+            if (index == packets->EndIndex) {
+                InterlockedExchange(&w->TxBackpressured, 0);
+                return;
+            }
+            InterlockedExchange(&w->TxBackpressured, 1);
+            /* If StandbyQuiet entered while we held DataLock and hit fast-path
+             * backpressure, fall through to drain the rest of the OS ring now. */
+            if (!InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0))
+                return;
+        } else {
+            WifiDataLockRelease(w, irql);
         }
-        WifiDataLockRelease(w, irql);
     }
     while (index != packets->EndIndex) {
         NET_PACKET *packet = NetRingGetPacketAtIndex(packets, index);
@@ -595,9 +612,14 @@ VOID WifiAdvanceTx(NETPACKETQUEUE Queue) {
             LONG port = InterlockedCompareExchange(&w->Port, 0, 0);
             BOOLEAN eapol = WifiIsEapol(q->Packet.Bytes, length);
             if (port == CenPortOpen || (port == CenPortEapolOnly && eapol)) {
-                if (!CenFifoPush(&w->Tx, q->Packet.Bytes, length)) break;
-                pushed = TRUE;
-                if (eapol) {
+                BOOLEAN queued = CenFifoPush(&w->Tx, q->Packet.Bytes, length);
+                /* In standby nothing empties the FIFO before the wake. Drop
+                 * the frame, as if out of range: NDIS writes a full live dump
+                 * for a frame it does not get back. */
+                if (!queued && !InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0)) break;
+                if (queued) pushed = TRUE;
+                else packet->Ignore = 1;
+                if (queued && eapol) {
                     InterlockedIncrement(&w->Gate.EapolTxAccepted);
                     (void)InterlockedCompareExchange64(&w->Gate.FirstEapolTxAcceptTime, (LONG64)CenNow(), 0);
                 }
@@ -609,6 +631,22 @@ VOID WifiAdvanceTx(NETPACKETQUEUE Queue) {
         /* Ownership transfers after copying into bounded driver storage.
          * Firmware completion statistics are recorded separately. */
         fragmentEnd = fi; index = NetRingIncrementIndex(packets, index);
+    }
+    if (index != packets->EndIndex) {
+        InterlockedExchange(&w->TxBackpressured, 1);
+        if (InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0)) {
+            while (index != packets->EndIndex) {
+                NET_PACKET *packet = NetRingGetPacketAtIndex(packets, index);
+                ULONG fi = packet->FragmentIndex, count = packet->FragmentCount;
+                while (count--) fi = NetRingIncrementIndex(fragments, fi);
+                packet->Ignore = 1;
+                fragmentEnd = fi;
+                index = NetRingIncrementIndex(packets, index);
+            }
+            InterlockedExchange(&w->TxBackpressured, 0);
+        }
+    } else {
+        InterlockedExchange(&w->TxBackpressured, 0);
     }
     packets->BeginIndex = packets->NextIndex = index;
     fragments->BeginIndex = fragments->NextIndex = fragmentEnd;
@@ -1210,10 +1248,11 @@ NTSTATUS WifiEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
     DECLARE_CONST_UNICODE_STRING(faultName, L"AppleCentauriWifiFaultV1");
     WIFI_DEVICE *w = WifiGet(Device); NTSTATUS status; ULONG record[9], stage, fault[72], count = 0;
     if (w->WarmSuspended && Previous == WdfPowerDeviceD3) {
-        BOOLEAN alive;
+        BOOLEAN alive, faulted;
         w->WarmSuspended = FALSE;
         WdfWaitLockAcquire(w->Bus.Lock, NULL);
         alive = w->Ready && !w->Bus.Faulted && !InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0) && CenHealthy(&w->Bus);
+        faulted = w->Bus.Faulted;
         WdfWaitLockRelease(w->Bus.Lock);
         if (alive) {
             InterlockedExchange(&w->Stopping, 0);
@@ -1224,7 +1263,7 @@ NTSTATUS WifiEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
                 WdfTimerStart(w->DataTimer, WDF_REL_TIMEOUT_IN_US(w->Tune.DataIdleUs));
             return STATUS_SUCCESS;
         }
-        CenRequestRecovery(&w->Bus, CEN_RECOVERY_RESUME, FALSE);
+        CenRequestRecovery(&w->Bus, faulted ? CEN_RECOVERY_FAULT : CEN_RECOVERY_RESUME, FALSE);
         return STATUS_DEVICE_NOT_READY;
     }
     if (w->DataReady) {
@@ -1232,8 +1271,12 @@ NTSTATUS WifiEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
          * the function again and the bus has clamped the N1, so touch nothing
          * (AppleCentauriCommon/BUS.md S2, S3). The bus restart reloads the
          * firmware and enumerates this radio again; ask for it in case only
-         * this radio was powered down (a no-op once the bus has queued it). */
-        if (Previous == WdfPowerDeviceD3) CenRequestRecovery(&w->Bus, CEN_RECOVERY_RESUME, FALSE);
+         * this radio was powered down (a no-op once the bus has queued it).
+         * A radio that had failed before the sleep stays under the bus's
+         * limit (B2). */
+        if (Previous == WdfPowerDeviceD3)
+            CenRequestRecovery(&w->Bus, (w->RecoveryRequested || w->FaultBeforeStop) ?
+                               CEN_RECOVERY_FAULT : CEN_RECOVERY_RESUME, FALSE);
         return STATUS_DEVICE_NOT_READY;
     }
     WdfWaitLockAcquire(w->Bus.Lock, NULL);
@@ -1295,18 +1338,24 @@ NTSTATUS WifiExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
      * the worker takes Bus.Lock itself, so this runs without it held. */
     if (w->Cx.Worker) WdfWorkItemFlush(w->Cx.Worker);
     WifiStopMark(w, 0x13);
+    WdfWaitLockAcquire(w->Bus.Lock, NULL);
     if (Target == WdfPowerDeviceD3 &&
         WdfDeviceGetSystemPowerAction(Device) != PowerActionHibernate &&
         WdfDeviceGetSystemPowerAction(Device) != PowerActionShutdownOff &&
         w->Ready && !w->Bus.Faulted && !InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0)) {
         /* Warm S0ix: timers are stopped so DRIPS is clean, while N1 stays live. */
         w->WarmSuspended = TRUE;
+        w->FaultBeforeStop = FALSE;
+        WdfWaitLockRelease(w->Bus.Lock);
         WifiStopMark(w, 0x16);
         return STATUS_SUCCESS;
     }
     w->WarmSuspended = FALSE;
-    WdfWaitLockAcquire(w->Bus.Lock, NULL); w->Ready = FALSE; WifiLink(w, FALSE); WifiPortClose(w);
+    w->Ready = FALSE; WifiLink(w, FALSE); WifiPortClose(w);
     if (w->PortDirty) portCount = WifiPortSnapshot(w, port);
+    /* The stop itself can fault a healthy lease. Preserve only an earlier
+     * fault, including one the recovery worker has not reported yet. */
+    w->FaultBeforeStop = w->Bus.Faulted;
     status = CenStop(&w->Bus); WdfWaitLockRelease(w->Bus.Lock);
     if (portCount) WifiRecord(Device, &portName, port, portCount);
     WifiStopMark(w, NT_SUCCESS(status) ? 0x14 : 0x15);

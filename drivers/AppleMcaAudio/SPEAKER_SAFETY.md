@@ -120,7 +120,7 @@ Speakers are grouped (`group = 0` tweeters, `group = 1` woofers) and every
 speaker in a group receives the group's **worst** gain, so a stereo pair cannot
 drift apart in level.
 
-### 2.3 The J414 constants
+### 2.3 The J414 and J416 constants
 
 ```ini
 [Globals]                      [Speaker/... woofers]      [... tweeters]
@@ -134,6 +134,22 @@ link_gains   = True            z_nominal  = 3.20          3.20
 uclamp_max   = 64              is_scale   = 3.75          3.75
                                vs_scale   = 14            14
 ```
+
+The 16" MacBook Pros have different drivers, `conf/apple/j316.conf` (which
+`j416.conf` links to). Globals, limits, scales and channels are the same; these
+differ:
+
+| | woofers | tweeters |
+|---|---|---|
+| tr_coil | 23.00 | 45.00 |
+| tr_magnet | 40.00 | 50.00 |
+| tau_coil | 5.60 | 1.30 |
+| tau_magnet | 197.25 | 73.26 |
+| z_nominal | 3.60 | 3.60 |
+
+`AppleMcaSafetyStart()` picks the set with the board check that also picks the
+DSP profile, so J316, J416 and J516 get these and everything else gets the J414
+set.
 
 Channel map (`is_chan`/`vs_chan`) is exactly `imon_slot/2` and `vmon_slot/2`
 from the device tree — two unrelated sources agreeing, so the slot assignment

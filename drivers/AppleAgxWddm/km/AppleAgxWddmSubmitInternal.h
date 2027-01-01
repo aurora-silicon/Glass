@@ -36,6 +36,8 @@
 #define AGXW_SUBMIT_PHYSICAL_ADDRESS_LIMIT (UINT64_C(1) << 48)
 #define AGXW_SUBMIT_ASC_RETRY_BUDGET_100NS (200ull * 10ull * 1000ull)
 #define AGXW_SUBMIT_ASC_RETRY_DELAY_100NS (1ll * 10ll * 1000ll)
+/* Leave half the default two-second TDR interval for actual GPU recovery. */
+#define AGXW_SUBMIT_HEAP_WAIT_BUDGET_100NS (1000ull * 10ull * 1000ull)
 /*
  * Hardware A/B for the first non-progress point measured on .244.  The
  * firmware consumed {InitBuffer, RunVertex}, but neither vertex timestamp nor

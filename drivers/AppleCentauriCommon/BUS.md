@@ -33,12 +33,15 @@ receive the existing platform interface and a read-only PCI identity interface.
   does not require are recorded, not required; see
   [the J813 port cycle note](../../docs/j813-n1-port-cycle.md).
 - Clearing BME or seeing Transactions Pending clear alone is not a DMA-drain
-  certificate. A per-radio drain requires advertised PCIe FLR completion; if
-  unavailable, fail closed without resetting the sibling. Global drain uses
-  asserted PERST (GPIO readback) with the root port's command register and
-  secondary bus cleared (readback). Link-down indicators are evidence only: on
-  J813 hardware `PORT+0x804` bit 2 did not clear in time. No silent fallback
-  or sleep-only reclamation is permitted.
+  certificate. Stopping one radio therefore clears its BME and MSI enable, waits
+  for its pending transactions and still reports failure, so its memory stays
+  pinned until the global drain. The radio gets no function reset: its firmware
+  is still running, Linux sends none when it stops a radio, and on J815 the
+  function did not identify 100 ms after one. Global drain uses asserted PERST
+  (GPIO readback) with the root port's command register and secondary bus
+  cleared (readback). Link-down indicators are evidence only: on J813 hardware
+  `PORT+0x804` bit 2 did not clear in time. No silent fallback or sleep-only
+  reclamation is permitted.
 - Child PDOs must be bound before publishing the platform interface. Removal
   must stop new queries, retain outstanding interface users, and keep MMIO and
   DMA resources pinned when the provider cannot stop safely.
@@ -75,7 +78,11 @@ back exactly as it was written to the image.
 - S4. The function-0 (Control) firmware keeps DMA running into its buffers
   while the image is written, so the image holds pages that changed under
   it. The bus D3 must clamp the whole N1 (PERST plus root port) the way
-  release does, after the radios have quieted their functions.
+  release does, after the radios have quieted their functions. A radio that
+  stops on its own leaves the core failed (quarantined); the Control firmware
+  runs on, so the clamp must not depend on a healthy core. Seen on J815, before
+  a hibernation or a shutdown: a D3 with the core in that state had no clamp.
+  `tests/e2e/centauri-bus-sleep.py` runs the D3 and D0 callbacks.
 - S5. The restart is spent against the crash-recovery budget (three per
   hour); a user who hibernates three times in an hour keeps Wi-Fi off. The
   resume restart must not count against that budget, and it is still at
@@ -87,12 +94,19 @@ back exactly as it was written to the image.
   sent from D0. Aura serves N1 calls on the boot CPU only, and old images
   answer INVALID. The relink belongs to prepare (`Relink`, probed and
   pinned), which the restart runs.
-- S8. Resume after the first start failed (phase never reached READY): there
-  is nothing to reload; D0 keeps reporting not-ready as before, without a
-  restart loop.
+- S8. Resume after the first start failed: there is nothing to reload. The
+  start fails in prepare then, and WDF releases such a device without ever
+  calling D0 or D3. A D0 without a D3 before it still reports not-ready if the
+  core is not ready, without a restart loop.
 - S9. The clamp in D3 fails (PERST readback): the bus records it and still
   requests the restart on D0; release then retries the drain and keeps the
   pages pinned if it fails again (the existing rule above).
+- S10. One radio is stopped (Bluetooth disabled in Device Manager), the other
+  one runs, and the system goes through a warm D3. The core is failed since
+  that stop, but the chip is up. A D0 that reports not-ready takes the running
+  radio away until the next start of Windows. D3 therefore leaves the chip up
+  as for a healthy core, and D0 looks at the chip: alive means go on, anything
+  else means one reload.
 
 ## Restart budget (failure model written before the change)
 
@@ -105,7 +119,11 @@ firmware keeps failing does not reload the chip for ever.
 - B2. Not counting those must not open a way around the limit. Every restart
   that nobody asked for comes with FAULT, START or TEST, and a reason the bus
   does not know counts too. A restart that is not counted must not push the
-  time of a counted one out of the record.
+  time of a counted one out of the record. A radio that had failed before a
+  sleep, was refused and asks again after it asks with FAULT, not RESUME:
+  otherwise every wake-up reloads the chip, and the other radio with it. A
+  Bluetooth that never worked does not ask at all: it would use up the limit
+  and take Wi-Fi down for nothing.
 - B3. After three faults the limit refuses the radio, and off and on is all the
   user can do. That has to work.
 - B4. Two requests in one start, in any order, give one restart.
@@ -146,12 +164,29 @@ the authorized image. No firmware, hash default or identity is bundled.
 
 The PCIe engine validates complete 64-bit BAR sizing, capability-list bounds,
 bridge windows, and readback of BAR/MSI/BME programming. It does not use BME
-clear alone to authorize frees. Per-radio drain requires advertised FLR;
-global drain asserts PERST and records the link and port indicators in
+clear alone to authorize frees. A stopped radio keeps its memory until the
+global drain, which asserts PERST and records the link and port indicators in
 `cen_pcie.advisory`. These are implemented protocols, not hardware-proven
 quiescence claims. Each start writes `AppleCentauriBusStartV1` (12 ULONGs,
 magic `CBS1`: phase, status, PCIe step, last wait value, advisory mask, GPIO
 pad, lanes, core phase, core error, flags, handoff pad) to the device key.
+
+When PERST is held on T8142 and Aura acknowledges a version 1 relink as
+unavailable, the bus can ask AppleSmcGpio to reset N1. Install both drivers
+together. The bus verifies the fixed resource map, root-port clamp and
+inactive DART streams. AppleSmcGpio checks the board and the live ADT
+`function-reset` provider before issuing the fixed pulse under its SMC lock.
+The request is internal to the kernel and accepts no data. No extra pulse
+occurs at firmware stage 4. The reset interrupts both radios while the
+controller reloads. A failed reset or cold-ROM check stops the start.
+
+`AppleCentauriBusResetV1` records seven ULONGs alongside the start record.
+They are the magic `0x3152424e`, reset step, reset status, ROM read result,
+ROM stage, start phase and start status. Step 0 means the reset path was
+unused, 1 checks the port, 2 checks DMA, 3 calls the owner and 4 means the
+pulse and settle completed. A ROM stage of `UINT32_MAX` is unavailable.
+Use the recovery sequence and the matching start record to distinguish a
+fresh result from a prior boot.
 
 `tests/e2e/centauri-pcie.py` retains an ASan/UBSan executable, source snapshot
 and JSONL writes for its scenarios. The model routes endpoint configuration
@@ -174,7 +209,9 @@ per start, and after a fault at most three times per hour. A radio asks when it 
 second time in one firmware load (a driver restart or update, or disabling and
 enabling the device). On J815 restarting the Wi-Fi device reloaded the chip and
 Wi-Fi was back online 11.5 s later, with Bluetooth reloaded alongside it.
-Reloading after a firmware fault is not proven: on J815 a fault injected into
-Wi-Fi (`AppleCentauriWifiTestFaultV1`) hung the machine during the reload, with
-no bugcheck. Suspend/resume and recovery of quarantined allocations are not
-implemented. Do not install this build on a generic PCI N1 root.
+Reloading after a firmware fault: on J815 a fault injected into Wi-Fi
+(`AppleCentauriWifiTestFaultV1`) once hung the machine during the reload, with no
+bugcheck; later builds reloaded the chip after both injected faults, one idle and
+one during a download. A real firmware crash has not been tested. Suspend/resume
+and recovery of quarantined allocations are not implemented. Do not install this
+build on a generic PCI N1 root.

@@ -245,6 +245,11 @@ static BOOLEAN AgxwCompletionHasHardwareOrFenceWork(
                 &Adapter->AcceptedSubmissionCount, 0, 0) > 0 ||
             InterlockedCompareExchange(
                 &Adapter->FenceDependencyPendingCount, 0, 0) > 0 ||
+            (InterlockedCompareExchange(
+                 &Adapter->PreemptTransactionState, 0, 0) ==
+                 AGXW_PREEMPT_TRANSACTION_REPLAYING &&
+             InterlockedCompareExchange(
+                 &Adapter->PreemptHeldSubmitCount, 0, 0) > 0) ||
             (Adapter->ApplicationRing != NULL &&
              InterlockedCompareExchange(
                  &Adapter->ApplicationRingHead, 0, 0) !=
@@ -2610,6 +2615,7 @@ static VOID AgxwCompletionHardwarePollTimer(
         ReadULongAcquire(&adapter->PreemptNotificationCount) == 0u &&
         InterlockedCompareExchange(&adapter->AcceptedSubmissionCount, 0, 0) <= 0 &&
         InterlockedCompareExchange(&adapter->FenceDependencyPendingCount, 0, 0) <= 0 &&
+        InterlockedCompareExchange(&adapter->PreemptHeldSubmitCount, 0, 0) <= 0 &&
         (adapter->ApplicationRing == NULL ||
          InterlockedCompareExchange(&adapter->ApplicationRingHead, 0, 0) ==
          InterlockedCompareExchange(&adapter->ApplicationRingTail, 0, 0)) &&
@@ -3482,6 +3488,16 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
         if (InterlockedCompareExchange(
                 &Adapter->DestroyAllocationPendingCount, 0, 0) != 0) {
             AgxwReapPendingDestroyAllocations(Adapter);
+        }
+        /* Retiring a submission's backing frees per-VM heap space and may
+         * unblock preempt-held or fence-dependent submits parked by
+         * STATUS_WORKING_SET_QUOTA. Normal G14 completions drain on the
+         * mailbox worker, so kick the scheduler worker explicitly here. */
+        if (InterlockedCompareExchange(
+                &Adapter->PreemptHeldSubmitCount, 0, 0) > 0 ||
+            InterlockedCompareExchange(
+                &Adapter->FenceDependencyPendingCount, 0, 0) > 0) {
+            (void)AgxwCompletionKickSchedulerWorker(Adapter);
         }
         if (became_idle && InterlockedCompareExchange(
                 &Adapter->PreemptNotificationWakePending, 0, 0) != 0) {

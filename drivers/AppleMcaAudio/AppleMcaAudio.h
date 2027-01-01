@@ -554,7 +554,6 @@ typedef struct _NTASI_MCA_ADAPTER {
     WDFSPINLOCK         CaptureLock;
     WDFWAITLOCK         DmaResourceLock;
     WDFTIMER            CaptureTimer;
-    WDFINTERRUPT        AdmacInterrupt;
     ULONG               AdmacIrqIndex;
     BOOLEAN             AdmacIrqConnected;
     volatile LONG       AdmacIrqEnabled;

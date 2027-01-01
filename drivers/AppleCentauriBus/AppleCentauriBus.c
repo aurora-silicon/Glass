@@ -3,6 +3,8 @@
 #include "../AppleCentauriCommon/CentauriPlatformWdf.h"
 #include "../AppleCentauriCommon/CentauriPcieCore.h"
 #include "AppleCentauriBusAdt.h"
+#include "../../common/smc/AppleSmcClient.h"
+#include "../AppleSmcGpio/AppleSmcGpioIoctl.h"
 #include "../../common/adt/AppleAdtWin.h"
 #include "../../include/AppleSocSleepGate.h"
 #include <bcrypt.h>
@@ -22,10 +24,13 @@ typedef struct _BUS_CONTEXT {
     UINT64 WindowBases[6];
     PUCHAR Firmware; ULONG FirmwareLength; UCHAR FirmwareHash[32];
     ULONG ChipId; ULONG BoardId;
+    ULONG ResetStep, ResetStatus, RomStage, RomRead;
     CHAR TargetType[24];
-    BOOLEAN InitialDrain,ColdAdmitted,Closing,ResourcesHeld;
+    BOOLEAN InitialDrain,ColdAdmitted,ResourcesHeld;
+    volatile LONG Closing; /* PnP and resume work do not share a callback lock. */
     volatile LONG ConfigReferences;
     ULONG StopCount,StopTrail[12][2]; /* AppleCentauriBusStopV1: step, status */
+    WDFWAITLOCK MarkLock; /* the trail and its registry value; taken last */
     volatile LONG RecoveryRequested; /* one fault-recovery restart per start */
     volatile LONG ResumeRequested; /* one standby/hibernate resume restart per start */
     BOOLEAN Suspended; /* D3 hibernate: the N1 is clamped, D0 must reload */
@@ -86,19 +91,25 @@ static VOID Hvc(UINT64 X[4]) {
  * the census call first: every census-capable Aura answers it, and images
  * without relink answer INVALID, so they never receive the relink call. Aura
  * serves N1 calls on the boot CPU only, hence the affinity. */
-static int Relink(void *Context,uint32_t Info[4]) {
+static int TryRelink(void *Context,uint32_t Info[4],BOOLEAN *Unavailable) {
     UINT64 x[4];KAFFINITY old;int result=1;
     UNREFERENCED_PARAMETER(Context);
     old=KeSetSystemAffinityThreadEx((KAFFINITY)1);
     x[0]=N1_READ_CALL;x[1]=N1_CAPS_ADDRESS;x[2]=1;x[3]=0;Hvc(x);
     Info[0]=(uint32_t)x[1];Info[1]=(uint32_t)x[2];Info[2]=Info[3]=0;
     if(x[0]==N1_READ_ACK && x[1]==0 && (x[2]&1)) {
+        BOOLEAN versioned=x[3]==1;
         x[0]=N1_RELINK_CALL;x[1]=0;x[2]=1;x[3]=0;Hvc(x);
         Info[2]=(uint32_t)x[1];Info[3]=(uint32_t)x[2];
         result=x[0]==N1_RELINK_ACK && x[1]==0?0:-1;
+        if(Unavailable && versioned && x[0]==N1_RELINK_ACK && x[1]==(UINT64)-1 && !x[2] && x[3]==1)
+            *Unavailable=TRUE;
     }
     KeRevertToUserAffinityThreadEx(old);
     return result;
+}
+static int Relink(void *Context,uint32_t Info[4]) {
+    return TryRelink(Context,Info,NULL);
 }
 /* T8152 Gen3 DART TLB invalidation via Aura EL2 (shared TLBI aperture stays
  * outside guest Stage-2). Only SID 0 is permitted; boot CPU affinity matches
@@ -158,6 +169,58 @@ static int WriteCore(void *Context,enum cen_space Space,unsigned Function,uint32
 }
 static int Barrier(void *Context){UNREFERENCED_PARAMETER(Context);KeMemoryBarrier();return 0;}
 static void DelayMs(void *Context,unsigned Ms){DelayUs(Context,Ms*1000);}
+/* Only on a quarantined T8142 restart. Aura cannot wait for the SMC
+ * under the global HV lock on NV2. Ask the Windows SMC owner to perform
+ * the board's fixed reset with PERST held. No mailbox or key access here. */
+static NTSTATUS ResetN1Owner(void) {
+    APPLE_SMC_CLIENT client;IO_STATUS_BLOCK iosb={0};KEVENT done;PIRP irp;
+    NTSTATUS status;
+    AppleSmcClientInit(&client);
+    status=AppleSmcClientOpen(&client,FILE_READ_DATA|SYNCHRONIZE,TRUE);
+    if(!NT_SUCCESS(status))return status;
+    KeInitializeEvent(&done,NotificationEvent,FALSE);
+    irp=IoBuildDeviceIoControlRequest(IOCTL_INTERNAL_APPLE_SMC_N1_RESET,
+        client.DeviceObject,NULL,0,NULL,0,TRUE,&done,&iosb);
+    if(!irp)status=STATUS_INSUFFICIENT_RESOURCES;
+    else {
+        IoGetNextIrpStackLocation(irp)->FileObject=client.FileObject;
+        status=IoCallDriver(client.DeviceObject,irp);
+        if(status==STATUS_PENDING) {
+            KeWaitForSingleObject(&done,Executive,KernelMode,FALSE,NULL);
+            status=iosb.Status;
+        }
+    }
+    AppleSmcClientClose(&client);
+    return status;
+}
+static int ResetHeld(void *Context) {
+    BUS_CONTEXT *b=Context;
+    uint32_t v,streams,sid; NTSTATUS status;
+    b->ResetStatus=STATUS_INVALID_DEVICE_STATE;
+    b->ResetStep=1;
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !b->Pcie.clamped ||
+       ReadPcie(b,CEN_PAD,0,0,4,&v) || (v&15)!=2 ||
+       ReadPcie(b,CEN_ECAM,3,4,2,&v) || (v&7) ||
+       ReadPcie(b,CEN_ECAM,3,0x18,4,&v) || (v&0xffffff))return -1;
+    b->ResetStep=2;
+    /* Reject any inherited stream. Never clear a mapping to force a reset. */
+    if(ReadCore(b,CEN_DART,0,0x200,&v) || (v&1) ||
+       ReadCore(b,CEN_DART,0,0x80,&v) || (v&0x80000000u) ||
+       ReadCore(b,CEN_DART,0,12,&v))return -1;
+    streams=v&511u;
+    if(!streams || streams>256)return -1;
+    for(sid=0;sid<streams;sid++)
+        if(ReadCore(b,CEN_DART,0,0x1000+4*sid,&v) || v ||
+           ReadCore(b,CEN_DART,0,0x1400+4*sid,&v) || v)return -1;
+    b->ResetStep=3;
+    status=ResetN1Owner();
+    b->ResetStatus=(ULONG)status;
+    if(status!=STATUS_SUCCESS)return -1;
+    /* Match the board's 50 ms release plus 100 ms pre-training settle. */
+    DelayMs(b,150);
+    b->ResetStep=4;
+    return 0;
+}
 static int Allocate(void *Context,size_t Bytes,struct cen_memory *Memory) {
     BUS_CONTEXT *b=Context;
     PHYSICAL_ADDRESS low={0},high,boundary={0},pa;ALLOCATION *a;
@@ -411,7 +474,7 @@ static ULONG ConfigWrite(PVOID Context,ULONG Which,PVOID Buffer,ULONG Offset,ULO
 }
 NTSTATUS ChildQuery(WDFDEVICE Device,LPGUID Guid,PINTERFACE Interface,PVOID Data) {
     CHILD_CONTEXT *c=ChildContext(Device);UNREFERENCED_PARAMETER(Guid);UNREFERENCED_PARAMETER(Interface);UNREFERENCED_PARAMETER(Data);
-    return c->Bus->Closing?STATUS_DELETE_PENDING:STATUS_SUCCESS;
+    return InterlockedCompareExchange(&c->Bus->Closing,0,0)?STATUS_DELETE_PENDING:STATUS_SUCCESS;
 }
 static NTSTATUS MakeChildren(BUS_CONTEXT *b) {
     unsigned i;NTSTATUS status;WDF_QUERY_INTERFACE_CONFIG query;
@@ -470,6 +533,11 @@ static VOID RecordStart(WDFDEVICE Device,BUS_CONTEXT *b,ULONG Phase,NTSTATUS Sta
     if(!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device,PLUGPLAY_REGKEY_DEVICE,KEY_READ|KEY_WRITE,
         WDF_NO_OBJECT_ATTRIBUTES,&key)))return;
     (void)WdfRegistryAssignValue(key,&name,REG_BINARY,sizeof(rec),rec);
+    {
+        DECLARE_CONST_UNICODE_STRING(resetName,L"AppleCentauriBusResetV1");
+        ULONG reset[7]={0x3152424eu,b->ResetStep,b->ResetStatus,b->RomRead,b->RomStage,Phase,(ULONG)Status};
+        (void)WdfRegistryAssignValue(key,&resetName,REG_BINARY,sizeof(reset),reset);
+    }
     if(b->Pcie.snapped) {
         /* Magic CBN1, then cen_pcie.snap[16]: the state that made init recover. */
         DECLARE_CONST_UNICODE_STRING(snapName,L"AppleCentauriBusSnapV1");
@@ -495,24 +563,30 @@ static VOID RecordStart(WDFDEVICE Device,BUS_CONTEXT *b,ULONG Phase,NTSTATUS Sta
  * step and last wait value, abandoned consumer references and leases, then up
  * to 12 (step, status) pairs oldest first}. Steps: 0x01 query stop, 0x02
  * query remove, 0x03 surprise removal, 0x10 D0 exit (status = target state),
- * 0x20 release, 0x21 config references held, 0x22 provider stop, 0x23 PCIe
- * quiet (no provider owner), 0x24 released, 0x30 prepare after a stop. */
+ * 0x11 D0 entry queues the reload, 0x12 clamped for D3, 0x13 the reload asks
+ * for the restart, 0x14 already queued, 0x15 the N1 kept its power, 0x16 warm
+ * D3, 0x17 clamped for standby, 0x18 the end of standby queues the reload,
+ * 0x19 standby clamp failed, 0x20 release, 0x21 config references held, 0x22
+ * provider stop, 0x23 PCIe quiet (no provider owner), 0x24 released, 0x30
+ * prepare after a stop. The reload runs in a work item and marks steps of its
+ * own, so a step that queues it is marked first. */
 static VOID BusMark(BUS_CONTEXT *b,ULONG Step,NTSTATUS Status) {
     DECLARE_CONST_UNICODE_STRING(name,L"AppleCentauriBusStopV1");
     WDFKEY key;ULONG r[12+24],i,n,count;
+    WdfWaitLockAcquire(b->MarkLock,NULL);
     n=++b->StopCount;b->StopTrail[(n-1)%12][0]=Step;b->StopTrail[(n-1)%12][1]=(ULONG)Status;
     r[0]=0x31544243u;r[1]=n;r[2]=(ULONG)InterlockedCompareExchange(&b->ConfigReferences,0,0);
     r[3]=(ULONG)InterlockedCompareExchange(&b->Provider.References,0,0);
     r[4]=(ULONG)b->Provider.Core.phase;r[5]=(ULONG)b->Provider.Core.error;r[6]=(ULONG)b->Provider.LastStatus;
-    r[7]=(b->Closing?1u:0)|(b->ResourcesHeld?0x100u:0)|(b->Provider.OwnerHeld?0x10000u:0);
+    r[7]=(InterlockedCompareExchange(&b->Closing,0,0)?1u:0)|(b->ResourcesHeld?0x100u:0)|(b->Provider.OwnerHeld?0x10000u:0);
     r[8]=b->Pcie.step;r[9]=b->Pcie.last;r[10]=b->Provider.AbandonedReferences;r[11]=b->Provider.AbandonedLeases;
     count=n<12?n:12;
     for(i=0;i<12;i++){ULONG k=(n-count+i)%12;r[12+2*i]=i<count?b->StopTrail[k][0]:0;r[13+2*i]=i<count?b->StopTrail[k][1]:0;}
     if(!NT_SUCCESS(WdfDeviceOpenRegistryKey(b->Device,PLUGPLAY_REGKEY_DEVICE,KEY_READ|KEY_WRITE,
-        WDF_NO_OBJECT_ATTRIBUTES,&key)))return;
+        WDF_NO_OBJECT_ATTRIBUTES,&key))){WdfWaitLockRelease(b->MarkLock);return;}
     (void)WdfRegistryAssignValue(key,&name,REG_BINARY,sizeof(r),r);
     (void)ZwFlushKey(WdfRegistryWdmGetHandle(key));
-    WdfRegistryClose(key);
+    WdfRegistryClose(key);WdfWaitLockRelease(b->MarkLock);
 }
 /* Recovery requested by a radio consumer (RequestRecovery): restart this
  * device, which removes the radios, quiets the whole N1 (clamp/PERST) and
@@ -591,7 +665,7 @@ static VOID BusStandbyRegister(PVOID Context,ULONG Function,BOOLEAN (*Quiet)(PVO
     b->StandbyQuiet[Function-1]=Quiet;
     b->StandbyContext[Function-1]=Quiet?QuietContext:NULL;
     WdfWaitLockRelease(b->StandbyLock);
-    if(Quiet && b->StandbyWork)WdfWorkItemEnqueue(b->StandbyWork);
+    if(Quiet && !InterlockedCompareExchange(&b->Closing,0,0) && b->StandbyWork)WdfWorkItemEnqueue(b->StandbyWork);
 }
 static VOID BusGateCallback(PVOID Context,PVOID Argument1,PVOID Argument2) {
     BUS_CONTEXT *b=Context;APPLE_SOC_SLEEP_GATE *g=Argument2;
@@ -670,14 +744,14 @@ static VOID BusStandbyWork(WDFWORKITEM Item) {
     displayOff=InterlockedCompareExchange(&b->DisplayOff,0,0)!=0;
     epochActive=g!=NULL && g->EpochActive!=0 && g->GenerationValid!=0;
     if(b->StandbyClamped) {
-        if(!b->Closing && (!displayOff || !epochActive)) {
+        if(!InterlockedCompareExchange(&b->Closing,0,0) && (!displayOff || !epochActive)) {
             if(!InterlockedExchange(&b->ResumeRequested,1) && b->ResumeWork) {
-                WdfWorkItemEnqueue(b->ResumeWork);BusMark(b,0x18,STATUS_SUCCESS);
+                BusMark(b,0x18,STATUS_SUCCESS);WdfWorkItemEnqueue(b->ResumeWork);
             }
         }
         WdfWaitLockRelease(b->StandbyLock);return;
     }
-    if(!displayOff || !epochActive || b->Closing || b->Suspended || !b->ResourcesHeld ||
+    if(!displayOff || !epochActive || InterlockedCompareExchange(&b->Closing,0,0) || b->Suspended || !b->ResourcesHeld ||
        !b->Provider.OwnerHeld || b->Provider.Core.phase!=CEN_READY) {
         WdfWaitLockRelease(b->StandbyLock);return;
     }
@@ -701,7 +775,7 @@ static VOID BusStandbyWork(WDFWORKITEM Item) {
     displayOff=InterlockedCompareExchange(&b->DisplayOff,0,0)!=0;
     epochActive=g->EpochActive!=0 && g->GenerationValid!=0;
     WdfWaitLockAcquire(b->Lock,NULL);
-    if(b->Closing || b->Suspended || !b->ResourcesHeld || !b->Provider.OwnerHeld ||
+    if(InterlockedCompareExchange(&b->Closing,0,0) || b->Suspended || !b->ResourcesHeld || !b->Provider.OwnerHeld ||
        b->Provider.Core.phase!=CEN_READY || !displayOff || !epochActive ||
        (b->Provider.Leases[0].Live && !q0Done) ||
        (b->Provider.Leases[1].Live && !q1Done)) {
@@ -718,7 +792,7 @@ static VOID BusStandbyWork(WDFWORKITEM Item) {
         WdfWaitLockRelease(b->Lock);
         if(InterlockedCompareExchange(&b->DisplayOff,0,0)==0 || !g->EpochActive) {
             if(!InterlockedExchange(&b->ResumeRequested,1) && b->ResumeWork) {
-                WdfWorkItemEnqueue(b->ResumeWork);BusMark(b,0x18,STATUS_SUCCESS);
+                BusMark(b,0x18,STATUS_SUCCESS);WdfWorkItemEnqueue(b->ResumeWork);
             }
         }
     } else {
@@ -729,7 +803,12 @@ static VOID BusStandbyWork(WDFWORKITEM Item) {
     }
     WdfWaitLockRelease(b->StandbyLock);
 }
-NTSTATUS BusQueryStop(WDFDEVICE Device){BusMark(BusContext(Device),0x01,STATUS_SUCCESS);return STATUS_SUCCESS;}
+NTSTATUS BusQueryStop(WDFDEVICE Device){
+    BUS_CONTEXT *b=BusContext(Device);
+    NTSTATUS status=(b->Children[0] || b->Children[1])?STATUS_UNSUCCESSFUL:STATUS_SUCCESS;
+    BusMark(b,0x01,status);
+    return status;
+}
 NTSTATUS BusQueryRemove(WDFDEVICE Device){BusMark(BusContext(Device),0x02,STATUS_SUCCESS);return STATUS_SUCCESS;}
 VOID BusSurpriseRemoval(WDFDEVICE Device){BusMark(BusContext(Device),0x03,STATUS_SUCCESS);}
 NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
@@ -741,15 +820,19 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     struct cen_pcie_io io={b,ReadPcie,WritePcie,DelayUs,NowUs,Relink};
     struct cen_host host={b,Allocate,Free,ReadCore,WriteCore,Barrier,DelayMs,Quiet,PrepareRadio,Cycle,Authenticate};
     struct cen_config config={0x8142,0x24,CEN_CORE_PROFILE,{0x100,0x101,0x102},0,0x20000000,0};
-    if(b->ResourcesHeld)return STATUS_INVALID_DEVICE_STATE;
+    if(b->ResourcesHeld || b->Children[0] || b->Children[1])return STATUS_INVALID_DEVICE_STATE;
     /* A completed stop (resources released) may be followed by a new start on
      * the same device object, e.g. a PnP stop/start; it starts clean. */
-    if(b->Closing){
+    if(InterlockedCompareExchange(&b->Closing,0,0)){
         BusMark(b,0x30,STATUS_SUCCESS);
-        b->Closing=FALSE;
+        InterlockedExchange(&b->Closing,FALSE);
+        /* Only a completed release can get here. Never reuse stale link,
+         * admission or BAR state on a second prepare of the same object. */
+        RtlZeroMemory(&b->Pcie,sizeof(b->Pcie));
         b->InitialDrain=FALSE;
         b->ColdAdmitted=FALSE;
         b->Suspended=FALSE;
+        b->WarmSuspended=FALSE;
         b->StandbyClamped=FALSE;
         (void)InterlockedExchange(&b->RecoveryRequested,0);
         (void)InterlockedExchange(&b->ResumeRequested,0);
@@ -867,13 +950,25 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     b->ResourcesHeld=TRUE;
     /* Pin all transport resources before the first hardware mutation. */
     WdfObjectReference(Device);
+    b->ResetStep=b->ResetStatus=0;
+    b->RomRead=b->RomStage=UINT32_MAX;
+    b->Pcie.reset_held=NULL;
     /* After a SoC sleep (or prior clamp), PERST# is held low and PORT_APPCLK
      * may be off: ask EL2 to relink before cen_pcie_init() touches ECAM. */
     {
         uint32_t pad=0;
         if(ReadPcie(b,CEN_PAD,0,0,4,&pad)==0 && (pad&15u)==2u) {
             uint32_t info[4]={0};
-            int r=Relink(b,info);
+            BOOLEAN unavailable=FALSE;
+            int r=TryRelink(b,info,&unavailable);
+            if(unavailable && b->ChipId==0x8142u && !b->Pcie.t8152 &&
+               (b->BoardId==0x24u || b->BoardId==0x26u) &&
+               RtlEqualMemory(b->WindowBases,Bases,sizeof(Bases))) {
+                /* A completed EL2 failure or exhausted budget cannot enter here.
+                 * Do not issue a second relink on the same clamped start. */
+                io.relink=NULL;
+                b->Pcie.reset_held=ResetHeld;
+            }
             b->Pcie.relinked=r==0?3u:r>0?1u:2u;
             for(i=0;i<4;i++)b->Pcie.relink_info[i]=info[i];
         }
@@ -881,8 +976,12 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     if(cen_pcie_init(&b->Pcie,&io)){phase=1;status=STATUS_DEVICE_HARDWARE_ERROR;}
     else if(MapBar(b,0)){phase=2;status=STATUS_DEVICE_HARDWARE_ERROR;}
     else {
-        uint32_t stage;
-        if(ReadCore(b,CEN_BAR,0,0x8000,&stage) || stage!=0){phase=3;status=STATUS_DEVICE_NOT_READY;}
+        uint32_t stage=UINT32_MAX;
+        b->RomRead=(ULONG)ReadCore(b,CEN_BAR,0,0x8000,&stage);
+        b->RomStage=stage;
+        if(b->RomRead || stage!=0 || (b->ResetStep==4 && cen_pcie_cold(&b->Pcie))) {
+            phase=3;status=STATUS_DEVICE_NOT_READY;
+        }
         else {
             phase=4;status=CenPlatformProviderInitialize(&b->Provider,Device,b->Lock,&host,&config);
             b->Provider.Recover=BusRecover;b->Provider.RecoverContext=b;
@@ -896,9 +995,14 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     return status;
 }
 NTSTATUS BusRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
-    BUS_CONTEXT *b=BusContext(Device);NTSTATUS status;UNREFERENCED_PARAMETER(Resources);b->Closing=TRUE;
+    BUS_CONTEXT *b=BusContext(Device);NTSTATUS status;UNREFERENCED_PARAMETER(Resources);InterlockedExchange(&b->Closing,TRUE);
     BusStandbyClose(b);
     if(b->StandbyWork)WdfWorkItemFlush(b->StandbyWork);
+    if(b->ResumeWork)WdfWorkItemFlush(b->ResumeWork);
+    WdfWaitLockAcquire(b->StandbyLock,NULL);
+    b->StandbyQuiet[0]=b->StandbyQuiet[1]=NULL;
+    b->StandbyContext[0]=b->StandbyContext[1]=NULL;
+    WdfWaitLockRelease(b->StandbyLock);
     BusMark(b,0x20,STATUS_SUCCESS);
     if(!b->ResourcesHeld){Unmap(b);BusMark(b,0x24,STATUS_SUCCESS);return STATUS_SUCCESS;}
     if(InterlockedCompareExchange(&b->ConfigReferences,0,0)){BusMark(b,0x21,STATUS_DEVICE_BUSY);return STATUS_DEVICE_BUSY;}
@@ -919,7 +1023,8 @@ NTSTATUS BusRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
 /* Sleep and hibernation (BUS.md S1-S9). The radios enter D3 first and quiet
  * their functions but keep their leases and pages, so D3 here never frees the
  * core (S1). It clamps the whole N1 the way release does, which stops the
- * Control firmware's DMA before the hibernation image is written (S4). The
+ * Control firmware's DMA before the hibernation image is written (S4). A radio
+ * stopped on its own leaves the core quarantined, not idle: clamp then too. The
  * firmware cannot start a function twice on one load (S2), so D0 after that
  * D3, warm or cold, reloads it the only way there is: this device restarts,
  * which re-runs prepare (relink included, S7) and enumerates both radios
@@ -927,6 +1032,8 @@ NTSTATUS BusRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
  * against the crash-recovery budget (S5). */
 static BOOLEAN BusHardwarePowerLost(BUS_CONTEXT *b) {
     uint32_t vidDid=0u,cmd=0u,stage=0u;
+    /* In reset or without a link nothing behind the port may be read (S3). */
+    if(b->Pcie.clamped || !b->Pcie.link_up)return TRUE;
     if(ReadPcie(b,CEN_ECAM,0,0,4,&vidDid)!=0 || (vidDid&0xffffu)!=0x106bu)return TRUE;
     if(ReadPcie(b,CEN_ECAM,0,4,2,&cmd)!=0 || (cmd&0x6u)!=0x6u)return TRUE;
     if(ReadCore(b,CEN_BAR,0,0x8000,&stage)!=0 || stage==0u || stage==0xffffffffu)return TRUE;
@@ -935,6 +1042,7 @@ static BOOLEAN BusHardwarePowerLost(BUS_CONTEXT *b) {
 static VOID BusResumeRestart(WDFWORKITEM Item) {
     BUS_CONTEXT *b=BusContext(WdfWorkItemGetParentObject(Item));
     BusMark(b,0x13,STATUS_SUCCESS);
+    if(InterlockedCompareExchange(&b->Closing,0,0))return; /* Already on its way out: no restart on top of that. */
     WdfDeviceSetFailed(b->Device,WdfDeviceFailedAttemptRestart);
 }
 NTSTATUS BusD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
@@ -953,22 +1061,29 @@ NTSTATUS BusD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
         }
     }
     if(needReload) {
+        /* Quiet any warm-suspended radios before they enter D0 so they never
+         * read a power-lost or clamped endpoint BAR (BUS.md S3). */
+        WdfWaitLockAcquire(b->StandbyLock,NULL);
+        if(b->StandbyQuiet[0])(void)b->StandbyQuiet[0](b->StandbyContext[0],TRUE);
+        if(b->StandbyQuiet[1])(void)b->StandbyQuiet[1](b->StandbyContext[1],TRUE);
+        WdfWaitLockRelease(b->StandbyLock);
         /* No new leases and no consumer recovery calls on this load. */
         WdfWaitLockAcquire(b->Lock,NULL);b->Provider.Closing=TRUE;WdfWaitLockRelease(b->Lock);
         if(!InterlockedExchange(&b->ResumeRequested,1) && b->ResumeWork) {
-            WdfWorkItemEnqueue(b->ResumeWork);BusMark(b,0x11,(NTSTATUS)Previous);
+            BusMark(b,0x11,(NTSTATUS)Previous);WdfWorkItemEnqueue(b->ResumeWork);
         } else BusMark(b,0x14,(NTSTATUS)Previous);
         return STATUS_SUCCESS;
     }
     /* S8: a start that never reached READY has nothing to reload. */
-    return !b->Closing && b->Provider.Core.phase==CEN_READY?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
+    return !InterlockedCompareExchange(&b->Closing,0,0) && b->Provider.Core.phase==CEN_READY?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
 }
 NTSTATUS BusD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
     BUS_CONTEXT *b=BusContext(Device);NTSTATUS status;
     BusMark(b,0x10,(NTSTATUS)Target);
     if(Target==WdfPowerDeviceD3Final) {
-        b->Closing=TRUE;
-    } else if(b->ResourcesHeld && !b->Closing && b->Provider.OwnerHeld && b->Provider.Core.phase==CEN_READY) {
+        InterlockedExchange(&b->Closing,TRUE);
+    } else if(b->ResourcesHeld && !InterlockedCompareExchange(&b->Closing,0,0) && b->Provider.OwnerHeld &&
+              (b->Provider.Core.phase==CEN_READY || b->Provider.Core.phase==CEN_FAILED)) {
         if(WdfDeviceGetSystemPowerAction(Device)==PowerActionHibernate ||
            WdfDeviceGetSystemPowerAction(Device)==PowerActionShutdownOff) {
             WdfWaitLockAcquire(b->Lock,NULL);
@@ -977,7 +1092,8 @@ NTSTATUS BusD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
             /* S9: a failed clamp still reloads on D0; release retries the drain. */
             b->Suspended=TRUE;b->WarmSuspended=FALSE;BusMark(b,0x12,status);
         } else {
-            /* Warm S0ix / Modern Standby: keep N1 alive; BusD0Entry probes liveness. */
+            /* Warm S0ix / Modern Standby: keep N1 alive; BusD0Entry probes liveness.
+             * With one radio stopped the core is failed, but the other one runs (S10). */
             b->WarmSuspended=TRUE;BusMark(b,0x16,STATUS_SUCCESS);
         }
     }
@@ -1002,6 +1118,7 @@ NTSTATUS BusAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
     }
     WDF_OBJECT_ATTRIBUTES_INIT(&a);a.ParentObject=device;
     status=WdfWaitLockCreate(&a,&b->StandbyLock);if(!NT_SUCCESS(status))return status;
+    status=WdfWaitLockCreate(&a,&b->MarkLock);if(!NT_SUCCESS(status))return status;
     WDF_OBJECT_ATTRIBUTES_INIT(&a);a.ParentObject=device;return WdfWaitLockCreate(&a,&b->Lock);
 }
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver,PUNICODE_STRING Registry) {

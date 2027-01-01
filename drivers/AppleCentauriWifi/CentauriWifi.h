@@ -302,10 +302,11 @@ typedef struct _WIFI_DEVICE {
     USHORT TxLength[WIFI_TX_SLOTS];
     BOOLEAN TxBusy[WIFI_TX_SLOTS];
     BOOLEAN Ready, Connected, ConnectDone, DisconnectDone, DataReady;
-    BOOLEAN ReplyValid, AdapterStarted, NormalTxOpened, UsedSession, WarmSuspended;
+    BOOLEAN ReplyValid, AdapterStarted, NormalTxOpened, UsedSession, WarmSuspended, FaultBeforeStop;
     volatile LONG Stopping, TxNotify, RxNotify, TxActive, RxActive;
     volatile LONG DisplayOff;
     PVOID DisplayStateHandle;
+    volatile LONG TxBackpressured;
     /* Teardown trail (AppleCentauriWifiStopV1): step codes in order, plus WiFiCx
      * activity seen after Stopping was set. Updated at any IRQL; flushed to the
      * registry only from passive teardown callbacks. */

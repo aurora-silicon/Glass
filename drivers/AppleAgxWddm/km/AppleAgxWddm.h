@@ -3302,6 +3302,11 @@ typedef struct _AGXW_ADAPTER {
      * 0 forces publication, 1 allows skipping direct write-back cleans. */
     volatile LONG TunableDirectFlushPolicy;
 
+    /* Incremented under DeviceLock right before signaling
+     * PriorEventRetirementEvent so worker pumps can detect a retirement that
+     * raced between a STATUS_WORKING_SET_QUOTA probe and re-enqueueing. */
+    volatile LONG PriorEventRetirementEpoch;
+
     /* --- v107 batched direct-page cache maintenance window ----------------
      * The declared read set is the whole live BO table, so an idle-desktop
      * submit walked 12,080 native pages and cleaned about 9,000 of them one
@@ -7357,6 +7362,16 @@ NTSTATUS AgxwQueueTpcCompleteLocked(
     uint32_t ContextId,
     uint32_t QueueGeneration,
     uint64_t SubmissionToken);
+typedef enum _AGXW_VM_HEAP_RELIEF {
+    AgxwVmHeapNoRelief,
+    AgxwVmHeapWaitForRetirement,
+    AgxwVmHeapTrimmed
+} AGXW_VM_HEAP_RELIEF;
+
+AGXW_VM_HEAP_RELIEF AgxwQueueVmHeapReliefLocked(
+    _Inout_ PAGXW_ADAPTER Adapter, uint32_t VmId, BOOLEAN AllowTrim,
+    BOOLEAN ClearRetirementEvent);
+
 /* DeviceLock-held, PASSIVE_LEVEL submission backing transaction. The opaque
  * object owns global + per-VM heap reservations and their CPU aliases until
  * abort or completion retirement. */

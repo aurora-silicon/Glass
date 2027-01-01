@@ -96,6 +96,9 @@ def build(out: Path) -> None:
                     REPO / "drivers/AppleWifiCommon/WifiCountryWin.h",
                     REPO / "common/adt/AppleAdtCore.h",
                     REPO / "common/adt/AppleAdtWin.h",
+                    REPO / "common/smc/AppleSmcClient.h",
+                    REPO / "common/smc/AppleSmcDiagProtocol.h",
+                    REPO / "drivers/AppleSmcGpio/AppleSmcGpioIoctl.h",
                     REPO / "include/AppleSocSleepGate.h",
                     REPO / "tools/driver",
                     Path(__file__).resolve(), Path(__file__).with_name("verify-apple-centauri.py").resolve()}

@@ -314,6 +314,11 @@ def fence(tree, d, out, header):
            '#define HARNESS_NONBLOCKING_SHADOW_GATE %d' % (1 if 'NonBlockingShadowGate' in sub_adm else 0),
            '#include "fence-shim.h"']
     gen += defines(texts['c'], set(FENCE_COMPLETION_DEFINES))
+    if 'AgxwSubmitRun(' in sub_adm:
+        fns.append(function(sub_text, 'AgxwSubmitRun'))
+        gen += defines(sub_text, {'AGXW_SUBMIT_HEAP_WAIT_BUDGET_100NS'})
+        start = header.index('typedef enum _AGXW_VM_HEAP_RELIEF {')
+        gen.append(header[start:header.index(';', start) + 1])
     gen += [typedef(texts[f], n) for f, n in FENCE_TYPES if 'typedef struct _' + n + ' {' in texts[f]]
     gen += [prototype(f) for f in fns] + stubs + ['#include "fence-model.c"'] + fns + ['#include "fence-cases.c"']
     (out / 'gen-fence.c').write_text('\n'.join(gen) + '\n')

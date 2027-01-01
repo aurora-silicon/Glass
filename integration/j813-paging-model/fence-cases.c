@@ -732,8 +732,69 @@ static void g1_late_completion_silenced(void)
 #define BOOT2_FENCE_CASES
 #include "fence-cases-boot2.c"
 
+#ifdef AGXW_SUBMIT_HEAP_WAIT_BUDGET_100NS
+static void fheap_pressure(void)
+{
+    DXGKARG_SUBMITCOMMANDVIRTUAL packet;
+    NTSTATUS status;
+
+    fbegin("heap_retry", 10u);
+    fm.heap_blocked = 1u;
+    status = fsubmit(11u, FM_ACCEPT);
+    FCHECK(status == STATUS_SUCCESS && fm.heap_waits == 1u &&
+           FA.LastCompletedFence == 10u && !freported(11u),
+           "retry accepts the original fence without completing it early");
+    status = fcomplete(11u, TRUE);
+    FCHECK(NT_SUCCESS(status) && freported(11u), "normal GPU completion after retry");
+    fend();
+
+    fbegin("heap_worker", 10u);
+    fpacket(&packet, 11u);
+    fm.heap_blocked = 1u;
+    status = AgxwSubmitRun(&FA, &packet, TRUE);
+    FCHECK(status == STATUS_WORKING_SET_QUOTA && !fm.heap_waits && !fm.nf,
+           "worker retains the packet without blocking its own completion drain");
+    fend();
+
+    fbegin("heap_timeout", 10u);
+    fm.heap_blocked = UINT32_MAX;
+    status = fsubmit(11u, FM_ACCEPT);
+    FCHECK(status == STATUS_INVALID_PARAMETER && fm.elapsed == AGXW_SUBMIT_HEAP_WAIT_BUDGET_100NS &&
+           !freported(11u), "permanent pressure reaches the normal bounded refusal");
+    fend();
+
+    fbegin("heap_stop", 10u);
+    fm.heap_blocked = 1u;
+    fm.stop_on_wait = TRUE;
+    status = fsubmit(11u, FM_ACCEPT);
+    FCHECK(status == STATUS_INVALID_PARAMETER && fm.heap_waits == 1u && !freported(11u),
+           "stop during retirement wait prevents resubmission");
+    fend();
+
+    fbegin("heap_preempt", 10u);
+    fm.heap_blocked = 1u;
+    fm.preempt_on_wait = TRUE;
+    status = fsubmit(11u, FM_ACCEPT);
+    FCHECK(status == STATUS_SUCCESS && fm.heap_waits == 1u &&
+           FA.RefusedFenceSeen == 0 && FA.LastCompletedFence == 10u && !freported(11u),
+           "routine preemption during heap wait exits cleanly without refusing the fence");
+    fm.preempt_on_wait = FALSE;
+    fm.preempt_closed = FALSE;
+    status = fresubmit(11u, FM_ACCEPT);
+    FCHECK(status == STATUS_SUCCESS && !freported(11u),
+           "resubmission after preemption accepts cleanly");
+    status = fcomplete(11u, TRUE);
+    FCHECK(NT_SUCCESS(status) && freported(11u),
+           "resubmitted fence completes normally on GPU");
+    fend();
+}
+#endif
+
 int main(void)
 {
+#ifdef AGXW_SUBMIT_HEAP_WAIT_BUDGET_100NS
+    fheap_pressure();
+#endif
     f1_refused_idle();
     f2_refused_behind_inflight();
     f2b_refused_behind_paging();

@@ -30,7 +30,8 @@ static BT_DEVICE *BtGet(WDFDEVICE D) { (void)D; return &bt; }
 static uint8_t window[0x100000];
 static USHORT head[16], tail[16], ringSlots[16], ringFooter[16]; static ULONG ringOffset[16];
 static HOST_POWER_CALLBACK *displayCallback; static BOOLEAN (*quiet)(PVOID, BOOLEAN);
-static int stopped; static unsigned recoveries;
+static int stopped; static unsigned recoveries; static ULONG reason;
+POWER_ACTION systemAction = PowerActionSleep;
 
 /* ---- what the radio has to say, in the order it says it ---- */
 typedef struct { uint64_t At, Taken; UCHAR Ring, Kind; USHORT Length; UCHAR Bytes[80]; } SAID;
@@ -107,9 +108,10 @@ NTSTATUS CenPrepare(CEN_DEVICE *C, WDFDEVICE D, WDFCMRESLIST R, ULONG F) {
     return STATUS_SUCCESS; /* the window's device address is 0: ring addresses are offsets */
 }
 NTSTATUS CenStart(CEN_DEVICE *C) { C->Running = TRUE; return STATUS_SUCCESS; }
-NTSTATUS CenStop(CEN_DEVICE *C) { C->Running = FALSE; return STATUS_SUCCESS; }
+/* One radio alone cannot prove its DMA over, so a stop always ends as a fault. */
+NTSTATUS CenStop(CEN_DEVICE *C) { C->Running = FALSE; return CenFaultAt(C, STATUS_IO_TIMEOUT, 0); }
 NTSTATUS CenRelease(CEN_DEVICE *C) { (void)C; return STATUS_SUCCESS; }
-VOID CenRequestRecovery(CEN_DEVICE *C, ULONG R, BOOLEAN Crash) { (void)C; (void)R; (void)Crash; recoveries++; }
+VOID CenRequestRecovery(CEN_DEVICE *C, ULONG R, BOOLEAN Crash) { (void)C; (void)Crash; reason = R; recoveries++; }
 VOID CenRegisterStandby(CEN_DEVICE *C, BOOLEAN (*Q)(PVOID, BOOLEAN), PVOID X) { (void)C; (void)X; quiet = Q; }
 /* ---- Windows ---- */
 static unsigned wiped;
@@ -287,7 +289,18 @@ int main(void) {
     CHECK("wiped", wiped && !bt.Scratch.Length);
     MUST(NT_SUCCESS(BtExit(&device, WdfPowerDeviceD3)) && bt.WarmSuspended); stopped = 1; watch(); run(1000); CHECK("stop", bt.Diagnostic.Looks == looks0); stopped = 0;
     MUST(NT_SUCCESS(BtEnter(&device, WdfPowerDeviceD3))); run(100); CHECK("warm-back", bt.Diagnostic.Looks > looks0);
-    CenFaultAt(&bt.Bus, STATUS_IO_TIMEOUT, 0); run(1000); WdfWorkItemEnqueue(bt.ServiceWork); run(100); CHECK("fault-once", recoveries == 1 && !bt.Ready && !timers[0].Due && !timers[1].Due);
+    CenFaultAt(&bt.Bus, STATUS_IO_TIMEOUT, 0); run(1000); WdfWorkItemEnqueue(bt.ServiceWork); run(100); CHECK("fault-once", recoveries == 1 && reason == CEN_RECOVERY_FAULT && !bt.Ready && !timers[0].Due && !timers[1].Due);
+
+    /* The bus refused that, and the Mac sleeps and wakes: it still counts as a fault. */
+    MUST(!NT_SUCCESS(BtExit(&device, WdfPowerDeviceD3)) && !bt.WarmSuspended);
+    CHECK("wake-fault", !NT_SUCCESS(BtEnter(&device, WdfPowerDeviceD3)) && recoveries == 2 && reason == CEN_RECOVERY_FAULT);
+    /* A radio that never worked does not ask. A healthy one that was hibernated asks, and that does not count. */
+    for (i = 0; i < 2; ++i) {
+        bt.Bus.Faulted = FALSE; bt.RecoveryRequested = FALSE; bt.Ready = TRUE; bt.Initialized = i; systemAction = PowerActionHibernate;
+        MUST(!NT_SUCCESS(BtExit(&device, WdfPowerDeviceD3)) && !bt.WarmSuspended);
+        CHECK(i ? "wake-healthy" : "wake-never-worked", !NT_SUCCESS(BtEnter(&device, WdfPowerDeviceD3)) && recoveries == 2 + i &&
+              reason == (i ? CEN_RECOVERY_RESUME : CEN_RECOVERY_FAULT)); /* 0: still the one before */
+    }
     printf("%s checks=%u failures=%u\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures != 0;
 }

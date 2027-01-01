@@ -410,6 +410,13 @@ NTSTATUS AppleMcaSafetyStart(PNTASI_MCA_ADAPTER Adapter)
     WDF_TIMER_CONFIG config;
     WDF_OBJECT_ATTRIBUTES attributes;
     PNTASI_MCA_SAFETY_TIMER_CONTEXT tc;
+    /* The 14" and 16" speakers heat up differently. An unread board keeps the
+     * J414s set and, like the DSP, never gets a calibrated profile. */
+    const char *board = Adapter->BoardValid ? Adapter->Board : NULL;
+    const struct ntasi_spksafe_speaker_cfg *speakers =
+        ntasi_mca_dsp_profile_for_board(board) == NTASI_MCA_DSP_PROFILE_J316
+            ? ntasi_spksafe_j316_speakers
+            : ntasi_spksafe_j414s_speakers;
     NTSTATUS status;
     unsigned int i;
 
@@ -420,7 +427,7 @@ NTSTATUS AppleMcaSafetyStart(PNTASI_MCA_ADAPTER Adapter)
      * macOS session that was playing loudly.
      */
     ntasi_spksafe_supervisor_init(&Adapter->Safety, &ntasi_spksafe_j414s_globals,
-                                  ntasi_spksafe_j414s_speakers,
+                                  speakers,
                                   ntasi_spksafe_default_base_dvc(),
                                   TRUE,
                                   AppleMcaSafetyNow());

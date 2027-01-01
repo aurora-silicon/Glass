@@ -26,7 +26,7 @@ typedef struct _BT_DEVICE {
     ULONG ScoGeneration;
     UCHAR Address[6];
     UCHAR ResetCompletion[6];
-    BOOLEAN Ready, ChildAdded, Negotiated, Initialized, WarmSuspended;
+    BOOLEAN Ready, ChildAdded, Negotiated, Initialized, WarmSuspended, FaultBeforeStop;
     BOOLEAN Resetting; /* a later Reset: completions of earlier stack commands are stale */
     BOOLEAN RecoveryRequested;
     UINT64 LastActivity; /* last packet for the stack or from it, but no scan report */
@@ -744,10 +744,11 @@ NTSTATUS BtEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
     DECLARE_CONST_UNICODE_STRING(recordName, L"AppleCentauriBluetoothD0V1");
     BT_DEVICE *b = BtGet(Device); NTSTATUS status; ULONG record[8], stage = 1;
     if (b->WarmSuspended && Previous == WdfPowerDeviceD3) {
-        BOOLEAN alive;
+        BOOLEAN alive, faulted;
         b->WarmSuspended = FALSE;
         WdfWaitLockAcquire(b->Bus.Lock, NULL);
         alive = b->Ready && !b->Bus.Faulted && !InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0) && CenHealthy(&b->Bus);
+        faulted = b->Bus.Faulted;
         WdfWaitLockRelease(b->Bus.Lock);
         if (alive) {
             if (b->IoQueue) WdfIoQueueStart(b->IoQueue);
@@ -755,7 +756,8 @@ NTSTATUS BtEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
             WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(BtFirstLookMs(b)));
             return STATUS_SUCCESS;
         }
-        CenRequestRecovery(&b->Bus, CEN_RECOVERY_RESUME, FALSE);
+        if (b->Initialized)
+            CenRequestRecovery(&b->Bus, faulted ? CEN_RECOVERY_FAULT : CEN_RECOVERY_RESUME, FALSE);
         return STATUS_DEVICE_NOT_READY;
     }
     if (b->ChildAdded) {
@@ -763,8 +765,12 @@ NTSTATUS BtEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
          * the function again and the bus has clamped the N1, so touch nothing
          * (AppleCentauriCommon/BUS.md S2, S3). The bus restart reloads the
          * firmware and enumerates this radio again; ask for it in case only
-         * this radio was powered down (a no-op once the bus has queued it). */
-        if (Previous == WdfPowerDeviceD3) CenRequestRecovery(&b->Bus, CEN_RECOVERY_RESUME, FALSE);
+         * this radio was powered down (a no-op once the bus has queued it).
+         * A radio that had failed before the sleep stays under the bus's
+         * limit (B2); one that never worked does not ask, as in BtPump. */
+        if (Previous == WdfPowerDeviceD3 && b->Initialized)
+            CenRequestRecovery(&b->Bus, (b->RecoveryRequested || b->FaultBeforeStop) ?
+                               CEN_RECOVERY_FAULT : CEN_RECOVERY_RESUME, FALSE);
         return STATUS_DEVICE_NOT_READY;
     }
     WdfWaitLockAcquire(b->Bus.Lock, NULL);
@@ -794,17 +800,21 @@ NTSTATUS BtExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
     /* Voice from before a sleep is stale, on the warm path as well. */
     WdfWaitLockAcquire(b->Bus.Lock, NULL);
     CenBtScoClear(&b->ScoRx); CenBtScoClear(&b->ScoTx);
-    WdfWaitLockRelease(b->Bus.Lock);
     if (Target == WdfPowerDeviceD3 &&
         WdfDeviceGetSystemPowerAction(Device) != PowerActionHibernate &&
         WdfDeviceGetSystemPowerAction(Device) != PowerActionShutdownOff &&
         b->Ready && !b->Bus.Faulted && !InterlockedCompareExchange(&b->Bus.StandbyQuiet, 0, 0)) {
         /* Warm S0ix: timers/queue paused cleanly while N1 stays live. */
         b->WarmSuspended = TRUE;
+        b->FaultBeforeStop = FALSE;
+        WdfWaitLockRelease(b->Bus.Lock);
         return STATUS_SUCCESS;
     }
     b->WarmSuspended = FALSE;
-    WdfWaitLockAcquire(b->Bus.Lock, NULL); b->Ready = FALSE; b->Negotiated = FALSE;
+    b->Ready = FALSE; b->Negotiated = FALSE;
+    /* The stop itself can fault a healthy lease. Preserve only an earlier
+     * fault, including one the recovery worker has not reported yet. */
+    b->FaultBeforeStop = b->Bus.Faulted;
     status = CenStop(&b->Bus); WdfWaitLockRelease(b->Bus.Lock);
     for (i = 0; i < 2; ++i) { if (b->Reads[i]) WdfIoQueuePurgeSynchronously(b->Reads[i]); CenFifoClear(&b->Rx[i]); }
     for (i = 0; i < 3; ++i) CenFifoClear(&b->Tx[i]);
