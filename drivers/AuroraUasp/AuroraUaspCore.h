@@ -164,6 +164,7 @@ typedef enum aurora_uasp_urb_outcome {
 typedef struct aurora_uasp_completion_input {
     uint16_t expected_tag;
     bool has_data_phase;
+    bool device_removing;
     uint32_t data_requested;
     uint32_t data_transferred;
     aurora_uasp_urb_outcome cmd_outcome;
@@ -240,6 +241,14 @@ uint32_t aurora_uasp_tag_pool_active_count(
 void aurora_uasp_evaluate_completion(
     const aurora_uasp_completion_input *in,
     aurora_uasp_completion_result *out);
+
+bool aurora_uasp_cdb_needs_write_through_sync(
+    const uint8_t *cdb,
+    size_t cdb_len,
+    bool adapter_cache_enable);
+
+bool aurora_uasp_is_sync_cache_unsupported(
+    const aurora_uasp_status_iu *iu);
 
 #ifdef __cplusplus
 }
