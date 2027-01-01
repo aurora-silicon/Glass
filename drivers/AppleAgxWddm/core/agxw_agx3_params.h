@@ -55,6 +55,10 @@ extern "C" {
 #define AGXW_G17_FEATURE_FEW_PRIMITIVES (UINT64_C(1) << 13)
 #define AGXW_G17_FEATURE_RENDER_STAGE_PREFIXES_V2 (UINT64_C(1) << 33)
 #define AGXW_G17_FEATURE_RENDER_MESH_OUTPUT (UINT64_C(1) << 38)
+/* WINDOWS: Mesa names the same bit DRM_ASAHI_FEATURE_M5_MSAA_8X. The renders of
+ * this KMD take eight samples per pixel. Linux takes them too and has no bit;
+ * Mesa offers 8x on Windows only when it sees this one. */
+#define AGXW_G17_FEATURE_M5_MSAA_8X (UINT64_C(1) << 50)
 #define AGXW_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED (UINT64_C(1) << 63)
 
 /* struct drm_asahi_params_global, Mesa cd05d39 include/drm-uapi/asahi_drm.h

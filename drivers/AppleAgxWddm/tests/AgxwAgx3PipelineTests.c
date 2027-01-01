@@ -1474,8 +1474,8 @@ static void test_compute_matrix_descriptor_and_sksm(void)
     check(rd32(desc, 0x748u) == ((40u * 12u) << 16 | 40u),
           "matrix desc: plain register header encodes 40 regs");
     check(rd32(desc, 0x40u + 10u * 12u) == 0x1a458u &&
-              rd64(desc, 0x40u + 10u * 12u + 4u) == UINT64_C(0x10c08860),
-          "matrix desc: 25G76 descriptor_flag_60a=0 encodes 0x10c08860");
+              rd64(desc, 0x40u + 10u * 12u + 4u) == UINT64_C(0x14c08a60),
+          "matrix desc: the single-cluster parts dispatch with 0x14c08a60");
     check(rd32(desc, 0x40u + 22u * 12u) == 0x107a1u &&
               rd64(desc, 0x40u + 22u * 12u + 4u) == UINT64_C(0xff0000),
           "matrix desc: plain 0x107a1 omits bit 25");
@@ -1508,6 +1508,34 @@ static void test_compute_matrix_descriptor_and_sksm(void)
     check((rd64(sksm_plain.bytes, 0u) & (UINT64_C(1) << 63)) == 0u &&
               (rd64(sksm_mat.bytes, 0u) & (UINT64_C(1) << 63)) != 0u,
           "matrix desc: SKSM flag_bit63 set only when matrix_ops!=0");
+
+    /* T8140 A18 Pro (g17p_regs=1, m5_graph=0) must NOT receive base-M5 single-cluster
+     * descriptor extensions or event_mask[1] pool holds, while base M5 (g17p_regs=0,
+     * m5_graph=0) keeps them. */
+    {
+        struct agxw_g17_compute_owner g17p_owner = owner;
+        struct agxw_g17_sksm_prepared sksm_m5, sksm_g17p;
+        g17p_owner.g17p_regs = 1u;
+        g17p_owner.num_clusters = 1u;
+        g17p_owner.cores_per_cluster = 6u;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.control_stream_base = UINT64_C(0x1000100000);
+        cmd.control_stream_end = UINT64_C(0x1000100030);
+        cmd.control_stream_terminator = UINT64_C(0x100010002c);
+        check(agxw_g17_compute_encode_descriptor_object(desc, &g17p_owner, &cmd, 2u) == 0,
+              "g17p desc: A18 Pro encode succeeded");
+        check(rd32(desc, 0x748u) == ((36u * 12u) << 16 | 36u),
+              "g17p desc: A18 Pro register header encodes 36 regs");
+        check(rd64(desc, 4u) == 0u && rd32(desc, 0xf70u) == 0u &&
+                  rd64(desc, 0xfb2u + 0x21u) == 1u && desc[0xfb2u + 0x09u + 2u] == 0u,
+              "g17p desc: A18 Pro keeps submit_sequence=0, work_ordinal=0, completion_identity=1");
+        check(agxw_g17_compute_prepare_entry_slot_ex(2u, 0u, 0u, &owner, &sksm_m5) == 0 &&
+                  rd64(sksm_m5.bytes, 0x130u) == (UINT64_C(1) << owner.context_id),
+              "m5 sksm: base M5 sets event_mask[1] bit for context");
+        check(agxw_g17_compute_prepare_entry_slot_ex(2u, 0u, 0u, &g17p_owner, &sksm_g17p) == 0 &&
+                  rd64(sksm_g17p.bytes, 0x130u) == 0u,
+              "g17p sksm: A18 Pro omits base-M5 event_mask[1] hold");
+    }
 
     free(sigs);
     free(desc);
@@ -1828,7 +1856,75 @@ static void test_layered_render_and_zls(void)
                   &prof_p, &prof_c, &out_p, &out_c, usc_req) == 0 &&
                   out_p.aux_fb_flags == UINT64_C(0x14c000),
               "M5 reference render with DBIAS_IS_INT propagates bit 18 into aux_fb_flags");
+
+        /* 5. Multisample passes: what a tile holds decides, not the sample
+         * count alone. */
+        {
+            static const struct
+            {
+                uint8_t samples, utile_width, utile_height, sample_size;
+                uint64_t positions;
+                uint64_t allocation; /* 0: refused */
+            } ms[] = {
+                {2u, 32u, 32u, 8u, 0x44ccu, 0x20000u},
+                {2u, 16u, 16u, 120u, 0x44ccu, 0x40000u},
+                {4u, 32u, 16u, 8u, UINT64_C(0xeaa26e26), 0x40000u},
+                {4u, 16u, 16u, 64u, UINT64_C(0xeaa26e26), 0x40000u},
+                {8u, 16u, 16u, 8u, UINT64_C(0x1ffb71d3359db759), 0x40000u},
+                {8u, 16u, 16u, 32u, UINT64_C(0x0123456789abcdef), 0x40000u},
+                {8u, 32u, 16u, 8u, UINT64_C(0x1ffb71d3359db759), 0u}, /* 4096 samples */
+                {8u, 16u, 16u, 40u, UINT64_C(0x1ffb71d3359db759), 0u}, /* 80 KiB */
+                {4u, 32u, 32u, 8u, UINT64_C(0xeaa26e26), 0u},          /* 4096 samples */
+                {2u, 16u, 16u, 12u, 0x44ccu, 0u},                      /* not whole units */
+                {16u, 16u, 16u, 8u, 0u, 0u},
+            };
+            int ok = 1;
+
+            for (size_t i = 0; i < sizeof(ms) / sizeof(ms[0]); i++)
+            {
+                int status;
+
+                build_render_cmd(raw_cmd, 64u, 64u, 1u, ms[i].samples, UINT64_C(0x1000100000));
+                raw_cmd[0x9cu] = ms[i].utile_width;
+                raw_cmd[0x9du] = ms[i].utile_height;
+                raw_cmd[0x9fu] = ms[i].sample_size;
+                wr64(raw_cmd, 0x80u, ms[i].positions);
+                memset(&out_p, 0, sizeof(out_p));
+                memset(&out_c, 0, sizeof(out_c));
+                status = agxw_g17_translate_render(raw_cmd, sizeof(raw_cmd), NULL, NULL,
+                                                   &full_space, &prof_p, &prof_c, &out_p, &out_c,
+                                                   usc_req);
+                if (ms[i].allocation == 0u)
+                    ok &= status != 0;
+                else
+                    ok &= status == 0 && out_p.tib_blocks == ms[i].allocation &&
+                          out_p.multisample_control == ms[i].positions &&
+                          (1u << (out_p.utile_config & 3u)) == ms[i].samples;
+            }
+            check(ok, "M5 multisample passes follow the tile's sample and byte limits");
+        }
     }
+
+    /* 6. Eight samples of D32F make a 32 byte element: 16 KiB hold 32x16. */
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.width = 64u;
+    cmd.height = 64u;
+    cmd.layers = 1u;
+    cmd.samples = 8u;
+    cmd.depth_dimensions = 63u | (63u << 16);
+    cmd.zls_control = 0x88000u;
+    cmd.depth_clear = 0x3f800000u;
+    cmd.depth.base = bounds[0] + bounds[1] - 0x20000u;
+    check(agxw_g17_validate_m5_reference_depth(&cmd, &space) == 0,
+          "ZLS admits 64x64 D32F at eight samples in 128 KiB");
+    cmd.depth.base += 0x80u;
+    check(agxw_g17_validate_m5_reference_depth(&cmd, &space) != 0,
+          "ZLS refuses eight samples of depth past the end of the mapping");
+    cmd.depth.base = bounds[0];
+    cmd.depth.compression_base = bounds[0] + 0x20000u;
+    cmd.zls_control = 0x88044u;
+    check(agxw_g17_validate_m5_reference_depth(&cmd, &space) == AGXW_G17_TRANSLATE_ZLS_FIELDS,
+          "ZLS refuses compressed depth at eight samples");
 }
 
 /* A desktop's order: a dispatch opens the job, the first render installs the
