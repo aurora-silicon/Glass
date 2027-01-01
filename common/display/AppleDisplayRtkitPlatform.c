@@ -2907,8 +2907,11 @@ static NTSTATUS AppleDisplayColorPlanCommand(
         if (!AppleDisplayColorSync(Platform, TRUE)) {
             /* A chain can stop after the curve reached the panel.  Put the
              * saved SDR curve back before leaving the old frame up, so a
-             * failed HDR entry never leaves PQ transfer with SDR content. */
-            (VOID)AppleDisplayColorSync(Platform, FALSE);
+             * failed HDR entry never leaves PQ transfer with SDR content.
+             * Only roll back when at least one block was applied so persistent
+             * firmware errors do not clear V13.fail_count and bypass backoff. */
+            if (Color->V13.applied != 0u)
+                (VOID)AppleDisplayColorSync(Platform, FALSE);
             AppleDisplayColorNoteSyncFailure(Platform);
             return STATUS_DEVICE_BUSY;
         }
