@@ -1,12 +1,15 @@
 /* SPDX-License-Identifier: MIT */
 #define CEN_FILE_ID 1
 #include "Centauri.h"
+#include "CentauriPlatformCore.h"
 
 /* Diagnostic value only: no MMIO sample was taken for this register. */
 #define CEN_DIAGNOSTIC_UNAVAILABLE 0xBADC0DE2u
 
 const GUID GUID_CENTAURI_PLATFORM_INTERFACE =
     {0xcf29579d, 0x3b50, 0x4662, {0xa4, 0xb1, 0xc2, 0x76, 0x0c, 0xe8, 0x22, 0x61}};
+const GUID GUID_CENTAURI_INTERRUPT_INTERFACE =
+    {0xa2f8ff5d, 0xd452, 0x4d0f, {0xa4, 0x01, 0xac, 0xf4, 0xde, 0xe2, 0x46, 0xe0}};
 static const GUID CenBusInterfaceGuid =
     {0x496b8280, 0x6f25, 0x11d0, {0xbe, 0xaf, 0x08, 0x00, 0x2b, 0xe2, 0x09, 0x2f}};
 
@@ -179,11 +182,12 @@ NTSTATUS CenPrepareWindow(CEN_DEVICE *C, WDFDEVICE Device, PHYSICAL_ADDRESS Star
     PCI_COMMON_CONFIG pci;
     WDF_OBJECT_ATTRIBUTES attributes;
     ULONG count;
+    SIZE_T wanted = C->WindowWanted;
     NTSTATUS status;
     PAGED_CODE();
     if (Function != CEN_ALPHA && Function != CEN_BETA) return STATUS_INVALID_PARAMETER;
     if (C->Lease || C->Bar) return STATUS_DEVICE_BUSY;
-    RtlZeroMemory(C, sizeof(*C)); C->Device = Device; C->Function = Function;
+    RtlZeroMemory(C, sizeof(*C)); C->Device = Device; C->Function = Function; C->WindowWanted = wanted;
     RtlZeroMemory(&bus, sizeof(bus)); RtlZeroMemory(&pci, sizeof(pci));
     C->Step = 2;
     status = WdfFdoQueryForInterface(Device, &CenBusInterfaceGuid,
@@ -194,7 +198,9 @@ NTSTATUS CenPrepareWindow(CEN_DEVICE *C, WDFDEVICE Device, PHYSICAL_ADDRESS Star
     bus.InterfaceDereference(bus.Context);
     C->Identity = (ULONG)pci.VendorID | ((ULONG)pci.DeviceID << 16);
     if (count != PCI_COMMON_HDR_LENGTH || pci.VendorID != 0x106b ||
-        pci.DeviceID != (Function == CEN_ALPHA ? 0x1902 : 0x1903))
+        (Function == CEN_ALPHA
+             ? (pci.DeviceID != 0x1902u)
+             : (pci.DeviceID != 0x1903u && pci.DeviceID != 0x1181u)))
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
     C->Step = 4;
@@ -213,10 +219,12 @@ NTSTATUS CenPrepareWindow(CEN_DEVICE *C, WDFDEVICE Device, PHYSICAL_ADDRESS Star
     /* Owners predating RequestRecovery report a shorter interface. */
     if (C->Platform.Header.Size < RTL_SIZEOF_THROUGH_FIELD(CEN_PLATFORM_INTERFACE, BarLength) ||
         C->Platform.Header.Version != CEN_PLATFORM_VERSION ||
-        !((C->Platform.ChipId == 0x8142 && (C->Platform.BoardId == 813 || C->Platform.BoardId == 815)) ||
-          ((C->Platform.ChipId == 0x8152 || C->Platform.ChipId == 0x6050 || C->Platform.ChipId == 0x6051) &&
-           C->Platform.BoardId != 0 && C->Platform.BoardId <= 0xffu)) ||
-        C->Platform.FirmwareProfile != CEN_PROFILE_25G76 ||
+        !AppleCentauriIsN1CapableChipId(C->Platform.ChipId) ||
+        C->Platform.BoardId == 0 ||
+        (C->Platform.BoardId > 0xffu &&
+         !(C->Platform.ChipId == 0x8142u &&
+           (C->Platform.BoardId == 813u || C->Platform.BoardId == 815u))) ||
+        C->Platform.FirmwareProfile == 0 ||
         !C->Platform.Acquire || !C->Platform.Allocate || !C->Platform.Quiesce ||
         !C->Platform.Free || !C->Platform.Release || !C->Platform.Header.InterfaceDereference) {
         status = STATUS_REVISION_MISMATCH; goto fail;
@@ -226,6 +234,16 @@ NTSTATUS CenPrepareWindow(CEN_DEVICE *C, WDFDEVICE Device, PHYSICAL_ADDRESS Star
     if (!NT_SUCCESS(status)) goto fail;
     C->Step = 9;
     if (!C->Lease) { status = STATUS_DEVICE_CONFIGURATION_ERROR; goto fail; }
+    {
+        /* Optional. The platform reference above outlives every use of it. */
+        CEN_INTERRUPT_INTERFACE interrupt;
+        RtlZeroMemory(&interrupt, sizeof(interrupt));
+        if (NT_SUCCESS(WdfFdoQueryForInterface(Device, &GUID_CENTAURI_INTERRUPT_INTERFACE,
+            (PINTERFACE)&interrupt, sizeof(interrupt), CEN_INTERRUPT_VERSION, NULL))) {
+            C->RegisterInterrupt = interrupt.Register;
+            if (interrupt.Header.InterfaceDereference) interrupt.Header.InterfaceDereference(interrupt.Header.Context);
+        }
+    }
     C->ExecRegister = Function == CEN_ALPHA ? 8 : 0x18;
     C->IpcRegister = Function == CEN_ALPHA ? 0xc : 0;
     C->ContextRegister = Function == CEN_ALPHA ? 0x10 : 4;
@@ -240,11 +258,15 @@ NTSTATUS CenPrepareWindow(CEN_DEVICE *C, WDFDEVICE Device, PHYSICAL_ADDRESS Star
         Function == CEN_BETA ? 0x100000 : 0x10000, 0x4000, &C->Context);
     if (!NT_SUCCESS(status)) goto fail;
     if (Function == CEN_BETA) C->Window = C->Context;
-    else { C->Step = 12; status = C->Platform.Allocate(C->Lease, 0x1000000, 0x4000, &C->Window); }
+    else {
+        C->Step = 12; status = STATUS_INSUFFICIENT_RESOURCES;
+        if (wanted > CEN_ALPHA_WINDOW) status = C->Platform.Allocate(C->Lease, wanted, 0x4000, &C->Window);
+        if (!NT_SUCCESS(status)) status = C->Platform.Allocate(C->Lease, CEN_ALPHA_WINDOW, 0x4000, &C->Window);
+    }
     if (!NT_SUCCESS(status)) goto fail;
     C->Step = 13;
     if (!CenDmaValid(&C->Context, 0x10000) || !CenDmaValid(&C->Window,
-        Function == CEN_ALPHA ? 0x1000000 : 0x100000)) {
+        Function == CEN_ALPHA ? CEN_ALPHA_WINDOW : 0x100000)) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR; goto fail;
     }
     C->Step = 14;
@@ -300,8 +322,8 @@ NTSTATUS CenStart(CEN_DEVICE *C) {
 }
 
 /* Alpha follows Linux alpha_message() (centauri_wifi.c @ 78828af3): publish the
- * main TR head at index[3][0] and, after the first message, mirror it at
- * index[3][8] (MTR_VEC); complete when the TR tail index[1][0] reaches it
+ * main TR head at index[3][0] and, for every message but the very first, mirror
+ * it at index[3][8] (MTR_VEC), also in slot 0 of a later round; complete when the TR tail index[1][0] reaches it
  * (2 s); then ack completion vector 0 by copying its head. Linux never reads
  * the main completion record or requires the CR head to match. */
 NTSTATUS CenMessage(CEN_DEVICE *C, const VOID *Message, USHORT Length) {
@@ -325,7 +347,7 @@ NTSTATUS CenMessage(CEN_DEVICE *C, const VOID *Message, USHORT Length) {
     CenPut64(d + 4, C->Context.DeviceAddress + C->Messages + slot * 512);
     CenPut16(d + 12, tag);
     CenPublish(C, 3, 0, next);
-    if (alpha && slot) CenPublish(C, 3, 8, next);
+    if (alpha && C->MainMirror) CenPublish(C, 3, 8, next);
     CenDoorbell(C, C->Doorbell, C->Function == CEN_BETA ? next : 1);
     deadline = CenNow() + (alpha ? 2000 : 1500);
     while (CenIndex(C, 1, 0) != next || (!alpha && CenIndex(C, 0, 0) != next)) {
@@ -336,7 +358,7 @@ NTSTATUS CenMessage(CEN_DEVICE *C, const VOID *Message, USHORT Length) {
     KeMemoryBarrier();
     if (!alpha && (CenGet16(r + 4) != tag || CenGet16(r + 6) != Length || CenGet32(r + 8)))
         return CenFault(C, STATUS_DEVICE_PROTOCOL_ERROR);
-    C->MainHead = next; C->MainTag = tag;
+    C->MainHead = next; C->MainTag = tag; C->MainMirror = TRUE;
     CenPublish(C, 2, 0, alpha ? CenIndex(C, 0, 0) : next);
     return STATUS_SUCCESS;
 }
@@ -362,6 +384,9 @@ VOID CenRegisterStandby(CEN_DEVICE *C, BOOLEAN (*Quiet)(PVOID Context, BOOLEAN E
     if (C->Lease && CEN_PLATFORM_HAS_STANDBY(&C->Platform))
         C->Platform.RegisterStandby(C->Lease, Quiet, Context);
 }
+BOOLEAN CenRegisterInterrupt(CEN_DEVICE *C, VOID (*Notify)(PVOID Context), PVOID Context) {
+    return C->Lease && C->RegisterInterrupt && C->RegisterInterrupt(C->Lease, Notify, Context);
+}
 NTSTATUS CenRelease(CEN_DEVICE *C) {
     NTSTATUS status = CenStop(C);
     if (!NT_SUCCESS(status)) {
@@ -373,7 +398,7 @@ NTSTATUS CenRelease(CEN_DEVICE *C) {
         if (C->Window.Token && C->Window.Token != C->Context.Token)
             C->Platform.Free(C->Lease, &C->Window);
         if (C->Context.Token) C->Platform.Free(C->Lease, &C->Context);
-        C->Platform.Release(C->Lease); C->Lease = NULL;
+        C->Platform.Release(C->Lease); C->Lease = NULL; C->RegisterInterrupt = NULL;
     }
     if (C->InterfaceHeld) {
         if (C->Platform.Header.InterfaceDereference)
@@ -440,7 +465,10 @@ NTSTATUS CenReadAddress(WDFDEVICE Device, PCUNICODE_STRING Name, UCHAR Address[6
     if (!NT_SUCCESS(status)) return status;
     if (
         !(Address[0] | Address[1] | Address[2] | Address[3] | Address[4] | Address[5]) ||
-        (Address[0] & Address[1] & Address[2] & Address[3] & Address[4] & Address[5]) == 0xff)
+        (Address[0] & Address[1] & Address[2] & Address[3] & Address[4] & Address[5]) == 0xff ||
+        (Address[0] & 1u) != 0u ||
+        (Address[0] == 0x93u && Address[1] == 0x76u && Address[2] == 0x00u) ||
+        (Address[0] == 0x43u && Address[3] == 0x00u && Address[4] == 0x76u && Address[5] == 0x93u))
         return STATUS_INVALID_PARAMETER;
     return STATUS_SUCCESS;
 }

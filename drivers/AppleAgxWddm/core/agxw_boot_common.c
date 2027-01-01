@@ -553,6 +553,127 @@ int agxw_boot_apply_pstate_cap(struct agxw_g17_boot *b, const struct agxw_pstate
     return AGXW_G17_BOOT_OK;
 }
 
+uint32_t agxw_boot_has_active_fans(int32_t smc_max_fan_rpm, int32_t smc_fan_rpm)
+{
+    return (smc_max_fan_rpm > 0 || smc_fan_rpm > 0) ? 1u : 0u;
+}
+
+void agxw_boot_compute_thermal_caps(const struct agxw_thermal_policy_input *in,
+                                    struct agxw_thermal_policy_output *out)
+{
+    uint32_t lvl;
+
+    if (out == NULL)
+        return;
+    out->pstate_cap_x100 = 0u;
+    out->power_cap_mw = 0u;
+    if (in == NULL)
+        return;
+
+    lvl = in->thermal_level > 3u ? 3u : in->thermal_level;
+    if (lvl == 0u)
+        return;
+
+    /* Fanless 10-core M5 MacBook Air (J813/J815): preserve live-verified
+     * empirical thermal table. Fanned M5 (J704, T6050_S/C/D) and 6-core
+     * T8140 (A18 Pro / J700 Neo) must NOT use this 10-core J813 table; they
+     * flow into the proportional per-profile scaling below. */
+    if (in->is_m5_regionc_dvfs != 0u && in->active_fans == 0u &&
+        in->g17p_regs == 0u && in->board_j704 == 0u && in->m5_graph == 0u) {
+        static const uint32_t kJ813PstateCap[4] = { 0u, 1100u, 1000u, 900u };
+        static const uint32_t kJ813PowerCapMw[4] = { 0u, 11500u, 9500u, 7800u };
+        out->pstate_cap_x100 = kJ813PstateCap[lvl];
+        out->power_cap_mw = kJ813PowerCapMw[lvl];
+        return;
+    }
+
+    /* Proportional curves across all remaining profiles:
+     *   - Fanless (T8140 A18 Pro, M1/M2/M3/M4 Air, or failed-fan fallback):
+     *     scales smoothly at Warm/Hot/Critical from the profile's own RegionC/
+     *     GLOBALS default P-state ceiling and power budget.
+     *   - Fanned (J704, T6050_S/C/D, J516C, J514S, G16X, G18G, etc.):
+     *     leaves Warm uncapped so fans ramp first, then engages a proportional
+     *     Hot/Critical safety-net ceiling when fans saturate. */
+    {
+        static const uint32_t kFanlessPstatePct[4] = { 100u, 85u, 75u, 60u };
+        static const uint32_t kFannedPstatePct[4]  = { 100u, 100u, 85u, 70u };
+        static const uint32_t kFanlessPowerPct[4]  = { 100u, 80u, 68u, 55u };
+        static const uint32_t kFannedPowerPct[4]   = { 100u, 100u, 80u, 65u };
+        uint32_t ps_pct = in->active_fans != 0u ? kFannedPstatePct[lvl] : kFanlessPstatePct[lvl];
+        uint32_t pw_pct = in->active_fans != 0u ? kFannedPowerPct[lvl] : kFanlessPowerPct[lvl];
+        uint32_t base_ps = in->default_pstate_cap_a;
+        uint32_t base_pwr = in->default_max_power_mw;
+
+        if (base_ps == 0u) {
+            if (in->g17p_regs != 0u)
+                base_ps = 1000u;
+            else if (in->board_j704 != 0u || in->m5_graph != 0u)
+                base_ps = 1300u;
+            else if (in->fallback_pstate_cap_a != 0u)
+                base_ps = in->fallback_pstate_cap_a;
+            else
+                base_ps = 1200u;
+        }
+        if (base_pwr == 0u && in->g17p_regs != 0u)
+            base_pwr = 9550u;
+
+        if (ps_pct < 100u) {
+            uint32_t p_cap =
+                (uint32_t)((((uint64_t)base_ps * ps_pct) / 100u + 50u) / 100u) * 100u;
+            if (p_cap < 200u)
+                p_cap = 200u;
+            if (p_cap > base_ps)
+                p_cap = base_ps;
+            out->pstate_cap_x100 = p_cap;
+        }
+        if (base_pwr != 0u && pw_pct < 100u) {
+            uint32_t pwr_cap = (uint32_t)(((uint64_t)base_pwr * pw_pct) / 100u);
+            uint32_t min_floor = base_pwr < 4000u ? base_pwr : 4000u;
+            if (pwr_cap < min_floor)
+                pwr_cap = min_floor;
+            out->power_cap_mw = pwr_cap;
+        }
+    }
+}
+
+int64_t agxw_boot_thermal_cool_delay_100ns(int32_t thermal_level, int32_t die_deci_c,
+                                           int32_t actual_pstate,
+                                           uint32_t thermal_pstate_cap_x100,
+                                           uint32_t is_m5_regionc_dvfs,
+                                           uint32_t active_fans)
+{
+    int32_t cap_ps = 0;
+    int m5_dvfs_holding;
+
+    if (thermal_pstate_cap_x100 > 0u) {
+        uint32_t rounded = (thermal_pstate_cap_x100 + 50u) / 100u;
+        cap_ps = (int32_t)(rounded < 1u ? 1u : rounded);
+    }
+    m5_dvfs_holding = (thermal_level >= 1 && is_m5_regionc_dvfs != 0u &&
+                       cap_ps > 0 && actual_pstate > 0 &&
+                       actual_pstate <= cap_ps);
+
+    if (m5_dvfs_holding) {
+        /* RegionC DVFS is actively holding the commanded P-state cap:
+         * keep 0 ms duty-cycle pauses during Warm/Hot/Critical and retain
+         * EX_TIMER strictly as an emergency thermal rail below 105 C _CRT. */
+        if (die_deci_c >= 1035)
+            return -120000ll; /* 12.0 ms emergency rail */
+        if (die_deci_c >= 1025)
+            return -40000ll;  /*  4.0 ms pre-emergency rail */
+        return 0ll;
+    }
+    if (die_deci_c >= 1035)
+        return -140000ll;     /* 14.0 ms emergency rail below 105 C _CRT */
+    if (thermal_level >= 3 && die_deci_c >= 1015)
+        return -100000ll;     /* 10.0 ms high-critical rail (~8.5 W) */
+    if (thermal_level >= 3)
+        return -65000ll;      /*  6.5 ms critical rail (~9.5-10 W) */
+    if (thermal_level == 2 && active_fans == 0u)
+        return -25000ll;      /*  2.5 ms smooth fanless Hot pre-pace */
+    return 0ll;
+}
+
 /* ---- Cluster C: PMGR PS Register Transition -------------------------------- */
 
 int agxw_boot_pmgr_transition(struct agxw_g17_boot *b, uint32_t win, uint32_t offset,

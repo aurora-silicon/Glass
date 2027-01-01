@@ -164,6 +164,8 @@ static void test_byte_level_round_trip(void)
     assert(APPLE_SMC_GPIO_TELEMETRY_FLAG_DIAG_PREPROCESS == 0x800u);
     assert(offsetof(record_t, diag_preprocess_served) == 144u);
     record.flags |= APPLE_SMC_GPIO_TELEMETRY_FLAG_DIAG_PREPROCESS;
+    /* The start went on with the session of the driver before (no HELLO). */
+    assert(APPLE_SMC_GPIO_TELEMETRY_FLAG_SESSION_ADOPTED == 0x1000u);
     record.diag_preprocess_served = 22u; /* one battery poll pass */
     memcpy(image, &record, sizeof(image));
     assert((read_le(image, offsetof(record_t, flags), 4) &

@@ -119,6 +119,32 @@ int main(void)
                (long)DA.DisplayApertureRemovalState);
     }
 
+    /* Video plane P13: surface 0 is the video on screen, surface 1 the desktop. */
+    for (unsigned gone = 0u; gone < 2u; gone++) {
+        PAGXW_DISPLAY_SCANOUT_SURFACE desktop = &DA.DisplayScanoutSurfaces[1];
+
+        dbegin(gone ? "d5_video_goes_desktop_gone_already" : "d5_video_goes_desktop_stays");
+        DA.DisplayScanoutInterface.PresentScanout = dm_present_scanout;
+        DA.DisplayScanoutMode = AGXW_DISPLAY_SCANOUT_DIRECT_V3;
+        DA.DisplayScanoutSurfaces[0].Format = AGXW_VIDEO_FORMAT_NV12;
+        DA.DisplayCurrentScanoutSurface = desktop;
+        DA.VideoPlane.Surface = &DA.DisplayScanoutSurfaces[0];
+        dm.on_screen[0] = TRUE;
+        if (gone)
+            desktop->Handle = NULL;
+        dremove();
+        DCHECK(dm.presents == 1u && dm.pushes == 1u && DA.VideoPlane.Surface == NULL && DA.DisplayPathLost == 0 &&
+               dm.presented == desktop->Handle && dm.pushed == (gone ? NULL : desktop) &&
+               DA.DisplayApertureRemovalRequested == 1,
+               "the video is switched off with %s (presents %u, surface named %d, lost %ld)",
+               gone ? "the driver's own buffer: the desktop has no mapping" : "the desktop shown again", dm.presents,
+               dm.pushed != NULL, (long)DA.DisplayPathLost);
+        dm.on_screen[0] = FALSE;                     /* the swap is latched */
+        AgxwDisplayServiceApertureRemoval(&DA);
+        DCHECK(!dm.dart[0] && dfree(20000) && DA.DisplayApertureRemovalState == 1 && dm.dart[1],
+               "the next pass removes the video alone (state %ld, log %s)", (long)DA.DisplayApertureRemovalState, dm.log);
+    }
+
     printf("DISPLAY-REMOVAL END failures=%u\n", dfails);
     return 0;
 }

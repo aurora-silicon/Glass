@@ -64,6 +64,12 @@ typedef struct _APPLE_SMC_BATTERY_CONTEXT {
     struct ntasi_smc_battery_report Report;
     BOOLEAN Publishable;
     /*
+     * battc was told "no battery" because the report was old, although it
+     * passed the gate.  battc then drops its tag and does not ask again until
+     * it is notified, so the next good pass has to publish the battery anew.
+     */
+    BOOLEAN StaleRefused;
+    /*
      * battc's battery identity.  Incremented on every transition from "no
      * battery" to "battery present" so the class driver re-reads
      * BatteryInformation rather than trusting a stale copy.
@@ -77,6 +83,9 @@ typedef struct _APPLE_SMC_BATTERY_CONTEXT {
     BOOLEAN B0rmOrderKnown;
     BOOLEAN B0rmNative;
     ULONG B0rmOrderAttempts;
+
+    /* Per-SMC-session-epoch GET_KEY_INFO width cache (poll thread only). */
+    struct ntasi_smc_battery_width_cache WidthCache;
 
     /* Polling thread. */
     PKTHREAD PollThread;

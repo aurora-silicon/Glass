@@ -19,7 +19,9 @@
 #include "../AppleDisplayModeCore.h"
 #include "../AppleDisplayDirectSessionCore.h"
 #include "../AppleDisplayDirectScanoutCore.h"
+#include "../../dcp/tests/V27LinuxReference.h"
 #include "../../../drivers/AppleDart/AppleDartT8110HandoffMmioCore.h"
+#include "../../../tests/image_pointers.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -1318,6 +1320,140 @@ static void check_restore(const uint8_t *r, uint32_t *nits)
     sim.restore_checked = 1;
 }
 
+/* ---- Firmware 27: the layers of the last accepted swap ---- */
+
+/* What the test expects each surface address to be backed by. */
+#define STAGE_SURFACES 6u
+struct stage_surface {
+    uint64_t dva;
+    const uint64_t *pages;
+    uint32_t page_count;
+};
+static struct {
+    int on; /* the simulated firmware speaks 27.2 */
+    unsigned accepted;
+    struct reference_dcp_swap_submit_req last;
+    struct stage_surface surfaces[STAGE_SURFACES];
+} stage;
+
+static uint64_t stage_extent(const struct dcp_surface *d)
+{
+    uint64_t end = (uint64_t)d->stride * d->height;
+
+    if (d->plane_cnt == 2)
+        end = (uint64_t)d->planes[1].offset + d->planes[1].size;
+    return end;
+}
+
+/* Every byte the pipe reads for `r` is mapped to the page it should be. */
+static int stage_mapped(const struct reference_dcp_swap_submit_req *r)
+{
+    for (unsigned i = 0; i < 4; i++) {
+        const struct stage_surface *known = NULL;
+        uint64_t iova = r->surf_iova[i], end;
+
+        if (r->surf_null[i])
+            continue;
+        end = stage_extent(&r->surf[i].base);
+        for (unsigned k = 0; k < STAGE_SURFACES; k++)
+            if (stage.surfaces[k].dva != 0 && stage.surfaces[k].dva == iova)
+                known = &stage.surfaces[k];
+        for (uint64_t off = 0; off < end; off += PAGE) {
+            uint64_t pa = 0;
+
+            if (translate(ASI_DIRECT_STREAM_SCANOUT, iova + off, &pa) != 0)
+                return 0;
+            if (known != NULL && (off / PAGE >= known->page_count ||
+                                  pa != known->pages[off / PAGE]))
+                return 0;
+        }
+    }
+    return 1;
+}
+
+/* What the real pipe does with a record it cannot take is a crash. */
+static void check_layers(const struct reference_dcp_swap_submit_req *r)
+{
+    static const unsigned lowest_first[4] = {2, 0, 1, 3};
+    const int blank = r->surf_null[0] && r->surf_null[1] &&
+                      r->surf_null[2] && r->surf_null[3];
+    int below = 0;
+
+    if ((r->swap.swap_enabled & 0x80000007u) != 0x80000007u ||
+        r->swap.swap_completed != r->swap.swap_enabled ||
+        (r->swap.bg_color != 0xff000000u && !blank))
+        violation("v27 record: enabled 0x%x, completed 0x%x, background 0x%x",
+                  r->swap.swap_enabled, r->swap.swap_completed,
+                  r->swap.bg_color);
+    for (unsigned n = 0; n < 4; n++) {
+        unsigned i = lowest_first[n];
+        const struct dcp_surface *d = &r->surf[i].base;
+        const struct dcp_rect *src = &r->swap.src_rect[i];
+        const struct dcp_rect *dst = &r->swap.dst_rect[i];
+
+        if (r->surf_null[i])
+            continue;
+        if (!(r->swap.swap_enabled & (1u << i)))
+            violation("v27 slot %u shown but not enabled", i);
+        if (dst->w < 32 || dst->h < 32 || dst->x + dst->w > FB_W ||
+            dst->y + dst->h > FB_H)
+            violation("v27 slot %u: %ux%u at %u,%u crashes DCP", i, dst->w,
+                      dst->h, dst->x, dst->y);
+        if (src->x + src->w > d->width || src->y + src->h > d->height ||
+            dst->w > src->w * 4 || src->w > dst->w * 2 ||
+            dst->h > src->h * 4 || src->h > dst->h * 2)
+            violation("v27 slot %u: source or scale", i);
+        if (d->plane_cnt == 2 && below)
+            violation("v27: a video above another layer");
+        if (below && d->format != 0x42475241u)
+            violation("v27: an opaque layer hides the one below");
+        below = 1;
+    }
+    if (!stage_mapped(r))
+        violation("v27: a layer is not mapped to its buffer");
+}
+
+static void fw_swap_submit_v27(uint64_t in, uint32_t in_len, uint32_t out_len)
+{
+    static struct reference_dcp_swap_submit_req r;
+    struct reference_dcp_swap_submit_resp out;
+    struct reference_dc_swap_complete_resp done;
+    int reject;
+
+    if (in_len != sizeof(r) || out_len != sizeof(out)) {
+        violation("A458 sizes 0x%x/0x%x", in_len, out_len);
+        ack_cmd();
+        return;
+    }
+    (void)dma(0, in, (uint8_t *)&r, sizeof(r), 0);
+    if (sim.open_swap_id == 0 || r.swap.swap_id != sim.open_swap_id)
+        violation("A458 swap id 0x%x, open 0x%x", r.swap.swap_id,
+                  sim.open_swap_id);
+    check_layers(&r);
+    if (external_published_id != NULL &&
+        *external_published_id != sim.open_swap_id)
+        violation("external swap ID not published before A408");
+    sim.submits_seen++;
+    reject = sim.sc.reject_submit;
+    memset(&out, 0, sizeof(out));
+    out.ret = reject ? 5u : 0u;
+    (void)dma(0, in + in_len, (uint8_t *)&out, sizeof(out), 1);
+    ack_cmd();
+    if (!reject) {
+        sim.swaps_submitted++;
+        stage.last = r;
+        stage.accepted++;
+        memset(&done, 0, sizeof(done));
+        done.swap_id = sim.open_swap_id;
+        done.swap_data_null = 1;
+        async_enqueue("D594", (const uint8_t *)&done, sizeof(done), 0);
+        async_q[(async_tail - 1u) % ASYNC_MAX].shows = 1;
+        async_q[(async_tail - 1u) % ASYNC_MAX].due_us =
+            sim.clock_us + sim.sc.vblank_us;
+    }
+    sim.open_swap_id = 0;
+}
+
 static void fw_swap_submit(uint64_t in, uint32_t in_len, uint32_t out_len)
 {
     static uint8_t r[SUBMIT_SIZE];
@@ -1482,6 +1618,14 @@ static void fw_iomfb(uint64_t p)
             afk_batch(2);
         fw_send(0x2d, UINT64_C(0x0040000000002000));
         sim.remote_sent++;
+    }
+    if (stage.on && strcmp(tag, "A456") == 0) {
+        fw_swap_start(rec + 12u, in_len, out_len);
+        return;
+    }
+    if (stage.on && strcmp(tag, "A458") == 0) {
+        fw_swap_submit_v27(rec + 12u, in_len, out_len);
+        return;
     }
     if (strcmp(tag, "A406") == 0) {
         fw_swap_start(rec + 12u, in_len, out_len);
@@ -2197,7 +2341,7 @@ static void start_for_5d(const struct scenario *sc)
 }
 
 static const struct asi_direct_scanout boot_scanout = {
-    FB_IOVA, 0x3f70000, FB_W, FB_H, FB_STRIDE, ASI_DIRECT_SCANOUT_L10R, 0, 0, 0};
+    FB_IOVA, 0x3f70000, FB_W, FB_H, FB_STRIDE, ASI_DIRECT_SCANOUT_L10R, 0, 0, 0, 0};
 
 static void run_level_d(const char *dir)
 {
@@ -3678,6 +3822,14 @@ static void run_crashlog(const char *dir)
           probe.streams[2].dart_role == ASI_DIRECT_DCP_DART);
     CHECK(asi_direct_crashlog_locate(&probe, ASI_DIRECT_CRASHLOG_IOVA,
                                    ASI_DIRECT_CRASHLOG_SIZE, &w) == ASI_DIRECT_OK);
+    CHECK(asi_direct_crashlog_locate_ex(NULL, &probe, ASI_DIRECT_CRASHLOG_IOVA,
+                                      ASI_DIRECT_CRASHLOG_SIZE, &w) ==
+          ASI_DIRECT_ERR_ARGUMENT);
+    {
+        uint64_t roots_null[ASI_DIRECT_STREAM_COUNT] = {0};
+        CHECK(asi_direct_gate_check_probe_ex(NULL, &probe, roots_null) ==
+              ASI_DIRECT_GATE_ERR_PROBE);
+    }
     CHECK(w.physical == UINT64_C(0x103e1390000) &&
           w.run_iova == UINT64_C(0x100070c4000) && w.run_length == 0x20000);
     /* Inside the run but offset: the PA follows. */
@@ -4625,6 +4777,398 @@ static void run_external_brightness_and_sleep(void)
     memset(ext_expected, 0, sizeof(ext_expected));
 }
 
+/* ---- A video picture under the desktop (failure model V1-V14) ---- */
+
+#define VIDEO_W 1920u
+#define VIDEO_H 1080u
+#define VIDEO_CHROMA (VIDEO_W * 1088u)
+#define VIDEO_BYTES (VIDEO_CHROMA + VIDEO_W * (VIDEO_H / 2u))
+#define VIDEO_PAGES ((VIDEO_BYTES + PAGE - 1u) / PAGE)
+
+static uint64_t stage_pages[STAGE_SURFACES][EXT_PAGES];
+
+/* A buffer of scattered pages; `index` names it in the stage. */
+static const uint64_t *stage_buffer(unsigned index, uint32_t count)
+{
+    static uint8_t *backing;
+
+    if (backing == NULL)
+        backing = page_alloc(PAGE);
+    CHECK(index < STAGE_SURFACES && count <= EXT_PAGES);
+    for (uint32_t n = 0; n < count; n++) {
+        stage_pages[index][n] = UINT64_C(0x10e00000000) +
+                                (uint64_t)index * 0x10000000u +
+                                (uint64_t)(count - n) * PAGE * 2u;
+    }
+    stage.surfaces[index].pages = stage_pages[index];
+    stage.surfaces[index].page_count = count;
+    return stage_pages[index];
+}
+
+static uint64_t stage_dva(unsigned index)
+{
+    return stage.surfaces[index].dva;
+}
+
+/* The slot that shows buffer `index`, or 4. */
+static unsigned stage_slot(unsigned index)
+{
+    for (unsigned i = 0; i < 4; i++)
+        if (!stage.last.surf_null[i] &&
+            stage.last.surf_iova[i] == stage_dva(index))
+            return i;
+    return 4;
+}
+
+static unsigned stage_layers(void)
+{
+    unsigned n = 0;
+
+    for (unsigned i = 0; i < 4; i++)
+        n += !stage.last.surf_null[i];
+    return n;
+}
+
+static int submit_video(struct asi_direct_external *b, uint64_t token,
+                        const struct asi_direct_external_video *video,
+                        uint32_t *id)
+{
+    int result;
+
+    external_published_id = id;
+    result = asi_direct_external_present_video(b, token, video, 200, id);
+    external_published_id = NULL;
+    return result;
+}
+
+static uint32_t is_retired(struct asi_direct_external *b, uint64_t token)
+{
+    uint32_t retired = 9;
+
+    CHECK(asi_direct_external_retired(b, token, &retired) == 0);
+    /* The two answers a caller can act on agree. */
+    if (!retired)
+        CHECK(asi_direct_external_unmap(b, token) ==
+              ASI_DIRECT_SESSION_ERR_BUSY);
+    return retired;
+}
+
+/* Every external layer on the screen holds its DART window (R4) and is not
+ * marked free. */
+static void check_held(const struct asi_direct_external *b)
+{
+    for (unsigned i = 0; i < 4; i++)
+        for (unsigned n = 0; n < ASI_DIRECT_EXTERNAL_SURFACES; n++) {
+            const struct asi_direct_external_surface *f = &b->surfaces[n];
+
+            if (stage.last.surf_null[i] || f->token == 0 ||
+                f->fb.iova != stage.last.surf_iova[i])
+                continue;
+            CHECK(!f->retired);
+            CHECK((session.live_slots &
+                   (UINT32_C(1) << ((f->fb.iova -
+                                     session.board->arena_base) >> 25))) != 0);
+        }
+}
+
+/* Fails without a word to the firmware and changes nothing. */
+static void refuse_video(struct asi_direct_external *b, uint64_t token,
+                         const struct asi_direct_external_video *video)
+{
+    unsigned words = sim.word_count, started = sim.swaps_started;
+    uint64_t current = b->current, shown = b->video_current.token;
+    uint32_t id = 77;
+
+    CHECK(submit_video(b, token, video, &id) != 0);
+    CHECK(id == 0 && sim.word_count == words && sim.swaps_started == started);
+    CHECK(!b->pending && !b->closed && !b->event_ready &&
+          b->current == current && b->video_current.token == shown);
+    if (video != NULL && video->token != 0 && video->token != shown &&
+        video->token != current)
+        for (unsigned i = 0; i < ASI_DIRECT_EXTERNAL_SURFACES; i++)
+            if (b->surfaces[i].token == video->token)
+                CHECK(is_retired(b, video->token));
+}
+
+static void finish_swap(struct asi_direct_external *b, uint32_t id)
+{
+    struct apple_display_present_completion e;
+
+    serve(20000);
+    CHECK(asi_direct_external_event(b, &e) && e.swap_id == id &&
+          e.status == APPLE_DISPLAY_PRESENT_COMPLETED);
+    CHECK(stage_mapped(&stage.last));
+    check_held(b);
+}
+
+static void run_external_video(void)
+{
+    static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 0};
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
+    static struct asi_direct_external b;
+    struct apple_display_present_completion e;
+    struct asi_direct_external_video video, moved, bad;
+    uint64_t a = 0, c = 0, v = 0, w = 0, none = 0, dva = 0;
+    uint32_t id = 0, submit_ret = 0;
+    unsigned before;
+
+    start_for_5d(&sc);
+    serve(100000);
+    memset(&stage, 0, sizeof(stage));
+    memset(&gate, 0, sizeof(gate));
+    memset(ext_expected, 0, sizeof(ext_expected));
+    gate.arm = ASI_DIRECT_GATE_ARM_H;
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_direct_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
+                                        FB_W, FB_H, FB_STRIDE) == 0);
+    asi_direct_external_init(&b);
+    CHECK(asi_direct_external_acquire(&b, &session, &owner) == 0);
+
+    /* V14: 26.x offers no video layer. */
+    CHECK(!asi_direct_session_video_supported(&session));
+    CHECK(asi_direct_external_map_video(&b, stage_buffer(2, VIDEO_PAGES),
+              VIDEO_PAGES, VIDEO_W, VIDEO_H, VIDEO_W, VIDEO_CHROMA,
+              ASI_DIRECT_SCANOUT_NV12, &v, &dva) != 0 && v == 0);
+    session.proto = ASI_DCP_PROTO_V27_2;
+    session.client.proto_v27_2 = 1;
+    stage.on = 1;
+    CHECK(asi_direct_session_video_supported(&session));
+
+    CHECK(asi_direct_external_acquire(&b, &session, &owner) == 0);
+    CHECK(asi_direct_external_map(&b, stage_buffer(0, EXT_PAGES), EXT_PAGES,
+              FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888, &a,
+              &stage.surfaces[0].dva) == 0);
+    CHECK(asi_direct_external_map(&b, stage_buffer(1, EXT_PAGES), EXT_PAGES,
+              FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888, &c,
+              &stage.surfaces[1].dva) == 0);
+
+    /* V13: what the map call refuses touches no page table. */
+    before = sim.range_calls;
+    CHECK(asi_direct_external_map_video(&b, stage_pages[2], VIDEO_PAGES,
+              VIDEO_W, VIDEO_H, VIDEO_W, VIDEO_W * (VIDEO_H - 1u),
+              ASI_DIRECT_SCANOUT_NV12, &none, &dva) != 0); /* over luma */
+    CHECK(asi_direct_external_map_video(&b, stage_pages[2], VIDEO_PAGES - 1u,
+              VIDEO_W, VIDEO_H, VIDEO_W, VIDEO_CHROMA,
+              ASI_DIRECT_SCANOUT_NV12, &none, &dva) != 0); /* cut off */
+    CHECK(asi_direct_external_map_video(&b, stage_pages[2], VIDEO_PAGES,
+              VIDEO_W, VIDEO_H, VIDEO_W, VIDEO_CHROMA,
+              ASI_DIRECT_SCANOUT_P010, &none, &dva) != 0); /* 2 bytes each */
+    CHECK(asi_direct_external_map_video(&b, stage_pages[2], VIDEO_PAGES,
+              VIDEO_W, VIDEO_H, VIDEO_W, VIDEO_CHROMA,
+              ASI_DIRECT_SCANOUT_BGRA8, &none, &dva) != 0);
+    CHECK(none == 0 && sim.range_calls == before);
+
+    CHECK(asi_direct_external_map_video(&b, stage_pages[2], VIDEO_PAGES,
+              VIDEO_W, VIDEO_H, VIDEO_W, VIDEO_CHROMA,
+              ASI_DIRECT_SCANOUT_NV12, &v, &stage.surfaces[2].dva) == 0);
+    CHECK(asi_direct_external_map_video(&b, stage_buffer(3, VIDEO_PAGES),
+              VIDEO_PAGES, VIDEO_W, VIDEO_H, VIDEO_W, VIDEO_CHROMA,
+              ASI_DIRECT_SCANOUT_NV12, &w, &stage.surfaces[3].dva) == 0);
+    CHECK(asi_direct_external_set_surface_color(&b, v,
+              ASI_DCP_H17G_COLORSPACE_BT709, ASI_DCP_H17G_XFER_BT1886, 0) == 0);
+    CHECK(asi_direct_external_set_surface_color(&b, w,
+              ASI_DCP_H17G_COLORSPACE_BT709, ASI_DCP_H17G_XFER_BT1886, 0) == 0);
+
+    CHECK(submit_video(&b, a, NULL, &id) == 0);
+    finish_swap(&b, id);
+    CHECK(stage_slot(0) == 2 && stage_layers() == 1);
+
+    /* V1, V3: the video goes under the desktop in one swap. */
+    video = (struct asi_direct_external_video){
+        v, {0, 0, VIDEO_W, VIDEO_H}, {0, 112, FB_W, 1440}};
+    before = stage.accepted;
+    CHECK(submit_video(&b, a, &video, &id) == 0);
+    CHECK(!is_retired(&b, a) && !is_retired(&b, v)); /* V5 */
+    finish_swap(&b, id);
+    CHECK(stage.accepted == before + 1u && stage_layers() == 2 &&
+          stage_slot(0) == 0 && stage_slot(2) == 2);
+    CHECK(!is_retired(&b, a) && !is_retired(&b, v)); /* V6 */
+    CHECK(stage.last.swap.dst_rect[2].y == 112 &&
+          stage.last.swap.dst_rect[2].w == FB_W &&
+          stage.last.swap.dst_rect[2].h == 1440 &&
+          stage.last.swap.src_rect[2].w == VIDEO_W &&
+          stage.last.swap.src_rect[2].h == VIDEO_H);
+    CHECK(stage.last.surf[2].base.planes[1].offset == VIDEO_CHROMA &&
+          stage.last.surf[2].base.colorspace == 2 &&
+          stage.last.surf[2].base.xfer_func == 2);
+
+    /* V4: brightness and the pointer keep it. */
+    CHECK(asi_direct_external_set_brightness(&b, &owner, 220) == 0);
+    CHECK(stage_layers() == 2 && stage_slot(0) == 0 && stage_slot(2) == 2);
+    before = stage.accepted;
+    CHECK(asi_direct_external_cursor_present(&b, &owner, &submit_ret) == 0);
+    serve(20000);
+    CHECK(stage.accepted == before + 1u && stage_layers() == 2 &&
+          stage_slot(0) == 0 && stage_slot(2) == 2 && !b.closed);
+
+    /* V5, V6: the next picture; the desktop stays. */
+    video.token = w;
+    CHECK(submit_video(&b, a, &video, &id) == 0);
+    CHECK(!is_retired(&b, v) && !is_retired(&b, w));
+    finish_swap(&b, id);
+    CHECK(is_retired(&b, v) && !is_retired(&b, w) && !is_retired(&b, a));
+    CHECK(stage_slot(3) == 2 && stage_slot(2) == 4);
+    /* Only the place changes. */
+    moved = video;
+    moved.dst = (struct asi_dcp_h17g_rect){300, 200, VIDEO_W, VIDEO_H};
+    CHECK(submit_video(&b, a, &moved, &id) == 0);
+    finish_swap(&b, id);
+    CHECK(!is_retired(&b, w) && stage.last.swap.dst_rect[2].x == 300);
+    /* Only the desktop flips. */
+    CHECK(submit_video(&b, c, &moved, &id) == 0);
+    finish_swap(&b, id);
+    CHECK(is_retired(&b, a) && !is_retired(&b, c) && !is_retired(&b, w));
+    CHECK(stage_slot(1) == 0 && stage_slot(3) == 2);
+
+    /* V8: a refused swap changes nothing on the screen. */
+    sim.sc.reject_submit = 1;
+    video.token = v;
+    CHECK(submit_video(&b, a, &video, &id) != 0);
+    CHECK(asi_direct_external_event(&b, &e) &&
+          e.status == APPLE_DISPLAY_PRESENT_ABANDONED);
+    CHECK(is_retired(&b, a) && is_retired(&b, v) && !is_retired(&b, c) &&
+          !is_retired(&b, w));
+    check_held(&b);
+    video.token = w; /* the pictures on the screen, at another place */
+    CHECK(submit_video(&b, c, &video, &id) != 0);
+    CHECK(asi_direct_external_event(&b, &e) &&
+          e.status == APPLE_DISPLAY_PRESENT_ABANDONED);
+    check_held(&b);
+    video.token = v;
+    sim.sc.reject_submit = 0;
+    CHECK(asi_direct_external_set_brightness(&b, &owner, 180) == 0);
+    CHECK(stage_slot(1) == 0 && stage_slot(3) == 2 &&
+          stage.last.swap.dst_rect[2].x == 300);
+
+    /* V2, V10, V11, V12: refused before the first mailbox word. */
+    bad = video;
+    bad.dst.width = 31;
+    refuse_video(&b, c, &bad);
+    bad = video;
+    bad.src = (struct asi_dcp_h17g_rect){0, 0, 32, 32};
+    bad.dst = (struct asi_dcp_h17g_rect){0, 0, 32, 31};
+    refuse_video(&b, c, &bad);
+    bad = video;
+    bad.dst.y = FB_H - 1440u + 1u;
+    refuse_video(&b, c, &bad);
+    bad = video;
+    bad.dst.x = UINT32_MAX - 100u;
+    refuse_video(&b, c, &bad);
+    bad = video;
+    bad.src.x = 2;
+    refuse_video(&b, c, &bad);
+    bad = video;
+    bad.src = (struct asi_dcp_h17g_rect){1, 0, VIDEO_W - 2u, VIDEO_H};
+    refuse_video(&b, c, &bad);
+    bad = video;
+    bad.dst.width = VIDEO_W / 2u - 1u;
+    refuse_video(&b, c, &bad);
+    bad = video;
+    bad.token = a; /* RGB as the video */
+    refuse_video(&b, c, &bad);
+    bad = video;
+    bad.token = 0;
+    refuse_video(&b, c, &bad);
+    bad.token = 0x7777;
+    refuse_video(&b, c, &bad);
+    refuse_video(&b, v, NULL); /* a video as the desktop */
+    refuse_video(&b, 0, &video); /* over the owner's own surface */
+    CHECK(b.surfaces[0].token == a);
+    b.surfaces[0].fb.format = ASI_DIRECT_SCANOUT_L10R;
+    refuse_video(&b, a, &video);
+    b.surfaces[0].fb.format = ASI_DIRECT_SCANOUT_BGRA8;
+    CHECK(asi_direct_external_reconfigure(&b, a, 1280, 832, 5120) == 0);
+    asi_direct_session_set_scaling(&session, ASI_DISP_SCALING_STRETCHED);
+    bad = video;
+    bad.dst = (struct asi_dcp_h17g_rect){0, 0, 1280, 720};
+    refuse_video(&b, a, &bad);
+    asi_direct_session_set_scaling(&session, ASI_DISP_SCALING_IDENTITY);
+    CHECK(asi_direct_external_reconfigure(&b, v, 640, 416, 2560) != 0);
+    CHECK(asi_direct_external_reconfigure(&b, a, 640, 416, 2560) == 0);
+    CHECK(asi_direct_external_reconfigure(&b, a, FB_W, FB_H, FB_STRIDE) == 0);
+    /* V1: no room under a pointer in one of the two slots. */
+    session.cursor_slot_valid = 1;
+    session.cursor_slot = 0;
+    CHECK(!asi_direct_session_video_supported(&session));
+    refuse_video(&b, c, &video);
+    session.cursor_slot_valid = 0;
+    CHECK(asi_direct_session_video_supported(&session));
+
+    /* V9, first half: the firmware went away with a swap in flight. */
+    sim.hold_d590 = 1;
+    CHECK(submit_video(&b, a, &video, &id) == 0 && b.pending);
+    CHECK(asi_direct_external_cold_restarted(&b) == 0);
+    CHECK(asi_direct_external_event(&b, &e) &&
+          e.status == APPLE_DISPLAY_PRESENT_ABANDONED);
+    CHECK(is_retired(&b, a) && is_retired(&b, v) && !is_retired(&b, c) &&
+          !is_retired(&b, w));
+    async_head = async_tail; /* the new firmware knows of no swap */
+    sim.hold_d590 = 0;
+
+    /* V4: the panel comes back with both layers. */
+    CHECK(asi_direct_external_panel_power(&b, &owner, &gate, 0) == 0);
+    CHECK(stage_layers() == 0 && !owner.panel_on);
+    /* V9, second half: neither goes while the pipe may read one of them. */
+    CHECK(asi_direct_external_release_dark(&b, &owner) ==
+          ASI_DIRECT_SESSION_ERR_BUSY);
+    CHECK(!is_retired(&b, c) && !is_retired(&b, w));
+    CHECK(asi_direct_external_panel_power(&b, &owner, &gate, 1) == 0);
+    CHECK(stage_layers() == 2 && stage_slot(1) == 0 && stage_slot(3) == 2 &&
+          stage.last.swap.dst_rect[2].x == 300);
+
+    /* V7: a present without a video ends it. */
+    CHECK(external_submit(&b, c, 200, &id) == 0);
+    CHECK(!is_retired(&b, w));
+    finish_swap(&b, id);
+    CHECK(is_retired(&b, w) && !is_retired(&b, c));
+    CHECK(stage_layers() == 1 && stage_slot(1) == 2);
+
+    /* V9: with the panel off and the pipe done, both go. */
+    video.token = w;
+    CHECK(submit_video(&b, c, &video, &id) == 0);
+    finish_swap(&b, id);
+    CHECK(asi_direct_external_panel_power(&b, &owner, &gate, 0) == 0);
+    {
+        const uint32_t live = session.live_slots;
+        const uint32_t bit = UINT32_C(1) <<
+            ((stage_dva(3) - session.board->arena_base) >> 25);
+
+        session.live_slots = bit; /* only the video's window */
+        CHECK(asi_direct_external_release_dark(&b, &owner) ==
+              ASI_DIRECT_SESSION_ERR_BUSY);
+        CHECK(!is_retired(&b, c) && !is_retired(&b, w));
+        session.live_slots = live & ~bit; /* only the desktop's */
+        CHECK(asi_direct_external_release_dark(&b, &owner) ==
+              ASI_DIRECT_SESSION_ERR_BUSY);
+        CHECK(!is_retired(&b, c) && !is_retired(&b, w));
+        session.live_slots = 0; /* as a cold restart leaves it */
+        CHECK(asi_direct_external_release_dark(&b, &owner) == 0);
+        CHECK(is_retired(&b, c) && is_retired(&b, w));
+    }
+    CHECK(asi_direct_external_panel_power(&b, &owner, &gate, 1) == 0);
+    CHECK(stage_layers() == 1);
+
+    /* V7: quiesce restores the owner's surface alone. */
+    CHECK(submit_video(&b, a, &video, &id) == 0);
+    finish_swap(&b, id);
+    CHECK(asi_direct_external_quiesce(&b, &session, &owner) ==
+          ASI_DIRECT_SESSION_ERR_BUSY);
+    serve(20000);
+    CHECK(asi_direct_external_event(&b, &e));
+    CHECK(asi_direct_external_quiesce(&b, &session, &owner) == 0);
+    CHECK(stage_layers() == 1 && stage_slot(0) == 4 && stage_slot(3) == 4);
+    CHECK(asi_direct_external_unmap(&b, a) == 0 &&
+          asi_direct_external_unmap(&b, c) == 0 &&
+          asi_direct_external_unmap(&b, v) == 0 &&
+          asi_direct_external_unmap(&b, w) == 0);
+    CHECK(asi_direct_external_stop_ready(&b, &owner) == 0);
+    if (sim.violations != 0)
+        fprintf(stderr, "video layer: %s\n", sim.first_violation);
+    CHECK(sim.violations == 0 && session.whole_sid0 == 0);
+    memset(&stage, 0, sizeof(stage));
+}
+
 /* ---- Hibernation (S4) resume: cold restart, F16 ---- */
 
 /* iBoot cold-booted DCP and built fresh roots (in new pages when `moved`,
@@ -4820,6 +5364,421 @@ static void run_cold_restart(const char *dir)
         CHECK(sim.violations == 0 && session.cpu_writes_refused == 0);
     }
     write_transcript(dir, "j813-session-cold-restart", &session);
+}
+
+/* ---- A driver update without a restart (drivers/AppleAgxWddm/
+ * FAILURE-MODES-live-update.md): the session goes from driver to driver while
+ * the firmware runs on and Windows' framebuffer stays on the panel. ---- */
+
+static unsigned next_calls[4], next_wall_calls;
+
+static uint64_t next_now_us(void *o)
+{
+    ++*(unsigned *)o;
+    return op_now_us(NULL);
+}
+
+static void next_mb_write64(void *o, uint32_t off, uint64_t v)
+{
+    ++*(unsigned *)o;
+    op_mb_write64(NULL, off, v);
+}
+
+static uint64_t next_wall_ms(void *o)
+{
+    (void)o;
+    next_wall_calls++;
+    return op_wall_ms(NULL);
+}
+
+static struct asi_direct_session_ops next_ops(void)
+{
+    struct asi_direct_session_ops n = ops;
+
+    n.now_us = next_now_us;
+    n.mailbox_write64 = next_mb_write64;
+    n.wall_clock_ms = next_wall_ms;
+    return n;
+}
+
+/* Refused, and the session exactly as it was. */
+static void check_kept(void)
+{
+    static struct asi_direct_session before;
+
+    before = session;
+    CHECK(asi_direct_session_detach(&session) == ASI_DIRECT_SESSION_ERR_STATE);
+    CHECK(memcmp(&before, &session, sizeof(before)) == 0);
+}
+
+static void run_handover(const char *dir, int flips)
+{
+    static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 16000};
+    static struct asi_direct_gate gate[3];
+    static struct asi_direct_owner owner[3];
+    static struct asi_direct_session before;
+    static uint64_t foreign_root[ASI_DIRECT_ROOT_ENTRIES];
+    const uint64_t back = flips ? BACK_PA : 0;
+    const uint64_t length = flips ? (uint64_t)FB_STRIDE * FB_H : 0;
+    struct asi_dcp_board_config other;
+    struct asi_direct_owner_state state, bad;
+    struct asi_direct_session_ops bound;
+    uint64_t *roots[ASI_DIRECT_STREAM_COUNT];
+    struct asi_direct_rect copy;
+    const uint64_t fresh = BACK_PA + UINT64_C(0x4000000);
+    unsigned live, tables, ranges, words;
+    uint32_t index, reported;
+    uint64_t iova, pa;
+
+    start_for_5d(&sc);
+    serve(100000);
+    memset(gate, 0, sizeof(gate));
+    memset(owner, 0, sizeof(owner));
+    memset(next_calls, 0, sizeof(next_calls));
+    gate[0].arm = gate[1].arm = gate[2].arm =
+        flips ? ASI_DIRECT_GATE_ARM_I : ASI_DIRECT_GATE_ARM_H;
+    CHECK(asi_direct_owner_init(&owner[0], &session, &gate[0], &boot_scanout) == 0);
+    /* U14: iBoot's picture on the panel is nothing the next driver can use. */
+    CHECK(asi_direct_owner_save(&owner[0], &session, &state) ==
+          ASI_DIRECT_SESSION_ERR_STATE);
+    CHECK(asi_direct_owner_attach_surfaces(&owner[0], &session, &gate[0],
+                                         SHADOW_PA, back, length, FB_W, FB_H,
+                                         FB_STRIDE) == 0);
+    sim_roots(roots);
+
+    for (unsigned n = 0; n < 2u; n++) {
+        struct asi_direct_owner *old = &owner[n], *next = &owner[n + 1u];
+
+        if (flips) {
+            CHECK(old->flip.enabled);
+            flip_frame(old, 10, 10, 100, 100, &index, &copy);
+            flip_frame(old, 20, 20, 50, 50, &index, &copy);
+            flip_frame(old, 0, 0, 10, 10, &index, &copy);
+            /* U14: a frame on its way, or the back buffer on the panel. */
+            CHECK(asi_direct_owner_save(old, &session, &state) ==
+                  ASI_DIRECT_SESSION_ERR_STATE);
+            serve(50000);
+            CHECK(asi_direct_owner_save(old, &session, &state) ==
+                  ASI_DIRECT_SESSION_ERR_STATE);
+            CHECK(asi_direct_owner_flip_disable(old, &session) == 0);
+            CHECK(sim.shown == 0);
+        }
+        /* U14: the panel off: Windows' picture is not there either. */
+        CHECK(asi_direct_owner_panel_power(old, &session, &gate[n], 0) == 0);
+        CHECK(asi_direct_owner_save(old, &session, &state) ==
+              ASI_DIRECT_SESSION_ERR_STATE);
+        CHECK(asi_direct_owner_panel_power(old, &session, &gate[n], 1) == 0);
+        serve(100000);
+        reported = 60u + n;
+        CHECK(asi_direct_owner_set_brightness(old, &session, &gate[n], reported) == 0);
+        /* U12: the report of that level is still on its way. */
+        CHECK(async_head != async_tail && session.client.reported_nits != reported);
+
+        /* U5 */
+        CHECK(asi_direct_session_handover_ready(&session));
+        session.crashed = 1;
+        check_kept();
+        session.crashed = 0;
+        session.dcpep.call_pending = 1;
+        check_kept();
+        session.dcpep.call_pending = 0;
+        session.s2r_state = ASI_DIRECT_S2R_DOMAINS_OFF;
+        check_kept();
+        session.s2r_state = ASI_DIRECT_S2R_RUNNING;
+        session.scanout_opaque = &gate[n];
+        check_kept();
+        session.scanout_opaque = NULL;
+        session.dart_stopped = 1;
+        check_kept();
+        session.dart_stopped = 0;
+        session.streams[ASI_DIRECT_STREAM_SCANOUT].range_pending = 1;
+        check_kept();
+        session.streams[ASI_DIRECT_STREAM_SCANOUT].range_pending = 0;
+
+        CHECK(asi_direct_owner_save(old, &session, &state) == 0);
+        CHECK(state.panel_on && state.saved_nits == reported &&
+              state.kept[0].physical == SHADOW_PA && state.kept[1].physical == back);
+        words = sim.word_count;
+        bound = next_ops();
+        CHECK(asi_direct_session_adopt(&session, &bound, &next_calls[n],
+                                     &asi_dcp_board_j813, roots) ==
+              ASI_DIRECT_SESSION_ERR_STATE); /* it still has a driver */
+        CHECK(asi_direct_session_detach(&session) == 0);
+        /* U11: nothing of the last driver, its owner or this executable. */
+        CHECK(image_pointer(&session, sizeof(session), NULL, 0) == SIZE_MAX);
+        CHECK(image_pointer(&state, sizeof(state), NULL, 0) == SIZE_MAX);
+        for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) /* its mappings */
+            CHECK(session.config.roots[i] == NULL && session.dart[i].roots[0] == NULL);
+        memset(old, 0xa5, sizeof(*old));
+        memset(&gate[n], 0xa5, sizeof(gate[n]));
+
+        /* U16 and a driver that lacks something: refused, nothing bound. */
+        before = session;
+        other = asi_dcp_board_j813;
+        other.arena_base += UINT64_C(0x2000000);
+        CHECK(asi_direct_session_adopt(&session, &bound, &next_calls[n], &other,
+                                     roots) == ASI_DIRECT_SESSION_ERR_ARENA);
+        roots[ASI_DIRECT_STREAM_SCANOUT] = foreign_root;
+        CHECK(asi_direct_session_adopt(&session, &bound, &next_calls[n],
+                                     &asi_dcp_board_j813, roots) ==
+              ASI_DIRECT_SESSION_ERR_DART);
+        sim_roots(roots);
+        bound.prop_alloc = NULL;
+        CHECK(asi_direct_session_adopt(&session, &bound, &next_calls[n],
+                                     &asi_dcp_board_j813, roots) ==
+              ASI_DIRECT_SESSION_ERR_ARGUMENT);
+        CHECK(memcmp(&before, &session, sizeof(before)) == 0);
+        bound = next_ops();
+        CHECK(asi_direct_session_adopt(&session, &bound, &next_calls[n],
+                                     &asi_dcp_board_j813, roots) == 0);
+        CHECK(asi_direct_session_adopt(&session, &bound, &next_calls[n],
+                                     &asi_dcp_board_j813, roots) ==
+              ASI_DIRECT_SESSION_ERR_STATE); /* once */
+        for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++)
+            CHECK(session.dart[i].params == &ntasi_dart_params_t8110);
+        /* A surface that is not mapped where the record says. */
+        bad = state;
+        bad.kept[0].physical += PAGE;
+        CHECK(asi_direct_owner_adopt(next, &session, &gate[n + 1u], &bad) ==
+              ASI_DIRECT_SESSION_ERR_SCANOUT);
+        CHECK(asi_direct_owner_adopt(next, &session, &gate[n + 1u], &state) == 0);
+        CHECK(next->panel_on && next->saved_nits == reported);
+        CHECK(sim.word_count == words && sim.shown == 0); /* nothing was sent */
+
+        /* U12: what the firmware said in between is heard. */
+        CHECK(session.client.reported_nits != reported);
+        serve(100000);
+        CHECK(session.client.reported_nits == reported && next_calls[n] != 0);
+        /* A question of the firmware is answered by the driver that is there. */
+        next_wall_calls = 0;
+        async_enqueue("D209", (const uint8_t[1]){0}, 0, 8);
+        serve(100000);
+        CHECK(async_head == async_tail && next_wall_calls == 1);
+        /* The same memory, the same mapping: no table, no invalidate. */
+        live = live_allocations();
+        tables = sim.tables_allocated;
+        ranges = sim.range_calls;
+        CHECK(asi_direct_owner_attach_surfaces(next, &session, &gate[n + 1u],
+                                             SHADOW_PA, back, length, FB_W, FB_H,
+                                             FB_STRIDE) == 0);
+        CHECK(next->surface.iova == state.kept[0].iova && sim.shown == 0 &&
+              sim.last_present_nits == reported);
+        CHECK(sim.tables_allocated == tables && sim.range_calls == ranges &&
+              sim.sid0_inval_scanning == 0 && live_allocations() == live);
+        if (flips) {
+            CHECK(next->flip.enabled &&
+                  next->flip.buffer[1].iova == state.kept[1].iova);
+            flip_frame(next, 1, 1, 2, 2, &index, &copy);
+            CHECK(index == 1);
+        }
+        CHECK(next->kept[0].length == 0 && next->kept[1].length == 0);
+        CHECK(asi_direct_owner_set_brightness(next, &session, &gate[n + 1u], 90) == 0);
+        serve(100000);
+        CHECK(session.client.reported_nits == 90);
+        if (sim.violations != 0)
+            fprintf(stderr, "handover: %s\n", sim.first_violation);
+        CHECK(sim.violations == 0 && session.cpu_writes_refused == 0);
+    }
+
+    /* Memory no earlier driver had gets a mapping of its own. Last: it changes
+     * the display's tables while the panel is lit (item 69). */
+    CHECK(asi_direct_session_map_scanout(&session, fresh, PAGE, &iova) ==
+          ASI_DIRECT_SESSION_OK);
+    CHECK(translate(ASI_DIRECT_STREAM_SCANOUT, iova, &pa) == 0 && pa == fresh);
+    write_transcript(dir, flips ? "j813-session-handover-flips"
+                                : "j813-session-handover", &session);
+
+    /* A hibernation after the updates: the firmware starts again under the
+     * last driver, with roots in new pages (C1-C12). */
+    live = live_allocations();
+    sim_cold_boot(1);
+    sim_roots(roots);
+    CHECK(asi_direct_session_dart_resume_state(&session, roots) ==
+          ASI_DIRECT_DART_RESUME_COLD);
+    (void)asi_direct_session_restart_cold(&session, roots);
+    check_full_start_again("handover");
+    CHECK(asi_direct_owner_cold_restarted(&owner[2], &session, NULL) == 1);
+    CHECK(asi_direct_owner_panel_power(&owner[2], &session, &gate[2], 1) == 0);
+    CHECK(sim.last_present_nits == 90);
+    serve(100000);
+    CHECK(live_allocations() == live);
+    check_iboot_untouched();
+    if (sim.violations != 0)
+        fprintf(stderr, "handover: %s\n", sim.first_violation);
+    CHECK(sim.violations == 0 && session.cpu_writes_refused == 0);
+}
+
+/* U5: one lasting fault at a time, each of which the release would refuse after
+ * the stop: the question asked before the stop has to see it. And what only
+ * lasts a moment, which it must not mistake for one. */
+static void check_can_stop(struct asi_direct_external *b, struct asi_direct_owner *o)
+{
+    static struct asi_direct_session kept;
+    static struct asi_direct_owner kept_owner;
+    static struct asi_direct_external kept_b;
+
+    kept = session;
+    kept_owner = *o;
+    kept_b = *b;
+#define CAN(change, expected)                                            \
+    do {                                                                 \
+        change;                                                          \
+        CHECK(asi_direct_external_can_stop(b, &session, o) == expected); \
+        session = kept;                                                  \
+        *o = kept_owner;                                                 \
+        *b = kept_b;                                                     \
+    } while (0)
+    CAN((void)0, 1);
+    CAN(session.started = 0, 0);
+    CAN(session.serviceable = 0, 0);
+    CAN(session.crashed = 1, 0);
+    CAN(session.stopped_early = 1, 0);
+    CAN(session.step = ASI_DIRECT_STEP_RUNNING - 1, 0);
+    CAN(session.s2r_state = ASI_DIRECT_S2R_FAULTED, 0);
+    CAN(session.s2r_state = ASI_DIRECT_S2R_REFUSED_OFF, 0);
+    CAN(session.dart_stopped = ASI_DIRECT_STOP_TIMEOUT, 0);
+    CAN(session.dark_slots = 2, 0);
+    CAN(session.dcpep.initialized = 0, 0);
+    CAN(session.dcpep.channel_dirty = 1, 0);
+    CAN(session.rtkit.rtkit.booted = 0, 0);
+    CAN(session.rtkit.rtkit.crashed = 1, 0);
+    CAN(session.dart[ASI_DIRECT_STREAM_PIODMA].faulted = 1, 0);
+    CAN(session.dart[ASI_DIRECT_STREAM_SCANOUT].initialized = 0, 0);
+    CAN(o->panel_on = 0, 0);
+    CAN(o->surface_attached = 0, 0);
+    CAN(b->closed = 1, 0);
+    CAN(b->closing = 1, 0);
+    CAN(session.dcpep.call_pending = 1, 1);
+    CAN(session.streams[ASI_DIRECT_STREAM_SCANOUT].range_pending = 1, 1);
+    /* Only the acquire of a frame path nobody uses yet minds these. */
+    CAN(o->attach.completed = 0, b->active);
+    CAN(o->flip.degraded = 1, b->active);
+    CAN(o->first_failure_kind = ASI_DIRECT_FAILURE_ATTACH, b->active);
+#undef CAN
+}
+
+/* U5, U14: the desktop shows its own frames when the update begins. The stop
+ * takes them off the panel and out of the DART; then the session can go. Four
+ * drivers one after another: nothing of a frame path stays for the next. */
+static void run_handover_from_frames(void)
+{
+    static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 16000};
+    static struct asi_direct_gate gate[4];
+    static struct asi_direct_owner owner[4];
+    static struct asi_direct_external b[4];
+    struct asi_direct_owner_state state;
+    struct asi_direct_session_ops bound;
+    struct apple_display_present_completion e;
+    uint64_t *roots[ASI_DIRECT_STREAM_COUNT];
+    uint64_t token[2], dva;
+    uint32_t id, retired;
+    unsigned live = 0, tables = 0;
+    unsigned windows = 0;
+
+    start_for_5d(&sc);
+    serve(100000);
+    memset(gate, 0, sizeof(gate));
+    memset(next_calls, 0, sizeof(next_calls));
+    memset(ext_expected, 0, sizeof(ext_expected));
+    for (unsigned n = 0; n < 4u; n++)
+        gate[n].arm = ASI_DIRECT_GATE_ARM_H;
+    CHECK(asi_direct_owner_init(&owner[0], &session, &gate[0], &boot_scanout) == 0);
+    CHECK(asi_direct_owner_attach_surface(&owner[0], &session, &gate[0], SHADOW_PA,
+                                        FB_W, FB_H, FB_STRIDE) == 0);
+    for (unsigned k = 0; k < 2u; k++) {
+        ext_expected[k].bytes = page_alloc((size_t)EXT_PAGES * PAGE);
+        ext_expected[k].seed = 0xc6000000u + k;
+        for (uint32_t n = 0; n < EXT_PAGES; n++) {
+            uint64_t pa = UINT64_C(0x10c00000000) + (uint64_t)k * 0x10000000u +
+                (uint64_t)(EXT_PAGES - n) * PAGE * 2u;
+            uint32_t *words = (uint32_t *)(void *)(ext_expected[k].bytes +
+                                                  (size_t)n * PAGE);
+            ext_expected[k].pages[n] = pa;
+            map_page(pa, (uint8_t *)(void *)words);
+            for (uint32_t w = 0; w < PAGE / 4u; w++)
+                words[w] = ext_word(ext_expected[k].seed, n, w);
+        }
+    }
+    sim_roots(roots);
+
+    for (unsigned n = 0; n < 4u; n++) {
+        asi_direct_external_init(&b[n]);
+        check_can_stop(&b[n], &owner[n]);
+        CHECK(asi_direct_external_acquire(&b[n], &session, &owner[n]) == 0);
+        for (unsigned k = 0; k < 2u; k++) {
+            CHECK(asi_direct_external_map(&b[n], ext_expected[k].pages, EXT_PAGES,
+                      FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888,
+                      &token[k], &dva) == 0);
+            ext_expected[k].dva = dva;
+        }
+        for (unsigned k = 0; k < 2u; k++) {
+            CHECK(external_submit(&b[n], token[k], owner[n].saved_nits, &id) == 0);
+            check_kept(); /* a frame on its way */
+            check_can_stop(&b[n], &owner[n]);
+            serve(20000);
+            CHECK(asi_direct_external_event(&b[n], &e) && e.swap_id == id &&
+                  b[n].current == token[k]);
+        }
+        /* A frame on the panel: nothing is given away yet. */
+        check_kept();
+        CHECK(asi_direct_external_stop_ready(&b[n], &owner[n]) ==
+              ASI_DIRECT_SESSION_ERR_BUSY);
+        /* U5: the screen went dark: not now, and again once it is lit. */
+        CHECK(asi_direct_external_panel_power(&b[n], &owner[n], &gate[n], 0) == 0);
+        CHECK(!asi_direct_external_can_stop(&b[n], &session, &owner[n]));
+        CHECK(asi_direct_external_panel_power(&b[n], &owner[n], &gate[n], 1) == 0);
+        serve(20000);
+        check_can_stop(&b[n], &owner[n]);
+
+        CHECK(asi_direct_external_quiesce(&b[n], &session, &owner[n]) ==
+              ASI_DIRECT_SESSION_ERR_BUSY);
+        serve(20000);
+        CHECK(asi_direct_external_event(&b[n], &e) && b[n].current == 0);
+        CHECK(asi_direct_external_quiesce(&b[n], &session, &owner[n]) == 0);
+        check_kept(); /* its frames are still mapped */
+        for (unsigned k = 0; k < 2u; k++) {
+            CHECK(asi_direct_external_retired(&b[n], token[k], &retired) == 0 && retired);
+            CHECK(asi_direct_external_unmap(&b[n], token[k]) == 0);
+        }
+        CHECK(asi_direct_external_stop_ready(&b[n], &owner[n]) == 0);
+
+        /* As much memory and as many tables as after the first driver. */
+        if (n == 0u) {
+            live = live_allocations();
+            tables = sim.tables_allocated;
+            windows = session.dart[ASI_DIRECT_STREAM_SCANOUT].window_count;
+        }
+        CHECK(live_allocations() == live && sim.tables_allocated == tables &&
+              session.dart[ASI_DIRECT_STREAM_SCANOUT].window_count == windows);
+        CHECK(sim.violations == 0 && session.whole_sid0 == 0);
+        if (n == 3u)
+            break;
+
+        CHECK(asi_direct_session_handover_ready(&session));
+        CHECK(asi_direct_owner_save(&owner[n], &session, &state) == 0);
+        CHECK(state.kept[0].physical == SHADOW_PA && state.panel_on);
+        CHECK(asi_direct_session_detach(&session) == 0);
+        CHECK(image_pointer(&session, sizeof(session), NULL, 0) == SIZE_MAX);
+        memset(&owner[n], 0xa5, sizeof(owner[n]));
+        memset(&gate[n], 0xa5, sizeof(gate[n]));
+        memset(&b[n], 0xa5, sizeof(b[n]));
+        bound = next_ops();
+        CHECK(asi_direct_session_adopt(&session, &bound, &next_calls[n],
+                                     &asi_dcp_board_j813, roots) == 0);
+        CHECK(asi_direct_owner_adopt(&owner[n + 1u], &session, &gate[n + 1u],
+                                   &state) == 0);
+        CHECK(asi_direct_owner_attach_surface(&owner[n + 1u], &session,
+                                            &gate[n + 1u], SHADOW_PA, FB_W, FB_H,
+                                            FB_STRIDE) == 0);
+        serve(100000);
+    }
+    check_iboot_untouched();
+    for (unsigned k = 0; k < 2u; k++) {
+        for (uint32_t n = 0; n < EXT_PAGES; n++)
+            unmap_page(ext_expected[k].pages[n]);
+        free(ext_expected[k].bytes);
+    }
+    memset(ext_expected, 0, sizeof(ext_expected));
 }
 
 /* P2: the domains' own words decide, and what the image remembers of an S2R
@@ -6044,6 +7003,93 @@ static void run_s2r_dart_check(void)
           ASI_DIRECT_S2R_DART_SAME);
 }
 
+static void run_dynamic_handover(void)
+{
+    static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 16000};
+    static struct asi_direct_gate gate[2];
+    static struct asi_direct_owner owner[2];
+    struct asi_dcp_board_config dyn_old;
+    struct asi_dcp_board_config dyn_new;
+    struct asi_dcp_board_config bad_board;
+    const struct asi_dcp_board_config *resolved;
+    struct asi_direct_owner_state state;
+    struct asi_direct_session_ops bound;
+    struct asi_direct_session_config cfg;
+    uint64_t *roots[ASI_DIRECT_STREAM_COUNT];
+
+    /* Synthesize a dynamic board descriptor (ASI_DCP_BOARD_DYNAMIC) matching
+     * the live simulator's hardware topology (as T6050/T6051/T8140 do on live
+     * update), then verify detach -> resolve_handover -> session_adopt ->
+     * owner_adopt succeeds without dropping the live desktop. */
+    dyn_old = asi_dcp_board_j813;
+    dyn_old.board_id = ASI_DCP_BOARD_DYNAMIC;
+    dyn_new = dyn_old;
+
+    sim_reset(&sc);
+    session_config(&cfg);
+    cfg.board = &dyn_old;
+    CHECK(asi_direct_session_init(&session, &ops, NULL, &cfg) == 0);
+    CHECK(asi_direct_session_start(&session) == 0);
+    serve(100000);
+
+    memset(gate, 0, sizeof(gate));
+    memset(owner, 0, sizeof(owner));
+    memset(next_calls, 0, sizeof(next_calls));
+    gate[0].arm = gate[1].arm = ASI_DIRECT_GATE_ARM_H;
+    CHECK(asi_direct_owner_init(&owner[0], &session, &gate[0], &boot_scanout) ==
+          0);
+    CHECK(asi_direct_owner_attach_surface(&owner[0], &session, &gate[0],
+                                          SHADOW_PA, FB_W, FB_H,
+                                          FB_STRIDE) == 0);
+    serve(100000);
+    CHECK(asi_direct_owner_set_brightness(&owner[0], &session, &gate[0], 77u) ==
+          0);
+    serve(100000);
+
+    CHECK(asi_direct_session_handover_ready(&session));
+    CHECK(asi_direct_owner_save(&owner[0], &session, &state) == 0);
+    CHECK(state.panel_on && state.saved_nits == 77u &&
+          state.kept[0].physical == SHADOW_PA);
+    CHECK(asi_direct_session_detach(&session) == 0);
+
+    /* Static lookup returns NULL for DYNAMIC; handover resolution adopts the
+     * newly synthesized dynamic family while rejecting cross-board/mismatched
+     * descriptors. */
+    CHECK(asi_dcp_board_lookup(ASI_DCP_BOARD_DYNAMIC) == NULL);
+    CHECK(asi_dcp_board_resolve_handover(ASI_DCP_BOARD_DYNAMIC,
+                                         &asi_dcp_board_j813) == NULL);
+    CHECK(asi_dcp_board_resolve_handover(ASI_DCP_BOARD_J813, &dyn_new) == NULL);
+    resolved = asi_dcp_board_resolve_handover(ASI_DCP_BOARD_DYNAMIC, &dyn_new);
+    CHECK(resolved == &dyn_new);
+
+    sim_roots(roots);
+    bound = next_ops();
+    /* Mismatched SID or arena on the new dynamic board must still fail closed. */
+    bad_board = dyn_new;
+    bad_board.sid_dcp += 1u;
+    CHECK(asi_direct_session_adopt(&session, &bound, &next_calls[0], &bad_board,
+                                   roots) == ASI_DIRECT_SESSION_ERR_ARENA);
+    bad_board = dyn_new;
+    bad_board.arena_base += UINT64_C(0x2000000);
+    CHECK(asi_direct_session_adopt(&session, &bound, &next_calls[0], &bad_board,
+                                   roots) == ASI_DIRECT_SESSION_ERR_ARENA);
+
+    /* Matching dynamic board adopts cleanly and keeps the live panel running. */
+    CHECK(asi_direct_session_adopt(&session, &bound, &next_calls[0], resolved,
+                                   roots) == 0);
+    CHECK(session.board == &dyn_new &&
+          session.board->board_id == ASI_DCP_BOARD_DYNAMIC);
+    CHECK(asi_direct_owner_adopt(&owner[1], &session, &gate[1], &state) == 0);
+    CHECK(asi_direct_owner_attach_surface(&owner[1], &session, &gate[1],
+                                          SHADOW_PA, FB_W, FB_H,
+                                          FB_STRIDE) == 0);
+    CHECK(asi_direct_owner_set_brightness(&owner[1], &session, &gate[1], 88u) ==
+          0);
+    serve(100000);
+    CHECK(session.client.reported_nits == 88u && sim.violations == 0 &&
+          session.cpu_writes_refused == 0);
+}
+
 int main(int argc, char **argv)
 {
     const char *dir = argc > 1 ? argv[1] : getenv("J813_SESSION_REPLAY_DIR");
@@ -6078,7 +7124,12 @@ int main(int argc, char **argv)
     for (unsigned fault = 0; fault < 9u; fault++)
         run_external_scanout(dir, fault);
     run_external_brightness_and_sleep();
+    run_external_video();
     run_resume_power();
+    run_handover(dir, 0);
+    run_handover(dir, 1);
+    run_handover_from_frames();
+    run_dynamic_handover();
     run_cold_restart(dir);
     run_cold_restart_refused();
     run_cold_restart_fails();

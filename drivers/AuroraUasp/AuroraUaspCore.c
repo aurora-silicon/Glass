@@ -438,6 +438,28 @@ aurora_uasp_evaluate_completion(
         return;
     }
 
+    /*
+     * Once device removal or disconnect is already latched, any command that
+     * did not finish with a clean SCSI GOOD completion must return
+     * SRB_STATUS_NO_DEVICE with no pipe/port resets. Returning ABORTED or
+     * ERROR here causes classpnp.sys to log Event 153 and retry for ~4 seconds
+     * during surprise removal, tripping the Kernel-PnP 5-second watchdog.
+     */
+    if (in->device_removing) {
+        bool clean_good =
+            (in->cmd_outcome == AURORA_URB_OK) &&
+            (in->status_outcome == AURORA_URB_OK) &&
+            in->status_iu_valid &&
+            (in->status_iu.iu_id == AURORA_UAS_IU_SENSE) &&
+            (in->status_iu.tag == in->expected_tag) &&
+            (in->status_iu.scsi_status == AURORA_SCSI_STAT_GOOD) &&
+            (!in->has_data_phase || in->data_outcome == AURORA_URB_OK);
+        if (!clean_good) {
+            out->srb_status = AURORA_SRB_STATUS_NO_DEVICE;
+            return;
+        }
+    }
+
     /* Detect endpoint halts independently so caller can clear STALLs. */
     if (in->cmd_outcome == AURORA_URB_STALL)
         out->needs_cmd_pipe_reset = true;
@@ -527,4 +549,61 @@ aurora_uasp_evaluate_completion(
     }
 
     out->srb_status = AURORA_SRB_STATUS_SUCCESS;
+}
+
+bool
+aurora_uasp_cdb_needs_write_through_sync(
+    const uint8_t *cdb,
+    size_t cdb_len,
+    bool adapter_cache_enable)
+{
+    uint8_t op;
+
+    if (adapter_cache_enable || cdb == NULL || cdb_len == 0u)
+        return false;
+
+    op = cdb[0];
+    switch (op) {
+    case 0x0Au: /* WRITE(6): no FUA bit */
+        return (cdb_len >= 6u);
+
+    case 0x2Au: /* WRITE(10): FUA = cdb[1] & 0x08 */
+        return (cdb_len >= 10u) && ((cdb[1] & 0x08u) == 0u);
+
+    case 0xAAu: /* WRITE(12): FUA = cdb[1] & 0x08 */
+        return (cdb_len >= 12u) && ((cdb[1] & 0x08u) == 0u);
+
+    case 0x8Au: /* WRITE(16): FUA = cdb[1] & 0x08 */
+        return (cdb_len >= 16u) && ((cdb[1] & 0x08u) == 0u);
+
+    default:
+        return false;
+    }
+}
+
+bool
+aurora_uasp_is_sync_cache_unsupported(const aurora_uasp_status_iu *iu)
+{
+    uint8_t resp_code;
+    uint8_t sense_key;
+
+    if (iu == NULL ||
+        iu->iu_id != AURORA_UAS_IU_SENSE ||
+        iu->scsi_status != AURORA_SCSI_STAT_CHECK_CONDITION ||
+        iu->sense_data == NULL ||
+        iu->sense_length < 2u)
+        return false;
+
+    resp_code = iu->sense_data[0] & 0x7Fu;
+    if (resp_code == 0x70u || resp_code == 0x71u) {
+        if (iu->sense_length < 3u)
+            return false;
+        sense_key = iu->sense_data[2] & 0x0Fu;
+    } else if (resp_code == 0x72u || resp_code == 0x73u) {
+        sense_key = iu->sense_data[1] & 0x0Fu;
+    } else {
+        return false;
+    }
+
+    return (sense_key == 0x05u);
 }

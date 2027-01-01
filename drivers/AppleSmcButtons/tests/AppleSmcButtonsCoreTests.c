@@ -188,6 +188,87 @@ static void test_wake_press(void)
     check(ntasi_smcbtn_wake_filter(&w, true), "armed twice: one press only");
 }
 
+static void test_key_probe_and_settle(void)
+{
+    enum ntasi_smcbtn_key_probe lid = NTASI_SMCBTN_KEY_UNKNOWN;
+    enum ntasi_smcbtn_key_probe pwr = NTASI_SMCBTN_KEY_UNKNOWN;
+
+    /* Transient error on first MSLD probe must NOT poison lid to ABSENT. */
+    ntasi_smcbtn_key_probe_update(&lid, NTASI_SMCBTN_PROBE_TRANSIENT_ERR);
+    check(lid == NTASI_SMCBTN_KEY_UNKNOWN,
+          "transient error leaves MSLD state UNKNOWN");
+    check(!ntasi_smcbtn_lid_settled(lid, false),
+          "transient MSLD error keeps lid unsettled");
+
+    /* Invalid width must NOT silently claim desktop/absent lid. */
+    ntasi_smcbtn_key_probe_update(&lid, NTASI_SMCBTN_PROBE_BAD_WIDTH);
+    check(lid == NTASI_SMCBTN_KEY_UNKNOWN,
+          "bad width leaves MSLD state UNKNOWN");
+    check(!ntasi_smcbtn_lid_settled(lid, false),
+          "bad MSLD width keeps lid unsettled");
+
+    /* Recovery on retry: MSLD probe succeeds -> PRESENT. */
+    ntasi_smcbtn_key_probe_update(&lid, NTASI_SMCBTN_PROBE_OK);
+    check(lid == NTASI_SMCBTN_KEY_PRESENT, "MSLD recovered to PRESENT");
+    check(ntasi_smcbtn_lid_settled(lid, true),
+          "present MSLD with successful read is settled");
+    check(!ntasi_smcbtn_lid_settled(lid, false),
+          "present MSLD with failed read is unsettled");
+
+    /* Already-present key must NOT be downgraded to ABSENT on later error. */
+    ntasi_smcbtn_key_probe_update(&lid, NTASI_SMCBTN_PROBE_TRANSIENT_ERR);
+    check(lid == NTASI_SMCBTN_KEY_PRESENT,
+          "present MSLD survives transient error");
+    ntasi_smcbtn_key_probe_update(&lid, NTASI_SMCBTN_PROBE_NOT_FOUND);
+    check(lid == NTASI_SMCBTN_KEY_PRESENT,
+          "already-present MSLD is not downgraded by spurious not-found");
+
+    /* Desktop/iMac: genuine key-not-found marks MSLD ABSENT and settled. */
+    lid = NTASI_SMCBTN_KEY_UNKNOWN;
+    ntasi_smcbtn_key_probe_update(&lid, NTASI_SMCBTN_PROBE_NOT_FOUND);
+    check(lid == NTASI_SMCBTN_KEY_ABSENT,
+          "genuine NOT_FOUND marks MSLD ABSENT");
+    check(ntasi_smcbtn_lid_settled(lid, false),
+          "absent MSLD is settled so standby SoC sleep is not blocked");
+    check(ntasi_smcbtn_poll_settled(ntasi_smcbtn_lid_settled(lid, false),
+                                    false, false, false, false),
+          "desktop with absent MSLD settles when idle");
+    /* Active press / wake swallow / chord still prevents settling on desktop. */
+    check(!ntasi_smcbtn_poll_settled(true, true, false, false, false),
+          "press active blocks settle even with absent MSLD");
+    check(!ntasi_smcbtn_poll_settled(true, false, true, false, false),
+          "wake swallow blocks settle even with absent MSLD");
+    check(!ntasi_smcbtn_poll_settled(true, false, false, true, false),
+          "release pending blocks settle even with absent MSLD");
+    check(!ntasi_smcbtn_poll_settled(true, false, false, false, true),
+          "keys asserted blocks settle even with absent MSLD");
+
+    /* bHLD transient error vs genuine absence on desktop. */
+    ntasi_smcbtn_key_probe_update(&pwr, NTASI_SMCBTN_PROBE_TRANSIENT_ERR);
+    check(pwr == NTASI_SMCBTN_KEY_UNKNOWN,
+          "transient error leaves bHLD UNKNOWN");
+    check(ntasi_smcbtn_link_should_close(pwr, false),
+          "transient bHLD failure drops and reopens SMC link");
+
+    ntasi_smcbtn_key_probe_update(&pwr, NTASI_SMCBTN_PROBE_NOT_FOUND);
+    check(pwr == NTASI_SMCBTN_KEY_ABSENT,
+          "genuine NOT_FOUND marks bHLD ABSENT");
+    check(!ntasi_smcbtn_link_should_close(pwr, false),
+          "absent bHLD keeps SMC link open (no 60 ms close/reopen loop)");
+
+    /* Present bHLD that later fails read still triggers link reopen. */
+    pwr = NTASI_SMCBTN_KEY_UNKNOWN;
+    ntasi_smcbtn_key_probe_update(&pwr, NTASI_SMCBTN_PROBE_OK);
+    check(pwr == NTASI_SMCBTN_KEY_PRESENT, "bHLD PRESENT");
+    check(!ntasi_smcbtn_link_should_close(pwr, true),
+          "healthy bHLD keeps link open");
+    check(ntasi_smcbtn_link_should_close(pwr, false),
+          "present bHLD read error reopens link");
+
+    /* NULL guard. */
+    ntasi_smcbtn_key_probe_update(NULL, NTASI_SMCBTN_PROBE_NOT_FOUND);
+}
+
 int main(void)
 {
     test_constants();
@@ -198,6 +279,7 @@ int main(void)
     test_bhld_and_edges();
     test_lid_switch();
     test_wake_press();
+    test_key_probe_and_settle();
     printf("apple-smc-buttons: all core tests passed\n");
     return 0;
 }

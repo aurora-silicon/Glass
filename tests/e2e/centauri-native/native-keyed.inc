@@ -353,8 +353,8 @@ static void ScenarioDefaultMode(void) {
                 "a WPA2/WPA3 network is joined without a key and its port left to Windows' handshake");
     ReplayCheck("K1", !OsLastRecord(CredentialName) && NoResidue(), "no password is asked for and none is kept");
     const OS_RECORD *t = OsLastRecord(TuneRecordName);
-    ReplayCheck("K1", t && t->Length == 64 && t->Bytes[0] == 'C' && t->Bytes[3] == '2' && Get32(t->Bytes + 14 * 4) == 0,
-                "AppleCentauriWifiTuneV1 is 16 DWORDs starting CWU2 and shows the mode off");
+    ReplayCheck("K1", t && t->Length == 76 && t->Bytes[0] == 'C' && t->Bytes[3] == '2' && Get32(t->Bytes + 14 * 4) == 0,
+                "AppleCentauriWifiTuneV1 is 19 DWORDs starting CWU2 and shows the mode off");
     Teardown();
     if (KeyedBoot(aps, n, 2))
         ReplayCheck("K1", OsIoctl(Ioctl(0xa15), NULL, 0, buffer, QUESTION_BYTES, NULL) == STATUS_INVALID_DEVICE_REQUEST &&

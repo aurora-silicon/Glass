@@ -72,8 +72,9 @@
  *      brings the disk up, whose role then stays up for seconds.
  * M16. A clock that goes back, or a step that comes late: times are compared as
  *      differences, so a late step acts late, and never early.
- * M17. Unproven on this hardware. One driver-key value (SocSleep) turns it on.
- *      Without it, nothing here runs and the role never votes.
+ * M17. A Mac whose Aura never sleeps the SoC, or a user who does not want it. On
+ *      only where Aura is set up for it, or as the driver-key value SocSleep
+ *      says (gate failure mode 30). Off: nothing here runs, the role never votes.
  *
  * Pure: no allocation, no locks, no waiting. The caller runs one step at a time
  * at PASSIVE_LEVEL.

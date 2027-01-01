@@ -30,6 +30,7 @@ typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
     struct ntasi_agx_bo_shadow_page Page; AGXW_SHADOW_LOOKUP_ENTRY Lookup; uint64_t LastCopyInSyncEpoch;
     volatile LONG DisplayReferenceCount; BOOLEAN TransactionReserve;
     volatile LONG UatLeafRefCount;
+    BOOLEAN ShadowDigestValid; BOOLEAN ShadowSourceDiverged; uint64_t ShadowDigest[2];
 } AGXW_ALLOCATION_FALLBACK_RECORD, *PAGXW_ALLOCATION_FALLBACK_RECORD;
 typedef struct _AGXW_SUBMISSION_SHADOW_REFERENCE {
     PAGXW_ALLOCATION Allocation; SIZE_T PageIndex; uint64_t PhysicalAddress, Generation;

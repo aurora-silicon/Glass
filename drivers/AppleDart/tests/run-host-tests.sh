@@ -77,6 +77,11 @@ build_and_run "$compiler" sart AppleSartCore.c AppleSartCoreTests.c
     -o "$out/dart-telemetry"
 "$out/dart-telemetry"
 
+"$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+    "$root/tests/AppleDartAdtDiscoveryTests.c" \
+    -o "$out/dart-adt-discovery"
+"$out/dart-adt-discovery"
+
 if command -v clang >/dev/null 2>&1; then
     build_and_run clang dart-x1n1-sanitize AppleDartX1n1Core.c AppleDartX1n1CoreTests.c \
         -fsanitize=address,undefined
@@ -145,4 +150,9 @@ if command -v clang >/dev/null 2>&1; then
         "$root/tests/AppleDartTelemetryTests.c" \
         -o "$out/dart-telemetry-sanitize"
     "$out/dart-telemetry-sanitize"
+    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        -fsanitize=address,undefined \
+        "$root/tests/AppleDartAdtDiscoveryTests.c" \
+        -o "$out/dart-adt-discovery-sanitize"
+    "$out/dart-adt-discovery-sanitize"
 fi

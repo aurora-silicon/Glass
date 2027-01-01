@@ -153,6 +153,7 @@ sources=(
     "$driver_dir/core/agxw_unified_cadence.c"
     "$driver_dir/km/AppleAgxWddmUnifiedRender.c"
     "$driver_dir/km/AppleAgxWddmUnifiedSocSleep.c"
+    "$driver_dir/km/AppleAgxWddmHandover.c"
     "$driver_dir/km/AppleAgxWddmHardware.c"
     "$driver_dir/km/AppleAgxWddmHwSched.c"
     "$driver_dir/km/AppleAgxWddmMemory.c"
@@ -181,6 +182,7 @@ sources=(
     "$driver_dir/core/agxw_context0.c"
     "$driver_dir/core/agxw_direct_binding.c"
     "$driver_dir/core/agxw_firmware.c"
+    "$driver_dir/core/agxw_handover.c"
     "$driver_dir/core/agxw_hardware.c"
     "$driver_dir/core/agxw_history.c"
     "$driver_dir/core/agxw_lifecycle.c"
@@ -217,6 +219,7 @@ sources=(
     "$driver_dir/core/agxw_render.c"
     "$driver_dir/core/agxw_resources.c"
     "$driver_dir/core/agxw_scanout.c"
+    "$driver_dir/core/agxw_video_plane.c"
     "$driver_dir/core/agxw_startmode.c"
     "$driver_dir/core/agxw_submit.c"
     "$driver_dir/core/agxw_submit_resolution.c"
@@ -537,7 +540,7 @@ PY
 # INF: resolve the architecture stamp and prove nothing is left unresolved.
 # An INF that still contains $TOKEN$ installs as a literal and fails in ways
 # that look like a driver bug rather than a packaging one.
-sed -e 's/\$ARCH\$/arm64/g' "$driver_dir/AppleAgxWddm.inx" > "$out/AppleAgxWddm.inf"
+python3 "$driver_dir/render_inf.py" "${AGX_WDDM_D3D11_BACKEND-native}" > "$out/AppleAgxWddm.inf"
 if grep -qE '\$[A-Za-z][A-Za-z0-9_]*\$' "$out/AppleAgxWddm.inf"; then
     print -u2 "AppleAgxWddm.inf contains unresolved stamp variables"
     grep -nE '\$[A-Za-z][A-Za-z0-9_]*\$' "$out/AppleAgxWddm.inf" >&2

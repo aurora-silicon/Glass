@@ -72,6 +72,7 @@ includes=(
 flags=(
     --target=aarch64-pc-windows-msvc
     /nologo /c /W4 /WX /kernel /GS- /guard:cf /Zl
+    /clang:-mstrict-align # byte reads of device memory stay byte reads
     /clang:-Wno-unknown-pragmas
     /clang:-Wno-ignored-attributes
     /clang:-Wno-nonportable-include-path
@@ -88,9 +89,11 @@ flags=(
 sart2_start_type=3
 sart3_start_type=3
 sart4_start_type=3
+driver_parameter_flags=0x00000002
 if (( readonly_validation )); then
     flags+=(/DNTASI_APPLE_NVME_REQUIRE_READ_ONLY=1)
     readonly_parameter=';readonly=1'
+    driver_parameter_flags=0x00000000
     build_mode=readonly-validation
 elif (( internal_boot )); then
     flags+=(/DNTASI_APPLE_NVME_REQUIRE_READ_ONLY=0)
@@ -165,6 +168,7 @@ done
 
 sed -e 's/\$ARCH\$/arm64/g' \
     -e "s/\\\$READONLY_PARAMETER\\\$/$readonly_parameter/g" \
+    -e "s/\\\$DRIVER_PARAMETER_FLAGS\\\$/$driver_parameter_flags/g" \
     -e "s/\\\$SART2_START_TYPE\\\$/$sart2_start_type/g" \
     -e "s/\\\$SART3_START_TYPE\\\$/$sart3_start_type/g" \
     -e "s/\\\$SART4_START_TYPE\\\$/$sart4_start_type/g" \

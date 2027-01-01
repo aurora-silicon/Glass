@@ -159,6 +159,11 @@ int ntasi_agx_heap_rollback_to_checkpoint(
     const struct ntasi_agx_heap_token *tokens,
     uint32_t count);
 
+/* CPU-mapped blocks never share an allocation. Hold the heap lock across
+ * the idle check, removal of all platform mappings, and drop. */
+bool ntasi_agx_heap_last_block_idle(const struct ntasi_agx_heap *heap);
+void ntasi_agx_heap_drop_last_block(struct ntasi_agx_heap *heap);
+
 /* Read-only half of rollback_to_checkpoint, exposed so a transaction spanning
  * several independent heaps can preflight every heap before mutating any. */
 int ntasi_agx_heap_validate_rollback(

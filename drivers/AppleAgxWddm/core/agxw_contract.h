@@ -123,6 +123,9 @@ extern "C" {
  * cleaning (including overflow sweeps and hardware IO-coherency) and sandboxed
  * AppContainer/UWP/WinUI3 processes (which cannot open HKLM service or
  * display-class keys) read KMD policy over QueryAdapterInfo. */
+/* A swap chain's NV12 and P010 buffers may be direct-scanout primaries: the
+ * display can show them itself (core/agxw_video_plane.h). */
+#define AGXW_IDENTITY_FEAT_VIDEO_PLANE          (UINT64_C(1) << 54)
 #define AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT   (UINT64_C(1) << 55)
 #define AGXW_IDENTITY_FEAT_KMD_WB_OVERFLOW_CLEAN (UINT64_C(1) << 56)
 #define AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC (UINT64_C(1) << 57)
@@ -1445,6 +1448,15 @@ agxw_submit_private_fence_dependencies(
         ((const uint8_t *)ranges +
          (size_t)read_range_count * sizeof(*ranges));
 }
+
+/* Initialize an adapter identity prior to live hardware/ADT probing: populates
+ * the wire envelope header (magic, version, struct_size, contract_version,
+ * submit_private_max_version) while zeroing all silicon-specific fields
+ * (chip_id, gpu_generation, gpu_variant, gpu_revision, features,
+ * params_blob_size) so an early StartDevice failure never misreports another
+ * SoC's identity via KMTQAITYPE_UMDRIVERPRIVATE. */
+void agxw_adapter_identity_init_unprobed(
+    struct agxw_adapter_identity *identity);
 
 /* Validate an escape header and report the payload size the op requires.
  * Writes *out_required_payload on success. Returns 0 or -1. */

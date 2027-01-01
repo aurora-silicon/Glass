@@ -40,12 +40,13 @@
 #define NTASI_MCA_DSP_MAX_WOOFER_STAGES  12u
 #define NTASI_MCA_DSP_MAX_TWEETER_STAGES 10u
 
-/* Per-slot output routing role inside a 6-channel TDM frame. */
+/* Per-slot output routing role inside a speaker TDM frame (1..6 channels). */
 enum ntasi_mca_dsp_slot_role {
     NTASI_MCA_DSP_SLOT_LEFT_WOOFER = 0,
     NTASI_MCA_DSP_SLOT_RIGHT_WOOFER = 1,
     NTASI_MCA_DSP_SLOT_LEFT_TWEETER = 2,
     NTASI_MCA_DSP_SLOT_RIGHT_TWEETER = 3,
+    NTASI_MCA_DSP_SLOT_MONO_WOOFER = 4,
 };
 
 enum ntasi_mca_dsp_profile {
@@ -81,6 +82,8 @@ struct ntasi_mca_dsp_channel {
 
 struct ntasi_mca_dsp_state {
     enum ntasi_mca_dsp_profile profile;
+    /* Active TDM output channel count (1..NTASI_SPKSAFE_SPEAKER_COUNT). */
+    uint8_t slot_count;
     /* TDM slot -> output way mapping (derived from ntasi_tas2764_amp_desc). */
     uint8_t slot_role[NTASI_SPKSAFE_SPEAKER_COUNT];
     struct ntasi_mca_dsp_channel ch[2]; /* 0 = left, 1 = right */
@@ -106,11 +109,18 @@ void ntasi_mca_dsp_init(struct ntasi_mca_dsp_state *st,
                         enum ntasi_mca_dsp_profile profile);
 
 /*
+ * Configure the 1..6-channel TDM slot -> way routing directly from a board's
+ * authoritative TAS2764 amp table.  Validates that every TDM slot
+ * 0..(amp_count-1) is mapped exactly once; returns false (leaving the prior
+ * valid map untouched) if the table is incomplete/invalid.
+ */
+bool ntasi_mca_dsp_configure_slots_n(struct ntasi_mca_dsp_state *st,
+                                     const struct ntasi_tas2764_amp_desc *amps,
+                                     size_t amp_count);
+
+/*
  * Configure the 6-channel TDM slot -> way (LW/RW/LT/RT) routing directly from
- * a board's authoritative TAS2764 amp table (e.g. {LW1,RW1,LT,RT,LW2,RW2} on
- * M1-M3 / 15" MBA, or {LW1,RW1,LW2,RW2,LT,RT} on M4 j604/j614/j616).
- * Validates that every TDM slot 0..5 is mapped exactly once; returns false
- * (leaving the prior valid map untouched) if the table is incomplete/invalid.
+ * a board's authoritative 6-amp TAS2764 table.  Rejects amp_count != 6.
  */
 bool ntasi_mca_dsp_configure_slots(struct ntasi_mca_dsp_state *st,
                                    const struct ntasi_tas2764_amp_desc *amps,
@@ -118,6 +128,14 @@ bool ntasi_mca_dsp_configure_slots(struct ntasi_mca_dsp_state *st,
 
 /* Zero all filter/envelope state while preserving active profile & slot map. */
 void ntasi_mca_dsp_reset(struct ntasi_mca_dsp_state *st);
+
+/*
+ * Process `frames` stereo 24-in-32 left-justified host frames into
+ * `frames * st->slot_count` amplifier samples in ADT slot order.
+ */
+int ntasi_mca_dsp_process(struct ntasi_mca_dsp_state *st,
+                          const int32_t *in, size_t frames,
+                          int32_t *out, size_t out_capacity);
 
 /*
  * Process `frames` stereo 24-in-32 left-justified host frames into `frames * 6`

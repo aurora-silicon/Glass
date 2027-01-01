@@ -122,87 +122,117 @@ AppleDartClientPublishTelemetry(PAPPLE_DART_CLIENT_SERVER Server)
 }
 
 /* ==========================================================================
- * The single permitted T8110 register write
+ * Generation-aware permitted register writes (delegated to common/dart)
  * ========================================================================== */
 
 /*
- * AppleDart.sys writes exactly one T8110 register, TLB_CMD, and only ever with
- * the SID-1 flush command. This predicate is the enforcement point and is
- * host-tested (AppleDartClientServerTests.c) so the restriction is a checked
- * property rather than a comment. Any other offset or value is a programming
- * error in this file, not something a client can induce.
+ * AppleDart.sys permits ONLY generation-appropriate TLBI, v2.2+/v2.4
+ * diagnostic-unlock, or bound-SID W1C exception-ack writes for Server->BoundSid:
+ *   - T8020/T6000: STREAM_SELECT (0x34) = (1<<sid), STREAM_COMMAND (0x20) = INVALIDATE
+ *   - T8110 v1:    TLB_CMD (0x80) = 0x0100 | sid
+ *   - T8110 v2.2+: TLB_CMD (0x80) = 0x8100 | sid (bit-15 V2) or 0x0400 (FLUSH_UNLOCK),
+ *                  DIAG_LOCK (0x210) = 0, EXCEPTION (0x4000+4*(sid/32)) = 1<<(sid%32)
+ *   - Gen3:        never permits legacy MMIO writes
+ * Enforced via common/dart/AppleDartCommon.c (host-tested under ASan/UBSan).
  */
 static BOOLEAN
-AppleDartClientWriteIsPermitted(ULONG Offset, ULONG Value)
+AppleDartClientWriteIsPermitted(const APPLE_DART_CLIENT_SERVER *Server,
+                                ULONG Offset, ULONG Value)
 {
-    return Offset == NTASI_DART_T8110_TLB_COMMAND_OFFSET &&
-           Value == NTASI_DART_T8110_TLB_COMMAND_FLUSH_SID1;
+    if (Server == NULL)
+        return FALSE;
+    return apple_dart_client_write_is_permitted(
+               &Server->DartHwInfo, Server->BoundSid,
+               Server->DartRegisterLength, Offset, Value)
+               ? TRUE
+               : FALSE;
+}
+
+static int
+AppleDartClientMmioRead32(void *Context, uint32_t Offset, uint32_t *Value)
+{
+    PAPPLE_DART_CLIENT_SERVER server = (PAPPLE_DART_CLIENT_SERVER)Context;
+
+    if (server == NULL || Value == NULL || server->DartRegisters == NULL ||
+        (Offset & 3u) != 0u || Offset > server->DartRegisterLength ||
+        server->DartRegisterLength - Offset < sizeof(ULONG))
+        return -1;
+    *Value = READ_REGISTER_ULONG(
+        (volatile ULONG *)((PUCHAR)server->DartRegisters + Offset));
+    return 0;
+}
+
+static int
+AppleDartClientMmioWrite32(void *Context, uint32_t Offset, uint32_t Value)
+{
+    PAPPLE_DART_CLIENT_SERVER server = (PAPPLE_DART_CLIENT_SERVER)Context;
+
+    if (server == NULL || server->DartRegisters == NULL)
+        return -1;
+    if (!AppleDartClientWriteIsPermitted(server, Offset, Value))
+        return -1;
+    WRITE_REGISTER_ULONG(
+        (volatile ULONG *)((PUCHAR)server->DartRegisters + Offset), Value);
+    return 0;
+}
+
+static int
+AppleDartClientMmioBarrier(void *Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+    KeMemoryBarrier();
+    return 0;
+}
+
+static void
+AppleDartClientMmioDelayUs(void *Context, uint32_t Us)
+{
+    UNREFERENCED_PARAMETER(Context);
+    KeStallExecutionProcessor(Us);
 }
 
 /*
- * Flush the SID-1 TLB.
- *
- * Register semantics are corroborated by two independent primary sources that
- * agree exactly:
- *   m1n1  src/dart.c dart_t8110_tlb_invalidate(): write
- *         FIELD_PREP(TLB_CMD_OP, OP_FLUSH_SID) | FIELD_PREP(TLB_CMD_STREAM, sid)
- *         to regs+0x80, then poll the SAME 0x80 register for BUSY (bit 31) to
- *         clear. (drivers/AppleDart/DART_HANDOFF.md previously claimed
- *         m1n1 polls a different offset derived from the operation mask; that
- *         claim was retracted -- it writes and polls 0x80.)
- *   Linux drivers/iommu/apple-dart.c apple_dart_t8110_hw_tlb_command(): the
- *         identical write, then readl_poll_timeout_atomic on regs+0x80 for
- *         !(val & DART_T8110_TLB_CMD_BUSY).
- * With OP bits[10:8]=1 and STREAM bits[7:0]=1 the value is 0x101, which is
- * what NTASI_DART_T8110_TLB_COMMAND_FLUSH_SID1 holds.
- *
- * The caller must already have made its page-table writes visible; this issues
- * its own release barrier first regardless, mirroring m1n1's dma_wmb().
+ * Flush the bound SID's TLB using generation-appropriate registers through
+ * common/dart/AppleDartCommon.c, with every register write gated by
+ * AppleDartClientWriteIsPermitted().
  */
 static int
 AppleDartClientFlushSid1(PAPPLE_DART_CLIENT_SERVER Server)
 {
-    ULONG attempt;
+    struct apple_dart_io io;
+    int rc;
 
-    if (Server->DartRegisters == NULL)
+    if (Server == NULL || Server->DartRegisters == NULL)
         return NTASI_DART_CLIENT_ERR_NOT_READY;
-    if (NTASI_DART_T8110_TLB_COMMAND_OFFSET + sizeof(ULONG) >
-        Server->DartRegisterLength)
-        return NTASI_DART_CLIENT_ERR_NOT_READY;
-
-    /* Page-table stores must be observable by the DART before the flush. */
-    KeMemoryBarrier();
-
-    if (!AppleDartClientWriteIsPermitted(
-            NTASI_DART_T8110_TLB_COMMAND_OFFSET,
-            NTASI_DART_T8110_TLB_COMMAND_FLUSH_SID1))
+    if (Server->DartHwInfo.gen == APPLE_DART_GEN_GEN3 ||
+        Server->DartHwInfo.gen == APPLE_DART_GEN_UNKNOWN ||
+        Server->DartHwInfo.gen == APPLE_DART_GEN_CONFLICT)
         return NTASI_DART_CLIENT_ERR_NOT_READY;
 
-    WRITE_REGISTER_ULONG(
-        (volatile ULONG *)((PUCHAR)Server->DartRegisters +
-                           NTASI_DART_T8110_TLB_COMMAND_OFFSET),
-        NTASI_DART_T8110_TLB_COMMAND_FLUSH_SID1);
+    RtlZeroMemory(&io, sizeof(io));
+    io.ctx = Server;
+    io.read32 = AppleDartClientMmioRead32;
+    io.write32 = AppleDartClientMmioWrite32;
+    io.barrier = AppleDartClientMmioBarrier;
+    io.delay_us = AppleDartClientMmioDelayUs;
 
-    for (attempt = 0; attempt < APPLE_DART_CLIENT_TLB_POLL_ATTEMPTS;
-         attempt++) {
-        ULONG command = READ_REGISTER_ULONG(
-            (volatile ULONG *)((PUCHAR)Server->DartRegisters +
-                               NTASI_DART_T8110_TLB_COMMAND_OFFSET));
-
-        if ((command & NTASI_DART_T8110_TLB_COMMAND_BUSY) == 0) {
-            Server->FlushCount++;
-            return NTASI_DART_CLIENT_OK;
-        }
-        KeStallExecutionProcessor(APPLE_DART_CLIENT_TLB_POLL_MICROSECONDS);
+    rc = apple_dart_tlb_flush_sid(&Server->DartHwInfo, &io, Server->BoundSid,
+                                  APPLE_DART_CLIENT_TLB_POLL_ATTEMPTS, NULL);
+    if (rc == APPLE_DART_OK) {
+        Server->FlushCount++;
+        return NTASI_DART_CLIENT_OK;
     }
-
-    DARTSRV_LOG(DPFLTR_ERROR_LEVEL,
-                "T8110 TLB_CMD.BUSY did not clear after %lu us; the SID-1 "
-                "domain may now be serving stale translations -- failing "
-                "closed\n",
-                APPLE_DART_CLIENT_TLB_POLL_ATTEMPTS *
-                    APPLE_DART_CLIENT_TLB_POLL_MICROSECONDS);
-    return NTASI_DART_CLIENT_ERR_TLB_TIMEOUT;
+    if (rc == APPLE_DART_ERR_TIMEOUT) {
+        DARTSRV_LOG(DPFLTR_ERROR_LEVEL,
+                    "%s TLB BUSY did not clear after %lu us for SID %u; "
+                    "failing closed\n",
+                    apple_dart_gen_name(Server->DartHwInfo.gen),
+                    APPLE_DART_CLIENT_TLB_POLL_ATTEMPTS *
+                        APPLE_DART_CLIENT_TLB_POLL_MICROSECONDS,
+                    Server->BoundSid);
+        return NTASI_DART_CLIENT_ERR_TLB_TIMEOUT;
+    }
+    return NTASI_DART_CLIENT_ERR_NOT_READY;
 }
 
 /* ==========================================================================
@@ -260,14 +290,19 @@ AppleDartClientMap(PAPPLE_DART_CLIENT_SERVER Server, ULONG Slot,
     if (Server->Clients[Slot].HandleCount >= APPLE_DART_CLIENT_MAX_ALLOCATIONS)
         return NTASI_DART_WIRELESS_ERR_CAPACITY;
 
-    /* Map the wire permission flags onto the DART2 leaf-PTE protection bits.
-     * Bit positions cited in AppleDartClientAbi.h from Linux's
-     * io-pgtable-dart.c; absence of a flag means the default read+write, which
-     * is exactly how m1n1 maps its own pages. */
-    if ((Flags & NTASI_DART_CLIENT_MAP_FLAG_NO_WRITE) != 0)
-        extraFlags |= (1ull << 2);
-    if ((Flags & NTASI_DART_CLIENT_MAP_FLAG_NO_READ) != 0)
-        extraFlags |= (1ull << 3);
+    /* Map the wire permission flags onto generation-appropriate leaf-PTE
+     * protection bits (DART1 T8020 vs DART2 T6000/T8110). */
+    if (Server->DartHwInfo.gen == APPLE_DART_GEN_T8020) {
+        if ((Flags & NTASI_DART_CLIENT_MAP_FLAG_NO_WRITE) != 0)
+            extraFlags |= APPLE_DART_T8020_PTE_NO_WRITE;
+        if ((Flags & NTASI_DART_CLIENT_MAP_FLAG_NO_READ) != 0)
+            extraFlags |= APPLE_DART_T8020_PTE_NO_READ;
+    } else {
+        if ((Flags & NTASI_DART_CLIENT_MAP_FLAG_NO_WRITE) != 0)
+            extraFlags |= APPLE_DART_DART2_PTE_NO_WRITE;
+        if ((Flags & NTASI_DART_CLIENT_MAP_FLAG_NO_READ) != 0)
+            extraFlags |= APPLE_DART_DART2_PTE_NO_READ;
+    }
 
     RtlZeroMemory(&reservation, sizeof(reservation));
     status = ntasi_dart_wireless_reserve(&Server->Core,
@@ -276,7 +311,8 @@ AppleDartClientMap(PAPPLE_DART_CLIENT_SERVER Server, ULONG Slot,
     if (status != NTASI_DART_WIRELESS_OK)
         return status;
 
-    tableStatus = ntasi_dart_client_table_publish(
+    tableStatus = ntasi_dart_client_table_publish_for_params(
+        Server->DartParams != NULL ? Server->DartParams : &ntasi_dart_params_t8110,
         Server->ClientL2, reservation.iova, Physical, Length, extraFlags);
     if (tableStatus != NTASI_DART_CLIENT_TABLE_OK) {
         /* Nothing was written (publish is all-or-nothing), so the reservation
@@ -474,9 +510,15 @@ AppleDartClientFillGeometry(PAPPLE_DART_CLIENT_SERVER Server,
                             struct ntasi_dart_client_reply *Reply)
 {
     Reply->msi_doorbell_iova = NTASI_DART_MSI_DOORBELL_IOVA;
-    Reply->page_shift = NTASI_DART_CLIENT_PAGE_SHIFT;
-    Reply->pa_width = NTASI_DART_CLIENT_PA_WIDTH;
-    Reply->provider_sid = NTASI_DART_WIRELESS_SID;
+    Reply->page_shift = (Server->DartHwInfo.page_shift != 0u)
+                            ? (uint8_t)Server->DartHwInfo.page_shift
+                            : NTASI_DART_CLIENT_PAGE_SHIFT;
+    Reply->pa_width = (Server->DartHwInfo.pa_width != 0u)
+                          ? (uint8_t)Server->DartHwInfo.pa_width
+                          : NTASI_DART_CLIENT_PA_WIDTH;
+    Reply->provider_sid = (Server->DartHwInfo.gen != APPLE_DART_GEN_UNKNOWN)
+                              ? Server->BoundSid
+                              : NTASI_DART_WIRELESS_SID;
     Reply->provider_flags = 0;
     if (Server->Ready)
         Reply->provider_flags |=
@@ -934,21 +976,36 @@ AppleDartClientServerCreate(PAPPLE_DART_CLIENT_SERVER Server,
 NTSTATUS
 AppleDartClientServerStart(PAPPLE_DART_CLIENT_SERVER Server,
                            volatile ULONG *DartRegisters,
-                           ULONG DartRegisterLength, PUCHAR CarveoutBase,
+                           ULONG DartRegisterLength,
+                           const struct apple_dart_hw_info *DartHwInfo,
+                           const struct ntasi_dart_params *DartParams,
+                           uint32_t BoundSid,
+                           PUCHAR CarveoutBase,
                            ULONG CarveoutLength, uint64_t CarveoutPhysical)
 {
     uint64_t l1Entry = 0;
     int status;
     NTSTATUS ntStatus = STATUS_SUCCESS;
 
-    if (DartRegisters == NULL || CarveoutBase == NULL ||
-        CarveoutLength < APPLE_DART_J414S_PT_CARVEOUT_LENGTH)
+    if (DartRegisters == NULL || DartHwInfo == NULL || DartParams == NULL ||
+        CarveoutBase == NULL ||
+        CarveoutLength < APPLE_DART_J414S_PT_CARVEOUT_LENGTH ||
+        DartRegisterLength < APPLE_DART_MIN_APERTURE_SIZE ||
+        BoundSid >= DartHwInfo->sid_count)
         return STATUS_INVALID_PARAMETER;
+
+    if (DartHwInfo->gen != APPLE_DART_GEN_T8020 &&
+        DartHwInfo->gen != APPLE_DART_GEN_T6000 &&
+        DartHwInfo->gen != APPLE_DART_GEN_T8110)
+        return STATUS_NOT_SUPPORTED;
 
     WdfWaitLockAcquire(Server->Lock, NULL);
 
     Server->DartRegisters = DartRegisters;
     Server->DartRegisterLength = DartRegisterLength;
+    Server->DartHwInfo = *DartHwInfo;
+    Server->DartParams = DartParams;
+    Server->BoundSid = BoundSid;
     Server->L1 = (uint64_t *)(CarveoutBase + APPLE_DART_J414S_PT_L1_OFFSET);
     Server->ClientL2 =
         (uint64_t *)(CarveoutBase + APPLE_DART_J414S_PT_CLIENT_L2_OFFSET);
@@ -958,6 +1015,37 @@ AppleDartClientServerStart(PAPPLE_DART_CLIENT_SERVER Server,
     Server->MapCount = 0;
     Server->UnmapCount = 0;
     Server->FlushCount = 0;
+
+    /* On DART v2.2+/v2.4 with an extended exception aperture (>= 0x8000),
+     * admit stale bound-SID exceptions and issue conditional FLUSH_UNLOCK
+     * (0x400) before publishing the client L1 entry. */
+    if (Server->DartHwInfo.has_v2_tlbi &&
+        Server->DartRegisterLength >= APPLE_DART_V2_EXCEPTION_MIN_APERTURE) {
+        struct apple_dart_io io;
+        struct apple_dart_v2_fault_info faultInfo;
+        int faultRc;
+
+        RtlZeroMemory(&io, sizeof(io));
+        io.ctx = Server;
+        io.read32 = AppleDartClientMmioRead32;
+        io.write32 = AppleDartClientMmioWrite32;
+        io.barrier = AppleDartClientMmioBarrier;
+        io.delay_us = AppleDartClientMmioDelayUs;
+
+        faultRc = apple_dart_v2_clear_fault_and_unlock(
+            &Server->DartHwInfo, &io, Server->BoundSid,
+            Server->DartRegisterLength, APPLE_DART_CLIENT_TLB_POLL_ATTEMPTS,
+            &faultInfo);
+        if (faultRc != APPLE_DART_OK) {
+            DARTSRV_LOG(DPFLTR_ERROR_LEVEL,
+                        "DART v2.x fault/unlock admission refused (rc=%d, "
+                        "exc0=0x%08x, blk=0x%08x, diag=0x%08x)\n",
+                        faultRc, faultInfo.exception_bitmap[0],
+                        faultInfo.block_error, faultInfo.diag_lock);
+            ntStatus = STATUS_DEVICE_HARDWARE_ERROR;
+            goto Exit;
+        }
+    }
 
     /*
      * The client L2 page must still be exactly as m1n1 left it. The caller has
@@ -998,8 +1086,8 @@ AppleDartClientServerStart(PAPPLE_DART_CLIENT_SERVER Server,
         goto Exit;
     }
 
-    status = ntasi_dart_client_table_l1_entry(Server->ClientL2Physical,
-                                              &l1Entry);
+    status = ntasi_dart_client_table_l1_entry_for_params(
+        Server->DartParams, Server->ClientL2Physical, &l1Entry);
     if (status != NTASI_DART_CLIENT_TABLE_OK) {
         DARTSRV_LOG(DPFLTR_ERROR_LEVEL,
                     "cannot encode the client L1 entry for L2 pa=0x%llx "
@@ -1121,6 +1209,9 @@ AppleDartClientServerStop(PAPPLE_DART_CLIENT_SERVER Server)
 
     Server->DartRegisters = NULL;
     Server->DartRegisterLength = 0;
+    RtlZeroMemory(&Server->DartHwInfo, sizeof(Server->DartHwInfo));
+    Server->DartParams = NULL;
+    Server->BoundSid = 0u;
     Server->L1 = NULL;
     Server->ClientL2 = NULL;
     Server->ClientL2Physical = 0;
@@ -1159,8 +1250,10 @@ AppleDartClientServerRestoreL1Locked(PAPPLE_DART_CLIENT_SERVER Server,
 
     l1Entry = Server->ExpectedL1Entry;
     if (l1Entry == 0) {
-        status = ntasi_dart_client_table_l1_entry(Server->ClientL2Physical,
-                                                  &l1Entry);
+        status = ntasi_dart_client_table_l1_entry_for_params(
+            Server->DartParams != NULL ? Server->DartParams
+                                       : &ntasi_dart_params_t8110,
+            Server->ClientL2Physical, &l1Entry);
         if (status != NTASI_DART_CLIENT_TABLE_OK)
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         Server->ExpectedL1Entry = l1Entry;

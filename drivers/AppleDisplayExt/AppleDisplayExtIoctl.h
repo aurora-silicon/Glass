@@ -205,3 +205,18 @@ typedef struct _APPLE_DISPEXT_HW_DIAG {
 /* in: uint32_t port index used by handles without a port; both ports stay up */
 #define IOCTL_APPLE_DISPEXT_SELECT_PORT \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x809, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+typedef struct _APPLE_DISPEXT_WAIT_EVENT_REQ {
+    uint32_t LastSeq;
+} APPLE_DISPEXT_WAIT_EVENT_REQ;
+
+typedef struct _APPLE_DISPEXT_WAIT_EVENT_RESP {
+    uint32_t EventSeq;
+    uint32_t OnlineMask; /* bit p = 1 when port p is STREAMING with HPD high */
+} APPLE_DISPEXT_WAIT_EVENT_RESP;
+
+/* in: APPLE_DISPEXT_WAIT_EVENT_REQ; out: APPLE_DISPEXT_WAIT_EVENT_RESP.
+ * Completes immediately if EventSeq != LastSeq, otherwise pends until any
+ * port's streaming/HPD state changes. */
+#define IOCTL_APPLE_DISPEXT_WAIT_EVENT \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80A, METHOD_BUFFERED, FILE_ANY_ACCESS)

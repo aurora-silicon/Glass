@@ -109,6 +109,9 @@ aurora_kmdf_setup_compile_args() {
     [[ -n $KMDF_GUARD_CF ]] && flags+=("$KMDF_GUARD_CF")
     flags+=(/Zl)
     (( KMDF_GEN_REGS_ONLY )) && flags+=(/clang:-mgeneral-regs-only)
+    # Device memory refuses unaligned accesses (bug check 0x7E, 0x80000002).
+    # Clang joins byte reads into a wider one, since 23.1.7 without /O2 too.
+    flags+=(/clang:-mstrict-align)
     flags+=(
         /clang:-Wno-unknown-pragmas
         /clang:-Wno-ignored-attributes /clang:-Wno-nonportable-include-path

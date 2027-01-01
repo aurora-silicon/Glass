@@ -6,6 +6,7 @@
  */
 
 #include "AppleAopT8152Core.h"
+#include "../../common/audio/AppleAopMicDspCore.h"
 
 #include <string.h>
 
@@ -537,18 +538,7 @@ const struct ntasi_spksafe_speaker_cfg
 
 uint8_t ntasi_t8152_clamp_dvc(unsigned int requested, uint32_t handoff_dvc_floor)
 {
-    unsigned int floor = NTASI_TAS2764_DVC_FLOOR;
-    uint8_t clamped;
-
-    if (handoff_dvc_floor > floor)
-        floor = handoff_dvc_floor;
-    if (floor > NTASI_TAS2764_DVC_CHIP_MAX)
-        floor = NTASI_TAS2764_DVC_CHIP_MAX;
-
-    clamped = ntasi_tas2764_clamp_dvc(requested);
-    if (clamped < floor)
-        clamped = (uint8_t)floor;
-    return clamped;
+    return ntasi_tas2764_clamp_dvc_floor(requested, (unsigned int)handoff_dvc_floor);
 }
 
 static int amp_emit(struct ntasi_tas2764_write *out, size_t capacity,
@@ -782,20 +772,7 @@ int ntasi_t8152_build_amp_init_script_ex(const struct ntasi_t8152_amp_script_opt
 void ntasi_t8152_cs42l84_dac_vol_regs(int32_t half_db, uint8_t *out_lsb,
                                       uint8_t *out_msb)
 {
-    uint32_t code;
-
-    /* Hard cap <= 0.0 dB: positive gain is never emitted! */
-    if (half_db > NTASI_T8152_CS42L84_DAC_VOL_MAX_HALF_DB)
-        half_db = NTASI_T8152_CS42L84_DAC_VOL_MAX_HALF_DB;
-    if (half_db < NTASI_T8152_CS42L84_DAC_VOL_MIN_HALF_DB)
-        half_db = NTASI_T8152_CS42L84_DAC_VOL_MIN_HALF_DB;
-
-    /* 9-bit two's complement: 0 -> 0x000, -1 -> 0x1FF, -12 (-6 dB) -> 0x1F4. */
-    code = (uint32_t)half_db & 0x1FFu;
-    if (out_lsb != NULL)
-        *out_lsb = (uint8_t)(code & 0xFFu);
-    if (out_msb != NULL)
-        *out_msb = (uint8_t)((code >> 8) & 0x01u);
+    ntasi_cs42l84_encode_dac_vol_half_db(half_db, out_lsb, out_msb);
 }
 
 int ntasi_t8152_cs42l84_audit_script(const struct ntasi_cs42l84_write *writes,
@@ -818,14 +795,15 @@ int ntasi_t8152_cs42l84_audit_script(const struct ntasi_cs42l84_write *writes,
             daca_lsb = val;
             daca_lsb_seen = true;
         } else if (reg == NTASI_CS42L84_REG_DACA_VOL_MSB) {
-            /* Positive gain has MSB bit 0 == 0 and LSB != 0. */
-            if ((val & 0x01u) == 0u && (!daca_lsb_seen || daca_lsb != 0u))
+            if (((val & 0x01u) == 0u && !daca_lsb_seen) ||
+                ntasi_cs42l84_dac_vol_is_positive(daca_lsb, val))
                 return NTASI_CS42L84_ERR_SAFETY;
         } else if (reg == NTASI_CS42L84_REG_DACB_VOL_LSB) {
             dacb_lsb = val;
             dacb_lsb_seen = true;
         } else if (reg == NTASI_CS42L84_REG_DACB_VOL_MSB) {
-            if ((val & 0x01u) == 0u && (!dacb_lsb_seen || dacb_lsb != 0u))
+            if (((val & 0x01u) == 0u && !dacb_lsb_seen) ||
+                ntasi_cs42l84_dac_vol_is_positive(dacb_lsb, val))
                 return NTASI_CS42L84_ERR_SAFETY;
         }
     }
@@ -927,7 +905,7 @@ int ntasi_t8152_cs42l84_build_init(struct ntasi_cs42l84_write *out,
 
     /* Routing: DAC <- ASP RX CH1/CH2 (0xED), ASP TX CH1 <- ADC (0x07). */
     rc = cs_emit(tmp, NTASI_T8152_CS42L84_MAX_SCRIPT, &n,
-                 NTASI_CS42L84_REG_BUS_DAC_SRC, 0xFFu, 0xEDu);
+                 NTASI_CS42L84_REG_BUS_DAC_SRC, 0xFFu, NTASI_CS42L84_BUS_DAC_SRC_STEREO);
     if (rc != NTASI_CS42L84_OK) return rc;
     rc = cs_emit(tmp, NTASI_T8152_CS42L84_MAX_SCRIPT, &n,
                  NTASI_CS42L84_REG_BUS_ASP_TX_SRC, 0xFFu, NTASI_CS42L84_SRC_ADC);
@@ -1163,7 +1141,8 @@ int ntasi_t8152_cs42l84_build_playback_start(int32_t dac_vol_half_db,
     if (rc != NTASI_CS42L84_OK) return rc;
     rc = cs_emit(tmp, 12u, &n, NTASI_CS42L84_REG_DACB_VOL_MSB, 0xFFu, vol_msb);
     if (rc != NTASI_CS42L84_OK) return rc;
-    rc = cs_emit(tmp, 12u, &n, NTASI_CS42L84_REG_BUS_DAC_SRC, 0xFFu, 0xEDu);
+    rc = cs_emit(tmp, 12u, &n, NTASI_CS42L84_REG_BUS_DAC_SRC, 0xFFu,
+                 NTASI_CS42L84_BUS_DAC_SRC_STEREO);
     if (rc != NTASI_CS42L84_OK) return rc;
     rc = cs_emit(tmp, 12u, &n, NTASI_CS42L84_REG_ASP_RX_EN, 0xFFu,
                  NTASI_CS42L84_ASP_RX_EN_CH12);
@@ -1284,54 +1263,12 @@ int ntasi_t8152_cs42l84_build_capture_stop(struct ntasi_cs42l84_write *out,
 
 int32_t ntasi_t8152_f32bits_to_s32(uint32_t f32_bits)
 {
-    uint32_t sign = f32_bits >> 31;
-    uint32_t exp_raw = (f32_bits >> 23) & 0xFFu;
-    uint32_t frac = f32_bits & 0x7FFFFFu;
-    int32_t exp;
-    uint32_t mant;
-    uint32_t mag;
-
-    /* Zero / subnormal -> 0 (well below 2^-31). */
-    if (exp_raw == 0u)
-        return 0;
-    /* NaN -> 0; Inf -> saturate. */
-    if (exp_raw == 0xFFu) {
-        if (frac != 0u)
-            return 0;
-        return sign ? INT32_MIN : INT32_MAX;
-    }
-
-    exp = (int32_t)exp_raw - 127;
-    /* >= 1.0 or <= -1.0 -> saturate to INT32_MAX / INT32_MIN. */
-    if (exp >= 0)
-        return sign ? INT32_MIN : INT32_MAX;
-    /* < 2^-31 -> rounds to 0. */
-    if (exp < -31)
-        return 0;
-
-    /* Value is (1.frac) * 2^exp. Scale by 2^31: mantissa (24 bits, bit 23 = 1)
-     * represents (1.frac) * 2^23, so shift = 31 - 23 + exp = 8 + exp. */
-    mant = 0x800000u | frac;
-    if (8 + exp >= 0) {
-        mag = mant << (unsigned int)(8 + exp);
-    } else {
-        mag = mant >> (unsigned int)(-(8 + exp));
-    }
-
-    if (sign != 0u) {
-        if (mag >= 0x80000000u)
-            return INT32_MIN;
-        return -(int32_t)mag;
-    }
-    if (mag >= 0x80000000u)
-        return INT32_MAX;
-    return (int32_t)mag;
+    return ntasi_aop_mic_f32bits_to_s32(f32_bits);
 }
 
 int16_t ntasi_t8152_f32bits_to_s16(uint32_t f32_bits)
 {
-    int32_t s32 = ntasi_t8152_f32bits_to_s32(f32_bits);
-    return (int16_t)(s32 >> 16);
+    return ntasi_aop_mic_f32bits_to_s16(f32_bits);
 }
 
 void ntasi_t8152_convert_hpai_frames(const uint32_t *src_3ch_f32, uint8_t *dst,

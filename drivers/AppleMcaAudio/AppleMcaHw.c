@@ -36,7 +36,9 @@ static BOOLEAN AppleMcaPmgrTranslateOffset(PNTASI_MCA_ADAPTER Adapter, ULONG Off
     ULONG base;
     ULONG rel;
 
-    base = Adapter->IsT8103 ? 0u : Adapter->PmgrWindowBaseOffset;
+    if (!Adapter->SocValidated)
+        return FALSE;
+    base = Adapter->Soc.pmgr_skip_below_base ? Adapter->Soc.pmgr_window_base_offset : 0u;
     if (Offset < base)
         return FALSE;
     rel = Offset - base;
@@ -72,7 +74,9 @@ BOOLEAN AppleMcaPmgrIsActive(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
     ULONG window_offset = 0;
     ULONG value;
 
-    if (!Adapter->IsT8103 && Offset < Adapter->PmgrWindowBaseOffset)
+    if (!Adapter->SocValidated)
+        return FALSE;
+    if (Adapter->Soc.pmgr_skip_below_base && Offset < Adapter->Soc.pmgr_window_base_offset)
         return TRUE;
 
     if (!AppleMcaPmgrTranslateOffset(Adapter, Offset, &window_offset))
@@ -96,12 +100,14 @@ NTSTATUS AppleMcaPmgrRaise(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
     ULONG waited = 0;
     ULONG value;
 
+    if (!Adapter->SocValidated)
+        return STATUS_NOT_SUPPORTED;
     /*
      * When the PMGR _CRS window is sliced above ps_sio (e.g. J514s starts at
      * +0x1F8 to stay disjoint from KBL0 at +0x1B8/+0x1D8), ps_sio is already
      * permanently active via KBL0/UART/iBoot and outside our aperture.
      */
-    if (!Adapter->IsT8103 && Offset < Adapter->PmgrWindowBaseOffset)
+    if (Adapter->Soc.pmgr_skip_below_base && Offset < Adapter->Soc.pmgr_window_base_offset)
         return STATUS_SUCCESS;
 
     if (!AppleMcaPmgrTranslateOffset(Adapter, Offset, &window_offset)) {
@@ -148,7 +154,9 @@ NTSTATUS AppleMcaPmgrLower(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
     ULONG waited = 0;
     ULONG value;
 
-    if (!Adapter->IsT8103 && Offset < Adapter->PmgrWindowBaseOffset)
+    if (!Adapter->SocValidated)
+        return STATUS_NOT_SUPPORTED;
+    if (Adapter->Soc.pmgr_skip_below_base && Offset < Adapter->Soc.pmgr_window_base_offset)
         return STATUS_SUCCESS;
 
     if (!AppleMcaPmgrTranslateOffset(Adapter, Offset, &window_offset))
@@ -198,61 +206,23 @@ NTSTATUS AppleMcaPmgrLower(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
  */
 NTSTATUS AppleMcaPowerUpChain(PNTASI_MCA_ADAPTER Adapter)
 {
-    static const ULONG j414s_chain[] = {
-        NTASI_MCA_PS_SIO,
-        NTASI_MCA_PS_AUDIO_P,
-        NTASI_MCA_PS_SIO_ADMA,
-        NTASI_MCA_PS_I2C1,
-        NTASI_MCA_PS_I2C3,
-    };
-    static const ULONG t6030_chain[] = {
-        NTASI_MCA_T6030_PS_SIO,
-        NTASI_MCA_T6030_PS_AUDIO_P,
-        NTASI_MCA_T6030_PS_SIO_ADMA,
-        NTASI_MCA_T6030_PS_I2C1,
-        NTASI_MCA_T6030_PS_I2C3,
-    };
-    static const ULONG t6031_chain[] = {
-        NTASI_MCA_T6031_PS_SIO,
-        NTASI_MCA_T6031_PS_AUDIO_P,
-        NTASI_MCA_T6031_PS_SIO_ADMA,
-        NTASI_MCA_T6031_PS_I2C1,
-        NTASI_MCA_T6031_PS_I2C3,
-    };
-    static const ULONG t8103_chain[] = {
-        NTASI_MCA_T8103_PS_SIO_BUSIF,
-        NTASI_MCA_T8103_PS_SIO,
-        NTASI_MCA_T8103_PS_AUDIO_P,
-        NTASI_MCA_T8103_PS_SIO_ADMA,
-        NTASI_MCA_T8103_PS_I2C1,
-        NTASI_MCA_T8103_PS_I2C3,
-    };
-    static const ULONG j316s_chain[] = {
-        NTASI_MCA_J316S_PS_SIO,
-        NTASI_MCA_J316S_PS_AUDIO_P,
-        NTASI_MCA_J316S_PS_SIO_ADMA,
-        /* T600x SIO-DART is virtual. Both banks depend on SIO_CPU,
-         * whose other parents are SIO, AUDIO_P, SPI_P and UART_P.
-         * The old firmware property points at PMGR mini, not a gate. */
-        NTASI_MCA_J316S_PS_SPI_P,
-        NTASI_MCA_J316S_PS_UART_P,
-        NTASI_MCA_J316S_PS_SIO_CPU,
-    };
-    const ULONG *chain = Adapter->J316s ? j316s_chain :
-                         Adapter->IsT8103 ? t8103_chain :
-                         Adapter->IsT6031 ? t6031_chain :
-                         Adapter->IsT6030 ? t6030_chain : j414s_chain;
-    const ULONG count = Adapter->J316s ? RTL_NUMBER_OF(j316s_chain) :
-                        Adapter->IsT8103 ? RTL_NUMBER_OF(t8103_chain) :
-                        Adapter->IsT6031 ? RTL_NUMBER_OF(t6031_chain) :
-                        Adapter->IsT6030 ? RTL_NUMBER_OF(t6030_chain) :
-                                           RTL_NUMBER_OF(j414s_chain);
+    const uint32_t *chain;
+    ULONG count;
     ULONG i;
+
+    if (!Adapter->SocValidated || Adapter->Soc.power_up_count == 0u ||
+        Adapter->Soc.power_up_count > NTASI_MCA_SOC_MAX_POWER_CHAIN) {
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    chain = Adapter->Soc.power_up_chain;
+    count = Adapter->Soc.power_up_count;
 
     for (i = 0; i < count; i++) {
         ULONG window_offset = 0;
 
-        if (!Adapter->IsT8103 && chain[i] < Adapter->PmgrWindowBaseOffset) {
+        if (Adapter->Soc.pmgr_skip_below_base &&
+            chain[i] < Adapter->Soc.pmgr_window_base_offset) {
             Adapter->Telemetry.PmgrBefore[i] = 0x000000FFu;
             continue;
         }
@@ -270,7 +240,8 @@ NTSTATUS AppleMcaPowerUpChain(PNTASI_MCA_ADAPTER Adapter)
         ULONG window_offset = 0;
         NTSTATUS status = AppleMcaPmgrRaise(Adapter, chain[i]);
 
-        if (!Adapter->IsT8103 && chain[i] < Adapter->PmgrWindowBaseOffset) {
+        if (Adapter->Soc.pmgr_skip_below_base &&
+            chain[i] < Adapter->Soc.pmgr_window_base_offset) {
             Adapter->Telemetry.PmgrAfter[i] = 0x000000FFu;
         } else if (AppleMcaPmgrTranslateOffset(Adapter, chain[i], &window_offset)) {
             PVOID pmgr = AppleMcaPmgrBase(Adapter, window_offset);
@@ -288,37 +259,20 @@ NTSTATUS AppleMcaPowerUpChain(PNTASI_MCA_ADAPTER Adapter)
 
 VOID AppleMcaPowerDownChain(PNTASI_MCA_ADAPTER Adapter)
 {
-    /* J316s may have inherited a SIO owner even when its DART refuses us. */
-    if (Adapter->J316s)
+    ULONG i;
+
+    /* J316s may have inherited a SIO owner even when its DART refuses us;
+     * never touch unvalidated PMGR domains. */
+    if (!Adapter->SocValidated || Adapter->Soc.skip_power_down)
         return;
-    /* Reverse order of the raise, and only the leaves we own. */
-    if (Adapter->IsT8103) {
-        (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_T8103_PS_I2C3);
-        (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_T8103_PS_I2C1);
-        (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_T8103_PS_SIO_ADMA);
-        return;
+
+    /* Reverse order of the raise, and only the leaves we own.
+     * ps_audio_p and ps_sio are shared with UART/SPI/FPWM consumers, so this
+     * driver never gates them. */
+    for (i = 0; i < Adapter->Soc.power_down_count &&
+                i < NTASI_MCA_SOC_MAX_POWER_CHAIN; i++) {
+        (VOID)AppleMcaPmgrLower(Adapter, Adapter->Soc.power_down_chain[i]);
     }
-    if (Adapter->IsT6031) {
-        (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_T6031_PS_I2C3);
-        (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_T6031_PS_I2C1);
-        (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_T6031_PS_SIO_ADMA);
-        return;
-    }
-    if (Adapter->IsT6030) {
-        (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_T6030_PS_I2C3);
-        (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_T6030_PS_I2C1);
-        (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_T6030_PS_SIO_ADMA);
-        return;
-    }
-    (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_PS_I2C3);
-    (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_PS_I2C1);
-    (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_PS_SIO_ADMA);
-    /*
-     * ps_audio_p and ps_sio are shared with UART/SPI/FPWM consumers
-     * (t602x-pmgr.dtsi: ps_sio_cpu lists ps_uart_p, ps_spi_p, ps_audio_p), so
-     * this driver must not gate them: doing so would take the debug UART and
-     * the keyboard backlight down with it.
-     */
 }
 
 /* -------------------------------------------------------------- GPIO ---- */

@@ -57,6 +57,11 @@ int asi_dcp_afk_transport_init(
     struct ntasi_dart_handoff_runtime *dart, uint8_t endpoint,
     const struct asi_dcp_afk_transport_ops *ops, void *opaque);
 
+/* A driver update without a restart: as asi_dcp_rtkit_transport_rebind(). */
+int asi_dcp_afk_transport_rebind(
+    struct asi_dcp_afk_transport *transport,
+    const struct asi_dcp_afk_transport_ops *ops, void *opaque);
+
 int asi_dcp_afk_transport_start(
     struct asi_dcp_afk_transport *transport);
 int asi_dcp_afk_transport_handle(

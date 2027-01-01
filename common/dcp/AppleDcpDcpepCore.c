@@ -389,6 +389,7 @@ int asi_dcpep_cb_parse(const uint8_t *chan_buf, size_t chan_buf_len, uint32_t of
 #define SWAP_REC_BL_VALUE_OFFSET ASI_DCPEP_SWAP_BL_VALUE_OFFSET
 #define SWAP_REC_BL_POWER_OFFSET ASI_DCPEP_SWAP_BL_POWER_OFFSET
 
+#define IOSURFACE_IS_PREMULTIPLIED_OFFSET 2u
 #define IOSURFACE_FORMAT_OFFSET 11u
 #define IOSURFACE_XFER_FUNC_OFFSET 19u
 #define IOSURFACE_COLORSPACE_OFFSET 20u
@@ -495,12 +496,16 @@ int asi_dcpep_swap_start_v13_5_response_parse(
     return ASI_DCPEP_OK;
 }
 
+bool asi_dcpep_uses_timestamps(uint32_t width, uint32_t height,
+                               uint32_t refresh_hz)
+{
+    return width != 0u && height != 0u && refresh_hz == 120u;
+}
+
 bool asi_dcpep_j414s_uses_timestamps(uint32_t width, uint32_t height,
                                        uint32_t refresh_hz)
 {
-    return refresh_hz == 120u &&
-           ((width == 3024u && height == 1964u) ||
-            (width == 3456u && height == 2234u));
+    return asi_dcpep_uses_timestamps(width, height, refresh_hz);
 }
 
 int asi_dcpep_swap_rec_set_timestamps(
@@ -663,6 +668,11 @@ int asi_dcpep_swap_submit_v13_5_pack(
             pack_linear_surface(surface, config->surface_id, config->width,
                                 config->height, config->stride,
                                 (uint32_t)buffer_size64);
+            /* DCP has no format without alpha. Blended as premultiplied over
+             * the black background, the bottommost plane keeps its colors
+             * whatever a flipped program picture holds in its alpha channel
+             * (Linux: apple plane.c). The cursor has straight alpha. */
+            surface[IOSURFACE_IS_PREMULTIPLIED_OFFSET] = 1u;
         } else if (config->cursor_visible && index == cursor_slot) {
             pack_linear_surface(
                 surface, config->cursor_surface_id, config->cursor_width,

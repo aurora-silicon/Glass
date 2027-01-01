@@ -244,6 +244,182 @@ static void test_h17g_scaling(void)
     assert(asi_dcp_v27_swap_pack_h17g(out, sizeof(out), &s) == ASI_DCP_V27_ERR_RANGE);
 }
 
+/* What Linux describes for the same buffer: plane.c apple_plane_get_fb_layout()
+ * and apple_plane_atomic_update() with firmware 27 element geometry. */
+static void reference_h17g_surface(struct dcp_surface *d,
+                                   const struct asi_dcp_h17g_surface *f,
+                                   u32 format, u8 xfer, u8 colorspace,
+                                   u16 char_per_block0, u16 char_per_block1)
+{
+    memset(d, 0, sizeof(*d));
+    d->is_premultiplied = 1;
+    d->plane_cnt = d->plane_cnt2 = char_per_block1 != 0 ? 2 : 1;
+    d->format = format;
+    d->xfer_func = xfer;
+    d->colorspace = colorspace;
+    d->stride = f->stride;
+    d->width = f->width;
+    d->height = f->height;
+    d->pix_size = char_per_block0;
+    d->pel_w = d->pel_h = 1;
+    d->has_comp = d->has_planes = 1;
+    d->planes[0] = (struct dcp_plane_info){
+        .width = f->width, .height = f->height, .stride = f->stride,
+        .size = f->stride * f->height, .tile_size = char_per_block0,
+        .tile_w = 1, .tile_h = 1
+    };
+    d->buf_size = d->planes[0].size;
+    if (char_per_block1 == 0)
+        return;
+    d->planes[1] = (struct dcp_plane_info){
+        .width = (f->width + 1) / 2, .height = (f->height + 1) / 2,
+        .base = f->chroma_offset, .offset = f->chroma_offset,
+        .stride = f->stride, .size = f->stride * ((f->height + 1) / 2),
+        .tile_size = char_per_block1, .tile_w = 1, .tile_h = 1
+    };
+    d->buf_size += d->planes[1].size;
+}
+
+/* A desktop with a hole above a scaled video picture. */
+static struct asi_dcp_h17g_swap video_sample(void)
+{
+    struct asi_dcp_h17g_swap s;
+
+    memset(&s, 0, sizeof(s));
+    s.swap_id = 9u;
+    s.enabled = ASI_DCP_V27_BACKGROUND | 7u;
+    s.background = 0xff000000u;
+    s.planes[0].present = true;
+    s.planes[0].surface = (struct asi_dcp_h17g_surface){
+        .width = 2880, .height = 1864, .stride = 11520,
+        .mapped_size = UINT64_C(11520) * 1864,
+        .iova = UINT64_C(0x10002000000),
+        .colorspace = ASI_DCP_H17G_COLORSPACE_P3_D65
+    };
+    s.planes[0].src = s.planes[0].dst = (struct asi_dcp_h17g_rect){0, 0, 2880, 1864};
+    s.planes[2].present = true;
+    s.planes[2].surface = (struct asi_dcp_h17g_surface){
+        .width = 1920, .height = 1080, .stride = 1920,
+        .mapped_size = 1920 * 1088 + 1920 * 540,
+        .iova = UINT64_C(0x10004000000),
+        .colorspace = ASI_DCP_H17G_COLORSPACE_BT709,
+        .format = ASI_DCP_H17G_FORMAT_NV12,
+        .xfer_func = ASI_DCP_H17G_XFER_BT1886,
+        .chroma_offset = 1920 * 1088
+    };
+    s.planes[2].src = (struct asi_dcp_h17g_rect){0, 0, 1920, 1080};
+    s.planes[2].dst = (struct asi_dcp_h17g_rect){0, 122, 2880, 1620};
+    return s;
+}
+
+static void check_video(const struct asi_dcp_h17g_swap *s, u32 format, u8 xfer,
+                        u8 colorspace, u16 luma_bytes)
+{
+    struct reference_dcp_swap_submit_req r;
+    uint8_t out[ASI_DCP_V27_SWAP_SIZE];
+    uint8_t out3[ASI_DCP_V27_3_SWAP_SIZE];
+
+    memset(&r, 0, sizeof(r));
+    r.swap.swap_id = s->swap_id;
+    r.swap.swap_enabled = r.swap.swap_completed = s->enabled;
+    r.swap.bg_color = s->background;
+    for (unsigned int i = 0; i < 4; ++i) {
+        const struct asi_dcp_h17g_plane *p = &s->planes[i];
+
+        r.surf_null[i] = (u8)!p->present;
+        if (!p->present)
+            continue;
+        r.swap.src_rect[i] = (struct dcp_rect){p->src.x, p->src.y, p->src.width, p->src.height};
+        r.swap.dst_rect[i] = (struct dcp_rect){p->dst.x, p->dst.y, p->dst.width, p->dst.height};
+        r.surf_iova[i] = p->surface.iova;
+        if (asi_dcp_h17g_format_is_video(p->surface.format))
+            reference_h17g_surface(&r.surf[i].base, &p->surface, format, xfer,
+                                   colorspace, luma_bytes, (u16)(luma_bytes * 2));
+        else
+            reference_h17g_surface(&r.surf[i].base, &p->surface,
+                                   UINT32_C(0x42475241), 13, 12, 4, 0);
+    }
+    r.unkU32Ptr_null = r.unkU32out_null = 1;
+    memset(out, 0xa5, sizeof(out));
+    assert(asi_dcp_v27_swap_pack_h17g(out, sizeof(out), s) == 0);
+    assert(memcmp(out, &r, sizeof(r)) == 0);
+    /* 27.3 moves the records, not their contents. */
+    assert(asi_dcp_v27_3_swap_pack_h17g(out3, sizeof(out3), s) == 0);
+    assert(memcmp(out3 + 0x6e0 + 0x150, r.surf, sizeof(r.surf)) == 0);
+}
+
+#define FOURCC(a, b, c, d) \
+    ((u32)(a) | ((u32)(b) << 8) | ((u32)(c) << 16) | ((u32)(d) << 24))
+
+static void test_h17g_video(void)
+{
+    struct asi_dcp_h17g_swap s = video_sample();
+
+    check_video(&s, FOURCC('v', '0', '2', '4'), 2, 2, 1);
+    s.planes[2].surface.format = ASI_DCP_H17G_FORMAT_NV12_FULL;
+    s.planes[2].surface.colorspace = ASI_DCP_H17G_COLORSPACE_BT601;
+    s.planes[2].surface.xfer_func = ASI_DCP_H17G_XFER_BT601;
+    check_video(&s, FOURCC('f', '0', '2', '4'), 1, 1, 1);
+    s.planes[2].surface.format = ASI_DCP_H17G_FORMAT_P010;
+    s.planes[2].surface.colorspace = ASI_DCP_H17G_COLORSPACE_BT2020;
+    s.planes[2].surface.xfer_func = ASI_DCP_H17G_XFER_BT1886;
+    s.planes[2].surface.stride = 3840;
+    s.planes[2].surface.chroma_offset = 3840 * 1080;
+    s.planes[2].surface.mapped_size = 3840 * 1620;
+    check_video(&s, FOURCC('0', '2', '4', 'x'), 2, 9, 2);
+    s.planes[2].surface.format = ASI_DCP_H17G_FORMAT_P010_FULL;
+    s.planes[2].surface.xfer_func = ASI_DCP_H17G_XFER_PQ;
+    check_video(&s, FOURCC('0', '2', 'f', 'x'), 16, 9, 2);
+    /* The smallest layer DCP takes, cut out of the middle of the picture. */
+    s = video_sample();
+    s.planes[2].src = (struct asi_dcp_h17g_rect){100, 50, 32, 32};
+    s.planes[2].dst = (struct asi_dcp_h17g_rect){7, 9, 32, 32};
+    check_video(&s, FOURCC('v', '0', '2', '4'), 2, 2, 1);
+}
+
+static void video_refused(const struct asi_dcp_h17g_swap *s)
+{
+    uint8_t out[ASI_DCP_V27_SWAP_SIZE];
+
+    memset(out, 0xa5, sizeof(out));
+    assert(asi_dcp_v27_swap_pack_h17g(out, sizeof(out), s) == ASI_DCP_V27_ERR_RANGE);
+    for (size_t i = 0; i < sizeof(out); ++i)
+        assert(out[i] == 0xa5);
+}
+
+#define VIDEO_REFUSED(change) do { \
+        struct asi_dcp_h17g_swap s = video_sample(); \
+        struct asi_dcp_h17g_plane *v = &s.planes[2]; \
+        change; \
+        video_refused(&s); \
+    } while (0)
+
+static void test_h17g_video_invalid(void)
+{
+    VIDEO_REFUSED(v->surface.width = 1919; v->src.width = 1918);
+    VIDEO_REFUSED(v->surface.height = 1079; v->src.height = 1078);
+    VIDEO_REFUSED(v->surface.stride = 1856);
+    VIDEO_REFUSED(v->surface.stride = 1920 + 32);
+    VIDEO_REFUSED(v->surface.format = ASI_DCP_H17G_FORMAT_P010);
+    VIDEO_REFUSED(v->surface.chroma_offset = 0);
+    VIDEO_REFUSED(v->surface.chroma_offset = 1920 * 1080 - 64);
+    VIDEO_REFUSED(v->surface.chroma_offset += 32; v->surface.mapped_size += 64);
+    VIDEO_REFUSED(v->surface.chroma_offset += 64);
+    VIDEO_REFUSED(--v->surface.mapped_size);
+    VIDEO_REFUSED(v->surface.chroma_offset = UINT32_C(0xffffffc0);
+                  v->surface.mapped_size = UINT64_MAX);
+    VIDEO_REFUSED(v->surface.iova = (UINT64_C(1) << 42) - 1920 * 1088);
+    VIDEO_REFUSED(v->src.x = 1; v->src.width = 1918);
+    VIDEO_REFUSED(v->src.y = 1; v->src.height = 1078);
+    VIDEO_REFUSED(v->src.width = 1919);
+    VIDEO_REFUSED(v->src.height = 1079);
+    VIDEO_REFUSED(v->src.x = 2);
+    VIDEO_REFUSED(v->src.width = v->src.height = 32; v->dst.width = 31; v->dst.height = 32);
+    VIDEO_REFUSED(v->src.width = v->src.height = 32; v->dst.width = 32; v->dst.height = 31);
+    VIDEO_REFUSED(v->dst.width = 959);
+    VIDEO_REFUSED(v->src.height = 404);
+}
+
 int main(void)
 {
     uint16_t endian = 1;
@@ -252,6 +428,8 @@ int main(void)
     test_invalid();
     test_replies();
     test_h17g_scaling();
+    test_h17g_video();
+    test_h17g_video_invalid();
     assert(strcmp(asi_dcp_v27_method_tag(ASI_DCP_V27_SWAP_START), "A406") == 0);
     assert(strcmp(asi_dcp_v27_method_tag(ASI_DCP_V27_FIRST_CLIENT_OPEN), "A466") == 0);
     assert(asi_dcp_v27_method_tag((enum asi_dcp_v27_method)-1) == NULL);

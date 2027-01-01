@@ -817,10 +817,15 @@ static int rtkit_runtime_boot_internal(
             }
         }
     }
-    if (runtime->boot_mode == NTASI_RTKIT_BOOT_MODE_M1N1 ||
+    if ((runtime->boot_mode == NTASI_RTKIT_BOOT_MODE_COLD &&
+         !runtime->warm_restart &&
+         (runtime->compat_flags & NTASI_RTKIT_COMPAT_COLD_INIT) != 0) ||
+        runtime->boot_mode == NTASI_RTKIT_BOOT_MODE_M1N1 ||
         runtime->boot_mode == NTASI_RTKIT_BOOT_MODE_WAKE) {
         /*
-         * SEND INIT ONLY ON THE M1N1 AND WAKE SHAPES.  In RTKit the COLD and
+         * J704 ANS opts into m1n1's INIT after the usual cold drain and
+         * release. The sleep restart also uses COLD but resumes an existing
+         * session and must not send INIT. By default the COLD and
          * already-released GPU paths let the COPROCESSOR open the conversation:
          * Linux's cold path (apple.c:1103-1118) releases the core and then
          * calls apple_rtkit_boot(), which transmits nothing until after the

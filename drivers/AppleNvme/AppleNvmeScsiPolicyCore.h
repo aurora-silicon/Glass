@@ -39,6 +39,12 @@ int ntasi_apple_nvme_scsi_policy_init(
     const char *arguments,
     bool require_read_only);
 
+/* Apply one optional hiber_ranges=first-last token to a private copy of
+ * the live policy. Never call on a live adapter or on the crash path. */
+bool ntasi_apple_nvme_scsi_policy_hiber_ranges(
+    struct ntasi_apple_nvme_scsi_policy *policy,
+    const char *arguments);
+
 /* "qd=N" (1..max_depth) in DriverParameter.  Returns 0 when it is absent,
  * malformed, out of range or repeated, so that a typo falls back to the
  * hardware default instead of an unintended depth. */

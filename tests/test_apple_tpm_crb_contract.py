@@ -29,7 +29,16 @@ SOURCE = DRIVER / "AppleTpmCrbCore.c"
 HOST = DRIVER / "host" / "tpm_host.py"
 C_TESTS = DRIVER / "tests" / "AppleTpmCrbCoreTests.c"
 PARITY = DRIVER / "tests" / "check_hv_tpm_parity.py"
+CHECK_MU = DRIVER / "tests" / "check_tpm_constants.py"
 M1N1 = REPO.parent / "m1n1"
+# Mu's copy of the Glass TPM header is read from MU_ROOT when set, otherwise
+# from the sibling checkout at ../mu. An explicit MU_ROOT that lacks the
+# header fails; unset with no sibling skips (standalone CI checkout).
+MU_HEADER_REL = (Path("Silicon") / "Apple" / "AppleSiliconPkg" / "Include" /
+                 "IndustryStandard" / "AuraTpmCrbAcpi.h")
+MU_ROOT_EXPLICIT = os.environ.get("MU_ROOT")
+MU_TPM_HEADER = ((Path(MU_ROOT_EXPLICIT) / MU_HEADER_REL)
+                 if MU_ROOT_EXPLICIT else REPO.parent / "mu" / MU_HEADER_REL)
 # The m1n1 source the parity test reads is explicit: set M1N1_TPM_SOURCE to
 # <m1n1>/src/hv_tpm.c, otherwise the sibling checkout is used when present.
 # An explicit M1N1_TPM_SOURCE that is missing fails; unset with no sibling
@@ -181,6 +190,21 @@ class AppleTpmCrbSourceContract(unittest.TestCase):
         self.assertNotIn("NTASI_TPM2_ACPI_CONTROL_AREA_OFFSET, locality_base",
                          build)
 
+    def test_crs_type_flags_comment_says_static_type(self):
+        # TypeSpecificFlags byte 0x01 has bit 5 clear: per ACPICA TtpDecode
+        # (and Mu's AmlLib IsTypeStatic=TRUE) that means TypeStatic, not
+        # "not static". The header comment once said the opposite (ERRORS A8).
+        header_text = re.sub(r"\s+", " ", self.header)
+        self.assertIn("static type", header_text)
+        self.assertNotIn("not static", header_text)
+        crs = self.source[self.source.index("ntasi_tpm_acpi_build_crs("):]
+        crs = crs[:crs.index("\n}\n")]
+        self.assertIn("static type (bit 5 clear)", crs)
+        self.assertIn("out[5] = 0x01u;", crs)
+        self.assertRegex(
+            self.c_tests,
+            r"0x01,\s*/\* RW, non-cacheable, static \*/")
+
     def test_core_functions_are_declared_and_defined(self):
         header_call = re.sub(r"\s+", " ", self.header)
         for name in CORE_FUNCTIONS:
@@ -259,6 +283,20 @@ class AppleTpmCrbSourceContract(unittest.TestCase):
             encoding="utf-8")
         self.assertIn('"$repo_root"/drivers/Apple*/tests/run-host-tests.sh',
                       runner)
+
+    def test_mu_tpm_header_agrees_with_glass_and_m1n1(self):
+        if MU_ROOT_EXPLICIT and not MU_TPM_HEADER.is_file():
+            self.fail("MU_ROOT is set but the Mu TPM header is not a file: %s"
+                      % MU_TPM_HEADER)
+        if not MU_TPM_HEADER.is_file():
+            self.skipTest("Mu TPM header not present: %s" % MU_TPM_HEADER)
+        args = [sys.executable, "-B", str(CHECK_MU), str(MU_TPM_HEADER)]
+        if M1N1_HV_TPM.is_file():
+            args.append(str(M1N1_HV_TPM))
+        result = subprocess.run(args, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0,
+                         result.stdout + result.stderr)
+        self.assertIn("matches Glass", result.stdout)
 
     def test_m1n1_hv_tpm_c_agrees_with_the_core(self):
         if M1N1_TPM_SOURCE_EXPLICIT and not M1N1_HV_TPM.is_file():

@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "agxw_agx3_boot.h"
+#include "agxw_boot_common.h"
 #include "agxw_g14_v27_2_boot.h"
 #include "agxw_g15_boot.h"
 #include "agxw_g16x_boot.h"
@@ -920,8 +921,348 @@ static void test_unified_pstate_cap(void)
     }
 }
 
+/* Thermal safety policy tests (P0-7: FM-TH1..FM-TH10). */
+static void test_thermal_safety_policy(void)
+{
+    struct agxw_thermal_policy_input in;
+    struct agxw_thermal_policy_output out;
+
+    /* FM-TH1 & FM-TH2: activeFans derived strictly from SMC fan telemetry, never is_g15c. */
+    CHECK(agxw_boot_has_active_fans(0, 0) == 0u);
+    CHECK(agxw_boot_has_active_fans(-1, 0) == 0u);
+    CHECK(agxw_boot_has_active_fans(5500, 0) == 1u);   /* idle fanned MBP: F0Mx>0, F0Ac==0 */
+    CHECK(agxw_boot_has_active_fans(0, 1800) == 1u);   /* spinning fan even if F0Mx missed */
+    CHECK(agxw_boot_has_active_fans(6200, 3100) == 1u);
+
+    /* FM-TH3: Fanless Hot pre-pace (-25000 = 2.5 ms) gated strictly on !active_fans. */
+    CHECK(agxw_boot_thermal_cool_delay_100ns(2, 950, 0, 0u, 0u, 0u) == -25000ll);
+    CHECK(agxw_boot_thermal_cool_delay_100ns(2, 950, 0, 0u, 0u, 1u) == 0ll);
+    CHECK(agxw_boot_thermal_cool_delay_100ns(3, 1000, 0, 0u, 0u, 1u) == -65000ll);
+    CHECK(agxw_boot_thermal_cool_delay_100ns(3, 1020, 0, 0u, 0u, 0u) == -100000ll);
+    CHECK(agxw_boot_thermal_cool_delay_100ns(1, 1035, 0, 0u, 0u, 1u) == -140000ll);
+
+    /* FM-TH1: Fanless M3/M4 Air (T8122/T8132, non-M5, active_fans=0) throttles at Warm/Hot/Crit. */
+    memset(&in, 0, sizeof(in));
+    in.active_fans = 0u;
+    in.is_m5_regionc_dvfs = 0u;
+    in.default_pstate_cap_a = 800u;
+    in.default_max_power_mw = 18000u;
+    in.fallback_pstate_cap_a = 800u;
+    in.thermal_level = 1u;
+    agxw_boot_compute_thermal_caps(&in, &out);
+    CHECK(out.pstate_cap_x100 == 700u && out.power_cap_mw == 14400u);
+    in.thermal_level = 2u;
+    agxw_boot_compute_thermal_caps(&in, &out);
+    CHECK(out.pstate_cap_x100 == 600u && out.power_cap_mw == 12240u);
+    in.thermal_level = 3u;
+    agxw_boot_compute_thermal_caps(&in, &out);
+    CHECK(out.pstate_cap_x100 == 500u && out.power_cap_mw == 9900u);
+
+    /* FM-TH6: Fanless J813/J815 (10-core M5 Air) preserves live-verified empirical caps. */
+    memset(&in, 0, sizeof(in));
+    in.active_fans = 0u;
+    in.is_m5_regionc_dvfs = 1u;
+    in.default_pstate_cap_a = 1200u;
+    in.default_max_power_mw = 24240u;
+    in.fallback_pstate_cap_a = 1200u;
+    in.thermal_level = 0u;
+    agxw_boot_compute_thermal_caps(&in, &out);
+    CHECK(out.pstate_cap_x100 == 0u && out.power_cap_mw == 0u);
+    in.thermal_level = 1u;
+    agxw_boot_compute_thermal_caps(&in, &out);
+    CHECK(out.pstate_cap_x100 == 1100u && out.power_cap_mw == 11500u);
+    in.thermal_level = 2u;
+    agxw_boot_compute_thermal_caps(&in, &out);
+    CHECK(out.pstate_cap_x100 == 1000u && out.power_cap_mw == 9500u);
+    in.thermal_level = 3u;
+    agxw_boot_compute_thermal_caps(&in, &out);
+    CHECK(out.pstate_cap_x100 == 900u && out.power_cap_mw == 7800u);
+
+    /* FM-TH4: Fanned M5 Macs (J704, T6050_S/C/D) MUST get Hot/Critical safety-net caps. */
+    {
+        static const struct {
+            uint32_t board_j704;
+            uint32_t m5_graph;
+            uint32_t def_pwr;
+        } kFannedM5[] = {
+            { 1u, 0u, 38110u  }, /* J704 M5 MBP 14" */
+            { 0u, 1u, 98884u  }, /* T6050_S M5 Pro */
+            { 0u, 1u, 196098u }, /* T6050_C / T6051 M5 Max */
+            { 0u, 1u, 345262u }, /* T6050_D M5 Ultra */
+        };
+        for (size_t i = 0; i < sizeof(kFannedM5) / sizeof(kFannedM5[0]); i++)
+        {
+            uint32_t hotPwr, critPwr;
+            memset(&in, 0, sizeof(in));
+            in.active_fans = 1u;
+            in.is_m5_regionc_dvfs = 1u;
+            in.board_j704 = kFannedM5[i].board_j704;
+            in.m5_graph = kFannedM5[i].m5_graph;
+            in.default_pstate_cap_a = 1300u;
+            in.default_max_power_mw = kFannedM5[i].def_pwr;
+            in.fallback_pstate_cap_a = 1200u;
+
+            /* Normal & Warm: uncapped so fans ramp first. */
+            in.thermal_level = 0u;
+            agxw_boot_compute_thermal_caps(&in, &out);
+            CHECK(out.pstate_cap_x100 == 0u && out.power_cap_mw == 0u);
+            in.thermal_level = 1u;
+            agxw_boot_compute_thermal_caps(&in, &out);
+            CHECK(out.pstate_cap_x100 == 0u && out.power_cap_mw == 0u);
+
+            /* Hot: proportional 85% P-state (1100) + 80% power safety net. */
+            in.thermal_level = 2u;
+            agxw_boot_compute_thermal_caps(&in, &out);
+            CHECK(out.pstate_cap_x100 == 1100u);
+            CHECK(out.power_cap_mw > 0u && out.power_cap_mw < kFannedM5[i].def_pwr);
+            hotPwr = out.power_cap_mw;
+
+            /* Critical: proportional 70% P-state (900) + 65% power safety net. */
+            in.thermal_level = 3u;
+            agxw_boot_compute_thermal_caps(&in, &out);
+            CHECK(out.pstate_cap_x100 == 900u);
+            CHECK(out.power_cap_mw > 0u && out.power_cap_mw < hotPwr);
+            critPwr = out.power_cap_mw;
+            CHECK(critPwr == (uint32_t)(((uint64_t)kFannedM5[i].def_pwr * 65u) / 100u));
+        }
+    }
+
+    /* FM-TH5: T8140 (6-core A18 Pro / J700 Neo, 10-OPP, 9550 mW) MUST NOT get J813 11.5/9.5/7.8 W caps. */
+    {
+        uint32_t warmPwr, hotPwr, critPwr;
+        memset(&in, 0, sizeof(in));
+        in.active_fans = 0u;
+        in.is_m5_regionc_dvfs = 1u;
+        in.g17p_regs = 1u;
+        in.default_pstate_cap_a = 1000u;
+        in.default_max_power_mw = 9550u;
+        in.fallback_pstate_cap_a = 1200u;
+
+        in.thermal_level = 1u;
+        agxw_boot_compute_thermal_caps(&in, &out);
+        CHECK(out.pstate_cap_x100 > 0u && out.pstate_cap_x100 < 1000u);
+        CHECK(out.power_cap_mw > 4000u && out.power_cap_mw < 9550u);
+        warmPwr = out.power_cap_mw;
+
+        in.thermal_level = 2u;
+        agxw_boot_compute_thermal_caps(&in, &out);
+        CHECK(out.pstate_cap_x100 == 800u);
+        CHECK(out.power_cap_mw > 4000u && out.power_cap_mw < warmPwr);
+        hotPwr = out.power_cap_mw;
+
+        in.thermal_level = 3u;
+        agxw_boot_compute_thermal_caps(&in, &out);
+        CHECK(out.pstate_cap_x100 == 600u);
+        CHECK(out.power_cap_mw >= 4000u && out.power_cap_mw < hotPwr);
+        critPwr = out.power_cap_mw;
+        CHECK(critPwr == 5252u);
+
+        /* T8140 fallback defaults when Boot defaults are 0 before first RegionC read. */
+        in.default_pstate_cap_a = 0u;
+        in.default_max_power_mw = 0u;
+        in.thermal_level = 1u;
+        agxw_boot_compute_thermal_caps(&in, &out);
+        CHECK(out.pstate_cap_x100 == 900u && out.power_cap_mw == 7640u);
+    }
+
+    /* FM-TH7: Fanned M5 with missing/failed fan telemetry (active_fans=0) scales from its own defaults,
+     * never crushing T6050 Ultra (345 W) down to J813's 7.8 W! */
+    memset(&in, 0, sizeof(in));
+    in.active_fans = 0u;
+    in.is_m5_regionc_dvfs = 1u;
+    in.m5_graph = 1u;
+    in.default_pstate_cap_a = 1300u;
+    in.default_max_power_mw = 345262u;
+    in.thermal_level = 3u;
+    agxw_boot_compute_thermal_caps(&in, &out);
+    CHECK(out.pstate_cap_x100 == 800u);
+    CHECK(out.power_cap_mw == (uint32_t)(((uint64_t)345262u * 55u) / 100u));
+
+    /* FM-TH8: m5DvfsHolding verifies actual_pstate <= commanded thermal_pstate_cap / 100. */
+    /* T8140 at Critical (cap=600 -> P6) running unthrottled at P10: NOT holding -> EX_TIMER engages! */
+    CHECK(agxw_boot_thermal_cool_delay_100ns(3, 1000, 10, 600u, 1u, 0u) == -65000ll);
+    /* T8140 at Critical holding P6: holding -> 0 ms pause below 102.5 C, emergency rails above! */
+    CHECK(agxw_boot_thermal_cool_delay_100ns(3, 1000, 6, 600u, 1u, 0u) == 0ll);
+    CHECK(agxw_boot_thermal_cool_delay_100ns(3, 1025, 6, 600u, 1u, 0u) == -40000ll);
+    CHECK(agxw_boot_thermal_cool_delay_100ns(3, 1035, 6, 600u, 1u, 0u) == -120000ll);
+    /* J813 at Hot holding P10 (cap=1000): holding -> 0 ms pause below 102.5 C. */
+    CHECK(agxw_boot_thermal_cool_delay_100ns(2, 980, 10, 1000u, 1u, 0u) == 0ll);
+    /* Fanned M5 at Critical with cap=900 holding P9: holding -> 0 ms pause; if ignoring cap (P13): -65000ll! */
+    CHECK(agxw_boot_thermal_cool_delay_100ns(3, 1000, 9, 900u, 1u, 1u) == 0ll);
+    CHECK(agxw_boot_thermal_cool_delay_100ns(3, 1000, 13, 900u, 1u, 1u) == -65000ll);
+    /* FM-TH11: cap_ps rounding aligns with agxw_boot_apply_pstate_cap ((cap_x100 + 50)/100, min 1). */
+    CHECK(agxw_boot_thermal_cool_delay_100ns(3, 1000, 9, 850u, 1u, 1u) == 0ll);
+    CHECK(agxw_boot_thermal_cool_delay_100ns(3, 1000, 10, 850u, 1u, 1u) == -65000ll);
+    CHECK(agxw_boot_thermal_cool_delay_100ns(3, 1000, 1, 10u, 1u, 0u) == 0ll);
+    CHECK(agxw_boot_thermal_cool_delay_100ns(3, 1000, 2, 10u, 1u, 0u) == -65000ll);
+
+    /* FM-TH9: agx3_boot_set_pstate_cap fallback_cap_a respects board class when RegionC reads 0. */
+    {
+        struct agxw_g17_boot *b = (struct agxw_g17_boot *)calloc(1u, sizeof(*b));
+        uint8_t *rc_buf = (uint8_t *)calloc(1u, 0x4000u);
+        struct harness h;
+        CHECK(b != NULL && rc_buf != NULL);
+        memset(&h, 0, sizeof(h));
+        b->running = 1u;
+        b->profile = AGXW_G17_PROFILE_J704_26B123;
+        b->config.board_j704 = 1u;
+        b->ops.context = &h;
+        b->ops.barrier = mock_barrier;
+        b->graph.buffers[AGXW_G17_REGION_C].cpu = rc_buf;
+        CHECK(agxw_g17_boot_set_pstate_cap(b, 0u, 0u) == AGXW_G17_BOOT_OK);
+        CHECK(b->default_pstate_cap_a == 1300u);
+
+        memset(b, 0, sizeof(*b));
+        memset(rc_buf, 0, 0x4000u);
+        b->running = 1u;
+        b->profile = AGXW_G17_PROFILE_J700_26B123;
+        b->config.g17p_regs = 1u;
+        b->ops.context = &h;
+        b->ops.barrier = mock_barrier;
+        b->graph.buffers[AGXW_G17_REGION_C].cpu = rc_buf;
+        CHECK(agxw_g17_boot_set_pstate_cap(b, 0u, 0u) == AGXW_G17_BOOT_OK);
+        CHECK(b->default_pstate_cap_a == 1000u);
+        free(rc_buf);
+        free(b);
+    }
+
+    /* FM-TH10: Out-of-range thermal_level clamps safely; NULL input/output no-op. */
+    memset(&in, 0, sizeof(in));
+    in.thermal_level = 99u;
+    in.active_fans = 1u;
+    in.is_m5_regionc_dvfs = 1u;
+    in.board_j704 = 1u;
+    in.default_pstate_cap_a = 1300u;
+    in.default_max_power_mw = 38110u;
+    agxw_boot_compute_thermal_caps(&in, &out);
+    CHECK(out.pstate_cap_x100 == 900u && out.power_cap_mw == 24771u);
+    agxw_boot_compute_thermal_caps(NULL, &out);
+    CHECK(out.pstate_cap_x100 == 0u && out.power_cap_mw == 0u);
+    agxw_boot_compute_thermal_caps(&in, NULL);
+}
+
+/* Every store to the power controller's words, in order, as the firmware would see them. */
+static struct { uint8_t *base; uint32_t seen[64][3]; uint32_t n; uint32_t off[3]; } g_pt;
+static void power_target_barrier(void *context)
+{
+    (void)context;
+    if (g_pt.n < 64u)
+    {
+        for (uint32_t i = 0; i < 3u; i++)
+            g_pt.seen[g_pt.n][i] = rd32_le(g_pt.base, g_pt.off[i]);
+        g_pt.n++;
+    }
+}
+
+/* The low power target: what the firmware sees and when, and that nothing is written without need. */
+static void test_power_target(uint32_t profile, uint32_t enable, uint32_t target, uint32_t reason)
+{
+    enum { OWN = 24240u, LOW = 0x31200003u, BACK = 0x3000001du };
+    struct agxw_g17_boot *b = (struct agxw_g17_boot *)calloc(1u, sizeof(*b));
+    uint8_t *priv = (uint8_t *)calloc(1u, 0x10000u);
+
+    CHECK(b != NULL && priv != NULL);
+    b->profile = profile;
+    b->running = 1u;
+    b->ops.barrier = power_target_barrier;
+    b->graph.buffers[AGXW_G17_PRIVATE_CLUSTER].cpu = priv;
+    g_pt.base = priv; g_pt.n = 0u;
+    g_pt.off[0] = reason; g_pt.off[1] = target; g_pt.off[2] = enable;
+
+    /* A firmware without a target of its own is never asked to follow one. */
+    CHECK(!agxw_g17_boot_takes_power_target(b));
+    CHECK(agxw_g17_boot_set_power_target(b, 5000u) == AGXW_G17_BOOT_OK && g_pt.n == 0u);
+
+    wr32_le(priv, enable, 1u);
+    wr32_le(priv, target, OWN);
+    CHECK(agxw_g17_boot_takes_power_target(b));
+    CHECK(agxw_g17_boot_set_power_target(b, 0u) == AGXW_G17_BOOT_OK && g_pt.n == 0u);
+    CHECK(agxw_g17_boot_set_power_target(b, OWN) == AGXW_G17_BOOT_OK && g_pt.n == 0u);
+
+    /* Reason, target, enable, each one visible before the next. */
+    CHECK(agxw_g17_boot_set_power_target(b, 5000u) == AGXW_G17_BOOT_OK && g_pt.n == 3u);
+    CHECK(g_pt.seen[0][0] == LOW && g_pt.seen[0][1] == OWN);
+    CHECK(g_pt.seen[1][1] == 5000u && g_pt.seen[2][2] == 1u);
+    CHECK(agxw_g17_boot_set_power_target(b, 5000u) == AGXW_G17_BOOT_OK && g_pt.n == 3u);
+    CHECK(agxw_g17_boot_set_power_target(b, 1250u) == AGXW_G17_BOOT_OK && g_pt.n == 6u &&
+          rd32_le(priv, target) == 1250u);
+
+    /* Set up again after a sleep: the same cap goes in again, and the own target is still known. */
+    wr32_le(priv, target, OWN); wr32_le(priv, reason, 0u);
+    CHECK(agxw_g17_boot_set_power_target(b, 1250u) == AGXW_G17_BOOT_OK && g_pt.n == 9u &&
+          rd32_le(priv, target) == 1250u && rd32_le(priv, reason) == LOW);
+
+    /* Not while the GPU is off or held; the cap is still ours afterwards. */
+    b->soc_held = 1u;
+    CHECK(!agxw_g17_boot_takes_power_target(b));
+    CHECK(agxw_g17_boot_set_power_target(b, 0u) == AGXW_G17_BOOT_ERR_STATE && g_pt.n == 9u);
+    b->soc_held = 0u;
+    CHECK(agxw_g17_boot_set_power_target(b, 0u) == AGXW_G17_BOOT_OK && g_pt.n == 12u &&
+          rd32_le(priv, target) == OWN && rd32_le(priv, reason) == BACK);
+    CHECK(agxw_g17_boot_set_power_target(b, 0u) == AGXW_G17_BOOT_OK && g_pt.n == 12u);
+
+    /* Once given back, a new own target is the firmware's business and counts next time. */
+    wr32_le(priv, target, 20000u);
+    CHECK(agxw_g17_boot_set_power_target(b, 0u) == AGXW_G17_BOOT_OK && g_pt.n == 12u);
+    CHECK(agxw_g17_boot_set_power_target(b, 5000u) == AGXW_G17_BOOT_OK && g_pt.n == 15u);
+    CHECK(agxw_g17_boot_set_power_target(b, 0u) == AGXW_G17_BOOT_OK && rd32_le(priv, target) == 20000u);
+
+    /* Another backend has no such words. */
+    b->config.is_g16x = 1u;
+    CHECK(!agxw_g17_boot_takes_power_target(b) &&
+          agxw_g17_boot_set_power_target(b, 5000u) == AGXW_G17_BOOT_ERR_STATE);
+    free(priv);
+    free(b);
+}
+
+/* FM-PT-1: Unverified layout_class == 1 profiles (T8140 / J700) and M5 Pro/Max graphs
+ * must refuse power-target writes cleanly without touching PRIVATE memory. */
+static void test_power_target_unverified_profiles(void)
+{
+    static const struct {
+        uint32_t profile;
+        uint32_t g17p_regs;
+    } kRefused[] = {
+        { AGXW_G17_PROFILE_J700_26B123, 0u },
+        { AGXW_G17_PROFILE_J700_26B123, 1u },
+        { AGXW_G17_PROFILE_J700_26C62,  1u },
+        { AGXW_G17_PROFILE_26B123,      1u }, /* g17p_regs guard even if profile mismatched */
+        { AGXW_G17_PROFILE_J714_26B123, 0u },
+        { AGXW_G17_PROFILE_J716C_26C62, 0u },
+        { AGXW_G17_PROFILE_J775D_26C62, 0u },
+    };
+
+    for (size_t i = 0; i < sizeof(kRefused) / sizeof(kRefused[0]); i++)
+    {
+        struct agxw_g17_boot *b = (struct agxw_g17_boot *)calloc(1u, sizeof(*b));
+        uint8_t *priv = (uint8_t *)calloc(1u, 0x10000u);
+        CHECK(b != NULL && priv != NULL);
+        b->profile = kRefused[i].profile;
+        b->config.g17p_regs = kRefused[i].g17p_regs;
+        b->running = 1u;
+        b->ops.barrier = power_target_barrier;
+        b->graph.buffers[AGXW_G17_PRIVATE_CLUSTER].cpu = priv;
+        wr32_le(priv, 0xeba8u, 1u);
+        wr32_le(priv, 0xebacu, 24240u);
+        g_pt.base = priv; g_pt.n = 0u;
+        g_pt.off[0] = 0xebc4u; g_pt.off[1] = 0xebacu; g_pt.off[2] = 0xeba8u;
+
+        CHECK(!agxw_g17_boot_takes_power_target(b));
+        CHECK(agxw_g17_boot_set_power_target(b, 5000u) == AGXW_G17_BOOT_ERR_STATE);
+        CHECK(g_pt.n == 0u && rd32_le(priv, 0xebacu) == 24240u && rd32_le(priv, 0xebc4u) == 0u);
+        free(priv);
+        free(b);
+    }
+}
+
 int main(void)
 {
+    test_power_target(AGXW_G17_PROFILE_25G76, 0xe8a8u, 0xe8acu, 0xe8c4u);
+    test_power_target(AGXW_G17_PROFILE_26B123, 0xeba8u, 0xebacu, 0xebc4u);
+    test_power_target(AGXW_G17_PROFILE_J704_26B123, 0xeba8u, 0xebacu, 0xebc4u);
+    test_power_target(AGXW_G17_PROFILE_26C62, 0xeba8u, 0xebacu, 0xebc4u);
+    test_power_target(AGXW_G17_PROFILE_J704_26C62, 0xeba8u, 0xebacu, 0xebc4u);
+    test_power_target_unverified_profiles();
     test_effort_profile(AGXW_G17_PROFILE_25G76);
     test_effort_profile(AGXW_G17_PROFILE_26B123);
     test_tvb_grow_tally_profile(AGXW_G17_PROFILE_25G76);
@@ -948,7 +1289,8 @@ int main(void)
     test_recovery_log(AGXW_G17_PROFILE_26C62);
     test_recovery_unsupported(AGXW_G17_PROFILE_25G76);
     test_unified_pstate_cap();
+    test_thermal_safety_policy();
     puts("agxw-agx3-boot-regionc: PASS (25G76 + 26B123 effort order, power_assert_tally, G15C power_lost, "
-         "GPU recovery, unified pstate cap)");
+         "GPU recovery, unified pstate cap, thermal safety policy)");
     return 0;
 }

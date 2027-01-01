@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Host unit tests for AppleAopT6030Core (pure-integer microphone DSP). */
 
+#include "../AppleAopAudioCore.h"
 #include "../AppleAopT6030Core.h"
 #include "../AppleAopT8152Core.h"
 
@@ -208,6 +209,355 @@ static void test_convert_3ch_discrete(void)
     assert(fabsf(bits_to_float(out[2]) - 0.30f) < 1e-5f);
 }
 
+/* ---- Synthetic ADT builder for S4 reload & preservation tests ---------- */
+
+struct test_adt_buf {
+    uint8_t  data[8192];
+    uint32_t len;
+};
+
+static void adt_put32(struct test_adt_buf *b, uint32_t v)
+{
+    assert(b->len + 4u <= sizeof(b->data));
+    b->data[b->len + 0u] = (uint8_t)(v & 0xFFu);
+    b->data[b->len + 1u] = (uint8_t)((v >> 8) & 0xFFu);
+    b->data[b->len + 2u] = (uint8_t)((v >> 16) & 0xFFu);
+    b->data[b->len + 3u] = (uint8_t)((v >> 24) & 0xFFu);
+    b->len += 4u;
+}
+
+static void adt_put64_at(uint8_t *dst, uint64_t v)
+{
+    uint32_t i;
+    for (i = 0u; i < 8u; i++)
+        dst[i] = (uint8_t)((v >> (8u * i)) & 0xFFu);
+}
+
+static void adt_put32_at(uint8_t *dst, uint32_t v)
+{
+    dst[0] = (uint8_t)(v & 0xFFu);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFu);
+    dst[2] = (uint8_t)((v >> 16) & 0xFFu);
+    dst[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void adt_node_hdr(struct test_adt_buf *b, uint32_t n_props, uint32_t n_children)
+{
+    adt_put32(b, n_props);
+    adt_put32(b, n_children);
+}
+
+static void adt_prop(struct test_adt_buf *b, const char *name,
+                     const void *val, uint32_t val_len)
+{
+    uint32_t aligned = (val_len + 3u) & ~3u;
+    size_t nlen = strlen(name);
+    assert(nlen < 32u);
+    assert(b->len + 36u + aligned <= sizeof(b->data));
+
+    memset(b->data + b->len, 0, 32u);
+    memcpy(b->data + b->len, name, nlen);
+    b->len += 32u;
+    adt_put32(b, val_len);
+    if (val_len > 0u)
+        memcpy(b->data + b->len, val, val_len);
+    if (aligned > val_len)
+        memset(b->data + b->len + val_len, 0, aligned - val_len);
+    b->len += aligned;
+}
+
+static void adt_prop_str(struct test_adt_buf *b, const char *name, const char *s)
+{
+    adt_prop(b, name, s, (uint32_t)(strlen(s) + 1u));
+}
+
+static void adt_prop_u32(struct test_adt_buf *b, const char *name, uint32_t v)
+{
+    uint8_t raw[4];
+    adt_put32_at(raw, v);
+    adt_prop(b, name, raw, 4u);
+}
+
+static void make_seg_entry(uint8_t out[32], uint64_t phys, uint64_t remap, uint32_t size)
+{
+    memset(out, 0, 32u);
+    adt_put64_at(out + 0u, phys);
+    adt_put64_at(out + 16u, remap);
+    adt_put32_at(out + 24u, size);
+}
+
+static void make_dapf_entry(uint8_t out[52], uint64_t start, uint64_t end)
+{
+    memset(out, 0, 52u);
+    adt_put64_at(out + 0u, start);
+    adt_put64_at(out + 8u, end);
+}
+
+static uint32_t make_cal_blob(uint8_t *out, size_t cap, const uint8_t *payload, uint32_t plen)
+{
+    assert(4u + 8u + plen <= cap);
+    out[0] = 0u;
+    out[1] = 0u;
+    out[2] = 1u; /* packet count = 1 */
+    out[3] = 1u; /* version = 1 */
+    adt_put32_at(out + 4u, 0u);   /* loc = 0 */
+    adt_put32_at(out + 8u, plen); /* len */
+    memcpy(out + 12u, payload, plen);
+    return 12u + plen;
+}
+
+static void build_adt_image(struct test_adt_buf *b, bool relocated_s4)
+{
+    uint8_t segs[64];
+    uint8_t dup_seg[32];
+    uint8_t dapf[104];
+    uint8_t cal_buf[32];
+    uint32_t cal_len;
+
+    memset(b, 0, sizeof(*b));
+
+    /* /device-tree (1 prop: name, 1 child: arm-io) */
+    adt_node_hdr(b, 1u, 1u);
+    adt_prop_str(b, "name", "device-tree");
+
+    /* /device-tree/arm-io (1 prop: name, 2 children: aop, dart-aop) */
+    adt_node_hdr(b, 1u, 2u);
+    adt_prop_str(b, "name", "arm-io");
+
+    /* /device-tree/arm-io/aop (2 props: name, segment-ranges; 1 child: iop-aop-nub) */
+    adt_node_hdr(b, 2u, 1u);
+    adt_prop_str(b, "name", "aop");
+    if (!relocated_s4) {
+        make_seg_entry(segs + 0u,  0x10080000000ULL, 0x10000000000ULL, 0x40000u);
+        make_seg_entry(segs + 32u, 0x10080040000ULL, 0x10000040000ULL, 0x20000u);
+    } else {
+        make_seg_entry(segs + 0u,  0x10090000000ULL, 0x10000000000ULL, 0x40000u);
+        make_seg_entry(segs + 32u, 0x10090040000ULL, 0x10000040000ULL, 0x20000u);
+    }
+    adt_prop(b, "segment-ranges", segs, sizeof(segs));
+
+    if (!relocated_s4) {
+        /* iop-aop-nub: 2 props (name + dup segment-ranges), 4 children */
+        adt_node_hdr(b, 2u, 4u);
+        adt_prop_str(b, "name", "iop-aop-nub");
+        make_seg_entry(dup_seg, 0x10080000000ULL, 0x10000000000ULL, 0x40000u);
+        adt_prop(b, "segment-ranges", dup_seg, sizeof(dup_seg));
+
+        /* accel (3 props: name + 2 cal blobs) */
+        {
+            const uint8_t p0[8] = { 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8 };
+            const uint8_t p1[6] = { 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6 };
+            adt_node_hdr(b, 3u, 0u);
+            adt_prop_str(b, "name", "accel");
+            cal_len = make_cal_blob(cal_buf, sizeof(cal_buf), p0, sizeof(p0));
+            adt_prop(b, "accel-range-intr-cal", cal_buf, cal_len);
+            cal_len = make_cal_blob(cal_buf, sizeof(cal_buf), p1, sizeof(p1));
+            adt_prop(b, "accel-nominal-extr-cal", cal_buf, cal_len);
+        }
+
+        /* gyro (2 props: name + 1 cal blob) */
+        {
+            const uint8_t g0[4] = { 0xC1, 0xC2, 0xC3, 0xC4 };
+            adt_node_hdr(b, 2u, 0u);
+            adt_prop_str(b, "name", "gyro");
+            cal_len = make_cal_blob(cal_buf, sizeof(cal_buf), g0, sizeof(g0));
+            adt_prop(b, "gyro-range-intr-cal", cal_buf, cal_len);
+        }
+
+        /* audio-pdm2 (custom non-J514s scalars) */
+        adt_node_hdr(b, 7u, 0u);
+        adt_prop_str(b, "name", "audio-pdm2");
+        adt_prop_u32(b, "bytesPerSample", 4u);
+        adt_prop_u32(b, "pdmFrequency", 3072000u);
+        adt_prop_u32(b, "channelPolaritySelect", 512u);
+        adt_prop_u32(b, "channelPhaseSelect", 1u);
+        adt_prop_u32(b, "micTurnOnTimeMs", 35u);
+        adt_prop_u32(b, "micSettleTimeMs", 75u);
+
+        /* hfdc-2400000 (16-byte coefficients) */
+        {
+            const uint8_t ratios[3] = { 2u, 4u, 8u };
+            const uint8_t coeffs[16] = {
+                0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+                0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28
+            };
+            adt_node_hdr(b, 5u, 0u);
+            adt_prop_str(b, "name", "hfdc-2400000");
+            adt_prop_u32(b, "latency", 12u);
+            adt_prop(b, "ratios", ratios, sizeof(ratios));
+            adt_prop_u32(b, "filterLengths", 0x01020304u);
+            adt_prop(b, "coefficients", coeffs, sizeof(coeffs));
+        }
+    } else {
+        /* Relocated S4 ADT: omit accel[1], gyro, and optional PDM scalars;
+         * shrink HFDC coeffs from 16 -> 8 bytes to verify full reset. */
+        adt_node_hdr(b, 1u, 3u);
+        adt_prop_str(b, "name", "iop-aop-nub");
+
+        /* accel (only accel-range-intr-cal) */
+        {
+            const uint8_t p0[4] = { 0xD1, 0xD2, 0xD3, 0xD4 };
+            adt_node_hdr(b, 2u, 0u);
+            adt_prop_str(b, "name", "accel");
+            cal_len = make_cal_blob(cal_buf, sizeof(cal_buf), p0, sizeof(p0));
+            adt_prop(b, "accel-range-intr-cal", cal_buf, cal_len);
+        }
+
+        /* audio-pdm2 (only bytesPerSample + pdmFrequency; omitted fields must reset to defaults) */
+        adt_node_hdr(b, 3u, 0u);
+        adt_prop_str(b, "name", "audio-pdm2");
+        adt_prop_u32(b, "bytesPerSample", 3u);
+        adt_prop_u32(b, "pdmFrequency", 2400000u);
+
+        /* hfdc-2400000 (shorter 8-byte coefficients) */
+        {
+            const uint8_t ratios[3] = { 1u, 2u, 4u };
+            const uint8_t coeffs[8] = { 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98 };
+            adt_node_hdr(b, 5u, 0u);
+            adt_prop_str(b, "name", "hfdc-2400000");
+            adt_prop_u32(b, "latency", 7u);
+            adt_prop(b, "ratios", ratios, sizeof(ratios));
+            adt_prop_u32(b, "filterLengths", 0x05060708u);
+            adt_prop(b, "coefficients", coeffs, sizeof(coeffs));
+        }
+    }
+
+    /* /device-tree/arm-io/dart-aop (2 props: name, dapf-instance-0) */
+    adt_node_hdr(b, 2u, 0u);
+    adt_prop_str(b, "name", "dart-aop");
+    if (!relocated_s4) {
+        make_dapf_entry(dapf + 0u,  0x200000000ULL, 0x200003FFFULL);
+        make_dapf_entry(dapf + 52u, 0x200010000ULL, 0x200013FFFULL);
+    } else {
+        make_dapf_entry(dapf + 0u,  0x200020000ULL, 0x200023FFFULL);
+        make_dapf_entry(dapf + 52u, 0x200030000ULL, 0x200033FFFULL);
+    }
+    adt_prop(b, "dapf-instance-0", dapf, sizeof(dapf));
+}
+
+static void test_adt_s4_reload_and_failure_preservation(void)
+{
+    struct ntasi_t6030_adt_data adt;
+    struct ntasi_t6030_adt_data saved;
+    struct test_adt_buf adt1;
+    struct test_adt_buf adt2;
+    const uint8_t garbage[64] = { 0xFF, 0xFF, 0xFF, 0xFF };
+    uint32_t i;
+
+    memset(&adt, 0, sizeof(adt));
+    build_adt_image(&adt1, false);
+    build_adt_image(&adt2, true);
+
+    /* 1. Initial boot seeds J514s PDM defaults even if ADT map fails. */
+    ntasi_t6030_adt_seed_defaults(&adt);
+    assert(adt.pdm_bytes_per_sample == 3u);
+    assert(adt.pdm_clock_source == NTASI_AOP_PDM_CLOCK_SOURCE);
+    assert(adt.pdm_frequency == 2400000u);
+    assert(adt.pdm_mic_turn_on_ms == 20u);
+    assert(adt.pdm_mic_settle_ms == 50u);
+    assert(!ntasi_t6030_adt_load_bytes(&adt, NULL, 0u));
+    assert(!ntasi_t6030_adt_load_bytes(&adt, garbage, sizeof(garbage)));
+    assert(adt.pdm_bytes_per_sample == 3u);
+    assert(adt.fw_seg_count == 0u);
+
+    /* 2. Initial valid ADT load populates FW segs (deduped), DAPF, cal, PDM, HFDC. */
+    assert(ntasi_t6030_adt_load_bytes(&adt, adt1.data, adt1.len));
+    assert(adt.fw_seg_count == 2u);
+    assert(adt.fw_segs[0].phys == 0x10080000000ULL);
+    assert(adt.fw_segs[0].remap == 0x10000000000ULL);
+    assert(adt.fw_segs[1].phys == 0x10080040000ULL);
+    assert(adt.dapf_win_count == 2u);
+    assert(adt.dapf_wins[0].start == 0x200000000ULL);
+    assert(adt.dapf_wins[1].start == 0x200010000ULL);
+    assert(adt.sensor_cal_mask == ((1u << 0) | (1u << 1) | (1u << 3)));
+    assert(adt.accel_cal[0].len == 8u && adt.accel_cal[0].data[0] == 0xA1u);
+    assert(adt.accel_cal[1].len == 6u && adt.accel_cal[1].data[0] == 0xB1u);
+    assert(adt.gyro_cal[0].len == 4u && adt.gyro_cal[0].data[0] == 0xC1u);
+    assert(adt.adt_pdm_found);
+    assert(adt.pdm_bytes_per_sample == 4u);
+    assert(adt.pdm_frequency == 3072000u);
+    assert(adt.pdm_channel_polarity == 512u);
+    assert(adt.pdm_channel_phase == 1u);
+    assert(adt.pdm_mic_turn_on_ms == 35u);
+    assert(adt.pdm_mic_settle_ms == 75u);
+    assert(adt.adt_hfdc_found);
+    assert(adt.hfdc_latency == 12u);
+    assert(adt.hfdc_ratios[0] == 2u && adt.hfdc_ratios[1] == 4u && adt.hfdc_ratios[2] == 8u);
+    assert(adt.hfdc_filter_lengths == 0x01020304u);
+    assert(adt.hfdc_coeff_bytes == 16u);
+    assert(adt.hfdc_coeffs[0] == 0x11u && adt.hfdc_coeffs[15] == 0x28u);
+
+    /* 3. Failed ADT map on S4 reload MUST NOT wipe or overwrite prior ADT data. */
+    saved = adt;
+    ntasi_t6030_adt_seed_defaults(&adt);
+    assert(!ntasi_t6030_adt_load_bytes(&adt, NULL, 0u));
+    assert(memcmp(&adt, &saved, sizeof(adt)) == 0);
+    assert(!ntasi_t6030_adt_load_bytes(&adt, garbage, sizeof(garbage)));
+    assert(memcmp(&adt, &saved, sizeof(adt)) == 0);
+
+    /* 4. Successful S4 reload picks up relocated PAs with zero DAPF/seg duplication
+     *    and clears omitted cal/PDM/HFDC fields cleanly. */
+    ntasi_t6030_adt_seed_defaults(&adt);
+    assert(ntasi_t6030_adt_load_bytes(&adt, adt2.data, adt2.len));
+    assert(adt.fw_seg_count == 2u);
+    assert(adt.fw_segs[0].phys == 0x10090000000ULL);
+    assert(adt.fw_segs[1].phys == 0x10090040000ULL);
+    assert(adt.dapf_win_count == 2u);
+    assert(adt.dapf_wins[0].start == 0x200020000ULL);
+    assert(adt.dapf_wins[1].start == 0x200030000ULL);
+    assert(adt.sensor_cal_mask == (1u << 0));
+    assert(adt.accel_cal[0].len == 4u && adt.accel_cal[0].data[0] == 0xD1u);
+    assert(adt.accel_cal[1].len == 0u && adt.accel_cal[1].data[0] == 0u);
+    assert(adt.gyro_cal[0].len == 0u && adt.gyro_cal[0].data[0] == 0u);
+    assert(adt.adt_pdm_found);
+    assert(adt.pdm_bytes_per_sample == 3u);
+    assert(adt.pdm_frequency == 2400000u);
+    assert(adt.pdm_channel_polarity == 256u);
+    assert(adt.pdm_channel_phase == 0u);
+    assert(adt.pdm_mic_turn_on_ms == 20u);
+    assert(adt.pdm_mic_settle_ms == 50u);
+    assert(adt.adt_hfdc_found);
+    assert(adt.hfdc_latency == 7u);
+    assert(adt.hfdc_ratios[0] == 1u && adt.hfdc_ratios[1] == 2u && adt.hfdc_ratios[2] == 4u);
+    assert(adt.hfdc_filter_lengths == 0x05060708u);
+    assert(adt.hfdc_coeff_bytes == 8u);
+    assert(adt.hfdc_coeffs[0] == 0x91u && adt.hfdc_coeffs[7] == 0x98u);
+    for (i = 8u; i < 16u; i++)
+        assert(adt.hfdc_coeffs[i] == 0u);
+
+    /* 5. Repeated S4 reloads never grow FwSegCount or DapfWinCount. */
+    for (i = 0u; i < 10u; i++) {
+        assert(ntasi_t6030_adt_load_bytes(&adt, adt2.data, adt2.len));
+        assert(adt.fw_seg_count == 2u);
+        assert(adt.dapf_win_count == 2u);
+    }
+}
+
+static void test_should_resume_stream(void)
+{
+    unsigned mask;
+
+    /* Exhaustively check all 16 combinations of
+     * (aop_booted, audio_configured, stream_running, dma_active). */
+    for (mask = 0u; mask < 16u; mask++) {
+        bool aop_booted = (mask & 1u) != 0u;
+        bool audio_configured = (mask & 2u) != 0u;
+        bool stream_running = (mask & 4u) != 0u;
+        bool dma_active = (mask & 8u) != 0u;
+        bool expected = aop_booted && audio_configured && stream_running && !dma_active;
+
+        assert(ntasi_t6030_should_resume_stream(
+                   aop_booted, audio_configured, stream_running, dma_active) == expected);
+    }
+
+    /* Key named D3->D0 scenarios */
+    assert(ntasi_t6030_should_resume_stream(true, true, true, false));   /* active stream resumes */
+    assert(!ntasi_t6030_should_resume_stream(true, true, true, true));   /* already active -> skip */
+    assert(!ntasi_t6030_should_resume_stream(true, true, false, false)); /* idle/paused -> skip */
+    assert(!ntasi_t6030_should_resume_stream(true, false, true, false)); /* audio unconfigured -> skip */
+    assert(!ntasi_t6030_should_resume_stream(false, false, true, false));/* RESUME_LOST / boot fail */
+}
+
 int main(void)
 {
     test_gain_table();
@@ -216,6 +566,8 @@ int main(void)
     test_soft_limiter();
     test_convert_2ch_and_dc_block();
     test_convert_3ch_discrete();
+    test_adt_s4_reload_and_failure_preservation();
+    test_should_resume_stream();
     printf("AppleAopT6030CoreTests: all tests passed\n");
     return 0;
 }

@@ -376,6 +376,8 @@ static NTSTATUS AgxwQueueVmHeapStatus(int Result)
         return STATUS_INVALID_PARAMETER;
     case NTASI_AGX_VM_HEAP_ERR_CAPACITY:
         return STATUS_INSUFFICIENT_RESOURCES;
+    case NTASI_AGX_VM_HEAP_ERR_FULL:
+        return STATUS_WORKING_SET_QUOTA;
     case NTASI_AGX_VM_HEAP_ERR_STATE:
         return STATUS_INVALID_DEVICE_STATE;
     case NTASI_AGX_VM_HEAP_ERR_HEAP:
@@ -5530,6 +5532,7 @@ int AgxwQueueCompletionNotificationCommitLocked(
          * wake on the completion the doorbell interrupt already delivered.
          * KeSetEvent is legal at <= DISPATCH_LEVEL; this path runs at PASSIVE
          * holding DeviceLock. */
+        (void)InterlockedIncrement(&Adapter->PriorEventRetirementEpoch);
         (VOID)KeSetEvent(
             &Adapter->PriorEventRetirementEvent, IO_NO_INCREMENT, FALSE);
     }
@@ -6625,6 +6628,59 @@ fail:
     }
     ExFreePoolWithTag(backing, AGXW_QUEUE_SUBMIT_TAG);
     return status;
+}
+
+/* Called after rolling back an unpublished submission, with DeviceLock
+ * still held. Sibling devices of one process share the same VM heap. */
+_Use_decl_annotations_
+AGXW_VM_HEAP_RELIEF AgxwQueueVmHeapReliefLocked(
+    PAGXW_ADAPTER Adapter, uint32_t VmId, BOOLEAN AllowTrim,
+    BOOLEAN ClearRetirementEvent)
+{
+    PAGXW_QUEUE_BACKEND_STATE state = Adapter->QueueBackendState;
+    PAGXW_QUEUE_VM_HEAP_RUNTIME runtime;
+    AGXW_VM_HEAP_RELIEF relief = AgxwVmHeapNoRelief;
+    uint32_t index;
+
+    if (state == NULL || state->Poisoned || VmId >= AGXW_VM_CONTEXT_COUNT)
+        return AgxwVmHeapNoRelief;
+    runtime = state->VmHeaps[VmId];
+    if (runtime == NULL || runtime->Poisoned)
+        return AgxwVmHeapNoRelief;
+    for (index = 0u; index < NTASI_AGX_QUEUE_MAX_SUBMISSIONS; index++) {
+        if (state->PendingBacking[index] != NULL &&
+            state->PendingBacking[index]->VmRuntime == runtime) {
+            if (ClearRetirementEvent)
+                KeClearEvent(&Adapter->PriorEventRetirementEvent);
+            return AgxwVmHeapWaitForRetirement;
+        }
+    }
+
+    /* A previously allocated small block can strand space needed for a
+     * larger one. Only reclaim a contiguous idle suffix, never a live DVA. */
+    if (!AllowTrim)
+        return AgxwVmHeapNoRelief;
+    for (index = 0u; index < NTASI_AGX_VM_HEAP_CLASS_COUNT; index++) {
+        struct ntasi_agx_heap *heap = &runtime->Set.heaps[index];
+        const struct ntasi_agx_uat_prot *protection =
+            AgxwQueueVmHeapProtection(runtime->Set.info[index].access);
+
+        while (ntasi_agx_heap_last_block_idle(heap)) {
+            PAGXW_QUEUE_VM_HEAP_BLOCK block =
+                &runtime->Blocks[index][heap->block_count - 1u];
+
+            if (!block->Mapped || !NT_SUCCESS(
+                    AgxwQueueVmHeapBlockUnmapAllGenerationsLocked(
+                        runtime, block, protection)))
+                return runtime->Poisoned ? AgxwVmHeapNoRelief : relief;
+            block->Mapped = FALSE;
+            block->Dva = 0u;
+            AgxwQueuePagesRelease(Adapter, &block->Backing);
+            ntasi_agx_heap_drop_last_block(heap);
+            relief = AgxwVmHeapTrimmed;
+        }
+    }
+    return relief;
 }
 
 _Use_decl_annotations_

@@ -17,6 +17,7 @@
 #include <wdmguid.h>
 
 #include "AppleBcmDartClient.h"
+#include "../../common/adt/AppleAdtWin.h"
 
 #include <string.h>
 
@@ -31,19 +32,25 @@ static const GUID AppleBcmDartClientInterfaceGuid =
 #define APPLE_BCM_DART_REG_DART_BYPASS L"DartBypass"
 
 /*
- * Direct dart-apcie0 support for DartBypass=1 mode.
+ * Direct dart-apcie0 support for T8020/T6000 platforms (auto-detected from
+ * live ADT /arm-io/dart-apcie0 compatible + translated reg[0]).
  *
  * T8103 (dart,t8020): apcie rejects >32-bit inbound DMA addresses
- * (PORT_INT_REQADDR_GT32), Aura maps 0x681008000 and puts PCI 01:00.0 on
- * SID 0. T6000 (dart,t6000, J316s): the same register layout lives at
- * 0x581008000 (ADT /arm-io/dart-apcie0 and DRT0), Aura programs port 0
- * RID2SID so both functions use SID 1, and the leaf PTE moves the physical
- * offset from bits [39:14] to bits [39:10] while keeping 16-KiB pages.
+ * (PORT_INT_REQADDR_GT32); Aura maps PCI 01:00.0 (Wi-Fi) on SID 0 and
+ * 01:00.1 (BT) on SID 1, using 36-bit T8020 leaf PTEs.
+ * T6000/T6001/T6002 (dart,t6000): the same register layout lives at the live
+ * ADT /arm-io/dart-apcie0 reg[0] base, Aura programs port 0 RID2SID so both
+ * functions use SID 1, and the leaf PTE moves the physical offset from bits
+ * [39:14] to bits [39:10] (42-bit PA ceiling) while keeping 16-KiB pages.
  *
- * Either way the driver installs its own L1/L2, maps 32-bit IOVA
- * 0x00100000.. to the contiguous DMA arena, and maps the identity MSI
- * doorbell page (IOVA 0xffffc000 -> PA 0xffffc000) into the same L1 so
- * device MSI writes never fault.
+ * T8110+ platforms (dart,t8110 — including M2 T8112 J413/J415/J493/J473 with
+ * BCM4378/BCM4387, plus M2 Pro/Max, M3, M4, J704) MUST NOT enter direct bypass
+ * and route cleanly to AppleDart.sys instead.
+ *
+ * When direct bypass is active, the driver installs its own L1/L2, maps 32-bit
+ * IOVA 0x00100000.. to the contiguous DMA arena, and maps the identity MSI
+ * doorbell page (IOVA 0xffffc000 -> PA 0xffffc000) into the same L1 so device
+ * MSI writes never fault.
  */
 #define APPLE_DART_APCIE0_SIZE               APPLE_BCM_DART_APCIE0_SIZE
 #define APPLE_BCM_DART_IOVA_BASE             0x00100000ULL
@@ -151,15 +158,22 @@ AppleBcmDartDirectMapArena(PAPPLE_BCM_DART_CLIENT Client,
     ULONG ttbr0;
     uint64_t i;
 
-    if (Client->BypassDartBase == 0 ||
-        pteFormat > (uint32_t)APPLE_BCM_DART_BYPASS_PTE_T6000 ||
-        sid > 31u) {
+    if ((Client->BypassCompat != (uint32_t)APPLE_BCM_DART_ADT_COMPAT_T8020 &&
+         Client->BypassCompat != (uint32_t)APPLE_BCM_DART_ADT_COMPAT_T6000) ||
+        Client->BypassDartBase < APPLE_BCM_DART_MMIO_MIN_PA ||
+        (Client->BypassDartBase & APPLE_BCM_DART_MMIO_ALIGN_MASK) != 0ULL ||
+        (Client->BypassCompat == (uint32_t)APPLE_BCM_DART_ADT_COMPAT_T8020 &&
+         pteFormat != (uint32_t)APPLE_BCM_DART_BYPASS_PTE_T8020) ||
+        (Client->BypassCompat == (uint32_t)APPLE_BCM_DART_ADT_COMPAT_T6000 &&
+         pteFormat != (uint32_t)APPLE_BCM_DART_BYPASS_PTE_T6000) ||
+        sid > 15u) {
         DARTC_LOG(LogPrefix, DPFLTR_ERROR_LEVEL,
-                  "direct DART target is invalid (base=0x%llx sid=%lu "
-                  "pte-format=%lu)\n",
+                  "direct DART target is invalid (compat=%s base=0x%llx "
+                  "sid=%lu pte-format=%lu)\n",
+                  AppleBcmDartCompatName(Client->BypassCompat),
                   (unsigned long long)Client->BypassDartBase, sid,
                   (unsigned long)pteFormat);
-        return STATUS_INVALID_PARAMETER;
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     if (pageCount == 0 ||
         pageCount > (APPLE_BCM_DART_L2_ENTRIES -
@@ -503,7 +517,7 @@ AppleBcmDartTryOpen(PAPPLE_BCM_DART_CLIENT Client, PCSTR LogPrefix)
     return STATUS_SUCCESS;
 }
 
-static BOOLEAN
+static uint32_t
 AppleBcmDartReadBypassOverride(WDFDEVICE Device)
 {
     DECLARE_CONST_UNICODE_STRING(valueName, APPLE_BCM_DART_REG_DART_BYPASS);
@@ -513,24 +527,81 @@ AppleBcmDartReadBypassOverride(WDFDEVICE Device)
 
     status = WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
                                       WDF_NO_OBJECT_ATTRIBUTES, &key);
-    if (NT_SUCCESS(status)) {
-        if (!NT_SUCCESS(WdfRegistryQueryULong(key, &valueName, &value)))
-            value = 0;
-        WdfRegistryClose(key);
-    }
-    return value != 0;
+    if (!NT_SUCCESS(status))
+        return (uint32_t)APPLE_BCM_DART_OVERRIDE_AUTO;
+
+    status = WdfRegistryQueryULong(key, &valueName, &value);
+    WdfRegistryClose(key);
+    if (!NT_SUCCESS(status))
+        return (uint32_t)APPLE_BCM_DART_OVERRIDE_AUTO;
+    return value != 0u ? (uint32_t)APPLE_BCM_DART_OVERRIDE_FORCE_DIRECT
+                       : (uint32_t)APPLE_BCM_DART_OVERRIDE_DISABLE;
 }
 
-VOID
-AppleBcmDartClientSetBypassTarget(PAPPLE_BCM_DART_CLIENT Client,
-                                  uint64_t DartBase, uint32_t Sid,
-                                  uint32_t PteFormat)
+static VOID
+AppleBcmDartReadLiveAdtPcie0(APPLE_BCM_DART_ADT_INFO *OutInfo)
 {
-    if (Client == NULL || !Client->BypassMode)
-        return;
-    Client->BypassDartBase = DartBase;
-    Client->BypassSid = Sid;
-    Client->BypassPteFormat = PteFormat;
+    RtlZeroMemory(OutInfo, sizeof(*OutInfo));
+#if defined(_M_ARM64) || defined(__aarch64__)
+    {
+        APPLE_ADT_WIN_MAP adt;
+
+        if (AppleAdtWinMapLive(&adt)) {
+            (VOID)AppleBcmDartAdtQueryPcie0(adt.Bytes, adt.Size, OutInfo);
+            AppleAdtWinUnmap(&adt);
+        }
+    }
+#endif
+}
+
+NTSTATUS
+AppleBcmDartClientResolvePolicy(WDFDEVICE Device, uint32_t Rid,
+                                PCSTR LogPrefix,
+                                PAPPLE_BCM_DART_POLICY OutPolicy)
+{
+    APPLE_BCM_DART_ADT_INFO adtInfo;
+    uint32_t overrideMode;
+
+    if (Device == NULL || OutPolicy == NULL)
+        return STATUS_INVALID_PARAMETER;
+
+    overrideMode = AppleBcmDartReadBypassOverride(Device);
+    AppleBcmDartReadLiveAdtPcie0(&adtInfo);
+
+    if (!AppleBcmDartResolvePolicy(overrideMode, &adtInfo, Rid, OutPolicy)) {
+        DARTC_LOG(LogPrefix, DPFLTR_ERROR_LEVEL,
+                  "DART policy refused (status=%d override=%s adt=%u "
+                  "node=%u compat=%s reg-valid=%u pa=0x%llx rid=0x%x); "
+                  "failing closed\n",
+                  (int)OutPolicy->Status,
+                  AppleBcmDartOverrideName(overrideMode),
+                  (unsigned)adtInfo.AdtAvailable,
+                  (unsigned)adtInfo.NodeFound,
+                  AppleBcmDartCompatName(adtInfo.Compat),
+                  (unsigned)adtInfo.RegValid,
+                  (unsigned long long)adtInfo.DartPa, Rid);
+        return OutPolicy->Status == (int32_t)APPLE_BCM_DART_POLICY_ERR_INVALID_RID
+                   ? STATUS_INVALID_PARAMETER
+                   : STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    DARTC_LOG(LogPrefix, DPFLTR_INFO_LEVEL,
+              "DART policy resolved: mode=%s bars=%s override=%s compat=%s "
+              "adt-pa=0x%llx pte=%s rid=0x%x sid=%lu\n",
+              OutPolicy->UseDirectBypass ? "direct-bypass" : "AppleDart.sys",
+              OutPolicy->UseWriteCombineBars ? "PAGE_WRITECOMBINE"
+                                             : "PAGE_NOCACHE",
+              AppleBcmDartOverrideName(overrideMode),
+              AppleBcmDartCompatName(adtInfo.Compat),
+              (unsigned long long)adtInfo.DartPa,
+              OutPolicy->UseDirectBypass
+                  ? (OutPolicy->BypassPteFormat ==
+                             (uint32_t)APPLE_BCM_DART_BYPASS_PTE_T6000
+                         ? "t6000"
+                         : "t8020")
+                  : "provider",
+              Rid, (unsigned long)OutPolicy->BypassSid);
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS
@@ -538,12 +609,14 @@ AppleBcmDartClientOpen(WDFDEVICE Device, PAPPLE_BCM_DART_CLIENT Client,
                        PCSTR LogPrefix)
 {
     WDF_OBJECT_ATTRIBUTES attributes;
+    APPLE_BCM_DART_POLICY policy;
     LARGE_INTEGER timeout;
     NTSTATUS status;
 
     RtlZeroMemory(Client, sizeof(*Client));
     Client->Device = Device;
     Client->CacheType = MmCached;
+    Client->BypassSid = APPLE_BCM_DART_SID_UNSET;
     /* Recorded from the same CTL_CODE expression the send uses, so a client's
      * persisted record carries the value THIS binary issues rather than a
      * constant transcribed alongside it. */
@@ -551,14 +624,26 @@ AppleBcmDartClientOpen(WDFDEVICE Device, PAPPLE_BCM_DART_CLIENT Client,
     Client->LastStep = (uint8_t)NTASI_DART_CLIENT_STEP_NOT_ATTEMPTED;
     KeInitializeEvent(&Client->ProviderArrived, NotificationEvent, FALSE);
 
-    if (AppleBcmDartReadBypassOverride(Device)) {
+    status = AppleBcmDartClientResolvePolicy(Device, 0u, LogPrefix, &policy);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    if (policy.UseDirectBypass) {
         Client->BypassMode = TRUE;
         Client->TargetOpen = TRUE;
-        Client->BypassDartBase = APPLE_BCM_DART_T8020_APCIE0_PA;
-        Client->BypassSid = APPLE_T8103_DART_WIFI_SID;
-        Client->BypassPteFormat = (uint32_t)APPLE_BCM_DART_BYPASS_PTE_T8020;
-        DARTC_LOG(LogPrefix, DPFLTR_INFO_LEVEL, "%s",
-                  "DartBypass=1 configured; using direct coherent physical DMA\n");
+        Client->BypassCompat = policy.DartInfo.Compat;
+        Client->BypassDartBase = policy.BypassDartBase;
+        Client->BypassSid = APPLE_BCM_DART_SID_UNSET;
+        Client->BypassPteFormat = policy.BypassPteFormat;
+        DARTC_LOG(LogPrefix, DPFLTR_INFO_LEVEL,
+                  "live ADT /arm-io/dart-apcie0 (%s at 0x%llx): direct "
+                  "bypass active (pte=%s)\n",
+                  AppleBcmDartCompatName(Client->BypassCompat),
+                  (unsigned long long)Client->BypassDartBase,
+                  Client->BypassPteFormat ==
+                          (uint32_t)APPLE_BCM_DART_BYPASS_PTE_T6000
+                      ? "t6000"
+                      : "t8020");
         return STATUS_SUCCESS;
     }
 
@@ -694,22 +779,50 @@ AppleBcmDartClientAcquire(PAPPLE_BCM_DART_CLIENT Client, uint32_t Rid,
     Client->RequestedSid = Sid;
 
     if (Client->BypassMode) {
+        uint32_t bypassSid = APPLE_BCM_DART_SID_UNSET;
+
+        if ((Client->BypassCompat != (uint32_t)APPLE_BCM_DART_ADT_COMPAT_T8020 &&
+             Client->BypassCompat != (uint32_t)APPLE_BCM_DART_ADT_COMPAT_T6000) ||
+            Client->BypassDartBase < APPLE_BCM_DART_MMIO_MIN_PA ||
+            (Client->BypassDartBase & APPLE_BCM_DART_MMIO_ALIGN_MASK) != 0ULL ||
+            !AppleBcmDartBypassSidForRid(Client->BypassCompat, Rid,
+                                         &bypassSid)) {
+            DARTC_LOG(LogPrefix, DPFLTR_ERROR_LEVEL,
+                      "refusing direct DART bypass acquire: compat=%s "
+                      "base=0x%llx rid=0x%x\n",
+                      AppleBcmDartCompatName(Client->BypassCompat),
+                      (unsigned long long)Client->BypassDartBase, Rid);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        Client->BypassSid = bypassSid;
         Client->Token = 1;
         Client->Acquired = TRUE;
         Client->ReleaseConfirmed = TRUE;
         Client->Rid = Rid;
         Client->LastStep = (uint8_t)NTASI_DART_CLIENT_STEP_ACQUIRED;
         Client->PartitionBase = 0;
-        Client->PartitionLength = NTASI_DART_CLIENT_PA_LIMIT;
+        Client->PartitionLength =
+            (Client->BypassPteFormat == (uint32_t)APPLE_BCM_DART_BYPASS_PTE_T8020)
+                ? APPLE_T8103_DART_PA_LIMIT
+                : APPLE_T6000_DART_PA_LIMIT;
         Client->MsiDoorbellIova = NTASI_APPLE_BCM_MSI_DOORBELL_IOVA;
         Client->PageShift = NTASI_DART_CLIENT_PAGE_SHIFT;
-        Client->PaWidth = NTASI_DART_CLIENT_PA_WIDTH;
-        Client->ProviderSid = Sid;
+        Client->PaWidth =
+            (Client->BypassPteFormat == (uint32_t)APPLE_BCM_DART_BYPASS_PTE_T8020)
+                ? 36u
+                : NTASI_DART_CLIENT_PA_WIDTH;
+        Client->ProviderSid = bypassSid;
         Client->CacheType = AppleBcmDartReadCacheOverride(Client->Device,
                                                            LogPrefix);
         DARTC_LOG(LogPrefix, DPFLTR_INFO_LEVEL,
-                  "DART bypass active: rid=0x%x sid=%u direct PA DMA\n",
-                  Rid, Sid);
+                  "DART direct bypass active: compat=%s base=0x%llx rid=0x%x "
+                  "sid=%u pte=%s\n",
+                  AppleBcmDartCompatName(Client->BypassCompat),
+                  (unsigned long long)Client->BypassDartBase, Rid, bypassSid,
+                  Client->BypassPteFormat ==
+                          (uint32_t)APPLE_BCM_DART_BYPASS_PTE_T6000
+                      ? "t6000"
+                      : "t8020");
         return STATUS_SUCCESS;
     }
 

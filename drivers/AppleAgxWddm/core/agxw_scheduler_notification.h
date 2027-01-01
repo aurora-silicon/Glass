@@ -399,4 +399,105 @@ static inline struct agxw_scheduler_timer_plan agxw_scheduler_timer_plan(
     return plan;
 }
 
+/*
+ * Auxiliary video-node early-completion tag ring.
+ *
+ * UMD callers bracket synchronous hardware decode/encode work with an
+ * asynchronous WDDM Node 1/2 DMA packet (BEGIN + tag) followed by a
+ * synchronous D3DKMTEscape(AGXW_ESC_VIDEO_COMPLETE, tag).  When the escape
+ * arrives before VidSch's worker thread dispatches SubmitCommandVirtual (for
+ * example under heavy Node 0 3D load), dropping the unmatched tag strands the
+ * packet on its 1.5 s watchdog timer, fills the 2-slot HW queue, and causes
+ * every subsequent frame's escape to miss as well.  Retaining unmatched tags
+ * in a bounded ring lets SubmitCommandVirtual consume them immediately so
+ * packets never park or build a multi-minute drain backlog.
+ */
+#define AGXW_VIDEO_EARLY_TAG_CAPACITY 512u
+
+struct agxw_video_early_tags {
+    uint64_t tags[AGXW_VIDEO_EARLY_TAG_CAPACITY];
+    uint32_t head;
+    uint32_t count;
+};
+
+static inline void agxw_video_early_tags_reset(
+    struct agxw_video_early_tags *ring)
+{
+    uint32_t i;
+
+    if (ring == NULL)
+        return;
+    for (i = 0u; i < AGXW_VIDEO_EARLY_TAG_CAPACITY; i++)
+        ring->tags[i] = 0u;
+    ring->head = 0u;
+    ring->count = 0u;
+}
+
+static inline bool agxw_video_early_tags_record(
+    struct agxw_video_early_tags *ring, uint64_t tag)
+{
+    uint32_t seen = 0u;
+    uint32_t i;
+    uint32_t idx;
+
+    if (ring == NULL || tag == 0u)
+        return false;
+
+    if (ring->count > 0u) {
+        idx = ring->head;
+        for (i = 0u; i < AGXW_VIDEO_EARLY_TAG_CAPACITY && seen < ring->count;
+             i++) {
+            idx = (idx == 0u) ? (AGXW_VIDEO_EARLY_TAG_CAPACITY - 1u)
+                              : (idx - 1u);
+            if (ring->tags[idx] != 0u) {
+                if (ring->tags[idx] == tag)
+                    return false;
+                seen++;
+            }
+        }
+    }
+
+    if (ring->tags[ring->head] == 0u)
+        ring->count++;
+    ring->tags[ring->head] = tag;
+    ring->head = (ring->head + 1u) % AGXW_VIDEO_EARLY_TAG_CAPACITY;
+    return true;
+}
+
+static inline bool agxw_video_early_tags_consume(
+    struct agxw_video_early_tags *ring, uint64_t tag)
+{
+    uint32_t seen = 0u;
+    uint32_t i;
+    uint32_t idx;
+
+    if (ring == NULL || tag == 0u || ring->count == 0u)
+        return false;
+
+    idx = ring->head;
+    for (i = 0u; i < AGXW_VIDEO_EARLY_TAG_CAPACITY && seen < ring->count;
+         i++) {
+        idx = (idx == 0u) ? (AGXW_VIDEO_EARLY_TAG_CAPACITY - 1u)
+                          : (idx - 1u);
+        if (ring->tags[idx] != 0u) {
+            if (ring->tags[idx] == tag) {
+                ring->tags[idx] = 0u;
+                ring->count--;
+                return true;
+            }
+            seen++;
+        }
+    }
+    return false;
+}
+
+/* Preempt fences on auxiliary nodes are wrapping UINT32s just like DMA
+ * submission fences; a racing passive notifier must never re-send an older
+ * preemption fence after a newer one has already been reported. */
+static inline bool agxw_video_preempt_fence_should_notify(
+    bool has_preempted, uint32_t candidate, uint32_t last_preempted)
+{
+    return !has_preempted || (int32_t)(candidate - last_preempted) > 0;
+}
+
 #endif /* AGXW_SCHEDULER_NOTIFICATION_H */

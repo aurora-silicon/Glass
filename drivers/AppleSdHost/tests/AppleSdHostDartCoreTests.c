@@ -220,6 +220,289 @@ static void test_readback_failure_rolls_back(void)
           "rollback proves a blocked, never-enabled stream");
 }
 
+/*
+ * Multi-gen SDXC DART tests (FM-S1 through FM-S7):
+ *  - FM-S1: Live ADT parsing resolves real SID from iommus / mapper reg (not hardcoded 1)
+ *  - FM-S2/S3/S4/S5: dart,t6000 full bypass (0x1100), RMW ENABLED_STREAMS (0xfc)
+ *           preserving sibling streams, all-4 TTBR check/clear, T8020 TLB flush
+ *  - FM-S6: dart,t8110 v2.2/v2.4 bit-15 FLUSH_SID (0x8100|sid) + Gen3 PARAMS3 trap
+ *  - FM-S7: dart,gen3 fails closed with ZERO MMIO accesses
+ */
+
+struct adt_writer {
+    uint8_t *buf;
+    size_t   cap;
+    size_t   pos;
+};
+
+static void put32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void put64(uint8_t *p, uint64_t v)
+{
+    put32(p, (uint32_t)(v & 0xffffffffu));
+    put32(p + 4, (uint32_t)(v >> 32));
+}
+
+static void adt_emit(struct adt_writer *w, const void *src, size_t n)
+{
+    check(w->pos + n <= w->cap, "adt buffer capacity");
+    memcpy(w->buf + w->pos, src, n);
+    w->pos += n;
+}
+
+static void adt_node(struct adt_writer *w, uint32_t nprops, uint32_t nchildren)
+{
+    uint8_t h[8];
+    put32(h, nprops);
+    put32(h + 4, nchildren);
+    adt_emit(w, h, sizeof(h));
+}
+
+static void adt_prop(struct adt_writer *w, const char *name, const void *val,
+                     uint32_t sz)
+{
+    uint8_t h[36];
+    uint32_t pad = (4u - (sz & 3u)) & 3u;
+    static const uint8_t z[4] = {0, 0, 0, 0};
+
+    memset(h, 0, sizeof(h));
+    memcpy(h, name, strlen(name));
+    put32(h + 32, sz);
+    adt_emit(w, h, sizeof(h));
+    if (sz != 0u)
+        adt_emit(w, val, sz);
+    if (pad != 0u)
+        adt_emit(w, z, pad);
+}
+
+static void adt_str(struct adt_writer *w, const char *name, const char *s)
+{
+    adt_prop(w, name, s, (uint32_t)(strlen(s) + 1u));
+}
+
+static void adt_u32(struct adt_writer *w, const char *name, uint32_t v)
+{
+    uint8_t raw[4];
+    put32(raw, v);
+    adt_prop(w, name, raw, sizeof(raw));
+}
+
+static uint32_t build_sdxc_adt(uint8_t *buf, size_t cap,
+                               const char *armio_name,
+                               const char *dart_compat,
+                               uint64_t dart_pa, uint64_t dart_size,
+                               int use_iommus_prop, uint32_t iommus_sid,
+                               int mapper_has_reg, uint32_t mapper_reg_sid,
+                               int dart_has_piodma_sid, uint32_t piodma_sid)
+{
+    struct adt_writer w = {buf, cap, 0u};
+    uint8_t ranges[24];
+    uint8_t reg[16];
+    uint8_t iommus[8];
+
+    put64(ranges + 0, 0u);
+    put64(ranges + 8, UINT64_C(0x500000000));
+    put64(ranges + 16, UINT64_C(0x100000000));
+
+    put64(reg + 0, dart_pa - UINT64_C(0x500000000));
+    put64(reg + 8, dart_size);
+
+    adt_node(&w, 1u, 1u);
+    adt_str(&w, "name", "device-tree");
+
+    adt_node(&w, 2u, 2u);
+    adt_str(&w, "name", armio_name);
+    adt_prop(&w, "ranges", ranges, sizeof(ranges));
+
+    /* apcie -> pci-bridge1 -> pcie-sdreader */
+    adt_node(&w, 1u, 1u);
+    adt_str(&w, "name", "apcie");
+    adt_node(&w, 1u, 1u);
+    adt_str(&w, "name", "pci-bridge1");
+    adt_node(&w, use_iommus_prop ? 3u : 2u, 0u);
+    adt_str(&w, "name", "pcie-sdreader");
+    adt_u32(&w, "iommu-parent", 83u);
+    if (use_iommus_prop) {
+        put32(iommus + 0, 82u);
+        put32(iommus + 4, iommus_sid);
+        adt_prop(&w, "iommus", iommus, sizeof(iommus));
+    }
+
+    /* dart-apcie1 -> mapper-apcie1 */
+    adt_node(&w, dart_has_piodma_sid ? 5u : 4u, 1u);
+    adt_str(&w, "name", "dart-apcie1");
+    adt_str(&w, "compatible", dart_compat);
+    adt_prop(&w, "reg", reg, sizeof(reg));
+    adt_u32(&w, "AAPL,phandle", 82u);
+    if (dart_has_piodma_sid)
+        adt_u32(&w, "sid", piodma_sid);
+
+    adt_node(&w, mapper_has_reg ? 4u : 3u, 0u);
+    adt_str(&w, "name", "mapper-apcie1");
+    adt_str(&w, "compatible", "iommu-mapper");
+    adt_u32(&w, "AAPL,phandle", 83u);
+    if (mapper_has_reg)
+        adt_u32(&w, "reg", mapper_reg_sid);
+
+    return (uint32_t)w.pos;
+}
+
+static void test_adt_sid_and_multigen_discovery(void)
+{
+    uint8_t adt[4096];
+    uint32_t len;
+    struct ntasi_sd_dart_adt_info info;
+
+    /* FM-S1: Explicit SID in endpoint iommus property takes precedence */
+    len = build_sdxc_adt(adt, sizeof(adt), "arm-io", "dart,t8110",
+                         UINT64_C(0x595000000), 0x8000u, 1, 5u, 1, 3u, 1, 15u);
+    check(ntasi_sd_dart_discover_from_adt(adt, len, &info) == 1 &&
+              info.gen == APPLE_DART_GEN_T8110 &&
+              info.dart_pa == UINT64_C(0x595000000) &&
+              info.dart_size == 0x8000u && info.sid == 5u &&
+              info.sid_source == NTASI_SD_DART_SID_SOURCE_IOMMUS,
+          "FM-S1: endpoint iommus SID parsed accurately");
+
+    /* FM-S1: Child mapper reg property parsed when iommus is absent */
+    len = build_sdxc_adt(adt, sizeof(adt), "arm-io0", "dart,t6000",
+                         UINT64_C(0x582008000), 0x4000u, 0, 0u, 1, 4u, 1, 15u);
+    check(ntasi_sd_dart_discover_from_adt(adt, len, &info) == 1 &&
+              info.gen == APPLE_DART_GEN_T6000 &&
+              info.dart_pa == UINT64_C(0x582008000) && info.sid == 4u &&
+              info.sid_source == NTASI_SD_DART_SID_SOURCE_MAPPER_REG,
+          "FM-S1/S2: dart,t6000 under /arm-io0 resolves mapper reg SID=4");
+
+    /* Real-ADT regression (j516c): parent dart-apcie1 has `sid = 0x0f` (PIODMA)
+     * while child mapper-apcie1 has no `reg` -> MUST resolve PCIe default SID 1,
+     * NEVER parent PIODMA SID 15! */
+    len = build_sdxc_adt(adt, sizeof(adt), "arm-io", "dart,t8110",
+                         UINT64_C(0x595000000), 0x4000u, 0, 0u, 0, 0u, 1, 0x0fu);
+    check(ntasi_sd_dart_discover_from_adt(adt, len, &info) == 1 &&
+              info.gen == APPLE_DART_GEN_T8110 && info.sid == 1u &&
+              info.sid_source == NTASI_SD_DART_SID_SOURCE_PCIE_DEFAULT,
+          "FM-S1 (j516c regression): ignores parent dart sid=0x0f (PIODMA) and uses PCIe default SID 1");
+
+    /* Standard Apple ADT PCIe mapper (no reg on mapper-apcie1) defaults to PCIe SID 1 */
+    len = build_sdxc_adt(adt, sizeof(adt), "arm-io", "dart,t6000",
+                         UINT64_C(0x582008000), 0x4000u, 0, 0u, 0, 0u, 0, 0u);
+    check(ntasi_sd_dart_discover_from_adt(adt, len, &info) == 1 &&
+              info.gen == APPLE_DART_GEN_T6000 && info.sid == 1u &&
+              info.sid_source == NTASI_SD_DART_SID_SOURCE_PCIE_DEFAULT,
+          "FM-S2: standard dart,t6000 PCIe mapper resolves cleanly");
+
+    /* FM-S7: Gen3 classified as GEN3 (NOT collapsed to T8110) */
+    len = build_sdxc_adt(adt, sizeof(adt), "arm-io", "dart,gen3",
+                         UINT64_C(0x58a000000), 0x20000u, 0, 0u, 0, 0u, 0, 0u);
+    check(ntasi_sd_dart_discover_from_adt(adt, len, &info) == 1 &&
+              info.gen == APPLE_DART_GEN_GEN3,
+          "FM-S7: dart,gen3 classified distinctly for fail-closed PIO");
+}
+
+static void test_t6000_bypass_and_sibling_preservation(void)
+{
+    struct fixture fixture;
+    struct ntasi_sd_dart_io io;
+    struct ntasi_sd_dart_snapshot snap;
+    struct ntasi_sd_dart_domain domain;
+    const uint32_t sid = 4u;
+
+    memset(&fixture, 0, sizeof(fixture));
+    fixture.registers[APPLE_DART_REG_PARAMS1 / 4u] = 14u << 24;
+    fixture.registers[APPLE_DART_REG_PARAMS2 / 4u] =
+        APPLE_DART_PARAMS2_BYPASS_SUPPORT;
+    /* Sibling stream SID 0 is already enabled and MUST NOT be disturbed! */
+    fixture.registers[APPLE_DART_T8020_REG_ENABLED_STREAMS / 4u] = (1u << 0);
+    io.context = &fixture;
+    io.read32 = read32;
+    io.write32 = write32;
+    io.barrier = barrier;
+
+    check(ntasi_sd_dart_probe_gen(&snap, &io, APPLE_DART_GEN_T6000, 0x4000u,
+                                  sid) == NTASI_SD_DART_OK &&
+              snap.valid && snap.sid == sid &&
+              snap.gen == (uint8_t)APPLE_DART_GEN_T6000,
+          "FM-S2: dart,t6000 probe succeeds for non-1 SID");
+
+    /* Live inherited TTBR[2] (not just TTBR[0]) MUST be rejected! */
+    fixture.registers[(APPLE_DART_T8020_REG_TTBR_BASE + 16u * sid + 8u) / 4u] =
+        APPLE_DART_T8020_TTBR_VALID;
+    check(ntasi_sd_dart_probe_gen(&snap, &io, APPLE_DART_GEN_T6000, 0x4000u,
+                                  sid) == NTASI_SD_DART_ERR_LIVE,
+          "FM-S4: dart,t6000 rejects live inherited TTBR[2]");
+    fixture.registers[(APPLE_DART_T8020_REG_TTBR_BASE + 16u * sid + 8u) / 4u] = 0u;
+
+    /* Enable full bypass on SID 4 */
+    check(ntasi_sd_dart_enable_bypass_gen(&domain, &io, APPLE_DART_GEN_T6000,
+                                          0x4000u, 1, sid, 32u) ==
+              NTASI_SD_DART_OK &&
+              domain.bypass_enabled == 1,
+          "FM-S2: dart,t6000 bypass transition succeeds");
+    check(fixture.registers[(APPLE_DART_T8020_REG_TCR_BASE + 4u * sid) / 4u] ==
+              APPLE_DART_T8020_TCR_FULL_BYPASS,
+          "FM-S2: dart,t6000 programs T8020 full-bypass TCR (0x1100)");
+    check(fixture.registers[APPLE_DART_T8020_REG_ENABLED_STREAMS / 4u] ==
+              ((1u << 0) | (1u << sid)),
+          "FM-S3: dart,t6000 RMW enable preserves sibling SID 0");
+    check(fixture.registers[APPLE_DART_T8020_REG_STREAM_SELECT / 4u] ==
+              (1u << sid) &&
+              fixture.registers[APPLE_DART_T8020_REG_STREAM_COMMAND / 4u] ==
+                  APPLE_DART_T8020_CMD_INVALIDATE,
+          "FM-S2: dart,t6000 flushes via 0x34/0x20");
+
+    /* Disable SID 4 preserves sibling SID 0 */
+    check(ntasi_sd_dart_disable_gen(&domain, &io, APPLE_DART_GEN_T6000,
+                                    0x4000u, 1, sid, 32u) == NTASI_SD_DART_OK &&
+              domain.bypass_enabled == 0 &&
+              fixture.registers[(APPLE_DART_T8020_REG_TCR_BASE + 4u * sid) / 4u] == 0u &&
+              fixture.registers[APPLE_DART_T8020_REG_ENABLED_STREAMS / 4u] ==
+                  (1u << 0),
+          "FM-S3: dart,t6000 disable clears SID 4 and preserves sibling SID 0");
+}
+
+static void test_t8110_v2_and_gen3_fail_closed(void)
+{
+    struct fixture fixture;
+    struct ntasi_sd_dart_io io;
+    struct ntasi_sd_dart_snapshot snap;
+    struct ntasi_sd_dart_domain domain;
+
+    /* FM-S6: T8110 v2.4 uses bit-15 flush (0x8100 | sid) */
+    init_fixture(&fixture, &io);
+    fixture.registers[NTASI_SD_DART_PARAMS8 / 4u] =
+        (42u << 24) | (42u << 16) | 0x0204u;
+    check(ntasi_sd_dart_enable_bypass_gen(&domain, &io, APPLE_DART_GEN_T8110,
+                                          0x4000u, 1, 2u, 32u) ==
+              NTASI_SD_DART_OK &&
+              fixture.registers[NTASI_SD_DART_TLB_COMMAND / 4u] == 0x8102u,
+          "FM-S6: T8110 v2.4 bypass flushes with bit-15 (0x8102)");
+
+    /* FM-S6: T8110 probe rejects PARAMS3 version >= 0x0300 (Gen3) */
+    init_fixture(&fixture, &io);
+    fixture.registers[NTASI_SD_DART_PARAMS8 / 4u] =
+        (42u << 24) | (42u << 16) | 0x0300u;
+    check(ntasi_sd_dart_probe_gen(&snap, &io, APPLE_DART_GEN_T8110, 0x4000u,
+                                  1u) == NTASI_SD_DART_ERR_PARAMS,
+          "FM-S6: T8110 probe rejects Gen3 version 0x0300");
+
+    /* FM-S7: Gen3 fails closed with ZERO MMIO writes/reads */
+    init_fixture(&fixture, &io);
+    check(ntasi_sd_dart_probe_gen(&snap, &io, APPLE_DART_GEN_GEN3, 0x20000u,
+                                  1u) == NTASI_SD_DART_ERR_UNSUPPORTED &&
+              fixture.writes == 0u,
+          "FM-S7: Gen3 probe fails closed cleanly without touching v2 regs");
+    check(ntasi_sd_dart_enable_bypass_gen(&domain, &io, APPLE_DART_GEN_GEN3,
+                                          0x20000u, 1, 1u, 32u) ==
+              NTASI_SD_DART_ERR_UNSUPPORTED &&
+              fixture.writes == 0u,
+          "FM-S7: Gen3 enable bypass fails closed with zero writes");
+}
+
 int main(void)
 {
     test_read_only_probe();
@@ -228,6 +511,9 @@ int main(void)
     test_enable_and_disable();
     test_fail_closed_gates();
     test_readback_failure_rolls_back();
+    test_adt_sid_and_multigen_discovery();
+    test_t6000_bypass_and_sibling_preservation();
+    test_t8110_v2_and_gen3_fail_closed();
     if (failures != 0)
         return 1;
     puts("AppleSdHostDartCore: PASS");

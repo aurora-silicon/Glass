@@ -141,37 +141,87 @@ static void test_allow_list(void)
 
 static void test_mtp_reset_mask(void)
 {
-    uint32_t mask = 0xFFFFFFFFu;
+    uint64_t mask = UINT64_MAX;
+    uint64_t allowed = NTASI_SMCGPIO_ALLOWED_MASK;
 
     check(ntasi_smcgpio_mtp_reset_mask(NTASI_SMCGPIO_PIN_T8142_AFE_RESET,
                                        &mask) == NTASI_SMCGPIO_OK &&
-              mask == 0x10000000u,
+              mask == UINT64_C(0x10000000),
           "J815 afe-reset (28) gives the mask the boot job used by hand");
     check(ntasi_smcgpio_mtp_reset_mask(NTASI_SMCGPIO_PIN_AFE_RESET, &mask) ==
                   NTASI_SMCGPIO_OK &&
-              mask == 0x02000000u,
+              mask == UINT64_C(0x02000000),
           "J414s afe-reset (25)");
     check(ntasi_smcgpio_mtp_reset_mask(NTASI_SMCGPIO_PIN_J613_AFE_RESET,
                                        &mask) == NTASI_SMCGPIO_OK &&
-              mask == 0x00000100u,
+              mask == UINT64_C(0x00000100),
           "J613 afe-reset (8)");
-    mask = 0xFFFFFFFFu;
+    mask = UINT64_MAX;
     check(ntasi_smcgpio_mtp_reset_mask(22, &mask) ==
                   NTASI_SMCGPIO_ERR_REFUSED &&
               mask == 0,
           "a pin outside the allow-list (PCIe pwren 22) names nothing");
-    mask = 0xFFFFFFFFu;
+    mask = UINT64_MAX;
     check(ntasi_smcgpio_mtp_reset_mask(29, &mask) ==
                   NTASI_SMCGPIO_ERR_REFUSED &&
               mask == 0,
           "J815 stm-reset (29) has no consumer and stays refused");
-    mask = 0xFFFFFFFFu;
+    mask = UINT64_MAX;
     check(ntasi_smcgpio_mtp_reset_mask(64, &mask) ==
                   NTASI_SMCGPIO_ERR_REFUSED &&
               mask == 0,
           "out-of-range pin");
     check(ntasi_smcgpio_mtp_reset_mask(28, NULL) == NTASI_SMCGPIO_ERR_ARGUMENT,
           "NULL output");
+
+    /* Dynamic _DSD afe-reset pins across the full 64-pin namespace (0..63),
+     * including pins outside the static 4-pin allowlist and pins >= 32. */
+    mask = UINT64_MAX;
+    check(ntasi_smcgpio_mtp_reset_mask_any(0, &mask) == NTASI_SMCGPIO_OK &&
+              mask == UINT64_C(1),
+          "dynamic pin 0");
+    check(ntasi_smcgpio_mtp_reset_mask_any(12, &mask) == NTASI_SMCGPIO_OK &&
+              mask == (UINT64_C(1) << 12),
+          "dynamic pin 12 outside static allowlist");
+    allowed = NTASI_SMCGPIO_ALLOWED_MASK | mask;
+    check(ntasi_smcgpio_pin_allowed_in_mask(12, allowed),
+          "pin 12 permitted when present in board AllowedPinMask");
+    check(!ntasi_smcgpio_pin_allowed_in_mask(22, allowed),
+          "unrelated PCIe pwren pin 22 stays refused");
+
+    check(ntasi_smcgpio_mtp_reset_mask_any(31, &mask) == NTASI_SMCGPIO_OK &&
+              mask == (UINT64_C(1) << 31),
+          "dynamic pin 31");
+    check(ntasi_smcgpio_mtp_reset_mask_any(32, &mask) == NTASI_SMCGPIO_OK &&
+              mask == (UINT64_C(1) << 32),
+          "dynamic pin 32 (above 32-bit boundary)");
+    check(ntasi_smcgpio_mtp_reset_mask_any(40, &mask) == NTASI_SMCGPIO_OK &&
+              mask == (UINT64_C(1) << 40),
+          "dynamic pin 40");
+    allowed = NTASI_SMCGPIO_ALLOWED_MASK | mask;
+    check(ntasi_smcgpio_pin_allowed_in_mask(40, allowed),
+          "pin 40 permitted when present in board AllowedPinMask");
+    check(!ntasi_smcgpio_pin_allowed_in_mask(45, allowed),
+          "unrelated high pin 45 stays refused");
+
+    check(ntasi_smcgpio_mtp_reset_mask_any(63, &mask) == NTASI_SMCGPIO_OK &&
+              mask == (UINT64_C(1) << 63),
+          "dynamic pin 63 (top of 64-pin namespace)");
+    mask = UINT64_MAX;
+    check(ntasi_smcgpio_mtp_reset_mask_any(64, &mask) ==
+                  NTASI_SMCGPIO_ERR_REFUSED &&
+              mask == 0,
+          "dynamic pin 64 refused and clears mask");
+    mask = UINT64_MAX;
+    check(ntasi_smcgpio_mtp_reset_mask_any(UINT32_C(0xFFFFFFFF), &mask) ==
+                  NTASI_SMCGPIO_ERR_REFUSED &&
+              mask == 0,
+          "dynamic huge pin refused and clears mask");
+    check(ntasi_smcgpio_mtp_reset_mask_any(40, NULL) ==
+              NTASI_SMCGPIO_ERR_ARGUMENT,
+          "dynamic NULL output");
+    check(!ntasi_smcgpio_pin_allowed_in_mask(64, UINT64_MAX),
+          "pin 64 refused even against full 64-bit mask");
 }
 
 static void test_crosscheck(void)
@@ -1259,6 +1309,37 @@ static void test_mmio_window_classification(void)
     }
 }
 
+static void test_thermal_pressure_decode(void)
+{
+    static const uint8_t zero[4] = { 0x00u, 0x00u, 0x00u, 0x00u };
+    static const uint8_t be_1[4] = { 0x00u, 0x00u, 0x00u, 0x01u };
+    static const uint8_t be_3[4] = { 0x00u, 0x00u, 0x00u, 0x03u };
+    static const uint8_t be_16[4] = { 0x00u, 0x00u, 0x00u, 0x10u };
+    static const uint8_t le_1[4] = { 0x01u, 0x00u, 0x00u, 0x00u };
+    static const uint8_t le_2[4] = { 0x02u, 0x00u, 0x00u, 0x00u };
+    static const uint8_t le_3[4] = { 0x03u, 0x00u, 0x00u, 0x00u };
+    static const uint8_t le_16[4] = { 0x10u, 0x00u, 0x00u, 0x00u };
+
+    check(ntasi_smc_decode_thermal_pressure(NULL) == 0u,
+          "mTPL NULL input returns 0");
+    check(ntasi_smc_decode_thermal_pressure(zero) == 0u,
+          "mTPL zero decodes to 0");
+    check(ntasi_smc_decode_thermal_pressure(be_1) == 1u,
+          "mTPL big-endian 1");
+    check(ntasi_smc_decode_thermal_pressure(be_3) == 3u,
+          "mTPL big-endian 3");
+    check(ntasi_smc_decode_thermal_pressure(be_16) == 16u,
+          "mTPL big-endian 16 boundary");
+    check(ntasi_smc_decode_thermal_pressure(le_1) == 1u,
+          "mTPL little-endian 1 (not 0x01000000)");
+    check(ntasi_smc_decode_thermal_pressure(le_2) == 2u,
+          "mTPL little-endian 2 (not 0x02000000)");
+    check(ntasi_smc_decode_thermal_pressure(le_3) == 3u,
+          "mTPL little-endian 3");
+    check(ntasi_smc_decode_thermal_pressure(le_16) == 16u,
+          "mTPL little-endian 16");
+}
+
 int main(void)
 {
     test_key_map();
@@ -1283,6 +1364,7 @@ int main(void)
     test_sync_release();
     test_thermal_cadence();
     test_mmio_window_classification();
+    test_thermal_pressure_decode();
     printf("AppleSmcGpioCore: pin/key policy contract passed\n");
     return 0;
 }

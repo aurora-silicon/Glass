@@ -29,10 +29,10 @@
 #define AGXW_G17_TA_REGISTER_COUNT 82u
 #define AGXW_G17_G17P_TA_REGISTER_COUNT 76u
 #define AGXW_G17_FRAGMENT_REGISTER_COUNT 90u
-#define AGXW_G17_PARTIAL_STORE_REGISTER_COUNT 18u
-#define AGXW_G17_G17P_PARTIAL_STORE_REGISTER_COUNT 16u
-#define AGXW_G17_PARTIAL_RESUME_REGISTER_COUNT 25u
-#define AGXW_G17_G17P_PARTIAL_RESUME_REGISTER_COUNT 23u
+#define AGXW_G17_PARTIAL_STORE_REGISTER_COUNT 17u
+#define AGXW_G17_G17P_PARTIAL_STORE_REGISTER_COUNT 15u
+#define AGXW_G17_PARTIAL_RESUME_REGISTER_COUNT 24u
+#define AGXW_G17_G17P_PARTIAL_RESUME_REGISTER_COUNT 22u
 #define AGXW_G17_PARTIAL_LOAD_REGISTER_COUNT 12u
 #define AGXW_G17_G17P_PARTIAL_LOAD_REGISTER_COUNT 10u
 
@@ -229,6 +229,7 @@ struct agxw_g17_target_layout
     uint64_t heapmeta_bytes;
     uint64_t target_bytes;
     uint64_t tpc_bytes;
+    uint64_t tpc_geometry_bytes; /* before page rounding: TA descriptor +0x788 */
 };
 
 /* ---- render_desc.rs (G17P common layer) ---- */
@@ -321,8 +322,11 @@ int agxw_g17_build_fragment_descriptor_base(const struct agxw_g17_render_paramet
 int agxw_g17_render_target_layout(uint32_t width, uint32_t height, uint16_t layers,
                                   uint8_t utile_width, uint8_t utile_height, uint32_t clusters,
                                   struct agxw_g17_target_layout *layout);
-/* initialize_deflake; page_len must be a positive multiple of 0x4000. Refusal leaves page unchanged. */
-int agxw_g17_initialize_deflake(uint8_t *page, size_t page_len, uint32_t width, uint32_t height);
+/* The tiler's context store: zeroed, with the viewport at the start of its
+ * state stream. page_len must be a multiple of 0x4000 that holds the store of
+ * this many clusters. Refusal leaves page unchanged. */
+int agxw_g17_initialize_deflake(uint8_t *page, size_t page_len, uint32_t clusters, uint32_t width,
+                                uint32_t height);
 /* Tiler context store offsets (Linux g17/fw/m5/render_registers.rs ContextStore::of(N)). */
 void agxw_g17_context_store_offsets(uint32_t clusters, uint32_t *aux_off,
                                     uint32_t *stream_off, uint32_t *extent);

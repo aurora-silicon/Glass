@@ -170,11 +170,50 @@ ParseProfile(
     return AppleNvmeProfileInvalid;
 }
 
+static uint32_t
+EncodeNvmeHwLayoutId(
+    _In_opt_ const struct ntasi_ans_hw *Hw
+    )
+{
+    if (Hw == &ntasi_ans_hw_t8015)
+        return NTASI_APPLE_NVME_DUMP_HW_T8015;
+    if (Hw == &ntasi_ans_hw_t8103)
+        return NTASI_APPLE_NVME_DUMP_HW_T8103;
+    if (Hw == &ntasi_ans_hw_t603x)
+        return NTASI_APPLE_NVME_DUMP_HW_T603X;
+    if (Hw == &ntasi_ans_hw_secure_bar)
+        return NTASI_APPLE_NVME_DUMP_HW_SECURE_BAR;
+    if (Hw == &ntasi_ans_hw_t8152)
+        return NTASI_APPLE_NVME_DUMP_HW_T8152;
+    return NTASI_APPLE_NVME_DUMP_HW_DEFAULT;
+}
+
+static const struct ntasi_ans_hw *
+DecodeNvmeHwLayoutId(
+    _In_ uint32_t LayoutId
+    )
+{
+    switch (LayoutId) {
+    case NTASI_APPLE_NVME_DUMP_HW_T8015:
+        return &ntasi_ans_hw_t8015;
+    case NTASI_APPLE_NVME_DUMP_HW_T8103:
+        return &ntasi_ans_hw_t8103;
+    case NTASI_APPLE_NVME_DUMP_HW_T603X:
+        return &ntasi_ans_hw_t603x;
+    case NTASI_APPLE_NVME_DUMP_HW_SECURE_BAR:
+        return &ntasi_ans_hw_secure_bar;
+    case NTASI_APPLE_NVME_DUMP_HW_T8152:
+        return &ntasi_ans_hw_t8152;
+    default:
+        return NULL;
+    }
+}
+
 /*
  * The dump port is permitted to replace the service's DriverParameter with
- * the legacy "dump=1" marker.  Do not turn that into a guessed hardware
- * profile: recover the profile only from exact hardware fingerprints already
- * used to license the PMGR address derivation in the normal path.
+ * the legacy "dump=1" marker.  Normally MiniportDumpData carries the live
+ * Profile directly; when absent, recover the profile from exact hardware
+ * fingerprints (supporting SARTv2 < 0xc0 as well as SARTv3 and SARTv4).
  */
 static enum apple_nvme_profile
 InferCrashDumpProfile(
@@ -182,6 +221,7 @@ InferCrashDumpProfile(
     )
 {
     PACCESS_RANGE ranges;
+    ULONGLONG ascBase;
 
     if (ConfigInfo == NULL || ConfigInfo->AccessRanges == NULL ||
         ConfigInfo->NumberOfAccessRanges < 3)
@@ -189,22 +229,28 @@ InferCrashDumpProfile(
     ranges = *ConfigInfo->AccessRanges;
     if (ranges == NULL || !ranges[0].RangeInMemory ||
         !ranges[2].RangeInMemory ||
-        ranges[2].RangeLength < APPLE_NVME_SART_V3_REQUIRED)
+        ranges[2].RangeLength < APPLE_NVME_SART_V02_REQUIRED)
         return AppleNvmeProfileInvalid;
-    if ((ULONGLONG)ranges[0].RangeStart.QuadPart == NTASI_ANS_T8152_ASC_BASE &&
+    ascBase = (ULONGLONG)ranges[0].RangeStart.QuadPart;
+    if (ascBase == NTASI_ANS_T8152_ASC_BASE &&
         ranges[2].RangeLength >= APPLE_NVME_SART_V4_REQUIRED &&
         ConfigInfo->NumberOfAccessRanges > 3 &&
         ranges[3].RangeInMemory &&
         ranges[3].RangeLength >= APPLE_NVME_POSTOFFICE_MIN_SIZE)
         return AppleNvmeProfileModernSart4;
-    if ((ULONGLONG)ranges[0].RangeStart.QuadPart == NTASI_ANS_T6050_ASC_BASE &&
+    if (ascBase == NTASI_ANS_T6050_ASC_BASE &&
         ranges[2].RangeLength >= APPLE_NVME_SART_V4_REQUIRED &&
         ConfigInfo->NumberOfAccessRanges > 3 &&
         ranges[3].RangeInMemory &&
         ranges[3].RangeLength >= APPLE_NVME_NVME_CTRL_REQUIRED)
         return AppleNvmeProfileModernSart4;
-    if (ntasi_ans_pmgr_soc_for_asc_base(
-            (ULONGLONG)ranges[0].RangeStart.QuadPart) == NULL &&
+    if (ranges[2].RangeLength < APPLE_NVME_SART_V3_REQUIRED) {
+        if (ascBase == NTASI_ANS_T8103_ASC_BASE ||
+            ntasi_ans_pmgr_soc_for_asc_base(ascBase) != NULL)
+            return AppleNvmeProfileModernSart2;
+        return AppleNvmeProfileInvalid;
+    }
+    if (ntasi_ans_pmgr_soc_for_asc_base(ascBase) == NULL &&
         !(ConfigInfo->NumberOfAccessRanges > 3 &&
           ranges[3].RangeInMemory &&
           ranges[3].RangeLength >= APPLE_NVME_NVME_CTRL_REQUIRED))
@@ -212,11 +258,226 @@ InferCrashDumpProfile(
     return AppleNvmeProfileModernSart3;
 }
 
+#define APPLE_NVME_ADT_PMGR_MAX_REGS 128u
+
+typedef struct _APPLE_NVME_ADT_PMGR_NODE {
+    const uint8_t *Reg;
+    uint32_t RegSize;
+    const uint8_t *Devices;
+    uint32_t DevicesSize;
+    const uint8_t *PsRegs;
+    uint32_t PsRegsSize;
+    const uint8_t *PsGroups;
+    uint32_t PsGroupsSize;
+} APPLE_NVME_ADT_PMGR_NODE;
+
+typedef struct _APPLE_NVME_ADT_PMGR_SCAN {
+    APPLE_ADT_ARMIO_ROOT Root;
+    APPLE_NVME_ADT_PMGR_NODE Pmgr;
+    APPLE_NVME_ADT_PMGR_NODE PmgrChild;
+} APPLE_NVME_ADT_PMGR_SCAN;
+
+static int
+NvmeAdtPmgrScanCallback(
+    const char *const *Path,
+    const uint32_t *PathLen,
+    uint32_t Depth,
+    const char *PropName,
+    const uint8_t *PropVal,
+    uint32_t PropSize,
+    uint32_t PropRawSize,
+    void *UserCtx
+    )
+{
+    APPLE_NVME_ADT_PMGR_SCAN *scan = (APPLE_NVME_ADT_PMGR_SCAN *)UserCtx;
+    APPLE_NVME_ADT_PMGR_NODE *node = NULL;
+
+    UNREFERENCED_PARAMETER(PropRawSize);
+
+    if (Depth == 1u) {
+        (void)AppleAdtHandleArmIoRootProp(&scan->Root, Path, PathLen, Depth,
+                                          PropName, PropVal, PropSize);
+        return 1;
+    }
+    if (Depth == 2u && AppleAdtStrEq(Path[1], PathLen[1], "arm-io")) {
+        if (AppleAdtStrEq(Path[2], PathLen[2], "pmgr"))
+            node = &scan->Pmgr;
+        else if (AppleAdtStrEq(Path[2], PathLen[2], "pmgr-child"))
+            node = &scan->PmgrChild;
+    }
+    if (node == NULL)
+        return 1;
+
+    if (AppleAdtStrEq(PropName, 32u, "reg")) {
+        node->Reg = PropVal;
+        node->RegSize = PropSize;
+    } else if (AppleAdtStrEq(PropName, 32u, "devices")) {
+        node->Devices = PropVal;
+        node->DevicesSize = PropSize;
+    } else if (AppleAdtStrEq(PropName, 32u, "ps-regs")) {
+        node->PsRegs = PropVal;
+        node->PsRegsSize = PropSize;
+    } else if (AppleAdtStrEq(PropName, 32u, "ps-groups")) {
+        node->PsGroups = PropVal;
+        node->PsGroupsSize = PropSize;
+    }
+    return 1;
+}
+
+#if defined(_M_ARM64)
+static BOOLEAN
+TranslateArmIoRangeStrict(
+    _In_reads_(RangeCount) const APPLE_ADT_ARMIO_RANGE *Ranges,
+    _In_ uint32_t RangeCount,
+    _In_ uint64_t BusAddr,
+    _In_ uint64_t Size,
+    _Out_ uint64_t *OutPa
+    )
+{
+    if (OutPa != NULL)
+        *OutPa = 0u;
+    if (Ranges == NULL || RangeCount == 0u || Size == 0u || OutPa == NULL)
+        return FALSE;
+    if (BusAddr > UINT64_MAX - Size)
+        return FALSE;
+    for (uint32_t i = 0u; i < RangeCount; ++i) {
+        uint64_t b = Ranges[i].BusAddr;
+        uint64_t p = Ranges[i].ParentAddr;
+        uint64_t s = Ranges[i].Size;
+        if (s == 0u || BusAddr < b)
+            continue;
+        uint64_t off = BusAddr - b;
+        if (off > s || Size > s - off)
+            continue;
+        if (p > UINT64_MAX - off)
+            return FALSE;
+        uint64_t pa = p + off;
+        if (pa < UINT64_C(0x100000000) || pa > UINT64_MAX - Size)
+            return FALSE;
+        *OutPa = pa;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOLEAN
+TryResolveAdtPmgrNode(
+    _In_ const APPLE_ADT_ARMIO_ROOT *Root,
+    _In_ const APPLE_NVME_ADT_PMGR_NODE *Node,
+    _In_ ULONGLONG AscBase,
+    _In_ uint32_t ChipId,
+    _Out_ struct ntasi_ans_pmgr_soc_layout *OutLayout
+    )
+{
+    uint64_t regBases[APPLE_NVME_ADT_PMGR_MAX_REGS];
+    uint64_t regSizes[APPLE_NVME_ADT_PMGR_MAX_REGS];
+    uint32_t regCount;
+
+    if (Root == NULL || Node == NULL || OutLayout == NULL ||
+        Root->RangeCount == 0u)
+        return FALSE;
+    if (Node->Reg == NULL || Node->RegSize < 16u || (Node->RegSize % 16u) != 0u)
+        return FALSE;
+    if (Node->Devices == NULL || Node->DevicesSize < 48u ||
+        (Node->DevicesSize % 48u) != 0u)
+        return FALSE;
+    if ((Node->PsRegs == NULL && Node->PsRegsSize != 0u) ||
+        (Node->PsGroups == NULL && Node->PsGroupsSize != 0u) ||
+        (Node->PsRegsSize % 12u) != 0u || (Node->PsGroupsSize % 12u) != 0u)
+        return FALSE;
+
+    regCount = Node->RegSize / 16u;
+    if (regCount == 0u || regCount > APPLE_NVME_ADT_PMGR_MAX_REGS)
+        return FALSE;
+
+    for (uint32_t i = 0; i < regCount; ++i) {
+        uint64_t bus = AppleAdtRd64(Node->Reg + (size_t)i * 16u);
+        uint64_t sz = AppleAdtRd64(Node->Reg + (size_t)i * 16u + 8u);
+        uint64_t pa = 0u;
+        if (TranslateArmIoRangeStrict(Root->Ranges, Root->RangeCount, bus, sz,
+                                      &pa)) {
+            regBases[i] = pa;
+            regSizes[i] = sz;
+        } else {
+            regBases[i] = 0u;
+            regSizes[i] = 0u;
+        }
+    }
+
+    return ntasi_ans_pmgr_resolve_adt_layout(
+               AscBase, ChipId, Node->Devices, Node->DevicesSize,
+               regBases, regSizes, regCount, Node->PsRegs, Node->PsRegsSize,
+               Node->PsGroups, Node->PsGroupsSize, OutLayout) ? TRUE : FALSE;
+}
+#endif
+
+static BOOLEAN
+ResolveLiveAdtPmgrLayout(
+    _In_ ULONGLONG AscBase,
+    _Out_ struct ntasi_ans_pmgr_soc_layout *OutLayout
+    )
+{
+#if defined(_M_ARM64)
+    APPLE_ADT_WIN_MAP adt;
+    APPLE_NVME_ADT_PMGR_SCAN scan;
+    BOOLEAN ok = FALSE;
+
+    if (OutLayout == NULL)
+        return FALSE;
+    if (!AppleAdtWinMapLive(&adt))
+        return FALSE;
+
+    RtlZeroMemory(&scan, sizeof(scan));
+    if (AppleAdtWalkProps(adt.Bytes, adt.Size, NvmeAdtPmgrScanCallback, &scan)) {
+        ok = TryResolveAdtPmgrNode(&scan.Root, &scan.Pmgr, AscBase, adt.ChipId,
+                                   OutLayout);
+        if (!ok) {
+            ok = TryResolveAdtPmgrNode(&scan.Root, &scan.PmgrChild, AscBase,
+                                       adt.ChipId, OutLayout);
+        }
+    }
+
+    AppleAdtWinUnmap(&adt);
+    return ok;
+#else
+    UNREFERENCED_PARAMETER(AscBase);
+    UNREFERENCED_PARAMETER(OutLayout);
+    return FALSE;
+#endif
+}
+
 static uint32_t
 DetectLiveAdtChipId(void)
 {
 #if defined(_M_ARM64)
     return AppleAdtWinDetectChipId();
+#else
+    return 0u;
+#endif
+}
+
+static ULONG
+DetectLiveAdtBoardQuirks(void)
+{
+#if defined(_M_ARM64)
+    APPLE_ADT_WIN_MAP adt;
+    uint32_t boardId = 0u;
+    bool boardIdValid;
+    char targetType[32];
+    uint32_t quirks;
+
+    if (!AppleAdtWinMapLive(&adt))
+        return 0u;
+
+    boardIdValid =
+        AppleAdtDetectBoardId(adt.Bytes, adt.Size, &boardId) != 0;
+    targetType[0] = '\0';
+    (void)AppleAdtQueryTargetType(adt.Bytes, adt.Size, targetType,
+                                  (uint32_t)sizeof(targetType), 1u);
+    quirks = ntasi_ans_board_quirks(adt.ChipId, boardIdValid, boardId,
+                                    targetType);
+    AppleAdtWinUnmap(&adt);
+    return (ULONG)quirks;
 #else
     return 0u;
 #endif
@@ -2015,8 +2276,10 @@ AllocateRtkitShared(
         return -1;
     rounded = ((ULONGLONG)Size + NTASI_SART_PAGE_SIZE - 1u) &
               ~((ULONGLONG)NTASI_SART_PAGE_SIZE - 1u);
-    address = PoolAllocate(adapter, (SIZE_T)rounded, NTASI_SART_PAGE_SIZE,
-                           &physical);
+    /* Match Aura rtkit.c memalign(SZ_16K) unconditionally across M1-M6.
+     * The alignment padding stays outside the buffer's SART grant. See
+     * Glass #403. */
+    address = PoolAllocate(adapter, (SIZE_T)rounded, 0x4000u, &physical);
     if (address == NULL)
         return -1;
     status = ntasi_sart_runtime_add(&adapter->Sart, physical, rounded, NULL);
@@ -3407,6 +3670,8 @@ StartHardware(
     Adapter->RtkitBootMode = Adapter->AscWarmPath ?
         (ULONG)NTASI_RTKIT_BOOT_MODE_WAKE : (ULONG)NTASI_RTKIT_BOOT_MODE_COLD;
     Adapter->Rtkit.boot_mode = Adapter->RtkitBootMode;
+    if ((Adapter->BoardQuirks & NTASI_ANS_BOARD_QUIRK_RTKIT_COLD_INIT) != 0u)
+        Adapter->Rtkit.compat_flags |= NTASI_RTKIT_COMPAT_COLD_INIT;
     /*
      * The ps_ans2 sample that used to live here has moved INTO the release
      * itself (AnsReadyToRelease): a reading taken before the log line below
@@ -3508,6 +3773,8 @@ StartHardware(
         Adapter->Rtkit.cpu_start_exclusive = true;
         Adapter->RtkitBootMode = (ULONG)NTASI_RTKIT_BOOT_MODE_COLD;
         Adapter->Rtkit.boot_mode = Adapter->RtkitBootMode;
+        if ((Adapter->BoardQuirks & NTASI_ANS_BOARD_QUIRK_RTKIT_COLD_INIT) != 0u)
+            Adapter->Rtkit.compat_flags |= NTASI_RTKIT_COMPAT_COLD_INIT;
         status = ntasi_rtkit_runtime_boot(&Adapter->Rtkit);
     }
     if (status != NTASI_RTKIT_RUNTIME_OK)
@@ -3752,8 +4019,12 @@ StopHardware(
     int status;
 
     if (Adapter->Stopping)
-        return TRUE;
+        return ntasi_apple_nvme_stop_already_clean(
+                   Adapter->StopFailed != FALSE,
+                   (int32_t)InterlockedCompareExchange(
+                       &Adapter->AsyncInFlightCount, 0, 0)) ? TRUE : FALSE;
     Adapter->Stopping = TRUE;
+    Adapter->StopFailed = FALSE;
     Adapter->HardwareReady = FALSE;
     drained = DrainAsyncIo(Adapter, TRUE);
     if (Adapter->Controller.enabled) {
@@ -3846,6 +4117,11 @@ StopHardware(
             success = FALSE;
         }
     }
+    if (!success ||
+        InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0) > 0) {
+        Adapter->StopFailed = TRUE;
+        success = FALSE;
+    }
     KeMemoryBarrier();
     return success;
 }
@@ -3858,7 +4134,8 @@ StopHardware(
  * left running, SART left open. Then the ANS role votes; Aura checks the controller, idles the
  * firmware and sleeps the SoC. D0 comes back on the path the run bit names (R2/R3). Every other
  * stop (shutdown, hibernation, adapter stop) keeps the full StopHardware, and drops a park first
- * (R8). Off unless Parameters\SocSleep = 1 and the PEP's gate is bound.
+ * (R8). Off where Aura does not sleep the SoC (gate failure mode 30; Parameters\SocSleep decides
+ * when it is there) and until the PEP's gate is bound.
  */
 static bool
 SleepCpuRunning(void *Opaque)
@@ -3989,7 +4266,15 @@ RestartControllerInPlace(
     BOOLEAN started;
 
     if (StartControllerInPlace(Adapter) != NTASI_ANS_CONTROLLER_OK) {
-        (void)StopHardware(Adapter);
+        BOOLEAN stopOk = StopHardware(Adapter);
+        LONG inFlight = InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0);
+        if (!ntasi_apple_nvme_may_start_after_stop(stopOk != FALSE, (int32_t)inFlight)) {
+            ANS_LOG("SoC sleep: StopHardware failed (%u) or %ld async I/O(s) in flight; "
+                    "refusing StartHardware\n",
+                    (unsigned)stopOk, inFlight);
+            Adapter->HardwareReady = FALSE;
+            return FALSE;
+        }
         Adapter->SleepForbidReset = TRUE;
         started = StartHardware(Adapter);
         Adapter->SleepForbidReset = FALSE;
@@ -4248,7 +4533,17 @@ ReturnFromSocSleep(
 #endif
         ANS_LOG("SoC sleep: return refused %d; full stop and restart\n", status);
         DropSocSleepPark(Adapter);
-        (void)StopHardware(Adapter);
+        {
+            BOOLEAN stopOk = StopHardware(Adapter);
+            LONG inFlight = InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0);
+            if (!ntasi_apple_nvme_may_start_after_stop(stopOk != FALSE, (int32_t)inFlight)) {
+                ANS_LOG("SoC sleep: return StopHardware failed (%u) or %ld async I/O(s) "
+                        "in flight; refusing StartHardware\n",
+                        (unsigned)stopOk, inFlight);
+                Adapter->HardwareReady = FALSE;
+                return FALSE;
+            }
+        }
         Adapter->SleepForbidReset = TRUE;
         started = StartHardware(Adapter);
         Adapter->SleepForbidReset = FALSE;
@@ -4343,6 +4638,18 @@ RestartAfterPowerDown(
     BOOLEAN ownGrantArmed = FALSE;
     enum ntasi_apple_nvme_power_up_action action;
 
+    {
+        LONG inFlight = InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0);
+        if (!ntasi_apple_nvme_may_restart_after_power_down(
+                Adapter->StopFailed != FALSE, (int32_t)inFlight)) {
+            ANS_LOG("D0 resume: prior StopHardware failed (%u) or %ld async I/O(s) "
+                    "still in flight; refusing StartHardware\n",
+                    (unsigned)Adapter->StopFailed, inFlight);
+            Adapter->HardwareReady = FALSE;
+            return FALSE;
+        }
+    }
+
     if (Adapter->Sart.ops.read32 != NULL) {
         ownGrantArmed = OwnedSartGrantsArmed(Adapter);
     }
@@ -4353,6 +4660,7 @@ RestartAfterPowerDown(
 
     Adapter->HibernateQuiesced = FALSE;
     Adapter->Stopping = FALSE;
+    Adapter->StopFailed = FALSE;
     Adapter->Fatal = FALSE;
 
     if (action == NTASI_APPLE_NVME_POWER_UP_RESTART_IN_PLACE &&
@@ -4376,10 +4684,27 @@ RestartAfterPowerDown(
     }
 
     if (wasQuiesced && ownGrantArmed) {
-        /* Same-boot aborted hibernate fallback: release our old RTKit SART grants before
-         * StartHardware() rescans and would mark them protected. (Cold S4 resume has
-         * ownGrantArmed == FALSE so new-boot firmware grants are untouched.) */
-        ntasi_rtkit_runtime_release_buffers(&Adapter->Rtkit);
+        /* Same-boot aborted hibernate fallback: cleanly stop the live
+         * coprocessor and release our old RTKit SART grants before
+         * StartHardware() rescans and would mark them protected. (Cold S4
+         * resume has ownGrantArmed == FALSE so new-boot firmware grants are
+         * untouched.) */
+        BOOLEAN stopOk = StopHardware(Adapter);
+        LONG inFlight = InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0);
+        if (!ntasi_apple_nvme_may_start_after_stop(stopOk != FALSE, (int32_t)inFlight)) {
+            ANS_LOG("D0 resume: aborted-hibernate StopHardware failed (%u) or %ld "
+                    "async I/O(s) in flight; refusing StartHardware\n",
+                    (unsigned)stopOk, inFlight);
+            Adapter->HardwareReady = FALSE;
+            return FALSE;
+        }
+        Adapter->Stopping = FALSE;
+    }
+    if (InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0) > 0) {
+        ANS_LOG("D0 resume: %ld async I/O(s) still in flight; refusing StartHardware\n",
+                InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0));
+        Adapter->HardwareReady = FALSE;
+        return FALSE;
     }
     Adapter->HibernateFullStartCount++;
     return StartHardware(Adapter);
@@ -4645,8 +4970,23 @@ MapResources(
             ANS_LOG("_CRS: T8103/T8122/T6030/T6031/T6034 ANS base detected; selected "
                     "no-+0x24008 UNKNOWN_CTRL register contract\n");
         }
+        if (Adapter->CrashDumpMode &&
+            Adapter->DumpHwLayoutId != NTASI_APPLE_NVME_DUMP_HW_DEFAULT) {
+            const struct ntasi_ans_hw *persistedHw =
+                DecodeNvmeHwLayoutId(Adapter->DumpHwLayoutId);
+
+            if (persistedHw != NULL &&
+                (persistedHw != &ntasi_ans_hw_secure_bar ||
+                 Adapter->NvmeCtrlBase != NULL)) {
+                Adapter->NvmeHw = persistedHw;
+            }
+        }
     }
     if (!Adapter->CrashDumpMode) {
+        Adapter->BoardQuirks = DetectLiveAdtBoardQuirks();
+        if (Adapter->BoardQuirks != 0u) {
+            ANS_LOG("live-ADT board quirks=0x%lx\n", Adapter->BoardQuirks);
+        }
         if (Adapter->PmgrResourcesPresent) {
             for (ULONG index = 0; index < APPLE_NVME_PMGR_DOMAIN_COUNT;
                  ++index) {
@@ -4677,14 +5017,40 @@ MapResources(
             /* Multiple SoC families share an ASC base (T8103/T8112 at
              * 0x277400000 and T8132/T8142 at 0x481600000) with distinct PMGR
              * domain offsets. Disambiguate via live ADT chip ID at
-             * PASSIVE_LEVEL before deriving ps_ans. */
+             * PASSIVE_LEVEL before deriving ps_ans. If live ADT reports an
+             * unrecognized chip ID on a shared ASC base, clear PmgrSoc so
+             * live-ADT PMGR derivation runs instead of guessing a static SoC. */
             uint32_t chipId = DetectLiveAdtChipId();
+            const struct ntasi_ans_pmgr_soc_layout *matched =
+                ntasi_ans_pmgr_soc_for_asc_and_chip(
+                    Adapter->AscAperturePhysical, chipId);
 
-            Adapter->PmgrSoc = ntasi_ans_pmgr_soc_for_asc_and_chip(
-                Adapter->AscAperturePhysical, chipId);
-            ANS_LOG("shared ASC base 0x%llx: ADT chip=0x%x -> PMGR layout %s\n",
-                    (unsigned long long)Adapter->AscAperturePhysical, chipId,
-                    Adapter->PmgrSoc != NULL ? Adapter->PmgrSoc->name : "none");
+            if (chipId != 0u && matched != NULL &&
+                matched->chip_id != chipId && matched->chip_id_alt != chipId) {
+                Adapter->PmgrSoc = NULL;
+                ANS_LOG("shared ASC base 0x%llx: unrecognized ADT chip=0x%x "
+                        "(static fallback=%s); deferring to live-ADT PMGR\n",
+                        (unsigned long long)Adapter->AscAperturePhysical,
+                        chipId, matched->name);
+            } else {
+                Adapter->PmgrSoc = matched;
+                ANS_LOG("shared ASC base 0x%llx: ADT chip=0x%x -> PMGR layout %s\n",
+                        (unsigned long long)Adapter->AscAperturePhysical, chipId,
+                        Adapter->PmgrSoc != NULL ? Adapter->PmgrSoc->name : "none");
+            }
+        }
+        if (Adapter->PmgrSoc == NULL &&
+            ResolveLiveAdtPmgrLayout(Adapter->AscAperturePhysical,
+                                     &Adapter->DynamicPmgrSoc)) {
+            Adapter->PmgrSoc = &Adapter->DynamicPmgrSoc;
+            ANS_LOG("live-ADT PMGR derived for ASC 0x%llx (chip=0x%x): "
+                    "ANS=0x%llx APCIE_ST=0x%llx\n",
+                    (unsigned long long)Adapter->AscAperturePhysical,
+                    Adapter->DynamicPmgrSoc.chip_id,
+                    (unsigned long long)ntasi_ans_pmgr_domain_address(
+                        Adapter->PmgrSoc, NTASI_ANS_PMGR_DOMAIN_ANS2),
+                    (unsigned long long)ntasi_ans_pmgr_domain_address(
+                        Adapter->PmgrSoc, NTASI_ANS_PMGR_DOMAIN_APCIE_ST));
         }
     }
     if (Adapter->CrashDumpMode) {
@@ -4829,8 +5195,8 @@ MapResources(
 
             fallbackPhysical.QuadPart = (LONGLONG)Adapter->PmgrPagePhysical;
             Adapter->PmgrPageBase =
-                MmMapIoSpace(fallbackPhysical, APPLE_NVME_PMGR_PAGE_SIZE,
-                             MmNonCached);
+                MmMapIoSpaceEx(fallbackPhysical, APPLE_NVME_PMGR_PAGE_SIZE,
+                               PAGE_READWRITE | PAGE_NOCACHE);
             Adapter->Ans2MapFallbackNull =
                 (BOOLEAN)(Adapter->PmgrPageBase == NULL);
             Adapter->PmgrAns2MappedByMm =
@@ -4862,8 +5228,8 @@ MapResources(
 
                     auxFallback.QuadPart = (LONGLONG)block;
                     Adapter->PmgrAuxPageBase =
-                        MmMapIoSpace(auxFallback, APPLE_NVME_PMGR_PAGE_SIZE,
-                                     MmNonCached);
+                        MmMapIoSpaceEx(auxFallback, APPLE_NVME_PMGR_PAGE_SIZE,
+                                       PAGE_READWRITE | PAGE_NOCACHE);
                     Adapter->PmgrAuxMappedByMm =
                         (BOOLEAN)(Adapter->PmgrAuxPageBase != NULL);
                 }
@@ -5272,51 +5638,73 @@ AppleNvmeHwFindAdapter(
                 policyStatus);
         return RecordFindAdapterResult(adapter, SP_RETURN_BAD_CONFIG);
     }
-    if (crashDumpMode) {
-        const struct ntasi_apple_nvme_dump_context *context =
-            (const struct ntasi_apple_nvme_dump_context *)
-                ConfigInfo->MiniportDumpData;
-        struct ntasi_apple_nvme_scsi_policy argumentPolicy = adapter->ScsiPolicy;
-        enum ntasi_apple_nvme_dump_fence_source fenceSource;
-        bool hiberOptIn = false;
+    {
+        const struct ntasi_apple_nvme_dump_context *validDumpContext = NULL;
 
-        if (context != NULL && !ntasi_apple_nvme_dump_context_valid(context)) {
-            ANS_LOG("dump data at %p is not an AppleNvme dump context; "
-                    "ignored\n", (PVOID)context);
-            context = NULL;
-        }
-        policyStatus = ntasi_apple_nvme_dump_policy_select(
-            adapter->DumpMode, &argumentPolicy, argumentHiberOptIn != FALSE,
-            context, &adapter->ScsiPolicy, &fenceSource, &hiberOptIn);
-        adapter->HiberOptIn = hiberOptIn ? TRUE : FALSE;
-        adapter->DumpFenceSource = (UCHAR)fenceSource;
-        ANS_LOG("dump %s: fence-source=%s write-ranges=%lu read-ranges=%lu "
-                "readonly=%u hiber-opt-in=%u status=%d\n",
-                ntasi_apple_nvme_dump_mode_name(adapter->DumpMode),
-                fenceSource == NTASI_APPLE_NVME_DUMP_FENCE_ARGUMENTS ?
-                    "arguments" :
-                    (fenceSource == NTASI_APPLE_NVME_DUMP_FENCE_CONTEXT ?
-                         "live-context" : "none"),
-                (ULONG)adapter->ScsiPolicy.write_range_count,
-                (ULONG)adapter->ScsiPolicy.read_range_count,
-                adapter->ScsiPolicy.read_only ? 1u : 0u,
-                adapter->HiberOptIn ? 1u : 0u, policyStatus);
-        if (policyStatus != NTASI_APPLE_NVME_DUMP_POLICY_OK) {
-            ANS_LOG("FATAL %s dump copy refused: %s\n",
+        if (crashDumpMode) {
+            const struct ntasi_apple_nvme_dump_context *context =
+                (const struct ntasi_apple_nvme_dump_context *)
+                    ConfigInfo->MiniportDumpData;
+            struct ntasi_apple_nvme_scsi_policy argumentPolicy = adapter->ScsiPolicy;
+            enum ntasi_apple_nvme_dump_fence_source fenceSource;
+            bool hiberOptIn = false;
+
+            if (context != NULL && !ntasi_apple_nvme_dump_context_valid(context)) {
+                ANS_LOG("dump data at %p is not an AppleNvme dump context; "
+                        "ignored\n", (PVOID)context);
+                context = NULL;
+            }
+            validDumpContext = context;
+            if (ntasi_apple_nvme_dump_mode_is_hibernate(adapter->DumpMode) &&
+                !ntasi_apple_nvme_scsi_policy_hiber_ranges(&argumentPolicy, ArgumentString)) {
+                ANS_LOG("FATAL invalid or conflicting hibernation bounds\n");
+                return RecordFindAdapterResult(adapter, SP_RETURN_BAD_CONFIG);
+            }
+            policyStatus = ntasi_apple_nvme_dump_policy_select(
+                adapter->DumpMode, &argumentPolicy, argumentHiberOptIn != FALSE,
+                context, &adapter->ScsiPolicy, &fenceSource, &hiberOptIn);
+            adapter->HiberOptIn = hiberOptIn ? TRUE : FALSE;
+            adapter->DumpFenceSource = (UCHAR)fenceSource;
+            ANS_LOG("dump %s: fence-source=%s write-ranges=%lu read-ranges=%lu "
+                    "readonly=%u hiber-opt-in=%u status=%d\n",
                     ntasi_apple_nvme_dump_mode_name(adapter->DumpMode),
-                    policyStatus == NTASI_APPLE_NVME_DUMP_POLICY_ERR_NOT_OPTED_IN ?
-                        "hibernation is not opted in (DriverParameter hiber=1)" :
-                        (policyStatus == NTASI_APPLE_NVME_DUMP_POLICY_ERR_NO_FENCE ?
-                             "no write_ranges fence reached the dump copy" :
-                             "bad arguments"));
-            return RecordFindAdapterResult(adapter, SP_RETURN_BAD_CONFIG);
+                    fenceSource == NTASI_APPLE_NVME_DUMP_FENCE_ARGUMENTS ?
+                        "arguments" :
+                        (fenceSource == NTASI_APPLE_NVME_DUMP_FENCE_CONTEXT ?
+                             "live-context" : "none"),
+                    (ULONG)adapter->ScsiPolicy.write_range_count,
+                    (ULONG)adapter->ScsiPolicy.read_range_count,
+                    adapter->ScsiPolicy.read_only ? 1u : 0u,
+                    adapter->HiberOptIn ? 1u : 0u, policyStatus);
+            if (policyStatus != NTASI_APPLE_NVME_DUMP_POLICY_OK) {
+                ANS_LOG("FATAL %s dump copy refused: %s\n",
+                        ntasi_apple_nvme_dump_mode_name(adapter->DumpMode),
+                        policyStatus == NTASI_APPLE_NVME_DUMP_POLICY_ERR_NOT_OPTED_IN ?
+                            "hibernation is not opted in (DriverParameter hiber=1)" :
+                            (policyStatus == NTASI_APPLE_NVME_DUMP_POLICY_ERR_NO_FENCE ?
+                                 "no write fence reached the dump copy" :
+                                 "bad arguments"));
+                return RecordFindAdapterResult(adapter, SP_RETURN_BAD_CONFIG);
+            }
+        } else {
+            adapter->HiberOptIn = argumentHiberOptIn;
         }
-    } else {
-        adapter->HiberOptIn = argumentHiberOptIn;
+        adapter->Profile = ParseProfile(ArgumentString);
+        if (crashDumpMode && validDumpContext != NULL) {
+            adapter->DumpHwLayoutId = validDumpContext->hw_layout_id;
+            if (adapter->Profile == AppleNvmeProfileInvalid &&
+                validDumpContext->profile != 0u) {
+                adapter->Profile = (enum apple_nvme_profile)validDumpContext->profile;
+                ANS_LOG("dump %s: recovered live profile=%d hw-layout=%lu chip=0x%x "
+                        "from MiniportDumpData\n",
+                        ntasi_apple_nvme_dump_mode_name(adapter->DumpMode),
+                        (int)adapter->Profile, adapter->DumpHwLayoutId,
+                        validDumpContext->chip_id);
+            }
+        }
+        if (adapter->Profile == AppleNvmeProfileInvalid && crashDumpMode)
+            adapter->Profile = InferCrashDumpProfile(ConfigInfo);
     }
-    adapter->Profile = ParseProfile(ArgumentString);
-    if (adapter->Profile == AppleNvmeProfileInvalid && crashDumpMode)
-        adapter->Profile = InferCrashDumpProfile(ConfigInfo);
     if (!SelectProfile(adapter, adapter->Profile)) {
         ANS_LOG("FATAL missing/invalid hardware profile: \"%s\"\n",
                 ArgumentString != NULL ? ArgumentString : "(null)");
@@ -5417,22 +5805,44 @@ AppleNvmeHwFindAdapter(
          * StorPort allows it; dump init still succeeds with APPLE_NVME_DUMP_POOL_SIZE (128 KiB). */
         ConfigInfo->RequestedDumpBufferSize = APPLE_NVME_DUMP_POOL_REQUEST;
         /*
-         * Hand the LBA fence and the opt-in to the hiber/resume copies.  They
-         * run above PASSIVE_LEVEL and cannot read the registry, and nothing
-         * guarantees StorPort gives them this DriverParameter.  The context
-         * lives in the device extension, which outlives every dump copy.
-         * Without the opt-in nothing is published and crash dumps stay
-         * exactly as before.
+         * Always publish the live Profile and hardware layout ID in
+         * MiniportDumpData so crash/hiber/resume copies (running above
+         * PASSIVE_LEVEL without DriverParameter or live ADT) never mis-infer
+         * SARTv2 (T8103) vs SARTv3 (T8112) on shared ASC bases.  When
+         * HiberOptIn is FALSE, NTASI_APPLE_NVME_DUMP_CONTEXT_FLAG_HIBER stays
+         * clear so HIBER/RESUME opt-in gating and crash-dump policy semantics
+         * remain unchanged.
          */
-        if (adapter->HiberOptIn) {
-            ntasi_apple_nvme_dump_context_seal(&adapter->DumpContext,
-                                               &adapter->ScsiPolicy, true);
+        {
+            uint32_t dumpHwLayoutId = EncodeNvmeHwLayoutId(adapter->NvmeHw);
+            uint32_t dumpChipId =
+                adapter->PmgrSoc != NULL ? adapter->PmgrSoc->chip_id : 0u;
+
+            if (adapter->HiberOptIn &&
+                !ntasi_apple_nvme_dump_context_seal_ex(
+                    &adapter->DumpContext, &adapter->ScsiPolicy, true,
+                    (uint32_t)adapter->Profile, dumpHwLayoutId, dumpChipId,
+                    ArgumentString)) {
+                /* A malformed optional S4 setting must not strand a boot disk
+                 * or suppress publishing hardware layout metadata for crash dumps. */
+                adapter->HiberOptIn = FALSE;
+                ANS_LOG("hibernate disabled: invalid or conflicting bounds\n");
+            }
+            if (!adapter->HiberOptIn) {
+                (void)ntasi_apple_nvme_dump_context_seal_ex(
+                    &adapter->DumpContext, &adapter->ScsiPolicy, false,
+                    (uint32_t)adapter->Profile, dumpHwLayoutId, dumpChipId,
+                    NULL);
+            }
             ConfigInfo->MiniportDumpData = &adapter->DumpContext;
-            ANS_LOG("hibernate opt-in: dump context published at %p "
-                    "(write-ranges=%lu read-ranges=%lu)\n",
-                    (PVOID)&adapter->DumpContext,
-                    (ULONG)adapter->ScsiPolicy.write_range_count,
-                    (ULONG)adapter->ScsiPolicy.read_range_count);
+            ANS_LOG("dump context published at %p (profile=%d hw-layout=%lu "
+                    "chip=0x%x hiber=%u write-ranges=%lu read-ranges=%lu)\n",
+                    (PVOID)&adapter->DumpContext, (int)adapter->Profile,
+                    (ULONG)adapter->DumpContext.hw_layout_id,
+                    adapter->DumpContext.chip_id,
+                    adapter->HiberOptIn ? 1u : 0u,
+                    (ULONG)adapter->DumpContext.policy.write_range_count,
+                    (ULONG)adapter->DumpContext.policy.read_range_count);
         }
         adapter->Pool.Base = StorPortGetUncachedExtension(
             adapter, ConfigInfo, APPLE_NVME_DMA_POOL_SIZE);
@@ -5925,16 +6335,15 @@ DrainCompRing(
             tag = comp.tag;
             if (tag >= Adapter->AsyncSlotCount)
                 continue;
-            srb = Adapter->AsyncSlotSrb[tag];
+            srb = (PSCSI_REQUEST_BLOCK)InterlockedExchangePointer(
+                (PVOID volatile *)&Adapter->AsyncSlotSrb[tag], NULL);
+            if (srb == NULL)
+                continue;
             isFlush = Adapter->AsyncSlotIsFlush[tag];
-            Adapter->AsyncSlotSrb[tag] = NULL;
             Adapter->AsyncSlotIsFlush[tag] = FALSE;
             KeMemoryBarrier();
             ReleaseAsyncTag(Adapter, tag);
             InterlockedDecrement(&Adapter->AsyncInFlightCount);
-
-            if (srb == NULL)
-                continue;
             if (comp.tcb_status == 0 && ntasi_ans_cqe_code(comp.status) == 0) {
                 if (isFlush)
                     srb->DataTransferLength = 0;
@@ -6059,12 +6468,13 @@ AbortAsyncIoAfterStop(
     (void)StorPortSynchronizeAccess(Adapter, DisableAsyncIoSynchronized, NULL);
     DrainCompRing(Adapter);
     for (ULONG tag = 0; tag < Adapter->AsyncSlotCount; ++tag) {
-        PSCSI_REQUEST_BLOCK srb = Adapter->AsyncSlotSrb[tag];
+        PSCSI_REQUEST_BLOCK srb = (PSCSI_REQUEST_BLOCK)InterlockedExchangePointer(
+            (PVOID volatile *)&Adapter->AsyncSlotSrb[tag], NULL);
 
         if (srb == NULL)
             continue;
-        Adapter->AsyncSlotSrb[tag] = NULL;
         Adapter->AsyncSlotIsFlush[tag] = FALSE;
+        KeMemoryBarrier();
         ReleaseAsyncTag(Adapter, tag);
         InterlockedDecrement(&Adapter->AsyncInFlightCount);
         srb->SrbStatus = SRB_STATUS_BUS_RESET;
@@ -6087,20 +6497,24 @@ SubmitAsyncFlush(
         return TRUE; /* complete synchronously as BUSY for StorPort retry */
     }
     ntasi_ans_cmd_flush(&command, Adapter->BlockDevice.media.nsid);
-    Adapter->AsyncSlotSrb[tag] = Srb;
     Adapter->AsyncSlotIsFlush[tag] = TRUE;
+    Adapter->AsyncSlotSrb[tag] = Srb;
     InterlockedIncrement(&Adapter->AsyncInFlightCount);
     KeMemoryBarrier();
     status = ntasi_ans_controller_submit_io_async(
         &Adapter->Controller, (uint8_t)tag, &command,
         NTASI_ANS_DMA_FROM_DEVICE);
     if (status != NTASI_ANS_CONTROLLER_OK) {
-        Adapter->AsyncSlotSrb[tag] = NULL;
-        Adapter->AsyncSlotIsFlush[tag] = FALSE;
-        InterlockedDecrement(&Adapter->AsyncInFlightCount);
-        ReleaseAsyncTag(Adapter, tag);
-        SetSense(Srb, SCSI_SENSE_HARDWARE_ERROR, 0x44);
-        return TRUE;
+        if (InterlockedExchangePointer(
+                (PVOID volatile *)&Adapter->AsyncSlotSrb[tag], NULL) != NULL) {
+            Adapter->AsyncSlotIsFlush[tag] = FALSE;
+            KeMemoryBarrier();
+            ReleaseAsyncTag(Adapter, tag);
+            InterlockedDecrement(&Adapter->AsyncInFlightCount);
+            SetSense(Srb, SCSI_SENSE_HARDWARE_ERROR, 0x44);
+            return TRUE;
+        }
+        return FALSE;
     }
     return FALSE; /* submitted async */
 }
@@ -6265,19 +6679,24 @@ ExecuteOrSubmitIo(
                          Adapter->BlockDevice.media.nsid, Lba,
                          (Blocks - 1u) | (Fua ? NVME_CDW12_FUA : 0u),
                          mapping.prp1, mapping.prp2);
-        Adapter->AsyncSlotSrb[tag] = Srb;
         Adapter->AsyncSlotIsFlush[tag] = FALSE;
+        Adapter->AsyncSlotSrb[tag] = Srb;
         InterlockedIncrement(&Adapter->AsyncInFlightCount);
         KeMemoryBarrier();
         status = ntasi_ans_controller_submit_io_async(
             &Adapter->Controller, (uint8_t)tag, &command,
             Write ? NTASI_ANS_DMA_TO_DEVICE : NTASI_ANS_DMA_FROM_DEVICE);
         if (status != NTASI_ANS_CONTROLLER_OK) {
-            Adapter->AsyncSlotSrb[tag] = NULL;
-            InterlockedDecrement(&Adapter->AsyncInFlightCount);
-            ReleaseAsyncTag(Adapter, tag);
-            SetSense(Srb, SCSI_SENSE_HARDWARE_ERROR, 0x44);
-            return TRUE;
+            if (InterlockedExchangePointer(
+                    (PVOID volatile *)&Adapter->AsyncSlotSrb[tag], NULL) != NULL) {
+                Adapter->AsyncSlotIsFlush[tag] = FALSE;
+                KeMemoryBarrier();
+                ReleaseAsyncTag(Adapter, tag);
+                InterlockedDecrement(&Adapter->AsyncInFlightCount);
+                SetSense(Srb, SCSI_SENSE_HARDWARE_ERROR, 0x44);
+                return TRUE;
+            }
+            return FALSE;
         }
         if ((++Adapter->AsyncSubmitCount & 0xffu) == 0u) {
             int rtStatus = ntasi_rtkit_runtime_service(&Adapter->Rtkit, NULL);
@@ -7013,7 +7432,17 @@ AppleNvmeHwResetBus(PVOID DeviceExtension, ULONG PathId)
         }
         return FALSE;
     }
-    (void)StopHardware(adapter);
+    {
+        BOOLEAN stopOk = StopHardware(adapter);
+        LONG inFlight = InterlockedCompareExchange(&adapter->AsyncInFlightCount, 0, 0);
+        if (!ntasi_apple_nvme_may_start_after_stop(stopOk != FALSE, (int32_t)inFlight)) {
+            ANS_LOG("bus reset: StopHardware failed (%u) or %ld async I/O(s) remain "
+                    "in flight; refusing StartHardware\n",
+                    (unsigned)stopOk, inFlight);
+            adapter->HardwareReady = FALSE;
+            return FALSE;
+        }
+    }
     adapter->HardwareReady = StartHardware(adapter);
     return adapter->HardwareReady;
 }
@@ -7096,8 +7525,9 @@ AppleNvmeHwAdapterControl(
             return adapter->HardwareReady ? ScsiAdapterControlSuccess :
                                             ScsiAdapterControlUnsuccessful;
         }
-        return RestartAfterPowerDown(adapter) ? ScsiAdapterControlSuccess :
-                                                ScsiAdapterControlUnsuccessful;
+        adapter->HardwareReady = RestartAfterPowerDown(adapter);
+        return adapter->HardwareReady ? ScsiAdapterControlSuccess :
+                                        ScsiAdapterControlUnsuccessful;
     case ScsiAdapterPoFxPowerRequired:
     case ScsiAdapterPoFxPowerActive:
         return ScsiAdapterControlSuccess;
@@ -7106,16 +7536,22 @@ AppleNvmeHwAdapterControl(
     }
 }
 
-/* Parameters\SocSleep under the service key; 0 when absent or unreadable. PASSIVE_LEVEL. */
+/* What ReadSocSleep() starts from: no such value was read. A value of this counts as none. */
+#define APPLE_NVME_SOC_SLEEP_ABSENT 0xffffffffu
+
+/*
+ * Parameters\SocSleep under the service key: 0 is off, anything else on; absent or unreadable, as
+ * Aura says (gate failure mode 30). PASSIVE_LEVEL.
+ */
 static ULONG
 ReadSocSleep(VOID)
 {
     RTL_QUERY_REGISTRY_TABLE table[3];
-    ULONG value = 0;
-    ULONG fallback = 0;
+    ULONG value = APPLE_NVME_SOC_SLEEP_ABSENT;
+    ULONG fallback = APPLE_NVME_SOC_SLEEP_ABSENT;
 
     if (AppleNvmeServiceKeyLength == 0)
-        return 0;
+        return (ULONG)AppleSocSleepShouldEnable(FALSE, 0u, AppleSocSleepQueryAuraCaps());
     RtlZeroMemory(table, sizeof(table));
     table[0].Flags = RTL_QUERY_REGISTRY_SUBKEY;
     table[0].Name = L"Parameters";
@@ -7129,8 +7565,9 @@ ReadSocSleep(VOID)
     if (!NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE,
                                            AppleNvmeServiceKeyPath, table,
                                            NULL, NULL)))
-        return 0;
-    return value;
+        value = APPLE_NVME_SOC_SLEEP_ABSENT;
+    return (ULONG)AppleSocSleepShouldEnable(value != APPLE_NVME_SOC_SLEEP_ABSENT, value,
+                                            AppleSocSleepQueryAuraCaps());
 }
 
 _Use_decl_annotations_
@@ -7146,7 +7583,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      * image (service/registry/signature problem), which is a completely
      * different investigation from the driver failing to bind.
      */
-    ANS_LOG("DriverEntry: build-policy=%s DriverVer=0.27.12.5\n",
+    ANS_LOG("DriverEntry: build-policy=%s DriverVer=0.27.14.2\n",
             APPLE_NVME_BUILD_POLICY);
     /*
      * Keep the service key path for the telemetry publisher's fallback. One
@@ -7168,7 +7605,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     AppleNvmeSocSleep = (DriverObject != NULL && KeGetCurrentIrql() == PASSIVE_LEVEL) ?
                         ReadSocSleep() : 0;
     if (AppleNvmeSocSleep != 0)
-        ANS_LOG("DriverEntry: Parameters\\SocSleep=%lu\n", AppleNvmeSocSleep);
+        ANS_LOG("DriverEntry: SoC sleep on\n");
     RtlZeroMemory(&initialization, sizeof(initialization));
     initialization.HwInitializationDataSize = sizeof(initialization);
     initialization.AdapterInterfaceType = InterfaceTypeUndefined;

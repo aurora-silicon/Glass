@@ -186,12 +186,12 @@ must_match(
 )
 must_match(
     sdhost_c,
-    r"static VOID AppleSdHostEnableDartBypass.*Slot->DartProbeStatus != NTASI_SD_DART_OK.*return;.*PARAMS4_FULL_BYPASS.*return;.*AppleSdHostSetBusMaster\(Miniport, FALSE.*ntasi_sd_dart_enable_bypass",
+    r"static VOID AppleSdHostEnableDartBypass.*Slot->DartProbeStatus != NTASI_SD_DART_OK.*return;.*PARAMS4_FULL_BYPASS.*return;.*AppleSdHostSetBusMaster\(Slot, Miniport, FALSE.*ntasi_sd_dart_enable_bypass",
     "AppleSdHost DART bypass is not fail-closed behind probe and bus master",
 )
 must_match(
     sdhost_c,
-    r"ntasi_sd_dart_enable_bypass.*AppleSdHostSetBusMaster\(Miniport, TRUE",
+    r"ntasi_sd_dart_enable_bypass.*AppleSdHostSetBusMaster\(Slot, Miniport, TRUE",
     "AppleSdHost leaves PCI bus mastering disabled after the DART transition",
 )
 must_match(
@@ -287,9 +287,34 @@ must_match(
 )
 print("AppleSdHost: DART address resolves via live ADT and fails closed (Glass#272)")
 
-# Glass#273 + #189: DisableRuntimePower must be 0 (not 1, which crashes sdport.sys
-# with 0xD1 when a card is inserted), and AppleSdHostFilter must reject
-# GUID_D3COLD_SUPPORT_INTERFACE to keep sdport out of runtime D3 on S4->S0.
+# P1-3: S4 resume must recompute DmaEnabled from DartBypassEnabled before
+# configuring ADMA2, and AppleSdHostIssueRequest must reject requests while
+# slot->Suspended is TRUE or an S4 restore is in progress.
+must_match(
+    sdhost_c,
+    r"AppleSdHostRunS4Restore.*AppleSdHostEnableDartBypass\(Slot, Slot->Miniport\);.*Slot->DmaEnabled = \(Slot->DartBypassEnabled &&.*ntasi_sdhost_set_adma2_select\(&Slot->Bus, Slot->DmaEnabled",
+    "AppleSdHostRunS4Restore does not gate ADMA2 on post-S4 DartBypassEnabled (P1-3)",
+)
+must_match(
+    sdhost_c,
+    r"AppleSdHostIssueRequest.*slot->Suspended.*ntasi_sdhost_s4_restore_is_in_progress",
+    "AppleSdHostIssueRequest does not check slot->Suspended and S4 restore state (P1-3)",
+)
+print("AppleSdHost: S4 resume ADMA2 gate + Suspended check verified (P1-3)")
+
+# Glass#273 + #189 + S4 PoFx completion barrier:
+# - DisableRuntimePower must be 0 so SdPortRegisterPoFx initializes
+#   PendingRequestsList and ComponentActive=1 (fixing sdport+0x3570 0xD1, Glass#273).
+# - ForceF0State must be 0 and GUID_D3COLD_SUPPORT_INTERFACE must pass straight
+#   through to pci.sys (avoiding Event 40 STATUS_NOT_SUPPORTED while keeping
+#   GL9755 in D0 for native card-detect MSI hotplug).
+# - AppleSdHostFilter must attach ONLY as UpperFilters (never LowerFilters,
+#   which hits sdport+0xdcc4..0xdd3c's StackSize=1 IoBuildSynchronousFsdRequest
+#   bug), and hold S4->S0 with STATUS_MORE_PROCESSING_REQUIRED while running a
+#   synthetic PoRequestPowerIrp(D3->D0) barrier that clears POP_FX_DEVICE bit 11
+#   before S0 reaches ntoskrnl!PopSystemIrpCompletion (fixing 0x9F, Glass#189).
+# - Never use PNP_DEVICE_RESOURCE_REQUIREMENTS_CHANGED / IRP_MN_STOP_DEVICE
+#   rebalance (sdport does not call AppleSdHostCleanup on STOP_DEVICE).
 must_not_match(
     sdhost_inx,
     r'"DisableRuntimePower",0x00010001,1',
@@ -301,11 +326,161 @@ must_match(
     "AppleSdHost.inx does not reset stale DisableRuntimePower=1 to 0 (Glass#273)",
 )
 must_match(
-    filter_c,
-    r"0xb38290e5u?.*IRP_MN_QUERY_INTERFACE.*AppleSdHostGuidD3ColdSupportInterface.*STATUS_NOT_SUPPORTED.*IoReleaseRemoveLock",
-    "AppleSdHostFilter does not reject GUID_D3COLD_SUPPORT_INTERFACE cleanly (Glass#273/#189)",
+    sdhost_inx,
+    r'"ForceF0State",0x00010001,0',
+    "AppleSdHost.inx does not reset stale ForceF0State=1 to 0",
 )
-print("AppleSdHost: DisableRuntimePower=0 + D3Cold filter guard verified (Glass#273/#189)")
+must_match(
+    sdhost_inx,
+    r'"UpperFilters",0x00010000,"AppleSdHostFilter"',
+    "AppleSdHost.inx does not register AppleSdHostFilter as UpperFilters",
+)
+must_not_match(
+    sdhost_inx,
+    r'"LowerFilters",0x00010000,"AppleSdHostFilter"',
+    "AppleSdHost.inx registers LowerFilters (crashes on sdport+0xdcc4 StackSize=1 IRP)",
+)
+must_match(
+    sdhost_inx,
+    r'DelReg\s*=\s*AppleSdHost_Filter_DelReg.*HKR,,"LowerFilters"',
+    "AppleSdHost.inx does not strip stale LowerFilters via DelReg",
+)
+must_match(
+    filter_c,
+    r"Irp->CurrentLocation <= 1.*IoSkipCurrentIrpStackLocation",
+    "AppleSdHostFilterForwardLocked does not guard against CurrentLocation <= 1 IRPs",
+)
+must_not_match(
+    filter_c,
+    r"AppleSdHostFilterGetIdleWakeInfo|PD3COLD_SUPPORT_INTERFACE|RealD3Cold",
+    "AppleSdHostFilter still spoofs GUID_D3COLD_SUPPORT_INTERFACE (causes pci.sys Event 40)",
+)
+must_match(
+    filter_c,
+    r"AppleSdHostFilterS0Completion.*STATUS_MORE_PROCESSING_REQUIRED",
+    "AppleSdHostFilter does not hold S4->S0 IRP for PoFx sync barrier (Glass#189)",
+)
+must_match(
+    filter_c,
+    r"PoRequestPowerIrp.*PowerDeviceD3.*PoRequestPowerIrp|PowerDeviceD3.*PoRequestPowerIrp.*PowerDeviceD0|PowerDeviceD0.*PoRequestPowerIrp.*PowerDeviceD3",
+    "AppleSdHostFilter does not run synthetic D3->D0 PoRequestPowerIrp barrier (Glass#189)",
+)
+must_match(
+    filter_c,
+    r"SyntheticStage.*PowerDeviceD3.*PoStartNextPowerIrp|targetD == PowerDeviceD3.*SyntheticStage.*PoStartNextPowerIrp",
+    "AppleSdHostFilter does not intercept synthetic D3 IRP without forwarding to sdport",
+)
+must_not_match(
+    filter_c,
+    r"PNP_DEVICE_RESOURCE_REQUIREMENTS_CHANGED",
+    "AppleSdHostFilter uses destructive STOP_DEVICE rebalance that corrupts timers",
+)
+must_not_match(
+    filter_c,
+    r"ObReferenceObject\s*\(\s*extension->SelfDevice\s*\)",
+    "AppleSdHostFilter leaks SelfDevice reference",
+)
+must_not_match(
+    filter_c,
+    r"DriverObject->DriverUnload\s*=",
+    "AppleSdHostFilter registers DriverUnload despite sdport IoGetAttachedDeviceReference leak (causes 0xC000038E)",
+)
+must_match(
+    filter_c,
+    r"IRP_MN_REMOVE_DEVICE.*IoReleaseRemoveLockAndWait.*IoFreeWorkItem",
+    "AppleSdHostFilter does not free pre-allocated work items after RemoveLock drain",
+)
+must_match(
+    sdhost_c,
+    r"EmptyBootBootstrapState.*NTASI_SDHOST_CTRL_CD_TEST_ENABLE",
+    "AppleSdHost does not bootstrap sdport Slot->EnabledEvents on empty-slot boot",
+)
+must_match(
+    sdhost_c,
+    r"AppleSdHostTelemetryKickRoutine.*ExAcquireRundownProtection.*AppleSdHostQueueTelemetry.*ExReleaseRundownProtection",
+    "AppleSdHost ISR telemetry kick DPC is not protected by per-slot rundown",
+)
+# S4 cold-reset hardware restore + cleanup BAR0 unmap safety (0.51.11.0):
+must_match(
+    sdhost_c,
+    r"\\\\Callback\\\\PowerState.*ExCreateCallback.*ExRegisterCallback.*AppleSdHostPowerStateCallback",
+    "AppleSdHost does not register \\Callback\\PowerState for S4 hardware restore",
+)
+must_match(
+    sdhost_c,
+    r"AppleSdHostPowerStateCallback.*PO_CB_SYSTEM_STATE_LOCK.*ntasi_sdhost_s4_restore_arm.*AppleSdHostEnsureS4RestoredRundownHeld",
+    "AppleSdHost power state callback does not arm/run serialized S4 hardware restore",
+)
+must_match(
+    sdhost_c,
+    r"case SdResetHw:.*AppleSdHostEnsureS4Restored\(slot\);.*status = STATUS_SUCCESS;",
+    "AppleSdHost does not restore GL9755/DART on SdResetHw after S4",
+)
+# Cleanup must clear RegisterBase & TelemetryStopping BEFORE ExUnregisterCallback
+# and ExWaitForRundownProtectionRelease so sleeping telemetry workers and DPCs
+# cannot fault with 0x50 on BAR0 already unmapped by sdport!SdhostFdoStopDevice.
+must_match(
+    sdhost_c,
+    r"static VOID AppleSdHostCleanup.*InterlockedExchange\(&slot->TelemetryStopping, 1\).*WritePointerRelease\(&slot->RegisterBase, NULL\).*ExUnregisterCallback.*ExWaitForRundownProtectionRelease",
+    "AppleSdHostCleanup does not clear RegisterBase and TelemetryStopping before callback unregister and rundown wait",
+)
+must_match(
+    sdhost_c,
+    r"static VOID AppleSdHostTelemetryWorker.*KeDelayExecutionThread.*TelemetryStopping.*AppleSdHostPublishTelemetry",
+    "AppleSdHostTelemetryWorker does not re-check TelemetryStopping after sleep before publishing telemetry",
+)
+must_match(
+    sdhost_c,
+    r"static VOID AppleSdHostPublishTelemetry.*TelemetryStopping.*ReadPointerAcquire\(&Slot->RegisterBase\).*NTASI_SDHOST_REG_ADMA_ERROR",
+    "AppleSdHostPublishTelemetry does not guard BAR0 ADMA_ERROR read against Cleanup/unmap",
+)
+must_match(
+    sdhost_c,
+    r"static VOID AppleSdHostBootstrapRoutine.*ReadPointerAcquire\(&slot->RegisterBase\) != NULL",
+    "AppleSdHostBootstrapRoutine does not guard against NULL RegisterBase",
+)
+# S4 restore state machine & IRQL safety:
+# - PCI Bus Master config accesses prefer PciBusInterface (<= DISPATCH_LEVEL)
+#   and gate SdPort{Get,Set}PciConfigSpace strictly on PASSIVE_LEVEL.
+# - Card-detect settle never busy-stalls 250 ms at DISPATCH_LEVEL.
+must_match(
+    sdhost_c,
+    r"static NTSTATUS AppleSdHostReadPciConfigUshort.*PciBusInterfaceValid.*GetBusData.*KeGetCurrentIrql\(\) == PASSIVE_LEVEL.*SdPortGetPciConfigSpace",
+    "AppleSdHostReadPciConfigUshort does not prefer PciBusInterface and gate SdPortGetPciConfigSpace on PASSIVE_LEVEL",
+)
+must_match(
+    sdhost_c,
+    r"static NTSTATUS AppleSdHostWritePciConfigUshort.*PciBusInterfaceValid.*SetBusData.*KeGetCurrentIrql\(\) == PASSIVE_LEVEL.*SdPortSetPciConfigSpace",
+    "AppleSdHostWritePciConfigUshort does not prefer PciBusInterface and gate SdPortSetPciConfigSpace on PASSIVE_LEVEL",
+)
+must_match(
+    sdhost_c,
+    r"static VOID AppleSdHostSettleCardDetect.*ntasi_sdhost_cd_settle_budget_ms.*NTASI_SDHOST_CD_SETTLE_DISPATCH_STEP_US",
+    "AppleSdHostSettleCardDetect does not enforce IRQL-bounded settle budget",
+)
+must_match(
+    sdhost_c,
+    r"AppleSdHostEnsureS4RestoredRundownHeld.*ntasi_sdhost_s4_restore_try_begin.*Slot->Suspended = TRUE;.*KeClearEvent\(&Slot->S4RestoreDoneEvent\).*AppleSdHostRunS4Restore\(Slot\).*ntasi_sdhost_s4_restore_finish.*KeSetEvent\(&Slot->S4RestoreDoneEvent",
+    "S4 restore does not serialize NEEDED -> IN_PROGRESS -> IDLE around AppleSdHostRunS4Restore",
+)
+cleanup_body = sdhost_c.split("static VOID AppleSdHostCleanup(", 1)[1].split("NTSTATUS DriverEntry(", 1)[0]
+must_not_match(
+    cleanup_body,
+    r"ntasi_sdhost_(read|write)",
+    "AppleSdHostCleanup touches BAR0 MMIO after sdport unmaps it (causes 0x50 BSOD)",
+)
+# Fast unplug/replug & hotplug mechanical debounce (0.51.12.0):
+must_match(
+    sdhost_c,
+    r"AppleSdHostGetCardDetectState.*CardRemovalSeen.*CardReinsertTimer.*AppleSdHostInterrupt.*NTASI_SDHOST_INT_CARD_REMOVE.*CardRemovalSeen",
+    "AppleSdHost does not latch CARD_REMOVE for fast unplug/replug recovery",
+)
+must_match(
+    sdhost_c,
+    r"static VOID AppleSdHostCardReinsertRoutine.*ExAcquireRundownProtection.*NTASI_SDHOST_CTRL_CD_TEST_ENABLE.*ExReleaseRundownProtection",
+    "AppleSdHostCardReinsertRoutine is missing rundown guard or CD_TEST pulse",
+)
+print("AppleSdHost: S4 PoFx D3->D0 barrier + S4 GL9755/DART restore + fast-replug/debounce + cleanup BAR0 safety verified")
 PY
 
 # The access-width contract against the built ARM64 image, when one exists.

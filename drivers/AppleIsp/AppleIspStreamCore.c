@@ -228,6 +228,56 @@ void ntasi_isp_stream_bt_reply(struct ntasi_isp_message *rsp, uint64_t req_arg0)
     rsp->arg[2] = NTASI_ISP_BUFEXC_FLAG_ACK;
 }
 
+/* ------------------------------------------------ a stream that went silent */
+
+void ntasi_isp_watch_start(struct ntasi_isp_watch *w, uint64_t now,
+                           uint32_t pictures, bool fresh)
+{
+    if (fresh)
+        w->restarts = 0u;
+    w->last_look = now;
+    w->silent = 0u;
+    w->good = 0u;
+    w->pictures = pictures;
+    w->seen = false;
+}
+
+bool ntasi_isp_watch_look(struct ntasi_isp_watch *w, uint64_t now,
+                          uint32_t pictures, bool waiting)
+{
+    uint64_t spent = now > w->last_look ? now - w->last_look : 0u;
+
+    if (spent > NTASI_ISP_WATCH_LOOK_100NS)
+        spent = NTASI_ISP_WATCH_LOOK_100NS;
+    w->last_look = now;
+
+    if (pictures != w->pictures || waiting) {
+        if (pictures != w->pictures)
+            w->seen = true;
+        w->pictures = pictures;
+        w->silent = 0u;
+    } else {
+        w->silent += spent;
+    }
+
+    if (w->silent < NTASI_ISP_WATCH_LOOK_100NS) {
+        w->good += spent;
+        if (w->good >= NTASI_ISP_WATCH_GOOD_100NS)
+            w->restarts = 0u;
+    }
+
+    return w->silent >= (w->seen ? NTASI_ISP_WATCH_SILENT_100NS
+                                 : NTASI_ISP_WATCH_FIRST_100NS);
+}
+
+bool ntasi_isp_watch_take_restart(struct ntasi_isp_watch *w)
+{
+    if (w->restarts >= NTASI_ISP_WATCH_RESTARTS)
+        return false;
+    w->restarts++;
+    return true;
+}
+
 /* -- the bring-up instrument ---------------------------------------------- */
 
 bool ntasi_isp_frame_luma_stats(const uint8_t *plane, size_t plane_len,

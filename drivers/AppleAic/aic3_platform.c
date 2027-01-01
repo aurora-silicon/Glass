@@ -213,6 +213,21 @@ struct ntasi_aic3_csrt_v1 ntasi_aic3_t6031_fixture(void)
 }
 
 /*
+ * T6032 / J575d (Mac Studio, M3 Ultra, dual-die T6031, 32 CPU cores).
+ * Live 27.3 J575d ADT /arm-io0/aic reg[0] (parent 0x200000000):
+ *   0x292400000 size 0x1cc000, nr_die = 2, max_die = 2, max_irq = 4096.
+ */
+struct ntasi_aic3_csrt_v1 ntasi_aic3_t6032_fixture(void)
+{
+    struct ntasi_aic3_csrt_v1 payload = ntasi_aic3_t6031_fixture();
+    payload.chip_id = UINT32_C(0x6032);
+    payload.board_id = 0;
+    payload.nr_die = 2;
+    payload.reserved[0] = 32;
+    return payload;
+}
+
+/*
  * T6031 / J516c published-GSIV <-> physical-AIC-line aliases, bit-identical to
  * hv_aic_aliases_t6031[] in aura src/hv/windows/hv_aic_alias.c for every line
  * >= 1024. (dockchannel-mtp uses physical line 676 < 1024: identity mapped.)

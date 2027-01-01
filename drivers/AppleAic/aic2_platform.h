@@ -189,8 +189,17 @@ static inline int ntasi_aic2_is_t6000_msi_profile(
     uint32_t generation, uint32_t chip_id, uint32_t nr_irq)
 {
     return generation == 2 &&
-           (chip_id == UINT32_C(0x6000) || chip_id == UINT32_C(0x6001)) &&
+           (chip_id == UINT32_C(0x6000) || chip_id == UINT32_C(0x6001) ||
+            chip_id == UINT32_C(0x6002)) &&
            nr_irq >= NTASI_AIC2_T6000_MSI_LAST &&
+           nr_irq <= UINT32_C(4096);
+}
+
+static inline int ntasi_aic2_is_t6022_msi_profile(
+    uint32_t generation, uint32_t chip_id, uint32_t nr_irq)
+{
+    return generation == 2 && chip_id == UINT32_C(0x6022) &&
+           nr_irq >= NTASI_AIC2_T6020_MSI_LAST &&
            nr_irq <= UINT32_C(4096);
 }
 
@@ -387,7 +396,9 @@ static inline int ntasi_aic2_t6020_graft_line_partition(
 }
 
 struct ntasi_aic2_csrt_v1 ntasi_aic2_t6000_j316s_fixture(void);
+struct ntasi_aic2_csrt_v1 ntasi_aic2_t6002_m1_ultra_fixture(void);
 struct ntasi_aic2_csrt_v1 ntasi_aic2_t6020_m2_pro_fixture(void);
+struct ntasi_aic2_csrt_v1 ntasi_aic2_t6022_m2_ultra_fixture(void);
 
 /*
  * The M2 Pro left-front xHCI, ANS, right-side xHCI, and COM0 devices use real

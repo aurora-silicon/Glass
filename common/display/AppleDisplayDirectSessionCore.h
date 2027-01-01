@@ -104,13 +104,25 @@ struct asi_direct_scanout {
     uint32_t width, height, stride;
     uint32_t format; /* ASI_DIRECT_SCANOUT_*; zero is iBoot's L10R scanout */
     uint8_t colorspace; /* 0=P3-D65 default, 2=BT709, 9=BT2020, 12=P3-D65 */
-    uint8_t xfer_func;  /* 0=sRGB, 1=PQ (ST2084), 2=Linear */
+    uint8_t xfer_func;  /* enum asi_dcp_h17g_xfer_func */
     uint32_t edr_headroom_x1000; /* 0 or 1000 = 1.0x SDR; up to 16000 = 16.0x XDR */
+    uint32_t chroma_offset; /* video formats: chroma plane, from iova */
 };
 
 #define ASI_DIRECT_SCANOUT_L10R 0u  /* iBoot's X2R10G10B10 scanout */
 #define ASI_DIRECT_SCANOUT_BGRA8 1u /* Windows' framebuffer (XRGB8888) */
+/* Video pictures, only for the layer under the desktop. */
+#define ASI_DIRECT_SCANOUT_NV12 2u
+#define ASI_DIRECT_SCANOUT_NV12_FULL 3u /* full range */
+#define ASI_DIRECT_SCANOUT_P010 4u
+#define ASI_DIRECT_SCANOUT_P010_FULL 5u
 #define ASI_DIRECT_SCANOUT_MAP_MAX UINT64_C(0x4000000) /* 64 MiB */
+
+/* A video picture under the desktop. `dst` is in pixels of the desktop. */
+struct asi_direct_video_layer {
+    const struct asi_direct_scanout *fb;
+    struct asi_dcp_h17g_rect src, dst;
+};
 
 struct asi_direct_swap_result {
     uint32_t swap_id;
@@ -523,6 +535,26 @@ int asi_direct_session_init(struct asi_direct_session *session,
                           const struct asi_direct_session_ops *ops, void *opaque,
                           const struct asi_direct_session_config *config);
 
+/*
+ * A driver update without a restart. The firmware runs on with this session:
+ * its memory, page tables, message counters and mode stay exactly as they are,
+ * and only the callbacks belong to a driver. `sound` answers whether anything
+ * is wrong that no stop mends: not started, crashed, the display domains off, an
+ * answer owed, page tables that may be stale. `ready` answers whether the
+ * session can change hands now: sound, no call outstanding, nobody else's
+ * surface on the panel. `detach`
+ * drops every pointer into the leaving driver; `adopt` binds the next one's and
+ * refuses a board description that places the arena or the streams elsewhere,
+ * or page table roots other than the session's own. Neither sends a message.
+ */
+int asi_direct_session_sound(const struct asi_direct_session *session);
+int asi_direct_session_handover_ready(const struct asi_direct_session *session);
+int asi_direct_session_detach(struct asi_direct_session *session);
+int asi_direct_session_adopt(struct asi_direct_session *session,
+                           const struct asi_direct_session_ops *ops, void *opaque,
+                           const struct asi_dcp_board_config *board,
+                           uint64_t *const roots[ASI_DIRECT_STREAM_COUNT]);
+
 /* The whole adoption and IOMFB start. On failure session->step and
  * session->status say where; nothing given to the firmware is released. */
 int asi_direct_session_start(struct asi_direct_session *session);
@@ -636,6 +668,22 @@ int asi_direct_session_present_scanout(struct asi_direct_session *session,
                                      const struct asi_direct_scanout *scanout,
                                      uint32_t nits,
                                      struct asi_direct_swap_result *result);
+/* The same with a video picture under the desktop, or none when `video` is
+ * NULL. A video needs a desktop with alpha (BGRA8) that DCP shows unscaled.
+ * Fails with ERR_SCANOUT before the first mailbox word when DCP cannot take
+ * the two layers. */
+int asi_direct_session_present_layers(struct asi_direct_session *session,
+                                    const struct asi_direct_scanout *fb,
+                                    const struct asi_direct_video_layer *video,
+                                    uint32_t nits,
+                                    struct asi_direct_swap_result *result);
+/* Whether this session can show a video layer: the firmware's record can
+ * describe one and the pointer leaves both slots free. */
+int asi_direct_session_video_supported(const struct asi_direct_session *session);
+/* Bytes of the mapping a video surface needs, or 0 when this session cannot
+ * show it. The iova and length are not looked at. */
+uint64_t asi_direct_session_video_bytes(const struct asi_direct_session *session,
+                                      const struct asi_direct_scanout *fb);
 
 /* Map a physically contiguous, 16-KiB aligned buffer page for page into the
  * scanout stream (sid 0) at a free arena DVA. The buffer is not ours: it
@@ -826,6 +874,22 @@ struct asi_direct_flip {
     uint32_t waits_over_nominal_frame;
 };
 
+/* A surface an earlier driver of this boot mapped and nobody unmapped. */
+struct asi_direct_kept_surface {
+    uint64_t iova, physical, length;
+};
+#define ASI_DIRECT_KEPT_SURFACES 2u
+
+/* What the next driver's owner needs besides the session: the panel as it is
+ * and the two surfaces that stay mapped for the display. */
+struct asi_direct_owner_state {
+    struct asi_direct_scanout scanout; /* iBoot's */
+    /* [0] Windows' framebuffer, on the panel; [1] its back buffer. */
+    struct asi_direct_kept_surface kept[ASI_DIRECT_KEPT_SURFACES];
+    uint32_t saved_nits;
+    uint32_t panel_on;
+};
+
 struct asi_direct_owner {
     /* Range build, item 6 (B1-B9): the burst switch and its progress. */
     uint8_t burst_enabled;      /* DcpBurstEnable consumed at arm time */
@@ -876,6 +940,8 @@ struct asi_direct_owner {
     uint32_t gap_prior_service_us, gap_prior_record_us;
     uint32_t gap_sched_late_us, gap_lock_wait_us;
     uint32_t collect_sequence;
+    /* Adopted from the last driver, each until an attach takes it. */
+    struct asi_direct_kept_surface kept[ASI_DIRECT_KEPT_SURFACES];
 };
 
 #define ASI_DIRECT_FAILURE_NONE 0u
@@ -896,6 +962,20 @@ int asi_direct_owner_init(struct asi_direct_owner *owner,
                         struct asi_direct_session *session,
                         struct asi_direct_gate *gate,
                         const struct asi_direct_scanout *scanout);
+
+/* A driver update without a restart. `save` fills `state` from an owner that
+ * stopped with Windows' framebuffer on the panel, before the session is
+ * detached; `adopt` starts the next driver's owner with it, after the session
+ * was adopted. Every surface mapping is a whole window of a small table, so an
+ * attach of the same memory takes the kept mapping instead of a second one.
+ * Neither sends a message. */
+int asi_direct_owner_save(const struct asi_direct_owner *owner,
+                        const struct asi_direct_session *session,
+                        struct asi_direct_owner_state *state);
+int asi_direct_owner_adopt(struct asi_direct_owner *owner,
+                         struct asi_direct_session *session,
+                         struct asi_direct_gate *gate,
+                         const struct asi_direct_owner_state *state);
 
 /* Windows' monitor power for the internal panel: on = D0, off = D3. A
  * request for the current state sends nothing (item 30); the state changes

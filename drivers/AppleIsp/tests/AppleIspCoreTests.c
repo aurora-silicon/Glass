@@ -401,11 +401,103 @@ static void test_imx958_setfile_h17_fixup(void)
     check(ntasi_isp_setfile_fixup_h17(buf, off + 16u) == 0u);
 }
 
+static void test_t6020_legacy_fail_closed(void)
+{
+    static const uint64_t valid_bases[NTASI_ISP_T6020_RES_REQUIRED] = {
+        NTASI_ISP_COPROC_BASE,
+        NTASI_ISP_MBOX_BASE,
+        NTASI_ISP_GPIO_BASE,
+        NTASI_ISP_MBOX2_BASE,
+        NTASI_ISP_PMGR_EAST_BASE,
+        NTASI_ISP_DART_LLT_BASE,
+        NTASI_ISP_DART_BULK_BASE,
+        NTASI_ISP_DART_RT_BASE,
+    };
+    static const uint64_t valid_lens[NTASI_ISP_T6020_RES_REQUIRED] = {
+        NTASI_ISP_COPROC_SIZE,
+        NTASI_ISP_MBOX_SIZE,
+        NTASI_ISP_GPIO_SIZE,
+        NTASI_ISP_MBOX2_SIZE,
+        NTASI_ISP_PMGR_WINDOW_SIZE,
+        NTASI_ISP_DART_REG_SIZE,
+        NTASI_ISP_DART_REG_SIZE,
+        NTASI_ISP_DART_REG_SIZE,
+    };
+    static const uint32_t non_t6020_chips[] = {
+        0x8103u, 0x6000u, 0x6001u, 0x6002u,
+        0x8112u, 0x6021u, 0x6022u,
+        0x8122u, 0x6030u, 0x6031u, 0x6032u, 0x6034u,
+        0x8132u, 0x6040u, 0x6041u,
+        0x8140u, 0x8142u, 0x6050u, 0x6051u, 0x8152u,
+    };
+    uint64_t bad_bases[NTASI_ISP_T6020_RES_REQUIRED + 1u];
+    uint64_t bad_lens[NTASI_ISP_T6020_RES_REQUIRED + 1u];
+    uint32_t i;
+
+    /* Valid J414s / T6020 with live ADT chip-id == 0x6020 passes. */
+    check(ntasi_isp_t6020_legacy_allowed(NTASI_ISP_T6020_CHIP_ID,
+                                         valid_bases, valid_lens,
+                                         NTASI_ISP_T6020_RES_REQUIRED));
+
+    /* Legacy J414s without live ADT (chip-id == 0) passes ONLY with verified 8-window signature. */
+    check(ntasi_isp_t6020_legacy_allowed(0u, valid_bases, valid_lens,
+                                         NTASI_ISP_T6020_RES_REQUIRED));
+
+    /* Larger page-rounded lengths still satisfy minimum lengths. */
+    memcpy(bad_lens, valid_lens, sizeof(valid_lens));
+    bad_lens[4] = 0x5000u;
+    check(ntasi_isp_t6020_legacy_allowed(NTASI_ISP_T6020_CHIP_ID,
+                                         valid_bases, bad_lens,
+                                         NTASI_ISP_T6020_RES_REQUIRED));
+
+    /* Any recognized non-T6020 SoC MUST fail closed, even with spoofed T6020 _CRS. */
+    for (i = 0u; i < sizeof(non_t6020_chips) / sizeof(non_t6020_chips[0]); i++) {
+        check(!ntasi_isp_t6020_legacy_allowed(non_t6020_chips[i],
+                                              valid_bases, valid_lens,
+                                              NTASI_ISP_T6020_RES_REQUIRED));
+    }
+
+    /* Resource-less, NULL, short, or extra _CRS lists fail closed even on 0x6020 or chip-id 0. */
+    check(!ntasi_isp_t6020_legacy_allowed(0u, NULL, NULL, 0u));
+    check(!ntasi_isp_t6020_legacy_allowed(NTASI_ISP_T6020_CHIP_ID, NULL, NULL, 0u));
+    check(!ntasi_isp_t6020_legacy_allowed(0u, valid_bases, valid_lens, 7u));
+    check(!ntasi_isp_t6020_legacy_allowed(NTASI_ISP_T6020_CHIP_ID, valid_bases, valid_lens, 7u));
+    memcpy(bad_bases, valid_bases, sizeof(valid_bases));
+    memcpy(bad_lens, valid_lens, sizeof(valid_lens));
+    bad_bases[8] = 0x3860ec000ull;
+    bad_lens[8] = 0x4000u;
+    check(!ntasi_isp_t6020_legacy_allowed(0u, bad_bases, bad_lens, 9u));
+    check(!ntasi_isp_t6020_legacy_allowed(NTASI_ISP_T6020_CHIP_ID, bad_bases, bad_lens, 9u));
+
+    /* Any single wrong base address or reordered pair fails closed. */
+    for (i = 0u; i < NTASI_ISP_T6020_RES_REQUIRED; i++) {
+        memcpy(bad_bases, valid_bases, sizeof(valid_bases));
+        bad_bases[i] += 0x1000ull;
+        check(!ntasi_isp_t6020_legacy_allowed(0u, bad_bases, valid_lens,
+                                              NTASI_ISP_T6020_RES_REQUIRED));
+        check(!ntasi_isp_t6020_legacy_allowed(NTASI_ISP_T6020_CHIP_ID,
+                                              bad_bases, valid_lens,
+                                              NTASI_ISP_T6020_RES_REQUIRED));
+    }
+
+    /* Any undersized window fails closed. */
+    for (i = 0u; i < NTASI_ISP_T6020_RES_REQUIRED; i++) {
+        memcpy(bad_lens, valid_lens, sizeof(valid_lens));
+        bad_lens[i] -= 1u;
+        check(!ntasi_isp_t6020_legacy_allowed(0u, valid_bases, bad_lens,
+                                              NTASI_ISP_T6020_RES_REQUIRED));
+        check(!ntasi_isp_t6020_legacy_allowed(NTASI_ISP_T6020_CHIP_ID,
+                                              valid_bases, bad_lens,
+                                              NTASI_ISP_T6020_RES_REQUIRED));
+    }
+}
+
 int main(void)
 {
     test_firmware_carveout_geometry();
     test_carveout_overlap_gate();
     test_imx958_setfile_h17_fixup();
+    test_t6020_legacy_fail_closed();
     test_config_index_is_pinned_to_zero();
     test_mode_table_matches_the_dtsi();
     test_stride_alignment();

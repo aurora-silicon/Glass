@@ -100,6 +100,18 @@ struct ntasi_aic2_csrt_v1 ntasi_aic2_t6000_j316s_fixture(void)
     };
 }
 
+struct ntasi_aic2_csrt_v1 ntasi_aic2_t6002_m1_ultra_fixture(void)
+{
+    struct ntasi_aic2_csrt_v1 fixture =
+        ntasi_aic2_t6000_j316s_fixture();
+
+    fixture.chip_id = UINT32_C(0x6002);
+    fixture.nr_die = 2;
+    /* M1 Ultra (J375d): 2 dies x (2E + 8P) = 20 cores. */
+    fixture.main_cpu_count = 20;
+    return fixture;
+}
+
 struct ntasi_aic2_csrt_v1 ntasi_aic2_t6020_m2_pro_fixture(void)
 {
     struct ntasi_aic2_csrt_v1 fixture =
@@ -124,6 +136,18 @@ struct ntasi_aic2_csrt_v1 ntasi_aic2_t6020_m2_pro_fixture(void)
     fixture.nr_irq = 1961;
     /* Full/unbinned M2 Pro topology: 4 efficiency + 8 performance cores. */
     fixture.main_cpu_count = 12;
+    return fixture;
+}
+
+struct ntasi_aic2_csrt_v1 ntasi_aic2_t6022_m2_ultra_fixture(void)
+{
+    struct ntasi_aic2_csrt_v1 fixture =
+        ntasi_aic2_t6020_m2_pro_fixture();
+
+    fixture.chip_id = UINT32_C(0x6022);
+    fixture.nr_die = 2;
+    /* M2 Ultra (J475d / J180d): 2 dies x (4E + 8P) = 24 cores. */
+    fixture.main_cpu_count = 24;
     return fixture;
 }
 

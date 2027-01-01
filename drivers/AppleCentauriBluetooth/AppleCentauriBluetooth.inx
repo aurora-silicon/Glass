@@ -5,7 +5,7 @@ Signature = "$WINDOWS NT$"
 Class = Bluetooth
 ClassGuid = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
 Provider = %Provider%
-DriverVer = 12/28/2026,0.2.4.0
+DriverVer = 01/01/2027,0.2.5.0
 CatalogFile = AppleCentauriBluetooth.cat
 PnpLockdown = 1
 
@@ -13,6 +13,7 @@ PnpLockdown = 1
 %Provider% = Models,NT$ARCH$.10.0...26100
 [Models.NT$ARCH$.10.0...26100]
 %Description% = Install, PCI\VEN_106B&DEV_1903
+%Description% = Install, PCI\VEN_106B&DEV_1181
 %Description% = Install, AURORA\N1BETA
 
 [Install.NT]
@@ -37,8 +38,10 @@ AddReg = DevicePolicy
 [DevicePolicy]
 HKR,,DeviceCharacteristics,0x00010001,0x100
 HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
-; Device-specific REG_BINARY BluetoothAddress (6 bytes in display/network order)
-; must be supplied from the target's identity/configuration. No shared defaults.
+; Optional device-specific REG_BINARY BluetoothAddress override (6 bytes in
+; display/network order). When absent, the driver resolves the factory address
+; from the live ADT (/arm-io/bluetooth local-mac-address or /chosen
+; mac-address-bluetooth0) and fails closed if neither is valid. No shared defaults.
 
 [DriverFiles]
 AppleCentauriBluetooth.sys

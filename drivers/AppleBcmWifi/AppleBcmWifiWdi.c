@@ -4758,26 +4758,8 @@ WdiPublishCapabilities(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
  * publishes nothing at all.
  * ========================================================================== */
 
-/* IEEE 802.11 Annex E channel-to-center-frequency arithmetic, per band.
- * These are the standard's own defining equations, not a per-chip table:
- * 2.4 GHz ch N = 2407 + 5N MHz (ch 14 = 2484), 5 GHz = 5000 + 5N,
- * 6 GHz = 5950 + 5N (ch 2 = 5935). */
-static UINT32
-WdiChannelCenterMhz(uint8_t Band, uint8_t Channel)
-{
-    switch (Band) {
-    case APPLE_BCM_WIFI_BAND_2GHZ:
-        return Channel == 14u ? 2484u : 2407u + 5u * (UINT32)Channel;
-    case APPLE_BCM_WIFI_BAND_5GHZ:
-        return 5000u + 5u * (UINT32)Channel;
-    case APPLE_BCM_WIFI_BAND_6GHZ:
-        return Channel == 2u ? 5935u : 5950u + 5u * (UINT32)Channel;
-    default:
-        return 0;
-    }
-}
-
-/* Band index 0/1/2 = 2.4/5/6 GHz in the context's backing arrays. */
+/* Band index 0/1/2 = 2.4/5/6 GHz in the context's backing arrays
+ * (matches APPLE_WIFI_REG_BAND_* in AppleWifiCommon/WifiCountry.h). */
 static int
 WdiBandIndex(uint8_t Band)
 {
@@ -4889,7 +4871,8 @@ WdiAccumulateChanspecs(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
             .ChannelNumber = entry->channel;
         Context->BandChannels[bandIndex][ChannelCounts[bandIndex]]
             .ChannelCenterFrequency =
-            WdiChannelCenterMhz(entry->band, entry->channel);
+            (UINT32)AppleWifiChannelCenterMhz((uint8_t)bandIndex,
+                                              entry->channel);
         ChannelCounts[bandIndex]++;
     }
 }

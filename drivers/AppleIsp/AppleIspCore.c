@@ -336,3 +336,45 @@ uint32_t ntasi_isp_setfile_fixup_h17(uint8_t *buf, size_t len)
 
     return patched;
 }
+
+bool ntasi_isp_t6020_legacy_allowed(uint32_t adt_chip_id,
+                                    const uint64_t *mem_bases,
+                                    const uint64_t *mem_lens,
+                                    uint32_t mem_count)
+{
+    static const uint64_t expected_bases[NTASI_ISP_T6020_RES_REQUIRED] = {
+        NTASI_ISP_COPROC_BASE,
+        NTASI_ISP_MBOX_BASE,
+        NTASI_ISP_GPIO_BASE,
+        NTASI_ISP_MBOX2_BASE,
+        NTASI_ISP_PMGR_EAST_BASE,
+        NTASI_ISP_DART_LLT_BASE,
+        NTASI_ISP_DART_BULK_BASE,
+        NTASI_ISP_DART_RT_BASE,
+    };
+    static const uint64_t min_lens[NTASI_ISP_T6020_RES_REQUIRED] = {
+        NTASI_ISP_COPROC_SIZE,
+        NTASI_ISP_MBOX_SIZE,
+        NTASI_ISP_GPIO_SIZE,
+        NTASI_ISP_MBOX2_SIZE,
+        NTASI_ISP_PMGR_WINDOW_SIZE,
+        NTASI_ISP_DART_REG_SIZE,
+        NTASI_ISP_DART_REG_SIZE,
+        NTASI_ISP_DART_REG_SIZE,
+    };
+    uint32_t i;
+
+    /* Fail closed on any recognized non-T6020 SoC. */
+    if (adt_chip_id != 0u && adt_chip_id != NTASI_ISP_T6020_CHIP_ID)
+        return false;
+
+    if (mem_bases == NULL || mem_lens == NULL || mem_count != NTASI_ISP_T6020_RES_REQUIRED)
+        return false;
+
+    for (i = 0u; i < NTASI_ISP_T6020_RES_REQUIRED; i++) {
+        if (mem_bases[i] != expected_bases[i] || mem_lens[i] < min_lens[i])
+            return false;
+    }
+
+    return true;
+}
