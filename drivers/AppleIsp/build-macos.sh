@@ -46,4 +46,22 @@ if [[ -f "$driver/tools/isp-capture.c" ]]; then
         "kernel32:CreateFileA,CreateFileW,DeviceIoControl,CloseHandle,GetLastError,GetStdHandle,WriteFile,GetProcessHeap,HeapAlloc,HeapFree,GetCommandLineA,LoadLibraryA,GetProcAddress,QueryPerformanceFrequency,QueryPerformanceCounter,ExitProcess"
 fi
 
-aurora_kmdf_finish AppleIsp "$out/AppleIsp.sys" "$out/AppleIsp.pdb" "$out/AppleIsp.inf"
+# The camera plug-in is part of the package when its compiler is there.
+# AURORA_CAMERA_EFFECTS=0 leaves it out, 1 insists on it.
+effects=${AURORA_CAMERA_EFFECTS:-}
+if [[ -z $effects ]]; then
+    effects=0
+    command -v "${AURORA_LLVM_MINGW_BIN:+$AURORA_LLVM_MINGW_BIN/}aarch64-w64-mingw32-clang" >/dev/null && effects=1
+fi
+plugin=()
+stamped=$(<"$out/AppleIsp.inf")
+if [[ $effects == 1 ]]; then
+    zsh "$driver/effects/build-macos.sh" "$out"
+    plugin=("$out/AuroraCameraMft.dll")
+    sed '/;plain$/d; s/ *;effects$//' <<< "$stamped" > "$out/AppleIsp.inf"
+else
+    print "without the camera plug-in (noise filter, automatic framing)"
+    sed '/;effects$/d; s/ *;plain$//' <<< "$stamped" > "$out/AppleIsp.inf"
+fi
+
+aurora_kmdf_finish AppleIsp "$out/AppleIsp.sys" "$out/AppleIsp.pdb" "$out/AppleIsp.inf" $plugin

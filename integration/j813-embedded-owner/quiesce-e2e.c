@@ -15,14 +15,20 @@ typedef int BOOLEAN;
 #define J813S_PAGE 16384u
 #define AGXW_DISPLAY_NATIVE_PAGE_SIZE 16384u
 #define AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS 1u
+#define AGXW_DISPLAY_MIN_BACKEND_OUTSTANDING_PRESENTS 1u
 #define STATUS_INVALID_PARAMETER -3
 #define STATUS_DEVICE_NOT_READY -4
 typedef unsigned long ULONG;
+typedef int64_t LONGLONG;
+typedef int KIRQL;
+typedef struct {int64_t QuadPart;} LARGE_INTEGER;
 typedef struct {
     struct asi_direct_external External;
     struct asi_direct_owner Owner;
     struct asi_direct_session *Session;
     int Lock,CallbackLock,Dirty,ExternalOwned,Stopped,Quiescing;
+    struct {int S2rEnabled,S2rSavedIrqArmed;const struct asi_dcp_board_config *Board;} C;
+    struct {int Ready,Lock,AdmissionOpen;uint32_t Slot;} Cursor;
     APPLE_DISPLAY_PRESENT_COMPLETION_CALLBACK ExternalCallback;
     PVOID ExternalCallbackContext;
     unsigned stops;
@@ -43,6 +49,28 @@ static int KeWaitForSingleObject(int *lock,int a,int b,int c,void *d)
 static int KeReleaseMutex(int *lock,int wait)
 {(void)wait;CHECK(*lock);*lock=0;return 0;}
 static int InterlockedExchange(int *p,int v) {int old=*p;*p=v;return old;}
+static struct {int Armed;} J813sIrq;
+static int AppleDisplayDirectIrqActive(void) {return J813sIrq.Armed;}
+static void KeAcquireSpinLock(int *lock,KIRQL *old) {CHECK(!*lock);*lock=1;*old=0;}
+static void KeReleaseSpinLock(int *lock,KIRQL old) {(void)old;CHECK(*lock);*lock=0;}
+/* While the stop sleeps, the service thread runs (display_runs): it writes a
+ * wanted record first, reading nothing meanwhile, then the display's messages.
+ * Without it the time passes and nothing arrives. */
+static int display_runs;
+static uint64_t lost_us,record_writes;
+static unsigned sleeps;
+static uint64_t J813sNowUs(void *opaque) {(void)opaque;return sim.clock_us+lost_us;}
+static int KeDelayExecutionThread(int mode,int alertable,LARGE_INTEGER *step)
+{
+    const uint64_t us=(uint64_t)(-step->QuadPart)/10u;
+    (void)mode;(void)alertable;
+    CHECK(step->QuadPart<0 && !J813sOwner->Lock && !J813sOwner->CallbackLock);
+    sleeps++;
+    if(!display_runs) {lost_us+=us;return 0;}
+    if(J813sOwner->Dirty) {J813sOwner->Dirty=0;record_writes++;lost_us+=177000u;}
+    else serve(us);
+    return 0;
+}
 static void AppleDisplayDirectOwnerStop(void)
 {
     CHECK(J813sOwner->External.restore_complete && !J813sOwner->External.active);
@@ -93,7 +121,7 @@ static void run_quiesce(const char *dir, unsigned fault)
     CHECK(!AgxwDisplayCapsMatchBackend(&changed,TRUE,16666700));
     changed=caps;changed.width=0x40000000u;
     CHECK(!AgxwDisplayCapsMatchBackend(&changed,TRUE,16666700));
-    changed=caps;changed.max_outstanding_presents=2;
+    changed=caps;changed.max_outstanding_presents=0;
     CHECK(!AgxwDisplayCapsMatchBackend(&changed,TRUE,16666700));
     changed=caps;changed.completion_source=APPLE_DISPLAY_COMPLETION_DCPEP_D589;
     changed.frame_period_ns=16666667;
@@ -206,11 +234,94 @@ static void run_empty_pending(const char *dir)
     FILE *f=fopen(path,"w");CHECK(f!=NULL);
     fprintf(f,"{\"case\":5,\"prior_id\":%u,\"restore_id\":%u,\"completed\":true,\"hardware_qualified\":false}\n",old_id,run.External.restore_id);fclose(f);
 }
+/* Q1-Q6: Windows calls once. A frame of the desktop is on its way (Q2) and
+ * each completion takes 44 ms, as on the J815. */
+enum {ONE_CALL=6,NEVER,REJECTED,CLOSED,CRASHED};
+static void run_one_call(const char *dir,unsigned what)
+{
+    static const struct scenario sc={0x80,1,1,1,-1,1,0,0,0};
+    static struct asi_direct_gate gate;
+    static J813S_RUN run;
+    struct apple_display_present_completion e;
+    uint64_t token=0,dva=0,refused=0,t0,took;
+    uint32_t id=0,retired=0;
+    unsigned submits,lose=0;
+    NTSTATUS status;
+    start_for_5d(&sc);serve(100000);
+    memset(&run,0,sizeof(run));run.Session=&session;J813sOwner=&run;
+    memset(&gate,0,sizeof(gate));memset(ext_expected,0,sizeof(ext_expected));
+    gate.arm=ASI_DIRECT_GATE_ARM_H;
+    CHECK(asi_direct_owner_init(&run.Owner,&session,&gate,&boot_scanout)==0);
+    CHECK(asi_direct_owner_attach_surface(&run.Owner,&session,&gate,SHADOW_PA,
+          FB_W,FB_H,FB_STRIDE)==0);
+    asi_direct_external_init(&run.External);
+    CHECK(asi_direct_external_acquire(&run.External,&session,&run.Owner)==0);
+    ext_expected[0].bytes=page_alloc((size_t)EXT_PAGES*PAGE);
+    ext_expected[0].seed=0xa6000000u;
+    for(uint32_t n=0;n<EXT_PAGES;n++) {
+        uint64_t pa=UINT64_C(0x10a00000000)+(uint64_t)(EXT_PAGES-n)*PAGE*2u;
+        uint32_t *words=(uint32_t *)(void *)(ext_expected[0].bytes+(size_t)n*PAGE);
+        ext_expected[0].pages[n]=pa;map_page(pa,(uint8_t *)(void *)words);
+        for(uint32_t w=0;w<PAGE/4u;w++)words[w]=ext_word(ext_expected[0].seed,n,w);
+    }
+    CHECK(asi_direct_external_map(&run.External,ext_expected[0].pages,EXT_PAGES,
+          FB_W,FB_H,FB_STRIDE,APPLE_DISPLAY_FMT_BGRA8888,&token,&dva)==0);
+    ext_expected[0].dva=dva;
+    sim.sc.vblank_us=44000u;
+    CHECK(external_submit(&run.External,token,run.Owner.saved_nits,&id)==0);
+    if(what==REJECTED) {
+        serve(50000);CHECK(asi_direct_external_event(&run.External,&e));
+        sim.sc.reject_submit=1;
+    }
+    if(what==NEVER)sim.hold_d590=1;
+    if(what==CLOSED)run.External.closed=1;
+    if(what==CRASHED)session.crashed=1;
+    submits=sim.submits_seen;display_runs=1;lost_us=record_writes=0;sleeps=0;
+    external_published_id=&run.External.restore_id;
+    t0=J813sNowUs(NULL);status=AppleDisplayDirectOwnerQuiesce();took=J813sNowUs(NULL)-t0;
+    CHECK(record_writes==0 && run.Dirty); /* Q5 */
+    CHECK(asi_direct_external_map(&run.External,ext_expected[0].pages,EXT_PAGES,
+          FB_W,FB_H,FB_STRIDE,APPLE_DISPLAY_FMT_BGRA8888,&refused,&dva)!=0 && !refused);
+    if(what==ONE_CALL) {
+        CHECK(status==STATUS_SUCCESS && run.External.restore_complete &&
+              run.External.current==0 && sim.submits_seen==submits+1u);
+        CHECK(took>=80000u && took<100000u && sleeps!=0);
+    } else {
+        CHECK(status==STATUS_DEVICE_BUSY && !run.External.restore_complete);
+        CHECK(asi_direct_external_unmap(&run.External,token)!=0);
+    }
+    if(what==NEVER) {
+        /* Q3: bounded; the same transaction ends when the answer comes. */
+        CHECK(took>=1000000u && took<1100000u && sim.submits_seen==submits);
+        sim.hold_d590=0;
+        CHECK(AppleDisplayDirectOwnerQuiesce()==STATUS_SUCCESS &&
+              sim.submits_seen==submits+1u);
+    }
+    if(what==REJECTED || what==CLOSED || what==CRASHED) /* Q4 */
+        CHECK(sleeps==0 && took<1000u &&
+              sim.submits_seen==submits+(what==REJECTED?1u:0u));
+    else {
+        CHECK(asi_direct_external_retired(&run.External,token,&retired)==0 && retired);
+        CHECK(asi_direct_external_unmap(&run.External,token)==0);
+        CHECK(AppleDisplayDirectOwnerTryStop()==0 && run.stops==1);
+        lose=1;
+    }
+    external_published_id=NULL;display_runs=0;
+    CHECK(sim.violations==0);
+    char path[1024];snprintf(path,sizeof(path),"%s/j813-quiesce-%u.result.json",dir,what);
+    FILE *f=fopen(path,"w");CHECK(f!=NULL);
+    fprintf(f,"{\"case\":%u,\"status\":%d,\"took_us\":%llu,\"sleeps\":%u,\"stopped\":%u,\"hardware_qualified\":false}\n",
+            what,status,(unsigned long long)took,sleeps,lose);fclose(f);
+    session.crashed=0;
+    for(uint32_t n=0;n<EXT_PAGES;n++)unmap_page(ext_expected[0].pages[n]);
+    free(ext_expected[0].bytes);memset(ext_expected,0,sizeof(ext_expected));
+}
 int main(int argc,char **argv)
 {
     CHECK(argc==2);
     for(unsigned i=0;i<5u;i++)run_quiesce(argv[1],i);
     run_empty_pending(argv[1]);
+    for(unsigned i=ONE_CALL;i<=CRASHED;i++)run_one_call(argv[1],i);
     /* Run the prior complete session/backend workflow through the same image. */
     return original_session_main(argc,argv);
 }

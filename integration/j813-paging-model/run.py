@@ -122,7 +122,12 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       'AgxwDirectWbMarksResetLocked', 'AgxwDirectWbMarkSetLocked', 'AgxwDirectWbMarkClearLocked',
                       'AgxwApertureRecordOwnerLocked', 'AgxwMapReplayDiffersLocked',
                       'AgxwRevokeFramesDeferredLocked', 'AgxwCopyPageTableSingleOwnerLocked',
-                      'AgxwFlushPublishedUserUatProcessLocked', 'AgxwUpdatePageTableCanSkipWalkedWaitLocked']
+                      'AgxwFlushPublishedUserUatProcessLocked', 'AgxwUpdatePageTableCanSkipWalkedWaitLocked',
+                      # Keep-table-page per VA range (FAILURE-MODES-keep-table-pages.md).
+                      'AgxwKeepTablePagesOn', 'AgxwKeptTableLossNoteLocked',
+                      'AgxwTableFramesNamedLocked', 'AgxwTableMayMoveLocked',
+                      'AgxwTablePagesSwapLocked', 'AgxwKeepTablePageLocked',
+                      'AgxwTableEntryKeepsLocked', 'AgxwUpdatePageTableTakesNothingLocked']
 # The real code taken from km/AppleAgxWddmProcess.c: SetRootPageTable and the process mark.
 PROCESS_FUNCTIONS = [
     'AgxwProcessLock', 'AgxwProcessUnlock', 'AgxwProcessFindLocked', 'AgxwProcessAdapterReady',
@@ -149,7 +154,8 @@ MEMORY_OPTIONAL_FUNCTIONS = [
 ]
 # Part 3, step 5: the display's removal pass, from km/AppleAgxWddmDisplay.c (the third program,
 # display-removal). Before ruling 3's fix the optional ones are absent; they then do nothing.
-DISPLAY_FUNCTIONS = ['AgxwDisplaySnapshotSlot', 'AgxwDisplaySurfaceSetActive', 'AgxwDisplayReleaseSurfacePages']
+DISPLAY_FUNCTIONS = ['AgxwDisplaySnapshotSlot', 'AgxwDisplaySurfaceSetActive', 'AgxwDisplayReleaseSurfacePages',
+                     'AgxwDisplayMpoStateForSlot', 'AgxwDisplayReleaseFlipSlot']
 DISPLAY_OPTIONAL_FUNCTIONS = [
     ('AgxwDisplayRevokeApertureRangeLocked', 'VOID AgxwDisplayRevokeApertureRangeLocked(PAGXW_ADAPTER A, SIZE_T F, SIZE_T P)'),
     ('AgxwDisplayEndApertureRevokeLocked', 'VOID AgxwDisplayEndApertureRevokeLocked(PAGXW_ADAPTER A)'),
@@ -314,6 +320,16 @@ def fence(tree, d, out, header):
            '#define HARNESS_NONBLOCKING_SHADOW_GATE %d' % (1 if 'NonBlockingShadowGate' in sub_adm else 0),
            '#include "fence-shim.h"']
     gen += defines(texts['c'], set(FENCE_COMPLETION_DEFINES))
+    if 'AgxwSubmitRun(' in sub_adm:
+        fns.append(function(sub_text, 'AgxwSubmitRun'))
+        gen += defines(sub_text, {'AGXW_SUBMIT_HEAP_WAIT_BUDGET_100NS'})
+        start = header.index('typedef enum _AGXW_VM_HEAP_RELIEF {')
+        gen.append(header[start:header.index(';', start) + 1])
+    if 'AgxwSubmitHeldWriteInsert(' in sub_text:    # flips held for queued writes
+        fns += [function(sub_text, n) for n in ('AgxwSubmitHeldWriteInsert', 'AgxwSubmitHeldWriteUnlink',
+                                                'AgxwSubmitHeldWritePrecedesFlip')]
+        gen += defines(sub_text, {'AGXW_HELD_WRITE_TARGETS'}) + [typedef(sub_text, 'AGXW_HELD_WRITE'),
+                                                                '#define HARNESS_HELD_WRITE 1']
     gen += [typedef(texts[f], n) for f, n in FENCE_TYPES if 'typedef struct _' + n + ' {' in texts[f]]
     gen += [prototype(f) for f in fns] + stubs + ['#include "fence-model.c"'] + fns + ['#include "fence-cases.c"']
     (out / 'gen-fence.c').write_text('\n'.join(gen) + '\n')
@@ -383,7 +399,13 @@ LOST_OPTIONAL_FUNCTIONS = ['AgxwG17rHaltLocked', 'AgxwG17rNoteWalkedLocked', 'Ag
                            'AgxwG17rSyncHeadNotifyLocked', 'AgxwG17rV27RecoverDiag',
                            'AgxwG17rVmHasStandardPrimaryInflight', 'AgxwG17rVmHasTimestampInflight',
                            'AgxwG17rDropAfterRecoveryLocked', 'AgxwG17rWritesOfFenceLocked',
-                           'AgxwG17rIdlePollLocked']
+                           'AgxwG17rIdlePollLocked',
+                           # The draw that waits for the shader helper page.
+                           'AgxwG17rHelperPageReadyLocked', 'AgxwG17rHelperHoldEndLocked',
+                           'AgxwG17rHelperHoldLocked', 'AgxwG17RenderProcessHeldLocked',
+                           'AgxwG17rFirstRenderRefusedLocked',
+                           # The memory speed floor's report after the last work.
+                           'AgxwG17rReportWorkEndLocked']
 LOST_TYPES = ['AGXW_G17R_PENDING_SUBMIT', 'AGXW_G17R_PARSED_CMD', 'AGXW_G17R_INFLIGHT_SLOT',
               'AGXW_G17R_VM', 'AGXW_G17R_TABLE', 'AGXW_LEAF_EDIT', 'AGXW_G17R_STATE',
               'AGXW_G17R_RECOVERY_RECORD', 'AGXW_G17R_HALT_CH1', 'AGXW_G17R_HALT_SNAPSHOT']
@@ -413,6 +435,9 @@ def lost(tree, d, out):
     m_contain = re.search(r'(?ms)^enum agxw_g17r_contain_site \{.*?^\};$', g17r)
     if m_contain:
         types.append(m_contain.group(0))
+    m_hold = re.search(r'(?ms)^typedef enum _AGXW_G17R_HELPER_HOLD \{.*?^\} AGXW_G17R_HELPER_HOLD;$', g17r)
+    if m_hold:
+        types.append(m_hold.group(0))
     if 'static volatile const AGXW_G17R_HALT_SNAPSHOT *g_AgxwLastHaltSnapPtr;' in g17r:
         types.append('static volatile const AGXW_G17R_HALT_SNAPSHOT *g_AgxwLastHaltSnapPtr;')
     sub_fn = function(g17r, 'AgxwG17RenderSubmitLocked')
@@ -665,7 +690,8 @@ def main():
     dcmd = ['/usr/bin/cc', '-std=c11', '-g', '-O1', '-Wall', '-Wno-unused-function', '-Wno-unused-variable',
             '-Wno-unused-parameter', '-Wno-missing-braces', '-fsanitize=address,undefined',
             '-fno-sanitize-recover=undefined', '-I', str(HERE), '-I', str(out), '-I', str(d / 'core'),
-            '-I', str(uat), '-I', str(bo), str(out / 'gen-display-removal.c'), '-o', str(out / 'display-removal')]
+            '-I', str(uat), '-I', str(bo), str(out / 'gen-display-removal.c'),
+            str(d / 'core/agxw_video_plane.c'), '-o', str(out / 'display-removal')]
     db = subprocess.run(dcmd, capture_output=True, text=True)
     (out / 'build-display-removal.log').write_text(' '.join(dcmd) + '\n' + db.stdout + db.stderr)
     if db.returncode != 0:

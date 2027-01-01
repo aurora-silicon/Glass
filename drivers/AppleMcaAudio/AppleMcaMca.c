@@ -58,14 +58,10 @@ NTSTATUS AppleMcaNcoSetRate(PNTASI_MCA_ADAPTER Adapter, ULONG Channel, ULONG64 R
     if (chan_off + NTASI_NCO_CHANNEL_REGSIZE > Adapter->MappedLength[NTASI_MCA_RES_NCO])
         return STATUS_INVALID_PARAMETER;
 
-    {
-        ULONG64 ref_hz = Adapter->IsT8103
-                             ? NTASI_NCO_T8103_REF_HZ
-                             : ((Adapter->NcoRefHz != 0u) ? Adapter->NcoRefHz
-                                                          : NTASI_NCO_J414S_REF_HZ);
-
-        rc = ntasi_nco_compute_rate_regs(&Adapter->NcoTables, ref_hz, Rate, &regs);
-    }
+    if (!Adapter->SocValidated || Adapter->Soc.nco_ref_hz == 0u)
+        return STATUS_NOT_SUPPORTED;
+    rc = ntasi_nco_compute_rate_regs(&Adapter->NcoTables, Adapter->Soc.nco_ref_hz,
+                                     Rate, &regs);
     if (rc != NTASI_NCO_OK)
         return STATUS_NOT_SUPPORTED;
 
@@ -114,39 +110,9 @@ VOID AppleMcaNcoDisable(PNTASI_MCA_ADAPTER Adapter, ULONG Channel)
 
 static ULONG AppleMcaPsForCluster(PNTASI_MCA_ADAPTER Adapter, ULONG Cluster)
 {
-    if (Adapter->IsT8103) {
-        switch (Cluster) {
-        case 0: return NTASI_MCA_T8103_PS_MCA0;
-        case 1: return NTASI_MCA_T8103_PS_MCA1;
-        case 2: return NTASI_MCA_T8103_PS_MCA2;
-        case 3: return NTASI_MCA_T8103_PS_MCA3;
-        default: return 0;
-        }
-    }
-    if (Adapter->J316s)
-        return Cluster < 3u ? NTASI_MCA_J316S_PS_MCA0 + Cluster * 8u : 0;
-    if (Adapter->IsT6031) {
-        switch (Cluster) {
-        case 0: return NTASI_MCA_T6031_PS_MCA0;
-        case 1: return NTASI_MCA_T6031_PS_MCA1;
-        case 2: return NTASI_MCA_T6031_PS_MCA2;
-        default: return 0;
-        }
-    }
-    if (Adapter->IsT6030) {
-        switch (Cluster) {
-        case 0: return NTASI_MCA_T6030_PS_MCA0;
-        case 1: return NTASI_MCA_T6030_PS_MCA1;
-        case 2: return NTASI_MCA_T6030_PS_MCA2;
-        default: return 0;
-        }
-    }
-    switch (Cluster) {
-    case 0: return NTASI_MCA_PS_MCA0;
-    case 1: return NTASI_MCA_PS_MCA1;
-    case 2: return NTASI_MCA_PS_MCA2;
-    default: return 0;
-    }
+    if (!Adapter->SocValidated)
+        return 0u;
+    return ntasi_mca_soc_ps_for_cluster(&Adapter->Soc, Cluster);
 }
 
 /*
@@ -302,6 +268,12 @@ NTSTATUS AppleMcaConfigureSpeakerLink(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRa
         0x05u, /* slots 0, 2 */
         0x0au, /* slots 1, 3 */
     };
+    static const ULONG mono_clusters[1] = {
+        NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT,
+    };
+    static const ULONG mono_masks[1] = {
+        0x01u, /* slot 0 */
+    };
     static const ULONG t8103_clusters[1] = {
         NTASI_MCA_T8103_SPEAKER_CLUSTER,
     };
@@ -309,22 +281,49 @@ NTSTATUS AppleMcaConfigureSpeakerLink(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRa
         0x03u,
     };
     const ULONG amp_count = AppleMcaTas2764AmpCount(Adapter);
-    const ULONG *clusters_used = Adapter->IsT8103 ? t8103_clusters : j414s_clusters;
-    const ULONG *tdm_masks = Adapter->IsT8103 ? t8103_masks
-                                              : (amp_count == 4u ? quad_masks : j414s_masks);
-    const ULONG cluster_count = Adapter->IsT8103 ? 1u : 2u;
+    const ULONG *clusters_used;
+    const ULONG *tdm_masks;
+    ULONG cluster_count;
     const ULONG bclk_ratio = Adapter->IsT8103 ? NTASI_MCA_J414S_BCLK_RATIO_PRIMARY
                                               : NTASI_MCA_J414S_BCLK_RATIO_SECONDARY;
-    const ULONG tdm_chans = Adapter->IsT8103 ? NTASI_TAS5770_J313_AMP_COUNT
-                                             : (amp_count / 2u);
-    const ULONG dma_chans = Adapter->IsT8103 ? NTASI_TAS5770_J313_AMP_COUNT
-                                             : amp_count;
+    ULONG tdm_chans;
+    ULONG dma_chans;
     PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
     PVOID sw = Adapter->Mapped[NTASI_MCA_RES_MCA_SWITCH];
     ULONG i;
 
     if (clusters == NULL || sw == NULL)
         return STATUS_DEVICE_NOT_READY;
+
+    if (Adapter->IsT8103) {
+        clusters_used = t8103_clusters;
+        tdm_masks = t8103_masks;
+        cluster_count = 1u;
+        tdm_chans = NTASI_TAS5770_J313_AMP_COUNT;
+        dma_chans = NTASI_TAS5770_J313_AMP_COUNT;
+    } else if (!Adapter->SpeakerBoardVerified || amp_count == 0u) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    } else if (amp_count == 1u) {
+        clusters_used = mono_clusters;
+        tdm_masks = mono_masks;
+        cluster_count = 1u;
+        tdm_chans = 1u;
+        dma_chans = 1u;
+    } else if (amp_count == 4u) {
+        clusters_used = j414s_clusters;
+        tdm_masks = quad_masks;
+        cluster_count = 2u;
+        tdm_chans = 2u;
+        dma_chans = 4u;
+    } else if (amp_count == 6u) {
+        clusters_used = j414s_clusters;
+        tdm_masks = j414s_masks;
+        cluster_count = 2u;
+        tdm_chans = 3u;
+        dma_chans = amp_count;
+    } else {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
 
     for (i = 0; i < cluster_count; i++) {
         ULONG cl = clusters_used[i];

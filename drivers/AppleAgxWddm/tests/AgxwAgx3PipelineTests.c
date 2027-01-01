@@ -13,6 +13,7 @@
 #include "agxw_agx3_translate.h"
 #include "agxw_agx3_uapi.h"
 #include "agxw_kernel_uat.h"
+#include "../../../tests/image_pointers.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1474,8 +1475,8 @@ static void test_compute_matrix_descriptor_and_sksm(void)
     check(rd32(desc, 0x748u) == ((40u * 12u) << 16 | 40u),
           "matrix desc: plain register header encodes 40 regs");
     check(rd32(desc, 0x40u + 10u * 12u) == 0x1a458u &&
-              rd64(desc, 0x40u + 10u * 12u + 4u) == UINT64_C(0x10c08860),
-          "matrix desc: 25G76 descriptor_flag_60a=0 encodes 0x10c08860");
+              rd64(desc, 0x40u + 10u * 12u + 4u) == UINT64_C(0x14c08a60),
+          "matrix desc: the single-cluster parts dispatch with 0x14c08a60");
     check(rd32(desc, 0x40u + 22u * 12u) == 0x107a1u &&
               rd64(desc, 0x40u + 22u * 12u + 4u) == UINT64_C(0xff0000),
           "matrix desc: plain 0x107a1 omits bit 25");
@@ -1508,6 +1509,34 @@ static void test_compute_matrix_descriptor_and_sksm(void)
     check((rd64(sksm_plain.bytes, 0u) & (UINT64_C(1) << 63)) == 0u &&
               (rd64(sksm_mat.bytes, 0u) & (UINT64_C(1) << 63)) != 0u,
           "matrix desc: SKSM flag_bit63 set only when matrix_ops!=0");
+
+    /* T8140 A18 Pro (g17p_regs=1, m5_graph=0) must NOT receive base-M5 single-cluster
+     * descriptor extensions or event_mask[1] pool holds, while base M5 (g17p_regs=0,
+     * m5_graph=0) keeps them. */
+    {
+        struct agxw_g17_compute_owner g17p_owner = owner;
+        struct agxw_g17_sksm_prepared sksm_m5, sksm_g17p;
+        g17p_owner.g17p_regs = 1u;
+        g17p_owner.num_clusters = 1u;
+        g17p_owner.cores_per_cluster = 6u;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.control_stream_base = UINT64_C(0x1000100000);
+        cmd.control_stream_end = UINT64_C(0x1000100030);
+        cmd.control_stream_terminator = UINT64_C(0x100010002c);
+        check(agxw_g17_compute_encode_descriptor_object(desc, &g17p_owner, &cmd, 2u) == 0,
+              "g17p desc: A18 Pro encode succeeded");
+        check(rd32(desc, 0x748u) == ((36u * 12u) << 16 | 36u),
+              "g17p desc: A18 Pro register header encodes 36 regs");
+        check(rd64(desc, 4u) == 0u && rd32(desc, 0xf70u) == 0u &&
+                  rd64(desc, 0xfb2u + 0x21u) == 1u && desc[0xfb2u + 0x09u + 2u] == 0u,
+              "g17p desc: A18 Pro keeps submit_sequence=0, work_ordinal=0, completion_identity=1");
+        check(agxw_g17_compute_prepare_entry_slot_ex(2u, 0u, 0u, &owner, &sksm_m5) == 0 &&
+                  rd64(sksm_m5.bytes, 0x130u) == (UINT64_C(1) << owner.context_id),
+              "m5 sksm: base M5 sets event_mask[1] bit for context");
+        check(agxw_g17_compute_prepare_entry_slot_ex(2u, 0u, 0u, &g17p_owner, &sksm_g17p) == 0 &&
+                  rd64(sksm_g17p.bytes, 0x130u) == 0u,
+              "g17p sksm: A18 Pro omits base-M5 event_mask[1] hold");
+    }
 
     free(sigs);
     free(desc);
@@ -1828,7 +1857,75 @@ static void test_layered_render_and_zls(void)
                   &prof_p, &prof_c, &out_p, &out_c, usc_req) == 0 &&
                   out_p.aux_fb_flags == UINT64_C(0x14c000),
               "M5 reference render with DBIAS_IS_INT propagates bit 18 into aux_fb_flags");
+
+        /* 5. Multisample passes: what a tile holds decides, not the sample
+         * count alone. */
+        {
+            static const struct
+            {
+                uint8_t samples, utile_width, utile_height, sample_size;
+                uint64_t positions;
+                uint64_t allocation; /* 0: refused */
+            } ms[] = {
+                {2u, 32u, 32u, 8u, 0x44ccu, 0x20000u},
+                {2u, 16u, 16u, 120u, 0x44ccu, 0x40000u},
+                {4u, 32u, 16u, 8u, UINT64_C(0xeaa26e26), 0x40000u},
+                {4u, 16u, 16u, 64u, UINT64_C(0xeaa26e26), 0x40000u},
+                {8u, 16u, 16u, 8u, UINT64_C(0x1ffb71d3359db759), 0x40000u},
+                {8u, 16u, 16u, 32u, UINT64_C(0x0123456789abcdef), 0x40000u},
+                {8u, 32u, 16u, 8u, UINT64_C(0x1ffb71d3359db759), 0u}, /* 4096 samples */
+                {8u, 16u, 16u, 40u, UINT64_C(0x1ffb71d3359db759), 0u}, /* 80 KiB */
+                {4u, 32u, 32u, 8u, UINT64_C(0xeaa26e26), 0u},          /* 4096 samples */
+                {2u, 16u, 16u, 12u, 0x44ccu, 0u},                      /* not whole units */
+                {16u, 16u, 16u, 8u, 0u, 0u},
+            };
+            int ok = 1;
+
+            for (size_t i = 0; i < sizeof(ms) / sizeof(ms[0]); i++)
+            {
+                int status;
+
+                build_render_cmd(raw_cmd, 64u, 64u, 1u, ms[i].samples, UINT64_C(0x1000100000));
+                raw_cmd[0x9cu] = ms[i].utile_width;
+                raw_cmd[0x9du] = ms[i].utile_height;
+                raw_cmd[0x9fu] = ms[i].sample_size;
+                wr64(raw_cmd, 0x80u, ms[i].positions);
+                memset(&out_p, 0, sizeof(out_p));
+                memset(&out_c, 0, sizeof(out_c));
+                status = agxw_g17_translate_render(raw_cmd, sizeof(raw_cmd), NULL, NULL,
+                                                   &full_space, &prof_p, &prof_c, &out_p, &out_c,
+                                                   usc_req);
+                if (ms[i].allocation == 0u)
+                    ok &= status != 0;
+                else
+                    ok &= status == 0 && out_p.tib_blocks == ms[i].allocation &&
+                          out_p.multisample_control == ms[i].positions &&
+                          (1u << (out_p.utile_config & 3u)) == ms[i].samples;
+            }
+            check(ok, "M5 multisample passes follow the tile's sample and byte limits");
+        }
     }
+
+    /* 6. Eight samples of D32F make a 32 byte element: 16 KiB hold 32x16. */
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.width = 64u;
+    cmd.height = 64u;
+    cmd.layers = 1u;
+    cmd.samples = 8u;
+    cmd.depth_dimensions = 63u | (63u << 16);
+    cmd.zls_control = 0x88000u;
+    cmd.depth_clear = 0x3f800000u;
+    cmd.depth.base = bounds[0] + bounds[1] - 0x20000u;
+    check(agxw_g17_validate_m5_reference_depth(&cmd, &space) == 0,
+          "ZLS admits 64x64 D32F at eight samples in 128 KiB");
+    cmd.depth.base += 0x80u;
+    check(agxw_g17_validate_m5_reference_depth(&cmd, &space) != 0,
+          "ZLS refuses eight samples of depth past the end of the mapping");
+    cmd.depth.base = bounds[0];
+    cmd.depth.compression_base = bounds[0] + 0x20000u;
+    cmd.zls_control = 0x88044u;
+    check(agxw_g17_validate_m5_reference_depth(&cmd, &space) == AGXW_G17_TRANSLATE_ZLS_FIELDS,
+          "ZLS refuses compressed depth at eight samples");
 }
 
 /* A desktop's order: a dispatch opens the job, the first render installs the
@@ -2333,6 +2430,164 @@ static void test_recover_compute_install(void)
     recover_end(&c);
 }
 
+/* ---- A driver update without a restart (FAILURE-MODES-live-update.md) ---- */
+
+/* The updated driver: its own callbacks, address space and context. */
+struct next_driver
+{
+    struct test_env *e;
+    struct agxw_kernel_uat_mapper vm;
+    uint32_t allocations;
+    uint32_t reads;
+};
+
+static int next_allocate(void *ctx, uint32_t purpose, uint64_t bytes, struct agxw_g17_job_memory *out)
+{
+    struct next_driver *d = (struct next_driver *)ctx;
+    d->allocations++;
+    return job_allocate(d->e, purpose, bytes, out);
+}
+
+static int next_read_physical(void *ctx, uint64_t pa, void *out, uint32_t bytes)
+{
+    struct next_driver *d = (struct next_driver *)ctx;
+    d->reads++;
+    return test_read_physical(d->e, pa, out, bytes);
+}
+
+/* A client of the updated driver: the same buffers at the same addresses, in
+ * page tables of its own, published for the job's context. */
+static int next_client(struct next_driver *d, struct agxw_g17_job_vm *vm)
+{
+    static const uint64_t buffers[] = {UINT64_C(0x1000100000), UINT64_C(0x1000104000),
+                                       UINT64_C(0x1000180000), UINT64_C(0x10002d8000),
+                                       UINT64_C(0x10000170000), RECOVER_CDM_VA};
+    static const struct ntasi_agx_uat_params geom = {42, 42};
+    static const struct ntasi_agx_uat_prot rw = {1, 2, 1, 0, 2, 0, 1};
+    struct agxw_kernel_uat_ops uops = {d->e, uat_alloc_page, uat_free_page,
+                                       uat_read64, uat_write64, uat_barrier, NULL};
+    struct ntasi_agx_uat_path_snapshot journal[1];
+    struct agxw_kernel_uat_page root, empty;
+
+    if (uat_alloc_page(d->e, 0u, &root) != 0 || uat_alloc_page(d->e, 0u, &empty) != 0)
+        return -1;
+    agxw_kernel_uat_init(&d->vm, &uops);
+    if (agxw_kernel_uat_configure_geometry(&d->vm, &root, &empty, UINT64_C(0x4000),
+                                           (UINT64_C(1) << 42) - UINT64_C(0x8000), &geom) != 0)
+        return -1;
+    for (size_t i = 0; i < sizeof(buffers) / sizeof(buffers[0]); i++)
+    {
+        uint64_t pa = 0u, pte = 0u;
+        if (agxw_kernel_uat_translate(&d->e->user_vm, buffers[i], &pa, &pte) != 0 ||
+            agxw_kernel_uat_map_pages(&d->vm, buffers[i], &pa, 1u, &rw, journal, 1u) != 0)
+            return -1;
+    }
+    vm->mapper = &d->vm;
+    vm->context = TEST_CTX;
+    vm->ttb0 = root.physical_address | 1u | ((uint64_t)TEST_CTX << 48);
+    vm->ttb1 = empty.physical_address | 1u | ((uint64_t)TEST_CTX << 48);
+    wr64(d->e->ttbs, (size_t)TEST_CTX * 16u, vm->ttb0);
+    wr64(d->e->ttbs, (size_t)TEST_CTX * 16u + 8u, vm->ttb1);
+    return 0;
+}
+
+static int refused_untouched(struct agxw_g17_job *job, struct agxw_g17_job *copy)
+{
+    memcpy(copy, job, sizeof(*copy));
+    return agxw_g17_job_handover_detach(job) == AGXW_G17_JOB_ERR_STATE &&
+           memcmp(copy, job, sizeof(*copy)) == 0;
+}
+
+/* U9-U11, U18, U19, U21: a job with draws and dispatches behind it goes from
+ * driver to driver, twice, and its generations go on. */
+static void test_handover_between_drivers(void)
+{
+    struct agxw_g17_job *copy = (struct agxw_g17_job *)malloc(sizeof(*copy));
+    struct next_driver *d[2] = {(struct next_driver *)calloc(1u, sizeof(struct next_driver)),
+                                (struct next_driver *)calloc(1u, sizeof(struct next_driver))};
+    struct agxw_g17_job_ops ops;
+    struct agxw_g17_job_vm vm;
+    struct recover_case c;
+    struct test_env *e;
+    uint64_t empty = 0u;
+
+    check(copy != NULL && d[0] != NULL && d[1] != NULL && recover_begin(&c, 1) == 0,
+          "handover: a job with both queues in use");
+    e = c.e;
+    if (copy == NULL || d[0] == NULL || d[1] == NULL || e == NULL ||
+        env_alloc(e, TEST_PAGE, &empty) == NULL)
+        return;
+    empty |= 1u | ((uint64_t)TEST_CTX << 48);
+    d[0]->e = d[1]->e = e;
+    check(refused_untouched(&e->job, copy), "handover U19: a client's root is published: refused");
+    for (uint32_t n = 0u; n < 2u; n++)
+    {
+        const uint64_t root = rd64(e->ttbs, (size_t)TEST_CTX * 16u);
+        const uint32_t pb = e->job.ops.pb_block_count, low = e->job.ops.doorbell_low;
+
+        check(recover_submit_draw(&c) == 0, "handover: a draw is in flight");
+        wr64(e->ttbs, (size_t)TEST_CTX * 16u, empty);
+        check(refused_untouched(&e->job, copy), "handover U9: work in flight: refused");
+        wr64(e->ttbs, (size_t)TEST_CTX * 16u, root);
+        fw_complete_gen(e, c.draw, 1, 3000u, 3100u, 3200u, 3300u);
+        check(agxw_g17_job_service(&e->job, &c.tag) == AGXW_G17_JOB_SERVICE_RETIRED,
+              "handover: the draw retired");
+        wr64(e->ttbs, (size_t)TEST_CTX * 16u, empty);
+        e->job.doorbell_pending = 1u;
+        check(refused_untouched(&e->job, copy), "handover U9: a doorbell owed: refused");
+        e->job.doorbell_pending = 0u;
+
+        memset(&ops, 0, sizeof(ops));
+        ops.context = d[n];
+        ops.allocate = next_allocate;
+        ops.read_physical = next_read_physical;
+        ops.pb_block_count = AGXW_G17_JOB_PB_BLOCKS_MAX;
+        ops.doorbell_low = 0x9u;
+        check(agxw_g17_job_handover_adopt(&e->job, &e->boot, &ops, e->gfx_data) ==
+                  AGXW_G17_JOB_ERR_STATE,
+              "handover U13: a job that still has a driver is not taken");
+        check(agxw_g17_job_handover_detach(&e->job) == 0, "handover: the last driver lets go");
+        check(image_pointer(&e->job, sizeof(e->job), e, sizeof(*e)) == SIZE_MAX &&
+                  image_pointer(&e->job, sizeof(e->job), &c, sizeof(c)) == SIZE_MAX &&
+                  image_pointer(&e->job, sizeof(e->job), d[!n], sizeof(*d[!n])) == SIZE_MAX,
+              "handover U11: no pointer into the last driver, its context or a command");
+
+        ops.allocate = NULL;
+        check(agxw_g17_job_handover_adopt(&e->job, &e->boot, &ops, e->gfx_data) ==
+                  AGXW_G17_JOB_ERR_ARGUMENT,
+              "handover: a driver that cannot allocate is refused");
+        ops.allocate = next_allocate;
+        check(agxw_g17_job_handover_adopt(&e->job, &e->boot, &ops, e->gfx_data) == 0,
+              "handover: the updated driver takes the job");
+        check(e->job.ops.pb_block_count == pb && e->job.ops.doorbell_low == low,
+              "handover U18: the job keeps what shaped it");
+        check(agxw_g17_job_submit(&e->job, c.render, sizeof(c.render), 0x9999u, NULL) != 0 &&
+                  !e->job.faulted,
+              "handover: without a client nothing is submitted, and nothing breaks");
+        check(agxw_g17_job_handoff_ready(&e->job) == 1 && next_client(d[n], &vm) == 0 &&
+                  agxw_g17_job_handoff(&e->job, &vm) == 0,
+              "handover: the first client of the updated driver gets the job");
+        /* The last driver's clients and memory are gone. */
+        memset(&e->user_vm, 0, sizeof(e->user_vm));
+        if (n != 0u)
+            memset(d[0], 0, sizeof(*d[0]));
+        check(recover_usable(&c, 1) && d[n]->reads != 0u,
+              "handover: the next draw and dispatch run and retire");
+        build_render_cmd(c.render, (uint16_t)(1024u + 512u * n), 1024u, 1u, 1u,
+                         UINT64_C(0x1000100000));
+        check(recover_usable(&c, 1) && d[n]->allocations != 0u,
+              "handover: a larger target gets its memory from the updated driver");
+        check(submissions_counted(e, c.draw, c.dispatch) && !e->job.faulted,
+              "handover: both allocators count on");
+        /* Where the next round finds the clients' buffers. */
+        e->user_vm = d[n]->vm;
+    }
+    recover_end(&c);
+    free(d[0]);
+    free(d[1]);
+    free(copy);
+}
+
 int main(void)
 {
     test_memory_plan();
@@ -2354,6 +2609,7 @@ int main(void)
     test_recover_again();
     test_recover_compute_install();
     test_layered_render_and_zls();
+    test_handover_between_drivers();
     if (g_failures != 0)
     {
         fprintf(stderr, "agxw-g17-pipeline: FAILED (%d/%d checks failed)\n", g_failures, g_checks);

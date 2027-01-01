@@ -4,8 +4,8 @@
  *
  * Binds ROOT\AURORA_USB4NET and attaches to \Device\AppleUsb4 via the kernel-mode
  * direct-call interface (IOCTL_APPLE_USB4_NET_GET_IFACE) so Ethernet frames flow
- * directly across ACIO NHI Data Ring 1 at up to 40 Gbps (talking natively to macOS
- * Thunderbolt Bridge / Linux thunderbolt-net).
+ * directly across ACIO NHI Data Ring 1 at up to 80 Gbps (TB5 Gen4; talking
+ * natively to macOS Thunderbolt Bridge / Linux thunderbolt-net).
  */
 
 #define NDIS_MINIPORT_DRIVER 1
@@ -14,6 +14,8 @@
 #include <ndis.h>
 #include <stdint.h>
 
+#include "../../common/adt/AppleAdtWin.h"
+#include "../AppleUsb4/AppleUsb4IdentityCore.h"
 #include "../AppleUsb4/AppleUsb4Ioctl.h"
 
 #define USB4NET_TAG                 'N4bU'
@@ -25,7 +27,8 @@
 #define USB4NET_RX_POOL_COUNT       512u
 #define USB4NET_RX_BATCH_MAX        64u
 #define USB4NET_MAX_MCAST           32u
-#define USB4NET_MAX_LINK_SPEED_BPS  40000000000ULL /* 40 Gbps */
+#define USB4NET_MAX_LINK_SPEED_BPS  80000000000ULL /* 80 Gbps (TB5 Gen4) */
+#define USB4NET_VENDOR_ID           0x00415552u    /* Generic Aurora ("AUR") vendor ID */
 
 #define USB4NET_LOG(_lvl, _fmt, ...) \
     DbgPrintEx(DPFLTR_IHVNETWORK_ID, (_lvl), "AppleUsb4Net: " _fmt, ##__VA_ARGS__)
@@ -157,7 +160,7 @@ static const NDIS_OID gSupportedOids[] = {
  * AppleUsb4.sys Direct-Call Binding
  * ------------------------------------------------------------------------- */
 
-static BOOLEAN BindUsb4Interface(PUSB4NET_ADAPTER Adp)
+static BOOLEAN BindUsb4Interface(PUSB4NET_ADAPTER Adp, BOOLEAN BeforeNdisRegister)
 {
     if (Adp->Bound) {
         return TRUE;
@@ -177,11 +180,16 @@ static BOOLEAN BindUsb4Interface(PUSB4NET_ADAPTER Adp)
         return FALSE;
     }
 
+    /* Before NDIS caches our MAC in MiniportInitializeEx, adopt AppleUsb4's
+     * SoC-derived hardware MAC; after NDIS has already registered our MAC,
+     * push CurrentMac to AppleUsb4 so TBIP_LOGIN_RESPONSE matches NDIS. */
     APPLE_USB4_NET_INTERFACE iface;
     RtlZeroMemory(&iface, sizeof(iface));
+    PVOID inBuf = BeforeNdisRegister ? NULL : (PVOID)Adp->CurrentMac;
+    ULONG inLen = BeforeNdisRegister ? 0u : 6u;
     st = ZwDeviceIoControlFile(h, NULL, NULL, NULL, &iosb,
                                IOCTL_APPLE_USB4_NET_GET_IFACE,
-                               NULL, 0, &iface, sizeof(iface));
+                               inBuf, inLen, &iface, sizeof(iface));
     if (!NT_SUCCESS(st) ||
         iface.Version != APPLE_USB4_NET_IFACE_VERSION ||
         iface.Size != sizeof(iface) ||
@@ -194,13 +202,15 @@ static BOOLEAN BindUsb4Interface(PUSB4NET_ADAPTER Adp)
     Adp->Iface = iface;
     Adp->Bound = TRUE;
 
-    uint8_t mac[6] = { 0 };
-    BOOLEAN conn = FALSE;
-    uint32_t gbps = 0;
-    if (Adp->Iface.QueryLink(Adp->Iface.Context, &conn, &gbps, mac) &&
-        (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) != 0) {
-        RtlCopyMemory(Adp->PermanentMac, mac, 6u);
-        RtlCopyMemory(Adp->CurrentMac, mac, 6u);
+    if (BeforeNdisRegister) {
+        uint8_t mac[6] = { 0 };
+        BOOLEAN conn = FALSE;
+        uint32_t gbps = 0;
+        if (Adp->Iface.QueryLink(Adp->Iface.Context, &conn, &gbps, mac) &&
+            (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) != 0) {
+            RtlCopyMemory(Adp->PermanentMac, mac, 6u);
+            RtlCopyMemory(Adp->CurrentMac, mac, 6u);
+        }
     }
 
     USB4NET_LOG(DPFLTR_INFO_LEVEL, "bound to \\Device\\AppleUsb4 (mac=%02x:%02x:%02x:%02x:%02x:%02x)\n",
@@ -627,7 +637,7 @@ static VOID Usb4NetWorkerThread(PVOID Context)
         BOOLEAN dispOff = InterlockedCompareExchange(&adp->DisplayOff, 0, 0) != 0;
 
         if (!adp->Bound) {
-            if (!BindUsb4Interface(adp)) {
+            if (!BindUsb4Interface(adp, FALSE)) {
                 NTSTATUS ws = KeWaitForMultipleObjects(
                     2, waitObjects, WaitAny, Executive, KernelMode, FALSE,
                     dispOff ? NULL : &slowDelay, NULL);
@@ -717,20 +727,25 @@ static NDIS_STATUS MiniportInitializeEx(
     adp->Paused = 1;
     adp->PacketFilter = NDIS_PACKET_TYPE_DIRECTED | NDIS_PACKET_TYPE_BROADCAST | NDIS_PACKET_TYPE_MULTICAST;
 
-    /* Default locally administered MAC (updated from AppleUsb4 on bind) */
-    adp->PermanentMac[0] = 0x22u;
-    adp->PermanentMac[1] = 0xA0u;
-    adp->PermanentMac[2] = 0x60u;
-    adp->PermanentMac[3] = 0x31u;
-    adp->PermanentMac[4] = 0x02u;
-    adp->PermanentMac[5] = 0x40u;
+    /* Derive per-machine locally-administered MAC from live ADT (updated from
+     * AppleUsb4 on bind; falls back to generic Aurora locally-administered MAC). */
+    {
+        APPLE_USB4_IDENTITY machineId;
+        APPLE_ADT_WIN_MAP adtMap;
+        RtlZeroMemory(&machineId, sizeof(machineId));
+        if (AppleAdtWinMapLive(&adtMap)) {
+            (void)AppleUsb4QueryAdtIdentity(adtMap.Bytes, adtMap.Size, &machineId);
+            AppleAdtWinUnmap(&adtMap);
+        }
+        AppleUsb4DerivePortMac(&machineId, machineId.ChipId, machineId.BoardId, 0u, adp->PermanentMac);
+    }
     RtlCopyMemory(adp->CurrentMac, adp->PermanentMac, 6u);
 
     KeInitializeEvent(&adp->StopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&adp->WakeEvent, SynchronizationEvent, FALSE);
 
     /* Opportunistic bind before reporting MAC to NDIS */
-    (void)BindUsb4Interface(adp);
+    (void)BindUsb4Interface(adp, TRUE);
 
     if (!NT_SUCCESS(AllocRxPool(adp))) {
         UnbindUsb4Interface(adp);
@@ -1072,14 +1087,14 @@ static NDIS_STATUS MiniportOidRequest(NDIS_HANDLE MiniportAdapterContext, PNDIS_
             u32Val = USB4NET_RX_POOL_COUNT * USB4NET_RX_BUF_SIZE;
             break;
         case OID_GEN_LINK_SPEED: {
-            ULONG speed100bps = adp->LinkConnected
-                                    ? (ULONG)((adp->LinkSpeedGbps ? adp->LinkSpeedGbps : 20u) * 10000000u)
-                                    : 0u;
-            u32Val = speed100bps;
+            ULONG64 speed100bps = adp->LinkConnected
+                                      ? ((ULONG64)(adp->LinkSpeedGbps ? adp->LinkSpeedGbps : 20u) * 10000000ULL)
+                                      : 0ULL;
+            u32Val = (speed100bps > (ULONG64)MAXULONG) ? MAXULONG : (ULONG)speed100bps;
             break;
         }
         case OID_GEN_VENDOR_ID:
-            u32Val = 0x00A06031u;
+            u32Val = USB4NET_VENDOR_ID;
             break;
         case OID_GEN_VENDOR_DESCRIPTION:
             src = vendorDesc;

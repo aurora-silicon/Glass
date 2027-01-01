@@ -134,6 +134,36 @@ ntasi_apple_nvme_scsi_policy_init(
     return NTASI_APPLE_NVME_POLICY_OK;
 }
 
+bool
+ntasi_apple_nvme_scsi_policy_hiber_ranges(
+    struct ntasi_apple_nvme_scsi_policy *policy,
+    const char *arguments)
+{
+    static const char prefix[] = "hiber_ranges=";
+    const size_t skip = sizeof(prefix) - 1;
+    const char *cursor = arguments;
+
+    if (policy == NULL)
+        return false;
+    while (cursor != NULL && *cursor != '\0') {
+        const char *end = strchr(cursor, ';');
+        size_t length = end == NULL ? strlen(cursor) : (size_t)(end - cursor);
+
+        if (token_starts_with(cursor, length, prefix)) {
+            /* One verified partition. Never override readonly, a live
+             * write_ranges fence or a previous hiber_ranges token. */
+            if (policy->read_only || policy->read_only_required ||
+                policy->write_range_count != 0 ||
+                !parse_lba_ranges(cursor + skip, length - skip,
+                                  policy->write_ranges, &policy->write_range_count) ||
+                policy->write_range_count != 1)
+                return false;
+        }
+        cursor = end == NULL ? NULL : end + 1;
+    }
+    return true;
+}
+
 uint32_t
 ntasi_apple_nvme_queue_depth_argument(
     const char *arguments,

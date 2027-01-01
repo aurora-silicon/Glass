@@ -44,6 +44,8 @@ enum ntasi_agx_vm_heap_status {
     NTASI_AGX_VM_HEAP_ERR_HEAP = -2,
     NTASI_AGX_VM_HEAP_ERR_CAPACITY = -3,
     NTASI_AGX_VM_HEAP_ERR_STATE = -4,
+    /* Heap pressure, distinct from exceeding a single transaction's limit. */
+    NTASI_AGX_VM_HEAP_ERR_FULL = -5,
 };
 
 struct ntasi_agx_vm_heap_class_info {

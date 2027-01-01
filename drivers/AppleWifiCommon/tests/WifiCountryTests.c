@@ -300,6 +300,16 @@ TestBandPlanAndCentauriCmd19(void)
     }
     Check(saw12 && ch12Passive, "world scan plan marks ch 12 passive");
 
+    /* Center frequency math across 2.4 / 5 / 6 GHz (including 6 GHz ch 2 = 5935 MHz). */
+    Check(AppleWifiChannelCenterMhz(APPLE_WIFI_REG_BAND_24GHZ, 1u) == 2412u, "2.4 GHz ch 1");
+    Check(AppleWifiChannelCenterMhz(APPLE_WIFI_REG_BAND_24GHZ, 14u) == 2484u, "2.4 GHz ch 14");
+    Check(AppleWifiChannelCenterMhz(APPLE_WIFI_REG_BAND_5GHZ, 36u) == 5180u, "5 GHz ch 36");
+    Check(AppleWifiChannelCenterMhz(APPLE_WIFI_REG_BAND_6GHZ, 2u) == 5935u, "6 GHz ch 2 = 5935 MHz");
+    Check(AppleWifiChannelCenterMhz(APPLE_WIFI_REG_BAND_6GHZ, 1u) == 5955u, "6 GHz ch 1 = 5955 MHz");
+    Check(AppleWifiChannelCenterMhz(APPLE_WIFI_REG_BAND_6GHZ, 233u) == 7115u, "6 GHz ch 233 = 7115 MHz");
+    Check(AppleWifiChannelCenterMhz(APPLE_WIFI_REG_BAND_6GHZ, 0u) == 0u, "6 GHz ch 0 rejected");
+    Check(AppleWifiChannelCenterMhz(3u, 1u) == 0u, "invalid band rejected");
+
     /* Centauri command 19 (getChannelList) parser:
      * entries:
      *   ch 1   band 0 width 0 (20 MHz), flags 0

@@ -47,8 +47,9 @@
  * D9.  The D0 exit (hibernate, shutdown) while held. The park stops the worker first, then leaves
  *      the hold itself (no other owner runs then), then drops the session as before.
  * D10. Twice in a row. A hold while held, or a release while not held, does nothing.
- * D11. Unproven on this hardware. The DcpExtSocSleep driver parameter turns it on; without it no
- *      engine holds and the roles never vote, so the SoC never sleeps: as before.
+ * D11. A Mac whose Aura never sleeps the SoC, or a user who does not want it. On only where Aura
+ *      is set up for it, or as the driver parameter DcpExtSocSleep says (gate failure mode 30).
+ *      Off: no engine holds and the roles never vote, so the SoC never sleeps: as before.
  * D12. The AV audio side. A held engine has no sink, so AppleDpAudio has nothing to play; its power
  *      hold request still ends the hold (D5) and keeps the next hold back for that round.
  *
@@ -157,8 +158,9 @@ bool ntasi_dext_port_has_dp_sink(uint32_t present, uint32_t dp_conn,
 /*
  * Debounce a low Type-C HPD level while streaming: AppleTypeC refreshes its
  * snapshot every 250 ms (PollTicks), so only distinct PollTicks count toward
- * the 3-tick threshold (~0.5-0.75 s). Present != 1 or DpConn == 0 tears down
- * immediately.
+ * the 3-tick threshold (~0.5-0.75 s). Present == 0 or DpConn == 0 tears down
+ * immediately (Present == 2 is a proxy-shared port whose ATCPHY supports DP
+ * Alt Mode while leaving USB2/PIPE untouched for Aura).
  */
 struct ntasi_dext_unplug {
     bool     has_tick;

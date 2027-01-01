@@ -105,6 +105,11 @@ typedef struct _AGXW_PAGE_TABLE_TWIN_RECORD {
     PHYSICAL_ADDRESS PhysicalAddress;
     ULONG State;
     PAGXW_PAGE_TABLE_SHADOW OwnerShadow;
+    /* The page is kept for this process's table of one range: the range's
+     * address, with the level of the entry that names the table in the low
+     * bits. NULL: kept for nobody. */
+    HANDLE KeptProcess;
+    uint64_t KeptRange;
 } AGXW_PAGE_TABLE_TWIN_RECORD, *PAGXW_PAGE_TABLE_TWIN_RECORD;
 
 typedef struct _AGXW_PAGE_TABLE_TWIN_SLAB {
@@ -332,6 +337,7 @@ BOOLEAN AgxwMappingIsAllocationLocked(
     PAGXW_ADAPTER Adapter, const AGXW_APERTURE_MAPPING *Mapping, HANDLE Allocation, uint64_t Stamp);
 ULONG AgxwFramesSortUnique(uint64_t *Frames, ULONG Count);
 BOOLEAN AgxwPagingGpuDeadLocked(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwKeepTablePagesOn(PAGXW_ADAPTER Adapter);
 VOID AgxwPagingChangeEndLocked(
     PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Kind, ULONG Changed, UINT Operation,
     UINT Level, uint64_t Va);
@@ -339,7 +345,10 @@ VOID AgxwFlushPublishedUserUatProcessLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_opt_ HANDLE Process);
 NTSTATUS AgxwPagingWalkedIdleWaitLocked(
-    PAGXW_ADAPTER Adapter, HANDLE Process, BOOLEAN AnyProcess, UINT Operation, BOOLEAN *LockHeld);
+    PAGXW_ADAPTER Adapter, HANDLE Process, BOOLEAN AnyProcess, UINT Operation,
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update, BOOLEAN *LockHeld);
+BOOLEAN AgxwUpdatePageTableTakesNothingLocked(
+    PAGXW_ADAPTER Adapter, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update);
 NTSTATUS AgxwApertureRequestLocked(
     PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args,
     BOOLEAN *LockHeld);

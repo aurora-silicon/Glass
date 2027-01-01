@@ -110,7 +110,7 @@ tritonFdEnvApply(const struct triton_fd_env_ops *ops, int set_before)
         ops->clear == NULL)
         return TRITON_FD_ENV_FAILED;
     /* A later device of the same process: this DLL wrote it and both views
-     * still read "1"; nothing to write. */
+     * are still as it left them; nothing to write. */
     if (set_before && ops->reads_one(ops->ctx))
         return TRITON_FD_ENV_KEPT;
     ops->set_one(ops->ctx);

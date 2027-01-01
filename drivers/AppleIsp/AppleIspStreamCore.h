@@ -227,6 +227,48 @@ bool ntasi_isp_stream_return_is_rendered(uint64_t arg2);
  */
 void ntasi_isp_stream_bt_reply(struct ntasi_isp_message *rsp, uint64_t req_arg0);
 
+/* -- a stream that went silent ------------------------------------------- *
+ *
+ * Not in the reference.  Firmware that dies in the middle of a stream tells the
+ * host nothing: the buffers it holds just never come back.  This notices it by
+ * the only thing that matters, pictures that stop coming.
+ *
+ * It must not take these for a dead firmware:
+ *   - a program that does not collect its pictures, so the firmware has fewer
+ *     buffers or none (`waiting`);
+ *   - time in which nobody looked, because the machine slept or was busy: one
+ *     look never counts for more than NTASI_ISP_WATCH_LOOK_100NS;
+ *   - the first picture of a stream, which takes longer.
+ * And it must not restart a camera that is broken for good again and again.
+ *
+ * Times are in 100 ns.
+ */
+#define NTASI_ISP_WATCH_LOOK_100NS       (100u * 10000u)        /* 100 ms */
+#define NTASI_ISP_WATCH_SILENT_100NS     (2000u * 10000u)       /* 2 s */
+#define NTASI_ISP_WATCH_FIRST_100NS      (5000u * 10000u)       /* 5 s */
+#define NTASI_ISP_WATCH_GOOD_100NS       (60000u * 10000u)      /* 60 s */
+#define NTASI_ISP_WATCH_RESTARTS         3u
+
+struct ntasi_isp_watch {
+    uint64_t last_look;
+    uint64_t silent;    /* since the last picture, or since the start */
+    uint64_t good;      /* with pictures, since the last restart */
+    uint32_t pictures;  /* the caller's counter at the last look */
+    uint32_t restarts;  /* used up; pictures for a minute give them back */
+    bool seen;          /* a picture since the start */
+};
+
+/* The channel started, for a new stream (`fresh`) or after a restart. */
+void ntasi_isp_watch_start(struct ntasi_isp_watch *w, uint64_t now,
+                           uint32_t pictures, bool fresh);
+
+/* One look at a running stream.  True: it is lost. */
+bool ntasi_isp_watch_look(struct ntasi_isp_watch *w, uint64_t now,
+                          uint32_t pictures, bool waiting);
+
+/* Take one of the restarts.  False: none is left. */
+bool ntasi_isp_watch_take_restart(struct ntasi_isp_watch *w);
+
 /* -- the bring-up instrument ---------------------------------------------- *
  *
  * Not in the reference, and the single most useful thing this driver can

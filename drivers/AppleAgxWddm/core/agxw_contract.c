@@ -1173,3 +1173,17 @@ int agxw_wddm_pages_to_uat_pages(uint64_t offset_in_wddm_pages,
     *out_uat_page_count = size_in_wddm_pages / AGXW_PAGES_PER_UAT_PAGE;
     return 0;
 }
+
+void agxw_adapter_identity_init_unprobed(
+    struct agxw_adapter_identity *identity)
+{
+    if (identity == NULL) {
+        return;
+    }
+    memset(identity, 0, sizeof(*identity));
+    identity->magic = AGXW_ADAPTER_IDENTITY_MAGIC;
+    identity->version = AGXW_ADAPTER_IDENTITY_VERSION;
+    identity->struct_size = (uint32_t)sizeof(*identity);
+    identity->contract_version = AGXW_CONTRACT_VERSION;
+    identity->submit_private_max_version = AGXW_SUBMIT_PRIVATE_VERSION_V5;
+}

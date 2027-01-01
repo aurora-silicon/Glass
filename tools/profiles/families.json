@@ -60,7 +60,10 @@
       "sdhost",
       "ane",
       "avd",
-      "ave"
+      "ave",
+      "jpeg",
+      "prores",
+      "scaler"
     ]
   },
   "installer_package_groups": {
@@ -121,7 +124,10 @@
     "media-accel": [
       "ane",
       "avd",
-      "ave"
+      "ave",
+      "jpeg",
+      "prores",
+      "scaler"
     ]
   },
   "soc_families": {

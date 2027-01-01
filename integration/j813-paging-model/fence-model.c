@@ -67,6 +67,9 @@ static struct {
     struct { USHORT ddi, reason; LONG status; ULONG where; ULONGLONG detail; } j[FM_JOURNAL];
     unsigned nj;
     LONG64 qpc;
+    ULONGLONG elapsed;
+    unsigned heap_blocked, heap_waits;
+    BOOLEAN stop_on_wait, preempt_on_wait;
 } fm;
 
 static unsigned fm_find(UINT fence)
@@ -312,7 +315,11 @@ static PAGXW_FENCE_DEPENDENCY_SUBMIT AgxwSubmitFenceDependencyAllocate(PAGXW_CON
     return NULL;
 }
 static BOOLEAN AgxwSubmitFenceDependencyEnqueue(PAGXW_ADAPTER Adapter, PAGXW_FENCE_DEPENDENCY_SUBMIT Record,
-                                                BOOLEAN AtContextHead, BOOLEAN ReleaseActive)
+                                                BOOLEAN AtContextHead, BOOLEAN ReleaseActive
+#ifdef AGXW_SUBMIT_HEAP_WAIT_BUDGET_100NS
+                                                , BOOLEAN Wake
+#endif
+                                                )
 {
     (void)Adapter;
     (void)Record;
@@ -321,6 +328,8 @@ static BOOLEAN AgxwSubmitFenceDependencyEnqueue(PAGXW_ADAPTER Adapter, PAGXW_FEN
     return FALSE;
 }
 static VOID AgxwSubmitFenceDependencyFree(PAGXW_FENCE_DEPENDENCY_SUBMIT Record) { (void)Record; }
+static unsigned fm_flip_wakes;
+VOID AgxwQueueDisplayFlipWorker(PAGXW_ADAPTER Adapter) { (void)Adapter; fm_flip_wakes++; }
 static int AgxwSubmitFenceDependencyEvaluate(PAGXW_ADAPTER Adapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit)
 {
     (void)Adapter;
@@ -473,6 +482,34 @@ NTSTATUS AgxwVideoNodeSubmitVirtual(PAGXW_ADAPTER Adapter, CONST DXGKARG_SUBMITC
 UINT AgxwVideoNodeQueryCurrentFence(PAGXW_ADAPTER Adapter, UINT NodeOrdinal)
 { (void)Adapter; (void)NodeOrdinal; return 0u; }
 
+#ifdef AGXW_SUBMIT_HEAP_WAIT_BUDGET_100NS
+/* Advance virtual time by the requested relative wait, never wall time. */
+#define min(a, b) ((a) < (b) ? (a) : (b))
+enum { Executive, KernelMode };
+static ULONGLONG KeQueryInterruptTime(void) { return fm.elapsed; }
+static VOID AgxwSubmitDiagDdiFinish(
+    PAGXW_ADAPTER Adapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
+    uint32_t VmId, uint32_t OwnerPid, uint64_t PlanVa,
+    LONG Stage, NTSTATUS Status)
+{
+    (void)Adapter; (void)Submit; (void)VmId; (void)OwnerPid;
+    (void)PlanVa; (void)Stage; (void)Status;
+}
+static NTSTATUS KeWaitForSingleObject(LONG *event, int reason, int mode,
+                                      BOOLEAN alertable, LARGE_INTEGER *delay)
+{
+    if (event != &fm_adapter->PriorEventRetirementEvent || delay->QuadPart >= 0)
+        abort();
+    fm.elapsed += (ULONGLONG)-delay->QuadPart;
+    fm.heap_waits++;
+    if (fm.stop_on_wait)
+        fm_adapter->SubmitStopping = TRUE;
+    if (fm.preempt_on_wait)
+        fm.preempt_closed = TRUE;
+    return STATUS_TIMEOUT;
+}
+#endif
+
 /* The real AgxwSubmitCommandVirtualInner condensed to its G17 path: the
  * argument checks, the adapter gate (a poisoned adapter; the stop gate) under
  * DeviceLock, AgxwSubmitG17Locked, and the tail, which answers
@@ -481,6 +518,9 @@ UINT AgxwVideoNodeQueryCurrentFence(PAGXW_ADAPTER Adapter, UINT NodeOrdinal)
 static NTSTATUS AgxwSubmitCommandVirtualInner(CONST HANDLE hAdapter, CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand
 #if defined(HARNESS_NONBLOCKING_SHADOW_GATE) && HARNESS_NONBLOCKING_SHADOW_GATE
                                               , BOOLEAN NonBlockingShadowGate
+#endif
+#ifdef AGXW_SUBMIT_HEAP_WAIT_BUDGET_100NS
+                                              , BOOLEAN AllowTrim, AGXW_VM_HEAP_RELIEF *Relief
 #endif
                                               )
 {
@@ -495,6 +535,13 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(CONST HANDLE hAdapter, CONST DXGKA
 
 #if defined(HARNESS_NONBLOCKING_SHADOW_GATE) && HARNESS_NONBLOCKING_SHADOW_GATE
     (void)NonBlockingShadowGate;
+#endif
+#ifdef AGXW_SUBMIT_HEAP_WAIT_BUDGET_100NS
+    if (fm.heap_blocked != 0u) {
+        fm.heap_blocked--;
+        *Relief = AgxwVmHeapWaitForRetirement;
+        return STATUS_WORKING_SET_QUOTA;
+    }
 #endif
     if (fm.outcome == FM_OTHER)
         return STATUS_NOT_SUPPORTED;

@@ -403,6 +403,40 @@ ntasi_ans_pmgr_soc_for_crs(uint64_t asc_base,
                            const uint64_t *addresses,
                            unsigned int count);
 
+/*
+ * Build a validated ntasi_ans_pmgr_soc_layout directly from raw live-ADT
+ * /arm-io/pmgr (or /arm-io/pmgr-child) device/ps-regs/ps-groups tables.
+ * Never invents any physical address; fails closed unless ANS/ANS2 and
+ * APCIE_ST/APCIE_ST0 uniquely resolve to 4-byte-aligned in-bounds PS words
+ * inside translated (> 4 GiB) MMIO reg apertures.
+ */
+bool ntasi_ans_pmgr_resolve_adt_layout(
+    uint64_t asc_base,
+    uint32_t chip_id,
+    const uint8_t *devices,
+    uint32_t devices_size,
+    const uint64_t *reg_bases,
+    const uint64_t *reg_sizes,
+    uint32_t reg_count,
+    const uint8_t *ps_regs,
+    uint32_t ps_regs_size,
+    const uint8_t *ps_groups,
+    uint32_t ps_groups_size,
+    struct ntasi_ans_pmgr_soc_layout *out_layout);
+
+/*
+ * Board-level ANS/RTKit bring-up quirks resolved from live ADT identity
+ * (chip-id + board-id and/or normalized root target-type / compatible token,
+ * e.g. "j704", "J704AP", or "apple,j704"). Table-driven so board quirks live
+ * in one standalone contract rather than per-SoC conditionals in AppleNvme.c.
+ */
+#define NTASI_ANS_BOARD_QUIRK_RTKIT_COLD_INIT (1u << 0)
+
+uint32_t ntasi_ans_board_quirks(uint32_t chip_id,
+                                bool board_id_valid,
+                                uint32_t board_id,
+                                const char *target_type);
+
 struct ntasi_ans_pmgr_domain_step {
     enum ntasi_ans_pmgr_domain_id domain;
     /* ACPI _CRS ACCESS_RANGE index, per Mu AcpiPlatform.c's documented ABI. */

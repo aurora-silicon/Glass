@@ -32,8 +32,7 @@
  */
 
 typedef struct _APPLE_SMC_BATTERY_LINK {
-    APPLE_SMC_CLIENT Client; /* kernel handle/object to the SMC device interface */
-    BOOLEAN Open;
+    APPLE_SMC_CLIENT Client; /* Windows may close it (AppleSmcClient.h) */
     /* Diagnostics, mirrored from the last GET_STATUS. */
     UINT32 SessionUp;
     UINT32 Crashed;
@@ -55,6 +54,12 @@ typedef struct _APPLE_SMC_BATTERY_LINK {
     NTSTATUS LastKeyInfoStatus;
     NTSTATUS LastReadKeyStatus;
     UINT32 OpenCount;
+    /* Incremented on every link open/close or observed SMC session bounce
+     * (SessionUp drop, crash, or ShmemAddress change) to invalidate cached
+     * GET_KEY_INFO widths. */
+    UINT32 SessionEpoch;
+    UINT32 PrevSessionUp;
+    UINT64 CachedShmemAddress;
 } APPLE_SMC_BATTERY_LINK, *PAPPLE_SMC_BATTERY_LINK;
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -75,6 +80,19 @@ AppleSmcBatteryLinkOpen(
     _Inout_ PAPPLE_SMC_BATTERY_LINK Link
     );
 
+BOOLEAN
+AppleSmcBatteryLinkIsOpen(
+    _In_ const APPLE_SMC_BATTERY_LINK *Link
+    );
+
+/* After failures: the next open starts afresh. */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AppleSmcBatteryLinkDrop(
+    _Inout_ PAPPLE_SMC_BATTERY_LINK Link
+    );
+
+/* The polling thread has ended. */
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 AppleSmcBatteryLinkClose(

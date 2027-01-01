@@ -100,7 +100,7 @@ int ntasi_dext_sleep_role(uint32_t port, bool slot_known, uint32_t slot)
 bool ntasi_dext_port_has_dp_sink(uint32_t present, uint32_t dp_conn,
                                  uint32_t mode_fourcc, uint32_t ace_data_status)
 {
-    if (present != 1u || dp_conn == 0u)
+    if (present == 0u || dp_conn == 0u)
         return false;
     if (mode_fourcc == NTASI_DEXT_MODE_FOURCC_HDMI)
         return true;
@@ -118,7 +118,7 @@ bool ntasi_dext_unplug_should_teardown(struct ntasi_dext_unplug *u, uint32_t pol
                                        uint32_t present, uint32_t dp_conn,
                                        uint32_t mode_fourcc, uint32_t ace_data_status)
 {
-    if (present != 1u || dp_conn == 0u) {
+    if (present == 0u || dp_conn == 0u) {
         ntasi_dext_unplug_reset(u);
         return true;
     }

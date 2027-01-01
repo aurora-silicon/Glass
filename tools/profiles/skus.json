@@ -130,6 +130,8 @@
       "family": "t8112",
       "form_factor": "laptop",
       "status": "untested",
+      "traits": ["input-spi3"],
+      "exclude_traits": ["input-mtp"],
       "mu_target": "j493",
       "aliases": ["mbp13-m2"]
     },

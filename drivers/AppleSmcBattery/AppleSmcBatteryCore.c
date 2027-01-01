@@ -444,6 +444,46 @@ static void resolve_rate(const struct ntasi_smc_battery_sample *sample,
     report->rate_mw = (int32_t)chosen;
 }
 
+uint32_t ntasi_smc_battery_derive_power_state(
+    const struct ntasi_smc_battery_sample *sample,
+    uint16_t *warnings_out)
+{
+    enum ntasi_smc_charge_state state;
+    uint32_t power_state = 0u;
+
+    if (sample == NULL)
+        return 0u;
+
+    state = ntasi_smc_battery_charge_state(sample);
+
+    /* PowerState.  AC presence prefers CHIS (macsmc-power.c:752); CHCE is
+     * the documented fallback, and using it is recorded because CHCE means
+     * "a charger is attached", which is close to but not identical to
+     * "the system is running on external power". */
+    if (sample->ac_online.present) {
+        if (sample->ac_online.value != 0)
+            power_state |= NTASI_BATTERY_POWER_ON_LINE;
+    } else if (sample->charger_present.present) {
+        if (sample->charger_present.value)
+            power_state |= NTASI_BATTERY_POWER_ON_LINE;
+        if (warnings_out != NULL)
+            *warnings_out |= NTASI_SMC_BATTERY_WARN_AC_DERIVED;
+    }
+
+    if (state == NTASI_SMC_CHARGE_CHARGING)
+        power_state |= NTASI_BATTERY_CHARGING;
+    else if (state == NTASI_SMC_CHARGE_DISCHARGING)
+        power_state |= NTASI_BATTERY_DISCHARGING;
+
+    /* macsmc-power.c:442-448: iBoot's own "can this machine boot" bit is the
+     * platform's definition of critically low. */
+    if (sample->ac_status.present &&
+        (sample->ac_status.value & NTASI_SMC_ACST_CAN_BOOT_IBOOT) == 0)
+        power_state |= NTASI_BATTERY_CRITICAL;
+
+    return power_state;
+}
+
 void ntasi_smc_battery_derive(const struct ntasi_smc_battery_sample *sample,
                               struct ntasi_smc_battery_report *report)
 {
@@ -533,29 +573,8 @@ void ntasi_smc_battery_derive(const struct ntasi_smc_battery_sample *sample,
 
     resolve_rate(sample, state, report);
 
-    /* PowerState.  AC presence prefers CHIS (macsmc-power.c:752); CHCE is
-     * the documented fallback, and using it is recorded because CHCE means
-     * "a charger is attached", which is close to but not identical to
-     * "the system is running on external power". */
-    if (sample->ac_online.present) {
-        if (sample->ac_online.value != 0)
-            report->power_state |= NTASI_BATTERY_POWER_ON_LINE;
-    } else if (sample->charger_present.present) {
-        if (sample->charger_present.value)
-            report->power_state |= NTASI_BATTERY_POWER_ON_LINE;
-        report->warnings |= NTASI_SMC_BATTERY_WARN_AC_DERIVED;
-    }
-
-    if (state == NTASI_SMC_CHARGE_CHARGING)
-        report->power_state |= NTASI_BATTERY_CHARGING;
-    else if (state == NTASI_SMC_CHARGE_DISCHARGING)
-        report->power_state |= NTASI_BATTERY_DISCHARGING;
-
-    /* macsmc-power.c:442-448: iBoot's own "can this machine boot" bit is the
-     * platform's definition of critically low. */
-    if (sample->ac_status.present &&
-        (sample->ac_status.value & NTASI_SMC_ACST_CAN_BOOT_IBOOT) == 0)
-        report->power_state |= NTASI_BATTERY_CRITICAL;
+    report->power_state =
+        ntasi_smc_battery_derive_power_state(sample, &report->warnings);
 
     /* BatteryEstimatedTime, seconds.  macsmc-power.c:487-492 treats 0xffff
      * as "unknown"; Windows spells that BATTERY_UNKNOWN_TIME. */

@@ -21,8 +21,20 @@ STEPS = {1: "root identity", 2: "GPIO pad", 3: "root link capability", 4: "endpo
          53: "cycle: PHY handshake bit 3", 54: "cycle: PERST release", 55: "cycle: port RUN",
          56: "cycle: LTSSM L0", 57: "cycle: bridge restore", 58: "cycle: Control BAR assignment",
          59: "cycle complete"}
-ADVISORY = ("PME ack", "L2", "PORT+0x804 bit 2", "PORT+0x820", "LTSSM 0x14", "LINKSTS bit 12",
-            "PIPE idle", "PIPE lanes", "PORT_STATUS RUN clear", "PIPE idle after release")
+ADVISORY = (
+    (1 << 0, "PME ack"),
+    (1 << 1, "L2"),
+    (1 << 2, "PORT+0x804 bit 2"),
+    (1 << 3, "PORT+0x820"),
+    (1 << 4, "LTSSM 0x14"),
+    (1 << 5, "LINKSTS bit 12"),
+    (1 << 6, "PIPE idle"),
+    (1 << 7, "PIPE lanes"),
+    (1 << 8, "PORT_STATUS RUN clear"),
+    (1 << 9, "PIPE idle after release"),
+    (1 << 10, "Wi-Fi interrupt routing"),
+    (1 << 11, "link_power"),
+)
 CORE_PHASES = ("NEW", "DOMAIN", "BOOTING", "READY", "FAILED", "STOPPED")
 CORE_ERRORS = {0: "OK", -1: "ARGUMENT", -2: "STATE", -3: "IDENTITY", -4: "IO", -5: "TIMEOUT",
                -6: "MEMORY", -7: "FIRMWARE", -8: "PROTOCOL", -9: "QUARANTINED", -10: "CAPACITY"}
@@ -42,7 +54,7 @@ def decode(raw):
         "status": f"{v['status']:#010x}",
         "pcie_step": f"{v['step']} ({STEPS.get(v['step'], 'unknown')})",
         "last_wait_value": f"{v['last']:#010x}",
-        "advisory_unsettled": [n for i, n in enumerate(ADVISORY) if v["advisory"] >> i & 1],
+        "advisory_unsettled": [n for bit, n in ADVISORY if v["advisory"] & bit],
         "gpio_pad_now": f"{v['pad']:#010x} (PERST {'asserted' if v['pad'] & 15 == 2 else 'released' if v['pad'] & 15 == 3 else 'other'})",
         "gpio_pad_at_init": f"{v['handoff_pad']:#010x}",
         "lanes_mask": v["lanes"],
@@ -53,7 +65,8 @@ def decode(raw):
                   "initial_drain_done": bool(flags & 8), "link_recovery_attempted": bool(flags & 16),
                   "link_recovered": bool(flags & 32),
                   "el2_relink": ("not tried", "not offered", "failed", "relinked")[flags >> 6 & 3],
-                  "cold_admitted_without_cycle": bool(flags & 256)},
+                  "cold_admitted_without_cycle": bool(flags & 256),
+                  "wifi_interrupt": ("none", "described, not routed", "invalid", "routed")[flags >> 9 & 3]},
     }
 
 

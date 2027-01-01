@@ -257,9 +257,12 @@ static void test_port_has_dp_sink(void)
     /* USB-C DP sink with HPD_LEVEL bit 15 asserted (with or without HPD_IRQ bit 14). */
     check(ntasi_dext_port_has_dp_sink(1u, 1u, app, 0x80008533u));
     check(ntasi_dext_port_has_dp_sink(1u, 1u, app, 0x8000c533u));
-    /* Proxy-reserved / absent port never reports a sink even if bits are set. */
+    /* Absent port never reports a sink; proxy-shared port (present==2) reports a
+     * DP Alt-Mode sink when DpConn and HPD_LEVEL are asserted. */
     check(!ntasi_dext_port_has_dp_sink(0u, 1u, app, 0x80008533u));
-    check(!ntasi_dext_port_has_dp_sink(2u, 1u, app, 0x80008533u));
+    check(!ntasi_dext_port_has_dp_sink(2u, 0u, app, 0x00000000u));
+    check(!ntasi_dext_port_has_dp_sink(2u, 1u, app, 0x80000533u));
+    check(ntasi_dext_port_has_dp_sink(2u, 1u, app, 0x80008533u));
     /* Built-in HDMI (dp2hdmi) gates DpConn on its own GPIO HPD and leaves AceDataStatus 0. */
     check(ntasi_dext_port_has_dp_sink(1u, 1u, hdmi, 0x00000000u));
     check(!ntasi_dext_port_has_dp_sink(1u, 0u, hdmi, 0x00000000u));
@@ -293,10 +296,13 @@ static void test_unplug_debounce(void)
     check(!ntasi_dext_unplug_should_teardown(&u, 23u, 1u, 1u, app, 0x80000533u));
     check(u.misses == 1u);
 
-    /* DpConn==0 or Present!=1 tears down immediately on the very first poll. */
+    /* DpConn==0 or Present==0 tears down immediately on the very first poll;
+     * proxy-shared port (Present==2) with live HPD stays up. */
     ntasi_dext_unplug_reset(&u);
     check(ntasi_dext_unplug_should_teardown(&u, 30u, 1u, 0u, app, 0x80000033u));
     check(ntasi_dext_unplug_should_teardown(&u, 30u, 0u, 1u, app, 0x80008533u));
+    check(ntasi_dext_unplug_should_teardown(&u, 30u, 2u, 0u, app, 0x80000033u));
+    check(!ntasi_dext_unplug_should_teardown(&u, 30u, 2u, 1u, app, 0x80008533u));
     check(ntasi_dext_unplug_should_teardown(&u, 30u, 1u, 0u, hdmi, 0x00000000u));
     check(!ntasi_dext_unplug_should_teardown(&u, 30u, 1u, 1u, hdmi, 0x00000000u));
 }

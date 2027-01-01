@@ -176,6 +176,27 @@ int asi_dcp_rtkit_transport_init(
     return ASI_DCP_RTKIT_TRANSPORT_OK;
 }
 
+int asi_dcp_rtkit_transport_rebind(
+    struct asi_dcp_rtkit_transport *transport,
+    const struct asi_dcp_rtkit_transport_ops *ops, void *opaque)
+{
+    if (transport == NULL || transport->dart == NULL ||
+        (ops != NULL &&
+         (ops->allocate_pages == NULL || ops->release_pages == NULL))) {
+        return ASI_DCP_RTKIT_TRANSPORT_ERR_ARGUMENT;
+    }
+    if (ops == NULL) {
+        memset(&transport->ops, 0, sizeof(transport->ops));
+        memset(&transport->rtkit.ops, 0, sizeof(transport->rtkit.ops));
+        transport->opaque = NULL;
+        return ASI_DCP_RTKIT_TRANSPORT_OK;
+    }
+    transport->ops = *ops;
+    transport->opaque = opaque;
+    transport->rtkit.ops = runtime_ops;
+    return ASI_DCP_RTKIT_TRANSPORT_OK;
+}
+
 int asi_dcp_rtkit_transport_boot(
     struct asi_dcp_rtkit_transport *transport)
 {

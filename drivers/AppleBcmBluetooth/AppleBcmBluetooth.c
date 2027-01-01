@@ -2,6 +2,8 @@
 #include "AppleBcmBluetooth.h"
 #include "AppleBcmBtHfpAcx.h"
 #include "../../common/adt/AppleAdtWin.h"
+#define APPLE_WIFI_COMMON_MAC_ONLY 1
+#include "../AppleWifiCommon/WifiCountryWin.h"
 
 #if defined(_M_ARM64) || defined(__aarch64__)
 #include <intrin.h>
@@ -69,146 +71,6 @@ AppleBcmBtReadLiveAdtBoardType(CHAR *BoardTypeOut, SIZE_T BoardTypeOutSize)
 #else
     return FALSE;
 #endif
-}
-
-static BOOLEAN
-AppleBcmBtIsDartBypass(WDFDEVICE Device)
-{
-    DECLARE_CONST_UNICODE_STRING(valueName, L"DartBypass");
-    WDFKEY key;
-    ULONG value = 0;
-    NTSTATUS status;
-
-    status = WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
-                                      WDF_NO_OBJECT_ATTRIBUTES, &key);
-    if (!NT_SUCCESS(status))
-        return FALSE;
-    status = WdfRegistryQueryULong(key, &valueName, &value);
-    WdfRegistryClose(key);
-    return NT_SUCCESS(status) && value != 0;
-}
-
-#if defined(_M_ARM64) || defined(__aarch64__)
-typedef struct _APPLE_BCM_BT_ADT_DART_QUERY {
-    APPLE_ADT_ARMIO_RANGE Ranges[APPLE_ADT_MAX_ARMIO_RANGES];
-    uint32_t RangeCount;
-    uint64_t DartBus;
-    uint64_t DartSize;
-    uint32_t HaveReg;
-    uint32_t HavePteFormat;
-    uint32_t PteFormat;
-} APPLE_BCM_BT_ADT_DART_QUERY;
-
-static int
-AppleBcmBtAdtDartCallback(const char *const *path, const uint32_t *pathLen,
-                          uint32_t depth, const char *propName,
-                          const uint8_t *propVal, uint32_t propSize,
-                          uint32_t propRawSize, void *userCtx)
-{
-    APPLE_BCM_BT_ADT_DART_QUERY *q = (APPLE_BCM_BT_ADT_DART_QUERY *)userCtx;
-    (void)propRawSize;
-
-    if (depth == 1u && AppleAdtStrEq(path[1], pathLen[1], "arm-io") &&
-        AppleAdtStrEq(propName, 32u, "ranges")) {
-        q->RangeCount = AppleAdtParseArmIoRanges(propVal, propSize, q->Ranges,
-                                                 APPLE_ADT_MAX_ARMIO_RANGES);
-        return 1;
-    }
-
-    if (depth == 2u && AppleAdtStrEq(path[1], pathLen[1], "arm-io") &&
-        AppleAdtStrEq(path[2], pathLen[2], "dart-apcie0")) {
-        if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u) {
-            uint64_t bus = AppleAdtRd64(propVal);
-            uint64_t sz = AppleAdtRd64(propVal + 8u);
-            if (sz >= 0x4000ULL) {
-                q->DartBus = bus;
-                q->DartSize = sz;
-                q->HaveReg = 1u;
-            }
-        } else if (AppleAdtStrEq(propName, 32u, "compatible")) {
-            if (AppleAdtCompatListContains(propVal, propSize, "dart,t8020")) {
-                q->PteFormat = (uint32_t)APPLE_BCM_DART_BYPASS_PTE_T8020;
-                q->HavePteFormat = 1u;
-            } else if (AppleAdtCompatListContains(propVal, propSize,
-                                                  "dart,t6000")) {
-                q->PteFormat = (uint32_t)APPLE_BCM_DART_BYPASS_PTE_T6000;
-                q->HavePteFormat = 1u;
-            }
-        }
-    }
-    return 1;
-}
-
-static BOOLEAN
-AppleBcmBtReadLiveAdtApcie0Dart(uint64_t *DartBaseOut, uint32_t *PteFormatOut,
-                                BOOLEAN *HavePteFormatOut)
-{
-    APPLE_ADT_WIN_MAP adt;
-    APPLE_BCM_BT_ADT_DART_QUERY query;
-    uint64_t pa;
-
-    if (DartBaseOut == NULL)
-        return FALSE;
-    if (HavePteFormatOut != NULL)
-        *HavePteFormatOut = FALSE;
-
-    if (!AppleAdtWinMapLive(&adt))
-        return FALSE;
-    RtlZeroMemory(&query, sizeof(query));
-    (void)AppleAdtWalkProps(adt.Bytes, adt.Size, AppleBcmBtAdtDartCallback, &query);
-    AppleAdtWinUnmap(&adt);
-
-    if (!query.HaveReg)
-        return FALSE;
-    pa = AppleAdtTranslateArmIoAddr(query.Ranges, query.RangeCount,
-                                   query.DartBus, query.DartSize);
-    if (pa < 0x100000000ULL || (pa & 0x3FFFULL) != 0ULL)
-        return FALSE;
-
-    *DartBaseOut = pa;
-    if (query.HavePteFormat && PteFormatOut != NULL) {
-        *PteFormatOut = query.PteFormat;
-        if (HavePteFormatOut != NULL)
-            *HavePteFormatOut = TRUE;
-    }
-    return TRUE;
-}
-#endif
-
-static VOID
-AppleBcmBtConfigureDartBypassTarget(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
-{
-    uint64_t dartBase = 0;
-    uint32_t sid = 0;
-    uint32_t pteFormat = 0;
-
-    if (Context == NULL || !Context->DartClient.BypassMode)
-        return;
-    if (!AppleBcmBtVariantGetBypassDefaults(Context->Variant, &dartBase, &sid,
-                                            &pteFormat))
-        return;
-
-#if defined(_M_ARM64) || defined(__aarch64__)
-    {
-        uint64_t adtBase = 0;
-        uint32_t adtPte = 0;
-        BOOLEAN haveAdtPte = FALSE;
-
-        if (AppleBcmBtReadLiveAdtApcie0Dart(&adtBase, &adtPte, &haveAdtPte)) {
-            dartBase = adtBase;
-            if (haveAdtPte)
-                pteFormat = adtPte;
-        }
-    }
-#endif
-
-    AppleBcmDartClientSetBypassTarget(&Context->DartClient, dartBase, sid,
-                                      pteFormat);
-    BT_LOG(DPFLTR_INFO_LEVEL,
-           "stage=dart-bypass chip=0x%04x target dart=0x%llx sid=%lu "
-           "pte-fmt=%lu\n",
-           Context->Variant != NULL ? (ULONG)Context->Variant->ChipId : 0ul,
-           (unsigned long long)dartBase, (ULONG)sid, (ULONG)pteFormat);
 }
 
 static NTSTATUS AppleBcmBtPrepareHardwareSynthetic(
@@ -5519,7 +5381,97 @@ AppleBcmBtRunHciInit(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
                       AppleBcmBtIsPlaceholderBdAddr(
                           (const uint8_t *)Context->BdAddr,
                           Context->Variant != NULL ? Context->Variant->ChipId
-                                                   : APPLE_BCM_BT_CHIP_ID));
+                                                   : APPLE_BCM_BT_CHIP_ID) ||
+                      AppleWifiMacIsBroadcomDummy(
+                          (const uint8_t *)Context->BdAddr));
+        if (Context->PhysicalDevice) {
+            DECLARE_CONST_UNICODE_STRING(btAddrName, L"BluetoothAddress");
+            UCHAR displayAddr[6] = { 0 };
+            APPLE_WIFI_MAC_SOURCE addrSource = APPLE_WIFI_MAC_SRC_NONE;
+            WDFKEY devKey = NULL;
+            NTSTATUS addrStatus;
+
+            if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(
+                    Context->Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
+                    WDF_NO_OBJECT_ATTRIBUTES, &devKey))) {
+                devKey = NULL;
+            }
+            addrStatus = AppleWifiWinResolveDeviceMac(
+                devKey, &btAddrName, TRUE, displayAddr, &addrSource);
+            if (devKey != NULL)
+                WdfRegistryClose(devKey);
+
+            if (addrStatus == STATUS_INVALID_PARAMETER) {
+                BT_LOG(DPFLTR_ERROR_LEVEL, "%s",
+                       "stage=hci-bdaddr explicit registry BluetoothAddress "
+                       "is invalid or multicast; refusing to fall back\n");
+                if (Context->BdAddrIsPlaceholder)
+                    return STATUS_INVALID_PARAMETER;
+            } else if (NT_SUCCESS(addrStatus)) {
+                UCHAR hciAddr[6];
+                BOOLEAN needProgram;
+
+                /* Registry/ADT store BD_ADDR in display/network byte order;
+                 * Broadcom HCI 0xFC01 takes little-endian bdaddr_t order. */
+                AppleWifiReverseMac6(displayAddr, hciAddr);
+                needProgram = (BOOLEAN)(
+                    Context->BdAddrIsPlaceholder ||
+                    (addrSource == APPLE_WIFI_MAC_SRC_REGISTRY &&
+                     !RtlEqualMemory(Context->BdAddr, hciAddr, 6)));
+                if (needProgram) {
+                    UCHAR setBdAddr[9];
+                    UCHAR setEvent[APPLE_BCM_BT_MAX_EVENT_SIZE];
+                    ULONG setEventLen = 0;
+                    NTSTATUS setStatus;
+
+                    setBdAddr[0] =
+                        (UCHAR)(APPLE_BCM_BT_HCI_OP_SET_BD_ADDR & 0xffu);
+                    setBdAddr[1] =
+                        (UCHAR)(APPLE_BCM_BT_HCI_OP_SET_BD_ADDR >> 8);
+                    setBdAddr[2] = 6u;
+                    AppleBcmBtBuildSetBdAddrPayload(hciAddr, &setBdAddr[3]);
+
+                    setStatus = AppleBcmBtSendHciCommand(
+                        Context, setBdAddr, sizeof(setBdAddr), setEvent,
+                        &setEventLen, TRUE);
+                    if (NT_SUCCESS(setStatus) && setEventLen >= 6 &&
+                        setEvent[0] == 0x0e && setEvent[5] == 0x00) {
+                        UCHAR verifyEvent[APPLE_BCM_BT_MAX_EVENT_SIZE];
+                        ULONG verifyLen = 0;
+                        NTSTATUS verifyStatus = AppleBcmBtSendHciCommand(
+                            Context, readBdAddr, sizeof(readBdAddr),
+                            verifyEvent, &verifyLen, TRUE);
+                        if (NT_SUCCESS(verifyStatus) && verifyLen >= 12 &&
+                            verifyEvent[0] == 0x0e && verifyEvent[5] == 0x00 &&
+                            RtlEqualMemory(&verifyEvent[6], hciAddr, 6)) {
+                            RtlCopyMemory(Context->BdAddr, &verifyEvent[6], 6);
+                            Context->BdAddrIsPlaceholder = FALSE;
+                            BT_LOG(DPFLTR_INFO_LEVEL,
+                                   "stage=hci-bdaddr programmed %s BD_ADDR "
+                                   "%02x:%02x:%02x:%02x:%02x:%02x via 0xFC01\n",
+                                   addrSource == APPLE_WIFI_MAC_SRC_REGISTRY
+                                       ? "registry"
+                                       : "live-ADT",
+                                   Context->BdAddr[5], Context->BdAddr[4],
+                                   Context->BdAddr[3], Context->BdAddr[2],
+                                   Context->BdAddr[1], Context->BdAddr[0]);
+                        } else {
+                            BT_LOG(DPFLTR_WARNING_LEVEL,
+                                   "stage=hci-bdaddr 0xFC01 readback "
+                                   "verification failed (status=0x%x "
+                                   "len=%lu)\n",
+                                   verifyStatus, verifyLen);
+                        }
+                    } else {
+                        BT_LOG(DPFLTR_WARNING_LEVEL,
+                               "stage=hci-bdaddr 0xFC01 Set BD_ADDR failed "
+                               "(status=0x%x hci=0x%02x)\n",
+                               setStatus,
+                               setEventLen >= 6 ? setEvent[5] : 0xffu);
+                    }
+                }
+            }
+        }
         if (Context->BdAddrIsPlaceholder) {
             BT_LOG(DPFLTR_WARNING_LEVEL,
                   "stage=hci-bdaddr controller reports a firmware placeholder "
@@ -5985,16 +5937,38 @@ AppleBcmBtPrepareHardwarePhysical(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
     Context->Bar2Offset = Context->Variant->Bar2Offset;
 
     /*
-     * On T8103/T6000 (DartBypass=1), apcie hardware-rejects Device-nGnRnE writes
-     * (PAGE_NOCACHE) with SError (matches AppleBcmWifi.c). Mapping BAR0/BAR2 with
-     * PAGE_WRITECOMBINE combines with Aura's Stage-2 Device-nGnRE attribute,
-     * while BCM4388 (DartBypass=0) stays PAGE_NOCACHE verbatim.
+     * Resolve direct-bypass vs AppleDart.sys policy from live ADT
+     * /arm-io/dart-apcie0 before mapping BAR0/BAR2. On dart,t8020/dart,t6000,
+     * apcie hardware-rejects Device-nGnRnE writes (PAGE_NOCACHE) with SError,
+     * so BARs must use PAGE_WRITECOMBINE (combined with Aura Stage-2
+     * Device-nGnRE). On dart,t8110+ (including M2 T8112 BCM4378/4387),
+     * AppleDart.sys owns the DART and BARs stay PAGE_NOCACHE. Fails closed if
+     * DartBypass=1 is forced on an incompatible DART.
      */
     {
-        ULONG barProtect = PAGE_READWRITE |
-                           (AppleBcmBtIsDartBypass(Context->Device)
-                                ? PAGE_WRITECOMBINE
-                                : PAGE_NOCACHE);
+        APPLE_BCM_DART_POLICY dartPolicy;
+        ULONG barProtect;
+
+        status = AppleBcmDartClientResolvePolicy(
+            Context->Device, APPLE_BCM_BT_DART_RID, "AppleBcmBluetooth",
+            &dartPolicy);
+        if (!NT_SUCCESS(status)) {
+            BT_LOG(DPFLTR_ERROR_LEVEL,
+                   "stage=dart-policy status=0x%08lx reason=%d compat=%s "
+                   "override=%s; failing closed before BAR map\n",
+                   status, (int)dartPolicy.Status,
+                   AppleBcmDartCompatName(dartPolicy.DartInfo.Compat),
+                   AppleBcmDartOverrideName(dartPolicy.Override));
+            AppleBcmBtCleanupPhysicalFailure(Context);
+            AppleBcmBtTelemetrySetStage(&Context->Telemetry,
+                                        AppleBcmBtStageFailed, status, 0);
+            AppleBcmBtPersistTelemetry(Context);
+            return status;
+        }
+        barProtect = PAGE_READWRITE |
+                     (dartPolicy.UseWriteCombineBars
+                          ? PAGE_WRITECOMBINE
+                          : PAGE_NOCACHE);
         Context->Bar0 = MmMapIoSpaceEx(
             memoryDescriptors[bar0Index]->u.Memory.Start, Context->Bar0Length,
             barProtect);
@@ -6340,7 +6314,6 @@ AppleBcmBtPrepareHardwarePhysical(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                                                 "AppleBcmBluetooth");
             status = openStatus;
             if (NT_SUCCESS(status)) {
-                AppleBcmBtConfigureDartBypassTarget(Context);
                 acquireStatus = AppleBcmDartClientAcquire(
                     &Context->DartClient, APPLE_BCM_BT_DART_RID,
                     APPLE_BCM_BT_DART_SID, "AppleBcmBluetooth");
@@ -6872,7 +6845,6 @@ AppleBcmBtColdReattachInPlace(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
                                         "AppleBcmBluetooth");
     status = openStatus;
     if (NT_SUCCESS(status)) {
-        AppleBcmBtConfigureDartBypassTarget(Context);
         acquireStatus = AppleBcmDartClientAcquire(
             &Context->DartClient, APPLE_BCM_BT_DART_RID,
             APPLE_BCM_BT_DART_SID, "AppleBcmBluetooth");
@@ -7008,20 +6980,21 @@ AppleBcmBtEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
                 AppleBcmBtEnsureMemoryDecodeEnabled(context, "d0-entry");
         if (NT_SUCCESS(presentStatus)) {
             ULONG windowMask = AppleBcmBtReadVendorWindowMask(context);
-            if (windowMask != APPLE_BCM_BT_CONFIG_WINDOW_ALL) {
+            if (context->ColdS4ResumePending ||
+                windowMask != APPLE_BCM_BT_CONFIG_WINDOW_ALL) {
                 /*
-                 * Cold S4 / D3cold PERST# cleared fn1's Broadcom vendor config
-                 * windows (0x70/0x74/0x78/0x80/0x84/0x88). Restore them early
-                 * in EvtDeviceD0Entry (before sibling fn0's post-interrupts
-                 * firmware download) while keeping BarGateClosed=1 until
-                 * AppleBcmBtColdReattachInPlace runs in
+                 * Cold S4 / Fast Startup / D3cold PERST# cleared fn1's
+                 * Broadcom vendor config windows (0x70/0x74/0x78/0x80/0x84/0x88).
+                 * Restore them early in EvtDeviceD0Entry (before sibling fn0's
+                 * post-interrupts firmware download) while keeping
+                 * BarGateClosed=1 until AppleBcmBtColdReattachInPlace runs in
                  * EvtDeviceD0EntryPostInterruptsEnabled.
                  */
                 context->ColdS4ResumePending = TRUE;
                 if (NT_SUCCESS(AppleBcmBtProgramConfigWindows(context))) {
                     BT_LOG(DPFLTR_INFO_LEVEL,
                            "stage=d0-entry restored fn1 vendor config windows "
-                           "early after S4 (old mask=0x%02lx)\n",
+                           "early after S4/FastStartup (old mask=0x%02lx)\n",
                            windowMask);
                 }
             }
@@ -7183,12 +7156,19 @@ NTSTATUS
 AppleBcmBtEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
     PAPPLE_BCM_BT_DEVICE_CONTEXT context = AppleBcmBtGetContext(Device);
+    POWER_ACTION powerAction;
+    BOOLEAN coldPowerLoss;
 
     if (context->SyntheticDevice)
         return STATUS_SUCCESS;
 
-    BT_LOG(DPFLTR_INFO_LEVEL, "stage=d0-exit target=%d closing BAR gate\n",
-           (int)TargetState);
+    powerAction = WdfDeviceGetSystemPowerAction(Device);
+    coldPowerLoss = (BOOLEAN)(powerAction == PowerActionHibernate ||
+                              powerAction == PowerActionShutdownOff);
+
+    BT_LOG(DPFLTR_INFO_LEVEL,
+           "stage=d0-exit target=%d powerAction=%d cold=%u closing BAR gate\n",
+           (int)TargetState, (int)powerAction, (ULONG)coldPowerLoss);
     context->TransportReady = FALSE;
     InterlockedExchange(&context->ScoRoutingConfigured, 0);
     if (TargetState == WdfPowerDeviceD3Final)
@@ -7201,8 +7181,15 @@ AppleBcmBtEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     AppleBcmBtStopBthxIo(context);
     InterlockedExchange(&context->BarGateClosed, 1);
     context->VendorWindowsProgrammed = FALSE;
-    if (TargetState != WdfPowerDeviceD3Final)
+    if (TargetState != WdfPowerDeviceD3Final) {
         context->SuspendedByD0Exit = TRUE;
+        /* Fast Startup (PowerActionShutdownOff) and Hibernate both remove
+         * power after saving memory; force cold re-attach on D0 re-entry
+         * instead of probing for warm RTI liveness. */
+        context->ColdS4ResumePending = coldPowerLoss;
+    } else {
+        context->ColdS4ResumePending = FALSE;
+    }
     return STATUS_SUCCESS;
 }
 

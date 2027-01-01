@@ -102,23 +102,6 @@ AppleBcmWifiIsSyntheticTransport(WDFDEVICE Device)
     return NT_SUCCESS(status) && value == 1;
 }
 
-static BOOLEAN
-AppleBcmWifiIsDartBypass(WDFDEVICE Device)
-{
-    DECLARE_CONST_UNICODE_STRING(valueName, L"DartBypass");
-    WDFKEY key;
-    ULONG value = 0;
-    NTSTATUS status;
-
-    status = WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
-                                      WDF_NO_OBJECT_ATTRIBUTES, &key);
-    if (!NT_SUCCESS(status))
-        return FALSE;
-    status = WdfRegistryQueryULong(key, &valueName, &value);
-    WdfRegistryClose(key);
-    return NT_SUCCESS(status) && value != 0;
-}
-
 /*
  * Read the exact-machine Wi-Fi address captured from Apple's ADT. Apple board
  * NVRAM does not contain macaddr=, so cur_etheraddr is merely a fresh random
@@ -126,60 +109,30 @@ AppleBcmWifiIsDartBypass(WDFDEVICE Device)
  * supplies this six-byte value. Keep it in the service Parameters key: it is
  * machine provisioning data, not a package-wide INF default.
  */
-static BOOLEAN
-AppleBcmWifiReadProvisionedMac(UCHAR Mac[6])
+/*
+ * Resolve ProvisionedMacAddress (explicit registry override) -> live EL2 ADT
+ * (/arm-io* /wlan, /arm-io* /apcie* /pci-bridge* /{centauri-alpha,wlan}, or
+ * /chosen/mac-address-wifi0) -> STATUS_OBJECT_NAME_NOT_FOUND.
+ * Fails closed with STATUS_INVALID_PARAMETER if an explicit registry override
+ * is present but malformed, multicast, all-zero, or a placeholder.
+ */
+static NTSTATUS
+AppleBcmWifiResolveProvisionedMac(UCHAR Mac[6],
+                                  APPLE_WIFI_MAC_SOURCE *SourceOut)
 {
     DECLARE_CONST_UNICODE_STRING(valueName, L"ProvisionedMacAddress");
-    WDFKEY key;
-    ULONG actualLength = 0;
-    ULONG valueType = REG_NONE;
+    WDFKEY key = NULL;
     NTSTATUS status;
-    static const UCHAR zero[6] = {0};
-    static const UCHAR broadcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 
-    RtlZeroMemory(Mac, 6);
-    status = WdfDriverOpenParametersRegistryKey(
-        WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key);
-    if (!NT_SUCCESS(status))
-        return FALSE;
-    status = WdfRegistryQueryValue(key, &valueName, 6, Mac, &actualLength,
-                                   &valueType);
-    WdfRegistryClose(key);
-    if (!NT_SUCCESS(status) || valueType != REG_BINARY || actualLength != 6 ||
-        (Mac[0] & 1u) != 0 || RtlEqualMemory(Mac, zero, 6) ||
-        RtlEqualMemory(Mac, broadcast, 6)) {
-        RtlZeroMemory(Mac, 6);
-        return FALSE;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        key = NULL;
     }
-    return TRUE;
-}
-
-/*
- * Fallback when no explicit ProvisionedMacAddress registry override is set:
- * read the machine's factory Wi-Fi MAC directly from the live EL2 ADT
- * (/arm-io/wlan local-mac-address or /chosen mac-address-wifi0). Physical
- * hardware only (never called on the synthetic QEMU transport).
- */
-static BOOLEAN
-AppleBcmWifiReadLiveAdtMac(UCHAR Mac[6])
-{
-    RtlZeroMemory(Mac, 6);
-#if defined(_M_ARM64) || defined(__aarch64__)
-    APPLE_ADT_WIN_MAP adt;
-    int found;
-
-    if (!AppleAdtWinMapLive(&adt))
-        return FALSE;
-    found = AppleAdtQueryWifiMac(adt.Bytes, adt.Size, Mac);
-    AppleAdtWinUnmap(&adt);
-    if (!found) {
-        RtlZeroMemory(Mac, 6);
-        return FALSE;
-    }
-    return TRUE;
-#else
-    return FALSE;
-#endif
+    status = AppleWifiWinResolveDeviceMac(key, &valueName, FALSE, Mac,
+                                          SourceOut);
+    if (key != NULL)
+        WdfRegistryClose(key);
+    return status;
 }
 
 static BOOLEAN
@@ -1563,14 +1516,6 @@ AppleBcmWifiAcquireDartClient(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     if (!NT_SUCCESS(status))
         return status;
 
-    if (AppleBcmWifiIsDartBypass(Context->Device) &&
-        (Context->ChipCommonId & 0xffffu) == APPLE_BCM_WIFI_CHIP_ID_4387) {
-        AppleBcmDartClientSetBypassTarget(
-            &Context->DartClient, APPLE_BCM_DART_T6000_APCIE0_PA,
-            APPLE_T6000_DART_WIFI_SID,
-            (uint32_t)APPLE_BCM_DART_BYPASS_PTE_T6000);
-    }
-
     status = AppleBcmDartClientAcquire(&Context->DartClient,
                                        NTASI_DART_CLIENT_WIFI_RID,
                                        NTASI_DART_CLIENT_SID,
@@ -2299,6 +2244,7 @@ AppleBcmWifiEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     ExRundownCompleted(&context->PollTimerRundown);
     context->PollTimerRundownWaited = TRUE;
     context->Device = device;
+    KeInitializeMutex(&context->WindowMutex, 0);
     context->SyntheticDevice = AppleBcmWifiIsSyntheticTransport(device);
     AppleBcmWifiInitTelemetry(context);
 
@@ -2553,18 +2499,9 @@ AppleBcmWifiEvtPrepareHardwareSynthetic(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     Context->Bar2Length = bar2Descriptor->u.Memory.Length;
     Context->Bar0Physical = bar0Descriptor->u.Memory.Start;
     Context->Bar2Physical = bar2Descriptor->u.Memory.Start;
-    /*
-     * On T8103/T6000 (DartBypass=1), apcie hardware-rejects Device-nGnRnE writes
-     * to PCIe BAR space and requires Device-nGnRE posted writes. Mapping
-     * BAR0/BAR2 with PAGE_WRITECOMBINE combines with Aura's Stage-2 Device-nGnRE
-     * attribute without triggering SErrors. Keep PAGE_NOCACHE on platforms
-     * that use AppleDart.sys.
-     */
+    /* Synthetic QEMU transport has no Apple apcie/DART; map BAR0/BAR2 PAGE_NOCACHE. */
     {
-        ULONG barProtect = PAGE_READWRITE |
-                           (AppleBcmWifiIsDartBypass(Context->Device)
-                                ? PAGE_WRITECOMBINE
-                                : PAGE_NOCACHE);
+        ULONG barProtect = PAGE_READWRITE | PAGE_NOCACHE;
 
         Context->Bar0 = MmMapIoSpaceEx(bar0Descriptor->u.Memory.Start,
                                        Context->Bar0Length, barProtect);
@@ -2705,17 +2642,38 @@ AppleBcmWifiEvtPrepareHardwarePhysical(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     Context->Bar0Physical = bar0Descriptor->u.Memory.Start;
     Context->Bar2Physical = bar2Descriptor->u.Memory.Start;
     /*
-     * On T8103/T6000 (DartBypass=1), apcie hardware-rejects Device-nGnRnE writes
-     * to PCIe BAR space and requires Device-nGnRE posted writes. Mapping
-     * BAR0/BAR2 with PAGE_WRITECOMBINE combines with Aura's Stage-2 Device-nGnRE
-     * attribute without triggering SErrors. Keep PAGE_NOCACHE on platforms
-     * that use AppleDart.sys.
+     * Resolve direct-bypass vs AppleDart.sys policy from live ADT
+     * /arm-io/dart-apcie0 before mapping BAR0/BAR2. On dart,t8020/dart,t6000,
+     * apcie hardware-rejects Device-nGnRnE writes (PAGE_NOCACHE) with SError,
+     * so BARs must use PAGE_WRITECOMBINE (combined with Aura Stage-2
+     * Device-nGnRE). On dart,t8110+ (including M2 T8112 BCM4378/4387),
+     * AppleDart.sys owns the DART and BARs stay PAGE_NOCACHE. Fails closed if
+     * DartBypass=1 is forced on an incompatible DART.
      */
     {
-        ULONG barProtect = PAGE_READWRITE |
-                           (AppleBcmWifiIsDartBypass(Context->Device)
-                                ? PAGE_WRITECOMBINE
-                                : PAGE_NOCACHE);
+        APPLE_BCM_DART_POLICY dartPolicy;
+        ULONG barProtect;
+
+        status = AppleBcmDartClientResolvePolicy(
+            Context->Device, NTASI_DART_CLIENT_WIFI_RID, "AppleBcmWifi",
+            &dartPolicy);
+        if (!NT_SUCCESS(status)) {
+            WIFI_LOG(DPFLTR_ERROR_LEVEL,
+                     "DART policy resolution failed closed (0x%08lx, "
+                     "status=%d, compat=%s, override=%s)\n",
+                     status, (int)dartPolicy.Status,
+                     AppleBcmDartCompatName(dartPolicy.DartInfo.Compat),
+                     AppleBcmDartOverrideName(dartPolicy.Override));
+            Context->Bar0Length = 0;
+            Context->Bar2Length = 0;
+            AppleBcmWifiSetStage(Context, APPLE_BCM_WIFI_STAGE_BAR_MAPPED,
+                                 status);
+            return status;
+        }
+        barProtect = PAGE_READWRITE |
+                     (dartPolicy.UseWriteCombineBars
+                          ? PAGE_WRITECOMBINE
+                          : PAGE_NOCACHE);
 
         Context->Bar0 = MmMapIoSpaceEx(bar0Descriptor->u.Memory.Start,
                                        Context->Bar0Length, barProtect);
@@ -2790,13 +2748,13 @@ AppleBcmWifiEvtPrepareHardwarePhysical(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     Context->DartClientActive = NT_SUCCESS(status);
     if (!NT_SUCCESS(status)) {
         WIFI_LOG(DPFLTR_ERROR_LEVEL,
-                "no DART provider (0x%08lx). Every device-visible buffer this "
-                "driver needs must be mapped by AppleDart.sys into the "
-                "SID-1 domain; without that the endpoint would fault on its "
-                "first DMA. Stopping before any device-visible address is "
-                "programmed\n",
+                "DART setup failed (0x%08lx). Every device-visible buffer this "
+                "driver needs must be backed by either AppleDart.sys or a "
+                "verified dart,t8020/dart,t6000 direct mapping; stopping "
+                "before any device-visible address is programmed\n",
                 status);
-        status = STATUS_DEVICE_NOT_READY;
+        if (status != STATUS_DEVICE_CONFIGURATION_ERROR)
+            status = STATUS_DEVICE_NOT_READY;
         goto fail_release_bus;
     }
 
@@ -3558,6 +3516,7 @@ AppleBcmWifiEvtRuntimeRecoveryWorkItem(WDFWORKITEM WorkItem)
     InterlockedExchange(&context->RuntimeRecoveryInProgress, 1);
     InterlockedExchange(&context->ConsecutiveIoctlTimeouts, 0);
     context->InPlaceReattachPending = TRUE;
+    AppleBcmWifiNotifyTxSpaceAvailable(context);
 
     WIFI_LOG(DPFLTR_WARNING_LEVEL,
              "runtime firmware recovery %lu/3: starting in-place F0 cold "
@@ -3994,6 +3953,13 @@ AppleBcmWifiEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
         steps |= APPLE_BCM_WIFI_D0_EXIT_CLOSE_GATE;
     }
 
+    /*
+     * Polling and hardware completions are now stopped. If EvtAdvanceTxQueue
+     * paused on TX flow-ring backpressure, wake NetAdapterCx so it drains any
+     * remaining OS packets cleanly instead of stalling NDIS across standby.
+     */
+    AppleBcmWifiNotifyTxSpaceAvailable(context);
+
     context->StartTelemetry.d0_exit_steps = steps;
     /* Flushed: on a shutdown or a failed restart this may be the last record
      * the device ever writes. */
@@ -4298,23 +4264,32 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
          * Honor an explicit registry ProvisionedMacAddress override first, then
          * fall back to reading the factory MAC directly from the live EL2 ADT.
          */
-        context->ProvisionedMacValid =
-            AppleBcmWifiReadProvisionedMac(context->ProvisionedMac);
-        if (context->ProvisionedMacValid) {
-            WIFI_LOG(DPFLTR_INFO_LEVEL,
-                     "using registry ProvisionedMacAddress "
-                     "%02x:%02x:%02x:%02x:%02x:%02x\n",
-                     context->ProvisionedMac[0], context->ProvisionedMac[1],
-                     context->ProvisionedMac[2], context->ProvisionedMac[3],
-                     context->ProvisionedMac[4], context->ProvisionedMac[5]);
-        } else if (AppleBcmWifiReadLiveAdtMac(context->ProvisionedMac)) {
-            context->ProvisionedMacValid = TRUE;
-            WIFI_LOG(DPFLTR_INFO_LEVEL,
-                     "using live ADT Wi-Fi MAC "
-                     "%02x:%02x:%02x:%02x:%02x:%02x\n",
-                     context->ProvisionedMac[0], context->ProvisionedMac[1],
-                     context->ProvisionedMac[2], context->ProvisionedMac[3],
-                     context->ProvisionedMac[4], context->ProvisionedMac[5]);
+        {
+            APPLE_WIFI_MAC_SOURCE macSource = APPLE_WIFI_MAC_SRC_NONE;
+            NTSTATUS macStatus = AppleBcmWifiResolveProvisionedMac(
+                context->ProvisionedMac, &macSource);
+
+            if (NT_SUCCESS(macStatus)) {
+                context->ProvisionedMacValid = TRUE;
+                WIFI_LOG(DPFLTR_INFO_LEVEL,
+                         "using %s Wi-Fi MAC "
+                         "%02x:%02x:%02x:%02x:%02x:%02x\n",
+                         macSource == APPLE_WIFI_MAC_SRC_REGISTRY
+                             ? "registry ProvisionedMacAddress"
+                             : "live ADT",
+                         context->ProvisionedMac[0], context->ProvisionedMac[1],
+                         context->ProvisionedMac[2], context->ProvisionedMac[3],
+                         context->ProvisionedMac[4],
+                         context->ProvisionedMac[5]);
+            } else if (macStatus == STATUS_INVALID_PARAMETER) {
+                context->ProvisionedMacValid = FALSE;
+                WIFI_LOG(DPFLTR_ERROR_LEVEL, "%s",
+                         "registry ProvisionedMacAddress is invalid or "
+                         "multicast; refusing to fall back silently\n");
+                return STATUS_INVALID_PARAMETER;
+            } else {
+                context->ProvisionedMacValid = FALSE;
+            }
         }
         if (context->ProvisionedMacValid &&
             !RtlEqualMemory(address, context->ProvisionedMac, 6)) {
@@ -4349,6 +4324,16 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
                 return STATUS_DEVICE_DATA_ERROR;
             }
             RtlCopyMemory(address, readback, sizeof(address));
+        }
+
+        /* Never expose an all-zero, broadcast, multicast, or dummy MAC. */
+        if (!AppleWifiMacIsValidUnicast(address)) {
+            WIFI_LOG(DPFLTR_ERROR_LEVEL,
+                     "resolved radio MAC %02x:%02x:%02x:%02x:%02x:%02x is "
+                     "invalid or multicast; refusing to start adapter\n",
+                     address[0], address[1], address[2], address[3], address[4],
+                     address[5]);
+            return STATUS_DEVICE_DATA_ERROR;
         }
 
         /* The provisioned/firmware address is the PERMANENT identity; never
@@ -5439,9 +5424,14 @@ AppleBcmWifiEvtSetTxQueueNotification(NETPACKETQUEUE PacketQueue,
 
     /* If EvtAdvanceTxQueue left unsubmitted packets due to TX flow-ring
      * backpressure, wake NetAdapterCx immediately if space has already opened
-     * up (Dekker re-check against TX_STATUS completions). */
+     * up OR if D0Exit/standby/recovery has begun (Dekker re-check against
+     * TX_STATUS completions and D0Exit teardown). */
     if (InterlockedCompareExchange(&context->TxBackpressured, 0, 0) != 0 &&
-        AppleBcmWifiHwHasTxSpace(context)) {
+        (InterlockedCompareExchange(&context->D0ExitInProgress, 0, 0) != 0 ||
+         InterlockedCompareExchange(&context->HwClosing, 0, 0) != 0 ||
+         InterlockedCompareExchange(&context->RuntimeRecoveryInProgress, 0, 0) !=
+             0 ||
+         !context->FirmwareReady || AppleBcmWifiHwHasTxSpace(context))) {
         if (InterlockedExchange(&context->TxBackpressured, 0) != 0)
             NetTxQueueNotifyMoreCompletedPacketsAvailable(PacketQueue);
     }
@@ -5648,12 +5638,15 @@ AppleBcmWifiEvtAdvanceTxQueue(NETPACKETQUEUE PacketQueue)
 
     if (InterlockedCompareExchange(&context->RuntimeRecoveryInProgress, 0, 0) !=
             0 ||
+        InterlockedCompareExchange(&context->D0ExitInProgress, 0, 0) != 0 ||
+        InterlockedCompareExchange(&context->HwClosing, 0, 0) != 0 ||
         !context->FirmwareReady || !AppleBcmWifiHwAccessBegin(context)) {
         for (index = packetRing->BeginIndex; index != packetRing->EndIndex;
              index = NetRingIncrementIndex(packetRing, index)) {
             NET_PACKET *packet = NetRingGetPacketAtIndex(packetRing, index);
             if (packet->Ignore == 0)
                 InterlockedIncrement(&context->TxDropped);
+            packet->Ignore = 1;
         }
         InterlockedExchange(&context->TxBackpressured, 0);
         packetRing->BeginIndex = packetRing->EndIndex;
@@ -5702,10 +5695,32 @@ AppleBcmWifiEvtAdvanceTxQueue(NETPACKETQUEUE PacketQueue)
     AppleBcmWifiHwAccessEnd(context);
 
     if (backpressured) {
-        packetRing->BeginIndex = index;
-        packetRing->NextIndex = index;
-        fragmentRing->BeginIndex = nextFragIndex;
-        fragmentRing->NextIndex = nextFragIndex;
+        if (InterlockedCompareExchange(&context->D0ExitInProgress, 0, 0) != 0 ||
+            InterlockedCompareExchange(&context->HwClosing, 0, 0) != 0 ||
+            InterlockedCompareExchange(&context->RuntimeRecoveryInProgress, 0,
+                                       0) != 0 ||
+            !context->FirmwareReady) {
+            /* Standby/D0Exit or recovery began while we hit TX ring
+             * backpressure: drain the remaining OS packets now so NDIS does
+             * not wait forever for completions that cannot arrive. */
+            for (; index != packetRing->EndIndex;
+                 index = NetRingIncrementIndex(packetRing, index)) {
+                NET_PACKET *packet = NetRingGetPacketAtIndex(packetRing, index);
+                if (packet->Ignore == 0)
+                    InterlockedIncrement(&context->TxDropped);
+                packet->Ignore = 1;
+            }
+            InterlockedExchange(&context->TxBackpressured, 0);
+            packetRing->BeginIndex = packetRing->EndIndex;
+            packetRing->NextIndex = packetRing->EndIndex;
+            fragmentRing->BeginIndex = fragmentRing->EndIndex;
+            fragmentRing->NextIndex = fragmentRing->EndIndex;
+        } else {
+            packetRing->BeginIndex = index;
+            packetRing->NextIndex = index;
+            fragmentRing->BeginIndex = nextFragIndex;
+            fragmentRing->NextIndex = nextFragIndex;
+        }
     } else {
         InterlockedExchange(&context->TxBackpressured, 0);
         packetRing->BeginIndex = packetRing->EndIndex;

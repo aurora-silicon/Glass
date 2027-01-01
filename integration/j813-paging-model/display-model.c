@@ -8,6 +8,8 @@
  * AgxwDereferenceDisplayPhysicalPagesLocked. Every DART removal and every
  * release is logged in order. Part 3, step 5.
  */
+#include "agxw_video_plane.h"
+
 KIRQL model_irql = PASSIVE_LEVEL;
 int model_lock_depth;
 
@@ -21,6 +23,11 @@ static struct {
     char log[256];                      /* 'U' n: DART removal of surface n; 'R' n: its pages released */
     unsigned log_len;
     int released_while_mapped;          /* a release of pages the DART still mapped */
+    unsigned presents;
+    APPLE_DISPLAY_SCANOUT_HANDLE presented; /* by the last swap */
+    NTSTATUS present_status;
+    unsigned pushes;
+    PAGXW_DISPLAY_SCANOUT_SURFACE pushed;
 } dm;
 
 static AGXW_DISPLAY_PHYSICAL_REFERENCE dm_refs[DM_SURFACES][4];   /* each surface's references */
@@ -46,6 +53,14 @@ static NTSTATUS dm_query_retired(PVOID Context, APPLE_DISPLAY_SCANOUT_HANDLE Han
     if (n >= DM_SURFACES || OutRetired == NULL) return STATUS_INVALID_PARAMETER;
     *OutRetired = dm.on_screen[n] ? 0u : 1u;
     return STATUS_SUCCESS;
+}
+static NTSTATUS dm_present_scanout(PVOID Context, APPLE_DISPLAY_SCANOUT_HANDLE Handle, uint32_t *SwapId)
+{
+    (void)Context;
+    dm.presents++;
+    dm.presented = Handle;
+    *SwapId = NT_SUCCESS(dm.present_status) ? dm.presents : 0u;
+    return dm.present_status;
 }
 VOID AgxwQueueDisplayFlipWorker(PAGXW_ADAPTER Adapter) { (void)Adapter; dm.worker_queued++; }
 VOID AgxwDereferenceDisplayPhysicalPagesLocked(PAGXW_ADAPTER Adapter, PAGXW_DISPLAY_PHYSICAL_REFERENCE References,
@@ -84,15 +99,9 @@ static BOOLEAN AgxwDisplayPendingPush(PAGXW_ADAPTER Adapter, uint32_t SwapId,
                                       ULONG64 Generation, ULONG SetAddressFlags, uint64_t ScanoutBasePa,
                                       const void *MpoState)
 {
-    (void)Adapter; (void)SwapId; (void)Surface; (void)PrimaryAddress;
+    (void)Adapter; (void)SwapId; (void)PrimaryAddress;
+    dm.pushes++;
+    dm.pushed = Surface;
     (void)Generation; (void)SetAddressFlags; (void)ScanoutBasePa; (void)MpoState;
     return FALSE;
-}
-static VOID AgxwDisplayReleaseFlipSlot(PAGXW_DISPLAY_FLIP_SLOT Slot)
-{
-    if (Slot == NULL) return;
-    Slot->View.Allocation = NULL;
-    Slot->Generation = 0u;
-    (VOID)InterlockedExchange(&Slot->Ready, 0);
-    (VOID)InterlockedExchange(&Slot->Busy, 0);
 }

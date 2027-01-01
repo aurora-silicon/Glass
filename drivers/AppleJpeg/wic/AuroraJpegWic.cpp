@@ -137,6 +137,8 @@ public:
     explicit Source(IStream *Stream) { Real.Reset(Stream); }
     STDMETHODIMP QueryInterface(REFIID, void **Out) override
     {
+        if (Out == nullptr)
+            return E_POINTER;
         *Out = nullptr;
         return E_NOINTERFACE;
     }
@@ -275,6 +277,23 @@ private:
 
 /* ------------------------------------------------------------ picture */
 
+/* True only when \\.\AppleJpeg exists and has at least one live engine (J2, J12, J17). */
+static bool EngineAvailable()
+{
+    JPEG_INFO Info{};
+    HANDLE Device;
+    bool Ready;
+
+    if (g_TimeOuts >= kMaxTimeOuts)
+        return false;
+    Device = AppleJpegOpen();
+    if (Device == INVALID_HANDLE_VALUE)
+        return false;
+    Ready = AppleJpegInfo(Device, &Info) && Info.Engines != 0u;
+    CloseHandle(Device);
+    return Ready;
+}
+
 /* Can the engine decode this? Reads the headers only, more of the file each time until they are complete. */
 static bool HeaderFits(Source *From, ULONGLONG At)
 {
@@ -323,9 +342,8 @@ public:
         BOOL Done;
 
         /* Without an engine the file need not be read. Closed again: reading can take long (J12). */
-        if (g_TimeOuts >= kMaxTimeOuts || (Device = AppleJpegOpen()) == INVALID_HANDLE_VALUE)
+        if (!EngineAvailable())
             return false;
-        CloseHandle(Device);
         if (!ReadAll(From, At, &File, &FileBytes) ||
             !JpegFileIsWhole(File.get(), FileBytes, &Format, &Used) || Format.Width != Width ||
             Format.Height != Height || (Format.Sampling == JpegSamplingGrey) != Grey)
@@ -380,7 +398,9 @@ private:
         if (Stat.cbSize.QuadPart <= At || Stat.cbSize.QuadPart - At > kMaxBytes)
             return false;
         Size = static_cast<size_t>(Stat.cbSize.QuadPart - At);
-        File->reset(new uint8_t[Size]);
+        File->reset(new (std::nothrow) uint8_t[Size]);
+        if (!*File)
+            return false;
         while (*Bytes < Size) {
             ULONG Done = 0;
 
@@ -577,7 +597,7 @@ private:
     {
         if (m_Picture.Valid())
             return true;
-        if (!m_Ours)
+        if (!m_Ours || !m_From)
             return false;
         try {
             m_Ours = m_Picture.Decode(m_From.Get(), m_At, m_Width, m_Height, m_Grey);
@@ -722,6 +742,8 @@ public:
         if (Stream == nullptr || Capability == nullptr)
             return E_INVALIDARG;
         *Capability = 0;
+        if (!EngineAvailable())
+            return S_OK;
         if (FAILED(hr = Stream->Seek(None, STREAM_SEEK_CUR, &At)))
             return hr;
         Back.QuadPart = static_cast<LONGLONG>(At.QuadPart);
@@ -729,7 +751,7 @@ public:
             Ref<Source> From;
 
             *From.Out() = new Source(Stream);
-            Fits = g_TimeOuts < kMaxTimeOuts && HeaderFits(From.Get(), At.QuadPart);
+            Fits = HeaderFits(From.Get(), At.QuadPart);
         } catch (const std::bad_alloc &) {
         }
         hr = Stream->Seek(Back, STREAM_SEEK_SET, nullptr);

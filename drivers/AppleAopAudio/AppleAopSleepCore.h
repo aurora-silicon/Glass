@@ -50,8 +50,9 @@
  *      stop and the wake start them again.
  * S13. The acks. A SLEEP or START answer is taken for any endpoint, in any state, as Linux's
  *      sleep_answered does; it never fails the endpoint's handshake.
- * S14. Unproven on this hardware. One driver-key value turns the whole sequence on, and only on a
- *      board Linux sleeps the AOP on for s2idle (T8142). Without it the AOP is never stopped and
+ * S14. A Mac whose Aura never sleeps the SoC, or a user who does not want it. On only where Aura
+ *      is set up for it, or as the driver-key value SocSleep says (gate failure mode 30), and only
+ *      on a board Linux sleeps the AOP on for s2idle (T8142). Off: the AOP is never stopped and
  *      the role never votes, so the SoC never sleeps: as before.
  * S15. Twice in a row. A stop while asleep, or a wake while awake, does nothing.
  * S16. The gate says "cold" (the SoC slept). That is the point of the sleep, not a loss: the run

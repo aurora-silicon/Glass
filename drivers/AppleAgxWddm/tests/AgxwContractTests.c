@@ -2264,9 +2264,32 @@ static void test_va_layouts(void)
     }
 }
 
+static void test_unprobed_adapter_identity(void)
+{
+    struct agxw_adapter_identity id;
+
+    /* I1 & I2: AddDevice must zero all silicon identity fields (never stamp
+     * J414s / T6020 / G14S) while keeping the 48-byte AGXW wire envelope valid. */
+    memset(&id, 0xa5, sizeof(id));
+    agxw_adapter_identity_init_unprobed(&id);
+    check(id.magic == AGXW_ADAPTER_IDENTITY_MAGIC &&
+              id.version == AGXW_ADAPTER_IDENTITY_VERSION &&
+              id.struct_size == sizeof(struct agxw_adapter_identity) &&
+              id.contract_version == AGXW_CONTRACT_VERSION &&
+              id.submit_private_max_version == AGXW_SUBMIT_PRIVATE_VERSION_V5,
+          "I2: unprobed identity preserves valid AGXW wire envelope");
+    check(id.chip_id == 0u && id.gpu_generation == 0u &&
+              id.gpu_variant == 0u && id.gpu_revision == 0u &&
+              id.features == 0u && id.params_blob_size == 0u,
+          "I1: unprobed identity zeros all silicon fields (no J414s stamp)");
+    /* NULL must not crash. */
+    agxw_adapter_identity_init_unprobed(NULL);
+}
+
 int main(void)
 {
     test_layout();
+    test_unprobed_adapter_identity();
     test_diagnostics_persistence_policy();
     test_pinned_constants();
     test_standard_allocation_descriptor();

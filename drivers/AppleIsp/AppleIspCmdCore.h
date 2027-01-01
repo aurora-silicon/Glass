@@ -387,6 +387,13 @@ void ntasi_isp_cisp_request(struct ntasi_isp_message *req, uint64_t cmd_iova,
 
 /* Timeout the reference uses for a command round trip. */
 #define NTASI_ISP_CISP_TIMEOUT_MS 3000u
+/*
+ * CH_START is answered only after the firmware has started its whole pipeline,
+ * and while it does that it asks the host for dozens of buffers.  The time
+ * above counts from the last buffer it got; this is the limit for the whole
+ * command.
+ */
+#define NTASI_ISP_CH_START_LIMIT_MS 15000u
 /* And for a buffer submission (isp-v4l2.c:22). */
 #define NTASI_ISP_BUFFER_TIMEOUT_MS 1500u
 

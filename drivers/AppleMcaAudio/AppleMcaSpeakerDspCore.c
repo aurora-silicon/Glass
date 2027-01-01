@@ -647,6 +647,7 @@ void ntasi_mca_dsp_init(struct ntasi_mca_dsp_state *st,
         break;
     }
     /* Default M1-M3 / 15" MBA 6-amp TDM slot layout: LW1, RW1, LT, RT, LW2, RW2. */
+    st->slot_count = (uint8_t)NTASI_SPKSAFE_SPEAKER_COUNT;
     st->slot_role[NTASI_SPKSAFE_LEFT_WOOFER_1]  = (uint8_t)NTASI_MCA_DSP_SLOT_LEFT_WOOFER;
     st->slot_role[NTASI_SPKSAFE_RIGHT_WOOFER_1] = (uint8_t)NTASI_MCA_DSP_SLOT_RIGHT_WOOFER;
     st->slot_role[NTASI_SPKSAFE_LEFT_TWEETER]   = (uint8_t)NTASI_MCA_DSP_SLOT_LEFT_TWEETER;
@@ -656,23 +657,28 @@ void ntasi_mca_dsp_init(struct ntasi_mca_dsp_state *st,
     ntasi_mca_dsp_reset(st);
 }
 
-bool ntasi_mca_dsp_configure_slots(struct ntasi_mca_dsp_state *st,
-                                   const struct ntasi_tas2764_amp_desc *amps,
-                                   size_t amp_count)
+bool ntasi_mca_dsp_configure_slots_n(struct ntasi_mca_dsp_state *st,
+                                     const struct ntasi_tas2764_amp_desc *amps,
+                                     size_t amp_count)
 {
     uint8_t roles[NTASI_SPKSAFE_SPEAKER_COUNT];
     uint32_t seen_mask = 0u;
+    uint32_t expected_mask;
     size_t i;
 
-    if (st == NULL || amps == NULL || amp_count != NTASI_SPKSAFE_SPEAKER_COUNT) {
+    if (st == NULL || amps == NULL || amp_count == 0u ||
+        amp_count > NTASI_SPKSAFE_SPEAKER_COUNT) {
         return false;
+    }
+    for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
+        roles[i] = 0xFFu;
     }
     for (i = 0; i < amp_count; i++) {
         uint8_t slot = amps[i].tdm_slot;
         bool is_right;
         bool is_tweeter;
 
-        if (slot >= NTASI_SPKSAFE_SPEAKER_COUNT) {
+        if (slot >= amp_count) {
             return false;
         }
         if ((seen_mask & (1u << slot)) != 0u) {
@@ -681,37 +687,58 @@ bool ntasi_mca_dsp_configure_slots(struct ntasi_mca_dsp_state *st,
         seen_mask |= (1u << slot);
         is_right = ((slot & 1u) != 0u);
         is_tweeter = (amps[i].kind == NTASI_TAS2764_TWEETER);
-        roles[slot] = (uint8_t)(is_tweeter
-                                    ? (is_right ? NTASI_MCA_DSP_SLOT_RIGHT_TWEETER
-                                                : NTASI_MCA_DSP_SLOT_LEFT_TWEETER)
-                                    : (is_right ? NTASI_MCA_DSP_SLOT_RIGHT_WOOFER
-                                                : NTASI_MCA_DSP_SLOT_LEFT_WOOFER));
+        if (amp_count == 1u && !is_tweeter) {
+            roles[slot] = (uint8_t)NTASI_MCA_DSP_SLOT_MONO_WOOFER;
+        } else {
+            roles[slot] = (uint8_t)(is_tweeter
+                                        ? (is_right ? NTASI_MCA_DSP_SLOT_RIGHT_TWEETER
+                                                    : NTASI_MCA_DSP_SLOT_LEFT_TWEETER)
+                                        : (is_right ? NTASI_MCA_DSP_SLOT_RIGHT_WOOFER
+                                                    : NTASI_MCA_DSP_SLOT_LEFT_WOOFER));
+        }
     }
-    if (seen_mask != 0x3Fu) {
+    expected_mask = (1u << amp_count) - 1u;
+    if (seen_mask != expected_mask) {
         return false;
     }
+    st->slot_count = (uint8_t)amp_count;
     for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
         st->slot_role[i] = roles[i];
     }
     return true;
 }
 
-/* ---- main 6-amp stereo render processor ------------------------------- */
+bool ntasi_mca_dsp_configure_slots(struct ntasi_mca_dsp_state *st,
+                                   const struct ntasi_tas2764_amp_desc *amps,
+                                   size_t amp_count)
+{
+    if (amp_count != NTASI_SPKSAFE_SPEAKER_COUNT) {
+        return false;
+    }
+    return ntasi_mca_dsp_configure_slots_n(st, amps, amp_count);
+}
 
-int ntasi_mca_dsp_process_6amp(struct ntasi_mca_dsp_state *st,
-                               const int32_t *in, size_t frames,
-                               int32_t *out, size_t out_capacity)
+/* ---- main multi-amp stereo render processor --------------------------- */
+
+int ntasi_mca_dsp_process(struct ntasi_mca_dsp_state *st,
+                          const int32_t *in, size_t frames,
+                          int32_t *out, size_t out_capacity)
 {
     const struct ntasi_dsp_profile_cfg *cfg;
+    size_t ch_count;
     size_t f;
 
     if (st == NULL || in == NULL || out == NULL) {
         return NTASI_MCA_RENDER_ERR_ARGUMENT;
     }
-    if (frames > (size_t)-1 / NTASI_SPKSAFE_SPEAKER_COUNT) {
+    ch_count = st->slot_count;
+    if (ch_count == 0u || ch_count > NTASI_SPKSAFE_SPEAKER_COUNT) {
         return NTASI_MCA_RENDER_ERR_GEOMETRY;
     }
-    if (out_capacity < frames * NTASI_SPKSAFE_SPEAKER_COUNT) {
+    if (frames > (size_t)-1 / ch_count) {
+        return NTASI_MCA_RENDER_ERR_GEOMETRY;
+    }
+    if (out_capacity < frames * ch_count) {
         return NTASI_MCA_RENDER_ERR_CAPACITY;
     }
 
@@ -738,7 +765,8 @@ int ntasi_mca_dsp_process_6amp(struct ntasi_mca_dsp_state *st,
         int32_t wr32;
         int32_t tl32;
         int32_t tr32;
-        size_t base = f * NTASI_SPKSAFE_SPEAKER_COUNT;
+        int32_t wm32;
+        size_t base = f * ch_count;
 
         /* Stage 1: Psychoacoustic bass enhancement (Bankstown). */
         if (cfg->has_bankstown) {
@@ -801,21 +829,36 @@ int ntasi_mca_dsp_process_6amp(struct ntasi_mca_dsp_state *st,
         wr32 = dsp_q26_to_s32(wr);
         tl32 = dsp_q26_to_s32(tl);
         tr32 = dsp_q26_to_s32(tr);
+        wm32 = dsp_q26_to_s32((wl >> 1) + (wr >> 1));
 
         {
-            int32_t ways[4];
+            int32_t ways[5];
             size_t slot;
 
             ways[NTASI_MCA_DSP_SLOT_LEFT_WOOFER]  = wl32;
             ways[NTASI_MCA_DSP_SLOT_RIGHT_WOOFER] = wr32;
             ways[NTASI_MCA_DSP_SLOT_LEFT_TWEETER] = tl32;
             ways[NTASI_MCA_DSP_SLOT_RIGHT_TWEETER] = tr32;
+            ways[NTASI_MCA_DSP_SLOT_MONO_WOOFER]  = wm32;
 
-            for (slot = 0; slot < NTASI_SPKSAFE_SPEAKER_COUNT; slot++) {
+            for (slot = 0; slot < ch_count; slot++) {
                 uint8_t role = st->slot_role[slot];
-                out[base + slot] = (role < 4u) ? ways[role] : 0;
+                out[base + slot] = (role < 5u) ? ways[role] : 0;
             }
         }
     }
     return NTASI_MCA_RENDER_OK;
+}
+
+int ntasi_mca_dsp_process_6amp(struct ntasi_mca_dsp_state *st,
+                               const int32_t *in, size_t frames,
+                               int32_t *out, size_t out_capacity)
+{
+    if (st == NULL || in == NULL || out == NULL) {
+        return NTASI_MCA_RENDER_ERR_ARGUMENT;
+    }
+    if (st->slot_count != NTASI_SPKSAFE_SPEAKER_COUNT) {
+        return NTASI_MCA_RENDER_ERR_GEOMETRY;
+    }
+    return ntasi_mca_dsp_process(st, in, frames, out, out_capacity);
 }

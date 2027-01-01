@@ -268,8 +268,10 @@ struct agxw_g15_chip_spec {
     uint32_t chip_id;
     uint32_t gpu_generation;       /* 15 or 16 */
     uint32_t gpu_hal_generation;   /* 0 or 200 */
-    uint32_t num_clusters;         /* 1, 2, or 4 */
-    uint32_t cores_per_cluster;    /* 10 */
+    uint32_t min_clusters;         /* minimum valid cluster count (3 for T6034/T6031) */
+    uint32_t num_clusters;         /* maximum cluster count: 1, 2, or 4 */
+    uint32_t cores_per_cluster;    /* maximum cores per cluster: 10 */
+    uint64_t active_mccs;          /* MAIN +0x10a8 active MCC mask (0xff T6031, 0x3f T6034) */
     uint32_t id_ver_val;
     uint32_t id_ver_mask;
     uint32_t id_cnt_val;
@@ -379,6 +381,8 @@ struct agxw_g15_boot_state {
     /* Persistent multi-fault & non-flag event history (AgxwG15FaultLog). */
     struct agxw_g15_fault_log fault_log;
     const struct agxw_g15_chip_spec *chip;
+    uint32_t detected_clusters;
+    uint32_t detected_cores_per_cluster;
 };
 int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,
                       const struct agxw_g17_boot_config *config);

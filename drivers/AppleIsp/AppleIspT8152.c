@@ -444,7 +444,8 @@ BOOLEAN AppleIspT8152Detect(_In_opt_ PCM_RESOURCE_LIST Translated)
     if (memCount != NTASI_ISP_T8152_RES_COUNT)
         return FALSE;
 
-    return (T8152IspDetectAdtChipId() == 0x8152u) ? TRUE : FALSE;
+    const APPLE_ISP_SOC_RULE *rule = AppleIspAdtLookupSocRule(T8152IspDetectAdtChipId());
+    return (rule != NULL && rule->Backend == APPLE_ISP_BACKEND_T8152) ? TRUE : FALSE;
 }
 
 NTSTATUS AppleIspT8152MapResources(_Inout_ PNTASI_ISP_DEVICE Device,

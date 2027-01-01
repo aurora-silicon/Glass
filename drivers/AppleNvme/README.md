@@ -33,6 +33,36 @@ platform data. Unknown hardware fails closed.
   force a controlled bugcheck, and open the resulting dump with matching
   symbols.
 
+## Hibernation bounds
+
+S4 is opt-in. On a backed-up test installation, append
+`hiber=1;hiber_ranges=FIRST-LAST` to the existing device `DriverParameter`.
+Use decimal, inclusive logical block addresses for the one verified Windows
+partition. Derive them from the boot disk's partition offset, size and logical
+sector size. Check alignment and partition boundaries against firmware. Never
+reuse a range from a different disk. A restart loads the new policy.
+
+The live adapter seals the range for the polled hibernate and resume copies.
+Ordinary Windows I/O keeps its existing policy, including access to the EFI
+system partition. The legacy `write_ranges` setting restricts live writes too.
+Do not combine it or `readonly=1` with `hiber_ranges`. Conflicting, repeated or
+invalid S4 ranges disable hibernation in the published dump context without
+affecting live I/O or crash-dump metadata. A hibernation copy without a valid
+write range refuses to start.
+
+Use the same compatible firmware, memory layout and boot options on both
+sides of an S4 cycle. Verify boot time, continued process identities, resume
+events, disk errors and device operation. A platform power-off alone does
+not establish that Windows resumed. Revert the setting on a failed test and
+restart with the original policy before returning the machine to service.
+
+On the J813 with Windows 11 build 26200, Hyper-V, and VBS enabled, the scoped
+range eliminated the disk event 51 warnings and completed consecutive S4
+hibernate/resume cycles to the same Windows session without storage errors
+when paired with the corresponding Aura S4 resume and `AppleCentauriBus`
+cold-handoff fixes. Keep S4 opt-in and validate a backed-up installation
+whenever changing firmware, boot layout, or storage policy.
+
 ## Layout
 
 - `AppleNvme.c`, `.h`, `.inx`: StorPort adapter and target integration.

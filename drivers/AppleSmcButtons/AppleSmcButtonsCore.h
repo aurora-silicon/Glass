@@ -230,4 +230,57 @@ uint32_t ntasi_smcbtn_lid_update(struct ntasi_smcbtn_lid *l, bool closed);
 /* The answer for IOCTL_QUERY_LID: true = open. */
 bool ntasi_smcbtn_lid_reported_open(const struct ntasi_smcbtn_lid *l);
 
+/* -- SMC key presence probing & standby settle policy --------------------- */
+
+/*
+ * Presence state for an optional SMC key ("bHLD" or "MSLD"), learned via
+ * GET_KEY_INFO once per SMC link lifetime:
+ *   - UNKNOWN: not yet probed, or previous probes hit transient errors;
+ *   - PRESENT: GET_KEY_INFO succeeded with a valid width;
+ *   - ABSENT:  SMC answered GET_KEY_INFO with genuine key-not-found (e.g.
+ *              MSLD on all desktop/iMac SKUs, or bHLD on a desktop without it).
+ */
+enum ntasi_smcbtn_key_probe {
+    NTASI_SMCBTN_KEY_UNKNOWN = 0,
+    NTASI_SMCBTN_KEY_PRESENT,
+    NTASI_SMCBTN_KEY_ABSENT,
+};
+
+enum ntasi_smcbtn_probe_outcome {
+    NTASI_SMCBTN_PROBE_OK = 0,
+    NTASI_SMCBTN_PROBE_NOT_FOUND,
+    NTASI_SMCBTN_PROBE_TRANSIENT_ERR,
+    NTASI_SMCBTN_PROBE_BAD_WIDTH,
+};
+
+/*
+ * Update key presence state from one GET_KEY_INFO outcome.  Transient
+ * transport errors and invalid widths never poison UNKNOWN -> ABSENT, and an
+ * already-PRESENT key is never downgraded to ABSENT.
+ */
+void ntasi_smcbtn_key_probe_update(enum ntasi_smcbtn_key_probe *state,
+                                   enum ntasi_smcbtn_probe_outcome outcome);
+
+/*
+ * Whether a bHLD poll result should tear down and reopen the SMC link.
+ * Genuine key absence keeps the link open instead of thrashing every 60 ms.
+ */
+bool ntasi_smcbtn_link_should_close(enum ntasi_smcbtn_key_probe power_state,
+                                    bool power_call_ok);
+
+/*
+ * Whether the lid half of a poll pass is settled for standby SoC sleep.
+ * When MSLD is genuinely absent (desktops/iMacs), lid is settled so the 250 ms
+ * timer does not block Aura SoC sleep forever.
+ */
+bool ntasi_smcbtn_lid_settled(enum ntasi_smcbtn_key_probe lid_state,
+                              bool lid_read_ok);
+
+/* Whether the entire poll pass left no pending work for standby SoC sleep. */
+bool ntasi_smcbtn_poll_settled(bool lid_settled,
+                               bool press_active,
+                               bool wake_swallow,
+                               bool release_pending,
+                               bool keys_asserted);
+
 #endif /* NTASI_APPLE_SMC_BUTTONS_CORE_H */

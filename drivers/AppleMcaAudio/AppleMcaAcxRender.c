@@ -981,7 +981,8 @@ static NTSTATUS AppleMcaEvtRenderCircuitCreateStream(WDFDEVICE Device,
      * STATUS_ACCESS_DENIED at open has something to report; one that gets a
      * stream which plays nothing has a mystery.
      */
-    if (isHeadphone ? !AppleMcaHeadphoneRouteSafe(adapter) : !adapter->RenderPermitted)
+    if (isHeadphone ? !AppleMcaHeadphoneRouteSafe(adapter)
+                    : (!adapter->RenderPermitted || !adapter->SpeakerBoardVerified))
         return STATUS_ACCESS_DENIED;
 
     /* 48 kHz stereo only (shared with 48 kHz I/V sense clock); accept 24-in-32
@@ -1093,7 +1094,7 @@ NTSTATUS AppleMcaAcxCreateRenderCircuit(PNTASI_MCA_ADAPTER Adapter)
     if (Adapter->J316s) {
         return STATUS_SUCCESS;
     }
-    if (!Adapter->RenderPermitted) {
+    if (!Adapter->RenderPermitted || !Adapter->SpeakerBoardVerified) {
         return STATUS_SUCCESS;
     }
     if (!Adapter->Telemetry.AmpsInitialised || !Adapter->DartInstalled) {

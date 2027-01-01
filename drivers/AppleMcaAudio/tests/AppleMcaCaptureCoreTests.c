@@ -404,13 +404,13 @@ static void test_amp_sense_slots_tile_the_twelve_channel_stream(void)
                                               NTASI_TAS2764_J414S_AMP_COUNT, 12u) ==
           NTASI_MCA_CAPTURE_OK);
 
-    /* And the slot map really is speakersafetyd's channel map times two. */
-    check(imon[0] / 2u == 0u && vmon[0] / 2u == 1u); /* Left Woofer 1  */
-    check(imon[1] / 2u == 4u && vmon[1] / 2u == 5u); /* Left Tweeter   */
-    check(imon[2] / 2u == 8u && vmon[2] / 2u == 9u); /* Left Woofer 2  */
-    check(imon[3] / 2u == 2u && vmon[3] / 2u == 3u); /* Right Woofer 1 */
-    check(imon[4] / 2u == 6u && vmon[4] / 2u == 7u); /* Right Tweeter  */
-    check(imon[5] / 2u == 10u && vmon[5] / 2u == 11u); /* Right Woofer 2 */
+    /* And the slot map really is speakersafetyd's channel map times two (in TDM-slot order). */
+    check(imon[0] / 2u == 0u && vmon[0] / 2u == 1u); /* Left Woofer 1  (slot 0) */
+    check(imon[1] / 2u == 2u && vmon[1] / 2u == 3u); /* Right Woofer 1 (slot 1) */
+    check(imon[2] / 2u == 4u && vmon[2] / 2u == 5u); /* Left Tweeter   (slot 2) */
+    check(imon[3] / 2u == 6u && vmon[3] / 2u == 7u); /* Right Tweeter  (slot 3) */
+    check(imon[4] / 2u == 8u && vmon[4] / 2u == 9u); /* Left Woofer 2  (slot 4) */
+    check(imon[5] / 2u == 10u && vmon[5] / 2u == 11u); /* Right Woofer 2 (slot 5) */
 
     /* The count and the stream width must agree. */
     check(ntasi_mca_capture_check_sense_slots(imon, vmon,

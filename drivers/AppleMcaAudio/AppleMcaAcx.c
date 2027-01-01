@@ -38,7 +38,7 @@
 
 #include "AppleMcaAudio.h"
 
-#include "AppleMcaKsCompat.h"
+#include "../../common/audio/AppleKsCompat.h"
 
 #include <ks.h>
 /*

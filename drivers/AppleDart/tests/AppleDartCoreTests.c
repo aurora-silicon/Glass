@@ -15,15 +15,15 @@ static void check(int cond, const char *what)
 
 static void test_masks(void)
 {
-    check(NTASI_DART_GENMASK(39, 14) == 0xFFFFFFC000ull, "GENMASK(39,14)");
+    check(NTASI_DART_GENMASK(35, 14) == 0xFFFFFC000ull, "GENMASK(35,14)");
     check(NTASI_DART_GENMASK(39, 10) == 0xFFFFFFFC00ull, "GENMASK(39,10)");
     check(NTASI_DART_GENMASK(51, 40) == 0xFFF0000000000ull, "GENMASK(51,40)");
     check(NTASI_DART_GENMASK(0, 0) == 0x1ull, "GENMASK(0,0)");
 
-    check(ntasi_dart_field_shift(NTASI_DART_GENMASK(39, 14)) == 14, "shift t8020");
+    check(ntasi_dart_field_shift(NTASI_DART_GENMASK(35, 14)) == 14, "shift t8020");
     check(ntasi_dart_field_shift(NTASI_DART_GENMASK(39, 10)) == 10, "shift t6000");
 
-    check(ntasi_dart_params_t8020.offset_mask == 0xFFFFFFC000ull, "t8020 mask");
+    check(ntasi_dart_params_t8020.offset_mask == 0xFFFFFC000ull, "t8020 mask (36-bit PA)");
     check(ntasi_dart_params_t6000.offset_mask == 0xFFFFFFFC00ull, "t6000 mask");
     check(ntasi_dart_params_t8020.pte_flags == 0xFFF0000000003ull, "t8020 flags");
     check(ntasi_dart_params_t6000.pte_flags == 0xFFF0000000001ull, "t6000 flags");
@@ -83,10 +83,15 @@ static void test_rejects(void)
           "reject 8K-aligned");
 
     /* An address that overflows the generation's offset field is rejected. The
-     * T8020 field is narrower than T6000's, so 2^40 fits T6000 but not T8020. */
+     * T8020 field is 36-bit (GENMASK(35,14)), so 2^36 fits T6000 but not T8020. */
+    check(ntasi_dart_pte_encode(&ntasi_dart_params_t8020, 1ull << 36, 0, &pte) ==
+              NTASI_DART_ERR_RANGE,
+          "t8020 rejects 2^36");
     check(ntasi_dart_pte_encode(&ntasi_dart_params_t8020, 1ull << 40, 0, &pte) ==
               NTASI_DART_ERR_RANGE,
           "t8020 rejects 2^40");
+    check(ntasi_dart_pte_encode(&ntasi_dart_params_t6000, 1ull << 36, 0, &pte) == NTASI_DART_OK,
+          "t6000 accepts 2^36");
     check(ntasi_dart_pte_encode(&ntasi_dart_params_t6000, 1ull << 40, 0, &pte) == NTASI_DART_OK,
           "t6000 accepts 2^40");
 

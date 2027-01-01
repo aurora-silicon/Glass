@@ -17,58 +17,7 @@
 
 #include "AppleAopAudio.h"
 #include "AppleAopT8152.h"
-#include "AppleAopT6030Core.h"
-
-/* Same minimal SDK-header shim as AppleAopAcx.c (no FPU usage anywhere). */
-#ifndef CDECL
-#define CDECL
-#endif
-#ifndef BOOL
-typedef int BOOL;
-#endif
-#ifndef FLOAT
-typedef float FLOAT;
-#endif
-typedef unsigned long DWORD;
-typedef unsigned short WORD;
-typedef unsigned char BYTE;
-#ifndef WINAPI
-#define WINAPI __stdcall
-#endif
-#ifndef CALLBACK
-#define CALLBACK __stdcall
-#endif
-#ifndef APIENTRY
-#define APIENTRY WINAPI
-#endif
-#ifndef MAX_PATH
-#define MAX_PATH 260
-#endif
-typedef struct tagRECT { LONG left; LONG top; LONG right; LONG bottom; } RECT;
-typedef struct tagSIZE { LONG cx; LONG cy; } SIZE;
-typedef struct tagPOINT { LONG x; LONG y; } POINT;
-typedef DWORD COLORREF;
-typedef unsigned int UINT;
-typedef int INT;
-#ifndef NEAR
-#define NEAR
-#endif
-#ifndef FAR
-#define FAR
-#endif
-typedef struct tagBITMAPINFOHEADER {
-    DWORD biSize;
-    LONG  biWidth;
-    LONG  biHeight;
-    WORD  biPlanes;
-    WORD  biBitCount;
-    DWORD biCompression;
-    DWORD biSizeImage;
-    LONG  biXPelsPerMeter;
-    LONG  biYPelsPerMeter;
-    DWORD biClrUsed;
-    DWORD biClrImportant;
-} BITMAPINFOHEADER;
+#include "../../common/audio/AppleKsCompat.h"
 
 #include <ks.h>
 #include <mmreg.h>
@@ -128,7 +77,7 @@ static VOID T8152ConvertCinFloatFrames(const int32_t *Src1ChS32, PUCHAR Dst, ULO
     ULONG f;
 
     for (f = 0u; f < Frames; f++)
-        out[f] = ntasi_t6030_s32_to_f32bits(Src1ChS32[f]);
+        out[f] = ntasi_aop_mic_s32_to_f32bits(Src1ChS32[f]);
 }
 
 static VOID T8152ConvertFloatRenderFrames(const UCHAR *Src, int32_t *Dst, ULONG Frames,
@@ -219,9 +168,9 @@ VOID AppleAopT8152AcxDeliverCaptureLocked(PNTASI_T8152_ACX_STREAM_HOOK Hook,
 
         if (Kind == NtasiT8152StreamHpai) {
             const uint32_t *src = ((const uint32_t *)DmaData) + (SIZE_T)srcFrame * 3u;
-            ntasi_t8152_convert_hpai_frames(src, dst, chunkFrames,
-                                            Hook->Channels, Hook->BitsPerSample,
-                                            Hook->IsFloat != FALSE);
+            ntasi_aop_mic_convert_hpai_frames(&Hook->MicDsp, src, dst, chunkFrames,
+                                              Hook->Channels, Hook->BitsPerSample,
+                                              Hook->IsFloat != FALSE);
         } else if (Kind == NtasiT8152StreamCin) {
             const int32_t *src = ((const int32_t *)DmaData) + (SIZE_T)srcFrame;
             if (Hook->IsFloat && Hook->BitsPerSample == 32u)
@@ -436,10 +385,17 @@ static NTSTATUS T8152PopulateFormatList(PNTASI_AOP_T8152_STATE State,
         break;
 
     case NtasiT8152StreamSpkr:
-        if (State->Prof.Board == NtasiAopBoardJ813) {
-            /* T8142: 4 (J813) or 6 (J815) distinct speaker lanes fed by sgv2_apo.dll. */
+        if (State->SpeakerguardRequiredReg != 0u) {
+            /*
+             * When speakerguardd v2 is required (both T8142 and T8152/J804),
+             * expose the physical per-amp speaker channel count (4 on J813,
+             * 6 on J804/J815/J704) fed by sgv2_apo.dll so the endpoint format
+             * matches SGv2 provisioning channels.
+             */
             WORD spkrCh = (WORD)State->Prof.SpkrSlots;
-            DWORD spkrMask = (spkrCh == NTASI_T8142_J815_SPKR_SLOTS) ? mask51 : maskQuad;
+            DWORD spkrMask = (spkrCh == NTASI_T8142_J815_SPKR_SLOTS) ? mask51
+                           : (spkrCh == NTASI_T8142_SPKR_SLOTS) ? maskQuad
+                           : maskStereo;
             status = T8152AddFormat(Device, List, spkrCh, 32u, 24u, spkrMask, FALSE, TRUE);
             if (NT_SUCCESS(status))
                 status = T8152AddFormat(Device, List, spkrCh, 32u, 32u, spkrMask, FALSE, FALSE);
@@ -450,7 +406,7 @@ static NTSTATUS T8152PopulateFormatList(PNTASI_AOP_T8152_STATE State,
             if (NT_SUCCESS(status))
                 status = T8152AddFormat(Device, List, spkrCh, 16u, 16u, spkrMask, FALSE, FALSE);
         } else {
-            /* J804: Stereo 48 kHz: 32-bit (24 valid) default, 32/32 PCM, 32-bit float, 24/24, 16/16. */
+            /* Non-speakerguard bench mode: Stereo 48 kHz. */
             status = T8152AddFormat(Device, List, 2u, 32u, 24u, maskStereo, FALSE, TRUE);
             if (NT_SUCCESS(status))
                 status = T8152AddFormat(Device, List, 2u, 32u, 32u, maskStereo, FALSE, FALSE);
@@ -541,13 +497,51 @@ static NTSTATUS T8152EvtStreamReleaseHardware(ACXSTREAM Stream)
     return STATUS_SUCCESS;
 }
 
+static ULONG T8152ReadMicGainDb(WDFDEVICE Device)
+{
+    DECLARE_CONST_UNICODE_STRING(valName, L"MicGainDb");
+    WDFKEY key = NULL;
+    ULONG val = NTASI_AOP_MIC_DEFAULT_GAIN_DB;
+    NTSTATUS st;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return val;
+
+    if (Device != NULL) {
+        st = WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE,
+                                      KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key);
+        if (NT_SUCCESS(st)) {
+            st = WdfRegistryQueryULong(key, &valName, &val);
+            WdfRegistryClose(key);
+            key = NULL;
+            if (NT_SUCCESS(st))
+                return (val <= NTASI_AOP_MIC_MAX_GAIN_DB) ? val : NTASI_AOP_MIC_MAX_GAIN_DB;
+        }
+    }
+
+    st = WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_READ,
+                                            WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (NT_SUCCESS(st)) {
+        st = WdfRegistryQueryULong(key, &valName, &val);
+        WdfRegistryClose(key);
+        if (NT_SUCCESS(st))
+            return (val <= NTASI_AOP_MIC_MAX_GAIN_DB) ? val : NTASI_AOP_MIC_MAX_GAIN_DB;
+    }
+
+    return NTASI_AOP_MIC_DEFAULT_GAIN_DB;
+}
+
 static NTSTATUS T8152EvtStreamRun(ACXSTREAM Stream)
 {
     PT8152_STREAM_CTX ctx = T8152GetStreamCtx(Stream);
+    ULONG gainDb = NTASI_AOP_MIC_DEFAULT_GAIN_DB;
     NTSTATUS status;
 
     if (ctx == NULL || ctx->State == NULL)
         return STATUS_INVALID_DEVICE_STATE;
+
+    if (ctx->Kind == NtasiT8152StreamHpai)
+        gainDb = T8152ReadMicGainDb(ctx->State->Device);
 
     WdfSpinLockAcquire(ctx->State->DmaLock);
     ctx->Hook.ByteOffset = 0u;
@@ -565,6 +559,8 @@ static NTSTATUS T8152EvtStreamRun(ACXSTREAM Stream)
     ctx->Hook.SetPacketCalls = 0u;
     ctx->Hook.SetPacketLast = 0u;
     ctx->Hook.SetPacketLastStatus = 0;
+    if (ctx->Kind == NtasiT8152StreamHpai)
+        ntasi_aop_mic_dsp_init(&ctx->Hook.MicDsp, gainDb);
     ctx->Hook.Running = TRUE;
     WdfSpinLockRelease(ctx->State->DmaLock);
 
@@ -926,7 +922,7 @@ static NTSTATUS T8152EvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit
                 return STATUS_NOT_SUPPORTED;
             }
         } else if (kind == NtasiT8152StreamSpkr) {
-            ULONG wantCh = (st->Prof.Board == NtasiAopBoardJ813) ? st->Prof.SpkrSlots : 2u;
+            ULONG wantCh = (st->SpeakerguardRequiredReg != 0u) ? st->Prof.SpkrSlots : 2u;
             BOOLEAN ok = (channels == wantCh) &&
                          ((isPcm && (bits == 16u || bits == 24u || bits == 32u)) ||
                           (isFloat && bits == 32u));
@@ -998,6 +994,7 @@ static NTSTATUS T8152EvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit
     sctx->Hook.IsFloat = isFloat;
     sctx->Hook.IsRender = isRender;
     sctx->Hook.SpkrSlots = st->Prof.SpkrSlots;
+    ntasi_aop_mic_dsp_init(&sctx->Hook.MicDsp, NTASI_AOP_MIC_DEFAULT_GAIN_DB);
 
     WdfSpinLockAcquire(st->DmaLock);
     if (st->StreamHooks[kind] != NULL) {
@@ -1114,11 +1111,12 @@ static NTSTATUS T8152CreateOneCircuit(PNTASI_AOP_T8152_STATE State,
 
     /*
      * Populate the built-in RAW data format list on endpoints that do not
-     * require an EFX protection APO.  J813 speakers route through speakerguardd's
+     * require an EFX protection APO.  Whenever speakerguardd v2 is required
+     * (J804 and J813/J815/J704), speakers route through speakerguardd's
      * DEFAULT-mode EFX APO (matching AppleMcaAcxRender.c), so leaving RAW empty
      * prevents clients from bypassing the protection APO via RAW mode.
      */
-    if (!(State->Prof.Board == NtasiAopBoardJ813 && Kind == NtasiT8152StreamSpkr)) {
+    if (!(Kind == NtasiT8152StreamSpkr && State->SpeakerguardRequiredReg != 0u)) {
         ACXDATAFORMATLIST rawList = AcxPinGetRawDataFormatList(pins[0]);
         if (rawList != NULL) {
             status = T8152PopulateFormatList(State, Kind, rawList);
@@ -1236,7 +1234,7 @@ NTSTATUS AppleAopT8152AcxCreateCircuits(PNTASI_AOP_T8152_STATE State)
     }
 
     /* 4. Protected Internal Speakers (spkr) */
-    if (State->AmpsReady && State->SvcSpkr.Attached) {
+    if (State->Prof.SpeakerBoardVerified && State->AmpsReady && State->SvcSpkr.Attached) {
         status = T8152CreateOneCircuit(State, NtasiT8152StreamSpkr,
                                        &GUID_APPLE_T8152_SPKR_COMPONENT,
                                        &nameSpkr,

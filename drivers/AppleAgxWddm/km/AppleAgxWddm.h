@@ -83,9 +83,11 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "agxw_barrier_elision.h"
 #include "agxw_backing_pool.h"
 #include "agxw_completion.h"
+#include "agxw_scheduler_notification.h"
 #include "agxw_clock.h"
 #include "agxw_unified_snapshot_copy.h"
 #include "agxw_scanout.h"
+#include "agxw_video_plane.h"
 #include "agxw_cdd_copy.h"
 #include "agxw_context.h"
 #include "agxw_context0.h"
@@ -125,6 +127,7 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "agxw_unified_resources.h"
 #include "AppleDisplayLibrary.h"
 #include "../../../include/AppleSocSleepGate.h"
+#include "../../../include/AppleMemoryFloorInterface.h"
 
 /*
  * AGXW_ADAPTER embeds APPLE_DISPLAY_DEVICE, which embeds DXGKRNL_INTERFACE,
@@ -825,6 +828,24 @@ enum agxw_display_mpo_kind {
     AGXW_DISPLAY_MPO3 = 2,
 };
 
+struct _AGXW_DISPLAY_SCANOUT_SURFACE;
+
+/* What a flip does to the video under the desktop (core/agxw_video_plane.h).
+ * All zero: nothing. The allocation reference of View belongs to the flip
+ * slot's copy and to no other (FAILURE-MODES-video-plane.md P15, P16). */
+typedef struct _AGXW_DISPLAY_VIDEO_FLIP {
+    ULONG64 PresentId;
+    AGXW_DISPLAY_ALLOCATION_VIEW View; /* Allocation set only with SHOW */
+    struct asi_disp_rect Src;
+    struct asi_disp_rect Dst;
+    ULONG Op;                          /* enum agxw_video_op */
+    USHORT ScanFormat;
+    UCHAR Colorspace;
+    UCHAR Transfer;
+    /* In a pending entry: the video this swap shows. */
+    struct _AGXW_DISPLAY_SCANOUT_SURFACE *Surface;
+} AGXW_DISPLAY_VIDEO_FLIP, *PAGXW_DISPLAY_VIDEO_FLIP;
+
 /* Kept outside AGXW_DISPLAY_FLIP_SLOT so adding the WDDM MPO retirement
  * contract does not move the long-standing crash-snapshot fields that follow
  * the embedded flip-slot array.  Ready is the publication barrier for the
@@ -835,10 +856,15 @@ typedef struct _AGXW_DISPLAY_MPO_STATE {
     BOOLEAN Enabled;
     UCHAR ColorSpaceTag; /* 0=sRGB/P3, 1=PQ/BT2020, 2=Linear/BT709, 3=sRGB/BT2020 */
     UCHAR FlipImmediate;
-    UCHAR Reserved;
+    UCHAR DesktopKept; /* AGXW_DISPLAY_MPO3: only the video changes */
     ULONG64 PresentId;
-    DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES BaseAttributes;
+    union {
+        DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES BaseAttributes; /* AGXW_DISPLAY_MPO_BASE */
+        AGXW_DISPLAY_VIDEO_FLIP Video;                     /* AGXW_DISPLAY_MPO3 */
+    };
 } AGXW_DISPLAY_MPO_STATE, *PAGXW_DISPLAY_MPO_STATE;
+/* The adapter's crash-snapshot offsets behind arrays of these stay. */
+_Static_assert(sizeof(AGXW_DISPLAY_MPO_STATE) == 104u, "MPO state size drift");
 
 typedef struct _AGXW_DISPLAY_COMPLETION_SLOT {
     volatile LONG Busy;
@@ -872,6 +898,32 @@ typedef struct _AGXW_DISPLAY_SCANOUT_SURFACE {
     SIZE_T PhysicalReferenceCount;
     ULONG64 LastUseGeneration;
 } AGXW_DISPLAY_SCANOUT_SURFACE, *PAGXW_DISPLAY_SCANOUT_SURFACE;
+
+/* The video on its own display layer. */
+typedef struct _AGXW_VIDEO_PLANE {
+    BOOLEAN Enabled;                       /* driver key AgxwVideoPlane, at start */
+    /* What the last swap showed; only the flip worker writes it. */
+    PAGXW_DISPLAY_SCANOUT_SURFACE Surface; /* NULL: no video */
+    struct asi_disp_rect Src;
+    struct asi_disp_rect Dst;
+    volatile LONG64 PendingPresentId;      /* like DisplayMpo3PendingPresentId */
+    /* AgxwVideoPlaneV1; the counters are interlocked. */
+    struct agxw_video_record_v1 Record;
+    volatile LONG RecordDirty;
+    volatile LONG RecordQueued;
+    volatile LONG RecordStopping;
+    LONG64 RecordWrittenAt;                /* interrupt time, 100 ns */
+    WORK_QUEUE_ITEM RecordWork;
+    /* How a cached video is mapped; one buffer can come in both ranges. */
+    USHORT ScanFormat[AGXW_DISPLAY_SCANOUT_SURFACE_COUNT];
+} AGXW_VIDEO_PLANE, *PAGXW_VIDEO_PLANE;
+
+#define AGXW_VIDEO_COUNT(adapter, field)                                      \
+    do {                                                                      \
+        (VOID)InterlockedIncrement(                                           \
+            (volatile LONG *)&(adapter)->VideoPlane.Record.field);            \
+        (VOID)InterlockedExchange(&(adapter)->VideoPlane.RecordDirty, 1);     \
+    } while (0)
 
 typedef struct _AGXW_DISPLAY_SURFACE_COLOR_CACHE {
     APPLE_DISPLAY_SCANOUT_HANDLE Handle;
@@ -1153,6 +1205,7 @@ _Static_assert(sizeof(AGXW_FLIP_DROP_ENTRY) == 32u,
 #define AGXW_FLIP_REJECT_PAGING_PLAN     8u  /* GetAllocationPagingPlan failed */
 #define AGXW_FLIP_REJECT_NOT_SHAREABLE   9u  /* plan.shareable == 0 */
 #define AGXW_FLIP_REJECT_NOT_LIFTED      10u /* J813 unified owner without AgxwFirstDrawLift */
+#define AGXW_FLIP_REJECT_PLANES          11u /* plane list present: not a list this driver offered */
 
 /* Submit-latency stamp ring. Power of two so the index is a mask, and large
  * enough that a fence cannot wrap within one submit's flight time at any rate
@@ -1228,9 +1281,11 @@ typedef struct _AGXW_VIDEO_NODE_STATE {
     BOOLEAN HasPreemptedFence;
     BOOLEAN Initialized;
     BOOLEAN Active;
-    UCHAR Reserved[2];
+    BOOLEAN NotifyRetryArmed;
+    UCHAR Reserved;
     volatile LONG NotifyWorkState;
     ULONG ReservedPad;
+    struct agxw_video_early_tags EarlyTags;
     KTIMER WatchdogTimer;
     KDPC WatchdogDpc;
     WORK_QUEUE_ITEM NotifyWorkItem;
@@ -3302,6 +3357,11 @@ typedef struct _AGXW_ADAPTER {
      * 0 forces publication, 1 allows skipping direct write-back cleans. */
     volatile LONG TunableDirectFlushPolicy;
 
+    /* Incremented under DeviceLock right before signaling
+     * PriorEventRetirementEvent so worker pumps can detect a retirement that
+     * raced between a STATUS_WORKING_SET_QUOTA probe and re-enqueueing. */
+    volatile LONG PriorEventRetirementEpoch;
+
     /* --- v107 batched direct-page cache maintenance window ----------------
      * The declared read set is the whole live BO table, so an idle-desktop
      * submit walked 12,080 native pages and cleaned about 9,000 of them one
@@ -4070,9 +4130,6 @@ typedef struct _AGXW_ADAPTER {
      * AgxwG17BackendStart before Started, by nothing else; zeroed (off) at
      * allocation. Takes a reserved byte: no size or offset change. */
     BOOLEAN J813FirstDrawLift;
-    BOOLEAN IsJ516cUnified;
-    BOOLEAN IsJ313Unified;
-    BOOLEAN IsJ804Unified;
     /* Producer S1 (D3): the one park of the oldest READY flip (a standard
      * primary named by a live write set, or both snapshot slots unretired).
      * The worker owns it; AgxwDisplayCancelPark clears it. The timer and its
@@ -4594,7 +4651,46 @@ typedef struct _AGXW_ADAPTER {
      * non-paging at head, or held behind an older G17 render; appended
      * strictly at tail). */
     volatile LONG64 PagingHeadSinceTick;
+    /* AGXW_HELD_WRITE entries, under FenceDependencyLock (appended at tail;
+     * earlier offsets frozen). */
+    LIST_ENTRY HeldWriteList;
+    /* Table pages kept per VA range (FAILURE-MODES-keep-table-pages.md):
+     * AgxwKeepTablePages, on unless 0; the tables moved to their range's page;
+     * those left where they were; the kept pages given to another table. */
+    volatile LONG TunableKeepTablePages;
+    volatile LONG KeptTableMoves;
+    volatile LONG KeptTableSkips;
+    volatile LONG KeptTableLosses;
+    /* Exact SoC chip ID resolved at unified preflight (e.g. 0x6034 vs 0x6031
+     * sharing AGXW_PROFILE_J516C; appended strictly at tail). */
+    uint32_t UnifiedChipId;
+    AGXW_VIDEO_PLANE VideoPlane;
+    /* A driver update without a restart (FAILURE-MODES-live-update.md).
+     * G17HandoverHold: the firmware runs, but no driver uses it; the interrupt
+     * routine reads the mailboxes into the rings and wakes nobody.
+     * Handover: the record this driver was given in AddDevice, until its start
+     * ends (AppleAgxWddmHandover.h). */
+    volatile LONG G17HandoverHold;
+    struct _AGXW_HANDOVER_RECORD *Handover;
+    LONG HandoverStatus; /* not a success: Handover must not be started from */
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
+
+/* What the GPU half leaves for the next driver. Everything it points to is
+ * pool or contiguous memory that no driver frees. */
+typedef struct _AGXW_G17_HANDOVER {
+    PVOID Platform; /* struct agxw_g17_platform, its session held */
+    PVOID Rings;    /* both mailbox rings, with what is in them */
+    ULONG InterruptCount;
+    ULONG TtbatPublished;  /* the shared context's table was written */
+    PVOID Job;             /* struct agxw_g17_job; NULL: none was opened yet */
+    uint64_t EmptyRoot;    /* what that context names now */
+    PVOID EmptyRootCpu;
+    PVOID Tables;          /* the client page tables, AGXW_G17R_TABLE */
+    ULONG TableCount;
+    ULONG PrimaryChunks;   /* 0: the pool stays with the last driver */
+    ULONG SlotChunks;      /* 0: no snapshot slot had chunks of its own */
+    PVOID *PrimaryRaw;     /* the pool's, then the slots'; the taker frees this list */
+} AGXW_G17_HANDOVER, *PAGXW_G17_HANDOVER;
 
 /* AgxwLoadTunables runs with a provisional G14 identity. Resolve auto
  * here, after handoff, so cold start and retained restart agree. */
@@ -4684,6 +4780,9 @@ FORCEINLINE VOID AgxwKmdWaitDone(PAGXW_ADAPTER Adapter, const struct agxw_kmd_wa
 typedef struct _AGXW_PRIMARY_WRITE_SET AGXW_PRIMARY_WRITE_SET;
 NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter);
 VOID AgxwG17StopPrimaryPoolHelpers(PAGXW_ADAPTER Adapter);
+/* PASSIVE, behind AgxwG17StopPrimaryPoolHelpers: the chunks of a pool nobody
+ * leases from leave this driver. Otherwise Out names none. */
+VOID AgxwG17PrimaryPoolHandoverRelease(PAGXW_ADAPTER Adapter, PAGXW_G17_HANDOVER Out);
 NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     const struct agxw_submit_private *Private, uint32_t Bytes,
     AGXW_PRIMARY_WRITE_SET **Set);
@@ -5548,15 +5647,7 @@ static __forceinline uint32_t AgxwUnifiedExpectedProfileId(const AGXW_ADAPTER *A
 {
     if (Adapter == NULL)
         return AGXW_PROFILE_G14;
-    if (Adapter->UnifiedProfileId != 0u)
-        return Adapter->UnifiedProfileId;
-    if (Adapter->IsJ804Unified)
-        return AGXW_PROFILE_J804;
-    if (Adapter->IsJ313Unified)
-        return AGXW_PROFILE_J313;
-    if (Adapter->IsJ516cUnified)
-        return AGXW_PROFILE_J516C;
-    return AGXW_PROFILE_J813;
+    return Adapter->UnifiedProfileId != 0u ? Adapter->UnifiedProfileId : AGXW_PROFILE_J813;
 }
 static __forceinline BOOLEAN AgxwIsUnifiedOwner(const AGXW_ADAPTER *Adapter)
 {
@@ -5564,26 +5655,6 @@ static __forceinline BOOLEAN AgxwIsUnifiedOwner(const AGXW_ADAPTER *Adapter)
            Adapter->J813UnifiedResourcesReady && Adapter->HardwareProfile != NULL &&
            agxw_profile_is_unified(Adapter->HardwareProfile) &&
            Adapter->HardwareProfile->id == AgxwUnifiedExpectedProfileId(Adapter);
-}
-static __forceinline BOOLEAN AgxwIsJ516cUnifiedOwner(const AGXW_ADAPTER *Adapter)
-{
-    return AgxwIsUnifiedOwner(Adapter) &&
-           Adapter->HardwareProfile->id == AGXW_PROFILE_J516C;
-}
-static __forceinline BOOLEAN AgxwIsJ514sUnifiedOwner(const AGXW_ADAPTER *Adapter)
-{
-    return AgxwIsUnifiedOwner(Adapter) &&
-           Adapter->HardwareProfile->id == AGXW_PROFILE_J514S;
-}
-static __forceinline BOOLEAN AgxwIsJ313UnifiedOwner(const AGXW_ADAPTER *Adapter)
-{
-    return AgxwIsUnifiedOwner(Adapter) &&
-           Adapter->HardwareProfile->id == AGXW_PROFILE_J313;
-}
-static __forceinline BOOLEAN AgxwIsJ804UnifiedOwner(const AGXW_ADAPTER *Adapter)
-{
-    return AgxwIsUnifiedOwner(Adapter) &&
-           Adapter->HardwareProfile->id == AGXW_PROFILE_J804;
 }
 static __forceinline BOOLEAN AgxwIsSingleAscUnifiedOwner(const AGXW_ADAPTER *Adapter)
 {
@@ -5661,9 +5732,12 @@ struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter);
 /* DeviceLock held, PASSIVE: the GPU off's steps 2-4 (AppleAgxWddmUnifiedGpu.c). */
 NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 *Last);
-/* DeviceLock held, PASSIVE: cleanly halt ASC, disarm G17IrqArmed, and power off
- * PMGR_GFX/AFR/GPX for S4/Fast Startup suspend without marking the GPU dead. */
-NTSTATUS AgxwG17SessionSuspendGpuOffLocked(PAGXW_ADAPTER Adapter);
+/* TRUE when the booted AGX3 session observed a hardware-pinned GPX domain
+ * (GPX ACTIVE, GFX PWRGATE) whose mailbox must stay powered on reset. */
+BOOLEAN AgxwG17SessionRetainsMailboxOnReset(PAGXW_ADAPTER Adapter);
+/* DeviceLock held, PASSIVE, render idle. Select the firmware stop and
+ * mailbox lifetime for the requested system power transition. */
+NTSTATUS AgxwG17SessionSuspendLocked(PAGXW_ADAPTER Adapter, POWER_ACTION ActionType);
 /* DeviceLock held, PASSIVE: the session after hibernation. PowerLost is 0 while
  * the firmware still runs, else an AGXW_G17_POWER_LOST_* reason. */
 ULONG AgxwG17SessionPowerLostLocked(PAGXW_ADAPTER Adapter);
@@ -5674,6 +5748,18 @@ NTSTATUS AgxwG17SessionColdRestartLocked(PAGXW_ADAPTER Adapter);
  * that is not held is AGXW_G17_SOC_KEPT, at no cost. */
 NTSTATUS AgxwG17SessionSocHoldLocked(PAGXW_ADAPTER Adapter);
 ULONG AgxwG17SessionSocReleaseLocked(PAGXW_ADAPTER Adapter);
+/* A driver update without a restart. The sizes are of private structures, for
+ * the record. ReadyLocked and HoldLocked: DeviceLock held, PASSIVE; hold says
+ * STATUS_DEVICE_BUSY to be asked again. End: back out of a hold, into the usual
+ * retained stop. Release: the session is Out's. Arm: before the interrupts are
+ * connected. Adopt: in place of AgxwG17BootSession. */
+VOID AgxwG17SessionHandoverSizes(uint32_t *Platform, uint32_t *Rings);
+BOOLEAN AgxwG17SessionHandoverReadyLocked(PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwG17SessionHandoverHoldLocked(PAGXW_ADAPTER Adapter);
+VOID AgxwG17SessionHandoverEnd(PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwG17SessionHandoverRelease(PAGXW_ADAPTER Adapter, PAGXW_G17_HANDOVER Out);
+VOID AgxwG17HandoverArm(PAGXW_ADAPTER Adapter, const AGXW_G17_HANDOVER *In);
+NTSTATUS AgxwG17SessionAdopt(PAGXW_ADAPTER Adapter, const AGXW_G17_HANDOVER *In);
 const uint8_t *AgxwG17SessionGfxData(PAGXW_ADAPTER Adapter);
 PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter);
 PAGXW_ADAPTER AgxwG17SessionPlatformAdapter(void *PlatformContext);
@@ -5699,6 +5785,10 @@ VOID AgxwG17SessionPoolRefill(PAGXW_ADAPTER Adapter);
 VOID AgxwG17SessionPoolCounters(PAGXW_ADAPTER Adapter, AGXW_G17_POOL_COUNTERS *Counters);
 struct agxw_g17_perf_snapshot;
 VOID AgxwG17SessionPmcCounters(PAGXW_ADAPTER Adapter, ULONG *Raised, LONG *Status);
+/* AppleCpuFreqPep's memory speed floor (include/AppleMemoryFloorInterface.h): work is about to be
+ * given to the GPU, or the last of it has ended. Under the render session's DeviceLock. */
+VOID AgxwG17SessionReportWork(PAGXW_ADAPTER Adapter, BOOLEAN Working);
+VOID AgxwG17SessionFollowPowerCap(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17SessionReadPerf(PAGXW_ADAPTER Adapter, struct agxw_g17_perf_snapshot *Out);
 BOOLEAN AgxwG17RenderVmBusyLocked(PAGXW_ADAPTER Adapter, uint32_t VmId);
 /* G15H teardown evidence (DestroyDevice, PASSIVE). BusyAtEntry: the VM had
@@ -5717,7 +5807,7 @@ LONG AgxwG17RenderGpuTempDeciC(PAGXW_ADAPTER Adapter);
 ULONG AgxwG17RenderSmcFanRpm(PAGXW_ADAPTER Adapter);
 ULONG AgxwG17RenderSmcMaxFanRpm(PAGXW_ADAPTER Adapter);
 ULONG AgxwG17RenderSmcPowerDeciW(PAGXW_ADAPTER Adapter);
-VOID AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter);
 /* RemoveDevice, PASSIVE, no lock: stop for good and wait for the work item
  * to stop touching the adapter. FALSE if it did not within the bound. */
 BOOLEAN AgxwG17SessionPrewarmQuiesce(PAGXW_ADAPTER Adapter);
@@ -5727,6 +5817,7 @@ BOOLEAN AgxwG17SessionPrewarmQuiesce(PAGXW_ADAPTER Adapter);
  * J813NoProducerRefused[kind]) and returns STATUS_NOT_SUPPORTED. */
 /* Stage E (FP23): delete Parameters\DcpSessionArm and \DcpProbeArm. */
 VOID AgxwUnifiedDeleteDcpArms(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwUnifiedStartAllowed(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwUnifiedNoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
                                   const struct agxw_submit_private *Private, uint32_t PrivateBytes,
                                   UINT SubmissionFenceId);
@@ -5879,12 +5970,24 @@ BOOLEAN AgxwG17RenderFencesOutstanding(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderIdlePollDue(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderIsPowerSuspended(_In_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderIsDisplayOff(_In_ PAGXW_ADAPTER Adapter);
-NTSTATUS AgxwG17RenderSuspend(_Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN PowerOffGpu);
+NTSTATUS AgxwG17RenderSuspend(_Inout_ PAGXW_ADAPTER Adapter, _In_ POWER_ACTION ActionType);
 NTSTATUS AgxwG17RenderResume(_Inout_ PAGXW_ADAPTER Adapter);
 /* The SoC sleep's hold and its end (PASSIVE, no lock held): the thread of
  * AppleAgxWddmUnifiedSocSleep.c and its stop. STATUS_DEVICE_BUSY: ask again. */
 NTSTATUS AgxwG17RenderSocHold(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwG17RenderSocRelease(_Inout_ PAGXW_ADAPTER Adapter);
+/* A driver update without a restart: the render half's share, PASSIVE, no lock
+ * held. Hold waits for a quiet GPU; Release comes after every callback of this
+ * driver is gone; Adopt comes after AgxwG17RenderInitialize. */
+VOID AgxwG17RenderHandoverSizes(uint32_t *Job, uint32_t *Tables);
+/* The memory of this driver's render state, which nothing handed over may name. */
+PVOID AgxwG17RenderHandoverState(_In_ PAGXW_ADAPTER Adapter, _Out_ SIZE_T *Bytes);
+BOOLEAN AgxwG17RenderHandoverReady(_In_ PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwG17RenderHandoverHold(_Inout_ PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwG17RenderHandoverRelease(_Inout_ PAGXW_ADAPTER Adapter,
+                                      _Inout_ PAGXW_G17_HANDOVER Out);
+NTSTATUS AgxwG17RenderHandoverAdopt(_Inout_ PAGXW_ADAPTER Adapter,
+                                    _In_ const AGXW_G17_HANDOVER *In);
 /* AppleAgxWddmUnifiedSocSleep.c. Start: the end of a successful start, behind
  * the driver key's GpuSocSleep. Stop: idempotent, joins the thread and opens
  * the session. Both PASSIVE, no lock held. Kick: <= DISPATCH, look again. */
@@ -6016,6 +6119,9 @@ BOOLEAN AgxwG17RenderProcessWalkedLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HA
  * generation in flight or queued, an unproven retirement, a faulted job or a
  * broken VM, or any job on a lost session. */
 BOOLEAN AgxwG17RenderProcessInflightLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HANDLE Process);
+/* Held: TRUE while Process is busy only with commands queued behind one that
+ * waits for its shader helper page (integration/agx-wddm-g17-helper-page/). */
+BOOLEAN AgxwG17RenderProcessHeldLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HANDLE Process);
 /* Reclaim UAT page tables owned by a process that has no remaining live/retained
  * VMs (called from AgxwDestroyProcess under DeviceLock). */
 VOID AgxwG17RenderDestroyProcessLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HANDLE Process);
@@ -6738,9 +6844,26 @@ ULONG AgxwDisplayAllocationStride(
 BOOLEAN AgxwDisplayAllocationIsPrimary(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE AllocationHandle);
-BOOLEAN AgxwDisplayAllocationGpuWritePendingLocked(
+/* A video picture in display memory (core/agxw_video_plane.h). */
+BOOLEAN AgxwDisplayAllocationIsVideo(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE AllocationHandle);
+/* The switch is on, there is memory for it, and the display takes a video. */
+BOOLEAN AgxwVideoPlaneOffered(_In_ PAGXW_ADAPTER Adapter);
+/* Pages of display memory for videos, 0 without. Record: NULL, or where the
+ * share_ fields go. */
+ULONG AgxwG17PrimaryPoolVideoShare(
+    _In_ PAGXW_ADAPTER Adapter,
+    _Inout_opt_ struct agxw_video_record_v1 *Record);
+/* FlipGeneration orders the flip against packets still on a software list. */
+BOOLEAN AgxwDisplayAllocationGpuWritePendingLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE AllocationHandle,
+    _In_ ULONG64 FlipGeneration);
+BOOLEAN AgxwSubmitHeldWritePrecedesFlip(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ const VOID *Allocation,
+    _In_ ULONG64 FlipGeneration);
 BOOLEAN AgxwDisplayAllocationNeverWrittenLocked(
     _In_ PAGXW_ADAPTER Adapter, _In_ HANDLE AllocationHandle);
 /* Producer S1 (D3): a standard primary's state for the flip worker, under
@@ -7357,6 +7480,16 @@ NTSTATUS AgxwQueueTpcCompleteLocked(
     uint32_t ContextId,
     uint32_t QueueGeneration,
     uint64_t SubmissionToken);
+typedef enum _AGXW_VM_HEAP_RELIEF {
+    AgxwVmHeapNoRelief,
+    AgxwVmHeapWaitForRetirement,
+    AgxwVmHeapTrimmed
+} AGXW_VM_HEAP_RELIEF;
+
+AGXW_VM_HEAP_RELIEF AgxwQueueVmHeapReliefLocked(
+    _Inout_ PAGXW_ADAPTER Adapter, uint32_t VmId, BOOLEAN AllowTrim,
+    BOOLEAN ClearRetirementEvent);
+
 /* DeviceLock-held, PASSIVE_LEVEL submission backing transaction. The opaque
  * object owns global + per-VM heap reservations and their CPU aliases until
  * abort or completion retirement. */

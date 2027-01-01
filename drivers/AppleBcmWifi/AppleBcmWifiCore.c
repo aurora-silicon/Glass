@@ -4452,6 +4452,14 @@ AppleBcmWifiPollShouldDrain(int RingsLive, int FirmwareMayPost, int TokenTaken)
 }
 
 int
+AppleBcmWifiMailboxWordIsValid(uint32_t Word)
+{
+    if (Word == 0xffffffffu)
+        return 1;
+    return Word != 0u && (Word & ~APPLE_BCM_WIFI_D2H_KNOWN_BITS) == 0u;
+}
+
+int
 AppleBcmWifiSizingQuirkPrecondition(int Bar0Mapped, uint32_t Bar0Length,
                                     uint32_t RequiredLength,
                                     uint32_t CommandStatus,

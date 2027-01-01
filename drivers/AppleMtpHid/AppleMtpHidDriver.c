@@ -5,6 +5,8 @@
  * contains no J414s physical addresses and does not boot ASC/MTP firmware.
  */
 
+#include "../../common/handover/AppleHandoverKey.h" /* before ntddk.h */
+
 #include "AppleMtpHidDriver.h"
 #include "../AppleKbdBacklight/AppleKbdBacklightIoctl.h"
 
@@ -36,6 +38,13 @@ static const GUID kAppleMtpConsoleDisplayState = {
 #define APPLE_MTP_KBL_STEP_SIZE         16U
 #define APPLE_MTP_KBL_REPEAT_DELAY_100NS (400ULL * 10000ULL)
 #define APPLE_MTP_KBL_ACTIVITY_PERIOD_100NS (1000ULL * 10000ULL)
+#define APPLE_MTP_KBL_IOCTL_TIMEOUT_MS  1000U
+
+/* Hardened warm-handoff key next to Parameters (not under it: Parameters is
+ * admin-writable and could be redirected via a symlink; see AppleHandoverKey.h). */
+#define APPLE_MTP_HANDOVER_KEY \
+    L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\AppleMtpHid\\Handover"
+#define APPLE_MTP_HANDOVER_VALUE L"Record"
 
 #ifndef APPLE_MTP_HID_ENABLE_DIAGNOSTICS
 #define APPLE_MTP_HID_ENABLE_DIAGNOSTICS 1
@@ -91,6 +100,7 @@ AppleMtpLoadSettings(
      * (seen on J613).  MiniNT is the key that marks a running WinPE. */
     Context->TrackpadMouseMode = NT_SUCCESS(RtlCheckRegistryKey(
         RTL_REGISTRY_CONTROL, (PWSTR)L"MiniNT"));
+    Context->SmcAfeReset = FALSE;
     Context->TapToClickFallback = TRUE;
     Context->ButtonDisabled = FALSE;
     Context->TapMaxTime100us =
@@ -131,6 +141,8 @@ AppleMtpLoadSettings(
             Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key)))
         return;
 
+    Context->SmcAfeReset = AppleMtpReadParameterUlong(
+        key, L"SmcAfeReset", 0U) == 1U;
     Context->TapToClickFallback = AppleMtpReadParameterUlong(
         key, L"TapToClickFallback", 1U) != 0U;
     Context->ButtonDisabled = AppleMtpReadParameterUlong(
@@ -737,7 +749,8 @@ AppleMtpSmcSetMtpReset(
 {
     uint8_t key[4] = { Level != 0U ? 1U : 0U, 0u, 0u, 0u };
 
-    return AppleSmcClientOneShot(APPLE_SMCGPIO_DIAG_SET_MTP_RESET,
+    return AppleSmcClientOneShot(WdfDriverWdmGetDriverObject(WdfGetDriver()),
+                                 APPLE_SMCGPIO_DIAG_SET_MTP_RESET,
                                  key, 0u, NULL);
 }
 
@@ -825,9 +838,8 @@ AppleMtpSendBootstrapCommand(
     }
 
     /*
-     * On power-method-2 machines with an ACPI afe-reset GpioIo connection
-     * (e.g. J815 macOS 27.x MTP firmware, SMC GPIO 28 / gP1c active-low),
-     * match Linux dockchannel-hid: hold AFE reset asserted across firmware
+     * On power-method-2 machines with an AFE reset line, match Linux
+     * dockchannel-hid: hold AFE reset asserted across firmware
      * upload and WillChange(OFF)->HasChanged(OFF), then release it and settle
      * 50 ms between WillChange(ON) and HasChanged(ON).
      */
@@ -838,10 +850,11 @@ AppleMtpSendBootstrapCommand(
         UCHAR gpioLevel = 1U;
         BOOLEAN doDelay = FALSE;
 
-        /* The board declares an AFE reset line: drive it, through GpioClx
-         * when that connection works and through the SMC owner otherwise. */
-        BOOLEAN haveAfe = context->GpioConnections[
-            APPLE_MTP_GPIO_CONNECTION_AFE_RESET].Present;
+        /* On J704, SMCG._DSD describes the pin but MTP lacks GpioIo.
+         * Opt in to the existing SMC fallback even without an MTP GpioIo
+         * connection. AppleSmcGpio still chooses and validates the pin. */
+        BOOLEAN haveAfe = context->SmcAfeReset ||
+            context->GpioConnections[APPLE_MTP_GPIO_CONNECTION_AFE_RESET].Present;
 
         if (Command == AppleMtpBootstrapCommandFirmware && haveAfe) {
             doGpio = TRUE;
@@ -1439,9 +1452,11 @@ AppleMtpSleepRunLocked(
         }
     } else if (Context->SleepWatchdogStopped) {
         Context->SleepWatchdogStopped = FALSE;
-        (void)WdfTimerStart(
-            Context->OperationTimer,
-            WDF_REL_TIMEOUT_IN_MS(APPLE_MTP_HID_WATCHDOG_PERIOD_MS));
+        if (InterlockedCompareExchange(&Context->DisplayOff, 0, 0) == 0) {
+            (void)WdfTimerStart(
+                Context->OperationTimer,
+                WDF_REL_TIMEOUT_IN_MS(APPLE_MTP_HID_WATCHDOG_PERIOD_MS));
+        }
     }
 
     /* M15: not before the epoch's end, the write would keep the disk and the gate busy. */
@@ -1518,27 +1533,7 @@ AppleMtpSleepGateCallback(
     AppleMtpSleepKick(context);
 }
 
-static NTSTATUS
-AppleMtpSleepDisplayCallback(
-    LPCGUID SettingGuid,
-    PVOID Value,
-    ULONG ValueLength,
-    PVOID CallbackContext
-    )
-{
-    PAPPLE_MTP_DEVICE_CONTEXT context =
-        (PAPPLE_MTP_DEVICE_CONTEXT)CallbackContext;
-
-    if (SettingGuid == NULL || Value == NULL || ValueLength < sizeof(ULONG) ||
-        !IsEqualGUID(SettingGuid, &kAppleMtpConsoleDisplayState))
-        return STATUS_SUCCESS;
-    (void)InterlockedExchange(
-        &context->SleepDisplayOn, *(const ULONG *)Value != 0U ? 1 : 0);
-    AppleMtpSleepKick(context);
-    return STATUS_SUCCESS;
-}
-
-/* M17: driver key value SocSleep (DWORD; absent: 0, off). */
+/* M17: driver key value SocSleep (DWORD; 0: off; absent: as Aura says, gate failure mode 30). */
 static BOOLEAN
 AppleMtpReadSocSleep(
     WDFDEVICE Device
@@ -1547,15 +1542,16 @@ AppleMtpReadSocSleep(
     DECLARE_CONST_UNICODE_STRING(valueName, L"SocSleep");
     WDFKEY key = NULL;
     ULONG value = 0U;
+    BOOLEAN present = FALSE;
 
-    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(
             Device, PLUGPLAY_REGKEY_DRIVER, KEY_READ,
-            WDF_NO_OBJECT_ATTRIBUTES, &key)))
-        return FALSE;
-    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &valueName, &value)))
-        value = 0U;
-    WdfRegistryClose(key);
-    return value != 0U;
+            WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        present = NT_SUCCESS(WdfRegistryQueryULong(key, &valueName, &value)) ?
+                      TRUE : FALSE;
+        WdfRegistryClose(key);
+    }
+    return AppleSocSleepShouldEnable(present, value, AppleSocSleepQueryAuraCaps()) ? TRUE : FALSE;
 }
 
 /* Kept for the device's life once made; a second start finds them. */
@@ -1595,8 +1591,8 @@ AppleMtpSleepCreateObjects(
     return status;
 }
 
-/* Last in a start that has its DockChannel. Whatever fails here leaves the role
- * without a vote and the keyboard as it was. PASSIVE_LEVEL. */
+/* Last in a start (DockChannel or SCM-RTKit). Whatever fails here leaves the
+ * role without a vote and the keyboard as it was. PASSIVE_LEVEL. */
 static void
 AppleMtpSleepOpen(
     PAPPLE_MTP_DEVICE_CONTEXT Context
@@ -1616,6 +1612,9 @@ AppleMtpSleepOpen(
     Context->SleepPublishedHoldBusy = 0U;
     Context->SleepWatchdogStopped = FALSE;
     (void)InterlockedExchange(&Context->SleepStopping, 1);
+    /* Display state is delivered by AppleMtpRegisterDisplayStateCallback right
+     * after AppleMtpSleepOpen; until then, or if registration fails, the
+     * display counts as on and the MTP never goes down. */
     (void)InterlockedExchange(&Context->SleepDisplayOn, 1);
 
     RtlInitUnicodeString(&name, APPLE_SOC_SLEEP_GATE_CALLBACK_NAME);
@@ -1636,13 +1635,6 @@ AppleMtpSleepOpen(
         Context->SleepGateObject = NULL;
         return;
     }
-    /* Delivers the current state at once; until then, or without it, the
-     * display counts as on and the MTP never goes down. */
-    if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
-            WdfDeviceWdmGetDeviceObject(Context->Device),
-            &kAppleMtpConsoleDisplayState, AppleMtpSleepDisplayCallback,
-            Context, &Context->SleepDisplayRegistration)))
-        Context->SleepDisplayRegistration = NULL;
 
     ExNotifyCallback(
         Context->SleepGateObject, APPLE_SOC_SLEEP_GATE_HELLO, &gate);
@@ -1702,11 +1694,6 @@ AppleMtpSleepClose(
     if (!Context->SleepEnabled)
         return;
     (void)InterlockedExchange(&Context->SleepStopping, 1);
-    if (Context->SleepDisplayRegistration != NULL) {
-        (void)PoUnregisterPowerSettingCallback(
-            Context->SleepDisplayRegistration);
-        Context->SleepDisplayRegistration = NULL;
-    }
     ExUnregisterCallback(Context->SleepGateRegistration);
     Context->SleepGateRegistration = NULL;
     ObDereferenceObject(Context->SleepGateObject);
@@ -2892,54 +2879,79 @@ AppleMtpCloseKblTarget(
     PAPPLE_MTP_DEVICE_CONTEXT Context
     )
 {
-    if (Context->KblTarget != NULL) {
-        WdfIoTargetClose(Context->KblTarget);
-        WdfObjectDelete(Context->KblTarget);
-        Context->KblTarget = NULL;
+    if (Context->KblLock != NULL) {
+        WdfWaitLockAcquire(Context->KblLock, NULL);
+        AppleDeviceHandleClose(&Context->KblHandle);
+        WdfWaitLockRelease(Context->KblLock);
+    } else {
+        AppleDeviceHandleClose(&Context->KblHandle);
     }
 }
 
+/* Caller holds Context->KblLock. */
 static NTSTATUS
-AppleMtpEnsureKblTarget(
+AppleMtpEnsureKblTargetLocked(
     PAPPLE_MTP_DEVICE_CONTEXT Context
     )
 {
-    PZZWSTR symbolicLinks = NULL;
-    UNICODE_STRING linkName;
-    WDF_OBJECT_ATTRIBUTES attributes;
-    WDF_IO_TARGET_OPEN_PARAMS openParams;
-    WDFIOTARGET target = NULL;
+    return AppleDeviceHandleOpen(
+        &Context->KblHandle,
+        WdfDriverWdmGetDriverObject(WdfDeviceGetDriver(Context->Device)),
+        &kAppleMtpKblInterfaceGuid,
+        GENERIC_READ | GENERIC_WRITE);
+}
+
+/* Caller holds Context->KblLock. Lock order is strictly KblLock -> KblHandle.Lock. */
+static NTSTATUS
+AppleMtpSendKblIoctlLocked(
+    PAPPLE_MTP_DEVICE_CONTEXT Context,
+    ULONG IoControlCode,
+    PVOID InputBuffer,
+    ULONG InputBufferLength,
+    PVOID OutputBuffer,
+    ULONG OutputBufferLength
+    )
+{
+    KEVENT evt;
+    IO_STATUS_BLOCK iosb;
+    PIRP irp;
     NTSTATUS status;
 
-    if (Context->KblTarget != NULL)
-        return STATUS_SUCCESS;
+    if (!AppleDeviceHandleAcquire(&Context->KblHandle))
+        return STATUS_DEVICE_REMOVED;
 
-    status = IoGetDeviceInterfaces(
-        &kAppleMtpKblInterfaceGuid, NULL, 0U, &symbolicLinks);
-    if (!NT_SUCCESS(status))
-        return status;
-    if (symbolicLinks == NULL || symbolicLinks[0] == L'\0') {
-        if (symbolicLinks != NULL)
-            ExFreePool(symbolicLinks);
-        return STATUS_OBJECT_NAME_NOT_FOUND;
+    RtlZeroMemory(&iosb, sizeof(iosb));
+    KeInitializeEvent(&evt, NotificationEvent, FALSE);
+    irp = IoBuildDeviceIoControlRequest(
+        IoControlCode,
+        Context->KblHandle.DeviceObject,
+        InputBuffer, InputBufferLength,
+        OutputBuffer, OutputBufferLength,
+        FALSE, &evt, &iosb);
+    if (irp == NULL) {
+        AppleDeviceHandleRelease(&Context->KblHandle);
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    RtlInitUnicodeString(&linkName, symbolicLinks);
-    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-    attributes.ParentObject = Context->Device;
-    status = WdfIoTargetCreate(Context->Device, &attributes, &target);
-    if (NT_SUCCESS(status)) {
-        WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(
-            &openParams, &linkName, GENERIC_READ | GENERIC_WRITE);
-        openParams.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
-        status = WdfIoTargetOpen(target, &openParams);
-        if (NT_SUCCESS(status)) {
-            Context->KblTarget = target;
-        } else {
-            WdfObjectDelete(target);
+    IoGetNextIrpStackLocation(irp)->FileObject = Context->KblHandle.FileObject;
+    status = IoCallDriver(Context->KblHandle.DeviceObject, irp);
+    if (status == STATUS_PENDING) {
+        LARGE_INTEGER timeout;
+        timeout.QuadPart = -10000LL * (LONGLONG)APPLE_MTP_KBL_IOCTL_TIMEOUT_MS;
+        if (KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE,
+                                  &timeout) == STATUS_TIMEOUT) {
+            KIRQL irql;
+
+            KeRaiseIrql(APC_LEVEL, &irql);
+            if (KeReadStateEvent(&evt) == 0)
+                IoCancelIrp(irp);
+            KeLowerIrql(irql);
+            (void)KeWaitForSingleObject(&evt, Executive, KernelMode,
+                                        FALSE, NULL);
         }
+        status = iosb.Status;
     }
-    ExFreePool(symbolicLinks);
+    AppleDeviceHandleRelease(&Context->KblHandle);
     return status;
 }
 
@@ -2950,78 +2962,77 @@ AppleMtpEvtKblWorkItem(
 {
     WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
     PAPPLE_MTP_DEVICE_CONTEXT context = AppleMtpGetDeviceContext(device);
-    LONG delta = InterlockedExchange(&context->KblPendingDelta, 0);
-    LONG activity = InterlockedExchange(&context->KblActivityPending, 0);
-    APPLE_KBL_BRIGHTNESS kbl;
-    WDF_MEMORY_DESCRIPTOR descriptor;
-    WDF_REQUEST_SEND_OPTIONS options;
-    INT64 nextBrightness;
-    UINT32 maxBrightness;
-    NTSTATUS status;
-    ULONG attempt;
 
-    if ((delta == 0 && activity == 0) ||
-        InterlockedCompareExchange(&context->Active, 1, 1) == 0)
-        return;
+    WdfWaitLockAcquire(context->KblLock, NULL);
+    while (InterlockedCompareExchange(&context->Active, 1, 1) != 0) {
+        LONG delta = InterlockedExchange(&context->KblPendingDelta, 0);
+        LONG activity = InterlockedExchange(&context->KblActivityPending, 0);
+        APPLE_KBL_BRIGHTNESS kbl;
+        INT64 nextBrightness;
+        UINT32 maxBrightness;
+        NTSTATUS status;
+        ULONG attempt;
 
-    WDF_REQUEST_SEND_OPTIONS_INIT(
-        &options, WDF_REQUEST_SEND_OPTION_SYNCHRONOUS);
-    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(
-        &options, WDF_REL_TIMEOUT_IN_SEC(1));
-
-    if (activity != 0) {
-        /* Best effort: an older backlight driver refuses the code. */
-        if (NT_SUCCESS(AppleMtpEnsureKblTarget(context))) {
-            status = WdfIoTargetSendIoctlSynchronously(
-                context->KblTarget, NULL, IOCTL_APPLE_KBL_ACTIVITY,
-                NULL, NULL, &options, NULL);
-            if (status == STATUS_INVALID_HANDLE ||
-                status == STATUS_DEVICE_REMOVED)
-                AppleMtpCloseKblTarget(context);
-        }
-        if (delta == 0)
-            return;
-    }
-
-    status = STATUS_DEVICE_NOT_READY;
-    for (attempt = 0U; attempt < 2U; attempt++) {
-        status = AppleMtpEnsureKblTarget(context);
-        if (!NT_SUCCESS(status))
-            return;
-
-        RtlZeroMemory(&kbl, sizeof(kbl));
-        WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&descriptor, &kbl, sizeof(kbl));
-        status = WdfIoTargetSendIoctlSynchronously(
-            context->KblTarget, NULL, IOCTL_APPLE_KBL_GET_BRIGHTNESS,
-            NULL, &descriptor, &options, NULL);
-        if (NT_SUCCESS(status))
+        if (delta == 0 && activity == 0)
             break;
-        AppleMtpCloseKblTarget(context);
-    }
-    if (!NT_SUCCESS(status))
-        return;
 
-    maxBrightness = kbl.MaxBrightness != 0U ? kbl.MaxBrightness : 255U;
-    nextBrightness = (INT64)kbl.Brightness +
-        (INT64)delta * (INT64)APPLE_MTP_KBL_STEP_SIZE;
-    if (nextBrightness < 0)
-        nextBrightness = 0;
-    else if (nextBrightness > (INT64)maxBrightness)
-        nextBrightness = (INT64)maxBrightness;
-    if ((UINT32)nextBrightness == kbl.Brightness)
-        return;
+        if (activity != 0) {
+            /* Best effort: an older backlight driver refuses the code. */
+            if (NT_SUCCESS(AppleMtpEnsureKblTargetLocked(context))) {
+                status = AppleMtpSendKblIoctlLocked(
+                    context, IOCTL_APPLE_KBL_ACTIVITY, NULL, 0U, NULL, 0U);
+                if (status == STATUS_INVALID_HANDLE ||
+                    status == STATUS_DEVICE_REMOVED ||
+                    status == STATUS_NO_SUCH_DEVICE ||
+                    status == STATUS_DELETE_PENDING)
+                    AppleDeviceHandleDrop(&context->KblHandle);
+            }
+            if (delta == 0)
+                continue;
+        }
 
-    kbl.Brightness = (UINT32)nextBrightness;
-    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&descriptor, &kbl, sizeof(kbl));
-    status = WdfIoTargetSendIoctlSynchronously(
-        context->KblTarget, NULL, IOCTL_APPLE_KBL_SET_BRIGHTNESS,
-        &descriptor, NULL, &options, NULL);
-    if (!NT_SUCCESS(status)) {
-        MTP_LOG(DPFLTR_WARNING_LEVEL,
-                "keyboard backlight IOCTL_SET(%u) failed status=0x%08lx\n",
-                kbl.Brightness, (ULONG)status);
-        AppleMtpCloseKblTarget(context);
+        status = STATUS_DEVICE_NOT_READY;
+        for (attempt = 0U; attempt < 2U; attempt++) {
+            status = AppleMtpEnsureKblTargetLocked(context);
+            if (!NT_SUCCESS(status))
+                break;
+
+            RtlZeroMemory(&kbl, sizeof(kbl));
+            status = AppleMtpSendKblIoctlLocked(
+                context, IOCTL_APPLE_KBL_GET_BRIGHTNESS,
+                NULL, 0U, &kbl, (ULONG)sizeof(kbl));
+            if (NT_SUCCESS(status))
+                break;
+            AppleDeviceHandleDrop(&context->KblHandle);
+            if (status == STATUS_DELETE_PENDING)
+                break;
+        }
+        if (!NT_SUCCESS(status))
+            break;
+
+        maxBrightness = kbl.MaxBrightness != 0U ? kbl.MaxBrightness : 255U;
+        nextBrightness = (INT64)kbl.Brightness +
+            (INT64)delta * (INT64)APPLE_MTP_KBL_STEP_SIZE;
+        if (nextBrightness < 0)
+            nextBrightness = 0;
+        else if (nextBrightness > (INT64)maxBrightness)
+            nextBrightness = (INT64)maxBrightness;
+        if ((UINT32)nextBrightness == kbl.Brightness)
+            continue;
+
+        kbl.Brightness = (UINT32)nextBrightness;
+        status = AppleMtpSendKblIoctlLocked(
+            context, IOCTL_APPLE_KBL_SET_BRIGHTNESS,
+            &kbl, (ULONG)sizeof(kbl), NULL, 0U);
+        if (!NT_SUCCESS(status)) {
+            MTP_LOG(DPFLTR_WARNING_LEVEL,
+                    "keyboard backlight IOCTL_SET(%u) failed status=0x%08lx\n",
+                    kbl.Brightness, (ULONG)status);
+            AppleDeviceHandleDrop(&context->KblHandle);
+            break;
+        }
     }
+    WdfWaitLockRelease(context->KblLock);
 }
 
 static NTSTATUS
@@ -4371,12 +4382,6 @@ AppleMtpEvtIoDeviceControl(
     WdfRequestCompleteWithInformation(Request, status, info);
 }
 
-/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
-static const GUID kMtpGuidConsoleDisplayState = {
-    0x6fe69556u, 0x704au, 0x47a0u,
-    { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
-};
-
 static NTSTATUS
 AppleMtpDisplayStateCallback(
     _In_ LPCGUID SettingGuid,
@@ -4392,11 +4397,13 @@ AppleMtpDisplayStateCallback(
     if (context == NULL || SettingGuid == NULL || Value == NULL ||
         ValueLength < sizeof(ULONG))
         return STATUS_SUCCESS;
-    if (!RtlEqualMemory(SettingGuid, &kMtpGuidConsoleDisplayState, sizeof(GUID)))
+    if (!RtlEqualMemory(SettingGuid, &kAppleMtpConsoleDisplayState, sizeof(GUID)))
         return STATUS_SUCCESS;
 
     off = (*(const ULONG *)Value == 0u) ? 1 : 0;
     prev = InterlockedExchange(&context->DisplayOff, off);
+    (void)InterlockedExchange(&context->SleepDisplayOn, off == 0 ? 1 : 0);
+    AppleMtpSleepKick(context);
     if (context->OperationTimer == NULL)
         return STATUS_SUCCESS;
 
@@ -4429,7 +4436,7 @@ AppleMtpRegisterDisplayStateCallback(
         return;
     if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
             WdfDeviceWdmGetDeviceObject(Device),
-            &kMtpGuidConsoleDisplayState,
+            &kAppleMtpConsoleDisplayState,
             AppleMtpDisplayStateCallback,
             Context,
             &Context->DisplayStateHandle))) {
@@ -4535,6 +4542,7 @@ AppleMtpEvtPrepareHardware(
         MTP_LOG(DPFLTR_INFO_LEVEL,
                 "prepared T8152 SCM-over-RTKit transport mboxOff=0x%lx tx=%lu rx=%lu\n",
                 mboxOff, context->ScmTxRingMmio.Length, context->ScmRxRingMmio.Length);
+        AppleMtpSleepOpen(context);
         AppleMtpRegisterDisplayStateCallback(Device, context);
         return STATUS_SUCCESS;
     }
@@ -4585,6 +4593,39 @@ AppleMtpSaveWarmHandoff(
     PAPPLE_MTP_DEVICE_CONTEXT Context
     );
 
+/*
+ * Complete every in-flight VHF async operation with STATUS_DEVICE_NOT_READY.
+ * Must run after Active is cleared and before WdfTimerStop(OperationTimer, TRUE),
+ * WdfWorkItemFlush(EndpointWorkItem), or VhfDelete(..., TRUE): EndpointWorkItem
+ * can call VhfDelete(..., TRUE) while an async operation is pending, so stopping
+ * the timeout timer or flushing the work item first can deadlock teardown.
+ */
+static VOID
+AppleMtpCancelPendingVhfOperations(
+    PAPPLE_MTP_DEVICE_CONTEXT Context
+    )
+{
+    VHFOPERATIONHANDLE cancelled[APPLE_MTP_HID_ENDPOINT_COUNT] = { NULL };
+    KIRQL oldIrql;
+    ULONG index;
+
+    KeAcquireSpinLock(&Context->TransportLock, &oldIrql);
+    for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
+        cancelled[index] = Context->Endpoints[index].PendingHandle;
+        Context->Endpoints[index].PendingHandle = NULL;
+        Context->Endpoints[index].PendingPacket = NULL;
+        Context->Endpoints[index].PendingDeadline100ns = 0U;
+    }
+    KeReleaseSpinLock(&Context->TransportLock, oldIrql);
+
+    for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
+        if (cancelled[index] != NULL) {
+            (void)VhfAsyncOperationComplete(
+                cancelled[index], STATUS_DEVICE_NOT_READY);
+        }
+    }
+}
+
 NTSTATUS
 AppleMtpEvtReleaseHardware(
     WDFDEVICE Device,
@@ -4595,16 +4636,19 @@ AppleMtpEvtReleaseHardware(
     ULONG index;
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
-    AppleMtpSleepClose(context);
+    InterlockedExchange(&context->Active, 0);
+    AppleMtpCancelPendingVhfOperations(context);
     if (context->DisplayStateHandle != NULL) {
         PoUnregisterPowerSettingCallback(context->DisplayStateHandle);
         context->DisplayStateHandle = NULL;
     }
+    AppleMtpSleepClose(context);
     (void)WdfTimerStop(context->OperationTimer, TRUE);
     (void)WdfTimerStop(context->PrecisionDimensionsTimer, TRUE);
     context->KblRepeatDir = 0;
     context->KblRepeatStart100ns = 0ULL;
     (void)InterlockedExchange(&context->KblPendingDelta, 0);
+    (void)InterlockedExchange(&context->KblActivityPending, 0);
     WdfWorkItemFlush(context->EndpointWorkItem);
     if (context->KblWorkItem != NULL)
         WdfWorkItemFlush(context->KblWorkItem);
@@ -4684,33 +4728,37 @@ AppleMtpEvtReleaseHardware(
 }
 
 static void
+AppleMtpDeleteWarmHandoffKey(void)
+{
+    BOOLEAN ours = FALSE;
+    HANDLE key = AppleHandoverKeyOpen(NULL, APPLE_MTP_HANDOVER_KEY, &ours);
+
+    if (key != NULL) {
+        (void)ZwDeleteKey(key);
+        (void)ZwClose(key);
+    }
+}
+
+static void
 AppleMtpWriteWarmHandoffRecord(
     PAPPLE_MTP_DEVICE_CONTEXT Context,
     const APPLE_MTP_PREBOOT_HANDOFF *Handoff
     )
 {
-    WDFKEY paramsKey = NULL;
-    WDFKEY warmKey = NULL;
-    UNICODE_STRING subkeyName;
-    UNICODE_STRING valueName;
+    HANDLE key;
+    BOOLEAN saved;
 
-    if (Context == NULL || Handoff == NULL || Context->Device == NULL)
+    if (Context == NULL || Handoff == NULL)
         return;
-    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
-            WdfDeviceGetDriver(Context->Device), KEY_READ | KEY_WRITE,
-            WDF_NO_OBJECT_ATTRIBUTES, &paramsKey)))
+    key = AppleHandoverKeyCreate(NULL, APPLE_MTP_HANDOVER_KEY); /* K1, K2, K6 */
+    if (key == NULL)
         return;
-    RtlInitUnicodeString(&subkeyName, L"WarmHandoff");
-    if (NT_SUCCESS(WdfRegistryCreateKey(
-            paramsKey, &subkeyName, KEY_WRITE, REG_OPTION_VOLATILE, NULL,
-            WDF_NO_OBJECT_ATTRIBUTES, &warmKey))) {
-        RtlInitUnicodeString(&valueName, L"Record");
-        (void)WdfRegistryAssignValue(
-            warmKey, &valueName, REG_BINARY,
-            (ULONG)sizeof(*Handoff), (PVOID)Handoff);
-        WdfRegistryClose(warmKey);
-    }
-    WdfRegistryClose(paramsKey);
+    saved = NT_SUCCESS(AppleHandoverKeyWrite(
+        key, APPLE_MTP_HANDOVER_VALUE, REG_BINARY,
+        Handoff, (ULONG)sizeof(*Handoff)));
+    if (!saved)
+        (void)ZwDeleteKey(key);
+    (void)ZwClose(key);
 }
 
 static BOOLEAN
@@ -4719,37 +4767,30 @@ AppleMtpLoadWarmHandoffRecord(
     APPLE_MTP_PREBOOT_HANDOFF *Handoff
     )
 {
-    WDFKEY paramsKey = NULL;
-    WDFKEY warmKey = NULL;
-    UNICODE_STRING subkeyName;
-    UNICODE_STRING valueName;
-    ULONG length = 0U;
-    ULONG type = 0U;
-    BOOLEAN ok = FALSE;
+    HANDLE key;
+    BOOLEAN ours = FALSE;
+    BOOLEAN gone;
+    NTSTATUS status = STATUS_OBJECT_NAME_NOT_FOUND;
 
-    if (Context == NULL || Handoff == NULL || Context->Device == NULL)
+    if (Context == NULL || Handoff == NULL)
         return FALSE;
-    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
-            WdfDeviceGetDriver(Context->Device), KEY_READ,
-            WDF_NO_OBJECT_ATTRIBUTES, &paramsKey)))
+    key = AppleHandoverKeyOpen(NULL, APPLE_MTP_HANDOVER_KEY, &ours); /* K3, K6 */
+    if (key == NULL)
         return FALSE;
-    RtlInitUnicodeString(&subkeyName, L"WarmHandoff");
-    if (NT_SUCCESS(WdfRegistryOpenKey(
-            paramsKey, &subkeyName, KEY_READ,
-            WDF_NO_OBJECT_ATTRIBUTES, &warmKey))) {
-        RtlInitUnicodeString(&valueName, L"Record");
-        if (NT_SUCCESS(WdfRegistryQueryValue(
-                warmKey, &valueName, (ULONG)sizeof(*Handoff),
-                Handoff, &length, &type)) &&
-            type == REG_BINARY &&
-            length == (ULONG)sizeof(*Handoff) &&
-            AppleMtpPrebootHandoffValidate(Handoff)) {
-            ok = TRUE;
-        }
-        WdfRegistryClose(warmKey);
+    if (ours) {
+        status = AppleHandoverKeyRead(
+            key, APPLE_MTP_HANDOVER_VALUE, REG_BINARY,
+            Handoff, (ULONG)sizeof(*Handoff)); /* K5 */
     }
-    WdfRegistryClose(paramsKey);
-    return ok;
+    /* K4: single-use delete-on-read before acting on what was read. */
+    gone = NT_SUCCESS(ZwDeleteKey(key));
+    (void)ZwClose(key);
+    if (!ours || !gone || !NT_SUCCESS(status) ||
+        !AppleMtpPrebootHandoffValidate(Handoff)) {
+        RtlZeroMemory(Handoff, sizeof(*Handoff));
+        return FALSE;
+    }
+    return TRUE;
 }
 
 static void
@@ -4762,10 +4803,10 @@ AppleMtpSaveWarmHandoff(
     uint32_t flags = 0U;
     ULONG index;
 
-    if (Context == NULL ||
-        Context->TransportKind != AppleMtpTransportScmRtkit ||
-        Context->CachedHandoff == NULL ||
-        InterlockedCompareExchange(&Context->PowerLossPossible, 0, 0) != 0) {
+    if (Context == NULL || Context->CachedHandoff == NULL)
+        return;
+    if (InterlockedCompareExchange(&Context->PowerLossPossible, 0, 0) != 0) {
+        AppleMtpDeleteWarmHandoffKey();
         return;
     }
 
@@ -4827,11 +4868,13 @@ AppleMtpApplyPrebootHandoff(
         /* Consume once so a warm driver restart never replays stale preboot data. */
         WRITE_REGISTER_ULONG((volatile ULONG *)stagingHandoff, 0U);
         KeMemoryBarrier();
+        /* Discard any stale warm-handoff key from an earlier run. */
+        AppleMtpDeleteWarmHandoffKey();
     } else if (PreviousState == WdfPowerDeviceD3Final &&
                InterlockedCompareExchange(&Context->PowerLossPossible, 0, 0) == 0 &&
                AppleMtpLoadWarmHandoffRecord(Context, handoff)) {
         /* Same-boot driver reload: the firmware is already running and will not
-         * resend its one-shot 0xF0 INIT stream, so replay the volatile record
+         * resend its one-shot 0xF0 INIT stream, so replay the single-use record
          * saved by ReleaseHardware with the live TxSeq and Ready flags. */
         fromWarmReload = TRUE;
     } else {
@@ -4843,11 +4886,8 @@ AppleMtpApplyPrebootHandoff(
         Context->CachedHandoff = (APPLE_MTP_PREBOOT_HANDOFF *)ExAllocatePool2(
             POOL_FLAG_NON_PAGED, sizeof(*handoff), APPLE_MTP_HID_POOL_TAG);
     }
-    if (Context->CachedHandoff != NULL) {
+    if (Context->CachedHandoff != NULL)
         RtlCopyMemory(Context->CachedHandoff, handoff, sizeof(*handoff));
-        if (!fromWarmReload)
-            AppleMtpWriteWarmHandoffRecord(Context, Context->CachedHandoff);
-    }
 
     InterlockedExchange(&Context->PrebootReplaying, 1);
     WdfWorkItemFlush(Context->EndpointWorkItem);
@@ -4969,6 +5009,8 @@ AppleMtpEvtD0EntryPostInterruptsEnabled(
                 WDF_REL_TIMEOUT_IN_MS(APPLE_MTP_HID_WATCHDOG_PERIOD_MS));
         }
         WdfWorkItemEnqueue(context->EndpointWorkItem);
+        InterlockedExchange(&context->SleepStopping, 0);
+        AppleMtpSleepKick(context);
         return STATUS_SUCCESS;
     }
     if (AppleDockChannelIrqBits(
@@ -5045,13 +5087,13 @@ AppleMtpEvtD0Exit(
     )
 {
     PAPPLE_MTP_DEVICE_CONTEXT context = AppleMtpGetDeviceContext(Device);
-    VHFOPERATIONHANDLE cancelled[APPLE_MTP_HID_ENDPOINT_COUNT] = { NULL };
     uint32_t mask;
     KIRQL oldIrql;
     ULONG index;
     POWER_ACTION action = WdfDeviceGetSystemPowerAction(Device);
 
     InterlockedExchange(&context->Active, 0);
+    AppleMtpCancelPendingVhfOperations(context);
     AppleMtpSleepDrain(context);
     /* A Fast Startup shutdown hibernates the kernel under the shutdown
      * action, and the coprocessor loses power just the same. */
@@ -5071,8 +5113,10 @@ AppleMtpEvtD0Exit(
     }
     WdfWorkItemFlush(context->EndpointWorkItem);
     (void)InterlockedExchange(&context->KblPendingDelta, 0);
+    (void)InterlockedExchange(&context->KblActivityPending, 0);
     if (context->KblWorkItem != NULL)
         WdfWorkItemFlush(context->KblWorkItem);
+    AppleMtpCloseKblTarget(context);
 
     KeAcquireSpinLock(&context->TransportLock, &oldIrql);
     AppleMtpSendActuatorSleepModeLocked(context);
@@ -5084,10 +5128,6 @@ AppleMtpEvtD0Exit(
     context->KblRepeatDir = 0;
     context->KblRepeatStart100ns = 0ULL;
     for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
-        cancelled[index] = context->Endpoints[index].PendingHandle;
-        context->Endpoints[index].PendingHandle = NULL;
-        context->Endpoints[index].PendingPacket = NULL;
-        context->Endpoints[index].PendingDeadline100ns = 0U;
         context->Endpoints[index].PrecisionDimensionsPending = FALSE;
         if (context->Endpoints[index].Kind == AppleMtpHidKeyboard) {
             AppleKeyboardFnReset(
@@ -5112,12 +5152,6 @@ AppleMtpEvtD0Exit(
         }
     }
     KeReleaseSpinLock(&context->TransportLock, oldIrql);
-    for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
-        if (cancelled[index] != NULL) {
-            (void)VhfAsyncOperationComplete(
-                cancelled[index], STATUS_DEVICE_NOT_READY);
-        }
-    }
     return STATUS_SUCCESS;
 }
 
@@ -5156,6 +5190,7 @@ AppleMtpEvtDeviceAdd(
     context = AppleMtpGetDeviceContext(device);
     RtlZeroMemory(context, sizeof(*context));
     context->Device = device;
+    AppleDeviceHandleInit(&context->KblHandle);
     AppleMtpLoadSettings(Driver, context);
     KeInitializeSpinLock(&context->TransportLock);
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
@@ -5181,6 +5216,12 @@ AppleMtpEvtDeviceAdd(
     attributes.ParentObject = device;
     status = WdfWorkItemCreate(
         &workItemConfig, &attributes, &context->KblWorkItem);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = device;
+    status = WdfWaitLockCreate(&attributes, &context->KblLock);
     if (!NT_SUCCESS(status))
         return status;
 

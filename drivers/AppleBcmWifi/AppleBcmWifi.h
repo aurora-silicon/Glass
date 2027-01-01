@@ -247,6 +247,14 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     WDFWORKITEM PollWorkItem;
     EX_RUNDOWN_REF PollTimerRundown;
     BOOLEAN PollTimerRundownWaited;
+    /*
+     * FAILURE-MODES-WINDOW-LOCK: held from the move of the BAR0
+     * window (config 0x80) to the last access through it. Here and not in
+     * Hardware, because Hardware is zeroed at every identify (W6). A KMUTEX
+     * leaves the thread at PASSIVE_LEVEL (W3). Taken after SubmitMutex, never
+     * before it (W4).
+     */
+    KMUTEX WindowMutex;
     ULONG PollIntervalMs;
     ULONG PollIdleIntervalMs;
     BOOLEAN PollTimerBackedOff;

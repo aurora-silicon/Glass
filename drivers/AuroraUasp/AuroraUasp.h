@@ -24,6 +24,8 @@
 #define AURORA_UASP_MAX_LUNS              16u
 #define AURORA_UASP_SYNC_TIMEOUT_MS       5000u
 #define AURORA_UASP_DRAIN_TIMEOUT_MS      5000u
+#define AURORA_UASP_IMMEDIATE_WT_SYNC_MAX 512u
+#define AURORA_UASP_IDLE_FLUSH_MS         100u
 
 /* Recovery request bitmask flags */
 #define AURORA_RECOVER_CMD_PIPE           0x00000001L
@@ -76,12 +78,22 @@ typedef struct _AURORA_UASP_CMD_SLOT {
     BOOLEAN DataIsIn;
     BOOLEAN UseStreams;
     BOOLEAN NonStreamReadySeen;
+    BOOLEAN FlushOnlySrb;
+    BOOLEAN ChainSyncCache;
+    BOOLEAN InChainedSyncCache;
+    BOOLEAN DeferWtSync;
+    BOOLEAN IsExplicitSyncCache;
+    UCHAR Lun;
 
     LONG PendingRefs;
+    LONG SyncSeqSnapshot;
     USBD_PIPE_HANDLE StatusPipeHandle;
 
     PSTORAGE_REQUEST_BLOCK Srb;
+    PKEVENT SyncDoneEvent;
+    PBOOLEAN SyncResultOk;
     ULONG DataRequested;
+    ULONG SavedTransferLength;
     PMDL PartialMdl;
 
     PIRP CmdIrp;
@@ -142,11 +154,27 @@ struct _AURORA_UASP_ADAPTER {
     volatile LONG RecoveryQueued;
     volatile LONG RecoveryMask;
     volatile LONG ResetTargetLun;
+    volatile LONG SyncCacheUnsupported;
+    volatile LONG FlushCount;
+    volatile LONG WtSyncCount;
+    volatile LONG IdleFlushCount;
+    volatile LONG WtWriteSeq;
+    volatile LONG WtSyncedSeq;
+    volatile LONG IdleFlushLun;
+    volatile LONG IdleFlushQueued;
+    volatile LONG IdleFlushDisarmed;
 
     KSPIN_LOCK ResetLock;
     PSTORAGE_REQUEST_BLOCK PendingResetSrb;
     PIO_WORKITEM RecoveryWorkItem;
     KEVENT RecoveryIdleEvent;
+    KTIMER IdleFlushTimer;
+    KDPC IdleFlushDpc;
+    PIO_WORKITEM IdleFlushWorkItem;
+    KEVENT IdleFlushIdleEvent;
+    PIRP ActiveSyncIrp;
+    BOOLEAN ActiveSyncSubmitted;
+    BOOLEAN ActiveSyncCancelPending;
 
     /* Dedicated synchronous Task Management resources (Tag 1 / Stream 1) */
     PIRP TmCmdIrp;

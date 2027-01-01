@@ -221,6 +221,34 @@ class MacSkuProfilesContractTests(unittest.TestCase):
         for absent in ("mtp-hid", "sdhost", "centauri-wireless", "usb4"):
             self.assertNotIn(absent, j313_d, f"j313 should not include {absent}")
 
+        # M2 13" MBP (j493, T8112): SPI3 input override (NOT MTP), while sibling
+        # M2 Airs (j413/j415) retain MTP and M2 Mac mini (j473) has neither.
+        j493 = show("j493")
+        self.assertEqual(j493["soc"], "T8112")
+        self.assertEqual(j493["form_factor"], "laptop")
+        self.assertIn("input-spi3", j493["traits"])
+        self.assertNotIn("input-mtp", j493["traits"])
+        j493_d = set(j493["drivers"])
+        for req in ("spi3-diag", "bcm-wifi", "bcm-bluetooth", "dart", "mca-audio",
+                    "aop-audio", "usb4", "smc-battery", "kbd-backlight", "mesa-bio"):
+            self.assertIn(req, j493_d, f"j493 missing {req}")
+        self.assertNotIn("mtp-hid", j493_d, "j493 uses SPI3 HID, not MTP")
+        self.assertIn("spi3-diag", j493["installer_oobe_drivers"])
+        self.assertNotIn("mtp-hid", j493["installer_oobe_drivers"])
+
+        for m2_air in ("j413", "j415"):
+            p = show(m2_air)
+            self.assertEqual(p["soc"], "T8112")
+            self.assertIn("input-mtp", p["traits"])
+            self.assertIn("mtp-hid", p["drivers"])
+            self.assertNotIn("spi3-diag", p["drivers"])
+
+        j473 = show("j473")
+        self.assertEqual(j473["soc"], "T8112")
+        self.assertEqual(j473["form_factor"], "desktop")
+        self.assertNotIn("mtp-hid", j473["drivers"])
+        self.assertNotIn("spi3-diag", j473["drivers"])
+
         # M2 Pro MBP 14" (j414s) & M3 Pro MBP 14" (j514s) & M4 Max MBP 16" (j616c)
         j414s = show("j414s")
         self.assertEqual(j414s["soc"], "T6020")
