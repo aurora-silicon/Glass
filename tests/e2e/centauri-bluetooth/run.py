@@ -39,6 +39,9 @@ Failure model of looks.c:
   reply-wait, linked-*, moving-*, voice-*.
 - It goes on in a standby, after a stop or after a fault, or recovery is asked for twice:
   standby-quiet, stop, timer-after-stop, fault-once.
+- A radio that keeps failing gets round the bus's restart limit by asking after a wake-up, one that
+  never worked uses it up, or a healthy one is counted for a hibernation: wake-fault,
+  wake-never-worked, wake-healthy.
 - What was copied out of the rings is left in the driver's memory, or the counters are wrong:
   wiped, counters, links, reset-links.
 """

@@ -1125,6 +1125,106 @@ static void test_dma_command_encoding(void)
           "and does not wait for a transfer that will not happen");
 }
 
+static void test_s4_restore_serialization_and_settle_budget(void)
+{
+    struct ntasi_sdhost_s4_restore s4;
+
+    ntasi_sdhost_s4_restore_init(&s4);
+    check(s4.state == NtasiSdhostS4RestoreIdle, "S4 restore starts idle");
+    check(!ntasi_sdhost_s4_restore_is_in_progress(&s4),
+          "idle state is not in progress");
+    check(ntasi_sdhost_s4_restore_try_begin(&s4, false, true, true) ==
+              NtasiSdhostS4ActionReady,
+          "idle slot reports ready immediately");
+
+    /* Arm S4 restore on Sx entry. */
+    check(ntasi_sdhost_s4_restore_arm(&s4, false), "arm succeeds when active");
+    check(s4.state == NtasiSdhostS4RestoreNeeded, "arm transitions to NEEDED");
+
+    /* A caller that cannot run (e.g. >PASSIVE without PciBusInterface) defers
+     * without clearing NEEDED. */
+    check(ntasi_sdhost_s4_restore_try_begin(&s4, false, true, false) ==
+              NtasiSdhostS4ActionDefer,
+          "disallowed caller defers");
+    check(s4.state == NtasiSdhostS4RestoreNeeded,
+          "deferred caller preserves NEEDED");
+
+    /* Exactly one caller claims NEEDED -> IN_PROGRESS. */
+    check(ntasi_sdhost_s4_restore_try_begin(&s4, false, true, true) ==
+              NtasiSdhostS4ActionRun,
+          "first caller claims restore");
+    check(ntasi_sdhost_s4_restore_is_in_progress(&s4),
+          "state stays IN_PROGRESS while restore runs");
+
+    /* Every concurrent caller sees IN_PROGRESS and must wait, never Ready/Run. */
+    check(ntasi_sdhost_s4_restore_try_begin(&s4, false, true, true) ==
+              NtasiSdhostS4ActionWait,
+          "second concurrent caller waits instead of racing hardware");
+    check(ntasi_sdhost_s4_restore_try_begin(&s4, false, true, false) ==
+              NtasiSdhostS4ActionWait,
+          "DISPATCH/restricted concurrent caller also sees IN_PROGRESS");
+
+    /* Failed restore (e.g. BAR0 all-ones) re-arms NEEDED and does not report
+     * ready to unsuspend. */
+    check(!ntasi_sdhost_s4_restore_finish(&s4, false, false),
+          "failed restore keeps slot suspended");
+    check(s4.state == NtasiSdhostS4RestoreNeeded,
+          "failed restore reverts IN_PROGRESS -> NEEDED for retry");
+
+    /* Retry succeeds and only then transitions IN_PROGRESS -> IDLE. */
+    check(ntasi_sdhost_s4_restore_try_begin(&s4, false, true, true) ==
+              NtasiSdhostS4ActionRun,
+          "retry claims NEEDED -> IN_PROGRESS");
+    check(ntasi_sdhost_s4_restore_finish(&s4, false, true),
+          "successful restore reports ready to unsuspend");
+    check(s4.state == NtasiSdhostS4RestoreIdle,
+          "successful restore transitions to IDLE");
+    check(ntasi_sdhost_s4_restore_try_begin(&s4, false, true, true) ==
+              NtasiSdhostS4ActionReady,
+          "post-restore callers proceed immediately");
+
+    /* Re-arming during IN_PROGRESS latches rearm_pending so a new Sx entry
+     * cannot be dropped when the in-flight restore completes. */
+    check(ntasi_sdhost_s4_restore_arm(&s4, false), "arm before overlap test");
+    check(ntasi_sdhost_s4_restore_try_begin(&s4, false, true, true) ==
+              NtasiSdhostS4ActionRun,
+          "claim before rearm");
+    check(ntasi_sdhost_s4_restore_arm(&s4, false),
+          "arm while IN_PROGRESS latches rearm_pending");
+    check(s4.state == NtasiSdhostS4RestoreInProgress && s4.rearm_pending,
+          "rearm preserves IN_PROGRESS and sets rearm_pending");
+    check(!ntasi_sdhost_s4_restore_finish(&s4, false, true),
+          "rearm_pending keeps slot from reporting IDLE");
+    check(s4.state == NtasiSdhostS4RestoreNeeded && !s4.rearm_pending,
+          "finish converts rearm_pending into NEEDED");
+
+    /* Cleanup cancellation and unmapped BAR0 always refuse new restores and
+     * never unsuspend a stopping slot. */
+    check(ntasi_sdhost_s4_restore_try_begin(&s4, false, false, true) ==
+              NtasiSdhostS4ActionDefer,
+          "unmapped RegisterBase refuses restore");
+    check(ntasi_sdhost_s4_restore_try_begin(&s4, false, true, true) ==
+              NtasiSdhostS4ActionRun,
+          "claim before cleanup cancel test");
+    ntasi_sdhost_s4_restore_cancel(&s4);
+    check(s4.state == NtasiSdhostS4RestoreIdle, "cancel clears state to IDLE");
+    check(!ntasi_sdhost_s4_restore_finish(&s4, true, true),
+          "finishing while stopping never unsuspends the slot");
+    check(!ntasi_sdhost_s4_restore_arm(&s4, true),
+          "arm refuses to arm a stopping slot");
+    check(ntasi_sdhost_s4_restore_try_begin(&s4, true, true, true) ==
+              NtasiSdhostS4ActionDefer,
+          "stopping slot defers instead of running");
+
+    /* DISPATCH_LEVEL card-detect settle never busy-stalls 250 ms. */
+    check(ntasi_sdhost_cd_settle_budget_ms(false) ==
+              NTASI_SDHOST_CD_SETTLE_PASSIVE_MAX_MS,
+          "PASSIVE_LEVEL keeps full 250 ms sleepable settle window");
+    check(ntasi_sdhost_cd_settle_budget_ms(true) <= 5u &&
+              ntasi_sdhost_cd_settle_budget_ms(true) > 0u,
+          "DISPATCH_LEVEL caps busy-wait settle to <= 5 ms");
+}
+
 /* ------------------------------------------------------------------------ */
 
 int main(void)
@@ -1159,6 +1259,7 @@ int main(void)
     test_telemetry_zero_is_never_ambiguous();
     test_request_deadline_always_precedes_sdport();
     test_dma_command_encoding();
+    test_s4_restore_serialization_and_settle_budget();
 
     printf("AppleSdHostCore: dword-only read contract passed\n");
     printf("AppleSdHostCore: bounded poll contract passed\n");
@@ -1166,5 +1267,6 @@ int main(void)
     printf("AppleSdHostCore: telemetry sampled-bit contract passed\n");
     printf("AppleSdHostCore: request deadlines precede SDPORT's contract passed\n");
     printf("AppleSdHostCore: ADMA2 command encoding contract passed\n");
+    printf("AppleSdHostCore: S4 restore serialization + IRQL settle contract passed\n");
     return 0;
 }

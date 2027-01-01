@@ -342,11 +342,21 @@ static BOOLEAN T8152GpioRelOffset(PNTASI_AOP_T8152_STATE State, ULONG Res, ULONG
 static BOOLEAN T8152PmgrG0SetPower(PNTASI_AOP_T8152_STATE State, ULONG PageOffset,
                                    BOOLEAN PowerOn, ULONG Attempts, ULONG RetryMs);
 
-/* The allow-list is per board and per controller; nothing else is reachable. */
+/* The allow-list is per platform and per controller; nothing else is reachable. */
 static BOOLEAN T8152GpioAllowed(PNTASI_AOP_T8152_STATE State, ULONG Res, ULONG Pin,
                                 BOOLEAN Write)
 {
-    if (State->Prof.Board == NtasiAopBoardJ813) {
+    /* Fail closed: never allow driving amp SDZ or reading J804 speaker-id straps
+     * on an unverified board. */
+    if (!State->Prof.SpeakerBoardVerified) {
+        if (Write && Res == NTASI_T8152_RES_PINCTRL_AP && Pin == State->Prof.GpioAmpSdz)
+            return FALSE;
+        if (!State->Prof.IsEvolvedPlatform && Res == NTASI_T8152_RES_PINCTRL_AP &&
+            (Pin == NTASI_T8152_GPIO_SPKR_ID0 || Pin == NTASI_T8152_GPIO_SPKR_ID1))
+            return FALSE;
+    }
+
+    if (State->Prof.IsEvolvedPlatform) {
         if (Res == NTASI_T8142_RES_NUB_GPIO)
             return ntasi_t8142_nub_gpio_can_write(Pin) ? TRUE : FALSE;
         if (Res != NTASI_T8152_RES_PINCTRL_AP)
@@ -858,7 +868,7 @@ static VOID T8152ServiceSetupMsg(PNTASI_AOP_T8152_STATE State, UCHAR Ep, ULONGLO
         } else if (type == 8u) {
             /* Setup port echoes EPMAP verbatim! */
             (VOID)T8152MboxSend(smbox, 0u, Msg0);
-            if (State->Prof.Board == NtasiAopBoardJ813) {
+            if (State->Prof.IsEvolvedPlatform) {
                 /* T8142: the map names the endpoints to wait for; AP power is
                  * requested only after RTKit reaches AP power on (T8142BootAop). */
                 if (ntasi_t8142_setup_epmap(&State->SetupEps, Msg0) != NTASI_AOP_OK)
@@ -903,7 +913,7 @@ static VOID T8152ServiceSetupMsg(PNTASI_AOP_T8152_STATE State, UCHAR Ep, ULONGLO
             else if (Ep == 0x30u) State->SetupEpMask |= (1u << 3);
             else if (Ep == 0x32u) State->SetupEpMask |= (1u << 4);
             else State->SetupEpMask |= (1u << 7);
-            if (State->Prof.Board == NtasiAopBoardJ813)
+            if (State->Prof.IsEvolvedPlatform)
                 ntasi_t8142_setup_mark_ready(&State->SetupEps, Ep);
         } else {
             T8152_LOG(DPFLTR_ERROR_LEVEL, "setup SID1 alloc failed (ep=0x%02x rxPages=%u)",
@@ -2015,7 +2025,7 @@ static BOOLEAN T8152ChanReachable(PNTASI_AOP_T8152_STATE State, PNTASI_T8152_DMA
 {
     if (Ch->IsBaseNs)
         return T8152BaseNsPowerOn(State, WaitOnOpen);
-    if (State->Prof.Board == NtasiAopBoardJ813)
+    if (State->Prof.IsEvolvedPlatform)
         return State->LeapUp;
     return TRUE;
 }
@@ -2556,72 +2566,43 @@ static ULONG T8152ReadSpeakerguardRequiredRegistry(WDFDEVICE Device)
     return value;
 }
 
-typedef struct _NTASI_T8152_ADT_IDENTITY_CTX {
-    PNTASI_AOP_T8152_STATE State;
-    BOOLEAN                HasAuroraSpeakerId;
-} NTASI_T8152_ADT_IDENTITY_CTX;
-
-static int T8152AdtIdentityCallback(const char *const *path,
-                                    const uint32_t *pathLen,
-                                    uint32_t depth,
-                                    const char *propName,
-                                    const uint8_t *propVal,
-                                    uint32_t propSize,
-                                    uint32_t propRawSize,
-                                    void *userCtx)
+static VOID T8152ApplyAdtIdentity(PNTASI_AOP_T8152_STATE State,
+                                  const struct ntasi_aop_adt_identity *Id)
 {
-    NTASI_T8152_ADT_IDENTITY_CTX *ictx = (NTASI_T8152_ADT_IDENTITY_CTX *)userCtx;
-    PNTASI_AOP_T8152_STATE st = ictx->State;
+    if (State == NULL || Id == NULL || !Id->adt_valid)
+        return;
 
-    UNREFERENCED_PARAMETER(propRawSize);
-
-    if (depth == 0u) {
-        if (!st->AdtBoardValid && AppleAdtStrEq(propName, 32u, "target-type")) {
-            if (ntasi_sgv2_board_from_target_type(propVal, propSize, st->AdtBoard)) {
-                st->AdtBoardValid = TRUE;
-            }
-        } else if (!st->AdtUnitIdValid && AppleAdtStrEq(propName, 32u, "serial-number")) {
-            if (ntasi_sgv2_compute_unit_id(propVal, propSize, st->AdtUnitIdSha256)) {
-                st->AdtUnitIdValid = TRUE;
-            }
-        }
-    } else if (depth == 1u && AppleAdtStrEq(path[1], pathLen[1], "chosen")) {
-        if (AppleAdtStrEq(propName, 32u, "aurora,speaker-id") && propSize == 4u) {
-            st->AdtSpeakerId = ((ULONG)propVal[0] << 24) | ((ULONG)propVal[1] << 16) |
-                               ((ULONG)propVal[2] << 8) | (ULONG)propVal[3];
-            st->AdtSpeakerIdValid = TRUE;
-            ictx->HasAuroraSpeakerId = TRUE;
-        } else if (!ictx->HasAuroraSpeakerId &&
-                   AppleAdtStrEq(propName, 32u, "asahi,speaker-id") && propSize == 4u) {
-            st->AdtSpeakerId = ((ULONG)propVal[0] << 24) | ((ULONG)propVal[1] << 16) |
-                               ((ULONG)propVal[2] << 8) | (ULONG)propVal[3];
-            st->AdtSpeakerIdValid = TRUE;
-        }
+    if (Id->sgv2_board_valid) {
+        RtlCopyMemory(State->AdtBoard, Id->sgv2_board, NTASI_SGV2_BOARD_MAX);
+        State->AdtBoardValid = TRUE;
     }
-    return 1;
+    if (Id->unit_id_valid) {
+        RtlCopyMemory(State->AdtUnitIdSha256, Id->unit_id_sha256,
+                      NTASI_SGV2_UNIT_ID_BYTES);
+        State->AdtUnitIdValid = TRUE;
+    }
+    if (Id->speaker_id_valid) {
+        State->AdtSpeakerId = Id->speaker_id;
+        State->AdtSpeakerIdValid = TRUE;
+    }
 }
 
 static VOID T8152ReadAdtIdentity(PNTASI_AOP_T8152_STATE State)
 {
     APPLE_ADT_WIN_MAP full;
-    NTASI_T8152_ADT_IDENTITY_CTX ictx;
+    struct ntasi_aop_adt_identity parsed;
 
-    if (AppleAdtWinMapLive(&full)) {
-        RtlZeroMemory(&ictx, sizeof(ictx));
-        ictx.State = State;
-        (VOID)AppleAdtWalkProps(full.Bytes, full.Size,
-                                T8152AdtIdentityCallback, &ictx);
-        AppleAdtWinUnmap(&full);
+    /* Never fabricate a fallback board codename when live ADT identity is missing:
+     * speakerguardd v2 and speaker bring-up must fail closed without live ADT. */
+    if (State->Parent != NULL && State->Parent->AdtIdentity.adt_valid) {
+        T8152ApplyAdtIdentity(State, &State->Parent->AdtIdentity);
+        return;
     }
 
-    if (!State->AdtBoardValid && State->Prof.Board == NtasiAopBoardJ813) {
-        if (State->HandoffValid && State->Handoff.ext_board_id == J815_AUDIO_BOARD_ID)
-            RtlCopyMemory(State->AdtBoard, "j815\0\0\0\0", NTASI_SGV2_BOARD_MAX);
-        else if (State->HandoffValid && State->Handoff.ext_board_id == J704_AUDIO_BOARD_ID)
-            RtlCopyMemory(State->AdtBoard, "j704\0\0\0\0", NTASI_SGV2_BOARD_MAX);
-        else
-            RtlCopyMemory(State->AdtBoard, "j813\0\0\0\0", NTASI_SGV2_BOARD_MAX);
-        State->AdtBoardValid = TRUE;
+    if (AppleAdtWinMapLive(&full)) {
+        if (ntasi_aop_adt_parse_identity(full.Bytes, full.Size, &parsed))
+            T8152ApplyAdtIdentity(State, &parsed);
+        AppleAdtWinUnmap(&full);
     }
 }
 
@@ -2687,14 +2668,16 @@ static BOOLEAN T8152SpeakerOutputPermitted(PNTASI_AOP_T8152_STATE State)
 {
     BOOLEAN bopValid = ((State->Handoff.flags & J804_AUDIO_FLAG_BOP_VALID) != 0u);
 
+    if (!State->Prof.SpeakerBoardVerified)
+        return FALSE;
     return ntasi_t8142_speaker_output_permitted(State->SpeakerAudibleReg, bopValid != FALSE)
                ? TRUE : FALSE;
 }
 
-static ULONG T8152ReadSpeakerDvcFloorRegistry(WDFDEVICE Device)
+static ULONG T8152ReadSpeakerDvcFloorRegistry(WDFDEVICE Device, ULONG HandoffDvcFloor)
 {
     WDFKEY key = NULL;
-    ULONG value = NTASI_TAS2764_DVC_FLOOR;
+    ULONG value = ntasi_t8152_clamp_dvc(0u, HandoffDvcFloor);
     DECLARE_CONST_UNICODE_STRING(name, L"SpeakerDvcFloorRaw");
     NTSTATUS status;
 
@@ -2706,11 +2689,26 @@ static ULONG T8152ReadSpeakerDvcFloorRegistry(WDFDEVICE Device)
         ULONG tmp = 0u;
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &tmp)) &&
             tmp <= NTASI_TAS2764_DVC_CHIP_MAX) {
-            value = tmp;
+            /* Clamp against the compiled and handoff safety floors so registry
+             * can only tighten attenuation, never override to 0 dB full scale. */
+            value = ntasi_t8152_clamp_dvc(tmp, HandoffDvcFloor);
         }
         WdfRegistryClose(key);
     }
     return value;
+}
+
+static VOID T8152RefreshSpeakerPolicyLocked(PNTASI_AOP_T8152_STATE State)
+{
+    State->SpeakerAudibleReg = T8152ReadSpeakerAudibleRegistry(State->Device);
+    State->SpeakerguardRequiredReg = T8152ReadSpeakerguardRequiredRegistry(State->Device);
+    if (State->SpeakerguardRequiredReg != 0u &&
+        State->SpeakerAudibleReg == 1u) {
+        State->EffectiveDvcFloor =
+            T8152ReadSpeakerDvcFloorRegistry(State->Device, State->Handoff.dvc_floor);
+    } else {
+        State->EffectiveDvcFloor = ntasi_t8152_clamp_dvc(0u, State->Handoff.dvc_floor);
+    }
 }
 
 static NTSTATUS T8152AmpsInit(PNTASI_AOP_T8152_STATE State)
@@ -2722,14 +2720,15 @@ static NTSTATUS T8152AmpsInit(PNTASI_AOP_T8152_STATE State)
     UCHAR baseDvc;
     NTSTATUS status;
 
-    State->SpeakerAudibleReg = T8152ReadSpeakerAudibleRegistry(State->Device);
-    State->SpeakerguardRequiredReg = T8152ReadSpeakerguardRequiredRegistry(State->Device);
-    if (State->SpeakerguardRequiredReg != 0u &&
-        State->SpeakerAudibleReg == 1u) {
-        State->EffectiveDvcFloor = T8152ReadSpeakerDvcFloorRegistry(State->Device);
-    } else {
-        State->EffectiveDvcFloor = ntasi_t8152_clamp_dvc(0u, State->Handoff.dvc_floor);
+    if (!State->Prof.SpeakerBoardVerified ||
+        State->Prof.Amps == NULL || State->Prof.AmpCount == 0u) {
+        T8152_LOG(DPFLTR_ERROR_LEVEL,
+                  "refusing SN012776 init on unverified speaker board (board=%u)",
+                  (ULONG)State->Prof.Board);
+        return STATUS_NOT_SUPPORTED;
     }
+
+    T8152RefreshSpeakerPolicyLocked(State);
 
     gainMax = (State->Handoff.amp_gain_max > 0u &&
                State->Handoff.amp_gain_max <= NTASI_TAS2764_AMP_GAIN_MAX)
@@ -2774,7 +2773,7 @@ static NTSTATUS T8152AmpsInit(PNTASI_AOP_T8152_STATE State)
         p.bop_config = bopPtr;
         p.tx_zd = handoffZdNonZero ? State->Handoff.amp_tx_zd[i] : NULL;
 
-        if (State->Prof.Board == NtasiAopBoardJ813) {
+        if (State->Prof.IsEvolvedPlatform) {
             struct ntasi_t8142_amp_init_params q;
             int rc;
 
@@ -2885,7 +2884,8 @@ static NTSTATUS T8152AmpsEnterMuteWithSense(PNTASI_AOP_T8152_STATE State)
     ULONG i;
     NTSTATUS status;
 
-    if (!State->AmpsReady || !State->AmpsSdzHigh)
+    if (!State->Prof.SpeakerBoardVerified || State->Prof.Amps == NULL ||
+        State->Prof.AmpCount == 0u || !State->AmpsReady || !State->AmpsSdzHigh)
         return STATUS_DEVICE_NOT_READY;
 
     if (ntasi_tas2764_build_sense_arm_script(NTASI_TAS2764_DVC_LOCKED,
@@ -2912,7 +2912,9 @@ static NTSTATUS T8152AmpsEnterActive(PNTASI_AOP_T8152_STATE State)
     ULONG i;
     NTSTATUS status;
 
-    if (!State->AmpsReady || !State->AmpsSdzHigh || !State->AmpsSenseArmed)
+    if (!State->Prof.SpeakerBoardVerified || State->Prof.Amps == NULL ||
+        State->Prof.AmpCount == 0u || !State->AmpsReady || !State->AmpsSdzHigh ||
+        !State->AmpsSenseArmed)
         return STATUS_DEVICE_NOT_READY;
     if (!T8152SpeakerOutputPermitted(State))
         return STATUS_ACCESS_DENIED;
@@ -3854,20 +3856,20 @@ static NTSTATUS T8152SleepDisplayCallback(LPCGUID SettingGuid, PVOID Value, ULON
     return STATUS_SUCCESS;
 }
 
-/* S14: Services\...\Enum driver key value SocSleep (DWORD, absent = 0 = off). */
+/* S14: driver key value SocSleep (DWORD; 0: off; absent: as Aura says, gate failure mode 30). */
 static BOOLEAN T8152ReadSocSleepRegistry(WDFDEVICE Device)
 {
     DECLARE_CONST_UNICODE_STRING(name, L"SocSleep");
     WDFKEY key = NULL;
     ULONG value = 0u;
+    BOOLEAN present = FALSE;
 
-    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DRIVER, KEY_READ,
-                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
-        return FALSE;
-    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &value)))
-        value = 0u;
-    WdfRegistryClose(key);
-    return (value != 0u) ? TRUE : FALSE;
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DRIVER, KEY_READ,
+                                            WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        present = NT_SUCCESS(WdfRegistryQueryULong(key, &name, &value)) ? TRUE : FALSE;
+        WdfRegistryClose(key);
+    }
+    return AppleSocSleepShouldEnable(present, value, AppleSocSleepQueryAuraCaps()) ? TRUE : FALSE;
 }
 
 /*
@@ -4166,20 +4168,23 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
     }
 
     case NtasiT8152StreamSpkr: {
-        if (!State->SvcSpkr.Attached || !State->AmpsReady || !State->AmpsSdzHigh ||
+        if (!State->Prof.SpeakerBoardVerified || State->Prof.Amps == NULL ||
+            State->Prof.AmpCount == 0u || !State->SvcSpkr.Attached ||
+            !State->AmpsReady || !State->AmpsSdzHigh ||
             State->Supervisor.tripped || State->Sgv2.hard_fault) {
             status = STATUS_DEVICE_NOT_READY;
             break;
         }
 
-        /* Acquire BOTH TX1 (spkr) and RX1 (sense) atomically on admac_base_ns! */
+        /* Acquire TX (spkr) and, when in-kernel sense is enabled, RX (sense) atomically on admac_base_ns! */
         WdfSpinLockAcquire(State->DmaLock);
         if (!T8152ArbAcquire(State, State->Prof.ChSpkr)) {
             WdfSpinLockRelease(State->DmaLock);
             status = STATUS_DEVICE_BUSY;
             break;
         }
-        if (!T8152ArbAcquire(State, State->Prof.ChSense)) {
+        if (State->Prof.SenseFeedsSupervisor &&
+            !T8152ArbAcquire(State, State->Prof.ChSense)) {
             T8152ArbRelease(State, State->Prof.ChSpkr);
             WdfSpinLockRelease(State->DmaLock);
             status = STATUS_DEVICE_BUSY;
@@ -4199,14 +4204,17 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
             goto fail_spkr;
         }
 
-        /* 1. Start sense RX1 + zero-filled speaker TX1 BEFORE 'pwrd' (matches macOS/Linux). */
-        RtlZeroMemory(State->ChSense.RingVa, State->ChSense.PeriodBytes * State->ChSense.Periods);
+        /* 1. Start sense RX (when used) + zero-filled speaker TX BEFORE 'pwrd' (matches macOS/Linux). */
+        if (State->Prof.SenseFeedsSupervisor)
+            RtlZeroMemory(State->ChSense.RingVa, State->ChSense.PeriodBytes * State->ChSense.Periods);
         RtlZeroMemory(State->ChSpkr.RingVa, State->ChSpkr.PeriodBytes * State->ChSpkr.Periods);
         WdfSpinLockAcquire(State->DmaLock);
-        status = T8152AdmacStartChannel(State, &State->ChSense);
+        status = STATUS_SUCCESS;
+        if (State->Prof.SenseFeedsSupervisor)
+            status = T8152AdmacStartChannel(State, &State->ChSense);
         if (NT_SUCCESS(status)) {
             status = T8152AdmacStartChannel(State, &State->ChSpkr);
-            if (!NT_SUCCESS(status))
+            if (!NT_SUCCESS(status) && State->Prof.SenseFeedsSupervisor)
                 T8152AdmacStopChannel(State, &State->ChSense);
         }
         WdfSpinLockRelease(State->DmaLock);
@@ -4309,13 +4317,15 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
     fail_spkr_sense:
         WdfSpinLockAcquire(State->DmaLock);
         T8152AdmacStopChannel(State, &State->ChSpkr);
-        T8152AdmacStopChannel(State, &State->ChSense);
+        if (State->Prof.SenseFeedsSupervisor)
+            T8152AdmacStopChannel(State, &State->ChSense);
         WdfSpinLockRelease(State->DmaLock);
     fail_spkr_mca:
         T8152McaDown(State);
     fail_spkr:
         WdfSpinLockAcquire(State->DmaLock);
-        T8152ArbRelease(State, State->Prof.ChSense);
+        if (State->Prof.SenseFeedsSupervisor)
+            T8152ArbRelease(State, State->Prof.ChSense);
         T8152ArbRelease(State, State->Prof.ChSpkr);
         WdfSpinLockRelease(State->DmaLock);
         break;
@@ -4422,8 +4432,10 @@ VOID AppleAopT8152StreamStop(PNTASI_AOP_T8152_STATE State,
 
         WdfSpinLockAcquire(State->DmaLock);
         T8152AdmacStopChannel(State, &State->ChSpkr);
-        T8152AdmacStopChannel(State, &State->ChSense);
-        T8152ArbRelease(State, State->Prof.ChSense);
+        if (State->Prof.SenseFeedsSupervisor) {
+            T8152AdmacStopChannel(State, &State->ChSense);
+            T8152ArbRelease(State, State->Prof.ChSense);
+        }
         T8152ArbRelease(State, State->Prof.ChSpkr);
         WdfSpinLockRelease(State->DmaLock);
 
@@ -4480,12 +4492,6 @@ VOID AppleAopT8152StreamStop(PNTASI_AOP_T8152_STATE State,
 /*  PnP Detection, Bring-Up, Teardown & Status Report                       */
 /* ======================================================================== */
 
-/* The board is named by the first window: the AOP ASC (J804 0x310600000, J813 0x390600000). */
-static uint32_t T8152DetectAdtChipId(VOID)
-{
-    return AppleAdtWinDetectChipId();
-}
-
 static ULONG T8152CountMemoryWindows(WDFCMRESLIST ResourcesTranslated, ULONGLONG *FirstOut)
 {
     ULONG count, i;
@@ -4515,7 +4521,9 @@ BOOLEAN AppleAopT8152DetectResources(WDFCMRESLIST ResourcesTranslated)
 {
     ULONGLONG first = 0ULL;
     ULONG memCount;
-    uint32_t chipId;
+    APPLE_ADT_WIN_MAP full;
+    struct ntasi_aop_adt_identity adtId;
+    struct ntasi_aop_dispatch_result disp;
 
     if (ResourcesTranslated == NULL)
         return FALSE;
@@ -4524,29 +4532,30 @@ BOOLEAN AppleAopT8152DetectResources(WDFCMRESLIST ResourcesTranslated)
     if (memCount < NTASI_T8152_RES_COUNT)
         return FALSE;
 
-    chipId = T8152DetectAdtChipId();
-    if (chipId == 0x8152u)
-        return (memCount >= NTASI_T8152_RES_COUNT) ? TRUE : FALSE;
-    if (chipId == 0x8142u)
-        return (memCount >= NTASI_T8142_RES_COUNT) ? TRUE : FALSE;
-    if (chipId != 0u)
-        return FALSE;
+    RtlZeroMemory(&adtId, sizeof(adtId));
+    if (AppleAdtWinMapLive(&full)) {
+        (VOID)ntasi_aop_adt_parse_identity(full.Bytes, full.Size, &adtId);
+        AppleAdtWinUnmap(&full);
+    }
 
-    /* Fallback when live ADT is unavailable: match known _CRS window shapes. */
-    if (first == NTASI_T8152_ASC_PHYS_BASE && memCount >= NTASI_T8152_RES_COUNT)
-        return TRUE;
-    if (first == NTASI_T8142_ASC_PHYS_BASE && memCount >= NTASI_T8142_RES_COUNT)
-        return TRUE;
-    return FALSE;
+    ntasi_aop_select_backend(adtId.adt_valid ? &adtId : NULL, first, memCount, &disp);
+    return (disp.backend == NTASI_AOP_BACKEND_T8152) ? TRUE : FALSE;
 }
 
-static VOID T8152SelectBoard(PNTASI_AOP_T8152_STATE State, NTASI_AOP_BOARD Board)
+static VOID T8152SelectBoard(PNTASI_AOP_T8152_STATE State,
+                             const struct ntasi_aop_board_decision *Dec,
+                             const struct ntasi_aop_adt_identity *AdtId)
 {
     PNTASI_T8152_BOARD_PROFILE p = &State->Prof;
 
     RtlZeroMemory(p, sizeof(*p));
-    p->Board = Board;
-    if (Board == NtasiAopBoardJ813) {
+    p->Platform = Dec->platform;
+    p->Board = (NTASI_AOP_BOARD)Dec->board;
+    p->SpeakerBoardVerified = Dec->speaker_board_verified ? TRUE : FALSE;
+
+    switch (Dec->platform) {
+    case NTASI_AOP_PLAT_T8142:
+        p->IsEvolvedPlatform = TRUE;
         p->ResCount = NTASI_T8142_RES_COUNT;
         p->GpioAmpSdz = NTASI_T8142_GPIO_AMP_SDZ;
         p->GpioJackReset = NTASI_T8142_NUB_GPIO_JACK_RESET;
@@ -4566,14 +4575,11 @@ static VOID T8152SelectBoard(PNTASI_AOP_T8152_STATE State, NTASI_AOP_BOARD Board
         p->ChCout = NTASI_T8142_CH_COUT_TX;
         p->ChCin = NTASI_T8142_CH_CIN_RX;
         p->ChHpai = NTASI_T8142_CH_HPAI_RX;
-        p->Amps = ntasi_t8142_j813_amps;
-        p->AmpCount = NTASI_T8142_AMP_COUNT;
-        p->SpkrFrameBytes = NTASI_T8142_SPKR_FRAME_BYTES;
-        p->SpkrSlots = NTASI_T8142_SPKR_SLOTS;
-        p->SenseFrameBytes = NTASI_T8142_SENSE_FRAME_BYTES;
-        p->SenseFeedsSupervisor = FALSE;
         p->SleepInS2idle = TRUE; /* aop.rs HW_CFG_T8142.sleep_in_s2idle */
-    } else {
+        break;
+
+    case NTASI_AOP_PLAT_T8152:
+        p->IsEvolvedPlatform = FALSE;
         p->ResCount = NTASI_T8152_RES_COUNT;
         p->GpioAmpSdz = NTASI_T8152_GPIO_AMP_SDZ;
         p->GpioJackReset = NTASI_T8152_GPIO_JACK_RESET;
@@ -4592,12 +4598,48 @@ static VOID T8152SelectBoard(PNTASI_AOP_T8152_STATE State, NTASI_AOP_BOARD Board
         p->ChCout = NTASI_T8152_CH_COUT_TX;
         p->ChCin = NTASI_T8152_CH_CIN_RX;
         p->ChHpai = NTASI_T8152_CH_HPAI_RX;
+        p->SleepInS2idle = FALSE;
+        break;
+
+    default:
+        p->Board = NtasiAopBoardUnverified;
+        p->SpeakerBoardVerified = FALSE;
+        return;
+    }
+
+    if (Dec->speaker_board_verified && Dec->board == NTASI_AOP_BOARD_J813) {
+        p->Amps = ntasi_t8142_j813_amps;
+        p->AmpCount = NTASI_T8142_AMP_COUNT;
+        p->SpkrFrameBytes = NTASI_T8142_SPKR_FRAME_BYTES;
+        p->SpkrSlots = NTASI_T8142_SPKR_SLOTS;
+        p->SenseFrameBytes = NTASI_T8142_SENSE_FRAME_BYTES;
+        p->SenseFeedsSupervisor = FALSE;
+    } else if (Dec->speaker_board_verified && Dec->board == NTASI_AOP_BOARD_J804) {
         p->Amps = ntasi_t8152_j804_amps;
         p->AmpCount = NTASI_T8152_AMP_COUNT;
         p->SpkrFrameBytes = 24u;
         p->SpkrSlots = 6u;
         p->SenseFrameBytes = 24u;
         p->SenseFeedsSupervisor = TRUE;
+    } else {
+        /* Fail closed for speaker amps on unverified boards (e.g. J815, J704,
+         * J873g, J833ct, or missing live ADT): never alias to J813/J804 tables. */
+        p->Board = NtasiAopBoardUnverified;
+        p->SpeakerBoardVerified = FALSE;
+        p->Amps = NULL;
+        p->AmpCount = 0u;
+        p->SpkrFrameBytes = 0u;
+        p->SpkrSlots = 0u;
+        p->SenseFrameBytes = 0u;
+        p->SenseFeedsSupervisor = FALSE;
+        T8152_LOG(DPFLTR_ERROR_LEVEL,
+                  "SPEAKER FAIL-CLOSED: unverified board (chip=0x%x target=%s boardId=0x%x "
+                  "i2c3Amps=%u reason=%s); speaker amps disabled, mic/jack/sensors preserved",
+                  (AdtId != NULL) ? AdtId->chip_id : 0u,
+                  (AdtId != NULL && AdtId->target_type_valid) ? AdtId->target_type : "<none>",
+                  (AdtId != NULL && AdtId->board_id_valid) ? AdtId->board_id : 0u,
+                  (AdtId != NULL) ? AdtId->sn012776_count : 0u,
+                  (Dec->fail_reason != NULL) ? Dec->fail_reason : "unverified");
     }
 }
 
@@ -4727,14 +4769,14 @@ static VOID T8152PublishStatusRegistry(PNTASI_AOP_T8152_STATE State, BOOLEAN Flu
  */
 static NTSTATUS T8152PrepareFirmwareMemory(PNTASI_AOP_T8152_STATE st)
 {
-    if (st->Prof.Board == NtasiAopBoardJ813) {
+    if (st->Prof.IsEvolvedPlatform) {
         ULONGLONG caps = 0ULL;
         BOOLEAN ack = T8152AuraMediaCaps(&caps);
 
         st->AuraMediaCaps = ack ? caps : 0xFFFFFFFF00000000ULL;
         if (!ack || (caps & 1ULL) == 0ULL) {
             T8152_LOG(DPFLTR_ERROR_LEVEL,
-                      "J813: Aura did not set up audio (J8MEDCAP ack=%u caps=0x%llx); "
+                      "T8142: Aura did not set up audio (J8MEDCAP ack=%u caps=0x%llx); "
                       "boot an Aura built with WINDOWS_AUDIO=1",
                       ack ? 1u : 0u, caps);
             return STATUS_DEVICE_NOT_READY;
@@ -4744,7 +4786,7 @@ static NTSTATUS T8152PrepareFirmwareMemory(PNTASI_AOP_T8152_STATE st)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     RtlCopyMemory(&st->Handoff, st->Mapped[NTASI_T8152_RES_HANDOFF], sizeof(st->Handoff));
-    if (((st->Prof.Board == NtasiAopBoardJ813)
+    if ((st->Prof.IsEvolvedPlatform
              ? ntasi_t8142_handoff_validate(&st->Handoff,
                                             (uint64_t)st->MappedLength[NTASI_T8152_RES_ARENA])
              : ntasi_t8152_handoff_validate(&st->Handoff,
@@ -4757,16 +4799,33 @@ static NTSTATUS T8152PrepareFirmwareMemory(PNTASI_AOP_T8152_STATE st)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     st->HandoffValid = TRUE;
-    if (st->Prof.Board == NtasiAopBoardJ813 &&
-        st->Handoff.ext_amp_count == NTASI_T8142_J815_AMP_COUNT) {
-        st->Prof.Amps = (st->Handoff.ext_board_id == J704_AUDIO_BOARD_ID)
-                            ? ntasi_t8142_j704_amps
-                            : ntasi_t8142_j815_amps;
-        st->Prof.AmpCount = NTASI_T8142_J815_AMP_COUNT;
-        st->Prof.SpkrSlots = NTASI_T8142_J815_SPKR_SLOTS;
-        st->Prof.SpkrFrameBytes = NTASI_T8142_J815_SPKR_FRAME_BYTES;
-        st->Prof.SenseFrameBytes = NTASI_T8142_J815_SENSE_FRAME_BYTES;
+
+    /* Cross-check Aura handoff metadata against the ADT-verified speaker board.
+     * Handoff fields may never unlock or override speaker amp tables on an
+     * unverified board; any mismatch downgrades speakers to fail-closed. */
+    if (st->Prof.SpeakerBoardVerified &&
+        !ntasi_aop_t8152_handoff_matches_board(&st->BoardDecision,
+                                               st->Handoff.ext_magic,
+                                               st->Handoff.ext_board_id,
+                                               st->Handoff.ext_amp_count)) {
+        T8152_LOG(DPFLTR_ERROR_LEVEL,
+                  "SPEAKER FAIL-CLOSED: Aura handoff disagrees with verified board=%u "
+                  "(extMagic=0x%08x extBoardId=0x%x extAmpCount=%u); disabling speaker amps",
+                  (ULONG)st->Prof.Board, st->Handoff.ext_magic,
+                  st->Handoff.ext_board_id, st->Handoff.ext_amp_count);
+        st->Prof.SpeakerBoardVerified = FALSE;
+        st->Prof.Board = NtasiAopBoardUnverified;
+        st->Prof.Amps = NULL;
+        st->Prof.AmpCount = 0u;
+        st->Prof.SpkrSlots = 0u;
+        st->Prof.SpkrFrameBytes = 0u;
+        st->Prof.SenseFrameBytes = 0u;
+        st->Prof.SenseFeedsSupervisor = FALSE;
+        st->BoardDecision.speaker_board_verified = false;
+        st->BoardDecision.board = NTASI_AOP_BOARD_UNVERIFIED;
+        st->BoardDecision.expected_amp_count = 0u;
     }
+
     st->ArenaVa = (PUCHAR)st->Mapped[NTASI_T8152_RES_ARENA];
     RtlZeroMemory(st->ArenaVa + NTASI_T8152_ARENA_SENSORS_OFF, NTASI_T8152_PAGE_SIZE);
 
@@ -4776,25 +4835,36 @@ static NTSTATUS T8152PrepareFirmwareMemory(PNTASI_AOP_T8152_STATE st)
                           NTASI_T8152_ARENA_RTKIT_SIZE, st->Handoff.dva_sid0_base);
 
     /* Initialize DMA channel descriptors. */
-    if (st->Prof.Board == NtasiAopBoardJ813) {
+    RtlZeroMemory(&st->ChSpkr, sizeof(st->ChSpkr));
+    RtlZeroMemory(&st->ChSense, sizeof(st->ChSense));
+    if (st->Prof.IsEvolvedPlatform) {
         /* Linux t8152_aop_audio / apple-admac: hpai a plain 32-bit word stream,
-         * jack 2 x 32 (window 2) / 1 x 32, speakers 4 x 32 (window 4), sense
-         * 8 x 16 (window 4). The leap-s stream may sit at its own DVA. */
+         * jack 2 x 32 (window 2) / 1 x 32, speakers 4 x 32 (window 4 on verified
+         * 4-amp J813). Skip ChSpkr/ChSense when speaker board is unverified. */
         T8152InitChannelDesc(&st->ChHpai, st->Mapped[NTASI_T8152_RES_ADMAC_LEAP_S],
                              FALSE, FALSE, NTASI_T8142_CH_HPAI_RX, NTASI_T8142_BLOCK_HPAI,
                              ntasi_t8142_admac_bus_width(4u, 0u), st->ArenaVa,
                              ntasi_t8142_handoff_leap_dva(&st->Handoff),
                              NTASI_T8152_ARENA_HPAI_OFF, NTASI_T8152_HPAI_PERIOD_FRAMES * 12u);
-        T8152InitChannelDesc(&st->ChSpkr, st->Mapped[NTASI_T8152_RES_ADMAC_BASE_NS],
-                             TRUE, TRUE, NTASI_T8142_CH_SPKR_TX, NTASI_T8142_BLOCK_SPKR,
-                             ntasi_t8142_admac_bus_width(4u, 4u), st->ArenaVa,
-                             st->Handoff.dva_sid0_base, NTASI_T8152_ARENA_SPKR_OFF,
-                             NTASI_T8152_SPKR_PERIOD_FRAMES * st->Prof.SpkrFrameBytes);
-        T8152InitChannelDesc(&st->ChSense, st->Mapped[NTASI_T8152_RES_ADMAC_BASE_NS],
-                             TRUE, FALSE, NTASI_T8142_CH_SENSE_RX, NTASI_T8142_BLOCK_SENSE,
-                             ntasi_t8142_admac_bus_width(2u, 4u), st->ArenaVa,
-                             st->Handoff.dva_sid0_base, NTASI_T8152_ARENA_SENSE_OFF,
-                             NTASI_T8152_SENSE_PERIOD_FRAMES * st->Prof.SenseFrameBytes);
+        if (st->Prof.SpeakerBoardVerified && st->Prof.SpkrFrameBytes > 0u) {
+            T8152InitChannelDesc(&st->ChSpkr, st->Mapped[NTASI_T8152_RES_ADMAC_BASE_NS],
+                                 TRUE, TRUE, NTASI_T8142_CH_SPKR_TX, NTASI_T8142_BLOCK_SPKR,
+                                 ntasi_t8142_admac_bus_width(
+                                     4u, ntasi_t8142_admac_frame_words(st->Prof.SpkrSlots)),
+                                 st->ArenaVa,
+                                 st->Handoff.dva_sid0_base, NTASI_T8152_ARENA_SPKR_OFF,
+                                 NTASI_T8152_SPKR_PERIOD_FRAMES * st->Prof.SpkrFrameBytes);
+            st->ChSpkr.WordBytes = 4u;
+            if (st->Prof.SenseFeedsSupervisor && st->Prof.SenseFrameBytes > 0u) {
+                T8152InitChannelDesc(&st->ChSense, st->Mapped[NTASI_T8152_RES_ADMAC_BASE_NS],
+                                     TRUE, FALSE, NTASI_T8142_CH_SENSE_RX, NTASI_T8142_BLOCK_SENSE,
+                                     ntasi_t8142_admac_bus_width(2u, 4u), st->ArenaVa,
+                                     st->Handoff.dva_sid0_base, NTASI_T8152_ARENA_SENSE_OFF,
+                                     NTASI_T8152_SENSE_PERIOD_FRAMES * st->Prof.SenseFrameBytes);
+                st->ChSense.WordBytes = 2u;
+                st->ChSense.InFlight = NTASI_T8152_RING_PERIODS;
+            }
+        }
         T8152InitChannelDesc(&st->ChCout, st->Mapped[NTASI_T8152_RES_ADMAC_BASE_NS],
                              TRUE, TRUE, NTASI_T8142_CH_COUT_TX, NTASI_T8142_BLOCK_COUT,
                              ntasi_t8142_admac_bus_width(4u, 2u), st->ArenaVa,
@@ -4806,33 +4876,36 @@ static NTSTATUS T8152PrepareFirmwareMemory(PNTASI_AOP_T8152_STATE st)
                              st->Handoff.dva_sid0_base, NTASI_T8152_ARENA_CIN_OFF,
                              NTASI_T8152_CIN_PERIOD_FRAMES * 4u);
         st->ChHpai.WordBytes = 4u;
-        st->ChSpkr.WordBytes = 4u;
-        st->ChSense.WordBytes = 2u;
-        st->ChSense.InFlight = NTASI_T8152_RING_PERIODS;
         st->ChCout.WordBytes = 4u;
         st->ChCin.WordBytes = 4u;
     } else {
-    T8152InitChannelDesc(&st->ChHpai, st->Mapped[NTASI_T8152_RES_ADMAC_LEAP_S],
-                         FALSE, FALSE, NTASI_T8152_CH_HPAI_RX, 0u, NTASI_T8152_BW_HPAI_RX,
-                         st->ArenaVa, st->Handoff.dva_sid0_base, NTASI_T8152_ARENA_HPAI_OFF,
-                         NTASI_T8152_HPAI_PERIOD_FRAMES * 12u);
-    T8152InitChannelDesc(&st->ChSpkr, st->Mapped[NTASI_T8152_RES_ADMAC_BASE_NS],
-                         TRUE, TRUE, NTASI_T8152_CH_SPKR_TX, NTASI_T8152_NS_SLICE_SPKR,
-                         NTASI_T8152_BW_SPKR_TX, st->ArenaVa, st->Handoff.dva_sid0_base,
-                         NTASI_T8152_ARENA_SPKR_OFF, NTASI_T8152_SPKR_PERIOD_FRAMES * 24u);
-    T8152InitChannelDesc(&st->ChSense, st->Mapped[NTASI_T8152_RES_ADMAC_BASE_NS],
-                         TRUE, FALSE, NTASI_T8152_CH_SENSE_RX, NTASI_T8152_NS_SLICE_SPKR,
-                         NTASI_T8152_BW_SENSE_RX, st->ArenaVa, st->Handoff.dva_sid0_base,
-                         NTASI_T8152_ARENA_SENSE_OFF, NTASI_T8152_SENSE_PERIOD_FRAMES * 24u);
-    st->ChSense.InFlight = NTASI_T8152_RING_PERIODS;
-    T8152InitChannelDesc(&st->ChCout, st->Mapped[NTASI_T8152_RES_ADMAC_BASE_NS],
-                         TRUE, TRUE, NTASI_T8152_CH_COUT_TX, NTASI_T8152_NS_SLICE_JACK,
-                         NTASI_T8152_BW_COUT_TX, st->ArenaVa, st->Handoff.dva_sid0_base,
-                         NTASI_T8152_ARENA_COUT_OFF, NTASI_T8152_COUT_PERIOD_FRAMES * 8u);
-    T8152InitChannelDesc(&st->ChCin, st->Mapped[NTASI_T8152_RES_ADMAC_BASE_NS],
-                         TRUE, FALSE, NTASI_T8152_CH_CIN_RX, NTASI_T8152_NS_SLICE_JACK,
-                         NTASI_T8152_BW_CIN_RX, st->ArenaVa, st->Handoff.dva_sid0_base,
-                         NTASI_T8152_ARENA_CIN_OFF, NTASI_T8152_CIN_PERIOD_FRAMES * 4u);
+        T8152InitChannelDesc(&st->ChHpai, st->Mapped[NTASI_T8152_RES_ADMAC_LEAP_S],
+                             FALSE, FALSE, NTASI_T8152_CH_HPAI_RX, 0u, NTASI_T8152_BW_HPAI_RX,
+                             st->ArenaVa, st->Handoff.dva_sid0_base, NTASI_T8152_ARENA_HPAI_OFF,
+                             NTASI_T8152_HPAI_PERIOD_FRAMES * 12u);
+        if (st->Prof.SpeakerBoardVerified && st->Prof.SpkrFrameBytes > 0u) {
+            T8152InitChannelDesc(&st->ChSpkr, st->Mapped[NTASI_T8152_RES_ADMAC_BASE_NS],
+                                 TRUE, TRUE, NTASI_T8152_CH_SPKR_TX, NTASI_T8152_NS_SLICE_SPKR,
+                                 NTASI_T8152_BW_SPKR_TX, st->ArenaVa, st->Handoff.dva_sid0_base,
+                                 NTASI_T8152_ARENA_SPKR_OFF,
+                                 NTASI_T8152_SPKR_PERIOD_FRAMES * st->Prof.SpkrFrameBytes);
+            if (st->Prof.SenseFeedsSupervisor && st->Prof.SenseFrameBytes > 0u) {
+                T8152InitChannelDesc(&st->ChSense, st->Mapped[NTASI_T8152_RES_ADMAC_BASE_NS],
+                                     TRUE, FALSE, NTASI_T8152_CH_SENSE_RX, NTASI_T8152_NS_SLICE_SPKR,
+                                     NTASI_T8152_BW_SENSE_RX, st->ArenaVa, st->Handoff.dva_sid0_base,
+                                     NTASI_T8152_ARENA_SENSE_OFF,
+                                     NTASI_T8152_SENSE_PERIOD_FRAMES * st->Prof.SenseFrameBytes);
+                st->ChSense.InFlight = NTASI_T8152_RING_PERIODS;
+            }
+        }
+        T8152InitChannelDesc(&st->ChCout, st->Mapped[NTASI_T8152_RES_ADMAC_BASE_NS],
+                             TRUE, TRUE, NTASI_T8152_CH_COUT_TX, NTASI_T8152_NS_SLICE_JACK,
+                             NTASI_T8152_BW_COUT_TX, st->ArenaVa, st->Handoff.dva_sid0_base,
+                             NTASI_T8152_ARENA_COUT_OFF, NTASI_T8152_COUT_PERIOD_FRAMES * 8u);
+        T8152InitChannelDesc(&st->ChCin, st->Mapped[NTASI_T8152_RES_ADMAC_BASE_NS],
+                             TRUE, FALSE, NTASI_T8152_CH_CIN_RX, NTASI_T8152_NS_SLICE_JACK,
+                             NTASI_T8152_BW_CIN_RX, st->ArenaVa, st->Handoff.dva_sid0_base,
+                             NTASI_T8152_ARENA_CIN_OFF, NTASI_T8152_CIN_PERIOD_FRAMES * 4u);
     }
     return STATUS_SUCCESS;
 }
@@ -5248,7 +5321,7 @@ static NTSTATUS T8152StartFirmware(PNTASI_AOP_T8152_STATE st, BOOLEAN FirstStart
     if (FirstStart)
         found = T8152HandoverTake(st);
     if (found == NTASI_AOP_HANDOVER_BOOT) {
-        status = (st->Prof.Board == NtasiAopBoardJ813) ? T8142BootAop(st) : T8152BootAop(st);
+        status = st->Prof.IsEvolvedPlatform ? T8142BootAop(st) : T8152BootAop(st);
         if (!NT_SUCCESS(status))
             return status;
     } else if (found != NTASI_AOP_HANDOVER_TAKE) {
@@ -5263,8 +5336,14 @@ static NTSTATUS T8152StartFirmware(PNTASI_AOP_T8152_STATE st, BOOLEAN FirstStart
         (VOID)T8152AopAttach(st, &st->SvcCout);
         (VOID)T8152AopAttach(st, &st->SvcCin);
     }
-    if ((st->Handoff.flags & J804_AUDIO_FLAG_SPKR_READY) != 0u)
+    if ((st->Handoff.flags & J804_AUDIO_FLAG_SPKR_READY) != 0u &&
+        st->Prof.SpeakerBoardVerified && st->Prof.Amps != NULL && st->Prof.AmpCount > 0u) {
         (VOID)T8152AopAttach(st, &st->SvcSpkr);
+    } else if ((st->Handoff.flags & J804_AUDIO_FLAG_SPKR_READY) != 0u) {
+        T8152_LOG(DPFLTR_WARNING_LEVEL,
+                  "skipping AOP spkr attach on unverified board (board=%u)",
+                  (ULONG)st->Prof.Board);
+    }
 
     /* Probe & init CS42L84 on I2C1 (non-fatal to mics/speakers if absent). */
     st->Stage = 5u;
@@ -5275,13 +5354,19 @@ static NTSTATUS T8152StartFirmware(PNTASI_AOP_T8152_STATE st, BOOLEAN FirstStart
     st->Stage = 6u;
     if (FirstStart)
         T8152ReadAdtIdentity(st);
+    T8152RefreshSpeakerPolicyLocked(st);
     if ((st->Handoff.flags & J804_AUDIO_FLAG_SPKR_READY) != 0u) {
-        /* A speaker fault stays latched until the next real boot: neither hibernation
-         * nor a new driver (H11) must be a way to clear it. */
-        if (T8152SpeakerFaultLatched(st))
+        if (!st->Prof.SpeakerBoardVerified || st->Prof.Amps == NULL || st->Prof.AmpCount == 0u) {
+            T8152_LOG(DPFLTR_WARNING_LEVEL,
+                      "skipping SN012776 amp init on unverified board (board=%u)",
+                      (ULONG)st->Prof.Board);
+        } else if (T8152SpeakerFaultLatched(st)) {
+            /* A speaker fault stays latched until the next real boot: neither hibernation
+             * nor a new driver (H11) must be a way to clear it. */
             T8152_LOG(DPFLTR_ERROR_LEVEL, "speaker fault latched earlier; amps stay off");
-        else
+        } else {
             (VOID)T8152AmpsInit(st);
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -5417,24 +5502,46 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
     RtlZeroMemory(st, sizeof(*st));
     st->Parent = Adapter;
     st->Device = Adapter->Device;
+    st->SpeakerguardRequiredReg = 1u;
+    st->EffectiveDvcFloor = NTASI_TAS2764_DVC_FLOOR;
     Adapter->T8152 = st;
     Adapter->T8152Memory = st;
     Adapter->IsT8152 = TRUE;
     {
         ULONGLONG first = 0ULL;
         ULONG memCount = T8152CountMemoryWindows(ResourcesTranslated, &first);
-        uint32_t chipId = T8152DetectAdtChipId();
-        NTASI_AOP_BOARD board;
+        struct ntasi_aop_adt_identity adtId;
 
-        if (chipId == 0x8142u) {
-            board = NtasiAopBoardJ813;
-        } else if (chipId == 0x8152u) {
-            board = NtasiAopBoardJ804;
+        RtlZeroMemory(&adtId, sizeof(adtId));
+        if (Adapter->AdtIdentity.adt_valid) {
+            adtId = Adapter->AdtIdentity;
         } else {
-            board = (memCount >= NTASI_T8142_RES_COUNT || first == NTASI_T8142_ASC_PHYS_BASE)
-                        ? NtasiAopBoardJ813 : NtasiAopBoardJ804;
+            APPLE_ADT_WIN_MAP full;
+            if (AppleAdtWinMapLive(&full)) {
+                (VOID)ntasi_aop_adt_parse_identity(full.Bytes, full.Size, &adtId);
+                AppleAdtWinUnmap(&full);
+            }
         }
-        T8152SelectBoard(st, board);
+
+        ntasi_aop_t8152_resolve_board(adtId.adt_valid ? &adtId : NULL,
+                                      first, memCount, &st->BoardDecision);
+        if (st->BoardDecision.platform == NTASI_AOP_PLAT_UNSUPPORTED) {
+            T8152_LOG(DPFLTR_ERROR_LEVEL,
+                      "unsupported T8142/T8152 AOP platform (chip=0x%x first=0x%llx mem=%u: %s)",
+                      adtId.chip_id, first, memCount,
+                      (st->BoardDecision.fail_reason != NULL)
+                          ? st->BoardDecision.fail_reason
+                          : "unsupported");
+            Adapter->T8152 = NULL;
+            Adapter->T8152Memory = NULL;
+            Adapter->IsT8152 = FALSE;
+            ExFreePoolWithTag(st, NTASI_T8152_POOL_TAG);
+            return STATUS_NOT_SUPPORTED;
+        }
+
+        T8152SelectBoard(st, &st->BoardDecision, adtId.adt_valid ? &adtId : NULL);
+        if (adtId.adt_valid)
+            T8152ApplyAdtIdentity(st, &adtId);
     }
     ntasi_t8152_arbiter_init(&st->BaseNsArbiter);
 
@@ -5518,7 +5625,7 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
         goto fail;
     }
 
-    if (st->Prof.Board == NtasiAopBoardJ813) {
+    if (st->Prof.IsEvolvedPlatform) {
         T8152MboxInitAscV4(&st->Mbox, st->Mapped[NTASI_T8152_RES_AOP_MBOX], FALSE);
         T8152MboxInitAscV4(&st->SetupMbox, st->Mapped[NTASI_T8152_RES_SETUP_MBOX], TRUE);
     } else {
@@ -5532,13 +5639,15 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
     if (!NT_SUCCESS(status))
         goto fail;
 
-    st->SenseStaging = (INT16 *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED,
-        (SIZE_T)NTASI_T8152_SENSE_BLOCK_FRAMES * 12u * sizeof(INT16),
-        NTASI_T8152_POOL_TAG);
-    if (st->SenseStaging == NULL) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-        goto fail;
+    if (st->Prof.SenseFeedsSupervisor) {
+        st->SenseStaging = (INT16 *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED,
+            (SIZE_T)NTASI_T8152_SENSE_BLOCK_FRAMES * 12u * sizeof(INT16),
+            NTASI_T8152_POOL_TAG);
+        if (st->SenseStaging == NULL) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            goto fail;
+        }
     }
 
     /* Initialize fail-closed speakerguardd v2 state before opening rundown so
@@ -5587,7 +5696,7 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
 
     {
         ULONG id0 = 0u, id1 = 0u;
-        if (st->Prof.Board == NtasiAopBoardJ804) {
+        if (st->Prof.Board == NtasiAopBoardJ804 && st->Prof.SpeakerBoardVerified) {
             (VOID)T8152GpioRead(st, NTASI_T8152_GPIO_SPKR_ID0, &id0);
             (VOID)T8152GpioRead(st, NTASI_T8152_GPIO_SPKR_ID1, &id1);
         }
@@ -6306,9 +6415,9 @@ NTSTATUS AppleAopT8152Sgv2GetInfo(PNTASI_AOP_T8152_STATE State, PNTASI_MCA_SGV2_
 
     WdfWaitLockAcquire(State->CtrlLock, NULL);
 
-    /* Refresh SpeakerAudible at PASSIVE_LEVEL so a registry toggle is visible immediately. */
-    State->SpeakerAudibleReg = T8152ReadSpeakerAudibleRegistry(State->Device);
-    State->SpeakerguardRequiredReg = T8152ReadSpeakerguardRequiredRegistry(State->Device);
+    /* Refresh SpeakerAudible / SpeakerguardRequired / EffectiveDvcFloor at PASSIVE_LEVEL
+     * so live registry toggles are visible immediately. */
+    T8152RefreshSpeakerPolicyLocked(State);
 
     now = T8152Now100ns();
     RtlZeroMemory(Info, sizeof(*Info));
@@ -6421,6 +6530,8 @@ NTSTATUS AppleAopT8152Sgv2ProvisionProfile(PNTASI_AOP_T8152_STATE State,
         return STATUS_INVALID_HANDLE;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_DEVICE_STATE;
+    if (!State->Prof.SpeakerBoardVerified || State->Prof.SpkrSlots == 0u)
+        return STATUS_NOT_SUPPORTED;
 
     if (Prov->Version != NTASI_MCA_SGV2_VERSION ||
         Prov->Size != sizeof(*Prov) ||
@@ -6498,8 +6609,9 @@ NTSTATUS AppleAopT8152Sgv2RenewLease(PNTASI_AOP_T8152_STATE State,
 
     WdfWaitLockAcquire(State->CtrlLock, NULL);
 
-    /* Re-read SpeakerAudible opt-in at PASSIVE_LEVEL so live changes take effect cleanly. */
-    State->SpeakerAudibleReg = T8152ReadSpeakerAudibleRegistry(State->Device);
+    /* Re-read SpeakerAudible opt-in and re-evaluate EffectiveDvcFloor at PASSIVE_LEVEL
+     * so live changes take effect cleanly without reboot. */
+    T8152RefreshSpeakerPolicyLocked(State);
 
     WdfSpinLockAcquire(State->DmaLock);
     ntasi_sgv2_set_audible_opt_in(&State->Sgv2,

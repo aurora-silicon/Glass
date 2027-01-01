@@ -36,6 +36,8 @@
 #define AGXW_SUBMIT_PHYSICAL_ADDRESS_LIMIT (UINT64_C(1) << 48)
 #define AGXW_SUBMIT_ASC_RETRY_BUDGET_100NS (200ull * 10ull * 1000ull)
 #define AGXW_SUBMIT_ASC_RETRY_DELAY_100NS (1ll * 10ll * 1000ll)
+/* Leave half the default two-second TDR interval for actual GPU recovery. */
+#define AGXW_SUBMIT_HEAP_WAIT_BUDGET_100NS (1000ull * 10ull * 1000ull)
 /*
  * Hardware A/B for the first non-progress point measured on .244.  The
  * firmware consumed {InitBuffer, RunVertex}, but neither vertex timestamp nor
@@ -97,8 +99,24 @@ typedef struct _AGXW_SUBMIT_RESOLUTION_EPOCH {
     struct ntasi_agx_uat_walk_cache WalkCache;
 } AGXW_SUBMIT_RESOLUTION_EPOCH, *PAGXW_SUBMIT_RESOLUTION_EPOCH;
 
+#define AGXW_HELD_WRITE_TARGETS 8u
+
+/* Canonical allocations a submission will write while it still waits on a
+ * software list, i.e. before AgxwSubmitRetainPrimaryWritesV6Locked references
+ * them. Linked on Adapter->HeldWriteList under FenceDependencyLock. Targets
+ * are compared, never dereferenced. */
+typedef struct _AGXW_HELD_WRITE {
+    LIST_ENTRY Link;
+    PAGXW_ADAPTER Adapter; /* NULL while unlinked */
+    LONG64 FlipGeneration; /* newest flip when dxgkrnl handed the packet over */
+    UINT SubmissionFenceId;
+    ULONG Count;
+    const VOID *Targets[AGXW_HELD_WRITE_TARGETS];
+} AGXW_HELD_WRITE, *PAGXW_HELD_WRITE;
+
 typedef struct _AGXW_FENCE_DEPENDENCY_SUBMIT {
     LIST_ENTRY AdapterLink;
+    AGXW_HELD_WRITE HeldWrite;
     struct _AGXW_FENCE_DEPENDENCY_SUBMIT *ContextNext;
     PAGXW_CONTEXT Context;
     DXGKARG_SUBMITCOMMANDVIRTUAL Submit;
@@ -109,6 +127,7 @@ typedef struct _AGXW_FENCE_DEPENDENCY_SUBMIT {
 
 typedef struct _AGXW_PREEMPT_HELD_SUBMIT {
     LIST_ENTRY AdapterLink;
+    AGXW_HELD_WRITE HeldWrite;
     DXGKARG_SUBMITCOMMANDVIRTUAL Submit;
     ULONG AdmissionEpoch;
     UCHAR PrivateData[1];

@@ -37,17 +37,25 @@ static PVOID AppleMcaJackBus(PNTASI_MCA_ADAPTER Adapter)
     return Adapter->Mapped[NTASI_MCA_RES_I2C2];
 }
 
-static ULONG AppleMcaJackResetPin(PNTASI_MCA_ADAPTER Adapter)
+static BOOLEAN AppleMcaGetJackResetPin(const NTASI_MCA_ADAPTER *Adapter,
+                                       ULONG *OutPin)
 {
-    if (Adapter->J316s)
-        return NTASI_MCA_J316S_GPIO_NUB_JACK_RESET;
-    if (Adapter->JackResetNubGpioFromAcpi)
-        return Adapter->JackResetNubGpio;
-    if (Adapter->IsT6031)
-        return NTASI_MCA_T6031_GPIO_NUB_JACK_RESET;
-    if (Adapter->IsT6030)
-        return NTASI_MCA_T6030_GPIO_NUB_JACK_RESET;
-    return NTASI_MCA_GPIO_NUB_JACK_RESET;
+    if (Adapter == NULL || OutPin == NULL || !Adapter->SocValidated ||
+        !Adapter->Soc.jack_reset_nub_gpio_valid) {
+        return FALSE;
+    }
+    *OutPin = Adapter->Soc.jack_reset_nub_gpio;
+    return TRUE;
+}
+
+static NTSTATUS AppleMcaSetJackReset(PNTASI_MCA_ADAPTER Adapter, BOOLEAN High)
+{
+    ULONG pin = 0u;
+
+    if (!AppleMcaGetJackResetPin(Adapter, &pin)) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    return AppleMcaGpioSetOutputOn(Adapter, NTASI_MCA_RES_GPIO_NUB, pin, High);
 }
 
 BOOLEAN AppleMcaHeadphoneRouteSafe(PNTASI_MCA_ADAPTER Adapter)
@@ -444,13 +452,15 @@ NTSTATUS AppleMcaJackStart(PNTASI_MCA_ADAPTER Adapter)
         Adapter->Telemetry.JackStatus = STATUS_DEVICE_CONFIGURATION_ERROR;
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
+    if (!Adapter->SocValidated || Adapter->Soc.ps_i2c2 == 0u ||
+        !Adapter->Soc.jack_reset_nub_gpio_valid) {
+        Adapter->Telemetry.JackStatus = STATUS_NOT_SUPPORTED;
+        return STATUS_NOT_SUPPORTED;
+    }
 
     /* i2c2 has its own power domain, and it is not in the parent chain the
      * speaker path raises. */
-    status = AppleMcaPmgrRaise(
-        Adapter, Adapter->J316s ? NTASI_MCA_J316S_PS_I2C2 :
-                 Adapter->IsT6031 ? NTASI_MCA_T6031_PS_I2C2 :
-                 Adapter->IsT6030 ? NTASI_MCA_T6030_PS_I2C2 : NTASI_MCA_PS_I2C2);
+    status = AppleMcaPmgrRaise(Adapter, Adapter->Soc.ps_i2c2);
     if (!NT_SUCCESS(status)) {
         Adapter->Telemetry.JackStatus = status;
         return status;
@@ -469,15 +479,13 @@ NTSTATUS AppleMcaJackStart(PNTASI_MCA_ADAPTER Adapter)
      * it at 0 to keep the part in reset; the Linux driver drives it to 1 and
      * then waits CS42L84_BOOT_TIME_US before the first transfer.
      */
-    status = AppleMcaGpioSetOutputOn(Adapter, NTASI_MCA_RES_GPIO_NUB,
-                                     AppleMcaJackResetPin(Adapter), FALSE);
+    status = AppleMcaSetJackReset(Adapter, FALSE);
     if (!NT_SUCCESS(status)) {
         Adapter->Telemetry.JackStatus = status;
         return status;
     }
     KeStallExecutionProcessor(1000);
-    status = AppleMcaGpioSetOutputOn(Adapter, NTASI_MCA_RES_GPIO_NUB,
-                                     AppleMcaJackResetPin(Adapter), TRUE);
+    status = AppleMcaSetJackReset(Adapter, TRUE);
     if (!NT_SUCCESS(status)) {
         Adapter->Telemetry.JackStatus = status;
         return status;
@@ -685,8 +693,7 @@ NTSTATUS AppleMcaJackUpdateHeadphoneMuteLocked(PNTASI_MCA_ADAPTER Adapter)
         Adapter->HeadphoneUnmuted = unmute;
     } else if (!unmute || Adapter->J316s) {
         /* If a mute (or J316s DAC write) cannot be confirmed over I2C, force the codec into reset. */
-        (VOID)AppleMcaGpioSetOutputOn(Adapter, NTASI_MCA_RES_GPIO_NUB,
-                                      AppleMcaJackResetPin(Adapter), FALSE);
+        (VOID)AppleMcaSetJackReset(Adapter, FALSE);
         Adapter->JackReady = FALSE;
         Adapter->HeadphoneUnmuted = FALSE;
     }
@@ -709,8 +716,7 @@ VOID AppleMcaJackStopHeadphonesLocked(PNTASI_MCA_ADAPTER Adapter)
         status = AppleMcaJackRunScript(Adapter, script, count);
     }
     if (Adapter->JackReady && !NT_SUCCESS(status)) {
-        (VOID)AppleMcaGpioSetOutputOn(Adapter, NTASI_MCA_RES_GPIO_NUB,
-                                      AppleMcaJackResetPin(Adapter), FALSE);
+        (VOID)AppleMcaSetJackReset(Adapter, FALSE);
         Adapter->JackReady = FALSE;
     }
     Adapter->HeadphoneUnmuted = FALSE;
@@ -747,8 +753,7 @@ VOID AppleMcaJackStop(PNTASI_MCA_ADAPTER Adapter)
     /* Hold the codec in reset again whenever this machine carries a CS42L84. */
     if (!Adapter->IsT8103 && Adapter->CaptureResourcesPresent &&
         Adapter->Mapped[NTASI_MCA_RES_GPIO_NUB] != NULL) {
-        (VOID)AppleMcaGpioSetOutputOn(Adapter, NTASI_MCA_RES_GPIO_NUB,
-                                      AppleMcaJackResetPin(Adapter), FALSE);
+        (VOID)AppleMcaSetJackReset(Adapter, FALSE);
     }
 
     WdfSpinLockAcquire(Adapter->CaptureLock);
@@ -880,8 +885,7 @@ fail_codec:
         NTASI_CS42L84_OK) {
         NTSTATUS stopStatus = AppleMcaJackRunScript(Adapter, script, count);
         if (Adapter->J316s && !NT_SUCCESS(stopStatus)) {
-            (VOID)AppleMcaGpioSetOutputOn(Adapter, NTASI_MCA_RES_GPIO_NUB,
-                                          AppleMcaJackResetPin(Adapter), FALSE);
+            (VOID)AppleMcaSetJackReset(Adapter, FALSE);
             Adapter->JackReady = FALSE;
         }
     }

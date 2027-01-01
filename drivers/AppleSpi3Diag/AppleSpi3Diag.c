@@ -682,11 +682,7 @@ AppleSpi3CloseKblTargetLocked(
     PAPPLE_SPI3_DIAG_CONTEXT Context
     )
 {
-    if (Context->KblTarget != NULL) {
-        WdfIoTargetClose(Context->KblTarget);
-        WdfObjectDelete(Context->KblTarget);
-        Context->KblTarget = NULL;
-    }
+    AppleDeviceHandleClose(&Context->KblHandle);
 }
 
 static VOID
@@ -705,42 +701,64 @@ AppleSpi3EnsureKblTargetLocked(
     PAPPLE_SPI3_DIAG_CONTEXT Context
     )
 {
-    PZZWSTR symbolicLinks = NULL;
-    UNICODE_STRING linkName;
-    WDF_OBJECT_ATTRIBUTES attributes;
-    WDF_IO_TARGET_OPEN_PARAMS openParams;
-    WDFIOTARGET target = NULL;
+    return AppleDeviceHandleOpen(
+        &Context->KblHandle,
+        WdfDriverWdmGetDriverObject(WdfDeviceGetDriver(Context->Device)),
+        &kAppleSpi3KblInterfaceGuid,
+        GENERIC_READ | GENERIC_WRITE);
+}
+
+/* Caller holds Context->KblLock. Lock order is strictly KblLock -> KblHandle.Lock. */
+static NTSTATUS
+AppleSpi3SendKblIoctlLocked(
+    PAPPLE_SPI3_DIAG_CONTEXT Context,
+    ULONG IoControlCode,
+    PVOID InputBuffer,
+    ULONG InputBufferLength,
+    PVOID OutputBuffer,
+    ULONG OutputBufferLength
+    )
+{
+    KEVENT evt;
+    IO_STATUS_BLOCK iosb;
+    PIRP irp;
     NTSTATUS status;
 
-    if (Context->KblTarget != NULL)
-        return STATUS_SUCCESS;
+    if (!AppleDeviceHandleAcquire(&Context->KblHandle))
+        return STATUS_DEVICE_REMOVED;
 
-    status = IoGetDeviceInterfaces(
-        &kAppleSpi3KblInterfaceGuid, NULL, 0U, &symbolicLinks);
-    if (!NT_SUCCESS(status))
-        return status;
-    if (symbolicLinks == NULL || symbolicLinks[0] == L'\0') {
-        if (symbolicLinks != NULL)
-            ExFreePool(symbolicLinks);
-        return STATUS_OBJECT_NAME_NOT_FOUND;
+    RtlZeroMemory(&iosb, sizeof(iosb));
+    KeInitializeEvent(&evt, NotificationEvent, FALSE);
+    irp = IoBuildDeviceIoControlRequest(
+        IoControlCode,
+        Context->KblHandle.DeviceObject,
+        InputBuffer, InputBufferLength,
+        OutputBuffer, OutputBufferLength,
+        FALSE, &evt, &iosb);
+    if (irp == NULL) {
+        AppleDeviceHandleRelease(&Context->KblHandle);
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    RtlInitUnicodeString(&linkName, symbolicLinks);
-    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-    attributes.ParentObject = Context->Device;
-    status = WdfIoTargetCreate(Context->Device, &attributes, &target);
-    if (NT_SUCCESS(status)) {
-        WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(
-            &openParams, &linkName, GENERIC_READ | GENERIC_WRITE);
-        openParams.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
-        status = WdfIoTargetOpen(target, &openParams);
-        if (NT_SUCCESS(status)) {
-            Context->KblTarget = target;
-        } else {
-            WdfObjectDelete(target);
+    IoGetNextIrpStackLocation(irp)->FileObject = Context->KblHandle.FileObject;
+    status = IoCallDriver(Context->KblHandle.DeviceObject, irp);
+    if (status == STATUS_PENDING) {
+        LARGE_INTEGER timeout;
+        timeout.QuadPart = -10000LL * (LONGLONG)APPLE_SPI3_KBL_IOCTL_TIMEOUT_MS;
+        if (KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE,
+                                  &timeout) == STATUS_TIMEOUT) {
+            KIRQL irql;
+
+            KeRaiseIrql(APC_LEVEL, &irql);
+            if (KeReadStateEvent(&evt) == 0)
+                IoCancelIrp(irp);
+            KeLowerIrql(irql);
+            (void)KeWaitForSingleObject(&evt, Executive, KernelMode,
+                                        FALSE, NULL);
         }
+        status = iosb.Status;
     }
-    ExFreePool(symbolicLinks);
+    AppleDeviceHandleRelease(&Context->KblHandle);
     return status;
 }
 
@@ -751,25 +769,34 @@ AppleSpi3EvtKblWorkItem(
 {
     WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
     PAPPLE_SPI3_DIAG_CONTEXT context = AppleSpi3GetContext(device);
-    WDF_REQUEST_SEND_OPTIONS options;
-
-    WDF_REQUEST_SEND_OPTIONS_INIT(
-        &options, WDF_REQUEST_SEND_OPTION_SYNCHRONOUS);
-    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(
-        &options, WDF_REL_TIMEOUT_IN_SEC(1));
 
     WdfWaitLockAcquire(context->KblLock, NULL);
     while (context->InputEnabled) {
         LONG delta = InterlockedExchange(&context->KblPendingDelta, 0);
+        LONG activity = InterlockedExchange(&context->KblActivityPending, 0);
         APPLE_KBL_BRIGHTNESS kbl;
-        WDF_MEMORY_DESCRIPTOR descriptor;
         INT64 nextBrightness;
         UINT32 maxBrightness;
         NTSTATUS status;
         ULONG attempt;
 
-        if (delta == 0)
+        if (delta == 0 && activity == 0)
             break;
+
+        if (activity != 0) {
+            /* Best effort: an older backlight driver refuses the code. */
+            if (NT_SUCCESS(AppleSpi3EnsureKblTargetLocked(context))) {
+                status = AppleSpi3SendKblIoctlLocked(
+                    context, IOCTL_APPLE_KBL_ACTIVITY, NULL, 0U, NULL, 0U);
+                if (status == STATUS_INVALID_HANDLE ||
+                    status == STATUS_DEVICE_REMOVED ||
+                    status == STATUS_NO_SUCH_DEVICE ||
+                    status == STATUS_DELETE_PENDING)
+                    AppleDeviceHandleDrop(&context->KblHandle);
+            }
+            if (delta == 0)
+                continue;
+        }
 
         status = STATUS_DEVICE_NOT_READY;
         for (attempt = 0U; attempt < 2U; attempt++) {
@@ -777,13 +804,14 @@ AppleSpi3EvtKblWorkItem(
             if (!NT_SUCCESS(status))
                 break;
             RtlZeroMemory(&kbl, sizeof(kbl));
-            WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&descriptor, &kbl, sizeof(kbl));
-            status = WdfIoTargetSendIoctlSynchronously(
-                context->KblTarget, NULL, IOCTL_APPLE_KBL_GET_BRIGHTNESS,
-                NULL, &descriptor, &options, NULL);
+            status = AppleSpi3SendKblIoctlLocked(
+                context, IOCTL_APPLE_KBL_GET_BRIGHTNESS,
+                NULL, 0U, &kbl, (ULONG)sizeof(kbl));
             if (NT_SUCCESS(status))
                 break;
-            AppleSpi3CloseKblTargetLocked(context);
+            AppleDeviceHandleDrop(&context->KblHandle);
+            if (status == STATUS_DELETE_PENDING)
+                break;
         }
         if (!NT_SUCCESS(status))
             break;
@@ -799,12 +827,11 @@ AppleSpi3EvtKblWorkItem(
             continue;
 
         kbl.Brightness = (UINT32)nextBrightness;
-        WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&descriptor, &kbl, sizeof(kbl));
-        status = WdfIoTargetSendIoctlSynchronously(
-            context->KblTarget, NULL, IOCTL_APPLE_KBL_SET_BRIGHTNESS,
-            &descriptor, NULL, &options, NULL);
+        status = AppleSpi3SendKblIoctlLocked(
+            context, IOCTL_APPLE_KBL_SET_BRIGHTNESS,
+            &kbl, (ULONG)sizeof(kbl), NULL, 0U);
         if (!NT_SUCCESS(status)) {
-            AppleSpi3CloseKblTargetLocked(context);
+            AppleDeviceHandleDrop(&context->KblHandle);
             break;
         }
     }
@@ -1197,7 +1224,9 @@ AppleSpi3DrainInput(
         UCHAR translatedReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
         APPLE_KBD_FN_OUTPUT fnOut;
         BOOLEAN submitConsumer = FALSE;
+        BOOLEAN submitGlobe = FALSE;
         HID_XFER_PACKET consumerPacket;
+        HID_XFER_PACKET globePacket;
 
         if (!Context->InputEnabled || !AppleSpi3IsReady(Context))
             break;
@@ -1304,6 +1333,14 @@ AppleSpi3DrainInput(
                         (ULONG)sizeof(fnOut.ConsumerReport);
                     submitConsumer = TRUE;
                 }
+                if (fnOut.EmitGlobe) {
+                    RtlZeroMemory(&globePacket, sizeof(globePacket));
+                    globePacket.reportId = APPLE_KBD_FN_REPORT_ID_GLOBE;
+                    globePacket.reportBuffer = fnOut.GlobeReport;
+                    globePacket.reportBufferLen =
+                        (ULONG)sizeof(fnOut.GlobeReport);
+                    submitGlobe = TRUE;
+                }
                 if (fnOut.KblStepDelta != 0 && Context->KblWorkItem != NULL) {
                     (void)InterlockedAdd(&Context->KblPendingDelta,
                                          (LONG)fnOut.KblStepDelta);
@@ -1321,6 +1358,12 @@ AppleSpi3DrainInput(
             else
                 Context->SubmitErrors++;
         }
+        if (NT_SUCCESS(status) && submitGlobe) {
+            if (NT_SUCCESS(VhfReadReportSubmit(handle, &globePacket)))
+                Context->KeyboardGlobeReports++;
+            else
+                Context->SubmitErrors++;
+        }
         if (!NT_SUCCESS(status)) {
             Context->ReportErrors++;
             Context->SubmitErrors++;
@@ -1330,6 +1373,20 @@ AppleSpi3DrainInput(
                      report.Device, status, report.Length, packet.reportId,
                      Context->SubmitErrors);
             continue;
+        }
+
+        if (Context->KblWorkItem != NULL) {
+            /* Any key or trackpad report is user activity for the keyboard
+             * backlight's idle-off timer; notify at most once a second. */
+            ULONGLONG now = KeQueryInterruptTime();
+
+            if (Context->KblLastActivity100ns == 0ULL ||
+                (now - Context->KblLastActivity100ns) >=
+                    APPLE_SPI3_KBL_ACTIVITY_PERIOD_100NS) {
+                Context->KblLastActivity100ns = now;
+                (void)InterlockedExchange(&Context->KblActivityPending, 1);
+                WdfWorkItemEnqueue(Context->KblWorkItem);
+            }
         }
 
         Context->ReportsSubmitted++;
@@ -1708,6 +1765,7 @@ AppleSpi3EvtDeviceAdd(
 
     context = AppleSpi3GetContext(device);
     context->Device = device;
+    AppleDeviceHandleInit(&context->KblHandle);
     KeInitializeEvent(&context->SpiCompletion, NotificationEvent, FALSE);
     KeInitializeSpinLock(&context->VhfOperationLock);
     InitializeListHead(&context->VhfOperationQueue);
@@ -1949,6 +2007,7 @@ AppleSpi3EvtD0Exit(
     UNREFERENCED_PARAMETER(TargetState);
     context->InputEnabled = FALSE;
     (void)InterlockedExchange(&context->KblPendingDelta, 0);
+    (void)InterlockedExchange(&context->KblActivityPending, 0);
     if (context->Board != NULL) {
         (void)AppleGpioMaskInterrupt(&context->NubGpioIo,
                                      context->Board->ReadyPin);
@@ -2012,6 +2071,7 @@ AppleSpi3EvtReleaseHardware(
     UNREFERENCED_PARAMETER(ResourcesTranslated);
     context->InputEnabled = FALSE;
     (void)InterlockedExchange(&context->KblPendingDelta, 0);
+    (void)InterlockedExchange(&context->KblActivityPending, 0);
     if (context->Board != NULL) {
         (void)AppleGpioMaskInterrupt(&context->NubGpioIo,
                                      context->Board->ReadyPin);

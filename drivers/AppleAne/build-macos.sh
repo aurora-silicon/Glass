@@ -11,7 +11,7 @@ KMDF_INTEGRITY_CHECK=1
 KMDF_SIGN=required
 KMDF_SIGN_NAME="Aurora AppleAne MCDM NPU Driver"
 KMDF_EXTRA_REQUIRED=("$wdk_lib/displib.lib")
-KMDF_EXTRA_INCLUDES=("$project_dir/common/adt" "$project_dir/common/ane" "$driver/../AppleDart")
+KMDF_EXTRA_INCLUDES=("$project_dir/include" "$project_dir/common/adt" "$project_dir/common/ane" "$driver/../AppleDart")
 KMDF_EXTRA_CFLAGS=(/DAPPLE_ANE_MCDM=1)
 KMDF_EXTRA_LIBS=("$wdk_lib/displib.lib")
 KMDF_DEFER_FINISH=1

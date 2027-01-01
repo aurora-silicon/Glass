@@ -118,8 +118,13 @@ enum ntasi_dart_acpi_eval_version {
  */
 #define NTASI_DART_ACPI_MIN_PHYSICAL_BASE UINT64_C(0x100000000)
 
-/* The DART page granule; the reservation must be aligned to it. */
+/* The DART page granule; the reservation and aperture length must be aligned to it. */
 #define NTASI_DART_ACPI_RESERVATION_ALIGNMENT UINT64_C(0x4000)
+
+/* Upper bound on accepted DART register aperture length (1 MiB) so v2.2+/v2.4
+ * extended exception apertures (>= 0x8000) and Gen3 apertures (0x20000) are
+ * accepted while rejecting bogus ACPI lengths before MmMapIoSpaceEx. */
+#define NTASI_DART_ACPI_MAX_DART_LENGTH UINT64_C(0x100000)
 
 enum ntasi_dart_acpi_status {
     NTASI_DART_ACPI_OK = 0,
@@ -227,26 +232,27 @@ struct ntasi_dart_acpi_plan {
  * equality against that silicon constant. When `expected_dart_base == 0`
  * (wildcard mode for cross-Mac unification), the DART aperture is validated
  * against invariants that hold on every Apple Silicon SoC: non-zero, 16-KiB
- * aligned, above the 4-GiB truncation floor, exact `expected_dart_length`, and
- * no 64-bit arithmetic overflow. The reservation is always validated against
- * those same invariants plus exact `expected_reservation_size` and disjointness
- * from the register aperture.
+ * aligned, above the 4-GiB truncation floor, length >= `min_dart_length`
+ * (16-KiB aligned and <= NTASI_DART_ACPI_MAX_DART_LENGTH so >= 0x8000 v2.2+/
+ * v2.4 exception apertures are accepted), and no 64-bit arithmetic overflow.
+ * The reservation is always validated against those same invariants plus exact
+ * `expected_reservation_size` and disjointness from the register aperture.
  */
 int ntasi_dart_acpi_plan_validate(const struct ntasi_dart_acpi_plan *plan,
                                   uint64_t expected_dart_base,
-                                  uint64_t expected_dart_length,
+                                  uint64_t min_dart_length,
                                   uint64_t expected_reservation_size);
 
 /*
  * Validate a composed plan against both universal Apple Silicon invariants
- * and the live ADT's discovered /arm-io/dart-* physical bases. Fails closed
+ * and the live ADT's discovered /arm-io* / dart-* physical bases. Fails closed
  * with NTASI_DART_ACPI_ERR_DART_BASE_NOT_IN_ADT when the live ADT list is
  * empty or does not contain plan->dart_base.
  */
 int ntasi_dart_acpi_plan_validate_adt(const struct ntasi_dart_acpi_plan *plan,
                                       const uint64_t *adt_dart_bases,
                                       size_t adt_dart_count,
-                                      uint64_t expected_dart_length,
+                                      uint64_t min_dart_length,
                                       uint64_t expected_reservation_size);
 
 /*

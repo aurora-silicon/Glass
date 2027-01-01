@@ -12,56 +12,7 @@
 
 #include "AppleAopAudio.h"
 #include "AppleAopT6030.h"
-
-#ifndef CDECL
-#define CDECL
-#endif
-#ifndef BOOL
-typedef int BOOL;
-#endif
-#ifndef FLOAT
-typedef float FLOAT;
-#endif
-typedef unsigned long DWORD;
-typedef unsigned short WORD;
-typedef unsigned char BYTE;
-#ifndef WINAPI
-#define WINAPI __stdcall
-#endif
-#ifndef CALLBACK
-#define CALLBACK __stdcall
-#endif
-#ifndef APIENTRY
-#define APIENTRY WINAPI
-#endif
-#ifndef MAX_PATH
-#define MAX_PATH 260
-#endif
-typedef struct tagRECT { LONG left; LONG top; LONG right; LONG bottom; } RECT;
-typedef struct tagSIZE { LONG cx; LONG cy; } SIZE;
-typedef struct tagPOINT { LONG x; LONG y; } POINT;
-typedef DWORD COLORREF;
-typedef unsigned int UINT;
-typedef int INT;
-#ifndef NEAR
-#define NEAR
-#endif
-#ifndef FAR
-#define FAR
-#endif
-typedef struct tagBITMAPINFOHEADER {
-    DWORD biSize;
-    LONG  biWidth;
-    LONG  biHeight;
-    WORD  biPlanes;
-    WORD  biBitCount;
-    DWORD biCompression;
-    DWORD biSizeImage;
-    LONG  biXPelsPerMeter;
-    LONG  biYPelsPerMeter;
-    DWORD biClrUsed;
-    DWORD biClrImportant;
-} BITMAPINFOHEADER;
+#include "../../common/audio/AppleKsCompat.h"
 
 #include <ks.h>
 #include <mmreg.h>
@@ -121,9 +72,9 @@ VOID AppleAopT6030AcxDeliverCaptureLocked(PNTASI_T6030_ACX_HOOK Hook,
             break;
         }
 
-        ntasi_t6030_convert_hpai_frames(&Hook->Dsp, src, dst, chunkFrames,
-                                        Hook->Channels, Hook->BitsPerSample,
-                                        Hook->IsFloat != FALSE);
+        ntasi_aop_mic_convert_hpai_frames(&Hook->Dsp, src, dst, chunkFrames,
+                                          Hook->Channels, Hook->BitsPerSample,
+                                          Hook->IsFloat != FALSE);
 
         Hook->ByteOffset += chunkFrames * Hook->FrameBytes;
         Hook->FramesTransferred += chunkFrames;
@@ -270,7 +221,7 @@ static ULONG T6030ReadMicGainDb(WDFDEVICE Device)
 {
     DECLARE_CONST_UNICODE_STRING(valName, L"MicGainDb");
     WDFKEY key = NULL;
-    ULONG val = NTASI_T6030_DEFAULT_MIC_GAIN_DB;
+    ULONG val = NTASI_AOP_MIC_DEFAULT_GAIN_DB;
     NTSTATUS st;
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
@@ -284,7 +235,7 @@ static ULONG T6030ReadMicGainDb(WDFDEVICE Device)
             WdfRegistryClose(key);
             key = NULL;
             if (NT_SUCCESS(st))
-                return (val <= NTASI_T6030_MAX_MIC_GAIN_DB) ? val : NTASI_T6030_MAX_MIC_GAIN_DB;
+                return (val <= NTASI_AOP_MIC_MAX_GAIN_DB) ? val : NTASI_AOP_MIC_MAX_GAIN_DB;
         }
     }
 
@@ -294,10 +245,10 @@ static ULONG T6030ReadMicGainDb(WDFDEVICE Device)
         st = WdfRegistryQueryULong(key, &valName, &val);
         WdfRegistryClose(key);
         if (NT_SUCCESS(st))
-            return (val <= NTASI_T6030_MAX_MIC_GAIN_DB) ? val : NTASI_T6030_MAX_MIC_GAIN_DB;
+            return (val <= NTASI_AOP_MIC_MAX_GAIN_DB) ? val : NTASI_AOP_MIC_MAX_GAIN_DB;
     }
 
-    return NTASI_T6030_DEFAULT_MIC_GAIN_DB;
+    return NTASI_AOP_MIC_DEFAULT_GAIN_DB;
 }
 
 static NTSTATUS T6030EvtStreamRun(ACXSTREAM Stream)
@@ -317,7 +268,7 @@ static NTSTATUS T6030EvtStreamRun(ACXSTREAM Stream)
     ctx->Hook.PacketsCompleted = 0ULL;
     ctx->Hook.FramesTransferred = 0ULL;
     ctx->Hook.LastPacketQpc = 0ULL;
-    ntasi_t6030_mic_dsp_init(&ctx->Hook.Dsp, gainDb);
+    ntasi_aop_mic_dsp_init(&ctx->Hook.Dsp, gainDb);
     ctx->State->Status.ActiveMicGainDb = gainDb;
     ctx->Hook.Running = TRUE;
     WdfSpinLockRelease(ctx->State->DmaLock);
@@ -637,7 +588,7 @@ static NTSTATUS T6030EvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit
     sctx->Hook.BitsPerSample = bits;
     sctx->Hook.FrameBytes = channels * (bits / 8u);
     sctx->Hook.IsFloat = isFloat;
-    ntasi_t6030_mic_dsp_init(&sctx->Hook.Dsp, NTASI_T6030_DEFAULT_MIC_GAIN_DB);
+    ntasi_aop_mic_dsp_init(&sctx->Hook.Dsp, NTASI_AOP_MIC_DEFAULT_GAIN_DB);
 
     WdfSpinLockAcquire(st->DmaLock);
     if (st->StreamHook != NULL) {

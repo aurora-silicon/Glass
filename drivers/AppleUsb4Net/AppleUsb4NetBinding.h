@@ -97,9 +97,13 @@ Usb4NetBindingInit(_Out_ PUSB4NET_BINDING Binding)
     ExWaitForRundownProtectionRelease(&Binding->Calls);
 }
 
-/* STATUS_SUCCESS when it is open already. */
+/* STATUS_SUCCESS when it is open already. Optional 6-byte Mac is pushed to AppleUsb4
+ * when NDIS has already cached our adapter MAC so TBIP_LOGIN_RESPONSE stays aligned. */
 static __inline NTSTATUS
-Usb4NetBindingOpen(_Inout_ PUSB4NET_BINDING Binding, _In_ PDRIVER_OBJECT DriverObject)
+Usb4NetBindingOpenMac(
+    _Inout_ PUSB4NET_BINDING Binding,
+    _In_ PDRIVER_OBJECT DriverObject,
+    _In_opt_ const uint8_t *Mac)
 {
     APPLE_USB4_NET_INTERFACE iface;
     IO_STATUS_BLOCK iosb;
@@ -116,7 +120,8 @@ Usb4NetBindingOpen(_Inout_ PUSB4NET_BINDING Binding, _In_ PDRIVER_OBJECT DriverO
     if (!Binding->Bound) {
         RtlZeroMemory(&iface, sizeof(iface));
         status = ZwDeviceIoControlFile(Binding->Device.Handle, NULL, NULL, NULL, &iosb,
-                                       IOCTL_APPLE_USB4_NET_GET_IFACE, NULL, 0u,
+                                       IOCTL_APPLE_USB4_NET_GET_IFACE,
+                                       (PVOID)(uintptr_t)Mac, Mac != NULL ? 6u : 0u,
                                        &iface, sizeof(iface));
         if (NT_SUCCESS(status) &&
             (iface.Version != APPLE_USB4_NET_IFACE_VERSION || iface.Size != sizeof(iface) ||
@@ -134,6 +139,12 @@ Usb4NetBindingOpen(_Inout_ PUSB4NET_BINDING Binding, _In_ PDRIVER_OBJECT DriverO
     if (!NT_SUCCESS(status))
         AppleDeviceHandleDrop(&Binding->Device); /* N6 */
     return status;
+}
+
+static __inline NTSTATUS
+Usb4NetBindingOpen(_Inout_ PUSB4NET_BINDING Binding, _In_ PDRIVER_OBJECT DriverObject)
+{
+    return Usb4NetBindingOpenMac(Binding, DriverObject, NULL);
 }
 
 /* The calls of AppleUsb4, good until Leave, or NULL. Any IRQL up to DISPATCH_LEVEL. */

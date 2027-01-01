@@ -29,11 +29,21 @@
 #include "../../common/smc/AppleSmcClient.h"
 #include "AppleSmcSensorsIoctl.h"
 #include "AppleSmcSensorsHid.h"
+#include "AppleSmcSensorsCore.h"
+
+C_ASSERT(SMCS_TEMP_SENSOR_COUNT == APPLE_SMC_TEMP_SENSOR_COUNT);
+C_ASSERT(SMCS_ELEC_SENSOR_COUNT == APPLE_SMC_ELEC_SENSOR_COUNT);
+C_ASSERT(SMCS_STATUS_UNSUCCESSFUL == (int32_t)STATUS_UNSUCCESSFUL);
+C_ASSERT(SMCS_STATUS_OBJECT_NAME_NOT_FOUND == (int32_t)STATUS_OBJECT_NAME_NOT_FOUND);
+C_ASSERT(SMCS_STATUS_NOT_FOUND == (int32_t)STATUS_NOT_FOUND);
 
 #define SMCS_POOL_TAG 'ScmS'
 
 /* ACPI OEM OperationRegion space for SMC ThermalZones + Lid */
 #define SMCS_ACPI_OPREGION_SPACE 0x80u
+
+/* Match AppleSmcGpio's APPLE_SMCGPIO_DSD_TIMEOUT_SECONDS for ACPI method eval. */
+#define SMCS_ACPI_EVAL_TIMEOUT_SECONDS 2u
 
 #define SMCS_LOG(_level, _fmt, ...) \
     KdPrintEx((DPFLTR_IHVDRIVER_ID, (_level), "AppleSmcSensors: " _fmt, __VA_ARGS__))
@@ -43,38 +53,6 @@ NTSYSAPI NTSTATUS NTAPI ZwWaitForSingleObject(
     BOOLEAN Alertable,
     PLARGE_INTEGER Timeout
 );
-
-#define SMCS_MAX_FALLBACKS 8u
-
-typedef struct _SMCS_KEY_SPEC {
-    char        Key[4];
-    const char *Fallbacks[SMCS_MAX_FALLBACKS];
-    const char *Name;
-    const char *FriendlyName;
-    uint32_t    UnitKind; /* 0=temp(mC), 1=mW, 2=mV, 3=mA, 4=level */
-} SMCS_KEY_SPEC;
-
-static const SMCS_KEY_SPEC g_TempSpecs[APPLE_SMC_TEMP_SENSOR_COUNT] = {
-    { {'T','V','D','0'}, { "Tf06", "Tf04", "Tp0b", "Tp01", NULL },                 "SoC Die",       "Apple Silicon SoC Die",     0 },
-    { {'T','p','0','0'}, { "Tp0b", "Tp05", "Tp04", "Tf16", "Tf14", "Tp09", NULL }, "CPU P-Cluster", "Apple Silicon CPU P-Core",  0 },
-    { {'T','g','0','4'}, { "Tf34", "Tf24", "Tf36", "Tg0U", "Tg0X", "Tg0f", NULL }, "GPU Die",       "Apple Silicon GPU",         0 },
-    { {'T','s','0','P'}, { "Ts0S", "Ts1S", "Tf44", "TAOL", "Tf46", NULL },         "Chassis Skin",  "Apple Chassis Skin",        0 },
-    { {'T','H','0','T'}, { "TH0x", "TH0a", "TH0b", NULL },                         "NVMe SSD",      "Apple NVMe SSD",            0 },
-    { {'T','B','0','T'}, { "TB1T", "TB2T", NULL },                                 "Battery Pack",  "Apple Battery Temp",        0 },
-    { {'T','W','0','P'}, { "TW0p", NULL },                                         "Wi-Fi/BT",      "Apple Wi-Fi/BT Temp",       0 },
-    { {'T','C','H','P'}, { "TaLP", "TaRF", NULL },                                 "Charger IC",    "Apple Charger Temp",        0 },
-};
-
-static const SMCS_KEY_SPEC g_ElecSpecs[APPLE_SMC_ELEC_SENSOR_COUNT] = {
-    { {'P','S','T','R'}, { NULL,   NULL, NULL, NULL }, "System Power",     "System Power (mW)",     1 },
-    { {'P','D','T','R'}, { NULL,   NULL, NULL, NULL }, "AC Input Power",   "AC Input Power (mW)",   1 },
-    { {'P','P','0','b'}, { "PMVR", "PCPC", NULL, NULL }, "CPU P-Core Power", "CPU / Rail Power (mW)", 1 },
-    { {'P','P','1','b'}, { "PHPC", "PCPG", NULL, NULL }, "GPU Power",        "GPU / Aux Power (mW)",  1 },
-    { {'V','D','0','R'}, { NULL,   NULL, NULL, NULL }, "AC Input Voltage", "AC Input Voltage (mV)", 2 },
-    { {'S','B','A','V'}, { NULL,   NULL, NULL, NULL }, "Battery Voltage",  "Battery Voltage (mV)",  2 },
-    { {'I','D','0','R'}, { NULL,   NULL, NULL, NULL }, "AC Input Current", "AC Input Current (mA)", 3 },
-    { {'m','T','P','L'}, { NULL,   NULL, NULL, NULL }, "Thermal Pressure", "Thermal Pressure",      4 },
-};
 
 typedef struct _SMCS_SENSOR_POLICY {
     uint8_t  ReportingState;
@@ -111,11 +89,8 @@ typedef struct _SMCS_CONTEXT {
     /* Live sensor snapshot (guarded by StateLock, or atomic read for OpRegion) */
     APPLE_SMC_SENSORS_SNAPSHOT Snap;
 
-    /* Resolved per-board SMC keys (defaulting to primary key until probed) */
-    char         TempKeys[APPLE_SMC_TEMP_SENSOR_COUNT][4];
-    BOOLEAN      TempKeyResolved[APPLE_SMC_TEMP_SENSOR_COUNT];
-    char         ElecKeys[APPLE_SMC_ELEC_SENSOR_COUNT][4];
-    BOOLEAN      ElecKeyResolved[APPLE_SMC_ELEC_SENSOR_COUNT];
+    /* Per-SMC-session-epoch key resolution & absence cache (poll thread only) */
+    SMCS_KEY_CACHE KeyCache;
 
     /* Atomic cache for fast lock-free OpRegion reads (tenths of Kelvin / flags) */
     volatile LONG AcpiTempTenthsK[APPLE_SMC_TEMP_SENSOR_COUNT];
@@ -199,26 +174,69 @@ SmcsMilliCToTenthsKelvin(int32_t MilliC)
 
 /* ----------------------------------------------------- SMC link transport - */
 
+static __inline BOOLEAN
+SmcsStopping(PSMCS_CONTEXT Ctx)
+{
+    return (KeReadStateEvent(&Ctx->StopEvent) != 0) ? TRUE : FALSE;
+}
+
+static VOID
+SmcsLinkDrop(PSMCS_CONTEXT Ctx)
+{
+    AppleSmcClientDrop(&Ctx->SmcClient);
+    SmcsKeyCacheInvalidate(&Ctx->KeyCache);
+}
+
 static VOID
 SmcsLinkClose(PSMCS_CONTEXT Ctx)
 {
     AppleSmcClientClose(&Ctx->SmcClient);
+    SmcsKeyCacheInvalidate(&Ctx->KeyCache);
+}
+
+static NTSTATUS
+SmcsQueryStatus(PSMCS_CONTEXT Ctx, uint32_t *OutSessionUp)
+{
+    APPLE_SMCGPIO_DIAG_IN in;
+    APPLE_SMCGPIO_DIAG_OUT out;
+    NTSTATUS status;
+
+    RtlZeroMemory(&in, sizeof(in));
+    in.Version  = APPLE_SMCGPIO_DIAG_VERSION;
+    in.Function = APPLE_SMCGPIO_DIAG_GET_STATUS;
+
+    status = AppleSmcClientCall(&Ctx->SmcClient, &in, &out,
+                                APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
+    if (!NT_SUCCESS(status)) {
+        (VOID)SmcsKeyCacheRecordTransportError(&Ctx->KeyCache);
+        return status;
+    }
+
+    (VOID)SmcsKeyCacheObserveSession(&Ctx->KeyCache, out.SessionUp,
+                                     out.Crashed, out.ShmemAddress);
+    if (OutSessionUp != NULL)
+        *OutSessionUp = out.SessionUp;
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 SmcsLinkOpen(PSMCS_CONTEXT Ctx)
 {
     NTSTATUS status;
+    uint32_t sessionUp = 0;
 
     if (AppleSmcClientIsOpen(&Ctx->SmcClient))
         return STATUS_SUCCESS;
 
-    status = AppleSmcClientOpen(&Ctx->SmcClient, WdfDriverWdmGetDriverObject(WdfGetDriver()),
+    status = AppleSmcClientOpen(&Ctx->SmcClient,
+                                WdfDriverWdmGetDriverObject(WdfGetDriver()),
                                 FILE_READ_DATA);
     if (!NT_SUCCESS(status))
         return status;
 
-    SMCS_LOG(DPFLTR_INFO_LEVEL, "opened GUID_DEVINTERFACE_APPLE_SMC\n");
+    SmcsKeyCacheInvalidate(&Ctx->KeyCache);
+    (VOID)SmcsQueryStatus(Ctx, &sessionUp);
+    SMCS_LOG(DPFLTR_INFO_LEVEL, "opened GUID_DEVINTERFACE_APPLE_SMC (session=%u)\n", sessionUp);
     return STATUS_SUCCESS;
 }
 
@@ -235,15 +253,23 @@ SmcsReadKey(PSMCS_CONTEXT Ctx, const char Key[4], UCHAR *OutBuf, UCHAR MaxLen, U
     in.Size     = MaxLen;
     RtlCopyMemory(in.Key, Key, 4);
 
-    status = AppleSmcClientCall(&Ctx->SmcClient, &in, &out, 0u);
-    if (!NT_SUCCESS(status))
+    status = AppleSmcClientCall(&Ctx->SmcClient, &in, &out,
+                                APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
+    if (!NT_SUCCESS(status)) {
+        if (!SmcsStatusIsKeyNotFound((int32_t)status))
+            (VOID)SmcsKeyCacheRecordTransportError(&Ctx->KeyCache);
         return status;
+    }
 
+    (VOID)SmcsKeyCacheObserveSession(&Ctx->KeyCache, out.SessionUp,
+                                     out.Crashed, out.ShmemAddress);
     if (OutSessionUp != NULL)
         *OutSessionUp = out.SessionUp;
 
-    if (!out.SessionUp || out.Size == 0 || out.Size > MaxLen)
+    if (!out.SessionUp || out.Size == 0 || out.Size > MaxLen) {
+        (VOID)SmcsKeyCacheRecordTransportError(&Ctx->KeyCache);
         return STATUS_DEVICE_DATA_ERROR;
+    }
 
     RtlCopyMemory(OutBuf, out.Data, out.Size);
     if (OutLen != NULL)
@@ -256,7 +282,7 @@ SmcsReadKey(PSMCS_CONTEXT Ctx, const char Key[4], UCHAR *OutBuf, UCHAR MaxLen, U
 static VOID
 SmcsBuildTempFeature(PSMCS_CONTEXT Ctx, uint32_t Idx, SMC_HID_TEMP_FEATURE *Feat)
 {
-    const SMCS_KEY_SPEC *spec = &g_TempSpecs[Idx];
+    const SMCS_KEY_SPEC *spec = &kSmcsTempSpecs[Idx];
     const SMCS_SENSOR_POLICY *pol = &Ctx->Policy[Idx];
     char modelBuf[8];
 
@@ -618,6 +644,7 @@ SmcsEvalAcpiNtfy(PSMCS_CONTEXT Ctx)
     WDFIOTARGET target;
     ACPI_EVAL_INPUT_BUFFER in;
     WDF_MEMORY_DESCRIPTOR inDesc;
+    WDF_REQUEST_SEND_OPTIONS options;
 
     if (!Ctx->OpRegionRegistered)
         return STATUS_SUCCESS;
@@ -634,8 +661,11 @@ SmcsEvalAcpiNtfy(PSMCS_CONTEXT Ctx)
     in.MethodName[3] = 'Y';
 
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&inDesc, &in, sizeof(in));
+    WDF_REQUEST_SEND_OPTIONS_INIT(&options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(
+        &options, WDF_REL_TIMEOUT_IN_SEC(SMCS_ACPI_EVAL_TIMEOUT_SECONDS));
     return WdfIoTargetSendIoctlSynchronously(target, NULL, IOCTL_ACPI_EVAL_METHOD,
-                                             &inDesc, NULL, NULL, NULL);
+                                             &inDesc, NULL, &options, NULL);
 }
 
 static NTSTATUS
@@ -646,6 +676,7 @@ SmcsEvalAcpiReg(PSMCS_CONTEXT Ctx, ULONG ConnectState)
     PACPI_EVAL_INPUT_BUFFER_COMPLEX in;
     PACPI_METHOD_ARGUMENT arg;
     WDF_MEMORY_DESCRIPTOR inDesc;
+    WDF_REQUEST_SEND_OPTIONS options;
     NTSTATUS status;
 
     target = WdfDeviceGetIoTarget(Ctx->Device);
@@ -670,8 +701,11 @@ SmcsEvalAcpiReg(PSMCS_CONTEXT Ctx, ULONG ConnectState)
     in->Size = (ULONG)((PUCHAR)arg - (PUCHAR)inBuf);
 
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&inDesc, inBuf, in->Size);
+    WDF_REQUEST_SEND_OPTIONS_INIT(&options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(
+        &options, WDF_REL_TIMEOUT_IN_SEC(SMCS_ACPI_EVAL_TIMEOUT_SECONDS));
     status = WdfIoTargetSendIoctlSynchronously(target, NULL, IOCTL_ACPI_EVAL_METHOD,
-                                               &inDesc, NULL, NULL, NULL);
+                                               &inDesc, NULL, &options, NULL);
     return status;
 }
 
@@ -754,6 +788,17 @@ SmcsPollOnce(PSMCS_CONTEXT Ctx)
     uint32_t i;
     NTSTATUS st;
 
+    if (SmcsStopping(Ctx))
+        return;
+
+    if (AppleSmcClientIsOpen(&Ctx->SmcClient) &&
+        Ctx->KeyCache.ConsecutiveTransportErrors >= SMCS_TRANSPORT_REOPEN_THRESHOLD) {
+        SMCS_LOG(DPFLTR_WARNING_LEVEL,
+                 "reopening SMC link after %u consecutive transport errors\n",
+                 Ctx->KeyCache.ConsecutiveTransportErrors);
+        SmcsLinkDrop(Ctx);
+    }
+
     if (!AppleSmcClientIsOpen(&Ctx->SmcClient)) {
         st = SmcsLinkOpen(Ctx);
         WdfSpinLockAcquire(Ctx->StateLock);
@@ -764,78 +809,113 @@ SmcsPollOnce(PSMCS_CONTEXT Ctx)
             return;
     }
 
-    /* Read all 8 temperature sensors (with per-board fallback key probing) */
+    /* Read all 8 temperature sensors (with per-board fallback key probing and
+     * per-session-epoch caching of genuinely absent keys). */
     for (i = 0; i < APPLE_SMC_TEMP_SENSOR_COUNT; i++) {
         int32_t milliC = 0;
         BOOLEAN valid = FALSE;
 
-        if (!Ctx->TempKeyResolved[i]) {
+        if (SmcsStopping(Ctx))
+            return;
+
+        if (Ctx->KeyCache.TempState[i] == SMCS_KEY_ABSENT)
+            continue;
+
+        st = STATUS_SUCCESS;
+        if (Ctx->KeyCache.TempState[i] == SMCS_KEY_UNKNOWN) {
             uint32_t c;
             BOOLEAN haveAny = FALSE;
+            BOOLEAN anyNonAbsenceError = FALSE;
             char firstKey[4];
             int32_t firstMilli = 0;
 
-            st = SmcsReadKey(Ctx, g_TempSpecs[i].Key, raw, 4, &len, &sessionUp);
-            if (NT_SUCCESS(st) && len == 4) {
-                uint32_t bits = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
-                                ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
-                if (SmcsFloatBitsToMilli(bits, &milliC)) {
-                    haveAny = TRUE;
-                    RtlCopyMemory(firstKey, g_TempSpecs[i].Key, 4);
-                    firstMilli = milliC;
-                    /* Require > 1.0 C so stub 0.00 C keys (e.g. Tg04 on T6031)
-                     * fall through to the board's live sensor key (e.g. Tf34). */
-                    if (milliC > 1000) {
-                        RtlCopyMemory(Ctx->TempKeys[i], g_TempSpecs[i].Key, 4);
-                        Ctx->TempKeyResolved[i] = TRUE;
-                        valid = TRUE;
-                    }
-                }
-            }
-            if (!Ctx->TempKeyResolved[i]) {
-                for (c = 0; c < SMCS_MAX_FALLBACKS && g_TempSpecs[i].Fallbacks[c] != NULL; c++) {
-                    st = SmcsReadKey(Ctx, g_TempSpecs[i].Fallbacks[c], raw, 4, &len, &sessionUp);
-                    if (NT_SUCCESS(st) && len == 4) {
-                        uint32_t bits = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
-                                        ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
-                        if (SmcsFloatBitsToMilli(bits, &milliC)) {
-                            if (!haveAny) {
-                                haveAny = TRUE;
-                                RtlCopyMemory(firstKey, g_TempSpecs[i].Fallbacks[c], 4);
-                                firstMilli = milliC;
-                            }
-                            if (milliC > 1000) {
-                                RtlCopyMemory(Ctx->TempKeys[i], g_TempSpecs[i].Fallbacks[c], 4);
-                                Ctx->TempKeyResolved[i] = TRUE;
-                                valid = TRUE;
-                                break;
-                            }
+            st = SmcsReadKey(Ctx, kSmcsTempSpecs[i].Key, raw, 4, &len, &sessionUp);
+            if (NT_SUCCESS(st)) {
+                if (len == 4) {
+                    uint32_t bits = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
+                                    ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
+                    if (SmcsFloatBitsToMilli(bits, &milliC)) {
+                        haveAny = TRUE;
+                        RtlCopyMemory(firstKey, kSmcsTempSpecs[i].Key, 4);
+                        firstMilli = milliC;
+                        /* Require > 1.0 C so stub 0.00 C keys (e.g. Tg04 on T6031)
+                         * fall through to the board's live sensor key (e.g. Tf34). */
+                        if (milliC > 1000) {
+                            RtlCopyMemory(Ctx->KeyCache.TempKeys[i], kSmcsTempSpecs[i].Key, 4);
+                            Ctx->KeyCache.TempState[i] = SMCS_KEY_RESOLVED;
+                            valid = TRUE;
                         }
+                    } else {
+                        /* Key exists in SMC but returned NaN/Inf/out-of-range:
+                         * do not latch SMCS_KEY_ABSENT for this epoch. */
+                        anyNonAbsenceError = TRUE;
+                    }
+                } else {
+                    anyNonAbsenceError = TRUE;
+                }
+            } else if (!SmcsStatusIsKeyNotFound((int32_t)st)) {
+                anyNonAbsenceError = TRUE;
+            }
+            if (Ctx->KeyCache.TempState[i] == SMCS_KEY_UNKNOWN) {
+                for (c = 0; c < SMCS_MAX_FALLBACKS && kSmcsTempSpecs[i].Fallbacks[c] != NULL; c++) {
+                    if (SmcsStopping(Ctx))
+                        return;
+                    st = SmcsReadKey(Ctx, kSmcsTempSpecs[i].Fallbacks[c], raw, 4, &len, &sessionUp);
+                    if (NT_SUCCESS(st)) {
+                        if (len == 4) {
+                            uint32_t bits = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
+                                            ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
+                            if (SmcsFloatBitsToMilli(bits, &milliC)) {
+                                if (!haveAny) {
+                                    haveAny = TRUE;
+                                    RtlCopyMemory(firstKey, kSmcsTempSpecs[i].Fallbacks[c], 4);
+                                    firstMilli = milliC;
+                                }
+                                if (milliC > 1000) {
+                                    RtlCopyMemory(Ctx->KeyCache.TempKeys[i], kSmcsTempSpecs[i].Fallbacks[c], 4);
+                                    Ctx->KeyCache.TempState[i] = SMCS_KEY_RESOLVED;
+                                    valid = TRUE;
+                                    break;
+                                }
+                            } else {
+                                anyNonAbsenceError = TRUE;
+                            }
+                        } else {
+                            anyNonAbsenceError = TRUE;
+                        }
+                    } else if (!SmcsStatusIsKeyNotFound((int32_t)st)) {
+                        anyNonAbsenceError = TRUE;
                     }
                 }
             }
-            if (!Ctx->TempKeyResolved[i] && haveAny) {
-                RtlCopyMemory(Ctx->TempKeys[i], firstKey, 4);
-                Ctx->TempKeyResolved[i] = TRUE;
+            if (Ctx->KeyCache.TempState[i] == SMCS_KEY_UNKNOWN && haveAny) {
+                RtlCopyMemory(Ctx->KeyCache.TempKeys[i], firstKey, 4);
+                Ctx->KeyCache.TempState[i] = SMCS_KEY_RESOLVED;
                 milliC = firstMilli;
                 valid = TRUE;
             }
-            if (!Ctx->TempKeyResolved[i])
-                RtlCopyMemory(Ctx->TempKeys[i], g_TempSpecs[i].Key, 4);
+            if (Ctx->KeyCache.TempState[i] == SMCS_KEY_UNKNOWN) {
+                RtlCopyMemory(Ctx->KeyCache.TempKeys[i], kSmcsTempSpecs[i].Key, 4);
+                SmcsKeyCacheFinalizeProbe(&Ctx->KeyCache, &Ctx->KeyCache.TempState[i],
+                                          0, anyNonAbsenceError ? 1 : 0);
+            }
         } else {
-            st = SmcsReadKey(Ctx, Ctx->TempKeys[i], raw, 4, &len, &sessionUp);
+            st = SmcsReadKey(Ctx, Ctx->KeyCache.TempKeys[i], raw, 4, &len, &sessionUp);
             if (NT_SUCCESS(st) && len == 4) {
                 uint32_t bits = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
                                 ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
                 valid = SmcsFloatBitsToMilli(bits, &milliC);
+            } else if (!NT_SUCCESS(st) && SmcsStatusIsKeyNotFound((int32_t)st)) {
+                Ctx->KeyCache.TempState[i] = SMCS_KEY_UNKNOWN;
             }
         }
 
         WdfSpinLockAcquire(Ctx->StateLock);
-        Ctx->Snap.SmcSessionUp  = sessionUp;
+        if (sessionUp != 0u)
+            Ctx->Snap.SmcSessionUp = sessionUp;
         Ctx->Snap.LastSmcStatus = (int32_t)st;
-        if (Ctx->TempKeyResolved[i])
-            RtlCopyMemory(Ctx->Snap.Temps[i].Key, Ctx->TempKeys[i], 4);
+        if (Ctx->KeyCache.TempState[i] == SMCS_KEY_RESOLVED)
+            RtlCopyMemory(Ctx->Snap.Temps[i].Key, Ctx->KeyCache.TempKeys[i], 4);
         if (valid) {
             Ctx->Snap.Temps[i].MilliCelsius = milliC;
             Ctx->Snap.Temps[i].Valid        = 1u;
@@ -846,21 +926,34 @@ SmcsPollOnce(PSMCS_CONTEXT Ctx)
 
     /*
      * On SoCs without a dedicated composite SoC Die key (e.g. T8142/J815, where
-     * TVD0/Tf06/Tf04/Tp01 are absent), synthesize SoC Die (slot 0) as the max of
+     * TVD0/Tf04/Tp0b/Tp01 are absent), synthesize SoC Die (slot 0) as the max of
      * CPU P-cluster, CPU E-cluster (Te04), and GPU Die, matching Linux macsmc_soc_die.
      */
-    if (!Ctx->TempKeyResolved[0]) {
+    if (Ctx->KeyCache.TempState[0] != SMCS_KEY_RESOLVED) {
         int32_t maxDie = 0;
         BOOLEAN haveDie = FALSE;
         int32_t eMilli = 0;
 
-        st = SmcsReadKey(Ctx, "Te04", raw, 4, &len, &sessionUp);
-        if (NT_SUCCESS(st) && len == 4) {
-            uint32_t bits = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
-                            ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
-            if (SmcsFloatBitsToMilli(bits, &eMilli) && eMilli > 1000) {
-                maxDie = eMilli;
-                haveDie = TRUE;
+        if (SmcsStopping(Ctx))
+            return;
+
+        if (Ctx->KeyCache.Te04State != SMCS_KEY_ABSENT) {
+            st = SmcsReadKey(Ctx, "Te04", raw, 4, &len, &sessionUp);
+            if (NT_SUCCESS(st) && len == 4) {
+                uint32_t bits = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
+                                ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
+                Ctx->KeyCache.Te04State = SMCS_KEY_RESOLVED;
+                if (SmcsFloatBitsToMilli(bits, &eMilli) && eMilli > 1000) {
+                    maxDie = eMilli;
+                    haveDie = TRUE;
+                }
+            } else if (!NT_SUCCESS(st)) {
+                if (Ctx->KeyCache.Te04State == SMCS_KEY_UNKNOWN) {
+                    SmcsKeyCacheFinalizeProbe(&Ctx->KeyCache, &Ctx->KeyCache.Te04State,
+                                              0, SmcsStatusIsKeyNotFound((int32_t)st) ? 0 : 1);
+                } else if (SmcsStatusIsKeyNotFound((int32_t)st)) {
+                    Ctx->KeyCache.Te04State = SMCS_KEY_UNKNOWN;
+                }
             }
         }
 
@@ -891,35 +984,51 @@ SmcsPollOnce(PSMCS_CONTEXT Ctx)
         int32_t milliVal = 0;
         BOOLEAN valid = FALSE;
 
-        if (!Ctx->ElecKeyResolved[i]) {
+        if (SmcsStopping(Ctx))
+            return;
+
+        if (Ctx->KeyCache.ElecState[i] == SMCS_KEY_ABSENT)
+            continue;
+
+        st = STATUS_SUCCESS;
+        if (Ctx->KeyCache.ElecState[i] == SMCS_KEY_UNKNOWN) {
             uint32_t c;
-            st = SmcsReadKey(Ctx, g_ElecSpecs[i].Key, raw, 4, &len, &sessionUp);
+            BOOLEAN anyTransportError = FALSE;
+
+            st = SmcsReadKey(Ctx, kSmcsElecSpecs[i].Key, raw, 4, &len, &sessionUp);
             if (NT_SUCCESS(st) && len == 4) {
-                RtlCopyMemory(Ctx->ElecKeys[i], g_ElecSpecs[i].Key, 4);
-                Ctx->ElecKeyResolved[i] = TRUE;
+                RtlCopyMemory(Ctx->KeyCache.ElecKeys[i], kSmcsElecSpecs[i].Key, 4);
+                Ctx->KeyCache.ElecState[i] = SMCS_KEY_RESOLVED;
             } else {
-                for (c = 0; c < SMCS_MAX_FALLBACKS && g_ElecSpecs[i].Fallbacks[c] != NULL; c++) {
-                    st = SmcsReadKey(Ctx, g_ElecSpecs[i].Fallbacks[c], raw, 4, &len, &sessionUp);
+                if (NT_SUCCESS(st) || !SmcsStatusIsKeyNotFound((int32_t)st))
+                    anyTransportError = TRUE;
+                for (c = 0; c < SMCS_MAX_FALLBACKS && kSmcsElecSpecs[i].Fallbacks[c] != NULL; c++) {
+                    if (SmcsStopping(Ctx))
+                        return;
+                    st = SmcsReadKey(Ctx, kSmcsElecSpecs[i].Fallbacks[c], raw, 4, &len, &sessionUp);
                     if (NT_SUCCESS(st) && len == 4) {
-                        RtlCopyMemory(Ctx->ElecKeys[i], g_ElecSpecs[i].Fallbacks[c], 4);
-                        Ctx->ElecKeyResolved[i] = TRUE;
+                        RtlCopyMemory(Ctx->KeyCache.ElecKeys[i], kSmcsElecSpecs[i].Fallbacks[c], 4);
+                        Ctx->KeyCache.ElecState[i] = SMCS_KEY_RESOLVED;
                         break;
                     }
+                    if (NT_SUCCESS(st) || !SmcsStatusIsKeyNotFound((int32_t)st))
+                        anyTransportError = TRUE;
                 }
             }
-            if (!Ctx->ElecKeyResolved[i])
-                RtlCopyMemory(Ctx->ElecKeys[i], g_ElecSpecs[i].Key, 4);
+            if (Ctx->KeyCache.ElecState[i] == SMCS_KEY_UNKNOWN) {
+                RtlCopyMemory(Ctx->KeyCache.ElecKeys[i], kSmcsElecSpecs[i].Key, 4);
+                SmcsKeyCacheFinalizeProbe(&Ctx->KeyCache, &Ctx->KeyCache.ElecState[i],
+                                          0, anyTransportError ? 1 : 0);
+            }
         } else {
-            st = SmcsReadKey(Ctx, Ctx->ElecKeys[i], raw, 4, &len, &sessionUp);
+            st = SmcsReadKey(Ctx, Ctx->KeyCache.ElecKeys[i], raw, 4, &len, &sessionUp);
+            if (!NT_SUCCESS(st) && SmcsStatusIsKeyNotFound((int32_t)st))
+                Ctx->KeyCache.ElecState[i] = SMCS_KEY_UNKNOWN;
         }
         if (NT_SUCCESS(st) && len == 4) {
-            if (g_ElecSpecs[i].UnitKind == 4u) {
-                /* mTPL: big-endian or little-endian si32 (small 0..3 integer) */
-                uint32_t be = ((uint32_t)raw[0] << 24) | ((uint32_t)raw[1] << 16) |
-                              ((uint32_t)raw[2] << 8)  | (uint32_t)raw[3];
-                uint32_t le = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
-                              ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
-                milliVal = (int32_t)((be <= 16u) ? be : le);
+            if (kSmcsElecSpecs[i].UnitKind == 4u) {
+                /* mTPL: big-endian or little-endian si32 (small 0..16 integer) */
+                milliVal = (int32_t)SmcsDecodeThermalPressure(raw);
                 valid = TRUE;
                 InterlockedExchange(&Ctx->AcpiThermalPressure, (LONG)milliVal);
             } else {
@@ -933,43 +1042,66 @@ SmcsPollOnce(PSMCS_CONTEXT Ctx)
         }
 
         WdfSpinLockAcquire(Ctx->StateLock);
-        if (Ctx->ElecKeyResolved[i])
-            RtlCopyMemory(Ctx->Snap.Elecs[i].Key, Ctx->ElecKeys[i], 4);
+        if (Ctx->KeyCache.ElecState[i] == SMCS_KEY_RESOLVED)
+            RtlCopyMemory(Ctx->Snap.Elecs[i].Key, Ctx->KeyCache.ElecKeys[i], 4);
         if (valid) {
             Ctx->Snap.Elecs[i].MilliUnits = milliVal;
             Ctx->Snap.Elecs[i].Valid      = 1u;
-            if (g_ElecSpecs[i].UnitKind == 4u)
+            if (kSmcsElecSpecs[i].UnitKind == 4u)
                 Ctx->Snap.ThermalPressure = (uint32_t)(milliVal < 0 ? 0 : milliVal);
         }
         WdfSpinLockRelease(Ctx->StateLock);
     }
 
-    /* Read MSLD (lid switch: 0 = OPEN, != 0 = CLOSED, verified live on J813) */
-    {
+    /* Read MSLD (lid switch: 0 = OPEN, != 0 = CLOSED); skip on desktops once cached absent. */
+    if (SmcsStopping(Ctx))
+        return;
+    if (Ctx->KeyCache.MsldState != SMCS_KEY_ABSENT) {
         static const char kMsld[4] = { 'M','S','L','D' };
         st = SmcsReadKey(Ctx, kMsld, raw, 1, &len, &sessionUp);
         if (NT_SUCCESS(st) && len >= 1) {
             uint32_t lidOpen = (raw[0] == 0u) ? 1u : 0u;
+            Ctx->KeyCache.MsldState = SMCS_KEY_RESOLVED;
             InterlockedExchange(&Ctx->AcpiLidOpen, (LONG)lidOpen);
             WdfSpinLockAcquire(Ctx->StateLock);
             Ctx->Snap.LidOpen  = lidOpen;
             Ctx->Snap.LidValid = 1u;
             WdfSpinLockRelease(Ctx->StateLock);
+        } else if (!NT_SUCCESS(st)) {
+            if (Ctx->KeyCache.MsldState == SMCS_KEY_UNKNOWN) {
+                SmcsKeyCacheFinalizeProbe(&Ctx->KeyCache, &Ctx->KeyCache.MsldState,
+                                          0, SmcsStatusIsKeyNotFound((int32_t)st) ? 0 : 1);
+            } else if (SmcsStatusIsKeyNotFound((int32_t)st)) {
+                Ctx->KeyCache.MsldState = SMCS_KEY_UNKNOWN;
+            }
         }
     }
 
-    /* Read bHLD (power/Touch ID button: bit 0 = held) */
-    {
+    /* Read bHLD (power/Touch ID button: bit 0 = held); skip once cached absent. */
+    if (SmcsStopping(Ctx))
+        return;
+    if (Ctx->KeyCache.BhldState != SMCS_KEY_ABSENT) {
         static const char kBhld[4] = { 'b','H','L','D' };
         st = SmcsReadKey(Ctx, kBhld, raw, 4, &len, &sessionUp);
         if (NT_SUCCESS(st) && len == 4) {
             uint32_t val = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
                            ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
+            Ctx->KeyCache.BhldState = SMCS_KEY_RESOLVED;
             WdfSpinLockAcquire(Ctx->StateLock);
             Ctx->Snap.PowerButtonDown = (val & 1u) ? 1u : 0u;
             WdfSpinLockRelease(Ctx->StateLock);
+        } else if (!NT_SUCCESS(st)) {
+            if (Ctx->KeyCache.BhldState == SMCS_KEY_UNKNOWN) {
+                SmcsKeyCacheFinalizeProbe(&Ctx->KeyCache, &Ctx->KeyCache.BhldState,
+                                          0, SmcsStatusIsKeyNotFound((int32_t)st) ? 0 : 1);
+            } else if (SmcsStatusIsKeyNotFound((int32_t)st)) {
+                Ctx->KeyCache.BhldState = SMCS_KEY_UNKNOWN;
+            }
         }
     }
+
+    if (SmcsStopping(Ctx))
+        return;
 
     WdfSpinLockAcquire(Ctx->StateLock);
     Ctx->Snap.PollCount++;
@@ -980,6 +1112,9 @@ SmcsPollOnce(PSMCS_CONTEXT Ctx)
         if (doNotify)
             (VOID)SmcsEvalAcpiNtfy(Ctx);
     }
+
+    if (SmcsStopping(Ctx))
+        return;
 
     /* Push HID Input reports to Windows SensorsHid.dll for active sensors */
     if (Ctx->Vhf != NULL) {
@@ -1195,6 +1330,9 @@ SmcsEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 
     SmcsRegisterOpRegion(ctx);
 
+    /* Clear StopEvent left set by a prior D0Exit before the initial poll. */
+    KeClearEvent(&ctx->StopEvent);
+
     /* Do an initial poll before VHF starts so SensorsHid gets real values immediately */
     SmcsPollOnce(ctx);
 
@@ -1295,15 +1433,16 @@ SmcsEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     ctx->Snap.LidOpen   = 1u;
     ctx->AcpiLidOpen    = 1;
 
+    SmcsKeyCacheInit(&ctx->KeyCache);
     for (i = 0; i < APPLE_SMC_TEMP_SENSOR_COUNT; i++) {
-        RtlCopyMemory(ctx->Snap.Temps[i].Key, g_TempSpecs[i].Key, 4);
-        RtlStringCchCopyA(ctx->Snap.Temps[i].Name, sizeof(ctx->Snap.Temps[i].Name), g_TempSpecs[i].Name);
+        RtlCopyMemory(ctx->Snap.Temps[i].Key, kSmcsTempSpecs[i].Key, 4);
+        RtlStringCchCopyA(ctx->Snap.Temps[i].Name, sizeof(ctx->Snap.Temps[i].Name), kSmcsTempSpecs[i].Name);
         ctx->AcpiTempTenthsK[i] = 3002; /* 27.0 C */
     }
     for (i = 0; i < APPLE_SMC_ELEC_SENSOR_COUNT; i++) {
-        RtlCopyMemory(ctx->Snap.Elecs[i].Key, g_ElecSpecs[i].Key, 4);
-        RtlStringCchCopyA(ctx->Snap.Elecs[i].Name, sizeof(ctx->Snap.Elecs[i].Name), g_ElecSpecs[i].Name);
-        ctx->Snap.Elecs[i].UnitKind = g_ElecSpecs[i].UnitKind;
+        RtlCopyMemory(ctx->Snap.Elecs[i].Key, kSmcsElecSpecs[i].Key, 4);
+        RtlStringCchCopyA(ctx->Snap.Elecs[i].Name, sizeof(ctx->Snap.Elecs[i].Name), kSmcsElecSpecs[i].Name);
+        ctx->Snap.Elecs[i].UnitKind = kSmcsElecSpecs[i].UnitKind;
     }
     for (i = 0; i < SMC_HID_REPORT_ID_MAX; i++) {
         ctx->Policy[i].ReportingState         = HID_SENSOR_REP_ALL_EVENTS;

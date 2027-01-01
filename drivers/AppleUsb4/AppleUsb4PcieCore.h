@@ -153,6 +153,7 @@ typedef struct _APPLE_USB4_DART_APCIEC_STATE {
     uint32_t  SidMaskLo;
     uint32_t  SidMaskHi;
     uint32_t  FaultCount;
+    uint32_t  Gen3FlushSkipCount;
     uint64_t  LastFaultAddr;
     uint64_t  MappedMiB;
 } APPLE_USB4_DART_APCIEC_STATE;

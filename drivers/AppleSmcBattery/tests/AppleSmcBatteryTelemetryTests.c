@@ -166,6 +166,7 @@ static void test_version_two_only_appended(void)
     assert(((APPLE_SMC_BATTERY_TELEMETRY_DRIVER_VERSION >> 24) & 0xFFu) == 0u);
     assert(((APPLE_SMC_BATTERY_TELEMETRY_DRIVER_VERSION >> 16) & 0xFFu) == 5u);
     assert(((APPLE_SMC_BATTERY_TELEMETRY_DRIVER_VERSION >> 8) & 0xFFu) == 6u);
+    assert((APPLE_SMC_BATTERY_TELEMETRY_DRIVER_VERSION & 0xFFu) == 0u);
 
     /* 0.5.0.0 added only a flag BIT, which is why the record version stays 2:
      * no field moved, nothing was appended.  The bit itself is part of the

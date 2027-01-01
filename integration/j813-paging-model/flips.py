@@ -48,6 +48,11 @@ HELPER_FUNCTIONS = [
     'AgxwDisplayMpo3SupersededByImmediate', 'AgxwDisplayRecycleImmediateFlipSlot',
     'AgxwDisplayGetActiveMode', 'AgxwDisplayHasMaintenance', 'AgxwDisplayKickFlipWorker',
     'AgxwDisplayVsyncWorkerRun', 'AgxwDisplayFlipWakeDpc',
+    # The video layer: what the MPO3 flip, its owed completion and the vsync worker call.
+    'AgxwVideoPlaneOffered', 'AgxwVideoRecordWorker', 'AgxwVideoRecordTick', 'AgxwVideoPlaneReset',
+    'AgxwDisplayNotifyMpo3PresentIds', 'AgxwDisplayOweMpo3Completion', 'AgxwDisplayOwedMpo3Superseded',
+    'AgxwDisplayApplyVideo', 'AgxwDisplayMergeFlip', 'AgxwDisplayDescribeFlip', 'AgxwDisplayDropVideoFrame', 'AgxwVideoSignedRect',
+    'AgxwVideoRects', 'AgxwVideoTakeFrame', 'AgxwDisplayQueueMpoStateOnly', 'AgxwSetDesktopPlane3',
 ]
 NEW_PREFIX = 'AgxwDisplayFlipDrop'
 HEADER_INLINES = {'AgxwDiagnosticsCountersEnabled', 'AgxwDisplayAccountWait', 'AgxwUnifiedExpectedProfileId',
@@ -57,7 +62,7 @@ HEADER_INLINES = {'AgxwDiagnosticsCountersEnabled', 'AgxwDisplayAccountWait', 'A
 CORE_INCLUDES = ['agx_time.h', 'agxw_unified_snapshot_copy.h', 'agxw_unified_snapshot_slot.h', 'agxw_contract.h',
                  'agxw_completion.h', 'agxw_clock.h', 'agxw_cdd_copy.h', 'agxw_kmd_wait.h', 'agxw_unified_admission.h',
                  'agxw_memory.h', 'agxw_startmode.h', 'agxw_resources.h', 'agxw_unified_resources.h', 'agxw_lifecycle.h',
-                 'agxw_profile.h']
+                 'agxw_profile.h', 'AppleDisplayModeCore.h', 'agxw_video_plane.h']
 DEF = re.compile(r'(?m)^(?:static\s+|FORCEINLINE\s+|__forceinline\s+|inline\s+)*'
                  r'[A-Za-z_][\w \t\*]*?\b([A-Za-z_]\w*)\(([^;{}]*?)\)\s*\{')
 
@@ -173,9 +178,10 @@ def build_and_run(tree, out):
         base += ['-include', str(switch)]
     base += ['-DHARNESS_SWITCH_HEADER=%d' % (1 if switch.exists() else 0)]
     core_srcs = [str(timecore / 'agx_time.c')]
-    for extra_core in ('agxw_profile.c', 'agxw_contract.c', 'agxw_clock.c'):
+    for extra_core in ('agxw_profile.c', 'agxw_contract.c', 'agxw_clock.c', 'agxw_video_plane.c'):
         if (timecore / extra_core).exists():
             core_srcs.append(str(timecore / extra_core))
+    core_srcs.append(str(tree / 'common/display/AppleDisplayModeCore.c'))   # the video layer's rectangles
     variants = [('off', [])]
     if drops_available:
         variants.append(('on', ['-D%s=1' % SWITCH_MACRO]))

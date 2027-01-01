@@ -5,6 +5,9 @@
  */
 
 #include "AppleUsb4PcieCore.h"
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
 
 /* -------------------------------------------------------------------------
  * Internal Helpers (freestanding, zero libc dependencies)
@@ -556,6 +559,19 @@ int apple_usb4_dart_translate_iova(
  * dart-apciec Hardware Programming (Identity / Strict / Bypass / Disabled)
  * ------------------------------------------------------------------------- */
 
+static inline void usb4_dart_memory_barrier(void)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_M_ARM64)
+    __dmb(_ARM64_BARRIER_SY);
+#else
+    _ReadWriteBarrier();
+#endif
+#elif defined(__GNUC__) || defined(__clang__)
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
 int apple_usb4_dart_apciec_flush_tlb(
     const APPLE_USB4_MMIO_OPS *mmio,
     void                      *mmio_ctx,
@@ -566,6 +582,14 @@ int apple_usb4_dart_apciec_flush_tlb(
 {
     if (!mmio || !mmio->read32 || !mmio->write32 || dart_len < 0x100u) {
         return USB4_PCIE_ERR_INVALID_PARAM;
+    }
+    if (ver_maj >= 3u) {
+        /* Gen3 DART (T8152) uses a separate 128-bit TLBI aperture rather than
+         * legacy v2.x DART_CTC_FLUSH (+0x600) / DART_TLB_CMD (+0x080). Never
+         * write v2.x flush registers on Gen3 (risks SError / hang); enforce
+         * ordering and return OK. */
+        usb4_dart_memory_barrier();
+        return USB4_PCIE_OK;
     }
     int is_v22 = (ver_maj > 2u || (ver_maj == 2u && ver_min >= 2u)) ? 1 : 0;
     uint32_t params2 = mmio->read32(mmio_ctx, USB4_DART_REG_PARAMS2);
@@ -691,6 +715,9 @@ int apple_usb4_dart_apciec_configure(
             mmio->write32(mmio_ctx, USB4_DART_REG_TCR(sid), 0u);
         }
         (void)apple_usb4_dart_apciec_flush_tlb(mmio, mmio_ctx, dart_len, ver_maj, ver_min);
+        if (ver_maj >= 3u) {
+            out_state->Gen3FlushSkipCount++;
+        }
         out_state->ActiveMode = AURA_USB4_IOMMU_DISABLED;
         out_state->Active     = 0u;
         return USB4_PCIE_OK;
@@ -763,6 +790,9 @@ int apple_usb4_dart_apciec_configure(
     if (flush_rc != USB4_PCIE_OK) {
         return flush_rc;
     }
+    if (ver_maj >= 3u) {
+        out_state->Gen3FlushSkipCount++;
+    }
 
     /* Clear any stale error status; keep polled (IRQs masked) to match AppleUsb4 architecture. */
     if (is_v24) {
@@ -810,6 +840,9 @@ void apple_usb4_dart_apciec_disable(
         mmio->write32(mmio_ctx, USB4_DART_REG_TCR(sid), 0u);
     }
     (void)apple_usb4_dart_apciec_flush_tlb(mmio, mmio_ctx, dart_len, state->VerMaj, state->VerMin);
+    if (state->VerMaj >= 3u) {
+        state->Gen3FlushSkipCount++;
+    }
     state->Active     = 0u;
     state->ActiveMode = AURA_USB4_IOMMU_DISABLED;
     state->TtbrVal    = 0u;

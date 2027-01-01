@@ -278,6 +278,28 @@ static VOID AgxwDisplayParkDpc(PKDPC Dpc, PVOID Context, PVOID A1, PVOID A2) { (
 static volatile LONG64 g_AgxwVsyncNextDueQpc;
 static KSPIN_LOCK g_AgxwVsyncScheduleLock;
 static VOID AgxwDisplayVsyncArmFromNow(PAGXW_ADAPTER Adapter, LONG Period100ns) { (void)Adapter; (void)Period100ns; }
+/* What the worker asks for a video frame. The case says how the map ends: it
+ * fails, it makes the surface and takes the picture's reference over, or the
+ * surface was there already and the reference stays with the flip. */
+static enum { VIDEO_MAP_FAILS, VIDEO_MAP_NEW, VIDEO_MAP_CACHED } model_video_map;
+static NTSTATUS AgxwDisplayGetOrMapVideo(PAGXW_ADAPTER Adapter, PAGXW_DISPLAY_VIDEO_FLIP Video, ULONG64 Generation,
+                                         PAGXW_DISPLAY_SCANOUT_SURFACE *SurfaceOut)
+{
+    (void)Generation;
+    if (model_video_map == VIDEO_MAP_FAILS) return STATUS_UNSUCCESSFUL;
+    if (model_video_map == VIDEO_MAP_NEW) Video->View.Allocation = NULL;
+    *SurfaceOut = &Adapter->DisplayScanoutSurfaces[0];
+    return STATUS_SUCCESS;
+}
+static NTSTATUS AgxwDisplaySurfaceSetColor(PAGXW_ADAPTER Adapter, PAGXW_DISPLAY_SCANOUT_SURFACE Surface, UCHAR Colorspace,
+                                           UCHAR Transfer, ULONG Nits)
+{ (void)Adapter; (void)Surface; (void)Colorspace; (void)Transfer; (void)Nits; return STATUS_SUCCESS; }
+/* The DDI cases show the desktop alone: no video layer is offered. */
+BOOLEAN AppleDisplayDirectScanoutVideoSupported(VOID) { return FALSE; }
+ULONG AgxwG17PrimaryPoolVideoShare(PAGXW_ADAPTER Adapter, struct agxw_video_record_v1 *Record)
+{ (void)Adapter; (void)Record; return 0u; }
+BOOLEAN AgxwDisplayAllocationIsVideo(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle)
+{ (void)Adapter; (void)AllocationHandle; return FALSE; }
 static BOOLEAN AgxwDisplayLive(const AGXW_ADAPTER *Adapter) { return Adapter != NULL && Adapter->Started && !Adapter->Stopping; }
 VOID AppleDisplayLibraryGetActiveSourceMode(const APPLE_DISPLAY_DEVICE *Device, uint32_t *WidthOut, uint32_t *HeightOut)
 { (void)Device; if (WidthOut) *WidthOut = 0u; if (HeightOut) *HeightOut = 0u; }

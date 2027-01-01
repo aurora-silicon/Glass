@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "AppleSmcBatteryLink.h"
+#include "AppleSmcBatteryPlan.h"
 
 #define APPLE_SMC_BATTERY_LINK_TAG 'LbSA'
 
@@ -40,6 +41,9 @@ AppleSmcBatteryLinkDrop(
 {
     AppleSmcClientDrop(&Link->Client);
     Link->SessionUp = 0;
+    Link->PrevSessionUp = 0;
+    Link->CachedShmemAddress = 0;
+    Link->SessionEpoch++;
 }
 
 VOID
@@ -47,8 +51,8 @@ AppleSmcBatteryLinkClose(
     PAPPLE_SMC_BATTERY_LINK Link
     )
 {
+    AppleSmcBatteryLinkDrop(Link);
     AppleSmcClientClose(&Link->Client);
-    Link->SessionUp = 0;
 }
 
 NTSTATUS
@@ -74,6 +78,9 @@ AppleSmcBatteryLinkOpen(
 
     Link->ConsecutiveFailures = 0;
     Link->LastOpenStatus = STATUS_SUCCESS;
+    Link->PrevSessionUp = 0;
+    Link->CachedShmemAddress = 0;
+    Link->SessionEpoch++;
     if (Link->OpenCount != MAXULONG)
         Link->OpenCount++;
     LINK_LOG(DPFLTR_INFO_LEVEL, "SMC interface opened\n");
@@ -95,17 +102,39 @@ AppleSmcBatteryLinkCall(
 
     PAGED_CODE();
 
-    status = AppleSmcClientCall(&Link->Client, In, Out, 0u);
+    status = AppleSmcClientCall(&Link->Client, In, Out,
+                                APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
 
     if (NT_SUCCESS(status)) {
         Link->SessionUp = Out->SessionUp;
         Link->Crashed = Out->Crashed;
         Link->ShmemAddress = Out->ShmemAddress;
         Link->LastResultCode = Out->LastResultCode;
-        Link->ConsecutiveFailures = 0;
+        (void)ntasi_smc_battery_link_record_call_status(
+            &Link->ConsecutiveFailures, (int32_t)status);
+
+        /* Detect an underlying SMC session bounce (SessionUp drop, crash, or
+         * fresh RTKit shared-memory address) and advance SessionEpoch so
+         * cached GET_KEY_INFO widths are re-verified against the new session. */
+        if (Out->SessionUp == 0u || Out->Crashed != 0u) {
+            if (Link->PrevSessionUp != 0u || Link->CachedShmemAddress != 0u) {
+                Link->SessionEpoch++;
+                Link->PrevSessionUp = 0u;
+                Link->CachedShmemAddress = 0u;
+            }
+        } else {
+            if ((Link->PrevSessionUp == 0u && Link->CachedShmemAddress != 0u) ||
+                (Link->CachedShmemAddress != 0u && Out->ShmemAddress != 0u &&
+                 Out->ShmemAddress != Link->CachedShmemAddress)) {
+                Link->SessionEpoch++;
+            }
+            Link->PrevSessionUp = 1u;
+            if (Out->ShmemAddress != 0u)
+                Link->CachedShmemAddress = Out->ShmemAddress;
+        }
     } else {
-        if (Link->ConsecutiveFailures != MAXULONG)
-            Link->ConsecutiveFailures++;
+        (void)ntasi_smc_battery_link_record_call_status(
+            &Link->ConsecutiveFailures, (int32_t)status);
         /*
          * STATUS_REVISION_MISMATCH means the installed AppleSmcGpio.sys
          * predates the diagnostic surface this driver was built against.

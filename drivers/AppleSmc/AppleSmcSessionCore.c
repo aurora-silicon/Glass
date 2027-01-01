@@ -718,6 +718,34 @@ int ntasi_smc_session_write_small(struct ntasi_smc_session *session,
                        &result);
 }
 
+int ntasi_smc_session_write_power_mode(struct ntasi_smc_session *session,
+                                       uint8_t count, bool low_power)
+{
+    uint8_t record[NTASI_SMC_POWER_MODE_SIZE] = {0x1d, 1};
+    uint64_t result;
+
+    if (session == NULL)
+        return NTASI_SMC_SESSION_ERR_ARGUMENT;
+    if (session->crashed)
+        return NTASI_SMC_SESSION_ERR_CRASHED;
+    if (!session->booted || !session->shmem_valid)
+        return NTASI_SMC_SESSION_ERR_NOT_BOOTED;
+
+    record[2] = count;
+    if (low_power) { /* 1.0f at byte 76; High Power, at byte 112, stays off */
+        record[78] = 0x80;
+        record[79] = 0x3f;
+    }
+    session->shmem_ops.write(session->opaque, session->shmem_address, 0,
+                             record, sizeof(record));
+
+    return smc_command(session,
+                       ntasi_smc_build_write_key(
+                           ntasi_smc_key_encode(NTASI_SMC_POWER_MODE_KEY),
+                           (uint8_t)sizeof(record)),
+                       &result);
+}
+
 int ntasi_smc_session_read(struct ntasi_smc_session *session,
                            uint32_t key, uint8_t size, uint8_t *out)
 {

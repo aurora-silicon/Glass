@@ -70,9 +70,14 @@ Provider = %ProviderName%
 ; 0.5.5.0: a battery that Windows was told is gone, because it asked for a
 ;          reading that had grown old in a deep sleep, comes back with the next
 ;          good pass and not only when the charge changes.
+; 0.5.5.1: run a 500 ms display-on fast probe of the charge/AC state keys
+;          between full polls (reusing the per-session width cache) so
+;          MagSafe/USB-C plug and unplug reach Windows within ~0.5 s instead
+;          of waiting up to 30 s, while keeping Modern Standby dark cadence
+;          and registry write throttling unchanged.
 ; 0.5.6.0: AppleSmcGpio can be replaced while Windows runs; the battery lets go
 ;          of it and finds the next one.
-DriverVer = 12/30/2026,0.5.6.0
+DriverVer = 01/01/2027,0.5.6.0
 CatalogFile = AppleSmcBattery.cat
 PnpLockdown = 1
 

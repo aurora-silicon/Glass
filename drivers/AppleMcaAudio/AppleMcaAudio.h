@@ -38,6 +38,7 @@
 #include "AppleMcaDmaCore.h"
 #include "AppleMcaIoctl.h"
 #include "AppleMcaRenderCore.h"
+#include "AppleMcaSocCore.h"
 #include "AppleMcaSpeakerDspCore.h"
 #include "AppleMcaSgv2Core.h"
 #include "AppleAtspCore.h"
@@ -81,11 +82,8 @@
 #define NTASI_MCA_RES_CAPTURE_SET  12u
 #define NTASI_MCA_RES_MAX          12u
 
-/* J316s shares the PMGR pages with other devices. Firmware describes those
- * mappings in _DSD and leaves them out of the exclusive _CRS resources. */
-#define NTASI_MCA_J316S_SOC                 0x6000u
-#define NTASI_MCA_J316S_PMGR_BASE           UINT64_C(0x28e580000)
-#define NTASI_MCA_J316S_PMGR_LENGTH         0x1000u
+/* J316s/T6001 shares GPIO and PMGR pages with other devices. Physical bases
+ * are resolved from live ADT first via ntasi_mca_resolve_j316s_shared_bases(). */
 #define NTASI_MCA_J316S_PS_SIO              0x180u
 #define NTASI_MCA_J316S_PS_SIO_CPU          0x188u
 #define NTASI_MCA_J316S_PS_SPI_P            0x1e8u
@@ -334,10 +332,10 @@ typedef struct _NTASI_MCA_TELEMETRY {
     ULONG  SyncgenStatus[NTASI_MCA_MAX_CLUSTERS];   /* REG_SYNCGEN_STATUS */
     ULONG  NcoCtrl[NTASI_MCA_MAX_CLUSTERS];         /* NCO REG_CTRL read-back */
     ULONG  AmpProbeMask;          /* bit N set if amp N answered on I2C */
-    UCHAR  AmpTemp[NTASI_TAS2764_J414S_AMP_COUNT];  /* page 0 reg 0x56 raw */
-    UCHAR  AmpLatchedFault[NTASI_TAS2764_J414S_AMP_COUNT]; /* reg 0x49 */
-    UCHAR  AmpDvcReadback[NTASI_TAS2764_J414S_AMP_COUNT];  /* reg 0x1a */
-    UCHAR  AmpGainReadback[NTASI_TAS2764_J414S_AMP_COUNT]; /* reg 0x03 */
+    UCHAR  AmpTemp[NTASI_TAS2764_MAX_AMPS];  /* page 0 reg 0x56 raw */
+    UCHAR  AmpLatchedFault[NTASI_TAS2764_MAX_AMPS]; /* reg 0x49 */
+    UCHAR  AmpDvcReadback[NTASI_TAS2764_MAX_AMPS];  /* reg 0x1a */
+    UCHAR  AmpGainReadback[NTASI_TAS2764_MAX_AMPS]; /* reg 0x03 */
     BOOLEAN ClkMuxWindowPresent;
     BOOLEAN RenderPermitted;
     BOOLEAN AmpsInitialised;
@@ -477,6 +475,16 @@ typedef struct _NTASI_MCA_ADAPTER {
     BOOLEAN             HardwareResourcesReady;
 
     ULONG               ClusterCount;
+    struct ntasi_mca_soc_inputs       SocInputs;
+    struct ntasi_mca_soc_desc         Soc;
+    struct ntasi_mca_adt_shared_bases AdtBases;
+    struct ntasi_mca_shared_bases     SharedBases;
+    BOOLEAN                           DsdSharedBasesPresent;
+    ULONG64                           DsdApGpioBase;
+    ULONG64                           DsdNubGpioBase;
+    ULONG64                           DsdPmgrBase;
+    ULONG                             DsdPmgrLength;
+    BOOLEAN             SocValidated;
     ULONG               PmgrWindowBaseOffset;
     BOOLEAN             PmgrWindowBaseFromAcpi;
     ULONG64             NcoRefHz;
@@ -492,9 +500,13 @@ typedef struct _NTASI_MCA_ADAPTER {
     ULONG               AdtChipId;
     CHAR                Board[NTASI_SGV2_BOARD_MAX];
     BOOLEAN             BoardValid;
+    BOOLEAN             SpeakerBoardVerified;
     const struct ntasi_tas2764_amp_desc *Tas2764Amps;
     ULONG               Tas2764AmpCount;
     struct ntasi_mca_capture_desc SenseDesc;
+    struct ntasi_mca_render_desc  RenderDesc;
+    struct ntasi_spksafe_globals  SafetyGlobals;
+    struct ntasi_spksafe_speaker_cfg SafetySpeakers[NTASI_SPKSAFE_SPEAKER_COUNT];
     UCHAR               UnitIdSha256[NTASI_SGV2_UNIT_ID_BYTES];
     BOOLEAN             UnitIdValid;
     ULONG               SpeakerId;
@@ -554,7 +566,6 @@ typedef struct _NTASI_MCA_ADAPTER {
     WDFSPINLOCK         CaptureLock;
     WDFWAITLOCK         DmaResourceLock;
     WDFTIMER            CaptureTimer;
-    WDFINTERRUPT        AdmacInterrupt;
     ULONG               AdmacIrqIndex;
     BOOLEAN             AdmacIrqConnected;
     volatile LONG       AdmacIrqEnabled;
@@ -637,6 +648,7 @@ typedef struct _NTASI_MCA_ADAPTER {
      * runs over it. */
     SHORT              *SenseBlock;
     ULONG               SenseBlockFrames;
+    ULONG               SenseBlockChannels;
     ULONG               SenseBlocksSubmitted;
     BOOLEAN             SafetyArmed;
 
@@ -674,18 +686,16 @@ typedef struct _NTASI_MCA_ADAPTER {
 static __forceinline const struct ntasi_tas2764_amp_desc *
 AppleMcaTas2764Amps(const NTASI_MCA_ADAPTER *Adapter)
 {
-    return (Adapter != NULL && Adapter->Tas2764Amps != NULL)
-               ? Adapter->Tas2764Amps
-               : ntasi_tas2764_j414s_amps;
+    return (Adapter != NULL) ? Adapter->Tas2764Amps : NULL;
 }
 
 static __forceinline ULONG
 AppleMcaTas2764AmpCount(const NTASI_MCA_ADAPTER *Adapter)
 {
-    return (Adapter != NULL && Adapter->Tas2764AmpCount != 0u &&
-            Adapter->Tas2764AmpCount <= NTASI_TAS2764_J414S_AMP_COUNT)
+    return (Adapter != NULL && Adapter->Tas2764Amps != NULL &&
+            Adapter->Tas2764AmpCount <= NTASI_TAS2764_MAX_AMPS)
                ? Adapter->Tas2764AmpCount
-               : NTASI_TAS2764_J414S_AMP_COUNT;
+               : 0u;
 }
 
 /* ---- AppleMcaHw.c: MMIO / PMGR / GPIO / I2C ---------------------------- */
@@ -725,7 +735,8 @@ NTSTATUS AppleMcaAmpOutputEnableAll(PNTASI_MCA_ADAPTER Adapter,
 NTSTATUS AppleMcaAmpOutputEnableT8103(PNTASI_MCA_ADAPTER Adapter);
 /* ACTIVE -> MUTE.  Takes no token, deliberately. */
 NTSTATUS AppleMcaAmpOutputDisableAll(PNTASI_MCA_ADAPTER Adapter);
-/* Caller holds HwLock. A failed mute enters the hardware fault path. */
+/* Caller holds HwLock. Unified mute (TAS5770L + SN012776) at DVC_LOCKED. */
+NTSTATUS AppleMcaAmpMuteLocked(PNTASI_MCA_ADAPTER Adapter);
 NTSTATUS AppleMcaAmpMuteT8103Locked(PNTASI_MCA_ADAPTER Adapter);
 /* Caller holds HwLock and has validated the J313 audible grant. */
 NTSTATUS AppleMcaAmpApplyT8103CeilingLocked(PNTASI_MCA_ADAPTER Adapter);
@@ -806,6 +817,7 @@ NTSTATUS AppleMcaDmaConnectRenderPort(PNTASI_MCA_ADAPTER Adapter,
                                       PNTASI_MCA_RENDER Ren,
                                       struct ntasi_mca_render_auth Auth);
 NTSTATUS AppleMcaDmaConnectRenderPortT8103(PNTASI_MCA_ADAPTER Adapter);
+VOID     AppleMcaDmaDisconnectRenderPortLocked(PNTASI_MCA_ADAPTER Adapter);
 VOID     AppleMcaDmaDisconnectRenderPortT8103(PNTASI_MCA_ADAPTER Adapter);
 /* Takes no token.  Silencing must never depend on being allowed to drive. */
 VOID     AppleMcaDmaStopRender(PNTASI_MCA_ADAPTER Adapter);
@@ -823,7 +835,8 @@ VOID     AppleMcaRenderStop(PNTASI_MCA_ADAPTER Adapter);
 NTSTATUS AppleMcaHeadphoneStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate);
 VOID     AppleMcaHeadphoneStop(PNTASI_MCA_ADAPTER Adapter);
 VOID     AppleMcaWakeCaptureTimer(PNTASI_MCA_ADAPTER Adapter);
-/* Sync T8103 hardware pin/amp audible state with the speakerguardd v2 lease (PASSIVE_LEVEL). */
+/* Sync hardware pin/amp audible state with the speakerguardd v2 lease (PASSIVE_LEVEL). */
+NTSTATUS AppleMcaRenderSyncAudible(PNTASI_MCA_ADAPTER Adapter);
 NTSTATUS AppleMcaRenderSyncAudibleT8103(PNTASI_MCA_ADAPTER Adapter);
 /* Called from AppleMcaDmaQueueRenderPeriod with CaptureLock held. */
 VOID     AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
@@ -880,19 +893,26 @@ VOID     AppleMcaAcxNotifyJackState(PNTASI_MCA_ADAPTER Adapter);
 VOID     AppleMcaAcxDeliverLocked(PNTASI_MCA_ADAPTER Adapter, const VOID *Frames,
                                   ULONG FrameCount);
 
-static __forceinline ULONG AppleMcaSpeakerSdzPin(PNTASI_MCA_ADAPTER Adapter)
+static __forceinline BOOLEAN AppleMcaGetSpeakerSdzPin(const NTASI_MCA_ADAPTER *Adapter,
+                                                      ULONG *OutPin)
 {
-    if (Adapter->IsT8103)
-        return NTASI_MCA_T8103_GPIO_SPEAKER_RESET;
-    if (Adapter->J316s)
-        return NTASI_MCA_J316S_GPIO_SPEAKER_SDZ;
-    if (Adapter->SpeakerSdzGpioFromAcpi)
-        return Adapter->SpeakerSdzGpio;
-    if (Adapter->IsT6031)
-        return NTASI_MCA_T6031_GPIO_SPEAKER_SDZ;
-    if (Adapter->IsT6030)
-        return NTASI_MCA_T6030_GPIO_SPEAKER_SDZ;
-    return NTASI_MCA_GPIO_SPEAKER_SDZ;
+    if (Adapter == NULL || OutPin == NULL || !Adapter->SocValidated ||
+        !Adapter->Soc.speaker_sdz_gpio_valid) {
+        return FALSE;
+    }
+    *OutPin = Adapter->Soc.speaker_sdz_gpio;
+    return TRUE;
+}
+
+static __forceinline NTSTATUS AppleMcaSetSpeakerSdz(PNTASI_MCA_ADAPTER Adapter,
+                                                    BOOLEAN High)
+{
+    ULONG pin = 0u;
+
+    if (!AppleMcaGetSpeakerSdzPin(Adapter, &pin)) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    return AppleMcaGpioSetOutput(Adapter, pin, High);
 }
 
 /* ---- AppleMcaAudio.c: KMDF plumbing ------------------------------------ */

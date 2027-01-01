@@ -82,9 +82,11 @@ Provider = %ProviderName%
 ;   unanswered keeps the SMC from going idle for a SoC sleep.
 ; 0.7.14.0: a charge limit no longer switches the forced discharge on, and the
 ;   last one set in Windows is put back after a restart.
-; 0.7.15.0: replaced while Windows runs, the driver goes on with the running SMC,
+; 0.7.15.0: add diagnostic function SET_POWER_MODE (zETM low-power notice) for
+;   AppleCpuFreqPep power budgets.
+; 0.7.16.0: replaced while Windows runs, the driver goes on with the running SMC,
 ;   which says HELLO only once.
-DriverVer = 12/30/2026,0.7.15.0
+DriverVer = 01/01/2027,0.7.16.0
 CatalogFile = AppleSmcGpio.cat
 PnpLockdown = 1
 

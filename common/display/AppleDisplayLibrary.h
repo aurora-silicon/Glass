@@ -30,6 +30,18 @@ NTSTATUS AppleDisplayLibrarySetResourceInventory(
 NTSTATUS AppleDisplayLibrarySetDirectResourceInventory(
     PAPPLE_DISPLAY_DEVICE Device, const struct asi_direct_range *Memory, SIZE_T Count);
 
+#if APPLE_DISPLAY_DIRECT_SESSION
+#include "AppleDisplayDirectSessionPlatform.h"
+
+/* A driver update without a restart: the stopped display's session leaves this
+ * driver (AppleDisplayDirectOwnerRelease), and the next StartDevice adopts one
+ * instead of probing and starting the DCP. In must stay valid until then. */
+NTSTATUS AppleDisplayLibraryHandoverRelease(
+    _Out_ PAPPLE_DISPLAY_DIRECT_HANDOVER Out);
+VOID AppleDisplayLibraryHandoverAccept(
+    _In_ const APPLE_DISPLAY_DIRECT_HANDOVER *In);
+#endif
+
 /* Phase-one stop: blocks Map/Present and obtains the panel-off + RTKit
  * retirement barrier without releasing paired DART mappings.  The owner then
  * UnmapScanout's every handle and calls AppleDisplayLibraryStopDevice. */

@@ -330,7 +330,8 @@ int ntasi_dart_resume_restore(
         poll_attempts > NTASI_DART_T8110_MAX_POLL_ATTEMPTS)
         return NTASI_DART_T8110_DOMAIN_ERR_ARGUMENT;
 
-    if (variant == NTASI_DART_VARIANT_T8110) {
+    if (variant == NTASI_DART_VARIANT_T8110 ||
+        variant == NTASI_DART_VARIANT_T8110_V2) {
         uint32_t protect = 0u;
         uint32_t encoded_ttbr = 0u;
         uint32_t ttbr = 0u;
@@ -372,7 +373,10 @@ int ntasi_dart_resume_restore(
 
         stream_word_off = NTASI_DART_T8110_STREAM_ENABLE_OFFSET + (sid / 32u) * 4u;
         stream_mask = 1u << (sid % 32u);
-        flush_cmd = (1u << 8) | (sid & 0xffu);
+        flush_cmd = (1u << 8) | (sid & 0xffu) |
+                    (variant == NTASI_DART_VARIANT_T8110_V2
+                         ? NTASI_DART_T8110_TLB_COMMAND_V2
+                         : 0u);
 
         status = resume_write32(io, write_permitted, stream_word_off, stream_mask);
         if (status != NTASI_DART_T8110_DOMAIN_OK)
@@ -413,28 +417,55 @@ int ntasi_dart_resume_restore(
         return NTASI_DART_T8110_DOMAIN_ERR_TIMEOUT;
     }
 
-    if (variant == NTASI_DART_VARIANT_T8020) {
+    if (variant == NTASI_DART_VARIANT_T8020 ||
+        variant == NTASI_DART_VARIANT_T6000) {
         uint32_t tcr_off;
         uint32_t ttbr_off;
+        uint32_t ttbr = 0u;
         uint32_t encoded_ttbr;
+        uint32_t config = 0u;
+        uint32_t enabled_streams = 0u;
+        uint32_t sid_mask;
         uint32_t cmd = 0u;
+        uint32_t max_pa_bits =
+            (variant == NTASI_DART_VARIANT_T8020) ? 36u : 42u;
 
-        if (sid >= 16u || (l1_physical & 0xfffu) != 0u ||
-            (l1_physical >> 12) > 0x7fffffffu)
+        if (sid >= 16u || (l1_physical & 0xfffu) != 0u)
             return NTASI_DART_T8110_DOMAIN_ERR_ARGUMENT;
+        if ((l1_physical >> max_pa_bits) != 0u ||
+            (l1_physical >> 12) > 0x7fffffffu)
+            return NTASI_DART_T8110_DOMAIN_ERR_RANGE;
 
         tcr_off = NTASI_DART_T8020_TCR_BASE_OFFSET + sid * 4u;
         ttbr_off = NTASI_DART_T8020_TTBR_BASE_OFFSET + sid * 16u;
+        encoded_ttbr = (uint32_t)(l1_physical >> 12) | NTASI_DART_T8020_TTBR_VALID;
+        sid_mask = 1u << sid;
 
         status = io_read32(io, tcr_off, &tcr);
         if (status != NTASI_DART_T8110_DOMAIN_OK)
             return status;
+        status = io_read32(io, ttbr_off, &ttbr);
+        if (status != NTASI_DART_T8110_DOMAIN_OK)
+            return status;
+        status = io_read32(io, NTASI_DART_T8020_ENABLED_STREAMS_OFFSET,
+                           &enabled_streams);
+        if (status != NTASI_DART_T8110_DOMAIN_OK)
+            return status;
 
-        /* Warm S0ix: T8020 TRANSLATE_ENABLE (BIT(7)) is still set; leave untouched. */
-        if ((tcr & NTASI_DART_T8020_TCR_TRANSLATE_ENABLE) != 0u)
+        /* Warm S0ix: TRANSLATE_ENABLE (BIT(7)), TTBR, AND ENABLED_STREAMS bit
+         * are all intact; leave untouched with zero writes. */
+        if ((tcr & NTASI_DART_T8020_TCR_TRANSLATE_ENABLE) != 0u &&
+            ttbr == encoded_ttbr &&
+            (enabled_streams & sid_mask) != 0u) {
             return NTASI_DART_T8110_DOMAIN_OK;
+        }
 
-        encoded_ttbr = (uint32_t)(l1_physical >> 12) | NTASI_DART_T8020_TTBR_VALID;
+        /* Refuse writes if CONFIG.LOCK (bit 15) is set. */
+        status = io_read32(io, NTASI_DART_T8020_CONFIG_OFFSET, &config);
+        if (status != NTASI_DART_T8110_DOMAIN_OK)
+            return status;
+        if ((config & NTASI_DART_T8020_CONFIG_LOCK) != 0u)
+            return NTASI_DART_T8110_DOMAIN_ERR_PROTECTED;
 
         status = io_barrier(io);
         if (status != NTASI_DART_T8110_DOMAIN_OK)
@@ -449,13 +480,20 @@ int ntasi_dart_resume_restore(
         if (status != NTASI_DART_T8110_DOMAIN_OK)
             return status;
 
+        /* Sibling-preserving RMW on shared ENABLED_STREAMS (0xfc). */
+        status = resume_write32(io, write_permitted,
+                                NTASI_DART_T8020_ENABLED_STREAMS_OFFSET,
+                                enabled_streams | sid_mask);
+        if (status != NTASI_DART_T8110_DOMAIN_OK)
+            return status;
+
         status = io_barrier(io);
         if (status != NTASI_DART_T8110_DOMAIN_OK)
             return status;
 
         status = resume_write32(io, write_permitted,
                                 NTASI_DART_T8020_STREAM_SELECT_OFFSET,
-                                1u << sid);
+                                sid_mask);
         if (status != NTASI_DART_T8110_DOMAIN_OK)
             return status;
 

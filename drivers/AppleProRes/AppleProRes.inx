@@ -1,0 +1,63 @@
+; SPDX-License-Identifier: MIT
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+DriverVer   = 01/01/2027,0.3.0.0
+CatalogFile = AppleProRes.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleProRes.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleProRes.DeviceDesc% = AppleProRes_Install, ACPI\AURAPRS0
+%AppleProRes.DeviceDesc% = AppleProRes_Install, ROOT\AURAPRS0
+
+[AppleProRes_Install.NT]
+CopyFiles = DriverCopyFiles
+
+[DriverCopyFiles]
+AppleProRes.sys
+
+[AppleProRes_Install.NT.HW]
+AddReg = AppleProRes_Security_AddReg
+
+[AppleProRes_Security_AddReg]
+; Base PDO security (driver also applies LPAC S-1-15-2-2 DACL to FDO and PDO at runtime).
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(A;;GRGW;;;AC)"
+
+[AppleProRes_Install.NT.Services]
+AddService = AppleProRes, %SPSVCINST_ASSOCSERVICE%, AppleProRes_Service
+
+[AppleProRes_Service]
+DisplayName   = %AppleProRes.ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\AppleProRes.sys
+
+[AppleProRes_Install.NT.Wdf]
+KmdfService = AppleProRes, AppleProRes_Wdf
+
+[AppleProRes_Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE  = 0x00000002
+ProviderName            = "Aurora Silicon"
+ManufacturerName        = "Aurora Silicon"
+DiskName                = "Aurora Silicon Apple ProRes Driver Disk"
+AppleProRes.DeviceDesc  = "Apple Hardware ProRes Engine"
+AppleProRes.ServiceDesc = "Apple Hardware ProRes Engine Driver"

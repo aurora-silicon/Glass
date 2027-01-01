@@ -302,6 +302,18 @@ enum ntasi_smc_charge_state
 ntasi_smc_battery_charge_state(const struct ntasi_smc_battery_sample *sample);
 
 /*
+ * Derive only the Windows BATTERY_STATUS.PowerState bitmask (ON_LINE,
+ * CHARGING, DISCHARGING, CRITICAL) from the charge-state and adapter keys.
+ * Shared with ntasi_smc_battery_derive() so a lightweight fast probe sees the
+ * exact same transitions as a full catalogue sweep.  If `warnings_out` is
+ * non-NULL, sets NTASI_SMC_BATTERY_WARN_AC_DERIVED when CHIS is absent and
+ * CHCE supplied POWER_ON_LINE.
+ */
+uint32_t ntasi_smc_battery_derive_power_state(
+    const struct ntasi_smc_battery_sample *sample,
+    uint16_t *warnings_out);
+
+/*
  * mAh x mV / 1000 -> mWh, saturating rather than wrapping.  Windows treats
  * 0xFFFFFFFF as "unknown", so the saturation ceiling stops one short of it.
  */

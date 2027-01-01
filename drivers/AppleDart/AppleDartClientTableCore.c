@@ -44,31 +44,37 @@ _Static_assert(NTASI_DART_PTE_OFFSET_SHIFT == 14u &&
                    NTASI_DART_PAGE_SIZE == 0x4000u,
                "DART granule must be the 16 KiB the handoff descriptor names");
 
-int ntasi_dart_client_table_l1_entry(uint64_t client_l2_physical,
-                                     uint64_t *entry)
+int ntasi_dart_client_table_l1_entry_for_params(
+    const struct ntasi_dart_params *params, uint64_t client_l2_physical,
+    uint64_t *entry)
 {
     uint64_t encoded;
     int status;
 
-    if (entry == NULL)
+    if (params == NULL || entry == NULL)
         return NTASI_DART_CLIENT_TABLE_ERR_ARGUMENT;
     if ((client_l2_physical & (NTASI_DART_PAGE_SIZE - 1u)) != 0u)
         return NTASI_DART_CLIENT_TABLE_ERR_ALIGN;
 
-    /*
-     * ntasi_dart_pte_encode() already ORs in ntasi_dart_params_t8110.pte_flags,
-     * which is SP_END(0xfff) | VALID -- byte-for-byte what m1n1's
-     * wlan_encode_pte() produces. See the header for why a table descriptor
-     * deliberately carries the subpage field here.
-     */
-    status = ntasi_dart_pte_encode(&ntasi_dart_params_t8110, client_l2_physical,
-                                   0, &encoded);
+    status = ntasi_dart_pte_encode(params, client_l2_physical, 0, &encoded);
     if (status != NTASI_DART_OK)
         return status == NTASI_DART_ERR_ALIGN
                    ? NTASI_DART_CLIENT_TABLE_ERR_ALIGN
                    : NTASI_DART_CLIENT_TABLE_ERR_RANGE;
+    /* Preserve m1n1's wlan_encode_pte (SP_END | OFFSET | VALID) for T8110
+     * J414s handoff parity; for T8020/T6000/Gen3 strip leaf-only flags
+     * (specifically T8020 DISABLE_SP bit 1) so L1 table PTEs carry VALID only. */
+    if (params != &ntasi_dart_params_t8110)
+        encoded = (encoded & params->offset_mask) | NTASI_DART_PTE_VALID;
     *entry = encoded;
     return NTASI_DART_CLIENT_TABLE_OK;
+}
+
+int ntasi_dart_client_table_l1_entry(uint64_t client_l2_physical,
+                                     uint64_t *entry)
+{
+    return ntasi_dart_client_table_l1_entry_for_params(
+        &ntasi_dart_params_t8110, client_l2_physical, entry);
 }
 
 int ntasi_dart_client_table_entry_index(uint64_t iova, size_t *index)
@@ -115,16 +121,16 @@ static int resolve_range(uint64_t iova, uint64_t length, size_t *first,
     return NTASI_DART_CLIENT_TABLE_OK;
 }
 
-int ntasi_dart_client_table_publish(uint64_t *client_l2, uint64_t iova,
-                                    uint64_t physical, uint64_t length,
-                                    uint64_t pte_extra_flags)
+int ntasi_dart_client_table_publish_for_params(
+    const struct ntasi_dart_params *params, uint64_t *client_l2, uint64_t iova,
+    uint64_t physical, uint64_t length, uint64_t pte_extra_flags)
 {
     size_t first = 0u;
     size_t pages = 0u;
     size_t index;
     int status;
 
-    if (client_l2 == NULL)
+    if (params == NULL || client_l2 == NULL)
         return NTASI_DART_CLIENT_TABLE_ERR_ARGUMENT;
     if ((physical & (NTASI_DART_PAGE_SIZE - 1u)) != 0u)
         return NTASI_DART_CLIENT_TABLE_ERR_ALIGN;
@@ -144,7 +150,7 @@ int ntasi_dart_client_table_publish(uint64_t *client_l2, uint64_t iova,
         uint64_t pte = 0u;
 
         status = ntasi_dart_pte_encode(
-            &ntasi_dart_params_t8110,
+            params,
             physical + (uint64_t)index * NTASI_DART_PAGE_SIZE,
             pte_extra_flags, &pte);
         if (status != NTASI_DART_OK) {
@@ -161,6 +167,15 @@ int ntasi_dart_client_table_publish(uint64_t *client_l2, uint64_t iova,
         client_l2[first + index] = pte;
     }
     return NTASI_DART_CLIENT_TABLE_OK;
+}
+
+int ntasi_dart_client_table_publish(uint64_t *client_l2, uint64_t iova,
+                                    uint64_t physical, uint64_t length,
+                                    uint64_t pte_extra_flags)
+{
+    return ntasi_dart_client_table_publish_for_params(
+        &ntasi_dart_params_t8110, client_l2, iova, physical, length,
+        pte_extra_flags);
 }
 
 int ntasi_dart_client_table_retract(uint64_t *client_l2, uint64_t iova,

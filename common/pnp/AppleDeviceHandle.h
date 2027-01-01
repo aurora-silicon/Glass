@@ -45,6 +45,10 @@
 #include <ntddk.h>
 #endif
 
+#ifndef _In_opt_
+#define _In_opt_
+#endif
+
 struct _APPLE_DEVICE_HANDLE;
 
 /* PASSIVE_LEVEL, with the lock held: it calls nothing in this file. */
@@ -207,7 +211,7 @@ static __inline NTSTATUS
 AppleDeviceHandleOpenName(
     _Inout_ PAPPLE_DEVICE_HANDLE Device,
     _In_ PDRIVER_OBJECT DriverObject,
-    _In_ PUNICODE_STRING Name,
+    _In_ UNICODE_STRING *Name,
     _In_ ACCESS_MASK Access)
 {
     OBJECT_ATTRIBUTES attrs;

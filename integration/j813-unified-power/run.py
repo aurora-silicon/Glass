@@ -21,8 +21,9 @@ AgxwTdrTransientOwnerMask, AgxwQuiesceGpuDmaFailStop, AgxwSetPowerState,
 AgxwStopDeviceAndReleasePostDisplayOwnership, AgxwUnload, AgxwCommitVidPn,
 AgxwPresentDdi, AgxwSetVidPnSourceAddressDdi;
 AppleAgxWddm.h AgxwIsUnifiedOwner, AgxwUsesAgx3Backend, AgxwNoteFirmwareDownAt,
-the KMD wait helpers; AppleAgxWddmUnifiedGpu.c AgxwG17OnPowerState,
-AgxwG17SessionStopRetained, AgxwG17SessionSuspendGpuOffLocked,
+the KMD wait helpers; AppleAgxWddmUnifiedGpu.c AgxwG17OnPowerState, AgxwG17IrqSilence,
+AgxwG17DrainHaltedMailboxes and AgxwG17SynchronizedDrainHwOnly,
+AgxwG17SessionStopRetained, AgxwG17SessionSuspendLocked,
 AgxwG17ConsumeUnifiedArm and the arm/IRQ statuses; AppleAgxWddmUnifiedRender.c
 AgxwG17RenderSuspend; agxw_agx3_boot.c's retained stop and GPU-off (stop_confirm,
 on_power_state, PMGR_GFX/PMGR_GPX power_off_domain); AppleDisplay.c +
@@ -83,7 +84,8 @@ FAILED_START = ["failed_start_remove_" + s for s in ("arm_stuck", "marker", "poo
                                                      "queues", "dcp_start", "source_count",
                                                      "flip_start")]
 HARD_SHUTDOWN = ["shutdown_d3_shutdown", "shutdown_d3_shutdown_reset"]
-POWER_OFF_CASES = HARD_SHUTDOWN + ["shutdown_d3_shutdown_off", "sleep_d3_hibernate"]
+POWER_OFF_CASES = ["shutdown_d3_shutdown", "shutdown_d3_reset_t6050",
+                   "shutdown_d3_shutdown_off", "sleep_d3_hibernate"]
 SHUTDOWN = HARD_SHUTDOWN + ["shutdown_d3_shutdown_off"]
 M1_CASES = set(FAILED_START)
 GUARD = "(Adapter->J813UnifiedArmConsumed && !Adapter->J813UnifiedShown)"
@@ -185,15 +187,47 @@ MUTANTS = {
         "AppleAgxWddm.c", "        AgxwUnifiedWriteRemoveRecord(adapter);\n", "        (VOID)0;\n",
         ["boot157_unarmed_then_armed", "boundary_armed_admission_refused",
          "before_arm_remove_profile_failure", "before_arm_remove_arm_gone_at_consumption"]),
-    # M2: hard shutdown skips GPU power-off (passes FALSE to AgxwG17RenderSuspend),
+    # M2: hard shutdown takes the warm D3 path,
     # leaving G17 ASCs running, G17IrqArmed armed, and PMGR_GFX powered on.
     "m2_hard_shutdown_skips_gpu_off": (
         "AppleAgxWddm.c",
-        "                    (VOID)AgxwG17RenderSuspend(adapter, TRUE);\n"
-        "                    AgxwG17RenderStopThermal(adapter);",
-        "                    (VOID)AgxwG17RenderSuspend(adapter, FALSE);\n"
-        "                    AgxwG17RenderStopThermal(adapter);",
+        "                    (VOID)AgxwG17RenderSuspend(adapter, ActionType);\n"
+        "                    (VOID)AgxwG17RenderStopThermal(adapter);",
+        "                    (VOID)AgxwG17RenderSuspend(adapter, PowerActionNone);\n"
+        "                    (VOID)AgxwG17RenderStopThermal(adapter);",
         HARD_SHUTDOWN),
+    "m2_reset_disarms_live_mailbox": (
+        "AppleAgxWddmUnifiedGpu.c",
+        "        agxw_agx3_boot_retains_mailbox_on_reset(&p->boot))",
+        "        FALSE)",
+        ["shutdown_d3_shutdown_reset", "shutdown_d3_reset_j704"]),
+    "m2_reset_skips_fifo_drain": (
+        "AppleAgxWddmUnifiedGpu.c",
+        "            AgxwG17DrainHaltedMailboxes(Adapter, 3u);",
+        "            (VOID)0;",
+        ["restart_pending_rx", "restart_busy_rx"]),
+    "m2_reset_leaves_work_armed": (
+        "AppleAgxWddm.c",
+        "                        AgxwG17SessionRetainsMailboxOnReset(adapter) &&",
+        "                        FALSE &&",
+        ["restart_still_running", "shutdown_d3_render_busy"]),
+    "m2_reset_skips_second_proof": (
+        "AppleAgxWddmUnifiedGpu.c",
+        "agxw_agx3_boot_stop_for_reset(&p->boot)",
+        "agxw_g17_boot_stop_retained(&p->boot)",
+        ["restart_late_idle", "restart_already_faulted"]),
+    "m2_reset_retains_other_soc": (
+        "AppleAgxWddmUnifiedGpu.c",
+        "        agxw_agx3_boot_retains_mailbox_on_reset(&p->boot))",
+        "        TRUE)",
+        ["shutdown_d3_reset_t6050"]),
+    # The GPU goes off without telling the memory speed floor, which then stays up.
+    "m2_floor_not_told": (
+        "AppleAgxWddmUnifiedGpu.c",
+        "    if (p->memory_floor != NULL)\n        p->memory_floor->Report(AppleMemoryFloorGpu, false);\n"
+        "    if (p->pmc.raised)\n        (VOID)agxw_g17_pmc_restore(&p->pmc);\n    p->boot.suspended_off = 1u;",
+        "    if (p->pmc.raised)\n        (VOID)agxw_g17_pmc_restore(&p->pmc);\n    p->boot.suspended_off = 1u;",
+        POWER_OFF_CASES),
     # M2: agx3_boot_gpu_off skips on_power_state(0) before cutting PMGR_GFX,
     # leaving hardware I2A FIFOs undrained and G17IrqArmed armed across power-off.
     "m2_on_power_state_skipped": (
@@ -233,6 +267,39 @@ MUTANTS = {
         "if (AppleDisplayDirectOwnerActive()) {\n        /* J813 gate 6: the internal panel's",
         "if (0) {\n        /* J813 gate 6: the internal panel's",
         ["monitor_off_on_control_no_external"]),
+    # Update: a worker that did not end is not asked about.
+    "update_worker_ignored": (
+        "AppleAgxWddm.c", "        if (!AgxwG17RenderStopThermal(Adapter))\n            AgxwHandoverAbandon(Adapter);",
+        "        (VOID)AgxwG17RenderStopThermal(Adapter);", ["handover_worker_stuck"]),
+    # Update: the stop does not wait until finished work is reported, or waits for ever.
+    "update_report_not_awaited": (
+        "AppleAgxWddm.c", "if (ready && AgxwG17RenderFencesOutstanding(Adapter)) {", "if (0) {", ["handover_report_owed"]),
+    "update_report_without_limit": (
+        "AppleAgxWddm.c", "ready = now - reportStart >= AGXW_STOP_REPORT_100NS;", "ready = FALSE;", ["handover_report_never"]),
+    # Update: long work uses up the time for its report, or the report the time for the work.
+    "update_report_counted_from_the_start": (
+        "AppleAgxWddm.c", "ready = now - reportStart >=", "ready = now - wait.start_100ns >=", ["handover_report_after_long_work"]),
+    "update_report_within_the_work_limit": (
+        "AppleAgxWddm.c", "                    wait.deadline_100ns += AGXW_STOP_REPORT_100NS;\n", "", ["handover_report_never_at_the_limit"]),
+    # Update: the firmware is stopped although the next driver needs it.
+    "update_stops_firmware": (
+        "AppleAgxWddm.c", "        if (!AgxwHandoverHold(Adapter) &&\n", "        (VOID)AgxwHandoverHold(Adapter);\n        if (1 &&\n",
+        ["handover_twice"]),
+    # Update: a stop that failed leaves the plan standing.
+    "update_plan_after_failed_stop": (
+        "AppleAgxWddm.c", "Failed:\n    AgxwHandoverAbandon(Adapter);\n", "Failed:\n", ["handover_flip_busy"]),
+    # Update: the once-per-boot marker refuses the driver that starts nothing.
+    "update_marker_refuses": (
+        "AppleAgxWddm.c", "AgxwClaimStartDeviceMarker() && adapter->Handover == NULL",
+        "AgxwClaimStartDeviceMarker()", ["handover_twice"]),
+    # Update: the next driver starts the firmware a second time.
+    "update_boots_again": (
+        "AppleAgxWddm.c", "status = adapter->Handover != NULL ? AgxwG17SessionAdopt(adapter, &adapter->Handover->Gpu)",
+        "status = 0 ? AgxwG17SessionAdopt(adapter, &adapter->Handover->Gpu)", ["handover_twice"]),
+    # Update: a driver that was given the hardware and was refused is torn down.
+    "update_refused_start_torn_down": (
+        "AppleAgxWddm.c", "Adapter->J813UnifiedKept || Adapter->Handover != NULL ||", "Adapter->J813UnifiedKept ||",
+        ["handover_start_refused"]),
 }
 
 
@@ -296,7 +363,8 @@ static const struct agxw_boot_backend_ops g_g15_boot_ops, g_g14_v27_2_boot_ops,
 """)
     parts.extend(fn(bt, name) for name in (
         "agxw_boot_backend_for_config", "agxw_boot_ops",
-        "agxw_g17_boot_stop_retained", "agxw_g17_boot_gpu_off",
+        "agxw_agx3_boot_retains_mailbox_on_reset",
+        "agxw_g17_boot_stop_retained", "agxw_agx3_boot_stop_for_reset", "agxw_g17_boot_gpu_off",
     ))
     return parts
 
@@ -340,6 +408,7 @@ def extract(src):
     parts += [fn(src["AppleAgxWddmUnified.c"], n) for n in ("AgxwUnifiedReadParameter",
                                                            "AgxwUnifiedRamOverlap",
                                                            "AgxwUnifiedIdentity",
+                                                           "AgxwUnifiedReadArms",
                                                            "AgxwUnifiedPreflight")]
 
     parts += extract_boot_ops(src["agxw_agx3_boot.c"])
@@ -348,9 +417,16 @@ def extract(src):
               mac(g, "AGXW_G17_STATUS_NOT_ARMED"),
               mac(g, "AGXW_G17_STATUS_ARM_STUCK"),
               mac(g, "AGXW_G17_IRQ_HELD"),
+              mac(g, "AGXW_G17_I2A_CONTROL"), mac(g, "AGXW_G17_I2A_EMPTY"),
+              mac(g, "AGXW_G17_I2A_RECV0"), mac(g, "AGXW_G17_I2A_RECV1"),
+              fn(g, "AgxwG17IrqSilence"),
+              fn(g, "AgxwG17SynchronizedDrainHwOnly"),
+              fn(g, "AgxwG17DrainHaltedMailboxes"),
               fn(g, "AgxwG17OnPowerState"),
+              fn(g, "AgxwG17SessionStopRetainedNow"),
               fn(g, "AgxwG17SessionStopRetained"),
-              fn(g, "AgxwG17SessionSuspendGpuOffLocked")]
+              fn(g, "AgxwG17SessionRetainsMailboxOnReset"),
+              fn(g, "AgxwG17SessionSuspendLocked")]
     if "static volatile LONG AgxwUnifiedImagePinned;" in g:
         parts += ["static volatile LONG AgxwUnifiedImagePinned;",
                   fn(g, "AgxwUnifiedPinImageUntilReboot")]
@@ -368,6 +444,7 @@ def extract(src):
                   fn(k, "AgxwUnifiedWriteRemoveRecord")]
     else:  # the tree before M1
         parts += ["static VOID AgxwUnifiedWriteRemoveRecord(PAGXW_ADAPTER a) { (void)a; }"]
+    parts += [mac(k, "AGXW_STOP_REPORT_100NS")]
     if "#define AGXW_UNIFIED_KEPT_RELEASE_POST_STATUS" in k:
         parts += [mac(k, "AGXW_UNIFIED_KEPT_RELEASE_POST_STATUS")]
     else:  # trees before commit B
@@ -574,7 +651,7 @@ def main():
                    "translated resource list + 2 G17 interrupts built from agxw_agx3_boot.h "
                    "and AppleDisplayDirectCore.h constants.",
                    "G17 hard shutdown / Fast Startup / Hibernate run actual AgxwSetPowerState, "
-                   "AgxwG17RenderSuspend, AgxwG17SessionSuspendGpuOffLocked, agxw_g17_boot_gpu_off "
+                   "AgxwG17RenderSuspend, AgxwG17SessionSuspendLocked, agxw_g17_boot_gpu_off "
                    "(agx3_boot_gpu_off -> stop_confirm -> AgxwG17OnPowerState -> power_off_domain).",
                    "The owner's swaps (asi_direct_external_panel_power / asi_direct_owner_panel_power) "
                    "are recorded at the session boundary, not run on DCP silicon.",

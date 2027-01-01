@@ -511,6 +511,9 @@ static const struct agxw_g14v27_reg_entry g14v27_t6022_registers[21] = {
     {44u, 1u, UINT64_C(0xe08000),     0x8000u,  1u, UINT64_C(0),        0u,                0u},
 };
 
+/* PMGR bank & offset sentinel for G13/G14 chip specs. */
+#define G14V27_PMGR_OFF_NONE UINT32_C(0xffffffff)
+
 /* Per-SoC hardware configuration for G13/G14 v27.2 backend (T8103/T8112/T600x/T602x). */
 struct agxw_g14v27_chip_spec {
     uint32_t chip_id;
@@ -534,6 +537,22 @@ struct agxw_g14v27_chip_spec {
     uint64_t fast_sensor_mask_alt[2];
     uint64_t sram_offset;    /* 0 = none; 0xd60000 on LAYOUT_G14X */
     uint32_t sram_size;      /* 0 = none; 0x20000 on LAYOUT_G14X */
+    uint32_t min_sram_mv;
+    uint32_t csafr_min_sram_mv;
+    uint32_t default_max_power_mw;
+    uint32_t pwr_sample_ms;
+    uint32_t pwr_sample_aic_clks;
+    uint32_t has_power_zone0;
+    uint32_t pz0_target;
+    uint32_t pz0_offset;
+    uint32_t pz0_filter_tc;
+    uint64_t pmgr_base;
+    uint32_t pmgr_size;
+    uint32_t pmgr_gfx_off;
+    uint64_t pmgr_prereq_base;
+    uint32_t pmgr_prereq_size;
+    uint32_t pmgr_prereq_off;  /* G14V27_PMGR_OFF_NONE = none */
+    uint32_t pmgr_prereq2_off; /* G14V27_PMGR_OFF_NONE = none (same page as pmgr_prereq_base) */
     uint32_t pad0;
     const struct agxw_g14v27_reg_entry *regs;
 };
@@ -550,35 +569,50 @@ static inline const struct agxw_g14v27_chip_spec *agxw_g14v27_chip_lookup(uint32
             0x8103u, 4u, 2u, G14V27_GPU_CORE_G13G, 40u, 1u, 1u, 8u,
             0xa041u, 0x7f80u, 1278u, 0u, 1u, 14u,
             UINT64_C(0x204000000), G14V27_T8103_WRITABLE_MASK, UINT64_C(1),
-            {UINT64_C(0x12), 0u}, {UINT64_C(0x12), 0u}, 0u, 0u, 0u,
+            {UINT64_C(0x12), 0u}, {UINT64_C(0x12), 0u}, 0u, 0u,
+            850u, 850u, 19551u, 8u, 192000u, 1u, 30000u, 100u, 6875u,
+            UINT64_C(0x23b700000), 0x1000u, 0x3f8u,
+            UINT64_C(0x23b700000), 0x1000u, 0x3d8u, G14V27_PMGR_OFF_NONE, 0u,
             g14v27_t8103_registers
         },
         {
             0x8112u, 5u, 2u, G14V27_GPU_CORE_G14G, 40u, 1u, 1u, 10u,
             0xa041u, 0x10000u, 1398u, 0u, 1u, 15u,
             UINT64_C(0x204000000), G14V27_T8112_WRITABLE_MASK, UINT64_C(1),
-            {UINT64_C(0x6800), 0u}, {UINT64_C(0x6800), 0u}, 0u, 0u, 0u,
+            {UINT64_C(0x6800), 0u}, {UINT64_C(0x6800), 0u}, 0u, 0u,
+            780u, 780u, 22800u, 8u, 192000u, 0u, 0u, 0u, 0u,
+            UINT64_C(0x23b700000), 0x1000u, 0x430u,
+            UINT64_C(0x23b700000), 0x1000u, 0x410u, G14V27_PMGR_OFF_NONE, 0u,
             g14v27_t8112_registers
         },
         {
             0x6000u, 4u, 3u, G14V27_GPU_CORE_G13S, 42u, 1u, 2u, 8u,
             0xa540u, 0x3bd00u, 1296u, 0u, 1u, 15u,
             UINT64_C(0x404000000), G14V27_T600X_WRITABLE_MASK, UINT64_C(0xf),
-            {UINT64_C(0x8080), 0u}, {UINT64_C(0x9090), 0u}, 0u, 0u, 0u,
+            {UINT64_C(0x8080), 0u}, {UINT64_C(0x9090), 0u}, 0u, 0u,
+            790u, 790u, 40000u, 8u, 192000u, 0u, 0u, 0u, 0u,
+            UINT64_C(0x28e580000), 0x1000u, 0x3c0u,
+            UINT64_C(0x28e080000), 0x1000u, 0x1e8u, G14V27_PMGR_OFF_NONE, 0u,
             g14v27_t6000_registers
         },
         {
             0x6001u, 4u, 4u, G14V27_GPU_CORE_G13C, 42u, 1u, 4u, 8u,
             0xa540u, 0x3bd00u, 1296u, 0u, 1u, 15u,
             UINT64_C(0x404000000), G14V27_T600X_WRITABLE_MASK, UINT64_C(0xff),
-            {UINT64_C(0x80808080), 0u}, {UINT64_C(0x90909090), 0u}, 0u, 0u, 0u,
+            {UINT64_C(0x80808080), 0u}, {UINT64_C(0x90909090), 0u}, 0u, 0u,
+            790u, 790u, 60000u, 8u, 192000u, 0u, 0u, 0u, 0u,
+            UINT64_C(0x28e580000), 0x1000u, 0x3c0u,
+            UINT64_C(0x28e080000), 0x1000u, 0x1e8u, G14V27_PMGR_OFF_NONE, 0u,
             g14v27_t6001_registers
         },
         {
             0x6002u, 4u, 4u, G14V27_GPU_CORE_G13C, 42u, 2u, 8u, 8u,
             0xa540u, 0x3bd00u, 1296u, 0u, 1u, 17u,
             UINT64_C(0x404000000), G14V27_T6002_WRITABLE_MASK, UINT64_C(0xffff),
-            {UINT64_C(0x8080808080808080), 0u}, {UINT64_C(0x9090909090909090), 0u}, 0u, 0u, 0u,
+            {UINT64_C(0x8080808080808080), 0u}, {UINT64_C(0x9090909090909090), 0u}, 0u, 0u,
+            790u, 790u, 120000u, 8u, 192000u, 0u, 0u, 0u, 0u,
+            UINT64_C(0x28e580000), 0x1000u, 0x3c0u,
+            UINT64_C(0x28e080000), 0x1000u, 0x1e8u, G14V27_PMGR_OFF_NONE, 0u,
             g14v27_t6002_registers
         },
         {
@@ -586,7 +620,10 @@ static inline const struct agxw_g14v27_chip_spec *agxw_g14v27_chip_lookup(uint32
             0x180340u, 0x25980u, 1398u, 1u, 0u, 20u,
             UINT64_C(0x404000000), G14V27_T602X_WRITABLE_MASK, UINT64_C(0xf),
             {UINT64_C(0xc000d00), 0u}, {UINT64_C(0x1d001d00), 0u},
-            UINT64_C(0xd60000), 0x20000u, 0u,
+            UINT64_C(0xd60000), 0x20000u,
+            790u, 812u, 40000u, 8u, 200000u, 0u, 0u, 0u, 0u,
+            UINT64_C(0x404e80000), 0x1000u, 0x108u,
+            UINT64_C(0x404e80000), 0x1000u, 0x000u, 0x100u, 0u,
             g14v27_t6020_registers
         },
         {
@@ -594,7 +631,10 @@ static inline const struct agxw_g14v27_chip_spec *agxw_g14v27_chip_lookup(uint32
             0x180340u, 0x25980u, 1398u, 1u, 1u, 20u,
             UINT64_C(0x404000000), G14V27_T602X_WRITABLE_MASK, UINT64_C(0xff),
             {UINT64_C(0x40005000c000d00), 0u}, {UINT64_C(0x140015001d001d00), 0u},
-            UINT64_C(0xd60000), 0x20000u, 0u,
+            UINT64_C(0xd60000), 0x20000u,
+            790u, 812u, 75000u, 8u, 200000u, 0u, 0u, 0u, 0u,
+            UINT64_C(0x404e80000), 0x1000u, 0x108u,
+            UINT64_C(0x404e80000), 0x1000u, 0x000u, 0x100u, 0u,
             g14v27_t6021_registers
         },
         {
@@ -603,7 +643,10 @@ static inline const struct agxw_g14v27_chip_spec *agxw_g14v27_chip_lookup(uint32
             UINT64_C(0x404000000), G14V27_T6022_WRITABLE_MASK, UINT64_C(0xffff),
             {UINT64_C(0x40005000c000d00), UINT64_C(0xd000c0005000400)},
             {UINT64_C(0x140015001d001d00), UINT64_C(0x1d001c0015001400)},
-            UINT64_C(0xd60000), 0x20000u, 0u,
+            UINT64_C(0xd60000), 0x20000u,
+            790u, 812u, 120000u, 8u, 200000u, 0u, 0u, 0u, 0u,
+            UINT64_C(0x404e80000), 0x1000u, 0x108u,
+            UINT64_C(0x404e80000), 0x1000u, 0x000u, 0x100u, 0u,
             g14v27_t6022_registers
         },
     };
@@ -613,7 +656,7 @@ static inline const struct agxw_g14v27_chip_spec *agxw_g14v27_chip_lookup(uint32
         if (specs[i].chip_id == want)
             return &specs[i];
     }
-    return &specs[0];
+    return NULL;
 }
 
 /* ---- Hardware block & OPP offsets (COMMON26_HW_PERF_*) ----------------------------- */

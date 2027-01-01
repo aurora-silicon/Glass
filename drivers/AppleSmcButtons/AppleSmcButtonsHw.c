@@ -398,6 +398,14 @@ AppleSmcButtonsCheckWake(
     PoSetSystemState(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED | ES_USER_PRESENT);
 }
 
+static __inline BOOLEAN
+AppleSmcButtonsStopping(
+    PAPPLE_SMC_BUTTONS_CONTEXT Context
+    )
+{
+    return (KeReadStateEvent(&Context->PollStop) != 0) ? TRUE : FALSE;
+}
+
 static VOID
 AppleSmcButtonsPollOnce(
     PAPPLE_SMC_BUTTONS_CONTEXT Context
@@ -407,6 +415,9 @@ AppleSmcButtonsPollOnce(
     BOOLEAN down = FALSE;
     BOOLEAN lidRead = TRUE;
     UINT32 prevPresses = Context->PressCount;
+
+    if (AppleSmcButtonsStopping(Context))
+        return;
 
     Context->Settled = FALSE;
     AppleSmcButtonsCheckWake(Context);
@@ -418,22 +429,55 @@ AppleSmcButtonsPollOnce(
         Context->TelemetryDirty = TRUE;
     }
 
+    if (AppleSmcButtonsStopping(Context))
+        return;
+
     /*
      * Reading bHLD is authoritative for the current pressed state AND forces an
      * SMC command round-trip, which drains any button/lid NOTIFICATION the SMC
      * queued on the mailbox.  A GET_STATUS refresh then records what those
      * notifications were for diagnostics.
+     *
+     * On desktops lacking bHLD (PowerKeyState == ABSENT), keep the SMC link
+     * open instead of tearing down and reopening it every 60 ms forever.
      */
-    status = AppleSmcButtonsLinkReadPowerHeld(&Context->Link, &down);
-    if (!NT_SUCCESS(status)) {
-        /* Interface likely vanished (owner stopped): drop it and re-find. */
-        AppleSmcButtonsLinkDrop(&Context->Link);
-        Context->TelemetryDirty = TRUE;
-        AppleSmcButtonsPublishTelemetry(Context);
-        return;
+    if (Context->Link.PowerKeyState != NTASI_SMCBTN_KEY_ABSENT) {
+        status = AppleSmcButtonsLinkReadPowerHeld(&Context->Link, &down);
+        if (ntasi_smcbtn_link_should_close(Context->Link.PowerKeyState,
+                                           NT_SUCCESS(status) != FALSE)) {
+            /* Interface likely vanished (owner stopped): drop it and re-find. */
+            AppleSmcButtonsLinkDrop(&Context->Link);
+            Context->TelemetryDirty = TRUE;
+            if (!AppleSmcButtonsStopping(Context))
+                AppleSmcButtonsPublishTelemetry(Context);
+            return;
+        }
+        if (Context->Link.PowerKeyState == NTASI_SMCBTN_KEY_ABSENT) {
+            down = FALSE;
+            Context->TelemetryDirty = TRUE;
+        }
+    } else {
+        down = FALSE;
     }
 
-    (VOID)AppleSmcButtonsLinkQueryStatus(&Context->Link);
+    if (AppleSmcButtonsStopping(Context))
+        return;
+
+    if (Context->Link.PowerKeyState != NTASI_SMCBTN_KEY_ABSENT) {
+        (VOID)AppleSmcButtonsLinkQueryStatus(&Context->Link);
+    } else if (InterlockedCompareExchange(&Context->DisplayOff, 0, 0) == 0 ||
+               Context->Link.LidKeyState != NTASI_SMCBTN_KEY_ABSENT) {
+        /* Keep link liveness observable when bHLD is absent, while avoiding
+         * unnecessary SMC-owner lock traffic during standby on keyless desktops. */
+        status = AppleSmcButtonsLinkQueryStatus(&Context->Link);
+        if (!NT_SUCCESS(status)) {
+            AppleSmcButtonsLinkDrop(&Context->Link);
+            Context->TelemetryDirty = TRUE;
+            if (!AppleSmcButtonsStopping(Context))
+                AppleSmcButtonsPublishTelemetry(Context);
+            return;
+        }
+    }
     if (Context->NotificationCountSeen != Context->Link.NotificationCount)
         Context->TelemetryDirty = TRUE;
     Context->NotificationCountSeen = Context->Link.NotificationCount;
@@ -445,14 +489,23 @@ AppleSmcButtonsPollOnce(
         Context->TelemetryDirty = TRUE;
 
     /* Poll MSLD (lid switch) immediately on first tick, every ~480 ms when display
-     * is on (8 x 60 ms), or every 250 ms tick when display is off so lid-open wakes promptly. */
-    if (!Context->LidStateKnown ||
-        InterlockedCompareExchange(&Context->DisplayOff, 0, 0) != 0 ||
-        (Context->LidPollTick % 8u) == 0u) {
+     * is on (8 x 60 ms), or every 250 ms tick when display is off so lid-open wakes promptly.
+     * Once MSLD is proven genuinely absent (all desktop/iMac SKUs), stop polling it
+     * and keep lidRead = TRUE so Context->Settled allows Aura SoC sleep. */
+    if (!AppleSmcButtonsStopping(Context) &&
+        Context->Link.LidKeyState != NTASI_SMCBTN_KEY_ABSENT &&
+        (!Context->LidStateKnown ||
+         InterlockedCompareExchange(&Context->DisplayOff, 0, 0) != 0 ||
+         (Context->LidPollTick % 8u) == 0u)) {
         BOOLEAN closed = FALSE;
+        NTSTATUS lidStatus =
+            AppleSmcButtonsLinkReadLidClosed(&Context->Link, &closed);
 
-        lidRead = NT_SUCCESS(AppleSmcButtonsLinkReadLidClosed(&Context->Link, &closed));
-        if (lidRead) {
+        lidRead = ntasi_smcbtn_lid_settled(Context->Link.LidKeyState,
+                                           NT_SUCCESS(lidStatus) != FALSE)
+                      ? TRUE
+                      : FALSE;
+        if (NT_SUCCESS(lidStatus)) {
             Context->LidPollCount++;
             AppleSmcButtonsLidReport(Context, closed);
             if (!Context->LidStateKnown) {
@@ -486,13 +539,22 @@ AppleSmcButtonsPollOnce(
                                             (UCHAR)NTASI_SMCBTN_HID_KEY_L);
                 }
             }
+        } else if (Context->Link.LidKeyState == NTASI_SMCBTN_KEY_ABSENT) {
+            Context->TelemetryDirty = TRUE;
         }
     }
     Context->LidPollTick++;
-    Context->Settled = lidRead && !Context->PressActive && !Context->Wake.swallow &&
-                       !Context->ReleasePending && !Context->KeysAsserted;
+    Context->Settled = ntasi_smcbtn_poll_settled(
+                           lidRead != FALSE,
+                           Context->PressActive != FALSE,
+                           Context->Wake.swallow,
+                           Context->ReleasePending != FALSE,
+                           Context->KeysAsserted != FALSE)
+                           ? TRUE
+                           : FALSE;
 
-    AppleSmcButtonsPublishTelemetry(Context);
+    if (!AppleSmcButtonsStopping(Context))
+        AppleSmcButtonsPublishTelemetry(Context);
 }
 
 static KSTART_ROUTINE AppleSmcButtonsPollRoutine;
@@ -510,8 +572,11 @@ AppleSmcButtonsPollRoutine(
         /* PollWake is set by every look the sleep driver asks for, by the one
          * after its epoch too, so an epoch that ends right here is not missed. */
         BOOLEAN looks = off && context->Settled && AppleSocSleepGateLooks(context->Gate) != 0;
-        ULONG periodMs = off ? APPLE_SMC_BUTTONS_POLL_DISPLAY_OFF_MS
-                             : APPLE_SMC_BUTTONS_POLL_INTERVAL_MS;
+        BOOLEAN keyless =
+            (context->Link.PowerKeyState == NTASI_SMCBTN_KEY_ABSENT &&
+             context->Link.LidKeyState == NTASI_SMCBTN_KEY_ABSENT);
+        ULONG periodMs = (off || keyless) ? APPLE_SMC_BUTTONS_POLL_DISPLAY_OFF_MS
+                                          : APPLE_SMC_BUTTONS_POLL_INTERVAL_MS;
         NTSTATUS wait;
 
         /* Negative == relative, in 100 ns units. */

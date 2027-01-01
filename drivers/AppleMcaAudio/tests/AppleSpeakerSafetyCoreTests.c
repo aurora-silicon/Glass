@@ -294,12 +294,61 @@ static void fill_block(int16_t *buf, size_t frames, unsigned int channels,
     }
 }
 
+static void test_16_inch_speakers(void)
+{
+    const struct ntasi_spksafe_speaker_cfg *small = ntasi_spksafe_j414s_speakers;
+    const struct ntasi_spksafe_speaker_cfg *large = ntasi_spksafe_j316_speakers;
+    const struct ntasi_spksafe_globals *g = &ntasi_spksafe_j414s_globals;
+    struct ntasi_spksafe_supervisor sup;
+    unsigned int i;
+    int16_t *buf;
+
+    /* conf/apple/j316.conf.  The slots and scales are the 14" ones. */
+    for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
+        const struct ntasi_spksafe_speaker_cfg *c = &large[i];
+        bool tweeter = i == NTASI_SPKSAFE_LEFT_TWEETER || i == NTASI_SPKSAFE_RIGHT_TWEETER;
+
+        check(strcmp(c->name, small[i].name) == 0);
+        check(c->group == small[i].group);
+        check(c->is_chan == small[i].is_chan && c->vs_chan == small[i].vs_chan);
+        check(c->is_scale_milli == small[i].is_scale_milli);
+        check(c->vs_scale_milli == small[i].vs_scale_milli);
+        check(c->t_limit_mdeg == 140000 && c->t_headroom_mdeg == 10000);
+        check(c->z_nominal_mohm == 3600);
+        check(c->tr_coil_mdeg_per_w == (tweeter ? 45000 : 23000));
+        check(c->tr_magnet_mdeg_per_w == (tweeter ? 50000 : 40000));
+        check(c->tau_coil_ms == (tweeter ? 1300 : 5600));
+        check(c->tau_magnet_ms == (tweeter ? 73260 : 197250));
+    }
+
+    /* From a hot start, this block takes a 16" tweeter past its headroom but
+     * not a 14" one: with the wrong set the trip would be missed. */
+    buf = malloc(g->period * g->channels * sizeof(*buf));
+    check(buf != NULL);
+    if (buf == NULL) {
+        return;
+    }
+    fill_block(buf, g->period, g->channels, &large[NTASI_SPKSAFE_LEFT_TWEETER],
+               2.0, 6.0, 64.0);
+    ntasi_spksafe_supervisor_init(&sup, g, small, NTASI_TAS2764_DVC_LOCKED, true, 0u);
+    ntasi_spksafe_supervisor_on_sense_block(&sup, 1u, buf, g->period, 48000u);
+    check(!sup.tripped);
+    ntasi_spksafe_supervisor_init(&sup, g, large, NTASI_TAS2764_DVC_LOCKED, true, 0u);
+    ntasi_spksafe_supervisor_on_sense_block(&sup, 1u, buf, g->period, 48000u);
+    check(sup.tripped && (sup.trip_mask & NTASI_SPKSAFE_TRIP_OVER_LIMIT) != 0u);
+    check(sup.trip_speaker == NTASI_SPKSAFE_LEFT_TWEETER);
+    free(buf);
+}
+
 static void test_min_gain_matches_reference(void)
 {
     unsigned int i;
 
-    for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
-        const struct ntasi_spksafe_speaker_cfg *c = &ntasi_spksafe_j414s_speakers[i];
+    for (i = 0; i < 2u * NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
+        const struct ntasi_spksafe_speaker_cfg *c =
+            i < NTASI_SPKSAFE_SPEAKER_COUNT
+                ? &ntasi_spksafe_j414s_speakers[i]
+                : &ntasi_spksafe_j316_speakers[i - NTASI_SPKSAFE_SPEAKER_COUNT];
         struct ntasi_spksafe_speaker_state s;
         struct ref_state r;
 
@@ -1085,6 +1134,7 @@ int main(void)
     test_fx_basics();
     test_fx_log10();
     test_j414s_constants();
+    test_16_inch_speakers();
     test_min_gain_matches_reference();
     test_model_tracks_reference();
     test_silence_does_not_reduce();

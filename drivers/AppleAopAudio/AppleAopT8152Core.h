@@ -399,12 +399,11 @@ void ntasi_t8152_arbiter_release(struct ntasi_t8152_base_ns_arbiter *arb, uint32
 /* ======================================================================== */
 
 #define NTASI_T8152_AMP_COUNT            6u
-#define NTASI_TAS2764_REG_DC_BLK1        0x05u
 #define NTASI_T8152_DC_BLK1_VALUE        0x41u
 #define NTASI_T8152_TDM_CFG4_VALUE       0x13u /* TX_KEEPEN | TX_OFFSET=1 | TX_FALLING */
 #define NTASI_T8152_AMP_MAX_INIT_WRITES  112u
-#define NTASI_T8152_TAS2764_REG_CLK_CFG  0x60u        /* fixed BCLK/FS ratio code */
-#define NTASI_T8152_TDM_CFG0_FIXED_RATIO 0x40u        /* TDM_CFG0 bit 6 */
+#define NTASI_T8152_TAS2764_REG_CLK_CFG  NTASI_TAS2764_REG_CLK_CFG
+#define NTASI_T8152_TDM_CFG0_FIXED_RATIO NTASI_TAS2764_TDM_CFG0_FIXED_RATIO
 
 /* Exact J804 6-amp descriptor table (I2C3: 0x38, 0x3b, 0x39, 0x3c, 0x3a, 0x3d). */
 extern const struct ntasi_tas2764_amp_desc
@@ -467,15 +466,15 @@ uint8_t ntasi_t8152_clamp_dvc(unsigned int requested, uint32_t handoff_dvc_floor
 /*  J804 CS42L84 Codec (I2C1 0x4b, DSP_A | IB_NF, Playback + Capture)       */
 /* ======================================================================== */
 
-#define NTASI_T8152_CS42L84_DAC_VOL_MAX_HALF_DB   0    /* 0.0 dB hard cap */
-#define NTASI_T8152_CS42L84_DAC_VOL_MIN_HALF_DB   (-255)
+#define NTASI_T8152_CS42L84_DAC_VOL_MAX_HALF_DB   NTASI_CS42L84_DAC_VOL_MAX_HALF_DB
+#define NTASI_T8152_CS42L84_DAC_VOL_MIN_HALF_DB   NTASI_CS42L84_DAC_VOL_MIN_HALF_DB
 #define NTASI_T8152_CS42L84_DAC_VOL_DEFAULT_HALF_DB (-12) /* -6.0 dB */
 
-#define NTASI_CS42L84_REG_DACA_VOL_LSB   0x3004u
-#define NTASI_CS42L84_REG_DACA_VOL_MSB   0x3005u
-#define NTASI_CS42L84_REG_DACB_VOL_LSB   0x3006u
-#define NTASI_CS42L84_REG_DACB_VOL_MSB   0x3007u
-#define NTASI_CS42L84_ASP_RX_EN_CH12     0x03u
+#define NTASI_CS42L84_REG_DACA_VOL_LSB   NTASI_CS42L84_REG_DAC_A_VOL_LOW
+#define NTASI_CS42L84_REG_DACA_VOL_MSB   NTASI_CS42L84_REG_DAC_A_VOL_HIGH
+#define NTASI_CS42L84_REG_DACB_VOL_LSB   NTASI_CS42L84_REG_DAC_B_VOL_LOW
+#define NTASI_CS42L84_REG_DACB_VOL_MSB   NTASI_CS42L84_REG_DAC_B_VOL_HIGH
+#define NTASI_CS42L84_ASP_RX_EN_CH12     NTASI_CS42L84_ASP_RX_STEREO
 
 #define NTASI_T8152_CS42L84_MAX_SCRIPT   48u
 

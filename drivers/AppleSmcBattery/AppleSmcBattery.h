@@ -84,6 +84,9 @@ typedef struct _APPLE_SMC_BATTERY_CONTEXT {
     BOOLEAN B0rmNative;
     ULONG B0rmOrderAttempts;
 
+    /* Per-SMC-session-epoch GET_KEY_INFO width cache (poll thread only). */
+    struct ntasi_smc_battery_width_cache WidthCache;
+
     /* Polling thread. */
     PKTHREAD PollThread;
     KEVENT PollStop;

@@ -1269,7 +1269,10 @@ int agxw_g16x_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *
 
     uint32_t family = (id_ver >> 24) & 0xffu;
     uint32_t variant = (id_ver >> 16) & 0xffu;
-    if (family != 0x0au || (variant != 3u && variant != 4u))
+    uint32_t rev = (id_ver >> 8) & 0xffu;
+    if (family != 0x0au || (variant != 3u && variant != 4u) ||
+        (rev != 0x00u && rev != 0x01u && rev != 0x10u && rev != 0x11u &&
+         rev != 0x20u && rev != 0x21u))
         return fail(b, AGXW_G17_BOOT_ERR_IDENTITY, id_ver);
 
     uint32_t detected_chip = (variant == 3u) ? 0x6040u : 0x6041u;
@@ -1279,21 +1282,22 @@ int agxw_g16x_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *
 
     st->chip_id = detected_chip;
     st->num_clusters = (detected_chip == 0x6040u) ? 2u : 4u;
-    uint32_t mask_pop = 0u;
-    for (uint32_t bit = 0u; bit < 32u; bit++) {
-        if ((mask0 & (1u << bit)) != 0u)
-            mask_pop++;
-        if ((mask1 & (1u << bit)) != 0u)
-            mask_pop++;
-    }
-    if (detected_chip == 0x6040u) {
-        st->active_cores = (mask_pop == 16u || mask_pop == 20u) ? mask_pop : 20u;
-        st->ta_mode_1 = 0u;
-        st->max_power_mw = 60000u;
-    } else {
-        st->active_cores = (mask_pop == 32u) ? 32u : 40u;
-        st->ta_mode_1 = (st->active_cores >= 40u) ? 1u : 0u;
-        st->max_power_mw = 129702u;
+    {
+        uint32_t max_slots = st->num_clusters * 10u;
+        uint64_t mask64 = ((uint64_t)mask1 << 32) | (uint64_t)mask0;
+        uint32_t mask_pop = 0u;
+        for (uint32_t bit = 0u; bit < max_slots && bit < 64u; bit++)
+            mask_pop += (uint32_t)((mask64 >> bit) & 1u);
+        if (mask_pop == 0u || mask2 != 0u || (max_slots < 64u && (mask64 >> max_slots) != 0u))
+            return fail(b, AGXW_G17_BOOT_ERR_IDENTITY, ((uint64_t)mask1 << 32) | mask0);
+        st->active_cores = mask_pop;
+        if (detected_chip == 0x6040u) {
+            st->ta_mode_1 = 0u;
+            st->max_power_mw = 60000u;
+        } else {
+            st->ta_mode_1 = (st->active_cores >= 40u) ? 1u : 0u;
+            st->max_power_mw = 129702u;
+        }
     }
     b->trace.total_cores = st->active_cores;
 

@@ -363,8 +363,10 @@ AppleSmcGpioBootSession(
     status = AppleSmcHwStart(&Context->Hw);
     if (NT_SUCCESS(status) && Context->BootSuccesses != MAXULONG)
         Context->BootSuccesses++;
-    if (NT_SUCCESS(status))
+    if (NT_SUCCESS(status)) {
+        Context->FanCountProbed = FALSE;
         ntasi_smc_wake_booted(&AppleSmcGpioWake); /* W15 */
+    }
     return status;
 }
 
@@ -734,6 +736,13 @@ AppleSmcGpioEvtDeviceAdd(
                     (ULONG)status);
     }
 
+    /* Optional service. Registration failure must not take down the SMC. */
+    status = WdfDeviceInitAssignWdmIrpPreprocessCallback(
+        DeviceInit, AppleSmcGpioEvtInternalControl, IRP_MJ_INTERNAL_DEVICE_CONTROL,
+        NULL, 0);
+    if (!NT_SUCCESS(status))
+        SMCGPIO_LOG(DPFLTR_WARNING_LEVEL, "N1 reset unavailable (%08lX)\n", (ULONG)status);
+
     status = WdfDeviceCreate(&DeviceInit, &fdoAttributes, &device);
     if (!NT_SUCCESS(status))
         return status;
@@ -796,7 +805,7 @@ AppleSmcGpioReadBoardDsd(
     PUCHAR reply;
     ULONG_PTR returned = 0;
     uint32_t pin = 0;
-    uint32_t mask = 0;
+    uint64_t mask = 0;
     uint32_t format = NTASI_SMCGPIO_KEY_FORMAT_GPIO;
     char formatText[16];
     size_t argumentsSize = 0;
@@ -807,6 +816,7 @@ AppleSmcGpioReadBoardDsd(
     PAGED_CODE();
 
     Context->MtpResetMask = 0;
+    Context->AllowedPinMask = NTASI_SMCGPIO_ALLOWED_MASK;
     Context->KeyFormat = NTASI_SMCGPIO_KEY_FORMAT_GPIO;
     reply = ExAllocatePool2(POOL_FLAG_PAGED, APPLE_SMCGPIO_DSD_REPLY_BYTES,
                             APPLE_SMCGPIO_POOL_TAG);
@@ -843,7 +853,6 @@ AppleSmcGpioReadBoardDsd(
                                               Argument));
 
     status = evalStatus;
-    Context->AllowedPinMask = NTASI_SMCGPIO_ALLOWED_MASK;
     if (NT_SUCCESS(status) &&
         ntasi_agx_dsd_parse_named_u32(
             output->Argument, argumentsSize, output->Count,
@@ -855,7 +864,7 @@ AppleSmcGpioReadBoardDsd(
     Context->MtpResetMaskStatus = status;
     if (NT_SUCCESS(status)) {
         Context->MtpResetMask = mask;
-        Context->AllowedPinMask |= (UINT64)mask;
+        Context->AllowedPinMask |= mask;
     }
     if (NT_SUCCESS(evalStatus)) {
         uint32_t stmPin = 0;
@@ -887,8 +896,8 @@ AppleSmcGpioReadBoardDsd(
 
     SMCGPIO_LOG(NT_SUCCESS(Context->MtpResetMaskStatus) ? DPFLTR_INFO_LEVEL
                                                         : DPFLTR_WARNING_LEVEL,
-                "multitouch reset pin from _DSD: %lu, mask %08lX (%08lX)\n",
-                (ULONG)pin, (ULONG)Context->MtpResetMask,
+                "multitouch reset pin from _DSD: %lu, mask %016llX (%08lX)\n",
+                (ULONG)pin, (unsigned long long)Context->MtpResetMask,
                 (ULONG)Context->MtpResetMaskStatus);
     SMCGPIO_LOG(DPFLTR_INFO_LEVEL,
                 "pin key format from _DSD: %s (%08lX)\n",
@@ -898,14 +907,36 @@ AppleSmcGpioReadBoardDsd(
 }
 
 static VOID
-AppleSmcGpioReadLiveAdtDp2Hdmi(PAPPLE_SMCGPIO_CONTEXT Context)
+AppleSmcGpioReadLiveAdtFunctions(PAPPLE_SMCGPIO_CONTEXT Context)
 {
     APPLE_ADT_WIN_MAP full;
+    APPLE_ADT_N1_RESET_INFO n1;
     APPLE_ADT_DP2HDMI_INFO *info;
 
+    Context->N1ResetValid = FALSE;
+    Context->N1ResetIs64  = FALSE;
+    Context->N1ResetKey   = 0u;
+    Context->N1ResetLo    = 0u;
+    Context->N1ResetHi    = 0u;
     Context->Dp2HdmiValid = FALSE;
     if (!AppleAdtWinMapLive(&full))
         return;
+
+    /* Extract the pKW4/pKW8 N1 reset key + output word dynamically from live
+     * ADT /arm-io/apcie[0]/pci-bridge0/function-reset (verified against the
+     * smc-pmu phandle); never accept a key from a client. */
+    if (AppleAdtQueryN1Reset(full.Bytes, full.Size, &n1)) {
+        Context->N1ResetValid = TRUE;
+        Context->N1ResetIs64  = (n1.Is64 != 0u);
+        Context->N1ResetKey   = n1.Key;
+        Context->N1ResetLo    = n1.Lo;
+        Context->N1ResetHi    = n1.Hi;
+        SMCGPIO_LOG(DPFLTR_INFO_LEVEL,
+                    "n1 live ADT reset key: 0x%08x (%s, lo=0x%08x, hi=0x%08x)\n",
+                    Context->N1ResetKey,
+                    Context->N1ResetIs64 ? "pKW8" : "pKW4",
+                    Context->N1ResetLo, Context->N1ResetHi);
+    }
 
     info = (APPLE_ADT_DP2HDMI_INFO *)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, sizeof(*info), APPLE_SMCGPIO_POOL_TAG);
@@ -967,7 +998,7 @@ AppleSmcGpioPrepareController(
                 context->Hw.Sram.Physical);
     AppleSmcGpioStageReached(context, APPLE_SMC_GPIO_STAGE_RESOURCES_MAPPED);
     AppleSmcGpioReadBoardDsd(context);
-    AppleSmcGpioReadLiveAdtDp2Hdmi(context);
+    AppleSmcGpioReadLiveAdtFunctions(context);
     AppleSmcGpioPublishTelemetry(context, TRUE);
     /*
      * Publish the context to the preprocess path LAST: from this point the
@@ -1031,6 +1062,7 @@ AppleSmcGpioPublishPinDiag(
         L"AppleSmcGpioPinDiagMtpResetDrives",
         L"AppleSmcGpioPinDiagMtpResetLastLevel",
         L"AppleSmcGpioPinDiagMtpResetMask",
+        L"AppleSmcGpioPinDiagMtpResetMaskHigh",
         L"AppleSmcGpioPinDiagMtpResetMaskStatus",
         L"AppleSmcGpioPinDiagKeyFormat",
         L"AppleSmcGpioPinDiagKeyFormatStatus",
@@ -1055,13 +1087,14 @@ AppleSmcGpioPublishPinDiag(
     values[5] = Context->PinWrites;
     values[6] = Context->MtpResetDrives;
     values[7] = Context->MtpResetLastLevel;
-    values[8] = Context->MtpResetMask;
-    values[9] = (ULONG)Context->MtpResetMaskStatus;
-    values[10] = Context->KeyFormat;
-    values[11] = (ULONG)Context->KeyFormatStatus;
-    values[12] = Context->ChargeLimitStored;
-    values[13] = Context->ChargeLimitPutBack;
-    values[14] = (ULONG)Context->ChargeLimitStatus;
+    values[8] = (ULONG)Context->MtpResetMask;
+    values[9] = (ULONG)(Context->MtpResetMask >> 32);
+    values[10] = (ULONG)Context->MtpResetMaskStatus;
+    values[11] = Context->KeyFormat;
+    values[12] = (ULONG)Context->KeyFormatStatus;
+    values[13] = Context->ChargeLimitStored;
+    values[14] = Context->ChargeLimitPutBack;
+    values[15] = (ULONG)Context->ChargeLimitStatus;
     status = WdfDeviceOpenRegistryKey(Context->Device, PLUGPLAY_REGKEY_DRIVER,
                                       KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES,
                                       &key);
@@ -2145,8 +2178,12 @@ AppleSmcGpioPublishThermalRegistryLocked(
     WRITE_REG_DWORD(L"FanCount", Context->FanCount);
     WRITE_REG_DWORD(L"Fan0Rpm", Context->FanLastActualRpm[0]);
     WRITE_REG_DWORD(L"Fan1Rpm", Context->FanLastActualRpm[1]);
+    WRITE_REG_DWORD(L"Fan2Rpm", Context->FanLastActualRpm[2]);
+    WRITE_REG_DWORD(L"Fan3Rpm", Context->FanLastActualRpm[3]);
     WRITE_REG_DWORD(L"Fan0TargetRpm", Context->FanLastTargetRpm[0]);
     WRITE_REG_DWORD(L"Fan1TargetRpm", Context->FanLastTargetRpm[1]);
+    WRITE_REG_DWORD(L"Fan2TargetRpm", Context->FanLastTargetRpm[2]);
+    WRITE_REG_DWORD(L"Fan3TargetRpm", Context->FanLastTargetRpm[3]);
     WRITE_REG_DWORD(L"FanCurveActive", Context->ThermalCurveActive ? 1u : 0u);
     WRITE_REG_DWORD(L"FanCurvePermille", Context->FanCurvePermille);
     WRITE_REG_DWORD(L"FanFtstUnlocked", Context->FtstUnlocked ? 1u : 0u);
@@ -2231,10 +2268,22 @@ AppleSmcGpioThermalPollOnce(
     }
     Context->LastThermalPoll100ns = now;
 
-    if (Context->FanCount == 0u &&
-        NT_SUCCESS(AppleSmcHwRead(&Context->Hw, ntasi_smc_key_encode("FNum"), 1u, &fanCount))) {
-        Context->FanCount = fanCount > 4u ? 4u : fanCount;
-        stateChanged = TRUE;
+    if (!Context->FanCountProbed) {
+        NTSTATUS fnumStatus = AppleSmcHwRead(
+            &Context->Hw, ntasi_smc_key_encode("FNum"), 1u, &fanCount);
+        if (NT_SUCCESS(fnumStatus)) {
+            Context->FanCount = fanCount > 4u ? 4u : fanCount;
+            Context->FanCountProbed = TRUE;
+            stateChanged = TRUE;
+        } else if (fnumStatus == STATUS_UNSUCCESSFUL &&
+                   Context->Hw.Session.last_result_code == 0x84u) {
+            /* SMC explicitly returned 0x84 (key not found) for FNum (fanless
+             * Mac): cache once per session instead of re-probing every 2 s
+             * forever, without poisoning transient non-0x84 command errors. */
+            Context->FanCount = 0u;
+            Context->FanCountProbed = TRUE;
+            stateChanged = TRUE;
+        }
     }
 
     for (i = 0u; i < RTL_NUMBER_OF(kCurveSensorKeys); i++) {
@@ -2258,10 +2307,8 @@ AppleSmcGpioThermalPollOnce(
     }
 
     if (NT_SUCCESS(AppleSmcHwRead(&Context->Hw, ntasi_smc_key_encode("mTPL"), 4u, pressureBytes))) {
-        Context->ThermalPressure = (LONG)(((ULONG)pressureBytes[0] << 24) |
-                                          ((ULONG)pressureBytes[1] << 16) |
-                                          ((ULONG)pressureBytes[2] << 8) |
-                                          (ULONG)pressureBytes[3]);
+        Context->ThermalPressure =
+            (LONG)ntasi_smc_decode_thermal_pressure(pressureBytes);
     }
 
     for (i = 0u; i < Context->FanCount && i < 4u; i++) {
@@ -2371,15 +2418,32 @@ AppleSmcGpioThermalPollOnce(
         }
     }
 
-    AppleSmcGpioPublishThermalRegistryLocked(Context, stateChanged);
-    PollOut->read_ok = gotTemp != FALSE;
-    PollOut->hot = *HotOut != FALSE;
-    PollOut->hotspot_decic = (int32_t)peakDeciC; /* the emergency keys count too */
-    PollOut->critical_streak = Context->ThermalCriticalStreak;
-    PollOut->fan_manual = Context->ThermalCurveActive ||
-                          (Context->FanUserManualMask | Context->FanKernelManualMask) != 0u;
-    PollOut->epoch = AppleSmcGpioGateSeen != NULL && AppleSmcGpioGateSeen->EpochActive != 0u;
-    PollOut->role_up = AppleSmcGpioWake.registered && !AppleSmcGpioWake.stuck;
+    {
+        BOOLEAN inStandby =
+            (AppleSmcGpioGateSeen != NULL && AppleSmcGpioGateSeen->EpochActive != 0u);
+        BOOLEAN displayOff =
+            (InterlockedCompareExchange(&Context->DisplayOff, 0, 0) != 0);
+
+        /*
+         * Avoid dirtying the registry hive (and waking NVMe/ANS via lazy flush)
+         * on routine cool polls during Modern Standby; still flush immediately
+         * on any state transition, elevated temperature, active fan curve, or
+         * whenever the display is on / outside a standby epoch.
+         */
+        if (stateChanged || !inStandby || !displayOff || *HotOut ||
+            Context->ThermalCriticalStreak != 0u || Context->ThermalCurveActive) {
+            AppleSmcGpioPublishThermalRegistryLocked(Context, stateChanged);
+        }
+
+        PollOut->read_ok = gotTemp != FALSE;
+        PollOut->hot = *HotOut != FALSE;
+        PollOut->hotspot_decic = (int32_t)peakDeciC; /* the emergency keys count too */
+        PollOut->critical_streak = Context->ThermalCriticalStreak;
+        PollOut->fan_manual = Context->ThermalCurveActive ||
+                              (Context->FanUserManualMask | Context->FanKernelManualMask) != 0u;
+        PollOut->epoch = inStandby != FALSE;
+        PollOut->role_up = AppleSmcGpioWake.registered && !AppleSmcGpioWake.stuck;
+    }
     AppleSmcGpioUnlock();
 }
 
@@ -2425,8 +2489,12 @@ AppleSmcGpioDisplayStateCallback(
     state = *(const ULONG *)Value;
     off = (state == 0u) ? 1 : 0;
     prev = InterlockedExchange(&context->DisplayOff, off);
-    if (off == 0 && prev != 0 && context->ThermalThreadStarted)
-        (VOID)KeSetEvent(&context->ThermalDisplayWakeEvent, IO_NO_INCREMENT, FALSE);
+    if (context->ThermalThreadStarted) {
+        if (off == 0 && prev != 0)
+            (VOID)KeSetEvent(&context->ThermalDisplayWakeEvent, IO_NO_INCREMENT, FALSE);
+        else if (off != 0 && prev == 0)
+            (VOID)KeClearEvent(&context->ThermalDisplayWakeEvent);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -2438,10 +2506,6 @@ AppleSmcGpioThermalThreadRoutine(
     PAPPLE_SMCGPIO_CONTEXT context = (PAPPLE_SMCGPIO_CONTEXT)StartContext;
     /* T8: no timer, no tolerance.  Never with EX_TIMER_HIGH_RESOLUTION. */
     PEX_TIMER timer = ExAllocateTimer(AppleSmcGpioThermalTimerFired, context, EX_TIMER_NO_WAKE);
-    PVOID waitObjs[2];
-
-    waitObjs[0] = &context->ThermalStopEvent;
-    waitObjs[1] = &context->ThermalDisplayWakeEvent;
 
     for (;;) {
         BOOLEAN hot = FALSE;
@@ -2451,14 +2515,15 @@ AppleSmcGpioThermalThreadRoutine(
         LARGE_INTEGER timeout;
         NTSTATUS waitStatus;
 
-        if (InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0) {
-            waitStatus = KeWaitForMultipleObjects(
-                2u, waitObjs, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
-            if (waitStatus == STATUS_WAIT_0)
-                break;
-            continue;
-        }
-
+        /*
+         * Always poll and let ntasi_smc_thermal_cadence() govern the wait:
+         * DisplayOff alone must never suspend thermal monitoring indefinitely
+         * (active-cooled desktops and clamshell laptops run sustained loads
+         * with the display off while awake).  When cool/idle during a SoC
+         * sleep epoch, EX_TIMER_NO_WAKE coalesces up to 30 s so Aura SoC
+         * sleep still engages cleanly; when hot, fan-active, or outside an
+         * epoch, active 1-2 s polling runs continuously.
+         */
         AppleSmcGpioThermalPollOnce(context, &hot, &emergencyShutdown, &poll);
         if (emergencyShutdown) {
             SMCGPIO_LOG(DPFLTR_ERROR_LEVEL,
@@ -2469,9 +2534,15 @@ AppleSmcGpioThermalThreadRoutine(
         cadence = ntasi_smc_thermal_cadence(&poll);
         timeout.QuadPart = -(LONGLONG)cadence.due_ms * 10000LL;
         if (timer != NULL && cadence.no_wake_ms != 0u) {
-            PVOID objects[2] = { &context->ThermalStopEvent, &context->ThermalPollEvent };
+            PVOID objects[3] = {
+                &context->ThermalStopEvent,
+                &context->ThermalPollEvent,
+                &context->ThermalDisplayWakeEvent
+            };
             EXT_SET_PARAMETERS parameters;
 
+            _Static_assert(RTL_NUMBER_OF(objects) <= THREAD_WAIT_OBJECTS,
+                           "thermal wait objects exceed THREAD_WAIT_OBJECTS");
             ExInitializeSetTimerParameters(&parameters);
             parameters.NoWakeTolerance = (LONGLONG)cadence.no_wake_ms * 10000LL;
             KeClearEvent(&context->ThermalPollEvent); /* a callback that beat the cancel */
@@ -2698,6 +2769,7 @@ AppleSmcGpioDiagIo(
         if (!NT_SUCCESS(status))
             return AppleSmcGpioDiagResult(Context, status, FALSE);
         Context->FanCount = fanCount > 4u ? 4u : fanCount;
+        Context->FanCountProbed = TRUE;
         if (in.FanIndex >= fanCount)
             return AppleSmcGpioDiagResult(Context, STATUS_INVALID_PARAMETER,
                                           FALSE);
@@ -2779,12 +2851,15 @@ AppleSmcGpioDiagIo(
         status = AppleSmcGpioEnsureSession(Context);
         if (!NT_SUCCESS(status))
             return AppleSmcGpioDiagResult(Context, status, TRUE);
-        for (pin = 0; pin < 32u; pin++) {
+        for (pin = 0; pin < NTASI_SMCGPIO_TOTAL_PINS; pin++) {
             uint32_t smcKey;
+            uint64_t allowedMask = Context->AllowedPinMask != 0
+                                       ? Context->AllowedPinMask
+                                       : NTASI_SMCGPIO_ALLOWED_MASK;
 
-            if ((Context->MtpResetMask & (1UL << pin)) == 0)
+            if ((Context->MtpResetMask & (UINT64_C(1) << pin)) == 0)
                 continue;
-            if (!ntasi_smcgpio_pin_allowed(pin) ||
+            if (!ntasi_smcgpio_pin_allowed_in_mask(pin, allowedMask) ||
                 ntasi_smcgpio_key_for_pin_format(pin, Context->KeyFormat,
                                                  &smcKey) != NTASI_SMCGPIO_OK)
                 return AppleSmcGpioDiagResult(Context,
@@ -2902,10 +2977,43 @@ AppleSmcGpioDiagIo(
         break;
     }
 
+    case APPLE_SMCGPIO_DIAG_SET_POWER_MODE: {
+        struct ntasi_smc_key_info info;
+
+        /* A notice for the SMC, sent by AppleCpuFreqPep with every change of
+         * the mode.  Its content is fixed (AppleSmcSessionCore.h); a firmware
+         * without the key, or with another size of it, gets nothing. */
+        if (in.Version < 3u || in.Size > APPLE_SMC_POWER_MODE_LOW)
+            return AppleSmcGpioDiagResult(Context, STATUS_INVALID_PARAMETER,
+                                          FALSE);
+        status = AppleSmcGpioEnsureSession(Context);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, TRUE);
+        status = AppleSmcHwGetKeyInfo(
+            &Context->Hw, ntasi_smc_key_encode(NTASI_SMC_POWER_MODE_KEY), &info);
+        if (status == STATUS_UNSUCCESSFUL ||
+            (NT_SUCCESS(status) && info.size != NTASI_SMC_POWER_MODE_SIZE))
+            return AppleSmcGpioDiagResult(Context, STATUS_NOT_SUPPORTED, FALSE);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, FALSE);
+        status = AppleSmcHwWritePowerMode(&Context->Hw,
+                                          ++Context->PowerModeWrites,
+                                          in.Size == APPLE_SMC_POWER_MODE_LOW);
+        SMCGPIO_LOG(NT_SUCCESS(status) ? DPFLTR_INFO_LEVEL
+                                       : DPFLTR_WARNING_LEVEL,
+                    "power mode notice: %s (%08lX)\n",
+                    in.Size == APPLE_SMC_POWER_MODE_LOW ? "low power"
+                                                        : "automatic",
+                    (ULONG)status);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, FALSE);
+        break;
+    }
+
     default:
         /* No other function exists.  The only writable objects are the
-         * firmware-enumerated fan target/mode keys, the charge limit and the
-         * multitouch reset lines above. */
+         * firmware-enumerated fan target/mode keys, the charge limit, the
+         * multitouch reset lines and the power mode above. */
         return AppleSmcGpioDiagResult(Context, STATUS_INVALID_DEVICE_REQUEST,
                                       TRUE);
     }
@@ -2968,6 +3076,63 @@ AppleSmcGpioForwardPreprocessed(
 {
     IoSkipCurrentIrpStackLocation(Irp);
     return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
+}
+
+/* Serialize both edges with the SMC owner's session and sleep vote.
+ * Windows schedules the wait with interrupts enabled. The bus owns
+ * PERST and the post-release settling interval. */
+NTSTATUS
+AppleSmcGpioEvtInternalControl(WDFDEVICE Device, PIRP Irp)
+{
+    PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
+    PAPPLE_SMCGPIO_CONTEXT ctx;
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    LARGE_INTEGER hold;
+
+    if (s->Parameters.DeviceIoControl.IoControlCode != IOCTL_INTERNAL_APPLE_SMC_N1_RESET)
+        return AppleSmcGpioForwardPreprocessed(Device, Irp);
+    if (Irp->RequestorMode != KernelMode || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !s->FileObject || s->FileObject->FileName.Length ||
+        s->Parameters.DeviceIoControl.InputBufferLength ||
+        s->Parameters.DeviceIoControl.OutputBufferLength)
+        goto complete;
+
+    AppleSmcGpioLock();
+    ctx = AppleSmcGpioDiagContext;
+    if (ctx && ctx->ControllerStopped) {
+        WdfWaitLockRelease(AppleSmcGpioHwLock);
+        status = STATUS_DEVICE_NOT_READY;
+        goto complete;
+    }
+    if (!ctx || ctx->Device != Device || !AppleSmcHwIsUp(&ctx->Hw)) {
+        status = STATUS_DEVICE_NOT_READY;
+    } else if (!ctx->N1ResetValid) {
+        status = STATUS_NOT_SUPPORTED;
+    } else if (ctx->N1ResetIs64) {
+        uint64_t baseVal = ((uint64_t)ctx->N1ResetHi << 32) |
+                           (uint64_t)ctx->N1ResetLo;
+        status = AppleSmcHwWriteU64(&ctx->Hw, ctx->N1ResetKey, baseVal);
+        if (NT_SUCCESS(status)) {
+            hold.QuadPart = -50LL * 10000;
+            KeDelayExecutionThread(KernelMode, FALSE, &hold);
+            status = AppleSmcHwWriteU64(&ctx->Hw, ctx->N1ResetKey,
+                                        baseVal | 1ULL);
+        }
+    } else {
+        status = AppleSmcHwWriteU32(&ctx->Hw, ctx->N1ResetKey, ctx->N1ResetLo);
+        if (NT_SUCCESS(status)) {
+            hold.QuadPart = -50LL * 10000;
+            KeDelayExecutionThread(KernelMode, FALSE, &hold);
+            status = AppleSmcHwWriteU32(&ctx->Hw, ctx->N1ResetKey,
+                                        ctx->N1ResetLo | 1u);
+        }
+    }
+    AppleSmcGpioUnlock();
+complete:
+    Irp->IoStatus.Status = status;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return status;
 }
 
 NTSTATUS

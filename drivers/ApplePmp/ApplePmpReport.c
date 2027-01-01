@@ -85,6 +85,14 @@ static bool name_eq8(const uint8_t *rec_name, const char *lit)
     return true;
 }
 
+static bool name_prefix8(const uint8_t *rec_name, const char *prefix)
+{
+    size_t n = strlen(prefix);
+    if (n > 8u)
+        return false;
+    return memcmp(rec_name, prefix, n) == 0;
+}
+
 void apple_pmp_report_init(struct apple_pmp_report *rep,
                            const struct apple_pmp_ptd_ops *ops,
                            const struct apple_pmp_soc_profile *profile,
@@ -262,8 +270,9 @@ void apple_pmp_report_init(struct apple_pmp_report *rep,
             }
 
             if (dvfs_sel != 0u) {
-                bool is_cpu = name_eq8(nm, "EACC0") || name_eq8(nm, "EACC") ||
-                              name_eq8(nm, "PACC0") || name_eq8(nm, "PACC1");
+                bool is_cpu = name_prefix8(nm, "EACC") ||
+                              name_prefix8(nm, "PACC") ||
+                              name_prefix8(nm, "MACC");
                 if (is_cpu && rep->has_soc_dvfs &&
                     dvfs_ord < rep->soc_dvfs_count &&
                     rep->cpu_client_count < APPLE_PMP_MAX_CPU_CLIENTS) {
@@ -273,7 +282,8 @@ void apple_pmp_report_init(struct apple_pmp_report *rep,
                     c->name[8] = '\0';
                     c->soc_dev_index = i;
                     c->dvfs_entry = rep->soc_dvfs_base + dvfs_ord;
-                    if (name_eq8(nm, "PACC0"))
+                    if (name_eq8(nm, "PACC0") ||
+                        (rep->pacc0_client_idx < 0 && name_prefix8(nm, "PACC")))
                         rep->pacc0_client_idx = (int32_t)rep->cpu_client_count;
                     rep->cpu_client_count++;
                 }
@@ -369,6 +379,33 @@ void apple_pmp_report_mark_crashed(struct apple_pmp_report *rep)
         rep->crashed = true;
         rep->floor_faulted = true;
     }
+}
+
+/*
+ * The second half of a PTD entry says when the PMP published it: 24 MHz ticks above ten flag bits.
+ * The flags change when the entry is read, so they must not look like a new publication.
+ *
+ * It reads 0 unless the read before it was a 64-bit read of the same entry's value. Measured on
+ * T8142: in 1235 of 1236 reads after a 32-bit one, in 1207 of 1236 when the stamp was read first,
+ * in 1 of 1236 this way round.
+ */
+static uint64_t ptd_read_stamp(const struct apple_pmp_report *rep, uint32_t entry)
+{
+    if (!rep->has_ptd || (uint64_t)entry * 16u + 16u > rep->ptd_update_off)
+        return 0u;
+    return rep->ops.read64(rep->ops.ctx, entry * 16u + 8u) >> 10;
+}
+
+bool apple_pmp_report_fast_die_effort(struct apple_pmp_report *rep, uint32_t *effort,
+                                      uint64_t *stamp)
+{
+    if (rep == NULL || !rep->has_fast_die || rep->fast_die_count == 0u)
+        return false;
+    /* 64 bits on every SoC, whatever fast_die_wide says: the stamp needs it. */
+    *effort = (uint32_t)ptd_read64(rep, rep->fast_die_base);
+    *stamp = ptd_read_stamp(rep, rep->fast_die_base);
+    /* Checked after the reads: a stopped PMP reads 0, which would mean "no limit". */
+    return apple_pmp_report_is_ready(rep);
 }
 
 void apple_pmp_report_sample_telemetry(struct apple_pmp_report *rep)
@@ -1008,7 +1045,10 @@ void apple_pmp_report_reclaim_after_sleep(struct apple_pmp_report *rep,
         }
     }
 
-    if (rep->agx_enabled && rep->agx_found && rep->agx_bit < 64u) {
+    if (rep->agx_enabled && rep->agx_found && rep->agx_bit < 64u &&
+        rep->profile->agx_mode != APPLE_PMP_AGX_NONE &&
+        rep->profile->agx_mode != APPLE_PMP_AGX_T602X_RTKIT_VOTE &&
+        rep->has_ps_req) {
         uint64_t req = ptd_read64(rep, rep->ps_req_base);
         uint64_t agx_mask = UINT64_C(1) << rep->agx_bit;
         if ((req & agx_mask) == 0u) {

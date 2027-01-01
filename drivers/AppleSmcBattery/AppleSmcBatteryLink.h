@@ -54,6 +54,12 @@ typedef struct _APPLE_SMC_BATTERY_LINK {
     NTSTATUS LastKeyInfoStatus;
     NTSTATUS LastReadKeyStatus;
     UINT32 OpenCount;
+    /* Incremented on every link open/close or observed SMC session bounce
+     * (SessionUp drop, crash, or ShmemAddress change) to invalidate cached
+     * GET_KEY_INFO widths. */
+    UINT32 SessionEpoch;
+    UINT32 PrevSessionUp;
+    UINT64 CachedShmemAddress;
 } APPLE_SMC_BATTERY_LINK, *PAPPLE_SMC_BATTERY_LINK;
 
 _IRQL_requires_(PASSIVE_LEVEL)

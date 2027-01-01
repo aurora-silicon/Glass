@@ -10,7 +10,7 @@ KMDF_EXTRA_REQUIRED=(
     "$wdk_include/km/ntddk.h" "$wdk_include/km/sdport.h"
     "$sdk_include/shared/ntdef.h" "$wdk_lib/hal.lib" "$wdk_lib/sdport.lib"
 )
-KMDF_EXTRA_INCLUDES=("$project_dir/common/adt")
+KMDF_EXTRA_INCLUDES=("$project_dir/common/adt" "$project_dir/common/dart")
 KMDF_EXTRA_CFLAGS=(/clang:-Wno-zero-length-array)
 KMDF_EXTRA_LIBS=("$wdk_lib/sdport.lib")
 KMDF_REQUIRE_IMPORTS=("Name: ntoskrnl.exe" "Name: sdport.sys")
@@ -18,6 +18,7 @@ KMDF_FORBID_IMPORTS=("Name: WDFLDR.SYS")
 KMDF_DEFER_FINISH=1
 
 aurora_kmdf_build_driver AppleSdHost "$driver/AppleSdHost.inx" \
+    "$project_dir/common/dart/AppleDartCommon.c" \
     "$driver/AppleSdHostAdmaCore.c" \
     "$driver/AppleSdHostCore.c" \
     "$driver/AppleSdHostDartCore.c" \
