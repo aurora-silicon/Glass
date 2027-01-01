@@ -47,7 +47,9 @@ struct asi_disp_transaction_request {
     uint32_t origin;
     uint8_t use_current_surface;
     uint8_t report_completion;
-    uint8_t reserved[2];
+    /* Capture encoding with each queued primary, not the next doorbell. */
+    bool l10r;
+    bool pq;
 };
 
 struct asi_disp_transaction_token_owner {

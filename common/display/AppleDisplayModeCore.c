@@ -351,6 +351,23 @@ bool asi_disp_fb_is_j414s_native(uint32_t width, uint32_t height, uint32_t strid
            stride == ASI_DISP_J414S_STRIDE;
 }
 
+bool asi_disp_fb_is_j416s_native(uint32_t width, uint32_t height, uint32_t stride)
+{
+    return asi_disp_is_j416s_size(width, height) &&
+           stride == ASI_DISP_J416S_STRIDE;
+}
+
+int asi_disp_timing_j416s_fixed(uint32_t width, uint32_t height,
+                                uint32_t refresh_hz,
+                                struct asi_disp_timing *out)
+{
+    if (!asi_disp_is_j416s_size(width, height) ||
+        (refresh_hz != ASI_DISP_J414S_FALLBACK_REFRESH_HZ &&
+         refresh_hz != ASI_DISP_J414S_REFRESH_HZ))
+        return ASI_DISP_ERR_RANGE;
+    return asi_disp_timing_mu_rb(width, height, refresh_hz, out);
+}
+
 uint32_t asi_disp_panel_notch_rows(uint32_t panel_w, uint32_t panel_h)
 {
     uint32_t below_16_10;

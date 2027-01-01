@@ -400,6 +400,106 @@ int asi_dcpep_cb_parse(const uint8_t *chan_buf, size_t chan_buf_len, uint32_t of
 #define ASI_DCPEP_BACKLIGHT_DEFAULT_DAC UINT32_C(0x58F058D0)
 #define ASI_DCPEP_BACKLIGHT_POWER_ON 0x40u
 
+/* ---- V13_5 (A408) brightness, EDR and 10-bit surface colour ----
+ *
+ * The macOS 13.5 swap record carries brightness and EDR headroom as IEEE 754
+ * binary64 nits gated by a five-byte flag array, at fixed offsets inside the
+ * same 0x468-byte record the slots above live in (Linux
+ * drivers/gpu/drm/apple/iomfb_template.h, DCP_FW_VERSION(13,3,0) branch -- the
+ * template family this firmware reports as 13.5 -- whose static_asserts pin
+ * bl_flags@0x2e7, bl_nits@0x2ec, bl_limit@0x2f4, edr_scale@0x2fc and
+ * edr_headroom@0x363).
+ *
+ * Those bytes are also the historical m1n1 "unknown / backlight DAC / power"
+ * triple, and the two readings agree byte for byte: bl_flags[0] is the low byte
+ * of that u64 1, the DAC u32 at 0x2ef is bl_nits' mantissa bits 24..55, and
+ * the 0x40 "power on" byte at 0x2f3 is bl_nits' own top exponent byte for any
+ * 2..32767 nit value.  That is why the SDR path keeps writing the legacy bytes
+ * verbatim instead of re-encoding: the panel already sees the identical
+ * record.  The static asserts below keep the two views from drifting apart.
+ *
+ * Content colour is signalled per surface, not per record: the IOSurface
+ * descriptor's fourcc/xfer_func/colorspace bytes tell DCP whether the pixels
+ * are 8-bit BGRA SDR or 10-bit X2R10G10B10 and whether their transfer function
+ * is SDR (13) or PQ/ST 2084 (16) in BT.2020 (9) primaries.  EDR -- "HDR is on
+ * now, here is the headroom" -- is the separate brightness-side publication
+ * that rides on the record bytes below.
+ */
+#define ASI_DCPEP_SWAP_BL_FLAGS_OFFSET 0x2E7u     /* u8 bl_flags[5] */
+#define ASI_DCPEP_SWAP_BL_NITS_OFFSET 0x2ECu      /* binary64 driven nits */
+#define ASI_DCPEP_SWAP_BL_LIMIT_OFFSET 0x2F4u     /* binary64 nits */
+#define ASI_DCPEP_SWAP_EDR_SCALE_OFFSET 0x2FCu    /* binary64 unity/headroom */
+#define ASI_DCPEP_SWAP_EDR_HEADROOM_OFFSET 0x363u /* binary64 headroom */
+
+/* A bl_flags index must be 1 for the field it guards to be read.  Index 3 is
+ * unused by anything this codec writes and stays clear. */
+#define ASI_DCPEP_SWAP_BL_FLAG_NITS 0u
+#define ASI_DCPEP_SWAP_BL_FLAG_LIMIT 1u
+#define ASI_DCPEP_SWAP_BL_FLAG_EDR_SCALE 2u
+#define ASI_DCPEP_SWAP_BL_FLAG_EDR_HEADROOM 4u
+
+_Static_assert(ASI_DCPEP_SWAP_BL_FLAGS_OFFSET + 5u ==
+                   ASI_DCPEP_SWAP_BL_NITS_OFFSET,
+               "bl_flags is immediately followed by bl_nits");
+_Static_assert(ASI_DCPEP_SWAP_BL_NITS_OFFSET + 8u ==
+                   ASI_DCPEP_SWAP_BL_LIMIT_OFFSET,
+               "bl_limit follows bl_nits");
+_Static_assert(ASI_DCPEP_SWAP_BL_LIMIT_OFFSET + 8u ==
+                   ASI_DCPEP_SWAP_EDR_SCALE_OFFSET,
+               "edr_scale follows bl_limit");
+_Static_assert(ASI_DCPEP_SWAP_EDR_HEADROOM_OFFSET + 8u <=
+                   ASI_DCPEP_SWAP_REC_V13_5_SIZE,
+               "edr_headroom is inside the V13_5 swap record");
+/* The legacy triple is not a different encoding, only a coarser view of
+ * bl_nits: DAC at mantissa bits 24..55, power as the exponent's top byte. */
+_Static_assert(ASI_DCPEP_SWAP_BL_VALUE_OFFSET ==
+                       ASI_DCPEP_SWAP_BL_NITS_OFFSET + 3u &&
+                   ASI_DCPEP_SWAP_BL_POWER_OFFSET ==
+                       ASI_DCPEP_SWAP_BL_NITS_OFFSET + 7u,
+               "the m1n1 DAC/power bytes are the high bytes of bl_nits");
+
+/* IOSurface descriptor bytes: format fourcc at +0x0b, xfer_func at +0x13,
+ * colorspace at +0x14.  Values are Linux's iomfb_plane.h wire values, mirrored
+ * in-tree by AppleDcpIomfbV26Core.h's H17G enums.  The BGRA/SDR pair is the
+ * measured J416s default every shipped present already sends, so it keeps its
+ * exact bytes. */
+#define ASI_DCPEP_IOSURFACE_FORMAT_ARGB "ARGB" /* fourcc ('A','R','G','B'): 8-bit BGRA */
+#define ASI_DCPEP_IOSURFACE_FORMAT_L10R "r01l" /* fourcc ('r','0','1','l'): X2R10G10B10 */
+#define ASI_DCPEP_XFER_FUNC_SDR 13u
+#define ASI_DCPEP_XFER_FUNC_PQ 16u    /* SMPTE ST 2084 */
+#define ASI_DCPEP_COLORSPACE_SRGB 1u  /* J416s SDR default, preserved as measured */
+#define ASI_DCPEP_COLORSPACE_BT2020 9u
+#define ASI_DCPEP_COLORSPACE_P3_D65 12u
+
+/* EDR headroom is published in thousandths, 1000 == unity, and the SDR
+ * picture keeps its luminance while EDR content spends the headroom above it:
+ * the panel is driven at sdr_nits * headroom / 1000.  16000 (16x) is the
+ * policy ceiling, 10000 nits the most this codec will ask for. */
+#define ASI_DCPEP_EDR_UNITY_X1000 1000u
+#define ASI_DCPEP_EDR_HEADROOM_MAX_X1000 16000u
+#define ASI_DCPEP_EDR_MAX_NITS 10000u
+/* Overshoot ceiling published while headroom exists: 1.3x the driven nits. */
+#define ASI_DCPEP_EDR_LIMIT_NUM 13u
+#define ASI_DCPEP_EDR_LIMIT_DEN 10u
+
+/* Exact IEEE 754 binary64 nearest numerator/denominator for the small
+ * positive integers this record carries (nit values and thousandth ratios), by
+ * integer long division: the kernel path never uses floating point.  Returns 0
+ * for a zero numerator or denominator. */
+uint64_t asi_dcpep_binary64_ratio(uint32_t numerator, uint32_t denominator);
+
+/* Write the EDR publication for a PQ present into an already-built V13_5 swap
+ * record: bl_nits = sdr_nits * edr_headroom_x1000 / 1000, the 1.3x overshoot
+ * ceiling beside it, edr_scale = 1000 / headroom and edr_headroom =
+ * headroom / 1000.  The limit flag stays clear at unity headroom, where there
+ * is nothing above the SDR picture to license.  Rejects
+ * (ASI_DCPEP_ERR_ARGUMENT) a NULL record, (ASI_DCPEP_ERR_RANGE) a zero or
+ * above-ceiling driven nits, headroom below unity or above
+ * ASI_DCPEP_EDR_HEADROOM_MAX_X1000. */
+int asi_dcpep_swap_rec_set_edr(
+    uint8_t swap_record[ASI_DCPEP_SWAP_REC_V13_5_SIZE], uint32_t sdr_nits,
+    uint32_t edr_headroom_x1000);
+
 /* swap_enabled/swap_completed are a per-slot bitmask, not a magic constant.
  *
  * Asahi (iomfb_template.c:1302-1333) uses IOMFB_SET_BACKGROUND|0x7 with
@@ -440,6 +540,7 @@ struct asi_dcpep_swap_submit_v13_5 {
     /* Set on the first swap after takeover only.  Adds the background clear
      * to swap_enabled so the inherited surface 0 framebuffer stops sticking. */
     bool clear_surfaces;
+    bool below_notch;
     uint64_t surface_iova;
     uint32_t width;
     uint32_t height;
@@ -468,10 +569,54 @@ struct asi_dcpep_swap_submit_v13_5 {
     uint32_t cursor_dst_y;
     uint32_t cursor_rect_width;
     uint32_t cursor_rect_height;
+    /* ---- 10-bit and HDR, opt-in and off by default ----
+     *
+     * A caller that leaves these four fields zero keeps the shipped 8-bit BGRA
+     * SDR wire byte for byte.  Set them through
+     * asi_dcpep_swap_submit_set_color rather than one at a time: the
+     * combinations below are only valid together. */
+    /* Primary surface is X2R10G10B10 (fourcc 'l10r') instead of 8-bit BGRA.
+     * The cursor surface always stays 8-bit BGRA: Windows composites it over
+     * either content encoding. */
+    bool l10r;
+    /* Publish PQ (SMPTE ST 2084) in BT.2020 primaries plus EDR headroom.
+     * Requires l10r -- 8-bit BGRA cannot carry PQ, so asking for it is a
+     * caller bug rather than something to round down silently. */
+    bool pq;
+    /* SDR desktop profile, independent of pixel depth. PQ always uses BT.2020. */
+    bool sdr_p3;
+    bool reset_edr; /* First powered SDR swap after extended range. */
+    /* SDR brightness in integer nits, 1..ASI_DCPEP_EDR_MAX_NITS, never a DAC
+     * value.  Read only when `pq` is set; the panel is then driven at
+     * sdr_nits * edr_headroom_x1000 / 1000 so the SDR picture keeps the
+     * luminance the user asked for. */
+    uint32_t sdr_nits;
+    /* EDR headroom in thousandths (1000 is unity, 16000 the policy ceiling).
+     * Read only when `pq` is set, and required when it is. */
+    uint32_t edr_headroom_x1000;
 };
 
-/* Validate all geometry/timestamp/backlight invariants without writing the
- * fixed-size payload.  Present uses this before reserving a swap id so a
+/* Validate the opt-in colour request on its own.  Returns ASI_DCPEP_OK for an
+ * all-default (SDR BGRA) request and for SDR 10-bit; rejects
+ * (ASI_DCPEP_ERR_ARGUMENT) PQ without a 10-bit surface, PQ without an SDR nits
+ * figure, or EDR figures without PQ, and (ASI_DCPEP_ERR_RANGE) headroom
+ * outside [1000, 16000] or driven nits outside 1..ASI_DCPEP_EDR_MAX_NITS.
+ * asi_dcpep_swap_submit_v13_5_validate runs the same check, so a caller that
+ * forgets it still cannot emit an inconsistent record. */
+int asi_dcpep_swap_submit_color_check(bool l10r, bool pq, uint32_t sdr_nits,
+                                      uint32_t edr_headroom_x1000);
+
+/* Stamp the whole colour request in one step, after checking it with
+ * asi_dcpep_swap_submit_color_check.  Nothing is written on failure, so a
+ * rejected request leaves the config exactly as it was: call this every
+ * present -- (false, false, 0, 0) for SDR, non-internal displays and any
+ * fallback -- and present that same SDR path if it fails. */
+int asi_dcpep_swap_submit_set_color(struct asi_dcpep_swap_submit_v13_5 *config,
+                                    bool l10r, bool pq, uint32_t sdr_nits,
+                                    uint32_t edr_headroom_x1000);
+
+/* Validate all geometry/timestamp/backlight/colour invariants without writing
+ * the fixed-size payload.  Present uses this before reserving a swap id so a
  * local argument error cannot be misclassified as an uncertain transport. */
 int asi_dcpep_swap_submit_v13_5_validate(
     const struct asi_dcpep_swap_submit_v13_5 *config);
@@ -484,7 +629,7 @@ int asi_dcpep_swap_start_v13_5_response_parse(
     const uint8_t *response, size_t response_size, uint32_t *swap_id,
     uint32_t *ret);
 
-/* True only for the native J414s geometry at the exact selected 120 Hz mode.
+/* True only for supported ProMotion geometries at the selected 120 Hz mode.
  * This is the policy gate used by Display before setting A408 fields. */
 bool asi_dcpep_j414s_uses_timestamps(uint32_t width, uint32_t height,
                                        uint32_t refresh_hz);

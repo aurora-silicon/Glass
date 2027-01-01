@@ -78,6 +78,11 @@ int asi_disp_edid_build(uint32_t width, uint32_t height, uint32_t width_mm,
  * The native 120 Hz timing is advertised separately through VidPN/DCP. */
 int asi_disp_edid_build_j414s(uint8_t out[ASI_DISP_EDID_SIZE]);
 
+/* Preserve the sRGB primaries and compatibility timing; no CTA PQ block. */
+int asi_disp_edid_build_sdr10(uint32_t width, uint32_t height,
+                              uint32_t width_mm, uint32_t height_mm,
+                              uint8_t out[ASI_DISP_EDID_SIZE]);
+
 /* Build a 256-byte EDID 1.4 + CTA-861 Rev 3 extension block advertising
  * 10 bpc Display P3 primaries, BT.2020 colorimetry, and ST 2084 (PQ) HDR
  * static metadata for Liquid Retina XDR mini-LED panels (J516c). */

@@ -385,9 +385,6 @@ int asi_dcpep_cb_parse(const uint8_t *chan_buf, size_t chan_buf_len, uint32_t of
 #define SWAP_REC_SWAP_ENABLED_OFFSET 0x104u
 #define SWAP_REC_SWAP_COMPLETED_OFFSET 0x108u
 #define SWAP_REC_BG_COLOR_OFFSET 0x10Cu
-#define SWAP_REC_BL_UNK_OFFSET 0x2E7u
-#define SWAP_REC_BL_VALUE_OFFSET ASI_DCPEP_SWAP_BL_VALUE_OFFSET
-#define SWAP_REC_BL_POWER_OFFSET ASI_DCPEP_SWAP_BL_POWER_OFFSET
 
 #define IOSURFACE_IS_PREMULTIPLIED_OFFSET 2u
 #define IOSURFACE_FORMAT_OFFSET 11u
@@ -438,14 +435,21 @@ static void put_positioned_rect(uint8_t *record, uint32_t offset,
 
 static void pack_linear_surface(uint8_t *surface, uint32_t surface_id,
                                 uint32_t width, uint32_t height,
-                                uint32_t stride, uint32_t buffer_size)
+                                uint32_t stride, uint32_t buffer_size,
+                                uint8_t xfer_func, uint8_t colorspace,
+                                bool l10r)
 {
     memset(surface, 0, ASI_DCPEP_IOSURFACE_V13_5_SIZE);
-    /* DCP_FORMAT_BGRA is fourcc('A','R','G','B'), serialized little-endian
-     * as the ASCII bytes "ARGB" (iomfb_plane.h / m1n1 FourCC). */
-    memcpy(surface + IOSURFACE_FORMAT_OFFSET, "ARGB", 4);
-    surface[IOSURFACE_XFER_FUNC_OFFSET] = 13u; /* SDR */
-    surface[IOSURFACE_COLORSPACE_OFFSET] = 1u;
+    /* fourcc('A','R','G','B') for 8-bit BGRA and fourcc('r','0','1','l') for
+     * 10-bit X2R10G10B10, serialized little-endian as the ASCII bytes below
+     * (iomfb_plane.h / m1n1 FourCC).  Both are four bytes per pixel, so pitch,
+     * pixel size and buffer size are the same for either. */
+    memcpy(surface + IOSURFACE_FORMAT_OFFSET,
+           l10r ? ASI_DCPEP_IOSURFACE_FORMAT_L10R
+                : ASI_DCPEP_IOSURFACE_FORMAT_ARGB,
+           4);
+    surface[IOSURFACE_XFER_FUNC_OFFSET] = xfer_func;
+    surface[IOSURFACE_COLORSPACE_OFFSET] = colorspace;
     put_u32le(surface + IOSURFACE_STRIDE_OFFSET, stride);
     surface[IOSURFACE_PIX_SIZE_OFFSET] = 4u;
     surface[IOSURFACE_PEL_W_OFFSET] = 1u;
@@ -499,9 +503,9 @@ int asi_dcpep_swap_start_v13_5_response_parse(
 bool asi_dcpep_j414s_uses_timestamps(uint32_t width, uint32_t height,
                                        uint32_t refresh_hz)
 {
-    return refresh_hz == 120u &&
-           ((width == 3024u && height == 1964u) ||
-            (width == 3456u && height == 2234u));
+    return ((width == 3024u && height == 1964u) ||
+            (width == 3456u && (height == 2234u || height == 2160u))) &&
+           refresh_hz == 120u;
 }
 
 int asi_dcpep_swap_rec_set_timestamps(
@@ -515,6 +519,150 @@ int asi_dcpep_swap_rec_set_timestamps(
     return ASI_DCPEP_OK;
 }
 
+/* ---- V13_5 colour / EDR record fields ---- */
+
+uint64_t asi_dcpep_binary64_ratio(uint32_t n, uint32_t d)
+{
+    uint64_t numerator = n, denominator = d;
+    uint64_t mantissa = 0;
+    int exponent = 0;
+    unsigned int index;
+
+    if (numerator == 0u || denominator == 0u)
+        return 0u;
+    /* Normalise so the quotient is in [1, 2); `exponent` carries the binary
+     * scale, negative for a ratio below one. */
+    while (numerator >= 2u * denominator) {
+        denominator <<= 1;
+        exponent++;
+    }
+    while (numerator < denominator) {
+        numerator <<= 1;
+        exponent--;
+    }
+    /* One integer bit plus 52 fraction bits, by school long division. */
+    for (index = 0; index < 53u; index++) {
+        mantissa <<= 1;
+        if (numerator >= denominator) {
+            mantissa |= 1u;
+            numerator -= denominator;
+        }
+        numerator <<= 1;
+    }
+    /* Round to nearest, and carry into the exponent if the significand
+     * rounded up past 2.0. */
+    if (numerator >= denominator && ++mantissa == (UINT64_C(1) << 53)) {
+        mantissa >>= 1;
+        exponent++;
+    }
+    return ((uint64_t)(exponent + 1023) << 52) |
+           (mantissa & ((UINT64_C(1) << 52) - 1u));
+}
+
+/* Range half of the colour request: the numbers EDR itself has to publish. */
+static int edr_nits_check(uint32_t sdr_nits, uint32_t edr_headroom_x1000)
+{
+    uint64_t nits;
+
+    if (sdr_nits > ASI_DCPEP_EDR_MAX_NITS ||
+        edr_headroom_x1000 < ASI_DCPEP_EDR_UNITY_X1000 ||
+        edr_headroom_x1000 > ASI_DCPEP_EDR_HEADROOM_MAX_X1000) {
+        return ASI_DCPEP_ERR_RANGE;
+    }
+    nits = (uint64_t)sdr_nits * edr_headroom_x1000 /
+           ASI_DCPEP_EDR_UNITY_X1000;
+    return (nits == 0u || nits > ASI_DCPEP_EDR_MAX_NITS)
+               ? ASI_DCPEP_ERR_RANGE
+               : ASI_DCPEP_OK;
+}
+
+int asi_dcpep_swap_submit_color_check(bool l10r, bool pq, uint32_t sdr_nits,
+                                      uint32_t edr_headroom_x1000)
+{
+    if (!pq) {
+        /* EDR figures without PQ would be silently unhonoured: the legacy
+         * brightness bytes carry no headroom at all.  Asking for SDR 10-bit
+         * needs no EDR figures, so l10r alone is fine here. */
+        return (sdr_nits == 0u && edr_headroom_x1000 == 0u)
+                   ? ASI_DCPEP_OK
+                   : ASI_DCPEP_ERR_ARGUMENT;
+    }
+    /* 8-bit BGRA cannot carry PQ, and PQ without a brightness has no headroom
+     * to publish over. */
+    if (!l10r || sdr_nits == 0u)
+        return ASI_DCPEP_ERR_ARGUMENT;
+    return edr_nits_check(sdr_nits, edr_headroom_x1000);
+}
+
+int asi_dcpep_swap_submit_set_color(struct asi_dcpep_swap_submit_v13_5 *config,
+                                    bool l10r, bool pq, uint32_t sdr_nits,
+                                    uint32_t edr_headroom_x1000)
+{
+    int status;
+
+    if (config == NULL)
+        return ASI_DCPEP_ERR_ARGUMENT;
+    status = asi_dcpep_swap_submit_color_check(l10r, pq, sdr_nits,
+                                               edr_headroom_x1000);
+    if (status != ASI_DCPEP_OK)
+        return status;
+    config->l10r = l10r;
+    config->pq = pq;
+    config->reset_edr = false;
+    config->sdr_nits = sdr_nits;
+    config->edr_headroom_x1000 = edr_headroom_x1000;
+    return ASI_DCPEP_OK;
+}
+
+int asi_dcpep_swap_rec_set_edr(
+    uint8_t swap_record[ASI_DCPEP_SWAP_REC_V13_5_SIZE], uint32_t sdr_nits,
+    uint32_t edr_headroom_x1000)
+{
+    uint8_t *flags;
+    uint32_t nits;
+    int status;
+
+    if (swap_record == NULL)
+        return ASI_DCPEP_ERR_ARGUMENT;
+    status = edr_nits_check(sdr_nits, edr_headroom_x1000);
+    if (status != ASI_DCPEP_OK)
+        return status;
+    /* Integer nits only, floored: the panel is never asked for more than the
+     * caller's SDR picture times its headroom. Bounds above cap the
+     * intermediate product at 10000 * 16000, within uint32_t. */
+    nits = sdr_nits * edr_headroom_x1000 / ASI_DCPEP_EDR_UNITY_X1000;
+
+    flags = swap_record + ASI_DCPEP_SWAP_BL_FLAGS_OFFSET;
+    flags[ASI_DCPEP_SWAP_BL_FLAG_NITS] = 1u;
+    flags[ASI_DCPEP_SWAP_BL_FLAG_EDR_SCALE] = 1u;
+    flags[ASI_DCPEP_SWAP_BL_FLAG_EDR_HEADROOM] = 1u;
+    put_u64le(swap_record + ASI_DCPEP_SWAP_BL_NITS_OFFSET,
+              asi_dcpep_binary64_ratio(nits, 1u));
+    put_u64le(swap_record + ASI_DCPEP_SWAP_EDR_SCALE_OFFSET,
+              asi_dcpep_binary64_ratio(ASI_DCPEP_EDR_UNITY_X1000,
+                                       edr_headroom_x1000));
+    put_u64le(swap_record + ASI_DCPEP_SWAP_EDR_HEADROOM_OFFSET,
+              asi_dcpep_binary64_ratio(edr_headroom_x1000,
+                                       ASI_DCPEP_EDR_UNITY_X1000));
+    /* The 1.3x ceiling exists to bound an EDR overshoot window, so it is only
+     * published while there is headroom above the SDR picture to spend; at
+     * unity it would license a panel brighter than anything asked for. */
+    if (edr_headroom_x1000 > ASI_DCPEP_EDR_UNITY_X1000) {
+        flags[ASI_DCPEP_SWAP_BL_FLAG_LIMIT] = 1u;
+        /* 1.3x the driven nits as one exact rational, not an integer nits
+         * value rounded first: the field is a binary64 ceiling. */
+        put_u64le(swap_record + ASI_DCPEP_SWAP_BL_LIMIT_OFFSET,
+                  asi_dcpep_binary64_ratio(nits * ASI_DCPEP_EDR_LIMIT_NUM,
+                                           ASI_DCPEP_EDR_LIMIT_DEN));
+    } else {
+        /* Dropping back to unity must not leave a ceiling published for a
+         * headroom that is no longer offered. */
+        flags[ASI_DCPEP_SWAP_BL_FLAG_LIMIT] = 0u;
+        put_u64le(swap_record + ASI_DCPEP_SWAP_BL_LIMIT_OFFSET, 0u);
+    }
+    return ASI_DCPEP_OK;
+}
+
 int asi_dcpep_swap_submit_v13_5_validate(
     const struct asi_dcpep_swap_submit_v13_5 *config)
 {
@@ -525,6 +673,8 @@ int asi_dcpep_swap_submit_v13_5_validate(
         config->width > UINT32_MAX / 4u) {
         return ASI_DCPEP_ERR_ARGUMENT;
     }
+    if (config->below_notch && (config->width != 3456u || config->height != 2160u))
+        return ASI_DCPEP_ERR_RANGE;
     if (config->stride != config->width * 4u) {
         return ASI_DCPEP_ERR_RANGE;
     }
@@ -571,7 +721,11 @@ int asi_dcpep_swap_submit_v13_5_validate(
         return config->use_timestamps ? ASI_DCPEP_ERR_ARGUMENT
                                       : ASI_DCPEP_ERR_RANGE;
     }
-    return ASI_DCPEP_OK;
+    if (config->reset_edr && config->pq)
+        return ASI_DCPEP_ERR_ARGUMENT;
+    return asi_dcpep_swap_submit_color_check(
+        config->l10r, config->pq, config->sdr_nits,
+        config->edr_headroom_x1000);
 }
 
 int asi_dcpep_swap_submit_v13_5_pack(
@@ -584,6 +738,8 @@ int asi_dcpep_swap_submit_v13_5_pack(
     uint32_t index;
     uint32_t slot;
     uint32_t swap_enabled;
+    uint8_t primary_xfer;
+    uint8_t primary_colorspace;
     const uint32_t cursor_slot = ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u;
     size_t offset;
     int validate_status;
@@ -604,13 +760,21 @@ int asi_dcpep_swap_submit_v13_5_pack(
      * and surf_flags are u32[4], src_rect and dst_rect are dcp_rect[4].
      * Describe the surface in the same slot swap_enabled names. */
     slot = config->surface_slot;
+    /* Display P3 uses the same transfer function as sRGB. Only the SDR
+     * primary changes gamut; the cursor retains its own sRGB description. */
+    primary_xfer = (uint8_t)(config->pq ? ASI_DCPEP_XFER_FUNC_PQ
+                                        : ASI_DCPEP_XFER_FUNC_SDR);
+    primary_colorspace = (uint8_t)(
+        config->pq ? ASI_DCPEP_COLORSPACE_BT2020 :
+        config->sdr_p3 ? ASI_DCPEP_COLORSPACE_P3_D65 : ASI_DCPEP_COLORSPACE_SRGB);
     put_u32le(swap_record + SWAP_REC_SURF_IDS_OFFSET + slot * 4u,
               config->surface_id);
     put_rect(swap_record, SWAP_REC_SRC_RECTS_OFFSET + slot * SWAP_REC_RECT_SIZE,
              config->width, config->height);
     put_u32le(swap_record + SWAP_REC_SURF_FLAGS_OFFSET + slot * 4u, 1u);
-    put_rect(swap_record, SWAP_REC_DST_RECTS_OFFSET + slot * SWAP_REC_RECT_SIZE,
-             config->width, config->height);
+    const uint32_t top = config->below_notch ? 74u : 0u;
+    put_positioned_rect(swap_record, SWAP_REC_DST_RECTS_OFFSET + slot * SWAP_REC_RECT_SIZE,
+                        0u, top, config->width, config->height);
     swap_enabled = UINT32_C(1) << slot;
     if (config->cursor_visible) {
         put_u32le(swap_record + SWAP_REC_SURF_IDS_OFFSET + cursor_slot * 4u,
@@ -626,7 +790,7 @@ int asi_dcpep_swap_submit_v13_5_pack(
         put_positioned_rect(
             swap_record,
             SWAP_REC_DST_RECTS_OFFSET + cursor_slot * SWAP_REC_RECT_SIZE,
-            config->cursor_dst_x, config->cursor_dst_y,
+            config->cursor_dst_x, config->cursor_dst_y + top,
             config->cursor_rect_width, config->cursor_rect_height);
         swap_enabled |= UINT32_C(1) << cursor_slot;
     } else if (config->cursor_clear) {
@@ -643,13 +807,38 @@ int asi_dcpep_swap_submit_v13_5_pack(
     put_u32le(swap_record + SWAP_REC_SWAP_COMPLETED_OFFSET, swap_enabled);
     put_u32le(swap_record + SWAP_REC_BG_COLOR_OFFSET,
               config->clear_surfaces ? UINT32_C(0xFF000000) : 0u);
-    put_u64le(swap_record + SWAP_REC_BL_UNK_OFFSET, 1u);
-    put_u32le(swap_record + SWAP_REC_BL_VALUE_OFFSET,
-              config->use_backlight ? config->backlight_dac
-                                    : ASI_DCPEP_BACKLIGHT_DEFAULT_DAC);
-    swap_record[SWAP_REC_BL_POWER_OFFSET] =
-        config->use_backlight ? config->backlight_power
-                              : ASI_DCPEP_BACKLIGHT_POWER_ON;
+    if (config->pq) {
+        /* A PQ present publishes real nits and headroom instead of the legacy
+         * DAC view of the same bl_nits field, so the DAC words are not written
+         * at all: they would overwrite the exponent and mantissa. */
+        if (asi_dcpep_swap_rec_set_edr(swap_record, config->sdr_nits,
+                                       config->edr_headroom_x1000) !=
+            ASI_DCPEP_OK) {
+            /* validate() already rejected every combination that lands here. */
+            return ASI_DCPEP_ERR_RANGE;
+        }
+    } else {
+        /* Legacy view, byte for byte: bl_flags[0] set by the low byte of this
+         * u64, the DAC in bl_nits' mantissa bits and 0x40 as its top exponent
+         * byte -- the exact record every shipped SDR present sends. */
+        put_u64le(swap_record + ASI_DCPEP_SWAP_BL_FLAGS_OFFSET, 1u);
+        put_u32le(swap_record + ASI_DCPEP_SWAP_BL_VALUE_OFFSET,
+                  config->use_backlight ? config->backlight_dac
+                                        : ASI_DCPEP_BACKLIGHT_DEFAULT_DAC);
+        swap_record[ASI_DCPEP_SWAP_BL_POWER_OFFSET] =
+            config->use_backlight ? config->backlight_power
+                                  : ASI_DCPEP_BACKLIGHT_POWER_ON;
+        if (config->reset_edr && swap_record[ASI_DCPEP_SWAP_BL_POWER_OFFSET]) {
+            /* Unset flags mean "retain", not unity. Leave the SDR DAC intact. */
+            uint8_t *flags = swap_record + ASI_DCPEP_SWAP_BL_FLAGS_OFFSET;
+            flags[ASI_DCPEP_SWAP_BL_FLAG_EDR_SCALE] = 1u;
+            flags[ASI_DCPEP_SWAP_BL_FLAG_EDR_HEADROOM] = 1u;
+            put_u64le(swap_record + ASI_DCPEP_SWAP_EDR_SCALE_OFFSET,
+                      UINT64_C(0x3ff0000000000000));
+            put_u64le(swap_record + ASI_DCPEP_SWAP_EDR_HEADROOM_OFFSET,
+                      UINT64_C(0x3ff0000000000000));
+        }
+    }
     if (config->use_timestamps &&
         asi_dcpep_swap_rec_set_timestamps(swap_record,
                                              config->timestamp) !=
@@ -663,7 +852,8 @@ int asi_dcpep_swap_submit_v13_5_pack(
         if (index == slot) {
             pack_linear_surface(surface, config->surface_id, config->width,
                                 config->height, config->stride,
-                                (uint32_t)buffer_size64);
+                                (uint32_t)buffer_size64, primary_xfer,
+                                primary_colorspace, config->l10r);
             /* DCP has no format without alpha. Blended as premultiplied over
              * the black background, the bottommost plane keeps its colors
              * whatever a flipped program picture holds in its alpha channel
@@ -673,7 +863,9 @@ int asi_dcpep_swap_submit_v13_5_pack(
             pack_linear_surface(
                 surface, config->cursor_surface_id, config->cursor_width,
                 config->cursor_height, config->cursor_stride,
-                config->cursor_stride * config->cursor_height);
+                config->cursor_stride * config->cursor_height,
+                (uint8_t)ASI_DCPEP_XFER_FUNC_SDR,
+                (uint8_t)ASI_DCPEP_COLORSPACE_SRGB, false);
         } else {
             memset(surface, 0, ASI_DCPEP_IOSURFACE_V13_5_SIZE);
         }

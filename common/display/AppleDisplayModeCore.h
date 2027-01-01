@@ -76,6 +76,13 @@
 #define ASI_DISP_J313_STRIDE 10240u
 #define ASI_DISP_J313_WIDTH_MM  286u
 #define ASI_DISP_J313_HEIGHT_MM 179u
+/* J416s shares the J516c raster, but may inherit a below-notch GOP. */
+#define ASI_DISP_J416S_WIDTH  3456u
+#define ASI_DISP_J416S_HEIGHT 2234u
+#define ASI_DISP_J416S_NOTCH_CROPPED_HEIGHT 2160u
+#define ASI_DISP_J416S_STRIDE 13824u
+#define ASI_DISP_J416S_WIDTH_MM  345u
+#define ASI_DISP_J416S_HEIGHT_MM 223u
 #define ASI_DISP_J414S_WIDTH_MM  302u
 #define ASI_DISP_J414S_HEIGHT_MM 196u
 
@@ -251,6 +258,17 @@ int asi_disp_fb_validate(uint32_t width, uint32_t height, uint32_t stride,
  * whether to advertise the canonical native timing or fall back to a bare
  * inherited mode with no native-timing claim). */
 bool asi_disp_fb_is_j414s_native(uint32_t width, uint32_t height, uint32_t stride);
+static inline bool asi_disp_is_j416s_size(uint32_t width, uint32_t height)
+{
+    return width == ASI_DISP_J416S_WIDTH &&
+           (height == ASI_DISP_J416S_HEIGHT ||
+            height == ASI_DISP_J416S_NOTCH_CROPPED_HEIGHT);
+}
+
+bool asi_disp_fb_is_j416s_native(uint32_t width, uint32_t height, uint32_t stride);
+int asi_disp_timing_j416s_fixed(uint32_t width, uint32_t height,
+                                uint32_t refresh_hz,
+                                struct asi_disp_timing *out);
 
 /* ---- Scaled VidPN source modes and DCP hardware scaler geometry ---- */
 

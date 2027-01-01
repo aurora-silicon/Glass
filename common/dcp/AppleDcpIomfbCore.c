@@ -632,8 +632,14 @@ int asi_dcp_iomfb_parse_timing_elements(
     const uint8_t *data, size_t data_len,
     struct asi_dcp_iomfb_timing_catalog *result)
 {
-    return parse_timing_elements_internal(
+    int rc = parse_timing_elements_internal(
         data, data_len, IOMFB_J414S_WIDTH, IOMFB_J414S_HEIGHT, false, result);
+    if (rc == ASI_DCP_IOMFB_OK &&
+        result->hz60.valid == 0u && result->hz120.valid == 0u) {
+        rc = parse_timing_elements_internal(
+            data, data_len, 3456u, 2234u, false, result);
+    }
+    return rc;
 }
 
 int asi_dcp_iomfb_parse_timing_elements_for_size(
@@ -1329,9 +1335,15 @@ static int iomfb_cb_prop_end(struct asi_dcp_iomfb_client *client,
         status = client->panel_16 != 0u
                      ? asi_dcp_iomfb_parse_timing_elements_for_size(
                            client->chunk_data, client->chunk_length,
-                           3456u, 2234u, &parsed)
+                           3456u, client->notch_cropped ? 2160u : 2234u, &parsed)
                      : asi_dcp_iomfb_parse_timing_elements(
                            client->chunk_data, client->chunk_length, &parsed);
+        /* A below-notch GOP need not imply a cropped physical timing.
+         * Never mix rates from different rasters in one catalog. */
+        if (status == ASI_DCP_IOMFB_OK && client->panel_16 &&
+            client->notch_cropped && !parsed.hz60.valid && !parsed.hz120.valid)
+            status = asi_dcp_iomfb_parse_timing_elements_for_size(
+                client->chunk_data, client->chunk_length, 3456u, 2234u, &parsed);
         if (result != NULL) {
             memset(result, 0, sizeof(*result));
             result->has_timing_catalog = 1u;

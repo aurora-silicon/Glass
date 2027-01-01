@@ -3557,6 +3557,78 @@ static VOID AgxwDisplayGetActiveMode(
     *HeightOut = h;
 }
 
+/* Triton and DXVK store packed 10-bit primaries in DCP's L10R order. */
+static uint32_t AgxwDisplayScanoutFormatFor(D3DDDIFORMAT Format)
+{
+    return agxw_display_format_is_ten_bit((uint32_t)Format)
+               ? APPLE_DISPLAY_FMT_X2R10G10B10
+               : APPLE_DISPLAY_FMT_BGRA8888;
+}
+
+#if APPLE_DISPLAY_DIRECT_SESSION
+/* TRUE only for the local internal J416s panel's legacy DCP 13.5 path.  The
+ * DirectOwner (J813) 10-bit model is a separate path and keeps its own gates,
+ * so nothing here changes it.  Every caller is inside the same
+ * APPLE_DISPLAY_DIRECT_SESSION guard as this definition, so a build without
+ * the display library has neither the reference nor the definition. */
+static BOOLEAN AgxwDisplayJ416sTenBitPath(VOID)
+{
+    return AppleDisplayJ416sTenBit() ? TRUE : FALSE;
+}
+/* The per-surface colour cache's Colorspace byte marks a J416s tag (the SDR
+ * and PQ marks share no value with the DirectOwner colourspace enums, and
+ * XferFunc stays zero), so the two models can never read each other's entry.
+ * The entry is keyed by handle and cleared by AgxwDisplayReleaseSurfacePages
+ * for both models. */
+#define AGXW_DISPLAY_J416s_TAG_SDR 0x40u
+#define AGXW_DISPLAY_J416s_TAG_PQ 0x41u
+
+/* Publish the J416s per-surface PQ tag the display library reads when it
+ * builds the A408 swap.  Keyed by (handle, PQ) so an unchanged present does
+ * not re-enter the display library and a changed one always does.
+ *
+ * A refusal is returned, never papered over: retrying PQ pixels as SDR would
+ * put a PQ image on an SDR transfer (or leave an SDR frame tagged PQ), which
+ * is precisely the wrong picture this path exists to avoid.  The caller
+ * aborts the present before PresentScanout. */
+static NTSTATUS AgxwDisplayTagJ416sSurface(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_DISPLAY_SCANOUT_SURFACE Surface,
+    _In_ BOOLEAN Pq)
+{
+    PAGXW_DISPLAY_SURFACE_COLOR_CACHE cache = NULL;
+    UCHAR tag = Pq ? (UCHAR)AGXW_DISPLAY_J416s_TAG_PQ
+                   : (UCHAR)AGXW_DISPLAY_J416s_TAG_SDR;
+    NTSTATUS status;
+
+    if (Surface >= &Adapter->DisplayScanoutSurfaces[0] &&
+        Surface <
+            &Adapter->DisplayScanoutSurfaces[AGXW_DISPLAY_SCANOUT_SURFACE_COUNT]) {
+        cache = &Adapter->DisplaySurfaceColorCache[
+            Surface - &Adapter->DisplayScanoutSurfaces[0]];
+        if (cache->Valid != 0u && cache->Handle == Surface->Handle &&
+            cache->Colorspace == tag && cache->XferFunc == 0u)
+            return STATUS_SUCCESS;
+    }
+    status = AppleDisplayJ416sSetColor(
+        Adapter->DisplayScanoutInterface.InterfaceHeader.Context,
+        Surface->Handle, Pq);
+    if (!NT_SUCCESS(status)) {
+        if (cache != NULL)
+            cache->Valid = 0u;
+        return status;
+    }
+    if (cache != NULL) {
+        cache->Handle = Surface->Handle;
+        cache->Colorspace = tag;
+        cache->XferFunc = 0u;
+        cache->EdrHeadroomX1000 = 0u;
+        cache->Valid = 1u;
+    }
+    return STATUS_SUCCESS;
+}
+#endif /* APPLE_DISPLAY_DIRECT_SESSION */
+
 /* Fix (b), SF1-SF4, SF7, SF11, SF15, SF16: a standard primary's present.
  * Refill the slot the DCP retired that is not the pending present's, then
  * name that slot. Both slots busy: hold (STATUS_DEVICE_BUSY, nothing copied).
@@ -3733,6 +3805,9 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
                  || (AppleDisplayDirectOwnerHdrCapable() &&
                      View->Format == D3DDDIFMT_A2R10G10B10 &&
                      !AgxwDisplayAllocationNeedsSnapshot(Adapter, View->Allocation))
+                 || (AgxwDisplayJ416sTenBitPath() &&
+                     agxw_display_format_is_ten_bit((uint32_t)View->Format) &&
+                     !AgxwDisplayAllocationNeedsSnapshot(Adapter, View->Allocation))
 #endif
     );
     (VOID)AgxwDisplayGetOrMapResult(
@@ -3764,10 +3839,19 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
             View->Width, View->Height, scanout_stride,
             (SIZE_T)length, SurfaceOut);
     }
-    /* Direct DCP scanout only supports native BGRA8 / L10R; RGBA8 primaries
-     * must travel through the swizzled snapshot path above so R and B are
-     * never swapped on the panel. */
-    if (View->Format == D3DDDIFMT_A8B8G8R8) {
+    /* Direct DCP scanout only supports native BGRA8 / L10R.  An RGBA8 or
+     * DXGI-order (R in the low 10 bits) primary must travel through the
+     * swizzled snapshot path above so R and B are never swapped on the
+     * panel.  The J416s has no such path.  There the UMD stores its primaries
+     * as A2R10G10B10, and only the primary dxgkrnl makes for a mode set still
+     * says A2B10G10R10.  Show it: refusing would leave its flip, and every
+     * later one, waiting. */
+    if (View->Format == D3DDDIFMT_A8B8G8R8 ||
+        (View->Format == D3DDDIFMT_A2B10G10R10
+#if APPLE_DISPLAY_DIRECT_SESSION
+         && !AgxwDisplayJ416sTenBitPath()
+#endif
+         )) {
         return AgxwDisplayGetOrMapResult(
             Adapter, STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE,
             AGXW_DISPLAY_GET_OR_MAP_STAGE_VALIDATE_VIEW);
@@ -3874,9 +3958,7 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
         Adapter->DisplayScanoutInterface.InterfaceHeader.Context,
         surface->PhysicalPages, (uint32_t)reference_count,
         View->Width, View->Height, scanout_stride,
-        (View->Format == D3DDDIFMT_A2R10G10B10)
-            ? APPLE_DISPLAY_FMT_X2R10G10B10
-            : APPLE_DISPLAY_FMT_BGRA8888,
+        AgxwDisplayScanoutFormatFor(View->Format),
         &surface->Handle, &surface->Dva);
     if (status == STATUS_DEVICE_BUSY && surface->Handle == NULL) {
         /* DCP DART has fewer usable 32 MiB windows (6) than the 8-slot
@@ -3893,9 +3975,7 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
                 Adapter->DisplayScanoutInterface.InterfaceHeader.Context,
                 surface->PhysicalPages, (uint32_t)reference_count,
                 View->Width, View->Height, scanout_stride,
-                (View->Format == D3DDDIFMT_A2R10G10B10)
-                    ? APPLE_DISPLAY_FMT_X2R10G10B10
-                    : APPLE_DISPLAY_FMT_BGRA8888,
+                AgxwDisplayScanoutFormatFor(View->Format),
                 &surface->Handle, &surface->Dva);
         }
     }
@@ -5382,6 +5462,10 @@ static VOID AgxwDisplayFlipWorkerRun(
                      surface->PhysicalReferenceCount != 0u)
                         ? surface->PhysicalReferences[0].Fallback
                         : AGXW_DISPLAY_REFERENCE_APERTURE;
+                /* Cleared when the J416s colour tag is refused: a present
+                 * whose colour state the display library did not accept is
+                 * not submitted at all (see below). */
+                BOOLEAN present_allowed = TRUE;
 
                 AgxwDisplayRecordScanoutEvent(
                     adapter, AGXW_SCANOUT_EVENT_PRESENTED, generation,
@@ -5492,6 +5576,38 @@ static VOID AgxwDisplayFlipWorkerRun(
                                 }
                             }
                         }
+                    } else if (AgxwDisplayJ416sTenBitPath() &&
+                               surface != NULL &&
+                               surface->Handle != NULL &&
+                               (mpo_state.Kind == AGXW_DISPLAY_MPO_NONE ||
+                                mpo_state.Enabled)) {
+                        BOOLEAN pq = FALSE;
+                        NTSTATUS color_status;
+
+                        /* Present-time colour tag: the A408 swap the next
+                         * PresentScanout builds reads this surface's stored
+                         * PQ.  The MPO3 entry resolved it from the plane and
+                         * the committed wire mode; a blt or plain flip is
+                         * tagged SDR.  PQ is only ever true for a surface the
+                         * library holds as X2R10G10B10. */
+                        if (agxw_display_format_is_ten_bit(
+                                (uint32_t)surface->Format) &&
+                            mpo_state.Kind == AGXW_DISPLAY_MPO3) {
+                            pq = mpo_state.ColorSpaceTag == 1u;
+                        }
+                        color_status = AgxwDisplayTagJ416sSurface(
+                            adapter, surface, pq);
+                        if (!NT_SUCCESS(color_status)) {
+                            /* The panel's colour state for this surface is
+                             * unknown, so presenting it would show PQ pixels
+                             * on an SDR transfer (or the reverse).  Abort
+                             * before PresentScanout; the failure path below
+                             * releases the slot and the surface reference. */
+                            (VOID)InterlockedIncrement(
+                                &adapter->DisplayJ416sColorFailures);
+                            status = STATUS_INVALID_DEVICE_STATE;
+                            present_allowed = FALSE;
+                        }
                     }
 #endif
                     (VOID)InterlockedExchange64(
@@ -5505,7 +5621,9 @@ static VOID AgxwDisplayFlipWorkerRun(
                         ULONG retryIdx;
                         LARGE_INTEGER retryDelay;
                         retryDelay.QuadPart = -20000LL; /* 2 ms */
-                        for (retryIdx = 0u; retryIdx < maxAttempts; ++retryIdx) {
+                        for (retryIdx = 0u;
+                             present_allowed && retryIdx < maxAttempts;
+                             ++retryIdx) {
                             swap_id = 0u;
                             status =
                                 adapter->DisplayScanoutInterface.PresentScanout(
@@ -6303,15 +6421,40 @@ static BOOLEAN AgxwMpoAllocationIsScanoutCompatible(
 #if APPLE_DISPLAY_DIRECT_SESSION
          || (AppleDisplayDirectOwnerHdrCapable() &&
              view.Format == D3DDDIFMT_A2R10G10B10)
+         /* Only a primary already in the panel's native order can flip. */
+         || (AgxwDisplayJ416sTenBitPath() &&
+             view.Format == D3DDDIFMT_A2R10G10B10 &&
+             !AgxwDisplayAllocationNeedsSnapshot(Adapter, view.Allocation))
 #endif
         );
     AgxwDereferenceDisplayAllocation(Adapter, view.Allocation);
     return compatible;
 }
 
+#if APPLE_DISPLAY_DIRECT_SESSION
+/* TRUE when the allocation's format is one of the two packed 10-bit desktop
+ * formats.  Holds a display reference for the duration, like the scanout
+ * compatibility check above.  Only the J416s colour rules consult it. */
+static BOOLEAN AgxwMpoAllocationIsTenBit(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ HANDLE Allocation)
+{
+    AGXW_DISPLAY_ALLOCATION_VIEW view;
+    BOOLEAN ten_bit;
+
+    if (Allocation == NULL ||
+        !AgxwReferenceDisplayAllocation(Adapter, Allocation, &view)) {
+        return FALSE;
+    }
+    ten_bit = agxw_display_format_is_ten_bit((uint32_t)view.Format) ? TRUE : FALSE;
+    AgxwDereferenceDisplayAllocation(Adapter, view.Allocation);
+    return ten_bit;
+}
+#endif
+
 static BOOLEAN AgxwMpo3AttributesSupported(
     _In_ PAGXW_ADAPTER Adapter,
-    _In_ const DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES3 *Attributes)
+    _In_ const DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES3 *Attributes,
+    _In_ HANDLE Allocation)
 {
     BOOLEAN colorOk;
 
@@ -6329,6 +6472,21 @@ static BOOLEAN AgxwMpo3AttributesSupported(
             Attributes->ColorSpaceType ==
                 D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020;
     }
+    if (!colorOk && AgxwDisplayJ416sTenBitPath()) {
+        /* The A408 swap carries one transfer-function bit: SDR or PQ.  BT.2020
+         * with PQ is the only HDR signal it can express, so linear scRGB and
+         * BT.2020 with sRGB gamma are refused here rather than shown with the
+         * wrong transfer function.  PQ needs the panel's HDR capability and a
+         * 10-bit allocation: an 8-bit BGRA surface cannot carry PQ, and
+         * relabelling one would blow the SDR picture out. */
+        colorOk =
+            AppleDisplayJ416sHdr() &&
+            AgxwMpoAllocationIsTenBit(Adapter, Allocation) &&
+            Attributes->ColorSpaceType ==
+                D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    }
+#else
+    UNREFERENCED_PARAMETER(Allocation);
 #endif
     return Attributes->Flags.Value == 0u &&
         Attributes->Rotation == D3DDDI_ROTATION_IDENTITY &&
@@ -6484,7 +6642,8 @@ NTSTATUS AgxwCheckMultiPlaneOverlaySupport3(
         (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 3);
         return STATUS_SUCCESS;
     }
-    if (!AgxwMpo3AttributesSupported(adapter, &plane->PlaneAttributes) ||
+    if (!AgxwMpo3AttributesSupported(adapter, &plane->PlaneAttributes,
+                                    plane->hAllocation) ||
         !AgxwMpoAllocationIsScanoutCompatible(
             adapter, plane->hAllocation, FALSE)) {
         Check->ReturnInfo.FailingPlane = 0u;
@@ -6555,7 +6714,15 @@ NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3(
     if (!plane->InputFlags.Enabled) {
         return AgxwDisplayQueueMpoPlaneDisable(adapter, &mpo_state);
     }
-    if (!AgxwMpo3AttributesSupported(adapter, &plane->PlaneAttributes)) {
+    /* The plane's allocation is needed by the colour check (PQ is only valid
+     * on a 10-bit surface), so resolve the context before accepting the
+     * attributes rather than after. */
+    if (plane->ContextCount == 0u || plane->ppContextData == NULL ||
+        plane->ppContextData[0] == NULL)
+        return STATUS_INVALID_PARAMETER;
+    context = plane->ppContextData[0];
+    if (!AgxwMpo3AttributesSupported(adapter, &plane->PlaneAttributes,
+                                    context->hAllocation)) {
         return STATUS_INVALID_PARAMETER;
     }
     if (plane->PlaneAttributes.ColorSpaceType ==
@@ -6567,12 +6734,14 @@ NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3(
     else if (plane->PlaneAttributes.ColorSpaceType ==
              D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020)
         mpo_state.ColorSpaceTag = 3u;
+#if APPLE_DISPLAY_DIRECT_SESSION
+    else if (AppleDisplayJ416sWirePq())
+        /* With an HDR mode committed, DWM composes the 10-bit desktop in PQ
+         * but dxgkrnl still labels its plane with the default G22_P709. */
+        mpo_state.ColorSpaceTag = 1u;
+#endif
     else
         mpo_state.ColorSpaceTag = 0u;
-    if (plane->ContextCount == 0u || plane->ppContextData == NULL ||
-        plane->ppContextData[0] == NULL)
-        return STATUS_INVALID_PARAMETER;
-    context = plane->ppContextData[0];
     if (!AgxwMpoAllocationIsScanoutCompatible(
             adapter, context->hAllocation,
             InterlockedCompareExchange(
@@ -6625,17 +6794,20 @@ NTSTATUS AgxwPostMultiPlaneOverlayPresent(
 
 /* ControlModeBehavior lets the OS ask for two mode-enumeration policies:
  * PrioritizeHDR (rank HDR-capable modes first) and ColorimetricControl (let
- * the OS drive the wire colorimetry rather than the driver).  This driver
- * exposes neither: the mode list comes from the panel's fixed timing set and
- * colorimetry is owned end-to-end by DCP, which we do not reprogram.
+ * the OS drive the wire colorimetry rather than the driver).
+ *
+ * PrioritizeHDR is satisfied exactly when this path really offers HDR modes:
+ * the DirectOwner 10-bit model, or the J416s panel with its 10-bit path and
+ * HDR EDID.  ColorimetricControl is unsatisfied everywhere -- colorimetry is
+ * owned end-to-end by DCP, which this driver does not reprogram.
  *
  * The contract is that Satisfied and NotSatisfied together account for every
- * requested bit, so the honest answer is Satisfied = 0 and NotSatisfied =
- * Request.  Reporting a request as satisfied when nothing changed would make
- * the OS enumerate modes expecting an HDR-first ordering it never gets, and
- * that surfaces to the user as a display that silently refuses HDR content
- * rather than as an error.  STATUS_SUCCESS is still correct -- the call was
- * serviced; the answer is simply "no". */
+ * requested bit, so a bit is satisfied only when the ordering it asks for is
+ * actually produced.  Reporting a request as satisfied when nothing changed
+ * would make the OS enumerate modes expecting an HDR-first ordering it never
+ * gets, and that surfaces to the user as a display that silently refuses HDR
+ * content rather than as an error.  STATUS_SUCCESS is still correct -- the
+ * call was serviced. */
 NTSTATUS AgxwControlModeBehavior(
     CONST HANDLE hAdapter,
     DXGKARG_CONTROLMODEBEHAVIOR *Args)
@@ -6654,6 +6826,10 @@ NTSTATUS AgxwControlModeBehavior(
         Args->Satisfied.PrioritizeHDR = 1u;
         Args->NotSatisfied.PrioritizeHDR = 0u;
     }
+    if (AppleDisplayJ416sHdr() && Args->Request.PrioritizeHDR) {
+        Args->Satisfied.PrioritizeHDR = 1u;
+        Args->NotSatisfied.PrioritizeHDR = 0u;
+    }
 #endif
     return STATUS_SUCCESS;
 }
@@ -6665,10 +6841,13 @@ NTSTATUS AgxwControlModeBehavior(
  * Every bit in DXGK_MONITORLINKINFO_CAPABILITIES is a claim about the wire
  * between us and the panel -- stereo, wide/high colour space -- and the link
  * here is an internal eDP owned by DCP. This driver never programs the wire
- * format, so it cannot honour a mode the OS would only enumerate because we
- * claimed one of these. Leaving Capabilities exactly as the OS supplied it
- * (which is zero) is therefore the accurate report, not a placeholder: the
- * driver adds no capability beyond what the panel's mode list already implies.
+ * format, so it only claims a wide/high capability while the mode list really
+ * carries those modes: HighColorSpace (more than 8 bits per channel) exactly
+ * while the local 10-bit path is live, and WideColorSpace (a gamut wider than
+ * sRGB) only when the HDR EDID that supplies BT.2020 primaries is valid.  On
+ * the J416s legacy path the SDR signal is measured sRGB, so claiming wide
+ * without HDR would invite a mode whose colour cannot be signalled.  The
+ * DirectOwner adapter keeps its existing claim.
  * UsageHints is an input and is deliberately left untouched.
  *
  * The target check is not defensive noise -- with a single fixed panel there
@@ -6694,6 +6873,11 @@ NTSTATUS AgxwUpdateMonitorLinkInfo(
     if (AppleDisplayDirectOwnerHdrCapable()) {
         Args->MonitorLinkInfo.Capabilities.WideColorSpace = 1u;
         Args->MonitorLinkInfo.Capabilities.HighColorSpace = 1u;
+    }
+    if (AgxwDisplayJ416sTenBitPath()) {
+        Args->MonitorLinkInfo.Capabilities.HighColorSpace = 1u;
+        if (AppleDisplayJ416sHdr())
+            Args->MonitorLinkInfo.Capabilities.WideColorSpace = 1u;
     }
 #endif
     return STATUS_SUCCESS;

@@ -142,6 +142,19 @@ int asi_disp_edid_build(uint32_t width, uint32_t height, uint32_t width_mm,
                                             60u, out);
 }
 
+int asi_disp_edid_build_sdr10(uint32_t width, uint32_t height,
+                              uint32_t width_mm, uint32_t height_mm,
+                              uint8_t out[ASI_DISP_EDID_SIZE])
+{
+    int rc = asi_disp_edid_build(width, height, width_mm, height_mm, out);
+    if (rc != ASI_DISP_OK)
+        return rc;
+    /* Only the input depth changes; compensate the checksum by its delta. */
+    out[127] = (uint8_t)(out[127] + out[20] - 0xb5u);
+    out[20] = 0xb5u;
+    return ASI_DISP_OK;
+}
+
 static uint8_t edid_cta_max_lum_code(uint32_t nits)
 {
     /* CTA-861-G: L = 50 * 2^(CV / 32). Common panel targets exact/nearest. */

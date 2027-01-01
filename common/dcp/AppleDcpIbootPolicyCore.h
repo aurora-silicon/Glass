@@ -31,8 +31,8 @@ int asi_dcp_iboot_select_timing(
     uint32_t height, uint32_t target_fps,
     uint8_t selected[ASI_DCP_TIMING_MODE_SIZE], uint32_t *selected_fps);
 
-/* Return the DCP target rate for the native J414s geometry, or the legacy
- * 60 Hz target for a non-J414s surface.  The fallback keeps this policy safe
+/* Return 120 Hz for the supported 14- and 16-inch ProMotion geometries,
+ * or 60 Hz for other surfaces. The fallback keeps this policy safe
  * for external/future display paths that reuse the selector. */
 uint32_t asi_dcp_target_fps_16_16(uint32_t width, uint32_t height);
 

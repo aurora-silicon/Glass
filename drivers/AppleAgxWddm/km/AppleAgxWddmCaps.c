@@ -130,7 +130,11 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * mismatch that produced STATUS_REVISION_MISMATCH when the two last
      * disagreed in the other direction.
      */
+#if ASI_J416S_PANEL == 2
+    caps->WDDMVersion = DXGKDDI_WDDMv2_5;
+#else
     caps->WDDMVersion = DXGKDDI_WDDMv2_4;
+#endif
 
     /* --- memory management: the load-bearing block --- */
     caps->MemoryManagementCaps.VirtualAddressingSupported = 1;
@@ -2535,6 +2539,10 @@ static NTSTATUS AgxwQueryDisplayDriverCapsExtension(
      * query made dxgkrnl collapse an otherwise successful StartDevice into
      * STATUS_DEVICE_CONFIGURATION_ERROR after its system context was
      * created. */
+#if ASI_J416S_PANEL == 2
+    /* DCP scans out PQ from 10-bit surfaces, not from FP16. */
+    caps->HdrARGB10ScanoutSupport = AppleDisplayJ416sHdr() ? 1u : 0u;
+#endif
     return STATUS_SUCCESS;
 }
 

@@ -4122,6 +4122,34 @@ static NTSTATUS AgxwCommitVidPn(
     return status;
 }
 
+#if ASI_J416S_PANEL
+/* Replaces CommitVidPn when registered.  Windows only keeps a target mode's
+ * wire format, and so only reports more than 8 bits per color or offers HDR,
+ * for a driver with this DDI.  A path that cannot be set is reported in its
+ * output fields; the call itself still succeeds. */
+static NTSTATUS AgxwSetTimingsFromVidPn(
+    const HANDLE hAdapter, DXGKARG_SETTIMINGSFROMVIDPN *Args)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    DXGKARG_COMMITVIDPN commit;
+    NTSTATUS status;
+
+    if (adapter == NULL || !adapter->DisplayStarted || Args == NULL ||
+        (Args->PathCount != 0u && Args->pSetTimingPathInfo == NULL))
+        return STATUS_INVALID_PARAMETER;
+    if (AppleDisplayLibrarySetTimingsSupported(Args)) {
+        RtlZeroMemory(&commit, sizeof(commit));
+        commit.hFunctionalVidPn = Args->hFunctionalVidPn;
+        commit.AffectedVidPnSourceId = D3DDDI_ID_ALL;
+        status = AgxwCommitVidPn(hAdapter, &commit);
+    } else {
+        status = STATUS_NOT_SUPPORTED;
+    }
+    AppleDisplayLibraryCompleteSetTimings(&adapter->Display, Args, status);
+    return STATUS_SUCCESS;
+}
+#endif
+
 /* M1 (ruling 5): the first accepted present or flip marks the adapter shown. */
 static NTSTATUS AgxwPresentDdi(HANDLE hContext, DXGKARG_PRESENT *pPresent)
 {
@@ -6366,6 +6394,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     init.DxgkDdiSetVidPnSourceVisibility =
         AgxwSetVidPnSourceVisibility;
     init.DxgkDdiCommitVidPn = AgxwCommitVidPn;
+#if ASI_J416S_PANEL
+    init.DxgkDdiSetTimingsFromVidPn = AgxwSetTimingsFromVidPn;
+#endif
     init.DxgkDdiUpdateActiveVidPnPresentPath =
         AgxwUpdateActiveVidPnPresentPath;
     init.DxgkDdiRecommendMonitorModes = AgxwRecommendMonitorModes;
@@ -6462,15 +6493,16 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      *  - SetPalette -- the only advertised source mode is 32-bpp.
      *  - The legacy overlay family (CreateOverlay/UpdateOverlay/FlipOverlay).
      *    Multi-plane overlay above supersedes it and is what DWM uses.
-     *  - Everything in the WDDM 2.2 block, which this revision has no members
-     *    for: the hardware-scheduling family and the periodic frame
-     *    notifications are already written as refusals in
+     *  - Most of the WDDM 2.2 block: the hardware-scheduling family and the
+     *    periodic frame notifications are already written as refusals in
      *    AppleAgxWddmHwSched.c, and DxgkDdiGetMultiPlaneOverlayCaps /
      *    DxgkDdiGetPostCompositionCaps in AppleAgxWddmDisplay.c, all behind a
      *    DXGKDDI_INTERFACE_VERSION_WDDM2_2 guard.  DxgkDdiSetTimingsFromVidPn
-     *    is deliberately NOT among them: registering it moves dxgkrnl off
-     *    DxgkDdiCommitVidPn onto a different mode-set contract, and that has
-     *    to be designed against a measured boot rather than guessed.
+     *    moves dxgkrnl off DxgkDdiCommitVidPn onto a different mode-set
+     *    contract, so only the J416s panel images register it.
+     *    DxgkDdiSetTargetAdjustedColorimetry is left NULL too: the OS zeroes
+     *    its capability flags, so it carries no HDR signal this driver could
+     *    use (MPO3's per-plane colour space is the authoritative one).
      *  - The WDDM 3.x native-fence, doorbell, live-migration and dirty-tracking
      *    families. We report WDDM 2.1.
      */

@@ -691,6 +691,13 @@ static void test_j414s_swap_payload(void)
           "J414s 60 Hz leaves timestamps clear");
     check(!asi_dcpep_j414s_uses_timestamps(3024, 1964, 121),
           "J414s non-fixed rate cannot enable timestamps");
+    check(asi_dcpep_j414s_uses_timestamps(3456, 2234, 120) &&
+          asi_dcpep_j414s_uses_timestamps(3456, 2160, 120),
+          "16-inch native and notchless 120 Hz require timestamps");
+    check(!asi_dcpep_j414s_uses_timestamps(3456, 2234, 60) &&
+          !asi_dcpep_j414s_uses_timestamps(3456, 2160, 60) &&
+          !asi_dcpep_j414s_uses_timestamps(3456, 1964, 120),
+          "60 Hz or an unknown raster leaves timestamps clear");
     check(asi_dcpep_j414s_uses_timestamps(3456, 2234, 120),
           "16-inch ProMotion 120 Hz timestamp policy");
     check(!asi_dcpep_j414s_uses_timestamps(2560, 1664, 120),
@@ -879,6 +886,22 @@ static void test_j414s_swap_payload(void)
                          8u * (ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u)) ==
               UINT64_C(0x22344000),
           "cursor IOVA lands in zpos-1 slot");
+    {
+        struct asi_dcpep_swap_submit_v13_5 cropped = config;
+        cropped.below_notch = true;
+        cropped.width = 3456u;
+        cropped.stride = 13824u;
+        cropped.height = 2160u;
+        cropped.cursor_dst_y = 2128u;
+        check(asi_dcpep_swap_submit_v13_5_pack(&cropped, payload) == ASI_DCPEP_OK &&
+              test_get_u32le(payload + 0x68u + 16u * ASI_DCPEP_SWAP_PRIMARY_SLOT) == 0u &&
+              test_get_u32le(payload + 0xc8u + 16u * ASI_DCPEP_SWAP_PRIMARY_SLOT) == 74u &&
+              test_get_u32le(payload + 0xc8u + 16u * (ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u)) == 2202u,
+              "below-notch desktop and cursor end at the last physical row");
+        cropped.height = 2234u;
+        check(asi_dcpep_swap_submit_v13_5_validate(&cropped) == ASI_DCPEP_ERR_RANGE,
+              "full-height surface cannot be shifted off-panel");
+    }
     config.cursor_rect_width = 31u;
     check(asi_dcpep_swap_submit_v13_5_validate(&config) ==
               ASI_DCPEP_ERR_RANGE,
@@ -897,6 +920,19 @@ static void test_j414s_swap_payload(void)
           "cursor rectangle outside primary is rejected");
     config.cursor_dst_x = 0u;
     config.cursor_visible = false;
+    config.cursor_clear = true;
+    check(asi_dcpep_swap_submit_v13_5_pack(&config, payload) == ASI_DCPEP_OK &&
+              test_get_u32le(payload + 0x104u) == 0x6u &&
+              test_get_u32le(payload + 0x108u) == 0x6u &&
+              test_get_u32le(payload + 0x54u + 4u) == 0u &&
+              test_get_u64le(payload + 0x468u +
+                             4u * ASI_DCPEP_IOSURFACE_V13_5_SIZE + 8u) == 0u,
+          "hide updates both slots without reusing the old cursor surface");
+    config.cursor_clear = false;
+    check(asi_dcpep_swap_submit_v13_5_pack(&config, payload) == ASI_DCPEP_OK &&
+              test_get_u32le(payload + 0x104u) == 0x4u &&
+              test_get_u32le(payload + 0x108u) == 0x4u,
+          "subsequent hidden swaps update only the primary");
 
     /*
      * Regression pin over the whole payload.
@@ -944,6 +980,321 @@ static void test_j414s_swap_payload(void)
     check(asi_dcpep_swap_submit_v13_5_pack(&config, payload) ==
               ASI_DCPEP_ERR_ARGUMENT,
           "A408 rejects unknown backlight power flags");
+}
+
+/* ---- J414s V13_5 A408: 10-bit and HDR ---- */
+
+/* The codec has to land on the same bits the FPU produces for the same
+ * rational, without doing any floating point itself. */
+static uint64_t test_binary64(double value)
+{
+    uint64_t bits = 0;
+
+    memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+static void test_j414s_binary64(void)
+{
+    unsigned int numerator;
+    unsigned int denominator;
+
+    check(asi_dcpep_binary64_ratio(1u, 1u) == UINT64_C(0x3FF0000000000000),
+          "binary64 1/1 is unity");
+    check(asi_dcpep_binary64_ratio(1000u, 1400u) ==
+              test_binary64(1000.0 / 1400.0),
+          "binary64 1000/1400 is the EDR scale for 1.4x headroom");
+    check(asi_dcpep_binary64_ratio(1400u, 1000u) == test_binary64(1.4),
+          "binary64 1400/1000 is the headroom for 1.4x");
+    check(asi_dcpep_binary64_ratio(800u, 1u) == test_binary64(800.0),
+          "binary64 of an integer nit value is exact");
+    check(asi_dcpep_binary64_ratio(99u, 1u) == UINT64_C(0x4058C00000000000),
+          "binary64 99 nits wire value");
+    check(asi_dcpep_binary64_ratio(0u, 1000u) == 0u &&
+              asi_dcpep_binary64_ratio(1000u, 0u) == 0u,
+          "binary64 of a zero numerator or denominator is zero");
+    for (numerator = 1u; numerator <= 40u; numerator++) {
+        for (denominator = 1u; denominator <= 40u; denominator++) {
+            double value = (double)numerator / (double)denominator;
+
+            if (asi_dcpep_binary64_ratio(numerator, denominator) !=
+                test_binary64(value)) {
+                printf("apple-dcp-dcpep: FAIL: binary64 ratio %u/%u\n",
+                       numerator, denominator);
+                exit(1);
+            }
+        }
+    }
+}
+
+static void j414s_color_config(struct asi_dcpep_swap_submit_v13_5 *config)
+{
+    memset(config, 0, sizeof(*config));
+    config->swap_id = 0x21u;
+    config->surface_id = 3u;
+    config->surface_slot = ASI_DCPEP_SWAP_PRIMARY_SLOT;
+    config->surface_iova = UINT64_C(0x12345000);
+    config->width = 3024u;
+    config->height = 1964u;
+    config->stride = 12096u;
+    config->use_backlight = true;
+    config->backlight_dac = ASI_DCPEP_BACKLIGHT_DEFAULT_DAC;
+    config->backlight_power = ASI_DCPEP_BACKLIGHT_POWER_ON;
+    config->cursor_visible = true;
+    config->cursor_surface_id = 4u;
+    config->cursor_iova = UINT64_C(0x22344000);
+    config->cursor_width = 128u;
+    config->cursor_height = 128u;
+    config->cursor_stride = 512u;
+    config->cursor_src_x = 32u;
+    config->cursor_src_y = 32u;
+    config->cursor_dst_x = 0u;
+    config->cursor_dst_y = 0u;
+    config->cursor_rect_width = 32u;
+    config->cursor_rect_height = 32u;
+}
+
+/* Primary then cursor IOSurface descriptors, in payload bytes. */
+#define TEST_PRIMARY_SURFACE_OFFSET                            \
+    (ASI_DCPEP_SWAP_REC_V13_5_SIZE +                           \
+     ASI_DCPEP_IOSURFACE_V13_5_SIZE * ASI_DCPEP_SWAP_PRIMARY_SLOT)
+#define TEST_CURSOR_SURFACE_OFFSET                             \
+    (ASI_DCPEP_SWAP_REC_V13_5_SIZE +                           \
+     ASI_DCPEP_IOSURFACE_V13_5_SIZE *                          \
+         (ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u))
+
+static void test_j414s_color_sdr_10bit(void)
+{
+    uint8_t bgra[ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE];
+    uint8_t l10r[ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE];
+    struct asi_dcpep_swap_submit_v13_5 config;
+
+    j414s_color_config(&config);
+    check(asi_dcpep_swap_submit_v13_5_pack(&config, bgra) == ASI_DCPEP_OK,
+          "SDR BGRA baseline packs");
+    check(asi_dcpep_swap_submit_set_color(&config, true, false, 0u, 0u) ==
+              ASI_DCPEP_OK,
+          "SDR 10-bit is accepted without any EDR figures");
+    check(asi_dcpep_swap_submit_v13_5_validate(&config) == ASI_DCPEP_OK,
+          "SDR 10-bit validates");
+    check(asi_dcpep_swap_submit_v13_5_pack(&config, l10r) == ASI_DCPEP_OK,
+          "SDR 10-bit packs");
+    check(memcmp(l10r + TEST_PRIMARY_SURFACE_OFFSET + 11u, "r01l", 4) == 0,
+          "SDR 10-bit primary fourcc is l10r (X2R10G10B10)");
+    check(l10r[TEST_PRIMARY_SURFACE_OFFSET + 19u] == ASI_DCPEP_XFER_FUNC_SDR &&
+              l10r[TEST_PRIMARY_SURFACE_OFFSET + 20u] ==
+                  ASI_DCPEP_COLORSPACE_SRGB,
+          "SDR 10-bit keeps the SDR transfer function and primaries");
+    check(l10r[TEST_PRIMARY_SURFACE_OFFSET + 25u] == 4u &&
+              l10r[TEST_PRIMARY_SURFACE_OFFSET + 26u] == 0u,
+          "10-bit keeps four bytes per pixel");
+    check(l10r[TEST_PRIMARY_SURFACE_OFFSET + 2u] == 1u,
+          "10-bit primary stays premultiplied");
+    check(memcmp(l10r + TEST_CURSOR_SURFACE_OFFSET + 11u, "ARGB", 4) == 0 &&
+              l10r[TEST_CURSOR_SURFACE_OFFSET + 19u] ==
+                  ASI_DCPEP_XFER_FUNC_SDR &&
+              l10r[TEST_CURSOR_SURFACE_OFFSET + 20u] ==
+                  ASI_DCPEP_COLORSPACE_SRGB &&
+              l10r[TEST_CURSOR_SURFACE_OFFSET + 2u] == 0u,
+          "the cursor stays 8-bit BGRA SDR at straight alpha");
+    /* The pixel encoding is the only difference: brightness bytes, geometry,
+     * cursor descriptor and every pointer marker are byte-identical. */
+    memcpy(bgra + TEST_PRIMARY_SURFACE_OFFSET + 11u,
+           ASI_DCPEP_IOSURFACE_FORMAT_L10R, 4);
+    check(memcmp(bgra, l10r, sizeof(bgra)) == 0,
+          "SDR 10-bit differs from SDR BGRA only in the primary fourcc");
+
+    config.sdr_p3 = true;
+    bgra[TEST_PRIMARY_SURFACE_OFFSET + 20u] = 12u;
+    check(asi_dcpep_swap_submit_v13_5_pack(&config, l10r) == ASI_DCPEP_OK &&
+              memcmp(bgra, l10r, sizeof(bgra)) == 0,
+          "Display P3 changes only the primary gamut, not transfer or cursor");
+    config.l10r = false;
+    memcpy(bgra + TEST_PRIMARY_SURFACE_OFFSET + 11u, "ARGB", 4);
+    check(asi_dcpep_swap_submit_v13_5_pack(&config, l10r) == ASI_DCPEP_OK &&
+              memcmp(bgra, l10r, sizeof(bgra)) == 0,
+          "the 8-bit SDR desktop also uses Display P3");
+}
+
+static void test_j414s_color_hdr_pq(void)
+{
+    static const uint8_t edr_flags[5] = {1u, 1u, 1u, 0u, 1u};
+    uint8_t payload[ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE];
+    struct asi_dcpep_swap_submit_v13_5 config;
+
+    j414s_color_config(&config);
+    check(asi_dcpep_swap_submit_set_color(&config, true, true, 500u, 1600u) ==
+              ASI_DCPEP_OK,
+          "PQ 10-bit colour request stamps");
+    config.sdr_p3 = true; /* SDR profile must not override PQ primaries. */
+    check(asi_dcpep_swap_submit_v13_5_validate(&config) == ASI_DCPEP_OK,
+          "PQ config validates");
+    check(asi_dcpep_swap_submit_v13_5_pack(&config, payload) == ASI_DCPEP_OK,
+          "PQ packs");
+    check(memcmp(payload + TEST_PRIMARY_SURFACE_OFFSET + 11u, "r01l", 4) == 0 &&
+              payload[TEST_PRIMARY_SURFACE_OFFSET + 19u] ==
+                  ASI_DCPEP_XFER_FUNC_PQ &&
+              payload[TEST_PRIMARY_SURFACE_OFFSET + 20u] ==
+                  ASI_DCPEP_COLORSPACE_BT2020,
+          "PQ primary is l10r in BT.2020 with the ST 2084 transfer function");
+    /* The panel is driven at sdr_nits * headroom so the SDR picture keeps its
+     * luminance: 500 nits at 1.6x is 800 nits. */
+    check_bytes(payload + ASI_DCPEP_SWAP_BL_FLAGS_OFFSET, edr_flags,
+                sizeof(edr_flags), "EDR publishes nits, limit, scale and headroom");
+    check(test_get_u64le(payload + ASI_DCPEP_SWAP_BL_NITS_OFFSET) ==
+              test_binary64(800.0),
+          "EDR drives the panel at the SDR nits scaled by the headroom");
+    check(test_get_u64le(payload + ASI_DCPEP_SWAP_BL_LIMIT_OFFSET) ==
+              test_binary64(1040.0),
+          "EDR overshoot ceiling is 1.3x the driven nits");
+    check(test_get_u64le(payload + ASI_DCPEP_SWAP_EDR_SCALE_OFFSET) ==
+              test_binary64(1000.0 / 1600.0) &&
+              test_get_u64le(payload + ASI_DCPEP_SWAP_EDR_HEADROOM_OFFSET) ==
+                  test_binary64(1600.0 / 1000.0),
+          "EDR scale is unity over the headroom and headroom its reciprocal");
+    check(memcmp(payload + TEST_CURSOR_SURFACE_OFFSET + 11u, "ARGB", 4) == 0,
+          "the cursor stays 8-bit BGRA under HDR");
+    check(test_get_u32le(payload + 0x104u) ==
+              ((UINT32_C(1) << ASI_DCPEP_SWAP_PRIMARY_SLOT) |
+               (UINT32_C(1) << (ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u))),
+          "HDR does not disturb the enabled-slot mask");
+}
+
+static void test_j414s_color_restore_sdr(void)
+{
+    uint8_t sdr_before[ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE];
+    uint8_t hdr[ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE];
+    uint8_t sdr_after[ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE];
+    struct asi_dcpep_swap_submit_v13_5 config;
+
+    j414s_color_config(&config);
+    check(asi_dcpep_swap_submit_v13_5_pack(&config, sdr_before) == ASI_DCPEP_OK,
+          "SDR pack before entering HDR");
+    check(asi_dcpep_swap_submit_set_color(&config, true, true, 500u, 1600u) ==
+                  ASI_DCPEP_OK &&
+              asi_dcpep_swap_submit_v13_5_pack(&config, hdr) == ASI_DCPEP_OK,
+          "HDR pack");
+    check(memcmp(sdr_before, hdr, sizeof(hdr)) != 0,
+          "the HDR payload really differs from the SDR one");
+    config.reset_edr = true;
+    check(asi_dcpep_swap_submit_v13_5_validate(&config) == ASI_DCPEP_ERR_ARGUMENT,
+          "PQ and EDR reset are mutually exclusive");
+    check(asi_dcpep_swap_submit_set_color(&config, false, false, 0u, 0u) ==
+                  ASI_DCPEP_OK &&
+              asi_dcpep_swap_submit_v13_5_pack(&config, sdr_after) ==
+                  ASI_DCPEP_OK,
+          "SDR pack after leaving HDR");
+    check(memcmp(sdr_before, sdr_after, sizeof(sdr_before)) == 0,
+          "leaving HDR restores the exact SDR wire, including the DAC bytes");
+    config.reset_edr = true;
+    check(asi_dcpep_swap_submit_v13_5_pack(&config, sdr_after) == ASI_DCPEP_OK &&
+          sdr_after[0x2e9] == 1 && sdr_after[0x2eb] == 1 &&
+          test_get_u64le(sdr_after + 0x2fc) == UINT64_C(0x3ff0000000000000) &&
+          test_get_u64le(sdr_after + 0x363) == UINT64_C(0x3ff0000000000000) &&
+          test_get_u64le(sdr_after + 0x2ec) == test_get_u64le(sdr_before + 0x2ec),
+          "first SDR swap resets both EDR factors without changing the user DAC");
+}
+
+static void test_j414s_color_units(void)
+{
+    struct asi_dcpep_swap_submit_v13_5 config;
+    struct asi_dcpep_swap_submit_v13_5 before;
+    uint8_t payload[ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE];
+    uint8_t record[ASI_DCPEP_SWAP_REC_V13_5_SIZE];
+
+    j414s_color_config(&config);
+    memcpy(&before, &config, sizeof(before));
+    /* 8-bit BGRA cannot carry PQ: refusing beats silently rounding down. */
+    check(asi_dcpep_swap_submit_set_color(&config, false, true, 500u, 1600u) ==
+              ASI_DCPEP_ERR_ARGUMENT,
+          "PQ without a 10-bit surface is rejected");
+    check(asi_dcpep_swap_submit_set_color(&config, true, true, 0u, 1600u) ==
+              ASI_DCPEP_ERR_ARGUMENT,
+          "PQ without an SDR nits figure is rejected");
+    check(memcmp(&before, &config, sizeof(config)) == 0,
+          "a rejected colour stamp changes nothing");
+    check(asi_dcpep_swap_submit_set_color(NULL, true, true, 500u, 1600u) ==
+              ASI_DCPEP_ERR_ARGUMENT,
+          "a null config is rejected");
+    check(asi_dcpep_swap_submit_set_color(&config, true, true, 500u, 999u) ==
+              ASI_DCPEP_ERR_RANGE,
+          "headroom below unity is rejected");
+    check(asi_dcpep_swap_submit_set_color(&config, true, true, 500u, 16001u) ==
+              ASI_DCPEP_ERR_RANGE,
+          "headroom beyond the panel policy ceiling is rejected");
+    check(asi_dcpep_swap_submit_set_color(&config, true, true, 10001u, 1000u) ==
+              ASI_DCPEP_ERR_RANGE,
+          "an SDR nits figure above the codec ceiling is rejected");
+    check(asi_dcpep_swap_submit_set_color(&config, true, true, 626u, 16000u) ==
+              ASI_DCPEP_ERR_RANGE,
+          "driven nits above the ceiling are rejected instead of saturating");
+    check(asi_dcpep_swap_submit_set_color(&config, false, false, 500u, 0u) ==
+              ASI_DCPEP_ERR_ARGUMENT &&
+              asi_dcpep_swap_submit_set_color(&config, false, false, 0u, 1600u) ==
+                  ASI_DCPEP_ERR_ARGUMENT,
+          "EDR figures without PQ are rejected rather than ignored");
+    check(asi_dcpep_swap_submit_color_check(true, true, 500u, 1600u) ==
+                  ASI_DCPEP_OK &&
+              asi_dcpep_swap_submit_color_check(true, false, 0u, 0u) ==
+                  ASI_DCPEP_OK &&
+              asi_dcpep_swap_submit_color_check(false, true, 500u, 1600u) !=
+                  ASI_DCPEP_OK,
+          "the colour check agrees with the stamp");
+    /* 500 * 16 == 8000 nits driven; 625 * 16 == 10000 is the exact ceiling. */
+    check(asi_dcpep_swap_submit_set_color(&config, true, true, 625u, 16000u) ==
+              ASI_DCPEP_OK,
+          "driven nits exactly at the ceiling are accepted");
+
+    /* Unity headroom: PQ content still needs the PQ transfer function, but
+     * nothing licenses driving the panel past the SDR picture. */
+    j414s_color_config(&config);
+    check(asi_dcpep_swap_submit_set_color(&config, true, true, 500u, 1000u) ==
+                  ASI_DCPEP_OK &&
+              asi_dcpep_swap_submit_v13_5_pack(&config, payload) ==
+                  ASI_DCPEP_OK,
+          "PQ at unity headroom packs");
+    check(payload[ASI_DCPEP_SWAP_BL_FLAGS_OFFSET] == 1u &&
+              payload[ASI_DCPEP_SWAP_BL_FLAGS_OFFSET + 1u] == 0u &&
+              payload[ASI_DCPEP_SWAP_BL_FLAGS_OFFSET + 2u] == 1u &&
+              payload[ASI_DCPEP_SWAP_BL_FLAGS_OFFSET + 4u] == 1u,
+          "unity headroom publishes nits, scale and headroom but no limit");
+    check(test_get_u64le(payload + ASI_DCPEP_SWAP_BL_LIMIT_OFFSET) == 0u,
+          "unity headroom leaves the overshoot ceiling clear");
+    check(test_get_u64le(payload + ASI_DCPEP_SWAP_BL_NITS_OFFSET) ==
+                  test_binary64(500.0) &&
+              test_get_u64le(payload + ASI_DCPEP_SWAP_EDR_SCALE_OFFSET) ==
+                  test_binary64(1.0) &&
+              test_get_u64le(payload + ASI_DCPEP_SWAP_EDR_HEADROOM_OFFSET) ==
+                  test_binary64(1.0),
+          "unity headroom drives the SDR nits and publishes unity scale");
+
+    memset(record, 0, sizeof(record));
+    check(asi_dcpep_swap_rec_set_edr(record, 500u, 1600u) == ASI_DCPEP_OK,
+          "the EDR record writer accepts a PQ publication");
+    check(record[ASI_DCPEP_SWAP_BL_FLAGS_OFFSET + 3u] == 0u,
+          "the unused EDR flag byte stays clear");
+    check(asi_dcpep_swap_rec_set_edr(NULL, 500u, 1600u) ==
+                  ASI_DCPEP_ERR_ARGUMENT &&
+              asi_dcpep_swap_rec_set_edr(record, 0u, 1600u) != ASI_DCPEP_OK,
+          "the EDR record writer validates its inputs");
+    check(asi_dcpep_swap_rec_set_edr(record, 500u, 1000u) == ASI_DCPEP_OK,
+          "the EDR record writer accepts unity headroom");
+    /* Rewriting the same record at unity headroom must withdraw the ceiling
+     * the previous 1.6x publication licensed. */
+    check(record[ASI_DCPEP_SWAP_BL_FLAGS_OFFSET + ASI_DCPEP_SWAP_BL_FLAG_LIMIT] ==
+                  0u &&
+              test_get_u64le(record + ASI_DCPEP_SWAP_BL_LIMIT_OFFSET) == 0u,
+          "unity headroom withdraws a previously published overshoot ceiling");
+    /* 101 nits at 2x drives 202, and the ceiling is the exact 262.6 rather than
+     * 262: the field carries a ratio, not a rounded nits count. */
+    check(asi_dcpep_swap_rec_set_edr(record, 101u, 2000u) == ASI_DCPEP_OK &&
+              test_get_u64le(record + ASI_DCPEP_SWAP_EDR_HEADROOM_OFFSET) ==
+                  test_binary64(2.0) &&
+              test_get_u64le(record + ASI_DCPEP_SWAP_EDR_SCALE_OFFSET) ==
+                  test_binary64(0.5) &&
+              test_get_u64le(record + ASI_DCPEP_SWAP_BL_LIMIT_OFFSET) ==
+                  test_binary64(262.6),
+          "the overshoot ceiling is the exact 1.3x ratio");
 }
 
 /* ---- Pinned methods ---- */
@@ -1010,6 +1361,11 @@ int main(void)
     test_swap_abort_parse();
     test_cb_plan();
     test_j414s_swap_payload();
+    test_j414s_binary64();
+    test_j414s_color_sdr_10bit();
+    test_j414s_color_hdr_pq();
+    test_j414s_color_restore_sdr();
+    test_j414s_color_units();
     test_pinned_methods();
 
     printf("apple-dcp-dcpep: classic dcpep full-RPC endpoint codec contract passed\n");

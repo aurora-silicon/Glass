@@ -1,13 +1,21 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleDisplayRtkitPlatform.h"
+#include "AppleDisplayBrightnessCore.h"
 #include "AppleDisplayCursorCore.h"
 #include "AppleDisplayDcpResourceCore.h"
 #include "AppleDisplayIsrCore.h"
 #include "AppleDisplayIomfbModeCore.h"
 #include "AppleDisplayModeCore.h"
 #include "AppleDisplayTransactionCore.h"
+#include "../dcp/AppleDcpV13Color.h"
 
 #define APPLE_DISPLAY_RTKIT_POOL_TAG 'ktRD'
+
+/* Wall-clock bound for one colour-block A119/A120 RPC.  Each is a single
+ * mailbox round trip (the A120 read moves 4 KiB, the A119 write 4.2 KiB), and
+ * the whole chain is at most four calls on a PQ transition.  This only has to
+ * catch a firmware that stops answering; the steady state issues nothing. */
+#define APPLE_DISPLAY_COLOR_CALL_DEADLINE_US 200000u
 
 typedef struct _APPLE_DISPLAY_RTKIT_ALLOCATION {
     PVOID RawVa;
@@ -67,6 +75,71 @@ typedef struct _APPLE_DISPLAY_IOMFB_MODE_CONTEXT {
  * Keep mode-catalog and A412 diagnostics here, like the timing probe and
  * cursor state.  This machine has one integrated DCP and one platform owner. */
 static APPLE_DISPLAY_IOMFB_MODE_CONTEXT AppleDisplayIomfbMode;
+
+/*
+ * The J416s 10-bit/HDR colour pipeline, one integrated panel per machine.
+ *
+ * Kept out of APPLE_DISPLAY_RTKIT_PLATFORM for the same reason as the cursor
+ * and mode contexts: that structure is embedded in the adapter's pinned
+ * crash-ABI.  Every field is accessed only on the serialized publish path
+ * (PublishSurfaceV3, ApplyBrightness, PublishCursor and the DCPEP completion)
+ * while the caller holds DcpRuntimeLock, so no extra lock is needed.
+ *
+ * V13 is exactly the documented zero-initialised state of
+ * asi_v13_color_set: zero means "no SDR blocks saved and none applied", which
+ * is the truth for a fresh power epoch.  It is deliberately NOT re-zeroed
+ * between calls; the helper saves the firmware's SDR curve/matrix on the
+ * first PQ transition and restores them byte-for-byte on the way back.
+ */
+typedef struct _APPLE_DISPLAY_COLOR_CONTEXT {
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Owner;
+    struct asi_v13_color_state V13;
+    /* Last colour pipeline a V3 primary was ACCEPTED with.  Cursor-only and
+     * brightness-only transactions republish the same surface and read this,
+     * because the device layer's one-shot Pending* flags are only set around
+     * PublishSurfaceV3. */
+    BOOLEAN DesiredValid;
+    BOOLEAN DesiredL10r;
+    BOOLEAN DesiredPq;
+    /* TRUE only while the A119 layer-0 curve/matrix are known to be the PQ
+     * set; FALSE means SDR (or unknown after power, which is treated as
+     * SDR).  This is hardware truth, updated only by a successful
+     * asi_v13_color_set, never by mere intent. */
+    BOOLEAN PqBlocks;
+    /* Applied EDR ramp, thousandths of SDR white (1000 == unity). */
+    uint32_t HeadroomX1000;
+    /* SDR nits the last accepted PQ step was computed from; used to hold the
+     * panel level when brightness moves against an in-progress ramp. */
+    uint32_t PrevNits;
+    /* TRUE once an A408 carrying PQ/headroom was ACCEPTED.  Dropping to SDR
+     * leaves the firmware's edr_scale/edr_headroom at their last values
+     * because an SDR record carries no EDR flags at all, so the first SDR
+     * publication after that must explicitly publish unity; this remembers
+     * that such a publication is owed until one is accepted. */
+    BOOLEAN EdrApplied;
+} APPLE_DISPLAY_COLOR_CONTEXT, *PAPPLE_DISPLAY_COLOR_CONTEXT;
+
+static APPLE_DISPLAY_COLOR_CONTEXT AppleDisplayColorState;
+
+/* First PQ refusal since the last accepted PQ frame, for AgxDiagPanelPqRefusal:
+ * 1 profile, 2 SDR nits, 3 channel busy, 4 colour blocks, 5 swap record,
+ * 6 surface tag in the top byte, the refusing call's status below. */
+static uint32_t AppleDisplayPqRefusal;
+static uint32_t AppleDisplayPqRpcStatus;
+
+VOID AppleDisplayRtkitNotePqRefusal(uint32_t Stage, int32_t Status)
+{
+    if (AppleDisplayPqRefusal == 0u)
+        AppleDisplayPqRefusal =
+            (Stage << 24) | ((uint32_t)Status & 0xFFFFFFu);
+}
+
+uint32_t AppleDisplayRtkitPqRefusal(uint32_t *RpcStatus)
+{
+    *RpcStatus = AppleDisplayPqRpcStatus;
+    return AppleDisplayPqRefusal;
+}
+
 C_ASSERT(ASI_DISP_TRANSACTION_TOKEN_CAPACITY == ASI_DISP_SWAP_MAX_TRACKED);
 C_ASSERT(ASI_DISP_TRANSACTION_QUEUE_CAPACITY + 1u ==
          ASI_DISP_TRANSACTION_TOKEN_CAPACITY);
@@ -79,6 +152,7 @@ static VOID AppleDisplayTransactionCloseAdmissions(
     enum asi_disp_swap_abandon_reason Reason, ULONG Site);
 static NTSTATUS AppleDisplayTransactionDrainPendingCommand(
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform);
+static BOOLEAN AppleDisplayRtkitPlatformIrqlTooHigh(VOID);
 
 static PAPPLE_DISPLAY_PLATFORM_CURSOR_CONTEXT
 AppleDisplayPlatformCursorFor(_In_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
@@ -1568,10 +1642,10 @@ static NTSTATUS AppleDisplayIomfbClientBringUp(
         &Platform->Iomfb, ASI_DCP_IOMFB_FW_V13_5, &AppleDisplayIomfbOps,
         Platform, Regs, 5u, 4u, APPLE_DISPLAY_IOMFB_BW_SCRATCH_OFFSET, true);
     if (CoreStatus == ASI_DCP_IOMFB_OK) {
-        Platform->Iomfb.panel_16 =
-            (Platform->SurfaceWidth == 3456u && Platform->SurfaceHeight == 2234u)
-                ? 1u
-                : 0u;
+        Platform->Iomfb.panel_16 = asi_disp_is_j416s_size(
+            Platform->SurfaceWidth, Platform->SurfaceHeight);
+        Platform->Iomfb.notch_cropped =
+            Platform->SurfaceHeight == ASI_DISP_J416S_NOTCH_CROPPED_HEIGHT;
     }
     if (CoreStatus != ASI_DCP_IOMFB_OK) {
         ExFreePoolWithTag(Platform->IomfbMappings,
@@ -1681,10 +1755,16 @@ static NTSTATUS AppleDisplayIomfbSetNativeMode(
         ModeContext->A412Status = STATUS_GRAPHICS_MODE_NOT_PINNED;
         return STATUS_GRAPHICS_MODE_NOT_PINNED;
     }
+    Platform->PanelModeAccepted = FALSE;
     RtlZeroMemory(&Selected, sizeof(Selected));
+    uint32_t TimingHeight = Platform->SurfaceHeight;
+    if (Platform->Iomfb.notch_cropped &&
+        (ModeContext->Catalog.hz120.v_active == ASI_DISP_J416S_HEIGHT ||
+         ModeContext->Catalog.hz60.v_active == ASI_DISP_J416S_HEIGHT))
+        TimingHeight = ASI_DISP_J416S_HEIGHT;
     CoreStatus = asi_disp_iomfb_mode_select(
         &ModeContext->Catalog, Fixed120Requested != FALSE,
-        Platform->SurfaceWidth, Platform->SurfaceHeight, &Selected);
+        Platform->SurfaceWidth, TimingHeight, &Selected);
     ModeContext->A412CoreStatus = CoreStatus;
     if (CoreStatus != ASI_DISP_IOMFB_MODE_OK) {
         ModeContext->A412Status = STATUS_GRAPHICS_MODE_NOT_PINNED;
@@ -1732,14 +1812,16 @@ static NTSTATUS AppleDisplayIomfbSetNativeMode(
     /* A well-formed reply can still reject the timing. */
     if (CoreStatus == ASI_DCP_IOMFB_OK && FirmwareResult == 0u) {
         ModeContext->A412Status = STATUS_SUCCESS;
+        Platform->PanelModeAccepted = TRUE;
         DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
                    "AppleDisplay: IOMFB A412 timing=%lu color=%lu "
-                   "fps16_16=%08lx timestamps=%u result=%08lx elapsed=%lu "
-                   "ms\n",
+                   "fps16_16=%08lx timestamps=%u result=%08lx "
+                   "elapsed=%lu ms\n",
                    Selected.timing_mode_id, Selected.color_mode_id,
                    Selected.precise_sync_rate,
                    Selected.use_swap_timestamps != 0u,
-                   FirmwareResult, ModeContext->A412ElapsedMs);
+                   FirmwareResult,
+                   ModeContext->A412ElapsedMs);
         return STATUS_SUCCESS;
     }
     ModeContext->A412Status = Platform->Dcpep.channel_dirty != 0u
@@ -2438,6 +2520,15 @@ struct AppleDisplaySwapSubmitContext {
     uint32_t Height;
     uint32_t Origin;
     uint32_t BrightnessDac;
+    /* Colour pipeline this transaction was planned for.  Snapshotted from the
+     * one-shot Pending* inputs (primary) or the last accepted primary (cursor
+     * and brightness), then committed to the accepted state only by the
+     * verdict paths in AppleDisplaySwapSubmitDone. */
+    BOOLEAN ColorL10r;
+    BOOLEAN ColorPq;
+    BOOLEAN ColorResetEdr;
+    uint32_t ColorNits;
+    uint32_t ColorHeadroom;
     /* Carried across the A407 completion so it can build and push A408
      * without the caller, which has already returned. */
     uint32_t EffectiveRefreshHz;
@@ -2454,6 +2545,499 @@ static VOID AppleDisplayRtkitPlatformAcceptCursor(
 static VOID AppleDisplayRtkitPlatformRejectCursor(
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
     const struct AppleDisplaySwapSubmitContext *Context);
+
+/*
+ * Three independent conditions gate the J416s colour pipeline, and all three
+ * must hold before a surface may be published as X2R10G10B10 or as PQ:
+ *
+ *   1. the panel really is the 16-inch J416s raster (Iomfb.panel_16, from the
+ *      inherited framebuffer geometry),
+ *   2. the image was built with the opt-in panel profile (ASI_J416S_PANEL)
+ *      and the firmware accepted the panel's A412 mode, and
+ *   3. for PQ only, that profile is the HDR one (ASI_J416S_PANEL == 2) and
+ *      the IOMFB client that owns A408 is open.
+ *
+ * Any missing condition keeps the shipped BGRA/SDR path; nothing here ever
+ * guesses its way into 10-bit on a panel we have not identified.
+ */
+static BOOLEAN AppleDisplayColorTenBitSupported(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
+{
+    return Platform != NULL && Platform->Iomfb.panel_16 != 0u &&
+                   Platform->PanelModeAccepted != FALSE &&
+                   ASI_J416S_PANEL != 0
+               ? TRUE
+               : FALSE;
+}
+
+static BOOLEAN AppleDisplayColorHdrSupported(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
+{
+    return ASI_J416S_PANEL == 2 && AppleDisplayColorTenBitSupported(Platform) &&
+                   Platform->DcpepReady != FALSE &&
+                   Platform->IomfbClientOpen != FALSE &&
+                   Platform->IomfbBringUpFailed == FALSE
+               ? TRUE
+               : FALSE;
+}
+
+static PAPPLE_DISPLAY_COLOR_CONTEXT AppleDisplayColorFor(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, BOOLEAN Create)
+{
+    if (Platform == NULL)
+        return NULL;
+    if (AppleDisplayColorState.Owner == Platform)
+        return &AppleDisplayColorState;
+    if (!Create || AppleDisplayColorState.Owner != NULL)
+        return NULL;
+    RtlZeroMemory(&AppleDisplayColorState, sizeof(AppleDisplayColorState));
+    AppleDisplayColorState.Owner = Platform;
+    AppleDisplayColorState.HeadroomX1000 =
+        APPLE_DISPLAY_EDR_UNITY_X1000;
+    return &AppleDisplayColorState;
+}
+
+/*
+ * A power transition, a new boot epoch or a firmware stop invalidates both
+ * the saved SDR blocks and the PQ/DAC pairing.  Zero the A119 state exactly as
+ * the colour helper documents (zero means nothing known, so the next PQ
+ * request re-reads the firmware's SDR blocks before writing anything), forget
+ * the ramp, and drop any stale one-shot input.  The remembered surface
+ * encoding survives: the memory the desktop is scanning out is still 10-bit
+ * and the next present must describe it truthfully.
+ */
+static VOID AppleDisplayColorReset(PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
+{
+    PAPPLE_DISPLAY_COLOR_CONTEXT Color =
+        AppleDisplayColorFor(Platform, TRUE);
+
+    if (Color == NULL)
+        return;
+    RtlZeroMemory(&Color->V13, sizeof(Color->V13));
+    Color->PqBlocks = FALSE;
+    Color->HeadroomX1000 = APPLE_DISPLAY_EDR_UNITY_X1000;
+    Color->PrevNits = 0u;
+    Color->EdrApplied = FALSE;
+    Platform->PendingL10r = FALSE;
+    Platform->PendingPq = FALSE;
+}
+
+/*
+ * SDR white as the panel will actually be driven.  The device layer publishes
+ * the nit target next to every DAC move; an epoch that never published one
+ * falls back to the panel's documented initial 99 nits, never to zero (which
+ * would make the PQ scale nonsense) and never to a made-up value above the
+ * codec's ceiling.  FALSE means "PQ must not be offered this present".
+ */
+static BOOLEAN AppleDisplayColorSdrNits(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, uint32_t *OutNits)
+{
+    uint32_t Nits;
+
+    if (Platform == NULL || OutNits == NULL)
+        return FALSE;
+    Nits = Platform->BrightnessNits;
+    if (Nits == 0u)
+        Nits = ASI_DISP_BRIGHTNESS_DEFAULT_NITS;
+    if (Nits == 0u || Nits > ASI_DCPEP_EDR_MAX_NITS)
+        return FALSE;
+    *OutNits = Nits;
+    return TRUE;
+}
+
+/* peak / SDR white, in thousandths, clamped to [unity, ceiling]. */
+static uint32_t AppleDisplayColorHeadroomTarget(uint32_t SdrNits)
+{
+    uint64_t Target;
+
+    if (SdrNits == 0u)
+        return APPLE_DISPLAY_EDR_UNITY_X1000;
+    Target = (uint64_t)APPLE_DISPLAY_J416S_PANEL_PEAK_NITS *
+             APPLE_DISPLAY_EDR_UNITY_X1000 / SdrNits;
+    if (Target < APPLE_DISPLAY_EDR_UNITY_X1000)
+        Target = APPLE_DISPLAY_EDR_UNITY_X1000;
+    if (Target > APPLE_DISPLAY_J416S_EDR_CEILING_X1000)
+        Target = APPLE_DISPLAY_J416S_EDR_CEILING_X1000;
+    return (uint32_t)Target;
+}
+
+/*
+ * One swap's headroom, thousandths.  Up by the measured 1.047x + 0.001 per
+ * swap and never past the target, so a late frame can only undershoot, which
+ * the 1.3x limit Wire publishes beside the drive level then covers.  Down is
+ * immediate: the target is returned in one step and, on a transition to SDR,
+ * no EDR bytes are emitted at all, which is the strongest guarantee that the
+ * panel leaves HDR.  A brightness cut while ramping up holds the panel level
+ * (cur * prev / sdr) instead of letting the fade dip and recover.
+ */
+static uint32_t AppleDisplayColorRampNext(
+    uint32_t Current, uint32_t Target, uint32_t PrevNits, uint32_t SdrNits)
+{
+    uint64_t Next;
+
+    if (Current < APPLE_DISPLAY_EDR_UNITY_X1000)
+        Current = APPLE_DISPLAY_EDR_UNITY_X1000;
+    if (Target <= Current)
+        return Target;
+    if (SdrNits != 0u && PrevNits > SdrNits) {
+        Next = ((uint64_t)Current * PrevNits + SdrNits / 2u) / SdrNits;
+    } else {
+        Next = ((uint64_t)Current * APPLE_DISPLAY_EDR_STEP_UP_X1000) /
+                   APPLE_DISPLAY_EDR_UNITY_X1000 +
+               1u;
+    }
+    return Next > Target ? Target : (uint32_t)Next;
+}
+
+/*
+ * Synchronous A119/A120 adapter for the colour helper.  It rides the same
+ * DCPEP command channel as A407/A408, so it is admitted only when that
+ * channel is clean: no dirty epoch, no pushed command outstanding, and never
+ * above APC_LEVEL.  The runtime's own call path would refuse a second
+ * top-level call anyway, but checking here keeps a colour failure from
+ * looking like a transport failure.
+ *
+ * The pump this call drives takes no display lock and the D589/D592 callback
+ * takes only the present-event spin lock, so running under DcpRuntimeLock
+ * (which the caller holds at APC_LEVEL) cannot self-deadlock.  The deadline
+ * is absolute because a poll count is not a time bound.
+ */
+static int AppleDisplayColorRpc(
+    void *Context, const char *Tag, const uint8_t *Input, uint32_t InputSize,
+    uint8_t *Output, uint32_t OutputSize)
+{
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform = Context;
+    uint64_t SavedDeadline;
+    int CoreStatus;
+
+    if (Platform == NULL || Tag == NULL)
+        return -1;
+    if (InputSize != 0u && Input == NULL)
+        return -1;
+    if (OutputSize != 0u && Output == NULL)
+        return -1;
+    if (!Platform->DcpepReady || Platform->IomfbBringUpFailed ||
+        Platform->Dcpep.channel_dirty != 0u || Platform->Crashed != 0 ||
+        AppleDisplayRtkitPlatformIrqlTooHigh())
+        return -1;
+    if (asi_dcp_dcpep_runtime_outstanding(&Platform->Dcpep) != 0u)
+        return -1;
+    SavedDeadline = Platform->Dcpep.call_deadline_us;
+    Platform->Dcpep.call_deadline_us =
+        AppleDisplayDcpepNowUs(Platform) +
+        APPLE_DISPLAY_COLOR_CALL_DEADLINE_US;
+    CoreStatus = asi_dcp_dcpep_runtime_call(
+        &Platform->Dcpep, Tag, Input, InputSize, OutputSize, Output,
+        OutputSize);
+    Platform->Dcpep.call_deadline_us = SavedDeadline;
+    if (CoreStatus != ASI_DCP_DCPEP_RUNTIME_OK)
+        AppleDisplayPqRpcStatus = (uint32_t)CoreStatus;
+    return CoreStatus == ASI_DCP_DCPEP_RUNTIME_OK ? 0 : -1;
+}
+
+/*
+ * Bring the layer-0 ColorManager blocks to the requested transfer state.
+ * Repeated calls in the steady state issue no RPC (the helper remembers), and
+ * a call that cannot run because the wire is busy changes nothing and returns
+ * FALSE.  PqBlocks records only a whole successful chain; any failure clears
+ * it, because a chain can stop after one block reached the panel.
+ */
+static BOOLEAN AppleDisplayColorSync(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, BOOLEAN Pq)
+{
+    PAPPLE_DISPLAY_COLOR_CONTEXT Color = AppleDisplayColorFor(Platform, TRUE);
+    int Status;
+
+    if (Color == NULL)
+        return FALSE;
+    /*
+     * Steady-state fast paths.  They use the helper's own request bookkeeping
+     * as well as our last verdict, because a failed chain can leave the curve
+     * applied while the matrix is not (or vice versa): "the target did not
+     * change" is not proof that the blocks match it.  PqBlocks is only ever
+     * set by a call that returned 0, i.e. with no dirty block left.
+     */
+    if (Pq) {
+        if (Color->V13.requested_valid && Color->V13.requested_pq &&
+            Color->PqBlocks)
+            return TRUE;
+        if (!AppleDisplayColorHdrSupported(Platform))
+            return FALSE;
+    } else {
+        if ((!Color->V13.requested_valid || !Color->V13.requested_pq) &&
+            Color->V13.applied == 0u && !Color->PqBlocks)
+            return TRUE;
+        if (!Platform->DcpepReady || !Platform->IomfbClientOpen ||
+            Platform->IomfbBringUpFailed) {
+            /* Nothing was programmed in this epoch and there is no transport
+             * to restore through; SDR is already the firmware's own state. */
+            Color->PqBlocks = FALSE;
+            return TRUE;
+        }
+    }
+    if (Platform->Dcpep.channel_dirty != 0u ||
+        asi_dcp_dcpep_runtime_outstanding(&Platform->Dcpep) != 0u ||
+        Platform->DcpepPumpSpin || AppleDisplayRtkitPlatformIrqlTooHigh()) {
+        if (Pq)
+            AppleDisplayRtkitNotePqRefusal(
+                3u, (Platform->Dcpep.channel_dirty != 0u ? 1 : 0) |
+                        (Platform->DcpepPumpSpin ? 2 : 0) |
+                        (AppleDisplayRtkitPlatformIrqlTooHigh() ? 4 : 0));
+        return FALSE;
+    }
+    Status = asi_v13_color_set(&Color->V13, Pq ? true : false,
+                               AppleDisplayColorRpc, Platform);
+    if (Status != 0) {
+        /* A partial chain is not the requested state.  The next present
+         * retries (the helper owns the failure budget), and the plan below
+         * will not tag PQ until a whole chain has succeeded. */
+        if (Pq)
+            AppleDisplayRtkitNotePqRefusal(4u, Status);
+        Color->PqBlocks = FALSE;
+        return FALSE;
+    }
+    Color->PqBlocks = Pq;
+    return TRUE;
+}
+
+/*
+ * A colour RPC that exhausted its deadline leaves the dcpep command channel
+ * dirty, exactly like a timed-out A407.  Nothing else can use that channel
+ * again, so terminate the epoch the same way the present path does instead of
+ * failing every future present with BUSY while the adapter stays alive.
+ */
+static VOID AppleDisplayColorNoteSyncFailure(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
+{
+    if (Platform != NULL && Platform->Dcpep.channel_dirty != 0u) {
+        AppleDisplayTransactionCloseAdmissions(
+            Platform, ASI_DISP_SWAP_ABANDON_DEADLINE,
+            APPLE_DISPLAY_CLOSE_SITE_COLOR_FAIL);
+    }
+}
+
+/*
+ * Decide this transaction's colour pipeline and stamp it into the A408
+ * config exactly once, before A407 is pushed.
+ *
+ * Primary (V3) transactions take the colour request captured by
+ * PublishSurfaceV3 (the Pending* flags themselves are one-shot and already
+ * cleared by the time a queued primary starts).  Cursor and
+ * brightness transactions republish the same surface without a request, so
+ * they inherit the last accepted primary's encoding; this is what keeps a
+ * cursor move or a brightness step from silently dropping a 10-bit desktop
+ * back to BGRA.  Legacy, visibility and boot-probe transactions never opt in.
+ *
+ * This is fail closed.  A V3 request whose pipeline cannot be programmed this
+ * frame FAILS before A407 instead of going out with a different label: a PQ
+ * surface is never sent as SDR, an SDR surface is never sent through the PQ
+ * curve, and an X2R10G10B10 surface is never described as BGRA.  The previous
+ * frame stays on screen and the KMD retries; a partially written colour chain
+ * is rolled back to SDR first.  Legacy, visibility and probe publications are
+ * plain BGRA and fail the same way if the SDR blocks cannot be restored.
+ */
+static NTSTATUS AppleDisplayColorPlanCommand(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, uint32_t Origin,
+    BOOLEAN RequestL10r, BOOLEAN RequestPq,
+    struct AppleDisplaySwapSubmitContext *Context)
+{
+    PAPPLE_DISPLAY_COLOR_CONTEXT Color;
+    BOOLEAN WantL10r = FALSE;
+    BOOLEAN WantPq = FALSE;
+    BOOLEAN ResetEdr = FALSE;
+    uint32_t Nits = 0u;
+    uint32_t Headroom = 0u;
+    int CoreStatus;
+
+    if (Platform == NULL || Context == NULL)
+        return STATUS_INVALID_PARAMETER;
+    Context->ColorL10r = FALSE;
+    Context->ColorPq = FALSE;
+    Context->ColorResetEdr = FALSE;
+    Context->ColorNits = 0u;
+    Context->ColorHeadroom = 0u;
+    Color = AppleDisplayColorFor(Platform, TRUE);
+    if (Color == NULL)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (Origin == APPLE_DISPLAY_TRANSACTION_ORIGIN_V3) {
+        /* The request carried its pipeline through the queue, so a primary
+         * that started after the device layer cleared its one-shot flags
+         * still describes exactly the surface the caller submitted. */
+        WantL10r = RequestL10r != FALSE;
+        WantPq = RequestPq != FALSE;
+    } else if (Origin == APPLE_DISPLAY_TRANSACTION_ORIGIN_CURSOR ||
+               Origin == APPLE_DISPLAY_TRANSACTION_ORIGIN_BRIGHTNESS) {
+        /* These republish CurrentSurface, so they must keep whatever pipeline
+         * the last accepted primary established.  No request of their own and
+         * no accepted primary yet means the inherited BGRA surface. */
+        if (Color->DesiredValid) {
+            WantL10r = Color->DesiredL10r;
+            WantPq = Color->DesiredPq;
+        }
+    } else {
+        /* Legacy, visibility and boot-probe publications are always 8-bit
+         * SDR.  They still have to undo a PQ block/EDR state left over from a
+         * previous primary, otherwise they would scan out under the PQ curve
+         * or through the EDR scale. */
+        if (!AppleDisplayColorSync(Platform, FALSE))
+            return STATUS_DEVICE_BUSY;
+        if (Color->EdrApplied) {
+            Context->Config.reset_edr = true;
+            Context->ColorResetEdr = TRUE;
+        }
+        return STATUS_SUCCESS;
+    }
+    if (WantPq && !WantL10r)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (WantL10r && !AppleDisplayColorTenBitSupported(Platform))
+        return STATUS_NOT_SUPPORTED;
+    if (WantPq) {
+        if (!AppleDisplayColorHdrSupported(Platform)) {
+            AppleDisplayRtkitNotePqRefusal(1u, 0);
+            return STATUS_NOT_SUPPORTED;
+        }
+        if (!AppleDisplayColorSdrNits(Platform, &Nits)) {
+            AppleDisplayRtkitNotePqRefusal(2u,
+                                           (int32_t)Platform->BrightnessNits);
+            return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
+        }
+        if (!AppleDisplayColorSync(Platform, TRUE)) {
+            /* A chain can stop after the curve reached the panel.  Put the
+             * saved SDR curve back before leaving the old frame up, so a
+             * failed HDR entry never leaves PQ transfer with SDR content. */
+            (VOID)AppleDisplayColorSync(Platform, FALSE);
+            AppleDisplayColorNoteSyncFailure(Platform);
+            return STATUS_DEVICE_BUSY;
+        }
+    } else if (!AppleDisplayColorSync(Platform, FALSE)) {
+        /* Cannot prove the panel is back on its SDR curve; do not hand it an
+         * SDR frame it would render through PQ. */
+        AppleDisplayColorNoteSyncFailure(Platform);
+        return STATUS_DEVICE_BUSY;
+    }
+    if (WantPq) {
+        uint32_t Target = AppleDisplayColorHeadroomTarget(Nits);
+
+        Headroom = AppleDisplayColorRampNext(
+            Color->HeadroomX1000, Target, Color->PrevNits, Nits);
+        if (Headroom < APPLE_DISPLAY_EDR_UNITY_X1000)
+            Headroom = APPLE_DISPLAY_EDR_UNITY_X1000;
+        if (Headroom > Target)
+            Headroom = Target;
+    }
+    /*
+     * An SDR record carries no EDR flags, so firmware keeps the last
+     * edr_scale/edr_headroom unless told otherwise.  The first SDR present
+     * after an accepted PQ present therefore publishes unity explicitly, and
+     * keeps doing so until an A408 with that request is accepted.  A power
+     * cycle clears EdrApplied in AppleDisplayColorReset, so the flag is never
+     * emitted while the panel is being brought down or has just come up.
+     */
+    if (!WantPq && Color->EdrApplied)
+        ResetEdr = TRUE;
+    CoreStatus = asi_dcpep_swap_submit_set_color(
+        &Context->Config, WantL10r ? true : false, WantPq ? true : false,
+        Nits, Headroom);
+    if (CoreStatus != ASI_DCPEP_OK) {
+        /* The local description was rejected.  Roll PQ back and fail rather
+         * than emit a half-labelled present; the 10-bit surface description
+         * itself is checked above and never silently becomes BGRA. */
+        if (WantPq) {
+            AppleDisplayRtkitNotePqRefusal(5u, CoreStatus);
+            (VOID)AppleDisplayColorSync(Platform, FALSE);
+            AppleDisplayColorNoteSyncFailure(Platform);
+        }
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+#if defined(ASI_J416S_SDR_P3) && ASI_J416S_SDR_P3
+    /* Pair only with the Display P3 SDR monitor profile. DWM's SDR
+     * desktop is normally BGRA even on a ten-bit link. */
+    Context->Config.sdr_p3 = AppleDisplayColorTenBitSupported(Platform) != FALSE;
+#endif
+    Context->ColorL10r = WantL10r;
+    Context->ColorPq = WantPq;
+    Context->ColorNits = WantPq ? Nits : 0u;
+    Context->ColorHeadroom = WantPq ? Headroom : 0u;
+    Context->ColorResetEdr = ResetEdr;
+    Context->Config.reset_edr = ResetEdr ? true : false;
+    return STATUS_SUCCESS;
+}
+
+/*
+ * The A408 verdict is the only place the accepted colour pipeline advances.
+ * A rejected, malformed or abandoned command leaves the previous state in
+ * place; the next transaction plans from what the panel is actually known to
+ * be showing.
+ */
+static VOID AppleDisplayColorAcceptCommand(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    const struct AppleDisplaySwapSubmitContext *Context)
+{
+    PAPPLE_DISPLAY_COLOR_CONTEXT Color;
+
+    if (Platform == NULL || Context == NULL)
+        return;
+    Color = AppleDisplayColorFor(Platform, FALSE);
+    if (Color == NULL)
+        return;
+    /* Every origin except the two auxiliary refreshes publishes a NEW primary
+     * surface, so it defines the encoding CurrentSurface carries from here on:
+     * V3 carries the caller's request, while legacy, visibility and the boot
+     * probe publish the inherited BGRA framebuffer and therefore reset the
+     * remembered pipeline to SDR.  Auxiliary transactions republish whatever
+     * CurrentSurface already is and must not rewrite it. */
+    if (Context->Origin != APPLE_DISPLAY_TRANSACTION_ORIGIN_CURSOR &&
+        Context->Origin != APPLE_DISPLAY_TRANSACTION_ORIGIN_BRIGHTNESS) {
+        Color->DesiredValid = TRUE;
+        Color->DesiredL10r = Context->ColorL10r;
+        Color->DesiredPq = Context->ColorPq;
+    }
+    if (Context->ColorPq) {
+        Color->HeadroomX1000 = Context->ColorHeadroom;
+        Color->PrevNits = Context->ColorNits;
+        Color->EdrApplied = TRUE;
+        AppleDisplayPqRefusal = 0u;
+    } else {
+        Color->HeadroomX1000 = APPLE_DISPLAY_EDR_UNITY_X1000;
+        if (Context->ColorResetEdr)
+            Color->EdrApplied = FALSE;
+    }
+}
+
+/*
+ * Refuse a one-shot 10-bit/PQ request the panel cannot honour before any A407
+ * reaches the wire.  Publishing it as BGRA instead would make the driver
+ * scan out X2R10G10B10 words as 8-bit pixels, so this is a hard failure the
+ * KMD can act on, not a silent downgrade.
+ */
+static NTSTATUS AppleDisplayColorValidatePending(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
+{
+    uint32_t Nits;
+
+    if (Platform == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (!Platform->PendingL10r) {
+        return Platform->PendingPq ? STATUS_INVALID_DEVICE_STATE
+                                   : STATUS_SUCCESS;
+    }
+    if (!AppleDisplayColorTenBitSupported(Platform) ||
+        !Platform->DcpepReady || !Platform->IomfbClientOpen) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (Platform->PendingPq) {
+        if (!AppleDisplayColorHdrSupported(Platform)) {
+            AppleDisplayRtkitNotePqRefusal(1u, 0);
+            return STATUS_NOT_SUPPORTED;
+        }
+        if (!AppleDisplayColorSdrNits(Platform, &Nits)) {
+            AppleDisplayRtkitNotePqRefusal(2u,
+                                           (int32_t)Platform->BrightnessNits);
+            return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
+        }
+    }
+    return STATUS_SUCCESS;
+}
 
 #define APPLE_DISPLAY_TRANSACTION_WAIT_US (2000u * 1000u)
 #define APPLE_DISPLAY_BOOT_TRANSACTION_WAIT_US (2000u * 1000u)
@@ -2957,6 +3541,7 @@ static NTSTATUS AppleDisplayTransactionStartRequest(
     BOOLEAN FirstTokenOverwriteOwner;
     uint64_t DiagnosticSerial;
     uint32_t EffectiveRefreshHz;
+    NTSTATUS Status;
     int CoreStatus;
 
     if (Platform == NULL || InputRequest == NULL)
@@ -3021,7 +3606,10 @@ static NTSTATUS AppleDisplayTransactionStartRequest(
     {
         APPLE_DISPLAY_IOMFB_MODE_CONTEXT *ModeContext =
             AppleDisplayIomfbModeFor(Platform);
-
+        AppleDisplaySwapSubmitCtx.Config.below_notch =
+            Platform->Iomfb.notch_cropped && ModeContext != NULL &&
+            ModeContext->Selected &&
+            ModeContext->SelectedMode.v_active == ASI_DISP_J416S_HEIGHT;
         AppleDisplaySwapSubmitCtx.Config.use_timestamps =
             ModeContext != NULL && ModeContext->Selected
                 ? ModeContext->SelectedMode.use_swap_timestamps != 0u
@@ -3067,6 +3655,49 @@ static NTSTATUS AppleDisplayTransactionStartRequest(
         Cursor != NULL ? Cursor->RectWidth : 0u;
     AppleDisplaySwapSubmitCtx.Config.cursor_rect_height =
         Cursor != NULL ? Cursor->RectHeight : 0u;
+    /* Colour is part of the same A408 publication as the cursor and
+     * brightness: decide it now, while the command channel is still clean and
+     * before A407 owns it, so a PQ transition can programme the layer-0
+     * blocks and the swap that follows describes them truthfully.  A refused
+     * pipeline fails the present here, before anything reaches the wire. */
+    Status = AppleDisplayColorPlanCommand(
+        Platform, Request.origin, Request.l10r != 0, Request.pq != 0,
+        &AppleDisplaySwapSubmitCtx);
+    if (!NT_SUCCESS(Status)) {
+        (VOID)InterlockedIncrement64(&AppleDisplaySwapStartFailures);
+        (VOID)InterlockedExchange(
+            &AppleDisplaySwapStartFailReason,
+            (LONG)APPLE_DISPLAY_SWAP_START_FAIL_COLOR);
+        if (asi_disp_transaction_token_release_host(
+                &AppleDisplayTransactions, Request.host_token, &Owner) ==
+                ASI_DISP_TRANSACTION_OK &&
+            NotifyPushFailure) {
+            AppleDisplayTransactionAbandonOwner(
+                Platform, &Owner, ASI_DISP_SWAP_ABANDON_REJECTED);
+        }
+        /* No A407 was pushed; the caller (or the queue advance that invoked
+         * this start) owns closing the transaction core, exactly as it does
+         * for the other pre-wire failures here. */
+        AppleDisplayTransactionCommandDone(Request.host_token, Status);
+        AppleDisplayTransactionClearActiveContext();
+        return Status;
+    }
+    /* The colour transition pumps the mailbox for its own replies, so a D589
+     * or D592 for an older swap can land here.  If that closed admissions,
+     * this command must not reach the wire. */
+    if (asi_disp_swap_presents_closed(&Platform->Swap)) {
+        if (asi_disp_transaction_token_release_host(
+                &AppleDisplayTransactions, Request.host_token, &Owner) ==
+                ASI_DISP_TRANSACTION_OK &&
+            NotifyPushFailure) {
+            AppleDisplayTransactionAbandonOwner(
+                Platform, &Owner, ASI_DISP_SWAP_ABANDON_REJECTED);
+        }
+        AppleDisplayTransactionCommandDone(
+            Request.host_token, STATUS_DEVICE_BUSY);
+        AppleDisplayTransactionClearActiveContext();
+        return STATUS_DEVICE_BUSY;
+    }
     CoreStatus = asi_disp_transaction_token_set_cursors(
         &AppleDisplayTransactions, Request.host_token,
         AppleDisplayAcceptedCursorDva,
@@ -3398,6 +4029,7 @@ static void AppleDisplaySwapSubmitDone(void *cookie, int status,
             AppleDisplayRtkitPlatformAcceptSurface(
                 Platform, SurfaceToken, DeviceAddress, Stride, Width, Height);
             AppleDisplayRtkitPlatformAcceptCursor(Platform, ctx);
+            AppleDisplayColorAcceptCommand(Platform, ctx);
             if (BrightnessDac == Platform->BrightnessDac)
                 Platform->BrightnessUpdatePending = FALSE;
             AppleDisplayTransactionCommandDone(HostToken, STATUS_SUCCESS);
@@ -3437,6 +4069,7 @@ static void AppleDisplaySwapSubmitDone(void *cookie, int status,
             AppleDisplayRtkitPlatformAcceptSurface(
                 Platform, SurfaceToken, DeviceAddress, Stride, Width, Height);
             AppleDisplayRtkitPlatformAcceptCursor(Platform, ctx);
+            AppleDisplayColorAcceptCommand(Platform, ctx);
             if (BrightnessDac == Platform->BrightnessDac)
                 Platform->BrightnessUpdatePending = FALSE;
             AppleDisplayTransactionCommandDone(HostToken, STATUS_SUCCESS);
@@ -3478,6 +4111,7 @@ static void AppleDisplaySwapSubmitDone(void *cookie, int status,
     AppleDisplayRtkitPlatformAcceptSurface(
         Platform, SurfaceToken, DeviceAddress, Stride, Width, Height);
     AppleDisplayRtkitPlatformAcceptCursor(Platform, ctx);
+    AppleDisplayColorAcceptCommand(Platform, ctx);
     if (BrightnessDac == Platform->BrightnessDac)
         Platform->BrightnessUpdatePending = FALSE;
     AppleDisplayTransactionCommandDone(HostToken, STATUS_SUCCESS);
@@ -3894,7 +4528,8 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, uint64_t DeviceAddress,
     uint32_t Stride, uint32_t Width, uint32_t Height,
     uint64_t SurfaceToken, BOOLEAN TrackTransaction, BOOLEAN NoteAuxiliary,
-    enum apple_display_transaction_origin Origin, uint32_t *OutSwapId)
+    enum apple_display_transaction_origin Origin, BOOLEAN ColorL10r,
+    BOOLEAN ColorPq, uint32_t *OutSwapId)
 {
     NTSTATUS Status;
     uint32_t SwapId;
@@ -3922,6 +4557,8 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         int CoreStatus;
 
         RtlZeroMemory(&Request, sizeof(Request));
+        Request.l10r = ColorL10r != FALSE ? true : false;
+        Request.pq = ColorPq != FALSE ? true : false;
         Request.surface_token = SurfaceToken;
         Request.device_address = DeviceAddress;
         Request.stride = Stride;
@@ -4100,7 +4737,7 @@ NTSTATUS AppleDisplayRtkitPlatformPublishSurface(
     return AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         Platform, DeviceAddress, Stride, Width, Height, 0,
         Platform->DcpepReady, TRUE,
-        APPLE_DISPLAY_TRANSACTION_ORIGIN_LEGACY,
+        APPLE_DISPLAY_TRANSACTION_ORIGIN_LEGACY, FALSE, FALSE,
         &SwapId);
 }
 
@@ -4114,7 +4751,7 @@ NTSTATUS AppleDisplayRtkitPlatformPublishVisibilitySurface(
     return AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         Platform, DeviceAddress, Stride, Width, Height, 0,
         Platform->DcpepReady, TRUE,
-        APPLE_DISPLAY_TRANSACTION_ORIGIN_VISIBILITY,
+        APPLE_DISPLAY_TRANSACTION_ORIGIN_VISIBILITY, FALSE, FALSE,
         &SwapId);
 }
 
@@ -4124,9 +4761,25 @@ NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceV3(
     _In_ uint32_t Width, _In_ uint32_t Height,
     _In_ uint64_t SurfaceToken, _Out_ uint32_t *OutSwapId)
 {
-    return AppleDisplayRtkitPlatformPublishSurfaceTransaction(
+    NTSTATUS Status;
+
+    if (Platform == NULL || OutSwapId == NULL)
+        return STATUS_INVALID_PARAMETER;
+    *OutSwapId = 0u;
+    /* The one-shot 10-bit/PQ request is either honoured end to end or the
+     * whole publish fails.  Falling back to the v2/iboot BGRA transport here
+     * would scan a 10-bit surface out as 8-bit words. */
+    Status = AppleDisplayColorValidatePending(Platform);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    /* The request carries the colour intent into the queue: the device layer
+     * clears the one-shot platform flags the moment this call returns, but a
+     * present that queued behind an in-flight A407 starts later. */
+    Status = AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         Platform, DeviceAddress, Stride, Width, Height, SurfaceToken,
-        TRUE, TRUE, APPLE_DISPLAY_TRANSACTION_ORIGIN_V3, OutSwapId);
+        TRUE, TRUE, APPLE_DISPLAY_TRANSACTION_ORIGIN_V3,
+        Platform->PendingL10r, Platform->PendingPq, OutSwapId);
+    return Status;
 }
 
 /* The pushed A407, its chained A408 and (for a probe) the matching
@@ -4146,7 +4799,7 @@ static NTSTATUS AppleDisplayBootSwap(
     Status = AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         Platform, Platform->SurfaceDva, Platform->SurfaceStride,
         Platform->SurfaceWidth, Platform->SurfaceHeight, 0u,
-        TRUE, TRUE, Origin, OutSwapId);
+        TRUE, TRUE, Origin, FALSE, FALSE, OutSwapId);
     Platform->Dcpep.call_deadline_us = SavedDeadline;
     Platform->DcpepPumpSpin = SavedSpin;
     return Status;
@@ -4320,7 +4973,8 @@ NTSTATUS AppleDisplayRtkitPlatformPublishCursor(
         Platform, Platform->CurrentSurfaceDva,
         Platform->CurrentSurfaceStride, Platform->CurrentSurfaceWidth,
         Platform->CurrentSurfaceHeight, Platform->CurrentSurfaceToken, TRUE,
-        !reuse_pending, APPLE_DISPLAY_TRANSACTION_ORIGIN_CURSOR, &swap_id);
+        !reuse_pending, APPLE_DISPLAY_TRANSACTION_ORIGIN_CURSOR, FALSE, FALSE,
+        &swap_id);
     if (!NT_SUCCESS(status)) {
         Cursor->Generation = old_generation;
         Cursor->Visible = old_visible;
@@ -4394,7 +5048,8 @@ NTSTATUS AppleDisplayRtkitPlatformApplyBrightness(
         Platform, Platform->CurrentSurfaceDva,
         Platform->CurrentSurfaceStride, Platform->CurrentSurfaceWidth,
         Platform->CurrentSurfaceHeight, Platform->CurrentSurfaceToken, TRUE,
-        TRUE, APPLE_DISPLAY_TRANSACTION_ORIGIN_BRIGHTNESS, &SwapId);
+        TRUE, APPLE_DISPLAY_TRANSACTION_ORIGIN_BRIGHTNESS, FALSE, FALSE,
+        &SwapId);
 }
 
 BOOLEAN AppleDisplayRtkitPlatformSurfaceClaimed(
@@ -4537,6 +5192,29 @@ void AppleDisplayRtkitTimingProbeRead(uint32_t *HighestFps16_16,
         *HighestHeight = g_TimingProbeHighestHeight;
     if (NativeMatchFps16_16 != NULL)
         *NativeMatchFps16_16 = g_TimingProbeNativeFps;
+}
+
+BOOLEAN AppleDisplayRtkitPanelSdrBlocks(uint8_t Blocks[128])
+{
+    PAPPLE_DISPLAY_COLOR_CONTEXT Color = &AppleDisplayColorState;
+
+    if (Color->Owner == NULL || !Color->V13.saved)
+        return FALSE;
+    RtlCopyMemory(Blocks, Color->V13.sdr_curve, 64u);
+    RtlCopyMemory(Blocks + 64u, Color->V13.sdr_matrix, 64u);
+    return TRUE;
+}
+
+uint32_t AppleDisplayRtkitPanelColorStatus(VOID)
+{
+    PAPPLE_DISPLAY_COLOR_CONTEXT Color = &AppleDisplayColorState;
+
+    /* Serialized by the display runtime lock at every call site, exactly like
+     * the cursor and mode snapshots beside it. */
+    if (Color->Owner == NULL || !Color->DesiredValid ||
+        !Color->DesiredL10r)
+        return 0u;
+    return Color->DesiredPq ? 2u : 1u;
 }
 
 static NTSTATUS AppleDisplayIbootGetSelectedMode(
@@ -4769,6 +5447,11 @@ NTSTATUS AppleDisplayRtkitPlatformSetPanelPower(
         Platform->InheritedScanoutRetained = FALSE;
         Platform->BrightnessUpdatePending = TRUE;
         AppleDisplayRtkitPlatformForgetCursor(Platform);
+        /* A472 flushes the panel's colour pipeline.  Whatever curve/matrix a
+         * previous epoch left in layer 0 is no longer known, and the next PQ
+         * request must re-read the firmware's SDR blocks before writing; the
+         * EDR ramp also restarts from unity so resume cannot overshoot. */
+        AppleDisplayColorReset(Platform);
     }
     if (Power) {
         LARGE_INTEGER Delay;
@@ -4829,7 +5512,11 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
     Platform->SurfacePublished = FALSE;
     Platform->IbootReady = FALSE;
     Platform->SelectedTimingFps16_16 = 0;
+    Platform->PanelModeAccepted = FALSE;
     Platform->Fixed120Enabled = FALSE;
+    /* Every boot is a new firmware colour epoch: the layer-0 curve/matrix and
+     * the EDR ramp from a previous attempt cannot be assumed. */
+    AppleDisplayColorReset(Platform);
     if (AppleDisplayIomfbMode.Owner == Platform) {
         RtlZeroMemory(&AppleDisplayIomfbMode,
                       sizeof(AppleDisplayIomfbMode));
@@ -5455,8 +6142,12 @@ static NTSTATUS AppleDisplayRtkitPlatformQuiesceInternal(
     Platform->TimingCount = 0;
     Platform->ColorCount = 0;
     Platform->SelectedTimingFps16_16 = 0;
+    Platform->PanelModeAccepted = FALSE;
     Platform->PanelPowered = KeepInheritedScanout ? TRUE : FALSE;
     Platform->BrightnessUpdatePending = TRUE;
+    /* The firmware stop ends every A119 block this epoch programmed and any
+     * DCP-side colour knowledge; a later boot starts from zero. */
+    AppleDisplayColorReset(Platform);
     Platform->QuiesceComplete = TRUE;
     return STATUS_SUCCESS;
 }
@@ -5498,6 +6189,9 @@ NTSTATUS AppleDisplayRtkitPlatformRelease(
         if (AppleDisplayIomfbMode.Owner == Platform)
             RtlZeroMemory(&AppleDisplayIomfbMode,
                           sizeof(AppleDisplayIomfbMode));
+        if (AppleDisplayColorState.Owner == Platform)
+            RtlZeroMemory(&AppleDisplayColorState,
+                          sizeof(AppleDisplayColorState));
         RtlZeroMemory(Platform, sizeof(*Platform));
         if (AppleDisplayTransactionOwner == Platform) {
             (VOID)asi_disp_transaction_init(&AppleDisplayTransactions);
@@ -5525,6 +6219,9 @@ NTSTATUS AppleDisplayRtkitPlatformRelease(
     if (AppleDisplayIomfbMode.Owner == Platform)
         RtlZeroMemory(&AppleDisplayIomfbMode,
                       sizeof(AppleDisplayIomfbMode));
+    if (AppleDisplayColorState.Owner == Platform)
+        RtlZeroMemory(&AppleDisplayColorState,
+                      sizeof(AppleDisplayColorState));
     RtlZeroMemory(Platform, sizeof(*Platform));
     return STATUS_SUCCESS;
 }

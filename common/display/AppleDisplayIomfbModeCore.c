@@ -22,8 +22,7 @@ int asi_disp_iomfb_mode_select(
     expected_timestamps = fixed120_requested ? 1u : 0u;
     if (!((width == ASI_DISP_J414S_WIDTH &&
            height == ASI_DISP_J414S_HEIGHT) ||
-          (width == ASI_DISP_J516C_WIDTH &&
-           height == ASI_DISP_J516C_HEIGHT)) ||
+          asi_disp_is_j416s_size(width, height)) ||
         candidate->h_active != width || candidate->v_active != height ||
         candidate->h_total < candidate->h_active ||
         candidate->v_total < candidate->v_active ||

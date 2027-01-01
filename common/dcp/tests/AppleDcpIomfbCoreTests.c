@@ -6,6 +6,7 @@
  * D120 boot chain, the A401..A411 open chain, and the fail-safe paths.
  */
 #include "../AppleDcpIomfbCore.h"
+#include "../AppleDcpV13Color.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -825,7 +826,7 @@ static void property_colors(struct property_blob *blob, uint32_t base_id)
 }
 
 static void property_timing(struct property_blob *blob, uint32_t width,
-                            uint32_t rate, uint32_t timing_id,
+                            uint32_t height, uint32_t rate, uint32_t timing_id,
                             uint32_t timing_score, uint32_t color_base,
                             bool is_virtual)
 {
@@ -834,7 +835,7 @@ static void property_timing(struct property_blob *blob, uint32_t width,
     /* Real catalogs do not require a horizontal PreciseSyncRate. */
     property_dimension(blob, width, width + 76u, 20u, 20u, 0u, false);
     property_string(blob, "VerticalAttributes");
-    property_dimension(blob, 1964u, 2000u, 10u, 10u, rate, true);
+    property_dimension(blob, height, height + 36u, 10u, 10u, rate, true);
     property_string(blob, "MinimumVariableRefreshRate");
     property_int(blob, UINT32_C(24) << 16);
     property_string(blob, "MaximumVariableRefreshRate");
@@ -859,17 +860,17 @@ static void build_timing_elements(struct property_blob *blob)
     property_u32(blob, UINT32_C(0xd3));
     property_tag(blob, TEST_PROPERTY_ARRAY, 5u);
     /* Virtual high-score mode must not win. */
-    property_timing(blob, 3024u, UINT32_C(120) << 16, 0x901u, 1000u,
+    property_timing(blob, 3024u, 1964u, UINT32_C(120) << 16, 0x901u, 1000u,
                     0x9000u, true);
     /* The second 60 Hz entry has the higher timing score and should win. */
-    property_timing(blob, 3024u, UINT32_C(60) << 16, 0x601u, 100u,
+    property_timing(blob, 3024u, 1964u, UINT32_C(60) << 16, 0x601u, 100u,
                     0x6000u, false);
-    property_timing(blob, 3024u, (UINT32_C(60) << 16) + 100u, 0x602u, 200u,
+    property_timing(blob, 3024u, 1964u, (UINT32_C(60) << 16) + 100u, 0x602u, 200u,
                     0x6100u, false);
-    property_timing(blob, 3024u, (UINT32_C(120) << 16) + 31u, 0x120u, 300u,
+    property_timing(blob, 3024u, 1964u, (UINT32_C(120) << 16) + 31u, 0x120u, 300u,
                     0x1200u, false);
     /* A valid non-J414s timing is parsed but not retained. */
-    property_timing(blob, 3456u, UINT32_C(120) << 16, 0x316u, 400u,
+    property_timing(blob, 3456u, 2234u, UINT32_C(120) << 16, 0x316u, 400u,
                     0x3100u, false);
 }
 
@@ -1015,6 +1016,34 @@ static void test_timing_elements_d128_result(void)
     check(!result.timing_catalog.hz60.valid &&
               !result.timing_catalog.hz120.valid,
           "malformed D128 result contains no stale mode IDs");
+
+    memset(&blob, 0, sizeof(blob));
+    property_u32(&blob, UINT32_C(0xd3));
+    property_tag(&blob, TEST_PROPERTY_ARRAY, 3u);
+    property_timing(&blob, 3456u, 2234u, 60u << 16, 1u, 100u, 10u, false);
+    property_timing(&blob, 3456u, 2234u, 120u << 16, 2u, 100u, 20u, false);
+    property_timing(&blob, 3456u, 2160u, 120u << 16, 3u, 200u, 30u, false);
+    send_property(&f, &blob, "TimingElements", reply, &result);
+    check(result.timing_catalog.complete &&
+          result.timing_catalog.hz120.timing_mode_id == 2u,
+          "without J414s rates, D128 falls back to the full 16-inch catalog");
+    client.panel_16 = 1u;
+    client.notch_cropped = 1u;
+    send_property(&f, &blob, "TimingElements", reply, &result);
+    check(!result.timing_catalog.hz60.valid &&
+          result.timing_catalog.hz120.timing_mode_id == 3u &&
+          result.timing_catalog.hz120.use_swap_timestamps,
+          "cropped 16-inch D128 never mixes in full-height rates");
+    memset(&blob, 0, sizeof(blob));
+    property_u32(&blob, UINT32_C(0xd3));
+    property_tag(&blob, TEST_PROPERTY_ARRAY, 2u);
+    property_timing(&blob, 3456u, 2234u, 60u << 16, 1u, 100u, 10u, false);
+    property_timing(&blob, 3456u, 2234u, 120u << 16, 2u, 100u, 20u, false);
+    send_property(&f, &blob, "TimingElements", reply, &result);
+    check(result.timing_catalog.complete &&
+          result.timing_catalog.hz120.v_active == 2234u &&
+          result.timing_catalog.hz60.v_active == 2234u,
+          "below-notch GOP on a full-raster-only panel keeps both native rates");
 }
 
 static void test_prop_chunks(void)
@@ -1321,6 +1350,674 @@ static void test_reset_releases_everything(void)
           "reset preserves the register inventory");
 }
 
+/* ---- v13.5 ColorManager block contract ----------------------------------
+ *
+ * The firmware owns layer-0 slot-0 colour through two IOMFB blocks: a
+ * transfer curve (0x33) and a gamut matrix (0x32).  These tests pin the
+ * exact A120/A119 argument and payload layout, the PQ/BT.2020 values the
+ * manager writes, the saved-SDR restore path, and every partial-failure
+ * outcome (failed reads, failed sets, curve rollback, backoff and retry).
+ */
+
+#define V13_LOG_MAX 24u
+
+struct v13_log {
+    char tag[5];
+    uint32_t block_type;
+    uint32_t param_count;
+    uint64_t param2;
+    uint64_t param3;
+    uint64_t data_size;
+    uint8_t data[ASI_V13_COLOR_BLOCK_SIZE];
+    uint32_t request_size;
+    uint32_t response_size;
+    int ok;
+};
+
+struct v13_fake {
+    unsigned int calls;
+    unsigned int get_calls;
+    unsigned int set_calls;
+    unsigned int curve_gets;
+    unsigned int matrix_gets;
+    unsigned int curve_set_attempts;
+    unsigned int curve_sets;
+    unsigned int matrix_sets;
+    int bad;
+    int fail_get_on_call;       /* 1-based among A120 calls */
+    int fail_set_on_call;       /* 1-based among A119 calls */
+    int fail_curve_set_on_call; /* 1-based among curve A119 attempts */
+    int transport_get_on_call;  /* 1-based among A120 calls */
+    int transport_set_on_call;  /* 1-based among A119 calls */
+    int always_fail_get;
+    int always_fail_set;
+    int always_fail_matrix_set;
+    uint8_t sdr_curve[ASI_V13_COLOR_BLOCK_SIZE];
+    uint8_t sdr_matrix[ASI_V13_COLOR_BLOCK_SIZE];
+    struct v13_log log[V13_LOG_MAX];
+};
+
+static uint32_t v13_get32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t v13_get64(const uint8_t *p)
+{
+    return (uint64_t)v13_get32(p) | ((uint64_t)v13_get32(p + 4) << 32);
+}
+
+static void v13_put32(uint8_t *p, uint32_t value)
+{
+    p[0] = (uint8_t)value;
+    p[1] = (uint8_t)(value >> 8);
+    p[2] = (uint8_t)(value >> 16);
+    p[3] = (uint8_t)(value >> 24);
+}
+
+static const uint32_t v13_bt2020_to_xyz_d50[9] = {
+    0x3f2c6933u, 0x3e29a5b6u, 0x3e000cbeu,
+    0x3e8edeabu, 0x3f2ce360u, 0x3d3ad49du,
+    0xbafd6cebu, 0x3cf59e98u, 0x3f4bfe67u,
+};
+
+static void v13_fake_init(struct v13_fake *f)
+{
+    unsigned int i;
+
+    memset(f, 0, sizeof(*f));
+    /* Realistic iBoot SDR blocks: version 1, sRGB-ish curve type 4 and a
+     * non-BT.2020 matrix. */
+    v13_put32(f->sdr_curve, 1u);
+    v13_put32(f->sdr_curve + 8u, 4u);
+    v13_put32(f->sdr_matrix, 1u);
+    for (i = 0; i < 9u; i++)
+        v13_put32(f->sdr_matrix + 16u + i * 4u,
+                  0x3f000000u + i * 0x00010000u);
+}
+
+static int v13_fake_rpc(void *opaque, const char *tag, const uint8_t *input,
+                        uint32_t input_size, uint8_t *output,
+                        uint32_t output_size)
+{
+    struct v13_fake *f = opaque;
+    struct v13_log *l;
+    uint32_t block_type;
+    uint32_t status = 0u;
+    int get;
+    int curve;
+
+    if (f == NULL || tag == NULL || input == NULL || output == NULL) {
+        if (f != NULL)
+            f->bad = 1;
+        return -1;
+    }
+    if (f->calls >= V13_LOG_MAX) {
+        f->bad = 1;
+        return -1;
+    }
+    l = &f->log[f->calls];
+    memset(l, 0, sizeof(*l));
+    memcpy(l->tag, tag, 4u);
+    l->tag[4] = '\0';
+    if (tag[4] != '\0')
+        f->bad = 1;
+
+    get = memcmp(tag, ASI_V13_COLOR_GET_TAG, 4u) == 0;
+    if (!get && memcmp(tag, ASI_V13_COLOR_SET_TAG, 4u) != 0) {
+        f->bad = 1;
+        return -1;
+    }
+    if (input_size < ASI_V13_COLOR_BLOCK_ARGS_SIZE + 4u) {
+        f->bad = 1;
+        return -1;
+    }
+    block_type = v13_get32(input + 8u);
+    curve = block_type == ASI_V13_COLOR_BLOCK_TYPE_CURVE;
+    if (!curve && block_type != ASI_V13_COLOR_BLOCK_TYPE_MATRIX) {
+        f->bad = 1;
+        return -1;
+    }
+    l->block_type = block_type;
+    l->param_count = v13_get32(input + 0x50u);
+    l->param2 = v13_get64(input + 0x20u);
+    l->param3 = v13_get64(input + 0x28u);
+    l->request_size = input_size;
+    l->response_size = output_size;
+
+    /* All unused argument words must be zero. */
+    if (v13_get64(input) != 0u || v13_get32(input + 0x0cu) != 0u ||
+        v13_get64(input + 0x10u) != 0u ||
+        v13_get64(input + 0x18u) != 0u)
+        f->bad = 1;
+    if (curve) {
+        if (l->param_count != 4u || l->param2 != 7u || l->param3 != 0u)
+            f->bad = 1;
+    } else {
+        if (l->param_count != 3u || l->param2 != 0u || l->param3 != 0u)
+            f->bad = 1;
+    }
+    if (get) {
+        if (input_size != ASI_V13_COLOR_GET_REQUEST_SIZE ||
+            output_size != ASI_V13_COLOR_GET_RESPONSE_SIZE) {
+            f->bad = 1;
+        } else {
+            l->data_size = v13_get64(input + 0x54u);
+        }
+    } else {
+        if (input_size != ASI_V13_COLOR_SET_REQUEST_SIZE ||
+            output_size != 4u) {
+            f->bad = 1;
+        } else {
+            l->data_size = v13_get64(input + 0x1054u);
+            memcpy(l->data, input + 0x54u, ASI_V13_COLOR_BLOCK_SIZE);
+        }
+    }
+    if (l->data_size != ASI_V13_COLOR_BLOCK_SIZE)
+        f->bad = 1;
+    if (f->bad)
+        return -1;
+
+    f->calls++;
+    if (get) {
+        f->get_calls++;
+        if (curve)
+            f->curve_gets++;
+        else
+            f->matrix_gets++;
+        if (f->transport_get_on_call > 0 &&
+            (int)f->get_calls == f->transport_get_on_call)
+            return -1;
+        memset(output, 0, output_size);
+        if (f->always_fail_get ||
+            (f->fail_get_on_call > 0 &&
+             (int)f->get_calls == f->fail_get_on_call))
+            status = 1u;
+        else if (curve)
+            memcpy(output, f->sdr_curve, ASI_V13_COLOR_BLOCK_SIZE);
+        else
+            memcpy(output, f->sdr_matrix, ASI_V13_COLOR_BLOCK_SIZE);
+        v13_put32(output + ASI_V13_COLOR_BLOCK_MAX_DATA, status);
+        l->ok = status == 0u;
+        return 0;
+    }
+
+    f->set_calls++;
+    if (curve) {
+        f->curve_set_attempts++;
+        if (f->fail_curve_set_on_call > 0 &&
+            (int)f->curve_set_attempts == f->fail_curve_set_on_call)
+            status = 1u;
+    } else if (f->always_fail_matrix_set) {
+        status = 1u;
+    }
+    if (f->always_fail_set ||
+        (f->fail_set_on_call > 0 &&
+         (int)f->set_calls == f->fail_set_on_call))
+        status = 1u;
+    if (f->transport_set_on_call > 0 &&
+        (int)f->set_calls == f->transport_set_on_call) {
+        l->ok = 0;
+        return -1;
+    }
+    v13_put32(output, status);
+    l->ok = status == 0u;
+    if (status == 0u) {
+        if (curve)
+            f->curve_sets++;
+        else
+            f->matrix_sets++;
+    }
+    return 0;
+}
+
+static const struct v13_log *v13_last_ok_set(const struct v13_fake *f,
+                                             uint32_t block_type)
+{
+    unsigned int i;
+
+    for (i = f->calls; i > 0u; i--) {
+        const struct v13_log *l = &f->log[i - 1u];
+
+        if (l->ok && memcmp(l->tag, ASI_V13_COLOR_SET_TAG, 4u) == 0 &&
+            l->block_type == block_type)
+            return l;
+    }
+    return NULL;
+}
+
+static void v13_check_restored_curve(const struct v13_fake *f,
+                                     const uint8_t *expected,
+                                     const char *what)
+{
+    const struct v13_log *l =
+        v13_last_ok_set(f, ASI_V13_COLOR_BLOCK_TYPE_CURVE);
+
+    check(l != NULL && memcmp(l->data, expected,
+                              ASI_V13_COLOR_BLOCK_SIZE) == 0,
+          what);
+}
+
+static void v13_check_pq_curve(const struct v13_log *l)
+{
+    check(l != NULL, "PQ curve write recorded");
+    check(v13_get32(l->data) == ASI_V13_COLOR_CURVE_VERSION,
+          "PQ curve carries the colour block version");
+    check(v13_get32(l->data + 8u) == ASI_V13_COLOR_CURVE_TYPE_PQ_EOTF,
+          "PQ curve carries EOTF type 7");
+    check(v13_get32(l->data + 4u) == 0u && v13_get32(l->data + 12u) == 0u,
+          "PQ curve padding is zero");
+}
+
+static void test_v13_color_roundtrip(void)
+{
+    struct asi_v13_color_state state;
+    const struct v13_log *l;
+    struct v13_fake f;
+    unsigned int i;
+
+    memset(&state, 0, sizeof(state));
+    v13_fake_init(&f);
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_OK,
+          "first EDR entry succeeds");
+    check(!f.bad, "A119/A120 argument and payload layout");
+    check(f.get_calls == 2u && f.set_calls == 2u && f.calls == 4u,
+          "EDR entry reads both SDR blocks then writes both PQ blocks");
+    check(f.curve_gets == 1u && f.matrix_gets == 1u && f.curve_sets == 1u &&
+              f.matrix_sets == 1u,
+          "one read and one write per colour block");
+    check(memcmp(f.log[0].tag, ASI_V13_COLOR_GET_TAG, 4u) == 0 &&
+              memcmp(f.log[1].tag, ASI_V13_COLOR_GET_TAG, 4u) == 0 &&
+              memcmp(f.log[2].tag, ASI_V13_COLOR_SET_TAG, 4u) == 0 &&
+              memcmp(f.log[3].tag, ASI_V13_COLOR_SET_TAG, 4u) == 0,
+          "A120 reads precede A119 writes");
+    check(f.log[0].block_type == ASI_V13_COLOR_BLOCK_TYPE_CURVE &&
+              f.log[1].block_type == ASI_V13_COLOR_BLOCK_TYPE_MATRIX &&
+              f.log[2].block_type == ASI_V13_COLOR_BLOCK_TYPE_CURVE &&
+              f.log[3].block_type == ASI_V13_COLOR_BLOCK_TYPE_MATRIX,
+          "curve block 0x33 then matrix block 0x32");
+    v13_check_pq_curve(&f.log[2]);
+    check(v13_get32(f.log[3].data) == ASI_V13_COLOR_CURVE_VERSION,
+          "matrix carries the colour block version");
+    for (i = 0; i < 9u; i++)
+        check(v13_get32(f.log[3].data + 16u + i * 4u) ==
+                  v13_bt2020_to_xyz_d50[i],
+              "matrix carries the exact BT.2020->XYZ(D50) word");
+    check(state.saved && state.has_curve && state.has_matrix,
+          "both SDR blocks saved");
+    check(state.applied == (ASI_V13_COLOR_CURVE_EDR |
+                            ASI_V13_COLOR_MATRIX_EDR),
+          "both EDR blocks recorded applied");
+    check(memcmp(state.sdr_curve, f.sdr_curve,
+                 ASI_V13_COLOR_BLOCK_SIZE) == 0 &&
+              memcmp(state.sdr_matrix, f.sdr_matrix,
+                     ASI_V13_COLOR_BLOCK_SIZE) == 0,
+          "saved SDR blocks match firmware");
+
+    /* Steady-state EDR must not touch firmware again. */
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_OK,
+          "steady-state EDR succeeds");
+    check(f.get_calls == 2u && f.set_calls == 2u && f.calls == 4u,
+          "steady-state EDR issues no RPCs");
+
+    check(asi_v13_color_set(&state, false, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_OK,
+          "return to SDR succeeds");
+    check(f.set_calls == 4u && f.get_calls == 2u,
+          "SDR restore writes both blocks without re-reading");
+    l = v13_last_ok_set(&f, ASI_V13_COLOR_BLOCK_TYPE_CURVE);
+    check(l != NULL && memcmp(l->data, f.sdr_curve,
+                             ASI_V13_COLOR_BLOCK_SIZE) == 0,
+          "SDR curve restored byte-for-byte");
+    l = v13_last_ok_set(&f, ASI_V13_COLOR_BLOCK_TYPE_MATRIX);
+    check(l != NULL && memcmp(l->data, f.sdr_matrix,
+                             ASI_V13_COLOR_BLOCK_SIZE) == 0,
+          "SDR matrix restored byte-for-byte");
+    check(state.applied == 0u, "no EDR block remains applied");
+
+    check(asi_v13_color_set(&state, false, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_OK,
+          "steady-state SDR succeeds");
+    check(f.calls == 6u, "steady-state SDR issues no RPCs");
+
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_OK,
+          "second EDR entry succeeds");
+    check(f.get_calls == 2u && f.set_calls == 6u,
+          "second EDR entry reuses saved SDR blocks");
+    v13_check_pq_curve(v13_last_ok_set(&f, ASI_V13_COLOR_BLOCK_TYPE_CURVE));
+}
+
+static void test_v13_color_partial_read_retry(void)
+{
+    struct asi_v13_color_state state;
+    struct v13_fake f;
+
+    memset(&state, 0, sizeof(state));
+    v13_fake_init(&f);
+    f.fail_get_on_call = 2; /* matrix read fails after curve read succeeds */
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) !=
+              ASI_V13_COLOR_OK,
+          "failed matrix read fails EDR entry");
+    check(!f.bad && f.get_calls == 2u && f.set_calls == 0u,
+          "no PQ write after a failed restore read");
+    check(!state.saved && state.has_curve && !state.has_matrix,
+          "only the successful SDR curve read is retained");
+    check((state.read_mask & ASI_V13_COLOR_CURVE_EDR) != 0u &&
+              (state.read_mask & ASI_V13_COLOR_MATRIX_EDR) == 0u,
+          "read progress names the missing block");
+    check(state.applied == 0u, "nothing applied after failed read");
+
+    f.fail_get_on_call = 0;
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_OK,
+          "next frame retries only the missing read");
+    check(f.get_calls == 3u && f.set_calls == 2u,
+          "retry reads one block and applies both");
+    check(state.saved && state.applied == 3u,
+          "complete EDR state after retry");
+}
+
+static void test_v13_color_read_transport_retry(void)
+{
+    struct asi_v13_color_state state;
+    struct v13_fake f;
+
+    memset(&state, 0, sizeof(state));
+    v13_fake_init(&f);
+    f.transport_get_on_call = 1;
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) !=
+              ASI_V13_COLOR_OK,
+          "transport failure on the first read fails EDR entry");
+    check(!f.bad && f.get_calls == 1u && f.set_calls == 0u,
+          "transport failure stops before the matrix read");
+    check(state.read_mask == 0u && state.applied == 0u &&
+              !state.saved,
+          "no read progress retained after transport failure");
+
+    f.transport_get_on_call = 0;
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_OK,
+          "transport failure is retried");
+    check(f.get_calls == 3u && f.set_calls == 2u,
+          "retry performs both reads and both writes");
+    check(state.saved && state.applied == 3u,
+          "EDR state complete after transport retry");
+}
+
+static void test_v13_color_partial_set_retry(void)
+{
+    struct asi_v13_color_state state;
+    struct v13_fake f;
+    unsigned int curve_before;
+
+    memset(&state, 0, sizeof(state));
+    v13_fake_init(&f);
+    f.fail_set_on_call = 2; /* curve set succeeds, matrix set fails */
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) !=
+              ASI_V13_COLOR_OK,
+          "failed matrix write fails EDR entry");
+    check(!f.bad && f.set_calls == 2u && f.curve_sets == 1u &&
+              f.matrix_sets == 0u,
+          "partial apply records the curve only");
+    check(state.applied == ASI_V13_COLOR_CURVE_EDR && state.saved,
+          "partial apply state");
+
+    f.fail_set_on_call = 0;
+    check(asi_v13_color_set(&state, false, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_OK,
+          "return to SDR restores the partially applied curve");
+    check(f.set_calls == 3u && f.curve_sets == 2u && f.matrix_sets == 0u,
+          "only the applied curve is restored");
+    check(state.applied == 0u, "partial apply fully unwound");
+    v13_check_restored_curve(&f, f.sdr_curve,
+                             "partial apply restores the saved SDR curve");
+
+    /* Apply partially again, then prove the retry skips the applied curve. */
+    f.always_fail_matrix_set = 1;
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) !=
+              ASI_V13_COLOR_OK,
+          "second partial apply fails on the matrix");
+    check(state.applied == ASI_V13_COLOR_CURVE_EDR,
+          "second partial apply leaves the curve applied");
+    f.always_fail_matrix_set = 0;
+    curve_before = f.curve_sets;
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_OK,
+          "partial-apply retry succeeds");
+    check(f.curve_sets == curve_before && f.matrix_sets == 1u,
+          "retry writes only the missing matrix");
+    check(state.applied == (ASI_V13_COLOR_CURVE_EDR |
+                            ASI_V13_COLOR_MATRIX_EDR),
+          "EDR state complete after partial-apply retry");
+}
+
+static void test_v13_color_matrix_rollback(void)
+{
+    struct asi_v13_color_state state;
+    struct v13_fake f;
+    unsigned int calls;
+
+    memset(&state, 0, sizeof(state));
+    v13_fake_init(&f);
+    f.always_fail_matrix_set = 1;
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) !=
+              ASI_V13_COLOR_OK,
+          "matrix failure attempt 1");
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) !=
+              ASI_V13_COLOR_OK,
+          "matrix failure attempt 2");
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) !=
+              ASI_V13_COLOR_OK,
+          "matrix failure attempt 3");
+    check(!f.bad && f.curve_sets == 2u && f.matrix_sets == 0u,
+          "third matrix failure rolls the curve back to SDR");
+    check(state.applied == 0u && state.fail_count == 3u,
+          "rollback leaves no EDR block and latches backoff");
+    v13_check_restored_curve(&f, f.sdr_curve,
+                             "rollback wrote the saved SDR curve");
+    calls = f.calls;
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_ERR_BACKOFF,
+          "backoff stops further matrix attempts");
+    check(f.calls == calls, "backoff issues no RPCs");
+
+    check(asi_v13_color_set(&state, false, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_OK,
+          "SDR target after backoff is already satisfied");
+    check(f.calls == calls, "backoff SDR call issues no RPCs");
+    f.always_fail_matrix_set = 0;
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_OK,
+          "EDR transition after backoff retries cleanly");
+    check(f.curve_sets == 3u && f.matrix_sets == 1u &&
+              state.applied == 3u && state.fail_count == 0u,
+          "backoff retry writes both blocks and clears fail count");
+}
+
+static void test_v13_color_rollback_failure(void)
+{
+    struct asi_v13_color_state state;
+    struct v13_fake f;
+    unsigned int calls;
+
+    memset(&state, 0, sizeof(state));
+    v13_fake_init(&f);
+    f.always_fail_matrix_set = 1;
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) !=
+              ASI_V13_COLOR_OK,
+          "rollback-failure precondition 1");
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) !=
+              ASI_V13_COLOR_OK,
+          "rollback-failure precondition 2");
+    f.fail_curve_set_on_call = (int)f.curve_set_attempts + 1;
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) !=
+              ASI_V13_COLOR_OK,
+          "failed rollback still fails EDR entry");
+    check(f.curve_set_attempts == 2u && state.applied ==
+              ASI_V13_COLOR_CURVE_EDR,
+          "failed rollback leaves the PQ curve applied");
+    check(state.fail_count == 4u,
+          "failed rollback advances past the backoff threshold once");
+    calls = f.calls;
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_ERR_BACKOFF,
+          "failed rollback latches backoff");
+    check(f.calls == calls, "latched backoff issues no further RPCs");
+
+    /* Fail closed: a later SDR request must still restore the curve. */
+    check(asi_v13_color_set(&state, false, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_OK,
+          "SDR request restores the curve after failed rollback");
+    check(state.applied == 0u && state.fail_count == 0u,
+          "failed-rollback recovery leaves a clean SDR state");
+    v13_check_restored_curve(&f, f.sdr_curve,
+                             "failed-rollback recovery restores the saved SDR curve");
+}
+
+static void test_v13_color_already_pq(void)
+{
+    struct asi_v13_color_state state;
+    struct v13_fake f;
+    unsigned int i;
+
+    memset(&state, 0, sizeof(state));
+    v13_fake_init(&f);
+    v13_put32(f.sdr_curve + 8u, ASI_V13_COLOR_CURVE_TYPE_PQ_EOTF);
+    for (i = 0; i < 9u; i++)
+        v13_put32(f.sdr_matrix + 16u + i * 4u, v13_bt2020_to_xyz_d50[i]);
+
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_OK,
+          "firmware already holding PQ succeeds");
+    check(!f.bad && f.get_calls == 2u && f.set_calls == 0u,
+          "already-PQ blocks are read but never rewritten");
+    check(state.saved && !state.has_curve && !state.has_matrix &&
+              state.applied == 0u,
+          "already-PQ blocks are not saved as SDR");
+    check(asi_v13_color_set(&state, false, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_OK,
+          "SDR request after already-PQ succeeds");
+    check(f.set_calls == 0u, "already-PQ SDR request writes nothing");
+}
+
+static void test_v13_color_unsupported_blocks(void)
+{
+    struct asi_v13_color_state state;
+    struct v13_fake f;
+
+    /* A matrix whose version word is not 1 cannot be safely saved. */
+    memset(&state, 0, sizeof(state));
+    v13_fake_init(&f);
+    v13_put32(f.sdr_matrix, 0u);
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_ERR_UNSUPPORTED,
+          "unknown matrix version fails closed");
+    check(!f.bad && f.get_calls == 2u && f.set_calls == 0u,
+          "unknown matrix version causes no writes");
+    check(state.saved && (state.read_mask &
+                          ASI_V13_COLOR_READ_UNSUPPORTED) != 0u &&
+              state.applied == 0u,
+          "unsupported block is remembered, not half-applied");
+    check(asi_v13_color_set(&state, false, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_OK,
+          "SDR request after unsupported block is a no-op");
+    check(f.set_calls == 0u, "unsupported SDR request writes nothing");
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_ERR_UNSUPPORTED,
+          "unsupported matrix stays rejected without re-reading");
+    check(f.get_calls == 2u, "unsupported state is cached");
+
+    /* Same rule for the transfer curve. */
+    memset(&state, 0, sizeof(state));
+    v13_fake_init(&f);
+    v13_put32(f.sdr_curve, 0u);
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_ERR_UNSUPPORTED,
+          "unknown curve version fails closed");
+    check(!f.bad && f.get_calls == 2u && f.set_calls == 0u,
+          "unknown curve version causes no writes");
+    check(state.applied == 0u, "unknown curve leaves SDR untouched");
+}
+
+static void test_v13_color_empty_blocks(void)
+{
+    struct asi_v13_color_state state;
+    struct v13_fake f;
+
+    memset(&state, 0, sizeof(state));
+    v13_fake_init(&f);
+    memset(f.sdr_curve, 0, ASI_V13_COLOR_BLOCK_SIZE);
+    memset(f.sdr_matrix, 0, ASI_V13_COLOR_BLOCK_SIZE);
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_OK && f.set_calls == 0u && state.applied == 0u,
+          "empty blocks leave PQ to the surface tags");
+    check(asi_v13_color_set(&state, false, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_OK && f.set_calls == 0u,
+          "empty blocks have nothing to restore");
+
+    memset(&state, 0, sizeof(state));
+    v13_fake_init(&f);
+    memset(f.sdr_matrix, 0, ASI_V13_COLOR_BLOCK_SIZE);
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_OK && f.curve_sets == 1u && f.matrix_sets == 0u,
+          "an installed curve is replaced beside an empty matrix");
+    check(asi_v13_color_set(&state, false, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_OK && f.curve_sets == 2u && f.matrix_sets == 0u,
+          "only the installed curve is restored");
+}
+
+static void test_v13_color_get_backoff(void)
+{
+    struct asi_v13_color_state state;
+    struct v13_fake f;
+    unsigned int i;
+
+    memset(&state, 0, sizeof(state));
+    v13_fake_init(&f);
+    f.always_fail_get = 1;
+    for (i = 0; i < ASI_V13_COLOR_MAX_FAILURES; i++)
+        check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) ==
+                  ASI_V13_COLOR_ERR_FIRMWARE,
+              "each failing restore read is reported");
+    check(f.get_calls == ASI_V13_COLOR_MAX_FAILURES && f.set_calls == 0u,
+          "three failed reads latch backoff");
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_ERR_BACKOFF,
+          "fourth read is skipped by backoff");
+    check(f.get_calls == ASI_V13_COLOR_MAX_FAILURES,
+          "backoff issues no A120");
+    check(asi_v13_color_set(&state, false, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_OK,
+          "SDR request clears the read backoff");
+    f.always_fail_get = 0;
+    check(asi_v13_color_set(&state, true, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_OK,
+          "EDR transition after read backoff retries cleanly");
+    check(f.get_calls == ASI_V13_COLOR_MAX_FAILURES + 2u &&
+              f.set_calls == 2u && state.applied == 3u,
+          "retry re-reads both blocks and applies them");
+}
+
+static void test_v13_color_arguments(void)
+{
+    struct asi_v13_color_state state;
+    struct v13_fake f;
+
+    memset(&state, 0, sizeof(state));
+    v13_fake_init(&f);
+    check(asi_v13_color_set(NULL, true, v13_fake_rpc, &f) ==
+              ASI_V13_COLOR_ERR_ARGUMENT,
+          "NULL state rejected");
+    check(asi_v13_color_set(&state, true, NULL, &f) ==
+              ASI_V13_COLOR_ERR_ARGUMENT,
+          "NULL rpc rejected");
+    check(f.calls == 0u && !f.bad, "argument rejection issues no RPCs");
+}
+
 int main(void)
 {
     test_version_gate();
@@ -1342,6 +2039,17 @@ int main(void)
     test_open_chain_fails_safe_on_late_step();
     test_open_chain_fails_safe_on_boot1();
     test_reset_releases_everything();
+    test_v13_color_roundtrip();
+    test_v13_color_partial_read_retry();
+    test_v13_color_read_transport_retry();
+    test_v13_color_partial_set_retry();
+    test_v13_color_matrix_rollback();
+    test_v13_color_rollback_failure();
+    test_v13_color_already_pq();
+    test_v13_color_unsupported_blocks();
+    test_v13_color_empty_blocks();
+    test_v13_color_get_backoff();
+    test_v13_color_arguments();
     puts("apple-dcp-iomfb: IOMFB AP-client bring-up contract passed");
     return 0;
 }

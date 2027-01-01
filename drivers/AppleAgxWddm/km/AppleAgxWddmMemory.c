@@ -7893,7 +7893,8 @@ static NTSTATUS AgxwCreateAllocationImpl(
         if (agxw_standard_desc_unpack(private_data->reserved, &width, &height, &format) != 0 ||
             width == 0 || height == 0 ||
             (format != D3DDDIFMT_A8R8G8B8 && format != D3DDDIFMT_X8R8G8B8 &&
-             format != D3DDDIFMT_A8B8G8R8))
+             format != D3DDDIFMT_A8B8G8R8 &&
+             !agxw_display_format_is_ten_bit(format)))
             return STATUS_INVALID_PARAMETER;
         pitch = agxw_alloc_pitch(width, plan.flags);
         bytes = pitch * height;
@@ -8600,6 +8601,12 @@ static NTSTATUS AgxwDescribeAllocationImpl(
     pDescribeAllocation->Width = width;
     pDescribeAllocation->Height = height;
     pDescribeAllocation->Format = format;
+#if APPLE_DISPLAY_DIRECT_SESSION
+    /* The channel order DCP reads is private to this driver. Windows knows
+     * the surface, and the source mode it must match, as DXGI R10G10B10A2. */
+    if (format == D3DDDIFMT_A2R10G10B10 && AppleDisplayJ416sTenBit())
+        pDescribeAllocation->Format = D3DDDIFMT_A2B10G10R10;
+#endif
     pDescribeAllocation->MultisampleMethod.NumSamples = 1u;
     pDescribeAllocation->MultisampleMethod.NumQualityLevels = 0u;
     /* MUST equal the VidPN target mode's VSyncFreq (AppleDisplay.c ~2400).

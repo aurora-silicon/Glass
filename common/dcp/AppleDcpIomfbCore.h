@@ -79,6 +79,14 @@ enum asi_dcp_iomfb_status {
  * (Asahi iomfb_v12_3.c).  ipc.py gates the method NUMBERS on exactly this
  * boundary (`Ver.check("V < V13_5")`).
  */
+/* J416s test images only: 0 = stock, 1 = SDR10, 2 = SDR10 + PQ. */
+#ifndef ASI_J416S_PANEL
+#define ASI_J416S_PANEL 0
+#endif
+#if ASI_J416S_PANEL < 0 || ASI_J416S_PANEL > 2
+#error Invalid J416s panel profile
+#endif
+
 enum asi_dcp_iomfb_fw {
     ASI_DCP_IOMFB_FW_V12_3 = 0,
     ASI_DCP_IOMFB_FW_V13_5 = 1,
@@ -147,7 +155,8 @@ struct asi_dcp_iomfb_timing_catalog {
  * Parse one complete DCP TimingElements blob.  The function allocates no
  * memory and writes result only after the property syntax has parsed.  A
  * successful parse may still return complete == 0 when the catalog lacks a
- * validated J414s 60 or 120 Hz entry.
+ * validated 60 or 120 Hz entry. Prefer J414s, falling back to J416s only
+ * when neither J414s rate exists. Never combine rates from different panels.
  */
 int asi_dcp_iomfb_parse_timing_elements(
     const uint8_t *data, size_t data_len,
@@ -416,6 +425,7 @@ struct asi_dcp_iomfb_client {
      * (iomfb_template.c:219-239). */
     uint8_t has_mini_led;
     uint8_t panel_16;
+    uint8_t notch_cropped;
 
     struct asi_dcp_iomfb_memdesc memdesc[ASI_DCP_IOMFB_MAX_MEMDESC];
     struct asi_dcp_iomfb_reg_mapping
