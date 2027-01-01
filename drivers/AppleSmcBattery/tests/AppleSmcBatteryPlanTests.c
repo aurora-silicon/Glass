@@ -514,6 +514,152 @@ static void test_link_verdicts(void)
           NTASI_SMC_BATTERY_LINK_FAILING);
 }
 
+/* -- per-session-epoch GET_KEY_INFO width cache (P2-15) -------------------- */
+
+static void test_width_cache_per_session_epoch(void)
+{
+    struct ntasi_smc_battery_width_cache cache;
+    uint8_t width = 99;
+
+    /* Key-not-found vs transient status classification. */
+    CHECK(ntasi_smc_battery_status_is_key_not_found(
+        NTASI_SMC_BATTERY_STATUS_UNSUCCESSFUL));
+    CHECK(ntasi_smc_battery_status_is_key_not_found(
+        NTASI_SMC_BATTERY_STATUS_OBJECT_NAME_NOT_FOUND));
+    CHECK(ntasi_smc_battery_status_is_key_not_found(
+        NTASI_SMC_BATTERY_STATUS_NOT_FOUND));
+    CHECK(!ntasi_smc_battery_status_is_key_not_found((int32_t)0xC00000A3));
+    CHECK(!ntasi_smc_battery_status_is_key_not_found((int32_t)0xC00000B5));
+
+    /* Uninitialized / unsynced cache returns UNKNOWN and refuses writes. */
+    ntasi_smc_battery_width_cache_init(&cache);
+    CHECK(ntasi_smc_battery_width_cache_get(&cache, 0, &width) ==
+          NTASI_SMC_BATTERY_WIDTH_UNKNOWN);
+    CHECK(width == 0);
+    ntasi_smc_battery_width_cache_set_known(&cache, 0, 2);
+    CHECK(ntasi_smc_battery_width_cache_get(&cache, 0, &width) ==
+          NTASI_SMC_BATTERY_WIDTH_UNKNOWN);
+
+    /* Syncing to epoch 1 activates cache; re-syncing same epoch preserves it. */
+    CHECK(ntasi_smc_battery_width_cache_sync_epoch(&cache, 1u));
+    CHECK(!ntasi_smc_battery_width_cache_sync_epoch(&cache, 1u));
+
+    /* FM-BATT-1 & FM-BATT-4: Cache both matching and mismatched widths. */
+    ntasi_smc_battery_width_cache_set_known(&cache, 0, 1);
+    ntasi_smc_battery_width_cache_set_known(&cache, 4, 4); /* mismatch for 2-byte key */
+    CHECK(ntasi_smc_battery_width_cache_get(&cache, 0, &width) ==
+          NTASI_SMC_BATTERY_WIDTH_KNOWN && width == 1);
+    CHECK(ntasi_smc_battery_width_cache_get(&cache, 4, &width) ==
+          NTASI_SMC_BATTERY_WIDTH_KNOWN && width == 4);
+
+    /* Width 0 is never stored as KNOWN. */
+    ntasi_smc_battery_width_cache_set_known(&cache, 1, 0);
+    CHECK(ntasi_smc_battery_width_cache_get(&cache, 1, &width) ==
+          NTASI_SMC_BATTERY_WIDTH_UNKNOWN);
+
+    /* FM-BATT-3: Optional absent keys cache ABSENT; required keys stay UNKNOWN. */
+    ntasi_smc_battery_width_cache_set_absent(&cache, 2, false);
+    ntasi_smc_battery_width_cache_set_absent(&cache, 3, true);
+    CHECK(ntasi_smc_battery_width_cache_get(&cache, 2, &width) ==
+          NTASI_SMC_BATTERY_WIDTH_ABSENT && width == 0);
+    CHECK(ntasi_smc_battery_width_cache_get(&cache, 3, &width) ==
+          NTASI_SMC_BATTERY_WIDTH_UNKNOWN);
+
+    /* FM-BATT-5: Single-slot invalidation clears only that slot. */
+    ntasi_smc_battery_width_cache_clear_slot(&cache, 0);
+    CHECK(ntasi_smc_battery_width_cache_get(&cache, 0, &width) ==
+          NTASI_SMC_BATTERY_WIDTH_UNKNOWN);
+    CHECK(ntasi_smc_battery_width_cache_get(&cache, 4, &width) ==
+          NTASI_SMC_BATTERY_WIDTH_KNOWN && width == 4);
+    CHECK(ntasi_smc_battery_width_cache_get(&cache, 2, &width) ==
+          NTASI_SMC_BATTERY_WIDTH_ABSENT);
+
+    /* FM-BATT-2: Session epoch bump (reopen/bounce) clears every slot. */
+    CHECK(ntasi_smc_battery_width_cache_sync_epoch(&cache, 2u));
+    CHECK(ntasi_smc_battery_width_cache_get(&cache, 4, &width) ==
+          NTASI_SMC_BATTERY_WIDTH_UNKNOWN);
+    CHECK(ntasi_smc_battery_width_cache_get(&cache, 2, &width) ==
+          NTASI_SMC_BATTERY_WIDTH_UNKNOWN);
+
+    /* Explicit invalidate (D0Exit) clears slots and requires next sync. */
+    ntasi_smc_battery_width_cache_set_known(&cache, 0, 1);
+    ntasi_smc_battery_width_cache_invalidate(&cache);
+    CHECK(ntasi_smc_battery_width_cache_get(&cache, 0, &width) ==
+          NTASI_SMC_BATTERY_WIDTH_UNKNOWN);
+    CHECK(ntasi_smc_battery_width_cache_sync_epoch(&cache, 2u));
+
+    /* Bounds & NULL tolerance. */
+    CHECK(ntasi_smc_battery_width_cache_get(NULL, 0, &width) ==
+          NTASI_SMC_BATTERY_WIDTH_UNKNOWN);
+    CHECK(ntasi_smc_battery_width_cache_get(
+              &cache, NTASI_SMC_BATTERY_WIDTH_CACHE_SLOTS, &width) ==
+          NTASI_SMC_BATTERY_WIDTH_UNKNOWN);
+    ntasi_smc_battery_width_cache_set_known(
+        &cache, NTASI_SMC_BATTERY_WIDTH_CACHE_SLOTS, 2);
+    ntasi_smc_battery_width_cache_set_absent(
+        &cache, NTASI_SMC_BATTERY_WIDTH_CACHE_SLOTS, false);
+    ntasi_smc_battery_width_cache_clear_slot(
+        &cache, NTASI_SMC_BATTERY_WIDTH_CACHE_SLOTS);
+    ntasi_smc_battery_width_cache_invalidate(NULL);
+    CHECK(!ntasi_smc_battery_width_cache_sync_epoch(NULL, 1u));
+
+    /*
+     * Regression guard: 3+ consecutive key-not-found responses (e.g. absent
+     * trailing optional keys CHIS/ACSt/AC-i on Poll 1, or a desktop Mac) must
+     * NOT increment ConsecutiveFailures, trigger link reopen, bump epoch, or
+     * wipe WidthCache.  Only real transport/session errors accumulate toward
+     * NTASI_SMC_BATTERY_LINK_REOPEN_FAILURES.
+     */
+    {
+        uint32_t failures_count = 0u;
+        uint32_t epoch = 1u;
+        unsigned i;
+
+        ntasi_smc_battery_width_cache_init(&cache);
+        CHECK(ntasi_smc_battery_width_cache_sync_epoch(&cache, epoch));
+        ntasi_smc_battery_width_cache_set_known(&cache, 0, 1);
+
+        for (i = 0u; i < 6u; i++) {
+            bool reopen = ntasi_smc_battery_link_record_call_status(
+                &failures_count, NTASI_SMC_BATTERY_STATUS_UNSUCCESSFUL);
+            CHECK(!reopen);
+            CHECK(failures_count == 0u);
+        }
+        CHECK(!ntasi_smc_battery_link_record_call_status(
+            &failures_count, NTASI_SMC_BATTERY_STATUS_OBJECT_NAME_NOT_FOUND));
+        CHECK(!ntasi_smc_battery_link_record_call_status(
+            &failures_count, NTASI_SMC_BATTERY_STATUS_NOT_FOUND));
+        CHECK(failures_count == 0u);
+        /* Epoch did not bump, so WidthCache stays warm. */
+        CHECK(!ntasi_smc_battery_width_cache_sync_epoch(&cache, epoch));
+        CHECK(ntasi_smc_battery_width_cache_get(&cache, 0, &width) ==
+              NTASI_SMC_BATTERY_WIDTH_KNOWN && width == 1);
+
+        /* Real transport errors (e.g. STATUS_IO_TIMEOUT) still trigger reopen at 3. */
+        CHECK(!ntasi_smc_battery_link_record_call_status(
+            &failures_count, (int32_t)0xC00000B5));
+        CHECK(failures_count == 1u);
+        /* Interleaved key-not-found does not advance or clear the counter. */
+        CHECK(!ntasi_smc_battery_link_record_call_status(
+            &failures_count, NTASI_SMC_BATTERY_STATUS_UNSUCCESSFUL));
+        CHECK(failures_count == 1u);
+        CHECK(!ntasi_smc_battery_link_record_call_status(
+            &failures_count, (int32_t)0xC00000A3));
+        CHECK(failures_count == 2u);
+        CHECK(ntasi_smc_battery_link_record_call_status(
+            &failures_count, (int32_t)0xC00000B5));
+        CHECK(failures_count == NTASI_SMC_BATTERY_LINK_REOPEN_FAILURES);
+        /* Reopen bumps epoch and wipes cache; next success resets counter. */
+        epoch++;
+        CHECK(ntasi_smc_battery_width_cache_sync_epoch(&cache, epoch));
+        CHECK(ntasi_smc_battery_width_cache_get(&cache, 0, &width) ==
+              NTASI_SMC_BATTERY_WIDTH_UNKNOWN);
+        CHECK(!ntasi_smc_battery_link_record_call_status(&failures_count, 0));
+        CHECK(failures_count == 0u);
+        CHECK(!ntasi_smc_battery_link_record_call_status(NULL, (int32_t)0xC00000B5));
+    }
+}
+
 int main(void)
 {
     test_every_catalogue_width_is_the_decoder_width();
@@ -526,6 +672,7 @@ int main(void)
     test_staleness_policy();
     test_poll_stats();
     test_link_verdicts();
+    test_width_cache_per_session_epoch();
 
     if (failures != 0) {
         printf("AppleSmcBatteryPlan: %d check(s) failed\n", failures);

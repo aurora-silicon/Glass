@@ -88,6 +88,11 @@ enum ntasi_dart_client_table_status {
 int ntasi_dart_client_table_l1_entry(uint64_t client_l2_physical,
                                      uint64_t *entry);
 
+/* Generation-parameterized variant (supports T8020, T6000, T8110). */
+int ntasi_dart_client_table_l1_entry_for_params(
+    const struct ntasi_dart_params *params, uint64_t client_l2_physical,
+    uint64_t *entry);
+
 /*
  * Write leaf PTEs for [iova, iova+length) mapping to [physical, ...).
  *
@@ -103,6 +108,11 @@ int ntasi_dart_client_table_l1_entry(uint64_t client_l2_physical,
 int ntasi_dart_client_table_publish(uint64_t *client_l2, uint64_t iova,
                                     uint64_t physical, uint64_t length,
                                     uint64_t pte_extra_flags);
+
+/* Generation-parameterized publish (supports T8020, T6000, T8110). */
+int ntasi_dart_client_table_publish_for_params(
+    const struct ntasi_dart_params *params, uint64_t *client_l2, uint64_t iova,
+    uint64_t physical, uint64_t length, uint64_t pte_extra_flags);
 
 /*
  * Clear the leaf PTEs for [iova, iova+length). Requires every entry to be

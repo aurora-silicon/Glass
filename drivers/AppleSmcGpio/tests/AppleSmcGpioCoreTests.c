@@ -1309,6 +1309,37 @@ static void test_mmio_window_classification(void)
     }
 }
 
+static void test_thermal_pressure_decode(void)
+{
+    static const uint8_t zero[4] = { 0x00u, 0x00u, 0x00u, 0x00u };
+    static const uint8_t be_1[4] = { 0x00u, 0x00u, 0x00u, 0x01u };
+    static const uint8_t be_3[4] = { 0x00u, 0x00u, 0x00u, 0x03u };
+    static const uint8_t be_16[4] = { 0x00u, 0x00u, 0x00u, 0x10u };
+    static const uint8_t le_1[4] = { 0x01u, 0x00u, 0x00u, 0x00u };
+    static const uint8_t le_2[4] = { 0x02u, 0x00u, 0x00u, 0x00u };
+    static const uint8_t le_3[4] = { 0x03u, 0x00u, 0x00u, 0x00u };
+    static const uint8_t le_16[4] = { 0x10u, 0x00u, 0x00u, 0x00u };
+
+    check(ntasi_smc_decode_thermal_pressure(NULL) == 0u,
+          "mTPL NULL input returns 0");
+    check(ntasi_smc_decode_thermal_pressure(zero) == 0u,
+          "mTPL zero decodes to 0");
+    check(ntasi_smc_decode_thermal_pressure(be_1) == 1u,
+          "mTPL big-endian 1");
+    check(ntasi_smc_decode_thermal_pressure(be_3) == 3u,
+          "mTPL big-endian 3");
+    check(ntasi_smc_decode_thermal_pressure(be_16) == 16u,
+          "mTPL big-endian 16 boundary");
+    check(ntasi_smc_decode_thermal_pressure(le_1) == 1u,
+          "mTPL little-endian 1 (not 0x01000000)");
+    check(ntasi_smc_decode_thermal_pressure(le_2) == 2u,
+          "mTPL little-endian 2 (not 0x02000000)");
+    check(ntasi_smc_decode_thermal_pressure(le_3) == 3u,
+          "mTPL little-endian 3");
+    check(ntasi_smc_decode_thermal_pressure(le_16) == 16u,
+          "mTPL little-endian 16");
+}
+
 int main(void)
 {
     test_key_map();
@@ -1333,6 +1364,7 @@ int main(void)
     test_sync_release();
     test_thermal_cadence();
     test_mmio_window_classification();
+    test_thermal_pressure_decode();
     printf("AppleSmcGpioCore: pin/key policy contract passed\n");
     return 0;
 }

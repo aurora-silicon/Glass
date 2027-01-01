@@ -118,7 +118,6 @@ typedef struct _APPLE_CPUFREQ_RESOLVED_PROFILE {
     uint32_t StateMhzStorage[APPLE_CPUFREQ_CORE_MAX_DOMAINS][APPLE_CPUFREQ_CORE_MAX_STATES];
     uint32_t AdtOppDomainMask;      /* Bit i set when domain i OPP ladder came from live ADT */
     uint32_t LiveDomainMembers[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
-    bool AuraCppcOwned;             /* True when /chosen/aura,windows-cppc-v1 != 0 */
 } APPLE_CPUFREQ_RESOLVED_PROFILE;
 
 typedef struct _APPLE_CPUFREQ_THERMAL_STATE {
@@ -163,20 +162,35 @@ typedef struct _APPLE_CPUFREQ_THERMAL_SAMPLE {
 
 const APPLE_CPUFREQ_SOC_PROFILE *AppleCpuFreqProfileForChipId(uint32_t ChipId);
 
-/* Returns true if the live ADT advertises /chosen/aura,windows-cppc-v1 != 0,
- * meaning Aura EL2 owns CPU DVFS through ACPI CPPC and the PEP must back off. */
-bool AppleCpuFreqAdtHasAuraCppcV1(const uint8_t *AdtBuf, uint32_t AdtSize);
-
-/* Resolve a runtime profile for ChipId, applying live ADT /arm-io/pmgr
+/* Resolve a runtime profile for ChipId, applying live ADT /arm-io* /pmgr*
  * voltage-states*-sram OPP tables (capping MaxState to the ADT length,
  * adopting silicon frequencies, marking dominated states in SkipStateMask,
- * and clamping thermal/nonlinear limits). Returns false if ChipId is unknown
- * or if Aura owns CPPC (Out->AuraCppcOwned == true). */
+ * clamping thermal/nonlinear limits, and counting live /cpus per cluster).
+ * Returns false only if ChipId is unknown or Out is NULL. */
 bool AppleCpuFreqResolveProfileFromAdt(
     uint32_t ChipId,
     const uint8_t *AdtBuf,
     uint32_t AdtSize,
     APPLE_CPUFREQ_RESOLVED_PROFILE *Out);
+
+/* Scan /arm-io* (/arm-io, /arm-io0, /arm-io1) at depth 2 for all SoC sleep-gate
+ * role nodes (APPLE_SOC_ROLE_ADT_NAMES, including dcpext2/dcpext3). */
+uint64_t AppleCpuFreqScanSocGateRolesFromAdt(const uint8_t *AdtBuf, uint32_t AdtSize);
+
+/* Read CLPC Energy Saver ceiling (MHz) and package power target (mW) from
+ * /arm-io* /pmgr* /clpc in the live ADT. */
+void AppleCpuFreqReadClpcLpmFromAdt(
+    const uint8_t *AdtBuf,
+    uint32_t AdtSize,
+    uint32_t *OutMhz,
+    uint32_t *OutTargetMw);
+
+/* Apply Energy Saver CeilingMhz to EVERY domain whose top frequency exceeds
+ * CeilingMhz (skipping dominated SkipStateMask states, flooring at MinState). */
+void AppleCpuFreqComputeLpmMaxStates(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    uint32_t CeilingMhz,
+    uint32_t OutLpmMaxState[APPLE_CPUFREQ_CORE_MAX_DOMAINS]);
 
 /* Promote thermal-gated turbo states (TurboMaxState > MaxState, e.g. T8103
  * P13..P15 3096..3204 MHz) into active MaxState / ThermalMaxState[Normal].
@@ -317,10 +331,26 @@ bool AppleCpuFreqSmcFloatBitsToDeciC(uint32_t Bits, int32_t *OutDeciC);
 uint64_t AppleCpuFreqTicksTo100ns(uint64_t Ticks, uint64_t FrequencyHz);
 
 /* Unified M1-M6 Deep Sleep / Modern Standby coordination state machine. */
-#define APPLE_CPUFREQ_AURA_CAP_VALID        (UINT64_C(1) << 63)
-#define APPLE_CPUFREQ_AURA_CAP_DEEP_WFI     (UINT64_C(1) << 0)
-#define APPLE_CPUFREQ_AURA_CAP_STANDBY_WAKE (UINT64_C(1) << 1)
-#define APPLE_CPUFREQ_AURA_CAP_SOC_SLEEP    (UINT64_C(1) << 2)
+#define APPLE_CPUFREQ_AURA_CAP_VALID         (UINT64_C(1) << 63)
+#define APPLE_CPUFREQ_AURA_CAP_RESERVED      UINT64_C(0x7FFFFFFF00000000)
+#define APPLE_CPUFREQ_AURA_CAP_DEEP_WFI      (UINT64_C(1) << 0)
+#define APPLE_CPUFREQ_AURA_CAP_STANDBY_WAKE  (UINT64_C(1) << 1)
+#define APPLE_CPUFREQ_AURA_CAP_SOC_SLEEP     (UINT64_C(1) << 2)
+#define APPLE_CPUFREQ_AURA_CAP_USB_PROXY_CTL (UINT64_C(1) << 3)
+#define APPLE_CPUFREQ_AURA_CAP_STANDBY_SLEEP (UINT64_C(1) << 5)
+
+/* Mu volatile UEFI variable AuroraHibernation readiness state
+ * (gAuroraPlatformStateGuid = {2517050c-308e-4e4f-9496-c46ca1871510}). */
+typedef enum _APPLE_CPUFREQ_HIBER_STATE {
+    AppleCpuFreqHiberUnknown     = 0, /* Variable absent, unreadable, or malformed */
+    AppleCpuFreqHiberUnsupported = 1, /* AuroraHibernation == 0 (firmware cannot resume S4) */
+    AppleCpuFreqHiberReady       = 2, /* AuroraHibernation == 1 (firmware can resume S4) */
+} APPLE_CPUFREQ_HIBER_STATE;
+
+APPLE_CPUFREQ_HIBER_STATE AppleCpuFreqDecodeAuroraHibernation(
+    bool Found,
+    const uint8_t *Data,
+    uint32_t Size);
 
 typedef enum _APPLE_CPUFREQ_SLEEP_ACTION {
     APPLE_CPUFREQ_SLEEP_ACT_NONE = 0,
@@ -334,6 +364,7 @@ typedef struct _APPLE_CPUFREQ_SLEEP_STATE {
     bool HasDeepWfi;
     bool HasStandbyWake;
     bool HasSocSleep;
+    bool HasStandbySleep;
     bool DisplayOff;
     bool LowPowerEpoch;
     bool StandbyActive;

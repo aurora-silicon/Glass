@@ -15,6 +15,7 @@
 #include <wdf.h>
 #include <acx.h>
 
+#include "../../common/audio/AppleAopMicDspCore.h"
 #include "AppleAopT8152Core.h"
 #include "AppleAopT8142Core.h"
 #include "AppleAopAfkCore.h"
@@ -170,6 +171,7 @@ typedef struct _NTASI_T8152_ACX_STREAM_HOOK {
     ULONGLONG FramesTransferred;
     ULONGLONG LastPacketQpc;
     BOOLEAN   Running;
+    struct ntasi_aop_mic_dsp MicDsp; /* HPAI internal mic preamp + DC blocker + limiter */
 
     /* Render diagnostics (status V3 RenderDiag) */
     ULONGLONG FetchCalls;       /* DMA periods that asked this stream for data */

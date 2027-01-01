@@ -231,22 +231,13 @@ const struct ntasi_tas2764_write
 
 uint8_t ntasi_tas2764_clamp_dvc(unsigned int requested)
 {
-    if (requested > NTASI_TAS2764_DVC_CHIP_MAX)
-        return NTASI_TAS2764_DVC_CHIP_MAX;
-    if (requested < NTASI_TAS2764_DVC_FLOOR)
-        return (uint8_t)NTASI_TAS2764_DVC_FLOOR;
-    return (uint8_t)requested;
+    return ntasi_tas2764_clamp_dvc_floor(requested, NTASI_TAS2764_DVC_FLOOR);
 }
 
 uint8_t ntasi_tas2764_dvc_for_ceiling(int32_t ceiling_cdb)
 {
-    uint64_t attenuation = ceiling_cdb < 0 ? (uint64_t)(-(int64_t)ceiling_cdb) : 0u;
-    uint64_t steps = (attenuation + (NTASI_TAS2764_DVC_STEP_CDB - 1u)) /
-                     NTASI_TAS2764_DVC_STEP_CDB;
-
-    if (steps > NTASI_TAS2764_DVC_CHIP_MAX)
-        steps = NTASI_TAS2764_DVC_CHIP_MAX;
-    return ntasi_tas2764_clamp_dvc((unsigned int)steps);
+    return ntasi_tas2764_dvc_for_ceiling_range(ceiling_cdb, NTASI_TAS2764_DVC_FLOOR,
+                                               NTASI_TAS2764_DVC_CHIP_MAX);
 }
 
 uint8_t ntasi_tas2764_clamp_amp_gain(unsigned int requested)

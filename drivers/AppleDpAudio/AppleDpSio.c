@@ -79,15 +79,35 @@ static BOOLEAN DpSioPmgrSetOn(UINT64 PsPa, BOOLEAN PulseReset)
     return (((Val >> 4) & 0xFu) == 0xFu) ? TRUE : FALSE;
 }
 
-static BOOLEAN DpSioAllocContig(ULONG Bytes, DP_AUDIO_CONTIG_ALLOC *Out)
+static UINT64 DpSioMaxPa(const DP_AUDIO_SIO *Sio)
 {
+    if (Sio != NULL && Sio->Dart.initialized &&
+        Sio->Dart.hw.pa_width >= 32u && Sio->Dart.hw.pa_width < 64u) {
+        return (UINT64_C(1) << Sio->Dart.hw.pa_width) - UINT64_C(1);
+    }
+    if (Sio != NULL && Sio->DartAdt.gen == APPLE_DART_GEN_T8020)
+        return (UINT64_C(1) << 36) - UINT64_C(1);
+    return (UINT64)DP_AUDIO_DART_MAX_PA;
+}
+
+static ULONG DpSioPageSize(const DP_AUDIO_SIO *Sio)
+{
+    if (Sio != NULL && Sio->Dart.initialized && Sio->Dart.hw.page_size != 0u)
+        return Sio->Dart.hw.page_size;
+    return DP_AUDIO_DART_PAGE_SIZE;
+}
+
+static BOOLEAN DpSioAllocContigForSio(const DP_AUDIO_SIO *Sio, ULONG Bytes,
+                                      DP_AUDIO_CONTIG_ALLOC *Out)
+{
+    ULONG PageSize = DpSioPageSize(Sio);
     ULONG Aligned;
 
     if (Out == NULL || Bytes == 0u)
         return FALSE;
     RtlZeroMemory(Out, sizeof(*Out));
-    Aligned = (Bytes + DP_AUDIO_DART_PAGE_SIZE - 1u) & ~(DP_AUDIO_DART_PAGE_SIZE - 1u);
-    Out->Va = DpAllocAligned16K(Aligned, &Out->RawVa, &Out->Pa);
+    Aligned = (Bytes + PageSize - 1u) & ~(PageSize - 1u);
+    Out->Va = DpAllocAligned(Aligned, PageSize, DpSioMaxPa(Sio), &Out->RawVa, &Out->Pa);
     if (Out->Va == NULL)
         return FALSE;
     RtlZeroMemory(Out->Va, Aligned);
@@ -103,142 +123,173 @@ static VOID DpSioFreeContig(DP_AUDIO_CONTIG_ALLOC *Alloc)
     }
 }
 
-/* ---- 3-level 42-bit T8110 DART manager for shared dart-sio SID 0 ONLY ---- */
+/* ---- Multi-generation DART adapter (T8020 / T6000 dual-bank / T8110) ---- */
+
+static int DpSioDartIoRead32(void *Ctx, uint32_t Offset, uint32_t *Val)
+{
+    const DP_SIO_DART_BANK_CTX *Bank = (const DP_SIO_DART_BANK_CTX *)Ctx;
+    if (Bank == NULL || Bank->Base == NULL || Val == NULL ||
+        (Offset & 3u) != 0u || Bank->Length < sizeof(ULONG) ||
+        (SIZE_T)Offset > Bank->Length - sizeof(ULONG)) {
+        return -1;
+    }
+    *Val = READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Bank->Base + Offset));
+    return 0;
+}
+
+static int DpSioDartIoWrite32(void *Ctx, uint32_t Offset, uint32_t Val)
+{
+    const DP_SIO_DART_BANK_CTX *Bank = (const DP_SIO_DART_BANK_CTX *)Ctx;
+    if (Bank == NULL || Bank->Base == NULL ||
+        (Offset & 3u) != 0u || Bank->Length < sizeof(ULONG) ||
+        (SIZE_T)Offset > Bank->Length - sizeof(ULONG)) {
+        return -1;
+    }
+    WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Bank->Base + Offset), Val);
+    return 0;
+}
+
+static int DpSioDartIoBarrier(void *Ctx)
+{
+    UNREFERENCED_PARAMETER(Ctx);
+    KeMemoryBarrier();
+    return 0;
+}
+
+static void DpSioDartIoDelayUs(void *Ctx, uint32_t Us)
+{
+    UNREFERENCED_PARAMETER(Ctx);
+    KeStallExecutionProcessor(Us);
+}
+
+static bool DpSioDartAllocPage(void *Ctx, uint32_t PageSize, uint32_t PaWidth,
+                               struct dp_sio_dart_page *Out)
+{
+    PVOID Raw = NULL;
+    PVOID Va;
+    PHYSICAL_ADDRESS Pa;
+    UINT64 MaxPa;
+
+    UNREFERENCED_PARAMETER(Ctx);
+    if (Out == NULL || PageSize == 0u || PaWidth < 32u || PaWidth >= 64u)
+        return false;
+
+    MaxPa = (UINT64_C(1) << PaWidth) - UINT64_C(1);
+    Va = DpAllocAligned(PageSize, PageSize, MaxPa, &Raw, &Pa);
+    if (Va == NULL)
+        return false;
+
+    RtlZeroMemory(Va, PageSize);
+    Out->va = Va;
+    Out->pa = (uint64_t)Pa.QuadPart;
+    Out->handle = Raw;
+    return true;
+}
+
+static void DpSioDartFreePage(void *Ctx, struct dp_sio_dart_page *Page)
+{
+    UNREFERENCED_PARAMETER(Ctx);
+    if (Page != NULL && Page->handle != NULL) {
+        MmFreeContiguousMemory(Page->handle);
+        RtlZeroMemory(Page, sizeof(*Page));
+    }
+}
+
+static NTSTATUS DpSioDartStatusToNt(int Rc)
+{
+    switch (Rc) {
+    case APPLE_DART_OK:              return STATUS_SUCCESS;
+    case APPLE_DART_ERR_UNSUPPORTED: return STATUS_NOT_SUPPORTED;
+    case APPLE_DART_ERR_PROTECTED:   return STATUS_ACCESS_DENIED;
+    case APPLE_DART_ERR_IO:          return STATUS_INSUFFICIENT_RESOURCES;
+    case APPLE_DART_ERR_TIMEOUT:     return STATUS_IO_TIMEOUT;
+    case APPLE_DART_ERR_ALIGN:
+    case APPLE_DART_ERR_RANGE:
+    case APPLE_DART_ERR_ARGUMENT:    return STATUS_INVALID_PARAMETER;
+    default:                         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+}
+
+static NTSTATUS DpSioDartEnsureInitialized(PDP_AUDIO_SIO Sio)
+{
+    struct dp_sio_dart_ops Ops;
+    ULONG b;
+    UINT32 Sid;
+    int Rc;
+
+    if (Sio == NULL || Sio->DartBankCount == 0u ||
+        Sio->DartBankCount > DP_SIO_DART_MAX_BANKS) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    if (Sio->Dart.initialized)
+        return STATUS_SUCCESS;
+
+    RtlZeroMemory(&Ops, sizeof(Ops));
+    Ops.ctx = Sio;
+    Ops.bank_count = Sio->DartBankCount;
+    Ops.alloc_page = DpSioDartAllocPage;
+    Ops.free_page = DpSioDartFreePage;
+    for (b = 0u; b < Sio->DartBankCount; ++b) {
+        if (Sio->DartVa[b] == NULL || Sio->DartLen[b] < APPLE_DART_MIN_APERTURE_SIZE)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        Sio->DartBankCtx[b].Base = Sio->DartVa[b];
+        Sio->DartBankCtx[b].Length = Sio->DartLen[b];
+        Ops.bank_io[b].ctx = &Sio->DartBankCtx[b];
+        Ops.bank_io[b].read32 = DpSioDartIoRead32;
+        Ops.bank_io[b].write32 = DpSioDartIoWrite32;
+        Ops.bank_io[b].barrier = DpSioDartIoBarrier;
+        Ops.bank_io[b].delay_us = DpSioDartIoDelayUs;
+        Ops.bank_aperture[b] = (uint32_t)Sio->DartLen[b];
+    }
+
+    Sid = Sio->DartAdt.has_mapper_sid ? Sio->DartAdt.sid : Sio->Adt.SioDartSid;
+    Rc = dp_sio_dart_init(&Sio->Dart, &Ops, Sio->DartAdt.gen, Sid);
+    return DpSioDartStatusToNt(Rc);
+}
 
 static VOID DpSioDartFlushSid0(PDP_AUDIO_SIO Sio)
 {
-    ULONG i;
-    UINT32 Sid;
-
-    if (Sio == NULL || Sio->DartVa == NULL)
-        return;
-    Sid = Sio->Adt.SioDartSid & 0xFFu;
-    KeMemoryBarrier();
-    WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Sio->DartVa + DART_T8110_TLB_OP),
-                         DART_T8110_TLB_OP_FLUSH_SID | Sid);
-    for (i = 0; i < 4096u; ++i) {
-        if ((READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Sio->DartVa + DART_T8110_TLB_OP)) &
-             DART_T8110_TLB_OP_BUSY) == 0u) {
-            break;
-        }
-        KeStallExecutionProcessor(1);
-    }
-}
-
-static PVOID DpSioDartFindTableVaByPa(PDP_AUDIO_SIO Sio, UINT64 Pa)
-{
-    ULONG i;
-    for (i = 0; i < Sio->PtPoolUsed; ++i) {
-        if ((UINT64)Sio->PtPool[i].Pa.QuadPart == Pa)
-            return Sio->PtPool[i].Va;
-    }
-    return NULL;
-}
-
-static PVOID DpSioDartEnsureChildTable(PDP_AUDIO_SIO Sio, UINT64 *ParentEntry)
-{
-    UINT64 Cur = *ParentEntry;
-    if ((Cur & NTASI_SIO_DART_PTE_VALID) != 0u) {
-        UINT64 ChildPa = (Cur & UINT64_C(0x3ffffffc00)) << 4;
-        return DpSioDartFindTableVaByPa(Sio, ChildPa);
-    }
-    if (Sio->PtPoolUsed >= DP_AUDIO_SIO_MAX_PT_PAGES)
-        return NULL;
-    if (!DpSioAllocContig(DP_AUDIO_DART_PAGE_SIZE, &Sio->PtPool[Sio->PtPoolUsed]))
-        return NULL;
-    {
-        DP_AUDIO_CONTIG_ALLOC *Tbl = &Sio->PtPool[Sio->PtPoolUsed++];
-        KeMemoryBarrier();
-        *ParentEntry = ntasi_sio_dart_encode_table_pte((UINT64)Tbl->Pa.QuadPart);
-        KeMemoryBarrier();
-        return Tbl->Va;
-    }
+    if (Sio != NULL && Sio->Dart.initialized)
+        (VOID)dp_sio_dart_flush(&Sio->Dart);
 }
 
 static NTSTATUS DpSioDartMapRange(PDP_AUDIO_SIO Sio, UINT64 Iova, UINT64 Pa, UINT64 Size)
 {
-    UINT64 *L0;
-    UINT64 Off;
-    UINT64 AlignedSize;
+    int Rc;
 
-    if (Sio == NULL || Sio->L0Table.Va == NULL || Size == 0ULL)
+    if (Sio == NULL || !Sio->Dart.initialized || Size == 0ULL)
         return STATUS_INVALID_PARAMETER;
-    if ((Iova & (DP_AUDIO_DART_PAGE_SIZE - 1u)) != 0ULL ||
-        (Pa & (DP_AUDIO_DART_PAGE_SIZE - 1u)) != 0ULL) {
-        return STATUS_INVALID_PARAMETER;
-    }
 
-    AlignedSize = (Size + DP_AUDIO_DART_PAGE_SIZE - 1u) & ~(UINT64)(DP_AUDIO_DART_PAGE_SIZE - 1u);
-    L0 = (UINT64 *)Sio->L0Table.Va;
+    Rc = dp_sio_dart_map_range(&Sio->Dart, Iova, Pa, Size);
+    if (Rc != APPLE_DART_OK)
+        return DpSioDartStatusToNt(Rc);
 
-    for (Off = 0; Off < AlignedSize; Off += DP_AUDIO_DART_PAGE_SIZE) {
-        UINT64 CurIova = Iova + Off;
-        UINT64 CurPa = Pa + Off;
-        UINT32 l0, l1, l2;
-        UINT64 *L1, *L2;
-
-        if (!ntasi_sio_dart_iova_valid(CurIova))
-            return STATUS_INVALID_PARAMETER;
-
-        l0 = ntasi_sio_dart_l0_index(CurIova);
-        l1 = ntasi_sio_dart_l1_index(CurIova);
-        l2 = ntasi_sio_dart_l2_index(CurIova);
-
-        L1 = (UINT64 *)DpSioDartEnsureChildTable(Sio, &L0[l0]);
-        if (L1 == NULL)
-            return STATUS_INSUFFICIENT_RESOURCES;
-        L2 = (UINT64 *)DpSioDartEnsureChildTable(Sio, &L1[l1]);
-        if (L2 == NULL)
-            return STATUS_INSUFFICIENT_RESOURCES;
-
-        L2[l2] = ntasi_sio_dart_encode_leaf_pte(CurPa);
-    }
-
-    KeMemoryBarrier();
     if (Sio->Booted)
         DpSioDartFlushSid0(Sio);
     return STATUS_SUCCESS;
 }
 
-static VOID DpSioDartInstallSid0(PDP_AUDIO_SIO Sio)
+static NTSTATUS DpSioDartInstallSid0(PDP_AUDIO_SIO Sio)
 {
-    UINT32 Sid = Sio->Adt.SioDartSid & 0xFFu;
-    UINT32 Ttbr = ntasi_sio_dart_encode_ttbr((UINT64)Sio->L0Table.Pa.QuadPart);
-    volatile UCHAR *Base = (volatile UCHAR *)Sio->DartVa;
+    int Rc;
 
-    /* Program ONLY the SIO SID (SID 0 on T6030). Never touch SID 2 (MCA0).
-     * STREAM_ENABLE (0x0c00) is write-1-to-enable per stream bit on dart,t8110. */
-    KeMemoryBarrier();
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Base + DART_T8110_TTBR(Sid)), Ttbr);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Base + DART_T8110_TCR(Sid)),
-                         NTASI_SIO_DART_TCR_42BIT_TXEN);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Base + DART_T8110_STREAM_ENABLE + ((Sid >> 5) * 4u)),
-                         UINT32_C(1) << (Sid & 31u));
-    KeMemoryBarrier();
-    DpSioDartFlushSid0(Sio);
+    if (Sio == NULL || !Sio->Dart.initialized)
+        return STATUS_DEVICE_NOT_READY;
+
+    Rc = dp_sio_dart_install(&Sio->Dart);
+    if (Rc != APPLE_DART_OK)
+        return DpSioDartStatusToNt(Rc);
+
     Sio->DartInstalled = TRUE;
+    return STATUS_SUCCESS;
 }
 
 static VOID DpSioDartUninstallSid0(PDP_AUDIO_SIO Sio)
 {
-    UINT32 Sid;
-    volatile UCHAR *Base;
-
-    if (Sio == NULL || !Sio->DartInstalled || Sio->DartVa == NULL)
+    if (Sio == NULL)
         return;
-
-    Sid = Sio->Adt.SioDartSid & 0xFFu;
-    Base = (volatile UCHAR *)Sio->DartVa;
-
-    /* Disable ONLY the SIO SID (SID 0 on T6030), leaving shared dart-sio
-     * streams (e.g. SID 2 / MCA0) untouched. STREAM_DISABLE (0x0c20) is
-     * write-1-to-disable per stream bit on dart,t8110. */
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Base + DART_T8110_STREAM_DISABLE + ((Sid >> 5) * 4u)),
-                         UINT32_C(1) << (Sid & 31u));
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Base + DART_T8110_TCR(Sid)), 0u);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Base + DART_T8110_TTBR(Sid)), 0u);
-    KeMemoryBarrier();
-    DpSioDartFlushSid0(Sio);
+    if (Sio->Dart.initialized && Sio->Dart.installed)
+        (VOID)dp_sio_dart_uninstall(&Sio->Dart);
     Sio->DartInstalled = FALSE;
 }
 
@@ -303,8 +354,11 @@ static int DpSioRtkitAllocShared(void *Opaque, uint8_t Endpoint, size_t Size,
         return -1;
     }
 
-    Aligned = (ULONG)((Size + DP_AUDIO_DART_PAGE_SIZE - 1u) & ~(DP_AUDIO_DART_PAGE_SIZE - 1u));
-    if (!DpSioAllocContig(Aligned, &Sio->RtkBufs[Sio->RtkBufCount]))
+    {
+        ULONG PageSize = DpSioPageSize(Sio);
+        Aligned = (ULONG)((Size + PageSize - 1u) & ~(PageSize - 1u));
+    }
+    if (!DpSioAllocContigForSio(Sio, Aligned, &Sio->RtkBufs[Sio->RtkBufCount]))
         return -1;
 
     Iova = Sio->NextRtkIova;
@@ -628,17 +682,29 @@ static VOID DpSioUpdateTimerState(PDP_AUDIO_DEVICE Dev)
 
 /* ---- Live Aura EL2 ADT read ---- */
 
-static BOOLEAN DpSioReadLiveAdt(APPLE_ADT_SIO_DPAUDIO_INFO *Out)
+static BOOLEAN DpSioReadLiveAdt(PDP_AUDIO_SIO Sio)
 {
     APPLE_ADT_WIN_MAP Full;
     int Ok = 0;
+    bool DartOk = false;
 
-    if (!AppleAdtWinMapLive(&Full))
+    if (Sio == NULL || !AppleAdtWinMapLive(&Full))
         return FALSE;
 
-    Ok = AppleAdtQuerySioDpAudio(Full.Bytes, Full.Size, Out);
+    Sio->DartPmgrPsCount = 0u;
+    RtlZeroMemory(Sio->DartPmgrPsPas, sizeof(Sio->DartPmgrPsPas));
+
+    Ok = AppleAdtQuerySioDpAudio(Full.Bytes, Full.Size, &Sio->Adt);
+    if (Ok != 0) {
+        DartOk = dp_sio_dart_discover_from_adt(Full.Bytes, Full.Size, &Sio->DartAdt);
+        if (DartOk && Sio->DartAdt.power_gate_id != 0u) {
+            Sio->DartPmgrPsCount = AppleAdtResolvePmgrPsChain(
+                Full.Bytes, Full.Size, Sio->DartAdt.power_gate_id,
+                Sio->DartPmgrPsPas, APPLE_ADT_PMGR_MAX_CHAIN);
+        }
+    }
     AppleAdtWinUnmap(&Full);
-    return (Ok != 0) ? TRUE : FALSE;
+    return (Ok != 0 && DartOk) ? TRUE : FALSE;
 }
 
 /* ---- SIO coprocessor boot sequence ---- */
@@ -669,7 +735,7 @@ static NTSTATUS DpSioStageAndMapTables(PDP_AUDIO_SIO Sio, enum ntasi_sio_fw_layo
 
     if (Sio->FwStage.Va == NULL || Sio->FwStage.Bytes < (ULONG)Probe.total_buf_bytes) {
         DpSioFreeContig(&Sio->FwStage);
-        if (!DpSioAllocContig((ULONG)Probe.total_buf_bytes, &Sio->FwStage))
+        if (!DpSioAllocContigForSio(Sio, (ULONG)Probe.total_buf_bytes, &Sio->FwStage))
             return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -707,7 +773,7 @@ static NTSTATUS DpSioBootCoproc(PDP_AUDIO_DEVICE Dev)
     if (Sio->Booted)
         return STATUS_SUCCESS;
 
-    /* 1. Power SIO + SIO_CPU + SPI_P + UART_P + AUDIO_P BEFORE starting SIO / key 0x23. */
+    /* 1. Power SIO + SIO_CPU + SPI_P + UART_P + AUDIO_P + dart-sio BEFORE probing DART / starting SIO. */
     Sio->BootStage = 1u;
     for (i = 0; i < Sio->Adt.SioPmgrPsCount; ++i) {
         if (!DpSioPmgrSetOn(Sio->Adt.SioPmgrPsPas[i], FALSE)) {
@@ -715,14 +781,22 @@ static NTSTATUS DpSioBootCoproc(PDP_AUDIO_DEVICE Dev)
             return STATUS_DEVICE_POWER_FAILURE;
         }
     }
-
-    /* 2. Allocate 42-bit 3-level DART L0 root & map firmware segments + shmem + fw tables. */
-    Sio->BootStage = 2u;
-    if (Sio->L0Table.Va == NULL && !DpSioAllocContig(DP_AUDIO_DART_PAGE_SIZE, &Sio->L0Table)) {
-        Sio->BootStatus = (ULONG)STATUS_INSUFFICIENT_RESOURCES;
-        return STATUS_INSUFFICIENT_RESOURCES;
+    for (i = 0; i < Sio->DartPmgrPsCount; ++i) {
+        if (!DpSioPmgrSetOn(Sio->DartPmgrPsPas[i], FALSE)) {
+            Sio->BootStatus = (ULONG)STATUS_DEVICE_POWER_FAILURE;
+            return STATUS_DEVICE_POWER_FAILURE;
+        }
     }
-    if (Sio->Shmem.Va == NULL && !DpSioAllocContig(DP_AUDIO_DART_PAGE_SIZE, &Sio->Shmem)) {
+
+    /* 2. Probe dart-sio hardware PARAMS1-4 & map firmware segments + shmem + fw tables. */
+    Sio->BootStage = 2u;
+    Status = DpSioDartEnsureInitialized(Sio);
+    if (!NT_SUCCESS(Status)) {
+        Sio->BootStatus = (ULONG)Status;
+        return Status;
+    }
+    if (Sio->Shmem.Va == NULL &&
+        !DpSioAllocContigForSio(Sio, DpSioPageSize(Sio), &Sio->Shmem)) {
         Sio->BootStatus = (ULONG)STATUS_INSUFFICIENT_RESOURCES;
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -739,7 +813,7 @@ static NTSTATUS DpSioBootCoproc(PDP_AUDIO_DEVICE Dev)
     }
     Status = DpSioDartMapRange(Sio, DP_AUDIO_SIO_SHMEM_IOVA,
                                (UINT64)Sio->Shmem.Pa.QuadPart,
-                               DP_AUDIO_DART_PAGE_SIZE);
+                               Sio->Shmem.Bytes);
     if (!NT_SUCCESS(Status)) {
         Sio->BootStatus = (ULONG)Status;
         return Status;
@@ -755,9 +829,13 @@ static NTSTATUS DpSioBootCoproc(PDP_AUDIO_DEVICE Dev)
         return Status;
     }
 
-    /* 3. Install dart-sio SID 0 (leaving SID 2 / MCA0 completely untouched). */
+    /* 3. Install dart-sio SID (leaving shared SID 2 / MCA0 completely untouched). */
     Sio->BootStage = 3u;
-    DpSioDartInstallSid0(Sio);
+    Status = DpSioDartInstallSid0(Sio);
+    if (!NT_SUCCESS(Status)) {
+        Sio->BootStatus = (ULONG)Status;
+        return Status;
+    }
 
     /* 4. Boot SIO via RTKit. */
     Sio->BootStage = 4u;
@@ -796,7 +874,7 @@ static NTSTATUS DpSioBootCoproc(PDP_AUDIO_DEVICE Dev)
 
     rc = ntasi_rtkit_runtime_boot(&Sio->Rtkit);
     Sio->CpuStatus = DpSioAscCpuRead32(Sio, NTASI_ASC_CPU_STATUS);
-    Sio->DartError = READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Sio->DartVa + DART_T8110_ERROR));
+    Sio->DartError = dp_sio_dart_read_error(&Sio->Dart);
     if (rc != NTASI_RTKIT_RUNTIME_OK) {
         Sio->BootStatus = ((ULONG)Sio->Rtkit.boot_step << 16) | ((ULONG)(-rc) & 0xFFFFu);
         return STATUS_IO_DEVICE_ERROR;
@@ -861,7 +939,7 @@ static NTSTATUS DpSioBootCoproc(PDP_AUDIO_DEVICE Dev)
     }
     WdfWaitLockRelease(Sio->CallLock);
 
-    Sio->DartError = READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Sio->DartVa + DART_T8110_ERROR));
+    Sio->DartError = dp_sio_dart_read_error(&Sio->Dart);
     if (!NT_SUCCESS(Status)) {
         Sio->Booted = FALSE;
         Sio->BootStatus = (ULONG)Status;
@@ -930,7 +1008,16 @@ NTSTATUS DpSioPrepareHardware(PDP_AUDIO_DEVICE Dev, WDFCMRESLIST ResourcesRaw,
     ULONG i;
     NTSTATUS Status;
 
-    if (!DpSioReadLiveAdt(&Sio->Adt))
+    if (!DpSioReadLiveAdt(Sio))
+        return STATUS_NOT_SUPPORTED;
+
+    /* Fail closed immediately on unsupported/conflicting dart-sio generations (e.g. dart,gen3). */
+    if (Sio->DartAdt.gen != APPLE_DART_GEN_T8020 &&
+        Sio->DartAdt.gen != APPLE_DART_GEN_T6000 &&
+        Sio->DartAdt.gen != APPLE_DART_GEN_T8110) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (Sio->DartAdt.bank_count == 0u || Sio->DartAdt.bank_count > DP_SIO_DART_MAX_BANKS)
         return STATUS_NOT_SUPPORTED;
 
     WDF_OBJECT_ATTRIBUTES_INIT(&Attrs);
@@ -951,11 +1038,29 @@ NTSTATUS DpSioPrepareHardware(PDP_AUDIO_DEVICE Dev, WDFCMRESLIST ResourcesRaw,
     if (Sio->AscVa == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    Pa.QuadPart = (LONGLONG)Sio->Adt.SioDartPa;
-    Sio->DartLen = (SIZE_T)Sio->Adt.SioDartSize;
-    Sio->DartVa = (volatile UINT32 *)MmMapIoSpaceEx(Pa, Sio->DartLen, PAGE_READWRITE | PAGE_NOCACHE);
-    if (Sio->DartVa == NULL)
-        return STATUS_INSUFFICIENT_RESOURCES;
+    Sio->DartBankCount = 0u;
+    for (i = 0u; i < Sio->DartAdt.bank_count; ++i) {
+        Pa.QuadPart = (LONGLONG)Sio->DartAdt.bank_pa[i];
+        Sio->DartLen[i] = (SIZE_T)Sio->DartAdt.bank_size[i];
+        Sio->DartVa[i] = (volatile UINT32 *)MmMapIoSpaceEx(
+            Pa, Sio->DartLen[i], PAGE_READWRITE | PAGE_NOCACHE);
+        if (Sio->DartVa[i] == NULL) {
+            ULONG j;
+            for (j = 0u; j < i; ++j) {
+                if (Sio->DartVa[j] != NULL) {
+                    MmUnmapIoSpace((PVOID)Sio->DartVa[j], Sio->DartLen[j]);
+                    Sio->DartVa[j] = NULL;
+                    Sio->DartLen[j] = 0u;
+                }
+            }
+            Sio->DartBankCount = 0u;
+            MmUnmapIoSpace(Sio->AscVa, Sio->AscLen);
+            Sio->AscVa = NULL;
+            Sio->AscLen = 0u;
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        Sio->DartBankCount = i + 1u;
+    }
 
     /* Bind optional ACPI recv-not-empty IRQ (4th IRQ in /arm-io/sio interrupts, index 3). */
     for (i = 0; i < Count; ++i) {
@@ -1024,9 +1129,10 @@ VOID DpSioReleaseHardware(PDP_AUDIO_DEVICE Dev)
         }
     }
 
-    /* 4. Disable SIO-DART translation on ONLY the SIO SID and flush its TLB
-     *    before unmapping MMIO or freeing L0Table / PtPool / firmware / shmem. */
+    /* 4. Disable SIO-DART translation on ONLY the SIO SID across all banks,
+     *    flush TLBs, and free all root/child page tables BEFORE unmapping MMIO. */
     DpSioDartUninstallSid0(Sio);
+    dp_sio_dart_destroy(&Sio->Dart);
 
     Sio->Booted = FALSE;
     Sio->Initialized = FALSE;
@@ -1034,21 +1140,22 @@ VOID DpSioReleaseHardware(PDP_AUDIO_DEVICE Dev)
     if (Sio->AscVa != NULL) {
         MmUnmapIoSpace(Sio->AscVa, Sio->AscLen);
         Sio->AscVa = NULL;
+        Sio->AscLen = 0u;
     }
-    if (Sio->DartVa != NULL) {
-        MmUnmapIoSpace((PVOID)Sio->DartVa, Sio->DartLen);
-        Sio->DartVa = NULL;
+    for (i = 0u; i < DP_SIO_DART_MAX_BANKS; ++i) {
+        if (Sio->DartVa[i] != NULL) {
+            MmUnmapIoSpace((PVOID)Sio->DartVa[i], Sio->DartLen[i]);
+            Sio->DartVa[i] = NULL;
+            Sio->DartLen[i] = 0u;
+        }
     }
+    Sio->DartBankCount = 0u;
 
     DpSioFreeContig(&Sio->FwStage);
     DpSioFreeContig(&Sio->Shmem);
     for (i = 0; i < Sio->RtkBufCount && i < DP_AUDIO_SIO_MAX_RTK_BUFS; ++i)
         DpSioFreeContig(&Sio->RtkBufs[i]);
     Sio->RtkBufCount = 0u;
-    for (i = 0; i < Sio->PtPoolUsed && i < DP_AUDIO_SIO_MAX_PT_PAGES; ++i)
-        DpSioFreeContig(&Sio->PtPool[i]);
-    Sio->PtPoolUsed = 0u;
-    DpSioFreeContig(&Sio->L0Table);
     Sio->Interrupt = NULL;
 }
 
@@ -1063,6 +1170,7 @@ NTSTATUS DpSioD0Entry(PDP_AUDIO_DEVICE Dev)
         Sio->Booted = FALSE;
         Sio->Crashed = FALSE;
         Sio->DartInstalled = FALSE;
+        dp_sio_dart_mark_hw_reset(&Sio->Dart);
         for (i = 0; i < Sio->RtkBufCount && i < DP_AUDIO_SIO_MAX_RTK_BUFS; ++i)
             DpSioFreeContig(&Sio->RtkBufs[i]);
         Sio->RtkBufCount = 0u;
@@ -1093,7 +1201,7 @@ NTSTATUS DpSioMapPortRing(PDP_AUDIO_PORT Port)
     UINT64 RingIova = DP_AUDIO_SIO_PORT_RING_IOVA(Port->PortIndex);
     NTSTATUS Status;
 
-    if (!Sio->Initialized || Sio->L0Table.Va == NULL || !Port->Ring.Mapped)
+    if (!Sio->Initialized || !Sio->Dart.initialized || !Port->Ring.Mapped)
         return STATUS_DEVICE_NOT_READY;
 
     Status = DpSioDartMapRange(Sio, RingIova,

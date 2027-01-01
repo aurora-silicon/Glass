@@ -36,6 +36,9 @@ jobs:
       - name: Check kernel safety across driver sources
         run: python3 tests/check-kernel-safety.py
 
+      - name: Check cross-repo and packaging contract parity
+        run: python3 tests/check-cross-repo-contracts.py
+
       - name: Check for accidental binary blobs or personal paths
         run: |
           ! git ls-files | grep -E '\.(dylib|so|dll|exe|sys|cat|pfx|p12|cer|crt|key|pem|fw|trx|spv|pdb|cache)$'

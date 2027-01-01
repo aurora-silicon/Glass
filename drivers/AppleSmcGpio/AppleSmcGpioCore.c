@@ -299,6 +299,20 @@ bool ntasi_smc_fan_target_bits_valid(uint32_t bits)
     return true;
 }
 
+uint32_t ntasi_smc_decode_thermal_pressure(const uint8_t bytes[4])
+{
+    uint32_t be;
+    uint32_t le;
+
+    if (bytes == NULL)
+        return 0u;
+    be = ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) |
+         ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3];
+    le = (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) |
+         ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+    return (be <= 16u) ? be : le;
+}
+
 void ntasi_smc_fan_curve_init(struct ntasi_smc_fan_curve_state *state)
 {
     if (state == NULL)

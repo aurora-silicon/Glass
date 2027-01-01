@@ -148,6 +148,29 @@ static void cleanup_failed_load(struct apple_pmp_session *s)
     apple_pmp_dart_unmap(s->dart);
 }
 
+static bool pmp_v1_is_live(const struct apple_pmp_session *s)
+{
+    uint32_t status;
+
+    if (s == NULL || s->proto == NULL || s->rtkit == NULL || s->rtkit->asc == NULL)
+        return false;
+    if (!s->proto->v1_ready || s->proto->v1_shmem_va == NULL || s->rtkit->crashed)
+        return false;
+    /*
+     * V15: Probe live PMPv1 ASC + mailbox hardware readiness (read-only) rather
+     * than trusting the copied r->v1_ready bit alone. Rejects a halted core,
+     * a stopped/dead core (or 0xFFFFFFFF bus fault), or a wedged A2I mailbox.
+     */
+    if (!ntasi_asc_cpu_running(s->rtkit->asc))
+        return false;
+    status = ntasi_asc_cpu_status(s->rtkit->asc);
+    if ((status & NTASI_ASC_CPU_STATUS_STOPPED) != 0u)
+        return false;
+    if (!ntasi_asc_can_send(s->rtkit->asc))
+        return false;
+    return true;
+}
+
 enum apple_pmp_handover_result
 apple_pmp_handover_load(const struct apple_pmp_handover_record *r, struct apple_pmp_session *s,
                         const struct apple_pmp_dart_ops *dart_ops, uint32_t dart_type,
@@ -171,7 +194,7 @@ apple_pmp_handover_load(const struct apple_pmp_handover_record *r, struct apple_
     s->report->floor_admitted = r->report.floor_admitted != 0u; /* V13 */
     s->report->floor_faulted = r->report.floor_faulted != 0u;
 
-    if (s->proto->profile->pmp_v1 ? !s->proto->v1_ready : !apple_pmp_report_is_ready(s->report)) {
+    if (s->proto->profile->pmp_v1 ? !pmp_v1_is_live(s) : !apple_pmp_report_is_ready(s->report)) {
         cleanup_failed_load(s);
         return APPLE_PMP_HANDOVER_SILENT; /* V15 */
     }

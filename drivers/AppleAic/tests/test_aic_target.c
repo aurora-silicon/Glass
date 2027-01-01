@@ -6,7 +6,7 @@
 #include <stdio.h>
 
 static void expect_target(uint32_t type, uint32_t value0, uint32_t value1,
-                          uint32_t present, uint32_t current, uint32_t count,
+                          uint64_t present, uint32_t current, uint32_t count,
                           uint32_t expected)
 {
     uint32_t target = UINT32_MAX;
@@ -115,7 +115,7 @@ static void test_line_state_admission(void)
 int main(void)
 {
     uint32_t target = UINT32_MAX;
-    uint32_t mask = 0;
+    uint64_t mask = 0;
     const uint64_t j414s_mpidrs[10] = {
         UINT64_C(0x00000), UINT64_C(0x00001), UINT64_C(0x00002),
         UINT64_C(0x00003), UINT64_C(0x10100), UINT64_C(0x10101),

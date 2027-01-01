@@ -156,7 +156,7 @@ NTSTATUS AppleMcaAmpProbeAll(PNTASI_MCA_ADAPTER Adapter)
                                                       : STATUS_SUCCESS;
     }
 
-    status = AppleMcaGpioSetOutput(Adapter, AppleMcaSpeakerSdzPin(Adapter), TRUE);
+    status = AppleMcaSetSpeakerSdz(Adapter, TRUE);
     if (!NT_SUCCESS(status))
         return status;
 
@@ -352,7 +352,7 @@ NTSTATUS AppleMcaAmpInitAll(PNTASI_MCA_ADAPTER Adapter)
              * The clamp did not stick.  Do not proceed: drop SDZ, which removes
              * the amplifiers' supply entirely.
              */
-            (VOID)AppleMcaGpioSetOutput(Adapter, AppleMcaSpeakerSdzPin(Adapter), FALSE);
+            (VOID)AppleMcaSetSpeakerSdz(Adapter, FALSE);
             Adapter->Telemetry.LastError = STATUS_DEVICE_HARDWARE_ERROR;
             return STATUS_DEVICE_HARDWARE_ERROR;
         }
@@ -841,7 +841,7 @@ NTSTATUS AppleMcaAmpMuteLocked(PNTASI_MCA_ADAPTER Adapter)
         ntasi_sgv2_on_hard_fault(&Adapter->Sgv2);
         AppleMcaDmaDisconnectRenderPortLocked(Adapter);
         Adapter->AmpGroupOff = NT_SUCCESS(
-            AppleMcaGpioSetOutput(Adapter, AppleMcaSpeakerSdzPin(Adapter), FALSE));
+            AppleMcaSetSpeakerSdz(Adapter, FALSE));
         if (Adapter->AmpGroupOff)
             Adapter->Telemetry.AmpsOutputActive = FALSE;
         Adapter->RenderPermitted = FALSE;
@@ -929,7 +929,7 @@ VOID AppleMcaAmpShutdownAll(PNTASI_MCA_ADAPTER Adapter)
     /* Finally remove the shared supply.  Everything the parts knew -- clamps
      * included -- is gone with it, which is why the resume path re-runs the
      * whole init rather than replaying a cache. */
-    (VOID)AppleMcaGpioSetOutput(Adapter, AppleMcaSpeakerSdzPin(Adapter), FALSE);
+    (VOID)AppleMcaSetSpeakerSdz(Adapter, FALSE);
     Adapter->Telemetry.AmpsInitialised = FALSE;
     Adapter->Telemetry.AmpsSenseArmed = FALSE;
     Adapter->Telemetry.AmpsOutputActive = FALSE;

@@ -80,7 +80,13 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     UINT32 ChargeLimitPutBack;
     NTSTATUS ChargeLimitStatus;
 
-    BOOLEAN N1ResetValid; /* Verified ADT function-reset on T8142 APCIE port 0 */
+    /* Dynamic Centauri/N1 reset key + output word extracted from live ADT
+     * /arm-io/apcie[0]/pci-bridge0/function-reset (verified against smc-pmu). */
+    BOOLEAN N1ResetValid;
+    BOOLEAN N1ResetIs64;
+    UINT32  N1ResetKey;
+    UINT32  N1ResetLo;
+    UINT32  N1ResetHi;
     /* Allow-listed DP-to-HDMI PCON / HDMI +5 V SMC keys from live ADT
      * /arm-io/dp2hdmi-gpio0 (APPLE_SMCGPIO_DIAG_SET_DP2HDMI_POWER). */
     BOOLEAN Dp2HdmiValid;
@@ -113,6 +119,7 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     BOOLEAN FtstUnlocked;
     UINT32 FanUserManualMask;
     UINT32 FanKernelManualMask;
+    BOOLEAN FanCountProbed;
     UINT32 FanCount;
     UINT32 FanMinRpm[4];
     UINT32 FanMaxRpm[4];

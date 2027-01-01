@@ -204,13 +204,20 @@ static NTSTATUS AppleSdHostSetBusMaster(PSD_MINIPORT Miniport, BOOLEAN Enable,
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN AppleSdHostDartGenSupported(enum apple_dart_gen Gen)
+{
+    return (Gen == APPLE_DART_GEN_T6000 || Gen == APPLE_DART_GEN_T8020 ||
+            Gen == APPLE_DART_GEN_T8110)
+               ? TRUE
+               : FALSE;
+}
+
 /*
- * Put this device's dart-apcie1 stream into full bypass so the controller's
- * ADMA2 addresses reach memory untranslated, which is what makes SDPORT's
- * scatter/gather physical addresses usable without any IOVA mapping of our
- * own.  Fail-closed at every step: the core leaves the stream disabled with
- * TCR and TTBR cleared if it cannot prove the transition, and DMA stays
- * unadvertised unless this returns success.
+ * Put this device's discovered dart-apcie stream into full bypass so the
+ * controller's ADMA2 addresses reach memory untranslated, which is what makes
+ * SDPORT's scatter/gather physical addresses usable without any IOVA mapping
+ * of our own. Supports both dart,t6000 (M1 Pro/Max/Ultra) and dart,t8110
+ * (M2-M5), failing closed to PIO on unsupported/Gen3 DARTs.
  */
 static VOID AppleSdHostEnableDartBypass(PAPPLE_SDHOST_SLOT Slot,
                                         PSD_MINIPORT Miniport)
@@ -219,6 +226,7 @@ static VOID AppleSdHostEnableDartBypass(PAPPLE_SDHOST_SLOT Slot,
     struct ntasi_sd_dart_io io;
     PHYSICAL_ADDRESS physical;
     USHORT previousCommand = 0;
+    ULONG mapLen;
     NTSTATUS status;
 
     Slot->DartBypassStatus = NTASI_SD_DART_ERR_IO;
@@ -248,7 +256,7 @@ static VOID AppleSdHostEnableDartBypass(PAPPLE_SDHOST_SLOT Slot,
      * ours to overwrite. */
     if (Slot->DartProbeStatus != NTASI_SD_DART_OK ||
         Slot->DartPhysicalBase == 0ULL ||
-        !Slot->DartIsT8110) {
+        !AppleSdHostDartGenSupported(Slot->DartGen)) {
         Slot->DartBypassStatus = Slot->DartProbeStatus != NTASI_SD_DART_OK
                                      ? Slot->DartProbeStatus
                                      : NTASI_SD_DART_ERR_UNSUPPORTED;
@@ -265,13 +273,14 @@ static VOID AppleSdHostEnableDartBypass(PAPPLE_SDHOST_SLOT Slot,
         return;
     }
 
+    mapLen = Slot->DartRegisterLength >= APPLE_SDHOST_DART_REGISTER_LENGTH
+                 ? Slot->DartRegisterLength
+                 : APPLE_SDHOST_DART_REGISTER_LENGTH;
     physical.QuadPart = (LONGLONG)Slot->DartPhysicalBase;
     context.Base = (PUCHAR)MmMapIoSpaceEx(
-        physical, APPLE_SDHOST_DART_REGISTER_LENGTH,
+        physical, mapLen,
         PAGE_READWRITE | PAGE_NOCACHE);
-    context.Length = context.Base != NULL
-                         ? APPLE_SDHOST_DART_REGISTER_LENGTH
-                         : 0u;
+    context.Length = context.Base != NULL ? mapLen : 0u;
     if (context.Base == NULL) {
         (VOID)AppleSdHostSetBusMaster(Miniport, TRUE, NULL);
         Slot->DartBypassStatus = NTASI_SD_DART_ERR_IO;
@@ -284,9 +293,9 @@ static VOID AppleSdHostEnableDartBypass(PAPPLE_SDHOST_SLOT Slot,
     io.write32 = AppleSdHostDartWrite32;
     io.barrier = AppleSdHostDartBarrier;
 
-    Slot->DartBypassStatus = (LONG)ntasi_sd_dart_enable_bypass(
-        &Slot->DartDomain, &io, 1, APPLE_SDHOST_DART_SID,
-        APPLE_SDHOST_DART_POLL_ATTEMPTS);
+    Slot->DartBypassStatus = (LONG)ntasi_sd_dart_enable_bypass_gen(
+        &Slot->DartDomain, &io, Slot->DartGen, context.Length, 1,
+        Slot->DartSid, APPLE_SDHOST_DART_POLL_ATTEMPTS);
 
     MmUnmapIoSpace(context.Base, context.Length);
     context.Base = NULL;
@@ -315,6 +324,7 @@ static VOID AppleSdHostDisableDartBypass(PAPPLE_SDHOST_SLOT Slot,
     struct ntasi_sd_dart_io io;
     PHYSICAL_ADDRESS physical;
     USHORT previousCommand = 0;
+    ULONG mapLen;
 
     if (!Slot->DartBypassEnabled || Slot->CrashdumpMode || Miniport == NULL) {
         return;
@@ -324,7 +334,8 @@ static VOID AppleSdHostDisableDartBypass(PAPPLE_SDHOST_SLOT Slot,
         Slot->DmaEnabled = FALSE;
         return;
     }
-    if (Slot->DartPhysicalBase == 0ULL) {
+    if (Slot->DartPhysicalBase == 0ULL ||
+        !AppleSdHostDartGenSupported(Slot->DartGen)) {
         Slot->DartBypassEnabled = FALSE;
         Slot->DmaEnabled = FALSE;
         return;
@@ -333,13 +344,14 @@ static VOID AppleSdHostDisableDartBypass(PAPPLE_SDHOST_SLOT Slot,
         return;
     }
 
+    mapLen = Slot->DartRegisterLength >= APPLE_SDHOST_DART_REGISTER_LENGTH
+                 ? Slot->DartRegisterLength
+                 : APPLE_SDHOST_DART_REGISTER_LENGTH;
     physical.QuadPart = (LONGLONG)Slot->DartPhysicalBase;
     context.Base = (PUCHAR)MmMapIoSpaceEx(
-        physical, APPLE_SDHOST_DART_REGISTER_LENGTH,
+        physical, mapLen,
         PAGE_READWRITE | PAGE_NOCACHE);
-    context.Length = context.Base != NULL
-                         ? APPLE_SDHOST_DART_REGISTER_LENGTH
-                         : 0u;
+    context.Length = context.Base != NULL ? mapLen : 0u;
     if (context.Base == NULL) {
         return;
     }
@@ -350,9 +362,9 @@ static VOID AppleSdHostDisableDartBypass(PAPPLE_SDHOST_SLOT Slot,
     io.write32 = AppleSdHostDartWrite32;
     io.barrier = AppleSdHostDartBarrier;
 
-    Slot->DartBypassStatus = (LONG)ntasi_sd_dart_disable(
-        &Slot->DartDomain, &io, 1, APPLE_SDHOST_DART_SID,
-        APPLE_SDHOST_DART_POLL_ATTEMPTS);
+    Slot->DartBypassStatus = (LONG)ntasi_sd_dart_disable_gen(
+        &Slot->DartDomain, &io, Slot->DartGen, context.Length, 1,
+        Slot->DartSid, APPLE_SDHOST_DART_POLL_ATTEMPTS);
     Slot->DartBypassEnabled = FALSE;
     Slot->DmaEnabled = FALSE;
 
@@ -746,24 +758,51 @@ static VOID AppleSdHostProgramHighSpeedPll(PAPPLE_SDHOST_SLOT Slot,
 static VOID AppleSdHostDiscoverDartFromAdt(PAPPLE_SDHOST_SLOT Slot)
 {
     APPLE_ADT_WIN_MAP fullAdt;
-    APPLE_ADT_SDXC_DART_INFO info;
+    APPLE_ADT_SDXC_DART_INFO legacyInfo;
+    struct ntasi_sd_dart_adt_info dartInfo;
 
     Slot->DartPhysicalBase = 0ULL;
+    Slot->DartRegisterLength = 0u;
     Slot->DartDiscoverySource = APPLE_SDHOST_DART_SOURCE_NONE;
+    Slot->DartGen = APPLE_DART_GEN_UNKNOWN;
+    Slot->DartSid = 0u;
+    Slot->DartSidSource = NTASI_SD_DART_SID_SOURCE_NONE;
     Slot->DartIsT8110 = FALSE;
 
     if (!AppleAdtWinMapLive(&fullAdt)) {
         return;
     }
 
-    RtlZeroMemory(&info, sizeof(info));
-    if (AppleAdtQuerySdxcDart(fullAdt.Bytes, fullAdt.Size, &info) &&
-        info.Found != 0u &&
-        info.IsT8110 != 0u &&
-        info.DartPa != 0ULL) {
-        Slot->DartPhysicalBase = info.DartPa;
-        Slot->DartIsT8110 = TRUE;
+    RtlZeroMemory(&dartInfo, sizeof(dartInfo));
+    if (ntasi_sd_dart_discover_from_adt(fullAdt.Bytes, fullAdt.Size, &dartInfo) &&
+        dartInfo.found != 0u &&
+        dartInfo.dart_pa != 0ULL &&
+        dartInfo.dart_size >= APPLE_SDHOST_DART_REGISTER_LENGTH) {
+        ULONGLONG mapLen = dartInfo.dart_size;
+        if (mapLen > APPLE_SDHOST_DART_MAX_LENGTH)
+            mapLen = APPLE_SDHOST_DART_MAX_LENGTH;
+        Slot->DartPhysicalBase = dartInfo.dart_pa;
+        Slot->DartRegisterLength = (ULONG)mapLen;
+        Slot->DartGen = dartInfo.gen;
+        Slot->DartSid = dartInfo.sid;
+        Slot->DartSidSource = dartInfo.sid_source;
+        Slot->DartIsT8110 = (dartInfo.gen == APPLE_DART_GEN_T8110) ? TRUE : FALSE;
         Slot->DartDiscoverySource = APPLE_SDHOST_DART_SOURCE_LIVE_ADT;
+    } else {
+        /* Fallback to shared AppleAdtQuerySdxcDart() for minimal ADTs. */
+        RtlZeroMemory(&legacyInfo, sizeof(legacyInfo));
+        if (AppleAdtQuerySdxcDart(fullAdt.Bytes, fullAdt.Size, &legacyInfo) &&
+            legacyInfo.Found != 0u &&
+            legacyInfo.IsT8110 != 0u &&
+            legacyInfo.DartPa != 0ULL) {
+            Slot->DartPhysicalBase = legacyInfo.DartPa;
+            Slot->DartRegisterLength = APPLE_SDHOST_DART_REGISTER_LENGTH;
+            Slot->DartGen = APPLE_DART_GEN_T8110;
+            Slot->DartSid = APPLE_SDHOST_DART_LEGACY_SID;
+            Slot->DartSidSource = NTASI_SD_DART_SID_SOURCE_PCIE_DEFAULT;
+            Slot->DartIsT8110 = TRUE;
+            Slot->DartDiscoverySource = APPLE_SDHOST_DART_SOURCE_LIVE_ADT;
+        }
     }
 
     AppleAdtWinUnmap(&fullAdt);
@@ -775,13 +814,18 @@ static VOID AppleSdHostProbeDart(PAPPLE_SDHOST_SLOT Slot)
     struct ntasi_sd_dart_io io;
     PHYSICAL_ADDRESS physical;
     ULONG dartMode = 0u;
+    ULONG mapLen;
 
     RtlZeroMemory(&Slot->DartSnapshot, sizeof(Slot->DartSnapshot));
     Slot->DartProbeStatus = NTASI_SD_DART_ERR_IO;
     Slot->DartCarrierManaged = FALSE;
     Slot->DartForcePio = FALSE;
     Slot->DartPhysicalBase = 0ULL;
+    Slot->DartRegisterLength = 0u;
     Slot->DartDiscoverySource = APPLE_SDHOST_DART_SOURCE_NONE;
+    Slot->DartGen = APPLE_DART_GEN_UNKNOWN;
+    Slot->DartSid = 0u;
+    Slot->DartSidSource = NTASI_SD_DART_SID_SOURCE_NONE;
     Slot->DartIsT8110 = FALSE;
     if (Slot->CrashdumpMode) {
         return;
@@ -802,6 +846,10 @@ static VOID AppleSdHostProbeDart(PAPPLE_SDHOST_SLOT Slot)
         }
         if (dartMode == 3u) {
             Slot->DartPhysicalBase = APPLE_SDHOST_DART_LEGACY_J414S_BASE;
+            Slot->DartRegisterLength = APPLE_SDHOST_DART_REGISTER_LENGTH;
+            Slot->DartGen = APPLE_DART_GEN_T8110;
+            Slot->DartSid = APPLE_SDHOST_DART_LEGACY_SID;
+            Slot->DartSidSource = NTASI_SD_DART_SID_SOURCE_PCIE_DEFAULT;
             Slot->DartIsT8110 = TRUE;
             Slot->DartDiscoverySource = APPLE_SDHOST_DART_SOURCE_LEGACY_J414S;
         }
@@ -810,20 +858,22 @@ static VOID AppleSdHostProbeDart(PAPPLE_SDHOST_SLOT Slot)
     if (Slot->DartPhysicalBase == 0ULL) {
         AppleSdHostDiscoverDartFromAdt(Slot);
     }
-    if (Slot->DartPhysicalBase == 0ULL || !Slot->DartIsT8110) {
+    if (Slot->DartPhysicalBase == 0ULL ||
+        !AppleSdHostDartGenSupported(Slot->DartGen)) {
         /* Fail closed to PIO rather than mapping an unverified physical
-         * address that may be unmapped on non-J414s SoCs (Glass#272). */
+         * address or poking v2 registers on unsupported/Gen3 DARTs (Glass#272 / P1-3). */
         Slot->DartProbeStatus = NTASI_SD_DART_ERR_UNSUPPORTED;
         return;
     }
 
+    mapLen = Slot->DartRegisterLength >= APPLE_SDHOST_DART_REGISTER_LENGTH
+                 ? Slot->DartRegisterLength
+                 : APPLE_SDHOST_DART_REGISTER_LENGTH;
     physical.QuadPart = (LONGLONG)Slot->DartPhysicalBase;
     context.Base = (PUCHAR)MmMapIoSpaceEx(
-        physical, APPLE_SDHOST_DART_REGISTER_LENGTH,
+        physical, mapLen,
         PAGE_READONLY | PAGE_NOCACHE);
-    context.Length = context.Base != NULL
-                         ? APPLE_SDHOST_DART_REGISTER_LENGTH
-                         : 0u;
+    context.Length = context.Base != NULL ? mapLen : 0u;
     if (context.Base == NULL) {
         return;
     }
@@ -831,8 +881,8 @@ static VOID AppleSdHostProbeDart(PAPPLE_SDHOST_SLOT Slot)
     RtlZeroMemory(&io, sizeof(io));
     io.context = &context;
     io.read32 = AppleSdHostDartRead32;
-    Slot->DartProbeStatus = (LONG)ntasi_sd_dart_probe(
-        &Slot->DartSnapshot, &io, APPLE_SDHOST_DART_SID);
+    Slot->DartProbeStatus = (LONG)ntasi_sd_dart_probe_gen(
+        &Slot->DartSnapshot, &io, Slot->DartGen, context.Length, Slot->DartSid);
 
     MmUnmapIoSpace(context.Base, context.Length);
     context.Base = NULL;
@@ -3006,6 +3056,20 @@ static NTSTATUS AppleSdHostIssueRequest(PVOID PrivateExtension, PSDPORT_REQUEST 
         return STATUS_INVALID_PARAMETER;
     }
 
+    /* Do not access BAR0 or start transfers while the PCIe function is in
+     * D3hot/S4 (P1-3). Checked both before any BAR0 poll and again under
+     * slot->Lock below to close any race with AppleSdHostSaveContext. */
+    KeAcquireSpinLock(&slot->Lock, &irql);
+    if (slot->Stopping) {
+        KeReleaseSpinLock(&slot->Lock, irql);
+        return STATUS_DELETE_PENDING;
+    }
+    if (slot->Suspended) {
+        KeReleaseSpinLock(&slot->Lock, irql);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    KeReleaseSpinLock(&slot->Lock, irql);
+
     switch (Request->Type) {
     case SdRequestTypeCommandNoTransfer:
     case SdRequestTypeCommandWithTransfer:
@@ -3054,6 +3118,10 @@ static NTSTATUS AppleSdHostIssueRequest(PVOID PrivateExtension, PSDPORT_REQUEST 
     if (slot->Stopping) {
         KeReleaseSpinLock(&slot->Lock, irql);
         return STATUS_DELETE_PENDING;
+    }
+    if (slot->Suspended) {
+        KeReleaseSpinLock(&slot->Lock, irql);
+        return STATUS_DEVICE_NOT_READY;
     }
 
     if (slot->CurrentRequest != NULL) {
@@ -3308,13 +3376,16 @@ static VOID AppleSdHostRestoreContext(PVOID PrivateExtension)
 
     /* Restore GL9755 vendor config (inverted CD/WP + SERDES), DART bypass,
      * High Speed PLL, internal clock, ADMA2 select, and interrupt masks after
-     * a cold S4 boot. All helpers below use PCI bus interface / MMIO / stall
-     * and are safe at <= DISPATCH_LEVEL. */
+     * a cold S4 boot. Recompute DmaEnabled from the post-resume
+     * DartBypassEnabled before enabling ADMA2 so ADMA2 never issues DMA into a
+     * locked/blocked DART if bypass restoration fails after S4 cold boot (P1-3). */
     AppleSdHostInitGliVendor(slot);
     AppleSdHostEnableDartBypass(slot, slot->Miniport);
-    if (slot->DmaEnabled) {
-        ntasi_sdhost_set_adma2_select(&slot->Bus, true);
-    }
+    slot->DmaEnabled = (slot->DartBypassEnabled && slot->Caps.adma2 &&
+                        slot->Caps.address_64bit)
+                           ? TRUE
+                           : FALSE;
+    ntasi_sdhost_set_adma2_select(&slot->Bus, slot->DmaEnabled ? true : false);
     AppleSdHostProgramHighSpeedPll(slot, slot->Miniport);
     AppleSdHostEnsureInternalClock(slot);
     AppleSdHostSettleCardDetect(slot);

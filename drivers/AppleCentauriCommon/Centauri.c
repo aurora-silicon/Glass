@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #define CEN_FILE_ID 1
 #include "Centauri.h"
+#include "CentauriPlatformCore.h"
 
 /* Diagnostic value only: no MMIO sample was taken for this register. */
 #define CEN_DIAGNOSTIC_UNAVAILABLE 0xBADC0DE2u
@@ -194,7 +195,9 @@ NTSTATUS CenPrepareWindow(CEN_DEVICE *C, WDFDEVICE Device, PHYSICAL_ADDRESS Star
     bus.InterfaceDereference(bus.Context);
     C->Identity = (ULONG)pci.VendorID | ((ULONG)pci.DeviceID << 16);
     if (count != PCI_COMMON_HDR_LENGTH || pci.VendorID != 0x106b ||
-        pci.DeviceID != (Function == CEN_ALPHA ? 0x1902 : 0x1903))
+        (Function == CEN_ALPHA
+             ? (pci.DeviceID != 0x1902u)
+             : (pci.DeviceID != 0x1903u && pci.DeviceID != 0x1181u)))
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
     C->Step = 4;
@@ -213,10 +216,12 @@ NTSTATUS CenPrepareWindow(CEN_DEVICE *C, WDFDEVICE Device, PHYSICAL_ADDRESS Star
     /* Owners predating RequestRecovery report a shorter interface. */
     if (C->Platform.Header.Size < RTL_SIZEOF_THROUGH_FIELD(CEN_PLATFORM_INTERFACE, BarLength) ||
         C->Platform.Header.Version != CEN_PLATFORM_VERSION ||
-        !((C->Platform.ChipId == 0x8142 && (C->Platform.BoardId == 813 || C->Platform.BoardId == 815)) ||
-          ((C->Platform.ChipId == 0x8152 || C->Platform.ChipId == 0x6050 || C->Platform.ChipId == 0x6051) &&
-           C->Platform.BoardId != 0 && C->Platform.BoardId <= 0xffu)) ||
-        C->Platform.FirmwareProfile != CEN_PROFILE_25G76 ||
+        !AppleCentauriIsN1CapableChipId(C->Platform.ChipId) ||
+        C->Platform.BoardId == 0 ||
+        (C->Platform.BoardId > 0xffu &&
+         !(C->Platform.ChipId == 0x8142u &&
+           (C->Platform.BoardId == 813u || C->Platform.BoardId == 815u))) ||
+        C->Platform.FirmwareProfile == 0 ||
         !C->Platform.Acquire || !C->Platform.Allocate || !C->Platform.Quiesce ||
         !C->Platform.Free || !C->Platform.Release || !C->Platform.Header.InterfaceDereference) {
         status = STATUS_REVISION_MISMATCH; goto fail;
@@ -440,7 +445,10 @@ NTSTATUS CenReadAddress(WDFDEVICE Device, PCUNICODE_STRING Name, UCHAR Address[6
     if (!NT_SUCCESS(status)) return status;
     if (
         !(Address[0] | Address[1] | Address[2] | Address[3] | Address[4] | Address[5]) ||
-        (Address[0] & Address[1] & Address[2] & Address[3] & Address[4] & Address[5]) == 0xff)
+        (Address[0] & Address[1] & Address[2] & Address[3] & Address[4] & Address[5]) == 0xff ||
+        (Address[0] & 1u) != 0u ||
+        (Address[0] == 0x93u && Address[1] == 0x76u && Address[2] == 0x00u) ||
+        (Address[0] == 0x43u && Address[3] == 0x00u && Address[4] == 0x76u && Address[5] == 0x93u))
         return STATUS_INVALID_PARAMETER;
     return STATUS_SUCCESS;
 }

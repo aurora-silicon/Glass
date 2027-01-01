@@ -327,25 +327,25 @@ static void test_forward_target_is_inside_connection_affinity(void)
         UINT64_C(0x10102), UINT64_C(0x10200), UINT64_C(0x10201),
         UINT64_C(0x10202),
     };
-    uint32_t allowed = 0;
+    uint64_t allowed = 0;
     uint32_t cpu;
 
     assert(ntasi_aic_target_resolve_mask(
                NTASI_AIC_TARGET_LOGICAL_CLUSTERED, UINT32_C(0x1010),
-               UINT32_C(0x7), j414s_mpidrs, UINT32_C(0x3ff), 0, 10,
+               UINT32_C(0x7), j414s_mpidrs, UINT64_C(0x3ff), 0, 10,
                &allowed) == NTASI_AIC_TARGET_OK);
-    assert(allowed == UINT32_C(0x70));
+    assert(allowed == UINT64_C(0x70));
     for (cpu = 0; cpu < 10; ++cpu) {
         uint32_t target = UINT32_MAX;
-        int decision = ntasi_aic_forward_select(allowed, UINT32_C(0x3ff), cpu,
+        int decision = ntasi_aic_forward_select(allowed, UINT64_C(0x3ff), cpu,
                                                 &target);
 
-        if ((allowed & (UINT32_C(1) << cpu)) != 0) {
+        if ((allowed & (UINT64_C(1) << cpu)) != 0) {
             assert(decision == NTASI_AIC_FORWARD_LOCAL);
             continue;
         }
         assert(decision == NTASI_AIC_FORWARD_REMOTE);
-        assert((allowed & (UINT32_C(1) << target)) != 0);
+        assert((allowed & (UINT64_C(1) << target)) != 0);
         assert(target != cpu);
     }
 }

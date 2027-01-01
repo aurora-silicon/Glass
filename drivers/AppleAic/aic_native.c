@@ -133,7 +133,7 @@ static int from_aic3(const struct ntasi_aic3_csrt_v1 *csrt,
     uint32_t cpu_count = csrt->reserved[0];
 
     if (ntasi_aic3_layout_from_csrt(csrt, &source) != NTASI_AIC3_OK ||
-        cpu_count == 0 || cpu_count > 32)
+        cpu_count == 0 || cpu_count > 64)
         return NTASI_AIC_NATIVE_ERR_ABI;
     *firmware = (struct ntasi_aic_native_firmware){
         .generation = NTASI_AIC_GENERATION_3,
@@ -340,6 +340,8 @@ int ntasi_aic_native_begin_event(
             result->flat_irq = NTASI_AIC_LINE_TIMER_PHYS; break;
         case NTASI_AIC_FIQ_GUEST_VIRT:
             result->flat_irq = NTASI_AIC_LINE_TIMER_VIRT; break;
+        case NTASI_AIC_FIQ_CPU_PMU_E:
+            result->flat_irq = NTASI_AIC_LINE_CPU_PMU_E; break;
         case NTASI_AIC_FIQ_CPU_PMU_P:
             result->flat_irq = NTASI_AIC_LINE_CPU_PMU; break;
         default: return NTASI_AIC_NATIVE_ERR_EVENT;

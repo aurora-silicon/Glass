@@ -1243,6 +1243,7 @@ ApplePmpEvtD0Entry(
         ascCtl = MmioRead32(&ctx->Asc, NTASI_ASC_CPU_CONTROL);
         if ((ascCtl & NTASI_ASC_CPU_CONTROL_START) != 0u &&
             ctx->Running && !ctx->Crashed) {
+            ctx->NeedDisplayOnReclaim = TRUE;
             ServiceRtkitMessagesLocked(ctx, 32u);
             apple_pmp_report_sample_telemetry(&ctx->Report);
             PersistTelemetry(ctx);

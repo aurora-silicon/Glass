@@ -27,6 +27,8 @@
 #define HV_AURA_CAP_DEEP_WFI        (1ULL << 0)
 #define HV_AURA_CAP_STANDBY_WAKE    (1ULL << 1)
 #define HV_AURA_CAP_SOC_SLEEP       (1ULL << 2)
+#define HV_AURA_CAP_USB_PROXY_CTL   (1ULL << 3)
+/* HV_AURA_CAP_STANDBY_SLEEP (1ULL << 5) comes from include/AppleSocSleepGate.h */
 #define HV_STANDBY_CTL_MAGIC        0x4155524153544259ULL /* "AURASTBY" */
 #define HV_STANDBY_CTL_QUERY        0ULL
 #define HV_STANDBY_CTL_ENTER        1ULL
@@ -120,7 +122,10 @@ static KSPIN_LOCK gSleepLock;
 static APPLE_CPUFREQ_SLEEP_STATE gSleep;
 static BOOLEAN gDeepWfiSupported = FALSE;
 static BOOLEAN gAuraHasSocSleep = FALSE;
+static BOOLEAN gStandbySleepSupported = FALSE;
 static volatile LONG gAuraSleepPrepared = 0;
+static volatile LONG gAuroraHiberState = (LONG)AppleCpuFreqHiberUnknown;
+static volatile LONG gAuroraHiberStatus = (LONG)STATUS_NOT_FOUND;
 static volatile LONG gDisplayOff = 0;
 static volatile LONG gSystemSuspended = 0;
 static PCALLBACK_OBJECT gPowerStateCbObj = NULL;
@@ -146,9 +151,9 @@ static HANDLE gLpmKey = NULL;   /* service key, kept open for the LowPower* valu
 
 /*
  * Low Power Mode = Windows Energy Saver or Power Mode ("Best power efficiency").
- * The static ceiling comes from ADT /arm-io/pmgr/clpc cpu-low-power-frequency-max
- * (applied to the fastest cluster only), and when pkg-lpm-power-target is present
- * (e.g. 5000 mW on T8142), a closed-loop SMC package-power limiter dynamically
+ * The static ceiling comes from ADT /arm-io* /pmgr* /clpc cpu-low-power-frequency-max
+ * (applied to every domain whose top frequency exceeds it), and when pkg-lpm-power-target
+ * is present (e.g. 5000 mW on T8142), a closed-loop SMC package-power limiter dynamically
  * trims P-cluster then E-cluster ceilings to stay within budget.
  */
 static volatile LONG gLowPowerActive = 0;
@@ -189,6 +194,40 @@ static const GUID kPowerSchemePersonality = {
 static const GUID kMaxPowerSavings = {
     0xa1841308u, 0x3541u, 0x4fabu, { 0xbcu, 0x81u, 0xf7u, 0x15u, 0x56u, 0xf2u, 0x0bu, 0x4au }
 };
+
+/* Mu gAuroraPlatformStateGuid {2517050c-308e-4e4f-9496-c46ca1871510}
+ * (Silicon/Apple/AppleSiliconPkg/AppleSiliconPkg.dec). */
+static const GUID kAuroraPlatformStateGuid = {
+    0x2517050cu, 0x308eu, 0x4e4fu, { 0x94u, 0x96u, 0xc4u, 0x6cu, 0xa1u, 0x87u, 0x15u, 0x10u }
+};
+
+/*
+ * Query Mu's volatile UEFI variable AuroraHibernation at PASSIVE_LEVEL.
+ * Refreshed on DriverEntry and S4 resume so telemetry reflects the active boot's
+ * hibernation-resume capability rather than a pre-hibernate cached value.
+ */
+static VOID
+QueryAuroraHibernationState(VOID)
+{
+    UNICODE_STRING varName;
+    GUID vendorGuid;
+    UCHAR buf[8];
+    ULONG len = sizeof(buf);
+    ULONG attrs = 0u;
+    NTSTATUS status;
+    APPLE_CPUFREQ_HIBER_STATE state;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+
+    RtlInitUnicodeString(&varName, L"AuroraHibernation");
+    vendorGuid = kAuroraPlatformStateGuid;
+    RtlZeroMemory(buf, sizeof(buf));
+    status = ExGetFirmwareEnvironmentVariable(&varName, &vendorGuid, buf, &len, &attrs);
+    state = AppleCpuFreqDecodeAuroraHibernation(NT_SUCCESS(status) ? true : false, buf, len);
+    InterlockedExchange(&gAuroraHiberState, (LONG)state);
+    InterlockedExchange(&gAuroraHiberStatus, (LONG)status);
+}
 
 static ULONGLONG
 QueryAuraHvCaps(VOID)
@@ -376,56 +415,22 @@ DetectSocProfileFromAdt(VOID)
     return &gResolvedProfile.Profile;
 }
 
-typedef struct _LPM_ADT_QUERY {
-    uint32_t Mhz;
-    uint32_t TargetMw;
-    BOOLEAN  FoundMhz;
-    BOOLEAN  FoundTarget;
-} LPM_ADT_QUERY;
-
-static int
-LpmAdtCallback(const char *const *Path, const uint32_t *PathLen, uint32_t Depth,
-               const char *PropName, const uint8_t *PropVal, uint32_t PropSize,
-               uint32_t PropRawSize, void *UserCtx)
-{
-    LPM_ADT_QUERY *q = (LPM_ADT_QUERY *)UserCtx;
-
-    UNREFERENCED_PARAMETER(PropRawSize);
-    if (Depth == 3u && PropSize >= 4u &&
-        AppleAdtStrEq(Path[1], PathLen[1], "arm-io") &&
-        AppleAdtStrEq(Path[2], PathLen[2], "pmgr") &&
-        AppleAdtStrEq(Path[3], PathLen[3], "clpc")) {
-        if (AppleAdtStrEq(PropName, 32u, "cpu-low-power-frequency-max")) {
-            q->Mhz = AppleAdtRd32(PropVal);
-            q->FoundMhz = TRUE;
-        } else if (AppleAdtStrEq(PropName, 32u, "pkg-lpm-power-target")) {
-            q->TargetMw = AppleAdtRd32(PropVal);
-            q->FoundTarget = TRUE;
-        }
-        if (q->FoundMhz && q->FoundTarget)
-            return 0;
-    }
-    return 1;
-}
-
-/* Read machine CLPC LPM parameters from the live ADT. */
+/* Read machine CLPC LPM parameters from the live ADT (/arm-io* /pmgr* /clpc). */
 static VOID
 ReadLowPowerParamsFromAdt(ULONG *OutMhz, ULONG *OutTargetMw)
 {
     APPLE_ADT_WIN_MAP adt;
-    LPM_ADT_QUERY q;
+    uint32_t mhz = 0u;
+    uint32_t targetMw = 0u;
 
-    RtlZeroMemory(&q, sizeof(q));
     *OutMhz = 0u;
     *OutTargetMw = 0u;
     if (!AppleAdtWinMapForChip(gProfile->ChipId, &adt))
         return;
-    (VOID)AppleAdtWalkProps(adt.Bytes, adt.Size, LpmAdtCallback, &q);
+    AppleCpuFreqReadClpcLpmFromAdt(adt.Bytes, adt.Size, &mhz, &targetMw);
     AppleAdtWinUnmap(&adt);
-    if (q.Mhz >= 300u && q.Mhz < 100000u)
-        *OutMhz = (ULONG)q.Mhz;
-    if (q.TargetMw >= 1000u && q.TargetMw <= 100000u)
-        *OutTargetMw = (ULONG)q.TargetMw;
+    *OutMhz = (ULONG)mhz;
+    *OutTargetMw = (ULONG)targetMw;
 }
 
 static ULONGLONG
@@ -895,7 +900,7 @@ UpdateStandbyEpoch(BOOLEAN UpdateDisplay, BOOLEAN NewDisplayOff,
         bool ok = ((LONGLONG)r >= 0);
         AppleCpuFreqSleepSetPrepared(&gSleep, ok);
         InterlockedExchange(&gAuraSleepPrepared, gSleep.Prepared ? 1 : 0);
-        if (gSleep.HasStandbyWake) {
+        if (gSleep.HasStandbyWake || gSleep.HasStandbySleep) {
             ULONGLONG sr = AuraStandbyCtl(HV_STANDBY_CTL_ENTER);
             InterlockedExchange(&gStandbyLastRet, (LONG)sr);
             if (sr == 1ULL)
@@ -905,7 +910,7 @@ UpdateStandbyEpoch(BOOLEAN UpdateDisplay, BOOLEAN NewDisplayOff,
         }
         InterlockedIncrement(&gStandbyCalls);
     } else if (act == APPLE_CPUFREQ_SLEEP_ACT_SOC_RESUME) {
-        if (gSleep.HasStandbyWake) {
+        if (gSleep.HasStandbyWake || gSleep.HasStandbySleep) {
             ULONGLONG sr = AuraStandbyCtl(HV_STANDBY_CTL_EXIT);
             InterlockedExchange(&gStandbyLastRet, (LONG)sr);
             socGateEnd = TRUE;
@@ -913,7 +918,7 @@ UpdateStandbyEpoch(BOOLEAN UpdateDisplay, BOOLEAN NewDisplayOff,
         {
             ULONGLONG r = AuraSleepCtl(HV_AURASLP_RESUME);
             InterlockedExchange(&gAuraSleepPrepared, 0);
-            if (!gSleep.HasStandbyWake)
+            if (!gSleep.HasStandbyWake && !gSleep.HasStandbySleep)
                 InterlockedExchange(&gStandbyLastRet, (LONG)r);
         }
         InterlockedIncrement(&gStandbyCalls);
@@ -1983,8 +1988,11 @@ LowPowerTrace(BOOLEAN Force)
     v = 0u;
     for (i = 0; i < gProfile->DomainCount; i++) {
         ULONG cap = DomainCapState(i);
-        if (gDomains[i].LpmMaxState < gDomains[i].MaxState)
-            v = AppleCpuFreqStateMhz(gProfile, i, cap);
+        if (gDomains[i].LpmMaxState < gDomains[i].MaxState) {
+            ULONG mhz = AppleCpuFreqStateMhz(gProfile, i, cap);
+            if (mhz > v)
+                v = mhz;
+        }
     }
     RtlInitUnicodeString(&name, L"LowPowerCapMhz");   /* the capped cluster's ceiling in force now */
     (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
@@ -2205,40 +2213,18 @@ SocGateIdleExit(VOID)
         (VOID)KeInsertQueueDpc(&gSocGateLookDpc, NULL, NULL);
 }
 
-static int
-SocGateAdtCallback(const char *const *Path, const uint32_t *PathLen, uint32_t Depth,
-                   const char *PropName, const uint8_t *PropVal, uint32_t PropSize,
-                   uint32_t PropRawSize, void *UserCtx)
-{
-    static const char *const names[APPLE_SOC_ROLE_COUNT] = APPLE_SOC_ROLE_ADT_NAMES;
-    uint64_t *present = (uint64_t *)UserCtx;
-    ULONG r;
-
-    UNREFERENCED_PARAMETER(PropName);
-    UNREFERENCED_PARAMETER(PropVal);
-    UNREFERENCED_PARAMETER(PropSize);
-    UNREFERENCED_PARAMETER(PropRawSize);
-    if (Depth != 2u || !AppleAdtStrEq(Path[1], PathLen[1], "arm-io"))
-        return 1;
-    for (r = 0; r < APPLE_SOC_ROLE_COUNT; r++) {
-        if (AppleAdtStrEq(Path[2], PathLen[2], names[r]))
-            *present |= APPLE_SOC_ROLE_BIT(r);
-    }
-    return 1;
-}
-
-/* Failure mode 3: the roles whose /arm-io node the live ADT has; 0 if it cannot be read. */
+/* Failure mode 3: the roles whose /arm-io* node the live ADT has; 0 if it cannot be read. */
 static uint64_t
 SocGateAdtPresent(VOID)
 {
     APPLE_ADT_WIN_MAP adt;
-    uint64_t present = 0;
+    uint64_t present;
 
     if (gProfile == NULL)
         return 0;
     if (!AppleAdtWinMapForChip(gProfile->ChipId, &adt))
         return 0;
-    (VOID)AppleAdtWalkProps(adt.Bytes, adt.Size, SocGateAdtCallback, &present);
+    present = AppleCpuFreqScanSocGateRolesFromAdt(adt.Bytes, adt.Size);
     AppleAdtWinUnmap(&adt);
     return present;
 }
@@ -2368,8 +2354,20 @@ StandbyTrace(BOOLEAN Force)
     v = gStandbyWakeSupported ? 1u : 0u;
     RtlInitUnicodeString(&name, L"StandbyWakeCap");
     (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+    v = gStandbySleepSupported ? 1u : 0u;
+    RtlInitUnicodeString(&name, L"StandbySleepCap");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
     v = gAuraHasSocSleep ? 1u : 0u;
     RtlInitUnicodeString(&name, L"AuraSocSleepCap");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+    v = (ULONG)InterlockedCompareExchange(&gAuroraHiberState, 0, 0);
+    RtlInitUnicodeString(&name, L"AuroraHibernationState");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+    v = (v == (ULONG)AppleCpuFreqHiberReady) ? 1u : 0u;
+    RtlInitUnicodeString(&name, L"AuroraHibernationReady");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+    v = (ULONG)InterlockedCompareExchange(&gAuroraHiberStatus, 0, 0);
+    RtlInitUnicodeString(&name, L"AuroraHibernationStatus");
     (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
     v = (ULONG)InterlockedCompareExchange(&gAuraSleepPrepared, 0, 0);
     RtlInitUnicodeString(&name, L"AuraSleepPrepared");
@@ -2406,7 +2404,7 @@ StandbyTrace(BOOLEAN Force)
         RtlInitUnicodeString(&name, L"AuraSleepResidencyTicks");
         (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_QWORD, &q, sizeof(q));
     }
-    if (gStandbyWakeSupported) {
+    if (gStandbyWakeSupported || gStandbySleepSupported) {
         q = AuraStandbyCtl(HV_STANDBY_CTL_QUERY);
         v = (ULONG)(q & 1ULL);
         RtlInitUnicodeString(&name, L"StandbyHvActive");
@@ -2453,7 +2451,7 @@ RegisterStandbyWake(PDEVICE_OBJECT DevObj, ULONGLONG Caps)
     /* Clear any stale standby/sleep epoch left by a previous instance before subscribing. */
     if (gAuraHasSocSleep)
         (VOID)AuraSleepCtl(HV_AURASLP_RESUME);
-    if (gStandbyWakeSupported) {
+    if (gStandbyWakeSupported || gStandbySleepSupported) {
         (VOID)AuraStandbyCtl(HV_STANDBY_CTL_EXIT);
         SocGatePublish();
     }
@@ -2463,31 +2461,18 @@ RegisterStandbyWake(PDEVICE_OBJECT DevObj, ULONGLONG Caps)
     StandbyTrace(TRUE);
 }
 
-/* Fastest cluster gets the ceiling: highest usable state at or below it. */
+/* Every domain whose top frequency exceeds the CLPC ceiling is capped to its
+ * highest usable state at or below the ceiling. */
 static VOID
 SetupLowPowerCeiling(VOID)
 {
-    ULONG fastest = 0u, fastestMhz = 0u;
-    ULONG i, s;
+    uint32_t lpmStates[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
+    ULONG i;
 
-    for (i = 0; i < gProfile->DomainCount; i++) {
-        ULONG top = AppleCpuFreqStateMhz(gProfile, i, gDomains[i].MaxState);
-        gDomains[i].LpmMaxState = gDomains[i].MaxState;
-        if (top > fastestMhz) {
-            fastestMhz = top;
-            fastest = i;
-        }
-    }
     ReadLowPowerParamsFromAdt(&gLowPowerCeilingMhz, &gLowPowerTargetMw);
-    if (gLowPowerCeilingMhz == 0u || gLowPowerCeilingMhz >= fastestMhz)
-        return;
-    for (s = gDomains[fastest].MaxState; s > gDomains[fastest].MinState; s--) {
-        if ((gProfile->Domains[fastest].SkipStateMask & (1u << s)) != 0u)
-            continue;
-        if (AppleCpuFreqStateMhz(gProfile, fastest, s) <= gLowPowerCeilingMhz)
-            break;
-    }
-    gDomains[fastest].LpmMaxState = s;
+    AppleCpuFreqComputeLpmMaxStates(gProfile, (uint32_t)gLowPowerCeilingMhz, lpmStates);
+    for (i = 0; i < gProfile->DomainCount; i++)
+        gDomains[i].LpmMaxState = (ULONG)lpmStates[i];
 }
 
 static VOID
@@ -2557,16 +2542,20 @@ PowerStateCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argument2)
     InterlockedExchange(&gStandbyDisplayOff, 0);
     InterlockedExchange(&gLowPowerEpoch, 0);
 
+    if (gStandbyWakeSupported || gStandbySleepSupported)
+        (VOID)AuraStandbyCtl(HV_STANDBY_CTL_EXIT);
     if (gAuraHasSocSleep)
         (VOID)AuraSleepCtl(HV_AURASLP_RESUME);
-    else if (gStandbyWakeSupported)
-        (VOID)AuraStandbyCtl(HV_STANDBY_CTL_EXIT);
+    /* Refresh volatile Mu AuroraHibernation state for the newly resumed boot. */
+    QueryAuroraHibernationState();
     /* Gate failure mode 20. The new boot's generation first: the image slept, the SoC did not. */
     if (gSocGatePublished) {
         AppleSocSleepGateLookStart(&gSocGate, &gSocGateLook, ReadGenericTimerCount(), SocGateHvc,
                                    NULL);
         SocGateEpochEnd();
     }
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL)
+        StandbyTrace(TRUE);
 
     for (ULONG i = 0; i < gProfile->DomainCount; i++) {
         APPLE_PEP_DOMAIN *dom = &gDomains[i];
@@ -2636,13 +2625,9 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     if (gEntryTrace != NULL) {
         UNICODE_STRING maskName;
         ULONG oppMask = gResolvedProfile.AdtOppDomainMask;
-        ULONG cppcOwned = gResolvedProfile.AuraCppcOwned ? 1u : 0u;
         RtlInitUnicodeString(&maskName, L"AdtOppDomainMask");
         (VOID)ZwSetValueKey(gEntryTrace, &maskName, 0, REG_DWORD, &oppMask,
                             sizeof(oppMask));
-        RtlInitUnicodeString(&maskName, L"AuraCppcOwned");
-        (VOID)ZwSetValueKey(gEntryTrace, &maskName, 0, REG_DWORD, &cppcOwned,
-                            sizeof(cppcOwned));
     }
     if (gProfile == NULL || gProfile->DomainCount == 0u ||
         gProfile->DomainCount > APPLE_CPUFREQ_CORE_MAX_DOMAINS) {
@@ -2770,7 +2755,9 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         gDeepWfiSupported = gSleep.HasDeepWfi ? TRUE : FALSE;
         gStandbyWakeSupported = gSleep.HasStandbyWake ? TRUE : FALSE;
         gAuraHasSocSleep = gSleep.HasSocSleep ? TRUE : FALSE;
+        gStandbySleepSupported = gSleep.HasStandbySleep ? TRUE : FALSE;
     }
+    QueryAuroraHibernationState();
 
     EntryTraceWrite(6u, STATUS_PENDING);
     gRegistrationStatus = PoFxRegisterPlugin(&pepInfo, &gKernelInfo);

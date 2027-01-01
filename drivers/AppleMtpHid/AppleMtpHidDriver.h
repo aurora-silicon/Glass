@@ -18,6 +18,7 @@
 #include "../AppleSpiHid/AppleTrackpadPrecision.h"
 #include "../../include/AppleMtpHidIoctl.h"
 #include "../../include/AppleSocSleepGate.h"
+#include "../../common/pnp/AppleDeviceHandle.h"
 
 #define APPLE_MTP_HID_POOL_TAG              'ptMA'
 #define APPLE_MTP_HID_DOCKCHANNEL_INDEX     1U
@@ -147,7 +148,8 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     WDFINTERRUPT Interrupt;
     WDFWORKITEM EndpointWorkItem;
     WDFWORKITEM KblWorkItem;
-    WDFIOTARGET KblTarget;
+    WDFWAITLOCK KblLock;
+    APPLE_DEVICE_HANDLE KblHandle;
     volatile LONG KblPendingDelta;
     /* Key/trackpad activity for the backlight's idle-off timer: set by the
      * input path at most once a second, sent by the KBL work item. */
@@ -261,7 +263,6 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     WDFTIMER SleepLazyTimer;         /* M15: expires only while a CPU runs */
     PCALLBACK_OBJECT SleepGateObject;
     PVOID SleepGateRegistration;
-    PVOID SleepDisplayRegistration;
     APPLE_SOC_SLEEP_MEMBER SleepMember;
     volatile LONG SleepStopping;     /* M11: set outside of D0 */
     volatile LONG SleepDisplayOn;

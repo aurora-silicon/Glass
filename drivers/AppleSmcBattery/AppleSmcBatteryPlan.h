@@ -200,9 +200,87 @@ enum ntasi_smc_battery_link_verdict {
  * int32 constants because this module builds with no WDK headers.  Pinned
  * against ntstatus.h by a host test.
  */
+#define NTASI_SMC_BATTERY_STATUS_UNSUCCESSFUL           ((int32_t)0xC0000001)
 #define NTASI_SMC_BATTERY_STATUS_INVALID_DEVICE_REQUEST ((int32_t)0xC0000010)
+#define NTASI_SMC_BATTERY_STATUS_OBJECT_NAME_NOT_FOUND  ((int32_t)0xC0000034)
 #define NTASI_SMC_BATTERY_STATUS_REVISION_MISMATCH      ((int32_t)0xC0000059)
 #define NTASI_SMC_BATTERY_STATUS_DEVICE_DOES_NOT_EXIST  ((int32_t)0xC00000C0)
+#define NTASI_SMC_BATTERY_STATUS_NOT_FOUND              ((int32_t)0xC0000225)
+
+/* True when GET_KEY_INFO / READ_KEY reported genuine SMC key absence (as
+ * opposed to a transient transport, timeout, crash, or session error). */
+bool ntasi_smc_battery_status_is_key_not_found(int32_t status);
+
+#define NTASI_SMC_BATTERY_LINK_REOPEN_FAILURES 3u
+
+/*
+ * Update the link's consecutive transport-failure counter after one diagnostic
+ * IOCTL.  Genuine key-not-found (STATUS_UNSUCCESSFUL / NOT_FOUND) proves the
+ * SMC session answered and must NOT increment consecutive_failures or trigger
+ * a link reopen (which would bump SessionEpoch and wipe WidthCache on every
+ * poll when optional trailing keys such as CHIS/ACSt/AC-i are absent).
+ * Returns true when consecutive_failures has reached the reopen threshold.
+ */
+bool ntasi_smc_battery_link_record_call_status(uint32_t *consecutive_failures,
+                                               int32_t status);
+
+/* -- per-SMC-session-epoch GET_KEY_INFO width cache ------------------------ *
+ *
+ * The firmware's key table is fixed for the lifetime of an SMC session, so
+ * querying GET_KEY_INFO for all 22 keys on every 30 s poll doubles SMC mailbox
+ * traffic needlessly.  Cache each key's firmware-declared width per session
+ * epoch and invalidate the entire cache whenever the transport reopens or the
+ * SMC session bounces (D0Exit, shmem address change, SessionUp drop/crash).
+ *
+ * Invariants:
+ *  - Present keys (both matching and mismatched widths) cache KNOWN(width) so
+ *    mismatched widths remain refused fail-closed without extra RTTs.
+ *  - Genuinely absent optional keys cache ABSENT; required keys stay UNKNOWN
+ *    so transient boot anomalies never permanently hide the battery.
+ *  - Transient transport errors never populate the cache.
+ */
+#define NTASI_SMC_BATTERY_WIDTH_CACHE_SLOTS 32u
+
+enum ntasi_smc_battery_width_state {
+    NTASI_SMC_BATTERY_WIDTH_UNKNOWN = 0,
+    NTASI_SMC_BATTERY_WIDTH_KNOWN = 1,
+    NTASI_SMC_BATTERY_WIDTH_ABSENT = 2,
+};
+
+struct ntasi_smc_battery_width_entry {
+    uint8_t state;
+    uint8_t width;
+};
+
+struct ntasi_smc_battery_width_cache {
+    uint32_t epoch;
+    bool epoch_valid;
+    struct ntasi_smc_battery_width_entry
+        slots[NTASI_SMC_BATTERY_WIDTH_CACHE_SLOTS];
+};
+
+void ntasi_smc_battery_width_cache_init(
+    struct ntasi_smc_battery_width_cache *cache);
+
+void ntasi_smc_battery_width_cache_invalidate(
+    struct ntasi_smc_battery_width_cache *cache);
+
+/* Align cache to `epoch`; clears all slots and returns true when changed. */
+bool ntasi_smc_battery_width_cache_sync_epoch(
+    struct ntasi_smc_battery_width_cache *cache, uint32_t epoch);
+
+enum ntasi_smc_battery_width_state ntasi_smc_battery_width_cache_get(
+    const struct ntasi_smc_battery_width_cache *cache, size_t index,
+    uint8_t *width_out);
+
+void ntasi_smc_battery_width_cache_set_known(
+    struct ntasi_smc_battery_width_cache *cache, size_t index, uint8_t width);
+
+void ntasi_smc_battery_width_cache_set_absent(
+    struct ntasi_smc_battery_width_cache *cache, size_t index, bool required);
+
+void ntasi_smc_battery_width_cache_clear_slot(
+    struct ntasi_smc_battery_width_cache *cache, size_t index);
 
 /*
  * Classify the link's recorded statuses.  `open_count` is how many opens have

@@ -161,7 +161,23 @@ test_decide_table(void)
 static void
 test_required_from_adt(void)
 {
+    static const char *const names[] = APPLE_SOC_ROLE_ADT_NAMES;
     uint64_t ans = APPLE_SOC_ROLE_BIT(APPLE_SOC_ROLE_ANS);
+
+    /* FM-SG-3: v3 ABI ordinals preserved, dcpext2/dcpext3 appended cleanly. */
+    CHECK(APPLE_SOC_ROLE_GPU == 8);
+    CHECK(APPLE_SOC_ROLE_DCPEXT2 == 9);
+    CHECK(APPLE_SOC_ROLE_DCPEXT3 == 10);
+    CHECK(APPLE_SOC_ROLE_COUNT == 11);
+    CHECK(sizeof(names) / sizeof(names[0]) == APPLE_SOC_ROLE_COUNT);
+    CHECK(strcmp(names[APPLE_SOC_ROLE_GPU], "gfx-asc") == 0);
+    CHECK(strcmp(names[APPLE_SOC_ROLE_DCPEXT2], "dcpext2") == 0);
+    CHECK(strcmp(names[APPLE_SOC_ROLE_DCPEXT3], "dcpext3") == 0);
+    CHECK(AppleSocSleepRoleForDcpExt(0u) == APPLE_SOC_ROLE_DCPEXT0);
+    CHECK(AppleSocSleepRoleForDcpExt(1u) == APPLE_SOC_ROLE_DCPEXT1);
+    CHECK(AppleSocSleepRoleForDcpExt(2u) == APPLE_SOC_ROLE_DCPEXT2);
+    CHECK(AppleSocSleepRoleForDcpExt(3u) == APPLE_SOC_ROLE_DCPEXT3);
+    CHECK(AppleSocSleepRoleForDcpExt(4u) == APPLE_SOC_ROLE_COUNT);
 
     CHECK(AppleSocSleepGateRequired(0) == 0);
     CHECK(AppleSocSleepGateRequired(APPLE_SOC_ROLE_ALL & ~ans) == 0);
@@ -173,6 +189,40 @@ test_required_from_adt(void)
     CHECK(gate.SmcBuffer == NULL); /* 22: the PEP sets it, as the other functions */
     CHECK(gate.MtpApPower == NULL); /* 23 */
     CHECK(gate.Size == sizeof(APPLE_SOC_SLEEP_GATE));
+}
+
+/* FM-SG-1 & FM-SG-2: HV_AURA_CAP_STANDBY_SLEEP (BIT(5)) query & SocSleep override policy. */
+static void
+test_standby_sleep_capability_policy(void)
+{
+    const uint64_t valid_no_sleep = APPLE_SOC_SLEEP_AURA_CAP_VALID | 0x3ull;
+    const uint64_t valid_sleep = APPLE_SOC_SLEEP_AURA_CAP_VALID | HV_AURA_CAP_STANDBY_SLEEP;
+
+    /* Invalid / legacy / SMCCC error return values never falsely enable. */
+    CHECK(!AppleSocSleepAuraCapsValid(0ull));
+    CHECK(!AppleSocSleepAuraCapsValid(UINT64_MAX));      /* SMCCC NOT_SUPPORTED (-1) */
+    CHECK(!AppleSocSleepAuraCapsValid(UINT64_MAX - 1ull));
+    CHECK(!AppleSocSleepAuraCapsValid(HV_AURA_CAP_STANDBY_SLEEP)); /* VALID bit clear */
+    CHECK(!AppleSocSleepAuraCapsHaveStandbySleep(0ull));
+    CHECK(!AppleSocSleepAuraCapsHaveStandbySleep(UINT64_MAX));
+    CHECK(!AppleSocSleepAuraCapsHaveStandbySleep(HV_AURA_CAP_STANDBY_SLEEP));
+    CHECK(!AppleSocSleepAuraCapsHaveStandbySleep(valid_no_sleep));
+
+    /* Valid Aura caps with BIT(5) set enable standby sleep. */
+    CHECK(AppleSocSleepAuraCapsValid(valid_no_sleep));
+    CHECK(AppleSocSleepAuraCapsValid(valid_sleep));
+    CHECK(AppleSocSleepAuraCapsHaveStandbySleep(valid_sleep));
+
+    /* Registry override precedence:
+     * - Absent registry key follows Aura HV_AURA_CAP_STANDBY_SLEEP.
+     * - Explicit SocSleep=1 still works on older Aura without BIT(5).
+     * - Explicit SocSleep=0 acts as kill-switch even when Aura sets BIT(5). */
+    CHECK(AppleSocSleepShouldEnable(0, 0u, valid_sleep) == 1);
+    CHECK(AppleSocSleepShouldEnable(0, 0u, valid_no_sleep) == 0);
+    CHECK(AppleSocSleepShouldEnable(0, 0u, UINT64_MAX) == 0);
+    CHECK(AppleSocSleepShouldEnable(1, 1u, valid_no_sleep) == 1);
+    CHECK(AppleSocSleepShouldEnable(1, 1u, 0ull) == 1);
+    CHECK(AppleSocSleepShouldEnable(1, 0u, valid_sleep) == 0);
 }
 
 /* 1: one op 4 once the last role is down, none before, none twice. */
@@ -556,6 +606,7 @@ main(void)
     test_others_down();
     test_decide_table();
     test_required_from_adt();
+    test_standby_sleep_capability_policy();
     test_allow_after_last_vote_only();
     test_silent_role_keeps_gate_shut();
     test_epoch_start_clears_votes();

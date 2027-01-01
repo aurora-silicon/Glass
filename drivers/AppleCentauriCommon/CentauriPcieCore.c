@@ -54,7 +54,9 @@ static int cap(struct cen_pcie *p,unsigned f,unsigned id,uint16_t *out) {
 static int identify(struct cen_pcie *p,unsigned f) {
     uint32_t id; if(rd(p,CEN_ECAM,f,0,4,&id))return -1;
     if(f==0)return id==0x1900106b || id==0x1901106b?0:-1;
-    return id==((0x1901u+f)<<16|0x106b)?0:-1;
+    if(f==1)return id==0x1902106bu?0:-1;
+    if(f==2)return id==0x1903106bu || id==0x1181106bu?0:-1;
+    return -1;
 }
 static int assign(struct cen_pcie *p,unsigned f) {
     uint32_t old,high=0,mask,high_mask=UINT32_MAX,size,command;unsigned wide;
@@ -97,7 +99,7 @@ int cen_pcie_init(struct cen_pcie *p,const struct cen_pcie_io *io) {
     if(!p || !io || !io->read || !io->write || !io->delay_us || p->ready)return -1;
     p->io=*io;p->step=1;p->msi_multi=0;
     if(rd(p,CEN_ECAM,3,0,4,&id))return -1;p->last=id;
-    if(p->t8152 ? ((id&0xffff)!=0x106b || (id>>16)<0x1000 || (id>>16)>0x10ff) : id!=0x100c106b)return -1;
+    if((id&0xffff)!=0x106b || (id>>16)<0x1000 || (id>>16)>0x10ff)return -1;
     p->step=2;if(rd(p,CEN_PAD,0,0,4,&p->pad) || (p->pad&(1u<<21)))return -1;
     p->step=3;if(cap(p,3,0x10,&exp) || !exp || rd(p,CEN_ECAM,3,exp+0x12,2,&link))return -1;
     /* Linux uses one lane when the width is not valid (link down). */

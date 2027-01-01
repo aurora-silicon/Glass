@@ -117,8 +117,6 @@ AppleBcmWifiReadProvisionedMac(UCHAR Mac[6])
     ULONG actualLength = 0;
     ULONG valueType = REG_NONE;
     NTSTATUS status;
-    static const UCHAR zero[6] = {0};
-    static const UCHAR broadcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 
     RtlZeroMemory(Mac, 6);
     status = WdfDriverOpenParametersRegistryKey(
@@ -129,8 +127,7 @@ AppleBcmWifiReadProvisionedMac(UCHAR Mac[6])
                                    &valueType);
     WdfRegistryClose(key);
     if (!NT_SUCCESS(status) || valueType != REG_BINARY || actualLength != 6 ||
-        (Mac[0] & 1u) != 0 || RtlEqualMemory(Mac, zero, 6) ||
-        RtlEqualMemory(Mac, broadcast, 6)) {
+        !AppleWifiMacIsValidUnicast(Mac)) {
         RtlZeroMemory(Mac, 6);
         return FALSE;
     }
@@ -146,23 +143,7 @@ AppleBcmWifiReadProvisionedMac(UCHAR Mac[6])
 static BOOLEAN
 AppleBcmWifiReadLiveAdtMac(UCHAR Mac[6])
 {
-    RtlZeroMemory(Mac, 6);
-#if defined(_M_ARM64) || defined(__aarch64__)
-    APPLE_ADT_WIN_MAP adt;
-    int found;
-
-    if (!AppleAdtWinMapLive(&adt))
-        return FALSE;
-    found = AppleAdtQueryWifiMac(adt.Bytes, adt.Size, Mac);
-    AppleAdtWinUnmap(&adt);
-    if (!found) {
-        RtlZeroMemory(Mac, 6);
-        return FALSE;
-    }
-    return TRUE;
-#else
-    return FALSE;
-#endif
+    return AppleWifiWinReadLiveAdtWifiMac(Mac);
 }
 
 static BOOLEAN
@@ -3546,6 +3527,7 @@ AppleBcmWifiEvtRuntimeRecoveryWorkItem(WDFWORKITEM WorkItem)
     InterlockedExchange(&context->RuntimeRecoveryInProgress, 1);
     InterlockedExchange(&context->ConsecutiveIoctlTimeouts, 0);
     context->InPlaceReattachPending = TRUE;
+    AppleBcmWifiNotifyTxSpaceAvailable(context);
 
     WIFI_LOG(DPFLTR_WARNING_LEVEL,
              "runtime firmware recovery %lu/3: starting in-place F0 cold "
@@ -3981,6 +3963,13 @@ AppleBcmWifiEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
         AppleBcmWifiHwCloseBarGate(context);
         steps |= APPLE_BCM_WIFI_D0_EXIT_CLOSE_GATE;
     }
+
+    /*
+     * Polling and hardware completions are now stopped. If EvtAdvanceTxQueue
+     * paused on TX flow-ring backpressure, wake NetAdapterCx so it drains any
+     * remaining OS packets cleanly instead of stalling NDIS across standby.
+     */
+    AppleBcmWifiNotifyTxSpaceAvailable(context);
 
     context->StartTelemetry.d0_exit_steps = steps;
     /* Flushed: on a shutdown or a failed restart this may be the last record
@@ -5427,9 +5416,14 @@ AppleBcmWifiEvtSetTxQueueNotification(NETPACKETQUEUE PacketQueue,
 
     /* If EvtAdvanceTxQueue left unsubmitted packets due to TX flow-ring
      * backpressure, wake NetAdapterCx immediately if space has already opened
-     * up (Dekker re-check against TX_STATUS completions). */
+     * up OR if D0Exit/standby/recovery has begun (Dekker re-check against
+     * TX_STATUS completions and D0Exit teardown). */
     if (InterlockedCompareExchange(&context->TxBackpressured, 0, 0) != 0 &&
-        AppleBcmWifiHwHasTxSpace(context)) {
+        (InterlockedCompareExchange(&context->D0ExitInProgress, 0, 0) != 0 ||
+         InterlockedCompareExchange(&context->HwClosing, 0, 0) != 0 ||
+         InterlockedCompareExchange(&context->RuntimeRecoveryInProgress, 0, 0) !=
+             0 ||
+         !context->FirmwareReady || AppleBcmWifiHwHasTxSpace(context))) {
         if (InterlockedExchange(&context->TxBackpressured, 0) != 0)
             NetTxQueueNotifyMoreCompletedPacketsAvailable(PacketQueue);
     }
@@ -5636,12 +5630,15 @@ AppleBcmWifiEvtAdvanceTxQueue(NETPACKETQUEUE PacketQueue)
 
     if (InterlockedCompareExchange(&context->RuntimeRecoveryInProgress, 0, 0) !=
             0 ||
+        InterlockedCompareExchange(&context->D0ExitInProgress, 0, 0) != 0 ||
+        InterlockedCompareExchange(&context->HwClosing, 0, 0) != 0 ||
         !context->FirmwareReady || !AppleBcmWifiHwAccessBegin(context)) {
         for (index = packetRing->BeginIndex; index != packetRing->EndIndex;
              index = NetRingIncrementIndex(packetRing, index)) {
             NET_PACKET *packet = NetRingGetPacketAtIndex(packetRing, index);
             if (packet->Ignore == 0)
                 InterlockedIncrement(&context->TxDropped);
+            packet->Ignore = 1;
         }
         InterlockedExchange(&context->TxBackpressured, 0);
         packetRing->BeginIndex = packetRing->EndIndex;
@@ -5690,10 +5687,32 @@ AppleBcmWifiEvtAdvanceTxQueue(NETPACKETQUEUE PacketQueue)
     AppleBcmWifiHwAccessEnd(context);
 
     if (backpressured) {
-        packetRing->BeginIndex = index;
-        packetRing->NextIndex = index;
-        fragmentRing->BeginIndex = nextFragIndex;
-        fragmentRing->NextIndex = nextFragIndex;
+        if (InterlockedCompareExchange(&context->D0ExitInProgress, 0, 0) != 0 ||
+            InterlockedCompareExchange(&context->HwClosing, 0, 0) != 0 ||
+            InterlockedCompareExchange(&context->RuntimeRecoveryInProgress, 0,
+                                       0) != 0 ||
+            !context->FirmwareReady) {
+            /* Standby/D0Exit or recovery began while we hit TX ring
+             * backpressure: drain the remaining OS packets now so NDIS does
+             * not wait forever for completions that cannot arrive. */
+            for (; index != packetRing->EndIndex;
+                 index = NetRingIncrementIndex(packetRing, index)) {
+                NET_PACKET *packet = NetRingGetPacketAtIndex(packetRing, index);
+                if (packet->Ignore == 0)
+                    InterlockedIncrement(&context->TxDropped);
+                packet->Ignore = 1;
+            }
+            InterlockedExchange(&context->TxBackpressured, 0);
+            packetRing->BeginIndex = packetRing->EndIndex;
+            packetRing->NextIndex = packetRing->EndIndex;
+            fragmentRing->BeginIndex = fragmentRing->EndIndex;
+            fragmentRing->NextIndex = fragmentRing->EndIndex;
+        } else {
+            packetRing->BeginIndex = index;
+            packetRing->NextIndex = index;
+            fragmentRing->BeginIndex = nextFragIndex;
+            fragmentRing->NextIndex = nextFragIndex;
+        }
     } else {
         InterlockedExchange(&context->TxBackpressured, 0);
         packetRing->BeginIndex = packetRing->EndIndex;
