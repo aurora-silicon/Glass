@@ -604,16 +604,37 @@ def recompute_verdict(report: dict[str, Any]) -> dict[str, Any]:
 
     nvme_status = str(nvme.get("status", "PASS")).upper()
     is_dirty = nvme.get("dirty") is True or str(nvme.get("dirty_state", "")).lower() == "dirty"
-    if is_dirty or nvme_status == "FAIL":
-        failures.append(f"Storage/NVMe: {nvme.get('summary') or 'dirty or failed'}")
+    nvme_start_type = nvme.get("nvme_start_type")
+    nvme_boot_misconfig = (
+        bool(nvme.get("nvme_present", False))
+        and nvme.get("os_on_internal_nvme") is True
+        and _is_int(nvme_start_type)
+        and nvme_start_type != 0
+    )
+    if is_dirty or nvme_boot_misconfig or nvme_status == "FAIL":
+        reason = nvme.get("summary") or "dirty or failed"
+        if nvme_boot_misconfig and "nvme_boot_start_misconfigured" not in str(reason):
+            reason = f"{reason} (nvme_boot_start_misconfigured: Start={nvme_start_type}, expected 0)"
+        failures.append(f"Storage/NVMe: {reason}")
     elif nvme_status == "WARN":
         warnings.append(f"Storage/NVMe: {nvme.get('summary') or 'warning'}")
 
     net_status = str(net.get("status", "N/A")).upper()
+    wifi_irq = net.get("wifi_interrupt")
+    wifi_irq_flags = (wifi_irq.get("flags") or []) if isinstance(wifi_irq, dict) else []
+    if isinstance(wifi_irq_flags, str):
+        wifi_irq_flags = [wifi_irq_flags]
+    wifi_irq_warn = isinstance(wifi_irq, dict) and (
+        str(wifi_irq.get("status") or "").upper() == "WARN"
+        or bool(wifi_irq_flags)
+    )
     if net_status == "FAIL":
         failures.append(f"Networking: {net.get('summary') or 'failed'}")
-    elif net_status == "WARN":
-        warnings.append(f"Networking: {net.get('summary') or 'warning'}")
+    elif net_status == "WARN" or wifi_irq_warn:
+        irq_detail = ""
+        if wifi_irq_warn and wifi_irq_flags:
+            irq_detail = " (" + ", ".join(str(f) for f in wifi_irq_flags) + ")"
+        warnings.append(f"Networking: {net.get('summary') or 'warning'}{irq_detail}")
 
     audio_status = str(audio.get("status") or "N/A").upper()
     speaker_hw = bool(audio.get("speaker_hardware_present", False))
@@ -630,12 +651,38 @@ def recompute_verdict(report: dict[str, Any]) -> dict[str, Any]:
 
     if isinstance(plat, dict):
         plat_failed = str(plat.get("status") or "N/A").upper() == "FAIL"
+        plat_warned = str(plat.get("status") or "N/A").upper() == "WARN"
+        pep_fail_reason = None
         for grp_name in ("input", "usb_typec", "smc_power", "media_codecs"):
             grp = plat.get(grp_name)
-            if isinstance(grp, dict) and str(grp.get("status") or "N/A").upper() == "FAIL":
+            if not isinstance(grp, dict):
+                continue
+            g_st = str(grp.get("status") or "N/A").upper()
+            if g_st == "FAIL":
                 plat_failed = True
+            elif g_st == "WARN":
+                plat_warned = True
+            for svc in (grp.get("services") or []):
+                if not isinstance(svc, dict):
+                    continue
+                svc_name_raw = str(svc.get("name") or "")
+                if re.fullmatch(r"applecpufreq.*pep", svc_name_raw, re.IGNORECASE):
+                    st_val = str(svc.get("state") or "")
+                    et_val = svc.get("entry_trace_status")
+                    if st_val != "Running" and _is_int(et_val) and et_val != 0:
+                        plat_failed = True
+                        pep_fail_reason = f"{svc_name_raw} stopped with entry_trace_status={et_val}"
+                    elif str(svc.get("health") or "").upper() == "FAIL":
+                        plat_failed = True
+                        pep_fail_reason = f"{svc_name_raw} reported FAIL"
+                    elif str(svc.get("health") or "").upper() == "WARN":
+                        plat_warned = True
         if plat_failed:
-            failures.append("Platform subsystems: driver failure detected")
+            failures.append(
+                f"Platform subsystems: {pep_fail_reason or 'driver or boot-service failure detected'}"
+            )
+        elif plat_warned:
+            warnings.append("Platform subsystems: non-PnP boot service warning detected")
 
     id41 = int(stab.get("event_id_41_count") or 0)
     id1001 = int(stab.get("event_id_1001_count") or 0)
@@ -777,9 +824,17 @@ def _format_system_label(report: dict[str, Any]) -> str:
     sys_info = report["system"]
     model = sys_info.get("model") or "Mac"
     board = sys_info.get("board_id") or "UnknownBoard"
-    chip = sys_info.get("chip") or sys_info.get("soc_id") or "Apple Silicon"
+    chip = str(sys_info.get("chip") or "").strip()
+    soc_id = str(sys_info.get("soc_id") or "").strip()
+    if chip and soc_id:
+        if soc_id.lower() not in chip.lower():
+            chip_label = f"{chip} ({soc_id})"
+        else:
+            chip_label = chip
+    else:
+        chip_label = chip or soc_id or "Apple Silicon"
     os_build = sys_info.get("os_build") or sys_info.get("os_version") or "Win11"
-    return f"{model} ({board}, {chip}, Win11 {os_build})"
+    return f"{model} ({board}, {chip_label}, Win11 {os_build})"
 
 
 def render_tested_row(report: dict[str, Any]) -> str:
@@ -998,7 +1053,7 @@ def compute_diff(
     elif b_audio.get("speaker_hardware_present") and not b_sg_ok and c_sg_ok:
         improvements.append(f"SpeakerGuard restored: {b_sg} -> {c_sg}")
 
-    # 5. Storage dirty bit delta
+    # 5. Storage dirty bit & internal-boot NVMe StartType delta
     b_nvme = baseline["subsystems"]["storage_nvme"]
     c_nvme = candidate["subsystems"]["storage_nvme"]
     b_dirty = b_nvme.get("dirty") is True or str(b_nvme.get("dirty_state") or "").lower() == "dirty"
@@ -1007,6 +1062,25 @@ def compute_diff(
         regressions.append(f"System volume dirty: {_format_disk(baseline)} -> {_format_disk(candidate)}")
     elif b_dirty and not c_dirty:
         improvements.append(f"System volume cleaned: {_format_disk(baseline)} -> {_format_disk(candidate)}")
+
+    b_nvme_start = b_nvme.get("nvme_start_type")
+    c_nvme_start = c_nvme.get("nvme_start_type")
+    if (
+        bool(c_nvme.get("nvme_present", False))
+        and c_nvme.get("os_on_internal_nvme") is True
+        and _is_int(c_nvme_start)
+        and c_nvme_start != 0
+    ):
+        regressions.append(
+            f"Internal-boot NVMe StartType misconfigured (boot-brick risk): {b_nvme_start} -> {c_nvme_start}"
+        )
+    elif (
+        _is_int(b_nvme_start)
+        and b_nvme_start != 0
+        and _is_int(c_nvme_start)
+        and c_nvme_start == 0
+    ):
+        improvements.append(f"Internal-boot NVMe StartType fixed: {b_nvme_start} -> 0")
 
     # 6. Stability event deltas
     b_stab = baseline["subsystems"]["stability_power"]
@@ -1038,6 +1112,31 @@ def compute_diff(
     c_net = candidate["subsystems"]["networking"]
     if b_net.get("wifi_status") == "Up" and c_net.get("wifi_present") and c_net.get("wifi_status") != "Up":
         regressions.append(f"Wi-Fi link regressed: {b_net.get('wifi_status')} -> {c_net.get('wifi_status')}")
+
+    b_irq = b_net.get("wifi_interrupt") if isinstance(b_net.get("wifi_interrupt"), dict) else None
+    c_irq = c_net.get("wifi_interrupt") if isinstance(c_net.get("wifi_interrupt"), dict) else None
+    if b_irq is not None or c_irq is not None:
+        b_irq_st = str((b_irq or {}).get("status") or "N/A").upper()
+        c_irq_st = str((c_irq or {}).get("status") or "N/A").upper()
+        b_irq_live = (b_irq or {}).get("irq_live")
+        c_irq_live = (c_irq or {}).get("irq_live")
+        b_irq_off = (b_irq or {}).get("irq_off")
+        c_irq_off = (c_irq or {}).get("irq_off")
+        c_irq_flags = (c_irq or {}).get("flags") or []
+        if isinstance(c_irq_flags, str):
+            c_irq_flags = [c_irq_flags]
+        irq_regressed = (
+            (b_irq_st == "PASS" and c_irq_st in ("WARN", "FAIL"))
+            or (b_irq_off == 0 and c_irq_off == 1)
+            or (b_irq_live == 1 and c_irq_live == 0)
+        )
+        if irq_regressed:
+            flag_suffix = f" ({', '.join(str(f) for f in c_irq_flags)})" if c_irq_flags else ""
+            regressions.append(
+                f"Wi-Fi GSIV interrupt degraded: {b_irq_st} -> {c_irq_st}{flag_suffix}"
+            )
+        elif b_irq_st in ("WARN", "FAIL") and c_irq_st == "PASS":
+            improvements.append(f"Wi-Fi GSIV interrupt restored: {b_irq_st} -> {c_irq_st}")
 
     b_gpu = baseline["subsystems"]["display_gpu"]
     c_gpu = candidate["subsystems"]["display_gpu"]
@@ -1093,6 +1192,14 @@ def compute_diff(
             "speaker_guard": {"before": b_sg, "after": c_sg},
             "disk": {"before": _format_disk(baseline), "after": _format_disk(candidate)},
             "network": {"before": _format_network(baseline), "after": _format_network(candidate)},
+            "wifi_interrupt": {
+                "before": b_net.get("wifi_interrupt"),
+                "after": c_net.get("wifi_interrupt"),
+            },
+            "nvme_start_type": {
+                "before": b_nvme_start,
+                "after": c_nvme_start,
+            },
             "display_gpu": {
                 "before_status": b_gpu.get("status"),
                 "after_status": c_gpu.get("status"),
@@ -1118,16 +1225,24 @@ def render_diff_markdown(diff_obj: dict[str, Any]) -> str:
     pnp = diff_obj["pnp_delta"]
     subs = diff_obj["subsystem_deltas"]
 
-    lines = [
+    header_parts = [
+        f"**Tested (Diff):** {diff_obj['verdict']}",
+        diff_obj["system"],
         (
-            f"**Tested (Diff):** {diff_obj['verdict']} | {diff_obj['system']} | "
             f"RAM: {mem['baseline_visible_gib']:.2f} -> {mem['candidate_visible_gib']:.2f} GiB "
-            f"({mem['visible_gib_delta']:+.2f} GiB) | "
-            f"PnP err: {pnp['baseline_unwaived']} -> {pnp['candidate_unwaived']} | "
-            f"SpeakerGuard: {subs['speaker_guard']['before']} -> {subs['speaker_guard']['after']} | "
-            f"Disk: {subs['disk']['before']} -> {subs['disk']['after']}"
+            f"({mem['visible_gib_delta']:+.2f} GiB)"
         ),
+        f"PnP err: {pnp['baseline_unwaived']} -> {pnp['candidate_unwaived']}",
+        f"SpeakerGuard: {subs['speaker_guard']['before']} -> {subs['speaker_guard']['after']}",
+        f"Disk: {subs['disk']['before']} -> {subs['disk']['after']}",
     ]
+    w_irq = subs.get("wifi_interrupt") or {}
+    if isinstance(w_irq.get("before"), dict) or isinstance(w_irq.get("after"), dict):
+        b_ist = str((w_irq.get("before") or {}).get("status") or "N/A").upper()
+        c_ist = str((w_irq.get("after") or {}).get("status") or "N/A").upper()
+        header_parts.append(f"Wi-Fi IRQ: {b_ist} -> {c_ist}")
+
+    lines = [" | ".join(header_parts)]
 
     if diff_obj["improvements"]:
         lines.append("")

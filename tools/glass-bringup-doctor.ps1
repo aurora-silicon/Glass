@@ -180,7 +180,10 @@ function Get-RegValueSafe {
     try {
         if (-not (Test-Path -LiteralPath $Path)) { return $Default }
         $item = Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop
-        $val = Get-SafeProp -Obj $item -Name $Name -Default $Default
+        $prop = $item.PSObject.Properties[$Name]
+        if ($null -eq $prop) { return $Default }
+        $val = $prop.Value
+        if ($val -is [byte[]]) { return ,$val }
         return $val
     } catch {
         return $Default
@@ -415,6 +418,9 @@ function Test-IsAuroraOrAppleDevice {
 function Get-AcpiOemInfo {
     $oemId = $null
     $tableId = $null
+    $oemRevision = $null
+    $dsdtSocId = $null
+    $ssdtSocId = $null
     try {
         $dsdtRoot = 'HKLM:\HARDWARE\ACPI\DSDT'
         if (Test-Path -LiteralPath $dsdtRoot) {
@@ -424,15 +430,44 @@ function Get-AcpiOemInfo {
                 $subKeys = @(Get-ChildItem -LiteralPath $oemKeys[0].PSPath -ErrorAction SilentlyContinue)
                 if ($subKeys.Count -gt 0) {
                     $tableId = ConvertTo-AsciiSafe -Text $subKeys[0].PSChildName
+                    $revKeys = @(Get-ChildItem -LiteralPath $subKeys[0].PSPath -ErrorAction SilentlyContinue)
+                    if ($revKeys.Count -gt 0) {
+                        $oemRevision = ConvertTo-AsciiSafe -Text $revKeys[0].PSChildName
+                        if ($oemRevision -match '^0000([68][0-9A-Fa-f]{3})$') {
+                            $dsdtSocId = 'T' + $Matches[1].ToUpperInvariant()
+                        }
+                    }
                 }
             }
         }
     } catch {
         # Best effort only
     }
+    try {
+        $ssdtRoot = 'HKLM:\HARDWARE\ACPI\SSDT'
+        if ($null -eq $dsdtSocId -and (Test-Path -LiteralPath $ssdtRoot)) {
+            $ssdtOems = @(Get-ChildItem -LiteralPath $ssdtRoot -ErrorAction SilentlyContinue)
+            foreach ($so in $ssdtOems) {
+                $ssdtTables = @(Get-ChildItem -LiteralPath $so.PSPath -ErrorAction SilentlyContinue)
+                foreach ($st in $ssdtTables) {
+                    $tName = ConvertTo-AsciiSafe -Text $st.PSChildName
+                    if ($tName -match '^(?i)([Tt][0-9]{4})CPU') {
+                        $ssdtSocId = $Matches[1].ToUpperInvariant()
+                        break
+                    }
+                }
+                if ($null -ne $ssdtSocId) { break }
+            }
+        }
+    } catch {
+        # Best effort only
+    }
     return [ordered]@{
-        oem_id   = $oemId
-        table_id = $tableId
+        oem_id       = $oemId
+        table_id     = $tableId
+        oem_revision = $oemRevision
+        dsdt_soc_id  = $dsdtSocId
+        ssdt_soc_id  = $ssdtSocId
     }
 }
 
@@ -523,21 +558,34 @@ function Get-SystemIdentity {
     if ([string]::IsNullOrWhiteSpace($cpuName)) {
         $cpuName = ConvertTo-AsciiSafe -Text ([string](Get-RegValueSafe -Path 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -Name 'ProcessorNameString' -Default 'Unknown'))
     }
+    $cpuPartNum = ConvertTo-AsciiSafe -Text ([string](Get-SafeProp -Obj $cpu -Name 'PartNumber' -Default ''))
 
-    # Dynamically derive SoC identifier from live processor, ACPI table, or PnP strings
+    # Dynamically derive SoC identifier from SMBIOS Type 4 PartNumber, ACPI DSDT
+    # OemRevision / SSDT table IDs, processor name, or live PnP strings.
     $socId = $null
-    $socCandidates = New-Object System.Collections.Generic.List[string]
-    if (-not [string]::IsNullOrWhiteSpace($cpuName)) { [void]$socCandidates.Add($cpuName) }
-    if (-not [string]::IsNullOrWhiteSpace($acpiInfo.table_id)) { [void]$socCandidates.Add([string]$acpiInfo.table_id) }
-    if (-not [string]::IsNullOrWhiteSpace($boardId)) { [void]$socCandidates.Add($boardId) }
-    foreach ($dev in @($PnpDevices)) {
-        $fn = [string](Get-SafeProp -Obj $dev -Name 'friendly_name' -Default '')
-        if (-not [string]::IsNullOrWhiteSpace($fn)) { [void]$socCandidates.Add($fn) }
+    if (-not [string]::IsNullOrWhiteSpace($cpuPartNum) -and $cpuPartNum -match '\b([Tt][0-9][0-9A-Fa-f]{3})\b') {
+        $socId = $Matches[1].ToUpperInvariant()
     }
-    foreach ($cand in $socCandidates) {
-        if ($cand -match '\b([Tt][0-9]{4})\b') {
-            $socId = $Matches[1].ToUpperInvariant()
-            break
+    if ($null -eq $socId -and $null -ne $acpiInfo.dsdt_soc_id) {
+        $socId = [string]$acpiInfo.dsdt_soc_id
+    }
+    if ($null -eq $socId -and $null -ne $acpiInfo.ssdt_soc_id) {
+        $socId = [string]$acpiInfo.ssdt_soc_id
+    }
+    if ($null -eq $socId) {
+        $socCandidates = New-Object System.Collections.Generic.List[string]
+        if (-not [string]::IsNullOrWhiteSpace($cpuName)) { [void]$socCandidates.Add($cpuName) }
+        if (-not [string]::IsNullOrWhiteSpace($acpiInfo.table_id)) { [void]$socCandidates.Add([string]$acpiInfo.table_id) }
+        if (-not [string]::IsNullOrWhiteSpace($boardId)) { [void]$socCandidates.Add($boardId) }
+        foreach ($dev in @($PnpDevices)) {
+            $fn = [string](Get-SafeProp -Obj $dev -Name 'friendly_name' -Default '')
+            if (-not [string]::IsNullOrWhiteSpace($fn)) { [void]$socCandidates.Add($fn) }
+        }
+        foreach ($cand in $socCandidates) {
+            if ($cand -match '\b([Tt][0-9][0-9A-Fa-f]{3})\b') {
+                $socId = $Matches[1].ToUpperInvariant()
+                break
+            }
         }
     }
 
@@ -611,6 +659,7 @@ function Get-SystemIdentity {
         firmware_release_date = $fwDate
         acpi_oem_id           = $acpiInfo.oem_id
         acpi_table_id         = $acpiInfo.table_id
+        acpi_oem_revision     = $acpiInfo.oem_revision
         os_caption            = $osCaption
         os_version            = $osVersion
         os_build              = $osBuild
@@ -690,6 +739,9 @@ function Get-MemoryHealth {
     } else {
         0.0
     }
+    # Capacity-scaled carveout budget: base fixed reservations (GPU local pool +
+    # TZ0/TZ1 + hypervisor/firmware) plus 6% proportional headroom (MTE2 tag RAM etc.)
+    $expectedBudgetMib = 2048 + [int][Math]::Round($referenceMib * 0.06)
 
     $flags = New-Object System.Collections.Generic.List[string]
     $status = 'PASS'
@@ -703,16 +755,16 @@ function Get-MemoryHealth {
     }
 
     if ($smbiosAvailable) {
-        if ($carveoutLossPct -gt 25.0) {
+        if ($carveoutLossPct -gt 30.0) {
             $status = 'FAIL'
             [void]$flags.Add('severe_carveout_loss')
-        } elseif ($carveoutLossPct -gt 10.0 -or $carveoutLossMib -gt 2560) {
+        } elseif ($carveoutLossMib -gt $expectedBudgetMib -or $carveoutLossPct -gt 20.0) {
             if ($status -eq 'PASS') { $status = 'WARN' }
             [void]$flags.Add('anomalous_carveout_loss')
         }
     } else {
         [void]$flags.Add('smbios_type17_unavailable')
-        if ($carveoutLossMib -gt 1536 -and $carveoutLossPct -gt 10.0) {
+        if ($carveoutLossMib -gt $expectedBudgetMib -or $carveoutLossPct -gt 20.0) {
             if ($status -eq 'PASS') { $status = 'WARN' }
             [void]$flags.Add('estimated_carveout_loss')
         }
@@ -725,9 +777,9 @@ function Get-MemoryHealth {
 
     $inv = [System.Globalization.CultureInfo]::InvariantCulture
     $summary = if ($smbiosAvailable) {
-        [string]::Format($inv, '{0:0.00}/{1:0.00} GiB visible (carveout {2:0.00} GiB / {3:0.00}%, free {4} MiB)', $visibleGib, $installedGib, $carveoutLossGib, $carveoutLossPct, $freeMib)
+        [string]::Format($inv, '{0:0.00}/{1:0.00} GiB visible (carveout {2:0.00} GiB / {3:0.00}%, budget {4} MiB, free {5} MiB)', $visibleGib, $installedGib, $carveoutLossGib, $carveoutLossPct, $expectedBudgetMib, $freeMib)
     } else {
-        [string]::Format($inv, '{0:0.00} GiB visible (SMBIOS Type 17 absent, est. tier {1:0} GiB, free {2} MiB)', $visibleGib, $nominalTierGib, $freeMib)
+        [string]::Format($inv, '{0:0.00} GiB visible (SMBIOS Type 17 absent, est. tier {1:0} GiB, budget {2} MiB, free {3} MiB)', $visibleGib, $nominalTierGib, $expectedBudgetMib, $freeMib)
     }
 
     return [ordered]@{
@@ -741,6 +793,7 @@ function Get-MemoryHealth {
         carveout_loss_mib          = $carveoutLossMib
         carveout_loss_gib          = $carveoutLossGib
         carveout_loss_pct          = $carveoutLossPct
+        expected_budget_mib        = $expectedBudgetMib
         nominal_tier_gib           = $nominalTierGib
         flags                      = $flags.ToArray()
         summary                    = $summary
@@ -1010,11 +1063,89 @@ function Get-DisplayGpuCheck {
     }
 }
 
+function Get-ServiceStartType {
+    param(
+        [string]$ServiceName,
+        [hashtable]$SysDriverMap = @{}
+    )
+    if ([string]::IsNullOrWhiteSpace($ServiceName)) { return $null }
+    $regVal = Get-RegValueSafe -Path ("HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName") -Name 'Start' -Default $null
+    if ($null -ne $regVal) {
+        try { return [int]$regVal } catch { }
+    }
+    if ($SysDriverMap.ContainsKey($ServiceName)) {
+        $sm = [string](Get-SafeProp -Obj $SysDriverMap[$ServiceName] -Name 'StartMode' -Default '')
+        switch -Regex ($sm) {
+            '^(?i)Boot$'     { return 0 }
+            '^(?i)System$'   { return 1 }
+            '^(?i)Auto$'     { return 2 }
+            '^(?i)Manual$'   { return 3 }
+            '^(?i)Disabled$' { return 4 }
+        }
+    }
+    return $null
+}
+
+function Test-OsVolumeOnInternalNvme {
+    param(
+        [string]$DriveLetter,
+        [bool]$NvmePresent
+    )
+    if (-not $NvmePresent) { return $false }
+    if (Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\MiniNT') {
+        return $false
+    }
+    $letter = $DriveLetter.Trim().TrimEnd('\').TrimEnd(':')
+    if (-not [string]::IsNullOrWhiteSpace($letter) -and $null -ne (Get-Command -Name 'Get-Partition' -ErrorAction SilentlyContinue) -and $null -ne (Get-Command -Name 'Get-Disk' -ErrorAction SilentlyContinue)) {
+        try {
+            $partList = @(Get-Partition -DriveLetter $letter -ErrorAction Stop)
+            if ($partList.Count -gt 0) {
+                $diskNum = Get-SafeProp -Obj $partList[0] -Name 'DiskNumber' -Default $null
+                if ($null -ne $diskNum) {
+                    $diskList = @(Get-Disk -Number ([int]$diskNum) -ErrorAction Stop)
+                    if ($diskList.Count -gt 0) {
+                        $busType = [string](Get-SafeProp -Obj $diskList[0] -Name 'BusType' -Default '')
+                        if ($busType -match '^(?i)(USB|File Backed Virtual|Virtual|SD|MMC|Spaces)$') {
+                            return $false
+                        }
+                        return $true
+                    }
+                }
+            }
+        } catch {
+            # Fall through to CIM check
+        }
+    }
+    try {
+        if ($DriveLetter -match '^[A-Za-z]:$') {
+            $ld = Get-CimSafe -ClassName 'Win32_LogicalDisk' -Filter ("DeviceID = '$DriveLetter'")
+            if ($ld.Count -gt 0) {
+                $parts = @(Get-CimAssociatedInstance -InputObject $ld[0] -ResultClassName 'Win32_DiskPartition' -ErrorAction Stop)
+                foreach ($p in $parts) {
+                    $disks = @(Get-CimAssociatedInstance -InputObject $p -ResultClassName 'Win32_DiskDrive' -ErrorAction Stop)
+                    foreach ($d in $disks) {
+                        $ifType = [string](Get-SafeProp -Obj $d -Name 'InterfaceType' -Default '')
+                        $pnpId = [string](Get-SafeProp -Obj $d -Name 'PNPDeviceID' -Default '')
+                        if ($ifType -match '^(?i)USB$' -or $pnpId -match '^(?i)USBSTOR\\') {
+                            return $false
+                        }
+                        return $true
+                    }
+                }
+            }
+        }
+    } catch {
+        # Fail safe on installed non-WinPE Windows when AppleNvme is present
+    }
+    return $true
+}
+
 function Get-StorageNvmeCheck {
     param(
         [AllowEmptyCollection()]
         [object[]]$PnpDevices = @(),
-        [string]$DriveLetter = ''
+        [string]$DriveLetter = '',
+        [hashtable]$SysDriverMap = @{}
     )
     $drive = $DriveLetter
     if ([string]::IsNullOrWhiteSpace($drive)) {
@@ -1088,6 +1219,40 @@ function Get-StorageNvmeCheck {
     $nvmeVersion = if ($nvmePresent) { $nvmeDev.driver_version } else { $null }
     $nvmeInf = if ($nvmePresent) { $nvmeDev.inf_name } else { $null }
 
+    # Internal-boot AppleNvmeSart* StartType=0 (Boot) boot-brick guard
+    $osOnInternalNvme = Test-OsVolumeOnInternalNvme -DriveLetter $drive -NvmePresent $nvmePresent
+    $nvmeStartType = if ($nvmePresent -and (-not [string]::IsNullOrWhiteSpace([string]$nvmeService))) {
+        Get-ServiceStartType -ServiceName ([string]$nvmeService) -SysDriverMap $SysDriverMap
+    } else {
+        $null
+    }
+
+    $sartServiceSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    try {
+        $svcRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services'
+        if (Test-Path -LiteralPath $svcRoot) {
+            $sartKeys = @(Get-ChildItem -LiteralPath $svcRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^(?i)AppleNvmeSart\d+$' })
+            foreach ($sk in $sartKeys) { [void]$sartServiceSet.Add([string]$sk.PSChildName) }
+        }
+    } catch {
+        # Best effort only
+    }
+    foreach ($k in $SysDriverMap.Keys) {
+        if ([string]$k -match '^(?i)AppleNvmeSart\d+$') { [void]$sartServiceSet.Add([string]$k) }
+    }
+
+    $inactiveBootStartSiblings = New-Object System.Collections.Generic.List[string]
+    if ($nvmePresent) {
+        foreach ($sib in $sartServiceSet) {
+            if ($null -ne $nvmeService -and $sib -eq [string]$nvmeService) { continue }
+            $sibStart = Get-ServiceStartType -ServiceName $sib -SysDriverMap $SysDriverMap
+            if ($null -ne $sibStart -and [int]$sibStart -eq 0) {
+                [void]$inactiveBootStartSiblings.Add($sib)
+            }
+        }
+    }
+
+    $storageFlags = New-Object System.Collections.Generic.List[string]
     $status = 'PASS'
     if ($dirty -eq $true) {
         $status = 'FAIL'
@@ -1097,10 +1262,20 @@ function Get-StorageNvmeCheck {
         $status = 'WARN'
     }
 
+    if ($nvmePresent -and $osOnInternalNvme -and $null -ne $nvmeStartType -and [int]$nvmeStartType -ne 0) {
+        [void]$storageFlags.Add('nvme_boot_start_misconfigured')
+        $status = 'FAIL'
+    }
+    if ($inactiveBootStartSiblings.Count -gt 0) {
+        [void]$storageFlags.Add('inactive_nvme_sart_boot_start')
+        if ($status -eq 'PASS') { $status = 'WARN' }
+    }
+
     $nvmeDesc = if ($nvmePresent) {
         $svcLabel = if ($null -ne $nvmeService) { $nvmeService } else { 'AppleNvme' }
         $verLabel = if ($null -ne $nvmeVersion) { $nvmeVersion } else { 'unknown' }
-        "$svcLabel $verLabel ($nvmeStatus)"
+        $startTxt = if ($null -ne $nvmeStartType) { ", Start=$nvmeStartType" } else { '' }
+        "$svcLabel $verLabel ($nvmeStatus$startTxt)"
     } else {
         'AppleNvme not detected'
     }
@@ -1108,21 +1283,133 @@ function Get-StorageNvmeCheck {
     if ($null -ne $dirtyErr) {
         $summary = "$summary ($dirtyErr)"
     }
+    if ($storageFlags.Count -gt 0) {
+        $summary = "$summary [" + ($storageFlags.ToArray() -join ', ') + ']'
+    }
 
     return [ordered]@{
-        status                = $status
-        summary               = $summary
-        nvme_present          = $nvmePresent
-        nvme_service          = $nvmeService
-        nvme_status           = $nvmeStatus
-        nvme_problem_code     = $nvmeProblem
-        nvme_version          = $nvmeVersion
-        nvme_inf              = $nvmeInf
-        system_drive          = $drive
-        dirty_state           = $dirtyState
-        dirty                 = $dirty
-        dirty_check_error     = $dirtyErr
-        extra_storage_drivers = $extraStorage.ToArray()
+        status                       = $status
+        summary                      = $summary
+        nvme_present                 = $nvmePresent
+        nvme_service                 = $nvmeService
+        nvme_status                  = $nvmeStatus
+        nvme_problem_code            = $nvmeProblem
+        nvme_version                 = $nvmeVersion
+        nvme_inf                     = $nvmeInf
+        nvme_start_type              = $nvmeStartType
+        os_on_internal_nvme          = $osOnInternalNvme
+        inactive_boot_start_siblings = $inactiveBootStartSiblings.ToArray()
+        flags                        = $storageFlags.ToArray()
+        system_drive                 = $drive
+        dirty_state                  = $dirtyState
+        dirty                        = $dirty
+        dirty_check_error            = $dirtyErr
+        extra_storage_drivers        = $extraStorage.ToArray()
+    }
+}
+
+function Get-CentauriWifiInterruptHealth {
+    param(
+        $BusPnp,
+        $WifiPnp,
+        [string]$WifiStatus = 'N/A'
+    )
+    $busRecordPresent = $false
+    $busIrqAssigned = $null
+    $pcieIrqOn = $null
+    $wifiRecordPresent = $false
+    $irqTaken = $null
+    $irqLive = $null
+    $irqOff = $null
+    $irqCount = $null
+    $pollPasses = $null
+    $dataPasses = $null
+    $irqLate = $null
+    $irqMissed = $null
+
+    if ($null -ne $BusPnp) {
+        $busIid = [string](Get-SafeProp -Obj $BusPnp -Name 'instance_id' -Default '')
+        if (-not [string]::IsNullOrWhiteSpace($busIid)) {
+            $busParamPath = "HKLM:\SYSTEM\CurrentControlSet\Enum\$busIid\Device Parameters"
+            $rawBus = Get-RegValueSafe -Path $busParamPath -Name 'AppleCentauriBusStartV1' -Default $null
+            if ($null -ne $rawBus -and $rawBus -is [byte[]] -and $rawBus.Length -ge 48) {
+                try {
+                    $magic = [System.BitConverter]::ToUInt32($rawBus, 0)
+                    if ($magic -eq 0x31534243) {
+                        $rec10 = [int64][System.BitConverter]::ToUInt32($rawBus, 40)
+                        $busRecordPresent = $true
+                        $busIrqAssigned = (($rec10 -band 0x200) -ne 0)
+                        $pcieIrqOn = (($rec10 -band 0x400) -ne 0)
+                    }
+                } catch {
+                    # Best effort decode only
+                }
+            }
+        }
+    }
+
+    if ($null -ne $WifiPnp) {
+        $wifiIid = [string](Get-SafeProp -Obj $WifiPnp -Name 'instance_id' -Default '')
+        if (-not [string]::IsNullOrWhiteSpace($wifiIid)) {
+            $wifiParamPath = "HKLM:\SYSTEM\CurrentControlSet\Enum\$wifiIid\Device Parameters"
+            $rawWifi = Get-RegValueSafe -Path $wifiParamPath -Name 'AppleCentauriWifiInterruptV1' -Default $null
+            if ($null -ne $rawWifi -and $rawWifi -is [byte[]] -and $rawWifi.Length -ge 28) {
+                try {
+                    $magic = [System.BitConverter]::ToUInt32($rawWifi, 0)
+                    if ($magic -eq 0x31495743) {
+                        $r1 = [int64][System.BitConverter]::ToUInt32($rawWifi, 4)
+                        $wifiRecordPresent = $true
+                        $irqTaken = [int]($r1 -band 0xFF)
+                        $irqLive = [int](($r1 -shr 8) -band 0xFF)
+                        $irqOff = [int](($r1 -shr 16) -band 0xFF)
+                        $irqCount = [uint32][System.BitConverter]::ToUInt32($rawWifi, 8)
+                        $pollPasses = [uint32][System.BitConverter]::ToUInt32($rawWifi, 12)
+                        $dataPasses = [uint32][System.BitConverter]::ToUInt32($rawWifi, 16)
+                        $irqLate = [uint32][System.BitConverter]::ToUInt32($rawWifi, 20)
+                        $irqMissed = [uint32][System.BitConverter]::ToUInt32($rawWifi, 24)
+                    }
+                } catch {
+                    # Best effort decode only
+                }
+            }
+        }
+    }
+
+    $irqFlags = New-Object System.Collections.Generic.List[string]
+    $irqStatus = if ($busRecordPresent -or $wifiRecordPresent) { 'PASS' } else { 'N/A' }
+
+    if ($busRecordPresent -and ((-not [bool]$busIrqAssigned) -or (-not [bool]$pcieIrqOn))) {
+        [void]$irqFlags.Add('wifi_polling_fallback')
+        $irqStatus = 'WARN'
+    }
+    if ($wifiRecordPresent) {
+        if ([int]$irqOff -eq 1) {
+            [void]$irqFlags.Add('wifi_irq_watchdog_tripped')
+            $irqStatus = 'WARN'
+        }
+        if ([int]$irqTaken -eq 0 -or ($WifiStatus -eq 'Up' -and [int]$irqLive -eq 0)) {
+            if (-not $irqFlags.Contains('wifi_polling_fallback')) {
+                [void]$irqFlags.Add('wifi_polling_fallback')
+            }
+            $irqStatus = 'WARN'
+        }
+    }
+
+    return [ordered]@{
+        bus_record_present  = $busRecordPresent
+        bus_irq_assigned    = $busIrqAssigned
+        pcie_irq_on         = $pcieIrqOn
+        wifi_record_present = $wifiRecordPresent
+        irq_taken           = $irqTaken
+        irq_live            = $irqLive
+        irq_off             = $irqOff
+        irq_count           = $irqCount
+        poll_passes         = $pollPasses
+        data_passes         = $dataPasses
+        irq_late            = $irqLate
+        irq_missed          = $irqMissed
+        status              = $irqStatus
+        flags               = $irqFlags.ToArray()
     }
 }
 
@@ -1133,6 +1420,7 @@ function Get-NetworkingCheck {
     )
     $wifiPnp = $null
     $btPnp = $null
+    $centauriBusPnp = $null
     $netServiceByDesc = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
 
     foreach ($dev in @($PnpDevices)) {
@@ -1142,6 +1430,8 @@ function Get-NetworkingCheck {
             $wifiPnp = $dev
         } elseif ($svc -match '^(?i)(AppleCentauriBluetooth|AppleBcmBluetooth)$') {
             $btPnp = $dev
+        } elseif ($svc -match '^(?i)AppleCentauriBus$') {
+            $centauriBusPnp = $dev
         }
         if (-not [string]::IsNullOrWhiteSpace($fn) -and (-not $netServiceByDesc.ContainsKey($fn))) {
             $netServiceByDesc[$fn] = $dev
@@ -1303,6 +1593,11 @@ function Get-NetworkingCheck {
     $btStatus = if ($btPresent) { [string]$btPnp.status } else { 'N/A' }
     $btProblem = if ($btPresent) { [int]$btPnp.problem_code } else { $null }
 
+    $wifiInterrupt = $null
+    if ($null -ne $wifiDriver -and [string]$wifiDriver -eq 'AppleCentauriWifi') {
+        $wifiInterrupt = Get-CentauriWifiInterruptHealth -BusPnp $centauriBusPnp -WifiPnp $wifiPnp -WifiStatus $wifiStatus
+    }
+
     $status = 'N/A'
     if ($wifiPresent -or $ethPresent -or $btPresent) {
         $status = 'PASS'
@@ -1310,6 +1605,8 @@ function Get-NetworkingCheck {
             ($null -ne $btPnp -and $btPnp.problem_code -ne 0 -and (-not [bool]$btPnp.allowed_problem))) {
             $status = 'FAIL'
         } elseif ($upAdapters.Count -eq 0) {
+            $status = 'WARN'
+        } elseif ($null -ne $wifiInterrupt -and $wifiInterrupt.status -eq 'WARN') {
             $status = 'WARN'
         }
     }
@@ -1324,7 +1621,15 @@ function Get-NetworkingCheck {
         $speedTxt = if ($null -ne $bestSpeed) { " $bestSpeed Mbps" } else { '' }
         $ipTxt = if ($ipv4Any -and $ipv6Any) { 'IPv4+IPv6' } elseif ($ipv4Any) { 'IPv4' } elseif ($ipv6Any) { 'IPv6' } else { 'no-IP' }
         $btTxt = if ($btPresent) { ", BT $btStatus" } else { '' }
-        "$bestType $bestStatus$speedTxt ($ipTxt)$btTxt"
+        $irqTxt = ''
+        if ($null -ne $wifiInterrupt) {
+            if ($wifiInterrupt.status -eq 'WARN') {
+                $irqTxt = ', IRQ WARN (' + (@($wifiInterrupt.flags) -join ',') + ')'
+            } elseif ($wifiInterrupt.wifi_record_present) {
+                $irqTxt = ", GSIV irq=$($wifiInterrupt.irq_count)"
+            }
+        }
+        "$bestType $bestStatus$speedTxt ($ipTxt)$btTxt$irqTxt"
     }
 
     return [ordered]@{
@@ -1345,6 +1650,7 @@ function Get-NetworkingCheck {
         bluetooth_driver       = $btDriver
         bluetooth_status       = $btStatus
         bluetooth_problem_code = $btProblem
+        wifi_interrupt         = $wifiInterrupt
         adapters               = $adapters.ToArray()
     }
 }
@@ -1473,8 +1779,8 @@ function Get-PlatformSubsystemsCheck {
             svc_names = @('AppleTypeC', 'AppleUsb4', 'AppleUsb4Net', 'AppleXhciAffinity', 'AuroraUasp', 'AuroraUsbBot')
         }
         smc_power    = @{
-            pnp_regex = '^(?i)(AppleSmc|AppleSmcGpio|AppleSmcSensors|AppleSmcButtons|AppleSmcBattery|AppleCpuFreqPep|ApplePmp|AppleTso|AppleSepAttest|AppleSerial|AppleAopSensors|AppleDart|AppleTpmCrb|AicHal)$'
-            svc_names = @('AppleCpuFreqPep', 'ApplePmp', 'AppleTso', 'AppleSmc', 'AppleSmcGpio', 'AppleSmcSensors', 'AppleSmcButtons', 'AppleSmcBattery', 'AppleSepAttest', 'AppleAopSensors', 'AicHal')
+            pnp_regex = '^(?i)(AppleSmc|AppleSmcGpio|AppleSmcSensors|AppleSmcButtons|AppleSmcBattery|AppleCpuFreq.*Pep|ApplePmp|AppleTso|AppleSepAttest|AppleSerial|AppleAopSensors|AppleDart|AppleTpmCrb|AicHal)$'
+            svc_names = @('ApplePmp', 'AppleTso', 'AppleSmc', 'AppleSmcGpio', 'AppleSmcSensors', 'AppleSmcButtons', 'AppleSmcBattery', 'AppleSepAttest', 'AppleAopSensors', 'AicHal')
         }
         media_codecs = @{
             pnp_regex = '^(?i)(AppleJpeg|AppleProRes|AppleScaler|AppleAne|AppleAvd|AppleAve|AppleIsp)$'
@@ -1487,6 +1793,7 @@ function Get-PlatformSubsystemsCheck {
     }
     $anyPresent = $false
     $anyFailed = $false
+    $anyWarned = $false
 
     foreach ($groupKey in $groups.Keys) {
         $spec = $groups[$groupKey]
@@ -1494,17 +1801,18 @@ function Get-PlatformSubsystemsCheck {
         $svcList = New-Object System.Collections.Generic.List[object]
         $seenServices = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
         $groupFailed = $false
+        $groupWarned = $false
 
         foreach ($dev in @($PnpDevices)) {
             $svc = [string](Get-SafeProp -Obj $dev -Name 'service' -Default '')
             if ($svc -match $spec.pnp_regex) {
                 [void]$seenServices.Add($svc)
                 [void]$devList.Add([ordered]@{
-                    service        = $svc
-                    friendly_name  = $dev.friendly_name
-                    status         = $dev.status
-                    problem_code   = $dev.problem_code
-                    driver_version = $dev.driver_version
+                    service         = $svc
+                    friendly_name   = $dev.friendly_name
+                    status          = $dev.status
+                    problem_code    = $dev.problem_code
+                    driver_version  = $dev.driver_version
                     allowed_problem = $dev.allowed_problem
                 })
                 if ([int]$dev.problem_code -ne 0 -and (-not [bool]$dev.allowed_problem)) {
@@ -1513,14 +1821,158 @@ function Get-PlatformSubsystemsCheck {
             }
         }
 
+        if ($groupKey -eq 'smc_power') {
+            # Dynamically discover all AppleCpuFreq*Pep boot-start services from
+            # Win32_SystemDriver and HKLM:\SYSTEM\CurrentControlSet\Services.
+            $pepSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($k in $SysDriverMap.Keys) {
+                if ([string]$k -match '^(?i)AppleCpuFreq.*Pep$') {
+                    [void]$pepSet.Add([string]$k)
+                }
+            }
+            try {
+                $svcRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services'
+                if (Test-Path -LiteralPath $svcRoot) {
+                    $pepRegKeys = @(Get-ChildItem -LiteralPath $svcRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^(?i)AppleCpuFreq.*Pep$' })
+                    foreach ($pk in $pepRegKeys) {
+                        [void]$pepSet.Add([string]$pk.PSChildName)
+                    }
+                }
+            } catch {
+                # Best effort only
+            }
+
+            $pepCandidates = New-Object System.Collections.Generic.List[object]
+            foreach ($pepName in @($pepSet | Sort-Object)) {
+                if ($seenServices.Contains($pepName)) { continue }
+                $sd = if ($SysDriverMap.ContainsKey($pepName)) { $SysDriverMap[$pepName] } else { $null }
+                $state = ConvertTo-AsciiSafe -Text ([string](Get-SafeProp -Obj $sd -Name 'State' -Default ''))
+                $startMode = ConvertTo-AsciiSafe -Text ([string](Get-SafeProp -Obj $sd -Name 'StartMode' -Default ''))
+
+                if ([string]::IsNullOrWhiteSpace($state)) {
+                    $state = 'Unknown'
+                    $scCmd = Get-Command -Name 'sc.exe' -ErrorAction SilentlyContinue
+                    if ($null -ne $scCmd) {
+                        try {
+                            $prevEap = $ErrorActionPreference
+                            $ErrorActionPreference = 'Continue'
+                            try {
+                                $scOut = @(& $scCmd.Source query $pepName 2>&1 | ForEach-Object { [string]$_ })
+                            } finally {
+                                $ErrorActionPreference = $prevEap
+                            }
+                            $scJoined = ($scOut -join ' ')
+                            if ($scJoined -match '(?i)STATE\s*:\s*\d+\s+RUNNING\b') {
+                                $state = 'Running'
+                            } elseif ($scJoined -match '(?i)STATE\s*:\s*\d+\s+STOPPED\b') {
+                                $state = 'Stopped'
+                            }
+                        } catch {
+                            $state = 'Unknown'
+                        }
+                    }
+                }
+
+                $pepKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$pepName"
+                $regStart = Get-ServiceStartType -ServiceName $pepName -SysDriverMap $SysDriverMap
+                if ([string]::IsNullOrWhiteSpace($startMode) -or $startMode -eq 'Unknown') {
+                    if ($null -ne $regStart) {
+                        switch ([int]$regStart) {
+                            0 { $startMode = 'Boot' }
+                            1 { $startMode = 'System' }
+                            2 { $startMode = 'Auto' }
+                            3 { $startMode = 'Manual' }
+                            4 { $startMode = 'Disabled' }
+                            default { $startMode = 'Unknown' }
+                        }
+                    } else {
+                        $startMode = 'Unknown'
+                    }
+                }
+
+                $entryStatus = Get-RegValueSafe -Path $pepKey -Name 'EntryStatus' -Default $null
+                if ($null -eq $entryStatus) {
+                    $entryStatus = Get-RegValueSafe -Path $pepKey -Name 'EntryTraceStatus' -Default $null
+                }
+                $entryPhase = Get-RegValueSafe -Path $pepKey -Name 'EntryPhase' -Default $null
+                $adtOppMask = Get-RegValueSafe -Path $pepKey -Name 'AdtOppDomainMask' -Default $null
+
+                $entryStatusInt = $null
+                if ($null -ne $entryStatus) {
+                    try { $entryStatusInt = [int]$entryStatus } catch { $entryStatusInt = $null }
+                }
+                $adtOppMaskInt = $null
+                if ($null -ne $adtOppMask) {
+                    try { $adtOppMaskInt = [int]$adtOppMask } catch { $adtOppMaskInt = $null }
+                }
+
+                [void]$pepCandidates.Add([ordered]@{
+                    name           = $pepName
+                    state          = $state
+                    start_mode     = $startMode
+                    reg_start      = $regStart
+                    entry_phase    = $entryPhase
+                    entry_status   = $entryStatusInt
+                    adt_opp_mask   = $adtOppMaskInt
+                })
+            }
+
+            # If at least one non-disabled PEP service exists, skip historical disabled keys
+            $hasEnabledPep = (@($pepCandidates.ToArray() | Where-Object { $_.reg_start -ne 4 }).Count -gt 0)
+            foreach ($pc in @($pepCandidates.ToArray())) {
+                if ($hasEnabledPep -and $pc.reg_start -eq 4) { continue }
+                [void]$seenServices.Add([string]$pc.name)
+                $svcFlags = New-Object System.Collections.Generic.List[string]
+                $svcHealth = 'PASS'
+                if ($pc.state -ne 'Running') {
+                    if ($null -ne $pc.entry_status -and $pc.entry_status -ne 0) {
+                        $svcHealth = 'FAIL'
+                        [void]$svcFlags.Add('cpufreq_pep_entry_failed')
+                        $groupFailed = $true
+                    } else {
+                        $svcHealth = 'WARN'
+                        [void]$svcFlags.Add('cpufreq_pep_not_running')
+                        $groupWarned = $true
+                    }
+                } else {
+                    if ($pc.start_mode -ne 'Boot') {
+                        $svcHealth = 'WARN'
+                        [void]$svcFlags.Add('cpufreq_pep_not_boot_start')
+                        $groupWarned = $true
+                    }
+                    if ($null -ne $pc.entry_status -and $pc.entry_status -ne 0) {
+                        $svcHealth = 'WARN'
+                        [void]$svcFlags.Add('cpufreq_pep_nonzero_entry_status')
+                        $groupWarned = $true
+                    }
+                    if ($null -ne $pc.adt_opp_mask -and $pc.adt_opp_mask -eq 0) {
+                        $svcHealth = 'WARN'
+                        [void]$svcFlags.Add('cpufreq_pep_empty_adt_opp_mask')
+                        $groupWarned = $true
+                    }
+                }
+                [void]$svcList.Add([ordered]@{
+                    name                = $pc.name
+                    state               = $pc.state
+                    start_mode          = $pc.start_mode
+                    entry_phase         = $pc.entry_phase
+                    entry_trace_status  = $pc.entry_status
+                    adt_opp_domain_mask = $pc.adt_opp_mask
+                    health              = $svcHealth
+                    flags               = $svcFlags.ToArray()
+                })
+            }
+        }
+
         foreach ($svcName in $spec.svc_names) {
             if ($SysDriverMap.ContainsKey($svcName) -and (-not $seenServices.Contains($svcName))) {
                 $sd = $SysDriverMap[$svcName]
                 $state = ConvertTo-AsciiSafe -Text ([string](Get-SafeProp -Obj $sd -Name 'State' -Default 'Unknown'))
+                $startMode = ConvertTo-AsciiSafe -Text ([string](Get-SafeProp -Obj $sd -Name 'StartMode' -Default 'Unknown'))
                 [void]$svcList.Add([ordered]@{
                     name       = [string](Get-SafeProp -Obj $sd -Name 'Name' -Default $svcName)
                     state      = $state
-                    start_mode = ConvertTo-AsciiSafe -Text ([string](Get-SafeProp -Obj $sd -Name 'StartMode' -Default 'Unknown'))
+                    start_mode = $startMode
                 })
             }
         }
@@ -1530,12 +1982,15 @@ function Get-PlatformSubsystemsCheck {
             'N/A'
         } elseif ($groupFailed) {
             'FAIL'
+        } elseif ($groupWarned) {
+            'WARN'
         } else {
             'PASS'
         }
 
         if ($groupPresent) { $anyPresent = $true }
         if ($groupFailed) { $anyFailed = $true }
+        if ($groupWarned) { $anyWarned = $true }
 
         $result[$groupKey] = [ordered]@{
             status   = $groupStatus
@@ -1544,7 +1999,7 @@ function Get-PlatformSubsystemsCheck {
         }
     }
 
-    $result['status'] = if ($anyFailed) { 'FAIL' } elseif ($anyPresent) { 'PASS' } else { 'N/A' }
+    $result['status'] = if ($anyFailed) { 'FAIL' } elseif ($anyWarned) { 'WARN' } elseif ($anyPresent) { 'PASS' } else { 'N/A' }
     return $result
 }
 
@@ -1813,7 +2268,9 @@ function Build-Verdict {
         [void]$warnings.Add("Audio/SpeakerGuard: $($AudioGuard.summary)")
     }
     if ($PlatformSubs.status -eq 'FAIL') {
-        [void]$failures.Add('Platform subsystems: one or more Aurora/Apple platform drivers reported Problem != 0')
+        [void]$failures.Add('Platform subsystems: one or more Aurora/Apple platform drivers or boot services failed')
+    } elseif ($PlatformSubs.status -eq 'WARN') {
+        [void]$warnings.Add('Platform subsystems: one or more non-PnP boot services reported warnings (check AppleCpuFreqPep)')
     }
     if ([int]$StabilityPower.critical_bugcheck_count -gt 0 -or [int]$StabilityPower.whea_count -gt 0 -or [int]$StabilityPower.display_tdr_count -gt 0) {
         [void]$failures.Add("Stability: $($StabilityPower.summary)")
@@ -1862,9 +2319,48 @@ function Write-ReportConsole {
         $subs.platform_subsystems.usb_typec.status,
         $subs.platform_subsystems.smc_power.status,
         $subs.platform_subsystems.media_codecs.status)
+    $platSvcsSummary = New-Object System.Collections.Generic.List[string]
+    foreach ($grpKey in @('input', 'usb_typec', 'smc_power', 'media_codecs')) {
+        $grpObj = Get-SafeProp -Obj $subs.platform_subsystems -Name $grpKey -Default $null
+        if ($null -eq $grpObj) { continue }
+        foreach ($psvc in @(Get-SafeProp -Obj $grpObj -Name 'services' -Default @())) {
+            $sn = [string](Get-SafeProp -Obj $psvc -Name 'name' -Default '')
+            $st = [string](Get-SafeProp -Obj $psvc -Name 'state' -Default 'Unknown')
+            $sm = [string](Get-SafeProp -Obj $psvc -Name 'start_mode' -Default 'Unknown')
+            $hl = Get-SafeProp -Obj $psvc -Name 'health' -Default $null
+            if ($null -ne $hl) {
+                [void]$platSvcsSummary.Add("$sn=$st/$sm[$hl]")
+            } else {
+                [void]$platSvcsSummary.Add("$sn=$st/$sm")
+            }
+        }
+    }
+    if ($platSvcsSummary.Count -gt 0) {
+        Write-Output ("BootServices: {0}" -f ($platSvcsSummary.ToArray() -join ', '))
+    }
     Write-Output ("Stability   : [{0}] {1}" -f $subs.stability_power.status, $subs.stability_power.summary)
 
     if (-not $Compact) {
+        if ($platSvcsSummary.Count -gt 0) {
+            Write-Output ''
+            Write-Output '--- Non-PnP / Boot-Start Services ---'
+            foreach ($grpKey in @('input', 'usb_typec', 'smc_power', 'media_codecs')) {
+                $grpObj = Get-SafeProp -Obj $subs.platform_subsystems -Name $grpKey -Default $null
+                if ($null -eq $grpObj) { continue }
+                foreach ($psvc in @(Get-SafeProp -Obj $grpObj -Name 'services' -Default @())) {
+                    $sn = [string](Get-SafeProp -Obj $psvc -Name 'name' -Default '')
+                    $st = [string](Get-SafeProp -Obj $psvc -Name 'state' -Default 'Unknown')
+                    $sm = [string](Get-SafeProp -Obj $psvc -Name 'start_mode' -Default 'Unknown')
+                    $hl = Get-SafeProp -Obj $psvc -Name 'health' -Default 'INFO'
+                    $es = Get-SafeProp -Obj $psvc -Name 'entry_trace_status' -Default $null
+                    $om = Get-SafeProp -Obj $psvc -Name 'adt_opp_domain_mask' -Default $null
+                    $extra = ''
+                    if ($null -ne $es) { $extra += " entry_status=$es" }
+                    if ($null -ne $om) { $extra += " opp_mask=$om" }
+                    Write-Output ("[{0}] {1} | state={2} | start={3}{4}" -f $hl, $sn, $st, $sm, $extra)
+                }
+            }
+        }
         if (@($pnp.problem_devices).Count -gt 0) {
             Write-Output ''
             Write-Output '--- PnP Problem Devices (Problem != 0) ---'
@@ -1944,7 +2440,7 @@ $system.Remove('_last_boot_local')
 
 $memory = Get-MemoryHealth
 $displayGpu = Get-DisplayGpuCheck -PnpDevices $pnp.devices
-$storageNvme = Get-StorageNvmeCheck -PnpDevices $pnp.devices -DriveLetter $SystemDrive
+$storageNvme = Get-StorageNvmeCheck -PnpDevices $pnp.devices -DriveLetter $SystemDrive -SysDriverMap $sysDriverMap
 $networking = Get-NetworkingCheck -PnpDevices $pnp.devices
 $audioGuard = Get-AudioSpeakerGuardCheck -PnpDevices $pnp.devices -ServiceMap $serviceMap
 $platformSubs = Get-PlatformSubsystemsCheck -PnpDevices $pnp.devices -SysDriverMap $sysDriverMap
