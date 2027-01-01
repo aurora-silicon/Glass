@@ -660,6 +660,85 @@ static void test_width_cache_per_session_epoch(void)
     }
 }
 
+/* -- fast power-state probe parity ---------------------------------------- */
+
+static void test_fast_probe_keys_match_full_power_state(void)
+{
+    size_t index;
+    size_t fast_count = 0;
+
+    CHECK(NTASI_SMC_BATTERY_FAST_PROBE_MS > 0u);
+    CHECK(NTASI_SMC_BATTERY_FAST_PROBE_MS < NTASI_SMC_BATTERY_POLL_LOW_MS);
+
+    /* Every fast-probe key is in the catalogue and never a required capacity
+     * key; feeding ONLY fast-probe keys yields the exact same PowerState as a
+     * full catalogue sweep across discharging, charging, full, and critical. */
+    for (index = 0; index < ntasi_smc_battery_plan_count(); index++) {
+        const struct ntasi_smc_battery_key *entry =
+            ntasi_smc_battery_plan_at(index);
+        if (ntasi_smc_battery_key_is_power_state(entry->key)) {
+            CHECK(!entry->required);
+            fast_count++;
+        }
+    }
+    CHECK(fast_count == 9u);
+
+    /* Compare full derive() vs fast-probe-only derive_power_state() over
+     * representative states: discharging, charging, full on AC, critical. */
+    for (int scenario = 0; scenario < 4; scenario++) {
+        struct ntasi_smc_battery_sample full_s;
+        struct ntasi_smc_battery_sample fast_s;
+        struct ntasi_smc_battery_report full_r;
+        uint16_t fast_warn = 0u;
+        uint32_t fast_ps;
+
+        ntasi_smc_battery_sample_init(&full_s);
+        ntasi_smc_battery_sample_init(&fast_s);
+
+        for (index = 0; index < ntasi_smc_battery_plan_count(); index++) {
+            const struct ntasi_smc_battery_key *entry =
+                ntasi_smc_battery_plan_at(index);
+            uint8_t raw[8];
+
+            memset(raw, 0, sizeof(raw));
+            if (strcmp(entry->name, "BNCB") == 0) {
+                raw[0] = 3;
+            } else if (strcmp(entry->name, "B0FC") == 0 ||
+                       strcmp(entry->name, "B0RM") == 0) {
+                raw[0] = 0x10;
+            } else if (strcmp(entry->name, "CHCE") == 0 ||
+                       strcmp(entry->name, "CHCC") == 0 ||
+                       strcmp(entry->name, "CHIS") == 0) {
+                raw[0] = (uint8_t)((scenario == 0 || scenario == 3) ? 0u : 1u);
+            } else if (strcmp(entry->name, "BSFC") == 0) {
+                raw[0] = (uint8_t)((scenario == 2) ? 1u : 0u);
+            } else if (strcmp(entry->name, "CHSC") == 0) {
+                raw[0] = (uint8_t)((scenario == 1) ? 1u : 0u);
+            } else if (strcmp(entry->name, "ACSt") == 0) {
+                raw[0] = (uint8_t)((scenario == 3) ? 0u : 0x04u);
+            } else if (strcmp(entry->name, "AC-i") == 0) {
+                raw[0] =
+                    (uint8_t)((scenario == 0 || scenario == 3) ? 0u : 0xE8u);
+                raw[1] =
+                    (uint8_t)((scenario == 0 || scenario == 3) ? 0u : 0x03u);
+            }
+
+            CHECK(ntasi_smc_battery_ingest(&full_s, entry->key, raw,
+                                           entry->size));
+            if (ntasi_smc_battery_key_is_power_state(entry->key)) {
+                CHECK(ntasi_smc_battery_ingest(&fast_s, entry->key, raw,
+                                               entry->size));
+            }
+        }
+
+        ntasi_smc_battery_derive(&full_s, &full_r);
+        fast_ps = ntasi_smc_battery_derive_power_state(&fast_s, &fast_warn);
+        CHECK(fast_ps == full_r.power_state);
+        CHECK(fast_warn ==
+              (full_r.warnings & NTASI_SMC_BATTERY_WARN_AC_DERIVED));
+    }
+}
+
 int main(void)
 {
     test_every_catalogue_width_is_the_decoder_width();
@@ -673,6 +752,7 @@ int main(void)
     test_poll_stats();
     test_link_verdicts();
     test_width_cache_per_session_epoch();
+    test_fast_probe_keys_match_full_power_state();
 
     if (failures != 0) {
         printf("AppleSmcBatteryPlan: %d check(s) failed\n", failures);

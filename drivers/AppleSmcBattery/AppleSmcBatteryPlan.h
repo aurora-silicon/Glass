@@ -55,6 +55,18 @@ const struct ntasi_smc_battery_key *
 ntasi_smc_battery_plan_find(uint32_t key);
 
 /*
+ * True for the charge-state and adapter keys that determine
+ * BATTERY_STATUS.PowerState (BSFC, CHCE, CHCC, CHSC, CHNC, CH0R, CHIS, ACSt,
+ * AC-i).  Between full catalogue polls while the display is on, the driver
+ * probes only this small set at NTASI_SMC_BATTERY_FAST_PROBE_MS so MagSafe
+ * and USB-C plug/unplug events reach Windows within ~0.5 s without churning
+ * the full 22-key catalogue or writing telemetry to the registry.
+ */
+#define NTASI_SMC_BATTERY_FAST_PROBE_MS     500u
+
+bool ntasi_smc_battery_key_is_power_state(uint32_t key);
+
+/*
  * Poll cadence.  There is no notification interrupt on this platform and
  * there must not be one (see AppleSmcBatteryCore.h), so every change Windows
  * ever sees is found by polling.

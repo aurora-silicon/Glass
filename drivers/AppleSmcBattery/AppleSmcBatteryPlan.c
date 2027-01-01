@@ -87,6 +87,24 @@ const struct ntasi_smc_battery_key *ntasi_smc_battery_plan_find(uint32_t key)
     return NULL;
 }
 
+bool ntasi_smc_battery_key_is_power_state(uint32_t key)
+{
+    switch (key) {
+    case SMC_KEY4('B', 'S', 'F', 'C'):
+    case SMC_KEY4('C', 'H', 'C', 'E'):
+    case SMC_KEY4('C', 'H', 'C', 'C'):
+    case SMC_KEY4('C', 'H', 'S', 'C'):
+    case SMC_KEY4('C', 'H', 'N', 'C'):
+    case SMC_KEY4('C', 'H', '0', 'R'):
+    case SMC_KEY4('C', 'H', 'I', 'S'):
+    case SMC_KEY4('A', 'C', 'S', 't'):
+    case SMC_KEY4('A', 'C', '-', 'i'):
+        return true;
+    default:
+        return false;
+    }
+}
+
 uint32_t ntasi_smc_battery_poll_interval_ms(
     const struct ntasi_smc_battery_report *report, bool publishable)
 {
