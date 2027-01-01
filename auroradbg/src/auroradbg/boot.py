@@ -179,11 +179,15 @@ class BootManager:
 
     def list_profiles(self) -> dict:
         builder = MuBuilder(self.config)
+        try:
+            commit = builder._commit()
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return {}
         profiles = {}
         for profile in builder.profiles():
             try:
-                artifact = builder.artifact(profile)
-            except (OSError, RuntimeError, ValueError):
+                artifact = builder.artifact(profile, commit=commit)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 continue
             if artifact.get("ready") and artifact.get("path"):
                 profiles[profile] = artifact["path"]

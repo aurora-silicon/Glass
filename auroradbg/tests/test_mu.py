@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 import hashlib
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -461,11 +462,12 @@ class MuTests(unittest.TestCase):
     def test_boot_resolves_v1_artifacts_through_builder(self):
         _, config, _, artifacts, _, _ = self._write_v1_artifact()
         manager = BootManager(config, Mock(), Mock())
-        with patch("auroradbg.mu.MuBuilder._commit", return_value="a" * 40):
+        with patch("auroradbg.mu.MuBuilder._commit", return_value="a" * 40) as mock_commit:
             self.assertEqual(
                 manager.list_profiles(),
                 {"internal-storage": str(artifacts)},
             )
+            self.assertEqual(mock_commit.call_count, 1)
             m1n1, mu = manager._artifact_paths(
                 "internal-storage", Path("/tmp/m1n1-artifacts"), None
             )
@@ -476,6 +478,34 @@ class MuTests(unittest.TestCase):
                 manager._artifact_paths(
                     "internal-storage", Path("/tmp/m1n1-artifacts"), None
                 )
+        with patch(
+            "auroradbg.mu.MuBuilder._commit",
+            side_effect=subprocess.CalledProcessError(128, ["git", "rev-parse", "HEAD"]),
+        ):
+            self.assertEqual(manager.list_profiles(), {})
+
+    def test_v1_artifact_rejects_missing_source_clean(self):
+        builder, _, _, artifacts, _, manifest = self._write_v1_artifact()
+        del manifest["source"]["clean"]
+        with self.assertRaisesRegex(ValueError, "source.clean is not a boolean"):
+            builder._validate_v1_manifest(
+                manifest,
+                profile="internal-storage",
+                spec=profile_spec("internal-storage"),
+                commit="a" * 40,
+                manifest_path=artifacts / "manifest.json",
+            )
+
+    def test_v1_artifact_rejects_symlink_escape(self):
+        builder, _, _, artifacts, firmware, _ = self._write_v1_artifact()
+        outside = artifacts.parent.parent / "outside.fd"
+        outside.write_bytes(firmware.read_bytes())
+        firmware.unlink()
+        firmware.symlink_to(outside)
+        with patch.object(builder, "_commit", return_value="a" * 40):
+            result = builder.artifact("internal-storage")
+        self.assertFalse(result["ready"])
+        self.assertIsNone(result["sha256"])
 
     def test_prepare_boot_reuses_and_validates_v1_artifact(self):
         builder, _, _, artifacts, _, _ = self._write_v1_artifact()

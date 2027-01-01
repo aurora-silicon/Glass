@@ -386,7 +386,8 @@ if schema == "aurora.mu-firmware.v1":
     # part of v1 and is not claimed here.
     if manifest.get("device") != "j414s":
         raise SystemExit("Mu v1 manifest device is not a j414s build")
-    if manifest.get("configuration") != "j414s":
+    cfg = manifest.get("configuration")
+    if not isinstance(cfg, str) or re.fullmatch(r"j414s(?:[+-][a-z0-9]+)*", cfg) is None:
         raise SystemExit("Mu v1 manifest configuration is not a j414s build")
     source = manifest.get("source")
     if not isinstance(source, dict):
@@ -396,6 +397,8 @@ if schema == "aurora.mu-firmware.v1":
         raise SystemExit("Mu v1 manifest has no full lowercase hex source commit")
     if artifact_dir.name != "artifacts" or artifact_dir.parent.name != commit:
         raise SystemExit("Mu v1 artifact directory does not match its commit")
+    if not isinstance(source.get("clean"), bool):
+        raise SystemExit("Mu v1 manifest source.clean is not a boolean")
     if source.get("clean") is False:
         print("warning: Mu v1 manifest was sealed from a dirty tree", file=sys.stderr)
     record = manifest.get("firmware")
@@ -410,6 +413,12 @@ if schema == "aurora.mu-firmware.v1":
         raise SystemExit("Mu v1 manifest has no valid firmware SHA-256")
     if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
         raise SystemExit("Mu v1 manifest has no valid firmware size")
+    if firmware.is_symlink():
+        raise SystemExit("Mu v1 manifest firmware must not be a symlink")
+    try:
+        firmware.resolve(strict=False).relative_to(artifact_dir)
+    except ValueError:
+        raise SystemExit("Mu v1 manifest firmware escapes artifact directory")
     if not firmware.is_file():
         raise SystemExit("Mu v1 manifest omits its firmware")
     if firmware.stat().st_size != size:
@@ -423,7 +432,11 @@ if schema == "aurora.mu-firmware.v1":
     hid_define = defines.get("BLD_*_NTASI_GPU_ACPI_HID")
     if hid_define in (None, ""):
         raise SystemExit("Mu v1 manifest is missing the GPU ACPI HID define")
-    gpu_hid = {"23": "NTAS0023", "24": "NTAS0024"}.get(hid_define)
+    gpu_hid = (
+        {"23": "NTAS0023", "24": "NTAS0024"}.get(hid_define)
+        if isinstance(hid_define, str)
+        else None
+    )
     if gpu_hid is None:
         raise SystemExit("Mu v1 manifest has an unsupported GPU ACPI HID define")
     # profile_abi carries the schema so the WinPE pairing gate below can

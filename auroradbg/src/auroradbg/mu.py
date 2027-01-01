@@ -338,7 +338,7 @@ class MuBuilder:
                 f"Mu manifest source.commit {source_commit} does not match "
                 f"checkout commit {commit}"
             )
-        if "clean" in source and not isinstance(source["clean"], bool):
+        if not isinstance(source.get("clean"), bool):
             raise ValueError("Mu manifest source.clean is not a boolean")
 
         features_on = manifest.get("features_on")
@@ -417,7 +417,16 @@ class MuBuilder:
                 f"Mu manifest firmware.name {firmware_name!r} does not match "
                 f"{expected_name!r}"
             )
+        artifacts_dir = manifest_path.parent.resolve()
         firmware = manifest_path.parent / firmware_name
+        if firmware.is_symlink():
+            raise ValueError(f"Mu manifest firmware must not be a symlink: {firmware}")
+        try:
+            firmware.resolve(strict=False).relative_to(artifacts_dir)
+        except ValueError as exc:
+            raise ValueError(
+                f"Mu manifest firmware escapes artifact directory: {firmware}"
+            ) from exc
         if not firmware.is_file():
             raise ValueError(f"Mu manifest firmware is missing: {firmware}")
         size = record.get("size")
@@ -482,7 +491,16 @@ class MuBuilder:
         if relative_path.is_absolute() or ".." in relative_path.parts:
             raise ValueError("Mu manifest firmware.path is not output-root relative")
         output = manifest_path.parent.parent
+        resolved_output = output.resolve()
         firmware = output / relative_path
+        if firmware.is_symlink():
+            raise ValueError(f"Mu manifest firmware must not be a symlink: {firmware}")
+        try:
+            firmware.resolve(strict=False).relative_to(resolved_output)
+        except ValueError as exc:
+            raise ValueError(
+                f"Mu manifest firmware escapes output directory: {firmware}"
+            ) from exc
         if not firmware.is_file():
             raise ValueError(f"Mu manifest firmware is missing: {firmware}")
         size = record.get("size")
@@ -504,10 +522,11 @@ class MuBuilder:
             )
         return firmware, digest
 
-    def artifact(self, profile: str) -> dict:
+    def artifact(self, profile: str, *, commit: str | None = None) -> dict:
         self.require_safe_profile(profile)
         spec = profile_spec(profile)
-        commit = self._commit()
+        if commit is None:
+            commit = self._commit()
         configuration = spec.configuration(self.target.name)
         output = self.output_root / configuration / commit
         artifacts = output / "artifacts"

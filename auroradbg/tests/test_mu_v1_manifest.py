@@ -198,11 +198,55 @@ class MuV1ManifestTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("Mu v1 manifest device is not a j414s build", result.stderr)
 
+    def test_v1_accepts_j414s_profile_configurations(self):
+        for cfg in ("j414s", "j414s-gpu-acpi", "j414s+aop", "j414s-ans-wireless+aop-xhc2"):
+            with self.subTest(configuration=cfg):
+                self._write_manifest(configuration=cfg)
+                result = self._run_launcher()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"Selected Mu profile: v1:{cfg}", result.stdout)
+
     def test_v1_rejects_non_j414s_configuration(self):
-        self._write_manifest(configuration="j873")
+        for bad_cfg in (
+            "j873",
+            "j414s_bad",
+            "j414s-",
+            "j414s+",
+            "j414s--",
+            "j414s+-",
+            "j414s-gpu-",
+            "j414s+UPPER",
+            123,
+            None,
+        ):
+            with self.subTest(configuration=bad_cfg):
+                self._write_manifest(configuration=bad_cfg)
+                result = self._run_launcher()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Mu v1 manifest configuration is not a j414s build", result.stderr)
+
+    def test_v1_rejects_non_bool_source_clean_and_warns_dirty(self):
+        for bad_clean in ("true", "false", 0, 1, None):
+            with self.subTest(clean=bad_clean):
+                self._write_manifest(source={"clean": bad_clean})
+                result = self._run_launcher()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("source.clean is not a boolean", result.stderr)
+
+        manifest = self._manifest()
+        manifest["source"].pop("clean")
+        self.manifest_path.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
         result = self._run_launcher()
         self.assertEqual(result.returncode, 1)
-        self.assertIn("Mu v1 manifest configuration is not a j414s build", result.stderr)
+        self.assertIn("source.clean is not a boolean", result.stderr)
+
+        self._write_manifest(source={"clean": False})
+        result = self._run_launcher()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("warning: Mu v1 manifest was sealed from a dirty tree", result.stderr)
 
     def test_v1_rejects_malformed_source_commit(self):
         for bad_commit in ("b" * 39, "B" * 40, "g" * 40):
@@ -233,6 +277,15 @@ class MuV1ManifestTests(unittest.TestCase):
         result = self._run_launcher()
         self.assertEqual(result.returncode, 1)
         self.assertIn("Mu v1 manifest omits its firmware", result.stderr)
+
+    def test_v1_rejects_symlinked_firmware(self):
+        outside = self.mu_artifacts.parent.parent / "outside.fd"
+        outside.write_bytes(self.firmware.read_bytes())
+        self.firmware.unlink()
+        self.firmware.symlink_to(outside)
+        result = self._run_launcher()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Mu v1 manifest firmware must not be a symlink", result.stderr)
 
     def test_v1_rejects_firmware_size_mismatch_or_bad_size(self):
         self._write_manifest(firmware={"size": self.firmware.stat().st_size + 1})
@@ -272,11 +325,12 @@ class MuV1ManifestTests(unittest.TestCase):
         self.assertIn("unsupported GPU ACPI HID define", result.stderr)
 
     def test_v1_rejects_missing_or_unsupported_gpu_hid_define(self):
-        for bad_value in ("", "0", "25", "99", None):
+        for bad_value in ("", "0", "25", "99", None, 24, ["24"], {"hid": "24"}):
             with self.subTest(value=bad_value):
                 self._write_manifest(defines={HID_DEFINE: bad_value})
                 result = self._run_launcher()
                 self.assertEqual(result.returncode, 1)
+                self.assertNotIn("TypeError", result.stderr)
                 if bad_value in ("", None):
                     self.assertIn("missing the GPU ACPI HID define", result.stderr)
                 else:
