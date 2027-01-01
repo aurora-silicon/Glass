@@ -459,7 +459,7 @@ int main(int argc, char **argv) {
         static const uint32_t kAllChips[] = {
             0x8103u, 0x6000u, 0x6001u, 0x6002u,
             0x8112u, 0x6020u, 0x6021u, 0x6022u,
-            0x8122u, 0x6030u, 0x6031u, 0x6034u,
+            0x8122u, 0x6030u, 0x6031u, 0x6032u, 0x6034u,
             0x8132u, 0x6040u, 0x6041u,
             0x8142u, 0x6050u, 0x6051u, 0x8152u
         };
@@ -477,11 +477,12 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* 10. Dual-die Ultra (T6002, T6022) + T6051 (M5 Max) profiles & DIE1 ACPI path parsing */
+    /* 10. Dual-die Ultra (T6002, T6022, T6032) + T6051 (M5 Max) profiles & DIE1 ACPI path parsing */
     {
         const APPLE_CPUFREQ_SOC_PROFILE *p6051 = AppleCpuFreqProfileForChipId(0x6051u);
         const APPLE_CPUFREQ_SOC_PROFILE *p6002 = AppleCpuFreqProfileForChipId(0x6002u);
         const APPLE_CPUFREQ_SOC_PROFILE *p6022 = AppleCpuFreqProfileForChipId(0x6022u);
+        const APPLE_CPUFREQ_SOC_PROFILE *p6032 = AppleCpuFreqProfileForChipId(0x6032u);
         const APPLE_CPUFREQ_SOC_PROFILE *p6021 = AppleCpuFreqProfileForChipId(0x6021u);
         CHECK(p6051 != NULL && p6051->ChipId == 0x6051u && p6051->DomainCount == 3u && p6051->MaxCpus == 18u,
               "T6051 profile has 3 domains and 18 CPUs");
@@ -491,13 +492,18 @@ int main(int argc, char **argv) {
         CHECK(p6022 != NULL && p6022->ChipId == 0x6022u && p6022->DomainCount == 6u && p6022->MaxCpus == 24u &&
               p6022->HasStatusCurPs == true && p6022->HasDesired2 == false,
               "T6022 M2 Ultra profile has 6 domains, 24 CPUs, HasStatusCurPs");
+        CHECK(p6032 != NULL && p6032->ChipId == 0x6032u && p6032->DomainCount == 6u && p6032->MaxCpus == 32u &&
+              p6032->HasStatusCurPs == true && p6032->HasDesired2 == false,
+              "T6032 M3 Ultra profile has 6 domains, 32 CPUs, HasStatusCurPs");
 
-        if (p6002 != NULL && p6022 != NULL) {
+        if (p6002 != NULL && p6022 != NULL && p6032 != NULL) {
             for (uint32_t d = 0u; d < 3u; d++) {
                 CHECK(p6002->Domains[d + 3u].BasePa == p6002->Domains[d].BasePa + UINT64_C(0x2000000000),
                       "T6002 die-1 domain BasePa is die-0 + 0x20_0000_0000");
                 CHECK(p6022->Domains[d + 3u].BasePa == p6022->Domains[d].BasePa + UINT64_C(0x2000000000),
                       "T6022 die-1 domain BasePa is die-0 + 0x20_0000_0000");
+                CHECK(p6032->Domains[d + 3u].BasePa == p6032->Domains[d].BasePa + UINT64_C(0x2000000000),
+                      "T6032 die-1 domain BasePa is die-0 + 0x20_0000_0000");
             }
         }
 
@@ -523,6 +529,13 @@ int main(int argc, char **argv) {
             { p6022, "\\_SB.DIE1.CL10.C112", true,  12u, 3u, "T6022 DIE1 CL10 C112 -> dom 3" },
             { p6022, "\\_SB.DIE1.CL12.C123", true,  23u, 5u, "T6022 DIE1 CL12 C123 -> dom 5" },
             { p6022, "\\_SB.DIE1.CL10.C023", true,  23u, 5u, "T6022 Mu DIE1 CL10 C023 -> dom 5" },
+            /* T6032 M3 Ultra DIE0 + DIE1 up to UID 31 */
+            { p6032, "\\_SB.DIE0.CL02.C015", true,  15u, 2u, "T6032 DIE0 CL02 C015 -> dom 2" },
+            { p6032, "\\_SB.DIE1.CL10.C116", true,  16u, 3u, "T6032 DIE1 CL10 C116 -> dom 3" },
+            { p6032, "\\_SB.DIE1.CL11.C125", true,  25u, 4u, "T6032 DIE1 CL11 C125 -> dom 4" },
+            { p6032, "\\_SB.DIE1.CL12.C131", true,  31u, 5u, "T6032 DIE1 CL12 C131 -> dom 5" },
+            { p6032, "\\_SB.DIE1.CL10.C031", true,  31u, 5u, "T6032 Mu DIE1 CL10 C031 -> dom 5" },
+            { p6032, "\\_SB.DIE1.CL12.C132", false, 0u,  0u, "T6032 UID 32 >= MaxCpus rejected" },
             /* T6051 flexible single-die paths */
             { p6051, "\\_SB.DIE0.CL02.C017", true,  17u, 2u, "T6051 DIE0 PCPU0 C017" },
             { p6051, "\\_SB.SOC.CLU2.CP17",  true,  17u, 2u, "T6051 SOC CLU2 CP17" },

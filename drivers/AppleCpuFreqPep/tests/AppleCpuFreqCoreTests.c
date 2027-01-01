@@ -773,7 +773,9 @@ TestBinnedSkusAndT6032(void)
     CHECK(rp.LiveDomainMembers[1] == 3u);
     CHECK(rp.LiveDomainMembers[2] == 3u);
 
-    /* Binned 28-core T6032 M3 Ultra (4+5+5 + 4+5+5) with global cluster-id 0..2 & 8..10 */
+    /* Binned 28-core T6032 M3 Ultra (4+5+5 + 4+5+5) with REAL live-ADT shape:
+     * iBoot emits zeroed die-id=0 & die-cluster-id=0 on every CPU node alongside
+     * real global cluster-id (0..2 on die 0, 8..10 on die 1) and MPIDR reg. */
     off = 0u;
     BeginAdtNode(adt, &off, "device-tree", 0u, 1u);
     BeginAdtNode(adt, &off, "cpus", 0u, 28u);
@@ -784,37 +786,92 @@ TestBinnedSkusAndT6032(void)
         for (uint32_t k = 0u; k < kT6032BinCounts[cl]; k++) {
             char cname[16];
             snprintf(cname, sizeof(cname), "cpu%u", nextId);
-            BeginAdtNode(adt, &off, cname, 2u, 0u);
+            BeginAdtNode(adt, &off, cname, 5u, 0u);
+            WriteAdtU32Prop(adt, &off, "die-id", 0u);
+            WriteAdtU32Prop(adt, &off, "die-cluster-id", 0u);
             WriteAdtU32Prop(adt, &off, "cpu-id", nextId++);
             WriteAdtU32Prop(adt, &off, "cluster-id", kT6032BinClusters[cl]);
+            WriteAdtU32Prop(adt, &off, "reg", (kT6032BinClusters[cl] << 8) | k);
         }
     }
     CHECK(AppleCpuFreqResolveProfileFromAdt(0x6032u, adt, (uint32_t)off, &rp));
     for (uint32_t cl = 0u; cl < 6u; cl++)
         CHECK(rp.LiveDomainMembers[cl] == kT6032BinCounts[cl]);
 
-    /* Dual-die PMGR: valid cpu-perf-state0-index=1 on /arm-io0/pmgr must NOT be
-     * invalidated by a zero/invalid cpu-perf-state0-index on /arm-io1/pmgr. */
+    /* Live T6040 J616s sparse 14-core (UIDs 0..3, 4..8, 10..14) with zeroed
+     * die-id/die-cluster-id placeholders must still resolve {4, 5, 5}. */
+    off = 0u;
+    BeginAdtNode(adt, &off, "device-tree", 0u, 1u);
+    BeginAdtNode(adt, &off, "cpus", 0u, 14u);
+    for (uint32_t i = 0u; i < 14u; i++) {
+        char cname[16];
+        uint32_t uid = kJ616sIds[i];
+        uint32_t cid = (uid < 4u) ? 0u : ((uid < 10u) ? 1u : 2u);
+        snprintf(cname, sizeof(cname), "cpu%u", uid);
+        BeginAdtNode(adt, &off, cname, 4u, 0u);
+        WriteAdtU32Prop(adt, &off, "die-id", 0u);
+        WriteAdtU32Prop(adt, &off, "die-cluster-id", 0u);
+        WriteAdtU32Prop(adt, &off, "cpu-id", uid);
+        WriteAdtU32Prop(adt, &off, "cluster-id", cid);
+    }
+    CHECK(AppleCpuFreqResolveProfileFromAdt(0x6040u, adt, (uint32_t)off, &rp));
+    CHECK(rp.LiveDomainMembers[0] == 4u);
+    CHECK(rp.LiveDomainMembers[1] == 5u);
+    CHECK(rp.LiveDomainMembers[2] == 5u);
+
+    /* Dual-die PMGR isolation:
+     * (a) reversed /arm-io1/pmgr (invalid state0=0) before /arm-io0/pmgr (valid)
+     *     must NOT poison Die 0, and Die 1 falls back cleanly to Die 0's OPPs.
+     * (b) distinct valid OPPs in /arm-io1/pmgr apply specifically to Die 1 domains. */
     {
-        static const uint32_t eKhz[6] = { 1020000u, 1320000u, 1704000u, 2088000u, 2484000u, 2568000u };
-        uint8_t ePairs[6 * 8];
+        static const uint32_t eKhzDie0[6] = { 1020000u, 1320000u, 1704000u, 2088000u, 2484000u, 2568000u };
+        static const uint32_t eKhzDie1[5] = { 1020000u, 1320000u, 1704000u, 2088000u, 2400000u };
+        uint8_t ePairs0[6 * 8];
+        uint8_t ePairs1[5 * 8];
         for (size_t i = 0; i < 6u; i++) {
             size_t o = i * 8u;
-            WriteLe32(ePairs, &o, eKhz[i]);
-            WriteLe32(ePairs, &o, 650u + (uint32_t)i * 25u);
+            WriteLe32(ePairs0, &o, eKhzDie0[i]);
+            WriteLe32(ePairs0, &o, 650u + (uint32_t)i * 25u);
         }
+        for (size_t i = 0; i < 5u; i++) {
+            size_t o = i * 8u;
+            WriteLe32(ePairs1, &o, eKhzDie1[i]);
+            WriteLe32(ePairs1, &o, 650u + (uint32_t)i * 25u);
+        }
+
+        /* (a) /arm-io1 invalid state0 precedes /arm-io0 valid state0 */
+        off = 0u;
+        BeginAdtNode(adt, &off, "device-tree", 0u, 2u);
+        BeginAdtNode(adt, &off, "arm-io1", 0u, 1u);
+        BeginAdtNode(adt, &off, "pmgr", 2u, 0u);
+        WriteAdtU32Prop(adt, &off, "cpu-perf-state0-index", 0u);
+        WriteAdtProp(adt, &off, "voltage-states1-sram", ePairs1, sizeof(ePairs1));
+        BeginAdtNode(adt, &off, "arm-io0", 0u, 1u);
+        BeginAdtNode(adt, &off, "pmgr", 2u, 0u);
+        WriteAdtU32Prop(adt, &off, "cpu-perf-state0-index", 1u);
+        WriteAdtProp(adt, &off, "voltage-states1-sram", ePairs0, sizeof(ePairs0));
+        CHECK(AppleCpuFreqResolveProfileFromAdt(0x6032u, adt, (uint32_t)off, &rp));
+        CHECK((rp.AdtOppDomainMask & (1u << 0)) != 0u);
+        CHECK((rp.AdtOppDomainMask & (1u << 3)) != 0u);
+        CHECK(AppleCpuFreqStateMhz(&rp.Profile, 0u, 6u) == 2568u);
+        CHECK(AppleCpuFreqStateMhz(&rp.Profile, 3u, 6u) == 2568u);
+
+        /* (b) /arm-io1 valid binned OPP table overrides Die 1 independently of Die 0 */
         off = 0u;
         BeginAdtNode(adt, &off, "device-tree", 0u, 2u);
         BeginAdtNode(adt, &off, "arm-io0", 0u, 1u);
         BeginAdtNode(adt, &off, "pmgr", 2u, 0u);
         WriteAdtU32Prop(adt, &off, "cpu-perf-state0-index", 1u);
-        WriteAdtProp(adt, &off, "voltage-states1-sram", ePairs, sizeof(ePairs));
+        WriteAdtProp(adt, &off, "voltage-states1-sram", ePairs0, sizeof(ePairs0));
         BeginAdtNode(adt, &off, "arm-io1", 0u, 1u);
-        BeginAdtNode(adt, &off, "pmgr", 1u, 0u);
-        WriteAdtU32Prop(adt, &off, "cpu-perf-state0-index", 0u); /* invalid on die 1 */
+        BeginAdtNode(adt, &off, "pmgr", 2u, 0u);
+        WriteAdtU32Prop(adt, &off, "cpu-perf-state0-index", 1u);
+        WriteAdtProp(adt, &off, "voltage-states1-sram", ePairs1, sizeof(ePairs1));
         CHECK(AppleCpuFreqResolveProfileFromAdt(0x6032u, adt, (uint32_t)off, &rp));
-        CHECK((rp.AdtOppDomainMask & (1u << 0)) != 0u);
-        CHECK((rp.AdtOppDomainMask & (1u << 3)) != 0u);
+        CHECK(rp.Profile.Domains[0].MaxState == 6u &&
+              AppleCpuFreqStateMhz(&rp.Profile, 0u, 6u) == 2568u);
+        CHECK(rp.Profile.Domains[3].MaxState == 5u &&
+              AppleCpuFreqStateMhz(&rp.Profile, 3u, 5u) == 2400u);
     }
 }
 
