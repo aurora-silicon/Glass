@@ -3675,6 +3675,9 @@ static void FastCheckPortLocked(
     if (Ctx->Profile != NULL && Ctx->Profile->IsT6050ComboPhy) {
         return;
     }
+    if (Port->ProxyUsb4Only && Port->ProxyGaidNeedsWake) {
+        return;
+    }
     uint32_t status = 0u, dataStatus = 0u;
     if (!NT_SUCCESS(Ace3ReadReg(Ctx, Port, ACE3_REG_STATUS, (uint8_t *)&status, 4))) {
         return;
