@@ -23,8 +23,8 @@ class TargetSpec:
     name: str
     description: str
     boot_runner: Path
-    mu_profile_manifest: Path
     mu_build_script: Path
+    mu_firmware_name: str
     m1n1_build_script: Path
     mu_output: Path
     m1n1_output: Path
@@ -116,6 +116,17 @@ class TargetSpec:
             mtp_staging_alias = (0x1800000, 0x10020000000, 0x100000)
             usb4_down_adapter, usb4_lane_adapters, usb4_ports = 4, (1, 2), (0, 1, 2)
 
+        mu_firmware_name = raw.get("mu_firmware_name")
+        if mu_firmware_name is None and schema == "aurora.target.v1":
+            mu_firmware_name = "MACBOOKPROEARLY2023_EFI.fd"
+        if (
+            not isinstance(mu_firmware_name, str)
+            or not mu_firmware_name
+            or Path(mu_firmware_name).name != mu_firmware_name
+            or mu_firmware_name in (".", "..")
+        ):
+            raise RuntimeError("target manifest mu_firmware_name must be a bare file name")
+
         acceptance = raw.get("acceptance_candidates", {}).get("left_usb3_only")
         left_usb3_acceptance = None
         if acceptance is not None:
@@ -140,8 +151,8 @@ class TargetSpec:
             name=raw["name"],
             description=raw["description"],
             boot_runner=relative(config.drivers, "boot_runner"),
-            mu_profile_manifest=relative(config.mu, "mu_profile_manifest"),
             mu_build_script=relative(config.mu, "mu_build_script"),
+            mu_firmware_name=mu_firmware_name,
             m1n1_build_script=(
                 relative(config.m1n1, "m1n1_build_script")
                 if schema == "aurora.target.v2"
