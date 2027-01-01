@@ -29,6 +29,7 @@
 #define KBD_AUTO_TICK_MS          250u
 #define KBD_AUTO_FADE_TICK_MS     40u
 #define KBD_AUTO_IDLE_POLL_MS     100u
+#define KBD_AUTO_REST_POLL_MS     1000u   /* the light is off and stays off */
 #define KBD_AUTO_FADE_MS          600u
 #define KBD_AUTO_SMOOTH_S         2.0
 #define KBD_AUTO_HOLD_RATIO       4.0
@@ -104,7 +105,9 @@ typedef struct KBD_AUTO_STATE {
     bool dimmed;
     bool dim_shown;
     bool was_dark;
+    bool dark_lit;          /* the light was on when the dark began; kept until it is back */
     double dark_elapsed_s;
+    uint32_t start_level;   /* what to keep until the sensor has answered once */
 
     bool wake_grace;
     double wake_elapsed_s;

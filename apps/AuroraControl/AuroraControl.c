@@ -129,8 +129,9 @@ static const PROPERTYKEY kSensorDataLightLevelLux = {
     2u
 };
 
-/* Room light changes slowly, and the controller smooths it over 2 s. */
-#define KBL_ALS_POLL_MS        1000u
+/* Room light changes slowly, and the controller smooths it over 2 s. A little less than
+ * KBD_AUTO_REST_POLL_MS, so that a timer that comes early does not skip a reading. */
+#define KBL_ALS_POLL_MS        900u
 /* While the light rests at its idle level only the input time is looked at. */
 #define KBL_IDLE_FULL_STEP_MS  1000u
 
@@ -415,7 +416,8 @@ KblOpenTransient(DWORD Access)
         gKblPath, Access,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) {
+    /* Refused is not gone: the path is still right, and the next step may try again. */
+    if (h == INVALID_HANDLE_VALUE && GetLastError() != ERROR_ACCESS_DENIED) {
         gKblPath[0] = L'\0';
         gKblLastEnumMs = now;
     }
@@ -1358,7 +1360,7 @@ PollTelemetry(void)
         } else if (gSnap.SmcOk) {
             swprintf(gNid.szTip, 128, L"Aurora Control | Die %.1f\x00B0C | %.1fW | KBL %u%%",
                      gSnap.TDie, gSnap.PowerSysW,
-                     gSnap.KblOk ? ((gSnap.KblVal * 100u + 127u) / gSnap.KblMax) : 0u);
+                     gSnap.KblOk ? ((gSnap.KblVal * 100u + gSnap.KblMax / 2u) / gSnap.KblMax) : 0u);
         } else {
             wcscpy(gNid.szTip, L"Aurora Control (Apple Silicon)");
         }

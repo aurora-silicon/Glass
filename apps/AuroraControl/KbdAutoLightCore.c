@@ -147,6 +147,8 @@ void kbd_auto_set_enabled(KBD_AUTO_STATE *st, bool enabled)
         st->hold_has_lux = false;
         st->dimmed = false;
         st->dim_shown = false;
+        st->was_dark = false;
+        st->dark_lit = false;
         st->keepalive_elapsed_s = KBD_AUTO_KEEPALIVE_S;
     }
     st->enabled = enabled;
@@ -166,6 +168,7 @@ void kbd_auto_manual_set(KBD_AUTO_STATE *st, uint32_t brightness)
     st->last_write_failed = false;
     st->dimmed = false;
     st->dim_shown = false;
+    st->dark_lit = false;
     st->wake_grace = false;
 
     if (clamped == 0u) {
@@ -192,7 +195,8 @@ static double effective_idle_s(KBD_AUTO_STATE *st, uint32_t idle_ms,
                                double smooth_dt)
 {
     if (st->wake_grace) {
-        if (idle_ms < st->wake_idle_anchor_ms) {
+        /* Steady input can show the same small number at every step. */
+        if (idle_ms < st->wake_idle_anchor_ms || idle_ms < KBD_AUTO_TICK_MS) {
             st->wake_grace = false;
         } else {
             st->wake_elapsed_s += smooth_dt;
@@ -254,6 +258,7 @@ void kbd_auto_step(KBD_AUTO_STATE *st, const KBD_AUTO_INPUT *in,
     if (!st->enabled) {
         st->initialized = true;
         st->written = cur;
+        st->start_level = cur;
         out->mode = KBD_AUTO_MODE_DISABLED;
         out->target_brightness = cur;
         return;
@@ -284,6 +289,8 @@ void kbd_auto_step(KBD_AUTO_STATE *st, const KBD_AUTO_INPUT *in,
     if (!st->initialized) {
         st->initialized = true;
         st->written = cur;
+        if (!st->dimmed && !st->was_dark)
+            st->start_level = cur;
     }
 
     /* Anchor a hold taken before the first ALS reading, and release on >4x lux swing. */
@@ -312,6 +319,8 @@ void kbd_auto_step(KBD_AUTO_STATE *st, const KBD_AUTO_INPUT *in,
            (in->display_off && st->dark_elapsed_s >= KBD_AUTO_DISPLAY_OFF_S);
     if (st->was_dark && !dark)
         start_wake_grace(st, in->idle_ms);
+    if (!st->was_dark && dark && (st->written > 0u || st->dimmed))
+        st->dark_lit = true;
     st->was_dark = dark;
 
     idle = (st->cfg.idle_s > 0.0) &&
@@ -329,15 +338,17 @@ void kbd_auto_step(KBD_AUTO_STATE *st, const KBD_AUTO_INPUT *in,
         target = st->hold_level;
         out->mode = KBD_AUTO_MODE_HOLD;
     } else if (st->has_lux) {
-        bool was_lit = (st->written > 0u) || st->dimmed;
+        bool was_lit = (st->written > 0u) || st->dimmed || st->dark_lit;
 
         target = kbd_auto_level(&st->cfg, st->log_lux, was_lit,
                                 st->max_brightness);
+        if (target == 0u || st->written > 0u)
+            st->dark_lit = false;
         automatic = true;
         out->mode = KBD_AUTO_MODE_AUTO;
     } else {
-        /* No valid ALS reading yet: preserve current level unless idle/dark. */
-        target = st->written;
+        /* No valid ALS reading yet: the level found at the start, also after idle/dark. */
+        target = st->start_level;
         out->mode = KBD_AUTO_MODE_WAITING_ALS;
     }
 
@@ -396,8 +407,13 @@ void kbd_auto_step(KBD_AUTO_STATE *st, const KBD_AUTO_INPUT *in,
             st->dim_shown = false;
         }
         out->want_fast_tick = false;
+        /*
+         * Off and staying off (dark, switched off, bright room): only a reading of
+         * the room, a key or an event changes that, so do not keep the driver busy.
+         */
         out->next_poll_ms = st->dimmed ? KBD_AUTO_IDLE_POLL_MS
-                                       : KBD_AUTO_TICK_MS;
+                            : st->written == 0u ? KBD_AUTO_REST_POLL_MS
+                                                : KBD_AUTO_TICK_MS;
     }
 
     /*
@@ -453,9 +469,10 @@ bool kbd_auto_release_level(const KBD_AUTO_STATE *st, uint32_t *level_out)
     if (st->hold)
         level = st->hold_level;
     else if (st->has_lux)
-        level = kbd_auto_level(&st->cfg, st->log_lux, true, st->max_brightness);
+        level = kbd_auto_level(&st->cfg, st->log_lux, st->dimmed || st->dark_lit,
+                               st->max_brightness);
     else
-        return false;
+        level = st->start_level;
     if (level == st->written)
         return false;
     *level_out = level;

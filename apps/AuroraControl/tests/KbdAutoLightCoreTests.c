@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * Host tests for KbdAutoLightCore: covers failure modes K1-K13, K15, K16,
- * and K18, K19 listed in apps/AuroraControl/FAILURE-MODES-kbd-auto-light.md.
+ * K18, K19 and K21-K24 listed in apps/AuroraControl/FAILURE-MODES-kbd-auto-light.md.
  */
 
 #include "../KbdAutoLightCore.h"
@@ -9,6 +9,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static int g_failures = 0;
 
@@ -521,6 +522,122 @@ static void test_k19_release_level(void)
               !kbd_auto_release_level(&st, NULL), "NULL is refused");
 }
 
+/* K21: off and staying off asks for a slow step; anything else does not */
+static void test_k21_rest_poll(void)
+{
+    KBD_AUTO_CONFIG cfg = kbd_auto_default_config();
+    KBD_AUTO_STATE st;
+    KBD_AUTO_OUTPUT out;
+    uint32_t hw = 0u;
+
+    (void)kbd_auto_init(&st, &cfg, 255u, true);
+    settle(&st, &hw, 1.0, 0u, false, false, 60);
+    out = run_step(&st, &hw, 0.25, true, 1.0, 300u, false, false, false);
+    CHECK(hw > 0u && out.next_poll_ms == KBD_AUTO_TICK_MS, "lit: normal step");
+
+    settle(&st, &hw, 1.0, 0u, true, false, 60);
+    out = run_step(&st, &hw, 0.25, false, 0.0, 0u, true, false, false);
+    CHECK(hw == 0u && out.mode == KBD_AUTO_MODE_DARK && !out.write_needed &&
+              out.next_poll_ms == KBD_AUTO_REST_POLL_MS, "dark: slow step");
+    out = run_step(&st, &hw, 1.0, true, 1.0, 0u, false, false, false);
+    CHECK(out.write_needed && out.next_poll_ms == KBD_AUTO_FADE_TICK_MS,
+          "lid open: fades at once");
+
+    kbd_auto_manual_set(&st, 0u);
+    hw = 0u;
+    out = run_step(&st, &hw, 0.25, true, 1.0, 300u, false, false, false);
+    CHECK(out.mode == KBD_AUTO_MODE_OFF_LATCH &&
+              out.next_poll_ms == KBD_AUTO_REST_POLL_MS, "switched off: slow step");
+}
+
+/* K22: a light that was on comes back after dark between on_lux and off_lux */
+static void test_k22_lit_across_dark(void)
+{
+    KBD_AUTO_CONFIG cfg = kbd_auto_default_config();
+    KBD_AUTO_STATE st;
+    KBD_AUTO_INPUT in;
+    KBD_AUTO_OUTPUT out;
+    uint32_t hw = 0u, before, level = 999u;
+
+    (void)kbd_auto_init(&st, &cfg, 255u, true);
+    settle(&st, &hw, 30.0, 0u, false, false, 100);
+    settle(&st, &hw, 90.0, 0u, false, false, 100);
+    before = hw;
+    CHECK(before > 0u, "on below on_lux stays on at 90 lx");
+    settle(&st, &hw, 90.0, 0u, true, false, 60);
+    CHECK(hw == 0u, "lid closed: dark");
+    CHECK(kbd_auto_release_level(&st, &level) && level > 0u, "closing puts the light back");
+
+    /* The first write after the dark fails; the next one must still be asked for. */
+    memset(&in, 0, sizeof(in));
+    in.dt_s = 0.25;
+    in.has_lux = true;
+    in.lux = 90.0;
+    kbd_auto_step(&st, &in, &out);
+    CHECK(out.write_needed, "asks for the light");
+    kbd_auto_commit_write(&st, false);
+    settle(&st, &hw, 90.0, 0u, false, false, 60);
+    CHECK(hw > 0u && hw + st.deadband > before && hw < before + st.deadband,
+          "lid open: the light is back");
+
+    /* The same through an idle dim: dimmed counts as on. */
+    settle(&st, &hw, 90.0, 40000u, false, false, 60);
+    CHECK(hw == 0u && st.dimmed, "idle: dimmed");
+    settle(&st, &hw, 90.0, 40000u, false, true, 60);
+    settle(&st, &hw, 90.0, 0u, false, false, 60);
+    CHECK(hw > 0u && hw + st.deadband > before && hw < before + st.deadband,
+          "display off after idle, then on: the light is back");
+
+    /* And a light that was off stays off. */
+    settle(&st, &hw, 300.0, 0u, false, false, 100);
+    settle(&st, &hw, 90.0, 0u, false, false, 100);
+    CHECK(hw == 0u, "off above off_lux stays off at 90 lx");
+    settle(&st, &hw, 90.0, 0u, true, false, 60);
+    CHECK(!kbd_auto_release_level(&st, &level), "nothing to put back");
+    settle(&st, &hw, 90.0, 0u, false, false, 60);
+    CHECK(hw == 0u, "off before the dark: off after it");
+}
+
+/* K23: no sensor reading at all: idle and dark still give the light back */
+static void test_k23_no_sensor(void)
+{
+    KBD_AUTO_CONFIG cfg = kbd_auto_default_config();
+    KBD_AUTO_STATE st;
+    uint32_t hw = 140u, level = 999u;
+    int i;
+
+    (void)kbd_auto_init(&st, &cfg, 255u, true);
+    for (i = 0; i < 40; i++)
+        (void)run_step(&st, &hw, 0.25, false, 0.0, 40000u, false, false, false);
+    CHECK(hw == 0u && st.dimmed, "idle: dimmed");
+    CHECK(kbd_auto_release_level(&st, &level) && level == 140u, "closing puts it back");
+    for (i = 0; i < 40; i++)
+        (void)run_step(&st, &hw, 0.25, false, 0.0, 300u, false, false, false);
+    CHECK(hw == 140u, "input: the light is back");
+    for (i = 0; i < 40; i++)
+        (void)run_step(&st, &hw, 0.25, false, 0.0, 300u, true, false, false);
+    CHECK(hw == 0u, "lid closed: dark");
+    for (i = 0; i < 40; i++)
+        (void)run_step(&st, &hw, 0.25, false, 0.0, 300u, false, false, false);
+    CHECK(hw == 140u, "lid open: the light is back");
+}
+
+/* K24: steady input after a wake (idle time 0 at every step) is not idle */
+static void test_k24_steady_input_after_wake(void)
+{
+    KBD_AUTO_CONFIG cfg = kbd_auto_default_config();
+    KBD_AUTO_STATE st;
+    uint32_t hw = 0u;
+    int i;
+
+    (void)kbd_auto_init(&st, &cfg, 255u, true);
+    settle(&st, &hw, 1.0, 0u, false, false, 60);
+    (void)run_step(&st, &hw, 0.25, true, 1.0, 0u, false, false, true);
+    for (i = 0; i < 200; i++)
+        (void)run_step(&st, &hw, 0.25, true, 1.0, 0u, false, false, false);
+    CHECK(hw == 128u && !st.dimmed, "50 s of typing after a wake keep the light on");
+}
+
 int main(void)
 {
     test_k1_config_and_bounds();
@@ -537,6 +654,10 @@ int main(void)
     test_k16_tick_wrap();
     test_k18_slow_sensor();
     test_k19_release_level();
+    test_k21_rest_poll();
+    test_k22_lit_across_dark();
+    test_k23_no_sensor();
+    test_k24_steady_input_after_wake();
 
     if (g_failures != 0) {
         fprintf(stderr, "KbdAutoLightCore: %d FAILED\n", g_failures);
