@@ -122,8 +122,9 @@ typedef struct _IDD_ADAPTER_CTX {
     IDDCX_ADAPTER Adapter;
     HANDLE        PresenceStopEvent;
     HANDLE        PresenceThread;
-    volatile LONG AdapterInitInFlight;
-    volatile LONG AdapterInitSucceeded;
+    LONG          AdapterInitInFlight;
+    LONG          AdapterInitSucceeded;
+    UINT32        AdapterInitGen;
     IDD_PORT_CTX  Ports[IDD_PORT_COUNT];   /* used in the adapter object's context only */
 } IDD_ADAPTER_CTX, *PIDD_ADAPTER_CTX;
 
@@ -164,6 +165,8 @@ typedef struct _IDD_MODE_CACHE {
 
 static SRWLOCK g_ModeCacheLock = SRWLOCK_INIT;
 static IDD_MODE_CACHE g_ModeCache[IDD_PORT_COUNT];
+static SRWLOCK g_AdapterStateLock = SRWLOCK_INIT;
+static volatile WDFDEVICE g_IddWdfDevice = NULL;
 
 static HANDLE OpenPort(UINT32 Port)
 {
@@ -1248,23 +1251,41 @@ static NTSTATUS IddEvtAdapterInitFinished(
     _In_ const IDARG_IN_ADAPTER_INIT_FINISHED *pInArgs)
 {
     PIDD_ADAPTER_CTX ACtx = IddGetAdapterCtx(AdapterObject);
-    PIDD_ADAPTER_CTX DevCtx = (ACtx != NULL && ACtx->WdfDevice != NULL)
-        ? IddGetAdapterCtx(ACtx->WdfDevice)
-        : NULL;
+    PIDD_ADAPTER_CTX DevCtx = NULL;
+    WDFDEVICE WdfDev = NULL;
     UINT32 i;
+
+    AcquireSRWLockExclusive(&g_AdapterStateLock);
+    if (ACtx != NULL && ACtx->WdfDevice != NULL) {
+        WdfDev = ACtx->WdfDevice;
+    } else {
+        WdfDev = g_IddWdfDevice;
+        if (ACtx != NULL && WdfDev != NULL) {
+            ACtx->WdfDevice = WdfDev;
+        }
+    }
+    if (WdfDev != NULL) {
+        DevCtx = IddGetAdapterCtx(WdfDev);
+    }
 
     if (!NT_SUCCESS(pInArgs->AdapterInitStatus)) {
         if (DevCtx != NULL) {
             DevCtx->Adapter = NULL;
-            InterlockedExchange(&DevCtx->AdapterInitInFlight, 0);
+            DevCtx->AdapterInitInFlight = 0;
+            DevCtx->AdapterInitSucceeded = 0;
         }
+        ReleaseSRWLockExclusive(&g_AdapterStateLock);
         return pInArgs->AdapterInitStatus;
     }
 
     ACtx->Adapter = AdapterObject;
     if (DevCtx != NULL) {
-        InterlockedExchange(&DevCtx->AdapterInitSucceeded, 1);
+        DevCtx->Adapter = AdapterObject;
+        DevCtx->AdapterInitSucceeded = 1;
+        DevCtx->AdapterInitInFlight = 0;
     }
+    ReleaseSRWLockExclusive(&g_AdapterStateLock);
+
     for (i = 0; i < IDD_PORT_COUNT; i++) {
         ACtx->Ports[i].Port = i;
         ACtx->Ports[i].Adapter = AdapterObject;
@@ -1740,14 +1761,26 @@ static NTSTATUS StartIddAdapter(_Inout_ PIDD_ADAPTER_CTX DevCtx)
     IDARG_IN_ADAPTER_INIT InitIn;
     IDARG_OUT_ADAPTER_INIT InitOut;
     WDF_OBJECT_ATTRIBUTES Attr;
+    WDFDEVICE WdfDev;
+    UINT32 StartGen;
     NTSTATUS Status;
 
-    if (DevCtx == NULL || DevCtx->WdfDevice == NULL) {
+    if (DevCtx == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (DevCtx->Adapter != NULL) {
+
+    AcquireSRWLockExclusive(&g_AdapterStateLock);
+    WdfDev = DevCtx->WdfDevice;
+    if (WdfDev == NULL) {
+        ReleaseSRWLockExclusive(&g_AdapterStateLock);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (DevCtx->Adapter != NULL || DevCtx->AdapterInitSucceeded != 0) {
+        ReleaseSRWLockExclusive(&g_AdapterStateLock);
         return STATUS_SUCCESS;
     }
+    StartGen = DevCtx->AdapterInitGen;
+    ReleaseSRWLockExclusive(&g_AdapterStateLock);
 
     memset(&Caps, 0, sizeof(Caps));
     Caps.Size = sizeof(Caps);
@@ -1765,7 +1798,7 @@ static NTSTATUS StartIddAdapter(_Inout_ PIDD_ADAPTER_CTX DevCtx)
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attr, IDD_ADAPTER_CTX);
     Attr.EvtCleanupCallback = IddEvtAdapterCleanup;
     memset(&InitIn, 0, sizeof(InitIn));
-    InitIn.WdfDevice = DevCtx->WdfDevice;
+    InitIn.WdfDevice = WdfDev;
     InitIn.pCaps = &Caps;
     InitIn.ObjectAttributes = &Attr;
 
@@ -1773,12 +1806,21 @@ static NTSTATUS StartIddAdapter(_Inout_ PIDD_ADAPTER_CTX DevCtx)
     Status = IddCxAdapterInitAsync(&InitIn, &InitOut);
     IddTraceHex("StartIddAdapter: IddCxAdapterInitAsync=", (UINT32)Status);
     if (NT_SUCCESS(Status)) {
-        /* The adapter object's context is populated in EvtIddCxAdapterInitFinished. */
-        PIDD_ADAPTER_CTX AdapterObjCtx = IddGetAdapterCtx(InitOut.AdapterObject);
-        if (AdapterObjCtx != NULL) {
-            AdapterObjCtx->WdfDevice = DevCtx->WdfDevice;
+        AcquireSRWLockExclusive(&g_AdapterStateLock);
+        if (DevCtx->AdapterInitGen == StartGen &&
+            (DevCtx->AdapterInitInFlight != 0 || DevCtx->AdapterInitSucceeded != 0)) {
+            /* The adapter object's context is populated in EvtIddCxAdapterInitFinished. */
+            PIDD_ADAPTER_CTX AdapterObjCtx = IddGetAdapterCtx(InitOut.AdapterObject);
+            if (AdapterObjCtx != NULL) {
+                AdapterObjCtx->WdfDevice = WdfDev;
+            }
+            DevCtx->Adapter = InitOut.AdapterObject;
+        } else {
+            /* IddEvtAdapterInitFinished already failed before IddCxAdapterInitAsync returned;
+             * do not overwrite DevCtx->Adapter with the failed adapter handle. */
+            Status = STATUS_UNSUCCESSFUL;
         }
-        DevCtx->Adapter = InitOut.AdapterObject;
+        ReleaseSRWLockExclusive(&g_AdapterStateLock);
     }
     return Status;
 }
@@ -1810,9 +1852,14 @@ static DWORD WINAPI PresenceMonitorThreadProc(LPVOID Param)
 
     while (WaitForSingleObject(DevCtx->PresenceStopEvent, Wait) == WAIT_TIMEOUT) {
         BOOL AnyOnline = FALSE;
+        BOOL NeedStart = FALSE;
+        BOOL InitDone = FALSE;
         Wait = 250u;
 
-        if (InterlockedCompareExchange(&DevCtx->AdapterInitSucceeded, 0, 0) != 0) {
+        AcquireSRWLockExclusive(&g_AdapterStateLock);
+        InitDone = (DevCtx->AdapterInitSucceeded != 0);
+        ReleaseSRWLockExclusive(&g_AdapterStateLock);
+        if (InitDone) {
             break;
         }
 
@@ -1822,13 +1869,26 @@ static DWORD WINAPI PresenceMonitorThreadProc(LPVOID Param)
             }
         }
 
-        if (AnyOnline &&
-            DevCtx->Adapter == NULL &&
-            InterlockedCompareExchange(&DevCtx->AdapterInitInFlight, 1, 0) == 0) {
-            if (!NT_SUCCESS(StartIddAdapter(DevCtx))) {
-                InterlockedExchange(&DevCtx->AdapterInitInFlight, 0);
-                Wait = 1000u;
+        if (AnyOnline) {
+            AcquireSRWLockExclusive(&g_AdapterStateLock);
+            if (DevCtx->Adapter == NULL &&
+                DevCtx->AdapterInitInFlight == 0 &&
+                DevCtx->AdapterInitSucceeded == 0) {
+                DevCtx->AdapterInitInFlight = 1;
+                DevCtx->AdapterInitGen++;
+                NeedStart = TRUE;
             }
+            ReleaseSRWLockExclusive(&g_AdapterStateLock);
+        }
+
+        if (NeedStart && !NT_SUCCESS(StartIddAdapter(DevCtx))) {
+            AcquireSRWLockExclusive(&g_AdapterStateLock);
+            if (DevCtx->AdapterInitSucceeded == 0) {
+                DevCtx->Adapter = NULL;
+                DevCtx->AdapterInitInFlight = 0;
+            }
+            ReleaseSRWLockExclusive(&g_AdapterStateLock);
+            Wait = 1000u;
         }
     }
 
@@ -1884,11 +1944,15 @@ static NTSTATUS IddEvtDeviceD0Exit(
     _In_ WDF_POWER_DEVICE_STATE TargetState)
 {
     PIDD_ADAPTER_CTX ACtx = IddGetAdapterCtx(Device);
+    IDDCX_ADAPTER Adapter = NULL;
     UNREFERENCED_PARAMETER(TargetState);
     if (ACtx != NULL) {
         StopPresenceMonitorThread(ACtx);
-        if (ACtx->Adapter != NULL) {
-            PIDD_ADAPTER_CTX AdapterObjCtx = IddGetAdapterCtx(ACtx->Adapter);
+        AcquireSRWLockExclusive(&g_AdapterStateLock);
+        Adapter = ACtx->Adapter;
+        ReleaseSRWLockExclusive(&g_AdapterStateLock);
+        if (Adapter != NULL) {
+            PIDD_ADAPTER_CTX AdapterObjCtx = IddGetAdapterCtx(Adapter);
             if (AdapterObjCtx != NULL) {
                 StopHotplugThreads(AdapterObjCtx);
             }
@@ -1900,6 +1964,11 @@ static NTSTATUS IddEvtDeviceD0Exit(
 static VOID IddEvtDeviceCleanup(_In_ WDFOBJECT Object)
 {
     PIDD_ADAPTER_CTX ACtx = IddGetAdapterCtx(Object);
+    AcquireSRWLockExclusive(&g_AdapterStateLock);
+    if (g_IddWdfDevice == (WDFDEVICE)Object) {
+        g_IddWdfDevice = NULL;
+    }
+    ReleaseSRWLockExclusive(&g_AdapterStateLock);
     if (ACtx != NULL) {
         StopPresenceMonitorThread(ACtx);
     }
@@ -1910,12 +1979,18 @@ static NTSTATUS IddEvtDeviceD0Entry(
     _In_ WDF_POWER_DEVICE_STATE PreviousState)
 {
     PIDD_ADAPTER_CTX ACtx = IddGetAdapterCtx(Device);
+    IDDCX_ADAPTER Adapter = NULL;
+    LONG InitSucceeded = 0;
 
     UNREFERENCED_PARAMETER(PreviousState);
 
     IddTrace("D0Entry: enter");
-    if (ACtx->Adapter != NULL) {
-        PIDD_ADAPTER_CTX AdapterObjCtx = IddGetAdapterCtx(ACtx->Adapter);
+    AcquireSRWLockExclusive(&g_AdapterStateLock);
+    Adapter = ACtx->Adapter;
+    InitSucceeded = ACtx->AdapterInitSucceeded;
+    ReleaseSRWLockExclusive(&g_AdapterStateLock);
+    if (Adapter != NULL && InitSucceeded != 0) {
+        PIDD_ADAPTER_CTX AdapterObjCtx = IddGetAdapterCtx(Adapter);
         if (AdapterObjCtx != NULL) {
             StartHotplugThreads(AdapterObjCtx);
         }
@@ -1971,7 +2046,18 @@ static NTSTATUS IddEvtDeviceAdd(
     memset(ACtx, 0, sizeof(*ACtx));
     ACtx->WdfDevice = Device;
 
+    AcquireSRWLockExclusive(&g_AdapterStateLock);
+    g_IddWdfDevice = Device;
+    ReleaseSRWLockExclusive(&g_AdapterStateLock);
+
     Status = IddCxDeviceInitialize(Device);
+    if (!NT_SUCCESS(Status)) {
+        AcquireSRWLockExclusive(&g_AdapterStateLock);
+        if (g_IddWdfDevice == Device) {
+            g_IddWdfDevice = NULL;
+        }
+        ReleaseSRWLockExclusive(&g_AdapterStateLock);
+    }
     IddTrace(NT_SUCCESS(Status) ? "EvtDeviceAdd: OK" : "EvtDeviceAdd: IddCxDeviceInitialize FAILED");
     return Status;
 }
