@@ -450,7 +450,8 @@ KblGet(UINT32 *OutVal, UINT32 *OutMax)
 static BOOL
 KblSet(UINT32 Val)
 {
-    APPLE_KBL_BRIGHTNESS b = { Val, 255u };
+    UINT32 maxv = gSnap.KblMax ? gSnap.KblMax : 255u;
+    APPLE_KBL_BRIGHTNESS b = { Val, maxv };
     DWORD ret = 0;
     HANDLE h = KblOpenTransient(GENERIC_READ | GENERIC_WRITE);
     BOOL ok;
@@ -472,6 +473,8 @@ KblSet(UINT32 Val)
         if (b.MaxBrightness != 0u)
             gSnap.KblMax = b.MaxBrightness;
     }
+    if (gSnap.KblMax == 0u)
+        gSnap.KblMax = maxv;
     return TRUE;
 }
 
@@ -1711,6 +1714,7 @@ SetKblPercent(int pct)
     UINT32 raw = (UINT32)((pct * (int)maxv + 50) / 100);
     if (KblSet(raw) && gKblAutoInit) {
         kbd_auto_manual_set(&gKblAuto, gSnap.KblVal);
+        gKblIdleAtRest = FALSE;
         gKblAutoMode = gKblAutoEnabled
             ? ((gSnap.KblVal == 0u) ? KBD_AUTO_MODE_OFF_LATCH : KBD_AUTO_MODE_HOLD)
             : KBD_AUTO_MODE_DISABLED;
