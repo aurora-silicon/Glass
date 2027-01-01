@@ -124,8 +124,8 @@ LEGACY_PARITY_NOT_RUN="legacy J414s backing-pool parity: not run, not part of th
 # What a complete run is. A run that does less is a failure, not a pass. The
 # legacy J414s backing-pool parity suite is one more plain suite, counted only
 # when --m1n1-git asks for it (below, after the arguments).
-EXPECTED_PLAIN=38
-EXPECTED_SANITIZE=37
+EXPECTED_PLAIN=39
+EXPECTED_SANITIZE=38
 EXPECTED_SAFETY=2
 
 script_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
