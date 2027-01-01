@@ -266,9 +266,10 @@ W11. A stop, a remove, or a start that failed leaves the thread or the gate's
     callback behind, or stays down for good: the callback is taken back, the
     thread joined, the session opened, then the role left; in that order, and
     without DeviceLock while waiting.
-W12. The knob is off, there is no hypervisor, no power plug-in, or one of
-    another gate version: nothing is held and the role never votes, so the
-    SoC does not sleep. Without the knob nothing of this is started.
+W12. The knob is off (0, or absent where Aura does not sleep the SoC), there
+    is no hypervisor, no power plug-in, or one of another gate version:
+    nothing is held and the role never votes, so the SoC does not sleep. With
+    the knob off nothing of this is started.
 W13. The journal is written to the disk for every hold: holds are counted,
     only a restart or a loss is journalled.
 W14. A shutdown or a fatal stop of the GPU while held stops coprocessors of a

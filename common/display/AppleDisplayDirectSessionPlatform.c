@@ -76,7 +76,7 @@ typedef struct _DIRECT_SESSION_CONTEXT {
     ULONG S2rDartChecks;
     ULONG S2rDartVerdict;    /* (dart << 16) | (verdict << 8) | sid; dart 1 dcp, 2 disp0 */
     ULONG S2rDartStray;      /* S4 streams: dcp DART 23/24 | disp0 DART 0/16 */
-    /* Failure model S8-S12: the DCP role's SoC sleep vote (DcpSocSleep=1). */
+    /* Failure model S8-S12: the DCP role's SoC sleep vote (DcpSocSleep). */
     BOOLEAN S2rVoteEnabled;
     APPLE_SOC_SLEEP_MEMBER S2rMember;
     PCALLBACK_OBJECT S2rGateObject;
@@ -1257,8 +1257,8 @@ static NTSTATUS J813sOpenParamsKey(ACCESS_MASK Access, PHANDLE OutKey)
     return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
-/* A DWORD under the AppleAgxWddm/AppleDisplay Parameters key; absent or not a DWORD: DefaultVal. */
-static BOOLEAN J813sReadParamFlagDefault(PCWSTR ValueName, BOOLEAN DefaultVal)
+/* Read a DWORD under the AppleAgxWddm/AppleDisplay Parameters key; returns TRUE iff present. */
+static BOOLEAN J813sReadParamDword(PCWSTR ValueName, PULONG OutValue)
 {
     UNICODE_STRING Name;
     HANDLE Key = NULL;
@@ -1267,25 +1267,31 @@ static BOOLEAN J813sReadParamFlagDefault(PCWSTR ValueName, BOOLEAN DefaultVal)
     ULONG Bytes = 0;
     NTSTATUS Status;
 
+    if (OutValue != NULL)
+        *OutValue = 0u;
     Status = J813sOpenParamsKey(KEY_QUERY_VALUE, &Key);
     if (!NT_SUCCESS(Status))
-        return DefaultVal;
+        return FALSE;
     RtlInitUnicodeString(&Name, ValueName);
     Status = ZwQueryValueKey(Key, &Name, KeyValuePartialInformation, Buf,
                              sizeof(Buf), &Bytes);
     ZwClose(Key);
     if (NT_SUCCESS(Status) && Info->Type == REG_DWORD &&
         Info->DataLength == sizeof(ULONG)) {
-        ULONG Val = 0;
-        RtlCopyMemory(&Val, Info->Data, sizeof(ULONG));
-        return Val != 0u;
+        if (OutValue != NULL)
+            RtlCopyMemory(OutValue, Info->Data, sizeof(ULONG));
+        return TRUE;
     }
-    return DefaultVal;
+    return FALSE;
 }
 
-static BOOLEAN J813sReadParamFlag(PCWSTR ValueName)
+/* A DWORD under the AppleAgxWddm/AppleDisplay Parameters key; absent or not a DWORD: DefaultVal. */
+static BOOLEAN J813sReadParamFlagDefault(PCWSTR ValueName, BOOLEAN DefaultVal)
 {
-    return J813sReadParamFlagDefault(ValueName, FALSE);
+    ULONG Val = 0;
+    if (J813sReadParamDword(ValueName, &Val))
+        return Val != 0u;
+    return DefaultVal;
 }
 
 static BOOLEAN J813sReadS2rEnableFlag(VOID)
@@ -1599,16 +1605,21 @@ static VOID J813sS2rGateCallback(PVOID Context, PVOID Argument1, PVOID Argument2
     AppleSocSleepMemberQuery(&C->S2rMember, (APPLE_SOC_SLEEP_GATE *)Argument2);
 }
 
-/* S12: only with the S2R power-down on and DcpSocSleep=1. Whatever fails
+/* S12: only with the S2R power-down on and DcpSocSleep on (absent: as Aura
+ * says, gate failure mode 30). Whatever fails
  * leaves the role without a vote and the display as it was. PASSIVE_LEVEL. */
 static VOID J813sS2rGateOpen(PDIRECT_SESSION_CONTEXT C)
 {
     APPLE_SOC_SLEEP_GATE *Gate = NULL;
     OBJECT_ATTRIBUTES Attr;
     UNICODE_STRING Name;
+    ULONG Value = 0u;
+    BOOLEAN Present;
 
-    if (!C->S2rEnabled || C->S2rVoteEnabled ||
-        !J813sReadParamFlag(L"DcpSocSleep"))
+    if (!C->S2rEnabled || C->S2rVoteEnabled)
+        return;
+    Present = J813sReadParamDword(L"DcpSocSleep", &Value);
+    if (!AppleSocSleepShouldEnable(Present, Value, AppleSocSleepQueryAuraCaps()))
         return;
     AppleSocSleepMemberInit(&C->S2rMember, APPLE_SOC_ROLE_DCP);
     RtlInitUnicodeString(&Name, APPLE_SOC_SLEEP_GATE_CALLBACK_NAME);

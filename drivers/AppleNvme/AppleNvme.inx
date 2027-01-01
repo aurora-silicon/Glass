@@ -10,7 +10,7 @@ Provider = %ProviderName%
 ; kernel debugger. The .sys bytes change, so the version must move -- dism
 ; keeps the old image when the DriverVer matches, and this project has already
 ; shipped two different AppleDart.sys files under one version.
-DriverVer = 01/01/2027,0.27.14.1
+DriverVer = 01/01/2027,0.27.14.2
 CatalogFile = AppleNvme.cat
 PnpLockdown = 1
 

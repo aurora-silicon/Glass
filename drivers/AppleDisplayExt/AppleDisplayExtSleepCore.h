@@ -47,8 +47,9 @@
  * D9.  The D0 exit (hibernate, shutdown) while held. The park stops the worker first, then leaves
  *      the hold itself (no other owner runs then), then drops the session as before.
  * D10. Twice in a row. A hold while held, or a release while not held, does nothing.
- * D11. Unproven on this hardware. The DcpExtSocSleep driver parameter turns it on; without it no
- *      engine holds and the roles never vote, so the SoC never sleeps: as before.
+ * D11. A Mac whose Aura never sleeps the SoC, or a user who does not want it. On only where Aura
+ *      is set up for it, or as the driver parameter DcpExtSocSleep says (gate failure mode 30).
+ *      Off: no engine holds and the roles never vote, so the SoC never sleeps: as before.
  * D12. The AV audio side. A held engine has no sink, so AppleDpAudio has nothing to play; its power
  *      hold request still ends the hold (D5) and keeps the next hold back for that round.
  *
