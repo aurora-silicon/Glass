@@ -52,6 +52,7 @@ struct apple_pmp_dart_alloc {
     uint64_t  dva;
     size_t    alloc_size; /* rounded up to 16 KiB */
     size_t    req_size;
+    bool      mapped; /* `va` is a mapping of a buffer an earlier driver allocated */
 };
 
 struct apple_pmp_dart {
@@ -81,6 +82,45 @@ struct apple_pmp_dart {
     uint32_t live_allocs;
     uint64_t live_bytes;
 };
+
+/* What a later driver needs to go on with a live DART. It has no memory address: those are in the
+ * DART's own tables. */
+enum apple_pmp_dart_saved_state {
+    APPLE_PMP_DART_SAVED_EMPTY = 0,
+    APPLE_PMP_DART_SAVED_IN_USE,
+    APPLE_PMP_DART_SAVED_REUSABLE,
+};
+
+struct apple_pmp_dart_saved {
+    uint32_t dart_type; /* AURA_PMP_DART_NONE: this PMP has no DART */
+    uint32_t sid;
+    uint64_t dva_base;
+    uint64_t dva_cursor;
+    uint64_t dva_limit;
+    struct {
+        uint64_t dva;
+        uint64_t alloc_size;
+        uint64_t req_size;
+        uint32_t state; /* enum apple_pmp_dart_saved_state */
+        uint32_t reserved;
+    } allocs[APPLE_PMP_DART_MAX_ALLOCS];
+};
+
+void apple_pmp_dart_save(const struct apple_pmp_dart *dart, struct apple_pmp_dart_saved *saved);
+
+/*
+ * Go on with a DART another driver set up: the registers name the root table, and every buffer is
+ * mapped where the live tables say it is. ERR_PARAMS, and `dart` empty, when they do not have it in
+ * one piece. Writes no register and no table.
+ */
+int apple_pmp_dart_resume(struct apple_pmp_dart *dart,
+                          const struct apple_pmp_dart_ops *ops,
+                          uint32_t dart_type,
+                          uint32_t sid,
+                          const struct apple_pmp_dart_saved *saved);
+
+/* Undo the mappings of memory that was there before. The PMP goes on using it; `dart` is empty. */
+void apple_pmp_dart_unmap(struct apple_pmp_dart *dart);
 
 int apple_pmp_dart_init(struct apple_pmp_dart *dart,
                         const struct apple_pmp_dart_ops *ops,

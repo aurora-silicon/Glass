@@ -135,6 +135,7 @@ struct _AURORA_UASP_ADAPTER {
 
     volatile LONG Removing;
     volatile LONG SurpriseRemoved;
+    volatile LONG DeviceGone;
     volatile LONG Stopping;
     volatile LONG DeviceFailed;
     volatile LONG Recovering;

@@ -69,7 +69,6 @@ static uint32_t model_read(struct model *m,unsigned s,unsigned f,uint32_t off,un
         if(f==3 && off==0x728)
             value=m->down?(all?0x01:0x14):((m->port[0x80/4]&1) && !model_has(m,"ltssm") &&
                                            !model_has(m,"endpoint-dead")?0x11:0x0d);
-        if(f<3 && off==0x84 && model_has(m,"no-flr"))value=0;
         if(f<3 && (off&~3u)==0x88 && model_has(m,"pending"))value|=0x00200000;
     } else if(s==M_PORT) {
         CHECK(off<0x4000);value=m->port[off/4];

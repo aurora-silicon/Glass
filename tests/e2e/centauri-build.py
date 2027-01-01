@@ -26,6 +26,9 @@ def main():
              REPO / "tools/internal/driver/verify-windows-arm64-pe.py",
              REPO / "common/adt/AppleAdtCore.h",
              REPO / "common/adt/AppleAdtWin.h",
+             REPO / "common/smc/AppleSmcClient.h",
+             REPO / "common/smc/AppleSmcDiagProtocol.h",
+             REPO / "drivers/AppleSmcGpio/AppleSmcGpioIoctl.h",
              REPO / "include/AppleSocSleepGate.h"]
     files += list((REPO / "tools/internal/driver").glob("*-apple-centauri.py"))
     for component in ("AppleCentauriCommon", "AppleCentauriWifi", "AppleCentauriBluetooth", "AppleCentauriBus", "AppleWifiCommon"):

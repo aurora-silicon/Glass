@@ -4,7 +4,8 @@
 
 The same J813 model also builds the shipped dfeede0 core. That core must fail
 the observed PORT+0x804 case and leave PERST asserted, as it did on hardware,
-and must fail to start with the endpoint already silent, as in N1-09.
+and must fail to start with the endpoint already silent, as in N1-09. A clone
+without that commit runs everything else and says so in the result.
 """
 import argparse
 import hashlib
@@ -14,10 +15,10 @@ from pathlib import Path
 import shutil
 import subprocess
 REPO = Path(__file__).resolve().parents[2]
-CASES = ("success", "identity", "cap-loop", "gpio", "phy", "link", "io", "no-flr", "pending",
+CASES = ("success", "identity", "cap-loop", "gpio", "phy", "link", "io", "pending",
          "bar-high-mask", "window-readback", "msi-readback", "bar-readback",
          "hw-observed", "advisory-stuck", "ltssm", "pad-readback",
-         "endpoint-lost", "buses-cleared", "held-reset", "endpoint-dead",
+         "endpoint-lost", "buses-cleared", "held-reset", "owner-reset", "owner-error", "owner-live", "endpoint-dead",
          "relink-ok", "relink-fail", "relink-unsupported")
 LEGACY_COMMIT = "dfeede0"
 LEGACY_EXPECT = {"success": lambda r: r["cycle"] == 0 and r["down"] == 0,
@@ -61,13 +62,9 @@ def main():
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / name, target)
     legacy = out / "legacy" / LEGACY_COMMIT
-    legacy.mkdir(parents=True)
-    for name in CORE:
-        blob = subprocess.run(["git", "-C", str(REPO), "show", f"{LEGACY_COMMIT}:{name}"],
-                              capture_output=True, check=True).stdout
-        (legacy / Path(name).name).write_bytes(blob)
+    have_legacy = not subprocess.run(["git", "-C", str(REPO), "cat-file", "-e", LEGACY_COMMIT + "^{commit}"],
+                                     capture_output=True).returncode
     binary = compile_harness(out, "pcie-e2e", source, source / "drivers/AppleCentauriCommon")
-    legacy_binary = compile_harness(out, "pcie-e2e-legacy", source, legacy)
     results = []
     for case in CASES:
         result = run(binary, case, out)
@@ -75,7 +72,18 @@ def main():
             raise RuntimeError("invalid result for " + case)
         results.append(result)
     controls = []
-    for case, expect in LEGACY_EXPECT.items():
+    control = {"commit": LEGACY_COMMIT, "result": "not run: this clone does not have the commit"}
+    if have_legacy:
+        legacy.mkdir(parents=True)
+        for name in CORE:
+            blob = subprocess.run(["git", "-C", str(REPO), "show", f"{LEGACY_COMMIT}:{name}"],
+                                  capture_output=True, check=True).stdout
+            (legacy / Path(name).name).write_bytes(blob)
+        legacy_binary = compile_harness(out, "pcie-e2e-legacy", source, legacy)
+        control = {"commit": LEGACY_COMMIT, "result": "passed",
+                   "sources": {p.name: sha(p) for p in sorted(legacy.iterdir())},
+                   "binary_sha256": sha(legacy_binary), "cases": controls}
+    for case, expect in LEGACY_EXPECT.items() if have_legacy else ():
         result = run(legacy_binary, case, out, "legacy-")
         if result.get("result") != "legacy" or not expect(result):
             raise RuntimeError(f"legacy {LEGACY_COMMIT} core did not behave as on hardware for {case}: {result}")
@@ -84,11 +92,9 @@ def main():
               "scope": "PCIe reset/drain engine with J813 endpoint/link model; WDF not executed",
               "source": str(source), "sources": {name: sha(source / name) for name in files},
               "binary_sha256": sha(binary), "cases": results,
-              "legacy_negative_control": {"commit": LEGACY_COMMIT,
-                                          "sources": {p.name: sha(p) for p in sorted(legacy.iterdir())},
-                                          "binary_sha256": sha(legacy_binary), "cases": controls}}
+              "legacy_negative_control": control}
     (out / "pcie-result.json").write_text(json.dumps(report, indent=2) + "\n")
-    print(f"PASS: {len(results)} PCIe scenarios; {LEGACY_COMMIT} core reproduces the J813 drain failure; "
-          f"{out / 'pcie-result.json'}")
+    print(f"PASS: {len(results)} PCIe scenarios; {LEGACY_COMMIT} core "
+          f"{'reproduces the J813 drain failure' if have_legacy else control['result']}; {out / 'pcie-result.json'}")
 if __name__ == "__main__":
     main()

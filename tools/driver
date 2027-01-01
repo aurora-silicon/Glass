@@ -113,6 +113,7 @@ TEST = {
     "centauri-platform": "../../../tests/e2e/centauri-platform.py",
     "i2c": "../../../common/i2c/tests/run-host-tests.sh",
     "pmgr": "../../../common/pmgr/tests/run-host-tests.sh",
+    "pnp": "../../../common/pnp/tests/run-host-tests.sh",
     "sio": "../../../common/sio/tests/run-host-tests.sh",
     "wifi-common": "../../../drivers/AppleWifiCommon/tests/run-host.sh",
 }

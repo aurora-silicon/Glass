@@ -136,7 +136,8 @@ static int handle_v1_ep20(struct apple_pmp_protocol *proto, uint64_t msg)
         const uint8_t *em_prop;
 
         if (proto->v1_shmem_va == NULL) {
-            int rc = apple_pmp_dart_alloc_buffer(proto->dart, 0x10000u, &va, &dva);
+            int rc = apple_pmp_dart_alloc_buffer(proto->dart, APPLE_PMP_V1_SHMEM_SIZE, &va,
+                                                 &dva);
             if (rc != APPLE_PMP_DART_OK) {
                 proto->last_error = rc;
                 return rc;

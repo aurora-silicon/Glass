@@ -11,10 +11,15 @@ umdf_lib=$wdk/Lib/wdf/umdf/ARM64/2.33
 iddcx_lib=$wdk/Lib/10.0.26100.0/um/ARM64/iddcx/1.8
 if [[ -n "${SDK_UM_LIB:-}" ]]; then
     sdk_lib=$SDK_UM_LIB
+elif [[ -n "${SDK_LIB_ROOT:-}" ]]; then
+    sdk_lib=$SDK_LIB_ROOT/um/arm64
 elif [[ -d "$sdk/Lib/10.0.26100.0/um/arm64" ]]; then
     sdk_lib=$sdk/Lib/10.0.26100.0/um/arm64
-else
+elif [[ -d "$sdk/um/arm64" || -z $asahi_root ]]; then
     sdk_lib=$sdk/um/arm64
+else
+    # NuGet ships the ARM64 import libraries in their own package.
+    sdk_lib=$asahi_root/build/deps/windows-sdk-cpp-arm64-26100.6584/package/c/um/arm64
 fi
 
 mkdir -p "$out" "$shim"

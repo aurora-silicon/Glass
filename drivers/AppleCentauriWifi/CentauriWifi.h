@@ -348,7 +348,7 @@ typedef struct _WIFI_DEVICE {
     UINT64 AwdlNext;     /* the next refresh is due */
     UINT64 AwdlRecordNext;
     UCHAR AwdlRecorded;  /* the last AwdlState in the registry that was not WifiAwdlOff */
-    BOOLEAN ReplyValid, AdapterStarted, NormalTxOpened, UsedSession, WarmSuspended;
+    BOOLEAN ReplyValid, AdapterStarted, NormalTxOpened, UsedSession, WarmSuspended, FaultBeforeStop;
     volatile LONG Stopping, TxNotify, RxNotify, TxActive, RxActive;
     volatile LONG DisplayOff;
     PVOID DisplayStateHandle;
