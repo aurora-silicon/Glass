@@ -72,6 +72,23 @@ holds: meanwhile AppleCpuFreqPep keeps every cluster at state 2 or below, and
 AppleAgxWddm runs at its critical level with a 3 W limit. The driver key's
 `CooldownRequests` counts the requests since the driver started.
 
+## Replacing the driver while Windows runs
+
+The SMC says HELLO once. After that it answers a new driver's start-up message
+with nothing, so a driver installed over a running one had no session until the
+next restart. Now it goes on with the running SMC: when no HELLO comes and the
+SMC's processor was running before, its endpoints and powers are up already, and
+only `SMC_INITIALIZE` is sent, which gives a new shared-memory address. Messages
+meant for the driver before are dropped until then. A normal start of the
+machine still gets its HELLO and is unchanged. The failure modes (A1 to A11) are
+in `../AppleSmc/AppleSmcSessionCore.h`, host-tested against a simulated SMC.
+Telemetry flag 0x1000 says that a session was taken over.
+
+Every driver that keeps a handle to this one has to let go of it, or Windows
+refuses the replacement; `common/smc/AppleSmcClient.h` does that. While the
+driver is away nobody can reach the SMC. The clients try again on their next
+poll.
+
 ## Interfaces and diagnostics
 
 The GpioClx surface supports the output operations required by MTP. The

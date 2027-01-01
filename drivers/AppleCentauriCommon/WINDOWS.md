@@ -42,8 +42,8 @@ NetAdapterCx adapter; it does not yet integrate with Windows WLAN Settings.
 ## Hardware lessons represented in source
 
 The shared transport uses a 0x300 context with four independent index arrays.
-Alpha has 192 TR / 234 CR entries, a 16-MiB window and a reserved 5-MiB scratch
-region at +8 MiB. Beta has 22 TR / one CR entry and a main completion footer
+Alpha has 192 TR / 234 CR entries, a 16-MiB window (32 MiB with `WifiAwdl` or `WifiRxLarge`) and a
+reserved 5-MiB scratch region at +8 MiB. Beta has 22 TR / one CR entry and a main completion footer
 of four words. Beta doorbells carry the producer value and select a ring by
 register offset; Alpha's ring doorbells carry 1. These are different contracts.
 

@@ -6054,11 +6054,12 @@ NTSTATUS AgxwQueryCurrentFence(
  *     never touched by Nodes 1..4.
  * ========================================================================= */
 
-#define AGXW_VIDEO_WORK_QUEUED      1L
-#define AGXW_VIDEO_WORK_RERUN       2L
-#define AGXW_VIDEO_SYNC_MAX_RETRIES 24u
-#define AGXW_VIDEO_FLUSH_MAX_PASSES 16u
-#define AGXW_VIDEO_STOP_WAIT_STEPS  5000u
+#define AGXW_VIDEO_WORK_QUEUED         1L
+#define AGXW_VIDEO_WORK_RERUN          2L
+#define AGXW_VIDEO_SYNC_MAX_RETRIES    8u
+#define AGXW_VIDEO_SYNC_CALLER_RETRIES 2u
+#define AGXW_VIDEO_FLUSH_MAX_PASSES    16u
+#define AGXW_VIDEO_STOP_WAIT_STEPS     5000u
 
 typedef struct _AGXW_VIDEO_SYNC_NOTIFY_CTX {
     PAGXW_ADAPTER Adapter;
@@ -6175,7 +6176,11 @@ static VOID AgxwVideoNodeAdvanceLocked(
         }
     }
 
-    if (hasParked && Node->Active) {
+    if (Node->Active && Node->NotifyRetryArmed &&
+        (Node->HasPendingComplete || Node->PreemptPending)) {
+        /* Keep the 1 ms notification retry deadline armed until the pending
+         * interrupt notification has been delivered. */
+    } else if (hasParked && Node->Active) {
         AgxwVideoNodeArmTimerLocked(Node, NowQpc, earliestDeadline);
     } else if (Node->Initialized) {
         (VOID)KeCancelTimer(&Node->WatchdogTimer);
@@ -6223,8 +6228,9 @@ static BOOLEAN AgxwVideoNodeSynchronizedNotify(_In_ PVOID Context)
     }
 
     if (ctx->SendPreempt) {
-        if (!node->HasPreemptedFence ||
-            ctx->PreemptFenceId != node->LastPreemptedFence) {
+        if (agxw_video_preempt_fence_should_notify(
+                node->HasPreemptedFence != FALSE,
+                ctx->PreemptFenceId, node->LastPreemptedFence)) {
             RtlZeroMemory(&data, sizeof(data));
             data.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
             data.DmaPreempted.PreemptionFenceId = ctx->PreemptFenceId;
@@ -6244,8 +6250,10 @@ static BOOLEAN AgxwVideoNodeSynchronizedNotify(_In_ PVOID Context)
     return TRUE;
 }
 
-static VOID AgxwVideoNodeFlushNotifyPassive(
-    _Inout_ PAGXW_VIDEO_NODE_STATE Node)
+static VOID AgxwVideoNodeFlushNotifyPassiveEx(
+    _Inout_ PAGXW_VIDEO_NODE_STATE Node,
+    ULONG MaxSyncRetries,
+    BOOLEAN QueueWorkerOnBusy)
 {
     PAGXW_ADAPTER adapter;
     ULONG pass;
@@ -6301,12 +6309,12 @@ static VOID AgxwVideoNodeFlushNotifyPassive(
                 adapter, AgxwVideoNodeSynchronizedNotify, &syncCtx,
                 AGXW_SYNC_DEFAULT_MSG, &cbResult);
             if (status != STATUS_DEVICE_BUSY ||
-                syncTry >= AGXW_VIDEO_SYNC_MAX_RETRIES ||
+                syncTry >= MaxSyncRetries ||
                 !(*(const volatile BOOLEAN *)&Node->Active) ||
                 adapter->Stopping || adapter->PnpRetainedStop ||
                 !adapter->Started)
                 break;
-            KeStallExecutionProcessor(15u);
+            KeStallExecutionProcessor(10u);
         }
 
         if (!NT_SUCCESS(status) || !cbResult) {
@@ -6314,9 +6322,13 @@ static VOID AgxwVideoNodeFlushNotifyPassive(
             if (Node->Active &&
                 (Node->HasPendingComplete || Node->PreemptPending)) {
                 LARGE_INTEGER retryDue;
+                Node->NotifyRetryArmed = TRUE;
                 retryDue.QuadPart = -10000LL; /* 1 ms */
                 (VOID)KeSetTimer(&Node->WatchdogTimer, retryDue,
                                  &Node->WatchdogDpc);
+                if (QueueWorkerOnBusy) {
+                    AgxwVideoNodeQueueNotifyWorker(Node);
+                }
             }
             KeReleaseSpinLock(&Node->Lock, oldIrql);
             return;
@@ -6337,6 +6349,12 @@ static VOID AgxwVideoNodeFlushNotifyPassive(
         }
         morePending = Node->Active &&
                       (Node->HasPendingComplete || Node->PreemptPending);
+        if (!morePending) {
+            Node->NotifyRetryArmed = FALSE;
+            if (Node->Count == 0u) {
+                (VOID)KeCancelTimer(&Node->WatchdogTimer);
+            }
+        }
         KeReleaseSpinLock(&Node->Lock, oldIrql);
 
         if (!morePending)
@@ -6352,6 +6370,13 @@ static VOID AgxwVideoNodeFlushNotifyPassive(
         }
         KeReleaseSpinLock(&Node->Lock, oldIrql);
     }
+}
+
+static VOID AgxwVideoNodeFlushNotifyPassive(
+    _Inout_ PAGXW_VIDEO_NODE_STATE Node)
+{
+    AgxwVideoNodeFlushNotifyPassiveEx(
+        Node, AGXW_VIDEO_SYNC_MAX_RETRIES, FALSE);
 }
 
 static VOID AgxwVideoNodeNotifyWorker(_In_ PVOID Parameter)
@@ -6403,6 +6428,7 @@ static VOID AgxwVideoNodeWatchdogDpc(
         KeReleaseSpinLockFromDpcLevel(&node->Lock);
         return;
     }
+    node->NotifyRetryArmed = FALSE;
     for (i = 0u; i < node->Count; i++) {
         ULONG idx = (node->Head + i) % AGXW_VIDEO_NODE_RING_CAPACITY;
         PAGXW_VIDEO_NODE_SLOT slot = &node->Ring[idx];
@@ -6473,6 +6499,8 @@ VOID AgxwVideoNodesStart(PAGXW_ADAPTER Adapter)
         node->HasCompletedFence = FALSE;
         node->PreemptPending = FALSE;
         node->HasPreemptedFence = FALSE;
+        node->NotifyRetryArmed = FALSE;
+        agxw_video_early_tags_reset(&node->EarlyTags);
         if (qpcFreq.QuadPart > 0)
             node->QpcFrequency = qpcFreq.QuadPart;
         node->Active = TRUE;
@@ -6535,6 +6563,8 @@ VOID AgxwVideoNodesStop(PAGXW_ADAPTER Adapter)
         node->Count = 0u;
         node->HasPendingComplete = FALSE;
         node->PreemptPending = FALSE;
+        node->NotifyRetryArmed = FALSE;
+        agxw_video_early_tags_reset(&node->EarlyTags);
         KeReleaseSpinLock(&node->Lock, oldIrql);
     }
 }
@@ -6599,6 +6629,15 @@ static BOOLEAN AgxwVideoNodeSubmitCommon(
     }
     if (qpcFreq.QuadPart > 0)
         node->QpcFrequency = qpcFreq.QuadPart;
+
+    /* If AGXW_ESC_VIDEO_COMPLETE arrived before VidSch dispatched this DMA
+     * packet, consume the recorded early tag and retire immediately instead of
+     * parking on the watchdog timer. */
+    if (park && tag != 0u &&
+        agxw_video_early_tags_consume(&node->EarlyTags, tag)) {
+        park = FALSE;
+        deadlineQpc = 0;
+    }
 
     if (node->Count >= AGXW_VIDEO_NODE_RING_CAPACITY) {
         node->Ring[node->Head].Done = TRUE;
@@ -6801,6 +6840,7 @@ VOID AgxwVideoNodeCompleteByTag(
     LARGE_INTEGER nowQpc;
     KIRQL oldIrql;
     BOOLEAN needNotify = FALSE;
+    BOOLEAN matched = FALSE;
     ULONG i;
 
     if (node == NULL || !node->Initialized || Tag == 0u)
@@ -6815,9 +6855,15 @@ VOID AgxwVideoNodeCompleteByTag(
     for (i = 0u; i < node->Count; i++) {
         ULONG idx = (node->Head + i) % AGXW_VIDEO_NODE_RING_CAPACITY;
         PAGXW_VIDEO_NODE_SLOT slot = &node->Ring[idx];
-        if (slot->Active && !slot->Done && slot->Tag == Tag) {
-            slot->Done = TRUE;
+        if (slot->Active && slot->Tag == Tag) {
+            matched = TRUE;
+            if (!slot->Done) {
+                slot->Done = TRUE;
+            }
         }
+    }
+    if (!matched) {
+        (VOID)agxw_video_early_tags_record(&node->EarlyTags, Tag);
     }
     AgxwVideoNodeAdvanceLocked(node, nowQpc.QuadPart, &needNotify);
     if (needNotify && oldIrql != PASSIVE_LEVEL) {
@@ -6826,7 +6872,8 @@ VOID AgxwVideoNodeCompleteByTag(
     KeReleaseSpinLock(&node->Lock, oldIrql);
 
     if (needNotify && oldIrql == PASSIVE_LEVEL) {
-        AgxwVideoNodeFlushNotifyPassive(node);
+        AgxwVideoNodeFlushNotifyPassiveEx(
+            node, AGXW_VIDEO_SYNC_CALLER_RETRIES, TRUE);
     }
 }
 
@@ -6866,6 +6913,7 @@ VOID AgxwVideoNodeCompleteForContext(
     KeReleaseSpinLock(&node->Lock, oldIrql);
 
     if (needNotify && oldIrql == PASSIVE_LEVEL) {
-        AgxwVideoNodeFlushNotifyPassive(node);
+        AgxwVideoNodeFlushNotifyPassiveEx(
+            node, AGXW_VIDEO_SYNC_CALLER_RETRIES, TRUE);
     }
 }

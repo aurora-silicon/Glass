@@ -49,6 +49,7 @@
     <ClInclude Include="AppleBcmBluetoothDart.h" />
     <ClInclude Include="..\AppleBcmCommon\AppleBcmRing.h" />
     <ClInclude Include="..\AppleBcmCommon\AppleDartClientAbi.h" />
+    <ClInclude Include="..\AppleBcmCommon\AppleBcmDartAdt.h" />
     <ClInclude Include="..\AppleBcmCommon\AppleBcmDartClient.h" />
     <Inf Include="AppleBcmBluetooth.inx"><Architecture>$(InfArch)</Architecture><SpecifyArchitecture>true</SpecifyArchitecture></Inf>
     <FilesToPackage Include="$(TargetPath)" />

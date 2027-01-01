@@ -33,7 +33,7 @@
 # result.json ("not_run") exactly one line saying so; that is not a failure.
 #
 # Exit 0 only when every declared suite and check ran and passed (result.json
-# "PASS"): 37 plain suites, 38 with --m1n1-git. A missing input is a failure
+# "PASS"): 38 plain suites, 39 with --m1n1-git. A missing input is a failure
 # ("cannot run: input missing"), never a skip. See REPAIR-20261118.md.
 
 set -eu
@@ -124,9 +124,9 @@ LEGACY_PARITY_NOT_RUN="legacy J414s backing-pool parity: not run, not part of th
 # What a complete run is. A run that does less is a failure, not a pass. The
 # legacy J414s backing-pool parity suite is one more plain suite, counted only
 # when --m1n1-git asks for it (below, after the arguments).
-EXPECTED_PLAIN=37
-EXPECTED_SANITIZE=36
-EXPECTED_SAFETY=2
+EXPECTED_PLAIN=40
+EXPECTED_SANITIZE=39
+EXPECTED_SAFETY=3
 
 script_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 out_arg=
@@ -781,6 +781,10 @@ build_and_run agxw-scanout \
     "$root/core/agxw_scanout.c" \
     "$root/tests/AgxwScanoutTests.c"
 
+build_and_run agxw-video-plane \
+    "$root/core/agxw_video_plane.c" \
+    "$root/tests/AgxwVideoPlaneTests.c"
+
 build_and_run agxw-startmode \
     "$root/core/agxw_startmode.c" \
     "$root/tests/AgxwStartModeTests.c"
@@ -788,6 +792,10 @@ build_and_run agxw-startmode \
 build_and_run agxw-tdr-policy \
     "$root/core/agxw_tdr_policy.c" \
     "$root/tests/AgxwTdrPolicyTests.c"
+
+build_and_run agxw-handover \
+    "$root/core/agxw_handover.c" \
+    "$root/tests/AgxwHandoverTests.c"
 
 build_and_run agxw-g17-pipeline \
     -I "$root/core" \
@@ -830,12 +838,31 @@ build_and_run agxw-agx3-boot-regionc \
     "$root/core/agx_uat.c" \
     "$root/tests/AgxwAgx3BootRegionCTests.c"
 
+build_and_run agxw-multi-soc-boot \
+    -I "$root/core" \
+    "$root/core/agxw_boot_common.c" \
+    "$root/core/agxw_rtkit_common.c" \
+    "$root/core/agxw_agx3_boot.c" \
+    "$root/core/agxw_agx3_graph.c" \
+    "$root/core/agxw_agx3_params.c" \
+    "$root/core/agxw_contract.c" \
+    "$root/core/agxw_profile.c" \
+    "$root/core/agxw_g15_boot.c" \
+    "$root/core/agxw_g16x_boot.c" \
+    "$root/core/agxw_g18_boot.c" \
+    "$root/core/agxw_g14_v27_2_boot.c" \
+    "$root/core/agxw_kernel_uat.c" \
+    "$root/core/agx_uat.c" \
+    "$root/tests/AgxwMultiSocBootTests.c"
+
 # Kernel-API safety gate. Self-tests first: a guard nobody has seen fail is not
 # a guard. Then scans our own sources for the legacy pool family, plain
 # MmMapIoSpace (which maps EXECUTABLE on ARM64), and MmMapIoSpaceEx without
 # PAGE_READWRITE|PAGE_NOCACHE.
 run_check kernel-safety-selftest "$python_bin" -I -B "$root/tests/check-kernel-safety.py" --selftest
 run_check kernel-safety "$python_bin" -I -B "$root/tests/check-kernel-safety.py"
+# Two drivers with the same hand-over version mean the same structures (U4).
+run_check handover-layout "$python_bin" -I -B "$root/tests/AppleAgxWddmHandoverLayoutTests.py"
 
 # UBSan reports and carries on by default, so a report would leave a zero exit
 # and a PASS row; halt_on_error makes it the non-zero exit the verdict reads.
@@ -1093,6 +1120,10 @@ if command -v clang >/dev/null 2>&1; then
         -I "$root/core" \
         "$root/core/agxw_scanout.c" "$root/tests/AgxwScanoutTests.c"
 
+    sanitize_and_run agxw-video-plane \
+        -I "$root/core" \
+        "$root/core/agxw_video_plane.c" "$root/tests/AgxwVideoPlaneTests.c"
+
     sanitize_and_run agxw-startmode \
         -I "$root/core" \
         "$root/core/agxw_startmode.c" "$root/tests/AgxwStartModeTests.c"
@@ -1101,6 +1132,11 @@ if command -v clang >/dev/null 2>&1; then
         -I "$root/core" \
         "$root/core/agxw_tdr_policy.c" \
         "$root/tests/AgxwTdrPolicyTests.c"
+
+    sanitize_and_run agxw-handover \
+        -I "$root/core" \
+        "$root/core/agxw_handover.c" \
+        "$root/tests/AgxwHandoverTests.c"
 
     sanitize_and_run agxw-g17-pipeline \
         -I "$root/core" \
@@ -1144,6 +1180,23 @@ if command -v clang >/dev/null 2>&1; then
         "$root/core/agxw_kernel_uat.c" \
         "$root/core/agx_uat.c" \
         "$root/tests/AgxwAgx3BootRegionCTests.c"
+
+    sanitize_and_run agxw-multi-soc-boot \
+        -I "$root/core" \
+        "$root/core/agxw_boot_common.c" \
+        "$root/core/agxw_rtkit_common.c" \
+        "$root/core/agxw_agx3_boot.c" \
+        "$root/core/agxw_agx3_graph.c" \
+        "$root/core/agxw_agx3_params.c" \
+        "$root/core/agxw_contract.c" \
+        "$root/core/agxw_profile.c" \
+        "$root/core/agxw_g15_boot.c" \
+        "$root/core/agxw_g16x_boot.c" \
+        "$root/core/agxw_g18_boot.c" \
+        "$root/core/agxw_g14_v27_2_boot.c" \
+        "$root/core/agxw_kernel_uat.c" \
+        "$root/core/agx_uat.c" \
+        "$root/tests/AgxwMultiSocBootTests.c"
 else
     echo "FAIL: clang is not on PATH; the $EXPECTED_SANITIZE ASan/UBSan runs cannot run" >&2
 fi

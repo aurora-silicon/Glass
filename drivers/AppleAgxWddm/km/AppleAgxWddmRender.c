@@ -221,11 +221,127 @@ static NTSTATUS AgxwFlipPresentFinish(PAGXW_ADAPTER Adapter, const DXGKARG_PRESE
     return Status;
 }
 
+/* Why this context may not flip now. DeviceLock held. In stages, so the
+ * refusal names itself. */
+static ULONG AgxwFlipContextReject(_In_ PAGXW_ADAPTER adapter, _In_ PAGXW_CONTEXT context)
+{
+    struct agxw_context_slot slot;
+
+    if (!(context->Magic == AGXW_CONTEXT_MAGIC &&
+          context->Adapter == adapter && context->Device != NULL &&
+          context->Device->Magic == AGXW_DEVICE_MAGIC &&
+          context->Device->Adapter == adapter &&
+          !context->Device->SystemDevice && context->ContextId != 0u &&
+          context->Generation != 0u))
+        return AGXW_FLIP_REJECT_CONTEXT_STATE;
+    if (!(!adapter->Stopping && adapter->Started &&
+          adapter->HardwarePrepared && adapter->FirmwareBooted &&
+          InterlockedCompareExchange(&adapter->PagingPoisoned, 0, 0) == 0))
+        return AGXW_FLIP_REJECT_ADAPTER_STATE;
+    if (!(agxw_context_lookup(&adapter->ContextTable,
+                              context->ContextId, context->Generation,
+                              &slot) == AGXW_CONTEXT_OK &&
+          slot.description.vm_id == context->Device->VmId &&
+          slot.description.private_flags ==
+              AGXW_CONTEXT_PRIVATE_FLAG_VA_INTERLOCK))
+        return AGXW_FLIP_REJECT_CONTEXT_TABLE;
+    return AGXW_FLIP_REJECT_NONE;
+}
+
+static NTSTATUS AgxwPresentPlanesRefused(_Inout_ PAGXW_ADAPTER adapter,
+                                         _In_ const DXGKARG_PRESENT *Present,
+                                         NTSTATUS Status, ULONG Reject)
+{
+    AGXW_VIDEO_COUNT(adapter, presents_refused);
+    adapter->VideoPlane.Record.last_present_flags = Present->Flags.Value;
+    adapter->VideoPlane.Record.last_present_refusal = Reject;
+    AgxwFlipPresentReject(adapter, Reject);
+    return AgxwFlipPresentFinish(adapter, Present, Status, Reject, NULL);
+}
+
+/* A present with a plane list: what every picture is once two planes are
+ * offered (FAILURE-MODES-video-plane.md P25-P30). The flip shows the planes;
+ * here they are only checked, and the packet stays empty.
+ * pPresentMultiPlaneOverlayInfo takes the place of pAllocationInfo. */
+static NTSTATUS AgxwPresentPlanes(_Inout_ PAGXW_ADAPTER adapter, _In_ PAGXW_CONTEXT context,
+                                  _Inout_ DXGKARG_PRESENT *pPresent)
+{
+    const DXGK_PRESENTMULTIPLANEOVERLAYINFO *info =
+        pPresent->pPresentMultiPlaneOverlayInfo;
+    struct agxw_video_present_plane planes[AGXW_VIDEO_LAYERS];
+    struct agxw_allocation_plan plan;
+    ULONG reject;
+    ULONG index;
+
+    AGXW_VIDEO_COUNT(adapter, presents);
+    if (context->SystemContext || context->InternalContext || info == NULL)
+        return AgxwPresentPlanesRefused(adapter, pPresent, STATUS_INVALID_PARAMETER,
+                                        AGXW_FLIP_REJECT_CONTEXT_KIND);
+    if (info->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID ||
+        info->PlaneListCount > AGXW_VIDEO_LAYERS ||
+        (info->PlaneListCount != 0u && info->pPlaneList == NULL))
+        return AgxwPresentPlanesRefused(adapter, pPresent, STATUS_INVALID_PARAMETER,
+                                        AGXW_FLIP_REJECT_PLANES);
+    for (index = 0u; index < info->PlaneListCount; index++) {
+        planes[index].layer = info->pPlaneList[index].LayerIndex;
+        planes[index].enabled = info->pPlaneList[index].Enabled ? 1u : 0u;
+        planes[index].has_allocation =
+            info->pPlaneList[index].hDeviceSpecificAllocation != NULL;
+    }
+    switch (agxw_video_present_check(pPresent->Flags.Value, planes,
+                                     info->PlaneListCount)) {
+    case AGXW_VIDEO_PRESENT_OK:
+        reject = AGXW_FLIP_REJECT_NONE;
+        break;
+    case AGXW_VIDEO_PRESENT_FLAGS:
+        reject = AGXW_FLIP_REJECT_FLAGS;
+        break;
+    case AGXW_VIDEO_PRESENT_ALLOCATION:
+        reject = AGXW_FLIP_REJECT_NO_SOURCE;
+        break;
+    default:
+        reject = AGXW_FLIP_REJECT_PLANES;
+        break;
+    }
+    if (reject != AGXW_FLIP_REJECT_NONE)
+        return AgxwPresentPlanesRefused(adapter, pPresent, STATUS_INVALID_PARAMETER,
+                                        reject);
+
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&adapter->DeviceLock);
+    reject = AgxwFlipContextReject(adapter, context);
+    for (index = 0u; index < info->PlaneListCount && reject == AGXW_FLIP_REJECT_NONE;
+         index++) {
+        if (!planes[index].enabled)
+            continue;
+        if (!AgxwGetAllocationPagingPlan(
+                adapter, info->pPlaneList[index].hDeviceSpecificAllocation, &plan))
+            reject = AGXW_FLIP_REJECT_PAGING_PLAN;
+        else if (plan.shareable == 0u)
+            reject = AGXW_FLIP_REJECT_NOT_SHAREABLE;
+    }
+    ExReleasePushLockExclusive(&adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    if (reject == AGXW_FLIP_REJECT_NONE && AgxwIsUnifiedOwner(adapter) &&
+        !adapter->J813FirstDrawLift)
+        reject = AGXW_FLIP_REJECT_NOT_LIFTED;
+    if (reject != AGXW_FLIP_REJECT_NONE)
+        return AgxwPresentPlanesRefused(adapter, pPresent,
+                                        STATUS_GRAPHICS_CANNOTCOLORCONVERT, reject);
+    (VOID)InterlockedIncrement(&adapter->FlipPresentReadyCount);
+    /* DMA buffers are recycled: leave no older packet's private data. */
+    if (pPresent->pDmaBufferPrivateData != NULL &&
+        pPresent->DmaBufferPrivateDataSize != 0u)
+        RtlZeroMemory(pPresent->pDmaBufferPrivateData,
+                      pPresent->DmaBufferPrivateDataSize);
+    return AgxwFlipPresentFinish(adapter, pPresent, STATUS_SUCCESS,
+                                 AGXW_FLIP_REJECT_NONE, NULL);
+}
+
 NTSTATUS AgxwPresent(HANDLE hContext, DXGKARG_PRESENT *pPresent)
 {
     PAGXW_CONTEXT context = (PAGXW_CONTEXT)hContext;
     PAGXW_ADAPTER adapter;
-    struct agxw_context_slot slot;
     struct agxw_allocation_plan source_plan;
     HANDLE source_allocation;
     BOOLEAN ready = FALSE;
@@ -498,6 +614,8 @@ cdd_fail:
         return AgxwFlipPresentFinish(adapter, pPresent, STATUS_SUCCESS,
                                      AGXW_FLIP_REJECT_NONE, NULL);
     }
+    if (adapter->VideoPlane.Enabled && pPresent->Flags.FlipWithMultiPlaneOverlay)
+        return AgxwPresentPlanes(adapter, context, pPresent);
     if (context->SystemContext || context->InternalContext ||
         pPresent->pAllocationInfo == NULL) {
         AgxwFlipPresentReject(adapter, AGXW_FLIP_REJECT_CONTEXT_KIND);
@@ -540,35 +658,17 @@ cdd_fail:
 
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&adapter->DeviceLock);
-    /* Same predicate, evaluated in stages so the refusal names itself. */
-    if (!(context->Magic == AGXW_CONTEXT_MAGIC &&
-          context->Adapter == adapter && context->Device != NULL &&
-          context->Device->Magic == AGXW_DEVICE_MAGIC &&
-          context->Device->Adapter == adapter &&
-          !context->Device->SystemDevice && context->ContextId != 0u &&
-          context->Generation != 0u)) {
-        reject = AGXW_FLIP_REJECT_CONTEXT_STATE;
-    } else if (!(!adapter->Stopping && adapter->Started &&
-                 adapter->HardwarePrepared && adapter->FirmwareBooted &&
-                 InterlockedCompareExchange(
-                     &adapter->PagingPoisoned, 0, 0) == 0)) {
-        reject = AGXW_FLIP_REJECT_ADAPTER_STATE;
-    } else if (!(agxw_context_lookup(&adapter->ContextTable,
-                                     context->ContextId, context->Generation,
-                                     &slot) == AGXW_CONTEXT_OK &&
-                 slot.description.vm_id == context->Device->VmId &&
-                 slot.description.private_flags ==
-                     AGXW_CONTEXT_PRIVATE_FLAG_VA_INTERLOCK)) {
-        reject = AGXW_FLIP_REJECT_CONTEXT_TABLE;
-    } else if (!AgxwGetAllocationPagingPlan(adapter, source_allocation,
-                                            &source_plan)) {
-        reject = AGXW_FLIP_REJECT_PAGING_PLAN;
-    } else if (source_plan.shareable == 0u) {
-        plan_read = TRUE;
-        reject = AGXW_FLIP_REJECT_NOT_SHAREABLE;
-    } else {
-        plan_read = TRUE;
-        ready = TRUE;
+    reject = AgxwFlipContextReject(adapter, context);
+    if (reject == AGXW_FLIP_REJECT_NONE) {
+        if (!AgxwGetAllocationPagingPlan(adapter, source_allocation, &source_plan)) {
+            reject = AGXW_FLIP_REJECT_PAGING_PLAN;
+        } else {
+            plan_read = TRUE;
+            if (source_plan.shareable == 0u)
+                reject = AGXW_FLIP_REJECT_NOT_SHAREABLE;
+            else
+                ready = TRUE;
+        }
     }
     ExReleasePushLockExclusive(&adapter->DeviceLock);
     KeLeaveCriticalRegion();

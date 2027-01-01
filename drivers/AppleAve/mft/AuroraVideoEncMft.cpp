@@ -6,6 +6,7 @@
  * Implements:
  *   - IMFTransform (Async Hardware MFT model, MF_TRANSFORM_ASYNC = TRUE)
  *   - IMFMediaEventGenerator (via MFCreateEventQueue)
+ *   - IMFShutdown (required of an async MFT; releases the encoder session)
  *   - ICodecAPI (bitrate, RC mode, quality, GOP, force keyframe, low latency)
  *   - COM ClassFactory + DllRegisterServer / DllUnregisterServer (MFTRegister)
  *   - Best-effort WDDM Node 2 (Video Encode) Task Manager utilization brackets
@@ -32,6 +33,7 @@
 #include <vector>
 
 #include "../AppleAveIoctl.h"
+#include "../AppleAveImage.h" /* g_AveCqQp */
 #include "../AveWddmUtil.h"
 
 /* CLSID_AuroraAveH264Encoder: {A5E81420-4832-4634-8001-4155524F5241} */
@@ -41,6 +43,11 @@ DEFINE_GUID(CLSID_AuroraAveH264Encoder,
 /* CLSID_AuroraAveHevcEncoder: {A5E81420-4845-5643-8002-4155524F5241} */
 DEFINE_GUID(CLSID_AuroraAveHevcEncoder,
     0xa5e81420, 0x4845, 0x5643, 0x80, 0x02, 0x41, 0x55, 0x52, 0x4f, 0x52, 0x41);
+
+/* The vendor of the display adapter: a program that asks for the encoders of one adapter gets the ones with that adapter's vendor.
+ * Windows compares the number DXGI reports, in hexadecimal. For ACPI\VEN_AURA&DEV_xxxx that is "AURA" as four bytes, 0x41525541;
+ * "VEN_AURA" is not found (MacBook Air M5, Windows 11). */
+static const wchar_t kHardwareVendorId[] = L"VEN_41525541";
 
 /* Ensure MFVideoFormat_HEVC / I420 GUIDs are available regardless of SDK version */
 DEFINE_GUID(AURORA_MFVideoFormat_HEVC,
@@ -76,6 +83,8 @@ DEFINE_GUID(AURORA_CODECAPI_AVEncVideoEncodeQP,
     0x2cb5696b, 0x23fb, 0x4ce1, 0xa0, 0xf9, 0xef, 0x5b, 0x90, 0xfd, 0x55, 0xca);
 DEFINE_GUID(AURORA_CODECAPI_AVEncCommonBufferSize,
     0x0db96574, 0xb6a4, 0x4c8b, 0x81, 0x06, 0x37, 0x73, 0xde, 0x03, 0x10, 0xcd);
+DEFINE_GUID(AURORA_CODECAPI_AVEncVideoSelectLayer,
+    0xeb1084f5, 0x6aaa, 0x4914, 0xbb, 0x2f, 0x61, 0x47, 0x22, 0x7f, 0x12, 0xe7);
 
 /* Standard MF attribute GUIDs if missing from headers */
 DEFINE_GUID(AURORA_MFSampleExtension_CleanPoint,
@@ -98,10 +107,19 @@ struct CritLock {
     CritLock &operator=(const CritLock &) = delete;
 };
 
-static bool ProbeAppleAveReady(uint32_t codec, uint32_t *outLayoutId)
+/* The CQ quality that gives this QP; the table ends at 48. */
+static uint32_t QualityForQp(uint32_t qp)
 {
-    if (outLayoutId)
-        *outLayoutId = APPLE_AVE_LAYOUT_UNKNOWN;
+    for (uint32_t q = 0; q <= 100u; ++q) {
+        if (g_AveCqQp[q] <= qp)
+            return q;
+    }
+    return 100u;
+}
+
+static bool ProbeAppleAveReady(uint32_t codec, uint32_t *outCaps)
+{
+    *outCaps = 0u;
     HANDLE h = CreateFileA(APPLE_AVE_USER_PATH, GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -113,13 +131,13 @@ static bool ProbeAppleAveReady(uint32_t codec, uint32_t *outLayoutId)
     CloseHandle(h);
     if (!ok || !caps.Ready)
         return false;
-    if (outLayoutId)
-        *outLayoutId = caps.LayoutId;
+    *outCaps = caps.Capabilities;
     uint32_t needCap = (codec == APPLE_AVE_CODEC_HEVC) ? APPLE_AVE_CAP_HEVC : APPLE_AVE_CAP_H264;
     return (caps.Capabilities & needCap) != 0;
 }
 
-class AuroraAveMft final : public IMFTransform, public IMFMediaEventGenerator, public ICodecAPI {
+class AuroraAveMft final : public IMFTransform, public IMFMediaEventGenerator,
+                           public IMFShutdown, public ICodecAPI {
 public:
     explicit AuroraAveMft(uint32_t codec)
         : m_ref(1), m_codec(codec)
@@ -140,13 +158,15 @@ public:
         if (m_inType) { m_inType->Release(); m_inType = nullptr; }
         if (m_outType) { m_outType->Release(); m_outType = nullptr; }
         if (m_attrs) { m_attrs->Release(); m_attrs = nullptr; }
+        if (m_inAttrs) { m_inAttrs->Release(); m_inAttrs = nullptr; }
+        if (m_outAttrs) { m_outAttrs->Release(); m_outAttrs = nullptr; }
         DeleteCriticalSection(&m_cs);
         g_dllRefCount.fetch_sub(1, std::memory_order_relaxed);
     }
 
     HRESULT Init()
     {
-        if (!ProbeAppleAveReady(m_codec, &m_layoutId))
+        if (!ProbeAppleAveReady(m_codec, &m_caps))
             return E_FAIL;
 
         HRESULT hr = MFCreateAttributes(&m_attrs, 8);
@@ -167,12 +187,17 @@ public:
         const wchar_t *url = (m_codec == APPLE_AVE_CODEC_HEVC)
             ? L"AuroraAppleAveHevc" : L"AuroraAppleAveH264";
         (void)m_attrs->SetString(MFT_ENUM_HARDWARE_URL_Attribute, url);
+        (void)m_attrs->SetString(MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, kHardwareVendorId);
 
-        hr = MFCreateEventQueue(&m_eventQueue);
+        /* A hardware MFT must have stream attribute stores, even empty ones. */
+        hr = MFCreateAttributes(&m_inAttrs, 1);
+        if (FAILED(hr))
+            return hr;
+        hr = MFCreateAttributes(&m_outAttrs, 1);
         if (FAILED(hr))
             return hr;
 
-        return S_OK;
+        return MFCreateEventQueue(&m_eventQueue);
     }
 
     /* ---------------- IUnknown ---------------- */
@@ -185,6 +210,8 @@ public:
             *ppv = static_cast<IMFTransform *>(this);
         } else if (IsEqualIID(riid, IID_IMFMediaEventGenerator)) {
             *ppv = static_cast<IMFMediaEventGenerator *>(this);
+        } else if (IsEqualIID(riid, IID_IMFShutdown)) {
+            *ppv = static_cast<IMFShutdown *>(this);
         } else if (IsEqualIID(riid, IID_ICodecAPI)) {
             *ppv = static_cast<ICodecAPI *>(this);
         } else {
@@ -215,7 +242,7 @@ public:
         IMFMediaEventQueue *q = nullptr;
         {
             CritLock lk(m_cs);
-            if (!m_eventQueue)
+            if (m_shutdown || !m_eventQueue)
                 return MF_E_SHUTDOWN;
             q = m_eventQueue;
             q->AddRef();
@@ -228,7 +255,7 @@ public:
     STDMETHODIMP BeginGetEvent(IMFAsyncCallback *pCallback, IUnknown *punkState) override
     {
         CritLock lk(m_cs);
-        if (!m_eventQueue)
+        if (m_shutdown || !m_eventQueue)
             return MF_E_SHUTDOWN;
         return m_eventQueue->BeginGetEvent(pCallback, punkState);
     }
@@ -236,7 +263,7 @@ public:
     STDMETHODIMP EndGetEvent(IMFAsyncResult *pResult, IMFMediaEvent **ppEvent) override
     {
         CritLock lk(m_cs);
-        if (!m_eventQueue)
+        if (m_shutdown || !m_eventQueue)
             return MF_E_SHUTDOWN;
         return m_eventQueue->EndGetEvent(pResult, ppEvent);
     }
@@ -245,9 +272,52 @@ public:
                             HRESULT hrStatus, const PROPVARIANT *pvValue) override
     {
         CritLock lk(m_cs);
-        if (!m_eventQueue)
+        if (m_shutdown || !m_eventQueue)
             return MF_E_SHUTDOWN;
         return m_eventQueue->QueueEventParamVar(met, guidExtendedType, hrStatus, pvValue);
+    }
+
+    /* ---------------- IMFShutdown ---------------- */
+
+    /*
+     * A client waiting in BeginGetEvent usually passes the event generator, which
+     * is this object, as the state. Only shutting the queue down breaks that
+     * cycle, and only then can the encoder session be given to somebody else.
+     */
+    STDMETHODIMP Shutdown() override
+    {
+        IMFMediaEventQueue *q = nullptr;
+        {
+            CritLock lk(m_cs);
+            if (m_shutdown)
+                return S_OK;
+            m_shutdown = true;
+            CloseSessionLocked();
+            ClearOutputQueueLocked();
+            if (m_inType) { m_inType->Release(); m_inType = nullptr; }
+            if (m_outType) { m_outType->Release(); m_outType = nullptr; }
+            m_needInputPending = false;
+            m_draining = false;
+            q = m_eventQueue;
+            if (q)
+                q->AddRef();
+        }
+        if (q) {
+            q->Shutdown();
+            q->Release();
+        }
+        return S_OK;
+    }
+
+    STDMETHODIMP GetShutdownStatus(MFSHUTDOWN_STATUS *pStatus) override
+    {
+        if (!pStatus)
+            return E_POINTER;
+        CritLock lk(m_cs);
+        if (!m_shutdown)
+            return MF_E_INVALIDREQUEST;
+        *pStatus = MFSHUTDOWN_COMPLETED;
+        return S_OK;
     }
 
     /* ---------------- IMFTransform ---------------- */
@@ -319,14 +389,26 @@ public:
         return S_OK;
     }
 
-    STDMETHODIMP GetInputStreamAttributes(DWORD dwInputStreamID, IMFAttributes **) override
+    STDMETHODIMP GetInputStreamAttributes(DWORD dwInputStreamID, IMFAttributes **ppAttributes) override
     {
-        return (dwInputStreamID == 0) ? E_NOTIMPL : MF_E_INVALIDSTREAMNUMBER;
+        if (dwInputStreamID != 0)
+            return MF_E_INVALIDSTREAMNUMBER;
+        if (!ppAttributes)
+            return E_POINTER;
+        *ppAttributes = m_inAttrs;
+        m_inAttrs->AddRef();
+        return S_OK;
     }
 
-    STDMETHODIMP GetOutputStreamAttributes(DWORD dwOutputStreamID, IMFAttributes **) override
+    STDMETHODIMP GetOutputStreamAttributes(DWORD dwOutputStreamID, IMFAttributes **ppAttributes) override
     {
-        return (dwOutputStreamID == 0) ? E_NOTIMPL : MF_E_INVALIDSTREAMNUMBER;
+        if (dwOutputStreamID != 0)
+            return MF_E_INVALIDSTREAMNUMBER;
+        if (!ppAttributes)
+            return E_POINTER;
+        *ppAttributes = m_outAttrs;
+        m_outAttrs->AddRef();
+        return S_OK;
     }
 
     STDMETHODIMP DeleteInputStream(DWORD) override { return E_NOTIMPL; }
@@ -391,6 +473,8 @@ public:
         if (dwInputStreamID != 0)
             return MF_E_INVALIDSTREAMNUMBER;
         CritLock lk(m_cs);
+        if (m_shutdown)
+            return MF_E_SHUTDOWN;
         if (!pType) {
             if (!(dwFlags & MFT_SET_TYPE_TEST_ONLY)) {
                 CloseSessionLocked();
@@ -455,6 +539,8 @@ public:
         if (dwOutputStreamID != 0)
             return MF_E_INVALIDSTREAMNUMBER;
         CritLock lk(m_cs);
+        if (m_shutdown)
+            return MF_E_SHUTDOWN;
         if (!pType) {
             if (!(dwFlags & MFT_SET_TYPE_TEST_ONLY)) {
                 CloseSessionLocked();
@@ -486,6 +572,18 @@ public:
             fpsDen = 1u;
         }
 
+        UINT32 br = 0;
+        if (FAILED(pType->GetUINT32(MF_MT_AVG_BITRATE, &br)))
+            br = 0;
+        /*
+         * Constant quality with no quality, no QP and no bitrate: the caller is
+         * going to set a QP on every frame. The encoder takes one QP for the whole
+         * session, so refuse here, while the caller can still pick another encoder.
+         */
+        if (m_rcMode == APPLE_AVE_RC_CQ && !m_qualitySet && m_fixedQp == 0u &&
+            !m_bitrateSetViaApi && br == 0u)
+            return MF_E_INVALIDMEDIATYPE;
+
         if (dwFlags & MFT_SET_TYPE_TEST_ONLY)
             return S_OK;
 
@@ -508,17 +606,16 @@ public:
         m_fpsNum = fpsNum;
         m_fpsDen = fpsDen;
 
-        UINT32 br = 0;
-        if (SUCCEEDED(pType->GetUINT32(MF_MT_AVG_BITRATE, &br)) && br > 0u) {
-            if (!m_bitrateSetViaApi)
-                m_bitrate = br;
-        }
+        if (br > 0u && !m_bitrateSetViaApi)
+            m_bitrate = br;
 
         UINT32 prof = 0;
         if (SUCCEEDED(pType->GetUINT32(MF_MT_MPEG2_PROFILE, &prof))) {
             if (m_codec == APPLE_AVE_CODEC_H264) {
                 if (prof == 66u)
                     m_profile = m_cabacRequested ? APPLE_AVE_H264_HIGH : APPLE_AVE_H264_BASELINE;
+                else if (prof == static_cast<UINT32>(eAVEncH264VProfile_ConstrainedBase))
+                    m_profile = APPLE_AVE_H264_BASELINE; /* what video calls agree on */
                 else if (prof == 77u) m_profile = APPLE_AVE_H264_MAIN;
                 else if (prof == 100u) m_profile = APPLE_AVE_H264_HIGH;
                 else m_profile = APPLE_AVE_PROF_AUTO;
@@ -583,6 +680,8 @@ public:
     STDMETHODIMP ProcessMessage(MFT_MESSAGE_TYPE eMessage, ULONG_PTR ulParam) override
     {
         CritLock lk(m_cs);
+        if (m_shutdown)
+            return MF_E_SHUTDOWN;
         switch (eMessage) {
         case MFT_MESSAGE_NOTIFY_BEGIN_STREAMING:
             if (!m_inType || !m_outType)
@@ -605,13 +704,20 @@ public:
             }
             return S_OK;
 
+        /*
+         * A flush, a drain and the end of the stream all cancel the outstanding
+         * input request. The client starts its count again at zero and waits for
+         * the request that the next NOTIFY_START_OF_STREAM brings.
+         */
         case MFT_MESSAGE_COMMAND_FLUSH:
             ClearOutputQueueLocked();
+            m_needInputPending = false;
             m_draining = false;
             m_forceKey = true;
             return S_OK;
 
         case MFT_MESSAGE_COMMAND_DRAIN:
+            m_needInputPending = false;
             m_draining = true;
             if (m_outQueue.empty()) {
                 QueueSimpleEventLocked(METransformDrainComplete);
@@ -629,6 +735,7 @@ public:
             return S_OK;
 
         case MFT_MESSAGE_NOTIFY_END_OF_STREAM:
+            m_needInputPending = false;
             m_eos = true;
             return S_OK;
 
@@ -655,18 +762,29 @@ public:
             return E_POINTER;
 
         CritLock lk(m_cs);
+        if (m_shutdown)
+            return MF_E_SHUTDOWN;
         if (!IsAsyncUnlockedLocked())
             return MF_E_TRANSFORM_ASYNC_LOCKED;
         if (!m_inType || !m_outType)
             return MF_E_TRANSFORM_TYPE_NOT_SET;
-        if (!m_outQueue.empty())
+        /* Each input answers one METransformNeedInput. */
+        if (!m_needInputPending || !m_outQueue.empty())
             return MF_E_NOTACCEPTING;
+
+        /*
+         * Without APPLE_AVE_CAP_FORCE_KEY only firmware frame 0 is guaranteed
+         * to emit an IDR with SPS/PPS, so reopen the AVE handle before encoding
+         * a mid-stream forced keyframe (from Flush or AVEncVideoForceKeyFrame).
+         */
+        if (m_forceKey && m_sessionFrames > 0u && !(m_caps & APPLE_AVE_CAP_FORCE_KEY)) {
+            CloseAveHandleOnlyLocked();
+            m_reopen = true;
+        }
 
         HRESULT hr = EnsureSessionLocked();
         if (FAILED(hr))
             return hr;
-
-        m_needInputPending = false;
 
         hr = CopySampleToAveInputLocked(pSample);
         if (FAILED(hr))
@@ -683,9 +801,9 @@ public:
         AVE_ENCODE_FRAME_IN ein{};
         ein.Bitrate = m_pendingBitrate;
         m_pendingBitrate = 0u;
-        ein.Flags = (m_forceKey || m_userFrames == 0u) ? APPLE_AVE_ENC_FORCE_KEY : 0u;
+        ein.Flags = (m_forceKey || m_sessionFrames == 0u) ? APPLE_AVE_ENC_FORCE_KEY : 0u;
         m_forceKey = false;
-        ein.Pts = hasTime ? static_cast<uint64_t>(sampleTime) : m_userFrames;
+        ein.Pts = hasTime ? static_cast<uint64_t>(sampleTime) : m_streamFrames;
         ein.TimeoutMs = 5000u;
 
         AVE_ENCODE_FRAME_OUT eout{};
@@ -745,7 +863,9 @@ public:
             }
         }
 
-        m_userFrames++;
+        m_sessionFrames++;
+        m_streamFrames++;
+        m_needInputPending = false;
         m_outQueue.push_back(outSample);
         QueueSimpleEventLocked(METransformHaveOutput);
         return S_OK;
@@ -763,6 +883,8 @@ public:
             return MF_E_INVALIDSTREAMNUMBER;
 
         CritLock lk(m_cs);
+        if (m_shutdown)
+            return MF_E_SHUTDOWN;
         if (!IsAsyncUnlockedLocked())
             return MF_E_TRANSFORM_ASYNC_LOCKED;
         if (m_outQueue.empty())
@@ -820,7 +942,7 @@ public:
         if (m_draining) {
             if (m_outQueue.empty())
                 QueueSimpleEventLocked(METransformDrainComplete);
-        } else if (!m_needInputPending) {
+        } else if (!m_eos && !m_needInputPending) {
             m_needInputPending = true;
             QueueSimpleEventLocked(METransformNeedInput);
         }
@@ -895,42 +1017,90 @@ public:
         };
 
         CritLock lk(m_cs);
+        if (m_shutdown)
+            return MF_E_SHUTDOWN;
         if (IsEqualGUID(*Api, AURORA_CODECAPI_AVEncCommonMeanBitRate)) {
             uint32_t br = getU32();
             if (br > 0u) {
+                bool changed = (br != m_bitrate);
                 m_bitrate = br;
                 m_bitrateSetViaApi = true;
-                if (m_sessOpen)
-                    m_pendingBitrate = br;
+                if (m_sessOpen) {
+                    if (m_sessionFrames == 0u) {
+                        if (changed)
+                            SessionSettingChangedLocked();
+                    } else {
+                        m_pendingBitrate = br;
+                    }
+                }
             }
             return S_OK;
         }
         if (IsEqualGUID(*Api, AURORA_CODECAPI_AVEncCommonMaxBitRate)) {
-            m_maxBitrate = getU32();
+            uint32_t peak = getU32();
+            if (peak != m_maxBitrate) {
+                m_maxBitrate = peak;
+                SessionSettingChangedLocked();
+            }
             return S_OK;
         }
         if (IsEqualGUID(*Api, AURORA_CODECAPI_AVEncCommonRateControlMode)) {
             uint32_t mode = getU32();
-            if (mode == eAVEncCommonRateControlMode_CBR)
-                m_rcMode = APPLE_AVE_RC_CBR;
-            else if (mode == eAVEncCommonRateControlMode_Quality)
-                m_rcMode = APPLE_AVE_RC_CQ;
-            else
-                m_rcMode = APPLE_AVE_RC_VBR;
+            uint32_t rc = (mode == eAVEncCommonRateControlMode_CBR) ? APPLE_AVE_RC_CBR
+                        : (mode == eAVEncCommonRateControlMode_Quality) ? APPLE_AVE_RC_CQ
+                        : APPLE_AVE_RC_VBR;
+            if (rc != m_rcMode) {
+                m_rcMode = rc;
+                SessionSettingChangedLocked();
+            }
             return S_OK;
         }
         if (IsEqualGUID(*Api, AURORA_CODECAPI_AVEncCommonQuality)) {
             uint32_t q = getU32();
-            m_quality = (q <= 100u) ? q : 100u;
+            q = (q <= 100u) ? q : 100u;
+            uint32_t prevFixedQp = m_fixedQp;
+            m_fixedQp = 0u;
+            m_qualitySet = true;
+            if (q != m_quality || prevFixedQp != 0u) {
+                m_quality = q;
+                SessionSettingChangedLocked();
+            }
             return S_OK;
         }
+        if (IsEqualGUID(*Api, AURORA_CODECAPI_AVEncVideoEncodeQP)) {
+            /* Bits 0-15 are the QP; it has a meaning in the quality mode only. */
+            uint32_t qp = getU32() & 0xffffu;
+            if (qp == 0u || qp > 51u)
+                return E_INVALIDARG;
+            if (m_streamFrames != 0u) {
+                if (m_rcMode == APPLE_AVE_RC_CQ)
+                    return (qp == m_fixedQp) ? S_OK : MF_E_INVALIDREQUEST; /* one QP for the whole session */
+                return S_OK;
+            }
+            if (qp == m_fixedQp)
+                return S_OK;
+            m_fixedQp = qp;
+            SessionSettingChangedLocked();
+            return S_OK;
+        }
+        if (IsEqualGUID(*Api, AURORA_CODECAPI_AVEncVideoSelectLayer)) {
+            /* There is one layer, and it is always the selected one. */
+            return (getU32() == 0u) ? S_OK : E_INVALIDARG;
+        }
         if (IsEqualGUID(*Api, AURORA_CODECAPI_AVEncCommonQualityVsSpeed)) {
-            m_prioritizeSpeed = (getU32() < 50u);
+            bool speed = (getU32() < 50u);
+            if (speed != m_prioritizeSpeed) {
+                m_prioritizeSpeed = speed;
+                SessionSettingChangedLocked();
+            }
             return S_OK;
         }
         if (IsEqualGUID(*Api, AURORA_CODECAPI_AVEncMPVGOPSize)) {
             uint32_t g = getU32();
-            if (g > 0u) m_gopSize = g;
+            if (g > 0u && g != m_gopSize) {
+                m_gopSize = g;
+                SessionSettingChangedLocked();
+            }
             return S_OK;
         }
         if (IsEqualGUID(*Api, AURORA_CODECAPI_AVEncVideoForceKeyFrame)) {
@@ -945,7 +1115,6 @@ public:
         if (IsEqualGUID(*Api, AURORA_CODECAPI_AVLowLatencyMode) ||
             IsEqualGUID(*Api, AURORA_CODECAPI_AVEncMPVDefaultBPictureCount) ||
             IsEqualGUID(*Api, AURORA_CODECAPI_AVScenarioInfo) ||
-            IsEqualGUID(*Api, AURORA_CODECAPI_AVEncVideoEncodeQP) ||
             IsEqualGUID(*Api, AURORA_CODECAPI_AVEncCommonBufferSize)) {
             return S_OK;
         }
@@ -980,6 +1149,16 @@ private:
         return SUCCEEDED(m_attrs->GetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, &unlocked)) && unlocked != 0;
     }
 
+    /*
+     * The session is opened with the input type, to have the parameter sets ready.
+     * A setting that arrives between that and the first frame needs a new one.
+     */
+    void SessionSettingChangedLocked()
+    {
+        if (m_sessOpen && m_sessionFrames == 0u)
+            m_reopen = true;
+    }
+
     void QueueSimpleEventLocked(MediaEventType met)
     {
         if (m_eventQueue) {
@@ -1007,7 +1186,9 @@ private:
             m_hDev = INVALID_HANDLE_VALUE;
         }
         memset(&m_sessOut, 0, sizeof(m_sessOut));
-        m_userFrames = 0;
+        m_sessionFrames = 0;
+        m_pendingBitrate = 0u;
+        m_reopen = false;
     }
 
     void CloseSessionLocked()
@@ -1015,6 +1196,7 @@ private:
         CloseAveHandleOnlyLocked();
         AgxwWddmVideoClose(&m_wddm);
         m_wddmTried = false;
+        m_streamFrames = 0;
         m_seqHdr.clear();
     }
 
@@ -1032,8 +1214,12 @@ private:
 
     HRESULT EnsureSessionLocked()
     {
-        if (m_sessOpen)
+        if (m_sessOpen && !m_reopen)
             return S_OK;
+        if (m_sessOpen) {
+            CloseAveHandleOnlyLocked();
+            m_seqHdr.clear(); /* the first frame brings the new ones */
+        }
         if (m_width < 128u || m_height < 128u)
             return MF_E_TRANSFORM_TYPE_NOT_SET;
 
@@ -1052,7 +1238,7 @@ private:
         oin.Bitrate = m_bitrate ? m_bitrate : 8000000u;
         oin.MaxBitrate = m_maxBitrate;
         oin.RcMode = m_rcMode;
-        oin.Quality = m_quality;
+        oin.Quality = m_fixedQp ? QualityForQp(m_fixedQp) : m_quality;
         oin.GopSize = m_gopSize;
         oin.Profile = m_profile;
         oin.PrioritizeSpeed = m_prioritizeSpeed ? 1u : 0u;
@@ -1074,7 +1260,8 @@ private:
         }
 
         m_sessOpen = true;
-        m_userFrames = 0;
+        m_reopen = false;
+        m_sessionFrames = 0;
         m_forceKey = true;
         return S_OK;
     }
@@ -1109,12 +1296,12 @@ private:
             }
         }
         /*
-         * Layouts without per-frame FORCE_KEY (e.g. T6031 / 26B123 counted layout)
-         * only guarantee an IDR on firmware frame 0. Reopen a clean AVE session
+         * Without APPLE_AVE_CAP_FORCE_KEY (e.g. T6031 / 26B123 counted layout) only
+         * firmware frame 0 is sure to be an IDR. Reopen a clean AVE session
          * (preserving harvested m_seqHdr and WDDM context) so user frame 0 is a
          * genuine hardware IDR keyframe with SPS/PPS/IDR.
          */
-        if (m_layoutId != APPLE_AVE_LAYOUT_9003_78_0) {
+        if (!(m_caps & APPLE_AVE_CAP_FORCE_KEY)) {
             CloseAveHandleOnlyLocked();
             hr = EnsureSessionLocked();
             if (FAILED(hr))
@@ -1153,6 +1340,12 @@ private:
 
         if (SUCCEEDED(buf->QueryInterface(IID_IMF2DBuffer, reinterpret_cast<void **>(&buf2d)))) {
             if (SUCCEEDED(buf2d->Lock2D(&src, &srcPitch))) {
+                if (!src || srcPitch < static_cast<LONG>(m_width)) {
+                    buf2d->Unlock2D();
+                    buf2d->Release();
+                    buf->Release();
+                    return MF_E_BUFFERTOOSMALL;
+                }
                 locked2d = true;
             } else {
                 buf2d->Release();
@@ -1167,6 +1360,18 @@ private:
                 return hr;
             }
             srcPitch = static_cast<LONG>(m_inStride ? m_inStride : m_width);
+            size_t rows = static_cast<size_t>(m_height) + (m_inIsIyuv ? 0u : m_height / 2u);
+            size_t need = rows * static_cast<size_t>(srcPitch);
+            if (m_inIsIyuv)
+                need += static_cast<size_t>(m_height / 2u) * 2u * static_cast<size_t>(srcPitch / 2);
+            /* The last row may end with the picture. */
+            need -= static_cast<size_t>(m_inIsIyuv ? srcPitch / 2 : srcPitch) -
+                    (m_inIsIyuv ? m_width / 2u : m_width);
+            if (static_cast<size_t>(srcPitch) < m_width || curLen < need) {
+                buf->Unlock();
+                buf->Release();
+                return MF_E_BUFFERTOOSMALL;
+            }
         }
 
         if (!m_inIsIyuv) {
@@ -1220,13 +1425,16 @@ private:
     uint32_t m_codec;
 
     IMFAttributes *m_attrs = nullptr;
+    IMFAttributes *m_inAttrs = nullptr;
+    IMFAttributes *m_outAttrs = nullptr;
     IMFMediaEventQueue *m_eventQueue = nullptr;
     IMFMediaType *m_inType = nullptr;
     IMFMediaType *m_outType = nullptr;
 
     HANDLE m_hDev = INVALID_HANDLE_VALUE;
     bool m_sessOpen = false;
-    uint32_t m_layoutId = APPLE_AVE_LAYOUT_UNKNOWN;
+    bool m_reopen = false;
+    uint32_t m_caps = 0;
     AVE_OPEN_SESSION_OUT m_sessOut{};
     AGXW_WDDM_VIDEO_CTX m_wddm{};
     bool m_wddmTried = false;
@@ -1244,6 +1452,8 @@ private:
     bool m_bitrateSetViaApi = false;
     uint32_t m_rcMode = APPLE_AVE_RC_VBR;
     uint32_t m_quality = 70;
+    bool m_qualitySet = false;
+    uint32_t m_fixedQp = 0; /* AVEncVideoEncodeQP, 0 = m_quality decides */
     uint32_t m_gopSize = 120;
     uint32_t m_profile = APPLE_AVE_PROF_AUTO;
     bool m_cabacRequested = false;
@@ -1253,7 +1463,9 @@ private:
     bool m_needInputPending = false;
     bool m_draining = false;
     bool m_eos = false;
-    uint64_t m_userFrames = 0;
+    bool m_shutdown = false;
+    uint64_t m_sessionFrames = 0;
+    uint64_t m_streamFrames = 0;
 
     std::vector<uint8_t> m_seqHdr;
     std::deque<IMFSample *> m_outQueue;
@@ -1391,6 +1603,7 @@ static HRESULT RegisterOneEncoder(REFCLSID clsid, const wchar_t *name, const wch
     if (SUCCEEDED(MFCreateAttributes(&attrs, 4))) {
         attrs->SetString(MFT_ENUM_HARDWARE_URL_Attribute, hwUrl);
         attrs->SetUINT32(MF_TRANSFORM_ASYNC, TRUE);
+        attrs->SetString(MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, kHardwareVendorId);
     }
 
     hr = MFTRegister(clsid, MFT_CATEGORY_VIDEO_ENCODER, const_cast<LPWSTR>(name),

@@ -66,6 +66,14 @@ int asi_dcp_rtkit_transport_init(
     const struct asi_dcp_rtkit_transport_ops *ops, void *opaque,
     uint32_t poll_limit);
 
+/* A driver update without a restart: the running session stays as it is and
+ * gets the callbacks of the driver that goes on with it. NULL `ops` drops them
+ * (the leaving driver); nothing may be called on the transport until the next
+ * one is bound. */
+int asi_dcp_rtkit_transport_rebind(
+    struct asi_dcp_rtkit_transport *transport,
+    const struct asi_dcp_rtkit_transport_ops *ops, void *opaque);
+
 int asi_dcp_rtkit_transport_boot(
     struct asi_dcp_rtkit_transport *transport);
 int asi_dcp_rtkit_transport_service(

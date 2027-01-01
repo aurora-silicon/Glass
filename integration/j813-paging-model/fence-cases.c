@@ -790,10 +790,51 @@ static void fheap_pressure(void)
 }
 #endif
 
+#ifdef HARNESS_HELD_WRITE
+/* A flip waits for writes to its image that were handed over before it and are
+ * still on a software list, and for nothing else. */
+static void fheld_write_orders_flip(void)
+{
+    int image, other;
+    AGXW_HELD_WRITE before = { .SubmissionFenceId = 11u, .Count = 2u, .Targets = { &other, &image } };
+    AGXW_HELD_WRITE after = { .SubmissionFenceId = 12u, .Count = 1u, .Targets = { &image } };
+    AGXW_HELD_WRITE replay = { .SubmissionFenceId = 11u, .Count = 1u, .Targets = { &image } };
+    AGXW_HELD_WRITE unlinked = { 0 };
+
+    fbegin("held_write", 10u);
+    InitializeListHead(&FA.HeldWriteList);
+    fm_flip_wakes = 0u;
+    FA.DisplayFlipGeneration = 5;
+    AgxwSubmitHeldWriteInsert(&FA, &before);
+    FA.DisplayFlipGeneration = 6; /* the flip under test */
+    AgxwSubmitHeldWriteInsert(&FA, &after);
+    FCHECK(AgxwSubmitHeldWritePrecedesFlip(&FA, &image, 6u), "a queued earlier write holds the flip");
+    FCHECK(!AgxwSubmitHeldWritePrecedesFlip(&FA, &fcase, 6u), "a flip of another image passes");
+    FCHECK(!AgxwSubmitHeldWritePrecedesFlip(&FA, &image, 5u), "an older flip passes");
+
+    FA.DisplayFlipGeneration = 9;
+    AgxwSubmitHeldWriteInsert(&FA, &replay);
+    AgxwSubmitHeldWriteUnlink(&before);
+    FCHECK(fm_flip_wakes == 1u, "a packet that leaves the list wakes the flip worker");
+    FCHECK(AgxwSubmitHeldWritePrecedesFlip(&FA, &image, 6u), "a replayed packet keeps its first position");
+    AgxwSubmitHeldWriteUnlink(&replay);
+    FCHECK(!AgxwSubmitHeldWritePrecedesFlip(&FA, &image, 6u), "a later write never holds the flip");
+    AgxwSubmitHeldWriteUnlink(&after);
+    AgxwSubmitHeldWriteUnlink(&after);
+    AgxwSubmitHeldWriteUnlink(&unlinked);
+    FCHECK(fm_flip_wakes == 3u && FA.HeldWriteList.Flink == &FA.HeldWriteList,
+           "the list empties; a packet that names no image or already left does nothing");
+    fend();
+}
+#endif
+
 int main(void)
 {
 #ifdef AGXW_SUBMIT_HEAP_WAIT_BUDGET_100NS
     fheap_pressure();
+#endif
+#ifdef HARNESS_HELD_WRITE
+    fheld_write_orders_flip();
 #endif
     f1_refused_idle();
     f2_refused_behind_inflight();

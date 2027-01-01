@@ -442,6 +442,87 @@ static void test_every_published_mode_fits_the_command_area(void)
     }
 }
 
+/* ---- a stream that went silent ---- */
+
+#define MS 10000u
+
+/* Look every `step` ms for `ms`, with a picture every `every` ms (0: none).
+ * Returns how long it took to call the stream lost, 0 if it did not. */
+static uint32_t watch_run(struct ntasi_isp_watch *w, uint64_t *now,
+                          uint32_t *pictures, uint32_t ms, uint32_t step,
+                          uint32_t every, bool waiting)
+{
+    uint32_t t;
+
+    for (t = step; t <= ms; t += step) {
+        *now += (uint64_t)step * MS;
+        if (every != 0u && t / every != (t - step) / every)
+            (*pictures)++;
+        if (ntasi_isp_watch_look(w, *now, *pictures, waiting))
+            return t;
+    }
+    return 0u;
+}
+
+static void test_watch(void)
+{
+    struct ntasi_isp_watch w;
+    uint64_t now = 77u;
+    uint32_t pictures = 0xfffffffeu; /* the counter wraps early in the test */
+    uint32_t i;
+
+    memset(&w, 0xff, sizeof(w));
+
+    /* Dead before the first picture: 5 s.  After pictures: 2 s. */
+    ntasi_isp_watch_start(&w, now, pictures, true);
+    check(watch_run(&w, &now, &pictures, 60000u, 4u, 0u, false) == 5000u);
+    ntasi_isp_watch_start(&w, now, pictures, true);
+    check(watch_run(&w, &now, &pictures, 4900u, 4u, 0u, false) == 0u);
+    check(watch_run(&w, &now, &pictures, 10000u, 4u, 67u, false) == 0u);
+    check(watch_run(&w, &now, &pictures, 60000u, 4u, 0u, false) <= 2000u);
+    check(w.silent == NTASI_ISP_WATCH_SILENT_100NS);
+
+    /* A slow camera is not a dead one. */
+    ntasi_isp_watch_start(&w, now, pictures, true);
+    check(watch_run(&w, &now, &pictures, 60000u, 4u, 1500u, false) == 0u);
+
+    /* Nobody collects the pictures: not the camera's fault, and the time does
+     * not count once somebody does. */
+    ntasi_isp_watch_start(&w, now, pictures, true);
+    check(watch_run(&w, &now, &pictures, 200u, 4u, 33u, false) == 0u);
+    check(watch_run(&w, &now, &pictures, 3600000u, 4u, 0u, true) == 0u);
+    check(watch_run(&w, &now, &pictures, 60000u, 4u, 0u, false) == 2000u);
+
+    /* The machine slept for a day, or the clock went back: one short look. */
+    ntasi_isp_watch_start(&w, now, pictures, true);
+    check(watch_run(&w, &now, &pictures, 200u, 4u, 33u, false) == 0u);
+    now += 86400000ull * MS;
+    check(!ntasi_isp_watch_look(&w, now, pictures, false));
+    now -= 86400000ull * MS;
+    check(!ntasi_isp_watch_look(&w, now, pictures, false));
+    check(w.silent <= 2u * NTASI_ISP_WATCH_LOOK_100NS);
+
+    /* Three restarts, then no more; pictures for a minute give them back, less
+     * does not, and neither does a camera that dies again after each one. */
+    ntasi_isp_watch_start(&w, now, pictures, true);
+    for (i = 0; i < NTASI_ISP_WATCH_RESTARTS; i++) {
+        check(ntasi_isp_watch_take_restart(&w));
+        ntasi_isp_watch_start(&w, now, pictures, false);
+        check(watch_run(&w, &now, &pictures, 50000u, 4u, 33u, false) == 0u);
+        check(watch_run(&w, &now, &pictures, 60000u, 4u, 0u, false) != 0u);
+    }
+    check(!ntasi_isp_watch_take_restart(&w));
+    ntasi_isp_watch_start(&w, now, pictures, false);
+    check(watch_run(&w, &now, &pictures, 61000u, 4u, 33u, false) == 0u);
+    check(ntasi_isp_watch_take_restart(&w));
+
+    /* A new stream has all of them. */
+    while (ntasi_isp_watch_take_restart(&w))
+        ;
+    ntasi_isp_watch_start(&w, now, pictures, true);
+    check(ntasi_isp_watch_take_restart(&w));
+}
+
 int main(void)
 {
     test_bufexc_stat_offsets();
@@ -459,12 +540,13 @@ int main(void)
     test_luma_stats_separate_black_from_image();
     test_luma_stats_row_step_and_bounds();
     test_every_published_mode_fits_the_command_area();
+    test_watch();
 
     if (failures != 0) {
         printf("apple-isp-stream: %d check(s) FAILED\n", failures);
         return 1;
     }
-    printf("apple-isp-stream: buffer exchange, return matching and luma stats "
-           "passed\n");
+    printf("apple-isp-stream: buffer exchange, return matching, luma stats "
+           "and the silent-stream watch passed\n");
     return 0;
 }

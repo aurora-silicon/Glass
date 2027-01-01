@@ -10,7 +10,7 @@ Provider = %ProviderName%
 ; kernel debugger. The .sys bytes change, so the version must move -- dism
 ; keeps the old image when the DriverVer matches, and this project has already
 ; shipped two different AppleDart.sys files under one version.
-DriverVer = 12/27/2026,0.27.12.5
+DriverVer = 01/01/2027,0.27.14.3
 CatalogFile = AppleNvme.cat
 PnpLockdown = 1
 
@@ -66,13 +66,13 @@ AppleNvme.sys
 AddService = AppleNvmeT8015, %SPSVCINST_ASSOCSERVICE%, AppleNvme_T8015_Service
 
 [AppleNvme_Sart2.NT.Services]
-AddService = AppleNvmeSart2, %SPSVCINST_ASSOCSERVICE%, AppleNvme_Sart2_Service
+AddService = AppleNvmeSart2, %SPSVCINST_ASSOCSERVICE_NOCLOBBER_STARTTYPE%, AppleNvme_Sart2_Service
 
 [AppleNvme_Sart3.NT.Services]
-AddService = AppleNvmeSart3, %SPSVCINST_ASSOCSERVICE%, AppleNvme_Sart3_Service
+AddService = AppleNvmeSart3, %SPSVCINST_ASSOCSERVICE_NOCLOBBER_STARTTYPE%, AppleNvme_Sart3_Service
 
 [AppleNvme_Sart4.NT.Services]
-AddService = AppleNvmeSart4, %SPSVCINST_ASSOCSERVICE%, AppleNvme_Sart4_Service
+AddService = AppleNvmeSart4, %SPSVCINST_ASSOCSERVICE_NOCLOBBER_STARTTYPE%, AppleNvme_Sart4_Service
 
 [AppleNvme_T8015_Service]
 DisplayName = %AppleNvme.ServiceDesc%
@@ -128,28 +128,43 @@ LoadOrderGroup = "SCSI Miniport"
 ServiceBinary = %13%\AppleNvme.sys
 AddReg = AppleNvme_Sart4_Parameters
 
+; $DRIVER_PARAMETER_FLAGS$ is sealed by the package builder:
+;   0x00000000 (overwrite) for read-only validation packages so installing one
+;     always enforces readonly=1;
+;   0x00000002 (FLG_ADDREG_NOCLOBBER) for standard and internal-boot packages
+;     so driver upgrades preserve operator-configured DriverParameter tokens
+;     such as hiber=1, write_ranges=..., and qd=N while still writing the
+;     default profile on a fresh install.
 [AppleNvme_T8015_Parameters]
-HKR,"Parameters\Device","DriverParameter",0x00000000,"profile=t8015;sart=0$READONLY_PARAMETER$"
+HKR,"Parameters\Device","DriverParameter",$DRIVER_PARAMETER_FLAGS$,"profile=t8015;sart=0$READONLY_PARAMETER$"
 HKR,"Parameters\Device","UncachedExtAlignment",0x00010001,14
 HKR,"Parameters","BusType",0x00010001,17
 
 [AppleNvme_Sart2_Parameters]
-HKR,"Parameters\Device","DriverParameter",0x00000000,"profile=modern;sart=2$READONLY_PARAMETER$"
+HKR,"Parameters\Device","DriverParameter",$DRIVER_PARAMETER_FLAGS$,"profile=modern;sart=2$READONLY_PARAMETER$"
 HKR,"Parameters\Device","UncachedExtAlignment",0x00010001,14
 HKR,"Parameters","BusType",0x00010001,17
 
 [AppleNvme_Sart3_Parameters]
-HKR,"Parameters\Device","DriverParameter",0x00000000,"profile=modern;sart=3$READONLY_PARAMETER$"
+HKR,"Parameters\Device","DriverParameter",$DRIVER_PARAMETER_FLAGS$,"profile=modern;sart=3$READONLY_PARAMETER$"
 HKR,"Parameters\Device","UncachedExtAlignment",0x00010001,14
 HKR,"Parameters","BusType",0x00010001,17
 
 [AppleNvme_Sart4_Parameters]
-HKR,"Parameters\Device","DriverParameter",0x00000000,"profile=modern;sart=4$READONLY_PARAMETER$"
+HKR,"Parameters\Device","DriverParameter",$DRIVER_PARAMETER_FLAGS$,"profile=modern;sart=4$READONLY_PARAMETER$"
 HKR,"Parameters\Device","UncachedExtAlignment",0x00010001,14
 HKR,"Parameters","BusType",0x00010001,17
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
+; SPSVCINST_ASSOCSERVICE (0x00000002) | SPSVCINST_NOCLOBBER_STARTTYPE (0x00000010)
+; from Windows SDK SetupAPI.h: marks the service as the device's function driver
+; while preserving an existing service's Start value on upgrade. Fresh installs
+; still honor the package's sealed $SART*_START_TYPE$ (0 for internal-boot, 3
+; for external-boot/standard), while upgrading an already boot-start (Start=0)
+; internal-boot machine with a default (StartType=3) package preserves Start=0
+; and prevents 0x7B INACCESSIBLE_BOOT_DEVICE on the next reboot.
+SPSVCINST_ASSOCSERVICE_NOCLOBBER_STARTTYPE = 0x00000012
 ProviderName = "Aurora Silicon"
 ManufacturerName = "Aurora Silicon"
 DiskName = "Aurora Silicon Apple ANS storage driver"

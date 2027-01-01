@@ -143,6 +143,27 @@ int asi_dcp_afk_transport_init(
     return ASI_DCP_AFK_TRANSPORT_OK;
 }
 
+int asi_dcp_afk_transport_rebind(
+    struct asi_dcp_afk_transport *transport,
+    const struct asi_dcp_afk_transport_ops *ops, void *opaque)
+{
+    if (transport == NULL || transport->dart == NULL ||
+        (ops != NULL && (ops->allocate_pages == NULL ||
+                         ops->release_pages == NULL || ops->send == NULL))) {
+        return ASI_DCP_AFK_TRANSPORT_ERR_ARGUMENT;
+    }
+    if (ops == NULL) {
+        memset(&transport->ops, 0, sizeof(transport->ops));
+        memset(&transport->afk.ops, 0, sizeof(transport->afk.ops));
+        transport->opaque = NULL;
+        return ASI_DCP_AFK_TRANSPORT_OK;
+    }
+    transport->ops = *ops;
+    transport->opaque = opaque;
+    transport->afk.ops = afk_ops;
+    return ASI_DCP_AFK_TRANSPORT_OK;
+}
+
 int asi_dcp_afk_transport_start(
     struct asi_dcp_afk_transport *transport)
 {

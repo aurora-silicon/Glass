@@ -85,6 +85,9 @@ struct machine {
     uint8_t *ram;
     size_t   used;
     uint32_t dart[0x1000];
+    uint32_t asc_cpu_control;
+    uint32_t asc_cpu_status;
+    uint32_t mbox_a2i_control;
     uint64_t ptd[PTD_UPDATE / 16u];
     bool     floor_written[PTD_UPDATE / 16u];
     uint64_t in[64];
@@ -172,10 +175,31 @@ static struct apple_pmp_dart_ops dart_ops(struct machine *m)
     return ops;
 }
 
+static uint32_t asc_cpu_read32(void *ctx, uint32_t offset)
+{
+    struct machine *m = ctx;
+
+    if (offset == NTASI_ASC_CPU_CONTROL)
+        return m->asc_cpu_control;
+    if (offset == NTASI_ASC_CPU_STATUS)
+        return m->asc_cpu_status;
+    return 0u;
+}
+
+static void asc_cpu_write32(void *ctx, uint32_t offset, uint32_t value)
+{
+    struct machine *m = ctx;
+
+    if (offset == NTASI_ASC_CPU_CONTROL)
+        m->asc_cpu_control = value;
+}
+
 static uint32_t mbox_read32(void *ctx, uint32_t offset)
 {
     struct machine *m = ctx;
 
+    if (offset == NTASI_ASC_MBOX_A2I_CONTROL)
+        return m->mbox_a2i_control;
     if (offset == NTASI_ASC_MBOX_I2A_CONTROL && m->in_head == m->in_tail)
         return NTASI_ASC_MBOX_CONTROL_EMPTY;
     return 0u;
@@ -377,7 +401,8 @@ static void machine_init(struct machine *m, const struct config *cfg)
 /* What the driver sets up before it boots the PMP, or before it takes it over. */
 static void driver_init(struct driver *d, struct machine *m)
 {
-    const struct ntasi_asc_ops asc_ops = { .cpu_read32 = mbox_read32, .cpu_write32 = dart_write32,
+    const struct ntasi_asc_ops asc_ops = { .cpu_read32 = asc_cpu_read32,
+                                           .cpu_write32 = asc_cpu_write32,
                                            .mailbox_read32 = mbox_read32,
                                            .mailbox_read64 = mbox_read64,
                                            .mailbox_write64 = mbox_write64 };
@@ -477,6 +502,9 @@ static void boot(struct machine *m, struct driver *d, struct pmp_side *p)
     d->rtkit.started_endpoints[1] = 1u;
     d->rtkit.boot_step = NTASI_RTKIT_BOOT_STEP_DONE;
     d->rtkit.booted = true;
+    m->asc_cpu_control = NTASI_ASC_CPU_CONTROL_START;
+    m->asc_cpu_status = NTASI_ASC_CPU_STATUS_RUNNING;
+    m->mbox_a2i_control = NTASI_ASC_MBOX_CONTROL_ENABLE;
 
     if (m->cfg->dart_type == AURA_PMP_DART_NONE) {
         /* The firmware places the buffers itself. */
@@ -907,6 +935,15 @@ static void test_wrong(const struct config *cfg)
 
         other.proto.v1_ready = 0u;
         CHECK(take(&changed, &new_driver, &other) == APPLE_PMP_HANDOVER_SILENT);
+        changed.asc_cpu_control = 0u;
+        CHECK(take(&changed, &new_driver, &record) == APPLE_PMP_HANDOVER_SILENT);
+        changed.asc_cpu_control = NTASI_ASC_CPU_CONTROL_START;
+        changed.asc_cpu_status = NTASI_ASC_CPU_STATUS_STOPPED;
+        CHECK(take(&changed, &new_driver, &record) == APPLE_PMP_HANDOVER_SILENT);
+        changed.asc_cpu_status = NTASI_ASC_CPU_STATUS_RUNNING;
+        changed.mbox_a2i_control = NTASI_ASC_MBOX_CONTROL_FULL;
+        CHECK(take(&changed, &new_driver, &record) == APPLE_PMP_HANDOVER_SILENT);
+        changed.mbox_a2i_control = NTASI_ASC_MBOX_CONTROL_ENABLE;
     }
 
     for (i = 0; i < 4000u; i++) {
@@ -1006,6 +1043,97 @@ static void test_shared_memory(const struct config *cfg)
     finish(&changed, &old_driver, &new_driver);
 }
 
+static void test_t6032_and_t6051_profiles(void)
+{
+    const struct apple_pmp_soc_profile *p6031 = apple_pmp_lookup_profile(0x6031u);
+    const struct apple_pmp_soc_profile *p6032 = apple_pmp_lookup_profile(0x6032u);
+    const struct apple_pmp_soc_profile *p6050 = apple_pmp_lookup_profile(0x6050u);
+    const struct apple_pmp_soc_profile *p6051 = apple_pmp_lookup_profile(0x6051u);
+
+    CHECK(p6032->chip_id == 0x6032u);
+    CHECK(strcmp(p6032->name, "t6032") == 0);
+    CHECK(p6032->dma_bits == p6031->dma_bits);
+    CHECK(p6032->ep7_coreanalytics == p6031->ep7_coreanalytics);
+    CHECK(p6032->self_ack_start == p6031->self_ack_start);
+    CHECK(p6032->confirm_ioreg_len == p6031->confirm_ioreg_len);
+    CHECK(p6032->register_ack_index == p6031->register_ack_index);
+    CHECK(p6032->running_any == p6031->running_any);
+    CHECK(p6032->floor_enable == p6031->floor_enable);
+    CHECK(p6032->floor_all_clients == p6031->floor_all_clients);
+    CHECK(p6032->floor_ordered_slots == p6031->floor_ordered_slots);
+    CHECK(p6032->floor_confirm == p6031->floor_confirm);
+    CHECK(p6032->floor_class21 == p6031->floor_class21);
+    CHECK(p6032->floor_class25 == p6031->floor_class25);
+    CHECK(p6032->fast_die_lanes == p6031->fast_die_lanes);
+    CHECK(p6032->fast_die_wide == p6031->fast_die_wide);
+    CHECK(p6032->agx_mode == APPLE_PMP_AGX_T6031_PTD_EDGE);
+
+    CHECK(p6051->chip_id == 0x6051u);
+    CHECK(strcmp(p6051->name, "t6051") == 0);
+    CHECK(p6051->dma_bits == p6050->dma_bits);
+    CHECK(p6051->ep7_coreanalytics == p6050->ep7_coreanalytics);
+    CHECK(p6051->running_any == p6050->running_any);
+    CHECK(p6051->fast_die_lanes == p6050->fast_die_lanes);
+    CHECK(p6051->fast_die_wide == p6050->fast_die_wide);
+    CHECK(p6051->agx_mode == p6050->agx_mode);
+}
+
+/*
+ * Failure modes verified:
+ *   - FM-PMP-1: Unknown / unverified chip IDs fail closed (return NULL) instead
+ *               of aliasing to a 42-bit generic PMPv2 profile.
+ *   - FM-PMP-2: Every verified M1-M6 chip ID resolves to its exact profile with
+ *               the expected protocol version (v1 vs v2) and DMA width.
+ */
+static void test_all_soc_profiles_and_fail_closed(void)
+{
+    static const struct {
+        uint32_t chip_id;
+        const char *name;
+        bool pmp_v1;
+        uint8_t dma_bits;
+    } known[] = {
+        { 0x8103u, "t8103", true,  32u },
+        { 0x6000u, "t6000", false, 36u },
+        { 0x6001u, "t6001", false, 36u },
+        { 0x6002u, "t6002", false, 36u },
+        { 0x8112u, "t8112", false, 36u },
+        { 0x6020u, "t6020", false, 36u },
+        { 0x6021u, "t6021", false, 36u },
+        { 0x6022u, "t6022", false, 36u },
+        { 0x8122u, "t8122", false, 36u },
+        { 0x6030u, "t6030", false, 42u },
+        { 0x6031u, "t6031", false, 42u },
+        { 0x6034u, "t6034", false, 42u },
+        { 0x6032u, "t6032", false, 42u },
+        { 0x8132u, "t8132", false, 36u },
+        { 0x6040u, "t6040", false, 42u },
+        { 0x6041u, "t6041", false, 42u },
+        { 0x8140u, "t8140", false, 42u },
+        { 0x8142u, "t8142", false, 42u },
+        { 0x6050u, "t6050", false, 42u },
+        { 0x6051u, "t6051", false, 42u },
+        { 0x8152u, "t8152", false, 42u },
+    };
+    static const uint32_t unknown[] = {
+        0x0000u, 0x6042u, 0x6052u, 0x6060u, 0x8100u, 0x8162u, 0x9999u, 0xffffffffu,
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+        const struct apple_pmp_soc_profile *p = apple_pmp_lookup_profile(known[i].chip_id);
+        CHECK(p != NULL);
+        CHECK(p->chip_id == known[i].chip_id);
+        CHECK(strcmp(p->name, known[i].name) == 0);
+        CHECK(p->pmp_v1 == known[i].pmp_v1);
+        CHECK(p->dma_bits == known[i].dma_bits);
+    }
+
+    for (i = 0; i < sizeof(unknown) / sizeof(unknown[0]); i++) {
+        CHECK(apple_pmp_lookup_profile(unknown[i]) == NULL);
+    }
+}
+
 int main(void)
 {
     size_t i;
@@ -1027,6 +1155,10 @@ int main(void)
     test_plan();
     g_case = "full window";
     test_full_window();
+    g_case = "t6032/t6051 profiles";
+    test_t6032_and_t6051_profiles();
+    g_case = "all soc profiles and fail-closed";
+    test_all_soc_profiles_and_fail_closed();
     printf("apple-pmp: takeover tests passed (record %zu bytes)\n", sizeof(record));
     return 0;
 }

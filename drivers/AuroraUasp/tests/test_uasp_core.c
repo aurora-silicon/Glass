@@ -313,6 +313,134 @@ test_completion_evaluation(void)
     assert(out.srb_status == AURORA_SRB_STATUS_BUSY);
     assert(!out.device_gone);
     assert(out.scsi_status == AURORA_SCSI_STAT_QUEUE_FULL);
+
+    /*
+     * 5. Device removing / surprise-removed latched: cancelled, stalled, or
+     * errored sibling slots must return NO_DEVICE with zero reset requests,
+     * while a slot that already finished cleanly with SCSI GOOD stays SUCCESS.
+     */
+    memset(&in, 0, sizeof(in));
+    in.expected_tag = 4u;
+    in.has_data_phase = true;
+    in.device_removing = true;
+    in.data_requested = 512u * 1024u;
+    in.data_transferred = 0u;
+    in.cmd_outcome = AURORA_URB_OK;
+    in.status_outcome = AURORA_URB_CANCELLED;
+    in.data_outcome = AURORA_URB_CANCELLED;
+    aurora_uasp_evaluate_completion(&in, &out);
+    assert(out.srb_status == AURORA_SRB_STATUS_NO_DEVICE);
+    assert(!out.device_gone);
+    assert(!out.needs_cmd_pipe_reset);
+    assert(!out.needs_status_pipe_reset);
+    assert(!out.needs_data_pipe_reset);
+    assert(!out.needs_port_reset);
+
+    in.status_outcome = AURORA_URB_STALL;
+    in.data_outcome = AURORA_URB_ERROR;
+    aurora_uasp_evaluate_completion(&in, &out);
+    assert(out.srb_status == AURORA_SRB_STATUS_NO_DEVICE);
+    assert(!out.needs_status_pipe_reset);
+    assert(!out.needs_data_pipe_reset);
+    assert(!out.needs_port_reset);
+
+    /* Clean SCSI GOOD while device_removing is true still preserves SUCCESS. */
+    in.cmd_outcome = AURORA_URB_OK;
+    in.status_outcome = AURORA_URB_OK;
+    in.data_outcome = AURORA_URB_OK;
+    in.data_transferred = 4096u;
+    in.status_iu_valid = true;
+    in.status_iu.iu_id = AURORA_UAS_IU_SENSE;
+    in.status_iu.tag = 4u;
+    in.status_iu.scsi_status = AURORA_SCSI_STAT_GOOD;
+    aurora_uasp_evaluate_completion(&in, &out);
+    assert(out.srb_status == AURORA_SRB_STATUS_SUCCESS);
+    assert(out.scsi_status == AURORA_SCSI_STAT_GOOD);
+    assert(out.final_transfer_length == 4096u);
+}
+
+static void
+test_write_through_sync_detection(void)
+{
+    uint8_t write6[6]   = {0x0A, 0x08, 0x00, 0x01, 0x01, 0x00}; /* byte1 is LBA, not FUA */
+    uint8_t write10[10] = {0x2A, 0x00, 0, 0, 0, 0, 0, 0, 1, 0};
+    uint8_t write10_fua[10] = {0x2A, 0x08, 0, 0, 0, 0, 0, 0, 1, 0};
+    uint8_t write12[12] = {0xAA, 0x00, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0};
+    uint8_t write12_fua[12] = {0xAA, 0x08, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0};
+    uint8_t write16[16] = {0x8A, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0};
+    uint8_t write16_fua[16] = {0x8A, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0};
+    uint8_t read10[10]  = {0x28, 0x00, 0, 0, 0, 0, 0, 0, 1, 0};
+    uint8_t sync10[10]  = {0x35, 0x00, 0, 0, 0, 0, 0, 0, 0, 0};
+
+    /* Write-through (adapter_cache_enable == false) without FUA => chain sync */
+    assert(aurora_uasp_cdb_needs_write_through_sync(write6, sizeof(write6), false));
+    assert(aurora_uasp_cdb_needs_write_through_sync(write10, sizeof(write10), false));
+    assert(aurora_uasp_cdb_needs_write_through_sync(write12, sizeof(write12), false));
+    assert(aurora_uasp_cdb_needs_write_through_sync(write16, sizeof(write16), false));
+
+    /* Cached writes (adapter_cache_enable == true) => never chain sync */
+    assert(!aurora_uasp_cdb_needs_write_through_sync(write6, sizeof(write6), true));
+    assert(!aurora_uasp_cdb_needs_write_through_sync(write10, sizeof(write10), true));
+    assert(!aurora_uasp_cdb_needs_write_through_sync(write12, sizeof(write12), true));
+    assert(!aurora_uasp_cdb_needs_write_through_sync(write16, sizeof(write16), true));
+
+    /* Native FUA already set => no extra sync needed */
+    assert(!aurora_uasp_cdb_needs_write_through_sync(write10_fua, sizeof(write10_fua), false));
+    assert(!aurora_uasp_cdb_needs_write_through_sync(write12_fua, sizeof(write12_fua), false));
+    assert(!aurora_uasp_cdb_needs_write_through_sync(write16_fua, sizeof(write16_fua), false));
+
+    /* Non-write opcodes & malformed inputs => false */
+    assert(!aurora_uasp_cdb_needs_write_through_sync(read10, sizeof(read10), false));
+    assert(!aurora_uasp_cdb_needs_write_through_sync(sync10, sizeof(sync10), false));
+    assert(!aurora_uasp_cdb_needs_write_through_sync(write10, 9u, false));
+    assert(!aurora_uasp_cdb_needs_write_through_sync(NULL, 10u, false));
+}
+
+static void
+test_sync_cache_unsupported_detection(void)
+{
+    uint8_t fixed_illegal[18] = {0x70, 0x00, 0x05, 0};
+    uint8_t fixed_deferred_illegal[18] = {0xF1, 0x00, 0x05, 0};
+    uint8_t fixed_ua[18] = {0x70, 0x00, 0x06, 0};
+    uint8_t desc_illegal[8] = {0x72, 0x05, 0x20, 0x00, 0};
+    uint8_t desc_medium_err[8] = {0x73, 0x03, 0x00, 0x00, 0};
+    aurora_uasp_status_iu iu;
+
+    memset(&iu, 0, sizeof(iu));
+    iu.iu_id = AURORA_UAS_IU_SENSE;
+    iu.scsi_status = AURORA_SCSI_STAT_CHECK_CONDITION;
+
+    iu.sense_data = fixed_illegal;
+    iu.sense_length = sizeof(fixed_illegal);
+    assert(aurora_uasp_is_sync_cache_unsupported(&iu));
+
+    iu.sense_data = fixed_deferred_illegal;
+    assert(aurora_uasp_is_sync_cache_unsupported(&iu));
+
+    iu.sense_data = fixed_ua;
+    assert(!aurora_uasp_is_sync_cache_unsupported(&iu));
+
+    iu.sense_data = desc_illegal;
+    iu.sense_length = sizeof(desc_illegal);
+    assert(aurora_uasp_is_sync_cache_unsupported(&iu));
+
+    iu.sense_data = desc_medium_err;
+    assert(!aurora_uasp_is_sync_cache_unsupported(&iu));
+
+    /* Truncated fixed sense (< 3 bytes) fails closed */
+    iu.sense_data = fixed_illegal;
+    iu.sense_length = 2u;
+    assert(!aurora_uasp_is_sync_cache_unsupported(&iu));
+
+    /* Non-CHECK CONDITION or non-Sense IU => false */
+    iu.sense_length = sizeof(fixed_illegal);
+    iu.scsi_status = AURORA_SCSI_STAT_GOOD;
+    assert(!aurora_uasp_is_sync_cache_unsupported(&iu));
+
+    iu.scsi_status = AURORA_SCSI_STAT_CHECK_CONDITION;
+    iu.iu_id = AURORA_UAS_IU_RESPONSE;
+    assert(!aurora_uasp_is_sync_cache_unsupported(&iu));
+    assert(!aurora_uasp_is_sync_cache_unsupported(NULL));
 }
 
 int
@@ -324,6 +452,8 @@ main(void)
     test_status_iu_decoding();
     test_tag_pool();
     test_completion_evaluation();
+    test_write_through_sync_detection();
+    test_sync_cache_unsupported_detection();
     printf("AuroraUaspCore host unit tests: ALL PASSED\n");
     return 0;
 }

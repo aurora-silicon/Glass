@@ -220,7 +220,8 @@ int ntasi_dart_runtime_install_msi_doorbell(
     return NTASI_DART_RUNTIME_OK;
 }
 
-int ntasi_dart_runtime_validate_inherited_deny_all(
+int ntasi_dart_runtime_validate_inherited_deny_all_for_params(
+    const struct ntasi_dart_params *params,
     const uint64_t *carveout,
     size_t carveout_length,
     uint64_t carveout_physical)
@@ -234,21 +235,26 @@ int ntasi_dart_runtime_validate_inherited_deny_all(
     size_t index;
     int status;
 
-    if (carveout == NULL ||
+    if (params == NULL || carveout == NULL ||
         carveout_length != (size_t)NTASI_DART_PAGE_SIZE * 3u)
         return NTASI_DART_RUNTIME_ERR_ARGUMENT;
     if ((carveout_physical & (NTASI_DART_PAGE_SIZE - 1u)) != 0u)
         return NTASI_DART_RUNTIME_ERR_ALIGN;
 
     status = ntasi_dart_pte_encode(
-        &ntasi_dart_params_t8110,
+        params,
         carveout_physical + NTASI_DART_PAGE_SIZE,
         0,
         &expected_l1);
     if (status != NTASI_DART_OK)
         return NTASI_DART_RUNTIME_ERR_RANGE;
+    /* Leaf-only DISABLE_SP (T8020) must never appear on an L1 table PTE;
+     * non-T8110 generations encode L1 table descriptors with VALID only. */
+    if (params != &ntasi_dart_params_t8110)
+        expected_l1 = (expected_l1 & params->offset_mask) | NTASI_DART_PTE_VALID;
+
     status = ntasi_dart_pte_encode(
-        &ntasi_dart_params_t8110,
+        params,
         NTASI_DART_MSI_PAGE_BASE,
         0,
         &expected_leaf);
@@ -267,4 +273,13 @@ int ntasi_dart_runtime_validate_inherited_deny_all(
     }
 
     return NTASI_DART_RUNTIME_OK;
+}
+
+int ntasi_dart_runtime_validate_inherited_deny_all(
+    const uint64_t *carveout,
+    size_t carveout_length,
+    uint64_t carveout_physical)
+{
+    return ntasi_dart_runtime_validate_inherited_deny_all_for_params(
+        &ntasi_dart_params_t8110, carveout, carveout_length, carveout_physical);
 }

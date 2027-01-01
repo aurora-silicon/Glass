@@ -45,6 +45,7 @@
 #include <ntddk.h>
 #include <wdf.h>
 
+#include "../../common/dart/AppleDartCommon.h"
 #include "../AppleBcmCommon/AppleDartClientAbi.h"
 #include "AppleDartClientTableCore.h"
 #include "AppleDartWirelessCore.h"
@@ -85,8 +86,11 @@ typedef struct _APPLE_DART_CLIENT_SERVER {
     WDFWAITLOCK Lock;
 
     /* Live only between a successful PrepareHardware and ReleaseHardware. */
-    volatile ULONG *DartRegisters; /* for the single TLB_CMD write */
+    volatile ULONG *DartRegisters; /* for generation-appropriate TLBI/unlock writes */
     ULONG DartRegisterLength;
+    struct apple_dart_hw_info DartHwInfo;
+    const struct ntasi_dart_params *DartParams;
+    uint32_t BoundSid;
     uint64_t *L1;                  /* carveout + 0x0000 */
     uint64_t *ClientL2;            /* carveout + 0x8000 */
     uint64_t ClientL2Physical;
@@ -223,6 +227,9 @@ NTSTATUS AppleDartClientServerCreate(PAPPLE_DART_CLIENT_SERVER Server,
 NTSTATUS AppleDartClientServerStart(PAPPLE_DART_CLIENT_SERVER Server,
                                     volatile ULONG *DartRegisters,
                                     ULONG DartRegisterLength,
+                                    const struct apple_dart_hw_info *DartHwInfo,
+                                    const struct ntasi_dart_params *DartParams,
+                                    uint32_t BoundSid,
                                     PUCHAR CarveoutBase,
                                     ULONG CarveoutLength,
                                     uint64_t CarveoutPhysical);

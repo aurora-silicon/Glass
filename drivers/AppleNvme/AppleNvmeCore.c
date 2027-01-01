@@ -529,6 +529,415 @@ ntasi_ans_pmgr_soc_for_crs(uint64_t asc_base,
     return ntasi_ans_pmgr_soc_for_asc_base(asc_base);
 }
 
+static uint32_t
+pmgr_rd32_le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static bool
+pmgr_adt_name_equals(const uint8_t *entry, const char *name)
+{
+    unsigned int i;
+
+    for (i = 0; i < 16u; ++i) {
+        uint8_t want = (uint8_t)name[i];
+        if (entry[32u + i] != want)
+            return false;
+        if (want == 0u)
+            return true;
+    }
+    return false;
+}
+
+static bool
+pmgr_adt_decode_entry(const uint8_t *entry,
+                      const uint64_t *reg_bases,
+                      const uint64_t *reg_sizes,
+                      uint32_t reg_count,
+                      const uint8_t *ps_regs,
+                      uint32_t ps_regs_count,
+                      const uint8_t *ps_groups,
+                      uint32_t ps_groups_count,
+                      uint64_t *out_addr)
+{
+    uint32_t reg_idx = 0;
+    uint32_t reg_off = 0;
+    uint64_t total_off = 0;
+    uint64_t base;
+    uint64_t size;
+    uint64_t resolved;
+
+    if (ps_regs != NULL && ps_regs_count >= 3u) {
+        uint8_t addr_off = entry[10];
+        uint8_t psreg_idx = entry[11];
+        uint32_t word_off = (uint32_t)psreg_idx * 3u;
+
+        if (word_off + 3u > ps_regs_count)
+            return false;
+        reg_idx = pmgr_rd32_le(ps_regs + (size_t)word_off * 4u);
+        reg_off = pmgr_rd32_le(ps_regs + (size_t)(word_off + 1u) * 4u);
+        total_off = (uint64_t)reg_off + ((uint64_t)addr_off << 3);
+    } else if (ps_groups != NULL && ps_groups_count >= 3u) {
+        uint32_t gw = pmgr_rd32_le(entry + 16u);
+        uint32_t grp = gw >> 24;
+        uint32_t off = gw & 0xFFFFFFu;
+        uint32_t word_off = grp * 3u;
+
+        if (word_off + 3u > ps_groups_count)
+            return false;
+        reg_idx = pmgr_rd32_le(ps_groups + (size_t)word_off * 4u);
+        reg_off = pmgr_rd32_le(ps_groups + (size_t)(word_off + 1u) * 4u);
+        total_off = (uint64_t)reg_off + (uint64_t)off;
+    } else {
+        return false;
+    }
+
+    if (reg_idx >= reg_count)
+        return false;
+    base = reg_bases[reg_idx];
+    size = reg_sizes[reg_idx];
+    if (base < UINT64_C(0x100000000) || size < NTASI_ANS_PMGR_WORD_SIZE)
+        return false;
+    if (total_off > size - NTASI_ANS_PMGR_WORD_SIZE)
+        return false;
+    if (total_off > UINT64_MAX - NTASI_ANS_PMGR_WORD_SIZE ||
+        base > UINT64_MAX - (total_off + NTASI_ANS_PMGR_WORD_SIZE))
+        return false;
+    resolved = base + total_off;
+    if ((resolved & (NTASI_ANS_PMGR_WORD_SIZE - 1u)) != 0u)
+        return false;
+    *out_addr = resolved;
+    return true;
+}
+
+static bool
+pmgr_adt_find_domain(const uint8_t *devices,
+                     uint32_t device_count,
+                     const uint64_t *reg_bases,
+                     const uint64_t *reg_sizes,
+                     uint32_t reg_count,
+                     const uint8_t *ps_regs,
+                     uint32_t ps_regs_count,
+                     const uint8_t *ps_groups,
+                     uint32_t ps_groups_count,
+                     const char *name,
+                     uint64_t *out_addr)
+{
+    uint32_t i;
+    bool use_ps_groups =
+        !(ps_regs != NULL && ps_regs_count >= 3u) &&
+        (ps_groups != NULL && ps_groups_count >= 3u);
+    uint32_t nonvirt_matches = 0;
+    uint64_t nonvirt_addr = 0;
+    bool nonvirt_ok = false;
+    uint32_t virt_matches = 0;
+    uint64_t virt_addr = 0;
+    bool virt_ok = false;
+
+    for (i = 0; i < device_count; ++i) {
+        const uint8_t *entry = devices + (size_t)i * 48u;
+        uint8_t flags;
+
+        if (!pmgr_adt_name_equals(entry, name))
+            continue;
+        flags = entry[0];
+        if ((flags & 0x10u) == 0u) {
+            nonvirt_matches++;
+            if (nonvirt_matches == 1u) {
+                nonvirt_ok = pmgr_adt_decode_entry(
+                    entry, reg_bases, reg_sizes, reg_count,
+                    ps_regs, ps_regs_count, ps_groups, ps_groups_count,
+                    &nonvirt_addr);
+            }
+        } else if (use_ps_groups) {
+            /* PMGR2 (e.g. t8152 /arm-io/pmgr-child) carries flags bit 4
+             * alongside a non-zero (group, offset) on real hardware domains;
+             * only (group == 0 && offset == 0) is a true virtual wrapper. */
+            uint32_t gw = pmgr_rd32_le(entry + 16u);
+            if (gw == 0u)
+                continue;
+            virt_matches++;
+            if (virt_matches == 1u) {
+                virt_ok = pmgr_adt_decode_entry(
+                    entry, reg_bases, reg_sizes, reg_count,
+                    ps_regs, ps_regs_count, ps_groups, ps_groups_count,
+                    &virt_addr);
+            }
+        }
+    }
+
+    if (nonvirt_matches > 0u) {
+        if (nonvirt_matches == 1u && nonvirt_ok) {
+            *out_addr = nonvirt_addr;
+            return true;
+        }
+        return false;
+    }
+    if (use_ps_groups && virt_matches == 1u && virt_ok) {
+        *out_addr = virt_addr;
+        return true;
+    }
+    return false;
+}
+
+static bool
+pmgr_adt_select_domain(const uint8_t *devices,
+                       uint32_t device_count,
+                       const uint64_t *reg_bases,
+                       const uint64_t *reg_sizes,
+                       uint32_t reg_count,
+                       const uint8_t *ps_regs,
+                       uint32_t ps_regs_count,
+                       const uint8_t *ps_groups,
+                       uint32_t ps_groups_count,
+                       const char *const *candidates,
+                       unsigned int candidate_count,
+                       uint64_t *out_addr,
+                       const char **out_name)
+{
+    unsigned int c;
+
+    for (c = 0; c < candidate_count; ++c) {
+        if (pmgr_adt_find_domain(devices, device_count, reg_bases, reg_sizes,
+                                 reg_count, ps_regs, ps_regs_count, ps_groups,
+                                 ps_groups_count, candidates[c], out_addr)) {
+            if (out_name != NULL)
+                *out_name = candidates[c];
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
+ntasi_ans_pmgr_resolve_adt_layout(
+    uint64_t asc_base,
+    uint32_t chip_id,
+    const uint8_t *devices,
+    uint32_t devices_size,
+    const uint64_t *reg_bases,
+    const uint64_t *reg_sizes,
+    uint32_t reg_count,
+    const uint8_t *ps_regs,
+    uint32_t ps_regs_size,
+    const uint8_t *ps_groups,
+    uint32_t ps_groups_size,
+    struct ntasi_ans_pmgr_soc_layout *out_layout)
+{
+    static const char *const ans_names[] = { "ANS2", "ANS" };
+    static const char *const st_names[] = { "APCIE_ST", "APCIE_ST0" };
+    static const char *const sys0_names[] = {
+        "APCIE_ST_SYS", "APCIE_SYS_ST", "APCIE_SYS_ST0", "APCIE_SYS_ST0_O"
+    };
+    static const char *const sys1_names[] = { "APCIE_ST1_SYS", "APCIE_SYS_ST1" };
+    uint32_t dev_count;
+    uint32_t ps_regs_words;
+    uint32_t ps_groups_words;
+    uint64_t ans_pa = 0;
+    uint64_t st_pa = 0;
+    uint64_t sys0_pa = 0;
+    uint64_t sys1_pa = 0;
+    const char *ans_name = "(absent)";
+    const char *st_name = "(absent)";
+    const char *sys0_name = "(absent)";
+    const char *sys1_name = "(absent)";
+    uint64_t page0;
+    uint64_t page1 = 0;
+    uint64_t st_page;
+
+    if (out_layout == NULL || devices == NULL || devices_size < 48u ||
+        (devices_size % 48u) != 0u || reg_bases == NULL || reg_sizes == NULL ||
+        reg_count == 0u)
+        return false;
+    if ((ps_regs == NULL && ps_regs_size != 0u) ||
+        (ps_groups == NULL && ps_groups_size != 0u) ||
+        (ps_regs_size % 12u) != 0u || (ps_groups_size % 12u) != 0u)
+        return false;
+
+    dev_count = devices_size / 48u;
+    ps_regs_words = (ps_regs != NULL) ? (ps_regs_size / 4u) : 0u;
+    ps_groups_words = (ps_groups != NULL) ? (ps_groups_size / 4u) : 0u;
+    if (ps_regs_words < 3u && ps_groups_words < 3u)
+        return false;
+
+    if (!pmgr_adt_select_domain(devices, dev_count, reg_bases, reg_sizes,
+                                reg_count, ps_regs, ps_regs_words, ps_groups,
+                                ps_groups_words, ans_names, 2u, &ans_pa,
+                                &ans_name))
+        return false;
+    if (!pmgr_adt_select_domain(devices, dev_count, reg_bases, reg_sizes,
+                                reg_count, ps_regs, ps_regs_words, ps_groups,
+                                ps_groups_words, st_names, 2u, &st_pa,
+                                &st_name))
+        return false;
+    if (ans_pa == st_pa)
+        return false;
+
+    {
+        uint8_t *raw = (uint8_t *)out_layout;
+        size_t z;
+
+        for (z = 0; z < sizeof(*out_layout); ++z)
+            raw[z] = 0u;
+    }
+    page0 = ans_pa & ~UINT64_C(0xfff);
+    st_page = st_pa & ~UINT64_C(0xfff);
+    if (st_page != page0)
+        page1 = st_page;
+
+    out_layout->name = "live-ADT";
+    out_layout->asc_base = asc_base;
+    out_layout->block_base = page0;
+    out_layout->chip_id = chip_id;
+
+    out_layout->offset[NTASI_ANS_PMGR_DOMAIN_ANS2] = ans_pa - page0;
+    out_layout->policy[NTASI_ANS_PMGR_DOMAIN_ANS2] = NTASI_ANS_PMGR_POLICY_REQUIRED;
+    out_layout->domain_name[NTASI_ANS_PMGR_DOMAIN_ANS2] = ans_name;
+
+    out_layout->offset[NTASI_ANS_PMGR_DOMAIN_APCIE_ST] = st_pa - st_page;
+    out_layout->domain_block[NTASI_ANS_PMGR_DOMAIN_APCIE_ST] =
+        (st_page != page0) ? st_page : 0u;
+    out_layout->policy[NTASI_ANS_PMGR_DOMAIN_APCIE_ST] = NTASI_ANS_PMGR_POLICY_REQUIRED;
+    out_layout->domain_name[NTASI_ANS_PMGR_DOMAIN_APCIE_ST] = st_name;
+
+    out_layout->policy[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] = NTASI_ANS_PMGR_POLICY_ABSENT;
+    out_layout->domain_name[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] = "(absent)";
+    out_layout->policy[NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = NTASI_ANS_PMGR_POLICY_ABSENT;
+    out_layout->domain_name[NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = "(absent)";
+
+    if (pmgr_adt_select_domain(devices, dev_count, reg_bases, reg_sizes,
+                               reg_count, ps_regs, ps_regs_words, ps_groups,
+                               ps_groups_words, sys0_names, 4u, &sys0_pa,
+                               &sys0_name) &&
+        sys0_pa != ans_pa && sys0_pa != st_pa) {
+        uint64_t p = sys0_pa & ~UINT64_C(0xfff);
+
+        if (p == page0 || page1 == 0u || p == page1) {
+            if (p != page0 && page1 == 0u)
+                page1 = p;
+            out_layout->offset[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] = sys0_pa - p;
+            out_layout->domain_block[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] =
+                (p != page0) ? p : 0u;
+            out_layout->policy[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] =
+                NTASI_ANS_PMGR_POLICY_ADVISORY;
+            out_layout->domain_name[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] = sys0_name;
+        }
+    }
+
+    if (pmgr_adt_select_domain(devices, dev_count, reg_bases, reg_sizes,
+                               reg_count, ps_regs, ps_regs_words, ps_groups,
+                               ps_groups_words, sys1_names, 2u, &sys1_pa,
+                               &sys1_name) &&
+        sys1_pa != ans_pa && sys1_pa != st_pa && sys1_pa != sys0_pa) {
+        uint64_t p = sys1_pa & ~UINT64_C(0xfff);
+
+        if (p == page0 || page1 == 0u || p == page1) {
+            if (p != page0 && page1 == 0u)
+                page1 = p;
+            out_layout->offset[NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = sys1_pa - p;
+            out_layout->domain_block[NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] =
+                (p != page0) ? p : 0u;
+            out_layout->policy[NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] =
+                NTASI_ANS_PMGR_POLICY_ADVISORY;
+            out_layout->domain_name[NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = sys1_name;
+        }
+    }
+
+    return true;
+}
+
+struct ntasi_ans_board_quirk_entry {
+    uint32_t chip_id;
+    uint32_t board_id;
+    const char *target_type;
+    uint32_t quirks;
+};
+
+static const struct ntasi_ans_board_quirk_entry ntasi_ans_board_quirks_table[] = {
+    /* J704 (MacBook Pro 14-inch, M5 / T8142, board-id 0x22): ANS RTKit cold
+     * boot requires SET_IOP_PWR_STATE(INIT) after CPU release. */
+    { 0x8142u, 0x22u, "j704", NTASI_ANS_BOARD_QUIRK_RTKIT_COLD_INIT },
+};
+
+static char
+ans_ascii_lower(char c)
+{
+    if (c >= 'A' && c <= 'Z')
+        return (char)(c + ('a' - 'A'));
+    return c;
+}
+
+static bool
+ans_target_type_matches(const char *candidate, const char *expected)
+{
+    static const char prefix[] = "apple,";
+    size_t len = 0;
+    size_t i;
+
+    if (candidate == NULL || expected == NULL ||
+        candidate[0] == '\0' || expected[0] == '\0')
+        return false;
+
+    for (i = 0; i < 6u; ++i) {
+        if (candidate[i] == '\0' ||
+            ans_ascii_lower(candidate[i]) != prefix[i])
+            break;
+    }
+    if (i == 6u)
+        candidate += 6u;
+
+    while (candidate[len] != '\0')
+        ++len;
+    if (len > 2u &&
+        ans_ascii_lower(candidate[len - 2u]) == 'a' &&
+        ans_ascii_lower(candidate[len - 1u]) == 'p')
+        len -= 2u;
+    if (len == 0u)
+        return false;
+
+    for (i = 0; i < len; ++i) {
+        if (expected[i] == '\0' ||
+            ans_ascii_lower(candidate[i]) != ans_ascii_lower(expected[i]))
+            return false;
+    }
+    return expected[len] == '\0';
+}
+
+uint32_t
+ntasi_ans_board_quirks(uint32_t chip_id,
+                       bool board_id_valid,
+                       uint32_t board_id,
+                       const char *target_type)
+{
+    bool has_target = (target_type != NULL && target_type[0] != '\0');
+    uint32_t quirks = 0u;
+    size_t i;
+
+    if (chip_id == 0u || (!board_id_valid && !has_target))
+        return 0u;
+
+    for (i = 0;
+         i < sizeof(ntasi_ans_board_quirks_table) /
+             sizeof(ntasi_ans_board_quirks_table[0]);
+         ++i) {
+        const struct ntasi_ans_board_quirk_entry *entry =
+            &ntasi_ans_board_quirks_table[i];
+
+        if (entry->chip_id != chip_id)
+            continue;
+        if (board_id_valid && entry->board_id != board_id)
+            continue;
+        if (has_target &&
+            !ans_target_type_matches(target_type, entry->target_type))
+            continue;
+        quirks |= entry->quirks;
+    }
+
+    return quirks;
+}
+
 int ntasi_ans_pmgr_validate_layout(const uint64_t *addresses,
                                    unsigned int count,
                                    const struct ntasi_ans_pmgr_soc_layout *soc,

@@ -328,6 +328,8 @@ static BOOLEAN AgxwSubmitFenceDependencyEnqueue(PAGXW_ADAPTER Adapter, PAGXW_FEN
     return FALSE;
 }
 static VOID AgxwSubmitFenceDependencyFree(PAGXW_FENCE_DEPENDENCY_SUBMIT Record) { (void)Record; }
+static unsigned fm_flip_wakes;
+VOID AgxwQueueDisplayFlipWorker(PAGXW_ADAPTER Adapter) { (void)Adapter; fm_flip_wakes++; }
 static int AgxwSubmitFenceDependencyEvaluate(PAGXW_ADAPTER Adapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit)
 {
     (void)Adapter;

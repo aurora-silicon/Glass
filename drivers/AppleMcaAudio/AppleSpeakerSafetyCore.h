@@ -416,6 +416,7 @@ struct ntasi_spksafe_supervisor {
     struct ntasi_spksafe_globals g;
     struct ntasi_spksafe_speaker_state speakers[NTASI_SPKSAFE_SPEAKER_COUNT];
     const struct ntasi_spksafe_speaker_cfg *cfg;
+    unsigned int speaker_count;                    /* active speakers (1..6) */
 
     uint8_t base_dvc;                              /* resting attenuation   */
     uint8_t dvc[NTASI_SPKSAFE_SPEAKER_COUNT];      /* what to program now   */
@@ -434,10 +435,22 @@ struct ntasi_spksafe_supervisor {
 };
 
 /*
- * Initialise the supervisor.  Post-condition, asserted by a host test:
- * armed == false, tripped == false, verdict == MUTED, and every entry of
- * `dvc` is the locked resting value.  A driver that forgets to call anything
- * else can still not make a sound.
+ * Initialise the supervisor for `speaker_count` speakers (1..NTASI_SPKSAFE_SPEAKER_COUNT)
+ * matching `g->channels == speaker_count * 2`.  Fails closed (tripped) if
+ * `speaker_count` or `g->channels` is invalid or inconsistent.
+ */
+void ntasi_spksafe_supervisor_init_n(struct ntasi_spksafe_supervisor *sup,
+                                     const struct ntasi_spksafe_globals *g,
+                                     const struct ntasi_spksafe_speaker_cfg *cfg,
+                                     unsigned int speaker_count,
+                                     uint8_t base_dvc, bool assume_hot,
+                                     uint64_t now_100ns);
+
+/*
+ * Initialise the supervisor for 6 speakers (J414s/J316s default).  Post-condition,
+ * asserted by a host test: armed == false, tripped == false, verdict == MUTED,
+ * and every entry of `dvc` is the locked resting value.  A driver that forgets
+ * to call anything else can still not make a sound.
  */
 void ntasi_spksafe_supervisor_init(struct ntasi_spksafe_supervisor *sup,
                                    const struct ntasi_spksafe_globals *g,

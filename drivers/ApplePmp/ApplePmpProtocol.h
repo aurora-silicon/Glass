@@ -103,6 +103,7 @@ struct apple_pmp_protocol {
     int32_t  last_error;
 };
 
+/* Lookup declarative PMP SoC profile; returns NULL (fail closed) on unknown chip_id. */
 const struct apple_pmp_soc_profile *apple_pmp_lookup_profile(uint32_t chip_id);
 
 void apple_pmp_protocol_init(struct apple_pmp_protocol *proto,

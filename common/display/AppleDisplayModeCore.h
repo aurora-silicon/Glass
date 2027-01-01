@@ -69,6 +69,31 @@
 #define ASI_DISP_J516C_WIDTH  3456u
 #define ASI_DISP_J516C_HEIGHT 2234u
 #define ASI_DISP_J516C_STRIDE 13824u
+
+/* J314s and J316s share T6000. Mu publishes stride * height rounded
+ * to 16 KiB. Only accept the two known packed layouts and require the
+ * caller to match the physical DART mapping to the firmware resource. */
+static inline bool asi_disp_t6000_retained_mode(
+    uint64_t length, uint32_t *width, uint32_t *height, uint32_t *pitch)
+{
+    const uint64_t mask = UINT64_C(0x3fff);
+    const uint64_t large = (uint64_t)ASI_DISP_J516C_STRIDE * ASI_DISP_J516C_HEIGHT;
+    if (!width || !height || !pitch)
+        return false;
+    if (length == ((ASI_DISP_J414S_FB_SIZE + mask) & ~mask)) {
+        *width = ASI_DISP_J414S_WIDTH;
+        *height = ASI_DISP_J414S_HEIGHT;
+        *pitch = ASI_DISP_J414S_STRIDE;
+    } else if (length == ((large + mask) & ~mask)) {
+        *width = ASI_DISP_J516C_WIDTH;
+        *height = ASI_DISP_J516C_HEIGHT;
+        *pitch = ASI_DISP_J516C_STRIDE;
+    } else {
+        return false;
+    }
+    return true;
+}
+
 #define ASI_DISP_J516C_WIDTH_MM  346u
 #define ASI_DISP_J516C_HEIGHT_MM 223u
 #define ASI_DISP_J313_WIDTH  2560u
@@ -215,6 +240,15 @@ int asi_disp_timing_j313_fixed(uint32_t refresh_hz,
 bool asi_disp_fb_is_j313_native(uint32_t width, uint32_t height,
                                 uint32_t stride);
 
+/* Select native raster timing for the direct DCP owner path. Uses the exact
+ * fixed timing for known laptop panel geometries and routes every other active
+ * resolution dynamically to asi_disp_timing_mu_rb() instead of hardcoding a
+ * J813 2560x1664 fallback. Fails closed on zero or out-of-range geometry. */
+int asi_disp_select_direct_timing(uint32_t board_width, uint32_t board_height,
+                                  uint32_t post_width, uint32_t post_height,
+                                  uint32_t post_pitch, uint32_t refresh_hz,
+                                  struct asi_disp_timing *out);
+
 /* Choose the WDDM-visible fixed rate from measured DCP state and the release
  * gate. POST-only is 60 Hz. A takeover must prove the exact selected firmware
  * rate: 60 while the 120 gate is off or IOMFB is unavailable, 120 only when
@@ -300,6 +334,22 @@ int asi_disp_compute_scaled_dst_rect(uint32_t src_w, uint32_t src_h,
                                      uint32_t panel_w, uint32_t panel_h,
                                      enum asi_disp_scaling scaling,
                                      struct asi_disp_rect *dst);
+
+struct asi_disp_signed_rect {
+    int32_t left, top, right, bottom;
+};
+
+/* What is left of a 4:2:0 video picture of video_w x video_h on a desktop of
+ * mode_w x mode_h: `src` of the picture is shown at `dst`, and only the part
+ * inside `clip` and the desktop. Fails when the cut does not fall on whole
+ * chroma samples or DCP cannot take the rest as a layer. */
+int asi_disp_video_layer_rects(uint32_t video_w, uint32_t video_h,
+                               uint32_t mode_w, uint32_t mode_h,
+                               const struct asi_disp_signed_rect *src,
+                               const struct asi_disp_signed_rect *dst,
+                               const struct asi_disp_signed_rect *clip,
+                               struct asi_disp_rect *out_src,
+                               struct asi_disp_rect *out_dst);
 
 /* Map a clipped hardware cursor rectangle from logical source coordinates
  * [0, src_w) x [0, src_h) into physical panel coordinates inside primary_dst,

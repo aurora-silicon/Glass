@@ -33,6 +33,9 @@ WINPE_PROFILE_DIR="${AURORA_WINPE_PROFILE_DIR:-${NTASI_WINPE_PROFILE_DIR:-}}"
 WINPE_MANIFEST_EXPECTED_SHA256="${AURORA_WINPE_MANIFEST_SHA256:-${NTASI_WINPE_MANIFEST_SHA256:-}}"
 WINPE_IMAGE="${AURORA_WINPE_IMAGE:-}"
 WINPE_IMAGE_EXPECTED_SHA256="${AURORA_WINPE_IMAGE_SHA256:-}"
+TPM_ENABLED="${AURORADBG_TPM:-0}"
+TPM_PROFILE="${AURORADBG_TPM_PROFILE:-}"
+TPM_CREATE="${AURORADBG_TPM_CREATE:-0}"
 MU_LOG_DIR="${MU_LOG_DIR:-$REPO_DIR/build/m2-pro-readiness/logs}"
 REBOOT=1
 PAUSE_BEFORE_GUEST=0
@@ -143,7 +146,62 @@ unset AURORA_HARDWARE_LOCK_HELD
 PYTHON="${M1N1_PYTHON:-$M1N1_DIR/.venv/bin/python}"
 M1N1_IMAGE=""
 M1N1_PROXY_CLIENT="$M1N1_DIR/proxyclient/m1n1/proxy.py"
+RUN_GUEST_TOOL="$M1N1_DIR/proxyclient/tools/run_guest.py"
 MU_PROFILE_VERIFIER="$MU_DIR/Tools/verify-windows-profile.py"
+
+# TPM handoff is opt-in and off by default, so the normal j414s launch does
+# not depend on the optional run_guest.py TPM options and never exposes a
+# mode-0 CRB that answers TPM_RC_FAILURE. Enable with AURORADBG_TPM=1 and an
+# explicit profile directory (AURORADBG_TPM_PROFILE; relative paths are
+# resolved here, before the launcher changes into M1N1_DIR).
+# AURORADBG_TPM_CREATE=1 asks run_guest to create that profile fresh. The
+# launcher refuses inconsistent values instead of silently ignoring them.
+case "$TPM_ENABLED" in
+    0|1) ;;
+    *)
+        printf 'AURORADBG_TPM must be 0 or 1\n' >&2
+        exit 2
+        ;;
+esac
+case "$TPM_CREATE" in
+    0|1) ;;
+    *)
+        printf 'AURORADBG_TPM_CREATE must be 0 or 1\n' >&2
+        exit 2
+        ;;
+esac
+if [[ "$TPM_ENABLED" == "1" ]]; then
+    if [[ -z "$TPM_PROFILE" ]]; then
+        if [[ "$TPM_CREATE" == "1" ]]; then
+            printf 'AURORADBG_TPM_CREATE=1 requires AURORADBG_TPM_PROFILE\n' >&2
+        else
+            printf 'AURORADBG_TPM=1 requires AURORADBG_TPM_PROFILE\n' >&2
+        fi
+        exit 2
+    fi
+    if [[ "$TPM_PROFILE" != /* ]]; then
+        TPM_PROFILE="$PWD/$TPM_PROFILE"
+    fi
+    [[ -f "$RUN_GUEST_TOOL" ]] || {
+        printf 'Missing m1n1 run_guest.py for TPM handoff: %s\n' "$RUN_GUEST_TOOL" >&2
+        exit 1
+    }
+    grep -Fq -- '--attach-tpm' "$RUN_GUEST_TOOL" &&
+        grep -Fq -- '--tpm-profile' "$RUN_GUEST_TOOL" &&
+        grep -Fq -- '--tpm-create' "$RUN_GUEST_TOOL" || {
+            printf 'm1n1 run_guest.py has no TPM handoff support (--attach-tpm/--tpm-profile/--tpm-create)\n' >&2
+            exit 1
+        }
+else
+    [[ -z "$TPM_PROFILE" ]] || {
+        printf 'AURORADBG_TPM_PROFILE requires AURORADBG_TPM=1\n' >&2
+        exit 2
+    }
+    [[ "$TPM_CREATE" != "1" ]] || {
+        printf 'AURORADBG_TPM_CREATE=1 requires AURORADBG_TPM=1\n' >&2
+        exit 2
+    }
+fi
 
 [[ -n "$M1N1_ARTIFACT_DIR" ]] || {
     printf '%s\n' 'Missing required --m1n1-artifacts; mutable checkout builds are forbidden' >&2
@@ -172,6 +230,31 @@ fi
     printf '%s\n' "No Mu manifest.json in $MU_ARTIFACT_DIR and no --mu-manifest-sha256" >&2
     exit 2
 }
+
+# Route by Mu manifest schema. Current Mu (Tools/seal.py) emits only
+# aurora.mu-firmware.v1, which has no profile-era verifier; the inline resolver
+# below performs the complete v1 check itself. Legacy v2/v3 manifests keep
+# the external verifier path. Anything else fails closed here.
+MU_MANIFEST_SCHEMA="$(python3 - "$MU_ARTIFACT_DIR/manifest.json" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        schema = json.load(handle).get("schema")
+except Exception:
+    schema = ""
+print(schema if isinstance(schema, str) else "")
+PY
+)"
+case "$MU_MANIFEST_SCHEMA" in
+    aurora.mu-firmware.v1|ntasi.j414s.mu-profile.v2|ntasi.mu-profile.v3)
+        ;;
+    *)
+        printf 'Unsupported Mu manifest schema: %s\n' "${MU_MANIFEST_SCHEMA:-<missing>}" >&2
+        exit 1
+        ;;
+esac
 
 if [[ -n "$M1N1_ARTIFACT_DIR" ]]; then
     # Resolve the launch image and its expected digest from the immutable
@@ -224,6 +307,13 @@ fi
 # nested gitlinks, builder digest, logs/reports, all 94 images, FV/FFS and ACPI
 # evidence, plus profile policy. The small parser below only resolves the FD
 # after that independent verification succeeds.
+#
+# aurora.mu-firmware.v1 has no profile-era contract or verifier. For v1 the
+# inline resolver below is the complete check: schema, device/configuration,
+# manifest pin, source commit vs artifact directory, firmware name/size/SHA-256
+# and GPU ACPI HID define. It does not claim the old FV/FFS, ACPI, build-report
+# or gitlink evidence because v1 manifests do not carry it.
+if [[ "$MU_MANIFEST_SCHEMA" != "aurora.mu-firmware.v1" ]]; then
 [[ -f "$MU_PROFILE_VERIFIER" ]] || {
     printf 'Missing unified Mu profile verifier: %s\n' "$MU_PROFILE_VERIFIER" >&2
     exit 1
@@ -265,6 +355,7 @@ else
     exit 1
 fi
 rm -f -- "$MU_VERIFY_LOG"
+fi
 
 # The Python below used to be an inline heredoc INSIDE the process
 # substitution -- `read ... < <(python3 - ... <<'PY' ... PY)`. That parses
@@ -278,6 +369,7 @@ cat >"$MU_RESOLVE_PY" <<'PY'
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 
 artifact_dir = Path(sys.argv[1]).resolve()
@@ -287,6 +379,72 @@ if actual_manifest_sha != sys.argv[2]:
     raise SystemExit("unified Mu manifest hash mismatch")
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 schema = manifest.get("schema")
+if schema == "aurora.mu-firmware.v1":
+    # Current Mu seal format (Tools/seal.py). No profile record, profile ABI or
+    # branch field exists. Check every field the launcher depends on; all
+    # failures are fatal (fail closed). Old FV/FFS/ACPI/gitlink evidence is not
+    # part of v1 and is not claimed here.
+    if manifest.get("device") != "j414s":
+        raise SystemExit("Mu v1 manifest device is not a j414s build")
+    cfg = manifest.get("configuration")
+    if not isinstance(cfg, str) or re.fullmatch(r"j414s(?:[+-][a-z0-9]+)*", cfg) is None:
+        raise SystemExit("Mu v1 manifest configuration is not a j414s build")
+    source = manifest.get("source")
+    if not isinstance(source, dict):
+        raise SystemExit("Mu v1 manifest has no source record")
+    commit = source.get("commit")
+    if not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}", commit) is None:
+        raise SystemExit("Mu v1 manifest has no full lowercase hex source commit")
+    if artifact_dir.name != "artifacts" or artifact_dir.parent.name != commit:
+        raise SystemExit("Mu v1 artifact directory does not match its commit")
+    if not isinstance(source.get("clean"), bool):
+        raise SystemExit("Mu v1 manifest source.clean is not a boolean")
+    if source.get("clean") is False:
+        print("warning: Mu v1 manifest was sealed from a dirty tree", file=sys.stderr)
+    record = manifest.get("firmware")
+    if not isinstance(record, dict):
+        raise SystemExit("Mu v1 manifest has no firmware record")
+    if record.get("name") != "MACBOOKPROEARLY2023_EFI.fd":
+        raise SystemExit("Mu v1 manifest has an unexpected firmware name")
+    firmware = artifact_dir / record["name"]
+    expected = record.get("sha256")
+    size = record.get("size")
+    if not isinstance(expected, str) or re.fullmatch(r"[0-9a-f]{64}", expected) is None:
+        raise SystemExit("Mu v1 manifest has no valid firmware SHA-256")
+    if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+        raise SystemExit("Mu v1 manifest has no valid firmware size")
+    if firmware.is_symlink():
+        raise SystemExit("Mu v1 manifest firmware must not be a symlink")
+    try:
+        firmware.resolve(strict=False).relative_to(artifact_dir)
+    except ValueError:
+        raise SystemExit("Mu v1 manifest firmware escapes artifact directory")
+    if not firmware.is_file():
+        raise SystemExit("Mu v1 manifest omits its firmware")
+    if firmware.stat().st_size != size:
+        raise SystemExit("Mu v1 firmware size mismatch")
+    actual = hashlib.sha256(firmware.read_bytes()).hexdigest()
+    if actual != expected:
+        raise SystemExit("Mu v1 firmware hash mismatch")
+    defines = manifest.get("defines")
+    if not isinstance(defines, dict):
+        raise SystemExit("Mu v1 manifest has no defines record")
+    hid_define = defines.get("BLD_*_NTASI_GPU_ACPI_HID")
+    if hid_define in (None, ""):
+        raise SystemExit("Mu v1 manifest is missing the GPU ACPI HID define")
+    gpu_hid = (
+        {"23": "NTAS0023", "24": "NTAS0024"}.get(hid_define)
+        if isinstance(hid_define, str)
+        else None
+    )
+    if gpu_hid is None:
+        raise SystemExit("Mu v1 manifest has an unsupported GPU ACPI HID define")
+    # profile_abi carries the schema so the WinPE pairing gate below can
+    # explicitly refuse sealed v2/v3 WinPE profiles paired with a v1 manifest.
+    profile = "v1:" + manifest["configuration"]
+    profile_abi = schema
+    print(f"{firmware}\t{actual}\t{profile}\t{profile_abi}\t{commit}\t{gpu_hid}")
+    raise SystemExit(0)
 if not (
     schema == "ntasi.j414s.mu-profile.v2"
     or (schema == "ntasi.mu-profile.v3" and manifest.get("target") == "j414s")
@@ -623,6 +781,14 @@ if [[ -n "$WINPE_PROFILE_DIR" || -n "$WINPE_MANIFEST_EXPECTED_SHA256" ]]; then
         printf 'Missing required --winpe-profile\n' >&2
         exit 2
     }
+    # Sealed WinPE profiles pin the legacy v2/v3 Mu profile ABI; a v1 manifest
+    # has no profile_abi and cannot satisfy that pairing. Direct --winpe-image
+    # boots below remain hash-pinned and do not use profile pairing.
+    [[ "$MU_MANIFEST_SCHEMA" != "aurora.mu-firmware.v1" ]] || {
+        printf 'Sealed WinPE profiles require a v2/v3 Mu manifest; %s is aurora.mu-firmware.v1\n' \
+            "$MU_ARTIFACT_DIR" >&2
+        exit 1
+    }
     [[ "$WINPE_MANIFEST_EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
         printf 'Missing or invalid --winpe-manifest-sha256\n' >&2
         exit 2
@@ -760,7 +926,6 @@ grep -Fq 'class _DeferredTerminationSignals' "$M1N1_PROXY_CLIENT" &&
 if [[ -n "$RAMDISK_IMAGE" ]]; then
     RAMDISK_IMAGE="$(cd "$(dirname "$RAMDISK_IMAGE")" && pwd)/$(basename "$RAMDISK_IMAGE")"
     RAMDISK_PREPARE="$REPO_DIR/tools/prepare-appended-fat-ramdisk.py"
-    RUN_GUEST_TOOL="$M1N1_DIR/proxyclient/tools/run_guest.py"
     for required in "$RAMDISK_IMAGE" "$RAMDISK_PREPARE" "$RUN_GUEST_TOOL"; do
         [[ -f "$required" ]] || {
             printf 'Missing appended-ramdisk input: %s\n' "$required" >&2
@@ -965,6 +1130,17 @@ RUN_GUEST_ARGS=(-r -E 0 -l "$MU_LOG" --abort-on-script-error)
 if [[ -n "$RAMDISK_IMAGE" ]]; then
     RUN_GUEST_ARGS+=(--proxy-heap-size "$PROXY_HEAP_SIZE")
     RUN_GUEST_ARGS+=(-a "$RAMDISK_PADDING" -a "$RAMDISK_HEADER" -a "$RAMDISK_IMAGE")
+fi
+# Opt-in TPM CRB handoff before hv.start(). Mu publishes TPM2 and MSFT0101
+# only when /chosen/aura,tpm-base is present in the uploaded ADT; run_guest
+# verifies the exact 8-byte little-endian base before starting. Only the
+# explicit AURORADBG_TPM=1 path passes these options; the default launch is
+# unchanged from the pre-TPM command line.
+if [[ "$TPM_ENABLED" == "1" ]]; then
+    RUN_GUEST_ARGS+=(--attach-tpm --tpm-profile "$TPM_PROFILE")
+    if [[ "$TPM_CREATE" == "1" ]]; then
+        RUN_GUEST_ARGS+=(--tpm-create)
+    fi
 fi
 # ABG's compact preload installs the xHCI stage-2 aliases, measured USB3
 # handoff, and managed HV control socket after hv.init() and before hv.start().

@@ -2588,6 +2588,17 @@ int AppleBcmWifiParseEvent(const uint8_t *Buffer, size_t Length,
 int AppleBcmWifiPollShouldDrain(int RingsLive, int FirmwareMayPost,
                                 int TokenTaken);
 
+/*
+ * Whether a word read from the device-to-host mailbox in chip memory may be
+ * acted on (FAILURE-MODES-WINDOW-LOCK W8). The reference driver names
+ * four bits (pcie.c:265-268): D3 ack 0x1, deep-sleep request 0x2, deep-sleep
+ * exit 0x4, firmware halt 0x10000000. A word with any other bit is not a
+ * mailbox word. All ones is what a device that is gone reads as; it is
+ * passed on.
+ */
+#define APPLE_BCM_WIFI_D2H_KNOWN_BITS 0x10000007u
+int AppleBcmWifiMailboxWordIsValid(uint32_t Word);
+
 /* ==========================================================================
  * THE TCM APERTURE SIZING QUIRK'S PRECONDITION GATE (0.32.0.0)
  * ==========================================================================

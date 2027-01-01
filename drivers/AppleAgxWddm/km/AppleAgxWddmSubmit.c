@@ -12,6 +12,7 @@ static NTSTATUS AgxwSubmitCommandVirtualAdmitted(
     BOOLEAN NonBlockingShadowGate);
 static VOID AgxwSubmitFenceDependencyFree(
     PAGXW_FENCE_DEPENDENCY_SUBMIT Record);
+static NTSTATUS AgxwSubmitAdapterAdmitsLocked(PAGXW_ADAPTER adapter);
 static VOID AgxwSubmitFenceDependencyFaultAccepted(
     PAGXW_ADAPTER Adapter, UINT SubmissionFenceId);
 
@@ -983,6 +984,7 @@ VOID AgxwSubmitFenceDependencyInitialize(PAGXW_ADAPTER Adapter)
     KeInitializeSpinLock(&Adapter->FenceDependencyLock);
     InitializeListHead(&Adapter->FenceDependencyList);
     InitializeListHead(&Adapter->PreemptHeldSubmitList);
+    InitializeListHead(&Adapter->HeldWriteList);
     (void)InterlockedExchange(&Adapter->FenceDependencyPendingCount, 0);
     (void)InterlockedExchange(&Adapter->FenceDependencyPumpGeneration, 0);
     (void)InterlockedExchange(&Adapter->PreemptHeldSubmitCount, 0);
@@ -1136,6 +1138,165 @@ unlock:
     return result;
 }
 
+/* Every primary spans many times this, so sampling a range at this stride
+ * and at its last page meets each one it covers. */
+#define AGXW_HELD_WRITE_STRIDE (4u * 1024u * 1024u)
+
+static VOID AgxwSubmitHeldWriteInsert(
+    PAGXW_ADAPTER Adapter, PAGXW_HELD_WRITE Held)
+{
+    PLIST_ENTRY link;
+    KIRQL old_irql;
+
+    KeAcquireSpinLock(&Adapter->FenceDependencyLock, &old_irql);
+    Held->FlipGeneration = InterlockedCompareExchange64(
+        &Adapter->DisplayFlipGeneration, 0, 0);
+    /* A packet replayed after a preemption can be queued a second time. It
+     * keeps its first position: flips handed over since then follow it. */
+    for (link = Adapter->HeldWriteList.Flink;
+         link != &Adapter->HeldWriteList; link = link->Flink) {
+        const AGXW_HELD_WRITE *older =
+            CONTAINING_RECORD(link, AGXW_HELD_WRITE, Link);
+
+        if (older->SubmissionFenceId == Held->SubmissionFenceId &&
+            older->FlipGeneration < Held->FlipGeneration)
+            Held->FlipGeneration = older->FlipGeneration;
+    }
+    Held->Adapter = Adapter;
+    InsertTailList(&Adapter->HeldWriteList, &Held->Link);
+    KeReleaseSpinLock(&Adapter->FenceDependencyLock, old_irql);
+}
+
+/* DxgkDdiSubmitCommandVirtual answers SUCCESS for a packet it only queued, and
+ * the flip of the image that packet draws can be handed over microseconds
+ * later. Name the packet's targets first, so the flip waits for them. */
+static VOID AgxwSubmitHeldWriteLink(
+    PAGXW_ADAPTER Adapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
+    PAGXW_HELD_WRITE Held)
+{
+    const struct agxw_submit_private *private_data;
+    const struct agxw_submit_read_range *ranges;
+    AGXW_SUBMIT_FENCE_READ_CONTEXT read_context;
+    struct ntasi_agx_uat_walk_cache walk_cache;
+    AGXW_SUBMIT_CONTEXT_VIEW view;
+    uint32_t count = 0u;
+    uint32_t i;
+    ULONG t;
+
+    if (AgxwUsesAgx3Backend(Adapter) || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !AgxwSubmitIsOrderedPacket(Submit))
+        return;
+    private_data = (const struct agxw_submit_private *)
+        Submit->pDmaBufferPrivateData;
+    if (agxw_submit_private_validate(
+            private_data, Submit->DmaBufferUmdPrivateDataSize) != 0)
+        return;
+    ranges = agxw_submit_private_primary_writes(private_data, &count);
+    if (ranges == NULL || count == 0u)
+        return;
+    RtlZeroMemory(&read_context, sizeof(read_context));
+    RtlZeroMemory(&walk_cache, sizeof(walk_cache));
+    RtlZeroMemory(&view, sizeof(view));
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    if (NT_SUCCESS(AgxwSubmitAdapterAdmitsLocked(Adapter)) &&
+        NT_SUCCESS(AgxwResolveSubmitContextLocked(
+            Submit->hContext, Adapter, &view)) &&
+        Adapter->ResourceInventory.ranges[
+            NTASI_AGX_RESOURCE_TTBS].start != 0u) {
+        read_context.Adapter = Adapter;
+        read_context.Physical.Adapter = Adapter;
+        read_context.Physical.VmId = view.VmId;
+        for (i = 0u; i < count; i++) {
+            const uint64_t mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
+            uint64_t va = ranges[i].gpu_va & ~mask;
+            uint64_t last;
+
+            if (ranges[i].length == 0u ||
+                ranges[i].gpu_va > UINT64_MAX - ranges[i].length)
+                continue;
+            last = (ranges[i].gpu_va + ranges[i].length - 1u) & ~mask;
+            for (;;) {
+                PAGXW_ALLOCATION target = NULL;
+                SIZE_T page_index = 0u;
+                uint64_t physical = 0u;
+                uint64_t leaf = 0u;
+
+                if (ntasi_agx_uat_walk_cached(
+                        &ntasi_agx_uat_params_g13g14, AgxwSubmitRead64,
+                        &read_context.Physical,
+                        Adapter->ResourceInventory.ranges[
+                            NTASI_AGX_RESOURCE_TTBS].start,
+                        view.VmId, va, &walk_cache, &physical, &leaf) ==
+                        NTASI_AGX_UAT_OK &&
+                    NT_SUCCESS(AgxwLookupAllocationShadowPhysicalCachedLocked(
+                        Adapter, physical & ~mask, NULL, NULL, NULL,
+                        &target, &page_index)) &&
+                    AgxwAllocationOwnsCanonicalBacking(target)) {
+                    for (t = 0u; t < Held->Count; t++)
+                        if (Held->Targets[t] == target)
+                            break;
+                    if (t == Held->Count && t < AGXW_HELD_WRITE_TARGETS)
+                        Held->Targets[Held->Count++] = target;
+                }
+                if (va == last)
+                    break;
+                va = last - va > AGXW_HELD_WRITE_STRIDE
+                         ? va + AGXW_HELD_WRITE_STRIDE : last;
+            }
+        }
+    }
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    if (Held->Count == 0u)
+        return;
+    Held->SubmissionFenceId = Submit->SubmissionFenceId;
+    AgxwSubmitHeldWriteInsert(Adapter, Held);
+}
+
+/* The packet ran, and its writes are referenced now, or it was discarded. */
+static VOID AgxwSubmitHeldWriteUnlink(PAGXW_HELD_WRITE Held)
+{
+    PAGXW_ADAPTER adapter = Held->Adapter;
+    KIRQL old_irql;
+
+    if (adapter == NULL)
+        return;
+    KeAcquireSpinLock(&adapter->FenceDependencyLock, &old_irql);
+    RemoveEntryList(&Held->Link);
+    KeReleaseSpinLock(&adapter->FenceDependencyLock, old_irql);
+    Held->Adapter = NULL;
+    AgxwQueueDisplayFlipWorker(adapter);
+}
+
+/* TRUE while a packet handed over before this flip, and still waiting on a
+ * software list, will write Allocation. A later packet never holds the flip:
+ * it draws a later frame and may itself be waiting for this one to show. */
+_Use_decl_annotations_
+BOOLEAN AgxwSubmitHeldWritePrecedesFlip(
+    PAGXW_ADAPTER Adapter, const VOID *Allocation, ULONG64 FlipGeneration)
+{
+    BOOLEAN found = FALSE;
+    PLIST_ENTRY link;
+    KIRQL old_irql;
+    ULONG t;
+
+    KeAcquireSpinLock(&Adapter->FenceDependencyLock, &old_irql);
+    for (link = Adapter->HeldWriteList.Flink;
+         !found && link != &Adapter->HeldWriteList; link = link->Flink) {
+        const AGXW_HELD_WRITE *held =
+            CONTAINING_RECORD(link, AGXW_HELD_WRITE, Link);
+
+        if ((ULONG64)held->FlipGeneration >= FlipGeneration)
+            continue;
+        for (t = 0u; t < held->Count; t++)
+            if (held->Targets[t] == Allocation)
+                found = TRUE;
+    }
+    KeReleaseSpinLock(&Adapter->FenceDependencyLock, old_irql);
+    return found;
+}
+
 static PAGXW_FENCE_DEPENDENCY_SUBMIT
 AgxwSubmitFenceDependencyAllocate(
     PAGXW_CONTEXT Context,
@@ -1165,6 +1326,8 @@ AgxwSubmitFenceDependencyAllocate(
         record->PrivateData, Submit->pDmaBufferPrivateData,
         Submit->DmaBufferPrivateDataSize);
     record->Submit.pDmaBufferPrivateData = record->PrivateData;
+    AgxwSubmitHeldWriteLink(
+        Context->Adapter, &record->Submit, &record->HeldWrite);
     return record;
 }
 
@@ -1201,6 +1364,7 @@ static PAGXW_PREEMPT_HELD_SUBMIT AgxwSubmitPreemptHeldAllocate(
     } else {
         record->Submit.pDmaBufferPrivateData = NULL;
     }
+    AgxwSubmitHeldWriteLink(Adapter, &record->Submit, &record->HeldWrite);
     return record;
 }
 
@@ -1210,6 +1374,7 @@ static VOID AgxwSubmitPreemptHeldFree(PAGXW_PREEMPT_HELD_SUBMIT Record)
 
     if (Record == NULL)
         return;
+    AgxwSubmitHeldWriteUnlink(&Record->HeldWrite);
     size = FIELD_OFFSET(AGXW_PREEMPT_HELD_SUBMIT, PrivateData) +
            (SIZE_T)Record->Submit.DmaBufferPrivateDataSize;
     RtlZeroMemory(Record, size);
@@ -1531,6 +1696,7 @@ static VOID AgxwSubmitFenceDependencyFree(
 
     if (Record == NULL)
         return;
+    AgxwSubmitHeldWriteUnlink(&Record->HeldWrite);
     size = FIELD_OFFSET(AGXW_FENCE_DEPENDENCY_SUBMIT, PrivateData) +
            (SIZE_T)Record->Submit.DmaBufferPrivateDataSize;
     RtlZeroMemory(Record, size);

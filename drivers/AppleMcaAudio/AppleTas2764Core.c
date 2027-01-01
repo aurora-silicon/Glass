@@ -10,56 +10,56 @@
  * Addresses and sense slots: t600x-j314-j316.dtsi:261-346.
  * TDM slots: derived in drivers/AppleMcaAudio/README.md section 7 from
  * macaudio_be_assign_tdm() + macaudio_parse_of().  Bus indices reflect
- * i2c1 (left) / i2c3 (right).  The list order matters: it is the codec order
- * of the "Speakers" dai-link, which is what assigns the slots.
+ * i2c1 (left) / i2c3 (right).  All board tables are ordered by TDM slot
+ * (amps[i].tdm_slot == i) so index i matches AppleSpeakerSafetyCore's speaker
+ * slot order directly; callers also map explicitly via amps[i].tdm_slot.
  */
 const struct ntasi_tas2764_amp_desc
     ntasi_tas2764_j414s_amps[NTASI_TAS2764_J414S_AMP_COUNT] = {
-        /* backend 0 (MCA cluster 0), mask 0x15 -> slots 0, 2, 4 */
         { "Left Woofer 1",  0x38, 1, 0,  0,  2, NTASI_TAS2764_WOOFER,  0xf0f0f0u },
-        { "Left Tweeter",   0x3a, 1, 2,  8, 10, NTASI_TAS2764_TWEETER, 0u },
-        { "Left Woofer 2",  0x39, 1, 4, 16, 18, NTASI_TAS2764_WOOFER,  0u },
-        /* backend 1 (MCA cluster 1), mask 0x2a -> slots 1, 3, 5 */
         { "Right Woofer 1", 0x3b, 3, 1,  4,  6, NTASI_TAS2764_WOOFER,  0x0f0f0fu },
+        { "Left Tweeter",   0x3a, 1, 2,  8, 10, NTASI_TAS2764_TWEETER, 0u },
         { "Right Tweeter",  0x3d, 3, 3, 12, 14, NTASI_TAS2764_TWEETER, 0u },
+        { "Left Woofer 2",  0x39, 1, 4, 16, 18, NTASI_TAS2764_WOOFER,  0u },
         { "Right Woofer 2", 0x3c, 3, 5, 20, 22, NTASI_TAS2764_WOOFER,  0u },
 };
 
 /* -- M2/M3 MacBook Air 13" (J413, J613) 4-amp inventory ------------------ *
  * Verified from Linux DTS (t8112-j413.dts, t8122-j613.dts). Dual I2C buses
- * (i2c1 left, i2c3 right), 4 SN012776 amps.
+ * (i2c1 left, i2c3 right), 4 SN012776 amps ordered by TDM slot (0..3).
  */
 const struct ntasi_tas2764_amp_desc
     ntasi_tas2764_j413_amps[NTASI_TAS2764_J413_AMP_COUNT] = {
         { "Left Woofer",    0x38, 1, 0,  0,  2, NTASI_TAS2764_WOOFER,  0xf0f0u },
-        { "Left Tweeter",   0x39, 1, 2,  8, 10, NTASI_TAS2764_TWEETER, 0u },
         { "Right Woofer",   0x3b, 3, 1,  4,  6, NTASI_TAS2764_WOOFER,  0x0f0fu },
+        { "Left Tweeter",   0x39, 1, 2,  8, 10, NTASI_TAS2764_TWEETER, 0u },
         { "Right Tweeter",  0x3c, 3, 3, 12, 14, NTASI_TAS2764_TWEETER, 0u },
 };
 
 /* -- M2/M3 MacBook Air 15" (J415, J615) 6-amp inventory ------------------ *
  * Verified from Linux DTS (t8112-j415.dts, t8122-j615.dts). Note that MBA 15"
  * places Tweeter at 0x39/0x3c and Woofer 2 at 0x3a/0x3d (swapped relative to
- * 14"/16" MacBook Pro).
+ * 14"/16" MacBook Pro). Ordered by TDM slot (0..5).
  */
 const struct ntasi_tas2764_amp_desc
     ntasi_tas2764_j415_amps[NTASI_TAS2764_J415_AMP_COUNT] = {
         { "Left Woofer 1",  0x38, 1, 0,  0,  2, NTASI_TAS2764_WOOFER,  0xf0f0f0u },
-        { "Left Tweeter",   0x39, 1, 2,  8, 10, NTASI_TAS2764_TWEETER, 0u },
-        { "Left Woofer 2",  0x3a, 1, 4, 16, 18, NTASI_TAS2764_WOOFER,  0u },
         { "Right Woofer 1", 0x3b, 3, 1,  4,  6, NTASI_TAS2764_WOOFER,  0x0f0f0fu },
+        { "Left Tweeter",   0x39, 1, 2,  8, 10, NTASI_TAS2764_TWEETER, 0u },
         { "Right Tweeter",  0x3c, 3, 3, 12, 14, NTASI_TAS2764_TWEETER, 0u },
+        { "Left Woofer 2",  0x3a, 1, 4, 16, 18, NTASI_TAS2764_WOOFER,  0u },
         { "Right Woofer 2", 0x3d, 3, 5, 20, 22, NTASI_TAS2764_WOOFER,  0u },
 };
 
 /* -- M2 MacBook Pro 13" (J493) 4-amp inventory --------------------------- *
- * Verified from Linux DTS (t8112-j493.dts): front (0x39/0x3c) + rear (0x38/0x3b).
+ * Verified from Linux DTS (t8112-j493.dts): front (0x39/0x3c) + rear (0x38/0x3b),
+ * ordered by TDM slot (0..3).
  */
 const struct ntasi_tas2764_amp_desc
     ntasi_tas2764_j493_amps[NTASI_TAS2764_J493_AMP_COUNT] = {
         { "Left Front",     0x39, 1, 0,  0,  2, NTASI_TAS2764_WOOFER,  0xf0f0u },
-        { "Left Rear",      0x38, 1, 2,  8, 10, NTASI_TAS2764_WOOFER,  0u },
         { "Right Front",    0x3c, 3, 1,  4,  6, NTASI_TAS2764_WOOFER,  0x0f0fu },
+        { "Left Rear",      0x38, 1, 2,  8, 10, NTASI_TAS2764_WOOFER,  0u },
         { "Right Rear",     0x3b, 3, 3, 12, 14, NTASI_TAS2764_WOOFER,  0u },
 };
 
@@ -231,11 +231,13 @@ const struct ntasi_tas2764_write
 
 uint8_t ntasi_tas2764_clamp_dvc(unsigned int requested)
 {
-    if (requested > NTASI_TAS2764_DVC_CHIP_MAX)
-        return NTASI_TAS2764_DVC_CHIP_MAX;
-    if (requested < NTASI_TAS2764_DVC_FLOOR)
-        return (uint8_t)NTASI_TAS2764_DVC_FLOOR;
-    return (uint8_t)requested;
+    return ntasi_tas2764_clamp_dvc_floor(requested, NTASI_TAS2764_DVC_FLOOR);
+}
+
+uint8_t ntasi_tas2764_dvc_for_ceiling(int32_t ceiling_cdb)
+{
+    return ntasi_tas2764_dvc_for_ceiling_range(ceiling_cdb, NTASI_TAS2764_DVC_FLOOR,
+                                               NTASI_TAS2764_DVC_CHIP_MAX);
 }
 
 uint8_t ntasi_tas2764_clamp_amp_gain(unsigned int requested)

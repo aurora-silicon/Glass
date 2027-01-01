@@ -37,7 +37,13 @@ typedef union _LARGE_INTEGER {
     LONGLONG QuadPart;
 } LARGE_INTEGER, PHYSICAL_ADDRESS;
 typedef struct { int Owned; } FAST_MUTEX;
-typedef struct _LIST_ENTRY { struct _LIST_ENTRY *Flink, *Blink; } LIST_ENTRY;
+typedef struct _LIST_ENTRY { struct _LIST_ENTRY *Flink, *Blink; } LIST_ENTRY, *PLIST_ENTRY;
+#define CONTAINING_RECORD(p, t, f) ((t *)((char *)(p) - offsetof(t, f)))
+static inline void InitializeListHead(LIST_ENTRY *h) { h->Flink = h->Blink = h; }
+static inline void InsertTailList(LIST_ENTRY *h, LIST_ENTRY *e)
+{ e->Flink = h; e->Blink = h->Blink; h->Blink->Flink = e; h->Blink = e; }
+static inline BOOLEAN RemoveEntryList(LIST_ENTRY *e)
+{ e->Blink->Flink = e->Flink; e->Flink->Blink = e->Blink; return e->Flink == e->Blink; }
 typedef uint64_t D3DGPU_VIRTUAL_ADDRESS;
 
 #define TRUE 1
@@ -240,6 +246,7 @@ typedef struct _DXGKARG_SUBMITCOMMAND {
 #include "agxw_completion.h"
 #include "agxw_submit.h"
 #include "agxw_agx3_boot.h"
+#include "agxw_boot_common.h"
 #include "agxw_dma_copy.h"
 #include "agxw_profile.h"
 #include "agxw_context.h"
@@ -377,6 +384,10 @@ struct _AGXW_ADAPTER {
     volatile LONG G17IrqArmed, G17IrqInBoot, G17IrqOverflow, G17IrqMessages[2], G17IrqWakeDpc, G17IrqSilenceDiscards;
     volatile LONG IsrEntries, IsrClaims, IsrUnclaimedEntries, HardwareCompletionPollFireCount, HardwareCompletionPollArmCount;
     volatile LONG DxgkBoundaryClosed;
+    /* Flips held for writes still on a software list. */
+    KSPIN_LOCK FenceDependencyLock;
+    volatile LONG64 DisplayFlipGeneration;
+    LIST_ENTRY HeldWriteList;
 };
 
 /* The driver's own declarations the copied code calls (km/AppleAgxWddm.h);
@@ -436,5 +447,11 @@ NTSTATUS AgxwVideoNodeSubmitVirtual(PAGXW_ADAPTER Adapter, CONST DXGKARG_SUBMITC
 UINT AgxwVideoNodeQueryCurrentFence(PAGXW_ADAPTER Adapter, UINT NodeOrdinal);
 NTSTATUS AgxwG17RenderBindsDroppedLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context, uint32_t VmId,
                                          UINT SubmissionFenceId);
+uint32_t agxw_boot_has_active_fans(int32_t smc_max_fan_rpm, int32_t smc_fan_rpm);
+int64_t agxw_boot_thermal_cool_delay_100ns(int32_t thermal_level, int32_t die_deci_c,
+                                           int32_t actual_pstate,
+                                           uint32_t thermal_pstate_cap_x100,
+                                           uint32_t is_m5_regionc_dvfs,
+                                           uint32_t active_fans);
 
 #endif

@@ -90,12 +90,18 @@ static const GUID kAppleSmcInterfaceGuid = APPLE_SMC_INTERFACE_GUID_INIT;
  */
 #define APPLE_SMCGPIO_DIAG_SET_DP2HDMI_POWER 9u
 /*
- * Added at version 3 (driver 0.7.16.0): has the SMC asked for a cool-down?
+ * Added at version 3: tell the SMC the machine's power mode, APPLE_SMC_POWER_MODE_* in Size. The driver
+ * writes the record itself, and only when the firmware's own key has the record's size.
+ */
+#define APPLE_SMCGPIO_DIAG_SET_POWER_MODE 10u
+#define APPLE_SMC_POWER_MODE_AUTOMATIC 0u
+#define APPLE_SMC_POWER_MODE_LOW       1u
+/*
+ * Added at version 3 (driver 0.7.17.0): has the SMC asked for a cool-down?
  * Size = APPLE_SMC_COOLDOWN_REPLY_SIZE, little-endian in Data:
  *   Data[0..3]: how many milliseconds the request still holds, 0 for none;
  *   Data[4..7]: how many requests came since the driver started.
- * An older driver refuses it with STATUS_INVALID_DEVICE_REQUEST.  Function 10 is left out: pull
- * request #331 uses it.
+ * An older driver refuses it with STATUS_INVALID_DEVICE_REQUEST.
  */
 #define APPLE_SMCGPIO_DIAG_GET_COOLDOWN 11u
 #define APPLE_SMC_COOLDOWN_REPLY_SIZE 8u

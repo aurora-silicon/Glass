@@ -12,6 +12,9 @@ DirectShow clients.
 | ARM64 AVStream binary | Built and linked against `ks.sys` (`build-macos.sh`). |
 | Shared runtime (`AppleIspDirect`) & backend vtable | Implemented and host-tested (`tests/run-host-tests.sh`). |
 | **J813 (`T8142` ISP17a + IMX958)** | **Hardware-verified** — streams FaceTime HD NV12 frames to Windows Media Foundation & Camera app (`isp_2224_01XX.dat`). |
+| Desk View camera (`T8142`) | Second camera, "Apple Desk View Camera", 1920x1440: the lower window of the full sensor picture, as on Linux. One of the two cameras can run at a time. Test: `isp-capture.exe --desk-view`. Not run on hardware yet. |
+| 60 fps (`T8142`) | NV12 1920x1080, 1280x720 and 640x480, from the sensor's single-exposure 60 fps configuration, without MLVNR, as on Linux. Listed after the 30 fps modes. Test: `isp-capture.exe --60fps`. Not run on hardware yet. |
+| Camera plug-in | `AuroraCameraMft.dll`: noise filter and automatic framing (Center Stage) in every camera program, see [Camera plug-in](#camera-plug-in). Passes `camera-mft-test.exe`; not run in the Windows camera service yet. |
 | **J516c (`T6031` ISP15 + IMX558, `AURA6037`)** | **Active bring-up** — driver loads (`State=Running`), consumes `isp_1921_01XX.dat`, full capture streaming validation ongoing. |
 | **J414s (`T6020` / `NTAS0090`)** | Topology checked against ADT fixture; hardware capture unverified. |
 
@@ -33,6 +36,46 @@ each gap between them names a different bug:
 | `ReturnsUnmatched` > 0 | A returned IOVA matched no slot. The low-32-bit match rule went wrong and nothing downstream can be believed. |
 | `LumaMean` == 0 with `LumaMax` == 0 | Frames arrive full of zeroes: the firmware returned buffers it never wrote. |
 | `BesWidth`/`BesHeight` != the mode's output size | The crop/output configuration did not take. |
+
+## Camera plug-in
+
+`effects/` holds a Device MFT: the Windows camera service loads
+`AuroraCameraMft.dll` for the FaceTime camera and passes every picture through
+it, so all programs get the effects. The Desk View camera has no plug-in.
+
+| Effect | Windows switch | Default |
+| --- | --- | --- |
+| Noise filter over time and neighbours | `KSPROPERTY_CAMERACONTROL_EXTENDED_VIDEOTEMPORALDENOISING`: auto, on, off | auto: on up to 30 fps |
+| Automatic framing: finds the faces and follows them with a closer view | `KSPROPERTY_CAMERACONTROL_EXTENDED_DIGITALWINDOW` ("Automatic framing" in Settings) or a fixed window up to 3x | off |
+
+- Both work on NV12. The RGB32 formats pass through unchanged.
+- The filter, the window follower and the scaler give the same bytes as
+  [camera-denoise](https://github.com/aurora-silicon/camera-denoise) on Linux.
+  Keep the arithmetic the same in both.
+- `face-find.c` runs the YuNet face model (`face-model.h`, made from the ONNX
+  file by `face-model.py`) without a machine learning library.
+- One thread, no GPU: 1080p takes about 3 ms a picture for the noise filter and
+  3 ms more for framing on an M5.
+- An effect that fails leaves the picture as the camera made it.
+
+The plug-in needs llvm-mingw (`AURORA_LLVM_MINGW_BIN`). Without it, or with
+`AURORA_CAMERA_EFFECTS=0`, `build-macos.sh` builds the package without it; that
+package is also the way back if the plug-in makes trouble.
+
+Windows remembers the plug-in for the camera when its package is removed or an
+older one is installed, and then no program can open the camera
+(`0x80040154`). The package without the plug-in deletes that setting. A package
+from before the plug-in does not: install the one without the plug-in first, or
+uninstall the camera in Device Manager and scan for new hardware.
+
+`camera-mft-test.exe [DLL folder] [portrait.gray WIDTH HEIGHT]` plays the camera
+and the camera service: setup, switches, format changes, stop, shutdown, time
+per picture, and with a portrait (8-bit grey, raw) whether the view follows it.
+
+`camera-app-test.exe FOLDER plain|effects` runs on the Mac and uses both cameras
+through Media Foundation like any program: every format, the noise filter on and
+off, a fixed window and automatic framing. It leaves its log and a few pictures
+in FOLDER.
 
 ## The frame loop
 
@@ -66,6 +109,34 @@ interrupt, the poll timer and the `Process` handler all only set an event.
 Interrupt 569 is connected but has never been observed to fire on this machine,
 so a 4 ms poll is what actually drains `BUF_T2H`; `PollTimerActive` in telemetry
 says which one is doing the work.
+
+### How long a start may take
+
+`CH_START` is answered only after the firmware has started its whole pipeline.
+Meanwhile it asks for dozens of buffers, 16 KiB to 8 MiB each. The driver gives
+it single 16 KiB pages, which the DART makes one buffer of: to find 256 KiB in
+one run Windows may have to search all memory, and that took 5 s of one start.
+Only without such pages it still asks for a run. The 3 s limit of a command therefore counts from the last buffer
+the firmware got, and 15 s is the limit for the whole start. Firmware that is
+dead still ends the start after 3 s. The log has one line per start:
+`CH_START ms=` (all of it) `sm=` (buffers) `smms=` (time spent on them) `bufms=`
+(time spent on the stream's own buffers before) `nopages=` (how often there were
+no pages), in hex.
+
+### When the firmware stops
+
+Firmware that dies under a stream says nothing: the pictures just stop. The
+service thread notices when none has come for 2 s (5 s for the first one)
+although the firmware has its buffers, loads the firmware again and starts the
+stream again, while the program keeps its pin. It sees a gap of about 3 s. A
+program that does not read, or a machine that slept, is not a loss. After three
+restarts the driver gives up, until pictures have come for a minute or the
+camera is opened again; from the second restart on it leaves the neural noise
+reduction out. `isp-capture` prints `lost=` and `restarted=`, and the log has
+`STREAM_LOST` and `STREAM_GAVE_UP`.
+
+`tests/stream-loss` runs the frame loop, the pin states and the restart as they
+are against a model of the firmware, with many orders of events.
 
 ## Required safety contract
 

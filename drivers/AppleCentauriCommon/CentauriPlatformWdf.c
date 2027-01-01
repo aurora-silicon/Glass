@@ -105,6 +105,12 @@ static VOID RegisterStandby(PVOID Lease,BOOLEAN (*Quiet)(PVOID Context,BOOLEAN E
     if((p->Closing && Quiet) || !p->Standby)return;
     p->Standby(p->StandbyContext,l->Function,Quiet,Context);
 }
+static BOOLEAN RegisterInterrupt(PVOID Lease,VOID (*Notify)(PVOID Context),PVOID Context) {
+    CEN_PROVIDER_LEASE *l=Lease;CEN_PLATFORM_PROVIDER *p;
+    if(!LeaseValid(l))return FALSE;p=l->Provider;
+    if((p->Closing && Notify) || !p->Interrupt)return FALSE;
+    return p->Interrupt(p->InterruptContext,l->Function,Notify,Context);
+}
 
 NTSTATUS CenPlatformProviderInitialize(CEN_PLATFORM_PROVIDER *p,WDFOBJECT Owner,WDFWAITLOCK Lock,
     const struct cen_host *Host,const struct cen_config *Config) {
@@ -147,11 +153,17 @@ NTSTATUS CenPlatformProviderDescribe(CEN_PLATFORM_PROVIDER *p,CEN_PLATFORM_INTER
     RtlZeroMemory(Interface,sizeof(*Interface));
     Interface->Header.Size=sizeof(*Interface);Interface->Header.Version=CEN_PLATFORM_VERSION;
     Interface->Header.Context=p;Interface->Header.InterfaceReference=Reference;Interface->Header.InterfaceDereference=Dereference;
-    Interface->ChipId=p->Core.config.chip;Interface->BoardId=(p->Core.config.chip==0x6050 || p->Core.config.chip==0x6051 || p->Core.config.chip==0x8152)?p->Core.config.board:(p->Core.config.board==0x26?815:813);Interface->FirmwareProfile=p->Core.config.profile;Interface->FirmwareRevision=p->Core.config.fw_rev;
+    Interface->ChipId=p->Core.config.chip;Interface->BoardId=p->Core.config.board;Interface->FirmwareProfile=p->Core.config.profile;Interface->FirmwareRevision=p->Core.config.fw_rev;
     Interface->Acquire=Acquire;Interface->Allocate=Allocate;Interface->Quiesce=Quiesce;
     Interface->Free=Free;Interface->Release=Release;Interface->RequestRecovery=RequestRecovery;
     Interface->RegisterStandby=RegisterStandby;
     WdfWaitLockRelease(p->Lock);return STATUS_SUCCESS;
+}
+VOID CenPlatformProviderDescribeInterrupt(CEN_PLATFORM_PROVIDER *p,CEN_INTERRUPT_INTERFACE *Interface) {
+    RtlZeroMemory(Interface,sizeof(*Interface));
+    Interface->Header.Size=sizeof(*Interface);Interface->Header.Version=CEN_INTERRUPT_VERSION;
+    Interface->Header.Context=p;Interface->Header.InterfaceReference=Reference;Interface->Header.InterfaceDereference=Dereference;
+    Interface->Register=RegisterInterrupt;
 }
 NTSTATUS CenPlatformProviderStop(CEN_PLATFORM_PROVIDER *p) {
     NTSTATUS result;WDFOBJECT owner;PAGED_CODE();

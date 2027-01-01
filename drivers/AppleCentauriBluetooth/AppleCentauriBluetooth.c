@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "../AppleCentauriCommon/Centauri.h"
+#define APPLE_WIFI_COMMON_MAC_ONLY 1
+#include "../AppleWifiCommon/WifiCountryWin.h"
 #include <bthxddi.h>
 #include <bcrypt.h>
 #include "CentauriBluetoothHci.h"
@@ -719,8 +721,16 @@ NTSTATUS BtPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated) 
     ULONG record[3];
     DECLARE_CONST_UNICODE_STRING(addressName, L"BluetoothAddress");
     BT_DEVICE *b = BtGet(Device); NTSTATUS status;
+    WDFKEY devKey = NULL;
+    APPLE_WIFI_MAC_SOURCE macSource = APPLE_WIFI_MAC_SRC_NONE;
     UNREFERENCED_PARAMETER(Raw);
-    status = CenReadAddress(Device, &addressName, b->Address);
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &devKey))) {
+        devKey = NULL;
+    }
+    status = AppleWifiWinResolveDeviceMac(devKey, &addressName, TRUE, b->Address, &macSource);
+    if (devKey != NULL)
+        WdfRegistryClose(devKey);
     record[0] = 0x31504243u; record[1] = MAXULONG;
     if (NT_SUCCESS(status)) { /* Stable identity required for bonds. */
         status = CenPrepare(&b->Bus, Device, Translated, CEN_BETA);

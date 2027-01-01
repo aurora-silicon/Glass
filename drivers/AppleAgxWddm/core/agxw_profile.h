@@ -75,6 +75,7 @@ int agxw_profile_is_g15(const struct agxw_hardware_profile *profile);
 int agxw_profile_is_g16x(const struct agxw_hardware_profile *profile);
 int agxw_profile_is_agx3_dual(const struct agxw_hardware_profile *profile);
 int agxw_profile_is_g18(const struct agxw_hardware_profile *profile);
+int agxw_profile_uses_post_office(const struct agxw_hardware_profile *profile);
 int agxw_profile_is_single_asc(const struct agxw_hardware_profile *profile);
 int agxw_profile_needs_uat_clean(const struct agxw_hardware_profile *profile);
 uint32_t agxw_profile_chip_id(const struct agxw_hardware_profile *profile);

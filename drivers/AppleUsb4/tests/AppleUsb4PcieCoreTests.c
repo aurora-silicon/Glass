@@ -571,6 +571,21 @@ static void test_dart_apciec_all_four_modes(void)
     apple_usb4_dart_apciec_disable(&kMmio, &hw, hw.ApertureLen, &st);
     assert(st.Active == 0u && hw.EnabledStreamsLo == 0u);
 
+    /* Gen3 DART (T8152, ver_maj=3): NEVER write legacy v2.x DART_CTC_FLUSH (0x600) or DART_TLB_CMD (0x080) */
+    SIM_DART_HW hw_gen3;
+    sim_dart_init(&hw_gen3, 3u, 0u, 16u, 0xC000u, 0);
+    /* Seed +0x080 with BUSY bit set to prove flush_tlb never polls or writes +0x080 on Gen3. */
+    hw_gen3.Regs[USB4_DART_REG_TLB_CMD / 4u] = USB4_DART_REG_TLB_CMD_BUSY;
+    assert(apple_usb4_dart_apciec_flush_tlb(&kMmio, &hw_gen3, hw_gen3.ApertureLen, 3u, 0u) == USB4_PCIE_OK);
+    assert(hw_gen3.CtcFlushCount == 0u && hw_gen3.TlbFlushCount == 0u);
+    assert(apple_usb4_dart_apciec_configure(&kMmio, &hw_gen3, hw_gen3.ApertureLen,
+                                            AURA_USB4_IOMMU_IDENTITY, &id_dom, NULL, &st) == USB4_PCIE_OK);
+    assert(st.Active == 1u && st.VerMaj == 3u && st.Gen3FlushSkipCount == 1u);
+    assert(hw_gen3.CtcFlushCount == 0u && hw_gen3.TlbFlushCount == 0u);
+    apple_usb4_dart_apciec_disable(&kMmio, &hw_gen3, hw_gen3.ApertureLen, &st);
+    assert(st.Active == 0u && st.Gen3FlushSkipCount == 2u);
+    assert(hw_gen3.CtcFlushCount == 0u && hw_gen3.TlbFlushCount == 0u);
+
     sim_pool_free(&pool);
 }
 
