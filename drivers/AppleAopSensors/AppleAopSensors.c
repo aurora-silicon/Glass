@@ -33,6 +33,7 @@
 #include <stdint.h>
 
 #include "AppleAdtWin.h"
+#include "../../common/pnp/AppleDeviceHandle.h"
 #include "AppleAopSensorsIoctl.h"
 #include "AppleAopSensorsHid.h"
 #include "../AppleAopAudio/AppleAopIoctl.h"
@@ -203,7 +204,8 @@ typedef struct _AOP_DEVICE_CONTEXT {
 
     /* T8152 / J804 brokered mode (when _CRS has 0 MMIO windows) */
     BOOLEAN         UseAopBroker;
-    HANDLE          BrokerHandle;
+    HANDLE          BrokerHandle;        /* \Device\AppleAopBroker control device handle */
+    APPLE_DEVICE_HANDLE BrokerDevHandle; /* PnP-removal-safe handle for GUID_DEVINTERFACE_APPLE_AOP_AUDIO */
     BOOLEAN         BrokerOpen;
     BOOLEAN         BrokerIsFallback;    /* opened via GUID_DEVINTERFACE_APPLE_AOP_AUDIO */
     BOOLEAN         BrokerControlSeen;   /* \Device\AppleAopBroker has succeeded once */
@@ -667,6 +669,74 @@ static BOOLEAN AopExtractLoc0Packet(
     return FALSE;
 }
 
+static void AopNormalizeTargetType(
+    const uint8_t *PropVal,
+    uint32_t PropSize,
+    CHAR *Out,
+    size_t OutChars)
+{
+    uint32_t out = 0u;
+    uint32_t idx;
+
+    if (PropVal == NULL || PropSize == 0u || Out == NULL || OutChars == 0u || Out[0] != '\0')
+        return;
+
+    for (idx = 0u; idx < PropSize && (size_t)(out + 1u) < OutChars; ++idx) {
+        uint8_t ch = PropVal[idx];
+        if (ch == 0u)
+            break;
+        if (ch >= 'A' && ch <= 'Z')
+            ch = (uint8_t)(ch - 'A' + 'a');
+        if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))
+            Out[out++] = (char)ch;
+    }
+    if (out > 2u && Out[out - 2u] == 'a' && Out[out - 1u] == 'p')
+        out -= 2u;
+    Out[out] = '\0';
+}
+
+static int AopAdtTargetTypeCallback(
+    const char *const *Path,
+    const uint32_t *PathLen,
+    uint32_t Depth,
+    const char *PropName,
+    const uint8_t *PropVal,
+    uint32_t PropSize,
+    uint32_t PropRawSize,
+    void *UserCtx)
+{
+    PAOP_DEVICE_CONTEXT Dev = (PAOP_DEVICE_CONTEXT)UserCtx;
+
+    (void)Path;
+    (void)PathLen;
+    (void)PropRawSize;
+
+    if (Depth > 0u)
+        return 0;
+
+    if (AppleAdtStrEq(PropName, 32u, "target-type") && PropSize > 0u) {
+        AopNormalizeTargetType(PropVal, PropSize, Dev->TargetType, sizeof(Dev->TargetType));
+        return 0;
+    }
+    return 1;
+}
+
+static void AopLoadAdtTargetType(PAOP_DEVICE_CONTEXT Dev)
+{
+    APPLE_ADT_WIN_MAP probe;
+
+    if (Dev->TargetType[0] != '\0')
+        return;
+
+    /* Root target-type lives in the first few hundred bytes of live ADT;
+     * probe window (256 KiB, PAGE_READONLY, PARange-aware) is sufficient. */
+    if (!AppleAdtWinMapProbe(&probe))
+        return;
+
+    (void)AppleAdtWalkProps(probe.Bytes, probe.Size, AopAdtTargetTypeCallback, Dev);
+    AppleAdtWinUnmap(&probe);
+}
+
 static int AopAdtPropCallback(
     const char *const *Path,
     const uint32_t *PathLen,
@@ -693,19 +763,7 @@ static int AopAdtPropCallback(
 
     if (Depth == 0u && AppleAdtStrEq(PropName, 32u, "target-type") &&
         PropSize > 0u && Dev->TargetType[0] == '\0') {
-        uint32_t out = 0u;
-        for (uint32_t idx = 0u; idx < PropSize && out + 1u < sizeof(Dev->TargetType); ++idx) {
-            uint8_t ch = PropVal[idx];
-            if (ch == 0u)
-                break;
-            if (ch >= 'A' && ch <= 'Z')
-                ch = (uint8_t)(ch - 'A' + 'a');
-            if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))
-                Dev->TargetType[out++] = (char)ch;
-        }
-        if (out > 2u && Dev->TargetType[out - 2u] == 'a' && Dev->TargetType[out - 1u] == 'p')
-            out -= 2u;
-        Dev->TargetType[out] = '\0';
+        AopNormalizeTargetType(PropVal, PropSize, Dev->TargetType, sizeof(Dev->TargetType));
     } else if ((AppleAdtStrEq(nodeName, nodeNameLen, "aop") ||
          AppleAdtStrEq(nodeName, nodeNameLen, "iop-aop-nub")) &&
         AppleAdtStrEq(PropName, 32u, "segment-ranges") && (PropSize % 32u) == 0u) {
@@ -901,9 +959,8 @@ static void AopFormatBoardAlsPath(WCHAR *Out, size_t OutChars, PCWSTR Prefix,
 
 static void AopLoadAlsCalFile(PAOP_DEVICE_CONTEXT Dev)
 {
-    static const PCWSTR paths[4] = {
+    static const PCWSTR paths[3] = {
         L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\aop-als-cal.bin",
-        L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\j700-aop-als-cal.bin",
         L"\\SystemRoot\\System32\\drivers\\aop-als-cal.bin",
         L"\\SystemRoot\\System32\\drivers\\apple\\aop-als-cal.bin"
     };
@@ -1462,14 +1519,37 @@ static void AopBrokerEnter(PAOP_DEVICE_CONTEXT Dev)
  * Does not return once AopStopPollThread has given up on this thread. The device can be gone then,
  * and with it the lock, the registers and the HID device that the callers would use next. So the
  * thread ends here, without the small buffers its callers hold.
+ * Must NEVER be called while holding Dev->BrokerDevHandle.Lock.
  */
 static void AopBrokerLeave(PAOP_DEVICE_CONTEXT Dev)
 {
     if (InterlockedCompareExchange(&Dev->PollCall, 0, Dev->PollCallCount) == Dev->PollCallCount)
         return;
-    if (Dev->BrokerHandle != NULL)
+    if (Dev->BrokerHandle != NULL) {
         (void)ZwClose(Dev->BrokerHandle);
+        Dev->BrokerHandle = NULL;
+    }
+    AppleDeviceHandleClose(&Dev->BrokerDevHandle);
     (void)PsTerminateSystemThread(STATUS_CANCELLED);
+}
+
+static void AopBrokerDrop(PAOP_DEVICE_CONTEXT Dev)
+{
+    HANDLE handle = Dev->BrokerHandle;
+
+    Dev->BrokerHandle = NULL;
+    Dev->BrokerOpen = FALSE;
+    if (Dev->BrokerIsFallback) {
+        /* Drop the file handle while retaining the PnP removal notice (H9) so
+         * Leaving stays respected across reconnect retries. */
+        AppleDeviceHandleDrop(&Dev->BrokerDevHandle);
+    }
+    Dev->BrokerIsFallback = FALSE;
+    if (handle != NULL) {
+        AopBrokerEnter(Dev);
+        (void)ZwClose(handle);
+        AopBrokerLeave(Dev);
+    }
 }
 
 static void AopBrokerClose(PAOP_DEVICE_CONTEXT Dev)
@@ -1484,6 +1564,7 @@ static void AopBrokerClose(PAOP_DEVICE_CONTEXT Dev)
         (void)ZwClose(handle);
         AopBrokerLeave(Dev);
     }
+    AppleDeviceHandleClose(&Dev->BrokerDevHandle);
 }
 
 static NTSTATUS AopBrokerIoctl(PAOP_DEVICE_CONTEXT Dev, ULONG Code, PVOID In, ULONG InLen,
@@ -1493,6 +1574,32 @@ static NTSTATUS AopBrokerIoctl(PAOP_DEVICE_CONTEXT Dev, ULONG Code, PVOID In, UL
     NTSTATUS status;
 
     RtlZeroMemory(&iosb, sizeof(iosb));
+    if (Dev->BrokerIsFallback) {
+        BOOLEAN lost;
+
+        if (!AppleDeviceHandleAcquire(&Dev->BrokerDevHandle)) {
+            Dev->BrokerOpen = FALSE;
+            return STATUS_DEVICE_REMOVED;
+        }
+        AopBrokerEnter(Dev);
+        status = ZwDeviceIoControlFile(Dev->BrokerDevHandle.Handle, NULL, NULL, NULL, &iosb, Code,
+                                       In, InLen, Out, OutLen);
+        lost = (InterlockedCompareExchange(&Dev->PollCall, 0, Dev->PollCallCount) !=
+                Dev->PollCallCount) ? TRUE : FALSE;
+        AppleDeviceHandleRelease(&Dev->BrokerDevHandle);
+        if (lost) {
+            AppleDeviceHandleClose(&Dev->BrokerDevHandle);
+            (void)PsTerminateSystemThread(STATUS_CANCELLED);
+        }
+        if (status == STATUS_PENDING)
+            status = STATUS_UNSUCCESSFUL;
+        if (!NT_SUCCESS(status)) {
+            AppleDeviceHandleDrop(&Dev->BrokerDevHandle);
+            Dev->BrokerOpen = FALSE;
+        }
+        return status;
+    }
+
     AopBrokerEnter(Dev);
     status = ZwDeviceIoControlFile(Dev->BrokerHandle, NULL, NULL, NULL, &iosb, Code,
                                    In, InLen, Out, OutLen);
@@ -1528,16 +1635,19 @@ static NTSTATUS AopBrokerOpenByName(PAOP_DEVICE_CONTEXT Dev, PCUNICODE_STRING De
 static NTSTATUS AopBrokerOpen(PAOP_DEVICE_CONTEXT Dev)
 {
     DECLARE_CONST_UNICODE_STRING(devName, NTASI_AOP_BROKER_DEVICE_NAME);
-    PZZWSTR ifaceList = NULL;
     NTSTATUS status;
 
-    if (Dev->BrokerOpen)
-        return STATUS_SUCCESS;
+    if (Dev->BrokerOpen) {
+        if (!Dev->BrokerIsFallback || AppleDeviceHandleIsOpen(&Dev->BrokerDevHandle))
+            return STATUS_SUCCESS;
+        Dev->BrokerOpen = FALSE;
+    }
 
     /* Prefer the non-power-managed control device (\Device\AppleAopBroker) so
      * D0Exit/removal never blocks on AppleAopAudio's power-managed queue. */
     status = AopBrokerOpenByName(Dev, &devName);
     if (NT_SUCCESS(status)) {
+        AppleDeviceHandleClose(&Dev->BrokerDevHandle);
         Dev->BrokerIsFallback = FALSE;
         Dev->BrokerControlSeen = TRUE;
         return STATUS_SUCCESS;
@@ -1548,19 +1658,19 @@ static NTSTATUS AopBrokerOpen(PAOP_DEVICE_CONTEXT Dev)
     }
 
     /* Fallback for legacy AOP audio drivers (e.g. J516c) that only publish
-     * GUID_DEVINTERFACE_APPLE_AOP_AUDIO without the separate control device. */
-    status = IoGetDeviceInterfaces(&GUID_DEVINTERFACE_APPLE_AOP_AUDIO, NULL, 0u, &ifaceList);
-    if (NT_SUCCESS(status) && ifaceList != NULL && ifaceList[0] != L'\0') {
-        UNICODE_STRING ifaceName;
-        RtlInitUnicodeString(&ifaceName, ifaceList);
-        status = AopBrokerOpenByName(Dev, &ifaceName);
-        ExFreePool(ifaceList);
-        if (NT_SUCCESS(status)) {
-            Dev->BrokerIsFallback = TRUE;
-            return STATUS_SUCCESS;
-        }
-    } else if (ifaceList != NULL) {
-        ExFreePool(ifaceList);
+     * GUID_DEVINTERFACE_APPLE_AOP_AUDIO without the separate control device.
+     * Opened through AppleDeviceHandle so PnP QUERY_REMOVE / REMOVE_COMPLETE
+     * lets go of the handle and never forces a reboot on live driver update. */
+    AopBrokerEnter(Dev);
+    status = AppleDeviceHandleOpen(&Dev->BrokerDevHandle,
+                                   WdfDriverWdmGetDriverObject(WdfGetDriver()),
+                                   &GUID_DEVINTERFACE_APPLE_AOP_AUDIO,
+                                   FILE_READ_DATA | FILE_WRITE_DATA);
+    AopBrokerLeave(Dev);
+    if (NT_SUCCESS(status)) {
+        Dev->BrokerIsFallback = TRUE;
+        Dev->BrokerOpen = TRUE;
+        return STATUS_SUCCESS;
     }
 
     Dev->Live.LastError = (uint32_t)status;
@@ -1969,9 +2079,12 @@ static void AopBootAndConfigureSensorsBroker(PAOP_DEVICE_CONTEXT Dev, uint32_t T
          * waits for this handle to go. Opened again right after the close, the new handle would
          * meet the deletion, and that open may never return. The poll thread looks again in 5 s.
          */
-        if (!Dev->BrokerOpen) {
+        if (!Dev->BrokerOpen ||
+            (Dev->BrokerIsFallback && !AppleDeviceHandleIsOpen(&Dev->BrokerDevHandle))) {
             NTSTATUS status = AopBrokerOpen(Dev);
-            if (status == STATUS_NO_SUCH_DEVICE || status == STATUS_DEVICE_NOT_READY)
+            if (status == STATUS_NO_SUCH_DEVICE ||
+                status == STATUS_DEVICE_NOT_READY ||
+                status == STATUS_DELETE_PENDING)
                 break;
         }
         if (Dev->BrokerOpen) {
@@ -1991,7 +2104,7 @@ static void AopBootAndConfigureSensorsBroker(PAOP_DEVICE_CONTEXT Dev, uint32_t T
     }
 
     if (!ready) {
-        AopBrokerClose(Dev);
+        AopBrokerDrop(Dev);
         if (Dev->Live.LastError == 0u)
             Dev->Live.LastError = (uint32_t)STATUS_DEVICE_NOT_READY;
         ExFreePoolWithTag(info, AOP_POOL_TAG);
@@ -2008,7 +2121,7 @@ static void AopBootAndConfigureSensorsBroker(PAOP_DEVICE_CONTEXT Dev, uint32_t T
         AopSleepMs(200u);
         if (!AopBrokerGetInfo(Dev, info) || info->Ready == 0u) {
             /* Gone again. BootStage stays below 4, so the poll thread retries. */
-            AopBrokerClose(Dev);
+            AopBrokerDrop(Dev);
             ExFreePoolWithTag(info, AOP_POOL_TAG);
             return;
         }
@@ -2082,6 +2195,7 @@ static void AopBootAndConfigureSensorsBroker(PAOP_DEVICE_CONTEXT Dev, uint32_t T
     if (Dev->GyroCal[0].Valid && Dev->GyroCal[1].Valid && Dev->GyroCal[2].Valid)
         Dev->Live.AdtCalLoaded |= 2u;
 
+    AopLoadAdtTargetType(Dev);
     if (!Dev->Resumed)
         AopLoadAlsCalFile(Dev);
     AopConfigureAllSensors(Dev);
@@ -2893,18 +3007,28 @@ static NTSTATUS AopEvtPrepareHardware(
     count = WdfCmResourceListGetCount(ResourcesTranslated);
     for (i = 0; i < count; i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
-        if (desc->Type != CmResourceTypeMemory)
+        if (desc == NULL ||
+            (desc->Type != CmResourceTypeMemory && desc->Type != CmResourceTypeMemoryLarge))
             continue;
         {
-            PVOID mapped = MmMapIoSpaceEx(desc->u.Memory.Start, desc->u.Memory.Length,
-                                          PAGE_READWRITE | PAGE_NOCACHE);
+            ULONGLONG startVal = 0ULL;
+            ULONGLONG len64 = RtlCmDecodeMemIoResource(desc, &startVal);
+            PHYSICAL_ADDRESS phys;
+            SIZE_T len;
+            PVOID mapped;
+
+            if (len64 == 0ULL || len64 > (ULONGLONG)(SIZE_T)-1)
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            phys.QuadPart = (LONGLONG)startVal;
+            len = (SIZE_T)len64;
+            mapped = MmMapIoSpaceEx(phys, len, PAGE_READWRITE | PAGE_NOCACHE);
             if (!mapped)
                 return STATUS_INSUFFICIENT_RESOURCES;
-            if (memIdx == 0u)      { dev->AscBase = (PUCHAR)mapped;   dev->AscLen = desc->u.Memory.Length; }
-            else if (memIdx == 1u) { dev->SramBase = (PUCHAR)mapped;  dev->SramLen = desc->u.Memory.Length; }
-            else if (memIdx == 2u) { dev->DartBase = (PUCHAR)mapped;  dev->DartLen = desc->u.Memory.Length; }
-            else if (memIdx == 3u) { dev->SetupBase = (PUCHAR)mapped; dev->SetupLen = desc->u.Memory.Length; }
-            else { MmUnmapIoSpace(mapped, desc->u.Memory.Length); }
+            if (memIdx == 0u)      { dev->AscBase = (PUCHAR)mapped;   dev->AscLen = len; }
+            else if (memIdx == 1u) { dev->SramBase = (PUCHAR)mapped;  dev->SramLen = len; }
+            else if (memIdx == 2u) { dev->DartBase = (PUCHAR)mapped;  dev->DartLen = len; }
+            else if (memIdx == 3u) { dev->SetupBase = (PUCHAR)mapped; dev->SetupLen = len; }
+            else { MmUnmapIoSpace(mapped, len); }
             memIdx++;
         }
     }
@@ -2980,8 +3104,7 @@ static NTSTATUS AopEvtD0Exit(
     dev->HibernateExit =
         (TargetState == WdfPowerDeviceD3 &&
          (powerAction == PowerActionHibernate ||
-          powerAction == PowerActionShutdownOff ||
-          powerAction == PowerActionSleep)) ? TRUE : FALSE;
+          powerAction == PowerActionShutdownOff)) ? TRUE : FALSE;
     return STATUS_SUCCESS;
 }
 
@@ -3012,6 +3135,8 @@ static NTSTATUS AopEvtReleaseHardware(
         dev->DisplayCallback = NULL;
     }
     AopStopPollThread(dev);
+    if (InterlockedCompareExchange(&dev->PollCall, 0, 0) != AOP_POLL_LOST)
+        AppleDeviceHandleClose(&dev->BrokerDevHandle);
 
     if (dev->VhfHandle) {
         VhfDelete(dev->VhfHandle, TRUE);
@@ -3069,6 +3194,7 @@ static NTSTATUS AopEvtDeviceAdd(
 
     dev = AopGetContext(device);
     dev->Device = device;
+    AppleDeviceHandleInit(&dev->BrokerDevHandle);
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device;
