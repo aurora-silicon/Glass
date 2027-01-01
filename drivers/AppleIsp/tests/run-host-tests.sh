@@ -54,6 +54,20 @@ run_suite BootCore "$root/AppleIspBootCore.c"
 run_suite IovaCore "$root/AppleIspIovaCore.c" "$root/../AppleDart/AppleDartCore.c"
 run_suite StreamCore "$root/AppleIspStreamCore.c" "$root/AppleIspIpcCore.c"
 
+# Live-ADT multi-SoC profile & fail-closed discovery tests (uses common/adt/AppleAdtCore.h).
+ADT_CFLAGS="-std=c11 -Wall -Wextra -Wconversion -Werror"
+# shellcheck disable=SC2086
+"$compiler" $ADT_CFLAGS -I"$root/../../common/adt" -I"$root" \
+    "$root/AppleIspCore.c" "$root/tests/AppleIspAdtCoreTests.c" -o "$out/AdtCore"
+"$out/AdtCore"
+if command -v clang >/dev/null 2>&1; then
+    # shellcheck disable=SC2086
+    clang $ADT_CFLAGS -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+        -I"$root/../../common/adt" -I"$root" \
+        "$root/AppleIspCore.c" "$root/tests/AppleIspAdtCoreTests.c" -o "$out/AdtCore-sanitize"
+    "$out/AdtCore-sanitize"
+fi
+
 sh "$root/tests/power_teardown.sh" "$out"
 
 # The frame loop, the pin states and the restart of a firmware that died.

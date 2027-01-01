@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include "AppleAdtWin.h"
+#include "AppleIspAdtCore.h"
 #include "AppleAnePeer.h"
 
 struct _NTASI_ISP_DEVICE;
@@ -81,6 +82,8 @@ typedef struct _APPLE_ISP_DIRECT_STATE {
     SIZE_T DapfLen;
 
     APPLE_ADT_INFO Adt;
+    APPLE_ISP_ADT_MMIO AdtMmio;
+    BOOLEAN HasAdtMmio;
     BOOLEAN ResourcesMapped;
     BOOLEAN PmgrSensUp;
     BOOLEAN PmgrSysUp;
@@ -293,6 +296,20 @@ extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6030;
 extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6034;
 extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6031;
 extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT8142;
+
+/*
+ * Resolve the verified ISP backend route from live Aura EL2 ADT + translated
+ * _CRS resources using the host-tested pure-C fail-closed decision engine.
+ */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID
+AppleIspDirectResolveRoute(_In_opt_ PCM_RESOURCE_LIST Translated,
+                           _Out_ APPLE_ISP_ADT_DECISION *OutDecision);
+
+/* Map a resolved direct backend enum to its descriptor (NULL if non-direct). */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+const NTASI_ISP_DIRECT_BACKEND *
+AppleIspDirectBackendForKind(_In_ APPLE_ISP_BACKEND_KIND Kind);
 
 /* Probe all registered direct backends against the translated resource list. */
 _IRQL_requires_max_(PASSIVE_LEVEL)

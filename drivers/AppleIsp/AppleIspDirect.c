@@ -11,21 +11,79 @@
 
 /* ----------------------------------------------------- Backend Registry */
 
-static const NTASI_ISP_DIRECT_BACKEND *const g_DirectBackends[] = {
-    &g_AppleIspBackendT6030,
-    &g_AppleIspBackendT6034,
-    &g_AppleIspBackendT6031,
-    &g_AppleIspBackendT8142,
-};
+const NTASI_ISP_DIRECT_BACKEND *
+AppleIspDirectBackendForKind(_In_ APPLE_ISP_BACKEND_KIND Kind)
+{
+    switch (Kind) {
+    case APPLE_ISP_BACKEND_DIRECT_T6030:
+        return &g_AppleIspBackendT6030;
+    case APPLE_ISP_BACKEND_DIRECT_T6031:
+        return &g_AppleIspBackendT6031;
+    case APPLE_ISP_BACKEND_DIRECT_T6034:
+        return &g_AppleIspBackendT6034;
+    case APPLE_ISP_BACKEND_DIRECT_T8142:
+        return &g_AppleIspBackendT8142;
+    default:
+        return NULL;
+    }
+}
+
+VOID
+AppleIspDirectResolveRoute(_In_opt_ PCM_RESOURCE_LIST Translated,
+                           _Out_ APPLE_ISP_ADT_DECISION *OutDecision)
+{
+    uint64_t memBases[16];
+    uint64_t memLens[16];
+    uint32_t memCount = 0u;
+    APPLE_ISP_ADT_MMIO adtMmio;
+    int adtOk = 0;
+
+    RtlZeroMemory(memBases, sizeof(memBases));
+    RtlZeroMemory(memLens, sizeof(memLens));
+    RtlZeroMemory(&adtMmio, sizeof(adtMmio));
+
+    if (Translated != NULL && Translated->Count > 0u) {
+        PCM_PARTIAL_RESOURCE_LIST partial = &Translated->List[0].PartialResourceList;
+        for (ULONG i = 0u; i < partial->Count; ++i) {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &partial->PartialDescriptors[i];
+            if (d->Type == CmResourceTypeMemory ||
+                d->Type == CmResourceTypeMemoryLarge) {
+                ULONGLONG start64 = 0ULL;
+                ULONGLONG len64 = RtlCmDecodeMemIoResource(d, &start64);
+                if (memCount < RTL_NUMBER_OF(memBases)) {
+                    memBases[memCount] = start64;
+                    memLens[memCount] = len64;
+                }
+                memCount++;
+            }
+        }
+    }
+
+#if defined(_M_ARM64)
+    {
+        APPLE_ADT_WIN_MAP adtMap;
+        if (AppleAdtWinMapLive(&adtMap)) {
+            adtOk = AppleIspAdtQueryMmio(adtMap.Bytes, adtMap.Size, &adtMmio);
+            AppleAdtWinUnmap(&adtMap);
+        }
+    }
+#endif
+
+    AppleIspAdtResolveBackend(
+        adtOk,
+        adtOk ? &adtMmio : NULL,
+        memCount ? memBases : NULL,
+        memCount ? memLens : NULL,
+        memCount,
+        OutDecision);
+}
 
 const NTASI_ISP_DIRECT_BACKEND *
 AppleIspDirectDetectBackend(_In_opt_ PCM_RESOURCE_LIST Translated)
 {
-    for (ULONG i = 0; i < RTL_NUMBER_OF(g_DirectBackends); ++i) {
-        if (g_DirectBackends[i]->Detect(Translated))
-            return g_DirectBackends[i];
-    }
-    return NULL;
+    APPLE_ISP_ADT_DECISION route;
+    AppleIspDirectResolveRoute(Translated, &route);
+    return AppleIspDirectBackendForKind(route.Backend);
 }
 
 /* ----------------------------------------------------- Rolling FwLog Ring */
