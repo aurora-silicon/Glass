@@ -5,6 +5,7 @@
 #include <ntddk.h>
 #include <storport.h>
 
+#include "AppleNvmeAsyncCore.h"
 #include "AppleNvmeBlockCore.h"
 #include "AppleNvmeControllerCore.h"
 #include "AppleNvmeHibernateCore.h"
@@ -223,6 +224,7 @@ typedef struct _APPLE_NVME_ADAPTER {
     BOOLEAN HardwareReady;
     BOOLEAN Fatal;
     BOOLEAN Stopping;
+    BOOLEAN StopFailed;
     /*
      * MMIO-safety gates.  On this SoC a load from a power-gated block does not
      * return a value -- it stalls the fabric with no bugcheck and no further

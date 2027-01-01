@@ -3986,8 +3986,12 @@ StopHardware(
     int status;
 
     if (Adapter->Stopping)
-        return TRUE;
+        return ntasi_apple_nvme_stop_already_clean(
+                   Adapter->StopFailed != FALSE,
+                   (int32_t)InterlockedCompareExchange(
+                       &Adapter->AsyncInFlightCount, 0, 0)) ? TRUE : FALSE;
     Adapter->Stopping = TRUE;
+    Adapter->StopFailed = FALSE;
     Adapter->HardwareReady = FALSE;
     drained = DrainAsyncIo(Adapter, TRUE);
     if (Adapter->Controller.enabled) {
@@ -4079,6 +4083,11 @@ StopHardware(
                                                0, 0));
             success = FALSE;
         }
+    }
+    if (!success ||
+        InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0) > 0) {
+        Adapter->StopFailed = TRUE;
+        success = FALSE;
     }
     KeMemoryBarrier();
     return success;
@@ -4223,7 +4232,15 @@ RestartControllerInPlace(
     BOOLEAN started;
 
     if (StartControllerInPlace(Adapter) != NTASI_ANS_CONTROLLER_OK) {
-        (void)StopHardware(Adapter);
+        BOOLEAN stopOk = StopHardware(Adapter);
+        LONG inFlight = InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0);
+        if (!ntasi_apple_nvme_may_start_after_stop(stopOk != FALSE, (int32_t)inFlight)) {
+            ANS_LOG("SoC sleep: StopHardware failed (%u) or %ld async I/O(s) in flight; "
+                    "refusing StartHardware\n",
+                    (unsigned)stopOk, inFlight);
+            Adapter->HardwareReady = FALSE;
+            return FALSE;
+        }
         Adapter->SleepForbidReset = TRUE;
         started = StartHardware(Adapter);
         Adapter->SleepForbidReset = FALSE;
@@ -4482,7 +4499,17 @@ ReturnFromSocSleep(
 #endif
         ANS_LOG("SoC sleep: return refused %d; full stop and restart\n", status);
         DropSocSleepPark(Adapter);
-        (void)StopHardware(Adapter);
+        {
+            BOOLEAN stopOk = StopHardware(Adapter);
+            LONG inFlight = InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0);
+            if (!ntasi_apple_nvme_may_start_after_stop(stopOk != FALSE, (int32_t)inFlight)) {
+                ANS_LOG("SoC sleep: return StopHardware failed (%u) or %ld async I/O(s) "
+                        "in flight; refusing StartHardware\n",
+                        (unsigned)stopOk, inFlight);
+                Adapter->HardwareReady = FALSE;
+                return FALSE;
+            }
+        }
         Adapter->SleepForbidReset = TRUE;
         started = StartHardware(Adapter);
         Adapter->SleepForbidReset = FALSE;
@@ -4577,6 +4604,18 @@ RestartAfterPowerDown(
     BOOLEAN ownGrantArmed = FALSE;
     enum ntasi_apple_nvme_power_up_action action;
 
+    {
+        LONG inFlight = InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0);
+        if (!ntasi_apple_nvme_may_restart_after_power_down(
+                Adapter->StopFailed != FALSE, (int32_t)inFlight)) {
+            ANS_LOG("D0 resume: prior StopHardware failed (%u) or %ld async I/O(s) "
+                    "still in flight; refusing StartHardware\n",
+                    (unsigned)Adapter->StopFailed, inFlight);
+            Adapter->HardwareReady = FALSE;
+            return FALSE;
+        }
+    }
+
     if (Adapter->Sart.ops.read32 != NULL) {
         ownGrantArmed = OwnedSartGrantsArmed(Adapter);
     }
@@ -4587,6 +4626,7 @@ RestartAfterPowerDown(
 
     Adapter->HibernateQuiesced = FALSE;
     Adapter->Stopping = FALSE;
+    Adapter->StopFailed = FALSE;
     Adapter->Fatal = FALSE;
 
     if (action == NTASI_APPLE_NVME_POWER_UP_RESTART_IN_PLACE &&
@@ -4610,10 +4650,27 @@ RestartAfterPowerDown(
     }
 
     if (wasQuiesced && ownGrantArmed) {
-        /* Same-boot aborted hibernate fallback: release our old RTKit SART grants before
-         * StartHardware() rescans and would mark them protected. (Cold S4 resume has
-         * ownGrantArmed == FALSE so new-boot firmware grants are untouched.) */
-        ntasi_rtkit_runtime_release_buffers(&Adapter->Rtkit);
+        /* Same-boot aborted hibernate fallback: cleanly stop the live
+         * coprocessor and release our old RTKit SART grants before
+         * StartHardware() rescans and would mark them protected. (Cold S4
+         * resume has ownGrantArmed == FALSE so new-boot firmware grants are
+         * untouched.) */
+        BOOLEAN stopOk = StopHardware(Adapter);
+        LONG inFlight = InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0);
+        if (!ntasi_apple_nvme_may_start_after_stop(stopOk != FALSE, (int32_t)inFlight)) {
+            ANS_LOG("D0 resume: aborted-hibernate StopHardware failed (%u) or %ld "
+                    "async I/O(s) in flight; refusing StartHardware\n",
+                    (unsigned)stopOk, inFlight);
+            Adapter->HardwareReady = FALSE;
+            return FALSE;
+        }
+        Adapter->Stopping = FALSE;
+    }
+    if (InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0) > 0) {
+        ANS_LOG("D0 resume: %ld async I/O(s) still in flight; refusing StartHardware\n",
+                InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0));
+        Adapter->HardwareReady = FALSE;
+        return FALSE;
     }
     Adapter->HibernateFullStartCount++;
     return StartHardware(Adapter);
@@ -6218,16 +6275,15 @@ DrainCompRing(
             tag = comp.tag;
             if (tag >= Adapter->AsyncSlotCount)
                 continue;
-            srb = Adapter->AsyncSlotSrb[tag];
+            srb = (PSCSI_REQUEST_BLOCK)InterlockedExchangePointer(
+                (PVOID volatile *)&Adapter->AsyncSlotSrb[tag], NULL);
+            if (srb == NULL)
+                continue;
             isFlush = Adapter->AsyncSlotIsFlush[tag];
-            Adapter->AsyncSlotSrb[tag] = NULL;
             Adapter->AsyncSlotIsFlush[tag] = FALSE;
             KeMemoryBarrier();
             ReleaseAsyncTag(Adapter, tag);
             InterlockedDecrement(&Adapter->AsyncInFlightCount);
-
-            if (srb == NULL)
-                continue;
             if (comp.tcb_status == 0 && ntasi_ans_cqe_code(comp.status) == 0) {
                 if (isFlush)
                     srb->DataTransferLength = 0;
@@ -6352,12 +6408,13 @@ AbortAsyncIoAfterStop(
     (void)StorPortSynchronizeAccess(Adapter, DisableAsyncIoSynchronized, NULL);
     DrainCompRing(Adapter);
     for (ULONG tag = 0; tag < Adapter->AsyncSlotCount; ++tag) {
-        PSCSI_REQUEST_BLOCK srb = Adapter->AsyncSlotSrb[tag];
+        PSCSI_REQUEST_BLOCK srb = (PSCSI_REQUEST_BLOCK)InterlockedExchangePointer(
+            (PVOID volatile *)&Adapter->AsyncSlotSrb[tag], NULL);
 
         if (srb == NULL)
             continue;
-        Adapter->AsyncSlotSrb[tag] = NULL;
         Adapter->AsyncSlotIsFlush[tag] = FALSE;
+        KeMemoryBarrier();
         ReleaseAsyncTag(Adapter, tag);
         InterlockedDecrement(&Adapter->AsyncInFlightCount);
         srb->SrbStatus = SRB_STATUS_BUS_RESET;
@@ -6380,20 +6437,24 @@ SubmitAsyncFlush(
         return TRUE; /* complete synchronously as BUSY for StorPort retry */
     }
     ntasi_ans_cmd_flush(&command, Adapter->BlockDevice.media.nsid);
-    Adapter->AsyncSlotSrb[tag] = Srb;
     Adapter->AsyncSlotIsFlush[tag] = TRUE;
+    Adapter->AsyncSlotSrb[tag] = Srb;
     InterlockedIncrement(&Adapter->AsyncInFlightCount);
     KeMemoryBarrier();
     status = ntasi_ans_controller_submit_io_async(
         &Adapter->Controller, (uint8_t)tag, &command,
         NTASI_ANS_DMA_FROM_DEVICE);
     if (status != NTASI_ANS_CONTROLLER_OK) {
-        Adapter->AsyncSlotSrb[tag] = NULL;
-        Adapter->AsyncSlotIsFlush[tag] = FALSE;
-        InterlockedDecrement(&Adapter->AsyncInFlightCount);
-        ReleaseAsyncTag(Adapter, tag);
-        SetSense(Srb, SCSI_SENSE_HARDWARE_ERROR, 0x44);
-        return TRUE;
+        if (InterlockedExchangePointer(
+                (PVOID volatile *)&Adapter->AsyncSlotSrb[tag], NULL) != NULL) {
+            Adapter->AsyncSlotIsFlush[tag] = FALSE;
+            KeMemoryBarrier();
+            ReleaseAsyncTag(Adapter, tag);
+            InterlockedDecrement(&Adapter->AsyncInFlightCount);
+            SetSense(Srb, SCSI_SENSE_HARDWARE_ERROR, 0x44);
+            return TRUE;
+        }
+        return FALSE;
     }
     return FALSE; /* submitted async */
 }
@@ -6558,19 +6619,24 @@ ExecuteOrSubmitIo(
                          Adapter->BlockDevice.media.nsid, Lba,
                          (Blocks - 1u) | (Fua ? NVME_CDW12_FUA : 0u),
                          mapping.prp1, mapping.prp2);
-        Adapter->AsyncSlotSrb[tag] = Srb;
         Adapter->AsyncSlotIsFlush[tag] = FALSE;
+        Adapter->AsyncSlotSrb[tag] = Srb;
         InterlockedIncrement(&Adapter->AsyncInFlightCount);
         KeMemoryBarrier();
         status = ntasi_ans_controller_submit_io_async(
             &Adapter->Controller, (uint8_t)tag, &command,
             Write ? NTASI_ANS_DMA_TO_DEVICE : NTASI_ANS_DMA_FROM_DEVICE);
         if (status != NTASI_ANS_CONTROLLER_OK) {
-            Adapter->AsyncSlotSrb[tag] = NULL;
-            InterlockedDecrement(&Adapter->AsyncInFlightCount);
-            ReleaseAsyncTag(Adapter, tag);
-            SetSense(Srb, SCSI_SENSE_HARDWARE_ERROR, 0x44);
-            return TRUE;
+            if (InterlockedExchangePointer(
+                    (PVOID volatile *)&Adapter->AsyncSlotSrb[tag], NULL) != NULL) {
+                Adapter->AsyncSlotIsFlush[tag] = FALSE;
+                KeMemoryBarrier();
+                ReleaseAsyncTag(Adapter, tag);
+                InterlockedDecrement(&Adapter->AsyncInFlightCount);
+                SetSense(Srb, SCSI_SENSE_HARDWARE_ERROR, 0x44);
+                return TRUE;
+            }
+            return FALSE;
         }
         if ((++Adapter->AsyncSubmitCount & 0xffu) == 0u) {
             int rtStatus = ntasi_rtkit_runtime_service(&Adapter->Rtkit, NULL);
@@ -7306,7 +7372,17 @@ AppleNvmeHwResetBus(PVOID DeviceExtension, ULONG PathId)
         }
         return FALSE;
     }
-    (void)StopHardware(adapter);
+    {
+        BOOLEAN stopOk = StopHardware(adapter);
+        LONG inFlight = InterlockedCompareExchange(&adapter->AsyncInFlightCount, 0, 0);
+        if (!ntasi_apple_nvme_may_start_after_stop(stopOk != FALSE, (int32_t)inFlight)) {
+            ANS_LOG("bus reset: StopHardware failed (%u) or %ld async I/O(s) remain "
+                    "in flight; refusing StartHardware\n",
+                    (unsigned)stopOk, inFlight);
+            adapter->HardwareReady = FALSE;
+            return FALSE;
+        }
+    }
     adapter->HardwareReady = StartHardware(adapter);
     return adapter->HardwareReady;
 }
@@ -7389,8 +7465,9 @@ AppleNvmeHwAdapterControl(
             return adapter->HardwareReady ? ScsiAdapterControlSuccess :
                                             ScsiAdapterControlUnsuccessful;
         }
-        return RestartAfterPowerDown(adapter) ? ScsiAdapterControlSuccess :
-                                                ScsiAdapterControlUnsuccessful;
+        adapter->HardwareReady = RestartAfterPowerDown(adapter);
+        return adapter->HardwareReady ? ScsiAdapterControlSuccess :
+                                        ScsiAdapterControlUnsuccessful;
     case ScsiAdapterPoFxPowerRequired:
     case ScsiAdapterPoFxPowerActive:
         return ScsiAdapterControlSuccess;

@@ -879,22 +879,37 @@ TestEnergySaverMultiClusterAndClpcAdt(void)
         CHECK(lpm[1] == p8142->Domains[1].MinState);
     }
 
-    /* FM-LPM-2: /arm-io/pmgr-child/clpc and dual-die /arm-io0 + /arm-io1 CLPC discovery */
+    /* FM-LPM-2: /arm-io/pmgr-child/clpc and dual-die /arm-io0 + /arm-io1 CLPC discovery.
+     * Real Apple ADTs encode pkg-lpm-power-target in 8.24 fixed-point watts
+     * (e.g. 5u << 24 = 5000 mW, 0xFFu << 24 = none). */
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw(5u << 24) == 5000u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw((7u << 24) | (1u << 23)) == 7500u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw((5u << 24) | (1u << 22)) == 5250u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw(1u << 24) == 1000u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw((1u << 24) - 1u) == 0u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw(100u << 24) == 100000u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw((100u << 24) | (1u << 20)) == 0u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw(101u << 24) == 0u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw(0xFFu << 24) == 0u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw(0xFFFFFFFFu) == 0u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw(0u) == 0u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw(5000u) == 0u); /* raw mW rejected */
+
     uint8_t adt[4096];
     size_t off = 0u;
     uint32_t mhz = 0u, mw = 0u;
 
-    /* 1. /arm-io/pmgr-child/clpc (M6 / T8152 layout) */
+    /* 1. /arm-io/pmgr-child/clpc (M6 / T8152 layout) with real 8.24 fixed-point 5 W */
     BeginAdtNode(adt, &off, "device-tree", 0u, 1u);
     BeginAdtNode(adt, &off, "arm-io", 0u, 1u);
     BeginAdtNode(adt, &off, "pmgr-child", 0u, 1u);
     BeginAdtNode(adt, &off, "clpc", 2u, 0u);
     WriteAdtU32Prop(adt, &off, "cpu-low-power-frequency-max", 3200u);
-    WriteAdtU32Prop(adt, &off, "pkg-lpm-power-target", 5000u);
+    WriteAdtU32Prop(adt, &off, "pkg-lpm-power-target", 5u << 24);
     AppleCpuFreqReadClpcLpmFromAdt(adt, (uint32_t)off, &mhz, &mw);
     CHECK(mhz == 3200u && mw == 5000u);
 
-    /* 2. Dual-die /arm-io0/pmgr/clpc (valid) + /arm-io1/pmgr/clpc (0 must not clobber) */
+    /* 2. Dual-die /arm-io0/pmgr/clpc (0xFF << 24 sentinel = none) + /arm-io1/pmgr/clpc (7.5 W) */
     off = 0u;
     BeginAdtNode(adt, &off, "device-tree", 0u, 3u);
     BeginAdtNode(adt, &off, "arm-io-bogus", 0u, 1u);
@@ -905,14 +920,25 @@ TestEnergySaverMultiClusterAndClpcAdt(void)
     BeginAdtNode(adt, &off, "pmgr", 0u, 1u);
     BeginAdtNode(adt, &off, "clpc", 2u, 0u);
     WriteAdtU32Prop(adt, &off, "cpu-low-power-frequency-max", 3144u);
-    WriteAdtU32Prop(adt, &off, "pkg-lpm-power-target", 0u); /* invalid 0 */
+    WriteAdtU32Prop(adt, &off, "pkg-lpm-power-target", 0xFFu << 24); /* sentinel: none */
     BeginAdtNode(adt, &off, "arm-io1", 0u, 1u);
     BeginAdtNode(adt, &off, "pmgr", 0u, 1u);
     BeginAdtNode(adt, &off, "clpc", 2u, 0u);
     WriteAdtU32Prop(adt, &off, "cpu-low-power-frequency-max", 0u); /* must not clobber 3144 */
-    WriteAdtU32Prop(adt, &off, "pkg-lpm-power-target", 7500u);     /* valid fallback from die 1 */
+    WriteAdtU32Prop(adt, &off, "pkg-lpm-power-target", (7u << 24) | (1u << 23)); /* 7.5 W = 7500 mW */
     AppleCpuFreqReadClpcLpmFromAdt(adt, (uint32_t)off, &mhz, &mw);
     CHECK(mhz == 3144u && mw == 7500u);
+
+    /* 3. Out-of-range / sentinel / raw-mW pkg-lpm-power-target leaves OutTargetMw = 0 */
+    off = 0u;
+    BeginAdtNode(adt, &off, "device-tree", 0u, 1u);
+    BeginAdtNode(adt, &off, "arm-io", 0u, 1u);
+    BeginAdtNode(adt, &off, "pmgr", 0u, 1u);
+    BeginAdtNode(adt, &off, "clpc", 2u, 0u);
+    WriteAdtU32Prop(adt, &off, "cpu-low-power-frequency-max", 3000u);
+    WriteAdtU32Prop(adt, &off, "pkg-lpm-power-target", 0xFFu << 24);
+    AppleCpuFreqReadClpcLpmFromAdt(adt, (uint32_t)off, &mhz, &mw);
+    CHECK(mhz == 3000u && mw == 0u);
 }
 
 int

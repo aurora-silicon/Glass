@@ -421,7 +421,7 @@ AppleAdtWalkProps(const uint8_t *buf, uint32_t size, APPLE_ADT_PROP_CALLBACK cb,
         return 0;
 
     for (;;) {
-        if (depth >= APPLE_ADT_MAX_DEPTH || pos + 8u > size)
+        if (depth >= APPLE_ADT_MAX_DEPTH || pos > size || size - pos < 8u)
             return 0;
 
         uint32_t nProps = AppleAdtRd32(buf + pos);
@@ -437,12 +437,12 @@ AppleAdtWalkProps(const uint8_t *buf, uint32_t size, APPLE_ADT_PROP_CALLBACK cb,
         uint32_t cursor = propsStart;
 
         for (uint32_t i = 0u; i < nProps; ++i) {
-            if (cursor + 36u > size)
+            if (size - cursor < 36u)
                 return 0;
             const char *pName = (const char *)(buf + cursor);
             uint32_t pSize = AppleAdtRd32(buf + cursor + 32u) & 0x7fffffffu;
             uint32_t pAligned = (pSize + 3u) & ~3u;
-            if (pSize > size || cursor + 36u + pAligned > size)
+            if (pAligned > size - (cursor + 36u))
                 return 0;
             if (AppleAdtStrEq(pName, 32u, "name")) {
                 nodeName = (const char *)(buf + cursor + 36u);
