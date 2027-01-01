@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #include "agxw_profile.h"
 #include "agxw_contract.h"
@@ -155,6 +156,14 @@ static void verify_all_21_profiles_and_mesa(void)
     printf("[1/6] Verifying all 21 unified profiles + T6032 refusal across Glass & Mesa...\n");
     CHECK(sizeof(kAllProfiles) / sizeof(kAllProfiles[0]) == 21u, "expected 21 unified profiles");
 
+    struct agxw_adapter_identity unknown = {0};
+    wchar_t fallback[AGXW_ADAPTER_NAME_CCH];
+    wchar_t architecture[AGXW_ARCH_NAME_CCH];
+    CHECK(!agxw_gpu_architecture(&unknown, architecture) &&
+          wcscmp(architecture, L"AGX") == 0, "unmeasured architecture");
+    agxw_adapter_name(&unknown, fallback);
+    CHECK(wcscmp(fallback, L"Apple Silicon AGX GPU") == 0, "unmeasured GPU");
+
     for (size_t i = 0; i < sizeof(kAllProfiles) / sizeof(kAllProfiles[0]); i++) {
         const struct profile_expect *e = &kAllProfiles[i];
         const struct agxw_hardware_profile *prof = agxw_profile_lookup(e->profile_id);
@@ -168,7 +177,6 @@ static void verify_all_21_profiles_and_mesa(void)
         CHECK(agxw_profile_chip_id(prof) == e->expect_chip_id, e->label);
         CHECK(agxw_profile_gpu_generation(prof) == e->expect_gen, e->label);
         CHECK(agxw_profile_chip_variant(prof) == e->expect_variant, e->label);
-        CHECK(agxw_profile_name(prof) != NULL && strlen(agxw_profile_name(prof)) > 5u, e->label);
 
         struct agxw_g17_params_identity id;
         memset(&id, 0, sizeof(id));
@@ -188,6 +196,16 @@ static void verify_all_21_profiles_and_mesa(void)
         CHECK(gparams.gpu_generation == e->expect_gen, e->label);
         CHECK(gparams.gpu_variant == e->expect_variant, e->label);
         CHECK(gparams.gpu_hal_generation == e->expect_hal, e->label);
+
+        struct agxw_adapter_identity identity = {0};
+        wchar_t actual[AGXW_ADAPTER_NAME_CCH], expected[AGXW_ADAPTER_NAME_CCH];
+        agxw_g17_params_identity_fill(&gparams, &identity);
+        agxw_adapter_name(&identity, actual);
+        CHECK(swprintf(expected, AGXW_ADAPTER_NAME_CCH, L"Apple Silicon AGX GPU G%u%lc",
+                       e->expect_gen, (wint_t)e->expect_variant) > 0, e->label);
+        CHECK(wcscmp(actual, expected) == 0, e->label);
+        CHECK(agxw_gpu_architecture(&identity, architecture) &&
+              wcscmp(architecture, wcsrchr(expected, L' ') + 1) == 0, e->label);
 
         /* Bridge exact KMD GET_PARAMS blob into Mesa's struct drm_asahi_params_global. */
         struct drm_asahi_params_global drm;

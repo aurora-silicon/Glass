@@ -148,7 +148,7 @@ class CliDefaultsTests(unittest.TestCase):
         args = build_parser().parse_args(["boot", "tail", "--lines", "12"])
 
         self.assertEqual(execute(args, client), {"lines": ["ok"]})
-        client.request.assert_called_once_with("boot.tail", {"lines": 12})
+        client.request.assert_called_once_with("boot.tail", {"lines": 12}, timeout=3)
 
     def test_hv_state_requests_all_cpu_symbolized_capture(self):
         client = Mock()
