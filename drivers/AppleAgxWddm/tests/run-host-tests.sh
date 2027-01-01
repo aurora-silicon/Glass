@@ -124,8 +124,8 @@ LEGACY_PARITY_NOT_RUN="legacy J414s backing-pool parity: not run, not part of th
 # What a complete run is. A run that does less is a failure, not a pass. The
 # legacy J414s backing-pool parity suite is one more plain suite, counted only
 # when --m1n1-git asks for it (below, after the arguments).
-EXPECTED_PLAIN=37
-EXPECTED_SANITIZE=36
+EXPECTED_PLAIN=38
+EXPECTED_SANITIZE=37
 EXPECTED_SAFETY=2
 
 script_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -830,6 +830,23 @@ build_and_run agxw-agx3-boot-regionc \
     "$root/core/agx_uat.c" \
     "$root/tests/AgxwAgx3BootRegionCTests.c"
 
+build_and_run agxw-multi-soc-boot \
+    -I "$root/core" \
+    "$root/core/agxw_boot_common.c" \
+    "$root/core/agxw_rtkit_common.c" \
+    "$root/core/agxw_agx3_boot.c" \
+    "$root/core/agxw_agx3_graph.c" \
+    "$root/core/agxw_agx3_params.c" \
+    "$root/core/agxw_contract.c" \
+    "$root/core/agxw_profile.c" \
+    "$root/core/agxw_g15_boot.c" \
+    "$root/core/agxw_g16x_boot.c" \
+    "$root/core/agxw_g18_boot.c" \
+    "$root/core/agxw_g14_v27_2_boot.c" \
+    "$root/core/agxw_kernel_uat.c" \
+    "$root/core/agx_uat.c" \
+    "$root/tests/AgxwMultiSocBootTests.c"
+
 # Kernel-API safety gate. Self-tests first: a guard nobody has seen fail is not
 # a guard. Then scans our own sources for the legacy pool family, plain
 # MmMapIoSpace (which maps EXECUTABLE on ARM64), and MmMapIoSpaceEx without
@@ -1144,6 +1161,23 @@ if command -v clang >/dev/null 2>&1; then
         "$root/core/agxw_kernel_uat.c" \
         "$root/core/agx_uat.c" \
         "$root/tests/AgxwAgx3BootRegionCTests.c"
+
+    sanitize_and_run agxw-multi-soc-boot \
+        -I "$root/core" \
+        "$root/core/agxw_boot_common.c" \
+        "$root/core/agxw_rtkit_common.c" \
+        "$root/core/agxw_agx3_boot.c" \
+        "$root/core/agxw_agx3_graph.c" \
+        "$root/core/agxw_agx3_params.c" \
+        "$root/core/agxw_contract.c" \
+        "$root/core/agxw_profile.c" \
+        "$root/core/agxw_g15_boot.c" \
+        "$root/core/agxw_g16x_boot.c" \
+        "$root/core/agxw_g18_boot.c" \
+        "$root/core/agxw_g14_v27_2_boot.c" \
+        "$root/core/agxw_kernel_uat.c" \
+        "$root/core/agx_uat.c" \
+        "$root/tests/AgxwMultiSocBootTests.c"
 else
     echo "FAIL: clang is not on PATH; the $EXPECTED_SANITIZE ASan/UBSan runs cannot run" >&2
 fi

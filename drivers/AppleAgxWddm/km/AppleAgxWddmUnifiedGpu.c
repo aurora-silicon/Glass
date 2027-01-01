@@ -29,6 +29,7 @@
 #include "agxw_agx3_bundle.h"
 #include "agxw_agx3_job.h"
 #include "agxw_agx3_pmc.h"
+#include "../../../common/adt/AppleAdtWin.h"
 #if APPLE_DISPLAY_DIRECT_SESSION
 #include "AppleDisplayDirectSessionPlatform.h"
 #endif
@@ -123,6 +124,13 @@ struct agxw_g17_platform
     ULONG table_count;
     struct agxw_g17_held held;
     struct agxw_g17_boot_config config;
+    /* Heap-resident live-ADT OPP table (pointed to by config.opp_table) and
+     * resolved G13/G14 PMGR windows (mapped in AgxwG17Map). */
+    struct agxw_gpu_opp_table opp_table;
+    uint64_t g14_pmgr_base;
+    uint64_t g14_pmgr_size;
+    uint64_t g14_pmgr_prereq_base;
+    uint64_t g14_pmgr_prereq_size;
     /* First render job (optional, armed separately). */
     PUCHAR gfx_data_view;
     /* T8142 PMC voter interface (integration/agx-wddm-g17-pmc), job probe only. */
@@ -158,23 +166,6 @@ struct agxw_g17_platform
     struct agxw_g17_boot boot;
 };
 
-/* Fixed register windows, in _CRS order (public t8142-j813-gpu.dtsi). */
-static const uint64_t AgxwG17WindowBase[AGXW_G17_WINDOWS] = {
-    AGXW_G17_SGX_BASE, AGXW_G17_GFX_WRAPPER_BASE, AGXW_G17_GFX1_WRAPPER_BASE};
-static const uint64_t AgxwG17WindowSize[AGXW_G17_WINDOWS] = {
-    AGXW_G17_SGX_SIZE, AGXW_G17_WRAPPER_SIZE, AGXW_G17_WRAPPER_SIZE};
-static const uint64_t AgxwG15cWindowBase[2] = {
-    AGXW_G15C_SGX_BASE, AGXW_G15C_ASC_BASE};
-static const uint64_t AgxwG15cWindowSize[2] = {
-    AGXW_G15C_SGX_SIZE, AGXW_G15C_ASC_SIZE};
-static const uint64_t AgxwG15sWindowBase[2] = {
-    AGXW_G15S_SGX_BASE, AGXW_G15S_ASC_BASE};
-static const uint64_t AgxwG15sWindowSize[2] = {
-    AGXW_G15S_SGX_SIZE, AGXW_G15S_ASC_SIZE};
-static const uint64_t AgxwG14V27WindowBase[3] = {
-    G14V27_SGX_BASE, G14V27_ASC_BASE, G14V27_PMGR_BASE};
-static const uint64_t AgxwG14V27WindowSize[3] = {
-    G14V27_SGX_SIZE, G14V27_ASC_SIZE, G14V27_PMGR_SIZE};
 static uint64_t g_AgxwG17PaLimit = (UINT64_C(1) << 42) - 1u;
 
 /* ---- Memory ------------------------------------------------------------------ */
@@ -1451,7 +1442,8 @@ static int AgxwG17GraphSync(void *Context, const struct agxw_g17_buffer *Buffer)
 
 /* ---- Admission ------------------------------------------------------------------- */
 
-static VOID AgxwG17PopulateBackendConfig(const struct agxw_hardware_profile *Profile,
+static VOID AgxwG17PopulateBackendConfig(PAGXW_ADAPTER Adapter,
+                                         const struct agxw_hardware_profile *Profile,
                                          struct agxw_g17_boot_config *Config)
 {
     if (Profile == NULL || Config == NULL)
@@ -1465,7 +1457,9 @@ static VOID AgxwG17PopulateBackendConfig(const struct agxw_hardware_profile *Pro
     Config->is_g14_v27_2 = agxw_profile_is_g14_v27_2(Profile) ? 1u : 0u;
     Config->is_g16x = agxw_profile_is_g16x(Profile) ? 1u : 0u;
     Config->is_g18g = agxw_profile_is_g18(Profile) ? 1u : 0u;
-    Config->chip_id = agxw_profile_chip_id(Profile);
+    Config->chip_id = (Adapter != NULL && Adapter->UnifiedChipId != 0u)
+                          ? Adapter->UnifiedChipId
+                          : agxw_profile_chip_id(Profile);
     Config->chip_variant = agxw_profile_chip_variant(Profile);
     Config->g17p_regs = Profile->id == AGXW_PROFILE_T8140 ? 1u : 0u;
     Config->board_j704 = Profile->id == AGXW_PROFILE_J704 ? 1u : 0u;
@@ -1476,6 +1470,150 @@ static VOID AgxwG17PopulateBackendConfig(const struct agxw_hardware_profile *Pro
                            : 0u;
 }
 
+/* Populate heap-resident live-ADT OPP table and G13/G14 PMGR windows from the
+ * Aura EL2 ADT before MMIO mapping. Uses temporary non-paged pool for the ADT
+ * parse struct so ARM64 kernel stack frames stay minimal. */
+static VOID AgxwG17LoadLiveAdtConfig(struct agxw_g17_platform *P)
+{
+    APPLE_ADT_WIN_MAP adt;
+    APPLE_ADT_GPU_OPPS *adtOpps;
+    uint32_t chipId;
+
+    if (P == NULL || P->config.is_g14_v27_2 == 0u)
+        return;
+
+    /* Default per-chip PMGR bank/offsets from chip spec; overridden below when
+     * live ADT resolves /arm-io/sgx power-gates/clock-gates through /arm-io/pmgr. */
+    {
+        const struct agxw_g14v27_chip_spec *chip = agxw_g14v27_chip_lookup(P->config.chip_id);
+        if (chip != NULL)
+        {
+            P->g14_pmgr_base = chip->pmgr_base;
+            P->g14_pmgr_size = chip->pmgr_size;
+            if (chip->pmgr_prereq_base != 0u && chip->pmgr_prereq_base != chip->pmgr_base)
+            {
+                P->g14_pmgr_prereq_base = chip->pmgr_prereq_base;
+                P->g14_pmgr_prereq_size = chip->pmgr_prereq_size;
+            }
+        }
+    }
+
+    chipId = (P->config.chip_id != 0u) ? P->config.chip_id : AppleAdtWinDetectChipId();
+    if (chipId == 0u)
+        return;
+
+    adtOpps = (APPLE_ADT_GPU_OPPS *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*adtOpps),
+                                                    AGXW_G17_TAG);
+    if (adtOpps == NULL)
+        return;
+
+    if (AppleAdtWinMapForChip(chipId, &adt))
+    {
+        if (AppleAdtQueryGpuOpps(adt.Bytes, adt.Size, adtOpps) && adtOpps->Valid != 0u)
+        {
+            uint32_t i, t;
+            RtlZeroMemory(&P->opp_table, sizeof(P->opp_table));
+            P->opp_table.count = adtOpps->Count;
+            P->opp_table.table_count = adtOpps->TableCount;
+            P->opp_table.base_pstate = adtOpps->BasePstate;
+            P->opp_table.power_sample_ms = adtOpps->PowerSampleMs;
+            P->opp_table.power_sample_aic_clks = adtOpps->PowerSampleAicClks;
+            P->opp_table.has_sram_table = adtOpps->HasSramTable;
+            P->opp_table.has_power_zone0 = adtOpps->HasPowerZone0;
+            P->opp_table.power_zone_target0 = adtOpps->PowerZoneTarget0;
+            P->opp_table.power_zone_target_offset0 = adtOpps->PowerZoneTargetOffset0;
+            P->opp_table.power_zone_filter_tc0 = adtOpps->PowerZoneFilterTc0;
+            for (i = 0u; i < adtOpps->Count && i < AGXW_GPU_OPP_MAX_STATES; i++)
+            {
+                P->opp_table.freq_mhz[i] = adtOpps->FreqMhz[i];
+                for (t = 0u; t < adtOpps->TableCount && t < AGXW_GPU_OPP_MAX_TABLES; t++)
+                {
+                    P->opp_table.core_mv[t][i] = adtOpps->CoreMv[t][i];
+                    P->opp_table.sram_mv[t][i] = adtOpps->SramMv[t][i];
+                }
+            }
+            if (adtOpps->Cs.Valid != 0u)
+            {
+                P->opp_table.cs.count = adtOpps->Cs.Count;
+                P->opp_table.cs.dies = adtOpps->Cs.Dies;
+                P->opp_table.cs.sram_floor_mv = adtOpps->Cs.SramFloorMv;
+                for (i = 0u; i < adtOpps->Cs.Count && i < AGXW_GPU_OPP_MAX_STATES; i++)
+                {
+                    P->opp_table.cs.freq_mhz[i] = adtOpps->Cs.FreqMhz[i];
+                    P->opp_table.cs.volt_mv[0][i] = adtOpps->Cs.VoltMv[0][i];
+                    P->opp_table.cs.volt_mv[1][i] = adtOpps->Cs.VoltMv[1][i];
+                }
+            }
+            if (adtOpps->Afr.Valid != 0u)
+            {
+                P->opp_table.afr.count = adtOpps->Afr.Count;
+                P->opp_table.afr.dies = adtOpps->Afr.Dies;
+                P->opp_table.afr.sram_floor_mv = adtOpps->Afr.SramFloorMv;
+                for (i = 0u; i < adtOpps->Afr.Count && i < AGXW_GPU_OPP_MAX_STATES; i++)
+                {
+                    P->opp_table.afr.freq_mhz[i] = adtOpps->Afr.FreqMhz[i];
+                    P->opp_table.afr.volt_mv[0][i] = adtOpps->Afr.VoltMv[0][i];
+                    P->opp_table.afr.volt_mv[1][i] = adtOpps->Afr.VoltMv[1][i];
+                }
+            }
+            P->config.opp_table = &P->opp_table;
+
+            if (adtOpps->PmgrPsCount > 0u)
+            {
+                uint64_t leafPa = adtOpps->PmgrPsPas[adtOpps->PmgrPsCount - 1u];
+                uint64_t leafPage = leafPa & ~UINT64_C(0xfff);
+                P->g14_pmgr_base = leafPage;
+                P->g14_pmgr_size = 0x1000u;
+                P->g14_pmgr_prereq_base = 0u;
+                P->g14_pmgr_prereq_size = 0u;
+                P->config.g14_pmgr_has_override = 1u;
+                P->config.g14_pmgr_gfx_off = (uint32_t)(leafPa & UINT64_C(0xfff));
+                P->config.g14_pmgr_prereq_off = AGXW_G14_PMGR_OFF_NONE;
+                P->config.g14_pmgr_prereq2_off = AGXW_G14_PMGR_OFF_NONE;
+                P->config.g14_pmgr_prereq_win = AGXW_G17_WINDOW_GFX1;
+                P->config.g14_pmgr_prereq2_win = AGXW_G17_WINDOW_GFX1;
+                if (adtOpps->PmgrPsCount >= 2u)
+                {
+                    uint64_t prePa = adtOpps->PmgrPsPas[0];
+                    uint64_t prePage = prePa & ~UINT64_C(0xfff);
+                    P->config.g14_pmgr_prereq_off = (uint32_t)(prePa & UINT64_C(0xfff));
+                    if (prePage != leafPage)
+                    {
+                        P->g14_pmgr_prereq_base = prePage;
+                        P->g14_pmgr_prereq_size = 0x1000u;
+                        P->config.g14_pmgr_prereq_win = AGXW_G14_WINDOW_PMGR_AUX;
+                    }
+                    if (adtOpps->PmgrPsCount >= 3u)
+                    {
+                        uint64_t pre2Pa = adtOpps->PmgrPsPas[1];
+                        uint64_t pre2Page = pre2Pa & ~UINT64_C(0xfff);
+                        if (pre2Page == leafPage)
+                        {
+                            P->config.g14_pmgr_prereq2_off = (uint32_t)(pre2Pa & UINT64_C(0xfff));
+                            P->config.g14_pmgr_prereq2_win = AGXW_G17_WINDOW_GFX1;
+                        }
+                        else if (pre2Page == prePage)
+                        {
+                            P->config.g14_pmgr_prereq2_off = (uint32_t)(pre2Pa & UINT64_C(0xfff));
+                            P->config.g14_pmgr_prereq2_win = P->config.g14_pmgr_prereq_win;
+                        }
+                        else if (P->g14_pmgr_prereq_base == 0u)
+                        {
+                            P->g14_pmgr_prereq_base = pre2Page;
+                            P->g14_pmgr_prereq_size = 0x1000u;
+                            P->config.g14_pmgr_prereq2_off = (uint32_t)(pre2Pa & UINT64_C(0xfff));
+                            P->config.g14_pmgr_prereq2_win = AGXW_G14_WINDOW_PMGR_AUX;
+                        }
+                    }
+                }
+            }
+        }
+        AppleAdtWinUnmap(&adt);
+    }
+
+    ExFreePoolWithTag(adtOpps, AGXW_G17_TAG);
+}
+
 static NTSTATUS AgxwG17FinalizeResources(struct agxw_g17_platform *P)
 {
     if (P->resources.count != AGXW_G17_RESOURCES)
@@ -1483,34 +1621,17 @@ static NTSTATUS AgxwG17FinalizeResources(struct agxw_g17_platform *P)
     if (P->config.is_g15c != 0u || P->config.is_g14_v27_2 != 0u ||
         P->config.is_g16x != 0u)
     {
-        BOOLEAN is_g15s_pinned =
-            (P->config.is_g15c == 2u ||
-             (P->config.is_g15c != 0u && P->config.chip_id == 0x6030u));
-        BOOLEAN pinned = (P->config.chip_id == 0u || P->config.chip_id == 0x8103u ||
-                          P->config.chip_id == 0x6031u || P->config.chip_id == 0x6034u ||
-                          is_g15s_pinned);
-        if (pinned)
+        for (uint32_t w = 0; w < 2u; w++)
         {
-            const uint64_t *wb = P->config.is_g14_v27_2 != 0u
-                                     ? AgxwG14V27WindowBase
-                                     : (is_g15s_pinned ? AgxwG15sWindowBase
-                                                       : AgxwG15cWindowBase);
-            const uint64_t *ws = P->config.is_g14_v27_2 != 0u
-                                     ? AgxwG14V27WindowSize
-                                     : (is_g15s_pinned ? AgxwG15sWindowSize
-                                                       : AgxwG15cWindowSize);
-            for (uint32_t w = 0; w < 2u; w++)
-                if (P->resources.base[w] != wb[w] || P->resources.size[w] != ws[w])
-                    return STATUS_DEVICE_CONFIGURATION_ERROR;
+            if (P->resources.base[w] == 0u || P->resources.size[w] == 0u ||
+                P->resources.size[w] > (64u << 20) ||
+                P->resources.base[w] > UINT64_MAX - P->resources.size[w] ||
+                ((P->resources.base[w] | P->resources.size[w]) & 0x3fffu) != 0u)
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
-        else
-        {
-            for (uint32_t w = 0; w < 2u; w++)
-                if (P->resources.base[w] == 0u || P->resources.size[w] == 0u ||
-                    P->resources.size[w] > (64u << 20) ||
-                    ((P->resources.base[w] | P->resources.size[w]) & 0x3fffu) != 0u)
-                    return STATUS_DEVICE_CONFIGURATION_ERROR;
-        }
+        if (P->resources.base[0] < P->resources.base[1] + P->resources.size[1] &&
+            P->resources.base[1] < P->resources.base[0] + P->resources.size[0])
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
         /* Single-ASC unified _CRS indices 2..8: handoff, ttbs, pagetables,
          * shared_l2, text, data, shared_ro (positional parity across G13/G14/G15/G16). */
         P->config.regions[AGXW_G17_REGION_HANDOFF].physical = P->resources.base[2];
@@ -1573,19 +1694,16 @@ static NTSTATUS AgxwG17FinalizeResources(struct agxw_g17_platform *P)
         }
         return STATUS_SUCCESS;
     }
-    if (P->config.chip_id == 0u || P->config.chip_id == 0x8142u)
+    for (uint32_t w = 0; w < AGXW_G17_WINDOWS; w++)
     {
-        for (uint32_t w = 0; w < AGXW_G17_WINDOWS; w++)
-            if (P->resources.base[w] != AgxwG17WindowBase[w] ||
-                P->resources.size[w] != AgxwG17WindowSize[w])
-                return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
-    else
-    {
-        for (uint32_t w = 0; w < AGXW_G17_WINDOWS; w++)
-            if (P->resources.base[w] == 0u || P->resources.size[w] == 0u ||
-                P->resources.size[w] > (64u << 20) ||
-                ((P->resources.base[w] | P->resources.size[w]) & 0x3fffu) != 0u)
+        if (P->resources.base[w] == 0u || P->resources.size[w] == 0u ||
+            P->resources.size[w] > (64u << 20) ||
+            P->resources.base[w] > UINT64_MAX - P->resources.size[w] ||
+            ((P->resources.base[w] | P->resources.size[w]) & 0x3fffu) != 0u)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        for (uint32_t j = 0; j < w; j++)
+            if (P->resources.base[w] < P->resources.base[j] + P->resources.size[j] &&
+                P->resources.base[j] < P->resources.base[w] + P->resources.size[w])
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     /* _CRS order after the windows: handoff, ttbs, pagetables, shared L2,
@@ -1679,56 +1797,20 @@ static NTSTATUS AgxwG17AdmitResources(struct agxw_g17_platform *P,
 static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
 {
     PHYSICAL_ADDRESS pa;
-    BOOLEAN is_j313_pinned = (P->config.is_g14_v27_2 != 0u &&
-                              (P->config.chip_id == 0u || P->config.chip_id == 0x8103u));
     BOOLEAN is_single_asc =
         (P->config.is_g15c != 0u || P->config.is_g14_v27_2 != 0u || P->config.is_g16x != 0u);
     uint32_t win_count = P->config.is_g18g != 0u
                              ? AGXW_G18_WINDOWS
-                             : (is_j313_pinned
-                                    ? AGXW_G17_WINDOWS
-                                    : (is_single_asc ? 2u : AGXW_G17_WINDOWS));
+                             : (is_single_asc ? 2u : AGXW_G17_WINDOWS);
 
     for (uint32_t w = 0; w < win_count; w++)
     {
         uint64_t base;
         uint64_t size;
-        if (P->config.is_g18g != 0u)
+        if (P->config.is_g18g != 0u && w >= 3u)
         {
-            if (w < 3u)
-            {
-                base = P->resources.base[w];
-                size = P->resources.size[w];
-            }
-            else
-            {
-                base = P->g18_extra_base[w - 3u];
-                size = P->g18_extra_size[w - 3u];
-            }
-        }
-        else if (is_j313_pinned)
-        {
-            base = AgxwG14V27WindowBase[w];
-            size = AgxwG14V27WindowSize[w];
-        }
-        else if (P->config.is_g15c == 2u ||
-                 (P->config.is_g15c != 0u && P->config.chip_id == 0x6030u))
-        {
-            base = AgxwG15sWindowBase[w];
-            size = AgxwG15sWindowSize[w];
-        }
-        else if (P->config.is_g15c != 0u &&
-                 (P->config.chip_id == 0u || P->config.chip_id == 0x6031u ||
-                  P->config.chip_id == 0x6034u))
-        {
-            base = AgxwG15cWindowBase[w];
-            size = AgxwG15cWindowSize[w];
-        }
-        else if (!is_single_asc &&
-                 (P->config.chip_id == 0u || P->config.chip_id == 0x8142u))
-        {
-            base = AgxwG17WindowBase[w];
-            size = AgxwG17WindowSize[w];
+            base = P->g18_extra_base[w - 3u];
+            size = P->g18_extra_size[w - 3u];
         }
         else
         {
@@ -1741,6 +1823,28 @@ static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
         if (P->windows[w] == NULL)
             return STATUS_INSUFFICIENT_RESOURCES;
         P->window_lengths[w] = (SIZE_T)size;
+    }
+    /* Map PMGR window 2 (and optional split prereq bank window 3) for ALL
+     * G13/G14 v27.2 SoCs (T8103, T8112, T6000..T6002, T6020..T6022) so power-on
+     * and S4 resume / gpu_off work uniformly across every chip. */
+    if (P->config.is_g14_v27_2 != 0u && P->g14_pmgr_base != 0u && P->g14_pmgr_size != 0u)
+    {
+        pa.QuadPart = (LONGLONG)P->g14_pmgr_base;
+        P->windows[AGXW_G17_WINDOW_GFX1] = (PUCHAR)MmMapIoSpaceEx(
+            pa, (SIZE_T)P->g14_pmgr_size, PAGE_READWRITE | PAGE_NOCACHE);
+        if (P->windows[AGXW_G17_WINDOW_GFX1] == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        P->window_lengths[AGXW_G17_WINDOW_GFX1] = (SIZE_T)P->g14_pmgr_size;
+
+        if (P->g14_pmgr_prereq_base != 0u && P->g14_pmgr_prereq_size != 0u)
+        {
+            pa.QuadPart = (LONGLONG)P->g14_pmgr_prereq_base;
+            P->windows[AGXW_G14_WINDOW_PMGR_AUX] = (PUCHAR)MmMapIoSpaceEx(
+                pa, (SIZE_T)P->g14_pmgr_prereq_size, PAGE_READWRITE | PAGE_NOCACHE);
+            if (P->windows[AGXW_G14_WINDOW_PMGR_AUX] == NULL)
+                return STATUS_INSUFFICIENT_RESOURCES;
+            P->window_lengths[AGXW_G14_WINDOW_PMGR_AUX] = (SIZE_T)P->g14_pmgr_prereq_size;
+        }
     }
     /* Map handoff/ttbs/pagetables/shared_l2: WB cacheable on coherent G17/G15C,
      * Write-Combine on non-coherent J313 (T8103) so CPU reads of firmware-written
@@ -2630,7 +2734,7 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     if (p == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
     p->adapter = Adapter;
-    AgxwG17PopulateBackendConfig(AgxwHardwareProfile(Adapter), &p->config);
+    AgxwG17PopulateBackendConfig(Adapter, AgxwHardwareProfile(Adapter), &p->config);
     p->resources.magic = 0x52373147u; /* 'G17R' */
     p->boot.trace.magic = AGXW_G17_TRACE_MAGIC;
     p->boot.trace.version = AGXW_G17_TRACE_VERSION;
@@ -2660,6 +2764,7 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         (p->config.chip_id == 0u || p->config.chip_id == 0x8142u) &&
         AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwPmcFloor", &value))
         p->pmc_floor = value != 0u;
+    AgxwG17LoadLiveAdtConfig(p);
     status = AgxwG17Map(p);
     if (!NT_SUCCESS(status))
     {
@@ -2818,7 +2923,7 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     if (p == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
     p->adapter = Adapter;
-    AgxwG17PopulateBackendConfig(AgxwHardwareProfile(Adapter), &p->config);
+    AgxwG17PopulateBackendConfig(Adapter, AgxwHardwareProfile(Adapter), &p->config);
     p->resources.magic = 0x52373147u; /* 'G17R' */
     p->boot.trace.magic = AGXW_G17_TRACE_MAGIC;
     p->boot.trace.version = AGXW_G17_TRACE_VERSION;
@@ -2854,6 +2959,7 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         return status;
     }
 
+    AgxwG17LoadLiveAdtConfig(p);
     status = AgxwG17Map(p);
     if (!NT_SUCCESS(status))
     {
@@ -3024,6 +3130,8 @@ VOID AgxwG17PublishParams(PAGXW_ADAPTER Adapter)
     Adapter->G17ParamsStatus = result;
     if (result != AGXW_G17_PARAMS_OK)
         return;
+    if (Adapter->UnifiedChipId == 0x6034u && Adapter->G17Params.chip_id == 0x6031u)
+        Adapter->G17Params.chip_id = 0x6034u;
     agxw_g17_params_identity_fill(&Adapter->G17Params, &Adapter->Identity);
     /* Advertise EL1 DC CVAC cleaning of direct-mapped MmCached pages declared
      * in v6 submit read_ranges (and full-VM direct-WB fallback on overflow) so

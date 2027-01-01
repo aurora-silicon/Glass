@@ -256,8 +256,9 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
         }
         if (((identity->id_version >> 24) & 0xffu) != want_fam ||
             ((identity->id_version >> 16) & 0xffu) != want_var ||
-            dies != 1u || clusters != want_clusters || cores != 10u ||
-            total == 0u || total > want_clusters * 10u)
+            dies != 1u || clusters != want_clusters ||
+            (cores != 10u && cores != 8u) ||
+            total == 0u || total > want_clusters * cores)
             return AGXW_G17_PARAMS_ERR_NODEV;
         if (count > AGXW_G17_PARAMS_MAX_CLUSTERS)
             return AGXW_G17_PARAMS_ERR_IO;
@@ -288,12 +289,13 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
 
     if (profile->id == AGXW_PROFILE_J516C)
     {
-        /* T6031 (M3 Max, G15C): family 0x07, variant 0x04 ('C'), 1 die,
-         * 4 clusters x 10 cores (30 or 40 active cores). */
+        /* T6031 / T6034 (M3 Max, G15C): family 0x07, variant 0x04 ('C'), 1 die,
+         * 3 or 4 clusters x 8..10 cores (30-core T6034 or 40-core T6031). */
         if (((identity->id_version >> 24) & 0xffu) != 0x07u ||
             ((identity->id_version >> 16) & 0xffu) != 0x04u ||
-            dies != 1u || clusters != 4u || cores != 10u ||
-            total == 0u || total > 40u)
+            dies != 1u || (clusters != 3u && clusters != 4u) ||
+            (cores < 8u || cores > 10u) ||
+            total == 0u || total > clusters * cores)
             return AGXW_G17_PARAMS_ERR_NODEV;
         if (count > AGXW_G17_PARAMS_MAX_CLUSTERS)
             return AGXW_G17_PARAMS_ERR_IO;
