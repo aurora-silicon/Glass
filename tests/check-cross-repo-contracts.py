@@ -116,9 +116,6 @@ T8142_LOCKOUT_BASELINE: dict[str, int] = {
     "drivers/AppleCentauriCommon/Centauri.c": 1,
     "drivers/AppleCentauriCommon/CentauriPlatformCore.c": 1,
     "drivers/AppleIsp/AppleIspT8142.c": 1,
-    "drivers/AppleJpeg/AppleJpeg.c": 1,
-    "drivers/AppleProRes/AppleProRes.c": 1,
-    "drivers/AppleScaler/AppleScaler.c": 1,
     "drivers/AppleTypeC/AppleTypeC.c": 4,
     "drivers/AppleUsb4/AppleUsb4PcieCore.c": 1,
 }
@@ -754,7 +751,7 @@ C_FIELD_HID_CID_RE = re.compile(
     r'\.(?:[A-Za-z0-9_]*(?:Hid|Cid)|Hid|Cid)\s*=\s*"((?:NTAS|AURA|APPL)[0-9A-Z]{4})"'
 )
 C_MEDIA_PUB_RE = re.compile(
-    r'"((?:AURAAVD0|AURAAVE0|AURAPMP0|AURASEC0|NTAS00B0|NTAS0011|NTAS0053|NTAS0023|NTAS0024|NTAS0070|NTAS1000|NTAS2002|NTAS2003|NTAS2004))"'
+    r'"((?:AURAAVD0|AURAAVE0|AURAJPG0|AURAPRS0|AURASCL0|AURAPMP0|AURASEC0|NTAS00B0|NTAS0011|NTAS0053|NTAS0023|NTAS0024|NTAS0070|NTAS1000|NTAS2002|NTAS2003|NTAS2004))"'
 )
 C_GPU_HID_RE = re.compile(
     r'"((?:AURA(?:600[0-2]|602[0-2]|603[01]|604[01]|605[0-2]|8101|8112|8122|8132|8140|8151|8171|8174|AGX0)))"'

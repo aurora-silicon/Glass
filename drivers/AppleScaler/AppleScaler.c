@@ -1,19 +1,24 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * AppleScaler.sys - the scaler of Apple Silicon Macs with the M5 (T8142): new
- * size, new pixel format, turned or mirrored, in one go.
+ * AppleScaler.sys - KMDF 1.33 ACPI/ROOT PnP driver for Apple Silicon image
+ * scaler (MSR) engines: resize, pixel-format convert, rotate or mirror in one pass.
  *
- * Programs open \\.\AppleScaler and send pictures (AppleScalerIoctl.h). The
- * driver copies them into its own memory and out again, so the engine only
- * ever sees pages that belong to this driver.
+ * Binds to ACPI\AURASCL0 / ROOT\AURASCL0 and exposes \\.\AppleScaler
+ * (AppleScalerIoctl.h). Hardware discovery is driven by the live Apple Device
+ * Tree (/arm-io/scaler* + /arm-io/dart-scaler*) and matched by verified ADT
+ * hardware-version (MSR v23 firmware/descriptor engine), failing closed on
+ * earlier direct-MMIO MSR revisions, unverified v24/v26 revisions, or Gen3 DARTs.
  *
- * In front of the engine sits a small processor. The Mac's own start-up code
- * puts its program into its memory, where it stays while the power is off;
- * this driver starts it and never writes there. It runs from a program's first
- * job until the last program has closed the device, or the Mac goes to sleep.
+ * Both PMGR domains (MSR + MSR_ASE_CORE) are mapped via AppleCodecCommon's
+ * multi-bank/split-page PMGR layer so a second power gate on a different 4 KiB
+ * page or bank works reliably.
  */
 
 #include "AppleCodec.h"
+
+#include <wdmsec.h>
+#include <wdf.h>
+
 #include "ApplePmgrCore.h"
 #include "AppleScalerCore.h"
 
@@ -92,19 +97,17 @@ typedef struct _SCALER_ROW {
     uint32_t Value;
 } SCALER_ROW;
 
-typedef struct _SCALER_SOC {
-    uint32_t ChipId;
-    uint32_t EngineId;
-    const char *Dart;
-    const char *Engine;         /* nodes of the device tree; its second gate is the processor's */
-    uint8_t Window[ScalerWindows];      /* number in the engine's "reg" */
+typedef struct _SCALER_PROFILE_SPEC {
+    uint32_t HardwareVersion;           /* ADT hardware-version property */
+    uint32_t EngineId;                  /* ENGINE_ID register value */
+    uint8_t Window[ScalerWindows];      /* index in the engine's "reg" property */
     uint32_t Bytes[ScalerWindows];
     const SCALER_ROW *Rows;
     uint32_t RowCount;
-} SCALER_SOC;
+} SCALER_PROFILE_SPEC;
 
-/* What the engine needs before its processor starts, after a reset. */
-static const SCALER_ROW g_T8142Rows[] = {
+/* What the MSR v23 engine needs before its processor starts, after a reset. */
+static const SCALER_ROW g_MsrV23Rows[] = {
     { ScalerWindowEngine, 0x00050, 0x0 },
     { ScalerWindowEngine, 0x00048, 0x0 },
     { ScalerWindowEngine, 0x00050, 0x3 },
@@ -197,24 +200,32 @@ static const SCALER_ROW g_T8142Rows[] = {
     { ScalerWindowEngine, 0x10848, 0x4ec20040 },
 };
 
-static const SCALER_SOC g_T8142 = {
-    .ChipId = 0x8142u,
-    .EngineId = 0x10f0183u,
-    .Dart = "dart-scaler",
-    .Engine = "scaler0",
-    .Window = { 0u, 3u, 4u, 5u, 6u, 1u },
-    .Bytes = { 0x14000u, 0x8000u, 0x40000u, 0x14c000u, 0x4000u, 0x4000u },
-    .Rows = g_T8142Rows,
-    .RowCount = ARRAYSIZE(g_T8142Rows),
+/* Verified hardware profiles keyed by ADT hardware-version. */
+static const SCALER_PROFILE_SPEC g_ScalerProfiles[] = {
+    {
+        .HardwareVersion = 23u,
+        .EngineId = 0x10f0183u,
+        .Window = { 0u, 3u, 4u, 5u, 6u, 1u },
+        .Bytes = { 0x14000u, 0x8000u, 0x40000u, 0x14c000u, 0x4000u, 0x4000u },
+        .Rows = g_MsrV23Rows,
+        .RowCount = ARRAYSIZE(g_MsrV23Rows),
+    },
 };
 
 /* The part of the DART's addresses the processor can name: from CODEC_WINDOW on, in pages of 4 KB. */
 #define DART_WINDOW(n)          (0x300u + 8u * (n))
 static const uint32_t g_Window[3] = { 1u, (uint32_t)(CODEC_WINDOW >> 12), 0x3fffffffu };
 
+typedef struct _SCALER_FILE_CTX {
+    uint64_t Owner;
+} SCALER_FILE_CTX;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SCALER_FILE_CTX, ScalerGetFileCtx)
+
 typedef struct _SCALER_DRIVER {
-    PDEVICE_OBJECT Device;
-    const SCALER_SOC *Soc;
+    WDFDEVICE WdfDevice;
+    const SCALER_PROFILE_SPEC *Profile;
+    uint32_t ChipId;
     CODEC_PLACE Place;
     CODEC_BLOCK Block;
     CODEC_STREAM Stream;
@@ -236,12 +247,14 @@ typedef struct _SCALER_DRIVER {
     /* Lock guards the flags and Info. Whoever set Busy owns everything above. */
     FAST_MUTEX Lock;
     KEVENT Freed;               /* the engine, or a decision to wait no longer */
+    BOOLEAN HardwarePrepared;
     BOOLEAN Busy;
     BOOLEAN Suspended;
     BOOLEAN DisplayOff;
     BOOLEAN Broken;             /* did not go off: its memory is lost, and no more jobs */
+    EX_RUNDOWN_REF HwRundown;
+    BOOLEAN RundownActive;
 
-    CODEC_SLEEP Sleep;
     PVOID DisplayPower;
     volatile LONG64 Handles;    /* ever opened */
     volatile LONG Open;
@@ -251,6 +264,18 @@ typedef struct _SCALER_DRIVER {
 static SCALER_DRIVER g_Scaler;
 
 /* ----------------------------------------------------------- processor */
+
+static const SCALER_PROFILE_SPEC *FindProfileByHardwareVersion(uint32_t HardwareVersion)
+{
+    uint32_t i;
+
+    for (i = 0u; i < ARRAYSIZE(g_ScalerProfiles); i++) {
+        if (g_ScalerProfiles[i].HardwareVersion == HardwareVersion) {
+            return &g_ScalerProfiles[i];
+        }
+    }
+    return NULL;
+}
 
 static __forceinline uint32_t Read(SCALER_WINDOW Window, uint32_t Offset)
 {
@@ -286,8 +311,8 @@ static BOOLEAN MailDrain(void)
     BOOLEAN Any = FALSE;
     uint32_t i, j;
 
-    for (i = 0; i < 16u && (Read(ScalerWindowProcessor, PROCESSOR_MAIL_CONTROL) & PROCESSOR_MAIL_EMPTY) == 0u; i++) {
-        for (j = 0; j < 4u; j++) {
+    for (i = 0u; i < 16u && (Read(ScalerWindowProcessor, PROCESSOR_MAIL_CONTROL) & PROCESSOR_MAIL_EMPTY) == 0u; i++) {
+        for (j = 0u; j < 4u; j++) {
             (void)Read(ScalerWindowProcessor, PROCESSOR_MAIL_RECEIVE + 4u * j);
         }
         Any = TRUE;
@@ -363,13 +388,13 @@ static NTSTATUS ProcessorStart(void)
     Write(ScalerWindowEngine, 0x4u, 1u);
     Write(ScalerWindowEngine, 0x4u, 0u);
     CodecSleep(1000u);
-    for (i = 0; i < g_Scaler.Soc->RowCount; i++) {
-        const SCALER_ROW *Row = &g_Scaler.Soc->Rows[i];
+    for (i = 0u; i < g_Scaler.Profile->RowCount; i++) {
+        const SCALER_ROW *Row = &g_Scaler.Profile->Rows[i];
 
         Write((SCALER_WINDOW)Row->Window, Row->Offset, Row->Value);
     }
 
-    for (i = 0; i < ARRAYSIZE(Mailboxes); i++) {
+    for (i = 0u; i < ARRAYSIZE(Mailboxes); i++) {
         Write(ScalerWindowProcessor, Mailboxes[i], Read(ScalerWindowProcessor, Mailboxes[i]) & ~1u);
     }
     Write(ScalerWindowProcessor, PROCESSOR_START, 0xeu);
@@ -385,7 +410,7 @@ static NTSTATUS ProcessorStart(void)
     RtlZeroMemory(g_Scaler.Work.Address, SCALER_SHARED_PAGES * CODEC_PAGE_BYTES);
     CodecMemorySync(&g_Scaler.Work, 0u, SCALER_SHARED_PAGES * CODEC_PAGE_BYTES);
     MailSend(0x00080200u, (uint32_t)g_Scaler.Address[ScalerWindowProcessor] + PROCESSOR_DATA, 3u);
-    for (i = 0; i < SCALER_SHARED_PAGES; i++) {
+    for (i = 0u; i < SCALER_SHARED_PAGES; i++) {
         MailSend(0x40000500u | (uint32_t)Pages[i] << 16, i * CODEC_PAGE_BYTES, 0x100u);
     }
     if (!WaitForStarted()) {
@@ -401,7 +426,7 @@ static NTSTATUS ProcessorStart(void)
         } else if (ResultWords < RESULT_WORDS || ResultWords > PROCESSOR_DATA_BYTES / 4u ||
                    (ResultOffset & 3u) != 0u || ResultOffset < 0x40u ||
                    ResultOffset > PROCESSOR_DATA_BYTES - ResultWords * 4u ||
-                   PROCESSOR_DATA + PROCESSOR_DATA_BYTES > g_Scaler.Soc->Bytes[ScalerWindowProcessor]) {
+                   PROCESSOR_DATA + PROCESSOR_DATA_BYTES > g_Scaler.Profile->Bytes[ScalerWindowProcessor]) {
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         } else {
             g_Scaler.ResultsOffset = PROCESSOR_DATA + ResultOffset;
@@ -422,7 +447,7 @@ static NTSTATUS WindowSet(void)
     const PUCHAR Dart = g_Scaler.Block.Dart;
     uint32_t Found[3], i;
 
-    for (i = 0; i < 3u; i++) {
+    for (i = 0u; i < 3u; i++) {
         Found[i] = CodecRead(Dart, DART_WINDOW(i));
         if (Found[i] != g_Window[i]) {
             CodecWrite(Dart, DART_WINDOW(i), g_Window[i]);
@@ -431,7 +456,7 @@ static NTSTATUS WindowSet(void)
     ExAcquireFastMutex(&g_Scaler.Lock);
     RtlCopyMemory(g_Scaler.Info.Window, Found, sizeof(Found));
     ExReleaseFastMutex(&g_Scaler.Lock);
-    for (i = 0; i < 3u; i++) {
+    for (i = 0u; i < 3u; i++) {
         if (CodecRead(Dart, DART_WINDOW(i)) != g_Window[i]) {
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
@@ -442,7 +467,7 @@ static NTSTATUS WindowSet(void)
 /* Without the processor nothing in the block works on its own any more. */
 static NTSTATUS DomainsOff(void)
 {
-    const NTSTATUS Processor = CodecPowerSetAt(&g_Scaler.Block, g_Scaler.Place.SecondOffset, APPLE_PMGR_PS_PWRGATE);
+    const NTSTATUS Processor = CodecPowerSetSecond(&g_Scaler.Block, APPLE_PMGR_PS_PWRGATE);
     NTSTATUS Status;
 
     if (g_Scaler.On) {
@@ -464,7 +489,7 @@ static NTSTATUS DomainsOn(void)
     }
     Status = CodecPowerSet(&g_Scaler.Block, APPLE_PMGR_PS_ACTIVE);
     if (NT_SUCCESS(Status)) {
-        Status = CodecPowerSetAt(&g_Scaler.Block, g_Scaler.Place.SecondOffset, APPLE_PMGR_PS_ACTIVE);
+        Status = CodecPowerSetSecond(&g_Scaler.Block, APPLE_PMGR_PS_ACTIVE);
     }
     return Status;
 }
@@ -535,7 +560,7 @@ static NTSTATUS EngineRun(SCALER_REPLY *Reply)
 
     (void)MailDrain();
     ScalerRecord(Record, SCALER_IMAGE, g_Scaler.Number);
-    for (i = 0; i < SCALER_RECORD_WORDS; i++) {
+    for (i = 0u; i < SCALER_RECORD_WORDS; i++) {
         Ring[((g_Scaler.JobWrite & 0x7fffffffu) + i) % SCALER_RING_WORDS] = Record[i];
     }
     CodecMemorySync(&g_Scaler.Work, SCALER_RING, SCALER_RING_WORDS * 4u);
@@ -560,7 +585,7 @@ static NTSTATUS EngineRun(SCALER_REPLY *Reply)
 
     RtlZeroMemory(Result, sizeof(Result));
     if (Done) {
-        for (i = 0; i < RESULT_WORDS; i++) {
+        for (i = 0u; i < RESULT_WORDS; i++) {
             Result[i] = Read(ScalerWindowProcessor, g_Scaler.ResultsOffset +
                              4u * (((g_Scaler.ResultRead & 0x7fffffffu) + i) % g_Scaler.ResultWords));
         }
@@ -593,7 +618,7 @@ static BOOLEAN EngineTryTake(void)
     BOOLEAN Taken;
 
     ExAcquireFastMutex(&g_Scaler.Lock);
-    Taken = !g_Scaler.Busy;
+    Taken = g_Scaler.HardwarePrepared && !g_Scaler.Busy;
     if (Taken) {
         g_Scaler.Busy = TRUE;
         KeEnterCriticalRegion();                        /* until EngineGive */
@@ -608,7 +633,7 @@ static void EngineGive(void)
         BOOLEAN TurnOff;
 
         ExAcquireFastMutex(&g_Scaler.Lock);
-        TurnOff = g_Scaler.DisplayOff && g_Scaler.On;
+        TurnOff = g_Scaler.HardwarePrepared && (g_Scaler.DisplayOff || g_Scaler.Suspended) && g_Scaler.On;
         if (!TurnOff) {
             g_Scaler.Busy = FALSE;
         }
@@ -632,7 +657,7 @@ static NTSTATUS EngineTake(void)
         ULONGLONG Now;
 
         ExAcquireFastMutex(&g_Scaler.Lock);
-        if (g_Scaler.Suspended) {
+        if (!g_Scaler.HardwarePrepared || g_Scaler.Suspended) {
             Status = STATUS_DEVICE_NOT_READY;
         } else if (g_Scaler.Broken) {
             Status = STATUS_DEVICE_HARDWARE_ERROR;
@@ -678,7 +703,7 @@ static BOOLEAN PlanesFit(const SCALER_PICTURE *Picture, const SCALER_SURFACE *Su
 {
     uint32_t i;
 
-    for (i = 0; i < 2u; i++) {
+    for (i = 0u; i < 2u; i++) {
         if (i < Surface->Planes ? Picture->Stride[i] < Surface->RowBytes[i]
                                 : (Picture->Stride[i] != 0u || Picture->Plane[i] != 0ull)) {
             return FALSE;
@@ -704,7 +729,7 @@ static NTSTATUS Run(const SCALER_REQUEST *Request, const SCALER_JOB *Job, const 
     if (NT_SUCCESS(Status)) {
         Status = CodecMemoryPrepare(&g_Scaler.Target, Target->Bytes, Owner);
     }
-    for (i = 0; NT_SUCCESS(Status) && i < Source->Planes; i++) {
+    for (i = 0u; NT_SUCCESS(Status) && i < Source->Planes; i++) {
         Status = CodecFromProgram(g_Scaler.Source.Address + Source->Offset[i], Source->Stride[i],
                                   Request->Source.Plane[i], Request->Source.Stride[i], Source->RowBytes[i],
                                   Source->Rows[i]);
@@ -721,7 +746,7 @@ static NTSTATUS Run(const SCALER_REQUEST *Request, const SCALER_JOB *Job, const 
     RtlZeroMemory(&Places, sizeof(Places));
     Places.Lines = g_Scaler.Lines.Device;
     Places.Number = g_Scaler.Number;
-    for (i = 0; i < 2u; i++) {
+    for (i = 0u; i < 2u; i++) {
         Places.Source[i] = i < Source->Planes ? g_Scaler.Source.Device + Source->Offset[i] : 0ull;
         Places.Target[i] = i < Target->Planes ? g_Scaler.Target.Device + Target->Offset[i] : 0ull;
     }
@@ -734,7 +759,7 @@ static NTSTATUS Run(const SCALER_REQUEST *Request, const SCALER_JOB *Job, const 
     }
 
     CodecMemorySync(&g_Scaler.Target, 0u, Target->Bytes);
-    for (i = 0; NT_SUCCESS(Status) && i < Target->Planes; i++) {
+    for (i = 0u; NT_SUCCESS(Status) && i < Target->Planes; i++) {
         Status = CodecToProgram(Request->Target.Plane[i], Request->Target.Stride[i],
                                 g_Scaler.Target.Address + Target->Offset[i], Target->Stride[i], Target->RowBytes[i],
                                 Target->Rows[i]);
@@ -791,90 +816,152 @@ static NTSTATUS Job(const SCALER_REQUEST *Request, uint64_t Owner, SCALER_REPLY 
     return Status;
 }
 
-/* ------------------------------------------------------------ requests */
+/* ----------------------------------------------------- KMDF file / IOCTL */
 
-static NTSTATUS Complete(PIRP Irp, NTSTATUS Status, ULONG_PTR Bytes)
+static VOID
+ScalerEvtDeviceFileCreate(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request, _In_ WDFFILEOBJECT FileObject)
 {
-    Irp->IoStatus.Status = Status;
-    Irp->IoStatus.Information = Bytes;
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return Status;
-}
-
-static NTSTATUS DispatchCreate(PDEVICE_OBJECT Device, PIRP Irp)
-{
-    PFILE_OBJECT File = IoGetCurrentIrpStackLocation(Irp)->FileObject;
-
     UNREFERENCED_PARAMETER(Device);
-    /* A number per handle tells whose picture the memory holds. */
-    File->FsContext2 = (PVOID)(ULONG_PTR)InterlockedIncrement64(&g_Scaler.Handles);
+    if (FileObject != NULL) {
+        ScalerGetFileCtx(FileObject)->Owner = (uint64_t)InterlockedIncrement64(&g_Scaler.Handles);
+    }
     InterlockedIncrement(&g_Scaler.Open);
-    return Complete(Irp, STATUS_SUCCESS, 0u);
+    WdfRequestComplete(Request, STATUS_SUCCESS);
 }
 
 /* The last program turns the engine off and gives the buffers back to Windows. */
-static NTSTATUS DispatchClose(PDEVICE_OBJECT Device, PIRP Irp)
+static VOID
+ScalerEvtFileClose(_In_ WDFFILEOBJECT FileObject)
 {
-    UNREFERENCED_PARAMETER(Device);
-    if (InterlockedDecrement(&g_Scaler.Open) == 0 && EngineTryTake()) {
-        if (g_Scaler.On) {
-            EngineOff(FALSE);
+    UNREFERENCED_PARAMETER(FileObject);
+    if (InterlockedDecrement(&g_Scaler.Open) == 0) {
+        if (ExAcquireRundownProtection(&g_Scaler.HwRundown)) {
+            if (EngineTryTake()) {
+                if (g_Scaler.On) {
+                    EngineOff(FALSE);
+                }
+                if (!g_Scaler.Broken) {
+                    CodecMemoryFree(&g_Scaler.Work, FALSE);
+                    CodecMemoryFree(&g_Scaler.Lines, FALSE);
+                    CodecMemoryFree(&g_Scaler.Source, FALSE);
+                    CodecMemoryFree(&g_Scaler.Target, FALSE);
+                }
+                EngineGive();
+            }
+            ExReleaseRundownProtection(&g_Scaler.HwRundown);
         }
-        if (!g_Scaler.Broken) {
-            CodecMemoryFree(&g_Scaler.Work, FALSE);
-            CodecMemoryFree(&g_Scaler.Lines, FALSE);
-            CodecMemoryFree(&g_Scaler.Source, FALSE);
-            CodecMemoryFree(&g_Scaler.Target, FALSE);
-        }
-        EngineGive();
     }
-    return Complete(Irp, STATUS_SUCCESS, 0u);
 }
 
-static NTSTATUS DispatchControl(PDEVICE_OBJECT Device, PIRP Irp)
+static VOID
+ScalerEvtIoInCallerContext(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request)
 {
-    const PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
-    const ULONG Code = Stack->Parameters.DeviceIoControl.IoControlCode;
-    const ULONG InBytes = Stack->Parameters.DeviceIoControl.InputBufferLength;
-    const ULONG OutBytes = Stack->Parameters.DeviceIoControl.OutputBufferLength;
-    PVOID Buffer = Irp->AssociatedIrp.SystemBuffer;
-    SCALER_REQUEST Request;
+    WDF_REQUEST_PARAMETERS Params;
+    ULONG Code;
+    PVOID InBuf = NULL, OutBuf = NULL;
+    size_t InLen = 0u, OutLen = 0u;
+    WDFFILEOBJECT FileObject;
+    uint64_t Owner;
+    SCALER_REQUEST ScalerReq;
     SCALER_REPLY Reply;
     NTSTATUS Status;
 
-    UNREFERENCED_PARAMETER(Device);
-    if (Code == IOCTL_SCALER_INFO) {
-        SCALER_INFO *Info = (SCALER_INFO *)Buffer;
-
-        if (OutBytes < sizeof(*Info)) {
-            return Complete(Irp, STATUS_BUFFER_TOO_SMALL, 0u);
+    WDF_REQUEST_PARAMETERS_INIT(&Params);
+    WdfRequestGetParameters(Request, &Params);
+    if (Params.Type != WdfRequestTypeDeviceControl) {
+        Status = WdfDeviceEnqueueRequest(Device, Request);
+        if (!NT_SUCCESS(Status)) {
+            WdfRequestComplete(Request, Status);
         }
-        ExAcquireFastMutex(&g_Scaler.Lock);
-        *Info = g_Scaler.Info;
-        Info->Ready = g_Scaler.Broken ? 0u : 1u;
-        ExReleaseFastMutex(&g_Scaler.Lock);
-        return Complete(Irp, STATUS_SUCCESS, sizeof(*Info));
+        return;
     }
+
+    Code = Params.Parameters.DeviceIoControl.IoControlCode;
     if (Code != IOCTL_SCALER_RUN) {
-        return Complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0u);
+        Status = WdfDeviceEnqueueRequest(Device, Request);
+        if (!NT_SUCCESS(Status)) {
+            WdfRequestComplete(Request, Status);
+        }
+        return;
     }
-    if (InBytes != sizeof(Request) || OutBytes < sizeof(Reply)) {
-        return Complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0u);
+
+    if (Params.Parameters.DeviceIoControl.InputBufferLength != sizeof(ScalerReq) ||
+        Params.Parameters.DeviceIoControl.OutputBufferLength < sizeof(Reply)) {
+        WdfRequestCompleteWithInformation(Request, STATUS_INFO_LENGTH_MISMATCH, 0u);
+        return;
     }
-    if (Irp->RequestorMode != UserMode) {
-        return Complete(Irp, STATUS_ACCESS_DENIED, 0u); /* the addresses are a program's */
+    if (WdfRequestGetRequestorMode(Request) != UserMode) {
+        WdfRequestCompleteWithInformation(Request, STATUS_ACCESS_DENIED, 0u);
+        return;
     }
-    Request = *(const SCALER_REQUEST *)Buffer;
+    if (!NT_SUCCESS(WdfRequestRetrieveInputBuffer(Request, sizeof(ScalerReq), &InBuf, &InLen)) ||
+        !NT_SUCCESS(WdfRequestRetrieveOutputBuffer(Request, sizeof(Reply), &OutBuf, &OutLen))) {
+        WdfRequestCompleteWithInformation(Request, STATUS_INFO_LENGTH_MISMATCH, 0u);
+        return;
+    }
+
+    if (!ExAcquireRundownProtection(&g_Scaler.HwRundown)) {
+        WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_NOT_READY, 0u);
+        return;
+    }
+
+    FileObject = WdfRequestGetFileObject(Request);
+    Owner = FileObject != NULL ? ScalerGetFileCtx(FileObject)->Owner : 0ull;
+    ScalerReq = *(const SCALER_REQUEST *)InBuf;
     RtlZeroMemory(&Reply, sizeof(Reply));
-    Status = Job(&Request, (uint64_t)(ULONG_PTR)Stack->FileObject->FsContext2, &Reply);
+
+    Status = Job(&ScalerReq, Owner, &Reply);
+    ExReleaseRundownProtection(&g_Scaler.HwRundown);
+
     if (!NT_SUCCESS(Status)) {
-        return Complete(Irp, Status, 0u);               /* IOCTL_SCALER_INFO tells more */
+        WdfRequestCompleteWithInformation(Request, Status, 0u);
+        return;
     }
-    *(SCALER_REPLY *)Buffer = Reply;
-    return Complete(Irp, STATUS_SUCCESS, sizeof(Reply));
+    *(SCALER_REPLY *)OutBuf = Reply;
+    WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(Reply));
 }
 
-/* --------------------------------------------------- sleep and loading */
+static VOID
+ScalerEvtIoDeviceControl(_In_ WDFQUEUE Queue,
+                         _In_ WDFREQUEST Request,
+                         _In_ size_t OutputBufferLength,
+                         _In_ size_t InputBufferLength,
+                         _In_ ULONG IoControlCode)
+{
+    NTSTATUS Status = STATUS_INVALID_DEVICE_REQUEST;
+    ULONG_PTR Bytes = 0u;
+
+    UNREFERENCED_PARAMETER(Queue);
+    UNREFERENCED_PARAMETER(InputBufferLength);
+
+    if (!ExAcquireRundownProtection(&g_Scaler.HwRundown)) {
+        WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_NOT_READY, 0u);
+        return;
+    }
+
+    if (IoControlCode == IOCTL_SCALER_INFO) {
+        PVOID OutBuf = NULL;
+
+        if (OutputBufferLength < sizeof(SCALER_INFO) ||
+            !NT_SUCCESS(WdfRequestRetrieveOutputBuffer(Request, sizeof(SCALER_INFO), &OutBuf, NULL))) {
+            Status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            SCALER_INFO *Info = (SCALER_INFO *)OutBuf;
+
+            ExAcquireFastMutex(&g_Scaler.Lock);
+            *Info = g_Scaler.Info;
+            Info->Ready = (g_Scaler.HardwarePrepared && !g_Scaler.Broken) ? 1u : 0u;
+            ExReleaseFastMutex(&g_Scaler.Lock);
+            Status = STATUS_SUCCESS;
+            Bytes = sizeof(*Info);
+        }
+    }
+
+    ExReleaseRundownProtection(&g_Scaler.HwRundown);
+    WdfRequestCompleteWithInformation(Request, Status, Bytes);
+}
+
+/* ------------------------------------------- S0ix display & lifecycle */
 
 /* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
 static const GUID kConsoleDisplayStateGuid = {
@@ -897,10 +984,13 @@ static NTSTATUS DisplayStateChanged(
         !RtlEqualMemory(SettingGuid, &kConsoleDisplayStateGuid, sizeof(GUID))) {
         return STATUS_SUCCESS;
     }
+    if (!ExAcquireRundownProtection(&g_Scaler.HwRundown)) {
+        return STATUS_SUCCESS;
+    }
     Off = *(const ULONG *)Value == 0u;
     ExAcquireFastMutex(&g_Scaler.Lock);
     g_Scaler.DisplayOff = Off;
-    if (Off && !g_Scaler.Busy) {
+    if (Off && g_Scaler.HardwarePrepared && !g_Scaler.Busy) {
         g_Scaler.Busy = TRUE;
         KeEnterCriticalRegion();
         Taken = TRUE;
@@ -912,76 +1002,75 @@ static NTSTATUS DisplayStateChanged(
         }
         EngineGive();
     }
+    ExReleaseRundownProtection(&g_Scaler.HwRundown);
     return STATUS_SUCCESS;
 }
 
-/* No new jobs before sleep; the running one finishes, then the engine goes off. The next job starts it again. */
-static void SleepChanged(BOOLEAN Sleeping)
-{
-    LARGE_INTEGER Freq, Start;
-    LONGLONG Limit;
-
-    ExAcquireFastMutex(&g_Scaler.Lock);
-    g_Scaler.Suspended = Sleeping;
-    ExReleaseFastMutex(&g_Scaler.Lock);
-    KeSetEvent(&g_Scaler.Freed, IO_NO_INCREMENT, FALSE);
-    if (!Sleeping) {
-        return;
-    }
-    Start = KeQueryPerformanceCounter(&Freq);
-    Limit = Freq.QuadPart * SCALER_WAIT_SECONDS;
-    for (;;) {
-        if (EngineTryTake()) {
-            if (g_Scaler.On) {
-                EngineOff(FALSE);
-            }
-            EngineGive();
-            return;
-        }
-        if ((KeQueryPerformanceCounter(NULL).QuadPart - Start.QuadPart) >= Limit) {
-            return;
-        }
-        CodecSleep(1000u);
-    }
-}
-
-/* The engine of this Mac, with the switch of its processor. */
 static NTSTATUS EngineFind(void)
 {
+    static const char *const kEngNames[] = { "scaler0", "scaler" };
+    static const char *const kDartNames[] = { "dart-scaler0", "dart-scaler" };
     CODEC_TREE_NODE Node;
-    NTSTATUS Status = CodecPlaceFind(g_Scaler.Soc->Engine, g_Scaler.Soc->Dart, &Node, &g_Scaler.Place);
+    NTSTATUS Status;
     uint32_t i;
 
-    if (NT_SUCCESS(Status) && g_Scaler.Place.SecondOffset == 0u) {
+    Status = CodecPlaceFindFirst(kEngNames, ARRAYSIZE(kEngNames),
+                                 kDartNames, ARRAYSIZE(kDartNames),
+                                 &Node, &g_Scaler.Place, &g_Scaler.ChipId);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+
+    g_Scaler.Profile = FindProfileByHardwareVersion(Node.HardwareVersion);
+    if (g_Scaler.Profile == NULL) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleScaler: chip=0x%04x unsupported hardware-version %u (compatible '%s', DART %s); failing closed\n",
+                   g_Scaler.ChipId, Node.HardwareVersion, Node.Compatible,
+                   apple_dart_gen_name((enum apple_dart_gen)g_Scaler.Place.DartGen));
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    if (g_Scaler.Place.SecondPower == 0ull) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
-    for (i = 0; NT_SUCCESS(Status) && i < ScalerWindows; i++) {
-        g_Scaler.Address[i] = CodecTreeWindow(&Node, g_Scaler.Soc->Window[i], g_Scaler.Soc->Bytes[i]);
+    for (i = 0u; i < ScalerWindows; i++) {
+        g_Scaler.Address[i] = CodecTreeWindow(&Node, g_Scaler.Profile->Window[i], g_Scaler.Profile->Bytes[i]);
         if (g_Scaler.Address[i] == 0ull) {
-            Status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
     }
-    return Status;
+    return STATUS_SUCCESS;
 }
 
-/* Is this the engine we know, and does its processor have a program? Leaves the power off. */
+/* Is this the engine we know, and does its processor have a program? */
 static NTSTATUS EngineCreate(void)
 {
     NTSTATUS Status;
     uint32_t i;
 
-    for (i = 0; i < ScalerWindows; i++) {
-        g_Scaler.Registers[i] = CodecMap(g_Scaler.Address[i], g_Scaler.Soc->Bytes[i]);
+    if (!g_Scaler.Block.DartInfo.four_level || g_Scaler.Block.DartInfo.va_width < 41u) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleScaler: chip=0x%04x DART (four_level=%u va=%u) does not support 4-level 1 TiB window; failing closed\n",
+                   g_Scaler.ChipId, g_Scaler.Block.DartInfo.four_level ? 1u : 0u,
+                   g_Scaler.Block.DartInfo.va_width);
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    for (i = 0u; i < ScalerWindows; i++) {
+        g_Scaler.Registers[i] = CodecMap(g_Scaler.Address[i], g_Scaler.Profile->Bytes[i]);
         if (g_Scaler.Registers[i] == NULL) {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
-    Status = CodecPowerSetAt(&g_Scaler.Block, g_Scaler.Place.SecondOffset, APPLE_PMGR_PS_ACTIVE);
+    Status = CodecPowerSetSecond(&g_Scaler.Block, APPLE_PMGR_PS_ACTIVE);
     if (!NT_SUCCESS(Status)) {
         return Status;
     }
     g_Scaler.Info.EngineId = Read(ScalerWindowEngine, ENGINE_ID);
-    if (g_Scaler.Info.EngineId != g_Scaler.Soc->EngineId) {
+    if (g_Scaler.Info.EngineId != g_Scaler.Profile->EngineId) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleScaler: chip=0x%04x EngineId=0x%08x expected 0x%08x\n",
+                   g_Scaler.ChipId, g_Scaler.Info.EngineId, g_Scaler.Profile->EngineId);
         return STATUS_NOT_SUPPORTED;
     }
     if (!HasProgram()) {
@@ -1001,7 +1090,7 @@ static NTSTATUS EngineCreate(void)
 }
 
 /* Power is off, or never came on, and no job can start any more. */
-static void Destroy(void)
+static void DestroyHardware(void)
 {
     uint32_t i;
 
@@ -1013,43 +1102,50 @@ static void Destroy(void)
         CodecStreamDestroy(&g_Scaler.Stream);
     }
     CodecClockDelete(&g_Scaler.Clock);
-    for (i = 0; i < ScalerWindows; i++) {
-        if (g_Scaler.Registers[i] != NULL) {
-            MmUnmapIoSpace(g_Scaler.Registers[i], g_Scaler.Soc->Bytes[i]);
+    for (i = 0u; i < ScalerWindows; i++) {
+        if (g_Scaler.Registers[i] != NULL && g_Scaler.Profile != NULL) {
+            MmUnmapIoSpace(g_Scaler.Registers[i], g_Scaler.Profile->Bytes[i]);
+            g_Scaler.Registers[i] = NULL;
         }
+        g_Scaler.Address[i] = 0ull;
     }
     CodecBlockClose(&g_Scaler.Block);
+    g_Scaler.Profile = NULL;
+    g_Scaler.On = FALSE;
 }
 
-static VOID Unload(PDRIVER_OBJECT Driver)
+static NTSTATUS
+ScalerEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
+                               _In_ WDFCMRESLIST ResourcesRaw,
+                               _In_ WDFCMRESLIST ResourcesTranslated)
 {
-    UNREFERENCED_PARAMETER(Driver);
-    if (g_Scaler.DisplayPower != NULL) {
-        (void)PoUnregisterPowerSettingCallback(g_Scaler.DisplayPower);
-        g_Scaler.DisplayPower = NULL;
-    }
-    CodecSleepUnregister(&g_Scaler.Sleep);
-    CodecDeviceDelete(APPLE_SCALER_LINK_NAME, g_Scaler.Device);
-    Destroy();
-}
-
-NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
-{
-    static const GUID Class = {
-        0x0e2f4c51, 0x9a3d, 0x4f7e, { 0xb1, 0x46, 0x2c, 0x7a, 0x58, 0xd3, 0x91, 0x0b }
-    };
     NTSTATUS Status;
 
-    UNREFERENCED_PARAMETER(RegistryPath);
-    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
-    RtlZeroMemory(&g_Scaler, sizeof(g_Scaler));
-    ExInitializeFastMutex(&g_Scaler.Lock);
-    KeInitializeEvent(&g_Scaler.Freed, SynchronizationEvent, FALSE);
+    UNREFERENCED_PARAMETER(ResourcesRaw);
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
 
-    if (CodecChipId() != g_T8142.ChipId) {
-        return STATUS_NOT_SUPPORTED;
-    }
-    g_Scaler.Soc = &g_T8142;
+    CodecApplyLpacDeviceDacl(WdfDeviceWdmGetDeviceObject(Device));
+    CodecApplyLpacDeviceDacl(WdfDeviceWdmGetPhysicalDevice(Device));
+
+    g_Scaler.Profile = NULL;
+    g_Scaler.ChipId = 0u;
+    RtlZeroMemory(&g_Scaler.Place, sizeof(g_Scaler.Place));
+    RtlZeroMemory(&g_Scaler.Block, sizeof(g_Scaler.Block));
+    RtlZeroMemory(&g_Scaler.Stream, sizeof(g_Scaler.Stream));
+    RtlZeroMemory(&g_Scaler.Clock, sizeof(g_Scaler.Clock));
+    RtlZeroMemory(&g_Scaler.Work, sizeof(g_Scaler.Work));
+    RtlZeroMemory(&g_Scaler.Lines, sizeof(g_Scaler.Lines));
+    RtlZeroMemory(&g_Scaler.Source, sizeof(g_Scaler.Source));
+    RtlZeroMemory(&g_Scaler.Target, sizeof(g_Scaler.Target));
+    RtlZeroMemory(g_Scaler.Address, sizeof(g_Scaler.Address));
+    RtlZeroMemory(g_Scaler.Registers, sizeof(g_Scaler.Registers));
+    RtlZeroMemory(&g_Scaler.Info, sizeof(g_Scaler.Info));
+    g_Scaler.On = FALSE;
+    g_Scaler.OffSince = 0ll;
+    g_Scaler.Busy = FALSE;
+    g_Scaler.DisplayOff = FALSE;
+    g_Scaler.Broken = FALSE;
+
     Status = CodecClockCreate(&g_Scaler.Clock);
     if (NT_SUCCESS(Status)) {
         Status = EngineFind();
@@ -1064,38 +1160,221 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
         }
     }
     if (!NT_SUCCESS(Status)) {
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "AppleScaler: not started, %08x (engine %08x, DART %x)\n",
-                   (unsigned)Status, g_Scaler.Info.EngineId, g_Scaler.Block.DartVersion);
-        Destroy();
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleScaler: PrepareHardware failed %08x (chip=0x%04x engine=%08x DART %s v%x)\n",
+                   (unsigned)Status, g_Scaler.ChipId, g_Scaler.Info.EngineId,
+                   apple_dart_gen_name((enum apple_dart_gen)g_Scaler.Place.DartGen),
+                   g_Scaler.Block.DartVersion);
+        DestroyHardware();
         return Status;
     }
+
     g_Scaler.Info.Abi = APPLE_SCALER_ABI;
     g_Scaler.Info.DartVersion = g_Scaler.Block.DartVersion;
 
-    Driver->MajorFunction[IRP_MJ_CREATE] = DispatchCreate;
-    Driver->MajorFunction[IRP_MJ_CLOSE] = DispatchClose;
-    Driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = DispatchControl;
-    Driver->DriverUnload = Unload;
+    ExAcquireFastMutex(&g_Scaler.Lock);
+    g_Scaler.HardwarePrepared = TRUE;
+    g_Scaler.Suspended = FALSE;
+    ExReleaseFastMutex(&g_Scaler.Lock);
 
-    /* Without the callback the engine could be on when the Mac goes to sleep. */
-    Status = CodecSleepRegister(&g_Scaler.Sleep, SleepChanged);
-    if (NT_SUCCESS(Status)) {
-        Status = CodecDeviceCreate(Driver, APPLE_SCALER_DEVICE_NAME, APPLE_SCALER_LINK_NAME, FILE_DEVICE_APPLE_SCALER,
-                                   &Class, &g_Scaler.Device);
-    }
-    if (!NT_SUCCESS(Status)) {
-        Unload(Driver);
-        return Status;
-    }
+    ExReInitializeRundownProtection(&g_Scaler.HwRundown);
+    g_Scaler.RundownActive = TRUE;
+
     {
         NTSTATUS DisplayStatus = PoRegisterPowerSettingCallback(
-            g_Scaler.Device, &kConsoleDisplayStateGuid, DisplayStateChanged, NULL, &g_Scaler.DisplayPower);
+            WdfDeviceWdmGetDeviceObject(Device), &kConsoleDisplayStateGuid,
+            DisplayStateChanged, NULL, &g_Scaler.DisplayPower);
         if (!NT_SUCCESS(DisplayStatus)) {
             g_Scaler.DisplayPower = NULL;
             DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
                        "AppleScaler: display state callback failed: %08x\n", (unsigned)DisplayStatus);
         }
     }
-    g_Scaler.Device->Flags &= ~DO_DEVICE_INITIALIZING;
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+ScalerEvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
+{
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(PreviousState);
+
+    ExAcquireFastMutex(&g_Scaler.Lock);
+    g_Scaler.Suspended = FALSE;
+    ExReleaseFastMutex(&g_Scaler.Lock);
+    KeSetEvent(&g_Scaler.Freed, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+ScalerEvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
+{
+    LARGE_INTEGER Freq, Start;
+    LONGLONG Limit;
+
+    BOOLEAN Prepared;
+
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(TargetState);
+
+    ExAcquireFastMutex(&g_Scaler.Lock);
+    g_Scaler.Suspended = TRUE;
+    Prepared = g_Scaler.HardwarePrepared;
+    ExReleaseFastMutex(&g_Scaler.Lock);
+    KeSetEvent(&g_Scaler.Freed, IO_NO_INCREMENT, FALSE);
+
+    if (!Prepared) {
+        return STATUS_SUCCESS;
+    }
+
+    Start = KeQueryPerformanceCounter(&Freq);
+    Limit = Freq.QuadPart * SCALER_WAIT_SECONDS;
+    for (;;) {
+        if (EngineTryTake()) {
+            if (g_Scaler.On) {
+                EngineOff(FALSE);
+            }
+            EngineGive();
+            return STATUS_SUCCESS;
+        }
+        if ((KeQueryPerformanceCounter(NULL).QuadPart - Start.QuadPart) >= Limit) {
+            return STATUS_SUCCESS;
+        }
+        CodecSleep(1000u);
+    }
+}
+
+static NTSTATUS
+ScalerEvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslated)
+{
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
+
+    ExAcquireFastMutex(&g_Scaler.Lock);
+    g_Scaler.HardwarePrepared = FALSE;
+    g_Scaler.Suspended = TRUE;
+    ExReleaseFastMutex(&g_Scaler.Lock);
+    KeSetEvent(&g_Scaler.Freed, IO_NO_INCREMENT, FALSE);
+
+    if (g_Scaler.DisplayPower != NULL) {
+        (void)PoUnregisterPowerSettingCallback(g_Scaler.DisplayPower);
+        g_Scaler.DisplayPower = NULL;
+    }
+
+    if (g_Scaler.RundownActive) {
+        ExWaitForRundownProtectionRelease(&g_Scaler.HwRundown);
+        g_Scaler.RundownActive = FALSE;
+    }
+
+    if (g_Scaler.On) {
+        EngineOff(FALSE);
+    }
+    DestroyHardware();
+    return STATUS_SUCCESS;
+}
+
+static VOID
+ScalerEvtDeviceCleanup(_In_ WDFOBJECT Object)
+{
+    if (g_Scaler.WdfDevice == (WDFDEVICE)Object) {
+        g_Scaler.WdfDevice = NULL;
+    }
+}
+
+static NTSTATUS
+ScalerEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
+{
+    static const GUID ClassGuid = {
+        0x0e2f4c51, 0x9a3d, 0x4f7e, { 0xb1, 0x46, 0x2c, 0x7a, 0x58, 0xd3, 0x91, 0x0b }
+    };
+    DECLARE_CONST_UNICODE_STRING(DevName, APPLE_SCALER_DEVICE_NAME);
+    DECLARE_CONST_UNICODE_STRING(SymLink, APPLE_SCALER_LINK_NAME);
+    DECLARE_CONST_UNICODE_STRING(Sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(A;;GRGW;;;AC)");
+    WDF_PNPPOWER_EVENT_CALLBACKS PnpCallbacks;
+    WDF_FILEOBJECT_CONFIG FileCfg;
+    WDF_OBJECT_ATTRIBUTES FileAttrs;
+    WDF_OBJECT_ATTRIBUTES DevAttrs;
+    WDF_IO_QUEUE_CONFIG QueueCfg;
+    WDF_OBJECT_ATTRIBUTES QueueAttrs;
+    WDFDEVICE Device = NULL;
+    NTSTATUS Status;
+
+    UNREFERENCED_PARAMETER(Driver);
+
+    if (g_Scaler.WdfDevice != NULL) {
+        return STATUS_DEVICE_ALREADY_ATTACHED;
+    }
+
+    Status = WdfDeviceInitAssignName(DeviceInit, &DevName);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+
+    WdfDeviceInitSetDeviceType(DeviceInit, FILE_DEVICE_APPLE_SCALER);
+    WdfDeviceInitSetDeviceClass(DeviceInit, &ClassGuid);
+    WdfDeviceInitSetCharacteristics(DeviceInit, FILE_DEVICE_SECURE_OPEN, FALSE);
+    WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered);
+
+    Status = WdfDeviceInitAssignSDDLString(DeviceInit, &Sddl);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&PnpCallbacks);
+    PnpCallbacks.EvtDevicePrepareHardware = ScalerEvtDevicePrepareHardware;
+    PnpCallbacks.EvtDeviceReleaseHardware = ScalerEvtDeviceReleaseHardware;
+    PnpCallbacks.EvtDeviceD0Entry = ScalerEvtDeviceD0Entry;
+    PnpCallbacks.EvtDeviceD0Exit = ScalerEvtDeviceD0Exit;
+    WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &PnpCallbacks);
+
+    WDF_FILEOBJECT_CONFIG_INIT(&FileCfg, ScalerEvtDeviceFileCreate, ScalerEvtFileClose, WDF_NO_EVENT_CALLBACK);
+    FileCfg.FileObjectClass = WdfFileObjectWdfCanUseFsContext2;
+    FileCfg.AutoForwardCleanupClose = WdfFalse;
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&FileAttrs, SCALER_FILE_CTX);
+    WdfDeviceInitSetFileObjectConfig(DeviceInit, &FileCfg, &FileAttrs);
+
+    WdfDeviceInitSetIoInCallerContextCallback(DeviceInit, ScalerEvtIoInCallerContext);
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&DevAttrs);
+    DevAttrs.EvtCleanupCallback = ScalerEvtDeviceCleanup;
+
+    Status = WdfDeviceCreate(&DeviceInit, &DevAttrs, &Device);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+
+    g_Scaler.WdfDevice = Device;
+    CodecApplyLpacDeviceDacl(WdfDeviceWdmGetDeviceObject(Device));
+    CodecApplyLpacDeviceDacl(WdfDeviceWdmGetPhysicalDevice(Device));
+
+    Status = WdfDeviceCreateSymbolicLink(Device, &SymLink);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&QueueCfg, WdfIoQueueDispatchParallel);
+    QueueCfg.PowerManaged = WdfTrue;
+    QueueCfg.EvtIoDeviceControl = ScalerEvtIoDeviceControl;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&QueueAttrs);
+    QueueAttrs.ExecutionLevel = WdfExecutionLevelPassive;
+
+    return WdfIoQueueCreate(Device, &QueueCfg, &QueueAttrs, WDF_NO_HANDLE);
+}
+
+NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
+{
+    WDF_DRIVER_CONFIG Config;
+
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
+
+    RtlZeroMemory(&g_Scaler, sizeof(g_Scaler));
+    ExInitializeFastMutex(&g_Scaler.Lock);
+    KeInitializeEvent(&g_Scaler.Freed, SynchronizationEvent, FALSE);
+    ExInitializeRundownProtection(&g_Scaler.HwRundown);
+    ExWaitForRundownProtectionRelease(&g_Scaler.HwRundown);
+
+    WDF_DRIVER_CONFIG_INIT(&Config, ScalerEvtDeviceAdd);
+    return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
 }

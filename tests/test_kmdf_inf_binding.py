@@ -230,6 +230,51 @@ class KmdfInfBindingTests(unittest.TestCase):
                 self.assertNotIn("PowerCallbackObj", src)
                 self.assertNotIn("Callback\\\\PowerState", src)
 
+    def test_apple_codec_drivers_bind_kmdf_and_preserve_caller_context(self) -> None:
+        """AppleJpeg, AppleProRes, and AppleScaler must bind KMDF 1.33 PnP cleanly.
+
+        All three probe/copy caller user-mode buffers via CodecFromProgram /
+        CodecToProgram, so they must register EvtIoInCallerContext, use KMDF
+        WDFFILEOBJECT contexts instead of touching WDM FileObject->FsContext2,
+        rely on KMDF D0Entry/D0Exit instead of \\Callback\\PowerState, apply
+        the LPAC DACL, and bind ACPI/ROOT HWIDs matching Mu AuraMediaPublisher.
+        """
+        specs = (
+            ("AppleJpeg", "ACPI\\AURAJPG0", "ROOT\\AURAJPG0",
+             "[AppleJpeg_Install.NT.Wdf]", "KmdfService = AppleJpeg, AppleJpeg_Wdf",
+             "[AppleJpeg_Wdf]"),
+            ("AppleProRes", "ACPI\\AURAPRS0", "ROOT\\AURAPRS0",
+             "[AppleProRes_Install.NT.Wdf]", "KmdfService = AppleProRes, AppleProRes_Wdf",
+             "[AppleProRes_Wdf]"),
+            ("AppleScaler", "ACPI\\AURASCL0", "ROOT\\AURASCL0",
+             "[AppleScaler_Install.NT.Wdf]", "KmdfService = AppleScaler, AppleScaler_Wdf",
+             "[AppleScaler_Wdf]"),
+        )
+        for name, acpi_hid, root_hid, wdf_sec, kmdf_svc, wdf_ver_sec in specs:
+            with self.subTest(driver=name):
+                inx_path = DRIVERS / name / f"{name}.inx"
+                self.assertTrue(inx_path.is_file(), f"missing {inx_path}")
+                inx = inx_path.read_text(encoding="utf-8")
+                self.assertIn(acpi_hid, inx)
+                self.assertIn(root_hid, inx)
+                self.assertIn(wdf_sec, inx)
+                self.assertIn(kmdf_svc, inx)
+                self.assertIn(wdf_ver_sec, inx)
+                self.assertIn("KmdfLibraryVersion = 1.33", inx)
+                self.assertIn("PnpLockdown = 1", inx)
+                self.assertIn("DefaultDestDir = 13", inx)
+
+                src = (DRIVERS / name / f"{name}.c").read_text(encoding="utf-8")
+                self.assertIn("WdfDriverCreate", src)
+                self.assertIn("WdfDeviceInitSetIoInCallerContextCallback", src)
+                self.assertIn("WdfFileObjectWdfCanUseFsContext2", src)
+                self.assertIn("ExInitializeDriverRuntime(DrvRtPoolNxOptIn)", src)
+                self.assertIn("CodecApplyLpacDeviceDacl", src)
+                self.assertNotIn("->FsContext2", src)
+                self.assertNotIn("->FsContext", src)
+                self.assertNotIn("Callback\\\\PowerState", src)
+                self.assertNotIn("AppleDartCore.h", src)
+
 
 class WifiCxInfPlumbingTests(unittest.TestCase):
     """A WiFiCx miniport must pull in the inbox virtual WiFi bus.
