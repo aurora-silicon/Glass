@@ -2022,7 +2022,8 @@ static BOOLEAN AgxwG17rReadSmcFloatBits(AGXW_G17R_STATE *St,
                                 APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
     if (!NT_SUCCESS(status))
     {
-        if (status == STATUS_CANCELLED)
+        if (status == STATUS_CANCELLED || status == STATUS_DEVICE_NOT_READY ||
+            AppleSmcClientIsTransportGoneStatus(status))
             St->SmcNoAnswer = TRUE;
         if (OutIoctlFailed != NULL && status != STATUS_UNSUCCESSFUL)
             *OutIoctlFailed = TRUE;

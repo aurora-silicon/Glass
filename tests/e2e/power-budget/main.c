@@ -37,7 +37,8 @@ static int notice = -1;                     /* last mode told */
 static NTSTATUS noticeAnswer = STATUS_SUCCESS;
 static APPLE_SMC_CLIENT smcClient = { 1u };
 static bool smcThere = true;
-static bool smcMidDrop = false;
+static NTSTATUS smcMidDropStatus = STATUS_SUCCESS;
+static bool smcMidDropClearsOpen = false;
 
 static struct key *key(const char *n)
 {
@@ -86,10 +87,14 @@ NTSTATUS AppleSmcClientCall(PAPPLE_SMC_CLIENT c, const APPLE_SMCGPIO_DIAG_IN *in
     EXPECT(timeout == APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS, "timeout %u", timeout);
     EXPECT(powered && !paused, "talks to the SMC in standby");
     EXPECT(c == &smcClient, "talks to unknown SMC client");
-    if (smcMidDrop) {
-        smcMidDrop = false;
-        smcThere = false;
-        return STATUS_DEVICE_NOT_READY;
+    if (smcMidDropStatus != STATUS_SUCCESS) {
+        const NTSTATUS drop = smcMidDropStatus;
+        smcMidDropStatus = STATUS_SUCCESS;
+        if (smcMidDropClearsOpen) {
+            smcMidDropClearsOpen = false;
+            smcThere = false;
+        }
+        return drop;
     }
     EXPECT(smcThere, "talks to a closed SMC");
     EXPECT(in->Version == APPLE_SMCGPIO_DIAG_VERSION, "version %u", in->Version);
@@ -373,13 +378,34 @@ static void smc_live_update(void) /* AppleSmcGpio drops during live update and r
 {
     boot(5000); run(2000);
     EXPECT(st().AdapterKeys == APPLE_POWER_BUDGET_KEYS_THERE, "initial probe");
-    smcMidDrop = true; mode(true); run(100);
-    EXPECT(notice == -1 && !smcThere, "mid-round drop must not latch mode notice");
+
+    /* 1. Handle already closed before Acquire: STATUS_DEVICE_NOT_READY */
+    smcMidDropStatus = STATUS_DEVICE_NOT_READY; smcMidDropClearsOpen = true;
+    mode(true); run(100);
+    EXPECT(notice == -1 && !smcThere, "mid-round NOT_READY must not latch mode notice");
     run(2000);
     smcClient.Epoch++; smcThere = true;
     run(2000);
     EXPECT(notice == 1 && noticeCalls == 1 && st().AdapterKeys == APPLE_POWER_BUDGET_KEYS_THERE,
-           "notice=%d calls=%u adapter=%u after SMC live update", notice, noticeCalls, st().AdapterKeys);
+           "notice=%d calls=%u adapter=%u after NOT_READY", notice, noticeCalls, st().AdapterKeys);
+
+    /* 2. Mid-IOCTL transport-gone (STATUS_DELETE_PENDING + auto-drop clears open) */
+    smcMidDropStatus = STATUS_DELETE_PENDING; smcMidDropClearsOpen = true;
+    mode(false); run(100);
+    EXPECT(notice == 1 && !smcThere, "mid-IOCTL DELETE_PENDING must not latch mode notice");
+    run(2000);
+    smcClient.Epoch++; smcThere = true;
+    run(2000);
+    EXPECT(notice == 0 && noticeCalls == 2 && st().AdapterKeys == APPLE_POWER_BUDGET_KEYS_THERE,
+           "notice=%d calls=%u adapter=%u after DELETE_PENDING", notice, noticeCalls, st().AdapterKeys);
+
+    /* 3. Mid-IOCTL 500 ms cancel timeout (STATUS_CANCELLED, handle still open until drop) */
+    smcMidDropStatus = STATUS_CANCELLED; smcMidDropClearsOpen = false;
+    mode(true); run(100);
+    EXPECT(notice == 0, "mid-IOCTL CANCELLED must not latch mode notice");
+    run(2000);
+    EXPECT(notice == 1 && noticeCalls == 3,
+           "notice=%d calls=%u after CANCELLED retry", notice, noticeCalls);
 }
 static void both(void)           /* PB-6 */
 {

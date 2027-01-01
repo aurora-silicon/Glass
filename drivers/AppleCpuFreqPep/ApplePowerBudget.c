@@ -82,6 +82,7 @@ static NTSTATUS
 SmcCall(ULONG Function, const char Key[4], ULONG Size, APPLE_SMCGPIO_DIAG_OUT *Out)
 {
     APPLE_SMCGPIO_DIAG_IN in;
+    NTSTATUS status;
 
     if (gSmc == NULL || gCpus.Paused())
         return STATUS_DEVICE_NOT_READY;
@@ -91,7 +92,11 @@ SmcCall(ULONG Function, const char Key[4], ULONG Size, APPLE_SMCGPIO_DIAG_OUT *O
     if (Key != NULL)
         RtlCopyMemory(in.Key, Key, 4u);
     in.Size = Size;
-    return AppleSmcClientCall(gSmc, &in, Out, APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
+    status = AppleSmcClientCall(gSmc, &in, Out, APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
+    if (status == STATUS_DEVICE_NOT_READY || status == STATUS_CANCELLED ||
+        AppleSmcClientEpoch(gSmc) == 0u)
+        gSmc = NULL;
+    return status;
 }
 
 /* Is Key there, readable, Size bytes wide, and a float if it has to be? */
@@ -185,8 +190,8 @@ Notice(BOOLEAN LowPower)
     gStatus.NoticeStatus = SmcCall(APPLE_SMCGPIO_DIAG_SET_POWER_MODE, NULL,
                                    LowPower ? APPLE_SMC_POWER_MODE_LOW : APPLE_SMC_POWER_MODE_AUTOMATIC,
                                    &out);
-    if (gStatus.NoticeStatus == STATUS_DEVICE_NOT_READY)
-        return; /* AppleSmcGpio left mid-round: retry once it returns */
+    if (gSmc == NULL || gStatus.NoticeStatus == STATUS_DEVICE_NOT_READY)
+        return; /* AppleSmcGpio left or timed out mid-round: retry once it returns */
     gNoticeWanted = LowPower;
     if (NT_SUCCESS(gStatus.NoticeStatus)) {
         gStatus.Notices++;

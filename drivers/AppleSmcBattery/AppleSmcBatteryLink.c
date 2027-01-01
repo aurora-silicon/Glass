@@ -41,6 +41,9 @@ AppleSmcBatteryLinkDrop(
 {
     AppleSmcClientDrop(&Link->Client);
     Link->SessionUp = 0;
+    Link->PrevSessionUp = 0;
+    Link->CachedShmemAddress = 0;
+    Link->SessionEpoch++;
 }
 
 VOID
@@ -48,11 +51,8 @@ AppleSmcBatteryLinkClose(
     PAPPLE_SMC_BATTERY_LINK Link
     )
 {
+    AppleSmcBatteryLinkDrop(Link);
     AppleSmcClientClose(&Link->Client);
-    Link->SessionUp = 0;
-    Link->PrevSessionUp = 0;
-    Link->CachedShmemAddress = 0;
-    Link->SessionEpoch++;
 }
 
 NTSTATUS

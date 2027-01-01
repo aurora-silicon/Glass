@@ -1665,7 +1665,8 @@ SmcDiagCall(
         return STATUS_CANCELLED;
     status = AppleSmcClientCall(&gThermalSmc, InBuf, OutBuf,
                                 APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
-    if (status == STATUS_CANCELLED)
+    if (status == STATUS_CANCELLED || status == STATUS_DEVICE_NOT_READY ||
+        AppleSmcClientIsTransportGoneStatus(status))
         Smc->NoAnswer = TRUE;
     return status;
 }

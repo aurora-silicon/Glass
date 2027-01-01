@@ -189,7 +189,10 @@ static NTSTATUS ResetN1Owner(void) {
     NTSTATUS status;
     AppleSmcClientInit(&client);
     status=AppleSmcClientOpen(&client,WdfDriverWdmGetDriverObject(WdfGetDriver()),FILE_READ_DATA);
-    if(!NT_SUCCESS(status))return status;
+    if(!NT_SUCCESS(status)) {
+        AppleSmcClientClose(&client);
+        return status;
+    }
     if(!AppleDeviceHandleAcquire(&client.Device)) {
         AppleSmcClientClose(&client);
         return STATUS_DEVICE_NOT_READY;
