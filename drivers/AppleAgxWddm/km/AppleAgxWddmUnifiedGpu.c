@@ -3077,7 +3077,7 @@ NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter)
     if (!AgxwIsUnifiedOwner(Adapter) || !Adapter->Stopping ||
         Adapter->J813UnifiedStopStage != 3u || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_DEVICE_STATE;
-    AgxwG17RenderStopThermal(Adapter);
+    (VOID)AgxwG17RenderStopThermal(Adapter);
     /* W14: the SoC sleep's stop opened the session before this; one held all
      * the same is opened here. Its memory gone: nothing to confirm a stop of. */
     if (AgxwG17SessionSocReleaseLocked(Adapter) == AGXW_G17_SOC_COLD)

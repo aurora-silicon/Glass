@@ -673,6 +673,9 @@ typedef struct _ANE_DEVICE_STATE {
     BOOLEAN IdleOff;
     volatile ULONGLONG IdleSince;
     uint32_t IdleOffCount;
+
+    /* Set lock-free by AneHwRequestStop() so multi-repeat bursts abort at once. */
+    volatile LONG Stopping;
 } ANE_DEVICE_STATE;
 
 #ifndef APPLE_ANE_MCDM
@@ -4323,10 +4326,19 @@ AneHwInit(_In_ ANE_HW_HANDLE Handle, _In_ uint32_t TargetStage)
     if (!dev)
         return STATUS_INVALID_PARAMETER;
     ExAcquireFastMutex(&dev->Lock);
+    InterlockedExchange(&dev->Stopping, 0);
     NTSTATUS st = AneInitHardwareStaged(dev, TargetStage);
     AneIdleStartLocked(dev);
     ExReleaseFastMutex(&dev->Lock);
     return st;
+}
+
+VOID
+AneHwRequestStop(_In_opt_ ANE_HW_HANDLE Handle)
+{
+    ANE_DEVICE_STATE *dev = Handle;
+    if (dev)
+        InterlockedExchange(&dev->Stopping, 1);
 }
 
 /*
@@ -4539,8 +4551,16 @@ AneHwExecuteExisting(
 
     NTSTATUS st = STATUS_SUCCESS;
     ExAcquireFastMutex(&dev->Lock);
+    if (InterlockedCompareExchange(&dev->Stopping, 0, 0) != 0) {
+        ExReleaseFastMutex(&dev->Lock);
+        return STATUS_CANCELLED;
+    }
     (void)AneWakeLocked(dev);
     for (uint32_t i = 0; i < RepeatCount; ++i) {
+        if (InterlockedCompareExchange(&dev->Stopping, 0, 0) != 0) {
+            st = STATUS_CANCELLED;
+            break;
+        }
         ANE_EXECUTE_OUT out;
         uint32_t written = 0u;
         st = AneExecuteLocked(dev, &in, sizeof(in), &out, sizeof(out), &written);

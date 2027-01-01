@@ -5717,7 +5717,7 @@ LONG AgxwG17RenderGpuTempDeciC(PAGXW_ADAPTER Adapter);
 ULONG AgxwG17RenderSmcFanRpm(PAGXW_ADAPTER Adapter);
 ULONG AgxwG17RenderSmcMaxFanRpm(PAGXW_ADAPTER Adapter);
 ULONG AgxwG17RenderSmcPowerDeciW(PAGXW_ADAPTER Adapter);
-VOID AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter);
 /* RemoveDevice, PASSIVE, no lock: stop for good and wait for the work item
  * to stop touching the adapter. FALSE if it did not within the bound. */
 BOOLEAN AgxwG17SessionPrewarmQuiesce(PAGXW_ADAPTER Adapter);
