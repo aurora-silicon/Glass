@@ -456,6 +456,33 @@ DetectLiveAdtChipId(void)
 #endif
 }
 
+static ULONG
+DetectLiveAdtBoardQuirks(void)
+{
+#if defined(_M_ARM64)
+    APPLE_ADT_WIN_MAP adt;
+    uint32_t boardId = 0u;
+    bool boardIdValid;
+    char targetType[32];
+    uint32_t quirks;
+
+    if (!AppleAdtWinMapLive(&adt))
+        return 0u;
+
+    boardIdValid =
+        AppleAdtDetectBoardId(adt.Bytes, adt.Size, &boardId) != 0;
+    targetType[0] = '\0';
+    (void)AppleAdtQueryTargetType(adt.Bytes, adt.Size, targetType,
+                                  (uint32_t)sizeof(targetType), 1u);
+    quirks = ntasi_ans_board_quirks(adt.ChipId, boardIdValid, boardId,
+                                    targetType);
+    AppleAdtWinUnmap(&adt);
+    return (ULONG)quirks;
+#else
+    return 0u;
+#endif
+}
+
 static BOOLEAN
 SelectProfile(
     _Inout_ PAPPLE_NVME_ADAPTER Adapter,
@@ -2249,8 +2276,10 @@ AllocateRtkitShared(
         return -1;
     rounded = ((ULONGLONG)Size + NTASI_SART_PAGE_SIZE - 1u) &
               ~((ULONGLONG)NTASI_SART_PAGE_SIZE - 1u);
-    address = PoolAllocate(adapter, (SIZE_T)rounded, NTASI_SART_PAGE_SIZE,
-                           &physical);
+    /* Match Aura rtkit.c memalign(SZ_16K) unconditionally across M1-M6.
+     * The alignment padding stays outside the buffer's SART grant. See
+     * Glass #403. */
+    address = PoolAllocate(adapter, (SIZE_T)rounded, 0x4000u, &physical);
     if (address == NULL)
         return -1;
     status = ntasi_sart_runtime_add(&adapter->Sart, physical, rounded, NULL);
@@ -3641,6 +3670,8 @@ StartHardware(
     Adapter->RtkitBootMode = Adapter->AscWarmPath ?
         (ULONG)NTASI_RTKIT_BOOT_MODE_WAKE : (ULONG)NTASI_RTKIT_BOOT_MODE_COLD;
     Adapter->Rtkit.boot_mode = Adapter->RtkitBootMode;
+    if ((Adapter->BoardQuirks & NTASI_ANS_BOARD_QUIRK_RTKIT_COLD_INIT) != 0u)
+        Adapter->Rtkit.compat_flags |= NTASI_RTKIT_COMPAT_COLD_INIT;
     /*
      * The ps_ans2 sample that used to live here has moved INTO the release
      * itself (AnsReadyToRelease): a reading taken before the log line below
@@ -3742,6 +3773,8 @@ StartHardware(
         Adapter->Rtkit.cpu_start_exclusive = true;
         Adapter->RtkitBootMode = (ULONG)NTASI_RTKIT_BOOT_MODE_COLD;
         Adapter->Rtkit.boot_mode = Adapter->RtkitBootMode;
+        if ((Adapter->BoardQuirks & NTASI_ANS_BOARD_QUIRK_RTKIT_COLD_INIT) != 0u)
+            Adapter->Rtkit.compat_flags |= NTASI_RTKIT_COMPAT_COLD_INIT;
         status = ntasi_rtkit_runtime_boot(&Adapter->Rtkit);
     }
     if (status != NTASI_RTKIT_RUNTIME_OK)
@@ -4949,6 +4982,10 @@ MapResources(
         }
     }
     if (!Adapter->CrashDumpMode) {
+        Adapter->BoardQuirks = DetectLiveAdtBoardQuirks();
+        if (Adapter->BoardQuirks != 0u) {
+            ANS_LOG("live-ADT board quirks=0x%lx\n", Adapter->BoardQuirks);
+        }
         if (Adapter->PmgrResourcesPresent) {
             for (ULONG index = 0; index < APPLE_NVME_PMGR_DOMAIN_COUNT;
                  ++index) {
@@ -7538,7 +7575,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      * image (service/registry/signature problem), which is a completely
      * different investigation from the driver failing to bind.
      */
-    ANS_LOG("DriverEntry: build-policy=%s DriverVer=0.27.14.0\n",
+    ANS_LOG("DriverEntry: build-policy=%s DriverVer=0.27.14.1\n",
             APPLE_NVME_BUILD_POLICY);
     /*
      * Keep the service key path for the telemetry publisher's fallback. One

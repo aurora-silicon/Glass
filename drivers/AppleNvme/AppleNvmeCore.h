@@ -424,6 +424,19 @@ bool ntasi_ans_pmgr_resolve_adt_layout(
     uint32_t ps_groups_size,
     struct ntasi_ans_pmgr_soc_layout *out_layout);
 
+/*
+ * Board-level ANS/RTKit bring-up quirks resolved from live ADT identity
+ * (chip-id + board-id and/or normalized root target-type / compatible token,
+ * e.g. "j704", "J704AP", or "apple,j704"). Table-driven so board quirks live
+ * in one standalone contract rather than per-SoC conditionals in AppleNvme.c.
+ */
+#define NTASI_ANS_BOARD_QUIRK_RTKIT_COLD_INIT (1u << 0)
+
+uint32_t ntasi_ans_board_quirks(uint32_t chip_id,
+                                bool board_id_valid,
+                                uint32_t board_id,
+                                const char *target_type);
+
 struct ntasi_ans_pmgr_domain_step {
     enum ntasi_ans_pmgr_domain_id domain;
     /* ACPI _CRS ACCESS_RANGE index, per Mu AcpiPlatform.c's documented ABI. */
