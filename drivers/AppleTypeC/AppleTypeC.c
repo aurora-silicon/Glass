@@ -13,6 +13,7 @@
  */
 
 #include "AppleTypeC.h"
+#include "AppleTypeCProfileCore.h"
 #include "../../common/adt/AppleAdtWin.h"
 #include "AppleTypeCDpT8142.h"
 #include "AppleTypeCLinkLoss.h"
@@ -559,34 +560,27 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6040 = {
 };
 
 static const APPLE_TYPEC_SOC_PROFILE *
-AppleTypeCSelectProfile(uint32_t ChipId, const AURA_USBC_ADT_HW_DESC *HwDesc)
+AppleTypeCSelectProfile(uint32_t ChipId)
 {
-    switch (ChipId) {
-    case 0x8142u:
+    switch (AppleTypeCSelectProfileId(ChipId)) {
+    case AppleTypeCProfileT8142:
         return &kTypecProfileT8142;
-    case 0x6050u:
-    case 0x6051u:
+    case AppleTypeCProfileT6050:
         return &kTypecProfileT6050;
-    case 0x8122u:
+    case AppleTypeCProfileT8122:
         return &kTypecProfileT8122;
-    case 0x8132u:
+    case AppleTypeCProfileT8132:
         return &kTypecProfileT8132;
-    case 0x6040u:
-    case 0x6041u:
+    case AppleTypeCProfileT6040:
         return &kTypecProfileT6040;
-    case 0x8152u:
+    case AppleTypeCProfileT8152:
         return &kTypecProfileT8152;
-    case 0x6030u:
+    case AppleTypeCProfileT6030:
         return &kTypecProfileT6030;
-    case 0x6031u:
-    case 0x6034u:
+    case AppleTypeCProfileT6031:
         return &kTypecProfileT6031;
+    case AppleTypeCProfileNone:
     default:
-        if (HwDesc != NULL && HwDesc->Version == AURA_USBC_HW_DESC_VERSION) {
-            return ((HwDesc->Flags & AURA_USBC_HW_DESC_FLAG_HAS_LIOA) != 0u)
-                       ? &kTypecProfileT8142
-                       : &kTypecProfileT6031;
-        }
         return NULL;
     }
 }
@@ -792,13 +786,14 @@ static uint32_t CalcCrc32(const uint8_t *Data, size_t Len) {
  * Zero-blob 'AUCT' tunable handoff loader
  * ------------------------------------------------------------------------- */
 
-static void ValidateHandoff(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
+static NTSTATUS ValidateHandoff(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
     Ctx->HandoffValid = FALSE;
+    Ctx->Profile = NULL;
     Ctx->GuestPortMask = 0;
     Ctx->HandoffSections = 0;
 
     if (Ctx->HandoffBase == NULL || Ctx->HandoffLen < sizeof(AURA_USBC_HANDOFF_HEADER)) {
-        return;
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
     const AURA_USBC_HANDOFF_HEADER *hdr = (const AURA_USBC_HANDOFF_HEADER *)Ctx->HandoffBase;
@@ -809,7 +804,7 @@ static void ValidateHandoff(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
         hdr->SectionCount > 128u) {
         TYPEC_LOG(DPFLTR_ERROR_LEVEL, "invalid AUCT handoff header magic=0x%08x ver=%u used=%u\n",
                   hdr->Magic, hdr->Version, hdr->UsedBytes);
-        return;
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
     /* Verify CRC32 with Crc32 field zeroed. */
@@ -828,16 +823,15 @@ static void ValidateHandoff(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
     crc = ~crc;
     if (crc != savedCrc) {
         TYPEC_LOG(DPFLTR_ERROR_LEVEL, "AUCT CRC mismatch calc=0x%08x expected=0x%08x\n", crc, savedCrc);
-        return;
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
     AURA_USBC_ADT_HW_DESC hwDesc;
     BOOLEAN hasHwDesc = FindHandoffHwDesc(Ctx->HandoffBase, hdr, &hwDesc);
-    const APPLE_TYPEC_SOC_PROFILE *baseProf =
-        AppleTypeCSelectProfile(hdr->ChipId, hasHwDesc ? &hwDesc : NULL);
+    const APPLE_TYPEC_SOC_PROFILE *baseProf = AppleTypeCSelectProfile(hdr->ChipId);
     if (baseProf == NULL) {
         TYPEC_LOG(DPFLTR_ERROR_LEVEL, "AUCT handoff has unsupported chip=0x%x\n", hdr->ChipId);
-        return;
+        return STATUS_NOT_SUPPORTED;
     }
 
     Ctx->RuntimeProfile = *baseProf;
@@ -881,6 +875,7 @@ static void ValidateHandoff(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
     Ctx->HandoffSections = hdr->SectionCount;
     TYPEC_LOG(DPFLTR_INFO_LEVEL, "AUCT handoff valid: %s (chip=0x%x board=0x%x guest_mask=0x%x proxy_usb4=0x%x sections=%u)\n",
               Ctx->Profile->Name, Ctx->ChipId, Ctx->BoardId, Ctx->GuestPortMask, Ctx->ProxyUsb4PortMask, Ctx->HandoffSections);
+    return STATUS_SUCCESS;
 }
 
 static ULONG ApplyHandoffSectionRange(
@@ -4179,9 +4174,9 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    ValidateHandoff(ctx);
-    if (!ctx->HandoffValid) {
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    NTSTATUS handoffStatus = ValidateHandoff(ctx);
+    if (!NT_SUCCESS(handoffStatus)) {
+        return handoffStatus;
     }
 
     const APPLE_TYPEC_SOC_PROFILE *prof = ctx->Profile;
