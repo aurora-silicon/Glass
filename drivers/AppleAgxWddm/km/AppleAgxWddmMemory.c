@@ -6669,7 +6669,6 @@ NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(
             reference->PhysicalAddress =
                 record->Backing.PhysicalPages[0];
             reference->Allocation = allocation;
-            reference->Generation = record->Lookup.Generation;
             reference->Record = record;
             reference->Fallback = direct_backing
                 ? AGXW_DISPLAY_REFERENCE_DIRECT_BACKING
@@ -6779,7 +6778,6 @@ NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(
                 return STATUS_INVALID_DEVICE_STATE;
             reference->PhysicalAddress =
                 found_record->Backing.PhysicalPages[0];
-            reference->Generation = found_record->Lookup.Generation;
             reference->Record = found_record;
             reference->Fallback = AGXW_DISPLAY_REFERENCE_FALLBACK;
         } else {
@@ -6813,7 +6811,12 @@ retain:
             PAGXW_ALLOCATION_FALLBACK_RECORD record =
                 (PAGXW_ALLOCATION_FALLBACK_RECORD)reference->Record;
 
-            (VOID)InterlockedIncrement(&record->DisplayReferenceCount);
+            /* Rebinding the VidMm source republishes Lookup with a new
+             * generation, but DART still pins the same physical backing.
+             * Overlapping mappings must all release against the first pin. */
+            if (InterlockedIncrement(&record->DisplayReferenceCount) == 1)
+                record->DisplayPinGeneration = record->Lookup.Generation;
+            reference->Generation = record->DisplayPinGeneration;
         } else {
             ULONG mapping_index;
 
@@ -6889,7 +6892,9 @@ VOID AgxwDereferenceDisplayPhysicalPagesLocked(
 
             if (record != NULL && record->State == 2u &&
                 record->Allocation == reference->Allocation &&
-                record->Lookup.Generation == reference->Generation &&
+                record->DisplayPinGeneration == reference->Generation &&
+                record->Backing.PhysicalPages != NULL &&
+                record->Backing.PhysicalPages[0] == reference->PhysicalAddress &&
                 InterlockedDecrement(
                     &record->DisplayReferenceCount) < 0)
                 (VOID)InterlockedExchange(
