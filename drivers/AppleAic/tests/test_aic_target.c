@@ -112,6 +112,66 @@ static void test_line_state_admission(void)
     puts("aic_target: AICv2 line-state admission (0xA0 steering rule) passed");
 }
 
+static void test_dual_die_ultra_and_64cpu_masks(void)
+{
+    uint64_t ultra_mpidrs[64];
+    uint64_t mask = 0;
+    uint32_t target = UINT32_MAX;
+    uint32_t cpu;
+
+    /*
+     * Build a 64-CPU dual-die topology (8 clusters x 8 cores; die 0 uses
+     * Aff1 0x00..0x03, die 1 uses Aff1 0x08..0x0b; clusters 0 and 4 are
+     * E-cores with Aff2=0, remaining clusters are P-cores with Aff2=1).
+     */
+    for (cpu = 0; cpu < 64; ++cpu) {
+        uint64_t die = cpu / 32u;
+        uint64_t cluster_in_die = (cpu % 32u) / 8u;
+        uint64_t core = cpu % 8u;
+        uint64_t aff1 = (die << 3) | cluster_in_die;
+        uint64_t aff2 = cluster_in_die == 0 ? 0 : 1;
+
+        ultra_mpidrs[cpu] = (aff2 << 16) | (aff1 << 8) | core;
+    }
+
+    /* Resolve Die-1 P-cluster (CPUs 40..47 -> bits 40..47 in 64-bit mask). */
+    assert(ntasi_aic_target_resolve_mask(
+               NTASI_AIC_TARGET_LOGICAL_CLUSTERED, UINT32_C(0x1090),
+               UINT32_C(0xff), ultra_mpidrs, UINT64_MAX, 0, 64, &mask) ==
+           NTASI_AIC_TARGET_OK);
+    assert(mask == (UINT64_C(0xff) << 40));
+
+    /* Resolve highest CPU (CPU 63 -> MPIDR 0x10b07) by physical MPIDR. */
+    assert(ntasi_aic_target_resolve_mask(
+               NTASI_AIC_TARGET_PHYSICAL, UINT32_C(0x10b07), 0,
+               ultra_mpidrs, UINT64_MAX, 0, 64, &mask) == NTASI_AIC_TARGET_OK);
+    assert(mask == (UINT64_C(1) << 63));
+
+    /* ALL_INCLUDING_SELF & ALL_EXCLUDING_SELF preserve all 64 bits. */
+    assert(ntasi_aic_target_resolve_mask(
+               NTASI_AIC_TARGET_ALL_INCLUDING_SELF, 0, 0, ultra_mpidrs,
+               UINT64_MAX, 63, 64, &mask) == NTASI_AIC_TARGET_OK);
+    assert(mask == UINT64_MAX);
+    assert(ntasi_aic_target_resolve_mask(
+               NTASI_AIC_TARGET_ALL_EXCLUDING_SELF, 0, 0, ultra_mpidrs,
+               UINT64_MAX, 63, 64, &mask) == NTASI_AIC_TARGET_OK);
+    assert(mask == ~(UINT64_C(1) << 63));
+
+    /* Forwarding from Die-0 CPU 0 to Die-1 CPU 63 works above bit 31. */
+    assert(ntasi_aic_forward_select(UINT64_C(1) << 63, UINT64_MAX, 0,
+                                    &target) == NTASI_AIC_FORWARD_REMOTE);
+    assert(target == 63);
+    assert(ntasi_aic_forward_select(UINT64_C(1) << 63, UINT64_MAX, 63,
+                                    &target) == NTASI_AIC_FORWARD_LOCAL);
+
+    /* Reject >64 processor_count fail-closed. */
+    assert(ntasi_aic_target_resolve_mask(
+               NTASI_AIC_TARGET_SELF_ONLY, 0, 0, ultra_mpidrs,
+               UINT64_MAX, 0, 65, &mask) == NTASI_AIC_TARGET_ERR_ARGUMENT);
+
+    puts("aic_target: dual-die Ultra and 64-CPU mask contracts passed");
+}
+
 int main(void)
 {
     uint32_t target = UINT32_MAX;
@@ -262,6 +322,7 @@ int main(void)
     }
 
     test_line_state_admission();
+    test_dual_die_ultra_and_64cpu_masks();
 
     puts("aic_target: all tests passed");
     return 0;

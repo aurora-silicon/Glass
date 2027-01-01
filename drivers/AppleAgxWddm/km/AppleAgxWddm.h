@@ -4609,6 +4609,9 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG KeptTableMoves;
     volatile LONG KeptTableSkips;
     volatile LONG KeptTableLosses;
+    /* Exact SoC chip ID resolved at unified preflight (e.g. 0x6034 vs 0x6031
+     * sharing AGXW_PROFILE_J516C; appended strictly at tail). */
+    uint32_t UnifiedChipId;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* AgxwLoadTunables runs with a provisional G14 identity. Resolve auto

@@ -277,6 +277,36 @@ static const struct g15_iomap_desc g16g_iomaps[] = {
     {46u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x300e1f800), 0u},
 };
 
+/* 25 T6034 (binned 30-core M3 Max, G15C) IO-map slots: identical to T6031
+ * except Slot 3 maps the 6 active AMCC banks (0x90000 / 0x18000 per t6034.dtsi). */
+static const struct g15_iomap_desc g15_t6034_iomaps[] = {
+    {0u,  2u, 0x4000u,  0x4000u,  UINT64_C(0x292414000), 0u},        /* GPCAICSWInt */
+    {1u,  0u, 0x4000u,  0x4000u,  UINT64_C(0x290444000), 0u},        /* TempSensors */
+    {3u,  2u, 0x90000u, 0x18000u, UINT64_C(0x2201c4000), 0u},        /* 6-bank MCC (+0x2000000) */
+    {4u,  0u, 0x4000u,  0x4000u,  UINT64_C(0x29244c000), 0u},        /* AICBankedRegisters */
+    {9u,  2u, 0x4000u,  0x4000u,  UINT64_C(0x2903d0000), 0u},        /* PushTelemetryDashboard */
+    {10u, 0u, 0x4000u,  0x4000u,  UINT64_C(0x2903c0000), 0u},        /* PushTelemetryDashboardRead */
+    {11u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x2903d8000), 0u},        /* PushTelemetryDashboardCfg */
+    {12u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x3c945c000), 0u},        /* ANE0Registers */
+    {14u, 0u, 0x8000u,  0x8000u,  UINT64_C(0x290400000), 0u},        /* MTRPMSRegisters */
+    {15u, 0u, 0x24000u, 0x24000u, UINT64_C(0x2a4dc0000), 0u},        /* AONPTDSpace */
+    {17u, 2u, 0x20000u, 0x20000u, UINT64_C(0x408000000), 0u},        /* RGX */
+    {18u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x408eb4000), 0u},        /* AFRClkGenRegisters */
+    {22u, 2u, 0x8000u,  0x8000u,  UINT64_C(0x409000000), 0u},        /* GFXCAXI2AFRegisters */
+    {31u, 2u, 0x8000u,  0x8000u,  UINT64_C(0x408d04000), 0xd04000u}, /* FenderRegsGFenderCfg */
+    {33u, 2u, 0x8000u,  0x8000u,  UINT64_C(0x408d50000), 0xd50000u}, /* CRERegisters */
+    {34u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x408d10000), 0xd10000u}, /* FenderRegsGCPMS */
+    {36u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x408d40000), 0xd40000u}, /* FenderRegsMCW */
+    {37u, 2u, 0x20000u, 0x20000u, UINT64_C(0x408d60000), 0xd60000u}, /* FenderRegsScratchRam */
+    {38u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x408d44000), 0xd44000u}, /* FenderRegsBumper */
+    {39u, 2u, 0x4000u,  0x200u,   UINT64_C(0x408d4c000), 0xd4c000u}, /* FenderRegsPRC */
+    {40u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x408e00000), 0xe00000u}, /* FenderRegsDFenderMGPUCfg */
+    {42u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x408e40000), 0xe40000u}, /* FenderRegsDFenderCSCfg */
+    {44u, 2u, 0x8000u,  0x8000u,  UINT64_C(0x408e08000), 0u},        /* MetrologySensors */
+    {45u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x408e1c000), 0xe1c000u}, /* GFXCLKGENMGPU */
+    {48u, 2u, 0x4000u,  0x50u,    UINT64_C(0x408e60000), 0xe60000u}, /* FenderRegsAFRNIA */
+};
+
 static const struct g15_iomap_desc *g15_chip_iomaps(uint32_t chip_id, size_t *out_count)
 {
     switch (chip_id)
@@ -290,8 +320,10 @@ static const struct g15_iomap_desc *g15_chip_iomaps(uint32_t chip_id, size_t *ou
     case 0x8132u:
         *out_count = sizeof(g16g_iomaps) / sizeof(g16g_iomaps[0]);
         return g16g_iomaps;
-    case 0x6031u:
     case 0x6034u:
+        *out_count = sizeof(g15_t6034_iomaps) / sizeof(g15_t6034_iomaps[0]);
+        return g15_t6034_iomaps;
+    case 0x6031u:
     default:
         *out_count = sizeof(g15_iomaps) / sizeof(g15_iomaps[0]);
         return g15_iomaps;
@@ -302,12 +334,64 @@ static const struct agxw_g15_chip_spec g15_spec_t6031 = {
     .chip_id = 0x6031u,
     .gpu_generation = 15u,
     .gpu_hal_generation = 0u,
+    .min_clusters = 3u,
     .num_clusters = 4u,
     .cores_per_cluster = 10u,
-    .id_ver_val = SGX_EXPECTED_VERSION,
-    .id_ver_mask = 0xffffffffu,
-    .id_cnt_val = SGX_EXPECTED_COUNTS_1,
-    .id_cnt_mask = 0xffffffffu,
+    .active_mccs = UINT64_C(0xff),
+    .id_ver_val = 0x07040000u,
+    .id_ver_mask = 0xffff0000u,
+    .id_cnt_val = 0x00010000u,
+    .id_cnt_mask = 0x000f0000u,
+    .pmgr_afr = PMGR_AFR,
+    .pmgr_gfx = PMGR_GFX,
+    .fault_banks = 16u,
+    .min_text_size = AGXW_G15C_TEXT_SIZE,
+    .min_data_size = AGXW_G15C_DATA_SIZE,
+    .root_magic = ROOT_MAGIC_G15C_26B123,
+    .empty_loader_modes = (UINT64_C(1) << 2) | (UINT64_C(0xf) << 5) |
+                          (UINT64_C(1) << 20) | (UINT64_C(7) << 25) |
+                          (UINT64_C(1) << 32) | (UINT64_C(1) << 35) |
+                          (UINT64_C(1) << 43) | (UINT64_C(3) << 46) |
+                          (UINT64_C(0xf) << 52) | (UINT64_C(1) << 58),
+    .globals_size = 0x1260u,
+    .main_size = 0x2790u,
+    .power_perf_size = 0x9c68u,
+    .globals_soft_fault_off = 0x1235u,
+    .globals_cmd_sub_off = 0x74u,
+    .globals_extra_off = 0x1239u,
+    .power_temp_ptr_off = 0x4bb0u,
+    .power_state_bound_off = 0u,
+    .main_core_slots = 0u,
+    .devctl_op_import_globals = DEVCTL_OP_IMPORT_GLOBALS,
+    .devctl_op_nop = 0u,
+    .dvfs_count = 9u,
+    .top_state = 8u,
+    .work_abi = AGXW_G15_WORK_ABI_T6031,
+    .axi2af = 1u,
+    .tx_ring_header = 0u,
+    .host_block_ready = 1u,
+    .is_g15g_power_policy = 0u,
+    .is_g15s_main_policy = 1u,
+    .is_t6031_legacy = 1u,
+    .freq_a = {0u, 338u, 618u, 796u, 924u, 1056u, 1182u, 1312u, 1380u, 0u, 0u},
+    .freq_b = {0u, 338u, 618u, 796u, 832u, 952u, 1064u, 1182u, 1242u, 0u, 0u},
+    .core_mv = {125u, 615u, 675u, 725u, 765u, 795u, 860u, 930u, 960u, 0u, 0u},
+    .sram_mv = {815u, 815u, 815u, 815u, 815u, 815u, 860u, 930u, 960u, 0u, 0u},
+};
+
+/* Harvested 30-core M3 Max (T6034, G15C): 6 active AMCC channels (0x3f). */
+static const struct agxw_g15_chip_spec g15_spec_t6034 = {
+    .chip_id = 0x6034u,
+    .gpu_generation = 15u,
+    .gpu_hal_generation = 0u,
+    .min_clusters = 3u,
+    .num_clusters = 4u,
+    .cores_per_cluster = 10u,
+    .active_mccs = UINT64_C(0x3f),
+    .id_ver_val = 0x07040000u,
+    .id_ver_mask = 0xffff0000u,
+    .id_cnt_val = 0x00010000u,
+    .id_cnt_mask = 0x000f0000u,
     .pmgr_afr = PMGR_AFR,
     .pmgr_gfx = PMGR_GFX,
     .fault_banks = 16u,
@@ -349,10 +433,12 @@ static const struct agxw_g15_chip_spec g15_spec_t8122 = {
     .chip_id = 0x8122u,
     .gpu_generation = 15u,
     .gpu_hal_generation = 0u,
+    .min_clusters = 1u,
     .num_clusters = 1u,
     .cores_per_cluster = 10u,
-    .id_ver_val = 0x07022000u,
-    .id_ver_mask = 0xffffff00u,
+    .active_mccs = 0u,
+    .id_ver_val = 0x07020000u,
+    .id_ver_mask = 0xffff0000u,
     .id_cnt_val = 0x00010100u,
     .id_cnt_mask = 0x000fff00u,
     .pmgr_afr = 0u,
@@ -394,8 +480,10 @@ static const struct agxw_g15_chip_spec g15_spec_t6030 = {
     .chip_id = 0x6030u,
     .gpu_generation = 15u,
     .gpu_hal_generation = 0u,
+    .min_clusters = 2u,
     .num_clusters = 2u,
     .cores_per_cluster = 10u,
+    .active_mccs = 0u,
     .id_ver_val = 0x07030000u,
     .id_ver_mask = 0xffff0000u,
     .id_cnt_val = 0x00010200u,
@@ -437,12 +525,14 @@ static const struct agxw_g15_chip_spec g15_spec_t8132 = {
     .chip_id = 0x8132u,
     .gpu_generation = 16u,
     .gpu_hal_generation = 200u,
+    .min_clusters = 1u,
     .num_clusters = 1u,
     .cores_per_cluster = 10u,
-    .id_ver_val = 0x0a021100u,
-    .id_ver_mask = 0xffffffffu,
-    .id_cnt_val = 0x0011010au,
-    .id_cnt_mask = 0xffffffffu,
+    .active_mccs = 0u,
+    .id_ver_val = 0x0a020000u,
+    .id_ver_mask = 0xffff0000u,
+    .id_cnt_val = 0x00010100u,
+    .id_cnt_mask = 0x000fff00u,
     .pmgr_afr = 0u,
     .pmgr_gfx = 0xe80250u,
     .fault_banks = 8u,
@@ -482,8 +572,9 @@ const struct agxw_g15_chip_spec *agxw_g15_chip_lookup(uint32_t chip_id)
     {
     case 0u:
     case 0x6031u:
-    case 0x6034u:
         return &g15_spec_t6031;
+    case 0x6034u:
+        return &g15_spec_t6034;
     case 0x8122u:
         return &g15_spec_t8122;
     case 0x6030u:
@@ -1275,12 +1366,15 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             put32u(m, 0xffcu, 1u);
             if (!is_g15s)
             {
-                /* T6031 G15C power-up topology (Linux G15C_26B123 0xf24/0xf88/0xfc0 + 0x11c):
-                 * 40 cores + 8-MCC bitmask (0xff) matching slot 3's 8 MCC banks. */
+                /* T6031 (40c / 8-MCC 0xff) & T6034 (30c / 6-MCC 0x3f) power-up topology
+                 * derived from fuse core count and chip MCC count (matching slot 3). */
+                uint32_t c_slots = (s->detected_clusters != 0u && s->detected_cores_per_cluster != 0u)
+                                       ? (s->detected_clusters * s->detected_cores_per_cluster)
+                                       : (chip->num_clusters * chip->cores_per_cluster);
                 put64u(m, 0x1040u, UINT64_C(4));
-                put32u(m, 0x10a4u, 40u);
-                put64u(m, 0x10a8u, UINT64_C(0xff));
-                put32u(m, 0x10dcu, 40u);
+                put32u(m, 0x10a4u, c_slots);
+                put64u(m, 0x10a8u, chip->active_mccs);
+                put32u(m, 0x10dcu, c_slots);
             }
             else
             {
@@ -1336,7 +1430,8 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             put32u(m, 0x2668u, 3u);
             put32u(m, 0x266cu, 7u);
             put32u(m, 0x2670u, 7u);
-            put32u(m, 0x268cu, is_g15s ? (b->trace.total_cores != 0u ? b->trace.total_cores : 18u) : 40u);
+            put32u(m, 0x268cu,
+                   b->trace.total_cores != 0u ? b->trace.total_cores : (is_g15s ? 18u : 40u));
             put32u(m, 0x26b8u, 1u);
             /* 26B123/26C62 G15C/G15S policy flags (shifted +4 on 27.3 for forced-idle timeout
              * at +0x2720). On G15S (T6030), clear +0x2786 (DM2 hardware shader-progress
@@ -1830,36 +1925,47 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
     uint32_t id_cnt = hw_r32(b, AGXW_G17_WINDOW_SGX, SGX_ID_COUNTS_1);
     uint32_t cm0 = hw_r32(b, AGXW_G17_WINDOW_SGX, SGX_CORE_MASK_0);
     uint32_t cm1 = hw_r32(b, AGXW_G17_WINDOW_SGX, SGX_CORE_MASK_1);
+    uint32_t rev = (id_ver >> 8) & 0xffu;
+    uint32_t dies = (id_cnt >> 16) & 0xfu;
+    uint32_t clusters = (id_cnt >> 8) & 0xffu;
+    uint32_t cpc = id_cnt & 0xffu;
+    uint32_t eff_cpc = (chip->chip_id == 0x8122u && cpc == 0u) ? chip->cores_per_cluster : cpc;
+    uint32_t mask_stride = (chip->chip_id == 0x6030u && eff_cpc == 9u) ? 10u : eff_cpc;
+    uint32_t min_clusters = (chip->min_clusters != 0u) ? chip->min_clusters : chip->num_clusters;
+
     b->trace.id_version = id_ver;
     b->trace.id_counts_1 =
-        (chip->is_t6031_legacy != 0u) ? id_cnt : ((id_cnt & ~0xffu) | chip->cores_per_cluster);
+        (chip->chip_id == 0x8122u && cpc == 0u) ? ((id_cnt & ~0xffu) | eff_cpc) : id_cnt;
     b->trace.core_masks[0] = cm0;
     b->trace.core_masks[1] = cm1;
     b->trace.core_masks[2] = 0u;
-    uint32_t core_slots = chip->num_clusters * chip->cores_per_cluster;
+
+    /* Fuse- and revision-derived identity gating (Linux regs.rs): mask only
+     * generation/variant in id_ver, admit valid Apple steppings A0..C1, and
+     * validate dynamic cluster/core counts and fuse core masks for binned SKUs
+     * (T6034 30-core M3 Max, 8-core T8132 M4, 14c/18c T6030, alternate steppings). */
+    if (((id_ver ^ chip->id_ver_val) & chip->id_ver_mask) != 0u ||
+        (rev != 0x00u && rev != 0x01u && rev != 0x10u && rev != 0x11u &&
+         rev != 0x20u && rev != 0x21u) ||
+        ((id_cnt ^ chip->id_cnt_val) & chip->id_cnt_mask) != 0u ||
+        dies != 1u || clusters < min_clusters || clusters > chip->num_clusters ||
+        eff_cpc == 0u || eff_cpc > chip->cores_per_cluster ||
+        mask_stride == 0u || mask_stride * clusters > 64u)
+    {
+        return fail(b, AGXW_G17_BOOT_ERR_IDENTITY, ((uint64_t)id_ver << 32) | id_cnt);
+    }
+
+    uint32_t core_slots = clusters * mask_stride;
     uint64_t mask64 = ((uint64_t)cm1 << 32) | (uint64_t)cm0;
     uint32_t total_cores = 0u;
     for (uint32_t bit = 0; bit < core_slots && bit < 64u; bit++)
         total_cores += (uint32_t)((mask64 >> bit) & 1u);
     b->trace.total_cores = total_cores;
+    s->detected_clusters = clusters;
+    s->detected_cores_per_cluster = mask_stride;
 
-    if (chip->chip_id == 0x6030u)
-    {
-        uint32_t cpc = id_cnt & 0xffu;
-        if (((id_ver >> 24) & 0xffu) != 0x07u || ((id_ver >> 16) & 0xffu) != 0x03u ||
-            ((id_cnt >> 16) & 0xfu) != 1u || ((id_cnt >> 8) & 0xffu) != 2u ||
-            (cpc != 9u && cpc != 10u) || total_cores == 0u || total_cores > 20u)
-            return fail(b, AGXW_G17_BOOT_ERR_IDENTITY, ((uint64_t)id_ver << 32) | id_cnt);
-    }
-    else if (chip->chip_id == 0x6031u)
-    {
-        if (id_ver != SGX_EXPECTED_VERSION || id_cnt != SGX_EXPECTED_COUNTS_1 || total_cores == 0u)
-            return fail(b, AGXW_G17_BOOT_ERR_IDENTITY, ((uint64_t)id_ver << 32) | id_cnt);
-    }
-    else if (((id_ver ^ chip->id_ver_val) & chip->id_ver_mask) != 0u ||
-             ((id_cnt ^ chip->id_cnt_val) & chip->id_cnt_mask) != 0u ||
-             total_cores == 0u ||
-             (core_slots < 64u && (mask64 >> core_slots) != 0u))
+    if (total_cores == 0u || total_cores > clusters * chip->cores_per_cluster ||
+        (core_slots < 64u && (mask64 >> core_slots) != 0u))
     {
         return fail(b, AGXW_G17_BOOT_ERR_IDENTITY, ((uint64_t)id_ver << 32) | id_cnt);
     }

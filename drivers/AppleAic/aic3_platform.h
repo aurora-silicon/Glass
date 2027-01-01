@@ -110,6 +110,20 @@ static inline int ntasi_aic3_is_t6031_msi_profile(
 }
 
 /*
+ * T6032 (M3 Ultra, J575d, dual-die T6031): shares t6031-die0's /arm-io0/apcie0
+ * MSI bank [1854, 1886) with nr_die = 2 and 32 CPUs (28c binned).
+ */
+struct ntasi_aic3_csrt_v1 ntasi_aic3_t6032_fixture(void);
+
+static inline int ntasi_aic3_is_t6032_msi_profile(
+    uint32_t generation, uint32_t chip_id, uint32_t nr_irq)
+{
+    return generation == 3 && chip_id == UINT32_C(0x6032) &&
+           nr_irq >= NTASI_AIC3_T6031_MSI_LAST &&
+           nr_irq <= UINT32_C(4096);
+}
+
+/*
  * T6030 / J514s (MacBook Pro 14" M3 Pro, 12-core die / 11-core bin).
  * Provenance from live Aura boot on Mac15,6 / Board-ID 0x04
  * ("AIC3 with 1/8 dies, 1920/4096 IRQs, reg_size:40004, config:10000,

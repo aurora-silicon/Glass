@@ -1787,13 +1787,27 @@ AppleCpuFreqProfileForChipId(uint32_t ChipId)
 
 /* Matches /arm-io, /arm-io0, /arm-io1, ... without matching unrelated /arm-io-* nodes. */
 static bool
-CpuFreqIsArmIoNode(const char *NodeName, uint32_t NodeLen)
+CpuFreqArmIoDieIndex(const char *NodeName, uint32_t NodeLen, uint32_t *OutDie)
 {
     uint32_t idx = 0u;
 
-    if (AppleAdtStrEq(NodeName, NodeLen, "arm-io"))
+    if (AppleAdtStrEq(NodeName, NodeLen, "arm-io")) {
+        if (OutDie != NULL)
+            *OutDie = 0u;
         return true;
-    return AppleAdtMatchIndexedNode(NodeName, NodeLen, "arm-io", 8u, &idx) != 0;
+    }
+    if (AppleAdtMatchIndexedNode(NodeName, NodeLen, "arm-io", 8u, &idx) != 0) {
+        if (OutDie != NULL)
+            *OutDie = idx;
+        return true;
+    }
+    return false;
+}
+
+static bool
+CpuFreqIsArmIoNode(const char *NodeName, uint32_t NodeLen)
+{
+    return CpuFreqArmIoDieIndex(NodeName, NodeLen, NULL);
 }
 
 static uint32_t
@@ -1833,7 +1847,8 @@ typedef struct _APPLE_CPUFREQ_ADT_CPU_NODE {
 typedef struct _APPLE_CPUFREQ_PMGR_SCAN {
     const APPLE_CPUFREQ_SOC_PROFILE *Profile;
     uint32_t Die1FirstDomain;
-    APPLE_CPUFREQ_PMGR_SLOT Slots[2]; /* 0: /arm-io* /pmgr, 1: /arm-io* /pmgr-child */
+    /* [die 0..1][0: /arm-io* /pmgr, 1: /arm-io* /pmgr-child] */
+    APPLE_CPUFREQ_PMGR_SLOT Slots[2][2];
     APPLE_CPUFREQ_ADT_CPU_NODE CurCpu;
     uint64_t LiveCpuMask[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
 } APPLE_CPUFREQ_PMGR_SCAN;
@@ -1854,30 +1869,43 @@ CpuFreqCommitAdtCpuNode(APPLE_CPUFREQ_PMGR_SCAN *Scan)
         return;
     }
 
-    if (cpu->HasDieId && cpu->HasDieClusterId) {
+    /*
+     * On live Apple Pro/Max/Ultra ADTs (T6000/T6020/T6031/T6032/T6040/T6041/T6050),
+     * iBoot frequently leaves `die-id` and `die-cluster-id` zeroed on every CPU node
+     * while populating the real global cluster index in `cluster-id` (0..2 on die 0,
+     * 8..10 on die 1) and MPIDR in `reg`. Prefer `cluster-id` first so zeroed
+     * placeholder `die-id`/`die-cluster-id` properties never collapse all CPUs into
+     * domain 0.
+     */
+    if (cpu->HasClusterId) {
+        if (cpu->ClusterId >= 8u) {
+            die = cpu->ClusterId / 8u;
+            localCluster = cpu->ClusterId % 8u;
+        } else if (cpu->HasDieId && cpu->DieId > 0u) {
+            die = cpu->DieId;
+            localCluster = cpu->ClusterId;
+        } else if (cpu->ClusterId == 0u &&
+                   ((cpu->HasDieId && cpu->DieId > 0u) ||
+                    (cpu->HasDieClusterId && cpu->DieClusterId > 0u))) {
+            die = cpu->HasDieId ? cpu->DieId : 0u;
+            localCluster = cpu->HasDieClusterId ? cpu->DieClusterId : 0u;
+        } else {
+            die = 0u;
+            localCluster = cpu->ClusterId;
+        }
+        haveCluster = true;
+    } else if (cpu->HasDieId && cpu->HasDieClusterId &&
+               (cpu->DieId > 0u || cpu->DieClusterId > 0u || !cpu->HasReg)) {
         die = cpu->DieId;
         localCluster = cpu->DieClusterId;
         haveCluster = true;
-    } else if (cpu->HasClusterId) {
-        /* Apple ADT global cluster-id is die * 8 + die-cluster-id (0..2 on die 0,
-         * 8..10 on die 1 for dual-die Ultra parts). */
-        if (cpu->HasDieId) {
-            die = cpu->DieId;
-            localCluster = (cpu->ClusterId >= die * 8u)
-                               ? (cpu->ClusterId - die * 8u)
-                               : cpu->ClusterId;
-        } else {
-            die = cpu->ClusterId / 8u;
-            localCluster = cpu->ClusterId % 8u;
-        }
+    } else if (cpu->HasReg) {
+        die = (cpu->HasDieId && cpu->DieId > 0u) ? cpu->DieId : ((cpu->Reg >> 11) & 0xFu);
+        localCluster = (cpu->Reg >> 8) & 0x7u;
         haveCluster = true;
     } else if (cpu->HasDieClusterId) {
-        die = cpu->HasReg ? ((cpu->Reg >> 11) & 0xFu) : 0u;
+        die = cpu->HasDieId ? cpu->DieId : 0u;
         localCluster = cpu->DieClusterId;
-        haveCluster = true;
-    } else if (cpu->HasReg) {
-        die = cpu->HasDieId ? cpu->DieId : ((cpu->Reg >> 11) & 0xFu);
-        localCluster = (cpu->Reg >> 8) & 0x7u;
         haveCluster = true;
     }
 
@@ -1956,17 +1984,19 @@ CpuFreqPmgrScanCallback(
     if (scan->CurCpu.NodePtr != NULL)
         CpuFreqCommitAdtCpuNode(scan);
 
-    if (depth != 2u || !CpuFreqIsArmIoNode(path[1], pathLen[1]))
-        return 1;
-    if (AppleAdtStrEq(path[2], pathLen[2], "pmgr")) {
-        slotIdx = 0u;
-    } else if (AppleAdtStrEq(path[2], pathLen[2], "pmgr-child")) {
-        slotIdx = 1u;
-    } else {
-        return 1;
+    {
+        uint32_t dieIdx = 0u;
+        if (depth != 2u || !CpuFreqArmIoDieIndex(path[1], pathLen[1], &dieIdx) || dieIdx >= 2u)
+            return 1;
+        if (AppleAdtStrEq(path[2], pathLen[2], "pmgr")) {
+            slotIdx = 0u;
+        } else if (AppleAdtStrEq(path[2], pathLen[2], "pmgr-child")) {
+            slotIdx = 1u;
+        } else {
+            return 1;
+        }
+        slot = &scan->Slots[dieIdx][slotIdx];
     }
-
-    slot = &scan->Slots[slotIdx];
     if (AppleAdtStrEq(propName, 32u, "cpu-perf-state0-index")) {
         if (!slot->HasState0) {
             if (propSize != 4u) {
@@ -2184,7 +2214,9 @@ AppleCpuFreqResolveProfileFromAdt(
         if (AppleAdtWalkProps(AdtBuf, AdtSize, CpuFreqPmgrScanCallback, &scan)) {
             CpuFreqCommitAdtCpuNode(&scan);
             for (i = 0u; i < Out->Profile.DomainCount; i++) {
-                const APPLE_CPUFREQ_PMGR_SLOT *chosen = NULL;
+                const APPLE_CPUFREQ_PMGR_SLOT *candidates[4];
+                uint32_t candCount = 0u;
+                uint32_t c;
                 uint64_t liveMask = scan.LiveCpuMask[i];
                 uint32_t liveCount = 0u;
                 while (liveMask != 0u) {
@@ -2193,15 +2225,24 @@ AppleCpuFreqResolveProfileFromAdt(
                 }
                 if (liveCount > 0u && liveCount <= Out->Profile.Domains[i].Members)
                     Out->LiveDomainMembers[i] = liveCount;
-                if (scan.Slots[0].OppVal[i] != NULL) {
-                    chosen = &scan.Slots[0];
-                } else if (scan.Slots[1].OppVal[i] != NULL) {
-                    chosen = &scan.Slots[1];
+                /* Die 1 prefers /arm-io1/pmgr* when valid and falls back to /arm-io0/pmgr*. */
+                if (i >= scan.Die1FirstDomain) {
+                    if (scan.Slots[1][0].OppVal[i] != NULL)
+                        candidates[candCount++] = &scan.Slots[1][0];
+                    if (scan.Slots[1][1].OppVal[i] != NULL)
+                        candidates[candCount++] = &scan.Slots[1][1];
                 }
-                if (chosen != NULL &&
-                    ApplyAdtOppToDomain(&Out->Profile.Domains[i],
-                                        Out->StateMhzStorage[i], chosen, i)) {
-                    Out->AdtOppDomainMask |= (1u << i);
+                if (scan.Slots[0][0].OppVal[i] != NULL)
+                    candidates[candCount++] = &scan.Slots[0][0];
+                if (scan.Slots[0][1].OppVal[i] != NULL)
+                    candidates[candCount++] = &scan.Slots[0][1];
+                for (c = 0u; c < candCount; c++) {
+                    if (ApplyAdtOppToDomain(&Out->Profile.Domains[i],
+                                            Out->StateMhzStorage[i],
+                                            candidates[c], i)) {
+                        Out->AdtOppDomainMask |= (1u << i);
+                        break;
+                    }
                 }
             }
         }

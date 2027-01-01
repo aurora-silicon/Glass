@@ -235,6 +235,105 @@ static void test_fast_ipi_encoding(void)
     assert(ntasi_aic2_build_fast_ipi(0, 0, true, NULL) != 0);
 }
 
+static void test_dual_die_ultra_fast_ipi_and_die1_irqs(void)
+{
+    /* Real M2 Ultra (T6022) dual-die MPIDRs from Linux t6022.dtsi:
+     * Die 0: E 0x00000..3, P0 0x10100..3, P1 0x10200..3
+     * Die 1: E 0x00800..3, P2 0x10900..3, P3 0x10a00..3 */
+    static const uint64_t t6022_mpidrs[] = {
+        UINT64_C(0x00000), UINT64_C(0x00003),
+        UINT64_C(0x10100), UINT64_C(0x10103),
+        UINT64_C(0x10200), UINT64_C(0x10203),
+        UINT64_C(0x00800), UINT64_C(0x00803),
+        UINT64_C(0x10900), UINT64_C(0x10903),
+        UINT64_C(0x10a00), UINT64_C(0x10a03),
+    };
+    struct ntasi_aic2_ipi_request request;
+    struct ntasi_aic2_csrt_v1 csrt;
+    struct ntasi_aic2_layout layout;
+    struct ntasi_aic2_active_event active = {0};
+    struct ntasi_aic2_begin_result begin;
+    struct ntasi_aic2_eoi_operation eoi;
+    uint64_t die0_addr, die1_addr;
+    uint32_t die0_bit, die1_bit;
+    size_t s, t;
+
+    /* Exhaustive cross-die / cross-class Fast-IPI routing check. */
+    for (s = 0; s < sizeof(t6022_mpidrs) / sizeof(t6022_mpidrs[0]); ++s) {
+        for (t = 0; t < sizeof(t6022_mpidrs) / sizeof(t6022_mpidrs[0]); ++t) {
+            uint64_t s_aff2 = (t6022_mpidrs[s] >> 16) & 0xff;
+            uint64_t t_aff2 = (t6022_mpidrs[t] >> 16) & 0xff;
+            uint64_t s_aff1 = (t6022_mpidrs[s] >> 8) & 0xff;
+            uint64_t t_aff1 = (t6022_mpidrs[t] >> 8) & 0xff;
+            uint64_t t_aff0 = t6022_mpidrs[t] & 0xff;
+
+            assert(ntasi_aic2_build_fast_ipi(
+                       t6022_mpidrs[s], t6022_mpidrs[t], true,
+                       &request) == 0);
+            if (s_aff2 == t_aff2 && s_aff1 == t_aff1) {
+                assert(request.reg == NTASI_AIC2_IPI_LOCAL);
+                assert(request.value == t_aff0);
+            } else {
+                assert(request.reg == NTASI_AIC2_IPI_GLOBAL);
+                assert(request.value == (t_aff0 | (t_aff1 << 16)));
+                /* IPI_RR_TYPE[29:28] must remain 0 (IMMEDIATE). */
+                assert((request.value & (UINT64_C(3) << 28)) == 0);
+            }
+        }
+    }
+
+    /* Synthetic differing Aff2 with identical Aff1 must NOT take LOCAL. */
+    assert(ntasi_aic2_build_fast_ipi(UINT64_C(0x00001), UINT64_C(0x10001),
+                                     true, &request) == 0);
+    assert(request.reg == NTASI_AIC2_IPI_GLOBAL);
+    assert(request.value == UINT64_C(0x00000001));
+
+    /* Differing Aff3 with identical Aff2/Aff1 must NOT take LOCAL. */
+    assert(ntasi_aic2_build_fast_ipi(UINT64_C(0x0000000000010101),
+                                     UINT64_C(0x0000000100010101),
+                                     true, &request) == 0);
+    assert(request.reg == NTASI_AIC2_IPI_GLOBAL);
+    assert(request.value == UINT64_C(0x00010001));
+
+    /* T6002 & T6022 dual-die CSRT layout, Die-1 bank stride, and MSI gates. */
+    csrt = ntasi_aic2_t6002_m1_ultra_fixture();
+    assert(ntasi_aic2_is_t6000_msi_profile(
+        csrt.aic_version, csrt.chip_id, csrt.nr_irq));
+    assert(ntasi_aic2_layout_from_csrt(&csrt, &layout) == NTASI_AIC2_OK);
+    assert(layout.nr_die == 2 && layout.main_cpu_count == 20);
+
+    csrt = ntasi_aic2_t6022_m2_ultra_fixture();
+    assert(ntasi_aic2_is_t6022_msi_profile(
+        csrt.aic_version, csrt.chip_id, csrt.nr_irq));
+    assert(ntasi_aic2_validate_capabilities(
+               &csrt, UINT32_C(0x010807a9), UINT32_C(0x08001000)) ==
+           NTASI_AIC2_OK);
+    assert(ntasi_aic2_layout_from_csrt(&csrt, &layout) == NTASI_AIC2_OK);
+    assert(layout.nr_die == 2 && layout.main_cpu_count == 24);
+
+    assert(ntasi_aic2_bank_address(&layout, NTASI_AIC2_MASK_CLEAR, 1207,
+                                   &die0_addr, &die0_bit) == NTASI_AIC2_OK);
+    assert(ntasi_aic2_bank_address(&layout, NTASI_AIC2_MASK_CLEAR, 4096 + 1207,
+                                   &die1_addr, &die1_bit) == NTASI_AIC2_OK);
+    assert(die1_addr == die0_addr + layout.intmaskclear_stride);
+    assert(die1_bit == die0_bit);
+
+    /* Die-1 hardware event decode -> flat IRQ (max_irq + irq) -> EOI unmask. */
+    assert(ntasi_aic2_begin_event(&layout, UINT32_C(0x010104b7),
+                                  &active, &begin) == NTASI_AIC2_RUNTIME_OK);
+    assert(begin.kind == NTASI_AIC2_BEGIN_LINE);
+    assert(begin.flat_irq == 4096u + 1207u);
+    assert(ntasi_aic2_complete_event(&layout, &active, UINT32_C(0x010104b7),
+                                     true, &eoi) == NTASI_AIC2_RUNTIME_OK);
+    assert(eoi.write_mask_clear && eoi.address == die1_addr &&
+           eoi.value == die1_bit);
+
+    /* Fail closed when controller_size only fits Die 0 on a dual-die CSRT. */
+    csrt.controller_size = UINT64_C(0x7000);
+    assert(ntasi_aic2_layout_from_csrt(&csrt, &layout) ==
+           NTASI_AIC2_ERR_LAYOUT);
+}
+
 int main(void)
 {
     test_live_j316s_fixture();
@@ -242,6 +341,7 @@ int main(void)
     test_runtime();
     test_fail_closed();
     test_fast_ipi_encoding();
-    puts("aic2-core: j316s + T6020 layout/runtime contracts passed");
+    test_dual_die_ultra_fast_ipi_and_die1_irqs();
+    puts("aic2-core: j316s + T6020 + Ultra dual-die layout/runtime contracts passed");
     return 0;
 }

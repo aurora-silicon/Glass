@@ -100,6 +100,9 @@ enum agxw_g17_window {
     AGXW_G17_WINDOW_GFX = 1,
     AGXW_G17_WINDOW_GFX1 = 2,
     AGXW_G17_WINDOWS = 3,
+    /* G13/G14 v27.2 auxiliary PMGR bank window (e.g. T600x ps_afr in pmgr@28e080000
+     * while window 2 maps ps_gfx in pmgr_east@28e580000). */
+    AGXW_G14_WINDOW_PMGR_AUX = 3,
     /* G18G (T8152) additional windows: disjoint 0x80 post-office mailboxes and
      * 0x100 PMGR2 PSD blocks (AGXW_G17_WINDOWS stays 3 for G17/G15/G14 callers). */
     AGXW_G18_WINDOW_MBOX_GFX = 3,
@@ -231,6 +234,41 @@ struct agxw_g17_boot_ops {
     void (*write128)(void *context, uint32_t window, uint32_t offset, uint64_t lo, uint64_t hi);
 };
 
+#define AGXW_GPU_OPP_MAX_STATES 16u
+#define AGXW_GPU_OPP_MAX_TABLES 8u
+#define AGXW_G14_PMGR_OFF_NONE UINT32_C(0xffffffff)
+
+/* Live-ADT auxiliary OPP table (CS / AFR on G14X T6020/T6021/T6022). */
+struct agxw_gpu_aux_opp {
+    uint32_t count; /* Total states including state 0 (2..16), 0 = absent */
+    uint32_t dies;  /* 1..2 */
+    uint32_t sram_floor_mv;
+    uint32_t freq_mhz[AGXW_GPU_OPP_MAX_STATES];
+    uint32_t volt_mv[2][AGXW_GPU_OPP_MAX_STATES];
+};
+
+/* Live-ADT GPU OPP & power-zone table passed by pointer on agxw_g17_boot_config
+ * (kept out of agxw_g17_boot_config by value to preserve minimal ARM64 KM stack). */
+struct agxw_gpu_opp_table {
+    uint32_t count; /* Total states including off state 0 (2..16), 0 = absent */
+    uint32_t table_count; /* Per-cluster voltage lanes (1..8) */
+    uint32_t base_pstate; /* 1..count-1; 0 = default 1 */
+    uint32_t max_power_mw; /* 0 = chip default */
+    uint32_t power_sample_ms; /* 0 = chip default */
+    uint32_t power_sample_aic_clks; /* 0 = chip default */
+    uint32_t has_sram_table;
+    uint32_t has_power_zone0;
+    uint32_t power_zone_target0;
+    uint32_t power_zone_target_offset0;
+    uint32_t power_zone_filter_tc0;
+    uint32_t freq_mhz[AGXW_GPU_OPP_MAX_STATES];
+    uint32_t core_mv[AGXW_GPU_OPP_MAX_TABLES][AGXW_GPU_OPP_MAX_STATES];
+    uint32_t sram_mv[AGXW_GPU_OPP_MAX_TABLES][AGXW_GPU_OPP_MAX_STATES];
+    uint32_t power_mw[AGXW_GPU_OPP_MAX_STATES]; /* Optional per-OPP power; 0 = derive */
+    struct agxw_gpu_aux_opp cs;
+    struct agxw_gpu_aux_opp afr;
+};
+
 struct agxw_g17_boot_config {
     struct agxw_g17_memory_region regions[AGXW_G17_REGIONS];
     /* Zeroed, driver-owned 16 KiB page for the lower kernel VM (TTBAT ttb0). */
@@ -289,6 +327,17 @@ struct agxw_g17_boot_config {
      * Auto-detected from g15c_text +0x200 header on single-ASC chips and from
      * DATA segment sizes on G17G/G17P/G18G. */
     uint32_t fw_v27_3;
+    /* Optional live-ADT OPP & power-zone table (pointer keeps boot_config small
+     * on the stack). Required for non-T8103 G13/G14 v27.2 SoCs (fail-closed). */
+    const struct agxw_gpu_opp_table *opp_table;
+    /* Optional live-ADT PMGR PS register offsets for G13/G14 v27.2 power-on/off
+     * inside AGXW_G17_WINDOW_GFX1 (and AGXW_G14_WINDOW_PMGR_AUX when split). */
+    uint32_t g14_pmgr_has_override;
+    uint32_t g14_pmgr_gfx_off;
+    uint32_t g14_pmgr_prereq_off;
+    uint32_t g14_pmgr_prereq2_off;
+    uint32_t g14_pmgr_prereq_win;
+    uint32_t g14_pmgr_prereq2_win;
 };
 
 /* Detect macOS 27.3 (26C60/26C62, RTKit 3514.60.x or newer) from the +0x200
