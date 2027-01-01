@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "agxw_memory.h"
+#include "agxw_shadow_digest.h"
 
 static int g_checks;
 
@@ -718,11 +719,100 @@ static void test_g17_local_placement(void)
           "16-resource backwards compat: restrict_aperture unchanged");
 }
 
+static void test_shadow_page_digest_16k(void)
+{
+    unsigned char *page = (unsigned char *)malloc(AGXW_SHADOW_DIGEST_PAGE_BYTES);
+    uint64_t d0[2], d1[2], dz[2], dun[2];
+    size_t i;
+
+    check(page != NULL, "allocate aligned 16 KiB shadow digest test page");
+
+    memset(page, 0, AGXW_SHADOW_DIGEST_PAGE_BYTES);
+    agxw_shadow_page_digest_16k(page, dz);
+    agxw_shadow_page_digest_16k(page, d0);
+    check(agxw_shadow_page_digest_equal(dz, d0) == 1,
+          "shadow digest is deterministic on a zero page");
+
+    for (i = 0u; i < AGXW_SHADOW_DIGEST_PAGE_BYTES; i++)
+        page[i] = (unsigned char)((i * 131u + 17u) & 0xffu);
+    agxw_shadow_page_digest_16k(page, d0);
+    check(agxw_shadow_page_digest_equal(d0, dz) == 0,
+          "shadow digest distinguishes patterned page from zero page");
+
+    /* Verify exact parity across every unaligned byte offset (1..7) with exact
+     * right-edge allocation bounds so ASan catches any out-of-bounds read. */
+    for (i = 1u; i < 8u; i++) {
+        unsigned char *raw = (unsigned char *)malloc(AGXW_SHADOW_DIGEST_PAGE_BYTES + i);
+        check(raw != NULL, "allocate unaligned shadow digest test buffer");
+        memcpy(raw + i, page, AGXW_SHADOW_DIGEST_PAGE_BYTES);
+        agxw_shadow_page_digest_16k(raw + i, dun);
+        check(agxw_shadow_page_digest_equal(d0, dun) == 1,
+              "shadow digest matches between aligned and unaligned pointers");
+        free(raw);
+    }
+
+    /* Verify single-pass copy+digest parity across aligned and unaligned
+     * (src_off, dst_off) combinations with exact ASan right-edge bounds. */
+    {
+        unsigned char *dst_aligned =
+            (unsigned char *)malloc(AGXW_SHADOW_DIGEST_PAGE_BYTES);
+        uint64_t dc[2];
+        size_t so, doff;
+
+        check(dst_aligned != NULL, "allocate aligned shadow copy+digest dest");
+        memset(dst_aligned, 0xa5, AGXW_SHADOW_DIGEST_PAGE_BYTES);
+        agxw_shadow_copy_and_digest_16k(dst_aligned, page, dc);
+        check(memcmp(dst_aligned, page, AGXW_SHADOW_DIGEST_PAGE_BYTES) == 0 &&
+                  agxw_shadow_page_digest_equal(dc, d0) == 1,
+              "fused copy+digest matches standalone digest on aligned buffers");
+        free(dst_aligned);
+
+        for (so = 0u; so < 8u; so++) {
+            for (doff = 0u; doff < 8u; doff++) {
+                if (so == 0u && doff == 0u)
+                    continue;
+                unsigned char *sbuf =
+                    (unsigned char *)malloc(AGXW_SHADOW_DIGEST_PAGE_BYTES + so);
+                unsigned char *dbuf =
+                    (unsigned char *)malloc(AGXW_SHADOW_DIGEST_PAGE_BYTES + doff);
+                check(sbuf != NULL && dbuf != NULL,
+                      "allocate unaligned fused copy+digest buffers");
+                memcpy(sbuf + so, page, AGXW_SHADOW_DIGEST_PAGE_BYTES);
+                memset(dbuf + doff, 0x5a, AGXW_SHADOW_DIGEST_PAGE_BYTES);
+                agxw_shadow_copy_and_digest_16k(dbuf + doff, sbuf + so, dc);
+                check(memcmp(dbuf + doff, page, AGXW_SHADOW_DIGEST_PAGE_BYTES) == 0 &&
+                          agxw_shadow_page_digest_equal(dc, d0) == 1,
+                      "fused copy+digest matches standalone digest on unaligned buffers");
+                free(sbuf);
+                free(dbuf);
+            }
+        }
+    }
+
+    /* Every single byte position in the 16 KiB page must affect the digest. */
+    for (i = 0u; i < AGXW_SHADOW_DIGEST_PAGE_BYTES; i++) {
+        page[i] ^= (unsigned char)(1u << (i & 7u));
+        agxw_shadow_page_digest_16k(page, d1);
+        if (agxw_shadow_page_digest_equal(d0, d1)) {
+            printf("agxw-memory: FAIL: shadow digest missed bit flip at byte %zu\n",
+                   i);
+            free(page);
+            exit(1);
+        }
+        page[i] ^= (unsigned char)(1u << (i & 7u));
+    }
+    agxw_shadow_page_digest_16k(page, d1);
+    check(agxw_shadow_page_digest_equal(d0, d1) == 1,
+          "shadow digest restores original value after flipping every byte back");
+    free(page);
+}
+
 int main(void)
 {
     test_native_page_span();
     test_native_page_cover();
     test_shadow_copy_epoch();
+    test_shadow_page_digest_16k();
     test_vulkan_bo();
     test_allocation_policy();
     test_sparse_shadow_policy();

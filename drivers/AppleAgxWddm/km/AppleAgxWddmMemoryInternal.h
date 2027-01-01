@@ -18,6 +18,7 @@
 #include "agxw_agx3_boot.h"
 
 #include "agxw_dma_copy.h"
+#include "agxw_shadow_digest.h"
 
 #define AGXW_ALLOCATION_POOL_TAG 'AWGA'
 #define AGXW_RESOURCE_POOL_TAG   'RWGA'
@@ -223,6 +224,16 @@ typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
     struct _AGXW_ALLOCATION_FALLBACK_RECORD *DeferredReleaseNext;
     BOOLEAN DeferredReleasePending;
     BOOLEAN TransactionReserve;
+    /* Private-allocation (Plan.shareable == 0u) 16 KiB shadow content digest
+     * used to elide unmodified GPU->CPU copy-out on completion.  Always kept
+     * FALSE for shareable allocations so sibling aliases on a shared physical
+     * slab can never skip copy-out against a stale per-record digest.
+     * ShadowSourceDiverged is set whenever shadow backing may differ from CPU
+     * source (e.g., failed copy-out or unverified direct backing write) and
+     * suppresses lazy acquire-time digesting until a full sync proves them equal. */
+    BOOLEAN ShadowDigestValid;
+    BOOLEAN ShadowSourceDiverged;
+    uint64_t ShadowDigest[2];
 } AGXW_ALLOCATION_FALLBACK_RECORD,
     *PAGXW_ALLOCATION_FALLBACK_RECORD;
 
@@ -656,7 +667,8 @@ NTSTATUS AgxwMemoryCopySourceIntoShadowLocked(
     PAGXW_ADAPTER Adapter,
     const AGXW_ALLOCATION_SOURCE_ALIAS *Alias,
     const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES],
-    PAGXW_KERNEL_ALLOCATION Backing);
+    PAGXW_KERNEL_ALLOCATION Backing,
+    _Out_writes_opt_(2) uint64_t OutDigest[2]);
 NTSTATUS AgxwMemoryCopySourceToShadowPageLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     SIZE_T PageIndex);
@@ -809,6 +821,21 @@ static __forceinline VOID AgxwShadowCleanPageNoDsb(const VOID *Ptr)
 #endif
 }
 
+static __forceinline VOID AgxwShadowPageDigest16K(
+    const VOID *Ptr,
+    uint64_t Out[2])
+{
+    agxw_shadow_page_digest_16k(Ptr, Out);
+}
+
+static __forceinline VOID AgxwShadowCopyAndDigest16K(
+    PUCHAR Dst,
+    const UCHAR *Src,
+    uint64_t Out[2])
+{
+    agxw_shadow_copy_and_digest_16k(Dst, Src, Out);
+}
+
 static __forceinline VOID AgxwShadowCopySlice(
     const UCHAR *SourceMapping,
     const AGXW_SHADOW_COPY_IN_ITEM *Items,
@@ -819,11 +846,24 @@ static __forceinline VOID AgxwShadowCopySlice(
     ULONG i;
 
     for (i = Start; i < End; i++) {
+        PAGXW_ALLOCATION alloc = Items[i].Allocation;
+        SIZE_T page_index = Items[i].PageIndex;
+        PAGXW_ALLOCATION_FALLBACK_RECORD rec =
+            &alloc->FallbackRecords[page_index];
         PAGXW_KERNEL_ALLOCATION backing = AgxwMemoryShadowBackingAt(
-            Items[i].Allocation, Items[i].PageIndex);
+            alloc, page_index);
         const UCHAR *src_page =
             SourceMapping + (SIZE_T)i * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE;
-        AgxwShadowCopy16K((PUCHAR)backing->CpuAddress, src_page);
+        if (alloc->Plan.shareable == 0u &&
+            backing->Size >= NTASI_AGX_BO_UAT_PAGE_SIZE) {
+            AgxwShadowCopyAndDigest16K(
+                (PUCHAR)backing->CpuAddress, src_page, rec->ShadowDigest);
+            rec->ShadowDigestValid = TRUE;
+        } else {
+            AgxwShadowCopy16K((PUCHAR)backing->CpuAddress, src_page);
+            rec->ShadowDigestValid = FALSE;
+        }
+        rec->ShadowSourceDiverged = FALSE;
 #if defined(_M_ARM64) && defined(_KERNEL_MODE)
         if (!SkipClean && backing->CacheType == MmCached)
             AgxwShadowCleanPageNoDsb(backing->CpuAddress);

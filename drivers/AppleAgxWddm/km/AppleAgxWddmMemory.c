@@ -2125,6 +2125,8 @@ static VOID AgxwMemoryCopyShadowBytesCommittedLocked(
     KeMemoryBarrier();
     AgxwMemorySourceAliasUnmapLocked(
         Adapter, &Record->Alias, source_mapping, 0u);
+    Record->ShadowDigestValid = FALSE;
+    Record->ShadowSourceDiverged = FALSE;
     (VOID)InterlockedExchangeAdd64(
         &Adapter->AllocationShadowCopyOutBytes,
         (LONG64)NTASI_AGX_BO_UAT_PAGE_SIZE);
@@ -2135,6 +2137,10 @@ static VOID AgxwMemoryFallbackReleaseCommittedLocked(
 {
     AgxwMemorySourceAliasRelease(&Record->Alias);
     RtlZeroMemory(&Record->Page, sizeof(Record->Page));
+    Record->ShadowDigestValid = FALSE;
+    Record->ShadowSourceDiverged = FALSE;
+    Record->ShadowDigest[0] = 0u;
+    Record->ShadowDigest[1] = 0u;
     Record->LastCopyInSyncEpoch = 0u;
     Record->UatLeafRefCount = 0u;
     (VOID)InterlockedExchange(&Record->DisplayReferenceCount, 0);
@@ -2241,11 +2247,24 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
                     0x41575832u, (ULONG_PTR)old_record,
                     (ULONG_PTR)publish_record, index);
             }
-            RtlCopyMemory(
-                old_record->Backing.CpuAddress,
-                (PUCHAR)adapter->AllocationLeafTransactionStaging +
-                    (SIZE_T)index * NTASI_AGX_BO_UAT_PAGE_SIZE,
-                NTASI_AGX_BO_UAT_PAGE_SIZE);
+            {
+                const UCHAR *staging_page =
+                    (const UCHAR *)adapter->AllocationLeafTransactionStaging +
+                    (SIZE_T)index * NTASI_AGX_BO_UAT_PAGE_SIZE;
+                RtlCopyMemory(
+                    old_record->Backing.CpuAddress,
+                    staging_page,
+                    NTASI_AGX_BO_UAT_PAGE_SIZE);
+                if (old_record->Allocation->Plan.shareable == 0u &&
+                    old_record->Backing.Size >= NTASI_AGX_BO_UAT_PAGE_SIZE) {
+                    AgxwShadowPageDigest16K(
+                        staging_page, old_record->ShadowDigest);
+                    old_record->ShadowDigestValid = TRUE;
+                } else {
+                    old_record->ShadowDigestValid = FALSE;
+                }
+                old_record->ShadowSourceDiverged = FALSE;
+            }
             if (old_record->Backing.CacheType == MmCached) {
                 if (!AgxwSkipDirectFlush(adapter))
                     AgxwCleanInvalDcachePoc(
@@ -2272,11 +2291,22 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
              * When joining an already-live shared UMA slab, preserve its live
              * GPU bytes without overwriting from stale source PFNs. */
             if (!plan->SharedAliasExisting) {
+                const UCHAR *staging_page =
+                    (const UCHAR *)adapter->AllocationLeafTransactionStaging +
+                    (SIZE_T)index * NTASI_AGX_BO_UAT_PAGE_SIZE;
                 RtlCopyMemory(
                     publish_record->Backing.CpuAddress,
-                    (PUCHAR)adapter->AllocationLeafTransactionStaging +
-                        (SIZE_T)index * NTASI_AGX_BO_UAT_PAGE_SIZE,
+                    staging_page,
                     NTASI_AGX_BO_UAT_PAGE_SIZE);
+                if (publish_record->Allocation->Plan.shareable == 0u &&
+                    publish_record->Backing.Size >= NTASI_AGX_BO_UAT_PAGE_SIZE) {
+                    AgxwShadowPageDigest16K(
+                        staging_page, publish_record->ShadowDigest);
+                    publish_record->ShadowDigestValid = TRUE;
+                } else {
+                    publish_record->ShadowDigestValid = FALSE;
+                }
+                publish_record->ShadowSourceDiverged = FALSE;
                 if (publish_record->Backing.CacheType == MmCached) {
                     if (!AgxwSkipDirectFlush(adapter))
                         AgxwCleanInvalDcachePoc(
@@ -2286,6 +2316,9 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
                     KeFlushIoBuffers(publish_record->Backing.Mdl, FALSE, TRUE);
                 }
                 KeMemoryBarrier();
+            } else {
+                publish_record->ShadowDigestValid = FALSE;
+                publish_record->ShadowSourceDiverged = FALSE;
             }
             if (publish_record->Allocation->Plan.sparse_shadow != 0u &&
                 agxw_shadow_backing_transition(
@@ -2897,11 +2930,20 @@ NTSTATUS AgxwFlushShadowCopyInQueueLocked(PAGXW_ADAPTER Adapter)
         }
         rec = &alloc->FallbackRecords[page_index];
         backing = AgxwMemoryShadowBackingAt(alloc, page_index);
-        status = AgxwMemoryCopySourceIntoShadowLocked(
-            Adapter, &rec->Alias, rec->Page.source_pa, backing);
-        if (!NT_SUCCESS(status)) {
-            AgxwClearShadowCopyInEpochsLocked(items, i, count);
-            return status;
+        {
+            BOOLEAN compute_digest =
+                (alloc->Plan.shareable == 0u &&
+                 backing != NULL &&
+                 backing->Size >= NTASI_AGX_BO_UAT_PAGE_SIZE);
+            status = AgxwMemoryCopySourceIntoShadowLocked(
+                Adapter, &rec->Alias, rec->Page.source_pa, backing,
+                compute_digest ? rec->ShadowDigest : NULL);
+            if (!NT_SUCCESS(status)) {
+                AgxwClearShadowCopyInEpochsLocked(items, i, count);
+                return status;
+            }
+            rec->ShadowDigestValid = compute_digest;
+            rec->ShadowSourceDiverged = FALSE;
         }
         (VOID)InterlockedIncrement64(
             &Adapter->AllocationShadowCopyInUniquePages);
@@ -3020,12 +3062,23 @@ NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
             __dsb(_ARM64_BARRIER_SY);
         const BOOLEAN skip_clean = AgxwSkipDirectFlush(Adapter);
         for (SIZE_T p = 0u; p < run; p++) {
+            PAGXW_ALLOCATION_FALLBACK_RECORD rec =
+                &Allocation->FallbackRecords[index + p];
             PAGXW_KERNEL_ALLOCATION b =
                 AgxwMemoryShadowBackingAt(Allocation, index + p);
-            AgxwShadowCopy16K(
-                (PUCHAR)b->CpuAddress,
+            const UCHAR *src_page =
                 (const UCHAR *)batch.Mapping +
-                    p * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE);
+                p * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE;
+            if (Allocation->Plan.shareable == 0u &&
+                b->Size >= NTASI_AGX_BO_UAT_PAGE_SIZE) {
+                AgxwShadowCopyAndDigest16K(
+                    (PUCHAR)b->CpuAddress, src_page, rec->ShadowDigest);
+                rec->ShadowDigestValid = TRUE;
+            } else {
+                AgxwShadowCopy16K((PUCHAR)b->CpuAddress, src_page);
+                rec->ShadowDigestValid = FALSE;
+            }
+            rec->ShadowSourceDiverged = FALSE;
             if (!skip_clean && b->CacheType == MmCached)
                 AgxwShadowCleanPageNoDsb(b->CpuAddress);
         }
@@ -3035,6 +3088,10 @@ NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
             KeFlushIoBuffers(batch.Alias.Mdl, FALSE, TRUE);
         KeMemoryBarrier();
         RtlCopyMemory(batch.BackingMapping, batch.Mapping, byte_count);
+        for (SIZE_T p = 0u; p < run; p++) {
+            Allocation->FallbackRecords[index + p].ShadowDigestValid = FALSE;
+            Allocation->FallbackRecords[index + p].ShadowSourceDiverged = FALSE;
+        }
         KeMemoryBarrier();
         if (batch.BackingAlias.CacheType == MmCached)
             KeFlushIoBuffers(batch.BackingMdl, FALSE, TRUE);
@@ -3822,6 +3879,9 @@ static VOID AgxwDetachAllocationSourceAliasesLocked(
                 AgxwAllocationSourcePagesMapped(
                     Adapter, Allocation, rec->Page.source_pa)) {
                 AgxwMemoryCopyShadowBytesCommittedLocked(Adapter, rec);
+            } else {
+                rec->ShadowDigestValid = FALSE;
+                rec->ShadowSourceDiverged = TRUE;
             }
             rec->Page.gpu_dirty = 0u;
             (VOID)InterlockedDecrement(&Adapter->AllocationShadowDirtyPages);
@@ -6108,6 +6168,10 @@ NTSTATUS AgxwCopyAllocationShadowReferenceRunForCpuLocked(
     }
     KeMemoryBarrier();
     AgxwMemorySourceAliasBatchUnmapLocked(&batch);
+    for (SIZE_T p = 0u; p < run; p++) {
+        allocation->FallbackRecords[first_page + p].ShadowDigestValid = FALSE;
+        allocation->FallbackRecords[first_page + p].ShadowSourceDiverged = FALSE;
+    }
     (VOID)InterlockedExchangeAdd64(
         &Adapter->AllocationShadowCopyOutBytes, (LONG64)byte_count);
     return STATUS_SUCCESS;
@@ -6302,6 +6366,12 @@ static NTSTATUS AgxwMemoryCopyPrimaryIntoFallbackBackingLocked(
             KeMemoryBarrier();
             RtlCopyMemory(
                 batch.BackingCpuAddress, batch.Mapping, bytes);
+            for (SIZE_T p = 0u; p < run; p++) {
+                Allocation->FallbackRecords[page_index + p].ShadowDigestValid =
+                    FALSE;
+                Allocation->FallbackRecords[page_index + p].ShadowSourceDiverged =
+                    FALSE;
+            }
             KeFlushIoBuffers(batch.BackingMdl, FALSE, TRUE);
             KeMemoryBarrier();
             AgxwMemorySourceAliasBatchUnmapLocked(&batch);
@@ -6324,6 +6394,8 @@ static NTSTATUS AgxwMemoryCopyPrimaryIntoFallbackBackingLocked(
         RtlCopyMemory(
             record->Backing.CpuAddress, source_mapping,
             NTASI_AGX_BO_UAT_PAGE_SIZE);
+        record->ShadowDigestValid = FALSE;
+        record->ShadowSourceDiverged = FALSE;
         KeFlushIoBuffers(record->Backing.Mdl, FALSE, TRUE);
         KeMemoryBarrier();
         AgxwMemorySourceAliasUnmapLocked(
