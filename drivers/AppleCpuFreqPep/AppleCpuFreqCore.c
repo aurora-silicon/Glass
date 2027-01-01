@@ -1828,7 +1828,14 @@ typedef struct _APPLE_CPUFREQ_PMGR_SLOT {
     uint32_t State0;
     const uint8_t *OppVal[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
     uint32_t OppSize[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
+    const uint8_t *VoltVal[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
+    uint32_t VoltSize[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
 } APPLE_CPUFREQ_PMGR_SLOT;
+
+/* ADT record layouts of the PMP's fast die-temperature effort (/arm-io/pmp/iop-pmp-nub). */
+#define PTD_RANGE_RECORD_SIZE       32u     /* name at +16, 16 bytes */
+#define FAST_DIE_CE_RECORD_SIZE     44u     /* name at +28, 16 bytes */
+#define FAST_DIE_CE_NAME_OFFSET     28u
 
 typedef struct _APPLE_CPUFREQ_ADT_CPU_NODE {
     const char *NodePtr;
@@ -1851,7 +1858,56 @@ typedef struct _APPLE_CPUFREQ_PMGR_SCAN {
     APPLE_CPUFREQ_PMGR_SLOT Slots[2][2];
     APPLE_CPUFREQ_ADT_CPU_NODE CurCpu;
     uint64_t LiveCpuMask[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
+    bool HasFastDieEffort;          /* ptd-range lists FAST-DIE-CE */
+    const uint8_t *CeMap;           /* fast-die-ctrl-ce-map */
+    uint32_t CeMapSize;
 } APPLE_CPUFREQ_PMGR_SCAN;
+
+static void
+CpuFreqScanPmpNub(
+    APPLE_CPUFREQ_PMGR_SCAN *Scan,
+    const char *PropName,
+    const uint8_t *PropVal,
+    uint32_t PropSize)
+{
+    uint32_t off;
+
+    if (AppleAdtStrEq(PropName, 32u, "fast-die-ctrl-ce-map")) {
+        if (Scan->CeMap == NULL) {
+            Scan->CeMap = PropVal;
+            Scan->CeMapSize = PropSize;
+        }
+    } else if (AppleAdtStrEq(PropName, 32u, "ptd-range")) {
+        for (off = 0u; off + PTD_RANGE_RECORD_SIZE <= PropSize; off += PTD_RANGE_RECORD_SIZE) {
+            if (AppleAdtStrEq((const char *)PropVal + off + 16u, 16u, "FAST-DIE-CE"))
+                Scan->HasFastDieEffort = true;
+        }
+    }
+}
+
+/* True when Name is Want without its "-sram" ending: the cluster's own supply. */
+static bool
+IsCoreSupplyOf(const char *Name, const char *Want)
+{
+    static const char kEnd[] = "-sram";
+    uint32_t len = 0u;
+    uint32_t i;
+
+    while (len < 32u && Want[len] != '\0')
+        len++;
+    if (len <= sizeof(kEnd) - 1u || len >= 32u)
+        return false;
+    len -= (uint32_t)sizeof(kEnd) - 1u;
+    for (i = 0u; i < sizeof(kEnd); i++) {
+        if (Want[len + i] != kEnd[i])
+            return false;
+    }
+    for (i = 0u; i < len; i++) {
+        if (Name[i] != Want[i])
+            return false;
+    }
+    return Name[len] == '\0';
+}
 
 static void
 CpuFreqCommitAdtCpuNode(APPLE_CPUFREQ_PMGR_SCAN *Scan)
@@ -1984,6 +2040,12 @@ CpuFreqPmgrScanCallback(
     if (scan->CurCpu.NodePtr != NULL)
         CpuFreqCommitAdtCpuNode(scan);
 
+    if (depth == 3u && CpuFreqIsArmIoNode(path[1], pathLen[1]) &&
+        AppleAdtHasPrefix(path[2], pathLen[2], "pmp") &&
+        AppleAdtHasPrefix(path[3], pathLen[3], "iop-pmp")) {
+        CpuFreqScanPmpNub(scan, propName, propVal, propSize);
+        return 1;
+    }
     {
         uint32_t dieIdx = 0u;
         if (depth != 2u || !CpuFreqArmIoDieIndex(path[1], pathLen[1], &dieIdx) || dieIdx >= 2u)
@@ -2019,6 +2081,9 @@ CpuFreqPmgrScanCallback(
         if (want != NULL && slot->OppVal[i] == NULL && AppleAdtStrEq(propName, 32u, want)) {
             slot->OppVal[i] = propVal;
             slot->OppSize[i] = propSize;
+        } else if (want != NULL && slot->VoltVal[i] == NULL && IsCoreSupplyOf(propName, want)) {
+            slot->VoltVal[i] = propVal;
+            slot->VoltSize[i] = propSize;
         }
     }
     return 1;
@@ -2163,6 +2228,102 @@ ApplyAdtOppToDomain(
     return true;
 }
 
+/*
+ * Match an ADT fast-die-ctrl-ce-map cluster name (e.g. "EACC", "PACC0", "PACC1",
+ * "PACC_ANE", "MACC0", "MACC1") against a profile domain name ("ECPU0", "PCPU0",
+ * "PCPU1", "MCPU0", "MCPU1"). Prevents lane/cluster inversion (FD-3).
+ */
+static bool
+FastDieCeMatchesDomain(const uint8_t Name[16], const APPLE_CPUFREQ_DOMAIN_DESC *Dom)
+{
+    char kind;
+    char domDigit = '\0';
+    size_t k;
+
+    if (Dom == NULL || Dom->Name == NULL || Dom->Name[0] == '\0')
+        return false;
+    kind = Dom->Name[0];
+    if (kind != 'E' && kind != 'P' && kind != 'M')
+        return false;
+    if (Name[0] != (uint8_t)kind || Name[1] != 'A' || Name[2] != 'C' || Name[3] != 'C')
+        return false;
+    for (k = 0u; Dom->Name[k] != '\0'; k++) {
+        if (Dom->Name[k] >= '0' && Dom->Name[k] <= '9')
+            domDigit = Dom->Name[k];
+    }
+    if (Name[4] >= '0' && Name[4] <= '9')
+        return domDigit != '\0' && (char)Name[4] == domDigit;
+    if (Name[4] == '\0' || Name[4] == '_')
+        return domDigit == '\0' || domDigit == '0';
+    return false;
+}
+
+/* Fill Out->FastDie, or leave it absent (FD-3, FD-4). Runs after the OPP ladders are resolved. */
+static void
+ResolveFastDie(
+    APPLE_CPUFREQ_RESOLVED_PROFILE *Out,
+    const APPLE_CPUFREQ_PMGR_SCAN *Scan,
+    const APPLE_CPUFREQ_PMGR_SLOT *const ChosenSlots[APPLE_CPUFREQ_CORE_MAX_DOMAINS])
+{
+    const APPLE_CPUFREQ_SOC_PROFILE *prof = &Out->Profile;
+    APPLE_CPUFREQ_FAST_DIE *fd = &Out->FastDie;
+    uint32_t i;
+    uint32_t s;
+
+    _Static_assert(APPLE_CPUFREQ_FAST_DIE_MAX_LANES == APPLE_CPUFREQ_CORE_MAX_DOMAINS,
+                   "FastDie lane table must match domain table size");
+
+    if (!Scan->HasFastDieEffort || prof->DomainCount == 0u ||
+        prof->DomainCount > APPLE_CPUFREQ_FAST_DIE_MAX_LANES ||
+        Out->AdtOppDomainMask != (1u << prof->DomainCount) - 1u)
+        return;
+
+    /* One lane per domain, in the same order (EACC/PACC0/PACC1/PACC_ANE/MACC0/MACC1). */
+    if (Scan->CeMap == NULL ||
+        Scan->CeMapSize != prof->DomainCount * FAST_DIE_CE_RECORD_SIZE)
+        return;
+    for (i = 0u; i < prof->DomainCount; i++) {
+        const uint8_t *name = Scan->CeMap + i * FAST_DIE_CE_RECORD_SIZE + FAST_DIE_CE_NAME_OFFSET;
+        if (!FastDieCeMatchesDomain(name, &prof->Domains[i]))
+            return;
+    }
+
+    for (i = 0u; i < prof->DomainCount; i++) {
+        const APPLE_CPUFREQ_DOMAIN_DESC *d = &prof->Domains[i];
+        const APPLE_CPUFREQ_PMGR_SLOT *slot = ChosenSlots[i];
+        uint32_t state0;
+
+        if (slot == NULL)
+            return;
+        state0 = slot->HasState0 ? slot->State0 : d->AdtState0Default;
+
+        if (slot->VoltVal[i] != NULL) {
+            /* Same rows as the OPP table; the second word is the supply in mV. */
+            if (slot->VoltSize[i] != slot->OppSize[i])
+                return;
+            for (s = d->MinState; s <= d->MaxState; s++) {
+                uint32_t mv = AppleAdtRd32(slot->VoltVal[i] + (s - state0) * 8u + 4u);
+
+                if (mv < 300u || mv > 2000u || Out->StateMhzStorage[i][s] == 0u)
+                    return;
+                fd->StatePower[i][s] = (uint64_t)Out->StateMhzStorage[i][s] * mv * mv;
+            }
+        } else {
+            /* When core supply table is absent (e.g. T6050 voltage-states22/23),
+             * use frequency as monotonic power proxy (matching Linux apple-soc-cpufreq.c). */
+            for (s = d->MinState; s <= d->MaxState; s++) {
+                uint32_t mhz = Out->StateMhzStorage[i][s];
+
+                if (mhz == 0u)
+                    return;
+                fd->StatePower[i][s] = (uint64_t)mhz;
+            }
+        }
+    }
+
+    fd->Present = true;
+}
+
 bool
 AppleCpuFreqResolveProfileFromAdt(
     uint32_t ChipId,
@@ -2212,6 +2373,7 @@ AppleCpuFreqResolveProfileFromAdt(
         scan.Die1FirstDomain = CpuFreqDie1FirstDomain(&Out->Profile);
 
         if (AppleAdtWalkProps(AdtBuf, AdtSize, CpuFreqPmgrScanCallback, &scan)) {
+            const APPLE_CPUFREQ_PMGR_SLOT *chosenSlots[APPLE_CPUFREQ_CORE_MAX_DOMAINS] = { NULL };
             CpuFreqCommitAdtCpuNode(&scan);
             for (i = 0u; i < Out->Profile.DomainCount; i++) {
                 const APPLE_CPUFREQ_PMGR_SLOT *candidates[4];
@@ -2240,11 +2402,13 @@ AppleCpuFreqResolveProfileFromAdt(
                     if (ApplyAdtOppToDomain(&Out->Profile.Domains[i],
                                             Out->StateMhzStorage[i],
                                             candidates[c], i)) {
+                        chosenSlots[i] = candidates[c];
                         Out->AdtOppDomainMask |= (1u << i);
                         break;
                     }
                 }
             }
+            ResolveFastDie(Out, &scan, chosenSlots);
         }
     }
 
@@ -3045,6 +3209,156 @@ AppleCpuFreqThermalInit(
             ? Profile->Domains[i].ThermalMaxState[AppleCpuFreqThermalNormal]
             : 0u;
     }
+    State->FastDie = NULL;
+    for (i = 0; i < APPLE_CPUFREQ_FAST_DIE_MAX_LANES; i++)
+        State->FastDieMax[i] = 0u;
+    State->FastDieRising = false;
+    State->FastDieEffort = 0u;
+    State->FastDieStamp = 0u;
+    State->FastDieAnswerMs = 0u;
+    State->FastDieNewsMs = 0u;
+    State->FastDiePublications = 0u;
+    State->FastDieLosses = 0u;
+}
+
+void
+AppleCpuFreqThermalUseFastDie(
+    APPLE_CPUFREQ_THERMAL_STATE *State,
+    const APPLE_CPUFREQ_FAST_DIE *FastDie)
+{
+    uint32_t i;
+
+    if (State == NULL || State->Profile == NULL)
+        return;
+    State->FastDie = (FastDie != NULL && FastDie->Present) ? FastDie : NULL;
+    for (i = 0u; State->FastDie != NULL && i < State->Profile->DomainCount; i++)
+        State->FastDieMax[i] = State->Profile->Domains[i].MaxState;
+}
+
+uint32_t
+AppleCpuFreqFastDieState(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    const APPLE_CPUFREQ_FAST_DIE *FastDie,
+    uint32_t Domain,
+    uint32_t Effort)
+{
+    const APPLE_CPUFREQ_DOMAIN_DESC *d = &Profile->Domains[Domain];
+    uint64_t budget;
+    uint32_t best = d->MinState;
+    uint32_t s;
+
+    if (Effort == 0u)
+        return d->MaxState;
+    if (Effort > APPLE_CPUFREQ_FAST_DIE_EFFORT_MAX)
+        Effort = APPLE_CPUFREQ_FAST_DIE_EFFORT_MAX;
+    budget = FastDie->StatePower[Domain][d->MaxState] *
+             (APPLE_CPUFREQ_FAST_DIE_EFFORT_MAX - Effort) / APPLE_CPUFREQ_FAST_DIE_EFFORT_MAX;
+    for (s = d->MinState; s <= d->MaxState; s++) {
+        if ((d->SkipStateMask & (1u << s)) == 0u && FastDie->StatePower[Domain][s] <= budget)
+            best = s;
+    }
+    return best;
+}
+
+bool
+AppleCpuFreqFastDieWanted(const APPLE_CPUFREQ_THERMAL_STATE *State)
+{
+    if (State == NULL || State->FastDie == NULL)
+        return false;
+    return State->LastDieDeciC >= APPLE_CPUFREQ_FAST_DIE_WATCH_DECIC ||
+           AppleCpuFreqFastDieBusy(State);
+}
+
+bool
+AppleCpuFreqFastDieBusy(const APPLE_CPUFREQ_THERMAL_STATE *State)
+{
+    return State != NULL && (State->FastDieEffort != 0u || State->FastDieRising);
+}
+
+/* One usable state up from State, at most to Limit. */
+static uint32_t
+NextStateUp(const APPLE_CPUFREQ_DOMAIN_DESC *Desc, uint32_t State, uint32_t Limit)
+{
+    do {
+        State++;
+    } while (State < Limit && (Desc->SkipStateMask & (1u << State)) != 0u);
+    return State < Limit ? State : Limit;
+}
+
+/* The SMC step's ceilings, lowered by the PMP's own (FD-1). Returns true when any changed. */
+static bool
+ThermalApply(APPLE_CPUFREQ_THERMAL_STATE *State)
+{
+    bool changed = false;
+    uint32_t i;
+
+    for (i = 0u; i < State->Profile->DomainCount; i++) {
+        uint32_t limit = State->Profile->Domains[i].ThermalMaxState[State->Level];
+
+        if (State->FastDie != NULL && State->FastDieMax[i] < limit)
+            limit = State->FastDieMax[i];
+        if (State->MaxState[i] != limit) {
+            State->MaxState[i] = limit;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+bool
+AppleCpuFreqFastDieUpdate(
+    APPLE_CPUFREQ_THERMAL_STATE *State,
+    const APPLE_CPUFREQ_FAST_DIE_SAMPLE *Sample,
+    uint64_t NowMs)
+{
+    bool answer;
+    bool keep;
+    uint32_t i;
+
+    if (State == NULL || State->Profile == NULL || State->FastDie == NULL || Sample == NULL)
+        return false;
+
+    answer = Sample->Answer == AppleCpuFreqFastDieAnswer && Sample->Stamp != 0u;    /* FD-8 */
+    if (answer) {
+        if (State->FastDieStamp != 0u && Sample->Stamp != State->FastDieStamp) {
+            State->FastDieEffort = Sample->Effort;
+            State->FastDieNewsMs = NowMs;
+            State->FastDiePublications++;
+        }
+        State->FastDieStamp = Sample->Stamp;
+        State->FastDieAnswerMs = NowMs;
+        keep = State->LastDieDeciC >= APPLE_CPUFREQ_FAST_DIE_WATCH_DECIC ||     /* FD-6 */
+               NowMs - State->FastDieNewsMs <= APPLE_CPUFREQ_FAST_DIE_STALE_MS;
+    } else {
+        keep = (Sample->Answer == AppleCpuFreqFastDieAnswer ||
+                Sample->Answer == AppleCpuFreqFastDieNoAnswer) &&
+               NowMs - State->FastDieAnswerMs <= APPLE_CPUFREQ_FAST_DIE_STALE_MS;
+        if (!keep)
+            State->FastDieStamp = 0u;
+    }
+    if (!keep) {    /* FD-2 */
+        if (State->FastDieEffort != 0u && Sample->Answer != AppleCpuFreqFastDieNotAsked)
+            State->FastDieLosses++;
+        State->FastDieEffort = 0u;
+    }
+
+    State->FastDieRising = false;
+    for (i = 0u; i < State->Profile->DomainCount && i < APPLE_CPUFREQ_FAST_DIE_MAX_LANES; i++) {
+        const APPLE_CPUFREQ_DOMAIN_DESC *d = &State->Profile->Domains[i];
+        uint32_t laneEffort = (i < 4u) ? ((State->FastDieEffort >> (i * 8u)) & 0xFFu) : 0u;
+        uint32_t next = AppleCpuFreqFastDieState(State->Profile, State->FastDie, i, laneEffort);
+
+        if (next > State->FastDieMax[i] && keep) {  /* FD-7; without the PMP the SMC steps rule */
+            uint32_t up = answer ? NextStateUp(d, State->FastDieMax[i], next)
+                                 : State->FastDieMax[i];
+
+            if (up != next)
+                State->FastDieRising = true;
+            next = up;
+        }
+        State->FastDieMax[i] = next;
+    }
+    return ThermalApply(State);
 }
 
 bool
@@ -3056,7 +3370,6 @@ AppleCpuFreqThermalUpdate(
     const APPLE_CPUFREQ_THERMAL_CFG *cfg;
     APPLE_CPUFREQ_THERMAL_LEVEL prev;
     APPLE_CPUFREQ_THERMAL_LEVEL next;
-    uint32_t i;
 
     if (State == NULL || State->Profile == NULL)
         return false;
@@ -3097,8 +3410,7 @@ AppleCpuFreqThermalUpdate(
     }
 
     State->Level = next;
-    for (i = 0; i < State->Profile->DomainCount; i++)
-        State->MaxState[i] = State->Profile->Domains[i].ThermalMaxState[next];
+    (void)ThermalApply(State);
     return next != prev;
 }
 

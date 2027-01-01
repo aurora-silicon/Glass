@@ -37,5 +37,15 @@ int main(void) {
                d.MaximumState, d.MaxMhz, d.ThermalMaxState,
                (unsigned long long)d.Requests, (unsigned long long)d.Failures);
     }
+    if (br >= sizeof(st)) {
+        static const char *const kState[] = {
+            "off, or not usable in the ADT", "not asked, or no answer", "no limit asked for", "limiting",
+        };
+        printf("  PMP die limit: %s; effort", st.FastDieState < 4 ? kState[st.FastDieState] : "?");
+        for (ULONG i = 0; i < st.Domains && i < 4; i++)
+            printf(" %lu", (st.FastDieEffort >> (i * 8)) & 0xFF);
+        printf(" of 255, samples=%lu published=%lu lost=%lu failed=%lu\n",
+               st.FastDieSamples, st.FastDiePublications, st.FastDieLosses, st.FastDieFailures);
+    }
     return 0;
 }

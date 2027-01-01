@@ -55,7 +55,7 @@ static const struct apple_pmp_soc_profile g_soc_profiles[] = {
     { 0x6021u, "t6021", false, 36u, false, false, false, false, true,  false, false, true,  true,  true,  false, 3u, 3u, 0u, false, APPLE_PMP_AGX_T602X_RTKIT_VOTE },
     { 0x6022u, "t6022", false, 36u, false, false, false, false, true,  false, false, true,  true,  true,  false, 3u, 3u, 0u, false, APPLE_PMP_AGX_T602X_RTKIT_VOTE },
     /* M3 (T8122) */
-    { 0x8122u, "t8122", false, 36u, false, false, false, false, true,  false, false, true,  false, false, true,  2u, 4u, 0u, false, APPLE_PMP_AGX_GENERIC_PTD },
+    { 0x8122u, "t8122", false, 36u, false, false, false, false, true,  false, false, true,  false, false, true,  2u, 4u, 2u, false, APPLE_PMP_AGX_GENERIC_PTD },
     /* M3 Pro (T6030) */
     { 0x6030u, "t6030", false, 42u, false, false, true,  true,  false, false, false, true,  false, false, true,  2u, 4u, 2u, true,  APPLE_PMP_AGX_T6030_RTKIT_AND_PTD },
     /* M3 Max / Ultra (T6031 / T6034 / T6032) */
