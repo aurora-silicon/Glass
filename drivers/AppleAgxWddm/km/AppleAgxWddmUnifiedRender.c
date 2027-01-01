@@ -624,6 +624,7 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG ThermalEffortCap;
     volatile LONG ThermalPstateCap;   /* 0=default, else x100 RegionC cap (e.g. 1000=P10) */
     volatile LONG ThermalPowerCapMw;  /* 0=default, else RegionC max power (mW) */
+    BOOLEAN SmcCooldown;              /* SMC worker only: the SMC's request to cool down held */
     volatile LONG LastActualPstate;   /* snapshot of actual_pstate during thermal load */
     KSPIN_LOCK ThermalCoolLock;
     PEX_TIMER ThermalCoolTimer;
@@ -2004,6 +2005,10 @@ static VOID AgxwG17rCloseSmcHandle(AGXW_G17R_STATE *St)
     AppleSmcClientClose(&St->SmcClient);
 }
 
+/* While the SMC's request to cool down holds: the lowest power limit agxw_boot_apply_pstate_cap()
+ * hands to the firmware.  Linux uses the lowest limit of its low-power profile. */
+#define AGXW_G17R_COOLDOWN_POWER_MW 3000u
+
 /* PASSIVE_LEVEL, DelayedWorkQueue worker only (serialized by SmcPollPending).
  * Keeps the AppleSmcGpio handle cached across 1 s polls and re-opens only when
  * NULL or after an IOCTL failure so neither completion nor submit threads stall. */
@@ -2015,6 +2020,7 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
     LONG gpuDc = 0, dieDc = 0, hotDc = 0, lvl;
     BOOLEAN gotGpu = FALSE, gotDie = FALSE, hasGpuDiode = FALSE;
     BOOLEAN gpuIoctlFail = FALSE, dieIoctlFail = FALSE;
+    BOOLEAN cooldown = FALSE, cooldownEnds = FALSE;
 
     if (St == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
@@ -2095,6 +2101,9 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
             AgxwG17rSmcFloatToScaled(bits, 10u, 5000u, &val))
             (VOID)InterlockedExchange(&St->SmcPowerDeciW, (LONG)val);
 
+        /* After the keys: their reads also bring in the SMC's log, where the request is. */
+        cooldown = AppleSmcClientCooldownMsLeft(&St->SmcClient) != 0u;
+
         gpuIoctlFail = anyIoctlFail;
         dieIoctlFail = FALSE;
         if (gpuIoctlFail || dieIoctlFail || (!gotGpu && !gotDie))
@@ -2105,7 +2114,10 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
         (VOID)InterlockedExchange(&St->GpuTempDeciC, gpuDc);
     if (gotDie)
         (VOID)InterlockedExchange(&St->DieTempDeciC, dieDc);
-    if (gotGpu || gotDie)
+    cooldownEnds = St->SmcCooldown && !cooldown;
+    St->SmcCooldown = cooldown;
+    /* A request counts even when no sensor answers, and so does its end. */
+    if (gotGpu || gotDie || cooldown || cooldownEnds)
     {
         BOOLEAN activeFans = (InterlockedCompareExchange(&St->SmcMaxFanRpm, 0, 0) > 0) ||
                              (St->Boot != NULL && St->Boot->config.is_g15c == 1u);
@@ -2179,6 +2191,10 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
             if (lvl == 1 && hotDc <= hWarm)
                 lvl = 0;
         }
+        /* The SMC asks for a cool-down: critical, whatever the sensors above say.  Afterwards the
+         * falling thresholds bring the level down to what the temperature asks for. */
+        if (cooldown)
+            lvl = 3;
         cap = caps[lvl];
         (VOID)InterlockedExchange(&St->ThermalLevel, lvl);
         (VOID)InterlockedExchange(&St->ThermalEffortCap, (LONG)cap);
@@ -2243,6 +2259,8 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
                     regVal != 0u)
                     pwrCap = regVal;
             }
+            if (cooldown)
+                pwrCap = AGXW_G17R_COOLDOWN_POWER_MW;
             (VOID)InterlockedExchange(&St->ThermalPstateCap, (LONG)pCap);
             (VOID)InterlockedExchange(&St->ThermalPowerCapMw, (LONG)pwrCap);
         }

@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static void check(bool cond, const char *what)
 {
@@ -66,10 +67,28 @@ static void test_float_bits_to_deci_c(void)
     check(AppleSmcFloatBitsToDeciC(0x43160000u, &dc) && dc == 1500, "150.0 C -> 1500");
 }
 
+static void test_cooldown_reply(void)
+{
+    APPLE_SMCGPIO_DIAG_OUT out;
+
+    memset(&out, 0, sizeof(out));
+    out.Data[0] = 0x30u;
+    out.Data[1] = 0x75u;
+    out.Data[4] = 7u;
+    check(APPLE_SMCGPIO_DIAG_GET_COOLDOWN == 11u, "GET_COOLDOWN function literal");
+    check(AppleSmcCooldownMsLeft(NULL) == 0u, "cool-down: no reply");
+    check(AppleSmcCooldownMsLeft(&out) == 0u, "cool-down: a reply without a size");
+    out.Size = 4u;
+    check(AppleSmcCooldownMsLeft(&out) == 0u, "cool-down: a short reply");
+    out.Size = APPLE_SMC_COOLDOWN_REPLY_SIZE;
+    check(AppleSmcCooldownMsLeft(&out) == 30000u, "cool-down: 30000 ms, little-endian");
+}
+
 int main(void)
 {
     test_abi_layout();
     test_float_bits_to_deci_c();
+    test_cooldown_reply();
     printf("common-smc: diag protocol ABI + float-to-deciC contract passed\n");
     return 0;
 }

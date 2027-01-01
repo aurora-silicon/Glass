@@ -89,6 +89,16 @@ static const GUID kAppleSmcInterfaceGuid = APPLE_SMC_INTERFACE_GUID_INIT;
  *   Key[0] == 2: read-only query of HDMI +5 V latch into Data[0..7].
  */
 #define APPLE_SMCGPIO_DIAG_SET_DP2HDMI_POWER 9u
+/*
+ * Added at version 3 (driver 0.7.16.0): has the SMC asked for a cool-down?
+ * Size = APPLE_SMC_COOLDOWN_REPLY_SIZE, little-endian in Data:
+ *   Data[0..3]: how many milliseconds the request still holds, 0 for none;
+ *   Data[4..7]: how many requests came since the driver started.
+ * An older driver refuses it with STATUS_INVALID_DEVICE_REQUEST.  Function 10 is left out: pull
+ * request #331 uses it.
+ */
+#define APPLE_SMCGPIO_DIAG_GET_COOLDOWN 11u
+#define APPLE_SMC_COOLDOWN_REPLY_SIZE 8u
 
 typedef struct _APPLE_SMCGPIO_DIAG_IN {
     uint32_t Version;  /* APPLE_SMCGPIO_DIAG_VERSION (2 accepted for v2 fns) */
@@ -119,6 +129,17 @@ typedef struct _APPLE_SMCGPIO_DIAG_OUT {
     uint8_t  KeyTypeCode[4];                    /* four ASCII, e.g. "ui16" */
     uint32_t KeyFlags;
 } APPLE_SMCGPIO_DIAG_OUT, *PAPPLE_SMCGPIO_DIAG_OUT;
+
+/* The milliseconds a GET_COOLDOWN reply says the request still holds; a reply of any other shape
+ * is no request. */
+APPLE_SMC_PROTO_INLINE uint32_t
+AppleSmcCooldownMsLeft(const APPLE_SMCGPIO_DIAG_OUT *Out)
+{
+    if (Out == NULL || Out->Size != APPLE_SMC_COOLDOWN_REPLY_SIZE)
+        return 0u;
+    return (uint32_t)Out->Data[0] | ((uint32_t)Out->Data[1] << 8) |
+           ((uint32_t)Out->Data[2] << 16) | ((uint32_t)Out->Data[3] << 24);
+}
 
 /*
  * Pure-integer IEEE-754 binary32 -> deci-Celsius (tenths of a degree C)

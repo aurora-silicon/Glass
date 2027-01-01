@@ -2105,6 +2105,26 @@ AppleSmcGpioFansReleaseAllLocked(
     AppleSmcGpioMaybeRelockFtstLocked(Context);
 }
 
+/*
+ * Take a request to cool down the SMC wrote in its log since the last look, and say how long the
+ * last one still holds.  The log is read with the answers to our own commands, so the request is
+ * seen at the next key read: at most a second away while the CPU driver polls.
+ */
+static UINT32
+AppleSmcGpioCooldownMsLeftLocked(
+    PAPPLE_SMCGPIO_CONTEXT Context
+    )
+{
+    ULONGLONG nowMs = KeQueryInterruptTime() / 10000ULL;
+
+    if (ntasi_smc_session_take_cooldown_request(&Context->Hw.Session) &&
+        ntasi_smc_cooldown_request(&Context->Cooldown, nowMs))
+        SMCGPIO_LOG(DPFLTR_WARNING_LEVEL,
+                    "the SMC asks for a cool-down (request %u): CPU and GPU slow down\n",
+                    Context->Cooldown.requests);
+    return ntasi_smc_cooldown_ms_left(&Context->Cooldown, nowMs);
+}
+
 static VOID
 AppleSmcGpioPublishThermalRegistryLocked(
     PAPPLE_SMCGPIO_CONTEXT Context,
@@ -2149,6 +2169,7 @@ AppleSmcGpioPublishThermalRegistryLocked(
     WRITE_REG_DWORD(L"FanFtstUnlocked", Context->FtstUnlocked ? 1u : 0u);
     WRITE_REG_DWORD(L"OverheatThresholdDeciC", NTASI_SMC_FAN_SHUTDOWN_DECIC);
     WRITE_REG_DWORD(L"OverheatTrips", Context->ThermalOverheatTrips);
+    WRITE_REG_DWORD(L"CooldownRequests", Context->Cooldown.requests);
 #undef WRITE_REG_DWORD
     WdfRegistryClose(key);
 }
@@ -2368,6 +2389,8 @@ AppleSmcGpioThermalPollOnce(
         }
     }
 
+    if (AppleSmcGpioCooldownMsLeftLocked(Context) != 0u)
+        *HotOut = TRUE; /* whatever our own sensors say */
     AppleSmcGpioPublishThermalRegistryLocked(Context, stateChanged);
     PollOut->read_ok = gotTemp != FALSE;
     PollOut->hot = *HotOut != FALSE;
@@ -2896,6 +2919,17 @@ AppleSmcGpioDiagIo(
         out.Size = 8u;
         RtlCopyMemory(out.Data + 0u, &hdmi5vWasOn, sizeof(uint32_t));
         RtlCopyMemory(out.Data + 4u, &was, sizeof(uint32_t));
+        break;
+    }
+
+    case APPLE_SMCGPIO_DIAG_GET_COOLDOWN: {
+        /* Says what is known; never starts a session or sends a command. */
+        uint32_t msLeft = AppleSmcGpioCooldownMsLeftLocked(Context);
+
+        out.Size = APPLE_SMC_COOLDOWN_REPLY_SIZE;
+        RtlCopyMemory(out.Data + 0u, &msLeft, sizeof(uint32_t));
+        RtlCopyMemory(out.Data + 4u, &Context->Cooldown.requests, sizeof(uint32_t));
+        status = STATUS_SUCCESS;
         break;
     }
 

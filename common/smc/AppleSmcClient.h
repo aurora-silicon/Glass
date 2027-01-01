@@ -20,6 +20,7 @@ typedef struct _APPLE_SMC_CLIENT {
     PFILE_OBJECT FileObject;
     PDEVICE_OBJECT DeviceObject;
     BOOLEAN Open;
+    BOOLEAN NoCooldown; /* this SMC driver does not know GET_COOLDOWN */
 } APPLE_SMC_CLIENT, *PAPPLE_SMC_CLIENT;
 
 static __inline VOID
@@ -112,6 +113,7 @@ AppleSmcClientOpen(
     }
 
     Client->Handle = handle;
+    Client->NoCooldown = FALSE;
     Client->Open = TRUE;
     return STATUS_SUCCESS;
 }
@@ -206,6 +208,29 @@ AppleSmcClientCallIrp(
         status = iosb.Status;
     }
     return status;
+}
+
+/*
+ * GET_COOLDOWN on an open client (KeepDevObj): the milliseconds for which the SMC's last request to
+ * cool down still holds, 0 for none or when the SMC driver cannot say.  A driver that does not know
+ * the function is asked once per open.
+ */
+static __inline ULONG
+AppleSmcClientCooldownMsLeft(_Inout_ PAPPLE_SMC_CLIENT Client)
+{
+    APPLE_SMCGPIO_DIAG_IN in;
+    APPLE_SMCGPIO_DIAG_OUT out;
+    NTSTATUS status;
+
+    if (Client == NULL || !Client->Open || Client->NoCooldown)
+        return 0u;
+    RtlZeroMemory(&in, sizeof(in));
+    in.Version = APPLE_SMCGPIO_DIAG_VERSION;
+    in.Function = APPLE_SMCGPIO_DIAG_GET_COOLDOWN;
+    status = AppleSmcClientCallIrp(Client->DeviceObject, Client->FileObject, &in, &out, 0u);
+    if (status == STATUS_INVALID_DEVICE_REQUEST)
+        Client->NoCooldown = TRUE;
+    return NT_SUCCESS(status) ? AppleSmcCooldownMsLeft(&out) : 0u;
 }
 
 /*

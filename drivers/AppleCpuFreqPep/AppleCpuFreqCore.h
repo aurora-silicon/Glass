@@ -191,6 +191,13 @@ uint32_t AppleCpuFreqDomainUnmanagedCap(
     const APPLE_CPUFREQ_SOC_PROFILE *Profile,
     uint32_t Domain);
 
+/* The ceiling while the SMC's request to cool down holds: state 2, the
+ * second-lowest entry of every chip's table, as in Linux.  On chips that never
+ * go below it that is MinState.  Steps over SkipStateMask. */
+uint32_t AppleCpuFreqDomainCooldownCap(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    uint32_t Domain);
+
 uint32_t AppleCpuFreqDomainIpcWeightPermille(
     const APPLE_CPUFREQ_SOC_PROFILE *Profile,
     uint32_t Domain);

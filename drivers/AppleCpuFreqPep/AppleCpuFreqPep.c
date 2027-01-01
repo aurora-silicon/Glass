@@ -133,6 +133,8 @@ static UNICODE_STRING gLinkName;
 /* Thermal state written only by the single passive thermal monitor thread. */
 static APPLE_CPUFREQ_THERMAL_STATE gThermal;
 static volatile LONG gThermalLevel = 0;
+/* The SMC asked for a cool-down and the request still holds (AppleSmcGpioCore.h). */
+static volatile LONG gCooldown = 0;
 static volatile LONG gDieDeciC = 0;
 static volatile LONG gSkinDeciC = 0;
 static volatile LONG gSmcPolls = 0;
@@ -771,15 +773,30 @@ ReadDomainCurrentState(ULONG DomainIndex)
     return (ULONG)InterlockedCompareExchange(&d->CurrentState, 0, 0);
 }
 
-/* The state ceiling in force: thermal cap, static LPM ceiling, and dynamic LPM power budget cap. */
+/* The thermal ceiling: the one our own sensors ask for, or the SMC's if that is lower. */
 static ULONG
-DomainCapState(ULONG DomainIndex)
+DomainThermalCapState(ULONG DomainIndex)
 {
     APPLE_PEP_DOMAIN *d = &gDomains[DomainIndex];
     ULONG cap = (ULONG)InterlockedCompareExchange(&d->ThermalMaxState, 0, 0);
 
     if (cap < d->MinState || cap > d->MaxState)
         cap = d->MaxState;
+    if (InterlockedCompareExchange(&gCooldown, 0, 0) != 0) {
+        ULONG cooldownCap = AppleCpuFreqDomainCooldownCap(gProfile, DomainIndex);
+        if (cooldownCap >= d->MinState && cooldownCap < cap)
+            cap = cooldownCap;
+    }
+    return cap;
+}
+
+/* The state ceiling in force: thermal cap, static LPM ceiling, and dynamic LPM power budget cap. */
+static ULONG
+DomainCapState(ULONG DomainIndex)
+{
+    APPLE_PEP_DOMAIN *d = &gDomains[DomainIndex];
+    ULONG cap = DomainThermalCapState(DomainIndex);
+
     if (InterlockedCompareExchange(&gLowPowerActive, 0, 0) != 0) {
         ULONG pcap = (ULONG)InterlockedCompareExchange(&d->PowerCapState, 0, 0);
         if (d->LpmMaxState >= d->MinState && d->LpmMaxState < cap)
@@ -1371,10 +1388,8 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
     }
     case PEP_NOTIFY_PPM_PERF_CONSTRAINTS: {
         PPEP_PPM_PERF_CONSTRAINTS p = (PPEP_PPM_PERF_CONSTRAINTS)Data;
-        ULONG thermal = (ULONG)InterlockedCompareExchange(&d->ThermalMaxState, 0, 0);
+        ULONG thermal = DomainThermalCapState(cpu->Domain);
         ULONG cap = DomainCapState(cpu->Domain);
-        if (thermal < d->MinState || thermal > d->MaxState)
-            thermal = d->MaxState;
         p->GuaranteedPerformanceLimit = AppleCpuFreqStatePerf(gProfile, cpu->Domain, cap);
         p->LimitReasons = ((thermal < d->MaxState) ? PERFORMANCE_LIMIT_THERMAL : 0u) |
                           ((cap < thermal) ? PERFORMANCE_LIMIT_POWER : 0u);
@@ -1679,6 +1694,20 @@ ReclampUnmanagedThermalDomains(VOID)
     }
 }
 
+/* The SMC's request to cool down starts or ends.  It needs no look while the display is off or the
+ * system sleeps: every cluster is at its lowest state then. */
+static VOID
+SetCooldown(BOOLEAN On)
+{
+    LONG want = On ? 1 : 0;
+    ULONG i;
+
+    if (InterlockedExchange(&gCooldown, want) == want)
+        return;
+    for (i = 0u; i < gProfile->DomainCount; i++)
+        ReapplyDomainCap(i, 0u);
+}
+
 static VOID
 ThermalMonitorThread(PVOID Context)
 {
@@ -1728,6 +1757,9 @@ ThermalMonitorThread(PVOID Context)
             }
         }
 
+        if (!smc.Open)
+            SetCooldown(FALSE); /* nobody left to say when it ends */
+
         if (smc.Open && smc.FileObject != NULL && smc.DeviceObject != NULL) {
             APPLE_PEP_SMC_CTX smcCtx;
             APPLE_CPUFREQ_THERMAL_SAMPLE sample;
@@ -1742,6 +1774,9 @@ ThermalMonitorThread(PVOID Context)
             if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0) {
                 continue;
             }
+
+            /* After the sensors: their reads also bring in the SMC's log. */
+            SetCooldown(AppleSmcClientCooldownMsLeft(&smc) != 0u);
 
             if (sample.ShouldReconnect) {
                 AppleSmcClientClose(&smc);
@@ -1835,7 +1870,8 @@ ThermalMonitorThread(PVOID Context)
         /* Poll every 200-250 ms while LPM power budget or thermal clamp is active; 1 s when idle. */
         delay.QuadPart = (InterlockedCompareExchange(&gLowPowerActive, 0, 0) != 0 && gLowPowerTargetMw > 0u)
                              ? (-200LL * 10000LL)
-                             : ((gThermal.Level > AppleCpuFreqThermalNormal || gDieDeciC >= 800)
+                             : ((gThermal.Level > AppleCpuFreqThermalNormal || gDieDeciC >= 800 ||
+                                 InterlockedCompareExchange(&gCooldown, 0, 0) != 0)
                                     ? (-250LL * 10000LL)
                                     : (-1000LL * 10000LL));
         (VOID)KeWaitForSingleObject(&gThermalWakeEvent, Executive, KernelMode,
@@ -1902,8 +1938,7 @@ PepControlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
                 KeAcquireSpinLock(&d->Lock, &oldIrql);
                 out->Domain[i].MinimumState = d->MinState;
                 out->Domain[i].MaximumState = d->MaxState;
-                out->Domain[i].ThermalMaxState =
-                    (ULONG)InterlockedCompareExchange(&d->ThermalMaxState, 0, 0);
+                out->Domain[i].ThermalMaxState = DomainThermalCapState(i);
                 out->Domain[i].Members = d->Members;
                 out->Domain[i].CurrentState = cur;
                 out->Domain[i].DesiredState = cmdState;

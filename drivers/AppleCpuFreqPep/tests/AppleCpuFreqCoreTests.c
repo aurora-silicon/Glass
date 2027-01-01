@@ -531,6 +531,52 @@ TestT8103AdtBinnedTurbo(void)
     CHECK(rp.Profile.Domains[1].MaxState == 12u);
 }
 
+/* The SMC's request to cool down: state 2 everywhere, as in Linux. */
+static void
+TestCooldownCap(void)
+{
+    static const uint32_t chips[] = {
+        0x8142u, 0x8152u, 0x6031u, 0x6030u, 0x8103u, 0x6000u, 0x6001u,
+        0x6002u, 0x8112u, 0x6020u, 0x6021u, 0x6022u, 0x8122u, 0x8132u,
+        0x6040u, 0x6041u, 0x6050u, 0x6051u,
+    };
+    const APPLE_CPUFREQ_SOC_PROFILE *t8142 = AppleCpuFreqProfileForChipId(0x8142u);
+    APPLE_CPUFREQ_SOC_PROFILE made;
+    uint32_t c, i;
+
+    for (c = 0u; c < sizeof(chips) / sizeof(chips[0]); c++) {
+        const APPLE_CPUFREQ_SOC_PROFILE *p = AppleCpuFreqProfileForChipId(chips[c]);
+        CHECK(p != NULL);
+        for (i = 0u; p != NULL && i < p->DomainCount; i++) {
+            const APPLE_CPUFREQ_DOMAIN_DESC *d = &p->Domains[i];
+            uint32_t cap = AppleCpuFreqDomainCooldownCap(p, i);
+
+            CHECK(cap == 2u);
+            CHECK(cap >= d->MinState && cap <= d->MaxState);
+            CHECK(AppleCpuFreqStateMhz(p, i, cap) != 0u);
+            /* never above what the hottest thermal level already allows */
+            CHECK(cap <= d->ThermalMaxState[AppleCpuFreqThermalCritical]);
+        }
+    }
+
+    /* M5: the same clocks Linux holds, 972 and 1308 MHz. */
+    CHECK(AppleCpuFreqStateMhz(t8142, 0u, AppleCpuFreqDomainCooldownCap(t8142, 0u)) == 972u);
+    CHECK(AppleCpuFreqStateMhz(t8142, 1u, AppleCpuFreqDomainCooldownCap(t8142, 1u)) == 1308u);
+
+    /* A skipped state is stepped over; a higher MinState wins; a table with nothing in
+     * between gives MaxState; no profile and no domain give 0. */
+    made = *t8142;
+    made.Domains[1].SkipStateMask = (1u << 2) | (1u << 3);
+    CHECK(AppleCpuFreqDomainCooldownCap(&made, 1u) == 4u);
+    made.Domains[1].MinState = 5u;
+    CHECK(AppleCpuFreqDomainCooldownCap(&made, 1u) == 5u);
+    made.Domains[0].MinState = 1u;
+    made.Domains[0].MaxState = 1u;
+    CHECK(AppleCpuFreqDomainCooldownCap(&made, 0u) == 1u);
+    CHECK(AppleCpuFreqDomainCooldownCap(NULL, 0u) == 0u);
+    CHECK(AppleCpuFreqDomainCooldownCap(t8142, t8142->DomainCount) == 0u);
+}
+
 int
 main(void)
 {
@@ -540,6 +586,7 @@ main(void)
     TestIpcWeightedCppcScaling();
     TestT8103ThermalGatedTurboUnlock();
     TestT8103AdtBinnedTurbo();
+    TestCooldownCap();
 
     if (failures != 0) {
         printf("AppleCpuFreqCore: %d test(s) failed\n", failures);

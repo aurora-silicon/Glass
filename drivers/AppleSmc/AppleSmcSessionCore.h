@@ -59,6 +59,26 @@
 
 #define NTASI_SMC_SYSTEM_ENDPOINT_LIMIT 0x20u
 
+/*
+ * The SMC's log lines (Linux's apple_rtkit_syslog_rx_log): an entry is a 0x20-byte header, whose
+ * text says where the line comes from, and the text itself.  The lines looked for are short, so
+ * only the start of a line is read.
+ *
+ * When a Mac without a fan, or with one that is not enough, gets too hot, the SMC asks the system
+ * to sleep, and this log is the only place it says so.  It asks again and then cuts the power.
+ * Linux takes the line as a request to cool down.  Ways this can go wrong:
+ *
+ * H1. No INIT or no buffer came before the line: nothing is read, the line is only acknowledged.
+ * H2. The index, or the entry it names, lies outside the buffer: the same.
+ * H3. The text has no end: the search stops with the bytes read.
+ * H4. The sizes change with a new INIT or a new buffer: the last ones count, and every line is
+ *     checked against both.
+ * H5. The line must be acknowledged whatever it says: the firmware holds the next one until then.
+ * H6. A request nobody has taken yet is followed by another: one is enough, the latch stays set.
+ */
+#define NTASI_SMC_SYSLOG_HEADER_SIZE 0x20u
+#define NTASI_SMC_SYSLOG_TEXT_MAX 96u
+
 enum ntasi_smc_session_result {
     NTASI_SMC_SESSION_OK = 0,
     NTASI_SMC_SESSION_NO_MESSAGE = 1,
@@ -123,6 +143,13 @@ struct ntasi_smc_session {
     uint32_t last_notification;
     uint8_t last_result_code;
 
+    /* The firmware's log (H1..H6).  Zero sizes: none known. */
+    uint64_t syslog_address;
+    uint32_t syslog_size;
+    uint32_t syslog_entries;
+    uint32_t syslog_text_size;
+    bool cooldown_requested;
+
     bool booted;
     bool crashed;
 };
@@ -141,6 +168,16 @@ static inline bool ntasi_smc_session_set_next_id(struct ntasi_smc_session *sessi
         return false;
     session->msgid = id;
     return true;
+}
+
+/* True once for the SMC's requests to cool down since the last call (H6). */
+static inline bool ntasi_smc_session_take_cooldown_request(struct ntasi_smc_session *session)
+{
+    bool requested = session != NULL && session->cooldown_requested;
+
+    if (requested)
+        session->cooldown_requested = false;
+    return requested;
 }
 
 int ntasi_smc_session_init(struct ntasi_smc_session *session,

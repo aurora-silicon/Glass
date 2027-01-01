@@ -64,6 +64,14 @@ processors idle is covered only by that bound. Anything else, or a timer that ca
 cadence. The decision is `ntasi_smc_thermal_cadence` (T1 to T8 in
 `AppleSmcGpioCore.h`), host-tested; the timer wiring is not.
 
+When the Mac gets too hot, the SMC asks the system to sleep, and its log is
+the only place it says so. It asks again and then cuts the power. The session
+core reads the log lines (H1 to H6 in `AppleSmcSessionCore.h`), and a request
+holds for 30 s from the last line. `GET_COOLDOWN` says how long it still
+holds: meanwhile AppleCpuFreqPep keeps every cluster at state 2 or below, and
+AppleAgxWddm runs at its critical level with a 3 W limit. The driver key's
+`CooldownRequests` counts the requests since the driver started.
+
 ## Interfaces and diagnostics
 
 The GpioClx surface supports the output operations required by MTP. The

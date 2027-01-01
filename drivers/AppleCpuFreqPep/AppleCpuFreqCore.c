@@ -2039,6 +2039,24 @@ AppleCpuFreqDomainUnmanagedCap(
 }
 
 uint32_t
+AppleCpuFreqDomainCooldownCap(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    uint32_t Domain)
+{
+    const APPLE_CPUFREQ_DOMAIN_DESC *d;
+    uint32_t state;
+
+    if (Profile == NULL || Domain >= Profile->DomainCount)
+        return 0u;
+    d = &Profile->Domains[Domain];
+    for (state = d->MinState > 2u ? d->MinState : 2u; state < d->MaxState; state++) {
+        if (state >= 32u || (d->SkipStateMask & (1u << state)) == 0u)
+            return state;
+    }
+    return d->MaxState;
+}
+
+uint32_t
 AppleCpuFreqDomainIpcWeightPermille(
     const APPLE_CPUFREQ_SOC_PROFILE *Profile,
     uint32_t Domain)
