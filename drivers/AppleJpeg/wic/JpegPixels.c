@@ -44,18 +44,35 @@ static size_t ScanStart(const uint8_t *Data, uint32_t *Restart, int *Rgb)
     }
 }
 
+/* *Restart and *At as from ScanStart, valid for JpegOk. */
+static JPEG_RESULT Header(const uint8_t *Data, size_t Bytes, JPEG_PICTURE *Picture, uint32_t *Restart, size_t *At)
+{
+    uint32_t HasHuffman;
+    int Rgb;
+    const JPEG_RESULT Result = JpegParse(Data, Bytes, Picture, &HasHuffman);
+
+    if (Result != JpegOk) {
+        return Result;
+    }
+    *At = ScanStart(Data, Restart, &Rgb);
+    return HasHuffman != 0u && !Rgb ? JpegOk : JpegNotSupported;
+}
+
+JPEG_RESULT JpegFileHeader(const uint8_t *Data, size_t Bytes, JPEG_PICTURE *Picture)
+{
+    uint32_t Restart;
+    size_t At;
+
+    return Header(Data, Bytes, Picture, &Restart, &At);
+}
+
 int JpegFileIsWhole(const uint8_t *Data, size_t Bytes, JPEG_PICTURE *Picture, size_t *Used)
 {
-    uint32_t HasHuffman, Restart, Across, Down, Seen = 0u;
+    uint32_t Restart, Across, Down, Seen = 0u;
     uint64_t Mcus;
     size_t At;
-    int Rgb;
 
-    if (JpegParse(Data, Bytes, Picture, &HasHuffman) != JpegOk) {
-        return 0;
-    }
-    At = ScanStart(Data, &Restart, &Rgb);
-    if (Rgb) {
+    if (Header(Data, Bytes, Picture, &Restart, &At) != JpegOk) {
         return 0;
     }
     for (;;) {
@@ -68,8 +85,8 @@ int JpegFileIsWhole(const uint8_t *Data, size_t Bytes, JPEG_PICTURE *Picture, si
         while (At < Bytes && Data[At] == 0xffu) {
             At++;
         }
-        if (At == Bytes) {
-            return 0;
+        if (At == Bytes || (Data[At] == 0u && At - (size_t)(Next - Data) != 1u)) {
+            return 0;                                   /* fill bytes come before a marker only */
         }
         if (Data[At] >= 0xd0u && Data[At] <= 0xd7u) {
             if (Restart == 0u || Data[At] != 0xd0u + (Seen & 7u)) {

@@ -184,6 +184,101 @@ static bool Threads(const wchar_t *File, Open *Shared, bool Ours, const Bytes &R
     return Good[0] == 3 && Good[1] == 3 && Good[2] == 3 && Good[3] == 3;
 }
 
+/* Every interface leads back to the same object, also those that only Windows' decoder can answer. */
+static void Identity(IUnknown *Of)
+{
+    static const struct { const char *Name; GUID Iid; } All[] = {
+        { "bitmap source", { 0x00000120, 0xa8f2, 0x4877, { 0xba, 0x0a, 0xfd, 0x2b, 0x66, 0x45, 0xfb, 0x94 } } },
+        { "scaled copies", { 0x3b16811b, 0x6a43, 0x4ec9, { 0xb7, 0x13, 0x3d, 0x5a, 0x0c, 0x13, 0xb9, 0x40 } } },
+        { "planes", { 0x3aff9cce, 0xbe95, 0x4303, { 0xb9, 0x27, 0xe7, 0xd1, 0x6f, 0xf4, 0xa6, 0x13 } } },
+        { "metadata blocks", { 0xfeaa2a8d, 0xb3f3, 0x43e4, { 0xb2, 0x5c, 0xd1, 0xde, 0x99, 0x0a, 0x1a, 0xe1 } } },
+        { "progress", { 0x64c1024e, 0xc3cf, 0x4462, { 0x80, 0x78, 0x88, 0xc2, 0xb1, 0x1c, 0x46, 0xd9 } } },
+        { "JPEG tables", { 0x8939f66e, 0xc46a, 0x4c21, { 0xa9, 0xd1, 0x98, 0xb3, 0x27, 0xce, 0x16, 0x79 } } },
+    };
+    IUnknown *Self = nullptr;
+
+    Of->QueryInterface(IID_IUnknown, reinterpret_cast<void **>(&Self));
+    printf("  interfaces:");
+    for (const auto &One : All) {
+        IUnknown *There = nullptr, *Back = nullptr;
+
+        if (FAILED(Of->QueryInterface(One.Iid, reinterpret_cast<void **>(&There))))
+            continue;
+        printf(" %s,", One.Name);
+        There->QueryInterface(IID_IUnknown, reinterpret_cast<void **>(&Back));
+        if (Back != Self) {
+            printf("\n");
+            Check(false, One.Name);
+        }
+        if (Back != nullptr)
+            Back->Release();
+        There->Release();
+    }
+    printf("\n");
+    Self->Release();
+}
+
+/* IWICPlanarBitmapSourceTransform, which Direct2D uses; the headers of llvm-mingw do not have it. */
+struct PlaneOut { WICPixelFormatGUID Format; BYTE *Buffer; UINT Stride; UINT Bytes; };
+struct PlaneSize { WICPixelFormatGUID Format; UINT Width; UINT Height; };
+struct PlanarCopy : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE DoesSupportTransform(UINT *Width, UINT *Height, WICBitmapTransformOptions Turn, int Options,
+                                                           const WICPixelFormatGUID *Formats, PlaneSize *Sizes, UINT Count, BOOL *Supported) = 0;
+    virtual HRESULT STDMETHODCALLTYPE CopyPixels(const WICRect *Rect, UINT Width, UINT Height, WICBitmapTransformOptions Turn, int Options,
+                                                 const PlaneOut *Planes, UINT Count) = 0;
+};
+
+static bool CopyPlanes(Open *o, int Options, Bytes *Luma, Bytes *Colour, PlaneSize *Sizes)
+{
+    static const GUID Iid = { 0x3aff9cce, 0xbe95, 0x4303, { 0xb9, 0x27, 0xe7, 0xd1, 0x6f, 0xf4, 0xa6, 0x13 } };
+    const WICPixelFormatGUID Formats[2] = { GUID_WICPixelFormat8bppY, GUID_WICPixelFormat16bppCbCr };
+    PlanarCopy *Copy = nullptr;
+    UINT Width = o->Width, Height = o->Height;
+    BOOL Supported = FALSE;
+    bool Good = false;
+
+    if (FAILED(o->Frame->QueryInterface(Iid, reinterpret_cast<void **>(&Copy))))
+        return false;
+    if (SUCCEEDED(Copy->DoesSupportTransform(&Width, &Height, WICBitmapTransformRotate0, Options, Formats, Sizes, 2, &Supported)) &&
+        Supported && Width == o->Width && Height == o->Height) {
+        Luma->resize(static_cast<size_t>(Sizes[0].Width) * Sizes[0].Height);
+        Colour->resize(2 * static_cast<size_t>(Sizes[1].Width) * Sizes[1].Height);
+        const PlaneOut Out[2] = { { Formats[0], Luma->data(), Sizes[0].Width, static_cast<UINT>(Luma->size()) },
+                                  { Formats[1], Colour->data(), 2 * Sizes[1].Width, static_cast<UINT>(Colour->size()) } };
+        Good = SUCCEEDED(Copy->CopyPixels(nullptr, Width, Height, WICBitmapTransformRotate0, Options, Out, 2));
+    }
+    Copy->Release();
+    return Good;
+}
+
+static double Apart(const Bytes &x, const Bytes &y)
+{
+    double Sum = 0;
+
+    for (size_t i = 0; i < x.size(); i++)
+        Sum += abs(x[i] - y[i]);
+    return x.empty() ? 0 : Sum / static_cast<double>(x.size());
+}
+
+static void Planes(Open *w, Open *a, int Options)
+{
+    Bytes Luma[2], Colour[2];
+    PlaneSize Sizes[2][2] = {};
+    const bool Theirs = CopyPlanes(w, Options, &Luma[0], &Colour[0], Sizes[0]);
+    const unsigned long long Was = Jobs();
+    const bool Ours = CopyPlanes(a, Options, &Luma[1], &Colour[1], Sizes[1]);
+
+    if (!Check(Theirs == Ours, "planes: both answer the same") || !Theirs) {
+        printf("  planes (option %d): not offered\n", Options);
+        return;
+    }
+    printf("  planes (option %d): colour %u x %u, %s\n", Options, Sizes[1][1].Width, Sizes[1][1].Height,
+           Jobs() != Was ? "decoded by the engine" : "no decode of the engine");
+    Check(Luma[0].size() == Luma[1].size() && Colour[0].size() == Colour[1].size() && Apart(Luma[0], Luma[1]) < 1.0 &&
+              Apart(Colour[0], Colour[1]) < 1.0,
+          "planes: as from Windows");
+}
+
 static void TestFile(const wchar_t *File)
 {
     Bytes Theirs, Ours, Again;
@@ -246,6 +341,13 @@ static void TestFile(const wchar_t *File)
             for (INT x = 0; x < W; x += 313)
                 Good &= Part(&o, { x, y, W - x < 313 ? W - x : 313, H - y < 211 ? H - y : 211 }, Ours);
         Check(Good, "in tiles");
+        {
+            Open Halves(File, true);
+            const unsigned long long Was = Jobs();
+
+            Check(Part(&Halves, { 0, 0, W / 2, H }, Ours) && Part(&Halves, { W / 2, 0, W - W / 2, H }, Ours), "in two halves");
+            Check(Jobs() - Was <= 1, "two halves, decoded once");
+        }
         Check(Part(&o, { W - 1, H - 1, 1, 1 }, Ours) && Part(&o, { 1, 1, 1, 1 }, Ours), "single pixels");
     }
     {
@@ -279,6 +381,10 @@ static void TestFile(const wchar_t *File)
         if (y != nullptr)
             y->Release();
     }
+    Identity(a.Frame);
+    Identity(a.Decoder);
+    for (const int Options : { 0, 1 })
+        Planes(&w, &a, Options);
     /* Windows' own decoder goes first: what it cannot do with threads, the plug-in need not do with its pixels. */
     const bool Without = Threads(File, &w, false, Theirs);
     const bool With = Threads(File, &a, true, Ours);

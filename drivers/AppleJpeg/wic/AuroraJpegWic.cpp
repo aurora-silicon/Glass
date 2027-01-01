@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <initguid.h>
 #include <wincodec.h>
+#include <wincodecsdk.h>
 
 #include <atomic>
 #include <memory>
@@ -24,6 +25,8 @@ extern "C" {
 /* Public interfaces of Windows 7 and 8.1 that the headers of llvm-mingw do not have. */
 static const GUID IID_SourceTransform = { 0x3b16811b, 0x6a43, 0x4ec9, { 0xb7, 0x13, 0x3d, 0x5a, 0x0c, 0x13, 0xb9, 0x40 } };
 static const GUID IID_PlanarTransform = { 0x3aff9cce, 0xbe95, 0x4303, { 0xb9, 0x27, 0xe7, 0xd1, 0x6f, 0xf4, 0xa6, 0x13 } };
+static const GUID IID_Progress = { 0x64c1024e, 0xc3cf, 0x4462, { 0x80, 0x78, 0x88, 0xc2, 0xb1, 0x1c, 0x46, 0xd9 } };
+static const GUID IID_JpegTables = { 0x8939f66e, 0xc46a, 0x4c21, { 0xa9, 0xd1, 0x98, 0xb3, 0x27, 0xce, 0x16, 0x79 } };
 
 struct Plane {
     WICPixelFormatGUID Format;
@@ -52,6 +55,22 @@ struct PlanarTransform : public IUnknown {              /* IWICPlanarBitmapSourc
     virtual HRESULT STDMETHODCALLTYPE CopyPixels(const WICRect *Rect, UINT Width, UINT Height,
                                                  WICBitmapTransformOptions Turn, PlanarOptions Options,
                                                  const Plane *Planes, UINT Count) = 0;
+};
+
+struct Progress : public IUnknown {                     /* IWICBitmapCodecProgressNotification */
+    virtual HRESULT STDMETHODCALLTYPE RegisterProgressNotification(void *Call, void *Context, DWORD Flags) = 0;
+};
+struct JpegTables : public IUnknown {                   /* IWICJpegFrameDecode; only handed on, so no types */
+    virtual HRESULT STDMETHODCALLTYPE DoesSupportIndexing(BOOL *Supported) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetIndexing(int Options, UINT Interval) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ClearIndexing() = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetAcHuffmanTable(UINT Scan, UINT Index, void *Table) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDcHuffmanTable(UINT Scan, UINT Index, void *Table) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetQuantizationTable(UINT Scan, UINT Index, void *Table) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetFrameHeader(void *Header) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetScanHeader(UINT Scan, void *Header) = 0;
+    virtual HRESULT STDMETHODCALLTYPE CopyScan(UINT Scan, UINT At, UINT Bytes, BYTE *To, UINT *Done) = 0;
+    virtual HRESULT STDMETHODCALLTYPE CopyMinimalStream(UINT At, UINT Bytes, BYTE *To, UINT *Done) = 0;
 };
 
 static HMODULE g_Module;
@@ -189,6 +208,8 @@ public:
         }
         if (Move.QuadPart < 0 && static_cast<ULONGLONG>(-(Move.QuadPart + 1)) >= From)
             return STG_E_INVALIDFUNCTION;
+        if (Move.QuadPart > 0 && From > static_cast<ULONGLONG>(INT64_MAX - Move.QuadPart))
+            return STG_E_INVALIDFUNCTION;
         m_At = From + static_cast<ULONGLONG>(Move.QuadPart);
         if (Now != nullptr)
             Now->QuadPart = m_At;
@@ -261,13 +282,12 @@ static bool HeaderFits(Source *From, ULONGLONG At)
 
     for (ULONG Bytes = 0x10000; Bytes <= 0x400000; Bytes *= 4) {
         JPEG_PICTURE Picture;
-        uint32_t HasHuffman;
         ULONG Done = 0;
 
         Data.resize(Bytes);
         if (FAILED(From->ReadAt(At, Data.data(), Bytes, &Done)))
             return false;
-        switch (JpegParse(Data.data(), Done, &Picture, &HasHuffman)) {
+        switch (JpegFileHeader(Data.data(), Done, &Picture)) {
         case JpegOk:
             return static_cast<uint64_t>(Picture.Width) * Picture.Height >= AURORA_JPEG_WIC_MIN_PIXELS;
         case JpegBadStream:
@@ -289,7 +309,7 @@ public:
     const JPEG_PIXELS &Pixels() const { return m_Pixels; }
 
     /* False if the engine cannot do it, for whatever reason. */
-    bool Decode(Source *From, ULONGLONG At, UINT Width, UINT Height)
+    bool Decode(Source *From, ULONGLONG At, UINT Width, UINT Height, bool Grey)
     {
         std::unique_ptr<uint8_t[]> File;
         JPEG_PICTURE Format;
@@ -302,9 +322,13 @@ public:
         DWORD Error;
         BOOL Done;
 
-        if (g_TimeOuts >= kMaxTimeOuts || !ReadAll(From, At, &File, &FileBytes) ||
+        /* Without an engine the file need not be read. Closed again: reading can take long (J12). */
+        if (g_TimeOuts >= kMaxTimeOuts || (Device = AppleJpegOpen()) == INVALID_HANDLE_VALUE)
+            return false;
+        CloseHandle(Device);
+        if (!ReadAll(From, At, &File, &FileBytes) ||
             !JpegFileIsWhole(File.get(), FileBytes, &Format, &Used) || Format.Width != Width ||
-            Format.Height != Height)
+            Format.Height != Height || (Format.Sampling == JpegSamplingGrey) != Grey)
             return false;
         Sampling = Format.Sampling == JpegSamplingGrey ? static_cast<uint32_t>(JpegSampling420) : Format.Sampling;
         JpegVisibleRows(&Format, Sampling, &Rows);
@@ -375,7 +399,9 @@ private:
 
 /* -------------------------------------------------------------- frame */
 
-class Frame final : public Object<IWICBitmapFrameDecode, SourceTransform, PlanarTransform> {
+/* Everything a program can ask for leads back here (J15), so nothing is handed out that is not wrapped. */
+class Frame final : public Object<IWICBitmapFrameDecode, SourceTransform, PlanarTransform, IWICMetadataBlockReader,
+                                  Progress, JpegTables> {
 public:
     Frame(IWICBitmapFrameDecode *Windows, Source *From, ULONGLONG At) : m_At(At)
     {
@@ -385,6 +411,9 @@ public:
         m_From.Reset(From);
         Windows->QueryInterface(IID_SourceTransform, m_Transform.OutVoid());
         Windows->QueryInterface(IID_PlanarTransform, m_Planar.OutVoid());
+        Windows->QueryInterface(IID_IWICMetadataBlockReader, m_Blocks.OutVoid());
+        Windows->QueryInterface(IID_Progress, m_Progress.OutVoid());
+        Windows->QueryInterface(IID_JpegTables, m_Tables.OutVoid());
         if (FAILED(Windows->GetSize(&m_Width, &m_Height)) || FAILED(Windows->GetPixelFormat(&Format)))
             return;
         m_Grey = IsEqualGUID(Format, GUID_WICPixelFormat8bppGray) != FALSE;
@@ -404,8 +433,14 @@ public:
             *Out = static_cast<SourceTransform *>(this);
         } else if (IsEqualIID(Iid, IID_PlanarTransform) && m_Planar) {
             *Out = static_cast<PlanarTransform *>(this);
+        } else if (IsEqualIID(Iid, IID_IWICMetadataBlockReader) && m_Blocks) {
+            *Out = static_cast<IWICMetadataBlockReader *>(this);
+        } else if (IsEqualIID(Iid, IID_Progress) && m_Progress) {
+            *Out = static_cast<Progress *>(this);
+        } else if (IsEqualIID(Iid, IID_JpegTables) && m_Tables) {
+            *Out = static_cast<JpegTables *>(this);
         } else {
-            return m_Windows->QueryInterface(Iid, Out);     /* metadata blocks, progress, JPEG tables */
+            return E_NOINTERFACE;
         }
         AddRef();
         return S_OK;
@@ -426,6 +461,39 @@ public:
         return m_Windows->GetColorContexts(Count, Contexts, Actual);
     }
     STDMETHODIMP GetThumbnail(IWICBitmapSource **Out) override { return m_Windows->GetThumbnail(Out); }
+
+    /* IWICMetadataBlockReader: a program that saves the picture copies its metadata with this. */
+    STDMETHODIMP GetContainerFormat(GUID *Format) override { return m_Blocks->GetContainerFormat(Format); }
+    STDMETHODIMP GetCount(UINT *Count) override { return m_Blocks->GetCount(Count); }
+    STDMETHODIMP GetReaderByIndex(UINT Index, IWICMetadataReader **Out) override { return m_Blocks->GetReaderByIndex(Index, Out); }
+    STDMETHODIMP GetEnumerator(IEnumUnknown **Out) override { return m_Blocks->GetEnumerator(Out); }
+
+    /* IWICBitmapCodecProgressNotification: no calls come while the engine decodes, which takes a few milliseconds. */
+    STDMETHODIMP RegisterProgressNotification(void *Call, void *Context, DWORD Flags) override
+    {
+        return m_Progress->RegisterProgressNotification(Call, Context, Flags);
+    }
+
+    /* IWICJpegFrameDecode */
+    STDMETHODIMP DoesSupportIndexing(BOOL *Supported) override { return m_Tables->DoesSupportIndexing(Supported); }
+    STDMETHODIMP SetIndexing(int Options, UINT Interval) override { return m_Tables->SetIndexing(Options, Interval); }
+    STDMETHODIMP ClearIndexing() override { return m_Tables->ClearIndexing(); }
+    STDMETHODIMP GetAcHuffmanTable(UINT Scan, UINT Index, void *Table) override { return m_Tables->GetAcHuffmanTable(Scan, Index, Table); }
+    STDMETHODIMP GetDcHuffmanTable(UINT Scan, UINT Index, void *Table) override { return m_Tables->GetDcHuffmanTable(Scan, Index, Table); }
+    STDMETHODIMP GetQuantizationTable(UINT Scan, UINT Index, void *Table) override
+    {
+        return m_Tables->GetQuantizationTable(Scan, Index, Table);
+    }
+    STDMETHODIMP GetFrameHeader(void *Header) override { return m_Tables->GetFrameHeader(Header); }
+    STDMETHODIMP GetScanHeader(UINT Scan, void *Header) override { return m_Tables->GetScanHeader(Scan, Header); }
+    STDMETHODIMP CopyScan(UINT Scan, UINT At, UINT Bytes, BYTE *To, UINT *Done) override
+    {
+        return m_Tables->CopyScan(Scan, At, Bytes, To, Done);
+    }
+    STDMETHODIMP CopyMinimalStream(UINT At, UINT Bytes, BYTE *To, UINT *Done) override
+    {
+        return m_Tables->CopyMinimalStream(At, Bytes, To, Done);
+    }
 
     STDMETHODIMP CopyPixels(const WICRect *Rect, UINT Stride, UINT Bytes, BYTE *To) override
     {
@@ -464,18 +532,33 @@ public:
     STDMETHODIMP CopyPixels(const WICRect *Rect, UINT Width, UINT Height, WICBitmapTransformOptions Turn,
                             PlanarOptions Options, const Plane *Planes, UINT Count) override
     {
-        /* Only this option says that the colour plane has the sampling of the file. */
+        PlaneDescription Colour{};
         const bool Plain = Width == m_Width && Height == m_Height && Turn == WICBitmapTransformRotate0 &&
-                           Options == PlanarPreserveSubsampling && Planes != nullptr && Count == 2 && !m_Grey &&
+                           Planes != nullptr && Count == 2 && !m_Grey &&
                            IsEqualGUID(Planes[0].Format, GUID_WICPixelFormat8bppY) &&
-                           IsEqualGUID(Planes[1].Format, GUID_WICPixelFormat16bppCbCr);
+                           IsEqualGUID(Planes[1].Format, GUID_WICPixelFormat16bppCbCr) && ColourPlane(Options, &Colour);
 
-        return Plain && DeliverPlanes(Rect, Planes)
+        return Plain && DeliverPlanes(Rect, Planes, Colour)
                    ? S_OK
                    : m_Planar->CopyPixels(Rect, Width, Height, Turn, Options, Planes, Count);
     }
 
 private:
+    /* The size of the colour plane that Windows promises at full size. Options may change it. */
+    bool ColourPlane(PlanarOptions Options, PlaneDescription *Colour)
+    {
+        const WICPixelFormatGUID Formats[2] = { GUID_WICPixelFormat8bppY, GUID_WICPixelFormat16bppCbCr };
+        PlaneDescription Two[2] = {};
+        UINT Width = m_Width, Height = m_Height;
+        BOOL Supported = FALSE;
+
+        if (FAILED(m_Planar->DoesSupportTransform(&Width, &Height, WICBitmapTransformRotate0, Options, Formats, Two, 2, &Supported)) ||
+            !Supported || Width != m_Width || Height != m_Height)
+            return false;
+        *Colour = Two[1];
+        return true;
+    }
+
     bool Inside(const WICRect *Rect, WICRect *Area) const
     {
         *Area = Rect != nullptr ? *Rect : WICRect{ 0, 0, static_cast<INT>(m_Width), static_cast<INT>(m_Height) };
@@ -497,7 +580,7 @@ private:
         if (!m_Ours)
             return false;
         try {
-            m_Ours = m_Picture.Decode(m_From.Get(), m_At, m_Width, m_Height);
+            m_Ours = m_Picture.Decode(m_From.Get(), m_At, m_Width, m_Height, m_Grey);
         } catch (const std::bad_alloc &) {
             m_Picture.Drop();
             m_Ours = false;
@@ -506,9 +589,11 @@ private:
         return m_Ours;
     }
 
+    /* The last corner: strips and tiles end there, in rows as in columns. */
     void Delivered(const WICRect &Area)
     {
-        if (static_cast<UINT>(Area.Y + Area.Height) == m_Height && m_Decodes < 2)
+        if (static_cast<UINT>(Area.X + Area.Width) == m_Width && static_cast<UINT>(Area.Y + Area.Height) == m_Height &&
+            m_Decodes < 2)
             m_Picture.Drop();
     }
 
@@ -536,7 +621,7 @@ private:
         return true;
     }
 
-    bool DeliverPlanes(const WICRect *Rect, const Plane *Planes)
+    bool DeliverPlanes(const WICRect *Rect, const Plane *Planes, const PlaneDescription &Colour)
     {
         std::lock_guard<std::mutex> Hold(m_Lock);
         WICRect Area;
@@ -549,7 +634,7 @@ private:
         const UINT Width = static_cast<UINT>(Area.Width), Height = static_cast<UINT>(Area.Height);
         const UINT Pairs = (Width + Across - 1) / Across, Rows = (Height + Down - 1) / Down;
 
-        if (p.Picture.Sampling == JpegSamplingGrey || X % Across != 0 || Y % Down != 0 ||
+        if (Colour.Width != (m_Width + Across - 1) / Across || Colour.Height != (m_Height + Down - 1) / Down || X % Across != 0 || Y % Down != 0 ||
             !Room(Width, Height, Planes[0].Stride, Planes[0].Bytes, Planes[0].Buffer) ||
             !Room(2ull * Pairs, Rows, Planes[1].Stride, Planes[1].Bytes, Planes[1].Buffer))
             return false;
@@ -567,6 +652,9 @@ private:
     Ref<IWICBitmapFrameDecode> m_Windows;
     Ref<SourceTransform> m_Transform;
     Ref<PlanarTransform> m_Planar;
+    Ref<IWICMetadataBlockReader> m_Blocks;
+    Ref<Progress> m_Progress;
+    Ref<JpegTables> m_Tables;
     Ref<Source> m_From;
     const ULONGLONG m_At;
     UINT m_Width = 0, m_Height = 0;
@@ -580,7 +668,7 @@ private:
 
 /* ------------------------------------------------------------ decoder */
 
-class Decoder final : public Object<IWICBitmapDecoder> {
+class Decoder final : public Object<IWICBitmapDecoder, Progress> {
 public:
     HRESULT Init()
     {
@@ -593,7 +681,11 @@ public:
             hr = m_Factory->CreateComponentInfo(CLSID_WICJpegDecoder, Info.Out());
         if (SUCCEEDED(hr))
             hr = Info->QueryInterface(IID_IWICBitmapDecoderInfo, Jpeg.OutVoid());
-        return SUCCEEDED(hr) ? Jpeg->CreateInstance(m_Windows.Out()) : hr;
+        if (SUCCEEDED(hr))
+            hr = Jpeg->CreateInstance(m_Windows.Out());
+        if (SUCCEEDED(hr))
+            m_Windows->QueryInterface(IID_Progress, m_Progress.OutVoid());
+        return hr;
     }
 
     STDMETHODIMP QueryInterface(REFIID Iid, void **Out) override
@@ -601,11 +693,21 @@ public:
         if (Out == nullptr)
             return E_POINTER;
         *Out = nullptr;
-        if (!IsEqualIID(Iid, IID_IUnknown) && !IsEqualIID(Iid, IID_IWICBitmapDecoder))
-            return m_Windows->QueryInterface(Iid, Out);
-        *Out = static_cast<IWICBitmapDecoder *>(this);
+        if (IsEqualIID(Iid, IID_IUnknown) || IsEqualIID(Iid, IID_IWICBitmapDecoder))
+            *Out = static_cast<IWICBitmapDecoder *>(this);
+        else if (IsEqualIID(Iid, IID_Progress) && m_Progress)
+            *Out = static_cast<Progress *>(this);
+        else
+            return E_NOINTERFACE;
         AddRef();
         return S_OK;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return Object::AddRef(); }
+    STDMETHODIMP_(ULONG) Release() override { return Object::Release(); }
+
+    STDMETHODIMP RegisterProgressNotification(void *Call, void *Context, DWORD Flags) override
+    {
+        return m_Progress->RegisterProgressNotification(Call, Context, Flags);
     }
 
     /* As able as Windows' decoder for what the engine takes, unable for the rest. */
@@ -627,7 +729,7 @@ public:
             Ref<Source> From;
 
             *From.Out() = new Source(Stream);
-            Fits = HeaderFits(From.Get(), At.QuadPart);
+            Fits = g_TimeOuts < kMaxTimeOuts && HeaderFits(From.Get(), At.QuadPart);
         } catch (const std::bad_alloc &) {
         }
         hr = Stream->Seek(Back, STREAM_SEEK_SET, nullptr);
@@ -706,6 +808,7 @@ public:
 private:
     Ref<IWICImagingFactory> m_Factory;
     Ref<IWICBitmapDecoder> m_Windows;                   /* the decoder that Windows has */
+    Ref<Progress> m_Progress;
     std::mutex m_Lock;
     Ref<Source> m_From;
     ULONGLONG m_At = 0;

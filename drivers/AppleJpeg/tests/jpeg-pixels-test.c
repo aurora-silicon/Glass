@@ -29,7 +29,7 @@ static uint8_t Random8(void)
 
 typedef struct _MAKE {
     uint32_t Width, Height, Factors, Restart;
-    int Jfif, Progressive, Ids;
+    int Jfif, Progressive, Ids, NoTables;
 } MAKE;
 
 static size_t Make(const MAKE *m, uint8_t *o)
@@ -53,6 +53,9 @@ static size_t Make(const MAKE *m, uint8_t *o)
     o[n++] = (uint8_t)(m->Width >> 8); o[n++] = (uint8_t)m->Width; o[n++] = 3;
     for (i = 0; i < 3; i++) {
         o[n++] = Ids[i]; o[n++] = i == 0 ? (uint8_t)m->Factors : 0x11; o[n++] = i != 0;
+    }
+    if (!m->NoTables) {
+        o[n++] = 0xff; o[n++] = 0xc4; o[n++] = 0; o[n++] = 2;
     }
     o[n++] = 0xff; o[n++] = 0xda; o[n++] = 0; o[n++] = 12; o[n++] = 3;
     for (i = 0; i < 3; i++) {
@@ -81,12 +84,13 @@ static int Whole(const MAKE *m, const char *Scan, size_t ScanBytes, size_t *Used
 
 static void TestFile(void)
 {
-    MAKE m = { 32, 32, 0x22, 0, 1, 0, 0 };              /* four MCUs */
+    MAKE m = { 32, 32, 0x22, 0, 1, 0, 0, 0 };            /* four MCUs */
     size_t Used = 0, h;
 
     CHECK(Whole(&m, "ab\xff\x00" "c\xff\xd9", 7, &Used, &h) && Used == h + 7);
     CHECK(Whole(&m, "ab\xff\xff\xff\xd9" "more", 10, &Used, &h) && Used == h + 6);
     CHECK(!Whole(&m, "abcdef", 6, &Used, &h));
+    CHECK(!Whole(&m, "ab\xff\xff\x00" "c\xff\xd9", 8, &Used, &h));   /* fill byte before a data 0xff */
     CHECK(!Whole(&m, "abcde\xff", 6, &Used, &h));
     CHECK(!Whole(&m, "ab\xff\xda\0\0\xff\xd9", 8, &Used, &h));
     CHECK(!Whole(&m, "ab\xff\xd0" "c\xff\xd9", 7, &Used, &h));      /* restart marker nobody announced */
@@ -123,10 +127,34 @@ static void TestFile(void)
     CHECK(!Whole(&m, "a\xff\xd9", 3, &Used, &h));
 }
 
+/* What the plug-in says before it has seen the whole file. */
+static void TestHeader(void)
+{
+    MAKE m = { 32, 32, 0x22, 0, 1, 0, 0, 0 };
+    uint8_t File[256];
+    JPEG_PICTURE Picture;
+    size_t Used, h, n = Make(&m, File);
+
+    File[n] = 'a';
+    CHECK(JpegFileHeader(File, n + 1u, &Picture) == JpegOk && Picture.Width == 32u);
+    CHECK(JpegFileHeader(File, n, &Picture) == JpegBadStream);          /* more of the file may help */
+    m.Ids = 1;
+    m.Jfif = 0;
+    n = Make(&m, File);
+    File[n] = 'a';
+    CHECK(JpegFileHeader(File, n + 1u, &Picture) == JpegNotSupported);
+    m.Ids = 0;
+    m.NoTables = 1;                                     /* a camera frame: the driver refuses it */
+    n = Make(&m, File);
+    File[n] = 'a';
+    CHECK(JpegFileHeader(File, n + 1u, &Picture) == JpegNotSupported);
+    CHECK(!Whole(&m, "a\xff\xd9", 3, &Used, &h));
+}
+
 /* Any bytes at all: nothing is read behind the end. */
 static void TestDamage(void)
 {
-    MAKE m = { 48, 32, 0x21, 1, 1, 0, 0 };
+    MAKE m = { 48, 32, 0x21, 1, 1, 0, 0, 0 };
     unsigned Round;
 
     for (Round = 0; Round < 200000u; Round++) {
@@ -329,6 +357,7 @@ int main(void)
     uint32_t w, h, s;
 
     TestFile();
+    TestHeader();
     TestDamage();
     for (s = JpegSampling420; s <= JpegSampling444; s++) {
         for (w = 1; w < 40u; w++) {

@@ -11,6 +11,12 @@
 #include "../AppleJpegCore.h"
 
 /*
+ * JpegParse for the plug-in: also JpegNotSupported without Huffman tables, as
+ * the driver wants them in the file, and for red, green and blue.
+ */
+JPEG_RESULT JpegFileHeader(const uint8_t *Data, size_t Bytes, JPEG_PICTURE *Picture);
+
+/*
  * 1 if the engine may have this file: baseline, Y'CbCr or grey, and whole, which
  * means every restart marker in its place and an end marker behind the picture.
  * *Used is the length up to that marker; a phone puts more pictures behind it.
