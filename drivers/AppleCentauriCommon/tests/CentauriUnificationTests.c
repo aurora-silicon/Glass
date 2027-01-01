@@ -289,15 +289,44 @@ TestPcieCoreUnification(void)
     Check(cen_pcie_prepare(&p, 2u, 0x20000800u) != 0, "cen_pcie_prepare rejects bogus BT DID 106b:1904");
 }
 
+static void
+TestLiveBoardIdFailClosed(void)
+{
+    uint32_t outBoard = 0x5au;
+
+    /* Valid live ADT board-ids across N1 Macs:
+     * J813=0x24, J815=0x26, J804=0x22, J873g=0x24, J714s=0x08, J716c=0x0e,
+     * K114s=0x14, K116s=0x16, plus boundary values 0x01 and 0xff. */
+    const uint32_t validBoards[] = { 0x01u, 0x08u, 0x0eu, 0x14u, 0x16u, 0x22u, 0x24u, 0x26u, 0xffu };
+    for (size_t i = 0u; i < sizeof(validBoards) / sizeof(validBoards[0]); ++i) {
+        outBoard = 0u;
+        Check(AppleCentauriResolveLiveBoardId(validBoards[i], &outBoard) == 1 &&
+                  outBoard == validBoards[i],
+              "valid live ADT board-id accepted verbatim");
+    }
+
+    /* Missing (0), out-of-range (>0xff), and NULL out-pointer MUST fail closed! */
+    const uint32_t invalidBoards[] = { 0x00u, 0x100u, 0x813u, 0xffffu, 0xffffffffu };
+    for (size_t i = 0u; i < sizeof(invalidBoards) / sizeof(invalidBoards[0]); ++i) {
+        outBoard = 0x5au;
+        Check(AppleCentauriResolveLiveBoardId(invalidBoards[i], &outBoard) == 0 &&
+                  outBoard == 0u,
+              "missing or out-of-range live ADT board-id fails closed");
+    }
+    Check(AppleCentauriResolveLiveBoardId(0x24u, NULL) == 0,
+          "NULL outBoardId fails closed");
+}
+
 int
 main(void)
 {
     TestPlatformCoreUnification();
     TestPcieCoreUnification();
+    TestLiveBoardIdFailClosed();
     if (gFailures != 0) {
         fprintf(stderr, "CentauriUnificationTests: %d failure(s)\n", gFailures);
         return 1;
     }
-    printf("CentauriUnificationTests: all P0-41 checks passed\n");
+    printf("CentauriUnificationTests: all P0-41 + fail-closed checks passed\n");
     return 0;
 }

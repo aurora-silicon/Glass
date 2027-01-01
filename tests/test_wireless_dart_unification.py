@@ -915,6 +915,22 @@ class AppleCentauriBusUnificationTests(unittest.TestCase):
         self.assertIn('#include "AppleCentauriBusAdt.h"', bus_c)
         self.assertIn("AppleCentauriAdtDiscoverWindows", bus_c)
         self.assertIn("AppleCentauriValidateCrsWindows", bus_c)
+        self.assertIn("AppleCentauriResolveLiveBoardId", bus_c)
+        self.assertNotIn(
+            "static const UINT64 Bases[]",
+            bus_c,
+            "AppleCentauriBus.c must not carry dead J813 Bases[]",
+        )
+        self.assertNotIn(
+            "config={0x8142,0x24",
+            bus_c,
+            "AppleCentauriBus.c must not default cen_config to hardcoded J813 0x8142/0x24",
+        )
+        self.assertNotIn(
+            "b->BoardId=(b->ChipId==0x8142u)?0x24:0x22",
+            bus_c,
+            "AppleCentauriBus.c must fail closed when live ADT board-id is missing",
+        )
 
         adt_h = (CEN_DIR / "AppleCentauriBusAdt.h").read_text(encoding="utf-8")
         self.assertIn("AppleAdtCore.h", adt_h)
