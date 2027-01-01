@@ -89,6 +89,13 @@ static const GUID kAppleSmcInterfaceGuid = APPLE_SMC_INTERFACE_GUID_INIT;
  *   Key[0] == 2: read-only query of HDMI +5 V latch into Data[0..7].
  */
 #define APPLE_SMCGPIO_DIAG_SET_DP2HDMI_POWER 9u
+/*
+ * Added at version 3: tell the SMC the machine's power mode, APPLE_SMC_POWER_MODE_* in Size. The driver
+ * writes the record itself, and only when the firmware's own key has the record's size.
+ */
+#define APPLE_SMCGPIO_DIAG_SET_POWER_MODE 10u
+#define APPLE_SMC_POWER_MODE_AUTOMATIC 0u
+#define APPLE_SMC_POWER_MODE_LOW       1u
 
 typedef struct _APPLE_SMCGPIO_DIAG_IN {
     uint32_t Version;  /* APPLE_SMCGPIO_DIAG_VERSION (2 accepted for v2 fns) */

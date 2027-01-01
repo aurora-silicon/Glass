@@ -337,7 +337,7 @@ AppleSmcButtonsPublishTelemetry(
         return;
 
     RtlInitUnicodeString(&name, L"SmcConnected");
-    (VOID)WdfRegistryAssignULong(key, &name, Context->Link.Open ? 1u : 0u);
+    (VOID)WdfRegistryAssignULong(key, &name, AppleSmcButtonsLinkIsOpen(&Context->Link) ? 1u : 0u);
     RtlInitUnicodeString(&name, L"PowerPressCount");
     (VOID)WdfRegistryAssignULong(key, &name, Context->PressCount);
     RtlInitUnicodeString(&name, L"LidKnown");
@@ -422,7 +422,7 @@ AppleSmcButtonsPollOnce(
     Context->Settled = FALSE;
     AppleSmcButtonsCheckWake(Context);
 
-    if (!Context->Link.Open) {
+    if (!AppleSmcButtonsLinkIsOpen(&Context->Link)) {
         status = AppleSmcButtonsLinkOpen(&Context->Link);
         if (!NT_SUCCESS(status))
             return; /* transport not up yet; retry next tick */
@@ -446,7 +446,7 @@ AppleSmcButtonsPollOnce(
         if (ntasi_smcbtn_link_should_close(Context->Link.PowerKeyState,
                                            NT_SUCCESS(status) != FALSE)) {
             /* Interface likely vanished (owner stopped): drop it and re-find. */
-            AppleSmcButtonsLinkClose(&Context->Link);
+            AppleSmcButtonsLinkDrop(&Context->Link);
             Context->TelemetryDirty = TRUE;
             if (!AppleSmcButtonsStopping(Context))
                 AppleSmcButtonsPublishTelemetry(Context);
@@ -471,7 +471,7 @@ AppleSmcButtonsPollOnce(
          * unnecessary SMC-owner lock traffic during standby on keyless desktops. */
         status = AppleSmcButtonsLinkQueryStatus(&Context->Link);
         if (!NT_SUCCESS(status)) {
-            AppleSmcButtonsLinkClose(&Context->Link);
+            AppleSmcButtonsLinkDrop(&Context->Link);
             Context->TelemetryDirty = TRUE;
             if (!AppleSmcButtonsStopping(Context))
                 AppleSmcButtonsPublishTelemetry(Context);

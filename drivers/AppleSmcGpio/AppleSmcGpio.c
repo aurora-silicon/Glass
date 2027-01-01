@@ -223,6 +223,8 @@ AppleSmcGpioRefreshTelemetry(
     }
     if (Context->Hw.Session.booted)
         flags |= APPLE_SMC_GPIO_TELEMETRY_FLAG_SESSION_BOOTED;
+    if (Context->Hw.Session.booted && Context->Hw.Session.adopted)
+        flags |= APPLE_SMC_GPIO_TELEMETRY_FLAG_SESSION_ADOPTED;
     if (Context->Hw.Session.crashed)
         flags |= APPLE_SMC_GPIO_TELEMETRY_FLAG_SESSION_CRASHED;
     if (Context->Hw.Session.shmem_valid)
@@ -1377,7 +1379,8 @@ AppleSmcGpioStartController(
                     "until a retry succeeds\n",
                     (ULONG)status);
     } else {
-        SMCGPIO_LOG(DPFLTR_INFO_LEVEL, "SMC session up, shmem %llx\n",
+        SMCGPIO_LOG(DPFLTR_INFO_LEVEL, "SMC session %s, shmem %llx\n",
+                    context->Hw.Session.adopted ? "taken over" : "up",
                     context->Hw.Session.shmem_address);
         AppleSmcGpioStageReached(context, APPLE_SMC_GPIO_STAGE_SESSION_UP);
         AppleSmcGpioReleaseResetPinsAtStart(context);
@@ -2974,10 +2977,43 @@ AppleSmcGpioDiagIo(
         break;
     }
 
+    case APPLE_SMCGPIO_DIAG_SET_POWER_MODE: {
+        struct ntasi_smc_key_info info;
+
+        /* A notice for the SMC, sent by AppleCpuFreqPep with every change of
+         * the mode.  Its content is fixed (AppleSmcSessionCore.h); a firmware
+         * without the key, or with another size of it, gets nothing. */
+        if (in.Version < 3u || in.Size > APPLE_SMC_POWER_MODE_LOW)
+            return AppleSmcGpioDiagResult(Context, STATUS_INVALID_PARAMETER,
+                                          FALSE);
+        status = AppleSmcGpioEnsureSession(Context);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, TRUE);
+        status = AppleSmcHwGetKeyInfo(
+            &Context->Hw, ntasi_smc_key_encode(NTASI_SMC_POWER_MODE_KEY), &info);
+        if (status == STATUS_UNSUCCESSFUL ||
+            (NT_SUCCESS(status) && info.size != NTASI_SMC_POWER_MODE_SIZE))
+            return AppleSmcGpioDiagResult(Context, STATUS_NOT_SUPPORTED, FALSE);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, FALSE);
+        status = AppleSmcHwWritePowerMode(&Context->Hw,
+                                          ++Context->PowerModeWrites,
+                                          in.Size == APPLE_SMC_POWER_MODE_LOW);
+        SMCGPIO_LOG(NT_SUCCESS(status) ? DPFLTR_INFO_LEVEL
+                                       : DPFLTR_WARNING_LEVEL,
+                    "power mode notice: %s (%08lX)\n",
+                    in.Size == APPLE_SMC_POWER_MODE_LOW ? "low power"
+                                                        : "automatic",
+                    (ULONG)status);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, FALSE);
+        break;
+    }
+
     default:
         /* No other function exists.  The only writable objects are the
-         * firmware-enumerated fan target/mode keys, the charge limit and the
-         * multitouch reset lines above. */
+         * firmware-enumerated fan target/mode keys, the charge limit, the
+         * multitouch reset lines and the power mode above. */
         return AppleSmcGpioDiagResult(Context, STATUS_INVALID_DEVICE_REQUEST,
                                       TRUE);
     }

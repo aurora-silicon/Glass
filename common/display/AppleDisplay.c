@@ -540,9 +540,15 @@ static NTSTATUS AppleDisplayMapFrameBuffer(PAPPLE_DISPLAY_DEVICE Device)
               asi_disp_fb_is_j313_native(Info->Width, Info->Height,
                                          Info->Pitch) ||
               (AppleDisplayDirectOwnerBoard() != NULL &&
-               Info->Width == AppleDisplayDirectOwnerBoard()->panel_width &&
-               Info->Height == AppleDisplayDirectOwnerBoard()->panel_height &&
-               Info->Pitch == AppleDisplayDirectOwnerBoard()->panel_stride)))
+               ((AppleDisplayDirectOwnerBoard()->panel_width != 0u &&
+                 Info->Width == AppleDisplayDirectOwnerBoard()->panel_width &&
+                 Info->Height == AppleDisplayDirectOwnerBoard()->panel_height &&
+                 Info->Pitch == AppleDisplayDirectOwnerBoard()->panel_stride) ||
+                (AppleDisplayDirectOwnerBoard()->board_id ==
+                     ASI_DCP_BOARD_DYNAMIC &&
+                 AppleDisplayDirectOwnerBoard()->panel_width == 0u &&
+                 Info->Width <= UINT32_MAX / 4u &&
+                 Info->Pitch == Info->Width * 4u)))))
 #endif
     ) {
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
@@ -2009,35 +2015,48 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
          * exactly one common run large enough for the pinned mode. */
         {
             BOOLEAN IsT6000 = Device->DcpPlatform.DcpDart.IsT6000;
-            /* T6020 serves both screen sizes. Mu publishes stride * height
-             * rounded to a 16 KiB page, unlike a potentially larger DART run. */
-            uint64_t FbLength = Device->DcpPlatform.Inventory.boot_framebuffer.length;
-            uint32_t Height = IsT6000 ? ASI_DISP_J516C_HEIGHT : ASI_DISP_J414S_HEIGHT;
-            uint32_t Pitch;
-            uint64_t MinFbSize;
-
+            uint32_t Width = ASI_DISP_J414S_WIDTH;
+            uint32_t Height = ASI_DISP_J414S_HEIGHT;
+            uint32_t Pitch = ASI_DISP_J414S_STRIDE;
+            const struct asi_disp_dcp_resource_inventory *Inventory =
+                &Device->DcpPlatform.Inventory;
+            Status = STATUS_NOT_FOUND;
             if (!IsT6000) {
+                /* T6020 serves both 14- and 16-inch panels. Mu publishes
+                 * stride * height rounded to a 16 KiB page, unlike a
+                 * potentially larger DART run. */
+                uint64_t FbLength = Inventory->boot_framebuffer.length;
                 if (FbLength == ((ASI_DISP_J416S_STRIDE * ASI_DISP_J416S_HEIGHT +
-                                  0x3fffu) & ~0x3fffu))
+                                  0x3fffu) & ~0x3fffu)) {
+                    Width = ASI_DISP_J416S_WIDTH;
                     Height = ASI_DISP_J416S_HEIGHT;
-                else if (FbLength == ((ASI_DISP_J416S_STRIDE *
-                                       ASI_DISP_J416S_NOTCH_CROPPED_HEIGHT +
-                                       0x3fffu) & ~0x3fffu))
+                    Pitch = ASI_DISP_J416S_STRIDE;
+                } else if (FbLength == ((ASI_DISP_J416S_STRIDE *
+                                         ASI_DISP_J416S_NOTCH_CROPPED_HEIGHT +
+                                         0x3fffu) & ~0x3fffu)) {
+                    Width = ASI_DISP_J416S_WIDTH;
                     Height = ASI_DISP_J416S_NOTCH_CROPPED_HEIGHT;
+                    Pitch = ASI_DISP_J416S_STRIDE;
+                }
             }
-            Pitch = Height == ASI_DISP_J414S_HEIGHT ? ASI_DISP_J414S_STRIDE
-                                                    : ASI_DISP_J416S_STRIDE;
-            MinFbSize = (uint64_t)Pitch * Height;
-            Status = AppleDisplayDcpPlatformDiscoverInheritedFramebuffer(
-                &Device->DcpPlatform, MinFbSize,
-                &RetainedPhysical, &RetainedDva, &RetainedLength);
+            if (!IsT6000 || (Inventory->boot_framebuffer_present &&
+                asi_disp_t6000_retained_mode(Inventory->boot_framebuffer.length,
+                                             &Width, &Height, &Pitch))) {
+                Status = AppleDisplayDcpPlatformDiscoverInheritedFramebuffer(
+                    &Device->DcpPlatform, (uint64_t)Pitch * Height,
+                    &RetainedPhysical, &RetainedDva, &RetainedLength);
+                if (IsT6000 && NT_SUCCESS(Status) &&
+                    !asi_disp_boot_framebuffer_matches(
+                        Inventory, (uint64_t)RetainedPhysical.QuadPart, Pitch, Height))
+                    Status = STATUS_NOT_FOUND;
+            }
             Device->StartTelemetry.retained_discovery_status = (int32_t)Status;
             Device->StartTelemetry.retained_device_address = RetainedDva;
             Device->StartTelemetry.retained_mapped_length = RetainedLength;
             if (NT_SUCCESS(Status)) {
                 RtlZeroMemory(&Device->PostDisplayInfo,
                               sizeof(Device->PostDisplayInfo));
-                Device->PostDisplayInfo.Width = Pitch / 4u;
+                Device->PostDisplayInfo.Width = Width;
                 Device->PostDisplayInfo.Height = Height;
                 Device->PostDisplayInfo.Pitch = Pitch;
             }
@@ -2519,7 +2538,8 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         const struct asi_dcp_board_config *OwnerBoardPre =
             AppleDisplayDirectOwnerBoard();
         if (OwnerBoardPre != NULL &&
-            OwnerBoardPre->preferred_refresh_hz >= 120u) {
+            (OwnerBoardPre->preferred_refresh_hz >= 120u ||
+             AppleDisplayDirectOwnerRefreshHz() >= 120u)) {
             DirectProMotionOwner = TRUE;
         }
 #endif
@@ -2647,70 +2667,16 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
             int TimingRc;
 #if APPLE_DISPLAY_DIRECT_SESSION
             /* Select native raster timing from the active board's geometry
-             * (or framebuffer geometry if no OwnerBoard is registered), so all
-             * 13"/14"/15"/16" siblings receive their exact native timing. */
-            if (OwnerBoard != NULL) {
-                if (Panel16) {
-                    /* Mu may hide the notch rows: 3456x2160. */
-                    TimingRc = asi_disp_timing_j416s_fixed(
-                        Device->PostDisplayInfo.Width,
-                        Device->PostDisplayInfo.Height, RefreshHz,
-                        &Device->NativeTiming);
-                } else if (OwnerBoard->panel_width == 3456u &&
-                           OwnerBoard->panel_height == 2234u) {
-                    TimingRc = asi_disp_timing_j516c_fixed(
-                        RefreshHz, &Device->NativeTiming);
-                } else if (OwnerBoard->panel_width == 3024u &&
-                           OwnerBoard->panel_height == 1964u) {
-                    TimingRc = asi_disp_timing_j414s_fixed(
-                        RefreshHz, &Device->NativeTiming);
-                } else if (OwnerBoard->panel_width == 2880u &&
-                           OwnerBoard->panel_height == 1864u) {
-                    TimingRc = asi_disp_timing_j815_fixed(
-                        RefreshHz, &Device->NativeTiming);
-                } else if (OwnerBoard->panel_width == 2560u &&
-                           OwnerBoard->panel_height == 1600u) {
-                    TimingRc = asi_disp_timing_j313_fixed(
-                        RefreshHz, &Device->NativeTiming);
-                } else if (OwnerBoard->panel_width == 2560u &&
-                           OwnerBoard->panel_height == 1664u) {
-                    TimingRc = asi_disp_timing_j813_fixed(
-                        RefreshHz, &Device->NativeTiming);
-                } else {
-                    TimingRc = asi_disp_timing_mu_rb(
-                        OwnerBoard->panel_width, OwnerBoard->panel_height,
-                        RefreshHz, &Device->NativeTiming);
-                }
-            } else if (AppleDisplayDirectOwnerActive() &&
-                       asi_disp_fb_is_j516c_native(
-                           Device->PostDisplayInfo.Width,
-                           Device->PostDisplayInfo.Height,
-                           Device->PostDisplayInfo.Pitch)) {
-                TimingRc = asi_disp_timing_j516c_fixed(
-                    RefreshHz, &Device->NativeTiming);
-            } else if (AppleDisplayDirectOwnerActive() &&
-                       asi_disp_fb_is_j414s_native(
-                           Device->PostDisplayInfo.Width,
-                           Device->PostDisplayInfo.Height,
-                           Device->PostDisplayInfo.Pitch)) {
-                TimingRc = asi_disp_timing_j414s_fixed(
-                    RefreshHz, &Device->NativeTiming);
-            } else if (AppleDisplayDirectOwnerActive() &&
-                       asi_disp_fb_is_j313_native(
-                           Device->PostDisplayInfo.Width,
-                           Device->PostDisplayInfo.Height,
-                           Device->PostDisplayInfo.Pitch)) {
-                TimingRc = asi_disp_timing_j313_fixed(
-                    RefreshHz, &Device->NativeTiming);
-            } else if (AppleDisplayDirectOwnerActive() &&
-                       asi_disp_fb_is_j815_native(
-                           Device->PostDisplayInfo.Width,
-                           Device->PostDisplayInfo.Height,
-                           Device->PostDisplayInfo.Pitch)) {
-                TimingRc = asi_disp_timing_j815_fixed(
-                    RefreshHz, &Device->NativeTiming);
-            } else if (AppleDisplayDirectOwnerActive()) {
-                TimingRc = asi_disp_timing_j813_fixed(
+             * (or active framebuffer geometry when OwnerBoard is NULL or
+             * dynamically synthesized without hardcoded panel dimensions),
+             * falling back to asi_disp_timing_mu_rb() rather than J813. */
+            if (OwnerBoard != NULL || AppleDisplayDirectOwnerActive()) {
+                TimingRc = asi_disp_select_direct_timing(
+                    OwnerBoard != NULL ? OwnerBoard->panel_width : 0u,
+                    OwnerBoard != NULL ? OwnerBoard->panel_height : 0u,
+                    Device->PostDisplayInfo.Width,
+                    Device->PostDisplayInfo.Height,
+                    Device->PostDisplayInfo.Pitch,
                     RefreshHz, &Device->NativeTiming);
             } else {
                 TimingRc = Panel16
@@ -3472,6 +3438,13 @@ static VOID AppleDisplayDirectFillDmmSignalInfo(
  * limit, kept for the boot (item 65). NULL: gate 7's single buffer. */
 #define APPLE_DISPLAY_DIRECT_DART_PAGE 0x4000u
 static PUCHAR AppleDisplayDirectBackVa;
+/* The back buffer the display DART maps, flips or not. It outlives a driver
+ * update, and the next driver takes the same one: its mapping is a whole
+ * window of a small table. */
+static struct {
+    PUCHAR Va;
+    uint64_t Physical, Length;
+} AppleDisplayDirectBackMapped;
 
 /* Gate 7 and 8 attach (items 37, 61, 69, 70). Gate 8 first allocates the
  * back buffer, so both buffers are mapped before the DCP scans either. */
@@ -3479,7 +3452,7 @@ static VOID AppleDisplayDirectAttach(_In_ PAPPLE_DISPLAY_DEVICE Device)
 {
     PHYSICAL_ADDRESS Lowest, Highest, Boundary, Physical, Aligned;
     SIZE_T Length, Skip;
-    PUCHAR Raw = NULL;
+    PUCHAR Raw = NULL, Back = NULL;
     BOOLEAN Flips = FALSE, Mapped = FALSE;
 
     if (!AppleDisplayDirectOwnerActive())
@@ -3492,9 +3465,16 @@ static VOID AppleDisplayDirectAttach(_In_ PAPPLE_DISPLAY_DEVICE Device)
         Lowest.QuadPart = 0;
         Highest.QuadPart = (LONGLONG)((UINT64_C(1) << 42) - 1u);
         Boundary.QuadPart = 0;
-        Raw = MmAllocateContiguousMemorySpecifyCache(
-            Length + APPLE_DISPLAY_DIRECT_DART_PAGE - 1u, Lowest, Highest,
-            Boundary, MmWriteCombined);
+        Aligned.QuadPart = 0;
+        if (AppleDisplayDirectBackMapped.Va != NULL &&
+            AppleDisplayDirectBackMapped.Length == Length) {
+            Back = AppleDisplayDirectBackMapped.Va;
+            Aligned.QuadPart = (LONGLONG)AppleDisplayDirectBackMapped.Physical;
+        } else {
+            Raw = MmAllocateContiguousMemorySpecifyCache(
+                Length + APPLE_DISPLAY_DIRECT_DART_PAGE - 1u, Lowest, Highest,
+                Boundary, MmWriteCombined);
+        }
         if (Raw != NULL) {
             Physical = MmGetPhysicalAddress(Raw);
             Skip = (SIZE_T)((APPLE_DISPLAY_DIRECT_DART_PAGE -
@@ -3502,15 +3482,24 @@ static VOID AppleDisplayDirectAttach(_In_ PAPPLE_DISPLAY_DEVICE Device)
                               (APPLE_DISPLAY_DIRECT_DART_PAGE - 1u))) &
                             (APPLE_DISPLAY_DIRECT_DART_PAGE - 1u));
             Aligned.QuadPart = Physical.QuadPart + (LONGLONG)Skip;
+            Back = Raw + Skip;
+        }
+        if (Back != NULL) {
             (VOID)AppleDisplayDirectOwnerAttachSurfaces(
                 Device->PostDisplayInfo.PhysicAddress, Aligned,
                 (ULONG64)Length, Device->PostDisplayInfo.Width,
                 Device->PostDisplayInfo.Height, Device->PostDisplayInfo.Pitch,
                 &Flips, &Mapped);
             if (Flips)
-                AppleDisplayDirectBackVa = Raw + Skip; /* item 65: for the boot */
-            else if (!Mapped)
+                AppleDisplayDirectBackVa = Back; /* item 65: for the boot */
+            if (Mapped) {
+                AppleDisplayDirectBackMapped.Va = Back;
+                AppleDisplayDirectBackMapped.Physical =
+                    (uint64_t)Aligned.QuadPart;
+                AppleDisplayDirectBackMapped.Length = Length;
+            } else if (!Flips && Raw != NULL) {
                 MmFreeContiguousMemory(Raw); /* the DART never saw it */
+            }
             return;
         }
         DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
@@ -6366,6 +6355,37 @@ NTSTATUS AppleDisplayLibraryBeginScanoutQuiesce(
     return AppleDisplayBeginScanoutQuiesce(Device);
 }
 
+#if APPLE_DISPLAY_DIRECT_SESSION
+NTSTATUS AppleDisplayLibraryHandoverRelease(
+    _Out_ PAPPLE_DISPLAY_DIRECT_HANDOVER Out)
+{
+    NTSTATUS Status = AppleDisplayDirectOwnerRelease(Out);
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (Out->Owner.kept[1].length != 0u) {
+        if (AppleDisplayDirectBackMapped.Physical !=
+                Out->Owner.kept[1].physical ||
+            AppleDisplayDirectBackMapped.Length != Out->Owner.kept[1].length)
+            RtlZeroMemory(&Out->Owner.kept[1], sizeof(Out->Owner.kept[1]));
+        else
+            Out->BackVa = AppleDisplayDirectBackMapped.Va;
+    }
+    return STATUS_SUCCESS;
+}
+
+VOID AppleDisplayLibraryHandoverAccept(
+    _In_ const APPLE_DISPLAY_DIRECT_HANDOVER *In)
+{
+    if (In->BackVa != NULL) {
+        AppleDisplayDirectBackMapped.Va = In->BackVa;
+        AppleDisplayDirectBackMapped.Physical = In->Owner.kept[1].physical;
+        AppleDisplayDirectBackMapped.Length = In->Owner.kept[1].length;
+    }
+    AppleDisplayDirectPlatformAccept(In);
+}
+#endif
+
 NTSTATUS AppleDisplayLibrarySetDirectResourceInventory(
     PAPPLE_DISPLAY_DEVICE Device, const struct asi_direct_range *Memory, SIZE_T Count)
 {
@@ -6375,7 +6395,7 @@ NTSTATUS AppleDisplayLibrarySetDirectResourceInventory(
     if (Device == NULL || Device->Started || Device->EmbeddedResourceInventoryReady ||
         KeGetCurrentIrql() != PASSIVE_LEVEL || AppleDisplayDirectEmbeddedDevice != NULL ||
         AppleDisplayDirectOwnerActive()) return STATUS_INVALID_DEVICE_STATE;
-    Board = asi_dcp_board_detect_from_windows(Memory, Count);
+    Board = AppleDisplayDirectPlatformResolveBoard(Memory, Count);
     if (Board == NULL ||
         asi_direct_resources_validate_ex(Board, Memory, Count, 0, Normalized) !=
             ASI_DIRECT_OK)

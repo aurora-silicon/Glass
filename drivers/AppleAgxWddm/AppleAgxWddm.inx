@@ -37,7 +37,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderString%
-DriverVer   = 01/01/2027,0.1.992.0
+DriverVer   = 01/01/2027,0.1.997.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -124,6 +124,10 @@ HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11,AuroraD3D11
 HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11.dll","%13%\AuroraD3D11.dll","%13%\AuroraD3D12.dll"
 HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
 HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
+; AGXW_HANDOVER_VERSION and the image of this package: what the running driver
+; asks before it leaves the hardware to it (FAILURE-MODES-live-update.md U1-U3).
+HKR,, AgxwHandoverVersion, %REG_DWORD%, 3
+HKR,, AgxwHandoverImage, %REG_SZ%, "%13%\AppleAgxWddm.sys"
 HKR,, AgxwUnifiedArm, %REG_DWORD_NOCLOBBER%, 0x4a313355
 HKR,, AgxwUnifiedPersist, %REG_DWORD_NOCLOBBER%, 1
 HKR, Parameters, DcpSessionArm, %REG_DWORD_NOCLOBBER%, 0x44313349

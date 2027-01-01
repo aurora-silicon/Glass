@@ -244,6 +244,103 @@ TestAdtAndPrecedence(void)
               src == APPLE_WIFI_MAC_SRC_NONE &&
               memcmp(out, zeroMac, 6u) == 0,
           "BT missing registry + missing ADT fails closed");
+
+    /* 4. Real Centauri N1 ADT shape (T8142/T6050/T8152):
+     *    NO /arm-io/wlan; Wi-Fi MAC lives at /arm-io/apcie0/pci-bridge0/centauri-alpha,
+     *    while sibling Ethernet lan0/lan-10gb/aqc-a nodes carry other local-mac-address
+     *    properties that must NEVER be mistaken for Wi-Fi. */
+    {
+        const uint8_t n1WifiMac[6] = { 0xbc, 0xd0, 0x74, 0x12, 0x34, 0x56 };
+        const uint8_t lanMac[6] = { 0x3c, 0x06, 0x30, 0x99, 0x88, 0x77 };
+        const uint8_t n1BtBdAddrLsb[6] = { 0xcc, 0xbb, 0xaa, 0x74, 0xd0, 0xbc };
+        const uint8_t n1BtExpected[6] = { 0xbc, 0xd0, 0x74, 0xaa, 0xbb, 0xcc };
+        struct adt_tree t;
+
+        memset(&t, 0, sizeof(t));
+        BeginNode(&t, 1u, 1u);
+        PutProp(&t, "name", "device-tree", sizeof("device-tree"));
+        BeginNode(&t, 1u, 2u);
+        PutProp(&t, "name", "arm-io", sizeof("arm-io"));
+        /* Sibling i2c1/aqc-a Ethernet must be ignored */
+        BeginNode(&t, 1u, 1u);
+        PutProp(&t, "name", "i2c1", sizeof("i2c1"));
+        BeginNode(&t, 2u, 0u);
+        PutProp(&t, "name", "aqc-a", sizeof("aqc-a"));
+        PutProp(&t, "local-mac-address", lanMac, sizeof(lanMac));
+        /* apcie0 with pci-bridge0 (centauri-alpha + centauri-beta) and pci-bridge2 (lan-10gb) */
+        BeginNode(&t, 1u, 2u);
+        PutProp(&t, "name", "apcie0", sizeof("apcie0"));
+        BeginNode(&t, 1u, 2u);
+        PutProp(&t, "name", "pci-bridge0", sizeof("pci-bridge0"));
+        BeginNode(&t, 2u, 0u);
+        PutProp(&t, "name", "centauri-alpha", sizeof("centauri-alpha"));
+        PutProp(&t, "local-mac-address", n1WifiMac, sizeof(n1WifiMac));
+        BeginNode(&t, 2u, 0u);
+        PutProp(&t, "name", "centauri-beta", sizeof("centauri-beta"));
+        PutProp(&t, "local-bd-address", n1BtBdAddrLsb, sizeof(n1BtBdAddrLsb));
+        BeginNode(&t, 1u, 1u);
+        PutProp(&t, "name", "pci-bridge2", sizeof("pci-bridge2"));
+        BeginNode(&t, 2u, 0u);
+        PutProp(&t, "name", "lan-10gb", sizeof("lan-10gb"));
+        PutProp(&t, "local-mac-address", lanMac, sizeof(lanMac));
+
+        Check(AppleWifiAdtQueryWifiMac(t.bytes, t.length, out) == 1 &&
+                  memcmp(out, n1WifiMac, 6u) == 0,
+              "Centauri N1 extracts Wi-Fi MAC from /arm-io/apcie0/pci-bridge0/centauri-alpha");
+        Check(AppleAdtQueryWifiMac(t.bytes, t.length, out) == 1 &&
+                  memcmp(out, n1WifiMac, 6u) == 0,
+              "AppleAdtQueryWifiMac matches centauri-alpha without reading lan-10gb");
+        Check(AppleWifiAdtQueryBtMac(t.bytes, t.length, out) == 1 &&
+                  memcmp(out, n1BtExpected, 6u) == 0,
+              "BT local-bd-address on centauri-beta reversed to display/network order");
+    }
+
+    /* 5. Dual-die Ultra /arm-io0/{wlan,bluetooth} + Broadcom dummy/template
+     *    fallback from Wi-Fi device node to /chosen/mac-address-wifi0 */
+    {
+        struct adt_tree t;
+
+        memset(&t, 0, sizeof(t));
+        BeginNode(&t, 1u, 2u);
+        PutProp(&t, "name", "device-tree", sizeof("device-tree"));
+        BeginNode(&t, 2u, 0u);
+        PutProp(&t, "name", "chosen", sizeof("chosen"));
+        PutProp(&t, "mac-address-wifi0", chosenWifi, sizeof(chosenWifi));
+        BeginNode(&t, 1u, 2u);
+        PutProp(&t, "name", "arm-io0", sizeof("arm-io0"));
+        BeginNode(&t, 2u, 0u);
+        PutProp(&t, "name", "wlan", sizeof("wlan"));
+        PutProp(&t, "local-mac-address", dummyMac, sizeof(dummyMac));
+        BeginNode(&t, 2u, 0u);
+        PutProp(&t, "name", "bluetooth", sizeof("bluetooth"));
+        PutProp(&t, "local-mac-address", btMac, sizeof(btMac));
+
+        Check(AppleWifiAdtQueryWifiMac(t.bytes, t.length, out) == 1 &&
+                  memcmp(out, chosenWifi, 6u) == 0,
+              "Broadcom dummy in /arm-io0/wlan falls back to /chosen/mac-address-wifi0");
+        Check(AppleWifiAdtQueryBtMac(t.bytes, t.length, out) == 1 &&
+                  memcmp(out, btMac, 6u) == 0,
+              "Dual-die Ultra /arm-io0/bluetooth resolves BT BD_ADDR");
+    }
+    {
+        struct adt_tree t;
+
+        memset(&t, 0, sizeof(t));
+        BeginNode(&t, 1u, 2u);
+        PutProp(&t, "name", "device-tree", sizeof("device-tree"));
+        BeginNode(&t, 2u, 0u);
+        PutProp(&t, "name", "chosen", sizeof("chosen"));
+        PutProp(&t, "mac-address-wifi0", chosenWifi, sizeof(chosenWifi));
+        BeginNode(&t, 1u, 1u);
+        PutProp(&t, "name", "arm-io", sizeof("arm-io"));
+        BeginNode(&t, 2u, 0u);
+        PutProp(&t, "name", "wlan", sizeof("wlan"));
+        PutPropRaw(&t, "local-mac-address", wlanMac, sizeof(wlanMac), 0x80000000u);
+
+        Check(AppleWifiAdtQueryWifiMac(t.bytes, t.length, out) == 1 &&
+                  memcmp(out, chosenWifi, 6u) == 0,
+              "Template-flagged /arm-io/wlan ignored, falls back to /chosen/mac-address-wifi0");
+    }
 }
 
 int

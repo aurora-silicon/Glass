@@ -17,7 +17,9 @@ thread, 2 s and 20 s after the device was removed.
 - **A. Keep running.** An adapter that has started answers no when the PnP
   manager asks to remove or stop it. Windows then leaves the running driver
   alone and reports that a restart is needed (rc 3010). The new driver starts
-  at the next boot.
+  at the next boot. Since the driver can hand its running firmware to the next
+  one ([FAILURE-MODES-live-update.md](FAILURE-MODES-live-update.md)), it answers
+  no only when that hand-over is not possible; A then holds as written here.
 - **B. Closed boundary.** After `RemoveDevice` dxgkrnl's device handle is no
   longer valid, but a kept context lives on until the restart. Its last step is
   to close `AgxwSynchronizeDxgkInterrupt` and `DxgkCbQueueDpc` for good.
@@ -34,7 +36,7 @@ thread, 2 s and 20 s after the device was removed.
 | L8 | A callback is inside dxgkrnl when B closes | B takes the mutex every such call holds | code |
 | L9 | B closes while the stop still needs the callbacks | it is the last step of `RemoveDevice`, after the threads and timers have ended | code |
 | L10 | A late caller spins because it retries a refused call | only `STATUS_DEVICE_BUSY` is retried; B answers `STATUS_DEVICE_REMOVED` | code |
-| L11 | A second package is installed before the restart | same answer again; the last one installed starts at the next boot | E2E |
+| L11 | A second package is installed before the restart | same answer again, or a hand-over if that package allows one; the last one installed starts at the next boot | E2E |
 | L12 | The new driver does not start at the next boot | the marker key is volatile; the service already points to the new file | E2E |
 | L13 | After a removal without asking (L4), or a stop through `StopDeviceAndReleasePostDisplayOwnership`, the driver still counts the adapter as running and refuses for a device that is gone | every stop and remove path forgets this adapter's PDO, and only its own | code |
 | L14 | A DPC passed the check just before B closed and is about to call dxgkrnl | B closes first, then waits until every running and queued DPC has ended; a later one finds it closed | code |

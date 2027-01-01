@@ -180,9 +180,10 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
     /* AppleDisplay's v3 direct-session contract maps a single primary swap
      * surface alongside the dedicated hardware cursor plane across M1-M6, so
      * advertise one hardware overlay/MPO plane truthfully until a multi-layer
-     * v4 scanout ABI exists. */
+     * v4 scanout ABI exists. The switch adds one plane for a video;
+     * MaxOverlays counts the overlays of the older interface, not planes. */
     caps->MaxOverlays = 1;
-    caps->MaxOverlayPlanes = 1;
+    caps->MaxOverlayPlanes = Adapter->VideoPlane.Enabled ? 2 : 1;
     caps->SupportNonVGA = TRUE; /* there is no VGA on this platform, ever */
     caps->SupportSmoothRotation = FALSE;
     /* DirectFlip means DWM's own composition surface may become scanout.
@@ -2303,6 +2304,8 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
                 identity.features |= AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT;
             else
                 identity.features &= ~AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT;
+            if (AgxwVideoPlaneOffered(Adapter))
+                identity.features |= AGXW_IDENTITY_FEAT_VIDEO_PLANE;
         }
         RtlCopyMemory(Query->pOutputData, &identity, sizeof(identity));
     }

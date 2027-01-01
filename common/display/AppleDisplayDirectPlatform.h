@@ -29,6 +29,13 @@
  * up, returns *Handled = FALSE so StartDevice continues on the POST-only
  * path and AppleDisplay owns the panel for the rest of the boot.
  */
+/* Resolve a verified static board descriptor or dynamically synthesize one from
+ * validated _CRS display windows plus live Aura EL2 ADT (PASSIVE_LEVEL).
+ * Returns NULL (fail closed) on invalid windows, missing/corrupt ADT, or T6032. */
+const struct asi_dcp_board_config *AppleDisplayDirectPlatformResolveBoard(
+    _In_reads_(Count) const struct asi_direct_range *Memory,
+    _In_ SIZE_T Count);
+
 NTSTATUS AppleDisplayDirectPlatformProbeStart(
     _In_ PDEVICE_OBJECT PhysicalDeviceObject,
     _In_opt_ PCM_RESOURCE_LIST TranslatedResources,
@@ -37,6 +44,15 @@ NTSTATUS AppleDisplayDirectPlatformProbeStart(
 NTSTATUS AppleDisplayDirectPlatformProbeInventoryStart(
     PDEVICE_OBJECT PhysicalDeviceObject, const struct asi_direct_range *Memory,
     SIZE_T Count, PBOOLEAN Handled);
+
+#if APPLE_DISPLAY_DIRECT_SESSION
+#include "AppleDisplayDirectSessionPlatform.h"
+
+/* The next start takes over the last driver's session: no probe and no arm.
+ * It fails with STATUS_PNP_REBOOT_REQUIRED when the hand-over does not fit. */
+VOID AppleDisplayDirectPlatformAccept(
+    _In_ const APPLE_DISPLAY_DIRECT_HANDOVER *In);
+#endif
 
 /* The read-only probe again, without an arm and without a record, for the
  * panel owner's resume after a cold boot (S4). PASSIVE_LEVEL. Success only

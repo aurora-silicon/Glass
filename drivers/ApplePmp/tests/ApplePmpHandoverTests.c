@@ -1078,6 +1078,62 @@ static void test_t6032_and_t6051_profiles(void)
     CHECK(p6051->agx_mode == p6050->agx_mode);
 }
 
+/*
+ * Failure modes verified:
+ *   - FM-PMP-1: Unknown / unverified chip IDs fail closed (return NULL) instead
+ *               of aliasing to a 42-bit generic PMPv2 profile.
+ *   - FM-PMP-2: Every verified M1-M6 chip ID resolves to its exact profile with
+ *               the expected protocol version (v1 vs v2) and DMA width.
+ */
+static void test_all_soc_profiles_and_fail_closed(void)
+{
+    static const struct {
+        uint32_t chip_id;
+        const char *name;
+        bool pmp_v1;
+        uint8_t dma_bits;
+    } known[] = {
+        { 0x8103u, "t8103", true,  32u },
+        { 0x6000u, "t6000", false, 36u },
+        { 0x6001u, "t6001", false, 36u },
+        { 0x6002u, "t6002", false, 36u },
+        { 0x8112u, "t8112", false, 36u },
+        { 0x6020u, "t6020", false, 36u },
+        { 0x6021u, "t6021", false, 36u },
+        { 0x6022u, "t6022", false, 36u },
+        { 0x8122u, "t8122", false, 36u },
+        { 0x6030u, "t6030", false, 42u },
+        { 0x6031u, "t6031", false, 42u },
+        { 0x6034u, "t6034", false, 42u },
+        { 0x6032u, "t6032", false, 42u },
+        { 0x8132u, "t8132", false, 36u },
+        { 0x6040u, "t6040", false, 42u },
+        { 0x6041u, "t6041", false, 42u },
+        { 0x8140u, "t8140", false, 42u },
+        { 0x8142u, "t8142", false, 42u },
+        { 0x6050u, "t6050", false, 42u },
+        { 0x6051u, "t6051", false, 42u },
+        { 0x8152u, "t8152", false, 42u },
+    };
+    static const uint32_t unknown[] = {
+        0x0000u, 0x6042u, 0x6052u, 0x6060u, 0x8100u, 0x8162u, 0x9999u, 0xffffffffu,
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+        const struct apple_pmp_soc_profile *p = apple_pmp_lookup_profile(known[i].chip_id);
+        CHECK(p != NULL);
+        CHECK(p->chip_id == known[i].chip_id);
+        CHECK(strcmp(p->name, known[i].name) == 0);
+        CHECK(p->pmp_v1 == known[i].pmp_v1);
+        CHECK(p->dma_bits == known[i].dma_bits);
+    }
+
+    for (i = 0; i < sizeof(unknown) / sizeof(unknown[0]); i++) {
+        CHECK(apple_pmp_lookup_profile(unknown[i]) == NULL);
+    }
+}
+
 int main(void)
 {
     size_t i;
@@ -1101,6 +1157,8 @@ int main(void)
     test_full_window();
     g_case = "t6032/t6051 profiles";
     test_t6032_and_t6051_profiles();
+    g_case = "all soc profiles and fail-closed";
+    test_all_soc_profiles_and_fail_closed();
     printf("apple-pmp: takeover tests passed (record %zu bytes)\n", sizeof(record));
     return 0;
 }

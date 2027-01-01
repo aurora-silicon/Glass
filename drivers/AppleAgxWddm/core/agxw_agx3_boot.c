@@ -2703,8 +2703,12 @@ static void power_hook(struct agxw_g17_boot *b, uint32_t state)
 
 int agxw_g17_boot_soc_hold(struct agxw_g17_boot *b)
 {
-    if (b == NULL || !agxw_boot_ops(b)->supports_soc_sleep ||
-        b->config.g17p_regs != 0u || b->config.m5_graph != 0u)
+    const struct agxw_boot_backend_ops *be;
+
+    if (b == NULL)
+        return AGXW_G17_BOOT_ERR_STATE;
+    be = agxw_boot_backend_for_config(&b->config);
+    if (be == NULL || (!be->supports_handover && !be->supports_soc_sleep))
         return AGXW_G17_BOOT_ERR_STATE;
     if (!usable(b) || b->powered_off || b->soc_held || b->retained_stop != 0u)
         return AGXW_G17_BOOT_ERR_STATE;
@@ -2857,6 +2861,11 @@ uint32_t agxw_g17_boot_soc_release(struct agxw_g17_boot *b, uint32_t slept)
         power_hook(b, AGXW_G17_POWER_HOOK_ON);
         return AGXW_G17_SOC_KEPT;
     }
+    /* soc_restart() below is currently only generalized for base T8142;
+     * fail closed if a non-T8142 SoC ever reports slept != 0. */
+    if (!agxw_boot_ops(b)->supports_soc_sleep ||
+        b->config.g17p_regs != 0u || b->config.m5_graph != 0u)
+        return soc_lost(b);
 
     b->running = 0;
     b->warm = 1;
@@ -2879,6 +2888,60 @@ uint32_t agxw_g17_boot_soc_release(struct agxw_g17_boot *b, uint32_t slept)
         b->soc_restarts++;
     enter(b, AGXW_G17_STAGE_RUNNING);
     return AGXW_G17_SOC_RESTARTED;
+}
+
+/* ---- Driver update without a restart (FAILURE-MODES-live-update.md) --------------------- */
+
+int agxw_g17_boot_handover_ready(const struct agxw_g17_boot *b)
+{
+    const struct agxw_boot_backend_ops *be;
+
+    if (b == NULL || !b->running || b->faulted || b->powered_off || b->suspended_off || b->warm ||
+        b->retained_stop != 0u || !b->mapper.configured ||
+        b->mapper.transaction_active || b->mapper.recovery_required ||
+        b->g15 != NULL || b->g14 != NULL || b->g18 != NULL || b->g16x != NULL)
+        return 0;
+    be = agxw_boot_backend_for_config(&b->config);
+    return be != NULL && be->supports_handover;
+}
+
+int agxw_g17_boot_handover_detach(struct agxw_g17_boot *b)
+{
+    if (!agxw_g17_boot_handover_ready(b) || !b->soc_held)
+        return AGXW_G17_BOOT_ERR_STATE;
+    memset(&b->ops, 0, sizeof(b->ops));
+    memset(&b->config.uat_ops, 0, sizeof(b->config.uat_ops));
+    memset(&b->config.graph_ops, 0, sizeof(b->config.graph_ops));
+    memset(&b->mapper.ops, 0, sizeof(b->mapper.ops));
+    memset(&b->graph.ops, 0, sizeof(b->graph.ops));
+    b->backend_ops = NULL;
+    return AGXW_G17_BOOT_OK;
+}
+
+int agxw_g17_boot_handover_adopt(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,
+                                 const struct agxw_kernel_uat_ops *uat_ops,
+                                 const struct agxw_g17_ops *graph_ops)
+{
+    if (ops == NULL || uat_ops == NULL || graph_ops == NULL || ops->read32 == NULL ||
+        ops->write32 == NULL || ops->read64 == NULL || ops->write64 == NULL ||
+        ops->sleep_us == NULL || ops->stall_us == NULL || ops->counter == NULL ||
+        ops->barrier == NULL || ops->tlbi_all == NULL || ops->alloc_dma == NULL ||
+        uat_ops->allocate_page == NULL || uat_ops->read64 == NULL || uat_ops->write64 == NULL ||
+        uat_ops->sync_tlbi == NULL || uat_ops->resolve_page == NULL ||
+        graph_ops->allocate == NULL || graph_ops->sync == NULL)
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    /* Only a session its last driver let go of. */
+    if (!agxw_g17_boot_handover_ready(b) || !b->soc_held || b->backend_ops != NULL ||
+        b->ops.read32 != NULL || b->mapper.ops.read64 != NULL)
+        return AGXW_G17_BOOT_ERR_STATE;
+    b->ops = *ops;
+    b->config.uat_ops = *uat_ops;
+    b->config.graph_ops = *graph_ops;
+    b->mapper.ops = *uat_ops;
+    b->graph.ops = *graph_ops;
+    b->graph.mapper = &b->mapper;
+    b->backend_ops = agxw_boot_backend_for_config(&b->config);
+    return AGXW_G17_BOOT_OK;
 }
 
 /* ---- Stopped-register read (items 48-50) ------------------------------------------------ */
@@ -3174,12 +3237,12 @@ static int g18_v27_recover(struct agxw_g17_boot *b)
     return agxw_g18_boot_recover(b, 1, NULL, NULL);
 }
 
-#define AGXW_BOOT_BACKEND_ENTRY(NM, PFX, CAP_FB, V27_REC, M5_DVFS, SOC_SLP, PWR_LOST, REC_DIAG, \
-                                PHASE_FN, HALTED_FN, REC_FN, XRAY_FN)                           \
+#define AGXW_BOOT_BACKEND_ENTRY(NM, PFX, CAP_FB, V27_REC, M5_DVFS, SOC_SLP, HANDOVER, PWR_LOST, \
+                                REC_DIAG, PHASE_FN, HALTED_FN, REC_FN, XRAY_FN)                 \
     {                                                                                           \
         .name = (NM), .default_pstate_cap_fallback = (CAP_FB),                                  \
         .is_v27_recoverable = (V27_REC), .is_m5_regionc_dvfs = (M5_DVFS),                       \
-        .supports_soc_sleep = (SOC_SLP),                                                        \
+        .supports_soc_sleep = (SOC_SLP), .supports_handover = (HANDOVER),                       \
         .run = PFX##_run, .power_lost = (PWR_LOST), .poll = PFX##_poll,                         \
         .reports_pending = PFX##_reports_pending, .reports_need_wake = PFX##_reports_need_wake, \
         .send_control = PFX##_send_control, .publish_context = PFX##_publish_context,           \
@@ -3192,19 +3255,19 @@ static int g18_v27_recover(struct agxw_g17_boot *b)
     }
 
 static const struct agxw_boot_backend_ops g_agx3_boot_ops = AGXW_BOOT_BACKEND_ENTRY(
-    "agx3", agx3_boot, 1200u, 0u, 1u, 1u, agx3_boot_power_lost, NULL, NULL, agx3_v27_halted,
+    "agx3", agx3_boot, 1200u, 0u, 1u, 1u, 1u, agx3_boot_power_lost, NULL, NULL, agx3_v27_halted,
     agx3_v27_recover, NULL);
 static const struct agxw_boot_backend_ops g_g15_boot_ops = AGXW_BOOT_BACKEND_ENTRY(
-    "g15", agxw_g15_boot, 800u, 1u, 0u, 0u, agxw_g15_boot_power_lost, agxw_g15_boot_recover_diag,
+    "g15", agxw_g15_boot, 800u, 1u, 0u, 0u, 0u, agxw_g15_boot_power_lost, agxw_g15_boot_recover_diag,
     agxw_g15_boot_phase, agxw_g15_boot_halted, g15_v27_recover, agxw_g15_boot_copy_xray);
 static const struct agxw_boot_backend_ops g_g14_v27_2_boot_ops = AGXW_BOOT_BACKEND_ENTRY(
-    "g14_v27_2", agxw_g14_v27_2_boot, 600u, 1u, 0u, 0u, NULL, agxw_g14_v27_2_boot_recover_diag,
+    "g14_v27_2", agxw_g14_v27_2_boot, 600u, 1u, 0u, 0u, 0u, NULL, agxw_g14_v27_2_boot_recover_diag,
     agxw_g14_v27_2_boot_phase, agxw_g14_v27_2_boot_halted, g14_v27_recover,
     agxw_g14_v27_2_boot_copy_xray);
 static const struct agxw_boot_backend_ops g_g16x_boot_ops = AGXW_BOOT_BACKEND_ENTRY(
-    "g16x", agxw_g16x_boot, 1000u, 1u, 0u, 0u, NULL, NULL, NULL, NULL, g16x_v27_recover, NULL);
+    "g16x", agxw_g16x_boot, 1000u, 1u, 0u, 0u, 0u, NULL, NULL, NULL, NULL, g16x_v27_recover, NULL);
 static const struct agxw_boot_backend_ops g_g18_boot_ops = AGXW_BOOT_BACKEND_ENTRY(
-    "g18", agxw_g18_boot, 1300u, 1u, 0u, 0u, NULL, NULL, NULL, NULL, g18_v27_recover, NULL);
+    "g18", agxw_g18_boot, 1300u, 1u, 0u, 0u, 0u, NULL, NULL, NULL, NULL, g18_v27_recover, NULL);
 #undef AGXW_BOOT_BACKEND_ENTRY
 
 const struct agxw_boot_backend_ops *agxw_boot_backend_for_config(
@@ -3231,4 +3294,121 @@ const struct agxw_boot_backend_ops *agxw_boot_ops(const struct agxw_g17_boot *b)
     if (b->backend_ops != NULL)
         return b->backend_ops;
     return agxw_boot_backend_for_config(&b->config);
+}
+
+int agxw_agx3_boot_retains_mailbox_on_reset(const struct agxw_g17_boot *b)
+{
+    return b != NULL && agxw_boot_ops(b) == &g_agx3_boot_ops &&
+           PS_ACTUAL(b->trace.power_before[0]) == PS_ACTIVE &&
+           PS_ACTUAL(b->trace.power_before[1]) == PS_PWRGATE;
+}
+
+int agxw_agx3_boot_stop_for_reset(struct agxw_g17_boot *b)
+{
+    if (b == NULL || b->powered_off || agxw_boot_ops(b) != &g_agx3_boot_ops)
+        return AGXW_G17_BOOT_ERR_STATE;
+
+    /* Keep the two existing bounded attempts. A fault may already have
+     * issued STOP, or the second CPU may report idle after the first
+     * deadline. Reuse GPU-off's readback without its disarm/power cut.
+     * Neither attempt grants permission to release firmware memory. */
+    if (agx3_boot_stop_retained(b) == 0)
+        return 0;
+    return stop_confirm(b, 1);
+}
+
+/* The host's words of the firmware's power controller, in the PRIVATE object, by layout_class. No
+ * entry for the M5 Pro/Max graph: nobody has tried them there. */
+struct power_target_layout
+{
+    uint32_t enable, target_mw, reason;
+};
+static const struct power_target_layout power_target_layouts[3] = {
+    {0xe8a8u, 0xe8acu, 0xe8c4u}, /* 25G76 */
+    {0xeba8u, 0xebacu, 0xebc4u}, /* common26 */
+    {0u, 0u, 0u},
+};
+#define POWER_TARGET_REASON_LOW_POWER 0x31200003u
+#define POWER_TARGET_REASON_RESTORE 0x3000001du
+
+static int power_target_profile_verified(const struct agxw_g17_boot *b)
+{
+    /* Only base M5 (T8142) profiles have hardware-verified power-target control
+     * words and reason codes in PRIVATE. T8140 (J700 / g17p_regs) shares
+     * layout_class == 1 (common26) but its 0xeba8/0xebac/0xebc4 runtime words
+     * are unverified on silicon; fail closed so AppleCpuFreqPep stays in charge
+     * on the CPU side without poking unverified firmware fields. */
+    if (b->config.g17p_regs != 0u)
+        return 0;
+    return b->profile == AGXW_G17_PROFILE_25G76 ||
+           b->profile == AGXW_G17_PROFILE_26B123 ||
+           b->profile == AGXW_G17_PROFILE_J704_26B123 ||
+           b->profile == AGXW_G17_PROFILE_26C62 ||
+           b->profile == AGXW_G17_PROFILE_J704_26C62;
+}
+
+static const struct power_target_layout *power_target_layout(const struct agxw_g17_boot *b)
+{
+    const struct power_target_layout *l;
+
+    if (b == NULL || !b->running || b->faulted || b->powered_off || b->soc_held ||
+        agxw_boot_ops(b) != &g_agx3_boot_ops || b->graph.buffers[AGXW_G17_PRIVATE_CLUSTER].cpu == NULL ||
+        !power_target_profile_verified(b))
+        return NULL;
+    l = &power_target_layouts[layout_class(b)];
+    return l->enable != 0u ? l : NULL;
+}
+
+int agxw_g17_boot_takes_power_target(const struct agxw_g17_boot *b)
+{
+    const struct power_target_layout *l = power_target_layout(b);
+
+    return l != NULL &&
+           (b->power_target_engaged ||
+            ld32((const uint8_t *)b->graph.buffers[AGXW_G17_PRIVATE_CLUSTER].cpu, l->target_mw) != 0u);
+}
+
+/* One word for the running firmware: out of the caches before the next one follows. */
+static void power_target_store(struct agxw_g17_boot *b, uint32_t off, uint32_t value)
+{
+    uint8_t *p = private_cpu(b);
+
+    st32(p, off, value);
+    clean_poc_if(b, p + off, 4u);
+    barrier(b);
+}
+
+int agxw_g17_boot_set_power_target(struct agxw_g17_boot *b, uint32_t cap_mw)
+{
+    const struct power_target_layout *l = power_target_layout(b);
+    uint32_t live, wanted;
+    int ours;
+
+    if (l == NULL)
+        return AGXW_G17_BOOT_ERR_STATE;
+    live = ld32(private_cpu(b), l->target_mw);
+    if (!b->power_target_engaged)
+    {
+        if (cap_mw == 0u || live == 0u || cap_mw >= live)
+            return AGXW_G17_BOOT_OK;
+        b->power_target_engaged = 1u;
+        b->power_target_own_mw = live;
+        b->power_target_last_mw = live;
+    }
+    else if (live != b->power_target_last_mw)
+    {
+        /* The firmware's memory was set up again, after a sleep or a recovery. */
+        b->power_target_last_mw = 0u;
+    }
+    ours = cap_mw != 0u && cap_mw < b->power_target_own_mw;
+    wanted = ours ? cap_mw : b->power_target_own_mw;
+    if (!ours)
+        b->power_target_engaged = 0u;
+    if (wanted == b->power_target_last_mw)
+        return AGXW_G17_BOOT_OK;
+    power_target_store(b, l->reason, ours ? POWER_TARGET_REASON_LOW_POWER : POWER_TARGET_REASON_RESTORE);
+    power_target_store(b, l->target_mw, wanted);
+    power_target_store(b, l->enable, 1u);
+    b->power_target_last_mw = wanted;
+    return AGXW_G17_BOOT_OK;
 }

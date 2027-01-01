@@ -1234,7 +1234,7 @@ NTSTATUS AppleAopT8152AcxCreateCircuits(PNTASI_AOP_T8152_STATE State)
     }
 
     /* 4. Protected Internal Speakers (spkr) */
-    if (State->AmpsReady && State->SvcSpkr.Attached) {
+    if (State->Prof.SpeakerBoardVerified && State->AmpsReady && State->SvcSpkr.Attached) {
         status = T8152CreateOneCircuit(State, NtasiT8152StreamSpkr,
                                        &GUID_APPLE_T8152_SPKR_COMPONENT,
                                        &nameSpkr,

@@ -16,6 +16,12 @@
 #include "AppleUsb4.h"
 #include "../../common/adt/AppleAdtWin.h"
 #include "AppleUsb4IdentityCore.h"
+#include "AppleUsb4ProfileCore.h"
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(APPLE_USB4_HW_DESC_FLAG_ACIO_V1 == AURA_USBC_HW_DESC_FLAG_ACIO_V1,
+               "APPLE_USB4_HW_DESC_FLAG_ACIO_V1 must match AURA_USBC_HW_DESC_FLAG_ACIO_V1");
+#endif
 
 #define USB4_LOG(_lvl, _fmt, ...) \
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, (_lvl), "AppleUsb4: " _fmt, ##__VA_ARGS__)
@@ -234,33 +240,20 @@ static const APPLE_USB4_SOC_PROFILE kUsb4ProfileT6050 = {
 static const APPLE_USB4_SOC_PROFILE *
 AppleUsb4SelectProfile(uint32_t ChipId, const AURA_USBC_ADT_HW_DESC *HwDesc)
 {
-    switch (ChipId) {
-    case 0x8142u:
+    switch (AppleUsb4SelectProfileId(ChipId, HwDesc != NULL ? 1 : 0,
+                                     HwDesc != NULL ? HwDesc->Flags : 0u)) {
+    case AppleUsb4ProfileT8142:
         return &kUsb4ProfileT8142;
-    case 0x6050u:
-    case 0x6051u:
+    case AppleUsb4ProfileT6050:
         return &kUsb4ProfileT6050;
-    case 0x6030u:
+    case AppleUsb4ProfileT6030:
         return &kUsb4ProfileT6030;
-    case 0x8152u:
+    case AppleUsb4ProfileT8152:
         return &kUsb4ProfileT8152;
-    case 0x6031u:
-    case 0x6034u:
-    case 0x8122u:
+    case AppleUsb4ProfileT6031:
         return &kUsb4ProfileT6031;
-    case 0x8132u:
-    case 0x6040u:
-    case 0x6041u:
-        if (HwDesc != NULL && (HwDesc->Flags & AURA_USBC_HW_DESC_FLAG_ACIO_V1) == 0u) {
-            return &kUsb4ProfileT8142;
-        }
-        return &kUsb4ProfileT6031;
+    case AppleUsb4ProfileNone:
     default:
-        if (HwDesc != NULL && HwDesc->Version == AURA_USBC_HW_DESC_VERSION) {
-            return ((HwDesc->Flags & AURA_USBC_HW_DESC_FLAG_ACIO_V1) != 0u)
-                       ? &kUsb4ProfileT6031
-                       : &kUsb4ProfileT8142;
-        }
         return NULL;
     }
 }
@@ -592,22 +585,25 @@ static uint32_t ComputeCrc32(const uint8_t *Data, uint32_t Len)
  * 'AUCT' Handoff Validation & Dynamic Tunable Application
  * ------------------------------------------------------------------------- */
 
-static BOOLEAN ValidateHandoff(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
+static NTSTATUS ValidateHandoff(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
 {
+    Ctx->HandoffValid = FALSE;
+    Ctx->Profile = NULL;
+
     if (!Ctx->HandoffBase || Ctx->HandoffLen < sizeof(AURA_USBC_HANDOFF_HEADER)) {
-        return FALSE;
+        return STATUS_DEVICE_DATA_ERROR;
     }
     const AURA_USBC_HANDOFF_HEADER *hdr = (const AURA_USBC_HANDOFF_HEADER *)Ctx->HandoffBase;
     if (hdr->Magic != AURA_USBC_HANDOFF_MAGIC || hdr->Version != AURA_USBC_HANDOFF_VERSION) {
-        return FALSE;
+        return STATUS_DEVICE_DATA_ERROR;
     }
     if (hdr->UsedBytes < sizeof(AURA_USBC_HANDOFF_HEADER) || hdr->UsedBytes > Ctx->HandoffLen) {
-        return FALSE;
+        return STATUS_DEVICE_DATA_ERROR;
     }
     ULONG secTableEnd = sizeof(AURA_USBC_HANDOFF_HEADER) +
                         hdr->SectionCount * sizeof(AURA_USBC_HANDOFF_SECTION);
     if (secTableEnd > hdr->UsedBytes) {
-        return FALSE;
+        return STATUS_DEVICE_DATA_ERROR;
     }
 
     uint32_t savedCrc = hdr->Crc32;
@@ -624,7 +620,7 @@ static BOOLEAN ValidateHandoff(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
     crc = ~crc;
     if (crc != savedCrc) {
         USB4_LOG(DPFLTR_ERROR_LEVEL, "AUCT CRC32 mismatch: got 0x%08x expected 0x%08x\n", crc, savedCrc);
-        return FALSE;
+        return STATUS_DEVICE_DATA_ERROR;
     }
 
     AURA_USBC_ADT_HW_DESC hwDesc;
@@ -633,7 +629,7 @@ static BOOLEAN ValidateHandoff(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
         AppleUsb4SelectProfile(hdr->ChipId, hasHwDesc ? &hwDesc : NULL);
     if (baseProf == NULL) {
         USB4_LOG(DPFLTR_ERROR_LEVEL, "AUCT handoff has unsupported chip=0x%x\n", hdr->ChipId);
-        return FALSE;
+        return STATUS_NOT_SUPPORTED;
     }
 
     Ctx->RuntimeProfile = *baseProf;
@@ -694,7 +690,7 @@ static BOOLEAN ValidateHandoff(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
              (unsigned long long)Ctx->PciePolicy.DramSize,
              (unsigned long long)Ctx->PciePolicy.Ports[0].Mmio64Base,
              (unsigned long long)Ctx->PciePolicy.Ports[0].Mmio64Size);
-    return TRUE;
+    return STATUS_SUCCESS;
 }
 
 static ULONG ApplyHandoffSection(
@@ -2170,7 +2166,8 @@ static void Usb4HandleTbIpPacket(PAPPLE_USB4_PORT_STATE Port, const uint8_t *Wir
             Usb4SendTbIpLoginResp(Port, routeHi, routeLo, seq, cmdId);
             USB4_LOG(DPFLTR_INFO_LEVEL, "port%u: TBIP_LOGIN received (remoteTxHop=%u), sent LOGIN_RESPONSE\n",
                      Port->PortIndex, remoteHop);
-            if (!Port->TbIpLoginSent) {
+            if (!Port->TbIpLoginSent &&
+                (Port->LastTbIpLoginUs == 0u || (NowUs() - Port->LastTbIpLoginUs) > 500000ULL)) {
                 Usb4SendTbIpLogin(Port);
             }
         }
@@ -2203,6 +2200,8 @@ static void Usb4HandleTbIpPacket(PAPPLE_USB4_PORT_STATE Port, const uint8_t *Wir
         AcioNhiDataStop(Port, TRUE);
         Port->TbIpLoginSent = FALSE;
         Port->TbIpLoginReceived = FALSE;
+        Port->TbIpHalfOpenSinceUs = 0;
+        Port->LastTbIpLoginUs = 0;
         Port->TbIpState = APPLE_USB4_TBIP_DISCOVERING;
         USB4_LOG(DPFLTR_INFO_LEVEL, "port%u: TBIP_LOGOUT received, torn down Ring 1\n", Port->PortIndex);
     } else if (type == TBIP_TYPE_STATUS) {
@@ -2299,7 +2298,7 @@ static void Usb4HandleXDomainReq(PAPPLE_USB4_PORT_STATE Port, const uint8_t *Wir
         rsp[14] = srcUuid[2];
         rsp[15] = srcUuid[3];
         rsp[16] = ((uint32_t)totalDwords << 16) | (uint32_t)reqOff;
-        rsp[17] = 1u; /* generation */
+        rsp[17] = Port->XDomainPropGen ? Port->XDomainPropGen : 1u; /* generation */
         for (uint32_t i = 0; i < chunk; i++) {
             rsp[18u + i] = gLocalPropBlock[reqOff + i];
         }
@@ -2357,8 +2356,10 @@ static void Usb4HandleUnsolicitedRx(PAPPLE_USB4_PORT_STATE Port, uint8_t Pdf, co
     } else if (Pdf == USB4_PDF_XDOMAIN_REQ) {
         Port->PeerIsXDomain = 1u;
         Port->PeerPresent = 1u;
+        Port->XDomainRxActivity = TRUE;
         Usb4HandleXDomainReq(Port, Wire, Len);
     } else if (Pdf == USB4_PDF_XDOMAIN_RESP && Len >= 36u) {
+        Port->XDomainRxActivity = TRUE;
         uint32_t pUuid[4];
         pUuid[0] = ReadBe32(Wire + 12u);
         pUuid[1] = ReadBe32(Wire + 16u);
@@ -2901,10 +2902,31 @@ static void Usb4ServiceTbIp(PAPPLE_USB4_PORT_STATE Port)
 
     if (InterlockedCompareExchange(&Port->Ring1Active, 0, 0) != 0) {
         Port->TbIpState = APPLE_USB4_TBIP_CONNECTED;
+        Port->TbIpHalfOpenSinceUs = 0;
         return;
     }
 
     Port->TbIpState = APPLE_USB4_TBIP_LOGGING_IN;
+
+    if (Port->TbIpLoginSent && !Port->TbIpLoginReceived) {
+        /* Half-open state (e.g. after peer TBIP_LOGOUT where peer acknowledged
+         * our TBIP_LOGIN but has not initiated its own TBIP_LOGIN yet): bump
+         * our XDomain property generation and send PROPERTIES_CHANGED so the
+         * peer re-discovers our network service and initiates bidirectional login. */
+        if (Port->TbIpHalfOpenSinceUs == 0u) {
+            Port->TbIpHalfOpenSinceUs = now;
+        } else if (now - Port->TbIpHalfOpenSinceUs > 3000000ULL) {
+            Port->TbIpHalfOpenSinceUs = now;
+            Port->TbIpLoginSent = FALSE;
+            Port->LastTbIpLoginUs = 0;
+            Port->XDomainPropGen = (Port->XDomainPropGen ? Port->XDomainPropGen : 1u) + 1u;
+            Usb4SendXDomainPropsChanged(Port);
+            USB4_LOG(DPFLTR_INFO_LEVEL, "port%u: TBIP half-open recovery -> PROPERTIES_CHANGED (gen=%u)\n",
+                     Port->PortIndex, Port->XDomainPropGen);
+        }
+    } else {
+        Port->TbIpHalfOpenSinceUs = 0;
+    }
 
     if (!Port->TbIpLoginSent && (now - Port->LastTbIpLoginUs > 1000000ULL)) {
         Usb4SendTbIpLogin(Port);
@@ -3227,6 +3249,30 @@ static void Usb4ProbeLinkAndTunnels(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_
     Port->LaneCs0 = cs0;
     DecodeLaneStatus(Port, cs1);
     if (!Port->LinkUp) {
+        if (Port->PeerIsXDomain || Port->TbIpState != APPLE_USB4_TBIP_OFF ||
+            InterlockedCompareExchange(&Port->Ring1Active, 0, 0) != 0) {
+            AcioNhiDataStop(Port, TRUE);
+            Port->PendingXDomainTlw = 0;
+            Port->PendingXDomainTls = 0;
+            Port->XDomainProbeSent = FALSE;
+            Port->XDomainPropsChangedSent = FALSE;
+            Port->XDomainPeerPropsQueried = FALSE;
+            Port->XDomainPeerPropsOffset = 0;
+            Port->XDomainPeerPropsLen = 0;
+            Port->XDomainPropsRetries = 0;
+            Port->XDomainPropGen = 1u;
+            Port->PeerHasNetwork = FALSE;
+            Port->PeerPrtcstns = 0;
+            Port->TbIpState = APPLE_USB4_TBIP_OFF;
+            Port->TbIpLoginSent = FALSE;
+            Port->TbIpLoginReceived = FALSE;
+            Port->LastTbIpLoginUs = 0;
+            Port->TbIpHalfOpenSinceUs = 0;
+            Port->LastXdpPropsReqUs = 0;
+            Port->RemoteTxHop = 0;
+            Port->UseE2e = FALSE;
+            RtlZeroMemory(Port->PeerUuid, sizeof(Port->PeerUuid));
+        }
         Port->PeerPresent = 0;
         Port->PeerIsXDomain = 0;
         Port->PeerEnumerated = FALSE;
@@ -3540,11 +3586,16 @@ static void AcioStopPort(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE 
     Port->XDomainPeerPropsOffset = 0;
     Port->XDomainPeerPropsLen = 0;
     Port->XDomainPropsRetries = 0;
+    Port->XDomainPropGen = 1u;
+    Port->XDomainRxActivity = FALSE;
     Port->PeerHasNetwork = FALSE;
     Port->PeerPrtcstns = 0;
     Port->TbIpState = APPLE_USB4_TBIP_OFF;
     Port->TbIpLoginSent = FALSE;
     Port->TbIpLoginReceived = FALSE;
+    Port->LastTbIpLoginUs = 0;
+    Port->TbIpHalfOpenSinceUs = 0;
+    Port->LastXdpPropsReqUs = 0;
     Port->TbIpLoginRxCount = 0;
     Port->TbIpLoginRespRxCount = 0;
     Port->TbIpLogoutRxCount = 0;
@@ -3909,6 +3960,7 @@ static ULONG PollAllPorts(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
             }
         }
 
+        port->XDomainRxActivity = FALSE;
         if (port->NhiActive) {
             uint8_t rxPdf = 0;
             uint8_t rxWire[USB4_FRAME_STRIDE];
@@ -3929,15 +3981,23 @@ static ULONG PollAllPorts(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
                                                      &port->DartApciecState);
         }
 
-        /* Adaptive cadence: fast 200 ms during bring-up/XDomain/TBIP login,
-         * 500 ms for steady-state tunnels/connected TBIP, 1000 ms when idle. */
+        /* Adaptive cadence:
+         *  - 50 ms burst follow-up after XDomain/TBIP Ring 0 RX activity or
+         *    pending lane-bonding change so multi-step handshakes finish quickly.
+         *  - 200 ms for active bring-up and XDomain/TBIP sessions (backing off
+         *    polled Ring 0 to 500 ms causes macOS IOThunderboltXDomainLink
+         *    control timeouts, triggering TBIP_LOGOUT + link retrain).
+         *  - 500 ms for steady-state downstream tunnels (TUNNELS_UP).
+         *  - 1000 ms when all ports are OFF. */
         if (port->State != APPLE_USB4_STATE_OFF && port->State != APPLE_USB4_STATE_ERROR) {
-            BOOLEAN steadyState = (BOOLEAN)(
-                (port->State == APPLE_USB4_STATE_TUNNELS_UP && port->PeerEnumerated) ||
-                (port->State == APPLE_USB4_STATE_XDOMAIN &&
-                 port->TbIpState == APPLE_USB4_TBIP_CONNECTED));
-            ULONG portPollMs = steadyState ? APPLE_USB4_POLL_ACTIVE_MS
-                                           : APPLE_USB4_POLL_FAST_MS;
+            ULONG portPollMs;
+            if (port->XDomainRxActivity || port->PendingXDomainTlw != 0u) {
+                portPollMs = APPLE_USB4_POLL_BURST_MS;
+            } else if (port->State == APPLE_USB4_STATE_TUNNELS_UP && port->PeerEnumerated) {
+                portPollMs = APPLE_USB4_POLL_ACTIVE_MS;
+            } else {
+                portPollMs = APPLE_USB4_POLL_FAST_MS;
+            }
             if (portPollMs < nextPollMs) {
                 nextPollMs = portPollMs;
             }
@@ -4188,7 +4248,8 @@ VOID AppleUsb4EvtIoDeviceControl(
                 if (ctx->Stopping) {
                     st = STATUS_DEVICE_NOT_READY; /* README U5 */
                 } else {
-                    ctx->Ports[req->PortIndex].ManualOverride = TRUE;
+                    ctx->Ports[req->PortIndex].ManualOverride =
+                        (req->CableInfoOverride != 0u) ? TRUE : FALSE;
                     st = AcioStartPort(ctx, &ctx->Ports[req->PortIndex], cable);
                     if (NT_SUCCESS(st) && ctx->PollTimer != NULL &&
                         InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0) {
@@ -4224,7 +4285,9 @@ VOID AppleUsb4EvtIoDeviceControl(
     }
 
     case IOCTL_APPLE_USB4_QUIESCE: {
-        /* Synchronous pre-PHY-poweroff teardown requested by AppleTypeC.sys (does not set ManualOverride) */
+        /* Synchronous pre-PHY-poweroff teardown requested by AppleTypeC.sys.
+         * Clear ManualOverride so subsequent hotplug / peer-reboot re-attach
+         * resumes automatic USB4 bring-up. */
         APPLE_USB4_PORT_REQUEST *req = NULL;
         st = WdfRequestRetrieveInputBuffer(Request, sizeof(*req), (PVOID *)&req, NULL);
         if (NT_SUCCESS(st)) {
@@ -4232,6 +4295,7 @@ VOID AppleUsb4EvtIoDeviceControl(
                 st = STATUS_INVALID_PARAMETER;
             } else {
                 WdfWaitLockAcquire(ctx->Lock, NULL);
+                ctx->Ports[req->PortIndex].ManualOverride = FALSE;
                 /* Bump QuiesceGen under Lock so any concurrent PollAllPorts
                  * holding a pre-quiesce QueryTypecStatus snapshot cannot
                  * restart ACIO onto a powered-off ATCPHY. */
@@ -4366,9 +4430,44 @@ VOID AppleUsb4EvtIoDeviceControl(
             st = STATUS_ACCESS_DENIED;
             break;
         }
+        /* Copy optional 6-byte NDIS MAC input BEFORE writing the METHOD_BUFFERED
+         * output buffer (both alias SystemBuffer). */
+        BOOLEAN haveNdisMac = FALSE;
+        uint8_t adoptedMac[6] = { 0 };
+        if (InputBufferLength >= 6u) {
+            uint8_t *inMac = NULL;
+            size_t inLen = 0;
+            if (NT_SUCCESS(WdfRequestRetrieveInputBuffer(Request, 6u, (PVOID *)&inMac, &inLen)) &&
+                inLen >= 6u && (inMac[0] & 0x01u) == 0u &&
+                (inMac[0] | inMac[1] | inMac[2] | inMac[3] | inMac[4] | inMac[5]) != 0u) {
+                RtlCopyMemory(adoptedMac, inMac, 6u);
+                haveNdisMac = TRUE;
+            }
+        }
         APPLE_USB4_NET_INTERFACE *iface = NULL;
         st = WdfRequestRetrieveOutputBuffer(Request, sizeof(*iface), (PVOID *)&iface, NULL);
         if (NT_SUCCESS(st)) {
+            if (haveNdisMac) {
+                WdfWaitLockAcquire(ctx->Lock, NULL);
+                for (uint32_t p = 0; p < APPLE_USB4_MAX_PORTS; p++) {
+                    PAPPLE_USB4_PORT_STATE port = &ctx->Ports[p];
+                    if (!port->Present) continue;
+                    BOOLEAN changed = !RtlEqualMemory(port->LocalMac, adoptedMac, 6u);
+                    RtlCopyMemory(port->LocalMac, adoptedMac, 6u);
+                    if (changed && !ctx->Stopping && port->NhiActive && port->LinkUp &&
+                        port->PeerIsXDomain && (port->TbIpLoginReceived || port->TbIpLoginSent)) {
+                        AcioNhiDataStop(port, TRUE);
+                        port->TbIpLoginSent = FALSE;
+                        port->TbIpLoginReceived = FALSE;
+                        port->TbIpHalfOpenSinceUs = 0;
+                        port->LastTbIpLoginUs = 0;
+                        port->TbIpState = APPLE_USB4_TBIP_DISCOVERING;
+                        port->XDomainPropGen = (port->XDomainPropGen ? port->XDomainPropGen : 1u) + 1u;
+                        Usb4SendXDomainPropsChanged(port);
+                    }
+                }
+                WdfWaitLockRelease(ctx->Lock);
+            }
             RtlZeroMemory(iface, sizeof(*iface));
             iface->Version      = APPLE_USB4_NET_IFACE_VERSION;
             iface->Size         = sizeof(*iface);
@@ -4448,9 +4547,10 @@ NTSTATUS AppleUsb4EvtPrepareHardware(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    if (!ValidateHandoff(ctx)) {
-        USB4_LOG(DPFLTR_ERROR_LEVEL, "AUCT handoff invalid!\n");
-        return STATUS_DEVICE_DATA_ERROR;
+    NTSTATUS handoffStatus = ValidateHandoff(ctx);
+    if (!NT_SUCCESS(handoffStatus)) {
+        USB4_LOG(DPFLTR_ERROR_LEVEL, "AUCT handoff rejected (status=0x%08x)\n", handoffStatus);
+        return handoffStatus;
     }
 
     const APPLE_USB4_SOC_PROFILE *prof = ctx->Profile;
@@ -4532,12 +4632,16 @@ NTSTATUS AppleUsb4EvtPrepareHardware(
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
         }
-        port->Present       = TRUE;
-        port->ProxyUsb4Only = ((ctx->ProxyUsb4PortMask & (1u << p)) != 0) ? TRUE : FALSE;
-        port->State         = APPLE_USB4_STATE_OFF;
-        port->LocalTxHop    = TBIP_LOCAL_TX_HOP;
+        port->Present        = TRUE;
+        port->ProxyUsb4Only  = ((ctx->ProxyUsb4PortMask & (1u << p)) != 0) ? TRUE : FALSE;
+        port->State          = APPLE_USB4_STATE_OFF;
+        port->LocalTxHop     = TBIP_LOCAL_TX_HOP;
+        port->XDomainPropGen = 1u;
         RtlCopyMemory(port->LocalDomainUuid, ctx->LocalDomainUuid, sizeof(port->LocalDomainUuid));
-        AppleUsb4DerivePortMac(&machineId, ctx->ChipId, ctx->BoardId, p, port->LocalMac);
+        /* Share one unique per-machine locally-administered MAC across all ports
+         * so the single AppleUsb4Net NDIS adapter matches TBIP_LOGIN_RESPONSE on
+         * any port while remaining unique per Mac. */
+        AppleUsb4DerivePortMac(&machineId, ctx->ChipId, ctx->BoardId, 0u, port->LocalMac);
         KeInitializeSpinLock(&port->DataTxLock);
         KeInitializeSpinLock(&port->DataRxLock);
     }

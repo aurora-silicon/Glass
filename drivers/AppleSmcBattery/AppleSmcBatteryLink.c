@@ -23,6 +23,27 @@ AppleSmcBatteryLinkInit(
     )
 {
     RtlZeroMemory(Link, sizeof(*Link));
+    AppleSmcClientInit(&Link->Client);
+}
+
+BOOLEAN
+AppleSmcBatteryLinkIsOpen(
+    const APPLE_SMC_BATTERY_LINK *Link
+    )
+{
+    return AppleSmcClientIsOpen(&Link->Client);
+}
+
+VOID
+AppleSmcBatteryLinkDrop(
+    PAPPLE_SMC_BATTERY_LINK Link
+    )
+{
+    AppleSmcClientDrop(&Link->Client);
+    Link->SessionUp = 0;
+    Link->PrevSessionUp = 0;
+    Link->CachedShmemAddress = 0;
+    Link->SessionEpoch++;
 }
 
 VOID
@@ -30,12 +51,8 @@ AppleSmcBatteryLinkClose(
     PAPPLE_SMC_BATTERY_LINK Link
     )
 {
+    AppleSmcBatteryLinkDrop(Link);
     AppleSmcClientClose(&Link->Client);
-    Link->Open = FALSE;
-    Link->SessionUp = 0;
-    Link->PrevSessionUp = 0;
-    Link->CachedShmemAddress = 0;
-    Link->SessionEpoch++;
 }
 
 NTSTATUS
@@ -47,22 +64,18 @@ AppleSmcBatteryLinkOpen(
 
     PAGED_CODE();
 
-    if (Link->Open)
+    if (AppleSmcBatteryLinkIsOpen(Link))
         return STATUS_SUCCESS;
 
-    /*
-     * OBJ_KERNEL_HANDLE + FILE_READ_DATA only: the battery driver never needs
-     * write access, and FILE_SYNCHRONOUS_IO_NONALERT guarantees every call
-     * completes before returning on this PASSIVE_LEVEL polling thread.
-     */
-    status = AppleSmcClientOpen(&Link->Client, FILE_READ_DATA | SYNCHRONIZE,
-                                TRUE);
+    /* FILE_READ_DATA only: the battery driver never needs write access. */
+    status = AppleSmcClientOpen(&Link->Client,
+                                WdfDriverWdmGetDriverObject(WdfGetDriver()),
+                                FILE_READ_DATA);
     if (!NT_SUCCESS(status)) {
         Link->LastOpenStatus = status;
         return status;
     }
 
-    Link->Open = TRUE;
     Link->ConsecutiveFailures = 0;
     Link->LastOpenStatus = STATUS_SUCCESS;
     Link->PrevSessionUp = 0;
@@ -89,12 +102,8 @@ AppleSmcBatteryLinkCall(
 
     PAGED_CODE();
 
-    if (!Link->Open)
-        return STATUS_DEVICE_NOT_READY;
-
-    status = AppleSmcClientCallIrp(Link->Client.DeviceObject,
-                                   Link->Client.FileObject, In, Out,
-                                   APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
+    status = AppleSmcClientCall(&Link->Client, In, Out,
+                                APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
 
     if (NT_SUCCESS(status)) {
         Link->SessionUp = Out->SessionUp;

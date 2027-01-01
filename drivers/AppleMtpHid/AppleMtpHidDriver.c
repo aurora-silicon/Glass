@@ -749,7 +749,8 @@ AppleMtpSmcSetMtpReset(
 {
     uint8_t key[4] = { Level != 0U ? 1U : 0U, 0u, 0u, 0u };
 
-    return AppleSmcClientOneShot(APPLE_SMCGPIO_DIAG_SET_MTP_RESET,
+    return AppleSmcClientOneShot(WdfDriverWdmGetDriverObject(WdfGetDriver()),
+                                 APPLE_SMCGPIO_DIAG_SET_MTP_RESET,
                                  key, 0u, NULL);
 }
 
@@ -1532,7 +1533,7 @@ AppleMtpSleepGateCallback(
     AppleMtpSleepKick(context);
 }
 
-/* M17: driver key value SocSleep (DWORD; absent: 0, off). */
+/* M17: driver key value SocSleep (DWORD; 0: off; absent: as Aura says, gate failure mode 30). */
 static BOOLEAN
 AppleMtpReadSocSleep(
     WDFDEVICE Device
@@ -1541,15 +1542,16 @@ AppleMtpReadSocSleep(
     DECLARE_CONST_UNICODE_STRING(valueName, L"SocSleep");
     WDFKEY key = NULL;
     ULONG value = 0U;
+    BOOLEAN present = FALSE;
 
-    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(
             Device, PLUGPLAY_REGKEY_DRIVER, KEY_READ,
-            WDF_NO_OBJECT_ATTRIBUTES, &key)))
-        return FALSE;
-    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &valueName, &value)))
-        value = 0U;
-    WdfRegistryClose(key);
-    return value != 0U;
+            WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        present = NT_SUCCESS(WdfRegistryQueryULong(key, &valueName, &value)) ?
+                      TRUE : FALSE;
+        WdfRegistryClose(key);
+    }
+    return AppleSocSleepShouldEnable(present, value, AppleSocSleepQueryAuraCaps()) ? TRUE : FALSE;
 }
 
 /* Kept for the device's life once made; a second start finds them. */

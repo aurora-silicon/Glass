@@ -275,3 +275,234 @@ entries are about the driver around it.
   goes quiet, and awake again with the first exchange after the resume.
 - M10. The record or the answer to Windows says something else than what the
   firmware was told. Show: both agree with the commands, on and off.
+
+## N. The second interface of the firmware
+
+Written before the code, 2026-12-27. The firmware has a second interface, AWDL.
+It shares the control rings, the event numbers and the receive buffers with the
+station; only a byte in the control message and three bits in the receive footer
+tell them apart. These entries keep its messages away from the station.
+
+- N1. An event of the other interface is taken for one of the station: its link
+  start for a finished connect, its link end for a disconnect. Show: during a
+  join, during the handshake and on an open port nothing changes.
+- N2. A management frame of the other interface ends up in the scan results.
+  Show: the same frame is listed when it belongs to the station and not listed
+  when it belongs to the other interface.
+- N3. A data frame of the other interface is handed to Windows. Show: none is,
+  neither while the port is closed to data nor on an open port, and the
+  station's own frames next to it are.
+- N4. The receive buffer of such a frame is lost, so reception stops when all
+  are gone. Show: station frames still arrive after more of them than there are
+  buffers.
+
+### The memory and rings of the second interface (`WifiAwdl` = 1)
+
+Written before the code, 2026-12-28. The second interface needs its own
+completion rings (18 receive, 78 transmit, 79 other events) and more receive
+buffers, which do not fit in the 16 MiB the driver has. With the setting the
+driver asks for 32 MiB and opens the rings, but does not start the interface.
+Off by default.
+
+- N5. Without the setting anything changes for the firmware. Show: the same
+  rings at the same places with the same sizes, 511 receive buffers, and none of
+  the new rings.
+- N6. The setting is on and the 32 MiB are not to be had (memory in pieces after
+  a long run). Show: the driver starts with 16 MiB and the old rings, receives,
+  and says so in its record.
+- N7. Buffers or rings overlap each other or the firmware's own part, or end
+  behind the window. Show: 2047 different buffers, all in the second 16 MiB, and
+  no two open rings share memory.
+- N8. The larger receive ring wraps wrongly. Show: 5000 frames arrive, in order
+  and complete, and no buffer is lost.
+- N9. A frame that completes on ring 18 reaches Windows, or its buffer does not
+  come back. Show: none does, and the station still receives after more of them
+  than there are buffers, before the keys and on an open port.
+- N10. A malformed entry on ring 18 stops the ring, or its buffer is lost, or a
+  buffer nobody owns is handed out. Show: the ring goes on, a known buffer comes
+  back, an unknown one is not posted.
+- N11. Rings 78 and 79 fill up because nobody empties them, and the firmware
+  waits. Show: both take more entries than they have places.
+- N12. The new rings are opened as rings of the station. Show: interface 1 in
+  the message, the word that only the station's rings set stays 0, and the
+  sizes, places, doorbells and interrupts are the ones written down here.
+- N13. The poll that empties the station's rings leaves the new ones for later.
+  Show: all three are empty a few milliseconds after an entry.
+- N14. An index of a new ring is out of range, and that takes the station down, or
+  the driver reads outside the ring. Show: Wi-Fi goes on without a fault, nothing
+  is read, the record counts it, and the ring goes on when the index is good again.
+- N15. The request for more memory fails half way and the function cannot start
+  at all. Show: a refused large request is followed by one for 16 MiB, a refused
+  small one ends the start, and Bluetooth asks for what it always did.
+- N16. The 17th message since the firmware was loaded, the first one the new rings
+  bring about, starts a new round of the message ring and is announced only half,
+  as only the very first one may be. Show: the driver's own `CenMessage` sets the
+  second index with every message but the first, also after 65536 of them.
+
+### The question before the rings
+
+Written before the code, 2026-12-28. A firmware without the second interface must
+not be shown its rings. So the driver asks for the interface's start values
+(command 8, on interface 1) first; the answer names how many peers it can have.
+
+- N17. The firmware has no second interface: it refuses the question, answers
+  with nothing, without the peer limit, with a limit of 0, or with an entry that
+  is longer than the answer. Show: none of the new rings is opened, the station
+  receives, and the record says which of these it was.
+- N18. The firmware does not answer the question. Show: the start goes on after
+  one and a half seconds without a fault, the station receives, the new rings
+  stay closed, and an answer that comes later changes nothing.
+- N19. The question goes to the station, or is asked twice, or after the rings.
+  Show: one command 8 per start, empty, with interface 1 in the message, before
+  the first of the new rings is opened; none without the setting or the memory.
+- N20. The interface sticks, and a command of the station goes to the second
+  interface. Show: every other command of a start, a join and the traffic after
+  it has interface 0.
+
+### Starting, refreshing and stopping it (`WifiAwdl` = 2)
+
+Written before the code, 2026-12-28. With the value 2 the driver starts the second
+interface on its own, as its own master: address, start, transmit ring 31, channel
+sequence, frame templates, then the same values again every 3150 ms. There is no
+network adapter for it and no peer yet; what this shows on hardware is that the
+firmware takes the commands and that another device sees the frames. The model
+refuses a command that comes in the wrong order or has a wrong entry, and counts it.
+
+- N21. The interface starts without being asked for. Show: with 0 and with 1 there
+  is no command but the question on interface 1, and ring 31 stays closed.
+- N22. A command has the wrong contents or comes in the wrong order: the firmware
+  refuses the start, or works with wrong values. Show: the firmware model refuses
+  nothing, and the start command, the channel sequence and both templates are byte
+  for byte the ones written down in the test.
+- N23. The interface gets the station's address, a group address or one that
+  another vendor owns; or a new one with each start, and everything that depends on
+  it breaks. Show: a random, locally administered address, not the station's, the
+  same after a stop and a start. Without random numbers it is not started.
+- N24. The refresh is late or missing and the firmware's values run out, or it
+  piles up after a pause. Show: one round of four commands every 3150 ms, 100 ms
+  late at most; none during a scan, a join or a handshake, and one, not several,
+  after it.
+- N25. The firmware refuses a command. Show: a refused address or start ends it
+  without ring 31 and without another try; a refused refresh is followed by the next
+  round at its time. The station works and the record counts it.
+- N26. The firmware does not answer a command of the second interface. The station
+  must not lose its session, nor wait 1.5 s again and again. Show: no fault; after a
+  start one stop is tried, also when it gets no answer itself; nothing more is sent to
+  interface 1, not after a sleep either; the station receives.
+- N27. The interface is stopped with its ring still open. Show: the ring is closed
+  first, then the stop command, and the next start opens it again.
+- N28. The computer sleeps, or the bus asks for quiet, while the interface runs:
+  its values run out without the driver, and it comes back as something its
+  neighbours no longer know. Show: it is stopped before the driver goes quiet,
+  nothing is sent until the resume, then it is started in full, with both kinds of
+  sleep.
+- N29. The channel sequence does not follow the station, which then loses airtime or
+  is never reached by a peer. Show: with the station on the lower channel of a
+  5 GHz pair, that channel except in slot 8, on 2.4 GHz only its channel, else 6 and
+  149; the change is sent at the next pass of the poll, once. A refused change
+  leaves the old sequence in the next refresh.
+- N30. The start values of the firmware are missing, short or longer than expected.
+  Show: the interface starts with the driver's own values for what is missing, and
+  nothing behind an entry is read.
+- N31. The country in the templates is not the station's. Show: it is, and it is
+  what the station uses at that moment.
+- N32. The firmware may not save power on the station's link while the second
+  interface runs: nobody has measured both together. Show: with `WifiAwdl` = 2 the
+  radio stays awake whatever `WifiPowerSave` says.
+- N33. The second interface makes the firmware halt, the driver restarts it, starts
+  the interface again and it halts again, until the bus gives up and Wi-Fi is gone.
+  Show: after a fault since the driver began to start the interface, the value in the
+  registry is 1, so the restart comes up without it; any other fault changes nothing.
+- N34. The record says something else than what happened, or is not written because
+  there is no link. Show: running, starts, rounds, refused commands and the last error
+  agree with the model; without a link the registry has it too, at once when the
+  interface is given up and every 10 s while it runs. A start says only that the
+  firmware took the commands; what it reports about the interface and the frames of
+  neighbours are counted, and not taken for the station's.
+- N35. The firmware halts at the stop command, on the way to sleep. Nobody looks at the
+  session any more, and after the resume Wi-Fi is dead without a restart. Show: with
+  both kinds of sleep the resume asks for the restart, and the value is 1.
+
+Written before the code, 2026-12-28, after measurements on Linux: while the interface
+runs a scan never completes and misses channels 1 and 11, and a join on 2.4 GHz outside
+the sequence is refused after a second. The model does the same.
+
+- N36. Windows scans while the interface runs: the scan ends after 8 s with an error,
+  networks are missing, and a completion with a status the driver does not expect takes
+  the session down. Show: the interface is stopped before the first scan command, with
+  and without a link; the scan completes; then the whole start, once. When the stop gets
+  no answer the scan runs all the same.
+- N37. A network on 2.4 GHz cannot be joined, because the interface runs on other
+  channels until there is a link. Show: before a join there it is stopped, and started
+  afterwards with the station's channel, or as before when the join fails. A join on
+  5 GHz leaves it running.
+
+Written before the code, 2026-12-28, after the first run on the chip: with nobody
+known nearby the interface received about 11 management frames a second.
+
+- N38. The firmware hands up the frames this Mac sent itself, and they are taken for a
+  neighbour's: the record shows neighbours that do not exist, and code that reads them
+  later follows itself. Show: a frame from the interface's own address or the station's
+  counts as ours, any other as foreign, one that cannot be read as neither; a header that
+  names a wrong length, a frame cut short, another kind of frame and a sender that is no
+  address are survived; the record has length, kind and sender (ours or not) of the first
+  four that are not foreign and of the first four that are, and no address.
+
+## O. More receive buffers (`WifiRxLarge` = 1)
+
+The Linux driver gives the firmware 2047 receive
+buffers, this one 511. The layout with 2047 exists for the second interface (N7); this
+setting uses it for the station alone. Off by default.
+
+- O1. The buffers lie in the firmware's part or over a ring, or the bus has only 16 MiB
+  and the driver uses the larger layout all the same. Show: 2047 buffers in the second
+  16 MiB with the setting; the old 511 without it, and with it if 16 MiB is all there is.
+- O2. The setting wakes something of the second interface. Show: none of its rings, not
+  the question for its start values, no record of it.
+- O3. Buffers are lost or frames change places when many wait at once. Show: 700 frames
+  that arrive while Windows takes none all come through in order with 2047 buffers; with
+  511 the firmware runs out, what it could keep comes through in order, and afterwards
+  every buffer is back.
+- O4. Nobody can tell whether 511 are too few on a real network. Show: the record has the
+  number of buffers, the size of the memory, the most that waited at once, and how often
+  half and all of them did.
+
+## L. Interrupts from the bus
+
+Written before the rig code, 2026-12-27. The bus side and the whole list are in
+`drivers/AppleCentauriCommon/BUS.md` (I1-I13); these are the entries this rig
+can show. With interrupts the driver looks at the rings when it is told to, so
+everything that used to be found "at the next tick" has to be announced. Every
+scenario of this file therefore runs twice: with a bus that has no interrupt,
+and with one that passes them on. In the second run Windows' packet queues
+sleep until they are notified, as NetAdapterCx does, and timers have due times.
+
+- L1. No interrupt, or a bus driver that does not know them. The radio must
+  poll as before. Show: a pass per millisecond, and the record says so.
+- L2. With interrupts the idle radio still polls. Show: about ten passes a
+  second, before and after an association.
+- L3. A received frame, a transmitted one or a firmware event waits for the
+  slow safety pass. Show: each is handled within a millisecond, also with the
+  display off.
+- L4. A full transmit ring. Frames left in Windows' ring stay there after the
+  completions, or the driver spins while nothing completes. Show both.
+- L5. A completion or a frame arrives after a queue looked and before it is
+  armed. Its interrupt is spent. Show: handled within a millisecond.
+- L6. Windows has no receive buffers. The driver must not spin, must not take
+  the waiting frame for a lost interrupt, and delivers it with the next buffer.
+- L7. The line dies. The safety pass finds the work, and after three such
+  passes without any interrupt the radio polls every millisecond again.
+- L8. Work is announced while the poll runs. Its own next start, 100 ms away,
+  must not overrule that.
+- L9. The interrupt fires while the device stops or after it. Show: nothing is
+  registered any more once the device has stopped.
+- L10. A doorbell held back for coalescing is never rung. Show: rung within a
+  millisecond, also with the display off.
+- L11. A late interrupt races with giving the interrupt up and writes `IrqLive`
+  back to 1 after `IrqOff` is set, stranding the adapter. Show: fallback
+  unregisters and drains the callback before clearing `IrqLive` and setting
+  `IrqOff`, leaving polling active.
+- L12. `WifiDataTimer` skips re-arming (e.g. concurrent display-off or `IrqLive`
+  becoming 1 mid-pass) while leaving `DataTimerFast` stuck at 1, blocking later
+  coalesced doorbells and queue wakes. Show: `DataTimerFast` is cleared whenever
+  the timer is not re-armed, and coalesced doorbells still ring afterwards.

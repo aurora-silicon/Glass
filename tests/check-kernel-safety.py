@@ -56,6 +56,10 @@ GUARDED_DRIVERS = (
     "drivers/AppleSepAttest",
     "drivers/AppleAvd",
     "drivers/AppleAve",
+    "drivers/AppleCodecCommon",
+    "drivers/AppleJpeg",
+    "drivers/AppleProRes",
+    "drivers/AppleScaler",
 )
 
 # Drivers additionally required to make the runtime NX opt-in call. Only
@@ -66,6 +70,9 @@ REQUIRE_POOL_NX_RUNTIME = {
     "drivers/AppleSepAttest": "AppleSepAttest.c",
     "drivers/AppleAvd": "AppleAvd.c",
     "drivers/AppleAve": "AppleAve.c",
+    "drivers/AppleJpeg": "AppleJpeg.c",
+    "drivers/AppleProRes": "AppleProRes.c",
+    "drivers/AppleScaler": "AppleScaler.c",
 }
 
 

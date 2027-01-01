@@ -24,6 +24,30 @@ static int pulse(void *context) {
     CHECK(!pulses++);
     return named(m->fault,"owner-error")?-1:0;
 }
+/* BUS.md I1-I5: where the port and the functions send their interrupts. */
+#define MEMORY(f) (0x20000000u+(f)*0x400u)
+static int routes(unsigned s,uint32_t off,uint32_t v) {
+    return s==M_PORT && ((off==0x124 && (v&1)) || (v && (off==0x16c || (off>=0x3800 && off<0x3c00))));
+}
+static void watch_route(struct model *m,unsigned s,unsigned f,uint32_t off,unsigned width,uint32_t v) {
+    print_write(m,s,f,off,width,v);
+    /* The port cycle clears the routing. Only a port that was asked for an
+     * interrupt gets one, and never while the function could raise it. */
+    if(routes(s,off,v)){CHECK(!strncmp(m->fault,"irq",3));CHECK(!(m->cfg[1][0xa0/4]&0x00010000));}
+}
+static void check_msi(const struct model *m,unsigned f,uint32_t address,uint32_t data) {
+    CHECK(m->cfg[f][0xa4/4]==address && !m->cfg[f][0xa8/4] && (m->cfg[f][0xac/4]&0xffff)==data);
+    CHECK(m->cfg[f][0xa0/4]&0x00010000);
+}
+static void check_route(const struct model *m,const struct cen_pcie *p,int on) {
+    unsigned i;
+    CHECK(p->irq_on==(on?1u:0u) && !!(p->advisory&CEN_ADV_NO_IRQ)==(p->irq && !on));
+    CHECK(m->port[0x16c/4]==(on?CEN_MSI_ADDRESS:0) && (m->port[0x124/4]&1)==(on?1u:0u));
+    for(i=0;on && i<32;i++)CHECK(m->port[0x3800/4+i]==0x80000000u);
+    /* Control and Bluetooth keep their memory pages whatever Wi-Fi does. */
+    check_msi(m,0,MEMORY(0),0xa5a0);check_msi(m,2,MEMORY(2),0xa7a0);
+    if(on)check_msi(m,1,CEN_MSI_ADDRESS,0);else check_msi(m,1,MEMORY(1),0xa6a0);
+}
 /* Aura's guest relink as the hypervisor performs it: SMC N1 reset and port
  * sequence, buses restored, Control BAR assigned, endpoint in cold ROM. */
 static int relink(void *p,uint32_t info[4]) {
@@ -33,6 +57,54 @@ static int relink(void *p,uint32_t info[4]) {
     if(named(m->fault,"relink-fail")){info[2]=(uint32_t)-5;info[3]=2;m->pad=(m->pad&~15u)|2;m->down=1;return -1;}
     m->lost=0;m->down=0;m->reset++;model_endpoint_reset(m);m->pad=(m->pad&~15u)|3;
     m->cfg[3][0x18/4]=0x00010100;m->cfg[0][0x10/4]=0x80000004;info[2]=0;info[3]=1;return 0;
+}
+/* BUS.md L1-L7: power saving on a link that carries the running firmware. */
+static uint32_t reg(struct model *m,unsigned f,uint32_t off){return *model_reg(m,f,off);}
+static void check_awake(struct model *m) {
+    unsigned f;
+    for(f=0;f<4;f++)CHECK(!(model_linkctl(m,f)&0x103));
+    CHECK(!((reg(m,0,0x148+8)|reg(m,3,0x180+8))&15));
+    CHECK(!((reg(m,0,model_exp(m,0)+0x28)|reg(m,3,model_exp(m,3)+0x28))&0x400));
+}
+static void power(struct model *m,struct cen_pcie *p) {
+    const char *c=m->fault;unsigned f,before;int result;
+    uint32_t want=CEN_LINK_L1|CEN_LINK_L1_1|CEN_LINK_L1_2|CEN_LINK_CLOCK,substates=15,link;
+    CHECK(!p->link_power && !m->power_writes);check_awake(m);
+    result=cen_pcie_link_power(p,1);
+    if(named(c,"power-no-l1") || named(c,"power-latency")) {
+        /* One function that cannot take part keeps the whole link awake. */
+        CHECK(result==1 && !p->link_power && !m->power_writes);return;
+    }
+    if(named(c,"power-loop")){CHECK(result<0 && !p->link_power);check_awake(m);return;}
+    if(named(c,"power-readback") || named(c,"power-io")) {
+        /* Switched off again, and the link still works. */
+        CHECK(result<0 && !p->link_power && !p->failed);check_awake(m);
+        CHECK(cen_pcie_quiet(p,1)!=0 && !p->failed && !(model_linkctl(m,1)&3));return;
+    }
+    if(named(c,"power-no-substates")){want=CEN_LINK_L1|CEN_LINK_CLOCK;substates=0;}
+    if(named(c,"power-no-ltr") || named(c,"power-scale")){want&=~CEN_LINK_L1_2;substates=10;}
+    if(named(c,"power-no-clock"))want&=~CEN_LINK_CLOCK;
+    CHECK(result==0 && p->link_power==want);
+    /* 6 us + the root port's 32 us + the endpoint's 50 us = 86 * 1024 ns. */
+    link=substates==15?86u<<16|2u<<29:0;
+    CHECK(reg(m,0,0x148+8)==(link|substates));
+    CHECK(reg(m,3,0x180+8)==(link|substates|(substates==15?32u<<8:0)));
+    CHECK(reg(m,0,0x148+0xc)==(substates==15?0x29u:0) && reg(m,3,0x180+0xc)==(substates==15?0x29u:0));
+    CHECK(reg(m,0,0x174)==(substates==15?0x10031003u:0u));
+    link=want&CEN_LINK_CLOCK?0x102:2;
+    CHECK((model_linkctl(m,3)&0x103)==2 && model_linkctl(m,0)==link && model_linkctl(m,1)==link);
+    CHECK(model_linkctl(m,2)==(named(c,"power-absent")?0:link));
+    if(substates)for(f=0;f<4;f++)CHECK(!!(reg(m,f,model_exp(m,f)+0x28)&0x400)==
+        (f==3 || (f==0 && !named(c,"power-no-ltr"))));
+    if(named(c,"power-stuck"))return;
+    /* On twice is the same as once; off is off; and on again. */
+    CHECK(cen_pcie_link_power(p,1)==0 && p->link_power==want);
+    CHECK(cen_pcie_link_power(p,0)==0 && !p->link_power);check_awake(m);
+    before=m->power_writes;CHECK(cen_pcie_link_power(p,0)==0 && m->power_writes==before);
+    CHECK(cen_pcie_link_power(p,1)==0 && p->link_power==want);
+    /* Stopping one radio leaves the other one and the power saving alone. */
+    CHECK(cen_pcie_quiet(p,1)!=0 && !p->failed && !m->flr && model_linkctl(m,1)==link && model_linkctl(m,2)==
+          (named(c,"power-absent")?0:link) && p->link_power==want);
 }
 #endif
 int main(int argc,char **argv) {
@@ -46,6 +118,7 @@ int main(int argc,char **argv) {
     CHECK(argc==2 && m);c=argv[1];memset(&p,0,sizeof(p));
     model_init(m,c);m->on_write=print_write;
 #ifdef CEN_ADV_PORT_IDLE
+    m->on_write=watch_route;if(!strncmp(c,"irq",3))p.irq=1;
     if(!strncmp(c,"relink-",7))io.relink=relink;
     if(!strncmp(c,"owner-",6)){
         p.reset_held=pulse;
@@ -124,12 +197,60 @@ int main(int argc,char **argv) {
         CHECK(p.advisory==0x3ffu && m->now-start>=1800000 && m->now-start<=1950000);
     } else CHECK(p.advisory==0);
     if(named(c,"bar-readback"))m->cfg[1][0x10/4]=0x88000004;
-    for(i=0;i<3;i++) {
-        result=cen_pcie_prepare(&p,i,0x20000000+i*0x400);
+    for(i=0;i<(named(c,"power-absent")?2u:3u);i++) {
+        result=cen_pcie_prepare(&p,i,MEMORY(i));
+        if(i==1 && named(c,"irq-io")) {
+            /* The register bus itself failed: the function stays silent. */
+            CHECK(result!=0 && p.failed && !(m->cfg[i][0xa0/4]&0x00010000) && !(m->cfg[i][1]&4));goto done;
+        }
         if(i==1 && (named(c,"msi-readback") || named(c,"bar-readback"))) {
             CHECK(result!=0 && !(m->cfg[i][1]&4));goto done;
         }
         CHECK(result==0);
+    }
+    if(model_power(m)) {
+        CHECK(cen_pcie_link_power(NULL,1)<0);power(m,&p);
+        before=m->reset;result=cen_pcie_cycle(&p);
+        /* The clamp put both ends to rest first (model_power_awake); a root
+         * port that does not let go is recorded and reset all the same. */
+        CHECK(result==0 && m->reset==before+1 && !m->down);
+        CHECK(p.advisory==(named(c,"power-stuck")?CEN_ADV_LINK_POWER:0u));
+        CHECK(!p.link_power);if(!named(c,"power-stuck"))check_awake(m);
+        CHECK(reg(m,0,0x174)==0);
+        if(named(c,"power")) {
+            /* Post-PERST L1.2 re-enable must re-program default LTR (0x10031003). */
+            for(i=0;i<3;i++)CHECK(cen_pcie_prepare(&p,i,MEMORY(i))==0);
+            CHECK(cen_pcie_link_power(&p,1)==0 &&
+                  p.link_power==(CEN_LINK_L1|CEN_LINK_L1_1|CEN_LINK_L1_2|CEN_LINK_CLOCK) &&
+                  reg(m,0,0x174)==0x10031003u);
+            /* Re-invocation error before link_power_off must still disable DevCtl2 LTR. */
+            uint32_t saved_cap=*model_reg(m,3,0x180);
+            *model_reg(m,3,0x180)=0x14810002;
+            CHECK(cen_pcie_link_power(&p,1)<0 && !p.link_power && !p.link_ltr && !p.failed);
+            *model_reg(m,3,0x180)=saved_cap;
+            check_awake(m);
+            /* Re-enable cleanly, then verify post-link_power_off re-invocation error. */
+            CHECK(cen_pcie_link_power(&p,1)==0 &&
+                  p.link_power==(CEN_LINK_L1|CEN_LINK_L1_1|CEN_LINK_L1_2|CEN_LINK_CLOCK));
+            m->fault="power-io";
+            CHECK(cen_pcie_link_power(&p,1)<0 && !p.link_power && !p.link_ltr && !p.failed);
+            m->fault="power";
+            check_awake(m);
+        }
+        CHECK(cen_pcie_quiet(&p,-1)==0 && m->down && cen_pcie_link_power(&p,1)<0);goto done;
+    }
+    check_route(m,&p,named(c,"irq"));
+    if(named(c,"irq")) {
+        /* The firmware boot cycles the port once more: nothing is left of the
+         * routing until the function is prepared again, and each time the port
+         * is asked anew whether it takes it. */
+        static const char *const next[]={"irq","irq-no-map","irq"};unsigned n;
+        for(n=0;n<3;n++) {
+            m->fault=next[n];CHECK(cen_pcie_cycle(&p)==0 && !m->port[0x16c/4] && !m->port[0x3800/4]);
+            if(n==2)m->cfg[1][0xa0/4]|=0x00010000; /* Left on by whoever had it before. */
+            for(i=0;i<3;i++)CHECK(cen_pcie_prepare(&p,i,MEMORY(i))==0);
+            check_route(m,&p,n!=1);
+        }
     }
     /* A radio stop never certifies its DMA and never resets the function: bus
      * mastering and MSI go off for that radio only, its sibling and the link

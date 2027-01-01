@@ -3,6 +3,8 @@
 
 #include "AppleDisplayModeCore.h"
 
+#include <string.h>
+
 /* EDID DTD field widths (EDID 1.4, detailed timing descriptor). */
 #define DTD_MAX_ACTIVE 0xFFFu /* 12 bits */
 #define DTD_MAX_BLANK  0xFFFu /* 12 bits */
@@ -187,6 +189,7 @@ int asi_disp_timing_mu_rb(uint32_t width, uint32_t height, uint32_t refresh_hz,
     if (pclk_10khz == 0 || pclk_10khz > TIMING_MAX_PCLK_10KHZ)
         return ASI_DISP_ERR_RANGE;
 
+    memset(out, 0, sizeof(*out));
     out->pclk_10khz = (uint32_t)pclk_10khz;
     out->hactive = (uint16_t)width;
     out->hblank = MU_RB_HBLANK;
@@ -282,6 +285,51 @@ bool asi_disp_fb_is_j313_native(uint32_t width, uint32_t height,
 {
     return width == ASI_DISP_J313_WIDTH && height == ASI_DISP_J313_HEIGHT &&
            stride == ASI_DISP_J313_STRIDE;
+}
+
+int asi_disp_select_direct_timing(uint32_t board_width, uint32_t board_height,
+                                  uint32_t post_width, uint32_t post_height,
+                                  uint32_t post_pitch, uint32_t refresh_hz,
+                                  struct asi_disp_timing *out)
+{
+    if (out == NULL)
+        return ASI_DISP_ERR_ARGUMENT;
+    if (board_width != 0u && board_height != 0u) {
+        if (board_width == ASI_DISP_J516C_WIDTH &&
+            board_height == ASI_DISP_J516C_HEIGHT) {
+            if (post_width == ASI_DISP_J416S_WIDTH &&
+                post_height == ASI_DISP_J416S_NOTCH_CROPPED_HEIGHT)
+                return asi_disp_timing_j416s_fixed(
+                    post_width, post_height, refresh_hz, out);
+            return asi_disp_timing_j516c_fixed(refresh_hz, out);
+        }
+        if (board_width == ASI_DISP_J414S_WIDTH &&
+            board_height == ASI_DISP_J414S_HEIGHT)
+            return asi_disp_timing_j414s_fixed(refresh_hz, out);
+        if (board_width == ASI_DISP_J815_WIDTH &&
+            board_height == ASI_DISP_J815_HEIGHT)
+            return asi_disp_timing_j815_fixed(refresh_hz, out);
+        if (board_width == ASI_DISP_J313_WIDTH &&
+            board_height == ASI_DISP_J313_HEIGHT)
+            return asi_disp_timing_j313_fixed(refresh_hz, out);
+        if (board_width == ASI_DISP_J813_WIDTH &&
+            board_height == ASI_DISP_J813_HEIGHT)
+            return asi_disp_timing_j813_fixed(refresh_hz, out);
+        return asi_disp_timing_mu_rb(board_width, board_height, refresh_hz,
+                                     out);
+    }
+    if (asi_disp_fb_is_j416s_native(post_width, post_height, post_pitch))
+        return asi_disp_timing_j416s_fixed(post_width, post_height, refresh_hz,
+                                           out);
+    if (asi_disp_fb_is_j414s_native(post_width, post_height, post_pitch))
+        return asi_disp_timing_j414s_fixed(refresh_hz, out);
+    if (asi_disp_fb_is_j313_native(post_width, post_height, post_pitch))
+        return asi_disp_timing_j313_fixed(refresh_hz, out);
+    if (asi_disp_fb_is_j815_native(post_width, post_height, post_pitch))
+        return asi_disp_timing_j815_fixed(refresh_hz, out);
+    if (asi_disp_fb_is_j813_native(post_width, post_height, post_pitch))
+        return asi_disp_timing_j813_fixed(refresh_hz, out);
+    return asi_disp_timing_mu_rb(post_width, post_height, refresh_hz, out);
 }
 
 int asi_disp_j414s_select_fixed_refresh(bool takeover_active,
@@ -680,5 +728,80 @@ int asi_disp_scale_cursor_rect(uint32_t src_w, uint32_t src_h,
     out_panel_dst->y = y0;
     out_panel_dst->width = w;
     out_panel_dst->height = h;
+    return ASI_DISP_OK;
+}
+
+/* DCP's limits for one layer: see AppleDcpIomfbV26Core.h. */
+#define LAYER_MIN_PIXELS 32
+#define LAYER_MAX_UPSCALE 4
+#define LAYER_MAX_DOWNSCALE 2
+/* As wide as the scan-out library takes a surface. It also keeps the products
+ * below in 64 bits for any 32-bit rectangle. */
+#define LAYER_MAX_PIXELS 16384u
+
+/* One axis of asi_disp_video_layer_rects(). */
+static bool video_layer_axis(int64_t size, int64_t mode, int64_t src0,
+                             int64_t src1, int64_t dst0, int64_t dst1,
+                             int64_t clip0, int64_t clip1, uint32_t *src_pos,
+                             uint32_t *src_len, uint32_t *dst_pos,
+                             uint32_t *dst_len)
+{
+    const int64_t src = src1 - src0, dst = dst1 - dst0;
+    int64_t first = dst0, last = dst1, cut0, cut1;
+
+    if (src0 < 0 || src <= 0 || src1 > size || dst <= 0)
+        return false;
+    if (first < clip0)
+        first = clip0;
+    if (first < 0)
+        first = 0;
+    if (last > clip1)
+        last = clip1;
+    if (last > mode)
+        last = mode;
+    if (last - first < LAYER_MIN_PIXELS)
+        return false;
+    cut0 = (first - dst0) * src;
+    cut1 = (dst1 - last) * src;
+    if (cut0 % dst != 0 || cut1 % dst != 0)
+        return false;
+    src0 += cut0 / dst;
+    src1 -= cut1 / dst;
+    if (((src0 | src1) & 1) != 0 ||
+        last - first > (src1 - src0) * LAYER_MAX_UPSCALE ||
+        src1 - src0 > (last - first) * LAYER_MAX_DOWNSCALE)
+        return false;
+    *src_pos = (uint32_t)src0;
+    *src_len = (uint32_t)(src1 - src0);
+    *dst_pos = (uint32_t)first;
+    *dst_len = (uint32_t)(last - first);
+    return true;
+}
+
+int asi_disp_video_layer_rects(uint32_t video_w, uint32_t video_h,
+                               uint32_t mode_w, uint32_t mode_h,
+                               const struct asi_disp_signed_rect *src,
+                               const struct asi_disp_signed_rect *dst,
+                               const struct asi_disp_signed_rect *clip,
+                               struct asi_disp_rect *out_src,
+                               struct asi_disp_rect *out_dst)
+{
+    struct asi_disp_rect s, d;
+
+    if (src == NULL || dst == NULL || clip == NULL || out_src == NULL ||
+        out_dst == NULL)
+        return ASI_DISP_ERR_ARGUMENT;
+    if (video_w > LAYER_MAX_PIXELS || video_h > LAYER_MAX_PIXELS ||
+        mode_w > LAYER_MAX_PIXELS || mode_h > LAYER_MAX_PIXELS)
+        return ASI_DISP_ERR_RANGE;
+    if (!video_layer_axis(video_w, mode_w, src->left, src->right, dst->left,
+                          dst->right, clip->left, clip->right, &s.x, &s.width,
+                          &d.x, &d.width) ||
+        !video_layer_axis(video_h, mode_h, src->top, src->bottom, dst->top,
+                          dst->bottom, clip->top, clip->bottom, &s.y,
+                          &s.height, &d.y, &d.height))
+        return ASI_DISP_ERR_RANGE;
+    *out_src = s;
+    *out_dst = d;
     return ASI_DISP_OK;
 }

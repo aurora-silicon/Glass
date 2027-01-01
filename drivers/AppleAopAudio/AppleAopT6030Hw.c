@@ -1985,6 +1985,9 @@ BOOLEAN AppleAopT6030DetectResources(WDFCMRESLIST ResourcesTranslated)
     ULONG count, i;
     ULONG memCount = 0u;
     ULONGLONG first = 0ULL;
+    APPLE_ADT_WIN_MAP full;
+    struct ntasi_aop_adt_identity adtId;
+    struct ntasi_aop_dispatch_result disp;
 
     if (ResourcesTranslated == NULL)
         return FALSE;
@@ -2004,16 +2007,19 @@ BOOLEAN AppleAopT6030DetectResources(WDFCMRESLIST ResourcesTranslated)
         }
         memCount++;
     }
-    if (first == NTASI_T6030_ASC_PHYS_BASE ||
-        first == NTASI_T6031_ASC_PHYS_BASE ||
-        first == NTASI_T604X_AOP_ASC_PHYS_BASE)
-        return TRUE;
-    /* T8132 shares ASC base 0x390600000ULL with 13-window T8142: accept only
-     * the 4-window unlocked DART-AOP + ADMAC resource contract here. */
-    if (first == NTASI_T8132_AOP_ASC_PHYS_BASE &&
-        memCount == NTASI_T6030_RES_COUNT)
-        return TRUE;
-    return FALSE;
+
+    RtlZeroMemory(&adtId, sizeof(adtId));
+    if (AppleAdtWinMapLive(&full)) {
+        (VOID)ntasi_aop_adt_parse_identity(full.Bytes, full.Size, &adtId);
+        if (adtId.chip_id == 0u && full.ChipId != 0u) {
+            adtId.chip_id = full.ChipId;
+            adtId.adt_valid = true;
+        }
+        AppleAdtWinUnmap(&full);
+    }
+
+    ntasi_aop_select_backend(&adtId, first, memCount, &disp);
+    return (disp.backend == NTASI_AOP_BACKEND_T6030) ? TRUE : FALSE;
 }
 
 static VOID T6030FreeDmaAllocsLocked(PNTASI_AOP_T6030_STATE State)

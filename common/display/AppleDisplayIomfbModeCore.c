@@ -20,9 +20,7 @@ int asi_disp_iomfb_mode_select(
     target_hz = fixed120_requested ? ASI_DISP_J414S_REFRESH_HZ
                                    : ASI_DISP_J414S_FALLBACK_REFRESH_HZ;
     expected_timestamps = fixed120_requested ? 1u : 0u;
-    if (!((width == ASI_DISP_J414S_WIDTH &&
-           height == ASI_DISP_J414S_HEIGHT) ||
-          asi_disp_is_j416s_size(width, height)) ||
+    if (width == 0u || height == 0u ||
         candidate->h_active != width || candidate->v_active != height ||
         candidate->h_total < candidate->h_active ||
         candidate->v_total < candidate->v_active ||

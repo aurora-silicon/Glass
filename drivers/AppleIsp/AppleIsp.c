@@ -1051,6 +1051,7 @@ static NTSTATUS AppleIspDeviceStart(_In_ PKSDEVICE Device, _In_ PIRP Irp,
                                     _In_opt_ PCM_RESOURCE_LIST Untranslated)
 {
     PNTASI_ISP_DEVICE device = (PNTASI_ISP_DEVICE)Device->Context;
+    APPLE_ISP_ADT_DECISION route;
     IO_CONNECT_INTERRUPT_PARAMETERS connect;
     NTSTATUS status;
 
@@ -1060,18 +1061,42 @@ static NTSTATUS AppleIspDeviceStart(_In_ PKSDEVICE Device, _In_ PIRP Irp,
     if (device == NULL)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
-    if (AppleIspT8152Detect(Translated)) {
+    AppleIspDirectResolveRoute(Translated, &route);
+    switch (route.Backend) {
+    case APPLE_ISP_BACKEND_T8152:
         device->IsT8152 = TRUE;
         status = AppleIspT8152MapResources(device, Translated);
-    } else {
-        device->Backend = AppleIspDirectDetectBackend(Translated);
-        if (device->Backend != NULL) {
-            status = device->Backend->MapResources(device, Translated);
-        } else {
-            status = AppleIspVerifyLegacyT6020(Translated);
-            if (NT_SUCCESS(status))
-                status = AppleIspMapResources(device, Translated);
+        break;
+
+    case APPLE_ISP_BACKEND_DIRECT_T6030:
+    case APPLE_ISP_BACKEND_DIRECT_T6031:
+    case APPLE_ISP_BACKEND_DIRECT_T6034:
+    case APPLE_ISP_BACKEND_DIRECT_T8142:
+        device->Backend = AppleIspDirectBackendForKind(route.Backend);
+        if (device->Backend == NULL) {
+            status = STATUS_NOT_SUPPORTED;
+            break;
         }
+        device->Direct.AdtMmio = route.Adt;
+        device->Direct.HasAdtMmio = route.FromAdt ? TRUE : FALSE;
+        status = device->Backend->MapResources(device, Translated);
+        break;
+
+    case APPLE_ISP_BACKEND_LEGACY_T6020:
+        status = AppleIspVerifyLegacyT6020(Translated);
+        if (NT_SUCCESS(status))
+            status = AppleIspMapResources(device, Translated);
+        break;
+
+    default:
+        NTASI_ISP_ERR("live-ADT ISP route refused start (chip-id=0x%04lx, fail=%lu, fromAdt=%lu, compat=%lu, dart=%lu)",
+                      (ULONG)route.ChipId,
+                      (ULONG)route.FailReason,
+                      (ULONG)route.FromAdt,
+                      (ULONG)route.Adt.IspCompat,
+                      (ULONG)route.Adt.DartGen);
+        status = STATUS_NOT_SUPPORTED;
+        break;
     }
     if (!NT_SUCCESS(status)) {
         AppleIspRecordFailure(device, status);

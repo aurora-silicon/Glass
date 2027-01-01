@@ -80,17 +80,18 @@ dump_context_checksum(const struct ntasi_apple_nvme_dump_context *context)
     return hash;
 }
 
-void
+bool
 ntasi_apple_nvme_dump_context_seal_ex(
     struct ntasi_apple_nvme_dump_context *context,
     const struct ntasi_apple_nvme_scsi_policy *policy,
     bool hiber_opt_in,
     uint32_t profile,
     uint32_t hw_layout_id,
-    uint32_t chip_id)
+    uint32_t chip_id,
+    const char *arguments)
 {
     if (context == NULL)
-        return;
+        return false;
     /* Zero first so struct padding is deterministic for the checksum. */
     memset(context, 0, sizeof(*context));
     context->magic = NTASI_APPLE_NVME_DUMP_CONTEXT_MAGIC;
@@ -102,17 +103,29 @@ ntasi_apple_nvme_dump_context_seal_ex(
     context->chip_id = chip_id;
     if (policy != NULL)
         context->policy = *policy;
+    if (hiber_opt_in) {
+        if (!ntasi_apple_nvme_scsi_policy_hiber_ranges(&context->policy, arguments)) {
+            context->magic = 0;
+            return false;
+        }
+        if (context->policy.write_range_count != 0 &&
+            (policy == NULL || policy->write_range_count == 0))
+            context->flags |= NTASI_APPLE_NVME_DUMP_CONTEXT_FLAG_S4_ONLY;
+    }
     context->checksum = dump_context_checksum(context);
+    return true;
 }
 
-void
+bool
 ntasi_apple_nvme_dump_context_seal(
     struct ntasi_apple_nvme_dump_context *context,
     const struct ntasi_apple_nvme_scsi_policy *policy,
-    bool hiber_opt_in)
+    bool hiber_opt_in,
+    const char *arguments)
 {
-    ntasi_apple_nvme_dump_context_seal_ex(context, policy, hiber_opt_in, 0u,
-                                          NTASI_APPLE_NVME_DUMP_HW_DEFAULT, 0u);
+    return ntasi_apple_nvme_dump_context_seal_ex(
+        context, policy, hiber_opt_in, 0u,
+        NTASI_APPLE_NVME_DUMP_HW_DEFAULT, 0u, arguments);
 }
 
 bool
@@ -153,6 +166,21 @@ ntasi_apple_nvme_dump_policy_select(
     if (argument_policy == NULL || out == NULL || source == NULL ||
         hiber_opt_in == NULL)
         return NTASI_APPLE_NVME_DUMP_POLICY_ERR_ARGUMENT;
+    if (context != NULL &&
+        (context->flags & NTASI_APPLE_NVME_DUMP_CONTEXT_FLAG_S4_ONLY) != 0) {
+        if (!ntasi_apple_nvme_dump_mode_is_hibernate(dump_mode)) {
+            context = NULL;
+        } else if (policy_has_fence(argument_policy) &&
+                   (argument_policy->write_range_count != 1 ||
+                    argument_policy->write_ranges[0].first_lba !=
+                        context->policy.write_ranges[0].first_lba ||
+                    argument_policy->write_ranges[0].last_lba !=
+                        context->policy.write_ranges[0].last_lba)) {
+            /* A second copy of DriverParameter may confirm, never replace,
+             * the bounds sealed during live adapter initialization. */
+            return NTASI_APPLE_NVME_DUMP_POLICY_ERR_ARGUMENT;
+        }
+    }
     context_opt_in = context != NULL &&
         (context->flags & NTASI_APPLE_NVME_DUMP_CONTEXT_FLAG_HIBER) != 0u;
     opt_in = argument_hiber_opt_in || context_opt_in;

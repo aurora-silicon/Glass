@@ -31,7 +31,7 @@ def extract(source):
     end = source.index("\nNTSTATUS BusRelease(", start)
     definition = source[start:end]
     constants = []
-    for name in ("Bases", "Sizes"):
+    for name in ("Sizes",):
         matches = re.findall(r"^static const [^\n]+\b" + name + r"\[\]=[^\n]+$", source, re.M)
         if len(matches) != 1:
             raise ValueError("production resource constant is ambiguous: " + name)

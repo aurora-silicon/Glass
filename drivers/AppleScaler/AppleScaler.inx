@@ -1,0 +1,63 @@
+; SPDX-License-Identifier: MIT
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+DriverVer   = 01/01/2027,0.3.0.0
+CatalogFile = AppleScaler.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleScaler.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleScaler.DeviceDesc% = AppleScaler_Install, ACPI\AURASCL0
+%AppleScaler.DeviceDesc% = AppleScaler_Install, ROOT\AURASCL0
+
+[AppleScaler_Install.NT]
+CopyFiles = DriverCopyFiles
+
+[DriverCopyFiles]
+AppleScaler.sys
+
+[AppleScaler_Install.NT.HW]
+AddReg = AppleScaler_Security_AddReg
+
+[AppleScaler_Security_AddReg]
+; Base PDO security (driver also applies LPAC S-1-15-2-2 DACL to FDO and PDO at runtime).
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(A;;GRGW;;;AC)"
+
+[AppleScaler_Install.NT.Services]
+AddService = AppleScaler, %SPSVCINST_ASSOCSERVICE%, AppleScaler_Service
+
+[AppleScaler_Service]
+DisplayName   = %AppleScaler.ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\AppleScaler.sys
+
+[AppleScaler_Install.NT.Wdf]
+KmdfService = AppleScaler, AppleScaler_Wdf
+
+[AppleScaler_Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE  = 0x00000002
+ProviderName            = "Aurora Silicon"
+ManufacturerName        = "Aurora Silicon"
+DiskName                = "Aurora Silicon Apple Scaler Driver Disk"
+AppleScaler.DeviceDesc  = "Apple Hardware Image Scaler"
+AppleScaler.ServiceDesc = "Apple Hardware Image Scaler Driver"

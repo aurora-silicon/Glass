@@ -1425,6 +1425,71 @@ static void test_pmgr_adt_resolution(void)
           "ambiguous duplicate ANS2 fails closed");
 }
 
+static void test_board_quirks(void)
+{
+    /* Canonical J704 matches across live ADT and normalized compatible forms. */
+    check(ntasi_ans_board_quirks(0x8142u, true, 0x22u, "j704") ==
+              NTASI_ANS_BOARD_QUIRK_RTKIT_COLD_INIT,
+          "J704 (chip + board-id + target-type) enables RTKit cold INIT");
+    check(ntasi_ans_board_quirks(0x8142u, true, 0x22u, NULL) ==
+              NTASI_ANS_BOARD_QUIRK_RTKIT_COLD_INIT,
+          "J704 (chip + board-id, NULL target-type) enables RTKit cold INIT");
+    check(ntasi_ans_board_quirks(0x8142u, true, 0x22u, "") ==
+              NTASI_ANS_BOARD_QUIRK_RTKIT_COLD_INIT,
+          "J704 (chip + board-id, empty target-type) enables RTKit cold INIT");
+    check(ntasi_ans_board_quirks(0x8142u, false, 0u, "j704") ==
+              NTASI_ANS_BOARD_QUIRK_RTKIT_COLD_INIT,
+          "J704 (chip + target-type without board-id) enables RTKit cold INIT");
+    check(ntasi_ans_board_quirks(0x8142u, false, 0u, "J704AP") ==
+              NTASI_ANS_BOARD_QUIRK_RTKIT_COLD_INIT,
+          "J704 target-type matching is case-insensitive and strips AP suffix");
+    check(ntasi_ans_board_quirks(0x8142u, false, 0u, "apple,j704") ==
+              NTASI_ANS_BOARD_QUIRK_RTKIT_COLD_INIT,
+          "J704 compatible matching strips apple, prefix");
+
+    /* Fail closed on missing chip-id or missing board identity. */
+    check(ntasi_ans_board_quirks(0u, true, 0x22u, "j704") == 0u,
+          "unknown chip_id == 0 never matches board quirks");
+    check(ntasi_ans_board_quirks(0x8142u, false, 0x22u, NULL) == 0u,
+          "unvalidated board_id with NULL target_type is ignored");
+    check(ntasi_ans_board_quirks(0x8142u, false, 0x22u, "") == 0u,
+          "unvalidated board_id with empty target_type is ignored");
+
+    /* Numeric board-id 0x22 on other SoCs must never match J704. */
+    check(ntasi_ans_board_quirks(0x6050u, true, 0x22u, NULL) == 0u,
+          "T6050 board-id 0x22 does not match J704");
+    check(ntasi_ans_board_quirks(0x8132u, true, 0x22u, NULL) == 0u,
+          "T8132 board-id 0x22 does not match J704");
+    check(ntasi_ans_board_quirks(0x8152u, true, 0x22u, NULL) == 0u,
+          "T8152 board-id 0x22 does not match J704");
+
+    /* Other T8142 boards (J813/J815) keep default cold path. */
+    check(ntasi_ans_board_quirks(0x8142u, true, 0x16u, "j813") == 0u,
+          "J813 does not enable RTKit cold INIT");
+    check(ntasi_ans_board_quirks(0x8142u, true, 0x18u, "j815") == 0u,
+          "J815 does not enable RTKit cold INIT");
+    check(ntasi_ans_board_quirks(0x8142u, true, 0x16u, NULL) == 0u,
+          "non-J704 T8142 board-id does not enable RTKit cold INIT");
+
+    /* Contradictory board-id and target-type fail closed. */
+    check(ntasi_ans_board_quirks(0x8142u, true, 0x22u, "j813") == 0u,
+          "contradictory J704 board-id + J813 target-type fails closed");
+    check(ntasi_ans_board_quirks(0x8142u, true, 0x16u, "j704") == 0u,
+          "contradictory J813 board-id + J704 target-type fails closed");
+
+    /* Prefix / substring / degenerate target-type strings never match. */
+    check(ntasi_ans_board_quirks(0x8142u, false, 0u, "j7040") == 0u,
+          "longer target-type prefix does not match J704");
+    check(ntasi_ans_board_quirks(0x8142u, false, 0u, "j704s") == 0u,
+          "suffixed target-type does not match J704");
+    check(ntasi_ans_board_quirks(0x8142u, false, 0u, "j70") == 0u,
+          "truncated target-type does not match J704");
+    check(ntasi_ans_board_quirks(0x8142u, false, 0u, "apple,") == 0u,
+          "bare apple, prefix does not match");
+    check(ntasi_ans_board_quirks(0x8142u, false, 0u, "ap") == 0u,
+          "bare ap suffix does not match");
+}
+
 int main(void)
 {
     test_sqe_layout();
@@ -1459,6 +1524,7 @@ int main(void)
     test_pmgr_t600x_layout();
     test_pmgr_new_soc_layouts();
     test_pmgr_adt_resolution();
+    test_board_quirks();
 
     printf("apple-nvme: ANS2 SQE/CQE/TCB + linear-SQ + NVMMU contract passed\n");
     return 0;

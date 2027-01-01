@@ -21,7 +21,7 @@
 /* Bump on every change that alters behaviour or the telemetry layout, and
  * change AppleSdHost.inx's DriverVer in the same commit.  This repo has twice
  * paid for a changed package under an unchanged stamp. */
-#define APPLE_SDHOST_DRIVER_REVISION 0x00330503u /* 0.51.5.3 */
+#define APPLE_SDHOST_DRIVER_REVISION 0x00330C03u /* 0.51.12.3 */
 
 /* Explicit legacy J414s/T8110 dart-apcie1 physical base, used ONLY when
  * NtasiSdHostDartMode == 3 (explicit legacy fallback for J414s boots without
@@ -148,8 +148,9 @@ typedef struct _APPLE_SDHOST_COMMAND_TRACE_ENTRY {
 } APPLE_SDHOST_COMMAND_TRACE_ENTRY, *PAPPLE_SDHOST_COMMAND_TRACE_ENTRY;
 
 typedef struct _APPLE_SDHOST_SLOT {
-    /* Mapped BAR0.  Every access to it goes through Bus. */
-    PVOID RegisterBase;
+    /* Mapped BAR0.  Every access to it goes through Bus.  Cleared with
+     * WritePointerRelease at the start of Cleanup before any wait/rundown. */
+    PVOID volatile RegisterBase;
     PHYSICAL_ADDRESS PhysicalBase;
     ULONG RegisterLength;
     BOOLEAN CrashdumpMode;
@@ -248,12 +249,25 @@ typedef struct _APPLE_SDHOST_SLOT {
     BOOLEAN GliInvertCached;
     ULONG GliInvertCd;
     ULONG GliInvertWp;
+    PCALLBACK_OBJECT PowerStateCallbackObject;
+    PVOID PowerStateCallbackHandle;
+    struct ntasi_sdhost_s4_restore S4Restore;
+    KEVENT S4RestoreDoneEvent;
+    volatile LONG S4RestoreSequence;
+    volatile LONG CleanedUp;
 
     /* The completion drain.  MSI never delivers on this platform, so this
      * timer -- not the ISR -- is what finishes every request. */
     KTIMER PollTimer;
     KDPC PollDpc;
     KDPC PollKickDpc;
+    KTIMER BootstrapTimer;
+    KDPC BootstrapDpc;
+    KTIMER CardReinsertTimer;
+    KDPC CardReinsertDpc;
+    KDPC TelemetryKickDpc;
+    volatile LONG EmptyBootBootstrapState;
+    volatile LONG CardRemovalSeen;
     EX_RUNDOWN_REF DpcRundown;
     ULONG PollIntervalMs;
     BOOLEAN PollArmed;

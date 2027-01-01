@@ -33,6 +33,9 @@ struct _CEN_PLATFORM_PROVIDER {
     /* Owner hook for RegisterStandby (set by the owner after Initialize). */
     VOID (*Standby)(PVOID Context, ULONG Function, BOOLEAN (*Quiet)(PVOID, BOOLEAN), PVOID QuietContext);
     PVOID StandbyContext;
+    /* Owner hook for CEN_INTERRUPT_INTERFACE.Register (set by the owner after Initialize). */
+    BOOLEAN (*Interrupt)(PVOID Context, ULONG Function, VOID (*Notify)(PVOID), PVOID NotifyContext);
+    PVOID InterruptContext;
 };
 
 NTSTATUS CenPlatformProviderInitialize(CEN_PLATFORM_PROVIDER *Provider,
@@ -44,4 +47,6 @@ NTSTATUS CenPlatformProviderBindRadio(CEN_PLATFORM_PROVIDER *Provider, ULONG Fun
  * radio's actual lower stack. A sibling Control FDO cannot answer those IRPs.
  * This call does not register a device or claim hardware resources. */
 NTSTATUS CenPlatformProviderDescribe(CEN_PLATFORM_PROVIDER *Provider, CEN_PLATFORM_INTERFACE *Interface);
+/* The same for the optional interrupt interface. */
+VOID CenPlatformProviderDescribeInterrupt(CEN_PLATFORM_PROVIDER *Provider, CEN_INTERRUPT_INTERFACE *Interface);
 NTSTATUS CenPlatformProviderStop(CEN_PLATFORM_PROVIDER *Provider);

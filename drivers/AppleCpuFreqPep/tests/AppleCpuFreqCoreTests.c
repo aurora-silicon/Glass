@@ -773,7 +773,9 @@ TestBinnedSkusAndT6032(void)
     CHECK(rp.LiveDomainMembers[1] == 3u);
     CHECK(rp.LiveDomainMembers[2] == 3u);
 
-    /* Binned 28-core T6032 M3 Ultra (4+5+5 + 4+5+5) with global cluster-id 0..2 & 8..10 */
+    /* Binned 28-core T6032 M3 Ultra (4+5+5 + 4+5+5) with REAL live-ADT shape:
+     * iBoot emits zeroed die-id=0 & die-cluster-id=0 on every CPU node alongside
+     * real global cluster-id (0..2 on die 0, 8..10 on die 1) and MPIDR reg. */
     off = 0u;
     BeginAdtNode(adt, &off, "device-tree", 0u, 1u);
     BeginAdtNode(adt, &off, "cpus", 0u, 28u);
@@ -784,37 +786,92 @@ TestBinnedSkusAndT6032(void)
         for (uint32_t k = 0u; k < kT6032BinCounts[cl]; k++) {
             char cname[16];
             snprintf(cname, sizeof(cname), "cpu%u", nextId);
-            BeginAdtNode(adt, &off, cname, 2u, 0u);
+            BeginAdtNode(adt, &off, cname, 5u, 0u);
+            WriteAdtU32Prop(adt, &off, "die-id", 0u);
+            WriteAdtU32Prop(adt, &off, "die-cluster-id", 0u);
             WriteAdtU32Prop(adt, &off, "cpu-id", nextId++);
             WriteAdtU32Prop(adt, &off, "cluster-id", kT6032BinClusters[cl]);
+            WriteAdtU32Prop(adt, &off, "reg", (kT6032BinClusters[cl] << 8) | k);
         }
     }
     CHECK(AppleCpuFreqResolveProfileFromAdt(0x6032u, adt, (uint32_t)off, &rp));
     for (uint32_t cl = 0u; cl < 6u; cl++)
         CHECK(rp.LiveDomainMembers[cl] == kT6032BinCounts[cl]);
 
-    /* Dual-die PMGR: valid cpu-perf-state0-index=1 on /arm-io0/pmgr must NOT be
-     * invalidated by a zero/invalid cpu-perf-state0-index on /arm-io1/pmgr. */
+    /* Live T6040 J616s sparse 14-core (UIDs 0..3, 4..8, 10..14) with zeroed
+     * die-id/die-cluster-id placeholders must still resolve {4, 5, 5}. */
+    off = 0u;
+    BeginAdtNode(adt, &off, "device-tree", 0u, 1u);
+    BeginAdtNode(adt, &off, "cpus", 0u, 14u);
+    for (uint32_t i = 0u; i < 14u; i++) {
+        char cname[16];
+        uint32_t uid = kJ616sIds[i];
+        uint32_t cid = (uid < 4u) ? 0u : ((uid < 10u) ? 1u : 2u);
+        snprintf(cname, sizeof(cname), "cpu%u", uid);
+        BeginAdtNode(adt, &off, cname, 4u, 0u);
+        WriteAdtU32Prop(adt, &off, "die-id", 0u);
+        WriteAdtU32Prop(adt, &off, "die-cluster-id", 0u);
+        WriteAdtU32Prop(adt, &off, "cpu-id", uid);
+        WriteAdtU32Prop(adt, &off, "cluster-id", cid);
+    }
+    CHECK(AppleCpuFreqResolveProfileFromAdt(0x6040u, adt, (uint32_t)off, &rp));
+    CHECK(rp.LiveDomainMembers[0] == 4u);
+    CHECK(rp.LiveDomainMembers[1] == 5u);
+    CHECK(rp.LiveDomainMembers[2] == 5u);
+
+    /* Dual-die PMGR isolation:
+     * (a) reversed /arm-io1/pmgr (invalid state0=0) before /arm-io0/pmgr (valid)
+     *     must NOT poison Die 0, and Die 1 falls back cleanly to Die 0's OPPs.
+     * (b) distinct valid OPPs in /arm-io1/pmgr apply specifically to Die 1 domains. */
     {
-        static const uint32_t eKhz[6] = { 1020000u, 1320000u, 1704000u, 2088000u, 2484000u, 2568000u };
-        uint8_t ePairs[6 * 8];
+        static const uint32_t eKhzDie0[6] = { 1020000u, 1320000u, 1704000u, 2088000u, 2484000u, 2568000u };
+        static const uint32_t eKhzDie1[5] = { 1020000u, 1320000u, 1704000u, 2088000u, 2400000u };
+        uint8_t ePairs0[6 * 8];
+        uint8_t ePairs1[5 * 8];
         for (size_t i = 0; i < 6u; i++) {
             size_t o = i * 8u;
-            WriteLe32(ePairs, &o, eKhz[i]);
-            WriteLe32(ePairs, &o, 650u + (uint32_t)i * 25u);
+            WriteLe32(ePairs0, &o, eKhzDie0[i]);
+            WriteLe32(ePairs0, &o, 650u + (uint32_t)i * 25u);
         }
+        for (size_t i = 0; i < 5u; i++) {
+            size_t o = i * 8u;
+            WriteLe32(ePairs1, &o, eKhzDie1[i]);
+            WriteLe32(ePairs1, &o, 650u + (uint32_t)i * 25u);
+        }
+
+        /* (a) /arm-io1 invalid state0 precedes /arm-io0 valid state0 */
+        off = 0u;
+        BeginAdtNode(adt, &off, "device-tree", 0u, 2u);
+        BeginAdtNode(adt, &off, "arm-io1", 0u, 1u);
+        BeginAdtNode(adt, &off, "pmgr", 2u, 0u);
+        WriteAdtU32Prop(adt, &off, "cpu-perf-state0-index", 0u);
+        WriteAdtProp(adt, &off, "voltage-states1-sram", ePairs1, sizeof(ePairs1));
+        BeginAdtNode(adt, &off, "arm-io0", 0u, 1u);
+        BeginAdtNode(adt, &off, "pmgr", 2u, 0u);
+        WriteAdtU32Prop(adt, &off, "cpu-perf-state0-index", 1u);
+        WriteAdtProp(adt, &off, "voltage-states1-sram", ePairs0, sizeof(ePairs0));
+        CHECK(AppleCpuFreqResolveProfileFromAdt(0x6032u, adt, (uint32_t)off, &rp));
+        CHECK((rp.AdtOppDomainMask & (1u << 0)) != 0u);
+        CHECK((rp.AdtOppDomainMask & (1u << 3)) != 0u);
+        CHECK(AppleCpuFreqStateMhz(&rp.Profile, 0u, 6u) == 2568u);
+        CHECK(AppleCpuFreqStateMhz(&rp.Profile, 3u, 6u) == 2568u);
+
+        /* (b) /arm-io1 valid binned OPP table overrides Die 1 independently of Die 0 */
         off = 0u;
         BeginAdtNode(adt, &off, "device-tree", 0u, 2u);
         BeginAdtNode(adt, &off, "arm-io0", 0u, 1u);
         BeginAdtNode(adt, &off, "pmgr", 2u, 0u);
         WriteAdtU32Prop(adt, &off, "cpu-perf-state0-index", 1u);
-        WriteAdtProp(adt, &off, "voltage-states1-sram", ePairs, sizeof(ePairs));
+        WriteAdtProp(adt, &off, "voltage-states1-sram", ePairs0, sizeof(ePairs0));
         BeginAdtNode(adt, &off, "arm-io1", 0u, 1u);
-        BeginAdtNode(adt, &off, "pmgr", 1u, 0u);
-        WriteAdtU32Prop(adt, &off, "cpu-perf-state0-index", 0u); /* invalid on die 1 */
+        BeginAdtNode(adt, &off, "pmgr", 2u, 0u);
+        WriteAdtU32Prop(adt, &off, "cpu-perf-state0-index", 1u);
+        WriteAdtProp(adt, &off, "voltage-states1-sram", ePairs1, sizeof(ePairs1));
         CHECK(AppleCpuFreqResolveProfileFromAdt(0x6032u, adt, (uint32_t)off, &rp));
-        CHECK((rp.AdtOppDomainMask & (1u << 0)) != 0u);
-        CHECK((rp.AdtOppDomainMask & (1u << 3)) != 0u);
+        CHECK(rp.Profile.Domains[0].MaxState == 6u &&
+              AppleCpuFreqStateMhz(&rp.Profile, 0u, 6u) == 2568u);
+        CHECK(rp.Profile.Domains[3].MaxState == 5u &&
+              AppleCpuFreqStateMhz(&rp.Profile, 3u, 5u) == 2400u);
     }
 }
 
@@ -879,22 +936,37 @@ TestEnergySaverMultiClusterAndClpcAdt(void)
         CHECK(lpm[1] == p8142->Domains[1].MinState);
     }
 
-    /* FM-LPM-2: /arm-io/pmgr-child/clpc and dual-die /arm-io0 + /arm-io1 CLPC discovery */
+    /* FM-LPM-2: /arm-io/pmgr-child/clpc and dual-die /arm-io0 + /arm-io1 CLPC discovery.
+     * Real Apple ADTs encode pkg-lpm-power-target in 8.24 fixed-point watts
+     * (e.g. 5u << 24 = 5000 mW, 0xFFu << 24 = none). */
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw(5u << 24) == 5000u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw((7u << 24) | (1u << 23)) == 7500u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw((5u << 24) | (1u << 22)) == 5250u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw(1u << 24) == 1000u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw((1u << 24) - 1u) == 0u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw(100u << 24) == 100000u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw((100u << 24) | (1u << 20)) == 0u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw(101u << 24) == 0u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw(0xFFu << 24) == 0u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw(0xFFFFFFFFu) == 0u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw(0u) == 0u);
+    CHECK(AppleCpuFreqDecodeLpmPowerTargetMw(5000u) == 0u); /* raw mW rejected */
+
     uint8_t adt[4096];
     size_t off = 0u;
     uint32_t mhz = 0u, mw = 0u;
 
-    /* 1. /arm-io/pmgr-child/clpc (M6 / T8152 layout) */
+    /* 1. /arm-io/pmgr-child/clpc (M6 / T8152 layout) with real 8.24 fixed-point 5 W */
     BeginAdtNode(adt, &off, "device-tree", 0u, 1u);
     BeginAdtNode(adt, &off, "arm-io", 0u, 1u);
     BeginAdtNode(adt, &off, "pmgr-child", 0u, 1u);
     BeginAdtNode(adt, &off, "clpc", 2u, 0u);
     WriteAdtU32Prop(adt, &off, "cpu-low-power-frequency-max", 3200u);
-    WriteAdtU32Prop(adt, &off, "pkg-lpm-power-target", 5000u);
+    WriteAdtU32Prop(adt, &off, "pkg-lpm-power-target", 5u << 24);
     AppleCpuFreqReadClpcLpmFromAdt(adt, (uint32_t)off, &mhz, &mw);
     CHECK(mhz == 3200u && mw == 5000u);
 
-    /* 2. Dual-die /arm-io0/pmgr/clpc (valid) + /arm-io1/pmgr/clpc (0 must not clobber) */
+    /* 2. Dual-die /arm-io0/pmgr/clpc (0xFF << 24 sentinel = none) + /arm-io1/pmgr/clpc (7.5 W) */
     off = 0u;
     BeginAdtNode(adt, &off, "device-tree", 0u, 3u);
     BeginAdtNode(adt, &off, "arm-io-bogus", 0u, 1u);
@@ -905,14 +977,241 @@ TestEnergySaverMultiClusterAndClpcAdt(void)
     BeginAdtNode(adt, &off, "pmgr", 0u, 1u);
     BeginAdtNode(adt, &off, "clpc", 2u, 0u);
     WriteAdtU32Prop(adt, &off, "cpu-low-power-frequency-max", 3144u);
-    WriteAdtU32Prop(adt, &off, "pkg-lpm-power-target", 0u); /* invalid 0 */
+    WriteAdtU32Prop(adt, &off, "pkg-lpm-power-target", 0xFFu << 24); /* sentinel: none */
     BeginAdtNode(adt, &off, "arm-io1", 0u, 1u);
     BeginAdtNode(adt, &off, "pmgr", 0u, 1u);
     BeginAdtNode(adt, &off, "clpc", 2u, 0u);
     WriteAdtU32Prop(adt, &off, "cpu-low-power-frequency-max", 0u); /* must not clobber 3144 */
-    WriteAdtU32Prop(adt, &off, "pkg-lpm-power-target", 7500u);     /* valid fallback from die 1 */
+    WriteAdtU32Prop(adt, &off, "pkg-lpm-power-target", (7u << 24) | (1u << 23)); /* 7.5 W = 7500 mW */
     AppleCpuFreqReadClpcLpmFromAdt(adt, (uint32_t)off, &mhz, &mw);
     CHECK(mhz == 3144u && mw == 7500u);
+
+    /* 3. Out-of-range / sentinel / raw-mW pkg-lpm-power-target leaves OutTargetMw = 0 */
+    off = 0u;
+    BeginAdtNode(adt, &off, "device-tree", 0u, 1u);
+    BeginAdtNode(adt, &off, "arm-io", 0u, 1u);
+    BeginAdtNode(adt, &off, "pmgr", 0u, 1u);
+    BeginAdtNode(adt, &off, "clpc", 2u, 0u);
+    WriteAdtU32Prop(adt, &off, "cpu-low-power-frequency-max", 3000u);
+    WriteAdtU32Prop(adt, &off, "pkg-lpm-power-target", 0xFFu << 24);
+    AppleCpuFreqReadClpcLpmFromAdt(adt, (uint32_t)off, &mhz, &mw);
+    CHECK(mhz == 3000u && mw == 0u);
+}
+
+static void
+WriteLe64(uint8_t *buf, size_t *off, uint64_t v)
+{
+    WriteLe32(buf, off, (uint32_t)(v & 0xFFFFFFFFu));
+    WriteLe32(buf, off, (uint32_t)(v >> 32));
+}
+
+static bool
+EnergyContainsPa(const APPLE_CPUFREQ_ENERGY_DESC *E, uint64_t Pa)
+{
+    for (uint32_t i = 0u; i < APPLE_CPUFREQ_ENERGY_WINDOWS && E->Pa[i] != 0ULL; i++) {
+        if (E->Pa[i] == Pa)
+            return true;
+    }
+    return false;
+}
+
+static uint32_t
+EnergyCount(const APPLE_CPUFREQ_ENERGY_DESC *E)
+{
+    uint32_t n = 0u;
+    while (n < APPLE_CPUFREQ_ENERGY_WINDOWS && E->Pa[n] != 0ULL)
+        n++;
+    return n;
+}
+
+/*
+ * FM-EN-1..7: Multi-SoC live-ADT energy counter resolution.
+ * Failure modes verified:
+ *   FM-EN-1: T8142 dynamic ADT resolution matches original 12 PAs bit-for-bit.
+ *   FM-EN-2: Duplicate pmgr reg[] entries are deduplicated (no double-counting).
+ *   FM-EN-3: Non-CPU 0xE40000 regs (T6050 0x395e40000) and undersized 0xE48000
+ *            regs (T8103 size 0x4000) are rejected cleanly.
+ *   FM-EN-4: >12-window SoCs (T6050 21 windows, T6032 35 windows) fit in 64 slots.
+ *   FM-EN-5: Uncalibrated SoCs resolve PAs with PjPerTick == 0 (SMC fallback).
+ *   FM-EN-6: T8152 M6 resolves cluster counters from /arm-io/pmgr-child.
+ *   FM-EN-7: T6040 exposes verified ANE cluster floor (3756 MHz on PCPU1).
+ */
+static void
+TestEnergyCounterAdtDiscovery(void)
+{
+    uint8_t adt[16384];
+    uint8_t ranges[24];
+    uint8_t pmgrReg[128];
+    APPLE_CPUFREQ_RESOLVED_PROFILE rp;
+    size_t off, ro, po;
+
+    /* Base static profile must not hardcode physical energy PAs */
+    CHECK(AppleCpuFreqProfileForChipId(0x8142u)->Energy == NULL);
+    CHECK(AppleCpuFreqProfileForChipId(0x8142u)->EnergyPjPerTick == 25u);
+    CHECK(AppleCpuFreqProfileForChipId(0x6040u)->AneFloor.Mhz == 3756u);
+    CHECK(AppleCpuFreqProfileForChipId(0x6040u)->AneFloor.Domain == 2u);
+
+    /* 1. T8142 live ADT with duplicate pmgr reg[] -> exact 12 original PAs */
+    static const uint64_t kWantT8142[12] = {
+        UINT64_C(0x210059000), UINT64_C(0x210159000), UINT64_C(0x210259000),
+        UINT64_C(0x210359000), UINT64_C(0x210459000), UINT64_C(0x210559000),
+        UINT64_C(0x210e48000),
+        UINT64_C(0x211059000), UINT64_C(0x211159000), UINT64_C(0x211259000),
+        UINT64_C(0x211359000), UINT64_C(0x211e48000),
+    };
+    ro = 0u;
+    WriteLe64(ranges, &ro, 0x0ULL);
+    WriteLe64(ranges, &ro, 0x200000000ULL);
+    WriteLe64(ranges, &ro, 0x200000000ULL);
+    po = 0u;
+    WriteLe64(pmgrReg, &po, 0x10e40000ULL); WriteLe64(pmgrReg, &po, 0xc028ULL);
+    WriteLe64(pmgrReg, &po, 0x11e40000ULL); WriteLe64(pmgrReg, &po, 0xc028ULL);
+    /* Real T8142 ADT repeats 0x10e40000/0x11e40000 at the end of pmgr/reg[] */
+    WriteLe64(pmgrReg, &po, 0x10e40000ULL); WriteLe64(pmgrReg, &po, 0x10000ULL);
+    WriteLe64(pmgrReg, &po, 0x11e40000ULL); WriteLe64(pmgrReg, &po, 0x10000ULL);
+    off = 0u;
+    BeginAdtNode(adt, &off, "device-tree", 0u, 2u);
+    BeginAdtNode(adt, &off, "cpus", 0u, 10u);
+    for (uint32_t c = 0u; c < 10u; c++) {
+        char cname[16];
+        uint8_t impl[16];
+        size_t io = 0u;
+        uint64_t base = (c < 6u) ? (0x210050000ULL + (uint64_t)c * 0x100000ULL)
+                                 : (0x211050000ULL + (uint64_t)(c - 6u) * 0x100000ULL);
+        snprintf(cname, sizeof(cname), "cpu%u", c);
+        WriteLe64(impl, &io, base);
+        WriteLe64(impl, &io, 0x9010ULL);
+        BeginAdtNode(adt, &off, cname, 1u, 0u);
+        WriteAdtProp(adt, &off, "cpu-impl-reg", impl, 16u);
+    }
+    BeginAdtNode(adt, &off, "arm-io", 1u, 1u);
+    WriteAdtProp(adt, &off, "ranges", ranges, (uint32_t)ro);
+    BeginAdtNode(adt, &off, "pmgr", 1u, 0u);
+    WriteAdtProp(adt, &off, "reg", pmgrReg, (uint32_t)po);
+
+    CHECK(AppleCpuFreqResolveProfileFromAdt(0x8142u, adt, (uint32_t)off, &rp));
+    CHECK(rp.EnergyPresent && rp.Profile.Energy == &rp.Energy);
+    CHECK(rp.Energy.PjPerTick == 25u);
+    CHECK(EnergyCount(&rp.Energy) == 12u);
+    for (size_t i = 0u; i < 12u; i++)
+        CHECK(EnergyContainsPa(&rp.Energy, kWantT8142[i]));
+
+    /* 2. T8152 (M6) /arm-io/pmgr-child + 12 cores -> 14 PAs, PjPerTick == 0 */
+    off = 0u;
+    BeginAdtNode(adt, &off, "device-tree", 0u, 2u);
+    BeginAdtNode(adt, &off, "cpus", 0u, 12u);
+    for (uint32_t c = 0u; c < 12u; c++) {
+        char cname[16];
+        uint8_t impl[16];
+        size_t io = 0u;
+        uint64_t base = (c < 6u) ? (0x210050000ULL + (uint64_t)c * 0x100000ULL)
+                                 : (0x211050000ULL + (uint64_t)(c - 6u) * 0x100000ULL);
+        snprintf(cname, sizeof(cname), "cpu%u", c);
+        WriteLe64(impl, &io, base);
+        WriteLe64(impl, &io, 0x9010ULL);
+        BeginAdtNode(adt, &off, cname, 1u, 0u);
+        WriteAdtProp(adt, &off, "cpu-impl-reg", impl, 16u);
+    }
+    BeginAdtNode(adt, &off, "arm-io", 1u, 1u);
+    WriteAdtProp(adt, &off, "ranges", ranges, (uint32_t)ro);
+    BeginAdtNode(adt, &off, "pmgr-child", 1u, 0u);
+    WriteAdtProp(adt, &off, "reg", pmgrReg, (uint32_t)po);
+
+    CHECK(AppleCpuFreqResolveProfileFromAdt(0x8152u, adt, (uint32_t)off, &rp));
+    CHECK(rp.EnergyPresent && rp.Energy.PjPerTick == 0u);
+    CHECK(EnergyCount(&rp.Energy) == 14u);
+    CHECK(EnergyContainsPa(&rp.Energy, 0x210e48000ULL));
+    CHECK(EnergyContainsPa(&rp.Energy, 0x211e48000ULL));
+    CHECK(EnergyContainsPa(&rp.Energy, 0x211559000ULL));
+
+    /* 3. T6050 (18 cores, 3 clusters) rejects non-CPU 0x395e40000 and fits >12 windows */
+    po = 0u;
+    WriteLe64(pmgrReg, &po, 0x10e40000ULL); WriteLe64(pmgrReg, &po, 0xc028ULL);
+    WriteLe64(pmgrReg, &po, 0x11e40000ULL); WriteLe64(pmgrReg, &po, 0xc028ULL);
+    WriteLe64(pmgrReg, &po, 0x12e40000ULL); WriteLe64(pmgrReg, &po, 0xc028ULL);
+    WriteLe64(pmgrReg, &po, 0x195e40000ULL); WriteLe64(pmgrReg, &po, 0x10000ULL); /* non-CPU */
+    off = 0u;
+    BeginAdtNode(adt, &off, "device-tree", 0u, 2u);
+    BeginAdtNode(adt, &off, "cpus", 0u, 18u);
+    for (uint32_t c = 0u; c < 18u; c++) {
+        char cname[16];
+        uint8_t impl[16];
+        size_t io = 0u;
+        uint32_t cl = c / 6u;
+        uint32_t co = c % 6u;
+        uint64_t base = 0x210050000ULL + (uint64_t)cl * 0x1000000ULL + (uint64_t)co * 0x100000ULL;
+        snprintf(cname, sizeof(cname), "cpu%u", c);
+        WriteLe64(impl, &io, base);
+        WriteLe64(impl, &io, 0x9018ULL);
+        BeginAdtNode(adt, &off, cname, 1u, 0u);
+        WriteAdtProp(adt, &off, "cpu-impl-reg", impl, 16u);
+    }
+    BeginAdtNode(adt, &off, "arm-io", 1u, 1u);
+    WriteAdtProp(adt, &off, "ranges", ranges, (uint32_t)ro);
+    BeginAdtNode(adt, &off, "pmgr", 1u, 0u);
+    WriteAdtProp(adt, &off, "reg", pmgrReg, (uint32_t)po);
+
+    CHECK(AppleCpuFreqResolveProfileFromAdt(0x6050u, adt, (uint32_t)off, &rp));
+    CHECK(rp.EnergyPresent && rp.Energy.PjPerTick == 0u);
+    CHECK(EnergyCount(&rp.Energy) == 21u);
+    CHECK(EnergyContainsPa(&rp.Energy, 0x212e48000ULL));
+    CHECK(!EnergyContainsPa(&rp.Energy, 0x395e48000ULL));
+
+    /* 4. T8103 (M1) rejects offset 0x210e48000 (size 0x4000) and resolves exact 8+2=10 PAs */
+    po = 0u;
+    WriteLe64(pmgrReg, &po, 0x10e40000ULL); WriteLe64(pmgrReg, &po, 0x9000ULL);
+    WriteLe64(pmgrReg, &po, 0x11e40000ULL); WriteLe64(pmgrReg, &po, 0xb000ULL);
+    WriteLe64(pmgrReg, &po, 0x10e48000ULL); WriteLe64(pmgrReg, &po, 0x4000ULL); /* must reject */
+    WriteLe64(pmgrReg, &po, 0x11e48000ULL); WriteLe64(pmgrReg, &po, 0x4000ULL); /* must reject */
+    off = 0u;
+    BeginAdtNode(adt, &off, "device-tree", 0u, 2u);
+    BeginAdtNode(adt, &off, "cpus", 0u, 8u);
+    for (uint32_t c = 0u; c < 8u; c++) {
+        char cname[16];
+        uint8_t impl[16];
+        size_t io = 0u;
+        uint64_t base = (c < 4u) ? (0x210050000ULL + (uint64_t)c * 0x100000ULL)
+                                 : (0x211050000ULL + (uint64_t)(c - 4u) * 0x100000ULL);
+        snprintf(cname, sizeof(cname), "cpu%u", c);
+        WriteLe64(impl, &io, base);
+        WriteLe64(impl, &io, 0x10000ULL);
+        BeginAdtNode(adt, &off, cname, 1u, 0u);
+        WriteAdtProp(adt, &off, "cpu-impl-reg", impl, 16u);
+    }
+    BeginAdtNode(adt, &off, "arm-io", 1u, 1u);
+    WriteAdtProp(adt, &off, "ranges", ranges, (uint32_t)ro);
+    BeginAdtNode(adt, &off, "pmgr", 1u, 0u);
+    WriteAdtProp(adt, &off, "reg", pmgrReg, (uint32_t)po);
+
+    CHECK(AppleCpuFreqResolveProfileFromAdt(0x8103u, adt, (uint32_t)off, &rp));
+    CHECK(rp.EnergyPresent && EnergyCount(&rp.Energy) == 10u);
+    CHECK(EnergyContainsPa(&rp.Energy, 0x210e48000ULL));
+    CHECK(EnergyContainsPa(&rp.Energy, 0x211e48000ULL));
+    CHECK(!EnergyContainsPa(&rp.Energy, 0x210e50000ULL));
+    CHECK(!EnergyContainsPa(&rp.Energy, 0x211e50000ULL));
+
+    /* 5. Undersized 0x9008 cpu-impl-reg (e.g. T6000 single-counter layout) is rejected
+     *    because PowerBudget maps 0x10 bytes at +0x9000. */
+    off = 0u;
+    BeginAdtNode(adt, &off, "device-tree", 0u, 1u);
+    BeginAdtNode(adt, &off, "cpus", 0u, 2u);
+    {
+        uint8_t implSmall[16], implOk[16];
+        size_t io = 0u;
+        WriteLe64(implSmall, &io, 0x210050000ULL);
+        WriteLe64(implSmall, &io, 0x9008ULL);
+        io = 0u;
+        WriteLe64(implOk, &io, 0x210150000ULL);
+        WriteLe64(implOk, &io, 0x9010ULL);
+        BeginAdtNode(adt, &off, "cpu0", 1u, 0u);
+        WriteAdtProp(adt, &off, "cpu-impl-reg", implSmall, 16u);
+        BeginAdtNode(adt, &off, "cpu1", 1u, 0u);
+        WriteAdtProp(adt, &off, "cpu-impl-reg", implOk, 16u);
+    }
+    CHECK(AppleCpuFreqResolveProfileFromAdt(0x6000u, adt, (uint32_t)off, &rp));
+    CHECK(rp.EnergyPresent && EnergyCount(&rp.Energy) == 1u);
+    CHECK(!EnergyContainsPa(&rp.Energy, 0x210059000ULL));
+    CHECK(EnergyContainsPa(&rp.Energy, 0x210159000ULL));
 }
 
 int
@@ -927,6 +1226,7 @@ main(void)
     TestPowerStandbyHibernationContract();
     TestBinnedSkusAndT6032();
     TestEnergySaverMultiClusterAndClpcAdt();
+    TestEnergyCounterAdtDiscovery();
 
     if (failures != 0) {
         printf("AppleCpuFreqCore: %d test(s) failed\n", failures);

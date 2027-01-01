@@ -14,7 +14,8 @@
 /* Engine registers. */
 #define PRORES_REG_BYTES        0x4000u
 #define PRORES_ID               0x000u
-#define PRORES_ID_T8142         0x40018u
+#define PRORES_ID_APR_L0        0x40018u
+#define PRORES_ID_T8142         PRORES_ID_APR_L0
 #define PRORES_MODE             0x008u
 #define PRORES_MODE_OFF         0x0u
 #define PRORES_MODE_RUN         0xdu
@@ -125,7 +126,7 @@ typedef struct _PRORES_TABLE {
     PRORES_ROW Row[ProResBlocks][PRORES_TABLE_ROWS];
 } PRORES_TABLE;
 
-/* Limit[i] is the size of block i's register window. */
+/* Limit[i] is the size of block i's register window, or 0 if the chip omits block i. */
 PRORES_RESULT ProResTableParse(const uint8_t *File, uint32_t Bytes, uint32_t ChipId,
                                const uint32_t Limit[ProResBlocks], PRORES_TABLE *Table);
 

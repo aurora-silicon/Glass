@@ -46,8 +46,8 @@ NTSTATUS AppleMcaSenseStart(PNTASI_MCA_ADAPTER Adapter)
     const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
     ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
     const struct ntasi_mca_capture_desc *desc;
-    uint8_t imon[NTASI_TAS2764_J414S_AMP_COUNT];
-    uint8_t vmon[NTASI_TAS2764_J414S_AMP_COUNT];
+    uint8_t imon[NTASI_TAS2764_MAX_AMPS];
+    uint8_t vmon[NTASI_TAS2764_MAX_AMPS];
     ULONG block_bytes;
     NTSTATUS status;
     unsigned int i;

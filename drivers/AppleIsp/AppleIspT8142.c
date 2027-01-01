@@ -288,7 +288,8 @@ static const T8142_MMIO_WIN g_T8142FwMmio[] = {
 static BOOLEAN AppleIspT8142ProbeLiveAdt(VOID)
 {
 #if defined(_M_ARM64) || defined(__aarch64__)
-    return (AppleAdtWinDetectChipId() == 0x8142u) ? TRUE : FALSE;
+    const APPLE_ISP_SOC_RULE *rule = AppleIspAdtLookupSocRule(AppleAdtWinDetectChipId());
+    return (rule != NULL && rule->Backend == APPLE_ISP_BACKEND_DIRECT_T8142) ? TRUE : FALSE;
 #else
     return FALSE;
 #endif
@@ -334,15 +335,36 @@ static NTSTATUS AppleIspT8142MapResources(_Inout_ PNTASI_ISP_DEVICE Device,
         }
     }
 
-    s->Coproc  = AppleIspDirectMapPhys(NTASI_ISP_T8142_COPROC_PA, NTASI_ISP_T8142_COPROC_LEN);
-    s->Mbox    = AppleIspDirectMapPhys(NTASI_ISP_T8142_MBOX_PA,   NTASI_ISP_T8142_MBOX_LEN);
-    s->Gpio    = AppleIspDirectMapPhys(NTASI_ISP_T8142_GPIO_PA,   NTASI_ISP_T8142_GPIO_LEN);
-    s->Wdt     = AppleIspDirectMapPhys(NTASI_ISP_T8142_WDT_PA,    NTASI_ISP_T8142_WDT_LEN);
-    s->Pmgr    = AppleIspDirectMapPhys(NTASI_ISP_T8142_PMGR_PA,   NTASI_ISP_T8142_PMGR_LEN);
-    s->Dart[0] = AppleIspDirectMapPhys(NTASI_ISP_T8142_DART0_PA,  NTASI_ISP_T8142_DART_LEN);
-    s->Dart[1] = AppleIspDirectMapPhys(NTASI_ISP_T8142_DART1_PA,  NTASI_ISP_T8142_DART_LEN);
-    s->Dart[2] = AppleIspDirectMapPhys(NTASI_ISP_T8142_DART2_PA,  NTASI_ISP_T8142_DART_LEN);
-    s->Dapf    = AppleIspDirectMapPhys(NTASI_ISP_T8142_DAPF_PA,   NTASI_ISP_T8142_DAPF_LEN);
+    ULONGLONG coprocPa = NTASI_ISP_T8142_COPROC_PA;
+    ULONGLONG pmgrPa   = NTASI_ISP_T8142_PMGR_PA;
+    ULONGLONG dart0Pa  = NTASI_ISP_T8142_DART0_PA;
+    ULONGLONG dart1Pa  = NTASI_ISP_T8142_DART1_PA;
+    ULONGLONG dart2Pa  = NTASI_ISP_T8142_DART2_PA;
+    ULONGLONG dapfPa   = NTASI_ISP_T8142_DAPF_PA;
+
+    if (s->HasAdtMmio) {
+        if ((s->AdtMmio.ValidMask & APPLE_ISP_ADT_RES_COPROC) != 0u)
+            coprocPa = s->AdtMmio.IspCoprocPa;
+        if ((s->AdtMmio.ValidMask & APPLE_ISP_ADT_RES_PMGR) != 0u)
+            pmgrPa = s->AdtMmio.PmgrPa;
+        if ((s->AdtMmio.ValidMask & APPLE_ISP_ADT_RES_DARTS) != 0u) {
+            dart0Pa = s->AdtMmio.DartPa[0];
+            dart1Pa = s->AdtMmio.DartPa[1];
+            dart2Pa = s->AdtMmio.DartPa[2];
+        }
+        if ((s->AdtMmio.ValidMask & APPLE_ISP_ADT_RES_DAPF) != 0u)
+            dapfPa = s->AdtMmio.DapfPa;
+    }
+
+    s->Coproc  = AppleIspDirectMapPhys(coprocPa,                NTASI_ISP_T8142_COPROC_LEN);
+    s->Mbox    = AppleIspDirectMapPhys(NTASI_ISP_T8142_MBOX_PA, NTASI_ISP_T8142_MBOX_LEN);
+    s->Gpio    = AppleIspDirectMapPhys(NTASI_ISP_T8142_GPIO_PA, NTASI_ISP_T8142_GPIO_LEN);
+    s->Wdt     = AppleIspDirectMapPhys(NTASI_ISP_T8142_WDT_PA,  NTASI_ISP_T8142_WDT_LEN);
+    s->Pmgr    = AppleIspDirectMapPhys(pmgrPa,                  NTASI_ISP_T8142_PMGR_LEN);
+    s->Dart[0] = AppleIspDirectMapPhys(dart0Pa,                 NTASI_ISP_T8142_DART_LEN);
+    s->Dart[1] = AppleIspDirectMapPhys(dart1Pa,                 NTASI_ISP_T8142_DART_LEN);
+    s->Dart[2] = AppleIspDirectMapPhys(dart2Pa,                 NTASI_ISP_T8142_DART_LEN);
+    s->Dapf    = AppleIspDirectMapPhys(dapfPa,                  NTASI_ISP_T8142_DAPF_LEN);
 
     if (!s->Coproc || !s->Mbox || !s->Gpio || !s->Wdt || !s->Pmgr ||
         !s->Dart[0] || !s->Dart[1] || !s->Dart[2] || !s->Dapf) {

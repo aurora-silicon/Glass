@@ -13,12 +13,16 @@ WIFI_DEVICE *WifiGetContext(WDFOBJECT Object) { return WifiGet(Object); }
  * the N1 WLAN datapath, plus administrator status, scan and disconnect IOCTLs.
  * Connects come only from WiFiCx and carry no key material. */
 
-/* No radio interrupt reaches Windows, so the passive one-shot poll timer is the
- * datapath's only completion source. A high-resolution timer holds it at 1 ms;
- * a default KMDF timer rounds every request up to the 15.6 ms clock tick
- * (N1-17: 36 ms average LAN ping, 12-18 Mbps down, 6% RX dropped). */
+/* Where the firmware tables give the N1 bus no interrupt, the passive one-shot
+ * poll timer is the datapath's only completion source. A high-resolution timer
+ * holds it at 1 ms; a default KMDF timer rounds every request up to the 15.6 ms
+ * clock tick (N1-17: 36 ms average LAN ping, 12-18 Mbps down, 6% RX dropped). */
 #define WIFI_POLL_MS 1
 #define WIFI_DISPLAY_OFF_POLL_MS 25
+/* With live interrupts the same timer is a safety pass, and after this many that
+ * found unannounced work and no interrupt in between the radio polls again. */
+#define WIFI_IRQ_POLL_MS 100
+#define WIFI_IRQ_MISSED_LIMIT 3
 /* Data-timer defaults; WIFI_TUNE (WifiDataPollUs/IdleUs/HoldMs) overrides. */
 #define WIFI_DATA_ACTIVE_US 250
 #define WIFI_DATA_IDLE_US 1000
@@ -62,6 +66,37 @@ static const GUID kWifiGuidConsoleDisplayState = {
     { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
 };
 
+/* Work that only the poll moves on: a scan or connect step by step, or what a
+ * bounded pass left in a ring. */
+static BOOLEAN WifiPollBusy(WIFI_DEVICE *W) {
+    return W->Cx.ScanTask || W->Cx.ScanCompletePending || W->Cx.ConnectPending || W->Cx.DisconnectNotify ||
+        W->JoinPending || W->Port == CenPortEapolOnly || W->Tx.Read != W->Tx.Write ||
+        WifiControlPending(W) || (WifiDataPollOwnsRx(W) && WifiDataHasRx(W)) || WifiDataHasAwdl(W);
+}
+static ULONG WifiPollMs(WIFI_DEVICE *W) {
+    if (InterlockedCompareExchange(&W->IrqLive, 0, 0) && !WifiPollBusy(W)) return WIFI_IRQ_POLL_MS;
+    return InterlockedCompareExchange(&W->DisplayOff, 0, 0) != 0 ? WIFI_DISPLAY_OFF_POLL_MS : WIFI_POLL_MS;
+}
+/* Sets the next regular pass. That would push back a kick which has not run
+ * yet, so an open one is started again. */
+static VOID WifiPollStart(WIFI_DEVICE *W) {
+    ULONG ms = WifiPollMs(W);
+    W->PollSlow = ms == WIFI_IRQ_POLL_MS;
+    WdfTimerStart(W->Timer, WDF_REL_TIMEOUT_IN_MS(ms));
+    if (InterlockedCompareExchange(&W->PollKick, 0, 0)) WdfTimerStart(W->Timer, WDF_REL_TIMEOUT_IN_US(1));
+}
+VOID WifiPollKick(WIFI_DEVICE *W) {
+    InterlockedExchange(&W->PollKick, 1);
+    if (!InterlockedCompareExchange(&W->Stopping, 0, 0) && !W->Bus.Faulted &&
+        !InterlockedCompareExchange(&W->Bus.StandbyQuiet, 0, 0))
+        WdfTimerStart(W->Timer, WDF_REL_TIMEOUT_IN_US(1));
+}
+/* The callback has ended, and does not run again, when this returns. */
+static VOID WifiInterruptStop(WIFI_DEVICE *W) {
+    (void)CenRegisterInterrupt(&W->Bus, NULL, NULL);
+    InterlockedExchange(&W->IrqLive, 0);
+}
+
 static NTSTATUS WifiDisplayStateCallback(
     _In_ LPCGUID SettingGuid,
     _In_reads_bytes_(ValueLength) PVOID Value,
@@ -80,28 +115,62 @@ static NTSTATUS WifiDisplayStateCallback(
         InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0) != 0)
         return STATUS_SUCCESS;
     if (off != 0) {
-        InterlockedExchange(&w->DataTimerFast, 0);
-        if (w->DataTimer) WdfTimerStop(w->DataTimer, FALSE);
-        if (w->Timer && w->Ready)
-            WdfTimerStart(w->Timer, WDF_REL_TIMEOUT_IN_MS(WIFI_DISPLAY_OFF_POLL_MS));
+        /* With live interrupts neither timer runs a display-on cadence:
+         * DataTimer only flushes a deferred doorbell, and Timer is already at
+         * WIFI_IRQ_POLL_MS (or switches when a busy pass ends). */
+        if (!InterlockedCompareExchange(&w->IrqLive, 0, 0)) {
+            if (w->DataTimer) WdfTimerStop(w->DataTimer, FALSE);
+            InterlockedExchange(&w->DataTimerFast, 0);
+            if (w->Timer && w->Ready)
+                WdfTimerStart(w->Timer, WDF_REL_TIMEOUT_IN_MS(WIFI_DISPLAY_OFF_POLL_MS));
+        }
     } else if (prev != 0 && w->Ready) {
-        if (w->Timer) WdfTimerStart(w->Timer, WDF_REL_TIMEOUT_IN_MS(WIFI_POLL_MS));
-        if (w->DataTimer)
-            WdfTimerStart(w->DataTimer, WDF_REL_TIMEOUT_IN_US(w->Tune.DataIdleUs));
+        if (InterlockedCompareExchange(&w->IrqLive, 0, 0)) {
+            if (w->Timer) WifiPollKick(w);
+        } else {
+            if (w->Timer) WdfTimerStart(w->Timer, WDF_REL_TIMEOUT_IN_MS(WIFI_POLL_MS));
+            if (w->DataTimer)
+                WdfTimerStart(w->DataTimer, WDF_REL_TIMEOUT_IN_US(w->Tune.DataIdleUs));
+        }
     }
     return STATUS_SUCCESS;
 }
 
 static VOID WifiWakeQueue(WIFI_DEVICE *W, BOOLEAN Receive);
+
+/* The firmware faulted after the driver began to start its second interface: the
+ * setting goes back to 1, so the restart comes up without it, and does not fault
+ * again and again if that was the cause. Not under a lock. */
+static VOID WifiAwdlFault(WIFI_DEVICE *W) {
+    DECLARE_CONST_UNICODE_STRING(name, L"WifiAwdl");
+    WDFKEY key;
+    if (!W->Bus.Faulted || !W->AwdlTouched) return;
+    W->AwdlTouched = FALSE;
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(W->Bus.Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ | KEY_WRITE,
+                                            WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        (void)WdfRegistryAssignULong(key, &name, 1);
+        (void)ZwFlushKey(WdfRegistryWdmGetHandle(key));
+        WdfRegistryClose(key);
+    }
+}
 static BOOLEAN WifiStandbyQuiet(PVOID Context, BOOLEAN Enter) {
     WIFI_DEVICE *w = (WIFI_DEVICE *)Context;
     KIRQL irql;
     if (!w) return TRUE;
     if (Enter) {
-        InterlockedExchange(&w->Bus.StandbyQuiet, 1);
         InterlockedExchange(&w->JoinCancel, 1);
-        InterlockedExchange(&w->DataTimerFast, 0);
+        if (w->Tune.Awdl == 2 && w->Bus.Lock) {
+            /* Last words to the firmware: once quiet, nothing reaches it. */
+            WdfWaitLockAcquire(w->Bus.Lock, NULL);
+            WifiAwdlStop(w);
+            InterlockedExchange(&w->Bus.StandbyQuiet, 1);
+            WdfWaitLockRelease(w->Bus.Lock);
+            WifiAwdlFault(w);
+        }
+        InterlockedExchange(&w->Bus.StandbyQuiet, 1);
+        WifiInterruptStop(w);
         if (w->DataTimer) WdfTimerStop(w->DataTimer, TRUE);
+        InterlockedExchange(&w->DataTimerFast, 0);
         if (w->Timer) WdfTimerStop(w->Timer, TRUE);
         if (w->Cx.Worker) WdfWorkItemFlush(w->Cx.Worker);
         if (w->Bus.Lock) {
@@ -117,24 +186,32 @@ static BOOLEAN WifiStandbyQuiet(PVOID Context, BOOLEAN Enter) {
     }
     InterlockedExchange(&w->Bus.StandbyQuiet, 0);
     if (!InterlockedCompareExchange(&w->Stopping, 0, 0) && w->Ready && !w->Bus.Faulted) {
-        if (w->Timer)
-            WdfTimerStart(w->Timer, WDF_REL_TIMEOUT_IN_MS(
-                InterlockedCompareExchange(&w->DisplayOff, 0, 0) != 0 ? WIFI_DISPLAY_OFF_POLL_MS : WIFI_POLL_MS));
+        WifiInterruptStart(w);
+        if (w->Timer) WifiPollStart(w);
         if (w->DataTimer && InterlockedCompareExchange(&w->DisplayOff, 0, 0) == 0)
             WdfTimerStart(w->DataTimer, WDF_REL_TIMEOUT_IN_US(w->Tune.DataIdleUs));
+    } else if (!InterlockedCompareExchange(&w->Stopping, 0, 0) && w->Bus.Faulted && !w->RecoveryRequested && w->Timer) {
+        /* A fault that the poll had not handled yet; it asks for the restart. */
+        WdfTimerStart(w->Timer, WDF_REL_TIMEOUT_IN_MS(WIFI_POLL_MS));
     }
     return TRUE;
 }
 
 VOID WifiDataLockAcquire(WIFI_DEVICE *W, PKIRQL Irql) { KeAcquireSpinLock(&W->DataLock, Irql); }
 VOID WifiDataLockRelease(WIFI_DEVICE *W, KIRQL Irql) { KeReleaseSpinLock(&W->DataLock, Irql); }
-static VOID WifiKickDataTimer(WIFI_DEVICE *W) {
-    InterlockedExchange64(&W->LastDataActivity, (LONG64)CenNow());
+static VOID WifiDataTimerStart(WIFI_DEVICE *W) {
     if (W->DataTimer && !InterlockedCompareExchange(&W->Stopping, 0, 0) && !W->Bus.Faulted &&
         InterlockedCompareExchange(&W->Bus.StandbyQuiet, 0, 0) == 0 &&
-        InterlockedCompareExchange(&W->DisplayOff, 0, 0) == 0 &&
+        (InterlockedCompareExchange(&W->DisplayOff, 0, 0) == 0 || InterlockedCompareExchange(&W->IrqLive, 0, 0)) &&
         InterlockedCompareExchange(&W->DataTimerFast, 1, 0) == 0)
         WdfTimerStart(W->DataTimer, WDF_REL_TIMEOUT_IN_US(W->Tune.DataPollUs));
+}
+/* After data moved: follow it up from the data timer, which with live
+ * interrupts is needed only for a doorbell that still has to be rung. */
+static VOID WifiKickDataTimer(WIFI_DEVICE *W) {
+    InterlockedExchange64(&W->LastDataActivity, (LONG64)CenNow());
+    if (!InterlockedCompareExchange(&W->IrqLive, 0, 0) || W->DoorbellPending[0] || W->DoorbellPending[1])
+        WifiDataTimerStart(W);
 }
 
 /* The link speed reported to NetAdapterCx: the firmware's measured station
@@ -256,24 +333,135 @@ ULONG WifiPowerSaveSnapshot(WIFI_DEVICE *W, ULONG *R) {
     WifiDataLockRelease(W, irql);
     return WIFI_POWER_SAVE_RECORD;
 }
+/* AppleCentauriWifiAwdlV1, ULONG[29], at the start and with the records above when
+ * WifiAwdl is not 0, with 2 also without a link: CWA2; window in MiB | rings open <<
+ * 8; receive buffers; entries of ring 18; malformed ones of it; entries of ring 78;
+ * of ring 79; looks at one of them that found an index outside it; peers the
+ * firmware can have | its answer (0 not asked, 1 answered, 2 refused, 3 none) << 8;
+ * the interface (0 off, 1 runs, 2 given up) | its master channel << 8 | starts << 16;
+ * rounds of the refresh; commands refused; status of the last one that failed;
+ * events of the interface: synchronization, the state in the last of them, election,
+ * peers, all others; management frames it received; of these, sent by this Mac
+ * itself; by others; the first four that are not from others and the first four that
+ * are, as WifiAwdlFrame notes them. */
+ULONG WifiAwdlSnapshot(WIFI_DEVICE *W, ULONG *R) {
+    KIRQL irql;
+    R[0] = 0x32415743u;
+    R[1] = (ULONG)(W->Bus.Window.Length >> 20) | ((ULONG)W->AwdlRings << 8);
+    R[2] = WifiRxSlots(W) - 1u;
+    WifiDataLockAcquire(W, &irql);
+    R[3] = W->AwdlRx; R[4] = W->AwdlRxBad; R[5] = W->AwdlTxDone; R[6] = W->AwdlEvents;
+    R[7] = W->AwdlBadIndex; R[8] = W->AwdlPeers | ((ULONG)W->AwdlAnswer << 8);
+    WifiDataLockRelease(W, irql);
+    R[9] = W->AwdlState | (W->AwdlStarts << 16);
+    if (R[9]) R[9] |= (ULONG)W->Awdl.Master << 8;
+    R[10] = W->AwdlRounds; R[11] = W->AwdlRefused; R[12] = (ULONG)W->AwdlStatus;
+    R[13] = W->AwdlSyncs; R[14] = W->AwdlSync; R[15] = W->AwdlElections;
+    R[16] = W->AwdlPeerEvents; R[17] = W->AwdlOtherEvents; R[18] = W->AwdlFrames;
+    R[19] = W->AwdlOwn; R[20] = W->AwdlForeign;
+    RtlCopyMemory(&R[21], W->AwdlNotes, sizeof(W->AwdlNotes));
+    return WIFI_AWDL_RECORD;
+}
+/* Takes TX completions and wakes the packet queues that wait for what is there.
+ * TRUE: data moved or waits. <= DISPATCH_LEVEL. */
+static BOOLEAN WifiDataService(WIFI_DEVICE *W) {
+    BOOLEAN txDone, hasRx;
+    if (!W->DataReady) return FALSE;
+    txDone = WifiDataHasTxDone(W) && WifiDataTxComplete(W);
+    hasRx = WifiDataHasRx(W);
+    if (txDone || InterlockedCompareExchange(&W->TxBlocked, 0, 0) == WIFI_TX_ROOM) WifiWakeQueue(W, FALSE);
+    if ((hasRx || W->Rx.Read != W->Rx.Write) && !InterlockedCompareExchange(&W->RxHold, 0, 0) &&
+        InterlockedCompareExchange(&W->RxActive, 0, 0))
+        WifiWakeQueue(W, TRUE);
+    return txDone || hasRx;
+}
+/* The bus's callback for this function's interrupt (RegisterInterrupt):
+ * DISPATCH_LEVEL. One interrupt can stand for any of the rings. */
+static VOID WifiInterrupt(PVOID Context) {
+    WIFI_DEVICE *w = (WIFI_DEVICE *)Context;
+    (void)InterlockedIncrement(&w->IrqCount);
+    if (InterlockedCompareExchange(&w->Stopping, 0, 0) || w->Bus.Faulted ||
+        InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0) || InterlockedCompareExchange(&w->IrqOff, 0, 0)) return;
+    InterlockedExchange(&w->IrqLive, 1);
+    if (WifiDataService(w)) InterlockedExchange64(&w->LastDataActivity, (LONG64)CenNow());
+    if (w->DoorbellPending[0] || w->DoorbellPending[1]) WifiDataTimerStart(w);
+    if (WifiControlPending(w) || (WifiDataHasRx(w) && WifiDataPollOwnsRx(w)) || WifiDataHasAwdl(w)) WifiPollKick(w);
+}
+/* A line that never works costs nothing but this call: IrqLive needs one. */
+VOID WifiInterruptStart(WIFI_DEVICE *W) {
+    InterlockedExchange(&W->IrqLive, 0); InterlockedExchange(&W->IrqOff, 0);
+    W->IrqMissed = 0; W->PollSlow = FALSE;
+    W->IrqTaken = CenRegisterInterrupt(&W->Bus, WifiInterrupt, W);
+}
+/* Bus.Lock held, before the poll: a safety pass that nobody asked for and that
+ * finds work a waiting radio should have been told about means the interrupt is
+ * late or lost. RX that waits for buffers from Windows is not such work. After
+ * WIFI_IRQ_MISSED_LIMIT of them without any interrupt in between: poll. */
+static VOID WifiInterruptCheck(WIFI_DEVICE *W, BOOLEAN Kicked) {
+    LONG count = InterlockedCompareExchange(&W->IrqCount, 0, 0);
+    if (count != W->IrqSeen) W->IrqMissed = 0;
+    if (W->PollSlow && !Kicked && InterlockedCompareExchange(&W->IrqLive, 0, 0) &&
+        (WifiControlPending(W) || (W->DataReady && WifiDataHasTxDone(W)) || WifiDataHasAwdl(W) ||
+         (WifiDataHasRx(W) && (WifiDataPollOwnsRx(W) || (InterlockedCompareExchange(&W->RxNotify, 0, 0) &&
+                                                         !InterlockedCompareExchange(&W->RxStarved, 0, 0)))))) {
+        ++W->IrqLate;
+        if (count == W->IrqSeen && ++W->IrqMissed >= WIFI_IRQ_MISSED_LIMIT) {
+            /* Unregister and drain any in-flight WifiInterrupt DPC (Bus.Lock ->
+             * NotifyLock at PASSIVE_LEVEL) before marking the line off so a late
+             * DPC cannot write IrqLive back to 1 alongside IrqOff=1. */
+            WifiInterruptStop(W);
+            InterlockedExchange(&W->IrqOff, 1);
+            if (W->DataTimer &&
+                !InterlockedCompareExchange(&W->Stopping, 0, 0) &&
+                !InterlockedCompareExchange(&W->Bus.StandbyQuiet, 0, 0) &&
+                !InterlockedCompareExchange(&W->DisplayOff, 0, 0))
+                WdfTimerStart(W->DataTimer, WDF_REL_TIMEOUT_IN_US(W->Tune.DataIdleUs));
+        }
+    }
+    W->IrqSeen = count;
+}
+/* AppleCentauriWifiInterruptV1, ULONG[7], with AppleCentauriWifiPerfV1: CWI1;
+ * taken by the bus | live << 8 | given up << 16; interrupts; poll passes;
+ * data-timer passes; safety passes that found unannounced work, in all and since
+ * the last interrupt. Counts since the device was added. */
+ULONG WifiInterruptSnapshot(WIFI_DEVICE *W, ULONG *R) {
+    R[0] = 0x31495743u;
+    R[1] = (ULONG)W->IrqTaken | ((ULONG)W->IrqLive << 8) | ((ULONG)W->IrqOff << 16);
+    R[2] = (ULONG)W->IrqCount; R[3] = W->PollPasses; R[4] = W->DataPasses;
+    R[5] = W->IrqLate; R[6] = W->IrqMissed;
+    return WIFI_INTERRUPT_RECORD;
+}
 VOID WifiTimer(WDFTIMER Timer) {
     DECLARE_CONST_UNICODE_STRING(faultName, L"AppleCentauriWifiFaultV1");
     DECLARE_CONST_UNICODE_STRING(lateName, L"AppleCentauriWifiFaultLateV1");
     DECLARE_CONST_UNICODE_STRING(portName, L"AppleCentauriWifiPortV1");
     DECLARE_CONST_UNICODE_STRING(perfName, L"AppleCentauriWifiPerfV1");
     DECLARE_CONST_UNICODE_STRING(powerName, L"AppleCentauriWifiPowerSaveV1");
+    DECLARE_CONST_UNICODE_STRING(awdlName, L"AppleCentauriWifiAwdlV1");
+    DECLARE_CONST_UNICODE_STRING(fillName, L"AppleCentauriWifiRxFillV1");
+    DECLARE_CONST_UNICODE_STRING(interruptName, L"AppleCentauriWifiInterruptV1");
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
     WIFI_DEVICE *w = WifiGet(device);
-    BOOLEAN fault, capture = FALSE, late = FALSE;
+    BOOLEAN fault, capture = FALSE, late = FALSE, second = FALSE, kicked;
     ULONG record[72], count = 0, port[WIFI_PORT_RECORD], portCount = 0, perf[WIFI_PERF_RECORD], perfCount = 0;
-    ULONG power[WIFI_POWER_SAVE_RECORD];
+    ULONG power[WIFI_POWER_SAVE_RECORD], awdl[WIFI_AWDL_RECORD];
+    ULONG fill[WIFI_RX_FILL_RECORD], interrupts[WIFI_INTERRUPT_RECORD];
     if (InterlockedCompareExchange(&w->Stopping, 0, 0) ||
         InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0)) return;
     WdfWaitLockAcquire(w->Bus.Lock, NULL);
+    if (InterlockedCompareExchange(&w->Stopping, 0, 0) ||
+        InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0)) {
+        WdfWaitLockRelease(w->Bus.Lock);
+        return;
+    }
+    kicked = InterlockedExchange(&w->PollKick, 0) != 0; ++w->PollPasses;
+    WifiInterruptCheck(w, kicked);
     if (w->Bus.Running && !NT_SUCCESS(WifiPoll(w))) {
         w->Ready = FALSE; WifiLink(w, FALSE);
     }
-    if (w->Ready && !w->JoinPending && w->Port != CenPortEapolOnly && !WifiScanActive(w)) WifiPowerSaveRun(w);
+    if (w->Ready && !w->JoinPending && w->Port != CenPortEapolOnly && !WifiScanActive(w)) {
+        WifiPowerSaveRun(w); WifiAwdlRun(w);
+    }
     {
         UINT64 now = CenNow();
         if (now - w->TrafficWindow >= 500) {
@@ -305,13 +493,27 @@ VOID WifiTimer(WDFTIMER Timer) {
     if (w->Connected && !fault && CenNow() >= w->PerfRecordNext) {
         w->PerfRecordNext = CenNow() + 10000;
         perfCount = WifiPerfSnapshot(w, perf); (void)WifiPowerSaveSnapshot(w, power);
+        (void)WifiRxFillSnapshot(w, fill); (void)WifiInterruptSnapshot(w, interrupts);
+        second = w->Tune.Awdl != 0;
+    }
+    /* The second interface also without a link: at its first start, every 10 s
+     * while it runs, and when it is given up. Off is only a pause. */
+    if (w->Tune.Awdl == 2 && !fault && w->AwdlState != WifiAwdlOff && (w->AwdlState != w->AwdlRecorded ||
+        (w->AwdlState == WifiAwdlRuns && CenNow() >= w->AwdlRecordNext))) second = TRUE;
+    if (second) {
+        if (w->AwdlState != WifiAwdlOff) w->AwdlRecorded = w->AwdlState;
+        w->AwdlRecordNext = CenNow() + 10000;
+        (void)WifiAwdlSnapshot(w, awdl);
     }
     WdfWaitLockRelease(w->Bus.Lock);
     if (perfCount) {
         WifiRecord(device, &perfName, perf, perfCount);
+        WifiRecord(device, &fillName, fill, WIFI_RX_FILL_RECORD);
+        WifiRecord(device, &interruptName, interrupts, WIFI_INTERRUPT_RECORD);
         if (w->Tune.PowerSave) WifiRecord(device, &powerName, power, WIFI_POWER_SAVE_RECORD);
     }
-    if (capture) WifiRecord(device, &faultName, record, count);
+    if (second) WifiRecord(device, &awdlName, awdl, WIFI_AWDL_RECORD);
+    if (capture) { WifiAwdlFault(w); WifiRecord(device, &faultName, record, count); }
     if (late) WifiRecord(device, &lateName, record, count);
     if (portCount) WifiRecord(device, &portName, port, portCount);
     /* With both fault snapshots recorded the session cannot continue: ask the
@@ -327,49 +529,60 @@ VOID WifiTimer(WDFTIMER Timer) {
      * associated while DataTimer remains paused until display-on. */
     if ((!fault || capture) && !InterlockedCompareExchange(&w->Stopping, 0, 0) &&
         !InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0)) {
-        ULONG pollMs = capture ? 1000u
-            : (InterlockedCompareExchange(&w->DisplayOff, 0, 0) != 0 ? WIFI_DISPLAY_OFF_POLL_MS : WIFI_POLL_MS);
-        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(pollMs));
+        if (capture) WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(1000));
+        else WifiPollStart(w);
     }
 }
 /* High-resolution DISPATCH_LEVEL timer for low-latency RX/TX completion wakes
  * without system worker-thread scheduling jitter. Runs at WifiDataPollUs (250
- * us) while traffic is active and backs off to WifiDataIdleUs (1 ms) when idle. */
+ * us) while traffic is active and backs off to WifiDataIdleUs (1 ms) when idle.
+ * With live interrupts it runs only when somebody asked for it (Fast is cleared
+ * first, so a request during the pass starts it again). */
 VOID WifiDataTimer(WDFTIMER Timer) {
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
     WIFI_DEVICE *w = WifiGet(device);
-    BOOLEAN txDone = FALSE, hasRx = FALSE, active;
+    BOOLEAN moved, active, live = InterlockedCompareExchange(&w->IrqLive, 0, 0) != 0;
     UINT64 now, last;
     if (InterlockedCompareExchange(&w->Stopping, 0, 0) || w->Bus.Faulted ||
         InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0) != 0 ||
-        InterlockedCompareExchange(&w->DisplayOff, 0, 0) != 0) return;
-    if (w->DataReady) {
-        /* Deferred (coalesced) data doorbells are rung here at the latest. */
-        if (w->DoorbellPending[0] || w->DoorbellPending[1]) {
-            KIRQL irql;
-            WifiDataLockAcquire(w, &irql);
-            if (w->DataReady && !w->Bus.Faulted) WifiDataDoorbellFlush(w);
-            WifiDataLockRelease(w, irql);
-        }
-        if (WifiDataHasTxDone(w)) txDone = WifiDataTxComplete(w);
-        hasRx = WifiDataHasRx(w);
-        if (txDone) WifiWakeQueue(w, FALSE);
-        if (hasRx && !InterlockedCompareExchange(&w->RxHold, 0, 0) &&
-            InterlockedCompareExchange(&w->RxActive, 0, 0))
-            WifiWakeQueue(w, TRUE);
+        (!live && InterlockedCompareExchange(&w->DisplayOff, 0, 0) != 0)) {
+        InterlockedExchange(&w->DataTimerFast, 0);
+        return;
     }
+    ++w->DataPasses;
+    if (live) InterlockedExchange(&w->DataTimerFast, 0);
+    /* Deferred (coalesced) data doorbells are rung here at the latest. */
+    if (w->DataReady && (w->DoorbellPending[0] || w->DoorbellPending[1])) {
+        KIRQL irql;
+        WifiDataLockAcquire(w, &irql);
+        if (w->DataReady && !w->Bus.Faulted) WifiDataDoorbellFlush(w);
+        WifiDataLockRelease(w, irql);
+    }
+    moved = WifiDataService(w);
     now = CenNow();
-    if (txDone || hasRx) InterlockedExchange64(&w->LastDataActivity, (LONG64)now);
+    if (moved) InterlockedExchange64(&w->LastDataActivity, (LONG64)now);
+    if (live) {
+        if (w->DoorbellPending[0] || w->DoorbellPending[1]) WifiDataTimerStart(w);
+        return;
+    }
+    if (InterlockedCompareExchange(&w->IrqLive, 0, 0) != 0) {
+        InterlockedExchange(&w->DataTimerFast, 0);
+        if (w->DoorbellPending[0] || w->DoorbellPending[1] || WifiDataService(w))
+            WifiDataTimerStart(w);
+        return;
+    }
     last = (UINT64)InterlockedCompareExchange64(&w->LastDataActivity, 0, 0);
-    active = txDone || hasRx || (last && now >= last && now - last < w->Tune.DataHoldMs);
-    InterlockedExchange(&w->DataTimerFast, active ? 1 : 0);
+    active = moved || (last && now >= last && now - last < w->Tune.DataHoldMs);
     if (!InterlockedCompareExchange(&w->Stopping, 0, 0) && !w->Bus.Faulted &&
         InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0) == 0 &&
         InterlockedCompareExchange(&w->DisplayOff, 0, 0) == 0) {
+        InterlockedExchange(&w->DataTimerFast, active ? 1 : 0);
         if (active)
             WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_US(w->Tune.DataPollUs));
         else
             WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_US(w->Tune.DataIdleUs));
+    } else {
+        InterlockedExchange(&w->DataTimerFast, 0);
     }
 }
 
@@ -392,8 +605,7 @@ VOID WifiQueueStop(NETPACKETQUEUE Queue) {
     WifiStopMark(w, q->Receive ? 0x31 : 0x32); /* EvtPacketQueueStop runs at PASSIVE_LEVEL. */
 }
 VOID WifiNotify(NETPACKETQUEUE Queue, BOOLEAN Enabled) {
-    WIFI_QUEUE *q = WifiQueueGet(Queue);
-    WIFI_DEVICE *w = q->Device;
+    WIFI_QUEUE *q = WifiQueueGet(Queue); WIFI_DEVICE *w = q->Device;
     InterlockedExchange(q->Receive ? &w->RxNotify : &w->TxNotify, Enabled);
     /* If StandbyQuiet entered after WifiAdvanceTx hit backpressure and before
      * NetAdapterCx armed notifications here, the poll timers are already
@@ -402,6 +614,17 @@ VOID WifiNotify(NETPACKETQUEUE Queue, BOOLEAN Enabled) {
         InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0) &&
         InterlockedCompareExchange(&w->TxBackpressured, 0, 0))
         WifiWakeQueue(w, FALSE);
+    /* A polling timer rechecks after arming at its next tick. With live
+     * interrupts the one for what arrived before arming is already spent, so
+     * look again, from a timer and not from inside this callback. Only if the
+     * queue can get on now: a full ring announces its room, and Windows
+     * returns buffers with a call of its own. */
+    if (Enabled && InterlockedCompareExchange(&w->IrqLive, 0, 0) &&
+        (q->Receive ? !InterlockedCompareExchange(&w->RxStarved, 0, 0) &&
+                      !InterlockedCompareExchange(&w->RxHold, 0, 0) &&
+                      (WifiDataHasRx(w) || w->Rx.Read != w->Rx.Write)
+                    : InterlockedCompareExchange(&w->TxBlocked, 0, 0) == WIFI_TX_ROOM))
+        WifiDataTimerStart(w);
 }
 VOID WifiCancel(NETPACKETQUEUE Queue) {
     WIFI_QUEUE *q = WifiQueueGet(Queue);
@@ -595,8 +818,13 @@ VOID WifiAdvanceTx(NETPACKETQUEUE Queue) {
                 } else (VOID)CenFault(&w->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
             }
             if (txDoorbell) WifiDataDoorbell(w, 0, FALSE);
-            (void)CenPsFrames(&w->Ps, CenNow(), CEN_PS_SENT, frames, unicast);
-            WifiDataLockRelease(w, irql);
+            {
+                BOOLEAN wakePs = CenPsFrames(&w->Ps, CenNow(), CEN_PS_SENT, frames, unicast) != 0;
+                /* Under the lock, so that a completion after it finds this. */
+                InterlockedExchange(&w->TxBlocked, index != packets->EndIndex ? WIFI_TX_FULL : 0);
+                WifiDataLockRelease(w, irql);
+                if (wakePs) WifiPollKick(w);
+            }
             packets->BeginIndex = packets->NextIndex = index;
             fragments->BeginIndex = fragments->NextIndex = fragmentEnd;
             if (directPosted) WifiKickDataTimer(w);
@@ -673,13 +901,13 @@ VOID WifiAdvanceTx(NETPACKETQUEUE Queue) {
     }
     packets->BeginIndex = packets->NextIndex = index;
     fragments->BeginIndex = fragments->NextIndex = fragmentEnd;
+    /* The poll empties the FIFO within a millisecond and may be done already. */
+    InterlockedExchange(&w->TxBlocked, index != packets->EndIndex ? WIFI_TX_ROOM : 0);
     /* Post new frames now rather than at the next tick. KMDF clears a passive
      * timer's queued state before its callback runs, so a kick during a poll
      * queues at most one more pass; Bus.Lock serializes the passes, and a pass
      * after WifiExit/WifiRelease returns at its Stopping check. */
-    if (pushed && !InterlockedCompareExchange(&w->Stopping, 0, 0) &&
-        !InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0))
-        WdfTimerStart(w->Timer, WDF_REL_TIMEOUT_IN_US(1));
+    if (pushed) WifiPollKick(w);
 }
 VOID WifiAdvanceRx(NETPACKETQUEUE Queue) {
     WIFI_QUEUE *q = WifiQueueGet(Queue); WIFI_DEVICE *w = q->Device;
@@ -688,6 +916,7 @@ VOID WifiAdvanceRx(NETPACKETQUEUE Queue) {
     NET_RING *fragments = NetRingCollectionGetFragmentRing(rings);
     ULONG pi = packets->BeginIndex, fi = fragments->BeginIndex, directProcessed = 0;
     if (q->Cancelled) { WifiCancel(Queue); return; }
+    InterlockedExchange(&w->RxStarved, 0);
     /* Nothing reaches Windows between association and the association result
      * indication; queued frames (message 1) wait in the FIFO. */
     if (InterlockedCompareExchange(&w->RxHold, 0, 0)) return;
@@ -725,42 +954,45 @@ VOID WifiAdvanceRx(NETPACKETQUEUE Queue) {
             !w->RxHold && w->Bus.Window.Va && w->Bus.Context.Va) {
             USHORT head = CenIndex(&w->Bus, 0, 207), tail = CenIndex(&w->Bus, 2, 207);
             USHORT post = CenIndex(&w->Bus, 3, 12), consumed = CenIndex(&w->Bus, 1, 12);
-            if (head < WIFI_RX_SLOTS && tail < WIFI_RX_SLOTS && post < WIFI_RX_SLOTS && consumed < WIFI_RX_SLOTS) {
-                ULONG budget = WIFI_RX_SLOTS - 1u;
+            USHORT slots = (USHORT)WifiRxSlots(w);
+            if (head < slots && tail < slots && post < slots && consumed < slots) {
+                ULONG budget = slots - 1u;
+                WifiRxFill(w, head, tail);
                 while (pi != packets->EndIndex && fi != fragments->EndIndex && tail != head && budget--) {
                     UCHAR *d = w->Bus.Window.Va + WIFI_CR207 + (ULONG)tail * 32u;
                     USHORT cookie = CenGet16(d + 4), length = CenGet16(d + 6);
-                    USHORT next = (USHORT)((post + 1u) % WIFI_RX_SLOTS);
+                    USHORT next = (USHORT)((post + 1u) % slots);
                     ULONG footer = CenGet32(d + 12), padding = (footer >> 12) & 15u, offset = 0, size = 0;
                     UCHAR *packet;
-                    if ((CenGet32(d) >> 16) != 12 || !cookie || cookie >= WIFI_RX_SLOTS ||
+                    if ((CenGet32(d) >> 16) != 12 || !cookie || cookie >= slots ||
                         length > 4096 || CenGet32(d + 8)) {
                         InterlockedIncrement((volatile LONG *)&w->RxDropped); ++w->RxBad;
                         /* Without RxBadSkip one malformed completion stalls CR207 for
                          * good. Linux reposts a known buffer and moves past it. */
                         if (!w->Tune.RxBadSkip) break;
-                        if ((CenGet32(d) >> 16) == 12 && cookie && cookie < WIFI_RX_SLOTS) {
+                        if ((CenGet32(d) >> 16) == 12 && cookie && cookie < slots) {
                             if (next == consumed) {
                                 consumed = CenIndex(&w->Bus, 1, 12);
-                                if (consumed >= WIFI_RX_SLOTS) { (VOID)CenFault(&w->Bus, STATUS_DEVICE_PROTOCOL_ERROR); break; }
+                                if (consumed >= slots) { (VOID)CenFault(&w->Bus, STATUS_DEVICE_PROTOCOL_ERROR); break; }
                                 if (next == consumed) break;
                             }
                             WifiDataPostRxSlot(w, post, cookie); post = next;
                         }
-                        ++w->RxBadSkipped; tail = (USHORT)((tail + 1u) % WIFI_RX_SLOTS); ++directProcessed;
+                        ++w->RxBadSkipped; tail = (USHORT)((tail + 1u) % slots); ++directProcessed;
                         continue;
                     }
                     if (next == consumed) {
                         consumed = CenIndex(&w->Bus, 1, 12);
-                        if (consumed >= WIFI_RX_SLOTS) {
+                        if (consumed >= slots) {
                             (VOID)CenFault(&w->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
                             break;
                         }
                         if (next == consumed) break;
                     }
+                    if (WIFI_RX_INTERFACE(footer) == WIFI_IF_AWDL) goto repost; /* only the buffer is shared */
                     if (!w->RxCompletions++) w->FirstRxTime = CenNow();
                     w->LastRxTime = CenNow();
-                    packet = w->Bus.Window.Va + WIFI_RX_DATA + (ULONG)(cookie - 1u) * 4096u;
+                    packet = w->Bus.Window.Va + WifiRxData(w) + (ULONG)(cookie - 1u) * 4096u;
                     if (length >= padding + 14u) {
                         BOOLEAN located = WifiRxLocate(w, packet, length, footer, &offset, &size);
                         BOOLEAN eapol = located ? WifiIsEapol(packet + offset, size)
@@ -799,8 +1031,9 @@ VOID WifiAdvanceRx(NETPACKETQUEUE Queue) {
                             fi = NetRingIncrementIndex(fragments, fi);
                         }
                     } else InterlockedIncrement((volatile LONG *)&w->RxDropped);
+repost:
                     WifiDataPostRxSlot(w, post, cookie);
-                    post = next; tail = (USHORT)((tail + 1u) % WIFI_RX_SLOTS); ++directProcessed;
+                    post = next; tail = (USHORT)((tail + 1u) % slots); ++directProcessed;
                 }
                 if (directProcessed) {
                     CenPublish(&w->Bus, 2, 207, tail); CenPublish(&w->Bus, 3, 12, post);
@@ -808,14 +1041,18 @@ VOID WifiAdvanceRx(NETPACKETQUEUE Queue) {
                 }
             } else (VOID)CenFault(&w->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
         }
-        (void)CenPsFrames(&w->Ps, CenNow(), CEN_PS_RECEIVED, frames, unicast);
-        WifiDataLockRelease(w, irql);
+        {
+            BOOLEAN wakePs = CenPsFrames(&w->Ps, CenNow(), CEN_PS_RECEIVED, frames, unicast) != 0;
+            WifiDataLockRelease(w, irql);
+            if (wakePs) WifiPollKick(w);
+        }
         if (directProcessed) WifiKickDataTimer(w);
     }
     /* Bounce buffers are already complete; both indices move together. The
      * OS receives ownership through BeginIndex, not merely NextIndex. */
     packets->NextIndex = packets->BeginIndex = pi;
     fragments->NextIndex = fragments->BeginIndex = fi;
+    InterlockedExchange(&w->RxStarved, pi == packets->EndIndex || fi == fragments->EndIndex);
 }
 static NTSTATUS WifiCreateQueue(WIFI_DEVICE *W, PVOID Init, BOOLEAN Receive) {
     WDF_OBJECT_ATTRIBUTES attributes; NET_PACKET_QUEUE_CONFIG config;
@@ -1110,7 +1347,7 @@ static NTSTATUS WifiFilterResources(WDFDEVICE Device, WDFIORESREQLIST Requiremen
  * AppleCentauriWifiPrepareV1 = {CWP1, CenPrepare step (0 ok, see Centauri.c), status,
  *   identity (vendor | device << 16), NetAdapterStart status, firmware "Rev" (a << 16 | b << 8 | c)};
  * AppleCentauriWifiD0V1 = {CWD1, stage (1 CenStart, 2 WifiRadioStart, 0 ok), status, LastError,
- *   radio step (11-14 control pair, 30-32 command 0-2, 40-44 data rings, 49 power save off,
+ *   radio step (11-14 control pair, 30-32 command 0-2, 40-47 data rings, 49 power save off,
  *   50 country, 51 host awake, 52 TX lifetimes, 53 TX profile, 0 ok),
  *   main head, main TR tail index[1][0], main CR head index[0][0], country status}. */
 static VOID WifiRecord(WDFDEVICE Device, PCUNICODE_STRING Name, ULONG *Values, ULONG Count) {
@@ -1128,11 +1365,11 @@ VOID WifiRecordValues(WDFDEVICE Device, PCUNICODE_STRING Name, ULONG *Values, UL
 }
 /* RTL_CONSTANT_STRING's type check trips clang's -Wsizeof-array-div on wide literals. */
 #define WIFI_TUNE_NAME(S) { (USHORT)(sizeof(S) - sizeof(WCHAR)), (USHORT)sizeof(S), (PWCH)(S) }
-C_ASSERT(sizeof(WIFI_TUNE) == 15u * sizeof(ULONG));
-C_ASSERT(WIFI_TUNE_RECORD == 17u);
+C_ASSERT(sizeof(WIFI_TUNE) == 17u * sizeof(ULONG));
+C_ASSERT(WIFI_TUNE_RECORD == 19u);
 /* Registry tunables (see WIFI_TUNE). A value that is absent, not a DWORD or
  * outside its range keeps the default. AppleCentauriWifiTuneV1 = {CWU2,
- * then the 15 effective values in WIFI_TUNE order, then a bit mask of the
+ * then the 17 effective values in WIFI_TUNE order, then a bit mask of the
  * values that came from the registry}. */
 VOID WifiTuneLoad(WIFI_DEVICE *W) {
     static const struct { UNICODE_STRING Name; ULONG Default, Min, Max; } table[] = {
@@ -1151,6 +1388,8 @@ VOID WifiTuneLoad(WIFI_DEVICE *W) {
         { WIFI_TUNE_NAME(L"WifiPhyExtended"), 1, 0, 1 },
         { WIFI_TUNE_NAME(L"WifiFirmwareHandshake"), 0, 0, 1 },
         { WIFI_TUNE_NAME(L"WifiPowerSave"), 0, 0, 1 },
+        { WIFI_TUNE_NAME(L"WifiAwdl"), 0, 0, 2 },
+        { WIFI_TUNE_NAME(L"WifiRxLarge"), 0, 0, 1 },
     };
     DECLARE_CONST_UNICODE_STRING(tuneName, L"AppleCentauriWifiTuneV1");
     ULONG values[RTL_NUMBER_OF(table)], record[WIFI_TUNE_RECORD], i, fromRegistry = 0;
@@ -1172,6 +1411,8 @@ VOID WifiTuneLoad(WIFI_DEVICE *W) {
     /* Windows' supplicant gets no EAPOL while the firmware runs the handshake,
      * and 802.1X needs it. */
     if (W->Tune.FirmwareHandshake) W->Tune.Enterprise = 0;
+    /* A radio that dozes misses the second interface's windows. */
+    if (W->Tune.Awdl == 2) W->Tune.PowerSave = 0;
     record[0] = 0x32555743u;
     RtlCopyMemory(record + 1, &W->Tune, sizeof(W->Tune));
     record[WIFI_TUNE_RECORD - 1] = fromRegistry;
@@ -1205,6 +1446,16 @@ ULONG WifiPerfSnapshot(WIFI_DEVICE *W, ULONG *R) {
     return n;
 }
 C_ASSERT(WIFI_PERF_RECORD == 24);
+/* AppleCentauriWifiRxFillV1, ULONG[6], with the record above: CWB1; receive
+ * buffers the firmware has; window in MiB; since the start of the radio: the
+ * most buffers that waited for the driver at once, looks with half or more
+ * of them waiting, looks with all of them waiting. */
+ULONG WifiRxFillSnapshot(WIFI_DEVICE *W, ULONG *R) {
+    R[0] = 0x31425743u; R[1] = WifiRxSlots(W) - 1u; R[2] = (ULONG)(W->Bus.Window.Length >> 20);
+    R[3] = W->RxFillMost; R[4] = W->RxFillHalf; R[5] = W->RxFillFull;
+    return 6;
+}
+C_ASSERT(WIFI_RX_FILL_RECORD == 6);
 /* AppleCentauriWifiStopV1 = {CWT1, steps noted, Stopping | DatapathDown << 8, late
  * WiFiCx commands, late worker passes, late indications, late link changes |
  * suppressed calls << 16, then the last 16
@@ -1246,12 +1497,13 @@ NTSTATUS WifiPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated
     DECLARE_CONST_UNICODE_STRING(name, L"AppleCentauriWifiPrepareV1");
     WIFI_DEVICE *w = WifiGet(Device); NTSTATUS status; ULONG record[6];
     UNREFERENCED_PARAMETER(Raw);
+    /* Tunables first: the shared memory and the capabilities below depend on them. */
+    w->Bus.Device = Device; WifiTuneLoad(w);
+    w->Bus.WindowWanted = w->Tune.Awdl || w->Tune.RxLarge ? WIFI_WINDOW_LARGE : 0;
     status = w->BarFromBus ? CenPrepareWindow(&w->Bus, Device, w->BarStart, w->BarLength, CEN_ALPHA)
                            : CenPrepare(&w->Bus, Device, Translated, CEN_ALPHA);
     record[0] = 0x31505743u; record[1] = w->Bus.Step; record[2] = (ULONG)status; record[3] = w->Bus.Identity; record[4] = 0;
     record[5] = NT_SUCCESS(status) ? CEN_PLATFORM_FIRMWARE_REVISION(&w->Bus.Platform) : 0;
-    /* Tunables first: the capabilities below depend on them. */
-    WifiTuneLoad(w);
     if (NT_SUCCESS(status)) {
         /* The station capabilities must be published before WifiCx calls
          * EvtWifiDeviceCreateAdapter, which happens after this callback returns. */
@@ -1288,8 +1540,8 @@ NTSTATUS WifiEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
         if (alive) {
             InterlockedExchange(&w->Stopping, 0);
             InterlockedExchange(&w->DataTimerFast, 0);
-            WdfTimerStart(w->Timer, WDF_REL_TIMEOUT_IN_MS(
-                InterlockedCompareExchange(&w->DisplayOff, 0, 0) != 0 ? WIFI_DISPLAY_OFF_POLL_MS : WIFI_POLL_MS));
+            WifiInterruptStart(w);
+            WifiPollStart(w);
             if (w->DataTimer && InterlockedCompareExchange(&w->DisplayOff, 0, 0) == 0)
                 WdfTimerStart(w->DataTimer, WDF_REL_TIMEOUT_IN_US(w->Tune.DataIdleUs));
             return STATUS_SUCCESS;
@@ -1347,10 +1599,16 @@ NTSTATUS WifiEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
             }
             WdfRegistryClose(key);
         }
+        if (w->Tune.Awdl) {
+            DECLARE_CONST_UNICODE_STRING(awdlName, L"AppleCentauriWifiAwdlV1");
+            ULONG awdl[WIFI_AWDL_RECORD];
+            (void)WifiAwdlSnapshot(w, awdl);
+            WifiRecord(Device, &awdlName, awdl, WIFI_AWDL_RECORD);
+        }
         InterlockedExchange(&w->Stopping, 0);
         InterlockedExchange(&w->DataTimerFast, 0);
-        WdfTimerStart(w->Timer, WDF_REL_TIMEOUT_IN_MS(
-            InterlockedCompareExchange(&w->DisplayOff, 0, 0) != 0 ? WIFI_DISPLAY_OFF_POLL_MS : WIFI_POLL_MS));
+        WifiInterruptStart(w);
+        WifiPollStart(w);
         if (w->DataTimer && InterlockedCompareExchange(&w->DisplayOff, 0, 0) == 0)
             WdfTimerStart(w->DataTimer, WDF_REL_TIMEOUT_IN_US(w->Tune.DataIdleUs));
     }
@@ -1363,6 +1621,7 @@ NTSTATUS WifiExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
     DECLARE_CONST_UNICODE_STRING(portName, L"AppleCentauriWifiPortV1");
     WIFI_DEVICE *w = WifiGet(Device); NTSTATUS status; ULONG port[WIFI_PORT_RECORD], portCount = 0;
     InterlockedExchange(&w->Stopping, 1); WifiStopMark(w, 0x11);
+    WifiInterruptStop(w);
     if (w->DataTimer) WdfTimerStop(w->DataTimer, TRUE);
     WdfTimerStop(w->Timer, TRUE); WifiStopMark(w, 0x12);
     /* Let a queued WiFiCx pass finish before the session stops underneath it;
@@ -1376,12 +1635,15 @@ NTSTATUS WifiExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
         w->Ready && !w->Bus.Faulted && !InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0)) {
         KIRQL irql;
         /* Warm S0ix: timers are stopped so DRIPS is clean, while N1 stays live.
-         * Nobody could end a hold of the radio until the resume, so it ends here. */
+         * Nobody could end a hold of the radio until the resume, so it ends here;
+         * nor refresh the second interface, so that is stopped. */
+        WifiAwdlStop(w);
         WifiDataLockAcquire(w, &irql); (void)CenPsLink(&w->Ps, CenNow(), FALSE); WifiDataLockRelease(w, irql);
         WifiPowerSaveRun(w);
         w->WarmSuspended = TRUE;
         w->FaultBeforeStop = FALSE;
         WdfWaitLockRelease(w->Bus.Lock);
+        WifiAwdlFault(w);
         WifiStopMark(w, 0x16);
         return STATUS_SUCCESS;
     }
@@ -1401,7 +1663,7 @@ NTSTATUS WifiRelease(WDFDEVICE Device, WDFCMRESLIST Resources) {
     WIFI_DEVICE *w = WifiGet(Device); NTSTATUS status; ULONG port[WIFI_PORT_RECORD], portCount = 0;
     UNREFERENCED_PARAMETER(Resources);
     InterlockedExchange(&w->Stopping, 1); WifiStopMark(w, 0x21);
-    CenRegisterStandby(&w->Bus, NULL, NULL);
+    CenRegisterStandby(&w->Bus, NULL, NULL); WifiInterruptStop(w);
     if (w->DisplayStateHandle != NULL) {
         PoUnregisterPowerSettingCallback(w->DisplayStateHandle);
         w->DisplayStateHandle = NULL;

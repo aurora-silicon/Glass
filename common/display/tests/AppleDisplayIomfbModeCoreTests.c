@@ -130,10 +130,54 @@ static void test_fail_closed(void)
           "null catalog is rejected");
 }
 
+static void test_dynamic_panel_geometries(void)
+{
+    struct asi_dcp_iomfb_timing_catalog catalog;
+    struct asi_dcp_iomfb_timing_mode selected;
+
+    /* iMac 4.5K (4480x2520 @ 60 Hz) */
+    memset(&catalog, 0, sizeof(catalog));
+    catalog.hz60 = mode(60u << 16, 0u, 0x450u, 0x454u);
+    catalog.hz60.h_active = 4480u;
+    catalog.hz60.h_total = 4560u;
+    catalog.hz60.v_active = 2520u;
+    catalog.hz60.v_total = 2560u;
+    memset(&selected, 0, sizeof(selected));
+    check(asi_disp_iomfb_mode_select(&catalog, false, 4480u, 2520u,
+                                     &selected) == ASI_DISP_IOMFB_MODE_OK &&
+              selected.timing_mode_id == 0x450u &&
+              selected.h_active == 4480u && selected.v_active == 2520u &&
+              selected.use_swap_timestamps == 0u,
+          "iMac 4.5K 4480x2520 @ 60 Hz selects cleanly");
+
+    /* Studio / 4K external 3840x2160 @ 120 Hz ProMotion-class timing */
+    memset(&catalog, 0, sizeof(catalog));
+    catalog.hz120 = mode(120u << 16, 1u, 0x4c0u, 0x4c4u);
+    catalog.hz120.h_active = 3840u;
+    catalog.hz120.h_total = 3920u;
+    catalog.hz120.v_active = 2160u;
+    catalog.hz120.v_total = 2200u;
+    memset(&selected, 0, sizeof(selected));
+    check(asi_disp_iomfb_mode_select(&catalog, true, 3840u, 2160u,
+                                     &selected) == ASI_DISP_IOMFB_MODE_OK &&
+              selected.timing_mode_id == 0x4c0u &&
+              selected.use_swap_timestamps == 1u,
+          "3840x2160 @ 120 Hz selects cleanly");
+
+    /* Zero configured dimensions still fail closed. */
+    check(asi_disp_iomfb_mode_select(&catalog, true, 0u, 2160u, &selected) ==
+              ASI_DISP_IOMFB_MODE_ERR_RANGE,
+          "zero width fails closed");
+    check(asi_disp_iomfb_mode_select(&catalog, true, 3840u, 0u, &selected) ==
+              ASI_DISP_IOMFB_MODE_ERR_RANGE,
+          "zero height fails closed");
+}
+
 int main(void)
 {
     test_exact_gate();
     test_fail_closed();
+    test_dynamic_panel_geometries();
     puts("AppleDisplayIomfbModeCoreTests: PASS");
     return 0;
 }

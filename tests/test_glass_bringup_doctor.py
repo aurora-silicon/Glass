@@ -22,6 +22,20 @@ Failure modes guarded (written before implementation):
             devices are present.
     FM-PS9: Missing or broken memory carveout calculation when SMBIOS Type 17
             is present or absent.
+    FM-PS10: Dynamic soc_id returning null when Win32_Processor.Name omits
+             Txxxx (must inspect Win32_Processor.PartNumber, ACPI DSDT
+             3rd-level OemRevision 0000[68][0-9A-Fa-f]{3}, and SSDT TxxxxCPU).
+    FM-PS11: Flat memory carveout threshold false-WARNing on healthy 16 GiB
+             M5/M6 and 32-128 GiB MTE2 Macs (must use capacity-scaled budget
+             2048 + Round(installed_mib * 0.06), WARN >budget or >20%, FAIL >30%).
+    FM-PS12: Internal-boot AppleNvmeSart* Start != 0 boot-brick hazard missed
+             (0x7B INACCESSIBLE_BOOT_DEVICE) or inactive sibling Start == 0
+             unreported.
+    FM-PS13: Non-PnP boot-start service AppleCpuFreqPep silently ignored when
+             stopped, non-Boot StartMode, or non-zero EntryStatus/EntryTraceStatus.
+    FM-PS14: AppleCentauriWifi GSIV polling fallback or IRQ watchdog trip
+             invisible (must decode AppleCentauriBusStartV1 0x31534243 and
+             AppleCentauriWifiInterruptV1 0x31495743 from Device Parameters).
 
   Host redactor, row generator & diff tool (tools/glass-hw-row.py):
     FM-PY1: UTF-8 BOM, malformed JSON, or invalid schema_version / missing
@@ -41,6 +55,11 @@ Failure modes guarded (written before implementation):
             or miscomputing improvements.
     FM-PY6: Multi-report table/row generation, stdin streaming, and artifact
             output failure or nondeterminism.
+    FM-PY7: Dropping soc_id when chip lacks Txxxx, missing forged-PASS guards
+            for internal-boot nvme_start_type != 0 or failed AppleCpuFreqPep,
+            or falsely flagging v2 schema fields under --reject-leaks --strict.
+    FM-PY8: Diff mode missing internal-boot NVMe StartType=0->3 regression or
+            Wi-Fi GSIV interrupt degradation.
 """
 
 from __future__ import annotations
@@ -701,8 +720,40 @@ class TestPowerShellDoctorStaticSafety(unittest.TestCase):
             "1e15",
             "\\(?!\\.(?:\\\\))",
             "IPAddress",
+            # v2 upgrades: dynamic soc_id, capacity-scaled carveout, NVMe boot-brick guard,
+            # non-PnP AppleCpuFreqPep validation, and N1 Centauri GSIV interrupt telemetry
+            "PartNumber",
+            "0000([68][0-9A-Fa-f]{3})",
+            "expected_budget_mib",
+            "nvme_boot_start_misconfigured",
+            "inactive_nvme_sart_boot_start",
+            "nvme_start_type",
+            "EntryTraceStatus",
+            "AdtOppDomainMask",
+            "AppleCentauriBusStartV1",
+            "AppleCentauriWifiInterruptV1",
+            "0x31534243",
+            "0x31495743",
+            "wifi_interrupt",
+            "wifi_polling_fallback",
+            "wifi_irq_watchdog_tripped",
+            "if ($val -is [byte[]]) { return ,$val }",
+            "(-not [bool]$busIrqAssigned) -or (-not [bool]$pcieIrqOn)",
+            "AppleCpuFreq.*Pep",
+            "([Tt][0-9][0-9A-Fa-f]{3})",
         ):
             self.assertIn(required, text, f"missing required feature '{required}' in {PS1_PATH}")
+
+        # Verify legacy flat carveout thresholds (10% / 2560 MiB / 25%) were replaced
+        # with the v2 capacity-scaled budget (2048 + 6%, 20% WARN, 30% FAIL).
+        self.assertIn("0.06", text, "missing capacity-scaled 6% carveout budget factor")
+        self.assertIn("20.0", text, "missing 20.0% carveout WARN threshold")
+        self.assertIn("30.0", text, "missing 30.0% carveout FAIL threshold")
+        self.assertNotIn(
+            "$carveoutLossPct -gt 10.0 -or $carveoutLossMib -gt 2560",
+            text,
+            "stale flat 10%/2560 MiB carveout threshold still present",
+        )
 
         # Verify virtual/Bluetooth NIC filter appears before Native802_11 wireless match
         virt_pos = text.find("Bluetooth|Loopback|Virtual|WAN Miniport")
@@ -1246,6 +1297,136 @@ class TestHwRowE2E(unittest.TestCase):
                 obj = json.loads(res_reg_j.stdout)
                 self.assertEqual(obj["verdict"], "FAIL", f"{label}: JSON diff must report FAIL")
                 self.assertTrue(obj["regressions"], f"{label}: JSON diff must list regressions")
+
+    def test_v2_fields_soc_id_nvme_start_cpufreq_and_wifi_irq_e2e(self) -> None:
+        """E2E: v2 JSON fields pass --reject-leaks --strict, render soc_id, and catch v2 failures."""
+        v2_healthy = make_report(
+            chip="Apple M5",
+            soc_id="T8142",
+            visible_mib=13916,  # 16 GiB Mac with 2468 MiB carveout (15.06%) -> PASS under v2 budget!
+            installed_mib=16384,
+        )
+        v2_healthy["system"]["acpi_oem_revision"] = "00008142"
+        v2_healthy["memory"]["expected_budget_mib"] = 3031
+        v2_healthy["subsystems"]["storage_nvme"]["nvme_start_type"] = 0
+        v2_healthy["subsystems"]["storage_nvme"]["os_on_internal_nvme"] = True
+        v2_healthy["subsystems"]["storage_nvme"]["inactive_boot_start_siblings"] = []
+        v2_healthy["subsystems"]["storage_nvme"]["flags"] = []
+        v2_healthy["subsystems"]["platform_subsystems"]["smc_power"]["services"] = [
+            {
+                "name": "AppleCpuFreqPep",
+                "state": "Running",
+                "start_mode": "Boot",
+                "entry_phase": 7,
+                "entry_trace_status": 0,
+                "adt_opp_domain_mask": 3,
+                "health": "PASS",
+                "flags": [],
+            }
+        ]
+        v2_healthy["subsystems"]["networking"]["wifi_interrupt"] = {
+            "bus_record_present": True,
+            "bus_irq_assigned": True,
+            "pcie_irq_on": True,
+            "wifi_record_present": True,
+            "irq_taken": 1,
+            "irq_live": 1,
+            "irq_off": 0,
+            "irq_count": 48120,
+            "poll_passes": 120,
+            "data_passes": 340,
+            "irq_late": 0,
+            "irq_missed": 0,
+            "status": "PASS",
+            "flags": [],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            p_ok = tdir / "v2-healthy.json"
+            p_ok.write_text(json.dumps(v2_healthy, indent=2), encoding="utf-8")
+
+            # 1. Healthy v2 report passes --reject-leaks --strict across row, table, json
+            #    and renders soc_id ('T8142') even when chip is 'Apple M5'.
+            for fmt in ("row", "table", "json"):
+                res = run_hw_row(str(p_ok), "--format", fmt, "--reject-leaks", "--strict")
+                self.assertEqual(res.returncode, 0, f"fmt={fmt} stderr={res.stderr}")
+                self.assertIn("T8142", res.stdout, f"fmt={fmt} missing soc_id:\n{res.stdout}")
+                if fmt == "row":
+                    self.assertIn("Apple M5 (T8142)", res.stdout)
+                    self.assertNotIn("(T8142) (T8142)", res.stdout)
+
+            # 2. Forged PASS with internal-boot NVMe StartType=3 MUST be overridden to FAIL!
+            nvme_brick = copy.deepcopy(v2_healthy)
+            nvme_brick["subsystems"]["storage_nvme"]["nvme_start_type"] = 3
+            nvme_brick["subsystems"]["storage_nvme"]["status"] = "PASS"
+            nvme_brick["verdict"] = {"status": "PASS", "strict_exit_code": 0, "failures": [], "warnings": []}
+            p_brick = tdir / "v2-nvme-brick.json"
+            p_brick.write_text(json.dumps(nvme_brick), encoding="utf-8")
+
+            res_brick = run_hw_row(str(p_brick), "--strict")
+            self.assertNotEqual(res_brick.returncode, 0, "internal-boot NVMe Start=3 must FAIL under --strict")
+            self.assertIn("**Tested:** FAIL |", res_brick.stdout)
+
+            # Diff baseline (Start=0) vs candidate (Start=3) must detect regression -> FAIL
+            res_brick_diff = run_hw_row("--baseline", str(p_ok), "--candidate", str(p_brick), "--strict")
+            self.assertNotEqual(res_brick_diff.returncode, 0)
+            self.assertIn("FAIL", res_brick_diff.stdout)
+
+            # 3. Forged PASS with stopped dynamically-named AppleCpuFreq*Pep + non-zero status MUST FAIL!
+            pep_fail = copy.deepcopy(v2_healthy)
+            pep_fail["subsystems"]["platform_subsystems"]["smc_power"]["services"][0]["name"] = "AppleCpuFreqBoardPep"
+            pep_fail["subsystems"]["platform_subsystems"]["smc_power"]["services"][0]["state"] = "Stopped"
+            pep_fail["subsystems"]["platform_subsystems"]["smc_power"]["services"][0]["entry_trace_status"] = -1073741637
+            pep_fail["subsystems"]["platform_subsystems"]["smc_power"]["status"] = "PASS"
+            pep_fail["subsystems"]["platform_subsystems"]["status"] = "PASS"
+            pep_fail["verdict"] = {"status": "PASS", "strict_exit_code": 0, "failures": [], "warnings": []}
+            p_pep = tdir / "v2-pep-fail.json"
+            p_pep.write_text(json.dumps(pep_fail), encoding="utf-8")
+
+            res_pep = run_hw_row(str(p_pep), "--strict")
+            self.assertNotEqual(res_pep.returncode, 0, "stopped AppleCpuFreq*Pep w/ non-zero status must FAIL")
+            self.assertIn("**Tested:** FAIL |", res_pep.stdout)
+
+            # 4. Wi-Fi polling fallback (irq_live=0 while Up) emits WARN (not hard FAIL)
+            #    and passes --reject-leaks cleanly, including PS 5.1 scalar string flags.
+            wifi_poll = copy.deepcopy(v2_healthy)
+            wifi_poll["subsystems"]["networking"]["status"] = "WARN"
+            wifi_poll["subsystems"]["networking"]["wifi_interrupt"]["irq_live"] = 0
+            wifi_poll["subsystems"]["networking"]["wifi_interrupt"]["status"] = "WARN"
+            wifi_poll["subsystems"]["networking"]["wifi_interrupt"]["flags"] = "wifi_polling_fallback"
+            p_poll = tdir / "v2-wifi-poll.json"
+            p_poll.write_text(json.dumps(wifi_poll), encoding="utf-8")
+
+            res_poll = run_hw_row(str(p_poll), "--format", "json", "--reject-leaks", "--strict")
+            self.assertEqual(res_poll.returncode, 0, f"polling fallback is WARN not FAIL: stderr={res_poll.stderr}")
+            parsed_poll = json.loads(res_poll.stdout)["reports"][0]
+            self.assertEqual(parsed_poll["verdict"]["status"], "PASS")
+            self.assertTrue(
+                any("wifi_polling_fallback" in w for w in parsed_poll["verdict"]["warnings"]),
+                f"expected intact wifi_polling_fallback warning in {parsed_poll['verdict']}",
+            )
+
+            # 5. Diff baseline (GSIV IRQ PASS) vs candidate (polling fallback WARN) MUST flag regression -> FAIL!
+            res_irq_diff = run_hw_row("--baseline", str(p_ok), "--candidate", str(p_poll), "--strict")
+            self.assertNotEqual(res_irq_diff.returncode, 0, "Wi-Fi GSIV IRQ degradation must FAIL --strict diff")
+            self.assertIn("FAIL", res_irq_diff.stdout)
+            self.assertIn("Wi-Fi IRQ", res_irq_diff.stdout)
+
+            res_irq_diff_j = run_hw_row("--baseline", str(p_ok), "--candidate", str(p_poll), "--format", "json")
+            self.assertEqual(res_irq_diff_j.returncode, 0)
+            irq_diff_obj = json.loads(res_irq_diff_j.stdout)
+            self.assertEqual(irq_diff_obj["verdict"], "FAIL")
+            self.assertTrue(
+                any("wifi" in r.lower() or "gsiv" in r.lower() for r in irq_diff_obj["regressions"]),
+                f"expected Wi-Fi GSIV regression in {irq_diff_obj['regressions']}",
+            )
+
+            # Reverse diff (polling WARN -> GSIV PASS) must PASS and report improvement
+            res_irq_imp = run_hw_row("--baseline", str(p_poll), "--candidate", str(p_ok), "--strict")
+            self.assertEqual(res_irq_imp.returncode, 0, f"stderr={res_irq_imp.stderr}")
+            self.assertIn("PASS", res_irq_imp.stdout)
+            self.assertIn("restored", res_irq_imp.stdout.lower())
 
 
 if __name__ == "__main__":

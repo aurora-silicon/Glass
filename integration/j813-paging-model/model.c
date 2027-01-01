@@ -572,6 +572,12 @@ BOOLEAN AgxwG17RenderProcessInflightLocked(PAGXW_ADAPTER Adapter, HANDLE Process
         if (model.inflight[i] == Process) return TRUE;
     return FALSE;
 }
+/* No draw of this model waits for the shader helper page (integration/agx-wddm-g17-helper-page has those cases). */
+BOOLEAN AgxwG17RenderProcessHeldLocked(PAGXW_ADAPTER Adapter, HANDLE Process)
+{
+    (void)Adapter; (void)Process;
+    return FALSE;
+}
 /* Steps 2-4 of the GPU off; on success the adapter is dead until reboot. */
 NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 *Last)
 {

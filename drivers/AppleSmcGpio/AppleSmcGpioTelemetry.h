@@ -126,6 +126,8 @@ enum apple_smc_gpio_stage {
  * 26100 ARM64), and BAT0 can only ever hold an interface handle.
  */
 #define APPLE_SMC_GPIO_TELEMETRY_FLAG_DIAG_PREPROCESS  UINT32_C(0x00000800)
+/* The SMC said no HELLO: this session goes on where the driver before left it. */
+#define APPLE_SMC_GPIO_TELEMETRY_FLAG_SESSION_ADOPTED  UINT32_C(0x00001000)
 
 /*
  * Fixed-width REG_BINARY record.

@@ -213,16 +213,23 @@ test_standby_sleep_capability_policy(void)
     CHECK(AppleSocSleepAuraCapsValid(valid_sleep));
     CHECK(AppleSocSleepAuraCapsHaveStandbySleep(valid_sleep));
 
-    /* Registry override precedence:
-     * - Absent registry key follows Aura HV_AURA_CAP_STANDBY_SLEEP.
-     * - Explicit SocSleep=1 still works on older Aura without BIT(5).
-     * - Explicit SocSleep=0 acts as kill-switch even when Aura sets BIT(5). */
+    /* Registry override precedence (30, 31):
+     * - Absent registry key follows Aura HV_AURA_CAP_STANDBY_SLEEP (ignoring value).
+     * - Explicit SocSleep=1 (or any nonzero DWORD) still works on older Aura without BIT(5).
+     * - Explicit SocSleep=0 acts as kill-switch even when Aura sets BIT(5).
+     * - Older Aura with lower bits 0..4 only stays off; extra lower bits alongside BIT(5) stay on. */
     CHECK(AppleSocSleepShouldEnable(0, 0u, valid_sleep) == 1);
+    CHECK(AppleSocSleepShouldEnable(0, 1u, valid_sleep) == 1);
     CHECK(AppleSocSleepShouldEnable(0, 0u, valid_no_sleep) == 0);
+    CHECK(AppleSocSleepShouldEnable(0, 1u, valid_no_sleep) == 0);
     CHECK(AppleSocSleepShouldEnable(0, 0u, UINT64_MAX) == 0);
     CHECK(AppleSocSleepShouldEnable(1, 1u, valid_no_sleep) == 1);
     CHECK(AppleSocSleepShouldEnable(1, 1u, 0ull) == 1);
+    CHECK(AppleSocSleepShouldEnable(1, 2u, 0ull) == 1);
     CHECK(AppleSocSleepShouldEnable(1, 0u, valid_sleep) == 0);
+    CHECK(!AppleSocSleepAuraCapsHaveStandbySleep(APPLE_SOC_SLEEP_AURA_CAP_VALID | 0x1full));
+    CHECK(AppleSocSleepAuraCapsHaveStandbySleep(valid_sleep | 0xffffull));
+    CHECK(AppleSocSleepQueryAuraCaps() == 0ull);
 }
 
 /* 1: one op 4 once the last role is down, none before, none twice. */

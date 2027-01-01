@@ -3,6 +3,17 @@
 
 #include <string.h>
 
+#define ASI_DCP_IBOOT_FPS_TOLERANCE_16_16 UINT32_C(0x2000)
+
+static bool fps_near_hz(uint32_t fps_16_16, uint32_t hz)
+{
+    uint32_t target = hz << 16;
+
+    return fps_16_16 >= target
+               ? (fps_16_16 - target) <= ASI_DCP_IBOOT_FPS_TOLERANCE_16_16
+               : (target - fps_16_16) <= ASI_DCP_IBOOT_FPS_TOLERANCE_16_16;
+}
+
 uint32_t asi_dcp_target_fps_16_16(uint32_t width, uint32_t height)
 {
     if ((width == ASI_DCP_J414S_WIDTH && height == ASI_DCP_J414S_HEIGHT) ||
@@ -25,6 +36,62 @@ static int timing_payload_valid(const uint8_t *payload, size_t payload_size,
         return ASI_DCP_IBOOT_POLICY_ERR_RANGE;
     }
     return ASI_DCP_IBOOT_POLICY_OK;
+}
+
+uint32_t asi_dcp_target_fps_from_modes(
+    const uint8_t *payload, size_t payload_size, uint32_t width,
+    uint32_t height, bool prefer_high_refresh)
+{
+    uint32_t count;
+    uint32_t index;
+    bool has_60 = false;
+    bool has_120 = false;
+    uint32_t highest_fps = 0u;
+
+    if (width == 0u || height == 0u ||
+        timing_payload_valid(payload, payload_size, &count) !=
+            ASI_DCP_IBOOT_POLICY_OK) {
+        return 60u << 16;
+    }
+    for (index = 0u; index < count; index++) {
+        uint32_t valid;
+        uint32_t candidate_width;
+        uint32_t candidate_height;
+        uint32_t fps;
+
+        if (asi_dcp_timing_mode_at_parse(
+                payload, payload_size, index, &valid, &candidate_width,
+                &candidate_height, &fps) != ASI_DCP_OK) {
+            return 60u << 16;
+        }
+        if (valid == 0u || candidate_width != width ||
+            candidate_height != height || fps == 0u) {
+            continue;
+        }
+        if (fps_near_hz(fps, 60u))
+            has_60 = true;
+        if (fps_near_hz(fps, 120u))
+            has_120 = true;
+        if (fps > highest_fps)
+            highest_fps = fps;
+    }
+    if (prefer_high_refresh) {
+        if (has_120)
+            return 120u << 16;
+        if (highest_fps > (60u << 16) + ASI_DCP_IBOOT_FPS_TOLERANCE_16_16) {
+            uint32_t rounded_hz = (highest_fps + UINT32_C(0x8000)) >> 16;
+            if (rounded_hz > 0u && rounded_hz <= 0xFFFFu &&
+                fps_near_hz(highest_fps, rounded_hz))
+                return rounded_hz << 16;
+            return highest_fps;
+        }
+        if (has_60)
+            return 60u << 16;
+        return highest_fps != 0u ? highest_fps : (60u << 16);
+    }
+    if (has_60)
+        return 60u << 16;
+    return highest_fps != 0u ? highest_fps : (60u << 16);
 }
 
 int asi_dcp_iboot_select_timing(

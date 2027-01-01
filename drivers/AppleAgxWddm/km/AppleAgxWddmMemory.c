@@ -7037,6 +7037,19 @@ BOOLEAN AgxwDisplayAllocationIsPrimary(
 }
 
 _Use_decl_annotations_
+BOOLEAN AgxwDisplayAllocationIsVideo(
+    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle)
+{
+    AGXW_ALLOCATION *allocation;
+
+    if (Adapter == NULL || AllocationHandle == NULL)
+        return FALSE;
+    allocation = AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
+    return allocation != NULL && allocation->DirectScanout &&
+           allocation->VideoPicture;
+}
+
+_Use_decl_annotations_
 BOOLEAN AgxwDisplayAllocationGpuWritePendingLocked(
     PAGXW_ADAPTER Adapter, HANDLE AllocationHandle, ULONG64 FlipGeneration)
 {
@@ -7932,6 +7945,12 @@ static NTSTATUS AgxwCreateAllocationImpl(
     allocation->Adapter = adapter;
     allocation->Plan = plan;
     allocation->ShadowPageCount = shadow_pages;
+    if (plan.primary && plan.direct_scanout && private_data->reserved != 0u) {
+        uint32_t width, height, format;
+
+        if (agxw_standard_desc_unpack(private_data->reserved, &width, &height, &format) == 0)
+            allocation->VideoPicture = agxw_video_format(format) != 0;
+    }
     if (plan.primary) {
         Diagnostic->Stage = AGXW_CREATE_ALLOCATION_FAILURE_PRIMARY_RESERVE;
         status = AgxwMemoryPrimaryArenaReserve(

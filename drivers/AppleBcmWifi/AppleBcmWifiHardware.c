@@ -7298,20 +7298,38 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
             }
             if (!hasMacAddr) {
                 static const char hexDigits[] = "0123456789abcdef";
+                DECLARE_CONST_UNICODE_STRING(macValName,
+                                             L"ProvisionedMacAddress");
+                WDFKEY paramsKey = NULL;
+                APPLE_WIFI_MAC_SOURCE macSource = APPLE_WIFI_MAC_SRC_NONE;
                 UCHAR mac[6] = {0};
-                ULONG macMalformed = 0;
+                NTSTATUS macStatus;
                 BOOLEAN haveMac = FALSE;
 
-                if (AppleBcmWifiHwReadParameterBinaryExact(
-                        L"ProvisionedMacAddress", mac, 6u, &macMalformed) &&
-                    AppleWifiMacIsValidUnicast(mac)) {
-                    haveMac = TRUE;
-                } else if (AppleWifiWinReadLiveAdtWifiMac(mac)) {
+                if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+                        WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES,
+                        &paramsKey))) {
+                    paramsKey = NULL;
+                }
+                macStatus = AppleWifiWinResolveDeviceMac(
+                    paramsKey, &macValName, FALSE, mac, &macSource);
+                if (paramsKey != NULL)
+                    WdfRegistryClose(paramsKey);
+
+                if (NT_SUCCESS(macStatus)) {
                     HW_LOG(DPFLTR_INFO_LEVEL,
-                           "NVRAM: using live ADT Wi-Fi MAC "
+                           "NVRAM: using %s Wi-Fi MAC "
                            "%02x:%02x:%02x:%02x:%02x:%02x\n",
+                           macSource == APPLE_WIFI_MAC_SRC_REGISTRY
+                               ? "registry ProvisionedMacAddress"
+                               : "live ADT",
                            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
                     haveMac = TRUE;
+                } else if (macStatus == STATUS_INVALID_PARAMETER) {
+                    HW_LOG(DPFLTR_ERROR_LEVEL, "%s",
+                           "NVRAM: explicit registry ProvisionedMacAddress is "
+                           "invalid; refusing random MAC injection\n");
+                    return STATUS_INVALID_PARAMETER;
                 } else if (NT_SUCCESS(BCryptGenRandom(
                                NULL, mac, 6u,
                                BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {

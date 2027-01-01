@@ -43,6 +43,14 @@ extern "C" {
 #define NTASI_MCA_SOC_MAX_POWER_CHAIN       8u
 #define NTASI_MCA_SOC_MAX_CLUSTERS          4u
 #define NTASI_MCA_SOC_MAX_T6000_DART_BANKS  2u
+#define NTASI_MCA_SOC_MAX_AMPS              6u
+
+/* Verified J316s/T600x legacy shared GPIO/PMGR fallback bases (ONLY used when
+ * live ADT is unavailable AND the J316s/T6001 contract is validated). */
+#define NTASI_MCA_SOC_J316S_AP_GPIO_BASE     UINT64_C(0x39B028000)
+#define NTASI_MCA_SOC_J316S_NUB_GPIO_BASE    UINT64_C(0x2921F0000)
+#define NTASI_MCA_SOC_J316S_PMGR_BASE        UINT64_C(0x28E580000)
+#define NTASI_MCA_SOC_J316S_PMGR_LENGTH      0x1000u
 
 /* Verified per-SoC PMGR / GPIO / NCO / DMA constants (shared with AppleMcaAudio.h). */
 #define NTASI_MCA_SOC_DMA_MAX_PHYSICAL       UINT64_C(0x3FFFFFFFFFF)
@@ -200,6 +208,78 @@ uint32_t ntasi_mca_soc_ps_for_cluster(const struct ntasi_mca_soc_desc *desc,
 
 /* True iff `soc_id` is a T6000/T6001/T6002 die that uses T6000 dual-bank DART. */
 bool ntasi_mca_soc_requires_t6000_dart(uint32_t soc_id);
+
+/*
+ * ADT-discovered shared GPIO, NUB GPIO, PMGR bank physical bases, and speaker
+ * amplifier codec counts for AppleMcaAudio.
+ */
+struct ntasi_mca_adt_shared_bases {
+    bool     adt_valid;
+    bool     walk_complete;
+    uint32_t chip_id;
+    uint64_t ap_gpio_base;
+    uint64_t ap_gpio_size;
+    bool     ap_gpio_valid;
+    uint64_t nub_gpio_base;
+    uint64_t nub_gpio_size;
+    bool     nub_gpio_valid;
+    uint64_t pmgr_base;
+    uint64_t pmgr_size;
+    bool     pmgr_valid;
+    bool     pmgr_from_ps_regs;
+    bool     codec_bus_seen;
+    uint32_t sn012776_count;
+    uint32_t tas5770_count;
+};
+
+struct ntasi_mca_shared_bases_inputs {
+    const struct ntasi_mca_adt_shared_bases *adt;
+    uint32_t acpi_soc_id;
+    bool     j316s_contract_valid;
+    bool     dsd_bases_present;
+    uint64_t dsd_ap_gpio_base;
+    uint64_t dsd_nub_gpio_base;
+    uint64_t dsd_pmgr_base;
+    uint32_t dsd_pmgr_length;
+};
+
+struct ntasi_mca_shared_bases {
+    uint64_t ap_gpio_base;
+    uint64_t nub_gpio_base;
+    uint64_t pmgr_base;
+    uint32_t pmgr_length;
+    bool     from_adt;
+};
+
+/*
+ * Parse AP GPIO (/arm-io/gpio or /arm-io/gpio0), NUB GPIO (/arm-io/nub-gpio or
+ * /arm-io/nub-gpio0), audio SIO/MCA PMGR bank (/arm-io/pmgr via ps-regs +
+ * audio clock-gates, or translated PMGR bank), and speaker amp counts from a
+ * mapped live ADT image.
+ */
+bool ntasi_mca_adt_parse_shared_bases(const uint8_t *adt_bytes,
+                                      uint32_t adt_size,
+                                      struct ntasi_mca_adt_shared_bases *out);
+
+/*
+ * Resolve J316s/T6001 shared GPIO + PMGR physical bases:
+ *   1. Prefer live ADT translated bases (cross-checked against _DSD if present).
+ *   2. Fall back to verified J316s/T6001 constants ONLY when live ADT is
+ *      unavailable AND acpi_soc_id is T6000/T6001 with j316s_contract_valid
+ *      and matching _DSD bases.
+ *   3. Fail closed (UNSUPPORTED / CONFLICT) on any conflict or unverified SoC.
+ */
+int ntasi_mca_resolve_j316s_shared_bases(const struct ntasi_mca_shared_bases_inputs *in,
+                                         struct ntasi_mca_shared_bases *out);
+
+/*
+ * Cross-check the selected static board amp count against live ADT codec
+ * inventory (sn012776/tas2764 or tas5770). Fails closed if the live ADT codec
+ * count disagrees with the board table.
+ */
+bool ntasi_mca_verify_board_amp_count(const struct ntasi_mca_adt_shared_bases *adt,
+                                      bool is_t8103,
+                                      uint32_t board_amp_count);
 
 #ifdef __cplusplus
 }

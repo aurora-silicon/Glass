@@ -13,6 +13,7 @@
  */
 
 #include "AppleTypeC.h"
+#include "AppleTypeCProfileCore.h"
 #include "../../common/adt/AppleAdtWin.h"
 #include "AppleTypeCDpT8142.h"
 #include "AppleTypeCLinkLoss.h"
@@ -98,7 +99,8 @@ AppleTypeCDisplayStateCallback(
         if (ctx->PollTimer != NULL)
             WdfTimerStop(ctx->PollTimer, FALSE);
     } else if (prev != 0 && !ctx->Stopping && ctx->PollTimer != NULL) {
-        WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(250));
+        InterlockedExchange(&ctx->ForceFullPoll, 1);
+        WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(25));
     }
     return STATUS_SUCCESS;
 }
@@ -558,34 +560,27 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6040 = {
 };
 
 static const APPLE_TYPEC_SOC_PROFILE *
-AppleTypeCSelectProfile(uint32_t ChipId, const AURA_USBC_ADT_HW_DESC *HwDesc)
+AppleTypeCSelectProfile(uint32_t ChipId)
 {
-    switch (ChipId) {
-    case 0x8142u:
+    switch (AppleTypeCSelectProfileId(ChipId)) {
+    case AppleTypeCProfileT8142:
         return &kTypecProfileT8142;
-    case 0x6050u:
-    case 0x6051u:
+    case AppleTypeCProfileT6050:
         return &kTypecProfileT6050;
-    case 0x8122u:
+    case AppleTypeCProfileT8122:
         return &kTypecProfileT8122;
-    case 0x8132u:
+    case AppleTypeCProfileT8132:
         return &kTypecProfileT8132;
-    case 0x6040u:
-    case 0x6041u:
+    case AppleTypeCProfileT6040:
         return &kTypecProfileT6040;
-    case 0x8152u:
+    case AppleTypeCProfileT8152:
         return &kTypecProfileT8152;
-    case 0x6030u:
+    case AppleTypeCProfileT6030:
         return &kTypecProfileT6030;
-    case 0x6031u:
-    case 0x6034u:
+    case AppleTypeCProfileT6031:
         return &kTypecProfileT6031;
+    case AppleTypeCProfileNone:
     default:
-        if (HwDesc != NULL && HwDesc->Version == AURA_USBC_HW_DESC_VERSION) {
-            return ((HwDesc->Flags & AURA_USBC_HW_DESC_FLAG_HAS_LIOA) != 0u)
-                       ? &kTypecProfileT8142
-                       : &kTypecProfileT6031;
-        }
         return NULL;
     }
 }
@@ -791,13 +786,14 @@ static uint32_t CalcCrc32(const uint8_t *Data, size_t Len) {
  * Zero-blob 'AUCT' tunable handoff loader
  * ------------------------------------------------------------------------- */
 
-static void ValidateHandoff(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
+static NTSTATUS ValidateHandoff(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
     Ctx->HandoffValid = FALSE;
+    Ctx->Profile = NULL;
     Ctx->GuestPortMask = 0;
     Ctx->HandoffSections = 0;
 
     if (Ctx->HandoffBase == NULL || Ctx->HandoffLen < sizeof(AURA_USBC_HANDOFF_HEADER)) {
-        return;
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
     const AURA_USBC_HANDOFF_HEADER *hdr = (const AURA_USBC_HANDOFF_HEADER *)Ctx->HandoffBase;
@@ -808,7 +804,7 @@ static void ValidateHandoff(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
         hdr->SectionCount > 128u) {
         TYPEC_LOG(DPFLTR_ERROR_LEVEL, "invalid AUCT handoff header magic=0x%08x ver=%u used=%u\n",
                   hdr->Magic, hdr->Version, hdr->UsedBytes);
-        return;
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
     /* Verify CRC32 with Crc32 field zeroed. */
@@ -827,16 +823,15 @@ static void ValidateHandoff(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
     crc = ~crc;
     if (crc != savedCrc) {
         TYPEC_LOG(DPFLTR_ERROR_LEVEL, "AUCT CRC mismatch calc=0x%08x expected=0x%08x\n", crc, savedCrc);
-        return;
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
     AURA_USBC_ADT_HW_DESC hwDesc;
     BOOLEAN hasHwDesc = FindHandoffHwDesc(Ctx->HandoffBase, hdr, &hwDesc);
-    const APPLE_TYPEC_SOC_PROFILE *baseProf =
-        AppleTypeCSelectProfile(hdr->ChipId, hasHwDesc ? &hwDesc : NULL);
+    const APPLE_TYPEC_SOC_PROFILE *baseProf = AppleTypeCSelectProfile(hdr->ChipId);
     if (baseProf == NULL) {
         TYPEC_LOG(DPFLTR_ERROR_LEVEL, "AUCT handoff has unsupported chip=0x%x\n", hdr->ChipId);
-        return;
+        return STATUS_NOT_SUPPORTED;
     }
 
     Ctx->RuntimeProfile = *baseProf;
@@ -880,6 +875,7 @@ static void ValidateHandoff(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
     Ctx->HandoffSections = hdr->SectionCount;
     TYPEC_LOG(DPFLTR_INFO_LEVEL, "AUCT handoff valid: %s (chip=0x%x board=0x%x guest_mask=0x%x proxy_usb4=0x%x sections=%u)\n",
               Ctx->Profile->Name, Ctx->ChipId, Ctx->BoardId, Ctx->GuestPortMask, Ctx->ProxyUsb4PortMask, Ctx->HandoffSections);
+    return STATUS_SUCCESS;
 }
 
 static ULONG ApplyHandoffSectionRange(
@@ -2153,27 +2149,76 @@ static void T6050Usb2PortReset(PAPPLE_TYPEC_PORT_STATE Port)
     RegClear32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
 }
 
+static void T6050SetUsb2HostState(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    PAPPLE_TYPEC_PORT_STATE Port,
+    struct apple_t6050_usb_platform *Plat,
+    BOOLEAN EnableUsb2Host,
+    BOOLEAN ForcePortReset
+    )
+{
+    if (Port->ProxyUsb4Only || Port->Usb2Phy == NULL) {
+        return;
+    }
+    if (!EnableUsb2Host) {
+        if (Port->T6050Usb2Active) {
+            (void)apple_t6050_usb2_stop(Plat);
+            Port->T6050Usb2Active = FALSE;
+        }
+        Port->ActiveUsb2Host = FALSE;
+        return;
+    }
+
+    uint32_t usbctl = RegRead32(Port->Usb2Phy, USB2PHY_USBCTL) & 0x7u;
+    uint32_t sig = RegRead32(Port->Usb2Phy, USB2PHY_SIG);
+    uint32_t vbusForce = Ctx->Profile->Usb2HostVbusForce;
+    uint32_t hostSig = (Ctx->Profile->Usb2HostSigMask != 0u)
+                           ? Ctx->Profile->Usb2HostSigMask
+                           : USB2PHY_SIG_HOST;
+    uint32_t wantSig = hostSig | vbusForce;
+    if (!Port->T6050Usb2Active ||
+        usbctl != USB2PHY_USBCTL_RUN ||
+        (sig & (hostSig | USB2PHY_SIG_VBUS)) != wantSig) {
+        RegClear32(Port->Usb2Phy, USB2PHY_SIG, USB2PHY_SIG_VBUS & ~vbusForce);
+        uint32_t usb2Err = T6050RunSteps(Port, Plat, apple_t6050_usb2_host,
+                                         (unsigned int)ARRAYSIZE(apple_t6050_usb2_host),
+                                         "usb2-host");
+        if (usb2Err != 0u) {
+            TYPEC_LOG(DPFLTR_WARNING_LEVEL,
+                      "port%u (t6050): usb2-host returned 0x%08x\n",
+                      Port->PortIndex, usb2Err);
+        }
+        RegMask32(Port->Usb2Phy, USB2PHY_SIG,
+                  hostSig | USB2PHY_SIG_VBUS, wantSig);
+        Port->T6050Usb2Active = TRUE;
+    }
+    Port->ActiveUsb2Host = TRUE;
+    if (ForcePortReset) {
+        T6050Usb2PortReset(Port);
+    }
+}
+
 static NTSTATUS AtcPhyConfigureModeT6050(
     PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
     PAPPLE_TYPEC_PORT_STATE Port,
     uint32_t Mode,
-    BOOLEAN Flipped
+    BOOLEAN Flipped,
+    BOOLEAN EnableUsb2Host
     )
 {
     T6050_IO_CTX ioCtx;
     struct apple_t6050_usb_io ioOps;
     struct apple_t6050_usb_platform plat;
     uint32_t prevMode = Port->ActivePhyMode;
+    BOOLEAN prevUsb2Host = Port->ActiveUsb2Host;
     T6050BuildPlatform(Ctx, Port, &ioCtx, &ioOps, &plat);
 
     T6050EnsurePortDomains(Ctx, Port);
 
     if (Mode == APPLE_TYPEC_MODE_OFF) {
         T6050ComboStop(Ctx, Port);
-        if (!Port->ProxyUsb4Only && Port->Usb2Phy != NULL &&
-            Port->T6050Usb2Active && Ctx->Profile->PowerOffUsb2WhenIdle) {
-            (void)apple_t6050_usb2_stop(&plat);
-            Port->T6050Usb2Active = FALSE;
+        if (!EnableUsb2Host || Ctx->Profile->PowerOffUsb2WhenIdle) {
+            T6050SetUsb2HostState(Ctx, Port, &plat, FALSE, FALSE);
         }
         Port->ActivePhyMode = APPLE_TYPEC_MODE_OFF;
         Port->ActiveFlipped = Flipped;
@@ -2184,34 +2229,8 @@ static NTSTATUS AtcPhyConfigureModeT6050(
         return STATUS_SUCCESS;
     }
 
-    if (!Port->ProxyUsb4Only && Port->Usb2Phy != NULL) {
-        uint32_t usbctl = RegRead32(Port->Usb2Phy, USB2PHY_USBCTL) & 0x7u;
-        uint32_t sig = RegRead32(Port->Usb2Phy, USB2PHY_SIG);
-        uint32_t vbusForce = Ctx->Profile->Usb2HostVbusForce;
-        uint32_t hostSig = (Ctx->Profile->Usb2HostSigMask != 0u)
-                               ? Ctx->Profile->Usb2HostSigMask
-                               : USB2PHY_SIG_HOST;
-        uint32_t wantSig = hostSig | vbusForce;
-        if (!Port->T6050Usb2Active ||
-            usbctl != USB2PHY_USBCTL_RUN ||
-            (sig & (hostSig | USB2PHY_SIG_VBUS)) != wantSig) {
-            RegClear32(Port->Usb2Phy, USB2PHY_SIG, USB2PHY_SIG_VBUS & ~vbusForce);
-            uint32_t usb2Err = T6050RunSteps(Port, &plat, apple_t6050_usb2_host,
-                                             (unsigned int)ARRAYSIZE(apple_t6050_usb2_host),
-                                             "usb2-host");
-            if (usb2Err != 0u) {
-                TYPEC_LOG(DPFLTR_WARNING_LEVEL,
-                          "port%u (t6050): usb2-host returned 0x%08x\n",
-                          Port->PortIndex, usb2Err);
-            }
-            RegMask32(Port->Usb2Phy, USB2PHY_SIG,
-                      hostSig | USB2PHY_SIG_VBUS, wantSig);
-            Port->T6050Usb2Active = TRUE;
-        }
-        if (prevMode == APPLE_TYPEC_MODE_OFF || Port->ReconfigCount == 0u) {
-            T6050Usb2PortReset(Port);
-        }
-    }
+    T6050SetUsb2HostState(Ctx, Port, &plat, EnableUsb2Host,
+                          (prevMode == APPLE_TYPEC_MODE_OFF || !prevUsb2Host || Port->ReconfigCount == 0u));
 
     if (Mode == APPLE_TYPEC_MODE_USB2) {
         T6050ComboStop(Ctx, Port);
@@ -2322,6 +2341,7 @@ static NTSTATUS AtcPhyConfigureModeT6050(
 
     Port->ActivePhyMode = Mode;
     Port->ActiveFlipped = Flipped;
+    Port->ActiveDpTwoLane = FALSE;
     Port->ReconfigCount++;
     Port->LastError = (uint32_t)STATUS_NOT_SUPPORTED;
     return STATUS_NOT_SUPPORTED;
@@ -2341,13 +2361,16 @@ static void AtcPhyFinishDeferredUsb2Bringup(
         DelayUs(1000);
     }
     AtcPhyEnsureUsb2HostOn(Ctx, Port);
+    Port->ActiveUsb2Host = TRUE;
 }
 
 static NTSTATUS AtcPhyConfigureMode(
     PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
     PAPPLE_TYPEC_PORT_STATE Port,
     uint32_t Mode,
-    BOOLEAN Flipped
+    BOOLEAN Flipped,
+    BOOLEAN EnableUsb2Host,
+    BOOLEAN DpTwoLane
     )
 {
     NTSTATUS st;
@@ -2356,11 +2379,12 @@ static NTSTATUS AtcPhyConfigureMode(
     BOOLEAN usb2NeedsOffDelay = FALSE;
 
     if (Ctx->Profile != NULL && Ctx->Profile->IsT6050ComboPhy) {
-        return AtcPhyConfigureModeT6050(Ctx, Port, Mode, Flipped);
+        return AtcPhyConfigureModeT6050(Ctx, Port, Mode, Flipped, EnableUsb2Host);
     }
 
-    /* On a proxy-shared USB4-only port, Aura owns USB2PHY, DWC3, and PIPEHANDLER.
-     * Never touch USB2 or PIPE; only power/configure the high-speed ACIOPHY core for USB4/TBT. */
+    /* On a proxy-shared port, Aura owns USB2PHY, DWC3, and PIPEHANDLER.
+     * Never touch USB2 or PIPE; only power/configure the high-speed ACIOPHY core
+     * for USB4/TBT or DisplayPort Alt Mode (4-lane or Pin Assignment D 2-lane). */
     /* Fixed built-in HDMI port (atc-phyN port-type=6) has no USB2PHY/PIPEHANDLER/HPM. */
     if (Port->FixedHdmi) {
         if (Ctx->Profile != NULL && Ctx->Profile->SupportsDpAltMode && Port->Core != NULL) {
@@ -2384,17 +2408,43 @@ static NTSTATUS AtcPhyConfigureMode(
             (void)AtcPhyPowerOff(Port);
             Port->ActivePhyMode = APPLE_TYPEC_MODE_OFF;
             Port->ActiveFlipped = Flipped;
+            Port->ActiveDpTwoLane = FALSE;
             Port->ReconfigCount++;
             TYPEC_LOG(DPFLTR_INFO_LEVEL, "port%u (fixed-hdmi): configured mode=OFF\n", Port->PortIndex);
             return STATUS_SUCCESS;
         }
     } else if (Port->ProxyUsb4Only) {
-        if (Mode != APPLE_TYPEC_MODE_USB4) {
-            if (Port->ActivePhyMode == APPLE_TYPEC_MODE_USB4) {
+        if (Ctx->Profile != NULL && Ctx->Profile->SupportsDpAltMode && Port->Core != NULL) {
+            volatile uint8_t *xbar = PortDpxbarBase(Ctx->Profile, Port);
+            if (Port->DpXbarLinkUp && xbar != NULL) {
+                (void)TypecDpxbarLinkDown(Ctx->Profile->DpXbarKind, xbar, Port->DpXbarState);
+                Port->DpXbarLinkUp = FALSE;
+            }
+            if (Port->DpLinkRateMbps != 0u || Port->DpActivePairs != 0u) {
+                (void)AtcT8122DpLinkStop(Port->Core, Port->DpActivePairs);
+                Port->DpLinkRateMbps = 0u;
+                Port->DpActivePairs = 0u;
+            }
+            if (Port->DpAuxOn) {
+                AtcT8122DpAuxOff(Port->Core);
+                Port->DpAuxOn = FALSE;
+                Port->DpConnGen++;
+            }
+            Port->DpXbarRouted = FALSE;
+        }
+        BOOLEAN allowProxyDp = (Mode == APPLE_TYPEC_MODE_DP &&
+                                Ctx->Profile != NULL && Ctx->Profile->SupportsDpAltMode);
+        if (Mode != APPLE_TYPEC_MODE_USB4 && !allowProxyDp) {
+            /* Power off the high-speed ATCPHY core whenever mapped: callers
+             * clear ActivePhyMode to OFF before NotifyUsb4Quiesce(), and
+             * AtcPhyPowerOff() early-returns if already powered down while
+             * leaving USB2PHY and PIPEHANDLER untouched. */
+            if (Port->Core != NULL) {
                 (void)AtcPhyPowerOff(Port);
             }
             Port->ActivePhyMode = APPLE_TYPEC_MODE_OFF;
             Port->ActiveFlipped = Flipped;
+            Port->ActiveDpTwoLane = FALSE;
             Port->ReconfigCount++;
             TYPEC_LOG(DPFLTR_INFO_LEVEL, "port%u (proxy-usb4): configured mode=OFF (USB2 proxy untouched)\n",
                       Port->PortIndex);
@@ -2406,12 +2456,19 @@ static NTSTATUS AtcPhyConfigureMode(
             (void)PipeSwitchToDummy(Ctx, Port, TRUE);
         }
 
-        if (Ctx->Profile->PowerOffUsb2WhenIdle) {
+        if (!EnableUsb2Host) {
+            AtcPhyUsb2PowerOff(Port);
+            Port->ActiveUsb2Host = FALSE;
+        } else if (Ctx->Profile->PowerOffUsb2WhenIdle) {
             if (Mode == APPLE_TYPEC_MODE_OFF) {
                 AtcPhyUsb2PowerOff(Port);
+                Port->ActiveUsb2Host = FALSE;
             } else {
-                if (Port->ActivePhyMode == APPLE_TYPEC_MODE_OFF || Port->ReconfigCount == 0u) {
+                if (Port->ActivePhyMode == APPLE_TYPEC_MODE_OFF ||
+                    !Port->ActiveUsb2Host ||
+                    Port->ReconfigCount == 0u) {
                     AtcPhyUsb2PowerOff(Port);
+                    Port->ActiveUsb2Host = FALSE;
                     usb2NeedsOffDelay = TRUE;
                 }
                 /* Defer USB2PHY host bring-up until after ATCPHY/USB3 PIPE setup so
@@ -2421,6 +2478,7 @@ static NTSTATUS AtcPhyConfigureMode(
             }
         } else {
             AtcPhyEnsureUsb2HostOn(Ctx, Port);
+            Port->ActiveUsb2Host = TRUE;
         }
 
         /* Stop any active DP link/AUX before power cycling ATCPHY core */
@@ -2448,6 +2506,7 @@ static NTSTATUS AtcPhyConfigureMode(
             AtcPhyFinishDeferredUsb2Bringup(Ctx, Port, deferUsb2Bringup, usb2NeedsOffDelay);
             Port->ActivePhyMode = Mode;
             Port->ActiveFlipped = Flipped;
+            Port->ActiveDpTwoLane = FALSE;
             Port->ReconfigCount++;
             TYPEC_LOG(DPFLTR_INFO_LEVEL, "port%u: configured mode=%u (USB2/OFF) mux=0x%x\n",
                       Port->PortIndex, Mode, RegRead32(Port->Pipe, PIPE_MUX_CTRL));
@@ -2518,9 +2577,18 @@ static NTSTATUS AtcPhyConfigureMode(
         laneMode = 0u; /* all 4 sublanes = USB4 (0) */
         crossbar = Flipped ? ACIOPHY_CROSSBAR_USB4_SWAP : ACIOPHY_CROSSBAR_USB4;
     } else if (Mode == APPLE_TYPEC_MODE_DP) {
-        /* All 4 sublanes = DP (2) */
-        laneMode = (2u << 0) | (2u << 3) | (2u << 6) | (2u << 9);
-        crossbar = Flipped ? ACIOPHY_CROSSBAR_DP_SWAP : ACIOPHY_CROSSBAR_DP;
+        if (DpTwoLane) {
+            /* Pin Assignment D (2-lane DP + USB3): route DP lanes 0/1 to the DP pair
+             * and keep the USB3 pair OFF (3u) (for proxy-shared ports where Aura owns
+             * USB2/PIPE, and non-proxy UFP ports where host USB3 is gated off). */
+            laneMode = Flipped ? ((2u << 0) | (2u << 3) | (3u << 6) | (3u << 9))
+                               : ((3u << 0) | (3u << 3) | (2u << 6) | (2u << 9));
+            crossbar = Flipped ? ACIOPHY_CROSSBAR_USB3_SWAP : ACIOPHY_CROSSBAR_USB3_DP;
+        } else {
+            /* All 4 sublanes = DP (2) */
+            laneMode = (2u << 0) | (2u << 3) | (2u << 6) | (2u << 9);
+            crossbar = Flipped ? ACIOPHY_CROSSBAR_DP_SWAP : ACIOPHY_CROSSBAR_DP;
+        }
     }
 
     RegMask32(Port->Core, ACIOPHY_LANE_MODE_T8122, 0xFFFu, laneMode);
@@ -2560,6 +2628,7 @@ static NTSTATUS AtcPhyConfigureMode(
 
     Port->ActivePhyMode = Mode;
     Port->ActiveFlipped = Flipped;
+    Port->ActiveDpTwoLane = (Mode == APPLE_TYPEC_MODE_DP && DpTwoLane) ? TRUE : FALSE;
     Port->ReconfigCount++;
     Port->LastError = 0;
 
@@ -2646,7 +2715,8 @@ static NTSTATUS TypecCallSmcDp2HdmiPower(UCHAR Action, BOOLEAN *OutHdmi5vWasOn) 
     if (OutHdmi5vWasOn != NULL) {
         *OutHdmi5vWasOn = FALSE;
     }
-    status = AppleSmcClientOneShot(APPLE_SMCGPIO_DIAG_SET_DP2HDMI_POWER,
+    status = AppleSmcClientOneShot(WdfDriverWdmGetDriverObject(WdfGetDriver()),
+                                   APPLE_SMCGPIO_DIAG_SET_DP2HDMI_POWER,
                                    key, 0u, &out);
     if (NT_SUCCESS(status) && OutHdmi5vWasOn != NULL && out.Size >= 4u) {
         uint32_t wasOn = 0u;
@@ -2802,10 +2872,10 @@ static void PollFixedHdmiPortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPE
                       "port%u (fixed-hdmi): transition hpd=%d cfg=0x%08x -> mode %u->%u flip=%u\n",
                       Port->PortIndex, hpd, cfg, Port->ActivePhyMode, desiredMode, flipped ? 1u : 0u);
             WdfWaitLockAcquire(Ctx->DpLock, NULL);
-            NTSTATUS cfgSt = AtcPhyConfigureMode(Ctx, Port, desiredMode, flipped);
+            NTSTATUS cfgSt = AtcPhyConfigureMode(Ctx, Port, desiredMode, flipped, FALSE, FALSE);
             WdfWaitLockRelease(Ctx->DpLock);
             if (!NT_SUCCESS(cfgSt)) {
-                Port->ModeRetryCooldown = 20u;
+                Port->ModeRetryCooldown = 8u; /* ~2s backoff (8 x 250ms full ticks) */
                 Port->LastFailedDesiredMode = desiredMode;
             } else {
                 Port->ModeRetryCooldown = 0u;
@@ -2960,14 +3030,17 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
     (void)Ace3ReadReg(Ctx, Port, ACE3_REG_POWER_STATUS, (uint8_t *)&pwrStatus, 2);
     (void)Ace3ReadReg(Ctx, Port, ACE3_REG_ACTIVE_PDO, (uint8_t *)&activePdo, 4);
 
+    BOOLEAN peerIsUsbHost = FALSE;
     if ((status & ACE3_STATUS_PLUG_PRESENT) != 0 &&
         NT_SUCCESS(Ace3ReadReg(Ctx, Port, ACE3_REG_RX_ID_SOP, rxId, sizeof(rxId)))) {
-        /* Byte 0 = count, bytes 1..4 = ID Header VDO (VID in [15:0]), bytes 9..12 = Product VDO (PID in [31:16]) */
+        /* Byte 0 = count, bytes 1..4 = ID Header VDO (bit 31 = USB Host Capable,
+         * VID in [15:0]), bytes 9..12 = Product VDO (PID in [31:16]). */
         uint32_t idHdr = 0, prodVdo = 0;
         RtlCopyMemory(&idHdr, rxId + 1, 4);
         RtlCopyMemory(&prodVdo, rxId + 9, 4);
         vid = idHdr & 0xFFFFu;
         pid = (prodVdo >> 16) & 0xFFFFu;
+        peerIsUsbHost = ((idHdr & 0x80000000u) != 0u);
     }
 
     BOOLEAN plugPresent = (status & ACE3_STATUS_PLUG_PRESENT) != 0;
@@ -3000,14 +3073,19 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
         } else {
             Port->ProxyUnplugStreakTicks = 0u;
             BOOLEAN usb4OrTbt = ((dataStatus & (ACE3_DS_USB4_CONN | ACE3_DS_TBT_CONN)) != 0u);
+            BOOLEAN dpAltConn = ((dataStatus & ACE3_DS_DP_CONN) != 0u);
             BOOLEAN isDfp     = ((status & ACE3_STATUS_DATA_ROLE_DFP) != 0u);
             BOOLEAN isSrc     = ((status & ACE3_STATUS_PORT_ROLE_SRC) != 0u);
             BOOLEAN usb2Conn  = ((dataStatus & ACE3_DS_USB2_CONN) != 0u);
+            /* Swap DFP -> UFP on non-USB4/non-DP links, or on USB4/TBT links only when
+             * the partner advertises USB Host Capable (ID Header VDO bit 31, e.g. a peer
+             * Mac/PC) so USB-C DP monitors/adapters, USB4 docks, and eGPUs are never touched. */
+            BOOLEAN allowUfpSwap = ((!usb4OrTbt && !dpAltConn) || (usb4OrTbt && peerIsUsbHost));
             if (!isDfp || !usb2Conn) {
                 Port->ProxyUfpSwapAttempts = 0u;
                 Port->ProxyUfpSwapCooldown = 0u;
-            } else if (!usb4OrTbt) {
-                if (Port->ProxyPlugSettleTicks < 2u) {
+            } else if (allowUfpSwap) {
+                if (Port->ProxyPlugSettleTicks < 3u) {
                     Port->ProxyPlugSettleTicks++;
                 } else if (Port->ProxyUfpSwapCooldown > 0u) {
                     Port->ProxyUfpSwapCooldown--;
@@ -3029,8 +3107,9 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
                     isSrc       = (status & ACE3_STATUS_PORT_ROLE_SRC) != 0;
                     usb2Conn    = (dataStatus & ACE3_DS_USB2_CONN) != 0u;
                     usb4OrTbt   = (dataStatus & (ACE3_DS_USB4_CONN | ACE3_DS_TBT_CONN)) != 0u;
+                    dpAltConn   = (dataStatus & ACE3_DS_DP_CONN) != 0u;
 
-                    if (plugPresent && isDfp && isSrc &&
+                    if (plugPresent && isDfp && isSrc && !dpAltConn &&
                         (!NT_SUCCESS(swSt) || (swOut[0] & 0x0Fu) != 0u)) {
                         uint8_t prOut[16] = { 0 };
                         NTSTATUS prSt = Ace3Exec4cc(Ctx, Port, "SWSk", NULL, 0, prOut, sizeof(prOut));
@@ -3049,18 +3128,35 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
                         isSrc       = (status & ACE3_STATUS_PORT_ROLE_SRC) != 0;
                         usb2Conn    = (dataStatus & ACE3_DS_USB2_CONN) != 0u;
                         usb4OrTbt   = (dataStatus & (ACE3_DS_USB4_CONN | ACE3_DS_TBT_CONN)) != 0u;
+                        dpAltConn   = (dataStatus & ACE3_DS_DP_CONN) != 0u;
                     }
 
                     /*
                      * If SWUF was rejected in SNK/DFP (partner is sourcing VBUS, such as
                      * an awake peer Mac) after at least two SWUF attempts without a fresh
                      * SWSk transition on this tick, issue one bounded HPM cold reset
-                     * ("Gaid") for this physical attach. Bus-powered peripherals (SRC/DFP)
-                     * never enter this path.
+                     * ("Gaid") for this physical attach. Bus-powered peripherals (SRC/DFP),
+                     * DP Alt Mode sinks, and non-host USB4/TBT devices never enter this
+                     * path. If USB4/CIO is currently active, quiesce AppleUsb4 and power
+                     * off ATCPHY before resetting HPM0.
                      */
                     if (!swappedToSinkThisTick && Port->ProxyUfpSwapAttempts >= 2u &&
-                        plugPresent && isDfp && !isSrc && usb2Conn && !usb4OrTbt &&
+                        plugPresent && isDfp && !isSrc && usb2Conn &&
+                        !dpAltConn && (!usb4OrTbt || peerIsUsbHost) &&
                         !Port->ProxyGaidAttempted && Ctx->AuraUsbProxyCtlSupported) {
+                        if (Port->ActivePhyMode == APPLE_TYPEC_MODE_USB4) {
+                            Port->ActivePhyMode = APPLE_TYPEC_MODE_OFF;
+                            Port->Snapshot.ActivePhyMode = APPLE_TYPEC_MODE_OFF;
+                            WdfWaitLockRelease(Ctx->Lock);
+                            NotifyUsb4Quiesce(Port->PortIndex);
+                            WdfWaitLockAcquire(Ctx->Lock, NULL);
+                            if (Ctx->Stopping) {
+                                return;
+                            }
+                            WdfWaitLockAcquire(Ctx->DpLock, NULL);
+                            (void)AtcPhyConfigureMode(Ctx, Port, APPLE_TYPEC_MODE_OFF, flipped, FALSE, FALSE);
+                            WdfWaitLockRelease(Ctx->DpLock);
+                        }
                         NTSTATUS gaidSt = Ace3WriteReg(Ctx, Port, ACE3_REG_CMD1, (const uint8_t *)"Gaid", 4);
                         TYPEC_LOG(DPFLTR_INFO_LEVEL,
                                   "port%u (proxy-usb4): SWUF rejected in SNK/DFP; issued bounded HPM cold reset (Gaid) st=0x%08x\n",
@@ -3087,16 +3183,26 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
         /*
          * Synchronize Aura's USB2 DWC3 proxy and eUSB2 PHY with Port 0 attach,
          * unplug, charge-only, UFP data-role swap, and USB4/TBT transitions.
+         *
+         * On a USB4/Thunderbolt peer-to-peer link (e.g. a host Mac tethered to
+         * Port 0 for concurrent USB serial and ThunderboltIP networking), USB2
+         * D+/D- and the high-speed CIO lanes are independent physical paths:
+         * Ace3 reports SNK/UFP + USB2=1 + USB4=1 simultaneously, and
+         * AtcPhyConfigureMode() leaves USB2PHY/DWC3/PIPEHANDLER untouched for
+         * ProxyUsb4Only ports. Keep Aura's USB2 CDC serial proxy active
+         * whenever !isDfp && usb2Conn, and only pause it for USB4/TBT links
+         * where this port is DFP (docks/eGPUs) or has no USB2 UFP path.
          */
-        uint8_t proxyState = 0u; /* 0=UNPLUGGED, 1=USB2_UFP, 2=USB4, 3=PLUGGED_OTHER */
+        uint8_t proxyState = 0u; /* 0=UNPLUGGED, 1=USB2_UFP, 2=USB4/DP, 3=PLUGGED_OTHER */
         if (plugPresent) {
             BOOLEAN usb4OrTbt = ((dataStatus & (ACE3_DS_USB4_CONN | ACE3_DS_TBT_CONN)) != 0u);
+            BOOLEAN dpAltConn = ((dataStatus & ACE3_DS_DP_CONN) != 0u);
             BOOLEAN isDfp     = ((status & ACE3_STATUS_DATA_ROLE_DFP) != 0u);
             BOOLEAN usb2Conn  = ((dataStatus & ACE3_DS_USB2_CONN) != 0u);
-            if (usb4OrTbt) {
-                proxyState = 2u;
-            } else if (!isDfp && usb2Conn) {
+            if (!isDfp && usb2Conn) {
                 proxyState = 1u;
+            } else if (usb4OrTbt || dpAltConn) {
+                proxyState = 2u;
             } else {
                 proxyState = 3u;
             }
@@ -3125,29 +3231,98 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
         }
     }
 
+    LARGE_INTEGER qpcFreqLi;
+    ULONGLONG nowQpc = (ULONGLONG)KeQueryPerformanceCounter(&qpcFreqLi).QuadPart;
+    ULONGLONG qpcFreq = (qpcFreqLi.QuadPart > 0) ? (ULONGLONG)qpcFreqLi.QuadPart : 24000000ULL;
+    if (!plugPresent) {
+        Port->PlugWasPresent = FALSE;
+        Port->PlugAttachQpc  = 0ULL;
+    } else if (!Port->PlugWasPresent) {
+        Port->PlugWasPresent = TRUE;
+        Port->PlugAttachQpc  = ForceApply ? 0ULL : nowQpc;
+    }
+
+    BOOLEAN isDfp = ((status & ACE3_STATUS_DATA_ROLE_DFP) != 0u);
+    BOOLEAN wantUsb2Host = FALSE;
+    BOOLEAN wantUsbHost  = FALSE;
+    BOOLEAN desiredDpTwoLane = FALSE;
     uint32_t desiredMode = APPLE_TYPEC_MODE_OFF;
     if (Port->OverrideMode != APPLE_TYPEC_MODE_AUTO) {
         desiredMode = Port->OverrideMode;
         if (Port->ForceFlip) {
             flipped = Port->ForcedFlipped;
         }
+        if (!Port->ProxyUsb4Only && !Port->FixedHdmi) {
+            if (desiredMode != APPLE_TYPEC_MODE_OFF) {
+                wantUsb2Host = TRUE;
+            } else if (Ctx->Profile != NULL && !Ctx->Profile->PowerOffUsb2WhenIdle) {
+                wantUsb2Host = Ctx->Profile->IsT6050ComboPhy ? Port->T6050Usb2Active : TRUE;
+            }
+        }
     } else if (plugPresent) {
+        /*
+         * Windows guest xHCI on non-proxy ports is host-only (both USB2 and USB3
+         * root hub ports). Only power on the USB2 host PHY or switch ATCPHY/PIPE
+         * into USB3 host mode when Ace3 has negotiated DFP (host data role). When
+         * UFP (e.g. a peer Mac host over Thunderbolt/USB4 or a USB-C charger),
+         * keep USB2PHY off and PIPE parked on DUMMY so Windows xHCI does not
+         * collide with the peer host on D+/D- or SuperSpeed lanes and report
+         * "Unknown USB Device (Port Reset Failed)".
+         */
+        wantUsbHost  = (!Port->ProxyUsb4Only && !Port->FixedHdmi && isDfp) ? TRUE : FALSE;
+        wantUsb2Host = wantUsbHost;
         if ((dataStatus & (ACE3_DS_USB4_CONN | ACE3_DS_TBT_CONN)) != 0) {
             desiredMode = APPLE_TYPEC_MODE_USB4;
         } else if (Port->ProxyUsb4Only) {
-            desiredMode = APPLE_TYPEC_MODE_OFF;
-        } else if ((dataStatus & ACE3_DS_USB3_CONN) != 0) {
+            if ((dataStatus & ACE3_DS_DP_CONN) != 0 &&
+                Ctx->Profile != NULL && Ctx->Profile->SupportsDpAltMode) {
+                desiredMode = APPLE_TYPEC_MODE_DP;
+                desiredDpTwoLane = ((dataStatus & ACE3_DS_USB3_CONN) != 0u) ? TRUE : FALSE;
+            } else {
+                desiredMode = APPLE_TYPEC_MODE_OFF;
+            }
+        } else if (wantUsbHost && (dataStatus & ACE3_DS_USB3_CONN) != 0) {
             desiredMode = APPLE_TYPEC_MODE_USB3;
         } else if ((dataStatus & ACE3_DS_DP_CONN) != 0) {
             desiredMode = APPLE_TYPEC_MODE_DP;
-        } else {
+            desiredDpTwoLane = ((dataStatus & ACE3_DS_USB3_CONN) != 0u) ? TRUE : FALSE;
+        } else if (wantUsbHost) {
             desiredMode = APPLE_TYPEC_MODE_USB2;
+        } else {
+            desiredMode = APPLE_TYPEC_MODE_OFF;
         }
+
+        /*
+         * On a fresh hotplug from OFF, Ace3 can briefly report USB2/USB3 before
+         * USB-PD Discover Identity + Enter_USB(USB4) finishes (~150-400 ms).
+         * Wait 500 ms before committing OFF -> USB2/USB3 host bringup so a USB4
+         * or Thunderbolt peer/dock transitions cleanly OFF -> USB4 without
+         * exposing xHCI SuperSpeed Port 2 to lanes that are about to switch to
+         * USB4 mid-reset (which leaves USB\RESET_FAILURE in Device Manager).
+         */
+        if (!ForceApply &&
+            Port->ActivePhyMode == APPLE_TYPEC_MODE_OFF &&
+            Port->PlugAttachQpc != 0ULL &&
+            (desiredMode == APPLE_TYPEC_MODE_USB3 || desiredMode == APPLE_TYPEC_MODE_USB2)) {
+            ULONGLONG settleTicks = (qpcFreq + 1ULL) / 2ULL; /* 500 ms */
+            if ((ULONGLONG)(nowQpc - Port->PlugAttachQpc) < settleTicks) {
+                desiredMode = APPLE_TYPEC_MODE_OFF;
+                if (Ctx->Profile != NULL && !Ctx->Profile->PowerOffUsb2WhenIdle) {
+                    wantUsb2Host = Ctx->Profile->IsT6050ComboPhy ? Port->T6050Usb2Active : TRUE;
+                } else {
+                    wantUsb2Host = FALSE;
+                }
+            }
+        }
+    } else if (!Port->ProxyUsb4Only && !Port->FixedHdmi &&
+               Ctx->Profile != NULL && !Ctx->Profile->PowerOffUsb2WhenIdle) {
+        wantUsb2Host = Ctx->Profile->IsT6050ComboPhy ? Port->T6050Usb2Active : TRUE;
     }
 
     if (ForceApply ||
         desiredMode != Port->ActivePhyMode ||
-        (desiredMode >= APPLE_TYPEC_MODE_USB3 && flipped != Port->ActiveFlipped)) {
+        (desiredMode >= APPLE_TYPEC_MODE_USB3 && flipped != Port->ActiveFlipped) ||
+        (desiredMode == APPLE_TYPEC_MODE_DP && desiredDpTwoLane != Port->ActiveDpTwoLane)) {
         BOOLEAN allowAttempt = TRUE;
         if (!ForceApply && Port->ModeRetryCooldown > 0u && desiredMode == Port->LastFailedDesiredMode) {
             Port->ModeRetryCooldown--;
@@ -3155,10 +3330,14 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
         }
         if (allowAttempt) {
             TYPEC_LOG(DPFLTR_INFO_LEVEL,
-                      "port%u: state transition STATUS=0x%08x DS=0x%08x -> mode %u->%u flip=%u\n",
-                      Port->PortIndex, status, dataStatus, Port->ActivePhyMode, desiredMode, flipped ? 1 : 0);
-            if (Port->ActivePhyMode == APPLE_TYPEC_MODE_USB4) {
-                /* Tell AppleUsb4 to stop ACIO BEFORE we touch ATCPHY power/clocks (unlock around IPC). */
+                      "port%u: state transition STATUS=0x%08x DS=0x%08x -> mode %u->%u flip=%u dp2=%u usb2host=%u\n",
+                      Port->PortIndex, status, dataStatus, Port->ActivePhyMode, desiredMode,
+                      flipped ? 1 : 0, desiredDpTwoLane ? 1 : 0, wantUsb2Host ? 1 : 0);
+            if (Port->ActivePhyMode == APPLE_TYPEC_MODE_USB4 ||
+                desiredMode == APPLE_TYPEC_MODE_USB4) {
+                /* Tell AppleUsb4 to stop ACIO BEFORE AtcPhyConfigureMode power-cycles
+                 * ATCPHY (covers both leaving USB4 and a live AppleTypeC reload where
+                 * ActivePhyMode starts at OFF while AppleUsb4 is already running). */
                 Port->ActivePhyMode = APPLE_TYPEC_MODE_OFF;
                 Port->Snapshot.ActivePhyMode = APPLE_TYPEC_MODE_OFF;
                 WdfWaitLockRelease(Ctx->Lock);
@@ -3169,10 +3348,10 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
                 }
             }
             WdfWaitLockAcquire(Ctx->DpLock, NULL);
-            NTSTATUS cfgSt = AtcPhyConfigureMode(Ctx, Port, desiredMode, flipped);
+            NTSTATUS cfgSt = AtcPhyConfigureMode(Ctx, Port, desiredMode, flipped, wantUsb2Host, desiredDpTwoLane);
             WdfWaitLockRelease(Ctx->DpLock);
             if (!NT_SUCCESS(cfgSt)) {
-                Port->ModeRetryCooldown = 20u; /* ~2s backoff so failed PHY transitions cannot starve IOCTLs */
+                Port->ModeRetryCooldown = 8u; /* ~2s backoff (8 x 250ms full ticks) so failed PHY transitions cannot starve IOCTLs */
                 Port->LastFailedDesiredMode = desiredMode;
             } else {
                 Port->ModeRetryCooldown = 0u;
@@ -3182,6 +3361,29 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
     } else {
         Port->ModeRetryCooldown = 0u;
         Port->LastFailedDesiredMode = APPLE_TYPEC_MODE_AUTO;
+        if (!Port->ProxyUsb4Only && !Port->FixedHdmi &&
+            wantUsb2Host != Port->ActiveUsb2Host) {
+            TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                      "port%u: USB2 host PHY %s (STATUS=0x%08x DS=0x%08x mode=%u)\n",
+                      Port->PortIndex, wantUsb2Host ? "ON" : "OFF",
+                      status, dataStatus, Port->ActivePhyMode);
+            WdfWaitLockAcquire(Ctx->DpLock, NULL);
+            if (Ctx->Profile != NULL && Ctx->Profile->IsT6050ComboPhy) {
+                T6050_IO_CTX ioCtx;
+                struct apple_t6050_usb_io ioOps;
+                struct apple_t6050_usb_platform plat;
+                T6050BuildPlatform(Ctx, Port, &ioCtx, &ioOps, &plat);
+                T6050EnsurePortDomains(Ctx, Port);
+                T6050SetUsb2HostState(Ctx, Port, &plat, wantUsb2Host, wantUsb2Host);
+            } else if (wantUsb2Host) {
+                AtcPhyEnsureUsb2HostOn(Ctx, Port);
+                Port->ActiveUsb2Host = TRUE;
+            } else {
+                AtcPhyUsb2PowerOff(Port);
+                Port->ActiveUsb2Host = FALSE;
+            }
+            WdfWaitLockRelease(Ctx->DpLock);
+        }
     }
 
     /* DP Alt Mode: ensure DP AUX is powered and dpxbar routed whenever DP is connected */
@@ -3318,6 +3520,10 @@ static void ResetPortAfterPowerLossLocked(PAPPLE_TYPEC_PORT_STATE port) {
     port->HpmAwake              = FALSE;
     port->ActivePhyMode         = APPLE_TYPEC_MODE_OFF;
     port->ActiveFlipped         = FALSE;
+    port->ActiveDpTwoLane       = FALSE;
+    port->ActiveUsb2Host        = FALSE;
+    port->PlugWasPresent        = FALSE;
+    port->PlugAttachQpc         = 0ULL;
     port->PipeState             = APPLE_TYPEC_PIPE_DUMMY;
     port->ReconfigCount         = 0u;
     port->ModeRetryCooldown     = 0u;
@@ -3391,23 +3597,146 @@ static void RecoverLostPortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_
     WdfWaitLockRelease(Ctx->DpLock);
 }
 
+typedef struct _APPLE_TYPEC_DP_NOTIFY_SNAP {
+    uint32_t DpConn;
+    uint32_t DpConnGen;
+    BOOLEAN  DpHpdLevel;
+    BOOLEAN  DpAuxOn;
+} APPLE_TYPEC_DP_NOTIFY_SNAP;
+
+static void SnapshotDpStatesLocked(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    APPLE_TYPEC_DP_NOTIFY_SNAP Snap[APPLE_TYPEC_MAX_PORTS])
+{
+    for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
+        Snap[i].DpConn     = Ctx->Ports[i].Snapshot.DpConn;
+        Snap[i].DpConnGen  = Ctx->Ports[i].DpConnGen;
+        Snap[i].DpHpdLevel = Ctx->Ports[i].DpHpdLevel;
+        Snap[i].DpAuxOn    = Ctx->Ports[i].DpAuxOn;
+    }
+}
+
+static uint32_t DiffDpStatesLocked(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    const APPLE_TYPEC_DP_NOTIFY_SNAP Before[APPLE_TYPEC_MAX_PORTS])
+{
+    uint32_t mask = 0u;
+    for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
+        if (Ctx->Ports[i].Snapshot.DpConn != Before[i].DpConn ||
+            Ctx->Ports[i].DpConnGen != Before[i].DpConnGen ||
+            Ctx->Ports[i].DpHpdLevel != Before[i].DpHpdLevel ||
+            Ctx->Ports[i].DpAuxOn != Before[i].DpAuxOn) {
+            mask |= (1u << i);
+        }
+    }
+    return mask;
+}
+
+/*
+ * Fast-path probe on intermediate 25 ms / 50 ms ticks:
+ * - Fixed built-in HDMI (every 25 ms): single MMIO GPIO read; triggers full
+ *   PollFixedHdmiPortLocked immediately on any HPD edge (no USB/xHCI involved).
+ * - USB-C ports (every 50 ms): read only Ace3 STATUS + DATA_STATUS (2 SPMI
+ *   reads), and ONLY accelerate events that cannot disrupt active xHCI
+ *   enumeration:
+ *     1. Cable unplug (plug 1 -> 0)
+ *     2. DP disconnect or HPD edge while DP is already active / AUX is on
+ *   Fresh USB-C plug-ins (OFF -> USB2/USB3/DP/USB4) stay on the 250 ms full
+ *   poll so multi-function USB-C hubs finish USB-PD negotiation before PHY
+ *   configuration instead of hitting transient reconfigs mid-enumeration.
+ */
+static void FastCheckPortLocked(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    PAPPLE_TYPEC_PORT_STATE Port,
+    BOOLEAN CheckUsbC)
+{
+    if (!Port->Present || Port->ModeRetryCooldown > 0u) {
+        return;
+    }
+    if (Port->FixedHdmi) {
+        if (!Port->HdmiPowerRequested || !Port->HdmiInitialSettleDone) {
+            return;
+        }
+        uint32_t cfg = 0u;
+        int hpd = SampleFixedHdmiHpd(Port, &cfg);
+        BOOLEAN hpdHigh = (hpd > 0) ? TRUE : FALSE;
+        if (hpd >= 0 && hpdHigh != Port->DpHpdLevel) {
+            PollFixedHdmiPortLocked(Ctx, Port, FALSE);
+        }
+        return;
+    }
+    if (!CheckUsbC) {
+        return;
+    }
+    if (Ctx->Profile != NULL && Ctx->Profile->IsT6050ComboPhy) {
+        return;
+    }
+    if (Port->ProxyUsb4Only && Port->ProxyGaidNeedsWake) {
+        return;
+    }
+    uint32_t status = 0u, dataStatus = 0u;
+    if (!NT_SUCCESS(Ace3ReadReg(Ctx, Port, ACE3_REG_STATUS, (uint8_t *)&status, 4))) {
+        return;
+    }
+    if (!NT_SUCCESS(Ace3ReadReg(Ctx, Port, ACE3_REG_DATA_STATUS, (uint8_t *)&dataStatus, 4))) {
+        return;
+    }
+    if (Port->ProxyUsb4Only) {
+        /* Keep Port 0 proxy USB2/USB4 tick timers strictly on 250 ms full ticks,
+         * while still reacting immediately to DP Alt Mode / HPD transitions. */
+        if (((dataStatus ^ Port->LastAceDataStatus) & (ACE3_DS_DP_CONN | ACE3_DS_HPD_LEVEL)) != 0u) {
+            PollOnePortLocked(Ctx, Port, FALSE);
+        }
+        return;
+    }
+    BOOLEAN plugNow = ((status & ACE3_STATUS_PLUG_PRESENT) != 0u);
+    BOOLEAN dpNow   = ((dataStatus & ACE3_DS_DP_CONN) != 0u);
+    BOOLEAN hpdNow  = ((dataStatus & ACE3_DS_HPD_LEVEL) != 0u);
+    BOOLEAN fastUnplug = (!plugNow && Port->Snapshot.PlugPresent != 0u);
+    BOOLEAN fastDpEdge = (Port->DpAuxOn || Port->Snapshot.DpConn != 0u) &&
+                         (!dpNow || (hpdNow != Port->DpHpdLevel));
+    if (fastUnplug || fastDpEdge) {
+        PollOnePortLocked(Ctx, Port, FALSE);
+    }
+}
+
 VOID AppleTypeCEvtPollWorkItem(WDFWORKITEM WorkItem) {
     WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
     PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(device);
+    APPLE_TYPEC_DP_NOTIFY_SNAP before[APPLE_TYPEC_MAX_PORTS];
+    uint32_t changedDpMask = 0u;
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
     if (!ctx->Stopping) {
-        ctx->PollTicks++;
-        for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
-            BOOLEAN lost = PortLinkLostLocked(ctx, &ctx->Ports[i]);
-            if (lost) {
-                RecoverLostPortLocked(ctx, &ctx->Ports[i]);
+        SnapshotDpStatesLocked(ctx, before);
+        uint32_t fastTick = ++ctx->FastPollTicks;
+        BOOLEAN forcedFull = (InterlockedExchange(&ctx->ForceFullPoll, 0) != 0);
+        BOOLEAN fullTick = forcedFull || (fastTick == 1u) || ((fastTick % 10u) == 0u);
+        BOOLEAN usbFastTick = (!fullTick) && ((fastTick % 2u) == 0u);
+
+        if (fullTick) {
+            ctx->PollTicks++;
+            for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
+                BOOLEAN lost = PortLinkLostLocked(ctx, &ctx->Ports[i]);
+                if (lost) {
+                    RecoverLostPortLocked(ctx, &ctx->Ports[i]);
+                }
+                PollOnePortLocked(ctx, &ctx->Ports[i], lost);
             }
-            PollOnePortLocked(ctx, &ctx->Ports[i], lost);
+            PollMagSafeLocked(ctx, FALSE);
+        } else {
+            for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
+                FastCheckPortLocked(ctx, &ctx->Ports[i], usbFastTick);
+            }
         }
-        PollMagSafeLocked(ctx, FALSE);
+        changedDpMask = DiffDpStatesLocked(ctx, before);
     }
     WdfWaitLockRelease(ctx->Lock);
+
+    /* Notify AppleDisplayExt outside ctx->Lock to avoid lock inversion. */
+    if (changedDpMask != 0u && ctx->DpCallbackObj != NULL) {
+        ExNotifyCallback(ctx->DpCallbackObj, (PVOID)(ULONG_PTR)changedDpMask, NULL);
+    }
 }
 
 VOID AppleTypeCEvtPollTimer(WDFTIMER Timer) {
@@ -3492,10 +3821,13 @@ VOID AppleTypeCEvtIoDeviceControl(
                 resp.DpConn       = (port->Snapshot.DpConn && port->DpAuxOn) ? 1u : 0u;
                 resp.Flipped      = port->ActiveFlipped ? 1u : 0u;
                 resp.AuxOn        = port->DpAuxOn ? 1u : 0u;
-                if (port->ActivePhyMode == APPLE_TYPEC_MODE_DP || port->FixedHdmi) {
+                if (port->FixedHdmi ||
+                    (port->ActivePhyMode == APPLE_TYPEC_MODE_DP && !port->ActiveDpTwoLane)) {
                     resp.ActivePairs = 0x3u;
                     resp.MaxLanes    = 4u;
-                } else if (port->ActivePhyMode == APPLE_TYPEC_MODE_USB3 && port->Snapshot.DpConn) {
+                } else if ((port->ActivePhyMode == APPLE_TYPEC_MODE_USB3 ||
+                            (port->ActivePhyMode == APPLE_TYPEC_MODE_DP && port->ActiveDpTwoLane)) &&
+                           port->Snapshot.DpConn) {
                     resp.ActivePairs = port->ActiveFlipped ? 0x1u : 0x2u;
                     resp.MaxLanes    = 2u;
                 }
@@ -3557,7 +3889,8 @@ VOID AppleTypeCEvtIoDeviceControl(
                         if (!port->DpAuxOn) {
                             port->DpAuxOn = AtcT8122DpAuxOn(port->Core);
                         }
-                        uint8_t pairs = (port->ActivePhyMode == APPLE_TYPEC_MODE_DP)
+                        uint8_t pairs = (port->FixedHdmi ||
+                                         (port->ActivePhyMode == APPLE_TYPEC_MODE_DP && !port->ActiveDpTwoLane))
                                             ? 0x3u
                                             : (port->ActiveFlipped ? 0x1u : 0x2u);
                         if (!AtcT8122DpLinkStart(port->Core, in->LinkRateMbps, pairs)) {
@@ -3598,7 +3931,8 @@ VOID AppleTypeCEvtIoDeviceControl(
                     PAPPLE_TYPEC_PORT_STATE port = &ctx->Ports[in->PortIndex];
                     uint8_t pairs = port->DpActivePairs;
                     if (pairs == 0u) {
-                        pairs = (port->ActivePhyMode == APPLE_TYPEC_MODE_DP)
+                        pairs = (port->FixedHdmi ||
+                                 (port->ActivePhyMode == APPLE_TYPEC_MODE_DP && !port->ActiveDpTwoLane))
                                     ? 0x3u
                                     : (port->ActiveFlipped ? 0x1u : 0x2u);
                     }
@@ -3840,9 +4174,9 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    ValidateHandoff(ctx);
-    if (!ctx->HandoffValid) {
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    NTSTATUS handoffStatus = ValidateHandoff(ctx);
+    if (!NT_SUCCESS(handoffStatus)) {
+        return handoffStatus;
     }
 
     const APPLE_TYPEC_SOC_PROFILE *prof = ctx->Profile;
@@ -4108,6 +4442,16 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
             ctx->DisplayStateHandle = NULL;
     }
 
+    if (ctx->DpCallbackObj == NULL) {
+        UNICODE_STRING dpCbName;
+        OBJECT_ATTRIBUTES dpCbOa;
+        RtlInitUnicodeString(&dpCbName, APPLE_TYPEC_DP_CALLBACK_NAME);
+        InitializeObjectAttributes(&dpCbOa, &dpCbName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        if (!NT_SUCCESS(ExCreateCallback(&ctx->DpCallbackObj, &dpCbOa, TRUE, TRUE))) {
+            ctx->DpCallbackObj = NULL;
+        }
+    }
+
     return STATUS_SUCCESS;
 }
 
@@ -4133,6 +4477,10 @@ NTSTATUS AppleTypeCEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resou
     }
     if (ctx->PollWorkItem != NULL) {
         WdfWorkItemFlush(ctx->PollWorkItem);
+    }
+    if (ctx->DpCallbackObj != NULL) {
+        ObDereferenceObject(ctx->DpCallbackObj);
+        ctx->DpCallbackObj = NULL;
     }
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
@@ -4164,6 +4512,10 @@ NTSTATUS AppleTypeCEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resou
             ExFreePoolWithTag(ctx->Ports[p].T6050FwDataSaved, APPLE_TYPEC_TAG);
             ctx->Ports[p].T6050FwDataSaved = NULL;
         }
+        ctx->Ports[p].ActiveDpTwoLane   = FALSE;
+        ctx->Ports[p].ActiveUsb2Host    = FALSE;
+        ctx->Ports[p].PlugWasPresent    = FALSE;
+        ctx->Ports[p].PlugAttachQpc     = 0ULL;
         ctx->Ports[p].T6050Usb2Active   = FALSE;
         ctx->Ports[p].T6050Usb3Prepared = FALSE;
         ctx->Ports[p].T6050CioPrepared  = FALSE;
@@ -4302,10 +4654,11 @@ NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Pre
         PollMagSafeLocked(ctx, TRUE);
     }
 
+    ctx->FastPollTicks = 0u;
     WdfWaitLockRelease(ctx->Lock);
 
     if (ctx->PollTimer != NULL && InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0) {
-        WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(100));
+        WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(25));
     }
     return STATUS_SUCCESS;
 }
@@ -4359,6 +4712,7 @@ VOID AppleTypeCEvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObjec
     UNREFERENCED_PARAMETER(AssociatedObject);
 
     if (!ctx->Stopping && ctx->PollWorkItem != NULL) {
+        InterlockedExchange(&ctx->ForceFullPoll, 1);
         WdfWorkItemEnqueue(ctx->PollWorkItem);
     }
 }
@@ -4423,7 +4777,7 @@ NTSTATUS AppleTypeCEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
         return status;
     }
 
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&timerCfg, AppleTypeCEvtPollTimer, 250);
+    WDF_TIMER_CONFIG_INIT_PERIODIC(&timerCfg, AppleTypeCEvtPollTimer, 25);
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device;
     status = WdfTimerCreate(&timerCfg, &attrs, &ctx->PollTimer);

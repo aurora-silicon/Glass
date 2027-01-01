@@ -109,41 +109,30 @@ AppleBcmWifiIsSyntheticTransport(WDFDEVICE Device)
  * supplies this six-byte value. Keep it in the service Parameters key: it is
  * machine provisioning data, not a package-wide INF default.
  */
-static BOOLEAN
-AppleBcmWifiReadProvisionedMac(UCHAR Mac[6])
+/*
+ * Resolve ProvisionedMacAddress (explicit registry override) -> live EL2 ADT
+ * (/arm-io* /wlan, /arm-io* /apcie* /pci-bridge* /{centauri-alpha,wlan}, or
+ * /chosen/mac-address-wifi0) -> STATUS_OBJECT_NAME_NOT_FOUND.
+ * Fails closed with STATUS_INVALID_PARAMETER if an explicit registry override
+ * is present but malformed, multicast, all-zero, or a placeholder.
+ */
+static NTSTATUS
+AppleBcmWifiResolveProvisionedMac(UCHAR Mac[6],
+                                  APPLE_WIFI_MAC_SOURCE *SourceOut)
 {
     DECLARE_CONST_UNICODE_STRING(valueName, L"ProvisionedMacAddress");
-    WDFKEY key;
-    ULONG actualLength = 0;
-    ULONG valueType = REG_NONE;
+    WDFKEY key = NULL;
     NTSTATUS status;
 
-    RtlZeroMemory(Mac, 6);
-    status = WdfDriverOpenParametersRegistryKey(
-        WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key);
-    if (!NT_SUCCESS(status))
-        return FALSE;
-    status = WdfRegistryQueryValue(key, &valueName, 6, Mac, &actualLength,
-                                   &valueType);
-    WdfRegistryClose(key);
-    if (!NT_SUCCESS(status) || valueType != REG_BINARY || actualLength != 6 ||
-        !AppleWifiMacIsValidUnicast(Mac)) {
-        RtlZeroMemory(Mac, 6);
-        return FALSE;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        key = NULL;
     }
-    return TRUE;
-}
-
-/*
- * Fallback when no explicit ProvisionedMacAddress registry override is set:
- * read the machine's factory Wi-Fi MAC directly from the live EL2 ADT
- * (/arm-io/wlan local-mac-address or /chosen mac-address-wifi0). Physical
- * hardware only (never called on the synthetic QEMU transport).
- */
-static BOOLEAN
-AppleBcmWifiReadLiveAdtMac(UCHAR Mac[6])
-{
-    return AppleWifiWinReadLiveAdtWifiMac(Mac);
+    status = AppleWifiWinResolveDeviceMac(key, &valueName, FALSE, Mac,
+                                          SourceOut);
+    if (key != NULL)
+        WdfRegistryClose(key);
+    return status;
 }
 
 static BOOLEAN
@@ -4275,23 +4264,32 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
          * Honor an explicit registry ProvisionedMacAddress override first, then
          * fall back to reading the factory MAC directly from the live EL2 ADT.
          */
-        context->ProvisionedMacValid =
-            AppleBcmWifiReadProvisionedMac(context->ProvisionedMac);
-        if (context->ProvisionedMacValid) {
-            WIFI_LOG(DPFLTR_INFO_LEVEL,
-                     "using registry ProvisionedMacAddress "
-                     "%02x:%02x:%02x:%02x:%02x:%02x\n",
-                     context->ProvisionedMac[0], context->ProvisionedMac[1],
-                     context->ProvisionedMac[2], context->ProvisionedMac[3],
-                     context->ProvisionedMac[4], context->ProvisionedMac[5]);
-        } else if (AppleBcmWifiReadLiveAdtMac(context->ProvisionedMac)) {
-            context->ProvisionedMacValid = TRUE;
-            WIFI_LOG(DPFLTR_INFO_LEVEL,
-                     "using live ADT Wi-Fi MAC "
-                     "%02x:%02x:%02x:%02x:%02x:%02x\n",
-                     context->ProvisionedMac[0], context->ProvisionedMac[1],
-                     context->ProvisionedMac[2], context->ProvisionedMac[3],
-                     context->ProvisionedMac[4], context->ProvisionedMac[5]);
+        {
+            APPLE_WIFI_MAC_SOURCE macSource = APPLE_WIFI_MAC_SRC_NONE;
+            NTSTATUS macStatus = AppleBcmWifiResolveProvisionedMac(
+                context->ProvisionedMac, &macSource);
+
+            if (NT_SUCCESS(macStatus)) {
+                context->ProvisionedMacValid = TRUE;
+                WIFI_LOG(DPFLTR_INFO_LEVEL,
+                         "using %s Wi-Fi MAC "
+                         "%02x:%02x:%02x:%02x:%02x:%02x\n",
+                         macSource == APPLE_WIFI_MAC_SRC_REGISTRY
+                             ? "registry ProvisionedMacAddress"
+                             : "live ADT",
+                         context->ProvisionedMac[0], context->ProvisionedMac[1],
+                         context->ProvisionedMac[2], context->ProvisionedMac[3],
+                         context->ProvisionedMac[4],
+                         context->ProvisionedMac[5]);
+            } else if (macStatus == STATUS_INVALID_PARAMETER) {
+                context->ProvisionedMacValid = FALSE;
+                WIFI_LOG(DPFLTR_ERROR_LEVEL, "%s",
+                         "registry ProvisionedMacAddress is invalid or "
+                         "multicast; refusing to fall back silently\n");
+                return STATUS_INVALID_PARAMETER;
+            } else {
+                context->ProvisionedMacValid = FALSE;
+            }
         }
         if (context->ProvisionedMacValid &&
             !RtlEqualMemory(address, context->ProvisionedMac, 6)) {
@@ -4326,6 +4324,16 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
                 return STATUS_DEVICE_DATA_ERROR;
             }
             RtlCopyMemory(address, readback, sizeof(address));
+        }
+
+        /* Never expose an all-zero, broadcast, multicast, or dummy MAC. */
+        if (!AppleWifiMacIsValidUnicast(address)) {
+            WIFI_LOG(DPFLTR_ERROR_LEVEL,
+                     "resolved radio MAC %02x:%02x:%02x:%02x:%02x:%02x is "
+                     "invalid or multicast; refusing to start adapter\n",
+                     address[0], address[1], address[2], address[3], address[4],
+                     address[5]);
+            return STATUS_DEVICE_DATA_ERROR;
         }
 
         /* The provisioned/firmware address is the PERMANENT identity; never

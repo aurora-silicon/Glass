@@ -807,6 +807,266 @@ static void test_shadow_page_digest_16k(void)
     free(page);
 }
 
+static void test_g17_primary_pool_sizing(void)
+{
+    const uint64_t gib = UINT64_C(1) << 30;
+
+    /* P2: J313 (8 GiB M1 2560x1600) keeps lean 64 MiB floor; J813 (16 GiB M5
+     * 2560x1664, ~15 GiB OS RAM after carveouts) keeps exact 128 MiB (8192
+     * pages = 32 chunks) for U20 live-update handover compatibility. */
+    check(agxw_compute_g17_primary_pool_pages(2560u, 1600u, 13u, 0x8103u, 7u * gib + (gib / 2u)) == 4096u,
+          "P2: J313 8 GiB 2560x1600 stays at 64 MiB (4096 pages)");
+    check(agxw_compute_g17_primary_pool_pages(2560u, 1664u, 17u, 0x8142u, 15u * gib) == 8192u,
+          "P2: J813 16 GiB (15 GiB OS RAM) 2560x1664 stays at 128 MiB (8192 pages)");
+    check(agxw_compute_g17_primary_pool_pages(2560u, 1664u, 17u, 0x8142u, 16u * gib) == 8192u,
+          "P2: J813 16 GiB nominal 2560x1664 stays at 128 MiB (8192 pages)");
+
+    /* P1: T6050/T6051 (M5 Pro/Max 16" 3456x2234) and T6040/T6041 (M4 Pro/Max)
+     * must scale cleanly to 384 MiB (24576 pages), never starved at 128 MiB. */
+    check(agxw_compute_g17_primary_pool_pages(3456u, 2234u, 17u, 0x6050u, 24u * gib) == 24576u,
+          "P1: T6050 M5 Pro 16\" 3456x2234 scales to 384 MiB (24576 pages)");
+    check(agxw_compute_g17_primary_pool_pages(3456u, 2234u, 17u, 0x6051u, 64u * gib) == 24576u,
+          "P1: T6051 M5 Max 16\" 3456x2234 scales to 384 MiB (24576 pages)");
+    check(agxw_compute_g17_primary_pool_pages(3024u, 1964u, 17u, 0x6050u, 24u * gib) == 24576u,
+          "P1: T6050 M5 Pro 14\" 3024x1964 scales to 384 MiB (24576 pages)");
+    check(agxw_compute_g17_primary_pool_pages(3456u, 2234u, 16u, 0x6041u, 36u * gib) == 24576u,
+          "P1: T6041 M4 Max 16\" 3456x2234 scales to 384 MiB (24576 pages)");
+    check(agxw_compute_g17_primary_pool_pages(3456u, 2234u, 18u, 0x6060u, 36u * gib) == 24576u,
+          "P1: T6060 M6 Pro 16\" 3456x2234 scales to 384 MiB (24576 pages)");
+
+    /* P3: J514s (14" M3 Pro), J516c (16" M3 Max), J804 (14" M6 G18), and
+     * 15" Air / 14" base MBP scale appropriately without regressions. */
+    check(agxw_compute_g17_primary_pool_pages(3024u, 1964u, 15u, 0x6030u, 17u * gib) == 24576u,
+          "P3: J514s M3 Pro 14\" 3024x1964 keeps 384 MiB (24576 pages)");
+    check(agxw_compute_g17_primary_pool_pages(3456u, 2234u, 15u, 0x6031u, 35u * gib) == 24576u,
+          "P3: J516c M3 Max 16\" 3456x2234 keeps 384 MiB (24576 pages)");
+    check(agxw_compute_g17_primary_pool_pages(3024u, 1964u, 18u, 0x8152u, 15u * gib) == 16384u,
+          "P3: J804 M6 G18 14\" 3024x1964 keeps 256 MiB (16384 pages)");
+    check(agxw_compute_g17_primary_pool_pages(2880u, 1864u, 17u, 0x8142u, 15u * gib) == 12288u,
+          "P3: 15\" Air 2880x1864 scales above 128 MiB to 192 MiB (12288 pages)");
+    check(agxw_compute_g17_primary_pool_pages(3024u, 1964u, 17u, 0x8142u, 15u * gib) == 12288u,
+          "P3: J704 14\" M5 3024x1964 16 GiB gets 192 MiB (12288 pages)");
+
+    /* P4: 4.5K / 5K / 6K displays scale up cleanly to 320-384 MiB. */
+    check(agxw_compute_g17_primary_pool_pages(4480u, 2520u, 16u, 0x8132u, 15u * gib) >= 20480u,
+          "P4: 4.5K iMac 4480x2520 scales to >= 320 MiB");
+    check(agxw_compute_g17_primary_pool_pages(5120u, 2880u, 17u, 0x8142u, 15u * gib) == 24576u,
+          "P4: 5K Studio Display 5120x2880 scales to 384 MiB");
+    check(agxw_compute_g17_primary_pool_pages(6016u, 3384u, 17u, 0x6050u, 64u * gib) == 24576u,
+          "P4: 6K Pro Display XDR 6016x3384 scales to 384 MiB ceiling");
+
+    /* P5: High-RAM Macs (>= 24 GiB, >= 32 GiB) get extra headroom. */
+    check(agxw_compute_g17_primary_pool_pages(2560u, 1664u, 17u, 0x8142u, 23u * gib) == 12288u,
+          "P5: 24 GiB J813 scales from 128 MiB to 192 MiB");
+    check(agxw_compute_g17_primary_pool_pages(2560u, 1664u, 17u, 0x8142u, 31u * gib) == 16384u,
+          "P5: 32 GiB base Mac scales to 256 MiB");
+    check(agxw_compute_g17_primary_pool_pages(3024u, 1964u, 17u, 0x8142u, 23u * gib) == 16384u,
+          "P5: 24 GiB J704 14\" scales to 256 MiB");
+
+    /* P6: Zero/unknown display dimensions or RAM never starve Pro/Max/G18 or return 0. */
+    check(agxw_compute_g17_primary_pool_pages(0u, 0u, 17u, 0x6050u, 36u * gib) == 24576u,
+          "P6: unknown display on T6050 Pro/Max defaults to 384 MiB");
+    check(agxw_compute_g17_primary_pool_pages(0u, 0u, 18u, 0x8152u, 15u * gib) == 16384u,
+          "P6: unknown display on G18 J804/J873 defaults to 256 MiB");
+    check(agxw_compute_g17_primary_pool_pages(0u, 0u, 17u, 0x8142u, 15u * gib) == 8192u,
+          "P6: unknown display on base M5 16 GiB defaults to 128 MiB");
+    check(agxw_compute_g17_primary_pool_pages(3456u, 2234u, 17u, 0x6050u, 0u) == 24576u,
+          "P6: unknown RAM on T6050 16\" still yields 384 MiB");
+    check(agxw_compute_g17_primary_pool_pages(2560u, 1664u, 17u, 0x8142u, 0u) == 8192u,
+          "P6: unknown RAM on J813 yields 128 MiB");
+
+    /* P7 & P8: Overflow protection, chunk alignment, ceiling clamp, and 8 GiB cap. */
+    {
+        uint32_t huge = agxw_compute_g17_primary_pool_pages(
+            UINT32_MAX, UINT32_MAX, 18u, 0x6061u, UINT64_MAX);
+        uint32_t tiny = agxw_compute_g17_primary_pool_pages(
+            640u, 480u, 13u, 0x8103u, 4u * gib);
+        uint32_t low_ram_45k = agxw_compute_g17_primary_pool_pages(
+            4480u, 2520u, 15u, 0x8122u, 8u * gib);
+
+        check(huge == AGXW_G17_PRIMARY_POOL_MAX_PAGES &&
+                  (huge % AGXW_G17_PRIMARY_POOL_CHUNK_PAGES) == 0u,
+              "P7: UINT32_MAX dimensions clamp cleanly to desktop ceiling & chunk multiple");
+        check(tiny == AGXW_G17_PRIMARY_POOL_MIN_PAGES &&
+                  (tiny % AGXW_G17_PRIMARY_POOL_CHUNK_PAGES) == 0u,
+              "P7: tiny display clamps cleanly to 64 MiB floor & chunk multiple");
+        check(low_ram_45k <= 12288u && low_ram_45k >= 4096u &&
+                  (low_ram_45k % AGXW_G17_PRIMARY_POOL_CHUNK_PAGES) == 0u,
+              "P8: 8 GiB 4.5K Mac stays within 192 MiB low-RAM safety cap");
+    }
+
+    /* P9: Monotonicity across increasing resolutions and RAM tiers. */
+    {
+        static const uint32_t dims[][2] = {
+            {1920u, 1080u}, {2560u, 1600u}, {2560u, 1664u}, {2880u, 1864u},
+            {3024u, 1964u}, {3456u, 2234u}, {4480u, 2520u}, {5120u, 2880u},
+            {6016u, 3384u},
+        };
+        static const uint64_t rams[] = {8u, 16u, 24u, 32u, 64u};
+        uint32_t prev = 0u;
+        for (size_t d = 0u; d < sizeof(dims) / sizeof(dims[0]); d++) {
+            uint32_t cur = agxw_compute_g17_primary_pool_pages(
+                dims[d][0], dims[d][1], 17u, 0x8142u, 16u * gib);
+            check(cur >= prev && cur >= AGXW_G17_PRIMARY_POOL_MIN_PAGES &&
+                      cur <= AGXW_G17_PRIMARY_POOL_MAX_PAGES &&
+                      (cur % AGXW_G17_PRIMARY_POOL_CHUNK_PAGES) == 0u,
+                  "P9: pool pages are monotonic across resolutions and chunk-aligned");
+            prev = cur;
+        }
+        prev = 0u;
+        for (size_t r = 0u; r < sizeof(rams) / sizeof(rams[0]); r++) {
+            uint32_t cur = agxw_compute_g17_primary_pool_pages(
+                2560u, 1664u, 17u, 0x8142u, rams[r] * gib);
+            check(cur >= prev && (cur % AGXW_G17_PRIMARY_POOL_CHUNK_PAGES) == 0u,
+                  "P9: pool pages are monotonic across RAM sizes");
+            prev = cur;
+        }
+    }
+}
+
+static void test_g17_primary_pool_handover(void)
+{
+    const uint32_t max_chunks = 112u; /* (24576 + 4096) / 256 */
+    const uint32_t video_pages = 4096u;
+    const uint32_t slot_chunks = 16u; /* 2 * 8 own chunks */
+    struct agxw_g17_primary_pool_plan plan;
+    uint32_t total_chunks, video_chunks, free_from;
+
+    /* No handover (hc == 0): fresh allocation, no adoption. */
+    check(agxw_plan_g17_primary_pool_handover(
+              8192u, 1, 0u, slot_chunks, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "no-handover plan succeeds");
+    check(plan.adopt_handover == 0u && plan.adopt_slots == 0u &&
+              plan.given_count == 0u && plan.desktop_chunks == 32u &&
+              plan.video_chunks == 16u && plan.total_chunks == 48u,
+          "no-handover plans fresh 32+16 chunks");
+
+    /* H1: Exact match (J813 16 GiB 0.1.994.0 -> 0.1.995.0, with and without video). */
+    check(agxw_plan_g17_primary_pool_handover(
+              8192u, 0, 32u, slot_chunks, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "H1: exact desktop match plan succeeds");
+    check(plan.adopt_handover == 1u && plan.adopt_slots == 1u &&
+              plan.given_count == 32u && plan.desktop_chunks == 32u &&
+              plan.video_chunks == 0u && plan.total_chunks == 32u,
+          "H1: exact desktop match adopts all 32 chunks + slots");
+    check(agxw_plan_g17_primary_pool_handover(
+              8192u, 1, 48u, slot_chunks, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "H1: exact desktop+video match plan succeeds");
+    check(plan.adopt_handover == 1u && plan.adopt_slots == 1u &&
+              plan.given_count == 48u && plan.desktop_chunks == 32u &&
+              plan.video_chunks == 16u && plan.total_chunks == 48u,
+          "H1: exact desktop+video match adopts all 48 chunks + slots");
+
+    /* H2: Growth on live update (0.1.994.0 hc=32 -> 0.1.995.0 48/64/96 desktop
+     * chunks on 24/32 GiB J813, J815, J704, T6050) adopts 100% of hc + slots
+     * and allocates only the delta [hc, total_chunks). */
+    check(agxw_plan_g17_primary_pool_handover(
+              12288u, 1, 32u, slot_chunks, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "H2: 24 GiB J813/J815/J704 growth 32 -> 48+16 succeeds");
+    check(plan.adopt_handover == 1u && plan.adopt_slots == 1u &&
+              plan.given_count == 32u && plan.desktop_chunks == 48u &&
+              plan.video_chunks == 16u && plan.total_chunks == 64u,
+          "H2: growth 32 -> 64 adopts all 32 handed-over chunks + slots");
+    check(agxw_plan_g17_primary_pool_handover(
+              24576u, 1, 32u, slot_chunks, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "H2: T6050 16\" growth 32 -> 96+16 succeeds");
+    check(plan.adopt_handover == 1u && plan.adopt_slots == 1u &&
+              plan.given_count == 32u && plan.desktop_chunks == 96u &&
+              plan.video_chunks == 16u && plan.total_chunks == 112u,
+          "H2: T6050 growth 32 -> 112 adopts all 32 handed-over chunks + slots");
+    check(agxw_plan_g17_primary_pool_handover(
+              12288u, 1, 48u, 0u, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "H2: growth 48 -> 48+16 without slots succeeds");
+    check(plan.adopt_handover == 1u && plan.adopt_slots == 0u &&
+              plan.given_count == 48u && plan.desktop_chunks == 48u &&
+              plan.video_chunks == 16u && plan.total_chunks == 64u,
+          "H2: growth 48 -> 64 adopts all 48 chunks and leaves adopt_slots=0");
+
+    /* H3: Shrink / downgrade (hc > desired_total) adopts ALL hc chunks without leak. */
+    check(agxw_plan_g17_primary_pool_handover(
+              8192u, 0, 96u, slot_chunks, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "H3: shrink 96 -> 32 (video off) succeeds");
+    check(plan.adopt_handover == 1u && plan.adopt_slots == 1u &&
+              plan.given_count == 96u && plan.total_chunks == 96u &&
+              plan.desktop_chunks == 96u && plan.video_chunks == 0u,
+          "H3: shrink adopts all 96 chunks into desktop with zero leak");
+    check(agxw_plan_g17_primary_pool_handover(
+              8192u, 1, 96u, slot_chunks, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "H3: shrink 96 -> 32+16 (video on) succeeds");
+    check(plan.adopt_handover == 1u && plan.adopt_slots == 1u &&
+              plan.given_count == 96u && plan.total_chunks == 96u &&
+              plan.desktop_chunks == 80u && plan.video_chunks == 16u,
+          "H3: shrink with video on splits 96 into 80 desktop + 16 video");
+    check(agxw_plan_g17_primary_pool_handover(
+              8192u, 0, 112u, slot_chunks, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "H3: max-ceiling shrink 112 -> 32 succeeds");
+    check(plan.adopt_handover == 1u && plan.given_count == 112u &&
+              plan.total_chunks == 112u && plan.desktop_chunks == 112u &&
+              plan.video_chunks == 0u,
+          "H3: max-ceiling 112 chunks adopted without exceeding AGXW_G17_PRIMARY_CHUNKS_MAX");
+    check(agxw_plan_g17_primary_pool_handover(
+              8192u, 0, 48u, slot_chunks, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "H3: video-disabled handover (hc=48, desired=32+0) succeeds");
+    check(plan.adopt_handover == 1u && plan.given_count == 48u &&
+              plan.total_chunks == 48u && plan.desktop_chunks == 48u &&
+              plan.video_chunks == 0u,
+          "H3: video-disabled handover keeps all 48 chunks without orphaning 16");
+
+    /* H4: Out-of-bounds handover count (> max_chunks) refused cleanly. */
+    check(agxw_plan_g17_primary_pool_handover(
+              8192u, 1, 113u, slot_chunks, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "H4: hc > max_chunks falls back to fresh allocation without overrun");
+    check(plan.adopt_handover == 0u && plan.adopt_slots == 0u &&
+              plan.given_count == 0u && plan.desktop_chunks == 32u &&
+              plan.video_chunks == 16u && plan.total_chunks == 48u,
+          "H4: hc == 113 rejected, fresh 32+16 planned");
+
+    /* H6: Growth OOM during desktop expansion gracefully falls back to given_count. */
+    total_chunks = 64u;
+    video_chunks = 16u;
+    free_from = 0u;
+    check(agxw_g17_primary_pool_handle_alloc_oom(
+              40u, 48u, 32u, &total_chunks, &video_chunks, &free_from) == 1,
+          "H6: desktop growth OOM at chunk 40 after hc=32 recovers gracefully");
+    check(free_from == 32u && total_chunks == 32u && video_chunks == 0u,
+          "H6: frees [32,40) only, keeps all 32 handed-over chunks, clears video share");
+
+    /* H5: Video-share OOM after desktop already grown keeps full desktop. */
+    total_chunks = 64u;
+    video_chunks = 16u;
+    free_from = 0u;
+    check(agxw_g17_primary_pool_handle_alloc_oom(
+              52u, 48u, 32u, &total_chunks, &video_chunks, &free_from) == 1,
+          "H5: video OOM at chunk 52 after desktop=48 recovers gracefully");
+    check(free_from == 48u && total_chunks == 48u && video_chunks == 0u,
+          "H5: frees [48,52) only, keeps full 48 desktop chunks, clears video share");
+
+    /* H5b: Video-share OOM when given_count > desktop_chunks never orphans handed-over chunks. */
+    total_chunks = 48u;
+    video_chunks = 16u;
+    free_from = 0u;
+    check(agxw_g17_primary_pool_handle_alloc_oom(
+              44u, 32u, 40u, &total_chunks, &video_chunks, &free_from) == 1,
+          "H5: video OOM with given_count > desktop_chunks preserves all given_count");
+    check(free_from == 40u && total_chunks == 40u && video_chunks == 0u,
+          "H5: frees [40,44) only, keeps all 40 handed-over chunks");
+
+    /* H7: Unrecoverable cases: no handover desktop OOM, tiny handover (< 16 chunks),
+     * or NULL handed-over slot (failed_chunk < given_count). */
+    total_chunks = 48u;
+    video_chunks = 16u;
+    free_from = 0u;
+    check(agxw_g17_primary_pool_handle_alloc_oom(
+              20u, 32u, 0u, &total_chunks, &video_chunks, &free_from) == 0,
+          "H7: fresh desktop OOM without handover is unrecoverable");
+    check(agxw_g17_primary_pool_handle_alloc_oom(
+              14u, 32u, 8u, &total_chunks, &video_chunks, &free_from) == 0,
+          "H7: OOM with undersized handover (< 16 chunks / 64 MiB) is unrecoverable");
+    check(agxw_g17_primary_pool_handle_alloc_oom(
+              10u, 32u, 32u, &total_chunks, &video_chunks, &free_from) == 0,
+          "H7: NULL handed-over pointer (failed_chunk < given_count) is unrecoverable");
+}
+
 int main(void)
 {
     test_native_page_span();
@@ -822,6 +1082,8 @@ int main(void)
     test_malformed_requests();
     test_standard_readiness();
     test_g17_local_placement();
+    test_g17_primary_pool_sizing();
+    test_g17_primary_pool_handover();
 
     printf("agxw-memory: OK (%d checks)\n", g_checks);
     return 0;

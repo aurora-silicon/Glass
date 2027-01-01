@@ -629,8 +629,11 @@ int asi_dcpep_swap_start_v13_5_response_parse(
     const uint8_t *response, size_t response_size, uint32_t *swap_id,
     uint32_t *ret);
 
-/* True only for supported ProMotion geometries at the selected 120 Hz mode.
- * This is the policy gate used by Display before setting A408 fields. */
+/* True for any valid non-zero panel geometry running at an exact 120 Hz
+ * ProMotion fixed-rate mode (used as the fallback policy gate before setting
+ * A408 per-swap timestamps when no TimingElements catalog mode is active). */
+bool asi_dcpep_uses_timestamps(uint32_t width, uint32_t height,
+                               uint32_t refresh_hz);
 bool asi_dcpep_j414s_uses_timestamps(uint32_t width, uint32_t height,
                                        uint32_t refresh_hz);
 

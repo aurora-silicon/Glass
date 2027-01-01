@@ -10,17 +10,30 @@ outside M1 passes; the M1 cases' failures are listed).
 
 Cases:
 
-- `shutdown_d3_*` (`PowerActionShutdown`, `PowerActionShutdownReset`,
-  `PowerActionShutdownOff`): monitor D3 then adapter D3 on a started unified
-  owner (with T8142 hardware-pinned always-on `PMGR_GPX` modelled on
-  `ShutdownReset`). Verifies actual `AgxwSetPowerState` -> `AgxwG17RenderSuspend`
-  -> `AgxwG17SessionSuspendGpuOffLocked` -> `agxw_g17_boot_gpu_off`
-  (`agx3_boot_gpu_off`) -> `stop_confirm` -> `AgxwG17OnPowerState(0)` ->
-  `power_off_domain(PMGR_GFX/GPX)`: strict SError-safe ordering (ASC halt ->
-  IRQ silence -> HW I2A FIFO drain on both roles -> `G17IrqArmed = 0` ->
-  `PMGR_GFX` off), zero post-power-off GFX/GFX1 MMIO touches, zero G14 touches,
-  cold re-invocation safety, and hard-shutdown poisoning vs Fast Startup
-  unpoisoned resume state.
+- `shutdown_d3_*` sends monitor D3 followed by adapter D3 through
+  `AgxwSetPowerState`, `AgxwG17RenderSuspend` and `AgxwG17SessionSuspendLocked`.
+  When boot observed a hardware-pinned GPX domain (`PMGR_GPX` ACTIVE while
+  `PMGR_GFX` was PWRGATE, as on J813 and J704), a restart must confirm halt
+  of both firmware CPUs and keep the mailbox powered with the interrupt
+  handler in discard mode until platform reset. A final receive on a disarmed
+  level interrupt can otherwise stall restart. When boot observed `PMGR_GPX`
+  gated (the T6050 restart case), restart still requires a full power cut.
+- The restart readback cases delay GFX1 beyond the first deadline, inject
+  a prior fault that already issued STOP, and hold GFX1 running past both
+  deadlines. They verify one STOP sequence per CPU, the bounded readback,
+  synchronous reads only after confirmed halt, and final DMA quiescence.
+  If halt remains unconfirmed or the render queue stays busy, a terminal
+  restart on a retained-mailbox session still stops polling and keeps a live
+  receiver in discard mode. It leaves power and firmware memory alone. A
+  previously disarmed receiver on a lost GPU stays disarmed.
+- The restart receive cases leave messages in both hardware FIFOs with no
+  further interrupts. They run the driver's synchronized drain against
+  modeled registers, including two busy responses and a closed callback
+  boundary. A closed boundary must never lead to unsynchronized reads.
+- Ordinary shutdown and Fast Startup must halt the ASCs, silence and drain
+  both hardware FIFOs, disarm interrupts and then gate GFX. The workflow
+  checks that a second power-off notification avoids mailbox MMIO and that
+  only terminal shutdown poisons the queues.
 - `sleep_d3_hibernate`, `warm_d3_none`, `shutdown_off_gpu_off_fails`: Hibernate
   powers GPU off without poisoning; warm runtime D3 (`PowerActionNone`)
   suspends render without halting ASC, disarming IRQs, or cutting `PMGR_GFX`;
@@ -42,6 +55,18 @@ Cases:
 - `remove_after_success_unchanged`, `stop_stage1_busy_keeps_pin`, `a5_*`,
   `kept_*`: retained unified stop, A5 kept exits, post-remove dxgkrnl boundary,
   and `SetPowerState` on a kept context touching zero hardware.
+- `handover_*`: a driver update without a restart
+  (`drivers/AppleAgxWddm/FAILURE-MODES-live-update.md`). `handover_twice`: Stop
+  and Remove leave the GPU firmware running with its interrupts, the next
+  driver starts from the record, and the same again. `handover_worker_stuck`,
+  `handover_hold_refused`, `handover_flip_busy`: no record, the firmware is
+  stopped as without an update, and the next driver asks for a restart.
+  `handover_report_*`: finished work that is not reported to Windows yet is
+  waited for, 1 s at most, also after work that took long.
+  `handover_start_refused` and `handover_*_fail(s)`: the next driver cannot
+  start; it keeps what the interrupt routines still use. The record itself, the
+  sessions and the job have their own tests in `common/display` and
+  `drivers/AppleAgxWddm/tests`; here they are modelled.
 
 Results are not kept in the tree; the receipt (`result.json` sha256) goes in
 the note that cites the run.

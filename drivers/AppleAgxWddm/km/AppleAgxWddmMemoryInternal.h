@@ -203,6 +203,9 @@ struct _AGXW_ALLOCATION {
      * AllocationList across thousands of non-primary allocations. */
     struct _AGXW_ALLOCATION *PrimaryPrev;
     struct _AGXW_ALLOCATION *PrimaryNext;
+    /* A direct-scanout 4:2:0 picture (core/agxw_video_plane.h). Fixed at
+     * creation, before the pages are leased. */
+    BOOLEAN VideoPicture;
 };
 
 typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
@@ -257,6 +260,7 @@ typedef struct _AGXW_ALLOCATION_FALLBACK_BLOCK {
     MEMORY_CACHING_TYPE PoolCacheType;
     BOOLEAN PoolLeaseActive;
     BOOLEAN G17PrimaryLease;
+    BOOLEAN G17PrimaryVideo; /* the lease counts for the video share */
     ULONG *G17PrimaryIndices;
     AGXW_ALLOCATION_FALLBACK_RECORD Records[ANYSIZE_ARRAY];
 } AGXW_ALLOCATION_FALLBACK_BLOCK,
@@ -302,14 +306,25 @@ struct agxw_aperture_resolve_diag {
 #include "agxw_unified_snapshot_copy.h" /* the pool keeps fix (b)'s copy record */
 #include "agxw_unified_snapshot_slot.h" /* and U1a's slot record */
 #include "agxw_unified_refill_origin.h" /* and the origin counter's record */
-#define AGXW_G17_PRIMARY_PAGES_J313 4096u  /* 64 MiB: lean for 8 GiB J313 (2560x1600) */
-#define AGXW_G17_PRIMARY_PAGES_J813 8192u
-#define AGXW_G17_PRIMARY_PAGES_J514S 24576u /* 384 MiB: fits DWM + dual-display + fullscreen 3024x1964 games */
-#define AGXW_G17_PRIMARY_PAGES_G18 16384u /* 256 MiB: fits DWM + fullscreen 3024x1964 games on G18 */
-#define AGXW_G17_PRIMARY_PAGES_J516C 24576u /* 384 MiB: fits DWM + fullscreen 3456x2234 games */
-#define AGXW_G17_PRIMARY_PAGES_MAX AGXW_G17_PRIMARY_PAGES_J516C
+/* Desktop pool sizing is computed dynamically at init by
+ * agxw_compute_g17_primary_pool_pages() within [64 MiB, 384 MiB].
+ * Keep AGXW_G17_PRIMARY_PAGES_J516C as the handover-v3 desktop ceiling alias
+ * so AGXW_G17_PRIMARY_CHUNKS_MAX in handover-layout.json stays unchanged. */
+#define AGXW_G17_PRIMARY_PAGES_J516C 24576u /* 384 MiB: desktop pool ceiling */
+/* What a video on its own display layer may use, on top of the desktop's
+ * pages (FAILURE-MODES-video-plane.md P12). 64 MiB: five 4K NV12 buffers. */
+#define AGXW_G17_PRIMARY_PAGES_VIDEO 4096u
+#define AGXW_G17_PRIMARY_PAGES_MAX \
+    (AGXW_G17_PRIMARY_PAGES_J516C + AGXW_G17_PRIMARY_PAGES_VIDEO)
 #define AGXW_G17_PRIMARY_CHUNK_PAGES 256u
 #define AGXW_G17_PRIMARY_CHUNKS_MAX (AGXW_G17_PRIMARY_PAGES_MAX / AGXW_G17_PRIMARY_CHUNK_PAGES)
+_Static_assert(AGXW_G17_PRIMARY_POOL_MIN_PAGES + AGXW_G17_PRIMARY_PAGES_VIDEO <= AGXW_G17_PRIMARY_PAGES_MAX &&
+               AGXW_G17_PRIMARY_POOL_MAX_PAGES + AGXW_G17_PRIMARY_PAGES_VIDEO <= AGXW_G17_PRIMARY_PAGES_MAX &&
+               AGXW_G17_PRIMARY_POOL_CHUNK_PAGES == AGXW_G17_PRIMARY_CHUNK_PAGES &&
+               AGXW_G17_PRIMARY_POOL_PAGE_BYTES == NTASI_AGX_BO_UAT_PAGE_SIZE &&
+               (AGXW_G17_PRIMARY_POOL_MIN_PAGES % AGXW_G17_PRIMARY_CHUNK_PAGES) == 0u &&
+               (AGXW_G17_PRIMARY_POOL_MAX_PAGES % AGXW_G17_PRIMARY_CHUNK_PAGES) == 0u,
+               "every pool fits its arrays, here and in a hand-over");
 #define AGXW_G17_PRIMARY_CHUNK_BYTES ((AGXW_G17_PRIMARY_CHUNK_PAGES + 1u) * NTASI_AGX_BO_UAT_PAGE_SIZE)
 #define AGXW_G17_STANDARD_SNAPSHOT_MAX_PAGES 2048u /* one DCP 32 MiB window */
 /* U1a (0.20.3.0) mode 1: each slot's own write-combined chunks, the pool's
@@ -376,6 +391,12 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
     ULONG LeaseSuccessCount;
     ULONG LeaseReleaseCount;
     ULONG NonContiguousLeaseCount;
+    /* The part of TotalPages that only video pictures may use, and no more
+     * than it. Zero with the switch off. */
+    ULONG VideoShare;
+    ULONG VideoLeased;
+    ULONG VideoPeak;
+    ULONG VideoRefused;
     AGXW_STANDARD_SNAPSHOT Snapshots[2];
     uint64_t SnapshotSerial;
     /* Fix (b) visibility (AgxwSnapshotCopyV1), under DeviceLock. */

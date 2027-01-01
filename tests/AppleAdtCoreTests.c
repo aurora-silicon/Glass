@@ -761,6 +761,98 @@ static void verify_n1_reset_discovery(void)
     puts("ADT dynamic N1 function-reset discovery: 7/7 cases passed");
 }
 
+static int noop_cb(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx)
+{
+    (void)path;
+    (void)pathLen;
+    (void)depth;
+    (void)propName;
+    (void)propVal;
+    (void)propSize;
+    (void)propRawSize;
+    (void)userCtx;
+    return 1;
+}
+
+static void verify_walk_bounds_and_negative_controls(void)
+{
+    uint8_t small[256];
+    memset(small, 0, sizeof(small));
+
+    /* NULL / undersized / NULL callback rejected cleanly. */
+    assert(AppleAdtWalkProps(NULL, 64u, noop_cb, NULL) == 0);
+    assert(AppleAdtWalkProps(small, 0u, noop_cb, NULL) == 0);
+    assert(AppleAdtWalkProps(small, 7u, noop_cb, NULL) == 0);
+    assert(AppleAdtWalkProps(small, 64u, NULL, NULL) == 0);
+
+    /* Excessive nProps (> 512) and nChildren (> 512) rejected cleanly. */
+    {
+        struct tree t = {0};
+        node(&t, 513u, 0u);
+        assert(AppleAdtWalkProps(t.bytes, sizeof(t.bytes), noop_cb, NULL) == 0);
+
+        memset(&t, 0, sizeof(t));
+        node(&t, 1u, 513u);
+        prop(&t, "name", "device-tree", sizeof("device-tree"));
+        assert(AppleAdtWalkProps(t.bytes, sizeof(t.bytes), noop_cb, NULL) == 0);
+    }
+
+    /* Non-device-tree root node rejected. */
+    {
+        struct tree t = {0};
+        node(&t, 1u, 0u);
+        prop(&t, "name", "not-root", sizeof("not-root"));
+        assert(AppleAdtWalkProps(t.bytes, t.length, noop_cb, NULL) == 0);
+    }
+
+    /* Excessive nesting depth (>= APPLE_ADT_MAX_DEPTH) rejected cleanly. */
+    {
+        struct tree t = {0};
+        for (uint32_t d = 0u; d <= APPLE_ADT_MAX_DEPTH; ++d) {
+            node(&t, 1u, d < APPLE_ADT_MAX_DEPTH ? 1u : 0u);
+            prop(&t, "name", d == 0u ? "device-tree" : "n",
+                 d == 0u ? (uint32_t)sizeof("device-tree") : 2u);
+        }
+        assert(AppleAdtWalkProps(t.bytes, t.length, noop_cb, NULL) == 0);
+    }
+
+    /*
+     * Crafted property length 0x7fffffff / 0xffffffff (pAligned = 0x80000000)
+     * with both small and near-UINT32_MAX buffer size bounds must fail closed
+     * without 32-bit addition wraparound or OOB reads.
+     */
+    {
+        struct tree t = {0};
+        node(&t, 1u, 0u);
+        memcpy(t.bytes + t.length, "name", 4u);
+        t.length += 32u;
+        u32(&t, 0x7fffffffu);
+        assert(AppleAdtWalkProps(t.bytes, t.length, noop_cb, NULL) == 0);
+        assert(AppleAdtWalkProps(t.bytes, 0x80000010u, noop_cb, NULL) == 0);
+
+        /* High bit 31 set (0xffffffff -> masked to 0x7fffffff, pAligned = 0x80000000). */
+        t.length -= 4u;
+        u32(&t, 0xffffffffu);
+        assert(AppleAdtWalkProps(t.bytes, t.length, noop_cb, NULL) == 0);
+        assert(AppleAdtWalkProps(t.bytes, 0x80000010u, noop_cb, NULL) == 0);
+    }
+
+    /* Unknown chips fall back to APPLE_ADT_MAP_BYTES_DEFAULT. */
+    assert(AppleAdtMapBytesForChip(0u) == APPLE_ADT_MAP_BYTES_DEFAULT);
+    assert(AppleAdtMapBytesForChip(0x1234u) == APPLE_ADT_MAP_BYTES_DEFAULT);
+    assert(AppleAdtMapBytesForChip(0xFFFFu) == APPLE_ADT_MAP_BYTES_DEFAULT);
+
+    puts("ADT walker bounds & negative controls: PASS");
+}
+
 int main(void)
 {
     static const char list[] = "other\0arm-io,t8112";
@@ -794,6 +886,7 @@ int main(void)
     verify_sdxc_dart_discovery();
     verify_gpu_profile_selection();
     verify_n1_reset_discovery();
+    verify_walk_bounds_and_negative_controls();
     assert(AppleAdtMapBytesForChip(0x8103u) == APPLE_ADT_MAP_BYTES_M1);
     assert(AppleAdtMapBytesForChip(0x6000u) == APPLE_ADT_MAP_BYTES_DEFAULT);
     assert(AppleAdtMapBytesForChip(0x6001u) == APPLE_ADT_MAP_BYTES_DEFAULT);

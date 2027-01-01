@@ -55,7 +55,7 @@ static const struct apple_pmp_soc_profile g_soc_profiles[] = {
     { 0x6021u, "t6021", false, 36u, false, false, false, false, true,  false, false, true,  true,  true,  false, 3u, 3u, 0u, false, APPLE_PMP_AGX_T602X_RTKIT_VOTE },
     { 0x6022u, "t6022", false, 36u, false, false, false, false, true,  false, false, true,  true,  true,  false, 3u, 3u, 0u, false, APPLE_PMP_AGX_T602X_RTKIT_VOTE },
     /* M3 (T8122) */
-    { 0x8122u, "t8122", false, 36u, false, false, false, false, true,  false, false, true,  false, false, true,  2u, 4u, 0u, false, APPLE_PMP_AGX_GENERIC_PTD },
+    { 0x8122u, "t8122", false, 36u, false, false, false, false, true,  false, false, true,  false, false, true,  2u, 4u, 2u, false, APPLE_PMP_AGX_GENERIC_PTD },
     /* M3 Pro (T6030) */
     { 0x6030u, "t6030", false, 42u, false, false, true,  true,  false, false, false, true,  false, false, true,  2u, 4u, 2u, true,  APPLE_PMP_AGX_T6030_RTKIT_AND_PTD },
     /* M3 Max / Ultra (T6031 / T6034 / T6032) */
@@ -81,11 +81,6 @@ static const struct apple_pmp_soc_profile g_soc_profiles[] = {
     { 0x8152u, "t8152", false, 42u, true,  true,  false, false, true,  false, true,  false, false, false, false, 0u, 0u, 2u, true,  APPLE_PMP_AGX_GENERIC_PTD },
 };
 
-static const struct apple_pmp_soc_profile g_generic_fallback = {
-    0u, "generic-pmp-v2", false, 42u, false, true, false, false, true, false, true,
-    false, false, false, false, 0u, 0u, 2u, true, APPLE_PMP_AGX_GENERIC_PTD
-};
-
 const struct apple_pmp_soc_profile *apple_pmp_lookup_profile(uint32_t chip_id)
 {
     size_t i;
@@ -94,7 +89,7 @@ const struct apple_pmp_soc_profile *apple_pmp_lookup_profile(uint32_t chip_id)
         if (g_soc_profiles[i].chip_id == chip_id)
             return &g_soc_profiles[i];
     }
-    return &g_generic_fallback;
+    return NULL;
 }
 
 void apple_pmp_protocol_init(struct apple_pmp_protocol *proto,
@@ -402,7 +397,7 @@ int apple_pmp_protocol_handle_ep20(struct apple_pmp_protocol *proto, uint64_t ms
     uint64_t reply = 0;
     int rc = 0;
 
-    if (proto == NULL)
+    if (proto == NULL || proto->profile == NULL)
         return -1;
     if (proto->profile->pmp_v1)
         return handle_v1_ep20(proto, msg);
@@ -470,7 +465,7 @@ int apple_pmp_protocol_set_device_power(struct apple_pmp_protocol *proto,
     uint32_t i;
     int rc;
 
-    if (proto == NULL || proto->rtkit == NULL || proto->profile->pmp_v1)
+    if (proto == NULL || proto->rtkit == NULL || proto->profile == NULL || proto->profile->pmp_v1)
         return -1;
     if (proto->pwr_cmd_failed || proto->pwr_cmd_in_flight)
         return -5;

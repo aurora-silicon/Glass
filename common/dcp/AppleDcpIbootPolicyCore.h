@@ -31,9 +31,19 @@ int asi_dcp_iboot_select_timing(
     uint32_t height, uint32_t target_fps,
     uint8_t selected[ASI_DCP_TIMING_MODE_SIZE], uint32_t *selected_fps);
 
-/* Return 120 Hz for the supported 14- and 16-inch ProMotion geometries,
- * or 60 Hz for other surfaces. The fallback keeps this policy safe
- * for external/future display paths that reuse the selector. */
+/* Derive the target DCP refresh rate (16.16 fps) dynamically from the
+ * firmware-advertised TimingModes payload for the active width x height.
+ * When prefer_high_refresh is true and the panel advertises a ~120 Hz mode
+ * (or higher native rate) for width x height, returns that target rate;
+ * otherwise returns 60 Hz when advertised, or the highest valid native rate
+ * for width x height (falling back to 60 << 16 on absent/unmatched payloads). */
+uint32_t asi_dcp_target_fps_from_modes(
+    const uint8_t *payload, size_t payload_size, uint32_t width,
+    uint32_t height, bool prefer_high_refresh);
+
+/* Legacy geometry-only fallback when no TimingModes payload is available.
+ * Prefer asi_dcp_target_fps_from_modes() whenever firmware timing modes have
+ * been queried. */
 uint32_t asi_dcp_target_fps_16_16(uint32_t width, uint32_t height);
 
 /* Match m1n1's valid / <=32bpp / bpp / lower-enum preference ordering and

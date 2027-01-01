@@ -1642,10 +1642,13 @@ static NTSTATUS AppleDisplayIomfbClientBringUp(
         &Platform->Iomfb, ASI_DCP_IOMFB_FW_V13_5, &AppleDisplayIomfbOps,
         Platform, Regs, 5u, 4u, APPLE_DISPLAY_IOMFB_BW_SCRATCH_OFFSET, true);
     if (CoreStatus == ASI_DCP_IOMFB_OK) {
+        asi_dcp_iomfb_client_set_active_size(
+            &Platform->Iomfb, Platform->SurfaceWidth, Platform->SurfaceHeight);
         Platform->Iomfb.panel_16 = asi_disp_is_j416s_size(
-            Platform->SurfaceWidth, Platform->SurfaceHeight);
+            Platform->SurfaceWidth, Platform->SurfaceHeight) ? 1u : 0u;
         Platform->Iomfb.notch_cropped =
-            Platform->SurfaceHeight == ASI_DISP_J416S_NOTCH_CROPPED_HEIGHT;
+            Platform->SurfaceHeight == ASI_DISP_J416S_NOTCH_CROPPED_HEIGHT
+                ? 1u : 0u;
     }
     if (CoreStatus != ASI_DCP_IOMFB_OK) {
         ExFreePoolWithTag(Platform->IomfbMappings,
@@ -5274,12 +5277,10 @@ static NTSTATUS AppleDisplayIbootGetSelectedMode(
         return STATUS_DEVICE_PROTOCOL_ERROR;
     }
     if (Timing) {
-        uint32_t TargetFps = Platform->IomfbClientOpen &&
-                                     Platform->Fixed120Enabled
-                                 ? asi_dcp_target_fps_16_16(
-                                       Platform->SurfaceWidth,
-                                       Platform->SurfaceHeight)
-                                 : (60u << 16);
+        uint32_t TargetFps = asi_dcp_target_fps_from_modes(
+            Payload, PayloadSize, Platform->SurfaceWidth,
+            Platform->SurfaceHeight,
+            Platform->IomfbClientOpen && Platform->Fixed120Enabled);
         uint32_t SelectedFps = 0;
 
         PolicyStatus = asi_dcp_iboot_select_timing(

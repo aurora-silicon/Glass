@@ -97,7 +97,7 @@ static int cycle(struct cen_pcie *p,int (*reset_held)(void *));
 int cen_pcie_init(struct cen_pcie *p,const struct cen_pcie_io *io) {
     uint32_t id,link;uint16_t exp;
     if(!p || !io || !io->read || !io->write || !io->delay_us || p->ready)return -1;
-    p->io=*io;p->step=1;p->msi_multi=0;
+    p->io=*io;p->step=1;p->msi_multi=0;p->irq_on=0;p->link_power=0;p->link_ltr=0;
     if(rd(p,CEN_ECAM,3,0,4,&id))return -1;p->last=id;
     if((id&0xffff)!=0x106b || (id>>16)<0x1000 || (id>>16)>0x10ff)return -1;
     p->step=2;if(rd(p,CEN_PAD,0,0,4,&p->pad) || (p->pad&(1u<<21)))return -1;
@@ -140,6 +140,130 @@ int cen_pcie_init(struct cen_pcie *p,const struct cen_pcie_io *io) {
     p->step=5;if(checked_write(p,3,4,2,0,7) || bridge_open(p) || assign(p,0))return -1;
     p->step=6;p->ready=1;return 0;
 }
+/* First extended capability with this ID, 0 when there is none. Bounded: a
+ * chain that loops or leaves configuration space is an error. */
+static int ext_cap(struct cen_pcie *p,unsigned f,unsigned id,uint16_t *out) {
+    uint32_t at=0x100,v;unsigned n;*out=0;
+    for(n=0;at && n<(0x1000-0x100)/8;n++) {
+        if(at<0x100 || at>0xff0 || (at&3) || rd(p,CEN_ECAM,f,at,4,&v))return -1;
+        if(!v || v==UINT32_MAX)return n?-1:0;
+        if((v&0xffff)==id){*out=(uint16_t)at;return 0;}
+        at=v>>20;
+    }
+    return at?-1:0;
+}
+/* One field of a register, required to read back. */
+static int field(struct cen_pcie *p,unsigned f,uint32_t r,unsigned n,uint32_t mask,uint32_t v) {
+    uint32_t old;
+    return rd(p,CEN_ECAM,f,r,n,&old) || checked_write(p,f,r,n,(old&~mask)|v,mask)?-1:0;
+}
+/* T_POWER_ON of one side; its fourth scale is reserved, see link_power_on. */
+static unsigned power_on_us(uint32_t caps) {
+    static const unsigned scale[]={2,10,100,0};
+    return ((caps>>19)&31)*scale[(caps>>16)&3];
+}
+/* LTR_L1.2_THRESHOLD, value and scale fields of L1SS Control 1, rounded up. */
+static uint32_t l12_threshold(unsigned us) {
+    uint64_t ns=(uint64_t)us*1000,unit=1;unsigned scale=0;
+    while(scale<5 && ns>0x3ff*unit){unit*=32;scale++;}
+    ns=(ns+unit-1)/unit;return (uint32_t)(ns>0x3ff?0x3ff:ns)<<16 | (uint32_t)scale<<29;
+}
+/* Off, endpoint before root (PCIe 7.5.3.7), L1 before its substates (5.5.4).
+ * Every register is tried even when one fails, and link_power then stays set
+ * so the next reset tries again. Function 3 comes last. */
+static int link_power_off(struct cen_pcie *p) {
+    unsigned f;int bad=0;
+    for(f=0;f<4;f++)if(p->link_exp[f])bad|=field(p,f,p->link_exp[f]+0x10u,2,f==3?3:0x103,0);
+    if(p->link_l1ss[0])bad|=field(p,0,p->link_l1ss[0]+8u,4,0xf,0);
+    if(p->link_l1ss[1])bad|=field(p,3,p->link_l1ss[1]+8u,4,0xf,0);
+    /* The endpoint stops reporting before the port stops listening. */
+    if((p->link_ltr&1) && p->link_exp[0])bad|=field(p,0,p->link_exp[0]+0x28u,2,0x400,0);
+    if((p->link_ltr&8) && p->link_exp[3])bad|=field(p,3,p->link_exp[3]+0x28u,2,0x400,0);
+    if(!bad)p->link_ltr=0;
+    p->link_power=bad?p->link_power|CEN_LINK_L1:0;return bad?-1:0;
+}
+/* One endpoint function's share of link_power. */
+static int link_function(struct cen_pcie *p,unsigned f) {
+    uint16_t exp=p->link_exp[f];
+    if(!exp)return 0;
+    if((p->link_ltr&(1u<<f)) && field(p,f,exp+0x28u,2,0x400,0x400))return -1;
+    return field(p,f,exp+0x10u,2,0x103,p->link_power&CEN_LINK_CLOCK?0x102:2);
+}
+static int link_power_on(struct cen_pcie *p) {
+    uint32_t v,id,link[2]={0},caps[2],latency=0,accept=UINT32_MAX,ctl2,common;unsigned f,state,ltr=0,clock=1,us;
+    uint16_t link_exp[4]={0},link_l1ss[2]={0};
+    /* Every present function and the root port: L1 is a property of the link. */
+    for(f=0;f<4;f++) {
+        uint16_t exp;
+        if(rd(p,CEN_ECAM,f,0,4,&id))return -1;
+        if(f && f<3 && (id&0xffff)==0xffff)continue;
+        if((f<3 && identify(p,f)) || cap(p,f,0x10,&exp) || !exp || exp>0xd4)return -1;
+        if(rd(p,CEN_ECAM,f,exp+0xcu,4,&v))return -1;
+        if(!(v&0x800))return 1;
+        link[f==3]=v;us=(v>>15)&7;us=us==7?65:1u<<us;if(us>latency)latency=us;
+        if(f<3 && !(v&(1u<<18)))clock=0;
+        if(rd(p,CEN_ECAM,f,exp+4u,4,&v))return -1;
+        us=(v>>9)&7;if(f<3 && us!=7 && (1u<<us)<accept)accept=1u<<us;
+        if(rd(p,CEN_ECAM,f,exp+0x24u,4,&v))return -1;
+        /* Function 0 switches it for the chip; the bit is reserved in the others. */
+        if((v&0x800) && (!f || f==3))ltr|=1u<<f;
+        link_exp[f]=exp;
+    }
+    if(latency>accept)return 1;
+    if(ext_cap(p,0,0x1e,&link_l1ss[0]) || ext_cap(p,3,0x1e,&link_l1ss[1]))return -1;
+    memcpy(p->link_exp,link_exp,sizeof(link_exp));
+    memcpy(p->link_l1ss,link_l1ss,sizeof(link_l1ss));
+    p->link_caps[0]=link[0];p->link_caps[1]=link[1];
+    /* Preserve prior p->link_ltr across link_power_off(p) so re-invocation
+     * cleanly disables DevCtl2 LTR before reprogramming or on error. */
+    if(link_power_off(p))return -1;
+    state=CEN_LINK_L1;
+    if(p->link_l1ss[0] && p->link_l1ss[1]) {
+        if(rd(p,CEN_ECAM,0,p->link_l1ss[0]+4u,4,&caps[0]) || rd(p,CEN_ECAM,3,p->link_l1ss[1]+4u,4,&caps[1]))return -1;
+        p->link_caps[2]=caps[0];p->link_caps[3]=caps[1];
+        v=caps[0]&caps[1];if(!(v&0x10))v=0;
+        /* L1.2 needs latency reports from function 0 to the root port, and
+         * power-on times in a defined scale. */
+        if((ltr&9)!=9 || ((caps[0]>>16)&3)==3 || ((caps[1]>>16)&3)==3)v&=~5u;
+        if(v&5) {
+            uint16_t ltr_cap=0;
+            if(ext_cap(p,0,0x18,&ltr_cap))return -1;
+            /* PERST clears function 0's LTR max-latency limits (Ext Cap 0x18 + 0x04)
+             * to 0, preventing L1.2 entry; program default 3.145 ms (0x1003/0x1003)
+             * before enabling L1.2 so L1.2 survives PERST across all SoCs. */
+            if(ltr_cap && field(p,0,ltr_cap+4u,4,0x1fff1fffu,0x10031003u))return -1;
+            f=power_on_us(caps[1])>power_on_us(caps[0]);
+            ctl2=((caps[f]>>16)&3)|((caps[f]>>16)&0xf8);
+            common=(caps[0]>>8)&255;if(((caps[1]>>8)&255)>common)common=(caps[1]>>8)&255;
+            /* 2 us to power off, 4 us in L1.2, then the way back. */
+            us=2+4+common+power_on_us(caps[f]);
+            if(field(p,3,p->link_l1ss[1]+0xcu,4,0xfb,ctl2) || field(p,0,p->link_l1ss[0]+0xcu,4,0xfb,ctl2) ||
+               field(p,3,p->link_l1ss[1]+8u,4,0xff00,common<<8) ||
+               field(p,3,p->link_l1ss[1]+8u,4,0xe3ff0000u,l12_threshold(us)) ||
+               field(p,0,p->link_l1ss[0]+8u,4,0xe3ff0000u,l12_threshold(us)))return -1;
+        }
+        /* Root first: an endpoint may report only to a port that listens. */
+        if(ltr&8) {
+            p->link_ltr=ltr;
+            if(field(p,3,p->link_exp[3]+0x28u,2,0x400,0x400))return -1;
+        }
+        v&=15;
+        if(v && (field(p,3,p->link_l1ss[1]+8u,4,0xf,v) || field(p,0,p->link_l1ss[0]+8u,4,0xf,v)))return -1;
+        state|=(v&8?CEN_LINK_L1_1:0)|(v&4?CEN_LINK_L1_2:0);
+    }
+    p->link_power=state|(clock?CEN_LINK_CLOCK:0);
+    if(field(p,3,p->link_exp[3]+0x10u,2,3,2))return -1;
+    for(f=0;f<3;f++)if(link_function(p,f))return -1;
+    return 0;
+}
+int cen_pcie_link_power(struct cen_pcie *p,int on) {
+    int result;
+    if(!p || !p->ready || p->failed || p->clamped || !p->link_up)return -1;
+    if(!on)return p->link_power?link_power_off(p):0;
+    result=link_power_on(p);
+    if(result<0)(void)link_power_off(p);
+    return result;
+}
 #define DO(x) do {if((x)){p->failed=1;return -1;}}while(0)
 /* Teardown half of the measured J813 Linux port cycle (centauri_port.c).
  * The drain certificate is PERST asserted with GPIO readback plus the root
@@ -152,6 +276,9 @@ static int clamp(struct cen_pcie *p) {
     p->advisory=0;
     if(p->clamped)goto verify;
     p->step=40;
+    /* PERST clears the endpoint's side only; a root port left in L1 with
+     * substates would wait for a clock request the reset endpoint never makes. */
+    if(p->link_up && p->link_power && link_power_off(p)){p->advisory|=CEN_ADV_LINK_POWER;p->link_power=0;}
     for(f=0;p->link_up && f<3;f++)if(!identify(p,f)) {
         DO(rd(p,CEN_ECAM,f,4,2,&command));DO(checked_write(p,f,4,2,command&~4u,4));
     }
@@ -257,18 +384,42 @@ int cen_pcie_cold(struct cen_pcie *p) {
     }
     return 0;
 }
+/* All 32 vectors to interrupt 0 of the port (BUS.md I3): 0 routed, 1 the port
+ * did not take it, <0 transport error. */
+static int route(struct cen_pcie *p) {
+    unsigned i;uint32_t v;
+    if(wr(p,CEN_PORT,0,0x16c,4,CEN_MSI_ADDRESS) || rd(p,CEN_PORT,0,0x16c,4,&v))return -1;
+    if(v!=CEN_MSI_ADDRESS)return 1;
+    for(i=0;i<32;i++) {
+        if(wr(p,CEN_PORT,0,0x3800+4*i,4,0x80000000u) || rd(p,CEN_PORT,0,0x3800+4*i,4,&v))return -1;
+        if(v!=0x80000000u)return 1;
+    }
+    if(change(p,CEN_PORT,0,0x124,0,1) || rd(p,CEN_PORT,0,0x124,4,&v))return -1;
+    return v&1?0:1;
+}
 int cen_pcie_prepare(struct cen_pcie *p,unsigned f,uint64_t address) {
-    uint32_t flags,command;uint16_t m;
+    uint32_t flags,command,data=0xa5a0u+0x100u*f;uint16_t m;
     if(!p || !p->ready || p->failed || p->clamped || f>2 || address>UINT64_C(0xffffffff))return -1;
     DO(assign(p,f));m=p->msi[f];DO(rd(p,CEN_ECAM,f,m+2,2,&flags));
     if(!(flags&0x80))return -1;
     DO(checked_write(p,f,m+2,2,flags&~0x71u,0x71));
+    /* The function's own MSIs are off here, so none meets a half-set route. */
+    if(f && f==p->irq) {
+        int r=route(p);DO(r<0);
+        p->irq_on=r==0;
+        if(r) {
+            p->advisory|=CEN_ADV_NO_IRQ;
+            DO(change(p,CEN_PORT,0,0x124,1,0));DO(wr(p,CEN_PORT,0,0x16c,4,0));
+        }
+        else{address=CEN_MSI_ADDRESS;data=0;}
+    }
     DO(checked_write(p,f,m+4,4,(uint32_t)address,UINT32_MAX));DO(checked_write(p,f,m+8,4,0,UINT32_MAX));
     /* Linux: data 0xa5a0 + 0x100 * f. After the port cycle MME is 5 regardless
      * of the advertised count (only enable must read back; MME may clamp). The
      * Alpha firmware raises data-path vectors (data-tx 3, data-rx 8), so a
-     * single vector with data 0 diverged exactly where Windows aborted. */
-    DO(checked_write(p,f,m+12,2,0xa5a0u+0x100u*f,0xffff));
+     * single vector with data 0 diverged exactly where Windows aborted.
+     * Routed to the port the data is the first vector, so 0. */
+    DO(checked_write(p,f,m+12,2,data,0xffff));
     DO(checked_write(p,f,m+2,2,(flags&~0x70u)|(p->msi_multi?0x50u:0u)|1u,p->msi_multi?1u:0x71u));
     DO(rd(p,CEN_ECAM,f,m+2,2,&flags));p->msi_flags[f]=(uint16_t)flags;
     if(p->pm[f]){DO(wr(p,CEN_ECAM,f,p->pm[f]+4,2,0));p->io.delay_us(p->io.context,10000);}
