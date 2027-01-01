@@ -250,12 +250,411 @@ static void test_acpi_adt_conflict_rejected(void)
     EXPECT_EQ_INT(ntasi_mca_soc_resolve(&in, NULL), NTASI_MCA_SOC_ERR_ARGUMENT);
 }
 
+/* ---- Synthetic binary ADT builder for MCA GPIO/PMGR/amp tests ---------- */
+
+struct mca_test_adt {
+    uint8_t  data[8192];
+    uint32_t len;
+};
+
+static void mca_adt_put32(struct mca_test_adt *b, uint32_t v)
+{
+    b->data[b->len + 0u] = (uint8_t)(v & 0xFFu);
+    b->data[b->len + 1u] = (uint8_t)((v >> 8) & 0xFFu);
+    b->data[b->len + 2u] = (uint8_t)((v >> 16) & 0xFFu);
+    b->data[b->len + 3u] = (uint8_t)((v >> 24) & 0xFFu);
+    b->len += 4u;
+}
+
+static void mca_adt_put32_at(uint8_t *dst, uint32_t v)
+{
+    dst[0] = (uint8_t)(v & 0xFFu);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFu);
+    dst[2] = (uint8_t)((v >> 16) & 0xFFu);
+    dst[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void mca_adt_put64_at(uint8_t *dst, uint64_t v)
+{
+    uint32_t i;
+    for (i = 0u; i < 8u; i++)
+        dst[i] = (uint8_t)((v >> (8u * i)) & 0xFFu);
+}
+
+static void mca_adt_node(struct mca_test_adt *b, uint32_t n_props, uint32_t n_children)
+{
+    mca_adt_put32(b, n_props);
+    mca_adt_put32(b, n_children);
+}
+
+static void mca_adt_prop(struct mca_test_adt *b, const char *name,
+                         const void *val, uint32_t val_len)
+{
+    uint32_t aligned = (val_len + 3u) & ~3u;
+    size_t nlen = strlen(name);
+    memset(b->data + b->len, 0, 32u);
+    memcpy(b->data + b->len, name, nlen);
+    b->len += 32u;
+    mca_adt_put32(b, val_len);
+    if (val_len > 0u)
+        memcpy(b->data + b->len, val, val_len);
+    if (aligned > val_len)
+        memset(b->data + b->len + val_len, 0, aligned - val_len);
+    b->len += aligned;
+}
+
+static void mca_adt_str(struct mca_test_adt *b, const char *name, const char *s)
+{
+    mca_adt_prop(b, name, s, (uint32_t)(strlen(s) + 1u));
+}
+
+static void mca_adt_u32(struct mca_test_adt *b, const char *name, uint32_t v)
+{
+    uint8_t raw[4];
+    mca_adt_put32_at(raw, v);
+    mca_adt_prop(b, name, raw, 4u);
+}
+
+struct mca_adt_spec {
+    uint32_t    chip_id;
+    const char *armio_compat;
+    uint64_t    armio_parent;
+    const char *ap_gpio_node;  /* "gpio0" or "gpio" or NULL */
+    uint64_t    ap_gpio_bus;
+    const char *nub_gpio_node; /* "nub-gpio0" or "nub-gpio" or NULL */
+    uint64_t    nub_gpio_bus;
+    bool        include_pmgr;
+    bool        include_ps_regs;
+    uint64_t    pmgr_bus[3];
+    uint32_t    pmgr_bank_count;
+    bool        include_i2c1;
+    uint32_t    i2c1_amps;
+    bool        include_i2c3;
+    uint32_t    i2c3_amps;
+    bool        amps_are_tas5770;
+};
+
+static void build_mca_adt(struct mca_test_adt *b, const struct mca_adt_spec *s)
+{
+    uint32_t armio_children = 0u;
+    uint8_t ranges[24];
+    uint8_t reg_pair[16];
+    uint8_t pmgr_regs[48];
+    uint32_t i;
+
+    memset(b, 0, sizeof(*b));
+    if (s->ap_gpio_node != NULL) armio_children++;
+    if (s->nub_gpio_node != NULL) armio_children++;
+    if (s->include_pmgr) armio_children++;
+    if (s->include_ps_regs) armio_children++; /* admac-sio node */
+    if (s->include_i2c1) armio_children++;
+    if (s->include_i2c3) armio_children++;
+
+    /* /device-tree */
+    mca_adt_node(b, 1u, 2u);
+    mca_adt_str(b, "name", "device-tree");
+
+    /* /chosen */
+    mca_adt_node(b, s->chip_id != 0u ? 2u : 1u, 0u);
+    mca_adt_str(b, "name", "chosen");
+    if (s->chip_id != 0u)
+        mca_adt_u32(b, "chip-id", s->chip_id);
+
+    /* /arm-io */
+    mca_adt_node(b, 3u, armio_children);
+    mca_adt_str(b, "name", "arm-io");
+    mca_adt_str(b, "compatible", s->armio_compat ? s->armio_compat : "arm-io,t6000");
+    mca_adt_put64_at(ranges + 0u, 0ULL);
+    mca_adt_put64_at(ranges + 8u, s->armio_parent);
+    mca_adt_put64_at(ranges + 16u, UINT64_C(0x400000000));
+    mca_adt_prop(b, "ranges", ranges, sizeof(ranges));
+
+    if (s->ap_gpio_node != NULL) {
+        mca_adt_node(b, 2u, 0u);
+        mca_adt_str(b, "name", s->ap_gpio_node);
+        mca_adt_put64_at(reg_pair + 0u, s->ap_gpio_bus);
+        mca_adt_put64_at(reg_pair + 8u, 0x4000ULL);
+        mca_adt_prop(b, "reg", reg_pair, sizeof(reg_pair));
+    }
+
+    if (s->nub_gpio_node != NULL) {
+        mca_adt_node(b, 2u, 0u);
+        mca_adt_str(b, "name", s->nub_gpio_node);
+        mca_adt_put64_at(reg_pair + 0u, s->nub_gpio_bus);
+        mca_adt_put64_at(reg_pair + 8u, 0x4000ULL);
+        mca_adt_prop(b, "reg", reg_pair, sizeof(reg_pair));
+    }
+
+    if (s->include_pmgr) {
+        uint32_t pprops = s->include_ps_regs ? 4u : 2u;
+        mca_adt_node(b, pprops, 0u);
+        mca_adt_str(b, "name", "pmgr");
+        for (i = 0u; i < s->pmgr_bank_count && i < 3u; i++) {
+            mca_adt_put64_at(pmgr_regs + (size_t)i * 16u + 0u, s->pmgr_bus[i]);
+            mca_adt_put64_at(pmgr_regs + (size_t)i * 16u + 8u, 0x80000ULL);
+        }
+        mca_adt_prop(b, "reg", pmgr_regs, s->pmgr_bank_count * 16u);
+        if (s->include_ps_regs) {
+            /* ps-regs entry 0 -> reg[2], offset 0x0 (pmgr_east); device id2=483 -> psreg 0, addrOff=0x50 (0x280) */
+            uint8_t ps_regs[12];
+            uint8_t dev[48];
+            memset(ps_regs, 0, sizeof(ps_regs));
+            mca_adt_put32_at(ps_regs + 0u, s->pmgr_bank_count > 2u ? 2u : 0u);
+            mca_adt_put32_at(ps_regs + 4u, 0u);
+            mca_adt_put32_at(ps_regs + 8u, 0u);
+            mca_adt_prop(b, "ps-regs", ps_regs, sizeof(ps_regs));
+
+            memset(dev, 0, sizeof(dev));
+            dev[0] = 0u; /* non-virtual */
+            dev[10] = 0x50u; /* offset 0x280 = 0x50 * 8 */
+            dev[11] = 0u;    /* psregIdx 0 */
+            dev[26] = (uint8_t)(483u & 0xFFu);
+            dev[27] = (uint8_t)((483u >> 8) & 0xFFu);
+            mca_adt_prop(b, "devices", dev, sizeof(dev));
+        }
+    }
+
+    if (s->include_ps_regs) {
+        mca_adt_node(b, 2u, 0u);
+        mca_adt_str(b, "name", "admac-sio");
+        mca_adt_u32(b, "clock-gates", 483u);
+    }
+
+    if (s->include_i2c1) {
+        mca_adt_node(b, 1u, s->i2c1_amps);
+        mca_adt_str(b, "name", "i2c1");
+        for (i = 0u; i < s->i2c1_amps; i++) {
+            char nm[24];
+            snprintf(nm, sizeof(nm), "audio-speaker-l-%u", i);
+            mca_adt_node(b, 2u, 0u);
+            mca_adt_str(b, "name", nm);
+            mca_adt_str(b, "compatible",
+                        s->amps_are_tas5770 ? "audio-control,tas5770"
+                                            : "audio-control,sn012776");
+        }
+    }
+
+    if (s->include_i2c3) {
+        mca_adt_node(b, 1u, s->i2c3_amps);
+        mca_adt_str(b, "name", "i2c3");
+        for (i = 0u; i < s->i2c3_amps; i++) {
+            char nm[24];
+            snprintf(nm, sizeof(nm), "audio-speaker-r-%u", i);
+            mca_adt_node(b, 2u, 0u);
+            mca_adt_str(b, "name", nm);
+            mca_adt_str(b, "compatible",
+                        s->amps_are_tas5770 ? "audio-control,tas5770"
+                                            : "audio-control,sn012776");
+        }
+    }
+}
+
+static void test_adt_shared_gpio_pmgr_lookup(void)
+{
+    struct mca_test_adt adt_buf;
+    struct mca_adt_spec spec;
+    struct ntasi_mca_adt_shared_bases parsed;
+    struct ntasi_mca_shared_bases_inputs in;
+    struct ntasi_mca_shared_bases out;
+
+    /* 1. Live J316s (T6000) ADT with /arm-io/gpio0, /arm-io/nub-gpio0,
+     *    /arm-io/pmgr ps-regs + admac-sio clock-gates -> resolves exact PAs from ADT! */
+    memset(&spec, 0, sizeof(spec));
+    spec.chip_id = NTASI_MCA_SOC_ID_T6000;
+    spec.armio_compat = "arm-io,t6000";
+    spec.armio_parent = UINT64_C(0x200000000);
+    spec.ap_gpio_node = "gpio0";
+    spec.ap_gpio_bus = UINT64_C(0x19B028000);
+    spec.nub_gpio_node = "nub-gpio0";
+    spec.nub_gpio_bus = UINT64_C(0x921F0000);
+    spec.include_pmgr = true;
+    spec.include_ps_regs = true;
+    spec.pmgr_bank_count = 3u;
+    spec.pmgr_bus[0] = UINT64_C(0x8E080000);
+    spec.pmgr_bus[1] = UINT64_C(0x92280000);
+    spec.pmgr_bus[2] = UINT64_C(0x8E580000);
+
+    build_mca_adt(&adt_buf, &spec);
+    EXPECT_TRUE(ntasi_mca_adt_parse_shared_bases(adt_buf.data, adt_buf.len, &parsed));
+    EXPECT_TRUE(parsed.adt_valid && parsed.walk_complete);
+    EXPECT_EQ_U64(parsed.chip_id, NTASI_MCA_SOC_ID_T6000);
+    EXPECT_TRUE(parsed.ap_gpio_valid);
+    EXPECT_EQ_U64(parsed.ap_gpio_base, NTASI_MCA_SOC_J316S_AP_GPIO_BASE);
+    EXPECT_TRUE(parsed.nub_gpio_valid);
+    EXPECT_EQ_U64(parsed.nub_gpio_base, NTASI_MCA_SOC_J316S_NUB_GPIO_BASE);
+    EXPECT_TRUE(parsed.pmgr_valid && parsed.pmgr_from_ps_regs);
+    EXPECT_EQ_U64(parsed.pmgr_base, NTASI_MCA_SOC_J316S_PMGR_BASE);
+
+    memset(&in, 0, sizeof(in));
+    in.adt = &parsed;
+    in.acpi_soc_id = NTASI_MCA_SOC_ID_T6000;
+    in.j316s_contract_valid = true;
+    in.dsd_bases_present = true;
+    in.dsd_ap_gpio_base = NTASI_MCA_SOC_J316S_AP_GPIO_BASE;
+    in.dsd_nub_gpio_base = NTASI_MCA_SOC_J316S_NUB_GPIO_BASE;
+    in.dsd_pmgr_base = NTASI_MCA_SOC_J316S_PMGR_BASE;
+    in.dsd_pmgr_length = NTASI_MCA_SOC_J316S_PMGR_LENGTH;
+    EXPECT_EQ_INT(ntasi_mca_resolve_j316s_shared_bases(&in, &out), NTASI_MCA_SOC_OK);
+    EXPECT_TRUE(out.from_adt);
+    EXPECT_EQ_U64(out.ap_gpio_base, NTASI_MCA_SOC_J316S_AP_GPIO_BASE);
+    EXPECT_EQ_U64(out.nub_gpio_base, NTASI_MCA_SOC_J316S_NUB_GPIO_BASE);
+    EXPECT_EQ_U64(out.pmgr_base, NTASI_MCA_SOC_J316S_PMGR_BASE);
+
+    /* 2. Relocated live ADT bases on T6001 with /arm-io/gpio + /arm-io/nub-gpio
+     *    (proves ADT lookup is truly dynamic, not hardcoded to J316s literals!). */
+    memset(&spec, 0, sizeof(spec));
+    spec.chip_id = NTASI_MCA_SOC_ID_T6001;
+    spec.armio_compat = "arm-io,t6001";
+    spec.armio_parent = UINT64_C(0x200000000);
+    spec.ap_gpio_node = "gpio";
+    spec.ap_gpio_bus = UINT64_C(0x19C028000);
+    spec.nub_gpio_node = "nub-gpio";
+    spec.nub_gpio_bus = UINT64_C(0x931F0000);
+    spec.include_pmgr = true;
+    spec.include_ps_regs = false;
+    spec.pmgr_bank_count = 3u;
+    spec.pmgr_bus[0] = UINT64_C(0x8E080000);
+    spec.pmgr_bus[1] = UINT64_C(0x92280000);
+    spec.pmgr_bus[2] = UINT64_C(0x8F580000);
+
+    build_mca_adt(&adt_buf, &spec);
+    EXPECT_TRUE(ntasi_mca_adt_parse_shared_bases(adt_buf.data, adt_buf.len, &parsed));
+    EXPECT_EQ_U64(parsed.ap_gpio_base, UINT64_C(0x39C028000));
+    EXPECT_EQ_U64(parsed.nub_gpio_base, UINT64_C(0x2931F0000));
+    EXPECT_EQ_U64(parsed.pmgr_base, UINT64_C(0x28F580000));
+
+    memset(&in, 0, sizeof(in));
+    in.adt = &parsed;
+    in.acpi_soc_id = NTASI_MCA_SOC_ID_T6001;
+    in.j316s_contract_valid = true;
+    in.dsd_bases_present = true;
+    in.dsd_ap_gpio_base = UINT64_C(0x39C028000);
+    in.dsd_nub_gpio_base = UINT64_C(0x2931F0000);
+    in.dsd_pmgr_base = UINT64_C(0x28F580000);
+    in.dsd_pmgr_length = 0x1000u;
+    EXPECT_EQ_INT(ntasi_mca_resolve_j316s_shared_bases(&in, &out), NTASI_MCA_SOC_OK);
+    EXPECT_TRUE(out.from_adt);
+    EXPECT_EQ_U64(out.ap_gpio_base, UINT64_C(0x39C028000));
+    EXPECT_EQ_U64(out.nub_gpio_base, UINT64_C(0x2931F0000));
+    EXPECT_EQ_U64(out.pmgr_base, UINT64_C(0x28F580000));
+
+    /* 3. _DSD base disagreeing with live ADT MUST fail closed with CONFLICT! */
+    in.dsd_pmgr_base = NTASI_MCA_SOC_J316S_PMGR_BASE;
+    EXPECT_EQ_INT(ntasi_mca_resolve_j316s_shared_bases(&in, &out), NTASI_MCA_SOC_ERR_CONFLICT);
+    EXPECT_EQ_U64(out.pmgr_base, 0ULL);
+
+    /* 4. Missing live ADT fallback succeeds ONLY for verified J316s/T6001 contract! */
+    memset(&in, 0, sizeof(in));
+    in.adt = NULL;
+    in.acpi_soc_id = NTASI_MCA_SOC_ID_T6000;
+    in.j316s_contract_valid = true;
+    in.dsd_bases_present = true;
+    in.dsd_ap_gpio_base = NTASI_MCA_SOC_J316S_AP_GPIO_BASE;
+    in.dsd_nub_gpio_base = NTASI_MCA_SOC_J316S_NUB_GPIO_BASE;
+    in.dsd_pmgr_base = NTASI_MCA_SOC_J316S_PMGR_BASE;
+    in.dsd_pmgr_length = NTASI_MCA_SOC_J316S_PMGR_LENGTH;
+    EXPECT_EQ_INT(ntasi_mca_resolve_j316s_shared_bases(&in, &out), NTASI_MCA_SOC_OK);
+    EXPECT_TRUE(!out.from_adt);
+    EXPECT_EQ_U64(out.ap_gpio_base, NTASI_MCA_SOC_J316S_AP_GPIO_BASE);
+    EXPECT_EQ_U64(out.nub_gpio_base, NTASI_MCA_SOC_J316S_NUB_GPIO_BASE);
+    EXPECT_EQ_U64(out.pmgr_base, NTASI_MCA_SOC_J316S_PMGR_BASE);
+
+    /* Same verified fallback on T6001 */
+    in.acpi_soc_id = NTASI_MCA_SOC_ID_T6001;
+    EXPECT_EQ_INT(ntasi_mca_resolve_j316s_shared_bases(&in, &out), NTASI_MCA_SOC_OK);
+    EXPECT_TRUE(!out.from_adt);
+
+    /* 5. Unverified SoC or missing contract without live ADT MUST FAIL CLOSED! */
+    in.acpi_soc_id = NTASI_MCA_SOC_ID_T6020;
+    EXPECT_EQ_INT(ntasi_mca_resolve_j316s_shared_bases(&in, &out), NTASI_MCA_SOC_ERR_UNSUPPORTED);
+    EXPECT_EQ_U64(out.ap_gpio_base, 0ULL);
+
+    in.acpi_soc_id = NTASI_MCA_SOC_ID_T6000;
+    in.j316s_contract_valid = false;
+    EXPECT_EQ_INT(ntasi_mca_resolve_j316s_shared_bases(&in, &out), NTASI_MCA_SOC_ERR_UNSUPPORTED);
+
+    /* Non-T6000/T6001 live ADT MUST NEVER fall back to J316s hardcoded PAs! */
+    memset(&parsed, 0, sizeof(parsed));
+    parsed.adt_valid = true;
+    parsed.chip_id = NTASI_MCA_SOC_ID_T6030;
+    in.adt = &parsed;
+    in.j316s_contract_valid = true;
+    EXPECT_EQ_INT(ntasi_mca_resolve_j316s_shared_bases(&in, &out), NTASI_MCA_SOC_ERR_CONFLICT);
+}
+
+static void test_board_amp_count_adt_crosscheck(void)
+{
+    struct mca_test_adt adt_buf;
+    struct mca_adt_spec spec;
+    struct ntasi_mca_adt_shared_bases parsed;
+
+    /* 6-amp board (J414s: 3 on i2c1 + 3 on i2c3) */
+    memset(&spec, 0, sizeof(spec));
+    spec.chip_id = NTASI_MCA_SOC_ID_T6020;
+    spec.armio_compat = "arm-io,t6020";
+    spec.armio_parent = UINT64_C(0x200000000);
+    spec.include_i2c1 = true;
+    spec.i2c1_amps = 3u;
+    spec.include_i2c3 = true;
+    spec.i2c3_amps = 3u;
+    build_mca_adt(&adt_buf, &spec);
+    EXPECT_TRUE(ntasi_mca_adt_parse_shared_bases(adt_buf.data, adt_buf.len, &parsed));
+    EXPECT_EQ_U64(parsed.sn012776_count, 6u);
+    EXPECT_TRUE(ntasi_mca_verify_board_amp_count(&parsed, false, 6u));
+    EXPECT_TRUE(!ntasi_mca_verify_board_amp_count(&parsed, false, 4u));
+    EXPECT_TRUE(!ntasi_mca_verify_board_amp_count(&parsed, false, 1u));
+    EXPECT_TRUE(!ntasi_mca_verify_board_amp_count(&parsed, false, 0u));
+
+    /* 4-amp board (J413/J713) */
+    spec.i2c1_amps = 2u;
+    spec.i2c3_amps = 2u;
+    build_mca_adt(&adt_buf, &spec);
+    EXPECT_TRUE(ntasi_mca_adt_parse_shared_bases(adt_buf.data, adt_buf.len, &parsed));
+    EXPECT_EQ_U64(parsed.sn012776_count, 4u);
+    EXPECT_TRUE(ntasi_mca_verify_board_amp_count(&parsed, false, 4u));
+    EXPECT_TRUE(!ntasi_mca_verify_board_amp_count(&parsed, false, 6u));
+
+    /* 1-amp desktop board (J773g) */
+    spec.include_i2c1 = false;
+    spec.i2c1_amps = 0u;
+    spec.i2c3_amps = 1u;
+    build_mca_adt(&adt_buf, &spec);
+    EXPECT_TRUE(ntasi_mca_adt_parse_shared_bases(adt_buf.data, adt_buf.len, &parsed));
+    EXPECT_EQ_U64(parsed.sn012776_count, 1u);
+    EXPECT_TRUE(ntasi_mca_verify_board_amp_count(&parsed, false, 1u));
+    EXPECT_TRUE(!ntasi_mca_verify_board_amp_count(&parsed, false, 6u));
+
+    /* T8103 2-amp TAS5770L board (J313) */
+    spec.chip_id = NTASI_MCA_SOC_ID_T8103;
+    spec.armio_compat = "arm-io,t8103";
+    spec.include_i2c1 = true;
+    spec.i2c1_amps = 1u;
+    spec.include_i2c3 = true;
+    spec.i2c3_amps = 1u;
+    spec.amps_are_tas5770 = true;
+    build_mca_adt(&adt_buf, &spec);
+    EXPECT_TRUE(ntasi_mca_adt_parse_shared_bases(adt_buf.data, adt_buf.len, &parsed));
+    EXPECT_EQ_U64(parsed.tas5770_count, 2u);
+    EXPECT_TRUE(ntasi_mca_verify_board_amp_count(&parsed, true, 2u));
+    EXPECT_TRUE(!ntasi_mca_verify_board_amp_count(&parsed, true, 4u));
+
+    /* Empty codec bus on speakerless chassis -> fail closed */
+    spec.i2c1_amps = 0u;
+    spec.i2c3_amps = 0u;
+    build_mca_adt(&adt_buf, &spec);
+    EXPECT_TRUE(ntasi_mca_adt_parse_shared_bases(adt_buf.data, adt_buf.len, &parsed));
+    EXPECT_TRUE(!ntasi_mca_verify_board_amp_count(&parsed, false, 6u));
+    EXPECT_TRUE(!ntasi_mca_verify_board_amp_count(&parsed, true, 2u));
+}
+
 int main(void)
 {
     test_verified_static_socs();
     test_nine_unverified_socs_fail_closed();
     test_t600x_never_uses_t8110_dart_and_explicit_dsd();
     test_acpi_adt_conflict_rejected();
+    test_adt_shared_gpio_pmgr_lookup();
+    test_board_amp_count_adt_crosscheck();
 
     if (g_failures != 0) {
         fprintf(stderr, "AppleMcaSocCoreTests: %d failure(s)\n", g_failures);

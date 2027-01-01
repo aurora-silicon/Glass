@@ -5,6 +5,7 @@
  */
 
 #include "AppleMcaSocCore.h"
+#include "../../common/adt/AppleAdtCore.h"
 
 #include <string.h>
 
@@ -355,8 +356,11 @@ int ntasi_mca_soc_resolve(const struct ntasi_mca_soc_inputs *in,
 
     if (effective_soc == NTASI_MCA_SOC_ID_T8103) {
         fill_t8103(&desc);
-    } else if (effective_soc == NTASI_MCA_SOC_ID_T6000 && in->j316s_contract_valid) {
+    } else if ((effective_soc == NTASI_MCA_SOC_ID_T6000 ||
+                effective_soc == NTASI_MCA_SOC_ID_T6001) &&
+               in->j316s_contract_valid) {
         fill_j316s(&desc);
+        desc.soc_id = effective_soc;
     } else if (effective_soc == NTASI_MCA_SOC_ID_T6020 ||
                effective_soc == NTASI_MCA_SOC_ID_T6021 ||
                effective_soc == NTASI_MCA_SOC_ID_T6022) {
@@ -408,4 +412,385 @@ uint32_t ntasi_mca_soc_ps_for_cluster(const struct ntasi_mca_soc_desc *desc,
         return 0u;
     }
     return desc->ps_mca[cluster];
+}
+
+/* ======================================================================== */
+/*  Live ADT Shared GPIO / PMGR / Amp-Count Discovery                       */
+/* ======================================================================== */
+
+static bool mca_adt_root_valid(const uint8_t *buf, uint32_t size)
+{
+    uint32_t n_props, n_children, cursor, i;
+    bool found_root_name = false;
+
+    if (buf == NULL || size < 64u)
+        return false;
+
+    n_props = AppleAdtRd32(buf + 0u);
+    n_children = AppleAdtRd32(buf + 4u);
+    if (n_props == 0u || n_props > 512u || n_children > 512u)
+        return false;
+
+    cursor = 8u;
+    for (i = 0u; i < n_props; i++) {
+        const char *p_name;
+        uint32_t p_size, p_aligned;
+
+        if (size - cursor < 36u)
+            return false;
+        p_name = (const char *)(buf + cursor);
+        p_size = AppleAdtRd32(buf + cursor + 32u) & 0x7FFFFFFFu;
+        if (p_size > size - (cursor + 36u))
+            return false;
+        p_aligned = (p_size + 3u) & ~3u;
+        if (p_aligned < p_size || p_aligned > size - (cursor + 36u))
+            return false;
+        if (AppleAdtStrEq(p_name, 32u, "name")) {
+            found_root_name =
+                (AppleAdtStrEq((const char *)(buf + cursor + 36u), p_size, "device-tree") != 0);
+        }
+        cursor += 36u + p_aligned;
+    }
+    return found_root_name;
+}
+
+struct mca_adt_bases_ctx {
+    struct ntasi_mca_adt_shared_bases *out;
+    APPLE_ADT_ARMIO_ROOT               root;
+    APPLE_ADT_PMGR_BANKS               pmgr;
+    bool                               ap_gpio_reg_valid;
+    uint64_t                           ap_gpio_bus;
+    uint64_t                           ap_gpio_size;
+    bool                               nub_gpio_reg_valid;
+    uint64_t                           nub_gpio_bus;
+    uint64_t                           nub_gpio_size;
+    const uint8_t                     *pmgr_ps_regs;
+    uint32_t                           pmgr_ps_regs_size;
+    const uint8_t                     *pmgr_devices;
+    uint32_t                           pmgr_devices_size;
+    uint32_t                           audio_gate_id;
+    uint32_t                           audio_gate_prio; /* 3=admac-sio, 2=mca-switch, 1=sio */
+};
+
+static int mca_adt_bases_cb(const char *const *path,
+                            const uint32_t *path_len,
+                            uint32_t depth,
+                            const char *prop_name,
+                            const uint8_t *prop_val,
+                            uint32_t prop_size,
+                            uint32_t prop_raw_size,
+                            void *user_ctx)
+{
+    struct mca_adt_bases_ctx *ctx = (struct mca_adt_bases_ctx *)user_ctx;
+    struct ntasi_mca_adt_shared_bases *out = ctx->out;
+
+    (void)prop_raw_size;
+
+    if (depth == 0u)
+        return 1;
+
+    if (depth == 1u) {
+        (void)AppleAdtHandleArmIoRootProp(&ctx->root, path, path_len, depth,
+                                          prop_name, prop_val, prop_size);
+        return 1;
+    }
+
+    if (depth < 2u || !AppleAdtStrEq(path[1], path_len[1], "arm-io"))
+        return 1;
+
+    if (depth == 2u) {
+        if ((AppleAdtStrEq(path[2], path_len[2], "gpio") ||
+             AppleAdtStrEq(path[2], path_len[2], "gpio0")) &&
+            !ctx->ap_gpio_reg_valid &&
+            AppleAdtStrEq(prop_name, 32u, "reg") && prop_size >= 16u) {
+            ctx->ap_gpio_bus = AppleAdtRd64(prop_val + 0u);
+            ctx->ap_gpio_size = AppleAdtRd64(prop_val + 8u);
+            ctx->ap_gpio_reg_valid = (ctx->ap_gpio_size >= 0x4000ULL);
+        } else if ((AppleAdtStrEq(path[2], path_len[2], "nub-gpio") ||
+                    AppleAdtStrEq(path[2], path_len[2], "nub-gpio0")) &&
+                   !ctx->nub_gpio_reg_valid &&
+                   AppleAdtStrEq(prop_name, 32u, "reg") && prop_size >= 16u) {
+            ctx->nub_gpio_bus = AppleAdtRd64(prop_val + 0u);
+            ctx->nub_gpio_size = AppleAdtRd64(prop_val + 8u);
+            ctx->nub_gpio_reg_valid = (ctx->nub_gpio_size >= 0x4000ULL);
+        } else if (AppleAdtStrEq(path[2], path_len[2], "pmgr")) {
+            AppleAdtHandlePmgrProp(&ctx->pmgr, prop_name, prop_val, prop_size);
+            if (AppleAdtStrEq(prop_name, 32u, "ps-regs") && prop_size >= 12u) {
+                ctx->pmgr_ps_regs = prop_val;
+                ctx->pmgr_ps_regs_size = prop_size;
+            } else if (AppleAdtStrEq(prop_name, 32u, "devices") && prop_size >= 48u) {
+                ctx->pmgr_devices = prop_val;
+                ctx->pmgr_devices_size = prop_size;
+            }
+        } else if (AppleAdtStrEq(prop_name, 32u, "clock-gates") && prop_size >= 4u) {
+            uint32_t prio = 0u;
+            if (AppleAdtStrEq(path[2], path_len[2], "admac-sio"))
+                prio = 3u;
+            else if (AppleAdtStrEq(path[2], path_len[2], "mca-switch"))
+                prio = 2u;
+            else if (AppleAdtStrEq(path[2], path_len[2], "sio"))
+                prio = 1u;
+            if (prio > ctx->audio_gate_prio) {
+                uint32_t g = AppleAdtRd32(prop_val);
+                if (g > 0u && g <= 0xFFFFu) {
+                    ctx->audio_gate_id = g;
+                    ctx->audio_gate_prio = prio;
+                }
+            }
+        } else if (AppleAdtStrEq(path[2], path_len[2], "i2c1") ||
+                   AppleAdtStrEq(path[2], path_len[2], "i2c3")) {
+            out->codec_bus_seen = true;
+        }
+        return 1;
+    }
+
+    if (depth == 3u &&
+        (AppleAdtStrEq(path[2], path_len[2], "i2c1") ||
+         AppleAdtStrEq(path[2], path_len[2], "i2c3"))) {
+        out->codec_bus_seen = true;
+        if (AppleAdtStrEq(prop_name, 32u, "compatible")) {
+            if (AppleAdtCompatListContains(prop_val, prop_size, "audio-control,sn012776") ||
+                AppleAdtCompatListContains(prop_val, prop_size, "audio-control,tas2764")) {
+                out->sn012776_count++;
+            } else if (AppleAdtCompatListContains(prop_val, prop_size, "audio-control,tas5770")) {
+                out->tas5770_count++;
+            }
+        }
+    }
+
+    return 1;
+}
+
+static bool mca_resolve_pmgr_bank_from_gate(const struct mca_adt_bases_ctx *ctx,
+                                            uint64_t *out_pa,
+                                            uint64_t *out_size)
+{
+    uint32_t dev_count, ps_count, d;
+
+    if (ctx->audio_gate_id == 0u ||
+        ctx->pmgr_ps_regs == NULL || ctx->pmgr_ps_regs_size < 12u ||
+        ctx->pmgr_devices == NULL || ctx->pmgr_devices_size < 48u ||
+        ctx->pmgr.RegCount == 0u) {
+        return false;
+    }
+
+    dev_count = ctx->pmgr_devices_size / 48u;
+    ps_count = ctx->pmgr_ps_regs_size / 12u;
+    for (d = 0u; d < dev_count; d++) {
+        const uint8_t *e = ctx->pmgr_devices + (size_t)d * 48u;
+        uint16_t id2 = (uint16_t)((uint32_t)e[26] | ((uint32_t)e[27] << 8));
+        uint8_t flags = e[0];
+        uint8_t psreg_idx = e[11];
+
+        if (id2 != (uint16_t)ctx->audio_gate_id)
+            continue;
+        if ((flags & 0x10u) != 0u || (uint32_t)psreg_idx >= ps_count)
+            return false;
+
+        {
+            const uint8_t *pe = ctx->pmgr_ps_regs + (size_t)psreg_idx * 12u;
+            uint32_t reg_idx = AppleAdtRd32(pe + 0u);
+            uint32_t off = AppleAdtRd32(pe + 4u);
+            uint64_t bus, sz, pa;
+
+            if (reg_idx >= ctx->pmgr.RegCount)
+                return false;
+            bus = ctx->pmgr.RegBus[reg_idx];
+            sz = ctx->pmgr.RegSize[reg_idx];
+            if (sz < 0x1000ULL || (uint64_t)off >= sz)
+                return false;
+            pa = AppleAdtTranslateArmIoAddr(ctx->root.Ranges, ctx->root.RangeCount, bus, sz);
+            if (pa == 0ULL || ((pa + (uint64_t)off) & 0xFFFULL) != 0ULL)
+                return false;
+            *out_pa = pa + (uint64_t)off;
+            *out_size = sz - (uint64_t)off;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ntasi_mca_adt_parse_shared_bases(const uint8_t *adt_bytes,
+                                      uint32_t adt_size,
+                                      struct ntasi_mca_adt_shared_bases *out)
+{
+    struct mca_adt_bases_ctx ctx;
+    int walk_ok;
+
+    if (out == NULL)
+        return false;
+    memset(out, 0, sizeof(*out));
+
+    if (!mca_adt_root_valid(adt_bytes, adt_size))
+        return false;
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.out = out;
+    walk_ok = AppleAdtWalkProps(adt_bytes, adt_size, mca_adt_bases_cb, &ctx);
+
+    out->chip_id = AppleAdtRootChipId(&ctx.root);
+    out->walk_complete = (walk_ok != 0);
+
+    if (ctx.ap_gpio_reg_valid && ctx.root.RangeCount > 0u) {
+        uint64_t pa = AppleAdtTranslateArmIoAddr(
+            ctx.root.Ranges, ctx.root.RangeCount, ctx.ap_gpio_bus, ctx.ap_gpio_size);
+        if (pa != 0ULL && (pa & 0x3FFFULL) == 0ULL) {
+            out->ap_gpio_base = pa;
+            out->ap_gpio_size = ctx.ap_gpio_size;
+            out->ap_gpio_valid = true;
+        }
+    }
+
+    if (ctx.nub_gpio_reg_valid && ctx.root.RangeCount > 0u) {
+        uint64_t pa = AppleAdtTranslateArmIoAddr(
+            ctx.root.Ranges, ctx.root.RangeCount, ctx.nub_gpio_bus, ctx.nub_gpio_size);
+        if (pa != 0ULL && (pa & 0x3FFFULL) == 0ULL) {
+            out->nub_gpio_base = pa;
+            out->nub_gpio_size = ctx.nub_gpio_size;
+            out->nub_gpio_valid = true;
+        }
+    }
+
+    if (ctx.root.RangeCount > 0u) {
+        uint64_t pmgr_pa = 0ULL;
+        uint64_t pmgr_sz = 0ULL;
+        if (mca_resolve_pmgr_bank_from_gate(&ctx, &pmgr_pa, &pmgr_sz)) {
+            out->pmgr_base = pmgr_pa;
+            out->pmgr_size = pmgr_sz;
+            out->pmgr_valid = true;
+            out->pmgr_from_ps_regs = true;
+        } else if (ctx.pmgr.RegCount > 0u) {
+            uint64_t bank_pas[APPLE_ADT_PMGR_MAX_REG_BANKS];
+            uint64_t bank_szs[APPLE_ADT_PMGR_MAX_REG_BANKS];
+            uint32_t bank_count = AppleAdtTranslatePmgrBanks(
+                &ctx.pmgr, ctx.root.Ranges, ctx.root.RangeCount,
+                bank_pas, bank_szs, APPLE_ADT_PMGR_MAX_REG_BANKS);
+            uint32_t pick = 0u;
+            bool have_pick = false;
+
+            if (ntasi_mca_soc_requires_t6000_dart(out->chip_id) ||
+                out->chip_id == NTASI_MCA_SOC_ID_T6020 ||
+                out->chip_id == NTASI_MCA_SOC_ID_T6021 ||
+                out->chip_id == NTASI_MCA_SOC_ID_T6022 ||
+                out->chip_id == NTASI_MCA_SOC_ID_T6030 ||
+                out->chip_id == NTASI_MCA_SOC_ID_T6031 ||
+                out->chip_id == NTASI_MCA_SOC_ID_T6034) {
+                if (bank_count > 2u) {
+                    pick = 2u; /* pmgr_east bank */
+                    have_pick = true;
+                } else if (bank_count == 1u) {
+                    pick = 0u;
+                    have_pick = true;
+                }
+            } else if (bank_count >= 1u) {
+                pick = 0u;
+                have_pick = true;
+            }
+
+            if (have_pick) {
+                out->pmgr_base = bank_pas[pick];
+                out->pmgr_size = bank_szs[pick];
+                out->pmgr_valid = true;
+            }
+        }
+    }
+
+    out->adt_valid = (out->chip_id != 0u || out->ap_gpio_valid ||
+                      out->nub_gpio_valid || out->pmgr_valid || out->codec_bus_seen);
+    return out->adt_valid;
+}
+
+static bool mca_is_j316s_compatible_soc(uint32_t soc_id)
+{
+    return soc_id == NTASI_MCA_SOC_ID_T6000 || soc_id == NTASI_MCA_SOC_ID_T6001;
+}
+
+int ntasi_mca_resolve_j316s_shared_bases(const struct ntasi_mca_shared_bases_inputs *in,
+                                         struct ntasi_mca_shared_bases *out)
+{
+    uint32_t pmgr_len;
+
+    if (in == NULL || out == NULL)
+        return NTASI_MCA_SOC_ERR_ARGUMENT;
+    memset(out, 0, sizeof(*out));
+
+    if (!in->j316s_contract_valid)
+        return NTASI_MCA_SOC_ERR_UNSUPPORTED;
+
+    pmgr_len = (in->dsd_pmgr_length != 0u) ? in->dsd_pmgr_length
+                                           : NTASI_MCA_SOC_J316S_PMGR_LENGTH;
+    if (pmgr_len < 0x1000u || pmgr_len > 0x80000u)
+        return NTASI_MCA_SOC_ERR_UNSUPPORTED;
+
+    /* Live ADT path FIRST: never rely on hardcoded J316s PAs when live ADT is available. */
+    if (in->adt != NULL && in->adt->adt_valid && in->adt->chip_id != 0u) {
+        if (!mca_is_j316s_compatible_soc(in->adt->chip_id))
+            return NTASI_MCA_SOC_ERR_CONFLICT;
+        if (in->acpi_soc_id != 0u && !mca_is_j316s_compatible_soc(in->acpi_soc_id))
+            return NTASI_MCA_SOC_ERR_CONFLICT;
+
+        if (!in->adt->ap_gpio_valid || !in->adt->nub_gpio_valid || !in->adt->pmgr_valid)
+            return NTASI_MCA_SOC_ERR_UNSUPPORTED;
+
+        /* Cross-check _DSD shared base addresses against live ADT when provided. */
+        if (in->dsd_bases_present &&
+            (in->dsd_ap_gpio_base != in->adt->ap_gpio_base ||
+             in->dsd_nub_gpio_base != in->adt->nub_gpio_base ||
+             in->dsd_pmgr_base != in->adt->pmgr_base)) {
+            return NTASI_MCA_SOC_ERR_CONFLICT;
+        }
+
+        out->ap_gpio_base = in->adt->ap_gpio_base;
+        out->nub_gpio_base = in->adt->nub_gpio_base;
+        out->pmgr_base = in->adt->pmgr_base;
+        out->pmgr_length = pmgr_len;
+        out->from_adt = true;
+        return NTASI_MCA_SOC_OK;
+    }
+
+    /*
+     * Fallback ONLY when live ADT is unavailable AND the device is verified as
+     * J316s (T6000) or T6001 with matching _DSD shared-base descriptors.
+     */
+    if (!mca_is_j316s_compatible_soc(in->acpi_soc_id) || !in->dsd_bases_present)
+        return NTASI_MCA_SOC_ERR_UNSUPPORTED;
+
+    if (in->dsd_ap_gpio_base != NTASI_MCA_SOC_J316S_AP_GPIO_BASE ||
+        in->dsd_nub_gpio_base != NTASI_MCA_SOC_J316S_NUB_GPIO_BASE ||
+        in->dsd_pmgr_base != NTASI_MCA_SOC_J316S_PMGR_BASE ||
+        pmgr_len != NTASI_MCA_SOC_J316S_PMGR_LENGTH) {
+        return NTASI_MCA_SOC_ERR_CONFLICT;
+    }
+
+    out->ap_gpio_base = NTASI_MCA_SOC_J316S_AP_GPIO_BASE;
+    out->nub_gpio_base = NTASI_MCA_SOC_J316S_NUB_GPIO_BASE;
+    out->pmgr_base = NTASI_MCA_SOC_J316S_PMGR_BASE;
+    out->pmgr_length = NTASI_MCA_SOC_J316S_PMGR_LENGTH;
+    out->from_adt = false;
+    return NTASI_MCA_SOC_OK;
+}
+
+bool ntasi_mca_verify_board_amp_count(const struct ntasi_mca_adt_shared_bases *adt,
+                                      bool is_t8103,
+                                      uint32_t board_amp_count)
+{
+    if (board_amp_count == 0u || board_amp_count > NTASI_MCA_SOC_MAX_AMPS)
+        return false;
+
+    if (adt == NULL || !adt->adt_valid)
+        return true;
+
+    if (is_t8103) {
+        if (adt->tas5770_count > 0u)
+            return adt->tas5770_count == board_amp_count;
+        if (adt->walk_complete && adt->codec_bus_seen)
+            return false;
+        return true;
+    }
+
+    if (adt->sn012776_count > 0u)
+        return adt->sn012776_count == board_amp_count;
+    if (adt->walk_complete && adt->codec_bus_seen)
+        return false;
+    return true;
 }

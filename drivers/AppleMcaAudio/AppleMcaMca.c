@@ -315,12 +315,12 @@ NTSTATUS AppleMcaConfigureSpeakerLink(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRa
         cluster_count = 2u;
         tdm_chans = 2u;
         dma_chans = 4u;
-    } else if (amp_count == NTASI_TAS2764_J414S_AMP_COUNT) {
+    } else if (amp_count == 6u) {
         clusters_used = j414s_clusters;
         tdm_masks = j414s_masks;
         cluster_count = 2u;
         tdm_chans = 3u;
-        dma_chans = NTASI_TAS2764_J414S_AMP_COUNT;
+        dma_chans = amp_count;
     } else {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
