@@ -3,22 +3,152 @@
 
 #define RAIL_MASK 0xfu
 
-const APPLE_MEMORY_FLOOR_DESC AppleMemoryFloorT8142 = {
-    .VotersPa = UINT64_C(0x382700000),
-    .VotersBytes = 0x10000u,
+/*
+ * Per-SoC CLPC/PMC policy descriptors (matching Linux drivers/pmdomain/apple/pmc.c
+ * and drivers/soc/apple/clpc.c). Physical addresses and voter counts are ALWAYS
+ * populated from live ADT by AppleCpuFreqResolvePmcFromAdt().
+ */
+static const APPLE_MEMORY_FLOOR_DESC kPolicyT8132 = {
     .AgentStride = 0x4000u,
-    .RailsPa = UINT64_C(0x382806000),
     .RailsBytes = 0x3000u,
     .RailEnableOffset = 0x2000u,
-    .StaticAgents = (1u << 0) | (1u << 1) | (1u << 3), /* PMP, CLPC, AP */
-    .OwnAgent = 1u,
+    .AgentRails = 0x3u, /* DCS + SOC only (Linux apple_pmc_hw_t8132.rails = 2) */
     .SlowClusters = 1u << 0,
+    .DcsMax = 5u,
+    .HasPending = true,
+    .Cpu = { { 5u, 5u, 5u, 5u }, { 3u, 3u, 3u, 3u } },
+    .SlowCpu = { { 5u, 5u, 5u, 5u }, { 3u, 3u, 3u, 3u } },
+    .Gpu = { { 1u, 3u, 4u, 5u }, { 1u, 2u, 3u, 3u } },
+    .GpuPermille = { 160u, 500u, 800u },
+    .Ane = { 0u, 0u },
+};
+
+static const APPLE_MEMORY_FLOOR_DESC kPolicyT6040 = {
+    .AgentStride = 0x4000u,
+    .RailsBytes = 0x3000u,
+    .RailEnableOffset = 0x2000u,
+    .AgentRails = 0x3u, /* DCS + SOC only (Linux apple_pmc_hw_t6040.agent_rails = GENMASK(1, 0)) */
+    .SlowClusters = 1u << 0,
+    .DcsMax = 5u,
+    .HasPending = false,
+    .Cpu = { { 1u, 2u, 5u, 5u }, { 0u, 1u, 2u, 2u } },
+    .SlowCpu = { { 1u, 2u, 5u, 5u }, { 0u, 1u, 2u, 2u } },
+    .Gpu = { { 1u, 2u, 4u, 5u }, { 0u, 1u, 2u, 2u } },
+    .GpuPermille = { 160u, 500u, 800u },
+    .Ane = { 5u, 2u },
+};
+
+static const APPLE_MEMORY_FLOOR_DESC kPolicyT6041 = {
+    .AgentStride = 0x4000u,
+    .RailsBytes = 0x3000u,
+    .RailEnableOffset = 0x2000u,
+    .AgentRails = 0x3u, /* DCS + SOC only (Linux apple_pmc_hw_t6040.agent_rails = GENMASK(1, 0)) */
+    .SlowClusters = 1u << 0,
+    .DcsMax = 5u,
+    .HasPending = false,
+    .Cpu = { { 5u, 5u, 5u, 5u }, { 3u, 3u, 3u, 3u } },
+    .SlowCpu = { { 5u, 5u, 5u, 5u }, { 3u, 3u, 3u, 3u } },
+    .Gpu = { { 1u, 3u, 4u, 5u }, { 1u, 2u, 3u, 3u } },
+    .GpuPermille = { 160u, 500u, 800u },
+    .Ane = { 5u, 2u },
+};
+
+static const APPLE_MEMORY_FLOOR_DESC kPolicyT8140 = {
+    .AgentStride = 0x4000u,
+    .RailsBytes = 0x3000u,
+    .RailEnableOffset = 0x2000u,
+    .AgentRails = 0u, /* all rails (Linux apple_pmc_hw_t8140) */
+    .SlowClusters = 1u << 0,
+    .DcsMax = 4u,
+    .HasPending = false,
+    .Cpu = { { 1u, 2u, 3u, 4u }, { 0u, 0u, 0u, 0u } },
+    .SlowCpu = { { 1u, 2u, 3u, 4u }, { 0u, 0u, 0u, 0u } },
+    .Gpu = { { 1u, 2u, 3u, 4u }, { 1u, 2u, 3u, 3u } },
+    .GpuPermille = { 160u, 500u, 800u },
+    .Ane = { 4u, 3u },
+};
+
+static const APPLE_MEMORY_FLOOR_DESC kPolicyT8142 = {
+    .AgentStride = 0x4000u,
+    .RailsBytes = 0x3000u,
+    .RailEnableOffset = 0x2000u,
+    .AgentRails = 0u, /* all 3 rails (Linux apple_pmc_hw_t8142) */
+    .SlowClusters = 1u << 0,
+    .DcsMax = 7u,
+    .HasPending = false,
     .Cpu = { { 1u, 3u, 6u, 7u }, { 0u, 1u, 3u, 4u } },
     .SlowCpu = { { 1u, 2u, 3u, 3u }, { 0u, 0u, 1u, 1u } },
     .Gpu = { { 1u, 2u, 5u, 7u }, { 0u, 0u, 1u, 4u } },
     .GpuPermille = { 160u, 500u, 800u },
     .Ane = { 7u, 3u },
 };
+
+static const APPLE_MEMORY_FLOOR_DESC kPolicyT6050 = {
+    .AgentStride = 0x4000u,
+    .RailsBytes = 0x3000u,
+    .RailEnableOffset = 0x2000u,
+    .AgentRails = 0x3u, /* DCS + SOC only (Linux apple_pmc_hw_t6050.agent_rails = GENMASK(1, 0)) */
+    .SlowClusters = 0u, /* MCPU0/MCPU1/PCPU0 have no efficiency cluster */
+    .DcsMax = 6u,
+    .HasPending = true,
+    .Cpu = { { 2u, 4u, 5u, 5u }, { 1u, 2u, 2u, 2u } },
+    .SlowCpu = { { 2u, 4u, 5u, 5u }, { 1u, 2u, 2u, 2u } },
+    .Gpu = { { 2u, 4u, 5u, 6u }, { 1u, 2u, 2u, 2u } },
+    .GpuPermille = { 160u, 500u, 800u },
+    .Ane = { 0u, 0u },
+};
+
+static const APPLE_MEMORY_FLOOR_DESC kPolicyT8152 = {
+    .AgentStride = 0x4000u,
+    .RailsBytes = 0x3000u,
+    .RailEnableOffset = 0x2000u,
+    .AgentRails = 0u, /* all 3 rails (Linux apple_pmc_hw_t8152) */
+    .SlowClusters = 1u << 0,
+    .DcsMax = 7u,
+    .HasPending = false,
+    .Cpu = { { 2u, 4u, 6u, 7u }, { 1u, 2u, 3u, 4u } },
+    .SlowCpu = { { 1u, 2u, 3u, 3u }, { 0u, 0u, 1u, 1u } },
+    .Gpu = { { 1u, 2u, 5u, 7u }, { 0u, 0u, 1u, 4u } },
+    .GpuPermille = { 160u, 500u, 800u },
+    .Ane = { 7u, 3u },
+};
+
+bool
+AppleMemoryFloorPolicyForChipId(uint32_t ChipId, APPLE_MEMORY_FLOOR_DESC *Out)
+{
+    const APPLE_MEMORY_FLOOR_DESC *src = NULL;
+
+    if (Out == NULL)
+        return false;
+    switch (ChipId) {
+    case 0x8132u:
+        src = &kPolicyT8132;
+        break;
+    case 0x6040u:
+        src = &kPolicyT6040;
+        break;
+    case 0x6041u:
+        src = &kPolicyT6041;
+        break;
+    case 0x8140u:
+        src = &kPolicyT8140;
+        break;
+    case 0x8142u:
+        src = &kPolicyT8142;
+        break;
+    case 0x6050u:
+    case 0x6051u:
+        src = &kPolicyT6050;
+        break;
+    case 0x8152u:
+        src = &kPolicyT8152;
+        break;
+    default:
+        return false;
+    }
+    *Out = *src;
+    return true;
+}
 
 static uint32_t
 RailState(uint32_t Word, uint32_t Rail)

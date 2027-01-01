@@ -31,4 +31,5 @@ VOID MemoryFloorIdleExit(ULONG Cpu);
 VOID MemoryFloorRising(ULONG Cluster);          /* Windows raised this cluster's clock */
 VOID MemoryFloorDisplay(BOOLEAN Off);
 VOID MemoryFloorSuspend(BOOLEAN Suspend);       /* S4: no register access in between */
+VOID MemoryFloorWake(VOID);                     /* deep SoC sleep wake: re-apply enables & vote */
 VOID MemoryFloorStatus(APPLE_CPUFREQ_MEMORY_FLOOR_STATUS *Status);

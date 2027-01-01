@@ -2727,29 +2727,27 @@ static BOOLEAN AgxwG17SessionAttachFloor(struct agxw_g17_platform *P)
 {
     APPLE_MEMORY_FLOOR_INTERFACE *floor = P->memory_floor;
 
-    if (P->pmc_floor == 0u)
-        return FALSE;
-    if (floor == NULL && P->memory_floor_asked)
-        return FALSE;
-    P->memory_floor_asked = TRUE;
     if (floor == NULL)
     {
         UNICODE_STRING name;
         OBJECT_ATTRIBUTES oa;
         PCALLBACK_OBJECT callback = NULL;
 
+        if (P->memory_floor_asked)
+            return FALSE;
+        P->memory_floor_asked = TRUE;
         RtlInitUnicodeString(&name, APPLE_MEMORY_FLOOR_CALLBACK_NAME);
         InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
         if (!NT_SUCCESS(ExCreateCallback(&callback, &oa, FALSE, TRUE)))
             return FALSE;
         ExNotifyCallback(callback, APPLE_MEMORY_FLOOR_HELLO, &floor);
         ObDereferenceObject(callback);
+        if (floor == NULL || floor->Version != APPLE_MEMORY_FLOOR_VERSION ||
+            floor->Size < sizeof(*floor))
+            return FALSE;
+        P->memory_floor = floor;
     }
-    if (floor == NULL || floor->Version != APPLE_MEMORY_FLOOR_VERSION ||
-        floor->Size < sizeof(*floor) || !floor->Attach(AppleMemoryFloorGpu))
-        floor = NULL;
-    P->memory_floor = floor;
-    return floor != NULL;
+    return floor->Attach(AppleMemoryFloorGpu);
 }
 
 static VOID AgxwG17SessionRaiseFloor(struct agxw_g17_platform *P)
@@ -3352,6 +3350,8 @@ NTSTATUS AgxwG17SessionSuspendLocked(PAGXW_ADAPTER Adapter, POWER_ACTION ActionT
     {
         if (agxw_agx3_boot_stop_for_reset(&p->boot) != 0)
             return STATUS_DEVICE_HARDWARE_ERROR;
+        if (p->memory_floor != NULL)
+            p->memory_floor->Report(AppleMemoryFloorGpu, false);
         if (p->pmc.raised)
             (VOID)agxw_g17_pmc_restore(&p->pmc);
         AgxwG17IrqSilence(Adapter);

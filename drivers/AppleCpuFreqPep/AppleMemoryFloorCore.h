@@ -46,8 +46,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define APPLE_MEMORY_FLOOR_AGENTS     4u
-#define APPLE_MEMORY_FLOOR_RAILS      3u
+#define APPLE_MEMORY_FLOOR_AGENTS     4u    /* IOCTL snapshot slots (Floor[4], Counted[4]) */
+#define APPLE_MEMORY_FLOOR_RAILS      3u    /* IOCTL snapshot slots (Enable[3]) */
+#define APPLE_MEMORY_FLOOR_MAX_AGENTS 32u
+#define APPLE_MEMORY_FLOOR_MAX_RAILS  8u
 #define APPLE_MEMORY_FLOOR_LEVELS     4u
 #define APPLE_MEMORY_FLOOR_CLUSTERS   8u
 
@@ -63,7 +65,9 @@
 
 enum { AppleMemoryFloorDcs = 0, AppleMemoryFloorSoc = 1, AppleMemoryFloorRails = 2 };
 
-/* Per SoC. State tables: [DCS, SOC][level]. */
+/* Per SoC. Physical addresses and voter geometry are resolved from live ADT
+ * by AppleCpuFreqResolvePmcFromAdt(); demand curves come from AppleMemoryFloorPolicyForChipId().
+ * State tables: [DCS, SOC][level]. */
 typedef struct _APPLE_MEMORY_FLOOR_DESC {
     uint64_t VotersPa;              /* floor word of agent n at n * AgentStride */
     uint32_t VotersBytes;
@@ -71,9 +75,16 @@ typedef struct _APPLE_MEMORY_FLOOR_DESC {
     uint64_t RailsPa;               /* word n: the floor the PMC counts for agent n */
     uint32_t RailsBytes;
     uint32_t RailEnableOffset;      /* + 4 * rail: one bit per agent */
+    uint32_t Agents;                /* total voter agents from ADT voter-agent */
+    uint32_t Rails;                 /* total rails from ADT voter-rail-data */
+    uint32_t AgentRails;            /* bitmask of rails where agents are enabled; 0 = all Rails */
     uint32_t StaticAgents;          /* bits of the agents that always count */
     uint32_t OwnAgent;              /* the CLPC's */
+    uint32_t ApAgent;               /* the AP's */
+    uint32_t PmpAgent;              /* the PMP's */
     uint32_t SlowClusters;          /* bits of the efficiency clusters */
+    uint8_t  DcsMax;                /* highest DCS perf state on this SoC */
+    bool     HasPending;            /* T8132/T6050: poll floor+4 bit(OwnAgent)==0 before/after write */
     uint8_t Cpu[AppleMemoryFloorRails][APPLE_MEMORY_FLOOR_LEVELS];
     uint8_t SlowCpu[AppleMemoryFloorRails][APPLE_MEMORY_FLOOR_LEVELS];
     uint8_t Gpu[AppleMemoryFloorRails][APPLE_MEMORY_FLOOR_LEVELS];
@@ -81,7 +92,11 @@ typedef struct _APPLE_MEMORY_FLOOR_DESC {
     uint8_t Ane[AppleMemoryFloorRails];
 } APPLE_MEMORY_FLOOR_DESC;
 
-extern const APPLE_MEMORY_FLOOR_DESC AppleMemoryFloorT8142;
+/* Populate per-SoC demand curves, DcsMax, HasPending, AgentRails, and SlowClusters
+ * for ChipId (T8132/T6040/T6041/T8140/T8142/T6050/T6051/T8152). Leaves physical
+ * addresses zeroed so live ADT discovery must supply them. Returns false on M1-M3
+ * or unknown chips. */
+bool AppleMemoryFloorPolicyForChipId(uint32_t ChipId, APPLE_MEMORY_FLOOR_DESC *Out);
 
 /* What one sample knows. */
 typedef struct _APPLE_MEMORY_FLOOR_INPUT {

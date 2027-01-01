@@ -455,6 +455,7 @@ typedef struct _AGXW_ADAPTER {
         PnpStopSuccesses;
     ULONG J813UnifiedStopStage;
     struct agxw_kmd_wait_record KmdWaits;
+    uint32_t UnifiedChipId;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 #define AGXW_CONTEXT_MAGIC 0x54584347u
 typedef struct { ULONG Magic; PAGXW_ADAPTER Adapter; } AGXW_CONTEXT, *PAGXW_CONTEXT;
@@ -829,7 +830,7 @@ static void AgxwVideoNodesStart(PAGXW_ADAPTER a) { (void)a; }
 static void AgxwVideoNodesStop(PAGXW_ADAPTER a) { (void)a; }
 static void AgxwPublishHardwareInformation(PAGXW_ADAPTER a) { (void)a; }
 static void AgxwWakeAllocationShadowWaiters(PAGXW_ADAPTER a) { (void)a; }
-static BOOLEAN AgxwResolveProfileFromLiveAdt(uint32_t *out) { (void)out; return FALSE; }
+static BOOLEAN AgxwResolveProfileFromLiveAdt(uint32_t *out, uint32_t *chip) { (void)out; (void)chip; return FALSE; }
 static BOOLEAN AgxwG17IrqRingHasPending(PAGXW_ADAPTER a) { (void)a; return FALSE; }
 static BOOLEAN AgxwCompletionWakeFromG17Irq(PAGXW_ADAPTER a) { (void)a; return FALSE; }
 static SIZE_T AgxwComputeDynamicApertureSize(PDEVICE_OBJECT p) { (void)p; return 1024ull * 1024 * 1024; }
@@ -1439,6 +1440,7 @@ static void shutdown_d3(const char *dir)
             check(a->G17IrqArmed == 2 && ordered("STOP:g17-asc-write", "IRQ:silence-2") &&
                       irq_hw_drains[0] == 1 && irq_hw_drains[1] == 1,
                   "late receive still has a discard consumer after halt");
+            check(!floor_gpu_works, "the memory speed floor no longer waits for the GPU");
         } else {
             check(cpu_writes >= 2 && !g17_plat.boot.running && g17_plat.boot.powered_off &&
                       g17_plat.boot.suspended_off && g17_render.PowerSuspended == 1,
@@ -1513,6 +1515,7 @@ static void sleep_and_warm_d3(const char *dir)
     check(!g17_plat.boot.running && g17_plat.boot.powered_off && g17_plat.boot.suspended_off &&
               a->G17IrqArmed == 0 && pmgr_gfx_off == 1 && irq_hw_drains[0] == 1 && irq_hw_drains[1] == 1,
           "Hibernate halts ASC, drains/disarms IRQs, and powers off PMGR_GFX");
+    check(!floor_gpu_works, "the memory speed floor no longer waits for the GPU");
     check(a->PagingPoisoned == 0 && a->CompletionPoisoned == 0 && a->MailboxPoisoned == 0,
           "Hibernate leaves adapter unpoisoned for D0 cold restart");
     save(dir, "sleep_d3_hibernate", NULL);

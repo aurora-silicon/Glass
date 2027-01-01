@@ -2587,6 +2587,8 @@ SocGateLookNow(VOID)
         e->Counter = ReadGenericTimerCount();
         e->Record = gSocGate.WakeRecord;
         e->Raw = raw;
+        /* A deep SoC sleep may wipe PMC static voter enables and floor votes. */
+        MemoryFloorWake();
     }
     ExNotifyCallback(gSocGateCallback, APPLE_SOC_SLEEP_GATE_LOOK, &gSocGate);
 }
@@ -2929,7 +2931,6 @@ PowerStateCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argument2)
         MemoryFloorSuspend(TRUE);
         return;
     }
-    MemoryFloorSuspend(FALSE);
 
     /* Resuming to S0: cold Aura EL2 has no prepared sleep epoch. Reset cached
      * sleep state and stale pre-hibernate DVFS state, restore cluster P-states,
@@ -2976,6 +2977,8 @@ PowerStateCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argument2)
     }
     InterlockedExchange(&gSystemSuspended, 0);
     RestoreAllDomainsOpp();
+    /* Re-apply PMC static enables and floor votes after S4 / cold wake. */
+    MemoryFloorSuspend(FALSE);
     (VOID)KeSetEvent(&gThermalWakeEvent, IO_NO_INCREMENT, FALSE);
 }
 

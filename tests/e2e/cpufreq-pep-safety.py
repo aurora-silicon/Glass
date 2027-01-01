@@ -991,6 +991,80 @@ int main(int argc, char **argv) {
               "T8152 pmgr-child auto-enables fast-die");
     }
 
+    /* 12. Multi-SoC live-ADT PMC discovery (T8132, T6040 headless, T8140, T8142, T6050, T8152, M1-M3 disabled) */
+    {
+        APPLE_MEMORY_FLOOR_DESC pmc;
+
+        /* M1-M3 (no PMC voter properties): cleanly disabled */
+        buf = load_file(argv[4], &len);
+        CHECK(buf != NULL, "load t8103 for pmc check");
+        CHECK(!AppleCpuFreqResolvePmcFromAdt(0x8103u, buf, len, &pmc), "M1 T8103 PMC cleanly disabled");
+        free(buf);
+
+        /* T8132 (M4): 0xbc000 -> 0x382800000 / 0x3828aa000, HasPending=true, AgentRails=0x3 */
+        buf = load_file(argv[16], &len);
+        CHECK(buf != NULL, "load pmc_t8132");
+        CHECK(AppleCpuFreqResolvePmcFromAdt(0x8132u, buf, len, &pmc), "resolve pmc_t8132");
+        CHECK(pmc.VotersPa == UINT64_C(0x382800000) && pmc.RailsPa == UINT64_C(0x3828aa000) &&
+              pmc.VotersBytes == 0x10000u && pmc.Agents == 4u && pmc.Rails == 3u &&
+              pmc.HasPending && pmc.AgentRails == 0x3u && pmc.DcsMax == 5u &&
+              pmc.StaticAgents == 0xbu && pmc.OwnAgent == 1u,
+              "T8132 PMC PAs & geometry match live ADT + Linux pmc.c");
+        free(buf);
+
+        /* T6040 headless (dispext0 fallback, no disp0): 0xbc000 -> 0x504800000 / 0x5048aa000 */
+        buf = load_file(argv[17], &len);
+        CHECK(buf != NULL, "load pmc_t6040_headless");
+        CHECK(AppleCpuFreqResolvePmcFromAdt(0x6040u, buf, len, &pmc), "resolve pmc_t6040_headless");
+        CHECK(pmc.VotersPa == UINT64_C(0x504800000) && pmc.RailsPa == UINT64_C(0x5048aa000) &&
+              pmc.VotersBytes == 0x10000u && pmc.Agents == 4u && pmc.Rails == 4u &&
+              !pmc.HasPending && pmc.AgentRails == 0x3u && pmc.DcsMax == 5u,
+              "T6040 headless dispext0 fallback matches live ADT + Linux t604x.dtsi");
+        free(buf);
+
+        /* T8140 (A18 Pro): 0xbc000 -> 0x302800000 / 0x3028aa000 */
+        buf = load_file(argv[18], &len);
+        CHECK(buf != NULL, "load pmc_t8140");
+        CHECK(AppleCpuFreqResolvePmcFromAdt(0x8140u, buf, len, &pmc), "resolve pmc_t8140");
+        CHECK(pmc.VotersPa == UINT64_C(0x302800000) && pmc.RailsPa == UINT64_C(0x3028aa000) &&
+              pmc.Agents == 4u && pmc.Rails == 4u && pmc.DcsMax == 4u,
+              "T8140 PMC matches live ADT + Linux t8140.dtsi");
+        free(buf);
+
+        /* T8142 (M5): 0x114000 -> 0x382700000 / 0x382806000 bit-for-bit */
+        buf = load_file(argv[19], &len);
+        CHECK(buf != NULL, "load pmc_t8142");
+        CHECK(AppleCpuFreqResolveProfileFromAdt(0x8142u, buf, len, &rp), "resolve profile pmc_t8142");
+        CHECK(rp.MemoryFloorPresent && rp.Profile.MemoryFloor == &rp.MemoryFloor &&
+              rp.MemoryFloor.VotersPa == UINT64_C(0x382700000) &&
+              rp.MemoryFloor.RailsPa == UINT64_C(0x382806000) &&
+              rp.MemoryFloor.VotersBytes == 0x10000u && rp.MemoryFloor.Agents == 4u &&
+              rp.MemoryFloor.Rails == 3u && rp.MemoryFloor.StaticAgents == 0xbu &&
+              rp.MemoryFloor.DcsMax == 7u,
+              "T8142 live-ADT PMC matches legacy hardcoded PAs bit-for-bit");
+        free(buf);
+
+        /* T6050 (M5 Pro/Max): 0x114000 -> 0x286700000 / 0x286806000, 5 agents, HasPending */
+        buf = load_file(argv[20], &len);
+        CHECK(buf != NULL, "load pmc_t6050");
+        CHECK(AppleCpuFreqResolvePmcFromAdt(0x6050u, buf, len, &pmc), "resolve pmc_t6050");
+        CHECK(pmc.VotersPa == UINT64_C(0x286700000) && pmc.RailsPa == UINT64_C(0x286806000) &&
+              pmc.VotersBytes == 0x14000u && pmc.Agents == 5u && pmc.Rails == 4u &&
+              pmc.HasPending && pmc.AgentRails == 0x3u && pmc.DcsMax == 6u,
+              "T6050 5-agent PMC matches live ADT + Linux t6050-die0.dtsi");
+        free(buf);
+
+        /* T8152 (M6, pmgr-child): 0x1d4000 -> 0x302800000 / 0x3029c6000 */
+        buf = load_file(argv[21], &len);
+        CHECK(buf != NULL, "load pmc_t8152");
+        CHECK(AppleCpuFreqResolvePmcFromAdt(0x8152u, buf, len, &pmc), "resolve pmc_t8152");
+        CHECK(pmc.VotersPa == UINT64_C(0x302800000) && pmc.RailsPa == UINT64_C(0x3029c6000) &&
+              pmc.VotersBytes == 0x10000u && pmc.Agents == 4u && pmc.Rails == 3u &&
+              !pmc.HasPending && pmc.DcsMax == 7u,
+              "T8152 pmgr-child PMC matches live ADT + Linux t8152-j873-pmc.dtsi");
+        free(buf);
+    }
+
     printf("CHECKS=%d FAILURES=%d\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
@@ -1038,6 +1112,12 @@ def main() -> int:
     # OS-owned DependencyArrayCount, and must report measured residency, not a scaled count.
     pep_src = (REPO / "drivers" / "AppleCpuFreqPep" / "AppleCpuFreqPep.c").read_text()
     adt_win_src = (REPO / "common" / "adt" / "AppleAdtWin.h").read_text()
+    agx_gpu_src = (REPO / "drivers" / "AppleAgxWddm" / "km" / "AppleAgxWddmUnifiedGpu.c").read_text()
+    attach_start = agx_gpu_src.find("static BOOLEAN AgxwG17SessionAttachFloor(")
+    raise_start = agx_gpu_src.find("static VOID AgxwG17SessionRaiseFloor(", max(attach_start, 0))
+    boot_start = agx_gpu_src.find("NTSTATUS AgxwG17BootSession(", max(raise_start, 0))
+    attach_fn = agx_gpu_src[attach_start:raise_start] if attach_start >= 0 and raise_start > attach_start else ""
+    raise_fn = agx_gpu_src[raise_start:boot_start] if raise_start >= 0 and boot_start > raise_start else ""
     platform_rules = {
         "dependency per registered CPU": "DependencyArray[used].TargetProcessor = gCpus[i].KernelHandle" in pep_src,
         "DependencyArrayCount is read only": "DependencyArrayCount =" not in pep_src,
@@ -1055,6 +1135,12 @@ def main() -> int:
             "0x41555241534C5000ULL" in pep_src
             and "HV_AURA_CAP_SOC_SLEEP" in pep_src
             and "AppleCpuFreqSleepTestIdle(" in pep_src
+        ),
+        "FM-MF-MULTI-SOC: AgxwG17SessionAttachFloor attaches without pmc_floor gate": (
+            "APPLE_MEMORY_FLOOR_CALLBACK_NAME" in attach_fn
+            and "floor->Attach(AppleMemoryFloorGpu)" in attach_fn
+            and "pmc_floor" not in attach_fn
+            and "P->pmc_floor != 0u && P->pmc_windows[0] != NULL && P->pmc_windows[1] != NULL" in raise_fn
         ),
     }
     failed = [k for k, ok in platform_rules.items() if not ok]
@@ -1161,6 +1247,23 @@ def main() -> int:
             ]
             return make_adt(0x8152, "pmgr-child", props, arm_io_extra=[build_adt_node("pmp", [], [nub])])
 
+        def pmc_adt(chip_id: int, pmgr_name: str, disp_name: str,
+                    parent_base: int, bus_addr: int, win_size: int,
+                    agents: int, rails: int) -> bytes:
+            chosen = build_adt_node("chosen", [("chip-id", struct.pack("<I", chip_id))], [])
+            ranges = struct.pack("<QQQ", 0, parent_base, 0x400000000)
+            disp_reg = struct.pack("<QQQQ", 0x74000000, 0x10000, bus_addr, win_size)
+            disp = build_adt_node(disp_name, [("reg", disp_reg)], [])
+            pmgr = build_adt_node(pmgr_name, [
+                ("clpc-voter-agent-idx", struct.pack("<I", 1)),
+                ("pmp-voter-agent-idx", struct.pack("<I", 0)),
+                ("ap-voter-agent-idx", struct.pack("<I", 3)),
+                ("voter-agent", b"\x00" * (agents * 24)),
+                ("voter-rail-data", b"\x00" * (rails * 24)),
+            ], [])
+            arm_io = build_adt_node("arm-io", [("ranges", ranges)], [pmgr, disp])
+            return build_adt_node("device-tree", [], [chosen, arm_io])
+
         fixtures = {
             "t8142_full.adt": make_adt(0x8142, "pmgr", [
                 ("voltage-states1-sram", opp_pairs(t8142_e)),
@@ -1199,6 +1302,12 @@ def main() -> int:
             "t6050_swapped.adt": t6050_fast_die_adt(lanes=(b"MACC1", b"MACC0", b"PACC_ANE")),
             "t6040_fastdie.adt": t6040_fast_die_adt(),
             "t8152_fastdie.adt": t8152_fast_die_adt(),
+            "pmc_t8132.adt": pmc_adt(0x8132, "pmgr", "disp0", 0x200000000, 0x182800000, 0xbc000, 4, 3),
+            "pmc_t6040_headless.adt": pmc_adt(0x6040, "pmgr", "dispext0", 0x200000000, 0x304800000, 0xbc000, 4, 4),
+            "pmc_t8140.adt": pmc_adt(0x8140, "pmgr", "disp0", 0x200000000, 0x102800000, 0xbc000, 4, 4),
+            "pmc_t8142.adt": pmc_adt(0x8142, "pmgr", "disp0", 0x210000000, 0x172700000, 0x114000, 4, 3),
+            "pmc_t6050.adt": pmc_adt(0x6050, "pmgr", "disp0", 0x200000000, 0x086700000, 0x114000, 5, 4),
+            "pmc_t8152.adt": pmc_adt(0x8152, "pmgr-child", "disp0", 0x200000000, 0x102800000, 0x1d4000, 4, 3),
         }
         fixture_paths: list[str] = []
         for fname, blob in fixtures.items():

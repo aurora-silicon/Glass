@@ -6,7 +6,12 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#if defined(__has_include) && __has_include(<uchar.h>)
 #include <uchar.h>
+#else
+#include <stdint.h>
+typedef uint16_t char16_t;
+#endif
 #include "AppleMemoryFloor.c"
 
 #define FAIL(...) do { printf("FAIL line %d at %.1f ms: ", __LINE__, ms()); printf(__VA_ARGS__); \
@@ -18,8 +23,41 @@
 
 /* -- The machine ---------------------------------------------------------- */
 static uint64_t t = TPS;                 /* one second after power on */
-static uint32_t voter[4], enable[3];
+static double ms(void);
+static uint32_t voter[5], pending[5], enable[4];
 static bool powered = true, stuck = false, stuckWord = false;
+static unsigned pendingPolls = 0;
+static APPLE_MEMORY_FLOOR_DESC activeDesc;
+static const APPLE_MEMORY_FLOOR_DESC *t8142_desc(void)
+{
+    if (activeDesc.VotersPa == 0) {
+        EXPECT(AppleMemoryFloorPolicyForChipId(0x8142u, &activeDesc), "T8142 policy");
+        activeDesc.VotersPa = UINT64_C(0x382700000);
+        activeDesc.VotersBytes = 0x10000u;
+        activeDesc.RailsPa = UINT64_C(0x382806000);
+        activeDesc.Agents = 4u;
+        activeDesc.Rails = 3u;
+        activeDesc.StaticAgents = (1u << 0) | (1u << 1) | (1u << 3);
+        activeDesc.OwnAgent = 1u;
+        activeDesc.PmpAgent = 0u;
+        activeDesc.ApAgent = 3u;
+    }
+    return &activeDesc;
+}
+static const APPLE_MEMORY_FLOOR_DESC *t6050_desc(void)
+{
+    EXPECT(AppleMemoryFloorPolicyForChipId(0x6050u, &activeDesc), "T6050 policy");
+    activeDesc.VotersPa = UINT64_C(0x286700000);
+    activeDesc.VotersBytes = 0x14000u;
+    activeDesc.RailsPa = UINT64_C(0x286806000);
+    activeDesc.Agents = 5u;
+    activeDesc.Rails = 4u;
+    activeDesc.StaticAgents = (1u << 0) | (1u << 1) | (1u << 3);
+    activeDesc.OwnAgent = 1u;
+    activeDesc.PmpAgent = 0u;
+    activeDesc.ApAgent = 3u;
+    return &activeDesc;
+}
 static unsigned reads, writes;
 static KSPIN_LOCK *held;
 static struct { bool set, unlimited; uint64_t due; EXT_CALLBACK_FN fn; } timer;
@@ -43,15 +81,20 @@ void KeReleaseSpinLock(KSPIN_LOCK *l, KIRQL i) { (void)i; EXPECT(l->Held, "lock 
 PVOID MmMapIoSpaceEx(PHYSICAL_ADDRESS pa, size_t n, ULONG prot)
 {
     (void)prot;
-    if (pa.QuadPart == 0x382700000 && n == 0x10000) return (PVOID)(uintptr_t)0x10000000;
-    if (pa.QuadPart == 0x382806000 && n == 0x3000) return (PVOID)(uintptr_t)0x20000000;
-    FAIL("maps %#llx", (long long)pa.QuadPart);
+    if ((pa.QuadPart == 0x382700000 && n == 0x10000) ||
+        (pa.QuadPart == 0x286700000 && n == 0x14000))
+        return (PVOID)(uintptr_t)0x10000000;
+    if ((pa.QuadPart == 0x382806000 && n == 0x3000) ||
+        (pa.QuadPart == 0x286806000 && n == 0x3000))
+        return (PVOID)(uintptr_t)0x20000000;
+    FAIL("maps %#llx (%zu)", (long long)pa.QuadPart, n);
 }
 
 static uint32_t counted(unsigned agent)
 {
     uint32_t w = 0;
-    for (unsigned r = 0; r < 3; r++)
+    unsigned rmax = activeDesc.Rails ? activeDesc.Rails : 3u;
+    for (unsigned r = 0; r < rmax && r < 4u; r++)
         if (enable[r] & (1u << agent)) w |= voter[agent] & (0xfu << 4 * r);
     return w;
 }
@@ -60,7 +103,8 @@ static uint32_t counted(unsigned agent)
 static uint32_t rails(void)
 {
     uint32_t w = 0;
-    for (unsigned a = 0; a < 4; a++) w = AppleMemoryFloorMax(w, counted(a));
+    unsigned amax = activeDesc.Agents ? activeDesc.Agents : 4u;
+    for (unsigned a = 0; a < amax && a < 5u; a++) w = AppleMemoryFloorMax(w, counted(a));
     return w;
 }
 
@@ -68,14 +112,26 @@ static uint32_t *reg32(uintptr_t a, bool write)
 {
     EXPECT(powered, "register access while the SoC is off");
     EXPECT(held != NULL, "register access without the lock");
-    if (a >= 0x10000000 && a < 0x10010000 && (a & 0x3fff) == 0) {
-        EXPECT(!write || (a >> 14 & 3) == 1, "writes the floor of another agent");
-        return &voter[a >> 14 & 3];
+    if (a >= 0x10000000 && a < 0x10014000 && (a & 0x3fff) == 0) {
+        unsigned idx = (unsigned)((a - 0x10000000) >> 14);
+        EXPECT(idx < 5u, "agent out of range");
+        EXPECT(!write || idx == 1u, "writes the floor of another agent");
+        return &voter[idx];
     }
-    if (a >= 0x20002000 && a <= 0x20002008 && (a & 3) == 0) return &enable[(a - 0x20002000) / 4];
-    if (!write && a >= 0x20000000 && a <= 0x2000000c && (a & 3) == 0) {
+    if (!write && a >= 0x10000000 && a < 0x10014000 && (a & 0x3fff) == 4) {
+        unsigned idx = (unsigned)((a - 0x10000000) >> 14);
+        EXPECT(idx < 5u, "pending agent out of range");
+        if (pending[idx] != 0u) {
+            pendingPolls++;
+            if (pendingPolls >= 2u)
+                pending[idx] = 0u;
+        }
+        return &pending[idx];
+    }
+    if (a >= 0x20002000 && a <= 0x2000200c && (a & 3) == 0) return &enable[(a - 0x20002000) / 4];
+    if (!write && a >= 0x20000000 && a <= 0x20000010 && (a & 3) == 0) {
         static uint32_t c;
-        c = counted((a & 0xf) / 4);
+        c = counted((unsigned)((a & 0x1f) / 4));
         return &c;
     }
     FAIL("%s of an unknown register %#lx", write ? "write" : "read", (unsigned long)a);
@@ -216,7 +272,7 @@ static APPLE_MEMORY_FLOOR_INTERFACE *boot(uint32_t mode, bool once, uint32_t res
     APPLE_MEMORY_FLOOR_INTERFACE *i;
     reg[once ? 1 : 0].value = mode; reg[once ? 1 : 0].present = true;
     reg[2].value = rest; reg[2].present = true;
-    MemoryFloorStart(&AppleMemoryFloorT8142, &cpus, (HANDLE)1);
+    MemoryFloorStart(t8142_desc(), &cpus, (HANDLE)1);
     EXPECT(writes == 0, "writes before anybody asked");
     i = say_hello();
     if (gpu) {
@@ -236,7 +292,7 @@ static void settle(void) { run(700); low = 0x77; high = 0; wakes = 0; }
 static void off(void)            /* nothing at all happens */
 {
     reg[0].present = true;
-    MemoryFloorStart(&AppleMemoryFloorT8142, &cpus, (HANDLE)1);
+    MemoryFloorStart(t8142_desc(), &cpus, (HANDLE)1);
     MemoryFloorArm(); MemoryFloorRising(1); MemoryFloorDisplay(TRUE); MemoryFloorSuspend(TRUE); MemoryFloorSuspend(FALSE);
     busy[1] = 1; run(500);
     EXPECT(reads == 0 && writes == 0 && !say_hello(), "off, but not quiet");
@@ -285,7 +341,7 @@ static void cpu(void)            /* bursts and background work */
 static void old_gpu(void)        /* MF-3: a GPU driver that never attaches */
 {
     reg[0].value = 2; reg[0].present = true;
-    MemoryFloorStart(&AppleMemoryFloorT8142, &cpus, (HANDLE)1);
+    MemoryFloorStart(t8142_desc(), &cpus, (HANDLE)1);
     voter[1] = 0x47; run(200); MemoryFloorArm(); run(3000); busy[1] = 1; stateNow[1] = 100; MemoryFloorRising(1); run(500); busy[1] = 0; run(500);
     EXPECT(voter[1] == 0x47 && !st().Following, "moved another driver's floor to %#x", voter[1]);
 }
@@ -321,7 +377,7 @@ static void hibernate(void)      /* MF-1, MF-8 */
 static void stuck_word(void)     /* MF-9: the bits stick, the floor does not */
 {
     stuckWord = true; reg[0].value = 2; reg[0].present = true;
-    MemoryFloorStart(&AppleMemoryFloorT8142, &cpus, (HANDLE)1);
+    MemoryFloorStart(t8142_desc(), &cpus, (HANDLE)1);
     EXPECT(say_hello(), "no interface"); say_hello()->Attach(AppleMemoryFloorGpu); MemoryFloorArm();
     say_hello()->Report(AppleMemoryFloorGpu, true); run(1000);
     EXPECT(st().GaveUp == 2 && writes < 20, "gave up %u, %u writes", st().GaveUp, writes);
@@ -329,7 +385,7 @@ static void stuck_word(void)     /* MF-9: the bits stick, the floor does not */
 static void stuck_regs(void)     /* MF-9 */
 {
     reg[0].value = 2; reg[0].present = true; stuck = true;
-    MemoryFloorStart(&AppleMemoryFloorT8142, &cpus, (HANDLE)1);
+    MemoryFloorStart(t8142_desc(), &cpus, (HANDLE)1);
     say_hello()->Attach(AppleMemoryFloorGpu); MemoryFloorArm(); run(1000);
     EXPECT(st().GaveUp == 2 && writes < 20, "%u writes", writes);
 }
@@ -352,13 +408,39 @@ static void ane(void)
     i->Report(AppleMemoryFloorGpu, true); EXPECT(rails() == 0x47, "with the GPU: %#x", rails());
     i->Report(AppleMemoryFloorGpu, false); i->Report(AppleMemoryFloorAne, false); run(60); EXPECT(rails() == 0, "after: %#x", rails());
 }
+static void t6050_pending_and_agent_rails(void)
+{
+    APPLE_MEMORY_FLOOR_INTERFACE *i;
+    reg[0].value = 2; reg[0].present = true;
+    MemoryFloorStart(t6050_desc(), &cpus, (HANDLE)1);
+    i = say_hello();
+    EXPECT(i != NULL && i->Attach(AppleMemoryFloorGpu), "T6050 GPU attach");
+    MemoryFloorArm();
+    /* T6050 AgentRails = 0x3: rails 0 and 1 enabled, rail 2/3 left untouched */
+    EXPECT(enable[0] == 0xb && enable[1] == 0xb && enable[2] == 0 && enable[3] == 0,
+           "T6050 enables: %x %x %x %x", enable[0], enable[1], enable[2], enable[3]);
+    /* Simulate pending bit set on OwnAgent (bit 1); poll must wait until cleared. */
+    pending[1] = 1u << 1;
+    pendingPolls = 0;
+    i->Report(AppleMemoryFloorGpu, true);
+    EXPECT(pendingPolls >= 2u && pending[1] == 0u, "pending bit polled (%u)", pendingPolls);
+    EXPECT(rails() == 0x12, "T6050 GPU initial floor: %#x", rails());
+    run(60);
+    EXPECT(rails() == 0x26, "T6050 GPU sustained top floor: %#x", rails());
+    /* Deep sleep wake restores wiped enables and floor via MemoryFloorWake(). */
+    enable[0] = enable[1] = voter[1] = 0;
+    MemoryFloorWake();
+    EXPECT(enable[0] == 0xb && enable[1] == 0xb && enable[2] == 0 && rails() == 0x26,
+           "T6050 wake restore: en=%x/%x/%x rails=%#x", enable[0], enable[1], enable[2], rails());
+}
 
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*fn)(void); } all[] = {
         { "off", off }, { "voters", voters }, { "desktop", desktop }, { "longjob", longjob }, { "cpu", cpu },
         { "old_gpu", old_gpu }, { "foreign", foreign }, { "soc_sleep", soc_sleep }, { "hibernate", hibernate },
-        { "stuck_word", stuck_word }, { "stuck_regs", stuck_regs }, { "once", once }, { "once_unsaved", once_unsaved }, { "ane", ane } };
+        { "stuck_word", stuck_word }, { "stuck_regs", stuck_regs }, { "once", once }, { "once_unsaved", once_unsaved },
+        { "ane", ane }, { "t6050_pending_and_agent_rails", t6050_pending_and_agent_rails } };
     (void)votersMap; (void)railsMap;
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
         if (argc < 2) puts(all[i].name);

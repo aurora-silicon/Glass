@@ -13,8 +13,8 @@
 #include "AppleMemoryFloor.h"
 #include "AppleMemoryFloorInterface.h"
 #include "AppleMemoryFloorCore.h"
+#include "AppleCpuFreqCore.h"
 
-#define MEMORY_FLOOR_MAX_CPUS 32u
 #define MEMORY_FLOOR_WATCH_MS 64u       /* while nothing asks; never wakes a CPU for it */
 #define MEMORY_FLOOR_CPU_WINDOW_MS 3u   /* a shorter look at busy times says nothing */
 
@@ -24,7 +24,7 @@ typedef struct DECLSPEC_CACHEALIGN _MEMORY_FLOOR_CPU {
     volatile LONG64 IdleSince;
 } MEMORY_FLOOR_CPU;
 
-static MEMORY_FLOOR_CPU gCpu[MEMORY_FLOOR_MAX_CPUS];
+static MEMORY_FLOOR_CPU gCpu[APPLE_CPUFREQ_CORE_MAX_CPUS];
 static const APPLE_MEMORY_FLOOR_DESC *gDesc = NULL;
 static MEMORY_FLOOR_CPUS gCpus;
 static HANDLE gKey = NULL;
@@ -55,7 +55,7 @@ static struct {
     ULONG64 Ticks;                      /* of all ended stretches */
 } gUnit[AppleMemoryFloorUnits];
 static ULONG64 gCpuSampled = 0;
-static LONG64 gCpuIdleBase[MEMORY_FLOOR_MAX_CPUS];
+static LONG64 gCpuIdleBase[APPLE_CPUFREQ_CORE_MAX_CPUS];
 static ULONG gBusyPct[APPLE_MEMORY_FLOOR_CLUSTERS];
 static ULONG64 gAccounted = 0;
 static APPLE_CPUFREQ_MEMORY_FLOOR_STATUS gStatus;
@@ -109,21 +109,62 @@ FailedLocked(VOID)
     return TRUE;
 }
 
+static ULONG
+DescRailsCount(VOID)
+{
+    if (gDesc != NULL && gDesc->Rails != 0u && gDesc->Rails <= APPLE_MEMORY_FLOOR_MAX_RAILS)
+        return gDesc->Rails;
+    return APPLE_MEMORY_FLOOR_RAILS;
+}
+
+static ULONG
+DescAgentsCount(VOID)
+{
+    if (gDesc != NULL && gDesc->Agents != 0u && gDesc->Agents <= APPLE_MEMORY_FLOOR_MAX_AGENTS)
+        return gDesc->Agents;
+    return APPLE_MEMORY_FLOOR_AGENTS;
+}
+
+static BOOLEAN
+WaitVoterReadyLocked(volatile ULONG *Reg)
+{
+    const ULONG bit = 1u << gDesc->OwnAgent;
+    const ULONG64 deadline = Now() + gTicksPerMs; /* 1000 us, matching Linux pmc.c */
+
+    if (!gDesc->HasPending)
+        return TRUE;
+    while ((READ_REGISTER_ULONG(Reg + 1) & bit) != 0u) {
+        if (Now() >= deadline)
+            return FALSE;
+#if !defined(MEMORY_FLOOR_HOST_TEST)
+        __asm__ __volatile__("yield" ::: "memory");
+#endif
+    }
+    return TRUE;
+}
+
 /*
  * MF-1, MF-2. Before Arm only what the GPU driver did by itself until now: our own agent, on the two
- * rails it votes for.
+ * rails it votes for. After Arm honor gDesc->AgentRails (or all rails when 0) for gDesc->StaticAgents.
  */
 static VOID
 CheckVotersLocked(VOID)
 {
     const ULONG want = gArmed ? gDesc->StaticAgents : (1u << gDesc->OwnAgent);
-    const ULONG rails = gArmed ? APPLE_MEMORY_FLOOR_RAILS : (ULONG)AppleMemoryFloorRails;
+    const ULONG totalRails = DescRailsCount();
+    const ULONG railMask = gArmed
+                               ? (gDesc->AgentRails != 0u ? gDesc->AgentRails
+                                                          : ((1u << totalRails) - 1u))
+                               : ((1u << (ULONG)AppleMemoryFloorRails) - 1u);
     BOOLEAN lost = FALSE;
     ULONG rail;
 
-    for (rail = 0; rail < rails; rail++) {
-        const ULONG have = ReadEnable(rail);
+    for (rail = 0; rail < totalRails; rail++) {
+        ULONG have;
 
+        if ((railMask & (1u << rail)) == 0u)
+            continue;
+        have = ReadEnable(rail);
         if ((have & want) == want)
             continue;
         lost = TRUE;
@@ -155,7 +196,13 @@ static VOID
 VoteLocked(ULONG Word)
 {
     volatile ULONG *reg = (volatile ULONG *)(gVoters + gDesc->OwnAgent * gDesc->AgentStride);
-    const ULONG have = READ_REGISTER_ULONG(reg);
+    ULONG have;
+
+    if (!WaitVoterReadyLocked(reg)) {
+        (VOID)FailedLocked();
+        return;
+    }
+    have = READ_REGISTER_ULONG(reg);
 
     /* MF-3 */
     if (have != gWord && !gFresh) {
@@ -170,7 +217,7 @@ VoteLocked(ULONG Word)
     WRITE_REGISTER_ULONG(reg, Word);
     gWord = READ_REGISTER_ULONG(reg);
     gStatus.Writes++;
-    if (gWord != Word)
+    if (gWord != Word || !WaitVoterReadyLocked(reg))
         (VOID)FailedLocked();
     else
         gErrorsInRow = 0;
@@ -390,7 +437,8 @@ MemoryFloorStart(const struct _APPLE_MEMORY_FLOOR_DESC *Desc, const MEMORY_FLOOR
     KeInitializeSpinLock(&gLock);
     gStatus.Version = APPLE_CPUFREQ_MEMORY_FLOOR_STATUS_VERSION;
     gKey = Key;
-    if (Desc == NULL)
+    if (Desc == NULL || Desc->VotersPa == 0u || Desc->RailsPa == 0u ||
+        Desc->VotersBytes == 0u || Desc->RailsBytes == 0u || Desc->AgentStride == 0u)
         return;
     if (ReadSetting(L"MemFloorOnce", &gMode))
         gOnce = TRUE;
@@ -404,8 +452,8 @@ MemoryFloorStart(const struct _APPLE_MEMORY_FLOOR_DESC *Desc, const MEMORY_FLOOR
 
     gDesc = Desc;
     gCpus = *Cpus;
-    if (gCpus.Cpus > MEMORY_FLOOR_MAX_CPUS)
-        gCpus.Cpus = MEMORY_FLOOR_MAX_CPUS;
+    if (gCpus.Cpus > APPLE_CPUFREQ_CORE_MAX_CPUS)
+        gCpus.Cpus = APPLE_CPUFREQ_CORE_MAX_CPUS;
     gTicksPerMs = TicksPerSecond() / 1000u;
     gRestFloor = AppleMemoryFloorClamp(Desc, rest);
     AppleMemoryFloorInit(&gState, Desc, gRestFloor);
@@ -419,7 +467,7 @@ MemoryFloorStart(const struct _APPLE_MEMORY_FLOOR_DESC *Desc, const MEMORY_FLOOR
         gMode = APPLE_MEMORY_FLOOR_MODE_OFF;
         return;
     }
-    for (rail = 0; rail < APPLE_MEMORY_FLOOR_RAILS; rail++)
+    for (rail = 0; rail < APPLE_MEMORY_FLOOR_RAILS && rail < DescRailsCount(); rail++)
         gStatus.EnableAtBoot[rail] = ReadEnable(rail);
     if (gMode == APPLE_MEMORY_FLOOR_MODE_FOLLOW && !Publish())
         gMode = APPLE_MEMORY_FLOOR_MODE_VOTERS;
@@ -453,14 +501,14 @@ MemoryFloorArm(VOID)
 VOID
 MemoryFloorIdleEnter(ULONG Cpu)
 {
-    if (gVoters != NULL && Cpu < MEMORY_FLOOR_MAX_CPUS)
+    if (gVoters != NULL && Cpu < APPLE_CPUFREQ_CORE_MAX_CPUS)
         WriteNoFence64(&gCpu[Cpu].IdleSince, (LONG64)Now());
 }
 
 VOID
 MemoryFloorIdleExit(ULONG Cpu)
 {
-    if (gVoters != NULL && Cpu < MEMORY_FLOOR_MAX_CPUS) {
+    if (gVoters != NULL && Cpu < APPLE_CPUFREQ_CORE_MAX_CPUS) {
         const LONG64 since = ReadNoFence64(&gCpu[Cpu].IdleSince);
 
         WriteNoFence64(&gCpu[Cpu].IdleSince, 0);
@@ -524,6 +572,24 @@ MemoryFloorSuspend(BOOLEAN Suspend)
 }
 
 VOID
+MemoryFloorWake(VOID)
+{
+    KIRQL irql;
+
+    if (gVoters == NULL)
+        return;
+    KeAcquireSpinLock(&gLock, &irql);
+    if (!gSuspended && gGaveUp == 0) {
+        /* A deep SoC sleep may have cleared static voter enables and floor words. */
+        gFresh = TRUE;
+        gCpuSampled = 0;
+        gAccounted = 0;
+        EvaluateLocked(0);
+    }
+    KeReleaseSpinLock(&gLock, irql);
+}
+
+VOID
 MemoryFloorStatus(APPLE_CPUFREQ_MEMORY_FLOOR_STATUS *Status)
 {
     KIRQL irql;
@@ -531,6 +597,9 @@ MemoryFloorStatus(APPLE_CPUFREQ_MEMORY_FLOOR_STATUS *Status)
 
     KeAcquireSpinLock(&gLock, &irql);
     if (gVoters != NULL && !gSuspended) {
+        const ULONG agents = DescAgentsCount();
+        const ULONG rails = DescRailsCount();
+
         gStatus.Mode = gMode;
         gStatus.Attached = (gUnit[0].Attached ? 1u : 0u) | (gUnit[1].Attached ? 2u : 0u);
         gStatus.GaveUp = gGaveUp;
@@ -539,11 +608,11 @@ MemoryFloorStatus(APPLE_CPUFREQ_MEMORY_FLOOR_STATUS *Status)
         gStatus.RestFloor = gRestFloor;
         gStatus.Reasons = gState.Reasons;
         gStatus.GpuPermille = gState.GpuPermille;
-        for (i = 0; i < APPLE_MEMORY_FLOOR_AGENTS; i++) {
+        for (i = 0; i < APPLE_MEMORY_FLOOR_AGENTS && i < agents; i++) {
             gStatus.Floor[i] = ReadVoter(i);
             gStatus.Counted[i] = READ_REGISTER_ULONG((volatile ULONG *)(gRails + 4u * i));
         }
-        for (i = 0; i < APPLE_MEMORY_FLOOR_RAILS; i++)
+        for (i = 0; i < APPLE_MEMORY_FLOOR_RAILS && i < rails; i++)
             gStatus.Enable[i] = ReadEnable(i);
         if (gStatus.Following)
             AccountLocked(Now());

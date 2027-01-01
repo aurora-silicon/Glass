@@ -207,7 +207,6 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8142 = {
     .Name = "Apple M5 (T8142)",
     .DomainCount = 2u,
     .MaxCpus = 10u,
-    .MemoryFloor = &AppleMemoryFloorT8142,
     .TransitionTimeoutUs = APPLE_CPUFREQ_PSTATE_TIMEOUT_T8142_US,
     .HasStatusCurPs = false,
     .StepUpOnly = true,
@@ -2412,8 +2411,210 @@ AppleCpuFreqResolveProfileFromAdt(
             }
             ResolveFastDie(Out, &scan, chosenSlots);
         }
+        Out->MemoryFloorPresent = AppleCpuFreqResolvePmcFromAdt(
+            ChipId, AdtBuf, AdtSize, &Out->MemoryFloor);
+        if (Out->MemoryFloorPresent)
+            Out->Profile.MemoryFloor = &Out->MemoryFloor;
     }
 
+    return true;
+}
+
+typedef struct _APPLE_CPUFREQ_PMC_SCAN {
+    APPLE_ADT_ARMIO_RANGE Ranges[APPLE_ADT_MAX_ARMIO_RANGES];
+    uint32_t RangeCount;
+    const uint8_t *Disp0Reg;
+    uint32_t Disp0RegSize;
+    const uint8_t *DispExt0Reg;
+    uint32_t DispExt0RegSize;
+    bool HasClpcIdx;
+    bool HasPmpIdx;
+    bool HasApIdx;
+    bool Invalid;
+    uint32_t ClpcIdx;
+    uint32_t PmpIdx;
+    uint32_t ApIdx;
+    uint32_t Agents;
+    uint32_t Rails;
+} APPLE_CPUFREQ_PMC_SCAN;
+
+static int
+PmcAdtCallback(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx)
+{
+    APPLE_CPUFREQ_PMC_SCAN *s = (APPLE_CPUFREQ_PMC_SCAN *)userCtx;
+    (void)propRawSize;
+
+    if (depth == 1u && CpuFreqIsArmIoNode(path[1], pathLen[1])) {
+        if (s->RangeCount == 0u && AppleAdtStrEq(propName, 32u, "ranges") && propSize >= 24u) {
+            s->RangeCount = AppleAdtParseArmIoRanges(
+                propVal, propSize, s->Ranges, APPLE_ADT_MAX_ARMIO_RANGES);
+        }
+        return 1;
+    }
+
+    if (depth != 2u || !CpuFreqIsArmIoNode(path[1], pathLen[1]))
+        return 1;
+
+    if (AppleAdtStrEq(path[2], pathLen[2], "disp0")) {
+        if (s->Disp0Reg == NULL && AppleAdtStrEq(propName, 32u, "reg")) {
+            s->Disp0Reg = propVal;
+            s->Disp0RegSize = propSize;
+        }
+        return 1;
+    }
+    if (AppleAdtStrEq(path[2], pathLen[2], "dispext0")) {
+        if (s->DispExt0Reg == NULL && AppleAdtStrEq(propName, 32u, "reg")) {
+            s->DispExt0Reg = propVal;
+            s->DispExt0RegSize = propSize;
+        }
+        return 1;
+    }
+    if (AppleAdtStrEq(path[2], pathLen[2], "pmgr") ||
+        AppleAdtStrEq(path[2], pathLen[2], "pmgr-child")) {
+        if (AppleAdtStrEq(propName, 32u, "clpc-voter-agent-idx")) {
+            if (propSize != 4u)
+                s->Invalid = true;
+            else if (!s->HasClpcIdx) {
+                s->ClpcIdx = AppleAdtRd32(propVal);
+                s->HasClpcIdx = true;
+            }
+        } else if (AppleAdtStrEq(propName, 32u, "pmp-voter-agent-idx")) {
+            if (propSize != 4u)
+                s->Invalid = true;
+            else if (!s->HasPmpIdx) {
+                s->PmpIdx = AppleAdtRd32(propVal);
+                s->HasPmpIdx = true;
+            }
+        } else if (AppleAdtStrEq(propName, 32u, "ap-voter-agent-idx")) {
+            if (propSize != 4u)
+                s->Invalid = true;
+            else if (!s->HasApIdx) {
+                s->ApIdx = AppleAdtRd32(propVal);
+                s->HasApIdx = true;
+            }
+        } else if (AppleAdtStrEq(propName, 32u, "voter-agent")) {
+            if (propSize == 0u || (propSize % 24u) != 0u)
+                s->Invalid = true;
+            else if (s->Agents == 0u)
+                s->Agents = propSize / 24u;
+        } else if (AppleAdtStrEq(propName, 32u, "voter-rail-data")) {
+            if (propSize == 0u || (propSize % 24u) != 0u)
+                s->Invalid = true;
+            else if (s->Rails == 0u)
+                s->Rails = propSize / 24u;
+        }
+    }
+    return 1;
+}
+
+bool
+AppleCpuFreqResolvePmcFromAdt(
+    uint32_t ChipId,
+    const uint8_t *AdtBuf,
+    uint32_t AdtSize,
+    APPLE_MEMORY_FLOOR_DESC *Out)
+{
+    APPLE_MEMORY_FLOOR_DESC desc;
+    APPLE_CPUFREQ_PMC_SCAN scan;
+    const uint8_t *dispReg;
+    uint32_t dispRegSize;
+    uint64_t busAddr;
+    uint64_t winSize;
+    uint64_t votersPa;
+    uint64_t railsOff;
+    uint32_t votersBytes;
+    uint32_t staticAgents;
+    uint8_t *raw;
+    size_t k;
+    uint32_t i;
+
+    if (Out == NULL)
+        return false;
+    raw = (uint8_t *)Out;
+    for (k = 0u; k < sizeof(*Out); k++)
+        raw[k] = 0u;
+    if (AdtBuf == NULL || AdtSize < 64u)
+        return false;
+    if (!AppleMemoryFloorPolicyForChipId(ChipId, &desc))
+        return false;
+
+    raw = (uint8_t *)&scan;
+    for (k = 0u; k < sizeof(scan); k++)
+        raw[k] = 0u;
+    if (!AppleAdtWalkProps(AdtBuf, AdtSize, PmcAdtCallback, &scan))
+        return false;
+    if (scan.Invalid || !scan.HasClpcIdx ||
+        scan.Agents == 0u || scan.Agents > APPLE_MEMORY_FLOOR_MAX_AGENTS ||
+        scan.Rails < (uint32_t)AppleMemoryFloorRails ||
+        scan.Rails > APPLE_MEMORY_FLOOR_MAX_RAILS) {
+        return false;
+    }
+    if (scan.ClpcIdx >= scan.Agents ||
+        (scan.HasPmpIdx && scan.PmpIdx >= scan.Agents) ||
+        (scan.HasApIdx && scan.ApIdx >= scan.Agents)) {
+        return false;
+    }
+
+    dispReg = (scan.Disp0Reg != NULL && scan.Disp0RegSize >= 16u) ? scan.Disp0Reg : scan.DispExt0Reg;
+    dispRegSize = (scan.Disp0Reg != NULL && scan.Disp0RegSize >= 16u) ? scan.Disp0RegSize : scan.DispExt0RegSize;
+    if (dispReg == NULL || dispRegSize < 16u || (dispRegSize % 16u) != 0u)
+        return false;
+
+    busAddr = AppleAdtRd64(dispReg + dispRegSize - 16u);
+    winSize = AppleAdtRd64(dispReg + dispRegSize - 8u);
+    if (winSize < 0x10000ULL || (winSize & 0xFFFULL) != 0ULL)
+        return false;
+
+    votersPa = AppleAdtTranslateArmIoAddr(scan.Ranges, scan.RangeCount, busAddr, winSize);
+    if (votersPa == 0ULL || (votersPa & 0x3FFFULL) != 0ULL)
+        return false;
+
+    railsOff = (winSize == 0xBC000ULL) ? 0xAA000ULL : (winSize - 0xE000ULL);
+    votersBytes = scan.Agents * desc.AgentStride;
+    if (votersBytes == 0u || railsOff < (uint64_t)votersBytes ||
+        railsOff + (uint64_t)desc.RailsBytes > winSize) {
+        return false;
+    }
+
+    staticAgents = (1u << scan.ClpcIdx);
+    if (scan.HasPmpIdx)
+        staticAgents |= (1u << scan.PmpIdx);
+    if (scan.HasApIdx)
+        staticAgents |= (1u << scan.ApIdx);
+
+    desc.VotersPa = votersPa;
+    desc.VotersBytes = votersBytes;
+    desc.RailsPa = votersPa + railsOff;
+    desc.Agents = scan.Agents;
+    desc.Rails = scan.Rails;
+    desc.StaticAgents = staticAgents;
+    desc.OwnAgent = scan.ClpcIdx;
+    desc.PmpAgent = scan.HasPmpIdx ? scan.PmpIdx : 0u;
+    desc.ApAgent = scan.HasApIdx ? scan.ApIdx : 0u;
+
+    /* Clamp DCS demand entries to the SoC's DcsMax ceiling. */
+    if (desc.DcsMax > 0u) {
+        for (i = 0u; i < APPLE_MEMORY_FLOOR_LEVELS; i++) {
+            if (desc.Cpu[AppleMemoryFloorDcs][i] > desc.DcsMax)
+                desc.Cpu[AppleMemoryFloorDcs][i] = desc.DcsMax;
+            if (desc.SlowCpu[AppleMemoryFloorDcs][i] > desc.DcsMax)
+                desc.SlowCpu[AppleMemoryFloorDcs][i] = desc.DcsMax;
+            if (desc.Gpu[AppleMemoryFloorDcs][i] > desc.DcsMax)
+                desc.Gpu[AppleMemoryFloorDcs][i] = desc.DcsMax;
+        }
+        if (desc.Ane[AppleMemoryFloorDcs] > desc.DcsMax)
+            desc.Ane[AppleMemoryFloorDcs] = desc.DcsMax;
+    }
+
+    *Out = desc;
     return true;
 }
 
