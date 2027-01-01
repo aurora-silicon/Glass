@@ -985,7 +985,8 @@ static uint32_t AppleSdHostRead32(void *Context, uint32_t Offset)
 {
     PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)Context;
 
-    if (slot->RegisterBase == NULL || Offset + 4u > slot->RegisterLength) {
+    if (slot == NULL || slot->RegisterBase == NULL ||
+        slot->RegisterLength < 4u || Offset > slot->RegisterLength - 4u) {
         return 0xFFFFFFFFu;
     }
 
@@ -996,7 +997,8 @@ static void AppleSdHostWrite32(void *Context, uint32_t Offset, uint32_t Value)
 {
     PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)Context;
 
-    if (slot->RegisterBase == NULL || Offset + 4u > slot->RegisterLength) {
+    if (slot == NULL || slot->RegisterBase == NULL ||
+        slot->RegisterLength < 4u || Offset > slot->RegisterLength - 4u) {
         return;
     }
 
@@ -1007,7 +1009,8 @@ static void AppleSdHostWrite16(void *Context, uint32_t Offset, uint16_t Value)
 {
     PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)Context;
 
-    if (slot->RegisterBase == NULL || Offset + 2u > slot->RegisterLength) {
+    if (slot == NULL || slot->RegisterBase == NULL ||
+        slot->RegisterLength < 2u || Offset > slot->RegisterLength - 2u) {
         return;
     }
 
@@ -1021,7 +1024,8 @@ static void AppleSdHostWrite8(void *Context, uint32_t Offset, uint8_t Value)
 {
     PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)Context;
 
-    if (slot->RegisterBase == NULL || Offset + 1u > slot->RegisterLength) {
+    if (slot == NULL || slot->RegisterBase == NULL ||
+        slot->RegisterLength < 1u || Offset > slot->RegisterLength - 1u) {
         return;
     }
 
@@ -3906,9 +3910,11 @@ static VOID AppleSdHostCleanup(PSD_MINIPORT Miniport)
         /* Do NOT touch BAR0 MMIO here: sdport!SdhostFdoStopDevice has already
          * unmapped BAR0 (MmUnmapIoSpace) before invoking Miniport->Cleanup()
          * on PnP remove/disable, so any register write faults with 0x50
-         * PAGE_FAULT_IN_NONPAGED_AREA in sdport!SdPortWriteRegisterUlong. */
+         * PAGE_FAULT_IN_NONPAGED_AREA in sdport!SdPortWriteRegisterUlong.
+         * Keep slot->Bus.context intact so any late bus callback still sees
+         * slot->RegisterBase == NULL and exits cleanly instead of passing a
+         * NULL context. */
         slot->RegisterBase = NULL;
-        slot->Bus.context = NULL;
 
         /* Take the DART stream back out of bypass only once this slot can no
          * longer issue anything.  A stream left in bypass after unload would
