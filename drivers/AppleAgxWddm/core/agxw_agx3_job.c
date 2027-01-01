@@ -613,11 +613,8 @@ static uint64_t job_compute_storage_bytes(const struct agxw_g17_job *j)
 }
 static uint64_t job_deflake_bytes(const struct agxw_g17_job *j)
 {
-    const uint32_t clusters = job_num_clusters(j);
     uint32_t extent = 0u;
-    if (clusters <= 1u)
-        return AGXW_G17_TARGET_PAGE_BYTES;
-    agxw_g17_context_store_offsets(clusters, NULL, NULL, &extent);
+    agxw_g17_context_store_offsets(job_num_clusters(j), NULL, NULL, &extent);
     return ((uint64_t)extent + AGXW_G17_TARGET_PAGE_BYTES - 1u) &
            ~(uint64_t)(AGXW_G17_TARGET_PAGE_BYTES - 1u);
 }
@@ -1233,7 +1230,7 @@ static void triangle_parameters(struct agxw_g17_render_parameters *p,
     c->ta_tile_control = 0x10c08860u;
     c->ta_dispatch_control = 0x700u;
     c->fragment_raster_control = UINT64_C(0x200000ff0200);
-    c->fragment_tile_flags = UINT64_C(0x200003717f);
+    c->fragment_tile_flags = UINT64_C(0x2000036011);
     c->store_pipeline_2_bind = 0;
     c->store_pipeline_2 = UINT64_C(0x10000170400);
     c->partial_store_pipeline_2_bind = 0;
@@ -1288,11 +1285,11 @@ static int translate_to(struct agxw_g17_job *j, const void *payload, size_t byte
         return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 5);
     }
     /* 0.19.19.0: tib_blocks above the forced +0x1fb0 (FAILURE-MODES-stage1-tib.md).
-     * 0.47.12.0: 2x/4x MSAA (admitted at sample_size_B == 8 matching +0x1fb0 = 8)
-     * encodes tib_blocks = samples << 16 (25G76 Linux m5/drm.rs:344). */
+     * For MSAA the translator puts the ISP sample allocation there, in
+     * bits 16..20 only. */
     const uint32_t msaa_samples = 1u << (uint32_t)(p->utile_config & 3u);
-    const int msaa_tib_ok = (msaa_samples == 2u || msaa_samples == 4u) &&
-                            p->tib_blocks == ((uint64_t)msaa_samples << 16);
+    const int msaa_tib_ok = msaa_samples > 1u && p->tib_blocks != 0u &&
+                            (p->tib_blocks & ~UINT64_C(0x1f0000)) == 0u;
     if (!msaa_tib_ok && p->tib_blocks > AGXW_G17_JOB_TIB_BLOCKS_MAX)
     {
         if (refusal != NULL)
@@ -1307,13 +1304,22 @@ static int translate_to(struct agxw_g17_job *j, const void *payload, size_t byte
 }
 
 static int apply_render_resource_plan(struct agxw_g17_job *j,
+                                      const struct agxw_g17_render_parameters *p,
                                       struct agxw_g17_render_controls *controls,
                                       uint64_t usc_required[2],
                                       const struct agxw_g17_render_resource_plan *plan,
                                       struct agxw_g17_job_refusal *refusal)
 {
     if (controls == NULL || usc_required == NULL || plan == NULL || !plan->valid)
-        return 0;
+    {
+        /* The translator's own reservation for a multisample pass covers up to
+         * four samples. Eight need the sizes the client declares. */
+        if ((p->utile_config & 3u) != 3u)
+            return 0;
+        if (refusal != NULL)
+            refusal->job_check = AGXW_G17_JOB_CHECK_USC;
+        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 7);
+    }
     controls->ta.resource_flags = plan->ta_resource_flags;
     controls->ta.ptc_max = plan->ta_ptc_max;
     controls->fragment.resource_flags = plan->fragment_resource_flags;
@@ -1816,7 +1822,8 @@ static int encode_deflake_slot(struct agxw_g17_job *j, uint32_t target_slot, uin
         memset(dfl->memory.cpu, 0, (size_t)dfl->bytes);
         return 0;
     }
-    if (agxw_g17_initialize_deflake(dfl->memory.cpu, (size_t)dfl->bytes, width, height) != 0)
+    if (agxw_g17_initialize_deflake(dfl->memory.cpu, (size_t)dfl->bytes, job_num_clusters(j), width,
+                                    height) != 0)
         return fail(j, AGXW_G17_JOB_ERR_ENCODE, 0xdf);
     return 0;
 }
@@ -1876,24 +1883,24 @@ static int apply_owned_state_slot(struct agxw_g17_job *j, uint32_t slot)
     const struct agxw_g17_job_object *dfl = target_slot_obj_c(j, tslot, 2u);
     const uint64_t scene_off = (uint64_t)(slot + 1u) * 0x40u;
     const uint64_t ts_base = JOB_HIGH + slot_timestamps_off(slot);
+    struct agxw_g17_target_layout layout;
+    uint32_t aux_off, stream_off;
+
+    /* The firmware is told the size this render needs, not the size of the
+     * (possibly larger) object it runs on. */
+    if (agxw_g17_render_target_layout(p->width, p->height, p->layers, p->utile_width,
+                                      p->utile_height, job_num_clusters(j), &layout) != 0)
+        return fail(j, AGXW_G17_JOB_ERR_ENCODE, p->utile_config);
+    p->tpc_size = layout.tpc_geometry_bytes;
     p->context_base = DRIVER_BASE;
     p->tilemap = tgt->va;
     p->layermeta = tgt->va + j->layermeta_offset;
     p->heapmeta = tgt->va + j->heapmeta_offset;
     p->tpc = tpc->va;
     p->deflake_3 = dfl->va;
-    if (job_num_clusters(j) > 1u)
-    {
-        uint32_t aux_off = 0x40u, stream_off = 0x340u;
-        agxw_g17_context_store_offsets(job_num_clusters(j), &aux_off, &stream_off, NULL);
-        p->deflake_2 = dfl->va + aux_off;
-        p->deflake_1 = dfl->va + stream_off;
-    }
-    else
-    {
-        p->deflake_2 = dfl->va + 0x40u;
-        p->deflake_1 = dfl->va + 0x340u;
-    }
+    agxw_g17_context_store_offsets(job_num_clusters(j), &aux_off, &stream_off, NULL);
+    p->deflake_2 = dfl->va + aux_off;
+    p->deflake_1 = dfl->va + stream_off;
     p->ta_status = j->ta_status.va;
     p->fragment_status = j->fragment_status.va;
     p->aux_fb = j->auxiliary.va;
@@ -2091,11 +2098,7 @@ static int encode_descriptors_slot(struct agxw_g17_job *j, uint32_t slot, uint8_
     put32(fragment, 0x2154, queue_ids[1]);
     put32(fragment, 0x215c, 0);
     put64(fragment, 0x2160, (UINT64_C(1) << 40) | 1u);
-    /* Fixed 256x256 reference controls observed in the successful 25G76 draw.
-     * On M5_GRAPH, +0x788 carries the real per-geometry TPC byte size (slices.sizes[0])
-     * rather than the 0x800 single-cluster 256x256 constant. */
-    if (!m5_graph(j))
-        put8(ta, 0x789, 8u);
+    /* Fixed 256x256 reference controls observed in the successful 25G76 draw. */
     put8(ta, 0x85f, 7u);
     put32(ta, 0x892, 0);
     if (!m5_graph(j))
@@ -2120,6 +2123,20 @@ static int encode_descriptors_slot(struct agxw_g17_job *j, uint32_t slot, uint8_
     {
         put8(fragment, 0x21cc, 0);
         put8(fragment, 0x222d, 0);
+    }
+    if (agxw_g17_profile_is_common26(j->boot->profile))
+    {
+        /* The 27.x firmware names the context in both commands by one token,
+         * the context slot above its reuse generation, and reads the last two
+         * fragment flags seven bytes further on. */
+        const uint64_t token =
+            ((uint64_t)j->context << 58) | (uint64_t)j->parameters.context_generation;
+        put64(ta, 0x94d, token);
+        put64(fragment, 0x21e7, token);
+        put8(fragment, 0x2208, 0);
+        put8(fragment, 0x220c, 0);
+        put32(fragment, 0x220f, 1u);
+        put8(fragment, 0x2213, 1u);
     }
     return 0;
 }
@@ -2456,10 +2473,23 @@ static int prepare_entry(struct agxw_g17_job *j, uint32_t stage, uint32_t genera
     }
     else
     {
-        static const uint32_t rce_m5[4][2] = {{0xa0, 87}, {0x7c0, 18}, {0xee0, 25}, {0x1600, 12}};
-        static const uint32_t rce_m5_graph[4][2] = {{0xa0, 88}, {0x7c0, 17}, {0xee0, 24}, {0x1600, 12}};
-        static const uint32_t rce_g17p[4][2] = {{0xa0, 87}, {0x7c0, 16}, {0xee0, 23}, {0x1600, 10}};
-        const uint32_t (*rce)[2] = m5_graph(j) ? rce_m5_graph : (job_is_g17p(j) ? rce_g17p : rce_m5);
+        /* The three partial programs run as one segment, so each names its full length. */
+        static const uint32_t rce_m5[4][2] = {{0xa0, 87},
+                                              {0x7c0, AGXW_G17_PARTIAL_STORE_REGISTER_COUNT},
+                                              {0xee0, AGXW_G17_PARTIAL_RESUME_REGISTER_COUNT},
+                                              {0x1600, AGXW_G17_PARTIAL_LOAD_REGISTER_COUNT}};
+        static const uint32_t rce_m5_graph[4][2] = {
+            {0xa0, 88},
+            {0x7c0, AGXW_G17_M5_PARTIAL_STORE_REGISTER_COUNT},
+            {0xee0, AGXW_G17_M5_PARTIAL_RESUME_REGISTER_COUNT},
+            {0x1600, AGXW_G17_PARTIAL_LOAD_REGISTER_COUNT}};
+        static const uint32_t rce_g17p[4][2] = {
+            {0xa0, 87},
+            {0x7c0, AGXW_G17_G17P_PARTIAL_STORE_REGISTER_COUNT},
+            {0xee0, AGXW_G17_G17P_PARTIAL_RESUME_REGISTER_COUNT},
+            {0x1600, AGXW_G17_G17P_PARTIAL_LOAD_REGISTER_COUNT}};
+        const uint32_t (*rce)[2] =
+            m5_graph(j) ? rce_m5_graph : (job_is_g17p(j) ? rce_g17p : rce_m5);
         for (unsigned i = 0; i < 4u; i++)
         {
             o.rce[i].address = low + rce[i][0];
@@ -4020,6 +4050,9 @@ static int agx3_job_can_pipeline(const struct agxw_g17_job *j, const void *comma
     case 4u:
         samples_log2 = 2u;
         break;
+    case 8u:
+        samples_log2 = 3u;
+        break;
     default:
         return 0;
     }
@@ -4451,8 +4484,8 @@ static int agx3_job_submit_ex(struct agxw_g17_job *j, const void *command, size_
         j->render_flags = j->next_render_flags;
         j->usc_required[0] = j->next_usc_required[0];
         j->usc_required[1] = j->next_usc_required[1];
-        if ((status = apply_render_resource_plan(j, &j->controls, j->usc_required, render_plan,
-                                                 &j->refusal)) != 0)
+        if ((status = apply_render_resource_plan(j, &j->parameters, &j->controls, j->usc_required,
+                                                 render_plan, &j->refusal)) != 0)
             goto failed;
         j->needs_command = 0;
         /* The driver objects' addresses, as build() applied them to generation 1. */
@@ -4643,6 +4676,10 @@ _Static_assert(AGXW_G17_COMPUTE_GRAPH >= JOB_LIST + JOB_LIST_BYTES &&
                    AGXW_G17_COMPUTE_DESC_LOW >= JOB_LOW + JOB_BYTES &&
                    AGXW_G17_COMPUTE_DESC_RING_LOW + AGXW_G17_COMPUTE_DESC_RING_BYTES <= ENTRY_LOW,
                "queue-12 objects clear of the render job's (F50)");
+_Static_assert(AGXW_G17_COMPUTE_USAGE >=
+                       AGXW_G17_COMPUTE_SIGNALS + AGXW_G17_COMPUTE_SIGNALS_OBJECT_BYTES &&
+                   AGXW_G17_COMPUTE_USAGE + PAGE <= AGXW_G17_COMPUTE_DESC_RING,
+               "the usage page's firmware view is clear of the queue-12 objects");
 
 static struct agxw_g17_job_memory *compute_memory(struct agxw_g17_job *j, unsigned i)
 {
@@ -5192,7 +5229,17 @@ static int compute_allocate(struct agxw_g17_job *j)
 static int compute_map(struct agxw_g17_job *j)
 {
     struct agxw_kernel_uat_mapper *kernel = &j->boot->mapper;
+    /* The page the GPU records private-memory use in (register 0x14070). The
+     * firmware reads the record, so it needs its own view of the same page. */
+    const uint64_t usage_off =
+        agxw_g17_compute_operand_bytes(job_num_clusters(j), job_cores_per_cluster(j)) + PAGE;
+    struct agxw_g17_job_memory usage = j->compute.memory;
     int status;
+    if (usage_off + PAGE > j->compute.bytes)
+        return fail(j, AGXW_G17_JOB_ERR_ARGUMENT, usage_off);
+    usage.physical += usage_off;
+    usage.cpu = (uint8_t *)usage.cpu + usage_off;
+    usage.bytes = PAGE;
     j->compute_owner = 1; /* from the first leaf on: one owner per boot */
     if ((status = map_kernel(j, AGXW_G17_COMPUTE_DESC, &j->compute_descriptor, &prot_fw_shared_rw)) != 0 ||
         (status = map_kernel(j, AGXW_G17_COMPUTE_DESC_LOW, &j->compute_descriptor, &prot_lower_rw)) != 0 ||
@@ -5209,7 +5256,10 @@ static int compute_map(struct agxw_g17_job *j)
                                AGXW_G17_COMPUTE_ENTRY_OBJECT_BYTES)) != 0 ||
         (status = map_kernel(j, AGXW_G17_COMPUTE_SIGNALS, &j->compute_signals, &prot_fw_shared_rw)) != 0 ||
         (status = map_kernel(j, AGXW_G17_COMPUTE_GRAPH, &j->compute_graph, &prot_fw_shared_rw)) != 0 ||
-        (status = map_kernel(j, AGXW_G17_COMPUTE_LIST, &j->compute_list, &prot_fw_shared_rw)) != 0)
+        (status = map_kernel(j, AGXW_G17_COMPUTE_LIST, &j->compute_list, &prot_fw_shared_rw)) != 0 ||
+        (status = map_kernel(j, AGXW_G17_COMPUTE_USAGE, &usage, &prot_fw_shared_rw)) != 0 ||
+        (status = same_backing(j, kernel, AGXW_G17_COMPUTE_USAGE, j->vm,
+                               j->compute.va + usage_off, PAGE)) != 0)
         return status;
     if (m5_graph(j))
     {
@@ -6301,8 +6351,8 @@ static int build_rest(struct agxw_g17_job *j, const void *first, size_t first_by
     enter(j, AGXW_G17_JOB_STAGE_TRANSLATE);
     if ((status = translate(j, first, first_bytes)) != 0)
         return status;
-    if ((status = apply_render_resource_plan(j, &j->controls, j->usc_required, render_plan,
-                                             &j->refusal)) != 0)
+    if ((status = apply_render_resource_plan(j, &j->parameters, &j->controls, j->usc_required,
+                                             render_plan, &j->refusal)) != 0)
         return status;
     if ((status = claim_context(j)) != 0)
         return status;
@@ -6610,14 +6660,16 @@ static int agx3_job_compute_generation_retired_proven(struct agxw_g17_job *j, ui
 static int agx3_job_handoff_ready(struct agxw_g17_job *j)
 {
     if (j == NULL || j->boot == NULL || !j->published || !j->external_vm || !j->common_ready ||
-        (j->graphics_ready && !j->succeeded) || (!j->graphics_ready && j->compute_generation == 0u) ||
-        j->faulted || j->inflight_count != 0u || j->inflight_generation != 0u ||
+        (j->graphics_ready && !j->succeeded) || j->faulted || j->inflight_count != 0u ||
+        j->inflight_generation != 0u ||
         j->generation >= GENERATION_MAX || /* 0.19.21.0: no record cap (F127) */
         !j->boot->running || j->boot->faulted || j->boot->roles[0].crashed ||
         j->boot->roles[1].crashed)
         return 0;
     /* graphics_job.rs rebind_vm: scheduler [2, 0], submitted 2, both stamps
-     * at generation x 0x100 (with the queues and outer ring at their heads). */
+     * at generation x 0x100 (with the queues and outer ring at their heads).
+     * A compute-first job holds nothing of its VM until a compute ran, so one
+     * whose first compute was refused passes too. */
     return owner_retired(j);
 }
 
@@ -7135,8 +7187,8 @@ static int agx3_job_prepare_graphics_ex(struct agxw_g17_job *j, const void *comm
             return j->needs_command ? AGXW_G17_JOB_ERR_STATE : 0;
         status = reused_checked ? 0 : check_command(j, command, bytes, 0, &j->refusal);
         if (status == 0)
-            status = apply_render_resource_plan(j, &j->next_controls, j->next_usc_required,
-                                                render_plan, &j->refusal);
+            status = apply_render_resource_plan(j, &j->next_parameters, &j->next_controls,
+                                                j->next_usc_required, render_plan, &j->refusal);
         j->trace.failed_stage = saved_stage;
         j->trace.status = saved_status;
         j->trace.detail = saved_detail;
@@ -7191,8 +7243,8 @@ static int agx3_job_prepare_graphics_ex(struct agxw_g17_job *j, const void *comm
     j->controls = j->next_controls;
     j->sample_size = j->next_sample_size;
     memcpy(j->usc_required, j->next_usc_required, sizeof(j->usc_required));
-    if ((status = apply_render_resource_plan(j, &j->controls, j->usc_required, render_plan,
-                                             &j->refusal)) != 0)
+    if ((status = apply_render_resource_plan(j, &j->parameters, &j->controls, j->usc_required,
+                                             render_plan, &j->refusal)) != 0)
         return status;
     /* No job backing-release API: a failed extension is terminal and retained. */
     if ((status = build_parameter_buffer(j)) != 0 || (status = build_target(j)) != 0 ||
@@ -7621,6 +7673,50 @@ int agxw_g17_job_read_compute_timestamps(const struct agxw_g17_job *j, uint32_t 
 int agxw_g17_job_handoff_ready(struct agxw_g17_job *j)
 {
     return agxw_job_ops(j)->handoff_ready(j);
+}
+
+int agxw_g17_job_handover_detach(struct agxw_g17_job *j)
+{
+    struct agxw_g17_job_ops kept;
+
+    if (j == NULL || j->boot == NULL || j->g15 != NULL || j->g14 != NULL || j->g18 != NULL ||
+        j->g16x != NULL || j->doorbell_pending || !agxw_g17_job_handoff_ready(j) ||
+        ttbat_names_vm(j))
+        return AGXW_G17_JOB_ERR_STATE;
+    clear_prepared_command(j);
+    memset(&kept, 0, sizeof(kept));
+    kept.pb_block_count = j->ops.pb_block_count;
+    kept.doorbell_low = j->ops.doorbell_low;
+    j->ops = kept;
+    memset(&j->user_mapper.ops, 0, sizeof(j->user_mapper.ops));
+    memset(j->scratch_objects, 0, sizeof(j->scratch_objects));
+    j->boot = NULL;
+    j->gfx_data = NULL;
+    j->vm = NULL;
+    j->vm_covers = NULL;
+    j->vm_covers_context = NULL;
+    j->backend_ops = NULL;
+    return AGXW_G17_JOB_OK;
+}
+
+int agxw_g17_job_handover_adopt(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
+                                const struct agxw_g17_job_ops *ops, const uint8_t *gfx_data_view)
+{
+    struct agxw_g17_job_ops bound;
+
+    if (j == NULL || boot == NULL || ops == NULL || ops->allocate == NULL || gfx_data_view == NULL)
+        return AGXW_G17_JOB_ERR_ARGUMENT;
+    if (!j->published || !j->external_vm || j->faulted || j->boot != NULL ||
+        j->backend_ops != NULL || j->ops.allocate != NULL || j->vm != NULL)
+        return AGXW_G17_JOB_ERR_STATE;
+    bound = *ops;
+    bound.pb_block_count = j->ops.pb_block_count;
+    bound.doorbell_low = j->ops.doorbell_low;
+    j->ops = bound;
+    j->boot = boot;
+    j->gfx_data = gfx_data_view;
+    j->backend_ops = agxw_job_backend_for_boot(boot);
+    return AGXW_G17_JOB_OK;
 }
 
 uint32_t agxw_g17_job_collect_objects(struct agxw_g17_job *j,

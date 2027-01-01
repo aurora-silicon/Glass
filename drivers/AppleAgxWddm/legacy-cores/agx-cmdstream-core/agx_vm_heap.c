@@ -138,6 +138,7 @@ int ntasi_agx_vm_heap_transaction_reserve(
     struct ntasi_agx_heap_allocation allocation;
     uint32_t class_index;
     uint32_t token_index;
+    int result;
 
     if (set == NULL || transaction == NULL || out == NULL ||
         !class_valid(heap_class) ||
@@ -149,8 +150,11 @@ int ntasi_agx_vm_heap_transaction_reserve(
             NTASI_AGX_VM_HEAP_MAX_ALLOCATIONS ||
         token_index >= NTASI_AGX_HEAP_MAX_NODES)
         return NTASI_AGX_VM_HEAP_ERR_CAPACITY;
-    if (ntasi_agx_heap_reserve(&set->heaps[class_index], size, alignment,
-                               &allocation) != NTASI_AGX_HEAP_OK)
+    result = ntasi_agx_heap_reserve(&set->heaps[class_index], size, alignment,
+                                    &allocation);
+    if (result == NTASI_AGX_HEAP_ERR_CAPACITY)
+        return NTASI_AGX_VM_HEAP_ERR_FULL;
+    if (result != NTASI_AGX_HEAP_OK)
         return NTASI_AGX_VM_HEAP_ERR_HEAP;
 
     memset(&record, 0, sizeof(record));

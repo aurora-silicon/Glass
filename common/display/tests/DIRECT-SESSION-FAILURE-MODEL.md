@@ -314,7 +314,8 @@ S11. The owner stops (driver stop or unload) with the vote in place: the
     stop leaves the member (AppleSocSleepMemberLeave) and unregisters the
     gate callback before the run can go away.
 S12. The vote turned on by the S2R knob alone. It has its own knob,
-    `DcpSocSleep` (DWORD, AppleAgxWddm Parameters, absent = 0), and needs
+    `DcpSocSleep` (DWORD, AppleAgxWddm Parameters; absent: on where Aura
+    sleeps the SoC, gate failure mode 30), and needs
     `DcpS2rEnable` as well: without the S2R power-down nothing is ever
     stopped.
 S13. An external display owns the panel path: its panel power does not
@@ -322,6 +323,56 @@ S13. An external display owns the panel path: its panel power does not
 S14. Hibernation with the vote in place: the generation word changes with
     Aura's boot tag, so Starting says cold; the resume path is the same
     warm restart, and the DART check (S3, S5) decides.
+
+## Video layer (one NV12 or P010 picture under the desktop)
+
+`asi_direct_external_present_video` shows the desktop with a video picture
+below it: the desktop's transparent pixels let the video through, and DCP
+scales and converts it. Written before the code (2026-12-28).
+
+V1. The wrong picture on top. DCP blends slot 2 first, then 0, 1 and 3. The
+    video therefore takes slot 2 and the desktop slot 0 while there is a
+    video, whatever the board's `primary_slot` is, and the pointer keeps its
+    own slot. A pointer slot that is one of these two has no room left, and
+    no video layer is offered.
+V2. The desktop drawn over the video without a hole. L10R has no alpha DCP
+    honours, so only a BGRA8 desktop can have a video under it.
+V3. A flash when the video starts or ends, because the desktop changes its
+    slot. Both slots change in one swap: a slot that is left empty is
+    enabled and null in the same record.
+V4. The video lost by a swap that is not a flip: brightness, the pointer and
+    the panel coming on present the current surface again. They present the
+    current video with it, with the rectangles of the last accepted swap.
+V5. A video buffer unmapped while the pipe reads it. It retires only on the
+    exact completion of a swap that replaced it, as a desktop surface does;
+    until then retired() says no and unmap() says BUSY.
+V6. A buffer retired although it is still shown: only the desktop flipped,
+    or only the rectangles moved.
+V7. A buffer never retired: a present without a video, the restore of the
+    owner's surface and quiesce each end the video.
+V8. A refused swap. The new buffers go back to the caller, the old ones stay
+    current, and the next brightness swap shows the old video at its old
+    place.
+V9. A cold restart with a swap in flight: the same as a refused swap. With
+    the panel off, release_dark gives back the desktop and the video
+    together, or neither while the pipe may still read one of them.
+V10. A layer DCP cannot take: fewer than 32 pixels on a side, off the panel,
+    more than 4x up or 2x down, on half a chroma sample. DCP crashes on the
+    first. Every such call fails before the first mailbox word, so that no
+    swap is left open.
+V11. A desktop mode DCP scales. The video's place is given in desktop pixels
+    and would need the same scaling with rounding. Refused; a desktop shown
+    1:1 below the notch moves the video with it.
+V12. An RGB surface given as the video, or a video surface as the desktop.
+    Refused before the first mailbox word.
+V13. A chroma plane outside the mapping, or over the luma rows. Refused by
+    the map call.
+V14. Firmware 26.x: the record of these releases has no layout for two-plane
+    surfaces that anyone has tested. No video layer, and the map call says so.
+V15. A part of a pixel. The video's rectangles come from Windows as integers,
+    but cutting the picture at a window edge can ask for a part of a source
+    pixel or chroma sample. `asi_disp_video_layer_rects` refuses these and
+    Windows composes that frame itself.
 
 ## Tests
 

@@ -19,6 +19,24 @@
 #define APPLE_ADT_PROBE_BYTES        0x40000u /* 256 KiB safe probe prefix (fits 384 KiB M1 ADT) */
 
 /*
+ * Aura EL2 dynamic ADT window discovery ABI (AURAFBCT ops 3 and 4, matching
+ * aura/src/hv/windows/hv.h). Drivers query HV_AURA_CAP_ADT_INFO (BIT(6)) via
+ * op 3 and, when advertised, retrieve exact {adt_pa, adt_size, adt_window_size}
+ * via op 4 so Windows maps the true live ADT without guessing by ChipId.
+ */
+#define APPLE_ADT_AURAFBCT_MAGIC      UINT64_C(0x4155524146424354) /* "AURAFBCT" */
+#define APPLE_ADT_AURAFBCT_QUERY_CAPS UINT64_C(3)
+#define APPLE_ADT_AURAFBCT_QUERY_ADT  UINT64_C(4)
+#define APPLE_ADT_AURA_CAP_VALID      (UINT64_C(1) << 63)
+#define APPLE_ADT_AURA_CAP_RESERVED   UINT64_C(0x7FFFFFFF00000000)
+#ifndef HV_AURA_CAP_ADT_INFO
+#define HV_AURA_CAP_ADT_INFO          (1ULL << 6)
+#endif
+#define APPLE_ADT_QUERY_MIN_PA        UINT64_C(0x10000000)
+#define APPLE_ADT_QUERY_MIN_BYTES     0x4000u   /* 16 KiB minimum aligned ADT */
+#define APPLE_ADT_QUERY_MAX_BYTES     0x200000u /* 2 MiB ceiling (matches Aura hv_hib_layout) */
+
+/*
  * Select the live Aura EL2 ADT physical alias from ID_AA64MMFR0_EL1.PARange
  * (bits [3:0]): 36-bit PA SoCs (PARange <= 1: T8103 M1, T8112 M2) use
  * ADT_EL2_36_BIT (0xF30000000); 40/42/48-bit SoCs (M1 Pro/Max+, M2 Pro/Max+,
@@ -30,10 +48,94 @@ AppleAdtAuraEl2PaFromMmfr0(uint64_t mmfr0)
     return ((mmfr0 & 0xFu) <= 1u) ? APPLE_ADT_AURA_EL2_PA_36BIT
                                   : APPLE_ADT_AURA_EL2_PA_42BIT;
 }
+
+static __inline uint64_t
+AppleAdtPaLimitFromMmfr0(uint64_t mmfr0)
+{
+    switch ((uint32_t)(mmfr0 & 0xFu)) {
+    case 0u:
+        return UINT64_C(1) << 32;
+    case 1u:
+        return UINT64_C(1) << 36;
+    case 2u:
+        return UINT64_C(1) << 40;
+    case 3u:
+        return UINT64_C(1) << 42;
+    case 4u:
+        return UINT64_C(1) << 44;
+    case 5u:
+        return UINT64_C(1) << 48;
+    default:
+        return UINT64_C(1) << 52;
+    }
+}
+
+static __inline int
+AppleAdtAuraCapsHaveAdtInfo(uint64_t auraCaps)
+{
+    return (auraCaps & APPLE_ADT_AURA_CAP_VALID) != 0ULL &&
+           (auraCaps & APPLE_ADT_AURA_CAP_RESERVED) == 0ULL &&
+           (auraCaps & (uint64_t)HV_AURA_CAP_ADT_INFO) != 0ULL;
+}
+
+/*
+ * Validate the 4-register response of AURAFBCT op 4 (HV_FB_SHADOW_CTL_QUERY_ADT):
+ *   x0 = HV_AURA_CAP_VALID | 1 (mapped) or HV_AURA_CAP_VALID (unmapped)
+ *   x1 = guest IPA / EL2 alias base (16 KiB aligned, within PARange)
+ *   x2 = aligned live ADT byte size (16 KiB aligned, [16 KiB, 2 MiB])
+ *   x3 = total truthfully backed window size (>= x2, 16 KiB aligned, <= 2 MiB)
+ *
+ * Returns 1 and populates *outPa / *outSize (exact backed ADT size x2) on a
+ * valid mapped response; returns 0 (caller falls back) on unmapped, SMCCC -1,
+ * or malformed values.
+ */
+static __inline int
+AppleAdtValidateAuraQueryResult(
+    uint64_t x0,
+    uint64_t x1,
+    uint64_t x2,
+    uint64_t x3,
+    uint64_t mmfr0,
+    uint64_t *outPa,
+    uint32_t *outSize)
+{
+    uint64_t paLimit;
+
+    if (outPa == NULL || outSize == NULL)
+        return 0;
+    *outPa = 0ULL;
+    *outSize = 0u;
+
+    if ((x0 & APPLE_ADT_AURA_CAP_VALID) == 0ULL ||
+        (x0 & APPLE_ADT_AURA_CAP_RESERVED) != 0ULL ||
+        (x0 & 1ULL) == 0ULL)
+        return 0;
+
+    if (x1 < APPLE_ADT_QUERY_MIN_PA || (x1 & 0x3FFFULL) != 0ULL)
+        return 0;
+    if (x2 < (uint64_t)APPLE_ADT_QUERY_MIN_BYTES ||
+        x2 > (uint64_t)APPLE_ADT_QUERY_MAX_BYTES ||
+        (x2 & 0x3FFFULL) != 0ULL)
+        return 0;
+    if (x3 < x2 ||
+        x3 > (uint64_t)APPLE_ADT_QUERY_MAX_BYTES ||
+        (x3 & 0x3FFFULL) != 0ULL)
+        return 0;
+
+    paLimit = AppleAdtPaLimitFromMmfr0(mmfr0);
+    if (x1 >= paLimit || x3 > paLimit - x1)
+        return 0;
+
+    *outPa = x1;
+    *outSize = (uint32_t)x2;
+    return 1;
+}
 #define APPLE_ADT_MAP_BYTES_M1       0x60000u /* 384 KiB (M1 / T8103) */
 #define APPLE_ADT_MAP_BYTES_DEFAULT  0x7C000u /* 496 KiB (compact SoCs) */
 #define APPLE_ADT_MAP_BYTES_LARGE    0x98000u /* 608 KiB (Max/Pro SoCs) */
-#define APPLE_ADT_MAP_BYTES_T6050    0xB8000u /* 736 KiB (T6050 / M5 Pro ADT) */
+#define APPLE_ADT_MAP_BYTES_EL2_MAX  0xB8000u /* 736 KiB (Aura ADT_EL2_WINDOW_SIZE ceiling) */
+#define APPLE_ADT_MAP_BYTES_T6050    APPLE_ADT_MAP_BYTES_EL2_MAX /* 736 KiB (T6050/T6051 M5 Pro/Max) */
+#define APPLE_ADT_MAP_BYTES_ULTRA    APPLE_ADT_MAP_BYTES_EL2_MAX /* 736 KiB (dual-die Ultra SoCs) */
 #define APPLE_ADT_MAX_DAPF_RANGES    16u
 #define APPLE_ADT_MAX_DEPTH          16u
 
@@ -210,6 +312,14 @@ AppleAdtMapBytesForChip(uint32_t chipId)
     switch (chipId) {
     case 0x8103u:
         return APPLE_ADT_MAP_BYTES_M1;
+    case 0x6000u:
+    case 0x6001u:
+    case 0x8112u:
+    case 0x6020u:
+    case 0x6021u:
+    case 0x8122u:
+    case 0x8140u:
+        return APPLE_ADT_MAP_BYTES_DEFAULT;
     case 0x6030u:
     case 0x6031u:
     case 0x6034u:
@@ -217,11 +327,15 @@ AppleAdtMapBytesForChip(uint32_t chipId)
     case 0x6041u:
     case 0x8132u:
     case 0x8142u:
-    case 0x8152u:
         return APPLE_ADT_MAP_BYTES_LARGE;
+    case 0x6002u:
+    case 0x6022u:
+    case 0x6032u:
     case 0x6050u:
     case 0x6051u:
-        return APPLE_ADT_MAP_BYTES_T6050;
+    case 0x6052u:
+    case 0x8152u:
+        return APPLE_ADT_MAP_BYTES_EL2_MAX;
     default:
         return APPLE_ADT_MAP_BYTES_DEFAULT;
     }
@@ -307,7 +421,7 @@ AppleAdtWalkProps(const uint8_t *buf, uint32_t size, APPLE_ADT_PROP_CALLBACK cb,
         return 0;
 
     for (;;) {
-        if (depth >= APPLE_ADT_MAX_DEPTH || pos + 8u > size)
+        if (depth >= APPLE_ADT_MAX_DEPTH || pos > size || size - pos < 8u)
             return 0;
 
         uint32_t nProps = AppleAdtRd32(buf + pos);
@@ -323,12 +437,12 @@ AppleAdtWalkProps(const uint8_t *buf, uint32_t size, APPLE_ADT_PROP_CALLBACK cb,
         uint32_t cursor = propsStart;
 
         for (uint32_t i = 0u; i < nProps; ++i) {
-            if (cursor + 36u > size)
+            if (size - cursor < 36u)
                 return 0;
             const char *pName = (const char *)(buf + cursor);
             uint32_t pSize = AppleAdtRd32(buf + cursor + 32u) & 0x7fffffffu;
             uint32_t pAligned = (pSize + 3u) & ~3u;
-            if (pSize > size || cursor + 36u + pAligned > size)
+            if (pAligned > size - (cursor + 36u))
                 return 0;
             if (AppleAdtStrEq(pName, 32u, "name")) {
                 nodeName = (const char *)(buf + cursor + 36u);
@@ -383,6 +497,7 @@ AppleAdtChipIdFromCompatible(const uint8_t *value, uint32_t size)
         { "arm-io,t8122", 0x8122u },
         { "arm-io,t8112", 0x8112u },
         { "arm-io,t8103", 0x8103u },
+        { "arm-io,t6052", 0x6052u },
         { "arm-io,t6051", 0x6051u },
         { "arm-io,t6050", 0x6050u },
         { "arm-io,t6041", 0x6041u },
@@ -478,6 +593,16 @@ AppleAdtIsValidUnicastMac(const uint8_t mac[6])
     return anyNonZero && anyNonFF;
 }
 
+static __inline int
+AppleAdtIsArmIoNodeName(const char *name, uint32_t len)
+{
+    uint32_t idx = 0u;
+
+    if (AppleAdtStrEq(name, len, "arm-io"))
+        return 1;
+    return AppleAdtMatchIndexedNode(name, len, "arm-io", 8u, &idx);
+}
+
 typedef struct _APPLE_ADT_WIFI_MAC_QUERY {
     int ArmIoWlanValid;
     uint8_t ArmIoWlanMac[6];
@@ -497,18 +622,29 @@ AppleAdtWifiMacCallback(
     void *userCtx)
 {
     APPLE_ADT_WIFI_MAC_QUERY *q = (APPLE_ADT_WIFI_MAC_QUERY *)userCtx;
-    (void)propRawSize;
 
-    if (propSize != 6u || !AppleAdtIsValidUnicastMac(propVal))
+    if (propSize != 6u || (propRawSize & 0x80000000u) != 0u ||
+        !AppleAdtIsValidUnicastMac(propVal))
         return 1;
 
-    if (depth == 2u &&
-        AppleAdtStrEq(path[1], pathLen[1], "arm-io") &&
-        AppleAdtStrEq(path[2], pathLen[2], "wlan") &&
-        AppleAdtStrEq(propName, 32u, "local-mac-address")) {
-        for (unsigned i = 0u; i < 6u; ++i)
-            q->ArmIoWlanMac[i] = propVal[i];
-        q->ArmIoWlanValid = 1;
+    if (AppleAdtStrEq(propName, 32u, "local-mac-address") &&
+        depth >= 2u && AppleAdtIsArmIoNodeName(path[1], pathLen[1])) {
+        int isWlanNode = 0;
+
+        if (depth == 2u && AppleAdtStrEq(path[2], pathLen[2], "wlan")) {
+            isWlanNode = 1;
+        } else if (depth == 4u &&
+                   AppleAdtHasPrefix(path[2], pathLen[2], "apcie") &&
+                   AppleAdtHasPrefix(path[3], pathLen[3], "pci-bridge") &&
+                   (AppleAdtStrEq(path[4], pathLen[4], "centauri-alpha") ||
+                    AppleAdtStrEq(path[4], pathLen[4], "wlan"))) {
+            isWlanNode = 1;
+        }
+        if (isWlanNode) {
+            for (unsigned i = 0u; i < 6u; ++i)
+                q->ArmIoWlanMac[i] = propVal[i];
+            q->ArmIoWlanValid = 1;
+        }
     } else if (depth == 1u &&
                AppleAdtStrEq(path[1], pathLen[1], "chosen") &&
                AppleAdtStrEq(propName, 32u, "mac-address-wifi0")) {
@@ -521,8 +657,9 @@ AppleAdtWifiMacCallback(
 
 /*
  * Resolve the factory Wi-Fi MAC address from the live ADT.
- * Prefers /arm-io/wlan local-mac-address and falls back to /chosen
- * mac-address-wifi0, rejecting multicast, all-zero, and broadcast values.
+ * Prefers /arm-io* /wlan or /arm-io* /apcie* /pci-bridge* /{centauri-alpha,wlan}
+ * local-mac-address and falls back to /chosen mac-address-wifi0, rejecting
+ * template-flagged, multicast, all-zero, and broadcast values.
  */
 static __inline int
 AppleAdtQueryWifiMac(const uint8_t *buf, uint32_t size, uint8_t outMac[6])
@@ -1182,6 +1319,7 @@ typedef struct _APPLE_ADT_GPU_IDENTITY {
 
 typedef struct _APPLE_ADT_GPU_WALK_CTX {
     APPLE_ADT_GPU_IDENTITY *Out;
+    uint32_t PerfStateTables;
     APPLE_ADT_ARMIO_ROOT Root;
 } APPLE_ADT_GPU_WALK_CTX;
 
@@ -1211,11 +1349,15 @@ AppleAdtGpuIdentityCallback(
             id->SgxFound = 1u;
             if (AppleAdtStrEq(propName, 32u, "gpu-num-clusters") && propSize >= 4u) {
                 id->GpuClusters = AppleAdtRd32(propVal);
+            } else if (AppleAdtStrEq(propName, 32u, "perf-state-table-count") && propSize == 4u) {
+                w->PerfStateTables = AppleAdtRd32(propVal);
             } else if (AppleAdtStrEq(propName, 32u, "compatible")) {
                 if (AppleAdtCompatListContains(propVal, propSize, "gpu,t6050d") ||
                     AppleAdtCompatListContains(propVal, propSize, "gpu,g17d")) {
                     id->T6050Variant = (uint32_t)'D';
                 } else if (AppleAdtCompatListContains(propVal, propSize, "gpu,t6050c") ||
+                           AppleAdtCompatListContains(propVal, propSize, "gpu,t6051c") ||
+                           AppleAdtCompatListContains(propVal, propSize, "gpu,t6051") ||
                            AppleAdtCompatListContains(propVal, propSize, "gpu,g17c")) {
                     id->T6050Variant = (uint32_t)'C';
                 } else if (AppleAdtCompatListContains(propVal, propSize, "gpu,t6050s") ||
@@ -1257,6 +1399,13 @@ AppleAdtQueryGpuIdentity(const uint8_t *buf, uint32_t size, APPLE_ADT_GPU_IDENTI
     out->BoardId = w.Root.BoardId;
     out->BoardIdValid = w.Root.BoardIdValid;
     out->DieCount = (w.Root.DieCount != 0u) ? w.Root.DieCount : 1u;
+    /* T6050 SGX has one performance table per cluster (Aura kboot_gpu.c).
+     * Use its table count only when the tree omits explicit topology.
+     * Resolve after the walk so property ordering cannot override it. */
+    if ((out->ChipId == 0x6050u || out->ChipId == 0x6051u) &&
+        !out->GpuClusters && !out->T6050Variant &&
+        (w.PerfStateTables == 2u || w.PerfStateTables == 4u || w.PerfStateTables == 8u))
+        out->GpuClusters = w.PerfStateTables;
     return out->ChipId != 0u;
 }
 
@@ -1297,6 +1446,8 @@ AppleAdtSelectAgxwProfileId(const APPLE_ADT_GPU_IDENTITY *id)
         if (id->T6050Variant == (uint32_t)'C' || id->GpuClusters >= 4u)
             return 19u; /* AGXW_PROFILE_T6050_C */
         return 18u;     /* AGXW_PROFILE_T6050_S */
+    case 0x6051u:
+        return 19u;     /* AGXW_PROFILE_T6050_C (M5 Max: j714c/j716c/j775c) */
     case 0x8152u: return 6u;  /* AGXW_PROFILE_J804 */
     default:      return 0u;
     }
@@ -1478,8 +1629,9 @@ AppleAdtQueryUsbTopology(const uint8_t *buf, uint32_t size, APPLE_ADT_USB_TOPOLO
  * discovery for AppleSmcGpio, AppleTypeC, and AppleDisplayExt.
  * ------------------------------------------------------------------------- */
 
-#define APPLE_ADT_PMGR_MAX_PS_BASES   16u
+#define APPLE_ADT_PMGR_MAX_PS_BASES   64u
 #define APPLE_ADT_PMGR_MAX_CHAIN      8u
+#define APPLE_ADT_PMGR_DFS_STACK_MAX  16u
 #define APPLE_ADT_DP2HDMI_MAX_GATES   4u
 
 typedef struct _APPLE_ADT_PMGR_QUERY {
@@ -1531,7 +1683,9 @@ AppleAdtPmgrQueryCallback(
 /*
  * Resolve a PMGR device id2 (from a node's power-gates / clock-gates) into an
  * ordered root-first list of physical PS register addresses (parent -> child),
- * skipping virtual wrapper entries (flags & 0x10).
+ * traversing both parent[0] and parent[1], deduplicating diamond DAGs, skipping
+ * virtual wrapper entries (flags & 0x10), and failing closed (returning 0) if
+ * any non-virtual domain in the chain references an out-of-range ps-regs entry.
  */
 static __inline uint32_t
 AppleAdtResolvePmgrPsChain(
@@ -1541,17 +1695,29 @@ AppleAdtResolvePmgrPsChain(
     uint64_t *outPsPas,
     uint32_t maxPas)
 {
+    typedef struct _APPLE_ADT_PMGR_DFS_FRAME {
+        uint16_t Id;
+        uint8_t Expanded;
+        uint8_t HasPs;
+        uint64_t PsPa;
+    } APPLE_ADT_PMGR_DFS_FRAME;
+
     APPLE_ADT_PMGR_QUERY q;
-    uint64_t psBases[APPLE_ADT_PMGR_MAX_PS_BASES];
-    uint32_t psBaseCount = 0u;
-    uint64_t revPas[APPLE_ADT_PMGR_MAX_CHAIN];
-    uint32_t revCount = 0u;
-    uint32_t curId = targetId2;
+    APPLE_ADT_PMGR_DFS_FRAME stack[APPLE_ADT_PMGR_DFS_STACK_MAX];
+    uint32_t sp = 0u;
+    uint16_t expanding[APPLE_ADT_PMGR_DFS_STACK_MAX];
+    uint32_t expandingCount = 0u;
+    uint16_t emitted[APPLE_ADT_PMGR_DFS_STACK_MAX];
+    uint32_t emittedCount = 0u;
+    uint64_t orderedPas[APPLE_ADT_PMGR_MAX_CHAIN];
+    uint32_t orderedCount = 0u;
     uint32_t regCount;
+    uint32_t totalPsRegs;
     uint32_t devCount;
     uint8_t *raw = (uint8_t *)&q;
 
-    if (!buf || size < 64u || !outPsPas || maxPas == 0u || targetId2 == 0u)
+    if (!buf || size < 64u || !outPsPas || maxPas == 0u || targetId2 == 0u ||
+        targetId2 > 0xffffu)
         return 0u;
     for (size_t i = 0; i < sizeof(q); ++i)
         raw[i] = 0u;
@@ -1562,53 +1728,138 @@ AppleAdtResolvePmgrPsChain(
         return 0u;
 
     regCount = q.PmgrRegSize / 16u;
-    psBaseCount = q.PmgrPsRegsSize / 12u;
-    if (psBaseCount > APPLE_ADT_PMGR_MAX_PS_BASES)
-        psBaseCount = APPLE_ADT_PMGR_MAX_PS_BASES;
-    for (uint32_t i = 0u; i < psBaseCount; ++i) {
-        const uint8_t *e = q.PmgrPsRegs + i * 12u;
-        uint32_t regIdx = AppleAdtRd32(e + 0u);
-        uint32_t off    = AppleAdtRd32(e + 4u);
-        if (regIdx < regCount) {
-            uint64_t bus = AppleAdtRd64(q.PmgrReg + regIdx * 16u);
-            uint64_t rsz = AppleAdtRd64(q.PmgrReg + regIdx * 16u + 8u);
-            uint64_t pa  = AppleAdtTranslateArmIoAddr(q.Root.Ranges, q.Root.RangeCount, bus, rsz);
-            psBases[i] = pa + (uint64_t)off;
-        } else {
-            psBases[i] = 0ULL;
-        }
-    }
-
+    totalPsRegs = q.PmgrPsRegsSize / 12u;
     devCount = q.PmgrDevicesSize / 48u;
-    for (uint32_t hop = 0u; hop < APPLE_ADT_PMGR_MAX_CHAIN && curId != 0u; ++hop) {
-        uint32_t found = 0u;
-        for (uint32_t d = 0u; d < devCount; ++d) {
-            const uint8_t *e = q.PmgrDevices + d * 48u;
-            uint16_t id2 = (uint16_t)((uint32_t)e[26] | ((uint32_t)e[27] << 8));
-            if (id2 != (uint16_t)curId)
-                continue;
-            found = 1u;
-            uint8_t flags     = e[0];
-            uint16_t parent0  = (uint16_t)((uint32_t)e[4] | ((uint32_t)e[5] << 8));
-            uint8_t addrOff   = e[10];
-            uint8_t psregIdx  = e[11];
-            /* Skip virtual (0x10) and no-PS / always-on fabric-only wrappers (0x08/0x10) */
-            if ((flags & 0x10u) == 0u && psregIdx < psBaseCount && psBases[psregIdx] != 0ULL) {
-                uint64_t psPa = psBases[psregIdx] + (uint64_t)addrOff * 8ULL;
-                if (revCount < APPLE_ADT_PMGR_MAX_CHAIN)
-                    revPas[revCount++] = psPa;
+
+    stack[sp].Id = (uint16_t)targetId2;
+    stack[sp].Expanded = 0u;
+    stack[sp].HasPs = 0u;
+    stack[sp].PsPa = 0ULL;
+    sp++;
+
+    while (sp > 0u) {
+        APPLE_ADT_PMGR_DFS_FRAME fr = stack[--sp];
+        uint32_t alreadyEmitted = 0u;
+
+        for (uint32_t i = 0u; i < emittedCount; ++i) {
+            if (emitted[i] == fr.Id) {
+                alreadyEmitted = 1u;
+                break;
             }
-            curId = (parent0 != curId) ? (uint32_t)parent0 : 0u;
-            break;
         }
-        if (!found)
-            break;
+        if (alreadyEmitted)
+            continue;
+
+        if (fr.Expanded) {
+            if (emittedCount >= APPLE_ADT_PMGR_DFS_STACK_MAX)
+                return 0u;
+            emitted[emittedCount++] = fr.Id;
+            if (fr.HasPs) {
+                uint32_t dupPa = 0u;
+                for (uint32_t i = 0u; i < orderedCount; ++i) {
+                    if (orderedPas[i] == fr.PsPa) {
+                        dupPa = 1u;
+                        break;
+                    }
+                }
+                if (!dupPa) {
+                    if (orderedCount >= APPLE_ADT_PMGR_MAX_CHAIN)
+                        return 0u;
+                    orderedPas[orderedCount++] = fr.PsPa;
+                }
+            }
+            continue;
+        }
+
+        /* Cycle guard */
+        {
+            uint32_t inExpanding = 0u;
+            for (uint32_t i = 0u; i < expandingCount; ++i) {
+                if (expanding[i] == fr.Id) {
+                    inExpanding = 1u;
+                    break;
+                }
+            }
+            if (inExpanding)
+                continue;
+        }
+
+        /* Look up device entry by id2 (bytes 26..27). */
+        {
+            const uint8_t *devEntry = NULL;
+            for (uint32_t d = 0u; d < devCount; ++d) {
+                const uint8_t *e = q.PmgrDevices + (size_t)d * 48u;
+                uint16_t id2 = (uint16_t)((uint32_t)e[26] | ((uint32_t)e[27] << 8));
+                if (id2 == fr.Id) {
+                    devEntry = e;
+                    break;
+                }
+            }
+            if (!devEntry) {
+                if (fr.Id == (uint16_t)targetId2)
+                    return 0u;
+                continue;
+            }
+
+            uint8_t flags    = devEntry[0];
+            uint16_t parent0 = (uint16_t)((uint32_t)devEntry[4] | ((uint32_t)devEntry[5] << 8));
+            uint16_t parent1 = (uint16_t)((uint32_t)devEntry[6] | ((uint32_t)devEntry[7] << 8));
+            uint8_t addrOff  = devEntry[10];
+            uint8_t psregIdx = devEntry[11];
+            uint64_t psPa    = 0ULL;
+            uint8_t hasPs    = 0u;
+
+            /* Skip virtual wrappers (flags & 0x10); fail closed on invalid psregIdx. */
+            if ((flags & 0x10u) == 0u) {
+                if ((uint32_t)psregIdx >= totalPsRegs ||
+                    (uint32_t)psregIdx >= APPLE_ADT_PMGR_MAX_PS_BASES)
+                    return 0u;
+                const uint8_t *pe = q.PmgrPsRegs + (size_t)psregIdx * 12u;
+                uint32_t regIdx = AppleAdtRd32(pe + 0u);
+                uint32_t off    = AppleAdtRd32(pe + 4u);
+                if (regIdx >= regCount)
+                    return 0u;
+                uint64_t bus = AppleAdtRd64(q.PmgrReg + (size_t)regIdx * 16u);
+                uint64_t rsz = AppleAdtRd64(q.PmgrReg + (size_t)regIdx * 16u + 8u);
+                uint64_t pa  = AppleAdtTranslateArmIoAddr(q.Root.Ranges, q.Root.RangeCount, bus, rsz);
+                if (pa == 0ULL)
+                    return 0u;
+                psPa = pa + (uint64_t)off + (uint64_t)addrOff * 8ULL;
+                hasPs = 1u;
+            }
+
+            if (expandingCount >= APPLE_ADT_PMGR_DFS_STACK_MAX ||
+                sp + 3u > APPLE_ADT_PMGR_DFS_STACK_MAX)
+                return 0u;
+            expanding[expandingCount++] = fr.Id;
+
+            /* Push self (post-order emit), then parent1, then parent0 so parent0 runs first. */
+            stack[sp].Id = fr.Id;
+            stack[sp].Expanded = 1u;
+            stack[sp].HasPs = hasPs;
+            stack[sp].PsPa = psPa;
+            sp++;
+
+            if (parent1 != 0u && parent1 != fr.Id && parent1 != parent0) {
+                stack[sp].Id = parent1;
+                stack[sp].Expanded = 0u;
+                stack[sp].HasPs = 0u;
+                stack[sp].PsPa = 0ULL;
+                sp++;
+            }
+            if (parent0 != 0u && parent0 != fr.Id) {
+                stack[sp].Id = parent0;
+                stack[sp].Expanded = 0u;
+                stack[sp].HasPs = 0u;
+                stack[sp].PsPa = 0ULL;
+                sp++;
+            }
+        }
     }
 
-    uint32_t outCount = 0u;
-    for (uint32_t i = revCount; i > 0u && outCount < maxPas; --i) {
-        outPsPas[outCount++] = revPas[i - 1u];
-    }
+    uint32_t outCount = (orderedCount < maxPas) ? orderedCount : maxPas;
+    for (uint32_t i = 0u; i < outCount; ++i)
+        outPsPas[i] = orderedPas[i];
     return outCount;
 }
 
@@ -2848,6 +3099,657 @@ AppleAdtQuerySdxcDart(
     out->IommuPhandle = w.TargetPhandle;
     out->DartPa = pa;
     out->DartSize = w.MatchedSize;
+    return 1;
+}
+
+/* -------------------------------------------------------------------------
+ * Dynamic SMC function-reset discovery for Centauri/N1 Wi-Fi/BT on APCIE
+ * port 0 (/arm-io/apcie/pci-bridge0 or /arm-io/apcie0/pci-bridge0).
+ *
+ * Extracts the pKW4 (16-byte) or pKW8 (20-byte) SMC reset key and output
+ * command word directly from the live ADT and verifies its provider phandle
+ * against /arm-io/smc/.../smc-pmu so non-T8142 N1 SKUs (T6050/T6051/T8152)
+ * work without hardcoded chip IDs, board IDs, or key literals.
+ * ------------------------------------------------------------------------- */
+
+typedef struct _APPLE_ADT_N1_RESET_INFO {
+    uint32_t Valid;
+    uint32_t Is64;      /* 0 = pKW4 (16 bytes), 1 = pKW8 (20 bytes) */
+    uint32_t Provider;  /* Verified smc-pmu AAPL,phandle */
+    uint32_t Key;       /* SMC 4CC key (e.g. 'gP13' or 'pcIO') */
+    uint32_t Lo;        /* Low output command word (bit 0 clear) */
+    uint32_t Hi;        /* High output word for pKW8 (0 for pKW4) */
+} APPLE_ADT_N1_RESET_INFO;
+
+typedef struct _APPLE_ADT_N1_RESET_WALK_CTX {
+    uint32_t Pmu;
+    uint32_t Provider;
+    uint32_t Key;
+    uint32_t Lo;
+    uint32_t Hi;
+    uint32_t Is64;
+    uint32_t Parsed;
+    uint32_t PmuCount;
+    uint32_t ResetCount;
+} APPLE_ADT_N1_RESET_WALK_CTX;
+
+static __inline int
+AppleAdtIsPrintableFourCc(uint32_t key)
+{
+    for (unsigned shift = 0u; shift < 32u; shift += 8u) {
+        uint32_t ch = (key >> shift) & 0xFFu;
+        if (ch < 0x20u || ch > 0x7Eu)
+            return 0;
+    }
+    return 1;
+}
+
+static __inline int
+AppleAdtN1ResetCallback(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx)
+{
+    APPLE_ADT_N1_RESET_WALK_CTX *w = (APPLE_ADT_N1_RESET_WALK_CTX *)userCtx;
+    (void)propRawSize;
+
+    if (depth < 3u || !AppleAdtStrEq(path[1], pathLen[1], "arm-io"))
+        return 1;
+
+    if (depth == 3u &&
+        (AppleAdtStrEq(path[2], pathLen[2], "apcie") ||
+         AppleAdtStrEq(path[2], pathLen[2], "apcie0")) &&
+        AppleAdtStrEq(path[3], pathLen[3], "pci-bridge0") &&
+        AppleAdtStrEq(propName, 32u, "function-reset")) {
+        w->ResetCount++;
+        if (propSize == 16u && AppleAdtRd32(propVal + 4u) == 0x704b5734u /* 'pKW4' */) {
+            w->Provider = AppleAdtRd32(propVal + 0u);
+            w->Key      = AppleAdtRd32(propVal + 8u);
+            w->Lo       = AppleAdtRd32(propVal + 12u);
+            w->Hi       = 0u;
+            w->Is64     = 0u;
+            w->Parsed   = 1u;
+        } else if (propSize == 20u && AppleAdtRd32(propVal + 4u) == 0x704b5738u /* 'pKW8' */) {
+            w->Provider = AppleAdtRd32(propVal + 0u);
+            w->Key      = AppleAdtRd32(propVal + 8u);
+            w->Lo       = AppleAdtRd32(propVal + 12u);
+            w->Hi       = AppleAdtRd32(propVal + 16u);
+            w->Is64     = 1u;
+            w->Parsed   = 1u;
+        }
+    } else if (depth >= 3u &&
+               AppleAdtStrEq(path[2], pathLen[2], "smc") &&
+               AppleAdtStrEq(path[depth], pathLen[depth], "smc-pmu") &&
+               AppleAdtStrEq(propName, 32u, "AAPL,phandle")) {
+        w->PmuCount++;
+        if (propSize == 4u)
+            w->Pmu = AppleAdtRd32(propVal);
+    }
+    return 1;
+}
+
+static __inline int
+AppleAdtQueryN1Reset(
+    const uint8_t *buf,
+    uint32_t size,
+    APPLE_ADT_N1_RESET_INFO *out)
+{
+    APPLE_ADT_N1_RESET_WALK_CTX w;
+    uint8_t *p;
+
+    if (!out)
+        return 0;
+    p = (uint8_t *)out;
+    for (size_t i = 0u; i < sizeof(*out); ++i)
+        p[i] = 0u;
+    if (!buf || size < 8u)
+        return 0;
+    p = (uint8_t *)&w;
+    for (size_t i = 0u; i < sizeof(w); ++i)
+        p[i] = 0u;
+
+    if (!AppleAdtWalkProps(buf, size, AppleAdtN1ResetCallback, &w))
+        return 0;
+    if (w.PmuCount != 1u || w.ResetCount != 1u || !w.Parsed ||
+        w.Pmu == 0u || w.Pmu != w.Provider)
+        return 0;
+    if (!AppleAdtIsPrintableFourCc(w.Key))
+        return 0;
+    if ((w.Lo & 1u) != 0u || (w.Lo == 0u && (!w.Is64 || w.Hi == 0u)))
+        return 0;
+
+    out->Valid    = 1u;
+    out->Is64     = w.Is64;
+    out->Provider = w.Provider;
+    out->Key      = w.Key;
+    out->Lo       = w.Lo;
+    out->Hi       = w.Hi;
+    return 1;
+}
+
+/*
+ * Live-ADT GPU OPP & PMGR power-domain query for Apple AGX drivers (G13..G18).
+ *
+ * Parses /arm-io/sgx perf-states (+ perf-states-sram, cs-perf-states,
+ * afr-perf-states, timing/power-zone scalars, and power-gates/clock-gates ->
+ * PMGR PS chain via AppleAdtResolvePmgrPsChain), with fallback to /arm-io/pmgr
+ * voltage-states9 (+ voltage-states9-sram) if sgx perf-states is absent.
+ *
+ * Zero floating-point, zero dynamic allocation, strict bounds checking.
+ */
+#define APPLE_ADT_GPU_MAX_OPPS     16u
+#define APPLE_ADT_GPU_MAX_TABLES   8u
+#define APPLE_ADT_GPU_MAX_AUX_OPPS 16u
+#define APPLE_ADT_GPU_MAX_PMGR_PAS 8u
+#define APPLE_ADT_GPU_MAX_GATES    4u
+
+typedef struct _APPLE_ADT_GPU_AUX_OPPS {
+    uint32_t Valid;
+    uint32_t Count; /* Total states including off state 0 (2..16) */
+    uint32_t Dies;  /* 1..2 */
+    uint32_t SramFloorMv; /* Optional trailing sram_floor_uv / 1000, 0 if absent */
+    uint32_t FreqMhz[APPLE_ADT_GPU_MAX_AUX_OPPS];
+    uint32_t VoltMv[2][APPLE_ADT_GPU_MAX_AUX_OPPS];
+} APPLE_ADT_GPU_AUX_OPPS;
+
+typedef struct _APPLE_ADT_GPU_OPPS {
+    uint32_t Valid;
+    uint32_t Count; /* Total states including off state 0 (2..16) */
+    uint32_t TableCount; /* Per-cluster voltage lanes (1..8) */
+    uint32_t BasePstate; /* Default 1 when absent/zero */
+    uint32_t PowerSampleMs;
+    uint32_t PowerSampleAicClks;
+    uint32_t HasSramTable;
+    uint32_t HasPowerZone0;
+    uint32_t PowerZoneTarget0;
+    uint32_t PowerZoneTargetOffset0;
+    uint32_t PowerZoneFilterTc0;
+    uint32_t FreqMhz[APPLE_ADT_GPU_MAX_OPPS];
+    uint32_t CoreMv[APPLE_ADT_GPU_MAX_TABLES][APPLE_ADT_GPU_MAX_OPPS];
+    uint32_t SramMv[APPLE_ADT_GPU_MAX_TABLES][APPLE_ADT_GPU_MAX_OPPS];
+    APPLE_ADT_GPU_AUX_OPPS Cs;
+    APPLE_ADT_GPU_AUX_OPPS Afr;
+    uint32_t PmgrPsCount;
+    uint64_t PmgrPsPas[APPLE_ADT_GPU_MAX_PMGR_PAS];
+} APPLE_ADT_GPU_OPPS;
+
+typedef struct _APPLE_ADT_GPU_OPP_WALK_CTX {
+    uint32_t PerfStateCount;
+    uint32_t GpuNumPerfStates;
+    uint32_t PerfStateTableCount;
+    uint32_t BasePstate;
+    uint32_t PowerSampleMs;
+    uint32_t PowerSampleAicClks;
+    uint32_t PowerZoneTarget0;
+    uint32_t PowerZoneTargetOffset0;
+    uint32_t PowerZoneFilterTc0;
+    uint32_t HasPowerZone0;
+    const uint8_t *PerfStates;
+    uint32_t PerfStatesLen;
+    const uint8_t *PerfStatesSram;
+    uint32_t PerfStatesSramLen;
+    const uint8_t *CsPerfStates;
+    uint32_t CsPerfStatesLen;
+    const uint8_t *AfrPerfStates;
+    uint32_t AfrPerfStatesLen;
+    const uint8_t *PmgrVolt9;
+    uint32_t PmgrVolt9Len;
+    const uint8_t *PmgrVolt9Sram;
+    uint32_t PmgrVolt9SramLen;
+    uint32_t PowerGateCount;
+    uint32_t PowerGates[APPLE_ADT_GPU_MAX_GATES];
+    uint32_t ClockGateCount;
+    uint32_t ClockGates[APPLE_ADT_GPU_MAX_GATES];
+} APPLE_ADT_GPU_OPP_WALK_CTX;
+
+static __inline int
+AppleAdtGpuOppCallback(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx)
+{
+    APPLE_ADT_GPU_OPP_WALK_CTX *w = (APPLE_ADT_GPU_OPP_WALK_CTX *)userCtx;
+    (void)propRawSize;
+
+    if (depth != 2u || !AppleAdtStrEq(path[1], pathLen[1], "arm-io"))
+        return 1;
+
+    if (AppleAdtStrEq(path[2], pathLen[2], "sgx")) {
+        if (AppleAdtStrEq(propName, 32u, "perf-state-count") && propSize == 4u) {
+            w->PerfStateCount = AppleAdtRd32(propVal);
+        } else if (AppleAdtStrEq(propName, 32u, "gpu-num-perf-states") && propSize == 4u) {
+            w->GpuNumPerfStates = AppleAdtRd32(propVal);
+        } else if (AppleAdtStrEq(propName, 32u, "perf-state-table-count") && propSize == 4u) {
+            w->PerfStateTableCount = AppleAdtRd32(propVal);
+        } else if (AppleAdtStrEq(propName, 32u, "perf-states")) {
+            w->PerfStates = propVal;
+            w->PerfStatesLen = propSize;
+        } else if (AppleAdtStrEq(propName, 32u, "perf-states-sram")) {
+            w->PerfStatesSram = propVal;
+            w->PerfStatesSramLen = propSize;
+        } else if (AppleAdtStrEq(propName, 32u, "cs-perf-states")) {
+            w->CsPerfStates = propVal;
+            w->CsPerfStatesLen = propSize;
+        } else if (AppleAdtStrEq(propName, 32u, "afr-perf-states")) {
+            w->AfrPerfStates = propVal;
+            w->AfrPerfStatesLen = propSize;
+        } else if (AppleAdtStrEq(propName, 32u, "gpu-perf-base-pstate") && propSize == 4u) {
+            w->BasePstate = AppleAdtRd32(propVal);
+        } else if (AppleAdtStrEq(propName, 32u, "gpu-power-sample-period") && propSize == 4u) {
+            w->PowerSampleMs = AppleAdtRd32(propVal);
+        } else if (AppleAdtStrEq(propName, 32u, "gpu-pwr-sample-period-aic-clks") &&
+                   propSize == 4u) {
+            w->PowerSampleAicClks = AppleAdtRd32(propVal);
+        } else if (AppleAdtStrEq(propName, 32u, "gpu-power-zone-target-0") && propSize == 4u) {
+            w->PowerZoneTarget0 = AppleAdtRd32(propVal);
+            w->HasPowerZone0 |= 1u;
+        } else if (AppleAdtStrEq(propName, 32u, "gpu-power-zone-target-offset-0") &&
+                   propSize == 4u) {
+            w->PowerZoneTargetOffset0 = AppleAdtRd32(propVal);
+            w->HasPowerZone0 |= 2u;
+        } else if (AppleAdtStrEq(propName, 32u, "gpu-power-zone-filter-tc-0") &&
+                   propSize == 4u) {
+            w->PowerZoneFilterTc0 = AppleAdtRd32(propVal);
+            w->HasPowerZone0 |= 4u;
+        } else if (AppleAdtStrEq(propName, 32u, "power-gates") && propSize >= 4u) {
+            uint32_t n = propSize / 4u;
+            if (n > APPLE_ADT_GPU_MAX_GATES)
+                n = APPLE_ADT_GPU_MAX_GATES;
+            w->PowerGateCount = n;
+            for (uint32_t i = 0u; i < n; ++i)
+                w->PowerGates[i] = AppleAdtRd32(propVal + i * 4u);
+        } else if (AppleAdtStrEq(propName, 32u, "clock-gates") && propSize >= 4u) {
+            uint32_t n = propSize / 4u;
+            if (n > APPLE_ADT_GPU_MAX_GATES)
+                n = APPLE_ADT_GPU_MAX_GATES;
+            w->ClockGateCount = n;
+            for (uint32_t i = 0u; i < n; ++i)
+                w->ClockGates[i] = AppleAdtRd32(propVal + i * 4u);
+        }
+    } else if (AppleAdtStrEq(path[2], pathLen[2], "pmgr")) {
+        if (AppleAdtStrEq(propName, 32u, "voltage-states9")) {
+            w->PmgrVolt9 = propVal;
+            w->PmgrVolt9Len = propSize;
+        } else if (AppleAdtStrEq(propName, 32u, "voltage-states9-sram")) {
+            w->PmgrVolt9Sram = propVal;
+            w->PmgrVolt9SramLen = propSize;
+        }
+    }
+    return 1;
+}
+
+static __inline int
+AppleAdtParseAuxPerfStates(
+    const uint8_t *raw,
+    uint32_t rawLen,
+    APPLE_ADT_GPU_AUX_OPPS *out)
+{
+    uint64_t dies, count, entriesBytes;
+    uint32_t prependOff = 0u;
+    uint32_t outCount;
+
+    if (!raw || !out || rawLen < 32u)
+        return 0;
+
+    dies = AppleAdtRd64(raw + 0u);
+    count = AppleAdtRd64(raw + 8u);
+    if (dies < 1u || dies > 2u || count < 1u || count > APPLE_ADT_GPU_MAX_AUX_OPPS)
+        return 0;
+    entriesBytes = dies * count * 16ULL;
+    if (rawLen < 16u + entriesBytes)
+        return 0;
+
+    /*
+     * Real Apple G14X ADTs store 7 entries where entry 0 is the 24 MHz XO idle
+     * state (24,000,000 Hz, ~668 mV — or 0 / 24 Hz in DT placeholders),
+     * followed by active states (>= 100 MHz). Only prepend a synthetic off
+     * state 0 when entry 0 is already an active state (>= 100 MHz).
+     */
+    {
+        uint64_t f0 = AppleAdtRd64(raw + 16u + 8u);
+        uint64_t f0_mhz = (f0 + 500000ULL) / 1000000ULL;
+        prependOff = (f0_mhz >= 100ULL) ? 1u : 0u;
+    }
+    outCount = (uint32_t)count + prependOff;
+    if (outCount < 2u || outCount > APPLE_ADT_GPU_MAX_AUX_OPPS)
+        return 0;
+
+    if (prependOff) {
+        out->FreqMhz[0] = 0u;
+        out->VoltMv[0][0] = 400u;
+        out->VoltMv[1][0] = 400u;
+    }
+
+    for (uint32_t i = 0u; i < (uint32_t)count; ++i) {
+        uint32_t dst = i + prependOff;
+        uint64_t v0_uv = AppleAdtRd64(raw + 16u + (size_t)i * 16u);
+        uint64_t f0_hz = AppleAdtRd64(raw + 16u + (size_t)i * 16u + 8u);
+        uint32_t f_mhz = (uint32_t)((f0_hz + 500000ULL) / 1000000ULL);
+        uint32_t v0_mv = (uint32_t)((v0_uv + 500ULL) / 1000ULL);
+        uint32_t v1_mv = v0_mv;
+
+        if (dst == 0u) {
+            if (f_mhz > 50u || v0_mv > 1500u)
+                return 0;
+            out->FreqMhz[0] = f_mhz;
+            out->VoltMv[0][0] = (v0_mv != 0u) ? v0_mv : 400u;
+            if (dies == 2u) {
+                size_t d1Off = 16u + (size_t)count * 16u;
+                uint64_t v1_uv = AppleAdtRd64(raw + d1Off);
+                v1_mv = (uint32_t)((v1_uv + 500ULL) / 1000ULL);
+                if (v1_mv > 1500u)
+                    return 0;
+                out->VoltMv[1][0] = (v1_mv != 0u) ? v1_mv : out->VoltMv[0][0];
+            } else {
+                out->VoltMv[1][0] = out->VoltMv[0][0];
+            }
+            continue;
+        }
+        if (f_mhz < 100u || f_mhz > 3000u || v0_mv < 400u || v0_mv > 1500u)
+            return 0;
+        if (dst > 1u && f_mhz < out->FreqMhz[dst - 1u])
+            return 0;
+        if (dies == 2u) {
+            size_t d1Off = 16u + ((size_t)count + (size_t)i) * 16u;
+            uint64_t v1_uv = AppleAdtRd64(raw + d1Off);
+            v1_mv = (uint32_t)((v1_uv + 500ULL) / 1000ULL);
+            if (v1_mv == 0u)
+                v1_mv = v0_mv;
+            if (v1_mv < 400u || v1_mv > 1500u)
+                return 0;
+        }
+        out->FreqMhz[dst] = f_mhz;
+        out->VoltMv[0][dst] = v0_mv;
+        out->VoltMv[1][dst] = v1_mv;
+    }
+
+    if (out->FreqMhz[outCount - 1u] <= out->FreqMhz[1u])
+        return 0;
+
+    if (rawLen >= 16u + entriesBytes + 8u) {
+        uint64_t floorUv = AppleAdtRd64(raw + 16u + (size_t)entriesBytes);
+        uint32_t floorMv = (uint32_t)((floorUv + 500ULL) / 1000ULL);
+        if (floorMv >= 400u && floorMv <= 1500u)
+            out->SramFloorMv = floorMv;
+    }
+
+    out->Valid = 1u;
+    out->Count = outCount;
+    out->Dies = (uint32_t)dies;
+    return 1;
+}
+
+static __inline int
+AppleAdtParseSgxPerfStates(
+    const APPLE_ADT_GPU_OPP_WALK_CTX *w,
+    APPLE_ADT_GPU_OPPS *out)
+{
+    uint32_t count = 0u;
+    uint32_t tables = 0u;
+
+    if (!w->PerfStates || w->PerfStatesLen < 16u || (w->PerfStatesLen % 8u) != 0u)
+        return 0;
+
+    if (w->PerfStateCount != 0u && w->GpuNumPerfStates != 0u) {
+        if (w->PerfStateCount != w->GpuNumPerfStates + 1u)
+            return 0;
+        count = w->PerfStateCount;
+    } else if (w->PerfStateCount != 0u) {
+        count = w->PerfStateCount;
+    } else if (w->GpuNumPerfStates != 0u) {
+        count = w->GpuNumPerfStates + 1u;
+    } else if (w->PerfStateTableCount != 0u &&
+               (w->PerfStatesLen % (8u * w->PerfStateTableCount)) == 0u) {
+        count = w->PerfStatesLen / (8u * w->PerfStateTableCount);
+    } else {
+        count = w->PerfStatesLen / 8u;
+    }
+
+    if (count < 2u || count > APPLE_ADT_GPU_MAX_OPPS)
+        return 0;
+
+    if (w->PerfStateTableCount != 0u) {
+        tables = w->PerfStateTableCount;
+    } else if ((w->PerfStatesLen % (8u * count)) == 0u) {
+        tables = w->PerfStatesLen / (8u * count);
+    } else {
+        return 0;
+    }
+
+    if (tables < 1u || tables > APPLE_ADT_GPU_MAX_TABLES)
+        return 0;
+    if (w->PerfStatesLen != 8u * count * tables)
+        return 0;
+
+    for (uint32_t i = 0u; i < count; ++i) {
+        uint32_t f_hz = AppleAdtRd32(w->PerfStates + (size_t)i * 8u);
+        uint32_t v_mv = AppleAdtRd32(w->PerfStates + (size_t)i * 8u + 4u);
+        uint32_t f_mhz = (f_hz + 500000u) / 1000000u;
+
+        if (i == 0u) {
+            if (f_mhz != 0u || v_mv > 1500u)
+                return 0;
+            out->FreqMhz[0] = 0u;
+            out->CoreMv[0][0] = v_mv;
+            continue;
+        }
+        if (f_mhz < 100u || f_mhz > 3000u || v_mv < 400u || v_mv > 1500u)
+            return 0;
+        if (i > 1u && f_mhz < out->FreqMhz[i - 1u])
+            return 0;
+        out->FreqMhz[i] = f_mhz;
+        out->CoreMv[0][i] = v_mv;
+    }
+    if (out->FreqMhz[count - 1u] <= out->FreqMhz[1u])
+        return 0;
+
+    for (uint32_t t = 1u; t < tables; ++t) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            size_t off = ((size_t)t * (size_t)count + (size_t)i) * 8u;
+            uint32_t f_hz = AppleAdtRd32(w->PerfStates + off);
+            uint32_t v_mv = AppleAdtRd32(w->PerfStates + off + 4u);
+            uint32_t f_mhz = (f_hz + 500000u) / 1000000u;
+
+            if (i == 0u) {
+                if (f_mhz != 0u || v_mv > 1500u)
+                    return 0;
+                out->CoreMv[t][0] = (v_mv != 0u) ? v_mv : out->CoreMv[0][0];
+                continue;
+            }
+            if (f_mhz != 0u && f_mhz != out->FreqMhz[i])
+                return 0;
+            if (v_mv == 0u)
+                v_mv = out->CoreMv[0][i];
+            if (v_mv < 400u || v_mv > 1500u)
+                return 0;
+            out->CoreMv[t][i] = v_mv;
+        }
+    }
+
+    if (w->PerfStatesSram != NULL && w->PerfStatesSramLen == 8u * count * tables) {
+        uint32_t sramOk = 1u;
+        for (uint32_t t = 0u; t < tables && sramOk; ++t) {
+            for (uint32_t i = 0u; i < count; ++i) {
+                size_t off = ((size_t)t * (size_t)count + (size_t)i) * 8u;
+                uint32_t sv = AppleAdtRd32(w->PerfStatesSram + off + 4u);
+                if (i == 0u) {
+                    if (sv > 1500u) {
+                        sramOk = 0u;
+                        break;
+                    }
+                    out->SramMv[t][0] = (sv != 0u) ? sv : (t > 0u ? out->SramMv[0][0] : 0u);
+                    continue;
+                }
+                if (sv == 0u && t > 0u)
+                    sv = out->SramMv[0][i];
+                if (sv < 400u || sv > 1500u) {
+                    sramOk = 0u;
+                    break;
+                }
+                out->SramMv[t][i] = sv;
+            }
+        }
+        if (sramOk)
+            out->HasSramTable = 1u;
+    }
+
+    out->Count = count;
+    out->TableCount = tables;
+    return 1;
+}
+
+static __inline int
+AppleAdtParsePmgrVolt9Fallback(
+    const APPLE_ADT_GPU_OPP_WALK_CTX *w,
+    APPLE_ADT_GPU_OPPS *out)
+{
+    uint32_t rawCount;
+    uint32_t prependOff;
+    uint32_t outCount;
+
+    if (!w->PmgrVolt9 || w->PmgrVolt9Len < 16u || (w->PmgrVolt9Len % 8u) != 0u)
+        return 0;
+    rawCount = w->PmgrVolt9Len / 8u;
+    if (rawCount < 2u || rawCount > APPLE_ADT_GPU_MAX_OPPS)
+        return 0;
+
+    prependOff = (AppleAdtRd32(w->PmgrVolt9 + 0u) != 0u) ? 1u : 0u;
+    outCount = rawCount + prependOff;
+    if (outCount < 2u || outCount > APPLE_ADT_GPU_MAX_OPPS)
+        return 0;
+
+    if (prependOff) {
+        out->FreqMhz[0] = 0u;
+        out->CoreMv[0][0] = 0u;
+    }
+    for (uint32_t i = 0u; i < rawCount; ++i) {
+        uint32_t dst = i + prependOff;
+        uint32_t f_hz = AppleAdtRd32(w->PmgrVolt9 + (size_t)i * 8u);
+        uint32_t v_mv = AppleAdtRd32(w->PmgrVolt9 + (size_t)i * 8u + 4u);
+        uint32_t f_mhz = (f_hz + 500000u) / 1000000u;
+
+        if (dst == 0u) {
+            if (f_mhz != 0u || v_mv > 1500u)
+                return 0;
+            out->FreqMhz[0] = 0u;
+            out->CoreMv[0][0] = v_mv;
+            continue;
+        }
+        if (f_mhz < 100u || f_mhz > 3000u || v_mv < 400u || v_mv > 1500u)
+            return 0;
+        if (dst > 1u && f_mhz < out->FreqMhz[dst - 1u])
+            return 0;
+        out->FreqMhz[dst] = f_mhz;
+        out->CoreMv[0][dst] = v_mv;
+    }
+    if (out->FreqMhz[outCount - 1u] <= out->FreqMhz[1u])
+        return 0;
+
+    if (w->PmgrVolt9Sram != NULL && w->PmgrVolt9SramLen == w->PmgrVolt9Len) {
+        uint32_t sramOk = 1u;
+        if (prependOff)
+            out->SramMv[0][0] = 0u;
+        for (uint32_t i = 0u; i < rawCount; ++i) {
+            uint32_t dst = i + prependOff;
+            uint32_t sv = AppleAdtRd32(w->PmgrVolt9Sram + (size_t)i * 8u + 4u);
+            if (dst == 0u) {
+                if (sv > 1500u) {
+                    sramOk = 0u;
+                    break;
+                }
+                out->SramMv[0][0] = sv;
+                continue;
+            }
+            if (sv < 400u || sv > 1500u) {
+                sramOk = 0u;
+                break;
+            }
+            out->SramMv[0][dst] = sv;
+        }
+        if (sramOk)
+            out->HasSramTable = 1u;
+    }
+
+    out->Count = outCount;
+    out->TableCount = 1u;
+    return 1;
+}
+
+static __inline int
+AppleAdtQueryGpuOpps(
+    const uint8_t *buf,
+    uint32_t size,
+    APPLE_ADT_GPU_OPPS *out)
+{
+    APPLE_ADT_GPU_OPP_WALK_CTX w;
+    const uint32_t *gates;
+    uint32_t gateCount;
+    uint8_t *p;
+
+    if (!out)
+        return 0;
+    p = (uint8_t *)out;
+    for (size_t i = 0u; i < sizeof(*out); ++i)
+        p[i] = 0u;
+    if (!buf || size < 64u)
+        return 0;
+    p = (uint8_t *)&w;
+    for (size_t i = 0u; i < sizeof(w); ++i)
+        p[i] = 0u;
+
+    if (!AppleAdtWalkProps(buf, size, AppleAdtGpuOppCallback, &w))
+        return 0;
+
+    /* Resolve PMGR PS chain from sgx power-gates (preferred) or clock-gates. */
+    gates = (w.PowerGateCount != 0u) ? w.PowerGates : w.ClockGates;
+    gateCount = (w.PowerGateCount != 0u) ? w.PowerGateCount : w.ClockGateCount;
+    for (uint32_t g = 0u; g < gateCount; ++g) {
+        uint64_t chain[APPLE_ADT_PMGR_MAX_CHAIN];
+        uint32_t n = AppleAdtResolvePmgrPsChain(buf, size, gates[g], chain,
+                                                APPLE_ADT_PMGR_MAX_CHAIN);
+        for (uint32_t c = 0u; c < n && out->PmgrPsCount < APPLE_ADT_GPU_MAX_PMGR_PAS; ++c) {
+            uint32_t dup = 0u;
+            for (uint32_t k = 0u; k < out->PmgrPsCount; ++k) {
+                if (out->PmgrPsPas[k] == chain[c]) {
+                    dup = 1u;
+                    break;
+                }
+            }
+            if (!dup)
+                out->PmgrPsPas[out->PmgrPsCount++] = chain[c];
+        }
+    }
+
+    if (!AppleAdtParseSgxPerfStates(&w, out)) {
+        if (!AppleAdtParsePmgrVolt9Fallback(&w, out))
+            return 0;
+    }
+
+    if (w.CsPerfStates != NULL)
+        (void)AppleAdtParseAuxPerfStates(w.CsPerfStates, w.CsPerfStatesLen, &out->Cs);
+    if (w.AfrPerfStates != NULL)
+        (void)AppleAdtParseAuxPerfStates(w.AfrPerfStates, w.AfrPerfStatesLen, &out->Afr);
+
+    out->BasePstate = (w.BasePstate >= 1u && w.BasePstate < out->Count) ? w.BasePstate : 1u;
+    out->PowerSampleMs = w.PowerSampleMs;
+    out->PowerSampleAicClks = w.PowerSampleAicClks;
+    if (w.HasPowerZone0 == 7u && w.PowerZoneTarget0 != 0u && w.PowerZoneFilterTc0 != 0u) {
+        out->HasPowerZone0 = 1u;
+        out->PowerZoneTarget0 = w.PowerZoneTarget0;
+        out->PowerZoneTargetOffset0 = w.PowerZoneTargetOffset0;
+        out->PowerZoneFilterTc0 = w.PowerZoneFilterTc0;
+    }
+    out->Valid = 1u;
     return 1;
 }
 

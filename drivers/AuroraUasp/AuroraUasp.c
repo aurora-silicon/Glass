@@ -118,6 +118,8 @@ static VOID AuroraUaspScheduleRecovery(
     _In_ LONG Flags);
 
 static IO_WORKITEM_ROUTINE AuroraUaspRecoveryWorker;
+static IO_WORKITEM_ROUTINE AuroraUaspIdleFlushWorker;
+static KDEFERRED_ROUTINE AuroraUaspIdleFlushDpc;
 
 static NTSTATUS AuroraUaspSubmitDataIrp(
     _In_ PAURORA_UASP_ADAPTER Adapter,
@@ -127,9 +129,23 @@ static NTSTATUS AuroraUaspSubmitStatusIrp(
     _In_ PAURORA_UASP_ADAPTER Adapter,
     _In_ PAURORA_UASP_CMD_SLOT Slot);
 
+static NTSTATUS AuroraUaspSubmitCmdIrp(
+    _In_ PAURORA_UASP_ADAPTER Adapter,
+    _In_ PAURORA_UASP_CMD_SLOT Slot,
+    _In_ ULONG CmdIuLength);
+
 /* =========================================================================
  * Helper utilities
  * ========================================================================= */
+
+static BOOLEAN
+AuroraUaspIsDeviceGoneStatus(_In_ NTSTATUS NtStatus)
+{
+    return (NtStatus == STATUS_NO_SUCH_DEVICE ||
+            NtStatus == STATUS_DEVICE_NOT_CONNECTED ||
+            NtStatus == STATUS_DEVICE_DOES_NOT_EXIST ||
+            NtStatus == STATUS_DEVICE_REMOVED);
+}
 
 static aurora_uasp_urb_outcome
 AuroraUaspClassifyUrbStatus(
@@ -142,10 +158,7 @@ AuroraUaspClassifyUrbStatus(
     if (NtStatus == STATUS_CANCELLED || UsbdStatus == USBD_STATUS_CANCELED)
         return AURORA_URB_CANCELLED;
 
-    if (NtStatus == STATUS_NO_SUCH_DEVICE ||
-        NtStatus == STATUS_DEVICE_NOT_CONNECTED ||
-        NtStatus == STATUS_DEVICE_DOES_NOT_EXIST ||
-        NtStatus == STATUS_DEVICE_REMOVED ||
+    if (AuroraUaspIsDeviceGoneStatus(NtStatus) ||
         UsbdStatus == USBD_STATUS_DEVICE_GONE)
         return AURORA_URB_DEVICE_GONE;
 
@@ -189,9 +202,104 @@ AuroraUaspSyncCompletion(
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
+static VOID
+AuroraUaspCancelSyncIrpLocked(_In_ PAURORA_UASP_ADAPTER Adapter)
+{
+    /* Caller holds Adapter->ResetLock. */
+    if (Adapter->ActiveSyncIrp != NULL) {
+        Adapter->ActiveSyncCancelPending = TRUE;
+        if (Adapter->ActiveSyncSubmitted)
+            IoCancelIrp(Adapter->ActiveSyncIrp);
+    }
+}
+
+static VOID
+AuroraUaspMarkWtSynced(
+    _In_ PAURORA_UASP_ADAPTER Adapter,
+    _In_ LONG Seq)
+{
+    for (;;) {
+        LONG cur = InterlockedCompareExchange(&Adapter->WtSyncedSeq, 0, 0);
+        if ((LONG)(Seq - cur) <= 0)
+            return;
+        if (InterlockedCompareExchange(&Adapter->WtSyncedSeq, Seq, cur) == cur)
+            return;
+    }
+}
+
+static VOID
+AuroraUaspArmIdleFlushTimer(
+    _In_ PAURORA_UASP_ADAPTER Adapter,
+    _In_ UCHAR Lun)
+{
+    KIRQL oldIrql;
+
+    InterlockedIncrement(&Adapter->WtWriteSeq);
+    InterlockedExchange(&Adapter->IdleFlushLun, (LONG)Lun);
+
+    KeAcquireSpinLock(&Adapter->ResetLock, &oldIrql);
+    if (InterlockedCompareExchange(&Adapter->IdleFlushDisarmed, 0, 0) == 0 &&
+        InterlockedCompareExchange(&Adapter->Removing, 0, 0) == 0 &&
+        InterlockedCompareExchange(&Adapter->DeviceGone, 0, 0) == 0 &&
+        InterlockedCompareExchange(&Adapter->Stopping, 0, 0) == 0 &&
+        InterlockedCompareExchange(&Adapter->DeviceFailed, 0, 0) == 0 &&
+        InterlockedCompareExchange(&Adapter->SyncCacheUnsupported, 0, 0) == 0 &&
+        Adapter->IdleFlushWorkItem != NULL) {
+        LARGE_INTEGER dueTime;
+        dueTime.QuadPart = -((LONGLONG)AURORA_UASP_IDLE_FLUSH_MS * 10000LL);
+        (VOID)KeSetTimer(&Adapter->IdleFlushTimer, dueTime,
+                         &Adapter->IdleFlushDpc);
+    }
+    KeReleaseSpinLock(&Adapter->ResetLock, oldIrql);
+}
+
+static VOID
+AuroraUaspIdleFlushDpc(
+    _In_ PKDPC Dpc,
+    _In_opt_ PVOID DeferredContext,
+    _In_opt_ PVOID SystemArgument1,
+    _In_opt_ PVOID SystemArgument2)
+{
+    PAURORA_UASP_ADAPTER adapter = (PAURORA_UASP_ADAPTER)DeferredContext;
+    KIRQL oldIrql;
+    BOOLEAN shouldQueue = FALSE;
+
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+
+    if (adapter == NULL)
+        return;
+
+    if ((LONG)(InterlockedCompareExchange(&adapter->WtWriteSeq, 0, 0) -
+               InterlockedCompareExchange(&adapter->WtSyncedSeq, 0, 0)) <= 0)
+        return;
+
+    KeAcquireSpinLock(&adapter->ResetLock, &oldIrql);
+    if (InterlockedCompareExchange(&adapter->IdleFlushDisarmed, 0, 0) == 0 &&
+        InterlockedCompareExchange(&adapter->Removing, 0, 0) == 0 &&
+        InterlockedCompareExchange(&adapter->DeviceGone, 0, 0) == 0 &&
+        InterlockedCompareExchange(&adapter->Stopping, 0, 0) == 0 &&
+        InterlockedCompareExchange(&adapter->DeviceFailed, 0, 0) == 0 &&
+        InterlockedCompareExchange(&adapter->SyncCacheUnsupported, 0, 0) == 0 &&
+        adapter->IdleFlushWorkItem != NULL &&
+        adapter->IdleFlushQueued == 0) {
+        adapter->IdleFlushQueued = 1;
+        KeClearEvent(&adapter->IdleFlushIdleEvent);
+        shouldQueue = TRUE;
+    }
+    KeReleaseSpinLock(&adapter->ResetLock, oldIrql);
+
+    if (shouldQueue) {
+        IoQueueWorkItem(adapter->IdleFlushWorkItem, AuroraUaspIdleFlushWorker,
+                        DelayedWorkQueue, adapter);
+    }
+}
+
 /*
  * Send a synchronous internal USB IOCTL (with optional URB) at PASSIVE_LEVEL,
- * with a bounded timeout so a wedged device never hangs PnP or recovery.
+ * with a bounded timeout and disconnect-aware cancellation so a wedged or
+ * surprise-removed device never hangs PnP or recovery.
  */
 static NTSTATUS
 AuroraUaspSendSyncUsbIoctl(
@@ -204,9 +312,15 @@ AuroraUaspSendSyncUsbIoctl(
     PIO_STACK_LOCATION nextSp;
     KEVENT event;
     LARGE_INTEGER timeout;
+    KIRQL oldIrql;
+    BOOLEAN cancelAfterSubmit = FALSE;
     NTSTATUS status;
 
     if (Adapter->LowerDeviceObject == NULL)
+        return STATUS_NO_SUCH_DEVICE;
+
+    if (InterlockedCompareExchange(&Adapter->Removing, 0, 0) != 0 ||
+        InterlockedCompareExchange(&Adapter->DeviceGone, 0, 0) != 0)
         return STATUS_NO_SUCH_DEVICE;
 
     irp = IoAllocateIrp(Adapter->LowerDeviceObject->StackSize, FALSE);
@@ -230,7 +344,29 @@ AuroraUaspSendSyncUsbIoctl(
     IoSetCompletionRoutine(irp, AuroraUaspSyncCompletion, &event,
                            TRUE, TRUE, TRUE);
 
+    KeAcquireSpinLock(&Adapter->ResetLock, &oldIrql);
+    if (InterlockedCompareExchange(&Adapter->Removing, 0, 0) != 0 ||
+        InterlockedCompareExchange(&Adapter->DeviceGone, 0, 0) != 0) {
+        KeReleaseSpinLock(&Adapter->ResetLock, oldIrql);
+        IoFreeIrp(irp);
+        return STATUS_NO_SUCH_DEVICE;
+    }
+    Adapter->ActiveSyncIrp = irp;
+    Adapter->ActiveSyncSubmitted = FALSE;
+    Adapter->ActiveSyncCancelPending = FALSE;
+    KeReleaseSpinLock(&Adapter->ResetLock, oldIrql);
+
     status = IoCallDriver(Adapter->LowerDeviceObject, irp);
+
+    KeAcquireSpinLock(&Adapter->ResetLock, &oldIrql);
+    Adapter->ActiveSyncSubmitted = TRUE;
+    if (status == STATUS_PENDING && Adapter->ActiveSyncCancelPending)
+        cancelAfterSubmit = TRUE;
+    KeReleaseSpinLock(&Adapter->ResetLock, oldIrql);
+
+    if (cancelAfterSubmit)
+        IoCancelIrp(irp);
+
     if (status == STATUS_PENDING) {
         timeout.QuadPart = -((LONGLONG)TimeoutMs * 10000LL);
         status = KeWaitForSingleObject(&event, Executive, KernelMode,
@@ -246,6 +382,12 @@ AuroraUaspSendSyncUsbIoctl(
         /* Completion routine ran synchronously; still respect IoStatus. */
         status = irp->IoStatus.Status;
     }
+
+    KeAcquireSpinLock(&Adapter->ResetLock, &oldIrql);
+    Adapter->ActiveSyncIrp = NULL;
+    Adapter->ActiveSyncSubmitted = FALSE;
+    Adapter->ActiveSyncCancelPending = FALSE;
+    KeReleaseSpinLock(&Adapter->ResetLock, oldIrql);
 
     IoFreeIrp(irp);
     return status;
@@ -713,31 +855,54 @@ AuroraUaspFinalizeSlot(
     _In_ PAURORA_UASP_CMD_SLOT Slot)
 {
     PSTORAGE_REQUEST_BLOCK srb;
+    PKEVENT syncDoneEvent;
+    PBOOLEAN syncResultOk;
     aurora_uasp_completion_input in;
     aurora_uasp_completion_result res;
-    PVOID senseBuf;
-    UCHAR senseBufLen;
-    ULONG srbFlags;
+    PVOID senseBuf = NULL;
+    UCHAR senseBufLen = 0;
+    ULONG srbFlags = 0;
     KIRQL oldIrql;
     LONG recoverFlags = 0;
+    BOOLEAN deviceGone = FALSE;
+    BOOLEAN flushOnly;
+    BOOLEAN inChainedSync;
+    BOOLEAN deferWtSync;
+    BOOLEAN isExplicitSync;
+    UCHAR slotLun;
+    LONG syncSeqSnapshot;
 
     srb = Slot->Srb;
-    Slot->Srb = NULL;
-    Slot->Active = FALSE;
+    syncDoneEvent = Slot->SyncDoneEvent;
+    syncResultOk = Slot->SyncResultOk;
+    flushOnly = Slot->FlushOnlySrb;
+    inChainedSync = Slot->InChainedSyncCache;
+    deferWtSync = Slot->DeferWtSync;
+    isExplicitSync = Slot->IsExplicitSyncCache;
+    slotLun = Slot->Lun;
+    syncSeqSnapshot = Slot->SyncSeqSnapshot;
 
     if (Slot->PartialMdl != NULL) {
         IoFreeMdl(Slot->PartialMdl);
         Slot->PartialMdl = NULL;
     }
 
-    if (srb != NULL) {
-        srbFlags = SrbGetSrbFlags(srb);
-        senseBuf = SrbGetSenseInfoBuffer(srb);
-        senseBufLen = SrbGetSenseInfoBufferLength(srb);
+    if (srb != NULL || flushOnly) {
+        BOOLEAN removingNow =
+            (InterlockedCompareExchange(&Adapter->Removing, 0, 0) != 0 ||
+             InterlockedCompareExchange(&Adapter->SurpriseRemoved, 0, 0) != 0 ||
+             InterlockedCompareExchange(&Adapter->DeviceGone, 0, 0) != 0);
+
+        if (srb != NULL) {
+            srbFlags = SrbGetSrbFlags(srb);
+            senseBuf = SrbGetSenseInfoBuffer(srb);
+            senseBufLen = SrbGetSenseInfoBufferLength(srb);
+        }
 
         RtlZeroMemory(&in, sizeof(in));
         in.expected_tag = Slot->Tag;
         in.has_data_phase = (Slot->HasData != FALSE);
+        in.device_removing = (removingNow != FALSE);
         in.data_requested = Slot->DataRequested;
         in.data_transferred = Slot->DataSub.BytesTransferred;
         in.cmd_outcome = Slot->CmdSub.Outcome;
@@ -745,45 +910,14 @@ AuroraUaspFinalizeSlot(
         in.data_outcome = Slot->DataSub.Outcome;
         in.status_iu_valid = (Slot->StatusIuValid != FALSE);
         in.status_iu = Slot->StatusIu;
-        in.srb_sense_buffer_len = (ULONG)senseBufLen;
-        in.autosense_disabled = ((srbFlags & SRB_FLAGS_DISABLE_AUTOSENSE) != 0);
+        in.srb_sense_buffer_len = flushOnly ? 0u : (ULONG)senseBufLen;
+        in.autosense_disabled = flushOnly ||
+            ((srbFlags & SRB_FLAGS_DISABLE_AUTOSENSE) != 0);
 
         aurora_uasp_evaluate_completion(&in, &res);
 
-        SrbSetDataTransferLength(srb, res.final_transfer_length);
-        SrbSetScsiStatus(srb, res.scsi_status);
-
-        if (res.sense_copy_length > 0 && senseBuf != NULL &&
-            Slot->StatusIu.sense_data != NULL) {
-            RtlCopyMemory(senseBuf, Slot->StatusIu.sense_data,
-                          res.sense_copy_length);
-            SrbSetSenseInfoBufferLength(srb, (UCHAR)res.sense_copy_length);
-        }
-
-        SrbSetSrbStatus(srb, res.srb_status);
-
-        {
-            LONG n = InterlockedIncrement(&Adapter->DiagCmdCount);
-            if (n <= 16 || res.srb_status != SRB_STATUS_SUCCESS) {
-                PCDB cdb = SrbGetCdb(srb);
-                UCHAR op = (cdb != NULL) ? cdb->AsByte[0] : 0xFFu;
-                ULONGLONG ms = KeQueryInterruptTime() / 10000ULL;
-                AuroraUaspDiagAppend(
-                    Adapter,
-                    "t=%llu cmd#%ld op=%02X tag=%u len=%lu->%lu | "
-                    "cmd=%d/%08X sts=%d/%08X/%lu(iu=%02X,sc=%02X) "
-                    "dat=%d/%08X/%lu => srb=%02X\n",
-                    ms, n, (ULONG)op, (ULONG)Slot->Tag,
-                    Slot->DataRequested, res.final_transfer_length,
-                    (int)Slot->CmdSub.Outcome, (ULONG)Slot->CmdSub.UsbdStatus,
-                    (int)Slot->StatusSub.Outcome, (ULONG)Slot->StatusSub.UsbdStatus,
-                    Slot->StatusSub.BytesTransferred,
-                    (ULONG)Slot->StatusIu.iu_id, (ULONG)Slot->StatusIu.scsi_status,
-                    (int)Slot->DataSub.Outcome, (ULONG)Slot->DataSub.UsbdStatus,
-                    Slot->DataSub.BytesTransferred, (ULONG)res.srb_status);
-            }
-        }
-
+        if (res.device_gone)
+            deviceGone = TRUE;
         if (res.needs_cmd_pipe_reset)
             recoverFlags |= AURORA_RECOVER_CMD_PIPE;
         if (res.needs_status_pipe_reset)
@@ -794,19 +928,239 @@ AuroraUaspFinalizeSlot(
         }
         if (res.needs_port_reset)
             recoverFlags |= AURORA_RECOVER_PORT_RESET;
+
+        /*
+         * Phase 1 -> Phase 2 write-through durability barrier for small
+         * metadata/VBR commits (<= 512 B, e.g. exFAT/FAT32 VBR dirty-bit
+         * clear): chain an async SYNCHRONIZE CACHE(10) on the same slot/tag
+         * before completing the WRITE SRB. Larger write-through writes (> 512 B)
+         * stream at full wire speed and arm the 100 ms coalesced idle flush.
+         */
+        if (!flushOnly && !inChainedSync && Slot->ChainSyncCache &&
+            res.srb_status == AURORA_SRB_STATUS_SUCCESS &&
+            recoverFlags == 0 && !deviceGone &&
+            InterlockedCompareExchange(&Adapter->SyncCacheUnsupported, 0, 0) == 0) {
+            static const uint8_t kSyncCache10Cdb[10] = { 0x35u };
+            size_t syncIuLen = 0;
+
+            if (aurora_uasp_encode_command_iu(
+                    Slot->Tag,
+                    AURORA_UAS_TASK_ATTR_SIMPLE,
+                    Slot->Lun,
+                    kSyncCache10Cdb,
+                    sizeof(kSyncCache10Cdb),
+                    Slot->CmdBuffer,
+                    sizeof(Slot->CmdBuffer),
+                    &syncIuLen) == 0) {
+                BOOLEAN goneNow = FALSE;
+                BOOLEAN abortNow = FALSE;
+
+                KeAcquireSpinLock(&Slot->Lock, &oldIrql);
+                goneNow =
+                    (InterlockedCompareExchange(&Adapter->Removing, 0, 0) != 0 ||
+                     InterlockedCompareExchange(&Adapter->DeviceGone, 0, 0) != 0 ||
+                     InterlockedCompareExchange(&Adapter->Stopping, 0, 0) != 0 ||
+                     InterlockedCompareExchange(&Adapter->DeviceFailed, 0, 0) != 0);
+                abortNow = goneNow || Slot->AbortRequested ||
+                    (InterlockedCompareExchange(&Adapter->Recovering, 0, 0) != 0);
+
+                if (!abortNow) {
+                    Slot->InChainedSyncCache = TRUE;
+                    Slot->ChainSyncCache = FALSE;
+                    Slot->DeferWtSync = FALSE;
+                    Slot->SyncSeqSnapshot =
+                        InterlockedCompareExchange(&Adapter->WtWriteSeq, 0, 0);
+                    Slot->SavedTransferLength = res.final_transfer_length;
+                    Slot->HasData = FALSE;
+                    Slot->DataIsIn = FALSE;
+                    Slot->NonStreamReadySeen = FALSE;
+                    Slot->DataRequested = 0;
+                    RtlZeroMemory(&Slot->CmdSub, sizeof(Slot->CmdSub));
+                    RtlZeroMemory(&Slot->StatusSub, sizeof(Slot->StatusSub));
+                    RtlZeroMemory(&Slot->DataSub, sizeof(Slot->DataSub));
+                    Slot->StatusIuValid = FALSE;
+                    RtlZeroMemory(&Slot->StatusIu, sizeof(Slot->StatusIu));
+                    Slot->PendingRefs = 3; /* submitter + Status + Cmd */
+                    KeReleaseSpinLock(&Slot->Lock, oldIrql);
+
+                    (VOID)AuroraUaspSubmitStatusIrp(Adapter, Slot);
+                    (VOID)AuroraUaspSubmitCmdIrp(Adapter, Slot, (ULONG)syncIuLen);
+                    AuroraUaspSlotReleaseRef(Adapter, Slot);
+                    return;
+                }
+                KeReleaseSpinLock(&Slot->Lock, oldIrql);
+
+                res.srb_status = goneNow ? AURORA_SRB_STATUS_NO_DEVICE
+                                         : AURORA_SRB_STATUS_ABORTED;
+                res.scsi_status = 0;
+                res.final_transfer_length = 0;
+                res.sense_copy_length = 0;
+            }
+        }
+
+        /*
+         * Larger write-through writes (> 512 B) arm the coalesced idle flush
+         * timer so sustained copies run at full speed while the NVMe DRAM
+         * cache is still committed within 100 ms of I/O quiescence (even on
+         * filesystems such as NTFS or 4Kn exFAT that do not emit 512 B VBR
+         * commits).
+         */
+        if (!flushOnly && !inChainedSync && deferWtSync &&
+            res.srb_status == AURORA_SRB_STATUS_SUCCESS &&
+            recoverFlags == 0 && !deviceGone) {
+            AuroraUaspArmIdleFlushTimer(Adapter, slotLun);
+        }
+
+        /*
+         * Handle SYNCHRONIZE CACHE(10) completion for explicit FLUSH /
+         * SHUTDOWN SRBs, internal idle flushes, and chained syncs.
+         */
+        if (flushOnly || inChainedSync) {
+            if (Slot->StatusIuValid &&
+                aurora_uasp_is_sync_cache_unsupported(&Slot->StatusIu)) {
+                if (InterlockedExchange(&Adapter->SyncCacheUnsupported, 1) == 0) {
+                    AuroraUaspDiagAppend(
+                        Adapter,
+                        "t=%llu SYNCHRONIZE_CACHE(10) unsupported (SK=05); disabling sync\n",
+                        KeQueryInterruptTime() / 10000ULL);
+                }
+                res.srb_status = AURORA_SRB_STATUS_SUCCESS;
+                res.scsi_status = AURORA_SCSI_STAT_GOOD;
+                res.sense_copy_length = 0;
+                if (inChainedSync)
+                    res.final_transfer_length = Slot->SavedTransferLength;
+                if (syncResultOk != NULL)
+                    *syncResultOk = TRUE;
+            } else if (res.srb_status == AURORA_SRB_STATUS_SUCCESS) {
+                AuroraUaspMarkWtSynced(Adapter, syncSeqSnapshot);
+                if (syncResultOk != NULL)
+                    *syncResultOk = TRUE;
+                if (inChainedSync) {
+                    LONG wt = InterlockedIncrement(&Adapter->WtSyncCount);
+                    res.final_transfer_length = Slot->SavedTransferLength;
+                    if (wt == 1) {
+                        AuroraUaspDiagAppend(
+                            Adapter,
+                            "t=%llu First write-through sync OK (tag=%u len=%lu)\n",
+                            KeQueryInterruptTime() / 10000ULL,
+                            (ULONG)Slot->Tag, res.final_transfer_length);
+                    }
+                } else if (srb != NULL) {
+                    LONG fl = InterlockedIncrement(&Adapter->FlushCount);
+                    if (fl == 1) {
+                        AuroraUaspDiagAppend(
+                            Adapter,
+                            "t=%llu First SRB flush/shutdown sync OK (tag=%u)\n",
+                            KeQueryInterruptTime() / 10000ULL,
+                            (ULONG)Slot->Tag);
+                    }
+                } else {
+                    LONG idl = InterlockedIncrement(&Adapter->IdleFlushCount);
+                    if (idl == 1) {
+                        AuroraUaspDiagAppend(
+                            Adapter,
+                            "t=%llu First coalesced idle flush OK (tag=%u)\n",
+                            KeQueryInterruptTime() / 10000ULL,
+                            (ULONG)Slot->Tag);
+                    }
+                }
+            }
+        } else if (isExplicitSync &&
+                   res.srb_status == AURORA_SRB_STATUS_SUCCESS) {
+            AuroraUaspMarkWtSynced(Adapter, syncSeqSnapshot);
+        }
+
+        if (srb != NULL) {
+            if (!flushOnly) {
+                SrbSetDataTransferLength(srb, res.final_transfer_length);
+                SrbSetScsiStatus(srb, res.scsi_status);
+
+                if (res.sense_copy_length > 0 && senseBuf != NULL &&
+                    Slot->StatusIu.sense_data != NULL) {
+                    RtlCopyMemory(senseBuf, Slot->StatusIu.sense_data,
+                                  res.sense_copy_length);
+                    SrbSetSenseInfoBufferLength(srb,
+                                                (UCHAR)res.sense_copy_length);
+                }
+            }
+
+            SrbSetSrbStatus(srb, res.srb_status);
+        }
+
+        {
+            LONG n = InterlockedIncrement(&Adapter->DiagCmdCount);
+            if (n <= 16 || res.srb_status != SRB_STATUS_SUCCESS) {
+                PCDB cdb = (flushOnly || srb == NULL) ? NULL : SrbGetCdb(srb);
+                UCHAR op = flushOnly ? 0x35u
+                                     : ((cdb != NULL) ? cdb->AsByte[0] : 0xFFu);
+                ULONGLONG ms = KeQueryInterruptTime() / 10000ULL;
+                AuroraUaspDiagAppend(
+                    Adapter,
+                    "t=%llu cmd#%ld op=%02X%s tag=%u len=%lu->%lu | "
+                    "cmd=%d/%08X sts=%d/%08X/%lu(iu=%02X,sc=%02X) "
+                    "dat=%d/%08X/%lu => srb=%02X\n",
+                    ms, n, (ULONG)op,
+                    inChainedSync ? "+S" : ((srb == NULL) ? "I" : ""),
+                    (ULONG)Slot->Tag,
+                    inChainedSync ? Slot->SavedTransferLength : Slot->DataRequested,
+                    res.final_transfer_length,
+                    (int)Slot->CmdSub.Outcome, (ULONG)Slot->CmdSub.UsbdStatus,
+                    (int)Slot->StatusSub.Outcome, (ULONG)Slot->StatusSub.UsbdStatus,
+                    Slot->StatusSub.BytesTransferred,
+                    (ULONG)Slot->StatusIu.iu_id, (ULONG)Slot->StatusIu.scsi_status,
+                    (int)Slot->DataSub.Outcome, (ULONG)Slot->DataSub.UsbdStatus,
+                    Slot->DataSub.BytesTransferred, (ULONG)res.srb_status);
+            }
+        }
     }
+
+    KeAcquireSpinLock(&Slot->Lock, &oldIrql);
+    Slot->Srb = NULL;
+    Slot->SyncDoneEvent = NULL;
+    Slot->SyncResultOk = NULL;
+    Slot->Active = FALSE;
+    Slot->FlushOnlySrb = FALSE;
+    Slot->ChainSyncCache = FALSE;
+    Slot->InChainedSyncCache = FALSE;
+    Slot->DeferWtSync = FALSE;
+    Slot->IsExplicitSyncCache = FALSE;
+    Slot->SyncSeqSnapshot = 0;
+    Slot->SavedTransferLength = 0;
+    KeReleaseSpinLock(&Slot->Lock, oldIrql);
 
     /* Release the tag/slot before notifying StorPort so immediate dispatch succeeds. */
     KeAcquireSpinLock(&Adapter->PoolLock, &oldIrql);
     (VOID)aurora_uasp_tag_pool_free(&Adapter->TagPool, Slot->SlotIndex);
     KeReleaseSpinLock(&Adapter->PoolLock, oldIrql);
 
-    if (recoverFlags != 0 &&
-        InterlockedCompareExchange(&Adapter->Removing, 0, 0) == 0) {
+    if (deviceGone) {
+        /*
+         * Latch disconnect once and cancel sibling slots (plus any in-flight
+         * sync recovery IRP) while this slot still holds ActiveIoCount > 0
+         * (preventing HwFreeAdapterResources from freeing Adapter->Slots
+         * concurrently). Avoids spurious port resets while PnP is delivering
+         * StorSurpriseRemoval.
+         */
+        if (InterlockedExchange(&Adapter->DeviceGone, 1) == 0) {
+            KeAcquireSpinLock(&Adapter->ResetLock, &oldIrql);
+            InterlockedExchange(&Adapter->IdleFlushDisarmed, 1);
+            InterlockedExchange(&Adapter->RecoveryMask, 0);
+            AuroraUaspCancelSyncIrpLocked(Adapter);
+            KeReleaseSpinLock(&Adapter->ResetLock, oldIrql);
+            KeAcquireSpinLock(&Adapter->IoGateLock, &oldIrql);
+            KeReleaseSpinLock(&Adapter->IoGateLock, oldIrql);
+            AuroraUaspCancelAllSlots(Adapter);
+        }
+    } else if (recoverFlags != 0 &&
+               InterlockedCompareExchange(&Adapter->Removing, 0, 0) == 0 &&
+               InterlockedCompareExchange(&Adapter->DeviceGone, 0, 0) == 0) {
         AuroraUaspScheduleRecovery(Adapter, recoverFlags);
     }
 
     AuroraUaspReleaseActiveIo(Adapter);
+
+    if (syncDoneEvent != NULL)
+        KeSetEvent(syncDoneEvent, IO_NO_INCREMENT, FALSE);
 
     if (srb != NULL)
         StorPortNotification(RequestComplete, Adapter, srb);
@@ -830,6 +1184,9 @@ AuroraUaspDataCompletion(
     PAURORA_UASP_CMD_SLOT slot = (PAURORA_UASP_CMD_SLOT)Context;
     PAURORA_UASP_ADAPTER adapter;
     KIRQL oldIrql;
+    aurora_uasp_urb_outcome outcome;
+    BOOLEAN cancelStatus = FALSE;
+    BOOLEAN cancelCmd = FALSE;
 
     UNREFERENCED_PARAMETER(DeviceObject);
 
@@ -837,15 +1194,43 @@ AuroraUaspDataCompletion(
         return STATUS_MORE_PROCESSING_REQUIRED;
     adapter = slot->Adapter;
 
+    outcome = AuroraUaspClassifyUrbStatus(
+        Irp->IoStatus.Status, slot->DataUrb->UrbHeader.Status);
+
     KeAcquireSpinLock(&slot->Lock, &oldIrql);
     slot->DataSub.NtStatus = Irp->IoStatus.Status;
     slot->DataSub.UsbdStatus = slot->DataUrb->UrbHeader.Status;
     slot->DataSub.BytesTransferred =
         slot->DataUrb->UrbBulkOrInterruptTransfer.TransferBufferLength;
-    slot->DataSub.Outcome = AuroraUaspClassifyUrbStatus(
-        slot->DataSub.NtStatus, slot->DataSub.UsbdStatus);
+    slot->DataSub.Outcome = outcome;
     slot->DataSub.Completed = TRUE;
+
+    /*
+     * On surprise disconnect (DEVICE_GONE), cancel sibling Status/Cmd IRPs on
+     * this slot immediately so FinalizeSlot runs without waiting for USBHUB3
+     * to fail the other pipes. Do NOT cancel on STALL (CHECK CONDITION stalls
+     * Data while the Sense IU still arrives on Status).
+     */
+    if (outcome == AURORA_URB_DEVICE_GONE) {
+        if (slot->StatusSub.Submitted && !slot->StatusSub.Completed) {
+            InterlockedIncrement(&slot->PendingRefs);
+            cancelStatus = TRUE;
+        }
+        if (slot->CmdSub.Submitted && !slot->CmdSub.Completed) {
+            InterlockedIncrement(&slot->PendingRefs);
+            cancelCmd = TRUE;
+        }
+    }
     KeReleaseSpinLock(&slot->Lock, oldIrql);
+
+    if (cancelStatus) {
+        IoCancelIrp(slot->StatusIrp);
+        AuroraUaspSlotReleaseRef(adapter, slot);
+    }
+    if (cancelCmd) {
+        IoCancelIrp(slot->CmdIrp);
+        AuroraUaspSlotReleaseRef(adapter, slot);
+    }
 
     AuroraUaspSlotReleaseRef(adapter, slot);
     return STATUS_MORE_PROCESSING_REQUIRED;
@@ -1242,6 +1627,7 @@ AuroraUaspStartScsiCommand(
      */
     KeAcquireSpinLock(&Adapter->IoGateLock, &oldIrql);
     if (InterlockedCompareExchange(&Adapter->Removing, 0, 0) != 0 ||
+        InterlockedCompareExchange(&Adapter->DeviceGone, 0, 0) != 0 ||
         InterlockedCompareExchange(&Adapter->Stopping, 0, 0) != 0 ||
         InterlockedCompareExchange(&Adapter->DeviceFailed, 0, 0) != 0) {
         KeReleaseSpinLock(&Adapter->IoGateLock, oldIrql);
@@ -1385,14 +1771,38 @@ AuroraUaspStartScsiCommand(
     slot->AbortRequested =
         (InterlockedCompareExchange(&Adapter->Recovering, 0, 0) != 0 ||
          InterlockedCompareExchange(&Adapter->Removing, 0, 0) != 0 ||
+         InterlockedCompareExchange(&Adapter->DeviceGone, 0, 0) != 0 ||
          InterlockedCompareExchange(&Adapter->Stopping, 0, 0) != 0 ||
          InterlockedCompareExchange(&Adapter->DeviceFailed, 0, 0) != 0);
-    slot->HasData = hasData;
-    slot->DataIsIn = dataIn;
-    slot->UseStreams = useStreams;
-    slot->StatusPipeHandle = statusHandle;
-    slot->NonStreamReadySeen = FALSE;
-    slot->DataRequested = hasData ? dataLen : 0;
+    {
+        BOOLEAN needsWtSync = (hasData && !dataIn &&
+            InterlockedCompareExchange(&Adapter->SyncCacheUnsupported, 0, 0) == 0 &&
+            aurora_uasp_cdb_needs_write_through_sync(
+                (const uint8_t *)cdb, (size_t)cdbLen,
+                (srbFlags & SRB_FLAGS_ADAPTER_CACHE_ENABLE) != 0));
+        UCHAR op = cdb->AsByte[0];
+        BOOLEAN isExplicitSync = (op == 0x35u || op == 0x91u);
+
+        slot->HasData = hasData;
+        slot->DataIsIn = dataIn;
+        slot->UseStreams = useStreams;
+        slot->StatusPipeHandle = statusHandle;
+        slot->NonStreamReadySeen = FALSE;
+        slot->FlushOnlySrb = FALSE;
+        slot->SyncDoneEvent = NULL;
+        slot->SyncResultOk = NULL;
+        slot->ChainSyncCache = needsWtSync &&
+            (dataLen <= AURORA_UASP_IMMEDIATE_WT_SYNC_MAX);
+        slot->DeferWtSync = needsWtSync &&
+            (dataLen > AURORA_UASP_IMMEDIATE_WT_SYNC_MAX);
+        slot->InChainedSyncCache = FALSE;
+        slot->IsExplicitSyncCache = isExplicitSync;
+        slot->SyncSeqSnapshot = isExplicitSync
+            ? InterlockedCompareExchange(&Adapter->WtWriteSeq, 0, 0) : 0;
+        slot->Lun = lun;
+        slot->SavedTransferLength = 0;
+        slot->DataRequested = hasData ? dataLen : 0;
+    }
     RtlZeroMemory(&slot->CmdSub, sizeof(slot->CmdSub));
     RtlZeroMemory(&slot->StatusSub, sizeof(slot->StatusSub));
     RtlZeroMemory(&slot->DataSub, sizeof(slot->DataSub));
@@ -1422,6 +1832,295 @@ AuroraUaspStartScsiCommand(
 
     /* Drop submitter guard reference; finalizes slot if all IRPs already finished. */
     AuroraUaspSlotReleaseRef(Adapter, slot);
+}
+
+static VOID
+AuroraUaspStartFlushCommand(
+    _In_ PAURORA_UASP_ADAPTER Adapter,
+    _In_ PSTORAGE_REQUEST_BLOCK Srb)
+{
+    static const uint8_t kSyncCache10Cdb[10] = { 0x35u };
+    UCHAR pathId = 0, targetId = 0, lun = 0;
+    uint32_t slotIndex = 0;
+    uint16_t tag = 0;
+    PAURORA_UASP_CMD_SLOT slot;
+    PAURORA_UASP_SRB_EXT srbExt;
+    KIRQL oldIrql;
+    size_t cmdIuLen = 0;
+    BOOLEAN useStreams = FALSE;
+    USBD_PIPE_HANDLE statusHandle = NULL;
+
+    SrbGetPathTargetLun(Srb, &pathId, &targetId, &lun);
+
+    KeAcquireSpinLock(&Adapter->IoGateLock, &oldIrql);
+    if (InterlockedCompareExchange(&Adapter->Removing, 0, 0) != 0 ||
+        InterlockedCompareExchange(&Adapter->DeviceGone, 0, 0) != 0 ||
+        InterlockedCompareExchange(&Adapter->Stopping, 0, 0) != 0 ||
+        InterlockedCompareExchange(&Adapter->DeviceFailed, 0, 0) != 0) {
+        KeReleaseSpinLock(&Adapter->IoGateLock, oldIrql);
+        SrbSetSrbStatus(Srb, SRB_STATUS_NO_DEVICE);
+        StorPortNotification(RequestComplete, Adapter, Srb);
+        return;
+    }
+
+    if (pathId != 0 || targetId != 0 || lun >= AURORA_UASP_MAX_LUNS) {
+        KeReleaseSpinLock(&Adapter->IoGateLock, oldIrql);
+        SrbSetSrbStatus(Srb, SRB_STATUS_SELECTION_TIMEOUT);
+        StorPortNotification(RequestComplete, Adapter, Srb);
+        return;
+    }
+
+    if (InterlockedCompareExchange(&Adapter->SyncCacheUnsupported, 0, 0) != 0) {
+        KeReleaseSpinLock(&Adapter->IoGateLock, oldIrql);
+        SrbSetSrbStatus(Srb, SRB_STATUS_SUCCESS);
+        StorPortNotification(RequestComplete, Adapter, Srb);
+        return;
+    }
+
+    if (InterlockedCompareExchange(&Adapter->Recovering, 0, 0) != 0) {
+        KeReleaseSpinLock(&Adapter->IoGateLock, oldIrql);
+        SrbSetSrbStatus(Srb, SRB_STATUS_BUSY);
+        StorPortNotification(RequestComplete, Adapter, Srb);
+        return;
+    }
+
+    if (InterlockedIncrement(&Adapter->ActiveIoCount) == 1)
+        KeClearEvent(&Adapter->DrainEvent);
+    useStreams = Adapter->StreamsOpen;
+    KeReleaseSpinLock(&Adapter->IoGateLock, oldIrql);
+
+    KeAcquireSpinLock(&Adapter->PoolLock, &oldIrql);
+    if (!aurora_uasp_tag_pool_alloc(&Adapter->TagPool, &slotIndex, &tag)) {
+        KeReleaseSpinLock(&Adapter->PoolLock, oldIrql);
+        AuroraUaspReleaseActiveIo(Adapter);
+        SrbSetSrbStatus(Srb, SRB_STATUS_BUSY);
+        StorPortNotification(RequestComplete, Adapter, Srb);
+        return;
+    }
+    KeReleaseSpinLock(&Adapter->PoolLock, oldIrql);
+
+    slot = &Adapter->Slots[slotIndex];
+
+    if (aurora_uasp_encode_command_iu(
+            tag,
+            AURORA_UAS_TASK_ATTR_SIMPLE,
+            lun,
+            kSyncCache10Cdb,
+            sizeof(kSyncCache10Cdb),
+            slot->CmdBuffer,
+            sizeof(slot->CmdBuffer),
+            &cmdIuLen) != 0) {
+        KeAcquireSpinLock(&Adapter->PoolLock, &oldIrql);
+        (VOID)aurora_uasp_tag_pool_free(&Adapter->TagPool, slotIndex);
+        KeReleaseSpinLock(&Adapter->PoolLock, oldIrql);
+        AuroraUaspReleaseActiveIo(Adapter);
+        SrbSetSrbStatus(Srb, SRB_STATUS_INVALID_REQUEST);
+        StorPortNotification(RequestComplete, Adapter, Srb);
+        return;
+    }
+
+    statusHandle = useStreams
+        ? AuroraUaspGetPipeHandleForTag(&Adapter->StatusPipe, tag)
+        : Adapter->StatusPipe.DefaultPipeHandle;
+
+    srbExt = (PAURORA_UASP_SRB_EXT)SrbGetMiniportContext(Srb);
+    if (srbExt != NULL) {
+        srbExt->SlotIndex = slotIndex;
+        srbExt->Tag = tag;
+    }
+
+    KeAcquireSpinLock(&slot->Lock, &oldIrql);
+    slot->Srb = Srb;
+    slot->SyncDoneEvent = NULL;
+    slot->SyncResultOk = NULL;
+    slot->Active = TRUE;
+    slot->AbortRequested =
+        (InterlockedCompareExchange(&Adapter->Recovering, 0, 0) != 0 ||
+         InterlockedCompareExchange(&Adapter->Removing, 0, 0) != 0 ||
+         InterlockedCompareExchange(&Adapter->DeviceGone, 0, 0) != 0 ||
+         InterlockedCompareExchange(&Adapter->Stopping, 0, 0) != 0 ||
+         InterlockedCompareExchange(&Adapter->DeviceFailed, 0, 0) != 0);
+    slot->HasData = FALSE;
+    slot->DataIsIn = FALSE;
+    slot->UseStreams = useStreams;
+    slot->StatusPipeHandle = statusHandle;
+    slot->NonStreamReadySeen = FALSE;
+    slot->FlushOnlySrb = TRUE;
+    slot->ChainSyncCache = FALSE;
+    slot->InChainedSyncCache = FALSE;
+    slot->DeferWtSync = FALSE;
+    slot->IsExplicitSyncCache = FALSE;
+    slot->SyncSeqSnapshot =
+        InterlockedCompareExchange(&Adapter->WtWriteSeq, 0, 0);
+    slot->Lun = lun;
+    slot->SavedTransferLength = 0;
+    slot->DataRequested = 0;
+    RtlZeroMemory(&slot->CmdSub, sizeof(slot->CmdSub));
+    RtlZeroMemory(&slot->StatusSub, sizeof(slot->StatusSub));
+    RtlZeroMemory(&slot->DataSub, sizeof(slot->DataSub));
+    slot->StatusIuValid = FALSE;
+    RtlZeroMemory(&slot->StatusIu, sizeof(slot->StatusIu));
+    slot->PendingRefs = 3; /* submitter guard + Status + Cmd */
+    KeReleaseSpinLock(&slot->Lock, oldIrql);
+
+    (VOID)AuroraUaspSubmitStatusIrp(Adapter, slot);
+    (VOID)AuroraUaspSubmitCmdIrp(Adapter, slot, (ULONG)cmdIuLen);
+    AuroraUaspSlotReleaseRef(Adapter, slot);
+}
+
+static VOID
+AuroraUaspIdleFlushWorker(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_opt_ PVOID Context)
+{
+    static const uint8_t kSyncCache10Cdb[10] = { 0x35u };
+    PAURORA_UASP_ADAPTER adapter = (PAURORA_UASP_ADAPTER)Context;
+    KIRQL oldIrql;
+    BOOLEAN useStreams = FALSE;
+    BOOLEAN rearm = FALSE;
+    BOOLEAN syncOk = FALSE;
+    uint32_t slotIndex = 0;
+    uint16_t tag = 0;
+    PAURORA_UASP_CMD_SLOT slot;
+    size_t cmdIuLen = 0;
+    USBD_PIPE_HANDLE statusHandle;
+    LONG seqSnapshot;
+    ULONG lunVal;
+    UCHAR lun;
+    KEVENT doneEvent;
+
+    UNREFERENCED_PARAMETER(DeviceObject);
+
+    if (adapter == NULL)
+        return;
+
+    if (InterlockedCompareExchange(&adapter->IdleFlushDisarmed, 0, 0) != 0 ||
+        InterlockedCompareExchange(&adapter->Removing, 0, 0) != 0 ||
+        InterlockedCompareExchange(&adapter->DeviceGone, 0, 0) != 0 ||
+        InterlockedCompareExchange(&adapter->Stopping, 0, 0) != 0 ||
+        InterlockedCompareExchange(&adapter->DeviceFailed, 0, 0) != 0 ||
+        InterlockedCompareExchange(&adapter->SyncCacheUnsupported, 0, 0) != 0 ||
+        (LONG)(InterlockedCompareExchange(&adapter->WtWriteSeq, 0, 0) -
+               InterlockedCompareExchange(&adapter->WtSyncedSeq, 0, 0)) <= 0) {
+        goto done;
+    }
+
+    KeAcquireSpinLock(&adapter->IoGateLock, &oldIrql);
+    if (InterlockedCompareExchange(&adapter->Removing, 0, 0) != 0 ||
+        InterlockedCompareExchange(&adapter->DeviceGone, 0, 0) != 0 ||
+        InterlockedCompareExchange(&adapter->Stopping, 0, 0) != 0 ||
+        InterlockedCompareExchange(&adapter->DeviceFailed, 0, 0) != 0) {
+        KeReleaseSpinLock(&adapter->IoGateLock, oldIrql);
+        goto done;
+    }
+    if (InterlockedCompareExchange(&adapter->Recovering, 0, 0) != 0) {
+        KeReleaseSpinLock(&adapter->IoGateLock, oldIrql);
+        rearm = TRUE;
+        goto done;
+    }
+    if (InterlockedIncrement(&adapter->ActiveIoCount) == 1)
+        KeClearEvent(&adapter->DrainEvent);
+    useStreams = adapter->StreamsOpen;
+    KeReleaseSpinLock(&adapter->IoGateLock, oldIrql);
+
+    KeAcquireSpinLock(&adapter->PoolLock, &oldIrql);
+    if (!aurora_uasp_tag_pool_alloc(&adapter->TagPool, &slotIndex, &tag)) {
+        KeReleaseSpinLock(&adapter->PoolLock, oldIrql);
+        AuroraUaspReleaseActiveIo(adapter);
+        rearm = TRUE;
+        goto done;
+    }
+    KeReleaseSpinLock(&adapter->PoolLock, oldIrql);
+
+    seqSnapshot = InterlockedCompareExchange(&adapter->WtWriteSeq, 0, 0);
+    lunVal = (ULONG)InterlockedCompareExchange(&adapter->IdleFlushLun, 0, 0);
+    lun = (lunVal < AURORA_UASP_MAX_LUNS) ? (UCHAR)lunVal : 0u;
+
+    slot = &adapter->Slots[slotIndex];
+    if (aurora_uasp_encode_command_iu(
+            tag,
+            AURORA_UAS_TASK_ATTR_SIMPLE,
+            lun,
+            kSyncCache10Cdb,
+            sizeof(kSyncCache10Cdb),
+            slot->CmdBuffer,
+            sizeof(slot->CmdBuffer),
+            &cmdIuLen) != 0) {
+        KeAcquireSpinLock(&adapter->PoolLock, &oldIrql);
+        (VOID)aurora_uasp_tag_pool_free(&adapter->TagPool, slotIndex);
+        KeReleaseSpinLock(&adapter->PoolLock, oldIrql);
+        AuroraUaspReleaseActiveIo(adapter);
+        goto done;
+    }
+
+    statusHandle = useStreams
+        ? AuroraUaspGetPipeHandleForTag(&adapter->StatusPipe, tag)
+        : adapter->StatusPipe.DefaultPipeHandle;
+
+    KeInitializeEvent(&doneEvent, NotificationEvent, FALSE);
+
+    KeAcquireSpinLock(&slot->Lock, &oldIrql);
+    slot->Srb = NULL;
+    slot->SyncDoneEvent = &doneEvent;
+    slot->SyncResultOk = &syncOk;
+    slot->Active = TRUE;
+    slot->AbortRequested =
+        (InterlockedCompareExchange(&adapter->Recovering, 0, 0) != 0 ||
+         InterlockedCompareExchange(&adapter->Removing, 0, 0) != 0 ||
+         InterlockedCompareExchange(&adapter->DeviceGone, 0, 0) != 0 ||
+         InterlockedCompareExchange(&adapter->Stopping, 0, 0) != 0 ||
+         InterlockedCompareExchange(&adapter->DeviceFailed, 0, 0) != 0);
+    slot->HasData = FALSE;
+    slot->DataIsIn = FALSE;
+    slot->UseStreams = useStreams;
+    slot->StatusPipeHandle = statusHandle;
+    slot->NonStreamReadySeen = FALSE;
+    slot->FlushOnlySrb = TRUE;
+    slot->ChainSyncCache = FALSE;
+    slot->InChainedSyncCache = FALSE;
+    slot->DeferWtSync = FALSE;
+    slot->IsExplicitSyncCache = FALSE;
+    slot->SyncSeqSnapshot = seqSnapshot;
+    slot->Lun = lun;
+    slot->SavedTransferLength = 0;
+    slot->DataRequested = 0;
+    RtlZeroMemory(&slot->CmdSub, sizeof(slot->CmdSub));
+    RtlZeroMemory(&slot->StatusSub, sizeof(slot->StatusSub));
+    RtlZeroMemory(&slot->DataSub, sizeof(slot->DataSub));
+    slot->StatusIuValid = FALSE;
+    RtlZeroMemory(&slot->StatusIu, sizeof(slot->StatusIu));
+    slot->PendingRefs = 3; /* submitter guard + Status + Cmd */
+    KeReleaseSpinLock(&slot->Lock, oldIrql);
+
+    (VOID)AuroraUaspSubmitStatusIrp(adapter, slot);
+    (VOID)AuroraUaspSubmitCmdIrp(adapter, slot, (ULONG)cmdIuLen);
+    AuroraUaspSlotReleaseRef(adapter, slot);
+
+    (VOID)KeWaitForSingleObject(&doneEvent, Executive, KernelMode, FALSE, NULL);
+    if (syncOk &&
+        (LONG)(InterlockedCompareExchange(&adapter->WtWriteSeq, 0, 0) -
+               InterlockedCompareExchange(&adapter->WtSyncedSeq, 0, 0)) > 0) {
+        rearm = TRUE;
+    }
+
+done:
+    KeAcquireSpinLock(&adapter->ResetLock, &oldIrql);
+    if (rearm &&
+        InterlockedCompareExchange(&adapter->IdleFlushDisarmed, 0, 0) == 0 &&
+        InterlockedCompareExchange(&adapter->Removing, 0, 0) == 0 &&
+        InterlockedCompareExchange(&adapter->DeviceGone, 0, 0) == 0 &&
+        InterlockedCompareExchange(&adapter->Stopping, 0, 0) == 0 &&
+        InterlockedCompareExchange(&adapter->DeviceFailed, 0, 0) == 0 &&
+        InterlockedCompareExchange(&adapter->SyncCacheUnsupported, 0, 0) == 0 &&
+        adapter->IdleFlushWorkItem != NULL) {
+        LARGE_INTEGER dueTime;
+        dueTime.QuadPart = -((LONGLONG)AURORA_UASP_IDLE_FLUSH_MS * 10000LL);
+        (VOID)KeSetTimer(&adapter->IdleFlushTimer, dueTime,
+                         &adapter->IdleFlushDpc);
+    }
+    adapter->IdleFlushQueued = 0;
+    KeSetEvent(&adapter->IdleFlushIdleEvent, IO_NO_INCREMENT, FALSE);
+    KeReleaseSpinLock(&adapter->ResetLock, oldIrql);
 }
 
 static VOID
@@ -1531,6 +2230,10 @@ AuroraUaspSendTaskManagementSync(
     if (Adapter->TmCmdIrp == NULL || Adapter->TmStatusIrp == NULL)
         return STATUS_INVALID_DEVICE_STATE;
 
+    if (InterlockedCompareExchange(&Adapter->Removing, 0, 0) != 0 ||
+        InterlockedCompareExchange(&Adapter->DeviceGone, 0, 0) != 0)
+        return STATUS_NO_SUCH_DEVICE;
+
     if (aurora_uasp_encode_tm_iu(AURORA_UASP_TM_TAG, TmFunction, ManagedTag,
                                  Lun, Adapter->TmCmdBuffer) != 0)
         return STATUS_INVALID_PARAMETER;
@@ -1628,7 +2331,8 @@ AuroraUaspScheduleRecovery(
     BOOLEAN shouldQueue = FALSE;
 
     KeAcquireSpinLock(&Adapter->ResetLock, &oldIrql);
-    if (InterlockedCompareExchange(&Adapter->Removing, 0, 0) == 0) {
+    if (InterlockedCompareExchange(&Adapter->Removing, 0, 0) == 0 &&
+        InterlockedCompareExchange(&Adapter->DeviceGone, 0, 0) == 0) {
         if (Flags != 0)
             InterlockedOr(&Adapter->RecoveryMask, Flags);
         if (Adapter->RecoveryWorkItem != NULL &&
@@ -1669,7 +2373,8 @@ AuroraUaspRecoveryWorker(
 
         KeAcquireSpinLock(&adapter->ResetLock, &oldIrql);
         removingNow =
-            (InterlockedCompareExchange(&adapter->Removing, 0, 0) != 0);
+            (InterlockedCompareExchange(&adapter->Removing, 0, 0) != 0 ||
+             InterlockedCompareExchange(&adapter->DeviceGone, 0, 0) != 0);
         flags = InterlockedExchange(&adapter->RecoveryMask, 0);
         resetSrb = adapter->PendingResetSrb;
         adapter->PendingResetSrb = NULL;
@@ -1704,7 +2409,8 @@ AuroraUaspRecoveryWorker(
         AuroraUaspCancelAllSlots(adapter);
         drained = AuroraUaspWaitForDrain(adapter, 3000u);
 
-        if (InterlockedCompareExchange(&adapter->Removing, 0, 0) != 0) {
+        if (InterlockedCompareExchange(&adapter->Removing, 0, 0) != 0 ||
+            InterlockedCompareExchange(&adapter->DeviceGone, 0, 0) != 0) {
             KeAcquireSpinLock(&adapter->IoGateLock, &oldIrql);
             InterlockedExchange(&adapter->Recovering, 0);
             KeReleaseSpinLock(&adapter->IoGateLock, oldIrql);
@@ -1813,6 +2519,8 @@ AuroraUaspRecoveryWorker(
                  */
                 UASP_LOG("Port reset recovery failed (0x%08X); marking adapter failed\n",
                          status);
+                if (AuroraUaspIsDeviceGoneStatus(status))
+                    InterlockedExchange(&adapter->DeviceGone, 1);
                 if (adapter->StreamsOpen)
                     AuroraUaspCloseAllStreams(adapter, FALSE);
                 adapter->StreamCount = 0;
@@ -1832,7 +2540,8 @@ AuroraUaspRecoveryWorker(
 
         if (resetSrb != NULL) {
             UCHAR srbStatus;
-            if (InterlockedCompareExchange(&adapter->Removing, 0, 0) != 0)
+            if (InterlockedCompareExchange(&adapter->Removing, 0, 0) != 0 ||
+                InterlockedCompareExchange(&adapter->DeviceGone, 0, 0) != 0)
                 srbStatus = SRB_STATUS_NO_DEVICE;
             else if (recoveryOk)
                 srbStatus = SRB_STATUS_SUCCESS;
@@ -1876,10 +2585,15 @@ AuroraUaspHandlePnp(
             (pnpData->SrbPnPFlags & SRB_PNP_FLAGS_ADAPTER_REQUEST) == 0) {
             PSTOR_DEVICE_CAPABILITIES_EX caps =
                 (PSTOR_DEVICE_CAPABILITIES_EX)buf;
-            /* Preserve StorPort-populated fields; mark LUN safe for surprise removal. */
+            /*
+             * Preserve StorPort-populated fields; mark LUN safe for surprise
+             * removal and match Windows's "Quick removal" default for external
+             * USB storage (OS write caching off unless the user opts into
+             * "Better performance" in Device Manager).
+             */
             caps->Removable = 0;
             caps->SurpriseRemovalOK = 1;
-            caps->DefaultWriteCacheEnabled = 1;
+            caps->DefaultWriteCacheEnabled = 0;
         }
         break;
     }
@@ -1888,9 +2602,12 @@ AuroraUaspHandlePnp(
         if ((pnpData->SrbPnPFlags & SRB_PNP_FLAGS_ADAPTER_REQUEST) != 0) {
             KIRQL oldIrql;
             KeAcquireSpinLock(&Adapter->ResetLock, &oldIrql);
+            InterlockedExchange(&Adapter->IdleFlushDisarmed, 1);
             InterlockedExchange(&Adapter->SurpriseRemoved, 1);
             InterlockedExchange(&Adapter->Removing, 1);
+            AuroraUaspCancelSyncIrpLocked(Adapter);
             KeReleaseSpinLock(&Adapter->ResetLock, oldIrql);
+            (VOID)KeCancelTimer(&Adapter->IdleFlushTimer);
             KeAcquireSpinLock(&Adapter->IoGateLock, &oldIrql);
             KeReleaseSpinLock(&Adapter->IoGateLock, oldIrql);
             AuroraUaspCancelAllSlots(Adapter);
@@ -1901,8 +2618,11 @@ AuroraUaspHandlePnp(
         if ((pnpData->SrbPnPFlags & SRB_PNP_FLAGS_ADAPTER_REQUEST) != 0) {
             KIRQL oldIrql;
             KeAcquireSpinLock(&Adapter->ResetLock, &oldIrql);
+            InterlockedExchange(&Adapter->IdleFlushDisarmed, 1);
             InterlockedExchange(&Adapter->Removing, 1);
+            AuroraUaspCancelSyncIrpLocked(Adapter);
             KeReleaseSpinLock(&Adapter->ResetLock, oldIrql);
+            (VOID)KeCancelTimer(&Adapter->IdleFlushTimer);
             KeAcquireSpinLock(&Adapter->IoGateLock, &oldIrql);
             KeReleaseSpinLock(&Adapter->IoGateLock, oldIrql);
             AuroraUaspCancelAllSlots(Adapter);
@@ -1956,6 +2676,7 @@ AuroraUaspHandleResetSrb(
      */
     KeAcquireSpinLock(&Adapter->ResetLock, &oldIrql);
     if (InterlockedCompareExchange(&Adapter->Removing, 0, 0) != 0 ||
+        InterlockedCompareExchange(&Adapter->DeviceGone, 0, 0) != 0 ||
         Adapter->RecoveryWorkItem == NULL) {
         failStatus = SRB_STATUS_NO_DEVICE;
     } else if (Adapter->PendingResetSrb != NULL) {
@@ -2028,6 +2749,9 @@ AuroraUaspFindAdapter(
     KeInitializeSpinLock(&adapter->DiagLock);
     KeInitializeEvent(&adapter->DrainEvent, NotificationEvent, TRUE);
     KeInitializeEvent(&adapter->RecoveryIdleEvent, NotificationEvent, TRUE);
+    KeInitializeEvent(&adapter->IdleFlushIdleEvent, NotificationEvent, TRUE);
+    KeInitializeTimer(&adapter->IdleFlushTimer);
+    KeInitializeDpc(&adapter->IdleFlushDpc, AuroraUaspIdleFlushDpc, adapter);
 
     storStatus = StorPortGetDeviceObjects(adapter, &adapterDo, &pdo, &lowerDo);
     if (storStatus != STOR_STATUS_SUCCESS || adapterDo == NULL ||
@@ -2189,7 +2913,12 @@ AuroraUaspFindAdapter(
      */
     adapter->RecoveryWorkItem = IoAllocateWorkItem(adapter->AdapterDeviceObject);
     if (adapter->RecoveryWorkItem == NULL) {
-        UASP_LOG("IoAllocateWorkItem failed\n");
+        UASP_LOG("IoAllocateWorkItem(recovery) failed\n");
+        goto fail;
+    }
+    adapter->IdleFlushWorkItem = IoAllocateWorkItem(adapter->AdapterDeviceObject);
+    if (adapter->IdleFlushWorkItem == NULL) {
+        UASP_LOG("IoAllocateWorkItem(idle-flush) failed\n");
         goto fail;
     }
     AuroraUaspDiagFlushSync(adapter);
@@ -2217,6 +2946,14 @@ AuroraUaspFindAdapter(
     ConfigInfo->AlignmentMask = FILE_BYTE_ALIGNMENT;
     ConfigInfo->ScatterGather = TRUE;
     ConfigInfo->Master = TRUE;
+    /*
+     * Advertise CachesData = TRUE so StorPort dispatches SRB_FUNCTION_FLUSH
+     * and SRB_FUNCTION_SHUTDOWN to HwStartIo. Many USB-NVMe bridges (such as
+     * Realtek RTL9210B-CG) report WCE=0 / DPOFUA=0 in MODE SENSE while still
+     * buffering writes in volatile NVMe DRAM; disk.sys then skips SCSI
+     * SYNCHRONIZE CACHE(10) on IRP_MJ_FLUSH_BUFFERS and only sends
+     * SRB_FUNCTION_FLUSH, which we translate into a real SYNCHRONIZE CACHE(10).
+     */
     ConfigInfo->CachesData = TRUE;
     ConfigInfo->ResetTargetSupported = TRUE;
     ConfigInfo->WmiDataProvider = FALSE;
@@ -2232,6 +2969,10 @@ fail:
                          KeQueryInterruptTime() / 10000ULL);
     AuroraUaspDiagFlushSync(adapter);
 
+    if (adapter->IdleFlushWorkItem != NULL) {
+        IoFreeWorkItem(adapter->IdleFlushWorkItem);
+        adapter->IdleFlushWorkItem = NULL;
+    }
     if (adapter->RecoveryWorkItem != NULL) {
         IoFreeWorkItem(adapter->RecoveryWorkItem);
         adapter->RecoveryWorkItem = NULL;
@@ -2302,6 +3043,9 @@ AuroraUaspStartIo(
 
     case SRB_FUNCTION_FLUSH:
     case SRB_FUNCTION_SHUTDOWN:
+        AuroraUaspStartFlushCommand(adapter, srb);
+        return TRUE;
+
     case SRB_FUNCTION_CLAIM_DEVICE:
     case SRB_FUNCTION_RELEASE_DEVICE:
     case SRB_FUNCTION_FLUSH_QUEUE:
@@ -2330,7 +3074,8 @@ AuroraUaspResetBus(
 
     UASP_LOG("HwResetBus called\n");
     AuroraUaspCancelAllSlots(adapter);
-    if (InterlockedCompareExchange(&adapter->Removing, 0, 0) == 0)
+    if (InterlockedCompareExchange(&adapter->Removing, 0, 0) == 0 &&
+        InterlockedCompareExchange(&adapter->DeviceGone, 0, 0) == 0)
         AuroraUaspScheduleRecovery(adapter, AURORA_RECOVER_PORT_RESET);
     return TRUE;
 }
@@ -2363,6 +3108,10 @@ AuroraUaspAdapterControl(
         AuroraUaspDiagAppend(adapter, "t=%llu ScsiStopAdapter irql=%u\n",
                              KeQueryInterruptTime() / 10000ULL,
                              (ULONG)KeGetCurrentIrql());
+        KeAcquireSpinLock(&adapter->ResetLock, &oldIrql);
+        InterlockedExchange(&adapter->IdleFlushDisarmed, 1);
+        KeReleaseSpinLock(&adapter->ResetLock, oldIrql);
+        (VOID)KeCancelTimer(&adapter->IdleFlushTimer);
         KeAcquireSpinLock(&adapter->IoGateLock, &oldIrql);
         InterlockedExchange(&adapter->Stopping, 1);
         KeReleaseSpinLock(&adapter->IoGateLock, oldIrql);
@@ -2380,6 +3129,9 @@ AuroraUaspAdapterControl(
         KeAcquireSpinLock(&adapter->IoGateLock, &oldIrql);
         InterlockedExchange(&adapter->Stopping, 0);
         KeReleaseSpinLock(&adapter->IoGateLock, oldIrql);
+        KeAcquireSpinLock(&adapter->ResetLock, &oldIrql);
+        InterlockedExchange(&adapter->IdleFlushDisarmed, 0);
+        KeReleaseSpinLock(&adapter->ResetLock, oldIrql);
         return ScsiAdapterControlSuccess;
     }
 
@@ -2395,12 +3147,15 @@ AuroraUaspFreeAdapterResources(_In_ PVOID DeviceExtension)
     LARGE_INTEGER timeout;
     KIRQL oldIrql;
     NTSTATUS waitSt = STATUS_SUCCESS;
+    NTSTATUS idleWaitSt = STATUS_SUCCESS;
 
     UASP_LOG("HwFreeAdapterResources: tearing down (surprise=%ld)\n",
              InterlockedCompareExchange(&adapter->SurpriseRemoved, 0, 0));
 
     KeAcquireSpinLock(&adapter->ResetLock, &oldIrql);
+    InterlockedExchange(&adapter->IdleFlushDisarmed, 1);
     InterlockedExchange(&adapter->Removing, 1);
+    AuroraUaspCancelSyncIrpLocked(adapter);
     KeReleaseSpinLock(&adapter->ResetLock, oldIrql);
     KeAcquireSpinLock(&adapter->IoGateLock, &oldIrql);
     KeReleaseSpinLock(&adapter->IoGateLock, oldIrql);
@@ -2408,9 +3163,18 @@ AuroraUaspFreeAdapterResources(_In_ PVOID DeviceExtension)
     AuroraUaspCancelAllSlots(adapter);
     (VOID)AuroraUaspWaitForDrain(adapter, AURORA_UASP_DRAIN_TIMEOUT_MS);
 
-    /* Wait for any running PASSIVE_LEVEL recovery work item to finish. */
+    /*
+     * Cancel the idle-flush timer and flush any in-flight DPC after
+     * IdleFlushDisarmed=1 and all active slots have drained, then wait for
+     * both PASSIVE_LEVEL work items before freeing resources.
+     */
+    (VOID)KeCancelTimer(&adapter->IdleFlushTimer);
     if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        KeFlushQueuedDpcs();
         timeout.QuadPart = -((LONGLONG)AURORA_UASP_DRAIN_TIMEOUT_MS * 20000LL);
+        idleWaitSt = KeWaitForSingleObject(&adapter->IdleFlushIdleEvent,
+                                           Executive, KernelMode, FALSE,
+                                           &timeout);
         waitSt = KeWaitForSingleObject(&adapter->RecoveryIdleEvent, Executive,
                                        KernelMode, FALSE, &timeout);
     }
@@ -2437,11 +3201,21 @@ AuroraUaspFreeAdapterResources(_In_ PVOID DeviceExtension)
     AuroraUaspCloseAllStreams(adapter, FALSE);
     AuroraUaspFreeSlots(adapter);
 
-    AuroraUaspDiagAppend(adapter, "t=%llu FreeAdapterResources surprise=%ld\n",
-                         KeQueryInterruptTime() / 10000ULL,
-                         InterlockedCompareExchange(&adapter->SurpriseRemoved, 0, 0));
+    AuroraUaspDiagAppend(
+        adapter,
+        "t=%llu FreeAdapterResources surprise=%ld flush=%ld wtsync=%ld idle=%ld unsup=%ld\n",
+        KeQueryInterruptTime() / 10000ULL,
+        InterlockedCompareExchange(&adapter->SurpriseRemoved, 0, 0),
+        InterlockedCompareExchange(&adapter->FlushCount, 0, 0),
+        InterlockedCompareExchange(&adapter->WtSyncCount, 0, 0),
+        InterlockedCompareExchange(&adapter->IdleFlushCount, 0, 0),
+        InterlockedCompareExchange(&adapter->SyncCacheUnsupported, 0, 0));
     AuroraUaspDiagFlushSync(adapter);
 
+    if (adapter->IdleFlushWorkItem != NULL && idleWaitSt == STATUS_SUCCESS) {
+        IoFreeWorkItem(adapter->IdleFlushWorkItem);
+        adapter->IdleFlushWorkItem = NULL;
+    }
     if (adapter->RecoveryWorkItem != NULL && waitSt == STATUS_SUCCESS) {
         IoFreeWorkItem(adapter->RecoveryWorkItem);
         adapter->RecoveryWorkItem = NULL;
@@ -2468,7 +3242,7 @@ DriverEntry(
     HW_INITIALIZATION_DATA init;
     ULONG status;
 
-    UASP_LOG("DriverEntry: AuroraUasp 0.1.6.2\n");
+    UASP_LOG("DriverEntry: AuroraUasp 0.1.6.4\n");
     if (RegistryPath != NULL && RegistryPath->Buffer != NULL &&
         RegistryPath->Length < sizeof(gAuroraServiceKeyPath)) {
         RtlCopyMemory(gAuroraServiceKeyPath, RegistryPath->Buffer,

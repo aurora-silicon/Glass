@@ -29,9 +29,9 @@ class BootTests(unittest.TestCase):
             "name": "j414s",
             "description": "test",
             "boot_runner": "targets/j414s/launch-windows.sh",
-            "mu_profile_manifest": "Tools/j414s_mu_profile_manifest.py",
-            "mu_build_script": "Tools/build-j414s-windows-native.sh",
-            "mu_output": "build/m2-pro",
+            "mu_build_script": "Tools/mu-build",
+            "mu_firmware_name": "MACBOOKPROEARLY2023_EFI.fd",
+            "mu_output": "build/mu",
             "m1n1_output": "build/m1n1-unified",
             "default_profile": "ans-gpu-wireless",
             "required_features": ["gpu"],
@@ -374,6 +374,170 @@ class BootTests(unittest.TestCase):
             })
             self.assertEqual(len(errors), 1)
             self.assertIn("usb_dwc3_reset_dart_handoff", errors[0])
+
+    def test_v1_usb3_contract_binds_mask_to_xhc2_feature(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            artifacts = Path(temporary)
+            manifest = artifacts / "manifest.json"
+            visible = {
+                "schema": "aurora.mu-firmware.v1",
+                "features_on": ["gpu", "wireless", "xhc2"],
+                "defines": {
+                    "BLD_*_NTASI_ENABLE_XHC2": "1",
+                    "BLD_*_NTASI_USB3_PIPE_SWITCH_PORT_MASK": "0x4",
+                },
+            }
+            manifest.write_text(json.dumps(visible), encoding="utf-8")
+            environment = {
+                "AURORADBG_USB3_LEFT": "0",
+                "AURORADBG_USB3_RIGHT": "1",
+                "AURORADBG_USB_LEFT_PORT": "1",
+                "AURORADBG_USB_RIGHT_PORT": "2",
+            }
+            self.assertEqual(
+                self.manager()._mu_usb3_contract_errors(artifacts, environment),
+                [],
+            )
+            del visible["defines"]["BLD_*_NTASI_ENABLE_XHC2"]
+            manifest.write_text(json.dumps(visible), encoding="utf-8")
+            errors = self.manager()._mu_usb3_contract_errors(
+                artifacts, environment
+            )
+            self.assertEqual(len(errors), 1)
+            self.assertIn("lacks BLD_*_NTASI_ENABLE_XHC2", errors[0])
+            visible["defines"]["BLD_*_NTASI_ENABLE_XHC2"] = "1"
+            manifest.write_text(json.dumps(visible), encoding="utf-8")
+            hidden_request = dict(environment)
+            hidden_request.update({
+                "AURORADBG_USB3_LEFT": "1",
+                "AURORADBG_USB3_RIGHT": "0",
+            })
+            errors = self.manager()._mu_usb3_contract_errors(
+                artifacts, hidden_request
+            )
+            self.assertEqual(len(errors), 1)
+            self.assertIn("mismatch", errors[0])
+
+            visible["defines"]["BLD_*_NTASI_USB3_PIPE_SWITCH_PORT_MASK"] = "0x2"
+            manifest.write_text(json.dumps(visible), encoding="utf-8")
+            errors = self.manager()._mu_usb3_contract_errors(
+                artifacts, environment
+            )
+            self.assertEqual(len(errors), 1)
+            self.assertIn("disagrees with its sealed features", errors[0])
+
+            visible["defines"]["BLD_*_NTASI_ENABLE_XHC2"] = "0"
+            manifest.write_text(json.dumps(visible), encoding="utf-8")
+            errors = self.manager()._mu_usb3_contract_errors(
+                artifacts, environment
+            )
+            self.assertEqual(len(errors), 1)
+            self.assertIn("XHC2 feature/define mismatch", errors[0])
+
+            hidden = {
+                "schema": "aurora.mu-firmware.v1",
+                "features_on": ["gpu", "wireless"],
+                "defines": {
+                    "BLD_*_NTASI_ENABLE_XHC2": "0",
+                    "BLD_*_NTASI_USB3_PIPE_SWITCH_PORT_MASK": "0x2",
+                },
+            }
+            manifest.write_text(json.dumps(hidden), encoding="utf-8")
+            self.assertEqual(
+                self.manager()._mu_usb3_contract_errors(
+                    artifacts, hidden_request
+                ),
+                [],
+            )
+
+    def test_v1_usb4_contract_refuses_routed_commit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            artifacts = Path(temporary)
+            manifest = artifacts / "manifest.json"
+            environment = {
+                "AURORADBG_USB4_LEFT": "1",
+                "AURORADBG_USB4_LEFT_COMMIT": "1",
+                "AURORADBG_USB3_LEFT": "0",
+                "AURORADBG_USB3_RIGHT": "0",
+                "AURORADBG_USB_LEFT_PORT": "1",
+                "AURORADBG_USB_RIGHT_PORT": "2",
+            }
+            manifest.write_text(json.dumps({
+                "schema": "aurora.mu-firmware.v1",
+                "defines": {
+                    "BLD_*_NTASI_USB4_ROUTED_PIPE_SWITCH_PORT_MASK": "0x0",
+                },
+            }), encoding="utf-8")
+            errors = self.manager()._mu_usb4_contract_errors(
+                artifacts, environment
+            )
+            self.assertEqual(len(errors), 1)
+            self.assertIn("0x0", errors[0])
+            self.assertIn("routed USB4 mask", errors[0])
+            self.assertEqual(
+                self.manager()._mu_usb4_contract_errors(artifacts, {
+                    **environment, "AURORADBG_USB4_LEFT_COMMIT": "0",
+                }),
+                [],
+            )
+
+            manifest.write_text(json.dumps({
+                "schema": "aurora.mu-firmware.v1",
+                "defines": {
+                    "BLD_*_NTASI_USB4_ROUTED_PIPE_SWITCH_PORT_MASK": "0x2",
+                },
+            }), encoding="utf-8")
+            errors = self.manager()._mu_usb4_contract_errors(
+                artifacts, environment
+            )
+            self.assertEqual(len(errors), 1)
+            self.assertIn("non-zero routed USB4 mask", errors[0])
+
+    def test_v1_left_usb3_acceptance_uses_artifact_firmware_name(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            artifacts = Path(temporary) / "artifacts"
+            artifacts.mkdir()
+            firmware = artifacts / "candidate.fd"
+            firmware.write_bytes(b"sealed-left-only")
+            digest = hashlib.sha256(firmware.read_bytes()).hexdigest()
+            manifest = {
+                "schema": "aurora.mu-firmware.v1",
+                "firmware": {
+                    "name": "candidate.fd",
+                    "sha256": digest,
+                    "size": firmware.stat().st_size,
+                },
+            }
+            (artifacts / "manifest.json").write_text(
+                json.dumps(manifest), encoding="utf-8"
+            )
+            manager = self.manager()
+            candidate = AcceptanceCandidate(
+                profile="ans-gpu-wireless-no-xhc2",
+                mu_artifacts=artifacts,
+                firmware_sha256=digest,
+            )
+            manager.target = replace(
+                manager.target, left_usb3_acceptance=candidate
+            )
+            environment = manager._environment(
+                candidate.profile, usb3_left=True
+            )
+            self.assertEqual(
+                manager._left_usb3_acceptance_errors(
+                    candidate.profile, artifacts, environment
+                ),
+                [],
+            )
+            manifest["firmware"]["name"] = "../candidate.fd"
+            (artifacts / "manifest.json").write_text(
+                json.dumps(manifest), encoding="utf-8"
+            )
+            errors = manager._left_usb3_acceptance_errors(
+                candidate.profile, artifacts, environment
+            )
+            self.assertEqual(len(errors), 1)
+            self.assertIn("cannot be verified", errors[0])
 
     def test_runner_receives_exact_artifact_paths(self):
         manager = self.manager()

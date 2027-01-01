@@ -56,6 +56,7 @@
 #include "AppleIspBootCore.h"
 #include "AppleIspCmdCore.h"
 #include "AppleIspCore.h"
+#include "AppleIspDeskViewCaps.h"
 #include "AppleIspIovaCore.h"
 #include "AppleIspIpcCore.h"
 #include "AppleIspStreamCore.h"
@@ -132,12 +133,13 @@ typedef enum _NTASI_ISP_PHASE {
 } NTASI_ISP_PHASE;
 
 /*
- * Version 2 adds the frame-loop counters and the luma instrument.  Bumped, not
+ * Version 2 adds the frame-loop counters and the luma instrument, version 3 the
+ * streams that were lost and started again.  Bumped, not
  * extended in place: a decoder that reads a v1 record and a v2 record with the
  * same version number would silently mis-report the new fields as zero on the
  * one boot they were added to answer.
  */
-#define NTASI_ISP_TELEMETRY_VERSION 2u
+#define NTASI_ISP_TELEMETRY_VERSION 3u
 
 typedef struct _NTASI_ISP_TELEMETRY {
     ULONG Version;
@@ -230,6 +232,11 @@ typedef struct _NTASI_ISP_TELEMETRY {
      * state on this machine -- the AIC line has never been observed to fire. */
     ULONG PollTimerActive;
     ULONG ServiceTicks;
+
+    /* A running stream that sent no pictures any more, and how often it was
+     * running again after a restart of the firmware. */
+    ULONG StreamsLost;
+    ULONG StreamsRestarted;
 } NTASI_ISP_TELEMETRY, *PNTASI_ISP_TELEMETRY;
 
 /*
@@ -251,6 +258,8 @@ EXTERN_C const GUID NTASI_ISP_PROPSETID_Telemetry;
 
 #define NTASI_ISP_PROPERTY_TELEMETRY 0u
 
+EXTERN_C const GUID NTASI_ISP_PROPSETID_DeskView;
+
 /* ----------------------------------------------------------------- surfaces */
 
 /*
@@ -266,7 +275,8 @@ typedef struct _NTASI_ISP_SURFACE {
     PVOID Virtual;         /* aligned system VA handed to the caller */
     PVOID Allocation;      /* what MmFreeContiguousMemory* must be given */
     SIZE_T AllocationSize;
-    PHYSICAL_ADDRESS Physical; /* of Virtual, 16 KiB aligned */
+    PMDL Pages;            /* or: DART pages that do not lie in one run */
+    PHYSICAL_ADDRESS Physical; /* of Virtual, 16 KiB aligned; 0 with Pages */
     ULONGLONG Iova;
     ULONGLONG Size;        /* rounded up to a DART page */
     BOOLEAN Mapped;
@@ -426,6 +436,8 @@ typedef struct _NTASI_ISP_DEVICE {
     ULONG ActiveModeIndex;
     BOOLEAN Streaming;
     BOOLEAN OutputRgb32;
+    BOOLEAN DeskView;     /* CapturePin is the Desk View camera's */
+    BOOLEAN FastRate;     /* CapturePin asked for 60 fps */
 
     /* ------------------------------------------------------- the frame loop */
 
@@ -658,6 +670,12 @@ PVOID AppleIspIovaToVirtual(_In_ PNTASI_ISP_DEVICE Device, _In_ ULONGLONG Iova,
  * PFNKSPIN; ks.h names the pointer type but not the function type. */
 _IRQL_requires_max_(PASSIVE_LEVEL)
 NTSTATUS AppleIspPinProcess(_In_ PKSPIN Pin);
+
+/* Start the channel of a direct backend, with a cold restart if one is due. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS AppleIspDirectPinRun(_Inout_ PNTASI_ISP_DEVICE Device,
+                              _In_ const KSDATAFORMAT *Format,
+                              _In_ BOOLEAN Fresh);
 
 /* ---------------------------------------------------------- AppleIsp.c ---- */
 

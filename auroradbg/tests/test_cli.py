@@ -148,7 +148,7 @@ class CliDefaultsTests(unittest.TestCase):
         args = build_parser().parse_args(["boot", "tail", "--lines", "12"])
 
         self.assertEqual(execute(args, client), {"lines": ["ok"]})
-        client.request.assert_called_once_with("boot.tail", {"lines": 12})
+        client.request.assert_called_once_with("boot.tail", {"lines": 12}, timeout=3)
 
     def test_hv_state_requests_all_cpu_symbolized_capture(self):
         client = Mock()
@@ -257,6 +257,12 @@ class CliDefaultsTests(unittest.TestCase):
     def test_compact_windows_run_retains_structured_json(self):
         args = build_parser().parse_args(["--compact", "windows", "run", "dir"])
         self.assertIsNone(_plain_command_output(args, {"output": "EXIT=0\r\n"}))
+        hv_args = build_parser().parse_args(["--compact", "hv", "state"])
+        self.assertIsNone(_plain_command_output(hv_args, {"value": {"cpus": [{}]}}))
+        rec_args = build_parser().parse_args([
+            "--compact", "windows", "recovery-ping", "--key-file", "k",
+        ])
+        self.assertIsNone(_plain_command_output(rec_args, {"stdout": "ok", "stderr": ""}))
 
     def test_boot_exit_code_handles_string_outcome_without_crashing(self):
         self.assertEqual(_boot_exit_code({"outcome": "windows"}), 0)

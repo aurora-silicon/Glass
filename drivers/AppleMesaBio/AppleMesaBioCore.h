@@ -270,4 +270,12 @@ int mesa_bio_enroll_commit(mesa_bio_enroll_t *e, mesa_bio_index_t *ix,
 
 void mesa_bio_enroll_discard(mesa_bio_enroll_t *e);
 
+/*
+ * Return 1 iff a UTF-16LE DevicePropertyEnumeratorName buffer is strictly
+ * "ROOT" (case-insensitive ASCII), 0 on any other enumerator ("ACPI", etc.)
+ * or malformed/undersized buffer.  Used to gate the auto-matching bring-up
+ * stub strictly to ROOT\AppleMesaBio software devnodes.
+ */
+int mesa_bio_enumerator_is_root_utf16(const uint16_t *name, size_t bytes);
+
 #endif /* APPLE_MESA_BIO_CORE_H */

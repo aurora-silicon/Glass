@@ -10,6 +10,8 @@
  * floor governor.
  */
 
+#include "../../common/handover/AppleHandoverKey.h" /* before ntddk.h */
+
 #include "ApplePmp.h"
 
 #define PMP_POOL_TAG 'pmPA'
@@ -49,12 +51,9 @@ static VOID SampleCpuDemandLocked(PAPPLE_PMP_DEVICE_CONTEXT Ctx);
 #define PMP_LOG(_level, _fmt, ...) \
     KdPrintEx((DPFLTR_IHVDRIVER_ID, (_level), "ApplePmp: " _fmt, __VA_ARGS__))
 
-/*
- * Once PMP ASC has been released by this driver, it cannot be safely re-probed
- * without a hardware reboot (point of no return). Tracked globally so a stop +
- * start stays fail-closed and never corrupts live SRAM or DMA.
- */
-static volatile LONG g_ApplePmpRetired = 0;
+#define PMP_SERVICE_KEY L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\ApplePmp"
+#define PMP_HANDOVER_KEY PMP_SERVICE_KEY L"\\Handover"
+#define PMP_STARTED_KEY  PMP_SERVICE_KEY L"\\Started"
 
 /* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
 static const GUID kGuidConsoleDisplayState = {
@@ -99,8 +98,7 @@ ApplePmpDisplayStateCallback(
         WdfWaitLockAcquire(ctx->Lock, NULL);
         if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) == 0 &&
             ctx->Running && !ctx->Crashed &&
-            !ctx->RetiredAtProbe &&
-            InterlockedCompareExchange(&g_ApplePmpRetired, 0, 0) == 0) {
+            !ctx->RetiredAtProbe) {
             ctx->NeedDisplayOnReclaim = TRUE;
             if (!ctx->Suspended)
                 restart = TRUE;
@@ -464,20 +462,27 @@ static VOID WriteRegAnsiAsSz(HANDLE Key, PCWSTR Name, const char *Ansi)
 
 static VOID StartPmpLocked(PAPPLE_PMP_DEVICE_CONTEXT ctx);
 
-static VOID PersistTelemetry(PAPPLE_PMP_DEVICE_CONTEXT Ctx)
+static HANDLE TelemetryKey(VOID)
 {
     UNICODE_STRING keyPath;
     OBJECT_ATTRIBUTES oa;
     HANDLE key = NULL;
     ULONG disp = 0;
+
+    RtlInitUnicodeString(&keyPath, PMP_SERVICE_KEY L"\\Telemetry");
+    InitializeObjectAttributes(&oa, &keyPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateKey(&key, KEY_SET_VALUE, &oa, 0, NULL, REG_OPTION_VOLATILE, &disp)))
+        return NULL;
+    return key;
+}
+
+static VOID PersistTelemetry(PAPPLE_PMP_DEVICE_CONTEXT Ctx)
+{
+    HANDLE key = TelemetryKey();
     uint32_t dartErr = 0;
     uint64_t dartAddr = 0;
 
-    RtlInitUnicodeString(
-        &keyPath,
-        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\ApplePmp\\Telemetry");
-    InitializeObjectAttributes(&oa, &keyPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-    if (!NT_SUCCESS(ZwCreateKey(&key, KEY_SET_VALUE, &oa, 0, NULL, REG_OPTION_VOLATILE, &disp)))
+    if (key == NULL)
         return;
 
     (void)apple_pmp_dart_read_fault(&Ctx->Dart, &dartErr, &dartAddr);
@@ -947,7 +952,7 @@ static VOID FillStatusOutLocked(PAPPLE_PMP_DEVICE_CONTEXT Ctx, PAPPLE_PMP_STATUS
     Out->Running = Ctx->Running ? 1u : 0u;
     Out->Ready = Ctx->Ready ? 1u : 0u;
     Out->Crashed = Ctx->Crashed ? 1u : 0u;
-    Out->Retired = (Ctx->RetiredAtProbe || g_ApplePmpRetired != 0) ? 1u : 0u;
+    Out->Retired = Ctx->RetiredAtProbe ? 1u : 0u;
     Out->RtkitBootStep = Ctx->Rtkit.boot_step;
     Out->RtkitBootStatus = Ctx->RtkitBootStatus;
     Out->LastError = Ctx->LastError;
@@ -978,6 +983,267 @@ static VOID FillStatusOutLocked(PAPPLE_PMP_DEVICE_CONTEXT Ctx, PAPPLE_PMP_STATUS
     Out->FastDieCe[0] = Ctx->Report.last_fast_die[0];
     Out->FastDieCe[1] = Ctx->Report.last_fast_die[1];
     Out->FastDieCe[2] = Ctx->Report.last_fast_die[2];
+}
+
+/* -------------------------------------------------------------------------- */
+/* A session with the PMP, and handing it to the next driver                  */
+/* (ApplePmpHandover.h V1-V16)                                                */
+/* -------------------------------------------------------------------------- */
+
+static struct apple_pmp_dart_ops DartOps(PAPPLE_PMP_DEVICE_CONTEXT Ctx)
+{
+    struct apple_pmp_dart_ops ops = {
+        Ctx, DartRead32Cb, DartWrite32Cb, BarrierCb, DelayUsCb,
+        DartAllocDmaCb, DartFreeDmaCb, DartMapPhysCb, DartUnmapPhysCb
+    };
+
+    return ops;
+}
+
+static uint32_t DartType(const APPLE_PMP_DEVICE_CONTEXT *Ctx)
+{
+    return Ctx->DartMmio.Base != NULL ? Ctx->Handoff->DartType : AURA_PMP_DART_NONE;
+}
+
+/* A new session, before the PMP boots or is taken over. No register access. */
+static int InitSession(PAPPLE_PMP_DEVICE_CONTEXT ctx)
+{
+    struct apple_pmp_ptd_ops ptdOps = { ctx, PtdRead32Cb, PtdRead64Cb, PtdWrite64Cb, DelayUsCb };
+    struct ntasi_asc_ops ascOps = {
+        .cpu_read32 = AscCpuRead32Cb,
+        .cpu_write32 = AscCpuWrite32Cb,
+        .mailbox_read32 = MboxRead32Cb,
+        .mailbox_read64 = MboxRead64Cb,
+        .mailbox_write64 = MboxWrite64Cb,
+        .mailbox_read_pair = MboxReadPairCb,
+        .mailbox_write_pair = MboxWritePairCb,
+        .dma_read_barrier = BarrierCb,
+        .dma_write_barrier = BarrierCb,
+    };
+    struct ntasi_rtkit_runtime_ops rtkitOps = {
+        .allocate_shared = RtkitAllocSharedCb,
+        .release_shared = RtkitReleaseSharedCb,
+        .crashed = RtkitCrashedCb,
+        .poll_idle = RtkitPollIdleCb,
+    };
+    struct apple_pmp_temps_ops tempsOps = { ctx, SramRead32Cb };
+    const uint8_t *prop;
+    uint32_t propBytes = 0u;
+    int rc;
+
+    ctx->Started = FALSE;
+    ctx->Running = FALSE;
+    ctx->Ready = FALSE;
+    ctx->Crashed = FALSE;
+    ctx->RetiredAtProbe = FALSE;
+    ctx->Suspended = FALSE;
+    ctx->NeedDisplayOnReclaim = FALSE;
+    ctx->HandoverSaved = FALSE;
+    ctx->PowerDown = FALSE;
+    ctx->RtkitBootStatus = 0;
+    ctx->LastError = 0;
+    apple_pmp_dart_unmap(&ctx->Dart);
+
+    apple_pmp_report_init(&ctx->Report, &ptdOps, ctx->Profile, ctx->Handoff, ctx->HandoffCopy);
+    prop = AuraPmpFindProp(ctx->HandoffCopy, "temp-sensor", &propBytes);
+    apple_pmp_temps_init(&ctx->Temps, &tempsOps, ctx->Sram.Length, prop, propBytes);
+    ctx->TempsWaitTicks = 0u;
+
+    rc = ntasi_asc_init_variant(
+        &ctx->AscTransport,
+        &ascOps,
+        ((ctx->Handoff->Flags & AURA_PMP_FLAG_ASCWRAP_V8) != 0u) ? &ntasi_asc_hw_v8 : &ntasi_asc_hw_v4,
+        ctx,
+        100000u);
+    if (rc == NTASI_ASC_OK)
+        rc = ntasi_rtkit_runtime_init(&ctx->Rtkit, &ctx->AscTransport, &rtkitOps, ctx, 500000u);
+    if (rc != NTASI_RTKIT_RUNTIME_OK)
+        return rc;
+
+    ctx->Rtkit.compat_flags =
+        NTASI_RTKIT_COMPAT_LINUX_BUFFERS |
+        NTASI_RTKIT_COMPAT_OSLOG_SILENT |
+        NTASI_RTKIT_COMPAT_TOLERATE_SYSTEM |
+        NTASI_RTKIT_COMPAT_ASCENDING_STARTEP |
+        NTASI_RTKIT_COMPAT_SKIP_AP_POWER_WAIT;
+    if (ctx->Profile->ep7_coreanalytics)
+        ctx->Rtkit.compat_flags |= NTASI_RTKIT_COMPAT_COREANALYTICS;
+
+    apple_pmp_protocol_init(&ctx->Proto, ctx->Profile, ctx->Handoff,
+                            ctx->HandoffCopy, &ctx->Dart, &ctx->Rtkit);
+    return 0;
+}
+
+/* V2, V3: private volatile SYSTEM-only marker saying one of our drivers started
+ * the PMP in this boot. Kept independent of the consumed Handover record and of
+ * the public Telemetry key so edits to Telemetry cannot strand a real handover. */
+static VOID MarkStartedThisBoot(VOID)
+{
+    const ULONG one = 1u;
+    HANDLE key = AppleHandoverKeyCreate(NULL, PMP_STARTED_KEY);
+
+    if (key != NULL) {
+        if (!NT_SUCCESS(AppleHandoverKeyWrite(key, L"Started", REG_DWORD, &one, sizeof(one))))
+            (VOID)ZwDeleteKey(key);
+        ZwClose(key);
+    }
+}
+
+static VOID ClearStartedThisBoot(VOID)
+{
+    BOOLEAN ours = FALSE;
+    HANDLE key = AppleHandoverKeyOpen(NULL, PMP_STARTED_KEY, &ours);
+
+    if (key != NULL) {
+        (VOID)ZwDeleteKey(key);
+        ZwClose(key);
+    }
+}
+
+static bool StartedThisBoot(VOID)
+{
+    BOOLEAN ours = FALSE;
+    ULONG started = 0u;
+    HANDLE key = AppleHandoverKeyOpen(NULL, PMP_STARTED_KEY, &ours);
+    bool ok = false;
+
+    if (key != NULL) {
+        if (ours &&
+            NT_SUCCESS(AppleHandoverKeyRead(key, L"Started", REG_DWORD, &started, sizeof(started))) &&
+            started == 1u)
+            ok = true;
+        ZwClose(key);
+    }
+    return ok;
+}
+
+/* V3: a driver from before the marker leaves none, but its telemetry of this boot says that it
+ * started the PMP. Without this look the first update from such a driver would call the PMP
+ * foreign and come up without it, instead of telling Windows that a restart is needed. */
+static bool OlderDriverStarted(VOID)
+{
+    DECLARE_CONST_UNICODE_STRING(path, PMP_SERVICE_KEY L"\\Telemetry");
+    DECLARE_CONST_UNICODE_STRING(name, L"RtkitBootStep");
+    WDFKEY key = NULL;
+    ULONG step = NTASI_RTKIT_BOOT_STEP_IDLE;
+
+    if (!NT_SUCCESS(WdfRegistryOpenKey(NULL, &path, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return false;
+    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &step)))
+        step = NTASI_RTKIT_BOOT_STEP_IDLE;
+    WdfRegistryClose(key);
+    return step != NTASI_RTKIT_BOOT_STEP_IDLE;
+}
+
+/* V10: serialize the live session strictly from memory (zero MMIO access so it is
+ * also safe in ReleaseHardware after D3 or pre-D0Entry rollback). Callers leaving D0
+ * quiesce floors beforehand. FALSE when the next driver gets no record. */
+static BOOLEAN SaveSessionLocked(PAPPLE_PMP_DEVICE_CONTEXT ctx)
+{
+    struct apple_pmp_session session = { &ctx->Dart, &ctx->Rtkit, &ctx->Proto, &ctx->Report };
+    struct apple_pmp_handover_record *r;
+    HANDLE key;
+    BOOLEAN saved = FALSE;
+
+    if (ctx->Handoff == NULL)
+        return FALSE;
+
+    key = AppleHandoverKeyCreate(NULL, PMP_HANDOVER_KEY); /* V4 */
+    r = (struct apple_pmp_handover_record *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r),
+                                                            PMP_POOL_TAG);
+    if (key != NULL && r != NULL) {
+        apple_pmp_handover_save(r, &session, ctx->Handoff->Crc32);
+        saved = NT_SUCCESS(AppleHandoverKeyWrite(key, L"Record", REG_BINARY, r, (ULONG)sizeof(*r)));
+    }
+    if (r != NULL)
+        ExFreePoolWithTag(r, PMP_POOL_TAG);
+    if (key != NULL) {
+        if (!saved)
+            (VOID)ZwDeleteKey(key);
+        ZwClose(key);
+    }
+    return saved;
+}
+
+/* What the start finds, and the session of the last driver when it left one. */
+static enum apple_pmp_handover_result TakeSession(PAPPLE_PMP_DEVICE_CONTEXT ctx)
+{
+    struct apple_pmp_session session = { &ctx->Dart, &ctx->Rtkit, &ctx->Proto, &ctx->Report };
+    const struct apple_pmp_dart_ops dartOps = DartOps(ctx);
+    const bool running = (MmioRead32(&ctx->Asc, NTASI_ASC_CPU_CONTROL) &
+                          NTASI_ASC_CPU_CONTROL_START) != 0u;
+    enum apple_pmp_handover_result result;
+    struct apple_pmp_handover_record *r;
+    HANDLE telemetry;
+    HANDLE key;
+    BOOLEAN have = FALSE;
+    BOOLEAN ours;
+    ULONG length = 0u;
+
+    r = (struct apple_pmp_handover_record *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r),
+                                                            PMP_POOL_TAG);
+    key = AppleHandoverKeyOpen(NULL, PMP_HANDOVER_KEY, &ours);
+    if (key != NULL && r != NULL) {
+        NTSTATUS status = AppleHandoverKeyRead(key, L"Record", REG_BINARY, r, (ULONG)sizeof(*r));
+
+        have = status != STATUS_OBJECT_NAME_NOT_FOUND;
+        if (NT_SUCCESS(status) && ours) /* V5, V4 */
+            length = (ULONG)sizeof(*r);
+    }
+    if (!running)
+        ClearStartedThisBoot();
+
+    result = apple_pmp_handover_plan(running, StartedThisBoot() || OlderDriverStarted(),
+                                     have ? r : NULL, length, ctx->Handoff->Crc32);
+
+    /* V4: before it is used. */
+    if (key != NULL) {
+        if (!NT_SUCCESS(ZwDeleteKey(key)) && result == APPLE_PMP_HANDOVER_TAKE)
+            result = APPLE_PMP_HANDOVER_KEPT;
+        ZwClose(key);
+    }
+    if (result == APPLE_PMP_HANDOVER_TAKE)
+        result = apple_pmp_handover_load(r, &session, &dartOps, DartType(ctx),
+                                         ctx->Handoff->DartSid);
+
+    telemetry = TelemetryKey();
+    if (telemetry != NULL) {
+        WriteRegDword(telemetry, L"HandoverResult", (ULONG)result);
+        ZwClose(telemetry);
+    }
+    if (r != NULL)
+        ExFreePoolWithTag(r, PMP_POOL_TAG);
+    return result;
+}
+
+/* Before the first D0Entry; PASSIVE_LEVEL, and nothing else works on the device yet. */
+static NTSTATUS StartSession(PAPPLE_PMP_DEVICE_CONTEXT ctx)
+{
+    enum apple_pmp_handover_result found;
+
+    if (InitSession(ctx) != 0)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    found = TakeSession(ctx);
+    PMP_LOG(found <= APPLE_PMP_HANDOVER_FOREIGN ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
+            "handover: result %u\n", (ULONG)found);
+    switch (found) {
+    case APPLE_PMP_HANDOVER_BOOT:
+    case APPLE_PMP_HANDOVER_FOREIGN: /* V2: D0Entry leaves it alone */
+        return STATUS_SUCCESS;
+    case APPLE_PMP_HANDOVER_TAKE:
+        /* From here on as after a sleep: D0Entry goes on with it (V9), and the first poll claims
+         * what the PMP lost (V14). */
+        ctx->Started = TRUE;
+        ctx->Running = TRUE;
+        ctx->Ready = TRUE;
+        ctx->Suspended = TRUE;
+        ctx->NeedDisplayOnReclaim = TRUE;
+        return STATUS_SUCCESS;
+    default:
+        /* V3: Windows says that the update needs a restart. */
+        return STATUS_PNP_REBOOT_REQUIRED;
+    }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1127,6 +1393,12 @@ ApplePmpEvtPrepareHardware(
     MmUnmapIoSpace(mapped, sz);
     ctx->Handoff = (AURA_PMP_HANDOFF_HEADER *)ctx->HandoffCopy;
     ctx->Profile = apple_pmp_lookup_profile(ctx->Handoff->ChipId);
+    if (ctx->Profile == NULL) {
+        PMP_LOG(DPFLTR_ERROR_LEVEL, "unsupported PMP chip_id=0x%x\n",
+                ctx->Handoff->ChipId);
+        status = STATUS_NOT_SUPPORTED;
+        goto Fail;
+    }
 
     status = MapMmioWindow(ctx->Handoff->AscBase, ctx->Handoff->AscSize, &ctx->Asc);
     if (!NT_SUCCESS(status))
@@ -1160,6 +1432,10 @@ ApplePmpEvtPrepareHardware(
         }
     }
 
+    status = StartSession(ctx);
+    if (!NT_SUCCESS(status))
+        goto Fail;
+
     if (ctx->DisplayStateHandle == NULL) {
         NTSTATUS pwrSt = PoRegisterPowerSettingCallback(
             WdfDeviceWdmGetDeviceObject(Device),
@@ -1189,6 +1465,7 @@ Fail:
     }
     UnmapMmioWindow(&ctx->PmcRails);
     UnmapMmioWindow(&ctx->PmcVoters);
+    apple_pmp_dart_unmap(&ctx->Dart);
     UnmapMmioWindow(&ctx->DartMmio);
     UnmapMmioWindow(&ctx->Ptd);
     UnmapMmioWindow(&ctx->Sram);
@@ -1219,8 +1496,24 @@ ApplePmpEvtReleaseHardware(
     }
     WdfTimerStop(ctx->PollTimer, TRUE);
     WdfWorkItemFlush(ctx->PollWorkItem);
+    WdfWaitLockAcquire(ctx->Lock, NULL);
+    /*
+     * Release directly from D3 (Modern Standby live update) or pre-D0Entry start
+     * rollback after TakeSession already consumed Handover: publish the record once
+     * after callbacks have drained, without touching device MMIO.
+     */
+    if (ctx->Started && ctx->Running && ctx->Ready && !ctx->Crashed &&
+        !ctx->HandoverSaved && !ctx->PowerDown &&
+        WdfDeviceGetSystemPowerAction(Device) == PowerActionNone) {
+        ctx->HandoverSaved = SaveSessionLocked(ctx);
+    }
+    ctx->Running = FALSE;
+    ctx->Ready = FALSE;
+    ctx->Suspended = FALSE;
+    WdfWaitLockRelease(ctx->Lock);
     UnmapMmioWindow(&ctx->PmcRails);
     UnmapMmioWindow(&ctx->PmcVoters);
+    apple_pmp_dart_unmap(&ctx->Dart);
     UnmapMmioWindow(&ctx->DartMmio);
     UnmapMmioWindow(&ctx->Ptd);
     UnmapMmioWindow(&ctx->Sram);
@@ -1241,57 +1534,36 @@ ApplePmpEvtD0Entry(
     )
 {
     PAPPLE_PMP_DEVICE_CONTEXT ctx = ApplePmpGetContext(Device);
-    struct apple_pmp_ptd_ops ptdOps = { ctx, PtdRead32Cb, PtdRead64Cb, PtdWrite64Cb, DelayUsCb };
     struct apple_pmp_sram_io sramIo = { ctx, SramRead32Cb, SramReadBytesCb, SramWriteBytesCb };
-    struct apple_pmp_dart_ops dartOps = {
-        ctx, DartRead32Cb, DartWrite32Cb, BarrierCb, DelayUsCb,
-        DartAllocDmaCb, DartFreeDmaCb, DartMapPhysCb, DartUnmapPhysCb
-    };
-    struct ntasi_asc_ops ascOps = {
-        .cpu_read32 = AscCpuRead32Cb,
-        .cpu_write32 = AscCpuWrite32Cb,
-        .mailbox_read32 = MboxRead32Cb,
-        .mailbox_read64 = MboxRead64Cb,
-        .mailbox_write64 = MboxWrite64Cb,
-        .mailbox_read_pair = MboxReadPairCb,
-        .mailbox_write_pair = MboxWritePairCb,
-        .dma_read_barrier = BarrierCb,
-        .dma_write_barrier = BarrierCb,
-    };
-    struct ntasi_rtkit_runtime_ops rtkitOps = {
-        .allocate_shared = RtkitAllocSharedCb,
-        .release_shared = RtkitReleaseSharedCb,
-        .crashed = RtkitCrashedCb,
-        .poll_idle = RtkitPollIdleCb,
-    };
-    struct apple_pmp_temps_ops tempsOps = { ctx, SramRead32Cb };
-    const uint8_t *prop;
-    uint32_t propBytes = 0u;
+    const struct apple_pmp_dart_ops dartOps = DartOps(ctx);
     uint32_t ascCtl;
     int rc;
+
+    UNREFERENCED_PARAMETER(PreviousState);
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
     InterlockedExchange(&ctx->Stopping, 0);
 
     /*
-     * Distinguish D3 sleep/hibernation resume from PnP stop/restart retirement:
-     * - If PMP was suspended for WdfPowerDeviceD3 (not D3Final) and is NOT retired:
-     *   * Warm S0ix (ASC START still set): keep existing DART/RTKit/Report live.
-     *   * Cold S4 (ASC START clear): reset runtime flags and re-run cold PMP boot.
+     * A session that waits, after a D3 sleep or taken over from the last driver (StartSession):
+     *   * Warm (ASC START still set): keep existing DART/RTKit/Report live.
+     *   * Cold S4 (ASC START clear): a new session, re-run cold PMP boot.
      */
-    if (PreviousState == WdfPowerDeviceD3 && ctx->Suspended &&
-        InterlockedCompareExchange(&g_ApplePmpRetired, 0, 0) == 0) {
+    if (ctx->Suspended) {
         ctx->Suspended = FALSE;
+        ctx->HandoverSaved = FALSE;
+        ctx->PowerDown = FALSE;
         ascCtl = MmioRead32(&ctx->Asc, NTASI_ASC_CPU_CONTROL);
         if ((ascCtl & NTASI_ASC_CPU_CONTROL_START) != 0u &&
             ctx->Running && !ctx->Crashed) {
+            ctx->NeedDisplayOnReclaim = TRUE;
             ServiceRtkitMessagesLocked(ctx, 32u);
             if (ctx->Ready)
                 PmcEnablePmpAgentLocked(ctx);
             apple_pmp_report_sample_telemetry(&ctx->Report);
             PersistTelemetry(ctx);
             PMP_LOG(DPFLTR_INFO_LEVEL,
-                    "D0Entry warm resume from D3: ASC live (ctl=0x%x) ready=%u\n",
+                    "D0Entry warm resume: ASC live (ctl=0x%x) ready=%u\n",
                     ascCtl, ctx->Ready ? 1u : 0u);
             WdfWaitLockRelease(ctx->Lock);
             if (ctx->Running && InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0)
@@ -1302,36 +1574,19 @@ ApplePmpEvtD0Entry(
             PMP_LOG(DPFLTR_INFO_LEVEL,
                     "D0Entry cold resume from D3 (S4): ASC reset (ctl=0x%x), re-booting PMP\n",
                     ascCtl);
-            ctx->Started = FALSE;
-            ctx->Running = FALSE;
-            ctx->Ready = FALSE;
-            ctx->Crashed = FALSE;
-            ctx->RetiredAtProbe = FALSE;
-            ctx->NeedDisplayOnReclaim = FALSE;
-            ctx->RtkitBootStatus = 0;
-            ctx->LastError = 0;
-            RtlZeroMemory(&ctx->Dart, sizeof(ctx->Dart));
-            RtlZeroMemory(&ctx->AscTransport, sizeof(ctx->AscTransport));
-            RtlZeroMemory(&ctx->Rtkit, sizeof(ctx->Rtkit));
-            RtlZeroMemory(&ctx->Proto, sizeof(ctx->Proto));
+            ClearStartedThisBoot();
+            (VOID)InitSession(ctx);
         }
     }
 
-    /* Always parse PTD report metadata first (read-only until PMP is ready). */
-    apple_pmp_report_init(&ctx->Report, &ptdOps, ctx->Profile, ctx->Handoff, ctx->HandoffCopy);
-    prop = AuraPmpFindProp(ctx->HandoffCopy, "temp-sensor", &propBytes);
-    apple_pmp_temps_init(&ctx->Temps, &tempsOps, ctx->Sram.Length, prop, propBytes);
-    ctx->TempsWaitTicks = 0u;
-
-    /* Fail-closed guard: never touch SRAM/DART/RTKit if ASC is already running or retired. */
+    /* Fail-closed guard: never touch SRAM/DART/RTKit if ASC is already running. */
     ascCtl = MmioRead32(&ctx->Asc, NTASI_ASC_CPU_CONTROL);
-    if ((ascCtl & NTASI_ASC_CPU_CONTROL_START) != 0u ||
-        InterlockedCompareExchange(&g_ApplePmpRetired, 0, 0) != 0) {
+    if ((ascCtl & NTASI_ASC_CPU_CONTROL_START) != 0u) {
         ctx->RetiredAtProbe = TRUE;
         ctx->LastError = -16; /* -EBUSY / already running */
         apple_pmp_report_sample_telemetry(&ctx->Report);
         PMP_LOG(DPFLTR_WARNING_LEVEL,
-                "ASC already running (ctl=0x%x) or retired; staying fail-closed\n", ascCtl);
+                "ASC already running (ctl=0x%x); staying fail-closed\n", ascCtl);
         PersistTelemetry(ctx);
         WdfWaitLockRelease(ctx->Lock);
         return STATUS_SUCCESS;
@@ -1361,7 +1616,7 @@ ApplePmpEvtD0Entry(
     }
 
     /* 2. Universal DART initialization (T8020 / T6000 / T8110 3/4-level). */
-    if (ctx->DartMmio.Base != NULL && ctx->Handoff->DartType != AURA_PMP_DART_NONE) {
+    if (DartType(ctx) != AURA_PMP_DART_NONE) {
         rc = apple_pmp_dart_init(&ctx->Dart,
                                  &dartOps,
                                  ctx->Handoff->DartType,
@@ -1378,40 +1633,6 @@ ApplePmpEvtD0Entry(
             return STATUS_SUCCESS;
         }
     }
-
-    /* 3. Initialize ASC transport & RTKit runtime. */
-    rc = ntasi_asc_init_variant(
-        &ctx->AscTransport,
-        &ascOps,
-        ((ctx->Handoff->Flags & AURA_PMP_FLAG_ASCWRAP_V8) != 0u) ? &ntasi_asc_hw_v8 : &ntasi_asc_hw_v4,
-        ctx,
-        100000u);
-    if (rc != NTASI_ASC_OK) {
-        ctx->LastError = rc;
-        PersistTelemetry(ctx);
-        WdfWaitLockRelease(ctx->Lock);
-        return STATUS_SUCCESS;
-    }
-
-    rc = ntasi_rtkit_runtime_init(&ctx->Rtkit, &ctx->AscTransport, &rtkitOps, ctx, 500000u);
-    if (rc != NTASI_RTKIT_RUNTIME_OK) {
-        ctx->LastError = rc;
-        PersistTelemetry(ctx);
-        WdfWaitLockRelease(ctx->Lock);
-        return STATUS_SUCCESS;
-    }
-
-    ctx->Rtkit.compat_flags =
-        NTASI_RTKIT_COMPAT_LINUX_BUFFERS |
-        NTASI_RTKIT_COMPAT_OSLOG_SILENT |
-        NTASI_RTKIT_COMPAT_TOLERATE_SYSTEM |
-        NTASI_RTKIT_COMPAT_ASCENDING_STARTEP |
-        NTASI_RTKIT_COMPAT_SKIP_AP_POWER_WAIT;
-    if (ctx->Profile->ep7_coreanalytics)
-        ctx->Rtkit.compat_flags |= NTASI_RTKIT_COMPAT_COREANALYTICS;
-
-    apple_pmp_protocol_init(&ctx->Proto, ctx->Profile, ctx->Handoff,
-                            ctx->HandoffCopy, &ctx->Dart, &ctx->Rtkit);
 
     StartPmpLocked(ctx);
     WdfWaitLockRelease(ctx->Lock);
@@ -1434,6 +1655,7 @@ static VOID StartPmpLocked(PAPPLE_PMP_DEVICE_CONTEXT ctx)
 
     /* Point of no return: release ASC CPU and complete RTKit bring-up. */
     ctx->Started = TRUE;
+    MarkStartedThisBoot();
     if (ctx->Profile->self_ack_start) {
         /* Try COLD first (self-ACKing 27.2+ FW); fallback to WAKE if HELLO didn't arrive. */
         ctx->Rtkit.boot_mode = NTASI_RTKIT_BOOT_MODE_COLD;
@@ -1481,7 +1703,7 @@ static VOID StartPmpLocked(PAPPLE_PMP_DEVICE_CONTEXT ctx)
 
     ctx->Running = TRUE;
 
-    /* 4. Start application endpoint 0x20 and service boot RPCs until READY. */
+    /* Start application endpoint 0x20 and service boot RPCs until READY. */
     rc = ntasi_rtkit_runtime_start_endpoint(&ctx->Rtkit, APPLE_PMP_APP_ENDPOINT);
     if (rc != NTASI_RTKIT_RUNTIME_OK) {
         ctx->LastError = rc;
@@ -1546,25 +1768,44 @@ ApplePmpEvtD0Exit(
     ctx->CpuPerfValid = FALSE;
     PmcRestoreLocked(ctx);
     if (TargetState == WdfPowerDeviceD3Final) {
-        PmcRestorePmpAgentLocked(ctx);
         if (ctx->Started) {
+            POWER_ACTION action = WdfDeviceGetSystemPowerAction(Device);
+
+            if (action != PowerActionNone)
+                ctx->PowerDown = TRUE;
+            /* The next driver goes on with the PMP. Not when the machine goes down (V11 needs
+             * no GPU vote then), and never after a crash or before it was ready (V3). */
             if (ctx->Running && ctx->Ready && !ctx->Crashed) {
-                apple_pmp_report_shutdown(&ctx->Report, &ctx->Proto);
+                if (action == PowerActionNone) {
+                    apple_pmp_report_quiesce_floors(&ctx->Report); /* V11 */
+                    if (SaveSessionLocked(ctx)) {
+                        ctx->HandoverSaved = TRUE;
+                    } else {
+                        PmcRestorePmpAgentLocked(ctx);
+                        apple_pmp_report_shutdown(&ctx->Report, &ctx->Proto);
+                    }
+                } else {
+                    PmcRestorePmpAgentLocked(ctx);
+                    apple_pmp_report_shutdown(&ctx->Report, &ctx->Proto);
+                }
+            } else {
+                PmcRestorePmpAgentLocked(ctx);
             }
-            /* D0Entry reopens status IOCTLs even on a retired device.
-             * Keep Started latched, but never service this transport again. */
+            /* Never service this transport again: the next PrepareHardware starts a session. */
             ctx->Running = FALSE;
             ctx->Ready = FALSE;
             ctx->Suspended = FALSE;
-            InterlockedExchange(&g_ApplePmpRetired, 1);
         }
     } else {
         /* WdfPowerDeviceD3 (Modern Standby / S4): quiesce floor votes without
          * permanently retiring PMP so D0Entry can resume warm or cold-reboot. */
         if (ctx->Started && ctx->Running && !ctx->Crashed) {
+            POWER_ACTION action = WdfDeviceGetSystemPowerAction(Device);
+
+            if (action == PowerActionHibernate || action == PowerActionShutdownOff)
+                ctx->PowerDown = TRUE;
             if (ctx->Ready) {
-                if (WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate ||
-                    WdfDeviceGetSystemPowerAction(Device) == PowerActionShutdownOff) {
+                if (ctx->PowerDown) {
                     apple_pmp_report_shutdown(&ctx->Report, &ctx->Proto);
                 } else {
                     apple_pmp_report_quiesce_floors(&ctx->Report);
@@ -1676,6 +1917,41 @@ ApplePmpEvtIoDeviceControl(
         ServiceRtkitMessagesLocked(ctx, 32u);
         FillStatusOutLocked(ctx, out);
         PersistTelemetry(ctx);
+        WdfWaitLockRelease(ctx->Lock);
+        bytes = sizeof(*out);
+        status = STATUS_SUCCESS;
+        break;
+    }
+
+    case IOCTL_APPLE_PMP_QUERY_FAST_DIE: {
+        PAPPLE_PMP_FAST_DIE_OUT out = NULL;
+        uint32_t effort = 0u;
+        uint64_t stamp = 0u;
+        LONGLONG noWait = 0;
+
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+        /* Never waits: the caller asks every few milliseconds, also around a power-down. */
+        if (WdfWaitLockAcquire(ctx->Lock, &noWait) != STATUS_SUCCESS) {
+            status = STATUS_DEVICE_BUSY;
+            break;
+        }
+        /* Set before a power-down takes the lock: no register access from here on. */
+        if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) != 0) {
+            WdfWaitLockRelease(ctx->Lock);
+            status = STATUS_DEVICE_POWERED_OFF;
+            break;
+        }
+        RtlZeroMemory(out, sizeof(*out));
+        out->Version = APPLE_PMP_FAST_DIE_VERSION;
+        /* Suspended ends once the PMP is back after a power-up. */
+        if (ctx->Running && ctx->Ready && !ctx->Crashed && !ctx->Suspended &&
+            apple_pmp_report_fast_die_effort(&ctx->Report, &effort, &stamp)) {
+            out->Valid = 1u;
+            out->Effort = effort;
+            out->Stamp = stamp;
+        }
         WdfWaitLockRelease(ctx->Lock);
         bytes = sizeof(*out);
         status = STATUS_SUCCESS;

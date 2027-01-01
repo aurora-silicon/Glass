@@ -100,6 +100,9 @@ enum agxw_g17_window {
     AGXW_G17_WINDOW_GFX = 1,
     AGXW_G17_WINDOW_GFX1 = 2,
     AGXW_G17_WINDOWS = 3,
+    /* G13/G14 v27.2 auxiliary PMGR bank window (e.g. T600x ps_afr in pmgr@28e080000
+     * while window 2 maps ps_gfx in pmgr_east@28e580000). */
+    AGXW_G14_WINDOW_PMGR_AUX = 3,
     /* G18G (T8152) additional windows: disjoint 0x80 post-office mailboxes and
      * 0x100 PMGR2 PSD blocks (AGXW_G17_WINDOWS stays 3 for G17/G15/G14 callers). */
     AGXW_G18_WINDOW_MBOX_GFX = 3,
@@ -231,6 +234,41 @@ struct agxw_g17_boot_ops {
     void (*write128)(void *context, uint32_t window, uint32_t offset, uint64_t lo, uint64_t hi);
 };
 
+#define AGXW_GPU_OPP_MAX_STATES 16u
+#define AGXW_GPU_OPP_MAX_TABLES 8u
+#define AGXW_G14_PMGR_OFF_NONE UINT32_C(0xffffffff)
+
+/* Live-ADT auxiliary OPP table (CS / AFR on G14X T6020/T6021/T6022). */
+struct agxw_gpu_aux_opp {
+    uint32_t count; /* Total states including state 0 (2..16), 0 = absent */
+    uint32_t dies;  /* 1..2 */
+    uint32_t sram_floor_mv;
+    uint32_t freq_mhz[AGXW_GPU_OPP_MAX_STATES];
+    uint32_t volt_mv[2][AGXW_GPU_OPP_MAX_STATES];
+};
+
+/* Live-ADT GPU OPP & power-zone table passed by pointer on agxw_g17_boot_config
+ * (kept out of agxw_g17_boot_config by value to preserve minimal ARM64 KM stack). */
+struct agxw_gpu_opp_table {
+    uint32_t count; /* Total states including off state 0 (2..16), 0 = absent */
+    uint32_t table_count; /* Per-cluster voltage lanes (1..8) */
+    uint32_t base_pstate; /* 1..count-1; 0 = default 1 */
+    uint32_t max_power_mw; /* 0 = chip default */
+    uint32_t power_sample_ms; /* 0 = chip default */
+    uint32_t power_sample_aic_clks; /* 0 = chip default */
+    uint32_t has_sram_table;
+    uint32_t has_power_zone0;
+    uint32_t power_zone_target0;
+    uint32_t power_zone_target_offset0;
+    uint32_t power_zone_filter_tc0;
+    uint32_t freq_mhz[AGXW_GPU_OPP_MAX_STATES];
+    uint32_t core_mv[AGXW_GPU_OPP_MAX_TABLES][AGXW_GPU_OPP_MAX_STATES];
+    uint32_t sram_mv[AGXW_GPU_OPP_MAX_TABLES][AGXW_GPU_OPP_MAX_STATES];
+    uint32_t power_mw[AGXW_GPU_OPP_MAX_STATES]; /* Optional per-OPP power; 0 = derive */
+    struct agxw_gpu_aux_opp cs;
+    struct agxw_gpu_aux_opp afr;
+};
+
 struct agxw_g17_boot_config {
     struct agxw_g17_memory_region regions[AGXW_G17_REGIONS];
     /* Zeroed, driver-owned 16 KiB page for the lower kernel VM (TTBAT ttb0). */
@@ -289,6 +327,17 @@ struct agxw_g17_boot_config {
      * Auto-detected from g15c_text +0x200 header on single-ASC chips and from
      * DATA segment sizes on G17G/G17P/G18G. */
     uint32_t fw_v27_3;
+    /* Optional live-ADT OPP & power-zone table (pointer keeps boot_config small
+     * on the stack). Required for non-T8103 G13/G14 v27.2 SoCs (fail-closed). */
+    const struct agxw_gpu_opp_table *opp_table;
+    /* Optional live-ADT PMGR PS register offsets for G13/G14 v27.2 power-on/off
+     * inside AGXW_G17_WINDOW_GFX1 (and AGXW_G14_WINDOW_PMGR_AUX when split). */
+    uint32_t g14_pmgr_has_override;
+    uint32_t g14_pmgr_gfx_off;
+    uint32_t g14_pmgr_prereq_off;
+    uint32_t g14_pmgr_prereq2_off;
+    uint32_t g14_pmgr_prereq_win;
+    uint32_t g14_pmgr_prereq2_win;
 };
 
 /* Detect macOS 27.3 (26C60/26C62, RTKit 3514.60.x or newer) from the +0x200
@@ -715,6 +764,9 @@ struct agxw_g17_boot {
     uint32_t default_pstate_cap_c;      /* RegionC default P-state cap C (x100) */
     uint32_t current_max_power_mw;      /* active thermal power cap (mW) */
     uint32_t current_pstate_cap;        /* active thermal P-state cap (x100) */
+    uint32_t power_target_own_mw;       /* the firmware's own power target, while ours is in force */
+    uint32_t power_target_last_mw;      /* the last one written; 0: none, or the write is owed */
+    uint8_t power_target_engaged;
     uint32_t special_ch0_logged;        /* rotating slot index for non-stamp ch0 events */
     uint32_t tvb_grow_replies;          /* DeviceControlOp::TvbGrowReply (0x08) sent */
     /* Opaque G15C 26B123 boot/initdata runtime state (allocated by
@@ -738,6 +790,19 @@ struct agxw_g17_boot {
     const struct agxw_boot_backend_ops *backend_ops;
 };
 
+/*
+ * A driver update without a restart (FAILURE-MODES-live-update.md): the session
+ * stays where it is, held (agxw_g17_boot_soc_hold), and only its connection to
+ * a driver image changes. `detach` drops every callback, `adopt` binds those of
+ * the next driver; agxw_g17_boot_soc_release(boot, 0) then goes on. Both touch
+ * no register. `ready` says whether a session can be handed over at all.
+ */
+int agxw_g17_boot_handover_ready(const struct agxw_g17_boot *boot);
+int agxw_g17_boot_handover_detach(struct agxw_g17_boot *boot);
+int agxw_g17_boot_handover_adopt(struct agxw_g17_boot *boot, const struct agxw_g17_boot_ops *ops,
+                                 const struct agxw_kernel_uat_ops *uat_ops,
+                                 const struct agxw_g17_ops *graph_ops);
+
 struct agxw_g15_recover_diag;
 struct agxw_g17_gpu_off_result;
 struct agxw_g17_stopped_regs;
@@ -749,7 +814,7 @@ struct agxw_boot_backend_ops {
     uint8_t is_v27_recoverable;
     uint8_t is_m5_regionc_dvfs;
     uint8_t supports_soc_sleep;
-    uint8_t pad;
+    uint8_t supports_handover;
     int (*run)(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,
                const struct agxw_g17_boot_config *config);
     uint32_t (*power_lost)(struct agxw_g17_boot *b);
@@ -883,6 +948,14 @@ uint32_t agxw_g17_boot_soc_release(struct agxw_g17_boot *boot, uint32_t slept);
  * service callbacks. Stops both ASCs with bounded readback; retains every
  * firmware-visible mapping. This is not permission to free DMA memory. */
 int agxw_g17_boot_stop_retained(struct agxw_g17_boot *boot);
+
+/* Nonzero when the AGX3 boot observed GPX already ACTIVE while GFX was
+ * PWRGATE, meaning the mailbox domain stays powered across reset. */
+int agxw_agx3_boot_retains_mailbox_on_reset(const struct agxw_g17_boot *boot);
+
+/* Terminal AGX3 reset only. Same ownership rules as the retained stop.
+ * Retry the readback as for GPU-off, but keep the mailbox powered. */
+int agxw_agx3_boot_stop_for_reset(struct agxw_g17_boot *boot);
 
 /* The GPU off, the forced path for a class A user past its bound (the
  * coordinator's decision): steps 2 and 3, the caller having done step 1 (no
@@ -1424,6 +1497,13 @@ void agxw_g17_boot_set_ta_progress(struct agxw_g17_boot *boot);
 int agxw_g17_boot_set_effort(struct agxw_g17_boot *boot, uint32_t effort);
 int agxw_g17_boot_set_pstate_cap(struct agxw_g17_boot *boot, uint32_t cap_x100,
                                  uint32_t power_cap_mw);
+
+/* The GPU's highest power for Low Power Mode or a weak charger, in mW; 0 gives the firmware its own
+ * target back. The firmware regulates to this target quickly, unlike Region C's budget above, which is
+ * a slow average for heat. Nothing is written until a target below the firmware's own is wanted.
+ * takes: this firmware has such a target, so a cap will be followed. */
+int agxw_g17_boot_takes_power_target(const struct agxw_g17_boot *boot);
+int agxw_g17_boot_set_power_target(struct agxw_g17_boot *boot, uint32_t cap_mw);
 
 /* Live 25G76 HwDataA telemetry read from shared object 3 (read-only). */
 struct agxw_g17_perf_snapshot {

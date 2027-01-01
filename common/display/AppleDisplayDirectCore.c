@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleDisplayDirectCore.h"
 
+#include "../adt/AppleAdtCore.h"
 #include "../../drivers/AppleDart/AppleDartCore.h"
 #include "../../drivers/AppleDart/AppleDartInheritedLookupCore.h"
 #include "../../drivers/AppleDart/AppleDartT8110HandoffMmioCore.h"
@@ -868,6 +869,31 @@ const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id)
     return NULL;
 }
 
+const struct asi_dcp_board_config *asi_dcp_board_resolve_handover(
+    uint32_t handover_board_id,
+    const struct asi_dcp_board_config *family_board)
+{
+    const struct asi_dcp_board_config *board;
+
+    if (family_board == NULL)
+        return NULL;
+    if (handover_board_id == ASI_DCP_BOARD_DYNAMIC ||
+        family_board->board_id == ASI_DCP_BOARD_DYNAMIC) {
+        if (handover_board_id != ASI_DCP_BOARD_DYNAMIC ||
+            family_board->board_id != ASI_DCP_BOARD_DYNAMIC)
+            return NULL;
+        board = family_board;
+    } else {
+        board = asi_dcp_board_lookup(handover_board_id);
+    }
+    if (board == NULL)
+        return NULL;
+    if (memcmp(board->windows, family_board->windows,
+               sizeof(board->windows)) != 0)
+        return NULL;
+    return board;
+}
+
 static bool asi_dcp_target_eq_ci(const char *raw, size_t raw_len,
                                  const char *lower_name)
 {
@@ -969,6 +995,704 @@ const struct asi_dcp_board_config *asi_dcp_board_detect_from_windows(
                                        memory_count, 0, tmp) == ASI_DIRECT_OK)
         return &asi_dcp_board_j714s;
     return NULL;
+}
+
+static uint32_t asi_dcp_gpu_gen_from_chip_id(uint32_t chip_id)
+{
+    switch (chip_id) {
+    case 0x8103u:
+    case 0x6000u:
+    case 0x6001u:
+    case 0x6002u:
+        return 13u;
+    case 0x8112u:
+    case 0x6020u:
+    case 0x6021u:
+    case 0x6022u:
+        return 14u;
+    case 0x8122u:
+    case 0x6030u:
+    case 0x6031u:
+    case 0x6034u:
+        return 15u;
+    case 0x8132u:
+    case 0x6040u:
+    case 0x6041u:
+        return 16u;
+    case 0x8140u:
+    case 0x8142u:
+    case 0x6050u:
+    case 0x6051u:
+    case 0x6052u:
+        return 17u;
+    case 0x8152u:
+        return 18u;
+    default:
+        return 0u;
+    }
+}
+
+static uint32_t asi_dcp_adt_dart_kind(const uint8_t *prop_val,
+                                      uint32_t prop_size)
+{
+    if (AppleAdtCompatListContains(prop_val, prop_size, "dart,gen3"))
+        return ASI_DCP_DART_GEN3;
+    if (AppleAdtCompatListContains(prop_val, prop_size, "dart,t8020"))
+        return ASI_DCP_DART_T8020;
+    if (AppleAdtCompatListContains(prop_val, prop_size, "dart,t6000"))
+        return ASI_DCP_DART_T6000;
+    if (AppleAdtCompatListContains(prop_val, prop_size, "dart,t8110"))
+        return ASI_DCP_DART_T8110;
+    return ASI_DCP_DART_UNKNOWN;
+}
+
+static int asi_dcp_adt_parse_bool(const uint8_t *prop_val, uint32_t prop_size)
+{
+    if (prop_val == NULL)
+        return -1;
+    if (prop_size == 4u)
+        return AppleAdtRd32(prop_val) != 0u ? 1 : 0;
+    if (prop_size == 5u && memcmp(prop_val, "true", 5u) == 0)
+        return 1;
+    if (prop_size == 6u && memcmp(prop_val, "false", 6u) == 0)
+        return 0;
+    return -1;
+}
+
+struct asi_dcp_adt_walk_ctx {
+    APPLE_ADT_ARMIO_ROOT root;
+    uint8_t has_disp0;
+    uint8_t has_dcp;
+    uint8_t dcp_used_primary;
+    uint8_t has_dart_dcp;
+    uint8_t dart_dcp_used_primary;
+    uint8_t has_dart_disp0;
+
+    uint8_t has_disp0_reg0_len;
+    uint64_t disp0_reg0_len;
+
+    uint8_t dcp_is_asc_v8;
+    uint8_t dcp_bad_v8_prop;
+    uint8_t dcp_has_reg0;
+    uint64_t dcp_reg0_bus;
+    uint64_t dcp_reg0_size;
+    uint8_t dcp_has_reg2;
+    uint64_t dcp_reg2_bus;
+    uint64_t dcp_reg2_size;
+    uint32_t dcp_mbox_num;
+    int dcp_using_postoffice;
+    int dcp_using_alias;
+
+    uint32_t dart_dcp_kind;
+    uint32_t dart_disp0_kind;
+    uint8_t has_dcp_vm_base;
+    uint64_t dcp_vm_base;
+    uint8_t has_dart_dcp_sid;
+    uint8_t dart_dcp_sid;
+    uint8_t has_mapper_dcp_sid;
+    uint8_t mapper_dcp_sid;
+    uint8_t has_sid_scanout;
+    uint8_t sid_scanout;
+    uint8_t has_sid_piodma;
+    uint8_t sid_piodma;
+    uint8_t has_dcp_flush_by_dva;
+    uint8_t dcp_flush_by_dva;
+    uint8_t has_disp0_flush_by_dva;
+    uint8_t disp0_flush_by_dva;
+
+    uint8_t has_crashlog;
+    uint64_t crashlog_iova;
+    uint32_t crashlog_size;
+};
+
+static int asi_dcp_adt_walk_cb(
+    const char *const *path,
+    const uint32_t *path_len,
+    uint32_t depth,
+    const char *prop_name,
+    const uint8_t *prop_val,
+    uint32_t prop_size,
+    uint32_t prop_raw_size,
+    void *user_ctx)
+{
+    struct asi_dcp_adt_walk_ctx *w = (struct asi_dcp_adt_walk_ctx *)user_ctx;
+    (void)prop_raw_size;
+
+    if (depth == 1u) {
+        (void)AppleAdtHandleArmIoRootProp(&w->root, path, path_len, depth,
+                                          prop_name, prop_val, prop_size);
+        return 1;
+    }
+    if (depth < 2u || !AppleAdtStrEq(path[1], path_len[1], "arm-io"))
+        return 1;
+
+    if (depth == 2u) {
+        if (AppleAdtStrEq(path[2], path_len[2], "disp0")) {
+            w->has_disp0 = 1u;
+            if (AppleAdtStrEq(prop_name, 32u, "reg") && prop_size >= 16u) {
+                uint64_t bus[1], sz[1];
+                if (AppleAdtParseRegPairs(prop_val, prop_size, bus, sz, 1u) >= 1u &&
+                    sz[0] >= UINT64_C(0x4000) && sz[0] <= UINT64_C(0x10000000)) {
+                    w->disp0_reg0_len = sz[0];
+                    w->has_disp0_reg0_len = 1u;
+                }
+            }
+            return 1;
+        }
+        if (AppleAdtStrEq(path[2], path_len[2], "dcp") ||
+            (!w->dcp_used_primary &&
+             AppleAdtStrEq(path[2], path_len[2], "dcp0"))) {
+            if (AppleAdtStrEq(path[2], path_len[2], "dcp") &&
+                !w->dcp_used_primary) {
+                w->dcp_used_primary = 1u;
+                w->dcp_is_asc_v8 = 0u;
+                w->dcp_bad_v8_prop = 0u;
+                w->dcp_has_reg0 = 0u;
+                w->dcp_has_reg2 = 0u;
+                w->dcp_mbox_num = 0u;
+                w->dcp_using_postoffice = 0;
+                w->dcp_using_alias = 0;
+            }
+            w->has_dcp = 1u;
+            if (AppleAdtStrEq(prop_name, 32u, "compatible")) {
+                if (AppleAdtCompatListContains(prop_val, prop_size,
+                                               "iop,ascwrap-v8") ||
+                    AppleAdtCompatListContains(prop_val, prop_size,
+                                               "iop-sep,ascwrap-v8")) {
+                    w->dcp_is_asc_v8 = 1u;
+                }
+            } else if (AppleAdtStrEq(prop_name, 32u, "reg") &&
+                       prop_size >= 16u) {
+                uint64_t bus[3], sz[3];
+                uint32_t n = AppleAdtParseRegPairs(prop_val, prop_size, bus,
+                                                   sz, 3u);
+                if (n >= 1u && sz[0] != 0u) {
+                    w->dcp_reg0_bus = bus[0];
+                    w->dcp_reg0_size = sz[0];
+                    w->dcp_has_reg0 = 1u;
+                }
+                if (n >= 3u && sz[2] != 0u) {
+                    w->dcp_reg2_bus = bus[2];
+                    w->dcp_reg2_size = sz[2];
+                    w->dcp_has_reg2 = 1u;
+                }
+            } else if (AppleAdtStrEq(prop_name, 32u, "msgbox-mailbox-num")) {
+                if (prop_size != 4u)
+                    w->dcp_bad_v8_prop = 1u;
+                else
+                    w->dcp_mbox_num = AppleAdtRd32(prop_val);
+            } else if (AppleAdtStrEq(prop_name, 32u,
+                                     "msgbox-using-postoffice")) {
+                int v = asi_dcp_adt_parse_bool(prop_val, prop_size);
+                if (v < 0)
+                    w->dcp_bad_v8_prop = 1u;
+                else
+                    w->dcp_using_postoffice = v;
+            } else if (AppleAdtStrEq(prop_name, 32u, "msgbox-using-alias")) {
+                int v = asi_dcp_adt_parse_bool(prop_val, prop_size);
+                if (v < 0)
+                    w->dcp_bad_v8_prop = 1u;
+                else
+                    w->dcp_using_alias = v;
+            }
+            return 1;
+        }
+        if (AppleAdtStrEq(path[2], path_len[2], "dart-dcp") ||
+            (!w->dart_dcp_used_primary &&
+             AppleAdtStrEq(path[2], path_len[2], "dart-dcp0"))) {
+            if (AppleAdtStrEq(path[2], path_len[2], "dart-dcp") &&
+                !w->dart_dcp_used_primary) {
+                w->dart_dcp_used_primary = 1u;
+                w->dart_dcp_kind = ASI_DCP_DART_UNKNOWN;
+                w->has_dcp_vm_base = 0u;
+                w->has_dart_dcp_sid = 0u;
+                w->has_dcp_flush_by_dva = 0u;
+            }
+            w->has_dart_dcp = 1u;
+            if (AppleAdtStrEq(prop_name, 32u, "compatible")) {
+                w->dart_dcp_kind = asi_dcp_adt_dart_kind(prop_val, prop_size);
+            } else if (AppleAdtStrEq(prop_name, 32u, "vm-base")) {
+                if (prop_size == 4u) {
+                    w->dcp_vm_base = (uint64_t)AppleAdtRd32(prop_val);
+                    w->has_dcp_vm_base = 1u;
+                } else if (prop_size == 8u) {
+                    w->dcp_vm_base = AppleAdtRd64(prop_val);
+                    w->has_dcp_vm_base = 1u;
+                }
+            } else if (AppleAdtStrEq(prop_name, 32u, "sid") &&
+                       prop_size == 4u) {
+                uint32_t sid = AppleAdtRd32(prop_val);
+                if (sid <= 255u) {
+                    w->dart_dcp_sid = (uint8_t)sid;
+                    w->has_dart_dcp_sid = 1u;
+                }
+            } else if (AppleAdtStrEq(prop_name, 32u, "flush-by-dva") &&
+                       prop_size == 4u) {
+                w->dcp_flush_by_dva = AppleAdtRd32(prop_val) != 0u ? 1u : 0u;
+                w->has_dcp_flush_by_dva = 1u;
+            }
+            return 1;
+        }
+        if (AppleAdtStrEq(path[2], path_len[2], "dart-disp0")) {
+            w->has_dart_disp0 = 1u;
+            if (AppleAdtStrEq(prop_name, 32u, "compatible")) {
+                w->dart_disp0_kind = asi_dcp_adt_dart_kind(prop_val, prop_size);
+            } else if (AppleAdtStrEq(prop_name, 32u, "flush-by-dva") &&
+                       prop_size == 4u) {
+                w->disp0_flush_by_dva = AppleAdtRd32(prop_val) != 0u ? 1u : 0u;
+                w->has_disp0_flush_by_dva = 1u;
+            }
+            return 1;
+        }
+        return 1;
+    }
+
+    if (depth == 3u) {
+        if ((AppleAdtStrEq(path[2], path_len[2], "dart-dcp") ||
+             (!w->dart_dcp_used_primary &&
+              AppleAdtStrEq(path[2], path_len[2], "dart-dcp0"))) &&
+            (AppleAdtStrEq(path[3], path_len[3], "mapper-dcp") ||
+             AppleAdtStrEq(path[3], path_len[3], "mapper-dcp0")) &&
+            AppleAdtStrEq(prop_name, 32u, "reg") && prop_size >= 4u) {
+            uint32_t sid = AppleAdtRd32(prop_val);
+            if (sid <= 255u) {
+                w->mapper_dcp_sid = (uint8_t)sid;
+                w->has_mapper_dcp_sid = 1u;
+            }
+        } else if (AppleAdtStrEq(path[2], path_len[2], "dart-disp0") &&
+                   AppleAdtStrEq(prop_name, 32u, "reg") && prop_size >= 4u) {
+            uint32_t sid = AppleAdtRd32(prop_val);
+            if (sid <= 255u) {
+                if (AppleAdtStrEq(path[3], path_len[3], "mapper-disp0")) {
+                    w->sid_scanout = (uint8_t)sid;
+                    w->has_sid_scanout = 1u;
+                } else if (AppleAdtStrEq(path[3], path_len[3],
+                                         "mapper-disp0-piodma") ||
+                           AppleAdtStrEq(path[3], path_len[3],
+                                         "mapper-piodma")) {
+                    w->sid_piodma = (uint8_t)sid;
+                    w->has_sid_piodma = 1u;
+                }
+            }
+        } else if ((AppleAdtStrEq(path[2], path_len[2], "dcp") ||
+                    (!w->dcp_used_primary &&
+                     AppleAdtStrEq(path[2], path_len[2], "dcp0"))) &&
+                   (AppleAdtStrEq(path[3], path_len[3], "iop-dcp-nub") ||
+                    AppleAdtStrEq(path[3], path_len[3], "iop-dcp0-nub")) &&
+                   AppleAdtStrEq(prop_name, 32u, "crashlog-region") &&
+                   prop_size >= 16u) {
+            uint64_t cl_iova = AppleAdtRd64(prop_val + 0u);
+            uint64_t cl_size = AppleAdtRd64(prop_val + 8u);
+            if (cl_iova != 0u && cl_size >= UINT64_C(0x1000) &&
+                cl_size <= UINT64_C(0x200000) &&
+                ((cl_iova | cl_size) & UINT64_C(0xfff)) == 0u) {
+                w->crashlog_iova = cl_iova;
+                w->crashlog_size = (uint32_t)cl_size;
+                w->has_crashlog = 1u;
+            }
+        }
+    }
+    return 1;
+}
+
+bool asi_dcp_dynamic_hints_from_adt(const uint8_t *adt_bytes,
+                                    uint32_t adt_size,
+                                    struct asi_dcp_dynamic_hints *hints)
+{
+    struct asi_dcp_adt_walk_ctx w;
+    uint32_t chip_id;
+    uint32_t dart_kind;
+
+    if (hints == NULL)
+        return false;
+    memset(hints, 0, sizeof(*hints));
+    if (adt_bytes == NULL || adt_size < 64u)
+        return false;
+
+    memset(&w, 0, sizeof(w));
+    if (!AppleAdtWalkProps(adt_bytes, adt_size, asi_dcp_adt_walk_cb, &w))
+        return false;
+
+    chip_id = AppleAdtRootChipId(&w.root);
+    if (chip_id == 0u || chip_id == 0x6032u)
+        return false;
+    if (!w.has_disp0 || !w.has_dcp || !w.has_dart_disp0 || !w.has_dart_dcp)
+        return false;
+
+    if (w.dart_dcp_kind != ASI_DCP_DART_UNKNOWN &&
+        w.dart_disp0_kind != ASI_DCP_DART_UNKNOWN &&
+        w.dart_dcp_kind != w.dart_disp0_kind) {
+        return false;
+    }
+    dart_kind = w.dart_dcp_kind != ASI_DCP_DART_UNKNOWN ? w.dart_dcp_kind
+                                                        : w.dart_disp0_kind;
+
+    hints->chip_id = chip_id;
+    hints->gpu_gen = asi_dcp_gpu_gen_from_chip_id(chip_id);
+    hints->dart_kind = dart_kind;
+
+    if (w.has_disp0_reg0_len) {
+        hints->has_d411_disp0_length = 1u;
+        hints->d411_disp0_length = w.disp0_reg0_len;
+    }
+    if (w.dcp_has_reg0) {
+        hints->asc_pa = AppleAdtTranslateArmIoAddr(
+            w.root.Ranges, w.root.RangeCount, w.dcp_reg0_bus, w.dcp_reg0_size);
+        hints->has_asc_pa = hints->asc_pa != 0u ? 1u : 0u;
+    }
+    if (w.dcp_is_asc_v8) {
+        uint64_t msgbox_pa;
+        uint64_t off;
+        if (w.dcp_bad_v8_prop || !w.dcp_has_reg2 ||
+            w.dcp_reg2_size < UINT64_C(0x80)) {
+            memset(hints, 0, sizeof(*hints));
+            return false;
+        }
+        off = (UINT64_C(2) * (uint64_t)w.dcp_mbox_num +
+               (w.dcp_using_postoffice ? 0u : 1u)) *
+              UINT64_C(0x80);
+        if (!w.dcp_using_alias)
+            off += UINT64_C(0x10000);
+        msgbox_pa = AppleAdtTranslateArmIoAddr(
+            w.root.Ranges, w.root.RangeCount, w.dcp_reg2_bus, w.dcp_reg2_size);
+        if (msgbox_pa == 0u || off > w.dcp_reg2_size - UINT64_C(0x80) ||
+            msgbox_pa > UINT64_MAX - off - UINT64_C(0x80)) {
+            memset(hints, 0, sizeof(*hints));
+            return false;
+        }
+        hints->has_postoffice = 1u;
+        hints->asc_v8_postoffice = 1u;
+        hints->postoffice_mbox_pa = msgbox_pa + off;
+        hints->postoffice_mbox_length = 0x80u;
+    } else {
+        hints->has_postoffice = 1u;
+        hints->asc_v8_postoffice = 0u;
+    }
+
+    if (w.has_dcp_vm_base) {
+        hints->has_dva_base = 1u;
+        hints->dva_base = w.dcp_vm_base;
+    }
+    if (w.has_mapper_dcp_sid) {
+        hints->has_sid_dcp = 1u;
+        hints->sid_dcp = w.mapper_dcp_sid;
+    } else if (w.has_dart_dcp_sid) {
+        hints->has_sid_dcp = 1u;
+        hints->sid_dcp = w.dart_dcp_sid;
+    }
+    if (w.has_sid_scanout) {
+        hints->has_sid_scanout = 1u;
+        hints->sid_scanout = w.sid_scanout;
+    }
+    if (w.has_sid_piodma) {
+        hints->has_sid_piodma = 1u;
+        hints->sid_piodma = w.sid_piodma;
+    }
+    if (w.has_dcp_flush_by_dva || w.has_disp0_flush_by_dva) {
+        hints->has_flush_by_dva = 1u;
+        if (w.has_dcp_flush_by_dva && w.has_disp0_flush_by_dva)
+            hints->flush_by_dva =
+                (w.dcp_flush_by_dva && w.disp0_flush_by_dva) ? 1u : 0u;
+        else
+            hints->flush_by_dva =
+                w.has_dcp_flush_by_dva ? w.dcp_flush_by_dva
+                                       : w.disp0_flush_by_dva;
+    }
+    if (w.has_crashlog) {
+        hints->has_crashlog = 1u;
+        hints->crashlog_iova = w.crashlog_iova;
+        hints->crashlog_size = w.crashlog_size;
+    }
+    return true;
+}
+
+int asi_direct_resources_validate_dynamic(
+    const struct asi_direct_range *memory, size_t memory_count,
+    size_t interrupt_count,
+    struct asi_direct_range out[ASI_DIRECT_RESOURCE_COUNT])
+{
+    if (memory == NULL || out == NULL)
+        return ASI_DIRECT_ERR_ARGUMENT;
+    if (interrupt_count != 0u)
+        return ASI_DIRECT_ERR_INTERRUPT;
+    if (memory_count != ASI_DIRECT_RESOURCE_COUNT)
+        return ASI_DIRECT_ERR_COUNT;
+    for (size_t i = 0u; i < ASI_DIRECT_RESOURCE_COUNT; ++i) {
+        uint64_t start = memory[i].start;
+        uint64_t length = memory[i].length;
+        if (start == 0u || length == 0u ||
+            start > UINT64_MAX - length ||
+            ((start | length) & UINT64_C(0x3fff)) != 0u ||
+            length > (UINT64_C(64) << 20)) {
+            return ASI_DIRECT_ERR_MEMORY;
+        }
+        for (size_t j = 0u; j < i; ++j) {
+            if (start < memory[j].start + memory[j].length &&
+                memory[j].start < start + length) {
+                return ASI_DIRECT_ERR_MEMORY;
+            }
+        }
+    }
+    memcpy(out, memory, ASI_DIRECT_RESOURCE_COUNT * sizeof(*out));
+    return ASI_DIRECT_OK;
+}
+
+bool asi_dcp_board_synthesize_from_windows(
+    const struct asi_direct_range *memory, size_t memory_count,
+    const struct asi_dcp_dynamic_hints *hints,
+    struct asi_dcp_board_config *out)
+{
+    const struct asi_dcp_board_config *known;
+    struct asi_direct_range norm[ASI_DIRECT_RESOURCE_COUNT];
+    struct asi_direct_range verify[ASI_DIRECT_RESOURCE_COUNT];
+    struct asi_dcp_board_config cfg;
+    uint32_t chip_gen = 0u;
+    uint32_t gen = 0u;
+    uint32_t dart_kind = ASI_DCP_DART_UNKNOWN;
+    uint8_t asc_v8 = 0u;
+    uint32_t asc_offset = 0u;
+    uint32_t mailbox_offset = 0u;
+    bool is_t8020_mmio;
+    uint32_t max_sid;
+    uint8_t sid_scanout;
+    uint8_t sid_piodma;
+    uint8_t sid_dcp;
+    uint64_t dva_base;
+    uint64_t arena_base;
+    uint64_t arena_length = UINT64_C(0x10000000);
+
+    if (out == NULL)
+        return false;
+    memset(out, 0, sizeof(*out));
+    if (memory == NULL || memory_count != ASI_DIRECT_RESOURCE_COUNT)
+        return false;
+
+    /* 1. Fast path: verified static boards remain byte-for-byte identical. */
+    known = asi_dcp_board_detect_from_windows(memory, memory_count);
+    if (known != NULL) {
+        *out = *known;
+        return true;
+    }
+
+    /* 2. Fail closed without ADT or SoC hints. */
+    if (hints == NULL)
+        return false;
+    if (hints->chip_id == 0x6032u)
+        return false;
+
+    if (asi_direct_resources_validate_dynamic(memory, memory_count, 0u,
+                                              norm) != ASI_DIRECT_OK)
+        return false;
+
+    if (hints->chip_id != 0u) {
+        chip_gen = asi_dcp_gpu_gen_from_chip_id(hints->chip_id);
+        if (chip_gen == 0u && hints->gpu_gen == 0u &&
+            (hints->dart_kind == ASI_DCP_DART_UNKNOWN || !hints->has_asc_pa)) {
+            return false;
+        }
+    }
+    if (chip_gen != 0u && hints->gpu_gen != 0u && chip_gen != hints->gpu_gen)
+        return false;
+    gen = chip_gen != 0u ? chip_gen : hints->gpu_gen;
+    if (gen == 0u) {
+        if (hints->dart_kind == ASI_DCP_DART_UNKNOWN || !hints->has_asc_pa)
+            return false;
+    } else if (gen < 13u || gen > 18u) {
+        if (hints->dart_kind == ASI_DCP_DART_UNKNOWN || !hints->has_asc_pa)
+            return false;
+    }
+
+    /* 3. Resolve DART generation (T8020 vs T6000 vs T8110 vs Gen3). */
+    if (hints->dart_kind != ASI_DCP_DART_UNKNOWN) {
+        if (hints->dart_kind != ASI_DCP_DART_T8020 &&
+            hints->dart_kind != ASI_DCP_DART_T6000 &&
+            hints->dart_kind != ASI_DCP_DART_T8110 &&
+            hints->dart_kind != ASI_DCP_DART_GEN3)
+            return false;
+        dart_kind = hints->dart_kind;
+    } else if (hints->chip_id == 0x8103u) {
+        dart_kind = ASI_DCP_DART_T8020;
+    } else if (hints->chip_id == 0x6000u || hints->chip_id == 0x6001u ||
+               hints->chip_id == 0x6002u) {
+        dart_kind = ASI_DCP_DART_T6000;
+    } else if (gen >= 14u && gen <= 17u) {
+        dart_kind = ASI_DCP_DART_T8110;
+    } else if (gen >= 18u) {
+        dart_kind = ASI_DCP_DART_GEN3;
+    } else {
+        /* Gen 13 without chip_id or ADT DART compatible is ambiguous between
+         * 36-bit T8020 PTEs and 42-bit T6000 PTEs; fail closed. */
+        return false;
+    }
+
+    /* 4. Resolve ASC and mailbox offsets strictly inside disp-3 (or postoffice). */
+    if (hints->has_postoffice)
+        asc_v8 = hints->asc_v8_postoffice != 0u ? 1u : 0u;
+    else
+        asc_v8 = (dart_kind == ASI_DCP_DART_GEN3 || gen >= 18u) ? 1u : 0u;
+
+    if (hints->has_asc_pa) {
+        uint64_t diff;
+        if (hints->asc_pa < norm[ASI_DIRECT_DISP_3].start)
+            return false;
+        diff = hints->asc_pa - norm[ASI_DIRECT_DISP_3].start;
+        if ((diff & UINT64_C(0x3fff)) != 0u ||
+            diff > UINT32_MAX - UINT32_C(0x4000) ||
+            diff + UINT64_C(0x4000) > norm[ASI_DIRECT_DISP_3].length)
+            return false;
+        asc_offset = (uint32_t)diff;
+    } else if (gen >= 13u && gen <= 15u) {
+        asc_offset = UINT32_C(0x400000);
+    } else if (gen >= 16u && gen <= 18u) {
+        asc_offset = UINT32_C(0x600000);
+    } else {
+        return false;
+    }
+    if ((uint64_t)asc_offset + UINT64_C(0x4000) >
+        norm[ASI_DIRECT_DISP_3].length)
+        return false;
+
+    if (asc_v8 != 0u) {
+        if (hints->postoffice_mbox_pa == 0u ||
+            hints->postoffice_mbox_length < 0x80u ||
+            hints->postoffice_mbox_length > 0x4000u ||
+            ((hints->postoffice_mbox_pa |
+              (uint64_t)hints->postoffice_mbox_length) &
+             UINT64_C(0x7f)) != 0u ||
+            hints->postoffice_mbox_pa >
+                UINT64_MAX - (uint64_t)hints->postoffice_mbox_length)
+            return false;
+        mailbox_offset = 0u;
+    } else {
+        if (asc_offset > UINT32_MAX - UINT32_C(0xc000))
+            return false;
+        mailbox_offset = asc_offset + UINT32_C(0x8000);
+        if ((uint64_t)mailbox_offset + UINT64_C(0x4000) >
+            norm[ASI_DIRECT_DISP_3].length)
+            return false;
+    }
+
+    /* 5. Resolve DART stream IDs and DVA arena. */
+    is_t8020_mmio = (dart_kind == ASI_DCP_DART_T8020 ||
+                     dart_kind == ASI_DCP_DART_T6000);
+    max_sid = is_t8020_mmio ? NTASI_DART_T8020_HANDOFF_MAX_SID
+                            : NTASI_DART_T8110_HANDOFF_MAX_SID;
+    sid_scanout = hints->has_sid_scanout ? hints->sid_scanout : 0u;
+    sid_piodma =
+        hints->has_sid_piodma ? hints->sid_piodma : (gen >= 16u ? 16u : 4u);
+    sid_dcp = hints->has_sid_dcp
+                  ? hints->sid_dcp
+                  : (is_t8020_mmio ? 0u : (gen >= 16u ? 23u : 5u));
+    if (sid_scanout > max_sid || sid_piodma > max_sid || sid_dcp > max_sid ||
+        sid_scanout == sid_piodma)
+        return false;
+
+    if (is_t8020_mmio) {
+        dva_base = 0u;
+        arena_base = ASI_J313_ARENA_BASE;
+    } else {
+        if (hints->has_dva_base) {
+            if ((hints->dva_base & (ASI_DIRECT_ROOT_SLOT_SPAN - 1u)) != 0u)
+                return false;
+            dva_base = hints->dva_base;
+        } else if (hints->chip_id == 0x8112u) {
+            dva_base = UINT64_C(0x800000000);
+        } else {
+            dva_base = UINT64_C(0x10000000000);
+        }
+        if (dva_base > UINT64_MAX - UINT64_C(0x20000000))
+            return false;
+        arena_base = dva_base + UINT64_C(0x10000000);
+    }
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.board_id = ASI_DCP_BOARD_DYNAMIC;
+    cfg.proto = ASI_DCP_PROTO_V27_2;
+    memcpy(cfg.windows, norm, sizeof(norm));
+    cfg.asc_offset = asc_offset;
+    cfg.mailbox_offset = mailbox_offset;
+    cfg.sid_dcp = sid_dcp;
+    cfg.sid_piodma = sid_piodma;
+    cfg.sid_scanout = sid_scanout;
+    if (dart_kind == ASI_DCP_DART_T8110) {
+        cfg.require_range_inv =
+            hints->has_flush_by_dva ? (hints->flush_by_dva != 0u ? 1u : 0u)
+                                    : (gen >= 16u ? 1u : 0u);
+    } else {
+        cfg.require_range_inv = 0u;
+    }
+    cfg.dva_base = dva_base;
+    cfg.arena_base = arena_base;
+    cfg.arena_length = arena_length;
+
+    cfg.d411_regs[0] = norm[ASI_DIRECT_DISP_0];
+    if (hints->has_d411_disp0_length &&
+        hints->d411_disp0_length >= norm[ASI_DIRECT_DISP_0].length &&
+        hints->d411_disp0_length <= UINT64_C(0x10000000)) {
+        cfg.d411_regs[0].length = hints->d411_disp0_length;
+    }
+    cfg.d411_regs[1] = norm[ASI_DIRECT_DISP_1];
+    cfg.d411_regs[2] = norm[ASI_DIRECT_DISP_2];
+    cfg.d411_regs[3] = norm[ASI_DIRECT_DISP_3];
+    cfg.d411_regs[4] = norm[ASI_DIRECT_DISP_4];
+    cfg.d411_reg_count = 5u;
+
+    cfg.bw_scratch_addr = hints->has_bw_scratch ? hints->bw_scratch_addr : 0u;
+    cfg.bw_doorbell_addr = 0u;
+    cfg.clocks_hz[0] = (hints->has_clock0 && hints->clock0_hz != 0u)
+                           ? hints->clock0_hz
+                           : (gen >= 16u ? UINT64_C(24000000)
+                                         : UINT64_C(533333328));
+    cfg.clock_count = (gen >= 16u) ? 1u : 2u;
+    cfg.primary_slot = (gen >= 16u) ? 2u : 0u;
+    cfg.cursor_slot = (gen >= 16u) ? 3u : 1u;
+
+    if (hints->has_panel_size && hints->panel_width != 0u &&
+        hints->panel_height != 0u) {
+        if (hints->panel_width > UINT32_MAX / 4u)
+            return false;
+        cfg.panel_width = hints->panel_width;
+        cfg.panel_height = hints->panel_height;
+        cfg.panel_stride = hints->panel_width * 4u;
+        cfg.panel_width_mm = hints->panel_width_mm;
+        cfg.panel_height_mm = hints->panel_height_mm;
+    }
+    cfg.panel_max_nits = ASI_DCP_DEFAULT_PANEL_PEAK_NITS;
+    cfg.panel_peak_nits = ASI_DCP_DEFAULT_PANEL_PEAK_NITS;
+    cfg.edr_ceiling_x1000 = ASI_DCP_DEFAULT_EDR_CEILING_X1000;
+    cfg.preferred_refresh_hz = hints->preferred_refresh_hz;
+
+    if (hints->has_crashlog) {
+        cfg.crashlog_iova = hints->crashlog_iova;
+        cfg.crashlog_size = hints->crashlog_size;
+    }
+    cfg.dart_t8020 = is_t8020_mmio ? 1u : 0u;
+    cfg.dart_t6000 = (dart_kind == ASI_DCP_DART_T6000) ? 1u : 0u;
+    cfg.dart_gen3 = (dart_kind == ASI_DCP_DART_GEN3) ? 1u : 0u;
+    cfg.dart_four_level = (dart_kind == ASI_DCP_DART_T8110 &&
+                           (hints->chip_id == 0x6050u ||
+                            hints->chip_id == 0x6051u ||
+                            hints->chip_id == 0x6052u))
+                              ? 1u
+                              : 0u;
+    cfg.asc_v8_postoffice = asc_v8;
+    if (asc_v8 != 0u) {
+        cfg.postoffice_mbox_pa = hints->postoffice_mbox_pa;
+        cfg.postoffice_mbox_length = hints->postoffice_mbox_length;
+    }
+
+    /* Final invariant check: synthesized board must validate its own windows
+     * and place its arena inside the DART root table. */
+    if (asi_direct_resources_validate_ex(&cfg, norm, ASI_DIRECT_RESOURCE_COUNT,
+                                         0u, verify) != ASI_DIRECT_OK ||
+        asi_direct_root_slot_ex(&cfg, cfg.arena_base) == UINT32_MAX ||
+        asi_direct_root_slot_ex(&cfg, cfg.arena_base + cfg.arena_length - 1u) ==
+            UINT32_MAX) {
+        return false;
+    }
+
+    *out = cfg;
+    return true;
 }
 
 bool asi_dcp_resolve_mailbox_from_windows(
@@ -1109,7 +1833,10 @@ const struct asi_dcp_board_config *asi_dcp_board_refine_from_fb_length(
 static const struct asi_dcp_board_config *board_or_default(
     const struct asi_dcp_board_config *board)
 {
-    return board != NULL ? board : &asi_dcp_board_j813;
+    /* Fail closed: callers of *_ex APIs must pass a resolved board descriptor
+     * instead of silently pretending an unknown Mac is a J813. Legacy J813
+     * non-_ex wrappers pass &asi_dcp_board_j813 explicitly. */
+    return board;
 }
 
 static uint8_t board_stream_sid(const struct asi_dcp_board_config *b, size_t idx)
@@ -1132,7 +1859,7 @@ int asi_direct_resources_validate_ex(const struct asi_dcp_board_config *board,
     const struct asi_dcp_board_config *b = board_or_default(board);
     bool seen[ASI_DIRECT_RESOURCE_COUNT] = {false};
 
-    if (memory == NULL || out == NULL)
+    if (b == NULL || memory == NULL || out == NULL)
         return ASI_DIRECT_ERR_ARGUMENT;
     if (interrupt_count != 0)
         return ASI_DIRECT_ERR_INTERRUPT;
@@ -1165,8 +1892,12 @@ uint32_t asi_direct_root_slot_ex(const struct asi_dcp_board_config *board,
                                uint64_t iova)
 {
     const struct asi_dcp_board_config *b = board_or_default(board);
-    uint32_t max_entries = b->dart_t8020 ? NTASI_DART_T8020_HANDOFF_ROOT_ENTRIES
-                                         : ASI_DIRECT_ROOT_ENTRIES;
+    uint32_t max_entries;
+
+    if (b == NULL)
+        return UINT32_MAX;
+    max_entries = b->dart_t8020 ? NTASI_DART_T8020_HANDOFF_ROOT_ENTRIES
+                                : ASI_DIRECT_ROOT_ENTRIES;
     if (iova < b->dva_base ||
         iova - b->dva_base >= (uint64_t)max_entries * ASI_DIRECT_ROOT_SLOT_SPAN)
         return UINT32_MAX;
@@ -1183,12 +1914,18 @@ int asi_direct_arena_check_ex(const struct asi_dcp_board_config *board,
                             uint32_t *first_busy)
 {
     const struct asi_dcp_board_config *b = board_or_default(board);
-    uint32_t max_entries = b->dart_t8020 ? NTASI_DART_T8020_HANDOFF_ROOT_ENTRIES
-                                         : ASI_DIRECT_ROOT_ENTRIES;
-    uint32_t first = asi_direct_root_slot_ex(b, b->arena_base);
-    uint32_t count = (uint32_t)(b->arena_length / ASI_DIRECT_ROOT_SLOT_SPAN);
+    uint32_t max_entries;
+    uint32_t first;
+    uint32_t count;
 
-    if (root == NULL || first == UINT32_MAX || count == 0 ||
+    if (b == NULL || root == NULL)
+        return ASI_DIRECT_ERR_ARGUMENT;
+    max_entries = b->dart_t8020 ? NTASI_DART_T8020_HANDOFF_ROOT_ENTRIES
+                                : ASI_DIRECT_ROOT_ENTRIES;
+    first = asi_direct_root_slot_ex(b, b->arena_base);
+    count = (uint32_t)(b->arena_length / ASI_DIRECT_ROOT_SLOT_SPAN);
+
+    if (first == UINT32_MAX || count == 0 ||
         first > max_entries || count > max_entries - first)
         return ASI_DIRECT_ERR_ARGUMENT;
     for (uint32_t slot = first; slot < first + count; ++slot) {
@@ -1248,6 +1985,9 @@ bool asi_direct_probe_offset_allowed_ex(const struct asi_dcp_board_config *board
                                       enum asi_direct_role role, uint32_t offset)
 {
     const struct asi_dcp_board_config *b = board_or_default(board);
+
+    if (b == NULL)
+        return false;
     switch (role) {
     case ASI_DIRECT_DISP_3:
         /* CONTROL/STATUS only: the SEND/RECV FIFO registers pop or push.
@@ -1279,6 +2019,16 @@ void asi_direct_probe_init_ex(const struct asi_dcp_board_config *board,
     if (result == NULL)
         return;
     memset(result, 0, sizeof(*result));
+    if (b == NULL) {
+        result->status = ASI_DIRECT_ERR_ARGUMENT;
+        result->fb_status = ASI_DIRECT_ERR_ARGUMENT;
+        for (size_t i = 0; i < ASI_DIRECT_PROBE_STREAMS; ++i) {
+            result->streams[i].dart_role = (uint8_t)board_stream_dart(i);
+            result->streams[i].attach_status = ASI_DIRECT_ERR_INCOMPLETE;
+            result->streams[i].walk_status = ASI_DIRECT_ERR_INCOMPLETE;
+        }
+        return;
+    }
     result->fb_status = ASI_DIRECT_ERR_NOT_FOUND;
     for (size_t i = 0; i < ASI_DIRECT_PROBE_STREAMS; ++i) {
         result->streams[i].dart_role = (uint8_t)board_stream_dart(i);
@@ -1407,15 +2157,19 @@ static int walk_stream(const struct asi_dcp_board_config *b,
 {
     struct asi_direct_probe_stream *s = &r->streams[stream];
     const struct ntasi_dart_params *dart_params =
-        b->dart_t8020
-            ? &ntasi_dart_params_t8020
-            : (b->dart_gen3 ? &ntasi_dart_params_gen3
-                            : &ntasi_dart_params_t8110);
+        b->dart_t6000
+            ? &ntasi_dart_params_t6000
+            : (b->dart_t8020
+                   ? &ntasi_dart_params_t8020
+                   : (b->dart_gen3 ? &ntasi_dart_params_gen3
+                                   : &ntasi_dart_params_t8110));
     const size_t root_entries = b->dart_t8020
                                     ? NTASI_DART_T8020_HANDOFF_ROOT_ENTRIES
                                     : NTASI_DART_INHERITED_TABLE_ENTRIES;
     const uint64_t *root = NULL;
-    const uint64_t pa_limit = (uint64_t)1 << s->pa_width;
+    const uint8_t effective_pa_width =
+        (b->dart_t6000 != 0u && s->pa_width < 42u) ? 42u : s->pa_width;
+    const uint64_t pa_limit = (uint64_t)1 << effective_pa_width;
     const uint64_t page_mask = NTASI_DART_PAGE_SIZE - 1u;
     struct run_cursor cursor = {false, false, 0, 0, 0};
     int status = ASI_DIRECT_OK;
@@ -1537,13 +2291,19 @@ int asi_direct_probe_collect_ex(const struct asi_dcp_board_config *board,
         NTASI_DART_T8020_HANDOFF_PARAMS1_OFFSET,
         NTASI_DART_T8020_HANDOFF_PARAMS2_OFFSET,
         NTASI_DART_T8020_HANDOFF_CONFIG_OFFSET};
-    const uint32_t *params = b->dart_t8020 ? params_t8020 : params_t8110;
+    const uint32_t *params;
     int status;
 
+    if (b == NULL) {
+        if (r != NULL)
+            asi_direct_probe_init_ex(NULL, r);
+        return ASI_DIRECT_ERR_ARGUMENT;
+    }
     if (io == NULL || r == NULL || io->read32 == NULL ||
         io->map_table == NULL || io->unmap_table == NULL ||
         io->os_ram_overlaps == NULL)
         return ASI_DIRECT_ERR_ARGUMENT;
+    params = b->dart_t8020 ? params_t8020 : params_t8110;
     asi_direct_probe_init_ex(b, r);
     r->armed = true;
 
@@ -1585,16 +2345,18 @@ int asi_direct_probe_collect_ex(const struct asi_dcp_board_config *board,
         memset(&snap, 0, sizeof(snap));
         dart_io.context = &ctx;
         dart_io.read32 = dart_read32;
-        s->attach_status = b->dart_t8020
-                               ? ntasi_dart_t8020_handoff_attach(
-                                     &snap, &dart_io, board_stream_sid(b, i))
-                               : (b->dart_four_level != 0u
-                                      ? ntasi_dart_t8110_handoff_attach_four_level(
-                                            &snap, &dart_io,
-                                            board_stream_sid(b, i))
-                                      : ntasi_dart_t8110_handoff_attach(
-                                            &snap, &dart_io,
-                                            board_stream_sid(b, i)));
+        s->attach_status =
+            b->dart_t6000
+                ? ntasi_dart_t6000_handoff_attach(&snap, &dart_io,
+                                                  board_stream_sid(b, i))
+                : (b->dart_t8020
+                       ? ntasi_dart_t8020_handoff_attach(&snap, &dart_io,
+                                                         board_stream_sid(b, i))
+                       : (b->dart_four_level != 0u
+                              ? ntasi_dart_t8110_handoff_attach_four_level(
+                                    &snap, &dart_io, board_stream_sid(b, i))
+                              : ntasi_dart_t8110_handoff_attach(
+                                    &snap, &dart_io, board_stream_sid(b, i))));
         s->tcr = snap.tcr;
         s->ttbr = snap.ttbr;
         if (s->attach_status == NTASI_DART_T8110_HANDOFF_MMIO_ERR_IO) {

@@ -1007,6 +1007,17 @@ int agxw_g17_job_open_ex(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
  * its last generation retired with every retirement condition, nothing in
  * flight, not faulted, the boot running. Reads shared words only. */
 int agxw_g17_job_handoff_ready(struct agxw_g17_job *job);
+/*
+ * A driver update without a restart (FAILURE-MODES-live-update.md): the job
+ * keeps its queues, memory and generations; `detach` drops the callbacks, the
+ * address space and everything cached for one, `adopt` binds the next driver's.
+ * The job must be idle and its address space unpublished; the next one comes
+ * with agxw_g17_job_handoff. What shaped the job (pb_block_count, doorbell_low)
+ * stays as it was built, whatever `ops` says.
+ */
+int agxw_g17_job_handover_detach(struct agxw_g17_job *job);
+int agxw_g17_job_handover_adopt(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
+                                const struct agxw_g17_job_ops *ops, const uint8_t *gfx_data_view);
 /* Genuine all-queue/stamp/outer-head retirement, without the next-generation
  * handoff admission limit. Does not synthesize display/VSync retirement. */
 int agxw_g17_job_retirement_proven(struct agxw_g17_job *job);

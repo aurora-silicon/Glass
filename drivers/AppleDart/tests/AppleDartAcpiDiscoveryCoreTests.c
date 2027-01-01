@@ -431,13 +431,43 @@ static void test_plan(void)
               NTASI_DART_ACPI_ERR_DART_BASE_OVERFLOW,
           "wildcard rejects DRTB + DRTL 64-bit wrap");
 
-    /* Wrong dart_length rejected. */
+    /* Below minimum aperture length rejected, larger >= 0x4000 16-KiB-aligned
+     * apertures (e.g. 0x8000 / 0x10000 for DART v2.2+/v2.4 exception regs)
+     * accepted, and misaligned / oversized lengths rejected. */
     plan.dart_base = UINT64_C(0x694000000);
-    plan.dart_length = 0x8000u;
+    plan.dart_length = 0x2000u;
     check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
                                         TEST_RESERVATION_SIZE) ==
               NTASI_DART_ACPI_ERR_DART_LENGTH,
-          "wildcard enforces exact dart_length == 0x4000");
+          "wildcard rejects dart_length below minimum 0x4000");
+    plan.dart_length = 0x5000u;
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_ERR_DART_LENGTH,
+          "wildcard rejects non-16-KiB-aligned dart_length");
+    plan.dart_length = 0x8000u;
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_OK,
+          "wildcard accepts v2.2+/v2.4 0x8000 exception aperture");
+    plan.dart_length = 0x20000u;
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_OK,
+          "wildcard accepts 0x20000 aperture");
+    plan.dart_length = UINT64_C(0x200000);
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_ERR_DART_LENGTH,
+          "wildcard rejects excessively large dart_length");
+    /* Overlap check must use the real wider dart_length (0x8000). */
+    plan.dart_length = 0x8000u;
+    plan.reservation_base = UINT64_C(0x694004000);
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_ERR_RESERVATION_OVERLAPS_DART,
+          "wildcard catches reservation overlapping extended 0x8000 aperture");
+    plan.reservation_base = TEST_RESERVATION_BASE;
     plan.dart_length = TEST_DART_LENGTH;
 
     /* Overlap between arbitrary wildcard DART aperture and carveout rejected. */

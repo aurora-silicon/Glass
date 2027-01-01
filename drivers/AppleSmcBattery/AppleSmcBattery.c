@@ -2,6 +2,13 @@
 
 #include "AppleSmcBattery.h"
 
+C_ASSERT(NTASI_SMC_BATTERY_STATUS_UNSUCCESSFUL == (int32_t)STATUS_UNSUCCESSFUL);
+C_ASSERT(NTASI_SMC_BATTERY_STATUS_OBJECT_NAME_NOT_FOUND ==
+         (int32_t)STATUS_OBJECT_NAME_NOT_FOUND);
+C_ASSERT(NTASI_SMC_BATTERY_STATUS_INVALID_DEVICE_STATE ==
+         (int32_t)STATUS_INVALID_DEVICE_STATE);
+C_ASSERT(NTASI_SMC_BATTERY_STATUS_NOT_FOUND == (int32_t)STATUS_NOT_FOUND);
+
 /*
  * KMDF binding for the SMC-backed battery.  Everything decidable offline lives
  * in AppleSmcBatteryCore.c (what a payload means) and AppleSmcBatteryPlan.c
@@ -121,7 +128,7 @@ AppleSmcBatteryRefreshTelemetry(
         flags |= APPLE_SMC_BATTERY_TELEMETRY_FLAG_CLASS_REGISTERED;
     if (Context->PollRunning)
         flags |= APPLE_SMC_BATTERY_TELEMETRY_FLAG_POLL_RUNNING;
-    if (Context->Link.Open)
+    if (AppleSmcBatteryLinkIsOpen(&Context->Link))
         flags |= APPLE_SMC_BATTERY_TELEMETRY_FLAG_LINK_OPEN;
     if (Context->Link.SessionUp != 0)
         flags |= APPLE_SMC_BATTERY_TELEMETRY_FLAG_SESSION_UP;
@@ -684,6 +691,7 @@ AppleSmcBatteryEvtD0Exit(
 
     AppleSmcBatteryStopPolling(context);
     AppleSmcBatteryLinkClose(&context->Link);
+    ntasi_smc_battery_width_cache_invalidate(&context->WidthCache);
     /* Last write while the device still exists, so the final state survives a
      * clean power-down rather than whatever the last poll happened to see. */
     context->StartTelemetry.terminal_status = (int32_t)STATUS_SUCCESS;
@@ -706,6 +714,7 @@ AppleSmcBatteryEvtSelfManagedIoCleanup(
     }
     AppleSmcBatteryStopPolling(context);
     AppleSmcBatteryLinkClose(&context->Link);
+    ntasi_smc_battery_width_cache_invalidate(&context->WidthCache);
     if (context->ClassHandle != NULL) {
         (VOID)BatteryClassUnload(context->ClassHandle);
         context->ClassHandle = NULL;
@@ -750,6 +759,26 @@ AppleSmcBatteryReportIsLive(
     Context->StartTelemetry.flags |= APPLE_SMC_BATTERY_TELEMETRY_FLAG_STALE;
     if (Context->Trace.StaleRefusalCount != MAXULONG)
         Context->Trace.StaleRefusalCount++;
+
+    /*
+     * A refusal is not only an answer, battc acts on it: the battery is gone
+     * until the driver notifies.  A deep sleep makes this the normal case, no
+     * pass runs while the SoC sleeps and Windows can ask before the first one
+     * after it.
+     *
+     * Ways this goes wrong:
+     *   - the next pass finds the same charge and power state, sees no change
+     *     and says nothing: no battery in Windows until the level moves, which
+     *     a full battery on a charger may not do for hours;
+     *   - it notifies but keeps the tag: battc goes on with what it cached
+     *     for the battery it was told is gone;
+     *   - the pass never comes, or not before the next interval: it is asked
+     *     for here.  It is overdue already, so this adds no pass to a sleep;
+     *   - the pass fails: the report is not publishable then, and the change
+     *     back to publishable notifies as after a start.
+     */
+    Context->StaleRefused = TRUE;
+    KeSetEvent(&Context->PollWake, IO_NO_INCREMENT, FALSE);
     return FALSE;
 }
 
@@ -775,6 +804,7 @@ AppleSmcBatteryCommit(
     struct ntasi_smc_battery_report previous;
     BOOLEAN wasPublishable;
     BOOLEAN publishable;
+    BOOLEAN returned;
     BOOLEAN notify;
     ULONG64 now;
     NTSTATUS status;
@@ -808,7 +838,12 @@ AppleSmcBatteryCommit(
         Context->Trace.PreviousPowerState = previous.power_state;
         Context->Trace.LastPowerStateChange = now;
     }
-    if (publishable && !wasPublishable) {
+    /* Absent before this pass: the last report did not pass the gate, or battc
+     * asked for it when it was too old and heard "no battery". */
+    returned = (BOOLEAN)(publishable &&
+                         (!wasPublishable || Context->StaleRefused));
+    Context->StaleRefused = FALSE;
+    if (returned) {
         /*
          * A battery that was absent is now present.  battc caches
          * BatteryInformation per tag, so the tag must change or the class
@@ -820,7 +855,7 @@ AppleSmcBatteryCommit(
             Context->Tag++;
         Context->PublishCount++;
     }
-    notify = (BOOLEAN)(publishable != wasPublishable);
+    notify = (BOOLEAN)(returned || publishable != wasPublishable);
     if (!notify && publishable) {
         notify = ntasi_smc_battery_status_changed(
                      &previous, Report,
@@ -899,6 +934,14 @@ AppleSmcBatteryPollMissed(
     AppleSmcBatteryCommit(Context, &report, &stats, FALSE, NULL, 0);
 }
 
+static __inline BOOLEAN
+AppleSmcBatteryStopping(
+    PAPPLE_SMC_BATTERY_CONTEXT Context
+    )
+{
+    return (KeReadStateEvent(&Context->PollStop) != 0) ? TRUE : FALSE;
+}
+
 /*
  * One pass over the catalogue.  Widths come from the firmware (GET_KEY_INFO)
  * and are checked against the catalogue before the read, so a key whose width
@@ -924,34 +967,84 @@ AppleSmcBatteryPollOnce(
 
     ntasi_smc_battery_sample_init(&sample);
     ntasi_smc_battery_poll_stats_init(&stats);
+    (void)ntasi_smc_battery_width_cache_sync_epoch(
+        &Context->WidthCache, Context->Link.SessionEpoch);
 
     for (index = 0; index < ntasi_smc_battery_plan_count(); index++) {
         const struct ntasi_smc_battery_key *entry =
             ntasi_smc_battery_plan_at(index);
         UCHAR raw[APPLE_SMCGPIO_DIAG_MAX_READ];
         UCHAR firmwareSize = 0;
+        uint8_t cachedWidth = 0;
+        enum ntasi_smc_battery_width_state widthState;
+        BOOLEAN fromCache = FALSE;
         BOOLEAN ok = FALSE;
         BOOLEAN accepted = FALSE;
 
-        status = AppleSmcBatteryLinkGetKeyInfo(
-            &Context->Link, (const UCHAR *)entry->name, &firmwareSize);
-        if (NT_SUCCESS(status) && firmwareSize == entry->size) {
-            status = AppleSmcBatteryLinkReadKey(
-                &Context->Link, (const UCHAR *)entry->name, entry->size, raw);
-            if (NT_SUCCESS(status)) {
-                ok = TRUE;
-                accepted = ntasi_smc_battery_ingest(&sample, entry->key, raw,
-                                                    entry->size);
+        if (AppleSmcBatteryStopping(Context))
+            return;
+
+        (void)ntasi_smc_battery_width_cache_sync_epoch(
+            &Context->WidthCache, Context->Link.SessionEpoch);
+        widthState = ntasi_smc_battery_width_cache_get(
+            &Context->WidthCache, index, &cachedWidth);
+
+        if (widthState == NTASI_SMC_BATTERY_WIDTH_ABSENT) {
+            /* Genuinely absent optional key cached for this SMC session epoch. */
+            firmwareSize = 0;
+        } else {
+            if (widthState == NTASI_SMC_BATTERY_WIDTH_KNOWN) {
+                firmwareSize = cachedWidth;
+                status = STATUS_SUCCESS;
+                fromCache = TRUE;
+            } else {
+                status = AppleSmcBatteryLinkGetKeyInfo(
+                    &Context->Link, (const UCHAR *)entry->name, &firmwareSize);
+                if (AppleSmcBatteryStopping(Context))
+                    return;
+                (void)ntasi_smc_battery_width_cache_sync_epoch(
+                    &Context->WidthCache, Context->Link.SessionEpoch);
+                if (NT_SUCCESS(status)) {
+                    ntasi_smc_battery_width_cache_set_known(
+                        &Context->WidthCache, index, firmwareSize);
+                } else if (ntasi_smc_battery_status_is_key_not_found(
+                               (int32_t)status) &&
+                           Context->Link.SessionUp != 0u) {
+                    ntasi_smc_battery_width_cache_set_absent(
+                        &Context->WidthCache, index, entry->required);
+                }
             }
-        } else if (NT_SUCCESS(status)) {
-            /* Read nothing: a width we do not recognise is a key whose
-             * meaning we no longer know. */
-            ok = TRUE;
-            BATT_LOG(DPFLTR_ERROR_LEVEL,
-                     "key %c%c%c%c width %u, expected %u; refusing it\n",
-                     entry->name[0], entry->name[1], entry->name[2],
-                     entry->name[3], (unsigned)firmwareSize,
-                     (unsigned)entry->size);
+
+            if (NT_SUCCESS(status) && firmwareSize == entry->size) {
+                status = AppleSmcBatteryLinkReadKey(
+                    &Context->Link, (const UCHAR *)entry->name, entry->size,
+                    raw);
+                if (AppleSmcBatteryStopping(Context))
+                    return;
+                if (NT_SUCCESS(status)) {
+                    ok = TRUE;
+                    accepted = ntasi_smc_battery_ingest(&sample, entry->key,
+                                                        raw, entry->size);
+                } else if (fromCache &&
+                           ntasi_smc_battery_read_status_invalidates_width(
+                               (int32_t)status)) {
+                    /* Cached width stopped matching live READ_KEY: re-verify
+                     * via GET_KEY_INFO on the next poll pass. */
+                    ntasi_smc_battery_width_cache_clear_slot(
+                        &Context->WidthCache, index);
+                }
+            } else if (NT_SUCCESS(status)) {
+                /* Read nothing: a width we do not recognise is a key whose
+                 * meaning we no longer know. */
+                ok = TRUE;
+                if (!fromCache) {
+                    BATT_LOG(DPFLTR_ERROR_LEVEL,
+                             "key %c%c%c%c width %u, expected %u; refusing it\n",
+                             entry->name[0], entry->name[1], entry->name[2],
+                             entry->name[3], (unsigned)firmwareSize,
+                             (unsigned)entry->size);
+                }
+            }
         }
 
         ntasi_smc_battery_poll_stats_record(&stats, entry, ok != FALSE,
@@ -961,6 +1054,9 @@ AppleSmcBatteryPollOnce(
             failedRequiredFirmwareSize = firmwareSize;
         }
     }
+
+    if (AppleSmcBatteryStopping(Context))
+        return;
 
     /*
      * B0RM's byte order from the firmware generation (macsmc-power.c:
@@ -994,11 +1090,14 @@ AppleSmcBatteryPollOnce(
             }
         } else if (status != STATUS_DEVICE_NOT_READY &&
                    status != STATUS_IO_TIMEOUT &&
+                   status != STATUS_CANCELLED &&
                    status != STATUS_INVALID_DEVICE_REQUEST &&
                    status != STATUS_REVISION_MISMATCH) {
             Context->B0rmOrderAttempts++;
         }
     }
+    if (AppleSmcBatteryStopping(Context))
+        return;
     if (Context->B0rmOrderKnown) {
         sample.b0rm_native.present = true;
         sample.b0rm_native.value = Context->B0rmNative != FALSE;
@@ -1007,6 +1106,83 @@ AppleSmcBatteryPollOnce(
     ntasi_smc_battery_derive(&sample, &report);
     AppleSmcBatteryCommit(Context, &report, &stats, TRUE, failedRequired,
                           failedRequiredFirmwareSize);
+}
+
+/*
+ * Lightweight display-on probe of the charge-state / AC-presence keys only.
+ * Runs every NTASI_SMC_BATTERY_FAST_PROBE_MS (500 ms) between full polls so
+ * MagSafe / USB-C charger plug and unplug reach Windows within ~0.5 s instead
+ * of waiting up to 30 s for the next full catalogue sweep.
+ *
+ * Returns TRUE whenever PowerState differs from ExpectedPowerState or any
+ * cached-present key read fails (triggering an immediate full poll, which
+ * owns link recovery, staleness, telemetry, and BatteryClassStatusNotify).
+ */
+static BOOLEAN
+AppleSmcBatteryFastProbePowerStateChanged(
+    PAPPLE_SMC_BATTERY_CONTEXT Context,
+    UINT32 ExpectedPowerState
+    )
+{
+    struct ntasi_smc_battery_sample sample;
+    size_t index;
+    UINT32 probedPowerState;
+
+    PAGED_CODE();
+
+    if (AppleSmcBatteryStopping(Context))
+        return FALSE;
+
+    if (!AppleSmcBatteryLinkIsOpen(&Context->Link))
+        return TRUE;
+
+    ntasi_smc_battery_sample_init(&sample);
+    (void)ntasi_smc_battery_width_cache_sync_epoch(
+        &Context->WidthCache, Context->Link.SessionEpoch);
+
+    for (index = 0; index < ntasi_smc_battery_plan_count(); index++) {
+        const struct ntasi_smc_battery_key *entry =
+            ntasi_smc_battery_plan_at(index);
+        uint8_t cachedWidth = 0;
+        enum ntasi_smc_battery_width_state widthState;
+        UCHAR raw[APPLE_SMCGPIO_DIAG_MAX_READ];
+        NTSTATUS status;
+
+        if (AppleSmcBatteryStopping(Context))
+            return FALSE;
+
+        if (!ntasi_smc_battery_key_is_power_state(entry->key))
+            continue;
+
+        (void)ntasi_smc_battery_width_cache_sync_epoch(
+            &Context->WidthCache, Context->Link.SessionEpoch);
+        widthState = ntasi_smc_battery_width_cache_get(
+            &Context->WidthCache, index, &cachedWidth);
+        if (ntasi_smc_battery_fast_probe_slot_action(
+                widthState, cachedWidth, entry) !=
+            NTASI_SMC_BATTERY_FAST_PROBE_READ)
+            continue;
+
+        status = AppleSmcBatteryLinkReadKey(
+            &Context->Link, (const UCHAR *)entry->name, entry->size, raw);
+        if (AppleSmcBatteryStopping(Context))
+            return FALSE;
+        if (ntasi_smc_battery_width_cache_sync_epoch(
+                &Context->WidthCache, Context->Link.SessionEpoch))
+            return TRUE;
+        if (!NT_SUCCESS(status)) {
+            if (ntasi_smc_battery_read_status_invalidates_width(
+                    (int32_t)status)) {
+                ntasi_smc_battery_width_cache_clear_slot(
+                    &Context->WidthCache, index);
+            }
+            return TRUE;
+        }
+        (VOID)ntasi_smc_battery_ingest(&sample, entry->key, raw, entry->size);
+    }
+
+    probedPowerState = ntasi_smc_battery_derive_power_state(&sample, NULL);
+    return (probedPowerState != ExpectedPowerState) ? TRUE : FALSE;
 }
 
 static VOID
@@ -1028,6 +1204,9 @@ AppleSmcBatteryPollThread(
         BOOLEAN dark;
         ULONG intervalMs;
 
+        if (AppleSmcBatteryStopping(context))
+            break;
+
         /*
          * Stamped before the pass, so a record whose last_poll_start_time is
          * far ahead of its last_poll_complete_time names a pass that went into
@@ -1044,14 +1223,17 @@ AppleSmcBatteryPollThread(
          * AppleSmcGpio may not have started yet when this driver does, and
          * its devnode can be restarted underneath us.
          */
-        if (!context->Link.Open ||
-            context->Link.ConsecutiveFailures >= 3) {
-            AppleSmcBatteryLinkClose(&context->Link);
+        if (!AppleSmcBatteryLinkIsOpen(&context->Link) ||
+            context->Link.ConsecutiveFailures >=
+                NTASI_SMC_BATTERY_LINK_REOPEN_FAILURES) {
+            AppleSmcBatteryLinkDrop(&context->Link);
             status = AppleSmcBatteryLinkOpen(&context->Link);
             if (NT_SUCCESS(status)) {
                 context->B0rmOrderAttempts = 0;
                 AppleSmcBatteryStageReached(context,
                                             APPLE_SMC_BATTERY_STAGE_LINK_OPEN);
+                if (AppleSmcBatteryStopping(context))
+                    break;
                 (VOID)AppleSmcBatteryLinkQueryStatus(&context->Link);
                 if (context->Link.SessionUp != 0)
                     AppleSmcBatteryStageReached(
@@ -1059,10 +1241,16 @@ AppleSmcBatteryPollThread(
             }
         }
 
-        if (context->Link.Open)
+        if (AppleSmcBatteryStopping(context))
+            break;
+
+        if (AppleSmcBatteryLinkIsOpen(&context->Link))
             AppleSmcBatteryPollOnce(context);
         else
             AppleSmcBatteryPollMissed(context);
+
+        if (AppleSmcBatteryStopping(context))
+            break;
 
         /*
          * Publish every pass, INCLUDING the passes where the link never
@@ -1090,13 +1278,57 @@ AppleSmcBatteryPollThread(
         context->PollIntervalMs = intervalMs;
         ExReleaseFastMutex(&context->Lock);
 
-        /* Relative timeout, 100 ns units. */
-        timeout.QuadPart = -((LONGLONG)intervalMs * 10000);
-        status = KeWaitForMultipleObjects(2, waitObjects, WaitAny, Executive,
-                                          KernelMode, FALSE, &timeout, NULL);
-        if (status == STATUS_WAIT_0)
-            break; /* PollStop */
-        /* STATUS_WAIT_1 (PollWake) and STATUS_TIMEOUT both mean "poll now". */
+        if (!dark && publishable && AppleSmcBatteryLinkIsOpen(&context->Link) &&
+            intervalMs > NTASI_SMC_BATTERY_FAST_PROBE_MS) {
+            ULONG64 deadlineMs =
+                AppleSmcBatteryMonotonicMs() + (ULONG64)intervalMs;
+            BOOLEAN stopRequested = FALSE;
+
+            for (;;) {
+                ULONG64 nowMs = AppleSmcBatteryMonotonicMs();
+                ULONG sliceMs;
+
+                if (nowMs >= deadlineMs)
+                    break;
+                sliceMs =
+                    ((deadlineMs - nowMs) >
+                     (ULONG64)NTASI_SMC_BATTERY_FAST_PROBE_MS)
+                        ? NTASI_SMC_BATTERY_FAST_PROBE_MS
+                        : (ULONG)(deadlineMs - nowMs);
+                timeout.QuadPart = -((LONGLONG)sliceMs * 10000);
+                status = KeWaitForMultipleObjects(
+                    2, waitObjects, WaitAny, Executive, KernelMode, FALSE,
+                    &timeout, NULL);
+                if (status == STATUS_WAIT_0) {
+                    stopRequested = TRUE;
+                    break; /* PollStop */
+                }
+                if (status == STATUS_WAIT_1)
+                    break; /* PollWake */
+                if (InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0)
+                    break; /* Display turned off; switch to dark cadence */
+                if (AppleSmcBatteryMonotonicMs() >= deadlineMs)
+                    break; /* Full poll interval reached */
+                if (AppleSmcBatteryFastProbePowerStateChanged(
+                        context, snapshot.power_state)) {
+                    break; /* PowerState changed; poll full catalogue now */
+                }
+                if (AppleSmcBatteryStopping(context)) {
+                    stopRequested = TRUE;
+                    break;
+                }
+            }
+            if (stopRequested)
+                break;
+        } else {
+            /* Relative timeout, 100 ns units. */
+            timeout.QuadPart = -((LONGLONG)intervalMs * 10000);
+            status = KeWaitForMultipleObjects(2, waitObjects, WaitAny, Executive,
+                                              KernelMode, FALSE, &timeout, NULL);
+            if (status == STATUS_WAIT_0)
+                break; /* PollStop */
+            /* STATUS_WAIT_1 (PollWake) and STATUS_TIMEOUT both mean "poll now". */
+        }
     }
 
     PsTerminateSystemThread(STATUS_SUCCESS);

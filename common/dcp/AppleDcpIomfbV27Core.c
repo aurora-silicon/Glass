@@ -278,23 +278,65 @@ static void v27_put16(uint8_t *p, uint16_t v)
     p[1] = (uint8_t)(v >> 8);
 }
 
+/* sizeof(struct dcp_plane_info) */
+#define V27_PLANE_INFO_SIZE 80u
+
+static uint32_t v27_h17g_fourcc(enum asi_dcp_h17g_format format)
+{
+    /* Wire values match Linux drivers/gpu/drm/apple/iomfb_plane.h. */
+    switch (format) {
+    case ASI_DCP_H17G_FORMAT_L10R:
+        return UINT32_C(0x6c313072); /* 'r01l' */
+    case ASI_DCP_H17G_FORMAT_NV12:
+        return UINT32_C(0x34323076); /* 'v024' */
+    case ASI_DCP_H17G_FORMAT_NV12_FULL:
+        return UINT32_C(0x34323066); /* 'f024' */
+    case ASI_DCP_H17G_FORMAT_P010:
+        return UINT32_C(0x78343230); /* '024x' */
+    case ASI_DCP_H17G_FORMAT_P010_FULL:
+        return UINT32_C(0x78663230); /* '02fx' */
+    case ASI_DCP_H17G_FORMAT_BGRA8:
+    default:
+        return UINT32_C(0x42475241); /* 'ARGB' */
+    }
+}
+
+/* One struct dcp_plane_info of a linear surface: one pixel per element. */
+static void v27_h17g_plane_write(uint8_t *p, uint32_t width, uint32_t height,
+                                 uint32_t offset, uint32_t stride,
+                                 uint16_t element_bytes)
+{
+    put32(p, width);
+    put32(p + 4, height);
+    put32(p + 8, offset);     /* base */
+    put32(p + 12, offset);
+    put32(p + 16, stride);
+    put32(p + 20, stride * height);
+    v27_put16(p + 24, element_bytes); /* tile_size */
+    p[26] = 1;                /* tile_w */
+    p[27] = 1;                /* tile_h */
+}
+
 static void v27_h17g_surface_write(uint8_t *p, const struct asi_dcp_h17g_surface *s)
 {
+    const bool video = asi_dcp_h17g_format_is_video(s->format);
+    const uint16_t element = (uint16_t)asi_dcp_h17g_format_bytes(s->format);
     uint32_t bytes = s->stride * s->height;
-    uint32_t fourcc = s->format == ASI_DCP_H17G_FORMAT_L10R
-                          ? UINT32_C(0x6c313072) /* 'r01l' */
-                          : UINT32_C(0x42475241); /* 'ARGB' */
     uint8_t colorspace;
     uint8_t xfer;
 
     /* Wire values match Linux drivers/gpu/drm/apple/iomfb_plane.h:
-     * 12 = DCP_COLORSPACE_P3_D65, 9 = DCP_COLORSPACE_BT2020, 2 = BT709. */
+     * 12 = DCP_COLORSPACE_P3_D65, 9 = DCP_COLORSPACE_BT2020, 2 = BT709,
+     * 1 = BT601. */
     switch (s->colorspace) {
     case ASI_DCP_H17G_COLORSPACE_BT2020:
         colorspace = 9u;
         break;
     case ASI_DCP_H17G_COLORSPACE_BT709:
         colorspace = 2u;
+        break;
+    case ASI_DCP_H17G_COLORSPACE_BT601:
+        colorspace = 1u;
         break;
     case ASI_DCP_H17G_COLORSPACE_P3_D65:
     case ASI_DCP_H17G_COLORSPACE_UNSPECIFIED:
@@ -310,6 +352,12 @@ static void v27_h17g_surface_write(uint8_t *p, const struct asi_dcp_h17g_surface
     case ASI_DCP_H17G_XFER_LINEAR:
         xfer = 8u;  /* DCP_XFER_FUNC_LINEAR */
         break;
+    case ASI_DCP_H17G_XFER_BT601:
+        xfer = 1u;  /* DCP_XFER_FUNC_BT601 */
+        break;
+    case ASI_DCP_H17G_XFER_BT1886:
+        xfer = 2u;  /* DCP_XFER_FUNC_BT1886 */
+        break;
     case ASI_DCP_H17G_XFER_SRGB:
     default:
         xfer = 13u; /* DCP_XFER_FUNC_SDR */
@@ -317,34 +365,94 @@ static void v27_h17g_surface_write(uint8_t *p, const struct asi_dcp_h17g_surface
     }
 
     /* Unshifted v27 struct dcp_surface (0x22c bytes), with fw27 element
-     * geometry (pix_size = tile_size = 4 B/px, has_compr_info = 0 for linear).
+     * geometry (pix_size = tile_size = bytes per element, has_compr_info = 0
+     * for linear).
      * Primary X8R8G8B8/X2R10G10B10 planes use premultiplied blending over black
      * so A=0 pixels scan out cleanly; straight-alpha cursor planes set
      * straight_alpha=1 so DCP blends anti-aliased edges by coverage without
-     * additive halos. */
+     * additive halos. Video has no alpha and keeps the flag, as Linux does. */
     p[2] = (uint8_t)(s->straight_alpha ? 0u : 1u); /* is_premultiplied */
-    put32(p + 3, 1);          /* plane_cnt */
-    put32(p + 7, 1);          /* plane_cnt2 */
-    put32(p + 11, fourcc);    /* format */
+    put32(p + 3, video ? 2u : 1u);  /* plane_cnt */
+    put32(p + 7, video ? 2u : 1u);  /* plane_cnt2 */
+    put32(p + 11, v27_h17g_fourcc(s->format));
     p[19] = xfer;             /* DCP_XFER_FUNC_* */
-    p[20] = colorspace;       /* DCP_COLORSPACE_* (12=P3_D65, 9=BT2020, 2=BT709) */
+    p[20] = colorspace;       /* DCP_COLORSPACE_* */
     put32(p + 21, s->stride);
-    v27_put16(p + 25, 4);     /* pix_size = 4 B/px */
+    v27_put16(p + 25, element); /* pix_size */
     p[27] = 1;                /* pel_w */
     p[28] = 1;                /* pel_h */
     put32(p + 33, s->width);
     put32(p + 37, s->height);
-    put32(p + 41, bytes);
     put64(p + 81, 1);         /* has_comp */
-    put32(p + 89, s->width);  /* planes[0] at +0x59 */
-    put32(p + 93, s->height);
-    put32(p + 105, s->stride);
-    put32(p + 109, bytes);
-    v27_put16(p + 113, 4);    /* tile_size = 4 B/elem */
-    p[115] = 1;               /* tile_w */
-    p[116] = 1;               /* tile_h */
+    v27_h17g_plane_write(p + 89, s->width, s->height, 0, s->stride, element);
+    if (video) {
+        /* The chroma element is one Cb/Cr pair. */
+        v27_h17g_plane_write(p + 89 + V27_PLANE_INFO_SIZE, s->width / 2u,
+                             s->height / 2u, s->chroma_offset, s->stride,
+                             (uint16_t)(element * 2u));
+        bytes += s->stride * (s->height / 2u);
+    }
+    put32(p + 41, bytes);     /* buf_size: the planes, without any gap */
     put64(p + 329, 1);        /* has_planes */
     put64(p + 493, 0);        /* has_compr_info = 0 (linear uncompressed) */
+}
+
+uint64_t asi_dcp_v27_h17g_surface_extent(const struct asi_dcp_h17g_surface *s)
+{
+    uint64_t bytes;
+
+    if (!s || (unsigned int)s->format >= (unsigned int)ASI_DCP_H17G_FORMAT_COUNT ||
+        s->width == 0 || s->height == 0 ||
+        s->width > 16384u || s->height > 16384u || (s->stride & 63u) != 0 ||
+        (uint64_t)s->width * asi_dcp_h17g_format_bytes(s->format) > s->stride)
+        return 0;
+    bytes = (uint64_t)s->stride * s->height;
+    if (asi_dcp_h17g_format_is_video(s->format)) {
+        /* Chroma has half the size in both directions and must not overlap
+         * the luma rows. */
+        if (((s->width | s->height) & 1u) != 0 ||
+            (s->chroma_offset & 63u) != 0 || s->chroma_offset < bytes)
+            return 0;
+        bytes = (uint64_t)s->chroma_offset + (uint64_t)s->stride * (s->height / 2u);
+    }
+    return bytes <= UINT32_MAX ? bytes : 0;
+}
+
+bool asi_dcp_v27_h17g_plane_valid(const struct asi_dcp_h17g_plane *plane)
+{
+    const uint64_t dma_limit = UINT64_C(1) << 42;
+    const struct asi_dcp_h17g_surface *f;
+    const struct asi_dcp_h17g_rect *src, *dst;
+    uint64_t bytes;
+
+    if (!plane || !plane->present)
+        return false;
+    f = &plane->surface;
+    src = &plane->src;
+    dst = &plane->dst;
+    bytes = asi_dcp_v27_h17g_surface_extent(f);
+    if (bytes == 0 || bytes > f->mapped_size ||
+        f->iova == 0 || (f->iova & 63u) != 0 ||
+        f->iova >= dma_limit || bytes > dma_limit - f->iova ||
+        src->width == 0 || src->height == 0 ||
+        dst->width == 0 || dst->height == 0 ||
+        (uint64_t)src->x + src->width > f->width ||
+        (uint64_t)src->y + src->height > f->height ||
+        (uint64_t)src->width >
+            (uint64_t)dst->width * ASI_DCP_H17G_MAX_DOWNSCALE ||
+        (uint64_t)dst->width >
+            (uint64_t)src->width * ASI_DCP_H17G_MAX_UPSCALE ||
+        (uint64_t)src->height >
+            (uint64_t)dst->height * ASI_DCP_H17G_MAX_DOWNSCALE ||
+        (uint64_t)dst->height >
+            (uint64_t)src->height * ASI_DCP_H17G_MAX_UPSCALE)
+        return false;
+    /* A video picture starts and ends on a whole chroma sample and shows at
+     * least the number of pixels DCP needs for a layer. */
+    return !asi_dcp_h17g_format_is_video(f->format) ||
+           (((src->x | src->y | src->width | src->height) & 1u) == 0 &&
+            dst->width >= ASI_DCP_H17G_LAYER_MIN_PIXELS &&
+            dst->height >= ASI_DCP_H17G_LAYER_MIN_PIXELS);
 }
 
 /* Exact IEEE 754 binary64 nearest num / den, for small positive integers
@@ -415,7 +523,6 @@ static int v27_swap_pack_h17g_common(void *out, size_t size,
                                      bool v27_3)
 {
     uint8_t *p = out;
-    const uint64_t dma_limit = UINT64_C(1) << 42;
     const size_t wire_size = v27_3 ? ASI_DCP_V27_3_SWAP_SIZE : ASI_DCP_V27_SWAP_SIZE;
     const size_t s_hdr = v27_3 ? 0x40u : 0u;
     const size_t s_bl = v27_3 ? 0x60u : 0u;
@@ -436,27 +543,9 @@ static int v27_swap_pack_h17g_common(void *out, size_t size,
          swap->brightness_nits > swap->brightness_max_nits))
         return ASI_DCP_V27_ERR_RANGE;
     for (unsigned int i = 0; i < 4; ++i) {
-        const struct asi_dcp_h17g_plane *s = &swap->planes[i];
-        uint64_t bytes;
-        if (!s->present)
-            continue;
-        bytes = (uint64_t)s->surface.stride * s->surface.height;
-        if (!(swap->enabled & (UINT32_C(1) << i)) ||
-            s->surface.width == 0 || s->surface.height == 0 ||
-            s->surface.width > 16384u || s->surface.height > 16384u ||
-            (s->surface.stride & 63u) != 0 ||
-            (uint64_t)s->surface.width * 4u > s->surface.stride ||
-            bytes > UINT32_MAX || bytes > s->surface.mapped_size ||
-            s->surface.iova == 0 || (s->surface.iova & 63u) != 0 ||
-            s->surface.iova >= dma_limit || bytes > dma_limit - s->surface.iova ||
-            s->src.width == 0 || s->src.height == 0 ||
-            s->dst.width == 0 || s->dst.height == 0 ||
-            (uint64_t)s->src.x + s->src.width > s->surface.width ||
-            (uint64_t)s->src.y + s->src.height > s->surface.height ||
-            (uint64_t)s->src.width > (uint64_t)s->dst.width * 2u ||
-            (uint64_t)s->dst.width > (uint64_t)s->src.width * 4u ||
-            (uint64_t)s->src.height > (uint64_t)s->dst.height * 2u ||
-            (uint64_t)s->dst.height > (uint64_t)s->src.height * 4u)
+        if (swap->planes[i].present &&
+            (!(swap->enabled & (UINT32_C(1) << i)) ||
+             !asi_dcp_v27_h17g_plane_valid(&swap->planes[i])))
             return ASI_DCP_V27_ERR_RANGE;
     }
 

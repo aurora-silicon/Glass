@@ -15,10 +15,11 @@
 #define APPLE_USB4_TAG '4BsU'
 
 /* Adaptive hotplug / link management poll cadences (one-shot self-rearming timer) */
-#define APPLE_USB4_POLL_FAST_MS      200u   /* active bring-up / XDomain / TBIP login */
-#define APPLE_USB4_POLL_ACTIVE_MS    500u   /* steady-state tunnels / connected TBIP */
+#define APPLE_USB4_POLL_BURST_MS     50u    /* follow-up after XDomain/TBIP Ring 0 RX burst */
+#define APPLE_USB4_POLL_FAST_MS      200u   /* active bring-up / XDomain / TBIP */
+#define APPLE_USB4_POLL_ACTIVE_MS    500u   /* steady-state downstream tunnels (TUNNELS_UP) */
 #define APPLE_USB4_POLL_IDLE_MS      1000u  /* all ports OFF / idle hotplug watch */
-#define APPLE_USB4_POLL_COALESCE_MS  50u    /* WDF timer coalescing tolerance */
+#define APPLE_USB4_POLL_COALESCE_MS  20u    /* WDF timer coalescing tolerance */
 
 /* Apple DART page size & NHI control/data ring sizes */
 #define USB4_DART_PAGE_SIZE      0x4000u  /* 16 KiB */
@@ -195,6 +196,7 @@ typedef struct _APPLE_USB4_PORT_STATE {
     uint8_t         PeerPcieUpPort;
     uint8_t         PeerDpOutCount;
     uint8_t         PeerDpOutPorts[4];
+    uint32_t        LocalDomainUuid[4];
     uint32_t        PeerUuid[4];
 
     uint32_t        Usb3TunnelActive;
@@ -283,6 +285,8 @@ typedef struct _APPLE_USB4_PORT_STATE {
     uint32_t        XDomainPeerPropsLen;
     uint32_t        XDomainPeerProps[512];
     uint32_t        XDomainPropsRetries;
+    uint32_t        XDomainPropGen;
+    BOOLEAN         XDomainRxActivity;
     BOOLEAN         PeerHasNetwork;
     uint32_t        PeerPrtcstns;
 
@@ -296,6 +300,7 @@ typedef struct _APPLE_USB4_PORT_STATE {
     BOOLEAN         TbIpLoginSent;
     BOOLEAN         TbIpLoginReceived;
     uint64_t        LastTbIpLoginUs;
+    uint64_t        TbIpHalfOpenSinceUs;
     uint64_t        LastXdpPropsReqUs;
     uint32_t        TbIpLoginRxCount;
     uint32_t        TbIpLoginRespRxCount;
@@ -373,6 +378,7 @@ typedef struct _APPLE_USB4_DEVICE_CONTEXT {
     const APPLE_USB4_SOC_PROFILE *Profile;
     uint32_t          ChipId;
     uint32_t          BoardId;
+    uint32_t          LocalDomainUuid[4];
     uint32_t          GuestPortMask;
     uint32_t          ProxyUsb4PortMask;
     uint32_t          HandoffSections;

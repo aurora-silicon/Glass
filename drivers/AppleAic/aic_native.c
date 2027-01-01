@@ -79,7 +79,8 @@ static int from_aic2(const struct ntasi_aic2_csrt_v1 *csrt,
 {
     struct ntasi_aic2_layout source;
 
-    if (ntasi_aic2_layout_from_csrt(csrt, &source) != NTASI_AIC2_OK)
+    if (ntasi_aic2_layout_from_csrt(csrt, &source) != NTASI_AIC2_OK ||
+        source.main_cpu_count > 64)
         return NTASI_AIC_NATIVE_ERR_ABI;
     *firmware = (struct ntasi_aic_native_firmware){
         .generation = NTASI_AIC_GENERATION_2,
@@ -133,7 +134,7 @@ static int from_aic3(const struct ntasi_aic3_csrt_v1 *csrt,
     uint32_t cpu_count = csrt->reserved[0];
 
     if (ntasi_aic3_layout_from_csrt(csrt, &source) != NTASI_AIC3_OK ||
-        cpu_count == 0 || cpu_count > 32)
+        cpu_count == 0 || cpu_count > 64)
         return NTASI_AIC_NATIVE_ERR_ABI;
     *firmware = (struct ntasi_aic_native_firmware){
         .generation = NTASI_AIC_GENERATION_3,
@@ -340,6 +341,8 @@ int ntasi_aic_native_begin_event(
             result->flat_irq = NTASI_AIC_LINE_TIMER_PHYS; break;
         case NTASI_AIC_FIQ_GUEST_VIRT:
             result->flat_irq = NTASI_AIC_LINE_TIMER_VIRT; break;
+        case NTASI_AIC_FIQ_CPU_PMU_E:
+            result->flat_irq = NTASI_AIC_LINE_CPU_PMU_E; break;
         case NTASI_AIC_FIQ_CPU_PMU_P:
             result->flat_irq = NTASI_AIC_LINE_CPU_PMU; break;
         default: return NTASI_AIC_NATIVE_ERR_EVENT;
@@ -367,16 +370,27 @@ int ntasi_aic_native_begin_event(
     die = raw_event >> 24;
     irq = (uint16_t)raw_event;
     if (type != NTASI_AIC_EVENT_TYPE_HW ||
-        ntasi_aic_native_decode_irq(layout, die * layout->max_irq + irq,
-                                    &die, &irq) != NTASI_AIC_NATIVE_OK)
+        die >= layout->nr_die || irq >= layout->nr_irq)
         return NTASI_AIC_NATIVE_ERR_EVENT;
-    if (active->valid)
-        return NTASI_AIC_NATIVE_ERR_ACTIVE;
-    *active = (struct ntasi_aic_native_active_event){
-        .raw_event = raw_event,
-        .flat_irq = die * layout->max_irq + irq,
-        .valid = true,
-    };
+    {
+        uint64_t flat_irq = (uint64_t)die * (uint64_t)layout->max_irq + irq;
+        uint32_t decoded_die;
+        uint32_t decoded_irq;
+
+        if (flat_irq > UINT32_MAX ||
+            ntasi_aic_native_decode_irq(layout, (uint32_t)flat_irq,
+                                        &decoded_die, &decoded_irq) !=
+                NTASI_AIC_NATIVE_OK ||
+            decoded_die != die || decoded_irq != irq)
+            return NTASI_AIC_NATIVE_ERR_EVENT;
+        if (active->valid)
+            return NTASI_AIC_NATIVE_ERR_ACTIVE;
+        *active = (struct ntasi_aic_native_active_event){
+            .raw_event = raw_event,
+            .flat_irq = (uint32_t)flat_irq,
+            .valid = true,
+        };
+    }
     result->kind = NTASI_AIC_NATIVE_BEGIN_LINE;
     result->flat_irq = active->flat_irq;
     return NTASI_AIC_NATIVE_OK;

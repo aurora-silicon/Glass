@@ -89,7 +89,7 @@ NTSTATUS WifiWdiEncodeLinkState(const CEN_WDI_LINK_STATE *L, USHORT PortId, ULON
 NTSTATUS WifiWdiEncodeDisassociation(const UCHAR Peer[6], ULONG Reason, USHORT PortId, ULONG PeerVersion,
                                      UCHAR **Message, ULONG *Length);
 NTSTATUS WifiWdiEncodeStatistics(const CEN_WDI_STATISTICS *S, ULONG PeerVersion, UCHAR **Message, ULONG *Length);
-NTSTATUS WifiWdiEncodeAutoPowerSave(ULONG PeerVersion, UCHAR **Message, ULONG *Length);
+NTSTATUS WifiWdiEncodeAutoPowerSave(ULONG PeerVersion, BOOLEAN Enabled, UCHAR **Message, ULONG *Length);
 NTSTATUS WifiWdiEncodeRadioStatus(BOOLEAN On, ULONG PeerVersion, UCHAR **Message, ULONG *Length);
 /* Generates a task-completion indication with no parameters (radio state,
  * connect, disconnect and dot11 reset completions) and stamps the M1's

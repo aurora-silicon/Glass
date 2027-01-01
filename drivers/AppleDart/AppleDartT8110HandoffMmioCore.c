@@ -220,16 +220,18 @@ int ntasi_dart_t8110_handoff_invalidate_range(
     return wait_idle(io, poll_attempts, poll_reads);
 }
 
-int ntasi_dart_t8020_handoff_attach(
+static int dart_t8020_family_handoff_attach(
     struct ntasi_dart_t8110_handoff_snapshot *snapshot,
-    const struct ntasi_dart_t8110_handoff_mmio_io *io, uint32_t sid)
+    const struct ntasi_dart_t8110_handoff_mmio_io *io, uint32_t sid,
+    uint8_t pa_width)
 {
     uint32_t page_shift;
     uint32_t tcr_offset;
     uint32_t ttbr_offset;
 
     if (snapshot == NULL || io == NULL || io->read32 == NULL ||
-        sid > NTASI_DART_T8020_HANDOFF_MAX_SID) {
+        sid > NTASI_DART_T8020_HANDOFF_MAX_SID ||
+        pa_width < NTASI_DART_T8110_HANDOFF_PAGE_SHIFT || pa_width > 63u) {
         return NTASI_DART_T8110_HANDOFF_MMIO_ERR_ARGUMENT;
     }
     memset(snapshot, 0, sizeof(*snapshot));
@@ -272,14 +274,30 @@ int ntasi_dart_t8020_handoff_attach(
     if (snapshot->root_physical == 0 ||
         (snapshot->root_physical &
          ((UINT64_C(1) << NTASI_DART_T8110_HANDOFF_PAGE_SHIFT) - 1u)) != 0 ||
-        (snapshot->root_physical >> NTASI_DART_T8020_HANDOFF_PA_WIDTH) != 0) {
+        (snapshot->root_physical >> pa_width) != 0) {
         return NTASI_DART_T8110_HANDOFF_MMIO_ERR_RANGE;
     }
     snapshot->sid_count = NTASI_DART_T8020_HANDOFF_SID_COUNT;
     snapshot->sid = (uint8_t)sid;
-    snapshot->pa_width = NTASI_DART_T8020_HANDOFF_PA_WIDTH;
+    snapshot->pa_width = pa_width;
     snapshot->valid = 1;
     return NTASI_DART_T8110_HANDOFF_MMIO_OK;
+}
+
+int ntasi_dart_t8020_handoff_attach(
+    struct ntasi_dart_t8110_handoff_snapshot *snapshot,
+    const struct ntasi_dart_t8110_handoff_mmio_io *io, uint32_t sid)
+{
+    return dart_t8020_family_handoff_attach(
+        snapshot, io, sid, NTASI_DART_T8020_HANDOFF_PA_WIDTH);
+}
+
+int ntasi_dart_t6000_handoff_attach(
+    struct ntasi_dart_t8110_handoff_snapshot *snapshot,
+    const struct ntasi_dart_t8110_handoff_mmio_io *io, uint32_t sid)
+{
+    return dart_t8020_family_handoff_attach(
+        snapshot, io, sid, NTASI_DART_T6000_HANDOFF_PA_WIDTH);
 }
 
 int ntasi_dart_t8020_handoff_invalidate(

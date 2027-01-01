@@ -364,3 +364,196 @@ int agxw_standard_cpu_busy(const struct agxw_standard_ready_facts *facts, int sn
         return facts->write_refs - facts->quarantined_refs > 0 || facts->quarantined_refs > 0;
     return facts->gpu_active || facts->submission_refs != 0 || facts->read_mapping_refs != 0;
 }
+
+uint32_t agxw_compute_g17_primary_pool_pages(
+    uint32_t width,
+    uint32_t height,
+    uint32_t gpu_gen,
+    uint32_t chip_id,
+    uint64_t ram_bytes)
+{
+    const uint64_t kLowRamMax = UINT64_C(10) << 30;
+    const uint64_t kMidHighRam = UINT64_C(22) << 30;
+    const uint64_t kHighRam = UINT64_C(30) << 30;
+    const uint64_t kLowRamCapPages = UINT64_C(12288);
+    const uint32_t kMaxDim = 16384u;
+    int is_pro = ((chip_id & 0xF000u) == 0x6000u);
+    uint64_t frame_bytes;
+    uint64_t frame_pages;
+    uint64_t target_frames;
+    uint64_t needed_pages;
+    uint64_t rounded_pages;
+
+    if (width == 0u || height == 0u) {
+        if (is_pro) {
+            width = 3456u;
+            height = 2234u;
+        } else if (gpu_gen >= 18u) {
+            width = 3024u;
+            height = 1964u;
+        } else {
+            width = 2560u;
+            height = 1664u;
+        }
+    }
+    if (width > kMaxDim)
+        width = kMaxDim;
+    if (height > kMaxDim)
+        height = kMaxDim;
+
+    frame_bytes = (uint64_t)width * (uint64_t)height * UINT64_C(4);
+    frame_pages =
+        (frame_bytes + (uint64_t)AGXW_G17_PRIMARY_POOL_PAGE_BYTES - 1u) /
+        (uint64_t)AGXW_G17_PRIMARY_POOL_PAGE_BYTES;
+    if (frame_pages == 0u)
+        frame_pages = 1u;
+
+    if (ram_bytes != 0u && ram_bytes <= kLowRamMax) {
+        target_frames = 4u;
+    } else if (is_pro) {
+        target_frames = 15u;
+    } else if (gpu_gen >= 18u) {
+        target_frames = 10u;
+    } else {
+        target_frames = 7u;
+    }
+
+    needed_pages = frame_pages * target_frames;
+    rounded_pages =
+        ((needed_pages + (uint64_t)AGXW_G17_PRIMARY_POOL_STEP_PAGES - 1u) /
+         (uint64_t)AGXW_G17_PRIMARY_POOL_STEP_PAGES) *
+        (uint64_t)AGXW_G17_PRIMARY_POOL_STEP_PAGES;
+
+    if (ram_bytes >= kMidHighRam) {
+        rounded_pages += (uint64_t)AGXW_G17_PRIMARY_POOL_STEP_PAGES;
+    }
+    if (ram_bytes >= kHighRam) {
+        uint64_t high_floor = is_pro
+            ? (uint64_t)AGXW_G17_PRIMARY_POOL_MAX_PAGES
+            : UINT64_C(16384);
+        if (rounded_pages < high_floor)
+            rounded_pages = high_floor;
+    }
+
+    if (ram_bytes != 0u && ram_bytes <= kLowRamMax &&
+        rounded_pages > kLowRamCapPages) {
+        rounded_pages = kLowRamCapPages;
+    }
+    if (rounded_pages < (uint64_t)AGXW_G17_PRIMARY_POOL_MIN_PAGES)
+        rounded_pages = (uint64_t)AGXW_G17_PRIMARY_POOL_MIN_PAGES;
+    if (rounded_pages > (uint64_t)AGXW_G17_PRIMARY_POOL_MAX_PAGES)
+        rounded_pages = (uint64_t)AGXW_G17_PRIMARY_POOL_MAX_PAGES;
+    return (uint32_t)rounded_pages;
+}
+
+int agxw_plan_g17_primary_pool_handover(
+    uint32_t desired_desktop_pages,
+    int video_enabled,
+    uint32_t handover_chunks,
+    uint32_t handover_slot_chunks,
+    uint32_t max_total_chunks,
+    uint32_t video_pages,
+    uint32_t expected_slot_chunks,
+    struct agxw_g17_primary_pool_plan *out_plan)
+{
+    const uint32_t min_desktop_chunks =
+        AGXW_G17_PRIMARY_POOL_MIN_PAGES / AGXW_G17_PRIMARY_POOL_CHUNK_PAGES;
+    const uint32_t max_desktop_chunks =
+        AGXW_G17_PRIMARY_POOL_MAX_PAGES / AGXW_G17_PRIMARY_POOL_CHUNK_PAGES;
+    uint32_t desktop_chunks;
+    uint32_t video_chunks;
+    uint32_t total_chunks;
+
+    if (out_plan == NULL)
+        return -1;
+    out_plan->desktop_chunks = 0u;
+    out_plan->video_chunks = 0u;
+    out_plan->total_chunks = 0u;
+    out_plan->given_count = 0u;
+    out_plan->adopt_handover = 0u;
+    out_plan->adopt_slots = 0u;
+
+    if (max_total_chunks < min_desktop_chunks ||
+        (desired_desktop_pages % AGXW_G17_PRIMARY_POOL_CHUNK_PAGES) != 0u ||
+        (video_pages % AGXW_G17_PRIMARY_POOL_CHUNK_PAGES) != 0u)
+        return -1;
+
+    desktop_chunks = desired_desktop_pages / AGXW_G17_PRIMARY_POOL_CHUNK_PAGES;
+    if (desktop_chunks < min_desktop_chunks)
+        desktop_chunks = min_desktop_chunks;
+    if (desktop_chunks > max_desktop_chunks)
+        desktop_chunks = max_desktop_chunks;
+
+    video_chunks = video_enabled ? (video_pages / AGXW_G17_PRIMARY_POOL_CHUNK_PAGES) : 0u;
+    if (desktop_chunks > max_total_chunks ||
+        video_chunks > max_total_chunks - desktop_chunks)
+        return -1;
+    total_chunks = desktop_chunks + video_chunks;
+
+    out_plan->desktop_chunks = desktop_chunks;
+    out_plan->video_chunks = video_chunks;
+    out_plan->total_chunks = total_chunks;
+
+    if (handover_chunks > 0u && handover_chunks <= max_total_chunks) {
+        out_plan->adopt_handover = 1u;
+        out_plan->given_count = handover_chunks;
+        out_plan->adopt_slots =
+            (expected_slot_chunks != 0u && handover_slot_chunks == expected_slot_chunks)
+                ? 1u
+                : 0u;
+        if (handover_chunks > total_chunks) {
+            /* Never orphan handed-over chunks on shrink or downgrade. */
+            out_plan->total_chunks = handover_chunks;
+            if (video_chunks != 0u &&
+                handover_chunks >= min_desktop_chunks + video_chunks) {
+                out_plan->desktop_chunks = handover_chunks - video_chunks;
+                out_plan->video_chunks = video_chunks;
+            } else {
+                out_plan->desktop_chunks = handover_chunks;
+                out_plan->video_chunks = 0u;
+            }
+        }
+    }
+    return 0;
+}
+
+int agxw_g17_primary_pool_handle_alloc_oom(
+    uint32_t failed_chunk,
+    uint32_t desktop_chunks,
+    uint32_t given_count,
+    uint32_t *total_chunks,
+    uint32_t *video_chunks,
+    uint32_t *free_from_chunk)
+{
+    const uint32_t min_desktop_chunks =
+        AGXW_G17_PRIMARY_POOL_MIN_PAGES / AGXW_G17_PRIMARY_POOL_CHUNK_PAGES;
+
+    if (total_chunks == NULL || video_chunks == NULL || free_from_chunk == NULL)
+        return 0;
+    /* A NULL pointer inside the handed-over prefix is never recoverable. */
+    if (failed_chunk < given_count)
+        return 0;
+
+    if (failed_chunk >= desktop_chunks) {
+        /* Desktop already satisfied; drop only the video-share growth while
+         * preserving every handed-over chunk. */
+        uint32_t keep_chunks =
+            (given_count > desktop_chunks) ? given_count : desktop_chunks;
+        *free_from_chunk = keep_chunks;
+        *total_chunks = keep_chunks;
+        *video_chunks = 0u;
+        return 1;
+    }
+
+    if (given_count >= min_desktop_chunks) {
+        /* Growing past a valid handed-over pool OOM'd under fragmented RAM:
+         * keep all handed-over chunks as the desktop pool instead of failing
+         * StartDevice. */
+        *free_from_chunk = given_count;
+        *total_chunks = given_count;
+        *video_chunks = 0u;
+        return 1;
+    }
+
+    return 0;
+}

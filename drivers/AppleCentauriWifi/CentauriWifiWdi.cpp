@@ -453,13 +453,13 @@ extern "C" NTSTATUS WifiWdiEncodeStatistics(const CEN_WDI_STATISTICS *S, ULONG P
     return Finish(status, 0, Message);
 }
 
-extern "C" NTSTATUS WifiWdiEncodeAutoPowerSave(ULONG PeerVersion, UCHAR **Message, ULONG *Length) {
+extern "C" NTSTATUS WifiWdiEncodeAutoPowerSave(ULONG PeerVersion, BOOLEAN Enabled, UCHAR **Message, ULONG *Length) {
     if (!Message || !Length || !PeerOk(PeerVersion))
         return STATUS_INVALID_PARAMETER;
     WDI_GET_AUTO_POWER_SAVE_RESULTS r;
     TLV_CONTEXT context = {0, PeerVersion};
     RtlZeroMemory(&r.AutoPowerSaveParameters, sizeof(r.AutoPowerSaveParameters));
-    r.AutoPowerSaveParameters.EnableAutoPSM = 0; /* power save is disabled at radio start (command 7 mode 3) */
+    r.AutoPowerSaveParameters.EnableAutoPSM = Enabled ? 1 : 0;
     r.AutoPowerSaveParameters.BeaconInterval = 102;
     r.AutoPowerSaveParameters.ListenInterval = 1;
     r.AutoPowerSaveParameters.ListenIntervalInDx = 255;

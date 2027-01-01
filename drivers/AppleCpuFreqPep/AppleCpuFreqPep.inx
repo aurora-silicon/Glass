@@ -1,0 +1,49 @@
+; SPDX-License-Identifier: MIT
+;
+; Unified Windows 11 ARM64 Primitive Driver INF for AppleCpuFreqPep.sys
+; (multi-SoC Apple Silicon M1-M6 boot-start Power Engine Plug-in).
+;
+; AppleCpuFreqPep registers via PoFxRegisterPlugin during early boot
+; (StartType = 0, LoadOrderGroup = Base) with no PnP device node, so it uses
+; an architecture-decorated Primitive INF ([DefaultInstall.NT$ARCH$]) without
+; [Manufacturer] or [DefaultUninstall] sections.
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = System
+ClassGuid = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider = %ProviderName%
+DriverVer = 01/01/2027,1.0.0.1
+CatalogFile = AppleCpuFreqPep.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleCpuFreqPep.sys = 1,,
+
+[DefaultInstall.NT$ARCH$]
+CopyFiles = DriverCopyFiles
+
+[DriverCopyFiles]
+AppleCpuFreqPep.sys
+
+[DefaultInstall.NT$ARCH$.Services]
+AddService = AppleCpuFreqPep, 0x00000000, AppleCpuFreqPep_Service
+
+[AppleCpuFreqPep_Service]
+DisplayName = %AppleCpuFreqPep.ServiceDesc%
+ServiceType = 1
+StartType = 0
+ErrorControl = 1
+LoadOrderGroup = Base
+ServiceBinary = %12%\AppleCpuFreqPep.sys
+
+[Strings]
+ProviderName = "Aurora Silicon"
+DiskName = "Aurora Silicon Apple Silicon CPU Frequency & Power PEP"
+AppleCpuFreqPep.ServiceDesc = "Apple Silicon CPU Frequency and Power Management PEP"

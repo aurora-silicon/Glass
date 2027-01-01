@@ -284,14 +284,35 @@ static NTSTATUS AppleIspT6050MapResources(_Inout_ PNTASI_ISP_DEVICE Device,
         }
     }
 
-    s->Coproc  = AppleIspDirectMapPhys(NTASI_ISP_T6050_COPROC_PA, NTASI_ISP_T6050_COPROC_LEN);
+    ULONGLONG coprocPa = NTASI_ISP_T6050_COPROC_PA;
+    ULONGLONG pmgrPa   = NTASI_ISP_T6050_PMGR_PA;
+    ULONGLONG dart0Pa  = NTASI_ISP_T6050_DART0_PA;
+    ULONGLONG dart1Pa  = NTASI_ISP_T6050_DART1_PA;
+    ULONGLONG dart2Pa  = NTASI_ISP_T6050_DART2_PA;
+    ULONGLONG dapfPa   = NTASI_ISP_T6050_DAPF_PA;
+
+    if (s->HasAdtMmio) {
+        if ((s->AdtMmio.ValidMask & APPLE_ISP_ADT_RES_COPROC) != 0u)
+            coprocPa = s->AdtMmio.IspCoprocPa;
+        if ((s->AdtMmio.ValidMask & APPLE_ISP_ADT_RES_PMGR) != 0u)
+            pmgrPa = s->AdtMmio.PmgrPa;
+        if ((s->AdtMmio.ValidMask & APPLE_ISP_ADT_RES_DARTS) != 0u) {
+            dart0Pa = s->AdtMmio.DartPa[0];
+            dart1Pa = s->AdtMmio.DartPa[1];
+            dart2Pa = s->AdtMmio.DartPa[2];
+        }
+        if ((s->AdtMmio.ValidMask & APPLE_ISP_ADT_RES_DAPF) != 0u)
+            dapfPa = s->AdtMmio.DapfPa;
+    }
+
+    s->Coproc  = AppleIspDirectMapPhys(coprocPa, NTASI_ISP_T6050_COPROC_LEN);
     s->Mbox    = AppleIspDirectMapPhys(NTASI_ISP_T6050_MBOX_PA,   NTASI_ISP_T6050_MBOX_LEN);
     s->Wdt     = AppleIspDirectMapPhys(NTASI_ISP_T6050_WDT_PA,    NTASI_ISP_T6050_WDT_LEN);
-    s->Pmgr    = AppleIspDirectMapPhys(NTASI_ISP_T6050_PMGR_PA,   NTASI_ISP_T6050_PMGR_LEN);
-    s->Dart[0] = AppleIspDirectMapPhys(NTASI_ISP_T6050_DART0_PA,  NTASI_ISP_T6050_DART_LEN);
-    s->Dart[1] = AppleIspDirectMapPhys(NTASI_ISP_T6050_DART1_PA,  NTASI_ISP_T6050_DART_LEN);
-    s->Dart[2] = AppleIspDirectMapPhys(NTASI_ISP_T6050_DART2_PA,  NTASI_ISP_T6050_DART_LEN);
-    s->Dapf    = AppleIspDirectMapPhys(NTASI_ISP_T6050_DAPF_PA,   NTASI_ISP_T6050_DAPF_LEN);
+    s->Pmgr    = AppleIspDirectMapPhys(pmgrPa,   NTASI_ISP_T6050_PMGR_LEN);
+    s->Dart[0] = AppleIspDirectMapPhys(dart0Pa,  NTASI_ISP_T6050_DART_LEN);
+    s->Dart[1] = AppleIspDirectMapPhys(dart1Pa,  NTASI_ISP_T6050_DART_LEN);
+    s->Dart[2] = AppleIspDirectMapPhys(dart2Pa,  NTASI_ISP_T6050_DART_LEN);
+    s->Dapf    = AppleIspDirectMapPhys(dapfPa,   NTASI_ISP_T6050_DAPF_LEN);
 
     if (!s->Coproc || !s->Mbox || !s->Wdt || !s->Pmgr ||
         !s->Dart[0] || !s->Dart[1] || !s->Dart[2] || !s->Dapf) {

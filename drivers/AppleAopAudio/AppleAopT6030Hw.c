@@ -21,6 +21,7 @@
  */
 
 #include "AppleAopAudio.h"
+#include "AppleAopBootCore.h"
 #include "AppleAopT6030.h"
 #include "../../common/adt/AppleAdtWin.h"
 
@@ -152,7 +153,27 @@ static VOID T6030SleepMs(ULONG Ms)
     (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
 }
 
-static VOID T6030PublishStatusRegistry(PNTASI_AOP_T6030_STATE State)
+static ULONGLONG T6030NowMs(VOID)
+{
+    return KeQueryInterruptTime() / 10000ULL;
+}
+
+/*
+ * KeDelayExecutionThread rounds short sleeps up to the 15.625 ms Windows timer
+ * tick, turning 2 ms poll loops into ~16 ms stalls. Spin in 50 us steps for the
+ * first 2 ms, then yield with T6030SleepMs and bound waits by real wall-clock ms.
+ */
+static VOID T6030WaitStep(ULONG *SpinUs, ULONG SleepMs)
+{
+    if (SpinUs != NULL && *SpinUs < 2000u) {
+        KeStallExecutionProcessor(50u);
+        *SpinUs += 50u;
+    } else {
+        T6030SleepMs(SleepMs);
+    }
+}
+
+static VOID T6030PublishStatusRegistry(PNTASI_AOP_T6030_STATE State, BOOLEAN Flush)
 {
     DECLARE_CONST_UNICODE_STRING(valueName, L"AppleAopT6030Status");
     NTASI_AOP_T6030_STATUS snap;
@@ -165,7 +186,7 @@ static VOID T6030PublishStatusRegistry(PNTASI_AOP_T6030_STATE State)
     State->Status.Signature = NTASI_T6030_STATUS_SIGNATURE;
     State->Status.Version = NTASI_T6030_STATUS_VERSION;
     State->Status.Size = sizeof(State->Status);
-    if (State->Mapped[NTASI_T6030_RES_DART] != NULL) {
+    if (!State->Suspended && State->Mapped[NTASI_T6030_RES_DART] != NULL) {
         ULONG err0 = T6030Rd32(State->Mapped[NTASI_T6030_RES_DART], T6030_DART_ERROR);
         State->Status.DartError0 = ((err0 & 0x80007FFFu) != 0u) ? err0 : 0u;
     }
@@ -188,7 +209,7 @@ static VOID T6030PublishStatusRegistry(PNTASI_AOP_T6030_STATE State)
         return;
 
     (VOID)WdfRegistryAssignValue(key, &valueName, REG_BINARY, (ULONG)sizeof(snap), &snap);
-    if (WdfRegistryWdmGetHandle(key) != NULL)
+    if (Flush && WdfRegistryWdmGetHandle(key) != NULL)
         (VOID)ZwFlushKey(WdfRegistryWdmGetHandle(key));
     WdfRegistryClose(key);
 }
@@ -199,7 +220,9 @@ static VOID T6030PublishStatusRegistry(PNTASI_AOP_T6030_STATE State)
 
 typedef struct _NTASI_T6030_BROKER_CTX {
     PNTASI_AOP_T6030_STATE State;
-    EX_RUNDOWN_REF         Rundown; /* held by every IOCTL handler that uses State */
+    EX_RUNDOWN_REF         Rundown; /* held by every IOCTL/Create handler that uses State */
+    LONG                   Handles; /* open client handles + 1 for this driver */
+    KEVENT                 Closed;  /* set when Handles reaches 0 */
 } NTASI_T6030_BROKER_CTX, *PNTASI_T6030_BROKER_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NTASI_T6030_BROKER_CTX, T6030BrokerGetContext)
@@ -287,6 +310,60 @@ static VOID T6030BrokerEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
     WdfRequestCompleteWithInformation(Request, status, written);
 }
 
+static VOID T6030BrokerHandleGone(PNTASI_T6030_BROKER_CTX Ctx)
+{
+    if (InterlockedDecrement(&Ctx->Handles) == 0)
+        KeSetEvent(&Ctx->Closed, IO_NO_INCREMENT, FALSE);
+}
+
+/* PR #366: refuse new client opens once release has begun. */
+static VOID T6030BrokerEvtFileCreate(WDFDEVICE Device, WDFREQUEST Request,
+                                     WDFFILEOBJECT FileObject)
+{
+    PNTASI_T6030_BROKER_CTX ctx = T6030BrokerGetContext(Device);
+
+    UNREFERENCED_PARAMETER(FileObject);
+    if (ctx == NULL || !ExAcquireRundownProtection(&ctx->Rundown)) {
+        WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+        return;
+    }
+    InterlockedIncrement(&ctx->Handles);
+    ExReleaseRundownProtection(&ctx->Rundown);
+    WdfRequestComplete(Request, STATUS_SUCCESS);
+}
+
+static VOID T6030BrokerEvtFileClose(WDFFILEOBJECT FileObject)
+{
+    T6030BrokerHandleGone(T6030BrokerGetContext(WdfFileObjectGetDevice(FileObject)));
+}
+
+/*
+ * PR #366 handle-drain: requests fail from here on so AppleAopSensors closes
+ * its handle on the next poll, letting the driver unload cleanly without
+ * deadlocking on an open control-device handle.
+ */
+static VOID T6030DeleteBrokerControlDevice(PNTASI_AOP_T6030_STATE State)
+{
+    PNTASI_T6030_BROKER_CTX ctx;
+    LARGE_INTEGER limit;
+
+    if (State == NULL || State->BrokerDevice == NULL)
+        return;
+
+    ctx = T6030BrokerGetContext(State->BrokerDevice);
+    ExWaitForRundownProtectionRelease(&ctx->Rundown);
+    ExRundownCompleted(&ctx->Rundown);
+    ctx->State = NULL;
+    T6030BrokerHandleGone(ctx);
+    limit.QuadPart = -(LONGLONG)NTASI_T6030_BROKER_CLOSE_MS * 10000LL;
+    if (KeWaitForSingleObject(&ctx->Closed, Executive, KernelMode, FALSE, &limit) !=
+        STATUS_SUCCESS) {
+        T6030_LOG(DPFLTR_WARNING_LEVEL, "a client keeps the sensor broker open");
+    }
+    WdfObjectDelete(State->BrokerDevice);
+    State->BrokerDevice = NULL;
+}
+
 static VOID T6030CreateBrokerControlDevice(PNTASI_AOP_T6030_STATE State)
 {
     DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
@@ -294,6 +371,8 @@ static VOID T6030CreateBrokerControlDevice(PNTASI_AOP_T6030_STATE State)
     PWDFDEVICE_INIT ctlInit;
     WDF_OBJECT_ATTRIBUTES attrs;
     WDF_IO_QUEUE_CONFIG qCfg;
+    WDF_FILEOBJECT_CONFIG fileCfg;
+    PNTASI_T6030_BROKER_CTX ctx;
     WDFDEVICE ctlDev = NULL;
     NTSTATUS st;
 
@@ -311,6 +390,9 @@ static VOID T6030CreateBrokerControlDevice(PNTASI_AOP_T6030_STATE State)
         WdfDeviceInitFree(ctlInit);
         return;
     }
+    WDF_FILEOBJECT_CONFIG_INIT(&fileCfg, T6030BrokerEvtFileCreate, T6030BrokerEvtFileClose,
+                               WDF_NO_EVENT_CALLBACK);
+    WdfDeviceInitSetFileObjectConfig(ctlInit, &fileCfg, WDF_NO_OBJECT_ATTRIBUTES);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, NTASI_T6030_BROKER_CTX);
     st = WdfDeviceCreate(&ctlInit, &attrs, &ctlDev);
@@ -328,11 +410,11 @@ static VOID T6030CreateBrokerControlDevice(PNTASI_AOP_T6030_STATE State)
         return;
     }
 
-    {
-        PNTASI_T6030_BROKER_CTX ctx = T6030BrokerGetContext(ctlDev);
-        ctx->State = State;
-        ExInitializeRundownProtection(&ctx->Rundown);
-    }
+    ctx = T6030BrokerGetContext(ctlDev);
+    ExInitializeRundownProtection(&ctx->Rundown);
+    ctx->Handles = 1;
+    KeInitializeEvent(&ctx->Closed, NotificationEvent, FALSE);
+    ctx->State = State;
     WdfControlFinishInitializing(ctlDev);
     State->BrokerDevice = ctlDev;
     State->Status.BrokerCreated = 1u;
@@ -556,167 +638,6 @@ static NTSTATUS T6030DartMapBuf(PNTASI_AOP_T6030_STATE State,
 /*  Live Aura EL2 ADT Parser (FW segs, DAPF, sensor cal, PDM2, HFDC)        */
 /* ======================================================================== */
 
-static BOOLEAN T6030ExtractLoc0Packet(const uint8_t *Prop, uint32_t PropLen,
-                                      PNTASI_AOP_SENSOR_CAL_ENTRY Out)
-{
-    uint32_t at, count, i;
-
-    if (PropLen < 4u || Prop[3] != 1u)
-        return FALSE;
-    count = Prop[2];
-    at = 4u;
-    for (i = 0u; i < count; i++) {
-        uint32_t loc, len;
-        if (at + 8u > PropLen)
-            return FALSE;
-        loc = T6030Le32(Prop + at);
-        len = T6030Le32(Prop + at + 4u);
-        if (len > PropLen - (at + 8u))
-            return FALSE;
-        if (loc == 0u) {
-            if (len == 0u || len > NTASI_AOP_BROKER_CAL_MAX_BYTES)
-                return FALSE;
-            RtlCopyMemory(Out->Data, Prop + at + 8u, len);
-            Out->Len = len;
-            return TRUE;
-        }
-        at += 8u + len;
-    }
-    return FALSE;
-}
-
-static int T6030AdtPropCallback(const char *const *Path,
-                                const uint32_t *PathLen,
-                                uint32_t Depth,
-                                const char *PropName,
-                                const uint8_t *PropVal,
-                                uint32_t PropSize,
-                                uint32_t PropRawSize,
-                                void *UserCtx)
-{
-    PNTASI_AOP_T6030_STATE st = (PNTASI_AOP_T6030_STATE)UserCtx;
-    const char *nodeName = Path[Depth];
-    uint32_t nodeNameLen = PathLen[Depth];
-    BOOLEAN inAopNub = FALSE;
-    uint32_t d;
-
-    UNREFERENCED_PARAMETER(PropRawSize);
-
-    for (d = 0u; d < Depth; d++) {
-        if (AppleAdtStrEq(Path[d], PathLen[d], "iop-aop-nub")) {
-            inAopNub = TRUE;
-            break;
-        }
-    }
-
-    if ((AppleAdtStrEq(nodeName, nodeNameLen, "aop") ||
-         AppleAdtStrEq(nodeName, nodeNameLen, "iop-aop-nub")) &&
-        AppleAdtStrEq(PropName, 32u, "segment-ranges") && (PropSize % 32u) == 0u) {
-        uint32_t cnt = PropSize / 32u;
-        uint32_t s;
-        for (s = 0u; s < cnt && st->FwSegCount < NTASI_T6030_MAX_FW_SEGS; s++) {
-            const uint8_t *e = PropVal + (size_t)s * 32u;
-            uint64_t phys = AppleAdtRd64(e + 0u);
-            uint64_t remap = AppleAdtRd64(e + 16u);
-            uint32_t sz = AppleAdtRd32(e + 24u);
-            if (phys >= 0x10000000000ULL && sz > 0u) {
-                BOOLEAN dup = FALSE;
-                ULONG k;
-                for (k = 0u; k < st->FwSegCount; k++) {
-                    if (st->FwSegs[k].Phys == phys && st->FwSegs[k].Remap == remap) {
-                        dup = TRUE;
-                        break;
-                    }
-                }
-                if (!dup) {
-                    st->FwSegs[st->FwSegCount].Phys = phys;
-                    st->FwSegs[st->FwSegCount].Remap = remap;
-                    st->FwSegs[st->FwSegCount].Size = sz;
-                    st->FwSegCount++;
-                }
-            }
-        }
-    } else if (AppleAdtStrEq(nodeName, nodeNameLen, "dart-aop") &&
-               AppleAdtStrEq(PropName, 32u, "dapf-instance-0") &&
-               ((PropSize % 52u) == 0u || (PropSize % 56u) == 0u)) {
-        uint32_t stride = ((PropSize % 52u) == 0u) ? 52u : 56u;
-        uint32_t cnt = PropSize / stride;
-        uint32_t s;
-        for (s = 0u; s < cnt && st->DapfWinCount < NTASI_T6030_MAX_DAPF_WINS; s++) {
-            const uint8_t *e = PropVal + (size_t)s * stride;
-            uint64_t start = AppleAdtRd64(e + 0u);
-            uint64_t end = AppleAdtRd64(e + 8u);
-            if (start > 0ULL && end >= start && start < 0x10000000000ULL) {
-                st->DapfWins[st->DapfWinCount].Start = start;
-                st->DapfWins[st->DapfWinCount].End = end;
-                st->DapfWinCount++;
-            }
-        }
-    } else if (inAopNub && AppleAdtStrEq(nodeName, nodeNameLen, "accel")) {
-        if (AppleAdtStrEq(PropName, 32u, "accel-range-intr-cal") &&
-            T6030ExtractLoc0Packet(PropVal, PropSize, &st->AccelCal[0]))
-            st->SensorCalMask |= (1u << 0);
-        else if (AppleAdtStrEq(PropName, 32u, "accel-nominal-extr-cal") &&
-                 T6030ExtractLoc0Packet(PropVal, PropSize, &st->AccelCal[1]))
-            st->SensorCalMask |= (1u << 1);
-        else if (AppleAdtStrEq(PropName, 32u, "accel-range-extr-cal") &&
-                 T6030ExtractLoc0Packet(PropVal, PropSize, &st->AccelCal[2]))
-            st->SensorCalMask |= (1u << 2);
-    } else if (inAopNub && AppleAdtStrEq(nodeName, nodeNameLen, "gyro")) {
-        if (AppleAdtStrEq(PropName, 32u, "gyro-range-intr-cal") &&
-            T6030ExtractLoc0Packet(PropVal, PropSize, &st->GyroCal[0]))
-            st->SensorCalMask |= (1u << 3);
-        else if (AppleAdtStrEq(PropName, 32u, "gyro-nominal-extr-cal") &&
-                 T6030ExtractLoc0Packet(PropVal, PropSize, &st->GyroCal[1]))
-            st->SensorCalMask |= (1u << 4);
-        else if (AppleAdtStrEq(PropName, 32u, "gyro-range-extr-cal") &&
-                 T6030ExtractLoc0Packet(PropVal, PropSize, &st->GyroCal[2]))
-            st->SensorCalMask |= (1u << 5);
-    } else if (inAopNub && AppleAdtStrEq(nodeName, nodeNameLen, "audio-pdm2") && PropSize == 4u) {
-        uint32_t v = AppleAdtRd32(PropVal);
-        if (AppleAdtStrEq(PropName, 32u, "bytesPerSample")) {
-            st->PdmBytesPerSample = v;
-            st->AdtPdmFound = TRUE;
-        } else if (AppleAdtStrEq(PropName, 32u, "clockSource")) {
-            st->PdmClockSource = v;
-        } else if (AppleAdtStrEq(PropName, 32u, "pdmFrequency")) {
-            st->PdmFrequency = v;
-        } else if (AppleAdtStrEq(PropName, 32u, "pdmcFrequency")) {
-            st->PdmcFrequency = v;
-        } else if (AppleAdtStrEq(PropName, 32u, "slowClockSpeed")) {
-            st->PdmSlowClockSpeed = v;
-        } else if (AppleAdtStrEq(PropName, 32u, "fastClockSpeed")) {
-            st->PdmFastClockSpeed = v;
-        } else if (AppleAdtStrEq(PropName, 32u, "channelPolaritySelect")) {
-            st->PdmChannelPolarity = v;
-        } else if (AppleAdtStrEq(PropName, 32u, "channelPhaseSelect")) {
-            st->PdmChannelPhase = v;
-        } else if (AppleAdtStrEq(PropName, 32u, "micTurnOnTimeMs")) {
-            st->PdmMicTurnOnMs = v;
-        } else if (AppleAdtStrEq(PropName, 32u, "micSettleTimeMs")) {
-            st->PdmMicSettleMs = v;
-        }
-    } else if (inAopNub && AppleAdtStrEq(nodeName, nodeNameLen, "hfdc-2400000")) {
-        if (AppleAdtStrEq(PropName, 32u, "latency") && PropSize == 4u) {
-            st->HfdcLatency = AppleAdtRd32(PropVal);
-        } else if (AppleAdtStrEq(PropName, 32u, "ratios") && PropSize >= 3u) {
-            st->HfdcRatios[0] = PropVal[0];
-            st->HfdcRatios[1] = PropVal[1];
-            st->HfdcRatios[2] = PropVal[2];
-            st->HfdcRatios[3] = 0u;
-        } else if (AppleAdtStrEq(PropName, 32u, "filterLengths") && PropSize == 4u) {
-            st->HfdcFilterLengths = AppleAdtRd32(PropVal);
-        } else if (AppleAdtStrEq(PropName, 32u, "coefficients") &&
-                   PropSize >= 8u && PropSize <= NTASI_T6030_HFDC_MAX_ADT_BYTES) {
-            RtlCopyMemory(st->HfdcCoeffs, PropVal, PropSize);
-            st->HfdcCoeffBytes = PropSize;
-            st->AdtHfdcFound = TRUE;
-        }
-    }
-
-    return 1;
-}
-
 static VOID T6030LoadAdtData(PNTASI_AOP_T6030_STATE State)
 {
     APPLE_ADT_WIN_MAP probe;
@@ -724,17 +645,9 @@ static VOID T6030LoadAdtData(PNTASI_AOP_T6030_STATE State)
     uint32_t chipId = 0u;
     uint32_t mapBytes;
 
-    /* Reasonable J514s defaults in case any scalar property is omitted */
-    State->PdmBytesPerSample = 3u;
-    State->PdmClockSource = NTASI_AOP_PDM_CLOCK_SOURCE;
-    State->PdmFrequency = 2400000u;
-    State->PdmcFrequency = 24000000u;
-    State->PdmSlowClockSpeed = 24000000u;
-    State->PdmFastClockSpeed = 24000000u;
-    State->PdmChannelPolarity = 256u;
-    State->PdmChannelPhase = 0u;
-    State->PdmMicTurnOnMs = 20u;
-    State->PdmMicSettleMs = 50u;
+    /* Seed J514s PDM defaults on first boot only; never wipe or clobber prior
+     * ADT data if live-ADT mapping fails across an S4 cold restart. */
+    ntasi_t6030_adt_seed_defaults(&State->Adt);
 
     if (!AppleAdtWinMapProbe(&probe))
         return;
@@ -745,15 +658,17 @@ static VOID T6030LoadAdtData(PNTASI_AOP_T6030_STATE State)
     if (!AppleAdtWinMapBytes(mapBytes, &full))
         return;
 
-    (VOID)AppleAdtWalkProps(full.Bytes, full.Size, T6030AdtPropCallback, State);
+    /* Reset accumulated ADT tables and re-walk only after mapping succeeds so
+     * S4 resume picks up relocated carveout PAs without duplicating DapfWins. */
+    if (ntasi_t6030_adt_load_bytes(&State->Adt, full.Bytes, full.Size)) {
+        State->Status.FwSegCount = State->Adt.fw_seg_count;
+        State->Status.DapfWinCount = State->Adt.dapf_win_count;
+        State->Status.AdtPdmFound = State->Adt.adt_pdm_found ? 1u : 0u;
+        State->Status.AdtHfdcFound = State->Adt.adt_hfdc_found ? 1u : 0u;
+        State->Status.HfdcCoeffBytes = State->Adt.hfdc_coeff_bytes;
+        State->Status.SensorCalMask = State->Adt.sensor_cal_mask;
+    }
     AppleAdtWinUnmap(&full);
-
-    State->Status.FwSegCount = State->FwSegCount;
-    State->Status.DapfWinCount = State->DapfWinCount;
-    State->Status.AdtPdmFound = State->AdtPdmFound ? 1u : 0u;
-    State->Status.AdtHfdcFound = State->AdtHfdcFound ? 1u : 0u;
-    State->Status.HfdcCoeffBytes = State->HfdcCoeffBytes;
-    State->Status.SensorCalMask = State->SensorCalMask;
 }
 
 /* ======================================================================== */
@@ -1180,7 +1095,7 @@ static BOOLEAN T6030SendEpicV2SyncLocked(PNTASI_AOP_T6030_STATE State,
 {
     NTASI_T6030_AFK_EP *slot;
     PUCHAR ringHdr, base;
-    uint32_t wptr, totalPayload, entry, nextPtr, waited;
+    uint32_t wptr, totalPayload, entry, nextPtr;
     uint8_t qeh[16];
     uint8_t ehdr[T6030_EPIC_HDR_LEN];
 
@@ -1247,17 +1162,23 @@ static BOOLEAN T6030SendEpicV2SyncLocked(PNTASI_AOP_T6030_STATE State,
     __dsb(_ARM64_BARRIER_SY);
     T6030MboxSend(State, Ep, (0xA2ULL << 48) | nextPtr);
 
-    for (waited = 0u; waited < TimeoutMs; waited += 2u) {
-        T6030PumpOnce(State);
-        if (IsAudioCall) {
-            if (State->AudioReplyReceived)
-                return TRUE;
-        } else {
-            if (State->BrokerReplyReceived && State->BrokerReplyEp == Ep &&
-                State->BrokerReplyChan == Chan)
-                return TRUE;
+    {
+        ULONGLONG startMs = T6030NowMs();
+        ULONG spinUs = 0u;
+        for (;;) {
+            T6030PumpOnce(State);
+            if (IsAudioCall) {
+                if (State->AudioReplyReceived)
+                    return TRUE;
+            } else {
+                if (State->BrokerReplyReceived && State->BrokerReplyEp == Ep &&
+                    State->BrokerReplyChan == Chan)
+                    return TRUE;
+            }
+            if ((T6030NowMs() - startMs) >= (ULONGLONG)TimeoutMs)
+                break;
+            T6030WaitStep(&spinUs, 2u);
         }
-        T6030SleepMs(2u);
     }
     return FALSE;
 }
@@ -1289,21 +1210,21 @@ static VOID T6030BuildHfdcPdmConfig(PNTASI_AOP_T6030_STATE State,
                                     uint8_t *Out, ULONG OutLen)
 {
     RtlZeroMemory(Out, OutLen);
-    T6030PutLe32(Out + 0x00u, State->PdmBytesPerSample);
-    T6030PutLe32(Out + 0x04u, State->PdmClockSource);
-    T6030PutLe32(Out + 0x08u, State->PdmFrequency);
-    T6030PutLe32(Out + 0x0Cu, State->PdmcFrequency);
-    T6030PutLe32(Out + 0x10u, State->PdmSlowClockSpeed);
-    T6030PutLe32(Out + 0x14u, State->PdmFastClockSpeed);
-    T6030PutLe32(Out + 0x18u, State->PdmChannelPolarity);
+    T6030PutLe32(Out + 0x00u, State->Adt.pdm_bytes_per_sample);
+    T6030PutLe32(Out + 0x04u, State->Adt.pdm_clock_source);
+    T6030PutLe32(Out + 0x08u, State->Adt.pdm_frequency);
+    T6030PutLe32(Out + 0x0Cu, State->Adt.pdmc_frequency);
+    T6030PutLe32(Out + 0x10u, State->Adt.pdm_slow_clock_speed);
+    T6030PutLe32(Out + 0x14u, State->Adt.pdm_fast_clock_speed);
+    T6030PutLe32(Out + 0x18u, State->Adt.pdm_channel_polarity);
     /* 0x1C..0x211 stay zero for HFDC (channelPhase=0, latency=0, ratios=0,
      * filterLengths=0, coeff_bulk=0, coefficients[120]=0). */
-    if (State->PdmChannelPhase != 0u)
-        T6030PutLe32(Out + 0x1Du, State->PdmChannelPhase);
+    if (State->Adt.pdm_channel_phase != 0u)
+        T6030PutLe32(Out + 0x1Du, State->Adt.pdm_channel_phase);
     T6030PutLe32(Out + 0x212u, 1u); /* micTurnOnTimeValid */
-    T6030PutLe32(Out + 0x216u, State->PdmMicTurnOnMs);
+    T6030PutLe32(Out + 0x216u, State->Adt.pdm_mic_turn_on_ms);
     T6030PutLe32(Out + 0x22Au, 1u); /* micSettleTimeValid */
-    T6030PutLe32(Out + 0x22Eu, State->PdmMicSettleMs);
+    T6030PutLe32(Out + 0x22Eu, State->Adt.pdm_mic_settle_ms);
 }
 
 static NTSTATUS T6030AudioConfigureLocked(PNTASI_AOP_T6030_STATE State)
@@ -1319,7 +1240,8 @@ static NTSTATUS T6030AudioConfigureLocked(PNTASI_AOP_T6030_STATE State)
     ULONG i, rc = 0xFFFFFFFFu;
     NTSTATUS status;
 
-    if (!State->AudioServiceFound || !State->AdtHfdcFound || State->HfdcCoeffBytes == 0u)
+    if (!State->AudioServiceFound || !State->Adt.adt_hfdc_found ||
+        State->Adt.hfdc_coeff_bytes == 0u)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
     /* 1. Attach hpai, lpai, pdm0, lilb (exact aop_audio.py HFDC sequence) */
@@ -1384,14 +1306,15 @@ static NTSTATUS T6030AudioConfigureLocked(PNTASI_AOP_T6030_STATE State)
         }
 
         RtlZeroMemory(hfdcPayload, NTASI_T6030_HFDC_CONFIG_LEN);
-        T6030PutLe32(hfdcPayload + 0x00u, State->HfdcLatency);
-        hfdcPayload[0x04u] = State->HfdcRatios[0];
-        hfdcPayload[0x05u] = State->HfdcRatios[1];
-        hfdcPayload[0x06u] = State->HfdcRatios[2];
+        T6030PutLe32(hfdcPayload + 0x00u, State->Adt.hfdc_latency);
+        hfdcPayload[0x04u] = State->Adt.hfdc_ratios[0];
+        hfdcPayload[0x05u] = State->Adt.hfdc_ratios[1];
+        hfdcPayload[0x06u] = State->Adt.hfdc_ratios[2];
         hfdcPayload[0x07u] = 0u;
-        T6030PutLe32(hfdcPayload + 0x08u, State->HfdcFilterLengths);
+        T6030PutLe32(hfdcPayload + 0x08u, State->Adt.hfdc_filter_lengths);
         T6030PutLe32(hfdcPayload + 0x0Cu, NTASI_T6030_HFDC_COEFF_SLOTS);
-        RtlCopyMemory(hfdcPayload + 0x10u, State->HfdcCoeffs, State->HfdcCoeffBytes);
+        RtlCopyMemory(hfdcPayload + 0x10u, State->Adt.hfdc_coeffs,
+                      State->Adt.hfdc_coeff_bytes);
 
         if (ntasi_aop_build_set_prop(NTASI_AOP_DEV_PDM0, NTASI_T6030_PROP_HFDECIMATOR,
                                      hfdcPayload, NTASI_T6030_HFDC_CONFIG_LEN,
@@ -1678,7 +1601,7 @@ NTSTATUS AppleAopT6030StreamStart(PNTASI_AOP_T6030_STATE State)
     ULONG sramSize, carveSz, started, i, rc = 0xFFFFFFFFu;
     NTSTATUS status;
 
-    if (State == NULL || !State->AudioConfigured || State->HpaiRing.Va == NULL)
+    if (State == NULL || State->CtrlLock == NULL || State->DmaLock == NULL)
         return STATUS_DEVICE_NOT_READY;
 
     admac = State->Mapped[NTASI_T6030_RES_ADMAC];
@@ -1687,9 +1610,29 @@ NTSTATUS AppleAopT6030StreamStart(PNTASI_AOP_T6030_STATE State)
 
     WdfWaitLockAcquire(State->CtrlLock, NULL);
 
+    if (State->Suspended || !State->AopBooted || !State->AudioConfigured ||
+        State->HpaiRing.Va == NULL) {
+        WdfWaitLockRelease(State->CtrlLock);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
     if (State->HpaiDmaActive) {
         WdfWaitLockRelease(State->CtrlLock);
         return STATUS_SUCCESS;
+    }
+
+    /* Re-verify the capture stream is still active under DmaLock so a
+     * concurrent pause/cleanup cannot leave ADMAC running orphaned. */
+    {
+        BOOLEAN stillRunning;
+
+        WdfSpinLockAcquire(State->DmaLock);
+        stillRunning = (State->StreamHook != NULL && State->StreamHook->Running) ? TRUE : FALSE;
+        WdfSpinLockRelease(State->DmaLock);
+        if (!stillRunning) {
+            WdfWaitLockRelease(State->CtrlLock);
+            return STATUS_SUCCESS;
+        }
     }
 
     /* Step 1: hpai 'idle' -> 'pw1 ' (powers ON admac-aop-audio!) */
@@ -1700,7 +1643,7 @@ NTSTATUS AppleAopT6030StreamStart(PNTASI_AOP_T6030_STATE State)
             T6030_LOG(DPFLTR_ERROR_LEVEL, "hpai idle->pw1 failed st=0x%08x rc=0x%08x",
                       status, rc);
             WdfWaitLockRelease(State->CtrlLock);
-            T6030PublishStatusRegistry(State);
+            T6030PublishStatusRegistry(State, TRUE);
             return status;
         }
         State->HpaiPowerState = 1u;
@@ -1717,7 +1660,7 @@ NTSTATUS AppleAopT6030StreamStart(PNTASI_AOP_T6030_STATE State)
         (VOID)T6030HpaiSetPowerLocked(State, NTASI_AOP_POWER_STATE_OFF, 0u, &rc);
         State->HpaiPowerState = 0u;
         WdfWaitLockRelease(State->CtrlLock);
-        T6030PublishStatusRegistry(State);
+        T6030PublishStatusRegistry(State, TRUE);
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
 
@@ -1782,7 +1725,7 @@ NTSTATUS AppleAopT6030StreamStart(PNTASI_AOP_T6030_STATE State)
         (VOID)T6030HpaiSetPowerLocked(State, NTASI_AOP_POWER_STATE_OFF, 0u, &rc);
         State->HpaiPowerState = 0u;
         WdfWaitLockRelease(State->CtrlLock);
-        T6030PublishStatusRegistry(State);
+        T6030PublishStatusRegistry(State, TRUE);
         return STATUS_IO_DEVICE_ERROR;
     }
 
@@ -1799,7 +1742,7 @@ NTSTATUS AppleAopT6030StreamStart(PNTASI_AOP_T6030_STATE State)
         (VOID)T6030HpaiSetPowerLocked(State, NTASI_AOP_POWER_STATE_OFF, 0u, &rc);
         State->HpaiPowerState = 0u;
         WdfWaitLockRelease(State->CtrlLock);
-        T6030PublishStatusRegistry(State);
+        T6030PublishStatusRegistry(State, TRUE);
         return status;
     }
     State->HpaiPowerState = 2u;
@@ -1810,21 +1753,14 @@ NTSTATUS AppleAopT6030StreamStart(PNTASI_AOP_T6030_STATE State)
     return STATUS_SUCCESS;
 }
 
-VOID AppleAopT6030StreamStop(PNTASI_AOP_T6030_STATE State)
+static VOID T6030StreamStopLocked(PNTASI_AOP_T6030_STATE State)
 {
     PVOID admac;
     ULONG i, rc = 0xFFFFFFFFu;
 
-    if (State == NULL)
-        return;
-
-    /* Serialize against AppleAopT6030StreamStart via CtrlLock before clearing
-     * HpaiDmaActive and draining DmaTimer so StreamStart cannot re-arm DmaTimer
-     * after StreamStop begins powering down hpai (T6030EvtDmaTimer only takes
-     * DmaLock, preserving CtrlLock -> DmaLock order). */
-    if (State->CtrlLock != NULL)
-        WdfWaitLockAcquire(State->CtrlLock, NULL);
-
+    /* Caller holds CtrlLock. T6030EvtDmaTimer only acquires DmaLock, so
+     * synchronous WdfTimerStop(TRUE) preserves CtrlLock -> DmaLock order and
+     * guarantees no timer DPC can run after we begin powering down hpai. */
     if (State->DmaLock != NULL) {
         WdfSpinLockAcquire(State->DmaLock);
         State->HpaiDmaActive = FALSE;
@@ -1833,9 +1769,6 @@ VOID AppleAopT6030StreamStop(PNTASI_AOP_T6030_STATE State)
 
     if (State->DmaTimer != NULL)
         (VOID)WdfTimerStop(State->DmaTimer, TRUE);
-
-    if (State->CtrlLock == NULL)
-        return;
 
     admac = State->Mapped[NTASI_T6030_RES_ADMAC];
 
@@ -1867,9 +1800,36 @@ VOID AppleAopT6030StreamStop(PNTASI_AOP_T6030_STATE State)
         State->Status.LastPowerStopRc[1] = rc;
         State->HpaiPowerState = 0u;
     }
+}
 
+VOID AppleAopT6030StreamStop(PNTASI_AOP_T6030_STATE State)
+{
+    if (State == NULL)
+        return;
+
+    if (State->CtrlLock == NULL) {
+        if (State->DmaLock != NULL) {
+            WdfSpinLockAcquire(State->DmaLock);
+            State->HpaiDmaActive = FALSE;
+            WdfSpinLockRelease(State->DmaLock);
+        }
+        if (State->DmaTimer != NULL)
+            (VOID)WdfTimerStop(State->DmaTimer, TRUE);
+        return;
+    }
+
+    WdfWaitLockAcquire(State->CtrlLock, NULL);
+
+    /* D0Exit sets Suspended and runs T6030StreamStopLocked under the same
+     * CtrlLock critical section, so nothing can be running when Suspended. */
+    if (State->Suspended) {
+        WdfWaitLockRelease(State->CtrlLock);
+        return;
+    }
+
+    T6030StreamStopLocked(State);
     WdfWaitLockRelease(State->CtrlLock);
-    T6030PublishStatusRegistry(State);
+    T6030PublishStatusRegistry(State, FALSE);
 }
 
 /* ======================================================================== */
@@ -1891,10 +1851,10 @@ NTSTATUS AppleAopT6030SensorGetInfo(PNTASI_AOP_T6030_STATE State,
     OutInfo->Size = sizeof(*OutInfo);
 
     WdfWaitLockAcquire(State->CtrlLock, NULL);
-    if (State->AopBooted)
+    if (!State->Suspended && State->AopBooted)
         T6030PumpOnce(State);
 
-    OutInfo->Ready = State->AopBooted ? 1u : 0u;
+    OutInfo->Ready = (!State->Suspended && State->AopBooted) ? 1u : 0u;
     /* T6030 AOP uses EPIC v2 (sub_version = 2) on all endpoints! */
     OutInfo->EpicSubVersion = 2u;
     OutInfo->ServiceCount = State->BrokerServiceCount;
@@ -1903,12 +1863,16 @@ NTSTATUS AppleAopT6030SensorGetInfo(PNTASI_AOP_T6030_STATE State,
     for (i = 0u; i < OutInfo->ServiceCount; i++)
         OutInfo->Services[i] = State->BrokerServices[i];
 
-    OutInfo->SensorCalMask = State->SensorCalMask;
+    OutInfo->SensorCalMask = State->Adt.sensor_cal_mask;
     OutInfo->DmRingDva = State->DmRing.Iova;
     OutInfo->DmRingSize = (ULONG)State->DmRing.Size;
     for (i = 0u; i < 3u; i++) {
-        OutInfo->AccelCal[i] = State->AccelCal[i];
-        OutInfo->GyroCal[i] = State->GyroCal[i];
+        OutInfo->AccelCal[i].Len = State->Adt.accel_cal[i].len;
+        RtlCopyMemory(OutInfo->AccelCal[i].Data, State->Adt.accel_cal[i].data,
+                      sizeof(OutInfo->AccelCal[i].Data));
+        OutInfo->GyroCal[i].Len = State->Adt.gyro_cal[i].len;
+        RtlCopyMemory(OutInfo->GyroCal[i].Data, State->Adt.gyro_cal[i].data,
+                      sizeof(OutInfo->GyroCal[i].Data));
     }
     WdfWaitLockRelease(State->CtrlLock);
     return STATUS_SUCCESS;
@@ -1933,7 +1897,7 @@ NTSTATUS AppleAopT6030SensorEpicCall(PNTASI_AOP_T6030_STATE State,
     Resp->Retcode = 0xFFFFFFFFu;
 
     WdfWaitLockAcquire(State->CtrlLock, NULL);
-    if (!State->AopBooted) {
+    if (State->Suspended || !State->AopBooted) {
         WdfWaitLockRelease(State->CtrlLock);
         return STATUS_DEVICE_NOT_READY;
     }
@@ -1969,8 +1933,11 @@ NTSTATUS AppleAopT6030SensorPollReports(PNTASI_AOP_T6030_STATE State,
     RtlZeroMemory(Out, sizeof(*Out));
 
     WdfWaitLockAcquire(State->CtrlLock, NULL);
-    if (State->AopBooted)
-        T6030PumpOnce(State);
+    if (State->Suspended || !State->AopBooted) {
+        WdfWaitLockRelease(State->CtrlLock);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    T6030PumpOnce(State);
 
     for (i = 0u; i < NTASI_AOP_BROKER_MAX_REPORTS && State->SensorReportCount > 0u; i++) {
         Out->Reports[i] = State->SensorReports[State->SensorReportHead];
@@ -2018,6 +1985,9 @@ BOOLEAN AppleAopT6030DetectResources(WDFCMRESLIST ResourcesTranslated)
     ULONG count, i;
     ULONG memCount = 0u;
     ULONGLONG first = 0ULL;
+    APPLE_ADT_WIN_MAP full;
+    struct ntasi_aop_adt_identity adtId;
+    struct ntasi_aop_dispatch_result disp;
 
     if (ResourcesTranslated == NULL)
         return FALSE;
@@ -2037,19 +2007,22 @@ BOOLEAN AppleAopT6030DetectResources(WDFCMRESLIST ResourcesTranslated)
         }
         memCount++;
     }
-    if (first == NTASI_T6030_ASC_PHYS_BASE ||
-        first == NTASI_T6031_ASC_PHYS_BASE ||
-        first == NTASI_T604X_AOP_ASC_PHYS_BASE)
-        return TRUE;
-    /* T8132 shares ASC base 0x390600000ULL with 13-window T8142: accept only
-     * the 4-window unlocked DART-AOP + ADMAC resource contract here. */
-    if (first == NTASI_T8132_AOP_ASC_PHYS_BASE &&
-        memCount == NTASI_T6030_RES_COUNT)
-        return TRUE;
-    return FALSE;
+
+    RtlZeroMemory(&adtId, sizeof(adtId));
+    if (AppleAdtWinMapLive(&full)) {
+        (VOID)ntasi_aop_adt_parse_identity(full.Bytes, full.Size, &adtId);
+        if (adtId.chip_id == 0u && full.ChipId != 0u) {
+            adtId.chip_id = full.ChipId;
+            adtId.adt_valid = true;
+        }
+        AppleAdtWinUnmap(&full);
+    }
+
+    ntasi_aop_select_backend(&adtId, first, memCount, &disp);
+    return (disp.backend == NTASI_AOP_BACKEND_T6030) ? TRUE : FALSE;
 }
 
-static VOID T6030UnmapAndFree(PNTASI_AOP_T6030_STATE State)
+static VOID T6030FreeDmaAllocsLocked(PNTASI_AOP_T6030_STATE State)
 {
     ULONG i;
 
@@ -2067,6 +2040,201 @@ static VOID T6030UnmapAndFree(PNTASI_AOP_T6030_STATE State)
         }
     }
     State->DmaAllocCount = 0u;
+    State->Status.DmaAllocCount = 0u;
+    RtlZeroMemory(&State->Dart0, sizeof(State->Dart0));
+    RtlZeroMemory(&State->Dart10, sizeof(State->Dart10));
+    RtlZeroMemory(&State->DmRing, sizeof(State->DmRing));
+    RtlZeroMemory(&State->HpaiRing, sizeof(State->HpaiRing));
+}
+
+static VOID T6030ForgetHardwareLocked(PNTASI_AOP_T6030_STATE State)
+{
+    if (State->DmaLock != NULL) {
+        WdfSpinLockAcquire(State->DmaLock);
+        State->HpaiDmaActive = FALSE;
+        State->DmaTimerWatchdogMode = FALSE;
+        State->LastTimerIrqCount = 0;
+        State->LastTimerPeriods = State->HpaiPeriodsCompleted;
+        WdfSpinLockRelease(State->DmaLock);
+    }
+    /* Ensure no timer DPC can touch HpaiRing before T6030FreeDmaAllocsLocked. */
+    if (State->DmaTimer != NULL)
+        (VOID)WdfTimerStop(State->DmaTimer, TRUE);
+    InterlockedExchange(&State->AdmacIrqCount, 0);
+
+    State->AopBooted = FALSE;
+    State->RtkApReady = FALSE;
+    State->RtkEpBitmap = 0ULL;
+    RtlZeroMemory(State->Afk, sizeof(State->Afk));
+    State->AudioServiceFound = FALSE;
+    State->AudioEp = 0u;
+    State->AudioChannel = 0u;
+    State->AudioConfigured = FALSE;
+    State->HpaiPowerState = 0u;
+    State->AudioReplyReceived = FALSE;
+    State->BrokerServiceCount = 0u;
+    RtlZeroMemory(State->BrokerServices, sizeof(State->BrokerServices));
+    State->SensorReportHead = 0u;
+    State->SensorReportCount = 0u;
+    State->BrokerReplyReceived = FALSE;
+
+    /* Clear mirrored telemetry ready/session bits so NTASI_AOP_RESUME_LOST or
+     * a failed cold restart never publishes stale pre-sleep ready state. */
+    State->Status.Stage = 0u;
+    State->Status.RtkApReady = 0u;
+    State->Status.RtkEpBitmap = 0ULL;
+    State->Status.TotalServices = 0u;
+    State->Status.AudioServiceFound = 0u;
+    State->Status.AudioEp = 0u;
+    State->Status.AudioChannel = 0u;
+    State->Status.AudioTxBufSz = 0u;
+    State->Status.AudioRxBufSz = 0u;
+    State->Status.HpaiInitState = 0u;
+    State->Status.AdmacStartLatched = 0u;
+    State->Status.AfkInitSeenMask = 0u;
+    State->Status.AfkGetBufMask = 0u;
+    State->Status.AfkGetBufFailMask = 0u;
+    State->Status.AfkStartedMask = 0u;
+    State->Status.AfkRecvMask = 0u;
+}
+
+/*
+ * Stage 3..6: program DART SID 0 & SID 10, patch SRAM bootargs, release ASC
+ * CPU_RUN, pump RTKit/AFK endpoints, and configure the aop-audio HFDC pipeline.
+ * Shared by initial PrepareHardware and cold hibernate resume in D0Entry.
+ * Caller holds CtrlLock.
+ */
+static NTSTATUS T6030BootAndConfigureLocked(PNTASI_AOP_T6030_STATE st)
+{
+    ULONG i, ep;
+    uint64_t ec0p = 0ULL, ed0p = 0ULL;
+    NTSTATUS status;
+
+    /* Stage 3: Program DART-AOP SID 0 (AOP) and SID 10 (admac-aop-audio) */
+    st->Status.Stage = 3u;
+    status = T6030DartInitStream(st, &st->Dart0, 0u, 0x11000000000ULL);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    for (i = 0u; i < st->Adt.fw_seg_count; i++) {
+        uint64_t phys = st->Adt.fw_segs[i].phys;
+        uint64_t remap = st->Adt.fw_segs[i].remap;
+        size_t segSz = ((size_t)st->Adt.fw_segs[i].size + (NTASI_T6030_PAGE_SIZE - 1u)) &
+                       ~(size_t)(NTASI_T6030_PAGE_SIZE - 1u);
+        status = T6030DartMapPhysRange(st, &st->Dart0, remap, phys, segSz);
+        if (!NT_SUCCESS(status))
+            return status;
+        if (remap == 0x10000000000ULL)
+            ec0p = remap;
+        else if (remap != phys && ed0p == 0ULL)
+            ed0p = remap;
+    }
+
+    for (i = 0u; i < st->Adt.dapf_win_count; i++) {
+        uint64_t pStart = st->Adt.dapf_wins[i].start & ~(uint64_t)(NTASI_T6030_PAGE_SIZE - 1u);
+        uint64_t pEnd = (st->Adt.dapf_wins[i].end + 1ULL + (NTASI_T6030_PAGE_SIZE - 1u)) &
+                        ~(uint64_t)(NTASI_T6030_PAGE_SIZE - 1u);
+        if (pEnd > pStart && (pEnd - pStart) <= 0x1000000ULL) {
+            status = T6030DartMapPhysRange(st, &st->Dart0, pStart, pStart,
+                                           (size_t)(pEnd - pStart));
+            if (!NT_SUCCESS(status))
+                return status;
+        }
+    }
+
+    /* Map devmotion6 fastpath ring into SID 0 */
+    status = T6030DartMapBuf(st, &st->Dart0, NTASI_T6030_PAGE_SIZE, &st->DmRing);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    /* Initialize SID 10 (admac-aop-audio) and map 4-period HPAI capture ring (32 KiB) */
+    status = T6030DartInitStream(st, &st->Dart10, 10u, 0x12000000000ULL);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = T6030DartMapBuf(st, &st->Dart10,
+                             NTASI_T6030_HPAI_PERIODS * NTASI_T6030_HPAI_PERIOD_BYTES,
+                             &st->HpaiRing);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    /* Stage 4: Patch AOP SRAM bootargs and release AOP ASC CPU_RUN */
+    st->Status.Stage = 4u;
+    status = T6030PatchSramBootargs(st, ec0p, ed0p);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    T6030Wr32(st->Mapped[NTASI_T6030_RES_ASC], T6030_ASC_CPU_CTRL,
+              T6030Rd32(st->Mapped[NTASI_T6030_RES_ASC], T6030_ASC_CPU_CTRL) |
+                  T6030_ASC_CPU_RUN);
+    T6030MboxSend(st, 0u, (6ULL << 52) | 0x220ULL);
+
+    /* Wait up to 4 s real wall-clock time for RTKit AP ON */
+    {
+        ULONGLONG startMs = T6030NowMs();
+        ULONG spinUs = 0u;
+        while ((T6030NowMs() - startMs) < 4000ULL) {
+            T6030PumpOnce(st);
+            if (st->RtkApReady)
+                break;
+            T6030WaitStep(&spinUs, 5u);
+        }
+    }
+    if (!st->RtkApReady)
+        return STATUS_IO_TIMEOUT;
+
+    /* Stage 5: Start all advertised AFK endpoints (0x20..0x30) & collect announcements */
+    st->Status.Stage = 5u;
+    for (ep = NTASI_T6030_AFK_EP_FIRST;
+         ep < NTASI_T6030_AFK_EP_FIRST + NTASI_T6030_AFK_EP_COUNT; ep++) {
+        if ((st->RtkEpBitmap & (1ULL << ep)) != 0ULL) {
+            T6030MboxSend(st, 0u, (5ULL << 52) | ((ULONGLONG)ep << 32) | 2ULL);
+            T6030MboxSend(st, (UCHAR)ep, 0x80ULL << 48);
+            for (ULONG stall = 0u; stall < 4u; stall++) {
+                T6030PumpOnce(st);
+                KeStallExecutionProcessor(50u);
+            }
+        }
+    }
+
+    /*
+     * Pump up to 1.5 s real wall-clock time so aop-audio and all sensor
+     * endpoints finish announcing. Exit once aop-audio is discovered and
+     * no new services arrive for 200 ms.
+     */
+    {
+        ULONGLONG pumpStart = T6030NowMs();
+        ULONGLONG lastNewSvc = pumpStart;
+        ULONG lastSvcCount = st->BrokerServiceCount;
+        ULONG spinUs = 0u;
+
+        while ((T6030NowMs() - pumpStart) < 1500ULL) {
+            T6030PumpOnce(st);
+            if (st->BrokerServiceCount != lastSvcCount) {
+                lastSvcCount = st->BrokerServiceCount;
+                lastNewSvc = T6030NowMs();
+                spinUs = 0u;
+            }
+            if (st->AudioServiceFound && (T6030NowMs() - lastNewSvc) >= 200ULL)
+                break;
+            T6030WaitStep(&spinUs, 5u);
+        }
+    }
+    st->Status.MboxA2iCtrl = T6030Rd32(st->Mapped[NTASI_T6030_RES_ASC], T6030_MBOX_A2I_CTRL);
+    st->Status.MboxI2aCtrl = T6030Rd32(st->Mapped[NTASI_T6030_RES_ASC], T6030_MBOX_I2A_CTRL);
+
+    st->AopBooted = TRUE;
+
+    /* Stage 6: Configure HFDC aop-audio pipeline (non-fatal to sensor broker!) */
+    st->Status.Stage = 6u;
+    return T6030AudioConfigureLocked(st);
+}
+
+static VOID T6030UnmapAndFree(PNTASI_AOP_T6030_STATE State)
+{
+    ULONG i;
+
+    T6030FreeDmaAllocsLocked(State);
 
     for (i = 0u; i < NTASI_T6030_RES_COUNT; i++) {
         if (State->Mapped[i] != NULL) {
@@ -2084,8 +2252,7 @@ NTSTATUS AppleAopT6030PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
     PNTASI_AOP_T6030_STATE st;
     WDF_OBJECT_ATTRIBUTES attrs;
     WDF_TIMER_CONFIG timerCfg;
-    ULONG count, i, memIdx = 0u, t, ep;
-    uint64_t ec0p = 0ULL, ed0p = 0ULL;
+    ULONG count, i, memIdx = 0u;
     NTSTATUS status;
 
     st = (PNTASI_AOP_T6030_STATE)ExAllocatePool2(POOL_FLAG_NON_PAGED,
@@ -2195,7 +2362,7 @@ NTSTATUS AppleAopT6030PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
     /* Stage 2: Parse live Aura EL2 ADT (FW segs, DAPF, sensor cal, PDM2, HFDC) */
     st->Status.Stage = 2u;
     T6030LoadAdtData(st);
-    T6030PublishStatusRegistry(st);
+    T6030PublishStatusRegistry(st, TRUE);
 
     /* Bail before touching DART SID 0 if AOP ASC is already running (e.g. a
      * disable/re-enable cycle without reboot). */
@@ -2205,113 +2372,23 @@ NTSTATUS AppleAopT6030PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
         goto fail_stay;
     }
 
-    /* Stage 3: Program DART-AOP SID 0 (AOP) and SID 10 (admac-aop-audio) */
-    st->Status.Stage = 3u;
-    status = T6030DartInitStream(st, &st->Dart0, 0u, 0x11000000000ULL);
-    if (!NT_SUCCESS(status))
-        goto fail;
-
-    for (i = 0u; i < st->FwSegCount; i++) {
-        uint64_t phys = st->FwSegs[i].Phys;
-        uint64_t remap = st->FwSegs[i].Remap;
-        size_t segSz = ((size_t)st->FwSegs[i].Size + (NTASI_T6030_PAGE_SIZE - 1u)) &
-                       ~(size_t)(NTASI_T6030_PAGE_SIZE - 1u);
-        status = T6030DartMapPhysRange(st, &st->Dart0, remap, phys, segSz);
-        if (!NT_SUCCESS(status))
-            goto fail;
-        if (remap == 0x10000000000ULL)
-            ec0p = remap;
-        else if (remap != phys && ed0p == 0ULL)
-            ed0p = remap;
-    }
-
-    for (i = 0u; i < st->DapfWinCount; i++) {
-        uint64_t pStart = st->DapfWins[i].Start & ~(uint64_t)(NTASI_T6030_PAGE_SIZE - 1u);
-        uint64_t pEnd = (st->DapfWins[i].End + 1ULL + (NTASI_T6030_PAGE_SIZE - 1u)) &
-                        ~(uint64_t)(NTASI_T6030_PAGE_SIZE - 1u);
-        if (pEnd > pStart && (pEnd - pStart) <= 0x1000000ULL) {
-            status = T6030DartMapPhysRange(st, &st->Dart0, pStart, pStart,
-                                           (size_t)(pEnd - pStart));
-            if (!NT_SUCCESS(status))
-                goto fail;
-        }
-    }
-
-    /* Map devmotion6 fastpath ring into SID 0 */
-    status = T6030DartMapBuf(st, &st->Dart0, NTASI_T6030_PAGE_SIZE, &st->DmRing);
-    if (!NT_SUCCESS(status))
-        goto fail;
-
-    /* Initialize SID 10 (admac-aop-audio) and map 4-period HPAI capture ring (32 KiB) */
-    status = T6030DartInitStream(st, &st->Dart10, 10u, 0x12000000000ULL);
-    if (!NT_SUCCESS(status))
-        goto fail;
-
-    status = T6030DartMapBuf(st, &st->Dart10,
-                             NTASI_T6030_HPAI_PERIODS * NTASI_T6030_HPAI_PERIOD_BYTES,
-                             &st->HpaiRing);
-    if (!NT_SUCCESS(status))
-        goto fail;
-
-    /* Stage 4: Patch AOP SRAM bootargs and release AOP ASC CPU_RUN */
-    st->Status.Stage = 4u;
-    status = T6030PatchSramBootargs(st, ec0p, ed0p);
-    if (!NT_SUCCESS(status))
-        goto fail_stay;
-
     WdfWaitLockAcquire(st->CtrlLock, NULL);
-
-    T6030Wr32(st->Mapped[NTASI_T6030_RES_ASC], T6030_ASC_CPU_CTRL,
-              T6030Rd32(st->Mapped[NTASI_T6030_RES_ASC], T6030_ASC_CPU_CTRL) |
-                  T6030_ASC_CPU_RUN);
-    T6030MboxSend(st, 0u, (6ULL << 52) | 0x220ULL);
-
-    /* Wait up to 4 s for RTKit AP ON */
-    for (t = 0u; t < 2000u; t++) {
-        T6030PumpOnce(st);
-        if (st->RtkApReady)
-            break;
-        T6030SleepMs(2u);
-    }
-    if (!st->RtkApReady) {
-        WdfWaitLockRelease(st->CtrlLock);
-        status = STATUS_IO_TIMEOUT;
-        goto fail_stay;
-    }
-
-    /* Stage 5: Start all advertised AFK endpoints (0x20..0x30) & collect announcements */
-    st->Status.Stage = 5u;
-    for (ep = NTASI_T6030_AFK_EP_FIRST;
-         ep < NTASI_T6030_AFK_EP_FIRST + NTASI_T6030_AFK_EP_COUNT; ep++) {
-        if ((st->RtkEpBitmap & (1ULL << ep)) != 0ULL) {
-            T6030MboxSend(st, 0u, (5ULL << 52) | ((ULONGLONG)ep << 32) | 2ULL);
-            T6030MboxSend(st, (UCHAR)ep, 0x80ULL << 48);
-            T6030PumpOnce(st);
-            T6030SleepMs(2u);
-        }
-    }
-
-    /* Pump 1.5 s so aop-audio and all sensor endpoints finish announcing */
-    for (t = 0u; t < 750u; t++) {
-        T6030PumpOnce(st);
-        T6030SleepMs(2u);
-    }
-    st->Status.MboxA2iCtrl = T6030Rd32(st->Mapped[NTASI_T6030_RES_ASC], T6030_MBOX_A2I_CTRL);
-    st->Status.MboxI2aCtrl = T6030Rd32(st->Mapped[NTASI_T6030_RES_ASC], T6030_MBOX_I2A_CTRL);
-
-    st->AopBooted = TRUE;
-
-    /* Stage 6: Configure HFDC aop-audio pipeline (non-fatal to sensor broker!) */
-    st->Status.Stage = 6u;
-    status = T6030AudioConfigureLocked(st);
+    status = T6030BootAndConfigureLocked(st);
     WdfWaitLockRelease(st->CtrlLock);
+
+    if (!NT_SUCCESS(status) && st->Status.Stage < 4u)
+        goto fail;
+
+    if (!st->AopBooted)
+        goto fail_stay;
 
     /* Always publish \Device\AppleAopBroker once AOP booted so AppleAopSensors works */
     T6030CreateBrokerControlDevice(st);
+    st->Prepared = TRUE;
 
     if (!NT_SUCCESS(status)) {
         st->Status.LastError = (LONG)status;
-        T6030PublishStatusRegistry(st);
+        T6030PublishStatusRegistry(st, TRUE);
         /* Stay loaded so broker & diagnostics remain reachable! */
         return STATUS_SUCCESS;
     }
@@ -2321,14 +2398,14 @@ NTSTATUS AppleAopT6030PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
     status = AppleAopT6030AcxCreateCircuit(st);
     if (!NT_SUCCESS(status)) {
         st->Status.LastError = (LONG)status;
-        T6030PublishStatusRegistry(st);
+        T6030PublishStatusRegistry(st, TRUE);
         return STATUS_SUCCESS;
     }
 
     Adapter->HardwareReady = TRUE;
     st->Status.Stage = 8u;
     st->Status.LastError = (LONG)STATUS_SUCCESS;
-    T6030PublishStatusRegistry(st);
+    T6030PublishStatusRegistry(st, TRUE);
 
     T6030_LOG(DPFLTR_INFO_LEVEL,
               "J514s AOP mic + sensor broker ready (svcs=%u ep=0x%02x ch=%u tx=%u)",
@@ -2338,12 +2415,12 @@ NTSTATUS AppleAopT6030PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
 
 fail_stay:
     st->Status.LastError = (LONG)status;
-    T6030PublishStatusRegistry(st);
+    T6030PublishStatusRegistry(st, TRUE);
     return STATUS_SUCCESS;
 
 fail:
     st->Status.LastError = (LONG)status;
-    T6030PublishStatusRegistry(st);
+    T6030PublishStatusRegistry(st, TRUE);
     T6030UnmapAndFree(st);
     Adapter->T6030 = NULL;
     Adapter->IsT6030 = FALSE;
@@ -2351,15 +2428,121 @@ fail:
     return status;
 }
 
-VOID AppleAopT6030D0Entry(PNTASI_AOP_ADAPTER Adapter)
+/*
+ * Back from hibernation with a halted AOP: the loader re-staged firmware in
+ * SRAM and cleared DART/ASC state, while ACX circuits and \Device\AppleAopBroker
+ * keep pointers to this state. Tear down old DART allocations and bring the
+ * AOP back up in place. Caller holds CtrlLock.
+ */
+static NTSTATUS T6030ColdRestartLocked(PNTASI_AOP_T6030_STATE st)
 {
-    UNREFERENCED_PARAMETER(Adapter);
+    NTSTATUS status;
+
+    T6030ForgetHardwareLocked(st);
+    T6030FreeDmaAllocsLocked(st);
+    /* Refresh live Aura EL2 ADT before reprogramming DART so S4 resume picks
+     * up any relocated firmware carveout PAs without duplicating DapfWins. */
+    T6030LoadAdtData(st);
+    status = T6030BootAndConfigureLocked(st);
+    st->Status.LastError = (LONG)status;
+    return status;
 }
 
-VOID AppleAopT6030D0Exit(PNTASI_AOP_ADAPTER Adapter)
+VOID AppleAopT6030D0Entry(PNTASI_AOP_ADAPTER Adapter,
+                          WDF_POWER_DEVICE_STATE PreviousState)
 {
-    if (Adapter != NULL && Adapter->T6030 != NULL)
-        AppleAopT6030StreamStop(Adapter->T6030);
+    PNTASI_AOP_T6030_STATE st = (Adapter != NULL) ? Adapter->T6030 : NULL;
+    enum ntasi_aop_resume_action action = NTASI_AOP_RESUME_LIVE;
+    BOOLEAN restartStream = FALSE;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (st == NULL || st->CtrlLock == NULL)
+        return;
+
+    /* Initial start runs in PrepareHardware. A bring-up that never booted the
+     * AOP has nothing to resume. */
+    if (PreviousState != WdfPowerDeviceD3 || !st->Suspended || !st->Prepared)
+        return;
+
+    WdfWaitLockAcquire(st->CtrlLock, NULL);
+    action = ntasi_aop_resume_plan(
+        T6030Rd32(st->Mapped[NTASI_T6030_RES_ASC], T6030_ASC_CPU_CTRL),
+        st->HibernateExit != FALSE);
+    if (action == NTASI_AOP_RESUME_RESTART) {
+        T6030_LOG(DPFLTR_INFO_LEVEL, "AOP lost power across hibernation; starting it again");
+        st->ColdRestarts++;
+        status = T6030ColdRestartLocked(st);
+    } else if (action == NTASI_AOP_RESUME_LOST) {
+        T6030ForgetHardwareLocked(st);
+        status = STATUS_DEVICE_NOT_READY;
+        st->Status.LastError = (LONG)status;
+    }
+    st->HibernateExit = FALSE;
+    st->Suspended = FALSE;
+
+    if (NT_SUCCESS(status) && !st->AopBooted)
+        status = STATUS_DEVICE_NOT_READY;
+    if (NT_SUCCESS(status) && st->AudioConfigured) {
+        Adapter->HardwareReady = TRUE;
+        st->Status.Stage = 8u;
+    }
+    if (st->AopBooted && st->AudioConfigured && st->DmaLock != NULL) {
+        BOOLEAN streamRunning;
+        BOOLEAN dmaActive;
+
+        /* CtrlLock -> DmaLock order; release both before StreamStart(). */
+        WdfSpinLockAcquire(st->DmaLock);
+        streamRunning = (st->StreamHook != NULL && st->StreamHook->Running) ? TRUE : FALSE;
+        dmaActive = st->HpaiDmaActive;
+        WdfSpinLockRelease(st->DmaLock);
+
+        restartStream = ntasi_t6030_should_resume_stream(
+                            st->AopBooted != FALSE,
+                            st->AudioConfigured != FALSE,
+                            streamRunning != FALSE,
+                            dmaActive != FALSE) ? TRUE : FALSE;
+    }
+    WdfWaitLockRelease(st->CtrlLock);
+
+    if (action != NTASI_AOP_RESUME_LIVE)
+        T6030PublishStatusRegistry(st, FALSE);
+    if (!NT_SUCCESS(status)) {
+        T6030_LOG(DPFLTR_ERROR_LEVEL, "no audio after resume: stage %u status 0x%08x",
+                  st->Status.Stage, (ULONG)status);
+    }
+    if (restartStream)
+        (VOID)AppleAopT6030StreamStart(st);
+}
+
+VOID AppleAopT6030D0Exit(PNTASI_AOP_ADAPTER Adapter, BOOLEAN Hibernating)
+{
+    PNTASI_AOP_T6030_STATE st = (Adapter != NULL) ? Adapter->T6030 : NULL;
+
+    if (st == NULL)
+        return;
+
+    /* Hold CtrlLock across BOTH marking Suspended AND stopping the stream/DMA
+     * timer so a concurrent T6030EvtStreamRun -> AppleAopT6030StreamStart
+     * cannot slip into an unlocked gap and leave ADMAC / DmaTimer active in D3. */
+    if (st->CtrlLock != NULL) {
+        WdfWaitLockAcquire(st->CtrlLock, NULL);
+        st->Suspended = TRUE;
+        st->HibernateExit = Hibernating;
+        Adapter->HardwareReady = FALSE;
+        T6030StreamStopLocked(st);
+        if (st->DmaLock != NULL) {
+            WdfSpinLockAcquire(st->DmaLock);
+            st->DmaTimerWatchdogMode = FALSE;
+            st->LastTimerIrqCount = 0;
+            st->LastTimerPeriods = st->HpaiPeriodsCompleted;
+            WdfSpinLockRelease(st->DmaLock);
+        }
+        InterlockedExchange(&st->AdmacIrqCount, 0);
+        WdfWaitLockRelease(st->CtrlLock);
+        T6030PublishStatusRegistry(st, FALSE);
+    } else if (st->DmaTimer != NULL) {
+        (VOID)WdfTimerStop(st->DmaTimer, TRUE);
+    }
 }
 
 VOID AppleAopT6030ReleaseHardware(PNTASI_AOP_ADAPTER Adapter)
@@ -2376,18 +2559,26 @@ VOID AppleAopT6030ReleaseHardware(PNTASI_AOP_ADAPTER Adapter)
     if (st == NULL)
         return;
 
-    if (st->BrokerDevice != NULL) {
-        PNTASI_T6030_BROKER_CTX broker = T6030BrokerGetContext(st->BrokerDevice);
-
-        ExWaitForRundownProtectionRelease(&broker->Rundown);
-        ExRundownCompleted(&broker->Rundown);
-        broker->State = NULL;
-        WdfObjectDelete(st->BrokerDevice);
-        st->BrokerDevice = NULL;
-    }
+    T6030DeleteBrokerControlDevice(st);
 
     AppleAopT6030AcxDetachCircuit(st);
-    AppleAopT6030StreamStop(st);
+    if (st->CtrlLock != NULL) {
+        WdfWaitLockAcquire(st->CtrlLock, NULL);
+        if (!st->Suspended)
+            T6030StreamStopLocked(st);
+        st->Suspended = TRUE;
+        WdfWaitLockRelease(st->CtrlLock);
+    }
+    /* Belt-and-braces: unconditionally clear HpaiDmaActive and drain DmaTimer
+     * before unmapping MMIO or freeing HpaiRing / st. */
+    if (st->DmaLock != NULL) {
+        WdfSpinLockAcquire(st->DmaLock);
+        st->HpaiDmaActive = FALSE;
+        WdfSpinLockRelease(st->DmaLock);
+    }
+    if (st->DmaTimer != NULL)
+        (VOID)WdfTimerStop(st->DmaTimer, TRUE);
+
     InterlockedExchange(&st->AdmacIrqEnabled, 0);
     st->AdmacIrqConnected = FALSE;
     if (st->AdmacInterrupt != NULL) {

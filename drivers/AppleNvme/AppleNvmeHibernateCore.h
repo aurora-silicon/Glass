@@ -56,23 +56,49 @@ bool ntasi_apple_nvme_hiber_opt_in(const char *arguments);
  * trusts it only after the magic, version, size and checksum all match.
  */
 #define NTASI_APPLE_NVME_DUMP_CONTEXT_MAGIC   0x50444e41u /* "ANDP" */
-#define NTASI_APPLE_NVME_DUMP_CONTEXT_VERSION 1u
+#define NTASI_APPLE_NVME_DUMP_CONTEXT_VERSION 2u
 #define NTASI_APPLE_NVME_DUMP_CONTEXT_FLAG_HIBER 0x1u
+#define NTASI_APPLE_NVME_DUMP_CONTEXT_FLAG_S4_ONLY 0x2u
+
+/* Encoded hardware profile and register contract IDs carried across dump/hiber. */
+#define NTASI_APPLE_NVME_DUMP_PROFILE_MAX   4u
+#define NTASI_APPLE_NVME_DUMP_HW_DEFAULT    0u
+#define NTASI_APPLE_NVME_DUMP_HW_T8015      1u
+#define NTASI_APPLE_NVME_DUMP_HW_T8103      2u
+#define NTASI_APPLE_NVME_DUMP_HW_T603X      3u
+#define NTASI_APPLE_NVME_DUMP_HW_SECURE_BAR 4u
+#define NTASI_APPLE_NVME_DUMP_HW_T8152      5u
+#define NTASI_APPLE_NVME_DUMP_HW_MAX        5u
 
 struct ntasi_apple_nvme_dump_context {
     uint32_t magic;
     uint32_t version;
     uint32_t size;
     uint32_t flags;
+    uint32_t profile;
+    uint32_t hw_layout_id;
+    uint32_t chip_id;
+    uint32_t reserved0;
     struct ntasi_apple_nvme_scsi_policy policy;
     uint32_t checksum; /* FNV-1a over every byte before this field */
     uint32_t reserved;
 };
 
-void ntasi_apple_nvme_dump_context_seal(
+/* Invalid or ambiguous S4 bounds invalidate the context, leaving live I/O alone. */
+bool ntasi_apple_nvme_dump_context_seal_ex(
     struct ntasi_apple_nvme_dump_context *context,
     const struct ntasi_apple_nvme_scsi_policy *policy,
-    bool hiber_opt_in);
+    bool hiber_opt_in,
+    uint32_t profile,
+    uint32_t hw_layout_id,
+    uint32_t chip_id,
+    const char *arguments);
+
+bool ntasi_apple_nvme_dump_context_seal(
+    struct ntasi_apple_nvme_dump_context *context,
+    const struct ntasi_apple_nvme_scsi_policy *policy,
+    bool hiber_opt_in,
+    const char *arguments);
 
 bool ntasi_apple_nvme_dump_context_valid(
     const struct ntasi_apple_nvme_dump_context *context);
@@ -95,7 +121,9 @@ enum ntasi_apple_nvme_dump_policy_status {
 /*
  * Pick the policy a dump copy runs with.
  *
- * - A fence in the dump copy's own arguments wins (write ranges or readonly).
+ * - A sealed hiber_ranges fence applies only to HIBER and RESUME. Explicit
+ *   dump bounds must agree with it. It never changes live or crash writes.
+ * - Otherwise the dump copy's own fence wins (write ranges or readonly).
  * - Otherwise a valid context that carries the hibernate opt-in supplies it.
  *   A context without the opt-in is ignored, so crash dumps behave exactly as
  *   before unless the user opted in.

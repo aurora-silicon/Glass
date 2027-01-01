@@ -2,6 +2,7 @@
 
 #include "agxw_queue.h"
 #include "agx_queue.h"
+#include "agx_vm_heap.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1100,6 +1101,101 @@ out:
     free(heaps);
 }
 
+static void test_vm_heap_pressure(void)
+{
+    const uint64_t mib = UINT64_C(0x100000);
+    const enum ntasi_agx_vm_heap_class cls = NTASI_AGX_VM_HEAP_GPU_SHARED;
+    struct ntasi_agx_vm_heap_set *set = calloc(1, sizeof(*set));
+    struct ntasi_agx_vm_heap_transaction *live = calloc(1, sizeof(*live));
+    struct ntasi_agx_vm_heap_transaction *next = calloc(1, sizeof(*next));
+    struct ntasi_agx_vm_heap_transaction_allocation out;
+    struct ntasi_agx_heap *heap;
+    uint64_t top;
+
+    check(set && live && next, "allocate VM pressure fixture");
+    if (!set || !live || !next)
+        goto out;
+    check(ntasi_agx_vm_heap_set_init(set, 256 * mib, 768 * mib) ==
+              NTASI_AGX_VM_HEAP_OK, "create two 256 MiB classes");
+    heap = &set->heaps[cls];
+    check(ntasi_agx_vm_heap_transaction_begin(set, live) == 0 &&
+          ntasi_agx_vm_heap_transaction_reserve(
+              set, live, cls, 1, 150 * mib, 0, &out) == 0 &&
+          ntasi_agx_vm_heap_transaction_publish(set, live) == 0,
+          "hold a published allocation");
+    top = heap->top;
+    check(ntasi_agx_vm_heap_transaction_begin(set, next) == 0 &&
+          ntasi_agx_vm_heap_transaction_reserve(
+              set, next, cls, 1, mib, 3, &out) == NTASI_AGX_VM_HEAP_ERR_HEAP,
+          "invalid alignment is not pressure");
+    check(ntasi_agx_vm_heap_transaction_reserve(
+              set, next, cls, 1, mib, 0, &out) == 0 &&
+          ntasi_agx_vm_heap_transaction_reserve(
+              set, next, cls, 1, 120 * mib, 0, &out) == NTASI_AGX_VM_HEAP_ERR_FULL &&
+          ntasi_agx_vm_heap_transaction_rollback(set, next) == 0 &&
+          heap->top == top && heap->active_count == 1 &&
+          !ntasi_agx_heap_last_block_idle(heap),
+          "pressure rolls back the partial request, not the live block");
+    check(ntasi_agx_vm_heap_transaction_retire(set, live) == 0 &&
+          ntasi_agx_vm_heap_transaction_begin(set, next) == 0 &&
+          ntasi_agx_vm_heap_transaction_reserve(
+              set, next, cls, 1, 120 * mib, 0, &out) == 0 &&
+          out.allocation.dva == heap->config.base &&
+          ntasi_agx_vm_heap_transaction_abort(set, next) == 0,
+          "the same request succeeds after retirement");
+    check(ntasi_agx_vm_heap_transaction_begin(set, next) == 0 &&
+          ntasi_agx_vm_heap_transaction_reserve(
+              set, next, cls, 1, 200 * mib, 0, &out) == NTASI_AGX_VM_HEAP_ERR_FULL &&
+          ntasi_agx_vm_heap_transaction_rollback(set, next) == 0 &&
+          ntasi_agx_heap_last_block_idle(heap),
+          "an idle block can prevent a larger contiguous allocation");
+    ntasi_agx_heap_drop_last_block(heap);
+    check(ntasi_agx_vm_heap_transaction_begin(set, next) == 0 &&
+          ntasi_agx_vm_heap_transaction_reserve(
+              set, next, cls, 1, 200 * mib, 0, &out) == 0 &&
+          out.allocation.dva == heap->config.base &&
+          !ntasi_agx_heap_last_block_idle(heap),
+          "reclaiming the idle tail restores the full address range");
+
+    /* Fill every slot with small allocations across several submissions.
+     * A per-packet limit, unlike a full heap, cannot improve on retirement. */
+    check(ntasi_agx_vm_heap_transaction_rollback(set, next) == 0,
+          "discard the large reservation");
+    for (uint32_t i = 0; i < NTASI_AGX_HEAP_MAX_NODES; i++) {
+        if (i % NTASI_AGX_VM_HEAP_MAX_ALLOCATIONS == 0) {
+            if (i != 0) {
+                check(ntasi_agx_vm_heap_transaction_reserve(
+                          set, live, cls, 1, 1, 0, &out) ==
+                          NTASI_AGX_VM_HEAP_ERR_CAPACITY,
+                      "an overlong packet is not heap pressure");
+                check(ntasi_agx_vm_heap_transaction_publish(set, live) == 0,
+                      "publish a batch of small allocations");
+            }
+            check(ntasi_agx_vm_heap_transaction_begin(set, live) == 0,
+                  "begin a batch of small allocations");
+        }
+        if (ntasi_agx_vm_heap_transaction_reserve(
+                set, live, cls, 1, 1, 0, &out) != 0) {
+            check(0, "all VM heap nodes must fit");
+            goto out;
+        }
+    }
+    check(ntasi_agx_vm_heap_transaction_publish(set, live) == 0 &&
+          ntasi_agx_vm_heap_transaction_begin(set, next) == 0 &&
+          ntasi_agx_vm_heap_transaction_reserve(
+              set, next, cls, 1, 1, 0, &out) == NTASI_AGX_VM_HEAP_ERR_FULL &&
+          ntasi_agx_vm_heap_transaction_rollback(set, next) == 0 &&
+          ntasi_agx_vm_heap_transaction_retire(set, live) == 0 &&
+          ntasi_agx_vm_heap_transaction_begin(set, next) == 0 &&
+          ntasi_agx_vm_heap_transaction_reserve(
+              set, next, cls, 1, 1, 0, &out) == 0,
+          "retiring one batch unblocks node exhaustion");
+out:
+    free(next);
+    free(live);
+    free(set);
+}
+
 int main(void)
 {
     check(agxw_queue_drain_cold_compute(13u, 4u) &&
@@ -1118,6 +1214,7 @@ int main(void)
     test_shared_role_namespace();
     test_heap_transaction_and_generation_ledger();
     test_persistent_queue_reservation_flush_pressure();
+    test_vm_heap_pressure();
     test_stats_ring_power_off_scan();
     test_powered_queue_quarantine_ring();
     printf("AgxwQueueTests: %u checks, %u failures\n", checks, failures);

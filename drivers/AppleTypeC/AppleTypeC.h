@@ -9,6 +9,7 @@
 #include "AppleTypeCIoctl.h"
 
 #define APPLE_TYPEC_TAG 'CTpA'
+#define APPLE_TYPEC_MAX_SPMI_BUSES 2u
 
 typedef struct _APPLE_TYPEC_PORT_STATE {
     BOOLEAN         Present;
@@ -43,6 +44,10 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
 
     uint32_t        ActivePhyMode;
     BOOLEAN         ActiveFlipped;
+    BOOLEAN         ActiveDpTwoLane;
+    BOOLEAN         ActiveUsb2Host;
+    BOOLEAN         PlugWasPresent;
+    ULONGLONG       PlugAttachQpc;
     uint32_t        PipeState;
     uint32_t        LastAceStatus;
     uint32_t        LastAceDataStatus;
@@ -164,7 +169,7 @@ typedef struct _APPLE_TYPEC_SOC_PROFILE {
 
 typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     WDFDEVICE       Device;
-    WDFINTERRUPT    Interrupts[2];
+    WDFINTERRUPT    Interrupts[APPLE_TYPEC_MAX_SPMI_BUSES];
     ULONG           InterruptObjCount;
     WDFWAITLOCK     Lock;
     WDFWAITLOCK     DpLock;
@@ -176,8 +181,8 @@ typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     BOOLEAN         HibernateExit; /* last D0Exit was for S4: hardware is cold on the next D0Entry */
 
     /* Shared MMIO windows from ACPI (\_SB.TYPC) */
-    volatile uint8_t *SpmiBase[2];   /* [0]=nub-spmi-a0, [1]=nub-spmi-a1 (dual-bus SoCs) */
-    ULONG             SpmiLen[2];
+    volatile uint8_t *SpmiBase[APPLE_TYPEC_MAX_SPMI_BUSES]; /* [0]=nub-spmi-a0, [1]=nub-spmi-a1 (dual-bus SoCs) */
+    ULONG             SpmiLen[APPLE_TYPEC_MAX_SPMI_BUSES];
     PHYSICAL_ADDRESS  PmgrNubPa;
     volatile uint8_t *PmgrNubBase;
     ULONG             PmgrNubLen;
@@ -206,7 +211,10 @@ typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     APPLE_TYPEC_MAGSAFE_STATUS MagSafeStatus;
 
     volatile LONG   InterruptCount;
+    volatile LONG   ForceFullPoll;
     uint32_t        PollTicks;
+    uint32_t        FastPollTicks;
+    PCALLBACK_OBJECT DpCallbackObj;
 } APPLE_TYPEC_DEVICE_CONTEXT, *PAPPLE_TYPEC_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_TYPEC_DEVICE_CONTEXT,

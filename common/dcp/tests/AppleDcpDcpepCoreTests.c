@@ -693,8 +693,18 @@ static void test_j414s_swap_payload(void)
           "J414s non-fixed rate cannot enable timestamps");
     check(asi_dcpep_j414s_uses_timestamps(3456, 2234, 120),
           "16-inch ProMotion 120 Hz timestamp policy");
-    check(!asi_dcpep_j414s_uses_timestamps(2560, 1664, 120),
-          "non-ProMotion Air geometry leaves timestamps clear");
+    check(!asi_dcpep_j414s_uses_timestamps(2560, 1664, 60),
+          "Air 60 Hz leaves timestamps clear");
+    check(asi_dcpep_j414s_uses_timestamps(4480, 2520, 120),
+          "iMac 4.5K 120 Hz enables swap timestamps dynamically");
+    check(!asi_dcpep_j414s_uses_timestamps(4480, 2520, 60),
+          "iMac 4.5K 60 Hz leaves timestamps clear");
+    check(asi_dcpep_j414s_uses_timestamps(3840, 2160, 120),
+          "4K 120 Hz enables swap timestamps dynamically");
+    check(!asi_dcpep_j414s_uses_timestamps(0, 1964, 120),
+          "zero width cannot enable timestamps");
+    check(!asi_dcpep_j414s_uses_timestamps(3024, 0, 120),
+          "zero height cannot enable timestamps");
 
     check(asi_dcpep_swap_submit_v13_5_pack(&config, payload) == ASI_DCPEP_OK,
           "V13_5 A408 pack");
@@ -762,6 +772,9 @@ static void test_j414s_swap_payload(void)
                          ASI_DCPEP_SWAP_PRIMARY_SLOT + 11u,
                  "ARGB", 4) == 0,
           "A408 BGRA fourcc wire bytes");
+    check(payload[0x468u + ASI_DCPEP_IOSURFACE_V13_5_SIZE *
+                               ASI_DCPEP_SWAP_PRIMARY_SLOT + 2u] == 1u,
+          "A408 primary alpha does not darken the picture");
     check(test_get_u64le(payload + 0x468u +
                          ASI_DCPEP_IOSURFACE_V13_5_SIZE *
                              ASI_DCPEP_SWAP_PRIMARY_SLOT + 0x51u) == 1u &&
@@ -859,6 +872,9 @@ static void test_j414s_swap_payload(void)
     check(test_get_u32le(payload + 0x54u +
                          4u * (ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u)) == 4u,
           "cursor surface id lands in zpos-1 slot");
+    check(payload[0x468u + ASI_DCPEP_IOSURFACE_V13_5_SIZE *
+                               (ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u) + 2u] == 0u,
+          "cursor keeps its straight alpha");
     check(test_get_u32le(payload + 0x64u +
                              0x10u * (ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u)) == 32u &&
               test_get_u32le(payload + 0x64u +
@@ -910,6 +926,9 @@ static void test_j414s_swap_payload(void)
     config.use_backlight = false;
     check(asi_dcpep_swap_submit_v13_5_pack(&config, payload) == ASI_DCPEP_OK,
           "captured J414s V13_5 geometry packs");
+    /* The capture predates the primary's premultiplied flag, checked above. */
+    payload[0x468u + ASI_DCPEP_IOSURFACE_V13_5_SIZE *
+                         ASI_DCPEP_SWAP_PRIMARY_SLOT + 2u] = 0u;
     for (byte_index = 0; byte_index < sizeof(payload); byte_index++) {
         fnv ^= payload[byte_index];
         fnv *= UINT64_C(1099511628211);

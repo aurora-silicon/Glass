@@ -5,7 +5,7 @@ Signature = "$WINDOWS NT$"
 Class = System
 ClassGuid = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider = %Provider%
-DriverVer = 12/27/2026,0.2.9.3
+DriverVer = 01/01/2027,0.2.14.1
 CatalogFile = AppleCentauriBus.cat
 PnpLockdown = 1
 [Manufacturer]
@@ -36,6 +36,8 @@ HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 ; (staged by tools\stage-aurora-vendorfw.ps1 from aurora-installer's vendorfw)
 ; and falls back to System32\drivers\AppleN1-25G76.ftab on J813.
 ; There is deliberately no default hash or redistributable firmware here.
+; Power saving on the idle link is off: DWORD AppleCentauriBusLinkPower=1 on
+; the device key turns it on at the next start (BUS.md L1-L7).
 [DriverFiles]
 AppleCentauriBus.sys
 [DestinationDirs]

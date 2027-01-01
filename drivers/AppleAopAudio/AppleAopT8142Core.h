@@ -212,6 +212,11 @@ uint32_t ntasi_t8142_admac_chan_base(uint32_t ch);
 /* CHAN_SRAM_CARVEOUT word for 2 KiB block @block of an SRAM of @sram_size_word. */
 int      ntasi_t8142_admac_carveout_word(uint32_t block, uint32_t sram_size_word,
                                          uint32_t *out_word);
+/* Map stream channel count to ADMAC BUS_WIDTH frame_words:
+ * ADMAC hardware only encodes frame sizes 0/1, 2, or 4 words. Channel counts
+ * matching {1, 2, 4} (1-ch cin, 2-ch cout, 4-amp J813 spkr) use their channel
+ * count; 3-ch hpai and 6-amp J815/J704 spkr use 0 (plain word stream). */
+uint32_t ntasi_t8142_admac_frame_words(uint32_t channels);
 /* BUS_WIDTH low byte: word size 1/2/4 bytes, frame window 0/1, 2 or 4 words. */
 uint32_t ntasi_t8142_admac_bus_width(uint32_t word_bytes, uint32_t frame_words);
 /* FIFOCTL: limit 0x30 words, threshold 0x18 words (Linux admac_program_config). */

@@ -32,7 +32,7 @@ NetAdapterCx adapter; it does not yet integrate with Windows WLAN Settings.
 | --- | --- |
 | `Centauri.h`, `Centauri.c` | KMDF resource and PCI identity checks; versioned platform lease; ACIPC context creation; bounded main messages with tag, length and status checks; little-endian wire access; FIFO ownership; explicit DMA quarantine on unconfirmed shutdown. |
 | `CentauriPlatformCore.c`, `CentauriPlatformWdf.c` | Control ROM/secondary/CCHI boot, shared SID-0 DART tables, per-radio allocation leases, and the KMDF interface adapter. |
-| `CentauriPcieCore.c`, `../AppleCentauriBus/AppleCentauriBus.c` | Exclusive ACPI N1 bus, checked resource claims, firmware hash verification, MSI mailboxes, kernel DMA allocation, radio PDOs and interface registration. Bounded bridge cycle, global PERST/link-down drain, and per-radio FLR where advertised. Compiled and model-tested; not hardware-qualified. |
+| `CentauriPcieCore.c`, `../AppleCentauriBus/AppleCentauriBus.c` | Exclusive ACPI N1 bus, checked resource claims, firmware hash verification, MSI mailboxes, kernel DMA allocation, radio PDOs and interface registration. Bounded bridge cycle, global PERST/link-down drain, and a per-radio stop without a function reset. Compiled and model-tested; not hardware-qualified. |
 | `../AppleCentauriBluetooth/AppleCentauriBluetooth.c` | Native Beta ring configuration; command/event, classic ACL and LE ACL transport; BTHX version/capability/read/write handling; cancellable read queues on the HCI child PDO; polling; startup and connection translations. |
 | `../AppleCentauriWifi/CentauriWifiRadio.c` | Alpha command, response, event, management and packet rings; scanning; WPA2/CCMP single-link association; station/link addresses; RX buffer recycling; bounded TX and coalesced completion handling. |
 | `../AppleCentauriWifi/AppleCentauriWifi.c` | NetAdapterCx packet queues, fragment copying, queue notification/cancellation, link indications and administrator-only configuration controls. |
@@ -42,8 +42,8 @@ NetAdapterCx adapter; it does not yet integrate with Windows WLAN Settings.
 ## Hardware lessons represented in source
 
 The shared transport uses a 0x300 context with four independent index arrays.
-Alpha has 192 TR / 234 CR entries, a 16-MiB window and a reserved 5-MiB scratch
-region at +8 MiB. Beta has 22 TR / one CR entry and a main completion footer
+Alpha has 192 TR / 234 CR entries, a 16-MiB window (32 MiB with `WifiAwdl` or `WifiRxLarge`) and a
+reserved 5-MiB scratch region at +8 MiB. Beta has 22 TR / one CR entry and a main completion footer
 of four words. Beta doorbells carry the producer value and select a ring by
 register offset; Alpha's ring doorbells carry 1. These are different contracts.
 

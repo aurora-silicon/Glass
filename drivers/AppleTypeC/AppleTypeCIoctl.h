@@ -14,6 +14,7 @@
 #define APPLE_TYPEC_DOS_DEVICE_NAME     L"\\DosDevices\\AppleTypeC"
 #define APPLE_TYPEC_WIN32_DEVICE_NAME   "\\\\.\\AppleTypeC"
 #define APPLE_TYPEC_NT_DEVICE_NAME      L"\\Device\\AppleTypeC"
+#define APPLE_TYPEC_DP_CALLBACK_NAME    L"\\Callback\\AuroraTypecDpEvent"
 
 /* Shared Mu -> Windows zero-blob tunable handoff table ABI (matches Mu AuraJ813UsbDevices.h). */
 #define AURA_USBC_HANDOFF_MAGIC          0x54435541u /* 'AUCT' */

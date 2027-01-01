@@ -92,7 +92,8 @@
       "256": "PINS_CONNECTED",
       "512": "PIN_WRITTEN",
       "1024": "PIN_REFUSED",
-      "2048": "DIAG_PREPROCESS"
+      "2048": "DIAG_PREPROCESS",
+      "4096": "SESSION_ADOPTED"
     }
   }
 }

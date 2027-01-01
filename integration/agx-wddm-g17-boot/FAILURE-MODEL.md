@@ -219,6 +219,32 @@ S14. The interrupt handler reads a mailbox of a domain that is down. It is
 S15. An idle word read at the hold (domain gated, actual 0 or 4) is put back
     as the target, so that the domain stays off after the release.
 
+## Hand-over to an updated driver (T8142)
+
+Written before the code; the whole list is
+`drivers/AppleAgxWddm/FAILURE-MODES-live-update.md`. A driver update without a
+restart leaves the firmware running: the last driver holds the session as for a
+SoC sleep and lets go of it (`agxw_g17_boot_handover_detach()`), the updated one
+binds its own callbacks to the same structure
+(`agxw_g17_boot_handover_adopt()`) and releases the hold.
+
+H1. A session that cannot go on is handed over: not running, faulted, off,
+    suspended, in a warm start or a stop, of another chip, with a page table
+    change under way, or not held. Refused, the session untouched.
+H2. A pointer into the last driver stays: its image is gone, and the first use
+    is a jump into nothing. Every aligned word of the session is compared with
+    the executable's own range.
+H3. The hand-over itself touches the GPU: no register is read or written until
+    the updated driver uses the session, and no interrupt handler is told.
+H4. The updated driver takes a session that still has a driver, takes it twice,
+    or brings no callback for something the session will need later.
+H5. The conversation is broken: a report written between the two drivers is
+    lost, the control counters start over, or something still goes through the
+    last driver's callbacks.
+H6. A SoC sleep or a second update after the first one fails.
+H7. The memory was lost between the two (a hibernation): seen from memory,
+    before the adoption.
+
 ## SoC sleep in the miniport (T8142, `GpuSocSleep`)
 
 Written before the code. The miniport holds the session (above) during a
@@ -266,9 +292,10 @@ W11. A stop, a remove, or a start that failed leaves the thread or the gate's
     callback behind, or stays down for good: the callback is taken back, the
     thread joined, the session opened, then the role left; in that order, and
     without DeviceLock while waiting.
-W12. The knob is off, there is no hypervisor, no power plug-in, or one of
-    another gate version: nothing is held and the role never votes, so the
-    SoC does not sleep. Without the knob nothing of this is started.
+W12. The knob is off (0, or absent where Aura does not sleep the SoC), there
+    is no hypervisor, no power plug-in, or one of another gate version:
+    nothing is held and the role never votes, so the SoC does not sleep. With
+    the knob off nothing of this is started.
 W13. The journal is written to the disk for every hold: holds are counted,
     only a restart or a loss is journalled.
 W14. A shutdown or a fatal stop of the GPU while held stops coprocessors of a

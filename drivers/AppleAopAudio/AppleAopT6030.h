@@ -24,6 +24,7 @@
 #include "AppleAopAfkCore.h"
 #include "AppleAopIoctl.h"
 #include "AppleAopT8152Core.h"
+#include "../../common/audio/AppleAopMicDspCore.h"
 #include "AppleAopT6030Core.h"
 
 typedef struct _NTASI_AOP_ADAPTER NTASI_AOP_ADAPTER, *PNTASI_AOP_ADAPTER;
@@ -52,6 +53,7 @@ typedef struct _NTASI_AOP_ADAPTER NTASI_AOP_ADAPTER, *PNTASI_AOP_ADAPTER;
 #define NTASI_T6030_PAGE_SIZE            0x4000u
 #define NTASI_T6030_DMA_TIMER_MS         2u
 #define NTASI_T6030_DMA_WATCHDOG_MS      10u
+#define NTASI_T6030_BROKER_CLOSE_MS      2000u /* PR #366: bounded client handle drain */
 #define NTASI_T6030_HPAI_PERIOD_FRAMES   240u   /* 5 ms @ 48 kHz */
 #define NTASI_T6030_HPAI_PERIOD_BYTES    (NTASI_T6030_HPAI_PERIOD_FRAMES * 12u) /* 2880 B */
 #define NTASI_T6030_HPAI_PERIODS         4u     /* 11520 B -> fits inside 32 KiB HpaiRing */
@@ -69,15 +71,14 @@ typedef struct _NTASI_T6030_PACKET_NOTIFY {
 #define NTASI_T6030_MAX_DMA_ALLOCS       160u
 #define NTASI_T6030_MAX_L1_TABLES        16u
 #define NTASI_T6030_MAX_L2_TABLES        48u
-#define NTASI_T6030_MAX_FW_SEGS          8u
-#define NTASI_T6030_MAX_DAPF_WINS        16u
 
 /* HFDC-2400000 constants (verified against live J514s ADT) */
 #define NTASI_T6030_DEV_LILB             0x6C696C62u /* "lilb" */
 #define NTASI_T6030_PROP_HFDECIMATOR     212u
 #define NTASI_T6030_HFDC_COEFF_SLOTS     1023u
 #define NTASI_T6030_HFDC_CONFIG_LEN      (16u + NTASI_T6030_HFDC_COEFF_SLOTS * 8u) /* 8200 B */
-#define NTASI_T6030_HFDC_MAX_ADT_BYTES   4096u
+
+C_ASSERT(NTASI_T6030_CAL_MAX_BYTES == NTASI_AOP_BROKER_CAL_MAX_BYTES);
 
 /* Persisted diagnostic telemetry written to Device Parameters\AppleAopT6030Status */
 #define NTASI_T6030_STATUS_SIGNATURE     0x30333036u /* "6030" */
@@ -173,17 +174,6 @@ typedef struct _NTASI_T6030_DART_STREAM {
     volatile uint64_t *L2Va[NTASI_T6030_MAX_L2_TABLES];
 } NTASI_T6030_DART_STREAM;
 
-typedef struct _NTASI_T6030_FW_SEG {
-    uint64_t Phys;
-    uint64_t Remap;
-    uint32_t Size;
-} NTASI_T6030_FW_SEG;
-
-typedef struct _NTASI_T6030_DAPF_WIN {
-    uint64_t Start;
-    uint64_t End;
-} NTASI_T6030_DAPF_WIN;
-
 typedef struct _NTASI_T6030_AFK_EP {
     BOOLEAN  HasTx;
     BOOLEAN  HasRx;
@@ -212,7 +202,7 @@ typedef struct _NTASI_T6030_ACX_HOOK {
     ULONGLONG FramesTransferred;
     ULONGLONG LastPacketQpc;
     BOOLEAN   Running;
-    struct ntasi_t6030_mic_dsp Dsp;
+    struct ntasi_aop_mic_dsp Dsp;
 } NTASI_T6030_ACX_HOOK, *PNTASI_T6030_ACX_HOOK;
 
 typedef struct _NTASI_AOP_T6030_STATE {
@@ -235,34 +225,7 @@ typedef struct _NTASI_AOP_T6030_STATE {
     NTASI_T6030_DMA_ALLOC   HpaiRing;   /* 32 KiB SID10 cyclic ring for ADMAC ch 1  */
 
     /* ADT-extracted firmware, calibration, PDM & HFDC parameters */
-    NTASI_T6030_FW_SEG   FwSegs[NTASI_T6030_MAX_FW_SEGS];
-    ULONG                FwSegCount;
-    NTASI_T6030_DAPF_WIN DapfWins[NTASI_T6030_MAX_DAPF_WINS];
-    ULONG                DapfWinCount;
-    ULONG                SensorCalMask;
-    NTASI_AOP_SENSOR_CAL_ENTRY AccelCal[3];
-    NTASI_AOP_SENSOR_CAL_ENTRY GyroCal[3];
-
-    /* audio-pdm2 ADT properties */
-    BOOLEAN              AdtPdmFound;
-    uint32_t             PdmBytesPerSample;
-    uint32_t             PdmClockSource;
-    uint32_t             PdmFrequency;
-    uint32_t             PdmcFrequency;
-    uint32_t             PdmSlowClockSpeed;
-    uint32_t             PdmFastClockSpeed;
-    uint32_t             PdmChannelPolarity;
-    uint32_t             PdmChannelPhase;
-    uint32_t             PdmMicTurnOnMs;
-    uint32_t             PdmMicSettleMs;
-
-    /* hfdc-2400000 ADT properties */
-    BOOLEAN              AdtHfdcFound;
-    uint32_t             HfdcLatency;
-    uint8_t              HfdcRatios[4];
-    uint32_t             HfdcFilterLengths;
-    uint32_t             HfdcCoeffBytes;
-    uint8_t              HfdcCoeffs[NTASI_T6030_HFDC_MAX_ADT_BYTES];
+    struct ntasi_t6030_adt_data Adt;
 
     /* RTKit / AFK EPIC v2 transport (protected by CtrlLock) */
     BOOLEAN              AopBooted;
@@ -325,6 +288,12 @@ typedef struct _NTASI_AOP_T6030_STATE {
     ACXCIRCUIT           CircuitHpai;
     PNTASI_T6030_ACX_HOOK StreamHook;
 
+    /* Power (protected by CtrlLock) */
+    BOOLEAN              Suspended;       /* D0 exit .. D0 entry: no hardware access */
+    BOOLEAN              HibernateExit;   /* last D0 exit entered hibernation */
+    BOOLEAN              Prepared;        /* initial PrepareHardware completed */
+    ULONG                ColdRestarts;
+
     /* Telemetry snapshot */
     NTASI_AOP_T6030_STATUS Status;
 } NTASI_AOP_T6030_STATE, *PNTASI_AOP_T6030_STATE;
@@ -336,8 +305,9 @@ NTSTATUS AppleAopT6030PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
                                       WDFCMRESLIST ResourcesRaw,
                                       WDFCMRESLIST ResourcesTranslated);
 VOID     AppleAopT6030ReleaseHardware(PNTASI_AOP_ADAPTER Adapter);
-VOID     AppleAopT6030D0Entry(PNTASI_AOP_ADAPTER Adapter);
-VOID     AppleAopT6030D0Exit(PNTASI_AOP_ADAPTER Adapter);
+VOID     AppleAopT6030D0Entry(PNTASI_AOP_ADAPTER Adapter,
+                              WDF_POWER_DEVICE_STATE PreviousState);
+VOID     AppleAopT6030D0Exit(PNTASI_AOP_ADAPTER Adapter, BOOLEAN Hibernating);
 
 NTSTATUS AppleAopT6030StreamStart(PNTASI_AOP_T6030_STATE State);
 VOID     AppleAopT6030StreamStop(PNTASI_AOP_T6030_STATE State);

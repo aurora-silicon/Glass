@@ -41,8 +41,14 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 
-# Drivers held to these rules. Additive by design: another workstream adding
-# its own directory here should not have to touch anything else.
+# Roots scanned across the full tree for executable RWX MmMapIoSpace( calls.
+FULL_TREE_MMIO_ROOTS = ("drivers", "common")
+KERNEL_SOURCE_SUFFIXES = (".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx")
+
+# Drivers held to the full strict rule set (legacy pool, NonPagedPool,
+# MmAllocateContiguousMemory, MmMapIoSpaceEx protection, etc.). Additive by
+# design: another workstream adding its own directory here should not have to
+# touch anything else.
 GUARDED_DRIVERS = (
     "common/display",
     "common/dcp",
@@ -50,6 +56,10 @@ GUARDED_DRIVERS = (
     "drivers/AppleSepAttest",
     "drivers/AppleAvd",
     "drivers/AppleAve",
+    "drivers/AppleCodecCommon",
+    "drivers/AppleJpeg",
+    "drivers/AppleProRes",
+    "drivers/AppleScaler",
 )
 
 # Drivers additionally required to make the runtime NX opt-in call. Only
@@ -60,16 +70,20 @@ REQUIRE_POOL_NX_RUNTIME = {
     "drivers/AppleSepAttest": "AppleSepAttest.c",
     "drivers/AppleAvd": "AppleAvd.c",
     "drivers/AppleAve": "AppleAve.c",
+    "drivers/AppleJpeg": "AppleJpeg.c",
+    "drivers/AppleProRes": "AppleProRes.c",
+    "drivers/AppleScaler": "AppleScaler.c",
 }
 
 
 def strip_comments_and_strings(text: str) -> str:
-    """Remove C comments and string/char literals.
+    """Remove C/C++ comments and string/char literals while preserving line numbers.
 
     Without this the guard trips on its own documentation: several of these
     files explain in prose exactly which APIs are forbidden, and a guard that
     punishes you for naming the thing you are banning trains people to stop
-    documenting it.
+    documenting it. Preserving newlines inside stripped spans keeps 1-based line
+    numbers exact for diagnostics.
     """
     out = []
     i = 0
@@ -79,14 +93,17 @@ def strip_comments_and_strings(text: str) -> str:
         nxt = text[i + 1] if i + 1 < n else ""
         if c == "/" and nxt == "*":
             end = text.find("*/", i + 2)
-            i = n if end < 0 else end + 2
-            out.append(" ")
+            span_end = n if end < 0 else end + 2
+            newlines = text.count("\n", i, span_end)
+            out.append(" " + ("\n" * newlines) + (" " if newlines else ""))
+            i = span_end
         elif c == "/" and nxt == "/":
             end = text.find("\n", i)
             i = n if end < 0 else end
             out.append(" ")
         elif c in "\"'":
             quote = c
+            start = i
             i += 1
             while i < n:
                 if text[i] == "\\":
@@ -96,12 +113,16 @@ def strip_comments_and_strings(text: str) -> str:
                     i += 1
                     break
                 i += 1
-            out.append(" ")
+            newlines = text.count("\n", start, min(i, n))
+            out.append(" " + ("\n" * newlines) + (" " if newlines else ""))
         else:
             out.append(c)
             i += 1
     return "".join(out)
 
+
+MM_MAP_IO_SPACE_CALL = re.compile(r"\bMmMapIoSpace\s*\(")
+MM_MAP_IO_SPACE_WHY = "maps RWX on ARM64; use MmMapIoSpaceEx with an explicit protection"
 
 # (name, compiled pattern, why it is banned)
 BANNED = (
@@ -112,8 +133,8 @@ BANNED = (
     ),
     (
         "executable MMIO mapping",
-        re.compile(r"\bMmMapIoSpace\s*\("),
-        "maps RWX on ARM64; use MmMapIoSpaceEx with an explicit protection",
+        MM_MAP_IO_SPACE_CALL,
+        MM_MAP_IO_SPACE_WHY,
     ),
     (
         "executable pool type",
@@ -138,7 +159,52 @@ MAP_IO_CALL = re.compile(r"\bMmMapIoSpaceEx\s*\((.*?)\)", re.S)
 
 def source_files(driver: str) -> list[Path]:
     root = REPO / driver
-    return sorted(p for p in root.rglob("*") if p.suffix in (".c", ".h") and "tests" not in p.parts)
+    return sorted(
+        p for p in root.rglob("*")
+        if p.is_file()
+        and p.suffix.lower() in KERNEL_SOURCE_SUFFIXES
+        and not any(part.lower() == "tests" for part in p.relative_to(REPO).parts)
+    )
+
+
+def full_tree_source_files(
+    repo_root: Path = REPO,
+    *,
+    exclude_dirs: tuple[str, ...] = (),
+) -> list[Path]:
+    """All kernel C/C++ sources under drivers/ and common/, excluding tests/."""
+    excluded = tuple(Path(d).parts for d in exclude_dirs)
+    files: list[Path] = []
+    for top in FULL_TREE_MMIO_ROOTS:
+        root = repo_root / top
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in KERNEL_SOURCE_SUFFIXES:
+                continue
+            rel_parts = path.relative_to(repo_root).parts
+            if any(part.lower() == "tests" for part in rel_parts):
+                continue
+            if any(rel_parts[:len(ex)] == ex for ex in excluded):
+                continue
+            files.append(path)
+    return files
+
+
+def scan_full_tree_mmmapiospace(
+    repo_root: Path = REPO,
+    *,
+    exclude_dirs: tuple[str, ...] = (),
+) -> list[str]:
+    """Scan all drivers/ and common/ C/C++ sources (excluding tests/) for RWX MmMapIoSpace(."""
+    failures: list[str] = []
+    for path in full_tree_source_files(repo_root, exclude_dirs=exclude_dirs):
+        stripped = strip_comments_and_strings(path.read_text(errors="replace"))
+        rel = path.relative_to(repo_root).as_posix()
+        for match in MM_MAP_IO_SPACE_CALL.finditer(stripped):
+            lineno = stripped.count("\n", 0, match.start()) + 1
+            failures.append(f"{rel}:{lineno}: executable MMIO mapping: {MM_MAP_IO_SPACE_WHY}")
+    return failures
 
 
 def scan_text(text: str) -> list[str]:
@@ -188,7 +254,7 @@ def scan_driver(driver: str) -> list[str]:
     return failures
 
 
-def scan_all() -> list[str]:
+def scan_guarded_drivers() -> list[str]:
     failures = []
     checked_nx: set[str] = set()
     for driver in GUARDED_DRIVERS:
@@ -198,6 +264,12 @@ def scan_all() -> list[str]:
     for driver, entry in REQUIRE_POOL_NX_RUNTIME.items():
         if driver not in checked_nx:
             failures.extend(scan_pool_nx_runtime(driver, entry))
+    return failures
+
+
+def scan_all() -> list[str]:
+    failures = scan_guarded_drivers()
+    failures.extend(scan_full_tree_mmmapiospace(REPO, exclude_dirs=GUARDED_DRIVERS))
     return failures
 
 
@@ -258,7 +330,11 @@ def main() -> int:
         print(f"kernel-safety: {failure}", file=sys.stderr)
     if failures:
         return 1
-    print(f"kernel-safety: {len(GUARDED_DRIVERS)} drivers clean")
+    scanned_count = len(full_tree_source_files(REPO))
+    print(
+        f"kernel-safety: {len(GUARDED_DRIVERS)} guarded drivers + "
+        f"{scanned_count} full-tree C/C++ files clean"
+    )
     return 0
 
 

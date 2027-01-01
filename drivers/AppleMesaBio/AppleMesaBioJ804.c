@@ -4321,7 +4321,7 @@ MesaJ804ProbeAndMap(
     Backend->Device = Device;
 
     if (ResourcesTranslated == NULL)
-        return STATUS_NOT_FOUND;
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
 
     count = WdfCmResourceListGetCount(ResourcesTranslated);
     for (i = 0U; i < count && memIdx < MESA_J804_EXPECTED_RES_COUNT; i++) {
@@ -4343,11 +4343,12 @@ MesaJ804ProbeAndMap(
     }
 
     if (memIdx < MESA_J804_EXPECTED_RES_COUNT)
-        return STATUS_NOT_FOUND;
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
 
     /* Map Window 3 (EL2 handoff RO) first and validate MESAJ804 signature. */
-    if (wins[3].Size < sizeof(mesa_j804_handoff_t))
-        return STATUS_NOT_FOUND;
+    if (wins[3].Size < sizeof(mesa_j804_handoff_t) ||
+        wins[4].Size < MESA_J804_MIN_ARENA_SIZE)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
 
     wins[3].Va = MmMapIoSpaceEx(wins[3].Phys, wins[3].Size,
                                 PAGE_READONLY | PAGE_WRITECOMBINE);
@@ -4356,7 +4357,7 @@ MesaJ804ProbeAndMap(
 
     if (MesaJ804LoadHandoff(Backend, wins[3].Va, wins[3].Size) != MESA_BIO_OK) {
         MmUnmapIoSpace(wins[3].Va, wins[3].Size);
-        return STATUS_NOT_FOUND;
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
     /* Map MMIO Windows 0..2 as Device-nGnRnE (PAGE_NOCACHE) and Window 4
@@ -4369,8 +4370,7 @@ MesaJ804ProbeAndMap(
     wins[4].Va = MmMapIoSpaceEx(wins[4].Phys, wins[4].Size, PAGE_READWRITE | PAGE_WRITECOMBINE);
 
     if (wins[0].Va == NULL || wins[1].Va == NULL ||
-        wins[2].Va == NULL || wins[4].Va == NULL ||
-        wins[4].Size < MESA_J804_MIN_ARENA_SIZE) {
+        wins[2].Va == NULL || wins[4].Va == NULL) {
         for (i = 0U; i < MESA_J804_EXPECTED_RES_COUNT; i++)
             MesaJ804UnmapWindow(&wins[i]);
         mesa_secure_zero(&Backend->Handoff, sizeof(Backend->Handoff));

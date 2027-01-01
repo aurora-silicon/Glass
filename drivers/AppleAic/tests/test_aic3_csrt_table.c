@@ -145,6 +145,19 @@ static void test_m4_family_aliased_round_trip(void)
                                            NTASI_AIC3_T6050_NR_IRQ - 1u) == 0);
     assert(ntasi_aic3_is_t6050_msi_profile(3, UINT32_C(0x6050),
                                            NTASI_AIC3_T6050_NR_IRQ + 1u) == 0);
+
+    assert(ntasi_aic3_is_t6051_msi_profile(3, UINT32_C(0x6051),
+                                           NTASI_AIC3_T6050_NR_IRQ) != 0);
+    assert(ntasi_aic3_is_t6051_msi_profile(3, UINT32_C(0x6051),
+                                           UINT32_C(3584)) != 0);
+    assert(ntasi_aic3_is_t6051_msi_profile(3, UINT32_C(0x6051),
+                                           NTASI_AIC3_T6050_MSI_LAST) == 0);
+    assert(ntasi_aic3_is_t6051_msi_profile(3, UINT32_C(0x6051),
+                                           UINT32_C(4097)) == 0);
+    assert(ntasi_aic3_is_t6051_msi_profile(3, UINT32_C(0x6050),
+                                           NTASI_AIC3_T6050_NR_IRQ) == 0);
+    assert(ntasi_aic3_is_t6051_msi_profile(2, UINT32_C(0x6051),
+                                           NTASI_AIC3_T6050_NR_IRQ) == 0);
 }
 
 int main(void)

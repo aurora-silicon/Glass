@@ -75,6 +75,7 @@
 #include <wdf.h>
 
 #include "AppleDartClientAbi.h"
+#include "AppleBcmDartAdt.h"
 /* For NTASI_APPLE_BCM_MSI_DOORBELL_IOVA: the acquire path is the only place
  * that sees both the DART's mapped doorbell IOVA and the address this build
  * expects the HAL to publish, so it is where the two are compared. */
@@ -82,16 +83,7 @@
 
 #define APPLE_BCM_DART_POOL_TAG 'DmcB' /* "BcmD" */
 
-#define APPLE_BCM_DART_T8020_APCIE0_PA 0x0000000681008000ULL
-#define APPLE_BCM_DART_T6000_APCIE0_PA 0x0000000581008000ULL
 #define APPLE_BCM_DART_APCIE0_SIZE 0x4000u
-#define APPLE_T8103_DART_WIFI_SID 0u
-#define APPLE_T6000_DART_WIFI_SID 1u
-
-typedef enum _APPLE_BCM_DART_BYPASS_PTE_FORMAT {
-    APPLE_BCM_DART_BYPASS_PTE_T8020 = 0,
-    APPLE_BCM_DART_BYPASS_PTE_T6000 = 1,
-} APPLE_BCM_DART_BYPASS_PTE_FORMAT;
 
 /*
  * The control code both clients issue, published here rather than hidden in
@@ -148,6 +140,7 @@ typedef struct _APPLE_BCM_DART_CLIENT {
     BOOLEAN ReleaseConfirmed;
     uint64_t Token;
     uint32_t Rid;
+    uint32_t BypassCompat;
     uint64_t BypassDartBase;
     uint32_t BypassSid;
     uint32_t BypassPteFormat;
@@ -200,13 +193,23 @@ typedef struct _APPLE_BCM_DART_CLIENT {
  *                              or arrival timeout)
  * Any other failure is the underlying WDF error, also logged.
  */
+/*
+ * Resolve whether this device should use direct T8020/T6000 DART bypass
+ * (and PAGE_WRITECOMBINE BAR mapping) or route through AppleDart.sys
+ * (PAGE_NOCACHE BAR mapping), inspecting live ADT /arm-io/dart-apcie0 plus
+ * the optional DartBypass device-key override.
+ *
+ * Fails closed with STATUS_DEVICE_CONFIGURATION_ERROR if DartBypass=1 is
+ * forced on an incompatible DART (e.g. dart,t8110 on M2 T8112 / M3 / M4 / J704)
+ * or if live ADT is unavailable/invalid when direct bypass is required.
+ */
+NTSTATUS AppleBcmDartClientResolvePolicy(WDFDEVICE Device, uint32_t Rid,
+                                         PCSTR LogPrefix,
+                                         PAPPLE_BCM_DART_POLICY OutPolicy);
+
 NTSTATUS AppleBcmDartClientOpen(WDFDEVICE Device,
                                 PAPPLE_BCM_DART_CLIENT Client,
                                 PCSTR LogPrefix);
-
-VOID AppleBcmDartClientSetBypassTarget(PAPPLE_BCM_DART_CLIENT Client,
-                                       uint64_t DartBase, uint32_t Sid,
-                                       uint32_t PteFormat);
 
 /*
  * Acquire this function's client slot and learn its usable IOVA partition.

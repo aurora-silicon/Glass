@@ -102,6 +102,48 @@ AppleAneAdtSelectSupportedSoc(uint32_t detectedChip, uint32_t aneType)
     }
 }
 
+/* Legacy physical ANE engine base addresses used ONLY as a fallback when live
+ * ADT is unavailable or omits both chip-id and ane-type. */
+#define APPLE_ANE_ADT_LEGACY_T6030_ENGINE_PA 0x308000000ULL
+#define APPLE_ANE_ADT_LEGACY_T6031_ENGINE_PA 0x3C8000000ULL
+#define APPLE_ANE_ADT_LEGACY_T6050_ENGINE_PA 0x508000000ULL
+#define APPLE_ANE_ADT_LEGACY_T8142_ENGINE_PA 0x420000000ULL
+#define APPLE_ANE_ADT_LEGACY_T8152_ENGINE_PA 0x418000000ULL
+
+static __inline uint32_t
+AppleAneAdtLegacySocFromEngineBase(uint64_t engineBase)
+{
+    switch (engineBase) {
+    case APPLE_ANE_ADT_LEGACY_T6030_ENGINE_PA: return 0x6030u;
+    case APPLE_ANE_ADT_LEGACY_T6031_ENGINE_PA: return 0x6031u;
+    case APPLE_ANE_ADT_LEGACY_T6050_ENGINE_PA: return 0x6050u;
+    case APPLE_ANE_ADT_LEGACY_T8142_ENGINE_PA: return 0x8142u;
+    case APPLE_ANE_ADT_LEGACY_T8152_ENGINE_PA: return 0x8152u;
+    default:                                   return 0u;
+    }
+}
+
+/*
+ * ADT-first SoC profile resolution for AppleAne:
+ *   1. When live ADT is available and reports chip-id or ane-type, classify
+ *      strictly via AppleAneAdtSelectSupportedSoc() and fail closed (0) on any
+ *      unrecognized/unsupported silicon — NEVER falling back to _CRS bases.
+ *   2. ONLY when live ADT is unavailable (or provides neither chip-id nor
+ *      ane-type), fall back to legacy _CRS engine-base matching; unknown bases
+ *      still fail closed (0).
+ */
+static __inline uint32_t
+AppleAneAdtResolveProfileSoc(
+    int adtAvailable,
+    uint32_t adtChipId,
+    uint32_t adtAneType,
+    uint64_t crsEngineBase)
+{
+    if (adtAvailable && (adtChipId != 0u || adtAneType != 0u))
+        return AppleAneAdtSelectSupportedSoc(adtChipId, adtAneType);
+    return AppleAneAdtLegacySocFromEngineBase(crsEngineBase);
+}
+
 static __inline const char *
 AppleAneAdtArchNameAscii(uint32_t socId)
 {

@@ -332,13 +332,13 @@ VOID WifiLocalEapolReset(WIFI_DEVICE *W) {
 /* Bus.Lock held. Starts a local WPA2-PSK 4-way handshake after firmware-run
  * join succeeded (Port == CenPortEapolOnly, RxHold == 1) by queueing synthetic
  * EAPOL-Key M1 into W->Rx. */
-BOOLEAN WifiLocalEapolStart(WIFI_DEVICE *W, const UCHAR Pmk[32],
+BOOLEAN WifiLocalEapolStart(WIFI_DEVICE *W, const CEN_WIFI_CREDENTIAL *Credential,
                             const UCHAR *BeaconFrame, ULONG BeaconLength) {
     UCHAR rsnIe[CEN_LOCAL_EAPOL_RSN_MAX], rsnxeIe[CEN_LOCAL_EAPOL_RSNXE_MAX], anonce[32], m1[113];
     UCHAR rsnLen, rsnxeLen = 0u;
     KIRQL irql;
     BOOLEAN pushed;
-    if (!W || !Pmk || W->Port != CenPortEapolOnly) return FALSE;
+    if (!W || !Credential || !Credential->HavePmk || W->Port != CenPortEapolOnly) return FALSE;
     rsnLen = ExtractBeaconRsnIes(W, BeaconFrame, BeaconLength, rsnIe, rsnxeIe, &rsnxeLen);
     if (!rsnLen) return FALSE;
     LocalEapolNonce(W, anonce);
@@ -366,7 +366,7 @@ BOOLEAN WifiLocalEapolStart(WIFI_DEVICE *W, const UCHAR Pmk[32],
     W->LocalEapol.RsnxeLength = rsnxeLen;
     W->LocalEapol.DiagFrameLen = BeaconLength;
     W->LocalEapol.DiagRsnHdr = (rsnLen >= 4u) ? ((ULONG)rsnIe[0] | ((ULONG)rsnIe[1] << 8) | ((ULONG)rsnIe[2] << 16) | ((ULONG)rsnIe[3] << 24)) : 0u;
-    RtlCopyMemory(W->LocalEapol.Pmk, Pmk, 32u);
+    RtlCopyMemory(W->LocalEapol.Pmk, Credential->Pmk, 32u);
     RtlCopyMemory(W->LocalEapol.ANonce, anonce, 32u);
     RtlCopyMemory(W->LocalEapol.RsnIe, rsnIe, rsnLen);
     if (rsnxeLen) RtlCopyMemory(W->LocalEapol.RsnxeIe, rsnxeIe, rsnxeLen);

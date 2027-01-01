@@ -75,4 +75,38 @@ if [ -n "$m1n1_hv_tpm" ]; then
     fi
 fi
 
+# Cross-check Mu's AuraTpmCrbAcpi.h, a copy of the Glass header in a separate
+# repository and build, and m1n1's /chosen/aura,tpm-base handoff. Set MU_ROOT
+# to the Mu checkout; otherwise the sibling checkout at ../../../mu is used
+# when it is present. An explicit MU_ROOT without the header is an error;
+# MU_ROOT unset with no sibling checkout skips the check.
+mu_tpm_header=
+if [ -n "${MU_ROOT:-}" ]; then
+    mu_tpm_header=$MU_ROOT/Silicon/Apple/AppleSiliconPkg/Include/IndustryStandard/AuraTpmCrbAcpi.h
+    if [ ! -r "$mu_tpm_header" ]; then
+        echo "AppleTpmCrb: ERROR: MU_ROOT is set but the Mu TPM header is not readable: $mu_tpm_header" >&2
+        echo "AppleTpmCrb: point MU_ROOT at a Mu checkout containing Silicon/Apple/AppleSiliconPkg/Include/IndustryStandard/AuraTpmCrbAcpi.h" >&2
+        exit 1
+    fi
+else
+    mu_sibling=$root/../../../mu/Silicon/Apple/AppleSiliconPkg/Include/IndustryStandard/AuraTpmCrbAcpi.h
+    if [ -r "$mu_sibling" ]; then
+        mu_tpm_header=$mu_sibling
+    else
+        echo "AppleTpmCrb: SKIP Mu TPM constants check (MU_ROOT unset and no sibling Mu checkout at $mu_sibling)"
+    fi
+fi
+if [ -n "$mu_tpm_header" ]; then
+    echo "AppleTpmCrb: cross-repo source: $mu_tpm_header"
+    if [ "$have_python" -eq 1 ]; then
+        if [ -n "$m1n1_hv_tpm" ]; then
+            "$python" -B "$root/tests/check_tpm_constants.py" "$mu_tpm_header" "$m1n1_hv_tpm"
+        else
+            "$python" -B "$root/tests/check_tpm_constants.py" "$mu_tpm_header"
+        fi
+    else
+        echo "AppleTpmCrb: SKIP Mu TPM constants check (no $python)"
+    fi
+fi
+
 echo "AppleTpmCrb: host tests passed"

@@ -2804,6 +2804,8 @@ static void c_copy_review(void)
     begin("C", "c13e_copy_direct_binding");
 #if defined(HARNESS_AGX3_SKIP_DIRECT_BINDING) && HARNESS_AGX3_SKIP_DIRECT_BINDING
     model.g14 = TRUE;
+    A.HardwareState.started = 1u;
+    A.UserUat.kernel_root_configured = 1u;
 #endif
     ok = c_tables(x, y, t);
     td = twin_of(U_P5_PA, &proc);

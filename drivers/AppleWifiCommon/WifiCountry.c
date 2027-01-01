@@ -594,6 +594,9 @@ AppleWifiChannelCenterMhz(uint8_t Band, uint8_t Channel)
         return 0u;
     }
     if (Band == APPLE_WIFI_REG_BAND_6GHZ) {
+        if (Channel == 2u) {
+            return 5935u;
+        }
         if (Channel >= 1u && Channel <= 233u) {
             return (uint16_t)(5950u + (uint16_t)Channel * 5u);
         }

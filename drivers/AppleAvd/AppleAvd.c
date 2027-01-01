@@ -88,154 +88,66 @@ typedef struct _AVD_SOC_PROFILE {
     uint32_t Quirks;
 } AVD_SOC_PROFILE;
 
-/* Default IOVA window on T6031/T8142: [1 MiB, 1 GiB) */
-#define AVD_IOVA_BASE                 0x00100000ULL
-#define AVD_IOVA_SIZE                 0x3FE00000ULL
+/* Default IOVA window on CM3 SoCs: [1 MiB, 1 GiB) */
+#define AVD_IOVA_BASE                 APPLE_AVD_DEFAULT_IOVA_BASE
+#define AVD_IOVA_SIZE                 APPLE_AVD_DEFAULT_IOVA_SIZE
 
-/* T6050 (J714s / M5 Pro): v5-t2 CM3 firmware, 3 AV1 VPs, v5 quirks.
- * Live ADT (/arm-io/avd0 @ 0x2308000000, /arm-io/dart-avd0 @ 0x2309020000,
- * PMGR ps_groups[4] 0x2380600000: FAB1_SOC=0x1b0 -> AVD_SYS=0x1d8). */
-static const AVD_SOC_PROFILE g_AvdProfileT6050 = {
-    .SocId = 0x6050u,
-    .UsePmgr2Psd = FALSE,
-    .UseDirectHost = FALSE,
-    .PmgrBase = 0x2380600000ULL,
-    .PmgrSize = 0x1000u,
-    .FabricParentCount = 1u,
-    .FabricParentOff = { 0x1b0u, 0u, 0u, 0u },
-    .AvdSysOff = 0x1d8u,
-    .DartBase = 0x2309020000ULL,
-    .DartSize = 0x20000u,
-    .CodeBase = 0x2309080000ULL,
-    .CodeSize = 0x14000u,
-    .SramBase = 0x2309094000ULL,
-    .SramSize = 0x14000u,
-    .MboxBase = 0x23090A8000ULL,
-    .MboxSize = 0x4000u,
-    .CtrlBase = 0x2309100000ULL,
-    .CtrlSize = 0x10000u,
-    .IovaBase = AVD_IOVA_BASE,
-    .IovaSize = AVD_IOVA_SIZE,
-    .ExpectedAperture = 0x01094000u,
-    .FwWords = g_AppleAvdFwV5T2,
-    .FwWordCount = APPLE_AVD_FW_V5_T2_WORDS,
-    .Quirks = APPLE_AVD_QUIRK_HEVC_V5_HEADER | APPLE_AVD_QUIRK_H264_MV_128,
-};
+static void
+AvdPopulateProfileFromDesc(
+    _In_ const APPLE_AVD_ADT_PROFILE_DESC *Desc,
+    _In_ const APPLE_AVD_MMIO_BASES *Bases,
+    _Out_ AVD_SOC_PROFILE *Out)
+{
+    RtlZeroMemory(Out, sizeof(*Out));
+    Out->SocId = Desc->CanonicalSocId;
+    Out->UsePmgr2Psd = Desc->UsePmgr2Psd ? TRUE : FALSE;
+    Out->UseDirectHost = Desc->UseDirectHost ? TRUE : FALSE;
+    Out->PmgrBase = Bases->PmgrBase;
+    Out->PmgrSize = Desc->PmgrSize;
+    Out->PsdOffset = Desc->PsdOffset;
+    Out->FabricParentCount = Desc->FabricParentCount;
+    for (uint32_t i = 0u; i < AVD_MAX_FABRIC_PARENTS; ++i)
+        Out->FabricParentOff[i] = Desc->FabricParentOff[i];
+    Out->AvdSysOff = Desc->AvdSysOff;
+    Out->DartBase = Bases->DartBase;
+    Out->DartSize = Desc->DartSize;
+    Out->CodeBase = Bases->CodeBase;
+    Out->CodeSize = Bases->CodeSize;
+    Out->SramBase = Bases->SramBase;
+    Out->SramSize = Bases->SramSize;
+    Out->MboxBase = Bases->MboxBase;
+    Out->MboxSize = Bases->MboxSize;
+    Out->CtrlBase = Bases->CtrlBase;
+    Out->CtrlSize = Bases->CtrlSize;
+    Out->WrapCtrlBase = Bases->WrapCtrlBase;
+    Out->WrapCtrlSize = Bases->WrapCtrlSize;
+    Out->PioDmaBase = Bases->PioDmaBase;
+    Out->PioDmaSize = Bases->PioDmaSize;
+    Out->IovaBase = Desc->IovaBase;
+    Out->IovaSize = Desc->IovaSize;
+    Out->ExpectedAperture = Desc->ExpectedAperture;
+    Out->ExpectedHwVersion = Desc->ExpectedHwVersion;
+    Out->DirectFifoSlots = Desc->DirectFifoSlots;
+    for (uint32_t i = 0u; i < 4u; ++i)
+        Out->DirectVpPool[i] = Desc->DirectVpPool[i];
+    Out->Quirks = Desc->Quirks;
 
-/* T8142 (J813 / M5): v5-t2 CM3 firmware, 3 AV1 VPs, v5 quirks. */
-static const AVD_SOC_PROFILE g_AvdProfileT8142 = {
-    .SocId = 0x8142u,
-    .UsePmgr2Psd = FALSE,
-    .UseDirectHost = FALSE,
-    .PmgrBase = 0x380700000ULL,
-    .PmgrSize = 0x1000u,
-    .FabricParentCount = 0u,
-    .FabricParentOff = { 0u, 0u, 0u, 0u },
-    .AvdSysOff = 0x310u,
-    .DartBase = 0x501020000ULL,
-    .DartSize = 0x20000u,
-    .CodeBase = 0x501080000ULL,
-    .CodeSize = 0x14000u,
-    .SramBase = 0x501094000ULL,
-    .SramSize = 0x14000u,
-    .MboxBase = 0x5010A8000ULL,
-    .MboxSize = 0x4000u,
-    .CtrlBase = 0x501100000ULL,
-    .CtrlSize = 0x10000u,
-    .IovaBase = AVD_IOVA_BASE,
-    .IovaSize = AVD_IOVA_SIZE,
-    .ExpectedAperture = 0x01094000u,
-    .FwWords = g_AppleAvdFwV5T2,
-    .FwWordCount = APPLE_AVD_FW_V5_T2_WORDS,
-    .Quirks = APPLE_AVD_QUIRK_HEVC_V5_HEADER | APPLE_AVD_QUIRK_H264_MV_128,
-};
-
-/* T6031 (J516c / M3 Max): v4-t0 CM3 firmware, 2 AV1 VPs, no v5 quirks.
- * Live silicon maps CM3 code at +0x80000 (0x10000) and SRAM at +0x90000 (0x12000),
- * matching T8122 hardware layout. */
-static const AVD_SOC_PROFILE g_AvdProfileT6031 = {
-    .SocId = 0x6031u,
-    .UsePmgr2Psd = FALSE,
-    .UseDirectHost = FALSE,
-    .PmgrBase = 0x292800000ULL,
-    .PmgrSize = 0x1000u,
-    .FabricParentCount = 4u,
-    /* AFI -> AFNC1_IOA -> AFNC1_LS -> AFNC1_LW0 (enable-only; never power-gate). */
-    .FabricParentOff = { 0x2b0u, 0x330u, 0x370u, 0x3b0u },
-    .AvdSysOff = 0x410u,
-    .DartBase = 0x2CD010000ULL,
-    .DartSize = 0x4000u,
-    .CodeBase = 0x2CD080000ULL,
-    .CodeSize = 0x10000u,
-    .SramBase = 0x2CD090000ULL,
-    .SramSize = 0x12000u,
-    .MboxBase = 0x2CD0A4000ULL,
-    .MboxSize = 0x4000u,
-    .CtrlBase = 0x2CD100000ULL,
-    .CtrlSize = 0x10000u,
-    .IovaBase = AVD_IOVA_BASE,
-    .IovaSize = AVD_IOVA_SIZE,
-    .ExpectedAperture = 0x01092000u,
-    .FwWords = g_AppleAvdFwV4T0,
-    .FwWordCount = APPLE_AVD_FW_V4_T0_WORDS,
-    .Quirks = 0u,
-};
-
-/* T6030 (J514s / M3 Pro): v4-t0 CM3 firmware, 2 AV1 VPs, no v5 quirks.
- * Live ADT (/arm-io/avd @ 0x30A000000, /arm-io/dart-avd @ 0x30B010000,
- * PMGR 0x350700000 + 0x490 AVD_SYS; IOA2/LS2/LW20 are no_ps in T6030 PMGR). */
-static const AVD_SOC_PROFILE g_AvdProfileT6030 = {
-    .SocId = 0x6030u,
-    .UsePmgr2Psd = FALSE,
-    .UseDirectHost = FALSE,
-    .PmgrBase = 0x350700000ULL,
-    .PmgrSize = 0x1000u,
-    .FabricParentCount = 0u,
-    .FabricParentOff = { 0u, 0u, 0u, 0u },
-    .AvdSysOff = 0x490u,
-    .DartBase = 0x30B010000ULL,
-    .DartSize = 0x4000u,
-    .CodeBase = 0x30B080000ULL,
-    .CodeSize = 0x10000u,
-    .SramBase = 0x30B090000ULL,
-    .SramSize = 0x12000u,
-    .MboxBase = 0x30B0A4000ULL,
-    .MboxSize = 0x4000u,
-    .CtrlBase = 0x30B100000ULL,
-    .CtrlSize = 0x10000u,
-    .IovaBase = AVD_IOVA_BASE,
-    .IovaSize = AVD_IOVA_SIZE,
-    .ExpectedAperture = 0x01092000u,
-    .FwWords = g_AppleAvdFwV4T0,
-    .FwWordCount = APPLE_AVD_FW_V4_T0_WORDS,
-    .Quirks = 0u,
-};
-
-/* T8152 (J804 / M6 / Kopsia): PMGR2 PSD #50, Gen3 dart-avd (1 TiB IOVA window),
- * direct host-driven backend (no CM3 firmware), VPs: HEVC=0..1, H264=4, VP9=8, AV1=9. */
-static const AVD_SOC_PROFILE g_AvdProfileT8152Template = {
-    .SocId = 0x8152u,
-    .UsePmgr2Psd = TRUE,
-    .UseDirectHost = TRUE,
-    .PmgrBase = 0x303A10000ULL,
-    .PmgrSize = 0x4000u,
-    .PsdOffset = 0x3200u,
-    .DartBase = 0x485020000ULL,
-    .DartSize = 0xC000u,
-    .CtrlBase = 0x485100000ULL,
-    .CtrlSize = 0x10000u,
-    .WrapCtrlBase = 0x4850C0000ULL,
-    .WrapCtrlSize = 0x4000u,
-    .PioDmaBase = 0x485070000ULL,
-    .PioDmaSize = 0x4000u,
-    .IovaBase = 0x10000100000ULL,
-    .IovaSize = AVD_IOVA_SIZE,
-    .ExpectedHwVersion = 0x40030u,
-    .DirectFifoSlots = 7u,
-    .DirectVpPool = { 0x003u, 0x010u, 0x100u, 0x200u },
-    .Quirks = APPLE_AVD_QUIRK_HEVC_V5_HEADER | APPLE_AVD_QUIRK_H264_MV_128 |
-              APPLE_AVD_QUIRK_NO_RECOVERY_RESET | APPLE_AVD_QUIRK_DIRECT_HOST,
-};
+    switch (Desc->BackendKind) {
+    case APPLE_AVD_BACKEND_CM3_V4_T0:
+        Out->FwWords = g_AppleAvdFwV4T0;
+        Out->FwWordCount = APPLE_AVD_FW_V4_T0_WORDS;
+        break;
+    case APPLE_AVD_BACKEND_CM3_V5_T2:
+        Out->FwWords = g_AppleAvdFwV5T2;
+        Out->FwWordCount = APPLE_AVD_FW_V5_T2_WORDS;
+        break;
+    case APPLE_AVD_BACKEND_KOPSIA_DIR:
+    default:
+        Out->FwWords = NULL;
+        Out->FwWordCount = 0u;
+        break;
+    }
+}
 
 #define AVD_DART_SID_COUNT_USED       3u /* SIDs 0, 1, 2 */
 
@@ -531,6 +443,7 @@ AvdResetHwFields(_Inout_ AVD_DEVICE_STATE *Dev)
     Dev->DartPageSize = 0u;
     Dev->DartNumSids = 0u;
     Dev->DartFourLevel = FALSE;
+    Dev->DartHasCtcFlush = FALSE;
     Dev->DartPaLimit = 0ULL;
     Dev->DartRoot = NULL;
     Dev->DartRootPhys = 0ULL;
@@ -624,60 +537,36 @@ AvdSelectProfileFromAdt(_Inout_ AVD_DEVICE_STATE *Dev)
 {
     uint32_t chipId = AppleAdtWinDetectChipId();
     uint32_t supportedSoc = AppleAvdAdtSupportedSoc(chipId);
-    const AVD_SOC_PROFILE *tmpl = NULL;
-    if (supportedSoc == 0x6030u)
-        tmpl = &g_AvdProfileT6030;
-    else if (supportedSoc == 0x6031u)
-        tmpl = &g_AvdProfileT6031;
-    else if (supportedSoc == 0x6050u)
-        tmpl = &g_AvdProfileT6050;
-    else if (supportedSoc == 0x8142u)
-        tmpl = &g_AvdProfileT8142;
-    else if (supportedSoc == 0x8152u) {
-        Dev->TlbiHvcCall = AVD_J804_TLBI_CALL;
-        tmpl = &g_AvdProfileT8152Template;
-    }
-    if (!tmpl)
+    const APPLE_AVD_ADT_PROFILE_DESC *desc = AppleAvdAdtLookupProfile(chipId);
+    if (supportedSoc == 0u || !desc) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleAvd: unsupported SoC chip-id 0x%04x; failing closed\n",
+                   chipId);
         return NULL;
+    }
 
-    Dev->ActiveProfile = *tmpl;
+    APPLE_AVD_MMIO_BASES bases;
+    AppleAvdAdtInitBasesFromDesc(desc, &bases);
 
     APPLE_ADT_WIN_MAP fullAdt;
     if (AppleAdtWinMapForChip(chipId, &fullAdt)) {
         APPLE_AVD_ADT_MMIO adtMmio;
         if (AppleAvdAdtQueryMmio(fullAdt.Bytes, fullAdt.Size, &adtMmio)) {
-            APPLE_AVD_MMIO_BASES bases;
-            RtlZeroMemory(&bases, sizeof(bases));
-            bases.PmgrBase = Dev->ActiveProfile.PmgrBase;
-            bases.DartBase = Dev->ActiveProfile.DartBase;
-            bases.CodeBase = Dev->ActiveProfile.CodeBase;
-            bases.CodeSize = Dev->ActiveProfile.CodeSize;
-            bases.SramBase = Dev->ActiveProfile.SramBase;
-            bases.SramSize = Dev->ActiveProfile.SramSize;
-            bases.MboxBase = Dev->ActiveProfile.MboxBase;
-            bases.MboxSize = Dev->ActiveProfile.MboxSize;
-            bases.CtrlBase = Dev->ActiveProfile.CtrlBase;
-            bases.CtrlSize = Dev->ActiveProfile.CtrlSize;
-            bases.WrapCtrlBase = Dev->ActiveProfile.WrapCtrlBase;
-            bases.WrapCtrlSize = Dev->ActiveProfile.WrapCtrlSize;
-            bases.PioDmaBase = Dev->ActiveProfile.PioDmaBase;
-            bases.PioDmaSize = Dev->ActiveProfile.PioDmaSize;
-            bases.UsePmgr2Psd = Dev->ActiveProfile.UsePmgr2Psd ? 1u : 0u;
-
-            if (AppleAvdAdtApplyOverrides(&adtMmio, &bases) != 0u) {
-                Dev->ActiveProfile.PmgrBase = bases.PmgrBase;
-                Dev->ActiveProfile.DartBase = bases.DartBase;
-                Dev->ActiveProfile.CodeBase = bases.CodeBase;
-                Dev->ActiveProfile.SramBase = bases.SramBase;
-                Dev->ActiveProfile.MboxBase = bases.MboxBase;
-                Dev->ActiveProfile.CtrlBase = bases.CtrlBase;
-                Dev->ActiveProfile.WrapCtrlBase = bases.WrapCtrlBase;
-                Dev->ActiveProfile.PioDmaBase = bases.PioDmaBase;
+            APPLE_AVD_FAIL_REASON failReason = APPLE_AVD_FAIL_NONE;
+            if (!AppleAvdAdtValidateMmio(desc, &adtMmio, &failReason)) {
+                DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                           "AppleAvd: live ADT validation failed for 0x%04x (reason=%u, dartGen=%u); failing closed\n",
+                           chipId, (unsigned)failReason, (unsigned)adtMmio.DartGen);
+                AppleAdtWinUnmap(&fullAdt);
+                return NULL;
             }
+            (void)AppleAvdAdtApplyOverrides(&adtMmio, &bases);
         }
         AppleAdtWinUnmap(&fullAdt);
     }
 
+    Dev->TlbiHvcCall = desc->TlbiHvcCall;
+    AvdPopulateProfileFromDesc(desc, &bases, &Dev->ActiveProfile);
     return &Dev->ActiveProfile;
 }
 
@@ -1910,6 +1799,17 @@ AvdResetAndRebootLocked(_Inout_ AVD_DEVICE_STATE *Dev)
                 AvdWrite32(Dev->Dart, AVD_DART_V2_ERR_SID_STATUS(sid), st);
             }
         }
+    }
+
+    if (Dev->Profile && (Dev->Profile->Quirks & APPLE_AVD_QUIRK_NO_RECOVERY_RESET) != 0u) {
+        /* Linux avd-pm.c: on T6041 (M4 Max / J616c), PMGR reset after a timeout
+         * hangs the fabric while restoring DART; stay parked and fail closed. */
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAvd: staying parked without PMGR recovery reset (SocId=0x%04x)\n",
+                   Dev->Profile->SocId);
+        Dev->Ready = FALSE;
+        Dev->LastError = (uint32_t)STATUS_IO_DEVICE_ERROR;
+        return STATUS_IO_DEVICE_ERROR;
     }
 
     NTSTATUS st = AvdPmgrResetSafe(Dev);

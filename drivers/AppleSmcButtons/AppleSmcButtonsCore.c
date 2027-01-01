@@ -95,3 +95,51 @@ bool ntasi_smcbtn_lid_reported_open(const struct ntasi_smcbtn_lid *l)
 {
     return !(l->reported && l->reported_closed);
 }
+
+void ntasi_smcbtn_key_probe_update(enum ntasi_smcbtn_key_probe *state,
+                                   enum ntasi_smcbtn_probe_outcome outcome)
+{
+    if (state == NULL)
+        return;
+
+    switch (outcome) {
+    case NTASI_SMCBTN_PROBE_OK:
+        *state = NTASI_SMCBTN_KEY_PRESENT;
+        break;
+    case NTASI_SMCBTN_PROBE_NOT_FOUND:
+        if (*state == NTASI_SMCBTN_KEY_UNKNOWN)
+            *state = NTASI_SMCBTN_KEY_ABSENT;
+        break;
+    case NTASI_SMCBTN_PROBE_TRANSIENT_ERR:
+    case NTASI_SMCBTN_PROBE_BAD_WIDTH:
+    default:
+        /* Never poison UNKNOWN -> ABSENT on transient errors or bad widths. */
+        break;
+    }
+}
+
+bool ntasi_smcbtn_link_should_close(enum ntasi_smcbtn_key_probe power_state,
+                                    bool power_call_ok)
+{
+    if (power_state == NTASI_SMCBTN_KEY_ABSENT)
+        return false;
+    return !power_call_ok;
+}
+
+bool ntasi_smcbtn_lid_settled(enum ntasi_smcbtn_key_probe lid_state,
+                              bool lid_read_ok)
+{
+    if (lid_state == NTASI_SMCBTN_KEY_ABSENT)
+        return true;
+    return lid_read_ok;
+}
+
+bool ntasi_smcbtn_poll_settled(bool lid_settled,
+                               bool press_active,
+                               bool wake_swallow,
+                               bool release_pending,
+                               bool keys_asserted)
+{
+    return lid_settled && !press_active && !wake_swallow &&
+           !release_pending && !keys_asserted;
+}

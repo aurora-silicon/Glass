@@ -140,8 +140,24 @@ struct agxw_g14v27_boot_state {
     uint32_t id_clusters;
     uint64_t sram_va;
 
+    /* Resolved OPP & PMGR configuration (populated from live ADT or T8103 built-in). */
+    struct agxw_gpu_opp_table opp;
+    uint32_t opp_max_pstate;
+    uint32_t opp_base_pstate;
+    uint32_t opp_max_freq_mhz;
+    uint32_t opp_max_power_mw;
+    uint32_t opp_pwr_sample_ms;
+    uint32_t opp_pwr_sample_aic_clks;
+    uint32_t opp_rel_a_f32[AGXW_GPU_OPP_MAX_STATES];
+    uint32_t opp_rel_b_f32[AGXW_GPU_OPP_MAX_STATES];
+    uint32_t pmgr_gfx_off;
+    uint32_t pmgr_prereq_off;
+    uint32_t pmgr_prereq2_off;
+    uint32_t pmgr_prereq_win;
+    uint32_t pmgr_prereq2_win;
+
     /* Runtime tracking & telemetry. */
-    uint32_t pstate_ceiling;     /* current Globals ceiling (100..600) */
+    uint32_t pstate_ceiling;     /* current Globals ceiling (100..max*100) */
     uint32_t thermal_pstate_cap; /* thermal ceiling (0 = uncapped, else 100..max*100) */
     uint32_t default_max_power_mw;
     uint32_t current_max_power_mw;

@@ -15,7 +15,8 @@ an owner reference, or changing hardware if any of these occur:
   their total counts differ. The bound permits up to three private descriptors
   per required memory grant without unbounded enumeration.
 - A descriptor lookup returns null, raw/translated descriptor types differ, or
-  any descriptor is neither a normal memory range nor private metadata.
+  any descriptor is neither a normal memory range, private metadata nor the
+  one interrupt described below.
 - Any one of the six fixed ranges is absent, duplicated, resized, relocated, or
   replaced by an unknown range, even when the total descriptor count is valid.
 - A raw/translated memory address, length, access flags, or sharing disposition
@@ -30,6 +31,14 @@ between raw and translated lists. They must not influence range identity or be
 interpreted as addresses. Valid metadata may precede, follow, or separate memory
 ranges; memory ordering may vary. Exactly six unique memory identities remain
 required. The first five mappings and the complete BAR window stay unchanged.
+
+One interrupt is optional. Firmware that describes none starts as before and
+the Wi-Fi driver polls. The port raises an edge that nothing else shares, so
+the bus refuses a second interrupt and a level-triggered, shared or
+message-signalled one, on either side of the list. An interrupt counts towards
+the 24 descriptors but never towards the six ranges, and its raw and translated
+vectors may differ. `drivers/AppleCentauriCommon/BUS.md` (I1-I13) describes
+what the line is used for.
 
 Strict memory flags match the published Mu contract: all six `N1.asl`
 `QWordMemory` descriptors specify `NonCacheable, ReadWrite` and zero translation.

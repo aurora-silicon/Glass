@@ -296,7 +296,7 @@ row12_both(void)
 /* A process environment with its two views, for the shared tail. */
 struct fake_env {
     int win32, crt;           /* each view reads exactly "1" */
-    int fail_win32, fail_crt; /* a write to that view does not take */
+    int fail_win32, fail_crt; /* a change of that view does not take */
     int sets, clears, reads;
 };
 
@@ -306,7 +306,7 @@ fake_reads_one(void *ctx)
     struct fake_env *e = ctx;
 
     e->reads++;
-    return e->win32 && e->crt;
+    return !e->win32 && e->crt;
 }
 
 static void
@@ -315,8 +315,8 @@ fake_set_one(void *ctx)
     struct fake_env *e = ctx;
 
     e->sets++;
-    if (!e->fail_win32)
-        e->win32 = 1;
+    /* _putenv_s reaches both views; the block is cleared after it */
+    e->win32 = e->fail_win32;
     if (!e->fail_crt)
         e->crt = 1;
 }
@@ -351,13 +351,16 @@ row13_twice(void)
     memset(&e, 0, sizeof(e));
     ops = fake_ops(&e);
     check(tritonFdEnvApply(&ops, 0) == TRITON_FD_ENV_SET && e.sets == 1 &&
-              e.win32 && e.crt && e.clears == 0, 13,
-          "the first admit writes both views once");
+              !e.win32 && e.crt && e.clears == 0, 13,
+          "the first admit writes the table once, the block stays empty");
     check(tritonFdEnvApply(&ops, 1) == TRITON_FD_ENV_KEPT && e.sets == 1 &&
               e.clears == 0, 13, "the second admit keeps them, no second write");
     e.crt = 0; /* removed in between */
     check(tritonFdEnvApply(&ops, 1) == TRITON_FD_ENV_SET && e.sets == 2 &&
-              e.win32 && e.crt, 13, "a removed variable is written again");
+              !e.win32 && e.crt, 13, "a removed variable is written again");
+    e.win32 = 1; /* something put it where child processes inherit it */
+    check(tritonFdEnvApply(&ops, 1) == TRITON_FD_ENV_SET && e.sets == 3 &&
+              !e.win32 && e.crt, 13, "a variable in the block is taken out");
     memset(&e, 0, sizeof(e));
     e.win32 = e.crt = 1; /* present, but not written by this DLL */
     ops = fake_ops(&e);
@@ -376,7 +379,7 @@ row14_readback(void)
     ops = fake_ops(&e);
     check(tritonFdEnvApply(&ops, 0) == TRITON_FD_ENV_FAILED && e.clears == 1 &&
               !e.win32 && !e.crt, 14,
-          "the Win32 view not reading back fails and clears both");
+          "a Win32 block that keeps it fails and clears both");
     memset(&e, 0, sizeof(e));
     e.fail_crt = 1;
     ops = fake_ops(&e);

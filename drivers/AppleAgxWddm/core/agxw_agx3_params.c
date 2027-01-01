@@ -256,8 +256,9 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
         }
         if (((identity->id_version >> 24) & 0xffu) != want_fam ||
             ((identity->id_version >> 16) & 0xffu) != want_var ||
-            dies != 1u || clusters != want_clusters || cores != 10u ||
-            total == 0u || total > want_clusters * 10u)
+            dies != 1u || clusters != want_clusters ||
+            (cores != 10u && cores != 8u) ||
+            total == 0u || total > want_clusters * cores)
             return AGXW_G17_PARAMS_ERR_NODEV;
         if (count > AGXW_G17_PARAMS_MAX_CLUSTERS)
             return AGXW_G17_PARAMS_ERR_IO;
@@ -288,12 +289,13 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
 
     if (profile->id == AGXW_PROFILE_J516C)
     {
-        /* T6031 (M3 Max, G15C): family 0x07, variant 0x04 ('C'), 1 die,
-         * 4 clusters x 10 cores (30 or 40 active cores). */
+        /* T6031 / T6034 (M3 Max, G15C): family 0x07, variant 0x04 ('C'), 1 die,
+         * 3 or 4 clusters x 8..10 cores (30-core T6034 or 40-core T6031). */
         if (((identity->id_version >> 24) & 0xffu) != 0x07u ||
             ((identity->id_version >> 16) & 0xffu) != 0x04u ||
-            dies != 1u || clusters != 4u || cores != 10u ||
-            total == 0u || total > 40u)
+            dies != 1u || (clusters != 3u && clusters != 4u) ||
+            (cores < 8u || cores > 10u) ||
+            total == 0u || total > clusters * cores)
             return AGXW_G17_PARAMS_ERR_NODEV;
         if (count > AGXW_G17_PARAMS_MAX_CLUSTERS)
             return AGXW_G17_PARAMS_ERR_IO;
@@ -618,9 +620,13 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
      * the J813 G17 path: SOFT_FAULTS, RENDER_RESOURCES (SET_RENDER_RESOURCES
      * per-program TA/fragment USC storage planning), COMPUTE_MATRIX (16x16x16
      * AGX3C matrix ops), COMPUTE_RESOURCES (SET_COMPUTE_RESOURCES per-dispatch
-     * USC storage planning), and COMPUTE_VISIBLE_COMPLETION (memory-scoped
-     * strong completion flush on CDM streams). */
+     * USC storage planning), COMPUTE_VISIBLE_COMPLETION (memory-scoped
+     * strong completion flush on CDM streams), FEW_PRIMITIVES (a pass of at
+     * most four primitives; with more than one cluster the target layout would
+     * have to change with it, so the parts above do not report it), and
+     * M5_MSAA_8X (8-sample passes; run on this part only so far). */
     out->features = AGXW_G17_FEATURE_SOFT_FAULTS |
+                    AGXW_G17_FEATURE_FEW_PRIMITIVES |
                     AGXW_G17_FEATURE_FRAGMENT_BARRIERS |
                     AGXW_G17_FEATURE_RENDER_RESOURCES |
                     AGXW_G17_FEATURE_COMPUTE_MATRIX |
@@ -628,7 +634,8 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
                     AGXW_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION |
                     AGXW_G17_FEATURE_COMPUTE_NO_QUERY_ACCESS |
                     AGXW_G17_FEATURE_ORDERED_FRAGMENT_BARRIERS |
-                    AGXW_G17_FEATURE_TILE_BUFFER_48K;
+                    AGXW_G17_FEATURE_TILE_BUFFER_48K |
+                    AGXW_G17_FEATURE_M5_MSAA_8X;
     return 0;
 }
 

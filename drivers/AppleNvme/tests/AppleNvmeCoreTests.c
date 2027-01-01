@@ -1260,6 +1260,236 @@ static void test_pmgr_new_soc_layouts(void)
           "unknown ASC fingerprint resolves no PMGR layout");
 }
 
+static void write_le32_buf(uint8_t *dst, uint32_t v)
+{
+    dst[0] = (uint8_t)(v & 0xffu);
+    dst[1] = (uint8_t)((v >> 8) & 0xffu);
+    dst[2] = (uint8_t)((v >> 16) & 0xffu);
+    dst[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void make_pmgr_dev(uint8_t *slot, uint8_t flags, uint8_t addr_off,
+                          uint8_t psreg_idx, uint32_t group_word,
+                          const char *name)
+{
+    memset(slot, 0, 48u);
+    slot[0] = flags;
+    slot[10] = addr_off;
+    slot[11] = psreg_idx;
+    write_le32_buf(slot + 16u, group_word);
+    strncpy((char *)(slot + 32u), name, 15u);
+}
+
+static void test_pmgr_adt_resolution(void)
+{
+    uint8_t devs[4u * 48u];
+    uint8_t ps_groups[2u * 12u];
+    uint8_t ps_regs[2u * 12u];
+    uint64_t reg_bases[2] = { UINT64_C(0x300700000), UINT64_C(0x300800000) };
+    uint64_t reg_sizes[2] = { UINT64_C(0x40000), UINT64_C(0x40000) };
+    struct ntasi_ans_pmgr_soc_layout dyn;
+    uint64_t addrs[NTASI_ANS_PMGR_DOMAIN_COUNT];
+    unsigned int failed = 99u;
+    unsigned int i;
+
+    /* T8140-shaped ps-groups table with NON-ZERO ps-groups reg_off (+0x10000):
+     * ANS (+0x300 -> 0x300710300), APCIE_ST (+0x410 -> 0x300710410),
+     * true virtual APCIE_SYS_ST (flags=0x10, grp=0, off=0 -> skipped/ABSENT). */
+    memset(ps_groups, 0, sizeof(ps_groups));
+    write_le32_buf(ps_groups + 0u, 0u);       /* group 0 -> reg[0] */
+    write_le32_buf(ps_groups + 4u, 0x10000u); /* group 0 reg_off = 0x10000 */
+    write_le32_buf(ps_groups + 12u, 1u);      /* group 1 -> reg[1] */
+    write_le32_buf(ps_groups + 16u, 0x2000u); /* group 1 reg_off = 0x2000 */
+    make_pmgr_dev(devs + 0u * 48u, 0u, 0u, 0u, 0x00000300u, "ANS");
+    make_pmgr_dev(devs + 1u * 48u, 0u, 0u, 0u, 0x00000410u, "APCIE_ST");
+    make_pmgr_dev(devs + 2u * 48u, 0x10u, 0u, 0u, 0x00000000u, "APCIE_SYS_ST");
+    make_pmgr_dev(devs + 3u * 48u, 0u, 0u, 0u, 0x01000100u, "UNRELATED");
+
+    check(ntasi_ans_pmgr_resolve_adt_layout(
+              UINT64_C(0x389600000), 0x8140u, devs, sizeof(devs),
+              reg_bases, reg_sizes, 2u, NULL, 0u, ps_groups, sizeof(ps_groups), &dyn),
+          "live-ADT ps-groups resolves T8140 ANS/APCIE_ST with non-zero reg_off");
+    check(ntasi_ans_pmgr_domain_address(&dyn, NTASI_ANS_PMGR_DOMAIN_ANS2) ==
+              UINT64_C(0x300710300) &&
+          ntasi_ans_pmgr_domain_address(&dyn, NTASI_ANS_PMGR_DOMAIN_APCIE_ST) ==
+              UINT64_C(0x300710410) &&
+          dyn.policy[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] == NTASI_ANS_PMGR_POLICY_ABSENT &&
+          dyn.policy[NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] == NTASI_ANS_PMGR_POLICY_ABSENT,
+          "live-ADT ps-groups reg_off + true-virtual skip are exact");
+    for (i = 0; i < NTASI_ANS_PMGR_DOMAIN_COUNT; ++i)
+        addrs[i] = dyn.policy[i] == NTASI_ANS_PMGR_POLICY_ABSENT ? 0u
+                   : ntasi_ans_pmgr_domain_address(&dyn, (enum ntasi_ans_pmgr_domain_id)i);
+    check(ntasi_ans_pmgr_validate_layout(addrs, NTASI_ANS_PMGR_DOMAIN_COUNT, &dyn, &failed) ==
+              NTASI_ANS_PMGR_LAYOUT_OK,
+          "live-ADT layout passes ntasi_ans_pmgr_validate_layout");
+
+    /* PMGR2 (t8152) ps-groups: real ANS/APCIE_ST0 carry flags=0x10 with non-zero
+     * (group, offset), while true-virtual APCIE_SYS_ST0 has flags=0x10 and (0, 0). */
+    write_le32_buf(ps_groups + 4u, 0x0u);
+    make_pmgr_dev(devs + 0u * 48u, 0x10u, 0u, 0u, 0x000008a0u, "ANS");
+    make_pmgr_dev(devs + 1u * 48u, 0x10u, 0u, 0u, 0x00000ea0u, "APCIE_ST0");
+    make_pmgr_dev(devs + 2u * 48u, 0x10u, 0u, 0u, 0x00000000u, "APCIE_SYS_ST0");
+    make_pmgr_dev(devs + 3u * 48u, 0u, 0u, 0u, 0x00000000u, "UNRELATED");
+    check(ntasi_ans_pmgr_resolve_adt_layout(
+              NTASI_ANS_T8152_ASC_BASE, 0x8152u, devs, sizeof(devs),
+              reg_bases, reg_sizes, 2u, NULL, 0u, ps_groups, sizeof(ps_groups), &dyn),
+          "PMGR2 ps-groups resolves flags=0x10 domains with non-zero (grp, off)");
+    check(ntasi_ans_pmgr_domain_address(&dyn, NTASI_ANS_PMGR_DOMAIN_ANS2) ==
+              UINT64_C(0x3007008a0) &&
+          ntasi_ans_pmgr_domain_address(&dyn, NTASI_ANS_PMGR_DOMAIN_APCIE_ST) ==
+              UINT64_C(0x300700ea0) &&
+          dyn.policy[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] == NTASI_ANS_PMGR_POLICY_ABSENT,
+          "PMGR2 flags=0x10 addresses match while true-virtual (0, 0) stays ABSENT");
+
+    /* Prefer non-virtual (flags=0) over flags=0x10 when both share the same name */
+    make_pmgr_dev(devs + 3u * 48u, 0u, 0u, 0u, 0x00000400u, "ANS");
+    check(ntasi_ans_pmgr_resolve_adt_layout(
+              NTASI_ANS_T8152_ASC_BASE, 0x8152u, devs, sizeof(devs),
+              reg_bases, reg_sizes, 2u, NULL, 0u, ps_groups, sizeof(ps_groups), &dyn) &&
+          ntasi_ans_pmgr_domain_address(&dyn, NTASI_ANS_PMGR_DOMAIN_ANS2) ==
+              UINT64_C(0x300700400),
+          "non-virtual match wins over flags=0x10 ps-groups fallback");
+
+    /* Ambiguous multiple flags=0x10 non-zero matches (with no non-virtual match) fail closed */
+    make_pmgr_dev(devs + 3u * 48u, 0x10u, 0u, 0u, 0x00000400u, "ANS");
+    check(!ntasi_ans_pmgr_resolve_adt_layout(
+              NTASI_ANS_T8152_ASC_BASE, 0x8152u, devs, sizeof(devs),
+              reg_bases, reg_sizes, 2u, NULL, 0u, ps_groups, sizeof(ps_groups), &dyn),
+          "ambiguous multiple flags=0x10 ps-groups entries fail closed");
+
+    /* Bounds, alignment, and untranslated bus-address guards */
+    make_pmgr_dev(devs + 0u * 48u, 0u, 0u, 0u, 0x00000300u, "ANS");
+    make_pmgr_dev(devs + 1u * 48u, 0u, 0u, 0u, 0x00000410u, "APCIE_ST");
+    make_pmgr_dev(devs + 2u * 48u, 0u, 0u, 0u, 0x00000000u, "OTHER1");
+    make_pmgr_dev(devs + 3u * 48u, 0u, 0u, 0u, 0x00000000u, "OTHER2");
+    {
+        uint64_t tiny_sizes[2] = { UINT64_C(0x412), UINT64_C(0x40000) };
+        uint64_t low_bases[2] = { UINT64_C(0x00700000), UINT64_C(0x300800000) };
+
+        check(!ntasi_ans_pmgr_resolve_adt_layout(
+                  UINT64_C(0x389600000), 0x8140u, devs, sizeof(devs),
+                  reg_bases, tiny_sizes, 2u, NULL, 0u, ps_groups, sizeof(ps_groups), &dyn),
+              "out-of-bounds reg_off+off+4 > reg_size fails closed");
+        check(!ntasi_ans_pmgr_resolve_adt_layout(
+                  UINT64_C(0x389600000), 0x8140u, devs, sizeof(devs),
+                  low_bases, reg_sizes, 2u, NULL, 0u, ps_groups, sizeof(ps_groups), &dyn),
+              "untranslated bus offset (< 0x100000000) fails closed");
+        check(!ntasi_ans_pmgr_resolve_adt_layout(
+                  UINT64_C(0x389600000), 0x8140u, devs, sizeof(devs) - 1u,
+                  reg_bases, reg_sizes, 2u, NULL, 0u, ps_groups, sizeof(ps_groups), &dyn),
+              "misaligned devices_size % 48 != 0 fails closed");
+        check(!ntasi_ans_pmgr_resolve_adt_layout(
+                  UINT64_C(0x389600000), 0x8140u, devs, sizeof(devs),
+                  reg_bases, reg_sizes, 2u, NULL, 0u, ps_groups, sizeof(ps_groups) - 4u, &dyn),
+              "misaligned ps_groups_size % 12 != 0 fails closed");
+    }
+
+    /* Classic ps-regs table with ANS2 and APCIE_ST on separate 4 KiB pages + advisory sys gate */
+    memset(ps_regs, 0, sizeof(ps_regs));
+    write_le32_buf(ps_regs + 0u, 0u);     /* psreg 0 -> reg[0] + 0x0 */
+    write_le32_buf(ps_regs + 4u, 0x0u);
+    write_le32_buf(ps_regs + 12u, 1u);    /* psreg 1 -> reg[1] + 0x1000 */
+    write_le32_buf(ps_regs + 16u, 0x1000u);
+    make_pmgr_dev(devs + 0u * 48u, 0u, 0x20u, 0u, 0u, "ANS2");          /* 0x300700100 */
+    make_pmgr_dev(devs + 1u * 48u, 0u, 0x10u, 1u, 0u, "APCIE_ST0");     /* 0x300801080 */
+    make_pmgr_dev(devs + 2u * 48u, 0u, 0x30u, 0u, 0u, "APCIE_SYS_ST0"); /* 0x300700180 */
+    make_pmgr_dev(devs + 3u * 48u, 0u, 0x40u, 1u, 0u, "APCIE_SYS_ST1"); /* 0x300801200 */
+    check(ntasi_ans_pmgr_resolve_adt_layout(
+              UINT64_C(0x389600000), 0x8140u, devs, sizeof(devs),
+              reg_bases, reg_sizes, 2u, ps_regs, sizeof(ps_regs), NULL, 0u, &dyn),
+          "live-ADT ps-regs resolves split-page ANS2/APCIE_ST0 + advisory sys domains");
+    check(ntasi_ans_pmgr_domain_address(&dyn, NTASI_ANS_PMGR_DOMAIN_ANS2) ==
+              UINT64_C(0x300700100) &&
+          ntasi_ans_pmgr_domain_address(&dyn, NTASI_ANS_PMGR_DOMAIN_APCIE_ST) ==
+              UINT64_C(0x300801080) &&
+          ntasi_ans_pmgr_domain_address(&dyn, NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS) ==
+              UINT64_C(0x300700180) &&
+          ntasi_ans_pmgr_domain_address(&dyn, NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS) ==
+              UINT64_C(0x300801200),
+          "live-ADT ps-regs multi-page addresses match");
+    for (i = 0; i < NTASI_ANS_PMGR_DOMAIN_COUNT; ++i)
+        addrs[i] = ntasi_ans_pmgr_domain_address(&dyn, (enum ntasi_ans_pmgr_domain_id)i);
+    check(ntasi_ans_pmgr_validate_layout(addrs, NTASI_ANS_PMGR_DOMAIN_COUNT, &dyn, &failed) ==
+              NTASI_ANS_PMGR_LAYOUT_OK,
+          "live-ADT multi-page layout validates");
+    check(!ntasi_ans_pmgr_resolve_adt_layout(
+              UINT64_C(0x389600000), 0x8140u, devs, sizeof(devs),
+              reg_bases, reg_sizes, 2u, ps_regs, sizeof(ps_regs) - 4u, NULL, 0u, &dyn),
+          "misaligned ps_regs_size % 12 != 0 fails closed");
+
+    /* Ambiguous duplicate ANS domain fails closed */
+    make_pmgr_dev(devs + 3u * 48u, 0u, 0x24u, 0u, 0u, "ANS2");
+    check(!ntasi_ans_pmgr_resolve_adt_layout(
+              UINT64_C(0x389600000), 0x8140u, devs, sizeof(devs),
+              reg_bases, reg_sizes, 2u, ps_regs, sizeof(ps_regs), NULL, 0u, &dyn),
+          "ambiguous duplicate ANS2 fails closed");
+}
+
+static void test_board_quirks(void)
+{
+    /* Canonical J704 matches across live ADT and normalized compatible forms. */
+    check(ntasi_ans_board_quirks(0x8142u, true, 0x22u, "j704") ==
+              NTASI_ANS_BOARD_QUIRK_RTKIT_COLD_INIT,
+          "J704 (chip + board-id + target-type) enables RTKit cold INIT");
+    check(ntasi_ans_board_quirks(0x8142u, true, 0x22u, NULL) ==
+              NTASI_ANS_BOARD_QUIRK_RTKIT_COLD_INIT,
+          "J704 (chip + board-id, NULL target-type) enables RTKit cold INIT");
+    check(ntasi_ans_board_quirks(0x8142u, true, 0x22u, "") ==
+              NTASI_ANS_BOARD_QUIRK_RTKIT_COLD_INIT,
+          "J704 (chip + board-id, empty target-type) enables RTKit cold INIT");
+    check(ntasi_ans_board_quirks(0x8142u, false, 0u, "j704") ==
+              NTASI_ANS_BOARD_QUIRK_RTKIT_COLD_INIT,
+          "J704 (chip + target-type without board-id) enables RTKit cold INIT");
+    check(ntasi_ans_board_quirks(0x8142u, false, 0u, "J704AP") ==
+              NTASI_ANS_BOARD_QUIRK_RTKIT_COLD_INIT,
+          "J704 target-type matching is case-insensitive and strips AP suffix");
+    check(ntasi_ans_board_quirks(0x8142u, false, 0u, "apple,j704") ==
+              NTASI_ANS_BOARD_QUIRK_RTKIT_COLD_INIT,
+          "J704 compatible matching strips apple, prefix");
+
+    /* Fail closed on missing chip-id or missing board identity. */
+    check(ntasi_ans_board_quirks(0u, true, 0x22u, "j704") == 0u,
+          "unknown chip_id == 0 never matches board quirks");
+    check(ntasi_ans_board_quirks(0x8142u, false, 0x22u, NULL) == 0u,
+          "unvalidated board_id with NULL target_type is ignored");
+    check(ntasi_ans_board_quirks(0x8142u, false, 0x22u, "") == 0u,
+          "unvalidated board_id with empty target_type is ignored");
+
+    /* Numeric board-id 0x22 on other SoCs must never match J704. */
+    check(ntasi_ans_board_quirks(0x6050u, true, 0x22u, NULL) == 0u,
+          "T6050 board-id 0x22 does not match J704");
+    check(ntasi_ans_board_quirks(0x8132u, true, 0x22u, NULL) == 0u,
+          "T8132 board-id 0x22 does not match J704");
+    check(ntasi_ans_board_quirks(0x8152u, true, 0x22u, NULL) == 0u,
+          "T8152 board-id 0x22 does not match J704");
+
+    /* Other T8142 boards (J813/J815) keep default cold path. */
+    check(ntasi_ans_board_quirks(0x8142u, true, 0x16u, "j813") == 0u,
+          "J813 does not enable RTKit cold INIT");
+    check(ntasi_ans_board_quirks(0x8142u, true, 0x18u, "j815") == 0u,
+          "J815 does not enable RTKit cold INIT");
+    check(ntasi_ans_board_quirks(0x8142u, true, 0x16u, NULL) == 0u,
+          "non-J704 T8142 board-id does not enable RTKit cold INIT");
+
+    /* Contradictory board-id and target-type fail closed. */
+    check(ntasi_ans_board_quirks(0x8142u, true, 0x22u, "j813") == 0u,
+          "contradictory J704 board-id + J813 target-type fails closed");
+    check(ntasi_ans_board_quirks(0x8142u, true, 0x16u, "j704") == 0u,
+          "contradictory J813 board-id + J704 target-type fails closed");
+
+    /* Prefix / substring / degenerate target-type strings never match. */
+    check(ntasi_ans_board_quirks(0x8142u, false, 0u, "j7040") == 0u,
+          "longer target-type prefix does not match J704");
+    check(ntasi_ans_board_quirks(0x8142u, false, 0u, "j704s") == 0u,
+          "suffixed target-type does not match J704");
+    check(ntasi_ans_board_quirks(0x8142u, false, 0u, "j70") == 0u,
+          "truncated target-type does not match J704");
+    check(ntasi_ans_board_quirks(0x8142u, false, 0u, "apple,") == 0u,
+          "bare apple, prefix does not match");
+    check(ntasi_ans_board_quirks(0x8142u, false, 0u, "ap") == 0u,
+          "bare ap suffix does not match");
+}
+
 int main(void)
 {
     test_sqe_layout();
@@ -1293,6 +1523,8 @@ int main(void)
     test_pmgr_layout_validation();
     test_pmgr_t600x_layout();
     test_pmgr_new_soc_layouts();
+    test_pmgr_adt_resolution();
+    test_board_quirks();
 
     printf("apple-nvme: ANS2 SQE/CQE/TCB + linear-SQ + NVMMU contract passed\n");
     return 0;

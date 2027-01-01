@@ -1169,23 +1169,57 @@ NTSTATUS AgxwPageTableTransactionBeginLocked(
     return STATUS_SUCCESS;
 }
 
+BOOLEAN AgxwKeepTablePagesOn(PAGXW_ADAPTER Adapter)
+{
+    return InterlockedCompareExchange(&Adapter->TunableKeepTablePages, 0, 0) != 0 &&
+                   AgxwUsesAgx3Backend(Adapter)
+               ? TRUE
+               : FALSE;
+}
+
+/* K9: a page kept for a range goes to another table. DeviceLock held. */
+static VOID AgxwKeptTableLossNoteLocked(PAGXW_ADAPTER Adapter)
+{
+    LONG losses = InterlockedIncrement(&Adapter->KeptTableLosses);
+
+    (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_CENSUS);
+    if (losses > 0 && (losses & (losses - 1)) == 0) {
+        (VOID)InterlockedExchange(&Adapter->PagingEvidenceFlush, 1);
+        DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxWddm: no unused table page left, %ld kept pages given away\n",
+                   losses);
+    }
+}
+
 static PAGXW_PAGE_TABLE_TWIN_RECORD AgxwPageTableTwinReserveLocked(
     PAGXW_ADAPTER Adapter, HANDLE OwnerProcess)
 {
     PAGXW_PAGE_TABLE_TWIN_RECORD records =
         (PAGXW_PAGE_TABLE_TWIN_RECORD)
             Adapter->PageTableTwinReserveRecords;
+    PAGXW_PAGE_TABLE_TWIN_RECORD record = NULL;
     ULONG index;
 
+    /* A page kept for no range first, else the first free one (K8). */
     for (index = 0u;
          records != NULL && index < Adapter->PageTableTwinReserveCapacity;
          index++) {
+        if (records[index].State != AGXW_PAGE_TABLE_TWIN_FREE)
+            continue;
+        if (record == NULL || records[index].KeptProcess == NULL)
+            record = &records[index];
+        if (record->KeptProcess == NULL)
+            break;
+    }
+    if (record != NULL) {
         LONG in_use;
         LONG high_water;
 
-        if (records[index].State != AGXW_PAGE_TABLE_TWIN_FREE)
-            continue;
-        records[index].State = AGXW_PAGE_TABLE_TWIN_PREPARED;
+        if (record->KeptProcess != NULL) {
+            record->KeptProcess = NULL;
+            AgxwKeptTableLossNoteLocked(Adapter);
+        }
+        record->State = AGXW_PAGE_TABLE_TWIN_PREPARED;
         in_use = InterlockedIncrement(
             &Adapter->PageTableTwinReserveInUse);
         high_water = InterlockedCompareExchange(
@@ -1197,7 +1231,7 @@ static PAGXW_PAGE_TABLE_TWIN_RECORD AgxwPageTableTwinReserveLocked(
             high_water = InterlockedCompareExchange(
                 &Adapter->PageTableTwinReserveHighWater, 0, 0);
         }
-        return &records[index];
+        return record;
     }
     AgxwPageTableTwinExhaustedLocked(
         Adapter, OwnerProcess,
@@ -2711,6 +2745,16 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
 
         if (shadow->InUse && shadow->OwnerProcess == ProcessHandle) {
             AgxwReleasePageTableShadowLocked(Adapter, shadow);
+        }
+    }
+    /* K10: its kept pages are free for everyone. */
+    if (Adapter->PageTableTwinReserveRecords != NULL) {
+        PAGXW_PAGE_TABLE_TWIN_RECORD records =
+            (PAGXW_PAGE_TABLE_TWIN_RECORD)Adapter->PageTableTwinReserveRecords;
+
+        for (index = 0u; index < Adapter->PageTableTwinReserveCapacity; index++) {
+            if (records[index].KeptProcess == ProcessHandle)
+                records[index].KeptProcess = NULL;
         }
     }
 }
@@ -4729,9 +4773,14 @@ static VOID AgxwPagingWalkedWaitNoteLocked(PAGXW_ADAPTER Adapter, ULONGLONG Star
  * under DeviceLock too). Past the bound (the firmware's job timeout, 11 s)
  * the GPU is taken off, confirmed, and the change goes on; an off not
  * confirmed fails the request (detail 198, the one stop). Counted: waits,
- * the longest, the offs. */
+ * the longest, the offs.
+ * Update (NULL for a COPY): work that is only queued, behind a command that
+ * waits for the process's shader helper page, does not hold back an update
+ * that takes no valid entry away. That update may be the one that brings the
+ * page back (integration/agx-wddm-g17-helper-page/FAILURE-MODES.md H4). */
 NTSTATUS AgxwPagingWalkedIdleWaitLocked(
-    PAGXW_ADAPTER Adapter, HANDLE Process, BOOLEAN AnyProcess, UINT Operation, BOOLEAN *LockHeld)
+    PAGXW_ADAPTER Adapter, HANDLE Process, BOOLEAN AnyProcess, UINT Operation,
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update, BOOLEAN *LockHeld)
 {
     ULONGLONG start = 0u;
     ULONGLONG deadline = 0u;
@@ -4742,7 +4791,9 @@ NTSTATUS AgxwPagingWalkedIdleWaitLocked(
         ULONGLONG now;
         LARGE_INTEGER interval;
 
-        if (!AgxwPagingWalkedBusyLocked(Adapter, Process, AnyProcess))
+        if (!AgxwPagingWalkedBusyLocked(Adapter, Process, AnyProcess) ||
+            (Update != NULL && AgxwG17RenderProcessHeldLocked(Adapter, Process) &&
+             AgxwUpdatePageTableTakesNothingLocked(Adapter, Update)))
             break;
         now = KeQueryInterruptTime();
         if (!waited) {

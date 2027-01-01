@@ -32,7 +32,7 @@ enum ntasi_aic_target_result {
 int ntasi_aic_target_resolve_single(uint32_t type,
                                     uint32_t value0,
                                     uint32_t value1,
-                                    uint32_t present_mask,
+                                    uint64_t present_mask,
                                     uint32_t current_cpu,
                                     uint32_t processor_count,
                                     uint32_t *target_cpu);
@@ -67,10 +67,10 @@ int ntasi_aic_target_resolve_mask(uint32_t type,
                                   uint32_t value0,
                                   uint32_t value1,
                                   const uint64_t *mpidrs,
-                                  uint32_t present_mask,
+                                  uint64_t present_mask,
                                   uint32_t current_cpu,
                                   uint32_t processor_count,
-                                  uint32_t *allowed_mask);
+                                  uint64_t *allowed_mask);
 
 enum ntasi_aic_forward_decision {
     NTASI_AIC_FORWARD_LOCAL = 0,
@@ -86,23 +86,23 @@ enum ntasi_aic_forward_decision {
  * behaviour instead of stranding a real device interrupt.  Only a known set
  * that positively excludes the current CPU produces a forward.
  */
-int ntasi_aic_forward_select(uint32_t allowed_mask,
-                             uint32_t present_mask,
+int ntasi_aic_forward_select(uint64_t allowed_mask,
+                             uint64_t present_mask,
                              uint32_t current_cpu,
                              uint32_t *target_cpu);
 
 /* Resolve the topology-aware target forms used once Windows forms clusters. */
 int ntasi_aic_target_resolve_physical_mpidr(const uint64_t *mpidrs,
-                                            uint32_t present_mask,
+                                            uint64_t present_mask,
                                             uint32_t processor_count,
                                             uint32_t physical_target,
                                             uint32_t *target_cpu);
 int ntasi_aic_target_resolve_cluster_mpidr(const uint64_t *mpidrs,
-                                           uint32_t present_mask,
+                                           uint64_t present_mask,
                                            uint32_t processor_count,
                                            uint32_t cluster_id,
                                            uint32_t cluster_mask,
-                                           uint32_t *flat_mask);
+                                           uint64_t *flat_mask);
 
 /* Numeric values match the Windows KINTERRUPT_MODE / KINTERRUPT_POLARITY ABI. */
 enum ntasi_aic_trigger_mode {

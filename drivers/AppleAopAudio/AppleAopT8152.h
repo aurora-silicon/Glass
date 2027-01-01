@@ -15,11 +15,14 @@
 #include <wdf.h>
 #include <acx.h>
 
+#include "../../common/audio/AppleAopMicDspCore.h"
 #include "AppleAopT8152Core.h"
 #include "AppleAopT8142Core.h"
+#include "AppleAopPlatformCore.h"
 #include "AppleAopAfkCore.h"
 #include "AppleAopIoctl.h"
 #include "AppleAopSleepCore.h"
+#include "AppleAopHandoverCore.h"
 #include "../../include/AppleSocSleepGate.h"
 #include "../../common/i2c/AppleI2cCore.h"
 #include "../AppleMcaAudio/AppleMcaIoctl.h"
@@ -33,6 +36,7 @@ typedef struct _NTASI_AOP_ADAPTER NTASI_AOP_ADAPTER, *PNTASI_AOP_ADAPTER;
 /* Timer cadences */
 #define NTASI_T8152_DMA_TIMER_MS         2u
 #define NTASI_T8152_WATCHDOG_TIMER_MS    50u
+#define NTASI_T8152_BROKER_CLOSE_MS      2000u /* H12: the sensor driver asks every 50 ms */
 #define NTASI_T8152_JACK_POLL_DIVIDER    4u   /* 4 * 50 ms = 200 ms */
 
 /* Default DMA ring period geometries (all 48 kHz, 4 ring slots, 2 in-flight
@@ -68,8 +72,10 @@ typedef enum _NTASI_T8152_STREAM_KIND {
 #define NTASI_T8152_RES_MAX              NTASI_T6050_RES_COUNT
 
 typedef enum _NTASI_AOP_BOARD {
-    NtasiAopBoardJ804 = 0, /* T8152, ACPI\NTAS0081 */
-    NtasiAopBoardJ813 = 1, /* T8142, ACPI\AURA8157 */
+    NtasiAopBoardJ804       = NTASI_AOP_BOARD_J804,       /* T8152 J804, verified 6-amp */
+    NtasiAopBoardJ813       = NTASI_AOP_BOARD_J813,       /* T8142 J813, verified 4-amp */
+    NtasiAopBoardUnverified = NTASI_AOP_BOARD_UNVERIFIED, /* Unverified board: speakers fail closed */
+    NtasiAopBoardJ714s      = NTASI_AOP_BOARD_J714S,      /* T6050 J714s, verified 6-amp 3-bus I2C */
 } NTASI_AOP_BOARD;
 
 /*
@@ -90,8 +96,11 @@ typedef struct _NTASI_T8152_MBOX {
 
 /* Everything that differs between the boards and is not a pure computation. */
 typedef struct _NTASI_T8152_BOARD_PROFILE {
+    enum ntasi_aop_t8152_platform Platform;
     NTASI_AOP_BOARD Board;
-    BOOLEAN IsT6050;            /* J714s/T6050: 3-bus I2C + gpio0 audio pins */
+    BOOLEAN IsEvolvedPlatform;  /* T8142/T6050: ASC v4 mbox, evolved ADMAC */
+    BOOLEAN IsT6050;            /* J714s/T6050: 14 windows, 3-bus I2C + gpio0 audio pins */
+    BOOLEAN SpeakerBoardVerified; /* TRUE only on verified J813, J804, or J714s */
     ULONG   ResCount;
     /* GPIO (pin numbers on pinctrl_ap unless noted) */
     ULONG   GpioAmpSdz;
@@ -172,6 +181,7 @@ typedef struct _NTASI_T8152_ACX_STREAM_HOOK {
     ULONGLONG FramesTransferred;
     ULONGLONG LastPacketQpc;
     BOOLEAN   Running;
+    struct ntasi_aop_mic_dsp MicDsp; /* HPAI internal mic preamp + DC blocker + limiter */
 
     /* Render diagnostics (status V3 RenderDiag) */
     ULONGLONG FetchCalls;       /* DMA periods that asked this stream for data */
@@ -212,6 +222,7 @@ typedef struct _NTASI_T8152_AFK_SLOT {
 typedef struct _NTASI_AOP_T8152_STATE {
     PNTASI_AOP_ADAPTER Parent;
     WDFDEVICE          Device;
+    struct ntasi_aop_board_decision BoardDecision;
     NTASI_T8152_BOARD_PROFILE Prof;
 
     /* 12 (J804) or 13 (J813) mapped _CRS windows */
@@ -408,6 +419,10 @@ BOOLEAN  AppleAopT8152DetectResources(WDFCMRESLIST ResourcesTranslated);
 NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
                                       WDFCMRESLIST ResourcesTranslated);
 VOID     AppleAopT8152ReleaseHardware(PNTASI_AOP_ADAPTER Adapter);
+/* Free the state: with the device object, when no circuit or stream is left. */
+VOID     AppleAopT8152Free(PNTASI_AOP_ADAPTER Adapter);
+/* Whether a new driver could go on after this one (AppleAopHandoverCore.h). */
+BOOLEAN  AppleAopT8152MayGo(PNTASI_AOP_T8152_STATE State);
 VOID     AppleAopT8152D0Entry(PNTASI_AOP_ADAPTER Adapter,
                               WDF_POWER_DEVICE_STATE PreviousState);
 VOID     AppleAopT8152D0Exit(PNTASI_AOP_ADAPTER Adapter, BOOLEAN Hibernating);

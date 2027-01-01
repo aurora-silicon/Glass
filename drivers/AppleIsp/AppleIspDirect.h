@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include "AppleAdtWin.h"
+#include "AppleIspAdtCore.h"
 #include "AppleAnePeer.h"
 
 struct _NTASI_ISP_DEVICE;
@@ -81,6 +82,8 @@ typedef struct _APPLE_ISP_DIRECT_STATE {
     SIZE_T DapfLen;
 
     APPLE_ADT_INFO Adt;
+    APPLE_ISP_ADT_MMIO AdtMmio;
+    BOOLEAN HasAdtMmio;
     BOOLEAN ResourcesMapped;
     BOOLEAN PmgrSensUp;
     BOOLEAN PmgrSysUp;
@@ -132,7 +135,18 @@ typedef struct _APPLE_ISP_DIRECT_STATE {
     ULONG LastCispOpcode;
     ULONG LastCispStep;
     BOOLEAN NeedColdRestart;
+    BOOLEAN DeskViewUsed;   /* this firmware run was put into Desk View mode */
     volatile LONG BgRestartPending;
+
+    /*
+     * A firmware that died under a running stream, changed under RestartLock.
+     * FwDead: it gets no more commands, each would wait out its limit; the next
+     * bring-up clears it.  StreamLost: a restart of the stream failed and the
+     * service thread tries again.
+     */
+    struct ntasi_isp_watch Watch;
+    BOOLEAN FwDead;
+    BOOLEAN StreamLost;
 
     /*
      * Idle power-off (Backend->FwIdleMs), changed under RestartLock.  IdleSince
@@ -188,6 +202,8 @@ typedef struct _APPLE_ISP_DIRECT_STATE {
     /* SHAREDMALLOC work done while a command waited, for the CH_START line. */
     ULONG SmAllocCount;
     ULONGLONG SmAlloc100ns;
+    ULONGLONG StreamAlloc100ns; /* for the buffers of the last stream */
+    volatile LONG PagesRefused; /* surfaces Windows had no loose pages for */
     ULONG DartErrGlobal[3];
     ULONG DartErrAddrLo[3];
 } APPLE_ISP_DIRECT_STATE;
@@ -199,6 +215,22 @@ typedef BOOLEAN (*NTASI_ISP_SETFILE_VALIDATE_FN)(
 typedef VOID (*NTASI_ISP_SETFILE_FIXUP_FN)(
     _Inout_updates_bytes_(Len) uint8_t *Buf,
     _In_ ULONG Len);
+
+/*
+ * Per-backend Desk View hardware capability & fixed-point optical descriptor
+ * (zero float/double; published via NTASI_ISP_PROPERTY_DESKVIEW_CAPS).
+ */
+typedef struct _NTASI_ISP_DESKVIEW_DESC {
+    BOOLEAN HasHwTileGdc;
+    uint32_t SensorW;
+    uint32_t SensorH;
+    uint32_t FocalMilliPx;
+    int32_t  RadialK1Micro;
+    uint32_t RadiusLimitMilliPx;
+    int32_t  TiltUpMilliDeg;
+    uint32_t ZNearMicro;
+    uint32_t ZFarMicro;
+} NTASI_ISP_DESKVIEW_DESC;
 
 typedef struct _NTASI_ISP_DIRECT_BACKEND {
     const CHAR *Name;
@@ -220,6 +252,9 @@ typedef struct _NTASI_ISP_DIRECT_BACKEND {
 
     BOOLEAN HasCapMeta;
     BOOLEAN DeferFramesUntilStart;
+    BOOLEAN HasDeskView;    /* publish the Desk View camera */
+    BOOLEAN HasFastRate;    /* offer the 60 fps modes */
+    NTASI_ISP_DESKVIEW_DESC DeskView;
 
     /*
      * Power the firmware and every ISP domain off after this long without a
@@ -262,6 +297,20 @@ extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6034;
 extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6031;
 extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6050;
 extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT8142;
+
+/*
+ * Resolve the verified ISP backend route from live Aura EL2 ADT + translated
+ * _CRS resources using the host-tested pure-C fail-closed decision engine.
+ */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID
+AppleIspDirectResolveRoute(_In_opt_ PCM_RESOURCE_LIST Translated,
+                           _Out_ APPLE_ISP_ADT_DECISION *OutDecision);
+
+/* Map a resolved direct backend enum to its descriptor (NULL if non-direct). */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+const NTASI_ISP_DIRECT_BACKEND *
+AppleIspDirectBackendForKind(_In_ APPLE_ISP_BACKEND_KIND Kind);
 
 /* Probe all registered direct backends against the translated resource list. */
 _IRQL_requires_max_(PASSIVE_LEVEL)
@@ -377,6 +426,12 @@ NTSTATUS AppleIspDirectSurfaceCreate(_Inout_ struct _NTASI_ISP_DEVICE *Device,
                                      _In_ ULONGLONG Size,
                                      _Out_ struct _NTASI_ISP_SURFACE *Surface);
 
+/* Not in one physical run (Physical stays 0) unless memory pages are short. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS AppleIspDirectSurfaceCreateMapped(_Inout_ struct _NTASI_ISP_DEVICE *Device,
+                                           _In_ ULONGLONG Size,
+                                           _Out_ struct _NTASI_ISP_SURFACE *Surface);
+
 VOID AppleIspDirectSurfaceDestroy(_Inout_ struct _NTASI_ISP_DEVICE *Device,
                                   _Inout_ struct _NTASI_ISP_SURFACE *Surface);
 
@@ -408,6 +463,9 @@ _IRQL_requires_max_(PASSIVE_LEVEL)
 VOID AppleIspDirectStreamRelease(_Inout_ struct _NTASI_ISP_DEVICE *Device);
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspDirectStreamRefill(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
 NTSTATUS AppleIspDirectStreamSubmit(_Inout_ struct _NTASI_ISP_DEVICE *Device,
                                     _In_ BOOLEAN PreStart);
 
@@ -434,6 +492,13 @@ VOID AppleIspDirectSubDomainsDown(_Inout_ struct _NTASI_ISP_DEVICE *Device,
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
 VOID AppleIspDirectStreamHalt(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+/* The service thread's look at a running stream: restarts it when the firmware
+ * stopped sending pictures. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspDirectWatchStream(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
 NTSTATUS AppleIspDirectColdRestart(_Inout_ struct _NTASI_ISP_DEVICE *Device);
 
 /* Bring the firmware up from off, then count it as idle until a pin uses it. */

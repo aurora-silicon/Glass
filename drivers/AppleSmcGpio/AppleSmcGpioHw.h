@@ -136,6 +136,14 @@ AppleSmcHwWriteSmall(
     _In_ UCHAR Size
     );
 
+/* The power mode record (ntasi_smc_session_write_power_mode). */
+NTSTATUS
+AppleSmcHwWritePowerMode(
+    _Inout_ PAPPLE_SMC_HW Hw,
+    _In_ UCHAR Count,
+    _In_ BOOLEAN LowPower
+    );
+
 NTSTATUS
 AppleSmcHwRead(
     _Inout_ PAPPLE_SMC_HW Hw,

@@ -38,8 +38,11 @@ to the speaker amplifiers stays disconnected and the thermal clamps stay active.
 - Amplifier power: the six parts can now leave `SHUTDOWN` for `MUTE` with I/V
   sense powered up. That step makes no sound and it is what gives the thermal
   model measurements instead of zeros.
-- Interrupts: not used; the target's relevant AIC lines exceed the Windows GIC
-  carrier range, so capture, render and jack detection use bounded polling.
+- DMA uses the first interrupt resource when firmware publishes the ADMAC
+  line. Capture and render start with fast polling on each power-up. Once
+  interrupts arrive, the timer backs off to a 10 ms watchdog. It returns to
+  fast polling if DMA periods advance without interrupts. Jack detection
+  remains polled.
 - Portable register, clock, DMA, codec, render and safety logic is host-tested.
 
 ## The two phases

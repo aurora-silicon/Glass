@@ -799,7 +799,7 @@ static void run_case(struct tc *c, const char *op)
         size_t len = (size_t)U64("page_len");
         uint32_t width = U32("width"), height = U32("height");
         uint8_t *page = pattern_buffer(len);
-        e = agxw_g17_initialize_deflake(page, len, width, height);
+        e = agxw_g17_initialize_deflake(page, len, 1u, width, height);
         snprintf(status, sizeof(status), "%s", e == 0 ? "OK" : "NONE");
         emit(page, len);
         free(page);

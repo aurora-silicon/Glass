@@ -186,6 +186,16 @@ static void test_evolved_admac(void)
     /* The upper byte of the SRAM size word is not size. */
     assert(ntasi_t8142_admac_carveout_word(1u, 0x0D001000u, &word) == NTASI_AOP_OK);
 
+    assert(ntasi_t8142_admac_frame_words(1u) == 1u);
+    assert(ntasi_t8142_admac_frame_words(2u) == 2u);
+    assert(ntasi_t8142_admac_frame_words(3u) == 0u);
+    assert(ntasi_t8142_admac_frame_words(4u) == 4u);
+    assert(ntasi_t8142_admac_frame_words(6u) == 0u);
+    assert(ntasi_t8142_admac_frame_words(8u) == 0u);
+    assert(ntasi_t8142_admac_frame_words(12u) == 0u);
+    assert(ntasi_t8142_admac_bus_width(4u, ntasi_t8142_admac_frame_words(NTASI_T8142_SPKR_SLOTS)) == 0x22u);
+    assert(ntasi_t8142_admac_bus_width(4u, ntasi_t8142_admac_frame_words(NTASI_T8142_J815_SPKR_SLOTS)) == 0x02u);
+
     assert(ntasi_t8142_admac_bus_width(4u, 4u) == 0x22u); /* spkr: 4 x 32-bit */
     assert(ntasi_t8142_admac_bus_width(2u, 4u) == 0x21u); /* sense: 8 x 16-bit, window 4 */
     assert(ntasi_t8142_admac_bus_width(4u, 2u) == 0x12u); /* cout */

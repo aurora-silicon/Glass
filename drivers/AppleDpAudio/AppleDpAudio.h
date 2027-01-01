@@ -11,6 +11,7 @@
 #include "AppleRtkitRuntimeCore.h"
 #include "AppleSioCore.h"
 #include "AppleSioDmaCore.h"
+#include "AppleDpSioDartCore.h"
 #include "AppleDpAdmacCore.h"
 #include "AppleDcpExtBridge.h"
 #include "AppleDcpAvAudioCore.h"
@@ -38,7 +39,7 @@
 #define DP_AUDIO_SIO_PORT_RING_IOVA_STRIDE UINT64_C(0x00200000)
 #define DP_AUDIO_SIO_PORT_RING_IOVA(idx) \
     (DP_AUDIO_SIO_PORT_RING_IOVA_BASE + (UINT64)(idx) * DP_AUDIO_SIO_PORT_RING_IOVA_STRIDE)
-#define DP_AUDIO_SIO_MAX_PT_PAGES          16u
+#define DP_AUDIO_SIO_MAX_PT_PAGES          DP_SIO_DART_MAX_PT_PAGES
 #define DP_AUDIO_SIO_MAX_RTK_BUFS          8u
 #define DP_AUDIO_SIO_DESC_STRIDE           16u /* desc slices [0..15], [16..31], [32..47], [48..63] */
 
@@ -146,23 +147,31 @@ typedef struct _DP_AUDIO_SIO_TAG {
     UINT32   ReplyData;
 } DP_AUDIO_SIO_TAG;
 
+typedef struct _DP_SIO_DART_BANK_CTX {
+    volatile UINT32 *Base;
+    SIZE_T           Length;
+} DP_SIO_DART_BANK_CTX;
+
 typedef struct _DP_AUDIO_SIO {
     BOOLEAN                     Initialized;
     BOOLEAN                     Booted;
     BOOLEAN                     Crashed;
     BOOLEAN                     DartInstalled;
     APPLE_ADT_SIO_DPAUDIO_INFO  Adt;
+    struct dp_sio_dart_adt_info DartAdt;
+    UINT64                      DartPmgrPsPas[APPLE_ADT_PMGR_MAX_CHAIN];
+    ULONG                       DartPmgrPsCount;
 
-    /* Mapped MMIO: SIO ASC (reg[0], mbox at +0x8000) and shared dart-sio */
+    /* Mapped MMIO: SIO ASC (reg[0], mbox at +0x8000) and shared dart-sio bank(s) */
     PUCHAR                      AscVa;
     SIZE_T                      AscLen;
-    volatile UINT32            *DartVa;
-    SIZE_T                      DartLen;
+    volatile UINT32            *DartVa[DP_SIO_DART_MAX_BANKS];
+    SIZE_T                      DartLen[DP_SIO_DART_MAX_BANKS];
+    DP_SIO_DART_BANK_CTX        DartBankCtx[DP_SIO_DART_MAX_BANKS];
+    ULONG                       DartBankCount;
 
-    /* 3-level 42-bit T8110 DART page-table pool (SID 0 ONLY!) */
-    DP_AUDIO_CONTIG_ALLOC       L0Table;
-    DP_AUDIO_CONTIG_ALLOC       PtPool[DP_AUDIO_SIO_MAX_PT_PAGES];
-    ULONG                       PtPoolUsed;
+    /* Multi-generation DART manager (T8020 4K/16K, T6000 dual-bank, T8110 3/4-lvl) */
+    struct dp_sio_dart          Dart;
 
     /* Staged SIO firmware tables (0x30000), 4 KiB shmem (0x100000), RTKit bufs */
     DP_AUDIO_CONTIG_ALLOC       FwStage;
@@ -284,6 +293,8 @@ typedef struct _DP_AUDIO_DEVICE {
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DP_AUDIO_DEVICE, DpAudioGetContext)
 
 /* Shared allocation / telemetry / bridge helpers in AppleDpAudio.c */
+PVOID    DpAllocAligned(ULONG Bytes, ULONG AlignBytes, UINT64 MaxPa,
+                        PVOID *RawOut, PHYSICAL_ADDRESS *PaOut);
 PVOID    DpAllocAligned16K(ULONG Bytes, PVOID *RawOut, PHYSICAL_ADDRESS *PaOut);
 NTSTATUS DpAudioPortConfigureRing(PDP_AUDIO_PORT Port, ULONG PeriodBytes);
 VOID     DpAudioPortReleaseRing(PDP_AUDIO_PORT Port);

@@ -106,17 +106,19 @@ The owner must perform these steps at PASSIVE_LEVEL:
    the interface on each radio's lower stack. A sibling Control FDO cannot
    answer those query-interface requests by itself.
 5. On removal, stop publishing the interface, drain pending queries and let
-   consumers quiesce/free/release their leases and references. Call
+   consumers quiesce/free/release their leases and references. After a standby
+   clamp that succeeds. Otherwise the first quiesce quarantines the core, and
+   leases and memory stay until the stop has drained the whole chip. Call
    `CenPlatformProviderStop` before releasing MMIO or DMA resources. A failed
    stop retains the owner reference and memory; a destructor must not free it.
 
 This is a single boot epoch. A released radio cannot be reacquired, and a
 quarantined epoch cannot be reused. General reset recovery, power transitions
 and live Control event servicing remain unimplemented. The new PCIe engine
-supports the boot transition, global PERST/link-down drain and advertised
-per-function FLR; a missing FLR capability fails closed. The boot transition
-runs on J815. The remaining lifecycle work is required before general
-deployment.
+supports the boot transition and the global PERST/link-down drain. Stopping one
+radio turns off its bus mastering and MSI without a function reset and leaves
+its memory quarantined until that drain. The boot transition runs on J815. The
+remaining lifecycle work is required before general deployment.
 The shared consumer now quiesces an acquired lease on failed preparation even
 if it has not yet published an IPC context.
 
@@ -140,6 +142,6 @@ COFF timestamps and archive member names are deterministic.
 the library, bus and both consumers directly; `tools/driver verify centauri-platform
 --out build/platform-arm64-new` checks their receipt. The WDF adapter is compiled
 against actual WDK headers, but is not executed by the host model. Run
-`python3 tests/e2e/centauri-pcie.py --out build/pcie-model-new` for the 13
+`python3 tests/e2e/centauri-pcie.py --out build/pcie-model-new` for the
 PCIe reset/drain scenarios and retained register transcripts. None of
 these results qualifies hardware, signing, PnP behavior or Windows WLAN support.

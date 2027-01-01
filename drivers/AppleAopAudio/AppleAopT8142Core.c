@@ -190,6 +190,18 @@ int ntasi_t8142_admac_carveout_word(uint32_t block, uint32_t sram_size_word,
     return NTASI_AOP_OK;
 }
 
+uint32_t ntasi_t8142_admac_frame_words(uint32_t channels)
+{
+    switch (channels) {
+    case 1u:
+    case 2u:
+    case 4u:
+        return channels;
+    default:
+        return 0u;
+    }
+}
+
 uint32_t ntasi_t8142_admac_bus_width(uint32_t word_bytes, uint32_t frame_words)
 {
     uint32_t w;
@@ -279,8 +291,12 @@ int ntasi_t8142_build_amp_init_script(const struct ntasi_t8142_amp_init_params *
         opts.dc_blk0 = params->dc_blk[0];
         opts.dc_blk1 = params->dc_blk[1];
     } else {
-        /* The SN012776's values without the ADT's (Linux tas2764.c). */
-        opts.dc_blk0 = 0x01u;
+        /* Fail-safe HPF backstop when ADT dcblocker-config is absent:
+         * 800 Hz HPF on tweeters (excursion protection) and 2 Hz on woofers,
+         * matching J804 (AppleAopT8152Core.c) and AppleTas2764Core.c. */
+        opts.dc_blk0 = (opts.amp->kind == NTASI_TAS2764_TWEETER)
+                           ? (uint8_t)NTASI_TAS2764_HPF_800HZ
+                           : (uint8_t)NTASI_TAS2764_HPF_2HZ;
         opts.dc_blk1 = 0x00u;
     }
     opts.fixed_ratio = true;
@@ -303,23 +319,8 @@ bool ntasi_t8142_speaker_output_permitted(uint32_t speaker_audible_reg, bool bop
 
 uint8_t ntasi_t8142_dvc_for_ceiling(int32_t ceiling_cdb, uint32_t dvc_floor)
 {
-    uint32_t min_dvc = (dvc_floor <= NTASI_TAS2764_DVC_CHIP_MAX)
-                           ? dvc_floor
-                           : NTASI_TAS2764_DVC_CHIP_MAX;
-    uint32_t steps;
-
-    if (ceiling_cdb >= 0)
-        return (uint8_t)min_dvc;
-    if (ceiling_cdb <= -10000)
-        return (uint8_t)NTASI_TAS2764_DVC_LOCKED;
-
-    /* Round toward quieter attenuation (ceiling division by 50 cdB/step). */
-    steps = (uint32_t)((-ceiling_cdb + 49) / 50);
-    if (steps < min_dvc)
-        steps = min_dvc;
-    if (steps > NTASI_TAS2764_DVC_LOCKED)
-        steps = NTASI_TAS2764_DVC_LOCKED;
-    return (uint8_t)steps;
+    return ntasi_tas2764_dvc_for_ceiling_range(ceiling_cdb, dvc_floor,
+                                               NTASI_TAS2764_DVC_LOCKED);
 }
 
 void ntasi_t8142_convert_4ch_to_spkr_frames(const uint8_t *src, int32_t *dst_4ch_s32,

@@ -39,6 +39,8 @@ build_and_run "$compiler" nvme-scsi-policy \
 build_and_run "$compiler" nvme-hibernate \
     AppleNvmeScsiPolicyCore.c AppleNvmeHibernateCore.c \
     tests/AppleNvmeHibernateCoreTests.c --
+build_and_run "$compiler" nvme-async-reset \
+    tests/AppleNvmeAsyncResetTests.c --
 build_and_run "$compiler" ans-e2e \
     AppleNvmeCore.c AppleNvmeControllerCore.c AppleNvmeBlockCore.c \
     ../AppleDart/AppleSartCore.c ../AppleDart/AppleSartRuntimeCore.c \
@@ -79,6 +81,9 @@ if command -v clang >/dev/null 2>&1; then
     build_and_run clang nvme-hibernate-sanitize \
         AppleNvmeScsiPolicyCore.c AppleNvmeHibernateCore.c \
         tests/AppleNvmeHibernateCoreTests.c -- \
+        -fsanitize=address,undefined
+    build_and_run clang nvme-async-reset-sanitize \
+        tests/AppleNvmeAsyncResetTests.c -- \
         -fsanitize=address,undefined
     build_and_run clang ans-e2e-sanitize \
         AppleNvmeCore.c AppleNvmeControllerCore.c AppleNvmeBlockCore.c \
