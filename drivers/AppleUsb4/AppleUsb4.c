@@ -16,6 +16,12 @@
 #include "AppleUsb4.h"
 #include "../../common/adt/AppleAdtWin.h"
 #include "AppleUsb4IdentityCore.h"
+#include "AppleUsb4ProfileCore.h"
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(APPLE_USB4_HW_DESC_FLAG_ACIO_V1 == AURA_USBC_HW_DESC_FLAG_ACIO_V1,
+               "APPLE_USB4_HW_DESC_FLAG_ACIO_V1 must match AURA_USBC_HW_DESC_FLAG_ACIO_V1");
+#endif
 
 #define USB4_LOG(_lvl, _fmt, ...) \
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, (_lvl), "AppleUsb4: " _fmt, ##__VA_ARGS__)
@@ -234,33 +240,20 @@ static const APPLE_USB4_SOC_PROFILE kUsb4ProfileT6050 = {
 static const APPLE_USB4_SOC_PROFILE *
 AppleUsb4SelectProfile(uint32_t ChipId, const AURA_USBC_ADT_HW_DESC *HwDesc)
 {
-    switch (ChipId) {
-    case 0x8142u:
+    switch (AppleUsb4SelectProfileId(ChipId, HwDesc != NULL ? 1 : 0,
+                                     HwDesc != NULL ? HwDesc->Flags : 0u)) {
+    case AppleUsb4ProfileT8142:
         return &kUsb4ProfileT8142;
-    case 0x6050u:
-    case 0x6051u:
+    case AppleUsb4ProfileT6050:
         return &kUsb4ProfileT6050;
-    case 0x6030u:
+    case AppleUsb4ProfileT6030:
         return &kUsb4ProfileT6030;
-    case 0x8152u:
+    case AppleUsb4ProfileT8152:
         return &kUsb4ProfileT8152;
-    case 0x6031u:
-    case 0x6034u:
-    case 0x8122u:
+    case AppleUsb4ProfileT6031:
         return &kUsb4ProfileT6031;
-    case 0x8132u:
-    case 0x6040u:
-    case 0x6041u:
-        if (HwDesc != NULL && (HwDesc->Flags & AURA_USBC_HW_DESC_FLAG_ACIO_V1) == 0u) {
-            return &kUsb4ProfileT8142;
-        }
-        return &kUsb4ProfileT6031;
+    case AppleUsb4ProfileNone:
     default:
-        if (HwDesc != NULL && HwDesc->Version == AURA_USBC_HW_DESC_VERSION) {
-            return ((HwDesc->Flags & AURA_USBC_HW_DESC_FLAG_ACIO_V1) != 0u)
-                       ? &kUsb4ProfileT6031
-                       : &kUsb4ProfileT8142;
-        }
         return NULL;
     }
 }
@@ -592,22 +585,25 @@ static uint32_t ComputeCrc32(const uint8_t *Data, uint32_t Len)
  * 'AUCT' Handoff Validation & Dynamic Tunable Application
  * ------------------------------------------------------------------------- */
 
-static BOOLEAN ValidateHandoff(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
+static NTSTATUS ValidateHandoff(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
 {
+    Ctx->HandoffValid = FALSE;
+    Ctx->Profile = NULL;
+
     if (!Ctx->HandoffBase || Ctx->HandoffLen < sizeof(AURA_USBC_HANDOFF_HEADER)) {
-        return FALSE;
+        return STATUS_DEVICE_DATA_ERROR;
     }
     const AURA_USBC_HANDOFF_HEADER *hdr = (const AURA_USBC_HANDOFF_HEADER *)Ctx->HandoffBase;
     if (hdr->Magic != AURA_USBC_HANDOFF_MAGIC || hdr->Version != AURA_USBC_HANDOFF_VERSION) {
-        return FALSE;
+        return STATUS_DEVICE_DATA_ERROR;
     }
     if (hdr->UsedBytes < sizeof(AURA_USBC_HANDOFF_HEADER) || hdr->UsedBytes > Ctx->HandoffLen) {
-        return FALSE;
+        return STATUS_DEVICE_DATA_ERROR;
     }
     ULONG secTableEnd = sizeof(AURA_USBC_HANDOFF_HEADER) +
                         hdr->SectionCount * sizeof(AURA_USBC_HANDOFF_SECTION);
     if (secTableEnd > hdr->UsedBytes) {
-        return FALSE;
+        return STATUS_DEVICE_DATA_ERROR;
     }
 
     uint32_t savedCrc = hdr->Crc32;
@@ -624,7 +620,7 @@ static BOOLEAN ValidateHandoff(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
     crc = ~crc;
     if (crc != savedCrc) {
         USB4_LOG(DPFLTR_ERROR_LEVEL, "AUCT CRC32 mismatch: got 0x%08x expected 0x%08x\n", crc, savedCrc);
-        return FALSE;
+        return STATUS_DEVICE_DATA_ERROR;
     }
 
     AURA_USBC_ADT_HW_DESC hwDesc;
@@ -633,7 +629,7 @@ static BOOLEAN ValidateHandoff(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
         AppleUsb4SelectProfile(hdr->ChipId, hasHwDesc ? &hwDesc : NULL);
     if (baseProf == NULL) {
         USB4_LOG(DPFLTR_ERROR_LEVEL, "AUCT handoff has unsupported chip=0x%x\n", hdr->ChipId);
-        return FALSE;
+        return STATUS_NOT_SUPPORTED;
     }
 
     Ctx->RuntimeProfile = *baseProf;
@@ -694,7 +690,7 @@ static BOOLEAN ValidateHandoff(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
              (unsigned long long)Ctx->PciePolicy.DramSize,
              (unsigned long long)Ctx->PciePolicy.Ports[0].Mmio64Base,
              (unsigned long long)Ctx->PciePolicy.Ports[0].Mmio64Size);
-    return TRUE;
+    return STATUS_SUCCESS;
 }
 
 static ULONG ApplyHandoffSection(
@@ -4551,9 +4547,10 @@ NTSTATUS AppleUsb4EvtPrepareHardware(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    if (!ValidateHandoff(ctx)) {
-        USB4_LOG(DPFLTR_ERROR_LEVEL, "AUCT handoff invalid!\n");
-        return STATUS_DEVICE_DATA_ERROR;
+    NTSTATUS handoffStatus = ValidateHandoff(ctx);
+    if (!NT_SUCCESS(handoffStatus)) {
+        USB4_LOG(DPFLTR_ERROR_LEVEL, "AUCT handoff rejected (status=0x%08x)\n", handoffStatus);
+        return handoffStatus;
     }
 
     const APPLE_USB4_SOC_PROFILE *prof = ctx->Profile;
