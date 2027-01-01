@@ -1714,6 +1714,7 @@ ThermalMonitorThread(PVOID Context)
     const APPLE_CPUFREQ_THERMAL_CFG *cfg = &gProfile->Thermal;
     APPLE_CPUFREQ_THERMAL_SENSOR_SET sensorSet;
     APPLE_SMC_CLIENT smc;
+    uint64_t cooldownUntilMs = 0u;
     BOOLEAN haveValidDie = FALSE;
     LARGE_INTEGER delay;
 
@@ -1758,7 +1759,7 @@ ThermalMonitorThread(PVOID Context)
         }
 
         if (!smc.Open)
-            SetCooldown(FALSE); /* nobody left to say when it ends */
+            SetCooldown(AppleSmcClientCooling(cooldownUntilMs)); /* nobody to ask: by the clock */
 
         if (smc.Open && smc.FileObject != NULL && smc.DeviceObject != NULL) {
             APPLE_PEP_SMC_CTX smcCtx;
@@ -1776,7 +1777,8 @@ ThermalMonitorThread(PVOID Context)
             }
 
             /* After the sensors: their reads also bring in the SMC's log. */
-            SetCooldown(AppleSmcClientCooldownMsLeft(&smc) != 0u);
+            AppleSmcClientAskCooldown(&smc, &cooldownUntilMs);
+            SetCooldown(AppleSmcClientCooling(cooldownUntilMs));
 
             if (sample.ShouldReconnect) {
                 AppleSmcClientClose(&smc);

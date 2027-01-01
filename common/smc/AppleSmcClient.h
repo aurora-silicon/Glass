@@ -15,6 +15,9 @@
 
 #include "AppleSmcDiagProtocol.h"
 
+/* As long as the SMC itself may take for an answer (APPLE_SMC_SESSION_POLL_LIMIT). */
+#define APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS 500u
+
 typedef struct _APPLE_SMC_CLIENT {
     HANDLE Handle;
     PFILE_OBJECT FileObject;
@@ -211,26 +214,35 @@ AppleSmcClientCallIrp(
 }
 
 /*
- * GET_COOLDOWN on an open client (KeepDevObj): the milliseconds for which the SMC's last request to
- * cool down still holds, 0 for none or when the SMC driver cannot say.  A driver that does not know
- * the function is asked once per open.
+ * GET_COOLDOWN on an open client (KeepDevObj): *UntilMs becomes the interrupt time at which the SMC's
+ * last request to cool down ends.  Without an answer it stays as it is, so that a lost answer does not
+ * end the cool-down early and a lost SMC driver does not keep it on.  A driver that does not know the
+ * function is asked once per open.
  */
-static __inline ULONG
-AppleSmcClientCooldownMsLeft(_Inout_ PAPPLE_SMC_CLIENT Client)
+static __inline VOID
+AppleSmcClientAskCooldown(_Inout_ PAPPLE_SMC_CLIENT Client, _Inout_ uint64_t *UntilMs)
 {
     APPLE_SMCGPIO_DIAG_IN in;
     APPLE_SMCGPIO_DIAG_OUT out;
     NTSTATUS status;
 
     if (Client == NULL || !Client->Open || Client->NoCooldown)
-        return 0u;
+        return;
     RtlZeroMemory(&in, sizeof(in));
     in.Version = APPLE_SMCGPIO_DIAG_VERSION;
     in.Function = APPLE_SMCGPIO_DIAG_GET_COOLDOWN;
-    status = AppleSmcClientCallIrp(Client->DeviceObject, Client->FileObject, &in, &out, 0u);
+    status = AppleSmcClientCallIrp(Client->DeviceObject, Client->FileObject, &in, &out,
+                                   APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
     if (status == STATUS_INVALID_DEVICE_REQUEST)
         Client->NoCooldown = TRUE;
-    return NT_SUCCESS(status) ? AppleSmcCooldownMsLeft(&out) : 0u;
+    if (NT_SUCCESS(status))
+        *UntilMs = AppleSmcCooldownUntil(AppleSmcCooldownMsLeft(&out), KeQueryInterruptTime() / 10000ULL);
+}
+
+static __inline BOOLEAN
+AppleSmcClientCooling(_In_ uint64_t UntilMs)
+{
+    return AppleSmcCooldownHolds(UntilMs, KeQueryInterruptTime() / 10000ULL) != 0;
 }
 
 /*

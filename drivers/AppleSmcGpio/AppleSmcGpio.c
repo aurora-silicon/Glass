@@ -2221,6 +2221,7 @@ AppleSmcGpioThermalPollOnce(
     LONG peakDeciC = 0;
     BOOLEAN gotTemp = FALSE;
     BOOLEAN stateChanged = FALSE;
+    UINT32 coolRequests;
     UCHAR fanCount = 0;
     UCHAR pressureBytes[4];
     ULONGLONG now;
@@ -2389,8 +2390,11 @@ AppleSmcGpioThermalPollOnce(
         }
     }
 
+    coolRequests = Context->Cooldown.requests;
     if (AppleSmcGpioCooldownMsLeftLocked(Context) != 0u)
         *HotOut = TRUE; /* whatever our own sensors say */
+    if (Context->Cooldown.requests != coolRequests)
+        stateChanged = TRUE;
     AppleSmcGpioPublishThermalRegistryLocked(Context, stateChanged);
     PollOut->read_ok = gotTemp != FALSE;
     PollOut->hot = *HotOut != FALSE;

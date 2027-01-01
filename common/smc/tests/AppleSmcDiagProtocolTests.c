@@ -82,6 +82,14 @@ static void test_cooldown_reply(void)
     check(AppleSmcCooldownMsLeft(&out) == 0u, "cool-down: a short reply");
     out.Size = APPLE_SMC_COOLDOWN_REPLY_SIZE;
     check(AppleSmcCooldownMsLeft(&out) == 30000u, "cool-down: 30000 ms, little-endian");
+    {
+        const uint64_t until = AppleSmcCooldownUntil(30000u, 5000u);
+
+        check(AppleSmcCooldownHolds(until, 5000u) && AppleSmcCooldownHolds(until, 34999u), "cool-down: holds without a new answer");
+        check(!AppleSmcCooldownHolds(until, 35000u), "cool-down: ends by the clock");
+        check(!AppleSmcCooldownHolds(AppleSmcCooldownUntil(0u, 5000u), 5000u), "cool-down: an answer of 0 ends it");
+        check(!AppleSmcCooldownHolds(0u, 0u), "cool-down: none at the start");
+    }
 }
 
 int main(void)

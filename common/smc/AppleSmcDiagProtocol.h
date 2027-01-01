@@ -142,6 +142,22 @@ AppleSmcCooldownMsLeft(const APPLE_SMCGPIO_DIAG_OUT *Out)
 }
 
 /*
+ * When the request with MsLeft to go ends, and whether it still holds.  Both on one clock, in ms,
+ * which goes on through a sleep.
+ */
+APPLE_SMC_PROTO_INLINE uint64_t
+AppleSmcCooldownUntil(uint32_t MsLeft, uint64_t NowMs)
+{
+    return MsLeft != 0u ? NowMs + MsLeft : 0u;
+}
+
+APPLE_SMC_PROTO_INLINE int
+AppleSmcCooldownHolds(uint64_t UntilMs, uint64_t NowMs)
+{
+    return NowMs < UntilMs;
+}
+
+/*
  * Pure-integer IEEE-754 binary32 -> deci-Celsius (tenths of a degree C)
  * converter for SMC temperature/power float keys, avoiding kernel FPU use.
  *

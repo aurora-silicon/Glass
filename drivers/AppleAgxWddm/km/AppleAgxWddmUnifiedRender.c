@@ -624,7 +624,7 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG ThermalEffortCap;
     volatile LONG ThermalPstateCap;   /* 0=default, else x100 RegionC cap (e.g. 1000=P10) */
     volatile LONG ThermalPowerCapMw;  /* 0=default, else RegionC max power (mW) */
-    BOOLEAN SmcCooldown;              /* SMC worker only: the SMC's request to cool down held */
+    uint64_t SmcCooldownUntilMs;      /* SMC worker only: when the SMC's request to cool down ends */
     volatile LONG LastActualPstate;   /* snapshot of actual_pstate during thermal load */
     KSPIN_LOCK ThermalCoolLock;
     PEX_TIMER ThermalCoolTimer;
@@ -2020,7 +2020,7 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
     LONG gpuDc = 0, dieDc = 0, hotDc = 0, lvl;
     BOOLEAN gotGpu = FALSE, gotDie = FALSE, hasGpuDiode = FALSE;
     BOOLEAN gpuIoctlFail = FALSE, dieIoctlFail = FALSE;
-    BOOLEAN cooldown = FALSE, cooldownEnds = FALSE;
+    BOOLEAN cooldown;
 
     if (St == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
@@ -2102,7 +2102,8 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
             (VOID)InterlockedExchange(&St->SmcPowerDeciW, (LONG)val);
 
         /* After the keys: their reads also bring in the SMC's log, where the request is. */
-        cooldown = AppleSmcClientCooldownMsLeft(&St->SmcClient) != 0u;
+        if (!anyIoctlFail)
+            AppleSmcClientAskCooldown(&St->SmcClient, &St->SmcCooldownUntilMs);
 
         gpuIoctlFail = anyIoctlFail;
         dieIoctlFail = FALSE;
@@ -2114,10 +2115,10 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
         (VOID)InterlockedExchange(&St->GpuTempDeciC, gpuDc);
     if (gotDie)
         (VOID)InterlockedExchange(&St->DieTempDeciC, dieDc);
-    cooldownEnds = St->SmcCooldown && !cooldown;
-    St->SmcCooldown = cooldown;
-    /* A request counts even when no sensor answers, and so does its end. */
-    if (gotGpu || gotDie || cooldown || cooldownEnds)
+    cooldown = AppleSmcClientCooling(St->SmcCooldownUntilMs);
+    /* A request counts even when no sensor answers.  Its end does not: without a temperature
+     * nothing says that the GPU is cool, so the level stays until a sensor answers again. */
+    if (gotGpu || gotDie || cooldown)
     {
         BOOLEAN activeFans = (InterlockedCompareExchange(&St->SmcMaxFanRpm, 0, 0) > 0) ||
                              (St->Boot != NULL && St->Boot->config.is_g15c == 1u);
