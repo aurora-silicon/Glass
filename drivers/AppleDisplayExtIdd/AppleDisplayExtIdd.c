@@ -183,8 +183,9 @@ static HANDLE OpenPort(UINT32 Port)
                        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
 }
 
-static HANDLE OpenDispExtOverlapped(VOID)
+static HANDLE OpenDispExtOverlapped(UINT32 UnusedPort)
 {
+    UNREFERENCED_PARAMETER(UnusedPort);
     return CreateFileA(
         APPLE_DISPEXT_WIN32_DEVICE_NAME,
         GENERIC_READ | GENERIC_WRITE,
@@ -193,115 +194,15 @@ static HANDLE OpenDispExtOverlapped(VOID)
 }
 
 /*
- * Overlapped WAIT_EVENT handle that cancels and closes cleanly when Windows
- * asks to remove/update AppleDisplayExt (matching AppleDisplayPortLink.h L1-L14).
- */
-typedef struct _IDD_EVENT_LINK {
-    SRWLOCK         Lock;
-    HANDLE          Handle;     /* INVALID_HANDLE_VALUE when closed */
-    HANDLE          WakeEvent;  /* manual-reset: signaled on QUERYREMOVE / REMOVE */
-    HANDLE          IdleEvent;  /* manual-reset: signaled while no overlapped IO uses Handle */
-    BOOL            Asked;
-    BOOL            Removed;
-    HCMNOTIFICATION Notice;
-} IDD_EVENT_LINK, *PIDD_EVENT_LINK;
-
-static VOID IddEventLinkInit(_Out_ PIDD_EVENT_LINK Link)
-{
-    memset(Link, 0, sizeof(*Link));
-    Link->Handle = INVALID_HANDLE_VALUE;
-    Link->WakeEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-    Link->IdleEvent = CreateEventW(NULL, TRUE, TRUE, NULL);
-}
-
-static DWORD CALLBACK IddEventLinkNotice(
-    _In_ HCMNOTIFICATION Notice, _In_opt_ PVOID Context, _In_ CM_NOTIFY_ACTION Action,
-    _In_reads_bytes_(EventDataSize) PCM_NOTIFY_EVENT_DATA EventData, _In_ DWORD EventDataSize)
-{
-    PIDD_EVENT_LINK Link = (PIDD_EVENT_LINK)Context;
-    HANDLE ToCancel = INVALID_HANDLE_VALUE;
-
-    UNREFERENCED_PARAMETER(Notice);
-    UNREFERENCED_PARAMETER(EventData);
-    UNREFERENCED_PARAMETER(EventDataSize);
-
-    switch (Action) {
-    case CM_NOTIFY_ACTION_DEVICEQUERYREMOVE:
-    case CM_NOTIFY_ACTION_DEVICEREMOVEPENDING:
-    case CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE:
-        AcquireSRWLockExclusive(&Link->Lock);
-        if (Action == CM_NOTIFY_ACTION_DEVICEQUERYREMOVE) {
-            Link->Asked = TRUE;
-        } else {
-            Link->Removed = TRUE;
-        }
-        ToCancel = Link->Handle;
-        if (Link->WakeEvent != NULL) {
-            SetEvent(Link->WakeEvent);
-        }
-        if (ToCancel != INVALID_HANDLE_VALUE) {
-            (VOID)CancelIoEx(ToCancel, NULL);
-        }
-        ReleaseSRWLockExclusive(&Link->Lock);
-
-        if (Link->IdleEvent != NULL) {
-            (VOID)WaitForSingleObject(Link->IdleEvent, 5000u);
-        }
-        AcquireSRWLockExclusive(&Link->Lock);
-        if (Link->Handle != INVALID_HANDLE_VALUE) {
-            CloseHandle(Link->Handle);
-            Link->Handle = INVALID_HANDLE_VALUE;
-        }
-        ReleaseSRWLockExclusive(&Link->Lock);
-        break;
-    case CM_NOTIFY_ACTION_DEVICEQUERYREMOVEFAILED:
-        AcquireSRWLockExclusive(&Link->Lock);
-        Link->Asked = FALSE;
-        if (Link->WakeEvent != NULL) {
-            ResetEvent(Link->WakeEvent);
-        }
-        ReleaseSRWLockExclusive(&Link->Lock);
-        break;
-    default:
-        break;
-    }
-    return ERROR_SUCCESS;
-}
-
-static VOID IddEventLinkClose(_Inout_ PIDD_EVENT_LINK Link)
-{
-    if (Link->Notice != NULL) {
-        CM_Unregister_Notification(Link->Notice);
-        Link->Notice = NULL;
-    }
-    AcquireSRWLockExclusive(&Link->Lock);
-    if (Link->Handle != INVALID_HANDLE_VALUE) {
-        CloseHandle(Link->Handle);
-        Link->Handle = INVALID_HANDLE_VALUE;
-    }
-    Link->Asked = FALSE;
-    Link->Removed = FALSE;
-    ReleaseSRWLockExclusive(&Link->Lock);
-    if (Link->WakeEvent != NULL) {
-        CloseHandle(Link->WakeEvent);
-        Link->WakeEvent = NULL;
-    }
-    if (Link->IdleEvent != NULL) {
-        CloseHandle(Link->IdleEvent);
-        Link->IdleEvent = NULL;
-    }
-}
-
-/*
  * Wait for a state-change notification from AppleDisplayExt.sys via
  * IOCTL_APPLE_DISPEXT_WAIT_EVENT, or until StopEvent is signaled or
  * FallbackMs elapses. Returns FALSE iff StopEvent was signaled.
- * Falls back cleanly to WaitForSingleObject when talking to an older
- * AppleDisplayExt.sys that does not implement WAIT_EVENT, and closes the
- * event handle immediately on PnP QUERYREMOVE so live updates never block.
+ * Reuses IDD_PORT_LINK (AppleDisplayPortLink.h L1-L17) so PnP QUERYREMOVE /
+ * REMOVECOMPLETE cancel the overlapped IO, close the handle safely, unregister
+ * CM notifications without leaking, and reopen cleanly after live updates.
  */
 static BOOL WaitDispExtEvent(
-    _Inout_ PIDD_EVENT_LINK Link,
+    _Inout_ PIDD_PORT_LINK Link,
     _In_opt_ HANDLE IoEvent,
     _In_ HANDLE StopEvent,
     _Inout_ UINT32 *pLastSeq,
@@ -314,8 +215,9 @@ static BOOL WaitDispExtEvent(
     DWORD Bytes = 0u;
     HANDLE Handles[3];
     HANDLE h = INVALID_HANDLE_VALUE;
+    IDD_LINK_RESULT LinkRes;
     BOOL Sent = FALSE;
-    BOOL CloseAfter = FALSE;
+    BOOL Failed = FALSE;
     DWORD Err = 0u;
     DWORD W;
 
@@ -327,89 +229,40 @@ static BOOL WaitDispExtEvent(
         return WaitForSingleObject(StopEvent, FallbackMs) == WAIT_TIMEOUT;
     }
 
-    AcquireSRWLockExclusive(&Link->Lock);
-    if (Link->Handle == INVALID_HANDLE_VALUE && !Link->Asked) {
-        ReleaseSRWLockExclusive(&Link->Lock);
-        if (Link->Notice != NULL) {
-            CM_Unregister_Notification(Link->Notice);
-            Link->Notice = NULL;
-        }
-        if (Link->Asked || Link->Removed) {
-            Link->Asked = FALSE;
-            Link->Removed = FALSE;
-            ResetEvent(Link->WakeEvent);
-            return WaitForSingleObject(StopEvent, FallbackMs) == WAIT_TIMEOUT;
-        }
-        h = OpenDispExtOverlapped();
-        if (h == INVALID_HANDLE_VALUE) {
-            return WaitForSingleObject(StopEvent, FallbackMs) == WAIT_TIMEOUT;
-        }
-        ResetEvent(Link->WakeEvent);
-        Link->Handle = h;
-        {
-            CM_NOTIFY_FILTER Filter;
-            memset(&Filter, 0, sizeof(Filter));
-            Filter.cbSize = sizeof(Filter);
-            Filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE;
-            Filter.u.DeviceHandle.hTarget = h;
-            if (CM_Register_Notification(&Filter, Link, IddEventLinkNotice, &Link->Notice) != CR_SUCCESS) {
-                Link->Notice = NULL;
-            }
-        }
-        AcquireSRWLockExclusive(&Link->Lock);
+    LinkRes = IddLinkBegin(Link, 0u, OpenDispExtOverlapped, &h);
+    if (LinkRes != IddLinkOpen) {
+        DWORD WaitMs = (LinkRes == IddLinkAsked && FallbackMs > 50u) ? 50u : FallbackMs;
+        return WaitForSingleObject(StopEvent, WaitMs) == WAIT_TIMEOUT;
     }
 
-    if (Link->Handle == INVALID_HANDLE_VALUE || Link->Asked || Link->Removed) {
-        ReleaseSRWLockExclusive(&Link->Lock);
-        return WaitForSingleObject(StopEvent, FallbackMs) == WAIT_TIMEOUT;
-    }
-
-    h = Link->Handle;
-    CloseAfter = (Link->Notice == NULL);
+    /* Link->Lock is held and h is valid; submit overlapped IO under Lock (L2, L15). */
     memset(&Req, 0, sizeof(Req));
     memset(&Resp, 0, sizeof(Resp));
     memset(&Ov, 0, sizeof(Ov));
     Req.LastSeq = *pLastSeq;
     ResetEvent(IoEvent);
-    ResetEvent(Link->IdleEvent);
     Ov.hEvent = IoEvent;
 
     Sent = DeviceIoControl(h, IOCTL_APPLE_DISPEXT_WAIT_EVENT,
                            &Req, sizeof(Req), &Resp, sizeof(Resp), &Bytes, &Ov);
-    if (!Sent) {
-        Err = GetLastError();
-    }
-    ReleaseSRWLockExclusive(&Link->Lock);
-
     if (Sent) {
         if (Bytes >= sizeof(Resp)) {
             *pLastSeq = Resp.EventSeq;
         }
-        SetEvent(Link->IdleEvent);
-        if (CloseAfter) {
-            AcquireSRWLockExclusive(&Link->Lock);
-            if (Link->Handle == h) {
-                CloseHandle(Link->Handle);
-                Link->Handle = INVALID_HANDLE_VALUE;
-            }
-            ReleaseSRWLockExclusive(&Link->Lock);
-        }
+        IddLinkEnd(Link, FALSE);
         return WaitForSingleObject(StopEvent, 0u) != WAIT_OBJECT_0;
     }
 
+    Err = GetLastError();
     if (Err != ERROR_IO_PENDING) {
         if (Err == ERROR_INVALID_FUNCTION || Err == ERROR_NOT_SUPPORTED) {
             *pSupported = FALSE;
         }
-        SetEvent(Link->IdleEvent);
-        AcquireSRWLockExclusive(&Link->Lock);
-        if (Link->Handle == h) {
-            CloseHandle(Link->Handle);
-            Link->Handle = INVALID_HANDLE_VALUE;
-        }
-        ReleaseSRWLockExclusive(&Link->Lock);
+        IddLinkEnd(Link, TRUE);
         return WaitForSingleObject(StopEvent, FallbackMs) == WAIT_TIMEOUT;
     }
+
+    IddLinkMarkPending(Link);
 
     Handles[0] = StopEvent;
     Handles[1] = IoEvent;
@@ -425,33 +278,21 @@ static BOOL WaitDispExtEvent(
             if (ResErr == ERROR_INVALID_FUNCTION || ResErr == ERROR_NOT_SUPPORTED) {
                 *pSupported = FALSE;
             }
-            CloseAfter = TRUE;
+            Failed = TRUE;
         }
-        SetEvent(Link->IdleEvent);
-        if (CloseAfter) {
-            AcquireSRWLockExclusive(&Link->Lock);
-            if (Link->Handle == h) {
-                CloseHandle(Link->Handle);
-                Link->Handle = INVALID_HANDLE_VALUE;
-            }
-            ReleaseSRWLockExclusive(&Link->Lock);
-        }
+        IddLinkEndOverlapped(Link, Failed);
         return WaitForSingleObject(StopEvent, 0u) != WAIT_OBJECT_0;
     }
 
     (VOID)CancelIoEx(h, &Ov);
-    if (GetOverlappedResult(h, &Ov, &Bytes, TRUE) && Bytes >= sizeof(Resp)) {
-        *pLastSeq = Resp.EventSeq;
-    }
-    SetEvent(Link->IdleEvent);
-    if (CloseAfter) {
-        AcquireSRWLockExclusive(&Link->Lock);
-        if (Link->Handle == h) {
-            CloseHandle(Link->Handle);
-            Link->Handle = INVALID_HANDLE_VALUE;
+    if (GetOverlappedResult(h, &Ov, &Bytes, TRUE)) {
+        if (Bytes >= sizeof(Resp)) {
+            *pLastSeq = Resp.EventSeq;
         }
-        ReleaseSRWLockExclusive(&Link->Lock);
+    } else if (GetLastError() != ERROR_OPERATION_ABORTED) {
+        Failed = TRUE;
     }
+    IddLinkEndOverlapped(Link, Failed);
     if (W == WAIT_OBJECT_0) {
         return FALSE;
     }
@@ -1520,13 +1361,13 @@ static BOOL IsExternalDisplayStreaming(UINT32 Port)
 static DWORD WINAPI HotplugThreadProc(LPVOID Param)
 {
     PIDD_PORT_CTX PCtx = (PIDD_PORT_CTX)Param;
-    IDD_EVENT_LINK EvtLink;
+    IDD_PORT_LINK EvtLink;
     HANDLE IoEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     UINT32 LastSeq = 0u;
     BOOL EvtSupported = TRUE;
     DWORD FallbackMs = 0u;
 
-    IddEventLinkInit(&EvtLink);
+    (VOID)IddLinkInitOverlapped(&EvtLink);
     for (;;) {
         if (FallbackMs != 0u) {
             if (!WaitDispExtEvent(&EvtLink, IoEvent, PCtx->HotplugStopEvent,
@@ -1558,7 +1399,7 @@ static DWORD WINAPI HotplugThreadProc(LPVOID Param)
             }
         }
     }
-    IddEventLinkClose(&EvtLink);
+    IddLinkDestroyOverlapped(&EvtLink);
     if (IoEvent != NULL) {
         CloseHandle(IoEvent);
     }
@@ -2188,14 +2029,14 @@ static NTSTATUS StartIddAdapter(_Inout_ PIDD_ADAPTER_CTX DevCtx)
 static DWORD WINAPI PresenceMonitorThreadProc(LPVOID Param)
 {
     PIDD_ADAPTER_CTX DevCtx = (PIDD_ADAPTER_CTX)Param;
-    IDD_EVENT_LINK EvtLink;
+    IDD_PORT_LINK EvtLink;
     HANDLE IoEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     UINT32 LastSeq = 0u;
     BOOL EvtSupported = TRUE;
     DWORD FallbackMs = 0u;
     UINT32 i;
 
-    IddEventLinkInit(&EvtLink);
+    (VOID)IddLinkInitOverlapped(&EvtLink);
 
     for (;;) {
         BOOL AnyOnline = FALSE;
@@ -2260,7 +2101,7 @@ static DWORD WINAPI PresenceMonitorThreadProc(LPVOID Param)
         }
     }
 
-    IddEventLinkClose(&EvtLink);
+    IddLinkDestroyOverlapped(&EvtLink);
     if (IoEvent != NULL) {
         CloseHandle(IoEvent);
     }

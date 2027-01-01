@@ -24,6 +24,9 @@ typedef struct { int held; } SRWLOCK;
 #define ERROR_SUCCESS 0u
 #define CR_SUCCESS 0u
 #define CR_FAILURE 0x13u
+#define INFINITE 0xFFFFFFFFu
+#define WAIT_OBJECT_0 0u
+#define WAIT_FAILED 0xFFFFFFFFu
 #define UNREFERENCED_PARAMETER(x) ((void)(x))
 #define _In_
 #define _In_opt_
@@ -56,8 +59,16 @@ static struct {
     int handles;                /* handles made so far */
     int fail_open, fail_register;
     int ask_during_register;    /* Windows asks before CM_Register_Notification returns */
+    int remove_during_register; /* Windows sends REMOVECOMPLETE during CM_Register_Notification */
     int before_unregister;      /* a notice (action + 1) that comes just before the registration ends */
     int in_notice;
+    int in_flight;              /* worker thread currently holds device handle outside Lock */
+    int fail_wait;              /* WaitForSingleObject returns WAIT_FAILED */
+    int cancel_count;
+    void (*on_wait_idle)(void); /* simulates worker completing GetOverlappedResult while notice waits */
+    int event_live[32];
+    int event_signaled[32];
+    int events;
     struct registration reg[16];
     int regs;
     SRWLOCK *lock;
@@ -66,6 +77,19 @@ static struct {
 static void AcquireSRWLockExclusive(SRWLOCK *l) { CHECK(!l->held); l->held = 1; }
 static void ReleaseSRWLockExclusive(SRWLOCK *l) { CHECK(l->held); l->held = 0; }
 
+static int is_event_handle(HANDLE h)
+{
+    intptr_t v = (intptr_t)h;
+    return v >= 1001 && v <= 1000 + w.events;
+}
+
+static int event_index(HANDLE h)
+{
+    intptr_t i = (intptr_t)h - 1000;
+    CHECK(i > 0 && i <= w.events && w.event_live[i]);
+    return (int)i;
+}
+
 static int handle_index(HANDLE h)
 {
     intptr_t i = (intptr_t)h;
@@ -73,13 +97,69 @@ static int handle_index(HANDLE h)
     return (int)i;
 }
 
+static HANDLE CreateEventW(PVOID sec, BOOL manual, BOOL initial, const void *name)
+{
+    UNREFERENCED_PARAMETER(sec);
+    UNREFERENCED_PARAMETER(name);
+    CHECK(manual == TRUE);
+    CHECK(w.events + 1 < 32);
+    w.events++;
+    w.event_live[w.events] = 1;
+    w.event_signaled[w.events] = initial ? 1 : 0;
+    return (HANDLE)(intptr_t)(1000 + w.events);
+}
+
+static BOOL SetEvent(HANDLE h)
+{
+    w.event_signaled[event_index(h)] = 1;
+    return TRUE;
+}
+
+static BOOL ResetEvent(HANDLE h)
+{
+    w.event_signaled[event_index(h)] = 0;
+    return TRUE;
+}
+
+static BOOL CancelIoEx(HANDLE h, PVOID ov)
+{
+    UNREFERENCED_PARAMETER(ov);
+    CHECK(w.lock->held);
+    CHECK(w.handle_device[handle_index(h)] != 0);
+    w.cancel_count++;
+    return TRUE;
+}
+
+static DWORD WaitForSingleObject(HANDLE h, DWORD ms)
+{
+    int idx = event_index(h);
+    CHECK(ms == INFINITE);              /* L15: never time out and close under worker */
+    CHECK(!w.lock->held);               /* L15: must not hold Lock while waiting */
+    if (w.fail_wait) {
+        return WAIT_FAILED;
+    }
+    if (!w.event_signaled[idx] && w.on_wait_idle != NULL) {
+        w.on_wait_idle();
+    }
+    CHECK(w.event_signaled[idx]);
+    return WAIT_OBJECT_0;
+}
+
 static BOOL CloseHandle(HANDLE h)
 {
-    int i = handle_index(h);
-    CHECK(w.handle_device[i] != 0);     /* closed twice */
-    CHECK(w.lock->held);
-    w.handle_device[i] = 0;
-    return TRUE;
+    if (is_event_handle(h)) {
+        int i = event_index(h);
+        w.event_live[i] = 0;
+        return TRUE;
+    }
+    {
+        int i = handle_index(h);
+        CHECK(w.handle_device[i] != 0);     /* closed twice */
+        CHECK(w.lock->held);
+        CHECK(!w.in_flight);                /* L15: never close while overlapped IO holds h */
+        w.handle_device[i] = 0;
+        return TRUE;
+    }
 }
 
 static HANDLE open_port(UINT32 port)
@@ -117,6 +197,10 @@ static CONFIGRET CM_Register_Notification(
     if (w.ask_during_register) {
         w.ask_during_register = 0;
         tell(r->device, CM_NOTIFY_ACTION_DEVICEQUERYREMOVE);
+    }
+    if (w.remove_during_register) {
+        w.remove_during_register = 0;
+        tell(r->device, CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE);
     }
     *out = r;
     return CR_SUCCESS;
@@ -362,6 +446,129 @@ static void test_close_and_go_on(void)
     finish();
 }
 
+static int open_events(void)
+{
+    int i, n = 0;
+    for (i = 1; i <= w.events; i++) n += w.event_live[i];
+    return n;
+}
+
+static HANDLE g_overlapped_handle;
+
+static void worker_finish_overlapped(void)
+{
+    /* Worker wakes from WaitForMultipleObjects, sees handle STILL open, finishes GetOverlappedResult. */
+    CHECK(w.in_flight);
+    CHECK(w.cancel_count > 0);
+    CHECK(w.event_signaled[event_index(link.WakeEvent)] == 1);
+    CHECK(w.handle_device[handle_index(g_overlapped_handle)] != 0);
+    w.in_flight = 0;
+    IddLinkEndOverlapped(&link, FALSE);
+}
+
+/* L15, L16, L17: overlapped QUERYREMOVE -> REMOVECOMPLETE -> reopen across multiple live updates. */
+static void test_overlapped_update(int with_pending)
+{
+    int round;
+    HANDLE h;
+
+    start();
+    CHECK(IddLinkInitOverlapped(&link));
+    CHECK(open_events() == 2);
+    w.on_wait_idle = worker_finish_overlapped;
+
+    for (round = 0; round < 4; round++) {
+        CHECK(IddLinkBegin(&link, 1u, open_port, &h) == IddLinkOpen);
+        CHECK(link.Lock.held);
+        CHECK(w.event_signaled[event_index(link.WakeEvent)] == 0);
+        g_overlapped_handle = h;
+        w.in_flight = 1;
+        w.cancel_count = 0;
+        IddLinkMarkPending(&link);
+        CHECK(!link.Lock.held);
+        CHECK(w.event_signaled[event_index(link.IdleEvent)] == 0);
+
+        /* QUERYREMOVE arrives while overlapped IO is pending without holding Lock (L15). */
+        CHECK(ask());
+        CHECK(!w.in_flight);
+        CHECK(w.cancel_count == 1);
+        CHECK(open_handles() == 0 && registrations() == 1);
+        CHECK(IddLinkBegin(&link, 1u, open_port, &h) == IddLinkAsked && h == INVALID_HANDLE_VALUE);
+
+        /* REMOVECOMPLETE arrives while Asked is still TRUE (L16). */
+        removed(with_pending);
+        CHECK(IddLinkBegin(&link, 1u, open_port, &h) == IddLinkGone && h == INVALID_HANDLE_VALUE);
+        CHECK(registrations() == 0);            /* no leaked HCMNOTIFICATION */
+        CHECK(!link.Asked && !link.Removed);    /* not wedged */
+        CHECK(w.event_signaled[event_index(link.WakeEvent)] == 0);
+
+        /* Device returns: next Begin opens a fresh handle & fresh registration. */
+        arrives();
+    }
+
+    /* Final open + clean shutdown destroys notice before events (L17). */
+    CHECK(IddLinkBegin(&link, 1u, open_port, &h) == IddLinkOpen);
+    IddLinkEnd(&link, FALSE);
+    CHECK(open_handles() == 1 && registrations() == 1);
+    IddLinkDestroyOverlapped(&link);
+    CHECK(open_handles() == 0 && registrations() == 0 && open_events() == 0);
+}
+
+/* L12 + L15 + L16: QUERYREMOVEFAILED, removal during CM_Register_Notification, and wait failure safety. */
+static void test_overlapped_edge_cases(void)
+{
+    HANDLE h;
+
+    /* 1. QUERYREMOVE while InFlight -> QUERYREMOVEFAILED resets WakeEvent and reopens cleanly. */
+    start();
+    CHECK(IddLinkInitOverlapped(&link));
+    w.on_wait_idle = worker_finish_overlapped;
+    CHECK(IddLinkBegin(&link, 1u, open_port, &h) == IddLinkOpen);
+    g_overlapped_handle = h;
+    w.in_flight = 1;
+    w.cancel_count = 0;
+    IddLinkMarkPending(&link);
+    CHECK(ask());
+    CHECK(IddLinkBegin(&link, 1u, open_port, &h) == IddLinkAsked);
+    tell(w.device, CM_NOTIFY_ACTION_DEVICEQUERYREMOVEFAILED);
+    CHECK(w.event_signaled[event_index(link.WakeEvent)] == 0);
+    CHECK(IddLinkBegin(&link, 1u, open_port, &h) == IddLinkOpen);
+    IddLinkEnd(&link, FALSE);
+    CHECK(registrations() == 1 && open_handles() == 1);
+    IddLinkDestroyOverlapped(&link);
+    CHECK(open_handles() == 0 && registrations() == 0 && open_events() == 0);
+
+    /* 2. REMOVECOMPLETE during CM_Register_Notification unregisters & resets cleanly (L12 + L16). */
+    start();
+    CHECK(IddLinkInitOverlapped(&link));
+    w.remove_during_register = 1;
+    CHECK(IddLinkBegin(&link, 1u, open_port, &h) == IddLinkGone && h == INVALID_HANDLE_VALUE);
+    CHECK(open_handles() == 0 && registrations() == 0);
+    CHECK(!link.Asked && !link.Removed);
+    CHECK(w.event_signaled[event_index(link.WakeEvent)] == 0);
+    CHECK(IddLinkBegin(&link, 1u, open_port, &h) == IddLinkOpen);
+    IddLinkEnd(&link, FALSE);
+    IddLinkDestroyOverlapped(&link);
+    CHECK(open_handles() == 0 && registrations() == 0 && open_events() == 0);
+
+    /* 3. Wait failure never closes handle while worker still holds it (L15 UAF guard). */
+    start();
+    CHECK(IddLinkInitOverlapped(&link));
+    w.fail_wait = 1;
+    CHECK(IddLinkBegin(&link, 1u, open_port, &h) == IddLinkOpen);
+    g_overlapped_handle = h;
+    w.in_flight = 1;
+    IddLinkMarkPending(&link);
+    tell(w.device, CM_NOTIFY_ACTION_DEVICEQUERYREMOVE);
+    CHECK(open_handles() == 1);                 /* notice did NOT close while InFlight */
+    CHECK(w.handle_device[handle_index(h)] != 0);
+    w.in_flight = 0;
+    IddLinkEndOverlapped(&link, FALSE);         /* worker safely drops handle */
+    CHECK(open_handles() == 0);
+    IddLinkDestroyOverlapped(&link);
+    CHECK(open_handles() == 0 && registrations() == 0 && open_events() == 0);
+}
+
 int main(void)
 {
     test_one_handle_is_kept();
@@ -379,6 +586,9 @@ int main(void)
     test_asked_while_registering();
     test_failed_request();
     test_close_and_go_on();
+    test_overlapped_update(0);
+    test_overlapped_update(1);
+    test_overlapped_edge_cases();
     puts("AppleDisplayPortLink: PASS");
     return 0;
 }

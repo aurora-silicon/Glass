@@ -39,6 +39,22 @@
  *      notice. -> The port is opened without the lock.
  *  L14 Windows asks or removes just before the old registration ends: nobody would tell how it went on.
  *      -> Begin says IddLinkGone and starts afresh.
+ *  L15 An overlapped request (WAIT_EVENT) blocks without holding Lock, so a notice cannot rely on Lock
+ *      alone to prevent CloseHandle while the worker still holds the handle (handle-reuse / UAF).
+ *      -> IddLinkMarkPending sets InFlight and resets IdleEvent before releasing Lock. While InFlight
+ *      is TRUE, IddLinkNotice signals WakeEvent, calls CancelIoEx under Lock, releases Lock, and waits
+ *      INFINITE on IdleEvent; CloseHandle never runs until the worker finishes GetOverlappedResult and
+ *      calls IddLinkEndOverlapped (which drops Handle if Asked/Removed/Failed and signals IdleEvent).
+ *  L16 DEVICEQUERYREMOVE sets Asked, then DEVICEREMOVEPENDING/DEVICEREMOVECOMPLETE sets Removed while
+ *      Asked is still TRUE. An overlapped caller skipping removal cleanup because Asked is TRUE would
+ *      leak HCMNOTIFICATION and wedge forever. -> Overlapped callers reuse IddLinkBegin/IddLinkClose,
+ *      so Handle == NULL && Removed == TRUE always returns IddLinkGone, unregisters Notice outside
+ *      Lock, and clears Asked, Removed, and WakeEvent (including when removal arrives during
+ *      CM_Register_Notification, L12).
+ *  L17 Closing WakeEvent/IdleEvent while Notice is still registered would let a late callback touch
+ *      destroyed event handles. -> IddLinkClose resets WakeEvent without destroying events (safe for
+ *      re-use inside IddLinkBegin); IddLinkDestroyOverlapped calls IddLinkClose (which waits for all
+ *      notices via CM_Unregister_Notification) before closing WakeEvent and IdleEvent.
  */
 #pragma once
 
@@ -51,10 +67,13 @@ typedef enum _IDD_LINK_RESULT {
 } IDD_LINK_RESULT;
 
 typedef struct _IDD_PORT_LINK {
-    SRWLOCK        Lock;       /* Handle, Asked, Removed */
+    SRWLOCK        Lock;       /* Handle, Asked, Removed, InFlight */
     HANDLE         Handle;     /* NULL: none */
     BOOL           Asked;
     BOOL           Removed;
+    BOOL           InFlight;   /* TRUE while overlapped IO uses Handle without Lock */
+    HANDLE         WakeEvent;  /* optional manual-reset: signaled on QUERYREMOVE / REMOVE */
+    HANDLE         IdleEvent;  /* optional manual-reset: signaled while !InFlight */
     HCMNOTIFICATION Notice;    /* the using thread's; NULL: not registered */
 } IDD_PORT_LINK, *PIDD_PORT_LINK;
 
@@ -71,6 +90,8 @@ static DWORD CALLBACK IddLinkNotice(
     _In_reads_bytes_(EventDataSize) PCM_NOTIFY_EVENT_DATA EventData, _In_ DWORD EventDataSize)
 {
     PIDD_PORT_LINK Link = (PIDD_PORT_LINK)Context;
+    HANDLE OldHandle = NULL;
+    BOOL WaitIdle = FALSE;
 
     UNREFERENCED_PARAMETER(Notice);
     UNREFERENCED_PARAMETER(EventData);
@@ -79,20 +100,56 @@ static DWORD CALLBACK IddLinkNotice(
     switch (Action) {
     case CM_NOTIFY_ACTION_DEVICEQUERYREMOVE:
         Link->Asked = TRUE;
-        IddLinkDropHandleLocked(Link);
+        if (Link->WakeEvent != NULL) {
+            SetEvent(Link->WakeEvent);
+        }
+        if (Link->InFlight && Link->IdleEvent != NULL) {
+            OldHandle = Link->Handle;
+            if (OldHandle != NULL) {
+                (VOID)CancelIoEx(OldHandle, NULL);
+            }
+            WaitIdle = TRUE;
+        } else {
+            IddLinkDropHandleLocked(Link);
+        }
         break;
     case CM_NOTIFY_ACTION_DEVICEQUERYREMOVEFAILED:
         Link->Asked = FALSE;
+        if (!Link->Removed && Link->WakeEvent != NULL) {
+            ResetEvent(Link->WakeEvent);
+        }
         break;
     case CM_NOTIFY_ACTION_DEVICEREMOVEPENDING:
     case CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE:
         Link->Removed = TRUE;
-        IddLinkDropHandleLocked(Link);
+        if (Link->WakeEvent != NULL) {
+            SetEvent(Link->WakeEvent);
+        }
+        if (Link->InFlight && Link->IdleEvent != NULL) {
+            OldHandle = Link->Handle;
+            if (OldHandle != NULL) {
+                (VOID)CancelIoEx(OldHandle, NULL);
+            }
+            WaitIdle = TRUE;
+        } else {
+            IddLinkDropHandleLocked(Link);
+        }
         break;
     default:
         break;
     }
     ReleaseSRWLockExclusive(&Link->Lock);
+
+    if (WaitIdle) {
+        /* Wait until the worker finishes GetOverlappedResult and signals IdleEvent (L15). */
+        if (WaitForSingleObject(Link->IdleEvent, INFINITE) == WAIT_OBJECT_0) {
+            AcquireSRWLockExclusive(&Link->Lock);
+            if (!Link->InFlight && Link->Handle == OldHandle) {
+                IddLinkDropHandleLocked(Link);
+            }
+            ReleaseSRWLockExclusive(&Link->Lock);
+        }
+    }
     return ERROR_SUCCESS;
 }
 
@@ -106,7 +163,42 @@ static VOID IddLinkClose(_Inout_ PIDD_PORT_LINK Link)
     IddLinkDropHandleLocked(Link);
     Link->Asked = FALSE;
     Link->Removed = FALSE;
+    if (Link->WakeEvent != NULL) {
+        ResetEvent(Link->WakeEvent);
+    }
     ReleaseSRWLockExclusive(&Link->Lock);
+}
+
+static BOOL IddLinkInitOverlapped(_Out_ PIDD_PORT_LINK Link)
+{
+    memset(Link, 0, sizeof(*Link));
+    Link->WakeEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    Link->IdleEvent = CreateEventW(NULL, TRUE, TRUE, NULL);
+    if (Link->WakeEvent == NULL || Link->IdleEvent == NULL) {
+        if (Link->WakeEvent != NULL) {
+            CloseHandle(Link->WakeEvent);
+            Link->WakeEvent = NULL;
+        }
+        if (Link->IdleEvent != NULL) {
+            CloseHandle(Link->IdleEvent);
+            Link->IdleEvent = NULL;
+        }
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static VOID IddLinkDestroyOverlapped(_Inout_ PIDD_PORT_LINK Link)
+{
+    IddLinkClose(Link);
+    if (Link->WakeEvent != NULL) {
+        CloseHandle(Link->WakeEvent);
+        Link->WakeEvent = NULL;
+    }
+    if (Link->IdleEvent != NULL) {
+        CloseHandle(Link->IdleEvent);
+        Link->IdleEvent = NULL;
+    }
 }
 
 static VOID IddLinkRegister(_Inout_ PIDD_PORT_LINK Link, _In_ HANDLE Handle)
@@ -169,6 +261,38 @@ static VOID IddLinkEnd(_Inout_ PIDD_PORT_LINK Link, _In_ BOOL Failed)
 {
     if (Failed || Link->Notice == NULL) {
         IddLinkDropHandleLocked(Link);
+    }
+    ReleaseSRWLockExclusive(&Link->Lock);
+}
+
+/*
+ * Overlapped counterpart to IddLinkEnd when DeviceIoControl returned
+ * ERROR_IO_PENDING while Lock was held: marks the IO in flight, clears
+ * IdleEvent, and releases Lock so IddLinkNotice can cancel it (L15).
+ */
+static VOID IddLinkMarkPending(_Inout_ PIDD_PORT_LINK Link)
+{
+    Link->InFlight = TRUE;
+    if (Link->IdleEvent != NULL) {
+        ResetEvent(Link->IdleEvent);
+    }
+    ReleaseSRWLockExclusive(&Link->Lock);
+}
+
+/*
+ * Completes an in-flight overlapped request after GetOverlappedResult returns.
+ * Drops Handle if Failed, unregistered, or PnP asked/removed, then signals
+ * IdleEvent so any waiting IddLinkNotice can finish cleanly (L15, L17).
+ */
+static VOID IddLinkEndOverlapped(_Inout_ PIDD_PORT_LINK Link, _In_ BOOL Failed)
+{
+    AcquireSRWLockExclusive(&Link->Lock);
+    Link->InFlight = FALSE;
+    if (Failed || Link->Notice == NULL || Link->Asked || Link->Removed) {
+        IddLinkDropHandleLocked(Link);
+    }
+    if (Link->IdleEvent != NULL) {
+        SetEvent(Link->IdleEvent);
     }
     ReleaseSRWLockExclusive(&Link->Lock);
 }
