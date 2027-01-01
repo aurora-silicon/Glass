@@ -108,7 +108,6 @@ typedef struct _APPLE_CPUFREQ_SOC_PROFILE {
     bool HasStatusCurPs;
     bool HasDesired2;               /* M1-gen dual DESIRED1[4:0] + DESIRED2[15:12] */
     bool StepUpOnly;                /* Ramp upward one state at a time (cur + 1); jump directly down */
-    bool PmpFastDie;                /* The PMP's FAST-DIE-CE effort was seen to hold the die on this SoC */
     APPLE_CPUFREQ_ACPI_PATH_KIND AcpiPathKind;
     APPLE_CPUFREQ_DOMAIN_DESC Domains[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
     APPLE_CPUFREQ_THERMAL_CFG Thermal;
@@ -143,7 +142,7 @@ typedef struct _APPLE_CPUFREQ_SOC_PROFILE {
  *  FD-8  A stamp reads 0 although the PMP did publish. That sample is no answer, not a loss.
  */
 #define APPLE_CPUFREQ_FAST_DIE_EFFORT_MAX 255u
-#define APPLE_CPUFREQ_FAST_DIE_MAX_LANES  4u    /* one byte each in the 32-bit effort word */
+#define APPLE_CPUFREQ_FAST_DIE_MAX_LANES  8u    /* matches APPLE_CPUFREQ_CORE_MAX_DOMAINS */
 #define APPLE_CPUFREQ_FAST_DIE_STALE_MS   100u
 #define APPLE_CPUFREQ_FAST_DIE_WATCH_DECIC 700  /* below it the PMP is asked only while it limits */
 #define APPLE_CPUFREQ_DIE_WATCH_DECIC     800   /* below it the SMC steps do not act: poll slowly */

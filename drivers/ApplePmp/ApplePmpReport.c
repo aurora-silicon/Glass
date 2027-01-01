@@ -399,7 +399,7 @@ static uint64_t ptd_read_stamp(const struct apple_pmp_report *rep, uint32_t entr
 bool apple_pmp_report_fast_die_effort(struct apple_pmp_report *rep, uint32_t *effort,
                                       uint64_t *stamp)
 {
-    if (rep == NULL || !rep->has_fast_die || rep->profile->fast_die_lanes == 0u)
+    if (rep == NULL || !rep->has_fast_die || rep->fast_die_count == 0u)
         return false;
     /* 64 bits on every SoC, whatever fast_die_wide says: the stamp needs it. */
     *effort = (uint32_t)ptd_read64(rep, rep->fast_die_base);

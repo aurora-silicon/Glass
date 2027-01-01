@@ -943,7 +943,7 @@ int main(int argc, char **argv) {
             CHECK(AppleCpuFreqResolveProfileFromAdt(0x8142u, buf, len, &rp), "resolve incomplete fastdie");
             free(buf);
             CHECK(rp.AdtOppDomainMask == 0x3u && !rp.FastDie.Present,
-                  "FD-3/FD-4: no effort, swapped lanes or no voltages: no fast limit");
+                  "FD-3/FD-4: no effort, swapped lanes or corrupt voltages: no fast limit");
             AppleCpuFreqThermalInit(&ts, &rp.Profile);
             AppleCpuFreqThermalUseFastDie(&ts, &rp.FastDie);
             AppleCpuFreqThermalUpdate(&ts, 1000, 300);
@@ -951,6 +951,44 @@ int main(int argc, char **argv) {
             CHECK(ts.MaxState[1] == 9u && !AppleCpuFreqFastDieWanted(&ts),
                   "FD-4: SMC steps as before, whatever the PMP says");
         }
+
+        /* Multi-SoC auto-enable: T6050 (pmp0/iop-pmp0-nub, MACC0/MACC1/PACC_ANE, absent core supply) */
+        buf = load_file(argv[12], &len);
+        CHECK(buf != NULL, "load t6050_fastdie");
+        CHECK(AppleCpuFreqResolveProfileFromAdt(0x6050u, buf, len, &rp), "resolve t6050_fastdie");
+        free(buf);
+        CHECK(rp.AdtOppDomainMask == 0x7u && rp.FastDie.Present,
+              "T6050 auto-enables fast-die with MACC0/MACC1/PACC_ANE and freq-only proxy");
+        CHECK(rp.FastDie.StatePower[0][1] == AppleCpuFreqStateMhz(&rp.Profile, 0u, 1u) &&
+              rp.FastDie.StatePower[1][1] == AppleCpuFreqStateMhz(&rp.Profile, 1u, 1u) &&
+              rp.FastDie.StatePower[2][1] > AppleCpuFreqStateMhz(&rp.Profile, 2u, 1u),
+              "T6050 uses freq proxy for absent voltage-states22/23 and MHz*mV^2 for voltage-states5");
+        CHECK(AppleCpuFreqFastDieState(&rp.Profile, &rp.FastDie, 0u, 255u) == rp.Profile.Domains[0].MinState &&
+              AppleCpuFreqFastDieState(&rp.Profile, &rp.FastDie, 2u, 0u) == rp.Profile.Domains[2].MaxState,
+              "T6050 fast-die effort bounds hold");
+
+        /* Multi-SoC FD-3: T6050 swapped MACC1/MACC0 must fail closed */
+        buf = load_file(argv[13], &len);
+        CHECK(buf != NULL, "load t6050_swapped");
+        CHECK(AppleCpuFreqResolveProfileFromAdt(0x6050u, buf, len, &rp), "resolve t6050_swapped");
+        free(buf);
+        CHECK(rp.AdtOppDomainMask == 0x7u && !rp.FastDie.Present,
+              "T6050 swapped MACC1/MACC0 rejected (FD-3)");
+
+        /* Multi-SoC auto-enable: T6040 (EACC/PACC0/PACC1) and T8152 (pmgr-child) */
+        buf = load_file(argv[14], &len);
+        CHECK(buf != NULL, "load t6040_fastdie");
+        CHECK(AppleCpuFreqResolveProfileFromAdt(0x6040u, buf, len, &rp), "resolve t6040_fastdie");
+        free(buf);
+        CHECK(rp.AdtOppDomainMask == 0x7u && rp.FastDie.Present,
+              "T6040 3-cluster EACC/PACC0/PACC1 auto-enables fast-die");
+
+        buf = load_file(argv[15], &len);
+        CHECK(buf != NULL, "load t8152_fastdie");
+        CHECK(AppleCpuFreqResolveProfileFromAdt(0x8152u, buf, len, &rp), "resolve t8152_fastdie");
+        free(buf);
+        CHECK(rp.AdtOppDomainMask == 0x3u && rp.FastDie.Present,
+              "T8152 pmgr-child auto-enables fast-die");
     }
 
     printf("CHECKS=%d FAILURES=%d\n", g_checks, g_failures);
@@ -1061,7 +1099,7 @@ def main() -> int:
             return build_adt_node("device-tree", [], [chosen, arm_io])
 
         def fast_die_adt(effort: bytes = b"FAST-DIE-CE", lanes: tuple[bytes, ...] = (b"EACC", b"PACC_ANE"),
-                         volts: bool = True) -> bytes:
+                         volts: bool = True, bad_volts: bool = False) -> bytes:
             """T8142 with the PMP's fast die-temperature effort. The voltages are made up."""
             ptd = b"".join(struct.pack("<4I16s", i, i, 1, 0, n)
                            for i, n in ((2, b"PMP-STATUS"), (31, effort)))
@@ -1069,9 +1107,59 @@ def main() -> int:
             nub = build_adt_node("iop-pmp-nub", [("ptd-range", ptd), ("fast-die-ctrl-ce-map", ce_map)], [])
             props = [("voltage-states1-sram", opp_pairs(t8142_e, 800)),
                      ("voltage-states5-sram", opp_pairs(t8142_p, 800))]
-            if volts:
+            if bad_volts:
+                props += [("voltage-states1", opp_pairs(t8142_e, 50)), ("voltage-states5", opp_pairs(t8142_p, 50))]
+            elif volts:
                 props += [("voltage-states1", opp_pairs(t8142_e)), ("voltage-states5", opp_pairs(t8142_p))]
             return make_adt(0x8142, "pmgr", props, arm_io_extra=[build_adt_node("pmp", [], [nub])])
+
+        def t6050_fast_die_adt(lanes: tuple[bytes, ...] = (b"MACC0", b"MACC1", b"PACC_ANE")) -> bytes:
+            ptd = b"".join(struct.pack("<4I16s", i, i, 1, 0, n)
+                           for i, n in ((2, b"PMP-STATUS"), (31, b"FAST-DIE-CE")))
+            ce_map = b"".join(struct.pack("<7I16s", i + 1, 0, 0, 0, 0, 0, 0, n) for i, n in enumerate(lanes))
+            nub0 = build_adt_node("iop-pmp0-nub", [("ptd-range", ptd), ("fast-die-ctrl-ce-map", ce_map)], [])
+            t6050_m = [900_000, 1_300_000, 1_800_000, 2_400_000, 3_000_000]
+            t6050_p = [1_200_000, 2_000_000, 3_000_000, 4_000_000, 4_500_000]
+            props = [
+                ("voltage-states22-sram", opp_pairs(t6050_m, 800)),
+                ("voltage-states23-sram", opp_pairs(t6050_m, 800)),
+                ("voltage-states5-sram", opp_pairs(t6050_p, 800)),
+                ("voltage-states5", opp_pairs(t6050_p)),  # voltage-states22/23 absent like real T6050 ADT
+            ]
+            return make_adt(0x6050, "pmgr", props, arm_io_extra=[build_adt_node("pmp0", [], [nub0])])
+
+        def t6040_fast_die_adt() -> bytes:
+            ptd = b"".join(struct.pack("<4I16s", i, i, 1, 0, n)
+                           for i, n in ((2, b"PMP-STATUS"), (31, b"FAST-DIE-CE")))
+            ce_map = b"".join(struct.pack("<7I16s", i + 1, 0, 0, 0, 0, 0, 0, n)
+                              for i, n in enumerate((b"EACC", b"PACC0", b"PACC1")))
+            nub = build_adt_node("iop-pmp-nub", [("ptd-range", ptd), ("fast-die-ctrl-ce-map", ce_map)], [])
+            t6040_e = [1_020_000, 1_500_000, 2_000_000, 2_592_000]
+            t6040_p = [1_260_000, 2_200_000, 3_400_000, 4_512_000]
+            props = [
+                ("voltage-states1-sram", opp_pairs(t6040_e, 800)),
+                ("voltage-states5-sram", opp_pairs(t6040_p, 800)),
+                ("voltage-states13-sram", opp_pairs(t6040_p, 800)),
+                ("voltage-states1", opp_pairs(t6040_e)),
+                ("voltage-states5", opp_pairs(t6040_p)),
+                ("voltage-states13", opp_pairs(t6040_p)),
+            ]
+            return make_adt(0x6040, "pmgr", props, arm_io_extra=[build_adt_node("pmp", [], [nub])])
+
+        def t8152_fast_die_adt() -> bytes:
+            ptd = b"".join(struct.pack("<4I16s", i, i, 1, 0, n)
+                           for i, n in ((2, b"PMP-STATUS"), (31, b"FAST-DIE-CE")))
+            ce_map = b"".join(struct.pack("<7I16s", i + 1, 0, 0, 0, 0, 0, 0, n)
+                              for i, n in enumerate((b"EACC", b"PACC_ANE")))
+            nub = build_adt_node("iop-pmp-nub", [("ptd-range", ptd), ("fast-die-ctrl-ce-map", ce_map)], [])
+            props = [
+                ("cpu-perf-state0-index", struct.pack("<I", 2)),
+                ("voltage-states1-sram", opp_pairs(t8152_e, 800)),
+                ("voltage-states5-sram", opp_pairs(t8152_p, 800)),
+                ("voltage-states1", opp_pairs(t8152_e)),
+                ("voltage-states5", opp_pairs(t8152_p)),
+            ]
+            return make_adt(0x8152, "pmgr-child", props, arm_io_extra=[build_adt_node("pmp", [], [nub])])
 
         fixtures = {
             "t8142_full.adt": make_adt(0x8142, "pmgr", [
@@ -1106,7 +1194,11 @@ def main() -> int:
             "fastdie.adt": fast_die_adt(),
             "fastdie_no_effort.adt": fast_die_adt(effort=b"FAST-DIE-OTHER"),
             "fastdie_swapped.adt": fast_die_adt(lanes=(b"PACC_ANE", b"EACC")),
-            "fastdie_no_volts.adt": fast_die_adt(volts=False),
+            "fastdie_bad_volts.adt": fast_die_adt(bad_volts=True),
+            "t6050_fastdie.adt": t6050_fast_die_adt(),
+            "t6050_swapped.adt": t6050_fast_die_adt(lanes=(b"MACC1", b"MACC0", b"PACC_ANE")),
+            "t6040_fastdie.adt": t6040_fast_die_adt(),
+            "t8152_fastdie.adt": t8152_fast_die_adt(),
         }
         fixture_paths: list[str] = []
         for fname, blob in fixtures.items():

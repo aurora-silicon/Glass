@@ -209,7 +209,6 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8142 = {
     .TransitionTimeoutUs = APPLE_CPUFREQ_PSTATE_TIMEOUT_T8142_US,
     .HasStatusCurPs = false,
     .StepUpOnly = true,
-    .PmpFastDie = true,
     .AcpiPathKind = AppleCpuFreqAcpiPathFlexible,
     .Domains = {
         {
@@ -1874,8 +1873,10 @@ CpuFreqScanPmpNub(
     uint32_t off;
 
     if (AppleAdtStrEq(PropName, 32u, "fast-die-ctrl-ce-map")) {
-        Scan->CeMap = PropVal;
-        Scan->CeMapSize = PropSize;
+        if (Scan->CeMap == NULL) {
+            Scan->CeMap = PropVal;
+            Scan->CeMapSize = PropSize;
+        }
     } else if (AppleAdtStrEq(PropName, 32u, "ptd-range")) {
         for (off = 0u; off + PTD_RANGE_RECORD_SIZE <= PropSize; off += PTD_RANGE_RECORD_SIZE) {
             if (AppleAdtStrEq((const char *)PropVal + off + 16u, 16u, "FAST-DIE-CE"))
@@ -2040,8 +2041,8 @@ CpuFreqPmgrScanCallback(
         CpuFreqCommitAdtCpuNode(scan);
 
     if (depth == 3u && CpuFreqIsArmIoNode(path[1], pathLen[1]) &&
-        AppleAdtStrEq(path[2], pathLen[2], "pmp") &&
-        AppleAdtStrEq(path[3], pathLen[3], "iop-pmp-nub")) {
+        AppleAdtHasPrefix(path[2], pathLen[2], "pmp") &&
+        AppleAdtHasPrefix(path[3], pathLen[3], "iop-pmp")) {
         CpuFreqScanPmpNub(scan, propName, propVal, propSize);
         return 1;
     }
@@ -2080,7 +2081,7 @@ CpuFreqPmgrScanCallback(
         if (want != NULL && slot->OppVal[i] == NULL && AppleAdtStrEq(propName, 32u, want)) {
             slot->OppVal[i] = propVal;
             slot->OppSize[i] = propSize;
-        } else if (want != NULL && IsCoreSupplyOf(propName, want)) {
+        } else if (want != NULL && slot->VoltVal[i] == NULL && IsCoreSupplyOf(propName, want)) {
             slot->VoltVal[i] = propVal;
             slot->VoltSize[i] = propSize;
         }
@@ -2227,6 +2228,36 @@ ApplyAdtOppToDomain(
     return true;
 }
 
+/*
+ * Match an ADT fast-die-ctrl-ce-map cluster name (e.g. "EACC", "PACC0", "PACC1",
+ * "PACC_ANE", "MACC0", "MACC1") against a profile domain name ("ECPU0", "PCPU0",
+ * "PCPU1", "MCPU0", "MCPU1"). Prevents lane/cluster inversion (FD-3).
+ */
+static bool
+FastDieCeMatchesDomain(const uint8_t Name[16], const APPLE_CPUFREQ_DOMAIN_DESC *Dom)
+{
+    char kind;
+    char domDigit = '\0';
+    size_t k;
+
+    if (Dom == NULL || Dom->Name == NULL || Dom->Name[0] == '\0')
+        return false;
+    kind = Dom->Name[0];
+    if (kind != 'E' && kind != 'P' && kind != 'M')
+        return false;
+    if (Name[0] != (uint8_t)kind || Name[1] != 'A' || Name[2] != 'C' || Name[3] != 'C')
+        return false;
+    for (k = 0u; Dom->Name[k] != '\0'; k++) {
+        if (Dom->Name[k] >= '0' && Dom->Name[k] <= '9')
+            domDigit = Dom->Name[k];
+    }
+    if (Name[4] >= '0' && Name[4] <= '9')
+        return domDigit != '\0' && (char)Name[4] == domDigit;
+    if (Name[4] == '\0' || Name[4] == '_')
+        return domDigit == '\0' || domDigit == '0';
+    return false;
+}
+
 /* Fill Out->FastDie, or leave it absent (FD-3, FD-4). Runs after the OPP ladders are resolved. */
 static void
 ResolveFastDie(
@@ -2239,19 +2270,21 @@ ResolveFastDie(
     uint32_t i;
     uint32_t s;
 
-    if (!prof->PmpFastDie || !Scan->HasFastDieEffort ||
+    _Static_assert(APPLE_CPUFREQ_FAST_DIE_MAX_LANES == APPLE_CPUFREQ_CORE_MAX_DOMAINS,
+                   "FastDie lane table must match domain table size");
+
+    if (!Scan->HasFastDieEffort || prof->DomainCount == 0u ||
         prof->DomainCount > APPLE_CPUFREQ_FAST_DIE_MAX_LANES ||
         Out->AdtOppDomainMask != (1u << prof->DomainCount) - 1u)
         return;
 
-    /* One lane per domain, in the same order: "EACC" is ECPU0, "PACC_ANE" is PCPU0. */
+    /* One lane per domain, in the same order (EACC/PACC0/PACC1/PACC_ANE/MACC0/MACC1). */
     if (Scan->CeMap == NULL ||
         Scan->CeMapSize != prof->DomainCount * FAST_DIE_CE_RECORD_SIZE)
         return;
     for (i = 0u; i < prof->DomainCount; i++) {
         const uint8_t *name = Scan->CeMap + i * FAST_DIE_CE_RECORD_SIZE + FAST_DIE_CE_NAME_OFFSET;
-        if (name[0] != (uint8_t)prof->Domains[i].Name[0] ||
-            name[1] != 'A' || name[2] != 'C' || name[3] != 'C')
+        if (!FastDieCeMatchesDomain(name, &prof->Domains[i]))
             return;
     }
 
@@ -2264,15 +2297,27 @@ ResolveFastDie(
             return;
         state0 = slot->HasState0 ? slot->State0 : d->AdtState0Default;
 
-        /* Same rows as the OPP table; the second word is the supply in mV. */
-        if (slot->VoltVal[i] == NULL || slot->VoltSize[i] != slot->OppSize[i])
-            return;
-        for (s = d->MinState; s <= d->MaxState; s++) {
-            uint32_t mv = AppleAdtRd32(slot->VoltVal[i] + (s - state0) * 8u + 4u);
-
-            if (mv < 300u || mv > 2000u)
+        if (slot->VoltVal[i] != NULL) {
+            /* Same rows as the OPP table; the second word is the supply in mV. */
+            if (slot->VoltSize[i] != slot->OppSize[i])
                 return;
-            fd->StatePower[i][s] = (uint64_t)Out->StateMhzStorage[i][s] * mv * mv;
+            for (s = d->MinState; s <= d->MaxState; s++) {
+                uint32_t mv = AppleAdtRd32(slot->VoltVal[i] + (s - state0) * 8u + 4u);
+
+                if (mv < 300u || mv > 2000u || Out->StateMhzStorage[i][s] == 0u)
+                    return;
+                fd->StatePower[i][s] = (uint64_t)Out->StateMhzStorage[i][s] * mv * mv;
+            }
+        } else {
+            /* When core supply table is absent (e.g. T6050 voltage-states22/23),
+             * use frequency as monotonic power proxy (matching Linux apple-soc-cpufreq.c). */
+            for (s = d->MinState; s <= d->MaxState; s++) {
+                uint32_t mhz = Out->StateMhzStorage[i][s];
+
+                if (mhz == 0u)
+                    return;
+                fd->StatePower[i][s] = (uint64_t)mhz;
+            }
         }
     }
 
@@ -3298,10 +3343,10 @@ AppleCpuFreqFastDieUpdate(
     }
 
     State->FastDieRising = false;
-    for (i = 0u; i < State->Profile->DomainCount; i++) {
+    for (i = 0u; i < State->Profile->DomainCount && i < APPLE_CPUFREQ_FAST_DIE_MAX_LANES; i++) {
         const APPLE_CPUFREQ_DOMAIN_DESC *d = &State->Profile->Domains[i];
-        uint32_t next = AppleCpuFreqFastDieState(State->Profile, State->FastDie, i,
-                                                 (State->FastDieEffort >> (i * 8u)) & 0xFFu);
+        uint32_t laneEffort = (i < 4u) ? ((State->FastDieEffort >> (i * 8u)) & 0xFFu) : 0u;
+        uint32_t next = AppleCpuFreqFastDieState(State->Profile, State->FastDie, i, laneEffort);
 
         if (next > State->FastDieMax[i] && keep) {  /* FD-7; without the PMP the SMC steps rule */
             uint32_t up = answer ? NextStateUp(d, State->FastDieMax[i], next)
