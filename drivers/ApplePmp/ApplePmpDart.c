@@ -593,6 +593,202 @@ int apple_pmp_dart_init(struct apple_pmp_dart *dart,
     return APPLE_PMP_DART_ERR_PARAMS;
 }
 
+void apple_pmp_dart_save(const struct apple_pmp_dart *dart, struct apple_pmp_dart_saved *saved)
+{
+    uint32_t i;
+
+    memset(saved, 0, sizeof(*saved));
+    if (!dart->initialized)
+        return;
+    saved->dart_type = dart->dart_type;
+    saved->sid = dart->sid;
+    saved->dva_base = dart->dva_base;
+    saved->dva_cursor = dart->dva_cursor;
+    saved->dva_limit = dart->dva_limit;
+    for (i = 0; i < APPLE_PMP_DART_MAX_ALLOCS; i++) {
+        const struct apple_pmp_dart_alloc *a = &dart->allocs[i];
+
+        if (!a->in_use && !a->reusable)
+            continue;
+        saved->allocs[i].dva = a->dva;
+        saved->allocs[i].alloc_size = a->alloc_size;
+        saved->allocs[i].req_size = a->req_size;
+        saved->allocs[i].state = a->in_use ? APPLE_PMP_DART_SAVED_IN_USE
+                                           : APPLE_PMP_DART_SAVED_REUSABLE;
+    }
+}
+
+/* The root tables, as the registers name them. The DART has to be one apple_pmp_dart_init takes. */
+static bool adopt_live_root(struct apple_pmp_dart *dart)
+{
+    const struct apple_pmp_dart_ops *ops = &dart->ops;
+    bool found = false;
+    uint32_t t;
+
+    if (dart->dart_type == AURA_PMP_DART_T8110) {
+        dart->hw_params3 = ops->read32(ops->ctx, DART_T8110_PARAMS3);
+        if (((ops->read32(ops->ctx, DART_T8110_PARAMS1) >> 24) & 0xFu) !=
+                APPLE_PMP_DART_PAGE_SHIFT ||
+            dart->sid >= (ops->read32(ops->ctx, DART_T8110_PARAMS4) & 0x1FFu) ||
+            (dart->hw_params3 & 0xFFFFu) >= 0x0300u)
+            return false;
+        dart->hw_protect = ops->read32(ops->ctx, DART_T8110_PROTECT);
+        dart->hw_tcr = ops->read32(ops->ctx, DART_T8110_TCR_BASE + 4u * dart->sid);
+        dart->hw_ttbr = ops->read32(ops->ctx, DART_T8110_TTBR_BASE + 4u * dart->sid);
+        dart->locked = (dart->hw_protect & DART_T8110_PROTECT_TTBR) != 0u;
+        dart->four_level = (dart->hw_tcr & DART_T8110_TCR_FOUR_LEVEL) != 0u;
+        if ((dart->hw_tcr & DART_T8110_TCR_TRANSLATE) != 0u &&
+            (dart->hw_ttbr & DART_T8110_TTBR_VALID) != 0u)
+            dart->root_pa[0] = ((uint64_t)(dart->hw_ttbr & 0x3FFFFFFCu) >> 2)
+                               << APPLE_PMP_DART_PAGE_SHIFT;
+    } else if (dart->dart_type == AURA_PMP_DART_T8020 || dart->dart_type == AURA_PMP_DART_T6000) {
+        if (dart->sid >= 32u)
+            return false;
+        dart->hw_protect = ops->read32(ops->ctx, DART_T8020_CONFIG);
+        dart->hw_tcr = ops->read32(ops->ctx, DART_T8020_TCR_BASE + 4u * dart->sid);
+        dart->hw_ttbr = ops->read32(ops->ctx, DART_T8020_TTBR_BASE + 16u * dart->sid);
+        dart->locked = (dart->hw_protect & DART_T8020_CONFIG_LOCK) != 0u;
+        for (t = 0; t < 4u && (dart->hw_tcr & DART_T8020_TCR_TRANSLATE) != 0u; t++) {
+            uint32_t ttbr = ops->read32(ops->ctx, DART_T8020_TTBR_BASE + 16u * dart->sid + 4u * t);
+
+            if ((ttbr & DART_T8020_TTBR_VALID) != 0u)
+                dart->root_pa[t] = (uint64_t)(ttbr & 0x7FFFFFFFu) << 12;
+        }
+    }
+
+    for (t = 0; t < 4u; t++) {
+        if (dart->root_pa[t] == 0u)
+            continue;
+        dart->root_va[t] = adopt_table_page(dart, dart->root_pa[t], dart->four_level ? 0u : 1u, t,
+                                            0u, NULL);
+        if (dart->root_va[t] == NULL)
+            return false;
+        found = true;
+    }
+    return found;
+}
+
+/* The first address behind what the tables can say. */
+static uint64_t dva_end(const struct apple_pmp_dart *dart)
+{
+    if (dart->dart_type != AURA_PMP_DART_T8110)
+        return UINT64_C(1) << 38; /* four root tables */
+    return UINT64_C(1) << (dart->four_level ? 42 : 36);
+}
+
+/* The page the PMP reaches at `dva`, 0 for none. */
+static uint64_t live_page_pa(struct apple_pmp_dart *dart, uint64_t dva)
+{
+    const uint64_t *l2 = get_or_create_l2(dart, (uint32_t)(dva >> 36),
+                                          (uint32_t)((dva >> 25) & 0x7FFu), false);
+    uint64_t pte = (l2 != NULL) ? l2[(dva >> 14) & 0x7FFu] : 0u;
+
+    return (pte & DART_PTE_VALID) != 0u ? decode_table_pa(dart, pte) : 0u;
+}
+
+static bool resume_alloc(struct apple_pmp_dart *dart, const struct apple_pmp_dart_saved *saved,
+                         uint32_t i)
+{
+    struct apple_pmp_dart_alloc *a = &dart->allocs[i];
+    const uint64_t dva = saved->allocs[i].dva;
+    const uint64_t size = saved->allocs[i].alloc_size;
+    const uint32_t state = saved->allocs[i].state;
+    /* ApplePmpHandover.h V7 */
+    const uint64_t end = dart->dva_cursor < dart->dva_limit ? dart->dva_cursor : dart->dva_limit;
+    uint64_t off;
+    uint32_t k;
+
+    if (state == APPLE_PMP_DART_SAVED_EMPTY)
+        return true;
+    if (state > APPLE_PMP_DART_SAVED_REUSABLE || size == 0u ||
+        ((dva | size) & (APPLE_PMP_DART_PAGE_SIZE - 1u)) != 0u ||
+        saved->allocs[i].req_size == 0u || saved->allocs[i].req_size > size ||
+        dva < dart->dva_base || dva >= end || size > end - dva)
+        return false;
+    for (k = 0; k < i; k++) { /* ApplePmpHandover.h V8 */
+        const struct apple_pmp_dart_alloc *b = &dart->allocs[k];
+
+        if (b->mapped && dva < b->dva + b->alloc_size && b->dva < dva + size)
+            return false;
+    }
+
+    a->pa = live_page_pa(dart, dva);
+    for (off = 0; off < size; off += APPLE_PMP_DART_PAGE_SIZE) {
+        if (a->pa == 0u || live_page_pa(dart, dva + off) != a->pa + off)
+            return false;
+    }
+    a->va = dart->ops.map_phys(dart->ops.ctx, a->pa, (size_t)size);
+    if (a->va == NULL)
+        return false;
+    a->mapped = true;
+    a->dva = dva;
+    a->alloc_size = (size_t)size;
+    a->req_size = (size_t)saved->allocs[i].req_size;
+    a->in_use = state == APPLE_PMP_DART_SAVED_IN_USE;
+    a->reusable = !a->in_use;
+    if (a->in_use) {
+        dart->live_allocs++;
+        dart->live_bytes += size;
+    }
+    return true;
+}
+
+int apple_pmp_dart_resume(struct apple_pmp_dart *dart,
+                          const struct apple_pmp_dart_ops *ops,
+                          uint32_t dart_type,
+                          uint32_t sid,
+                          const struct apple_pmp_dart_saved *saved)
+{
+    uint32_t i;
+
+    if (dart == NULL || ops == NULL || saved == NULL || ops->read32 == NULL ||
+        ops->write32 == NULL || ops->alloc_dma == NULL || ops->map_phys == NULL ||
+        ops->unmap_phys == NULL)
+        return APPLE_PMP_DART_ERR_ARG;
+
+    memset(dart, 0, sizeof(*dart));
+    dart->ops = *ops;
+    dart->dart_type = dart_type;
+    dart->sid = sid;
+    dart->dva_base = saved->dva_base;
+    dart->dva_cursor = saved->dva_cursor;
+    dart->dva_limit = saved->dva_limit;
+    /* The cursor stays behind the last buffer's guard page, which may lie past the limit. */
+    if (saved->dart_type != dart_type || saved->sid != sid ||
+        ((dart->dva_base | dart->dva_cursor) & (APPLE_PMP_DART_PAGE_SIZE - 1u)) != 0u ||
+        dart->dva_base == 0u || dart->dva_base >= dart->dva_limit ||
+        dart->dva_cursor < dart->dva_base || !adopt_live_root(dart) ||
+        dart->dva_limit > dva_end(dart) ||
+        dart->dva_cursor > dart->dva_limit + APPLE_PMP_DART_PAGE_SIZE)
+        goto refuse;
+
+    for (i = 0; i < APPLE_PMP_DART_MAX_ALLOCS; i++) {
+        if (!resume_alloc(dart, saved, i))
+            goto refuse;
+    }
+    dart->initialized = true;
+    return APPLE_PMP_DART_OK;
+
+refuse:
+    apple_pmp_dart_unmap(dart);
+    return APPLE_PMP_DART_ERR_PARAMS;
+}
+
+void apple_pmp_dart_unmap(struct apple_pmp_dart *dart)
+{
+    uint32_t i;
+
+    for (i = 0; i < dart->table_count; i++) {
+        if (dart->tables[i].inherited)
+            dart->ops.unmap_phys(dart->ops.ctx, dart->tables[i].va, APPLE_PMP_DART_PAGE_SIZE);
+    }
+    for (i = 0; i < APPLE_PMP_DART_MAX_ALLOCS; i++) {
+        if (dart->allocs[i].mapped)
+            dart->ops.unmap_phys(dart->ops.ctx, dart->allocs[i].va, dart->allocs[i].alloc_size);
+    }
+    memset(dart, 0, sizeof(*dart));
+}
+
 int apple_pmp_dart_map_pages(struct apple_pmp_dart *dart,
                              uint64_t dva,
                              uint64_t pa,

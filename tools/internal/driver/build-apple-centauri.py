@@ -57,6 +57,13 @@ def build(out: Path) -> None:
     deps = Path(workspace or ".") / "build/deps"
     wdk = Path(os.environ.get("WDK_ROOT", str(deps / "wdk-arm64-26100.6584/package/c"))).resolve()
     sdk = Path(os.environ.get("SDK_ROOT", str(deps / "windows-sdk-cpp-26100.6584/package/c"))).resolve()
+    if os.environ.get("SDK_LIB_ROOT"):
+        sdk_lib = Path(os.environ["SDK_LIB_ROOT"]).resolve()
+    elif (sdk / "um/arm64").is_dir() or not workspace:
+        sdk_lib = sdk
+    else:
+        # NuGet ships the ARM64 import libraries in their own package.
+        sdk_lib = (deps / "windows-sdk-cpp-arm64-26100.6584/package/c").resolve()
     compiler = os.environ.get("CLANG_CL", "/opt/homebrew/opt/llvm/bin/clang-cl")
     linker = os.environ.get("LINKER", "/opt/homebrew/bin/lld-link")
     readobj = os.environ.get("LLVM_READOBJ", "/opt/homebrew/opt/llvm/bin/llvm-readobj")
@@ -71,9 +78,9 @@ def build(out: Path) -> None:
     netlib = lib / "netcx/kmdf/adapter/2.5/netadaptercxstub.lib"
     scanlib = lib / "wlan/2.0/WificxTLVGenParse.lib"
     wificxlib = lib / "wificx/1.0/wificxstub.lib"
-    control_libraries = [sdk / "um/arm64" / name for name in
+    control_libraries = [sdk_lib / "um/arm64" / name for name in
                          ("kernel32.Lib", "shell32.lib", "BufferOverflowU.lib")]
-    helper_libraries = [sdk / "um/arm64" / name for name in
+    helper_libraries = [sdk_lib / "um/arm64" / name for name in
                         ("kernel32.Lib", "advapi32.lib", "wlanapi.lib", "bcrypt.lib", "crypt32.lib", "cfgmgr32.lib",
                          "ole32.lib", "BufferOverflowU.lib")]
     for path in [Path(compiler), Path(linker), Path(readobj), Path(librarian), inc / "km/wdm.h",
@@ -89,6 +96,9 @@ def build(out: Path) -> None:
                     REPO / "drivers/AppleWifiCommon/WifiCountryWin.h",
                     REPO / "common/adt/AppleAdtCore.h",
                     REPO / "common/adt/AppleAdtWin.h",
+                    REPO / "common/smc/AppleSmcClient.h",
+                    REPO / "common/smc/AppleSmcDiagProtocol.h",
+                    REPO / "drivers/AppleSmcGpio/AppleSmcGpioIoctl.h",
                     REPO / "include/AppleSocSleepGate.h",
                     REPO / "tools/driver",
                     Path(__file__).resolve(), Path(__file__).with_name("verify-apple-centauri.py").resolve()}
@@ -139,6 +149,7 @@ def build(out: Path) -> None:
                 sdkinc / "shared", sdkinc / "ucrt"]
     flags = ["--target=aarch64-pc-windows-msvc", "/nologo", "/c", "/W4", "/WX", "/showIncludes",
              "/kernel", "/GS", "/guard:cf", "/Zl", "/std:c17", "/Brepro",
+             "/clang:-mstrict-align",  # byte reads of device memory stay byte reads
              "/D_ARM64_", "/DARM64", "/D_WIN64", "/D_KERNEL_MODE", "/DDBG=1",
              "/DKMDF_VERSION_MAJOR=1", "/DKMDF_VERSION_MINOR=33",
              "/DNET_VERSION_MAJOR=2", "/DNET_VERSION_MINOR=5",
