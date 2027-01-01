@@ -275,6 +275,12 @@ ULONG OsOpenKeys(void);
  * indication is logged; lets a scenario act exactly when Windows learns of
  * the association. */
 extern VOID (*OsIndicationHook)(USHORT Id, const UCHAR *Message, ULONG Length);
+/* One-shot hook fired inside WdfWaitLockAcquire(Bus.Lock) right before
+ * granting the lock, modeling a competing thread holding and releasing
+ * Bus.Lock (e.g. WifiStandbyQuiet during WifiAwdlStop) while the caller was
+ * blocked on the lock. */
+extern VOID (*OsWaitLockHook)(void);
+VOID OsRunTimer(void);
 NTSTATUS OsIoctl(ULONG Code, PVOID In, ULONG InLength, PVOID Out, ULONG OutLength, ULONG_PTR *Information);
 /* The same without waiting: the driver may keep the request. The buffers must
  * live until it is completed. */

@@ -490,6 +490,14 @@ static void ScenarioSecondSilent(void) {
     }
     AwdlDone();
 }
+static VOID HaltAtStop(ULONGLONG);
+static BOOLEAN StandbyRaceResult;
+static ULONG StandbyRaceWorkers, StandbyRaceRecords;
+static VOID StandbyRaceDuringTimer(void) {
+    StandbyRaceResult = FwStandby(TRUE);
+    StandbyRaceWorkers = OsWorkerRuns();
+    StandbyRaceRecords = OsRecordCount();
+}
 static void ScenarioSecondSleep(void) {
     Scenario("sleep and quiet while the second interface runs");
     AwdlBoot(2, 0x2000000);
@@ -550,6 +558,71 @@ static void ScenarioSecondSleep(void) {
     OsPump(5000);
     ReplayCheck("N28", nothing && FwSecond()->On && FwSecond()->Starts == 2 && Quietly(), "and started again after both");
     SecondDone();
+    /* WifiTimer racing WifiStandbyQuiet(TRUE) during WifiAwdlStop: the timer
+     * passed its pre-lock StandbyQuiet check, then blocked on Bus.Lock while
+     * WifiStandbyQuiet stopped AWDL and set StandbyQuiet = 1. After acquiring
+     * Bus.Lock, WifiTimer must re-check Stopping/StandbyQuiet and bail out
+     * without running WifiPoll, WifiCxTick, registry snapshots, or teardown. */
+    {
+        BOOLEAN up = SecondBoot(DEFAULTS_FULL) && SecondJoin("N28") && Keyed();
+        OsPump(200);
+        /* Advance past LinkStatsNext (2 s) and PerfRecordNext (10 s) without
+         * firing the timer yet so a racing WifiTimer that forgets to re-check
+         * StandbyQuiet after Bus.Lock would enqueue Cx.Worker and write PerfV1
+         * while quiet. */
+        FwAdvance(10000);
+        BOOLEAN on = FwSecond()->On && FwSecond()->Ring && FwReady();
+        ULONG indBefore = OsIndicationCount();
+        StandbyRaceResult = FALSE;
+        StandbyRaceWorkers = StandbyRaceRecords = 0;
+        OsWaitLockHook = StandbyRaceDuringTimer;
+        OsRunTimer();
+        OsWaitLockHook = NULL;
+        ULONG at = FwCommandCount();
+        BOOLEAN intact = up && on && StandbyRaceResult && FwReady() && !FwSecond()->On &&
+                         !FwSecond()->Ring && FwSecond()->Stops == 1 && !OsTimerArmed() &&
+                         OsRecordCount() == StandbyRaceRecords &&
+                         OsFindIndication(WDI_INDICATION_DISASSOCIATION, indBefore) < 0 && Quietly();
+        OsPump(2000);
+        BOOLEAN quietSilent = FwCommandCount() == at && !OsTimerArmed() &&
+                              OsWorkerRuns() == StandbyRaceWorkers &&
+                              OsRecordCount() == StandbyRaceRecords && Quietly();
+        BOOLEAN woke = FwStandby(FALSE);
+        OsPump(300);
+        ReplayCheck("N28", intact && quietSilent && woke && FwReady() && FwSecond()->On &&
+                           FwSecond()->Starts == 2 && StationReceives(0x4d) && Quietly(),
+                    "poll timer racing standby quiet during AWDL stop does not run poll/tick/records");
+        SecondDone();
+    }
+    /* Same race when WifiAwdlStop faults: without the post-lock StandbyQuiet
+     * re-check, the racing timer enters WifiPoll (which returns Bus.LastError),
+     * clears Ready, closes the port, and records a fault while still quiet. */
+    {
+        BOOLEAN up = SecondBoot(DEFAULTS_FULL) && SecondJoin("N35") && Keyed();
+        OsPump(200);
+        BOOLEAN on = FwSecond()->On && FwReady();
+        ULONG indBefore = OsIndicationCount();
+        StandbyRaceResult = FALSE;
+        StandbyRaceWorkers = StandbyRaceRecords = 0;
+        FwTickHook = HaltAtStop;
+        OsWaitLockHook = StandbyRaceDuringTimer;
+        OsRunTimer();
+        OsWaitLockHook = NULL;
+        FwTickHook = NULL;
+        BOOLEAN heldDuringQuiet = up && on && StandbyRaceResult && FwFaulted() && FwReady() &&
+                                  !OsTimerArmed() && OsRecordCount() == StandbyRaceRecords &&
+                                  OsFindIndication(WDI_INDICATION_DISASSOCIATION, indBefore) < 0;
+        OsPump(2000);
+        heldDuringQuiet = heldDuringQuiet && FwReady() && OsWorkerRuns() == StandbyRaceWorkers &&
+                          OsRecordCount() == StandbyRaceRecords && !FwRecoveryRequests();
+        BOOLEAN woke = FwStandby(FALSE);
+        OsPump(3000);
+        ReplayCheck("N35", heldDuringQuiet && woke &&
+                           OsFindIndication(WDI_INDICATION_DISASSOCIATION, indBefore) >= 0 &&
+                           FwRecoveryRequests() == 1 && OsRegistryValue("WifiAwdl") == 1,
+                    "poll timer racing a faulting AWDL stop stays quiet until standby ends");
+        SecondDone();
+    }
     AwdlDone();
 }
 /* Scans without a link, one after the other, and one whose stop gets no answer. */

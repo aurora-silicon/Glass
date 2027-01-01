@@ -327,6 +327,11 @@ VOID WifiTimer(WDFTIMER Timer) {
     if (InterlockedCompareExchange(&w->Stopping, 0, 0) ||
         InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0)) return;
     WdfWaitLockAcquire(w->Bus.Lock, NULL);
+    if (InterlockedCompareExchange(&w->Stopping, 0, 0) ||
+        InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0)) {
+        WdfWaitLockRelease(w->Bus.Lock);
+        return;
+    }
     if (w->Bus.Running && !NT_SUCCESS(WifiPoll(w))) {
         w->Ready = FALSE; WifiLink(w, FALSE);
     }

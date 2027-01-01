@@ -307,6 +307,7 @@ static WIFI_STATION_CAPABILITIES StationCaps;
 static WIFI_DEVICE_CAPABILITIES DeviceCaps;
 static BOOLEAN StationCapsSet, DeviceCapsSet;
 extern "C" VOID (*OsIndicationHook)(USHORT Id, const UCHAR *Message, ULONG Length) = NULL;
+extern "C" VOID (*OsWaitLockHook)(void) = NULL;
 
 static FakeObject *NewObject(ULONG Kind, FakeObject *Parent) {
     if (ObjectCount >= RTL_NUMBER_OF(Objects)) {
@@ -384,6 +385,13 @@ static NTSTATUS WaitLockAcquire(PWDF_DRIVER_GLOBALS, WDFWAITLOCK Lock, PLONGLONG
     if (Irql != PASSIVE_LEVEL) ShimError("wait lock acquired above PASSIVE_LEVEL");
     if (o->Held && o->Owner == Thread) ShimError("wait lock acquired by its holder (deadlock)");
     else if (o->Held) ShimError("wait lock contended by a second thread (the rig cannot block)");
+    if (o == BusLock && !o->Held && OsWaitLockHook) {
+        VOID (*hook)(void) = OsWaitLockHook;
+        OsWaitLockHook = NULL;
+        OsEnterThread();
+        hook();
+        OsLeaveThread();
+    }
     o->Held = TRUE;
     o->Owner = Thread;
     ++WaitLocksHeld;
@@ -1028,6 +1036,7 @@ extern "C" VOID OsBoot(void) {
     DeletedTouches = StoppedTouches = 0;
     StationCapsSet = DeviceCapsSet = FALSE;
     OsIndicationHook = NULL;
+    OsWaitLockHook = NULL;
     memset(Queues, 0, sizeof(Queues));
     memset(Ios, 0, sizeof(Ios));
     memset(&ManualConfig, 0, sizeof(ManualConfig));
@@ -1114,6 +1123,12 @@ extern "C" VOID OsSetRxPosting(BOOLEAN Post) {
 }
 extern "C" VOID OsArmTimer(void) { Timer->Armed = TRUE; }
 extern "C" BOOLEAN OsTimerArmed(void) { return Timer && Timer->Armed; }
+extern "C" VOID OsRunTimer(void) {
+    if (Timer) {
+        Timer->Armed = FALSE;
+        WifiTimer((WDFTIMER)Timer);
+    }
+}
 extern "C" VOID OsRunWorker(void) {
     for (ULONG n = 0; Worker && Worker->Queued && n < 64; ++n) {
         Worker->Queued = FALSE;
