@@ -833,8 +833,9 @@ static int compute_encode_descriptor_slot_impl(uint8_t *descriptor, uint8_t *des
     uint8_t *target = desc_staging != NULL ? desc_staging : desc_dst;
     const uint64_t op_size =
         agxw_g17_compute_operand_bytes(owner->num_clusters, owner->cores_per_cluster);
-    /* The base M5 and the A18 Pro; the M5 Pro, Max and Ultra have the M5 graph. */
-    const int single_cluster = owner->m5_graph == 0u;
+    /* Base M5 only; A18 Pro (g17p_regs) and M5 Pro/Max/Ultra (m5_graph) do not
+     * use the base-M5 single-cluster descriptor extensions. */
+    const int single_cluster = (owner->m5_graph == 0u && owner->g17p_regs == 0u);
     int e;
 
     if (!agxw_g17_compute_generation_admitted(generation) ||
@@ -980,9 +981,9 @@ int agxw_g17_compute_prepare_entry_slot_wait(uint32_t generation, uint32_t slot,
     o.qos_byte_32 = 3u;
     o.qos_class_40 = 8u;
     o.qos_word_48 = 0xffffu;
-    /* Event 64 + the context: the single-cluster firmware holds it while it
-     * works on the memory pool of that context's compute commands. */
-    if (owner != NULL && owner->m5_graph == 0u)
+    /* Event 64 + the context: the base-M5 single-cluster firmware holds it
+     * while it works on the memory pool of that context's compute commands. */
+    if (owner != NULL && owner->m5_graph == 0u && owner->g17p_regs == 0u)
         o.event_mask[1] = UINT64_C(1) << owner->context_id;
     o.rce_kind = 0u;
     o.rce[0].address = desc_low_va + 0x40u;
