@@ -7003,6 +7003,93 @@ static void run_s2r_dart_check(void)
           ASI_DIRECT_S2R_DART_SAME);
 }
 
+static void run_dynamic_handover(void)
+{
+    static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 16000};
+    static struct asi_direct_gate gate[2];
+    static struct asi_direct_owner owner[2];
+    struct asi_dcp_board_config dyn_old;
+    struct asi_dcp_board_config dyn_new;
+    struct asi_dcp_board_config bad_board;
+    const struct asi_dcp_board_config *resolved;
+    struct asi_direct_owner_state state;
+    struct asi_direct_session_ops bound;
+    struct asi_direct_session_config cfg;
+    uint64_t *roots[ASI_DIRECT_STREAM_COUNT];
+
+    /* Synthesize a dynamic board descriptor (ASI_DCP_BOARD_DYNAMIC) matching
+     * the live simulator's hardware topology (as T6050/T6051/T8140 do on live
+     * update), then verify detach -> resolve_handover -> session_adopt ->
+     * owner_adopt succeeds without dropping the live desktop. */
+    dyn_old = asi_dcp_board_j813;
+    dyn_old.board_id = ASI_DCP_BOARD_DYNAMIC;
+    dyn_new = dyn_old;
+
+    sim_reset(&sc);
+    session_config(&cfg);
+    cfg.board = &dyn_old;
+    CHECK(asi_direct_session_init(&session, &ops, NULL, &cfg) == 0);
+    CHECK(asi_direct_session_start(&session) == 0);
+    serve(100000);
+
+    memset(gate, 0, sizeof(gate));
+    memset(owner, 0, sizeof(owner));
+    memset(next_calls, 0, sizeof(next_calls));
+    gate[0].arm = gate[1].arm = ASI_DIRECT_GATE_ARM_H;
+    CHECK(asi_direct_owner_init(&owner[0], &session, &gate[0], &boot_scanout) ==
+          0);
+    CHECK(asi_direct_owner_attach_surface(&owner[0], &session, &gate[0],
+                                          SHADOW_PA, FB_W, FB_H,
+                                          FB_STRIDE) == 0);
+    serve(100000);
+    CHECK(asi_direct_owner_set_brightness(&owner[0], &session, &gate[0], 77u) ==
+          0);
+    serve(100000);
+
+    CHECK(asi_direct_session_handover_ready(&session));
+    CHECK(asi_direct_owner_save(&owner[0], &session, &state) == 0);
+    CHECK(state.panel_on && state.saved_nits == 77u &&
+          state.kept[0].physical == SHADOW_PA);
+    CHECK(asi_direct_session_detach(&session) == 0);
+
+    /* Static lookup returns NULL for DYNAMIC; handover resolution adopts the
+     * newly synthesized dynamic family while rejecting cross-board/mismatched
+     * descriptors. */
+    CHECK(asi_dcp_board_lookup(ASI_DCP_BOARD_DYNAMIC) == NULL);
+    CHECK(asi_dcp_board_resolve_handover(ASI_DCP_BOARD_DYNAMIC,
+                                         &asi_dcp_board_j813) == NULL);
+    CHECK(asi_dcp_board_resolve_handover(ASI_DCP_BOARD_J813, &dyn_new) == NULL);
+    resolved = asi_dcp_board_resolve_handover(ASI_DCP_BOARD_DYNAMIC, &dyn_new);
+    CHECK(resolved == &dyn_new);
+
+    sim_roots(roots);
+    bound = next_ops();
+    /* Mismatched SID or arena on the new dynamic board must still fail closed. */
+    bad_board = dyn_new;
+    bad_board.sid_dcp += 1u;
+    CHECK(asi_direct_session_adopt(&session, &bound, &next_calls[0], &bad_board,
+                                   roots) == ASI_DIRECT_SESSION_ERR_ARENA);
+    bad_board = dyn_new;
+    bad_board.arena_base += UINT64_C(0x2000000);
+    CHECK(asi_direct_session_adopt(&session, &bound, &next_calls[0], &bad_board,
+                                   roots) == ASI_DIRECT_SESSION_ERR_ARENA);
+
+    /* Matching dynamic board adopts cleanly and keeps the live panel running. */
+    CHECK(asi_direct_session_adopt(&session, &bound, &next_calls[0], resolved,
+                                   roots) == 0);
+    CHECK(session.board == &dyn_new &&
+          session.board->board_id == ASI_DCP_BOARD_DYNAMIC);
+    CHECK(asi_direct_owner_adopt(&owner[1], &session, &gate[1], &state) == 0);
+    CHECK(asi_direct_owner_attach_surface(&owner[1], &session, &gate[1],
+                                          SHADOW_PA, FB_W, FB_H,
+                                          FB_STRIDE) == 0);
+    CHECK(asi_direct_owner_set_brightness(&owner[1], &session, &gate[1], 88u) ==
+          0);
+    serve(100000);
+    CHECK(session.client.reported_nits == 88u && sim.violations == 0 &&
+          session.cpu_writes_refused == 0);
+}
+
 int main(int argc, char **argv)
 {
     const char *dir = argc > 1 ? argv[1] : getenv("J813_SESSION_REPLAY_DIR");
@@ -7042,6 +7129,7 @@ int main(int argc, char **argv)
     run_handover(dir, 0);
     run_handover(dir, 1);
     run_handover_from_frames();
+    run_dynamic_handover();
     run_cold_restart(dir);
     run_cold_restart_refused();
     run_cold_restart_fails();

@@ -586,12 +586,11 @@ static NTSTATUS J813AdoptHandover(_In_ PDEVICE_OBJECT PhysicalDeviceObject,
                                   _In_ const struct asi_dcp_board_config *Family,
                                   _In_ const APPLE_DISPLAY_DIRECT_HANDOVER *In)
 {
-    const struct asi_dcp_board_config *Board = asi_dcp_board_lookup(In->BoardId);
+    const struct asi_dcp_board_config *Board =
+        asi_dcp_board_resolve_handover(In->BoardId, Family);
     NTSTATUS Status = STATUS_DEVICE_CONFIGURATION_ERROR;
 
-    if (Board != NULL &&
-        RtlCompareMemory(Board->windows, Family->windows,
-                         sizeof(Board->windows)) == sizeof(Board->windows))
+    if (Board != NULL)
         Status = AppleDisplayDirectOwnerAdopt(PhysicalDeviceObject, Board, In);
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
                "AppleDisplay: board=%u session taken over status=%x\n",

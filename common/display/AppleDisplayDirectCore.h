@@ -518,6 +518,9 @@ extern const struct asi_dcp_board_config asi_dcp_board_j516m;
 extern const struct asi_dcp_board_config asi_dcp_board_j704;
 
 const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id);
+const struct asi_dcp_board_config *asi_dcp_board_resolve_handover(
+    uint32_t handover_board_id,
+    const struct asi_dcp_board_config *family_board);
 const struct asi_dcp_board_config *asi_dcp_board_lookup_by_target_type(
     const char *target_type,
     const struct asi_dcp_board_config *window_family);

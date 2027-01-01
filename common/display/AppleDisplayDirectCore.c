@@ -815,6 +815,31 @@ const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id)
     return NULL;
 }
 
+const struct asi_dcp_board_config *asi_dcp_board_resolve_handover(
+    uint32_t handover_board_id,
+    const struct asi_dcp_board_config *family_board)
+{
+    const struct asi_dcp_board_config *board;
+
+    if (family_board == NULL)
+        return NULL;
+    if (handover_board_id == ASI_DCP_BOARD_DYNAMIC ||
+        family_board->board_id == ASI_DCP_BOARD_DYNAMIC) {
+        if (handover_board_id != ASI_DCP_BOARD_DYNAMIC ||
+            family_board->board_id != ASI_DCP_BOARD_DYNAMIC)
+            return NULL;
+        board = family_board;
+    } else {
+        board = asi_dcp_board_lookup(handover_board_id);
+    }
+    if (board == NULL)
+        return NULL;
+    if (memcmp(board->windows, family_board->windows,
+               sizeof(board->windows)) != 0)
+        return NULL;
+    return board;
+}
+
 static bool asi_dcp_target_eq_ci(const char *raw, size_t raw_len,
                                  const char *lower_name)
 {
@@ -2226,11 +2251,15 @@ int asi_direct_probe_collect_ex(const struct asi_dcp_board_config *board,
         memset(&snap, 0, sizeof(snap));
         dart_io.context = &ctx;
         dart_io.read32 = dart_read32;
-        s->attach_status = b->dart_t8020
-                               ? ntasi_dart_t8020_handoff_attach(
-                                     &snap, &dart_io, board_stream_sid(b, i))
-                               : ntasi_dart_t8110_handoff_attach(
-                                     &snap, &dart_io, board_stream_sid(b, i));
+        s->attach_status =
+            b->dart_t6000
+                ? ntasi_dart_t6000_handoff_attach(&snap, &dart_io,
+                                                  board_stream_sid(b, i))
+                : (b->dart_t8020
+                       ? ntasi_dart_t8020_handoff_attach(&snap, &dart_io,
+                                                         board_stream_sid(b, i))
+                       : ntasi_dart_t8110_handoff_attach(
+                             &snap, &dart_io, board_stream_sid(b, i)));
         s->tcr = snap.tcr;
         s->ttbr = snap.ttbr;
         if (s->attach_status == NTASI_DART_T8110_HANDOFF_MMIO_ERR_IO) {

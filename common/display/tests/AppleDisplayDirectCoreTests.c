@@ -127,6 +127,15 @@ static uint64_t *new_table(struct fake *f, uint64_t *pa)
     return f->tables[f->table_count++];
 }
 
+static uint64_t *new_table_at(struct fake *f, uint64_t base_pa, uint64_t *pa)
+{
+    CHECK(f->table_count < MAX_TABLES);
+    f->table_pa[f->table_count] = base_pa + f->table_count * PAGE;
+    *pa = f->table_pa[f->table_count];
+    memset(f->tables[f->table_count], 0, sizeof(f->tables[0]));
+    return f->tables[f->table_count++];
+}
+
 static uint64_t pte(uint64_t pa)
 {
     uint64_t value = 0;
@@ -859,11 +868,13 @@ static void test_dynamic_multisoc_synthesis(void)
               synth.dva_base == 0u && synth.arena_base == UINT64_C(0xc0000000) &&
               synth.d411_regs[0].length == UINT64_C(0x4000000));
 
-        /* End-to-end T6000 probe walk with 42-bit PA (0x103e0000000 > 36-bit). */
+        /* End-to-end T6000 probe walk with REAL 42-bit L1/L2 DART tables AND
+         * framebuffer at >= 0x100_0000_0000 (1 TiB, bit 40 set). */
         {
             uint64_t r0_pa, r4_pa, rd_pa, l0_pa, l4_pa, ld_pa;
             uint64_t *r0, *r4, *rd, *l0, *l4, *ld;
             uint64_t t6000_pte = 0u;
+            const uint64_t t6000_table_base = UINT64_C(0x103f0000000);
             const uint64_t t6000_fb_pa = UINT64_C(0x103e0000000);
             const uint32_t t6000_fb_pages = 512u; /* 8 MiB */
             struct asi_direct_probe_io io;
@@ -889,8 +900,9 @@ static void test_dynamic_multisoc_synthesis(void)
                     NTASI_DART_T8020_HANDOFF_CONFIG_OFFSET,
                     NTASI_DART_T8020_HANDOFF_CONFIG_LOCK);
 
-            r0 = new_table(g, &r0_pa);
-            l0 = new_table(g, &l0_pa);
+            r0 = new_table_at(g, t6000_table_base, &r0_pa);
+            l0 = new_table_at(g, t6000_table_base, &l0_pa);
+            CHECK((r0_pa >> 36) != 0u && (l0_pa >> 36) != 0u);
             CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t6000, l0_pa, 0,
                                         &t6000_pte) == NTASI_DART_OK);
             r0[1] = t6000_pte;
@@ -899,8 +911,8 @@ static void test_dynamic_multisoc_synthesis(void)
                                             t6000_fb_pa + i * PAGE, 0,
                                             &l0[i]) == NTASI_DART_OK);
 
-            r4 = new_table(g, &r4_pa);
-            l4 = new_table(g, &l4_pa);
+            r4 = new_table_at(g, t6000_table_base, &r4_pa);
+            l4 = new_table_at(g, t6000_table_base, &l4_pa);
             CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t6000, l4_pa, 0,
                                         &t6000_pte) == NTASI_DART_OK);
             r4[2] = t6000_pte;
@@ -908,8 +920,8 @@ static void test_dynamic_multisoc_synthesis(void)
                                         UINT64_C(0x10400000000), 0, &l4[0]) ==
                   NTASI_DART_OK);
 
-            rd = new_table(g, &rd_pa);
-            ld = new_table(g, &ld_pa);
+            rd = new_table_at(g, t6000_table_base, &rd_pa);
+            ld = new_table_at(g, t6000_table_base, &ld_pa);
             CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t6000, ld_pa, 0,
                                         &t6000_pte) == NTASI_DART_OK);
             rd[1] = t6000_pte;
@@ -944,9 +956,55 @@ static void test_dynamic_multisoc_synthesis(void)
             CHECK(asi_direct_probe_collect_ex(&synth, &io, &result) ==
                   ASI_DIRECT_OK);
             CHECK(g->foreign_reads == 0u && g->maps == g->unmaps);
+            for (size_t sidx = 0; sidx < ASI_DIRECT_PROBE_STREAMS; ++sidx) {
+                CHECK(result.streams[sidx].attach_status ==
+                      NTASI_DART_T8110_HANDOFF_MMIO_OK);
+                CHECK(result.streams[sidx].pa_width == 42u);
+                CHECK(result.streams[sidx].root_physical >=
+                      UINT64_C(0x10000000000));
+                CHECK(result.streams[sidx].walked == 1u);
+            }
             CHECK(result.fb_status == ASI_DIRECT_OK &&
                   result.fb_physical_address == t6000_fb_pa &&
                   result.fb_length == (uint64_t)t6000_fb_pages * PAGE);
+
+            /* Verify T8020 vs T6000 TTBR root PA-width boundaries directly:
+             * - T8020 rejects >= 64 GiB (1 TiB root fails with ERR_RANGE).
+             * - T6000 accepts 1 TiB and 42-bit max 0x3fffffc000, rejects 4 TiB. */
+            {
+                struct asi_dcp_board_config t8020_only = synth;
+                struct asi_direct_probe_result t8020_res;
+
+                /* With dart_t6000 cleared, the same >= 1 TiB root must fail attach. */
+                t8020_only.dart_t6000 = 0u;
+                g->board = &t8020_only;
+                CHECK(asi_direct_probe_collect_ex(&t8020_only, &io, &t8020_res) ==
+                      ASI_DIRECT_OK);
+                CHECK(t8020_res.streams[0].attach_status ==
+                      NTASI_DART_T8110_HANDOFF_MMIO_ERR_RANGE);
+
+                /* Boundary check on 42-bit max (0x3fffffc000) vs 4 TiB (0x40000000000). */
+                g->board = &synth;
+                set_reg(g, ASI_DIRECT_DISP0_DART,
+                        NTASI_DART_T8020_HANDOFF_TTBR_BASE_OFFSET,
+                        NTASI_DART_T8020_HANDOFF_TTBR_VALID |
+                            (uint32_t)(UINT64_C(0x3fffffc000) >> 12));
+                CHECK(asi_direct_probe_collect_ex(&synth, &io, &t8020_res) ==
+                      ASI_DIRECT_OK);
+                CHECK(t8020_res.streams[0].attach_status ==
+                          NTASI_DART_T8110_HANDOFF_MMIO_OK &&
+                      t8020_res.streams[0].pa_width == 42u &&
+                      t8020_res.streams[0].root_physical ==
+                          UINT64_C(0x3fffffc000));
+                set_reg(g, ASI_DIRECT_DISP0_DART,
+                        NTASI_DART_T8020_HANDOFF_TTBR_BASE_OFFSET,
+                        NTASI_DART_T8020_HANDOFF_TTBR_VALID |
+                            (uint32_t)(UINT64_C(0x40000000000) >> 12));
+                CHECK(asi_direct_probe_collect_ex(&synth, &io, &t8020_res) ==
+                      ASI_DIRECT_OK);
+                CHECK(t8020_res.streams[0].attach_status ==
+                      NTASI_DART_T8110_HANDOFF_MMIO_ERR_RANGE);
+            }
         }
     }
 
@@ -1022,7 +1080,28 @@ static void test_dynamic_multisoc_synthesis(void)
                   synth.primary_slot == socs[i].expected_primary_slot &&
                   synth.dva_base == UINT64_C(0x10000000000) &&
                   synth.arena_base == UINT64_C(0x10010000000));
+            /* Live-update handover resolution for dynamic SoCs (T6050/T6051/T8140):
+             * asi_dcp_board_lookup() returns NULL for DYNAMIC, while
+             * asi_dcp_board_resolve_handover() adopts the validated dynamic family
+             * and rejects cross-board or NULL handovers. */
+            CHECK(asi_dcp_board_lookup(ASI_DCP_BOARD_DYNAMIC) == NULL);
+            CHECK(asi_dcp_board_resolve_handover(ASI_DCP_BOARD_DYNAMIC, &synth) ==
+                  &synth);
+            CHECK(asi_dcp_board_resolve_handover(ASI_DCP_BOARD_DYNAMIC,
+                                                 &asi_dcp_board_j813) == NULL);
+            CHECK(asi_dcp_board_resolve_handover(ASI_DCP_BOARD_J813, &synth) ==
+                  NULL);
+            CHECK(asi_dcp_board_resolve_handover(ASI_DCP_BOARD_DYNAMIC, NULL) ==
+                  NULL);
+            CHECK(asi_dcp_board_resolve_handover(999u, &synth) == NULL);
         }
+        /* Verified static sibling handover (J815 on J813 family) stays intact;
+         * mismatched windows (J516c on J813 family) fail closed. */
+        CHECK(asi_dcp_board_resolve_handover(ASI_DCP_BOARD_J815,
+                                             &asi_dcp_board_j813) ==
+              &asi_dcp_board_j815);
+        CHECK(asi_dcp_board_resolve_handover(ASI_DCP_BOARD_J516C,
+                                             &asi_dcp_board_j813) == NULL);
     }
 
     /* M6+ shifted SKU (T8152): live ADT Gen3 DART + ASCWrap v8 post-office. */

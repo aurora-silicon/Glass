@@ -452,10 +452,17 @@ NTSTATUS AppleDisplayDirectIrqPrepareEx(
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || Board == NULL)
         return STATUS_INVALID_DEVICE_STATE;
     if (Board->asc_v8_postoffice != 0u) {
-        if (J813sPostOfficeMboxPhys == 0u || J813sPostOfficeMboxLen == 0u)
+        if (J813sPostOfficeMboxPhys != 0u && J813sPostOfficeMboxLen != 0u) {
+            MailboxPhys = J813sPostOfficeMboxPhys;
+            MailboxLen = J813sPostOfficeMboxLen;
+        } else if (Board->board_id == ASI_DCP_BOARD_DYNAMIC &&
+                   Board->postoffice_mbox_pa != 0u &&
+                   Board->postoffice_mbox_length != 0u) {
+            MailboxPhys = Board->postoffice_mbox_pa;
+            MailboxLen = Board->postoffice_mbox_length;
+        } else {
             return STATUS_DEVICE_CONFIGURATION_ERROR;
-        MailboxPhys = J813sPostOfficeMboxPhys;
-        MailboxLen = J813sPostOfficeMboxLen;
+        }
     } else {
         MailboxPhys = Board->windows[ASI_DIRECT_DISP_3].start + Board->mailbox_offset;
         MailboxLen = J813S_PAGE;
@@ -2133,16 +2140,15 @@ static int J813sAttachStreams(PDIRECT_SESSION_CONTEXT C,
             i == ASI_DIRECT_STREAM_DCP ? &C->DcpDartIo : &C->Disp0DartIo;
 
         RtlZeroMemory(&Snap, sizeof(Snap));
-        G->attach_status = Board->dart_t8020
-                               ? ntasi_dart_t8020_handoff_attach(
-                                     &Snap, Io, Sid[i])
-                               : ntasi_dart_t8110_handoff_attach(
-                                     &Snap, Io, Sid[i]);
+        G->attach_status =
+            Board->dart_t6000
+                ? ntasi_dart_t6000_handoff_attach(&Snap, Io, Sid[i])
+                : (Board->dart_t8020
+                       ? ntasi_dart_t8020_handoff_attach(&Snap, Io, Sid[i])
+                       : ntasi_dart_t8110_handoff_attach(&Snap, Io, Sid[i]));
         G->tcr = Snap.tcr;
         G->ttbr = Snap.ttbr;
-        G->pa_width = (Board->dart_t6000 != 0u && Snap.pa_width < 42u)
-                          ? 42u
-                          : Snap.pa_width;
+        G->pa_width = Snap.pa_width;
         G->root_physical = Snap.root_physical;
         if (G->attach_status != NTASI_DART_T8110_HANDOFF_MMIO_OK ||
             Snap.valid == 0)
@@ -5246,9 +5252,13 @@ NTSTATUS AppleDisplayDirectOwnerResume(VOID)
         int Attach;
 
         RtlZeroMemory(&Snap[i], sizeof(Snap[i]));
-        Attach = Board->dart_t8020
-                     ? ntasi_dart_t8020_handoff_attach(&Snap[i], Io, Sid[i])
-                     : ntasi_dart_t8110_handoff_attach(&Snap[i], Io, Sid[i]);
+        Attach = Board->dart_t6000
+                     ? ntasi_dart_t6000_handoff_attach(&Snap[i], Io, Sid[i])
+                     : (Board->dart_t8020
+                            ? ntasi_dart_t8020_handoff_attach(&Snap[i], Io,
+                                                              Sid[i])
+                            : ntasi_dart_t8110_handoff_attach(&Snap[i], Io,
+                                                              Sid[i]));
         if (Attach != NTASI_DART_T8110_HANDOFF_MMIO_OK || Snap[i].valid == 0) {
             Status = Attach;
             State = J813S_RESUME_ATTACH;

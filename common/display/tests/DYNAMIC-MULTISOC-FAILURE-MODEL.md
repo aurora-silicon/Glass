@@ -46,13 +46,28 @@ de-hardcoded DCP TimingElements / ProMotion selection.
   - *Guard:* `0x6032` is unconditionally refused in both ADT parsing and board
     synthesis; unknown generations without complete ADT facts and mismatched
     `chip_id`/`gpu_gen` fail closed.
-- **F1.5 — Ambiguous Gen 13 DART PTE format (`T8020` vs `T6000`):** M1
-  (`T8103`) uses 36-bit `T8020` PTEs (`[35:14]` + `DISABLE_SP`), while M1
-  Pro/Max/Ultra (`T6000/6001/6002`) uses 42-bit `T6000` PTEs (`[39:10]`) on
-  T8020 MMIO registers. Treating T6000 as T8020 corrupts 42-bit PAs (`>= 64 GiB`).
-  - *Guard:* Track `dart_t6000` explicitly in `asi_dcp_board_config`, select
-    `ntasi_dart_params_t6000` in probe walk, session core, and scanout core,
-    and fail closed on Gen 13 if neither `chip_id` nor ADT `dart_kind` disambiguates.
+- **F1.5 — Ambiguous Gen 13 DART PTE & TTBR format (`T8020` vs `T6000`):** M1
+  (`T8103`) uses 36-bit `T8020` PTEs (`[35:14]` + `DISABLE_SP`) and rejects
+  TTBR roots `>= 64 GiB`, while M1 Pro/Max/Ultra (`T6000/6001/6002`) uses
+  42-bit `T6000` PTEs (`[39:10]`) on T8020 MMIO registers with iBoot L1/L2
+  DART roots in DRAM at `>= 0x100_0000_0000` (1 TiB, bit 40 set). Attaching a
+  T6000 DART via `ntasi_dart_t8020_handoff_attach()` fails unconditionally with
+  `ERR_RANGE`, and treating T6000 PTEs as T8020 corrupts 42-bit PAs.
+  - *Guard:* Track `dart_t6000` explicitly in `asi_dcp_board_config`, provide
+    `ntasi_dart_t6000_handoff_attach()` permitting 42-bit TTBR roots
+    (`pa_width = 42`, rejecting `>= 4 TiB`), dispatch to it in probe collect,
+    stream attach, and S2R resume, select `ntasi_dart_params_t6000` in probe
+    walk/session/scanout, and fail closed on Gen 13 if neither `chip_id` nor
+    ADT `dart_kind` disambiguates.
+- **F1.8 — Live-update handover on dynamic boards (`T6050/T6051/T8140`):**
+  During a driver live update, `J813AdoptHandover()` previously called
+  `asi_dcp_board_lookup(In->BoardId)`, which returns `NULL` for
+  `ASI_DCP_BOARD_DYNAMIC`, failing handover after the previous driver detached.
+  - *Guard:* Route handover resolution through
+    `asi_dcp_board_resolve_handover(In->BoardId, Family)`, which adopts
+    `Family` when both `In->BoardId` and `Family->board_id` are
+    `ASI_DCP_BOARD_DYNAMIC` and windows match identically, while rejecting
+    cross-type or mismatched-window handovers.
 - **F1.6 — ASCWrap v8 / Gen 18+ without post-office mailbox:** Synthesizing a
   Gen 18+ or `iop,ascwrap-v8` board without a valid 128-byte-aligned `[0x80, 0x4000]`
   post-office mailbox PA/length would map offset 0 of `disp-3` as a mailbox.
