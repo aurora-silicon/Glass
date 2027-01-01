@@ -43,6 +43,7 @@ typedef struct { int Unused; } WORK_QUEUE_ITEM;
 typedef struct { int Signaled; } KEVENT, *PKEVENT;
 typedef void *PIO_WORKITEM, *PFILE_OBJECT, *PDEVICE_OBJECT, *PKTHREAD;
 typedef struct { void *Unused[4]; } APPLE_SMC_CLIENT;
+typedef struct { int Unused; } APPLE_DEVICE_HANDLE;
 typedef struct _AGXW_G17_UMA_SLAB AGXW_G17_UMA_SLAB;
 typedef struct _AGXW_G17_UMA_CHUNK AGXW_G17_UMA_CHUNK;
 typedef struct _AGXW_PRIMARY_WRITE_SET AGXW_PRIMARY_WRITE_SET;
@@ -417,6 +418,7 @@ __attribute__((noreturn)) static void KeBugCheckEx(ULONG Code, ULONG_PTR P1, ULO
 
 /* The driver's own functions the copied code calls (km/AppleAgxWddm.h). */
 BOOLEAN AgxwUsesAgx3Backend(const AGXW_ADAPTER *Adapter) { return Adapter == &lm.adapter; }
+BOOLEAN AgxwDiagnosticsCountersEnabled(const AGXW_ADAPTER *Adapter) { (void)Adapter; return FALSE; }
 BOOLEAN AgxwIsUnifiedOwner(const AGXW_ADAPTER *Adapter) { return Adapter == &lm.adapter; }
 PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter) { return Adapter == &lm.adapter ? &lm.render_slot : NULL; }
 static struct agxw_g17_platform *AgxwG17SessionPlatform(PAGXW_ADAPTER Adapter)
@@ -1015,9 +1017,10 @@ static void l2_publish_census_lost(void)
     NTSTATUS status = STATUS_SUCCESS;
 
     lbegin("l2_publish_census_lost");
+    lst.LegacyGlobalLose = TRUE;
     lvm(1, 11, 0);
     lvm_empty(2);
-    lm.intact_fail_on = 3u; /* the open's check, the publish's, then the census after the graphics prepare */
+    lm.intact_fail_on = 2u; /* OpenJob sets ObjectsVerified; 2nd call is the post-prepare census */
     LRUN(status = lsubmit(2, 12));
     LCHECK(!NT_SUCCESS(status) || lm.bugchecked, "S2: the submit that lost the session is refused (0x%x)",
            (unsigned)status);
@@ -1656,7 +1659,7 @@ static void i2_inflight_queued_running_unproven(void)
 /* W8: a lost session, a faulted job and a broken VM. */
 static void i3_inflight_lost_faulted_broken(void)
 {
-    BOOLEAN faulted, broken, lost;
+    BOOLEAN faulted, broken_contained, broken_legacy, lost;
 
     lbegin("i3_inflight_lost_faulted_broken");
     lvm(1, 0, 0);
@@ -1665,16 +1668,19 @@ static void i3_inflight_lost_faulted_broken(void)
     ljobs[1].faulted = 1u;
     faulted = linflight(LPROCESS(1));
     lst.Vm[3].JobBroken = TRUE;
-    broken = linflight(LPROCESS(3));
+    broken_contained = linflight(LPROCESS(3));
+    lst.LegacyGlobalLose = TRUE;
+    broken_legacy = linflight(LPROCESS(3));
+    lst.LegacyGlobalLose = FALSE;
     ljobs[1].faulted = 0u;
     lst.Vm[3].JobBroken = FALSE;
     lvm(1, 11, 0);
     lm.service_result = AGXW_G17_JOB_ERR_STATE; /* VM 1's job fails: the session is lost (after the off) */
     LRUN(lpoll(1));
     lost = linflight(LPROCESS(2)); /* VM 2's job is idle, but on a lost session */
-    WCHECK(faulted && broken && lost && lst.Lost != 0,
-           "W8: a faulted job, a broken VM and any job on a lost session are in flight (%d, %d, %d)", faulted,
-           broken, lost);
+    WCHECK(faulted && !broken_contained && broken_legacy && lost && lst.Lost != 0,
+           "W8: a faulted job, a legacy broken VM (not contained idle), and any job on a lost session are in flight (%d, %d/%d, %d)",
+           faulted, broken_contained, broken_legacy, lost);
 }
 
 /* W9: only the process's own VMs count; nothing for NULL or no session. */
@@ -2004,6 +2010,7 @@ static void h6_h10_destroy_busy_gpu_off(void)
 static void h7_handoff_publish_failure_gpu_off(void)
 {
     lbegin("h7_handoff_publish_failure_gpu_off");
+    lst.LegacyGlobalLose = TRUE;
     lm.handoff_ready = 1;
     (void)lcreate(1);
     (void)lcreate(2);

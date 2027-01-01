@@ -178,12 +178,14 @@ class ServiceRecoveryTests(unittest.TestCase):
 
     def test_stale_daemon_never_reloads_under_a_live_guest(self):
         service = self.reload_service({"state": "running", "pid": 42})
+        service._prepare_boot = Mock()
 
         with patch(
             "auroradbg.service.package_source_revision", return_value="current"
         ), self.assertRaisesRegex(BusyError, "managed guest is live"):
-            service._require_current_source("boot.run")
+            service.dispatch("boot.run", {})
 
+        service._prepare_boot.assert_not_called()
         self.assertFalse(service.shutdown_requested)
         service.events.publish.assert_not_called()
 
@@ -207,18 +209,52 @@ class ServiceRecoveryTests(unittest.TestCase):
         )
 
     def test_stale_daemon_never_treats_system_reset_as_clean_reload_boundary(self):
-        service = self.reload_service({
-            "state": "paused", "pid": 42, "outcome": "reset-hold",
-            "detail": {"requested": "SYSTEM_RESET"},
-        })
-        service._recover_paused_guest_for_boot = Mock()
+        for method in ("boot.run", "boot.start"):
+            with self.subTest(method=method):
+                service = self.reload_service({
+                    "state": "paused", "pid": 42, "outcome": "reset-hold",
+                    "detail": {"requested": "SYSTEM_RESET"},
+                })
+                service.boot.matching_active_start.return_value = None
+                service._safe_profile = Mock(return_value="windows")
+                service._requested_boot_artifacts = Mock(return_value=(None, None))
+                service._requested_winpe_image = Mock(return_value=(None, None))
+                service._prepare_boot = Mock()
+                service._recover_paused_guest_for_boot = Mock()
 
-        with patch(
-            "auroradbg.service.package_source_revision", return_value="current"
-        ), self.assertRaises(BusyError):
-            service._require_current_source("boot.run")
+                with patch(
+                    "auroradbg.service.package_source_revision", return_value="current"
+                ), self.assertRaises(BusyError):
+                    service.dispatch(method, {})
 
-        service._recover_paused_guest_for_boot.assert_not_called()
+                service._prepare_boot.assert_not_called()
+                service._recover_paused_guest_for_boot.assert_not_called()
+                service.boot.start.assert_not_called()
+                self.assertFalse(service.shutdown_requested)
+                service.events.publish.assert_not_called()
+
+    def test_stale_daemon_defers_reload_for_non_boot_methods_under_live_guest(self):
+        for boot_state in ("running", "paused"):
+            for method in ("boot.prepare", "mu.build", "m1n1.build", "windbg.start"):
+                with self.subTest(boot_state=boot_state, method=method):
+                    service = self.reload_service({"state": boot_state, "pid": 42})
+
+                    with patch(
+                        "auroradbg.service.package_source_revision", return_value="current"
+                    ):
+                        service._require_current_source(method)
+
+                    self.assertFalse(service.shutdown_requested)
+                    service.events.publish.assert_called_once_with(
+                        "service.reload.deferred",
+                        {
+                            "method": method,
+                            "loaded_source": "loaded",
+                            "current_source": "current",
+                            "boot_state": boot_state,
+                        },
+                        level="info",
+                    )
 
     def test_a_candidate_that_cannot_import_never_retires_the_daemon(self):
         """The outage case: a broken shared file must fail the call, not the

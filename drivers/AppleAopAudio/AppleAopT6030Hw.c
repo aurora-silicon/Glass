@@ -152,6 +152,26 @@ static VOID T6030SleepMs(ULONG Ms)
     (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
 }
 
+static ULONGLONG T6030NowMs(VOID)
+{
+    return KeQueryInterruptTime() / 10000ULL;
+}
+
+/*
+ * KeDelayExecutionThread rounds short sleeps up to the 15.625 ms Windows timer
+ * tick, turning 2 ms poll loops into ~16 ms stalls. Spin in 50 us steps for the
+ * first 2 ms, then yield with T6030SleepMs and bound waits by real wall-clock ms.
+ */
+static VOID T6030WaitStep(ULONG *SpinUs, ULONG SleepMs)
+{
+    if (SpinUs != NULL && *SpinUs < 2000u) {
+        KeStallExecutionProcessor(50u);
+        *SpinUs += 50u;
+    } else {
+        T6030SleepMs(SleepMs);
+    }
+}
+
 static VOID T6030PublishStatusRegistry(PNTASI_AOP_T6030_STATE State)
 {
     DECLARE_CONST_UNICODE_STRING(valueName, L"AppleAopT6030Status");
@@ -1180,7 +1200,7 @@ static BOOLEAN T6030SendEpicV2SyncLocked(PNTASI_AOP_T6030_STATE State,
 {
     NTASI_T6030_AFK_EP *slot;
     PUCHAR ringHdr, base;
-    uint32_t wptr, totalPayload, entry, nextPtr, waited;
+    uint32_t wptr, totalPayload, entry, nextPtr;
     uint8_t qeh[16];
     uint8_t ehdr[T6030_EPIC_HDR_LEN];
 
@@ -1247,17 +1267,23 @@ static BOOLEAN T6030SendEpicV2SyncLocked(PNTASI_AOP_T6030_STATE State,
     __dsb(_ARM64_BARRIER_SY);
     T6030MboxSend(State, Ep, (0xA2ULL << 48) | nextPtr);
 
-    for (waited = 0u; waited < TimeoutMs; waited += 2u) {
-        T6030PumpOnce(State);
-        if (IsAudioCall) {
-            if (State->AudioReplyReceived)
-                return TRUE;
-        } else {
-            if (State->BrokerReplyReceived && State->BrokerReplyEp == Ep &&
-                State->BrokerReplyChan == Chan)
-                return TRUE;
+    {
+        ULONGLONG startMs = T6030NowMs();
+        ULONG spinUs = 0u;
+        for (;;) {
+            T6030PumpOnce(State);
+            if (IsAudioCall) {
+                if (State->AudioReplyReceived)
+                    return TRUE;
+            } else {
+                if (State->BrokerReplyReceived && State->BrokerReplyEp == Ep &&
+                    State->BrokerReplyChan == Chan)
+                    return TRUE;
+            }
+            if ((T6030NowMs() - startMs) >= (ULONGLONG)TimeoutMs)
+                break;
+            T6030WaitStep(&spinUs, 2u);
         }
-        T6030SleepMs(2u);
     }
     return FALSE;
 }
@@ -2084,7 +2110,7 @@ NTSTATUS AppleAopT6030PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
     PNTASI_AOP_T6030_STATE st;
     WDF_OBJECT_ATTRIBUTES attrs;
     WDF_TIMER_CONFIG timerCfg;
-    ULONG count, i, memIdx = 0u, t, ep;
+    ULONG count, i, memIdx = 0u, ep;
     uint64_t ec0p = 0ULL, ed0p = 0ULL;
     NTSTATUS status;
 
@@ -2266,12 +2292,16 @@ NTSTATUS AppleAopT6030PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
                   T6030_ASC_CPU_RUN);
     T6030MboxSend(st, 0u, (6ULL << 52) | 0x220ULL);
 
-    /* Wait up to 4 s for RTKit AP ON */
-    for (t = 0u; t < 2000u; t++) {
-        T6030PumpOnce(st);
-        if (st->RtkApReady)
-            break;
-        T6030SleepMs(2u);
+    /* Wait up to 4 s real wall-clock time for RTKit AP ON */
+    {
+        ULONGLONG startMs = T6030NowMs();
+        ULONG spinUs = 0u;
+        while ((T6030NowMs() - startMs) < 4000ULL) {
+            T6030PumpOnce(st);
+            if (st->RtkApReady)
+                break;
+            T6030WaitStep(&spinUs, 5u);
+        }
     }
     if (!st->RtkApReady) {
         WdfWaitLockRelease(st->CtrlLock);
@@ -2286,15 +2316,35 @@ NTSTATUS AppleAopT6030PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
         if ((st->RtkEpBitmap & (1ULL << ep)) != 0ULL) {
             T6030MboxSend(st, 0u, (5ULL << 52) | ((ULONGLONG)ep << 32) | 2ULL);
             T6030MboxSend(st, (UCHAR)ep, 0x80ULL << 48);
-            T6030PumpOnce(st);
-            T6030SleepMs(2u);
+            for (ULONG stall = 0u; stall < 4u; stall++) {
+                T6030PumpOnce(st);
+                KeStallExecutionProcessor(50u);
+            }
         }
     }
 
-    /* Pump 1.5 s so aop-audio and all sensor endpoints finish announcing */
-    for (t = 0u; t < 750u; t++) {
-        T6030PumpOnce(st);
-        T6030SleepMs(2u);
+    /*
+     * Pump up to 1.5 s real wall-clock time so aop-audio and all sensor
+     * endpoints finish announcing. Exit once aop-audio is discovered and
+     * no new services arrive for 200 ms.
+     */
+    {
+        ULONGLONG pumpStart = T6030NowMs();
+        ULONGLONG lastNewSvc = pumpStart;
+        ULONG lastSvcCount = st->BrokerServiceCount;
+        ULONG spinUs = 0u;
+
+        while ((T6030NowMs() - pumpStart) < 1500ULL) {
+            T6030PumpOnce(st);
+            if (st->BrokerServiceCount != lastSvcCount) {
+                lastSvcCount = st->BrokerServiceCount;
+                lastNewSvc = T6030NowMs();
+                spinUs = 0u;
+            }
+            if (st->AudioServiceFound && (T6030NowMs() - lastNewSvc) >= 200ULL)
+                break;
+            T6030WaitStep(&spinUs, 5u);
+        }
     }
     st->Status.MboxA2iCtrl = T6030Rd32(st->Mapped[NTASI_T6030_RES_ASC], T6030_MBOX_A2I_CTRL);
     st->Status.MboxI2aCtrl = T6030Rd32(st->Mapped[NTASI_T6030_RES_ASC], T6030_MBOX_I2A_CTRL);

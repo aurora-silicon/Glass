@@ -12,16 +12,18 @@ runs as the guest of Aura with Mu as its firmware, booted over USB-C DFU.
 |---|---|
 | Boot and internal NVMe | ✅ `AppleNvme` (SART3); Windows boots from the internal disk |
 | CPU and interrupts | ✅ `AicHal` with AIC3 and the T6030 MSI bank |
-| CPU frequency | ✅ `AppleCpuFreqPep`, with the P-state ladder from the ADT |
-| Display | ✅ internal display |
-| GPU acceleration | ✅ `AppleAgxWddm` (G15S; D3D11, D3D12, Vulkan/Borealis, OpenGL via Zink) |
-| Keyboard and trackpad | ✅ `AppleMtpHid` |
-| Audio | ✅ `AppleMcaAudio` (speakers and microphone) |
-| USB-C | ✅ `AppleTypeC` (T6030 profile) with the inbox xHCI driver |
-| Wi-Fi | ✅ `AppleBcmWifi` (Broadcom BCM4388, `texa`) |
-| Bluetooth | ✅ `AppleBcmBluetooth` (BCM4388) |
-| Battery | ✅ `AppleSmcBattery`; it sometimes reads "no battery" for a moment |
-| Lid and sleep | 🟡 closing the lid turns the panel off and opening it turns it back on, but Windows doesn't enter standby yet |
+| CPU frequency & power | ✅ `AppleCpuFreqPep` (ADT P-state ladder), `ApplePmp`, and `AppleTso` automatic x86/x64/Prism hardware TSO (`#213`) |
+| Internal & external display | ✅ 120 Hz ProMotion internal display (`AppleAgxWddm`), built-in HDMI 2.1 (`#175`/`#277`), and USB-C DP Alt-Mode (`AppleDisplayExt` / `AppleDisplayExtIdd`) |
+| GPU acceleration | ✅ `AppleAgxWddm` (G15S; native Mesa D3D11 default, D3D12, Vulkan 1.4, OpenGL 4.6 via Zink; G15S watchdog recovery `#303`, <24 GiB VRAM cap & UMA reclaim `#328`) |
+| Hardware video | ✅ `AppleAvd` hardware decode (H.264/HEVC/AV1) & `AppleAve` hardware encode (HEVC) via Media Foundation |
+| Camera & NPU | ✅ `AppleIsp` FaceTime camera and `AppleAne` Neural Engine |
+| Keyboard and trackpad | ✅ `AppleMtpHid` (keyboard, Force Touch trackpad) & `AppleKbdBacklight` |
+| Audio | ✅ 6-amp `AppleMcaAudio` speakers with board-calibrated 2-way LR4 DSP (`#257`/`#363`) & `speakerguardd` v2, CS42L84 3.5 mm jack (`#177`), `AppleAopAudio` 3-mic array/broker (`#170`/`#350`), SIO-DMA DP/HDMI audio (`#176`), and Bluetooth HFP voice (`#187`) |
+| USB-C, USB4 & storage | ✅ `AppleTypeC` (`#192`), `AppleUsb4`, inbox xHCI, and `AuroraUasp` Quick Removal USB storage (`#183`/`#359`) |
+| Wi-Fi & Bluetooth | ✅ `AppleBcmWifi` and `AppleBcmBluetooth` (BCM4388, including HFP voice `#187` and S4 resume `#209`) |
+| Battery, sensors & security | ✅ `AppleSmcBattery` / `AppleSmcSensors` / `AppleAopSensors` (`#188`), SMC 80% charge limit (`#286`), and `AppleSepAttest` read-only SEP attestation |
+| Touch ID | ✅ Windows Hello Touch ID (`AppleMesaBio` + `AppleMesaBioAdapter`, `ACPI\NTAS00B0`, S4 re-attach `#242`) |
+| Lid, sleep & hibernate | ✅ Modern Standby (S0ix), S4 Hibernate, and Fast Startup resume (`#189`/`#209`/`#327`) |
 | SD card reader | ✅ `AppleSdHost` (Genesys Logic GL9755; 50 MHz High Speed, 64-bit ADMA2 via `dart-apcie1`, hotplug MSI) |
 
 | Path | What |

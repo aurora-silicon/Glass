@@ -163,6 +163,8 @@ void apple_pmp_report_init(struct apple_pmp_report *rep,
 bool apple_pmp_report_is_ready(struct apple_pmp_report *rep);
 void apple_pmp_report_mark_crashed(struct apple_pmp_report *rep);
 void apple_pmp_report_sample_telemetry(struct apple_pmp_report *rep);
+/* The displays' floor words that pre_seed writes and reclaim_after_sleep repeats. No register access. */
+void apple_pmp_report_display_words(struct apple_pmp_report *rep);
 void apple_pmp_report_pre_seed_boot_devices(struct apple_pmp_report *rep);
 void apple_pmp_report_claim_boot_devices(struct apple_pmp_report *rep);
 int  apple_pmp_report_init_mcache(struct apple_pmp_report *rep);

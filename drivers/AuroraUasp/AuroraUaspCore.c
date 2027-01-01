@@ -425,6 +425,19 @@ aurora_uasp_evaluate_completion(
     if (in == NULL)
         return;
 
+    /*
+     * Device surprise removal / disconnect takes priority over pipe-halt
+     * recovery so a simultaneous STALL on another pipe never schedules a
+     * pipe or port reset against a disconnected device.
+     */
+    if (in->cmd_outcome == AURORA_URB_DEVICE_GONE ||
+        in->status_outcome == AURORA_URB_DEVICE_GONE ||
+        (in->has_data_phase && in->data_outcome == AURORA_URB_DEVICE_GONE)) {
+        out->srb_status = AURORA_SRB_STATUS_NO_DEVICE;
+        out->device_gone = true;
+        return;
+    }
+
     /* Detect endpoint halts independently so caller can clear STALLs. */
     if (in->cmd_outcome == AURORA_URB_STALL)
         out->needs_cmd_pipe_reset = true;
@@ -432,14 +445,6 @@ aurora_uasp_evaluate_completion(
         out->needs_status_pipe_reset = true;
     if (in->has_data_phase && in->data_outcome == AURORA_URB_STALL)
         out->needs_data_pipe_reset = true;
-
-    /* Device surprise removal / disconnect takes priority. */
-    if (in->cmd_outcome == AURORA_URB_DEVICE_GONE ||
-        in->status_outcome == AURORA_URB_DEVICE_GONE ||
-        (in->has_data_phase && in->data_outcome == AURORA_URB_DEVICE_GONE)) {
-        out->srb_status = AURORA_SRB_STATUS_NO_DEVICE;
-        return;
-    }
 
     /* Cancellation (reset / abort / teardown). */
     if (in->cmd_outcome == AURORA_URB_CANCELLED ||
