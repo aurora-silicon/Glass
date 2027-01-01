@@ -31,7 +31,8 @@ FUNCTIONS = [
     (RENDER, 'AgxwG17rContainWritesLocked'),
     (RENDER, 'AgxwG17rAbandonFenceLocked'), (RENDER, 'AgxwG17rNoteRanLocked'), (RENDER, 'AgxwG17rFenceRanLocked'),
     (RENDER, 'AgxwG17rHelperHoldLocked'), (RENDER, 'AgxwG17rRefillPipelineLocked'),
-    (RENDER, 'AgxwG17rDrainPendingLocked'), (RENDER, 'AgxwG17RenderProcessInflightLocked'),
+    (RENDER, 'AgxwG17rDrainPendingLocked'), (RENDER, 'AgxwG17rWaitIdleLocked'),
+    (RENDER, 'AgxwG17RenderProcessInflightLocked'),
     (RENDER, 'AgxwG17RenderProcessHeldLocked'), (RENDER, 'AgxwG17RenderPageTableChangedLocked'),
     (RENDER, 'AgxwG17RenderNoteDroppedLocked'),
     ('AppleAgxWddmPagingTwins.c', 'AgxwUatEntryFrame'), ('AppleAgxWddmPagingTwins.c', 'AgxwTwinLevelLocked'),
@@ -40,6 +41,9 @@ FUNCTIONS = [
     ('AppleAgxWddmPaging.c', 'AgxwUpdatePageTableTakesNothingLocked'),
     ('AppleAgxWddmPagingTwins.c', 'AgxwPagingWalkedBusyLocked'),
     ('AppleAgxWddmPagingTwins.c', 'AgxwPagingWalkedIdleWaitLocked')]
+# What the submit asks before it opens a job or publishes: one statement of
+# AgxwG17RenderSubmitLocked, which is too large to compile here.
+SUBMIT = ('helperMissing = !AgxwG17rHelperPageReadyLocked(', ';')
 # One planted error per mode: (mode, what the driver says, what it says instead).
 PLANTED = [
     ('H1 drain', 'if (hold == AGXW_G17R_HELPER_WAIT)\n            break;', ''),
@@ -70,12 +74,26 @@ PLANTED = [
      'st->HelperHoldMs != 0u;'),
     ('H6', 'step < AGXW_G17R_HELPER_HOLD_STEP_100NS\n                                  ? step : '
            'AGXW_G17R_HELPER_HOLD_STEP_100NS', 'step'),
-    ('H7', 'if (AgxwG17rFenceRanLocked(vm, p->Fence) ||\n        (p->PrimaryWrites', 'if (FALSE &&\n        (p->PrimaryWrites'),
+    ('H7 runs', 'return !AgxwG17rIsV27Recoverable(St->Boot) &&', 'return FALSE &&'),
+    ('H7 chip', 'return !AgxwG17rIsV27Recoverable(St->Boot) &&', 'return'),
+    ('H7 proven', 'agxw_g17_job_retirement_proven(St->SharedJob) &&\n', ''),
+    ('H7 target', 'NT_SUCCESS(AgxwPrimaryWritesValidateLocked(St->Adapter, *set, TRUE)))\n                   ?', 'TRUE)\n                   ?'),
     ('H9', 'AgxwG17rHelperHoldEndLocked(St);\n    (VOID)InterlockedExchange(&St->FastPollNeeded, 0);',
      '(VOID)InterlockedExchange(&St->FastPollNeeded, 0);'),
     ('H10', '    Vm->JobBroken = TRUE;\n    if (Vm->ContainedNoted)', '    if (Vm->ContainedNoted)'),
     ('H11 hole', 'if (AgxwG17RenderProcessHeldLocked(Adapter, Process))\n            continue;', ''),
-    ('H11 drop', 'if (AgxwG17RenderProcessHeldLocked(Adapter, Process))\n        {', 'if (FALSE)\n        {')]
+    ('H11 drop', 'if (AgxwG17RenderProcessHeldLocked(Adapter, Process))\n        {', 'if (FALSE)\n        {'),
+    ('H12 submit', 'st->PendingQueue != NULL && st->HelperHoldMs', 'st->SharedJob != NULL && st->HelperHoldMs'),
+    ('H12 no queue', 'st->PendingQueue != NULL && st->HelperHoldMs', 'st->HelperHoldMs'),
+    ('H12 no job', 'if (St->SharedJob == NULL)\n            {', 'if (FALSE)\n            {'),
+    ('H12 replay', 'replayFirst = NT_SUCCESS(status) && !pCompute;', ''),
+    ('H12 broken', 'status = nextVm->JobBroken || nextVm->Stale ||', 'status = nextVm->Stale ||'),
+    ('H12 redirected', 'nextVm->Stale || nextVm->Redirected\n', 'nextVm->Stale\n'),
+    ('H12 target', 'St->Adapter, prepPrimary != NULL ? prepPrimary : primaryWrites, TRUE);\n                if (', 'St->Adapter, NULL, TRUE);\n                if ('),
+    ('H12 lost twice', 'if (InterlockedCompareExchange(&St->Lost, 0, 0) == 0)\n        {', 'if (TRUE)\n        {'),
+    ('H12 dropped', 'if (!vm->Assigned || vm->Process != Process ||\n            (!vm->Inflight && vm->PendingCount == 0u))',
+     'if (!vm->Assigned || vm->Process != Process || vm->Job == NULL ||\n            (!vm->Inflight && vm->PendingCount == 0u))'),
+    ('H13', 'vm->Job == NULL && St->PendingCount == 0u)', 'vm->Job == NULL)')]
 
 
 def function(text, name):
@@ -104,11 +122,13 @@ def sources():
                        block(r, 'typedef enum _AGXW_G17R_HELPER_HOLD {', '} AGXW_G17R_HELPER_HOLD;'),
                        block(r, 'typedef struct _AGXW_G17R_PENDING_SUBMIT {', '} AGXW_G17R_PENDING_SUBMIT;')])
     bodies = [function(texts[f], n) for f, n in FUNCTIONS]
-    protos = [re.sub(r'\s*\{.*', ';', b, count=1, flags=re.S) for b in bodies]
-    # The one condition of SubmitCommand that queues for the page (H1, H5), with the names it has there.
+    bodies.append('static BOOLEAN submit_holds(AGXW_G17R_STATE *st, AGXW_G17R_VM *vm, uint32_t VmId, UINT SubmissionFenceId)\n'
+                  '{\n    BOOLEAN helperMissing;\n    ' + block(r, *SUBMIT) + '\n    return helperMissing;\n}\n')
+    # Alias kept for H1/H5 callers so the submit statement appears once in gen-functions.c.
     bodies.append('static BOOLEAN model_helper_missing(AGXW_G17R_STATE *st, AGXW_G17R_VM *vm, ULONG VmId,\n'
-                  '                                    UINT SubmissionFenceId)\n{\n    BOOLEAN helperMissing;\n\n    '
-                  + block(r, 'helperMissing = !AgxwG17rHelperPageReadyLocked(', ';') + '\n    return helperMissing;\n}\n')
+                  '                                    UINT SubmissionFenceId)\n{\n'
+                  '    return submit_holds(st, vm, (uint32_t)VmId, SubmissionFenceId);\n}\n')
+    protos = [re.sub(r'\s*\{.*', ';', b, count=1, flags=re.S) for b in bodies]
     return types, '\n'.join(protos) + '\n\n' + '\n'.join(bodies)
 
 

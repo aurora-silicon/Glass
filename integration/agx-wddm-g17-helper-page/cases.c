@@ -17,6 +17,7 @@ static struct {
     ULONGLONG now;
     UINT ran[64], last_told;
     unsigned nran, halts, loses, polls, waits, gpu_offs, objects_hole;
+    unsigned opens, open_refused, open_lost, replays, no_job, completed, cancelled, unproven;
     UINT restore_at_ms;  /* 0 = never: the page comes back when the clock gets there */
     unsigned restore_process;
 } m;
@@ -28,7 +29,7 @@ static AGXW_G17R_STATE *AgxwG17rState(PAGXW_ADAPTER A) { return A->Render; }
 static ULONGLONG KeQueryInterruptTime(void) { return m.now; }
 static uint64_t AgxwG17rProfileVaLimit(const AGXW_G17R_STATE *St) { (void)St; return 1ull << 42; }
 static uint64_t AgxwG17rResolveTableCpuLocked(AGXW_G17R_STATE *St, uint64_t P) { (void)St; return P; }
-static BOOLEAN AgxwG17rIsV27Recoverable(const struct model_boot *B) { (void)B; return FALSE; }
+static BOOLEAN AgxwG17rIsV27Recoverable(const struct model_boot *B) { return B->v27 != 0; }
 static VOID AgxwG17rRecord(AGXW_G17R_STATE *St, USHORT D, USHORT R, LONG S, ULONG W, ULONGLONG X)
 { (void)St; (void)D; (void)R; (void)S; (void)W; (void)X; }
 static VOID AgxwG17rSyncHeadNotifyLocked(AGXW_G17R_STATE *St) { (void)St; }
@@ -38,7 +39,7 @@ static VOID AgxwDetachSourceAliasesOnResetLocked(PAGXW_ADAPTER A, BOOLEAN B, ULO
 static VOID AgxwG17rSyncOutstanding(AGXW_G17R_STATE *St) { (void)St; }
 static int agxw_g17_job_needs_settle(const struct agxw_g17_job *J) { (void)J; return 0; }
 static int agxw_g17_job_tail_needs_settle(const struct agxw_g17_job *J) { (void)J; return 0; }
-static int agxw_g17_job_retirement_proven(const struct agxw_g17_job *J) { (void)J; return m.st.InflightSlot == 0u; }
+static int agxw_g17_job_retirement_proven(const struct agxw_g17_job *J) { return J != NULL && m.st.InflightSlot == 0u && m.unproven == 0u; }
 static int agxw_g17_job_can_pipeline(struct agxw_g17_job *J, const void *P, uint32_t B) { (void)J; (void)P; (void)B; return 1; }
 static int agxw_g17_job_can_pipeline_compute_cmd(struct agxw_g17_job *J, const void *P, uint32_t B) { (void)J; (void)P; (void)B; return 1; }
 static int agxw_g17_job_flush_doorbell(struct agxw_g17_job *J) { J->defer_doorbell = 0u; return 0; }
@@ -51,11 +52,11 @@ static BOOLEAN AgxwPrimaryWritesHasStandardPrimary(const AGXW_PRIMARY_WRITE_SET 
 static BOOLEAN AgxwPrimaryWritesPublished(const AGXW_PRIMARY_WRITE_SET *S) { return S->published; }
 static BOOLEAN AgxwPrimaryWritesIsPublished(const AGXW_PRIMARY_WRITE_SET *S) { return S != NULL && S->published; }
 static NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER A, AGXW_PRIMARY_WRITE_SET *S, BOOLEAN C)
-{ (void)A; (void)S; (void)C; return STATUS_SUCCESS; }
+{ (void)A; (void)C; return S != NULL && S->moved ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS; }
 static VOID AgxwPrimaryWritesPublishedLocked(AGXW_PRIMARY_WRITE_SET *S) { S->published = TRUE; }
-static VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER A, AGXW_PRIMARY_WRITE_SET **S) { (void)A; *S = NULL; }
+static VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER A, AGXW_PRIMARY_WRITE_SET **S) { (void)A; m.cancelled += *S != NULL; *S = NULL; }
 static NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER A, AGXW_PRIMARY_WRITE_SET **S)
-{ (void)A; if (*S != NULL && !(*S)->published) return STATUS_INVALID_DEVICE_STATE; *S = NULL; return STATUS_SUCCESS; }
+{ (void)A; if (*S != NULL && !(*S)->published) return STATUS_INVALID_DEVICE_STATE; m.completed += *S != NULL; *S = NULL; return STATUS_SUCCESS; }
 static VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER A, AGXW_PRIMARY_WRITE_SET **S) { (void)A; *S = NULL; }
 
 static unsigned proc_of(const AGXW_G17R_VM *V) { return (unsigned)((AGXW_PROCESS *)V->Process - m.process); }
@@ -74,10 +75,15 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
                                 uint64_t Usc, AGXW_PRIMARY_WRITE_SET *W, BOOLEAN Skip, BOOLEAN Final, BOOLEAN *Lost)
 {
     AGXW_G17R_INFLIGHT_SLOT *s;
-    (void)H; (void)P; (void)B; (void)C; (void)R; (void)Ctx; (void)Gen; (void)Usc; (void)Skip;
+    (void)H; (void)B; (void)C; (void)R; (void)Ctx; (void)Gen; (void)Usc;
     *Lost = FALSE;
     if (Vm->Redirected || Vm->Stale || Vm->JobBroken)
         return STATUS_INVALID_PARAMETER;
+    if (!Skip && !NT_SUCCESS(AgxwPrimaryWritesValidateLocked(St->Adapter, W, TRUE)))
+        return STATUS_DEVICE_NOT_READY;
+    m.no_job += St->SharedJob == NULL || Vm->Job != St->SharedJob;
+    m.replays += P == NULL;
+    m.job.first_ran = 1u;
     if (!page_mapped(proc_of(Vm)))
         m.halts++;
     m.ran[m.nran++] = Fence;
@@ -93,11 +99,44 @@ static NTSTATUS AgxwG17rHandOffToVmLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm,
 {
     (void)Ddi; (void)Ctx;
     *Lost = FALSE;
-    if (Vm->Stale || Vm->JobBroken)
+    if (St->SharedJob == NULL || Vm->Stale || Vm->JobBroken)
         return STATUS_INVALID_DEVICE_STATE;
+    if (!St->SharedJob->first_ran)
+        return STATUS_INVALID_PARAMETER; /* agxw_g17_job_handoff_ready */
     St->SharedJobOwner = St->ActiveSlot = Slot;
+    Vm->Job = St->SharedJob;
     return STATUS_SUCCESS;
 }
+static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St);
+/* The first command of a session opens the job: it can be refused with nothing
+ * published, and it can lose the adapter, which it then does by itself. */
+static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t VmId, ULONG ContextId,
+                                const struct ntasi_kmd_uapi_cmd_header *H, const uint8_t *P, uint32_t B,
+                                const struct agxw_g17_render_resource_plan *R, UINT Fence)
+{
+    (void)ContextId; (void)H; (void)P; (void)B; (void)R; (void)Fence;
+    m.opens++;
+    if (m.open_lost) {
+        AgxwG17rLose(St, NULL, AGXW_G17_JOB_ERR_FIRMWARE);
+        AgxwG17rDropOutstanding(St);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (m.open_refused) {
+        m.open_refused--;
+        Vm->JobBroken = TRUE;
+        return STATUS_INVALID_PARAMETER;
+    }
+    m.job.first_ran = 0u;
+    St->SharedJob = Vm->Job = &m.job;
+    St->SharedJobOwner = St->ActiveSlot = VmId;
+    return STATUS_SUCCESS;
+}
+/* What the teardown of a device waits with: one service step, then a pause. */
+static BOOLEAN AgxwG17rTakeTimeoutLocked(AGXW_G17R_STATE *St) { (void)St; return FALSE; }
+static VOID AgxwCompletionWakeFromG17Irq(PAGXW_ADAPTER A) { (void)A; }
+static int AgxwG17rServiceActiveLocked(AGXW_G17R_STATE *St, BOOLEAN Defer);
+static VOID KeWaitForSingleObject(int *E, int R, int M, BOOLEAN A, LARGE_INTEGER *T)
+{ (void)E; (void)R; (void)M; (void)A; m.now += (ULONGLONG)-T->QuadPart; }
 static BOOLEAN AgxwG17rDriverPdesIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *V) { (void)St; (void)V; return FALSE; }
 static BOOLEAN AgxwG17rObjectsIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *V, ULONG S, USHORT D, ULONG M)
 { (void)St; (void)V; (void)S; (void)D; (void)M; return m.objects_hole == 0u; }
@@ -140,6 +179,15 @@ static BOOLEAN AgxwDxgkPteConvert(const DXGK_PTE *S, struct agxw_dxgk_pte *D)
 
 #include "gen-functions.c"
 
+static void retire(void);
+static int AgxwG17rServiceActiveLocked(AGXW_G17R_STATE *St, BOOLEAN Defer)
+{
+    (void)Defer;
+    if (St->InflightSlot != 0u)
+        retire();
+    return St->PendingCount != 0u && St->Lost == 0 ? AgxwG17rDrainPendingLocked(St) : 0;
+}
+
 /* ---- driving it ------------------------------------------------------------ */
 #define MID(p) (0x1000000ull + 0x1000ull * (p))
 #define LEAF(p) (0x2000000ull + 0x1000ull * (p))
@@ -162,6 +210,7 @@ static void begin(const char *name)
     m.st.Boot = &m.boot;
     m.st.SharedContext = 5u;
     m.st.SharedJob = &m.job;
+    m.job.first_ran = 1u;
     m.st.PendingQueue = m.queue;
     m.st.HelperHoldMs = AGXW_G17R_HELPER_HOLD_MS;
     for (unsigned p = 0; p < 4u; p++) {
@@ -409,16 +458,35 @@ static void h6(void)
     give_page(0u); poll(1u);
     CHECK(m.nran == 2u && m.halts == 0u);
 }
+/* Fence 3 of VM 1 ran in part when its page goes away; the rest of it is held
+ * until the hold ends. Another program's command waits behind it. */
+static void part_ran(const char *name, BOOLEAN moved, unsigned unproven, int v27)
+{
+    static AGXW_PRIMARY_WRITE_SET w;
+
+    w = (AGXW_PRIMARY_WRITE_SET){FALSE, moved};
+    begin(name); vm(1u, 0u); vm(2u, 1u); warm(1u, 1u); warm(2u, 2u);
+    queue(1u, 3u, FALSE, NULL); poll(0u); retire();
+    m.unproven = unproven; m.boot.v27 = v27;
+    take_page(0u); queue(1u, 3u, FALSE, NULL); queue(1u, 3u, TRUE, &w); queue(2u, 4u, TRUE, NULL);
+    for (unsigned n = 0u; n < 300u && m.st.InflightSlot == 0u && m.st.Lost == 0; n++)
+        poll(1u);
+}
 static void h7(void)
 {
-    AGXW_PRIMARY_WRITE_SET w = {FALSE};
+    AGXW_PRIMARY_WRITE_SET w = {FALSE, FALSE};
 
-    begin("H7 part of the submit ran"); vm(1u, 0u); warm(1u, 1u);
-    queue(1u, 2u, FALSE, NULL); poll(0u); retire();
-    take_page(0u); queue(1u, 2u, FALSE, NULL); queue(1u, 2u, TRUE, &w);
-    for (unsigned n = 0u; n < 300u && m.st.InflightSlot == 0u; n++)
-        poll(1u);
-    CHECK(m.loses == 0u && m.nran >= 3u && !m.st.Vm[1].JobBroken); /* as before this change */
+    part_ran("H7 part of the submit ran", FALSE, 0u, 0);
+    CHECK(m.loses == 0u && m.halts == 0u && m.st.Vm[1].JobBroken && !m.st.Vm[2].JobBroken);
+    CHECK(m.completed == 1u && m.cancelled == 0u && m.nran == 4u && m.ran[3] == 4u);
+    retire(); CHECK(TOLD(1u, 2u, 3u, 4u));
+    /* Where the refusal could not finish the frame, the rest runs. */
+    part_ran("H7 retirement not proven", FALSE, 1u, 0);
+    CHECK(m.loses == 0u && m.nran == 4u && m.ran[3] == 3u && !m.st.Vm[1].JobBroken);
+    part_ran("H7 target moved", TRUE, 0u, 0);
+    CHECK(m.loses == 0u && m.nran == 4u && m.ran[3] == 3u && !m.st.Vm[1].JobBroken);
+    part_ran("H7 queue dropped with the program", FALSE, 0u, 1);
+    CHECK(m.loses == 0u && m.cancelled == 0u && m.nran == 4u && m.ran[3] == 3u && !m.st.Vm[1].JobBroken);
     begin("H7 write set given back"); vm(1u, 0u); warm(1u, 1u); take_page(0u); queue(1u, 2u, TRUE, &w);
     for (unsigned n = 0u; n < 300u && m.st.PendingCount != 0u; n++)
         poll(1u);
@@ -482,9 +550,100 @@ static void h11(void)
     CHECK(m.loses == 1u);
 }
 
+/* The state a cold restart leaves: no job, but the programs still know the page. */
+static void cold(void)
+{
+    m.st.SharedJob = NULL;
+    m.st.SharedJobOwner = m.st.ActiveSlot = 0u;
+    for (ULONG v = 1u; v < AGXW_G17R_SLOTS; v++) {
+        m.st.Vm[v].Job = NULL;
+        m.st.Vm[v].RanFenceValid = FALSE;
+    }
+}
+static void h12(void)
+{
+    AGXW_PRIMARY_WRITE_SET w = {FALSE};
+    unsigned n;
+
+    begin("H12 first command waits"); vm(1u, 0u); warm(1u, 1u); cold(); take_page(0u);
+    CHECK(submit_holds(&m.st, &m.st.Vm[1], 1u, 2u));
+    queue(1u, 2u, TRUE, NULL); poll(1u); poll(1u);
+    CHECK(m.nran == 1u && m.opens == 0u && m.st.HelperHolds == 1 && m.st.FastPollNeeded == 2);
+    CHECK(AgxwG17RenderProcessHeldLocked(&m.adapter, &m.process[0])); /* the update that gives it back may pass */
+    give_page(0u); poll(1u);
+    CHECK(m.opens == 1u && m.nran == 2u && m.ran[1] == 2u && m.replays == 1u && m.no_job == 0u && m.halts == 0u);
+    retire(); queue(1u, 3u, TRUE, NULL); poll(1u);
+    CHECK(m.opens == 1u && m.nran == 3u && m.replays == 1u && m.loses == 0u);
+    retire(); CHECK(TOLD(1u, 2u, 3u));
+
+    begin("H12 not held"); vm(1u, 0u); warm(1u, 1u); cold();
+    CHECK(!submit_holds(&m.st, &m.st.Vm[1], 1u, 2u));   /* the page is there: the submit opens the job */
+    take_page(0u); m.st.PendingQueue = NULL;
+    CHECK(!submit_holds(&m.st, &m.st.Vm[1], 1u, 2u));   /* no open got as far as the queue */
+    m.st.PendingQueue = m.queue; m.st.HelperHoldMs = 0u;
+    CHECK(!submit_holds(&m.st, &m.st.Vm[1], 1u, 2u));
+
+    begin("H12 page never comes"); vm(1u, 0u); vm(2u, 1u); warm(1u, 1u); warm(2u, 2u); cold(); take_page(0u);
+    queue(1u, 3u, TRUE, &w); queue(2u, 4u, TRUE, NULL);
+    for (n = 0u; n < 300u && m.st.PendingCount != 0u; n++)
+        poll(1u);
+    CHECK(n <= AGXW_G17R_HELPER_HOLD_MS + 2u && m.st.HelperHoldExpired == 1 && m.st.Vm[1].JobBroken);
+    CHECK(m.opens == 1u && m.st.SharedJobOwner == 2u && m.nran == 3u && m.ran[2] == 4u); /* the other program's job */
+    CHECK(m.halts == 0u && m.loses == 0u && m.no_job == 0u && !m.st.Vm[2].JobBroken);
+    retire(); CHECK(TOLD(1u, 2u, 3u, 4u));
+
+    begin("H12 open refused"); vm(1u, 0u); vm(2u, 1u); warm(1u, 1u); warm(2u, 2u); cold(); take_page(0u);
+    m.open_refused = 1u;
+    queue(1u, 3u, FALSE, NULL); queue(1u, 3u, TRUE, &w); queue(2u, 4u, TRUE, NULL); poll(1u);
+    give_page(0u); poll(1u);
+    CHECK(m.opens == 2u && m.st.SharedJobOwner == 2u && m.st.Vm[1].JobBroken && !m.st.Vm[2].JobBroken && m.loses == 0u);
+    CHECK(m.nran == 3u && m.ran[2] == 4u && m.no_job == 0u);
+    retire(); CHECK(TOLD(1u, 2u, 3u, 4u));
+
+    begin("H12 target moved"); vm(1u, 0u); vm(2u, 1u); vm(3u, 2u); warm(1u, 1u); warm(2u, 2u); cold(); take_page(0u);
+    w = (AGXW_PRIMARY_WRITE_SET){FALSE, TRUE};
+    queue(1u, 3u, TRUE, &w); poll(1u);
+    m.st.Vm[3].Redirected = TRUE; queue(3u, 4u, TRUE, NULL); queue(2u, 5u, TRUE, NULL);
+    give_page(0u); poll(1u);
+    CHECK(m.opens == 1u && m.st.SharedJobOwner == 2u && m.nran == 3u && m.ran[2] == 5u && m.loses == 0u);
+    CHECK(m.st.Vm[1].JobBroken && m.st.Vm[3].JobBroken && !m.st.Vm[2].JobBroken);
+    retire(); CHECK(TOLD(1u, 2u, 3u, 4u, 5u));
+    w = (AGXW_PRIMARY_WRITE_SET){FALSE, FALSE};
+
+    begin("H12 open loses the GPU"); vm(1u, 0u); warm(1u, 1u); cold(); take_page(0u);
+    m.open_lost = 1u;
+    queue(1u, 2u, TRUE, &w); poll(1u); give_page(0u); poll(1u);
+    CHECK(m.opens == 1u && m.loses == 1u && m.nran == 1u && m.st.PendingCount == 0u && m.st.FastPollNeeded == 0);
+    CHECK(m.st.Fences.count == 2u && m.st.Fences.entries[(m.st.Fences.head + 1u) % AGXW_VM_G17_FENCES].state ==
+                                         AGXW_VM_G17_FENCE_FAULTED); /* reported, never as done */
+
+    begin("H12 dropped while held without job"); vm(1u, 0u); vm(2u, 1u); warm(1u, 1u); warm(2u, 2u); cold();
+    take_page(0u); queue(1u, 3u, TRUE, NULL); queue(2u, 4u, TRUE, NULL); poll(1u);
+    CHECK(m.st.Vm[1].Job == NULL && m.st.Vm[1].PendingCount == 1u);
+    AgxwG17RenderNoteDroppedLocked(&m.adapter, &m.process[0], 0u, STATUS_INVALID_PARAMETER, 0u, 1);
+    CHECK(m.loses == 0u && m.opens == 0u && m.st.Vm[1].JobBroken && !m.st.Vm[2].JobBroken);
+    give_page(0u); poll(1u);
+    CHECK(m.opens == 1u && m.st.SharedJobOwner == 2u && m.nran == 3u && m.ran[2] == 4u && m.loses == 0u);
+    retire(); CHECK(TOLD(1u, 2u, 3u, 4u));
+
+    begin("H12 dropped behind hold without job"); vm(1u, 0u); vm(2u, 1u); warm(1u, 1u); warm(2u, 2u); cold();
+    take_page(0u); queue(1u, 3u, TRUE, NULL); queue(2u, 4u, TRUE, NULL); poll(1u);
+    CHECK(m.st.Vm[2].Job == NULL && m.st.Vm[2].PendingCount == 1u);
+    AgxwG17RenderNoteDroppedLocked(&m.adapter, &m.process[1], 0u, STATUS_INVALID_PARAMETER, 0u, 1);
+    CHECK(m.loses == 1u && m.st.PendingCount == 0u && m.opens == 0u);
+}
+static void h13(void)
+{
+    begin("H13 device goes away"); vm(1u, 0u); vm(2u, 1u); warm(1u, 1u); warm(2u, 2u); cold(); take_page(0u);
+    queue(1u, 3u, TRUE, NULL); poll(1u);
+    CHECK(AgxwG17rWaitIdleLocked(&m.st, 1u, 1000u));
+    CHECK(m.st.HelperHoldExpired == 1 && m.opens == 0u && m.loses == 0u && m.halts == 0u);
+    CHECK(AgxwG17rWaitIdleLocked(&m.st, 2u, 1000u));    /* nothing queued: at once, without a job */
+}
+
 int main(void)
 {
-    h1(); h1_submit(); h2(); h3(); h4(); h5(); h6(); h7(); h8(); h9(); h10(); h11();
+    h1(); h1_submit(); h2(); h3(); h4(); h5(); h6(); h7(); h8(); h9(); h10(); h11(); h12(); h13();
     printf("%u checks, %u failed\n", checks, failed);
     return failed != 0u;
 }

@@ -151,8 +151,8 @@ def source_checks(texts):
             job_creators <= {'job', 'r->Job'},
         'the boot probe (G17.c job runs) is entered only in AGXW_START_MODE_G17_BOOT_PROBE, which never publishes an adapter':
             probe_guard and callers(graph, 'AgxwG17StartDevice') == ['AgxwStartDevice'],
-        'job open and rebind are reached only from AgxwG17RenderSubmitLocked':
-            callers(graph, 'AgxwG17rOpenJob') == ['AgxwG17RenderSubmitLocked'] and
+        'job open and rebind are reached only from AgxwG17RenderSubmitLocked, and the open from the drain of what it queued':
+            callers(graph, 'AgxwG17rOpenJob') == ['AgxwG17RenderSubmitLocked', 'AgxwG17rDrainPendingLocked'] and
             set(callers(graph, 'AgxwG17rRebindJob')) <= {'AgxwG17RenderSubmitLocked'},
         'present, paging and the legacy render DDI cannot reach the gate or the job core':
             all(not v for v in reach.values()),
