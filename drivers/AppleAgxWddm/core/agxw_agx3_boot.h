@@ -763,6 +763,9 @@ struct agxw_g17_boot {
     uint32_t default_pstate_cap_c;      /* RegionC default P-state cap C (x100) */
     uint32_t current_max_power_mw;      /* active thermal power cap (mW) */
     uint32_t current_pstate_cap;        /* active thermal P-state cap (x100) */
+    uint32_t power_target_own_mw;       /* the firmware's own power target, while ours is in force */
+    uint32_t power_target_last_mw;      /* the last one written; 0: none, or the write is owed */
+    uint8_t power_target_engaged;
     uint32_t special_ch0_logged;        /* rotating slot index for non-stamp ch0 events */
     uint32_t tvb_grow_replies;          /* DeviceControlOp::TvbGrowReply (0x08) sent */
     /* Opaque G15C 26B123 boot/initdata runtime state (allocated by
@@ -1477,6 +1480,13 @@ void agxw_g17_boot_set_ta_progress(struct agxw_g17_boot *boot);
 int agxw_g17_boot_set_effort(struct agxw_g17_boot *boot, uint32_t effort);
 int agxw_g17_boot_set_pstate_cap(struct agxw_g17_boot *boot, uint32_t cap_x100,
                                  uint32_t power_cap_mw);
+
+/* The GPU's highest power for Low Power Mode or a weak charger, in mW; 0 gives the firmware its own
+ * target back. The firmware regulates to this target quickly, unlike Region C's budget above, which is
+ * a slow average for heat. Nothing is written until a target below the firmware's own is wanted.
+ * takes: this firmware has such a target, so a cap will be followed. */
+int agxw_g17_boot_takes_power_target(const struct agxw_g17_boot *boot);
+int agxw_g17_boot_set_power_target(struct agxw_g17_boot *boot, uint32_t cap_mw);
 
 /* Live 25G76 HwDataA telemetry read from shared object 3 (read-only). */
 struct agxw_g17_perf_snapshot {

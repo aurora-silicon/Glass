@@ -5779,6 +5779,7 @@ VOID AgxwG17SessionPmcCounters(PAGXW_ADAPTER Adapter, ULONG *Raised, LONG *Statu
 /* AppleCpuFreqPep's memory speed floor (include/AppleMemoryFloorInterface.h): work is about to be
  * given to the GPU, or the last of it has ended. Under the render session's DeviceLock. */
 VOID AgxwG17SessionReportWork(PAGXW_ADAPTER Adapter, BOOLEAN Working);
+VOID AgxwG17SessionFollowPowerCap(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17SessionReadPerf(PAGXW_ADAPTER Adapter, struct agxw_g17_perf_snapshot *Out);
 BOOLEAN AgxwG17RenderVmBusyLocked(PAGXW_ADAPTER Adapter, uint32_t VmId);
 /* G15H teardown evidence (DestroyDevice, PASSIVE). BusyAtEntry: the VM had
