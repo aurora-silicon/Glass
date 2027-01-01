@@ -37,7 +37,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderString%
-DriverVer   = 01/01/2027,0.1.997.1
+DriverVer   = 01/01/2027,0.1.998.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -118,6 +118,7 @@ AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
 AddReg = AppleAgxWddm_Security_AddReg
 
 [AppleAgxWddm_Unified_Settings]
+HKR,,AgxwRuntimeDeviceBridge,%REG_DWORD_NOCLOBBER%,0x4631334a
 HKR,, AgxwStartMode, %REG_DWORD%, 2
 HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 0xFFFFFFFF
 HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11,AuroraD3D11,AuroraD3D12
@@ -169,6 +170,7 @@ HKR,,RenderOnlyAdapter
 HKR,,UserModeDListDriverName
 
 [AppleAgxWddm_Tunables]
+HKR,,AgxwRuntimeDeviceBridge,%REG_DWORD_NOCLOBBER%,0x4631334a
 HKR,,AgxwDiagnosticsLevel,0x00010001,1
 
 [AppleAgxWddm_ObsoletePostPolicy]

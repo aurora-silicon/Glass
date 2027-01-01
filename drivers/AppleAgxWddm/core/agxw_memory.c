@@ -349,6 +349,27 @@ int agxw_allocation_plan_g17_local(struct agxw_allocation_plan *plan)
     return AGXW_MEMORY_OK;
 }
 
+int agxw_allocation_plan_legacy_v6(struct agxw_allocation_plan *plan,
+                                   uint32_t gpu_generation)
+{
+    if (plan == NULL)
+        return AGXW_MEMORY_INVALID;
+
+    /* Lock2 mappings of private command, upload and readback buffers can
+     * outlive local residency. On G14, migrating them under pressure loses
+     * CPU/GPU updates. Keep the mapping in the aperture for its lifetime,
+     * preserving the requested WC/WB class rather than forcing cached DMA. */
+    if (plan->vm_private && (plan->cached ||
+                             (gpu_generation == 14u && plan->cpu_visible)))
+        return agxw_allocation_plan_restrict_aperture(plan);
+
+    /* Unlike G17, legacy v6 can back a fragmented shared spill with AGBP. */
+    int result = agxw_allocation_plan_g17_local(plan);
+    if (result == AGXW_MEMORY_OK)
+        plan->require_direct_aperture = 0u;
+    return result;
+}
+
 int agxw_standard_cpu_busy(const struct agxw_standard_ready_facts *facts, int snapshot)
 {
     /* Producer S1 (D3): the GPU's global state is no term of either form.

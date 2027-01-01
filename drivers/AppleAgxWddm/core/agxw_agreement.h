@@ -55,10 +55,9 @@ extern const char agxw_package_version_marker[];
  * (agxw_profile_context_private_validate); that refusal is an error to the
  * caller, not a crash.
  *
- * WHEN v6. The Vulkan driver chooses v6 only when the adapter identity says
- * chip 0x8142, generation 17, variant 'G' and submit_private_max_version 6;
- * the kernel reports 6 only with its primary-write contract on. Nothing else
- * is accepted on J813 (agxw_profile_submit_private_validate).
+ * WHEN v6. The Vulkan driver requires submit_private_max_version >= 6 for
+ * runtime-device mode. J813 requires v6. Legacy T6020 enables it only when
+ * AgxwRuntimeDeviceBridge is armed at adapter start; v5 stays available.
  *
  * THE BLOB. struct agxw_submit_private_v6: version 6, struct_size 32, flags
  * exactly AGXW_AGREE_V6_FLAGS, no syncs (in/out counts 0), result_allocation
@@ -203,12 +202,27 @@ _Static_assert(AGXW_J813_USC_EXEC_BASE + AGXW_J813_USC_WINDOW_SIZE <= AGXW_J813_
  *
  * The DLL admits a process to CreateDevice ONLY through AgxwFirstDrawUmd,
  * AgxwFirstDrawTest or AgxwFirstDrawAll; the process environment is never an
- * input. On any admission the DLL itself sets HONEYKRISP_RT_DEVICE=1 for that
- * process, the variable Mesa reads to choose its runtime-device bridge.
+ * input. The DLL sets HONEYKRISP_RT_DEVICE=1 for unified adapters and for
+ * NTAS0024 only with the AgxwRuntimeDeviceBridge driver-key switch.
  * ------------------------------------------------------------------------- */
 #define AGXW_AGREE_SWITCH_ON 0x4631334Au /* 'J13F' */
 #define AGXW_AGREE_TEST_IMAGE "aurora-offscreen-test.exe"
 #define AGXW_AGREE_GEARS_IMAGE "aurora-gears-test.exe"
+
+/* Only the legacy measured-identity path uses this policy. Unified adapters
+ * negotiate separately at session start, even for the same chip. */
+static inline uint32_t
+agxw_legacy_submit_version(const struct agxw_adapter_identity *id,
+                           uint32_t bridge_switch)
+{
+    if (id->gpu_generation == AGXW_T6000_GPU_GENERATION ||
+        (bridge_switch == AGXW_AGREE_SWITCH_ON &&
+         id->chip_id == AGXW_J414S_CHIP_ID &&
+         id->gpu_generation == AGXW_J414S_GPU_GENERATION &&
+         id->gpu_variant == AGXW_J414S_GPU_VARIANT))
+        return AGXW_SUBMIT_PRIVATE_VERSION_V6;
+    return AGXW_SUBMIT_PRIVATE_VERSION_V5;
+}
 
 /* ---------------------------------------------------------------------------
  * 6. What the kernel may refuse.
