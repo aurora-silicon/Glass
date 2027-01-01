@@ -2,6 +2,8 @@
 #include "AppleBcmBluetooth.h"
 #include "AppleBcmBtHfpAcx.h"
 #include "../../common/adt/AppleAdtWin.h"
+#define APPLE_WIFI_COMMON_MAC_ONLY 1
+#include "../AppleWifiCommon/WifiCountryWin.h"
 
 #if defined(_M_ARM64) || defined(__aarch64__)
 #include <intrin.h>
@@ -5379,7 +5381,82 @@ AppleBcmBtRunHciInit(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
                       AppleBcmBtIsPlaceholderBdAddr(
                           (const uint8_t *)Context->BdAddr,
                           Context->Variant != NULL ? Context->Variant->ChipId
-                                                   : APPLE_BCM_BT_CHIP_ID));
+                                                   : APPLE_BCM_BT_CHIP_ID) ||
+                      AppleWifiMacIsBroadcomDummy(
+                          (const uint8_t *)Context->BdAddr));
+        if (Context->BdAddrIsPlaceholder && Context->PhysicalDevice) {
+            DECLARE_CONST_UNICODE_STRING(btAddrName, L"BluetoothAddress");
+            UCHAR displayAddr[6] = { 0 };
+            APPLE_WIFI_MAC_SOURCE addrSource = APPLE_WIFI_MAC_SRC_NONE;
+            WDFKEY devKey = NULL;
+            NTSTATUS addrStatus;
+
+            if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(
+                    Context->Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
+                    WDF_NO_OBJECT_ATTRIBUTES, &devKey))) {
+                devKey = NULL;
+            }
+            addrStatus = AppleWifiWinResolveDeviceMac(
+                devKey, &btAddrName, TRUE, displayAddr, &addrSource);
+            if (devKey != NULL)
+                WdfRegistryClose(devKey);
+
+            if (NT_SUCCESS(addrStatus)) {
+                UCHAR hciAddr[6];
+                UCHAR setBdAddr[9];
+                UCHAR setEvent[APPLE_BCM_BT_MAX_EVENT_SIZE];
+                ULONG setEventLen = 0;
+                NTSTATUS setStatus;
+
+                /* Registry/ADT store BD_ADDR in display/network byte order;
+                 * Broadcom HCI 0xFC01 takes little-endian bdaddr_t order. */
+                AppleWifiReverseMac6(displayAddr, hciAddr);
+                setBdAddr[0] =
+                    (UCHAR)(APPLE_BCM_BT_HCI_OP_SET_BD_ADDR & 0xffu);
+                setBdAddr[1] =
+                    (UCHAR)(APPLE_BCM_BT_HCI_OP_SET_BD_ADDR >> 8);
+                setBdAddr[2] = 6u;
+                AppleBcmBtBuildSetBdAddrPayload(hciAddr, &setBdAddr[3]);
+
+                setStatus = AppleBcmBtSendHciCommand(
+                    Context, setBdAddr, sizeof(setBdAddr), setEvent,
+                    &setEventLen, TRUE);
+                if (NT_SUCCESS(setStatus) && setEventLen >= 6 &&
+                    setEvent[0] == 0x0e && setEvent[5] == 0x00) {
+                    UCHAR verifyEvent[APPLE_BCM_BT_MAX_EVENT_SIZE];
+                    ULONG verifyLen = 0;
+                    NTSTATUS verifyStatus = AppleBcmBtSendHciCommand(
+                        Context, readBdAddr, sizeof(readBdAddr), verifyEvent,
+                        &verifyLen, TRUE);
+                    if (NT_SUCCESS(verifyStatus) && verifyLen >= 12 &&
+                        verifyEvent[0] == 0x0e && verifyEvent[5] == 0x00 &&
+                        RtlEqualMemory(&verifyEvent[6], hciAddr, 6)) {
+                        RtlCopyMemory(Context->BdAddr, &verifyEvent[6], 6);
+                        Context->BdAddrIsPlaceholder = FALSE;
+                        BT_LOG(DPFLTR_INFO_LEVEL,
+                               "stage=hci-bdaddr programmed %s BD_ADDR "
+                               "%02x:%02x:%02x:%02x:%02x:%02x via 0xFC01\n",
+                               addrSource == APPLE_WIFI_MAC_SRC_REGISTRY
+                                   ? "registry"
+                                   : "live-ADT",
+                               Context->BdAddr[5], Context->BdAddr[4],
+                               Context->BdAddr[3], Context->BdAddr[2],
+                               Context->BdAddr[1], Context->BdAddr[0]);
+                    } else {
+                        BT_LOG(DPFLTR_WARNING_LEVEL,
+                               "stage=hci-bdaddr 0xFC01 readback verification "
+                               "failed (status=0x%x len=%lu)\n",
+                               verifyStatus, verifyLen);
+                    }
+                } else {
+                    BT_LOG(DPFLTR_WARNING_LEVEL,
+                           "stage=hci-bdaddr 0xFC01 Set BD_ADDR failed "
+                           "(status=0x%x hci=0x%02x)\n",
+                           setStatus,
+                           setEventLen >= 6 ? setEvent[5] : 0xffu);
+                }
+            }
+        }
         if (Context->BdAddrIsPlaceholder) {
             BT_LOG(DPFLTR_WARNING_LEVEL,
                   "stage=hci-bdaddr controller reports a firmware placeholder "
@@ -6888,20 +6965,21 @@ AppleBcmBtEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
                 AppleBcmBtEnsureMemoryDecodeEnabled(context, "d0-entry");
         if (NT_SUCCESS(presentStatus)) {
             ULONG windowMask = AppleBcmBtReadVendorWindowMask(context);
-            if (windowMask != APPLE_BCM_BT_CONFIG_WINDOW_ALL) {
+            if (context->ColdS4ResumePending ||
+                windowMask != APPLE_BCM_BT_CONFIG_WINDOW_ALL) {
                 /*
-                 * Cold S4 / D3cold PERST# cleared fn1's Broadcom vendor config
-                 * windows (0x70/0x74/0x78/0x80/0x84/0x88). Restore them early
-                 * in EvtDeviceD0Entry (before sibling fn0's post-interrupts
-                 * firmware download) while keeping BarGateClosed=1 until
-                 * AppleBcmBtColdReattachInPlace runs in
+                 * Cold S4 / Fast Startup / D3cold PERST# cleared fn1's
+                 * Broadcom vendor config windows (0x70/0x74/0x78/0x80/0x84/0x88).
+                 * Restore them early in EvtDeviceD0Entry (before sibling fn0's
+                 * post-interrupts firmware download) while keeping
+                 * BarGateClosed=1 until AppleBcmBtColdReattachInPlace runs in
                  * EvtDeviceD0EntryPostInterruptsEnabled.
                  */
                 context->ColdS4ResumePending = TRUE;
                 if (NT_SUCCESS(AppleBcmBtProgramConfigWindows(context))) {
                     BT_LOG(DPFLTR_INFO_LEVEL,
                            "stage=d0-entry restored fn1 vendor config windows "
-                           "early after S4 (old mask=0x%02lx)\n",
+                           "early after S4/FastStartup (old mask=0x%02lx)\n",
                            windowMask);
                 }
             }
@@ -7063,12 +7141,19 @@ NTSTATUS
 AppleBcmBtEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
     PAPPLE_BCM_BT_DEVICE_CONTEXT context = AppleBcmBtGetContext(Device);
+    POWER_ACTION powerAction;
+    BOOLEAN coldPowerLoss;
 
     if (context->SyntheticDevice)
         return STATUS_SUCCESS;
 
-    BT_LOG(DPFLTR_INFO_LEVEL, "stage=d0-exit target=%d closing BAR gate\n",
-           (int)TargetState);
+    powerAction = WdfDeviceGetSystemPowerAction(Device);
+    coldPowerLoss = (BOOLEAN)(powerAction == PowerActionHibernate ||
+                              powerAction == PowerActionShutdownOff);
+
+    BT_LOG(DPFLTR_INFO_LEVEL,
+           "stage=d0-exit target=%d powerAction=%d cold=%u closing BAR gate\n",
+           (int)TargetState, (int)powerAction, (ULONG)coldPowerLoss);
     context->TransportReady = FALSE;
     InterlockedExchange(&context->ScoRoutingConfigured, 0);
     if (TargetState == WdfPowerDeviceD3Final)
@@ -7081,8 +7166,15 @@ AppleBcmBtEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     AppleBcmBtStopBthxIo(context);
     InterlockedExchange(&context->BarGateClosed, 1);
     context->VendorWindowsProgrammed = FALSE;
-    if (TargetState != WdfPowerDeviceD3Final)
+    if (TargetState != WdfPowerDeviceD3Final) {
         context->SuspendedByD0Exit = TRUE;
+        /* Fast Startup (PowerActionShutdownOff) and Hibernate both remove
+         * power after saving memory; force cold re-attach on D0 re-entry
+         * instead of probing for warm RTI liveness. */
+        context->ColdS4ResumePending = coldPowerLoss;
+    } else {
+        context->ColdS4ResumePending = FALSE;
+    }
     return STATUS_SUCCESS;
 }
 

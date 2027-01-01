@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleBcmWifi.h"
 #include "AppleBcmWifiSignedBoot.h"
+#include "../AppleWifiCommon/WifiCountryWin.h"
 
 /*
  * BCryptGenRandom() is the seed source for the 0x100-byte random rTLV
@@ -7297,18 +7298,19 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
             }
             if (!hasMacAddr) {
                 static const char hexDigits[] = "0123456789abcdef";
-                static const UCHAR zeroMac[6] = {0};
-                static const UCHAR bcastMac[6] = {0xff, 0xff, 0xff,
-                                                  0xff, 0xff, 0xff};
                 UCHAR mac[6] = {0};
                 ULONG macMalformed = 0;
                 BOOLEAN haveMac = FALSE;
 
                 if (AppleBcmWifiHwReadParameterBinaryExact(
                         L"ProvisionedMacAddress", mac, 6u, &macMalformed) &&
-                    (mac[0] & 1u) == 0u &&
-                    !RtlEqualMemory(mac, zeroMac, 6u) &&
-                    !RtlEqualMemory(mac, bcastMac, 6u)) {
+                    AppleWifiMacIsValidUnicast(mac)) {
+                    haveMac = TRUE;
+                } else if (AppleWifiWinReadLiveAdtWifiMac(mac)) {
+                    HW_LOG(DPFLTR_INFO_LEVEL,
+                           "NVRAM: using live ADT Wi-Fi MAC "
+                           "%02x:%02x:%02x:%02x:%02x:%02x\n",
+                           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
                     haveMac = TRUE;
                 } else if (NT_SUCCESS(BCryptGenRandom(
                                NULL, mac, 6u,

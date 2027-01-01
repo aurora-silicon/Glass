@@ -1392,15 +1392,6 @@ NTSTATUS WifiRelease(WDFDEVICE Device, WDFCMRESLIST Resources) {
     WifiStopMark(w, NT_SUCCESS(status) ? 0x24 : 0x25);
     return status;
 }
-static NTSTATUS WifiReadInitBinary(PWDFDEVICE_INIT Init, PCUNICODE_STRING Name, PVOID Value, ULONG Length) {
-    WDFKEY key; ULONG length, type; NTSTATUS status;
-    status = WdfFdoInitOpenRegistryKey(Init, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key);
-    if (!NT_SUCCESS(status)) return status;
-    status = WdfRegistryQueryValue(key, Name, Length, Value, &length, &type);
-    WdfRegistryClose(key);
-    if (!NT_SUCCESS(status)) return status;
-    return type == REG_BINARY && length == Length ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
-}
 static NTSTATUS WifiAddSteps(WDFDRIVER Driver, PWDFDEVICE_INIT Init, ULONG *Step, WDFDEVICE *Created) {
     static const GUID control = CEN_WIFI_INTERFACE_GUID;
     DECLARE_CONST_UNICODE_STRING(addressName, L"WifiAddress");
@@ -1413,16 +1404,24 @@ static NTSTATUS WifiAddSteps(WDFDRIVER Driver, PWDFDEVICE_INIT Init, ULONG *Step
     BOOLEAN countryValid = FALSE, countryPinned = FALSE;
     enum apple_wifi_country_source countrySource = APPLE_WIFI_COUNTRY_SRC_NONE;
     UNREFERENCED_PARAMETER(Driver);
-    /* Validate provisioned WifiAddress BEFORE attaching NetAdapterCx/WifiCx so a
-     * missing address on first enumeration fails AddDevice cleanly instead of
-     * tearing down a WDFDEVICE with WifiCx attached prior to
-     * WifiDeviceInitialize (which faults WifiCx.sys on cleanup). */
-    *Step = 1; status = WifiReadInitBinary(Init, &addressName, address, sizeof(address));
-    if (!NT_SUCCESS(status)) return status;
-    if (!(address[0] | address[1] | address[2] | address[3] | address[4] | address[5]) ||
-        (address[0] & address[1] & address[2] & address[3] & address[4] & address[5]) == 0xff ||
-        (address[0] & 1))
-        return STATUS_INVALID_PARAMETER;
+    /* Resolve Wi-Fi MAC BEFORE attaching NetAdapterCx/WifiCx so a missing
+     * address fails AddDevice cleanly instead of tearing down a WDFDEVICE with
+     * WifiCx attached prior to WifiDeviceInitialize (which faults WifiCx.sys).
+     * Precedence: registry WifiAddress -> live ADT (/arm-io/wlan or
+     * /chosen/mac-address-wifi0) -> fail closed. */
+    *Step = 1;
+    {
+        WDFKEY devKey = NULL;
+        APPLE_WIFI_MAC_SOURCE macSource = APPLE_WIFI_MAC_SRC_NONE;
+        if (!NT_SUCCESS(WdfFdoInitOpenRegistryKey(Init, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
+                                                  WDF_NO_OBJECT_ATTRIBUTES, &devKey))) {
+            devKey = NULL;
+        }
+        status = AppleWifiWinResolveDeviceMac(devKey, &addressName, FALSE, address, &macSource);
+        if (devKey != NULL)
+            WdfRegistryClose(devKey);
+        if (!NT_SUCCESS(status)) return status;
+    }
     /* Step 2: resolve regulatory country.
      *   1. Explicit WifiCountry (REG_BINARY 2/3B or REG_SZ 2 chars) -> pinned.
      *      An explicitly present but malformed/placeholder value is refused.

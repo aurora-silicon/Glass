@@ -204,9 +204,13 @@ static int ResetHeld(void *Context) {
        ReadPcie(b,CEN_ECAM,3,0x18,4,&v) || (v&0xffffff))return -1;
     b->ResetStep=2;
     /* Reject any inherited stream. Never clear a mapping to force a reset. */
-    if(ReadCore(b,CEN_DART,0,0x200,&v) || (v&1) ||
-       ReadCore(b,CEN_DART,0,0x80,&v) || (v&0x80000000u) ||
-       ReadCore(b,CEN_DART,0,12,&v))return -1;
+    {
+        uint32_t p3=0;
+        if(ReadCore(b,CEN_DART,0,8,&p3) ||
+           ReadCore(b,CEN_DART,0,0x200,&v) || (v&1) ||
+           ((p3&0xffffu)<0x300u && (ReadCore(b,CEN_DART,0,0x80,&v) || (v&0x80000000u))) ||
+           ReadCore(b,CEN_DART,0,12,&v))return -1;
+    }
     streams=v&511u;
     if(!streams || streams>256)return -1;
     for(sid=0;sid<streams;sid++)
@@ -380,6 +384,9 @@ static NTSTATUS LoadFirmware(BUS_CONTEXT *b) {
         {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j813-ftab.bin",0x24},
         {L"\\SystemRoot\\System32\\drivers\\AppleN1-25G76.ftab",0x24},
     };
+    static const FTAB_PATH t8152Paths[1]={
+        {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j804-ftab.bin",0x22},
+    };
     static const FTAB_PATH t6050Paths[8]={
         {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j714s-ftab.bin",0x22},
         {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\j716s-ftab.bin",0x22},
@@ -391,11 +398,11 @@ static NTSTATUS LoadFirmware(BUS_CONTEXT *b) {
         {L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\k116c-ftab.bin",0x22},
     };
     BOOLEAN isT605x=(b->ChipId==0x6050u || b->ChipId==0x6051u);
-    const FTAB_PATH *paths=isT605x?t6050Paths:(b->Pcie.t8152?NULL:j813Paths);
-    ULONG pathCount=isT605x?RTL_NUMBER_OF(t6050Paths):(b->Pcie.t8152?0u:RTL_NUMBER_OF(j813Paths));
+    const FTAB_PATH *paths=isT605x?t6050Paths:(b->Pcie.t8152?t8152Paths:j813Paths);
+    ULONG pathCount=isT605x?RTL_NUMBER_OF(t6050Paths):(b->Pcie.t8152?RTL_NUMBER_OF(t8152Paths):RTL_NUMBER_OF(j813Paths));
     WDFKEY key;ULONG length=0,type=0,i,adtBoardId=0;
     NTSTATUS status,lastStatus=STATUS_OBJECT_NAME_NOT_FOUND;
-    b->BoardId=(isT605x || b->Pcie.t8152)?0x22:0x24;
+    b->BoardId=(b->ChipId==0x8142u)?0x24:0x22;
     BusReadLiveAdtIdentity(b,&adtBoardId);
     status=WdfDeviceOpenRegistryKey(b->Device,PLUGPLAY_REGKEY_DEVICE,KEY_READ,WDF_NO_OBJECT_ATTRIBUTES,&key);
     if(!NT_SUCCESS(status))return status;
@@ -405,9 +412,10 @@ static NTSTATUS LoadFirmware(BUS_CONTEXT *b) {
         static const WCHAR kPrefix[]=L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\centauri\\";
         static const WCHAR kSuffix[]=L"-ftab.bin";
         WCHAR dynPath[160];size_t pos=0,k;
-        ULONG dynBoardId=adtBoardId?adtBoardId:b->BoardId;
-        if(b->ChipId==0x8142u && dynBoardId!=0x24u && dynBoardId!=0x26u)
-            dynBoardId=(b->TargetType[0]=='j' && b->TargetType[1]=='8' && b->TargetType[2]=='1' && b->TargetType[3]=='5')?0x26u:0x24u;
+        ULONG dynBoardId=(adtBoardId!=0u && adtBoardId<=0xffu)?adtBoardId:b->BoardId;
+        if(adtBoardId==0u && b->ChipId==0x8142u &&
+           b->TargetType[0]=='j' && b->TargetType[1]=='8' && b->TargetType[2]=='1' && b->TargetType[3]=='5')
+            dynBoardId=0x26u;
         for(k=0;kPrefix[k]!=L'\0' && pos+1<RTL_NUMBER_OF(dynPath);k++)dynPath[pos++]=kPrefix[k];
         for(k=0;b->TargetType[k]!='\0' && pos+1<RTL_NUMBER_OF(dynPath);k++)dynPath[pos++]=(WCHAR)(unsigned char)b->TargetType[k];
         for(k=0;kSuffix[k]!=L'\0' && pos+1<RTL_NUMBER_OF(dynPath);k++)dynPath[pos++]=kSuffix[k];
@@ -417,7 +425,7 @@ static NTSTATUS LoadFirmware(BUS_CONTEXT *b) {
         if(status!=STATUS_OBJECT_NAME_NOT_FOUND)lastStatus=status;
     }
     for(i=0;i<pathCount;i++) {
-        ULONG candidateBoardId=(isT605x && adtBoardId!=0u)?adtBoardId:paths[i].BoardId;
+        ULONG candidateBoardId=(adtBoardId!=0u && adtBoardId<=0xffu)?adtBoardId:paths[i].BoardId;
         status=TryLoadFirmwarePath(b,paths[i].Path,candidateBoardId);
         if(NT_SUCCESS(status))return STATUS_SUCCESS;
         if(status!=STATUS_OBJECT_NAME_NOT_FOUND || lastStatus==STATUS_OBJECT_NAME_NOT_FOUND)lastStatus=status;
@@ -855,11 +863,24 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
         memCount++;
     }
     if(memCount!=6u)return STATUS_DEVICE_CONFIGURATION_ERROR;
-#if defined(_M_ARM64)
+    (void)Bases;
     {
         APPLE_CENTAURI_ADT_WINDOWS adtWin;
         uint32_t outChip=0u,outBoard=0u,outIsT8152=0u;
+#if defined(_M_ARM64)
         BusReadLiveAdtN1Windows(&adtWin);
+#else
+        RtlZeroMemory(&adtWin,sizeof(adtWin));
+        {
+            ULONG adtChip=BusDetectAdtChipId();
+            if(adtChip!=0u) {
+                adtWin.Valid=1u;
+                adtWin.ChipId=adtChip;
+                adtWin.IsGen3Apcie=(adtChip==0x8152u)?1u:0u;
+                adtWin.HasLiveWindows=0u;
+            }
+        }
+#endif
         if(!AppleCentauriValidateCrsWindows(crsBases,(const uint32_t *)crsLens,memCount,
                                             adtWin.Valid?&adtWin:NULL,
                                             b->WindowBases,&outChip,&outBoard,&outIsT8152))
@@ -868,80 +889,8 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
         b->Pcie.t8152=outIsT8152;
         config.chip=outChip;
         config.board=outBoard;
+        if(outIsT8152!=0u)config.profile|=CEN_CORE_PROFILE_GEN3;
     }
-#else
-    {
-        typedef struct {
-            ULONG ChipId;
-            ULONG DefaultBoardId;
-            unsigned IsT8152;
-            UINT64 Bases[6];
-            UINT64 PadRangeStart;
-            UINT64 PadRangeEnd;
-        } BUS_MMIO_PROFILE;
-        static const BUS_MMIO_PROFILE kProfiles[3]={
-            {0x8142u,0x24u,0u,{0x1cb0000000ULL,0x488000000ULL,0x488028000ULL,0x48f010000ULL,0x39a000300ULL,0xb80000000ULL},0ULL,0ULL},
-            {0x8152u,0x22u,1u,{0x1cb0000000ULL,0x388000000ULL,0x388028000ULL,0x38f010000ULL,0ULL,0xb80000000ULL},0x31a000000ULL,0x31a044000ULL},
-            {0x6050u,0x22u,0u,{0x1cb0000000ULL,0x410000000ULL,0x410028000ULL,0x417010000ULL,0ULL,0xb80000000ULL},0x29c000000ULL,0x29c044000ULL},
-        };
-        ULONG j,p,seenFallback=0u,adtChip=0u,chosenProfile=3u;
-        UINT64 slotBases[6]={0,0,0,0,0,0};
-        for(i=0;i<6;i++) {
-            BOOLEAN matchedSize=FALSE;
-            for(j=0;j<6;j++) {
-                if(crsLens[i]==Sizes[j]) {
-                    UINT64 alignMask=(j==4)?3ULL:0xfffULL;
-                    if((seenFallback&(1u<<j))!=0u || crsBases[i]<0x100000000ULL ||
-                       (crsBases[i]&alignMask)!=0ULL || crsBases[i]>UINT64_MAX-(UINT64)crsLens[i])
-                        return STATUS_DEVICE_CONFIGURATION_ERROR;
-                    seenFallback|=1u<<j;
-                    slotBases[j]=crsBases[i];
-                    matchedSize=TRUE;
-                    break;
-                }
-            }
-            if(!matchedSize)return STATUS_DEVICE_CONFIGURATION_ERROR;
-        }
-        if(seenFallback!=0x3fu)return STATUS_DEVICE_CONFIGURATION_ERROR;
-        for(i=0;i<6;i++) {
-            UINT64 endI=slotBases[i]+(UINT64)Sizes[i];
-            for(j=i+1;j<6;j++) {
-                UINT64 endJ=slotBases[j]+(UINT64)Sizes[j];
-                if(slotBases[i]<endJ && slotBases[j]<endI)
-                    return STATUS_DEVICE_CONFIGURATION_ERROR;
-            }
-        }
-        for(p=0;p<3;p++) {
-            BOOLEAN match=TRUE;
-            for(j=0;j<6;j++) {
-                BOOLEAN hit=(j==4 && kProfiles[p].PadRangeEnd!=0ULL)
-                    ? (slotBases[4]>=kProfiles[p].PadRangeStart && slotBases[4]<kProfiles[p].PadRangeEnd)
-                    : (slotBases[j]==kProfiles[p].Bases[j]);
-                if(!hit){match=FALSE;break;}
-            }
-            if(match){chosenProfile=p;break;}
-        }
-        adtChip=BusDetectAdtChipId();
-        if(chosenProfile<3u) {
-            for(j=0;j<6;j++)b->WindowBases[j]=slotBases[j];
-            b->Pcie.t8152=kProfiles[chosenProfile].IsT8152;
-            b->ChipId=kProfiles[chosenProfile].ChipId;
-            if(b->ChipId==0x6050u && adtChip==0x6051u)b->ChipId=0x6051u;
-            config.chip=b->ChipId;
-            config.board=kProfiles[chosenProfile].DefaultBoardId;
-        } else {
-            BOOLEAN n1Capable=(adtChip==0x8142u ||
-                               (adtChip>=0x8152u && adtChip<=0x8fffu) ||
-                               (adtChip>=0x6050u && adtChip<=0x6fffu));
-            if(!n1Capable)return STATUS_DEVICE_CONFIGURATION_ERROR;
-            for(j=0;j<6;j++)b->WindowBases[j]=slotBases[j];
-            b->Pcie.t8152=(adtChip==0x8152u)?1u:0u;
-            b->ChipId=adtChip;
-            config.chip=b->ChipId;
-            config.board=(adtChip==0x8142u)?0x24u:0x22u;
-        }
-    }
-#endif
     status=LoadFirmware(b);if(!NT_SUCCESS(status)){Unmap(b);return status;}
     config.board=b->BoardId;
     config.fw_rev=FirmwareRevision(b->Firmware,b->FirmwareLength);
@@ -961,10 +910,11 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
             uint32_t info[4]={0};
             BOOLEAN unavailable=FALSE;
             int r=TryRelink(b,info,&unavailable);
-            if(unavailable && b->ChipId==0x8142u && !b->Pcie.t8152 &&
-               (b->BoardId==0x24u || b->BoardId==0x26u) &&
-               RtlEqualMemory(b->WindowBases,Bases,sizeof(Bases))) {
+            if(unavailable && AppleCentauriIsN1CapableChipId(b->ChipId) &&
+               AppleCentauriValidateSixWindowGeometry(b->WindowBases)) {
                 /* A completed EL2 failure or exhausted budget cannot enter here.
+                 * Rely on ADT-validated WindowBases and AppleSmcGpio's own ADT
+                 * function-reset check instead of a J813-only MMIO table.
                  * Do not issue a second relink on the same clamped start. */
                 io.relink=NULL;
                 b->Pcie.reset_held=ResetHeld;
