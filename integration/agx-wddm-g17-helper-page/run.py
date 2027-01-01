@@ -91,6 +91,8 @@ PLANTED = [
     ('H12 redirected', 'nextVm->Stale || nextVm->Redirected\n', 'nextVm->Stale\n'),
     ('H12 target', 'St->Adapter, prepPrimary != NULL ? prepPrimary : primaryWrites, TRUE);\n                if (', 'St->Adapter, NULL, TRUE);\n                if ('),
     ('H12 lost twice', 'if (InterlockedCompareExchange(&St->Lost, 0, 0) == 0)\n        {', 'if (TRUE)\n        {'),
+    ('H12 dropped', 'if (!vm->Assigned || vm->Process != Process ||\n            (!vm->Inflight && vm->PendingCount == 0u))',
+     'if (!vm->Assigned || vm->Process != Process || vm->Job == NULL ||\n            (!vm->Inflight && vm->PendingCount == 0u))'),
     ('H13', 'vm->Job == NULL && St->PendingCount == 0u)', 'vm->Job == NULL)')]
 
 

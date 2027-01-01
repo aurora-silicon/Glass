@@ -616,6 +616,21 @@ static void h12(void)
     CHECK(m.opens == 1u && m.loses == 1u && m.nran == 1u && m.st.PendingCount == 0u && m.st.FastPollNeeded == 0);
     CHECK(m.st.Fences.count == 2u && m.st.Fences.entries[(m.st.Fences.head + 1u) % AGXW_VM_G17_FENCES].state ==
                                          AGXW_VM_G17_FENCE_FAULTED); /* reported, never as done */
+
+    begin("H12 dropped while held without job"); vm(1u, 0u); vm(2u, 1u); warm(1u, 1u); warm(2u, 2u); cold();
+    take_page(0u); queue(1u, 3u, TRUE, NULL); queue(2u, 4u, TRUE, NULL); poll(1u);
+    CHECK(m.st.Vm[1].Job == NULL && m.st.Vm[1].PendingCount == 1u);
+    AgxwG17RenderNoteDroppedLocked(&m.adapter, &m.process[0], 0u, STATUS_INVALID_PARAMETER, 0u, 1);
+    CHECK(m.loses == 0u && m.opens == 0u && m.st.Vm[1].JobBroken && !m.st.Vm[2].JobBroken);
+    give_page(0u); poll(1u);
+    CHECK(m.opens == 1u && m.st.SharedJobOwner == 2u && m.nran == 3u && m.ran[2] == 4u && m.loses == 0u);
+    retire(); CHECK(TOLD(1u, 2u, 3u, 4u));
+
+    begin("H12 dropped behind hold without job"); vm(1u, 0u); vm(2u, 1u); warm(1u, 1u); warm(2u, 2u); cold();
+    take_page(0u); queue(1u, 3u, TRUE, NULL); queue(2u, 4u, TRUE, NULL); poll(1u);
+    CHECK(m.st.Vm[2].Job == NULL && m.st.Vm[2].PendingCount == 1u);
+    AgxwG17RenderNoteDroppedLocked(&m.adapter, &m.process[1], 0u, STATUS_INVALID_PARAMETER, 0u, 1);
+    CHECK(m.loses == 1u && m.st.PendingCount == 0u && m.opens == 0u);
 }
 static void h13(void)
 {

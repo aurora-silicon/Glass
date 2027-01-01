@@ -11056,7 +11056,7 @@ VOID AgxwG17RenderNoteDroppedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG
         AGXW_G17R_VM *vm = &st->Vm[v];
         struct agxw_vm_g17_fence *f;
 
-        if (!vm->Assigned || vm->Process != Process || vm->Job == NULL ||
+        if (!vm->Assigned || vm->Process != Process ||
             (!vm->Inflight && vm->PendingCount == 0u))
             continue;
         /* Queued behind a held head, nothing of it is with the firmware: the
