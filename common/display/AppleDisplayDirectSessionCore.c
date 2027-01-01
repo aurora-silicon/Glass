@@ -2064,10 +2064,99 @@ int asi_direct_session_present_scanout(struct asi_direct_session *session,
                                      uint32_t nits,
                                      struct asi_direct_swap_result *result)
 {
+    return asi_direct_session_present_layers(session, fb, NULL, nits, result);
+}
+
+/* DCP blends slot 2 first, then 0, 1 and 3 on top of it. With a video the
+ * desktop has to move out of slot 2 where a board keeps it there. */
+#define VIDEO_SLOT 2u
+#define VIDEO_DESKTOP_SLOT 0u
+
+int asi_direct_session_video_supported(const struct asi_direct_session *session)
+{
+    return session != NULL && session_proto_is_v27(session) &&
+           !(session->cursor_slot_valid &&
+             (session->cursor_slot == VIDEO_SLOT ||
+              session->cursor_slot == VIDEO_DESKTOP_SLOT));
+}
+
+static int video_surface(const struct asi_direct_scanout *fb,
+                         struct asi_dcp_h17g_surface *surface)
+{
+    memset(surface, 0, sizeof(*surface));
+    switch (fb->format) {
+    case ASI_DIRECT_SCANOUT_NV12:
+        surface->format = ASI_DCP_H17G_FORMAT_NV12;
+        break;
+    case ASI_DIRECT_SCANOUT_NV12_FULL:
+        surface->format = ASI_DCP_H17G_FORMAT_NV12_FULL;
+        break;
+    case ASI_DIRECT_SCANOUT_P010:
+        surface->format = ASI_DCP_H17G_FORMAT_P010;
+        break;
+    case ASI_DIRECT_SCANOUT_P010_FULL:
+        surface->format = ASI_DCP_H17G_FORMAT_P010_FULL;
+        break;
+    default:
+        return 0;
+    }
+    surface->width = fb->width;
+    surface->height = fb->height;
+    surface->stride = fb->stride;
+    surface->mapped_size = fb->length;
+    surface->iova = fb->iova;
+    surface->chroma_offset = fb->chroma_offset;
+    surface->colorspace = (enum asi_dcp_h17g_colorspace)fb->colorspace;
+    surface->xfer_func = (enum asi_dcp_h17g_xfer_func)fb->xfer_func;
+    return 1;
+}
+
+uint64_t asi_direct_session_video_bytes(const struct asi_direct_session *session,
+                                      const struct asi_direct_scanout *fb)
+{
+    struct asi_dcp_h17g_surface surface;
+
+    if (fb == NULL || !asi_direct_session_video_supported(session) ||
+        !video_surface(fb, &surface))
+        return 0;
+    return asi_dcp_v27_h17g_surface_extent(&surface);
+}
+
+/* The plane for a video under the desktop `fb`, which DCP shows at
+ * `desktop`. Zero when DCP cannot take it. */
+static int video_plane(const struct asi_direct_session *session,
+                       const struct asi_direct_scanout *fb,
+                       const struct asi_disp_rect *desktop,
+                       const struct asi_direct_video_layer *video,
+                       struct asi_dcp_h17g_plane *plane)
+{
+    memset(plane, 0, sizeof(*plane));
+    if (!asi_direct_session_video_supported(session) || video->fb == NULL ||
+        fb->format != ASI_DIRECT_SCANOUT_BGRA8 ||
+        desktop->width != fb->width || desktop->height != fb->height ||
+        (uint64_t)video->dst.x + video->dst.width > fb->width ||
+        (uint64_t)video->dst.y + video->dst.height > fb->height ||
+        !video_surface(video->fb, &plane->surface))
+        return 0;
+    plane->present = true;
+    plane->src = video->src;
+    plane->dst = video->dst;
+    plane->dst.x += desktop->x;
+    plane->dst.y += desktop->y;
+    return asi_dcp_v27_h17g_plane_valid(plane);
+}
+
+int asi_direct_session_present_layers(struct asi_direct_session *session,
+                                    const struct asi_direct_scanout *fb,
+                                    const struct asi_direct_video_layer *video,
+                                    uint32_t nits,
+                                    struct asi_direct_swap_result *result)
+{
     struct asi_dcp_h17g_swap swap;
     struct asi_dcp_h17g_plane *plane;
     struct asi_disp_rect dst_rect;
     uint64_t bytes;
+    uint32_t desktop_slot;
     int dst_ok;
 
     if (session == NULL || fb == NULL || result == NULL)
@@ -2097,6 +2186,16 @@ int asi_direct_session_present_scanout(struct asi_direct_session *session,
         return ASI_DIRECT_SESSION_ERR_SCANOUT;
     }
     memset(&swap, 0, sizeof(swap));
+    desktop_slot = session->board->primary_slot;
+    if (video != NULL) {
+        if (!video_plane(session, fb, &dst_rect, video,
+                         &swap.planes[VIDEO_SLOT])) {
+            memset(result, 0, sizeof(*result));
+            result->status = ASI_DIRECT_SESSION_ERR_SCANOUT;
+            return ASI_DIRECT_SESSION_ERR_SCANOUT;
+        }
+        desktop_slot = VIDEO_DESKTOP_SLOT;
+    }
     /* Firmware 27.x ProMotion 120 Hz requires continuous-time swap timestamps
      * in DCP's 24 MHz timebase (Linux iomfb_template.c dcp_swap_time() /
      * dcp_swap_prev_time()). Left 0 on a 120 Hz panel, DCP completes swaps
@@ -2124,11 +2223,11 @@ int asi_direct_session_present_scanout(struct asi_direct_session *session,
         }
     }
     /* The flush plane loop's first swap after a clear (iomfb_template.c):
-     * slots 0..2 and the background updated, black behind the plane. */
-    swap.enabled = (1u << session->board->primary_slot) |
-                   ASI_DCP_H17G_BACKGROUND | 7u;
+     * slots 0..2 and the background updated, black behind the plane. This
+     * also empties the slot the desktop or a video leaves. */
+    swap.enabled = (1u << desktop_slot) | ASI_DCP_H17G_BACKGROUND | 7u;
     swap.background = ASI_DCP_H17G_BLACK;
-    plane = &swap.planes[session->board->primary_slot];
+    plane = &swap.planes[desktop_slot];
     plane->present = true;
     plane->surface.width = fb->width;
     plane->surface.height = fb->height;
@@ -2148,7 +2247,7 @@ int asi_direct_session_present_scanout(struct asi_direct_session *session,
         dst_rect.x, dst_rect.y, dst_rect.width, dst_rect.height};
     if (session->cursor_slot_valid &&
         session->cursor_slot < ASI_DCP_H17G_SURFACES &&
-        session->cursor_slot != session->board->primary_slot) {
+        session->cursor_slot != desktop_slot) {
         if (session->cursor_plane.present) {
             swap.enabled |= UINT32_C(1) << session->cursor_slot;
             swap.planes[session->cursor_slot] = session->cursor_plane;

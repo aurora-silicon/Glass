@@ -665,3 +665,78 @@ int asi_disp_scale_cursor_rect(uint32_t src_w, uint32_t src_h,
     out_panel_dst->height = h;
     return ASI_DISP_OK;
 }
+
+/* DCP's limits for one layer: see AppleDcpIomfbV26Core.h. */
+#define LAYER_MIN_PIXELS 32
+#define LAYER_MAX_UPSCALE 4
+#define LAYER_MAX_DOWNSCALE 2
+/* As wide as the scan-out library takes a surface. It also keeps the products
+ * below in 64 bits for any 32-bit rectangle. */
+#define LAYER_MAX_PIXELS 16384u
+
+/* One axis of asi_disp_video_layer_rects(). */
+static bool video_layer_axis(int64_t size, int64_t mode, int64_t src0,
+                             int64_t src1, int64_t dst0, int64_t dst1,
+                             int64_t clip0, int64_t clip1, uint32_t *src_pos,
+                             uint32_t *src_len, uint32_t *dst_pos,
+                             uint32_t *dst_len)
+{
+    const int64_t src = src1 - src0, dst = dst1 - dst0;
+    int64_t first = dst0, last = dst1, cut0, cut1;
+
+    if (src0 < 0 || src <= 0 || src1 > size || dst <= 0)
+        return false;
+    if (first < clip0)
+        first = clip0;
+    if (first < 0)
+        first = 0;
+    if (last > clip1)
+        last = clip1;
+    if (last > mode)
+        last = mode;
+    if (last - first < LAYER_MIN_PIXELS)
+        return false;
+    cut0 = (first - dst0) * src;
+    cut1 = (dst1 - last) * src;
+    if (cut0 % dst != 0 || cut1 % dst != 0)
+        return false;
+    src0 += cut0 / dst;
+    src1 -= cut1 / dst;
+    if (((src0 | src1) & 1) != 0 ||
+        last - first > (src1 - src0) * LAYER_MAX_UPSCALE ||
+        src1 - src0 > (last - first) * LAYER_MAX_DOWNSCALE)
+        return false;
+    *src_pos = (uint32_t)src0;
+    *src_len = (uint32_t)(src1 - src0);
+    *dst_pos = (uint32_t)first;
+    *dst_len = (uint32_t)(last - first);
+    return true;
+}
+
+int asi_disp_video_layer_rects(uint32_t video_w, uint32_t video_h,
+                               uint32_t mode_w, uint32_t mode_h,
+                               const struct asi_disp_signed_rect *src,
+                               const struct asi_disp_signed_rect *dst,
+                               const struct asi_disp_signed_rect *clip,
+                               struct asi_disp_rect *out_src,
+                               struct asi_disp_rect *out_dst)
+{
+    struct asi_disp_rect s, d;
+
+    if (src == NULL || dst == NULL || clip == NULL || out_src == NULL ||
+        out_dst == NULL)
+        return ASI_DISP_ERR_ARGUMENT;
+    if (video_w > LAYER_MAX_PIXELS || video_h > LAYER_MAX_PIXELS ||
+        mode_w > LAYER_MAX_PIXELS || mode_h > LAYER_MAX_PIXELS)
+        return ASI_DISP_ERR_RANGE;
+    if (!video_layer_axis(video_w, mode_w, src->left, src->right, dst->left,
+                          dst->right, clip->left, clip->right, &s.x, &s.width,
+                          &d.x, &d.width) ||
+        !video_layer_axis(video_h, mode_h, src->top, src->bottom, dst->top,
+                          dst->bottom, clip->top, clip->bottom, &s.y,
+                          &s.height, &d.y, &d.height))
+        return ASI_DISP_ERR_RANGE;
+    *out_src = s;
+    *out_dst = d;
+    return ASI_DISP_OK;
+}

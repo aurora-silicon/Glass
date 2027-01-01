@@ -217,6 +217,7 @@ sources=(
     "$driver_dir/core/agxw_render.c"
     "$driver_dir/core/agxw_resources.c"
     "$driver_dir/core/agxw_scanout.c"
+    "$driver_dir/core/agxw_video_plane.c"
     "$driver_dir/core/agxw_startmode.c"
     "$driver_dir/core/agxw_submit.c"
     "$driver_dir/core/agxw_submit_resolution.c"

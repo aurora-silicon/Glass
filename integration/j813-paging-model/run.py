@@ -154,7 +154,8 @@ MEMORY_OPTIONAL_FUNCTIONS = [
 ]
 # Part 3, step 5: the display's removal pass, from km/AppleAgxWddmDisplay.c (the third program,
 # display-removal). Before ruling 3's fix the optional ones are absent; they then do nothing.
-DISPLAY_FUNCTIONS = ['AgxwDisplaySnapshotSlot', 'AgxwDisplaySurfaceSetActive', 'AgxwDisplayReleaseSurfacePages']
+DISPLAY_FUNCTIONS = ['AgxwDisplaySnapshotSlot', 'AgxwDisplaySurfaceSetActive', 'AgxwDisplayReleaseSurfacePages',
+                     'AgxwDisplayMpoStateForSlot', 'AgxwDisplayReleaseFlipSlot']
 DISPLAY_OPTIONAL_FUNCTIONS = [
     ('AgxwDisplayRevokeApertureRangeLocked', 'VOID AgxwDisplayRevokeApertureRangeLocked(PAGXW_ADAPTER A, SIZE_T F, SIZE_T P)'),
     ('AgxwDisplayEndApertureRevokeLocked', 'VOID AgxwDisplayEndApertureRevokeLocked(PAGXW_ADAPTER A)'),
@@ -687,7 +688,8 @@ def main():
     dcmd = ['/usr/bin/cc', '-std=c11', '-g', '-O1', '-Wall', '-Wno-unused-function', '-Wno-unused-variable',
             '-Wno-unused-parameter', '-Wno-missing-braces', '-fsanitize=address,undefined',
             '-fno-sanitize-recover=undefined', '-I', str(HERE), '-I', str(out), '-I', str(d / 'core'),
-            '-I', str(uat), '-I', str(bo), str(out / 'gen-display-removal.c'), '-o', str(out / 'display-removal')]
+            '-I', str(uat), '-I', str(bo), str(out / 'gen-display-removal.c'),
+            str(d / 'core/agxw_video_plane.c'), '-o', str(out / 'display-removal')]
     db = subprocess.run(dcmd, capture_output=True, text=True)
     (out / 'build-display-removal.log').write_text(' '.join(dcmd) + '\n' + db.stdout + db.stderr)
     if db.returncode != 0:

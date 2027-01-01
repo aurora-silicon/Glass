@@ -9,6 +9,12 @@ struct asi_direct_external_surface {
     struct asi_direct_scanout fb;
     uint8_t ready, retired;
 };
+/* The video under the desktop: a surface from asi_direct_external_map_video()
+ * and its place, `dst` in pixels of the desktop. Token zero is no video. */
+struct asi_direct_external_video {
+    uint64_t token;
+    struct asi_dcp_h17g_rect src, dst;
+};
 /* Serialized by the sole session owner's mutex. Tokens never dereference
  * caller pointers. No local memory lifetime or GPU fence is inferred here. */
 struct asi_direct_external {
@@ -16,6 +22,8 @@ struct asi_direct_external {
     struct asi_direct_scanout inherited;
     struct asi_direct_external_surface surfaces[ASI_DIRECT_EXTERNAL_SURFACES];
     uint64_t next_token, current, target, previous, generation;
+    /* The same three for the video. A swap changes both at once. */
+    struct asi_direct_external_video video_current, video_target, video_previous;
     uint32_t pending_id, last_id;
     uint32_t *published_id; /* only during synchronous Present */
     uint8_t active, closed, pending, event_ready;
@@ -37,7 +45,20 @@ int asi_direct_external_acquire(struct asi_direct_external *b,
 int asi_direct_external_map(struct asi_direct_external *b, const uint64_t *pages,
     uint32_t count, uint32_t width, uint32_t height, uint32_t stride,
     uint32_t format, uint64_t *token, uint64_t *dva);
+/* Map a linear NV12 or P010 buffer (ASI_DIRECT_SCANOUT_*) for the video layer.
+ * The chroma plane starts `chroma_offset` bytes into the pages. */
+int asi_direct_external_map_video(struct asi_direct_external *b,
+    const uint64_t *pages, uint32_t count, uint32_t width, uint32_t height,
+    uint32_t stride, uint32_t chroma_offset, uint32_t format, uint64_t *token,
+    uint64_t *dva);
 int asi_direct_external_present(struct asi_direct_external *b, uint64_t token,
+    uint32_t nits, uint32_t *swap_id);
+/* The same with a video under the desktop, or without one when `video` is
+ * NULL. Every swap names the video again; one that does not ends it. The
+ * video surface retires like the desktop's, on the exact completion of the
+ * swap that replaced it. */
+int asi_direct_external_present_video(struct asi_direct_external *b,
+    uint64_t token, const struct asi_direct_external_video *video,
     uint32_t nits, uint32_t *swap_id);
 int asi_direct_external_set_surface_color(struct asi_direct_external *b,
     uint64_t token, uint8_t colorspace, uint8_t xfer_func,
@@ -69,7 +90,7 @@ int asi_direct_external_cold_restarted(struct asi_direct_external *b);
  * nothing of ours, so its pages can be unmapped without a swap. BUSY while
  * the panel is on, a swap is pending, or the pipe may still read the
  * surface; STATE while the display domains are off (the DART cannot be
- * flushed then). The next panel-on shows the owner's own surface until the
+ * flushed then). A video goes with it, or both stay. The next panel-on shows the owner's own surface until the
  * next present. */
 int asi_direct_external_release_dark(struct asi_direct_external *b,
     const struct asi_direct_owner *o);
