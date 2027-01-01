@@ -36,6 +36,7 @@ typedef struct _BUS_CONTEXT {
     BOOLEAN Suspended; /* D3 hibernate: the N1 is clamped, D0 must reload */
     BOOLEAN WarmSuspended; /* D3 warm S0ix: N1 kept alive; D0 verifies hardware liveness */
     BOOLEAN StandbyClamped; /* Modern Standby SoC sleep: clamped + DART SID0 disabled before sleep */
+    BOOLEAN ColdHandoffPreserved; /* BusRelease verified live Aura cold handoff; keep PERST# released */
     WDFWORKITEM ResumeWork;
     WDFWAITLOCK StandbyLock;
     WDFWORKITEM StandbyWork;
@@ -272,8 +273,44 @@ static int PrepareRadio(void *Context,unsigned Function,uint64_t Msi) {
     BUS_CONTEXT *b=Context;if(cen_pcie_prepare(&b->Pcie,Function,Msi))return -1;return MapBar(b,Function);
 }
 static int Cycle(void *Context){return cen_pcie_cycle(&((BUS_CONTEXT *)Context)->Pcie);}
+static VOID BusMark(BUS_CONTEXT *b,ULONG Step,NTSTATUS Status);
+/* Verify live hardware is already in Aura's cold-ROM handoff state (link up,
+ * PERST# released, BME clear on every function, Control ROM stage 0, DART SID0
+ * disabled). Used during post-S4 BusRelease so teardown does not re-clamp a
+ * freshly cold-booted link that Hyper-V/NV2 cannot relink via EL2 SMC. */
+static BOOLEAN BusLiveColdHandoff(BUS_CONTEXT *b) {
+    uint32_t pad=0,linksts=0,id=0,buses=0,rcmd=0,ep0=0,bar0=0,bar0hi=0,cmd=0,stage=0,tcr=0,ttbr=0;
+    unsigned f;
+    if(!b->Mapped[0] || !b->Mapped[1] || !b->Mapped[2] || !b->Mapped[4] || !b->Bars[0])return FALSE;
+    if(ReadPcie(b,CEN_PAD,0,0,4,&pad) || (pad&15u)!=3u || (pad&(1u<<21)))return FALSE;
+    if(ReadPcie(b,CEN_PORT,0,0x208,4,&linksts) || !(linksts&1u))return FALSE;
+    if(ReadPcie(b,CEN_ECAM,3,0,4,&id))return FALSE;
+    if((id&0xffffu)!=0x106bu || (id>>16)<0x1000u || (id>>16)>0x10ffu)
+        return FALSE;
+    if(ReadPcie(b,CEN_ECAM,3,0x18,4,&buses) || (buses&0x00ffffffu)!=0x00010100u)return FALSE;
+    if(ReadPcie(b,CEN_ECAM,3,4,2,&rcmd) || (rcmd&6u)!=2u)return FALSE;
+    if(ReadPcie(b,CEN_ECAM,0,0,4,&ep0) || (ep0!=0x1900106bu && ep0!=0x1901106bu))return FALSE;
+    if(ReadPcie(b,CEN_ECAM,0,0x10,4,&bar0) || (bar0&~0xfu)!=0x80000000u)return FALSE;
+    if((bar0&6u)==4u && (ReadPcie(b,CEN_ECAM,0,0x14,4,&bar0hi) || bar0hi!=0u))return FALSE;
+    if(ReadPcie(b,CEN_ECAM,0,4,2,&cmd) || (cmd&6u)!=2u)return FALSE;
+    for(f=1;f<3;f++) {
+        uint32_t fid=0,fcmd=0;
+        if(ReadPcie(b,CEN_ECAM,f,0,4,&fid))return FALSE;
+        if((fid&0xffffu)==0xffffu)continue;
+        if(f==1 ? fid!=0x1902106bu : (fid!=0x1903106bu && fid!=0x1181106bu))return FALSE;
+        if(ReadPcie(b,CEN_ECAM,f,4,2,&fcmd) || (fcmd&4u)!=0u)return FALSE;
+    }
+    if(ReadCore(b,CEN_BAR,0,0x8000,&stage) || stage!=0u)return FALSE;
+    if(ReadCore(b,CEN_DART,0,0x1000,&tcr) || tcr!=0u)return FALSE;
+    if(ReadCore(b,CEN_DART,0,0x1400,&ttbr) || ttbr!=0u)return FALSE;
+    b->ColdHandoffPreserved=TRUE;
+    BusMark(b,0x29,STATUS_SUCCESS);
+    return TRUE;
+}
 static int Quiet(void *Context,int Function) {
     BUS_CONTEXT *b=Context;
+    if(Function<0 && InterlockedCompareExchange(&b->Closing,0,0) && BusLiveColdHandoff(b))
+        return 0;
     /* The first drain also returns the cold endpoint to ROM with BME clear. */
     if(Function<0 && !b->InitialDrain) {
         uint32_t stage;
@@ -575,9 +612,9 @@ static VOID RecordStart(WDFDEVICE Device,BUS_CONTEXT *b,ULONG Phase,NTSTATUS Sta
  * for the restart, 0x14 already queued, 0x15 the N1 kept its power, 0x16 warm
  * D3, 0x17 clamped for standby, 0x18 the end of standby queues the reload,
  * 0x19 standby clamp failed, 0x20 release, 0x21 config references held, 0x22
- * provider stop, 0x23 PCIe quiet (no provider owner), 0x24 released, 0x30
- * prepare after a stop. The reload runs in a work item and marks steps of its
- * own, so a step that queues it is marked first. */
+ * provider stop, 0x23 PCIe quiet (no provider owner), 0x24 released, 0x29 cold
+ * handoff preserved, 0x30 prepare after a stop. The reload runs in a work item
+ * and marks steps of its own, so a step that queues it is marked first. */
 static VOID BusMark(BUS_CONTEXT *b,ULONG Step,NTSTATUS Status) {
     DECLARE_CONST_UNICODE_STRING(name,L"AppleCentauriBusStopV1");
     WDFKEY key;ULONG r[12+24],i,n,count;
@@ -842,6 +879,7 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
         b->Suspended=FALSE;
         b->WarmSuspended=FALSE;
         b->StandbyClamped=FALSE;
+        b->ColdHandoffPreserved=FALSE;
         (void)InterlockedExchange(&b->RecoveryRequested,0);
         (void)InterlockedExchange(&b->ResumeRequested,0);
     }
@@ -962,7 +1000,7 @@ NTSTATUS BusRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
     } else {
         status=CenPlatformProviderStop(&b->Provider);BusMark(b,0x22,status);if(!NT_SUCCESS(status))return status;
     }
-    if(b->StandbyClamped) {
+    if(b->StandbyClamped && !b->ColdHandoffPreserved && !BusLiveColdHandoff(b)) {
         /* GPIO0 is always clocked: ensure PERST# remains asserted without touching PORT/ECAM. */
         uint32_t pad=0;
         if(ReadPcie(b,CEN_PAD,0,0,4,&pad)==0)

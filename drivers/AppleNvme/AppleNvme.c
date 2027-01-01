@@ -5560,6 +5560,11 @@ AppleNvmeHwFindAdapter(
                 context = NULL;
             }
             validDumpContext = context;
+            if (ntasi_apple_nvme_dump_mode_is_hibernate(adapter->DumpMode) &&
+                !ntasi_apple_nvme_scsi_policy_hiber_ranges(&argumentPolicy, ArgumentString)) {
+                ANS_LOG("FATAL invalid or conflicting hibernation bounds\n");
+                return RecordFindAdapterResult(adapter, SP_RETURN_BAD_CONFIG);
+            }
             policyStatus = ntasi_apple_nvme_dump_policy_select(
                 adapter->DumpMode, &argumentPolicy, argumentHiberOptIn != FALSE,
                 context, &adapter->ScsiPolicy, &fenceSource, &hiberOptIn);
@@ -5582,7 +5587,7 @@ AppleNvmeHwFindAdapter(
                         policyStatus == NTASI_APPLE_NVME_DUMP_POLICY_ERR_NOT_OPTED_IN ?
                             "hibernation is not opted in (DriverParameter hiber=1)" :
                             (policyStatus == NTASI_APPLE_NVME_DUMP_POLICY_ERR_NO_FENCE ?
-                                 "no write_ranges fence reached the dump copy" :
+                                 "no write fence reached the dump copy" :
                                  "bad arguments"));
                 return RecordFindAdapterResult(adapter, SP_RETURN_BAD_CONFIG);
             }
@@ -5713,20 +5718,37 @@ AppleNvmeHwFindAdapter(
          * clear so HIBER/RESUME opt-in gating and crash-dump policy semantics
          * remain unchanged.
          */
-        ntasi_apple_nvme_dump_context_seal_ex(
-            &adapter->DumpContext, &adapter->ScsiPolicy,
-            adapter->HiberOptIn != FALSE, (uint32_t)adapter->Profile,
-            EncodeNvmeHwLayoutId(adapter->NvmeHw),
-            adapter->PmgrSoc != NULL ? adapter->PmgrSoc->chip_id : 0u);
-        ConfigInfo->MiniportDumpData = &adapter->DumpContext;
-        ANS_LOG("dump context published at %p (profile=%d hw-layout=%lu "
-                "chip=0x%x hiber=%u write-ranges=%lu read-ranges=%lu)\n",
-                (PVOID)&adapter->DumpContext, (int)adapter->Profile,
-                (ULONG)adapter->DumpContext.hw_layout_id,
-                adapter->DumpContext.chip_id,
-                adapter->HiberOptIn ? 1u : 0u,
-                (ULONG)adapter->ScsiPolicy.write_range_count,
-                (ULONG)adapter->ScsiPolicy.read_range_count);
+        {
+            uint32_t dumpHwLayoutId = EncodeNvmeHwLayoutId(adapter->NvmeHw);
+            uint32_t dumpChipId =
+                adapter->PmgrSoc != NULL ? adapter->PmgrSoc->chip_id : 0u;
+
+            if (adapter->HiberOptIn &&
+                !ntasi_apple_nvme_dump_context_seal_ex(
+                    &adapter->DumpContext, &adapter->ScsiPolicy, true,
+                    (uint32_t)adapter->Profile, dumpHwLayoutId, dumpChipId,
+                    ArgumentString)) {
+                /* A malformed optional S4 setting must not strand a boot disk
+                 * or suppress publishing hardware layout metadata for crash dumps. */
+                adapter->HiberOptIn = FALSE;
+                ANS_LOG("hibernate disabled: invalid or conflicting bounds\n");
+            }
+            if (!adapter->HiberOptIn) {
+                (void)ntasi_apple_nvme_dump_context_seal_ex(
+                    &adapter->DumpContext, &adapter->ScsiPolicy, false,
+                    (uint32_t)adapter->Profile, dumpHwLayoutId, dumpChipId,
+                    NULL);
+            }
+            ConfigInfo->MiniportDumpData = &adapter->DumpContext;
+            ANS_LOG("dump context published at %p (profile=%d hw-layout=%lu "
+                    "chip=0x%x hiber=%u write-ranges=%lu read-ranges=%lu)\n",
+                    (PVOID)&adapter->DumpContext, (int)adapter->Profile,
+                    (ULONG)adapter->DumpContext.hw_layout_id,
+                    adapter->DumpContext.chip_id,
+                    adapter->HiberOptIn ? 1u : 0u,
+                    (ULONG)adapter->DumpContext.policy.write_range_count,
+                    (ULONG)adapter->DumpContext.policy.read_range_count);
+        }
         adapter->Pool.Base = StorPortGetUncachedExtension(
             adapter, ConfigInfo, APPLE_NVME_DMA_POOL_SIZE);
         adapter->Pool.Size = APPLE_NVME_DMA_POOL_SIZE;
@@ -7439,7 +7461,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      * image (service/registry/signature problem), which is a completely
      * different investigation from the driver failing to bind.
      */
-    ANS_LOG("DriverEntry: build-policy=%s DriverVer=0.27.13.1\n",
+    ANS_LOG("DriverEntry: build-policy=%s DriverVer=0.27.14.0\n",
             APPLE_NVME_BUILD_POLICY);
     /*
      * Keep the service key path for the telemetry publisher's fallback. One
