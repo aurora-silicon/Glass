@@ -55,8 +55,9 @@ static const char PortName[] = "AppleCentauriWifiPortV1";
 static const char ConnectName[] = "AppleCentauriWifiConnectV2";
 static ULONG Tid = 0x1000;
 
+static BOOLEAN WithInterrupts;
 static void Scenario(const char *Name) {
-    ReplayPrint("SCENARIO ");
+    ReplayPrint(WithInterrupts ? "SCENARIO interrupts: " : "SCENARIO ");
     ReplayPrint(Name);
     ReplayPrint("\n");
 }
@@ -509,7 +510,7 @@ static BOOLEAN Teardown(void) {
 /* StartPolicy runs after OsBoot has reset the firmware model and before
  * FwRadioStart, the only window in which reply policies for start-time
  * commands (the privacy probe) can be installed. */
-static BOOLEAN BootWith(const FW_AP *Aps, ULONG ApCount, VOID (*StartPolicy)(void) = NULL);
+static BOOLEAN BootWith(const FW_AP *Aps, ULONG ApCount, VOID (*StartPolicy)(void) = NULL, BOOLEAN ScanFirst = FALSE);
 static BOOLEAN Boot(BOOLEAN WithExtraAps = FALSE, VOID (*StartPolicy)(void) = NULL) {
     FW_AP aps[3] = {};
     memcpy(aps[0].Bssid, ApBssid, 6);
@@ -531,7 +532,8 @@ static BOOLEAN Boot(BOOLEAN WithExtraAps = FALSE, VOID (*StartPolicy)(void) = NU
     aps[2].Probe = TRUE;
     return BootWith(aps, WithExtraAps ? 3 : 1, StartPolicy);
 }
-static BOOLEAN BootWith(const FW_AP *Aps, ULONG ApCount, VOID (*StartPolicy)(void)) {
+/* ScanFirst: the scan is asked for before the first pass of the timer, not after it. */
+static BOOLEAN BootWith(const FW_AP *Aps, ULONG ApCount, VOID (*StartPolicy)(void), BOOLEAN ScanFirst) {
     OsBoot();
     if (StartPolicy) StartPolicy();
     FwSetAps(Aps, ApCount);
@@ -547,10 +549,11 @@ static BOOLEAN BootWith(const FW_AP *Aps, ULONG ApCount, VOID (*StartPolicy)(voi
     }
     FwSetReady(TRUE);
     FwSetStopping(0);
-    OsArmTimer();
+    if (!ScanFirst) OsArmTimer();
     OsStartQueues();
     ULONG size = 0, from = OsIndicationCount();
     OS_REQUEST *scan = Send(WDI_TASK_SCAN, ScanM1(&size, ++Tid), &size);
+    if (ScanFirst) { OsRunWorker(); OsArmTimer(); }
     BOOLEAN done = OsPumpUntilIndication(WDI_INDICATION_SCAN_COMPLETE, from, 4000);
     LONG c = OsFindIndication(WDI_INDICATION_SCAN_COMPLETE, from);
     done = done && c >= 0 && Header(OsIndication((ULONG)c)).Status == NDIS_STATUS_SUCCESS &&
@@ -611,9 +614,8 @@ static VOID AddEvent(FW_CONNECT_SCRIPT &S, ULONG At, ULONG Id, USHORT Status, co
     e.Rx = Rx;
     e.RxLength = Len;
 }
-/* Boot, scan and associate (status-0 association event only). */
-static BOOLEAN Associate(const char *Ids, ConnectRun *Out = NULL) {
-    if (!Boot()) return FALSE;
+/* After Boot: associate (status-0 association event only). */
+static BOOLEAN JoinKeyless(const char *Ids, ConnectRun *Out = NULL) {
     FW_CONNECT_SCRIPT s = Script(0);
     AddEvent(s, 5, 0x80000001, 0);
     FwSetConnectScript(&s);
@@ -625,6 +627,7 @@ static BOOLEAN Associate(const char *Ids, ConnectRun *Out = NULL) {
     if (Out) *Out = c;
     return ok;
 }
+static BOOLEAN Associate(const char *Ids, ConnectRun *Out = NULL) { return Boot() && JoinKeyless(Ids, Out); }
 static ULONG CountCommandsSince(ULONG Id, ULONG From) {
     ULONG n = 0;
     for (ULONG i = From; i < FwCommandCount(); ++i) n += FwCommand(i)->Id == Id;
@@ -633,12 +636,13 @@ static ULONG CountCommandsSince(ULONG Id, ULONG From) {
 /* E9: the confirmed ids plus the RXC/key/privacy ids (0x31 / 0x70031 privacy
  * probe, 0x33 RX classifier management, 0x30000 master key) and the Linux link
  * status (20), roam-scan-off (0x20016) and statistics (0xb0001) ids; the same set as
- * run.py KNOWN_COMMANDS. Covers every command since the last Boot. */
+ * run.py KNOWN_COMMANDS. 3, 8 and 12 are known only on the second interface. Covers
+ * every command since the last Boot. */
 static BOOLEAN OnlyKnownCommands(void) {
     BOOLEAN known = TRUE;
     for (ULONG i = 0; i < FwCommandCount(); ++i) {
         ULONG id = FwCommand(i)->Id;
-        known = known && (id == 0 || id == 1 || id == 2 || id == 6 || id == 7 || id == 9 || id == 10 ||
+        known = known && (id == 0 || ((id == 3 || id == 8 || id == 12) && FwCommand(i)->Bytes[13] == 1) || id == 1 || id == 2 || id == 6 || id == 7 || id == 9 || id == 10 ||
                           id == 19 || id == 20 || id == 43 || id == 49 || id == 51 || id == 52 ||
                           id == 65551 || id == 65537 || id == 131072 || id == 131073 || id == 131094 ||
                           id == 196608 || id == 458801 || id == 720897);
@@ -2152,9 +2156,16 @@ static void ScenarioRecordShapes(void) {
 }
 
 #include "native-keyed.inc"
+#include "native-power-save.inc"
+#include "native-interface.inc"
+#include "native-awdl.inc"
+#include "native-interrupts.inc"
 #include "native-profile.inc"
 
-extern "C" void CenNativeReplayMain(void) {
+/* The run in parts that do not depend on each other, so that run.py can give each
+ * its own machine. */
+#define REPLAY_PARTS 4u
+static void ConnectScenarios(void) {
     Scenario("boot");
     ReplayCheck("infra", Boot(TRUE), "boot: adapter, queues, radio start and a WiFiCx scan through the real driver");
     ReplayCheck("infra", RingOpens(24) == 1 && RingOpens(12) == 1, "radio start opens TR24 and TR12 once");
@@ -2187,6 +2198,8 @@ extern "C" void CenNativeReplayMain(void) {
     ScenarioFault();
     ScenarioKeysNotAssociated();
     ScenarioKeys();
+}
+static void PortScenarios(void) {
     ScenarioDeleteDefaultExemption();
     ScenarioKeyRefused();
     ScenarioPostKeyEapolAndM4Flush();
@@ -2203,7 +2216,40 @@ extern "C" void CenNativeReplayMain(void) {
     ScenarioRecordShapes();
     ScenarioRecords();
     KeyedScenarios();
-    ProfileScenarios();
+}
+static void RunPart(ULONG Part) {
+    switch (Part) {
+    case 1:
+        ConnectScenarios();
+        WithInterrupts = TRUE; OsSetInterrupts(TRUE);
+        ConnectScenarios();
+        WithInterrupts = FALSE; OsSetInterrupts(FALSE);
+        break;
+    case 2:
+        PortScenarios();
+        WithInterrupts = TRUE; OsSetInterrupts(TRUE);
+        PortScenarios();
+        WithInterrupts = FALSE; OsSetInterrupts(FALSE);
+        break;
+    case 3:
+        PowerSaveScenarios(); ProfileScenarios();
+        ScenarioNoInterrupt();
+        WithInterrupts = TRUE; OsSetInterrupts(TRUE);
+        PowerSaveScenarios(); InterruptScenarios();
+        WithInterrupts = FALSE; OsSetInterrupts(FALSE);
+        break;
+    default:
+        InterfaceScenarios(); SecondScenarios();
+        WithInterrupts = TRUE; OsSetInterrupts(TRUE);
+        InterfaceScenarios(); SecondScenarios();
+        WithInterrupts = FALSE; OsSetInterrupts(FALSE);
+        break;
+    }
+}
+extern "C" void CenNativeReplayMain(void) {
+    ULONG part = ReplayPart();
+    if (part > REPLAY_PARTS) ReplayCheck("infra", FALSE, "the run has no such part");
+    for (ULONG p = 1; p <= REPLAY_PARTS; ++p) if (!part || part == p) RunPart(p);
     ReplayCheck("infra", !FwModelErrors() && !OsShimErrors() && !PoolBadFrees(),
                 "no firmware-model, Windows-model or pool accounting error in the whole run");
     ReplayExit();

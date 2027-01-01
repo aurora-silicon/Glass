@@ -1093,6 +1093,26 @@ int ntasi_agx_heap_rollback_to_checkpoint(
     return NTASI_AGX_HEAP_OK;
 }
 
+bool ntasi_agx_heap_last_block_idle(const struct ntasi_agx_heap *heap)
+{
+    return heap != NULL && heap->config.cpu_mapped && heap->block_count != 0 &&
+           heap->block_last_node[heap->block_count - 1u] ==
+               NTASI_AGX_HEAP_SLOT_NONE;
+}
+
+void ntasi_agx_heap_drop_last_block(struct ntasi_agx_heap *heap)
+{
+    uint32_t index;
+
+    if (!ntasi_agx_heap_last_block_idle(heap))
+        return;
+    index = --heap->block_count;
+    heap->top = heap->blocks[index].dva;
+    set_block_tail_gap_bit(heap, index, false);
+    memset(&heap->blocks[index], 0, sizeof(heap->blocks[index]));
+    bump_lifecycle_epoch(heap);
+}
+
 static void renumber_quarantine(struct ntasi_agx_heap *heap)
 {
     uint64_t new_sequence = 1;

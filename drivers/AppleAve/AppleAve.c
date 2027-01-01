@@ -92,6 +92,12 @@ typedef struct _AVE_ENGINE_PROFILE {
     uint32_t SocId;
     uint32_t EngineIndex;
     const char *AdtNodeName;
+    const char *DartNodeName;
+    APPLE_AVE_DART_GEN ExpectedDartGen;
+    APPLE_AVE_FW_LAYOUT_POLICY FwLayoutPolicy;
+    BOOLEAN TextStage2Denied;
+    BOOLEAN RequireKnownLayout;
+    uint32_t TextBootWordOff;
     uint64_t PmgrBase;
     uint32_t PmgrSize;
     uint64_t Pmgr0Base;
@@ -111,190 +117,58 @@ typedef struct _AVE_ENGINE_PROFILE {
     uint64_t VcbarMask;
     BOOLEAN RestoreDataFirst;
     uint32_t LfsRefScale;
-    uint64_t FallbackTextPhys;
-    uint32_t FallbackTextSize;
-    uint64_t FallbackDataPhys;
-    uint32_t FallbackDataSize;
     uint32_t CandPairCount;
     uint32_t CandPairs[AVE_MAX_CAND_PAIRS][2];
     BOOLEAN UsePmgr2Psd;
     uint32_t PsdOffset;
 } AVE_ENGINE_PROFILE;
 
-/* T8152 (J804 / M6): single encoder, single Gen3 DART, PMGR2 PSD #51 */
-static const AVE_ENGINE_PROFILE g_AveProfT8152 = {
-    .SocId = 0x8152u,
-    .EngineIndex = 0u,
-    .AdtNodeName = "ave",
-    .PmgrBase = 0x303A10000ULL,
-    .PmgrSize = 0x4000u,
-    .Pmgr0Base = 0x300700000ULL,
-    .PmgrSubBase = 0x300708000ULL,
-    .FabricParentCount = 0u,
-    .FabricParents = { 0u, 0u, 0u, 0u },
-    .PmgrDomains = { 0u, 0u, 0u, 0u, 0u, 0u },
-    .Dart0Base = 0x283020000ULL,
-    .Dart1Base = 0ULL,
-    .DartSize = 0xC000u,
-    .MboxBase = 0x283050000ULL,
-    .MboxSize = 0x4000u,
-    .MboxIdleOff = 0x118u,
-    .CoprocBase = 0x281000000ULL,
-    .CoprocSize = 0x7F4000u,
-    .Regs = &g_AveCoprocV40,
-    .VcbarMask = ~0ULL,
-    .RestoreDataFirst = TRUE,
-    .LfsRefScale = 2u,
-    .FallbackTextPhys = 0ULL,
-    .FallbackTextSize = 0u,
-    .FallbackDataPhys = 0ULL,
-    .FallbackDataSize = 0u,
-    .CandPairCount = 6u,
-    .CandPairs = {
-        { 27u, 27u }, { 28u, 28u }, { 29u, 29u },
-        { 30u, 30u }, { 31u, 31u }, { 29u, 27u },
-    },
-    .UsePmgr2Psd = TRUE,
-    .PsdOffset = 0x3300u,
-};
-
-/* T8142 (J813 / M5): single encoder, ave_coproc_v40, 9003.78.0 / 26A428 */
-static const AVE_ENGINE_PROFILE g_AveProfT8142 = {
-    .SocId = 0x8142u,
-    .EngineIndex = 0u,
-    .AdtNodeName = "ave",
-    .PmgrBase = 0x380700000ULL,
-    .PmgrSize = 0x10000u,
-    .FabricParentCount = 0u,
-    .FabricParents = { 0u, 0u, 0u, 0u },
-    .PmgrDomains = { 0x0298u, 0x8000u, 0x8008u, 0x8010u, 0x8018u, 0x8020u },
-    .Dart0Base = 0x281080000ULL,
-    .Dart1Base = 0x2810A0000ULL,
-    .DartSize = 0xC000u,
-    .MboxBase = 0x281050000ULL,
-    .MboxSize = 0x4000u,
-    .MboxIdleOff = 0x118u,
-    .CoprocBase = 0x281800000ULL,
-    .CoprocSize = 0x800000u,
-    .Regs = &g_AveCoprocV40,
-    .VcbarMask = ~0ULL,
-    .RestoreDataFirst = TRUE,
-    .LfsRefScale = 2u,
-    .FallbackTextPhys = 0x10000C8C000ULL,
-    .FallbackTextSize = 0x14C000u,
-    .FallbackDataPhys = 0x10002370000ULL,
-    .FallbackDataSize = 0x12C000u,
-    .CandPairCount = 3u,
-    .CandPairs = { { 27u, 27u }, { 27u, 25u }, { 29u, 27u } },
-};
-
-/* T6031 (J516c / M3 Max): dual encoders ave0 + ave1, ave_coproc_6070, 26B123 */
-static const AVE_ENGINE_PROFILE g_AveProfT6031[2] = {
-    {
-        .SocId = 0x6031u,
-        .EngineIndex = 0u,
-        .AdtNodeName = "ave0",
-        .PmgrBase = 0x292800000ULL,
-        .PmgrSize = 0x1000u,
-        .FabricParentCount = 4u,
-        /* AFI -> AFNC0_IOA -> AFNC0_LS -> AFNC0_LW0 (enable-only) */
-        .FabricParents = { 0x2b0u, 0x340u, 0x380u, 0x3d0u },
-        /* VENC0_SYS -> VENC0_DMA -> PIPE4, PIPE5, ME0 -> ME1 */
-        .PmgrDomains = { 0x430u, 0x498u, 0x538u, 0x540u, 0x548u, 0x638u },
-        .Dart0Base = 0x285030000ULL,
-        .Dart1Base = 0x285040000ULL,
-        .DartSize = 0x4000u,
-        .MboxBase = 0x285050000ULL,
-        .MboxSize = 0x4000u,
-        .MboxIdleOff = 0x38u,
-        .CoprocBase = 0x285800000ULL,
-        .CoprocSize = 0x800000u,
-        .Regs = &g_AveCoproc6070,
-        .VcbarMask = 0x000003fffffff800ULL,
-        .RestoreDataFirst = TRUE,
-        .LfsRefScale = 2u,
-        .FallbackTextPhys = 0ULL,
-        .FallbackTextSize = 0u,
-        .FallbackDataPhys = 0ULL,
-        .FallbackDataSize = 0u,
-        .CandPairCount = 6u,
-        .CandPairs = {
-            { 19u, 19u }, { 18u, 18u }, { 17u, 17u },
-            { 20u, 20u }, { 19u, 17u }, { 18u, 17u },
-        },
-    },
-    {
-        .SocId = 0x6031u,
-        .EngineIndex = 1u,
-        .AdtNodeName = "ave1",
-        .PmgrBase = 0x292280000ULL,
-        .PmgrSize = 0x10000u,
-        .FabricParentCount = 3u,
-        /* AFNC5_IOA -> AFNC5_LS -> AFNC5_LW0 (enable-only) */
-        .FabricParents = { 0x198u, 0x1a8u, 0x1b8u, 0u },
-        /* VENC1_SYS -> VENC1_DMA -> PIPE4, PIPE5, ME0 -> ME1 */
-        .PmgrDomains = { 0x510u, 0x8000u, 0x8008u, 0x8010u, 0x8018u, 0x8020u },
-        .Dart0Base = 0x3C5030000ULL,
-        .Dart1Base = 0x3C5040000ULL,
-        .DartSize = 0x4000u,
-        .MboxBase = 0x3C5050000ULL,
-        .MboxSize = 0x4000u,
-        .MboxIdleOff = 0x38u,
-        .CoprocBase = 0x3C5800000ULL,
-        .CoprocSize = 0x800000u,
-        .Regs = &g_AveCoproc6070,
-        .VcbarMask = 0x000003fffffff800ULL,
-        .RestoreDataFirst = TRUE,
-        .LfsRefScale = 2u,
-        .FallbackTextPhys = 0ULL,
-        .FallbackTextSize = 0u,
-        .FallbackDataPhys = 0ULL,
-        .FallbackDataSize = 0u,
-        .CandPairCount = 6u,
-        .CandPairs = {
-            { 19u, 19u }, { 18u, 18u }, { 17u, 17u },
-            { 20u, 20u }, { 19u, 17u }, { 18u, 17u },
-        },
-    },
-};
-
-/* T6030 (J514s / M3 Pro): single encoder /arm-io/ave, ave_coproc_6070, 26B123.
- * Live ADT: PMGR 0x350700000 (IOA1=0x3a0 -> LS1=0x3a8 -> LW10=0x3b0 ->
- * VENC_SYS=0x3d0 -> VENC_DMA=0x8000 -> PIPE4/PIPE5/ME0/ME1=0x8008..0x8020),
- * dart-ave reg[0]=0x2CD030000 reg[1]=0x2CD040000, ave reg[1]=0x2CD800000 reg[2]=0x2CD050000. */
-static const AVE_ENGINE_PROFILE g_AveProfT6030 = {
-    .SocId = 0x6030u,
-    .EngineIndex = 0u,
-    .AdtNodeName = "ave",
-    .PmgrBase = 0x350700000ULL,
-    .PmgrSize = 0x10000u,
-    .FabricParentCount = 3u,
-    /* IOA1 -> LS1 -> LW10 (enable-only; always-on fabric parents) */
-    .FabricParents = { 0x3a0u, 0x3a8u, 0x3b0u, 0u },
-    /* VENC_SYS -> VENC_DMA -> VENC_PIPE4, VENC_PIPE5, VENC_ME0 -> VENC_ME1 */
-    .PmgrDomains = { 0x3d0u, 0x8000u, 0x8008u, 0x8010u, 0x8018u, 0x8020u },
-    .Dart0Base = 0x2CD030000ULL,
-    .Dart1Base = 0x2CD040000ULL,
-    .DartSize = 0x4000u,
-    .MboxBase = 0x2CD050000ULL,
-    .MboxSize = 0x4000u,
-    .MboxIdleOff = 0x38u,
-    .CoprocBase = 0x2CD800000ULL,
-    .CoprocSize = 0x800000u,
-    .Regs = &g_AveCoproc6070,
-    .VcbarMask = 0x000003fffffff800ULL,
-    .RestoreDataFirst = TRUE,
-    .LfsRefScale = 2u,
-    .FallbackTextPhys = 0ULL,
-    .FallbackTextSize = 0u,
-    .FallbackDataPhys = 0ULL,
-    .FallbackDataSize = 0u,
-    .CandPairCount = 6u,
-    .CandPairs = {
-        { 19u, 19u }, { 18u, 18u }, { 17u, 17u },
-        { 20u, 20u }, { 19u, 17u }, { 18u, 17u },
-    },
-};
+static void
+AvePopulateProfileFromDesc(
+    _In_ const APPLE_AVE_ADT_ENGINE_DESC *Desc,
+    _Out_ AVE_ENGINE_PROFILE *Out)
+{
+    RtlZeroMemory(Out, sizeof(*Out));
+    Out->SocId = Desc->SocId;
+    Out->EngineIndex = Desc->EngineIndex;
+    Out->AdtNodeName = Desc->AdtNodeName;
+    Out->DartNodeName = Desc->DartNodeName;
+    Out->ExpectedDartGen = Desc->ExpectedDartGen;
+    Out->FwLayoutPolicy = Desc->FwLayoutPolicy;
+    Out->TextStage2Denied = Desc->TextStage2Denied ? TRUE : FALSE;
+    Out->RequireKnownLayout = Desc->RequireKnownLayout ? TRUE : FALSE;
+    Out->TextBootWordOff = Desc->TextBootWordOff;
+    Out->PmgrBase = Desc->PmgrBase;
+    Out->PmgrSize = Desc->PmgrSize;
+    Out->Pmgr0Base = Desc->Pmgr0Base;
+    Out->PmgrSubBase = Desc->PmgrSubBase;
+    Out->FabricParentCount = Desc->FabricParentCount;
+    for (uint32_t i = 0u; i < AVE_MAX_FABRIC_PARENTS; ++i)
+        Out->FabricParents[i] = Desc->FabricParents[i];
+    for (uint32_t i = 0u; i < 6u; ++i)
+        Out->PmgrDomains[i] = Desc->PmgrDomains[i];
+    Out->Dart0Base = Desc->Dart0Base;
+    Out->Dart1Base = Desc->Dart1Base;
+    Out->DartSize = Desc->DartSize;
+    Out->MboxBase = Desc->MboxBase;
+    Out->MboxSize = Desc->MboxSize;
+    Out->MboxIdleOff = Desc->MboxIdleOff;
+    Out->CoprocBase = Desc->CoprocBase;
+    Out->CoprocSize = Desc->CoprocSize;
+    Out->Regs = (Desc->CoprocFamily == APPLE_AVE_COPROC_6070)
+                    ? &g_AveCoproc6070
+                    : &g_AveCoprocV40;
+    Out->VcbarMask = Desc->VcbarMask;
+    Out->RestoreDataFirst = Desc->RestoreDataFirst ? TRUE : FALSE;
+    Out->LfsRefScale = Desc->LfsRefScale;
+    Out->CandPairCount = Desc->CandPairCount;
+    for (uint32_t i = 0u; i < Desc->CandPairCount && i < AVE_MAX_CAND_PAIRS; ++i) {
+        Out->CandPairs[i][0] = Desc->CandPairs[i][0];
+        Out->CandPairs[i][1] = Desc->CandPairs[i][1];
+    }
+    Out->UsePmgr2Psd = Desc->UsePmgr2Psd ? TRUE : FALSE;
+    Out->PsdOffset = Desc->PsdOffset;
+}
 
 #define AVE_DART_SID0                  0u
 #define AVE_DART_SID12                 12u
@@ -778,15 +652,27 @@ AveNowUs(void)
 }
 
 static uint32_t
-AveCrc32(_In_reads_bytes_(Len) const uint8_t *Data, _In_ size_t Len)
+AveCrc32WithZeroWord(
+    _In_reads_bytes_(Len) const uint8_t *Data,
+    _In_ size_t Len,
+    _In_ uint32_t ZeroWordOff)
 {
     uint32_t crc = 0xffffffffu;
     for (size_t i = 0; i < Len; ++i) {
-        crc ^= (uint32_t)Data[i];
+        uint8_t byteVal = (ZeroWordOff != 0u && i >= ZeroWordOff && i < ZeroWordOff + 4u)
+                              ? 0u
+                              : Data[i];
+        crc ^= (uint32_t)byteVal;
         for (uint32_t b = 0; b < 8u; ++b)
             crc = (crc & 1u) ? ((crc >> 1) ^ 0xedb88320u) : (crc >> 1);
     }
     return crc ^ 0xffffffffu;
+}
+
+static uint32_t
+AveCrc32(_In_reads_bytes_(Len) const uint8_t *Data, _In_ size_t Len)
+{
+    return AveCrc32WithZeroWord(Data, Len, 0u);
 }
 
 /* Pure integer IEEE-754 double encoder for positive num/den (no FP regs). */
@@ -844,30 +730,34 @@ AveDetectSocFromAdt(VOID)
     return AppleAveAdtSupportedSoc(AppleAdtWinDetectChipId());
 }
 
-static VOID
-AveApplyAdtProfileOverrides(_Inout_ AVE_ENGINE_PROFILE *Prof)
+static BOOLEAN
+AveApplyAdtProfileOverrides(
+    _In_ const APPLE_AVE_ADT_ENGINE_DESC *Desc,
+    _Inout_ AVE_ENGINE_PROFILE *Prof)
 {
-    const char *dartNodeName = "dart-ave";
-    if (Prof->AdtNodeName &&
-        Prof->AdtNodeName[0] == 'a' && Prof->AdtNodeName[1] == 'v' &&
-        Prof->AdtNodeName[2] == 'e') {
-        if (Prof->AdtNodeName[3] == '0' && Prof->AdtNodeName[4] == '\0')
-            dartNodeName = "dart-ave0";
-        else if (Prof->AdtNodeName[3] == '1' && Prof->AdtNodeName[4] == '\0')
-            dartNodeName = "dart-ave1";
-    }
-
+    const char *dartNodeName = Prof->DartNodeName ? Prof->DartNodeName : "dart-ave";
     APPLE_ADT_WIN_MAP adt;
     if (!AppleAdtWinMapForChip(Prof->SocId, &adt))
-        return;
+        return TRUE;
 
     APPLE_AVE_ADT_MMIO adtMmio;
     if (AppleAveAdtQueryEngineMmio(adt.Bytes, adt.Size, Prof->AdtNodeName, dartNodeName, &adtMmio)) {
+        APPLE_AVE_FAIL_REASON failReason = APPLE_AVE_FAIL_NONE;
+        if (!AppleAveAdtValidateEngine(Desc, &adtMmio, &failReason)) {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "AppleAve: live ADT validation failed for 0x%04x/%s (reason=%u, dartGen=%u); failing closed\n",
+                       Prof->SocId, Prof->AdtNodeName ? Prof->AdtNodeName : "ave",
+                       (unsigned)failReason, (unsigned)adtMmio.DartGen);
+            AppleAdtWinUnmap(&adt);
+            return FALSE;
+        }
+
         APPLE_AVE_MMIO_BASES bases;
         RtlZeroMemory(&bases, sizeof(bases));
         bases.EngineIndex = Prof->EngineIndex;
         bases.UsePmgr2Psd = Prof->UsePmgr2Psd ? 1u : 0u;
         bases.FirstPmgrDomainOff = Prof->PmgrDomains[0];
+        bases.PmgrBankIndex = Desc ? Desc->PmgrBankIndex : 0u;
         bases.PmgrBase = Prof->PmgrBase;
         bases.Pmgr0Base = Prof->Pmgr0Base;
         bases.PmgrSubBase = Prof->PmgrSubBase;
@@ -890,6 +780,7 @@ AveApplyAdtProfileOverrides(_Inout_ AVE_ENGINE_PROFILE *Prof)
     }
 
     AppleAdtWinUnmap(&adt);
+    return TRUE;
 }
 
 static BOOLEAN
@@ -2390,11 +2281,13 @@ AveFwBootOnceLocked(_Inout_ AVE_DEVICE_STATE *Dev,
     for (uint32_t i = 0; i < 8u; ++i)
         AveWrite32(Dev->Mbox, AVE_MBOX_SCRATCH(i), 0u);
 
-    /* Clear SVE idle register (clock gating: +0x118 on T8142, +0x38 on T6031) */
+    /* Clear SVE/codec idle register when the SoC profile defines one (e.g. +0x118 or +0x38). */
     Dev->BootStage = 3u;
-    AveWrite32(Dev->Mbox, Dev->Prof->MboxIdleOff, 0u);
-    if (AveRead32(Dev->Mbox, Dev->Prof->MboxIdleOff) != 0u)
-        return STATUS_IO_DEVICE_ERROR;
+    if (Dev->Prof->MboxIdleOff != 0u) {
+        AveWrite32(Dev->Mbox, Dev->Prof->MboxIdleOff, 0u);
+        if (AveRead32(Dev->Mbox, Dev->Prof->MboxIdleOff) != 0u)
+            return STATUS_IO_DEVICE_ERROR;
+    }
     KeMemoryBarrier();
     __dsb(_ARM64_BARRIER_SY);
 
@@ -4439,50 +4332,50 @@ AveSnapshotPreloadedFw(_Inout_ AVE_DEVICE_STATE *Dev)
     PHYSICAL_ADDRESS pa;
     AVE_ADT_SEG_INFO seg;
 
-    if (AveLookupAdtSegments(Dev->Prof->SocId, Dev->Prof->AdtNodeName, &seg)) {
-        Dev->TextPhys = seg.TextPhys;
-        Dev->TextSize = seg.TextSize;
-        Dev->DataPhys = seg.DataPhys;
-        Dev->DataSize = seg.DataSize;
-    } else if (Dev->Prof->FallbackTextPhys != 0ULL && Dev->Prof->FallbackTextSize != 0u) {
-        Dev->TextPhys = Dev->Prof->FallbackTextPhys;
-        Dev->TextSize = Dev->Prof->FallbackTextSize;
-        Dev->DataPhys = Dev->Prof->FallbackDataPhys;
-        Dev->DataSize = Dev->Prof->FallbackDataSize;
-    } else {
+    if (!AveLookupAdtSegments(Dev->Prof->SocId, Dev->Prof->AdtNodeName, &seg) ||
+        seg.TextPhys == 0ULL || seg.TextSize == 0u ||
+        seg.DataPhys == 0ULL || seg.DataSize == 0u) {
         return STATUS_DEVICE_DOES_NOT_EXIST;
     }
 
-    if (Dev->Prof->SocId != 0x8152u) {
-        /* Compute __TEXT CRC32 (and check known 26B123 vs 9003.78.0 builds).
-         * On T8152, __TEXT is Stage-2 denied (DART-only RO) and uses 26B123. */
+    Dev->TextPhys = seg.TextPhys;
+    Dev->TextSize = seg.TextSize;
+    Dev->DataPhys = seg.DataPhys;
+    Dev->DataSize = seg.DataSize;
+
+    if (!Dev->Prof->TextStage2Denied) {
+        /* Compute __TEXT CRC32 (masking per-boot word on platforms that stamp one).
+         * On Stage-2 denied platforms (e.g. T8152), __TEXT is DART-only RO. */
         pa.QuadPart = (LONGLONG)Dev->TextPhys;
         PVOID tva = MmMapIoSpaceEx(pa, Dev->TextSize, PAGE_READONLY);
         if (!tva)
             return STATUS_INSUFFICIENT_RESOURCES;
         Dev->TextCrc32 = AveCrc32((const uint8_t *)tva, Dev->TextSize);
+        uint32_t layoutId = APPLE_AVE_LAYOUT_UNKNOWN;
+        uint32_t frameCtrl = 0u;
+        AppleAveAdtResolveFwLayout(Dev->Prof->FwLayoutPolicy, Dev->TextCrc32,
+                                   Dev->TextSize, &layoutId, &frameCtrl);
+        if (layoutId == APPLE_AVE_LAYOUT_UNKNOWN &&
+            Dev->Prof->TextBootWordOff != 0u &&
+            Dev->Prof->TextBootWordOff + 4u <= Dev->TextSize) {
+            uint32_t maskedCrc = AveCrc32WithZeroWord(
+                (const uint8_t *)tva, Dev->TextSize, Dev->Prof->TextBootWordOff);
+            AppleAveAdtResolveFwLayout(Dev->Prof->FwLayoutPolicy, maskedCrc,
+                                       Dev->TextSize, &layoutId, &frameCtrl);
+            if (layoutId != APPLE_AVE_LAYOUT_UNKNOWN)
+                Dev->TextCrc32 = maskedCrc;
+        }
         MmUnmapIoSpace(tva, Dev->TextSize);
+        Dev->LayoutId = layoutId;
+        Dev->FrameControl = frameCtrl ? TRUE : FALSE;
     } else {
+        uint32_t layoutId = APPLE_AVE_LAYOUT_UNKNOWN;
+        uint32_t frameCtrl = 0u;
         Dev->TextCrc32 = 0u;
-    }
-
-    if (Dev->Prof->SocId == 0x8142u &&
-        (Dev->TextCrc32 == AVE_FW_TEXT_CRC_T8142_26A428 ||
-         Dev->TextCrc32 == AVE_FW_TEXT_CRC_T8142_26B123)) {
-        Dev->LayoutId = APPLE_AVE_LAYOUT_26A428;
-        Dev->FrameControl = (Dev->TextCrc32 == AVE_FW_TEXT_CRC_T8142_26B123);
-    } else if (Dev->TextCrc32 == AVE_FW_TEXT_CRC_T6031_26B123 ||
-        Dev->TextCrc32 == AVE_FW_TEXT_CRC_T8122_26B123 ||
-        Dev->TextCrc32 == AVE_FW_TEXT_CRC_T8132_26B123 ||
-        Dev->Prof->SocId == 0x8152u) {
-        Dev->LayoutId = APPLE_AVE_LAYOUT_26B123;
-    } else if ((Dev->Prof->SocId == 0x6030u || Dev->Prof->SocId == 0x6031u) &&
-               (Dev->TextSize == 0x154000u || Dev->TextSize == 0x134000u)) {
-        Dev->LayoutId = APPLE_AVE_LAYOUT_26B123;
-    } else if (Dev->TextSize == 0x14C000u) {
-        Dev->LayoutId = APPLE_AVE_LAYOUT_9003_78_0;
-    } else {
-        Dev->LayoutId = APPLE_AVE_LAYOUT_UNKNOWN;
+        AppleAveAdtResolveFwLayout(Dev->Prof->FwLayoutPolicy, 0u,
+                                   Dev->TextSize, &layoutId, &frameCtrl);
+        Dev->LayoutId = layoutId;
+        Dev->FrameControl = frameCtrl ? TRUE : FALSE;
     }
 
     /* Snapshot pristine __DATA before first boot */
@@ -4514,11 +4407,10 @@ AveInitHardware(_Inout_ AVE_DEVICE_STATE *Dev)
     }
 
     /*
-     * An M5 firmware image whose TEXT CRC matches no known build (or that was
-     * overwritten in RAM) is never powered up or booted; GET_CAPS still
-     * reports its size and CRC.
+     * On strict-CRC profiles, an unrecognized or overwritten firmware image is
+     * never powered up or booted; GET_CAPS still reports its size and CRC.
      */
-    if (p->SocId == 0x8142u && Dev->LayoutId == APPLE_AVE_LAYOUT_UNKNOWN) {
+    if (p->RequireKnownLayout && Dev->LayoutId == APPLE_AVE_LAYOUT_UNKNOWN) {
         Dev->LastError = (uint32_t)STATUS_NOT_SUPPORTED;
         return STATUS_NOT_SUPPORTED;
     }
@@ -4783,18 +4675,16 @@ AveEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
         return STATUS_NOT_SUPPORTED;
     }
 
-    uint32_t numProfiles = (g_AveMgr.SocId == 0x6031u) ? 2u : 1u;
+    uint32_t numProfiles = AppleAveAdtEngineCount(g_AveMgr.SocId);
     for (uint32_t i = 0; i < numProfiles; ++i) {
-        const AVE_ENGINE_PROFILE *prof = (g_AveMgr.SocId == 0x8152u)
-            ? &g_AveProfT8152
-            : ((g_AveMgr.SocId == 0x6030u)
-                ? &g_AveProfT6030
-                : ((g_AveMgr.SocId == 0x6031u) ? &g_AveProfT6031[i] : &g_AveProfT8142));
+        const APPLE_AVE_ADT_ENGINE_DESC *desc = AppleAveAdtLookupEngine(g_AveMgr.SocId, i);
+        if (!desc)
+            continue;
 
-        /* On T6031, skip ave1 cleanly if iBoot did not preload it. */
+        /* On multi-engine SoCs (e.g. T6031, T6050 Pro vs Max), skip ave1 if not preloaded. */
         if (i > 0u) {
             AVE_ADT_SEG_INFO probe;
-            if (!AveLookupAdtSegments(prof->SocId, prof->AdtNodeName, &probe))
+            if (!AveLookupAdtSegments(desc->SocId, desc->AdtNodeName, &probe))
                 continue;
         }
 
@@ -4806,8 +4696,13 @@ AveEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         RtlZeroMemory(eng, sizeof(*eng));
-        eng->ActiveProf = *prof;
-        AveApplyAdtProfileOverrides(&eng->ActiveProf);
+        AvePopulateProfileFromDesc(desc, &eng->ActiveProf);
+        if (!AveApplyAdtProfileOverrides(desc, &eng->ActiveProf)) {
+            ExFreePoolWithTag(eng, AVE_POOL_TAG);
+            AveTeardownEnginesLocked();
+            KeReleaseMutex(&g_AveMgr.MgrLock, FALSE);
+            return STATUS_NOT_SUPPORTED;
+        }
         eng->Prof = &eng->ActiveProf;
         ExInitializeFastMutex(&eng->HwLock);
         ExInitializeFastMutex(&eng->DartLock);

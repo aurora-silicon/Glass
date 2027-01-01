@@ -300,6 +300,11 @@ static NTSTATUS AppleIspAneGetSurface(_In_ PVOID Context, _In_ ULONG Id,
                 for (ULONG p = 0u; p < cPages && out < pageCount; ++p)
                     pages[out++] = cl->Phys[c] + (ULONGLONG)p * APPLE_ANE_PEER_PAGE_SIZE;
             }
+        } else if (sf->Pages) {
+            const PFN_NUMBER *pfn = MmGetMdlPfnArray(sf->Pages);
+            for (ULONG p = 0u; p < pageCount; ++p)
+                pages[out++] = (ULONGLONG)pfn[p * (APPLE_ANE_PEER_PAGE_SIZE / PAGE_SIZE)] *
+                               PAGE_SIZE;
         } else if (sf->Physical.QuadPart != 0LL) {
             ULONGLONG base = (ULONGLONG)sf->Physical.QuadPart;
             for (ULONG p = 0u; p < pageCount; ++p)

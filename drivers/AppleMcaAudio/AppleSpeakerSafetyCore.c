@@ -264,6 +264,43 @@ const struct ntasi_spksafe_speaker_cfg
     },
 };
 
+/*
+ * 16" MacBook Pro (== speakersafetyd conf/apple/j316.conf, which j416.conf is a
+ * symlink to, at the MIT-licensed revision named in LICENSES.md).  Same order,
+ * channels and scales as above; only the drivers differ.
+ */
+#define NTASI_SPKSAFE_J316_WOOFER(label, chan) {                    \
+        .name = (label), .group = 1u,                               \
+        .tr_coil_mdeg_per_w = 23000, .tr_magnet_mdeg_per_w = 40000, \
+        .tau_coil_ms = 5600, .tau_magnet_ms = 197250,               \
+        .t_limit_mdeg = 140000, .t_headroom_mdeg = 10000,           \
+        .z_nominal_mohm = 3600,                                     \
+        .is_scale_milli = 3750, .vs_scale_milli = 14000,            \
+        .is_chan = (chan), .vs_chan = (chan) + 1u,                  \
+    }
+#define NTASI_SPKSAFE_J316_TWEETER(label, chan) {                   \
+        .name = (label), .group = 0u,                               \
+        .tr_coil_mdeg_per_w = 45000, .tr_magnet_mdeg_per_w = 50000, \
+        .tau_coil_ms = 1300, .tau_magnet_ms = 73260,                \
+        .t_limit_mdeg = 140000, .t_headroom_mdeg = 10000,           \
+        .z_nominal_mohm = 3600,                                     \
+        .is_scale_milli = 3750, .vs_scale_milli = 14000,            \
+        .is_chan = (chan), .vs_chan = (chan) + 1u,                  \
+    }
+
+const struct ntasi_spksafe_speaker_cfg
+    ntasi_spksafe_j316_speakers[NTASI_SPKSAFE_SPEAKER_COUNT] = {
+    [NTASI_SPKSAFE_LEFT_WOOFER_1]  = NTASI_SPKSAFE_J316_WOOFER("Left Woofer 1", 0u),
+    [NTASI_SPKSAFE_RIGHT_WOOFER_1] = NTASI_SPKSAFE_J316_WOOFER("Right Woofer 1", 2u),
+    [NTASI_SPKSAFE_LEFT_TWEETER]   = NTASI_SPKSAFE_J316_TWEETER("Left Tweeter", 4u),
+    [NTASI_SPKSAFE_RIGHT_TWEETER]  = NTASI_SPKSAFE_J316_TWEETER("Right Tweeter", 6u),
+    [NTASI_SPKSAFE_LEFT_WOOFER_2]  = NTASI_SPKSAFE_J316_WOOFER("Left Woofer 2", 8u),
+    [NTASI_SPKSAFE_RIGHT_WOOFER_2] = NTASI_SPKSAFE_J316_WOOFER("Right Woofer 2", 10u),
+};
+
+#undef NTASI_SPKSAFE_J316_WOOFER
+#undef NTASI_SPKSAFE_J316_TWEETER
+
 /* ======================================================================== */
 /*  Model                                                                   */
 /* ======================================================================== */
@@ -619,11 +656,12 @@ uint8_t ntasi_spksafe_default_base_dvc(void)
                : (uint8_t)NTASI_SPKSAFE_DVC_LOCKED;
 }
 
-void ntasi_spksafe_supervisor_init(struct ntasi_spksafe_supervisor *sup,
-                                   const struct ntasi_spksafe_globals *g,
-                                   const struct ntasi_spksafe_speaker_cfg *cfg,
-                                   uint8_t base_dvc, bool assume_hot,
-                                   uint64_t now_100ns)
+void ntasi_spksafe_supervisor_init_n(struct ntasi_spksafe_supervisor *sup,
+                                     const struct ntasi_spksafe_globals *g,
+                                     const struct ntasi_spksafe_speaker_cfg *cfg,
+                                     unsigned int speaker_count,
+                                     uint8_t base_dvc, bool assume_hot,
+                                     uint64_t now_100ns)
 {
     unsigned int i;
 
@@ -635,7 +673,11 @@ void ntasi_spksafe_supervisor_init(struct ntasi_spksafe_supervisor *sup,
     }
 
     sup->g = (g != NULL) ? *g : ntasi_spksafe_j414s_globals;
-    sup->cfg = (cfg != NULL) ? cfg : ntasi_spksafe_j414s_speakers;
+    sup->cfg = (cfg != NULL)
+                   ? cfg
+                   : ((speaker_count == NTASI_SPKSAFE_SPEAKER_COUNT)
+                          ? ntasi_spksafe_j414s_speakers
+                          : NULL);
 
     /*
      * The resting attenuation, and the authorisation gate.
@@ -667,6 +709,22 @@ void ntasi_spksafe_supervisor_init(struct ntasi_spksafe_supervisor *sup,
     sup->blocks_seen = 0u;
 
     for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
+        sup->dvc[i] = NTASI_SPKSAFE_DVC_CHIP_MAX;
+    }
+    for (i = 0; i < NTASI_SPKSAFE_GROUP_COUNT; i++) {
+        sup->group_gain_db[i] = 0;
+    }
+
+    if (speaker_count == 0u || speaker_count > NTASI_SPKSAFE_SPEAKER_COUNT ||
+        sup->cfg == NULL || sup->g.channels != speaker_count * 2u) {
+        sup->speaker_count = 0u;
+        ntasi_spksafe_supervisor_trip(sup, NTASI_SPKSAFE_TRIP_INTERNAL, ~0u);
+        return;
+    }
+
+    sup->speaker_count = speaker_count;
+
+    for (i = 0; i < sup->speaker_count; i++) {
         enum ntasi_spksafe_status st =
             ntasi_spksafe_speaker_init(&sup->speakers[i], &sup->cfg[i], &sup->g,
                                        NTASI_SPKSAFE_AMP_GAIN_MDBV, assume_hot);
@@ -679,9 +737,16 @@ void ntasi_spksafe_supervisor_init(struct ntasi_spksafe_supervisor *sup,
         }
         sup->dvc[i] = sup->base_dvc;
     }
-    for (i = 0; i < NTASI_SPKSAFE_GROUP_COUNT; i++) {
-        sup->group_gain_db[i] = 0;
-    }
+}
+
+void ntasi_spksafe_supervisor_init(struct ntasi_spksafe_supervisor *sup,
+                                   const struct ntasi_spksafe_globals *g,
+                                   const struct ntasi_spksafe_speaker_cfg *cfg,
+                                   uint8_t base_dvc, bool assume_hot,
+                                   uint64_t now_100ns)
+{
+    ntasi_spksafe_supervisor_init_n(sup, g, cfg, NTASI_SPKSAFE_SPEAKER_COUNT,
+                                    base_dvc, assume_hot, now_100ns);
 }
 
 void ntasi_spksafe_supervisor_trip(struct ntasi_spksafe_supervisor *sup,
@@ -763,6 +828,11 @@ ntasi_spksafe_supervisor_on_sense_block(struct ntasi_spksafe_supervisor *sup,
     if (sup == NULL) {
         return NTASI_SPKSAFE_VERDICT_MUTED;
     }
+    if (sup->speaker_count == 0u || sup->speaker_count > NTASI_SPKSAFE_SPEAKER_COUNT ||
+        sup->cfg == NULL || sup->g.channels != sup->speaker_count * 2u) {
+        ntasi_spksafe_supervisor_trip(sup, NTASI_SPKSAFE_TRIP_INTERNAL, ~0u);
+        return NTASI_SPKSAFE_VERDICT_MUTED;
+    }
     if (frames == NULL || frame_count == 0u) {
         ntasi_spksafe_supervisor_trip(sup, NTASI_SPKSAFE_TRIP_BAD_SENSE, ~0u);
         return NTASI_SPKSAFE_VERDICT_MUTED;
@@ -785,7 +855,7 @@ ntasi_spksafe_supervisor_on_sense_block(struct ntasi_spksafe_supervisor *sup,
             ((uint64_t)sup->g.period * 10000000u) / (uint64_t)sample_rate;
         if (period_100ns != 0u && gap_100ns > 4u * period_100ns) {
             uint64_t skip_us = (gap_100ns - period_100ns) / 10u;
-            for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
+            for (i = 0; i < sup->speaker_count; i++) {
                 ntasi_spksafe_idle(&sup->speakers[i], &sup->cfg[i], &sup->g, skip_us);
             }
         }
@@ -796,7 +866,7 @@ ntasi_spksafe_supervisor_on_sense_block(struct ntasi_spksafe_supervisor *sup,
         group_seen[i] = false;
     }
 
-    for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
+    for (i = 0; i < sup->speaker_count; i++) {
         ntasi_fx_t gain = 0;
         enum ntasi_spksafe_status st =
             ntasi_spksafe_run_block(&sup->speakers[i], &sup->cfg[i], &sup->g,
@@ -836,12 +906,16 @@ ntasi_spksafe_supervisor_on_sense_block(struct ntasi_spksafe_supervisor *sup,
         sup->group_gain_db[i] = group_seen[i] ? group_gain[i] : 0;
     }
     for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
-        unsigned int grp = sup->cfg[i].group;
-        ntasi_fx_t g = (grp < NTASI_SPKSAFE_GROUP_COUNT) ? sup->group_gain_db[grp]
-                                                         : sup->speakers[i].min_gain_db;
-        sup->dvc[i] = sup->tripped
-            ? (uint8_t)NTASI_SPKSAFE_DVC_CHIP_MAX
-            : ntasi_spksafe_gain_to_dvc(g, sup->base_dvc);
+        if (i < sup->speaker_count) {
+            unsigned int grp = sup->cfg[i].group;
+            ntasi_fx_t g = (grp < NTASI_SPKSAFE_GROUP_COUNT) ? sup->group_gain_db[grp]
+                                                             : sup->speakers[i].min_gain_db;
+            sup->dvc[i] = sup->tripped
+                ? (uint8_t)NTASI_SPKSAFE_DVC_CHIP_MAX
+                : ntasi_spksafe_gain_to_dvc(g, sup->base_dvc);
+        } else {
+            sup->dvc[i] = (uint8_t)NTASI_SPKSAFE_DVC_CHIP_MAX;
+        }
     }
 
     sup->last_block_100ns = now_100ns;
@@ -941,7 +1015,8 @@ bool ntasi_spksafe_render_permitted(const struct ntasi_spksafe_supervisor *sup,
 uint8_t ntasi_spksafe_supervisor_dvc(const struct ntasi_spksafe_supervisor *sup,
                                      unsigned int speaker)
 {
-    if (sup == NULL || speaker >= NTASI_SPKSAFE_SPEAKER_COUNT) {
+    if (sup == NULL || speaker >= sup->speaker_count ||
+        speaker >= NTASI_SPKSAFE_SPEAKER_COUNT) {
         return (uint8_t)NTASI_SPKSAFE_DVC_CHIP_MAX;
     }
     if (sup->tripped || !sup->armed) {
@@ -954,10 +1029,11 @@ bool ntasi_spksafe_sense_proven(const struct ntasi_spksafe_supervisor *sup)
 {
     unsigned int i;
 
-    if (sup == NULL) {
+    if (sup == NULL || sup->speaker_count == 0u ||
+        sup->speaker_count > NTASI_SPKSAFE_SPEAKER_COUNT) {
         return false;
     }
-    for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
+    for (i = 0; i < sup->speaker_count; i++) {
         if (!sup->speakers[i].sense_ever_live) {
             return false;
         }

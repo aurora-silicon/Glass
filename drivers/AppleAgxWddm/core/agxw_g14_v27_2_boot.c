@@ -684,20 +684,294 @@ static void g14v27_g14x_kick_masks(uint32_t id_unk18, uint32_t clusters, uint32_
     out[2] = m2;
 }
 
-static void put_aux_pstates(uint8_t *hw, size_t at)
+static uint32_t agxw_u64_bitlen(uint64_t v)
+{
+    uint32_t n = 0u;
+    while (v != 0u)
+    {
+        v >>= 1;
+        n++;
+    }
+    return n;
+}
+
+/* Pure-integer IEEE-754 binary32 (round-to-nearest-even) encoding of
+ * (neg ? -1 : +1) * (num / den). Zero floating-point instructions in KM/core. */
+static uint32_t agxw_f32_from_u64_ratio(uint64_t num, uint64_t den, uint32_t neg)
+{
+    uint32_t sign = neg ? UINT32_C(0x80000000) : 0u;
+    uint32_t bn, bd, sig = 0u;
+    int exp;
+    uint64_t rem, div;
+
+    if (num == 0u || den == 0u)
+        return sign;
+    while (((num | den) >> 61) != 0u)
+    {
+        num >>= 1;
+        den >>= 1;
+    }
+    if (num == 0u || den == 0u)
+        return sign;
+
+    bn = agxw_u64_bitlen(num);
+    bd = agxw_u64_bitlen(den);
+    exp = (int)bn - (int)bd;
+    if (exp >= 0)
+    {
+        if (num < (den << (uint32_t)exp))
+            exp--;
+    }
+    else
+    {
+        if ((num << (uint32_t)(-exp)) < den)
+            exp--;
+    }
+
+    if (exp >= 0)
+    {
+        rem = num;
+        div = den << (uint32_t)exp;
+    }
+    else
+    {
+        rem = num << (uint32_t)(-exp);
+        div = den;
+    }
+
+    for (uint32_t i = 0u; i < 24u; i++)
+    {
+        sig <<= 1;
+        if (rem >= div)
+        {
+            rem -= div;
+            sig |= 1u;
+        }
+        rem <<= 1;
+    }
+    if (rem > div || (rem == div && (sig & 1u) != 0u))
+    {
+        sig++;
+        if (sig >= UINT32_C(0x01000000))
+        {
+            sig >>= 1;
+            exp++;
+        }
+    }
+
+    {
+        int biased = exp + 127;
+        if (biased <= 0)
+            return sign;
+        if (biased >= 255)
+            return sign | UINT32_C(0x7f800000);
+        return sign | ((uint32_t)biased << 23) | (sig & UINT32_C(0x7fffff));
+    }
+}
+
+static int validate_aux_opp(const struct agxw_gpu_aux_opp *aux)
+{
+    uint32_t i;
+    if (aux == NULL || aux->count < 2u || aux->count > AGXW_GPU_OPP_MAX_STATES)
+        return 0;
+    /* State 0 is off (0 MHz) or the 24 MHz XO idle state on G14X ADTs. */
+    if (aux->dies < 1u || aux->dies > 2u || aux->freq_mhz[0] > 50u)
+        return 0;
+    for (i = 1u; i < aux->count; i++)
+    {
+        if (aux->freq_mhz[i] < 100u || aux->freq_mhz[i] > 3000u)
+            return 0;
+        if (i > 1u && aux->freq_mhz[i] < aux->freq_mhz[i - 1u])
+            return 0;
+        if (aux->volt_mv[0][i] < 400u || aux->volt_mv[0][i] > 1500u)
+            return 0;
+        if (aux->dies == 2u && (aux->volt_mv[1][i] < 400u || aux->volt_mv[1][i] > 1500u))
+            return 0;
+    }
+    return aux->freq_mhz[aux->count - 1u] > aux->freq_mhz[1u];
+}
+
+static int resolve_opp_table(struct agxw_g14v27_boot_state *s,
+                             const struct agxw_g17_boot_config *config)
+{
+    const struct agxw_g14v27_chip_spec *chip = s->chip;
+    const struct agxw_gpu_opp_table *src = config->opp_table;
+    uint32_t i, t;
+
+    if (chip == NULL)
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+
+    if (src == NULL || src->count == 0u)
+    {
+        /* Only T8103 (M1 Air/Mini/iMac) has a built-in verified OPP table.
+         * All 7 other G13/G14 SoCs (T8112, T6000..T6002, T6020..T6022) MUST
+         * supply live-ADT OPP tables and fail closed if absent so T8103
+         * voltages and 19.5 W power limits are never written to them. */
+        if (chip->chip_id != 0x8103u)
+            return AGXW_G17_BOOT_ERR_ARGUMENT;
+
+        memset(&s->opp, 0, sizeof(s->opp));
+        s->opp.count = G14V27_T8103_OPP_COUNT;
+        s->opp.table_count = 1u;
+        s->opp.base_pstate = G14V27_T8103_BASE_PSTATE;
+        s->opp.max_power_mw = G14V27_T8103_MAX_POWER_MW;
+        s->opp.power_sample_ms = G14V27_T8103_PWR_SAMPLE_MS;
+        s->opp.power_sample_aic_clks = G14V27_T8103_PWR_SAMPLE_AIC_CLKS;
+        s->opp.has_sram_table = 1u;
+        s->opp.has_power_zone0 = chip->has_power_zone0;
+        s->opp.power_zone_target0 = chip->pz0_target;
+        s->opp.power_zone_target_offset0 = chip->pz0_offset;
+        s->opp.power_zone_filter_tc0 = chip->pz0_filter_tc;
+        for (i = 0u; i < G14V27_T8103_OPP_COUNT; i++)
+        {
+            s->opp.freq_mhz[i] = g14v27_t8103_freq_mhz[i];
+            s->opp.core_mv[0][i] = g14v27_t8103_volt_mv[i];
+            s->opp.sram_mv[0][i] = g14v27_t8103_sram_mv[i];
+            s->opp_rel_a_f32[i] = g14v27_t8103_rel_a_f32[i];
+            s->opp_rel_b_f32[i] = g14v27_t8103_rel_b_f32[i];
+        }
+        s->opp_max_pstate = G14V27_T8103_MAX_PSTATE;
+        s->opp_base_pstate = G14V27_T8103_BASE_PSTATE;
+        s->opp_max_freq_mhz = G14V27_T8103_MAX_FREQ_MHZ;
+        s->opp_max_power_mw = G14V27_T8103_MAX_POWER_MW;
+        s->opp_pwr_sample_ms = G14V27_T8103_PWR_SAMPLE_MS;
+        s->opp_pwr_sample_aic_clks = G14V27_T8103_PWR_SAMPLE_AIC_CLKS;
+        return 0;
+    }
+
+    if (src->count < 2u || src->count > AGXW_GPU_OPP_MAX_STATES ||
+        src->table_count < 1u || src->table_count > AGXW_GPU_OPP_MAX_TABLES)
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    if (src->freq_mhz[0] != 0u)
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+
+    for (i = 1u; i < src->count; i++)
+    {
+        if (src->freq_mhz[i] < 100u || src->freq_mhz[i] > 3000u)
+            return AGXW_G17_BOOT_ERR_ARGUMENT;
+        if (i > 1u && src->freq_mhz[i] < src->freq_mhz[i - 1u])
+            return AGXW_G17_BOOT_ERR_ARGUMENT;
+        for (t = 0u; t < src->table_count; t++)
+        {
+            uint32_t mv = src->core_mv[t][i];
+            if (mv < 400u || mv > 1500u)
+                return AGXW_G17_BOOT_ERR_ARGUMENT;
+        }
+    }
+    if (src->freq_mhz[src->count - 1u] <= src->freq_mhz[1u])
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+
+    /* G14X (T6020/T6021/T6022) firmware requires valid CS and AFR OPP tables. */
+    if (chip->is_g14x != 0u && (!validate_aux_opp(&src->cs) || !validate_aux_opp(&src->afr)))
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+
+    s->opp = *src;
+    /* Normalize off state 0 core voltage and compute SRAM voltage floor per lane. */
+    for (t = 0u; t < s->opp.table_count; t++)
+    {
+        if (s->opp.core_mv[t][0] == 0u)
+            s->opp.core_mv[t][0] = 400u;
+        for (i = 0u; i < s->opp.count; i++)
+        {
+            uint32_t sv = (s->opp.has_sram_table != 0u) ? s->opp.sram_mv[t][i] : 0u;
+            uint32_t floor_mv = s->opp.core_mv[t][i];
+            if (floor_mv < chip->min_sram_mv)
+                floor_mv = chip->min_sram_mv;
+            if (sv < floor_mv)
+                sv = floor_mv;
+            s->opp.sram_mv[t][i] = sv;
+        }
+    }
+
+    s->opp_max_pstate = s->opp.count - 1u;
+    s->opp_base_pstate = (s->opp.base_pstate >= 1u && s->opp.base_pstate < s->opp_max_pstate)
+                             ? s->opp.base_pstate
+                             : 1u;
+    s->opp_max_freq_mhz = s->opp.freq_mhz[s->opp_max_pstate];
+    s->opp_max_power_mw =
+        (s->opp.max_power_mw != 0u) ? s->opp.max_power_mw : chip->default_max_power_mw;
+    s->opp_pwr_sample_ms =
+        (s->opp.power_sample_ms != 0u) ? s->opp.power_sample_ms : chip->pwr_sample_ms;
+    if (s->opp_pwr_sample_ms == 0u)
+        s->opp_pwr_sample_ms = 8u;
+    s->opp_pwr_sample_aic_clks = (s->opp.power_sample_aic_clks != 0u)
+                                     ? s->opp.power_sample_aic_clks
+                                     : chip->pwr_sample_aic_clks;
+    if (s->opp_pwr_sample_aic_clks == 0u)
+        s->opp_pwr_sample_aic_clks = s->opp_pwr_sample_ms * 24000u;
+
+    /* Compute COMMON26_HW_PERF_RELATIVE_A & RELATIVE_B via integer IEEE-754 ratios. */
+    {
+        uint32_t base_f = s->opp.freq_mhz[s->opp_base_pstate];
+        uint32_t max_f = s->opp_max_freq_mhz;
+        uint64_t max_dyn = 0u;
+        uint32_t have_pwr = 1u;
+
+        for (i = 1u; i < s->opp.count; i++)
+        {
+            if (s->opp.power_mw[i] == 0u)
+                have_pwr = 0u;
+        }
+        if (!have_pwr)
+        {
+            uint64_t vf = (uint64_t)s->opp.core_mv[0][s->opp_max_pstate];
+            max_dyn = (uint64_t)s->opp.freq_mhz[s->opp_max_pstate] * vf * vf;
+            if (max_dyn == 0u)
+                max_dyn = 1u;
+        }
+        else if (s->opp.power_mw[s->opp_max_pstate] != 0u && s->opp.max_power_mw == 0u)
+        {
+            s->opp_max_power_mw = s->opp.power_mw[s->opp_max_pstate];
+        }
+
+        memset(s->opp_rel_a_f32, 0, sizeof(s->opp_rel_a_f32));
+        memset(s->opp_rel_b_f32, 0, sizeof(s->opp_rel_b_f32));
+        for (i = 1u; i < s->opp.count; i++)
+        {
+            if (have_pwr)
+            {
+                s->opp_rel_a_f32[i] = agxw_f32_from_u64_ratio(
+                    UINT64_C(100) * (uint64_t)s->opp.power_mw[i], (uint64_t)s->opp_max_power_mw,
+                    0u);
+            }
+            else
+            {
+                uint64_t mv = (uint64_t)s->opp.core_mv[0][i];
+                uint64_t dyn = (uint64_t)s->opp.freq_mhz[i] * mv * mv;
+                s->opp_rel_a_f32[i] = agxw_f32_from_u64_ratio(UINT64_C(100) * dyn, max_dyn, 0u);
+            }
+            if (i > s->opp_base_pstate && max_f > base_f)
+            {
+                s->opp_rel_b_f32[i] = agxw_f32_from_u64_ratio(
+                    UINT64_C(100) * (uint64_t)(s->opp.freq_mhz[i] - base_f),
+                    (uint64_t)(max_f - base_f), 0u);
+            }
+        }
+    }
+    return 0;
+}
+
+static void put_aux_pstates(uint8_t *hw, size_t at, const struct agxw_gpu_aux_opp *aux,
+                            uint32_t min_sram_mv)
 {
     uint32_t i, lane;
-    /* top = 6, cap = 6, 7 frequencies + 2 voltage lanes + 2 SRAM voltage lanes (g14_v27_2_abi.rs) */
-    st32(hw, at + 0x00u, G14V27_T8103_MAX_PSTATE);
-    st32(hw, at + 0x04u, G14V27_T8103_MAX_PSTATE);
-    for (i = 0u; i < G14V27_T8103_OPP_COUNT; i++)
+    uint32_t top = (aux->count > 0u) ? (aux->count - 1u) : 0u;
+    uint32_t sram_floor = (aux->sram_floor_mv != 0u) ? aux->sram_floor_mv : min_sram_mv;
+
+    /* top, cap, up to 16 frequencies + 2 voltage lanes + 2 SRAM voltage lanes (g14_v27_2_abi.rs) */
+    st32(hw, at + 0x00u, top);
+    st32(hw, at + 0x04u, top);
+    for (i = 0u; i < aux->count && i < AGXW_GPU_OPP_MAX_STATES; i++)
     {
-        st32(hw, at + 0x08u + (size_t)i * 4u, g14v27_t8103_freq_mhz[i]);
+        st32(hw, at + 0x08u + (size_t)i * 4u, aux->freq_mhz[i]);
         for (lane = 0u; lane < 2u; lane++)
         {
+            uint32_t die = (lane < aux->dies) ? lane : 0u;
+            uint32_t mv = aux->volt_mv[die][i];
+            uint32_t smv = (mv < sram_floor) ? sram_floor : mv;
             size_t cell = (size_t)(2u * i + lane) * 4u;
-            st32(hw, at + 0x48u + cell, g14v27_t8103_volt_mv[i]);
-            st32(hw, at + 0xc8u + cell, g14v27_t8103_sram_mv[i]);
+            st32(hw, at + 0x48u + cell, mv);
+            st32(hw, at + 0xc8u + cell, smv);
         }
     }
 }
@@ -838,7 +1112,7 @@ static int build_hardware(struct agxw_g17_boot *b, struct agxw_g14v27_boot_state
     st32(hw, G14V27_HW_GPU_CORE_ID_OFF, chip->gpu_core);
     st32(hw, G14V27_HW_GPU_REV_ID_OFF, rev_id);
     st32(hw, G14V27_HW_NUM_CORES_OFF, s->total_active_cores);
-    st32(hw, G14V27_HW_MAX_PSTATE_OFF, G14V27_T8103_MAX_PSTATE);
+    st32(hw, G14V27_HW_MAX_PSTATE_OFF, s->opp_max_pstate);
 
     if (chip->hw_family == 4u)
     {
@@ -854,7 +1128,7 @@ static int build_hardware(struct agxw_g17_boot *b, struct agxw_g14v27_boot_state
         st32(hw, 0x0fe4u, 1u);
         st32(hw, 0x0fecu, 24000u);
         st32(hw, 0x0ff0u, 1u);
-        st32(hw, 0x0ff4u, G14V27_T8103_PWR_SAMPLE_MS);
+        st32(hw, 0x0ff4u, s->opp_pwr_sample_ms);
         st32(hw, 0x0ffcu, 1u);
         st32(hw, 0x1000u, 1u);
         st32(hw, 0x1004u, 1u);
@@ -881,7 +1155,7 @@ static int build_hardware(struct agxw_g17_boot *b, struct agxw_g14v27_boot_state
         st32(hw, 0x277cu + s273, 0x10000u);
         st32(hw, 0x2780u + s273, 0x10000u);
         memset(hw + 0x26d0u, 0xff, 0x30u);
-        sram_lanes = 1u;
+        sram_lanes = (s->opp.table_count > 1u) ? G14V27_HW_PERF_LANES : 1u;
     }
     else
     {
@@ -897,7 +1171,7 @@ static int build_hardware(struct agxw_g17_boot *b, struct agxw_g14v27_boot_state
             st32(hw, 0x0fe4u, 1u);
         st32(hw, 0x0fecu, 24000u);
         st32(hw, 0x0ff0u, 1u);
-        st32(hw, 0x0ff4u, G14V27_T8103_PWR_SAMPLE_MS);
+        st32(hw, 0x0ff4u, s->opp_pwr_sample_ms);
         st32(hw, 0x0ffcu, 1u);
         st32(hw, 0x1028u, 0u);
         st32(hw, 0x1054u, is_x ? 0u : 1u); /* assisted_completion: G14G=1, G14X=0 */
@@ -908,8 +1182,9 @@ static int build_hardware(struct agxw_g17_boot *b, struct agxw_g14v27_boot_state
         if (is_x)
         {
             g14v27_g14x_kick_masks(s->id_unk18, s->num_clusters, s->total_active_cores, masks);
-            put_aux_pstates(hw, G14V27_HW_AUX_PSTATES_CS_OFF);
-            put_aux_pstates(hw, G14V27_HW_AUX_PSTATES_AFR_OFF);
+            put_aux_pstates(hw, G14V27_HW_AUX_PSTATES_CS_OFF, &s->opp.cs, chip->csafr_min_sram_mv);
+            put_aux_pstates(hw, G14V27_HW_AUX_PSTATES_AFR_OFF, &s->opp.afr,
+                            chip->csafr_min_sram_mv);
         }
         else
         {
@@ -938,22 +1213,23 @@ static int build_hardware(struct agxw_g17_boot *b, struct agxw_g14v27_boot_state
         sram_lanes = G14V27_HW_PERF_LANES;
     }
 
-    /* 7-state OPP table (COMMON26_HW_PERF_*, v27_2.rs:1820-1876) */
-    for (i = 0u; i < G14V27_T8103_OPP_COUNT; i++)
+    /* Resolved live-ADT (or T8103 built-in) OPP table (COMMON26_HW_PERF_*, v27_2.rs:1820-1876) */
+    for (i = 0u; i < s->opp.count && i < G14V27_HW_PERF_ROWS; i++)
     {
         size_t row = (size_t)i * G14V27_HW_PERF_ROW_STRIDE;
-        st32(hw, G14V27_HW_PERF_FREQ_OFF + (size_t)i * 4u, g14v27_t8103_freq_mhz[i]);
+        st32(hw, G14V27_HW_PERF_FREQ_OFF + (size_t)i * 4u, s->opp.freq_mhz[i]);
         st32(hw, G14V27_HW_PERF_SCALE_OFF + (size_t)i * 4u, G14V27_SRAM_K_1_02);
-        st32(hw, G14V27_HW_PERF_REL_A_OFF + (size_t)i * 4u, g14v27_t8103_rel_a_f32[i]);
-        if (i > G14V27_T8103_BASE_PSTATE)
-            st32(hw, G14V27_HW_PERF_REL_B_OFF + (size_t)i * 4u, g14v27_t8103_rel_b_f32[i]);
+        st32(hw, G14V27_HW_PERF_REL_A_OFF + (size_t)i * 4u, s->opp_rel_a_f32[i]);
+        if (i > s->opp_base_pstate)
+            st32(hw, G14V27_HW_PERF_REL_B_OFF + (size_t)i * 4u, s->opp_rel_b_f32[i]);
         for (lane = 0u; lane < G14V27_HW_PERF_LANES; lane++)
         {
+            uint32_t tbl = (lane < s->opp.table_count) ? lane : 0u;
             st32(hw, G14V27_HW_PERF_CORE_VOLT_OFF + row + (size_t)lane * 4u,
-                 g14v27_t8103_volt_mv[i]);
+                 s->opp.core_mv[tbl][i]);
             if (lane < sram_lanes)
                 st32(hw, G14V27_HW_PERF_SRAM_VOLT_OFF + row + (size_t)lane * 4u,
-                     g14v27_t8103_sram_mv[i]);
+                     s->opp.sram_mv[tbl][i]);
         }
     }
     for (i = 0u; i < G14V27_HW_PERF_ROWS; i++)
@@ -968,9 +1244,19 @@ static int build_controller(struct agxw_g17_boot *b, struct agxw_g14v27_boot_sta
     int is_x = g14_is_x(s);
     uint32_t ctrl_bytes = is_x ? G14V27_CONTROLLER_BYTES_G14X : G14V27_CONTROLLER_BYTES;
     uint8_t *p;
-    const uint32_t max_state = G14V27_T8103_MAX_PSTATE * 100u; /* 600 */
-    const uint32_t base_state = G14V27_T8103_BASE_PSTATE * 100u; /* 100 */
-    const uint32_t ppm_samples = 100u / G14V27_T8103_PWR_SAMPLE_MS; /* 12 */
+    const uint32_t max_state = s->opp_max_pstate * 100u;
+    const uint32_t base_state = s->opp_base_pstate * 100u;
+    const uint32_t sample_ms = (s->opp_pwr_sample_ms != 0u) ? s->opp_pwr_sample_ms : 8u;
+    const uint32_t sample_aic = s->opp_pwr_sample_aic_clks;
+    const uint32_t ppm_samples = (100u / sample_ms != 0u) ? (100u / sample_ms) : 1u;
+    const uint32_t max_pwr_mw = s->opp_max_power_mw;
+    const uint32_t max_pwr_f32 = agxw_f32_from_u64_ratio((uint64_t)max_pwr_mw, 1u, 0u);
+    const uint32_t pwr_pstate_k_f32 =
+        agxw_f32_from_u64_ratio((uint64_t)max_state, (uint64_t)max_pwr_mw, 1u);
+    const uint32_t boost_unk_k_f32 =
+        agxw_f32_from_u64_ratio((uint64_t)(s->opp_max_pstate - s->opp_base_pstate) * 100u, 95u,
+                                0u);
+    const uint32_t max_pstate_scaled_f32 = agxw_f32_from_u64_ratio((uint64_t)max_state, 1u, 0u);
     int st;
 
     st = agxw_g14_v27_2_boot_alloc_fw(b, G14V27_ARENA_PRIV, ctrl_bytes,
@@ -980,14 +1266,14 @@ static int build_controller(struct agxw_g17_boot *b, struct agxw_g14v27_boot_sta
     p = s->controller.buf.cpu;
 
     /* Controller layout (G14G offsets relocated via g14_ctrl_at for G14X) */
-    st32(p, g14_ctrl_at(is_x, 0x0004u), G14V27_T8103_PWR_SAMPLE_AIC_CLKS);
-    st32(p, g14_ctrl_at(is_x, 0x0008u), G14V27_T8103_PWR_SAMPLE_AIC_CLKS);
-    st32(p, g14_ctrl_at(is_x, 0x002cu), G14V27_T8103_BASE_PSTATE);
-    st32(p, g14_ctrl_at(is_x, 0x0030u), G14V27_T8103_BASE_PSTATE);
+    st32(p, g14_ctrl_at(is_x, 0x0004u), sample_aic);
+    st32(p, g14_ctrl_at(is_x, 0x0008u), sample_aic);
+    st32(p, g14_ctrl_at(is_x, 0x002cu), s->opp_base_pstate);
+    st32(p, g14_ctrl_at(is_x, 0x0030u), s->opp_base_pstate);
     st32(p, g14_ctrl_at(is_x, 0x0050u), 100u);
     st32(p, g14_ctrl_at(is_x, 0x009cu), 1u);
     st32(p, g14_ctrl_at(is_x, 0x00a0u), 1u);
-    st32(p, g14_ctrl_at(is_x, 0x00a4u), G14V27_T8103_BASE_PSTATE);
+    st32(p, g14_ctrl_at(is_x, 0x00a4u), s->opp_base_pstate);
     st32(p, g14_ctrl_at(is_x, 0x00a8u), 1u);
 
     /* Power controller */
@@ -996,13 +1282,13 @@ static int build_controller(struct agxw_g17_boot *b, struct agxw_g14v27_boot_sta
     st32(p, g14_ctrl_at(is_x, 0x09dcu), G14V27_PWR_FILTER_A);
     st32(p, g14_ctrl_at(is_x, 0x09e4u), G14V27_PWR_KI);
     st32(p, g14_ctrl_at(is_x, 0x09ecu), 0u);
-    st32(p, g14_ctrl_at(is_x, 0x09f0u), G14V27_PWR_MAX_POWER_F32);
+    st32(p, g14_ctrl_at(is_x, 0x09f0u), max_pwr_f32);
     st32(p, g14_ctrl_at(is_x, 0x09f4u), G14V27_PWR_KP);
-    st32(p, g14_ctrl_at(is_x, 0x09fcu), G14V27_PWR_PSTATE_RELATED_K);
+    st32(p, g14_ctrl_at(is_x, 0x09fcu), pwr_pstate_k_f32);
     st32(p, g14_ctrl_at(is_x, 0x0a00u), 40u);
     st32(p, g14_ctrl_at(is_x, 0x0a04u), max_state);
     st32(p, g14_ctrl_at(is_x, 0x0a08u), max_state);
-    st32(p, g14_ctrl_at(is_x, 0x0a14u), G14V27_T8103_MAX_POWER_MW);
+    st32(p, g14_ctrl_at(is_x, 0x0a14u), max_pwr_mw);
     st32(p, g14_ctrl_at(is_x, 0x0a48u), max_state);
 
     /* PPM limiter */
@@ -1014,10 +1300,9 @@ static int build_controller(struct agxw_g17_boot *b, struct agxw_g14v27_boot_sta
     st32(p, g14_ctrl_at(is_x, 0x0aacu), G14V27_PPM_KP);
     st32(p, g14_ctrl_at(is_x, 0x0ab8u), 40u);
     st32(p, g14_ctrl_at(is_x, 0x0abcu), max_state);
-    st32(p, g14_ctrl_at(is_x, 0x0accu), G14V27_T8103_MAX_POWER_MW);
+    st32(p, g14_ctrl_at(is_x, 0x0accu), max_pwr_mw);
     st32(p, g14_ctrl_at(is_x, 0x0ad8u), ppm_samples);
-    st64(p, g14_ctrl_at(is_x, 0x0ae0u),
-         (uint64_t)ppm_samples * (uint64_t)G14V27_T8103_PWR_SAMPLE_AIC_CLKS);
+    st64(p, g14_ctrl_at(is_x, 0x0ae0u), (uint64_t)ppm_samples * (uint64_t)sample_aic);
 
     /* Performance utilization governor */
     st32(p, g14_ctrl_at(is_x, 0x0b38u), 85u);
@@ -1038,7 +1323,7 @@ static int build_controller(struct agxw_g17_boot *b, struct agxw_g14v27_boot_sta
     st32(p, g14_ctrl_at(is_x, 0x0b78u), G14V27_F32_95_0);
     st32(p, g14_ctrl_at(is_x, 0x0b7cu), G14V27_PERF_KP);
     st32(p, g14_ctrl_at(is_x, 0x0b80u), G14V27_PERF_KP2);
-    st32(p, g14_ctrl_at(is_x, 0x0b84u), G14V27_BOOST_STATE_UNK_K);
+    st32(p, g14_ctrl_at(is_x, 0x0b84u), boost_unk_k_f32);
     st32(p, g14_ctrl_at(is_x, 0x0b88u), base_state);
     st32(p, g14_ctrl_at(is_x, 0x0b8cu), max_state);
     st32(p, g14_ctrl_at(is_x, 0x0b90u), base_state);
@@ -1048,8 +1333,8 @@ static int build_controller(struct agxw_g17_boot *b, struct agxw_g14v27_boot_sta
     /* Fast-die thermal loop & limits */
     st32(p, g14_ctrl_at(is_x, 0x2200u), G14V27_F32_65536_0);
     st32(p, g14_ctrl_at(is_x, 0x2204u), G14V27_PWR_MIN_DC_F32);
-    st32(p, g14_ctrl_at(is_x, 0x2208u), G14V27_MAX_PSTATE_SCALED_F32);
-    st32(p, g14_ctrl_at(is_x, 0x220cu), s->chip->max_freq_mhz);
+    st32(p, g14_ctrl_at(is_x, 0x2208u), max_pstate_scaled_f32);
+    st32(p, g14_ctrl_at(is_x, 0x220cu), s->opp_max_freq_mhz);
     st32(p, g14_ctrl_at(is_x, 0x222cu), max_state);
     st64(p, g14_ctrl_at(is_x, 0x2278u), s->chip->fast_sensor_mask[0]);
     st32(p, g14_ctrl_at(is_x, 0x2280u), 8000u);
@@ -1068,9 +1353,9 @@ static int build_controller(struct agxw_g17_boot *b, struct agxw_g14v27_boot_sta
     /* Average power loop */
     st32(p, g14_ctrl_at(is_x, 0x2880u), max_state);
     st32(p, g14_ctrl_at(is_x, 0x28e8u), 0u);
-    st32(p, g14_ctrl_at(is_x, 0x28f0u), G14V27_T8103_MAX_POWER_MW);
-    st32(p, g14_ctrl_at(is_x, 0x28f4u), G14V27_T8103_MAX_POWER_MW);
-    st32(p, g14_ctrl_at(is_x, 0x28f8u), G14V27_T8103_MAX_POWER_MW);
+    st32(p, g14_ctrl_at(is_x, 0x28f0u), max_pwr_mw);
+    st32(p, g14_ctrl_at(is_x, 0x28f4u), max_pwr_mw);
+    st32(p, g14_ctrl_at(is_x, 0x28f8u), max_pwr_mw);
     st32(p, g14_ctrl_at(is_x, 0x2904u), G14V27_AVG_TGT_FILTER_A_NEG);
     st32(p, g14_ctrl_at(is_x, 0x2908u), G14V27_AVG_TGT_FILTER_A);
     st32(p, g14_ctrl_at(is_x, 0x29f0u), G14V27_AVG_PWR_FILTER_A_NEG);
@@ -1080,8 +1365,8 @@ static int build_controller(struct agxw_g17_boot *b, struct agxw_g14v27_boot_sta
     st32(p, g14_ctrl_at(is_x, 0x2a10u), G14V27_AVG_PWR_KP);
     st32(p, g14_ctrl_at(is_x, 0x2a1cu), 40u);
     st32(p, g14_ctrl_at(is_x, 0x2a20u), max_state);
-    st32(p, g14_ctrl_at(is_x, 0x2a2cu), G14V27_PWR_MAX_POWER_F32);
-    st32(p, g14_ctrl_at(is_x, 0x2a30u), G14V27_T8103_MAX_POWER_MW);
+    st32(p, g14_ctrl_at(is_x, 0x2a2cu), max_pwr_f32);
+    st32(p, g14_ctrl_at(is_x, 0x2a30u), max_pwr_mw);
 
     /* SE controller */
     st32(p, g14_ctrl_at(is_x, 0x2b80u), G14V27_SE_FILTER_A_NEG);
@@ -1135,7 +1420,10 @@ static int build_globals_and_power(struct agxw_g17_boot *b, struct agxw_g14v27_b
     uint32_t glb_bytes = is_x ? G14V27_GLOBALS_BYTES_G14X : G14V27_GLOBALS_BYTES;
     uint8_t *g;
     uint8_t *pw;
-    const uint32_t ceiling = G14V27_T8103_MAX_PSTATE * 100u;
+    const uint32_t ceiling = s->opp_max_pstate * 100u;
+    const uint32_t max_pwr_mw = s->opp_max_power_mw;
+    const uint32_t sample_ms = (s->opp_pwr_sample_ms != 0u) ? s->opp_pwr_sample_ms : 8u;
+    const uint32_t avg_samples = (1000u / sample_ms != 0u) ? (1000u / sample_ms) : 125u;
     int st;
 
     st = agxw_g14_v27_2_boot_alloc_fw(b, G14V27_ARENA_SHARED_RO, glb_bytes,
@@ -1156,7 +1444,7 @@ static int build_globals_and_power(struct agxw_g17_boot *b, struct agxw_g14v27_b
     st32(g, g14_glb_at(is_x, 0x0060u), 0x10000u);
     st32(g, g14_glb_at(is_x, 0x0064u), 0x10000u);
     st32(g, g14_glb_at(is_x, 0x0068u), 0x30000u);
-    st32(g, g14_glb_at(is_x, 0x0084u), G14V27_T8103_MAX_POWER_MW);
+    st32(g, g14_glb_at(is_x, 0x0084u), max_pwr_mw);
     st32(g, g14_glb_at(is_x, 0x0088u), ceiling);
     st32(g, g14_glb_at(is_x, 0x008cu), ceiling);
     st32(g, g14_glb_at(is_x, 0x0098u), ceiling);
@@ -1203,8 +1491,10 @@ static int build_globals_and_power(struct agxw_g17_boot *b, struct agxw_g14v27_b
     st32(g, g14_glb_at(is_x, 0x0e28u), 3u);
     clean_poc(b, g, glb_bytes);
     s->pstate_ceiling = ceiling;
+    s->default_max_power_mw = max_pwr_mw;
+    s->current_max_power_mw = max_pwr_mw;
 
-    /* Power record (0x6a0 bytes, G13 branch in v27_2.rs:1978-2008) */
+    /* Power record (0x6a0 bytes, v27_2.rs:1978-2008) */
     st = agxw_g14_v27_2_boot_alloc_fw(b, G14V27_ARENA_SHARED, G14V27_POWER_BYTES,
                                       G14V27_PROT_FW_SHARED_RW, &s->power);
     if (st != 0)
@@ -1212,15 +1502,19 @@ static int build_globals_and_power(struct agxw_g17_boot *b, struct agxw_g14v27_b
     pw = s->power.buf.cpu;
 
     st32(pw, 0x00cu, 0u);
-    st32(pw, 0x010u, 1000u / G14V27_T8103_PWR_SAMPLE_MS); /* 125 */
+    st32(pw, 0x010u, avg_samples);
     st32(pw, 0x014u, G14V27_AVG_PWR_KI_DT);
     st32(pw, 0x018u, G14V27_AVG_PWR_KP);
     st32(pw, 0x01cu, 40u);
-    st32(pw, 0x020u, 125u);
-    /* T8103 power zone 0 from t8103.dtsi: <30000 100 6875> */
-    st32(pw, 0x024u, 30000u);
-    st32(pw, 0x028u, 29900u);
-    st32(pw, 0x02cu, 6875u);
+    st32(pw, 0x020u, avg_samples);
+    if (s->opp.has_power_zone0 != 0u && s->opp.power_zone_target0 != 0u)
+    {
+        uint32_t pz_tgt = s->opp.power_zone_target0;
+        uint32_t pz_off = s->opp.power_zone_target_offset0;
+        st32(pw, 0x024u, pz_tgt);
+        st32(pw, 0x028u, (pz_tgt > pz_off) ? (pz_tgt - pz_off) : 0u);
+        st32(pw, 0x02cu, s->opp.power_zone_filter_tc0);
+    }
     st32(pw, 0x0c8u, 9880u);
     st32(pw, 0x0ccu, 8000u);
     st32(pw, 0x0d0u, (uint32_t)(int32_t)-220);
@@ -1231,7 +1525,7 @@ static int build_globals_and_power(struct agxw_g17_boot *b, struct agxw_g14v27_b
     st32(pw, 0x108u, G14V27_F32_100_0);
     st32(pw, 0x10cu, G14V27_F32_400_0);
     st32(pw, 0x110u, 200u);
-    st32(pw, 0x12cu, G14V27_T8103_MAX_POWER_MW);
+    st32(pw, 0x12cu, max_pwr_mw);
     st32(pw, 0x130u, G14V27_PPM_KP);
     st32(pw, 0x134u, G14V27_PPM_KI_DT);
     st32(pw, 0x5e0u, 1u);
@@ -1906,12 +2200,13 @@ static int publish_idle_policy(struct agxw_g17_boot *b, struct agxw_g14v27_boot_
     return tx_send(b, G14V27_EP_DOORBELL, G14V27_DEVICE_CONTROL_KICK, WAIT_TX_BOOT_US);
 }
 
-/* ---- PMGR ps_pmp / ps_gfx Power Control (shared agxw_boot_common) ------------------ */
+/* ---- PMGR Power Control (shared agxw_boot_common) ---------------------------------- */
 
-static int pmgr_set_domain(struct agxw_g17_boot *b, uint32_t offset, uint32_t target,
-                           int clear_auto, uint32_t *before_out, uint32_t *after_out)
+static int pmgr_set_domain(struct agxw_g17_boot *b, uint32_t window, uint32_t offset,
+                           uint32_t target, int clear_auto, uint32_t *before_out,
+                           uint32_t *after_out)
 {
-    return agxw_boot_pmgr_transition(b, AGXW_G17_WINDOW_GFX1, offset, target,
+    return agxw_boot_pmgr_transition(b, window, offset, target,
                                      clear_auto ? G14V27_PMGR_PS_AUTO_ENABLE : 0u, 0u,
                                      WAIT_POWER_US, 1u, 10000u, before_out, after_out);
 }
@@ -1994,6 +2289,32 @@ int agxw_g14_v27_2_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_
     memset(s, 0, sizeof(*s));
     s->self_buf = state_buf;
     s->chip = agxw_g14v27_chip_lookup(config->chip_id);
+    if (s->chip == NULL)
+        return fail_boot(b, AGXW_G17_STAGE_ADMIT, AGXW_G17_BOOT_ERR_ARGUMENT, config->chip_id);
+    if (resolve_opp_table(s, config) != 0)
+        return fail_boot(b, AGXW_G17_STAGE_ADMIT, AGXW_G17_BOOT_ERR_ARGUMENT, config->chip_id);
+
+    if (config->g14_pmgr_has_override != 0u)
+    {
+        s->pmgr_gfx_off = config->g14_pmgr_gfx_off;
+        s->pmgr_prereq_off = config->g14_pmgr_prereq_off;
+        s->pmgr_prereq2_off = config->g14_pmgr_prereq2_off;
+        s->pmgr_prereq_win = (config->g14_pmgr_prereq_win != 0u) ? config->g14_pmgr_prereq_win
+                                                                 : AGXW_G17_WINDOW_GFX1;
+        s->pmgr_prereq2_win = (config->g14_pmgr_prereq2_win != 0u) ? config->g14_pmgr_prereq2_win
+                                                                   : s->pmgr_prereq_win;
+    }
+    else
+    {
+        s->pmgr_gfx_off = s->chip->pmgr_gfx_off;
+        s->pmgr_prereq_off = s->chip->pmgr_prereq_off;
+        s->pmgr_prereq2_off = s->chip->pmgr_prereq2_off;
+        s->pmgr_prereq_win = (s->chip->pmgr_prereq_base != s->chip->pmgr_base)
+                                 ? AGXW_G14_WINDOW_PMGR_AUX
+                                 : AGXW_G17_WINDOW_GFX1;
+        s->pmgr_prereq2_win = s->pmgr_prereq_win;
+    }
+
     s->va_priv = G14V27_IOVA_PRIV_BASE;
     s->va_shared = G14V27_IOVA_SHARED_BASE;
     s->va_shared_ro = G14V27_IOVA_SHARED_RO_BASE;
@@ -2005,20 +2326,39 @@ int agxw_g14_v27_2_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_
     s->recover_diag.size = (uint32_t)sizeof(s->recover_diag);
     b->g14 = s;
 
-    /* 2. Power: ensure PMGR ps_pmp & ps_gfx active with AUTO_ENABLE cleared */
+    /* 2. Power: ensure per-chip PMGR prereq(s) & ps_gfx active with AUTO_ENABLE cleared */
     b->trace.stage = AGXW_G17_STAGE_POWER;
     {
-        /* Window 2 is mapped to T8103 PMGR (0x23b700000) when available. */
-        uint32_t probe = reg32(b, AGXW_G17_WINDOW_GFX1, G14V27_PMGR_PS_GFX_OFF);
+        uint32_t probe = reg32(b, AGXW_G17_WINDOW_GFX1, s->pmgr_gfx_off);
         if (probe != 0u && probe != UINT32_MAX)
         {
             s->has_pmgr_window = 1u;
-            st = pmgr_set_domain(b, G14V27_PMGR_PS_PMP_OFF, G14V27_PMGR_PS_ACTIVE, 0,
-                                 &b->trace.power_before[0], &b->trace.power_after[0]);
-            if (st != 0)
-                return fail_boot(b, AGXW_G17_STAGE_POWER, st, b->trace.power_after[0]);
-            st = pmgr_set_domain(b, G14V27_PMGR_PS_GFX_OFF, G14V27_PMGR_PS_ACTIVE, 1,
-                                 &b->trace.power_before[1], &b->trace.power_after[1]);
+            if (s->pmgr_prereq_off != G14V27_PMGR_OFF_NONE)
+            {
+                uint32_t pprobe = reg32(b, s->pmgr_prereq_win, s->pmgr_prereq_off);
+                if (pprobe != 0u && pprobe != UINT32_MAX)
+                {
+                    st = pmgr_set_domain(b, s->pmgr_prereq_win, s->pmgr_prereq_off,
+                                         G14V27_PMGR_PS_ACTIVE, 0, &b->trace.power_before[0],
+                                         &b->trace.power_after[0]);
+                    if (st != 0)
+                        return fail_boot(b, AGXW_G17_STAGE_POWER, st, b->trace.power_after[0]);
+                }
+            }
+            if (s->pmgr_prereq2_off != G14V27_PMGR_OFF_NONE)
+            {
+                uint32_t p2before = 0u, p2after = 0u;
+                uint32_t p2probe = reg32(b, s->pmgr_prereq2_win, s->pmgr_prereq2_off);
+                if (p2probe != 0u && p2probe != UINT32_MAX)
+                {
+                    st = pmgr_set_domain(b, s->pmgr_prereq2_win, s->pmgr_prereq2_off,
+                                         G14V27_PMGR_PS_ACTIVE, 0, &p2before, &p2after);
+                    if (st != 0)
+                        return fail_boot(b, AGXW_G17_STAGE_POWER, st, p2after);
+                }
+            }
+            st = pmgr_set_domain(b, AGXW_G17_WINDOW_GFX1, s->pmgr_gfx_off, G14V27_PMGR_PS_ACTIVE,
+                                 1, &b->trace.power_before[1], &b->trace.power_after[1]);
             if (st != 0)
                 return fail_boot(b, AGXW_G17_STAGE_POWER, st, b->trace.power_after[1]);
         }
@@ -3140,7 +3480,10 @@ int agxw_g14_v27_2_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off
 
     if (s != NULL && s->has_pmgr_window)
     {
-        (void)pmgr_set_domain(b, G14V27_PMGR_PS_GFX_OFF, G14V27_PMGR_PS_OFF, 1, &before, &after);
+        uint32_t gfx_off =
+            (s->pmgr_gfx_off != G14V27_PMGR_OFF_NONE) ? s->pmgr_gfx_off : G14V27_PMGR_PS_GFX_OFF;
+        (void)pmgr_set_domain(b, AGXW_G17_WINDOW_GFX1, gfx_off, G14V27_PMGR_PS_OFF, 1, &before,
+                              &after);
         if (out != NULL)
             out->power_gfx = after;
     }
@@ -3148,14 +3491,14 @@ int agxw_g14_v27_2_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off
     return 0;
 }
 
-static uint32_t g14_compute_effort_ceiling(uint32_t effort, uint32_t max_cap, uint32_t thermal_cap)
+static uint32_t g14_compute_effort_ceiling_base(uint32_t effort, uint32_t base_cap,
+                                                uint32_t max_cap, uint32_t thermal_cap)
 {
     uint32_t ceiling;
     if (effort == 0u || effort >= AGXW_G17_EFFORT_MAX)
         ceiling = max_cap;
     else
     {
-        uint32_t base_cap = G14V27_T8103_BASE_PSTATE * 100u;
         uint32_t span = (max_cap > base_cap) ? (max_cap - base_cap) : 0u;
         ceiling = base_cap + (uint32_t)(((uint64_t)effort * span) >> 16);
     }
@@ -3164,11 +3507,21 @@ static uint32_t g14_compute_effort_ceiling(uint32_t effort, uint32_t max_cap, ui
     return ceiling;
 }
 
+static uint32_t g14_compute_effort_ceiling(uint32_t effort, uint32_t max_cap, uint32_t thermal_cap)
+{
+    return g14_compute_effort_ceiling_base(effort, G14V27_T8103_BASE_PSTATE * 100u, max_cap,
+                                           thermal_cap);
+}
+
 int agxw_g14_v27_2_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
 {
     struct agxw_g14v27_boot_state *s =
         (b != NULL) ? (struct agxw_g14v27_boot_state *)b->g14 : NULL;
-    uint32_t max_cap = G14V27_T8103_MAX_PSTATE * 100u;
+    uint32_t max_ps = (s != NULL && s->opp_max_pstate != 0u) ? s->opp_max_pstate
+                                                             : G14V27_T8103_MAX_PSTATE;
+    uint32_t base_ps = (s != NULL && s->opp_base_pstate != 0u) ? s->opp_base_pstate
+                                                               : G14V27_T8103_BASE_PSTATE;
+    uint32_t max_cap = max_ps * 100u;
     uint32_t ceiling;
 
     if (b == NULL || s == NULL || !b->running || b->faulted)
@@ -3179,8 +3532,9 @@ int agxw_g14_v27_2_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
 
     if (b->default_pstate_cap_a != 0u)
         max_cap = b->default_pstate_cap_a;
-    /* Map effort [0..0x10000] to Globals ceiling [100..max_cap], clamped by thermal_pstate_cap. */
-    ceiling = g14_compute_effort_ceiling(effort, max_cap, s->thermal_pstate_cap);
+    /* Map effort [0..0x10000] to Globals ceiling [base*100..max_cap], clamped by thermal_pstate_cap. */
+    ceiling = g14_compute_effort_ceiling_base(effort, base_ps * 100u, max_cap,
+                                              s->thermal_pstate_cap);
 
     if (ceiling != s->pstate_ceiling)
     {
@@ -3207,6 +3561,8 @@ int agxw_g14_v27_2_boot_set_pstate_cap(struct agxw_g17_boot *b, uint32_t cap_x10
     struct agxw_g14v27_boot_state *s =
         (b != NULL) ? (struct agxw_g14v27_boot_state *)b->g14 : NULL;
     struct agxw_pstate_cap_desc desc;
+    uint32_t max_ps;
+    uint32_t def_pwr;
     int is_x;
     size_t opwr;
 
@@ -3214,14 +3570,19 @@ int agxw_g14_v27_2_boot_set_pstate_cap(struct agxw_g17_boot *b, uint32_t cap_x10
         return AGXW_G17_BOOT_ERR_STATE;
     is_x = g14_is_x(s);
     opwr = g14_glb_at(is_x, 0x0084u);
+    max_ps = (s->opp_max_pstate != 0u) ? s->opp_max_pstate : G14V27_T8103_MAX_PSTATE;
+    def_pwr = (s->opp_max_power_mw != 0u)
+                  ? s->opp_max_power_mw
+                  : ((s->chip != NULL) ? s->chip->default_max_power_mw
+                                       : G14V27_T8103_MAX_POWER_MW);
     memset(&desc, 0, sizeof(desc));
     desc.base = (uint8_t *)s->globals.buf.cpu;
     desc.off_cap_a = (uint32_t)g14_glb_at(is_x, 0x0088u);
     desc.off_cap_b = (uint32_t)g14_glb_at(is_x, 0x008cu);
     desc.off_cap_c = (uint32_t)g14_glb_at(is_x, 0x0098u);
     desc.off_max_power = (uint32_t)opwr;
-    desc.fallback_cap_a = G14V27_T8103_MAX_PSTATE * 100u;
-    desc.fallback_max_power_mw = G14V27_T8103_MAX_POWER_MW;
+    desc.fallback_cap_a = max_ps * 100u;
+    desc.fallback_max_power_mw = def_pwr;
     desc.clean_off = (uint32_t)(opwr & ~(size_t)63u);
     desc.clean_len = 64u;
     desc.mirror_pwr_base = (uint8_t *)s->power.buf.cpu;
@@ -3242,7 +3603,7 @@ int agxw_g14_v27_2_boot_read_perf(const struct agxw_g17_boot *b, struct agxw_g17
 {
     const struct agxw_g14v27_boot_state *s =
         (b != NULL) ? (const struct agxw_g14v27_boot_state *)b->g14 : NULL;
-    uint32_t ps, tgt;
+    uint32_t ps, tgt, opp_cnt, base_ps, max_ps;
 
     if (out == NULL)
         return AGXW_G17_BOOT_ERR_ARGUMENT;
@@ -3250,17 +3611,30 @@ int agxw_g14_v27_2_boot_read_perf(const struct agxw_g17_boot *b, struct agxw_g17
     if (b == NULL || s == NULL || !b->running || b->faulted || s->controller.buf.cpu == NULL)
         return AGXW_G17_BOOT_ERR_STATE;
 
+    opp_cnt = (s->opp.count != 0u) ? s->opp.count : G14V27_T8103_OPP_COUNT;
+    base_ps = (s->opp_base_pstate != 0u) ? s->opp_base_pstate : G14V27_T8103_BASE_PSTATE;
+    max_ps = (s->opp_max_pstate != 0u) ? s->opp_max_pstate : G14V27_T8103_MAX_PSTATE;
     ps = ld32(s->controller.buf.cpu, G14V27_CTRL_STATE_OFF);
     tgt = ld32(s->controller.buf.cpu, G14V27_CTRL_TARGET_OFF);
-    if (ps >= G14V27_T8103_OPP_COUNT)
-        ps = G14V27_T8103_BASE_PSTATE;
+    if (ps >= opp_cnt)
+        ps = base_ps;
     out->actual_pstate = ps;
     out->tgt_pstate = tgt;
-    out->max_pstate = G14V27_T8103_MAX_PSTATE;
-    out->freq_mhz = g14v27_t8103_freq_mhz[ps];
-    out->max_freq_mhz = (s->chip != NULL) ? s->chip->max_freq_mhz : G14V27_T8103_MAX_FREQ_MHZ;
-    out->voltage_mv = g14v27_t8103_volt_mv[ps];
-    out->max_voltage_mv = g14v27_t8103_volt_mv[G14V27_T8103_MAX_PSTATE];
+    out->max_pstate = max_ps;
+    if (s->opp.count != 0u)
+    {
+        out->freq_mhz = s->opp.freq_mhz[ps];
+        out->max_freq_mhz = s->opp_max_freq_mhz;
+        out->voltage_mv = s->opp.core_mv[0][ps];
+        out->max_voltage_mv = s->opp.core_mv[0][max_ps];
+    }
+    else
+    {
+        out->freq_mhz = g14v27_t8103_freq_mhz[ps];
+        out->max_freq_mhz = (s->chip != NULL) ? s->chip->max_freq_mhz : G14V27_T8103_MAX_FREQ_MHZ;
+        out->voltage_mv = g14v27_t8103_volt_mv[ps];
+        out->max_voltage_mv = g14v27_t8103_volt_mv[G14V27_T8103_MAX_PSTATE];
+    }
     out->gpu_power_mw = ld32(s->controller.buf.cpu, G14V27_CTRL_POWER_MW_OFF);
     out->temp_c_raw = ld32(s->controller.buf.cpu, G14V27_CTRL_TEMP_C_OFF);
     out->effort = b->current_effort;

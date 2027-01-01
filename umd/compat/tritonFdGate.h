@@ -13,8 +13,9 @@
  *                               dwm.exe still requires AgxwFirstDrawUmd.
  *
  * All admissions then run one shared tail, tritonFdEnvApply(): the process
- * gets HONEYKRISP_RT_DEVICE=1 in both environment views (Mesa reads it to
- * choose its bridge) before the backend loads.
+ * gets HONEYKRISP_RT_DEVICE=1 in the UCRT table (Mesa reads it to choose its
+ * bridge) before the backend loads, and not in the Win32 block, which child
+ * processes inherit.
  * Failure modes, one host check each: FAILURE-MODES-test-admission.md.
  * No Windows header here: umd/tests/tritonFdGateTests.c builds it natively.
  */
@@ -62,8 +63,8 @@ enum triton_fd_verdict tritonFdGateDecide(const struct triton_fd_gate_in *in);
  * them. */
 struct triton_fd_env_ops {
     void *ctx;
-    int (*reads_one)(void *ctx); /* both views read exactly "1" */
-    void (*set_one)(void *ctx);  /* write "1" into both views */
+    int (*reads_one)(void *ctx); /* the table reads "1", the block nothing */
+    void (*set_one)(void *ctx);  /* write "1" into the table only */
     void (*clear)(void *ctx);    /* remove it from both views */
 };
 

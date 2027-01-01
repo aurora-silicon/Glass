@@ -4,6 +4,7 @@
 #include <ntddk.h>
 #include <wdf.h>
 
+#include "AppleSmcButtonsCore.h"
 #include "../AppleSmc/AppleSmcIoctl.h"         /* GUID_DEVINTERFACE_APPLE_SMC */
 #include "../../common/smc/AppleSmcClient.h"   /* APPLE_SMC_CLIENT + DIAG_*   */
 
@@ -43,8 +44,7 @@
  */
 
 typedef struct _APPLE_SMC_BUTTONS_LINK {
-    APPLE_SMC_CLIENT Client;
-    BOOLEAN Open;
+    APPLE_SMC_CLIENT Client; /* Windows may close it (AppleSmcClient.h) */
 
     /* Mirrored from the last GET_STATUS. */
     UINT32 SessionUp;
@@ -55,9 +55,15 @@ typedef struct _APPLE_SMC_BUTTONS_LINK {
     UINT32 ConsecutiveFailures;
     UINT32 OpenCount;
 
-    /* Firmware width of "bHLD" and "MSLD", learned once via GET_KEY_INFO. */
+    /* Firmware width and presence of "bHLD" and "MSLD", learned once per
+     * link lifetime via GET_KEY_INFO.  Only genuine key-not-found marks a key
+     * absent; transient transport errors leave state UNKNOWN so the next tick
+     * retries without poisoning. */
     UCHAR PowerKeyWidth;
     UCHAR LidKeyWidth;
+    enum ntasi_smcbtn_key_probe PowerKeyState;
+    enum ntasi_smcbtn_key_probe LidKeyState;
+    BOOLEAN PowerKeyMissing;
     BOOLEAN LidKeyMissing;
 
     /* Real statuses, recorded where produced (the poll loop swallows them). */
@@ -84,6 +90,19 @@ AppleSmcButtonsLinkOpen(
     _Inout_ PAPPLE_SMC_BUTTONS_LINK Link
     );
 
+BOOLEAN
+AppleSmcButtonsLinkIsOpen(
+    _In_ const APPLE_SMC_BUTTONS_LINK *Link
+    );
+
+/* After a failure: the next open starts afresh and learns the key widths again. */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AppleSmcButtonsLinkDrop(
+    _Inout_ PAPPLE_SMC_BUTTONS_LINK Link
+    );
+
+/* The polling thread has ended. */
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 AppleSmcButtonsLinkClose(

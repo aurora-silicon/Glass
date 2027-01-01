@@ -260,13 +260,13 @@ int ntasi_mca_render_validate(const struct ntasi_mca_render_desc *d)
     }
 
     /*
-     * The number of amplifiers is not negotiable: the thermal supervisor models
-     * exactly NTASI_SPKSAFE_SPEAKER_COUNT of them, and a render stream with a
-     * different channel count would drive transducers the model does not know
-     * about.
+     * Speaker render streams carry 1..NTASI_SPKSAFE_SPEAKER_COUNT amps
+     * (1-amp J773, 4-amp J413/J613/J493/J713, 6-amp J314/J414/J415/J514/J614).
+     * ntasi_mca_render_validate_against_sense() additionally enforces that the
+     * paired sense stream carries exactly 2 * channels I/V channels.
      */
     if (d != &ntasi_mca_headphone_render &&
-        d->channels != NTASI_SPKSAFE_SPEAKER_COUNT) {
+        (d->channels == 0u || d->channels > NTASI_SPKSAFE_SPEAKER_COUNT)) {
         return NTASI_MCA_RENDER_ERR_GEOMETRY;
     }
 

@@ -85,7 +85,7 @@ typedef struct {
     int SharedChunks[1], ExtraChunks;
     PUCHAR FwDataMap, PristineData;
     size_t PristineDataSize;
-    BOOLEAN NeedColdRestart, IdleOff;
+    BOOLEAN NeedColdRestart, IdleOff, FwDead;
     ULONGLONG IdleSince;
     ULONG IdleOffCount;
 } APPLE_ISP_DIRECT_STATE;

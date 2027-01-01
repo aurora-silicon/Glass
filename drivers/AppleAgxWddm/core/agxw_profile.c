@@ -381,6 +381,11 @@ int agxw_profile_is_g18(const struct agxw_hardware_profile *profile)
     return agxw_profile_valid(profile) && profile->id == AGXW_PROFILE_J804;
 }
 
+int agxw_profile_uses_post_office(const struct agxw_hardware_profile *profile)
+{
+    return agxw_profile_gpu_generation(profile) >= 18u;
+}
+
 int agxw_profile_is_single_asc(const struct agxw_hardware_profile *profile)
 {
     return agxw_profile_is_g14_v27_2(profile) || agxw_profile_is_g15(profile) ||

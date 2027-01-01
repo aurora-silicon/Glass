@@ -64,8 +64,9 @@
  * supervisor's verdict can never be checked in one place and acted on in
  * another.
  */
-static BOOLEAN AppleMcaRenderAuthorise(PNTASI_MCA_ADAPTER Adapter,
-                                       struct ntasi_mca_render_auth *Auth)
+static BOOLEAN AppleMcaRenderAuthoriseEx(PNTASI_MCA_ADAPTER Adapter,
+                                         BOOLEAN RequireSgv2Lease,
+                                         struct ntasi_mca_render_auth *Auth)
 {
     /*
      * Every refusal goes THROUGH the authoriser rather than around it.
@@ -83,8 +84,13 @@ static BOOLEAN AppleMcaRenderAuthorise(PNTASI_MCA_ADAPTER Adapter,
      * ntasi_mca_render_auth, and tests/test_j414s_av_memory_contract.py
      * asserts exactly that over the whole driver.
      */
-    BOOLEAN gates = (BOOLEAN)(Adapter->RenderPermitted && Adapter->SafetyArmed &&
-                              AppleMcaSafetyRenderPermitted(Adapter));
+    BOOLEAN safetyOk = RequireSgv2Lease
+                           ? AppleMcaSafetyRenderPermitted(Adapter)
+                           : AppleMcaSafetyTransportPermitted(Adapter);
+    BOOLEAN gates = (BOOLEAN)(Adapter->SpeakerBoardVerified &&
+                              Adapter->RenderPermitted &&
+                              Adapter->SafetyArmed &&
+                              safetyOk);
 
     if (ntasi_mca_render_authorise(gates ? &Adapter->Safety : NULL,
                                    AppleMcaSafetyNow(),
@@ -92,6 +98,12 @@ static BOOLEAN AppleMcaRenderAuthorise(PNTASI_MCA_ADAPTER Adapter,
         return FALSE;
     }
     return TRUE;
+}
+
+static BOOLEAN AppleMcaRenderAuthorise(PNTASI_MCA_ADAPTER Adapter,
+                                       struct ntasi_mca_render_auth *Auth)
+{
+    return AppleMcaRenderAuthoriseEx(Adapter, TRUE, Auth);
 }
 
 static const struct ntasi_mca_render_desc ntasi_mca_j313_render = {
@@ -110,14 +122,13 @@ static const struct ntasi_mca_render_desc ntasi_mca_j313_render = {
 
 NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
 {
-    const struct ntasi_mca_render_desc *desc =
-        Adapter->IsT8103 ? &ntasi_mca_j313_render : &ntasi_mca_j414s_render;
+    const struct ntasi_mca_render_desc *desc;
     PNTASI_MCA_RENDER ren = &Adapter->Render;
     struct ntasi_mca_render_auth auth;
     ULONG mix_bytes;
     NTSTATUS status;
 
-    if (Adapter->J316s) {
+    if (Adapter->J316s || !Adapter->SpeakerBoardVerified) {
         return STATUS_ACCESS_DENIED;
     }
     if (ren->Running) {
@@ -142,7 +153,9 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
         return STATUS_NOT_SUPPORTED;
     }
     if (Adapter->IsT8103) {
-        if (!Adapter->RenderPermitted || Adapter->Safety.tripped) {
+        desc = &ntasi_mca_j313_render;
+        if (!Adapter->RenderPermitted || Adapter->Safety.tripped ||
+            Adapter->Sgv2.hard_fault) {
             Adapter->Telemetry.RenderStatus = STATUS_ACCESS_DENIED;
             return STATUS_ACCESS_DENIED;
         }
@@ -151,19 +164,35 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
             return STATUS_ACCESS_DENIED;
         }
         /* Initialise auth via single wrapper (cleared token; T8103 uses speakerguardd + ATSP gate). */
-        (VOID)AppleMcaRenderAuthorise(Adapter, &auth);
+        (VOID)AppleMcaRenderAuthoriseEx(Adapter, FALSE, &auth);
     } else {
+        const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
+        ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
+
+        if (amps == NULL || ampCount == 0u ||
+            ampCount > NTASI_SPKSAFE_SPEAKER_COUNT) {
+            Adapter->Telemetry.RenderStatus = STATUS_DEVICE_CONFIGURATION_ERROR;
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        Adapter->RenderDesc = ntasi_mca_j414s_render;
+        Adapter->RenderDesc.channels = ampCount;
+        Adapter->RenderDesc.slot_mask = (1u << ampCount) - 1u;
+        desc = &Adapter->RenderDesc;
+
         /*
          * The sense capture must already be running.  Not because the code needs
          * it, but because starting the transmit side of a link whose receive side
-         * is dead means driving six speakers with no measurement at all -- and the
+         * is dead means driving the speakers with no measurement at all -- and the
          * supervisor would arm on the resulting silence rather than trip.
          */
         if (!Adapter->Sense.Running || !Adapter->SafetyArmed) {
             Adapter->Telemetry.RenderStatus = STATUS_DEVICE_NOT_READY;
             return STATUS_DEVICE_NOT_READY;
         }
-        if (!AppleMcaRenderAuthorise(Adapter, &auth)) {
+        /* Start the muted DMA transport once the thermal supervisor is armed;
+         * audible output (port connect + amp ACTIVE + non-zero PCM) stays gated
+         * on speakerguardd v2 via AppleMcaRenderSyncAudible / FillPeriodLocked. */
+        if (!AppleMcaRenderAuthoriseEx(Adapter, FALSE, &auth)) {
             Adapter->Telemetry.RenderStatus = STATUS_ACCESS_DENIED;
             return STATUS_ACCESS_DENIED;
         }
@@ -176,7 +205,7 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
         return status;
     }
 
-    /* One allocation for both staging buffers: the six-channel mix the DMA
+    /* One allocation for both staging buffers: the amp-channel mix the DMA
      * ring is filled from, followed by the stereo period it is mapped from. */
     mix_bytes = NTASI_MCA_RENDER_PERIOD_FRAMES *
                 (ntasi_mca_render_frame_bytes(desc) +
@@ -190,16 +219,20 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
     ren->MixBufferFrames = NTASI_MCA_RENDER_PERIOD_FRAMES;
     ren->StereoBuffer = ren->MixBuffer + (SIZE_T)NTASI_MCA_RENDER_PERIOD_FRAMES *
                                              desc->channels;
-    {
+    if (!Adapter->IsT8103) {
         /* Only select a board-calibrated profile when ADT identity is valid;
          * T6030/T6031 ship in both 14" and 16" chassis, so an unvalidated SoC
          * must fail safe to the generic 2-way LR4 crossover. */
         const char *board = Adapter->BoardValid ? Adapter->Board : NULL;
 
         ntasi_mca_dsp_init(&ren->SpeakerDsp, ntasi_mca_dsp_profile_for_board(board));
-        (VOID)ntasi_mca_dsp_configure_slots(&ren->SpeakerDsp,
-                                            AppleMcaTas2764Amps(Adapter),
-                                            AppleMcaTas2764AmpCount(Adapter));
+        if (!ntasi_mca_dsp_configure_slots_n(&ren->SpeakerDsp,
+                                             AppleMcaTas2764Amps(Adapter),
+                                             AppleMcaTas2764AmpCount(Adapter))) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            Adapter->Telemetry.RenderStatus = status;
+            goto fail;
+        }
     }
 
     status = AppleMcaDmaConfigureRender(Adapter, ren, auth);
@@ -246,51 +279,14 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
         goto fail;
     }
 
-#if defined(NTASI_J313_ATSP_AUDIBLE)
-    if (Adapter->IsT8103) {
-        status = AppleMcaRenderSyncAudibleT8103(Adapter);
-        if (!NT_SUCCESS(status)) {
-            AppleMcaSafetySetOutputActive(Adapter, FALSE);
-            Adapter->Telemetry.RenderStatus = status;
-            goto fail;
-        }
+    /* Reconcile pin connect + amp ACTIVE against the unified speakerguardd v2
+     * lease & SpeakerAudible opt-in (stays muted in dry-run or without lease). */
+    status = AppleMcaRenderSyncAudible(Adapter);
+    if (!NT_SUCCESS(status)) {
+        AppleMcaSafetySetOutputActive(Adapter, FALSE);
+        Adapter->Telemetry.RenderStatus = status;
+        goto fail;
     }
-#endif
-#if NTASI_MCA_RENDER_PHASE >= NTASI_MCA_RENDER_PHASE_AUDIBLE
-    /*
-     * Phase 2 only, and compiled out below that.  The port connect comes
-     * first so the amplifiers are already receiving a valid frame when they
-     * are unmuted, and unmuting comes last so nothing is audible until every
-     * other step has succeeded.
-     */
-    if (!Adapter->IsT8103) {
-        status = AppleMcaDmaConnectRenderPort(Adapter, ren, auth);
-        if (!NT_SUCCESS(status)) {
-            AppleMcaSafetySetOutputActive(Adapter, FALSE);
-            Adapter->Telemetry.RenderStatus = status;
-            goto fail;
-        }
-
-        status = AppleMcaAmpOutputEnableAll(Adapter, auth);
-        if (!NT_SUCCESS(status)) {
-            (VOID)AppleMcaAmpOutputDisableAll(Adapter);
-            AppleMcaSafetySetOutputActive(Adapter, FALSE);
-            Adapter->Telemetry.RenderStatus = status;
-            goto fail;
-        }
-    }
-#else
-    /*
-     * Phase 1 ends here, and this is the whole difference between the phases.
-     *
-     * The transmit SERDES is live and consuming the ring, periods are
-     * completing, and the six-channel data the driver would have sent is
-     * captured by the snapshot.  PORT_ENABLES_TX_DATA was never set -- the
-     * write is not in this binary -- and the amplifiers are still in MUTE, so
-     * two independent things would both have to change before a voice coil
-     * sees any current.
-     */
-#endif
 
     Adapter->Telemetry.RenderStatus = STATUS_SUCCESS;
     return STATUS_SUCCESS;
@@ -514,31 +510,46 @@ VOID AppleMcaHeadphoneStop(PNTASI_MCA_ADAPTER Adapter)
 }
 
 /*
- * PASSIVE_LEVEL only.  Reconcile T8103 hardware pin connect + amplifier ACTIVE
- * state against the live speakerguardd v2 lease and SpeakerAudible opt-in.
+ * PASSIVE_LEVEL only.  Reconcile hardware pin connect + amplifier ACTIVE
+ * state against the live speakerguardd v2 lease and SpeakerAudible opt-in
+ * uniformly across BOTH T8103 (TAS5770L) and SN012776 Macs.
  * When any audible gate is closed, amplifiers stay muted at DVC_LOCKED and
  * pins stay disconnected, returning STATUS_SUCCESS (muted dry-run).
  */
-NTSTATUS AppleMcaRenderSyncAudibleT8103(PNTASI_MCA_ADAPTER Adapter)
+NTSTATUS AppleMcaRenderSyncAudible(PNTASI_MCA_ADAPTER Adapter)
 {
     BOOLEAN want_audible = FALSE;
     NTSTATUS mute_status = STATUS_SUCCESS;
 
-    if (Adapter == NULL || !Adapter->IsT8103 || !Adapter->HardwareReady) {
+    if (Adapter == NULL || !Adapter->HardwareReady || Adapter->J316s) {
         return STATUS_SUCCESS;
     }
 
     WdfSpinLockAcquire(Adapter->CaptureLock);
     WdfSpinLockAcquire(Adapter->HwLock);
-    if (Adapter->Render.Running && Adapter->AcxRenderStreamRunning && Adapter->RenderPermitted &&
-        Adapter->Atsp.initialised && !Adapter->Safety.tripped &&
-        Adapter->Telemetry.AmpsSenseArmed) {
-        want_audible = (BOOLEAN)ntasi_sgv2_audible_permitted(
-            &Adapter->Sgv2, AppleMcaSafetyNow());
+    {
+        ULONG64 now = AppleMcaSafetyNow();
+
+        (VOID)ntasi_sgv2_tick(&Adapter->Sgv2, now);
+        if (Adapter->SpeakerBoardVerified && Adapter->Render.Running &&
+            Adapter->AcxRenderStreamRunning && Adapter->RenderPermitted &&
+            !Adapter->Safety.tripped && !Adapter->Sgv2.hard_fault &&
+            Adapter->Telemetry.AmpsSenseArmed && Adapter->SpeakerAudibleOptIn) {
+            if (Adapter->IsT8103) {
+                want_audible = (BOOLEAN)(Adapter->Atsp.initialised &&
+                                         ntasi_sgv2_audible_permitted(&Adapter->Sgv2, now));
+            } else {
+                want_audible = (BOOLEAN)(
+                    Adapter->SafetyArmed &&
+                    ntasi_spksafe_render_permitted(&Adapter->Safety, now) &&
+                    (!Adapter->SpeakerguardRequired ||
+                     ntasi_sgv2_audible_permitted(&Adapter->Sgv2, now)));
+            }
+        }
     }
     if (!want_audible) {
-        mute_status = AppleMcaAmpMuteT8103Locked(Adapter);
-        AppleMcaDmaDisconnectRenderPortT8103(Adapter);
+        mute_status = AppleMcaAmpMuteLocked(Adapter);
+        AppleMcaDmaDisconnectRenderPortLocked(Adapter);
     }
     WdfSpinLockRelease(Adapter->HwLock);
     WdfSpinLockRelease(Adapter->CaptureLock);
@@ -547,8 +558,8 @@ NTSTATUS AppleMcaRenderSyncAudibleT8103(PNTASI_MCA_ADAPTER Adapter)
         return mute_status;
     }
 
+    if (Adapter->IsT8103) {
 #if defined(NTASI_J313_ATSP_AUDIBLE)
-    {
         NTSTATUS status;
 
         if (!Adapter->Telemetry.RenderPortConnected) {
@@ -562,7 +573,43 @@ NTSTATUS AppleMcaRenderSyncAudibleT8103(PNTASI_MCA_ADAPTER Adapter)
             if (!NT_SUCCESS(status)) {
                 WdfSpinLockAcquire(Adapter->CaptureLock);
                 WdfSpinLockAcquire(Adapter->HwLock);
-                AppleMcaDmaDisconnectRenderPortT8103(Adapter);
+                AppleMcaDmaDisconnectRenderPortLocked(Adapter);
+                WdfSpinLockRelease(Adapter->HwLock);
+                WdfSpinLockRelease(Adapter->CaptureLock);
+                return status;
+            }
+        }
+#endif
+        return STATUS_SUCCESS;
+    }
+
+#if NTASI_MCA_RENDER_PHASE >= NTASI_MCA_RENDER_PHASE_AUDIBLE
+    {
+        struct ntasi_mca_render_auth auth;
+        NTSTATUS status;
+
+        if (!AppleMcaRenderAuthorise(Adapter, &auth)) {
+            WdfSpinLockAcquire(Adapter->CaptureLock);
+            WdfSpinLockAcquire(Adapter->HwLock);
+            (VOID)AppleMcaAmpMuteLocked(Adapter);
+            AppleMcaDmaDisconnectRenderPortLocked(Adapter);
+            WdfSpinLockRelease(Adapter->HwLock);
+            WdfSpinLockRelease(Adapter->CaptureLock);
+            return STATUS_SUCCESS;
+        }
+        if (!Adapter->Telemetry.RenderPortConnected) {
+            status = AppleMcaDmaConnectRenderPort(Adapter, &Adapter->Render, auth);
+            if (!NT_SUCCESS(status)) {
+                return status;
+            }
+        }
+        if (!Adapter->Telemetry.AmpsOutputActive) {
+            status = AppleMcaAmpOutputEnableAll(Adapter, auth);
+            if (!NT_SUCCESS(status)) {
+                (VOID)AppleMcaAmpOutputDisableAll(Adapter);
+                WdfSpinLockAcquire(Adapter->CaptureLock);
+                WdfSpinLockAcquire(Adapter->HwLock);
+                AppleMcaDmaDisconnectRenderPortLocked(Adapter);
                 WdfSpinLockRelease(Adapter->HwLock);
                 WdfSpinLockRelease(Adapter->CaptureLock);
                 return status;
@@ -571,6 +618,14 @@ NTSTATUS AppleMcaRenderSyncAudibleT8103(PNTASI_MCA_ADAPTER Adapter)
     }
 #endif
     return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleMcaRenderSyncAudibleT8103(PNTASI_MCA_ADAPTER Adapter)
+{
+    if (Adapter == NULL || !Adapter->IsT8103) {
+        return STATUS_SUCCESS;
+    }
+    return AppleMcaRenderSyncAudible(Adapter);
 }
 
 /*
@@ -599,26 +654,38 @@ static VOID AppleMcaRenderCaptureLocked(PNTASI_MCA_ADAPTER Adapter)
      */
     uint32_t peak[NTASI_MCA_RENDER_SNAPSHOT_CHANNELS];
     uint64_t energy[NTASI_MCA_RENDER_SNAPSHOT_CHANNELS];
+    ULONG channels;
+    ULONG copy_bytes;
     ULONG channel;
 
-    if (snap == NULL || mix == NULL || !Adapter->RenderSnapshotArmed) {
+    if (snap == NULL || mix == NULL || Adapter->Render.Desc == NULL ||
+        !Adapter->RenderSnapshotArmed) {
+        return;
+    }
+
+    channels = Adapter->Render.Desc->channels;
+    if (channels == 0u || channels > NTASI_MCA_RENDER_SNAPSHOT_CHANNELS) {
         return;
     }
 
     snap->Valid = 0;
-    RtlCopyMemory(snap->Samples, mix, sizeof(snap->Samples));
+    RtlZeroMemory(snap->Samples, sizeof(snap->Samples));
+    RtlZeroMemory(snap->ChannelPeak, sizeof(snap->ChannelPeak));
+    RtlZeroMemory(snap->ChannelEnergy, sizeof(snap->ChannelEnergy));
+    copy_bytes = NTASI_MCA_RENDER_SNAPSHOT_FRAMES * channels * (ULONG)sizeof(int32_t);
+    RtlCopyMemory(snap->Samples, mix, copy_bytes);
 
     /* The levels are computed from the copy, not from the mix buffer, so what
      * a reader sees in Samples[] is exactly what produced the numbers next to
      * it even though nothing here holds the mix buffer still. */
     if (ntasi_mca_render_slot_levels((const int32_t *)snap->Samples,
                                      NTASI_MCA_RENDER_SNAPSHOT_FRAMES,
-                                     NTASI_MCA_RENDER_SNAPSHOT_CHANNELS, peak,
+                                     channels, peak,
                                      energy) != NTASI_MCA_RENDER_OK) {
         return;
     }
 
-    for (channel = 0; channel < NTASI_MCA_RENDER_SNAPSHOT_CHANNELS; channel++) {
+    for (channel = 0; channel < channels; channel++) {
         snap->ChannelPeak[channel] = (ULONG)peak[channel];
         snap->ChannelEnergy[channel] = (ULONG64)energy[channel];
     }
@@ -627,7 +694,7 @@ static VOID AppleMcaRenderCaptureLocked(PNTASI_MCA_ADAPTER Adapter)
     snap->PortConnected = Adapter->Telemetry.RenderPortConnected ? 1u : 0u;
     snap->AmpsOutputActive = Adapter->Telemetry.AmpsOutputActive ? 1u : 0u;
     snap->FrameCount = NTASI_MCA_RENDER_SNAPSHOT_FRAMES;
-    snap->Channels = NTASI_MCA_RENDER_SNAPSHOT_CHANNELS;
+    snap->Channels = channels;
     snap->SampleRate = Adapter->Render.SampleRate;
     snap->ValidBitsPerSample = NTASI_MCA_RENDER_ENDPOINT_VALID;
     snap->SequenceNumber = Adapter->RenderPeriodsMixed;
@@ -735,10 +802,12 @@ VOID AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
         WdfSpinLockAcquire(Adapter->HwLock);
         if (ntasi_sgv2_tick(&Adapter->Sgv2, now)) {
             /* Cut TX data without changing the clocks. The watchdog mutes the amps. */
-            AppleMcaDmaDisconnectRenderPortT8103(Adapter);
+            AppleMcaDmaDisconnectRenderPortLocked(Adapter);
         }
-        if (Adapter->RenderPermitted && Adapter->Atsp.initialised &&
-            Adapter->Atsp.channels == Ren->Desc->channels && !Adapter->Safety.tripped) {
+        if (Adapter->SpeakerBoardVerified && Adapter->RenderPermitted &&
+            Adapter->Atsp.initialised &&
+            Adapter->Atsp.channels == Ren->Desc->channels &&
+            !Adapter->Safety.tripped && !Adapter->Sgv2.hard_fault) {
 #if defined(NTASI_J313_ATSP_AUDIBLE)
             permitted = (BOOLEAN)ntasi_sgv2_render_lease_valid(&Adapter->Sgv2, now);
 #else
@@ -754,10 +823,23 @@ VOID AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
             Adapter->Telemetry.RenderAuthDenied++;
             return;
         }
-    } else if (!AppleMcaRenderAuthorise(Adapter, &auth)) {
-        RtlZeroMemory((PUCHAR)Ren->BufferVa + Offset, period_bytes);
-        Adapter->Telemetry.RenderAuthDenied++;
-        return;
+    } else {
+        ULONG64 now = AppleMcaSafetyNow();
+
+        WdfSpinLockAcquire(Adapter->HwLock);
+        if (ntasi_sgv2_tick(&Adapter->Sgv2, now) ||
+            (Adapter->SpeakerguardRequired &&
+             !ntasi_sgv2_audible_permitted(&Adapter->Sgv2, now))) {
+            /* Cut TX data without changing clocks; watchdog mutes the amps. */
+            AppleMcaDmaDisconnectRenderPortLocked(Adapter);
+        }
+        WdfSpinLockRelease(Adapter->HwLock);
+
+        if (!AppleMcaRenderAuthorise(Adapter, &auth)) {
+            RtlZeroMemory((PUCHAR)Ren->BufferVa + Offset, period_bytes);
+            Adapter->Telemetry.RenderAuthDenied++;
+            return;
+        }
     }
 
     frames = AppleMcaAcxRenderFetchLocked(Adapter, FALSE, stereo,
@@ -833,7 +915,7 @@ VOID AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
         return;
     }
 
-    if (ntasi_mca_dsp_process_6amp(
+    if (ntasi_mca_dsp_process(
             &Ren->SpeakerDsp, stereo, NTASI_MCA_RENDER_PERIOD_FRAMES, Ren->MixBuffer,
             (size_t)Ren->MixBufferFrames * Ren->Desc->channels) !=
         NTASI_MCA_RENDER_OK) {

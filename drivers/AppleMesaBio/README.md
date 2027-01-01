@@ -70,15 +70,16 @@ wake flows before hardware is available.
 
 ### SoC sleep
 
-With the DWORD `SocSleep` set to 1 in the driver key, the driver takes part in
-the SoC sleep of Modern Standby. While the display is off and no enrolment is
+Where Aura is set up to sleep the SoC in Modern Standby, the driver takes part in
+it; the DWORD `SocSleep` in the driver key overrides Aura (0 turns it off, 1 on).
+While the display is off and no enrolment is
 open, it puts a waiting match capture aside, switches the sensor off, waits
 until the enclave's mailbox stays empty, and gives its vote to the gate in
 `include/AppleSocSleepGate.h`. When the display comes on, or a request needs the
 enclave, it takes the vote back, calibrates the sensor again, and starts the
 capture that was put aside. Touch does not wake the machine meanwhile.
 
-It is off by default and has not run on hardware. Aura must be built with
+Aura must be built with
 `WINDOWS_TOUCHID=1` to put the enclave to sleep. The device key value
 `AppleMesaBioSleepV1` counts what happened.
 

@@ -15,8 +15,8 @@ import sys
 
 REPO = Path(__file__).resolve().parents[3]
 COMPONENTS = {
-    "AppleCentauriWifi": ["AppleCentauriWifi.c", "CentauriWifiRadio.c", "CentauriWifiCredential.c",
-                          "CentauriWifiScanTlv.cpp", "CentauriWifiWdi.cpp", "CentauriWifiCx.cpp"],
+    "AppleCentauriWifi": ["AppleCentauriWifi.c", "CentauriAwdl.c", "CentauriWifiRadio.c", "CentauriWifiCredential.c",
+                          "CentauriWifiPowerSave.c", "CentauriWifiScanTlv.cpp", "CentauriWifiWdi.cpp", "CentauriWifiCx.cpp"],
     "AppleCentauriBluetooth": ["AppleCentauriBluetooth.c", "CentauriBluetoothHci.c"],
     "AppleCentauriBus": ["AppleCentauriBus.c"],
 }
@@ -96,6 +96,10 @@ def build(out: Path) -> None:
                     REPO / "drivers/AppleWifiCommon/WifiCountryWin.h",
                     REPO / "common/adt/AppleAdtCore.h",
                     REPO / "common/adt/AppleAdtWin.h",
+                    REPO / "common/pnp/AppleDeviceHandle.h",
+                    REPO / "common/smc/AppleSmcClient.h",
+                    REPO / "common/smc/AppleSmcDiagProtocol.h",
+                    REPO / "drivers/AppleSmcGpio/AppleSmcGpioIoctl.h",
                     REPO / "include/AppleSocSleepGate.h",
                     REPO / "tools/driver",
                     Path(__file__).resolve(), Path(__file__).with_name("verify-apple-centauri.py").resolve()}

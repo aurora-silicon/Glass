@@ -1451,6 +1451,65 @@ static void test_rx_ring_discards_only_sampled_prefix(void)
           "RX commit rejects a changed AP cursor");
 }
 
+static void test_video_node_early_tags_and_preempt_order(void)
+{
+    struct agxw_video_early_tags ring;
+    uint32_t i;
+
+    agxw_video_early_tags_reset(&ring);
+    check(ring.count == 0u && ring.head == 0u, "early tag ring resets empty");
+    check(!agxw_video_early_tags_record(&ring, 0u), "zero tag rejected on record");
+    check(!agxw_video_early_tags_consume(&ring, 0u), "zero tag rejected on consume");
+    check(!agxw_video_early_tags_consume(&ring, 0x1001u), "consume misses when empty");
+
+    /* Basic early-complete before SubmitCommandVirtual. */
+    check(agxw_video_early_tags_record(&ring, 0x1001u), "record early tag 1");
+    check(!agxw_video_early_tags_record(&ring, 0x1001u), "duplicate early tag deduplicated");
+    check(ring.count == 1u, "count tracks unique early tag");
+    check(agxw_video_early_tags_consume(&ring, 0x1001u), "consume early tag 1");
+    check(ring.count == 0u, "count returns to zero after consume");
+    check(!agxw_video_early_tags_consume(&ring, 0x1001u), "consumed tag cannot match twice");
+
+    /* Concurrent decoders / PIDs arriving and draining out of order. */
+    check(agxw_video_early_tags_record(&ring, (UINT64_C(100) << 32) | 1u), "record pid 100 seq 1");
+    check(agxw_video_early_tags_record(&ring, (UINT64_C(200) << 32) | 1u), "record pid 200 seq 1");
+    check(agxw_video_early_tags_record(&ring, (UINT64_C(100) << 32) | 2u), "record pid 100 seq 2");
+    check(ring.count == 3u, "three concurrent early tags tracked");
+    check(agxw_video_early_tags_consume(&ring, (UINT64_C(200) << 32) | 1u), "consume middle tag");
+    check(ring.count == 2u, "count decremented after middle consume");
+    check(agxw_video_early_tags_consume(&ring, (UINT64_C(100) << 32) | 2u), "consume newest tag");
+    check(agxw_video_early_tags_consume(&ring, (UINT64_C(100) << 32) | 1u), "consume oldest tag");
+    check(ring.count == 0u, "all concurrent tags consumed");
+
+    /* Wrap-around past capacity keeps exact count and newest CAP entries. */
+    agxw_video_early_tags_reset(&ring);
+    for (i = 1u; i <= AGXW_VIDEO_EARLY_TAG_CAPACITY + 10u; i++) {
+        check(agxw_video_early_tags_record(&ring, (uint64_t)i), "record wrap tag");
+    }
+    check(ring.count == AGXW_VIDEO_EARLY_TAG_CAPACITY, "count saturates at capacity");
+    for (i = 1u; i <= 10u; i++) {
+        check(!agxw_video_early_tags_consume(&ring, (uint64_t)i), "evicted oldest tag misses");
+    }
+    for (i = 11u; i <= AGXW_VIDEO_EARLY_TAG_CAPACITY + 10u; i++) {
+        check(agxw_video_early_tags_consume(&ring, (uint64_t)i), "retained newest tag consumes");
+    }
+    check(ring.count == 0u, "count returns to zero after full drain");
+
+    /* Preempt fence notification ordering handles wrap and rejects stale fences. */
+    check(agxw_video_preempt_fence_should_notify(false, 0u, 0u),
+          "first preempt fence notifies");
+    check(!agxw_video_preempt_fence_should_notify(true, 5u, 5u),
+          "duplicate preempt fence suppressed");
+    check(!agxw_video_preempt_fence_should_notify(true, 5u, 6u),
+          "stale older preempt fence suppressed");
+    check(agxw_video_preempt_fence_should_notify(true, 6u, 5u),
+          "newer preempt fence notifies");
+    check(agxw_video_preempt_fence_should_notify(true, 0u, UINT32_MAX),
+          "wrapped preempt fence notifies across UINT32_MAX");
+    check(!agxw_video_preempt_fence_should_notify(true, UINT32_MAX, 0u),
+          "pre-wrap stale preempt fence suppressed after wrap");
+}
+
 int main(void)
 {
     test_success_retry_and_exact_retirement();
@@ -1472,6 +1531,7 @@ int main(void)
     test_dpc_mailbox_and_completion_demand();
     test_mailbox_runtime_ownership_precedes_public_start();
     test_rx_ring_discards_only_sampled_prefix();
+    test_video_node_early_tags_and_preempt_order();
     printf("AgxwCompletionTests: PASS (%u checks)\n", checks);
     return 0;
 }

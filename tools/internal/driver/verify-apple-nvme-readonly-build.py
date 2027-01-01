@@ -26,6 +26,7 @@ EXPECTED_PARAMETERS = [
     "profile=t8015;sart=0;readonly=1",
     "profile=modern;sart=2;readonly=1",
     "profile=modern;sart=3;readonly=1",
+    "profile=modern;sart=4;readonly=1",
 ]
 
 
@@ -76,7 +77,9 @@ def verify(package: Path, readobj: Path) -> dict[str, object]:
 
     mode = parse_mode(required["mode"])
     inf = required["inf"].read_text(encoding="utf-8", errors="strict")
-    require("$READONLY_PARAMETER$" not in inf and "$ARCH$" not in inf,
+    require("$READONLY_PARAMETER$" not in inf and
+            "$DRIVER_PARAMETER_FLAGS$" not in inf and
+            "$ARCH$" not in inf,
             "INF contains unresolved build variables")
     parameters = re.findall(
         r'^\s*HKR\s*,\s*"Parameters\\Device"\s*,\s*"DriverParameter"\s*,'
@@ -97,7 +100,11 @@ def verify(package: Path, readobj: Path) -> dict[str, object]:
     #
     # This assertion is kept, inverted, rather than deleted: a silent
     # regression back to StartType=0 costs a boot, so it must stay checkable.
-    for sart_section in ("AppleNvme_Sart2_Service", "AppleNvme_Sart3_Service"):
+    for sart_section in (
+        "AppleNvme_Sart2_Service",
+        "AppleNvme_Sart3_Service",
+        "AppleNvme_Sart4_Service",
+    ):
         require(
             re.search(r'^\s*StartType\s*=\s*3\s*$',
                       section(inf, sart_section), re.MULTILINE) is not None,

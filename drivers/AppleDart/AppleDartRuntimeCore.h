@@ -95,6 +95,12 @@ int ntasi_dart_runtime_install_msi_doorbell(
  * that page is never all-zero on a live handoff, so it must not be checked
  * here.
  */
+int ntasi_dart_runtime_validate_inherited_deny_all_for_params(
+    const struct ntasi_dart_params *params,
+    const uint64_t *carveout,
+    size_t carveout_length,
+    uint64_t carveout_physical);
+
 int ntasi_dart_runtime_validate_inherited_deny_all(
     const uint64_t *carveout,
     size_t carveout_length,

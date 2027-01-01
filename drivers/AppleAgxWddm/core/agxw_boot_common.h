@@ -418,6 +418,43 @@ struct agxw_pstate_cap_desc {
 int agxw_boot_apply_pstate_cap(struct agxw_g17_boot *b, const struct agxw_pstate_cap_desc *desc,
                                uint32_t cap_x100, uint32_t power_cap_mw);
 
+/* Unified GPU thermal DVFS & completion pacing policy (FM-TH1..FM-TH10).
+ * Pure WDK-free helpers shared by AppleAgxWddmUnifiedRender.c and host tests. */
+struct agxw_thermal_policy_input {
+    uint32_t thermal_level;         /* 0=Normal, 1=Warm, 2=Hot, 3=Critical */
+    uint32_t active_fans;           /* 1 iff real fan hardware detected via SMC */
+    uint32_t is_m5_regionc_dvfs;    /* agxw_boot_backend_ops.is_m5_regionc_dvfs */
+    uint32_t g17p_regs;             /* T8140 A18 Pro 6-core (10-OPP, 9.55 W default) */
+    uint32_t board_j704;            /* J704 M5 MBP 14" (13-OPP, 38.1 W default) */
+    uint32_t m5_graph;              /* T6050/T6051 M5 Pro/Max/Ultra (13-OPP) */
+    uint32_t default_pstate_cap_a;  /* Boot->default_pstate_cap_a (x100) */
+    uint32_t default_max_power_mw;  /* Boot->default_max_power_mw (mW) */
+    uint32_t fallback_pstate_cap_a; /* backend default_pstate_cap_fallback (x100) */
+};
+
+struct agxw_thermal_policy_output {
+    uint32_t pstate_cap_x100;       /* 0 = uncapped/default */
+    uint32_t power_cap_mw;          /* 0 = uncapped/default */
+};
+
+/* Determine active fan presence strictly from SMC fan telemetry (F0Mx/F1Mx
+ * max rated RPM or live F0Ac/F1Ac RPM), NEVER from backend selector flags
+ * such as config.is_g15c. */
+uint32_t agxw_boot_has_active_fans(int32_t smc_max_fan_rpm, int32_t smc_fan_rpm);
+
+/* Compute thermal DVFS P-state and power caps across G13-G18 backends. */
+void agxw_boot_compute_thermal_caps(const struct agxw_thermal_policy_input *in,
+                                    struct agxw_thermal_policy_output *out);
+
+/* Compute completion-thread EX_TIMER pacing delay (negative 100ns relative
+ * interval, or 0 for no delay). Gates fanless Hot pre-pace strictly on
+ * !active_fans and verifies RegionC DVFS holds the commanded P-state cap. */
+int64_t agxw_boot_thermal_cool_delay_100ns(int32_t thermal_level, int32_t die_deci_c,
+                                           int32_t actual_pstate,
+                                           uint32_t thermal_pstate_cap_x100,
+                                           uint32_t is_m5_regionc_dvfs,
+                                           uint32_t active_fans);
+
 /* Shared PMGR PS register transition (G14/G15/G16X/AGX3).
  * NOTE: T8152 G18 PMGR2 psd_set_state has an ACK-before-STATE invariant and
  * MUST NOT call this helper. */

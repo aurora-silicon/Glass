@@ -732,6 +732,57 @@ static void test_index_remove_sid_all_fingers(void)
     checku(mesa_bio_index_free_slot(&ix, 0), 0, "A's slots are reusable");
 }
 
+static void test_enumerator_is_root(void)
+{
+    static const uint16_t kRootUpper[]   = { 'R', 'O', 'O', 'T', 0 };
+    static const uint16_t kRootLower[]   = { 'r', 'o', 'o', 't', 0 };
+    static const uint16_t kRootMixed[]   = { 'R', 'o', 'o', 't', 0 };
+    static const uint16_t kRootNoNul[]   = { 'R', 'O', 'O', 'T' };
+    static const uint16_t kRootPadded[]  = { 'R', 'O', 'O', 'T', 0, 0 };
+    static const uint16_t kAcpi[]        = { 'A', 'C', 'P', 'I', 0 };
+    static const uint16_t kRootPrefix[]  = { 'R', 'O', 'O', 'T', 'F', 'S', 0 };
+    static const uint16_t kRootSlash[]   = { 'R', 'O', 'O', 'T', '\\', 0 };
+    static const uint16_t kShort[]       = { 'R', 'O', 'O', 0 };
+    static const uint16_t kEmpty[]       = { 0 };
+    static const uint16_t kEmbeddedNul[] = { 'R', 'O', 0, 'T', 0 };
+    static const uint16_t kTrailingNonNul[] = { 'R', 'O', 'O', 'T', 'X' };
+
+    checki(mesa_bio_enumerator_is_root_utf16(kRootUpper, sizeof(kRootUpper)), 1,
+           "ROOT matches");
+    checki(mesa_bio_enumerator_is_root_utf16(kRootLower, sizeof(kRootLower)), 1,
+           "root matches case-insensitively");
+    checki(mesa_bio_enumerator_is_root_utf16(kRootMixed, sizeof(kRootMixed)), 1,
+           "Root matches case-insensitively");
+    checki(mesa_bio_enumerator_is_root_utf16(kRootNoNul, sizeof(kRootNoNul)), 1,
+           "exact 4-char ROOT without NUL matches");
+    checki(mesa_bio_enumerator_is_root_utf16(kRootPadded, sizeof(kRootPadded)), 1,
+           "NUL-terminated ROOT with trailing NUL padding matches");
+
+    /* Real hardware enumerators and malformed/prefix inputs fail closed (0). */
+    checki(mesa_bio_enumerator_is_root_utf16(kAcpi, sizeof(kAcpi)), 0,
+           "ACPI enumerator rejected");
+    checki(mesa_bio_enumerator_is_root_utf16(kRootPrefix, sizeof(kRootPrefix)), 0,
+           "ROOTFS prefix collision rejected");
+    checki(mesa_bio_enumerator_is_root_utf16(kRootSlash, sizeof(kRootSlash)), 0,
+           "ROOT\\ with trailing backslash rejected");
+    checki(mesa_bio_enumerator_is_root_utf16(kShort, sizeof(kShort)), 0,
+           "ROO rejected");
+    checki(mesa_bio_enumerator_is_root_utf16(kEmpty, sizeof(kEmpty)), 0,
+           "empty string rejected");
+    checki(mesa_bio_enumerator_is_root_utf16(kEmbeddedNul, sizeof(kEmbeddedNul)), 0,
+           "embedded NUL rejected");
+    checki(mesa_bio_enumerator_is_root_utf16(kTrailingNonNul, sizeof(kTrailingNonNul)), 0,
+           "non-NUL 5th char rejected");
+    checki(mesa_bio_enumerator_is_root_utf16(NULL, sizeof(kRootUpper)), 0,
+           "NULL pointer rejected");
+    checki(mesa_bio_enumerator_is_root_utf16(kRootUpper, 0), 0,
+           "zero length rejected");
+    checki(mesa_bio_enumerator_is_root_utf16(kRootUpper, 6), 0,
+           "too-short byte length rejected");
+    checki(mesa_bio_enumerator_is_root_utf16(kRootUpper, 9), 0,
+           "odd byte length rejected");
+}
+
 int main(void)
 {
     test_result_codec();
@@ -751,6 +802,7 @@ int main(void)
     test_stub_delete_all();
     test_index_remove_sid_all_fingers();
     test_end_to_end_attribution();
+    test_enumerator_is_root();
     printf("apple-mesa-bio: advanced-mode core contract passed\n");
     return 0;
 }

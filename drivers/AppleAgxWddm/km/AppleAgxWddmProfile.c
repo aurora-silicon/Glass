@@ -68,11 +68,11 @@ NTSTATUS AgxwSelectHardwareProfile(PAGXW_ADAPTER Adapter)
             id == AgxwUnifiedExpectedProfileId(Adapter);
         if (!allowProbe && !allowUnifiedFull)
             return STATUS_NOT_SUPPORTED;
-        if (allowUnifiedFull && id == AGXW_PROFILE_J516C &&
-            Adapter->J813UnifiedResources.gpu[0].start != AGXW_G15C_SGX_BASE)
-            return STATUS_NOT_SUPPORTED;
-        if (allowUnifiedFull && id == AGXW_PROFILE_J514S &&
-            Adapter->J813UnifiedResources.gpu[0].start != AGXW_G15S_SGX_BASE)
+        if (allowUnifiedFull &&
+            (Adapter->J813UnifiedResources.gpu[0].start == 0u ||
+             Adapter->J813UnifiedResources.gpu[0].length == 0u ||
+             ((Adapter->J813UnifiedResources.gpu[0].start |
+               Adapter->J813UnifiedResources.gpu[0].length) & 0x3fffu) != 0u))
             return STATUS_NOT_SUPPORTED;
     }
     if (id == AGXW_PROFILE_T6000_G13 &&

@@ -76,25 +76,25 @@ int ntasi_smcgpio_key_format_parse(const char *text, uint32_t *format)
     return NTASI_SMCGPIO_ERR_REFUSED;
 }
 
-int ntasi_smcgpio_mtp_reset_mask(uint32_t pin, uint32_t *mask)
+int ntasi_smcgpio_mtp_reset_mask(uint32_t pin, uint64_t *mask)
 {
     if (mask == NULL)
         return NTASI_SMCGPIO_ERR_ARGUMENT;
     *mask = 0;
-    if (pin >= 32u || !ntasi_smcgpio_pin_allowed(pin))
+    if (!ntasi_smcgpio_pin_allowed(pin))
         return NTASI_SMCGPIO_ERR_REFUSED;
-    *mask = UINT32_C(1) << pin;
+    *mask = UINT64_C(1) << pin;
     return NTASI_SMCGPIO_OK;
 }
 
-int ntasi_smcgpio_mtp_reset_mask_any(uint32_t pin, uint32_t *mask)
+int ntasi_smcgpio_mtp_reset_mask_any(uint32_t pin, uint64_t *mask)
 {
     if (mask == NULL)
         return NTASI_SMCGPIO_ERR_ARGUMENT;
     *mask = 0;
-    if (pin >= 32u)
+    if (!ntasi_smcgpio_pin_valid(pin))
         return NTASI_SMCGPIO_ERR_REFUSED;
-    *mask = UINT32_C(1) << pin;
+    *mask = UINT64_C(1) << pin;
     return NTASI_SMCGPIO_OK;
 }
 
@@ -297,6 +297,20 @@ bool ntasi_smc_fan_target_bits_valid(uint32_t bits)
     if ((bits & UINT32_C(0x7F800000)) == UINT32_C(0x7F800000))
         return false;
     return true;
+}
+
+uint32_t ntasi_smc_decode_thermal_pressure(const uint8_t bytes[4])
+{
+    uint32_t be;
+    uint32_t le;
+
+    if (bytes == NULL)
+        return 0u;
+    be = ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) |
+         ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3];
+    le = (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) |
+         ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+    return (be <= 16u) ? be : le;
 }
 
 void ntasi_smc_fan_curve_init(struct ntasi_smc_fan_curve_state *state)

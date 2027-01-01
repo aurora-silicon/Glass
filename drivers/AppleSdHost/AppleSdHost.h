@@ -21,16 +21,17 @@
 /* Bump on every change that alters behaviour or the telemetry layout, and
  * change AppleSdHost.inx's DriverVer in the same commit.  This repo has twice
  * paid for a changed package under an unchanged stamp. */
-#define APPLE_SDHOST_DRIVER_REVISION 0x00330503u /* 0.51.5.3 */
+#define APPLE_SDHOST_DRIVER_REVISION 0x00330C03u /* 0.51.12.3 */
 
 /* Explicit legacy J414s/T8110 dart-apcie1 physical base, used ONLY when
  * NtasiSdHostDartMode == 3 (explicit legacy fallback for J414s boots without
- * live Aura EL2 ADT). Default mode (0) discovers the SDXC DART physical base
- * from live ADT via AppleAdtQuerySdxcDart() and fails closed to PIO if no
- * verified dart,t8110 SDXC DART is present (Glass#272). */
+ * live Aura EL2 ADT). Default mode (0) discovers the SDXC DART physical base,
+ * generation (dart,t6000 or dart,t8110), and SID from live ADT and fails
+ * closed to PIO on unsupported/Gen3 DARTs (Glass#272 / P1-3). */
 #define APPLE_SDHOST_DART_LEGACY_J414S_BASE UINT64_C(0x0000000595000000)
-#define APPLE_SDHOST_DART_REGISTER_LENGTH 0x4000u
-#define APPLE_SDHOST_DART_SID 1u
+#define APPLE_SDHOST_DART_REGISTER_LENGTH   APPLE_DART_MIN_APERTURE_SIZE
+#define APPLE_SDHOST_DART_MAX_LENGTH        0x100000u
+#define APPLE_SDHOST_DART_LEGACY_SID        1u
 
 #define APPLE_SDHOST_DART_SOURCE_NONE 0u
 #define APPLE_SDHOST_DART_SOURCE_LIVE_ADT 1u
@@ -69,14 +70,6 @@
  * and the margin live in AppleSdHostCore.h, where the host tests exercise
  * them; see ntasi_sdhost_request_deadline.
  */
-
-/* A periodic KTIMER is quantized to the Windows clock tick on this target
- * (~15.6 ms), which caps 512-byte PIO at roughly 32 KiB/s.  Every request gets
- * an immediate DPC instead.  That DPC waits only long enough to cover the
- * controller's normal command/data latency; the periodic timer remains the
- * recovery path for genuinely slow operations. */
-#define APPLE_SDHOST_FAST_POLL_US 5u
-#define APPLE_SDHOST_FAST_POLL_COUNT 200u
 
 /* A periodic KTIMER is quantized to the Windows clock tick on this target
  * (~15.6 ms), which caps 512-byte PIO at roughly 32 KiB/s.  Every request gets
@@ -155,8 +148,9 @@ typedef struct _APPLE_SDHOST_COMMAND_TRACE_ENTRY {
 } APPLE_SDHOST_COMMAND_TRACE_ENTRY, *PAPPLE_SDHOST_COMMAND_TRACE_ENTRY;
 
 typedef struct _APPLE_SDHOST_SLOT {
-    /* Mapped BAR0.  Every access to it goes through Bus. */
-    PVOID RegisterBase;
+    /* Mapped BAR0.  Every access to it goes through Bus.  Cleared with
+     * WritePointerRelease at the start of Cleanup before any wait/rundown. */
+    PVOID volatile RegisterBase;
     PHYSICAL_ADDRESS PhysicalBase;
     ULONG RegisterLength;
     BOOLEAN CrashdumpMode;
@@ -192,7 +186,11 @@ typedef struct _APPLE_SDHOST_SLOT {
     LONG DartProbeStatus;
     struct ntasi_sd_dart_snapshot DartSnapshot;
     ULONGLONG DartPhysicalBase;
+    ULONG DartRegisterLength;
     ULONG DartDiscoverySource;
+    enum apple_dart_gen DartGen;
+    ULONG DartSid;
+    ULONG DartSidSource;
     BOOLEAN DartIsT8110;
 
     /* Full bypass for the GL9755's own dart-apcie stream.  Until this
@@ -251,12 +249,25 @@ typedef struct _APPLE_SDHOST_SLOT {
     BOOLEAN GliInvertCached;
     ULONG GliInvertCd;
     ULONG GliInvertWp;
+    PCALLBACK_OBJECT PowerStateCallbackObject;
+    PVOID PowerStateCallbackHandle;
+    struct ntasi_sdhost_s4_restore S4Restore;
+    KEVENT S4RestoreDoneEvent;
+    volatile LONG S4RestoreSequence;
+    volatile LONG CleanedUp;
 
     /* The completion drain.  MSI never delivers on this platform, so this
      * timer -- not the ISR -- is what finishes every request. */
     KTIMER PollTimer;
     KDPC PollDpc;
     KDPC PollKickDpc;
+    KTIMER BootstrapTimer;
+    KDPC BootstrapDpc;
+    KTIMER CardReinsertTimer;
+    KDPC CardReinsertDpc;
+    KDPC TelemetryKickDpc;
+    volatile LONG EmptyBootBootstrapState;
+    volatile LONG CardRemovalSeen;
     EX_RUNDOWN_REF DpcRundown;
     ULONG PollIntervalMs;
     BOOLEAN PollArmed;

@@ -147,6 +147,8 @@ enum ntasi_rtkit_boot_mode {
  * and Linux (apple_rtkit_set_oslog_echo) do: DCP after an S2R warm restart
  * holds its log counter and refuses AP_PWR_STATE(IDLE) until echoed. */
 #define NTASI_RTKIT_COMPAT_OSLOG_ECHO 0x40u
+/* Request IOP INIT after a cold CPU release, excluding warm restarts. */
+#define NTASI_RTKIT_COMPAT_COLD_INIT 0x80u
 #define NTASI_RTKIT_COMPAT_LINUX_DCP_T8142                                  \
     (NTASI_RTKIT_COMPAT_LINUX_BUFFERS | NTASI_RTKIT_COMPAT_OSLOG_SILENT |   \
      NTASI_RTKIT_COMPAT_TOLERATE_SYSTEM | NTASI_RTKIT_COMPAT_ASCENDING_STARTEP)

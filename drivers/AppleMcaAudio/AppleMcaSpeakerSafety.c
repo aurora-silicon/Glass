@@ -59,13 +59,16 @@ ULONG64 AppleMcaSafetyNow(VOID)
     return (ULONG64)KeQueryInterruptTime();
 }
 
-static ULONG AppleMcaSafetyResetPin(PNTASI_MCA_ADAPTER Adapter)
+static NTSTATUS AppleMcaSafetyPullResetLow(PNTASI_MCA_ADAPTER Adapter)
 {
-    return AppleMcaSpeakerSdzPin(Adapter);
+    return AppleMcaSetSpeakerSdz(Adapter, FALSE);
 }
 
 static unsigned int AppleMcaSafetySpeakerCount(PNTASI_MCA_ADAPTER Adapter)
 {
+    if (!Adapter->SpeakerBoardVerified) {
+        return 0u;
+    }
     return Adapter->IsT8103 ? NTASI_TAS5770_J313_AMP_COUNT
                             : (unsigned int)AppleMcaTas2764AmpCount(Adapter);
 }
@@ -152,13 +155,43 @@ static NTSTATUS AppleMcaSafetyWriteDvc(PNTASI_MCA_ADAPTER Adapter, unsigned int 
     }
 }
 
+/*
+ * Non-recursive hardware emergency cutoff (caller holds HwLock).
+ * NEVER calls AppleMcaSafetyApplyLocked or any I2C path so it is safe to
+ * invoke from inside AppleMcaSafetyApplyLocked fault branches, sense-block
+ * trips, watchdog trips, and panic paths without recursion or dead-bus I2C.
+ * Passing Reason == 0 preserves an existing supervisor trip_mask/trip_speaker.
+ */
+static VOID AppleMcaSafetyHardCutoffLocked(PNTASI_MCA_ADAPTER Adapter,
+                                           ULONG Reason,
+                                           unsigned int Speaker)
+{
+    if (Reason != 0u) {
+        ntasi_spksafe_supervisor_trip(&Adapter->Safety, Reason, Speaker);
+    }
+    ntasi_sgv2_on_hard_fault(&Adapter->Sgv2);
+    AppleMcaDmaDisconnectRenderPortLocked(Adapter);
+    Adapter->AmpGroupOff = NT_SUCCESS(AppleMcaSafetyPullResetLow(Adapter));
+    Adapter->Telemetry.AmpsOutputActive = FALSE;
+    Adapter->RenderPermitted = FALSE;
+    Adapter->Telemetry.RenderPermitted = FALSE;
+}
+
 /* Locked: caller holds HwLock. */
-static VOID AppleMcaSafetyApplyLocked(PNTASI_MCA_ADAPTER Adapter)
+VOID AppleMcaSafetyApplyLocked(PNTASI_MCA_ADAPTER Adapter)
 {
     unsigned int count = AppleMcaSafetySpeakerCount(Adapter);
+    ULONG64 now = AppleMcaSafetyNow();
     unsigned int i;
 
-    if (!Adapter->HardwareReady) {
+    if (!Adapter->HardwareReady || !Adapter->SpeakerBoardVerified || count == 0u) {
+        Adapter->Telemetry.RenderPermitted = FALSE;
+        return;
+    }
+    if (Adapter->AmpGroupOff) {
+        AppleMcaDmaDisconnectRenderPortLocked(Adapter);
+        Adapter->Telemetry.AmpsOutputActive = FALSE;
+        Adapter->RenderPermitted = FALSE;
         Adapter->Telemetry.RenderPermitted = FALSE;
         return;
     }
@@ -169,10 +202,13 @@ static VOID AppleMcaSafetyApplyLocked(PNTASI_MCA_ADAPTER Adapter)
          * limiting + hardware -20 dB DVC clamp while output is active.
          * Push locked DVC whenever tripped, lease-expired, or not audible.
          */
-        BOOLEAN audible_now = (BOOLEAN)ntasi_sgv2_audible_permitted(
-            &Adapter->Sgv2, AppleMcaSafetyNow());
-        if (Adapter->Safety.tripped || !Adapter->Telemetry.AmpsOutputActive ||
-            !audible_now) {
+        BOOLEAN audible_now = (BOOLEAN)(
+            !Adapter->Safety.tripped && !Adapter->Sgv2.hard_fault &&
+            Adapter->SpeakerAudibleOptIn &&
+            (!Adapter->SpeakerguardRequired ||
+             ntasi_sgv2_audible_permitted(&Adapter->Sgv2, now)));
+        if (Adapter->Safety.tripped || Adapter->Sgv2.hard_fault ||
+            !Adapter->Telemetry.AmpsOutputActive || !audible_now) {
             for (i = 0; i < count; i++) {
                 UCHAR want = NTASI_TAS5770_DVC_LOCKED;
 
@@ -187,67 +223,110 @@ static VOID AppleMcaSafetyApplyLocked(PNTASI_MCA_ADAPTER Adapter)
                     Adapter->Telemetry.AmpDvcReadback[i] = want;
                 } else {
                     Adapter->SafetyProgrammedDvc[i] = 0xFF;
-                    ntasi_spksafe_supervisor_trip(&Adapter->Safety,
-                                                  NTASI_SPKSAFE_TRIP_INTERNAL, i);
-                    ntasi_sgv2_on_hard_fault(&Adapter->Sgv2);
-                    Adapter->AmpGroupOff = TRUE;
-                    (VOID)AppleMcaGpioSetOutput(Adapter,
-                                                AppleMcaSafetyResetPin(Adapter),
-                                                FALSE);
+                    AppleMcaSafetyHardCutoffLocked(Adapter,
+                                                   NTASI_SPKSAFE_TRIP_INTERNAL, i);
+                    return;
                 }
             }
         }
-        Adapter->Telemetry.RenderPermitted =
-            (BOOLEAN)(Adapter->RenderPermitted && Adapter->Atsp.initialised &&
-                      !Adapter->Safety.tripped);
+        Adapter->Telemetry.RenderPermitted = (BOOLEAN)(
+            Adapter->SpeakerBoardVerified && Adapter->RenderPermitted &&
+            Adapter->Atsp.initialised && !Adapter->Safety.tripped &&
+            !Adapter->Sgv2.hard_fault &&
+            (!Adapter->SpeakerguardRequired ||
+             ntasi_sgv2_render_lease_valid(&Adapter->Sgv2, now)));
         return;
     }
 
-    for (i = 0; i < count; i++) {
-        UCHAR want = ntasi_spksafe_supervisor_dvc(&Adapter->Safety, i);
+    {
+        const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
+        ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
+        BOOLEAN sgv2_lease_ok = (BOOLEAN)(
+            !Adapter->SpeakerguardRequired ||
+            ntasi_sgv2_render_lease_valid(&Adapter->Sgv2, now));
+        BOOLEAN sgv2_audible_ok = (BOOLEAN)(
+            Adapter->SpeakerAudibleOptIn &&
+            (!Adapter->SpeakerguardRequired ||
+             ntasi_sgv2_audible_permitted(&Adapter->Sgv2, now)));
+        BOOLEAN audible_now = (BOOLEAN)(
+            Adapter->RenderPermitted && !Adapter->Safety.tripped &&
+            !Adapter->Sgv2.hard_fault &&
+            ntasi_spksafe_render_permitted(&Adapter->Safety, now) &&
+            sgv2_audible_ok);
 
-        if (((Adapter->Telemetry.AmpProbeMask >> i) & 1u) == 0u) {
-            continue;
+        if (amps == NULL || ampCount == 0u) {
+            Adapter->Telemetry.RenderPermitted = FALSE;
+            return;
         }
-        if (want == Adapter->SafetyProgrammedDvc[i]) {
-            continue;
-        }
-        if (NT_SUCCESS(AppleMcaSafetyWriteDvc(Adapter, i, want))) {
-            const struct ntasi_tas2764_amp_desc *amp =
-                &AppleMcaTas2764Amps(Adapter)[i];
-            PVOID bus = AppleMcaSafetyBusFor(Adapter, amp->bus_index);
-            UCHAR readback = 0;
 
-            Adapter->SafetyProgrammedDvc[i] = want;
-            if (bus != NULL &&
-                NT_SUCCESS(AppleMcaI2cReadReg(bus, amp->i2c_addr,
-                                              NTASI_TAS2764_REG_DVC,
-                                              &readback))) {
-                Adapter->Telemetry.AmpDvcReadback[i] = readback;
+        for (i = 0; i < ampCount; i++) {
+            const struct ntasi_tas2764_amp_desc *amp = &amps[i];
+            unsigned int slot = amp->tdm_slot;
+            UCHAR want;
+
+            if (((Adapter->Telemetry.AmpProbeMask >> i) & 1u) == 0u) {
+                continue;
             }
-        } else {
-            /*
-             * We could not make the amplifier quieter.  That is the one failure
-             * this driver cannot shrug off, so drop the shared shutdown line
-             * and take the whole array down.
-             */
-            Adapter->SafetyProgrammedDvc[i] = 0xFF;
-            ntasi_spksafe_supervisor_trip(&Adapter->Safety,
-                                          NTASI_SPKSAFE_TRIP_INTERNAL, i);
-            (VOID)AppleMcaGpioSetOutput(Adapter, AppleMcaSafetyResetPin(Adapter), FALSE);
+            if (slot >= Adapter->Safety.speaker_count ||
+                slot >= NTASI_SPKSAFE_SPEAKER_COUNT) {
+                Adapter->SafetyProgrammedDvc[i] = 0xFF;
+                AppleMcaSafetyHardCutoffLocked(Adapter,
+                                               NTASI_SPKSAFE_TRIP_INTERNAL, i);
+                return;
+            }
+            if (Adapter->Safety.tripped || Adapter->Sgv2.hard_fault) {
+                want = (UCHAR)NTASI_TAS2764_DVC_CHIP_MAX;
+            } else if (!Adapter->Telemetry.AmpsOutputActive || !audible_now) {
+                want = (UCHAR)NTASI_TAS2764_DVC_LOCKED;
+            } else {
+                UCHAR sup_dvc = ntasi_spksafe_supervisor_dvc(&Adapter->Safety, slot);
+                UCHAR ceil_dvc = Adapter->SpeakerguardRequired
+                                     ? ntasi_tas2764_dvc_for_ceiling(
+                                           Adapter->Sgv2.granted_ceiling_cdb)
+                                     : (UCHAR)NTASI_TAS2764_DVC_FLOOR;
+                want = (sup_dvc > ceil_dvc) ? sup_dvc : ceil_dvc;
+            }
+
+            if (want == Adapter->SafetyProgrammedDvc[i]) {
+                continue;
+            }
+            if (NT_SUCCESS(AppleMcaSafetyWriteDvc(Adapter, i, want))) {
+                PVOID bus = AppleMcaSafetyBusFor(Adapter, amp->bus_index);
+                UCHAR readback = 0;
+
+                Adapter->SafetyProgrammedDvc[i] = want;
+                if (bus != NULL &&
+                    NT_SUCCESS(AppleMcaI2cReadReg(bus, amp->i2c_addr,
+                                                  NTASI_TAS2764_REG_DVC,
+                                                  &readback))) {
+                    Adapter->Telemetry.AmpDvcReadback[i] = readback;
+                }
+            } else {
+                /*
+                 * We could not make the amplifier quieter.  That is the one failure
+                 * this driver cannot shrug off, so drop the shared shutdown line,
+                 * disconnect TX pins, latch Sgv2 hard fault, and stop touching I2C.
+                 */
+                Adapter->SafetyProgrammedDvc[i] = 0xFF;
+                AppleMcaSafetyHardCutoffLocked(Adapter,
+                                               NTASI_SPKSAFE_TRIP_INTERNAL, slot);
+                return;
+            }
         }
+        Adapter->Telemetry.RenderPermitted = (BOOLEAN)(
+            Adapter->SpeakerBoardVerified && Adapter->RenderPermitted &&
+            !Adapter->Safety.tripped && !Adapter->Sgv2.hard_fault &&
+            ntasi_spksafe_render_permitted(&Adapter->Safety, now) &&
+            sgv2_lease_ok);
     }
-    Adapter->Telemetry.RenderPermitted =
-        (BOOLEAN)(Adapter->RenderPermitted &&
-                  ntasi_spksafe_render_permitted(&Adapter->Safety,
-                                                 AppleMcaSafetyNow()));
 }
 
 VOID AppleMcaSafetyPollAmps(PNTASI_MCA_ADAPTER Adapter)
 {
     unsigned int i;
 
-    if (!Adapter->HardwareReady) {
+    if (!Adapter->HardwareReady || !Adapter->SpeakerBoardVerified ||
+        Adapter->AmpGroupOff) {
         return;
     }
 
@@ -255,6 +334,7 @@ VOID AppleMcaSafetyPollAmps(PNTASI_MCA_ADAPTER Adapter)
         for (i = 0; i < NTASI_TAS5770_J313_AMP_COUNT; i++) {
             const struct ntasi_tas5770_amp_desc *amp = &ntasi_tas5770_j313_amps[i];
             PVOID bus = AppleMcaSafetyBusFor(Adapter, amp->bus_index);
+            unsigned int slot = amp->tdm_slot;
             UCHAR latched = 0;
             UCHAR temp = 0;
 
@@ -267,7 +347,7 @@ VOID AppleMcaSafetyPollAmps(PNTASI_MCA_ADAPTER Adapter)
                 /* Only trip on hard electrical/thermal faults (OT bit 0, OC bit 1);
                  * ignore power-on TDM clock-detect bit 2 (0x04). */
                 if ((latched & 0x03u) != 0u) {
-                    ntasi_spksafe_supervisor_on_amp_fault(&Adapter->Safety, i,
+                    ntasi_spksafe_supervisor_on_amp_fault(&Adapter->Safety, slot,
                                                           (uint8_t)(latched & 0x03u));
                 }
             }
@@ -275,7 +355,7 @@ VOID AppleMcaSafetyPollAmps(PNTASI_MCA_ADAPTER Adapter)
                                               NTASI_TAS5770_REG_TEMP_MSB, &temp))) {
                 Adapter->Telemetry.AmpTemp[i] = temp;
                 if (temp != 0u) {
-                    ntasi_spksafe_supervisor_on_die_temp(&Adapter->Safety, i, temp);
+                    ntasi_spksafe_supervisor_on_die_temp(&Adapter->Safety, slot, temp);
                 }
             }
         }
@@ -286,29 +366,34 @@ VOID AppleMcaSafetyPollAmps(PNTASI_MCA_ADAPTER Adapter)
         const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
         ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
 
-    for (i = 0; i < ampCount; i++) {
-        const struct ntasi_tas2764_amp_desc *amp = &amps[i];
-        PVOID bus = AppleMcaSafetyBusFor(Adapter, amp->bus_index);
-        UCHAR latched = 0;
-        UCHAR temp = 0;
+        if (amps == NULL || ampCount == 0u) {
+            return;
+        }
 
-        if (bus == NULL) {
-            continue;
+        for (i = 0; i < ampCount; i++) {
+            const struct ntasi_tas2764_amp_desc *amp = &amps[i];
+            PVOID bus = AppleMcaSafetyBusFor(Adapter, amp->bus_index);
+            unsigned int slot = amp->tdm_slot;
+            UCHAR latched = 0;
+            UCHAR temp = 0;
+
+            if (bus == NULL) {
+                continue;
+            }
+            if (((Adapter->Telemetry.AmpProbeMask >> i) & 1u) == 0u) {
+                continue;
+            }
+            if (NT_SUCCESS(AppleMcaI2cReadReg(bus, amp->i2c_addr,
+                                              NTASI_TAS2764_REG_INT_LTCH0, &latched))) {
+                Adapter->Telemetry.AmpLatchedFault[i] = latched;
+                ntasi_spksafe_supervisor_on_amp_fault(&Adapter->Safety, slot, latched);
+            }
+            if (NT_SUCCESS(AppleMcaI2cReadReg(bus, amp->i2c_addr,
+                                              NTASI_TAS2764_REG_TEMP, &temp))) {
+                Adapter->Telemetry.AmpTemp[i] = temp;
+                ntasi_spksafe_supervisor_on_die_temp(&Adapter->Safety, slot, temp);
+            }
         }
-        if (((Adapter->Telemetry.AmpProbeMask >> i) & 1u) == 0u) {
-            continue;
-        }
-        if (NT_SUCCESS(AppleMcaI2cReadReg(bus, amp->i2c_addr,
-                                          NTASI_TAS2764_REG_INT_LTCH0, &latched))) {
-            Adapter->Telemetry.AmpLatchedFault[i] = latched;
-            ntasi_spksafe_supervisor_on_amp_fault(&Adapter->Safety, i, latched);
-        }
-        if (NT_SUCCESS(AppleMcaI2cReadReg(bus, amp->i2c_addr,
-                                          NTASI_TAS2764_REG_TEMP, &temp))) {
-            Adapter->Telemetry.AmpTemp[i] = temp;
-            ntasi_spksafe_supervisor_on_die_temp(&Adapter->Safety, i, temp);
-        }
-    }
     }
 }
 
@@ -318,6 +403,7 @@ static VOID AppleMcaSafetyTimerFunc(WDFTIMER Timer)
     PNTASI_MCA_ADAPTER adapter = (tc != NULL) ? tc->Adapter : NULL;
     BOOLEAN was_tripped;
     BOOLEAN audio_active;
+    ULONG64 now;
 
     if (adapter == NULL ||
         InterlockedCompareExchange(&adapter->SafetyStopping, 0, 0) != 0) {
@@ -340,16 +426,21 @@ static VOID AppleMcaSafetyTimerFunc(WDFTIMER Timer)
         return;
     }
     was_tripped = adapter->Safety.tripped;
+    now = AppleMcaSafetyNow();
 
     AppleMcaSafetyPollAmps(adapter);
-    if (adapter->IsT8103) {
-        ULONG64 now = AppleMcaSafetyNow();
 
-        (VOID)ntasi_sgv2_tick(&adapter->Sgv2, now);
-        if (!ntasi_sgv2_audible_permitted(&adapter->Sgv2, now)) {
-            (VOID)AppleMcaAmpMuteT8103Locked(adapter);
-            AppleMcaDmaDisconnectRenderPortT8103(adapter);
-        }
+    /* Unified speakerguardd v2 lease watchdog across BOTH T8103 (TAS5770L) and
+     * SN012776 Macs: whenever the lease lapses or audible output is not
+     * permitted, disconnect the TX port and mute the amplifiers immediately. */
+    (VOID)ntasi_sgv2_tick(&adapter->Sgv2, now);
+    if ((adapter->IsT8103 || adapter->SpeakerguardRequired) &&
+        !ntasi_sgv2_audible_permitted(&adapter->Sgv2, now)) {
+        (VOID)AppleMcaAmpMuteLocked(adapter);
+        AppleMcaDmaDisconnectRenderPortLocked(adapter);
+    }
+
+    if (adapter->IsT8103) {
         if (adapter->Atsp.initialised && !adapter->AcxRenderStreamRunning) {
             if (adapter->LastAtspIdle100ns != 0u && now > adapter->LastAtspIdle100ns) {
                 ULONG64 elapsed_us = (now - adapter->LastAtspIdle100ns) / 10ull;
@@ -362,22 +453,20 @@ static VOID AppleMcaSafetyTimerFunc(WDFTIMER Timer)
             adapter->LastAtspIdle100ns = now;
         }
     } else {
-        (VOID)ntasi_spksafe_supervisor_tick(&adapter->Safety, AppleMcaSafetyNow());
+        (VOID)ntasi_spksafe_supervisor_tick(&adapter->Safety, now);
     }
     AppleMcaSafetyApplyLocked(adapter);
 
-    if (adapter->Safety.tripped && !was_tripped) {
+    if (adapter->Safety.tripped &&
+        (!was_tripped || !adapter->AmpGroupOff || !adapter->Sgv2.hard_fault)) {
         /*
-         * First transition into the tripped state.  Everything is already
-         * clamped by AppleMcaSafetyApplyLocked(); take the shutdown line down
-         * as well so the outcome does not depend on I2C having worked.
+         * Guarantee hardware cutoff whenever tripped (including trips that
+         * originated asynchronously in AppleMcaSafetySubmitSenseBlock):
+         * latch Sgv2 hard fault, disconnect TX port, pull shared SDZ LOW,
+         * and clear RenderPermitted / AmpsOutputActive without overwriting
+         * the supervisor's trip_mask/trip_speaker.
          */
-        ntasi_sgv2_on_hard_fault(&adapter->Sgv2);
-        adapter->AmpGroupOff = TRUE;
-        AppleMcaDmaDisconnectRenderPortT8103(adapter);
-        (VOID)AppleMcaGpioSetOutput(adapter, AppleMcaSafetyResetPin(adapter), FALSE);
-        adapter->RenderPermitted = FALSE;
-        adapter->Telemetry.RenderPermitted = FALSE;
+        AppleMcaSafetyPanicLocked(adapter, 0u);
     }
     audio_active = (BOOLEAN)(adapter->AcxRenderStreamRunning ||
                              adapter->Render.Running ||
@@ -405,25 +494,117 @@ VOID AppleMcaSafetyKickTimer(PNTASI_MCA_ADAPTER Adapter)
                         WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_SAFETY_TIMER_MS));
 }
 
+static BOOLEAN AppleMcaSafetyBuildBoardConfig(PNTASI_MCA_ADAPTER Adapter,
+                                              unsigned int *OutSpeakerCount)
+{
+    const struct ntasi_spksafe_speaker_cfg *wooferTpl;
+    const struct ntasi_spksafe_speaker_cfg *tweeterTpl;
+    unsigned int i;
+
+    *OutSpeakerCount = 0u;
+    RtlZeroMemory(&Adapter->SafetyGlobals, sizeof(Adapter->SafetyGlobals));
+    RtlZeroMemory(Adapter->SafetySpeakers, sizeof(Adapter->SafetySpeakers));
+
+    if (!Adapter->SpeakerBoardVerified) {
+        return FALSE;
+    }
+
+    Adapter->SafetyGlobals = ntasi_spksafe_j414s_globals;
+
+    if (Adapter->IsT8103) {
+        wooferTpl = &ntasi_spksafe_j414s_speakers[NTASI_SPKSAFE_LEFT_WOOFER_1];
+        Adapter->SafetyGlobals.channels = NTASI_TAS5770_J313_AMP_COUNT * 2u;
+        for (i = 0; i < NTASI_TAS5770_J313_AMP_COUNT; i++) {
+            const struct ntasi_tas5770_amp_desc *a = &ntasi_tas5770_j313_amps[i];
+            unsigned int slot = a->tdm_slot;
+
+            if (slot >= NTASI_TAS5770_J313_AMP_COUNT) {
+                return FALSE;
+            }
+            Adapter->SafetySpeakers[slot] = *wooferTpl;
+            Adapter->SafetySpeakers[slot].name = a->name;
+            Adapter->SafetySpeakers[slot].group = 1u;
+            Adapter->SafetySpeakers[slot].is_chan = (uint8_t)(a->imon_slot / 2u);
+            Adapter->SafetySpeakers[slot].vs_chan = (uint8_t)(a->vmon_slot / 2u);
+        }
+        *OutSpeakerCount = NTASI_TAS5770_J313_AMP_COUNT;
+        return TRUE;
+    }
+
+    {
+        const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
+        ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
+        BOOLEAN is16 = (BOOLEAN)(Adapter->BoardValid &&
+                                 ntasi_mca_dsp_profile_for_board(Adapter->Board) ==
+                                     NTASI_MCA_DSP_PROFILE_J316);
+        ULONG slotMask = 0u;
+
+        if (amps == NULL || ampCount == 0u || ampCount > NTASI_SPKSAFE_SPEAKER_COUNT) {
+            return FALSE;
+        }
+
+        wooferTpl = is16 ? &ntasi_spksafe_j316_speakers[NTASI_SPKSAFE_LEFT_WOOFER_1]
+                         : &ntasi_spksafe_j414s_speakers[NTASI_SPKSAFE_LEFT_WOOFER_1];
+        tweeterTpl = is16 ? &ntasi_spksafe_j316_speakers[NTASI_SPKSAFE_LEFT_TWEETER]
+                          : &ntasi_spksafe_j414s_speakers[NTASI_SPKSAFE_LEFT_TWEETER];
+
+        Adapter->SafetyGlobals.channels = ampCount * 2u;
+        for (i = 0; i < ampCount; i++) {
+            const struct ntasi_tas2764_amp_desc *a = &amps[i];
+            unsigned int slot = a->tdm_slot;
+            const struct ntasi_spksafe_speaker_cfg *tpl;
+
+            if (slot >= ampCount || (slotMask & (1u << slot)) != 0u ||
+                (a->imon_slot % 2u) != 0u || (a->vmon_slot % 2u) != 0u ||
+                (a->imon_slot / 2u) >= ampCount * 2u ||
+                (a->vmon_slot / 2u) >= ampCount * 2u) {
+                return FALSE;
+            }
+            slotMask |= (1u << slot);
+            tpl = (a->kind == NTASI_TAS2764_TWEETER) ? tweeterTpl : wooferTpl;
+            Adapter->SafetySpeakers[slot] = *tpl;
+            Adapter->SafetySpeakers[slot].name = a->name;
+            Adapter->SafetySpeakers[slot].group =
+                (a->kind == NTASI_TAS2764_TWEETER) ? 0u : 1u;
+            Adapter->SafetySpeakers[slot].is_chan = (uint8_t)(a->imon_slot / 2u);
+            Adapter->SafetySpeakers[slot].vs_chan = (uint8_t)(a->vmon_slot / 2u);
+        }
+        if (slotMask != ((1u << ampCount) - 1u)) {
+            return FALSE;
+        }
+        *OutSpeakerCount = (unsigned int)ampCount;
+        return TRUE;
+    }
+}
+
 NTSTATUS AppleMcaSafetyStart(PNTASI_MCA_ADAPTER Adapter)
 {
     WDF_TIMER_CONFIG config;
     WDF_OBJECT_ATTRIBUTES attributes;
     PNTASI_MCA_SAFETY_TIMER_CONTEXT tc;
+    unsigned int speakerCount = 0u;
+    BOOLEAN boardCfgOk;
     NTSTATUS status;
     unsigned int i;
 
     WdfSpinLockAcquire(Adapter->HwLock);
+    boardCfgOk = AppleMcaSafetyBuildBoardConfig(Adapter, &speakerCount);
     /*
      * assume_hot == TRUE, always.  See AppleSpeakerSafetyCore.h: Windows
      * cannot prove the speakers are cold, and a Windows boot can follow a
      * macOS session that was playing loudly.
+     *
+     * Parameterised by actual board ampCount so 4-amp / 1-amp boards never
+     * run a 12-channel model over a smaller sense buffer, and unrecognised
+     * boards fail closed (tripped, speaker_count == 0).
      */
-    ntasi_spksafe_supervisor_init(&Adapter->Safety, &ntasi_spksafe_j414s_globals,
-                                  ntasi_spksafe_j414s_speakers,
-                                  ntasi_spksafe_default_base_dvc(),
-                                  TRUE,
-                                  AppleMcaSafetyNow());
+    ntasi_spksafe_supervisor_init_n(&Adapter->Safety,
+                                    boardCfgOk ? &Adapter->SafetyGlobals : NULL,
+                                    boardCfgOk ? Adapter->SafetySpeakers : NULL,
+                                    boardCfgOk ? speakerCount : 0u,
+                                    ntasi_spksafe_default_base_dvc(),
+                                    TRUE,
+                                    AppleMcaSafetyNow());
     for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
         Adapter->SafetyProgrammedDvc[i] = 0xFF; /* unknown: force a write */
     }
@@ -485,25 +666,39 @@ VOID AppleMcaSafetyStop(PNTASI_MCA_ADAPTER Adapter)
     Adapter->RenderPermitted = FALSE;
     Adapter->Telemetry.RenderPermitted = FALSE;
     if (Adapter->HardwareReady) {
-        if (Adapter->IsT8103)
-            (VOID)AppleMcaAmpMuteT8103Locked(Adapter);
-        AppleMcaDmaDisconnectRenderPortT8103(Adapter);
+        (VOID)AppleMcaAmpMuteLocked(Adapter);
+        AppleMcaDmaDisconnectRenderPortLocked(Adapter);
         AppleMcaSafetyApplyLocked(Adapter);
-        (VOID)AppleMcaGpioSetOutput(Adapter, AppleMcaSafetyResetPin(Adapter), FALSE);
+        (VOID)AppleMcaSafetyPullResetLow(Adapter);
     }
     WdfSpinLockRelease(Adapter->HwLock);
 }
 
 VOID AppleMcaSafetySubmitSenseBlock(PNTASI_MCA_ADAPTER Adapter,
                                     const SHORT *Frames, ULONG FrameCount,
-                                    ULONG SampleRate)
+                                    ULONG Channels, ULONG SampleRate)
 {
+    BOOLEAN was_tripped;
+
     WdfSpinLockAcquire(Adapter->HwLock);
+    was_tripped = (BOOLEAN)Adapter->Safety.tripped;
+    if (Channels == 0u ||
+        Channels != Adapter->Safety.g.channels ||
+        Adapter->Safety.speaker_count == 0u ||
+        Channels != Adapter->Safety.speaker_count * 2u) {
+        AppleMcaSafetyPanicLocked(Adapter, NTASI_SPKSAFE_TRIP_BAD_SENSE);
+        WdfSpinLockRelease(Adapter->HwLock);
+        return;
+    }
     (VOID)ntasi_spksafe_supervisor_on_sense_block(&Adapter->Safety,
                                                   AppleMcaSafetyNow(),
                                                   (const int16_t *)Frames,
                                                   (size_t)FrameCount, SampleRate);
     AppleMcaSafetyApplyLocked(Adapter);
+    if (Adapter->Safety.tripped &&
+        (!was_tripped || !Adapter->AmpGroupOff || !Adapter->Sgv2.hard_fault)) {
+        AppleMcaSafetyPanicLocked(Adapter, 0u);
+    }
     WdfSpinLockRelease(Adapter->HwLock);
 }
 
@@ -533,37 +728,60 @@ VOID AppleMcaSafetySetOutputActive(PNTASI_MCA_ADAPTER Adapter, BOOLEAN Active)
     }
 }
 
+BOOLEAN AppleMcaSafetyTransportPermitted(PNTASI_MCA_ADAPTER Adapter)
+{
+    BOOLEAN ok;
+    ULONG64 now;
+
+    WdfSpinLockAcquire(Adapter->HwLock);
+    now = AppleMcaSafetyNow();
+    ok = (BOOLEAN)(Adapter->SpeakerBoardVerified &&
+                   Adapter->RenderPermitted &&
+                   Adapter->HardwareReady &&
+                   !Adapter->Sgv2.hard_fault &&
+                   (Adapter->IsT8103
+                        ? (Adapter->Atsp.initialised && !Adapter->Safety.tripped)
+                        : ntasi_spksafe_render_permitted(&Adapter->Safety, now)));
+    WdfSpinLockRelease(Adapter->HwLock);
+    return ok;
+}
+
 BOOLEAN AppleMcaSafetyRenderPermitted(PNTASI_MCA_ADAPTER Adapter)
 {
     BOOLEAN ok;
+    ULONG64 now;
 
     WdfSpinLockAcquire(Adapter->HwLock);
+    now = AppleMcaSafetyNow();
     /*
-     * Three independent gates, all of which must be open:
-     *   - Adapter->RenderPermitted: the ACPI _DSD opt-in AND the registry
-     *     opt-in, neither of which this package satisfies;
-     *   - the thermal supervisor;
-     *   - the hardware actually being ready.
+     * Unified fail-closed render gate for both T8103 and SN012776 Macs:
+     *   - verified live ADT board identity;
+     *   - ACPI _DSD + registry render opt-ins;
+     *   - hardware ready and no latched hard fault;
+     *   - thermal supervisor (or ATSP on T8103);
+     *   - active speakerguardd v2 lease whenever SpeakerguardRequired is set.
      */
-    ok = (BOOLEAN)(Adapter->RenderPermitted && Adapter->HardwareReady &&
-                   ntasi_spksafe_render_permitted(&Adapter->Safety,
-                                                  AppleMcaSafetyNow()));
+    ok = (BOOLEAN)(Adapter->SpeakerBoardVerified &&
+                   Adapter->RenderPermitted &&
+                   Adapter->HardwareReady &&
+                   !Adapter->Sgv2.hard_fault &&
+                   (Adapter->IsT8103
+                        ? (Adapter->Atsp.initialised && !Adapter->Safety.tripped)
+                        : ntasi_spksafe_render_permitted(&Adapter->Safety, now)) &&
+                   (!Adapter->SpeakerguardRequired ||
+                    ntasi_sgv2_render_lease_valid(&Adapter->Sgv2, now)));
     WdfSpinLockRelease(Adapter->HwLock);
     return ok;
 }
 
 VOID AppleMcaSafetyPanicLocked(PNTASI_MCA_ADAPTER Adapter, ULONG Reason)
 {
-    ntasi_spksafe_supervisor_trip(&Adapter->Safety, Reason, ~0u);
-    ntasi_sgv2_on_hard_fault(&Adapter->Sgv2);
-    AppleMcaDmaDisconnectRenderPortT8103(Adapter);
-    AppleMcaSafetyApplyLocked(Adapter);
-    Adapter->AmpGroupOff = NT_SUCCESS(
-        AppleMcaGpioSetOutput(Adapter, AppleMcaSafetyResetPin(Adapter), FALSE));
-    if (Adapter->AmpGroupOff)
-        Adapter->Telemetry.AmpsOutputActive = FALSE;
-    Adapter->RenderPermitted = FALSE;
-    Adapter->Telemetry.RenderPermitted = FALSE;
+    /*
+     * Non-recursive hard cutoff: never calls back into AppleMcaSafetyApplyLocked
+     * (so callers inside ApplyLocked / SubmitSenseBlock / TimerFunc cannot
+     * recurse or hammer I2C after SDZ is pulled LOW).
+     */
+    AppleMcaSafetyHardCutoffLocked(Adapter, Reason, ~0u);
 }
 
 VOID AppleMcaSafetyPanic(PNTASI_MCA_ADAPTER Adapter, ULONG Reason)
@@ -587,13 +805,15 @@ VOID AppleMcaSafetyReport(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_SAFETY_REPORT O
     Out->OutputActive = (BOOLEAN)Adapter->Safety.output_active;
     Out->BlocksSeen = Adapter->Safety.blocks_seen;
     for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
-        const struct ntasi_spksafe_speaker_state *s = &Adapter->Safety.speakers[i];
-
         Out->Dvc[i] = ntasi_spksafe_supervisor_dvc(&Adapter->Safety, i);
-        Out->CoilMilliDegC[i] = (LONG)ntasi_fx_to_milli(s->t_coil);
-        Out->MagnetMilliDegC[i] = (LONG)ntasi_fx_to_milli(s->t_magnet);
-        Out->GainMilliDb[i] = (LONG)ntasi_fx_to_milli(s->gain_db);
-        Out->PowerMilliW[i] = (LONG)ntasi_fx_to_milli(s->last_power_w);
+        if (i < Adapter->Safety.speaker_count) {
+            const struct ntasi_spksafe_speaker_state *s = &Adapter->Safety.speakers[i];
+
+            Out->CoilMilliDegC[i] = (LONG)ntasi_fx_to_milli(s->t_coil);
+            Out->MagnetMilliDegC[i] = (LONG)ntasi_fx_to_milli(s->t_magnet);
+            Out->GainMilliDb[i] = (LONG)ntasi_fx_to_milli(s->gain_db);
+            Out->PowerMilliW[i] = (LONG)ntasi_fx_to_milli(s->last_power_w);
+        }
     }
     WdfSpinLockRelease(Adapter->HwLock);
 }

@@ -40,6 +40,19 @@ static inline int ntasi_aic3_is_t6050_msi_profile(
 }
 
 /*
+ * T6051 (M5 Max Sotra C) shares T6050's /arm-io/apcie MSI bank [1824, 1856).
+ * Keep ExactNrIrq relaxed (nr_irq > MSI_LAST && nr_irq <= 4096) so binned or
+ * higher-IRQ Max SKUs retain the MSI bank without weakening T6050's exact test.
+ */
+static inline int ntasi_aic3_is_t6051_msi_profile(
+    uint32_t generation, uint32_t chip_id, uint32_t nr_irq)
+{
+    return generation == 3 && chip_id == UINT32_C(0x6051) &&
+           nr_irq > NTASI_AIC3_T6050_MSI_LAST &&
+           nr_irq <= UINT32_C(4096);
+}
+
+/*
  * T8142 / J813 (M5 MacBook Air).  Every value below was read off the live
  * machine by m1n1's src/aic.c, which takes them from the ADT and from CAP0 /
  * MAXNUMIRQ on the controller itself -- see the per-field provenance in
@@ -94,6 +107,20 @@ static inline int ntasi_aic3_is_t6031_msi_profile(
     return generation == 3 &&
            (chip_id == UINT32_C(0x6031) || chip_id == UINT32_C(0x6034)) &&
            nr_irq == NTASI_AIC3_T6031_NR_IRQ;
+}
+
+/*
+ * T6032 (M3 Ultra, J575d, dual-die T6031): shares t6031-die0's /arm-io0/apcie0
+ * MSI bank [1854, 1886) with nr_die = 2 and 32 CPUs (28c binned).
+ */
+struct ntasi_aic3_csrt_v1 ntasi_aic3_t6032_fixture(void);
+
+static inline int ntasi_aic3_is_t6032_msi_profile(
+    uint32_t generation, uint32_t chip_id, uint32_t nr_irq)
+{
+    return generation == 3 && chip_id == UINT32_C(0x6032) &&
+           nr_irq >= NTASI_AIC3_T6031_MSI_LAST &&
+           nr_irq <= UINT32_C(4096);
 }
 
 /*

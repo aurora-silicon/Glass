@@ -5,6 +5,7 @@
 #include <ntddk.h>
 #include <storport.h>
 
+#include "AppleNvmeAsyncCore.h"
 #include "AppleNvmeBlockCore.h"
 #include "AppleNvmeControllerCore.h"
 #include "AppleNvmeHibernateCore.h"
@@ -158,7 +159,10 @@ typedef struct _APPLE_NVME_ADAPTER {
     ULONG SartLength;
     ULONG PmgrPowerLength[APPLE_NVME_PMGR_DOMAIN_COUNT];
     enum apple_nvme_profile Profile;
+    ULONG DumpHwLayoutId;
     const struct ntasi_ans_pmgr_soc_layout *PmgrSoc;
+    struct ntasi_ans_pmgr_soc_layout DynamicPmgrSoc;
+    ULONG BoardQuirks;
     const struct ntasi_ans_hw *NvmeHw;
     const struct ntasi_asc_hw *AscHw;
     const struct ntasi_sart_params *SartParams;
@@ -221,6 +225,7 @@ typedef struct _APPLE_NVME_ADAPTER {
     BOOLEAN HardwareReady;
     BOOLEAN Fatal;
     BOOLEAN Stopping;
+    BOOLEAN StopFailed;
     /*
      * MMIO-safety gates.  On this SoC a load from a power-gated block does not
      * return a value -- it stalls the fabric with no bugcheck and no further

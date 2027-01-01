@@ -873,6 +873,22 @@ static void test_the_boot_mode_selects_the_reference_shape(void)
     check(runtime.stale_messages_drained == 0,
           "an empty mailbox drains to nothing");
 
+    /* J704 ANS releases the CPU once and also requests IOP INIT. */
+    memset(&fake, 0, sizeof(fake));
+    fake.boot_on_release = true;
+    check(ntasi_asc_init(&asc, &g_asc_ops, &fake, 8) == 0, "INIT ASC init");
+    check(ntasi_rtkit_runtime_init(&runtime, &asc, &g_runtime_ops, &fake, 16) ==
+              0, "INIT runtime init");
+    runtime.boot_mode = NTASI_RTKIT_BOOT_MODE_COLD;
+    runtime.compat_flags = NTASI_RTKIT_COMPAT_COLD_INIT;
+    runtime.cpu_start_exclusive = true;
+    check(ntasi_rtkit_runtime_boot(&runtime) == 0 && fake.cpu_writes == 1 &&
+              fake.outgoing_count == 9 && fake.outgoing[0].endpoint == 0 &&
+              fake.outgoing[0].payload == UINT64_C(0x0060000000000220) &&
+              ntasi_rtkit_mgmt_type(fake.outgoing[1].payload) ==
+                  NTASI_RTKIT_MGMT_HELLO_ACK,
+          "opt-in cold path sends INIT then HELLO_ACK");
+
     /* COLD with junk already queued: apple_rtkit_reinit()'s mailbox teardown. */
     memset(&fake, 0, sizeof(fake));
     fake.boot_on_release = true;
@@ -1251,10 +1267,14 @@ static void test_warm_restart_epmap_reply(void)
     check(ntasi_rtkit_runtime_init(&runtime, &asc, &g_runtime_ops, &fake, 16) ==
               0, "warm EPMAP runtime init");
     /* Model a client that already started application endpoint 0x20. */
+    runtime.compat_flags = NTASI_RTKIT_COMPAT_COLD_INIT;
     runtime.started_endpoints[1] = ep1_map;
 
     check(ntasi_rtkit_runtime_warm_restart(&runtime) == 0,
           "warm restart succeeds with base=0 !done and base=1 endpoint 0x20");
+    check(ntasi_rtkit_mgmt_type(fake.outgoing[0].payload) ==
+              NTASI_RTKIT_MGMT_HELLO_ACK,
+          "cold INIT opt-in must not send INIT on a warm restart");
     check(runtime.booted, "warm restart leaves the runtime booted");
 
     /*

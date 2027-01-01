@@ -375,35 +375,6 @@ AppleBcmBtGetVariant(uint16_t PciDeviceId)
     return NULL;
 }
 
-int
-AppleBcmBtVariantGetBypassDefaults(const APPLE_BCM_BT_VARIANT *Variant,
-                                   uint64_t *DartBaseOut, uint32_t *SidOut,
-                                   uint32_t *PteFormatOut)
-{
-    if (Variant == NULL || DartBaseOut == NULL || SidOut == NULL ||
-        PteFormatOut == NULL)
-        return 0;
-
-    switch (Variant->ChipId) {
-    case 0x4378u:
-        /* T8103 (M1): dart-apcie0 at 0x681008000 (T8020 36-bit PTEs).
-         * Aura maps PCI 01:00.0 (Wi-Fi) to SID 0 and 01:00.1 (BT) to SID 1. */
-        *DartBaseOut = UINT64_C(0x0000000681008000);
-        *SidOut = 1u;
-        *PteFormatOut = 0u; /* APPLE_BCM_DART_BYPASS_PTE_T8020 */
-        return 1;
-    case 0x4387u:
-        /* T6000/T6001 (M1 Pro/Max): dart-apcie0 at 0x581008000 (T6000 42-bit PTEs),
-         * shared SID 1. */
-        *DartBaseOut = UINT64_C(0x0000000581008000);
-        *SidOut = 1u;
-        *PteFormatOut = 1u; /* APPLE_BCM_DART_BYPASS_PTE_T6000 */
-        return 1;
-    default:
-        return 0;
-    }
-}
-
 uint16_t
 AppleBcmBtDeviceIdFromConfigDword(uint32_t IdentityDword)
 {

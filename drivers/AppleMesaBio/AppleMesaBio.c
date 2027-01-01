@@ -1183,6 +1183,33 @@ AppleMesaBioEvtIoDeviceControl(
 /* PnP / power                                                         */
 /* ------------------------------------------------------------------ */
 
+static BOOLEAN
+AppleMesaBioIsRootEnumerated(
+    _In_ WDFDEVICE Device
+    )
+{
+    PDEVICE_OBJECT pdo;
+    WCHAR          enumName[32];
+    ULONG          outLen = 0;
+    NTSTATUS       status;
+
+    pdo = WdfDeviceWdmGetPhysicalDevice(Device);
+    if (pdo == NULL)
+        return FALSE;
+
+    RtlZeroMemory(enumName, sizeof(enumName));
+    status = IoGetDeviceProperty(pdo, DevicePropertyEnumeratorName,
+                                 sizeof(enumName) - sizeof(WCHAR),
+                                 enumName, &outLen);
+    if (!NT_SUCCESS(status))
+        return FALSE;
+
+    return mesa_bio_enumerator_is_root_utf16((const uint16_t *)enumName,
+                                             (size_t)outLen)
+               ? TRUE
+               : FALSE;
+}
+
 NTSTATUS
 AppleMesaBioEvtPrepareHardware(
     WDFDEVICE     Device,
@@ -1205,26 +1232,36 @@ AppleMesaBioEvtPrepareHardware(
         ctx->Backend = mesa_bio_sep_construct(&ctx->Sep, &ctx->Plat);
     }
 #elif defined(MESA_BIO_ENABLE_J804) && MESA_BIO_ENABLE_J804
-    {
+    if (AppleMesaBioIsRootEnumerated(Device)) {
+        /*
+         * Strictly ROOT\AppleMesaBio software devnode: bind the bring-up stub.
+         * Real ACPI\NTAS00B0 hardware must never silently fall back to the
+         * auto-matching stub when resources or the EL2 handoff are missing.
+         */
+        mesa_bio_stub_construct(&ctx->Stub);
+        ctx->Backend = &ctx->Stub.base;
+    } else {
         NTSTATUS j804Status = MesaJ804ProbeAndMap(&ctx->J804, Device, ResourcesTranslated);
 
-        if (NT_SUCCESS(j804Status)) {
-            ctx->Backend = mesa_bio_j804_construct(&ctx->J804);
-        } else if (j804Status == STATUS_NOT_FOUND) {
-            /* Root-enumerated or non-J804 instance: fall back cleanly to stub. */
-            mesa_bio_stub_construct(&ctx->Stub);
-            ctx->Backend = &ctx->Stub.base;
-        } else {
-            MESA_LOG(DPFLTR_ERROR_LEVEL, "j804 hardware map failed 0x%08lx\n", j804Status);
+        if (!NT_SUCCESS(j804Status)) {
+            MESA_LOG(DPFLTR_ERROR_LEVEL,
+                     "j804 hardware map/handoff failed 0x%08lx; failing closed\n",
+                     j804Status);
             return j804Status;
         }
+        ctx->Backend = mesa_bio_j804_construct(&ctx->J804);
     }
 #else
     /*
-     * Stub build: no hardware is touched, so the device is expected to be
-     * root-enumerated and an empty resource list is normal rather than a fault.
+     * Stub build: gate strictly on the ROOT\ enumerator so a stub binary can
+     * never silently bind to real ACPI\NTAS00B0 hardware.
      */
     UNREFERENCED_PARAMETER(ResourcesTranslated);
+    if (!AppleMesaBioIsRootEnumerated(Device)) {
+        MESA_LOG(DPFLTR_ERROR_LEVEL,
+                 "refusing stub backend on non-ROOT enumerator\n");
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
     mesa_bio_stub_construct(&ctx->Stub);
     ctx->Backend = &ctx->Stub.base;
 #endif

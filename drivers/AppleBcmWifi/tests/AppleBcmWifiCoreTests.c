@@ -429,6 +429,38 @@ TestPollDrainArbitration(void)
 }
 
 /*
+ * FAILURE-MODES-WINDOW-LOCK W8: which words read from the
+ * device-to-host mailbox may be acted on.
+ */
+static void
+TestMailboxWordIsValid(void)
+{
+    /* The seven words recorded on J316c, all console text.
+     * Bit 28 is set in four, which the driver took for a firmware halt. The
+     * last two are made up: one unknown bit with and without the halt bit. */
+    static const uint32_t text[] = {0x61636f6cu, 0x21657361u, 0x312d2036u,
+                                    0x0d323132u, 0x72657020u, 0x70206572u,
+                                    0x30203020u, 0x10000008u, 0x80000000u};
+    uint32_t bits;
+    size_t i;
+
+    CHECK(AppleBcmWifiMailboxWordIsValid(0u) == 0, "0 is no word at all");
+    CHECK(AppleBcmWifiMailboxWordIsValid(0x10000000u) == 1,
+          "a real halt still counts");
+    for (bits = 1u; bits < 8u; bits++) {
+        CHECK(AppleBcmWifiMailboxWordIsValid(bits) == 1,
+              "every mix of the known sleep bits counts");
+        CHECK(AppleBcmWifiMailboxWordIsValid(bits | 0x10000000u) == 1,
+              "a halt together with known bits counts");
+    }
+    for (i = 0; i < sizeof(text) / sizeof(text[0]); i++)
+        CHECK(AppleBcmWifiMailboxWordIsValid(text[i]) == 0,
+              "a word with any unknown bit is not acted on");
+    CHECK(AppleBcmWifiMailboxWordIsValid(0xffffffffu) == 1,
+          "all ones means the device is gone and is passed on");
+}
+
+/*
  * ==========================================================================
  * THE SIZING QUIRK'S PRECONDITION GATE (0.32.0.0).
  * ==========================================================================
@@ -814,6 +846,7 @@ main(void)
     TestRingLayout();
     TestFlowRingIdStart();
     TestPollDrainArbitration();
+    TestMailboxWordIsValid();
     TestSizingQuirkPrecondition();
     TestTxFramePlan();
     TestD0ExitPlan();

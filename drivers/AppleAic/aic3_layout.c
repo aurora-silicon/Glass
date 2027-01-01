@@ -43,6 +43,7 @@ int ntasi_aic3_layout_from_csrt(const struct ntasi_aic3_csrt_v1 *csrt,
     if (csrt->nr_irq == 0 || csrt->max_irq == 0 ||
         csrt->nr_irq > csrt->max_irq || csrt->nr_die == 0 ||
         csrt->max_die == 0 || csrt->nr_die > csrt->max_die ||
+        csrt->nr_die > UINT32_MAX / csrt->max_irq ||
         (csrt->max_irq & 31u) != 0)
         return NTASI_AIC3_ERR_RANGE;
 
@@ -101,10 +102,52 @@ int ntasi_aic3_layout_from_csrt(const struct ntasi_aic3_csrt_v1 *csrt,
         return NTASI_AIC3_ERR_LAYOUT;
     layout->event_address = event_address;
 
-    if (range_is_valid(layout->controller_base, layout->controller_size,
-                       layout->controller_base + layout->config_offset,
-                       layout->computed_die_stride) != NTASI_AIC3_OK)
-        return NTASI_AIC3_ERR_LAYOUT;
+    {
+        uint64_t config_bytes = (uint64_t)layout->max_irq * sizeof(uint32_t);
+        uint32_t die;
+
+        for (die = 0; die < layout->nr_die; ++die) {
+            uint64_t cfg_rel = (uint64_t)layout->config_offset +
+                               (uint64_t)die * layout->extintrcfg_stride;
+            uint64_t sw_set_rel = (uint64_t)layout->sw_set_offset +
+                                  (uint64_t)die * layout->intmaskset_stride;
+            uint64_t sw_clr_rel = (uint64_t)layout->sw_clear_offset +
+                                  (uint64_t)die * layout->intmaskclear_stride;
+            uint64_t mask_set_rel = (uint64_t)layout->mask_set_offset +
+                                    (uint64_t)die * layout->intmaskset_stride;
+            uint64_t mask_clr_rel =
+                (uint64_t)layout->mask_clear_offset +
+                (uint64_t)die * layout->intmaskclear_stride;
+            uint64_t hw_state_rel = (uint64_t)layout->hw_state_offset +
+                                    (uint64_t)die * layout->hwstate_stride;
+
+            if (add_u64_overflows(layout->controller_base, cfg_rel) ||
+                add_u64_overflows(layout->controller_base, sw_set_rel) ||
+                add_u64_overflows(layout->controller_base, sw_clr_rel) ||
+                add_u64_overflows(layout->controller_base, mask_set_rel) ||
+                add_u64_overflows(layout->controller_base, mask_clr_rel) ||
+                add_u64_overflows(layout->controller_base, hw_state_rel) ||
+                range_is_valid(layout->controller_base, layout->controller_size,
+                               layout->controller_base + cfg_rel,
+                               config_bytes) != NTASI_AIC3_OK ||
+                range_is_valid(layout->controller_base, layout->controller_size,
+                               layout->controller_base + sw_set_rel,
+                               words_bytes) != NTASI_AIC3_OK ||
+                range_is_valid(layout->controller_base, layout->controller_size,
+                               layout->controller_base + sw_clr_rel,
+                               words_bytes) != NTASI_AIC3_OK ||
+                range_is_valid(layout->controller_base, layout->controller_size,
+                               layout->controller_base + mask_set_rel,
+                               words_bytes) != NTASI_AIC3_OK ||
+                range_is_valid(layout->controller_base, layout->controller_size,
+                               layout->controller_base + mask_clr_rel,
+                               words_bytes) != NTASI_AIC3_OK ||
+                range_is_valid(layout->controller_base, layout->controller_size,
+                               layout->controller_base + hw_state_rel,
+                               words_bytes) != NTASI_AIC3_OK)
+                return NTASI_AIC3_ERR_LAYOUT;
+        }
+    }
 
     return NTASI_AIC3_OK;
 }

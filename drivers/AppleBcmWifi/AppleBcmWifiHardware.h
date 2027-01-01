@@ -1497,6 +1497,10 @@ typedef struct _APPLE_BCM_WIFI_HARDWARE {
     volatile LONG InterruptsClaimed;
     volatile LONG InterruptsSpurious;
     volatile LONG DpcRuns;
+    /* Accesses that found the BAR0 window in use, and mailbox words that were
+     * not mailbox words (FAILURE-MODES-WINDOW-LOCK W8, W9). */
+    volatile LONG WindowLockWaits;
+    volatile LONG MailboxWordsRejected;
     volatile LONG LastMailboxStatus;
     /*
      * THE SINGLE-DRAINER TOKEN (0.32.0.0). 0 = free, 1 = a sweep is in

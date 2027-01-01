@@ -43,3 +43,13 @@ done > "$out/fence.inc"
 "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -I"$out" \
     "$root/tests/AppleAneFenceTests.c" -o "$out/Fence"
 "$out/Fence"
+
+{
+    cut_fn AneLookupProfileBySoc
+    cut_fn AneHwConfigureFromResourcesEx
+} > "$out/profile.inc"
+
+"${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -I"$out" \
+    -I"$root" -I"$root/../../common/adt" \
+    "$root/tests/AppleAneProfileTests.c" -o "$out/Profile"
+"$out/Profile"

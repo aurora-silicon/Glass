@@ -14,12 +14,15 @@
 #include "../AppleSpiHid/AppleSpiController.h"
 #include "../AppleSpiHid/AppleSpiProtocol.h"
 #include "../AppleSpiHid/AppleSpiTransport.h"
+#include "../../common/pnp/AppleDeviceHandle.h"
 #include "AppleSpi3KbdIoctl.h"
 
 #define APPLE_SPI3_DIAG_TAG '3SpA'
 #define APPLE_SPI3_TRACKPAD_DESCRIPTOR_MAX \
     (APPLE_TRACKPAD_PRECISION_DESCRIPTOR_MAX_LENGTH + 64U)
 #define APPLE_SPI3_KBL_STEP_SIZE 16U
+#define APPLE_SPI3_KBL_ACTIVITY_PERIOD_100NS (1000ULL * 10000ULL)
+#define APPLE_SPI3_KBL_IOCTL_TIMEOUT_MS 1000U
 
 typedef struct _APPLE_SPI3_MMIO_CONTEXT {
     PUCHAR Base;
@@ -57,8 +60,10 @@ typedef struct _APPLE_SPI3_DIAG_CONTEXT {
     WDFWORKITEM VhfWorkItem;
     WDFWORKITEM KblWorkItem;
     WDFWAITLOCK KblLock;
-    WDFIOTARGET KblTarget;
+    APPLE_DEVICE_HANDLE KblHandle;
     volatile LONG KblPendingDelta;
+    volatile LONG KblActivityPending;
+    ULONGLONG KblLastActivity100ns;
     WDFWAITLOCK TransportLock;
     VHFHANDLE KeyboardVhf;
     VHFHANDLE TrackpadVhf;
@@ -96,6 +101,7 @@ typedef struct _APPLE_SPI3_DIAG_CONTEXT {
     UCHAR KeyboardDescriptor[APPLE_SPI3_KEYBOARD_DESCRIPTOR_MAX];
     USHORT KeyboardDescriptorLength;
     ULONG KeyboardConsumerReports;
+    ULONG KeyboardGlobeReports;
     APPLE_TRACKPAD_MOUSE_STATE TrackpadMouse;
     APPLE_TRACKPAD_PRECISION_STATE TrackpadPrecision;
     UCHAR TrackpadDescriptor[APPLE_SPI3_TRACKPAD_DESCRIPTOR_MAX];

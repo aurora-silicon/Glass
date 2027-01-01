@@ -521,6 +521,164 @@ static void r3_release_anomaly(void)
           (long)A.PagingSystemNotEstablished);
 }
 
+static void r3_keep_table_live_slot(void)
+{
+    PAGXW_PAGE_TABLE_SHADOW dt, lt1, lt2;
+    uint64_t kept_pa, mine_pa;
+    NTSTATUS s[6];
+    LONG moves_before, skips_before, flushes_before;
+    unsigned asid_flushes_before;
+    uint64_t pte1 = UINT64_C(0x11110000) | 0x3u;
+    uint64_t pte2 = UINT64_C(0x22220000) | 0x3u;
+    DXGK_PTE zero;
+
+    memset(&zero, 0, sizeof(zero));
+
+    /* Live replacement of a valid L1 slot without intervening invalidation
+     * must NOT swap tables in place: doing so corrupts live walks before TLBI
+     * and keeps old_hw == new_hw, silently omitting TLBI (Rule R1). */
+    begin("B", "b2_r3_keep_table_live_slot_no_swap");
+    b2_world();
+    A.TunableKeepTablePages = 1;
+    s[0] = r3_table(1, vidmm_table_page3, U_DIR_PA, &proc, 0);
+    s[1] = r3_table(0, vidmm_table_page, U_LEAF_PA, &proc, U_LEAF_VA);
+    s[2] = r3_table(0, u_page5, U_P5_PA, &proc, U_LEAF_VA);
+    dt = twin_of(U_DIR_PA, &proc);
+    lt1 = twin_of(U_LEAF_PA, &proc);
+    lt2 = twin_of(U_P5_PA, &proc);
+    if (lt1 != NULL) twin_set(lt1, 0, pte1);
+    if (lt2 != NULL) twin_set(lt2, 0, pte2);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, U_LEAF_PA);
+    s[3] = vidmm_update(1, 0x0u, 3u, 1u, U_LEAF_VA, NULL, &proc, vidmm_table_page3, 0);
+    kept_pa = lt1 != NULL ? (uint64_t)lt1->HardwarePhysicalAddress.QuadPart : 0u;
+    mine_pa = lt2 != NULL ? (uint64_t)lt2->HardwarePhysicalAddress.QuadPart : 0u;
+    /* Make proc walked so PagingChangeEndLocked records a flush on real change. */
+    model.g17_published_process = &proc;
+    moves_before = A.KeptTableMoves;
+    skips_before = A.KeptTableSkips;
+    flushes_before = A.PagingChangeFlushes;
+    asid_flushes_before = model.g17_asid_flushes;
+    /* Direct live replacement: dt[3] still validly names lt1 (kept_pa). */
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, U_P5_PA);
+    s[4] = vidmm_update(1, 0x0u, 3u, 1u, U_LEAF_VA, NULL, &proc, vidmm_table_page3, 0);
+    CHECK(all_success(s, 5) && dt != NULL && lt1 != NULL && lt2 != NULL &&
+              kept_pa != 0u && mine_pa != 0u && kept_pa != mine_pa &&
+              A.KeptTableMoves == moves_before && A.KeptTableSkips == skips_before + 1 &&
+              (uint64_t)lt1->HardwarePhysicalAddress.QuadPart == kept_pa &&
+              (uint64_t)lt2->HardwarePhysicalAddress.QuadPart == mine_pa &&
+              twin_get(lt1, 0) == pte1 && twin_get(lt2, 0) == pte2 &&
+              table_entry_names(twin_get(dt, 3), mine_pa) &&
+              (A.PagingChangeFlushes > flushes_before || model.g17_asid_flushes > asid_flushes_before),
+          "live L1 slot replacement skips in-place swap, preserves old page, changes slot, and flushes TLB "
+          "(moves %ld->%ld, skips %ld->%ld, flushes %ld->%ld, asid %u->%u, dt[3]=0x%llx kept=0x%llx mine=0x%llx)",
+          (long)moves_before, (long)A.KeptTableMoves, (long)skips_before, (long)A.KeptTableSkips,
+          (long)flushes_before, (long)A.PagingChangeFlushes, asid_flushes_before, model.g17_asid_flushes,
+          dt ? (unsigned long long)twin_get(dt, 3) : 0ull,
+          (unsigned long long)kept_pa, (unsigned long long)mine_pa);
+
+    /* Positive K1 control: invalidate dt[3] first so neither kept_pa nor
+     * mine_pa is named by any valid entry, then remap dt[3] to lt2. Now
+     * lt2 cleanly moves onto the range's kept page kept_pa. */
+    begin("B", "b2_r3_keep_table_after_invalidate");
+    b2_world();
+    A.TunableKeepTablePages = 1;
+    s[0] = r3_table(1, vidmm_table_page3, U_DIR_PA, &proc, 0);
+    s[1] = r3_table(0, vidmm_table_page, U_LEAF_PA, &proc, U_LEAF_VA);
+    s[2] = r3_table(0, u_page5, U_P5_PA, &proc, U_LEAF_VA);
+    dt = twin_of(U_DIR_PA, &proc);
+    lt1 = twin_of(U_LEAF_PA, &proc);
+    lt2 = twin_of(U_P5_PA, &proc);
+    if (lt1 != NULL) twin_set(lt1, 0, pte1);
+    if (lt2 != NULL) twin_set(lt2, 0, pte2);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, U_LEAF_PA);
+    s[3] = vidmm_update(1, 0x0u, 3u, 1u, U_LEAF_VA, NULL, &proc, vidmm_table_page3, 0);
+    kept_pa = lt1 != NULL ? (uint64_t)lt1->HardwarePhysicalAddress.QuadPart : 0u;
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = zero;
+    s[4] = vidmm_update(1, 0x0u, 3u, 1u, U_LEAF_VA, NULL, &proc, vidmm_table_page3, 0);
+    moves_before = A.KeptTableMoves;
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, U_P5_PA);
+    s[5] = vidmm_update(1, 0x0u, 3u, 1u, U_LEAF_VA, NULL, &proc, vidmm_table_page3, 0);
+    CHECK(all_success(s, 6) && dt != NULL && lt2 != NULL && kept_pa != 0u &&
+              A.KeptTableMoves == moves_before + 1 &&
+              (uint64_t)lt2->HardwarePhysicalAddress.QuadPart == kept_pa &&
+              twin_get(lt2, 0) == pte2 &&
+              table_entry_names(twin_get(dt, 3), kept_pa),
+          "after invalidating L1 slot, remapping moves new table onto the range's kept page "
+          "(moves %ld->%ld, lt2_pa=0x%llx kept=0x%llx, dt[3]=0x%llx, lt2[0]=0x%llx)",
+          (long)moves_before, (long)A.KeptTableMoves,
+          lt2 ? (unsigned long long)lt2->HardwarePhysicalAddress.QuadPart : 0ull,
+          (unsigned long long)kept_pa,
+          dt ? (unsigned long long)twin_get(dt, 3) : 0ull,
+          lt2 ? (unsigned long long)twin_get(lt2, 0) : 0ull);
+}
+
+/* Regression tests for AgxwUpdatePageTableTakesNothingLocked:
+ * 1) Target twin level repurposing (recorded_level != PageTableLevel) un-names
+ *    parent PDEs and zeroes the twin -> must return FALSE.
+ * 2) Non-leaf InitialUpdate on an existing non-empty twin unconditionally
+ *    zeroes the entire twin first (even valid entries inside StartIndex..+Num)
+ *    -> must return FALSE whenever any entry in the twin is valid. */
+static void r3_takes_nothing_safety(void)
+{
+    NTSTATUS s[4];
+    DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE upd;
+    DXGK_PTE pte;
+    BOOLEAN keeps_lvl_mm0, keeps_lvl_mm2, keeps_lvl_ok;
+    BOOLEAN keeps_ord, keeps_init_in, keeps_init_out;
+
+    begin("B", "b2_r3_takes_nothing_level_mismatch");
+    b2_world();
+    s[0] = r3_table(1, vidmm_table_page3, U_DIR_PA, &proc, 0);
+    memset(&pte, 0, sizeof(pte));
+    memset(&upd, 0, sizeof(upd));
+    upd.PageTableLevel = 2u; /* target twin is recorded at level 1 */
+    upd.UpdateMode = DXGK_PAGETABLEUPDATE_CPU_VIRTUAL;
+    upd.StartIndex = 0u;
+    upd.NumPageTableEntries = 1u;
+    upd.hProcess = &proc;
+    upd.PageTableAddress.CpuVirtual = vidmm_table_page3;
+    upd.pPageTableEntries = &pte;
+    upd.Flags.InitialUpdate = 0u;
+    keeps_lvl_mm0 = AgxwUpdatePageTableTakesNothingLocked(&A, &upd);
+    upd.Flags.InitialUpdate = 1u;
+    keeps_lvl_mm2 = AgxwUpdatePageTableTakesNothingLocked(&A, &upd);
+    upd.PageTableLevel = 1u;
+    keeps_lvl_ok = AgxwUpdatePageTableTakesNothingLocked(&A, &upd);
+    CHECK(s[0] == STATUS_SUCCESS && !keeps_lvl_mm0 && !keeps_lvl_mm2 && keeps_lvl_ok,
+          "target table level repurposing refuses takes-nothing bypass (mm0=%d mm2=%d ok=%d)",
+          (int)keeps_lvl_mm0, (int)keeps_lvl_mm2, (int)keeps_lvl_ok);
+
+    begin("B", "b2_r3_takes_nothing_initial_nonempty");
+    b2_world();
+    s[0] = r3_table(1, vidmm_table_page3, U_DIR_PA, &proc, 0);
+    s[1] = r3_table(0, vidmm_table_page, U_LEAF_PA, &proc, U_LEAF_VA);
+    s[2] = r3_name(1, vidmm_table_page3, &proc, 3u, table_pte(0, U_LEAF_PA));
+    pte = table_pte(0, U_LEAF_PA);
+    memset(&upd, 0, sizeof(upd));
+    upd.PageTableLevel = 1u;
+    upd.UpdateMode = DXGK_PAGETABLEUPDATE_CPU_VIRTUAL;
+    upd.StartIndex = 3u;
+    upd.NumPageTableEntries = 1u;
+    upd.hProcess = &proc;
+    upd.PageTableAddress.CpuVirtual = vidmm_table_page3;
+    upd.pPageTableEntries = &pte;
+    upd.Flags.InitialUpdate = 0u;
+    keeps_ord = AgxwUpdatePageTableTakesNothingLocked(&A, &upd);
+    upd.Flags.InitialUpdate = 1u; /* InitialUpdate covering the valid entry itself */
+    keeps_init_in = AgxwUpdatePageTableTakesNothingLocked(&A, &upd);
+    upd.StartIndex = 0u; /* InitialUpdate outside the valid entry */
+    keeps_init_out = AgxwUpdatePageTableTakesNothingLocked(&A, &upd);
+    CHECK(all_success(s, 3) && keeps_ord && !keeps_init_in && !keeps_init_out,
+          "non-leaf InitialUpdate on non-empty twin returns FALSE both inside and outside range "
+          "(ord=%d init_in=%d init_out=%d)",
+          (int)keeps_ord, (int)keeps_init_in, (int)keeps_init_out);
+}
+
 static void cases_boot2_r3(void)
 {
     r3_release_anomaly();
@@ -528,4 +686,6 @@ static void cases_boot2_r3(void)
     r3_m1_inflight_off();
     r3_controls();
     r3_red();
+    r3_keep_table_live_slot();
+    r3_takes_nothing_safety();
 }

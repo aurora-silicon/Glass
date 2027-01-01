@@ -872,9 +872,13 @@ class ServiceRecoveryTests(unittest.TestCase):
         self.assertEqual(
             service._safe_profile({"usb4_left": True}), "internal-storage"
         )
+        # Mu v1 derives the USB3 mask from xhc2 only (0x4 visible, 0x2
+        # hidden); left-only USB3 therefore requires hidden XHC2.
+        with self.assertRaisesRegex(ValueError, "dual-port 0x6"):
+            service._safe_profile({"usb3_left": True})
         self.assertEqual(
-            service._safe_profile({"usb3_left": True}),
-            "ans-gpu-wireless-usb3-dual",
+            service._safe_profile({"usb3_left": True, "xhc2": False}),
+            "ans-gpu-wireless-no-xhc2",
         )
 
     def test_prepare_forwards_the_left_usb4_profile_to_validation(self):
