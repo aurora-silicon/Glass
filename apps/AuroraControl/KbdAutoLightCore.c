@@ -228,17 +228,26 @@ void kbd_auto_step(KBD_AUTO_STATE *st, const KBD_AUTO_INPUT *in,
     resume_event = in->resumed || raw_dt > KBD_AUTO_RESUME_GAP_S;
     smooth_dt = raw_dt > KBD_AUTO_MAX_DT_S ? KBD_AUTO_MAX_DT_S : raw_dt;
 
-    /* Always keep smoothed lux fresh for UI display, even when disabled. */
+    /*
+     * Always keep smoothed lux fresh for UI display, even when disabled. The
+     * sensor is read less often than the controller steps, so smoothing uses
+     * the time since the last reading, not the length of this step.
+     */
+    st->lux_elapsed_s += smooth_dt;
+    if (st->lux_elapsed_s > KBD_AUTO_MAX_DT_S)
+        st->lux_elapsed_s = KBD_AUTO_MAX_DT_S;
     if (in->has_lux && isfinite(in->lux) && in->lux >= 0.0) {
         double l = log10(in->lux + 0.01);
 
         if (!st->has_lux) {
             st->log_lux = l;
             st->has_lux = true;
-        } else if (smooth_dt > 0.0) {
+        } else if (st->lux_elapsed_s > 0.0) {
             st->log_lux += (l - st->log_lux) *
-                           (smooth_dt / (KBD_AUTO_SMOOTH_S + smooth_dt));
+                           (st->lux_elapsed_s /
+                            (KBD_AUTO_SMOOTH_S + st->lux_elapsed_s));
         }
+        st->lux_elapsed_s = 0.0;
     }
 
     cur = clamp_u32(in->cur_brightness, st->max_brightness);
@@ -431,6 +440,26 @@ void kbd_auto_commit_write(KBD_AUTO_STATE *st, bool succeeded)
             st->dim_shown = false;
         }
     }
+}
+
+bool kbd_auto_release_level(const KBD_AUTO_STATE *st, uint32_t *level_out)
+{
+    uint32_t level;
+
+    if (st == NULL || level_out == NULL || !st->enabled || !st->initialized ||
+        st->off_latch || !(st->dimmed || st->was_dark))
+        return false;
+
+    if (st->hold)
+        level = st->hold_level;
+    else if (st->has_lux)
+        level = kbd_auto_level(&st->cfg, st->log_lux, true, st->max_brightness);
+    else
+        return false;
+    if (level == st->written)
+        return false;
+    *level_out = level;
+    return true;
 }
 
 bool kbd_auto_smoothed_lux(const KBD_AUTO_STATE *st, double *lux_out)

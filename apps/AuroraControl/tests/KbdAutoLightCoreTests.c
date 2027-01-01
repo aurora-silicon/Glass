@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Host tests for KbdAutoLightCore: covers failure modes K1-K13, K15, K16
- * listed in apps/AuroraControl/FAILURE-MODES-kbd-auto-light.md.
+ * Host tests for KbdAutoLightCore: covers failure modes K1-K13, K15, K16,
+ * and K18, K19 listed in apps/AuroraControl/FAILURE-MODES-kbd-auto-light.md.
  */
 
 #include "../KbdAutoLightCore.h"
@@ -448,6 +448,79 @@ static void test_k16_tick_wrap(void)
     CHECK(kbd_auto_elapsed_ms_u32(5000u, 1500u) == 3500u, "normal elapsed");
 }
 
+/* K18: the sensor is read less often than the controller steps */
+static void test_k18_slow_sensor(void)
+{
+    KBD_AUTO_CONFIG cfg = kbd_auto_default_config();
+    KBD_AUTO_STATE often;
+    KBD_AUTO_STATE seldom;
+    uint32_t hw_often = 0u;
+    uint32_t hw_seldom = 0u;
+    double a = 0.0;
+    double b = 0.0;
+    int i;
+
+    (void)kbd_auto_init(&often, &cfg, 255u, true);
+    (void)kbd_auto_init(&seldom, &cfg, 255u, true);
+    (void)run_step(&often, &hw_often, 0.0, true, 400.0, 0u, false, false, false);
+    (void)run_step(&seldom, &hw_seldom, 0.0, true, 400.0, 0u, false, false, false);
+
+    /* One second in steps of a fade; only the last one brings a reading. */
+    (void)run_step(&often, &hw_often, 1.0, true, 1.0, 0u, false, false, false);
+    for (i = 0; i < 25; i++)
+        (void)run_step(&seldom, &hw_seldom, 0.04, i == 24, 1.0, 0u, false,
+                       false, false);
+    CHECK(kbd_auto_smoothed_lux(&often, &a) && kbd_auto_smoothed_lux(&seldom, &b),
+          "both have a light level");
+    CHECK(fabs(log10(a) - log10(b)) < 0.001,
+          "a reading counts for the time since the last one");
+
+    /* A bad reading must not use up that time. */
+    (void)run_step(&often, &hw_often, 1.0, true, 1.0, 0u, false, false, false);
+    (void)run_step(&seldom, &hw_seldom, 0.5, true, -1.0, 0u, false, false, false);
+    (void)run_step(&seldom, &hw_seldom, 0.5, true, 1.0, 0u, false, false, false);
+    (void)kbd_auto_smoothed_lux(&often, &a);
+    (void)kbd_auto_smoothed_lux(&seldom, &b);
+    CHECK(fabs(log10(a) - log10(b)) < 0.001, "a bad reading takes no time away");
+}
+
+/* K19: closing the program must not leave the keyboard dark */
+static void test_k19_release_level(void)
+{
+    KBD_AUTO_CONFIG cfg = kbd_auto_default_config();
+    KBD_AUTO_STATE st;
+    uint32_t hw = 0u;
+    uint32_t level = 999u;
+
+    (void)kbd_auto_init(&st, &cfg, 255u, true);
+    CHECK(!kbd_auto_release_level(&st, &level), "nothing to put back at the start");
+    settle(&st, &hw, 1.0, 0u, false, false, 60);
+    CHECK(hw == 128u && !kbd_auto_release_level(&st, &level),
+          "a lit keyboard is left alone");
+
+    settle(&st, &hw, 1.0, 40000u, false, false, 60);
+    CHECK(hw == 0u, "dimmed while idle");
+    CHECK(kbd_auto_release_level(&st, &level) && level == 128u,
+          "idle: back to the automatic level");
+
+    settle(&st, &hw, 1.0, 0u, false, false, 60);
+    kbd_auto_manual_set(&st, 200u);
+    hw = 200u;
+    settle(&st, &hw, 1.0, 40000u, false, false, 60);
+    CHECK(hw == 0u && kbd_auto_release_level(&st, &level) && level == 200u,
+          "idle: back to the level the user set");
+
+    kbd_auto_manual_set(&st, 0u);
+    hw = 0u;
+    settle(&st, &hw, 1.0, 40000u, false, false, 20);
+    CHECK(!kbd_auto_release_level(&st, &level), "switched off by the user stays off");
+
+    kbd_auto_set_enabled(&st, false);
+    CHECK(!kbd_auto_release_level(&st, &level), "automatic control off: nothing");
+    CHECK(!kbd_auto_release_level(NULL, &level) &&
+              !kbd_auto_release_level(&st, NULL), "NULL is refused");
+}
+
 int main(void)
 {
     test_k1_config_and_bounds();
@@ -462,6 +535,8 @@ int main(void)
     test_k13_waiting_als();
     test_k15_disable_enable();
     test_k16_tick_wrap();
+    test_k18_slow_sensor();
+    test_k19_release_level();
 
     if (g_failures != 0) {
         fprintf(stderr, "KbdAutoLightCore: %d FAILED\n", g_failures);

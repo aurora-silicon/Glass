@@ -129,6 +129,11 @@ static const PROPERTYKEY kSensorDataLightLevelLux = {
     2u
 };
 
+/* Room light changes slowly, and the controller smooths it over 2 s. */
+#define KBL_ALS_POLL_MS        1000u
+/* While the light rests at its idle level only the input time is looked at. */
+#define KBL_IDLE_FULL_STEP_MS  1000u
+
 #define KBL_AUTO_REG_SUBKEY L"Software\\AuroraSilicon\\AuroraControl"
 
 #define IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION_RAW 0x480008u
@@ -279,6 +284,10 @@ static double gKblAlsLux = 0.0;
 static ULONGLONG gKblLastStepMs = 0u;
 static ULONGLONG gKblLastAlsPollMs = 0u;
 static UINT gKblAutoTimerMs = 0u;
+static BOOL gKblInTick = FALSE;
+static BOOL gKblIdleAtRest = FALSE;
+static BOOL gKblStepNow = FALSE;
+static DWORD gKblIdleInputTick = 0u;
 
 typedef struct _TELEMETRY_SNAPSHOT {
     BOOL  KblOk;
@@ -669,24 +678,20 @@ ArmKblAutoTimer(HWND hwnd, UINT wantMs)
 }
 
 static void
-TickKbdAutoLight(HWND hwnd, BOOL ForceAlsPoll)
+StepKbdAutoLight(HWND hwnd, BOOL ForceAlsPoll, const LASTINPUTINFO *LastInput)
 {
     ULONGLONG now = GetTickCount64();
     double dt_s = 0.0;
     UINT32 kVal = 0u, kMax = 0u;
     BOOL haveLux = FALSE;
     double lux = 0.0;
-    LASTINPUTINFO lii;
-    uint32_t idleMs = 0u;
+    uint32_t idleMs = (LastInput != NULL)
+        ? kbd_auto_elapsed_ms_u32(GetTickCount(), LastInput->dwTime) : 0u;
     KBD_AUTO_INPUT in;
     KBD_AUTO_OUTPUT out;
     BOOL prevAlsValid = gKblAlsValid;
     KBD_AUTO_MODE prevMode = gKblAutoMode;
     UINT32 prevVal = gSnap.KblVal;
-
-    /* Avoid fighting the user while the slider thumb is actively dragged. */
-    if (gSlider != NULL && GetCapture() == gSlider)
-        return;
 
     if (gKblLastStepMs != 0u && now >= gKblLastStepMs)
         dt_s = (double)(now - gKblLastStepMs) / 1000.0;
@@ -713,15 +718,15 @@ TickKbdAutoLight(HWND hwnd, BOOL ForceAlsPoll)
         gKblWasDisconnected = FALSE;
     }
 
-    if (ForceAlsPoll || gKblLastAlsPollMs == 0u || (now - gKblLastAlsPollMs) >= KBD_AUTO_TICK_MS) {
+    /* Nobody needs the room light while the display or the lid is off, or while
+     * automatic control is off and the window is hidden. */
+    if (!gKblDisplayOff && !gKblLidClosed &&
+        (gKblAutoEnabled || IsWindowVisible(hwnd)) &&
+        (ForceAlsPoll || gKblLastAlsPollMs == 0u ||
+         (now - gKblLastAlsPollMs) >= KBL_ALS_POLL_MS)) {
         gKblLastAlsPollMs = now;
         haveLux = AlsReadLux(&lux);
     }
-
-    ZeroMemory(&lii, sizeof(lii));
-    lii.cbSize = sizeof(lii);
-    if (GetLastInputInfo(&lii))
-        idleMs = kbd_auto_elapsed_ms_u32(GetTickCount(), lii.dwTime);
 
     ZeroMemory(&in, sizeof(in));
     in.dt_s = dt_s;
@@ -748,6 +753,9 @@ TickKbdAutoLight(HWND hwnd, BOOL ForceAlsPoll)
         KblSendActivity();
 
     gKblAutoMode = out.mode;
+    gKblIdleAtRest = (out.mode == KBD_AUTO_MODE_IDLE && !out.write_needed);
+    if (LastInput != NULL)
+        gKblIdleInputTick = LastInput->dwTime;
     gKblAlsValid = kbd_auto_smoothed_lux(&gKblAuto, &gKblAlsLux) ? TRUE : FALSE;
 
     if (gSlider != NULL && gSnap.KblMax > 0u) {
@@ -764,6 +772,38 @@ TickKbdAutoLight(HWND hwnd, BOOL ForceAlsPoll)
         (gSnap.KblVal != prevVal || gKblAutoMode != prevMode || gKblAlsValid != prevAlsValid)) {
         InvalidateRect(hwnd, NULL, FALSE);
     }
+}
+
+static void
+TickKbdAutoLight(HWND hwnd, BOOL ForceAlsPoll)
+{
+    LASTINPUTINFO lii;
+    BOOL haveInput;
+
+    /* A COM call below may let another timer message in. */
+    if (gKblInTick)
+        return;
+    /* Avoid fighting the user while the slider thumb is actively dragged. */
+    if (gSlider != NULL && GetCapture() == gSlider)
+        return;
+
+    ZeroMemory(&lii, sizeof(lii));
+    lii.cbSize = sizeof(lii);
+    haveInput = GetLastInputInfo(&lii);
+
+    /*
+     * The light is at its idle level and nobody touched anything: no driver and
+     * no sensor call, so that an idle Mac is not kept busy ten times a second.
+     */
+    if (gKblIdleAtRest && !ForceAlsPoll && !gKblStepNow && haveInput &&
+        lii.dwTime == gKblIdleInputTick &&
+        (GetTickCount64() - gKblLastStepMs) < KBL_IDLE_FULL_STEP_MS)
+        return;
+
+    gKblInTick = TRUE;
+    gKblStepNow = FALSE;
+    StepKbdAutoLight(hwnd, ForceAlsPoll, haveInput ? &lii : NULL);
+    gKblInTick = FALSE;
 }
 
 static BOOL
@@ -1710,6 +1750,7 @@ CycleKblIdle(HWND hwnd)
         (void)kbd_auto_set_config(&gKblAuto, &gKblAutoCfg);
     KblAutoSaveRegistry();
     SyncKblAutoControls();
+    gKblStepNow = TRUE;
     TickKbdAutoLight(hwnd, FALSE);
     InvalidateRect(hwnd, NULL, FALSE);
 }
@@ -2095,9 +2136,11 @@ WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 memcpy(&state, pbs->Data, sizeof(state));
                 if (IsEqualGUID(&pbs->PowerSetting, &kGuidConsoleDisplayState)) {
                     gKblDisplayOff = (state == 0u);
+                    gKblStepNow = TRUE;
                     TickKbdAutoLight(hwnd, FALSE);
                 } else if (IsEqualGUID(&pbs->PowerSetting, &kGuidLidSwitchStateChange)) {
                     gKblLidClosed = (state == 0u);
+                    gKblStepNow = TRUE;
                     TickKbdAutoLight(hwnd, FALSE);
                 }
             }
@@ -2140,6 +2183,11 @@ WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_DESTROY:
         KillTimer(hwnd, ID_TIMER_POLL);
         KillTimer(hwnd, ID_TIMER_KBL_AUTO);
+        if (gKblAutoInit) {
+            uint32_t level = 0u;
+            if (kbd_auto_release_level(&gKblAuto, &level))
+                (void)KblSet(level);
+        }
         if (gNotifyDisplay != NULL) {
             UnregisterPowerSettingNotification(gNotifyDisplay);
             gNotifyDisplay = NULL;

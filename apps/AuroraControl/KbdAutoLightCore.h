@@ -60,7 +60,8 @@ typedef struct KBD_AUTO_CONFIG {
 typedef struct KBD_AUTO_INPUT {
     double dt_s;              /* seconds since previous step */
     uint32_t cur_brightness;  /* current level read from device */
-    bool has_lux;             /* true if lux is a fresh reading */
+    bool has_lux;             /* true if lux is a fresh reading; the caller may
+                                 read the sensor less often than it steps */
     double lux;               /* ambient illuminance in lux */
     uint32_t idle_ms;         /* milliseconds since last keyboard/pointer input */
     bool lid_closed;          /* true while laptop lid is closed */
@@ -88,6 +89,7 @@ typedef struct KBD_AUTO_STATE {
 
     bool has_lux;
     double log_lux;
+    double lux_elapsed_s;   /* time since the last reading that was used */
 
     uint32_t written;
     bool has_auto_last;
@@ -158,6 +160,13 @@ void kbd_auto_step(KBD_AUTO_STATE *st, const KBD_AUTO_INPUT *in,
  * false if the write failed (written stays unchanged and fast-fade pauses).
  */
 void kbd_auto_commit_write(KBD_AUTO_STATE *st, bool succeeded);
+
+/*
+ * Level to leave on the device when the controller goes away. Returns true only
+ * if the light is lowered for idle or dark at the moment, so that closing the
+ * program does not leave the keyboard dark. False means: write nothing.
+ */
+bool kbd_auto_release_level(const KBD_AUTO_STATE *st, uint32_t *level_out);
 
 /* Current smoothed lux estimate for UI display; returns false if no sample yet. */
 bool kbd_auto_smoothed_lux(const KBD_AUTO_STATE *st, double *lux_out);
