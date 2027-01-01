@@ -91,12 +91,21 @@ LowPowerSwitchBooted(PDEVICE_OBJECT Device)
 {
     UNICODE_STRING name;
     REGISTER_EFFECTIVE_POWER_MODE registerMode;
+    NTSTATUS status;
 
     RtlInitUnicodeString(&name, L"PoRegisterForEffectivePowerModeNotifications");
     registerMode = (REGISTER_EFFECTIVE_POWER_MODE)MmGetSystemRoutineAddress(&name);
+    if (registerMode == NULL) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                   "AppleCpuFreqPep: PoRegisterForEffectivePowerModeNotifications unavailable\n");
+        return;
+    }
     /* Never unregistered: the CPU driver does not unload. */
-    if (registerMode != NULL)
-        (VOID)registerMode(PO_EFFECTIVE_POWER_MODE_V1, ModeCallback, NULL, &gModeHandle, Device);
+    status = registerMode(PO_EFFECTIVE_POWER_MODE_V1, ModeCallback, NULL, &gModeHandle, Device);
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID,
+               NT_SUCCESS(status) ? DPFLTR_INFO_LEVEL : DPFLTR_WARNING_LEVEL,
+               "AppleCpuFreqPep: PoRegisterForEffectivePowerModeNotifications -> 0x%08x\n",
+               (ULONG)status);
 }
 
 VOID

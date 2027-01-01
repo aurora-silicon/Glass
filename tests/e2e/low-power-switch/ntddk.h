@@ -41,6 +41,11 @@ typedef NTSTATUS (*PPOWER_SETTING_CALLBACK)(LPCGUID Setting, PVOID Value, ULONG 
 #define FALSE 0
 #define STATUS_SUCCESS ((NTSTATUS)0)
 #define STATUS_UNSUCCESSFUL ((NTSTATUS)0xC0000001)
+#define NT_SUCCESS(s) ((NTSTATUS)(s) >= 0)
+#define DPFLTR_IHVDRIVER_ID 77u
+#define DPFLTR_WARNING_LEVEL 1u
+#define DPFLTR_INFO_LEVEL 3u
+#define DbgPrintEx(id, lvl, ...) ((void)(id), (void)(lvl))
 #define IO_NO_INCREMENT 0
 #define CTL_CODE(a, b, c, d) (((a) << 16) | ((d) << 14) | ((b) << 2) | (c))
 #define METHOD_BUFFERED 0u
@@ -65,3 +70,43 @@ NTSTATUS KeWaitForSingleObject(KEVENT *Event, int Reason, int Mode, BOOLEAN Aler
 PVOID MmGetSystemRoutineAddress(UNICODE_STRING *Name);
 NTSTATUS PoRegisterPowerSettingCallback(PDEVICE_OBJECT Device, LPCGUID Setting, PPOWER_SETTING_CALLBACK Callback,
                                         PVOID Context, PVOID *Handle);
+
+#if defined(__APPLE__)
+typedef struct {
+    pthread_mutex_t Lock;
+    pthread_cond_t Cond;
+    unsigned Limit;
+    unsigned Count;
+    unsigned Phase;
+} pthread_barrier_t;
+
+static inline int
+pthread_barrier_init(pthread_barrier_t *B, const void *Attr, unsigned Count)
+{
+    (void)Attr;
+    pthread_mutex_init(&B->Lock, NULL);
+    pthread_cond_init(&B->Cond, NULL);
+    B->Limit = Count;
+    B->Count = 0u;
+    B->Phase = 0u;
+    return 0;
+}
+
+static inline int
+pthread_barrier_wait(pthread_barrier_t *B)
+{
+    unsigned phase;
+    pthread_mutex_lock(&B->Lock);
+    phase = B->Phase;
+    if (++B->Count >= B->Limit) {
+        B->Count = 0u;
+        B->Phase++;
+        pthread_cond_broadcast(&B->Cond);
+    } else {
+        while (B->Phase == phase)
+            pthread_cond_wait(&B->Cond, &B->Lock);
+    }
+    pthread_mutex_unlock(&B->Lock);
+    return 0;
+}
+#endif
