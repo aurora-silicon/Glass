@@ -162,6 +162,7 @@ typedef struct _APPLE_NVME_ADAPTER {
     ULONG DumpHwLayoutId;
     const struct ntasi_ans_pmgr_soc_layout *PmgrSoc;
     struct ntasi_ans_pmgr_soc_layout DynamicPmgrSoc;
+    BOOLEAN J704RtkitBoot;
     const struct ntasi_ans_hw *NvmeHw;
     const struct ntasi_asc_hw *AscHw;
     const struct ntasi_sart_params *SartParams;
