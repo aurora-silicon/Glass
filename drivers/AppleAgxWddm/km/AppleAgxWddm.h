@@ -4130,9 +4130,6 @@ typedef struct _AGXW_ADAPTER {
      * AgxwG17BackendStart before Started, by nothing else; zeroed (off) at
      * allocation. Takes a reserved byte: no size or offset change. */
     BOOLEAN J813FirstDrawLift;
-    BOOLEAN IsJ516cUnified;
-    BOOLEAN IsJ313Unified;
-    BOOLEAN IsJ804Unified;
     /* Producer S1 (D3): the one park of the oldest READY flip (a standard
      * primary named by a live write set, or both snapshot slots unretired).
      * The worker owns it; AgxwDisplayCancelPark clears it. The timer and its
@@ -5650,15 +5647,7 @@ static __forceinline uint32_t AgxwUnifiedExpectedProfileId(const AGXW_ADAPTER *A
 {
     if (Adapter == NULL)
         return AGXW_PROFILE_G14;
-    if (Adapter->UnifiedProfileId != 0u)
-        return Adapter->UnifiedProfileId;
-    if (Adapter->IsJ804Unified)
-        return AGXW_PROFILE_J804;
-    if (Adapter->IsJ313Unified)
-        return AGXW_PROFILE_J313;
-    if (Adapter->IsJ516cUnified)
-        return AGXW_PROFILE_J516C;
-    return AGXW_PROFILE_J813;
+    return Adapter->UnifiedProfileId != 0u ? Adapter->UnifiedProfileId : AGXW_PROFILE_J813;
 }
 static __forceinline BOOLEAN AgxwIsUnifiedOwner(const AGXW_ADAPTER *Adapter)
 {
@@ -5666,26 +5655,6 @@ static __forceinline BOOLEAN AgxwIsUnifiedOwner(const AGXW_ADAPTER *Adapter)
            Adapter->J813UnifiedResourcesReady && Adapter->HardwareProfile != NULL &&
            agxw_profile_is_unified(Adapter->HardwareProfile) &&
            Adapter->HardwareProfile->id == AgxwUnifiedExpectedProfileId(Adapter);
-}
-static __forceinline BOOLEAN AgxwIsJ516cUnifiedOwner(const AGXW_ADAPTER *Adapter)
-{
-    return AgxwIsUnifiedOwner(Adapter) &&
-           Adapter->HardwareProfile->id == AGXW_PROFILE_J516C;
-}
-static __forceinline BOOLEAN AgxwIsJ514sUnifiedOwner(const AGXW_ADAPTER *Adapter)
-{
-    return AgxwIsUnifiedOwner(Adapter) &&
-           Adapter->HardwareProfile->id == AGXW_PROFILE_J514S;
-}
-static __forceinline BOOLEAN AgxwIsJ313UnifiedOwner(const AGXW_ADAPTER *Adapter)
-{
-    return AgxwIsUnifiedOwner(Adapter) &&
-           Adapter->HardwareProfile->id == AGXW_PROFILE_J313;
-}
-static __forceinline BOOLEAN AgxwIsJ804UnifiedOwner(const AGXW_ADAPTER *Adapter)
-{
-    return AgxwIsUnifiedOwner(Adapter) &&
-           Adapter->HardwareProfile->id == AGXW_PROFILE_J804;
 }
 static __forceinline BOOLEAN AgxwIsSingleAscUnifiedOwner(const AGXW_ADAPTER *Adapter)
 {
