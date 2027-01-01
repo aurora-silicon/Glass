@@ -63,10 +63,9 @@ FULL_WINDOW_SOC_IDS = {0x6002, 0x6022, 0x6032, 0x6050, 0x6051, 0x6052, 0x8152}
 REQUIRED_EXTRA_SOC_IDS = {0x6052}
 
 # Drivers referenced in tools/profiles/ that intentionally ship as PE-only
-# boot/HAL/PEP/TSO images (no .inx file).
+# boot/HAL/TSO images (no .inx file).
 PE_ONLY_PROFILE_DRIVERS = {
     "aic-hal": "AicHal",
-    "cpufreq-pep": "AppleCpuFreqPep",
     "tso": "AppleTso",
 }
 
@@ -124,20 +123,23 @@ T8142_LOCKOUT_BASELINE: dict[str, int] = {
 # Reported as warnings in default cross-repo mode and errors under
 # --strict-cross-repo. Any NEW mismatch outside these sets always fails.
 KNOWN_MU_ONLY_HIDS = {
-    "AURA8142",  # P2-1: CPUF.asl (AppleCpuFreqPep is boot-start w/o .inx)
+    "AURA8142",  # P2-1: CPUF.asl (AppleCpuFreqPep uses a boot-start Primitive INF w/o ACPI HWIDs)
     "AURA8170",  # P2-1: Retired split GPU HID
     "AURA8180",  # P2-1: Retired split display HID
     "NTAS0023",  # P2-1: Retired split display HID
-    "NTAS0031",  # P2-1: J414s CPUF.asl (AppleCpuFreqPep has no .inx)
+    "NTAS0031",  # P2-1: J414s CPUF.asl (AppleCpuFreqPep uses a boot-start Primitive INF w/o ACPI HWIDs)
     "NTAS0070",  # P2-1: Retired split GPU HID
     "NTAS0082",  # P2-1: Legacy J414s LIDA.asl lid HID
     "NTAS2032",  # P2-1: Typo in Mu MacMini2026Pkg DSDT.asl (SMC0)
 }
 KNOWN_GLASS_ONLY_HIDS = {
-    "AURA8181",  # P1-5/P2-1: AppleDisplayExt.inx (no Mu publisher yet)
-    "AURA8183",  # P1-5/P2-1: AppleDpAudio.inx (no Mu publisher yet)
-    "NTAS0032",  # P2-1: Legacy diagnostic AppleSmc.inx
-    "NTAS0041",  # P2-1: Legacy AppleTypeC.inx alias
+    "AURA8181",  # P1-5/P2-1: AppleDisplayExt.inx (no Mu publisher yet on older Mu trees)
+    "AURA8183",  # P1-5/P2-1: AppleDpAudio.inx (no Mu publisher yet on older Mu trees)
+}
+# Intentionally mutually-exclusive diagnostic HIDs that shipping Mu firmware
+# never publishes alongside their production counterpart.
+DIAGNOSTIC_ONLY_GLASS_HIDS = {
+    "NTAS0032": "drivers/AppleSmc/AppleSmc.inx",  # Mutually exclusive with AppleSmcGpio (NTAS0052)
 }
 KNOWN_UNCONSUMED_AURA_CAPS = {
     "HV_AURA_CAP_USB_PROXY_CTL",  # P0-3: BIT(3)
@@ -279,7 +281,53 @@ def extract_inx_hwids(inx_path: Path) -> tuple[list[tuple[int, str, str]], list[
                 errors.append(f"[Version] missing required directive {req!r}")
 
     mfr_lines = sections.get("manufacturer")
+    default_install_secs = [
+        sec
+        for sec in sections
+        if (sec == "defaultinstall" or sec.startswith("defaultinstall."))
+        and not sec.endswith(".services")
+    ]
+    default_uninstall_secs = [
+        sec
+        for sec in sections
+        if sec == "defaultuninstall" or sec.startswith("defaultuninstall.")
+    ]
+    if default_uninstall_secs:
+        errors.append(
+            f"prohibited Primitive INF uninstall section(s): {default_uninstall_secs}"
+        )
+    if mfr_lines is not None and default_install_secs:
+        errors.append(
+            f"INF must not mix [Manufacturer] with Primitive INF section(s) {default_install_secs}"
+        )
+        return hwids, errors
     if mfr_lines is None:
+        if default_install_secs:
+            decorated = [
+                sec for sec in default_install_secs if sec.startswith("defaultinstall.nt")
+            ]
+            if not decorated:
+                errors.append(
+                    f"Primitive INF [DefaultInstall] must be architecture-decorated "
+                    f"(e.g. [DefaultInstall.NT$ARCH$]): {default_install_secs}"
+                )
+            for sec in decorated:
+                svc_sec = f"{sec}.services"
+                svc_entries = sections.get(svc_sec)
+                if not svc_entries:
+                    errors.append(
+                        f"Primitive INF [{sec}] missing matching [{svc_sec}] section"
+                    )
+                    continue
+                if not any(
+                    line.split("=", 1)[0].strip().lower() == "addservice"
+                    for _, line in svc_entries
+                    if "=" in line
+                ):
+                    errors.append(
+                        f"Primitive INF [{svc_sec}] declares no AddService directive"
+                    )
+            return hwids, errors
         errors.append("missing [Manufacturer] section")
         return hwids, errors
 
@@ -846,6 +894,11 @@ def check_mu_glass_hwid_parity(
         )
 
     for hid in sorted(set(glass_custom) - set(mu_published)):
+        if (
+            hid in DIAGNOSTIC_ONLY_GLASS_HIDS
+            and glass_custom[hid] == [DIAGNOSTIC_ONLY_GLASS_HIDS[hid]]
+        ):
+            continue
         sev = "error" if (strict or hid not in KNOWN_GLASS_ONLY_HIDS) else "warning"
         findings.append(
             Finding(
@@ -1050,6 +1103,7 @@ def run_all_checks(
     mu_root: Path | None = None,
     aura_root: Path | None = None,
     strict_cross_repo: bool = False,
+    require_sibling_repos: bool = False,
 ) -> dict[str, object]:
     findings: list[Finding] = []
     skipped: list[str] = []
@@ -1066,6 +1120,14 @@ def run_all_checks(
                 repo_root, mu_root, strict=strict_cross_repo, glass_acpi=glass_acpi
             )
         )
+    elif require_sibling_repos:
+        findings.append(
+            Finding(
+                "cross-repo-discovery",
+                "error",
+                "MU_ROOT / sibling ../mu not present (required by --strict-repos / --require-sibling-repos)",
+            )
+        )
     else:
         skipped.append("mu-glass-hwid (MU_ROOT / sibling ../mu not present)")
 
@@ -1073,6 +1135,14 @@ def run_all_checks(
         findings.extend(
             check_aura_caps_and_chosen_parity(
                 repo_root, aura_root, mu_root=mu_root, strict=strict_cross_repo
+            )
+        )
+    elif require_sibling_repos:
+        findings.append(
+            Finding(
+                "cross-repo-discovery",
+                "error",
+                "AURA_ROOT / sibling ../aura not present (required by --strict-repos / --require-sibling-repos)",
             )
         )
     else:
@@ -1104,6 +1174,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Treat known pre-existing cross-repo drift as hard errors",
     )
     parser.add_argument(
+        "--strict-repos",
+        "--require-sibling-repos",
+        action="store_true",
+        dest="strict_repos",
+        help="Fail if MU_ROOT or AURA_ROOT sibling checkout is missing instead of skipping",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -1118,6 +1195,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     if mu_err:
         discovery_errors.append(mu_err)
+    elif args.strict_repos and mu_root is None:
+        discovery_errors.append(
+            Finding(
+                "cross-repo-discovery",
+                "error",
+                "MU_ROOT / sibling ../mu not present (required by --strict-repos / --require-sibling-repos)",
+            )
+        )
     aura_root, aura_err = resolve_optional_repo(
         args.aura_root,
         "AURA_ROOT",
@@ -1127,12 +1212,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     if aura_err:
         discovery_errors.append(aura_err)
+    elif args.strict_repos and aura_root is None:
+        discovery_errors.append(
+            Finding(
+                "cross-repo-discovery",
+                "error",
+                "AURA_ROOT / sibling ../aura not present (required by --strict-repos / --require-sibling-repos)",
+            )
+        )
 
     report = run_all_checks(
         repo_root,
         mu_root=mu_root,
         aura_root=aura_root,
         strict_cross_repo=args.strict_cross_repo,
+        require_sibling_repos=False,
     )
     if discovery_errors:
         all_findings = [asdict(e) for e in discovery_errors] + list(report["findings"])

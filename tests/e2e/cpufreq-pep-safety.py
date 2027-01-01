@@ -1113,7 +1113,41 @@ def main() -> int:
             and "pmc_floor" not in attach_fn
             and "P->pmc_floor != 0u && P->pmc_windows[0] != NULL && P->pmc_windows[1] != NULL" in raise_fn
         ),
+        "FM-PEP-PKG: DriverEntry opens RegistryPath dynamically (compatible with unified & legacy service keys)": (
+            "InitializeObjectAttributes(" in pep_src
+            and "RegistryPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE" in pep_src
+            and "AppleCpuFreqJ813Pep" not in pep_src
+        ),
     }
+    inx_path = REPO / "drivers" / "AppleCpuFreqPep" / "AppleCpuFreqPep.inx"
+    install_ps1 = REPO / "drivers" / "AppleCpuFreqPep" / "Install-AppleCpuFreqPep.ps1"
+    inx_text = inx_path.read_text(encoding="utf-8") if inx_path.is_file() else ""
+    inx_code = "\n".join(line.split(";", 1)[0].strip() for line in inx_text.splitlines())
+    ps1_text = install_ps1.read_text(encoding="utf-8") if install_ps1.is_file() else ""
+    platform_rules.update({
+        "FM-PEP-PKG: Unified AppleCpuFreqPep.inx Primitive INF present": inx_path.is_file(),
+        "FM-PEP-PKG: INX declares DefaultInstall.NT$ARCH$ & .Services (no DefaultUninstall/Manufacturer)": (
+            "[DefaultInstall.NT$ARCH$]" in inx_code
+            and "[DefaultInstall.NT$ARCH$.Services]" in inx_code
+            and "[DefaultUninstall" not in inx_code
+            and "[Manufacturer]" not in inx_code
+        ),
+        "FM-PEP-PKG: INX configures unified boot-start AppleCpuFreqPep service": (
+            "AddService = AppleCpuFreqPep, 0x00000000, AppleCpuFreqPep_Service" in inx_code
+            and "StartType = 0" in inx_code
+            and "ErrorControl = 1" in inx_code
+            and "LoadOrderGroup = Base" in inx_code
+            and "ServiceBinary = %12%\\AppleCpuFreqPep.sys" in inx_code
+            and "DefaultDestDir = 12" in inx_code
+            and "CatalogFile = AppleCpuFreqPep.cat" in inx_code
+        ),
+        "FM-PEP-PKG: Idempotent migration helper Install-AppleCpuFreqPep.ps1 present": (
+            install_ps1.is_file()
+            and "AppleCpuFreqPep" in ps1_text
+            and "AppleCpuFreq.+Pep" in ps1_text
+            and "StandbyWakeDisable" in ps1_text
+        ),
+    })
     failed = [k for k, ok in platform_rules.items() if not ok]
     report["stages"].append({"name": "platform-idle-source", "rc": 1 if failed else 0, "failed": failed})
     if failed:
@@ -1325,11 +1359,25 @@ def main() -> int:
         cwd=REPO,
     )
     sys_path = arm64_out / "AppleCpuFreqPep.sys"
+    inf_path = arm64_out / "AppleCpuFreqPep.inf"
     stage3: dict[str, object] = {"name": "arm64-wdk-build", "rc": rc, "seconds": dur, "output": out.strip()}
     if rc == 0 and sys_path.is_file():
         stage3["sys_path"] = str(sys_path)
         stage3["sys_sha256"] = sha256_file(sys_path)
         stage3["sys_bytes"] = sys_path.stat().st_size
+    if rc == 0:
+        if not inf_path.is_file():
+            rc = 1
+            stage3["rc"] = 1
+            stage3["inf_error"] = f"build-macos.sh did not stamp {inf_path}"
+        else:
+            inf_text = inf_path.read_text(encoding="utf-8")
+            stage3["inf_path"] = str(inf_path)
+            stage3["inf_sha256"] = sha256_file(inf_path)
+            if "$ARCH$" in inf_text or "[DefaultInstall.NTarm64]" not in inf_text:
+                rc = 1
+                stage3["rc"] = 1
+                stage3["inf_error"] = "AppleCpuFreqPep.inf failed $ARCH$ stamping"
     report["stages"].append(stage3)
     if rc != 0:
         print(out, file=sys.stderr)

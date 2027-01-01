@@ -39,6 +39,8 @@ REPO_ROOT = SCRIPT_DIR.parents[2]
 DEFAULT_VERIFIER = SCRIPT_DIR / "verify-catalog-hashes.py"
 DEFAULT_QEMU_LOCK = "/tmp/ntasi-qemu-catalog.lock"
 STAGE_TAG_NAME = "NTASI-BATCH-CATALOG-STAGE.TAG"
+MIN_FAT32_STAGE_MB = 264
+FAT32_CLUSTER_SLACK_BYTES = 32 * 1024
 
 HAL_EXTENSION_PFX = "OEM_HAL_Extension_Test_Cert_2017.pfx"
 HAL_EXTENSION_SUBJECT = "CN=Windows OEM HAL Extension Test Cert 2017 (TEST ONLY)"
@@ -460,14 +462,36 @@ def render_winpe_batch_script(jobs: list[CatalogJob], *, tag_name: str = STAGE_T
             '    set "PKG_RC=!ERRORLEVEL!"',
             '    popd',
             '    if "!PKG_RC!"=="0" (',
-            f'        if not exist "!PKG_DIR!\\{job.catalog_name}" set "PKG_RC=29"',
+            f'        if not exist "!PKG_DIR!\\{job.catalog_name}" (',
+            '            set "PKG_RC=29"',
+            '        ) else (',
+            f'            for %%F in ("!PKG_DIR!\\{job.catalog_name}") do if %%~zF LEQ 0 set "PKG_RC=30"',
+            '        )',
             '    )',
             ')',
             f'echo {job.package_name}^|{job.catalog_name}^|!PKG_RC!>>"%STATUS_FILE%"',
             'if not "!PKG_RC!"=="0" set "AGGREGATE_RC=1"',
             "",
         ])
-    lines.append("exit /b !AGGREGATE_RC!")
+    lines.extend([
+        "rem --- Post-verify all generated catalogs remain present and non-empty ---",
+        'set "POST_VERIFY_FILE=%MEDIA%results\\post-verify.status"',
+        'type nul > "%POST_VERIFY_FILE%"',
+        "",
+    ])
+    for job in jobs:
+        cat_rel = f"%MEDIA%packages\\{job.package_name}\\{job.catalog_name}"
+        lines.extend([
+            'set "PV_RC=0"',
+            f'if not exist "{cat_rel}" (',
+            '    set "PV_RC=31"',
+            ') else (',
+            f'    for %%F in ("{cat_rel}") do if %%~zF LEQ 0 set "PV_RC=32"',
+            ')',
+            f'echo {job.package_name}^|{job.catalog_name}^|!PV_RC!>>"%POST_VERIFY_FILE%"',
+            'if not "!PV_RC!"=="0" set "AGGREGATE_RC=1"',
+        ])
+    lines.extend(["", "exit /b !AGGREGATE_RC!"])
     return "\r\n".join(lines) + "\r\n"
 
 
@@ -565,21 +589,45 @@ def parse_winpe_results(results_dir: Path, expected_jobs: list[CatalogJob]) -> d
                 raise BatchSignError(f"non-integer return code in per-package.status: {line!r}") from err
             entries[(pkg, cat)] = rc
 
+    post_verify_path = results_dir / "post-verify.status"
+    post_verify: dict[tuple[str, str], int] = {}
+    if post_verify_path.is_file():
+        for raw_line in post_verify_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            parts = line.split("|")
+            if len(parts) != 3:
+                raise BatchSignError(f"malformed post-verify.status line: {line!r}")
+            pkg, cat, rc_s = parts
+            try:
+                rc = int(rc_s.strip())
+            except ValueError as err:
+                raise BatchSignError(f"non-integer return code in post-verify.status: {line!r}") from err
+            post_verify[(pkg, cat)] = rc
+
     failures: list[str] = []
     for idx, job in enumerate(expected_jobs):
         key = (job.package_name, job.catalog_name)
+        cat_stem = Path(job.catalog_name).stem
+        log_path = results_dir / f"{idx:03d}_{job.package_name}__{cat_stem}.log"
+        tail = ""
+        if log_path.is_file():
+            log_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            tail = " | " + " ; ".join(log_lines[-10:]) if log_lines else ""
         if key not in entries:
-            failures.append(f"{job.package_name}/{job.catalog_name}: missing status entry")
+            failures.append(f"{job.package_name}/{job.catalog_name}: missing status entry{tail}")
             continue
         rc = entries[key]
         if rc != 0:
-            cat_stem = Path(job.catalog_name).stem
-            log_path = results_dir / f"{idx:03d}_{job.package_name}__{cat_stem}.log"
-            tail = ""
-            if log_path.is_file():
-                log_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                tail = " | " + " ; ".join(log_lines[-10:]) if log_lines else ""
             failures.append(f"{job.package_name}/{job.catalog_name}: makecat exit {rc}{tail}")
+            continue
+        pv_rc = post_verify.get(key, 0)
+        if pv_rc != 0:
+            failures.append(
+                f"{job.package_name}/{job.catalog_name}: post-verify failed (rc={pv_rc}; "
+                f"catalog vanished or empty before WinPE shutdown){tail}"
+            )
 
     if aggregate_rc != 0 or failures:
         detail = "\n  ".join(failures) if failures else f"aggregate exit code {aggregate_rc}"
@@ -1389,6 +1437,126 @@ def _dir_size_mb(root: Path) -> int:
     return (total + (1024 * 1024 - 1)) // (1024 * 1024)
 
 
+def compute_stage_image_mb_from_sizes(file_sizes: list[int], *, job_count: int) -> int:
+    """Compute FAT32 stage image size in MiB with cluster-slack and metadata headroom.
+
+    Enforces a >= 264 MiB floor so macOS `hdiutil create -fs "MS-DOS FAT32"`
+    selects 4 KiB clusters (avoiding 512-byte FAT32 clusters and FAT16 fallback).
+    """
+    slack = FAT32_CLUSTER_SLACK_BYTES
+    allocated_bytes = 0
+    for size in file_sizes:
+        units = max(1, (max(0, size) + slack - 1) // slack)
+        allocated_bytes += units * slack
+    payload_mb = (allocated_bytes + (1024 * 1024 - 1)) // (1024 * 1024)
+    overhead_mb = max(128, (payload_mb + 3) // 4 + max(0, job_count) * 4)
+    return max(MIN_FAT32_STAGE_MB, payload_mb + overhead_mb)
+
+
+def compute_stage_image_mb(stage_dir: Path, *, job_count: int) -> int:
+    sizes = [p.stat().st_size for p in stage_dir.rglob("*") if p.is_file()]
+    return compute_stage_image_mb_from_sizes(sizes, job_count=job_count)
+
+
+def build_stage_dmg_create_command(stage_dmg: Path, stage_mb: int) -> list[str]:
+    """Build hdiutil create command explicitly formatting MS-DOS FAT32."""
+    return [
+        "hdiutil", "create",
+        "-size", f"{stage_mb}m",
+        "-fs", "MS-DOS FAT32",
+        "-volname", "NTASI_BCAT",
+        "-layout", "MBRSPUD",
+        "-ov", str(stage_dmg),
+    ]
+
+
+def build_qemu_winpe_command(
+    *,
+    qemu_lock: Path,
+    qemu_bin: Path,
+    firmware_args: list[str],
+    stage_dmg: Path,
+    winpe_boot_dmg: Path,
+    serial_log: Path,
+) -> list[str]:
+    """Build the QEMU WinPE catalog command.
+
+    Attaches the FAT32 stage image via usb-storage + cache=writeback (matching
+    tools/internal/driver/make-*-catalog-qemu.sh) instead of -device nvme +
+    cache=unsafe, which dropped FAT directory cluster writes under Windows 11
+    ARM64 stornvme.sys + HVF during multi-package batches.
+    """
+    return [
+        "lockf", str(qemu_lock),
+        str(qemu_bin),
+        "-M", "virt",
+        "-accel", "hvf",
+        "-cpu", "host",
+        "-smp", "4",
+        "-m", "4G",
+        *firmware_args,
+        "-device", "ramfb",
+        "-device", "qemu-xhci,id=xhci",
+        "-drive", f"if=none,id=stage,format=raw,file={stage_dmg.resolve()},cache=writeback",
+        "-device", "usb-storage,drive=stage,removable=on",
+        "-drive", f"if=none,id=setup,format=raw,file={winpe_boot_dmg.resolve()},readonly=on",
+        "-device", "usb-storage,drive=setup,removable=on,bootindex=1",
+        "-nic", "none",
+        "-serial", f"file:{serial_log}",
+        "-display", "none",
+        "-no-reboot",
+    ]
+
+
+def format_winpe_missing_catalog_diagnostics(
+    *,
+    mount_point: Path,
+    job_index: int,
+    job: CatalogJob,
+    serial_log: Path | None = None,
+) -> str:
+    """Format actionable diagnostics when WinPE exited 0 but a .cat is missing/empty."""
+    parts = [
+        f"WinPE reported success but did not create non-empty {job.package_name}/{job.catalog_name}"
+    ]
+    results_dir = mount_point / "results"
+    cat_stem = Path(job.catalog_name).stem
+    job_log = results_dir / f"{job_index:03d}_{job.package_name}__{cat_stem}.log"
+    if job_log.is_file():
+        lines = job_log.read_text(encoding="utf-8", errors="replace").splitlines()
+        excerpt = "\n".join(f"    {line}" for line in lines[-40:])
+        parts.append(f"  makecat log ({job_log.name}):\n{excerpt}")
+    else:
+        parts.append(f"  makecat log ({job_log.name}): <missing>")
+
+    for status_name in ("per-package.status", "post-verify.status"):
+        sp = results_dir / status_name
+        if sp.is_file():
+            content = "\n".join(
+                f"    {line}"
+                for line in sp.read_text(encoding="utf-8", errors="replace").splitlines()
+            )
+            parts.append(f"  {status_name}:\n{content}")
+
+    pkg_dir = mount_point / "packages" / job.package_name
+    if pkg_dir.is_dir():
+        listing = sorted(
+            f"{p.name} ({p.stat().st_size} bytes)"
+            for p in pkg_dir.iterdir()
+            if p.is_file()
+        )
+        parts.append(f"  files in packages/{job.package_name}: {', '.join(listing) or '<empty>'}")
+    else:
+        parts.append(f"  packages/{job.package_name}: <directory missing>")
+
+    if serial_log is not None and serial_log.is_file():
+        ser_lines = serial_log.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
+        if ser_lines:
+            parts.append("  serial.log tail:\n" + "\n".join(f"    {line}" for line in ser_lines))
+
+    return "\n".join(parts)
+
+
 def _run_qemu_winpe_backend(
     packages_root: Path,
     all_jobs: list[CatalogJob],
@@ -1427,15 +1595,8 @@ def _run_qemu_winpe_backend(
         assert_no_private_keys(vm_stage)
 
         stage_dmg = work / "batch-stage.dmg"
-        stage_mb = max(64, _dir_size_mb(vm_stage) + 64)
-        _run_checked([
-            "hdiutil", "create",
-            "-size", f"{stage_mb}m",
-            "-fs", "MS-DOS",
-            "-volname", "NTASI_BCAT",
-            "-layout", "MBRSPUD",
-            "-ov", str(stage_dmg),
-        ])
+        stage_mb = compute_stage_image_mb(vm_stage, job_count=len(all_jobs))
+        _run_checked(build_stage_dmg_create_command(stage_dmg, stage_mb))
 
         device: str | None = None
         try:
@@ -1522,26 +1683,14 @@ def _run_qemu_winpe_backend(
             firmware_args = ["-bios", str(uefi_code)]
 
         serial_log = work / "serial.log"
-        qemu_cmd = [
-            "lockf", str(qemu_lock),
-            str(qemu_bin),
-            "-M", "virt",
-            "-accel", "hvf",
-            "-cpu", "host",
-            "-smp", "4",
-            "-m", "4G",
-            *firmware_args,
-            "-device", "ramfb",
-            "-device", "qemu-xhci,id=xhci",
-            "-drive", f"if=none,id=stage,format=raw,file={stage_dmg.resolve()},cache=unsafe",
-            "-device", "nvme,drive=stage,serial=BCATSTAGE",
-            "-drive", f"if=none,id=setup,format=raw,file={winpe_boot_dmg.resolve()},readonly=on",
-            "-device", "usb-storage,drive=setup,removable=on,bootindex=1",
-            "-nic", "none",
-            "-serial", f"file:{serial_log}",
-            "-display", "none",
-            "-no-reboot",
-        ]
+        qemu_cmd = build_qemu_winpe_command(
+            qemu_lock=qemu_lock,
+            qemu_bin=qemu_bin,
+            firmware_args=firmware_args,
+            stage_dmg=stage_dmg,
+            winpe_boot_dmg=winpe_boot_dmg,
+            serial_log=serial_log,
+        )
 
         t0 = time.monotonic()
         proc = subprocess.Popen(
@@ -1583,11 +1732,16 @@ def _run_qemu_winpe_backend(
         try:
             device, mount_point = _attach_dmg(stage_dmg)
             winpe_status = parse_winpe_results(mount_point / "results", all_jobs)
-            for job in all_jobs:
+            for idx, job in enumerate(all_jobs):
                 src_cat = mount_point / "packages" / job.package_name / job.catalog_name
                 if not src_cat.is_file() or src_cat.stat().st_size == 0:
                     raise BatchSignError(
-                        f"WinPE reported success but did not create {job.package_name}/{job.catalog_name}"
+                        format_winpe_missing_catalog_diagnostics(
+                            mount_point=mount_point,
+                            job_index=idx,
+                            job=job,
+                            serial_log=serial_log,
+                        )
                     )
                 shutil.copy2(src_cat, packages_root / job.package_name / job.catalog_name)
         finally:

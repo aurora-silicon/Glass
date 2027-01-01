@@ -21,6 +21,20 @@ Failure modes verified:
            + /chosen/aura,* checks report exact mismatches (NTAS2032, AURA8181,
            AURA8183, HV_AURA_CAP_STANDBY_SLEEP, bit-index collisions, and
            retired aura,windows-cppc-v1).
+  FM-CI-8: --strict-repos / --require-sibling-repos fails closed when MU_ROOT
+           or AURA_ROOT is missing instead of silently printing [SKIP], while
+           default single-repo invocation remains backward-compatible.
+  FM-CI-9: Dead legacy ACPI\\NTAS0041 is removed from AppleTypeC.inx (with
+           DriverVer bumped) and rejected if reintroduced without a Mu
+           publisher.
+  FM-CI-10: Diagnostic-only ACPI\\NTAS0032 in AppleSmc.inx (mutually exclusive
+            with AppleSmcGpio NTAS0052) emits zero false-positive warnings,
+            while any other .inx claiming NTAS0032 fails closed.
+  FM-CI-11: Primitive boot-start INFs (such as AppleCpuFreqPep.inx using
+            [DefaultInstall.NT$ARCH$] + .Services) validate cleanly without
+            requiring [Manufacturer], while malformed Primitive INFs
+            ([DefaultUninstall], missing .Services, or mixed [Manufacturer])
+            are rejected.
 """
 
 from __future__ import annotations
@@ -405,6 +419,219 @@ class CrossRepoContractsTests(unittest.TestCase):
             )
             self.assertNotEqual(bad.returncode, 0)
             self.assertIn("does-not-exist", bad.stderr)
+
+    def test_fm8_strict_repos_requires_sibling_repos(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            glass = base / "glass"
+            _build_minimal_glass_fixture(glass)
+            clean_env = {
+                k: v for k, v in os.environ.items() if k not in ("MU_ROOT", "AURA_ROOT")
+            }
+
+            # Default invocation without sibling repos skips gracefully and exits 0.
+            default_run = subprocess.run(
+                [sys.executable, str(CHECKER_PATH), "--repo-root", str(glass), "--json"],
+                env=clean_env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(default_run.returncode, 0, default_run.stdout + default_run.stderr)
+            default_payload = json.loads(default_run.stdout)
+            self.assertTrue(default_payload["ok"])
+            self.assertEqual(len(default_payload["skipped"]), 2)
+
+            # Both --strict-repos and --require-sibling-repos fail closed when repos are absent.
+            for flag in ("--strict-repos", "--require-sibling-repos"):
+                with self.subTest(flag=flag):
+                    strict_run = subprocess.run(
+                        [
+                            sys.executable,
+                            str(CHECKER_PATH),
+                            "--repo-root",
+                            str(glass),
+                            flag,
+                            "--json",
+                        ],
+                        env=clean_env,
+                        text=True,
+                        capture_output=True,
+                    )
+                    self.assertNotEqual(strict_run.returncode, 0)
+                    payload = json.loads(strict_run.stdout)
+                    self.assertFalse(payload["ok"])
+                    msgs = "\n".join(f["message"] for f in payload["findings"])
+                    self.assertIn("MU_ROOT", msgs)
+                    self.assertIn("AURA_ROOT", msgs)
+
+            # When only Mu is present and Aura is missing, --strict-repos still fails for Aura.
+            mu = base / "mu"
+            _write(
+                mu / "Platform" / "TestBoardPkg" / "AcpiTables" / "SMCG.asl",
+                'Device (SMCG) { Name (_HID, "NTAS0052") }\n',
+            )
+            _write(
+                mu / "Silicon" / "Apple" / "AppleSiliconPkg" / "Drivers" / "AcpiPlatformDxe" / "AcpiAnsPublisher.c",
+                'AmlCodeGenNameString ("_HID", "NTAS2002", Dev, NULL);\n'
+                'AmlCodeGenNameString ("_HID", "NTAS2003", Dev, NULL);\n'
+                'AmlCodeGenNameString ("_HID", "NTAS2004", Dev, NULL);\n',
+            )
+            partial = subprocess.run(
+                [
+                    sys.executable,
+                    str(CHECKER_PATH),
+                    "--repo-root",
+                    str(glass),
+                    "--strict-repos",
+                    "--json",
+                ],
+                env=clean_env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(partial.returncode, 0)
+            partial_payload = json.loads(partial.stdout)
+            msgs = "\n".join(f["message"] for f in partial_payload["findings"])
+            self.assertIn("AURA_ROOT", msgs)
+            self.assertNotIn("MU_ROOT", msgs)
+
+            # When both Mu and Aura are present and aligned, --strict-repos passes cleanly.
+            aura = base / "aura"
+            _write(
+                aura / "src" / "hv" / "windows" / "hv.h",
+                "#define HV_AURA_CAP_VALID BIT(63)\n"
+                "#define HV_AURA_CAP_DEEP_WFI BIT(0)\n"
+                '#define PROP "aura,windows-secboot-v1"\n',
+            )
+            full = subprocess.run(
+                [
+                    sys.executable,
+                    str(CHECKER_PATH),
+                    "--repo-root",
+                    str(glass),
+                    "--strict-repos",
+                    "--json",
+                ],
+                env=clean_env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(full.returncode, 0, full.stdout + full.stderr)
+            full_payload = json.loads(full.stdout)
+            self.assertTrue(full_payload["ok"])
+            self.assertEqual(full_payload["skipped"], [])
+
+    def test_fm9_fm10_legacy_hid_cleanup_and_diagnostic_exemption(self) -> None:
+        # FM-CI-9: Dead legacy ACPI\NTAS0041 removed from AppleTypeC.inx & DriverVer bumped.
+        typec_inx = (REPO / "drivers" / "AppleTypeC" / "AppleTypeC.inx").read_text(encoding="utf-8")
+        self.assertNotIn("NTAS0041", typec_inx)
+        self.assertIn("ACPI\\AURAUSBC", typec_inx)
+        self.assertIn("ACPI\\AURA8158", typec_inx)
+        self.assertIn("ACPI\\AURA6038", typec_inx)
+        self.assertNotIn("0.3.5.21", typec_inx)
+        self.assertNotIn("NTAS0041", checker.KNOWN_GLASS_ONLY_HIDS)
+
+        # FM-CI-10: AppleSmc.inx documents why NTAS0032 is retained and emits zero warnings.
+        smc_inx = (REPO / "drivers" / "AppleSmc" / "AppleSmc.inx").read_text(encoding="utf-8")
+        self.assertIn("ACPI\\NTAS0032", smc_inx)
+        self.assertIn("NTAS0052", smc_inx)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            glass = base / "glass"
+            mu = base / "mu"
+            _build_minimal_glass_fixture(glass)
+            _write(
+                mu / "Platform" / "TestBoardPkg" / "AcpiTables" / "SMCG.asl",
+                'Device (SMCG) { Name (_HID, "NTAS0052") }\n',
+            )
+            _write(
+                mu / "Silicon" / "Apple" / "AppleSiliconPkg" / "Drivers" / "AcpiPlatformDxe" / "AcpiAnsPublisher.c",
+                'AmlCodeGenNameString ("_HID", "NTAS2002", Dev, NULL);\n'
+                'AmlCodeGenNameString ("_HID", "NTAS2003", Dev, NULL);\n'
+                'AmlCodeGenNameString ("_HID", "NTAS2004", Dev, NULL);\n',
+            )
+            _write(
+                glass / "drivers" / "AppleSmc" / "AppleSmc.inx",
+                "[Version]\nSignature=\"$WINDOWS NT$\"\nClass=System\n"
+                "ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}\nProvider=%P%\nDriverVer=01/01/2027,0.2.0.0\n"
+                "[Manufacturer]\n%M%=Models,NTARM64\n"
+                "[Models.NTARM64]\n"
+                "%D%=Inst, ACPI\\NTAS0032\n",
+            )
+            # Zero errors and zero warnings even under strict=True for AppleSmc.inx NTAS0032!
+            findings = checker.check_mu_glass_hwid_parity(glass, mu, strict=True)
+            self.assertEqual(findings, [], findings)
+
+            # Reintroducing NTAS0041 into AppleTypeC.inx fails closed even in default mode!
+            _write(
+                glass / "drivers" / "AppleTypeC" / "AppleTypeC.inx",
+                "[Version]\nSignature=\"$WINDOWS NT$\"\nClass=System\n"
+                "ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}\nProvider=%P%\nDriverVer=01/01/2027,0.3.5.22\n"
+                "[Manufacturer]\n%M%=Models,NTARM64\n"
+                "[Models.NTARM64]\n"
+                "%D%=Inst, ACPI\\NTAS0041\n",
+            )
+            bad_findings = checker.check_mu_glass_hwid_parity(glass, mu, strict=False)
+            self.assertTrue(
+                any(f.severity == "error" and "NTAS0041" in f.message for f in bad_findings),
+                bad_findings,
+            )
+
+    def test_fm11_primitive_inf_validation_and_cpufreq_pep_packaging(self) -> None:
+        self.assertNotIn("cpufreq-pep", checker.PE_ONLY_PROFILE_DRIVERS)
+        pep_inx = REPO / "drivers" / "AppleCpuFreqPep" / "AppleCpuFreqPep.inx"
+        self.assertTrue(pep_inx.is_file(), f"missing unified INF template: {pep_inx}")
+        hwids, errors = checker.extract_inx_hwids(pep_inx)
+        self.assertEqual(errors, [], errors)
+        self.assertEqual(hwids, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Valid primitive INF passes
+            good = root / "GoodPrim.inx"
+            _write(
+                good,
+                "[Version]\nSignature=\"$WINDOWS NT$\"\nClass=System\n"
+                "ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}\nProvider=%P%\nDriverVer=01/01/2027,1.0.0.0\n"
+                "[DefaultInstall.NT$ARCH$]\nCopyFiles=F\n"
+                "[DefaultInstall.NT$ARCH$.Services]\nAddService=Svc, 0x00000000, Svc_Inst\n",
+            )
+            self.assertEqual(checker.extract_inx_hwids(good)[1], [])
+
+            # Primitive INF missing .Services fails
+            no_svc = root / "NoSvc.inx"
+            _write(
+                no_svc,
+                "[Version]\nSignature=\"$WINDOWS NT$\"\nClass=System\n"
+                "ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}\nProvider=%P%\nDriverVer=01/01/2027,1.0.0.0\n"
+                "[DefaultInstall.NT$ARCH$]\nCopyFiles=F\n",
+            )
+            self.assertTrue(checker.extract_inx_hwids(no_svc)[1])
+
+            # Primitive INF with prohibited [DefaultUninstall] fails
+            uninst = root / "Uninst.inx"
+            _write(
+                uninst,
+                "[Version]\nSignature=\"$WINDOWS NT$\"\nClass=System\n"
+                "ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}\nProvider=%P%\nDriverVer=01/01/2027,1.0.0.0\n"
+                "[DefaultInstall.NT$ARCH$]\nCopyFiles=F\n"
+                "[DefaultInstall.NT$ARCH$.Services]\nAddService=Svc, 0x00000000, Svc_Inst\n"
+                "[DefaultUninstall.NT$ARCH$]\nDelFiles=F\n",
+            )
+            self.assertTrue(checker.extract_inx_hwids(uninst)[1])
+
+            # Mixing [Manufacturer] and [DefaultInstall] fails
+            mixed = root / "Mixed.inx"
+            _write(
+                mixed,
+                "[Version]\nSignature=\"$WINDOWS NT$\"\nClass=System\n"
+                "ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}\nProvider=%P%\nDriverVer=01/01/2027,1.0.0.0\n"
+                "[Manufacturer]\n%M%=Models,NTARM64\n"
+                "[Models.NTARM64]\n%D%=Inst, ACPI\\NTAS0052\n"
+                "[DefaultInstall.NT$ARCH$]\nCopyFiles=F\n",
+            )
+            self.assertTrue(checker.extract_inx_hwids(mixed)[1])
 
 
 if __name__ == "__main__":

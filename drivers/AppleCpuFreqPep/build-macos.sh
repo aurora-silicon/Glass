@@ -14,8 +14,9 @@ KMDF_EXTRA_REQUIRED=("$wdk_lib/wdmsec.lib")
 KMDF_EXTRA_INCLUDES=("$project_dir/common/adt" "$project_dir/common/smc" "$project_dir/include")
 KMDF_EXTRA_LIBS=("$wdk_lib/wdmsec.lib")
 KMDF_REQUIRE_IMPORTS=("Symbol: PoFxRegisterPlugin")
+KMDF_COPY_FILES=("$driver/Install-AppleCpuFreqPep.ps1")
 
-aurora_kmdf_build_driver AppleCpuFreqPep - \
+aurora_kmdf_build_driver AppleCpuFreqPep "$driver/AppleCpuFreqPep.inx" \
     "$driver/AppleCpuFreqCore.c" \
     "$driver/AppleCpuFreqPep.c" \
     "$driver/AppleLowPowerSwitch.c" \
