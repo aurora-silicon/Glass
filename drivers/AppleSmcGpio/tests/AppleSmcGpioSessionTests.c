@@ -41,10 +41,25 @@ struct fake_smc_bus {
     uint64_t held[8];
     size_t held_count;
     uint8_t sram[0x2000];
+    /* An SMC with a session sends no HELLO, whoever asks: only a sleep or a reset ends it. */
+    bool live;
+    bool dead;       /* answers nothing */
+    bool flood;      /* a notification for every look */
+    bool late_hello; /* HELLO only after SMC_INITIALIZE */
+    bool ack_init;   /* a running SMC acknowledges the power message */
+    uint64_t address; /* what SMC_INITIALIZE is answered with, 0 for SHMEM_ADDR */
+    uint64_t before_address[8]; /* endpoint-0x20 messages ahead of that answer */
+    size_t before_address_count;
+    unsigned hellos;
+    unsigned polls;
 };
+
+#define SMC_NOTICE(value) ntasi_smc_build_result(NTASI_SMC_NOTIFICATION, 0, 0, (value))
 
 static void enqueue_rx(struct fake_smc_bus *bus, uint32_t ep, uint64_t payload)
 {
+    if (bus->rx_head == bus->rx_tail)
+        bus->rx_head = bus->rx_tail = 0;
     check(bus->rx_tail < 32, "rx queue space");
     bus->rx[bus->rx_tail].endpoint = ep;
     bus->rx[bus->rx_tail].payload = payload;
@@ -67,7 +82,12 @@ static void bus_cpu_write32(void *opaque, uint32_t offset, uint32_t value)
 static uint32_t bus_mbox_read32(void *opaque, uint32_t offset)
 {
     struct fake_smc_bus *bus = opaque;
-    bool has_rx = bus->rx_head < bus->rx_tail;
+    bool has_rx;
+
+    bus->polls++;
+    if (bus->flood && bus->rx_head == bus->rx_tail)
+        enqueue_rx(bus, NTASI_SMC_ENDPOINT, SMC_NOTICE(0x7100u));
+    has_rx = bus->rx_head < bus->rx_tail;
 
     if (bus->postoffice) {
         check(offset == 0x20u, "v8 status offset");
@@ -86,11 +106,20 @@ static void handle_tx(struct fake_smc_bus *bus, uint32_t ep, uint64_t payload)
     bus->tx[bus->tx_count].endpoint = ep;
     bus->tx[bus->tx_count].payload = payload;
     bus->tx_count++;
+    if (bus->dead)
+        return;
 
     if (ep == NTASI_RTKIT_EP_MGMT) {
         uint8_t type = ntasi_rtkit_mgmt_type(payload);
         if (type == 6u) {
             /* IOP power INIT -> HELLO v12..12 */
+            if (bus->live) {
+                if (bus->ack_init)
+                    enqueue_rx(bus, NTASI_RTKIT_EP_MGMT,
+                               ntasi_rtkit_with_mgmt_type(0, 7u) | 0x220u);
+                return;
+            }
+            bus->hellos++;
             uint64_t hello = ntasi_rtkit_with_mgmt_type(0, NTASI_RTKIT_MGMT_HELLO) |
                              (UINT64_C(12) << 0) | (UINT64_C(12) << 16);
             enqueue_rx(bus, NTASI_RTKIT_EP_MGMT, hello);
@@ -131,7 +160,17 @@ static void handle_tx(struct fake_smc_bus *bus, uint32_t ep, uint64_t payload)
     } else if (ep == NTASI_SMC_ENDPOINT) {
         uint8_t mtype = ntasi_smc_msg_type(payload);
         if (mtype == NTASI_SMC_INITIALIZE) {
-            enqueue_rx(bus, NTASI_SMC_ENDPOINT, SHMEM_ADDR);
+            size_t i;
+
+            for (i = 0; i < bus->before_address_count; i++)
+                enqueue_rx(bus, NTASI_SMC_ENDPOINT, bus->before_address[i]);
+            bus->before_address_count = 0;
+            if (bus->late_hello)
+                enqueue_rx(bus, NTASI_RTKIT_EP_MGMT,
+                           ntasi_rtkit_with_mgmt_type(0, NTASI_RTKIT_MGMT_HELLO) |
+                               (UINT64_C(12) << 0) | (UINT64_C(12) << 16));
+            enqueue_rx(bus, NTASI_SMC_ENDPOINT, bus->address != 0 ? bus->address : SHMEM_ADDR);
+            bus->live = true;
         } else if (mtype == NTASI_SMC_READ_KEY || mtype == NTASI_SMC_WRITE_KEY) {
             uint8_t id = ntasi_smc_msg_id(payload);
             uint64_t answer = mtype == NTASI_SMC_READ_KEY
@@ -285,7 +324,7 @@ static void run_answer_owed_test(void)
     check(read_fnum(&session, &val) == NTASI_SMC_SESSION_ERR_PROTOCOL,
           "an answer nobody owes is refused");
 
-    /* A boot settles it too: the SMC starts again and owes nothing. */
+    /* A boot settles it too, though the SMC goes on running (AppleSmcSessionCore.h A1). */
     boot_session(&bus, &asc, &session, true);
     bus.hold_answers = true;
     check(read_fnum(&session, &val) == NTASI_SMC_SESSION_ERR_TIMEOUT, "W2 time out again");
@@ -445,14 +484,205 @@ static void boot_session(struct fake_smc_bus *bus, struct ntasi_asc_transport *a
     check(ntasi_smc_session_boot(session) == NTASI_SMC_SESSION_OK, "session boot");
 }
 
+/* The next driver: its own memory, the same SMC. */
+static int next_driver(struct fake_smc_bus *bus, struct ntasi_asc_transport *asc,
+                       struct ntasi_smc_session *session)
+{
+    memset(asc, 0xa5, sizeof(*asc));
+    memset(session, 0xa5, sizeof(*session));
+    bus->tx_count = 0;
+    bus->polls = 0;
+    bus->service_calls = 0;
+    check(ntasi_asc_init_variant(asc, &g_asc_ops,
+                                 bus->postoffice ? &ntasi_asc_hw_v8 : &ntasi_asc_hw_v4, bus,
+                                 64) == NTASI_ASC_OK,
+          "next driver: asc init");
+    check(ntasi_smc_session_init(session, asc, &g_shmem_ops, bus, 64, SRAM_BASE, SRAM_SIZE) ==
+              NTASI_SMC_SESSION_OK,
+          "next driver: session init");
+    return ntasi_smc_session_boot(session);
+}
+
+static size_t sent(const struct fake_smc_bus *bus, uint32_t ep, uint64_t payload)
+{
+    size_t i, n = 0;
+
+    for (i = 0; i < bus->tx_count; i++)
+        n += bus->tx[i].endpoint == ep && bus->tx[i].payload == payload;
+    return n;
+}
+
+/* A whole round of commands: the ids wrap, so each of them meets what may be left behind. */
+static void use_session(struct fake_smc_bus *bus, struct ntasi_smc_session *session,
+                        const char *label)
+{
+    uint8_t val;
+    unsigned i;
+
+    for (i = 0; i < 20u; i++) {
+        bus->tx_count = 0;
+        check(read_fnum(session, &val) == NTASI_SMC_SESSION_OK && val == 0x42u, label);
+    }
+    check(!ntasi_smc_session_answer_owed(session), label);
+}
+
+/* AppleSmcSessionCore.h A1-A11. */
+static void run_adopt_test(bool postoffice)
+{
+    const uint64_t oslog = (UINT64_C(2) << 56) | UINT64_C(0x1234);
+    const uint64_t syslog = ntasi_rtkit_with_mgmt_type(0, 5u) | 3u;
+    const uint64_t crash = ntasi_rtkit_with_mgmt_type(0, 1u) | (UINT64_C(2) << 44) |
+                           (SRAM_BASE + 0x8000u);
+    struct fake_smc_bus bus;
+    struct ntasi_asc_transport asc;
+    struct ntasi_smc_session session;
+    uint8_t val;
+    unsigned i;
+    int rc;
+
+    /* A2: an SMC without a session is booted, with HELLO, and nothing else is said. */
+    boot_session(&bus, &asc, &session, postoffice);
+    check(bus.hellos == 1 && !session.adopted, "A2 a sleeping SMC is booted");
+    use_session(&bus, &session, "A2 commands");
+
+    /* A1, A10: driver after driver on the SMC that keeps running. */
+    for (i = 0; i < 3u; i++) {
+        bus.ack_init = i == 1u;
+        check(next_driver(&bus, &asc, &session) == NTASI_SMC_SESSION_OK, "A1 the next driver starts");
+        check(session.adopted && session.booted && session.shmem_valid &&
+                  session.shmem_address == SHMEM_ADDR,
+              "A1 it goes on with the running SMC");
+        check(bus.hellos == 1, "A1 the SMC was not booted again");
+        check(bus.tx_count == 2 && sent(&bus, NTASI_SMC_ENDPOINT, ntasi_smc_build_initialize(0)) == 1,
+              "A1 one power message, one SMC_INITIALIZE");
+        check(session.iop_power == 0x20u && session.ap_power == 0x20u, "A1 the powers are on");
+        check(bus.service_calls >= 60u, "A1 the wait for HELLO is one in time, on every chip");
+        use_session(&bus, &session, "A1 commands");
+    }
+
+    /* A10: the same driver boots its session again (AppleSmcGpioCore.h W6). */
+    check(ntasi_smc_session_boot(&session) == NTASI_SMC_SESSION_OK && session.adopted,
+          "A10 a second boot by the same driver");
+    use_session(&bus, &session, "A10 commands");
+
+    /* A3: what nobody read since the last driver left. Log messages get their echo. */
+    enqueue_rx(&bus, NTASI_SMC_ENDPOINT, SMC_NOTICE(0x7100u));
+    enqueue_rx(&bus, NTASI_RTKIT_EP_OSLOG, oslog);
+    enqueue_rx(&bus, NTASI_SMC_ENDPOINT, ntasi_smc_build_result(0, 7, 1, 0x99u));
+    enqueue_rx(&bus, NTASI_RTKIT_EP_SYSLOG, syslog);
+    enqueue_rx(&bus, NTASI_SMC_ENDPOINT, SHMEM_ADDR + 0x100u); /* a start that gave up too early */
+    bus.before_address[0] = SMC_NOTICE(0x7200u);
+    bus.before_address[1] = ntasi_smc_build_result(0, 0, 4, 2u);
+    bus.before_address[2] = ntasi_smc_build_result(0x84, 1, 0, 0);
+    bus.before_address_count = 3;
+    check(next_driver(&bus, &asc, &session) == NTASI_SMC_SESSION_OK, "A3 leftovers are no error");
+    check(session.adopted && session.shmem_address == SHMEM_ADDR, "A3 none is taken for the address");
+    check(sent(&bus, NTASI_RTKIT_EP_OSLOG, oslog) == 1 &&
+              sent(&bus, NTASI_RTKIT_EP_SYSLOG, syslog) == 1,
+          "A3 each log message is echoed once");
+    use_session(&bus, &session, "A3 commands");
+
+    /* A3 on an SMC that does send HELLO: the same leftovers in front of it. */
+    bus.live = false;
+    bus.ap_power_acked = bus.ap_power_requested = false;
+    enqueue_rx(&bus, NTASI_SMC_ENDPOINT, SMC_NOTICE(0x7100u));
+    enqueue_rx(&bus, NTASI_RTKIT_EP_OSLOG, oslog);
+    check(next_driver(&bus, &asc, &session) == NTASI_SMC_SESSION_OK && !session.adopted &&
+              bus.hellos == 2,
+          "A3 HELLO behind leftovers is still HELLO");
+    use_session(&bus, &session, "A3 commands after HELLO");
+
+    /* A4: an answer to the last driver comes after the address. */
+    check(next_driver(&bus, &asc, &session) == NTASI_SMC_SESSION_OK, "A4 start");
+    for (i = 0; i < 16u; i++)
+        enqueue_rx(&bus, NTASI_SMC_ENDPOINT, ntasi_smc_build_result(0x84, (uint8_t)(i + 3u) & 15u, 1, 0x99u));
+    for (i = 0; i < 16u; i++)
+        check(ntasi_smc_session_service(&session) == NTASI_SMC_SESSION_OK, "A4 dropped");
+    use_session(&bus, &session, "A4 commands");
+    check(next_driver(&bus, &asc, &session) == NTASI_SMC_SESSION_OK, "A4 start, all in order");
+    use_session(&bus, &session, "A4 commands, all in order");
+    enqueue_rx(&bus, NTASI_SMC_ENDPOINT, ntasi_smc_build_result(0, 5, 1, 0x99u));
+    check(ntasi_smc_session_service(&session) == NTASI_SMC_SESSION_ERR_PROTOCOL,
+          "A4 an id this session used is owed to nobody else");
+    check(next_driver(&bus, &asc, &session) == NTASI_SMC_SESSION_OK, "A4 start again");
+    enqueue_rx(&bus, NTASI_SMC_ENDPOINT, ntasi_smc_build_result(0, 9, 1, 0x99u));
+    enqueue_rx(&bus, NTASI_SMC_ENDPOINT, ntasi_smc_build_result(0, 9, 1, 0x99u));
+    check(ntasi_smc_session_service(&session) == NTASI_SMC_SESSION_OK &&
+              ntasi_smc_session_service(&session) == NTASI_SMC_SESSION_ERR_PROTOCOL,
+          "A4 one answer per id is owed, not more");
+    check(!ntasi_smc_session_answer_owed(&session), "A4 which keeps the SoC from no sleep");
+    bus.live = false;
+    bus.ap_power_acked = bus.ap_power_requested = false;
+    check(ntasi_smc_session_boot(&session) == NTASI_SMC_SESSION_OK && !session.adopted,
+          "A4 the SMC slept since: a new session");
+    enqueue_rx(&bus, NTASI_SMC_ENDPOINT, ntasi_smc_build_result(0, 10, 1, 0x99u));
+    check(ntasi_smc_session_service(&session) == NTASI_SMC_SESSION_ERR_PROTOCOL,
+          "A4 which owes no answer to anybody");
+
+    /* A5: the SMC crashed with nobody there: before the start, or during it. */
+    enqueue_rx(&bus, NTASI_RTKIT_EP_CRASHLOG, crash);
+    check(next_driver(&bus, &asc, &session) == NTASI_SMC_SESSION_ERR_CRASHED && !session.booted,
+          "A5 a crash is not adopted");
+    check(read_fnum(&session, &val) == NTASI_SMC_SESSION_ERR_CRASHED, "A5 no command");
+
+    /* A6: no answer at all. Both waits end. */
+    bus.dead = true;
+    check(next_driver(&bus, &asc, &session) == NTASI_SMC_SESSION_ERR_TIMEOUT && !session.booted,
+          "A6 a dead SMC is given up");
+    check(bus.polls <= 64u * 2u + 16u, "A6 in bounded time");
+
+    /* A7: a CPU that was not running has no session. */
+    bus.cpu_ctrl = 0;
+    check(next_driver(&bus, &asc, &session) == NTASI_SMC_SESSION_ERR_TIMEOUT && bus.tx_count == 1,
+          "A7 nothing to adopt: no SMC_INITIALIZE");
+    bus.cpu_ctrl = 0;
+    enqueue_rx(&bus, NTASI_SMC_ENDPOINT, SMC_NOTICE(0x7100u));
+    check(next_driver(&bus, &asc, &session) == NTASI_SMC_SESSION_ERR_PROTOCOL,
+          "A7 a fresh CPU says HELLO first");
+    bus.dead = false;
+
+    /* A8: HELLO after the wait. */
+    bus.late_hello = true;
+    check(next_driver(&bus, &asc, &session) == NTASI_SMC_SESSION_ERR_PROTOCOL && !session.booted,
+          "A8 a late HELLO is no session");
+    bus.late_hello = false;
+    bus.rx_head = bus.rx_tail = 0;
+
+    /* A9: messages without end, and none of them the address. */
+    bus.flood = true;
+    bus.dead = true;
+    check(next_driver(&bus, &asc, &session) == NTASI_SMC_SESSION_ERR_TIMEOUT, "A9 given up");
+    check(bus.polls <= 64u * 2u + 16u, "A9 in bounded time");
+    bus.flood = false;
+    bus.dead = false;
+    bus.rx_head = bus.rx_tail = 0;
+
+    /* A11: an address outside the SRAM. */
+    bus.address = UINT64_C(0x800000000);
+    rc = next_driver(&bus, &asc, &session);
+    check(rc < 0 && !session.booted && !session.shmem_valid, "A11 not believed");
+    bus.address = SRAM_BASE + SRAM_SIZE - 0x800u;
+    rc = next_driver(&bus, &asc, &session);
+    check(rc < 0 && !session.booted, "A11 the buffer must fit");
+    bus.address = SHMEM_ADDR + 0x2u;
+    rc = next_driver(&bus, &asc, &session);
+    check(rc < 0 && !session.booted, "A11 not an address");
+    bus.address = 0;
+    check(next_driver(&bus, &asc, &session) == NTASI_SMC_SESSION_OK, "after all that it still starts");
+    use_session(&bus, &session, "commands after all that");
+}
+
 int main(void)
 {
     run_boot_test(false);
     run_boot_test(true);
+    run_adopt_test(false);
+    run_adopt_test(true);
     run_answer_owed_test();
     run_next_id_test();
     run_wake_notice_wire_test();
     puts("apple-smc-gpio-session: v4 legacy + v8 T8152 postoffice boot passed");
     puts("apple-smc-gpio-session: late answers, next id, wake notices passed");
+    puts("apple-smc-gpio-session: going on with a running SMC passed");
     return 0;
 }

@@ -612,7 +612,7 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG SmcPollPending;
     volatile LONG SmcPollStopping;
     PIO_WORKITEM SmcPollWorkItem;
-    APPLE_SMC_CLIENT SmcClient;  /* cached AppleSmcGpio handle (worker-owned) */
+    APPLE_SMC_CLIENT SmcClient;  /* worker-owned; lets go when Windows updates AppleSmcGpio */
     BOOLEAN SmcNoAnswer;         /* a request of this pass ran out of time (worker-owned) */
     /* Universal ApplePmp (GUID_DEVINTERFACE_APPLE_PMP) async client state */
     PIO_WORKITEM PmpWorkItem;
@@ -2018,12 +2018,12 @@ static BOOLEAN AgxwG17rReadSmcFloatBits(AGXW_G17R_STATE *St,
     inBuf.Key[3] = (UCHAR)Key[3];
     inBuf.Size = 4u;
 
-    status = AppleSmcClientCallIrp(St->SmcClient.DeviceObject,
-                                   St->SmcClient.FileObject, &inBuf, &outBuf,
-                                   APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
+    status = AppleSmcClientCall(&St->SmcClient, &inBuf, &outBuf,
+                                APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
     if (!NT_SUCCESS(status))
     {
-        if (status == STATUS_CANCELLED)
+        if (status == STATUS_CANCELLED || status == STATUS_DEVICE_NOT_READY ||
+            AppleSmcClientIsTransportGoneStatus(status))
             St->SmcNoAnswer = TRUE;
         if (OutIoctlFailed != NULL && status != STATUS_UNSUCCESSFUL)
             *OutIoctlFailed = TRUE;
@@ -2051,15 +2051,6 @@ static BOOLEAN AgxwG17rReadSmcKeyTemp(AGXW_G17R_STATE *St,
     return TRUE;
 }
 
-/* PASSIVE_LEVEL only; called exclusively by the serialized SMC worker or
- * AgxwG17RenderStopThermal after SmcPollPending has drained to 0. */
-static VOID AgxwG17rCloseSmcHandle(AGXW_G17R_STATE *St)
-{
-    if (St == NULL)
-        return;
-    AppleSmcClientClose(&St->SmcClient);
-}
-
 /* PASSIVE_LEVEL, DelayedWorkQueue worker only (serialized by SmcPollPending).
  * Keeps the AppleSmcGpio handle cached across 1 s polls and re-opens only when
  * NULL or after an IOCTL failure so neither completion nor submit threads stall. */
@@ -2078,14 +2069,8 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
     (VOID)InterlockedExchange64(&St->LastSmcPoll, (LONG64)now);
 
     St->SmcNoAnswer = FALSE;
-    if (!St->SmcClient.Open)
-    {
-        (VOID)AppleSmcClientOpen(&St->SmcClient,
-                                 GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
-                                 TRUE);
-    }
-
-    if (St->SmcClient.FileObject != NULL && St->SmcClient.DeviceObject != NULL)
+    if (NT_SUCCESS(AppleSmcClientOpen(&St->SmcClient, AgxwDriverObject,
+                                      GENERIC_READ | GENERIC_WRITE)))
     {
         static const char *const kGpuKeys[] = { "Tg04", "Tg0C", "Tg16", "Tg21", "Tg33" };
         /* Live die/fabric sensors (deliberately exclude boot-latched peak-hold
@@ -2156,7 +2141,7 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
         gpuIoctlFail = anyIoctlFail;
         dieIoctlFail = FALSE;
         if (gpuIoctlFail || dieIoctlFail || St->SmcNoAnswer || (!gotGpu && !gotDie))
-            AgxwG17rCloseSmcHandle(St);
+            AppleSmcClientDrop(&St->SmcClient);
     }
 
     if (gotGpu)
@@ -2501,7 +2486,7 @@ static VOID AgxwG17rSmcPollWorker(PDEVICE_OBJECT IoObject, PVOID Context)
             AgxwG17rQueuePmpWorker(st);
     }
     if (InterlockedCompareExchange(&st->SmcPollStopping, 0, 0) != 0)
-        AgxwG17rCloseSmcHandle(st);
+        AppleSmcClientClose(&st->SmcClient);
     (VOID)InterlockedExchange(&st->SmcPollPending, 0);
 }
 
@@ -2630,7 +2615,7 @@ BOOLEAN AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter)
         (VOID)AgxwG17rPmpSyncPassive(st, TRUE);
     smcDone = AgxwG17rDrained(&st->SmcPollPending, deadline);
     if (smcDone)
-        AgxwG17rCloseSmcHandle(st);
+        AppleSmcClientClose(&st->SmcClient);
     return pmpDone && smcDone;
 }
 
@@ -4755,6 +4740,7 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     KeInitializeEvent(&st->UmaPrewarmExitedEvent, NotificationEvent, FALSE);
     ExInitializePushLock(&st->ReadPhysCacheLock);
     AppleDeviceHandleInit(&st->Pmp);
+    AppleSmcClientInit(&st->SmcClient);
     st->ThermalCoolTimer = ExAllocateTimer(
         AgxwG17rThermalCoolTimerCb, st, EX_TIMER_HIGH_RESOLUTION);
     KeMemoryBarrier();

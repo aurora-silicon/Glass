@@ -44,6 +44,30 @@
  *    operation fails with ERR_CRASHED;
  *  - the session never stops or sleeps the SMC coprocessor: it is the
  *    system PMU and must keep running after the driver detaches.
+ *
+ * So the next driver finds it running. An SMC that has a session sends no
+ * HELLO, whoever asks; only a sleep or a reset of it ends the session. The
+ * boot then adopts the session: SMC_INITIALIZE alone gives a new buffer.
+ * What can go wrong there, answered below by the number:
+ *
+ *  A1  no HELLO, because a driver before this one left the SMC running;
+ *  A2  the SMC sleeps, as at every start of the machine: it is booted with
+ *      HELLO as ever, and hears nothing it did not hear before;
+ *  A3  messages nobody read since come ahead of HELLO or of the address: a
+ *      notification, an answer, a log message. None is taken for either,
+ *      and the log messages are echoed, or the SoC could not sleep;
+ *  A4  an answer to the driver before comes after the address. One per id is
+ *      dropped, until this session used the id itself. Taken for the answer to
+ *      a command of this session it would be only if it was later than its own
+ *      wait and the wait for HELLO together, and then met its id again;
+ *  A5  the SMC crashed while nobody listened;
+ *  A6  the SMC is dead: both waits end;
+ *  A7  the CPU did not run before, so there is no session to adopt;
+ *  A8  HELLO comes after the wait for it: neither a boot nor a session;
+ *  A9  messages without end: each counts against the limit of the wait;
+ *  A10 the session is adopted again and again, also by the same driver
+ *      (AppleSmcGpioCore.h W6);
+ *  A11 the address is not in the SRAM, or no address.
  */
 
 #include "../AppleRtkit/AppleAscCore.h"
@@ -118,6 +142,8 @@ struct ntasi_smc_session {
     /* Ids whose command timed out: the SMC may still answer them.  A late answer or a boot
      * clears the bit (AppleSmcGpioCore.h W2). */
     uint16_t timed_out_ids;
+    /* A4: ids the SMC may still answer the driver before for. They keep the SoC from no sleep. */
+    uint16_t adopted_ids;
 
     uint32_t notification_count;
     uint32_t last_notification;
@@ -125,6 +151,10 @@ struct ntasi_smc_session {
 
     bool booted;
     bool crashed;
+    /* The SMC sent no HELLO: this session goes on with one it already had (A1). While the boot
+     * still waits for HELLO, true when there may be one. */
+    bool adopted;
+    bool address_due; /* SMC_INITIALIZE is out */
 };
 
 /* AppleSmcGpioCore.h W2: true while a command that timed out may still be answered. */
@@ -152,7 +182,8 @@ int ntasi_smc_session_init(struct ntasi_smc_session *session,
                            uint64_t sram_size);
 
 /*
- * Full bring-up: ASC CPU start (idempotent for the already-running SMC),
+ * Adopts the session of an SMC that already has one (A1); otherwise the
+ * full bring-up: ASC CPU start (idempotent for the already-running SMC),
  * IOP INIT, HELLO negotiation, EPMAP acknowledgement (endpoint 0x20 must be
  * advertised), system endpoint starts, IOP/AP power-on, endpoint 0x20
  * start, SMC_INITIALIZE, and shared-memory capture + validation.

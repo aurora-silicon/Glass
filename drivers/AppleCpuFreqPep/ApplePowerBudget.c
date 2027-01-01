@@ -29,8 +29,8 @@ static APPLE_POWER_BUDGET_STATE gBudget;
 static POWER_BUDGET_CPUS gCpus;
 static ULONG64 gTicksPerSecond = 0;
 
-static PFILE_OBJECT gFile = NULL;           /* the SMC as of this round, and whose keys these are */
-static PDEVICE_OBJECT gDevice = NULL;
+static PAPPLE_SMC_CLIENT gSmc = NULL;       /* the SMC as of this round, and whose keys these are */
+static ULONG gSmcEpoch = 0u;
 static const char *gPackageKey = NULL;
 static POWER_BUDGET_KEY gPackageKnown = PowerBudgetKeyUnknown;
 static POWER_BUDGET_KEY gAdapterKnown = PowerBudgetKeyUnknown;
@@ -82,8 +82,9 @@ static NTSTATUS
 SmcCall(ULONG Function, const char Key[4], ULONG Size, APPLE_SMCGPIO_DIAG_OUT *Out)
 {
     APPLE_SMCGPIO_DIAG_IN in;
+    NTSTATUS status;
 
-    if (gFile == NULL || gDevice == NULL || gCpus.Paused())
+    if (gSmc == NULL || gCpus.Paused())
         return STATUS_DEVICE_NOT_READY;
     RtlZeroMemory(&in, sizeof(in));
     in.Version = APPLE_SMCGPIO_DIAG_VERSION;
@@ -91,7 +92,11 @@ SmcCall(ULONG Function, const char Key[4], ULONG Size, APPLE_SMCGPIO_DIAG_OUT *O
     if (Key != NULL)
         RtlCopyMemory(in.Key, Key, 4u);
     in.Size = Size;
-    return AppleSmcClientCallIrp(gDevice, gFile, &in, Out, 0u);
+    status = AppleSmcClientCall(gSmc, &in, Out, APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
+    if (status == STATUS_DEVICE_NOT_READY || status == STATUS_CANCELLED ||
+        AppleSmcClientEpoch(gSmc) == 0u)
+        gSmc = NULL;
+    return status;
 }
 
 /* Is Key there, readable, Size bytes wide, and a float if it has to be? */
@@ -180,12 +185,14 @@ Notice(BOOLEAN LowPower)
 
     if (InterlockedExchange(&gNoticeLost, 0) != 0)
         gNoticeWanted = FALSE;
-    if (gFile == NULL || gNoticeWanted == LowPower || gCpus.Paused())
+    if (gSmc == NULL || gNoticeWanted == LowPower || gCpus.Paused())
         return;
-    gNoticeWanted = LowPower;
     gStatus.NoticeStatus = SmcCall(APPLE_SMCGPIO_DIAG_SET_POWER_MODE, NULL,
                                    LowPower ? APPLE_SMC_POWER_MODE_LOW : APPLE_SMC_POWER_MODE_AUTOMATIC,
                                    &out);
+    if (gSmc == NULL || gStatus.NoticeStatus == STATUS_DEVICE_NOT_READY)
+        return; /* AppleSmcGpio left or timed out mid-round: retry once it returns */
+    gNoticeWanted = LowPower;
     if (NT_SUCCESS(gStatus.NoticeStatus)) {
         gStatus.Notices++;
         gStatus.NoticeOn = LowPower;
@@ -333,9 +340,10 @@ MsUntil(ULONGLONG Due, ULONGLONG At)
 }
 
 ULONG
-PowerBudgetRun(PFILE_OBJECT File, PDEVICE_OBJECT Device, BOOLEAN LowPower)
+PowerBudgetRun(PAPPLE_SMC_CLIENT Smc, BOOLEAN LowPower)
 {
     const ULONGLONG at = KeQueryInterruptTime();
+    const ULONG smcEpoch = Smc != NULL ? AppleSmcClientEpoch(Smc) : 0u;
     APPLE_POWER_BUDGET_LOAD load;
     BOOLEAN loaded = FALSE;
     BOOLEAN taken = FALSE;
@@ -344,14 +352,14 @@ PowerBudgetRun(PFILE_OBJECT File, PDEVICE_OBJECT Device, BOOLEAN LowPower)
 
     if (gBudget.Profile == NULL)
         return MAXULONG;
-    if (File != gFile) {
+    if (smcEpoch != gSmcEpoch) {
         gPackageKnown = PowerBudgetKeyUnknown;
         gAdapterKnown = PowerBudgetKeyUnknown;
         gPackageKey = NULL;
         gKeysDue = 0u;
+        gSmcEpoch = smcEpoch;
     }
-    gFile = File;
-    gDevice = Device;
+    gSmc = smcEpoch != 0u ? Smc : NULL;
 
     if (gStartOver || (gBudget.LowPower != false) != (LowPower != FALSE)) {
         if (gStartOver)
@@ -364,7 +372,7 @@ PowerBudgetRun(PFILE_OBJECT File, PDEVICE_OBJECT Device, BOOLEAN LowPower)
         gAdapterDue = 0u;
     }
     Notice(LowPower);
-    if (gFile != NULL && at >= gKeysDue &&
+    if (gSmc != NULL && at >= gKeysDue &&
         (gAdapterKnown == PowerBudgetKeyUnknown ||
          (gPackageKnown == PowerBudgetKeyUnknown && gBudget.TargetMw != 0u))) {
         FindKeys();
@@ -404,7 +412,7 @@ PowerBudgetRun(PFILE_OBJECT File, PDEVICE_OBJECT Device, BOOLEAN LowPower)
         }
         ms = MsUntil(gAdapterDue, at);
         wait = ms < wait ? ms : wait;
-    } else if (gAdapterKnown == PowerBudgetKeyUnknown && gFile != NULL) {
+    } else if (gAdapterKnown == PowerBudgetKeyUnknown && gSmc != NULL) {
         ms = MsUntil(gKeysDue, at);
         wait = ms < wait ? ms : wait;
     }

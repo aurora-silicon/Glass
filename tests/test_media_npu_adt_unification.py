@@ -948,8 +948,14 @@ class MediaNpuAdtUnificationTests(unittest.TestCase):
         self.assertIn('L"Apple Neural Engine"', ver_block)
         self.assertIn('L"Apple ANE RTKit"', ver_block)
 
-        # INF version bumped monotonically to 0.2.17.4 with generic naming
-        self.assertRegex(ane_inx, r"(?m)^DriverVer\s*=\s*\d{2}/\d{2}/\d{4},0\.2\.17\.4\s*$")
+        # INF version bumped monotonically (>= 0.2.17.4) with generic naming
+        ver_match = re.search(
+            r"(?m)^DriverVer\s*=\s*\d{2}/\d{2}/\d{4},(\d+\.\d+\.\d+\.\d+)\s*$",
+            ane_inx,
+        )
+        self.assertIsNotNone(ver_match, "AppleAne.inx missing DriverVer")
+        ver_tuple = tuple(int(part) for part in ver_match.group(1).split("."))
+        self.assertGreaterEqual(ver_tuple, (0, 2, 17, 4))
         self.assertIn('ACPI\\AURAANE0', ane_inx)
         self.assertNotIn("T8142", ane_inx)
         self.assertNotIn("Apple M5", ane_inx)

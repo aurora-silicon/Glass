@@ -84,7 +84,9 @@ Provider = %ProviderName%
 ;   last one set in Windows is put back after a restart.
 ; 0.7.15.0: add diagnostic function SET_POWER_MODE (zETM low-power notice) for
 ;   AppleCpuFreqPep power budgets.
-DriverVer = 01/01/2027,0.7.15.0
+; 0.7.16.0: replaced while Windows runs, the driver goes on with the running SMC,
+;   which says HELLO only once.
+DriverVer = 01/01/2027,0.7.16.0
 CatalogFile = AppleSmcGpio.cat
 PnpLockdown = 1
 

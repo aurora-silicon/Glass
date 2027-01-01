@@ -22,11 +22,13 @@ typedef struct _POWER_BUDGET_CPUS {
 VOID PowerBudgetStart(const APPLE_CPUFREQ_SOC_PROFILE *Profile, const uint32_t *Ceiling, ULONG TargetMw,
                       const POWER_BUDGET_CPUS *Cpus);
 
+struct _APPLE_SMC_CLIENT;
+
 /*
- * One round. File NULL: the SMC is not open. Returns the milliseconds until the next one is due. New
- * keys are looked up when File differs from the last round's.
+ * One round. Smc NULL or closed: the SMC is not open. Returns the milliseconds until the next one is due.
+ * New keys are looked up when the SMC client opens a fresh session epoch.
  */
-ULONG PowerBudgetRun(PFILE_OBJECT File, PDEVICE_OBJECT Device, BOOLEAN LowPower);
+ULONG PowerBudgetRun(struct _APPLE_SMC_CLIENT *Smc, BOOLEAN LowPower);
 
 /* The readings stop for a while (display off, sleep): the next round starts afresh. */
 VOID PowerBudgetPause(VOID);
