@@ -38,6 +38,7 @@
 #include "AppleMcaDmaCore.h"
 #include "AppleMcaIoctl.h"
 #include "AppleMcaRenderCore.h"
+#include "AppleMcaSocCore.h"
 #include "AppleMcaSpeakerDspCore.h"
 #include "AppleMcaSgv2Core.h"
 #include "AppleAtspCore.h"
@@ -477,6 +478,9 @@ typedef struct _NTASI_MCA_ADAPTER {
     BOOLEAN             HardwareResourcesReady;
 
     ULONG               ClusterCount;
+    struct ntasi_mca_soc_inputs SocInputs;
+    struct ntasi_mca_soc_desc   Soc;
+    BOOLEAN             SocValidated;
     ULONG               PmgrWindowBaseOffset;
     BOOLEAN             PmgrWindowBaseFromAcpi;
     ULONG64             NcoRefHz;
@@ -885,19 +889,26 @@ VOID     AppleMcaAcxNotifyJackState(PNTASI_MCA_ADAPTER Adapter);
 VOID     AppleMcaAcxDeliverLocked(PNTASI_MCA_ADAPTER Adapter, const VOID *Frames,
                                   ULONG FrameCount);
 
-static __forceinline ULONG AppleMcaSpeakerSdzPin(PNTASI_MCA_ADAPTER Adapter)
+static __forceinline BOOLEAN AppleMcaGetSpeakerSdzPin(const NTASI_MCA_ADAPTER *Adapter,
+                                                      ULONG *OutPin)
 {
-    if (Adapter->IsT8103)
-        return NTASI_MCA_T8103_GPIO_SPEAKER_RESET;
-    if (Adapter->J316s)
-        return NTASI_MCA_J316S_GPIO_SPEAKER_SDZ;
-    if (Adapter->SpeakerSdzGpioFromAcpi)
-        return Adapter->SpeakerSdzGpio;
-    if (Adapter->IsT6031)
-        return NTASI_MCA_T6031_GPIO_SPEAKER_SDZ;
-    if (Adapter->IsT6030)
-        return NTASI_MCA_T6030_GPIO_SPEAKER_SDZ;
-    return NTASI_MCA_GPIO_SPEAKER_SDZ;
+    if (Adapter == NULL || OutPin == NULL || !Adapter->SocValidated ||
+        !Adapter->Soc.speaker_sdz_gpio_valid) {
+        return FALSE;
+    }
+    *OutPin = Adapter->Soc.speaker_sdz_gpio;
+    return TRUE;
+}
+
+static __forceinline NTSTATUS AppleMcaSetSpeakerSdz(PNTASI_MCA_ADAPTER Adapter,
+                                                    BOOLEAN High)
+{
+    ULONG pin = 0u;
+
+    if (!AppleMcaGetSpeakerSdzPin(Adapter, &pin)) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    return AppleMcaGpioSetOutput(Adapter, pin, High);
 }
 
 /* ---- AppleMcaAudio.c: KMDF plumbing ------------------------------------ */

@@ -59,9 +59,9 @@ ULONG64 AppleMcaSafetyNow(VOID)
     return (ULONG64)KeQueryInterruptTime();
 }
 
-static ULONG AppleMcaSafetyResetPin(PNTASI_MCA_ADAPTER Adapter)
+static NTSTATUS AppleMcaSafetyPullResetLow(PNTASI_MCA_ADAPTER Adapter)
 {
-    return AppleMcaSpeakerSdzPin(Adapter);
+    return AppleMcaSetSpeakerSdz(Adapter, FALSE);
 }
 
 static unsigned int AppleMcaSafetySpeakerCount(PNTASI_MCA_ADAPTER Adapter)
@@ -171,8 +171,7 @@ static VOID AppleMcaSafetyHardCutoffLocked(PNTASI_MCA_ADAPTER Adapter,
     }
     ntasi_sgv2_on_hard_fault(&Adapter->Sgv2);
     AppleMcaDmaDisconnectRenderPortLocked(Adapter);
-    Adapter->AmpGroupOff = NT_SUCCESS(
-        AppleMcaGpioSetOutput(Adapter, AppleMcaSafetyResetPin(Adapter), FALSE));
+    Adapter->AmpGroupOff = NT_SUCCESS(AppleMcaSafetyPullResetLow(Adapter));
     Adapter->Telemetry.AmpsOutputActive = FALSE;
     Adapter->RenderPermitted = FALSE;
     Adapter->Telemetry.RenderPermitted = FALSE;
@@ -670,7 +669,7 @@ VOID AppleMcaSafetyStop(PNTASI_MCA_ADAPTER Adapter)
         (VOID)AppleMcaAmpMuteLocked(Adapter);
         AppleMcaDmaDisconnectRenderPortLocked(Adapter);
         AppleMcaSafetyApplyLocked(Adapter);
-        (VOID)AppleMcaGpioSetOutput(Adapter, AppleMcaSafetyResetPin(Adapter), FALSE);
+        (VOID)AppleMcaSafetyPullResetLow(Adapter);
     }
     WdfSpinLockRelease(Adapter->HwLock);
 }

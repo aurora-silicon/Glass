@@ -626,7 +626,7 @@ NTSTATUS AppleAopEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
     if (adapter->IsT8152) {
         AppleAopT8152D0Entry(adapter, PreviousState);
     } else if (adapter->IsT6030) {
-        AppleAopT6030D0Entry(adapter);
+        AppleAopT6030D0Entry(adapter, PreviousState);
     } else if (PreviousState == WdfPowerDeviceD3 &&
                adapter->HardwareReady &&
                adapter->BootPolicy != NTASI_AOP_BOOT_POLICY_PROBE_ONLY) {
@@ -652,7 +652,7 @@ NTSTATUS AppleAopEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     }
 
     if (adapter->IsT6030) {
-        AppleAopT6030D0Exit(adapter);
+        AppleAopT6030D0Exit(adapter, hibernating);
         return STATUS_SUCCESS;
     }
 

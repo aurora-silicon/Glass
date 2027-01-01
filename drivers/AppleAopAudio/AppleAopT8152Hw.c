@@ -2622,6 +2622,10 @@ static VOID T8152ReadAdtIdentity(PNTASI_AOP_T8152_STATE State)
         else
             RtlCopyMemory(State->AdtBoard, "j813\0\0\0\0", NTASI_SGV2_BOARD_MAX);
         State->AdtBoardValid = TRUE;
+    } else if (!State->AdtBoardValid && State->Prof.Board == NtasiAopBoardJ804 &&
+               State->HandoffValid && State->Handoff.ext_magic == 0u) {
+        RtlCopyMemory(State->AdtBoard, "j804\0\0\0\0", NTASI_SGV2_BOARD_MAX);
+        State->AdtBoardValid = TRUE;
     }
 }
 
@@ -4180,14 +4184,15 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
             break;
         }
 
-        /* Acquire BOTH TX1 (spkr) and RX1 (sense) atomically on admac_base_ns! */
+        /* Acquire TX (spkr) and, when in-kernel sense is enabled, RX (sense) atomically on admac_base_ns! */
         WdfSpinLockAcquire(State->DmaLock);
         if (!T8152ArbAcquire(State, State->Prof.ChSpkr)) {
             WdfSpinLockRelease(State->DmaLock);
             status = STATUS_DEVICE_BUSY;
             break;
         }
-        if (!T8152ArbAcquire(State, State->Prof.ChSense)) {
+        if (State->Prof.SenseFeedsSupervisor &&
+            !T8152ArbAcquire(State, State->Prof.ChSense)) {
             T8152ArbRelease(State, State->Prof.ChSpkr);
             WdfSpinLockRelease(State->DmaLock);
             status = STATUS_DEVICE_BUSY;
@@ -4207,14 +4212,17 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
             goto fail_spkr;
         }
 
-        /* 1. Start sense RX1 + zero-filled speaker TX1 BEFORE 'pwrd' (matches macOS/Linux). */
-        RtlZeroMemory(State->ChSense.RingVa, State->ChSense.PeriodBytes * State->ChSense.Periods);
+        /* 1. Start sense RX (when used) + zero-filled speaker TX BEFORE 'pwrd' (matches macOS/Linux). */
+        if (State->Prof.SenseFeedsSupervisor)
+            RtlZeroMemory(State->ChSense.RingVa, State->ChSense.PeriodBytes * State->ChSense.Periods);
         RtlZeroMemory(State->ChSpkr.RingVa, State->ChSpkr.PeriodBytes * State->ChSpkr.Periods);
         WdfSpinLockAcquire(State->DmaLock);
-        status = T8152AdmacStartChannel(State, &State->ChSense);
+        status = STATUS_SUCCESS;
+        if (State->Prof.SenseFeedsSupervisor)
+            status = T8152AdmacStartChannel(State, &State->ChSense);
         if (NT_SUCCESS(status)) {
             status = T8152AdmacStartChannel(State, &State->ChSpkr);
-            if (!NT_SUCCESS(status))
+            if (!NT_SUCCESS(status) && State->Prof.SenseFeedsSupervisor)
                 T8152AdmacStopChannel(State, &State->ChSense);
         }
         WdfSpinLockRelease(State->DmaLock);
@@ -4317,13 +4325,15 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
     fail_spkr_sense:
         WdfSpinLockAcquire(State->DmaLock);
         T8152AdmacStopChannel(State, &State->ChSpkr);
-        T8152AdmacStopChannel(State, &State->ChSense);
+        if (State->Prof.SenseFeedsSupervisor)
+            T8152AdmacStopChannel(State, &State->ChSense);
         WdfSpinLockRelease(State->DmaLock);
     fail_spkr_mca:
         T8152McaDown(State);
     fail_spkr:
         WdfSpinLockAcquire(State->DmaLock);
-        T8152ArbRelease(State, State->Prof.ChSense);
+        if (State->Prof.SenseFeedsSupervisor)
+            T8152ArbRelease(State, State->Prof.ChSense);
         T8152ArbRelease(State, State->Prof.ChSpkr);
         WdfSpinLockRelease(State->DmaLock);
         break;
@@ -4430,8 +4440,10 @@ VOID AppleAopT8152StreamStop(PNTASI_AOP_T8152_STATE State,
 
         WdfSpinLockAcquire(State->DmaLock);
         T8152AdmacStopChannel(State, &State->ChSpkr);
-        T8152AdmacStopChannel(State, &State->ChSense);
-        T8152ArbRelease(State, State->Prof.ChSense);
+        if (State->Prof.SenseFeedsSupervisor) {
+            T8152AdmacStopChannel(State, &State->ChSense);
+            T8152ArbRelease(State, State->Prof.ChSense);
+        }
         T8152ArbRelease(State, State->Prof.ChSpkr);
         WdfSpinLockRelease(State->DmaLock);
 
@@ -4786,8 +4798,9 @@ static NTSTATUS T8152PrepareFirmwareMemory(PNTASI_AOP_T8152_STATE st)
     /* Initialize DMA channel descriptors. */
     if (st->Prof.Board == NtasiAopBoardJ813) {
         /* Linux t8152_aop_audio / apple-admac: hpai a plain 32-bit word stream,
-         * jack 2 x 32 (window 2) / 1 x 32, speakers 4 x 32 (window 4), sense
-         * 8 x 16 (window 4). The leap-s stream may sit at its own DVA. */
+         * jack 2 x 32 (window 2) / 1 x 32, speakers 4 x 32 (window 4 on 4-amp
+         * J813; window 0 plain word stream on 6-amp J815/J704). Skip ChSense
+         * when SenseFeedsSupervisor is FALSE (J813/J815/J704 use speakerguardd v2). */
         T8152InitChannelDesc(&st->ChHpai, st->Mapped[NTASI_T8152_RES_ADMAC_LEAP_S],
                              FALSE, FALSE, NTASI_T8142_CH_HPAI_RX, NTASI_T8142_BLOCK_HPAI,
                              ntasi_t8142_admac_bus_width(4u, 0u), st->ArenaVa,
@@ -4795,14 +4808,20 @@ static NTSTATUS T8152PrepareFirmwareMemory(PNTASI_AOP_T8152_STATE st)
                              NTASI_T8152_ARENA_HPAI_OFF, NTASI_T8152_HPAI_PERIOD_FRAMES * 12u);
         T8152InitChannelDesc(&st->ChSpkr, st->Mapped[NTASI_T8152_RES_ADMAC_BASE_NS],
                              TRUE, TRUE, NTASI_T8142_CH_SPKR_TX, NTASI_T8142_BLOCK_SPKR,
-                             ntasi_t8142_admac_bus_width(4u, 4u), st->ArenaVa,
+                             ntasi_t8142_admac_bus_width(
+                                 4u, ntasi_t8142_admac_frame_words(st->Prof.SpkrSlots)),
+                             st->ArenaVa,
                              st->Handoff.dva_sid0_base, NTASI_T8152_ARENA_SPKR_OFF,
                              NTASI_T8152_SPKR_PERIOD_FRAMES * st->Prof.SpkrFrameBytes);
-        T8152InitChannelDesc(&st->ChSense, st->Mapped[NTASI_T8152_RES_ADMAC_BASE_NS],
-                             TRUE, FALSE, NTASI_T8142_CH_SENSE_RX, NTASI_T8142_BLOCK_SENSE,
-                             ntasi_t8142_admac_bus_width(2u, 4u), st->ArenaVa,
-                             st->Handoff.dva_sid0_base, NTASI_T8152_ARENA_SENSE_OFF,
-                             NTASI_T8152_SENSE_PERIOD_FRAMES * st->Prof.SenseFrameBytes);
+        if (st->Prof.SenseFeedsSupervisor) {
+            T8152InitChannelDesc(&st->ChSense, st->Mapped[NTASI_T8152_RES_ADMAC_BASE_NS],
+                                 TRUE, FALSE, NTASI_T8142_CH_SENSE_RX, NTASI_T8142_BLOCK_SENSE,
+                                 ntasi_t8142_admac_bus_width(2u, 4u), st->ArenaVa,
+                                 st->Handoff.dva_sid0_base, NTASI_T8152_ARENA_SENSE_OFF,
+                                 NTASI_T8152_SENSE_PERIOD_FRAMES * st->Prof.SenseFrameBytes);
+            st->ChSense.WordBytes = 2u;
+            st->ChSense.InFlight = NTASI_T8152_RING_PERIODS;
+        }
         T8152InitChannelDesc(&st->ChCout, st->Mapped[NTASI_T8152_RES_ADMAC_BASE_NS],
                              TRUE, TRUE, NTASI_T8142_CH_COUT_TX, NTASI_T8142_BLOCK_COUT,
                              ntasi_t8142_admac_bus_width(4u, 2u), st->ArenaVa,
@@ -4815,8 +4834,6 @@ static NTSTATUS T8152PrepareFirmwareMemory(PNTASI_AOP_T8152_STATE st)
                              NTASI_T8152_CIN_PERIOD_FRAMES * 4u);
         st->ChHpai.WordBytes = 4u;
         st->ChSpkr.WordBytes = 4u;
-        st->ChSense.WordBytes = 2u;
-        st->ChSense.InFlight = NTASI_T8152_RING_PERIODS;
         st->ChCout.WordBytes = 4u;
         st->ChCin.WordBytes = 4u;
     } else {
@@ -5543,13 +5560,15 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
     if (!NT_SUCCESS(status))
         goto fail;
 
-    st->SenseStaging = (INT16 *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED,
-        (SIZE_T)NTASI_T8152_SENSE_BLOCK_FRAMES * 12u * sizeof(INT16),
-        NTASI_T8152_POOL_TAG);
-    if (st->SenseStaging == NULL) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-        goto fail;
+    if (st->Prof.SenseFeedsSupervisor) {
+        st->SenseStaging = (INT16 *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED,
+            (SIZE_T)NTASI_T8152_SENSE_BLOCK_FRAMES * 12u * sizeof(INT16),
+            NTASI_T8152_POOL_TAG);
+        if (st->SenseStaging == NULL) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            goto fail;
+        }
     }
 
     /* Initialize fail-closed speakerguardd v2 state before opening rundown so

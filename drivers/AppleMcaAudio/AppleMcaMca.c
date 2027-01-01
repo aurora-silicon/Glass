@@ -58,14 +58,10 @@ NTSTATUS AppleMcaNcoSetRate(PNTASI_MCA_ADAPTER Adapter, ULONG Channel, ULONG64 R
     if (chan_off + NTASI_NCO_CHANNEL_REGSIZE > Adapter->MappedLength[NTASI_MCA_RES_NCO])
         return STATUS_INVALID_PARAMETER;
 
-    {
-        ULONG64 ref_hz = Adapter->IsT8103
-                             ? NTASI_NCO_T8103_REF_HZ
-                             : ((Adapter->NcoRefHz != 0u) ? Adapter->NcoRefHz
-                                                          : NTASI_NCO_J414S_REF_HZ);
-
-        rc = ntasi_nco_compute_rate_regs(&Adapter->NcoTables, ref_hz, Rate, &regs);
-    }
+    if (!Adapter->SocValidated || Adapter->Soc.nco_ref_hz == 0u)
+        return STATUS_NOT_SUPPORTED;
+    rc = ntasi_nco_compute_rate_regs(&Adapter->NcoTables, Adapter->Soc.nco_ref_hz,
+                                     Rate, &regs);
     if (rc != NTASI_NCO_OK)
         return STATUS_NOT_SUPPORTED;
 
@@ -114,39 +110,9 @@ VOID AppleMcaNcoDisable(PNTASI_MCA_ADAPTER Adapter, ULONG Channel)
 
 static ULONG AppleMcaPsForCluster(PNTASI_MCA_ADAPTER Adapter, ULONG Cluster)
 {
-    if (Adapter->IsT8103) {
-        switch (Cluster) {
-        case 0: return NTASI_MCA_T8103_PS_MCA0;
-        case 1: return NTASI_MCA_T8103_PS_MCA1;
-        case 2: return NTASI_MCA_T8103_PS_MCA2;
-        case 3: return NTASI_MCA_T8103_PS_MCA3;
-        default: return 0;
-        }
-    }
-    if (Adapter->J316s)
-        return Cluster < 3u ? NTASI_MCA_J316S_PS_MCA0 + Cluster * 8u : 0;
-    if (Adapter->IsT6031) {
-        switch (Cluster) {
-        case 0: return NTASI_MCA_T6031_PS_MCA0;
-        case 1: return NTASI_MCA_T6031_PS_MCA1;
-        case 2: return NTASI_MCA_T6031_PS_MCA2;
-        default: return 0;
-        }
-    }
-    if (Adapter->IsT6030) {
-        switch (Cluster) {
-        case 0: return NTASI_MCA_T6030_PS_MCA0;
-        case 1: return NTASI_MCA_T6030_PS_MCA1;
-        case 2: return NTASI_MCA_T6030_PS_MCA2;
-        default: return 0;
-        }
-    }
-    switch (Cluster) {
-    case 0: return NTASI_MCA_PS_MCA0;
-    case 1: return NTASI_MCA_PS_MCA1;
-    case 2: return NTASI_MCA_PS_MCA2;
-    default: return 0;
-    }
+    if (!Adapter->SocValidated)
+        return 0u;
+    return ntasi_mca_soc_ps_for_cluster(&Adapter->Soc, Cluster);
 }
 
 /*

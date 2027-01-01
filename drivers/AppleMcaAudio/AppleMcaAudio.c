@@ -410,6 +410,10 @@ static NTSTATUS AppleMcaReadAcpiProfile(PNTASI_MCA_ADAPTER Adapter)
     Adapter->AcpiRenderOptIn = FALSE;
     Adapter->AcpiSharedSpeakerResources = FALSE;
     Adapter->J316s = FALSE;
+    Adapter->AcpiSocId = 0u;
+    Adapter->SocValidated = FALSE;
+    RtlZeroMemory(&Adapter->SocInputs, sizeof(Adapter->SocInputs));
+    RtlZeroMemory(&Adapter->Soc, sizeof(Adapter->Soc));
     Adapter->PmgrWindowBaseOffset = NTASI_MCA_PMGR_WINDOW_OFFSET;
     Adapter->PmgrWindowBaseFromAcpi = FALSE;
     Adapter->SpeakerSdzGpio = 0u;
@@ -459,6 +463,8 @@ static NTSTATUS AppleMcaReadAcpiProfile(PNTASI_MCA_ADAPTER Adapter)
                                       &dsd_u32) == NTASI_AGX_DSD_OK) {
         Adapter->PmgrWindowBaseOffset = dsd_u32;
         Adapter->PmgrWindowBaseFromAcpi = TRUE;
+        Adapter->SocInputs.pmgr_window_base = dsd_u32;
+        Adapter->SocInputs.pmgr_window_base_present = true;
     }
     shared = AppleMcaAcpiProperty(output, "ntasp,mca-shared-resources");
     Adapter->AcpiSharedSpeakerResources = (shared == 1u) ? TRUE : FALSE;
@@ -468,12 +474,14 @@ static NTSTATUS AppleMcaReadAcpiProfile(PNTASI_MCA_ADAPTER Adapter)
                                       &dsd_u32) == NTASI_AGX_DSD_OK &&
         dsd_u32 != 0u) {
         Adapter->NcoRefHz = dsd_u32;
+        Adapter->SocInputs.nco_ref_hz = dsd_u32;
     }
 
     if (ntasi_agx_dsd_parse_named_u32(output->Argument, arg_bytes, output->Count,
                                       "ntasp,mca-soc",
                                       &dsd_u32) == NTASI_AGX_DSD_OK) {
         Adapter->AcpiSocId = dsd_u32;
+        Adapter->SocInputs.acpi_mca_soc_id = dsd_u32;
     }
 
     if (ntasi_agx_dsd_parse_named_u32(output->Argument, arg_bytes, output->Count,
@@ -481,6 +489,8 @@ static NTSTATUS AppleMcaReadAcpiProfile(PNTASI_MCA_ADAPTER Adapter)
                                       &dsd_u32) == NTASI_AGX_DSD_OK) {
         Adapter->SpeakerSdzGpio = dsd_u32;
         Adapter->SpeakerSdzGpioFromAcpi = TRUE;
+        Adapter->SocInputs.speaker_sdz_gpio = dsd_u32;
+        Adapter->SocInputs.speaker_sdz_gpio_present = true;
     }
 
     if (ntasi_agx_dsd_parse_named_u32(output->Argument, arg_bytes, output->Count,
@@ -488,6 +498,8 @@ static NTSTATUS AppleMcaReadAcpiProfile(PNTASI_MCA_ADAPTER Adapter)
                                       &dsd_u32) == NTASI_AGX_DSD_OK) {
         Adapter->JackResetNubGpio = dsd_u32;
         Adapter->JackResetNubGpioFromAcpi = TRUE;
+        Adapter->SocInputs.jack_reset_nub_gpio = dsd_u32;
+        Adapter->SocInputs.jack_reset_nub_gpio_present = true;
     }
 
     if (ntasi_agx_dsd_parse_named_u32(output->Argument, arg_bytes, output->Count,
@@ -497,10 +509,56 @@ static NTSTATUS AppleMcaReadAcpiProfile(PNTASI_MCA_ADAPTER Adapter)
         Adapter->AdmacIrqIndex = dsd_u32;
     }
 
+    /* Optional explicit full hardware descriptor properties from ACPI _DSD
+     * so additional SoCs can be described explicitly without any fallback. */
+    if (ntasi_agx_dsd_parse_named_u32(output->Argument, arg_bytes, output->Count,
+                                      "ntasp,mca-dart-kind", &dsd_u32) == NTASI_AGX_DSD_OK)
+        Adapter->SocInputs.dsd_dart_kind = dsd_u32;
+    if (ntasi_agx_dsd_parse_named_u32(output->Argument, arg_bytes, output->Count,
+                                      "ntasp,mca-dart-bank-count", &dsd_u32) == NTASI_AGX_DSD_OK)
+        Adapter->SocInputs.dsd_dart_bank_count = dsd_u32;
+    if (ntasi_agx_dsd_parse_named_u32(output->Argument, arg_bytes, output->Count,
+                                      "ntasp,mca-dart-bank-stride", &dsd_u32) == NTASI_AGX_DSD_OK)
+        Adapter->SocInputs.dsd_dart_bank_stride = dsd_u32;
+    if (ntasi_agx_dsd_parse_named_u32(output->Argument, arg_bytes, output->Count,
+                                      "ntasp,mca-ps-sio", &dsd_u32) == NTASI_AGX_DSD_OK)
+        Adapter->SocInputs.dsd_ps_sio = dsd_u32;
+    if (ntasi_agx_dsd_parse_named_u32(output->Argument, arg_bytes, output->Count,
+                                      "ntasp,mca-ps-audio-p", &dsd_u32) == NTASI_AGX_DSD_OK)
+        Adapter->SocInputs.dsd_ps_audio_p = dsd_u32;
+    if (ntasi_agx_dsd_parse_named_u32(output->Argument, arg_bytes, output->Count,
+                                      "ntasp,mca-ps-sio-adma", &dsd_u32) == NTASI_AGX_DSD_OK)
+        Adapter->SocInputs.dsd_ps_sio_adma = dsd_u32;
+    if (ntasi_agx_dsd_parse_named_u32(output->Argument, arg_bytes, output->Count,
+                                      "ntasp,mca-ps-i2c1", &dsd_u32) == NTASI_AGX_DSD_OK)
+        Adapter->SocInputs.dsd_ps_i2c1 = dsd_u32;
+    if (ntasi_agx_dsd_parse_named_u32(output->Argument, arg_bytes, output->Count,
+                                      "ntasp,mca-ps-i2c2", &dsd_u32) == NTASI_AGX_DSD_OK)
+        Adapter->SocInputs.dsd_ps_i2c2 = dsd_u32;
+    if (ntasi_agx_dsd_parse_named_u32(output->Argument, arg_bytes, output->Count,
+                                      "ntasp,mca-ps-i2c3", &dsd_u32) == NTASI_AGX_DSD_OK)
+        Adapter->SocInputs.dsd_ps_i2c3 = dsd_u32;
+    if (ntasi_agx_dsd_parse_named_u32(output->Argument, arg_bytes, output->Count,
+                                      "ntasp,mca-ps-mca0", &dsd_u32) == NTASI_AGX_DSD_OK)
+        Adapter->SocInputs.dsd_ps_mca[0] = dsd_u32;
+    if (ntasi_agx_dsd_parse_named_u32(output->Argument, arg_bytes, output->Count,
+                                      "ntasp,mca-ps-mca1", &dsd_u32) == NTASI_AGX_DSD_OK)
+        Adapter->SocInputs.dsd_ps_mca[1] = dsd_u32;
+    if (ntasi_agx_dsd_parse_named_u32(output->Argument, arg_bytes, output->Count,
+                                      "ntasp,mca-ps-mca2", &dsd_u32) == NTASI_AGX_DSD_OK)
+        Adapter->SocInputs.dsd_ps_mca[2] = dsd_u32;
+    if (ntasi_agx_dsd_parse_named_u32(output->Argument, arg_bytes, output->Count,
+                                      "ntasp,mca-ps-mca3", &dsd_u32) == NTASI_AGX_DSD_OK)
+        Adapter->SocInputs.dsd_ps_mca[3] = dsd_u32;
+
     soc = AppleMcaAcpiProperty(output, "ntasp,audio-soc-id");
-    if (soc == NTASI_MCA_J316S_SOC) {
-        if (AppleMcaAcpiProperty(output, "ntasp,mca-shared-gpio-version") != 1u ||
-            AppleMcaAcpiProperty(output, "ntasp,mca-ap-gpio-low") != (ULONG)J316S_AP_GPIO_BASE ||
+    Adapter->SocInputs.acpi_audio_soc_id = soc;
+    if (soc != 0u && Adapter->AcpiSocId == 0u)
+        Adapter->AcpiSocId = soc;
+
+    if (soc == NTASI_MCA_J316S_SOC &&
+        AppleMcaAcpiProperty(output, "ntasp,mca-shared-gpio-version") == 1u) {
+        if (AppleMcaAcpiProperty(output, "ntasp,mca-ap-gpio-low") != (ULONG)J316S_AP_GPIO_BASE ||
             AppleMcaAcpiProperty(output, "ntasp,mca-ap-gpio-high") != (ULONG)(J316S_AP_GPIO_BASE >> 32) ||
             AppleMcaAcpiProperty(output, "ntasp,mca-nub-gpio-low") != (ULONG)J316S_NUB_GPIO_BASE ||
             AppleMcaAcpiProperty(output, "ntasp,mca-nub-gpio-high") != (ULONG)(J316S_NUB_GPIO_BASE >> 32) ||
@@ -528,15 +586,9 @@ static NTSTATUS AppleMcaReadAcpiProfile(PNTASI_MCA_ADAPTER Adapter)
             AppleMcaAcpiProperty(output, "ntasp,admac-channel-jack-capture") !=
                 ntasi_mca_j414s_capture[NTASI_MCA_CAPTURE_MIC].admac_channel)
             return STATUS_DEVICE_CONFIGURATION_ERROR;
+        Adapter->SocInputs.j316s_contract_valid = true;
         Adapter->J316s = TRUE;
         Adapter->PmgrWindowBaseOffset = 0u;
-    } else if (soc != 0 && soc != 0x6001u && soc != 0x6002u &&
-               soc != 0x6020u && soc != 0x6021u && soc != 0x6022u &&
-               soc != 0x6030u && soc != 0x6031u && soc != 0x6032u &&
-               soc != 0x6034u && soc != 0x6040u && soc != 0x6041u &&
-               soc != 0x8103u && soc != 0x8112u && soc != 0x8122u &&
-               soc != 0x8132u) {
-        return STATUS_NOT_SUPPORTED;
     } else {
         Adapter->AcpiRenderOptIn =
             (BOOLEAN)(AppleMcaAcpiProperty(output, "ntasp,mca-allow-render") == 1u);
@@ -1388,26 +1440,35 @@ static NTSTATUS AppleMcaIdentifyResources(PNTASI_MCA_ADAPTER Adapter)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
     AppleMcaReadAdtIdentity(Adapter);
+    Adapter->SocInputs.adt_chip_id = Adapter->AdtChipId;
+    Adapter->SocInputs.cluster_count = Adapter->ClusterCount;
+
     {
-        BOOLEAN knownNonT8103Soc =
-            (Adapter->AcpiSocId != 0u && Adapter->AcpiSocId != 0x8103u) ||
-            (Adapter->AdtChipId != 0u && Adapter->AdtChipId != 0x8103u);
-        Adapter->IsT8103 = (!Adapter->J316s &&
-                            (Adapter->AcpiSocId == 0x8103u ||
-                             Adapter->AdtChipId == 0x8103u ||
-                             (!knownNonT8103Soc && Adapter->ClusterCount == 6u)))
-                               ? TRUE : FALSE;
+        int socRc = ntasi_mca_soc_resolve(&Adapter->SocInputs, &Adapter->Soc);
+        if (socRc == NTASI_MCA_SOC_ERR_CONFLICT) {
+            Adapter->SocValidated = FALSE;
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        if (socRc != NTASI_MCA_SOC_OK) {
+            Adapter->SocValidated = FALSE;
+            return STATUS_NOT_SUPPORTED;
+        }
     }
-    Adapter->IsT6030 = (!Adapter->J316s && !Adapter->IsT8103 &&
-                         (Adapter->AcpiSocId == 0x6030u ||
-                          Adapter->AdtChipId == 0x6030u))
-                           ? TRUE : FALSE;
-    Adapter->IsT6031 = (!Adapter->J316s && !Adapter->IsT8103 && !Adapter->IsT6030 &&
-                         (Adapter->AcpiSocId == 0x6031u ||
-                          Adapter->AdtChipId == 0x6031u ||
-                          Adapter->AcpiSocId == 0x6034u ||
-                          Adapter->AdtChipId == 0x6034u))
-                           ? TRUE : FALSE;
+
+    Adapter->SocValidated = TRUE;
+    Adapter->IsT8103 = Adapter->Soc.is_t8103 ? TRUE : FALSE;
+    Adapter->J316s = Adapter->Soc.is_j316s ? TRUE : FALSE;
+    Adapter->IsT6030 = Adapter->Soc.is_t6030 ? TRUE : FALSE;
+    Adapter->IsT6031 = Adapter->Soc.is_t6031 ? TRUE : FALSE;
+    Adapter->PmgrWindowBaseOffset = Adapter->Soc.pmgr_window_base_offset;
+    Adapter->NcoRefHz = Adapter->Soc.nco_ref_hz;
+    Adapter->SpeakerSdzGpio = Adapter->Soc.speaker_sdz_gpio_valid
+                                  ? Adapter->Soc.speaker_sdz_gpio
+                                  : 0u;
+    Adapter->JackResetNubGpio = Adapter->Soc.jack_reset_nub_gpio_valid
+                                    ? Adapter->Soc.jack_reset_nub_gpio
+                                    : 0u;
+
     Adapter->Tas2764Amps = NULL;
     Adapter->Tas2764AmpCount = 0u;
     Adapter->SpeakerBoardVerified = FALSE;
@@ -1421,25 +1482,6 @@ static NTSTATUS AppleMcaIdentifyResources(PNTASI_MCA_ADAPTER Adapter)
             Adapter->Tas2764AmpCount = (ULONG)boardAmpCount;
             Adapter->SpeakerBoardVerified = TRUE;
         }
-    }
-    if (Adapter->IsT6030) {
-        if (!Adapter->PmgrWindowBaseFromAcpi)
-            Adapter->PmgrWindowBaseOffset = NTASI_MCA_T6030_PMGR_WINDOW_OFFSET;
-        /* Guard against older J514s SSDTs carrying the J414s 1068 MHz value;
-         * T6030 NCO reference clock is 900 MHz. */
-        if (Adapter->NcoRefHz == 0u ||
-            Adapter->NcoRefHz == NTASI_NCO_J414S_REF_HZ) {
-            Adapter->NcoRefHz = NTASI_MCA_T6030_NCO_REF_HZ;
-        }
-    } else if (Adapter->IsT6031) {
-        if (!Adapter->PmgrWindowBaseFromAcpi)
-            Adapter->PmgrWindowBaseOffset = NTASI_MCA_T6031_PMGR_WINDOW_OFFSET;
-        if (Adapter->NcoRefHz == 0u ||
-            Adapter->NcoRefHz == NTASI_NCO_J414S_REF_HZ) {
-            Adapter->NcoRefHz = NTASI_MCA_T6031_NCO_REF_HZ;
-        }
-    } else if (!Adapter->IsT8103 && Adapter->NcoRefHz == 0u) {
-        Adapter->NcoRefHz = NTASI_MCA_NCO_REF_HZ;
     }
     /* The old J313 SSDT supplied adjacent placeholder pages. Require the
      * corrected table and the corresponding shared, translated apertures. */
@@ -1632,7 +1674,7 @@ static NTSTATUS AppleMcaBringUpHardware(PNTASI_MCA_ADAPTER adapter)
          * never assume a fallback board or probe unknown speaker amplifiers.
          * Keep speaker SDZ LOW while leaving non-speaker (jack/mic) paths usable.
          */
-        (VOID)AppleMcaGpioSetOutput(adapter, AppleMcaSpeakerSdzPin(adapter), FALSE);
+        (VOID)AppleMcaSetSpeakerSdz(adapter, FALSE);
         WdfSpinLockAcquire(adapter->HwLock);
         adapter->AmpGroupOff = TRUE;
         adapter->HardwareReady = TRUE;

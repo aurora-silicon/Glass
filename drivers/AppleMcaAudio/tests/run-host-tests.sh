@@ -72,6 +72,7 @@ build_and_run "$compiler" tas2764  AppleTas2764Core.c  AppleTas2764CoreTests.c
 build_and_run "$compiler" tas5770  AppleTas5770Core.c  AppleTas5770CoreTests.c
 build_and_run "$compiler" cs42l84  AppleCs42l84Core.c  AppleCs42l84CoreTests.c
 build_and_run "$compiler" sgv2     AppleMcaSgv2Core.c AppleMcaSgv2CoreTests.c
+build_and_run "$compiler" mcasoc   AppleMcaSocCore.c  AppleMcaSocCoreTests.c
 build_and_run_spksafe "$compiler" spksafe
 build_and_run_spksafe "$compiler" spksafe-authorised -DNTASI_SPKSAFE_OUTPUT_AUTHORISED=1
 build_and_run_multi "$compiler" atsp \
@@ -105,6 +106,7 @@ if command -v clang >/dev/null 2>&1; then
     build_and_run clang tas5770-sanitize AppleTas5770Core.c AppleTas5770CoreTests.c $san
     build_and_run clang cs42l84-sanitize AppleCs42l84Core.c AppleCs42l84CoreTests.c $san
     build_and_run clang sgv2-sanitize    AppleMcaSgv2Core.c AppleMcaSgv2CoreTests.c $san
+    build_and_run clang mcasoc-sanitize  AppleMcaSocCore.c  AppleMcaSocCoreTests.c  $san
     build_and_run_spksafe clang spksafe-sanitize $san
     build_and_run_spksafe clang spksafe-authorised-sanitize $san -DNTASI_SPKSAFE_OUTPUT_AUTHORISED=1
     build_and_run_multi clang atsp-sanitize \
