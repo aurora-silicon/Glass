@@ -13,6 +13,7 @@ typedef struct _MEMORY_FLOOR_CPUS {
     ULONG (*ClusterOfCpu)(ULONG Cpu);           /* MAXULONG: not registered */
     ULONG (*LevelPct)(ULONG Cluster);
     BOOLEAN (*LowPower)(VOID);
+    VOID (*AneWorks)(BOOLEAN Working);          /* <= DISPATCH_LEVEL */
 } MEMORY_FLOOR_CPUS;
 
 struct _APPLE_MEMORY_FLOOR_DESC;
@@ -26,6 +27,12 @@ BOOLEAN MemoryFloorArm(VOID);
 /* Any IRQL, from the CPU that goes idle and comes back. */
 VOID MemoryFloorIdleEnter(ULONG Cpu);
 VOID MemoryFloorIdleExit(ULONG Cpu);
+/* Generic timer ticks this CPU was idle since the boot, up to Now. */
+ULONG64 MemoryFloorIdleTicks(ULONG Cpu, ULONG64 Now);
+
+/* The GPU's side of the power budgets: does its driver follow a cap, does it work now. */
+VOID MemoryFloorGpu(PBOOLEAN TakesCap, PBOOLEAN Works);
+VOID MemoryFloorSetGpuPowerCap(ULONG Mw);       /* 0: none */
 
 /* <= DISPATCH_LEVEL. */
 VOID MemoryFloorRising(ULONG Cluster);          /* Windows raised this cluster's clock */

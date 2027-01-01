@@ -24,6 +24,8 @@ build_and_run "$compiler" soc-sleep-gate AppleSocSleepGateCore.c AppleSocSleepGa
 build_and_run "$compiler" soc-sleep-member AppleSocSleepGateCore.c AppleSocSleepMemberTests.c
 build_and_run "$compiler" cpufreq-core AppleCpuFreqCore.c AppleCpuFreqCoreTests.c \
     -I"$root" -I"$root/../../common/adt" "$root/AppleMemoryFloorCore.c"
+build_and_run "$compiler" power-budget ApplePowerBudgetCore.c ApplePowerBudgetCoreTests.c \
+    -I"$root" -I"$root/../../common/adt" "$root/AppleCpuFreqCore.c" "$root/AppleMemoryFloorCore.c"
 
 if command -v clang >/dev/null 2>&1; then
     build_and_run clang soc-sleep-gate-sanitize AppleSocSleepGateCore.c \
@@ -33,4 +35,7 @@ if command -v clang >/dev/null 2>&1; then
     build_and_run clang cpufreq-core-sanitize AppleCpuFreqCore.c \
         AppleCpuFreqCoreTests.c -I"$root" -I"$root/../../common/adt" \
         "$root/AppleMemoryFloorCore.c" -fsanitize=address,undefined
+    build_and_run clang power-budget-sanitize ApplePowerBudgetCore.c \
+        ApplePowerBudgetCoreTests.c -I"$root" -I"$root/../../common/adt" \
+        "$root/AppleCpuFreqCore.c" "$root/AppleMemoryFloorCore.c" -fsanitize=address,undefined
 fi

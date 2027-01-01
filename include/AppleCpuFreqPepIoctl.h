@@ -88,3 +88,46 @@ typedef struct _APPLE_CPUFREQ_MEMORY_FLOOR_STATUS {
     ULONG GpuPermille;
     ULONGLONG StateMs[2][8];     /* Time per rail and state */
 } APPLE_CPUFREQ_MEMORY_FLOOR_STATUS;
+
+/* The power budgets (ApplePowerBudgetCore.h): Low Power Mode and a charger that is too weak. */
+#define IOCTL_APPLE_CPUFREQ_POWER_BUDGET_STATUS \
+    CTL_CODE(APPLE_CPUFREQ_DEVICE_TYPE, 0x802u, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define APPLE_CPUFREQ_POWER_BUDGET_STATUS_VERSION 1u
+
+/* AdapterKeys */
+#define APPLE_POWER_BUDGET_KEYS_UNKNOWN 0u   /* the SMC was not asked yet, or did not answer */
+#define APPLE_POWER_BUDGET_KEYS_THERE   1u
+#define APPLE_POWER_BUDGET_KEYS_MISSING 2u
+
+typedef struct _APPLE_CPUFREQ_POWER_BUDGET_STATUS {
+    ULONG Version;
+    ULONG LowPower;
+    ULONG TargetMw;              /* 0: this machine has no package target */
+    UCHAR PackageKey[4];         /* the SMC key of the SoC's power, 0: none */
+    LONG SmcMw;                  /* -1 in these three: no reading */
+    LONG EnergyMw;               /* the CPUs' energy counters over the last look */
+    LONG PowerMw;                /* what the last step was decided on */
+    ULONG Counters;              /* energy counter windows in use */
+    ULONG Looks;
+    ULONG Updates;               /* looks with a new reading */
+    ULONG StepsDown;
+    ULONG StepsUp;
+    ULONG BusyPct[APPLE_CPUFREQ_MAX_DOMAINS];
+    ULONG CapState[APPLE_CPUFREQ_MAX_DOMAINS];
+    ULONG CapMhz[APPLE_CPUFREQ_MAX_DOMAINS];
+    ULONG GpuTakesCap;
+    ULONG GpuWorks;
+    ULONG GpuCapMw;              /* 0: none */
+    ULONG Notices;               /* times the SMC took the mode */
+    ULONG NoticeOn;              /* what it was told last */
+    LONG NoticeStatus;           /* NTSTATUS of the last try */
+    ULONG AdapterKeys;           /* APPLE_POWER_BUDGET_KEYS_* */
+    ULONG AdapterOnline;
+    ULONG BatteryPct;            /* 255: not known */
+    ULONG AdapterActive;
+    ULONG AdapterTargetMw;
+    LONG SystemMw;               /* the whole machine, -1: no reading */
+    ULONG AneFloorMhz;           /* the CPU clock floor while the ANE works, 0: none on this SoC */
+    ULONG AneFloorActive;
+    ULONG AneReports;
+} APPLE_CPUFREQ_POWER_BUDGET_STATUS;

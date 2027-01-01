@@ -191,6 +191,19 @@ int ntasi_smc_session_write_small(struct ntasi_smc_session *session,
                                   uint32_t key, const uint8_t *data,
                                   uint8_t size);
 
+/*
+ * The machine's power mode, for the SMC's own fan and power decisions: one
+ * WRITE_KEY of a whole record.  The record is a type and a version, the count
+ * of the writes, zeros, and two float32 that are 1.0 while their mode is on:
+ * Low Power and High Power.  This is the only write above 4 bytes, and its
+ * content is not the caller's.  The caller checks first that GET_KEY_INFO
+ * gives the key this size.
+ */
+#define NTASI_SMC_POWER_MODE_KEY "zETM"
+#define NTASI_SMC_POWER_MODE_SIZE 120u
+int ntasi_smc_session_write_power_mode(struct ntasi_smc_session *session,
+                                       uint8_t count, bool low_power);
+
 /* READ_KEY. size 1..NTASI_SMC_MAX_XFER; <= 4 returns inline result VALUE
  * bytes (little-endian, macsmc.c:164-165), larger reads come from shared
  * memory (macsmc.c:166-167). */

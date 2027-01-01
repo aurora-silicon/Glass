@@ -89,6 +89,7 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     UINT32  N1ResetHi;
     /* Allow-listed DP-to-HDMI PCON / HDMI +5 V SMC keys from live ADT
      * /arm-io/dp2hdmi-gpio0 (APPLE_SMCGPIO_DIAG_SET_DP2HDMI_POWER). */
+    UCHAR   PowerModeWrites;        /* the record's running count */
     BOOLEAN Dp2HdmiValid;
     BOOLEAN Dp2HdmiPwrIs64;
     UINT64  AllowedPinMask;
