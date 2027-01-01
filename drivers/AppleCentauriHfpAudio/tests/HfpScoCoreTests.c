@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "../HfpScoCore.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -179,6 +180,28 @@ static size_t make_rx(uint16_t handle, uint8_t status, uint8_t payload,
     return (size_t)payload + 3u;
 }
 
+/* The same sample `v` throughout. */
+static size_t make_rx_level(uint16_t handle, uint8_t status, uint8_t payload,
+                            int16_t v)
+{
+    size_t n = make_rx(handle, status, payload, 0);
+    uint32_t i;
+
+    for (i = 0; i + 1u < payload; i += 2u)
+        memcpy(g_pkt + 3u + i, &v, sizeof(v));
+    return n;
+}
+
+static int all_level(const uint8_t *buf, uint32_t n, int16_t v)
+{
+    uint32_t i;
+
+    for (i = 0; i + 1u < n; i += 2u)
+        if (memcmp(buf + i, &v, sizeof(v)) != 0)
+            return 0;
+    return 1;
+}
+
 static void test_pick_headset(void)
 {
     /* nobody connected: nobody has the endpoints */
@@ -235,29 +258,36 @@ static void test_session_sync(void)
     CHECK(s.Up && s.Pcm && s.Handle == 0x46u);
 
     CHECK(hfp_sco_session_sync(&s, true, 0x47, HFP_SCO_AIR_MODE_TRANSPARENT, 2));
-    CHECK(s.Up && !s.Pcm);
+    CHECK(s.Up && s.Wide && !s.Pcm);
+    CHECK(hfp_sco_session_sync(&s, true, 0x47, HFP_SCO_AIR_MODE_ULAW, 3));
+    CHECK(s.Up && !s.Wide && !s.Pcm);
+    CHECK(hfp_sco_session_sync(&s, false, 0x47, HFP_SCO_AIR_MODE_TRANSPARENT, 4));
+    CHECK(!s.Up && !s.Wide && !s.Pcm);
 }
 
 static void test_rx(void)
 {
     HFP_SCO_SESSION s;
-    uint8_t out[64];
+    uint8_t out[512];
     size_t n;
 
     hfp_sco_session_init(&s);
-    hfp_fifo_reset(&g_capture, 0, 256);
+    hfp_fifo_reset(&g_capture, 0, 1024);
 
     /* no link: nothing taken, nothing answered */
-    n = make_rx(0x47, 0, 8, 1);
+    n = make_rx_level(0x47, 0, 60, 1000);
     CHECK(hfp_sco_rx(&s, g_pkt, n, &g_capture) == 0u);
     CHECK(g_capture.Fill == 0u);
 
     (void)hfp_sco_session_sync(&s, true, 0x47, HFP_SCO_AIR_MODE_CVSD, 5);
 
-    CHECK(hfp_sco_rx(&s, g_pkt, n, &g_capture) == 8u);
-    CHECK(g_capture.Fill == 8u);
-    CHECK(hfp_fifo_pop(&g_capture, out, 8) == 8u);
-    CHECK(out[0] == 1u && out[7] == 8u);
+    /* two samples to the host for each one of the link, at the same level once
+     * the filter holds nothing else */
+    CHECK(hfp_sco_rx(&s, g_pkt, n, &g_capture) == 60u);
+    CHECK(g_capture.Fill == 120u);
+    CHECK(hfp_sco_rx(&s, g_pkt, n, &g_capture) == 60u);
+    CHECK(hfp_fifo_pop(&g_capture, out, 240) == 240u);
+    CHECK(all_level(out + 120, 120, 1000));
 
     /* a truncated packet is refused */
     CHECK(hfp_sco_rx(&s, g_pkt, n - 1u, &g_capture) == 0u);
@@ -269,26 +299,34 @@ static void test_rx(void)
     CHECK(g_capture.Fill == 0u);
 
     /* damaged: the same length of silence, and still answered */
-    n = make_rx(0x47, HFP_SCO_STATUS_NO_DATA, 6, 1);
-    CHECK(hfp_sco_rx(&s, g_pkt, n, &g_capture) == 6u);
+    n = make_rx_level(0x47, HFP_SCO_STATUS_NO_DATA, 60, 1000);
+    CHECK(hfp_sco_rx(&s, g_pkt, n, &g_capture) == 60u);
     CHECK(s.RxDamaged == 1u);
     memset(out, 0xff, sizeof(out));
-    CHECK(hfp_fifo_pop(&g_capture, out, 6) == 6u);
-    CHECK(all_zero(out, 6));
+    CHECK(hfp_fifo_pop(&g_capture, out, 120) == 120u);
+    CHECK(all_zero(out + 64, 56));   /* after what the filter still held */
 
-    /* odd PCM payload: silence */
+    /* odd PCM payload: silence, whole samples of it */
     n = make_rx(0x47, 0, 5, 1);
     CHECK(hfp_sco_rx(&s, g_pkt, n, &g_capture) == 5u);
     CHECK(s.RxOdd == 1u);
-    CHECK(g_capture.Fill == 4u);
-    (void)hfp_fifo_pop(&g_capture, out, 4);
+    CHECK(g_capture.Fill == 8u);
+    CHECK(hfp_fifo_pop(&g_capture, out, 8) == 8u);
+    CHECK(all_zero(out, 8));
+
+    /* the largest payload there is */
+    n = make_rx_level(0x47, 0, 254, -32768);
+    CHECK(hfp_sco_rx(&s, g_pkt, n, &g_capture) == 254u);
+    CHECK(g_capture.Fill == 508u);
+    CHECK(hfp_fifo_pop(&g_capture, out, 508) == 508u);
+    CHECK(all_level(out + 64, 444, -32768));
 
     /* empty payload: nothing to answer */
     n = make_rx(0x47, 0, 0, 1);
     CHECK(hfp_sco_rx(&s, g_pkt, n, &g_capture) == 0u);
 
-    /* transparent: not decoded, nothing to the host, still answered */
-    (void)hfp_sco_session_sync(&s, true, 0x47, HFP_SCO_AIR_MODE_TRANSPARENT, 6);
+    /* companded: not decoded, nothing to the host, still answered */
+    (void)hfp_sco_session_sync(&s, true, 0x47, HFP_SCO_AIR_MODE_ULAW, 6);
     n = make_rx(0x47, 0, 60, 1);
     CHECK(hfp_sco_rx(&s, g_pkt, n, &g_capture) == 60u);
     CHECK(s.RxNotPcm == 1u);
@@ -298,12 +336,17 @@ static void test_rx(void)
 static void test_tx_and_prime(void)
 {
     HFP_SCO_SESSION s;
-    uint8_t in[64];
+    APPLE_BCM_BT_MSBC_DECODER dec;
+    int16_t pcm[APPLE_BCM_BT_MSBC_SAMPLES_PER_FRAME];
+    uint8_t in[256];
     uint8_t out[HFP_SCO_PACKET_MAX];
+    int16_t level = 1234;
+    uint32_t i;
 
     hfp_sco_session_init(&s);
-    hfp_fifo_reset(&g_render, 0, 256);
-    fill_ramp(in, sizeof(in), 1);
+    hfp_fifo_reset(&g_render, 0, 1024);
+    for (i = 0; i < sizeof(in); i += 2u)
+        memcpy(in + i, &level, sizeof(level));
 
     CHECK(hfp_sco_prime(&s, out, sizeof(out)) == 0u);
     CHECK(hfp_sco_tx(&s, 8, &g_render, out, sizeof(out)) == 0u);
@@ -321,16 +364,18 @@ static void test_tx_and_prime(void)
     (void)hfp_sco_session_sync(&s, true, 0x47, HFP_SCO_AIR_MODE_CVSD, 2);
     CHECK(s.PrimeLeft == HFP_SCO_PRIME_PACKETS);
 
-    hfp_fifo_push(&g_render, in, 10);
-    CHECK(hfp_sco_tx(&s, 8, &g_render, out, sizeof(out)) == 11u);
-    CHECK(out[0] == 0x47u && out[2] == 8u);
-    CHECK(out[3] == 1u && out[10] == 8u);
-    CHECK(g_render.Fill == 2u);
+    /* one sample to the link for two of the host */
+    hfp_fifo_push(&g_render, in, 200);
+    CHECK(hfp_sco_tx(&s, 40, &g_render, out, sizeof(out)) == 43u);
+    CHECK(out[0] == 0x47u && out[2] == 40u);
+    CHECK(all_level(out + 3 + 32, 8, 1234));
+    CHECK(g_render.Fill == 120u);
 
-    /* only 2 bytes left: 2 of audio then silence */
-    CHECK(hfp_sco_tx(&s, 8, &g_render, out, sizeof(out)) == 11u);
-    CHECK(out[3] == 9u && out[4] == 10u);
-    CHECK(all_zero(out + 5, 6));
+    /* 120 bytes left for 240: audio, then silence */
+    CHECK(hfp_sco_tx(&s, 120, &g_render, out, sizeof(out)) == 123u);
+    CHECK(all_level(out + 3, 40, 1234));
+    CHECK(all_zero(out + 3 + 92, 28));   /* after what the filter still held */
+    CHECK(g_render.Underruns == 1u);
 
     CHECK(hfp_sco_tx(&s, 8, &g_render, out, 10) == 0u);
     CHECK(hfp_sco_tx(&s, 0, &g_render, out, sizeof(out)) == 0u);
@@ -341,15 +386,299 @@ static void test_tx_and_prime(void)
     CHECK(hfp_sco_tx(&s, 7, &g_render, out, sizeof(out)) == 10u);
     CHECK(all_zero(out + 3, 7));
     CHECK(g_render.Fill == 16u);
-    hfp_fifo_reset(&g_render, 0, 256);
 
-    /* not PCM: zeros, and the render FIFO is left alone */
-    (void)hfp_sco_session_sync(&s, true, 0x47, HFP_SCO_AIR_MODE_TRANSPARENT, 3);
-    hfp_fifo_push(&g_render, in, 8);
+    /* companded: zeros, and the render FIFO is left alone */
+    (void)hfp_sco_session_sync(&s, true, 0x47, HFP_SCO_AIR_MODE_ALAW, 3);
     memset(out, 0xff, sizeof(out));
     CHECK(hfp_sco_tx(&s, 60, &g_render, out, sizeof(out)) == 63u);
     CHECK(all_zero(out + 3, 60));
-    CHECK(g_render.Fill == 8u);
+    CHECK(g_render.Fill == 16u);
+
+    /* wideband: the primes are whole frames of silence, in sequence, and take
+     * nothing from the FIFO */
+    (void)hfp_sco_session_sync(&s, true, 0x47, HFP_SCO_AIR_MODE_TRANSPARENT, 4);
+    AppleBcmBtMsbcDecoderInit(&dec);
+    for (i = 0; i < HFP_SCO_PRIME_PACKETS; i++) {
+        CHECK(hfp_sco_prime(&s, out, sizeof(out)) == 63u);
+        CHECK(out[0] == 0x47u && out[2] == 60u);
+        CHECK(out[3] == APPLE_BCM_BT_MSBC_H2_SYNC0);
+        CHECK(out[4] == AppleBcmBtMsbcH2SeqByte((uint8_t)i));
+        CHECK(AppleBcmBtMsbcDecodeFrame(&dec, out + 5, pcm) == 1);
+    }
+    CHECK(hfp_sco_prime(&s, out, sizeof(out)) == 0u);
+    CHECK(g_render.Fill == 16u);
+}
+
+/* -------------------------------------------------- how it sounds after it -- */
+
+#define TONE_SAMPLES 16000u
+static int16_t g_tone[TONE_SAMPLES];
+static int16_t g_heard[TONE_SAMPLES + 4096u];
+
+static void make_tone(double hz, double rate, double level)
+{
+    uint32_t i;
+
+    for (i = 0; i < TONE_SAMPLES; i++)
+        g_tone[i] = (int16_t)lrint(level * sin(2.0 * 3.14159265358979323846 *
+                                               hz * (double)i / rate));
+}
+
+static double level_db(const int16_t *x, uint32_t n)
+{
+    double sum = 0;
+    uint32_t i;
+
+    for (i = 0; i < n; i++)
+        sum += (double)x[i] * (double)x[i];
+    return 10.0 * log10(sum / (double)n + 1e-9);
+}
+
+/* The best ratio of g_tone to what g_heard adds to it, over the first `most`
+ * samples of delay, looking at `n` samples from the 2000th on. */
+static double tone_snr(uint32_t n, uint32_t most)
+{
+    double best = -99;
+    uint32_t delay;
+
+    for (delay = 0; delay < most; delay++) {
+        double signal = 0;
+        double noise = 1e-9;
+        uint32_t i;
+
+        for (i = 2000; i < 2000u + n; i++) {
+            double a = g_tone[i];
+            double b = g_heard[i + delay];
+
+            signal += a * a;
+            noise += (a - b) * (a - b);
+        }
+        if (10.0 * log10(signal / noise) > best)
+            best = 10.0 * log10(signal / noise);
+    }
+    return best;
+}
+
+/* In pieces of `piece`, which must not be heard. */
+static void run_rate(bool up, uint32_t piece)
+{
+    HFP_RATE rate;
+    uint32_t i;
+
+    memset(&rate, 0, sizeof(rate));
+    memset(g_heard, 0, sizeof(g_heard));
+    for (i = 0; (i + piece) * 2u <= TONE_SAMPLES; i += piece) {
+        if (up)
+            hfp_rate_up(&rate, g_tone + i, g_heard + 2u * i, piece);
+        else
+            hfp_rate_down(&rate, g_tone + 2u * i, g_heard + i, piece);
+    }
+}
+
+static void test_rate(void)
+{
+    static int16_t whole[TONE_SAMPLES];
+    double in;
+
+    /* passed: 300 Hz to 3.4 kHz within 0.3 dB */
+    make_tone(300, 16000, 12000);
+    in = level_db(g_tone + 2000, 8000);
+    run_rate(false, 30);
+    CHECK(fabs(level_db(g_heard + 1000, 4000) - in) < 0.3);
+    make_tone(3400, 16000, 12000);
+    in = level_db(g_tone + 2000, 8000);
+    run_rate(false, 30);
+    CHECK(fabs(level_db(g_heard + 1000, 4000) - in) < 0.3);
+    /* what 8 kHz cannot hold does not come back as another tone */
+    make_tone(4600, 16000, 12000);
+    run_rate(false, 30);
+    CHECK(level_db(g_heard + 1000, 4000) - in < -36.0);
+    make_tone(7000, 16000, 12000);
+    run_rate(false, 30);
+    CHECK(level_db(g_heard + 1000, 4000) - in < -45.0);
+
+    /* up: the tone is there, and no mirror image of it */
+    make_tone(1000, 8000, 12000);
+    run_rate(true, 30);
+    memcpy(whole, g_heard, sizeof(whole));
+    make_tone(1000, 16000, 12000);
+    CHECK(tone_snr(8000, 64) > 45.0);
+
+    /* the size of the packets makes no difference */
+    make_tone(1000, 8000, 12000);
+    run_rate(true, 1);
+    CHECK(memcmp(whole, g_heard, 8000u * sizeof(whole[0])) == 0);
+    run_rate(true, HFP_RATE_MAX);
+    CHECK(memcmp(whole, g_heard, 8000u * sizeof(whole[0])) == 0);
+
+    /* full scale stays in range */
+    make_tone(3000, 8000, 32767);
+    run_rate(true, 60);
+    CHECK(level_db(g_heard + 2000, 8000) > level_db(g_tone + 2000, 4000) - 0.5);
+}
+
+static const uint8_t g_sizes[] = {24, 48, 60, 120, 240, 255};
+
+/* A headset on a wideband link: its frames in packets of `size` into the
+ * capture stream.  Every `lose`th packet is lost.  Returns the samples. */
+static uint32_t wide_capture(HFP_SCO_SESSION *s, uint8_t size, uint32_t lose)
+{
+    static uint8_t stream[(TONE_SAMPLES / 120u) * 60u];
+    APPLE_BCM_BT_MSBC_ENCODER enc;
+    uint32_t packets = 0;
+    uint32_t heard = 0;
+    uint32_t i;
+
+    AppleBcmBtMsbcEncoderInit(&enc);
+    for (i = 0; i < sizeof(stream) / 60u; i++)
+        CHECK(AppleBcmBtMsbcEncodeH2Packet(&enc, g_tone + i * 120u,
+                                           stream + i * 60u) == 1);
+
+    hfp_sco_session_init(s);
+    (void)hfp_sco_session_sync(s, true, 0x47, HFP_SCO_AIR_MODE_TRANSPARENT, 1);
+    hfp_fifo_reset(&g_capture, 0, HFP_FIFO_CAPACITY);
+    memset(g_heard, 0, sizeof(g_heard));
+    for (i = 0; i + size <= sizeof(stream); i += size) {
+        bool lost = lose != 0u && ++packets % lose == 0u;
+        size_t n = make_rx(0x47, lost ? HFP_SCO_STATUS_NO_DATA : 0, size, 0);
+        uint32_t fill;
+
+        memcpy(g_pkt + 3, stream + i, size);
+        if (lost)
+            memset(g_pkt + 3, 0xa5, size);
+        CHECK(hfp_sco_rx(s, g_pkt, n, &g_capture) == size);
+        fill = g_capture.Fill;
+        CHECK(heard + fill / 2u <= sizeof(g_heard) / sizeof(g_heard[0]));
+        (void)hfp_fifo_pop(&g_capture, (uint8_t *)(g_heard + heard), fill);
+        heard += fill / 2u;
+    }
+    CHECK(s->RxPackets == i / size);
+    return heard;
+}
+
+static void test_wide_rx(void)
+{
+    HFP_SCO_SESSION s;
+    uint32_t k;
+
+    make_tone(5000, 16000, 12000);   /* more than narrowband can carry */
+    for (k = 0; k < sizeof(g_sizes); k++) {
+        uint32_t heard = wide_capture(&s, g_sizes[k], 0);
+
+        /* a packet may end inside a frame, and that is all that is missing */
+        CHECK(heard + 360u >= TONE_SAMPLES - 40u && heard <= TONE_SAMPLES);
+        CHECK(s.RxDamaged == 0u && s.Decoder.CrcErrors == 0u &&
+              s.Decoder.PlcFrames == 0u);
+        CHECK(tone_snr(8000, 240) > 40.0);
+    }
+
+    /* one packet in 20 lost: the stream keeps its length to about a frame, the
+     * rest of it is still the tone, and where a repeated frame meets the next
+     * one nothing is louder than the two of them together */
+    for (k = 0; k < sizeof(g_sizes); k++) {
+        uint32_t heard = wide_capture(&s, g_sizes[k], 20);
+        uint32_t i;
+        int loud = 0;
+
+        CHECK(s.RxDamaged >= 1u);
+        CHECK(heard + 600u >= TONE_SAMPLES && heard <= TONE_SAMPLES + 240u);
+        for (i = 0; i < heard; i++)
+            if (g_heard[i] > 24000 || g_heard[i] < -24000)
+                loud = 1;
+        CHECK(!loud);
+        CHECK(level_db(g_heard + 2000, 12000) > level_db(g_tone, 12000) - 3.0);
+    }
+
+    /* a link that is lost altogether ends in silence */
+    make_tone(1000, 16000, 12000);
+    (void)wide_capture(&s, 60, 0);
+    for (k = 0; k < 20u; k++) {
+        size_t n = make_rx(0x47, HFP_SCO_STATUS_NO_DATA, 60, 0);
+
+        hfp_fifo_reset(&g_capture, 0, HFP_FIFO_CAPACITY);
+        CHECK(hfp_sco_rx(&s, g_pkt, n, &g_capture) == 60u);
+        CHECK(g_capture.Fill == 240u);
+    }
+    (void)hfp_fifo_pop(&g_capture, (uint8_t *)g_heard, 240);
+    CHECK(all_zero((const uint8_t *)g_heard, 240));
+
+    /* bytes that are no frames give nothing, and do no harm */
+    hfp_fifo_reset(&g_capture, 0, HFP_FIFO_CAPACITY);
+    for (k = 0; k < 2000u; k++) {
+        size_t n = make_rx(0x47, 0, (uint8_t)(1u + k % 255u), (uint8_t)(k * 37u));
+
+        CHECK(hfp_sco_rx(&s, g_pkt, n, &g_capture) == 1u + k % 255u);
+    }
+}
+
+static void test_record(void)
+{
+    HFP_SCO_SESSION s;
+    uint32_t r[HFP_RECORD_WORDS];
+    size_t n;
+
+    hfp_sco_session_init(&s);
+    hfp_sco_session_record(&s, r);
+    CHECK(r[0] == HFP_RECORD_MAGIC && r[1] == HFP_CODING_NONE && r[2] == 0u);
+
+    make_tone(1000, 16000, 12000);
+    (void)wide_capture(&s, 60, 0);
+    n = make_rx(0x47, HFP_SCO_STATUS_NO_DATA, 60, 0);
+    hfp_fifo_reset(&g_capture, 0, HFP_FIFO_CAPACITY);
+    (void)hfp_sco_rx(&s, g_pkt, n, &g_capture);
+
+    /* the link going down does not lose what it carried */
+    (void)hfp_sco_session_sync(&s, false, 0, 0, 2);
+    hfp_sco_session_record(&s, r);
+    CHECK(r[1] == HFP_CODING_MSBC && r[2] == 1u);
+    CHECK(r[3] == TONE_SAMPLES / 120u + 1u && r[4] == 1u);
+    CHECK(r[5] == TONE_SAMPLES / 120u && r[6] == 0u && r[7] == 1u);
+
+    (void)hfp_sco_session_sync(&s, true, 0x48, HFP_SCO_AIR_MODE_CVSD, 3);
+    hfp_sco_session_record(&s, r);
+    CHECK(r[1] == HFP_CODING_CVSD && r[2] == 2u);
+    CHECK(r[5] == TONE_SAMPLES / 120u && r[7] == 1u);
+}
+
+static void test_wide_tx(void)
+{
+    uint32_t k;
+
+    make_tone(5000, 16000, 12000);
+    for (k = 0; k < sizeof(g_sizes); k++) {
+        APPLE_BCM_BT_MSBC_DECODER dec;
+        HFP_SCO_SESSION s;
+        uint8_t out[HFP_SCO_PACKET_MAX];
+        uint32_t given = 0;
+        uint32_t heard = 0;
+
+        AppleBcmBtMsbcDecoderInit(&dec);
+        hfp_sco_session_init(&s);
+        (void)hfp_sco_session_sync(&s, true, 0x47, HFP_SCO_AIR_MODE_TRANSPARENT, 1);
+        hfp_fifo_reset(&g_render, 0, HFP_FIFO_CAPACITY);
+        memset(g_heard, 0, sizeof(g_heard));
+        while (given + 1000u <= TONE_SAMPLES || g_render.Fill >= 2400u) {
+            uint32_t i;
+
+            if (g_render.Fill < 2400u) {
+                hfp_fifo_push(&g_render, (const uint8_t *)(g_tone + given), 2000);
+                given += 1000u;
+            }
+            CHECK(hfp_sco_tx(&s, g_sizes[k], &g_render, out, sizeof(out)) ==
+                  3u + (size_t)g_sizes[k]);
+            for (i = 0; i < g_sizes[k]; i += 24u) {
+                uint32_t n = g_sizes[k] - i < 24u ? g_sizes[k] - i : 24u;
+
+                heard += (uint32_t)AppleBcmBtMsbcDecoderFeed(
+                    &dec, out + 3u + i, n, APPLE_BCM_BT_SCO_PSF_OK,
+                    g_heard + heard, 240);
+            }
+        }
+        CHECK(g_render.Underruns == 0u && g_render.Dropped == 0u);
+        CHECK(dec.CrcErrors == 0u && dec.PlcFrames == 0u);
+        CHECK(heard > 12000u);
+        CHECK(tone_snr(8000, 240) > 40.0);
+    }
 }
 
 static void test_clock(void)
@@ -363,25 +692,25 @@ static void test_clock(void)
     CHECK(hfp_clock_due(&c, now, 10000000u, 100) == 0u);   /* starts it */
 
     /* uneven steps, 999 of them averaging 10000 ticks: 0.999 s at 10 MHz,
-     * 7992 frames, with nothing lost to rounding along the way */
+     * 15984 frames, with nothing lost to rounding along the way */
     for (i = 0; i < 999u; i++) {
         uint64_t step = (i % 3u == 0u) ? 7001u : (i % 3u == 1u) ? 13999u : 9000u;
 
         now += step;
         total += hfp_clock_due(&c, now, 10000000u, 100);
     }
-    CHECK(total == 7992u * HFP_PCM_FRAME_BYTES);
+    CHECK(total == 15984u * HFP_PCM_FRAME_BYTES);
     CHECK((total % HFP_PCM_FRAME_BYTES) == 0u);
 
     /* a stall restarts the clock instead of producing a burst */
     now += 10000000u;
     CHECK(hfp_clock_due(&c, now, 10000000u, 100) == 0u);
     now += 10000u;   /* 1 ms */
-    CHECK(hfp_clock_due(&c, now, 10000000u, 100) == 16u);
+    CHECK(hfp_clock_due(&c, now, 10000000u, 100) == 32u);
 
     /* so does a counter going backwards */
     CHECK(hfp_clock_due(&c, now - 5u, 10000000u, 100) == 0u);
-    CHECK(hfp_clock_due(&c, now - 5u + 10000u, 10000000u, 100) == 16u);
+    CHECK(hfp_clock_due(&c, now - 5u + 10000u, 10000000u, 100) == 32u);
 }
 
 static void test_rt_ring(void)
@@ -488,10 +817,11 @@ static void test_render_gate(void)
 }
 
 /*
- * The whole path for ten seconds: a render clock running off the system
- * counter, a link whose clock is 1% off it in either direction, and a pump
- * that wakes every 4 ms give or take a millisecond.  The render samples are a
- * counter, so what reaches the link shows every gap and every drop.
+ * The whole narrowband path for four seconds: a render clock running off the
+ * system counter, a link whose clock is 2.5% off it in either direction, and a
+ * pump that wakes every 4 ms give or take a millisecond.  The render samples
+ * climb by one, which the filter leaves as it is, so what reaches the link
+ * climbs by two and shows every gap and every drop.
  */
 static void simulate_drift(int64_t ppm, uint32_t *gaps, uint32_t *max_fill)
 {
@@ -501,11 +831,12 @@ static void simulate_drift(int64_t ppm, uint32_t *gaps, uint32_t *max_fill)
     const uint64_t link_period = (uint64_t)((3750 * (1000000 - ppm)) / 1000000);
     uint64_t now = 0;
     uint64_t next_link = 1000;
-    uint16_t produced = 0;
-    uint16_t expected = 0;
+    int16_t produced = -32000;
+    int32_t last = 0;
+    uint32_t settling = 0;
     bool synced = false;
     uint32_t tick = 0;
-    uint8_t buf[512];
+    uint8_t buf[1024];
     uint8_t out[HFP_SCO_PACKET_MAX];
 
     *gaps = 0;
@@ -516,15 +847,14 @@ static void simulate_drift(int64_t ppm, uint32_t *gaps, uint32_t *max_fill)
     (void)hfp_sco_session_sync(&s, true, 0x47, HFP_SCO_AIR_MODE_CVSD, 1);
     hfp_clock_start(&clock, now);
 
-    while (now < 10u * freq) {
+    while (now < 4u * freq) {
         uint32_t due;
         uint32_t i;
 
         now += 3000u + (tick++ % 3u) * 1000u;
         due = hfp_clock_due(&clock, now, freq, 100);
         for (i = 0; i + 1u < due && i < sizeof(buf); i += 2u) {
-            buf[i] = (uint8_t)(produced & 0xffu);
-            buf[i + 1u] = (uint8_t)(produced >> 8);
+            memcpy(buf + i, &produced, sizeof(produced));
             produced++;
         }
         hfp_fifo_push(&g_render, buf, due);
@@ -537,16 +867,21 @@ static void simulate_drift(int64_t ppm, uint32_t *gaps, uint32_t *max_fill)
             size_t len = hfp_sco_tx(&s, reply, &g_render, out, sizeof(out));
 
             for (i = 3; i + 1u < len; i += 2u) {
-                uint16_t v = (uint16_t)(out[i] | ((uint16_t)out[i + 1u] << 8));
+                int16_t v;
 
-                if (v == 0u && !synced)
+                memcpy(&v, out + i, sizeof(v));
+                if (!synced && v == 0)
                     continue;          /* silence before the FIFO filled */
-                if (synced && v != expected && v != 0u)
-                    (*gaps)++;
-                if (v != 0u || synced) {
+                if (!synced) {
                     synced = true;
-                    expected = (uint16_t)(v + 1u);
+                    settling = 16;
+                } else if (settling != 0u) {
+                    settling--;        /* a step takes the filter's length */
+                } else if (v != last + 2 && (v != 0 || last != 0)) {
+                    (*gaps)++;
+                    settling = 16;
                 }
+                last = v;
             }
             next_link += link_period;
         }
@@ -558,16 +893,16 @@ static void test_drift(void)
     uint32_t gaps;
     uint32_t max_fill;
 
-    /* link 1% slow: the render FIFO grows and is trimmed back */
-    simulate_drift(-10000, &gaps, &max_fill);
+    /* link slow: the render FIFO grows and is trimmed back */
+    simulate_drift(-25000, &gaps, &max_fill);
     CHECK(max_fill <= HFP_FIFO_LIMIT);
     CHECK(g_render.Dropped > 0u);
-    CHECK(gaps >= 1u && gaps <= 4u);
+    CHECK(gaps >= 1u && gaps <= 2u);
 
-    /* link 1% fast: the render FIFO runs dry now and then and refills */
-    simulate_drift(10000, &gaps, &max_fill);
+    /* link fast: the render FIFO runs dry now and then and refills */
+    simulate_drift(25000, &gaps, &max_fill);
     CHECK(max_fill <= HFP_FIFO_LIMIT);
-    CHECK(g_render.Underruns >= 1u);
+    CHECK(g_render.Underruns >= 1u && g_render.Underruns <= 4u);
     CHECK(g_render.Dropped == 0u);
     CHECK(gaps <= 8u);
 
@@ -575,7 +910,7 @@ static void test_drift(void)
     simulate_drift(0, &gaps, &max_fill);
     CHECK(gaps == 0u);
     CHECK(g_render.Dropped == 0u);
-    CHECK(max_fill <= HFP_FIFO_TARGET + 128u);
+    CHECK(max_fill <= HFP_FIFO_TARGET + 256u);
 }
 
 int main(void)
@@ -588,6 +923,10 @@ int main(void)
     test_session_sync();
     test_rx();
     test_tx_and_prime();
+    test_rate();
+    test_wide_rx();
+    test_wide_tx();
+    test_record();
     test_clock();
     test_rt_ring();
     test_render_gate();
