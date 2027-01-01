@@ -848,6 +848,96 @@ ntasi_ans_pmgr_resolve_adt_layout(
     return true;
 }
 
+struct ntasi_ans_board_quirk_entry {
+    uint32_t chip_id;
+    uint32_t board_id;
+    const char *target_type;
+    uint32_t quirks;
+};
+
+static const struct ntasi_ans_board_quirk_entry ntasi_ans_board_quirks_table[] = {
+    /* J704 (MacBook Pro 14-inch, M5 / T8142, board-id 0x22): ANS RTKit cold
+     * boot requires SET_IOP_PWR_STATE(INIT) after CPU release. */
+    { 0x8142u, 0x22u, "j704", NTASI_ANS_BOARD_QUIRK_RTKIT_COLD_INIT },
+};
+
+static char
+ans_ascii_lower(char c)
+{
+    if (c >= 'A' && c <= 'Z')
+        return (char)(c + ('a' - 'A'));
+    return c;
+}
+
+static bool
+ans_target_type_matches(const char *candidate, const char *expected)
+{
+    static const char prefix[] = "apple,";
+    size_t len = 0;
+    size_t i;
+
+    if (candidate == NULL || expected == NULL ||
+        candidate[0] == '\0' || expected[0] == '\0')
+        return false;
+
+    for (i = 0; i < 6u; ++i) {
+        if (candidate[i] == '\0' ||
+            ans_ascii_lower(candidate[i]) != prefix[i])
+            break;
+    }
+    if (i == 6u)
+        candidate += 6u;
+
+    while (candidate[len] != '\0')
+        ++len;
+    if (len > 2u &&
+        ans_ascii_lower(candidate[len - 2u]) == 'a' &&
+        ans_ascii_lower(candidate[len - 1u]) == 'p')
+        len -= 2u;
+    if (len == 0u)
+        return false;
+
+    for (i = 0; i < len; ++i) {
+        if (expected[i] == '\0' ||
+            ans_ascii_lower(candidate[i]) != ans_ascii_lower(expected[i]))
+            return false;
+    }
+    return expected[len] == '\0';
+}
+
+uint32_t
+ntasi_ans_board_quirks(uint32_t chip_id,
+                       bool board_id_valid,
+                       uint32_t board_id,
+                       const char *target_type)
+{
+    bool has_target = (target_type != NULL && target_type[0] != '\0');
+    uint32_t quirks = 0u;
+    size_t i;
+
+    if (chip_id == 0u || (!board_id_valid && !has_target))
+        return 0u;
+
+    for (i = 0;
+         i < sizeof(ntasi_ans_board_quirks_table) /
+             sizeof(ntasi_ans_board_quirks_table[0]);
+         ++i) {
+        const struct ntasi_ans_board_quirk_entry *entry =
+            &ntasi_ans_board_quirks_table[i];
+
+        if (entry->chip_id != chip_id)
+            continue;
+        if (board_id_valid && entry->board_id != board_id)
+            continue;
+        if (has_target &&
+            !ans_target_type_matches(target_type, entry->target_type))
+            continue;
+        quirks |= entry->quirks;
+    }
+
+    return quirks;
+}
+
 int ntasi_ans_pmgr_validate_layout(const uint64_t *addresses,
                                    unsigned int count,
                                    const struct ntasi_ans_pmgr_soc_layout *soc,
