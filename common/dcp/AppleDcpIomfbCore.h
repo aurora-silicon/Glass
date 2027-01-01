@@ -395,6 +395,11 @@ enum asi_dcp_iomfb_open_step {
 
 struct asi_dcp_iomfb_client {
     enum asi_dcp_iomfb_fw fw;
+    /* Active panel dimensions packed into the 4-byte alignment padding after
+     * fw so sizeof(struct asi_dcp_iomfb_client) and AGXW_ADAPTER offsets stay
+     * unchanged.  Zero leaves TimingElements parsing to dynamic discovery. */
+    uint16_t active_width;
+    uint16_t active_height;
     struct asi_dcp_iomfb_ops ops;
     void *opaque;
 
@@ -468,6 +473,13 @@ int asi_dcp_iomfb_client_init(struct asi_dcp_iomfb_client *client,
                               uint32_t reg_count, uint32_t bw_scratch_index,
                               uint32_t bw_scratch_offset,
                               bool has_mini_led);
+
+/* Configure the active panel resolution used when D128 TimingElements is
+ * parsed, supporting any panel geometry (14"/16" MBP, iMac 4.5K 4480x2520,
+ * Studio Display, Air, external) without hardcoded panel literals. */
+void asi_dcp_iomfb_client_set_active_size(
+    struct asi_dcp_iomfb_client *client, uint32_t active_width,
+    uint32_t active_height);
 
 /*
  * Handle one DCP->AP callback.  `output` is the pre-zeroed reply region (or

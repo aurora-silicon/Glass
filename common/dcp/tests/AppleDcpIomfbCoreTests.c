@@ -981,6 +981,116 @@ static void send_property(struct fake *f, const struct property_blob *blob,
           "D128 result callback");
 }
 
+static void property_timing_wh(struct property_blob *blob, uint32_t width,
+                               uint32_t height, uint32_t rate,
+                               uint32_t timing_id, uint64_t timing_score,
+                               uint32_t color_base, bool is_virtual)
+{
+    property_tag(blob, TEST_PROPERTY_DICTIONARY, 9u);
+    property_string(blob, "HorizontalAttributes");
+    property_dimension(blob, width, width + 76u, 20u, 20u, 0u, false);
+    property_string(blob, "VerticalAttributes");
+    property_dimension(blob, height, height + 36u, 10u, 10u, rate, true);
+    property_string(blob, "MinimumVariableRefreshRate");
+    property_int(blob, UINT32_C(24) << 16);
+    property_string(blob, "MaximumVariableRefreshRate");
+    property_int(blob, UINT32_C(120) << 16);
+    property_string(blob, "ColorModes");
+    property_colors(blob, color_base);
+    property_string(blob, "ID");
+    property_int(blob, timing_id);
+    property_string(blob, "IsVirtual");
+    property_bool(blob, is_virtual);
+    property_string(blob, "Score");
+    property_int(blob, timing_score);
+    property_string(blob, "FirmwarePrivate");
+    property_tag(blob, TEST_PROPERTY_DICTIONARY, 1u);
+    property_string(blob, "Version");
+    property_int(blob, 7u);
+}
+
+static void test_timing_elements_d128_dynamic_fallback(void)
+{
+    struct asi_dcp_iomfb_client client;
+    struct property_blob blob;
+    struct fake f;
+    struct asi_dcp_iomfb_property_result result;
+    uint8_t reply[4];
+
+    /* iMac 4.5K (4480x2520 @ 60 Hz) TimingElements must parse dynamically
+     * without hardcoding 3024x1964 or 3456x2234. */
+    fixture(&f, &client);
+    memset(&blob, 0, sizeof(blob));
+    property_u32(&blob, UINT32_C(0xd3));
+    property_tag(&blob, TEST_PROPERTY_ARRAY, 1u);
+    property_timing_wh(&blob, 4480u, 2520u, UINT32_C(60) << 16,
+                       0x450u, 300u, 0x4500u, false);
+    memset(&result, 0, sizeof(result));
+    send_property(&f, &blob, "TimingElements", reply, &result);
+    check(reply[0] == 1u && result.has_timing_catalog == 1u &&
+              result.timing_status == ASI_DCP_IOMFB_OK &&
+              result.timing_catalog.hz60.valid == 1u &&
+              result.timing_catalog.hz60.h_active == 4480u &&
+              result.timing_catalog.hz60.v_active == 2520u &&
+              result.timing_catalog.hz60.timing_mode_id == 0x450u,
+          "D128 dynamically parses non-MBP iMac 4.5K 4480x2520 TimingElements");
+
+    /* Explicit active size filters a mixed catalog (even when a higher-scored
+     * 3024x1964 entry is present) to the active panel resolution. */
+    fixture(&f, &client);
+    asi_dcp_iomfb_client_set_active_size(&client, 4480u, 2520u);
+    memset(&blob, 0, sizeof(blob));
+    property_u32(&blob, UINT32_C(0xd3));
+    property_tag(&blob, TEST_PROPERTY_ARRAY, 3u);
+    property_timing_wh(&blob, 3024u, 1964u, UINT32_C(60) << 16,
+                       0x301u, 900u, 0x3000u, false);
+    property_timing_wh(&blob, 4480u, 2520u, UINT32_C(60) << 16,
+                       0x451u, 200u, 0x4500u, false);
+    property_timing_wh(&blob, 4480u, 2520u, UINT32_C(120) << 16,
+                       0x452u, 250u, 0x4600u, false);
+    memset(&result, 0, sizeof(result));
+    send_property(&f, &blob, "TimingElements", reply, &result);
+    check(reply[0] == 1u && result.has_timing_catalog == 1u &&
+              result.timing_status == ASI_DCP_IOMFB_OK &&
+              result.timing_catalog.complete == 1u &&
+              result.timing_catalog.hz60.timing_mode_id == 0x451u &&
+              result.timing_catalog.hz120.timing_mode_id == 0x452u &&
+              result.timing_catalog.hz120.use_swap_timestamps == 1u,
+          "set_active_size selects 4480x2520 over higher-scored 3024x1964");
+
+    /* Studio Display 5120x2880 and 16-inch MBP 3456x2234 via set_active_size. */
+    fixture(&f, &client);
+    asi_dcp_iomfb_client_set_active_size(&client, 5120u, 2880u);
+    memset(&blob, 0, sizeof(blob));
+    property_u32(&blob, UINT32_C(0xd3));
+    property_tag(&blob, TEST_PROPERTY_ARRAY, 1u);
+    property_timing_wh(&blob, 5120u, 2880u, UINT32_C(60) << 16,
+                       0x512u, 300u, 0x5100u, false);
+    memset(&result, 0, sizeof(result));
+    send_property(&f, &blob, "TimingElements", reply, &result);
+    check(reply[0] == 1u && result.timing_catalog.hz60.valid == 1u &&
+              result.timing_catalog.hz60.h_active == 5120u &&
+              result.timing_catalog.hz60.v_active == 2880u &&
+              result.timing_catalog.hz60.timing_mode_id == 0x512u,
+          "set_active_size selects Studio 5120x2880");
+
+    fixture(&f, &client);
+    asi_dcp_iomfb_client_set_active_size(&client, 3456u, 2234u);
+    memset(&blob, 0, sizeof(blob));
+    property_u32(&blob, UINT32_C(0xd3));
+    property_tag(&blob, TEST_PROPERTY_ARRAY, 2u);
+    property_timing_wh(&blob, 3456u, 2234u, UINT32_C(60) << 16,
+                       0x160u, 200u, 0x1600u, false);
+    property_timing_wh(&blob, 3456u, 2234u, UINT32_C(120) << 16,
+                       0x161u, 300u, 0x1700u, false);
+    memset(&result, 0, sizeof(result));
+    send_property(&f, &blob, "TimingElements", reply, &result);
+    check(reply[0] == 1u && result.timing_catalog.complete == 1u &&
+              result.timing_catalog.hz60.timing_mode_id == 0x160u &&
+              result.timing_catalog.hz120.timing_mode_id == 0x161u,
+          "set_active_size keeps 16-inch MBP 3456x2234 60/120 Hz intact");
+}
+
 static void test_timing_elements_d128_result(void)
 {
     struct asi_dcp_iomfb_client client;
@@ -1333,6 +1443,7 @@ int main(void)
     test_piodma_map_unmap();
     test_timing_elements_parser();
     test_timing_elements_d128_result();
+    test_timing_elements_d128_dynamic_fallback();
     test_prop_chunks();
     test_get_time_and_clock();
     test_mini_led_temperature();

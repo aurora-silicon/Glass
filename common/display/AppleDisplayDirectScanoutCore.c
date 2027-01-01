@@ -229,17 +229,20 @@ static int map_surface(struct asi_direct_external *b, const uint64_t *pages,
     uint32_t i, done = 0;
     int status = NTASI_DART_HANDOFF_ERR_CAPACITY;
     {
+        const bool is_t6000 =
+            b->session->board != NULL && b->session->board->dart_t6000 != 0u;
         const bool is_t8020 =
             b->session->board != NULL && b->session->board->dart_t8020 != 0u;
         const bool is_gen3 =
             b->session->board != NULL && b->session->board->dart_gen3 != 0u;
         const struct ntasi_dart_params *dart_params =
-            is_t8020 ? &ntasi_dart_params_t8020
-                     : (is_gen3 ? &ntasi_dart_params_gen3
-                                : &ntasi_dart_params_t8110);
+            is_t6000 ? &ntasi_dart_params_t6000
+                     : (is_t8020 ? &ntasi_dart_params_t8020
+                                 : (is_gen3 ? &ntasi_dart_params_gen3
+                                            : &ntasi_dart_params_t8110));
         for (i = 0; i < count; i++)
             if (pages[i] == 0 ||
-                (is_t8020 && (pages[i] >> 36u) != 0u) ||
+                (is_t8020 && !is_t6000 && (pages[i] >> 36u) != 0u) ||
                 ntasi_dart_pte_encode(dart_params, pages[i], 0, &pte) !=
                     NTASI_DART_OK)
                 { release_if_empty(b); return ASI_DIRECT_SESSION_ERR_ARGUMENT; }

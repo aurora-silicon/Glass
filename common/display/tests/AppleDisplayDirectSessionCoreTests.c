@@ -3822,6 +3822,14 @@ static void run_crashlog(const char *dir)
           probe.streams[2].dart_role == ASI_DIRECT_DCP_DART);
     CHECK(asi_direct_crashlog_locate(&probe, ASI_DIRECT_CRASHLOG_IOVA,
                                    ASI_DIRECT_CRASHLOG_SIZE, &w) == ASI_DIRECT_OK);
+    CHECK(asi_direct_crashlog_locate_ex(NULL, &probe, ASI_DIRECT_CRASHLOG_IOVA,
+                                      ASI_DIRECT_CRASHLOG_SIZE, &w) ==
+          ASI_DIRECT_ERR_ARGUMENT);
+    {
+        uint64_t roots_null[ASI_DIRECT_STREAM_COUNT] = {0};
+        CHECK(asi_direct_gate_check_probe_ex(NULL, &probe, roots_null) ==
+              ASI_DIRECT_GATE_ERR_PROBE);
+    }
     CHECK(w.physical == UINT64_C(0x103e1390000) &&
           w.run_iova == UINT64_C(0x100070c4000) && w.run_length == 0x20000);
     /* Inside the run but offset: the PA follows. */

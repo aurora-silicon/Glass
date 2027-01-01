@@ -42,6 +42,15 @@ enum asi_dcp_board_id {
     ASI_DCP_BOARD_J514M = 15,
     ASI_DCP_BOARD_J516M = 16,
     ASI_DCP_BOARD_J704 = 17,
+    ASI_DCP_BOARD_DYNAMIC = 18,
+};
+
+enum asi_dcp_dart_kind {
+    ASI_DCP_DART_UNKNOWN = 0,
+    ASI_DCP_DART_T8020 = 1,
+    ASI_DCP_DART_T6000 = 2,
+    ASI_DCP_DART_T8110 = 3,
+    ASI_DCP_DART_GEN3 = 4,
 };
 
 enum asi_dcp_proto_kind {
@@ -478,7 +487,8 @@ struct asi_dcp_board_config {
     uint32_t preferred_refresh_hz;
     uint64_t crashlog_iova;
     uint32_t crashlog_size;
-    uint8_t dart_t8020; /* 0 = T8110/T6031 DART, 1 = T8020 (T8103) DART */
+    uint8_t dart_t8020; /* 0 = T8110/T6031 DART, 1 = T8020/T6000 MMIO DART */
+    uint8_t dart_t6000; /* 1 = T6000 DART (T8020 MMIO + 42-bit [39:10] PTEs) */
     uint8_t dart_gen3;  /* 1 = Gen3 DART (T8152): 37:10 PTEs + EL2 TLBI HVC */
     uint8_t asc_v8_postoffice; /* 1 = ASCWrap v8 external post-office mailbox */
     uint64_t postoffice_mbox_pa;
@@ -511,8 +521,56 @@ const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id);
 const struct asi_dcp_board_config *asi_dcp_board_lookup_by_target_type(
     const char *target_type,
     const struct asi_dcp_board_config *window_family);
+struct asi_dcp_dynamic_hints {
+    uint32_t chip_id;
+    uint32_t gpu_gen;
+    uint32_t dart_kind; /* enum asi_dcp_dart_kind */
+    uint8_t has_asc_pa;
+    uint8_t has_postoffice;
+    uint8_t asc_v8_postoffice;
+    uint8_t has_dva_base;
+    uint8_t has_sid_dcp;
+    uint8_t has_sid_piodma;
+    uint8_t has_sid_scanout;
+    uint8_t has_flush_by_dva;
+    uint8_t flush_by_dva;
+    uint8_t has_d411_disp0_length;
+    uint8_t has_bw_scratch;
+    uint8_t has_clock0;
+    uint8_t has_panel_size;
+    uint8_t has_crashlog;
+    uint8_t sid_dcp;
+    uint8_t sid_piodma;
+    uint8_t sid_scanout;
+    uint64_t asc_pa;
+    uint64_t postoffice_mbox_pa;
+    uint32_t postoffice_mbox_length;
+    uint64_t dva_base;
+    uint64_t d411_disp0_length;
+    uint64_t bw_scratch_addr;
+    uint64_t clock0_hz;
+    uint32_t panel_width;
+    uint32_t panel_height;
+    uint32_t panel_width_mm;
+    uint32_t panel_height_mm;
+    uint32_t preferred_refresh_hz;
+    uint64_t crashlog_iova;
+    uint32_t crashlog_size;
+};
+
 const struct asi_dcp_board_config *asi_dcp_board_detect_from_windows(
     const struct asi_direct_range *memory, size_t memory_count);
+bool asi_dcp_dynamic_hints_from_adt(const uint8_t *adt_bytes,
+                                    uint32_t adt_size,
+                                    struct asi_dcp_dynamic_hints *hints);
+int asi_direct_resources_validate_dynamic(
+    const struct asi_direct_range *memory, size_t memory_count,
+    size_t interrupt_count,
+    struct asi_direct_range out[ASI_DIRECT_RESOURCE_COUNT]);
+bool asi_dcp_board_synthesize_from_windows(
+    const struct asi_direct_range *memory, size_t memory_count,
+    const struct asi_dcp_dynamic_hints *hints,
+    struct asi_dcp_board_config *out);
 bool asi_dcp_resolve_mailbox_from_windows(
     const struct asi_direct_range *memory, size_t memory_count,
     uint32_t gpu_gen, uint64_t *mailbox_phys_out, uint32_t *mailbox_len_out,

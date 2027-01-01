@@ -1326,12 +1326,27 @@ static int iomfb_cb_prop_end(struct asi_dcp_iomfb_client *client,
         int status;
 
         memset(&parsed, 0, sizeof(parsed));
-        status = client->panel_16 != 0u
-                     ? asi_dcp_iomfb_parse_timing_elements_for_size(
-                           client->chunk_data, client->chunk_length,
-                           3456u, 2234u, &parsed)
-                     : asi_dcp_iomfb_parse_timing_elements(
-                           client->chunk_data, client->chunk_length, &parsed);
+        if (client->active_width != 0u && client->active_height != 0u) {
+            status = asi_dcp_iomfb_parse_timing_elements_for_size(
+                client->chunk_data, client->chunk_length,
+                client->active_width, client->active_height, &parsed);
+        } else if (client->panel_16 != 0u) {
+            status = asi_dcp_iomfb_parse_timing_elements_for_size(
+                client->chunk_data, client->chunk_length,
+                3456u, 2234u, &parsed);
+        } else {
+            status = asi_dcp_iomfb_parse_timing_elements(
+                client->chunk_data, client->chunk_length, &parsed);
+            /* Dynamic multi-panel fallback: if the default J414s parse found no
+             * matching 3024x1964 modes (e.g. iMac 4.5K 4480x2520, Studio, Air,
+             * external), re-parse accepting any non-virtual native geometry. */
+            if (status == ASI_DCP_IOMFB_OK && !parsed.hz60.valid &&
+                !parsed.hz120.valid) {
+                memset(&parsed, 0, sizeof(parsed));
+                status = asi_dcp_iomfb_parse_timing_elements_for_size(
+                    client->chunk_data, client->chunk_length, 0u, 0u, &parsed);
+            }
+        }
         if (result != NULL) {
             memset(result, 0, sizeof(*result));
             result->has_timing_catalog = 1u;
@@ -1682,6 +1697,20 @@ int asi_dcp_iomfb_client_init(struct asi_dcp_iomfb_client *client,
     client->bw_scratch_offset = bw_scratch_offset;
     client->has_mini_led = has_mini_led ? 1u : 0u;
     return ASI_DCP_IOMFB_OK;
+}
+
+void asi_dcp_iomfb_client_set_active_size(
+    struct asi_dcp_iomfb_client *client, uint32_t active_width,
+    uint32_t active_height)
+{
+    if (client == NULL || active_width > UINT16_MAX ||
+        active_height > UINT16_MAX) {
+        return;
+    }
+    client->active_width = (uint16_t)active_width;
+    client->active_height = (uint16_t)active_height;
+    client->panel_16 =
+        (active_width == 3456u && active_height == 2234u) ? 1u : 0u;
 }
 
 int asi_dcp_iomfb_client_open(struct asi_dcp_iomfb_client *client)

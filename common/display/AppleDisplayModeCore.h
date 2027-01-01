@@ -240,6 +240,15 @@ int asi_disp_timing_j313_fixed(uint32_t refresh_hz,
 bool asi_disp_fb_is_j313_native(uint32_t width, uint32_t height,
                                 uint32_t stride);
 
+/* Select native raster timing for the direct DCP owner path. Uses the exact
+ * fixed timing for known laptop panel geometries and routes every other active
+ * resolution dynamically to asi_disp_timing_mu_rb() instead of hardcoding a
+ * J813 2560x1664 fallback. Fails closed on zero or out-of-range geometry. */
+int asi_disp_select_direct_timing(uint32_t board_width, uint32_t board_height,
+                                  uint32_t post_width, uint32_t post_height,
+                                  uint32_t post_pitch, uint32_t refresh_hz,
+                                  struct asi_disp_timing *out);
+
 /* Choose the WDDM-visible fixed rate from measured DCP state and the release
  * gate. POST-only is 60 Hz. A takeover must prove the exact selected firmware
  * rate: 60 while the 120 gate is off or IOMFB is unavailable, 120 only when

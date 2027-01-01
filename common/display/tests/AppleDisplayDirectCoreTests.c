@@ -169,6 +169,7 @@ static void build_direct(struct fake *f)
     uint64_t *root0, *root16, *root23, *a, *b, *c, *d;
 
     memset(f, 0, sizeof(*f));
+    f->board = &asi_dcp_board_j813;
     f->fail_map_pa = UINT64_MAX;
     f->ram_error_pa = UINT64_MAX;
     set_reg(f, ASI_DIRECT_DISP_3, ASI_J813_ASC_CPU_CONTROL, 0x10);
@@ -534,6 +535,665 @@ static void test_arena(void)
     CHECK(asi_direct_arena_check(NULL, &busy) == ASI_DIRECT_ERR_ARGUMENT);
 }
 
+static void test_null_board_fail_closed(void)
+{
+    struct asi_direct_range out[ASI_DIRECT_RESOURCE_COUNT];
+    static uint64_t root[ASI_DIRECT_ROOT_ENTRIES];
+    uint32_t busy = 0u;
+    struct asi_direct_probe_io io;
+    struct asi_direct_probe_result probe;
+
+    /* F2.1: NULL board must fail closed everywhere in _ex APIs, never silently
+     * pretending an unidentified Mac is a J813. */
+    CHECK(asi_direct_resources_validate_ex(
+              NULL, asi_dcp_board_j813.windows, ASI_DIRECT_RESOURCE_COUNT, 0,
+              out) == ASI_DIRECT_ERR_ARGUMENT);
+    CHECK(asi_direct_root_slot_ex(NULL, ASI_J813_ARENA_BASE) == UINT32_MAX);
+    memset(root, 0, sizeof(root));
+    CHECK(asi_direct_arena_check_ex(NULL, root, &busy) ==
+          ASI_DIRECT_ERR_ARGUMENT);
+    CHECK(!asi_direct_probe_offset_allowed_ex(NULL, ASI_DIRECT_DISP_3,
+                                              ASI_J813_ASC_CPU_CONTROL));
+    CHECK(!asi_direct_probe_offset_allowed_ex(
+        NULL, ASI_DIRECT_DCP_DART, ttbr_offset(ASI_J813_DCP_SID)));
+
+    memset(&probe, 0x5a, sizeof(probe));
+    asi_direct_probe_init_ex(NULL, &probe);
+    CHECK(probe.status == ASI_DIRECT_ERR_ARGUMENT);
+    CHECK(probe.fb_status == ASI_DIRECT_ERR_ARGUMENT);
+    CHECK(probe.streams[2].sid == 0u &&
+          probe.streams[2].attach_status == ASI_DIRECT_ERR_INCOMPLETE);
+
+    build_direct(g);
+    g->reads = 0u;
+    io = io_for(g);
+    CHECK(asi_direct_probe_collect_ex(NULL, &io, &probe) ==
+          ASI_DIRECT_ERR_ARGUMENT);
+    CHECK(probe.status == ASI_DIRECT_ERR_ARGUMENT && !probe.armed &&
+          !probe.registers_read && g->reads == 0u);
+}
+
+/* ---- Minimal Apple Device Tree (ADT) wire builder for E2E synthesis tests ---- */
+
+struct adt_builder {
+    uint8_t data[8192];
+    uint32_t len;
+};
+
+static void adt_put32(struct adt_builder *b, uint32_t v)
+{
+    CHECK(b->len + 4u <= sizeof(b->data));
+    b->data[b->len + 0u] = (uint8_t)(v & 0xffu);
+    b->data[b->len + 1u] = (uint8_t)((v >> 8) & 0xffu);
+    b->data[b->len + 2u] = (uint8_t)((v >> 16) & 0xffu);
+    b->data[b->len + 3u] = (uint8_t)((v >> 24) & 0xffu);
+    b->len += 4u;
+}
+
+static void adt_patch32(struct adt_builder *b, uint32_t off, uint32_t v)
+{
+    b->data[off + 0u] = (uint8_t)(v & 0xffu);
+    b->data[off + 1u] = (uint8_t)((v >> 8) & 0xffu);
+    b->data[off + 2u] = (uint8_t)((v >> 16) & 0xffu);
+    b->data[off + 3u] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static uint32_t adt_begin_node(struct adt_builder *b, const char *name)
+{
+    uint32_t hdr = b->len;
+    adt_put32(b, 0u); /* nProps */
+    adt_put32(b, 0u); /* nChildren */
+    /* First prop: "name" */
+    {
+        uint32_t name_len = (uint32_t)strlen(name) + 1u;
+        uint32_t aligned = (name_len + 3u) & ~3u;
+        CHECK(b->len + 36u + aligned <= sizeof(b->data));
+        memset(b->data + b->len, 0, 32u);
+        memcpy(b->data + b->len, "name", 4u);
+        b->len += 32u;
+        adt_put32(b, name_len);
+        memset(b->data + b->len, 0, aligned);
+        memcpy(b->data + b->len, name, name_len);
+        b->len += aligned;
+        adt_patch32(b, hdr, 1u);
+    }
+    return hdr;
+}
+
+static void adt_add_prop(struct adt_builder *b, uint32_t node_hdr,
+                         const char *prop_name, const void *val, uint32_t size)
+{
+    uint32_t aligned = (size + 3u) & ~3u;
+    uint32_t nprops = (uint32_t)b->data[node_hdr] |
+                      ((uint32_t)b->data[node_hdr + 1u] << 8) |
+                      ((uint32_t)b->data[node_hdr + 2u] << 16) |
+                      ((uint32_t)b->data[node_hdr + 3u] << 24);
+    size_t plen = strlen(prop_name);
+
+    CHECK(plen < 32u && b->len + 36u + aligned <= sizeof(b->data));
+    memset(b->data + b->len, 0, 32u);
+    memcpy(b->data + b->len, prop_name, plen);
+    b->len += 32u;
+    adt_put32(b, size);
+    if (aligned > 0u) {
+        memset(b->data + b->len, 0, aligned);
+        if (val != NULL && size > 0u)
+            memcpy(b->data + b->len, val, size);
+        b->len += aligned;
+    }
+    adt_patch32(b, node_hdr, nprops + 1u);
+}
+
+static void adt_add_u32(struct adt_builder *b, uint32_t node_hdr,
+                        const char *prop_name, uint32_t v)
+{
+    uint8_t le[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16),
+                     (uint8_t)(v >> 24)};
+    adt_add_prop(b, node_hdr, prop_name, le, 4u);
+}
+
+static void adt_add_u64(struct adt_builder *b, uint32_t node_hdr,
+                        const char *prop_name, uint64_t v)
+{
+    uint8_t le[8];
+    for (unsigned i = 0; i < 8u; ++i)
+        le[i] = (uint8_t)(v >> (8u * i));
+    adt_add_prop(b, node_hdr, prop_name, le, 8u);
+}
+
+static void adt_set_children(struct adt_builder *b, uint32_t node_hdr,
+                             uint32_t count)
+{
+    adt_patch32(b, node_hdr + 4u, count);
+}
+
+struct synth_adt_spec {
+    uint32_t chip_id;
+    uint64_t armio_parent_base;
+    uint64_t disp0_reg0_bus;
+    uint64_t disp0_reg0_len;
+    const char *dcp_compat;
+    uint64_t dcp_asc_bus;
+    uint64_t dcp_msgbox_bus;
+    uint64_t dcp_msgbox_len;
+    uint32_t dcp_mbox_num;
+    const char *dcp_using_po;
+    const char *dcp_using_alias;
+    const char *dart_dcp_compat;
+    const char *dart_disp0_compat;
+    uint8_t has_vm_base;
+    uint64_t vm_base;
+    uint8_t has_flush_by_dva;
+    uint32_t flush_by_dva;
+    uint32_t sid_dcp;
+    uint32_t sid_scanout;
+    uint32_t sid_piodma;
+    bool omit_dcp;
+    bool omit_disp0;
+};
+
+static void build_synth_adt(struct adt_builder *b, const struct synth_adt_spec *s)
+{
+    uint32_t root, chosen, armio, disp0, dcp, dart_dcp, mapper_dcp;
+    uint32_t dart_disp0, mapper_disp0, mapper_piodma;
+    uint8_t range[24];
+    uint8_t disp0_reg[16];
+    uint8_t dcp_regs[48];
+    uint32_t armio_children = 0u;
+
+    memset(b, 0, sizeof(*b));
+    root = adt_begin_node(b, "device-tree");
+    adt_set_children(b, root, 2u);
+
+    chosen = adt_begin_node(b, "chosen");
+    adt_add_u32(b, chosen, "chip-id", s->chip_id);
+
+    armio = adt_begin_node(b, "arm-io");
+    memset(range, 0, sizeof(range));
+    for (unsigned i = 0; i < 8u; ++i) {
+        range[8u + i] = (uint8_t)(s->armio_parent_base >> (8u * i));
+        range[16u + i] = (uint8_t)(UINT64_C(0x200000000) >> (8u * i));
+    }
+    adt_add_prop(b, armio, "ranges", range, sizeof(range));
+
+    if (!s->omit_disp0) {
+        armio_children++;
+        disp0 = adt_begin_node(b, "disp0");
+        for (unsigned i = 0; i < 8u; ++i) {
+            disp0_reg[i] = (uint8_t)(s->disp0_reg0_bus >> (8u * i));
+            disp0_reg[8u + i] = (uint8_t)(s->disp0_reg0_len >> (8u * i));
+        }
+        adt_add_prop(b, disp0, "reg", disp0_reg, sizeof(disp0_reg));
+    }
+
+    if (!s->omit_dcp) {
+        uint32_t dcp_reg_bytes = s->dcp_msgbox_len != 0u ? 48u : 16u;
+        armio_children++;
+        dcp = adt_begin_node(b, "dcp");
+        if (s->dcp_compat != NULL)
+            adt_add_prop(b, dcp, "compatible", s->dcp_compat,
+                         (uint32_t)strlen(s->dcp_compat) + 1u);
+        memset(dcp_regs, 0, sizeof(dcp_regs));
+        for (unsigned i = 0; i < 8u; ++i) {
+            dcp_regs[0u + i] = (uint8_t)(s->dcp_asc_bus >> (8u * i));
+            dcp_regs[8u + i] = (uint8_t)(UINT64_C(0x4000) >> (8u * i));
+            dcp_regs[32u + i] = (uint8_t)(s->dcp_msgbox_bus >> (8u * i));
+            dcp_regs[40u + i] = (uint8_t)(s->dcp_msgbox_len >> (8u * i));
+        }
+        adt_add_prop(b, dcp, "reg", dcp_regs, dcp_reg_bytes);
+        if (s->dcp_msgbox_len != 0u) {
+            adt_add_u32(b, dcp, "msgbox-mailbox-num", s->dcp_mbox_num);
+            if (s->dcp_using_po != NULL)
+                adt_add_prop(b, dcp, "msgbox-using-postoffice", s->dcp_using_po,
+                             (uint32_t)strlen(s->dcp_using_po) + 1u);
+            if (s->dcp_using_alias != NULL)
+                adt_add_prop(b, dcp, "msgbox-using-alias", s->dcp_using_alias,
+                             (uint32_t)strlen(s->dcp_using_alias) + 1u);
+        }
+    }
+
+    armio_children++;
+    dart_dcp = adt_begin_node(b, "dart-dcp");
+    if (s->dart_dcp_compat != NULL)
+        adt_add_prop(b, dart_dcp, "compatible", s->dart_dcp_compat,
+                     (uint32_t)strlen(s->dart_dcp_compat) + 1u);
+    if (s->has_vm_base)
+        adt_add_u64(b, dart_dcp, "vm-base", s->vm_base);
+    if (s->has_flush_by_dva)
+        adt_add_u32(b, dart_dcp, "flush-by-dva", s->flush_by_dva);
+    adt_set_children(b, dart_dcp, 1u);
+    mapper_dcp = adt_begin_node(b, "mapper-dcp");
+    adt_add_u32(b, mapper_dcp, "reg", s->sid_dcp);
+
+    armio_children++;
+    dart_disp0 = adt_begin_node(b, "dart-disp0");
+    if (s->dart_disp0_compat != NULL)
+        adt_add_prop(b, dart_disp0, "compatible", s->dart_disp0_compat,
+                     (uint32_t)strlen(s->dart_disp0_compat) + 1u);
+    if (s->has_flush_by_dva)
+        adt_add_u32(b, dart_disp0, "flush-by-dva", s->flush_by_dva);
+    adt_set_children(b, dart_disp0, 2u);
+    mapper_disp0 = adt_begin_node(b, "mapper-disp0");
+    adt_add_u32(b, mapper_disp0, "reg", s->sid_scanout);
+    mapper_piodma = adt_begin_node(b, "mapper-disp0-piodma");
+    adt_add_u32(b, mapper_piodma, "reg", s->sid_piodma);
+
+    adt_set_children(b, armio, armio_children);
+}
+
+static void make_soc_windows(struct asi_direct_range w[ASI_DIRECT_RESOURCE_COUNT],
+                             uint64_t disp0_base, uint64_t disp0_len,
+                             uint64_t disp1_base, uint64_t disp0_dart_base,
+                             uint64_t dcp_dart_base, uint64_t disp2_base,
+                             uint64_t disp3_base, uint64_t disp3_len,
+                             uint64_t disp4_base, uint64_t disp4_len)
+{
+    w[ASI_DIRECT_DISP_0] = (struct asi_direct_range){disp0_base, disp0_len};
+    w[ASI_DIRECT_DISP_1] = (struct asi_direct_range){disp1_base, 0x4000u};
+    w[ASI_DIRECT_DISP0_DART] =
+        (struct asi_direct_range){disp0_dart_base, 0x4000u};
+    w[ASI_DIRECT_DCP_DART] = (struct asi_direct_range){dcp_dart_base, 0x4000u};
+    w[ASI_DIRECT_DISP_2] = (struct asi_direct_range){disp2_base, 0x4000u};
+    w[ASI_DIRECT_DISP_3] = (struct asi_direct_range){disp3_base, disp3_len};
+    w[ASI_DIRECT_DISP_4] = (struct asi_direct_range){disp4_base, disp4_len};
+}
+
+static void test_dynamic_multisoc_synthesis(void)
+{
+    static const struct asi_dcp_board_config *const verified[7] = {
+        &asi_dcp_board_j813,  &asi_dcp_board_j516c, &asi_dcp_board_j514s,
+        &asi_dcp_board_j313,  &asi_dcp_board_j804,  &asi_dcp_board_j713,
+        &asi_dcp_board_j614s,
+    };
+    struct adt_builder adt;
+    struct asi_dcp_dynamic_hints hints;
+    struct asi_dcp_board_config synth;
+    struct asi_direct_range w[ASI_DIRECT_RESOURCE_COUNT];
+
+    /* F1.1: All 7 verified static boards remain byte-for-byte identical in both
+     * asi_dcp_board_detect_from_windows and asi_dcp_board_synthesize_from_windows. */
+    for (size_t i = 0; i < sizeof(verified) / sizeof(verified[0]); ++i) {
+        CHECK(asi_dcp_board_detect_from_windows(
+                  verified[i]->windows, ASI_DIRECT_RESOURCE_COUNT) ==
+              verified[i]);
+        CHECK(asi_dcp_board_synthesize_from_windows(
+            verified[i]->windows, ASI_DIRECT_RESOURCE_COUNT, NULL, &synth));
+        CHECK(memcmp(&synth, verified[i], sizeof(synth)) == 0);
+    }
+
+    /* M1 Pro (T6000) via live ADT + _CRS, including 42-bit T6000 PTE probe walk! */
+    {
+        struct synth_adt_spec spec = {
+            .chip_id = 0x6000u,
+            .armio_parent_base = UINT64_C(0x200000000),
+            .disp0_reg0_bus = UINT64_C(0x18a000000),
+            .disp0_reg0_len = UINT64_C(0x4000000),
+            .dcp_compat = "iop,ascwrap-v4",
+            .dcp_asc_bus = UINT64_C(0x18bc00000),
+            .dart_dcp_compat = "dart,t6000",
+            .dart_disp0_compat = "dart,t6000",
+            .sid_dcp = 0u,
+            .sid_scanout = 0u,
+            .sid_piodma = 4u,
+        };
+        make_soc_windows(w, UINT64_C(0x38a000000), UINT64_C(0x61c000),
+                         UINT64_C(0x38b320000), UINT64_C(0x38b304000),
+                         UINT64_C(0x38b30c000), UINT64_C(0x38b344000),
+                         UINT64_C(0x38b800000), UINT64_C(0x800000),
+                         UINT64_C(0x28e3d0000), UINT64_C(0x4000));
+        CHECK(asi_dcp_board_detect_from_windows(w, ASI_DIRECT_RESOURCE_COUNT) ==
+              NULL);
+        build_synth_adt(&adt, &spec);
+        CHECK(asi_dcp_dynamic_hints_from_adt(adt.data, adt.len, &hints));
+        CHECK(hints.chip_id == 0x6000u && hints.gpu_gen == 13u &&
+              hints.dart_kind == ASI_DCP_DART_T6000 && hints.has_asc_pa &&
+              hints.asc_pa == UINT64_C(0x38bc00000));
+        CHECK(asi_dcp_board_synthesize_from_windows(
+            w, ASI_DIRECT_RESOURCE_COUNT, &hints, &synth));
+        CHECK(synth.board_id == ASI_DCP_BOARD_DYNAMIC &&
+              synth.dart_t8020 == 1u && synth.dart_t6000 == 1u &&
+              synth.dart_gen3 == 0u && synth.require_range_inv == 0u &&
+              synth.asc_offset == 0x400000u &&
+              synth.mailbox_offset == 0x408000u && synth.sid_dcp == 0u &&
+              synth.sid_piodma == 4u && synth.sid_scanout == 0u &&
+              synth.dva_base == 0u && synth.arena_base == UINT64_C(0xc0000000) &&
+              synth.d411_regs[0].length == UINT64_C(0x4000000));
+
+        /* End-to-end T6000 probe walk with 42-bit PA (0x103e0000000 > 36-bit). */
+        {
+            uint64_t r0_pa, r4_pa, rd_pa, l0_pa, l4_pa, ld_pa;
+            uint64_t *r0, *r4, *rd, *l0, *l4, *ld;
+            uint64_t t6000_pte = 0u;
+            const uint64_t t6000_fb_pa = UINT64_C(0x103e0000000);
+            const uint32_t t6000_fb_pages = 512u; /* 8 MiB */
+            struct asi_direct_probe_io io;
+
+            memset(g, 0, sizeof(*g));
+            g->board = &synth;
+            g->fail_map_pa = UINT64_MAX;
+            g->ram_error_pa = UINT64_MAX;
+            set_reg(g, ASI_DIRECT_DISP_3, synth.asc_offset + 0x44u, 0x10u);
+            set_reg(g, ASI_DIRECT_DISP_3, synth.asc_offset + 0x48u, 0x1u);
+            set_reg(g, ASI_DIRECT_DISP_3, synth.mailbox_offset + 0x110u,
+                    1u << 17);
+            set_reg(g, ASI_DIRECT_DISP_3, synth.mailbox_offset + 0x114u,
+                    1u << 17);
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8020_HANDOFF_PARAMS1_OFFSET, 14u << 24);
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8020_HANDOFF_CONFIG_OFFSET,
+                    NTASI_DART_T8020_HANDOFF_CONFIG_LOCK);
+            set_reg(g, ASI_DIRECT_DCP_DART,
+                    NTASI_DART_T8020_HANDOFF_PARAMS1_OFFSET, 14u << 24);
+            set_reg(g, ASI_DIRECT_DCP_DART,
+                    NTASI_DART_T8020_HANDOFF_CONFIG_OFFSET,
+                    NTASI_DART_T8020_HANDOFF_CONFIG_LOCK);
+
+            r0 = new_table(g, &r0_pa);
+            l0 = new_table(g, &l0_pa);
+            CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t6000, l0_pa, 0,
+                                        &t6000_pte) == NTASI_DART_OK);
+            r0[1] = t6000_pte;
+            for (uint32_t i = 0; i < t6000_fb_pages; ++i)
+                CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t6000,
+                                            t6000_fb_pa + i * PAGE, 0,
+                                            &l0[i]) == NTASI_DART_OK);
+
+            r4 = new_table(g, &r4_pa);
+            l4 = new_table(g, &l4_pa);
+            CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t6000, l4_pa, 0,
+                                        &t6000_pte) == NTASI_DART_OK);
+            r4[2] = t6000_pte;
+            CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t6000,
+                                        UINT64_C(0x10400000000), 0, &l4[0]) ==
+                  NTASI_DART_OK);
+
+            rd = new_table(g, &rd_pa);
+            ld = new_table(g, &ld_pa);
+            CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t6000, ld_pa, 0,
+                                        &t6000_pte) == NTASI_DART_OK);
+            rd[1] = t6000_pte;
+            for (uint32_t i = 0; i < t6000_fb_pages; ++i)
+                CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t6000,
+                                            t6000_fb_pa + i * PAGE, 0,
+                                            &ld[i]) == NTASI_DART_OK);
+
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8020_HANDOFF_TCR_BASE_OFFSET,
+                    NTASI_DART_T8020_HANDOFF_TCR_TRANSLATE_ENABLE);
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8020_HANDOFF_TTBR_BASE_OFFSET,
+                    NTASI_DART_T8020_HANDOFF_TTBR_VALID |
+                        (uint32_t)(r0_pa >> 12));
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8020_HANDOFF_TCR_BASE_OFFSET + 4u * 4u,
+                    NTASI_DART_T8020_HANDOFF_TCR_TRANSLATE_ENABLE);
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8020_HANDOFF_TTBR_BASE_OFFSET + 16u * 4u,
+                    NTASI_DART_T8020_HANDOFF_TTBR_VALID |
+                        (uint32_t)(r4_pa >> 12));
+            set_reg(g, ASI_DIRECT_DCP_DART,
+                    NTASI_DART_T8020_HANDOFF_TCR_BASE_OFFSET,
+                    NTASI_DART_T8020_HANDOFF_TCR_TRANSLATE_ENABLE);
+            set_reg(g, ASI_DIRECT_DCP_DART,
+                    NTASI_DART_T8020_HANDOFF_TTBR_BASE_OFFSET,
+                    NTASI_DART_T8020_HANDOFF_TTBR_VALID |
+                        (uint32_t)(rd_pa >> 12));
+
+            io = io_for(g);
+            CHECK(asi_direct_probe_collect_ex(&synth, &io, &result) ==
+                  ASI_DIRECT_OK);
+            CHECK(g->foreign_reads == 0u && g->maps == g->unmaps);
+            CHECK(result.fb_status == ASI_DIRECT_OK &&
+                  result.fb_physical_address == t6000_fb_pa &&
+                  result.fb_length == (uint64_t)t6000_fb_pages * PAGE);
+        }
+    }
+
+    /* M2 (T8112) via live ADT: vm-base 0x800000000, T8110 DART, SIDs 5/4/0. */
+    {
+        struct synth_adt_spec spec = {
+            .chip_id = 0x8112u,
+            .armio_parent_base = UINT64_C(0x200000000),
+            .disp0_reg0_bus = UINT64_C(0x30000000),
+            .disp0_reg0_len = UINT64_C(0x61c000),
+            .dcp_compat = "iop,ascwrap-v4",
+            .dcp_asc_bus = UINT64_C(0x31c00000),
+            .dart_dcp_compat = "dart,t8110",
+            .dart_disp0_compat = "dart,t8110",
+            .has_vm_base = 1u,
+            .vm_base = UINT64_C(0x800000000),
+            .sid_dcp = 5u,
+            .sid_scanout = 0u,
+            .sid_piodma = 4u,
+        };
+        make_soc_windows(w, UINT64_C(0x230000000), UINT64_C(0x61c000),
+                         UINT64_C(0x231320000), UINT64_C(0x231304000),
+                         UINT64_C(0x23130c000), UINT64_C(0x231344000),
+                         UINT64_C(0x231800000), UINT64_C(0x800000),
+                         UINT64_C(0x23b3d0000), UINT64_C(0x4000));
+        build_synth_adt(&adt, &spec);
+        CHECK(asi_dcp_dynamic_hints_from_adt(adt.data, adt.len, &hints));
+        CHECK(asi_dcp_board_synthesize_from_windows(
+            w, ASI_DIRECT_RESOURCE_COUNT, &hints, &synth));
+        CHECK(synth.board_id == ASI_DCP_BOARD_DYNAMIC &&
+              synth.dart_t8020 == 0u && synth.dart_t6000 == 0u &&
+              synth.dart_gen3 == 0u && synth.asc_offset == 0x400000u &&
+              synth.mailbox_offset == 0x408000u && synth.sid_dcp == 5u &&
+              synth.sid_piodma == 4u && synth.dva_base == UINT64_C(0x800000000) &&
+              synth.arena_base == UINT64_C(0x810000000));
+    }
+
+    /* M2 Pro (T6020), M3 base (T8122), A18 Pro (T8140), M5 Pro/Max (T6050/6051). */
+    {
+        static const struct {
+            uint32_t chip_id;
+            uint32_t expected_asc;
+            uint32_t expected_mbox;
+            uint8_t expected_sid_dcp;
+            uint8_t expected_sid_piodma;
+            uint8_t expected_range_inv;
+            uint32_t expected_primary_slot;
+        } socs[] = {
+            {0x6020u, 0x400000u, 0x408000u, 5u, 4u, 0u, 0u},
+            {0x6021u, 0x400000u, 0x408000u, 5u, 4u, 0u, 0u},
+            {0x6022u, 0x400000u, 0x408000u, 5u, 4u, 0u, 0u},
+            {0x8122u, 0x400000u, 0x408000u, 5u, 4u, 0u, 0u},
+            {0x8140u, 0x600000u, 0x608000u, 23u, 16u, 1u, 2u},
+            {0x6050u, 0x600000u, 0x608000u, 23u, 16u, 1u, 2u},
+            {0x6051u, 0x600000u, 0x608000u, 23u, 16u, 1u, 2u},
+        };
+        make_soc_windows(w, UINT64_C(0x480000000), UINT64_C(0x690000),
+                         UINT64_C(0x481320000), UINT64_C(0x481304000),
+                         UINT64_C(0x48130c000), UINT64_C(0x481344000),
+                         UINT64_C(0x482800000), UINT64_C(0x800000),
+                         UINT64_C(0x504800000), UINT64_C(0xbc000));
+        for (size_t i = 0; i < sizeof(socs) / sizeof(socs[0]); ++i) {
+            memset(&hints, 0, sizeof(hints));
+            hints.chip_id = socs[i].chip_id;
+            CHECK(asi_dcp_board_synthesize_from_windows(
+                w, ASI_DIRECT_RESOURCE_COUNT, &hints, &synth));
+            CHECK(synth.board_id == ASI_DCP_BOARD_DYNAMIC &&
+                  synth.asc_offset == socs[i].expected_asc &&
+                  synth.mailbox_offset == socs[i].expected_mbox &&
+                  synth.sid_dcp == socs[i].expected_sid_dcp &&
+                  synth.sid_piodma == socs[i].expected_sid_piodma &&
+                  synth.require_range_inv == socs[i].expected_range_inv &&
+                  synth.primary_slot == socs[i].expected_primary_slot &&
+                  synth.dva_base == UINT64_C(0x10000000000) &&
+                  synth.arena_base == UINT64_C(0x10010000000));
+        }
+    }
+
+    /* M6+ shifted SKU (T8152): live ADT Gen3 DART + ASCWrap v8 post-office. */
+    {
+        struct synth_adt_spec spec = {
+            .chip_id = 0x8152u,
+            .armio_parent_base = UINT64_C(0x200000000),
+            .disp0_reg0_bus = UINT64_C(0x94000000),
+            .disp0_reg0_len = UINT64_C(0xd14000),
+            .dcp_compat = "iop,ascwrap-v8",
+            .dcp_asc_bus = UINT64_C(0x96e00000),
+            .dcp_msgbox_bus = UINT64_C(0x126020000),
+            .dcp_msgbox_len = UINT64_C(0x20000),
+            .dcp_mbox_num = 5u,
+            .dcp_using_po = "true",
+            .dcp_using_alias = "true",
+            .dart_dcp_compat = "dart,gen3",
+            .dart_disp0_compat = "dart,gen3",
+            .has_vm_base = 1u,
+            .vm_base = UINT64_C(0x10000000000),
+            .sid_dcp = 23u,
+            .sid_scanout = 0u,
+            .sid_piodma = 16u,
+        };
+        make_soc_windows(w, UINT64_C(0x294000000), UINT64_C(0xd14000),
+                         UINT64_C(0x296240000), UINT64_C(0x296300000),
+                         UINT64_C(0x296340000), UINT64_C(0x2963ac000),
+                         UINT64_C(0x296800000), UINT64_C(0x7f4000),
+                         UINT64_C(0x312800000), UINT64_C(0x1d4000));
+        build_synth_adt(&adt, &spec);
+        CHECK(asi_dcp_dynamic_hints_from_adt(adt.data, adt.len, &hints));
+        CHECK(asi_dcp_board_synthesize_from_windows(
+            w, ASI_DIRECT_RESOURCE_COUNT, &hints, &synth));
+        CHECK(synth.board_id == ASI_DCP_BOARD_DYNAMIC &&
+              synth.dart_gen3 == 1u && synth.dart_t8020 == 0u &&
+              synth.asc_v8_postoffice == 1u && synth.asc_offset == 0x600000u &&
+              synth.mailbox_offset == 0u &&
+              synth.postoffice_mbox_pa == UINT64_C(0x326020500) &&
+              synth.postoffice_mbox_length == 0x80u);
+
+        /* Non-alias bank adds +0x10000; non-postoffice aperture adds +0x80. */
+        spec.dcp_using_po = "false";
+        spec.dcp_using_alias = "false";
+        build_synth_adt(&adt, &spec);
+        CHECK(asi_dcp_dynamic_hints_from_adt(adt.data, adt.len, &hints));
+        CHECK(hints.postoffice_mbox_pa == UINT64_C(0x326030580));
+    }
+
+    /* Negative fail-closed gates (F1.2..F1.7). */
+    {
+        struct synth_adt_spec spec = {
+            .chip_id = 0x6032u, /* T6032 M3 Ultra explicitly refused */
+            .armio_parent_base = UINT64_C(0x200000000),
+            .disp0_reg0_bus = UINT64_C(0x84000000),
+            .disp0_reg0_len = UINT64_C(0x690000),
+            .dcp_compat = "iop,ascwrap-v4",
+            .dcp_asc_bus = UINT64_C(0x86c00000),
+            .dart_dcp_compat = "dart,t8110",
+            .dart_disp0_compat = "dart,t8110",
+            .sid_dcp = 5u,
+            .sid_scanout = 0u,
+            .sid_piodma = 4u,
+        };
+        make_soc_windows(w, UINT64_C(0x480000000), UINT64_C(0x690000),
+                         UINT64_C(0x481320000), UINT64_C(0x481304000),
+                         UINT64_C(0x48130c000), UINT64_C(0x481344000),
+                         UINT64_C(0x482800000), UINT64_C(0x800000),
+                         UINT64_C(0x504800000), UINT64_C(0xbc000));
+
+        /* T6032 refused in ADT and direct hints. */
+        build_synth_adt(&adt, &spec);
+        CHECK(!asi_dcp_dynamic_hints_from_adt(adt.data, adt.len, &hints));
+        memset(&hints, 0, sizeof(hints));
+        hints.chip_id = 0x6032u;
+        CHECK(!asi_dcp_board_synthesize_from_windows(
+            w, ASI_DIRECT_RESOURCE_COUNT, &hints, &synth));
+
+        /* Missing required ADT nodes refused. */
+        spec.chip_id = 0x6020u;
+        spec.omit_dcp = true;
+        build_synth_adt(&adt, &spec);
+        CHECK(!asi_dcp_dynamic_hints_from_adt(adt.data, adt.len, &hints));
+        spec.omit_dcp = false;
+        spec.omit_disp0 = true;
+        build_synth_adt(&adt, &spec);
+        CHECK(!asi_dcp_dynamic_hints_from_adt(adt.data, adt.len, &hints));
+        spec.omit_disp0 = false;
+
+        /* Disagreeing DART compatibles between dart-dcp and dart-disp0 refused. */
+        spec.dart_disp0_compat = "dart,t8020";
+        build_synth_adt(&adt, &spec);
+        CHECK(!asi_dcp_dynamic_hints_from_adt(adt.data, adt.len, &hints));
+        spec.dart_disp0_compat = "dart,t8110";
+
+        /* Truncated ADT refused. */
+        build_synth_adt(&adt, &spec);
+        CHECK(!asi_dcp_dynamic_hints_from_adt(adt.data, adt.len / 2u, &hints));
+        CHECK(!asi_dcp_dynamic_hints_from_adt(NULL, adt.len, &hints));
+
+        /* NULL hints for unknown windows refused. */
+        CHECK(!asi_dcp_board_synthesize_from_windows(
+            w, ASI_DIRECT_RESOURCE_COUNT, NULL, &synth));
+
+        /* Gen 13 without chip_id or dart_kind refused (T8020 vs T6000 ambiguity). */
+        memset(&hints, 0, sizeof(hints));
+        hints.gpu_gen = 13u;
+        CHECK(!asi_dcp_board_synthesize_from_windows(
+            w, ASI_DIRECT_RESOURCE_COUNT, &hints, &synth));
+
+        /* Unknown generation / conflicting chip_id vs gpu_gen refused. */
+        hints.gpu_gen = 0u;
+        CHECK(!asi_dcp_board_synthesize_from_windows(
+            w, ASI_DIRECT_RESOURCE_COUNT, &hints, &synth));
+        hints.chip_id = 0x6020u;
+        hints.gpu_gen = 17u;
+        CHECK(!asi_dcp_board_synthesize_from_windows(
+            w, ASI_DIRECT_RESOURCE_COUNT, &hints, &synth));
+
+        /* Gen 18+ without valid post-office mailbox refused. */
+        memset(&hints, 0, sizeof(hints));
+        hints.chip_id = 0x8152u;
+        CHECK(!asi_dcp_board_synthesize_from_windows(
+            w, ASI_DIRECT_RESOURCE_COUNT, &hints, &synth));
+
+        /* Truncated disp-3 refused. */
+        memset(&hints, 0, sizeof(hints));
+        hints.chip_id = 0x6050u;
+        w[ASI_DIRECT_DISP_3].length = UINT64_C(0x608000);
+        CHECK(!asi_dcp_board_synthesize_from_windows(
+            w, ASI_DIRECT_RESOURCE_COUNT, &hints, &synth));
+        w[ASI_DIRECT_DISP_3].length = UINT64_C(0x800000);
+
+        /* Overlapping, unaligned, zero-length, or oversized _CRS windows refused. */
+        w[ASI_DIRECT_DISP_1].start = w[ASI_DIRECT_DISP_0].start + 0x4000u;
+        CHECK(!asi_dcp_board_synthesize_from_windows(
+            w, ASI_DIRECT_RESOURCE_COUNT, &hints, &synth));
+        w[ASI_DIRECT_DISP_1].start = UINT64_C(0x481320000);
+        w[ASI_DIRECT_DISP_2].start += 0x1000u;
+        CHECK(!asi_dcp_board_synthesize_from_windows(
+            w, ASI_DIRECT_RESOURCE_COUNT, &hints, &synth));
+        w[ASI_DIRECT_DISP_2].start -= 0x1000u;
+        w[ASI_DIRECT_DISP_4].length = 0u;
+        CHECK(!asi_dcp_board_synthesize_from_windows(
+            w, ASI_DIRECT_RESOURCE_COUNT, &hints, &synth));
+        w[ASI_DIRECT_DISP_4].length = UINT64_C(0xbc000);
+
+        /* Invalid SID (> 15 on T6000) and duplicate scanout/piodma SID refused. */
+        memset(&hints, 0, sizeof(hints));
+        hints.chip_id = 0x6000u;
+        hints.has_sid_dcp = 1u;
+        hints.sid_dcp = 16u;
+        CHECK(!asi_dcp_board_synthesize_from_windows(
+            w, ASI_DIRECT_RESOURCE_COUNT, &hints, &synth));
+        hints.sid_dcp = 0u;
+        hints.has_sid_scanout = 1u;
+        hints.sid_scanout = 4u;
+        hints.has_sid_piodma = 1u;
+        hints.sid_piodma = 4u;
+        CHECK(!asi_dcp_board_synthesize_from_windows(
+            w, ASI_DIRECT_RESOURCE_COUNT, &hints, &synth));
+
+        /* Misaligned dva_base refused. */
+        memset(&hints, 0, sizeof(hints));
+        hints.chip_id = 0x6020u;
+        hints.has_dva_base = 1u;
+        hints.dva_base = UINT64_C(0x10000004000);
+        CHECK(!asi_dcp_board_synthesize_from_windows(
+            w, ASI_DIRECT_RESOURCE_COUNT, &hints, &synth));
+    }
+}
+
 int main(void)
 {
     static struct fake f;
@@ -544,6 +1204,8 @@ int main(void)
     test_resources();
     test_allow_list();
     test_arena();
+    test_null_board_fail_closed();
+    test_dynamic_multisoc_synthesis();
     test_normal();
     test_unsupported_streams();
     test_bad_tables();
