@@ -56,7 +56,7 @@ run_suite aop-t8152   AppleAopT8152Core.c "-DNTASI_SPKSAFE_OUTPUT_AUTHORISED=1 $
 run_suite aop-sleep   AppleAopSleepCore.c
 run_suite aop-handover AppleAopHandoverCore.c
 run_suite aop-t8142   AppleAopT8142Core.c "-DNTASI_SPKSAFE_OUTPUT_AUTHORISED=1 $root/AppleAopT8152Core.c $root/AppleAopAudioCore.c $tas2764 $cs42l84 $spksafe"
-run_suite aop-t6030   AppleAopT6030Core.c "-DNTASI_SPKSAFE_OUTPUT_AUTHORISED=1 $root/AppleAopT8152Core.c $root/AppleAopAudioCore.c $tas2764 $cs42l84 $spksafe -lm"
+run_suite aop-t6030   AppleAopT6030Core.c "-DNTASI_SPKSAFE_OUTPUT_AUTHORISED=1 $root/AppleAopBootCore.c $root/AppleAopT8152Core.c $root/AppleAopAudioCore.c $tas2764 $cs42l84 $spksafe -lm"
 
 # --- live-ADT topology contract -------------------------------------------
 # Parses the pinned J414s ADT capture (sha256 93d96b4a...) with m1n1's ADT

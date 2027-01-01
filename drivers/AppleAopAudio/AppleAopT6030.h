@@ -266,6 +266,9 @@ typedef struct _NTASI_AOP_T6030_STATE {
 
     /* RTKit / AFK EPIC v2 transport (protected by CtrlLock) */
     BOOLEAN              AopBooted;
+    BOOLEAN              Suspended;
+    BOOLEAN              HibernateExit;
+    ULONG                ColdRestarts;
     BOOLEAN              RtkApReady;
     uint64_t             RtkEpBitmap;
     NTASI_T6030_AFK_EP   Afk[NTASI_T6030_AFK_EP_COUNT];
@@ -336,8 +339,8 @@ NTSTATUS AppleAopT6030PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
                                       WDFCMRESLIST ResourcesRaw,
                                       WDFCMRESLIST ResourcesTranslated);
 VOID     AppleAopT6030ReleaseHardware(PNTASI_AOP_ADAPTER Adapter);
-VOID     AppleAopT6030D0Entry(PNTASI_AOP_ADAPTER Adapter);
-VOID     AppleAopT6030D0Exit(PNTASI_AOP_ADAPTER Adapter);
+VOID     AppleAopT6030D0Entry(PNTASI_AOP_ADAPTER Adapter, WDF_POWER_DEVICE_STATE PreviousState);
+VOID     AppleAopT6030D0Exit(PNTASI_AOP_ADAPTER Adapter, BOOLEAN Hibernating);
 
 NTSTATUS AppleAopT6030StreamStart(PNTASI_AOP_T6030_STATE State);
 VOID     AppleAopT6030StreamStop(PNTASI_AOP_T6030_STATE State);

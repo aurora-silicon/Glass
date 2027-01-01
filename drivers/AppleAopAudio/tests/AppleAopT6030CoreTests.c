@@ -208,6 +208,24 @@ static void test_convert_3ch_discrete(void)
     assert(fabsf(bits_to_float(out[2]) - 0.30f) < 1e-5f);
 }
 
+static void test_resume_op(void)
+{
+    /* Initial D0Entry after PrepareHardware (not from D3 or not suspended) -> NOOP */
+    assert(ntasi_t6030_resume_op(false, false, false, 0x0010u) == NTASI_T6030_RESUME_NOOP);
+    assert(ntasi_t6030_resume_op(false, true,  true,  0x0000u) == NTASI_T6030_RESUME_NOOP);
+    assert(ntasi_t6030_resume_op(true,  false, true,  0x0000u) == NTASI_T6030_RESUME_NOOP);
+
+    /* Modern Standby / D3 where AOP stayed running (CPU_RUN=0x10 set) -> LIVE */
+    assert(ntasi_t6030_resume_op(true,  true,  false, 0x0010u) == NTASI_T6030_RESUME_LIVE);
+    assert(ntasi_t6030_resume_op(true,  true,  true,  0x0010u) == NTASI_T6030_RESUME_LIVE);
+
+    /* S4 Hibernate / Fast Startup where AOP lost power (CPU_RUN clear + hibernated) -> RESTART */
+    assert(ntasi_t6030_resume_op(true,  true,  true,  0x0000u) == NTASI_T6030_RESUME_RESTART);
+
+    /* Unexpected halt across non-hibernating D3 -> LOST */
+    assert(ntasi_t6030_resume_op(true,  true,  false, 0x0000u) == NTASI_T6030_RESUME_LOST);
+}
+
 int main(void)
 {
     test_gain_table();
@@ -216,6 +234,7 @@ int main(void)
     test_soft_limiter();
     test_convert_2ch_and_dc_block();
     test_convert_3ch_discrete();
+    test_resume_op();
     printf("AppleAopT6030CoreTests: all tests passed\n");
     return 0;
 }

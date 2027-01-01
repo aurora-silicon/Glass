@@ -6,6 +6,7 @@
  */
 
 #include "AppleAopT6030Core.h"
+#include "AppleAopBootCore.h"
 #include "AppleAopT8152Core.h"
 
 #include <string.h>
@@ -268,4 +269,22 @@ void ntasi_t6030_convert_hpai_frames(struct ntasi_t6030_mic_dsp *dsp,
             out[f * 2u + 1u] = s16;
         }
     }
+}
+
+enum ntasi_t6030_resume_op ntasi_t6030_resume_op(bool from_d3,
+                                                 bool suspended,
+                                                 bool hibernated,
+                                                 uint32_t cpu_control)
+{
+    enum ntasi_aop_resume_action action;
+
+    if (!from_d3 || !suspended)
+        return NTASI_T6030_RESUME_NOOP;
+
+    action = ntasi_aop_resume_plan(cpu_control, hibernated);
+    if (action == NTASI_AOP_RESUME_LIVE)
+        return NTASI_T6030_RESUME_LIVE;
+    if (action == NTASI_AOP_RESUME_RESTART)
+        return NTASI_T6030_RESUME_RESTART;
+    return NTASI_T6030_RESUME_LOST;
 }

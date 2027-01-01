@@ -59,6 +59,26 @@ void ntasi_t6030_convert_hpai_frames(struct ntasi_t6030_mic_dsp *dsp,
                                      uint32_t dst_bits,
                                      bool dst_is_float);
 
+/*
+ * T6030 / T6031 / T8132 / T604x D3->D0 resume decision.
+ *
+ * Wraps ntasi_aop_resume_plan() with the D0Entry preconditions so initial boot
+ * (not resuming from a prior D0Exit into D3) is a no-op, Modern Standby keeps
+ * the running AOP session, S4 Hibernate / Fast Startup cold-restarts the AOP,
+ * and an unexpected reset outside hibernation marks hardware lost.
+ */
+enum ntasi_t6030_resume_op {
+    NTASI_T6030_RESUME_NOOP = 0,
+    NTASI_T6030_RESUME_LIVE,
+    NTASI_T6030_RESUME_RESTART,
+    NTASI_T6030_RESUME_LOST,
+};
+
+enum ntasi_t6030_resume_op ntasi_t6030_resume_op(bool from_d3,
+                                                 bool suspended,
+                                                 bool hibernated,
+                                                 uint32_t cpu_control);
+
 #ifdef __cplusplus
 }
 #endif
