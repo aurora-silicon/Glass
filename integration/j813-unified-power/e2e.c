@@ -273,6 +273,11 @@ static void AppleDisplayRuntimeTelemetrySnapshotLocked(PAPPLE_DISPLAY_DEVICE d, 
 static void AppleDisplayPublishRuntimeTelemetry(PAPPLE_DISPLAY_DEVICE d, struct apple_display_runtime_telemetry_v1 *s, BOOLEAN f) { (void)d, (void)s, (void)f; }
 static void AppleDisplayWriteDiagValue(PAPPLE_DISPLAY_DEVICE d, const wchar_t *n, ULONG v, BOOLEAN f) { (void)d, (void)n, (void)v, (void)f; }
 static void AppleDisplayDrainPresentCallbacks(PAPPLE_DISPLAY_DEVICE d) { (void)d; event("drain-present-callbacks"); }
+static const struct asi_dcp_board_config *AppleDisplayDirectPlatformResolveBoard(
+    const struct asi_direct_range *memory, SIZE_T count)
+{
+    return asi_dcp_board_detect_from_windows(memory, count);
+}
 static void AppleDisplayDirectSetPostOfficeMailbox(uint64_t phys, uint32_t len) { (void)phys, (void)len; }
 static void AppleDisplayDirectSetFirmwareProtoOverride(uint32_t ov) { (void)ov; }
 static NTSTATUS AppleDisplayDirectIrqPreparePhys(uint64_t phys, SIZE_T len, BOOLEAN po,
@@ -405,7 +410,6 @@ typedef struct _AGXW_ADAPTER {
     struct agxw_j804_extra_resources J804ExtraResources;
     struct agxw_unified_resource J813LocalPool;
     uint32_t UnifiedProfileId, J813HasLocalPool;
-    BOOLEAN IsJ516cUnified, IsJ313Unified, IsJ804Unified;
     ULONG J813InterruptCount, J813InterruptLevel[2], J813InterruptVector[2];
     ULONG J813SyncMessageNumber, J813SyncProbeIrqlMask;
     volatile LONG J813IsrIrqlMask, J813SyncProbed;

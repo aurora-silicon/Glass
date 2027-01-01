@@ -1,4 +1,11 @@
 ; SPDX-License-Identifier: MIT
+;
+; Standalone read-only Apple SMC diagnostic driver (ACPI\NTAS0032).
+; Intentionally retained: mutually exclusive with production AppleSmcGpio
+; (ACPI\NTAS0052), which owns the same SMC mailbox on shipping firmware builds.
+; Production Mu tables intentionally publish only NTAS0052; NTAS0032 is staged
+; on demand by tools/driver package smc-gpio (and verified by
+; verify-apple-smc-gpio-package.sh) for read-only diagnostic bring-up builds.
 
 [Version]
 Signature = "$WINDOWS NT$"

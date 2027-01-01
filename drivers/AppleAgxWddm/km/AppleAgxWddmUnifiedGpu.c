@@ -367,7 +367,7 @@ static void AgxwG17Write128(void *Context, uint32_t Window, uint32_t Offset,
 static __forceinline BOOLEAN AgxwIsG18gAdapter(const AGXW_ADAPTER *Adapter)
 {
     return Adapter != NULL && Adapter->HardwareProfile != NULL &&
-           Adapter->HardwareProfile->id == AGXW_PROFILE_J804;
+           agxw_profile_uses_post_office(Adapter->HardwareProfile) != 0;
 }
 
 /* ---- 0.45.0.0 Pillar 1: G17 hardware GPU completion IRQ & SPSC rings -------------- */

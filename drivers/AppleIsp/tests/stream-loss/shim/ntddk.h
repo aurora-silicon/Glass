@@ -67,7 +67,32 @@ typedef struct { ULONG_PTR Information; NTSTATUS Status; } IO_STATUS_BLOCK;
 typedef struct { LARGE_INTEGER EndOfFile; } FILE_STANDARD_INFORMATION;
 typedef struct { int x; } OBJECT_ATTRIBUTES;
 typedef struct _IRP { IO_STATUS_BLOCK IoStatus; } *PIRP;
-typedef struct _CM_RESOURCE_LIST *PCM_RESOURCE_LIST;
+enum { CmResourceTypeMemory = 3, CmResourceTypeMemoryLarge = 7 };
+typedef struct _CM_PARTIAL_RESOURCE_DESCRIPTOR {
+    UCHAR Type;
+    USHORT Flags;
+    union {
+        struct { PHYSICAL_ADDRESS Start; ULONG Length; } Memory;
+    } u;
+} CM_PARTIAL_RESOURCE_DESCRIPTOR, *PCM_PARTIAL_RESOURCE_DESCRIPTOR;
+typedef struct _CM_PARTIAL_RESOURCE_LIST {
+    ULONG Count;
+    CM_PARTIAL_RESOURCE_DESCRIPTOR PartialDescriptors[1];
+} CM_PARTIAL_RESOURCE_LIST, *PCM_PARTIAL_RESOURCE_LIST;
+typedef struct _CM_FULL_RESOURCE_DESCRIPTOR {
+    CM_PARTIAL_RESOURCE_LIST PartialResourceList;
+} CM_FULL_RESOURCE_DESCRIPTOR;
+typedef struct _CM_RESOURCE_LIST {
+    ULONG Count;
+    CM_FULL_RESOURCE_DESCRIPTOR List[1];
+} CM_RESOURCE_LIST, *PCM_RESOURCE_LIST;
+static inline ULONGLONG RtlCmDecodeMemIoResource(PCM_PARTIAL_RESOURCE_DESCRIPTOR Desc,
+                                                 ULONGLONG *Start)
+{
+    if (Start)
+        *Start = (ULONGLONG)Desc->u.Memory.Start.QuadPart;
+    return (ULONGLONG)Desc->u.Memory.Length;
+}
 typedef struct _KINTERRUPT *PKINTERRUPT;
 typedef PVOID PDEVICE_OBJECT;
 typedef ULONG_PTR PFN_NUMBER;

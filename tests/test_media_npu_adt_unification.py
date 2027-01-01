@@ -470,13 +470,13 @@ static void check_synthetic_shifted(const char *t6030_path, const char *t8142_pa
 
     /* Fail-closed SoC matrix across unsupported chips */
     {
-        const uint32_t unsupported[] = {
+        const uint32_t ane_unsupported[] = {
             0x0000u, 0x6000u, 0x6001u, 0x6002u, 0x6020u, 0x6021u, 0x6022u,
             0x6032u, 0x6040u, 0x6041u, 0x6050u, 0x6051u,
             0x8103u, 0x8112u, 0x8122u, 0x8132u, 0x8140u, 0x9999u,
         };
-        for (size_t i = 0; i < sizeof(unsupported) / sizeof(unsupported[0]); ++i) {
-            uint32_t c = unsupported[i];
+        for (size_t i = 0; i < sizeof(ane_unsupported) / sizeof(ane_unsupported[0]); ++i) {
+            uint32_t c = ane_unsupported[i];
             if (c != 0u) {
                 assert(AppleAneAdtSelectSupportedSoc(c, 0x210u) == 0u);
                 assert(AppleAneAdtSelectSupportedSoc(c, 0x310u) == 0u);
@@ -484,8 +484,6 @@ static void check_synthetic_shifted(const char *t6030_path, const char *t8142_pa
                 assert(AppleAneAdtSelectSupportedSoc(0u, 0u) == 0u);
                 assert(AppleAneAdtSelectSupportedSoc(0u, 0x999u) == 0u);
             }
-            assert(AppleAvdAdtSupportedSoc(c) == 0u);
-            assert(AppleAveAdtSupportedSoc(c) == 0u);
 
             const char *arch = AppleAneAdtArchNameAscii(c);
             const char *bios = AppleAneAdtBiosNameAscii(c);
@@ -493,6 +491,28 @@ static void check_synthetic_shifted(const char *t6030_path, const char *t8142_pa
             assert(strcmp(bios, "Apple ANE RTKit") == 0);
             assert(strstr(arch, "T8142") == NULL && strstr(arch, "M5") == NULL &&
                    strstr(arch, "H17") == NULL);
+        }
+
+        const uint32_t media_unsupported[] = {
+            0x0000u, 0x6000u, 0x6001u, 0x6002u, 0x6020u, 0x6021u, 0x6022u,
+            0x6032u, 0x6051u, 0x6052u,
+            0x8103u, 0x8112u, 0x8132u, 0x8140u, 0x9999u,
+        };
+        for (size_t i = 0; i < sizeof(media_unsupported) / sizeof(media_unsupported[0]); ++i) {
+            uint32_t c = media_unsupported[i];
+            assert(AppleAvdAdtSupportedSoc(c) == 0u);
+            assert(AppleAveAdtSupportedSoc(c) == 0u);
+        }
+
+        const uint32_t media_verified[] = {
+            0x8122u, 0x6030u, 0x6031u, 0x6034u, 0x6040u, 0x6041u,
+            0x8142u, 0x6050u, 0x8152u,
+        };
+        for (size_t i = 0; i < sizeof(media_verified) / sizeof(media_verified[0]); ++i) {
+            uint32_t c = media_verified[i];
+            uint32_t want = (c == 0x6034u) ? 0x6031u : c;
+            assert(AppleAvdAdtSupportedSoc(c) == want);
+            assert(AppleAveAdtSupportedSoc(c) == want);
         }
 
         /* Supported non-T8142 SoCs must never advertise T8142 / M5 / H17 */
@@ -975,8 +995,16 @@ class MediaNpuAdtUnificationTests(unittest.TestCase):
             or ("AppleAdtWinMapForChip" in avd_c and "AppleAdtMapBytesForChip" in adt_win_h)
         )
 
-        # Preserve KMDF 1.33, LPAC DACLs, NX runtime opt-in, and monotonic DriverVer 0.2.1.6
-        self.assertRegex(avd_inx, r"(?m)^DriverVer\s*=\s*\d{2}/\d{2}/\d{4},0\.2\.1\.6\s*$")
+        # Preserve KMDF 1.33, LPAC DACLs, NX runtime opt-in, and monotonic DriverVer >= 0.2.2.0
+        ver_match = re.search(
+            r"(?m)^DriverVer\s*=\s*\d{2}/\d{2}/\d{4},(\d+\.\d+\.\d+\.\d+)\s*$",
+            avd_inx,
+        )
+        self.assertIsNotNone(ver_match, "AppleAvd.inx missing DriverVer")
+        ver_tuple = tuple(int(part) for part in ver_match.group(1).split("."))
+        self.assertGreaterEqual(ver_tuple, (0, 2, 2, 0))
+        self.assertIn("AppleAvdAdtLookupProfile", avd_c)
+        self.assertIn("AppleAvdAdtValidateMmio", avd_c)
         self.assertIn("KmdfLibraryVersion = 1.33", avd_inx)
         self.assertIn("AvdApplyLpacDeviceDacl", avd_c)
         self.assertIn("ExInitializeDriverRuntime(DrvRtPoolNxOptIn)", avd_c)
@@ -989,6 +1017,8 @@ class MediaNpuAdtUnificationTests(unittest.TestCase):
         self.assertIn("AppleAveAdtSupportedSoc", ave_c)
         self.assertIn("AppleAveAdtQueryEngineMmio", ave_c)
         self.assertIn("AppleAveAdtApplyOverrides", ave_c)
+        self.assertIn("AppleAveAdtLookupEngine", ave_c)
+        self.assertIn("AppleAveAdtResolveFwLayout", ave_c)
 
         # AveInitHardware must map p->Pmgr0Base / p->PmgrSubBase rather than literal constants
         init_hw = ave_c[ave_c.index("AveInitHardware("):ave_c.index("AveApplyLpacDeviceDacl(")]
@@ -997,11 +1027,38 @@ class MediaNpuAdtUnificationTests(unittest.TestCase):
         self.assertIn("p->Pmgr0Base", init_hw)
         self.assertIn("p->PmgrSubBase", init_hw)
 
-        # Preserve KMDF 1.33, LPAC DACLs, NX runtime opt-in, and monotonic DriverVer 0.2.1.6
-        self.assertRegex(ave_inx, r"(?m)^DriverVer\s*=\s*\d{2}/\d{2}/\d{4},0\.2\.1\.7\s*$")
+        # Preserve KMDF 1.33, LPAC DACLs, NX runtime opt-in, and monotonic DriverVer >= 0.2.2.0
+        ver_match = re.search(
+            r"(?m)^DriverVer\s*=\s*\d{2}/\d{2}/\d{4},(\d+\.\d+\.\d+\.\d+)\s*$",
+            ave_inx,
+        )
+        self.assertIsNotNone(ver_match, "AppleAve.inx missing DriverVer")
+        ver_tuple = tuple(int(part) for part in ver_match.group(1).split("."))
+        self.assertGreaterEqual(ver_tuple, (0, 2, 2, 0))
         self.assertIn("KmdfLibraryVersion = 1.33", ave_inx)
         self.assertIn("AveApplyLpacDeviceDacl", ave_c)
         self.assertIn("ExInitializeDriverRuntime(DrvRtPoolNxOptIn)", ave_c)
+
+    def test_apple_isp_live_adt_routing_and_inf_contract(self) -> None:
+        isp_c = (REPO / "drivers/AppleIsp/AppleIsp.c").read_text(encoding="utf-8")
+        isp_direct_c = (REPO / "drivers/AppleIsp/AppleIspDirect.c").read_text(encoding="utf-8")
+        isp_direct_h = (REPO / "drivers/AppleIsp/AppleIspDirect.h").read_text(encoding="utf-8")
+        isp_inx = (REPO / "drivers/AppleIsp/AppleIsp.inx").read_text(encoding="utf-8")
+
+        self.assertIn('#include "AppleIspAdtCore.h"', isp_direct_h)
+        self.assertIn("AppleIspAdtQueryMmio", isp_direct_c)
+        self.assertIn("AppleIspAdtResolveBackend", isp_direct_c)
+        self.assertIn("AppleIspDirectResolveRoute", isp_c)
+        self.assertIn("AppleIspVerifyLegacyT6020", isp_c)
+        self.assertIn("ntasi_isp_t6020_legacy_allowed", isp_c)
+
+        ver_match = re.search(
+            r"(?m)^DriverVer\s*=\s*\d{2}/\d{2}/\d{4},(\d+\.\d+\.\d+\.\d+)\s*$",
+            isp_inx,
+        )
+        self.assertIsNotNone(ver_match, "AppleIsp.inx missing DriverVer")
+        ver_tuple = tuple(int(part) for part in ver_match.group(1).split("."))
+        self.assertGreaterEqual(ver_tuple, (0, 3, 42, 0))
 
 
 if __name__ == "__main__":

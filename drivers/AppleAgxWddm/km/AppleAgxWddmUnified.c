@@ -194,7 +194,6 @@ static NTSTATUS AgxwUnifiedIdentity(PDEVICE_OBJECT Pdo, PBOOLEAN Match, uint32_t
         { L"ACPI\\AURA8171", AGXW_PROFILE_J813,      0x8142u },
         { L"ACPI\\AURA8174", AGXW_PROFILE_J704,      0x8142u },
         { L"ACPI\\AURA6031", AGXW_PROFILE_J516C,     0x6031u },
-        { L"ACPI\\AURA6034", AGXW_PROFILE_J516C,     0x6034u },
         { L"ACPI\\AURA8101", AGXW_PROFILE_J313,      0x8103u },
         { L"ACPI\\AURA8151", AGXW_PROFILE_J804,      0x8152u },
         { L"ACPI\\AURA8112", AGXW_PROFILE_T8112,     0x8112u },
@@ -284,11 +283,7 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
     uint32_t profileId = AGXW_PROFILE_G14;
     uint32_t chipId = 0u;
     const struct agxw_hardware_profile *profile = NULL;
-    BOOLEAN isJ516c = FALSE;
-    BOOLEAN isJ514s = FALSE;
-    BOOLEAN isJ313 = FALSE;
-    BOOLEAN isJ804 = FALSE;
-    BOOLEAN usesPostOffice = FALSE;
+    struct agxw_unified_resource_profile resProfile;
     BOOLEAN admitted = FALSE;
     ULONG count = 0;
     ULONG irqCount = 0;
@@ -321,11 +316,11 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
     profile = agxw_profile_lookup(profileId);
     if (profile == NULL || !agxw_profile_is_unified(profile))
         return STATUS_DEVICE_CONFIGURATION_ERROR;
-    isJ516c = (profileId == AGXW_PROFILE_J516C);
-    isJ514s = (profileId == AGXW_PROFILE_J514S);
-    isJ313 = (profileId == AGXW_PROFILE_J313);
-    isJ804 = (profileId == AGXW_PROFILE_J804);
-    usesPostOffice = agxw_profile_uses_post_office(profile) ? TRUE : FALSE;
+    RtlZeroMemory(&resProfile, sizeof(resProfile));
+    resProfile.profile_id = profile->id;
+    resProfile.oas_bits = profile->uat.oas;
+    resProfile.single_asc = agxw_profile_is_single_asc(profile) ? 1u : 0u;
+    resProfile.uses_post_office = agxw_profile_uses_post_office(profile) ? 1u : 0u;
     *Handled = TRUE;
     /* A retained owner cannot replace either half of its snapshot. */
     if (Adapter->J813UnifiedResourcesReady || Adapter->Started ||
@@ -362,13 +357,10 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
             (SIZE_T)info.TranslatedResourceList->List[0].PartialResourceList.Count *
                 AGXW_UNIFIED_CM_DESCRIPTOR_BYTES;
         walked_list = TRUE;
-        if ((usesPostOffice
-                 ? agxw_unified_resource_walk_j804(
-                       (const uint8_t *)info.TranslatedResourceList, bytes,
-                       memory, &walked, &walkedIrqs, &walk.report)
-                 : agxw_unified_resource_walk_ex(
-                       (const uint8_t *)info.TranslatedResourceList, bytes,
-                       memory, &walked, &walkedIrqs, &walk.report)) != 0) {
+        if (agxw_unified_resource_walk_profile(
+                resProfile.uses_post_office,
+                (const uint8_t *)info.TranslatedResourceList, bytes,
+                memory, &walked, &walkedIrqs, &walk.report) != 0) {
             status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
         }
         count = (ULONG)walked;
@@ -389,40 +381,9 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
         }
     }
     ram = MmGetPhysicalMemoryRanges();
-    if (usesPostOffice) {
-        if (agxw_j804_unified_resources(
-                memory, count, irqCount, AgxwUnifiedRamOverlap, ram,
-                &inventory, &j804_extra) != 0) {
-            status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
-        }
-    } else if (isJ514s) {
-        if (agxw_j514s_unified_resources(
-                memory, count, irqCount, AgxwUnifiedRamOverlap, ram,
-                &inventory) != 0) {
-            status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
-        }
-    } else if (isJ516c) {
-        if (agxw_j516c_unified_resources(
-                memory, count, irqCount, AgxwUnifiedRamOverlap, ram,
-                &inventory) != 0) {
-            status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
-        }
-    } else if (isJ313) {
-        if (agxw_j313_unified_resources(
-                memory, count, irqCount, AgxwUnifiedRamOverlap, ram,
-                &inventory) != 0) {
-            status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
-        }
-    } else if (profileId == AGXW_PROFILE_J813 || profileId == AGXW_PROFILE_J704) {
-        if (agxw_unified_resources_with_pool(
-                memory, count, irqCount, AgxwUnifiedRamOverlap, ram,
-                &inventory, &local_pool, &has_local_pool) != 0) {
-            status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
-        }
-    } else if (agxw_multi_unified_resources(
-            memory, count, irqCount, agxw_profile_is_single_asc(profile),
-            profile->uat.oas, AgxwUnifiedRamOverlap, ram,
-            &inventory, &local_pool, &has_local_pool) != 0) {
+    if (agxw_unified_resources_parse(
+            &resProfile, memory, count, irqCount, AgxwUnifiedRamOverlap, ram,
+            &inventory, &local_pool, &has_local_pool, &j804_extra) != 0) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
     }
     /* Establish which backend owns the normalized snapshot. No MMIO, arm
@@ -445,9 +406,6 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
         Adapter->J804ExtraResources = j804_extra;
         Adapter->UnifiedProfileId = profileId;
         Adapter->UnifiedChipId = (chipId != 0u) ? chipId : agxw_profile_chip_id(profile);
-        Adapter->IsJ516cUnified = isJ516c;
-        Adapter->IsJ313Unified = isJ313;
-        Adapter->IsJ804Unified = isJ804;
         Adapter->J813LocalPool = local_pool;
         Adapter->J813HasLocalPool = has_local_pool;
         Adapter->J813InterruptCount = irqCount;

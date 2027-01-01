@@ -158,6 +158,21 @@ static BOOLEAN T6031SetfileIsImx558(_In_reads_bytes_(Len) const uint8_t *Buf,
 
 /* ----------------------------------------------------- Detection & Mapping */
 
+static BOOLEAN AppleIspT603xMatchChip(_In_ APPLE_ISP_BACKEND_KIND WantBackend,
+                                      _In_ BOOLEAN RequireChip)
+{
+#if defined(_M_ARM64) || defined(__aarch64__)
+    uint32_t chipId = AppleAdtWinDetectChipId();
+    if (chipId == 0u)
+        return RequireChip ? FALSE : TRUE;
+    const APPLE_ISP_SOC_RULE *rule = AppleIspAdtLookupSocRule(chipId);
+    return (rule != NULL && rule->Backend == WantBackend) ? TRUE : FALSE;
+#else
+    UNREFERENCED_PARAMETER(WantBackend);
+    return RequireChip ? FALSE : TRUE;
+#endif
+}
+
 static BOOLEAN AppleIspT6030Detect(_In_opt_ PCM_RESOURCE_LIST Translated)
 {
     if (Translated == NULL || Translated->Count == 0u)
@@ -167,9 +182,9 @@ static BOOLEAN AppleIspT6030Detect(_In_opt_ PCM_RESOURCE_LIST Translated)
     for (ULONG i = 0; i < partial->Count; ++i) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &partial->PartialDescriptors[i];
         if (d->Type == CmResourceTypeMemory || d->Type == CmResourceTypeMemoryLarge) {
-            return ((ULONGLONG)d->u.Memory.Start.QuadPart == NTASI_ISP_T6030_COPROC_PA)
-                       ? TRUE
-                       : FALSE;
+            if ((ULONGLONG)d->u.Memory.Start.QuadPart != NTASI_ISP_T6030_COPROC_PA)
+                return FALSE;
+            return AppleIspT603xMatchChip(APPLE_ISP_BACKEND_DIRECT_T6030, FALSE);
         }
     }
     return FALSE;
@@ -184,24 +199,29 @@ static BOOLEAN AppleIspT6031Detect(_In_opt_ PCM_RESOURCE_LIST Translated)
     for (ULONG i = 0; i < partial->Count; ++i) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &partial->PartialDescriptors[i];
         if (d->Type == CmResourceTypeMemory || d->Type == CmResourceTypeMemoryLarge) {
-            return ((ULONGLONG)d->u.Memory.Start.QuadPart == NTASI_ISP_T6031_COPROC_PA)
-                       ? TRUE
-                       : FALSE;
+            if ((ULONGLONG)d->u.Memory.Start.QuadPart != NTASI_ISP_T6031_COPROC_PA)
+                return FALSE;
+            return AppleIspT603xMatchChip(APPLE_ISP_BACKEND_DIRECT_T6031, FALSE);
         }
     }
     return FALSE;
 }
 
-
 static BOOLEAN AppleIspT6034Detect(_In_opt_ PCM_RESOURCE_LIST Translated)
 {
-    if (!AppleIspT6031Detect(Translated))
+    if (Translated == NULL || Translated->Count == 0u)
         return FALSE;
-#if defined(_M_ARM64) || defined(__aarch64__)
-    return (AppleAdtWinDetectChipId() == 0x6034u) ? TRUE : FALSE;
-#else
+
+    PCM_PARTIAL_RESOURCE_LIST partial = &Translated->List[0].PartialResourceList;
+    for (ULONG i = 0; i < partial->Count; ++i) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &partial->PartialDescriptors[i];
+        if (d->Type == CmResourceTypeMemory || d->Type == CmResourceTypeMemoryLarge) {
+            if ((ULONGLONG)d->u.Memory.Start.QuadPart != NTASI_ISP_T6031_COPROC_PA)
+                return FALSE;
+            return AppleIspT603xMatchChip(APPLE_ISP_BACKEND_DIRECT_T6034, TRUE);
+        }
+    }
     return FALSE;
-#endif
 }
 
 static NTSTATUS AppleIspT6031MapResources(_Inout_ PNTASI_ISP_DEVICE Device,

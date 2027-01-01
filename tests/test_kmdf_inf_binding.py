@@ -353,5 +353,143 @@ class WifiCxInfPlumbingTests(unittest.TestCase):
             "an EvtDeviceAdd failure path returns without a breadcrumb")
 
 
+class AppleNvmeBootSafeInfTests(unittest.TestCase):
+    """AppleNvme SART AddService directives must set SPSVCINST_NOCLOBBER_STARTTYPE.
+
+    Failure modes guarded:
+      FM-NVME-1: Installing a default StartType=3 AppleNvme package over an
+                 internal-boot machine (Start=0) overwrites Start=0 with
+                 Start=3, bugchecking 0x7B INACCESSIBLE_BOOT_DEVICE on reboot.
+      FM-NVME-2: Using 0x00000004 (SPSVCINST_DELETEEVENTLOGENTRY) instead of
+                 Windows SDK SetupAPI.h SPSVCINST_NOCLOBBER_STARTTYPE
+                 (0x00000010) fails to preserve Start=0. Combined with
+                 SPSVCINST_ASSOCSERVICE (0x00000002), flags MUST be 0x00000012.
+      FM-NVME-3: Every modern SART service (Sart2, Sart3, Sart4) must set
+                 0x00000012 so M1 through M6 internal-boot systems are safe.
+      FM-NVME-4: Fresh internal-boot stamping (StartType=0) and default
+                 stamping (StartType=3) must still seal cleanly without
+                 unresolved $VAR$ tokens.
+      FM-NVME-5: DriverVer must advance strictly past 0.27.14.2 so DISM and
+                 PnPUtil upgrade installed packages cleanly.
+    """
+
+    INX = DRIVERS / "AppleNvme/AppleNvme.inx"
+    SPSVCINST_ASSOCSERVICE = 0x00000002
+    SPSVCINST_DELETEEVENTLOGENTRY = 0x00000004
+    SPSVCINST_NOCLOBBER_STARTTYPE = 0x00000010
+    EXPECTED_FLAGS = SPSVCINST_ASSOCSERVICE | SPSVCINST_NOCLOBBER_STARTTYPE  # 0x00000012
+
+    @staticmethod
+    def _parse_strings(text: str) -> dict[str, str]:
+        match = re.search(r"^\[Strings\]\s*$([\s\S]*?)(?=^\[|\Z)", text, re.MULTILINE)
+        if not match:
+            return {}
+        strings: dict[str, str] = {}
+        for raw in match.group(1).splitlines():
+            line = raw.split(";", 1)[0].strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            strings[k.strip().lower()] = v.strip().strip('"')
+        return strings
+
+    @staticmethod
+    def _resolve_flags(token: str, strings: dict[str, str]) -> int:
+        tok = token.strip()
+        if tok.startswith("%") and tok.endswith("%"):
+            key = tok[1:-1].strip().lower()
+            if key not in strings:
+                raise AssertionError(f"unresolved [Strings] token in AddService flags: {token!r}")
+            tok = strings[key]
+        return int(tok, 0)
+
+    def test_fm_nvme_1_2_3_sart_services_use_assocservice_and_noclobber_starttype(self) -> None:
+        text = self.INX.read_text(encoding="utf-8")
+        strings = self._parse_strings(text)
+        for sec_name, svc_name, install_sec in (
+            ("AppleNvme_Sart2.NT.Services", "AppleNvmeSart2", "AppleNvme_Sart2_Service"),
+            ("AppleNvme_Sart3.NT.Services", "AppleNvmeSart3", "AppleNvme_Sart3_Service"),
+            ("AppleNvme_Sart4.NT.Services", "AppleNvmeSart4", "AppleNvme_Sart4_Service"),
+        ):
+            with self.subTest(section=sec_name):
+                sec = re.search(
+                    rf"^\[{re.escape(sec_name)}\]\s*$([\s\S]*?)(?=^\[|\Z)",
+                    text,
+                    re.MULTILINE,
+                )
+                self.assertIsNotNone(sec, f"missing [{sec_name}]")
+                assert sec is not None
+                add_match = re.search(
+                    rf"^\s*AddService\s*=\s*{re.escape(svc_name)}\s*,\s*([^,\s]+)\s*,\s*{re.escape(install_sec)}\s*$",
+                    sec.group(1),
+                    re.MULTILINE,
+                )
+                self.assertIsNotNone(add_match, f"[{sec_name}] missing AddService for {svc_name}")
+                assert add_match is not None
+                flags = self._resolve_flags(add_match.group(1), strings)
+                self.assertEqual(
+                    flags,
+                    self.EXPECTED_FLAGS,
+                    f"{svc_name}: AddService flags must be 0x{self.EXPECTED_FLAGS:08x} "
+                    f"(SPSVCINST_ASSOCSERVICE | SPSVCINST_NOCLOBBER_STARTTYPE), got 0x{flags:08x}",
+                )
+                self.assertEqual(
+                    flags & self.SPSVCINST_DELETEEVENTLOGENTRY,
+                    0,
+                    f"{svc_name}: must not set SPSVCINST_DELETEEVENTLOGENTRY (0x04)",
+                )
+
+    def test_fm_nvme_4_5_stamping_preserves_starttype_modes_and_monotonic_driverver(self) -> None:
+        text = self.INX.read_text(encoding="utf-8")
+        ver_match = re.search(
+            r"^\s*DriverVer\s*=\s*\d{2}/\d{2}/\d{4}\s*,\s*(\d+)\.(\d+)\.(\d+)\.(\d+)\s*$",
+            text,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(ver_match, "AppleNvme.inx missing valid DriverVer")
+        assert ver_match is not None
+        ver_tuple = tuple(int(g) for g in ver_match.groups())
+        self.assertGreater(
+            ver_tuple,
+            (0, 27, 14, 2),
+            f"AppleNvme.inx DriverVer {ver_tuple} must advance strictly past (0, 27, 14, 2)",
+        )
+
+        # Verify stamping both default (StartType=3) and internal-boot (StartType=0 for SART3)
+        # yields zero unresolved variables and preserves StartType placeholders cleanly.
+        for label, s2, s3, s4 in (
+            ("default", "3", "3", "3"),
+            ("internal-boot-sart2", "0", "3", "3"),
+            ("internal-boot-sart3", "3", "0", "3"),
+            ("internal-boot-sart4", "3", "3", "0"),
+        ):
+            with self.subTest(mode=label):
+                stamped = (
+                    text.replace("$ARCH$", "arm64")
+                    .replace("$READONLY_PARAMETER$", "")
+                    .replace("$DRIVER_PARAMETER_FLAGS$", "0x00000002")
+                    .replace("$SART2_START_TYPE$", s2)
+                    .replace("$SART3_START_TYPE$", s3)
+                    .replace("$SART4_START_TYPE$", s4)
+                )
+                self.assertIsNone(
+                    re.search(r"\$[A-Za-z][A-Za-z0-9_]*\$", stamped),
+                    f"{label}: unstamped variable remained in AppleNvme.inf",
+                )
+                for svc_sec, expected in (
+                    ("AppleNvme_Sart2_Service", s2),
+                    ("AppleNvme_Sart3_Service", s3),
+                    ("AppleNvme_Sart4_Service", s4),
+                ):
+                    sec = re.search(
+                        rf"^\[{svc_sec}\]\s*$([\s\S]*?)(?=^\[|\Z)",
+                        stamped,
+                        re.MULTILINE,
+                    )
+                    self.assertIsNotNone(sec)
+                    assert sec is not None
+                    self.assertRegex(sec.group(1), rf"(?m)^\s*StartType\s*=\s*{expected}\s*$")
+
+
 if __name__ == "__main__":
     unittest.main()
